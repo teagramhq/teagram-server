@@ -694,7 +694,8 @@ curl() {
 }
 
 lima_memory_sample_runtime_metrics_loop "$runtime_prefix-stat-peak" "$runtime_prefix-history" \
-  "$((512 * 1024))" "$runtime_ready" "$runtime_file" "$runtime_error" "$runtime_stop" 0.01 &
+  "$LIMA_MEMORY_RUNTIME_SAMPLE_INTERVAL_BYTES" "$runtime_ready" "$runtime_file" \
+  "$runtime_error" "$runtime_stop" 0.01 &
 runtime_sampler_pid=$!
 for _ in $(seq 200); do
   if [[ -e "$runtime_request_started" ]]; then
@@ -779,6 +780,35 @@ if [[ ! -r "$runtime_file" ]]; then
   printf 'runtime sampler did not persist its first paired sample\n' >&2
   exit 1
 fi
+# A new high-water row less than 512 KiB above the prior pair still needs its
+# own Go reading; the final gate cannot reuse the earlier current sample.
+printf '3150000\n' >"$runtime_cgroup/memory.current"
+printf 'anon 2550000\nfile 100000\nkernel 400000\n' >"$runtime_cgroup/memory.stat"
+for _ in $(seq 200); do
+  if [[ $(<"$runtime_prefix-stat-peak") == 3150000 ]]; then
+    break
+  fi
+  sleep 0.01
+done
+if [[ $(<"$runtime_prefix-stat-peak") != 3150000 ]]; then
+  printf 'cgroup sampler did not publish the sub-threshold high-water sample\n' >&2
+  exit 1
+fi
+for _ in $(seq 200); do
+  if [[ -r "$runtime_file" ]]; then
+    paired_sample=$(jq -er '.cgroup_sample | select(type == "string")' "$runtime_file")
+    if IFS='|' read -r _ paired_current _ <<<"$paired_sample" && [[ "$paired_current" == 3150000 ]]; then
+      break
+    fi
+  fi
+  sleep 0.01
+done
+if [[ ! -r "$runtime_file" ]] ||
+  ! IFS='|' read -r _ paired_current _ <<<"$(jq -er '.cgroup_sample' "$runtime_file")" ||
+  [[ "$paired_current" != 3150000 ]]; then
+  printf 'runtime sampler did not pair the sub-threshold max-current row\n' >&2
+  exit 1
+fi
 # The peak was paired with the in-flight runtime sample. A later lower current
 # must not trigger a flush that relabels that runtime sample.
 printf '2800000\n' >"$runtime_cgroup/memory.current"
@@ -798,7 +828,7 @@ wait "$cgroup_sampler_pid"
 cgroup_sampler_pid=
 wait "$sample_peak_writer_pid"
 sample_peak_writer_pid=
-final_runtime_timestamp=$(awk -F'|' '$1 == 1 { print $2 }' "$runtime_request_samples")
+final_runtime_timestamp=$(awk -F'|' '$1 == 2 { print $2 }' "$runtime_request_samples")
 final_aligned_sample=$(lima_memory_nearest_cgroup_sample "$runtime_prefix-history" "$final_runtime_timestamp")
 IFS='|' read -r _ final_sample_current _ <<<"$final_aligned_sample"
 if [[ -e "$runtime_error" ]]; then
@@ -807,10 +837,10 @@ if [[ -e "$runtime_error" ]]; then
 fi
 runtime_metrics=$(jq -c '.runtime' "$runtime_file")
 paired_sample=$(jq -er '.cgroup_sample | select(type == "string")' "$runtime_file")
-if [[ "$runtime_metrics" != *'"heap_live_bytes":1'* ]] ||
+if [[ "$runtime_metrics" != *'"heap_live_bytes":2'* ]] ||
   ! IFS='|' read -r _ paired_current _ <<<"$paired_sample" ||
-  [[ "$paired_current" != 3100000 || "$final_sample_current" != 3100000 ||
-    $(awk -F'|' '$1 == 1 { count++ } END { print count+0 }' "$runtime_request_samples") != 1 ]]; then
+  [[ "$paired_current" != 3150000 || "$final_sample_current" != 3150000 ||
+    $(awk -F'|' '$1 == 2 { count++ } END { print count+0 }' "$runtime_request_samples") != 1 ]]; then
   printf 'runtime flush relabeled a later cgroup sample: metrics=%s cgroup_sample=%s\n' \
     "$runtime_metrics" "$paired_sample" >&2
   exit 1
@@ -858,7 +888,8 @@ export unpaired_history unpaired_calls unpaired_retry_started unpaired_stop
     printf '{"sample_unix_nano":%s,"heap_live_bytes":1}\n' "$sample_unix_nano" >"$output"
   }
   lima_memory_sample_runtime_metrics_loop "$unpaired_prefix-stat-peak" "$unpaired_history" \
-    "$((512 * 1024))" "$unpaired_prefix-ready" "$unpaired_file" "$unpaired_error" "$unpaired_stop" 0.01
+    "$LIMA_MEMORY_RUNTIME_SAMPLE_INTERVAL_BYTES" "$unpaired_prefix-ready" "$unpaired_file" \
+    "$unpaired_error" "$unpaired_stop" 0.01
 ) &
 unpaired_sampler_pid=$!
 for _ in $(seq 300); do

@@ -1,5 +1,8 @@
 # shellcheck shell=bash
 
+# Pair a Go reading with each new cgroup-current high-water value.
+LIMA_MEMORY_RUNTIME_SAMPLE_INTERVAL_BYTES=1
+
 lima_memory_process_snapshot() {
   local proc_root="$1" cgroup_procs_file="$2" server_pid="$3"
   local pid status_file field value name rss_kib anon_kib rss_bytes anon_bytes membership_snapshot
