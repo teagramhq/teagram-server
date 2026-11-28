@@ -65,13 +65,14 @@ active_pids=()
 start_task() {
 	local task="$1" pid
 	(
-		local status=0
+		local status=0 started_seconds="$SECONDS" elapsed_seconds
 		if run_task "$task" >"$log_dir/$task.log" 2>&1; then
 			status=0
 		else
 			status=$?
 		fi
-		printf '%s\n' "$status" >"$log_dir/$task.status"
+		elapsed_seconds=$((SECONDS - started_seconds))
+		printf '%s %s\n' "$status" "$elapsed_seconds" >"$log_dir/$task.status"
 	) &
 	pid=$!
 	active_pids+=("$pid")
@@ -90,7 +91,7 @@ reap_one() {
 		if (( wait_status == 0 )); then
 			wait_status=1
 		fi
-		printf '%s\n' "$wait_status" >"$log_dir/$task.status"
+		printf '%s 0\n' "$wait_status" >"$log_dir/$task.status"
 	fi
 	local remaining=()
 	for pid in "${active_pids[@]}"; do
@@ -117,21 +118,22 @@ failed=0
 for task in "${tasks[@]}"; do
 	status_file="$log_dir/$task.status"
 	if [[ -f "$status_file" ]]; then
-		status=$(<"$status_file")
+	read -r status duration <"$status_file"
 	else
 		status=1
+		duration=0
 		printf 'worker did not record an exit status\n' >"$log_dir/$task.log"
-		printf '%s\n' "$status" >"$status_file"
+		printf '%s %s\n' "$status" "$duration" >"$status_file"
 	fi
-	printf '::group::test: smoke item %s (exit %s)\n' "$task" "$status"
+	printf '::group::test: smoke item %s (exit %s, duration %ss)\n' "$task" "$status" "$duration"
 	printf '::stop-commands::%s\n' "$stop_token"
 	cat "$log_dir/$task.log"
 	printf '\n::%s::\n' "$stop_token"
 	printf '::endgroup::\n'
 	if [[ "$status" == 0 ]]; then
-		printf 'PASS: test: smoke item %s\n' "$task"
+		printf 'PASS: test: smoke item %s (%ss)\n' "$task" "$duration"
 	else
-		printf 'FAIL: test: smoke item %s (exit %s)\n' "$task" "$status"
+		printf 'FAIL: test: smoke item %s (exit %s, %ss)\n' "$task" "$status" "$duration"
 		failed=1
 	fi
 done
