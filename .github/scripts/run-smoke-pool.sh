@@ -41,8 +41,7 @@ run_task() {
 		python3 -m unittest discover -s deploy/link-edge -p 'test_*.py'
 		;;
 	linkprobe-diagnostics)
-		printf 'intentional failure proof for the linkprobe smoke worker\n' >&2
-		return 23
+		go test ./cmd/linkprobe
 		;;
 	core-smoke-selector)
 		# Preserve the former step-level eight-minute bound while running in the pool.
