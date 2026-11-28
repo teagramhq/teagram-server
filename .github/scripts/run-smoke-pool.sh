@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly worker_count=2
+readonly worker_count=3
 tasks=(
+	smoke-diagnostics
+	link-edge-rollout-control
 	link-landing
 	web-selector
-	smoke-diagnostics
 	link-edge-identity
 	link-edge-deployment
 	link-edge-control-evidence
 	linkprobe-diagnostics
 	core-smoke-selector
-	link-edge-rollout-control
 )
 
 temp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"

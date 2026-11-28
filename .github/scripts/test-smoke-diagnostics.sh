@@ -34,7 +34,7 @@ require_literal "$script_dir/run-core-smoke-selector.sh" \
   "go test -json -count=1 -timeout 5m -v ./test/e2e -run '^TestSmoke' 2>&1"
 require_literal "$script_dir/run-core-smoke-selector.sh" \
   'report_smoke_failure_diagnostics "$status" smoke <<<"$output" || true'
-require_literal "$script_dir/run-smoke-pool.sh" 'readonly worker_count=2'
+require_literal "$script_dir/run-smoke-pool.sh" 'readonly worker_count=3'
 require_literal "$script_dir/run-smoke-pool.sh" \
   'TG_PGTEST_CONTAINER_NAME=tg-test-pg-smoke-diagnostics'
 require_literal "$script_dir/run-smoke-pool.sh" \
