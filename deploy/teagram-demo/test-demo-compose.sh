@@ -2863,6 +2863,7 @@ BASH
 )
 
 python3 "$SCRIPT_DIR/test-validate-env.py"
+python3 "$SCRIPT_DIR/test-fragment-link-host.py"
 if [[ "$EUID" -eq 0 ]] || sudo -n true >/dev/null 2>&1; then
   "$SCRIPT_DIR/test-identity-import.sh"
 else
