@@ -11,6 +11,7 @@ on:
       - 'internal/config/**'
       - 'internal/demo/**'
       - 'internal/discovery/**'
+      - 'internal/fragmentlink/**'
       - 'internal/keycrypt/**'
       - 'internal/linklanding/**'
       - 'internal/mtproto/**'
