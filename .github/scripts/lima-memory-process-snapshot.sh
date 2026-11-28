@@ -342,7 +342,7 @@ lima_memory_sample_mapping_loop() {
 }
 
 lima_memory_mapping_spike_delta_bytes() {
-  local mapping_spike_delta_bytes=${LIMA_MEMORY_MAPPING_SPIKE_DELTA_BYTES:-196608}
+  local mapping_spike_delta_bytes=${LIMA_MEMORY_MAPPING_SPIKE_DELTA_BYTES:-163840}
   if [[ ! $mapping_spike_delta_bytes =~ ^[0-9]+$ ]]; then
     printf 'mapping spike delta must be a nonnegative integer\n' >&2
     return 1

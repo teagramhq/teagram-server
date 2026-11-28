@@ -420,8 +420,8 @@ if ! mapping_spike_delta_bytes=$(lima_memory_mapping_spike_delta_bytes); then
   printf 'mapping spike delta default helper is unavailable\n' >&2
   exit 1
 fi
-if [[ $mapping_spike_delta_bytes != 196608 ]]; then
-  printf 'mapping spike delta default = %s, want 196608 bytes\n' "$mapping_spike_delta_bytes" >&2
+if [[ $mapping_spike_delta_bytes != 163840 ]]; then
+  printf 'mapping spike delta default = %s, want 163840 bytes\n' "$mapping_spike_delta_bytes" >&2
   exit 1
 fi
 cat >"$mapping_guard_typical" <<'EOF'
@@ -452,6 +452,21 @@ EOF
 if ! lima_memory_mapping_capture_check 38649856 31457280 "$mapping_spike_delta_bytes" 131072 \
   "$mapping_guard_typical" "$mapping_guard_spike"; then
   printf 'mapping capture guard rejected the measured 217088-byte anon increase and matching map delta\n' >&2
+  exit 1
+fi
+cat >"$mapping_guard_typical" <<'EOF'
+mapping_cgroup_alignment_delta_ns=164879
+server_process_anon_bytes=19992576
+mapping_anon_bytes=19886080
+EOF
+cat >"$mapping_guard_spike" <<'EOF'
+mapping_cgroup_alignment_delta_ns=4482345
+server_process_anon_bytes=20172800
+mapping_anon_bytes=20082688
+EOF
+if ! lima_memory_mapping_capture_check 28360704 27963392 "$mapping_spike_delta_bytes" 131072 \
+  "$mapping_guard_typical" "$mapping_guard_spike"; then
+  printf 'mapping capture guard rejected the measured 180224-byte anon increase and matching map delta\n' >&2
   exit 1
 fi
 cat >"$mapping_guard_typical" <<'EOF'
