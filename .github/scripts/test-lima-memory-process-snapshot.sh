@@ -830,4 +830,44 @@ if [[ "$runtime_metrics" != *'"heap_live_bytes":1'* ]] ||
   exit 1
 fi
 
+# A Go runtime sample with no cgroup row within 100 ms is dropped, not fatal:
+# the probe's own final gate still requires at least one paired sample, and a
+# slow shell sampler on a loaded runner must not fail an attempt whose memory
+# stayed within bounds.
+unpaired_prefix="$fixture/unpaired"
+unpaired_error="$unpaired_prefix-error"
+unpaired_file="$unpaired_prefix-runtime.json"
+unpaired_stop="$unpaired_prefix-stop"
+: >"$unpaired_prefix-ready"
+printf '3000000\n' >"$unpaired_prefix-stat-peak"
+printf '1|3000000|0|0|0|3000000|0|0|0|0|0|complete|-|3000000\n' >"$unpaired_prefix-history"
+(
+  curl() {
+    local output=
+    while (($#)); do
+      if [[ "$1" == --output ]]; then
+        output="$2"
+        shift 2
+      else
+        shift
+      fi
+    done
+    printf '{"sample_unix_nano":%s}\n' "$(date +%s%N)" >"$output"
+  }
+  lima_memory_sample_runtime_metrics_loop "$unpaired_prefix-stat-peak" "$unpaired_prefix-history" \
+    "$((512 * 1024))" "$unpaired_prefix-ready" "$unpaired_file" "$unpaired_error" "$unpaired_stop" 0.01
+) &
+unpaired_sampler_pid=$!
+sleep 0.5
+: >"$unpaired_stop"
+if ! wait "$unpaired_sampler_pid"; then
+  [[ -r "$unpaired_error" ]] && cat "$unpaired_error" >&2
+  printf 'runtime sampler failed on a Go sample with no nearby cgroup row\n' >&2
+  exit 1
+fi
+if [[ -e "$unpaired_error" || -e "$unpaired_file" ]]; then
+  printf 'runtime sampler recorded an error or an unpaired sample for a Go sample with no nearby cgroup row\n' >&2
+  exit 1
+fi
+
 printf 'Lima process snapshot fixture passed\n'

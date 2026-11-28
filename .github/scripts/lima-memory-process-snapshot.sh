@@ -609,10 +609,16 @@ lima_memory_sample_runtime_metrics_loop() {
           sleep 0.005
         done
         if [[ -z "$sample_row" ]]; then
+          # The shell sampler can stall past 100 ms on a loaded runner. Drop
+          # this Go sample rather than fail the attempt; the probe still
+          # requires at least one paired sample before it reports a result.
           rm -f -- "$runtime_sample_tmp"
-          printf 'no timestamped cgroup/process sample within 100 ms of Go runtime sample %s\n' \
-            "$runtime_sample_timestamp" >"$error_file"
-          return 1
+          last_runtime_sample_current=$sampled_current
+          if [[ -e "$stop_file" ]]; then
+            return 0
+          fi
+          sleep "$interval_seconds"
+          continue
         fi
         IFS='|' read -r sample_timestamp sample_current _ <<<"$sample_row"
         if [[ ! "$sample_current" =~ ^[0-9]+$ || ! "$sample_timestamp" =~ ^[0-9]+$ ]]; then
