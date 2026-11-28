@@ -1,8 +1,5 @@
 # shellcheck shell=bash
 
-# Pair a Go reading with each new cgroup-current high-water value.
-LIMA_MEMORY_RUNTIME_SAMPLE_INTERVAL_BYTES=1
-
 lima_memory_process_snapshot() {
   local proc_root="$1" cgroup_procs_file="$2" server_pid="$3"
   local pid status_file field value name rss_kib anon_kib rss_bytes anon_bytes membership_snapshot
@@ -358,7 +355,7 @@ lima_memory_mapping_capture_check() {
   local mapping_anon_tolerance_bytes="$4" typical_file="$5" spike_file="$6"
   local typical_server_anon spike_server_anon typical_mapping_anon spike_mapping_anon
   local typical_alignment_delta spike_alignment_delta
-  local server_anon_delta mapping_anon_delta anon_delta_difference
+  local server_anon_delta mapping_anon_delta unexplained_anon_delta
   if [[ ! $memory_peak_bytes =~ ^[0-9]+$ || ! $mapping_typical_bytes =~ ^[0-9]+$ ||
     ! $mapping_spike_delta_bytes =~ ^[0-9]+$ || ! $mapping_anon_tolerance_bytes =~ ^[0-9]+$ ]]; then
     printf 'mapping capture thresholds must be nonnegative integers\n' >&2
@@ -407,11 +404,13 @@ lima_memory_mapping_capture_check() {
       return 1
     fi
     mapping_anon_delta=$((spike_mapping_anon - typical_mapping_anon))
-    anon_delta_difference=$((server_anon_delta - mapping_anon_delta))
-    (( anon_delta_difference < 0 )) && anon_delta_difference=$((-anon_delta_difference))
-    if (( anon_delta_difference > mapping_anon_tolerance_bytes )); then
-      printf 'mapping anon delta was %s bytes for a %s-byte server anon increase (tolerance %s)\n' \
-        "$mapping_anon_delta" "$server_anon_delta" "$mapping_anon_tolerance_bytes" >&2
+    # Other anonymous mappings can release pages between samples. Require the
+    # mapped increase to cover net RssAnon growth without requiring equal totals.
+    if (( mapping_anon_delta + mapping_anon_tolerance_bytes < server_anon_delta )); then
+      unexplained_anon_delta=$((server_anon_delta - mapping_anon_delta))
+      printf 'mapping anon delta was %s bytes, leaving %s bytes of a %s-byte server anon increase unexplained (tolerance %s)\n' \
+        "$mapping_anon_delta" "$unexplained_anon_delta" "$server_anon_delta" \
+        "$mapping_anon_tolerance_bytes" >&2
       return 1
     fi
   fi
@@ -702,6 +701,18 @@ lima_memory_sample_runtime_metrics_loop() {
     fi
     sleep "$interval_seconds"
   done
+}
+
+lima_memory_stop_sampling_workers() {
+  local cgroup_stop_file="$1" cgroup_pid="$2" runtime_stop_file="$3" runtime_pid="$4"
+  if [[ -n "$cgroup_pid" ]]; then
+    : >"$cgroup_stop_file" 2>/dev/null || true
+    wait "$cgroup_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$runtime_pid" ]]; then
+    : >"$runtime_stop_file" 2>/dev/null || true
+    wait "$runtime_pid" 2>/dev/null || true
+  fi
 }
 
 lima_memory_peak_unattributed_bytes() {

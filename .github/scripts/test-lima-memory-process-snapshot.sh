@@ -8,12 +8,15 @@ source "$script_dir/lima-memory-process-snapshot.sh"
 fixture="$(mktemp -d)"
 runtime_request_release=
 runtime_final_request_release=
-runtime_final_request_started=
 runtime_cgroup_stop=
 runtime_stop=
 sample_peak_writer_pid=
 runtime_sampler_pid=
 cgroup_sampler_pid=
+ordered_cgroup_stop=
+ordered_runtime_stop=
+ordered_cgroup_pid=
+ordered_runtime_pid=
 typical_capture_pid=
 typical_ready_file=
 mapping_cgroup_stop=
@@ -29,11 +32,14 @@ cleanup_fixture() {
   [[ -n ${runtime_final_request_release:-} ]] && : >"$runtime_final_request_release" 2>/dev/null || true
   [[ -n ${runtime_cgroup_stop:-} ]] && : >"$runtime_cgroup_stop" 2>/dev/null || true
   [[ -n ${runtime_stop:-} ]] && : >"$runtime_stop" 2>/dev/null || true
+  [[ -n ${ordered_cgroup_stop:-} ]] && : >"$ordered_cgroup_stop" 2>/dev/null || true
+  [[ -n ${ordered_runtime_stop:-} ]] && : >"$ordered_runtime_stop" 2>/dev/null || true
   [[ -n ${typical_ready_file:-} ]] && printf '1\n' >"$typical_ready_file" 2>/dev/null || true
   [[ -n ${mapping_worker_release:-} ]] && : >"$mapping_worker_release" 2>/dev/null || true
   [[ -n ${mapping_worker_stop:-} ]] && : >"$mapping_worker_stop" 2>/dev/null || true
   [[ -n ${mapping_cgroup_stop:-} ]] && : >"$mapping_cgroup_stop" 2>/dev/null || true
   for pid in "${sample_peak_writer_pid:-}" "${runtime_sampler_pid:-}" "${cgroup_sampler_pid:-}" \
+    "${ordered_cgroup_pid:-}" "${ordered_runtime_pid:-}" \
     "${typical_capture_pid:-}" "${mapping_worker_pid:-}" "${mapping_cgroup_sampler_pid:-}" \
     "${unpaired_sampler_pid:-}"; do
     if [[ -n $pid ]]; then
@@ -534,7 +540,7 @@ if mapping_guard_report=$(lima_memory_mapping_capture_check 2500000 1000000 2621
   printf 'mapping capture guard accepted unchanged mappings for a 256 KiB server anon increase\n' >&2
   exit 1
 fi
-if [[ $mapping_guard_report != *'mapping anon delta was 0 bytes for a 262144-byte server anon increase'* ]]; then
+if [[ $mapping_guard_report != *'mapping anon delta was 0 bytes, leaving 262144 bytes of a 262144-byte server anon increase unexplained'* ]]; then
   printf 'mapping capture guard unchanged-map report = %s, want the unexplained server anon increase\n' \
     "$mapping_guard_report" >&2
   exit 1
@@ -549,7 +555,7 @@ if mapping_guard_report=$(lima_memory_mapping_capture_check 2500000 1000000 5000
   printf 'mapping capture guard accepted a server anon spike not accounted for by map anon RSS\n' >&2
   exit 1
 fi
-if [[ $mapping_guard_report != *'mapping anon delta was 140000 bytes for a 600000-byte server anon increase'* ]]; then
+if [[ $mapping_guard_report != *'mapping anon delta was 140000 bytes, leaving 460000 bytes of a 600000-byte server anon increase unexplained'* ]]; then
   printf 'mapping capture guard map report = %s, want measured mapping delta mismatch\n' \
     "$mapping_guard_report" >&2
   exit 1
@@ -564,6 +570,26 @@ if ! lima_memory_mapping_capture_check 2500000 1000000 500000 100000 \
   printf 'mapping capture guard rejected a measured map delta matching the server anon increase\n' >&2
   exit 1
 fi
+cat >"$mapping_guard_typical" <<'EOF'
+mapping_cgroup_alignment_delta_ns=5188561
+server_process_anon_bytes=19410944
+mapping_anon_bytes=19329024
+EOF
+cat >"$mapping_guard_spike" <<'EOF'
+mapping_cgroup_alignment_delta_ns=12728572
+server_process_anon_bytes=19681280
+mapping_anon_bytes=20131840
+EOF
+if ! lima_memory_mapping_capture_check 35110912 31457280 163840 131072 \
+  "$mapping_guard_typical" "$mapping_guard_spike"; then
+  printf 'mapping capture guard rejected mapping growth that covers the server anon increase despite concurrent release\n' >&2
+  exit 1
+fi
+cat >"$mapping_guard_spike" <<'EOF'
+mapping_cgroup_alignment_delta_ns=50000000
+server_process_anon_bytes=1600000
+mapping_anon_bytes=1450000
+EOF
 sed -i 's/mapping_cgroup_alignment_delta_ns=50000000/mapping_cgroup_alignment_delta_ns=100000001/' \
   "$mapping_guard_spike"
 if mapping_guard_report=$(lima_memory_mapping_capture_check 2500000 1000000 500000 100000 \
@@ -643,6 +669,32 @@ if ! lima_memory_process_attribution_check 10 3000000 complete -; then
   exit 1
 fi
 
+# Stop the cgroup worker before the runtime worker so its final high-water row
+# is visible to the runtime flush rather than being recorded after shutdown.
+ordered_cgroup_stop="$fixture/ordered-cgroup-stop"
+ordered_runtime_stop="$fixture/ordered-runtime-stop"
+ordered_peak_file="$fixture/ordered-stat-peak"
+ordered_pair_file="$fixture/ordered-runtime-pair"
+printf '2500000\n' >"$ordered_peak_file"
+(
+  while [[ ! -e "$ordered_cgroup_stop" ]]; do sleep 0.005; done
+  printf '3200000\n' >"$ordered_peak_file"
+) &
+ordered_cgroup_pid=$!
+(
+  while [[ ! -e "$ordered_runtime_stop" ]]; do sleep 0.005; done
+  cat "$ordered_peak_file" >"$ordered_pair_file"
+) &
+ordered_runtime_pid=$!
+lima_memory_stop_sampling_workers "$ordered_cgroup_stop" "$ordered_cgroup_pid" \
+  "$ordered_runtime_stop" "$ordered_runtime_pid"
+ordered_cgroup_pid=
+ordered_runtime_pid=
+if [[ $(<"$ordered_pair_file") != 3200000 ]]; then
+  printf 'runtime shutdown paired a stale cgroup current instead of the final high-water row\n' >&2
+  exit 1
+fi
+
 runtime_cgroup="$fixture/runtime-cgroup"
 runtime_prefix="$fixture/runtime-sample"
 runtime_ready="$fixture/runtime-ready"
@@ -694,7 +746,7 @@ curl() {
 }
 
 lima_memory_sample_runtime_metrics_loop "$runtime_prefix-stat-peak" "$runtime_prefix-history" \
-  "$LIMA_MEMORY_RUNTIME_SAMPLE_INTERVAL_BYTES" "$runtime_ready" "$runtime_file" \
+  1 "$runtime_ready" "$runtime_file" \
   "$runtime_error" "$runtime_stop" 0.01 &
 runtime_sampler_pid=$!
 for _ in $(seq 200); do
@@ -888,7 +940,7 @@ export unpaired_history unpaired_calls unpaired_retry_started unpaired_stop
     printf '{"sample_unix_nano":%s,"heap_live_bytes":1}\n' "$sample_unix_nano" >"$output"
   }
   lima_memory_sample_runtime_metrics_loop "$unpaired_prefix-stat-peak" "$unpaired_history" \
-    "$LIMA_MEMORY_RUNTIME_SAMPLE_INTERVAL_BYTES" "$unpaired_prefix-ready" "$unpaired_file" \
+    1 "$unpaired_prefix-ready" "$unpaired_file" \
     "$unpaired_error" "$unpaired_stop" 0.01
 ) &
 unpaired_sampler_pid=$!
