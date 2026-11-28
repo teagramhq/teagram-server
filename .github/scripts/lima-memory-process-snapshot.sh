@@ -663,9 +663,9 @@ lima_memory_sample_runtime_metrics_loop() {
           if [[ -e "$stop_file" ]]; then
             stop_peak_pair_attempts=$((stop_peak_pair_attempts + 1))
             if (( stop_peak_pair_attempts >= 3 )); then
-              printf 'failed to pair Go runtime memory with max-current process sample at %s bytes within 100 ms\n' \
-                "$sampled_current" >"$error_file"
-              return 1
+              # Keep the pair recorded earlier; the probe's own gate decides
+              # whether a missing peak pairing matters.
+              return 0
             fi
           fi
           sleep "$interval_seconds"

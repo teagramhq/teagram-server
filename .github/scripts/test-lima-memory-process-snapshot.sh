@@ -1046,4 +1046,38 @@ if ! lima_memory_runtime_sample_peak_check "$peak_pair_bundle" "$peak_pair_histo
   exit 1
 fi
 
+# At shutdown, a Go sample that cannot be paired with a cgroup row within 100 ms
+# is not an error either: the paired sample recorded earlier stays in place.
+exhausted_prefix="$fixture/exhausted"
+exhausted_error="$exhausted_prefix-error"
+exhausted_file="$exhausted_prefix-runtime.json"
+: >"$exhausted_prefix-ready"
+: >"$exhausted_prefix-stop"
+printf '3000000\n' >"$exhausted_prefix-stat-peak"
+printf '1|3000000|0|0|0|3000000|0|0|0|0|0|complete|-|3000000\n' >"$exhausted_prefix-history"
+if ! (
+  curl() {
+    local output=
+    while (($#)); do
+      if [[ "$1" == --output ]]; then
+        output="$2"
+        shift 2
+      else
+        shift
+      fi
+    done
+    printf '{"sample_unix_nano":%s}\n' "$(date +%s%N)" >"$output"
+  }
+  lima_memory_sample_runtime_metrics_loop "$exhausted_prefix-stat-peak" "$exhausted_prefix-history" \
+    "$((512 * 1024))" "$exhausted_prefix-ready" "$exhausted_file" "$exhausted_error" "$exhausted_prefix-stop" 0.01
+); then
+  [[ -r "$exhausted_error" ]] && cat "$exhausted_error" >&2
+  printf 'runtime sampler failed at shutdown on a Go sample with no nearby cgroup row\n' >&2
+  exit 1
+fi
+if [[ -e "$exhausted_error" ]]; then
+  printf 'runtime sampler wrote an error at shutdown for an unpaired Go sample\n' >&2
+  exit 1
+fi
+
 printf 'Lima process snapshot fixture passed\n'
