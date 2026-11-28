@@ -274,7 +274,7 @@ lima_memory_queue_mapping_request() {
 
 lima_memory_capture_typical_mapping_baseline() {
   local sample_prefix="$1" history_file="$2" websocket_ready_file="$3" mapping_ready_file="$4"
-  local websocket_ready_timestamp= sample_row=
+  local websocket_ready_timestamp='' sample_row=''
 
   for _ in {1..500}; do
     if [[ -r "$websocket_ready_file" ]]; then
@@ -342,7 +342,7 @@ lima_memory_sample_mapping_loop() {
 }
 
 lima_memory_mapping_spike_delta_bytes() {
-  local mapping_spike_delta_bytes=${LIMA_MEMORY_MAPPING_SPIKE_DELTA_BYTES:-262144}
+  local mapping_spike_delta_bytes=${LIMA_MEMORY_MAPPING_SPIKE_DELTA_BYTES:-196608}
   if [[ ! $mapping_spike_delta_bytes =~ ^[0-9]+$ ]]; then
     printf 'mapping spike delta must be a nonnegative integer\n' >&2
     return 1

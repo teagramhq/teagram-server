@@ -61,7 +61,9 @@ fi
 printf '%s\n' "$typical_post_ready_row" >>"$typical_history"
 printf '150\n' >"$typical_ready_file"
 for _ in $(seq 100); do
-  [[ -e "$typical_prefix-mappings-typical-request" ]] && break
+  if [[ -e "$typical_prefix-mappings-typical-request" && -e "$typical_mapping_ready" ]]; then
+    break
+  fi
   sleep 0.01
 done
 if [[ ! -r "$typical_prefix-mappings-typical-request" ]] ||
@@ -418,10 +420,46 @@ if ! mapping_spike_delta_bytes=$(lima_memory_mapping_spike_delta_bytes); then
   printf 'mapping spike delta default helper is unavailable\n' >&2
   exit 1
 fi
-if [[ $mapping_spike_delta_bytes != 262144 ]]; then
-  printf 'mapping spike delta default = %s, want 262144 bytes\n' "$mapping_spike_delta_bytes" >&2
+if [[ $mapping_spike_delta_bytes != 196608 ]]; then
+  printf 'mapping spike delta default = %s, want 196608 bytes\n' "$mapping_spike_delta_bytes" >&2
   exit 1
 fi
+cat >"$mapping_guard_typical" <<'EOF'
+mapping_cgroup_alignment_delta_ns=144270
+server_process_anon_bytes=18251776
+mapping_anon_bytes=18161664
+EOF
+cat >"$mapping_guard_spike" <<'EOF'
+mapping_cgroup_alignment_delta_ns=26099745
+server_process_anon_bytes=18477056
+mapping_anon_bytes=18395136
+EOF
+if ! lima_memory_mapping_capture_check 33447936 31457280 "$mapping_spike_delta_bytes" 131072 \
+  "$mapping_guard_typical" "$mapping_guard_spike"; then
+  printf 'mapping capture guard rejected the measured 225280-byte anon increase and matching map delta\n' >&2
+  exit 1
+fi
+cat >"$mapping_guard_typical" <<'EOF'
+mapping_cgroup_alignment_delta_ns=10625030
+server_process_anon_bytes=19599360
+mapping_anon_bytes=19501056
+EOF
+cat >"$mapping_guard_spike" <<'EOF'
+mapping_cgroup_alignment_delta_ns=8422339
+server_process_anon_bytes=19816448
+mapping_anon_bytes=19726336
+EOF
+if ! lima_memory_mapping_capture_check 38649856 31457280 "$mapping_spike_delta_bytes" 131072 \
+  "$mapping_guard_typical" "$mapping_guard_spike"; then
+  printf 'mapping capture guard rejected the measured 217088-byte anon increase and matching map delta\n' >&2
+  exit 1
+fi
+cat >"$mapping_guard_typical" <<'EOF'
+mapping_cgroup_alignment_delta_ns=25000000
+server_process_anon_bytes=1000000
+mapping_anon_bytes=900000
+EOF
+: >"$mapping_guard_spike"
 mapping_actual_typical="$fixture/guard-actual-typical"
 mapping_actual_spike="$fixture/guard-actual-spike"
 cat >"$mapping_actual_typical" <<'EOF'
