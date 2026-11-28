@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly worker_count=4
+readonly worker_count=2
 tasks=(
 	link-landing
 	web-selector

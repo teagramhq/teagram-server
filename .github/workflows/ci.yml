@@ -4204,7 +4204,7 @@ jobs:
           bash -n .github/scripts/run-smoke-pool.sh .github/scripts/run-core-smoke-selector.sh
           shellcheck .github/scripts/run-smoke-pool.sh .github/scripts/run-core-smoke-selector.sh
 
-      - name: Run isolated smokes in a four-worker pool
+      - name: Run isolated smokes in a two-worker pool
         run: bash .github/scripts/run-smoke-pool.sh
 
   test-migrations:
