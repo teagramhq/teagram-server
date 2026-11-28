@@ -25,7 +25,7 @@ Nothing secret is in the repository.
 
 | Path | Mode | Contents |
 | --- | --- | --- |
-| `/var/lib/teagram-demo/lima.env` | root:root 0600 | `POSTGRES_PASSWORD`, `TG_PUBLIC_LINK_PREFIX`, `TG_AUTHKEY_ENC_KEY`, `TEAGRAM_DEMO_TURNSTILE_SITE_KEY`, the bootstrap `TEAGRAM_DEMO_IMAGE_REF` (`name@sha256:`), and the `TG_RSA_KEY_FINGERPRINT` written by identity import. Once present, `.state/teagram-demo/active-release.json` selects the validated active image on boot. |
+| `/var/lib/teagram-demo/lima.env` | root:root 0600 | `POSTGRES_PASSWORD`, `TG_PUBLIC_LINK_PREFIX`, `TG_FRAGMENT_LINK_HOST`, `TG_AUTHKEY_ENC_KEY`, `TEAGRAM_DEMO_TURNSTILE_SITE_KEY`, the bootstrap `TEAGRAM_DEMO_IMAGE_REF` (`name@sha256:`), and the `TG_RSA_KEY_FINGERPRINT` written by identity import. Once present, `.state/teagram-demo/active-release.json` selects the validated active image on boot. |
 | `/var/lib/teagram-demo/secrets/` | root:root 0700 | Directory. |
 | `.../secrets/turnstile-secret-key` | root:65532 0440 | Siteverify secret, readable by the server uid through its group. |
 | `.../secrets/turnstile-qa-bypass-token` | root:65532 0440 | QA bypass token, readable by the server uid through its group. |

@@ -43,6 +43,11 @@ class ValidateEnvTurnstileTests(unittest.TestCase):
     def test_missing_signin_flag_keeps_false_default(self) -> None:
         self.validate(self.values)
 
+    def test_fragment_link_host_is_fixed_for_demo(self) -> None:
+        self.validate({**self.values, "TG_FRAGMENT_LINK_HOST": "demo.teagram.io"})
+        with self.assertRaises(SystemExit):
+            self.validate({**self.values, "TG_FRAGMENT_LINK_HOST": "server.teagram.io"})
+
     def test_browser_only_is_required(self) -> None:
         values = {key: value for key, value in self.values.items() if key != "TG_WEBSOCKET_BROWSER_ONLY"}
         with self.assertRaises(SystemExit):
@@ -86,6 +91,21 @@ class ValidateEnvTurnstileTests(unittest.TestCase):
     def test_unknown_environment_setting_is_rejected(self) -> None:
         with self.assertRaises(SystemExit):
             self.validate({**self.values, "TG_UNAPPROVED_SETTING": "true"})
+
+    def test_lima_fragment_link_host_is_required_and_fixed(self) -> None:
+        values = {
+            "POSTGRES_PASSWORD": "a" * 64,
+            "TG_PUBLIC_LINK_PREFIX": "https://demo.teagram.io/",
+            "TG_AUTHKEY_ENC_KEY": "b" * 64,
+            "TEAGRAM_DEMO_TURNSTILE_SITE_KEY": "fixture-site-key",
+            "TEAGRAM_DEMO_IMAGE_REF": "teagramd@sha256:" + "c" * 64,
+        }
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                VALIDATOR.validate_lima_values(values)
+            with self.assertRaises(SystemExit):
+                VALIDATOR.validate_lima_values({**values, "TG_FRAGMENT_LINK_HOST": "server.teagram.io"})
+            VALIDATOR.validate_lima_values({**values, "TG_FRAGMENT_LINK_HOST": "demo.teagram.io"})
 
 
 if __name__ == "__main__":
