@@ -36,7 +36,7 @@ python3() {
   if [[ ${1:-} == "$DEMO_SCRIPT_DIR/validate-env.py" ]]; then
     local env_file
     if [[ ${2:-} == --lima ]]; then env_file=$3; else env_file=$2; fi
-    rg -Fqx -- 'TG_FRAGMENT_LINK_HOST=demo.teagram.io' "$env_file" || {
+    command grep -Fqx -- 'TG_FRAGMENT_LINK_HOST=demo.teagram.io' "$env_file" || {
       printf 'fragment-link host was missing when validation ran\n' >&2
       return 1
     }

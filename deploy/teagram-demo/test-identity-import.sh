@@ -29,6 +29,7 @@ REAL_LN=$(command -v ln)
 mkdir -p "$TEST_SCRIPT_DIR/lima" "$MOCK_BIN"
 cp "$SCRIPT_DIR/init-demo.sh" "$TEST_INIT"
 cp "$SCRIPT_DIR/demo-common.sh" "$TEST_SCRIPT_DIR/demo-common.sh"
+cp "$SCRIPT_DIR/update-fragment-link-host.py" "$TEST_SCRIPT_DIR/update-fragment-link-host.py"
 cp "$SCRIPT_DIR/validate-env.py" "$TEST_SCRIPT_DIR/validate-env.py"
 cp "$SCRIPT_DIR/haproxy.cfg" "$TEST_SCRIPT_DIR/haproxy.cfg"
 cp "$SCRIPT_DIR/render-haproxy-config.py" "$TEST_SCRIPT_DIR/render-haproxy-config.py"
