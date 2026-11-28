@@ -11,6 +11,9 @@ import (
 	"github.com/teagramhq/teagram-server/internal/fragmentlink"
 )
 
+// fragmentLink builds a bearer link from the operator-configured landing
+// origin and server host. Do not derive either value from request Host or
+// Origin headers; see the v1 fragment invite threat model in docs/security.md.
 func (h *handlers) fragmentLink(target fragmentlink.Link) (string, error) {
 	target.Host = h.fragmentLinkHost
 	code, err := fragmentlink.Encode(target)
@@ -54,6 +57,9 @@ func (h *handlers) channelInviteHashFromLink(value string) (string, bool) {
 	return base64.RawURLEncoding.EncodeToString(target.Hash), true
 }
 
+// fragmentLinkFragment validates a v1 URL's shape, not its landing origin.
+// The encoded server host and the revocation handler's channel authorization
+// are the relevant checks; the server never fetches the URL.
 func fragmentLinkFragment(value string) (string, bool) {
 	if strings.HasPrefix(value, "#~") {
 		return value, true
