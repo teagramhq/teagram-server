@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TextIO
 
 
@@ -57,6 +58,9 @@ SENSITIVE_FIELD = re.compile(
     r"(?:\[\]\s*(?:byte|uint8)|\[\s*\d+\s*\]\s*uint8)\s*\{[^}]*\}|"
     r"[^,\n;)}\]]+)",
     re.S,
+)
+SOURCE_LITERAL_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_.-])([a-z0-9.-]+)(?![A-Za-z0-9_.-])"
 )
 ASSERTION_CALL = re.compile(r"\bt\.(?:Error|Errorf|Fatal|Fatalf)\s*\(")
 FUNCTION_DECL = re.compile(
@@ -111,6 +115,18 @@ class SourceTree:
     source_lines: dict[str, list[str]]
     code_lines: dict[str, list[str]]
     functions: tuple[SourceFunction, ...]
+
+    @cached_property
+    def source_literal_locations(self) -> dict[str, tuple[tuple[str, int], ...]]:
+        locations: dict[str, list[tuple[str, int]]] = {}
+        for path in self.paths:
+            for line_number, source_line in enumerate(self.source_lines[path], start=1):
+                for literal in source_string_literals(source_line):
+                    for match in SOURCE_LITERAL_TOKEN.finditer(literal):
+                        locations.setdefault(match.group(1), []).append(
+                            (path, line_number)
+                        )
+        return {literal: tuple(matches) for literal, matches in locations.items()}
 
 
 @dataclass(frozen=True)
@@ -583,30 +599,14 @@ def source_location(tree: SourceTree, path: str, line_number: int) -> SourceLoca
     return SourceLocation(path, line_number, function.name, lines[line_number - 1])
 
 
-def source_literal_count(source_line: str, value: str) -> int:
-    delimited_value = re.compile(
-        rf"(?<![A-Za-z0-9_.-]){re.escape(value)}(?![A-Za-z0-9_.-])"
-    )
-    return sum(
-        len(list(delimited_value.finditer(literal)))
-        for literal in source_string_literals(source_line)
-    )
-
-
 def resolve_literal(tree: SourceTree, literal: str) -> SourceLocation | None:
     if not re.fullmatch(r"[a-z0-9.-]+", literal):
         return None
-    matches: list[SourceLocation] = []
-    for path in tree.paths:
-        for line_number, source_line in enumerate(tree.source_lines[path], 1):
-            count = source_literal_count(source_line, literal)
-            if not count:
-                continue
-            location = source_location(tree, path, line_number)
-            if location is None:
-                return None
-            matches.extend([location] * count)
-    return matches[0] if len(matches) == 1 else None
+    matches = tree.source_literal_locations.get(literal, ())
+    if len(matches) != 1:
+        return None
+    path, line_number = matches[0]
+    return source_location(tree, path, line_number)
 
 
 def source_calls_on_line(tree: SourceTree, path: str, line_number: int) -> list[SourceCall]:
@@ -1055,6 +1055,21 @@ def mapped_assertion(
         return None
     binding = scenario_binding(tree, scenario)
     if binding is None:
+        return None
+    return mapped_assertion_from_tree(
+        tree, scenario, parsed, reported_location, sha, binding
+    )
+
+
+def mapped_assertion_from_tree(
+    tree: SourceTree,
+    scenario: str,
+    parsed: tuple[str, str | None] | None,
+    reported_location: tuple[str, int],
+    sha: str,
+    binding: ScenarioBinding,
+) -> str | None:
+    if sha == "unavailable" or parsed is None:
         return None
     first_id, second_id = parsed
     first = resolve_literal(tree, first_id)
