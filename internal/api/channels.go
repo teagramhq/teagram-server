@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -1503,11 +1504,16 @@ const legacyInviteLinkPrefix = "https://t.me/+"
 // directly from the buffer.
 const revokeExportedChatInviteTypeID = 0x13db322c
 
+// The configured link prefix is at most 262 bytes; leave generous headroom for
+// generated v1 and legacy links while bounding string conversion and parsing.
+const maxRevokeExportedChatInviteInputBytes = 4096
+
 // revokeExportedChatInviteRequest carries the decoded request for
 // messages.revokeExportedChatInvite.
 type revokeExportedChatInviteRequest struct {
-	Peer tg.InputPeerClass
-	Hash string
+	Peer        tg.InputPeerClass
+	Hash        []byte
+	HashTooLong bool
 }
 
 func (r *revokeExportedChatInviteRequest) Decode(b *bin.Buffer) error {
@@ -1519,12 +1525,45 @@ func (r *revokeExportedChatInviteRequest) Decode(b *bin.Buffer) error {
 		return err
 	}
 	r.Peer = peer
-	h, err := b.String()
+	hash, tooLong, err := decodeRevokeExportedChatInviteHash(b)
 	if err != nil {
 		return err
 	}
-	r.Hash = h
+	r.Hash = hash
+	r.HashTooLong = tooLong
 	return nil
+}
+
+func decodeRevokeExportedChatInviteHash(b *bin.Buffer) ([]byte, bool, error) {
+	data := b.Buf
+	if len(data) == 0 {
+		return nil, false, io.ErrUnexpectedEOF
+	}
+	headerLength := 1
+	length := int(data[0])
+	if data[0] == 254 {
+		headerLength = 4
+		if len(data) < headerLength {
+			return nil, false, io.ErrUnexpectedEOF
+		}
+		length = int(data[1]) | int(data[2])<<8 | int(data[3])<<16
+	} else if length > 253 {
+		if len(data) < length+1 {
+			return nil, false, io.ErrUnexpectedEOF
+		}
+		return nil, false, &bin.InvalidLengthError{Length: length, Where: "string"}
+	}
+
+	valueLength := headerLength + length
+	encodedLength := (valueLength + 3) &^ 3
+	if len(data) < encodedLength {
+		return nil, false, io.ErrUnexpectedEOF
+	}
+	b.Skip(encodedLength)
+	if length > maxRevokeExportedChatInviteInputBytes {
+		return nil, true, nil
+	}
+	return data[headerLength:valueLength], false, nil
 }
 
 // handleExportChatInvite serves messages.exportChatInvite for a channel.
@@ -1700,7 +1739,19 @@ func (h *handlers) handleRevokeExportedChatInvite(r *mtproto.Request) (bin.Encod
 		return nil, errPeerIDInvalid
 	}
 
-	hash := req.Hash
+	member, found, err := h.store.ChannelMemberOf(r.Ctx, channelID, r.UserID)
+	if err != nil {
+		h.log.Error("revoke exported chat invite membership", "channel_id", channelID, "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
+	if !found || member.Role < 1 || member.Banned(time.Now()) {
+		return nil, errPeerIDInvalid
+	}
+	if req.HashTooLong {
+		return &tg.BoolTrue{}, nil
+	}
+
+	hash := string(req.Hash)
 	if fragmentHash, ok := h.channelInviteHashFromLink(hash); ok {
 		hash = fragmentHash
 	} else {
@@ -1715,15 +1766,6 @@ func (h *handlers) handleRevokeExportedChatInvite(r *mtproto.Request) (bin.Encod
 				}
 			}
 		}
-	}
-
-	member, found, err := h.store.ChannelMemberOf(r.Ctx, channelID, r.UserID)
-	if err != nil {
-		h.log.Error("revoke exported chat invite membership", "channel_id", channelID, "user_id", r.UserID, "err", err)
-		return nil, errInternal
-	}
-	if !found || member.Role < 1 || member.Banned(time.Now()) {
-		return nil, errPeerIDInvalid
 	}
 
 	if err = h.store.RevokeChannelInvite(r.Ctx, hash, channelID); err != nil {

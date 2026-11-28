@@ -3660,6 +3660,35 @@ func TestRevokeExportedChatInviteAcceptsOnlyConfiguredAndLegacyLinks(t *testing.
 		})
 	}
 
+	t.Run("v1 link with configured non-default server host", func(t *testing.T) {
+		const fragmentHost = "community.example.test"
+		exported, err := api.ExportChatInviteWithFragmentLinkHostForTest(s, creator.ID, &tg.MessagesExportChatInviteRequest{
+			Peer: api.InputPeerChannel(creator.ID, ch.ID),
+		}, prefixA, fragmentHost)
+		if err != nil {
+			t.Fatalf("export: %v", err)
+		}
+		invite, ok := exported.(*tg.ChatInviteExported)
+		if !ok {
+			t.Fatalf("export response = %T, want *tg.ChatInviteExported", exported)
+		}
+		target := decodeGeneratedFragmentLink(t, invite.Link)
+		if target.Type != fragmentlink.TypeJoinChat || target.Host != fragmentHost {
+			t.Fatalf("channel invite target = %#v, want join chat host %q", target, fragmentHost)
+		}
+		hash := base64.RawURLEncoding.EncodeToString(target.Hash)
+		if _, err := api.RevokeExportedChatInviteWithFragmentLinkHostForTest(s, creator.ID, ch.ID, invite.Link, prefixA, fragmentHost); err != nil {
+			t.Fatalf("revoke configured-host v1 link: %v", err)
+		}
+		importer, err := s.CreateUser(ctx, "+15551294820")
+		if err != nil {
+			t.Fatalf("create importer: %v", err)
+		}
+		if _, err := api.ImportChatInviteForTest(s, importer.ID, &tg.MessagesImportChatInviteRequest{Hash: hash}, prefixA); rpcMessage(t, err) != "PEER_ID_INVALID" {
+			t.Fatalf("import after configured-host revoke: got %v, want PEER_ID_INVALID", err)
+		}
+	})
+
 	exported, err := api.ExportChatInviteForTest(s, creator.ID, &tg.MessagesExportChatInviteRequest{
 		Peer: api.InputPeerChannel(creator.ID, ch.ID),
 	}, prefixA)
@@ -3752,6 +3781,12 @@ func TestRevokeExportedChatInviteV1URLShapes(t *testing.T) {
 			name: "raw percent-encoded fragment",
 			formatLink: func(fragment string) string {
 				return prefix + strings.Replace(fragment, "#~", "#%7E", 1)
+			},
+		},
+		{
+			name: "oversized malformed link",
+			formatLink: func(string) string {
+				return strings.Repeat("x", 4097)
 			},
 		},
 	}
@@ -3855,6 +3890,10 @@ func TestRevokeExportedChatInviteRejectsNonAdmin(t *testing.T) {
 	_, err = api.RevokeExportedChatInviteForTest(s, member.ID, ch.ID, hash)
 	if msg := rpcMessage(t, err); msg != "PEER_ID_INVALID" {
 		t.Fatalf("member revoke: got %s, want PEER_ID_INVALID", msg)
+	}
+	_, err = api.RevokeExportedChatInviteForTest(s, member.ID, ch.ID, strings.Repeat("x", 1<<20))
+	if msg := rpcMessage(t, err); msg != "PEER_ID_INVALID" {
+		t.Fatalf("member revoke with oversized link: got %s, want PEER_ID_INVALID", msg)
 	}
 	banChannelMember(t, context.Background(), dsn, ch.ID, creator.ID, time.Now().Add(time.Hour))
 	if _, err := api.RevokeExportedChatInviteForTest(s, creator.ID, ch.ID, hash); err == nil {

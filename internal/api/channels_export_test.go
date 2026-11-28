@@ -222,6 +222,14 @@ func RevokeExportedChatInviteForTest(s *store.Store, userID, channelID int64, ha
 	return revokeExportedChatInviteForTest(testHandlers(s, linkPrefixes...), userID, channelID, hash)
 }
 
+// RevokeExportedChatInviteWithFragmentLinkHostForTest invokes the revoke
+// handler with an explicit v1 link host.
+func RevokeExportedChatInviteWithFragmentLinkHostForTest(s *store.Store, userID, channelID int64, hash, linkPrefix, fragmentLinkHost string) (bin.Encoder, error) {
+	h := testHandlers(s, linkPrefix)
+	h.fragmentLinkHost = fragmentLinkHost
+	return revokeExportedChatInviteForTest(h, userID, channelID, hash)
+}
+
 // RevokeExportedChatInviteWithLoggerForTest invokes the revoke handler with a
 // test logger so failures can be checked for credential disclosure.
 func RevokeExportedChatInviteWithLoggerForTest(s *store.Store, userID, channelID int64, hash string, logger *slog.Logger, linkPrefixes ...string) (bin.Encoder, error) {
