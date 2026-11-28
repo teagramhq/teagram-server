@@ -87,6 +87,7 @@ finish() {
 
   local runtime_sample=unavailable runtime_sample_current=unknown runtime_gc_cpu_fraction=unknown
   local runtime_cgroup_sample_unix_nano=unknown runtime_sample_alignment_delta_ns=unknown runtime_cgroup_sample='' runtime_bundle=''
+  local runtime_peak_alignment_delta_ns=unknown runtime_peak_current_gap_bytes=unknown
   local runtime_cgroup_anon_bytes=unknown runtime_cgroup_file_bytes=unknown runtime_cgroup_kernel_bytes=unknown
   local runtime_cgroup_peak_bytes=unknown runtime_timestamp
   local runtime_process_attribution=unmatched runtime_process_incomplete_pids=unknown
@@ -174,10 +175,18 @@ finish() {
         memory_peak_unattributed_bytes=$(lima_memory_peak_unattributed_bytes \
           "$peak_bytes" "$process_sample_peak_bytes") || memory_peak_unattributed_bytes=unknown
       fi
+      if [[ $runtime_timestamp =~ ^[0-9]+$ && $process_sample_unix_nano =~ ^[0-9]+$ ]]; then
+        runtime_peak_alignment_delta_ns=$((runtime_timestamp - process_sample_unix_nano))
+        (( runtime_peak_alignment_delta_ns < 0 )) && runtime_peak_alignment_delta_ns=$((-runtime_peak_alignment_delta_ns))
+      fi
+      if [[ $sample_current_bytes =~ ^[0-9]+$ && $process_sample_peak_bytes =~ ^[0-9]+$ ]]; then
+        runtime_peak_current_gap_bytes=$((process_sample_peak_bytes - sample_current_bytes))
+        (( runtime_peak_current_gap_bytes < 0 )) && runtime_peak_current_gap_bytes=$((-runtime_peak_current_gap_bytes))
+      fi
     fi
-    printf 'LIMA_MEMORY_PROBE result=%s attempt=%s/%s phase=%s uploads=%s image=%s image_id=%s revision=%s gomemlimit=%s websocket_listener=127.0.0.1:2446 websocket_origin=https://web.teagram.io websocket_browser_only=false peak_mib=%s peak_bytes=%s memory_peak_unattributed_bytes=%s memory_peak_above_go_sample_bytes=%s memory_stat_sample_interval_ms=%s memory_stat_sample_unix_nano=%s memory_runtime_sample_alignment_delta_ns=%s memory_stat_sample_peak_bytes=%s memory_stat_sample_current_bytes=%s memory_stat_anon_bytes=%s memory_stat_file_bytes=%s memory_stat_kernel_bytes=%s memory_max_bytes=%s metrics_source=%s max_events=%s oom=%s oom_kill=%s memory_process_sample_unix_nano=%s memory_process_sample_peak_bytes=%s memory_process_sample_memory_peak_bytes=%s memory_process_stat_anon_bytes=%s memory_process_stat_file_bytes=%s memory_process_stat_kernel_bytes=%s memory_process_attribution=%s memory_process_incomplete_pids=%s server_process_pid=%s server_process_rss_bytes=%s server_process_anon_bytes=%s photo_worker_process_count=%s photo_worker_processes=%s go_paired_process_attribution=%s go_paired_process_incomplete_pids=%s\n' \
+    printf 'LIMA_MEMORY_PROBE result=%s attempt=%s/%s phase=%s uploads=%s image=%s image_id=%s revision=%s gomemlimit=%s websocket_listener=127.0.0.1:2446 websocket_origin=https://web.teagram.io websocket_browser_only=false peak_mib=%s peak_bytes=%s memory_peak_unattributed_bytes=%s memory_peak_above_go_sample_bytes=%s memory_stat_sample_interval_ms=%s memory_stat_sample_unix_nano=%s memory_runtime_sample_alignment_delta_ns=%s memory_runtime_peak_alignment_delta_ns=%s memory_runtime_peak_current_gap_bytes=%s memory_stat_sample_peak_bytes=%s memory_stat_sample_current_bytes=%s memory_stat_anon_bytes=%s memory_stat_file_bytes=%s memory_stat_kernel_bytes=%s memory_max_bytes=%s metrics_source=%s max_events=%s oom=%s oom_kill=%s memory_process_sample_unix_nano=%s memory_process_sample_peak_bytes=%s memory_process_sample_memory_peak_bytes=%s memory_process_stat_anon_bytes=%s memory_process_stat_file_bytes=%s memory_process_stat_kernel_bytes=%s memory_process_attribution=%s memory_process_incomplete_pids=%s server_process_pid=%s server_process_rss_bytes=%s server_process_anon_bytes=%s photo_worker_process_count=%s photo_worker_processes=%s go_paired_process_attribution=%s go_paired_process_incomplete_pids=%s\n' \
       "$([[ $status -eq 0 ]] && printf passed || printf failed)" "${LIMA_MEMORY_PROBE_ATTEMPT:-1}" "$LIMA_MEMORY_PROBE_ATTEMPTS" "$PROBE_PHASE" "$UPLOAD_OUTCOME" \
-      "$LIMA_SERVICE_IMAGE" "${IMAGE_ID:-unknown}" "$IMAGE_REVISION" "$LIMA_GOMEMLIMIT" "$peak_mib" "$peak_bytes" "$memory_peak_unattributed_bytes" "$memory_peak_above_go_sample_bytes" "$MEMORY_SAMPLE_INTERVAL_MS" "$runtime_cgroup_sample_unix_nano" "$runtime_sample_alignment_delta_ns" "$stat_sample_peak_bytes" "$sample_current_bytes" "$stat_anon_bytes" "$stat_file_bytes" "$stat_kernel_bytes" "$MEMORY_MAX_BYTES" "$MEMORY_METRICS_SOURCE" \
+      "$LIMA_SERVICE_IMAGE" "${IMAGE_ID:-unknown}" "$IMAGE_REVISION" "$LIMA_GOMEMLIMIT" "$peak_mib" "$peak_bytes" "$memory_peak_unattributed_bytes" "$memory_peak_above_go_sample_bytes" "$MEMORY_SAMPLE_INTERVAL_MS" "$runtime_cgroup_sample_unix_nano" "$runtime_sample_alignment_delta_ns" "$runtime_peak_alignment_delta_ns" "$runtime_peak_current_gap_bytes" "$stat_sample_peak_bytes" "$sample_current_bytes" "$stat_anon_bytes" "$stat_file_bytes" "$stat_kernel_bytes" "$MEMORY_MAX_BYTES" "$MEMORY_METRICS_SOURCE" \
       "${max_events:-unknown}" "${oom:-unknown}" "${oom_kill:-unknown}" "$process_sample_unix_nano" "$process_sample_peak_bytes" "$process_sample_memory_peak_bytes" "$process_sample_anon_bytes" "$process_sample_file_bytes" "$process_sample_kernel_bytes" "$process_attribution" "$process_incomplete_pids" "$server_process_pid" "$server_process_rss_bytes" "$server_process_anon_bytes" "$photo_worker_process_count" "$photo_worker_processes" \
       "${runtime_process_attribution:-unknown}" "${runtime_process_incomplete_pids:-unknown}"
     printf 'LIMA_GO_RUNTIME_MEMORY gc_cpu_fraction=%s cgroup_sample_unix_nano=%s alignment_delta_ns=%s sample_current_bytes=%s cgroup_memory_peak_bytes=%s metrics=%s\n' \

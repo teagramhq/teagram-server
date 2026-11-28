@@ -144,7 +144,10 @@ lima_memory_best_cgroup_sample() {
   local history_file="$1"
   awk -F'|' '
     NF == 14 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
-      if (!found || $2 >= best_current) {
+      # Keep the first row at the observed maximum. The Go runtime sampler is
+      # triggered by this high-water transition; later equal-current rows can
+      # be hundreds of milliseconds away and are not a better peak attribution.
+      if (!found || $2 > best_current) {
         found = 1
         best_current = $2
         best_row = $0
@@ -567,23 +570,44 @@ lima_memory_nearest_cgroup_sample() {
 }
 
 lima_memory_runtime_sample_peak_check() {
-  local runtime_file="$1" history_file="$2" bundle cgroup_sample paired_current peak_row peak_current
+  local runtime_file="$1" history_file="$2" bundle cgroup_sample runtime_timestamp
+  local cgroup_timestamp paired_current peak_row peak_timestamp peak_current alignment_delta
   if [[ ! -r "$runtime_file" || ! -r "$history_file" ]]; then
     printf 'Go runtime peak gate is missing its runtime bundle or cgroup history\n' >&2
     return 1
   fi
   bundle=$(<"$runtime_file") || return 1
   cgroup_sample=$(jq -er '.cgroup_sample | select(type == "string")' <<<"$bundle") || return 1
-  IFS='|' read -r _ paired_current _ <<<"$cgroup_sample"
+  runtime_timestamp=$(jq -er '.runtime.sample_unix_nano | select(type == "number" and . > 0)' <<<"$bundle") || return 1
+  IFS='|' read -r cgroup_timestamp paired_current _ <<<"$cgroup_sample"
+  if [[ ! "$runtime_timestamp" =~ ^[0-9]+$ || ! "$cgroup_timestamp" =~ ^[0-9]+$ ||
+    ! "$paired_current" =~ ^[0-9]+$ ]]; then
+    printf 'Go runtime peak gate found an invalid runtime or paired cgroup sample\n' >&2
+    return 1
+  fi
+  alignment_delta=$((runtime_timestamp - cgroup_timestamp))
+  (( alignment_delta < 0 )) && alignment_delta=$((-alignment_delta))
+  if (( alignment_delta > 100000000 )); then
+    printf 'Go runtime sample is %s ns from paired cgroup/process sample (maximum 100000000 ns)\n' \
+      "$alignment_delta" >&2
+    return 1
+  fi
   peak_row=$(lima_memory_best_cgroup_sample "$history_file") || return 1
-  IFS='|' read -r _ peak_current _ <<<"$peak_row"
-  if [[ ! "$paired_current" =~ ^[0-9]+$ || ! "$peak_current" =~ ^[0-9]+$ ]]; then
-    printf 'Go runtime peak gate found an invalid paired or max-current sample\n' >&2
+  IFS='|' read -r peak_timestamp peak_current _ <<<"$peak_row"
+  if [[ ! "$peak_timestamp" =~ ^[0-9]+$ || ! "$peak_current" =~ ^[0-9]+$ ]]; then
+    printf 'Go runtime peak gate found an invalid max-current sample\n' >&2
     return 1
   fi
   if [[ "$paired_current" != "$peak_current" ]]; then
-    printf 'Go runtime sample current %s bytes does not pair the max-current process sample %s bytes\n' \
+    printf 'Go runtime sample current %s bytes does not pair max-current process sample %s bytes\n' \
       "$paired_current" "$peak_current" >&2
+    return 1
+  fi
+  alignment_delta=$((runtime_timestamp - peak_timestamp))
+  (( alignment_delta < 0 )) && alignment_delta=$((-alignment_delta))
+  if (( alignment_delta > 100000000 )); then
+    printf 'Go runtime sample is %s ns from max-current process sample (maximum 100000000 ns)\n' \
+      "$alignment_delta" >&2
     return 1
   fi
   return 0
@@ -592,8 +616,9 @@ lima_memory_runtime_sample_peak_check() {
 lima_memory_sample_runtime_metrics_loop() {
   local sampled_peak_file="$1" sample_history_file="$2" sample_interval_bytes="$3" ready_file="$4"
   local runtime_file="$5" error_file="$6" stop_file="$7"
-  local interval_seconds="${8:-0.01}" last_runtime_sample_current=0 best_runtime_sample_current=0
+  local interval_seconds="${8:-0.01}" last_runtime_request_target=0 best_runtime_target_current=0
   local sampled_current runtime_sample_timestamp sample_row sample_timestamp sample_current runtime_sample_tmp runtime_bundle_tmp
+  local peak_row peak_timestamp peak_current peak_alignment_delta
   local has_runtime_sample=false stop_peak_pair_attempts=0
 
   while true; do
@@ -613,8 +638,8 @@ lima_memory_sample_runtime_metrics_loop() {
       sleep "$interval_seconds"
       continue
     fi
-    if (( sampled_current >= last_runtime_sample_current + sample_interval_bytes )) ||
-      [[ -e "$stop_file" && $sampled_current != "$last_runtime_sample_current" ]]; then
+    if (( sampled_current >= last_runtime_request_target + sample_interval_bytes )) ||
+      [[ -e "$stop_file" && $sampled_current != "$last_runtime_request_target" ]]; then
       runtime_sample_tmp="$runtime_file.tmp"
       if curl --noproxy '*' --fail --connect-timeout 1 --max-time 2 --silent --show-error \
         --output "$runtime_sample_tmp" http://127.0.0.1:2447/debug/runtime-memory &&
@@ -646,26 +671,27 @@ lima_memory_sample_runtime_metrics_loop() {
           sleep "$interval_seconds"
           continue
         fi
+        peak_row=$(lima_memory_best_cgroup_sample "$sample_history_file") || return 1
+        if [[ -n "$peak_row" ]]; then
+          IFS='|' read -r peak_timestamp peak_current _ <<<"$peak_row"
+          if [[ "$peak_timestamp" =~ ^[0-9]+$ && "$peak_current" =~ ^[0-9]+$ ]]; then
+            peak_alignment_delta=$((runtime_sample_timestamp - peak_timestamp))
+            (( peak_alignment_delta < 0 )) && peak_alignment_delta=$((-peak_alignment_delta))
+            # Prefer the independent maximum-current row when it is in the
+            # runtime reading's 100 ms window. Otherwise keep the nearest row;
+            # the final gate will reject it if it misses the actual peak.
+            if (( peak_alignment_delta <= 100000000 )); then
+              sample_row=$peak_row
+            fi
+          fi
+        fi
         IFS='|' read -r sample_timestamp sample_current _ <<<"$sample_row"
         if [[ ! "$sample_current" =~ ^[0-9]+$ || ! "$sample_timestamp" =~ ^[0-9]+$ ]]; then
           rm -f -- "$runtime_sample_tmp"
           printf 'nearest cgroup/process sample has invalid timestamp or current\n' >"$error_file"
           return 1
         fi
-        if (( sample_current < sampled_current )); then
-          rm -f -- "$runtime_sample_tmp"
-          if [[ -e "$stop_file" ]]; then
-            stop_peak_pair_attempts=$((stop_peak_pair_attempts + 1))
-            if (( stop_peak_pair_attempts >= 3 )); then
-              printf 'Go runtime sample current %s bytes did not pair max-current process sample %s bytes\n' \
-                "$sample_current" "$sampled_current" >"$error_file"
-              return 1
-            fi
-          fi
-          sleep "$interval_seconds"
-          continue
-        fi
-        if [[ "$has_runtime_sample" != true ]] || (( sample_current > best_runtime_sample_current )); then
+        if [[ "$has_runtime_sample" != true ]] || (( sampled_current > best_runtime_target_current )); then
           runtime_bundle_tmp="$runtime_file.bundle.tmp"
           if ! jq -c --arg cgroup_sample "$sample_row" \
             '{runtime: ., cgroup_sample: $cgroup_sample}' "$runtime_sample_tmp" >"$runtime_bundle_tmp"; then
@@ -680,13 +706,16 @@ lima_memory_sample_runtime_metrics_loop() {
             return 1
           fi
           rm -f -- "$runtime_sample_tmp"
-          best_runtime_sample_current=$sample_current
+          # Track the high-water target rather than the paired row's current:
+          # the response is asynchronous, and the final gate checks both exact
+          # peak-current attribution and timestamp alignment.
+          best_runtime_target_current=$sampled_current
           has_runtime_sample=true
         else
           rm -f -- "$runtime_sample_tmp"
         fi
         stop_peak_pair_attempts=0
-        last_runtime_sample_current=$sample_current
+        last_runtime_request_target=$sampled_current
       else
         rm -f -- "$runtime_sample_tmp"
         printf 'failed to capture Go runtime memory metrics at %s cgroup bytes\n' \
@@ -695,7 +724,7 @@ lima_memory_sample_runtime_metrics_loop() {
       fi
     fi
     if [[ -e "$stop_file" ]]; then
-      if [[ "$sampled_current" == "$last_runtime_sample_current" ]]; then
+      if [[ "$sampled_current" == "$last_runtime_request_target" ]]; then
         return 0
       fi
     fi

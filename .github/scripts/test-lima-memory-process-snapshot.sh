@@ -714,9 +714,7 @@ printf 'anon 2000000\nfile 100000\nkernel 400000\n' >"$runtime_cgroup/memory.sta
 lima_memory_record_cgroup_sample "$runtime_cgroup" "$proc_root" 101 "$runtime_prefix"
 # The runtime request must carry the selected cgroup sample, even if the live
 # current value advances before the request finishes.
-: >"$runtime_prefix-stat-peak"
-(sleep 0.05; printf '2500000\n' >"$runtime_prefix-stat-peak") &
-sample_peak_writer_pid=$!
+printf '2500000\n' >"$runtime_prefix-stat-peak"
 printf '2600000\n' >"$runtime_cgroup/memory.current"
 printf 'anon 2100000\nfile 100000\nkernel 400000\n' >"$runtime_cgroup/memory.stat"
 touch "$runtime_ready"
@@ -832,6 +830,7 @@ if [[ ! -r "$runtime_file" ]]; then
   printf 'runtime sampler did not persist its first paired sample\n' >&2
   exit 1
 fi
+runtime_request_count_before_new_peak=$(awk 'END { print NR + 0 }' "$runtime_request_samples")
 # A new high-water row less than 512 KiB above the prior pair still needs its
 # own Go reading; the final gate cannot reuse the earlier current sample.
 printf '3150000\n' >"$runtime_cgroup/memory.current"
@@ -849,7 +848,13 @@ fi
 for _ in $(seq 200); do
   if [[ -r "$runtime_file" ]]; then
     paired_sample=$(jq -er '.cgroup_sample | select(type == "string")' "$runtime_file")
-    if IFS='|' read -r _ paired_current _ <<<"$paired_sample" && [[ "$paired_current" == 3150000 ]]; then
+    runtime_request_count=$(awk 'END { print NR + 0 }' "$runtime_request_samples")
+    latest_runtime_request_timestamp=$(awk -F'|' -v count="$runtime_request_count" \
+      '$1 == count { print $2 }' "$runtime_request_samples")
+    runtime_sample_timestamp=$(jq -er '.runtime.sample_unix_nano' "$runtime_file")
+    if IFS='|' read -r _ paired_current _ <<<"$paired_sample" &&
+      (( runtime_request_count > runtime_request_count_before_new_peak )) &&
+      [[ "$paired_current" == 3150000 && "$runtime_sample_timestamp" == "$latest_runtime_request_timestamp" ]]; then
       break
     fi
   fi
@@ -872,15 +877,13 @@ for _ in $(seq 200); do
   fi
   sleep 0.01
 done
-touch "$runtime_stop"
-wait "$runtime_sampler_pid"
-runtime_sampler_pid=
 : >"$runtime_cgroup_stop"
 wait "$cgroup_sampler_pid"
 cgroup_sampler_pid=
-wait "$sample_peak_writer_pid"
-sample_peak_writer_pid=
-final_runtime_timestamp=$(awk -F'|' '$1 == 2 { print $2 }' "$runtime_request_samples")
+touch "$runtime_stop"
+wait "$runtime_sampler_pid"
+runtime_sampler_pid=
+final_runtime_timestamp=$(jq -er '.runtime.sample_unix_nano' "$runtime_file")
 final_aligned_sample=$(lima_memory_nearest_cgroup_sample "$runtime_prefix-history" "$final_runtime_timestamp")
 IFS='|' read -r _ final_sample_current _ <<<"$final_aligned_sample"
 if [[ -e "$runtime_error" ]]; then
@@ -889,12 +892,16 @@ if [[ -e "$runtime_error" ]]; then
 fi
 runtime_metrics=$(jq -c '.runtime' "$runtime_file")
 paired_sample=$(jq -er '.cgroup_sample | select(type == "string")' "$runtime_file")
-if [[ "$runtime_metrics" != *'"heap_live_bytes":2'* ]] ||
+peak_request_count=$(wc -l <"$runtime_request_samples")
+last_peak_request_timestamp=$(awk -F'|' -v count="$peak_request_count" '$1 == count { print $2 }' \
+  "$runtime_request_samples")
+if [[ -z "$runtime_metrics" ||
+  $(jq -r '.sample_unix_nano' <<<"$runtime_metrics") != "$last_peak_request_timestamp" ]] ||
   ! IFS='|' read -r _ paired_current _ <<<"$paired_sample" ||
-  [[ "$paired_current" != 3150000 || "$final_sample_current" != 3150000 ||
-    $(awk -F'|' '$1 == 2 { count++ } END { print count+0 }' "$runtime_request_samples") != 1 ]]; then
-  printf 'runtime flush relabeled a later cgroup sample: metrics=%s cgroup_sample=%s\n' \
-    "$runtime_metrics" "$paired_sample" >&2
+  [[ "$paired_current" != 3150000 || "$final_sample_current" != 3150000 || $peak_request_count -lt 2 ]]; then
+  printf 'runtime flush relabeled a later cgroup sample: metrics=%s cgroup_sample=%s request_count=%s request_timestamp=%s final_sample_current=%s\n' \
+    "$runtime_metrics" "$paired_sample" "$peak_request_count" "$last_peak_request_timestamp" \
+    "$final_sample_current" >&2
   exit 1
 fi
 
@@ -978,22 +985,64 @@ fi
 
 peak_pair_history="$fixture/peak-pair-history"
 peak_pair_bundle="$fixture/peak-pair-runtime.json"
-printf '%s\n' '1|2500000|0|0|0|2500000|101|102400|81920|0|-|complete|-|2500000' \
-  '2|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000' >"$peak_pair_history"
-printf '%s\n' '{"runtime":{"sample_unix_nano":2},"cgroup_sample":"1|2500000|0|0|0|2500000|101|102400|81920|0|-|complete|-|2500000"}' \
-  >"$peak_pair_bundle"
-if peak_pair_report=$(lima_memory_runtime_sample_peak_check "$peak_pair_bundle" "$peak_pair_history" 2>&1); then
-  printf 'runtime peak gate accepted an earlier pair when the max-current row was unpaired\n' >&2
+tied_peak_history="$fixture/tied-peak-history"
+printf '%s\n' \
+  '2000000000|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000' \
+  '2100000000|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000' >"$tied_peak_history"
+tied_peak_row=$(lima_memory_best_cgroup_sample "$tied_peak_history")
+IFS='|' read -r tied_peak_timestamp _ <<<"$tied_peak_row"
+if [[ $tied_peak_timestamp != 2000000000 ]]; then
+  printf 'max-current selection chose a later duplicate peak row: %s\n' "$tied_peak_row" >&2
   exit 1
 fi
-if [[ $peak_pair_report != 'Go runtime sample current 2500000 bytes does not pair the max-current process sample 3000000 bytes' ]]; then
-  printf 'runtime peak gate report = %s, want explicit missing peak pairing\n' "$peak_pair_report" >&2
-  exit 1
-fi
-printf '%s\n' '{"runtime":{"sample_unix_nano":2},"cgroup_sample":"2|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000"}' \
+printf '%s\n' \
+  '2000000000|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000' \
+  '2010000000|2500000|0|0|0|2500000|101|102400|81920|0|-|complete|-|3000000' \
+  '2190000000|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000' >"$peak_pair_history"
+printf '%s\n' '{"runtime":{"sample_unix_nano":2012000000},"cgroup_sample":"2000000000|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000"}' \
   >"$peak_pair_bundle"
 if ! lima_memory_runtime_sample_peak_check "$peak_pair_bundle" "$peak_pair_history"; then
-  printf 'runtime peak gate rejected a Go sample paired with the max-current process sample\n' >&2
+  printf 'runtime peak gate rejected an aligned Go sample near the independent max-current row\n' >&2
+  exit 1
+fi
+
+printf '%s\n' '{"runtime":{"sample_unix_nano":2012000000},"cgroup_sample":"2010000000|2500000|0|0|0|2500000|101|102400|81920|0|-|complete|-|3000000"}' \
+  >"$peak_pair_bundle"
+if peak_pair_report=$(lima_memory_runtime_sample_peak_check "$peak_pair_bundle" "$peak_pair_history" 2>&1); then
+  printf 'runtime peak gate accepted a lower-current row in place of the independent max-current row\n' >&2
+  exit 1
+fi
+if [[ $peak_pair_report != 'Go runtime sample current 2500000 bytes does not pair max-current process sample 3000000 bytes' ]]; then
+  printf 'runtime peak gate current report = %s, want explicit peak-current mismatch\n' "$peak_pair_report" >&2
+  exit 1
+fi
+
+printf '%s\n' '{"runtime":{"sample_unix_nano":2200000000},"cgroup_sample":"2000000000|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000"}' \
+  >"$peak_pair_bundle"
+if peak_pair_report=$(lima_memory_runtime_sample_peak_check "$peak_pair_bundle" "$peak_pair_history" 2>&1); then
+  printf 'runtime peak gate accepted a Go/cgroup pair more than 100 ms apart\n' >&2
+  exit 1
+fi
+if [[ $peak_pair_report != 'Go runtime sample is 200000000 ns from paired cgroup/process sample (maximum 100000000 ns)' ]]; then
+  printf 'runtime peak gate paired-sample report = %s, want explicit timestamp-alignment failure\n' "$peak_pair_report" >&2
+  exit 1
+fi
+
+printf '%s\n' '{"runtime":{"sample_unix_nano":2200000000},"cgroup_sample":"2190000000|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000"}' \
+  >"$peak_pair_bundle"
+if peak_pair_report=$(lima_memory_runtime_sample_peak_check "$peak_pair_bundle" "$peak_pair_history" 2>&1); then
+  printf 'runtime peak gate accepted a Go reading more than 100 ms from the independent max-current row\n' >&2
+  exit 1
+fi
+if [[ $peak_pair_report != 'Go runtime sample is 200000000 ns from max-current process sample (maximum 100000000 ns)' ]]; then
+  printf 'runtime peak gate report = %s, want explicit timestamp-alignment failure\n' "$peak_pair_report" >&2
+  exit 1
+fi
+
+printf '%s\n' '{"runtime":{"sample_unix_nano":2000000000},"cgroup_sample":"2000000000|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000"}' \
+  >"$peak_pair_bundle"
+if ! lima_memory_runtime_sample_peak_check "$peak_pair_bundle" "$peak_pair_history"; then
+  printf 'runtime peak gate rejected an exact Go/max-current timestamp and current pair\n' >&2
   exit 1
 fi
 
