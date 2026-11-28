@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly worker_count=4
+tasks=(
+	link-landing
+	web-selector
+	smoke-diagnostics
+	link-edge-identity
+	link-edge-deployment
+	link-edge-control-evidence
+	linkprobe-diagnostics
+	core-smoke-selector
+	link-edge-rollout-control
+)
+
+temp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+log_dir=$(mktemp -d "$temp_root/teagram-smoke-pool.XXXXXX")
+trap 'rm -rf -- "$log_dir"' EXIT
+
+run_task() {
+	case "$1" in
+	link-landing)
+		bash .github/scripts/smoke-linklanding.sh
+		;;
+	web-selector)
+		go test -race ./internal/linkselector -run '^TestSelectorSmokeHappyPath$' -count=1
+		;;
+	smoke-diagnostics)
+		TG_PGTEST_CONTAINER_NAME=tg-test-pg-smoke-diagnostics \
+			bash .github/scripts/test-smoke-diagnostics.sh
+		;;
+	link-edge-identity)
+		bash -n deploy/link-edge/container-identity-gate.sh deploy/link-edge/test-container-identity-gate.sh \
+			&& bash deploy/link-edge/test-container-identity-gate.sh
+		;;
+	link-edge-deployment)
+		deploy/link-edge/test-deploy-main.sh
+		;;
+	link-edge-control-evidence)
+		python3 -m unittest discover -s deploy/link-edge -p 'test_*.py'
+		;;
+	linkprobe-diagnostics)
+		go test ./cmd/linkprobe
+		;;
+	core-smoke-selector)
+		# Preserve the former step-level eight-minute bound while running in the pool.
+		TG_PGTEST_CONTAINER_NAME=tg-test-pg-smoke-core \
+			timeout 8m bash .github/scripts/run-core-smoke-selector.sh
+		;;
+	link-edge-rollout-control)
+		# The control test uses a unique Compose project and publishes no host ports.
+		python3 deploy/link-edge/isolated_control.py --evidence-dir "$RUNNER_TEMP/link-edge-control-evidence"
+		;;
+	*)
+		printf 'unknown smoke pool task: %s\n' "$1" >&2
+		return 2
+		;;
+	esac
+}
+
+declare -A task_by_pid=()
+active_pids=()
+
+start_task() {
+	local task="$1" pid
+	(
+		local status=0
+		if run_task "$task" >"$log_dir/$task.log" 2>&1; then
+			status=0
+		else
+			status=$?
+		fi
+		printf '%s\n' "$status" >"$log_dir/$task.status"
+	) &
+	pid=$!
+	active_pids+=("$pid")
+	task_by_pid["$pid"]="$task"
+}
+
+reap_one() {
+	local finished_pid="" wait_status=0 task pid
+	wait -n -p finished_pid "${active_pids[@]}" || wait_status=$?
+	if [[ -z "$finished_pid" ]]; then
+		printf 'smoke worker exited without a process id\n' >&2
+		return 1
+	fi
+	task="${task_by_pid[$finished_pid]}"
+	if [[ ! -f "$log_dir/$task.status" ]]; then
+		if (( wait_status == 0 )); then
+			wait_status=1
+		fi
+		printf '%s\n' "$wait_status" >"$log_dir/$task.status"
+	fi
+	local remaining=()
+	for pid in "${active_pids[@]}"; do
+		if [[ "$pid" != "$finished_pid" ]]; then
+			remaining+=("$pid")
+		fi
+	done
+	active_pids=("${remaining[@]}")
+	unset 'task_by_pid[$finished_pid]'
+}
+
+for task in "${tasks[@]}"; do
+	while (( ${#active_pids[@]} >= worker_count )); do
+		reap_one
+	done
+	start_task "$task"
+done
+while (( ${#active_pids[@]} > 0 )); do
+	reap_one
+done
+
+stop_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+failed=0
+for task in "${tasks[@]}"; do
+	status_file="$log_dir/$task.status"
+	if [[ -f "$status_file" ]]; then
+		status=$(<"$status_file")
+	else
+		status=1
+		printf 'worker did not record an exit status\n' >"$log_dir/$task.log"
+		printf '%s\n' "$status" >"$status_file"
+	fi
+	printf '::group::test: smoke item %s (exit %s)\n' "$task" "$status"
+	printf '::stop-commands::%s\n' "$stop_token"
+	cat "$log_dir/$task.log"
+	printf '\n::%s::\n' "$stop_token"
+	printf '::endgroup::\n'
+	if [[ "$status" == 0 ]]; then
+		printf 'PASS: test: smoke item %s\n' "$task"
+	else
+		printf 'FAIL: test: smoke item %s (exit %s)\n' "$task" "$status"
+		failed=1
+	fi
+done
+
+if (( failed != 0 )); then
+	for task in "${tasks[@]}"; do
+		status=$(<"$log_dir/$task.status")
+		if [[ "$status" != 0 ]]; then
+			printf '::error::test: smoke item %s failed (exit %s)\n' "$task" "$status"
+		fi
+	done
+	exit 1
+fi

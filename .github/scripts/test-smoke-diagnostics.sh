@@ -30,10 +30,19 @@ require_literal() {
   fi
 }
 
-require_literal "$source_root/.github/workflows/ci.yml" \
+require_literal "$script_dir/run-core-smoke-selector.sh" \
   "go test -json -count=1 -timeout 5m -v ./test/e2e -run '^TestSmoke' 2>&1"
-require_literal "$source_root/.github/workflows/ci.yml" \
+require_literal "$script_dir/run-core-smoke-selector.sh" \
   'report_smoke_failure_diagnostics "$status" smoke <<<"$output" || true'
+require_literal "$script_dir/run-smoke-pool.sh" 'readonly worker_count=4'
+require_literal "$script_dir/run-smoke-pool.sh" \
+  'TG_PGTEST_CONTAINER_NAME=tg-test-pg-smoke-diagnostics'
+require_literal "$script_dir/run-smoke-pool.sh" \
+  'TG_PGTEST_CONTAINER_NAME=tg-test-pg-smoke-core'
+require_literal "$script_dir/run-smoke-pool.sh" \
+  'python3 deploy/link-edge/isolated_control.py --evidence-dir "$RUNNER_TEMP/link-edge-control-evidence"'
+require_literal "$script_dir/run-smoke-pool.sh" \
+  '::error::test: smoke item %s failed (exit %s)'
 # The real-server fixture family has its own lane. Pin the remaining-suite
 # selector and ensure its result gate rejects any fixture test event.
 fixture_test_prefix='^TestRealServerFixture'
