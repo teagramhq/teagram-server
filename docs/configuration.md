@@ -24,6 +24,7 @@ Rate-limit counts use integer syntax and windows use Go duration syntax. A zero 
 | `TG_ADVERTISE_DEMO_GUEST_SIGN_UP` | `false` | Set to `true` to advertise demo guest sign-up and the stored wipe generation in discovery and `client-config`; requires the migrated Postgres row, and a non-boolean value fails configuration loading |
 | `TG_DEMO_GENERAL_CHAT_ENABLED` | `false` | Demo-only opt-in for seeding the public General supergroup and auto-joining new guests; the demo Compose stack sets it to `true`. Non-boolean values fail configuration loading |
 | `TG_PUBLIC_LINK_PREFIX` | *(required)* | Lowercase HTTPS origin for client and invite links, with a root path and no port (e.g. `https://links.example.test/`) |
+| `TG_FRAGMENT_LINK_HOST` | *(unset)* | Host encoded in v1 share links for this server. Leave unset for the default `server.teagram.io`; set a non-default server's canonical lowercase ASCII DNS hostname or IPv4 address, optionally followed by a port from 1–65535. Do not include a scheme or path, and do not set the default host explicitly. Startup validates the value with the v1 link codec |
 | `TG_PREVIOUS_PUBLIC_LINK_PREFIXES` | *(unset)* | Comma-separated previous public link prefixes accepted for revoking existing channel invites; each follows the same rules as `TG_PUBLIC_LINK_PREFIX`. New links always use the current prefix |
 | `TG_POSTGRES_DSN`   | *(required)*     | Postgres connection string; no default, server fails to start without it |
 | `TG_PG_MAX_CONNS` | `8` | Maximum pooled Postgres sessions per process, at least 2 |

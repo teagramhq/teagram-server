@@ -568,10 +568,10 @@ used, expired and revoked invites. Revoking an invite does not free a quota
 slot. The default minimum account age is seven days; the default quota is zero.
 
 The create response is the only response that contains the secret. Copy or
-share the link when it is created. The fixed landing path is `/invite`, and the
-link format is `TG_PUBLIC_LINK_PREFIX` + `invite#` + the 64-character lowercase
-hexadecimal secret. The server stores only the SHA-256 digest. List responses
-never include the secret, digest or redeemer.
+share the link when it is created. The link uses the v1 sign-up-invite target
+under `TG_PUBLIC_LINK_PREFIX`; its 32 raw secret bytes are in the `#~` code.
+The server stores only the SHA-256 digest. List responses never include the
+secret, digest or redeemer.
 
 The methods and result constructors below extend the pinned Telegram layer with
 these custom `teagram.*` definitions. `int` dates are Unix seconds and `long`
@@ -673,6 +673,11 @@ are decimal strings so JSON parsers preserve their exact values; clients parse
 them as integers with exact precision (BigInt in JavaScript).
 Sticker and emoji short names are limited to 64 characters; their encoded text
 fields are limited to 43 bytes.
+
+Server-generated channel invites, message links and user-issued registration
+invites use these types. Their web origin comes from `TG_PUBLIC_LINK_PREFIX`.
+`TG_FRAGMENT_LINK_HOST` is omitted for the default server and supplies the code
+host for a non-default server.
 Numeric ids are minimal big-endian unsigned integers from 1 through
 `2^63-1`. Join hashes preserve their raw bytes. Invite secrets are 32 bytes and
 are re-encoded as 64 lower-case hexadecimal characters for the API.
