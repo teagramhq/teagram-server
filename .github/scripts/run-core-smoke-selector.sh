@@ -4,6 +4,7 @@ set -euo pipefail
 output=""
 status=0
 output=$(go test -json -count=1 -timeout 5m -v ./test/e2e -run '^TestSmoke' 2>&1) || status=$?
+# shellcheck source=.github/scripts/smoke-diagnostics.sh
 source .github/scripts/smoke-diagnostics.sh
 
 has_test_event() {
