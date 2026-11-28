@@ -300,6 +300,44 @@ def source_paths(root: str) -> list[str] | None:
     ]
 
 
+def source_file_lines(root: str, paths: list[str]) -> dict[str, list[str]] | None:
+    requests = "".join(f"HEAD:{path}\n" for path in paths).encode("utf-8")
+    try:
+        result = subprocess.run(
+            ["git", "-C", root, "cat-file", "--batch"],
+            input=requests,
+            check=False,
+            capture_output=True,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+
+    output = result.stdout
+    cursor = 0
+    contents: dict[str, list[str]] = {}
+    for path in paths:
+        header_end = output.find(b"\n", cursor)
+        if header_end < 0:
+            return None
+        header = output[cursor:header_end].split()
+        if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
+            return None
+        size = int(header[2])
+        start = header_end + 1
+        end = start + size
+        if end >= len(output) or output[end : end + 1] != b"\n":
+            return None
+        source = output[start:end].decode("utf-8", errors="replace")
+        contents[path] = source.splitlines()
+        cursor = end + 1
+
+    if cursor != len(output):
+        return None
+    return contents
+
+
 def source_tree_is_clean(root: str) -> bool:
     diff = run_git(root, "diff", "--quiet", "HEAD", "--", "test/e2e")
     if diff is None or diff.returncode != 0:
@@ -469,18 +507,16 @@ def source_tree(root: str) -> SourceTree | None:
     paths = source_paths(root)
     if paths is None or not paths:
         return None
-    source_lines: dict[str, list[str]] = {}
+    source_lines = source_file_lines(root, paths)
+    if source_lines is None:
+        return None
     code_lines: dict[str, list[str]] = {}
     functions: list[SourceFunction] = []
     for path in paths:
-        result = run_git(root, "show", f"HEAD:{path}")
-        if result is None or result.returncode != 0:
-            return None
-        lines = result.stdout.splitlines()
+        lines = source_lines[path]
         code, valid = go_code_lines(lines)
         if not valid:
             return None
-        source_lines[path] = lines
         code_lines[path] = code
         for index, code_line in enumerate(code):
             declaration = FUNCTION_DECL.match(code_line)
