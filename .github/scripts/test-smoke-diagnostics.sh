@@ -3,6 +3,8 @@ set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$script_dir/smoke-diagnostics.sh"
+python3 "$script_dir/test_smoke_diagnostics.py"
+bash "$script_dir/test-run-core-smoke-selector.sh"
 
 SMOKE_OUTPUT_INDENT=$(smoke_diagnostic_output_indent) || {
   printf 'hosted smoke output indentation fixture failed\n' >&2
