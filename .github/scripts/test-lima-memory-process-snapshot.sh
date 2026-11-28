@@ -21,6 +21,7 @@ mapping_worker_stop=
 mapping_worker_release=
 mapping_worker_pid=
 mapping_cgroup_sampler_pid=
+unpaired_sampler_pid=
 cleanup_fixture() {
   local status=$?
   trap - EXIT
@@ -33,7 +34,8 @@ cleanup_fixture() {
   [[ -n ${mapping_worker_stop:-} ]] && : >"$mapping_worker_stop" 2>/dev/null || true
   [[ -n ${mapping_cgroup_stop:-} ]] && : >"$mapping_cgroup_stop" 2>/dev/null || true
   for pid in "${sample_peak_writer_pid:-}" "${runtime_sampler_pid:-}" "${cgroup_sampler_pid:-}" \
-    "${typical_capture_pid:-}" "${mapping_worker_pid:-}" "${mapping_cgroup_sampler_pid:-}"; do
+    "${typical_capture_pid:-}" "${mapping_worker_pid:-}" "${mapping_cgroup_sampler_pid:-}" \
+    "${unpaired_sampler_pid:-}"; do
     if [[ -n $pid ]]; then
       wait "$pid" 2>/dev/null || true
     fi
@@ -650,8 +652,6 @@ runtime_error="$fixture/runtime-error"
 runtime_file="$fixture/runtime.json"
 runtime_request_started="$fixture/runtime-request-started"
 runtime_request_release="$fixture/runtime-request-release"
-runtime_final_request_started="$fixture/runtime-final-request-started"
-runtime_final_request_release="$fixture/runtime-final-request-release"
 runtime_request_samples="$fixture/runtime-request-samples"
 mkdir -p "$runtime_cgroup"
 printf '101\n102\n103\n' >"$runtime_cgroup/cgroup.procs"
@@ -684,11 +684,6 @@ curl() {
   if (( runtime_curl_calls == 1 )); then
     : >"$runtime_request_started"
     while [[ ! -e "$runtime_request_release" ]]; do
-      sleep 0.01
-    done
-  elif (( runtime_curl_calls == 2 )); then
-    : >"$runtime_final_request_started"
-    while [[ ! -e "$runtime_final_request_release" ]]; do
       sleep 0.01
     done
   fi
@@ -784,17 +779,8 @@ if [[ ! -r "$runtime_file" ]]; then
   printf 'runtime sampler did not persist its first paired sample\n' >&2
   exit 1
 fi
-for _ in $(seq 200); do
-  if [[ -e "$runtime_final_request_started" ]]; then
-    break
-  fi
-  sleep 0.01
-done
-if [[ ! -e "$runtime_final_request_started" ]]; then
-  [[ -r "$runtime_error" ]] && cat "$runtime_error" >&2
-  printf 'runtime sampler did not make the final aligned request\n' >&2
-  exit 1
-fi
+# The peak was paired with the in-flight runtime sample. A later lower current
+# must not trigger a flush that relabels that runtime sample.
 printf '2800000\n' >"$runtime_cgroup/memory.current"
 printf '101\n102\n103\n' >"$runtime_cgroup/cgroup.procs"
 rm -f -- "$proc_root/105/status"
@@ -804,7 +790,6 @@ for _ in $(seq 200); do
   fi
   sleep 0.01
 done
-: >"$runtime_final_request_release"
 touch "$runtime_stop"
 wait "$runtime_sampler_pid"
 runtime_sampler_pid=
@@ -813,7 +798,7 @@ wait "$cgroup_sampler_pid"
 cgroup_sampler_pid=
 wait "$sample_peak_writer_pid"
 sample_peak_writer_pid=
-final_runtime_timestamp=$(awk -F'|' '$1 == 2 { print $2 }' "$runtime_request_samples")
+final_runtime_timestamp=$(awk -F'|' '$1 == 1 { print $2 }' "$runtime_request_samples")
 final_aligned_sample=$(lima_memory_nearest_cgroup_sample "$runtime_prefix-history" "$final_runtime_timestamp")
 IFS='|' read -r _ final_sample_current _ <<<"$final_aligned_sample"
 if [[ -e "$runtime_error" ]]; then
@@ -824,23 +809,27 @@ runtime_metrics=$(jq -c '.runtime' "$runtime_file")
 paired_sample=$(jq -er '.cgroup_sample | select(type == "string")' "$runtime_file")
 if [[ "$runtime_metrics" != *'"heap_live_bytes":1'* ]] ||
   ! IFS='|' read -r _ paired_current _ <<<"$paired_sample" ||
-  [[ "$paired_current" != 3100000 || "$final_sample_current" != 2800000 ]]; then
+  [[ "$paired_current" != 3100000 || "$final_sample_current" != 3100000 ||
+    $(awk -F'|' '$1 == 1 { count++ } END { print count+0 }' "$runtime_request_samples") != 1 ]]; then
   printf 'runtime flush relabeled a later cgroup sample: metrics=%s cgroup_sample=%s\n' \
     "$runtime_metrics" "$paired_sample" >&2
   exit 1
 fi
 
-# A Go runtime sample with no cgroup row within 100 ms is dropped, not fatal:
-# the probe's own final gate still requires at least one paired sample, and a
-# slow shell sampler on a loaded runner must not fail an attempt whose memory
-# stayed within bounds.
+# A Go runtime sample with no cgroup row within 100 ms must be retried against
+# the same peak, then paired before the sampler can stop.
 unpaired_prefix="$fixture/unpaired"
 unpaired_error="$unpaired_prefix-error"
 unpaired_file="$unpaired_prefix-runtime.json"
 unpaired_stop="$unpaired_prefix-stop"
+unpaired_history="$unpaired_prefix-history"
+unpaired_calls="$unpaired_prefix-calls"
+unpaired_retry_started="$unpaired_prefix-retry-started"
 : >"$unpaired_prefix-ready"
 printf '3000000\n' >"$unpaired_prefix-stat-peak"
-printf '1|3000000|0|0|0|3000000|0|0|0|0|0|complete|-|3000000\n' >"$unpaired_prefix-history"
+printf '1|2500000|0|0|0|2500000|101|102400|81920|0|-|complete|-|2500000\n' >"$unpaired_history"
+printf '0\n' >"$unpaired_calls"
+export unpaired_history unpaired_calls unpaired_retry_started unpaired_stop
 (
   curl() {
     local output=
@@ -852,21 +841,76 @@ printf '1|3000000|0|0|0|3000000|0|0|0|0|0|complete|-|3000000\n' >"$unpaired_pref
         shift
       fi
     done
-    printf '{"sample_unix_nano":%s}\n' "$(date +%s%N)" >"$output"
+    local calls sample_unix_nano
+    calls=$(<"$unpaired_calls")
+    calls=$((calls + 1))
+    printf '%s\n' "$calls" >"$unpaired_calls"
+    if (( calls == 1 )); then
+      sample_unix_nano=$(date +%s%N)
+      sample_unix_nano=$((sample_unix_nano + 500000000))
+    else
+      : >"$unpaired_retry_started"
+      sample_unix_nano=$(date +%s%N)
+      printf '%s|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000\n' \
+        "$sample_unix_nano" >>"$unpaired_history"
+      : >"$unpaired_stop"
+    fi
+    printf '{"sample_unix_nano":%s,"heap_live_bytes":1}\n' "$sample_unix_nano" >"$output"
   }
-  lima_memory_sample_runtime_metrics_loop "$unpaired_prefix-stat-peak" "$unpaired_prefix-history" \
+  lima_memory_sample_runtime_metrics_loop "$unpaired_prefix-stat-peak" "$unpaired_history" \
     "$((512 * 1024))" "$unpaired_prefix-ready" "$unpaired_file" "$unpaired_error" "$unpaired_stop" 0.01
 ) &
 unpaired_sampler_pid=$!
-sleep 0.5
-: >"$unpaired_stop"
-if ! wait "$unpaired_sampler_pid"; then
-  [[ -r "$unpaired_error" ]] && cat "$unpaired_error" >&2
-  printf 'runtime sampler failed on a Go sample with no nearby cgroup row\n' >&2
+for _ in $(seq 300); do
+  if [[ -e "$unpaired_retry_started" ]]; then
+    break
+  fi
+  sleep 0.01
+done
+if [[ ! -e "$unpaired_retry_started" ]]; then
+  : >"$unpaired_stop"
+  wait "$unpaired_sampler_pid" 2>/dev/null || true
+  unpaired_sampler_pid=
+  printf 'runtime sampler did not retry the same peak after an unpaired Go sample\n' >&2
   exit 1
 fi
-if [[ -e "$unpaired_error" || -e "$unpaired_file" ]]; then
-  printf 'runtime sampler recorded an error or an unpaired sample for a Go sample with no nearby cgroup row\n' >&2
+if ! wait "$unpaired_sampler_pid"; then
+  [[ -r "$unpaired_error" ]] && cat "$unpaired_error" >&2
+  printf 'runtime sampler failed to recover from a transient unpaired Go sample\n' >&2
+  exit 1
+fi
+unpaired_sampler_pid=
+if [[ -e "$unpaired_error" || ! -r "$unpaired_file" || $(<"$unpaired_calls") != 2 ]]; then
+  printf 'runtime sampler did not persist the recovered peak pair: calls=%s error=%s bundle=%s\n' \
+    "$(<"$unpaired_calls")" "$( [[ -r "$unpaired_error" ]] && cat "$unpaired_error" || true )" \
+    "$( [[ -r "$unpaired_file" ]] && cat "$unpaired_file" || printf missing )" >&2
+  exit 1
+fi
+unpaired_pair=$(jq -er '.cgroup_sample' "$unpaired_file")
+IFS='|' read -r _ unpaired_pair_current _ <<<"$unpaired_pair"
+if [[ $unpaired_pair_current != 3000000 ]]; then
+  printf 'runtime sampler recovered with current=%s, want peak current 3000000\n' "$unpaired_pair_current" >&2
+  exit 1
+fi
+
+peak_pair_history="$fixture/peak-pair-history"
+peak_pair_bundle="$fixture/peak-pair-runtime.json"
+printf '%s\n' '1|2500000|0|0|0|2500000|101|102400|81920|0|-|complete|-|2500000' \
+  '2|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000' >"$peak_pair_history"
+printf '%s\n' '{"runtime":{"sample_unix_nano":2},"cgroup_sample":"1|2500000|0|0|0|2500000|101|102400|81920|0|-|complete|-|2500000"}' \
+  >"$peak_pair_bundle"
+if peak_pair_report=$(lima_memory_runtime_sample_peak_check "$peak_pair_bundle" "$peak_pair_history" 2>&1); then
+  printf 'runtime peak gate accepted an earlier pair when the max-current row was unpaired\n' >&2
+  exit 1
+fi
+if [[ $peak_pair_report != 'Go runtime sample current 2500000 bytes does not pair the max-current process sample 3000000 bytes' ]]; then
+  printf 'runtime peak gate report = %s, want explicit missing peak pairing\n' "$peak_pair_report" >&2
+  exit 1
+fi
+printf '%s\n' '{"runtime":{"sample_unix_nano":2},"cgroup_sample":"2|3000000|0|0|0|3000000|101|102400|81920|0|-|complete|-|3000000"}' \
+  >"$peak_pair_bundle"
+if ! lima_memory_runtime_sample_peak_check "$peak_pair_bundle" "$peak_pair_history"; then
+  printf 'runtime peak gate rejected a Go sample paired with the max-current process sample\n' >&2
   exit 1
 fi
 

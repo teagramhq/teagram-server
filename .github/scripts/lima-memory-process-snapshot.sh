@@ -564,12 +564,35 @@ lima_memory_nearest_cgroup_sample() {
   ' "$history_file"
 }
 
+lima_memory_runtime_sample_peak_check() {
+  local runtime_file="$1" history_file="$2" bundle cgroup_sample paired_current peak_row peak_current
+  if [[ ! -r "$runtime_file" || ! -r "$history_file" ]]; then
+    printf 'Go runtime peak gate is missing its runtime bundle or cgroup history\n' >&2
+    return 1
+  fi
+  bundle=$(<"$runtime_file") || return 1
+  cgroup_sample=$(jq -er '.cgroup_sample | select(type == "string")' <<<"$bundle") || return 1
+  IFS='|' read -r _ paired_current _ <<<"$cgroup_sample"
+  peak_row=$(lima_memory_best_cgroup_sample "$history_file") || return 1
+  IFS='|' read -r _ peak_current _ <<<"$peak_row"
+  if [[ ! "$paired_current" =~ ^[0-9]+$ || ! "$peak_current" =~ ^[0-9]+$ ]]; then
+    printf 'Go runtime peak gate found an invalid paired or max-current sample\n' >&2
+    return 1
+  fi
+  if [[ "$paired_current" != "$peak_current" ]]; then
+    printf 'Go runtime sample current %s bytes does not pair the max-current process sample %s bytes\n' \
+      "$paired_current" "$peak_current" >&2
+    return 1
+  fi
+  return 0
+}
+
 lima_memory_sample_runtime_metrics_loop() {
   local sampled_peak_file="$1" sample_history_file="$2" sample_interval_bytes="$3" ready_file="$4"
   local runtime_file="$5" error_file="$6" stop_file="$7"
   local interval_seconds="${8:-0.01}" last_runtime_sample_current=0 best_runtime_sample_current=0
   local sampled_current runtime_sample_timestamp sample_row sample_timestamp sample_current runtime_sample_tmp runtime_bundle_tmp
-  local has_runtime_sample=false
+  local has_runtime_sample=false stop_peak_pair_attempts=0
 
   while true; do
     if [[ ! -e "$ready_file" ]]; then
@@ -609,13 +632,14 @@ lima_memory_sample_runtime_metrics_loop() {
           sleep 0.005
         done
         if [[ -z "$sample_row" ]]; then
-          # The shell sampler can stall past 100 ms on a loaded runner. Drop
-          # this Go sample rather than fail the attempt; the probe still
-          # requires at least one paired sample before it reports a result.
           rm -f -- "$runtime_sample_tmp"
-          last_runtime_sample_current=$sampled_current
           if [[ -e "$stop_file" ]]; then
-            return 0
+            stop_peak_pair_attempts=$((stop_peak_pair_attempts + 1))
+            if (( stop_peak_pair_attempts >= 3 )); then
+              printf 'failed to pair Go runtime memory with max-current process sample at %s bytes within 100 ms\n' \
+                "$sampled_current" >"$error_file"
+              return 1
+            fi
           fi
           sleep "$interval_seconds"
           continue
@@ -625,6 +649,19 @@ lima_memory_sample_runtime_metrics_loop() {
           rm -f -- "$runtime_sample_tmp"
           printf 'nearest cgroup/process sample has invalid timestamp or current\n' >"$error_file"
           return 1
+        fi
+        if (( sample_current < sampled_current )); then
+          rm -f -- "$runtime_sample_tmp"
+          if [[ -e "$stop_file" ]]; then
+            stop_peak_pair_attempts=$((stop_peak_pair_attempts + 1))
+            if (( stop_peak_pair_attempts >= 3 )); then
+              printf 'Go runtime sample current %s bytes did not pair max-current process sample %s bytes\n' \
+                "$sample_current" "$sampled_current" >"$error_file"
+              return 1
+            fi
+          fi
+          sleep "$interval_seconds"
+          continue
         fi
         if [[ "$has_runtime_sample" != true ]] || (( sample_current > best_runtime_sample_current )); then
           runtime_bundle_tmp="$runtime_file.bundle.tmp"
@@ -646,7 +683,8 @@ lima_memory_sample_runtime_metrics_loop() {
         else
           rm -f -- "$runtime_sample_tmp"
         fi
-        last_runtime_sample_current=$sampled_current
+        stop_peak_pair_attempts=0
+        last_runtime_sample_current=$sample_current
       else
         rm -f -- "$runtime_sample_tmp"
         printf 'failed to capture Go runtime memory metrics at %s cgroup bytes\n' \

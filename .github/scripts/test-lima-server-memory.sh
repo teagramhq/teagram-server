@@ -603,6 +603,10 @@ IFS='|' read -r process_sample_unix_nano process_sample_peak_bytes process_sampl
   process_sample_file_bytes process_sample_kernel_bytes _ server_process_pid server_process_rss_bytes \
   server_process_anon_bytes photo_worker_process_count photo_worker_processes process_attribution \
   process_incomplete_pids process_sample_memory_peak_bytes <<<"$best_process_sample"
+if ! lima_memory_runtime_sample_peak_check "$MEMORY_SAMPLE_RUNTIME_FILE" \
+  "$RUNNER_TEMP/lima-memory-sampled-history"; then
+  exit 1
+fi
 if [[ ! $process_sample_unix_nano =~ ^[0-9]+$ || ! $process_sample_peak_bytes =~ ^[0-9]+$ ||
   ! $process_sample_memory_peak_bytes =~ ^[0-9]+$ ||
   ( $process_attribution != complete && $process_attribution != incomplete ) ||
