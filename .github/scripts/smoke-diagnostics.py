@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TextIO
 
 
@@ -57,6 +58,9 @@ SENSITIVE_FIELD = re.compile(
     r"(?:\[\]\s*(?:byte|uint8)|\[\s*\d+\s*\]\s*uint8)\s*\{[^}]*\}|"
     r"[^,\n;)}\]]+)",
     re.S,
+)
+SOURCE_LITERAL_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_.-])([a-z0-9.-]+)(?![A-Za-z0-9_.-])"
 )
 ASSERTION_CALL = re.compile(r"\bt\.(?:Error|Errorf|Fatal|Fatalf)\s*\(")
 FUNCTION_DECL = re.compile(
@@ -111,6 +115,18 @@ class SourceTree:
     source_lines: dict[str, list[str]]
     code_lines: dict[str, list[str]]
     functions: tuple[SourceFunction, ...]
+
+    @cached_property
+    def source_literal_locations(self) -> dict[str, tuple[tuple[str, int], ...]]:
+        locations: dict[str, list[tuple[str, int]]] = {}
+        for path in self.paths:
+            for line_number, source_line in enumerate(self.source_lines[path], start=1):
+                for literal in source_string_literals(source_line):
+                    for match in SOURCE_LITERAL_TOKEN.finditer(literal):
+                        locations.setdefault(match.group(1), []).append(
+                            (path, line_number)
+                        )
+        return {literal: tuple(matches) for literal, matches in locations.items()}
 
 
 @dataclass(frozen=True)
@@ -300,6 +316,44 @@ def source_paths(root: str) -> list[str] | None:
     ]
 
 
+def source_file_lines(root: str, paths: list[str]) -> dict[str, list[str]] | None:
+    requests = "".join(f"HEAD:{path}\n" for path in paths).encode("utf-8")
+    try:
+        result = subprocess.run(
+            ["git", "-C", root, "cat-file", "--batch"],
+            input=requests,
+            check=False,
+            capture_output=True,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+
+    output = result.stdout
+    cursor = 0
+    contents: dict[str, list[str]] = {}
+    for path in paths:
+        header_end = output.find(b"\n", cursor)
+        if header_end < 0:
+            return None
+        header = output[cursor:header_end].split()
+        if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
+            return None
+        size = int(header[2])
+        start = header_end + 1
+        end = start + size
+        if end >= len(output) or output[end : end + 1] != b"\n":
+            return None
+        source = output[start:end].decode("utf-8", errors="replace")
+        contents[path] = source.splitlines()
+        cursor = end + 1
+
+    if cursor != len(output):
+        return None
+    return contents
+
+
 def source_tree_is_clean(root: str) -> bool:
     diff = run_git(root, "diff", "--quiet", "HEAD", "--", "test/e2e")
     if diff is None or diff.returncode != 0:
@@ -469,18 +523,16 @@ def source_tree(root: str) -> SourceTree | None:
     paths = source_paths(root)
     if paths is None or not paths:
         return None
-    source_lines: dict[str, list[str]] = {}
+    source_lines = source_file_lines(root, paths)
+    if source_lines is None:
+        return None
     code_lines: dict[str, list[str]] = {}
     functions: list[SourceFunction] = []
     for path in paths:
-        result = run_git(root, "show", f"HEAD:{path}")
-        if result is None or result.returncode != 0:
-            return None
-        lines = result.stdout.splitlines()
+        lines = source_lines[path]
         code, valid = go_code_lines(lines)
         if not valid:
             return None
-        source_lines[path] = lines
         code_lines[path] = code
         for index, code_line in enumerate(code):
             declaration = FUNCTION_DECL.match(code_line)
@@ -547,30 +599,14 @@ def source_location(tree: SourceTree, path: str, line_number: int) -> SourceLoca
     return SourceLocation(path, line_number, function.name, lines[line_number - 1])
 
 
-def source_literal_count(source_line: str, value: str) -> int:
-    delimited_value = re.compile(
-        rf"(?<![A-Za-z0-9_.-]){re.escape(value)}(?![A-Za-z0-9_.-])"
-    )
-    return sum(
-        len(list(delimited_value.finditer(literal)))
-        for literal in source_string_literals(source_line)
-    )
-
-
 def resolve_literal(tree: SourceTree, literal: str) -> SourceLocation | None:
     if not re.fullmatch(r"[a-z0-9.-]+", literal):
         return None
-    matches: list[SourceLocation] = []
-    for path in tree.paths:
-        for line_number, source_line in enumerate(tree.source_lines[path], 1):
-            count = source_literal_count(source_line, literal)
-            if not count:
-                continue
-            location = source_location(tree, path, line_number)
-            if location is None:
-                return None
-            matches.extend([location] * count)
-    return matches[0] if len(matches) == 1 else None
+    matches = tree.source_literal_locations.get(literal, ())
+    if len(matches) != 1:
+        return None
+    path, line_number = matches[0]
+    return source_location(tree, path, line_number)
 
 
 def source_calls_on_line(tree: SourceTree, path: str, line_number: int) -> list[SourceCall]:
@@ -1019,6 +1055,21 @@ def mapped_assertion(
         return None
     binding = scenario_binding(tree, scenario)
     if binding is None:
+        return None
+    return mapped_assertion_from_tree(
+        tree, scenario, parsed, reported_location, sha, binding
+    )
+
+
+def mapped_assertion_from_tree(
+    tree: SourceTree,
+    scenario: str,
+    parsed: tuple[str, str | None] | None,
+    reported_location: tuple[str, int],
+    sha: str,
+    binding: ScenarioBinding,
+) -> str | None:
+    if sha == "unavailable" or parsed is None:
         return None
     first_id, second_id = parsed
     first = resolve_literal(tree, first_id)

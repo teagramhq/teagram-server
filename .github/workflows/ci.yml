@@ -4166,8 +4166,8 @@ jobs:
           ' "$RUNNER_TEMP/worker-runtime-report.json"
 
   # Keep the core behavioral signal independent from the broader CI suite.
-  # TestSmoke uses pgtest's disposable, per-test databases; the hosted runner
-  # and its Postgres container are discarded with this job.
+  # Each pgtest consumer has its own named Postgres container and disposable,
+  # per-test databases; the hosted runner is discarded with this job.
   test-smoke:
     name: 'test: smoke'
     if: ${{ !cancelled() }}
@@ -4199,93 +4199,13 @@ jobs:
       - name: Pre-pull the shared PostgreSQL test image with retry
         run: bash .github/scripts/pull-base-images.sh --image mirror.gcr.io/postgres:18-alpine
 
-      - name: Run isolated link landing process smoke
-        run: bash .github/scripts/smoke-linklanding.sh
-
-      - name: Run isolated Web selector smoke
-        run: go test -race ./internal/linkselector -run '^TestSelectorSmokeHappyPath$' -count=1
-
-      - name: Check sanitized smoke failure diagnostics
-        run: bash .github/scripts/test-smoke-diagnostics.sh
-
-      - name: Check link-edge container identity gate
+      - name: Check smoke worker script syntax
         run: |
-          bash -n deploy/link-edge/container-identity-gate.sh deploy/link-edge/test-container-identity-gate.sh
-          bash deploy/link-edge/test-container-identity-gate.sh
+          bash -n .github/scripts/run-smoke-pool.sh .github/scripts/run-core-smoke-selector.sh
+          shellcheck .github/scripts/run-smoke-pool.sh .github/scripts/run-core-smoke-selector.sh
 
-      - name: Check link-edge deployment
-        run: deploy/link-edge/test-deploy-main.sh
-
-      - name: Check isolated link-edge control evidence
-        run: python3 -m unittest discover -s deploy/link-edge -p 'test_*.py'
-
-      - name: Test linkprobe diagnostics
-        run: go test ./cmd/linkprobe
-
-      - name: Run isolated link-edge rollout control
-        run: python3 deploy/link-edge/isolated_control.py --evidence-dir "$RUNNER_TEMP/link-edge-control-evidence"
-
-      - name: Run uncached core smoke selector
-        timeout-minutes: 8
-        shell: bash
-        run: |
-          output=""
-          status=0
-          output=$(go test -json -count=1 -timeout 5m -v ./test/e2e -run '^TestSmoke' 2>&1) || status=$?
-          source .github/scripts/smoke-diagnostics.sh
-
-          has_test_event() {
-            jq -Re --arg action "$1" --arg test "$2" '
-              fromjson?
-              | select(.Package == "github.com/teagramhq/teagram-server/test/e2e"
-                  and .Action == $action and (.Test // "") == $test)
-            ' <<<"$output" >/dev/null
-          }
-
-          if [ "$status" -ne 0 ]; then
-            report_smoke_failure_diagnostics "$status" smoke <<<"$output" || true
-            exit "$status"
-          fi
-
-          if has_test_event skip TestSmoke; then
-            echo "::error::TestSmoke was skipped (category: scenario-skipped; details redacted)"
-            exit 1
-          fi
-          for scenario in "${SMOKE_SCENARIOS[@]}"; do
-            if has_test_event skip "TestSmoke/$scenario"; then
-              test="TestSmoke/$scenario"
-              echo "::error::$test was skipped (category: scenario-skipped; details redacted)"
-              exit 1
-            fi
-          done
-
-          if ! has_test_event run TestSmoke; then
-            echo "::error::TestSmoke did not run (category: selection-failure; details redacted)"
-            exit 1
-          fi
-
-          for scenario in "${SMOKE_SCENARIOS[@]}"; do
-            if ! has_test_event run "TestSmoke/$scenario"; then
-              echo "::error::TestSmoke/$scenario was not selected (category: selection-failure; details redacted)"
-              exit 1
-            fi
-            if ! has_test_event pass "TestSmoke/$scenario"; then
-              echo "::error::TestSmoke/$scenario did not pass (category: scenario-incomplete; details redacted)"
-              exit 1
-            fi
-          done
-
-          summary=$(jq -Rr '
-            fromjson?
-            | select(.Package == "github.com/teagramhq/teagram-server/test/e2e"
-                and .Action == "pass" and (.Test // "") == "")
-            | .Elapsed // empty
-          ' <<<"$output" | tail -n 1)
-          if [[ ! "$summary" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-            echo "::error::TestSmoke did not report a completed package run (category: package-incomplete; details redacted)"
-            exit 1
-          fi
-          printf 'ok github.com/teagramhq/teagram-server/test/e2e %ss\n' "$summary"
+      - name: Run isolated smokes in a three-worker pool
+        run: bash .github/scripts/run-smoke-pool.sh
 
   test-migrations:
     name: "test: migrations"
