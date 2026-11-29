@@ -14,11 +14,36 @@ tasks=(
 	core-smoke-selector
 )
 
+if [[ -n "${SMOKE_POOL_TEST_TASKS_FILE:-}" || -n "${SMOKE_POOL_TEST_RUNNER:-}" \
+	|| -n "${SMOKE_POOL_TEST_NO_STATUS_TASK:-}" ]]; then
+	if [[ -z "${SMOKE_POOL_TEST_TASKS_FILE:-}" || -z "${SMOKE_POOL_TEST_RUNNER:-}" \
+		|| ! -f "${SMOKE_POOL_TEST_TASKS_FILE:-}" || ! -f "${SMOKE_POOL_TEST_RUNNER:-}" ]]; then
+		printf 'smoke pool test mode requires a task file and runner file\n' >&2
+		exit 2
+	fi
+	mapfile -t tasks <"$SMOKE_POOL_TEST_TASKS_FILE"
+	if (( ${#tasks[@]} == 0 )); then
+		printf 'smoke pool test task file is empty\n' >&2
+		exit 2
+	fi
+	for task in "${tasks[@]}"; do
+		if [[ ! "$task" =~ ^[a-z0-9-]+$ ]]; then
+			printf 'invalid smoke pool test task: %s\n' "$task" >&2
+			exit 2
+		fi
+	done
+fi
+
 temp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 log_dir=$(mktemp -d "$temp_root/teagram-smoke-pool.XXXXXX")
 trap 'rm -rf -- "$log_dir"' EXIT
 
 run_task() {
+	if [[ -n "${SMOKE_POOL_TEST_RUNNER:-}" ]]; then
+		bash "$SMOKE_POOL_TEST_RUNNER" "$1"
+		return
+	fi
+
 	case "$1" in
 	link-landing)
 		bash .github/scripts/smoke-linklanding.sh
@@ -65,8 +90,21 @@ active_pids=()
 start_task() {
 	local task="$1" pid
 	(
-		local status=0 started_seconds="$SECONDS" elapsed_seconds
-		if run_task "$task" >"$log_dir/$task.log" 2>&1; then
+		local status=0 started_seconds="$SECONDS" elapsed_seconds commands_file="$log_dir/$task.commands"
+		if [[ -n "${SMOKE_POOL_TEST_NO_STATUS_TASK:-}" \
+			&& "$task" == "$SMOKE_POOL_TEST_NO_STATUS_TASK" ]]; then
+			if SMOKE_WORKFLOW_COMMANDS_FILE="$commands_file" run_task "$task" >"$log_dir/$task.log" 2>&1; then
+				:
+			fi
+			exit 137
+		fi
+		if [[ "$task" == core-smoke-selector || -n "${SMOKE_POOL_TEST_RUNNER:-}" ]]; then
+			if SMOKE_WORKFLOW_COMMANDS_FILE="$commands_file" run_task "$task" >"$log_dir/$task.log" 2>&1; then
+				status=0
+			else
+				status=$?
+			fi
+		elif run_task "$task" >"$log_dir/$task.log" 2>&1; then
 			status=0
 		else
 			status=$?
@@ -91,6 +129,7 @@ reap_one() {
 		if (( wait_status == 0 )); then
 			wait_status=1
 		fi
+		printf 'worker exited without recording a status\n' >>"$log_dir/$task.log"
 		printf '%s 0\n' "$wait_status" >"$log_dir/$task.status"
 	fi
 	local remaining=()
@@ -122,7 +161,7 @@ for task in "${tasks[@]}"; do
 	else
 		status=1
 		duration=0
-		printf 'worker did not record an exit status\n' >"$log_dir/$task.log"
+		printf 'worker exited without recording a status\n' >>"$log_dir/$task.log"
 		printf '%s %s\n' "$status" "$duration" >"$status_file"
 	fi
 	printf '::group::test: smoke item %s (exit %s, duration %ss)\n' "$task" "$status" "$duration"
@@ -130,6 +169,10 @@ for task in "${tasks[@]}"; do
 	cat "$log_dir/$task.log"
 	printf '\n::%s::\n' "$stop_token"
 	printf '::endgroup::\n'
+	commands_file="$log_dir/$task.commands"
+	if [[ -s "$commands_file" ]]; then
+		cat "$commands_file"
+	fi
 	if [[ "$status" == 0 ]]; then
 		printf 'PASS: test: smoke item %s (%ss)\n' "$task" "$duration"
 	else
@@ -140,7 +183,7 @@ done
 
 if (( failed != 0 )); then
 	for task in "${tasks[@]}"; do
-		status=$(<"$log_dir/$task.status")
+		read -r status _ <"$log_dir/$task.status"
 		if [[ "$status" != 0 ]]; then
 			printf '::error::test: smoke item %s failed (exit %s)\n' "$task" "$status"
 		fi

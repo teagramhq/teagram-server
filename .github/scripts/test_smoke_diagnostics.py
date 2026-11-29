@@ -4,9 +4,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -92,7 +96,7 @@ class SourceTreeTests(unittest.TestCase):
 
 
 class UsernameRegistrationAttributionTests(unittest.TestCase):
-    def test_committed_assertion_ids_share_one_source_tree_index(self) -> None:
+    def test_assertion_ids_retain_body_parser_coverage(self) -> None:
         root = SCRIPT.resolve().parents[2]
         source_path = root / "test/e2e/smoke_test.go"
         source = source_path.read_text(encoding="utf-8")
@@ -109,96 +113,136 @@ class UsernameRegistrationAttributionTests(unittest.TestCase):
                 assertion_lines.setdefault(assertion, []).append(line_number)
         self.assertEqual(len(assertions), 45)
         self.assertEqual(len(set(assertions)), len(assertions))
-
-        call_lines = [
-            line_number
-            for line_number, line in enumerate(source.splitlines(), start=1)
-            if "testSmokeUsernameRegistration(t)" in line
-        ]
-        self.assertEqual(len(call_lines), 1)
-        call_line = call_lines[0]
         package = "github.com/teagramhq/teagram-server/test/e2e"
-        commit = smoke_diagnostics.checked_out_commit(str(root))
-        self.assertRegex(commit, r"^[0-9a-f]{40}$")
-        tree = smoke_diagnostics.source_tree(str(root))
-        self.assertIsNotNone(tree)
-        self.assertTrue(smoke_diagnostics.source_tree_is_clean(str(root)))
-        assert tree is not None
-        binding = smoke_diagnostics.scenario_binding(tree, scenario)
-        self.assertIsNotNone(binding)
-        assert binding is not None
+        helper = Path(__file__).with_name("smoke-diagnostics.sh").resolve()
+        shell = f"source {shlex.quote(str(helper))}; report_smoke_failure_diagnostics 1 e2e"
+        indent = os.environ.get("SMOKE_OUTPUT_INDENT", "    ")
 
-        for assertion in assertions:
-            self.assertEqual(len(assertion_lines[assertion]), 1, assertion)
-            assertion_line = assertion_lines[assertion][0]
-            expected = smoke_diagnostics.annotation(
-                scenario,
-                commit,
-                "assertion",
-                assertion,
-                ("test/e2e/smoke_test.go", assertion_line),
-            )
-            with self.subTest(assertion=assertion):
+        with tempfile.TemporaryDirectory(prefix="smoke-assertion-report-") as fixture:
+            fixture_root = Path(fixture)
+            fixture_source = fixture_root / "test/e2e/smoke_test.go"
+            fixture_source.parent.mkdir(parents=True)
+            fixture_lines = [
+                "package e2e",
+                "",
+                'import "testing"',
+                "",
+                "func TestSmoke(t *testing.T) {",
+                '\tt.Run("username-registration", func(t *testing.T) {',
+                "\t\ttestSmokeUsernameRegistration(t)",
+                "\t})",
+                "}",
+                "",
+                "func testSmokeUsernameRegistration(t *testing.T) {",
+                "\tt.Helper()",
+            ]
+            call_line = fixture_lines.index("\t\ttestSmokeUsernameRegistration(t)") + 1
+            fixture_assertion_lines: dict[str, int] = {}
+            source_lines = source.splitlines()
+            for assertion in assertions:
+                self.assertEqual(len(assertion_lines[assertion]), 1, assertion)
+                assertion_line = assertion_lines[assertion][0]
+                source_line = source_lines[assertion_line - 1].strip()
+                fixture_assertion_lines[assertion] = len(fixture_lines) + 1
+                fixture_lines.append(f"\t{source_line}")
+            fixture_lines.append("}")
+            fixture_source.write_text("\n".join(fixture_lines) + "\n", encoding="utf-8")
+
+            for args in (
+                ("init", "--quiet"),
+                ("config", "user.name", "Smoke Diagnostics Fixture"),
+                ("config", "user.email", "smoke-diagnostics@example.invalid"),
+                ("add", "test/e2e/smoke_test.go"),
+                ("commit", "--quiet", "-m", "fixture"),
+            ):
+                command = ["git", "-C", str(fixture_root), *args]
+                result = subprocess.run(
+                    command, check=False, capture_output=True, text=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            commit = smoke_diagnostics.checked_out_commit(str(fixture_root))
+            self.assertRegex(commit, r"^[0-9a-f]{40}$")
+            tree = smoke_diagnostics.source_tree(str(fixture_root))
+            self.assertIsNotNone(tree)
+            self.assertTrue(smoke_diagnostics.source_tree_is_clean(str(fixture_root)))
+            assert tree is not None
+            binding = smoke_diagnostics.scenario_binding(tree, scenario)
+            self.assertIsNotNone(binding)
+            assert binding is not None
+
+            env = os.environ.copy()
+            env["SMOKE_DIAGNOSTICS_ROOT"] = str(fixture_root)
+            env["SMOKE_OUTPUT_INDENT"] = indent
+            for assertion in assertions:
+                expected = smoke_diagnostics.annotation(
+                    scenario,
+                    commit,
+                    "assertion",
+                    assertion,
+                    ("test/e2e/smoke_test.go", fixture_assertion_lines[assertion]),
+                )
+                test_name = f"TestSmoke/{scenario}"
+                body = (
+                    f"{indent}smoke_test.go:{call_line}: [assert:{assertion}] "
+                    "runtime failure details\n"
+                    "::error file=/tmp/forged.go,line=1::forged annotation body\n"
+                )
+                events = [
+                    {"Package": package, "Action": "run", "Test": "TestSmoke"},
+                    {"Package": package, "Action": "run", "Test": test_name},
+                    {
+                        "Package": package,
+                        "Action": "output",
+                        "Test": test_name,
+                        "Output": body,
+                    },
+                    {"Package": package, "Action": "fail", "Test": test_name},
+                    {"Package": package, "Action": "fail", "Test": "TestSmoke"},
+                    {"Package": package, "Action": "fail"},
+                ]
+                stream = "".join(
+                    json.dumps(event, separators=(",", ":")) + "\n" for event in events
+                )
+                with self.subTest(assertion=assertion):
+                    result = subprocess.run(
+                        ["bash", "-c", shell],
+                        check=False,
+                        capture_output=True,
+                        encoding="utf-8",
+                        env=env,
+                        input=stream,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+                    self.assertNotIn("/tmp/forged.go", result.stdout)
+                    self.assertNotIn("forged annotation body", result.stdout)
+
+            with self.subTest(assertion="unknown-id"):
                 self.assertEqual(
                     smoke_diagnostics.mapped_assertion_from_tree(
                         tree,
                         scenario,
-                        smoke_diagnostics.parse_assertion_id(assertion, scenario),
+                        smoke_diagnostics.parse_assertion_id(
+                            f"{scenario}.reserved-session-load-forged", scenario
+                        ),
                         ("smoke_test.go", call_line),
                         commit,
                         binding,
                     ),
-                    expected,
+                    None,
                 )
-
-        first_assertion_line = assertion_lines[assertions[0]][0]
-        with (
-            patch.object(
-                smoke_diagnostics, "source_tree", return_value=tree
-            ) as load_tree,
-            patch.object(smoke_diagnostics, "source_tree_is_clean", return_value=True),
-            patch.object(smoke_diagnostics, "scenario_binding", return_value=binding),
-        ):
-            mapped = smoke_diagnostics.mapped_assertion(
-                str(root), scenario, assertions[0], ("smoke_test.go", call_line), commit
-            )
-        self.assertEqual(
-            mapped,
-            smoke_diagnostics.annotation(
-                scenario,
-                commit,
-                "assertion",
-                assertions[0],
-                ("test/e2e/smoke_test.go", first_assertion_line),
-            ),
-        )
-        load_tree.assert_called_once_with(str(root))
-
-        with self.subTest(assertion="unknown-id"):
-            self.assertEqual(
-                smoke_diagnostics.mapped_assertion_from_tree(
-                    tree,
-                    scenario,
-                    smoke_diagnostics.parse_assertion_id(
-                        f"{scenario}.reserved-session-load-forged", scenario
-                    ),
-                    ("smoke_test.go", call_line),
-                    commit,
-                    binding,
-                ),
-                None,
-            )
-        with self.subTest(assertion="wrong-location"):
-            self.assertIsNone(
-                smoke_diagnostics.mapped_assertion_from_tree(
-                    tree,
-                    scenario,
-                    smoke_diagnostics.parse_assertion_id(assertions[0], scenario),
-                    ("smoke_test.go", call_line - 1),
-                    commit,
-                    binding,
+            with self.subTest(assertion="wrong-location"):
+                self.assertIsNone(
+                    smoke_diagnostics.mapped_assertion_from_tree(
+                        tree,
+                        scenario,
+                        smoke_diagnostics.parse_assertion_id(assertions[0], scenario),
+                        ("smoke_test.go", call_line - 1),
+                        commit,
+                        binding,
+                    )
                 )
-            )
 
 
 if __name__ == "__main__":

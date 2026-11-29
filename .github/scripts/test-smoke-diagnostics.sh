@@ -4,6 +4,7 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$script_dir/smoke-diagnostics.sh"
 bash "$script_dir/test-run-core-smoke-selector.sh"
+bash "$script_dir/test-run-smoke-pool.sh"
 
 SMOKE_OUTPUT_INDENT=$(smoke_diagnostic_output_indent) || {
   printf 'hosted smoke output indentation fixture failed\n' >&2
@@ -35,7 +36,9 @@ require_literal() {
 require_literal "$script_dir/run-core-smoke-selector.sh" \
   "go test -json -count=1 -timeout 5m -v ./test/e2e -run '^TestSmoke' 2>&1"
 require_literal "$script_dir/run-core-smoke-selector.sh" \
-  'report_smoke_failure_diagnostics "$status" smoke <<<"$output" || true'
+  'report_smoke_failure_diagnostics "$status" smoke <<<"$output" >"$workflow_commands_file"'
+require_literal "$script_dir/run-core-smoke-selector.sh" \
+  '::warning::Smoke failure diagnostics could not be generated'
 require_literal "$script_dir/run-smoke-pool.sh" 'readonly worker_count=3'
 require_literal "$script_dir/run-smoke-pool.sh" \
   'TG_PGTEST_CONTAINER_NAME=tg-test-pg-smoke-diagnostics'
@@ -45,6 +48,8 @@ require_literal "$script_dir/run-smoke-pool.sh" \
   'python3 deploy/link-edge/isolated_control.py --evidence-dir "$RUNNER_TEMP/link-edge-control-evidence"'
 require_literal "$script_dir/run-smoke-pool.sh" \
   '::error::test: smoke item %s failed (exit %s)'
+require_literal "$script_dir/run-smoke-pool.sh" \
+  'worker exited without recording a status'
 # The real-server fixture family has its own lane. Pin the remaining-suite
 # selector and ensure its result gate rejects any fixture test event.
 fixture_test_prefix='^TestRealServerFixture'
