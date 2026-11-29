@@ -174,7 +174,34 @@ class UsernameRegistrationAttributionTests(unittest.TestCase):
             env = os.environ.copy()
             env["SMOKE_DIAGNOSTICS_ROOT"] = str(fixture_root)
             env["SMOKE_OUTPUT_INDENT"] = indent
+            assertion_shapes: dict[tuple[str, str], str] = {}
             for assertion in assertions:
+                parsed = smoke_diagnostics.parse_assertion_id(assertion, scenario)
+                self.assertIsNotNone(parsed, assertion)
+                assert parsed is not None
+                expected = smoke_diagnostics.annotation(
+                    scenario,
+                    commit,
+                    "assertion",
+                    assertion,
+                    ("test/e2e/smoke_test.go", fixture_assertion_lines[assertion]),
+                )
+                mapped = smoke_diagnostics.mapped_assertion_from_tree(
+                    tree,
+                    scenario,
+                    parsed,
+                    ("smoke_test.go", call_line),
+                    commit,
+                    binding,
+                )
+                self.assertEqual(mapped, expected, assertion)
+                category = re.search(r"category: ([a-z-]+);", mapped or "")
+                self.assertIsNotNone(category, assertion)
+                assert category is not None
+                id_shape = "paired" if parsed[1] is not None else "single"
+                assertion_shapes.setdefault((id_shape, category.group(1)), assertion)
+
+            for assertion_shape, assertion in assertion_shapes.items():
                 expected = smoke_diagnostics.annotation(
                     scenario,
                     commit,
@@ -204,7 +231,7 @@ class UsernameRegistrationAttributionTests(unittest.TestCase):
                 stream = "".join(
                     json.dumps(event, separators=(",", ":")) + "\n" for event in events
                 )
-                with self.subTest(assertion=assertion):
+                with self.subTest(assertion_shape=assertion_shape):
                     result = subprocess.run(
                         ["bash", "-c", shell],
                         check=False,
