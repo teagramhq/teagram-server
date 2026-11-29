@@ -154,6 +154,25 @@ check_tunnel_token() {
   fi
 }
 
+check_haproxy_config() {
+  local config_dir config_file
+  if ! config_dir=$(jq -er '
+    [.services.haproxy.volumes[]? |
+      select(.type == "bind" and .target == "/usr/local/etc/haproxy") | .source]
+    | if length == 1 and (.[0] | type == "string" and length > 0) then .[0] else empty end
+  ' <<<"$CONFIG_JSON" 2>/dev/null); then
+    fail haproxy-config "HAProxy config bind is missing or ambiguous"
+    return 0
+  fi
+  config_file=${config_dir%/}/haproxy.cfg
+  if [[ $config_dir != /* || -L $config_dir || ! -d $config_dir ||
+    -L $config_file || ! -f $config_file || ! -s $config_file ]]; then
+    fail haproxy-config "rendered config is missing or unsafe: $config_file"
+  else
+    pass haproxy-config
+  fi
+}
+
 # Each check below reads the rendered JSON from CONFIG_JSON.
 check_config_shape() {
   if ! jq -e '[.services[] | select(has("build"))] | length == 0' <<<"$CONFIG_JSON" >/dev/null; then
@@ -334,6 +353,7 @@ check_secrets
 CONFIG_JSON=""
 if CONFIG_JSON=$(render_config) && [[ -n $CONFIG_JSON ]]; then
   pass compose-config
+  check_haproxy_config
   check_config_shape
   check_blob_cap
 else

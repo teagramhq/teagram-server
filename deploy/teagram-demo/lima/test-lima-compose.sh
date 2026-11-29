@@ -236,6 +236,15 @@ compose() {
 
 LIMA_JSON=$TMP_DIR/lima.json
 compose -f "$LIMA_COMPOSE" --project-name teagram-demo config --format json > "$LIMA_JSON"
+HAPROXY_CONFIG_DIR=$TMP_DIR/haproxy-config
+LIMA_CHECK_CONFIG=$TMP_DIR/lima-check.json
+mkdir -p "$HAPROXY_CONFIG_DIR"
+printf 'global\n' > "$HAPROXY_CONFIG_DIR/haproxy.cfg"
+jq --arg src "$HAPROXY_CONFIG_DIR" '
+  .services.haproxy.volumes |= map(
+    if .type == "bind" and .target == "/usr/local/etc/haproxy" then .source = $src else . end
+  )
+' "$LIMA_JSON" > "$LIMA_CHECK_CONFIG"
 
 TAMPERED_CONFIG_DIR=$TMP_DIR/tampered-config
 mkdir -p "$TAMPERED_CONFIG_DIR"
@@ -308,6 +317,26 @@ if grep -Fq 'egress-isolation-threat-model.md' "$SCRIPT_DIR/README.md"; then
 else
   not_ok 'Lima egress threat model is listed with the firewall files'
 fi
+
+python3 - "$SCRIPT_DIR/README.md" <<'PY'
+from pathlib import Path
+import sys
+
+
+readme = Path(sys.argv[1]).read_text(encoding="utf-8")
+commands = [
+    "deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \\",
+    "deploy/teagram-demo/lima/check.sh && \\",
+    "deploy/teagram-demo/lima/install-egress-isolation.sh && \\",
+    "rc-service teagram-demo-stack start",
+]
+for heading in ("## Egress isolation", "## Cutover notes"):
+    section = readme.split(heading, 1)[1]
+    code = section.split("```sh\n", 1)[1].split("\n```", 1)[0]
+    positions = [code.find(command) for command in commands]
+    if any(position < 0 for position in positions) or positions != sorted(positions):
+        raise SystemExit(f"{heading}: Lima first-start steps must be chained in safe order")
+PY
 
 # Criterion 2: every service has a memory limit, and the long-running ones fit
 # in 200 MiB. migrate is one-shot, so it is outside that sum.
@@ -706,7 +735,7 @@ CHECK_OUT=$TMP_DIR/check.out
 STATFS_LOG=$TMP_DIR/statfs.log
 : > "$STATFS_LOG"
 set +e
-run_check > "$CHECK_OUT" 2>&1
+run_check "" 0 "$LIMA_CHECK_CONFIG" > "$CHECK_OUT" 2>&1
 check_status=$?
 set -e
 if grep -qxF 'FAIL blob-cap: /srv/teagram-demo-blobs is not a mount point' "$CHECK_OUT" \
@@ -718,7 +747,7 @@ else
   not_ok 'check.sh rejects an unmounted blob cap'
   cat "$CHECK_OUT" >&2
 fi
-for name in env-file secret-files tunnel-token compose-config config-build config-qa-invite edge-health-bind postgres-pool image-digests mem-limits subnets; do
+for name in env-file secret-files tunnel-token compose-config haproxy-config config-build config-qa-invite edge-health-bind postgres-pool image-digests mem-limits subnets; do
   if grep -q "^PASS $name" "$CHECK_OUT"; then
     ok "check.sh passes $name on the fixture"
   else
@@ -742,13 +771,30 @@ chmod 700 "$BLOB_MOUNT_FIXTURE/data"
 BLOB_MOUNT_CONFIG=$TMP_DIR/blob-mount-config.json
 jq --arg src "$BLOB_MOUNT_FIXTURE/data" \
   '.services.teagramd.volumes |= map(if .type == "bind" and .target == "/var/lib/teagramd-blobs" then .source = $src else . end)' \
-  "$LIMA_JSON" > "$BLOB_MOUNT_CONFIG"
+  "$LIMA_CHECK_CONFIG" > "$BLOB_MOUNT_CONFIG"
+rm -f -- "$HAPROXY_CONFIG_DIR/haproxy.cfg"
+: > "$STATFS_LOG"
+set +e
+run_check "" 0 "$BLOB_MOUNT_CONFIG" "" "" 0 "$ENV_FILE" "$BLOB_MOUNT_FIXTURE" 1 > "$CHECK_OUT" 2>&1
+check_status=$?
+set -e
+if ((check_status == 1)) \
+  && grep -qx "FAIL haproxy-config: rendered config is missing or unsafe: $HAPROXY_CONFIG_DIR/haproxy.cfg" "$CHECK_OUT" \
+  && grep -qx 'would_reject (1 failing)' "$CHECK_OUT"; then
+  ok 'check.sh rejects a missing rendered HAProxy config'
+else
+  not_ok 'check.sh rejects a missing rendered HAProxy config'
+  cat "$CHECK_OUT" >&2
+fi
+
+printf 'global\n' > "$HAPROXY_CONFIG_DIR/haproxy.cfg"
 : > "$STATFS_LOG"
 set +e
 run_check "" 0 "$BLOB_MOUNT_CONFIG" "" "" 0 "$ENV_FILE" "$BLOB_MOUNT_FIXTURE" 1 > "$CHECK_OUT" 2>&1
 check_status=$?
 set -e
 if ((check_status == 0)) \
+  && grep -qx 'PASS haproxy-config' "$CHECK_OUT" \
   && grep -qx 'PASS blob-cap' "$CHECK_OUT" \
   && grep -qx 'would_apply' "$CHECK_OUT" \
   && grep -qx "$BLOB_MOUNT_FIXTURE 983040 4096" "$STATFS_LOG"; then

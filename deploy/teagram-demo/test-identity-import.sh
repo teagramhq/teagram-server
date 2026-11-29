@@ -667,4 +667,21 @@ grep -Fq 'Lima installs require identity import' "$CASE_OUTPUT"
 assert_not_contains 'bootstrap-identity' "$CASE_LOG"
 assert_no_secret_output
 
+new_case prepare-runtime
+if ! env PATH="$MOCK_BIN:$PATH" TEAGRAM_DEMO_LIMA_ENV_FILE="$CASE_ENV" \
+  TEAGRAM_DEMO_SECRETS_DIR="$CASE_ROOT/secrets" \
+  DEMO_DEPLOY_TARGET=charlie \
+  TEAGRAM_TEST_DOCKER_LOG="$CASE_LOG" "$TEST_INIT" --prepare-lima-runtime \
+  >"$CASE_OUTPUT" 2>&1; then
+  cat "$CASE_OUTPUT" >&2
+  printf 'Lima runtime preparation failed\n' >&2
+  exit 1
+fi
+[[ -s "$TEST_REPO/.state/teagram-demo/haproxy-config/haproxy.cfg" ]]
+[[ ! -e "$TEST_REPO/.state/teagram-demo/haproxy-run" &&
+  ! -L "$TEST_REPO/.state/teagram-demo/haproxy-run" ]]
+[[ ! -e "$CASE_VOLUME_ROOT/$VOLUME_NAME" ]]
+[[ ! -s "$CASE_LOG" ]]
+assert_no_secret_output
+
 printf 'demo identity import contract holds\n'

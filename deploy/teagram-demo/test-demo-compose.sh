@@ -1875,8 +1875,14 @@ if "compose build" in deploy or "compose build" in init:
 waiter = Path(sys.argv[4]).read_text(encoding="utf-8")
 if "demo_wait_migration()" not in waiter or 'docker wait "${migration_ids[0]}"' not in waiter:
     raise SystemExit("demo-common.sh: migration helper must wait for the container exit code")
-if 'install -d -o 99 -g 99 -m 0700 "$DEMO_STATE_DIR/haproxy-run"' not in waiter:
-    raise SystemExit("demo-common.sh: HAProxy runtime socket directory must be writable only by the image's haproxy user")
+runtime_prepare = waiter.split("demo_prepare_haproxy_runtime() {", 1)[1].split("\n}", 1)[0]
+assert_text_order(runtime_prepare, "demo-common.sh HAProxy runtime directory isolation", [
+    'if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then',
+    '[[ ! -e "$DEMO_STATE_DIR/haproxy-run" && ! -L "$DEMO_STATE_DIR/haproxy-run" ]]',
+    'install -d -o 99 -g 99 -m 0700 "$DEMO_STATE_DIR/haproxy-run"',
+    '\n  fi\n',
+    'python3 "$DEMO_SCRIPT_DIR/render-haproxy-config.py"',
+])
 forced_command = Path(sys.argv[5]).read_text(encoding="utf-8")
 wipe = Path(sys.argv[1]).read_text(encoding="utf-8")
 if 'LOCK_PATH="$DEMO_REPO_ROOT/.state/deploy.lock"' not in wipe:
