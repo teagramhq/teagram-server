@@ -197,6 +197,13 @@ TG_UPLOADS_DISABLED=false env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE
   -u TG_TURNSTILE_SIGNIN_ENABLED \
   -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_TURNSTILE_SECRET_KEY_FILE \
   "${compose[@]}" config --format json > "$TMP_DIR/target.json"
+jq -e '
+  .services.teagramd.environment.TG_FRAGMENT_LINK_HOST == "demo.teagram.io"
+  and .services["teagramd-next"].environment.TG_FRAGMENT_LINK_HOST == "demo.teagram.io"
+' "$TMP_DIR/target.json" >/dev/null || {
+  printf 'root demo servers must use the configured fragment-link host\n' >&2
+  exit 1
+}
 jq -e \
   --arg secretFile "$secret_file" \
   --arg haproxyConfigHash "$TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256" \
