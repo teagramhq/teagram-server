@@ -565,7 +565,7 @@ func TestPinnedChannel(t *testing.T) {
 	})
 
 	// 2. A exports an invite and B joins.
-	var inviteHash string
+	var inviteHashValue string
 	if err := exec(aCmds, func(ctx context.Context, c *tg.Client) error {
 		inv, err := c.MessagesExportChatInvite(ctx, &tg.MessagesExportChatInviteRequest{
 			Peer: peerChannel(aUserID, channelID),
@@ -577,12 +577,12 @@ func TestPinnedChannel(t *testing.T) {
 		if !ok {
 			return errors.New("exportChatInvite: unexpected response type")
 		}
-		if !strings.HasPrefix(exp.Link, testPublicLinkPrefix+"+") {
+		if !strings.HasPrefix(exp.Link, testPublicLinkPrefix+"#~") {
 			return errors.New("exportChatInvite: link did not use the configured prefix")
 		}
-		inviteHash = strings.TrimPrefix(exp.Link, testPublicLinkPrefix+"+")
-		if !validInviteHash(inviteHash) {
-			return errors.New("exportChatInvite: link did not contain a valid hash")
+		inviteHashValue = inviteHash(exp.Link)
+		if !validInviteHash(inviteHashValue) {
+			return errors.New("exportChatInvite: link did not contain a valid v1 join hash")
 		}
 		return nil
 	}); err != nil {
@@ -590,7 +590,7 @@ func TestPinnedChannel(t *testing.T) {
 	}
 
 	if err := exec(bCmds, func(ctx context.Context, c *tg.Client) error {
-		_, err := c.MessagesImportChatInvite(ctx, inviteHash)
+		_, err := c.MessagesImportChatInvite(ctx, inviteHashValue)
 		return err
 	}); err != nil {
 		t.Fatalf("B join channel: %v", err)

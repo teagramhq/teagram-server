@@ -2,7 +2,7 @@ package e2e_test
 
 import (
 	"fmt"
-	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +10,7 @@ import (
 	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/config"
+	"github.com/teagramhq/teagram-server/internal/fragmentlink"
 )
 
 const (
@@ -165,9 +166,16 @@ func testSmokeUserInvites(t *testing.T) {
 	if err := client.client.Invoke(f.ctx, smokeUserInviteRequest{constructor: smokeCreateUserInviteRequestID}, &created); err != nil {
 		t.Fatalf("teagram.createUserInvite: %v", err)
 	}
-	secretPattern := regexp.MustCompile(`^` + regexp.QuoteMeta(testPublicLinkPrefix+"invite#") + `[0-9a-f]{64}$`)
-	if !secretPattern.MatchString(created.Link) {
-		t.Fatalf("create invite link = %q, want fixed invite path and lowercase fragment secret", created.Link)
+	if !strings.HasPrefix(created.Link, testPublicLinkPrefix+"#~") {
+		t.Fatalf("create invite link does not use the configured v1 fragment prefix")
+	}
+	marker := strings.LastIndex(created.Link, "#")
+	target, err := fragmentlink.Decode(created.Link[marker:])
+	if err != nil {
+		t.Fatalf("decode create invite fragment: %v", err)
+	}
+	if target.Type != fragmentlink.TypeSignUpInvite || target.Host != "" || len(target.Secret) != 32 {
+		t.Fatalf("create invite target has type %s, host %q, and secret length %d; want default-host type 5 with a 32-byte secret", target.Type, target.Host, len(target.Secret))
 	}
 	if delta := time.Until(time.Unix(int64(created.ExpiresAt), 0)); delta < 7*24*time.Hour-2*time.Second || delta > 7*24*time.Hour+2*time.Second {
 		t.Fatalf("invite expiry is %s from now, want seven days", delta)

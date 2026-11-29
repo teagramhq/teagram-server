@@ -29,6 +29,7 @@ REAL_LN=$(command -v ln)
 mkdir -p "$TEST_SCRIPT_DIR/lima" "$MOCK_BIN"
 cp "$SCRIPT_DIR/init-demo.sh" "$TEST_INIT"
 cp "$SCRIPT_DIR/demo-common.sh" "$TEST_SCRIPT_DIR/demo-common.sh"
+cp "$SCRIPT_DIR/update-fragment-link-host.py" "$TEST_SCRIPT_DIR/update-fragment-link-host.py"
 cp "$SCRIPT_DIR/validate-env.py" "$TEST_SCRIPT_DIR/validate-env.py"
 cp "$SCRIPT_DIR/haproxy.cfg" "$TEST_SCRIPT_DIR/haproxy.cfg"
 cp "$SCRIPT_DIR/render-haproxy-config.py" "$TEST_SCRIPT_DIR/render-haproxy-config.py"
@@ -318,6 +319,7 @@ new_case() {
   cat > "$CASE_ENV" <<EOF
 POSTGRES_PASSWORD=$POSTGRES_PASSWORD_FIXTURE
 TG_PUBLIC_LINK_PREFIX=https://demo.teagram.io/
+TG_FRAGMENT_LINK_HOST=demo.teagram.io
 TG_AUTHKEY_ENC_KEY=$AUTHKEY_FIXTURE
 TEAGRAM_DEMO_TURNSTILE_SITE_KEY=fixture-site-key
 TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:$IMAGE_DIGEST
@@ -663,6 +665,23 @@ if env PATH="$MOCK_BIN:$PATH" TEAGRAM_DEMO_LIMA_ENV_FILE="$CASE_ENV" \
 fi
 grep -Fq 'Lima installs require identity import' "$CASE_OUTPUT"
 assert_not_contains 'bootstrap-identity' "$CASE_LOG"
+assert_no_secret_output
+
+new_case prepare-runtime
+if ! env PATH="$MOCK_BIN:$PATH" TEAGRAM_DEMO_LIMA_ENV_FILE="$CASE_ENV" \
+  TEAGRAM_DEMO_SECRETS_DIR="$CASE_ROOT/secrets" \
+  DEMO_DEPLOY_TARGET=charlie \
+  TEAGRAM_TEST_DOCKER_LOG="$CASE_LOG" "$TEST_INIT" --prepare-lima-runtime \
+  >"$CASE_OUTPUT" 2>&1; then
+  cat "$CASE_OUTPUT" >&2
+  printf 'Lima runtime preparation failed\n' >&2
+  exit 1
+fi
+[[ -s "$TEST_REPO/.state/teagram-demo/haproxy-config/haproxy.cfg" ]]
+[[ ! -e "$TEST_REPO/.state/teagram-demo/haproxy-run" &&
+  ! -L "$TEST_REPO/.state/teagram-demo/haproxy-run" ]]
+[[ ! -e "$CASE_VOLUME_ROOT/$VOLUME_NAME" ]]
+[[ ! -s "$CASE_LOG" ]]
 assert_no_secret_output
 
 printf 'demo identity import contract holds\n'

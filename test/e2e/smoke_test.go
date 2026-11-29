@@ -41,6 +41,7 @@ import (
 	"github.com/teagramhq/teagram-server/internal/catalog"
 	"github.com/teagramhq/teagram-server/internal/catalogpublish"
 	"github.com/teagramhq/teagram-server/internal/config"
+	"github.com/teagramhq/teagram-server/internal/fragmentlink"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/peerhash"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
@@ -3502,13 +3503,44 @@ func testSmokeChannel(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		want := testPublicLinkPrefix + "c/" + strconv.FormatInt(channelID, 10) + "/" + strconv.Itoa(secondPostID)
-		if exported.Link != want {
-			return fmt.Errorf("exported channel message link = %q, want %q", exported.Link, want)
+		if !strings.HasPrefix(exported.Link, testPublicLinkPrefix+"#~") {
+			return fmt.Errorf("exported channel message link = %q, want v1 fragment link", exported.Link)
+		}
+		target, err := fragmentlink.Decode(exported.Link[strings.LastIndex(exported.Link, "#"):])
+		if err != nil {
+			return fmt.Errorf("decode exported channel message link: %w", err)
+		}
+		channelLinkID := uint64(channelID)    //nolint:gosec // G115: smoke setup creates positive channel IDs.
+		messageLinkID := uint64(secondPostID) //nolint:gosec // G115: smoke setup creates positive message IDs.
+		if target.Type != fragmentlink.TypePrivateChannelMessage || target.Host != "" || target.ChannelID != channelLinkID || target.MessageID != messageLinkID {
+			return fmt.Errorf("exported channel message target = %#v, want default-server channel %d message %d", target, channelID, secondPostID)
 		}
 		return nil
 	}); err != nil {
 		t.Fatalf("subscriber exportMessageLink: %v", err)
+	}
+	if err := creator.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+		invite, err := api.MessagesExportChatInvite(ctx, &tg.MessagesExportChatInviteRequest{Peer: peerChannel(creator.id, channelID)})
+		if err != nil {
+			return err
+		}
+		exported, ok := invite.(*tg.ChatInviteExported)
+		if !ok {
+			return fmt.Errorf("exported channel invite result = %T, want *tg.ChatInviteExported", invite)
+		}
+		if !strings.HasPrefix(exported.Link, testPublicLinkPrefix+"#~") {
+			return fmt.Errorf("exported channel invite = %q, want v1 fragment link", exported.Link)
+		}
+		target, err := fragmentlink.Decode(exported.Link[strings.LastIndex(exported.Link, "#"):])
+		if err != nil {
+			return fmt.Errorf("decode exported channel invite: %w", err)
+		}
+		if target.Type != fragmentlink.TypeJoinChat || target.Host != "" || len(target.Hash) != 16 {
+			return fmt.Errorf("exported channel invite target = %#v, want default-server join chat with a 16-byte hash", target)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("creator exportChatInvite: %v", err)
 	}
 	checkChannelReadState(subscriber, secondPostID, 0)
 	if err := subscriberOtherSession.call(f.ctx, func(ctx context.Context, api *tg.Client) error {

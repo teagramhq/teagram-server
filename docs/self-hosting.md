@@ -94,8 +94,8 @@ sudo install -o root -g root -m 0755 /tmp/teagramd /opt/teagram/bin/teagramd
 ```
 
 Create `/etc/teagram/teagram.env` as a root-only file. This command reads the
-generated secrets into the file without printing them. Replace the two public
-origins for your installation:
+generated secrets into the file without printing them. Replace the public
+origins and server host for your installation:
 
 ```sh
 sudo sh -c 'set -eu
@@ -107,6 +107,7 @@ umask 077
     "TG_RSA_KEY_PATH=/var/lib/teagram/server_key.pem" \
     "TG_BLOB_DIR=/var/lib/teagram/blobs" \
     "TG_PUBLIC_LINK_PREFIX=https://server.example.net/" \
+    "TG_FRAGMENT_LINK_HOST=server.example.net" \
     "TG_LISTEN_ADDR=127.0.0.1:2445" \
     "TG_ADVERTISE_ADDR=server.example.net:2443" \
     "TG_WEBSOCKET_LISTEN_ADDR=127.0.0.1:2444" \

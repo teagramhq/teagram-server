@@ -728,6 +728,7 @@ demo_require_env() {
       demo_fail 'lima environment file is missing or not a regular file'
       return 1
     }
+    python3 "$DEMO_SCRIPT_DIR/update-fragment-link-host.py" "$DEMO_ENV_FILE" || return 1
     python3 "$DEMO_SCRIPT_DIR/validate-env.py" --lima "$DEMO_ENV_FILE"
     return $?
   fi
@@ -735,6 +736,7 @@ demo_require_env() {
     demo_fail 'deploy/teagram-demo/.env is missing or not a regular file'
     return 1
   }
+  python3 "$DEMO_SCRIPT_DIR/update-fragment-link-host.py" "$DEMO_ENV_FILE" || return 1
   python3 "$DEMO_SCRIPT_DIR/update-websocket-origins.py" "$DEMO_ENV_FILE" || return 1
   demo_prepare_runtime_secret_access || return 1
   demo_ensure_qa_bypass_token || return 1
@@ -1238,9 +1240,14 @@ demo_prepare_haproxy_runtime() {
   active=$(demo_active_server)
   [[ ! -L "$DEMO_STATE_DIR" ]] || demo_fail 'demo state directory must not be a symlink'
   [[ ! -L "$DEMO_STATE_DIR/haproxy-config" ]] || demo_fail 'HAProxy config directory must not be a symlink'
-  [[ ! -L "$DEMO_STATE_DIR/haproxy-run" ]] || demo_fail 'HAProxy runtime directory must not be a symlink'
   install -d -o root -g root -m 0755 "$DEMO_STATE_DIR/haproxy-config"
-  install -d -o 99 -g 99 -m 0700 "$DEMO_STATE_DIR/haproxy-run"
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    [[ ! -e "$DEMO_STATE_DIR/haproxy-run" && ! -L "$DEMO_STATE_DIR/haproxy-run" ]] ||
+      demo_fail 'Lima HAProxy runtime directory must remain outside the checkout'
+  else
+    [[ ! -L "$DEMO_STATE_DIR/haproxy-run" ]] || demo_fail 'HAProxy runtime directory must not be a symlink'
+    install -d -o 99 -g 99 -m 0700 "$DEMO_STATE_DIR/haproxy-run"
+  fi
   python3 "$DEMO_SCRIPT_DIR/render-haproxy-config.py" "$active" \
     "$DEMO_SCRIPT_DIR/haproxy.cfg" "$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
 }

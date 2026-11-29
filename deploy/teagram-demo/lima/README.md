@@ -13,10 +13,11 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `prepare-blobs.sh` | Root, idempotent: fully allocated 4 GiB ext4 filesystem at `/srv/teagram-demo-blobs`, preserving 100 MiB free on the host filesystem, and proxy runtime directories outside the privileged checkout. Run once before starting the stack. |
 | `install-egress-isolation.sh` | Root, idempotent: installs source-scoped `FORWARD`, `DOCKER-USER`, and host `INPUT` rules and enables ordered OpenRC firewall and stack services. |
 | `egress-isolation-threat-model.md` | Scope, trust boundaries, controls, and residual risks for the Lima demo firewall policy. |
+| `deploy-access-threat-model.md` | Key custody and revocation, forced-command effects, listener isolation, and recovery for root SSH deployment access. |
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
 | `deploy-main.sh` | Stops the old server, migrates, starts one new server, checks `/healthz`, and restores the previous image if the new release fails. |
-| `install-deploy-entry.sh` | Idempotent root installer for the `teagram-deploy` account and the port 2223 SSH listener. It moves the Stage 1 proxy temp and HAProxy socket paths into the external runtime directory before scanning checkout ownership. Run by Steward at cutover. |
+| `install-deploy-entry.sh` | Idempotent root installer for the root forced-command key and port 2223 SSH listener. It moves the Stage 1 proxy temp and HAProxy socket paths into the external runtime directory before scanning checkout ownership. Run by Steward at cutover. |
 
 ## Root-only inputs on the host
 
@@ -24,7 +25,7 @@ Nothing secret is in the repository.
 
 | Path | Mode | Contents |
 | --- | --- | --- |
-| `/var/lib/teagram-demo/lima.env` | root:root 0600 | `POSTGRES_PASSWORD`, `TG_PUBLIC_LINK_PREFIX`, `TG_AUTHKEY_ENC_KEY`, `TEAGRAM_DEMO_TURNSTILE_SITE_KEY`, the bootstrap `TEAGRAM_DEMO_IMAGE_REF` (`name@sha256:`), and the `TG_RSA_KEY_FINGERPRINT` written by identity import. Once present, `.state/teagram-demo/active-release.json` selects the validated active image on boot. |
+| `/var/lib/teagram-demo/lima.env` | root:root 0600 | `POSTGRES_PASSWORD`, `TG_PUBLIC_LINK_PREFIX`, `TG_FRAGMENT_LINK_HOST`, `TG_AUTHKEY_ENC_KEY`, `TEAGRAM_DEMO_TURNSTILE_SITE_KEY`, the bootstrap `TEAGRAM_DEMO_IMAGE_REF` (`name@sha256:`), and the `TG_RSA_KEY_FINGERPRINT` written by identity import. Once present, `.state/teagram-demo/active-release.json` selects the validated active image on boot. |
 | `/var/lib/teagram-demo/secrets/` | root:root 0700 | Directory. |
 | `.../secrets/turnstile-secret-key` | root:65532 0440 | Siteverify secret, readable by the server uid through its group. |
 | `.../secrets/turnstile-qa-bypass-token` | root:65532 0440 | QA bypass token, readable by the server uid through its group. |
@@ -63,8 +64,8 @@ Limits of the long-running services, in MiB. The sum stays at or below 200.
 | cloudflared | 25 | 25 |
 | turnstile-egress (squid) | 24 | 23 |
 | haproxy | 10 | 10 |
-| edge (nginx) | 3 | 2 |
-| **Total** | **157** | |
+| edge (nginx) | 6 | 2 |
+| **Total** | **160** | |
 
 The Lima Compose environment caps the server pool at `TG_PG_MAX_CONNS=3`.
 The rollout uses a short maintenance window: it stops the old teagramd before
@@ -94,12 +95,16 @@ probe enabled Lima's WebSocket listener at `:2446` with the Compose origin and
 browser-only settings. It peaked at 39.13 MiB (41,029,632 bytes), with
 `memory.max=46,137,344`, `max=0`, `oom=0`, and `oom_kill=0`; both uploads passed
 ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/45721450279/job/139580703653)).
-The current gate runs three times on each head in a 46 MiB cgroup with
-`GOMEMLIMIT=18MiB` and fails unless each run stays at or below 44 MiB. The
+Each memory probe runs in a 46 MiB cgroup with `GOMEMLIMIT=17MiB` and passes
+only when that run stays at or below 44 MiB. CI defaults to three attempts and
+allows ten for diagnostics through the `LIMA_MEMORY_PROBE_ATTEMPTS` Actions
+variable. The
 previous 20 MiB soft limit reached 44.31 MiB and 44.04 MiB on PR head
 `fab6469765ac507753abbba443ee2e42559e9b00`, leaving less than the required
-two-MiB margin. The lower limit keeps that margin under concurrent uploads; the
-46 MiB cap remains within the 200 MiB Lima budget. Earlier 44 MiB-capped runs
+two-MiB margin. An 18 MiB limit narrowly missed that margin in one of ten runs
+on PR head `3c5e6a984006efc2e409115ccb73e276128f14df` (44.05 MiB, with no cgroup
+pressure or OOM events), so the soft limit is lowered another MiB. The 46 MiB
+cap remains within the 200 MiB Lima budget. Earlier 44 MiB-capped runs
 completed the same synchronized uploads successfully. The run on PR head
 `e1b212ae3457194d5500219bbfc76c6593f4e58e` peaked at 43.00,
 40.13, and 41.98 MiB; the first exceeded the former 42 MiB threshold, although
@@ -108,7 +113,7 @@ all uploads passed and `max`, `oom`, and `oom_kill` stayed at zero. On PR head
 44 MiB gate had peaks of 35.87, 36.16, and 40.22 MiB; each run reported
 `max=0`, `oom=0`, and `oom_kill=0` ([CI job 139612009143](https://github.com/teagramhq/teagram-server/actions/runs/45730687633/job/139612009143)).
 
-The long-running Lima stack uses 157 MiB of limits. `migrate` (64 MiB) is
+The long-running Lima stack uses 160 MiB of limits. `migrate` (64 MiB) is
 one-shot and outside the sum.
 
 ## Blobs
@@ -133,26 +138,40 @@ TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
   deploy/teagram-demo/lima/check.sh
 ```
 
-The check needs `docker`, `jq`, `python3`, GNU `stat`, and `mountpoint` and
-`findmnt` from util-linux. It fails if the blob cap is not mounted read-write,
-so it is expected to reject until `prepare-blobs.sh` has run. Compose parser
-diagnostics are withheld because malformed dotenv values can appear in its
-error text.
+The check needs `docker`, `jq`, `python3`, GNU `stat`, `mountpoint` and
+`findmnt` from util-linux, and `flock` from Alpine's `flock` package with `-w`
+and `-E` support. It fails if the blob cap is not mounted read-write, so it is
+expected to reject until `prepare-blobs.sh` has run. Compose parser diagnostics
+are withheld because malformed dotenv values can appear in its error text.
 
 ## Deploy entry and rollout
 
 At cutover, derive the public half of the existing `DEMO_DEPLOY_SSH_KEY` and
 pass it to the root installer as `TEAGRAM_DEMO_DEPLOY_PUBLIC_KEY`. The installer
-creates a non-root `teagram-deploy` account outside the Docker group and a
-separate OpenRC managed sshd bound only to `100.117.107.78:2223`. The account
-can authenticate with the configured public key and invoke only
-`/usr/local/sbin/teagram-demo-deploy`; the root wrapper checks the command again
-before it reaches the root-owned checkout. Lima's regular sshd configuration
-and listener on port 22 are verified unchanged.
+configures the separate OpenRC managed sshd on `100.117.107.78:2223` for root
+logins with `PermitRootLogin forced-commands-only`. It authorizes that key only
+in `/etc/ssh/authorized_keys/teagram-demo-deploy-root`, with
+`restrict,command="/usr/local/sbin/teagram-demo-deploy"`. The root wrapper reads
+`SSH_ORIGINAL_COMMAND`, checks the fixed command contract, and then reaches the
+root-owned checkout. The installer removes the old `teagram-deploy` account,
+its managed sudoers rule, authorized-key file, and unprivileged entrypoint. It
+does not install or remove the sudo package; after verifying the new login, the
+Steward removes the sudo package. Lima's regular sshd
+configuration and listener on port 22 are verified unchanged.
 
-The deploy workflow continues to read host, port, known hosts, and login user
-from the `demo` environment variables. At cutover, set those values to lima and
-`teagram-deploy`. QA invite remains pinned to charlie.
+The deploy workflow reads host, port, known hosts, and login user from the
+`demo` environment variables. Let any already queued demo deployment finish,
+then run the installer and pass the root key login and command-contract checks.
+After those checks, set `DEMO_DEPLOY_USER=root` in the `demo` environment. Set
+the host, port, and pinned host key to Lima at cutover. QA invite remains pinned
+to charlie.
+
+To roll back before removing sudo, restore the previous trusted main checkout
+and rerun its `install-deploy-entry.sh` with the same public key. It reinstalls
+the `teagram-deploy` account, sudo rule, and old listener configuration. The
+demo deploy key must then be tested as `teagram-deploy` on port 2223. Remove the
+sudo package only after the root forced-command login and command contract have
+been verified.
 
 Before stopping the current service, the deploy checks the Lima setup, verifies
 the active image is locally available for rollback, checks the live `/healthz`,
@@ -173,13 +192,24 @@ This retention policy also applies to charlie's `teagram-dev` deployments.
 
 ## Egress isolation
 
-Run the root installer while Docker is running:
+Prepare and preflight the first start before enabling the stack at boot:
 
 ```sh
-deploy/teagram-demo/lima/install-egress-isolation.sh
-rc-service teagram-demo-stack start
-deploy/teagram-demo/lima/install-egress-isolation.sh check
+deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
+  TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
+  deploy/teagram-demo/lima/check.sh && \
+  deploy/teagram-demo/lima/install-egress-isolation.sh && \
+  rc-service teagram-demo-stack start && \
+  deploy/teagram-demo/lima/install-egress-isolation.sh check
 ```
+
+The first-start sequence assumes the imported identity, Lima environment and
+secrets, and blob mount are already prepared. `--prepare-lima-runtime` renders
+the HAProxy config from the current checkout without re-importing the identity
+or changing Docker volumes. The Lima HAProxy socket directory remains under
+the external runtime path. Run the read-only check before enabling the stack;
+it rejects if the file bound at
+`/usr/local/etc/haproxy/haproxy.cfg` is missing or unsafe.
 
 The installer manages the `TEAGRAM_DEMO_EGRESS` chain and one source hook per
 demo subnet at the start of `FORWARD` and in `DOCKER-USER`, plus a separate
@@ -254,6 +284,21 @@ deploy/teagram-demo/lima/install-egress-isolation.sh remove
 ```
 
 ## Cutover notes
+
+- After importing the existing Charlie identity and preparing the Lima
+  environment, secrets, and blob mount, run this first-start sequence before
+  starting the stack:
+
+  ```sh
+  deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
+    TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
+    deploy/teagram-demo/lima/check.sh && \
+    deploy/teagram-demo/lima/install-egress-isolation.sh && \
+    rc-service teagram-demo-stack start
+  ```
+
+  The runtime preparation reads the active server selection and does not touch
+  the imported identity or persistent volumes.
 
 - The Cloudflare tunnel's origin for `demo.teagram.io` must be `http://edge:8080`
   once the stack runs on lima. The connector runs in a container, so

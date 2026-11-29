@@ -41,6 +41,7 @@ x-demo-logging: &demo-logging
 x-demo-server-environment: &demo-server-environment
   TG_POSTGRES_DSN: *demo-dsn
   TG_PUBLIC_LINK_PREFIX: ${TG_PUBLIC_LINK_PREFIX:?set TG_PUBLIC_LINK_PREFIX in the demo environment}
+  TG_FRAGMENT_LINK_HOST: ${TG_FRAGMENT_LINK_HOST:-}
   TG_ADVERTISE_ADDR: ${TG_ADVERTISE_ADDR:-demo.teagram.io:443}
   TG_ADVERTISE_DEMO_GUEST_SIGN_UP: ${TG_ADVERTISE_DEMO_GUEST_SIGN_UP:-true}
   TG_DEMO_GENERAL_CHAT_ENABLED: ${TG_DEMO_GENERAL_CHAT_ENABLED:-true}
@@ -403,6 +404,8 @@ services:
       TG_POSTGRES_DSN: *dsn
       # Required so the stack never falls back to an official public origin.
       TG_PUBLIC_LINK_PREFIX: ${TG_PUBLIC_LINK_PREFIX:?set TG_PUBLIC_LINK_PREFIX in .env}
+      # The target server host embedded in v1 share links; empty means production.
+      TG_FRAGMENT_LINK_HOST: ${TG_FRAGMENT_LINK_HOST:-}
       # These identity settings are optional for a legacy single-replica stack.
       # Replica deployments must set both: the fingerprint pins every process
       # to the same RSA identity, while the encryption key opens stored auth

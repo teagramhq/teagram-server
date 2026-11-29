@@ -379,6 +379,39 @@ func TestLoadServerConfigPreservesPublicLinkPrefix(t *testing.T) {
 	}
 }
 
+func TestLoadServerConfigRejectsInvalidFragmentLinkHost(t *testing.T) {
+	t.Setenv("TG_PUBLIC_LINK_PREFIX", "https://links.example.test/")
+	t.Setenv("TG_POSTGRES_DSN", "postgres://localhost/tg")
+	t.Setenv("TG_AUTHKEY_ENC_KEY", validEncKey)
+	t.Setenv("TG_AUTHKEY_ENC_KEY_FILE", "")
+	for _, host := range []string{"https://server.example.test/", "bad/path", "server.teagram.io"} {
+		t.Run(host, func(t *testing.T) {
+			t.Setenv("TG_FRAGMENT_LINK_HOST", host)
+			_, err := config.LoadServerConfig(discardLog())
+			if err == nil || !strings.Contains(err.Error(), "TG_FRAGMENT_LINK_HOST") {
+				t.Fatalf("LoadServerConfig error = %v, want TG_FRAGMENT_LINK_HOST validation error", err)
+			}
+		})
+	}
+}
+
+func TestLoadServerConfigPreservesFragmentLinkHost(t *testing.T) {
+	const host = "chat.example.test:443"
+	t.Setenv("TG_PUBLIC_LINK_PREFIX", "https://links.example.test/")
+	t.Setenv("TG_FRAGMENT_LINK_HOST", host)
+	t.Setenv("TG_POSTGRES_DSN", "postgres://localhost/tg")
+	t.Setenv("TG_AUTHKEY_ENC_KEY", validEncKey)
+	t.Setenv("TG_AUTHKEY_ENC_KEY_FILE", "")
+
+	cfg, err := config.LoadServerConfig(discardLog())
+	if err != nil {
+		t.Fatalf("LoadServerConfig: %v", err)
+	}
+	if cfg.FragmentLinkHost != host {
+		t.Fatalf("FragmentLinkHost = %q, want %q", cfg.FragmentLinkHost, host)
+	}
+}
+
 func TestLoadServerConfigPreviousPublicLinkPrefixes(t *testing.T) {
 	t.Setenv("TG_PUBLIC_LINK_PREFIX", "https://links.example.test/")
 	t.Setenv("TG_POSTGRES_DSN", "postgres://localhost/tg")

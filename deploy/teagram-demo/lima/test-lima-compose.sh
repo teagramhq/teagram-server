@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Resolves the lima Compose stack against fixture values and asserts the lima
 # acceptance criteria: no qa-invite and no build keys, digest-pinned images,
-# memory limits within the 200 MiB budget, the blob bind, fixed subnets, and
-# secrets named by check.sh. It also checks that lima's teagramd environment
-# matches the charlie file except for the lima-specific memory and pool caps,
-# and that check.sh never prints a secret.
+# memory limits of at least 6 MiB within the 200 MiB budget, a compatible
+# flock, the blob bind, fixed subnets, and secrets named by check.sh. It also
+# checks that lima's teagramd environment matches the charlie file except for
+# the lima-specific memory and pool caps, and that check.sh never prints a
+# secret.
 set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -40,6 +41,7 @@ chmod 700 "$SECRETS_DIR"
 cat > "$ENV_FILE" <<EOF
 POSTGRES_PASSWORD=$PASSWORD_FIXTURE
 TG_PUBLIC_LINK_PREFIX=https://demo.teagram.io/
+TG_FRAGMENT_LINK_HOST=demo.teagram.io
 TG_AUTHKEY_ENC_KEY=$DIGEST
 TEAGRAM_DEMO_TURNSTILE_SITE_KEY=fixture-site-key
 TEAGRAM_DEMO_IMAGE_REF=teagramd@sha256:$DIGEST
@@ -225,7 +227,7 @@ assert_config_failure() {
 # change its file or profile selection.
 compose() {
   env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
-    -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_AUTHKEY_ENC_KEY \
+    -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST -u TG_AUTHKEY_ENC_KEY \
     -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_IMAGE_REF \
     -u TG_RSA_KEY_FINGERPRINT \
     TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
@@ -234,6 +236,15 @@ compose() {
 
 LIMA_JSON=$TMP_DIR/lima.json
 compose -f "$LIMA_COMPOSE" --project-name teagram-demo config --format json > "$LIMA_JSON"
+HAPROXY_CONFIG_DIR=$TMP_DIR/haproxy-config
+LIMA_CHECK_CONFIG=$TMP_DIR/lima-check.json
+mkdir -p "$HAPROXY_CONFIG_DIR"
+printf 'global\n' > "$HAPROXY_CONFIG_DIR/haproxy.cfg"
+jq --arg src "$HAPROXY_CONFIG_DIR" '
+  .services.haproxy.volumes |= map(
+    if .type == "bind" and .target == "/usr/local/etc/haproxy" then .source = $src else . end
+  )
+' "$LIMA_JSON" > "$LIMA_CHECK_CONFIG"
 
 TAMPERED_CONFIG_DIR=$TMP_DIR/tampered-config
 mkdir -p "$TAMPERED_CONFIG_DIR"
@@ -243,8 +254,15 @@ jq '.services["qa-invite"] = (.services.migrate | .mem_limit = "1")' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/qa-invite.json"
 jq '.services.teagramd.environment.TG_PG_MAX_CONNS = "8"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/postgres-pool.json"
-jq '.services["budget-probe"] = {image: ("fixture@sha256:" + ("a" * 64)), mem_limit: "52428800"}' \
-  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/memory.json"
+jq '.services["budget-probe"] = {
+  image: ("fixture@sha256:" + ("a" * 64)),
+  mem_limit: "52428800",
+  memswap_limit: "52428800"
+}' "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/memory.json"
+jq '.services.edge.mem_limit = "3145728"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
+jq '.services.edge.memswap_limit = "3145728"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
 jq '.networks.egress.ipam.config[0].subnet = "198.18.134.0/24"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/subnet.json"
 
@@ -265,6 +283,8 @@ expect 'criterion 1: no build key anywhere' \
   '[.services[] | select(has("build"))] | length == 0'
 expect 'criterion 1: every image is pinned by sha256 digest' \
   '[.services[] | .image | select(test("@sha256:[0-9a-f]{64}$") | not)] | length == 0'
+expect 'criterion 1: v1 fragment links use the demo hostname' \
+  '.services.teagramd.environment.TG_FRAGMENT_LINK_HOST == "demo.teagram.io"'
 expect 'criterion 1: Docker does not auto-start demo containers before isolation' \
   '[.services[] | select(.restart != "no")] | length == 0'
 expect 'criterion 1: outbound services use public DNS upstreams' \
@@ -298,19 +318,41 @@ else
   not_ok 'Lima egress threat model is listed with the firewall files'
 fi
 
+python3 - "$SCRIPT_DIR/README.md" <<'PY'
+from pathlib import Path
+import sys
+
+
+readme = Path(sys.argv[1]).read_text(encoding="utf-8")
+commands = [
+    "deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \\",
+    "deploy/teagram-demo/lima/check.sh && \\",
+    "deploy/teagram-demo/lima/install-egress-isolation.sh && \\",
+    "rc-service teagram-demo-stack start",
+]
+for heading in ("## Egress isolation", "## Cutover notes"):
+    section = readme.split(heading, 1)[1]
+    code = section.split("```sh\n", 1)[1].split("\n```", 1)[0]
+    positions = [code.find(command) for command in commands]
+    if any(position < 0 for position in positions) or positions != sorted(positions):
+        raise SystemExit(f"{heading}: Lima first-start steps must be chained in safe order")
+PY
+
 # Criterion 2: every service has a memory limit, and the long-running ones fit
 # in 200 MiB. migrate is one-shot, so it is outside that sum.
 # shellcheck disable=SC2016 # $n is a jq variable, not a shell expansion.
 expect 'criterion 2: every service has a memory limit' \
   '(.services | length) as $n | [.services[] | select((.mem_limit // "0" | tonumber) > 0)] | length == $n'
+expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
+  '[.services[] | select((.mem_limit | tonumber) < 6291456 or (.memswap_limit | tonumber) < 6291456)] | length == 0'
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
-expect 'criterion 2: long-running limits total exactly 157 MiB' \
-  '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add == 157 * 1048576'
+expect 'criterion 2: long-running limits total exactly 160 MiB' \
+  '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add == 160 * 1048576'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
-expect 'criterion 2: server has a 46 MiB limit and 18 MiB Go memory limit' \
-  '(.services.teagramd.mem_limit | tonumber) == 48234496 and .services.teagramd.environment.GOMEMLIMIT == "18MiB"'
+expect 'criterion 2: server has a 46 MiB limit and 17 MiB Go memory limit' \
+  '(.services.teagramd.mem_limit | tonumber) == 48234496 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
 PROBE_GOMEMLIMIT=$(sed -n 's/^LIMA_GOMEMLIMIT=//p' "$REPO_ROOT/.github/scripts/test-lima-server-memory.sh")
 if [[ $PROBE_GOMEMLIMIT == 20MiB ]]; then
   ok 'criterion 2: memory probe keeps its 20 MiB diagnostic Go memory limit'
@@ -415,8 +457,41 @@ assert_config_failure 'check.sh rejects a tag-only image' 'FAIL image-digests:' 
 assert_config_failure 'check.sh rejects a build key' 'FAIL config-build:' "$TAMPERED_CONFIG_DIR/build.json"
 assert_config_failure 'check.sh rejects qa-invite' 'FAIL config-qa-invite:' "$TAMPERED_CONFIG_DIR/qa-invite.json"
 assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL postgres-pool:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
-assert_config_failure 'check.sh rejects a memory sum over 200 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/memory.json"
+assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
+  'FAIL mem-limits: all services except one-shot migrate total 210 MiB, budget is 200 MiB' \
+  "$TAMPERED_CONFIG_DIR/memory.json"
+assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
+assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
 assert_config_failure 'check.sh rejects an unexpected subnet' 'FAIL subnets:' "$TAMPERED_CONFIG_DIR/subnet.json"
+
+INCOMPATIBLE_FLOCK_BIN=$TMP_DIR/incompatible-flock-bin
+mkdir -p "$INCOMPATIBLE_FLOCK_BIN"
+cat > "$INCOMPATIBLE_FLOCK_BIN/flock" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+for argument in "$@"; do
+  if [[ $argument == "${TEAGRAM_TEST_FLOCK_UNSUPPORTED_OPTION:?}" ]]; then
+    printf 'flock: applet does not support %s\n' "$argument" >&2
+    exit 2
+  fi
+done
+EOF
+chmod 755 "$INCOMPATIBLE_FLOCK_BIN/flock"
+for unsupported_option in -w -E; do
+  set +e
+  TEAGRAM_TEST_FLOCK_UNSUPPORTED_OPTION="$unsupported_option" \
+    PATH="$INCOMPATIBLE_FLOCK_BIN:$PATH" run_check > "$CHECK_OUT" 2>&1
+  tools_status=$?
+  set -e
+  if ((tools_status == 1)) \
+    && grep -q '^FAIL tools:.*flock' "$CHECK_OUT" \
+    && grep -q '^would_reject' "$CHECK_OUT"; then
+    ok "check.sh rejects flock without $unsupported_option support"
+  else
+    not_ok "check.sh rejects flock without $unsupported_option support"
+    cat "$CHECK_OUT" >&2
+  fi
+done
 
 # Drift guard: images shared with the charlie file are the same digests, and
 # teagramd's environment matches apart from lima's caps and single-server
@@ -433,9 +508,9 @@ for service in postgres migrate turnstile-egress haproxy edge; do
 done
 if diff <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT)' "$ROOT_JSON") \
   <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT)' "$LIMA_JSON") >/dev/null; then
-  ok 'teagramd environment matches the charlie file apart from lima caps and proxy settings'
+  ok 'teagramd environment matches the charlie file apart from lima-specific settings'
 else
-  not_ok 'teagramd environment matches the charlie file apart from lima caps and proxy settings'
+  not_ok 'teagramd environment matches the charlie file apart from lima-specific settings'
 fi
 expect 'criterion 6: the single lima server pins the imported RSA fingerprint' \
   '.services.teagramd.environment.TG_RSA_KEY_FINGERPRINT == "42" and .services.teagramd.environment.TG_RSA_KEY_PATH == "/var/lib/teagramd/server_key.pem" and ([.services.teagramd.volumes[] | select(.type == "volume" and .target == "/var/lib/teagramd" and .source == "tgkey")] | length) == 1'
@@ -660,7 +735,7 @@ CHECK_OUT=$TMP_DIR/check.out
 STATFS_LOG=$TMP_DIR/statfs.log
 : > "$STATFS_LOG"
 set +e
-run_check > "$CHECK_OUT" 2>&1
+run_check "" 0 "$LIMA_CHECK_CONFIG" > "$CHECK_OUT" 2>&1
 check_status=$?
 set -e
 if grep -qxF 'FAIL blob-cap: /srv/teagram-demo-blobs is not a mount point' "$CHECK_OUT" \
@@ -672,14 +747,14 @@ else
   not_ok 'check.sh rejects an unmounted blob cap'
   cat "$CHECK_OUT" >&2
 fi
-for name in env-file secret-files tunnel-token compose-config config-build config-qa-invite edge-health-bind postgres-pool image-digests mem-limits subnets; do
+for name in env-file secret-files tunnel-token compose-config haproxy-config config-build config-qa-invite edge-health-bind postgres-pool image-digests mem-limits subnets; do
   if grep -q "^PASS $name" "$CHECK_OUT"; then
     ok "check.sh passes $name on the fixture"
   else
     not_ok "check.sh passes $name on the fixture"
   fi
 done
-if grep -q '^PASS mem-limits (157 MiB of 200 MiB)$' "$CHECK_OUT"; then
+if grep -q '^PASS mem-limits (160 MiB of 200 MiB)$' "$CHECK_OUT"; then
   ok 'check.sh validates the single-server memory ceiling'
 else
   not_ok 'check.sh validates the single-server memory ceiling'
@@ -696,13 +771,30 @@ chmod 700 "$BLOB_MOUNT_FIXTURE/data"
 BLOB_MOUNT_CONFIG=$TMP_DIR/blob-mount-config.json
 jq --arg src "$BLOB_MOUNT_FIXTURE/data" \
   '.services.teagramd.volumes |= map(if .type == "bind" and .target == "/var/lib/teagramd-blobs" then .source = $src else . end)' \
-  "$LIMA_JSON" > "$BLOB_MOUNT_CONFIG"
+  "$LIMA_CHECK_CONFIG" > "$BLOB_MOUNT_CONFIG"
+rm -f -- "$HAPROXY_CONFIG_DIR/haproxy.cfg"
+: > "$STATFS_LOG"
+set +e
+run_check "" 0 "$BLOB_MOUNT_CONFIG" "" "" 0 "$ENV_FILE" "$BLOB_MOUNT_FIXTURE" 1 > "$CHECK_OUT" 2>&1
+check_status=$?
+set -e
+if ((check_status == 1)) \
+  && grep -qx "FAIL haproxy-config: rendered config is missing or unsafe: $HAPROXY_CONFIG_DIR/haproxy.cfg" "$CHECK_OUT" \
+  && grep -qx 'would_reject (1 failing)' "$CHECK_OUT"; then
+  ok 'check.sh rejects a missing rendered HAProxy config'
+else
+  not_ok 'check.sh rejects a missing rendered HAProxy config'
+  cat "$CHECK_OUT" >&2
+fi
+
+printf 'global\n' > "$HAPROXY_CONFIG_DIR/haproxy.cfg"
 : > "$STATFS_LOG"
 set +e
 run_check "" 0 "$BLOB_MOUNT_CONFIG" "" "" 0 "$ENV_FILE" "$BLOB_MOUNT_FIXTURE" 1 > "$CHECK_OUT" 2>&1
 check_status=$?
 set -e
 if ((check_status == 0)) \
+  && grep -qx 'PASS haproxy-config' "$CHECK_OUT" \
   && grep -qx 'PASS blob-cap' "$CHECK_OUT" \
   && grep -qx 'would_apply' "$CHECK_OUT" \
   && grep -qx "$BLOB_MOUNT_FIXTURE 983040 4096" "$STATFS_LOG"; then

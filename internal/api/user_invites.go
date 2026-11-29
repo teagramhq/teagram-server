@@ -9,7 +9,6 @@ import (
 	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/config"
-	"github.com/teagramhq/teagram-server/internal/linklanding"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
@@ -21,10 +20,6 @@ const (
 	userInviteLinkTypeID          uint32 = 0x0078b3b0
 	userInviteTypeID              uint32 = 0xff81dc6c
 	userInvitesTypeID             uint32 = 0xb5cfec46
-
-	// TG_PUBLIC_LINK_PREFIX always ends in '/', so appending this reserved path
-	// segment produces /invite#<secret>.
-	userInviteLandingPath = linklanding.InviteLandingPathSegment
 )
 
 var userInviteCredentialPattern = regexp.MustCompile(`(?i)[0-9a-f]{64}`)
@@ -111,9 +106,14 @@ func (h *handlers) handleCreateUserInvite(r *mtproto.Request) (bin.Encoder, erro
 			return nil, errInternal
 		}
 	}
+	link, err := h.userInviteFragmentLink(secret)
+	if err != nil {
+		h.log.Error("encode user invite link", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
 	return userInviteLinkResponse{
 		ID:        invite.ID,
-		Link:      h.cfg.MeURLPrefix + userInviteLandingPath + "#" + secret,
+		Link:      link,
 		ExpiresAt: invite.ExpiresAt,
 	}, nil
 }

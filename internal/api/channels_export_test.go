@@ -95,6 +95,18 @@ func ExportChatInviteForTest(s *store.Store, userID int64, req *tg.MessagesExpor
 	return testHandlers(s, linkPrefixes...).handleExportChatInvite(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
 
+// ExportChatInviteWithFragmentLinkHostForTest encodes req and invokes the
+// channel invite handler with an explicit v1 link host.
+func ExportChatInviteWithFragmentLinkHostForTest(s *store.Store, userID int64, req *tg.MessagesExportChatInviteRequest, linkPrefix, fragmentLinkHost string) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s, linkPrefix)
+	h.fragmentLinkHost = fragmentLinkHost
+	return h.handleExportChatInvite(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
 // CheckChatInviteForTest encodes req and invokes handleCheckChatInvite for the caller.
 func CheckChatInviteForTest(s *store.Store, userID int64, req *tg.MessagesCheckChatInviteRequest, linkPrefixes ...string) (bin.Encoder, error) {
 	var buf bin.Buffer
@@ -152,6 +164,22 @@ func InviteToChannelForTestWithLimits(s *store.Store, userID int64, rateLimit st
 	return h.handleInviteToChannel(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
 
+// InviteToChannelForTestWithLimitsAndMetrics invokes handleInviteToChannel with
+// a custom add-user budget and denial recorder.
+func InviteToChannelForTestWithLimitsAndMetrics(
+	s *store.Store, metrics *store.NotificationMetrics, userID int64,
+	rateLimit store.RateLimitConfig, req *tg.ChannelsInviteToChannelRequest,
+) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	h.rateLimitAddChatUser = rateLimit
+	h.rateLimitMetrics = metrics
+	return h.handleInviteToChannel(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
 // GetChannelDifferenceForTest encodes req and invokes handleGetChannelDifference
 // for the caller.
 func GetChannelDifferenceForTest(s *store.Store, userID int64, req *tg.UpdatesGetChannelDifferenceRequest) (bin.Encoder, error) {
@@ -192,6 +220,14 @@ func BuildChannelUpdatesForTest(s *store.Store, userID, channelID int64, fromPts
 // RevokeExportedChatInviteForTest invokes handleRevokeExportedChatInvite for the caller.
 func RevokeExportedChatInviteForTest(s *store.Store, userID, channelID int64, hash string, linkPrefixes ...string) (bin.Encoder, error) {
 	return revokeExportedChatInviteForTest(testHandlers(s, linkPrefixes...), userID, channelID, hash)
+}
+
+// RevokeExportedChatInviteWithFragmentLinkHostForTest invokes the revoke
+// handler with an explicit v1 link host.
+func RevokeExportedChatInviteWithFragmentLinkHostForTest(s *store.Store, userID, channelID int64, hash, linkPrefix, fragmentLinkHost string) (bin.Encoder, error) {
+	h := testHandlers(s, linkPrefix)
+	h.fragmentLinkHost = fragmentLinkHost
+	return revokeExportedChatInviteForTest(h, userID, channelID, hash)
 }
 
 // RevokeExportedChatInviteWithLoggerForTest invokes the revoke handler with a

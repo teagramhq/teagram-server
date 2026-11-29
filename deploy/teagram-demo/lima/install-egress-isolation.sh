@@ -45,6 +45,7 @@ CHAIN_LISTING=''
 STACK_LOCK_ACQUIRED=0
 STACK_LOCK_SKIPPED=0
 FIREWALL_LOCK_ACQUIRED=0
+FRAGMENT_LINK_HOST_MIGRATED=0
 
 fail() {
   printf 'demo egress isolation: %s\n' "$1" >&2
@@ -613,13 +614,21 @@ check_family() {
 
 compose_stack() {
   local active_image_ref=${1:-}
+  local script_dir
   shift
   local -a image_override=()
+  if (( FRAGMENT_LINK_HOST_MIGRATED == 0 )); then
+    script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    python3 "$script_dir/../update-fragment-link-host.py" "$COMPOSE_ENV_FILE" >/dev/null ||
+      fail 'cannot migrate the lima fragment-link host before rendering Compose'
+    FRAGMENT_LINK_HOST_MIGRATED=1
+  fi
   if [[ -n $active_image_ref ]]; then
     image_override=("TEAGRAM_DEMO_IMAGE_REF=$active_image_ref")
   fi
   env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
-    -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_AUTHKEY_ENC_KEY \
+    -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST \
+    -u TG_AUTHKEY_ENC_KEY \
     -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_IMAGE_REF \
     -u TG_RSA_KEY_FINGERPRINT \
     "${image_override[@]}" \

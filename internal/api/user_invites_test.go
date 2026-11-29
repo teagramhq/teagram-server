@@ -19,6 +19,7 @@ import (
 
 	"github.com/teagramhq/teagram-server/internal/api"
 	"github.com/teagramhq/teagram-server/internal/config"
+	"github.com/teagramhq/teagram-server/internal/fragmentlink"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -110,12 +111,16 @@ func TestUserInviteRPCCreateListAndRevoke(t *testing.T) {
 
 	secretPattern := regexp.MustCompile(`^[0-9a-f]{64}$`)
 	for _, invite := range []userInviteLinkResult{firstLink, secondLink, otherLink} {
-		if !strings.HasPrefix(invite.Link, "https://links.example.test/invite#") {
-			t.Errorf("invite link = %q, want fixed /invite fragment URL", invite.Link)
+		target := decodeGeneratedFragmentLink(t, invite.Link)
+		if target.Type != fragmentlink.TypeSignUpInvite || target.Host != "" || len(target.Secret) != 32 {
+			t.Errorf("invite target = %#v, want default-server sign-up invite with 32-byte secret", target)
 		}
-		secret := strings.TrimPrefix(invite.Link, "https://links.example.test/invite#")
+		if !strings.HasPrefix(invite.Link, "https://links.example.test/#~") {
+			t.Errorf("invite link = %q, want v1 fragment URL", invite.Link)
+		}
+		secret := hex.EncodeToString(target.Secret)
 		if !secretPattern.MatchString(secret) {
-			t.Errorf("invite link secret = %q, want 64 lowercase hex characters", secret)
+			t.Errorf("invite target secret = %q, want 64 lowercase hex characters", secret)
 		}
 		if delta := time.Until(time.Unix(invite.ExpiresAt, 0)); delta < 7*24*time.Hour-2*time.Second || delta > 7*24*time.Hour+2*time.Second {
 			t.Errorf("invite expiry is %s from now, want seven days", delta)
@@ -148,7 +153,7 @@ func TestUserInviteRPCCreateListAndRevoke(t *testing.T) {
 		body []byte
 		link userInviteLinkResult
 	}{{listRaw, firstLink}, {listRaw, secondLink}} {
-		secret := strings.TrimPrefix(response.link.Link, "https://links.example.test/invite#")
+		secret := hex.EncodeToString(decodeGeneratedFragmentLink(t, response.link.Link).Secret)
 		digest := sha256.Sum256([]byte(secret))
 		if bytes.Contains(response.body, []byte(secret)) || bytes.Contains(response.body, digest[:]) || bytes.Contains(response.body, []byte(hex.EncodeToString(digest[:]))) {
 			t.Fatal("list response included an invite secret or digest")
@@ -176,11 +181,44 @@ func TestUserInviteRPCCreateListAndRevoke(t *testing.T) {
 	}
 
 	for _, invite := range []userInviteLinkResult{firstLink, secondLink, otherLink} {
-		secret := strings.TrimPrefix(invite.Link, "https://links.example.test/invite#")
+		secret := hex.EncodeToString(decodeGeneratedFragmentLink(t, invite.Link).Secret)
 		digest := sha256.Sum256([]byte(secret))
 		if bytes.Contains(logs.Bytes(), []byte(secret)) || bytes.Contains(logs.Bytes(), digest[:]) || bytes.Contains(logs.Bytes(), []byte(hex.EncodeToString(digest[:]))) {
 			t.Fatal("create path logged an invite secret or digest")
 		}
+	}
+}
+
+func TestUserInviteUsesConfiguredFragmentLinkHost(t *testing.T) {
+	ctx := context.Background()
+	s, dsn := openStoreDSN(t)
+	owner, err := s.CreateUser(ctx, "+15559911009")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	h := newUserInviteTestHandler(s, config.RegistrationInvite, 1, 0, slog.New(slog.DiscardHandler), "selfhost.example.test")
+	created := dispatchRawUserInviteRequest(t, h, rawUserInviteRequest{id: createUserInviteRequestID}, owner.ID, false)
+	invite := decodeUserInviteLinkResponse(t, created)
+	if !strings.HasPrefix(invite.Link, "https://links.example.test/#~") {
+		t.Fatalf("user invite link = %q, want v1 fragment URL", invite.Link)
+	}
+	target := decodeGeneratedFragmentLink(t, invite.Link)
+	if target.Type != fragmentlink.TypeSignUpInvite || target.Host != "selfhost.example.test" || len(target.Secret) != 32 {
+		t.Fatalf("user invite target = %#v, want configured host and 32-byte sign-up secret", target)
+	}
+	secret := hex.EncodeToString(target.Secret)
+	digest := sha256.Sum256([]byte(secret))
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open test connection: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	var storedDigest []byte
+	if err := pool.QueryRow(ctx, `SELECT secret_digest FROM registration_invites WHERE id = $1`, invite.ID).Scan(&storedDigest); err != nil {
+		t.Fatalf("read invite digest: %v", err)
+	}
+	if !bytes.Equal(storedDigest, digest[:]) {
+		t.Fatalf("decoded sign-up secret digest = %x, stored digest = %x", digest, storedDigest)
 	}
 }
 
@@ -389,13 +427,17 @@ func assertUserInviteRPCErrorPrefix(t *testing.T, body []byte, wantCode int, pre
 	}
 }
 
-func newUserInviteTestHandler(s *store.Store, mode config.RegistrationMode, quota int, minAge time.Duration, logger *slog.Logger) mtproto.Handler {
+func newUserInviteTestHandler(s *store.Store, mode config.RegistrationMode, quota int, minAge time.Duration, logger *slog.Logger, fragmentLinkHosts ...string) mtproto.Handler {
+	fragmentLinkHost := ""
+	if len(fragmentLinkHosts) > 0 {
+		fragmentLinkHost = fragmentLinkHosts[0]
+	}
 	return api.NewWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstileAndWelcomeChannelAndSignInAndStickerCatalogAndUserInviteQuotaAndDemoGeneralChat(
 		s, 2, &tg.Config{MeURLPrefix: "https://links.example.test/"}, logger, false,
 		api.TestMaxFileBytes, nil, 1, pgtest.PeerDeriver(), pgtest.PhotoDeriver(),
 		config.RateLimitsConfig{}, mode, api.NewDialogFilterSync(), nil, config.DefaultUploadPartTTL,
 		"", nil, "", false, config.RecoveryEmailOff, config.DefaultSignUpTermsOfService,
-		nil, config.StickerImportOn, quota, minAge, false, []string{"https://old.example/"}, false,
+		nil, config.StickerImportOn, quota, minAge, false, []string{"https://old.example/"}, fragmentLinkHost, false,
 	)
 }
 

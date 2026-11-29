@@ -149,6 +149,7 @@ run_signin_mode() {
 POSTGRES_PASSWORD=$(openssl rand -hex 32)
 TG_AUTHKEY_ENC_KEY=$(openssl rand -hex 32)
 TG_PUBLIC_LINK_PREFIX=https://demo.teagram.io/
+TG_FRAGMENT_LINK_HOST=demo.teagram.io
 TG_ADVERTISE_ADDR=demo.teagram.io:443
 TG_ADVERTISE_DEMO_GUEST_SIGN_UP=true
 # validate-env.py requires General enabled; test the off state via process env.

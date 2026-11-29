@@ -6,6 +6,7 @@ SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DEMO_REPO_ROOT=$(cd -P "$SCRIPT_DIR/../.." && pwd)
 
 IMPORT_MODE=0
+PREPARE_RUNTIME_MODE=0
 IMAGE_DIGEST=
 IMPORT_KEY_SOURCE=
 EXPECTED_RSA_SPKI=
@@ -16,23 +17,32 @@ elif [[ "$#" -eq 4 && "${1:-}" == --import-key && "${3:-}" == --expected-rsa-spk
   IMPORT_KEY_SOURCE=$2
   EXPECTED_RSA_SPKI=$4
   TEAGRAM_DEMO_VARIANT=lima
+elif [[ "$#" -eq 1 && "${1:-}" == --prepare-lima-runtime ]]; then
+  PREPARE_RUNTIME_MODE=1
+  TEAGRAM_DEMO_VARIANT=lima
 else
-  printf 'teagram-demo: usage: init-demo.sh <trusted-ci-sha256-digest> | init-demo.sh --import-key <copied-server_key.pem> --expected-rsa-spki <value>\n' >&2
+  printf 'teagram-demo: usage: init-demo.sh <trusted-ci-sha256-digest> | init-demo.sh --import-key <copied-server_key.pem> --expected-rsa-spki <value> | init-demo.sh --prepare-lima-runtime\n' >&2
   exit 1
 fi
-readonly IMPORT_MODE IMAGE_DIGEST IMPORT_KEY_SOURCE EXPECTED_RSA_SPKI
+if (( IMPORT_MODE == 1 || PREPARE_RUNTIME_MODE == 1 )); then
+  DEMO_DEPLOY_TARGET=lima
+  TEAGRAM_DEMO_VARIANT=lima
+fi
+readonly IMPORT_MODE PREPARE_RUNTIME_MODE IMAGE_DIGEST IMPORT_KEY_SOURCE EXPECTED_RSA_SPKI
+export DEMO_DEPLOY_TARGET=${DEMO_DEPLOY_TARGET:-${TEAGRAM_DEMO_VARIANT:-charlie}}
 export TEAGRAM_DEMO_VARIANT=${TEAGRAM_DEMO_VARIANT:-charlie}
-if (( IMPORT_MODE == 0 )) && [[ "$TEAGRAM_DEMO_VARIANT" != charlie ]]; then
+if (( IMPORT_MODE == 0 && PREPARE_RUNTIME_MODE == 0 )) && [[ "$TEAGRAM_DEMO_VARIANT" != charlie ]]; then
   printf 'teagram-demo: unknown Compose variant; refusing identity bootstrap\n' >&2
   exit 1
 fi
 
 LIMA_ENV_CANDIDATE=${TEAGRAM_DEMO_LIMA_ENV_FILE:-/var/lib/teagram-demo/lima.env}
-if (( IMPORT_MODE == 0 )) && { [[ -v TEAGRAM_DEMO_LIMA_ENV_FILE ]] || [[ -e "$LIMA_ENV_CANDIDATE" || -L "$LIMA_ENV_CANDIDATE" ]]; }; then
+if (( IMPORT_MODE == 0 && PREPARE_RUNTIME_MODE == 0 )) &&
+  { [[ -v TEAGRAM_DEMO_LIMA_ENV_FILE ]] || [[ -e "$LIMA_ENV_CANDIDATE" || -L "$LIMA_ENV_CANDIDATE" ]]; }; then
   printf 'teagram-demo: Lima installs require identity import; refusing generated identity\n' >&2
   exit 1
 fi
-if (( IMPORT_MODE == 0 )) && [[ -n "${COMPOSE_FILE:-}" ]] &&
+if (( IMPORT_MODE == 0 && PREPARE_RUNTIME_MODE == 0 )) && [[ -n "${COMPOSE_FILE:-}" ]] &&
   [[ "$COMPOSE_FILE" != "$DEMO_REPO_ROOT/docker-compose.yml" && "$COMPOSE_FILE" != docker-compose.yml ]]; then
   printf 'teagram-demo: unknown Compose variant; refusing identity bootstrap\n' >&2
   exit 1
@@ -76,7 +86,8 @@ PUBLIC_SERVICES_MAY_BE_RUNNING=0
 
 lima_compose() {
   env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
-    -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_ADVERTISE_ADDR \
+    -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST \
+    -u TG_ADVERTISE_ADDR \
     -u TG_ADVERTISE_DEMO_GUEST_SIGN_UP -u TG_DEMO_GENERAL_CHAT_ENABLED \
     -u TG_WEBSOCKET_LISTEN_ADDR -u TG_WEBSOCKET_ALLOWED_ORIGINS \
     -u TG_WEBSOCKET_BROWSER_ONLY -u TG_LOG_LOGIN_CODES -u TG_REGISTRATION \
@@ -629,6 +640,11 @@ trap cleanup EXIT
 demo_require_env
 if (( IMPORT_MODE == 1 )); then
   run_lima_identity_import
+  exit 0
+fi
+if (( PREPARE_RUNTIME_MODE == 1 )); then
+  demo_prepare_haproxy_runtime
+  printf 'teagram-demo: Lima runtime configuration prepared\n'
   exit 0
 fi
 ACTIVE_SERVER=$(demo_active_server)

@@ -654,8 +654,8 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
+          key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
 
       - name: Build
         run: go build ./...
@@ -831,13 +831,18 @@ jobs:
           docker logs --tail 50 "$TG_PGTEST_CONTAINER_NAME" 2>&1 || true
           free -m
 
+      # Artifact zips normalize Unix file modes; tar preserves cached executables.
+      - name: Archive Go build cache snapshot
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        run: tar -cf "$RUNNER_TEMP/go-build-cache.tar" -C "$HOME/.cache" go-build
+
       - name: Upload Go build cache snapshot
         id: upload_go_build_cache
         if: ${{ success() && github.ref == 'refs/heads/main' }}
         uses: actions/upload-artifact@v7.0.1
         with:
           name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-          path: ~/.cache/go-build
+          path: ${{ runner.temp }}/go-build-cache.tar
           if-no-files-found: error
           retention-days: 1
 
@@ -879,8 +884,8 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
+          key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
 
       - name: Pre-pull the shared PostgreSQL test image with retry
         run: bash .github/scripts/pull-base-images.sh --image mirror.gcr.io/postgres:18-alpine
@@ -895,13 +900,18 @@ jobs:
           docker logs --tail 50 "$TG_PGTEST_CONTAINER_NAME" 2>&1 || true
           free -m
 
+      # Artifact zips normalize Unix file modes; tar preserves cached executables.
+      - name: Archive Go build cache snapshot
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        run: tar -cf "$RUNNER_TEMP/go-build-cache.tar" -C "$HOME/.cache" go-build
+
       - name: Upload Go build cache snapshot
         id: upload_go_build_cache
         if: ${{ success() && github.ref == 'refs/heads/main' }}
         uses: actions/upload-artifact@v7.0.1
         with:
           name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-          path: ~/.cache/go-build
+          path: ${{ runner.temp }}/go-build-cache.tar
           if-no-files-found: error
           retention-days: 1
 
@@ -949,8 +959,8 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
+          key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
 
       - name: Pre-pull the shared PostgreSQL test image with retry
         run: bash .github/scripts/pull-base-images.sh --image mirror.gcr.io/postgres:18-alpine
@@ -965,13 +975,18 @@ jobs:
           docker logs --tail 50 "$TG_PGTEST_CONTAINER_NAME" 2>&1 || true
           free -m
 
+      # Artifact zips normalize Unix file modes; tar preserves cached executables.
+      - name: Archive Go build cache snapshot
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        run: tar -cf "$RUNNER_TEMP/go-build-cache.tar" -C "$HOME/.cache" go-build
+
       - name: Upload Go build cache snapshot
         id: upload_go_build_cache
         if: ${{ success() && github.ref == 'refs/heads/main' }}
         uses: actions/upload-artifact@v7.0.1
         with:
           name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-          path: ~/.cache/go-build
+          path: ${{ runner.temp }}/go-build-cache.tar
           if-no-files-found: error
           retention-days: 1
 
@@ -1029,8 +1044,8 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
+          key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
 
       # Download each snapshot by itself. A multi-ID request can warn and still
       # succeed when one ID is absent, so each action must resolve one artifact.
@@ -1039,21 +1054,33 @@ jobs:
         uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.test-go.outputs.build_cache_artifact_id }}
-          path: ~/.cache/go-build
+          path: ${{ runner.temp }}/go-build-cache/test-go
 
       - name: Download Go build cache from test-go-e2e
         if: ${{ steps.eligibility.outputs.eligible == 'true' }}
         uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.test-go-e2e.outputs.build_cache_artifact_id }}
-          path: ~/.cache/go-build
+          path: ${{ runner.temp }}/go-build-cache/test-go-e2e
 
       - name: Download Go build cache from test-go-fleet-cap
         if: ${{ steps.eligibility.outputs.eligible == 'true' }}
         uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.test-go-fleet-cap.outputs.build_cache_artifact_id }}
-          path: ~/.cache/go-build
+          path: ${{ runner.temp }}/go-build-cache/test-go-fleet-cap
+
+      - name: Restore Go build cache file modes
+        if: ${{ steps.eligibility.outputs.eligible == 'true' }}
+        run: |
+          mkdir -p "$HOME/.cache"
+          for snapshot in "$RUNNER_TEMP"/go-build-cache/*/go-build-cache.tar; do
+            if [[ ! -f "$snapshot" ]]; then
+              echo "::error::missing archived Go build cache snapshot: $snapshot"
+              exit 1
+            fi
+            tar -xf "$snapshot" -C "$HOME/.cache"
+          done
 
       # These single-ID downloads fail if any snapshot is absent. Keep pruning
       # after all three so a partial rerun cannot save an incomplete cache.
@@ -1061,7 +1088,7 @@ jobs:
         if: ${{ steps.eligibility.outputs.eligible == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          GO_BUILD_CACHE_KEY: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          GO_BUILD_CACHE_KEY: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
         run: python3 .github/scripts/prune_go_build_cache.py
 
       - name: Save Go build and test results
@@ -1069,7 +1096,7 @@ jobs:
         uses: actions/cache/save@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   test-real-server-fixtures:
     name: 'test: real-server-fixtures'
@@ -1112,8 +1139,8 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
+          key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
 
       - uses: actions/setup-node@v7.0.0
         with:
@@ -1289,6 +1316,24 @@ jobs:
           WEB_PERMANENT_WEB_ROOT: ${{ github.workspace }}/web-client
         run: bash .github/scripts/run-websocket-permanent-exchange.sh
 
+  test-alpha-bootstrap:
+    name: 'test: alpha-bootstrap'
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Run alpha bootstrap apply fixture in a private root namespace
+        run: |
+          sudo -n unshare --mount --propagation private bash -c '
+            mount -t tmpfs -o mode=0755 tmpfs /root || exit $?
+            exec "$1"
+          ' bootstrap-alpha-test deploy/k8s/test-bootstrap-alpha.sh
+
   check-deploy-workflow:
     name: 'check: deploy-workflow'
     if: ${{ !cancelled() }}
@@ -1309,382 +1354,42 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      - name: Install actionlint
-        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Restore Go module cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: go-mod-${{ runner.os }}-
+
+      - name: Download Go modules
+        run: go mod download
+
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
 
       - name: Require shellcheck and yq
         run: shellcheck --version && yq --version
 
-      - name: Lint deployment, performance, and real-client workflows
+      - name: Check Playwright cache script syntax
         run: |
-          actionlint -ignore 'label "ubuntu-26.04" is unknown' \
-            .github/workflows/deploy-qa-invite.yml \
-            .github/workflows/deploy-demo-target.yml \
-            .github/workflows/deploy-dev-target.yml \
-            .github/workflows/perf.yml \
-            .github/workflows/real-client-browser-flow.yml
-          # actionlint v1.7.12 predates GitHub's concurrency.queue key.
-          # The deploy and QA contracts validate the permitted value and location.
-          actionlint -ignore 'label "ubuntu-26.04" is unknown' \
-            -ignore '^unexpected key "queue" for "concurrency" section' \
-            .github/workflows/deploy-demo.yml .github/workflows/deploy.yml .github/workflows/qa-bot.yml
-          actionlint -shellcheck= -ignore 'label "ubuntu-26.04" is unknown' .github/workflows/ci.yml
-          node --check test/e2e/real_server_fixture/run_real_client_browser_flow.mjs
+          bash -n .github/scripts/install-playwright-apt-cache.sh
+          bash -n .github/scripts/install-playwright-apt-fallback.sh
+          bash -n .github/scripts/rebuild-playwright-apt-cache.sh
+          bash -n .github/scripts/run-playwright-apt-cache-rebuild.sh
+          bash -n .github/scripts/discard-playwright-apt-cache.sh
+          shellcheck .github/scripts/install-playwright-apt-cache.sh
+          shellcheck .github/scripts/install-playwright-apt-fallback.sh
+          shellcheck .github/scripts/rebuild-playwright-apt-cache.sh
+          shellcheck .github/scripts/run-playwright-apt-cache-rebuild.sh
+          shellcheck .github/scripts/discard-playwright-apt-cache.sh
 
-      - name: Check the deploy workflow contract
-        run: .github/scripts/test-deploy-workflow-contract.sh
 
-      - name: Exercise production deploy runtime preflight steps
-        run: .github/scripts/test-deploy-runtime-preflight.sh
-
-      - name: Check isolated QA invite deployment contract
-        run: deploy/qa-invite/test-qa-invite-contract.sh
-
-      - name: Check QA bot workflow and operation fixtures
-        run: |
-          bash deploy/k8s/test-qa-bot-workflow-contract.sh
-          python3 -B deploy/k8s/test_qa_bot_operation.py
-          python3 -B deploy/qa-invite/test_qa_bot_writer.py
-          sh -n deploy/k8s/qa-bot-operation.sh
-          for script in deploy/k8s/wait-qa-bot-job.sh deploy/k8s/test-qa-bot-k8s.sh deploy/qa-invite/qa-account-writer.sh; do
-            bash -n "$script"
-          done
-          shellcheck deploy/k8s/qa-bot-operation.sh deploy/k8s/wait-qa-bot-job.sh deploy/k8s/test-qa-bot-k8s.sh deploy/qa-invite/qa-account-writer.sh deploy/k8s/test-qa-bot-workflow-contract.sh
-
-      - name: Test QA invite TLS constraints and renewal
-        run: sudo -n bash deploy/qa-invite/test-qa-invite-tls.sh
-
-      - name: Test immutable K8s image digest publication
-        run: .github/scripts/test-k8s-image-digests.sh
-
-      - name: Test production image pin resolution
-        run: python3 -B .github/scripts/test-update-k8s-prod-pins.py
-
-      - name: Test bounded K8s workload checks
-        run: .github/scripts/test-k8s-deploy-contract.sh
-
-      - name: Test early post-apply release rollback
-        run: python3 -B deploy/k8s/test-deploy-release-early-rollback.py
-
-      - name: Check RPC performance workflow contract
-        env:
-          GOPROXY: 'https://proxy.golang.org|direct'
-        run: .github/scripts/test-perf-workflow-contract.sh
-
-      - name: Check PR CI cancellation policy
-        run: .github/scripts/test-ci-main-priority.sh
-
-      - name: Check workflow contract script syntax
-        run: |
-          bash -n .github/scripts/perf-run.sh .github/scripts/test-perf-workflow-contract.sh .github/scripts/test-ci-main-priority.sh
-          shellcheck .github/scripts/test-perf-workflow-contract.sh .github/scripts/test-ci-main-priority.sh
-          bash -n .github/scripts/publish-k8s-image-digests.sh .github/scripts/test-k8s-image-digests.sh
-          shellcheck .github/scripts/publish-k8s-image-digests.sh .github/scripts/test-k8s-image-digests.sh
-          bash -n deploy/k8s/deploy-release.sh \
-            deploy/k8s/initialize-channel-post-expiring-summaries.sh \
-            deploy/k8s/test-initialize-channel-post-expiring-summaries.sh \
-            deploy/k8s/test-postgres-backup-restore.sh \
-            deploy/k8s/test-postgres-backup-retention.sh \
-            deploy/k8s/test-postgres-backup-restore-guard.sh
-          shellcheck deploy/k8s/deploy-release.sh \
-            deploy/k8s/initialize-channel-post-expiring-summaries.sh \
-            deploy/k8s/test-initialize-channel-post-expiring-summaries.sh \
-            deploy/k8s/test-postgres-backup-restore.sh \
-            deploy/k8s/test-postgres-backup-retention.sh \
-            deploy/k8s/test-postgres-backup-restore-guard.sh
-          shellcheck --shell=sh deploy/k8s/base/postgres-backup/backup.sh
-          bash -n .github/scripts/test-k8s-deploy-contract.sh
-          shellcheck .github/scripts/test-k8s-deploy-contract.sh
-          bash -n .github/scripts/test-deploy-runtime-preflight.sh
-          shellcheck .github/scripts/test-deploy-runtime-preflight.sh
-          bash -n .github/scripts/test-k8s-agent-access.sh deploy/k8s/check-agent-rbac.sh
-          shellcheck .github/scripts/test-k8s-agent-access.sh deploy/k8s/check-agent-rbac.sh
-          bash -n .github/scripts/check-k8s-migration-version.sh
-          shellcheck .github/scripts/check-k8s-migration-version.sh
-          bash -n .github/scripts/set-k8s-ci-migration-version.sh
-          shellcheck .github/scripts/set-k8s-ci-migration-version.sh
-          bash -n .github/scripts/check-k8s-prod-image-pins.sh
-          shellcheck .github/scripts/check-k8s-prod-image-pins.sh
-
-      - name: Test the alpha bootstrap apply path with mocks
-        run: sudo deploy/k8s/test-bootstrap-alpha.sh
-
-      - name: Test alpha Incus host compatibility
-        run: deploy/k8s/test-alpha-incus-compat.sh
-
-      - name: Check deploy script syntax
-        run: |
-          ./deploy/k8s/bootstrap-alpha.sh --dry-run
-          bash -n deploy/k8s/alpha-incus.sh deploy/k8s/bootstrap-alpha.sh
-          bash -n deploy/k8s/test-bootstrap-alpha.sh
-          bash -n deploy/k8s/test-alpha-incus-compat.sh
-          bash -n deploy/k8s/install-tailnet-proxy-access.sh
-          ./deploy/k8s/cutover-alpha.sh --dry-run
-          bash -n deploy/k8s/cutover-alpha.sh deploy/k8s/test-cutover-alpha.sh
-          bash -n deploy/k8s/update-public-link-prefix.sh
-          shellcheck deploy/k8s/update-public-link-prefix.sh
-          bash -n deploy/teagram/teagram-logs.sh
-          sh -n deploy/teagram/teagram-ops.sh
-          bash -n deploy/teagram/ops/invite-web-signup-url.sh
-          bash -n deploy/teagram/test-invite-web-signup-url.sh
-          bash -n deploy/teagram/ops/rollout-evidence.sh
-          bash -n deploy/teagram/test-teagram-logs.sh
-          bash -n deploy/teagram/ops/target-failure-report.sh
-          bash -n deploy/teagram/test-teagram-ops.sh
-          bash -n deploy/teagram/test-target-failure-report.sh
-          bash -n deploy/teagram/ops/start-server.sh
-          bash -n deploy/teagram/ops/bot-api-qa.sh
-          bash -n deploy/teagram/ops/bot-api-qa-bot.sh deploy/teagram/test-bot-api-qa-bot-ops.sh deploy/teagram/test-bot-api-relays.sh
-          bash -n deploy/teagram/ops/encrypt-media.sh
-          bash -n deploy/teagram/ops/cleanup-media.sh
-          bash -n deploy/teagram/ops/backup-media-key.sh
-          bash -n deploy/teagram/ops/attest-blob-mode-reports.sh
-          bash -n deploy/teagram/ops/quarantine-unaccounted-media.sh
-          bash -n deploy/teagram/ops/qa-password-timestamps.sh deploy/teagram/test-qa-password-timestamps.sh
-          bash -n deploy/teagram/ops/blob-encryption-common.inc
-          bash -n deploy/teagram/test-media-encryption-ops.sh
-          bash -n deploy/teagram/test-media-encryption-pg18.sh
-          bash -n deploy/teagram/test-start-server.sh
-          bash -n deploy/teagram-demo/prepare-env.sh
-          bash -n deploy/teagram-demo/demo-common.sh
-          bash -n deploy/teagram-demo/init-demo.sh
-          bash -n deploy/teagram-demo/forced-command.sh
-          bash -n deploy/qa-invite/remote.sh
-          bash -n deploy/qa-invite/rollback.sh
-          bash -n deploy/qa-invite/tls.sh
-          bash -n deploy/qa-invite/qa-account-writer.sh
-          bash -n deploy/qa-invite/test-qa-invite-browser-flow.sh
-          bash -n deploy/qa-invite/test-qa-invite-contract.sh
-          bash -n deploy/qa-invite/test-qa-invite-rollback.sh
-          bash -n deploy/qa-invite/test-qa-invite-tls.sh
-          bash -n deploy/teagram-demo/ops/teagram-demo-ops
-          bash -n deploy/teagram-demo/ops/install-teagram-demo-ops.sh
-          sh -n deploy/teagram-demo/ops/install-qa-invite-command.sh
-          bash -n deploy/teagram-demo/ops/turnstile-signin-rollout.sh
-          bash -n deploy/teagram-demo/ops/turnstile-signin-rollback.sh
-          bash -n deploy/teagram-demo/ops/rotate-turnstile-qa-bypass-token.sh
-          sh -n deploy/teagram-demo/ops/turnstile-signin-on.sh
-          sh -n deploy/teagram-demo/ops/turnstile-signin-off.sh
-          bash -n deploy/teagram-demo/test-install-teagram-demo-ops.sh
-          bash -n deploy/teagram-demo/test-ops-menu.sh
-          bash -n deploy/teagram-demo/deploy-main.sh
-          bash -n deploy/teagram-demo/publish-web-release.sh
-          bash -n deploy/teagram-demo/build-web-artifact.sh
-          bash -n deploy/teagram-demo/wipe-weekly.sh
-          bash -n deploy/teagram-demo/test-general-moderation-compose.sh
-          bash -n deploy/teagram-demo/test-general-moderation-isolated-compose.sh
-          bash -n deploy/teagram-demo/install-weekly-wipe.sh
-          bash -n deploy/teagram-demo/run-activity.sh
-          bash -n deploy/teagram-demo/demo-cron.sh
-          bash -n deploy/teagram-demo/activity-guards.sh
-          bash -n deploy/teagram-demo/test-demo-scheduling.sh
-          bash -n deploy/teagram-demo/test-demo-compose.sh
-          bash -n deploy/teagram-demo/image-retention.sh
-          bash -n deploy/teagram-demo/lima/command-contract.sh
-          bash -n deploy/teagram-demo/lima/deploy-main.sh
-          bash -n deploy/teagram-demo/lima/deploy-root-wrapper.sh
-          bash -n deploy/teagram-demo/lima/install-deploy-entry.sh
-          bash -n deploy/teagram-demo/lima/test-deploy-contract.sh
-          sh -n deploy/teagram-demo/lima/deploy-entry.sh
-          sh -n deploy/teagram-demo/lima/teagram-demo-deploy-sshd.initd
-          bash -n deploy/teagram-demo/test-tailnet-source-address.sh
-          bash -n deploy/teagram-demo/test-identity-import.sh
-          bash -n deploy/teagram-demo/lima/install-egress-isolation.sh
-          bash -n deploy/teagram-demo/ops/weekly-wipe.sh
-          bash -n deploy/teagram-demo/test-turnstile-signin-rollout.sh
-          bash -n deploy/teagram-demo/test-image-release.sh
-          bash -n deploy/teagram-demo/test-seed-compose.sh
-          bash -n deploy/link-edge/deploy-main.sh
-          bash -n deploy/link-edge/test-deploy-main.sh
-          bash -n deploy/teagram-demo/test-turnstile-secret-access.sh
-          bash -n .github/scripts/perf-postgres.sh .github/scripts/test-perf-postgres.sh
-          bash -n .github/scripts/test-lima-server-memory.sh .github/scripts/lima-memory-process-snapshot.sh .github/scripts/test-lima-memory-process-snapshot.sh
-          bash .github/scripts/test-lima-memory-process-snapshot.sh
-          shellcheck \
-            deploy/k8s/bootstrap-alpha.sh \
-            deploy/k8s/alpha-incus.sh \
-            deploy/k8s/test-bootstrap-alpha.sh \
-            deploy/k8s/test-alpha-incus-compat.sh \
-            deploy/k8s/install-tailnet-proxy-access.sh \
-            deploy/k8s/cutover-alpha.sh \
-            deploy/k8s/test-cutover-alpha.sh \
-            deploy/teagram/teagram-logs.sh \
-            deploy/teagram/teagram-ops.sh \
-            deploy/teagram/ops/invite-web-signup-url.sh \
-            deploy/teagram/test-invite-web-signup-url.sh \
-            deploy/teagram/ops/rollout-evidence.sh \
-            deploy/teagram/test-teagram-logs.sh \
-            deploy/teagram/ops/target-failure-report.sh \
-            deploy/teagram/test-teagram-ops.sh \
-            deploy/teagram/test-target-failure-report.sh \
-            deploy/teagram/ops/start-server.sh \
-            deploy/teagram/ops/bot-api-qa.sh \
-            deploy/teagram/ops/bot-api-qa-bot.sh \
-            deploy/teagram/test-bot-api-qa-bot-ops.sh \
-            deploy/teagram/test-bot-api-qa-optional-restore.sh \
-            deploy/teagram/test-bot-api-relays.sh \
-            deploy/teagram/ops/encrypt-media.sh \
-            deploy/teagram/ops/cleanup-media.sh \
-            deploy/teagram/ops/backup-media-key.sh \
-            deploy/teagram/ops/attest-blob-mode-reports.sh \
-            deploy/teagram/ops/quarantine-unaccounted-media.sh \
-            deploy/teagram/ops/qa-password-timestamps.sh \
-            deploy/teagram/test-qa-password-timestamps.sh \
-            deploy/teagram/test-start-server.sh \
-            deploy/teagram-demo/prepare-env.sh \
-            deploy/teagram-demo/demo-common.sh \
-            deploy/teagram-demo/init-demo.sh \
-            deploy/teagram-demo/forced-command.sh \
-            deploy/qa-invite/remote.sh \
-            deploy/qa-invite/rollback.sh \
-            deploy/qa-invite/tls.sh \
-            deploy/qa-invite/qa-account-writer.sh \
-            deploy/qa-invite/test-qa-invite-browser-flow.sh \
-            deploy/qa-invite/test-qa-invite-contract.sh \
-            deploy/qa-invite/test-qa-invite-rollback.sh \
-            deploy/qa-invite/test-qa-invite-tls.sh \
-            deploy/teagram-demo/ops/teagram-demo-ops \
-            deploy/teagram-demo/ops/install-teagram-demo-ops.sh \
-            deploy/teagram-demo/ops/install-qa-invite-command.sh \
-            deploy/teagram-demo/ops/turnstile-signin-rollout.sh \
-            deploy/teagram-demo/ops/turnstile-signin-rollback.sh \
-            deploy/teagram-demo/ops/turnstile-signin-on.sh \
-            deploy/teagram-demo/ops/turnstile-signin-off.sh \
-            deploy/teagram-demo/test-install-teagram-demo-ops.sh \
-            deploy/teagram-demo/test-ops-menu.sh \
-            deploy/teagram-demo/deploy-main.sh \
-            deploy/teagram-demo/publish-web-release.sh \
-            deploy/teagram-demo/build-web-artifact.sh \
-            deploy/teagram-demo/wipe-weekly.sh \
-            deploy/teagram-demo/test-general-moderation-compose.sh \
-            deploy/teagram-demo/test-general-moderation-isolated-compose.sh \
-            deploy/teagram-demo/install-weekly-wipe.sh \
-            deploy/teagram-demo/run-activity.sh \
-            deploy/teagram-demo/demo-cron.sh \
-            deploy/teagram-demo/activity-guards.sh \
-            deploy/teagram-demo/image-retention.sh \
-            deploy/teagram-demo/test-demo-scheduling.sh \
-            deploy/teagram-demo/test-demo-compose.sh \
-            deploy/teagram-demo/test-tailnet-source-address.sh \
-            deploy/teagram-demo/test-identity-import.sh \
-            deploy/teagram-demo/lima/check.sh \
-            deploy/teagram-demo/lima/command-contract.sh \
-            deploy/teagram-demo/lima/deploy-entry.sh \
-            deploy/teagram-demo/lima/deploy-main.sh \
-            deploy/teagram-demo/lima/deploy-root-wrapper.sh \
-            deploy/teagram-demo/lima/install-deploy-entry.sh \
-            deploy/teagram-demo/lima/teagram-demo-deploy-sshd.initd \
-            deploy/teagram-demo/lima/test-deploy-contract.sh \
-            deploy/teagram-demo/lima/install-egress-isolation.sh \
-            deploy/teagram-demo/lima/prepare-blobs.sh \
-            deploy/teagram-demo/lima/test-lima-compose.sh \
-            deploy/teagram-demo/ops/weekly-wipe.sh \
-            deploy/teagram-demo/test-turnstile-signin-rollout.sh \
-            deploy/teagram-demo/test-image-release.sh \
-            deploy/teagram-demo/test-seed-compose.sh \
-            deploy/link-edge/deploy-main.sh \
-            deploy/link-edge/test-deploy-main.sh \
-            deploy/teagram-demo/test-turnstile-secret-access.sh \
-            .github/scripts/test-lima-server-memory.sh \
-            .github/scripts/lima-memory-process-snapshot.sh \
-            .github/scripts/test-lima-memory-process-snapshot.sh \
-            deploy/teagram/test-media-encryption-ops.sh \
-            deploy/teagram/test-media-encryption-pg18.sh \
-            .github/scripts/perf-postgres.sh \
-            .github/scripts/test-perf-postgres.sh \
-            .github/scripts/validate-deploy-target.sh \
-            .github/scripts/test-deploy-workflow-contract.sh
-          shellcheck --shell=bash deploy/teagram/ops/blob-encryption-common.inc
-          shellcheck deploy/teagram-demo/ops/rotate-turnstile-qa-bypass-token.sh
-
-      - name: Verify retired cutover refuses production actions
-        run: deploy/k8s/test-cutover-alpha.sh
-
-      - name: Check invite signup URL operation fixtures
-        run: sudo -n env "PATH=$PATH" bash deploy/teagram/test-invite-web-signup-url.sh
-
-      - name: Check teagram log access command
-        run: deploy/teagram/test-teagram-logs.sh
-
-      - name: Check teagram ops command
-        run: deploy/teagram/test-teagram-ops.sh
-
-      - name: Pull PostgreSQL image for QA password timestamp check
-        run: >-
-          bash .github/scripts/pull-base-images.sh
-          --image mirror.gcr.io/library/postgres:18-alpine
-
-      - name: Check QA password timestamp operation
-        run: deploy/teagram/test-qa-password-timestamps.sh
-
-      - name: Check Bot API QA bot and relay fixtures
-        run: |
-          bash deploy/teagram/test-bot-api-qa-bot-ops.sh
-          bash deploy/teagram/test-bot-api-qa-optional-restore.sh
-          bash deploy/teagram/test-bot-api-relays.sh
-
-      - name: Check media encryption and cleanup operations
-        run: |
-          bash deploy/teagram/test-media-encryption-ops.sh
-          python3 -B deploy/teagram/test-quarantine-unaccounted-media.py
-
-      - name: Check demo blob-mode authority helpers
-        run: |
-          python3 -B deploy/teagram-demo/blob-mode/test-blob-mode-state.py
-          python3 -B deploy/teagram/ops/test-blob-transition-runner.py
-          python3 -B deploy/teagram/ops/test-blob-mode-report-attestation.py
-
-      - name: Pull PostgreSQL 18 image for media dump validation
-        run: >-
-          bash .github/scripts/pull-base-images.sh
-          --image mirror.gcr.io/library/postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
-
-      - name: Check media dump validation against PostgreSQL 18
-        env:
-          PG18_IMAGE: mirror.gcr.io/library/postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
-        run: bash deploy/teagram/test-media-encryption-pg18.sh
-
-      - name: Check teagram server start operation
-        run: |
-          python3 -B deploy/teagram/test-local-compose-ops-contract.py
-          bash deploy/teagram/test-start-server.sh
-
-      - name: Check performance Postgres startup readiness
-        run: bash .github/scripts/test-perf-postgres.sh
-
-      - name: Check teagram rollout failure report
-        run: deploy/teagram/test-target-failure-report.sh
-
-      - name: Check public demo Compose policy
-        run: deploy/teagram-demo/test-demo-compose.sh
-
-      - name: Check Lima demo egress isolation
-        run: python3 -B deploy/teagram-demo/lima/test-egress-isolation-rules.py
-
-      - name: Check demo ops command menu
-        run: deploy/teagram-demo/test-ops-menu.sh
-
-      - name: Check demo ops installer key transaction
-        run: sudo -n bash deploy/teagram-demo/test-install-teagram-demo-ops.sh
-
-      - name: Check pinned demo web artifact handling
-        run: python3 deploy/teagram-demo/test-web-release.py
-
-      - name: Check demo web live publication resolution
-        run: python3 deploy/teagram-demo/test-web-artifact-pin.py
-
-      - name: Check demo web publication ordering
-        run: |
-          python3 deploy/teagram-demo/test-web-publication-state.py
-          python3 deploy/teagram-demo/test-web-publication-rollout.py
-
-      - name: Check demo Turnstile secret access
-        run: |
-          sudo -n deploy/teagram-demo/test-turnstile-secret-access.sh
-          sudo -n python3 deploy/teagram-demo/test-rotate-qa-bypass-token.py
-
-      - name: Check demo image release pinning
-        run: deploy/teagram-demo/test-image-release.sh
+      - name: Run independent deploy workflow checks in a fixed 5-worker pool
+        run: bash .github/scripts/run-deploy-workflow-checks.sh
 
   check-demo-web-pin:
     name: 'check: demo-web-pin'
@@ -2702,6 +2407,7 @@ jobs:
       - test-go-e2e
       - test-go-fleet-cap
       - ops-go-build-cache
+      - test-alpha-bootstrap
     runs-on: ubuntu-26.04
     timeout-minutes: 5
 
@@ -2735,6 +2441,7 @@ jobs:
           TEST_GO_E2E_RESULT: ${{ needs.test-go-e2e.result }}
           TEST_GO_FLEET_CAP_RESULT: ${{ needs.test-go-fleet-cap.result }}
           GO_BUILD_CACHE_RESULT: ${{ needs.ops-go-build-cache.result }}
+          TEST_ALPHA_BOOTSTRAP_RESULT: ${{ needs.test-alpha-bootstrap.result }}
           PULL_REQUEST_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}
         run: |
           expected_publish_result=success
@@ -2772,6 +2479,7 @@ jobs:
             "test-go-e2e=$TEST_GO_E2E_RESULT"
             "test-go-fleet-cap=$TEST_GO_FLEET_CAP_RESULT"
             "ops-go-build-cache=$GO_BUILD_CACHE_RESULT"
+            "test-alpha-bootstrap=$TEST_ALPHA_BOOTSTRAP_RESULT"
           )
           if [[ "$CHECK_SECURITY_RESULT" != "success" ||
                 "$TEST_GO_RESULT" != "success" ||
@@ -2799,7 +2507,8 @@ jobs:
                 "$BUILD_DARWIN_RESULT" != "success" ||
                 "$TEST_GO_E2E_RESULT" != "success" ||
                 "$TEST_GO_FLEET_CAP_RESULT" != "success" ||
-                "$GO_BUILD_CACHE_RESULT" != "success" ]]; then
+                "$GO_BUILD_CACHE_RESULT" != "success" ||
+                "$TEST_ALPHA_BOOTSTRAP_RESULT" != "success" ]]; then
             echo "::error::Required CI lanes did not pass"
             printf '%s\n' "${lane_results[@]}"
             exit 1
@@ -2840,6 +2549,7 @@ jobs:
       - build-browser-acceptance-image
       - test-migrations
       - check-deploy-workflow
+      - test-alpha-bootstrap
       - check-k8s-manifests
       - test-k8s-deploy
     runs-on: ubuntu-26.04
@@ -3139,11 +2849,22 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      - name: Cache Go modules
-        uses: actions/cache@v6.1.0
+      # Resolve the key before the test steps run and carry that exact string
+      # into the explicit save. The cache action's post-job save re-evaluated
+      # hashFiles after the test job and failed even though the tests passed.
+      - name: Resolve Go module cache key
+        id: go-modules-key
+        env:
+          GO_MODULE_CACHE_KEY: go-mod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+        run: echo "key=$GO_MODULE_CACHE_KEY" >>"$GITHUB_OUTPUT"
+
+      - name: Restore Go modules
+        id: go-modules-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v6.1.0
         with:
           path: ~/go/pkg/mod
-          key: go-mod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          key: ${{ steps.go-modules-key.outputs.key }}
           restore-keys: go-mod-${{ runner.os }}-
 
       # Read-only on purpose, unlike the ci job: that job's key is built to
@@ -3155,7 +2876,8 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
+          key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
 
       # Before setup-node, whose pnpm cache mode shells out to pnpm to find the
       # store path. Version pinned here because package.json carries no
@@ -3275,35 +2997,35 @@ jobs:
 
       # The .deb files rather than the installed libraries: /usr/lib is the
       # runner image's, and restoring a tree over it is how a cache turns into a
-      # broken system. Keyed on the image the packages were resolved against as
-      # well as the packages themselves, so a runner image bump re-downloads
-      # instead of dpkg-installing debs built for the previous one.
+      # broken system. Keyed on the image and package set. Cache entries are
+      # immutable, so each run gets a fresh primary key while the restore prefix
+      # picks up the latest usable package set, including legacy entries.
       - name: Cache the Playwright apt dependencies
         id: apt-cache
         if: steps.playwright-deps.outputs.mode == 'packages'
-        uses: actions/cache@v6.1.0
+        uses: actions/cache/restore@v6.1.0
         with:
           path: .apt-cache/*.deb
-          key: playwright-apt-${{ steps.playwright-deps.outputs.image }}-${{ hashFiles('apt-packages.txt') }}
+          key: playwright-apt-${{ steps.playwright-deps.outputs.image }}-${{ hashFiles('apt-packages.txt') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            playwright-apt-${{ steps.playwright-deps.outputs.image }}-${{ hashFiles('apt-packages.txt') }}-
+            playwright-apt-${{ steps.playwright-deps.outputs.image }}-${{ hashFiles('apt-packages.txt') }}
 
-      # The warm path: dpkg installs the whole cached set in one call, which is
-      # what lets it resolve the ordering among them, and touches no mirror. The
-      # dry-run afterwards is the check that it actually worked — if anything is
-      # still missing, or dpkg refused, the step falls through to the network
-      # path rather than leaving a half-installed runner to fail in the browser.
+      # The warm path installs the cached set together, deconfigures conflicting
+      # package versions, and completes pending configuration without touching a
+      # mirror. Its dry-run checks the result; anything incomplete falls through
+      # to the repair and network path rather than failing in the browser.
       #
-      # A bad entry falls back to the network. PR jobs do not get an Actions
-      # write token to delete cache entries; the trusted main run can refresh it.
+      # A bad entry falls back to the network and is saved under this run's fresh
+      # key below, so the restore prefix prefers the repaired package set next time.
       - name: Install the system dependencies from cache
         id: apt-cached-install
-        if: steps.apt-cache.outputs.cache-hit == 'true'
-        run: |
-          if sudo dpkg -i .apt-cache/*.deb && pnpm exec playwright install-deps --dry-run chromium; then
-            echo "installed=true" >>"$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "::warning::cached debs did not satisfy the dependencies; falling back to the network install"
-          echo "installed=false" >>"$GITHUB_OUTPUT"
+        if: steps.apt-cache.outputs.cache-matched-key != ''
+        run: bash .github/scripts/install-playwright-apt-cache.sh .apt-cache
+
+      - name: Discard the rejected apt cache
+        if: steps.apt-cached-install.outputs.installed == 'false'
+        run: bash .github/scripts/discard-playwright-apt-cache.sh .apt-cache
 
       # The cold path, and the only step here that needs the network. Download
       # and install are separate so the debs land in a directory the cache can
@@ -3360,38 +3082,7 @@ jobs:
             # install and report the attempt as a success.
             set -e
             if [ "$MODE" = "packages" ]; then
-              bash .github/scripts/prepare-playwright-apt-cache.sh .apt-cache
-              sudo apt-get update
-              # The first dry-run used the apt indexes baked into the runner
-              # image. Refreshing those indexes can change the package names
-              # Playwright needs, so derive the install list again before
-              # asking apt to install it. Keep apt-packages.txt unchanged: it
-              # identifies the cache lookup for this runner image, while these
-              # refreshed packages are the contents saved under that key.
-              status=0
-              pnpm exec playwright install-deps --dry-run chromium >deps-after-update.txt 2>&1 || status=$?
-              cat deps-after-update.txt
-              if grep -q 'All system dependencies are installed' deps-after-update.txt; then
-                : >apt-install-packages.txt
-              elif grep -q 'Missing system dependencies' deps-after-update.txt; then
-                sed -n 's/^  \([^ ]*\)$/\1/p' deps-after-update.txt | sort >apt-install-packages.txt
-                if [ ! -s apt-install-packages.txt ]; then
-                  echo "::error::could not parse Playwright dependencies after apt-get update"
-                  return 1
-                fi
-              elif [ "$status" -ne 0 ]; then
-                echo "::error::could not determine Playwright dependencies after apt-get update"
-                return "$status"
-              else
-                echo "::error::Playwright did not report dependencies after apt-get update"
-                return 1
-              fi
-              if [ -s apt-install-packages.txt ]; then
-                sudo apt-get install -y --no-install-recommends \
-                  -o "Dir::Cache::archives=$PWD/.apt-cache" \
-                  $(tr '\n' ' ' <apt-install-packages.txt)
-              fi
-              sudo chown -R "$(id -u):$(id -g)" .apt-cache
+              bash .github/scripts/install-playwright-apt-fallback.sh .apt-cache apt-packages.txt
             else
               pnpm exec playwright install-deps chromium
             fi
@@ -3412,19 +3103,23 @@ jobs:
           echo "::error::system dependency install failed after 2 attempts"
           exit 1
 
-      # After a network install, which is either a miss or an entry that was
-      # just deleted for not satisfying the check; on a working hit the cache
-      # action holds the entry already, and on the satisfied path there is
-      # nothing to save. continue-on-error because the debs are an optimisation:
-      # a failed save costs the next run its warm path and nothing else, and
-      # must not red a job whose suite has yet to run.
+      # Rebuild is separate from the required install timeout and is best effort.
+      # Publish only when every requested package has an archive.
+      - name: Rebuild the Playwright apt cache
+        id: apt-cache-rebuild
+        if: ${{ steps.playwright-deps.outputs.mode == 'packages' && (steps.apt-cache.outputs.cache-matched-key == '' || steps.apt-cached-install.outputs.installed == 'false') }}
+        timeout-minutes: 6
+        run: bash .github/scripts/run-playwright-apt-cache-rebuild.sh .apt-cache apt-packages.txt
+
+      # Cache entries are immutable; the run-scoped primary key makes a repaired
+      # package set available to later runs without changing the restored entry.
       - name: Save the Playwright apt dependencies
         continue-on-error: true
-        if: ${{ steps.playwright-deps.outputs.mode == 'packages' && (steps.apt-cache.outputs.cache-hit != 'true' || steps.apt-cached-install.outputs.installed == 'false') }}
+        if: ${{ steps.playwright-deps.outputs.mode == 'packages' && (steps.apt-cache.outputs.cache-matched-key == '' || steps.apt-cached-install.outputs.installed == 'false') && steps.apt-cache-rebuild.outputs.cache_ready == 'true' }}
         uses: actions/cache/save@v6.1.0
         with:
           path: .apt-cache/*.deb
-          key: playwright-apt-${{ steps.playwright-deps.outputs.image }}-${{ hashFiles('apt-packages.txt') }}
+          key: ${{ steps.apt-cache.outputs.cache-primary-key }}
 
       # Whichever path ran, the browser has to be able to start. This is the
       # same simulation as above and costs a second; it is here so a missing
@@ -3454,6 +3149,17 @@ jobs:
         env:
           PLAYWRIGHT_HTML_OPEN: never
         run: pnpm exec playwright test --reporter=list,html
+
+      # Module caching is an optimization; a failed or racing cache save must
+      # not turn a passing browser suite into a failed CI job. Saving after the
+      # tests also avoids persisting modules from an unsuccessful run.
+      - name: Save Go modules cache
+        if: ${{ success() && steps.go-modules-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ steps.go-modules-key.outputs.key }}
 
       # Both directories, because they answer different questions: the report is
       # the readable summary, and test-results/ holds the traces the config
@@ -4476,8 +4182,8 @@ jobs:
           ' "$RUNNER_TEMP/worker-runtime-report.json"
 
   # Keep the core behavioral signal independent from the broader CI suite.
-  # TestSmoke uses pgtest's disposable, per-test databases; the hosted runner
-  # and its Postgres container are discarded with this job.
+  # Each pgtest consumer has its own named Postgres container and disposable,
+  # per-test databases; the hosted runner is discarded with this job.
   test-smoke:
     name: 'test: smoke'
     if: ${{ !cancelled() }}
@@ -4509,93 +4215,13 @@ jobs:
       - name: Pre-pull the shared PostgreSQL test image with retry
         run: bash .github/scripts/pull-base-images.sh --image mirror.gcr.io/postgres:18-alpine
 
-      - name: Run isolated link landing process smoke
-        run: bash .github/scripts/smoke-linklanding.sh
-
-      - name: Run isolated Web selector smoke
-        run: go test -race ./internal/linkselector -run '^TestSelectorSmokeHappyPath$' -count=1
-
-      - name: Check sanitized smoke failure diagnostics
-        run: bash .github/scripts/test-smoke-diagnostics.sh
-
-      - name: Check link-edge container identity gate
+      - name: Check smoke worker script syntax
         run: |
-          bash -n deploy/link-edge/container-identity-gate.sh deploy/link-edge/test-container-identity-gate.sh
-          bash deploy/link-edge/test-container-identity-gate.sh
+          bash -n .github/scripts/run-smoke-pool.sh .github/scripts/run-core-smoke-selector.sh
+          shellcheck .github/scripts/run-smoke-pool.sh .github/scripts/run-core-smoke-selector.sh
 
-      - name: Check link-edge deployment
-        run: deploy/link-edge/test-deploy-main.sh
-
-      - name: Check isolated link-edge control evidence
-        run: python3 -m unittest discover -s deploy/link-edge -p 'test_*.py'
-
-      - name: Test linkprobe diagnostics
-        run: go test ./cmd/linkprobe
-
-      - name: Run isolated link-edge rollout control
-        run: python3 deploy/link-edge/isolated_control.py --evidence-dir "$RUNNER_TEMP/link-edge-control-evidence"
-
-      - name: Run uncached core smoke selector
-        timeout-minutes: 8
-        shell: bash
-        run: |
-          output=""
-          status=0
-          output=$(go test -json -count=1 -timeout 5m -v ./test/e2e -run '^TestSmoke' 2>&1) || status=$?
-          source .github/scripts/smoke-diagnostics.sh
-
-          has_test_event() {
-            jq -Re --arg action "$1" --arg test "$2" '
-              fromjson?
-              | select(.Package == "github.com/teagramhq/teagram-server/test/e2e"
-                  and .Action == $action and (.Test // "") == $test)
-            ' <<<"$output" >/dev/null
-          }
-
-          if [ "$status" -ne 0 ]; then
-            report_smoke_failure_diagnostics "$status" smoke <<<"$output" || true
-            exit "$status"
-          fi
-
-          if has_test_event skip TestSmoke; then
-            echo "::error::TestSmoke was skipped (category: scenario-skipped; details redacted)"
-            exit 1
-          fi
-          for scenario in "${SMOKE_SCENARIOS[@]}"; do
-            if has_test_event skip "TestSmoke/$scenario"; then
-              test="TestSmoke/$scenario"
-              echo "::error::$test was skipped (category: scenario-skipped; details redacted)"
-              exit 1
-            fi
-          done
-
-          if ! has_test_event run TestSmoke; then
-            echo "::error::TestSmoke did not run (category: selection-failure; details redacted)"
-            exit 1
-          fi
-
-          for scenario in "${SMOKE_SCENARIOS[@]}"; do
-            if ! has_test_event run "TestSmoke/$scenario"; then
-              echo "::error::TestSmoke/$scenario was not selected (category: selection-failure; details redacted)"
-              exit 1
-            fi
-            if ! has_test_event pass "TestSmoke/$scenario"; then
-              echo "::error::TestSmoke/$scenario did not pass (category: scenario-incomplete; details redacted)"
-              exit 1
-            fi
-          done
-
-          summary=$(jq -Rr '
-            fromjson?
-            | select(.Package == "github.com/teagramhq/teagram-server/test/e2e"
-                and .Action == "pass" and (.Test // "") == "")
-            | .Elapsed // empty
-          ' <<<"$output" | tail -n 1)
-          if [[ ! "$summary" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-            echo "::error::TestSmoke did not report a completed package run (category: package-incomplete; details redacted)"
-            exit 1
-          fi
-          printf 'ok github.com/teagramhq/teagram-server/test/e2e %ss\n' "$summary"
+      - name: Run isolated smokes in a three-worker pool
+        run: bash .github/scripts/run-smoke-pool.sh
 
   test-migrations:
     name: "test: migrations"
