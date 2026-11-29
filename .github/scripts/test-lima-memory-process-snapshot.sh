@@ -96,6 +96,40 @@ if [[ $(<"$sample_prefix-stat-peak") != 2500000 || $(<"$sample_prefix-current") 
   exit 1
 fi
 
+exit_cgroup="$fixture/exit-cgroup"
+exit_proc_root="$fixture/exit-proc"
+exit_prefix="$fixture/exit-sample"
+mkdir -p "$exit_cgroup" "$exit_proc_root/201" "$exit_proc_root/202" "$exit_proc_root/203"
+printf '201\n202\n203\n' >"$exit_cgroup/cgroup.procs"
+printf '3145728\n' >"$exit_cgroup/memory.peak"
+printf '3000000\n' >"$exit_cgroup/memory.current"
+printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' >"$exit_cgroup/memory.events"
+printf 'anon 2500000\nfile 0\nkernel 500000\n' >"$exit_cgroup/memory.stat"
+cat >"$exit_proc_root/201/status" <<'EOF'
+Name:   teagramd
+VmRSS:  100 kB
+RssAnon: 80 kB
+EOF
+cat >"$exit_proc_root/202/status" <<'EOF'
+Name:   photothumb
+VmRSS:  70 kB
+RssAnon: 60 kB
+EOF
+mkfifo "$exit_proc_root/203/status"
+(
+  exec 3>"$exit_proc_root/203/status"
+  printf '201\n202\n' >"$exit_cgroup/cgroup.procs"
+) &
+exit_writer_pid=$!
+lima_memory_record_cgroup_sample "$exit_cgroup" "$exit_proc_root" 201 "$exit_prefix"
+wait "$exit_writer_pid"
+expected='3000000|201|102400|81920|1|202:71680:61440|complete|-'
+actual="$(<"$exit_prefix-processes")"
+if [[ "$actual" != "$expected" ]]; then
+  printf 'process that exited before its status read = %s, want %s\n' "$actual" "$expected" >&2
+  exit 1
+fi
+
 peak_unattributed_bytes=$(lima_memory_peak_unattributed_bytes 44675072 39170048)
 if [[ "$peak_unattributed_bytes" != 5505024 ]]; then
   printf 'memory.peak gap = %s bytes, want 5505024\n' "$peak_unattributed_bytes" >&2
@@ -147,14 +181,15 @@ if [[ "$normal_status" != 0 || "$normal_report" != "$expected" ]]; then
   exit 1
 fi
 
-if diagnostic_report="$(lima_memory_process_attribution_check 10 3000000 incomplete 102 2>&1)"; then
+if diagnostic_report="$(lima_memory_process_attribution_check 10 3000000 incomplete 104 2>&1)"; then
   diagnostic_status=0
 else
   diagnostic_status=$?
 fi
-if [[ "$diagnostic_status" == 0 || "$diagnostic_report" != "$expected" ]]; then
+diagnostic_expected='memory probe sampled incomplete process attribution at 3000000 bytes: pids=104'
+if [[ "$diagnostic_status" == 0 || "$diagnostic_report" != "$diagnostic_expected" ]]; then
   printf 'diagnostic attribution report = %s (status %s), want %s (nonzero)\n' \
-    "$diagnostic_report" "$diagnostic_status" "$expected" >&2
+    "$diagnostic_report" "$diagnostic_status" "$diagnostic_expected" >&2
   exit 1
 fi
 if ! lima_memory_process_attribution_check 10 3000000 complete -; then

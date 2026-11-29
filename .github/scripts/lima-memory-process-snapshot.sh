@@ -4,8 +4,8 @@ lima_memory_process_snapshot() {
   local proc_root="$1" cgroup_procs_file="$2" server_pid="$3"
   local pid status_file field value name rss_kib anon_kib rss_bytes anon_bytes membership_snapshot
   local server_rss_bytes=unknown server_anon_bytes=unknown worker_count=0 worker_entry
-  local server_seen=false
-  local -a workers=() members_before=() members_after=() incomplete_pids=()
+  local server_seen=false members_after_read=false
+  local -a workers=() members_before=() members_after=() incomplete_pids=() unreadable_pids=()
 
   if [[ ! -r "$cgroup_procs_file" ]]; then
     printf '%s|unknown|unknown|0|-|incomplete|cgroup.procs\n' "$server_pid"
@@ -23,7 +23,7 @@ lima_memory_process_snapshot() {
     fi
     status_file="$proc_root/$pid/status"
     if [[ ! -r "$status_file" ]]; then
-      incomplete_pids+=("$pid")
+      unreadable_pids+=("$pid")
       continue
     fi
 
@@ -62,14 +62,27 @@ lima_memory_process_snapshot() {
         incomplete_pids+=("$pid")
       fi
     elif [[ -z "$name" ]]; then
-      incomplete_pids+=("$pid")
+      unreadable_pids+=("$pid")
     fi
   done
 
   if ! mapfile -t members_after <"$cgroup_procs_file"; then
     incomplete_pids+=(cgroup.procs)
   else
+    members_after_read=true
     local before_pid after_pid found
+    for pid in "${unreadable_pids[@]}"; do
+      found=false
+      for after_pid in "${members_after[@]}"; do
+        if [[ "$pid" == "$after_pid" ]]; then
+          found=true
+          break
+        fi
+      done
+      if [[ "$found" == true ]]; then
+        incomplete_pids+=("$pid")
+      fi
+    done
     for before_pid in "${members_before[@]}"; do
       found=false
       for after_pid in "${members_after[@]}"; do
@@ -79,7 +92,16 @@ lima_memory_process_snapshot() {
         fi
       done
       if [[ "$found" != true ]]; then
-        incomplete_pids+=("$before_pid")
+        found=false
+        for pid in "${unreadable_pids[@]}"; do
+          if [[ "$before_pid" == "$pid" ]]; then
+            found=true
+            break
+          fi
+        done
+        if [[ "$found" != true ]]; then
+          incomplete_pids+=("$before_pid")
+        fi
       fi
     done
     for after_pid in "${members_after[@]}"; do
@@ -102,10 +124,14 @@ lima_memory_process_snapshot() {
 
   local worker_processes=-
   local IFS=,
+  if [[ "$members_after_read" == true ]]; then
+    membership_snapshot="${members_after[*]}"
+  else
+    membership_snapshot="${members_before[*]}"
+  fi
   if (( ${#workers[@]} > 0 )); then
     worker_processes="${workers[*]}"
   fi
-  membership_snapshot="${members_before[*]}"
   local attribution=complete incomplete_processes=-
   if (( ${#incomplete_pids[@]} > 0 )); then
     attribution=incomplete
