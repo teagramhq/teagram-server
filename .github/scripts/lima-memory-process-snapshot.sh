@@ -60,6 +60,9 @@ lima_memory_process_snapshot() {
     elif [[ "$name" == photothumb ]]; then
       worker_entry="$pid:$rss_bytes:$anon_bytes"
       workers+=("$worker_entry")
+      if [[ "$rss_bytes" == unknown || "$anon_bytes" == unknown ]]; then
+        unreadable_pids+=("$pid")
+      fi
     elif [[ -z "$name" ]]; then
       unreadable_pids+=("$pid")
     fi
@@ -93,28 +96,13 @@ lima_memory_process_snapshot() {
         fi
       done
       if [[ "$found" != true ]]; then
-        if [[ "$before_pid" == "$server_pid" ]]; then
-          server_rss_bytes=unknown
-          server_anon_bytes=unknown
-          found=true
-        else
-          found=false
-          for pid in "${unreadable_pids[@]}"; do
-            if [[ "$before_pid" == "$pid" ]]; then
-              found=true
-              break
-            fi
-          done
-        fi
-        if [[ "$found" != true ]]; then
-          for worker_entry in "${workers[@]}"; do
-            worker_pid="${worker_entry%%:*}"
-            if [[ "$before_pid" == "$worker_pid" ]]; then
-              found=true
-              break
-            fi
-          done
-        fi
+        found=false
+        for pid in "${unreadable_pids[@]}"; do
+          if [[ "$before_pid" == "$pid" ]]; then
+            found=true
+            break
+          fi
+        done
         if [[ "$found" != true ]]; then
           incomplete_pids+=("$before_pid")
         fi
@@ -149,6 +137,9 @@ lima_memory_process_snapshot() {
           break
         fi
       done
+      if [[ "$worker_rss_bytes" != unknown && "$worker_anon_bytes" != unknown ]]; then
+        found=true
+      fi
     fi
     if [[ "$found" == true ]]; then
       live_workers+=("$worker_entry")

@@ -216,9 +216,43 @@ EOF
 server_read_exit_writer_pid=$!
 snapshot="$(lima_memory_process_snapshot "$server_read_exit_proc" "$server_read_exit_cgroup" 601)"
 wait "$server_read_exit_writer_pid"
-expected='601|unknown|unknown|1|602:71680:61440|complete|-|602'
+expected='601|102400|81920|1|602:71680:61440|incomplete|601|602'
 if [[ "$snapshot" != "$expected" ]]; then
   printf 'server PID that exited after its status read = %s, want %s\n' "$snapshot" "$expected" >&2
+  exit 1
+fi
+
+worker_read_exit_cgroup="$fixture/worker-read-exit-cgroup"
+worker_read_exit_before="$fixture/worker-read-exit-before"
+worker_read_exit_after="$fixture/worker-read-exit-after"
+worker_read_exit_proc="$fixture/worker-read-exit-proc"
+mkdir -p "$worker_read_exit_proc/701" "$worker_read_exit_proc/702"
+mkfifo "$worker_read_exit_before"
+printf '701\n' >"$worker_read_exit_after"
+ln -s "$worker_read_exit_before" "$worker_read_exit_cgroup"
+cat >"$worker_read_exit_proc/701/status" <<'EOF'
+Name:   teagramd
+VmRSS:  100 kB
+RssAnon: 80 kB
+EOF
+cat >"$worker_read_exit_proc/702/status" <<'EOF'
+Name:   photothumb
+VmRSS:  70 kB
+RssAnon: 60 kB
+EOF
+(
+  exec 3>"$worker_read_exit_before"
+  printf '701\n702\n' >&3
+  ln -s "$worker_read_exit_after" "$worker_read_exit_cgroup.next"
+  mv -f "$worker_read_exit_cgroup.next" "$worker_read_exit_cgroup"
+  exec 3>&-
+) &
+worker_read_exit_writer_pid=$!
+snapshot="$(lima_memory_process_snapshot "$worker_read_exit_proc" "$worker_read_exit_cgroup" 701)"
+wait "$worker_read_exit_writer_pid"
+expected='701|102400|81920|1|702:71680:61440|incomplete|702|701'
+if [[ "$snapshot" != "$expected" ]]; then
+  printf 'worker that exited after its status read = %s, want %s\n' "$snapshot" "$expected" >&2
   exit 1
 fi
 
