@@ -114,6 +114,19 @@ class UsernameRegistrationAttributionTests(unittest.TestCase):
                 assertion_lines[assertion] = line_number
         self.assertEqual(len(assertions), 45)
         self.assertEqual(len(set(assertions)), len(assertions))
+        scenario_source_path = "test/e2e/smoke_test.go"
+        scenario_call_lines = [
+            line_number
+            for line_number, line in enumerate(
+                tree.source_lines[scenario_source_path], start=1
+            )
+            if re.search(r"\btestSmokeUsernameRegistration\(t\)", line)
+        ]
+        self.assertEqual(len(scenario_call_lines), 1)
+        expected_reported_location = (
+            "smoke_test.go",
+            scenario_call_lines[0],
+        )
         package = "github.com/teagramhq/teagram-server/test/e2e"
         helper = Path(__file__).with_name("smoke-diagnostics.sh").resolve()
         shell = f"source {shlex.quote(str(helper))}; report_smoke_failure_diagnostics 1 e2e"
@@ -144,6 +157,9 @@ class UsernameRegistrationAttributionTests(unittest.TestCase):
             reported_location = smoke_diagnostics.predicted_frame(tree, binding, location)
             self.assertIsNotNone(reported_location, assertion)
             assert reported_location is not None
+            self.assertEqual(
+                reported_location, expected_reported_location, assertion
+            )
             mapped = smoke_diagnostics.mapped_assertion_from_tree(
                 tree, scenario, parsed, reported_location, commit, binding
             )
