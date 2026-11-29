@@ -95,12 +95,16 @@ probe enabled Lima's WebSocket listener at `:2446` with the Compose origin and
 browser-only settings. It peaked at 39.13 MiB (41,029,632 bytes), with
 `memory.max=46,137,344`, `max=0`, `oom=0`, and `oom_kill=0`; both uploads passed
 ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/45721450279/job/139580703653)).
-The current gate runs three times on each head in a 46 MiB cgroup with
-`GOMEMLIMIT=18MiB` and fails unless each run stays at or below 44 MiB. The
+Each memory probe runs in a 46 MiB cgroup with `GOMEMLIMIT=17MiB` and passes
+only when that run stays at or below 44 MiB. CI defaults to three attempts and
+allows ten for diagnostics through the `LIMA_MEMORY_PROBE_ATTEMPTS` Actions
+variable. The
 previous 20 MiB soft limit reached 44.31 MiB and 44.04 MiB on PR head
 `fab6469765ac507753abbba443ee2e42559e9b00`, leaving less than the required
-two-MiB margin. The lower limit keeps that margin under concurrent uploads; the
-46 MiB cap remains within the 200 MiB Lima budget. Earlier 44 MiB-capped runs
+two-MiB margin. An 18 MiB limit narrowly missed that margin in one of ten runs
+on PR head `3c5e6a984006efc2e409115ccb73e276128f14df` (44.05 MiB, with no cgroup
+pressure or OOM events), so the soft limit is lowered another MiB. The 46 MiB
+cap remains within the 200 MiB Lima budget. Earlier 44 MiB-capped runs
 completed the same synchronized uploads successfully. The run on PR head
 `e1b212ae3457194d5500219bbfc76c6593f4e58e` peaked at 43.00,
 40.13, and 41.98 MiB; the first exceeded the former 42 MiB threshold, although

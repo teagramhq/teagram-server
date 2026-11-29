@@ -322,8 +322,8 @@ expect 'criterion 2: long-running limits total exactly 160 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add == 160 * 1048576'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
-expect 'criterion 2: server has a 46 MiB limit and 18 MiB Go memory limit' \
-  '(.services.teagramd.mem_limit | tonumber) == 48234496 and .services.teagramd.environment.GOMEMLIMIT == "18MiB"'
+expect 'criterion 2: server has a 46 MiB limit and 17 MiB Go memory limit' \
+  '(.services.teagramd.mem_limit | tonumber) == 48234496 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
 PROBE_GOMEMLIMIT=$(sed -n 's/^LIMA_GOMEMLIMIT=//p' "$REPO_ROOT/.github/scripts/test-lima-server-memory.sh")
 if [[ $PROBE_GOMEMLIMIT == "$(jq -r '.services.teagramd.environment.GOMEMLIMIT' "$LIMA_JSON")" ]]; then
   ok 'criterion 2: memory probe uses the Lima Go memory limit'

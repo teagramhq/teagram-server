@@ -73,7 +73,7 @@ x-server-environment: &server-environment
   GOMAXPROCS: "1"
   # Soft limit leaves extra room below the 46 MiB container limit for
   # non-heap memory and concurrent uploads.
-  GOMEMLIMIT: 18MiB
+  GOMEMLIMIT: 17MiB
 
 x-server: &server
   image: ${TEAGRAM_DEMO_IMAGE_REF:?set TEAGRAM_DEMO_IMAGE_REF to the digest-pinned teagramd image in the lima env file}
