@@ -728,6 +728,7 @@ demo_require_env() {
       demo_fail 'lima environment file is missing or not a regular file'
       return 1
     }
+    python3 "$DEMO_SCRIPT_DIR/update-fragment-link-host.py" "$DEMO_ENV_FILE" || return 1
     python3 "$DEMO_SCRIPT_DIR/validate-env.py" --lima "$DEMO_ENV_FILE"
     return $?
   fi
@@ -735,6 +736,7 @@ demo_require_env() {
     demo_fail 'deploy/teagram-demo/.env is missing or not a regular file'
     return 1
   }
+  python3 "$DEMO_SCRIPT_DIR/update-fragment-link-host.py" "$DEMO_ENV_FILE" || return 1
   python3 "$DEMO_SCRIPT_DIR/update-websocket-origins.py" "$DEMO_ENV_FILE" || return 1
   demo_prepare_runtime_secret_access || return 1
   demo_ensure_qa_bypass_token || return 1

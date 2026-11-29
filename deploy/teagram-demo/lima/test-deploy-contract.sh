@@ -18,6 +18,35 @@ not_ok() {
   failures=$((failures + 1))
 }
 
+LIMA_PREFLIGHT_FUNCTION="$TMP_DIR/lima-preflight-function.sh"
+sed -n '/^lima_preflight() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$LIMA_PREFLIGHT_FUNCTION"
+mkdir -p "$TMP_DIR/preflight/deploy/teagram-demo/lima"
+cp "$REPO_ROOT/deploy/teagram-demo/update-fragment-link-host.py" \
+  "$TMP_DIR/preflight/deploy/teagram-demo/update-fragment-link-host.py"
+cat > "$TMP_DIR/preflight/deploy/teagram-demo/lima/check.sh" <<'BASH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+grep -Fqx 'TG_FRAGMENT_LINK_HOST=demo.teagram.io' "$TEAGRAM_DEMO_LIMA_ENV_FILE"
+BASH
+chmod 0755 "$TMP_DIR/preflight/deploy/teagram-demo/lima/check.sh"
+printf 'POSTGRES_PASSWORD=fixture\n' > "$TMP_DIR/pre-upgrade-lima.env"
+chmod 0600 "$TMP_DIR/pre-upgrade-lima.env"
+cat > "$TMP_DIR/run-lima-preflight.sh" <<'BASH'
+set -Eeuo pipefail
+SCRIPT_DIR="$TMP_DIR/preflight/deploy/teagram-demo/lima"
+ENV_FILE="$TEAGRAM_DEMO_LIMA_ENV_FILE"
+demo_fail() { printf 'lima preflight: %s\n' "$1" >&2; return 1; }
+source "$LIMA_PREFLIGHT_FUNCTION"
+lima_preflight
+BASH
+if env TMP_DIR="$TMP_DIR" LIMA_PREFLIGHT_FUNCTION="$LIMA_PREFLIGHT_FUNCTION" \
+  TEAGRAM_DEMO_LIMA_ENV_FILE="$TMP_DIR/pre-upgrade-lima.env" \
+  bash "$TMP_DIR/run-lima-preflight.sh"; then
+  ok 'Lima preflight migrates a pre-upgrade env before checking it'
+else
+  not_ok 'Lima preflight migrates a pre-upgrade env before checking it'
+fi
+
 # The root forced command accepts the exact server, web, and QA command forms
 # used by charlie's forced command. Rejecting a command has no fallback.
 # shellcheck source=deploy/teagram-demo/lima/command-contract.sh
@@ -792,12 +821,20 @@ import sys
 root = pathlib.Path(sys.argv[1])
 compose = (root / "deploy/teagram-demo/lima/compose.yaml").read_text()
 rollout = (root / "deploy/teagram-demo/lima/deploy-main.sh").read_text()
+preflight = rollout.split("lima_preflight() {", 1)[1].split("\n}", 1)[0]
 cleanup = rollout.split("lima_cleanup() {", 1)[1].split("\n}", 1)[0]
 charlie = (root / "deploy/teagram-demo/deploy-main.sh").read_text()
 charlie_cleanup = charlie.split("demo_cleanup() {", 1)[1].split("\n}", 1)[0]
 forced = (root / "deploy/teagram-demo/forced-command.sh").read_text()
 checks = {
     "lima Compose has no candidate server": "teagramd-next:" not in compose,
+    "lima preflight migrates existing env before check.sh": (
+        'python3 "$SCRIPT_DIR/../update-fragment-link-host.py" "$ENV_FILE"' in preflight
+        and preflight.index('python3 "$SCRIPT_DIR/../update-fragment-link-host.py" "$ENV_FILE"')
+        < preflight.index('"$SCRIPT_DIR/check.sh"')
+        and rollout.index("\nlima_preflight\n")
+        < rollout.index('if [[ -e "$DEMO_ACTIVE_RELEASE_FILE"')
+    ),
     "maintenance window stops before migration and start": (
         rollout.index('lima_compose "$PREV_IMAGE_REF" stop teagramd')
         < rollout.index('lima_compose "$CANDIDATE_IMAGE_REF" run --rm -T --no-deps migrate')

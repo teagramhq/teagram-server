@@ -3,7 +3,6 @@ package api_test
 import (
 	"bytes"
 	"context"
-	"strconv"
 	"testing"
 	"time"
 
@@ -12,6 +11,7 @@ import (
 	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/api"
+	"github.com/teagramhq/teagram-server/internal/fragmentlink"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 )
 
@@ -92,9 +92,9 @@ func TestExportMessageLinkReturnsCurrentPublicAndPrivateAddresses(t *testing.T) 
 	if rpc != nil {
 		t.Fatalf("export public link: %d %s", rpc.ErrorCode, rpc.ErrorMessage)
 	}
-	if want := prefix + "currentnews/1"; publicLink != want {
-		t.Errorf("public link = %q, want %q", publicLink, want)
-	}
+	assertGeneratedFragmentLink(t, publicLink, prefix, fragmentlink.Link{
+		Type: fragmentlink.TypePublicMessage, Username: "currentnews", MessageID: 1,
+	})
 	if publicHTML != "" {
 		t.Errorf("public link html = %q, want empty", publicHTML)
 	}
@@ -109,9 +109,9 @@ func TestExportMessageLinkReturnsCurrentPublicAndPrivateAddresses(t *testing.T) 
 	if !ok {
 		t.Fatalf("direct export result = %T, want *tg.ExportedMessageLink", generatedResult)
 	}
-	if generatedLink.Link != prefix+"currentnews/1" {
-		t.Errorf("direct export link = %q, want current prefix", generatedLink.Link)
-	}
+	assertGeneratedFragmentLink(t, generatedLink.Link, prefix, fragmentlink.Link{
+		Type: fragmentlink.TypePublicMessage, Username: "currentnews", MessageID: 1,
+	})
 
 	if err := s.EditChannelUsername(ctx, public.ID, creator.ID, "newscurrent"); err != nil {
 		t.Fatalf("change public username: %v", err)
@@ -122,9 +122,9 @@ func TestExportMessageLinkReturnsCurrentPublicAndPrivateAddresses(t *testing.T) 
 	if rpc != nil {
 		t.Fatalf("export link after username change: %d %s", rpc.ErrorCode, rpc.ErrorMessage)
 	}
-	if want := prefix + "newscurrent/1"; updatedLink != want {
-		t.Errorf("link after username change = %q, want %q", updatedLink, want)
-	}
+	assertGeneratedFragmentLink(t, updatedLink, prefix, fragmentlink.Link{
+		Type: fragmentlink.TypePublicMessage, Username: "newscurrent", MessageID: 1,
+	})
 	otherOriginLink, _, rpc, _ := exportMessageLinkCall(
 		t, fullChannelDispatcher(s, "https://alternate.example/"), creator.ID,
 		&tg.ChannelsExportMessageLinkRequest{Channel: api.InputChannel(creator.ID, public.ID), ID: 1},
@@ -132,9 +132,9 @@ func TestExportMessageLinkReturnsCurrentPublicAndPrivateAddresses(t *testing.T) 
 	if rpc != nil {
 		t.Fatalf("export link with alternate origin: %d %s", rpc.ErrorCode, rpc.ErrorMessage)
 	}
-	if want := "https://alternate.example/newscurrent/1"; otherOriginLink != want {
-		t.Errorf("link with alternate origin = %q, want %q", otherOriginLink, want)
-	}
+	assertGeneratedFragmentLink(t, otherOriginLink, "https://alternate.example/", fragmentlink.Link{
+		Type: fragmentlink.TypePublicMessage, Username: "newscurrent", MessageID: 1,
+	})
 
 	privateLink, _, rpc, _ := exportMessageLinkCall(
 		t, h, creator.ID, &tg.ChannelsExportMessageLinkRequest{Channel: api.InputChannel(creator.ID, private.ID), ID: 1},
@@ -142,10 +142,28 @@ func TestExportMessageLinkReturnsCurrentPublicAndPrivateAddresses(t *testing.T) 
 	if rpc != nil {
 		t.Fatalf("export private link: %d %s", rpc.ErrorCode, rpc.ErrorMessage)
 	}
-	wantPrivate := prefix + "c/" + strconv.FormatInt(private.ID, 10) + "/1"
-	if privateLink != wantPrivate {
-		t.Errorf("private link = %q, want %q", privateLink, wantPrivate)
+	assertGeneratedFragmentLink(t, privateLink, prefix, fragmentlink.Link{
+		Type:      fragmentlink.TypePrivateChannelMessage,
+		ChannelID: uint64(private.ID), //nolint:gosec // G115: channel IDs from the test store are positive.
+		MessageID: 1,
+	})
+	customResult, err := api.ExportMessageLinkWithFragmentLinkHostForTest(s, creator.ID, &tg.ChannelsExportMessageLinkRequest{
+		Channel: api.InputChannel(creator.ID, private.ID),
+		ID:      1,
+	}, prefix, "selfhost.example.test")
+	if err != nil {
+		t.Fatalf("export private link for non-default host: %v", err)
 	}
+	customLink, ok := customResult.(*tg.ExportedMessageLink)
+	if !ok {
+		t.Fatalf("non-default export result = %T, want *tg.ExportedMessageLink", customResult)
+	}
+	assertGeneratedFragmentLink(t, customLink.Link, prefix, fragmentlink.Link{
+		Type:      fragmentlink.TypePrivateChannelMessage,
+		Host:      "selfhost.example.test",
+		ChannelID: uint64(private.ID), //nolint:gosec // G115: channel IDs from the test store are positive.
+		MessageID: 1,
+	})
 }
 
 func TestExportMessageLinkDenialsAreByteIdentical(t *testing.T) {

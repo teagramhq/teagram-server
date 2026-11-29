@@ -165,6 +165,7 @@ cat > "$TMP_DIR/demo.env" <<'ENV'
 POSTGRES_PASSWORD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 TG_AUTHKEY_ENC_KEY=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 TG_PUBLIC_LINK_PREFIX=https://demo.teagram.io/
+TG_FRAGMENT_LINK_HOST=demo.teagram.io
 TG_ADVERTISE_ADDR=demo.teagram.io:443
 TG_ADVERTISE_DEMO_GUEST_SIGN_UP=true
 TG_DEMO_GENERAL_CHAT_ENABLED=true
@@ -196,6 +197,13 @@ TG_UPLOADS_DISABLED=false env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE
   -u TG_TURNSTILE_SIGNIN_ENABLED \
   -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_TURNSTILE_SECRET_KEY_FILE \
   "${compose[@]}" config --format json > "$TMP_DIR/target.json"
+jq -e '
+  .services.teagramd.environment.TG_FRAGMENT_LINK_HOST == "demo.teagram.io"
+  and .services["teagramd-next"].environment.TG_FRAGMENT_LINK_HOST == "demo.teagram.io"
+' "$TMP_DIR/target.json" >/dev/null || {
+  printf 'root demo servers must use the configured fragment-link host\n' >&2
+  exit 1
+}
 jq -e \
   --arg secretFile "$secret_file" \
   --arg haproxyConfigHash "$TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256" \
@@ -2862,6 +2870,7 @@ BASH
 )
 
 python3 "$SCRIPT_DIR/test-validate-env.py"
+python3 "$SCRIPT_DIR/test-fragment-link-host.py"
 if [[ "$EUID" -eq 0 ]] || sudo -n true >/dev/null 2>&1; then
   "$SCRIPT_DIR/test-identity-import.sh"
 else

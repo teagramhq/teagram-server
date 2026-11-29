@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
+	"github.com/teagramhq/teagram-server/internal/fragmentlink"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/rsakey"
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -67,9 +69,17 @@ func readCapturedChannelGetHistory(t *testing.T) capturedChannelGetHistory {
 	return fixture
 }
 
-// inviteHash strips the link prefix and returns the bare hash.
+// inviteHash decodes a v1 join-chat link and returns its bare hash.
 func inviteHash(link string) string {
-	return strings.TrimPrefix(link, testPublicLinkPrefix+"+")
+	marker := strings.LastIndex(link, "#")
+	if marker < 0 {
+		return ""
+	}
+	target, err := fragmentlink.Decode(link[marker:])
+	if err != nil || target.Type != fragmentlink.TypeJoinChat || target.Host != "" || len(target.Hash) != 16 {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(target.Hash)
 }
 
 func validInviteHash(hash string) bool {
@@ -181,10 +191,9 @@ func exportChannelInvite(t *testing.T, ctx context.Context, viewerID int64, cmds
 		if !ok {
 			return errors.New("exportChatInvite: unexpected response type")
 		}
-		var hasPrefix bool
-		hash, hasPrefix = strings.CutPrefix(inv.Link, testPublicLinkPrefix+"+")
-		if !hasPrefix || !validInviteHash(hash) {
-			return fmt.Errorf("exportChatInvite: link %q has no configured prefix or valid hash", inv.Link)
+		hash = inviteHash(inv.Link)
+		if !strings.HasPrefix(inv.Link, testPublicLinkPrefix+"#~") || !validInviteHash(hash) {
+			return fmt.Errorf("exportChatInvite: link %q has no configured prefix or valid v1 join hash", inv.Link)
 		}
 		return nil
 	})

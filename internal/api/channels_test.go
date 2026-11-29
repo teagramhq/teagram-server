@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/teagramhq/teagram-server/internal/api"
 	"github.com/teagramhq/teagram-server/internal/config"
+	"github.com/teagramhq/teagram-server/internal/fragmentlink"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -374,9 +376,11 @@ func TestHandleGetFullChannelAppliesViewerPolicy(t *testing.T) {
 	if !ok {
 		t.Fatal("creator full info is missing the existing invite")
 	}
-	if got, ok := creatorInvite.(*tg.ChatInviteExported); !ok || got.Link != inviteLinkForTest(invite) {
-		t.Fatalf("creator invite = %#v, want existing link", creatorInvite)
+	creatorExportedInvite, ok := creatorInvite.(*tg.ChatInviteExported)
+	if !ok {
+		t.Fatalf("creator invite = %#v, want *tg.ChatInviteExported", creatorInvite)
 	}
+	assertChannelInviteFragmentLink(t, creatorExportedInvite.Link, testPublicLinkPrefix, invite, "")
 
 	adminResponse, rpc := getFullChannelViaDispatcher(t, h, admin.ID, false, api.InputChannel(admin.ID, broadcast.ID))
 	if rpc != nil {
@@ -398,9 +402,10 @@ func TestHandleGetFullChannelAppliesViewerPolicy(t *testing.T) {
 		t.Fatal("admin full info is missing the existing invite")
 	}
 	exportedInvite, ok := exported.(*tg.ChatInviteExported)
-	if !ok || exportedInvite.Link != inviteLinkForTest(invite) || !exportedInvite.Permanent {
+	if !ok || !exportedInvite.Permanent {
 		t.Fatalf("exported invite = %#v, want existing permanent link", exported)
 	}
+	assertChannelInviteFragmentLink(t, exportedInvite.Link, testPublicLinkPrefix, invite, "")
 	var creatorUser *tg.User
 	for _, item := range adminResponse.Users {
 		if user, ok := item.(*tg.User); ok && user.ID == creator.ID {
@@ -610,8 +615,6 @@ func TestHandleGetFullChannelKeepsAuthorizationAndMetadataInOneSnapshot(t *testi
 		})
 	}
 }
-
-func inviteLinkForTest(hash string) string { return testPublicLinkPrefix + "+" + hash }
 
 func TestHandleCreateChannelBroadcast(t *testing.T) {
 	t.Parallel()
@@ -1862,11 +1865,24 @@ const unknownHash = "0000000000000000000000"
 // form a client ever sees it in.
 func inviteHash(t *testing.T, link string) string {
 	t.Helper()
-	hash, ok := strings.CutPrefix(link, testPublicLinkPrefix+"+")
-	if !ok {
-		t.Fatalf("link %q has no invite prefix", link)
+	target := decodeGeneratedFragmentLink(t, link)
+	if target.Type != fragmentlink.TypeJoinChat || target.Host != "" {
+		t.Fatalf("channel invite target = %#v, want default-server join chat", target)
 	}
-	return hash
+	return base64.RawURLEncoding.EncodeToString(target.Hash)
+}
+
+func assertChannelInviteFragmentLink(t *testing.T, link, prefix, hash, host string) {
+	t.Helper()
+	rawHash, err := base64.RawURLEncoding.DecodeString(hash)
+	if err != nil {
+		t.Fatalf("decode expected channel invite hash: %v", err)
+	}
+	assertGeneratedFragmentLink(t, link, prefix, fragmentlink.Link{
+		Type: fragmentlink.TypeJoinChat,
+		Host: host,
+		Hash: rawHash,
+	})
 }
 
 // channelWith creates one broadcast channel owned by a fresh account, and
@@ -1985,10 +2001,11 @@ func TestConfiguredPublicLinkPrefixControlsConfigAndChannelInvites(t *testing.T)
 		if !ok {
 			t.Fatalf("export under %q = %T, want *tg.ChatInviteExported", prefix, exported)
 		}
-		hash, ok := strings.CutPrefix(invite.Link, prefix+"+")
-		if !ok || !isInviteHash(hash) {
-			t.Fatalf("export under %q link = %q, want configured prefix plus a 22-character base64url hash", prefix, invite.Link)
+		hash := inviteHash(t, invite.Link)
+		if !isInviteHash(hash) {
+			t.Fatalf("export under %q link = %q, want a v1 link with a 22-character base64url invite hash", prefix, invite.Link)
 		}
+		assertChannelInviteFragmentLink(t, invite.Link, prefix, hash, "")
 		if prefix == prefixA {
 			hashA = hash
 			fullLinkA = invite.Link
@@ -2007,10 +2024,22 @@ func TestConfiguredPublicLinkPrefixControlsConfigAndChannelInvites(t *testing.T)
 			t.Fatalf("getFullChannel under %q invite = %T, want *tg.ChatInviteExported", prefix, exportedInvite)
 		}
 		link := gotInvite.Link
-		if want := prefix + "+" + hash; link != want {
-			t.Errorf("getFullChannel under %q link = %q, want %q", prefix, link, want)
-		}
+		assertChannelInviteFragmentLink(t, link, prefix, hash, "")
 	}
+
+	customExport, err := api.ExportChatInviteWithFragmentLinkHostForTest(s, creator.ID, &tg.MessagesExportChatInviteRequest{
+		Peer: api.InputPeerChannel(creator.ID, ch.ID),
+	}, prefixA, "selfhost.example.test")
+	if err != nil {
+		t.Fatalf("export for non-default host: %v", err)
+	}
+	customInvite, ok := customExport.(*tg.ChatInviteExported)
+	if !ok {
+		t.Fatalf("non-default export = %T, want *tg.ChatInviteExported", customExport)
+	}
+	customTarget := decodeGeneratedFragmentLink(t, customInvite.Link)
+	customHash := base64.RawURLEncoding.EncodeToString(customTarget.Hash)
+	assertChannelInviteFragmentLink(t, customInvite.Link, prefixA, customHash, "selfhost.example.test")
 
 	if _, err := api.CheckChatInviteForTest(s, joiner.ID, &tg.MessagesCheckChatInviteRequest{Hash: fullLinkA}, prefixB); rpcMessage(t, err) != "PEER_ID_INVALID" {
 		t.Errorf("check full link under origin B: got %v, want PEER_ID_INVALID", err)
@@ -3545,7 +3574,9 @@ func TestRevokeExportedChatInviteAcceptsOnlyConfiguredAndLegacyLinks(t *testing.
 		name   string
 		prefix string
 		form   string
+		v1     bool
 	}{
+		{name: "v1 fragment link", prefix: prefixA, v1: true},
 		{name: "configured prefix", prefix: prefixA, form: prefixA + "+"},
 		{name: "other configured prefix", prefix: prefixB, form: prefixB + "+"},
 		{name: "previous prefix", prefix: prefixA, form: prefixB + "+"},
@@ -3564,12 +3595,14 @@ func TestRevokeExportedChatInviteAcceptsOnlyConfiguredAndLegacyLinks(t *testing.
 			if !ok {
 				t.Fatalf("export response = %T, want *tg.ChatInviteExported", exported)
 			}
-			hash, ok := strings.CutPrefix(invite.Link, tc.prefix+"+")
-			if !ok || !isInviteHash(hash) {
-				t.Fatalf("exported link = %q, want configured prefix plus a valid hash", invite.Link)
+			hash := inviteHash(t, invite.Link)
+			if !isInviteHash(hash) {
+				t.Fatalf("exported link = %q, want a v1 link with a valid hash", invite.Link)
 			}
 			revokeValue := hash
-			if tc.form != "" {
+			if tc.v1 {
+				revokeValue = v1JoinLinkForTest(t, tc.prefix, hash)
+			} else if tc.form != "" {
 				revokeValue = tc.form + hash
 			}
 			if _, err := api.RevokeExportedChatInviteForTest(s, creator.ID, ch.ID, revokeValue, tc.prefix, prefixB, prefixC); err != nil {
@@ -3581,6 +3614,81 @@ func TestRevokeExportedChatInviteAcceptsOnlyConfiguredAndLegacyLinks(t *testing.
 		})
 	}
 
+	for i, tc := range []struct {
+		name     string
+		target   fragmentlink.Type
+		host     string
+		username string
+	}{
+		{name: "different server host", target: fragmentlink.TypeJoinChat, host: "other.example.test"},
+		{name: "non-join target", target: fragmentlink.TypeProfile, username: "someone"},
+	} {
+		t.Run("v1 "+tc.name, func(t *testing.T) {
+			exported, err := api.ExportChatInviteForTest(s, creator.ID, &tg.MessagesExportChatInviteRequest{
+				Peer: api.InputPeerChannel(creator.ID, ch.ID),
+			}, prefixA)
+			if err != nil {
+				t.Fatalf("export: %v", err)
+			}
+			invite, ok := exported.(*tg.ChatInviteExported)
+			if !ok {
+				t.Fatalf("export response = %T, want *tg.ChatInviteExported", exported)
+			}
+			hash := inviteHash(t, invite.Link)
+			rawHash, err := base64.RawURLEncoding.DecodeString(hash)
+			if err != nil {
+				t.Fatalf("decode invite hash: %v", err)
+			}
+			target := fragmentlink.Link{Type: tc.target, Host: tc.host, Username: tc.username}
+			if target.Type == fragmentlink.TypeJoinChat {
+				target.Hash = rawHash
+			}
+			code, err := fragmentlink.Encode(target)
+			if err != nil {
+				t.Fatalf("encode %s link: %v", tc.name, err)
+			}
+			if _, err := api.RevokeExportedChatInviteForTest(s, creator.ID, ch.ID, prefixA+code, prefixA, prefixB, prefixC); err != nil {
+				t.Fatalf("revoke %s link: %v", tc.name, err)
+			}
+			importer, err := s.CreateUser(ctx, fmt.Sprintf("+155512948%02d", i+10))
+			if err != nil {
+				t.Fatalf("create importer: %v", err)
+			}
+			if _, err := api.ImportChatInviteForTest(s, importer.ID, &tg.MessagesImportChatInviteRequest{Hash: hash}, prefixA); err != nil {
+				t.Fatalf("invite after revoking %s link is not importable: %v", tc.name, err)
+			}
+		})
+	}
+
+	t.Run("v1 link with configured non-default server host", func(t *testing.T) {
+		const fragmentHost = "community.example.test"
+		exported, err := api.ExportChatInviteWithFragmentLinkHostForTest(s, creator.ID, &tg.MessagesExportChatInviteRequest{
+			Peer: api.InputPeerChannel(creator.ID, ch.ID),
+		}, prefixA, fragmentHost)
+		if err != nil {
+			t.Fatalf("export: %v", err)
+		}
+		invite, ok := exported.(*tg.ChatInviteExported)
+		if !ok {
+			t.Fatalf("export response = %T, want *tg.ChatInviteExported", exported)
+		}
+		target := decodeGeneratedFragmentLink(t, invite.Link)
+		if target.Type != fragmentlink.TypeJoinChat || target.Host != fragmentHost {
+			t.Fatalf("channel invite target = %#v, want join chat host %q", target, fragmentHost)
+		}
+		hash := base64.RawURLEncoding.EncodeToString(target.Hash)
+		if _, err := api.RevokeExportedChatInviteWithFragmentLinkHostForTest(s, creator.ID, ch.ID, invite.Link, prefixA, fragmentHost); err != nil {
+			t.Fatalf("revoke configured-host v1 link: %v", err)
+		}
+		importer, err := s.CreateUser(ctx, "+15551294820")
+		if err != nil {
+			t.Fatalf("create importer: %v", err)
+		}
+		if _, err := api.ImportChatInviteForTest(s, importer.ID, &tg.MessagesImportChatInviteRequest{Hash: hash}, prefixA); rpcMessage(t, err) != "PEER_ID_INVALID" {
+			t.Fatalf("import after configured-host revoke: got %v, want PEER_ID_INVALID", err)
+		}
+	})
+
 	exported, err := api.ExportChatInviteForTest(s, creator.ID, &tg.MessagesExportChatInviteRequest{
 		Peer: api.InputPeerChannel(creator.ID, ch.ID),
 	}, prefixA)
@@ -3591,7 +3699,7 @@ func TestRevokeExportedChatInviteAcceptsOnlyConfiguredAndLegacyLinks(t *testing.
 	if !ok {
 		t.Fatalf("export response = %T, want *tg.ChatInviteExported", exported)
 	}
-	hash := strings.TrimPrefix(invite.Link, prefixA+"+")
+	hash := inviteHash(t, invite.Link)
 	if _, err := api.RevokeExportedChatInviteForTest(s, creator.ID, ch.ID, "https://evil.example/+"+hash, prefixA, prefixB, prefixC); err != nil {
 		t.Fatalf("revoke foreign-origin link: %v", err)
 	}
@@ -3603,6 +3711,116 @@ func TestRevokeExportedChatInviteAcceptsOnlyConfiguredAndLegacyLinks(t *testing.
 	}
 	if member, found, err := s.ChannelMemberOf(ctx, ch.ID, joiner.ID); err != nil || !found || member.Role != 0 {
 		t.Fatalf("member after foreign-origin revoke: found=%v role=%d err=%v", found, member.Role, err)
+	}
+}
+
+func TestRevokeExportedChatInviteV1URLShapes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	creator, _, ch := channelWith(t, s, "+15551294901", "+15551294902")
+	const prefix = "https://links.example.test/"
+
+	forms := []struct {
+		name       string
+		accepted   bool
+		formatLink func(fragment string) string
+	}{
+		{
+			name:     "configured HTTPS root origin",
+			accepted: true,
+			formatLink: func(fragment string) string {
+				return prefix + fragment
+			},
+		},
+		{
+			name:     "other HTTPS root origin",
+			accepted: true,
+			formatLink: func(fragment string) string {
+				return "https://other.example.test/" + fragment
+			},
+		},
+		{
+			name:     "bare fragment",
+			accepted: true,
+			formatLink: func(fragment string) string {
+				return fragment
+			},
+		},
+		{
+			name: "HTTP origin",
+			formatLink: func(fragment string) string {
+				return "http://links.example.test/" + fragment
+			},
+		},
+		{
+			name: "non-root path",
+			formatLink: func(fragment string) string {
+				return prefix + "sub/" + fragment
+			},
+		},
+		{
+			name: "userinfo",
+			formatLink: func(fragment string) string {
+				return "https://user@links.example.test/" + fragment
+			},
+		},
+		{
+			name: "query",
+			formatLink: func(fragment string) string {
+				return prefix + "?source=test" + fragment
+			},
+		},
+		{
+			name: "empty query delimiter",
+			formatLink: func(fragment string) string {
+				return prefix + "?" + fragment
+			},
+		},
+		{
+			name: "raw percent-encoded fragment",
+			formatLink: func(fragment string) string {
+				return prefix + strings.Replace(fragment, "#~", "#%7E", 1)
+			},
+		},
+		{
+			name: "oversized malformed link",
+			formatLink: func(string) string {
+				return strings.Repeat("x", 4097)
+			},
+		},
+	}
+
+	for i, tc := range forms {
+		t.Run(tc.name, func(t *testing.T) {
+			exported, err := api.ExportChatInviteForTest(s, creator.ID, &tg.MessagesExportChatInviteRequest{
+				Peer: api.InputPeerChannel(creator.ID, ch.ID),
+			}, prefix)
+			if err != nil {
+				t.Fatalf("export: %v", err)
+			}
+			invite, ok := exported.(*tg.ChatInviteExported)
+			if !ok {
+				t.Fatalf("export response = %T, want *tg.ChatInviteExported", exported)
+			}
+			hash := inviteHash(t, invite.Link)
+			fragment := v1JoinLinkForTest(t, "", hash)
+			if _, err := api.RevokeExportedChatInviteForTest(s, creator.ID, ch.ID, tc.formatLink(fragment), prefix); err != nil {
+				t.Fatalf("revoke %s: %v", tc.name, err)
+			}
+			importer, err := s.CreateUser(ctx, fmt.Sprintf("+155512950%02d", i+10))
+			if err != nil {
+				t.Fatalf("create importer: %v", err)
+			}
+			_, importErr := api.ImportChatInviteForTest(s, importer.ID, &tg.MessagesImportChatInviteRequest{Hash: hash}, prefix)
+			if tc.accepted {
+				if got := rpcMessage(t, importErr); got != "PEER_ID_INVALID" {
+					t.Fatalf("import after accepted %s: got %s, want revoked invite error", tc.name, got)
+				}
+			} else if importErr != nil {
+				t.Fatalf("invite after rejected %s is not importable: %v", tc.name, importErr)
+			}
+		})
 	}
 }
 
@@ -3622,7 +3840,7 @@ func TestRevokeFailureLogOmitsInviteCredential(t *testing.T) {
 		t.Fatalf("export response = %T, want *tg.ChatInviteExported", exported)
 	}
 	link := invite.Link
-	hash := strings.TrimPrefix(link, testPublicLinkPrefix+"+")
+	hash := inviteHash(t, link)
 	if !isInviteHash(hash) {
 		t.Fatalf("exported link = %q, want a valid configured invite link", link)
 	}
@@ -3672,6 +3890,10 @@ func TestRevokeExportedChatInviteRejectsNonAdmin(t *testing.T) {
 	_, err = api.RevokeExportedChatInviteForTest(s, member.ID, ch.ID, hash)
 	if msg := rpcMessage(t, err); msg != "PEER_ID_INVALID" {
 		t.Fatalf("member revoke: got %s, want PEER_ID_INVALID", msg)
+	}
+	_, err = api.RevokeExportedChatInviteForTest(s, member.ID, ch.ID, strings.Repeat("x", 1<<20))
+	if msg := rpcMessage(t, err); msg != "PEER_ID_INVALID" {
+		t.Fatalf("member revoke with oversized link: got %s, want PEER_ID_INVALID", msg)
 	}
 	banChannelMember(t, context.Background(), dsn, ch.ID, creator.ID, time.Now().Add(time.Hour))
 	if _, err := api.RevokeExportedChatInviteForTest(s, creator.ID, ch.ID, hash); err == nil {

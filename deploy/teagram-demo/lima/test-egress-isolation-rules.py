@@ -1604,6 +1604,7 @@ compose_stack "$active_ref" config
             env_file.write_text(
                 f"TEAGRAM_DEMO_IMAGE_REF={bootstrap_ref}\n", encoding="utf-8"
             )
+            env_file.chmod(0o600)
             active_file = root / "active-release.json"
             active_file.write_text('{"image_ref":"fixture"}\n', encoding="utf-8")
             (mock_bin / "stat").write_text(
@@ -1622,10 +1623,13 @@ compose_stack "$active_ref" config
             (mock_bin / "docker").write_text(
                 "#!/usr/bin/env python3\n"
                 "import os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "env_file = pathlib.Path(args[args.index('--env-file') + 1])\n"
+                "env_lines = env_file.read_text().splitlines()\n"
+                "if 'TG_FRAGMENT_LINK_HOST=demo.teagram.io' not in env_lines:\n"
+                "    raise SystemExit('fragment-link host was not migrated before Compose')\n"
                 "ref = os.environ.get('TEAGRAM_DEMO_IMAGE_REF')\n"
                 "if ref is None:\n"
-                "    args = sys.argv[1:]\n"
-                "    env_file = pathlib.Path(args[args.index('--env-file') + 1])\n"
                 "    ref = next(\n"
                 "        (line.split('=', 1)[1] for line in env_file.read_text().splitlines()\n"
                 "         if line.startswith('TEAGRAM_DEMO_IMAGE_REF=')),\n"
@@ -1673,6 +1677,14 @@ compose_stack "$active_ref" config
             )
             self.assertEqual(no_active_release.returncode, 0, no_active_release.stderr)
             self.assertEqual(no_active_release.stdout.strip(), bootstrap_ref)
+            self.assertEqual(
+                [
+                    line
+                    for line in env_file.read_text(encoding="utf-8").splitlines()
+                    if line.startswith("TG_FRAGMENT_LINK_HOST=")
+                ],
+                ["TG_FRAGMENT_LINK_HOST=demo.teagram.io"],
+            )
 
     @unittest.skipUnless(
         os.geteuid() == 0 or shutil.which("sudo"),

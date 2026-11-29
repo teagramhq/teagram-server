@@ -12,6 +12,7 @@ import sys
 
 EXPECTED = {
     "TG_PUBLIC_LINK_PREFIX": "https://demo.teagram.io/",
+    "TG_FRAGMENT_LINK_HOST": "demo.teagram.io",
     "TG_ADVERTISE_ADDR": "demo.teagram.io:443",
     "TG_WEBSOCKET_LISTEN_ADDR": ":2446",
     "TG_WEBSOCKET_BROWSER_ONLY": "true",
@@ -124,6 +125,7 @@ def validate_lima_values(values: dict[str, str]) -> None:
     required = {
         "POSTGRES_PASSWORD",
         "TG_PUBLIC_LINK_PREFIX",
+        "TG_FRAGMENT_LINK_HOST",
         "TG_AUTHKEY_ENC_KEY",
         "TEAGRAM_DEMO_TURNSTILE_SITE_KEY",
         "TEAGRAM_DEMO_IMAGE_REF",
@@ -138,6 +140,8 @@ def validate_lima_values(values: dict[str, str]) -> None:
         reject("secret-reuse")
     if values["TG_PUBLIC_LINK_PREFIX"] != "https://demo.teagram.io/":
         reject("lima-public-link-prefix")
+    if values["TG_FRAGMENT_LINK_HOST"] != EXPECTED["TG_FRAGMENT_LINK_HOST"]:
+        reject("lima-fragment-link-host")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", values["TEAGRAM_DEMO_TURNSTILE_SITE_KEY"]):
         reject("turnstile-site-key-format")
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", values["TEAGRAM_DEMO_IMAGE_REF"]):
