@@ -390,8 +390,10 @@ if [[ ! $process_sample_peak_bytes =~ ^[0-9]+$ ||
   ( $process_attribution == complete && $process_incomplete_pids != - ) ||
   ( $process_attribution == incomplete && ( $process_incomplete_pids == - || $process_incomplete_pids == unknown ) ) ||
   ! $server_process_pid =~ ^[1-9][0-9]*$ ||
-  ! $server_process_rss_bytes =~ ^[0-9]+$ ||
-  ! $server_process_anon_bytes =~ ^[0-9]+$ ||
+  ( $server_process_rss_bytes == unknown && $process_attribution != complete ) ||
+  ( $server_process_rss_bytes != unknown && ! $server_process_rss_bytes =~ ^[0-9]+$ ) ||
+  ( $server_process_anon_bytes == unknown && $process_attribution != complete ) ||
+  ( $server_process_anon_bytes != unknown && ! $server_process_anon_bytes =~ ^[0-9]+$ ) ||
   ! $photo_worker_process_count =~ ^[0-9]+$ ||
   $photo_worker_processes == unknown ]]; then
   printf 'memory probe process attribution is incomplete or does not match the sampled peak: status=%s pids=%s\n' \
