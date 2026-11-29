@@ -143,6 +143,10 @@ reap_one() {
 }
 
 for task in "${tasks[@]}"; do
+	if [[ "$task" == link-landing ]]; then
+		# Link landing briefly releases a shared loopback port while it builds.
+		continue
+	fi
 	while (( ${#active_pids[@]} >= worker_count )); do
 		reap_one
 	done
@@ -150,6 +154,15 @@ for task in "${tasks[@]}"; do
 done
 while (( ${#active_pids[@]} > 0 )); do
 	reap_one
+done
+for task in "${tasks[@]}"; do
+	if [[ "$task" == link-landing ]]; then
+		# Run after every pooled listener has exited to keep its port available.
+		start_task "$task"
+		while (( ${#active_pids[@]} > 0 )); do
+			reap_one
+		done
+	fi
 done
 
 stop_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')

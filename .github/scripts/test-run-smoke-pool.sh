@@ -9,6 +9,7 @@ cat >"$fixture_dir/tasks" <<'EOF'
 command-task
 failed-task
 missing-status-task
+link-landing
 EOF
 cat >"$fixture_dir/runner" <<'EOF'
 #!/usr/bin/env bash
@@ -16,15 +17,30 @@ set -euo pipefail
 
 case "$1" in
 command-task)
+	touch "$SMOKE_POOL_TEST_MARKER_DIR/command-task"
 	printf '::error::worker log commands are stopped\n'
 	printf '::error::core selector annotation survived stop commands\n' >"${SMOKE_WORKFLOW_COMMANDS_FILE:?}"
 	;;
 failed-task)
+	sleep 0.5
+	touch "$SMOKE_POOL_TEST_MARKER_DIR/failed-task"
 	printf 'stub task failed\n'
 	exit 17
 	;;
 missing-status-task)
+	sleep 0.75
+	touch "$SMOKE_POOL_TEST_MARKER_DIR/missing-status-task"
 	printf 'stub worker exited before status recording\n'
+	;;
+link-landing)
+	for task in command-task failed-task missing-status-task; do
+		if [[ ! -f "$SMOKE_POOL_TEST_MARKER_DIR/$task" ]]; then
+			printf 'link landing started before %s completed\n' "$task"
+			exit 18
+		fi
+	done
+	printf 'stub link landing ran after all pooled tasks completed\n'
+	exit 19
 	;;
 *)
 	printf 'unexpected pool task: %s\n' "$1" >&2
@@ -33,11 +49,13 @@ missing-status-task)
 esac
 EOF
 chmod +x "$fixture_dir/runner"
+mkdir -p "$fixture_dir/markers"
 
 status=0
 if output=$(SMOKE_POOL_TEST_TASKS_FILE="$fixture_dir/tasks" \
 	SMOKE_POOL_TEST_RUNNER="$fixture_dir/runner" \
 	SMOKE_POOL_TEST_NO_STATUS_TASK=missing-status-task \
+	SMOKE_POOL_TEST_MARKER_DIR="$fixture_dir/markers" \
 	bash "$script_dir/run-smoke-pool.sh" 2>&1); then
 	status=0
 else
@@ -52,7 +70,12 @@ if [[ "$output" != *'FAIL: test: smoke item failed-task (exit 17,'* \
 	|| "$output" != *'::error::test: smoke item failed-task failed (exit 17)'* \
 	|| "$output" == *'PASS: test: smoke item failed-task ('* \
 	|| "$output" != *'worker exited without recording a status'* \
-	|| "$output" != *'FAIL: test: smoke item missing-status-task (exit 137,'* ]]; then
+	|| "$output" != *'FAIL: test: smoke item missing-status-task (exit 137,'* \
+	|| "$output" != *'stub link landing ran after all pooled tasks completed'* \
+	|| "$output" != *'FAIL: test: smoke item link-landing (exit 19,'* \
+	|| "$output" != *'::error::test: smoke item link-landing failed (exit 19)'* \
+	|| "$output" == *'PASS: test: smoke item link-landing ('* \
+	|| "$output" == *'link landing started before '* ]]; then
 	printf 'smoke pool worker status aggregation failed\n%s\n' "$output" >&2
 	exit 1
 fi
