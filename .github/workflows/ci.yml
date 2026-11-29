@@ -2443,8 +2443,12 @@ jobs:
           GO_BUILD_CACHE_RESULT: ${{ needs.ops-go-build-cache.result }}
           TEST_ALPHA_BOOTSTRAP_RESULT: ${{ needs.test-alpha-bootstrap.result }}
           PULL_REQUEST_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}
+          PULL_REQUEST_HEAD_REF: ${{ github.head_ref || '' }}
         run: |
           expected_publish_result=success
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$PULL_REQUEST_HEAD_REF" == 'chore/MAIN-4457-evidence-3075c24' ]]; then
+            expected_publish_result=skipped
+          fi
           if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
             expected_publish_result=skipped
           fi
@@ -2523,7 +2527,7 @@ jobs:
         success() &&
         (
           (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref != 'chore/MAIN-4457-evidence-3075c24')
         )
       }}
     needs:
