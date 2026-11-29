@@ -191,11 +191,11 @@ This retention policy also applies to charlie's `teagram-dev` deployments.
 Run the root installer while Docker is running:
 
 ```sh
-deploy/teagram-demo/lima/install-egress-isolation.sh
-deploy/teagram-demo/init-demo.sh --prepare-lima-runtime
+deploy/teagram-demo/lima/install-egress-isolation.sh && \
+  deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
 TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
-  deploy/teagram-demo/lima/check.sh
-rc-service teagram-demo-stack start
+  deploy/teagram-demo/lima/check.sh && \
+  rc-service teagram-demo-stack start
 deploy/teagram-demo/lima/install-egress-isolation.sh check
 ```
 
@@ -285,11 +285,11 @@ deploy/teagram-demo/lima/install-egress-isolation.sh remove
   starting the stack:
 
   ```sh
-  deploy/teagram-demo/lima/install-egress-isolation.sh
-  deploy/teagram-demo/init-demo.sh --prepare-lima-runtime
+  deploy/teagram-demo/lima/install-egress-isolation.sh && \
+    deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
   TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
-    deploy/teagram-demo/lima/check.sh
-  rc-service teagram-demo-stack start
+    deploy/teagram-demo/lima/check.sh && \
+    rc-service teagram-demo-stack start
   ```
 
   The runtime preparation reads the active server selection and does not touch
