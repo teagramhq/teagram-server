@@ -130,6 +130,64 @@ if [[ "$actual" != "$expected" ]]; then
   exit 1
 fi
 
+worker_exit_cgroup="$fixture/worker-exit-cgroup"
+worker_exit_proc="$fixture/worker-exit-proc"
+mkdir -p "$worker_exit_proc/301" "$worker_exit_proc/302" "$worker_exit_proc/303"
+printf '301\n302\n303\n' >"$worker_exit_cgroup"
+cat >"$worker_exit_proc/301/status" <<'EOF'
+Name:   teagramd
+VmRSS:  100 kB
+RssAnon: 80 kB
+EOF
+cat >"$worker_exit_proc/302/status" <<'EOF'
+Name:   photothumb
+VmRSS:  70 kB
+RssAnon: 60 kB
+EOF
+mkfifo "$worker_exit_proc/303/status"
+(
+  exec 3>"$worker_exit_proc/303/status"
+  printf '301\n302\n' >"$worker_exit_cgroup"
+  printf 'Name:   photothumb\n' >&3
+) &
+worker_exit_writer_pid=$!
+snapshot="$(lima_memory_process_snapshot "$worker_exit_proc" "$worker_exit_cgroup" 301)"
+wait "$worker_exit_writer_pid"
+expected='301|102400|81920|1|302:71680:61440|complete|-|301,302'
+if [[ "$snapshot" != "$expected" ]]; then
+  printf 'worker that exited during its status read = %s, want %s\n' "$snapshot" "$expected" >&2
+  exit 1
+fi
+
+server_exit_cgroup="$fixture/server-exit-cgroup"
+server_exit_before="$fixture/server-exit-before"
+server_exit_after="$fixture/server-exit-after"
+server_exit_proc="$fixture/server-exit-proc"
+mkdir -p "$server_exit_proc/401" "$server_exit_proc/402"
+mkfifo "$server_exit_before"
+printf '402\n' >"$server_exit_after"
+ln -s "$server_exit_before" "$server_exit_cgroup"
+cat >"$server_exit_proc/402/status" <<'EOF'
+Name:   photothumb
+VmRSS:  70 kB
+RssAnon: 60 kB
+EOF
+(
+  exec 3>"$server_exit_before"
+  printf '401\n402\n' >&3
+  ln -s "$server_exit_after" "$server_exit_cgroup.next"
+  mv -f "$server_exit_cgroup.next" "$server_exit_cgroup"
+  exec 3>&-
+) &
+server_exit_writer_pid=$!
+snapshot="$(lima_memory_process_snapshot "$server_exit_proc" "$server_exit_cgroup" 401)"
+wait "$server_exit_writer_pid"
+expected='401|unknown|unknown|1|402:71680:61440|incomplete|401|402'
+if [[ "$snapshot" != "$expected" ]]; then
+  printf 'server PID with unavailable status counters = %s, want %s\n' "$snapshot" "$expected" >&2
+  exit 1
+fi
+
 peak_unattributed_bytes=$(lima_memory_peak_unattributed_bytes 44675072 39170048)
 if [[ "$peak_unattributed_bytes" != 5505024 ]]; then
   printf 'memory.peak gap = %s bytes, want 5505024\n' "$peak_unattributed_bytes" >&2

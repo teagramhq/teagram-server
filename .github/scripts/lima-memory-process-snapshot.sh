@@ -3,9 +3,12 @@
 lima_memory_process_snapshot() {
   local proc_root="$1" cgroup_procs_file="$2" server_pid="$3"
   local pid status_file field value name rss_kib anon_kib rss_bytes anon_bytes membership_snapshot
+  local before_pid after_pid found
   local server_rss_bytes=unknown server_anon_bytes=unknown worker_count=0 worker_entry
+  local worker_pid worker_rss_bytes worker_anon_bytes
   local server_seen=false members_after_read=false
-  local -a workers=() members_before=() members_after=() incomplete_pids=() unreadable_pids=()
+  local -a workers=() live_workers=() members_before=() members_after=()
+  local -a incomplete_pids=() unreadable_pids=()
 
   if [[ ! -r "$cgroup_procs_file" ]]; then
     printf '%s|unknown|unknown|0|-|incomplete|cgroup.procs\n' "$server_pid"
@@ -55,12 +58,8 @@ lima_memory_process_snapshot() {
       server_rss_bytes="$rss_bytes"
       server_anon_bytes="$anon_bytes"
     elif [[ "$name" == photothumb ]]; then
-      worker_count=$((worker_count + 1))
       worker_entry="$pid:$rss_bytes:$anon_bytes"
       workers+=("$worker_entry")
-      if [[ "$rss_bytes" == unknown || "$anon_bytes" == unknown ]]; then
-        incomplete_pids+=("$pid")
-      fi
     elif [[ -z "$name" ]]; then
       unreadable_pids+=("$pid")
     fi
@@ -70,7 +69,6 @@ lima_memory_process_snapshot() {
     incomplete_pids+=(cgroup.procs)
   else
     members_after_read=true
-    local before_pid after_pid found
     for pid in "${unreadable_pids[@]}"; do
       found=false
       for after_pid in "${members_after[@]}"; do
@@ -100,6 +98,15 @@ lima_memory_process_snapshot() {
           fi
         done
         if [[ "$found" != true ]]; then
+          for worker_entry in "${workers[@]}"; do
+            worker_pid="${worker_entry%%:*}"
+            if [[ "$before_pid" == "$worker_pid" ]]; then
+              found=true
+              break
+            fi
+          done
+        fi
+        if [[ "$found" != true ]]; then
           incomplete_pids+=("$before_pid")
         fi
       fi
@@ -118,7 +125,33 @@ lima_memory_process_snapshot() {
     done
   fi
 
-  if [[ "$server_seen" != true ]]; then
+  for worker_entry in "${workers[@]}"; do
+    worker_pid="${worker_entry%%:*}"
+    worker_rss_bytes="${worker_entry#*:}"
+    worker_rss_bytes="${worker_rss_bytes%%:*}"
+    worker_anon_bytes="${worker_entry##*:}"
+    found=false
+    if [[ "$members_after_read" != true ]]; then
+      found=true
+    else
+      for after_pid in "${members_after[@]}"; do
+        if [[ "$worker_pid" == "$after_pid" ]]; then
+          found=true
+          break
+        fi
+      done
+    fi
+    if [[ "$found" == true ]]; then
+      live_workers+=("$worker_entry")
+      if [[ "$worker_rss_bytes" == unknown || "$worker_anon_bytes" == unknown ]]; then
+        incomplete_pids+=("$worker_pid")
+      fi
+    fi
+  done
+  workers=("${live_workers[@]}")
+  worker_count=${#workers[@]}
+
+  if [[ "$server_seen" != true || "$server_rss_bytes" == unknown || "$server_anon_bytes" == unknown ]]; then
     incomplete_pids+=("$server_pid")
   fi
 
