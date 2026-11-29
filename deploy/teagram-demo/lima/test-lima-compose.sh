@@ -41,6 +41,7 @@ chmod 700 "$SECRETS_DIR"
 cat > "$ENV_FILE" <<EOF
 POSTGRES_PASSWORD=$PASSWORD_FIXTURE
 TG_PUBLIC_LINK_PREFIX=https://demo.teagram.io/
+TG_FRAGMENT_LINK_HOST=demo.teagram.io
 TG_AUTHKEY_ENC_KEY=$DIGEST
 TEAGRAM_DEMO_TURNSTILE_SITE_KEY=fixture-site-key
 TEAGRAM_DEMO_IMAGE_REF=teagramd@sha256:$DIGEST
@@ -226,7 +227,7 @@ assert_config_failure() {
 # change its file or profile selection.
 compose() {
   env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
-    -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_AUTHKEY_ENC_KEY \
+    -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST -u TG_AUTHKEY_ENC_KEY \
     -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_IMAGE_REF \
     -u TG_RSA_KEY_FINGERPRINT \
     TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
@@ -273,6 +274,8 @@ expect 'criterion 1: no build key anywhere' \
   '[.services[] | select(has("build"))] | length == 0'
 expect 'criterion 1: every image is pinned by sha256 digest' \
   '[.services[] | .image | select(test("@sha256:[0-9a-f]{64}$") | not)] | length == 0'
+expect 'criterion 1: v1 fragment links use the demo hostname' \
+  '.services.teagramd.environment.TG_FRAGMENT_LINK_HOST == "demo.teagram.io"'
 expect 'criterion 1: Docker does not auto-start demo containers before isolation' \
   '[.services[] | select(.restart != "no")] | length == 0'
 expect 'criterion 1: outbound services use public DNS upstreams' \
@@ -319,8 +322,8 @@ expect 'criterion 2: long-running limits total exactly 160 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add == 160 * 1048576'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
-expect 'criterion 2: server has a 46 MiB limit and 18 MiB Go memory limit' \
-  '(.services.teagramd.mem_limit | tonumber) == 48234496 and .services.teagramd.environment.GOMEMLIMIT == "18MiB"'
+expect 'criterion 2: server has a 46 MiB limit and 17 MiB Go memory limit' \
+  '(.services.teagramd.mem_limit | tonumber) == 48234496 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
 PROBE_GOMEMLIMIT=$(sed -n 's/^LIMA_GOMEMLIMIT=//p' "$REPO_ROOT/.github/scripts/test-lima-server-memory.sh")
 if [[ $PROBE_GOMEMLIMIT == "$(jq -r '.services.teagramd.environment.GOMEMLIMIT' "$LIMA_JSON")" ]]; then
   ok 'criterion 2: memory probe uses the Lima Go memory limit'
@@ -476,9 +479,9 @@ for service in postgres migrate turnstile-egress haproxy edge; do
 done
 if diff <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT)' "$ROOT_JSON") \
   <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT)' "$LIMA_JSON") >/dev/null; then
-  ok 'teagramd environment matches the charlie file apart from lima caps and proxy settings'
+  ok 'teagramd environment matches the charlie file apart from lima-specific settings'
 else
-  not_ok 'teagramd environment matches the charlie file apart from lima caps and proxy settings'
+  not_ok 'teagramd environment matches the charlie file apart from lima-specific settings'
 fi
 expect 'criterion 6: the single lima server pins the imported RSA fingerprint' \
   '.services.teagramd.environment.TG_RSA_KEY_FINGERPRINT == "42" and .services.teagramd.environment.TG_RSA_KEY_PATH == "/var/lib/teagramd/server_key.pem" and ([.services.teagramd.volumes[] | select(.type == "volume" and .target == "/var/lib/teagramd" and .source == "tgkey")] | length) == 1'

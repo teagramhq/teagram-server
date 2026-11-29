@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
+	"io"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -12,6 +12,7 @@ import (
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
 
+	"github.com/teagramhq/teagram-server/internal/fragmentlink"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/peerhash"
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -461,8 +462,13 @@ func (h *handlers) handleGetFullChannel(r *mtproto.Request) (bin.Encoder, error)
 		// removed-participant history, so there is no independent kicked count.
 		full.SetBannedCount(int(snapshot.BannedCount))
 		if snapshot.HasInvite {
+			inviteLink, err := h.channelInviteFragmentLink(snapshot.InviteHash)
+			if err != nil {
+				h.log.Error("encode channel invite snapshot link", "channel_id", channelID, "err", err)
+				return nil, errInternal
+			}
 			full.SetExportedInvite(&tg.ChatInviteExported{
-				Link:      h.cfg.MeURLPrefix + "+" + snapshot.InviteHash,
+				Link:      inviteLink,
 				AdminID:   snapshot.InviteCreatorID,
 				Date:      int(snapshot.InviteDate.Unix()),
 				Permanent: true,
@@ -1286,12 +1292,22 @@ func (h *handlers) handleExportMessageLink(r *mtproto.Request) (bin.Encoder, err
 		return nil, errPeerIDInvalid
 	}
 
-	messageID := strconv.Itoa(req.ID)
-	address := "c/" + strconv.FormatInt(channelID, 10) + "/" + messageID
-	if channel.Username != nil && *channel.Username != "" {
-		address = *channel.Username + "/" + messageID
+	target := fragmentlink.Link{
+		Type:      fragmentlink.TypePrivateChannelMessage,
+		ChannelID: uint64(channelID), //nolint:gosec // G115: requireChannelMember verified a persisted positive ID.
+		MessageID: uint64(req.ID),
 	}
-	return &tg.ExportedMessageLink{Link: h.cfg.MeURLPrefix + address}, nil
+	if channel.Username != nil && *channel.Username != "" {
+		target.Type = fragmentlink.TypePublicMessage
+		target.Username = *channel.Username
+		target.ChannelID = 0
+	}
+	link, err := h.fragmentLink(target)
+	if err != nil {
+		h.log.Error("encode exported message link", "channel_id", channelID, "message_id", req.ID, "err", err)
+		return nil, errInternal
+	}
+	return &tg.ExportedMessageLink{Link: link}, nil
 }
 
 // channelHistory renders one page of a channel's history. The store reads the
@@ -1488,11 +1504,16 @@ const legacyInviteLinkPrefix = "https://t.me/+"
 // directly from the buffer.
 const revokeExportedChatInviteTypeID = 0x13db322c
 
+// The configured link prefix is at most 262 bytes; leave generous headroom for
+// generated v1 and legacy links while bounding string conversion and parsing.
+const maxRevokeExportedChatInviteInputBytes = 4096
+
 // revokeExportedChatInviteRequest carries the decoded request for
 // messages.revokeExportedChatInvite.
 type revokeExportedChatInviteRequest struct {
-	Peer tg.InputPeerClass
-	Hash string
+	Peer        tg.InputPeerClass
+	Hash        []byte
+	HashTooLong bool
 }
 
 func (r *revokeExportedChatInviteRequest) Decode(b *bin.Buffer) error {
@@ -1504,12 +1525,45 @@ func (r *revokeExportedChatInviteRequest) Decode(b *bin.Buffer) error {
 		return err
 	}
 	r.Peer = peer
-	h, err := b.String()
+	hash, tooLong, err := decodeRevokeExportedChatInviteHash(b)
 	if err != nil {
 		return err
 	}
-	r.Hash = h
+	r.Hash = hash
+	r.HashTooLong = tooLong
 	return nil
+}
+
+func decodeRevokeExportedChatInviteHash(b *bin.Buffer) ([]byte, bool, error) {
+	data := b.Buf
+	if len(data) == 0 {
+		return nil, false, io.ErrUnexpectedEOF
+	}
+	headerLength := 1
+	length := int(data[0])
+	if data[0] == 254 {
+		headerLength = 4
+		if len(data) < headerLength {
+			return nil, false, io.ErrUnexpectedEOF
+		}
+		length = int(data[1]) | int(data[2])<<8 | int(data[3])<<16
+	} else if length > 253 {
+		if len(data) < length+1 {
+			return nil, false, io.ErrUnexpectedEOF
+		}
+		return nil, false, &bin.InvalidLengthError{Length: length, Where: "string"}
+	}
+
+	valueLength := headerLength + length
+	encodedLength := (valueLength + 3) &^ 3
+	if len(data) < encodedLength {
+		return nil, false, io.ErrUnexpectedEOF
+	}
+	b.Skip(encodedLength)
+	if length > maxRevokeExportedChatInviteInputBytes {
+		return nil, true, nil
+	}
+	return data[headerLength:valueLength], false, nil
 }
 
 // handleExportChatInvite serves messages.exportChatInvite for a channel.
@@ -1571,8 +1625,13 @@ func (h *handlers) handleExportChatInvite(r *mtproto.Request) (bin.Encoder, erro
 		h.log.Error("export chat invite create", "channel_id", channelID, "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
+	link, err := h.channelInviteFragmentLink(hash)
+	if err != nil {
+		h.log.Error("encode exported chat invite link", "channel_id", channelID, "err", err)
+		return nil, errInternal
+	}
 	return &tg.ChatInviteExported{
-		Link:      h.cfg.MeURLPrefix + "+" + hash,
+		Link:      link,
 		AdminID:   r.UserID,
 		Date:      int(time.Now().Unix()),
 		Permanent: true,
@@ -1680,19 +1739,6 @@ func (h *handlers) handleRevokeExportedChatInvite(r *mtproto.Request) (bin.Encod
 		return nil, errPeerIDInvalid
 	}
 
-	// Other origins remain part of the hash and cannot revoke an invite.
-	hash := req.Hash
-	prefixes := append([]string{h.cfg.MeURLPrefix}, h.previousPublicLinkPrefixes...)
-	prefixes = append(prefixes, strings.TrimSuffix(legacyInviteLinkPrefix, "+"))
-	for _, prefix := range prefixes {
-		if prefix != "" {
-			if configuredHash, ok := strings.CutPrefix(hash, prefix+"+"); ok {
-				hash = configuredHash
-				break
-			}
-		}
-	}
-
 	member, found, err := h.store.ChannelMemberOf(r.Ctx, channelID, r.UserID)
 	if err != nil {
 		h.log.Error("revoke exported chat invite membership", "channel_id", channelID, "user_id", r.UserID, "err", err)
@@ -1700,6 +1746,26 @@ func (h *handlers) handleRevokeExportedChatInvite(r *mtproto.Request) (bin.Encod
 	}
 	if !found || member.Role < 1 || member.Banned(time.Now()) {
 		return nil, errPeerIDInvalid
+	}
+	if req.HashTooLong {
+		return &tg.BoolTrue{}, nil
+	}
+
+	hash := string(req.Hash)
+	if fragmentHash, ok := h.channelInviteHashFromLink(hash); ok {
+		hash = fragmentHash
+	} else {
+		// Other origins remain part of the hash and cannot revoke an invite.
+		prefixes := append([]string{h.cfg.MeURLPrefix}, h.previousPublicLinkPrefixes...)
+		prefixes = append(prefixes, strings.TrimSuffix(legacyInviteLinkPrefix, "+"))
+		for _, prefix := range prefixes {
+			if prefix != "" {
+				if configuredHash, ok := strings.CutPrefix(hash, prefix+"+"); ok {
+					hash = configuredHash
+					break
+				}
+			}
+		}
 	}
 
 	if err = h.store.RevokeChannelInvite(r.Ctx, hash, channelID); err != nil {

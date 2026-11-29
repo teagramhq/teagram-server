@@ -35,6 +35,7 @@ x-server-environment: &server-environment
   TG_POSTGRES_DSN: *dsn
   TG_PG_MAX_CONNS: "3"
   TG_PUBLIC_LINK_PREFIX: ${TG_PUBLIC_LINK_PREFIX:?set TG_PUBLIC_LINK_PREFIX in the lima env file}
+  TG_FRAGMENT_LINK_HOST: ${TG_FRAGMENT_LINK_HOST:?set TG_FRAGMENT_LINK_HOST in the lima env file}
   TG_ADVERTISE_ADDR: ${TG_ADVERTISE_ADDR:-demo.teagram.io:443}
   TG_ADVERTISE_DEMO_GUEST_SIGN_UP: ${TG_ADVERTISE_DEMO_GUEST_SIGN_UP:-true}
   TG_DEMO_GENERAL_CHAT_ENABLED: ${TG_DEMO_GENERAL_CHAT_ENABLED:-true}
@@ -72,7 +73,7 @@ x-server-environment: &server-environment
   GOMAXPROCS: "1"
   # Soft limit leaves extra room below the 46 MiB container limit for
   # non-heap memory and concurrent uploads.
-  GOMEMLIMIT: 18MiB
+  GOMEMLIMIT: 17MiB
 
 x-server: &server
   image: ${TEAGRAM_DEMO_IMAGE_REF:?set TEAGRAM_DEMO_IMAGE_REF to the digest-pinned teagramd image in the lima env file}

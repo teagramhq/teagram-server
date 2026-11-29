@@ -23,6 +23,7 @@ import (
 	"github.com/gotd/td/exchange"
 
 	"github.com/teagramhq/teagram-server/internal/blob"
+	"github.com/teagramhq/teagram-server/internal/fragmentlink"
 	"github.com/teagramhq/teagram-server/internal/keycrypt"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/stickerbundle"
@@ -178,6 +179,9 @@ type Config struct {
 	// when rendering server-owned invite links. It is validated only for the
 	// MTProto server; administrative commands do not need it.
 	PublicLinkPrefix string
+	// FragmentLinkHost is this server's public host in v1 share-link codes.
+	// Empty selects the default server.
+	FragmentLinkHost string
 	// PreviousPublicLinkPrefixes are accepted only when revoking existing invites.
 	PreviousPublicLinkPrefixes []string
 	DCID                       int
@@ -872,6 +876,31 @@ func ValidatePublicLinkPrefix(prefix string) error {
 	return nil
 }
 
+// ValidateFragmentLinkHost checks a configured non-default host against the
+// v1 fragment-link codec. Empty selects the default server.
+func ValidateFragmentLinkHost(host string) error {
+	const name = "TG_FRAGMENT_LINK_HOST"
+	if host == "" {
+		return nil
+	}
+	code, err := fragmentlink.Encode(fragmentlink.Link{
+		Type:     fragmentlink.TypeProfile,
+		Host:     host,
+		Username: "teagram",
+	})
+	if err != nil {
+		return fmt.Errorf("%s must be a canonical v1 link host: %w", name, err)
+	}
+	decoded, err := fragmentlink.Decode(code)
+	if err != nil {
+		return fmt.Errorf("%s must be a canonical v1 link host: %w", name, err)
+	}
+	if decoded.Host != host {
+		return fmt.Errorf("%s must use canonical host spelling %q", name, decoded.Host)
+	}
+	return nil
+}
+
 func isIPAddressLiteral(host string) bool {
 	if address, err := netip.ParseAddr(host); err == nil && address.Is4() {
 		return true
@@ -916,6 +945,10 @@ func LoadServerConfig(log *slog.Logger) (Config, error) {
 	if err := ValidatePublicLinkPrefix(prefix); err != nil {
 		return Config{}, err
 	}
+	fragmentLinkHost := os.Getenv("TG_FRAGMENT_LINK_HOST")
+	if err := ValidateFragmentLinkHost(fragmentLinkHost); err != nil {
+		return Config{}, err
+	}
 	var previousPrefixes []string
 	if raw := os.Getenv("TG_PREVIOUS_PUBLIC_LINK_PREFIXES"); raw != "" {
 		for previous := range strings.SplitSeq(raw, ",") {
@@ -931,6 +964,7 @@ func LoadServerConfig(log *slog.Logger) (Config, error) {
 		return Config{}, err
 	}
 	cfg.PublicLinkPrefix = prefix
+	cfg.FragmentLinkHost = fragmentLinkHost
 	cfg.PreviousPublicLinkPrefixes = previousPrefixes
 	return cfg, nil
 }

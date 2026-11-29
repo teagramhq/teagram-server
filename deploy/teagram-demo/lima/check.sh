@@ -20,7 +20,7 @@ MEMORY_BUDGET_BYTES=$((200 * 1024 * 1024))
 MIN_SERVICE_MEMORY_BYTES=$((6 * 1024 * 1024))
 COMPOSE_RENDER_COMMAND='docker compose --env-file <lima.env> --project-directory <checkout> -f deploy/teagram-demo/lima/compose.yaml --project-name teagram-demo config --format json'
 DEMO_SUBNETS=(198.18.130.0/24 198.18.132.0/24 198.18.133.0/24)
-REQUIRED_ENV_KEYS=(POSTGRES_PASSWORD TG_PUBLIC_LINK_PREFIX TG_AUTHKEY_ENC_KEY TEAGRAM_DEMO_TURNSTILE_SITE_KEY TEAGRAM_DEMO_IMAGE_REF TG_RSA_KEY_FINGERPRINT)
+REQUIRED_ENV_KEYS=(POSTGRES_PASSWORD TG_PUBLIC_LINK_PREFIX TG_FRAGMENT_LINK_HOST TG_AUTHKEY_ENC_KEY TEAGRAM_DEMO_TURNSTILE_SITE_KEY TEAGRAM_DEMO_IMAGE_REF TG_RSA_KEY_FINGERPRINT)
 SECRET_FILES=(turnstile-secret-key turnstile-qa-bypass-token)
 
 failures=0
@@ -129,7 +129,8 @@ render_config() {
   # would silently replace the one the operator wrote to the env file.
   exec {stdout_fd}>&1
   compose_stderr=$(env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
-    -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_AUTHKEY_ENC_KEY \
+    -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST \
+    -u TG_AUTHKEY_ENC_KEY \
     -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_IMAGE_REF \
     TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
     docker compose --env-file "$ENV_FILE" --project-directory "$REPO_ROOT" \

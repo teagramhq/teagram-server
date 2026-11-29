@@ -28,6 +28,12 @@ HISTORY_READY=0
 ACTIVE_RELEASE_UPDATED=0
 POST_COMMIT_RETENTION_FAILED=0
 
+lima_preflight() {
+  python3 "$SCRIPT_DIR/../update-fragment-link-host.py" "$ENV_FILE" >/dev/null ||
+    demo_fail 'lima fragment-link host migration failed'
+  "$SCRIPT_DIR/check.sh"
+}
+
 lima_compose() {
   local image_ref=$1
   shift
@@ -194,7 +200,7 @@ if [[ "${DEMO_DEPLOY_LOCK_HELD:-0}" != 1 ]]; then
   flock -x 9
 fi
 
-"$SCRIPT_DIR/check.sh"
+lima_preflight
 if [[ -e "$DEMO_ACTIVE_RELEASE_FILE" || -L "$DEMO_ACTIVE_RELEASE_FILE" ]]; then
   [[ "$(jq -er '.server' "$DEMO_ACTIVE_RELEASE_FILE")" == teagramd ]] ||
     demo_fail 'lima active release must name the single teagramd service'

@@ -232,6 +232,74 @@ trusted boundary. Compromise of them can expose the Siteverify credential or
 demo bypass token; Turnstile does not protect against a compromised server or
 operator.
 
+# Threat model: v1 fragment invite links
+
+## Assets and trust boundary
+
+This model covers v1 links for joining a channel and redeeming a user-issued
+registration invite, plus the paths that revoke those invites. Operator-issued
+registration invites are separate bearer secrets returned by the server CLI,
+not v1 URLs. The protected assets are channel membership, invite-backed
+account admission, and the ability to revoke an outstanding invite. A v1
+`#~` fragment carries the channel or user-issued invite secret as a bearer
+credential; it is not proof of the recipient's identity and is not safe to
+publish.
+
+The server process, its database, the deployment operator, the configured
+public DNS/TLS endpoint, and the landing application are trusted. The operator
+sets `TG_PUBLIC_LINK_PREFIX` to the HTTPS origin where the trusted landing app
+runs. Startup validates its URL syntax, but cannot establish domain ownership.
+The v1 target's optional host is separately set by `TG_FRAGMENT_LINK_HOST`;
+when omitted it selects `server.teagram.io`. That host routes the target to a
+Teagram server and is not the landing origin. Link generation uses these
+validated configuration values, not request `Host` or `Origin` headers.
+
+The v1 code is an encoding, not a signature or encryption. The landing origin
+is not cryptographically bound to it. Browsers omit a fragment from the initial
+HTTP request, but JavaScript served by the landing origin can read it. A person
+who changes the origin and opens the resulting URL can disclose the fragment
+to that origin. Operators and clients must therefore use only the configured,
+trusted landing origin, and must keep complete links out of public posts,
+logs, analytics, and other untrusted storage.
+
+## Redemption and revocation
+
+An attacker may submit arbitrary link values or redeem a complete link they
+obtained from a recipient, copied URL, or exposed client state. A live channel
+invite grants the ability to request channel admission; a registration invite
+grants the ability to attempt invite-mode signup. Channel admission checks the
+stored invite state. Registration redemption checks the stored state, expiry,
+and current registration policy. Knowing a link does not grant channel
+administration, user identity, or any other account authorization.
+
+For channel revocation, `messages.revokeExportedChatInvite` requires an
+authenticated, unbanned channel member with role 1 or higher. A v1 fragment
+must decode as a channel-invite target whose embedded server host matches this
+server's configured `TG_FRAGMENT_LINK_HOST`; the bare fragment is accepted.
+A full v1 URL is accepted only as an HTTPS root URL without credentials or a
+query, but its outer hostname is not an authorization check. The server does
+not fetch that URL. Legacy path-form links are converted only for the current
+or configured previous public prefixes, plus the historical `t.me` form.
+Unknown hashes do not reveal whether an invite exists.
+
+User-issued registration invites are revoked by invite ID through an
+authenticated request, and the store permits the issuing account to revoke
+only its own invite. Operator-issued registration invites are revoked through
+the operator's `teagramd invite revoke` command. A link holder cannot revoke an
+invite merely by possessing its bearer secret. Redemption and revocation race
+according to the server's transactional invite state; once revocation commits,
+later redemption is refused.
+
+## Abuse cases and residual risk
+
+| Abuse case | Control and remaining risk |
+|---|---|
+| A recipient forwards or publishes an invite link | Possession is intentional bearer access. Anyone who obtains the full fragment can try to redeem it until its server-side state becomes unusable or an authorized owner revokes it. |
+| An attacker crafts a fragment or substitutes another server host | The codec rejects malformed and non-canonical fields; channel revocation also requires the embedded host to match this server. Server-side invite lookup and state checks remain authoritative. The codec itself does not authenticate a link. |
+| A link is opened on an attacker-controlled landing origin | The origin is not bound into the v1 code, and its JavaScript can read the fragment. Use the configured trusted origin; the server cannot protect a secret after a recipient opens it on an untrusted site. |
+| A non-admin attempts to revoke a channel invite | The server checks authenticated membership, role, and ban state before changing invite state. Unknown hashes and unauthorized channel access do not disclose invite existence. |
+| A user attempts to revoke another account's registration invite | The store binds user-issued invite revocation to the authenticated inviter. Operator-issued invites require the operator command and access to the server's trusted runtime. |
+
 # Threat model: private message-search postings
 
 ## Assets and boundaries

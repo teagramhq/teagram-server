@@ -887,6 +887,18 @@ func ExportMessageLinkForTest(s *store.Store, userID int64, req *tg.ChannelsExpo
 	return testHandlers(s, linkPrefixes...).handleExportMessageLink(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
 
+// ExportMessageLinkWithFragmentLinkHostForTest encodes req and invokes the
+// message-link handler with an explicit v1 link host.
+func ExportMessageLinkWithFragmentLinkHostForTest(s *store.Store, userID int64, req *tg.ChannelsExportMessageLinkRequest, linkPrefix, fragmentLinkHost string) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s, linkPrefix)
+	h.fragmentLinkHost = fragmentLinkHost
+	return h.handleExportMessageLink(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
 // GetDifferenceForTest encodes req and treats its result as a successful reply,
 // running the handler's after-reply hook when present.
 func GetDifferenceForTest(s *store.Store, userID int64, req *tg.UpdatesGetDifferenceRequest) (bin.Encoder, error) {
