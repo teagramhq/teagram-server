@@ -182,9 +182,59 @@ EOF
 server_exit_writer_pid=$!
 snapshot="$(lima_memory_process_snapshot "$server_exit_proc" "$server_exit_cgroup" 401)"
 wait "$server_exit_writer_pid"
-expected='401|unknown|unknown|1|402:71680:61440|incomplete|401|402'
+expected='401|unknown|unknown|1|402:71680:61440|complete|-|402'
 if [[ "$snapshot" != "$expected" ]]; then
-  printf 'server PID with unavailable status counters = %s, want %s\n' "$snapshot" "$expected" >&2
+  printf 'exited server PID sample = %s, want %s\n' "$snapshot" "$expected" >&2
+  exit 1
+fi
+
+server_read_exit_cgroup="$fixture/server-read-exit-cgroup"
+server_read_exit_before="$fixture/server-read-exit-before"
+server_read_exit_after="$fixture/server-read-exit-after"
+server_read_exit_proc="$fixture/server-read-exit-proc"
+mkdir -p "$server_read_exit_proc/601" "$server_read_exit_proc/602"
+mkfifo "$server_read_exit_before"
+printf '602\n' >"$server_read_exit_after"
+ln -s "$server_read_exit_before" "$server_read_exit_cgroup"
+cat >"$server_read_exit_proc/601/status" <<'EOF'
+Name:   teagramd
+VmRSS:  100 kB
+RssAnon: 80 kB
+EOF
+cat >"$server_read_exit_proc/602/status" <<'EOF'
+Name:   photothumb
+VmRSS:  70 kB
+RssAnon: 60 kB
+EOF
+(
+  exec 3>"$server_read_exit_before"
+  printf '601\n602\n' >&3
+  ln -s "$server_read_exit_after" "$server_read_exit_cgroup.next"
+  mv -f "$server_read_exit_cgroup.next" "$server_read_exit_cgroup"
+  exec 3>&-
+) &
+server_read_exit_writer_pid=$!
+snapshot="$(lima_memory_process_snapshot "$server_read_exit_proc" "$server_read_exit_cgroup" 601)"
+wait "$server_read_exit_writer_pid"
+expected='601|unknown|unknown|1|602:71680:61440|complete|-|602'
+if [[ "$snapshot" != "$expected" ]]; then
+  printf 'server PID that exited after its status read = %s, want %s\n' "$snapshot" "$expected" >&2
+  exit 1
+fi
+
+server_live_cgroup="$fixture/server-live-cgroup"
+server_live_proc="$fixture/server-live-proc"
+mkdir -p "$server_live_proc/501" "$server_live_proc/502"
+printf '501\n502\n' >"$server_live_cgroup"
+cat >"$server_live_proc/502/status" <<'EOF'
+Name:   photothumb
+VmRSS:  70 kB
+RssAnon: 60 kB
+EOF
+snapshot="$(lima_memory_process_snapshot "$server_live_proc" "$server_live_cgroup" 501)"
+expected='501|unknown|unknown|1|502:71680:61440|incomplete|501|501,502'
+if [[ "$snapshot" != "$expected" ]]; then
+  printf 'live server without status counters = %s, want %s\n' "$snapshot" "$expected" >&2
   exit 1
 fi
 
