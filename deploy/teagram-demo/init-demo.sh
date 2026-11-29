@@ -24,7 +24,12 @@ else
   printf 'teagram-demo: usage: init-demo.sh <trusted-ci-sha256-digest> | init-demo.sh --import-key <copied-server_key.pem> --expected-rsa-spki <value> | init-demo.sh --prepare-lima-runtime\n' >&2
   exit 1
 fi
+if (( IMPORT_MODE == 1 || PREPARE_RUNTIME_MODE == 1 )); then
+  DEMO_DEPLOY_TARGET=lima
+  TEAGRAM_DEMO_VARIANT=lima
+fi
 readonly IMPORT_MODE PREPARE_RUNTIME_MODE IMAGE_DIGEST IMPORT_KEY_SOURCE EXPECTED_RSA_SPKI
+export DEMO_DEPLOY_TARGET=${DEMO_DEPLOY_TARGET:-${TEAGRAM_DEMO_VARIANT:-charlie}}
 export TEAGRAM_DEMO_VARIANT=${TEAGRAM_DEMO_VARIANT:-charlie}
 if (( IMPORT_MODE == 0 && PREPARE_RUNTIME_MODE == 0 )) && [[ "$TEAGRAM_DEMO_VARIANT" != charlie ]]; then
   printf 'teagram-demo: unknown Compose variant; refusing identity bootstrap\n' >&2

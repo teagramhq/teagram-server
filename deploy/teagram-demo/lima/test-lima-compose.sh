@@ -315,6 +315,26 @@ else
   not_ok 'Lima egress threat model is listed with the firewall files'
 fi
 
+python3 - "$SCRIPT_DIR/README.md" <<'PY'
+from pathlib import Path
+import sys
+
+
+readme = Path(sys.argv[1]).read_text(encoding="utf-8")
+commands = [
+    "deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \\",
+    "deploy/teagram-demo/lima/check.sh && \\",
+    "deploy/teagram-demo/lima/install-egress-isolation.sh && \\",
+    "rc-service teagram-demo-stack start",
+]
+for heading in ("## Egress isolation", "## Cutover notes"):
+    section = readme.split(heading, 1)[1]
+    code = section.split("```sh\n", 1)[1].split("\n```", 1)[0]
+    positions = [code.find(command) for command in commands]
+    if any(position < 0 for position in positions) or positions != sorted(positions):
+        raise SystemExit(f"{heading}: Lima first-start steps must be chained in safe order")
+PY
+
 # Criterion 2: every service has a memory limit, and the long-running ones fit
 # in 200 MiB. migrate is one-shot, so it is outside that sum.
 # shellcheck disable=SC2016 # $n is a jq variable, not a shell expansion.

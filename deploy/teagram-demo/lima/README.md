@@ -188,22 +188,23 @@ This retention policy also applies to charlie's `teagram-dev` deployments.
 
 ## Egress isolation
 
-Run the root installer while Docker is running:
+Prepare and preflight the first start before enabling the stack at boot:
 
 ```sh
-deploy/teagram-demo/lima/install-egress-isolation.sh && \
-  deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
-TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
+deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
+  TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
   deploy/teagram-demo/lima/check.sh && \
-  rc-service teagram-demo-stack start
-deploy/teagram-demo/lima/install-egress-isolation.sh check
+  deploy/teagram-demo/lima/install-egress-isolation.sh && \
+  rc-service teagram-demo-stack start && \
+  deploy/teagram-demo/lima/install-egress-isolation.sh check
 ```
 
 The first-start sequence assumes the imported identity, Lima environment and
 secrets, and blob mount are already prepared. `--prepare-lima-runtime` renders
-the HAProxy config and runtime directories from the current checkout without
-re-importing the identity or changing Docker volumes. Run the read-only check
-before starting the stack; it rejects if the file bound at
+the HAProxy config from the current checkout without re-importing the identity
+or changing Docker volumes. The Lima HAProxy socket directory remains under
+the external runtime path. Run the read-only check before enabling the stack;
+it rejects if the file bound at
 `/usr/local/etc/haproxy/haproxy.cfg` is missing or unsafe.
 
 The installer manages the `TEAGRAM_DEMO_EGRESS` chain and one source hook per
@@ -285,10 +286,10 @@ deploy/teagram-demo/lima/install-egress-isolation.sh remove
   starting the stack:
 
   ```sh
-  deploy/teagram-demo/lima/install-egress-isolation.sh && \
-    deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
-  TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
+  deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
+    TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
     deploy/teagram-demo/lima/check.sh && \
+    deploy/teagram-demo/lima/install-egress-isolation.sh && \
     rc-service teagram-demo-stack start
   ```
 

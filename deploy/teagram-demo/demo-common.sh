@@ -1238,9 +1238,14 @@ demo_prepare_haproxy_runtime() {
   active=$(demo_active_server)
   [[ ! -L "$DEMO_STATE_DIR" ]] || demo_fail 'demo state directory must not be a symlink'
   [[ ! -L "$DEMO_STATE_DIR/haproxy-config" ]] || demo_fail 'HAProxy config directory must not be a symlink'
-  [[ ! -L "$DEMO_STATE_DIR/haproxy-run" ]] || demo_fail 'HAProxy runtime directory must not be a symlink'
   install -d -o root -g root -m 0755 "$DEMO_STATE_DIR/haproxy-config"
-  install -d -o 99 -g 99 -m 0700 "$DEMO_STATE_DIR/haproxy-run"
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    [[ ! -e "$DEMO_STATE_DIR/haproxy-run" && ! -L "$DEMO_STATE_DIR/haproxy-run" ]] ||
+      demo_fail 'Lima HAProxy runtime directory must remain outside the checkout'
+  else
+    [[ ! -L "$DEMO_STATE_DIR/haproxy-run" ]] || demo_fail 'HAProxy runtime directory must not be a symlink'
+    install -d -o 99 -g 99 -m 0700 "$DEMO_STATE_DIR/haproxy-run"
+  fi
   python3 "$DEMO_SCRIPT_DIR/render-haproxy-config.py" "$active" \
     "$DEMO_SCRIPT_DIR/haproxy.cfg" "$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
 }
