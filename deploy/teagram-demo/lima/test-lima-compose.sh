@@ -235,6 +235,15 @@ compose() {
 
 LIMA_JSON=$TMP_DIR/lima.json
 compose -f "$LIMA_COMPOSE" --project-name teagram-demo config --format json > "$LIMA_JSON"
+HAPROXY_CONFIG_DIR=$TMP_DIR/haproxy-config
+LIMA_CHECK_CONFIG=$TMP_DIR/lima-check.json
+mkdir -p "$HAPROXY_CONFIG_DIR"
+printf 'global\n' > "$HAPROXY_CONFIG_DIR/haproxy.cfg"
+jq --arg src "$HAPROXY_CONFIG_DIR" '
+  .services.haproxy.volumes |= map(
+    if .type == "bind" and .target == "/usr/local/etc/haproxy" then .source = $src else . end
+  )
+' "$LIMA_JSON" > "$LIMA_CHECK_CONFIG"
 
 TAMPERED_CONFIG_DIR=$TMP_DIR/tampered-config
 mkdir -p "$TAMPERED_CONFIG_DIR"
@@ -703,7 +712,7 @@ CHECK_OUT=$TMP_DIR/check.out
 STATFS_LOG=$TMP_DIR/statfs.log
 : > "$STATFS_LOG"
 set +e
-run_check > "$CHECK_OUT" 2>&1
+run_check "" 0 "$LIMA_CHECK_CONFIG" > "$CHECK_OUT" 2>&1
 check_status=$?
 set -e
 if grep -qxF 'FAIL blob-cap: /srv/teagram-demo-blobs is not a mount point' "$CHECK_OUT" \
@@ -715,7 +724,7 @@ else
   not_ok 'check.sh rejects an unmounted blob cap'
   cat "$CHECK_OUT" >&2
 fi
-for name in env-file secret-files tunnel-token compose-config config-build config-qa-invite edge-health-bind postgres-pool image-digests mem-limits subnets; do
+for name in env-file secret-files tunnel-token compose-config haproxy-config config-build config-qa-invite edge-health-bind postgres-pool image-digests mem-limits subnets; do
   if grep -q "^PASS $name" "$CHECK_OUT"; then
     ok "check.sh passes $name on the fixture"
   else
@@ -739,13 +748,30 @@ chmod 700 "$BLOB_MOUNT_FIXTURE/data"
 BLOB_MOUNT_CONFIG=$TMP_DIR/blob-mount-config.json
 jq --arg src "$BLOB_MOUNT_FIXTURE/data" \
   '.services.teagramd.volumes |= map(if .type == "bind" and .target == "/var/lib/teagramd-blobs" then .source = $src else . end)' \
-  "$LIMA_JSON" > "$BLOB_MOUNT_CONFIG"
+  "$LIMA_CHECK_CONFIG" > "$BLOB_MOUNT_CONFIG"
+rm -f -- "$HAPROXY_CONFIG_DIR/haproxy.cfg"
+: > "$STATFS_LOG"
+set +e
+run_check "" 0 "$BLOB_MOUNT_CONFIG" "" "" 0 "$ENV_FILE" "$BLOB_MOUNT_FIXTURE" 1 > "$CHECK_OUT" 2>&1
+check_status=$?
+set -e
+if ((check_status == 1)) \
+  && grep -qx "FAIL haproxy-config: rendered config is missing or unsafe: $HAPROXY_CONFIG_DIR/haproxy.cfg" "$CHECK_OUT" \
+  && grep -qx 'would_reject (1 failing)' "$CHECK_OUT"; then
+  ok 'check.sh rejects a missing rendered HAProxy config'
+else
+  not_ok 'check.sh rejects a missing rendered HAProxy config'
+  cat "$CHECK_OUT" >&2
+fi
+
+printf 'global\n' > "$HAPROXY_CONFIG_DIR/haproxy.cfg"
 : > "$STATFS_LOG"
 set +e
 run_check "" 0 "$BLOB_MOUNT_CONFIG" "" "" 0 "$ENV_FILE" "$BLOB_MOUNT_FIXTURE" 1 > "$CHECK_OUT" 2>&1
 check_status=$?
 set -e
 if ((check_status == 0)) \
+  && grep -qx 'PASS haproxy-config' "$CHECK_OUT" \
   && grep -qx 'PASS blob-cap' "$CHECK_OUT" \
   && grep -qx 'would_apply' "$CHECK_OUT" \
   && grep -qx "$BLOB_MOUNT_FIXTURE 983040 4096" "$STATFS_LOG"; then

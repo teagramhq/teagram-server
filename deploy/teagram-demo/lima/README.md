@@ -192,9 +192,19 @@ Run the root installer while Docker is running:
 
 ```sh
 deploy/teagram-demo/lima/install-egress-isolation.sh
+deploy/teagram-demo/init-demo.sh --prepare-lima-runtime
+TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
+  deploy/teagram-demo/lima/check.sh
 rc-service teagram-demo-stack start
 deploy/teagram-demo/lima/install-egress-isolation.sh check
 ```
+
+The first-start sequence assumes the imported identity, Lima environment and
+secrets, and blob mount are already prepared. `--prepare-lima-runtime` renders
+the HAProxy config and runtime directories from the current checkout without
+re-importing the identity or changing Docker volumes. Run the read-only check
+before starting the stack; it rejects if the file bound at
+`/usr/local/etc/haproxy/haproxy.cfg` is missing or unsafe.
 
 The installer manages the `TEAGRAM_DEMO_EGRESS` chain and one source hook per
 demo subnet at the start of `FORWARD` and in `DOCKER-USER`, plus a separate
@@ -269,6 +279,21 @@ deploy/teagram-demo/lima/install-egress-isolation.sh remove
 ```
 
 ## Cutover notes
+
+- After importing the existing Charlie identity and preparing the Lima
+  environment, secrets, and blob mount, run this first-start sequence before
+  starting the stack:
+
+  ```sh
+  deploy/teagram-demo/lima/install-egress-isolation.sh
+  deploy/teagram-demo/init-demo.sh --prepare-lima-runtime
+  TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
+    deploy/teagram-demo/lima/check.sh
+  rc-service teagram-demo-stack start
+  ```
+
+  The runtime preparation reads the active server selection and does not touch
+  the imported identity or persistent volumes.
 
 - The Cloudflare tunnel's origin for `demo.teagram.io` must be `http://edge:8080`
   once the stack runs on lima. The connector runs in a container, so
