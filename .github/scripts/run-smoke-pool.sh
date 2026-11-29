@@ -5,13 +5,13 @@ readonly worker_count=3
 tasks=(
 	smoke-diagnostics
 	link-edge-rollout-control
+	core-smoke-selector
 	link-landing
 	web-selector
 	link-edge-identity
 	link-edge-deployment
 	link-edge-control-evidence
 	linkprobe-diagnostics
-	core-smoke-selector
 )
 
 if [[ -n "${SMOKE_POOL_TEST_TASKS_FILE:-}" || -n "${SMOKE_POOL_TEST_RUNNER:-}" \

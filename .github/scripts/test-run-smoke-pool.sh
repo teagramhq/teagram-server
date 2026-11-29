@@ -72,4 +72,14 @@ if [[ -z "$command_group_line" || -z "$command_end_line" || -z "$command_annotat
 	exit 1
 fi
 
+pool_tasks=$(sed -n '/^tasks=(/,/^)/p' "$script_dir/run-smoke-pool.sh" \
+	| sed -nE 's/^[[:space:]]*([a-z0-9-]+)$/\1/p')
+first_tasks=$(printf '%s\n' "$pool_tasks" | sed -n '1,3p')
+expected_first_tasks=$(printf '%s\n' smoke-diagnostics link-edge-rollout-control core-smoke-selector)
+if [[ "$first_tasks" != "$expected_first_tasks" ]]; then
+	printf 'smoke pool must start the three longest checks before queued short checks\n' >&2
+	printf 'got:\n%s\n' "$first_tasks" >&2
+	exit 1
+fi
+
 printf 'smoke pool behavioral validation passed\n'
