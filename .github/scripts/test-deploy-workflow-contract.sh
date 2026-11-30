@@ -135,6 +135,10 @@ SH
 check_ci_contract() {
   [[ "$(ci_query '.on | keys | sort | join(",")')" == 'merge_group,pull_request,push' ]] ||
     ci_fail 'triggers must be exactly merge_group, pull_request, and push'
+  [[ "$(ci_query '.jobs."build-server-image".steps[] | select(.name == "Measure the built Lima image with concurrent photo uploads and WebSocket") | (.env | has("LIMA_MEMORY_CAPTURE_MAPS"))')" == 'false' ]] ||
+    ci_fail 'mapping diagnostics must not be enabled as a build-server-image gate'
+  [[ "$(ci_query '.jobs."build-server-image".steps[] | select(.name == "Measure the built Lima image with concurrent photo uploads and WebSocket") | .run | contains("Lima uncapped mapping diagnostic attempt")')" == 'false' ]] ||
+    ci_fail 'build-server-image must not run optional mapping diagnostics'
   [[ "$(ci_query '.jobs."check-deploy-workflow".name')" == 'check: deploy-workflow' ]] ||
     ci_fail 'the deploy workflow check name must stay unchanged'
   [[ "$(ci_query '.jobs."check-deploy-workflow".steps[] | select(.name == "Run independent deploy workflow checks in a fixed 5-worker pool") | .run')" == 'bash .github/scripts/run-deploy-workflow-checks.sh' ]] ||
