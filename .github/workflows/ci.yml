@@ -3424,7 +3424,9 @@ jobs:
           esac
           for attempt in $(seq "$probe_attempts"); do
             echo "Lima service memory probe attempt $attempt/$probe_attempts"
-            if ! LIMA_MEMORY_PROBE_ATTEMPT="$attempt" LIMA_MEMORY_PROBE_ATTEMPTS="$probe_attempts" .github/scripts/test-lima-server-memory.sh; then
+            if ! env -u LIMA_MEMORY_CAPTURE_MAPS -u LIMA_MEMORY_PROBE_CGROUP_LIMIT_BYTES \
+              LIMA_MEMORY_PROBE_ATTEMPT="$attempt" LIMA_MEMORY_PROBE_ATTEMPTS="$probe_attempts" \
+              .github/scripts/test-lima-server-memory.sh; then
               probe_failed=1
             fi
           done
