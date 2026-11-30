@@ -288,17 +288,27 @@ RssAnon: 90 kB
 EOF
 export mapping_worker_calls_file mapping_worker_request_started mapping_worker_release
 curl() {
-  local mapping_worker_calls sample_unix_nano mapping_anon_bytes
+  local mapping_worker_calls mapping_request_file sample_unix_nano mapping_anon_bytes
   mapping_worker_calls=$(<"$mapping_worker_calls_file")
   mapping_worker_calls=$((mapping_worker_calls + 1))
   printf '%s\n' "$mapping_worker_calls" >"$mapping_worker_calls_file"
+  if (( mapping_worker_calls == 1 )); then
+    mapping_request_file="$mapping_prefix-mappings-typical-request"
+  else
+    mapping_request_file="$mapping_prefix-mappings-spike-request"
+  fi
   if (( mapping_worker_calls == 2 )); then
     : >"$mapping_worker_request_started"
     while [[ ! -e "$mapping_worker_release" ]]; do
       sleep 0.01
     done
   fi
-  sample_unix_nano=$(date +%s%N)
+  sample_unix_nano=$(awk -F'|' 'NF == 14 && $1 ~ /^[0-9]+$/ { print $1; exit }' \
+    "$mapping_request_file")
+  if [[ ! $sample_unix_nano =~ ^[1-9][0-9]*$ ]]; then
+    printf 'mapping fixture has no timestamped cgroup request row\n' >&2
+    return 1
+  fi
   if (( mapping_worker_calls == 1 )); then
     mapping_anon_bytes=25165824
   elif (( mapping_worker_calls == 2 )); then

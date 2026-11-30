@@ -22,16 +22,24 @@ def wait_for_web_proxy_backend(path, timeout=120):
     args = ["--as", SA, "get", "--raw", path]
     startup_response = 'Error from server (ServiceUnavailable): no endpoints available for service "teagram-web"'
     deadline = time.monotonic() + timeout
+    last_response = "no proxy response received"
     while True:
-        result = subprocess.run(["kubectl", *args], text=True, capture_output=True)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"web service proxy did not resolve a backend within {timeout}s: {last_response}")
+        try:
+            result = subprocess.run(["kubectl", *args], text=True, capture_output=True, timeout=remaining)
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError(f"kubectl service proxy request exceeded its remaining {remaining:.1f}s deadline") from error
         response = result.stdout + result.stderr
         if result.returncode == 0:
             return response
         if response.strip() != startup_response:
             raise AssertionError(f"kubectl {args}: {response}")
+        last_response = response.strip()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise AssertionError(f"web service proxy did not resolve a backend within {timeout}s: {response}")
+            raise AssertionError(f"web service proxy did not resolve a backend within {timeout}s: {last_response}")
         time.sleep(min(1.0, remaining))
 
 
