@@ -408,6 +408,9 @@ EOF
 printf '42000000\n' >"$mapping_cgroup/memory.current"
 printf '42000000\n' >"$mapping_cgroup/memory.peak"
 printf 'anon 38000000\nfile 100000\nkernel 500000\n' >"$mapping_cgroup/memory.stat"
+: >"$mapping_cgroup_stop"
+wait "$mapping_cgroup_sampler_pid"
+mapping_cgroup_sampler_pid=
 if ! lima_memory_record_cgroup_sample "$mapping_cgroup" "$proc_root" 101 "$mapping_prefix"; then
   printf 'failed to record the growing high-tail server-anon sample\n' >&2
   exit 1
@@ -430,8 +433,6 @@ if ! mapping_spike_delta_bytes=$(lima_memory_mapping_spike_delta_bytes) ||
   exit 1
 fi
 : >"$mapping_cgroup_stop"
-wait "$mapping_cgroup_sampler_pid"
-mapping_cgroup_sampler_pid=
 : >"$mapping_worker_stop"
 wait "$mapping_worker_pid"
 mapping_worker_pid=
