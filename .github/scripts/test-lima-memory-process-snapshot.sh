@@ -288,17 +288,27 @@ RssAnon: 90 kB
 EOF
 export mapping_worker_calls_file mapping_worker_request_started mapping_worker_release
 curl() {
-  local mapping_worker_calls sample_unix_nano mapping_anon_bytes
+  local mapping_worker_calls mapping_request_file sample_unix_nano mapping_anon_bytes
   mapping_worker_calls=$(<"$mapping_worker_calls_file")
   mapping_worker_calls=$((mapping_worker_calls + 1))
   printf '%s\n' "$mapping_worker_calls" >"$mapping_worker_calls_file"
+  if (( mapping_worker_calls == 1 )); then
+    mapping_request_file="$mapping_prefix-mappings-typical-request"
+  else
+    mapping_request_file="$mapping_prefix-mappings-spike-request"
+  fi
   if (( mapping_worker_calls == 2 )); then
     : >"$mapping_worker_request_started"
     while [[ ! -e "$mapping_worker_release" ]]; do
       sleep 0.01
     done
   fi
-  sample_unix_nano=$(date +%s%N)
+  sample_unix_nano=$(awk -F'|' 'NF == 14 && $1 ~ /^[0-9]+$/ { print $1; exit }' \
+    "$mapping_request_file")
+  if [[ ! $sample_unix_nano =~ ^[1-9][0-9]*$ ]]; then
+    printf 'mapping fixture has no timestamped cgroup request row\n' >&2
+    return 1
+  fi
   if (( mapping_worker_calls == 1 )); then
     mapping_anon_bytes=25165824
   elif (( mapping_worker_calls == 2 )); then
@@ -387,32 +397,46 @@ if ! grep -Eq '^([0-9]+)[|]3200000[|]' "$mapping_prefix-history"; then
   printf '10 ms cgroup sampler paused while mapping request was blocked\n' >&2
   exit 1
 fi
-: >"$mapping_worker_release"
+# Keep samples paired while the worker is blocked, then cool anon below its first
+# snapshot so only the explicit final rise queues another mapping capture.
+replace_fixture_file "$proc_root/101/status" $'Name:   teagramd\nVmRSS:  44000 kB\nRssAnon: 36800 kB\n'
+mapping_intermediate_sample_seen=false
 for _ in $(seq 500); do
-  if [[ -r "$mapping_prefix-mappings-spike" &&
-    ! -e "$mapping_prefix-mappings-spike-request" && -e "$mapping_prefix-mappings-spike-done" ]]; then
+  if awk -F'|' '$2 == 3200000 && $9 == 37683200 { found = 1 } END { exit !found }' \
+    "$mapping_prefix-history"; then
+    mapping_intermediate_sample_seen=true
     break
   fi
   sleep 0.01
 done
-if [[ ! -r "$mapping_prefix-mappings-spike" ]]; then
-  printf 'mapping worker did not persist the spike sample after the blocked request completed\n' >&2
+if [[ $mapping_intermediate_sample_seen != true ]]; then
+  printf '10 ms cgroup sampler did not record the cooled server-anon sample\n' >&2
   exit 1
 fi
-: >"$mapping_cgroup_stop"
-wait "$mapping_cgroup_sampler_pid"
-mapping_cgroup_sampler_pid=
-replace_fixture_file "$proc_root/101/status" $'Name:   teagramd\nVmRSS:  44000 kB\nRssAnon: 37120 kB\n'
+: >"$mapping_worker_release"
+mapping_spike_capture_complete=false
+for _ in $(seq 500); do
+  if [[ -r "$mapping_prefix-mappings-spike" &&
+    ! -e "$mapping_prefix-mappings-spike-request" && -e "$mapping_prefix-mappings-spike-done" ]] &&
+    grep -Fq 'server_process_anon_bytes=37748736' "$mapping_prefix-mappings-spike"; then
+    mapping_spike_capture_complete=true
+    break
+  fi
+  sleep 0.01
+done
+if [[ $mapping_spike_capture_complete != true ]]; then
+  printf 'mapping worker did not complete the spike sample after the blocked request completed\n' >&2
+  [[ ! -r $mapping_worker_error ]] || cat "$mapping_worker_error" >&2
+  exit 1
+fi
 replace_fixture_file "$mapping_cgroup/memory.current" $'42000000\n'
 replace_fixture_file "$mapping_cgroup/memory.peak" $'42000000\n'
 replace_fixture_file "$mapping_cgroup/memory.stat" $'anon 38000000\nfile 100000\nkernel 500000\n'
-if ! lima_memory_record_cgroup_sample "$mapping_cgroup" "$proc_root" 101 "$mapping_prefix"; then
-  printf 'failed to record the growing high-tail server-anon sample\n' >&2
-  exit 1
-fi
+replace_fixture_file "$proc_root/101/status" $'Name:   teagramd\nVmRSS:  44000 kB\nRssAnon: 37120 kB\n'
 mapping_spike_refresh_complete=false
 for _ in $(seq 500); do
-  if [[ -r "$mapping_prefix-mappings-spike" &&
+  if awk -F'|' '$2 == 42000000 && $9 == 38010880 { found = 1 } END { exit !found }' \
+    "$mapping_prefix-history" && [[ -r "$mapping_prefix-mappings-spike" &&
     ! -e "$mapping_prefix-mappings-spike-request" && -e "$mapping_prefix-mappings-spike-done" ]] &&
     grep -Fq 'server_process_anon_bytes=38010880' "$mapping_prefix-mappings-spike"; then
     mapping_spike_refresh_complete=true
@@ -423,8 +447,12 @@ done
 if [[ $mapping_spike_refresh_complete != true ]] ||
   ! grep -Fq 'server_process_anon_bytes=38010880' "$mapping_prefix-mappings-spike"; then
   printf 'mapping worker did not refresh the spike snapshot at the newer server-anon high-water sample\n' >&2
+  [[ ! -r $mapping_worker_error ]] || cat "$mapping_worker_error" >&2
   exit 1
 fi
+: >"$mapping_cgroup_stop"
+wait "$mapping_cgroup_sampler_pid"
+mapping_cgroup_sampler_pid=
 if ! mapping_spike_delta_bytes=$(lima_memory_mapping_spike_delta_bytes) ||
   [[ $mapping_spike_delta_bytes != 163840 ]]; then
   printf 'default mapping spike delta = %s, want 163840 bytes\n' "$mapping_spike_delta_bytes" >&2
