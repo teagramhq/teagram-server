@@ -419,10 +419,10 @@ if [[ $mapping_spike_capture_complete != true ]]; then
   [[ ! -r $mapping_worker_error ]] || cat "$mapping_worker_error" >&2
   exit 1
 fi
-replace_fixture_file "$proc_root/101/status" $'Name:   teagramd\nVmRSS:  44000 kB\nRssAnon: 37120 kB\n'
 replace_fixture_file "$mapping_cgroup/memory.current" $'42000000\n'
 replace_fixture_file "$mapping_cgroup/memory.peak" $'42000000\n'
 replace_fixture_file "$mapping_cgroup/memory.stat" $'anon 38000000\nfile 100000\nkernel 500000\n'
+replace_fixture_file "$proc_root/101/status" $'Name:   teagramd\nVmRSS:  44000 kB\nRssAnon: 37120 kB\n'
 mapping_spike_refresh_complete=false
 for _ in $(seq 500); do
   if awk -F'|' '$2 == 42000000 && $9 == 38010880 { found = 1 } END { exit !found }' \

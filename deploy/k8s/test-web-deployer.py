@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 
 SA = "system:serviceaccount:teagram:teagram-web-deployer"
 NAMESPACE = "teagram"
@@ -15,6 +16,23 @@ def kubectl(*args, data=None, ok=True):
     if (result.returncode == 0) != ok:
         raise AssertionError(f"kubectl {args}: {result.stdout}{result.stderr}")
     return result.stdout + result.stderr
+
+
+def wait_for_web_proxy_backend(path, timeout=120):
+    args = ["--as", SA, "get", "--raw", path]
+    startup_response = 'Error from server (ServiceUnavailable): no endpoints available for service "teagram-web"'
+    deadline = time.monotonic() + timeout
+    while True:
+        result = subprocess.run(["kubectl", *args], text=True, capture_output=True)
+        response = result.stdout + result.stderr
+        if result.returncode == 0:
+            return response
+        if response.strip() != startup_response:
+            raise AssertionError(f"kubectl {args}: {response}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"web service proxy did not resolve a backend within {timeout}s: {response}")
+        time.sleep(min(1.0, remaining))
 
 
 def apply(obj):
@@ -142,14 +160,11 @@ for probe_pod in probe_pods:
     apply(probe_pod)
 kubectl("wait", "--for=condition=Ready", "--timeout=120s", "-n", NAMESPACE,
         *(f"pod/{name}" for name in probe_names))
-kubectl("wait", "--for=jsonpath={.subsets[0].addresses[0].ip}", "--timeout=120s",
-        "-n", NAMESPACE, "endpoints/teagram-web")
 web_pod = json.loads(kubectl("get", f"pod/{probe_names[0]}", "-n", NAMESPACE, "-o", "json"))
 web_ip = web_pod["status"]["podIP"]
 if not web_ip:
     raise AssertionError("web network probe pod has no IP")
-proxy_health = kubectl(
-    "--as", SA, "get", "--raw",
+proxy_health = wait_for_web_proxy_backend(
     f"/api/v1/namespaces/{NAMESPACE}/services/teagram-web/proxy/healthz",
 )
 if proxy_health.strip() != "web-ok":
