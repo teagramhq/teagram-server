@@ -392,7 +392,7 @@ fi
 touch "$MEMORY_SAMPLE_RUNTIME_READY_FILE"
 
 for attempt in $(seq 30); do
-  if docker logs "$CONTAINER" 2>&1 | grep -q 'msg=listening'; then
+  if docker logs "$CONTAINER" 2>&1 | grep -F 'msg=listening' >/dev/null; then
     break
   fi
   if [[ $(docker inspect --format '{{.State.Running}}' "$CONTAINER") != true ]]; then
@@ -571,7 +571,8 @@ if [[ ${LIMA_MEMORY_CAPTURE_MAPS:-0} == 1 ]]; then
   if ! lima_memory_mapping_capture_check "$mapping_cgroup_peak" "$mapping_typical_bytes" \
     "$mapping_spike_delta_bytes" "$mapping_anon_tolerance_bytes" \
     "$RUNNER_TEMP/lima-memory-sampled-mappings-typical" \
-    "$RUNNER_TEMP/lima-memory-sampled-mappings-spike"; then
+    "$RUNNER_TEMP/lima-memory-sampled-mappings-spike" \
+    "$RUNNER_TEMP/lima-memory-sampled-history"; then
     exit 1
   fi
 fi

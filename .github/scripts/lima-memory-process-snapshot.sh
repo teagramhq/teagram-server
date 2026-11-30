@@ -330,7 +330,24 @@ lima_memory_write_mapping_sample() {
 lima_memory_queue_mapping_request() {
   local sample_prefix="$1" label="$2" sample_row="$3"
   local request_file="$sample_prefix-mappings-$label-request"
-  [[ -e "$request_file" || -e "$sample_prefix-mappings-$label" ]] && return 0
+  local done_file="$sample_prefix-mappings-$label-done"
+  local sample_server_anon captured_server_anon
+  [[ -e "$request_file" ]] && return 0
+  if [[ $label == typical && -s "$sample_prefix-mappings-typical" ]]; then
+    return 0
+  fi
+  if [[ $label == spike && -s "$sample_prefix-mappings-spike" ]]; then
+    sample_server_anon=$(awk -F'|' '{ print $9; exit }' <<<"$sample_row")
+    captured_server_anon=$(awk -F= '$1 == "server_process_anon_bytes" { print $2; exit }' \
+      "$sample_prefix-mappings-spike")
+    if [[ ! $sample_server_anon =~ ^[0-9]+$ || ! $captured_server_anon =~ ^[0-9]+$ ]] ||
+      (( sample_server_anon < captured_server_anon + 1048576 )); then
+      return 0
+    fi
+    # Refresh the separate mapping worker's snapshot as server anon continues
+    # to grow, so the final diagnostic describes the actual high-water tail.
+    rm -f -- "$done_file"
+  fi
   lima_memory_write_sample_file "$request_file" "$sample_row"
 }
 
@@ -385,6 +402,7 @@ lima_memory_sample_mapping_loop() {
             return 1
           fi
           : >"$done_file"
+          rm -f -- "$request_file"
         fi
       done
     fi
@@ -404,7 +422,7 @@ lima_memory_sample_mapping_loop() {
 }
 
 lima_memory_mapping_spike_delta_bytes() {
-  local mapping_spike_delta_bytes=${LIMA_MEMORY_MAPPING_SPIKE_DELTA_BYTES:-163840}
+  local mapping_spike_delta_bytes=${LIMA_MEMORY_MAPPING_SPIKE_DELTA_BYTES:-8388608}
   if [[ ! $mapping_spike_delta_bytes =~ ^[0-9]+$ ]]; then
     printf 'mapping spike delta must be a nonnegative integer\n' >&2
     return 1
@@ -416,7 +434,9 @@ lima_memory_mapping_capture_check() {
   local memory_peak_bytes="$1" mapping_typical_bytes="$2" mapping_spike_delta_bytes="$3"
   local mapping_anon_tolerance_bytes="$4" typical_file="$5" spike_file="$6"
   local typical_server_anon spike_server_anon typical_mapping_anon spike_mapping_anon
-  local typical_alignment_delta spike_alignment_delta
+  local typical_alignment_delta spike_alignment_delta mapping_history_file="${7:-}"
+  local typical_cgroup_timestamp max_server_anon_bytes spike_required=false
+  local mapping_spike_high_water_tolerance_bytes=1048576
   local server_anon_delta mapping_anon_delta unexplained_anon_delta
   if [[ ! $memory_peak_bytes =~ ^[0-9]+$ || ! $mapping_typical_bytes =~ ^[0-9]+$ ||
     ! $mapping_spike_delta_bytes =~ ^[0-9]+$ || ! $mapping_anon_tolerance_bytes =~ ^[0-9]+$ ]]; then
@@ -437,14 +457,45 @@ lima_memory_mapping_capture_check() {
       printf 'typical mapping sample is missing a cgroup pair within 100 ms\n' >&2
       return 1
     fi
-  fi
-  if (( memory_peak_bytes >= mapping_typical_bytes + mapping_spike_delta_bytes )) &&
-    [[ ! -s $spike_file ]]; then
-    printf 'memory.peak reached %s bytes but no spike mapping sample was captured\n' \
-      "$memory_peak_bytes" >&2
-    return 1
+    if [[ -n $mapping_history_file ]]; then
+      if [[ ! -r $mapping_history_file ]]; then
+        printf 'mapping capture history is missing or unreadable\n' >&2
+        return 1
+      fi
+      typical_cgroup_timestamp=$(awk -F= '$1 == "cgroup_sample_unix_nano" { print $2; exit }' "$typical_file")
+      typical_server_anon=$(awk -F= '$1 == "server_process_anon_bytes" { print $2; exit }' "$typical_file")
+      if [[ ! $typical_cgroup_timestamp =~ ^[1-9][0-9]*$ || ! $typical_server_anon =~ ^[0-9]+$ ]]; then
+        printf 'typical mapping sample is missing its cgroup timestamp or server anon value\n' >&2
+        return 1
+      fi
+      max_server_anon_bytes=$(awk -F'|' -v baseline="$typical_cgroup_timestamp" '
+        NF == 14 && $1 ~ /^[0-9]+$/ && $1 >= baseline && $9 ~ /^[0-9]+$/ {
+          if (!found || $9 > maximum) {
+            found = 1
+            maximum = $9
+          }
+        }
+        END {
+          if (found) print maximum
+        }
+      ' "$mapping_history_file")
+      if [[ ! $max_server_anon_bytes =~ ^[0-9]+$ ]]; then
+        printf 'mapping capture history has no server-anon sample at or after the typical baseline\n' >&2
+        return 1
+      fi
+      if (( max_server_anon_bytes >= typical_server_anon + mapping_spike_delta_bytes )); then
+        spike_required=true
+      fi
+    fi
   fi
   if (( memory_peak_bytes >= mapping_typical_bytes + mapping_spike_delta_bytes )); then
+    spike_required=true
+  fi
+  if [[ $spike_required == true && ! -s $spike_file ]]; then
+    printf 'memory probe crossed the mapping spike threshold but no spike mapping sample was captured\n' >&2
+    return 1
+  fi
+  if [[ $spike_required == true ]]; then
     spike_alignment_delta=$(awk -F= '$1 == "mapping_cgroup_alignment_delta_ns" { print $2; exit }' "$spike_file")
     if [[ ! $spike_alignment_delta =~ ^[0-9]+$ ]] || (( spike_alignment_delta > 100000000 )); then
       printf 'spike mapping sample is missing a cgroup pair within 100 ms\n' >&2
@@ -461,8 +512,14 @@ lima_memory_mapping_capture_check() {
     fi
     server_anon_delta=$((spike_server_anon - typical_server_anon))
     if (( server_anon_delta < mapping_spike_delta_bytes )); then
-      printf 'mapping spike server anon increase was %s bytes, want at least %s\n' \
+      printf 'spike mapping sample server anon increase was %s bytes, want at least %s\n' \
         "$server_anon_delta" "$mapping_spike_delta_bytes" >&2
+      return 1
+    fi
+    if [[ -n $mapping_history_file ]] &&
+      (( spike_server_anon + mapping_spike_high_water_tolerance_bytes < max_server_anon_bytes )); then
+      printf 'mapping spike sample was %s bytes below the sampled server-anon high-water mark (maximum gap %s bytes)\n' \
+        "$((max_server_anon_bytes - spike_server_anon))" "$mapping_spike_high_water_tolerance_bytes" >&2
       return 1
     fi
     mapping_anon_delta=$((spike_mapping_anon - typical_mapping_anon))
@@ -584,8 +641,7 @@ lima_memory_record_cgroup_sample() {
       request_row=$(tail -n 1 "$sample_prefix-history") || return 1
       lima_memory_queue_mapping_request "$sample_prefix" typical "$request_row" || return 1
     fi
-    if [[ $mapping_typical_preexisting == true && ! -e "$sample_prefix-mappings-spike-request" &&
-      ! -e "$sample_prefix-mappings-spike" ]]; then
+    if [[ $mapping_typical_preexisting == true && ! -e "$sample_prefix-mappings-spike-request" ]]; then
       mapping_typical_server_anon=$(awk -F= '$1 == "server_process_anon_bytes" { print $2; exit }' \
         "$sample_prefix-mappings-typical")
       if [[ $mapping_typical_server_anon =~ ^[0-9]+$ && $server_process_anon_bytes =~ ^[0-9]+$ ]] &&

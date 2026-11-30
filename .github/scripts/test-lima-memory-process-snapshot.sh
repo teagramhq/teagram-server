@@ -268,6 +268,11 @@ printf '2000000\n' >"$mapping_cgroup/memory.current"
 printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' >"$mapping_cgroup/memory.events"
 printf 'anon 1500000\nfile 100000\nkernel 500000\n' >"$mapping_cgroup/memory.stat"
 printf '0\n' >"$mapping_worker_calls_file"
+cat >"$proc_root/101/status" <<'EOF'
+Name:   teagramd
+VmRSS:  30000 kB
+RssAnon: 24576 kB
+EOF
 mkdir -p "$proc_root/105"
 cat >"$proc_root/105/status" <<'EOF'
 Name:   photothumb
@@ -288,9 +293,11 @@ curl() {
   fi
   sample_unix_nano=$(date +%s%N)
   if (( mapping_worker_calls == 1 )); then
-    mapping_anon_bytes=81920
+    mapping_anon_bytes=25165824
+  elif (( mapping_worker_calls == 2 )); then
+    mapping_anon_bytes=37748736
   else
-    mapping_anon_bytes=819200
+    mapping_anon_bytes=39845888
   fi
   printf '{"sample_unix_nano":%s,"total_anonymous_bytes":%s,"process_anon_bytes":%s,"mappings":[{"rss_bytes":%s,"anonymous_bytes":%s,"mapping":"10000000-10002000 rw-p 00000000 00:00 0 [anon: Go: heap]"}]}\n' \
     "$sample_unix_nano" "$mapping_anon_bytes" "$mapping_anon_bytes" "$mapping_anon_bytes" "$mapping_anon_bytes"
@@ -298,7 +305,7 @@ curl() {
 export -f curl
 export LIMA_MEMORY_CAPTURE_MAPS=1
 export LIMA_MEMORY_MAPPING_TYPICAL_BYTES=2000000
-export LIMA_MEMORY_MAPPING_SPIKE_DELTA_BYTES=524288
+unset LIMA_MEMORY_MAPPING_SPIKE_DELTA_BYTES
 export LIMA_MEMORY_MAPPING_ENDPOINT=http://127.0.0.1:2447/debug/runtime-memory-mappings
 lima_memory_sample_mapping_loop "$proc_root" 101 "$mapping_prefix" \
   "$mapping_prefix-history" "$mapping_ready" "$mapping_worker_stop" \
@@ -335,12 +342,31 @@ if [[ ! -r "$mapping_prefix-mappings-typical" ]]; then
 fi
 cat >"$proc_root/101/status" <<'EOF'
 Name:   teagramd
-VmRSS:  900 kB
-RssAnon: 800 kB
+VmRSS:  31000 kB
+RssAnon: 25328 kB
 EOF
 printf '101\n102\n103\n105\n' >"$mapping_cgroup/cgroup.procs"
 printf '3100000\n' >"$mapping_cgroup/memory.current"
 printf 'anon 2500000\nfile 100000\nkernel 500000\n' >"$mapping_cgroup/memory.stat"
+for _ in $(seq 500); do
+  if awk -F'|' '$9 == 25935872 { found = 1 } END { exit !found }' "$mapping_prefix-history"; then
+    break
+  fi
+  sleep 0.01
+done
+if ! awk -F'|' '$9 == 25935872 { found = 1 } END { exit !found }' "$mapping_prefix-history"; then
+  printf 'cgroup sampler did not record the sub-threshold server-anon increase\n' >&2
+  exit 1
+fi
+if [[ -e "$mapping_prefix-mappings-spike-request" || -e "$mapping_worker_request_started" ]]; then
+  printf 'mapping worker captured the first 770048-byte server-anon increase instead of the high tail\n' >&2
+  exit 1
+fi
+cat >"$proc_root/101/status" <<'EOF'
+Name:   teagramd
+VmRSS:  44000 kB
+RssAnon: 36864 kB
+EOF
 for _ in $(seq 500); do
   if [[ -e "$mapping_worker_request_started" ]]; then
     break
@@ -366,13 +392,43 @@ if ! grep -Eq '^([0-9]+)[|]3200000[|]' "$mapping_prefix-history"; then
 fi
 : >"$mapping_worker_release"
 for _ in $(seq 500); do
-  if [[ -r "$mapping_prefix-mappings-spike" ]]; then
+  if [[ -r "$mapping_prefix-mappings-spike" &&
+    ! -e "$mapping_prefix-mappings-spike-request" && -e "$mapping_prefix-mappings-spike-done" ]]; then
     break
   fi
   sleep 0.01
 done
 if [[ ! -r "$mapping_prefix-mappings-spike" ]]; then
   printf 'mapping worker did not persist the spike sample after the blocked request completed\n' >&2
+  exit 1
+fi
+cat >"$proc_root/101/status" <<'EOF'
+Name:   teagramd
+VmRSS:  46000 kB
+RssAnon: 38912 kB
+EOF
+printf '4200000\n' >"$mapping_cgroup/memory.current"
+printf '4200000\n' >"$mapping_cgroup/memory.peak"
+printf 'anon 3800000\nfile 100000\nkernel 500000\n' >"$mapping_cgroup/memory.stat"
+if ! lima_memory_record_cgroup_sample "$mapping_cgroup" "$proc_root" 101 "$mapping_prefix"; then
+  printf 'failed to record the growing high-tail server-anon sample\n' >&2
+  exit 1
+fi
+for _ in $(seq 500); do
+  if [[ -r "$mapping_prefix-mappings-spike" &&
+    ! -e "$mapping_prefix-mappings-spike-request" && -e "$mapping_prefix-mappings-spike-done" ]] &&
+    grep -Fq 'server_process_anon_bytes=39845888' "$mapping_prefix-mappings-spike"; then
+    break
+  fi
+  sleep 0.01
+done
+if ! grep -Fq 'server_process_anon_bytes=39845888' "$mapping_prefix-mappings-spike"; then
+  printf 'mapping worker did not refresh the spike snapshot at the newer server-anon high-water sample\n' >&2
+  exit 1
+fi
+if ! mapping_spike_delta_bytes=$(lima_memory_mapping_spike_delta_bytes) ||
+  [[ $mapping_spike_delta_bytes != 8388608 ]]; then
+  printf 'default mapping spike delta = %s, want 8388608 bytes\n' "$mapping_spike_delta_bytes" >&2
   exit 1
 fi
 : >"$mapping_cgroup_stop"
@@ -386,18 +442,18 @@ if [[ -e "$mapping_worker_error" ]]; then
   exit 1
 fi
 mapping_curl_calls=$(<"$mapping_worker_calls_file")
-if [[ $mapping_curl_calls != 2 ]]; then
-  printf 'mapping worker requests = %s, want typical and one measured spike\n' "$mapping_curl_calls" >&2
+if [[ $mapping_curl_calls != 3 ]]; then
+  printf 'mapping worker requests = %s, want typical and two high-tail spike samples\n' "$mapping_curl_calls" >&2
   exit 1
 fi
 unset -f curl
 unset LIMA_MEMORY_CAPTURE_MAPS LIMA_MEMORY_MAPPING_TYPICAL_BYTES LIMA_MEMORY_MAPPING_SPIKE_DELTA_BYTES \
   LIMA_MEMORY_MAPPING_ENDPOINT
-if ! grep -Fq 'server_process_anon_bytes=81920' "$mapping_prefix-mappings-typical" ||
-  ! grep -Fq 'mapping_anon_bytes=81920' "$mapping_prefix-mappings-typical" ||
-  ! grep -Fq 'server_process_anon_bytes=819200' "$mapping_prefix-mappings-spike" ||
-  ! grep -Fq 'mapping_anon_bytes=819200' "$mapping_prefix-mappings-spike" ||
-  ! grep -Fq 'cgroup_memory_peak_bytes=3200000' "$mapping_prefix-mappings-spike" ||
+if ! grep -Fq 'server_process_anon_bytes=25165824' "$mapping_prefix-mappings-typical" ||
+  ! grep -Fq 'mapping_anon_bytes=25165824' "$mapping_prefix-mappings-typical" ||
+  ! grep -Fq 'server_process_anon_bytes=39845888' "$mapping_prefix-mappings-spike" ||
+  ! grep -Fq 'mapping_anon_bytes=39845888' "$mapping_prefix-mappings-spike" ||
+  ! grep -Fq 'cgroup_memory_peak_bytes=4200000' "$mapping_prefix-mappings-spike" ||
   ! grep -Fq '[anon: Go: heap]' "$mapping_prefix-mappings-spike"; then
   printf 'mapping samples did not pair server anon with the Go heap mapping totals:\ntypical:\n%s\nspike:\n%s\n' \
     "$(<"$mapping_prefix-mappings-typical")" "$(<"$mapping_prefix-mappings-spike")" >&2
@@ -428,10 +484,58 @@ if ! mapping_spike_delta_bytes=$(lima_memory_mapping_spike_delta_bytes); then
   printf 'mapping spike delta default helper is unavailable\n' >&2
   exit 1
 fi
-if [[ $mapping_spike_delta_bytes != 163840 ]]; then
-  printf 'mapping spike delta default = %s, want 163840 bytes\n' "$mapping_spike_delta_bytes" >&2
+if [[ $mapping_spike_delta_bytes != 8388608 ]]; then
+  printf 'mapping spike delta default = %s, want 8388608 bytes\n' "$mapping_spike_delta_bytes" >&2
   exit 1
 fi
+mapping_gate_cgroup="$fixture/mapping-gate-cgroup"
+mapping_gate_prefix="$fixture/mapping-gate-sample"
+mkdir -p "$mapping_gate_cgroup"
+export LIMA_MEMORY_CAPTURE_MAPS=1
+printf '101\n' >"$mapping_gate_cgroup/cgroup.procs"
+printf '41000000\n' >"$mapping_gate_cgroup/memory.peak"
+printf '35000000\n' >"$mapping_gate_cgroup/memory.current"
+printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' >"$mapping_gate_cgroup/memory.events"
+printf 'anon 25000000\nfile 0\nkernel 10000000\n' >"$mapping_gate_cgroup/memory.stat"
+: >"$mapping_gate_prefix-mappings-ready"
+: >"$mapping_gate_prefix-mappings-typical-request"
+cat >"$mapping_gate_prefix-mappings-typical" <<'EOF'
+server_process_anon_bytes=25165824
+mapping_anon_bytes=25165824
+EOF
+cat >"$proc_root/101/status" <<'EOF'
+Name:   teagramd
+VmRSS:  31000 kB
+RssAnon: 25328 kB
+EOF
+if ! lima_memory_record_cgroup_sample "$mapping_gate_cgroup" "$proc_root" 101 "$mapping_gate_prefix"; then
+  printf 'failed to record the early mapping-gate sample\n' >&2
+  exit 1
+fi
+if [[ -e "$mapping_gate_prefix-mappings-spike-request" ]]; then
+  printf 'mapping capture queued a spike at 770048 bytes over the typical server anon\n' >&2
+  exit 1
+fi
+cat >"$proc_root/101/status" <<'EOF'
+Name:   teagramd
+VmRSS:  44000 kB
+RssAnon: 36864 kB
+EOF
+if ! lima_memory_record_cgroup_sample "$mapping_gate_cgroup" "$proc_root" 101 "$mapping_gate_prefix"; then
+  printf 'failed to record the high-tail mapping-gate sample\n' >&2
+  exit 1
+fi
+if [[ ! -r "$mapping_gate_prefix-mappings-spike-request" ]] ||
+  ! grep -Fq '|37748736|' "$mapping_gate_prefix-mappings-spike-request"; then
+  printf 'mapping capture did not queue a spike at the 36 MiB server-anon tail\n' >&2
+  exit 1
+fi
+unset LIMA_MEMORY_CAPTURE_MAPS
+cat >"$proc_root/101/status" <<'EOF'
+Name:   teagramd
+VmRSS:  100 kB
+RssAnon: 80 kB
+EOF
 cat >"$mapping_guard_typical" <<'EOF'
 mapping_cgroup_alignment_delta_ns=144270
 server_process_anon_bytes=18251776
@@ -505,7 +609,7 @@ if mapping_guard_report=$(lima_memory_mapping_capture_check 2500000 1000000 5000
   printf 'mapping capture guard accepted a high-water spike without spike evidence\n' >&2
   exit 1
 fi
-expected='memory.peak reached 2500000 bytes but no spike mapping sample was captured'
+expected='memory probe crossed the mapping spike threshold but no spike mapping sample was captured'
 if [[ "$mapping_guard_report" != "$expected" ]]; then
   printf 'mapping capture guard report = %s, want %s\n' "$mapping_guard_report" "$expected" >&2
   exit 1
@@ -600,6 +704,79 @@ fi
 if [[ $mapping_guard_report != 'spike mapping sample is missing a cgroup pair within 100 ms' ]]; then
   printf 'mapping capture guard alignment report = %s, want a 100 ms pairing failure\n' \
     "$mapping_guard_report" >&2
+  exit 1
+fi
+
+mapping_tail_history="$fixture/guard-high-anon-history"
+cat >"$mapping_guard_typical" <<'EOF'
+cgroup_sample_unix_nano=1000000000
+server_process_anon_bytes=25165824
+mapping_anon_bytes=25165824
+mapping_cgroup_alignment_delta_ns=25000000
+EOF
+cat >"$mapping_guard_spike" <<'EOF'
+cgroup_sample_unix_nano=1020000000
+server_process_anon_bytes=25935872
+mapping_anon_bytes=25935872
+mapping_cgroup_alignment_delta_ns=25000000
+EOF
+cat >"$mapping_tail_history" <<'EOF'
+1000000000|30000000|24000000|0|6000000|30000000|101|30000000|25165824|0|-|complete|-|30000000
+1010000000|35000000|26000000|0|9000000|35000000|101|31000000|25935872|0|-|complete|-|35000000
+1020000000|41000000|37748736|0|3200000|41000000|101|44000000|37748736|0|-|complete|-|41000000
+EOF
+if mapping_guard_report=$(lima_memory_mapping_capture_check 41000000 31457280 8388608 131072 \
+  "$mapping_guard_typical" "$mapping_guard_spike" "$mapping_tail_history" 2>&1); then
+  printf 'mapping capture guard accepted the early 770048-byte sample for a 12 MiB server-anon tail\n' >&2
+  exit 1
+fi
+if [[ $mapping_guard_report != *'spike mapping sample server anon increase was 770048 bytes, want at least 8388608'* ]]; then
+  printf 'mapping capture guard early-sample report = %s, want a high-tail sample failure\n' \
+    "$mapping_guard_report" >&2
+  exit 1
+fi
+cat >"$mapping_guard_spike" <<'EOF'
+cgroup_sample_unix_nano=1020000000
+server_process_anon_bytes=37748736
+mapping_anon_bytes=25935872
+mapping_cgroup_alignment_delta_ns=25000000
+EOF
+if mapping_guard_report=$(lima_memory_mapping_capture_check 41000000 31457280 8388608 131072 \
+  "$mapping_guard_typical" "$mapping_guard_spike" "$mapping_tail_history" 2>&1); then
+  printf 'mapping capture guard accepted a high-tail sample whose mappings did not account for server anon\n' >&2
+  exit 1
+fi
+if [[ $mapping_guard_report != *'mapping anon delta was 770048 bytes, leaving 11812864 bytes'* ]]; then
+  printf 'mapping capture guard tail-attribution report = %s, want the unaccounted mapping delta\n' \
+    "$mapping_guard_report" >&2
+  exit 1
+fi
+cat >"$mapping_guard_spike" <<'EOF'
+cgroup_sample_unix_nano=1020000000
+server_process_anon_bytes=37748736
+mapping_anon_bytes=37748736
+mapping_cgroup_alignment_delta_ns=25000000
+EOF
+sed -i 's/37748736/39845888/g' "$mapping_tail_history"
+if mapping_guard_report=$(lima_memory_mapping_capture_check 41000000 31457280 8388608 131072 \
+  "$mapping_guard_typical" "$mapping_guard_spike" "$mapping_tail_history" 2>&1); then
+  printf 'mapping capture guard accepted a sample 2 MiB below the server-anon high-water row\n' >&2
+  exit 1
+fi
+if [[ $mapping_guard_report != *'mapping spike sample was 2097152 bytes below the sampled server-anon high-water mark (maximum gap 1048576 bytes)'* ]]; then
+  printf 'mapping capture guard high-water report = %s, want a missed-tail failure\n' \
+    "$mapping_guard_report" >&2
+  exit 1
+fi
+cat >"$mapping_guard_spike" <<'EOF'
+cgroup_sample_unix_nano=1020000000
+server_process_anon_bytes=39845888
+mapping_anon_bytes=39845888
+mapping_cgroup_alignment_delta_ns=25000000
+EOF
+if ! lima_memory_mapping_capture_check 41000000 31457280 8388608 131072 \
+  "$mapping_guard_typical" "$mapping_guard_spike" "$mapping_tail_history"; then
+  printf 'mapping capture guard rejected full mapping attribution of the high server-anon tail\n' >&2
   exit 1
 fi
 
