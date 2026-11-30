@@ -318,6 +318,14 @@ else
   not_ok 'Lima egress threat model is listed with the firewall files'
 fi
 
+for script in test-startup-memory.sh verify-runtime.sh; do
+  if [[ -x "$SCRIPT_DIR/$script" ]]; then
+    ok "Lima memory check is executable: $script"
+  else
+    not_ok "Lima memory check is executable: $script"
+  fi
+done
+
 python3 - "$SCRIPT_DIR/README.md" <<'PY'
 from pathlib import Path
 import sys
@@ -329,6 +337,7 @@ commands = [
     "deploy/teagram-demo/lima/check.sh && \\",
     "deploy/teagram-demo/lima/install-egress-isolation.sh && \\",
     "rc-service teagram-demo-stack start",
+    "deploy/teagram-demo/lima/verify-runtime.sh",
 ]
 for heading in ("## Egress isolation", "## Cutover notes"):
     section = readme.split(heading, 1)[1]
@@ -347,12 +356,12 @@ expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
   '[.services[] | select((.mem_limit | tonumber) < 6291456 or (.memswap_limit | tonumber) < 6291456)] | length == 0'
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
-expect 'criterion 2: long-running limits total exactly 160 MiB' \
-  '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add == 160 * 1048576'
+expect 'criterion 2: service limits include startup headroom and total 193 MiB' \
+  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 193 * 1048576 and .services.postgres.mem_limit == "51380224" and .services.teagramd.mem_limit == "50331648" and .services.cloudflared.mem_limit == "31457280" and .services["turnstile-egress"].mem_limit == "41943040" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
-expect 'criterion 2: server has a 46 MiB limit and 17 MiB Go memory limit' \
-  '(.services.teagramd.mem_limit | tonumber) == 48234496 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
+expect 'criterion 2: server has a 48 MiB limit and 17 MiB Go memory limit' \
+  '(.services.teagramd.mem_limit | tonumber) == 50331648 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
 PROBE_GOMEMLIMIT=$(sed -n 's/^LIMA_GOMEMLIMIT=//p' "$REPO_ROOT/.github/scripts/test-lima-server-memory.sh")
 if [[ $PROBE_GOMEMLIMIT == 20MiB ]]; then
   ok 'criterion 2: memory probe keeps its 20 MiB diagnostic Go memory limit'
@@ -458,7 +467,7 @@ assert_config_failure 'check.sh rejects a build key' 'FAIL config-build:' "$TAMP
 assert_config_failure 'check.sh rejects qa-invite' 'FAIL config-qa-invite:' "$TAMPERED_CONFIG_DIR/qa-invite.json"
 assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL postgres-pool:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
 assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
-  'FAIL mem-limits: all services except one-shot migrate total 210 MiB, budget is 200 MiB' \
+  'FAIL mem-limits: all services except one-shot migrate total 243 MiB, budget is 200 MiB' \
   "$TAMPERED_CONFIG_DIR/memory.json"
 assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
@@ -754,7 +763,7 @@ for name in env-file secret-files tunnel-token compose-config haproxy-config con
     not_ok "check.sh passes $name on the fixture"
   fi
 done
-if grep -q '^PASS mem-limits (160 MiB of 200 MiB)$' "$CHECK_OUT"; then
+if grep -q '^PASS mem-limits (193 MiB of 200 MiB)$' "$CHECK_OUT"; then
   ok 'check.sh validates the single-server memory ceiling'
 else
   not_ok 'check.sh validates the single-server memory ceiling'

@@ -16,6 +16,8 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `deploy-access-threat-model.md` | Key custody and revocation, forced-command effects, listener isolation, and recovery for root SSH deployment access. |
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
+| `test-startup-memory.sh` | Starts the pinned Squid and HAProxy services with their Lima Compose limits, then fails on OOM kills or less than 2 MiB headroom. CI runs it on the Compose integration runner. |
+| `verify-runtime.sh` | Read-only post-start check for every container's OOM state, running-service cgroup peak and headroom, migration exit, and host `MemAvailable`. |
 | `deploy-main.sh` | Stops the old server, migrates, starts one new server, checks `/healthz`, and restores the previous image if the new release fails. |
 | `install-deploy-entry.sh` | Idempotent root installer for the root forced-command key and port 2223 SSH listener. It moves the Stage 1 proxy temp and HAProxy socket paths into the external runtime directory before scanning checkout ownership. Run by Steward at cutover. |
 
@@ -57,15 +59,15 @@ the tunnel token. Never print it to a log, a comment or a PR.
 
 Limits of the long-running services, in MiB. The sum stays at or below 200.
 
-| Service | Limit | Measured (charlie unless noted) |
+| Service | Limit | Peak evidence and headroom |
 | --- | --- | --- |
-| postgres | 49 | 83 (128 MB `shared_buffers`); 43.82 under 9-client pgbench with 8 MB `shared_buffers` (local ARM64 image, measured under the prior 56 MiB cap) |
-| teagramd | 46 | 46 on Charlie before Lima; 30.09 MiB profile-only at 40 MiB; pinned-image combined runs at 37.72 and 43.25 MiB with `GOMEMLIMIT=24MiB`; prior built-image WebSocket and memory-gate runs used a 44 MiB cap |
-| cloudflared | 25 | 25 |
-| turnstile-egress (squid) | 24 | 23 |
-| haproxy | 10 | 10 |
-| edge (nginx) | 6 | 2 |
-| **Total** | **160** | |
+| postgres | 49 | 43.82 MiB under 9-client pgbench with 8 MiB `shared_buffers`; 5.18 MiB above the sample |
+| teagramd | 48 | 43.25 MiB pinned-image upload run under an earlier 24 MiB Go soft limit; 4.75 MiB above the sample |
+| cloudflared | 30 | Existing 25 MiB sample; 5 MiB above the sample |
+| turnstile-egress (squid) | 40 | Lima OOM-killed at the prior 24 MiB cap with about 16 MiB anon RSS; the Compose startup probe records the new cgroup peak and requires 2 MiB headroom |
+| haproxy | 20 | Lima OOM-killed at the prior 10 MiB cap; the Compose startup probe records the new cgroup peak and requires 2 MiB headroom |
+| edge (nginx) | 6 | Existing 2 MiB sample; 4 MiB above the sample |
+| **Total** | **193** | **7 MiB below the 200 MiB limit budget** |
 
 The Lima Compose environment caps the server pool at `TG_PG_MAX_CONNS=3`.
 The rollout uses a short maintenance window: it stops the old teagramd before
@@ -95,7 +97,7 @@ probe enabled Lima's WebSocket listener at `:2446` with the Compose origin and
 browser-only settings. It peaked at 39.13 MiB (41,029,632 bytes), with
 `memory.max=46,137,344`, `max=0`, `oom=0`, and `oom_kill=0`; both uploads passed
 ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/45721450279/job/139580703653)).
-Each memory probe runs in a 46 MiB cgroup with `GOMEMLIMIT=17MiB` and passes
+Each server memory probe runs in a 46 MiB cgroup with `GOMEMLIMIT=17MiB` and passes
 only when that run stays at or below 44 MiB. CI defaults to three attempts and
 allows ten for diagnostics through the `LIMA_MEMORY_PROBE_ATTEMPTS` Actions
 variable. The
@@ -103,8 +105,9 @@ previous 20 MiB soft limit reached 44.31 MiB and 44.04 MiB on PR head
 `fab6469765ac507753abbba443ee2e42559e9b00`, leaving less than the required
 two-MiB margin. An 18 MiB limit narrowly missed that margin in one of ten runs
 on PR head `3c5e6a984006efc2e409115ccb73e276128f14df` (44.05 MiB, with no cgroup
-pressure or OOM events), so the soft limit is lowered another MiB. The 46 MiB
-cap remains within the 200 MiB Lima budget. Earlier 44 MiB-capped runs
+pressure or OOM events), so the soft limit is lowered another MiB. The Lima
+Compose server limit is now 48 MiB; the 46 MiB CI probe cap remains unchanged.
+Earlier 44 MiB-capped runs
 completed the same synchronized uploads successfully. The run on PR head
 `e1b212ae3457194d5500219bbfc76c6593f4e58e` peaked at 43.00,
 40.13, and 41.98 MiB; the first exceeded the former 42 MiB threshold, although
@@ -113,8 +116,15 @@ all uploads passed and `max`, `oom`, and `oom_kill` stayed at zero. On PR head
 44 MiB gate had peaks of 35.87, 36.16, and 40.22 MiB; each run reported
 `max=0`, `oom=0`, and `oom_kill=0` ([CI job 139612009143](https://github.com/teagramhq/teagram-server/actions/runs/45730687633/job/139612009143)).
 
-The long-running Lima stack uses 160 MiB of limits. `migrate` (64 MiB) is
-one-shot and outside the sum.
+The long-running Lima stack uses 193 MiB of limits. `migrate` (64 MiB) is
+one-shot and outside the sum. The Lima host had 365 MiB available with the
+stack stopped, leaving 172 MiB after subtracting the configured long-running
+limits; the runtime check requires at least 100 MiB available after startup.
+The CI proxy probe starts the exact pinned Lima Compose services under those
+limits and reports cgroup high-water memory and OOM-kill counters. On Lima, run
+`verify-runtime.sh` after first start, after reseeding, and again after one
+hour idle; it reports the running-service peaks and rejects any OOM kill,
+less than 2 MiB service headroom, or less than 100 MiB host `MemAvailable`.
 
 ## Blobs
 
@@ -200,6 +210,7 @@ deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
   deploy/teagram-demo/lima/check.sh && \
   deploy/teagram-demo/lima/install-egress-isolation.sh && \
   rc-service teagram-demo-stack start && \
+  deploy/teagram-demo/lima/verify-runtime.sh && \
   deploy/teagram-demo/lima/install-egress-isolation.sh check
 ```
 
@@ -294,7 +305,8 @@ deploy/teagram-demo/lima/install-egress-isolation.sh remove
     TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
     deploy/teagram-demo/lima/check.sh && \
     deploy/teagram-demo/lima/install-egress-isolation.sh && \
-    rc-service teagram-demo-stack start
+    rc-service teagram-demo-stack start && \
+    deploy/teagram-demo/lima/verify-runtime.sh
   ```
 
   The runtime preparation reads the active server selection and does not touch
