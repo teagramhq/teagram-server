@@ -47,6 +47,85 @@ jobs:
           GOARCH: arm64
         run: go build ./...
 
+  build-linux:
+    name: 'build: linux (${{ matrix.target }})'
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: amd64
+            goarch: amd64
+            goarm: ""
+          - target: arm64
+            goarch: arm64
+            goarm: ""
+          - target: armv7
+            goarch: arm
+            goarm: "7"
+
+    env:
+      CGO_ENABLED: "0"
+      GOOS: linux
+      GOARCH: ${{ matrix.goarch }}
+      GOARM: ${{ matrix.goarm }}
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore Go modules
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: go-mod-${{ runner.os }}-
+
+      - name: Download Go modules
+        run: go mod download
+
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
+
+      - name: Cross-build teagramd
+        run: go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/teagramd" ./cmd/teagramd
+
+      - name: Report stripped binary size
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          size_bytes=$(stat -c '%s' "$RUNNER_TEMP/teagramd")
+          echo "### teagramd linux/${TARGET}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Stripped binary size: ${size_bytes} bytes" >> "$GITHUB_STEP_SUMMARY"
+          echo "teagramd linux/${TARGET}: ${size_bytes} bytes"
+
+      - name: Archive Go build cache snapshot
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        run: tar -cf "$RUNNER_TEMP/go-build-cache.tar" -C "$HOME/.cache" go-build
+
+      - name: Upload Go build cache snapshot
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-build-linux-${{ matrix.target }}
+          path: ${{ runner.temp }}/go-build-cache.tar
+          if-no-files-found: error
+          retention-days: 1
+
   check-sticker-license:
     name: 'check: sticker-license'
     if: ${{ !cancelled() }}
@@ -997,6 +1076,7 @@ jobs:
       - test-go
       - test-go-e2e
       - test-go-fleet-cap
+      - build-linux
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -1010,6 +1090,7 @@ jobs:
           TEST_GO_RESULT: ${{ needs.test-go.result }}
           TEST_GO_E2E_RESULT: ${{ needs.test-go-e2e.result }}
           TEST_GO_FLEET_CAP_RESULT: ${{ needs.test-go-fleet-cap.result }}
+          BUILD_LINUX_RESULT: ${{ needs.build-linux.result }}
           TEST_GO_CACHE_ARTIFACT_ID: ${{ needs.test-go.outputs.build_cache_artifact_id }}
           TEST_GO_E2E_CACHE_ARTIFACT_ID: ${{ needs.test-go-e2e.outputs.build_cache_artifact_id }}
           TEST_GO_FLEET_CAP_CACHE_ARTIFACT_ID: ${{ needs.test-go-fleet-cap.outputs.build_cache_artifact_id }}
@@ -1017,7 +1098,8 @@ jobs:
           if [[ "$GITHUB_REF" == "refs/heads/main" &&
                 "$TEST_GO_RESULT" == "success" &&
                 "$TEST_GO_E2E_RESULT" == "success" &&
-                "$TEST_GO_FLEET_CAP_RESULT" == "success" ]]; then
+                "$TEST_GO_FLEET_CAP_RESULT" == "success" &&
+                "$BUILD_LINUX_RESULT" == "success" ]]; then
             for artifact_id in "$TEST_GO_CACHE_ARTIFACT_ID" "$TEST_GO_E2E_CACHE_ARTIFACT_ID" "$TEST_GO_FLEET_CAP_CACHE_ARTIFACT_ID"; do
               if [[ ! "$artifact_id" =~ ^[0-9]+$ ]]; then
                 echo "::error::missing valid Go build cache artifact ID"
@@ -1069,6 +1151,27 @@ jobs:
         with:
           artifact-ids: ${{ needs.test-go-fleet-cap.outputs.build_cache_artifact_id }}
           path: ${{ runner.temp }}/go-build-cache/test-go-fleet-cap
+
+      - name: Download Go build cache from linux amd64
+        if: ${{ steps.eligibility.outputs.eligible == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-build-linux-amd64
+          path: ${{ runner.temp }}/go-build-cache/build-linux-amd64
+
+      - name: Download Go build cache from linux arm64
+        if: ${{ steps.eligibility.outputs.eligible == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-build-linux-arm64
+          path: ${{ runner.temp }}/go-build-cache/build-linux-arm64
+
+      - name: Download Go build cache from linux armv7
+        if: ${{ steps.eligibility.outputs.eligible == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-build-linux-armv7
+          path: ${{ runner.temp }}/go-build-cache/build-linux-armv7
 
       - name: Restore Go build cache file modes
         if: ${{ steps.eligibility.outputs.eligible == 'true' }}
@@ -2408,6 +2511,7 @@ jobs:
       - test-go-fleet-cap
       - ops-go-build-cache
       - test-alpha-bootstrap
+      - build-linux
     runs-on: ubuntu-26.04
     timeout-minutes: 5
 
@@ -2438,6 +2542,7 @@ jobs:
           K8S_DEPLOY_RESULT: ${{ needs.test-k8s-deploy.result }}
           PUBLISH_K8S_IMAGES_RESULT: ${{ needs.publish-k8s-images.result }}
           BUILD_DARWIN_RESULT: ${{ needs.build-darwin.result }}
+          BUILD_LINUX_RESULT: ${{ needs.build-linux.result }}
           TEST_GO_E2E_RESULT: ${{ needs.test-go-e2e.result }}
           TEST_GO_FLEET_CAP_RESULT: ${{ needs.test-go-fleet-cap.result }}
           GO_BUILD_CACHE_RESULT: ${{ needs.ops-go-build-cache.result }}
@@ -2476,6 +2581,7 @@ jobs:
             "test-k8s-deploy=$K8S_DEPLOY_RESULT"
             "publish-k8s-images=$PUBLISH_K8S_IMAGES_RESULT"
             "build-darwin=$BUILD_DARWIN_RESULT"
+            "build-linux=$BUILD_LINUX_RESULT"
             "test-go-e2e=$TEST_GO_E2E_RESULT"
             "test-go-fleet-cap=$TEST_GO_FLEET_CAP_RESULT"
             "ops-go-build-cache=$GO_BUILD_CACHE_RESULT"
@@ -2505,6 +2611,7 @@ jobs:
                 "$K8S_DEPLOY_RESULT" != "success" ||
                 "$PUBLISH_K8S_IMAGES_RESULT" != "$expected_publish_result" ||
                 "$BUILD_DARWIN_RESULT" != "success" ||
+                "$BUILD_LINUX_RESULT" != "success" ||
                 "$TEST_GO_E2E_RESULT" != "success" ||
                 "$TEST_GO_FLEET_CAP_RESULT" != "success" ||
                 "$GO_BUILD_CACHE_RESULT" != "success" ||

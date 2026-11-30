@@ -133,6 +133,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
         cache_body = cache_job.group("body")
         self.assertIn("name: 'ops: go-build-cache'", cache_body)
         self.assertIn("if: ${{ always() }}", cache_body)
+        self.assertIn("      - build-linux\n", cache_body)
         self.assertIn(
             "key: go-build-v2-${{ runner.os }}-"
             "${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}",
@@ -143,6 +144,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
             ("test-go", "TEST_GO_RESULT"),
             ("test-go-e2e", "TEST_GO_E2E_RESULT"),
             ("test-go-fleet-cap", "TEST_GO_FLEET_CAP_RESULT"),
+            ("build-linux", "BUILD_LINUX_RESULT"),
         ):
             self.assertIn(f"{env_name}: ${{{{ needs.{job_name}.result }}}}", eligibility)
             self.assertIn(f'"${env_name}" == "success"', eligibility)
@@ -170,7 +172,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIn('"$GITHUB_REF" == "refs/heads/main"', eligibility)
         self.assertIn("steps.eligibility.outputs.eligible == 'true'", cache_body)
         self.assertIn("uses: actions/cache/restore@v6.1.0", cache_body)
-        self.assertEqual(cache_body.count("uses: actions/download-artifact@v8.0.2"), 3)
+        self.assertEqual(cache_body.count("uses: actions/download-artifact@v8.0.2"), 6)
         self.assertNotIn("pattern: go-build-cache-", cache_body)
         for job_name in test_jobs:
             self.assertIn(f"- name: Download Go build cache from {job_name}", cache_body)
@@ -184,6 +186,22 @@ class ActionsCachePolicyTests(unittest.TestCase):
             )
             self.assertLess(
                 cache_body.index(f"- name: Download Go build cache from {job_name}"),
+                cache_body.index("- name: Prune previous Go build snapshots"),
+            )
+        for target in ("amd64", "arm64", "armv7"):
+            step_name = f"Download Go build cache from linux {target}"
+            self.assertIn(f"- name: {step_name}", cache_body)
+            self.assertIn(
+                f"name: go-build-cache-${{{{ github.run_id }}}}-"
+                f"${{{{ github.run_attempt }}}}-build-linux-{target}",
+                cache_body,
+            )
+            self.assertIn(
+                f"path: ${{{{ runner.temp }}}}/go-build-cache/build-linux-{target}",
+                cache_body,
+            )
+            self.assertLess(
+                cache_body.index(f"- name: {step_name}"),
                 cache_body.index("- name: Prune previous Go build snapshots"),
             )
         self.assertLess(
@@ -217,9 +235,13 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIsNotNone(ci_job, "missing CI aggregate job")
         ci_body = ci_job.group("body")
         self.assertIn("      - ops-go-build-cache\n", ci_body)
+        self.assertIn("      - build-linux\n", ci_body)
         self.assertIn("GO_BUILD_CACHE_RESULT: ${{ needs.ops-go-build-cache.result }}", ci_body)
+        self.assertIn("BUILD_LINUX_RESULT: ${{ needs.build-linux.result }}", ci_body)
         self.assertIn('"ops-go-build-cache=$GO_BUILD_CACHE_RESULT"', ci_body)
+        self.assertIn('"build-linux=$BUILD_LINUX_RESULT"', ci_body)
         self.assertIn('"$GO_BUILD_CACHE_RESULT" != "success"', ci_body)
+        self.assertIn('"$BUILD_LINUX_RESULT" != "success"', ci_body)
 
         publisher = re.search(
             r"(?ms)^  publish-k8s-images:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
@@ -227,6 +249,49 @@ class ActionsCachePolicyTests(unittest.TestCase):
         )
         self.assertIsNotNone(publisher, "missing k8s image publisher job")
         self.assertNotIn("ops-go-build-cache", publisher.group("body"))
+
+    def test_linux_cross_build_targets_and_stripped_size_summary(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        job = re.search(
+            r"(?ms)^  build-linux:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+            workflow,
+        )
+        self.assertIsNotNone(job, "missing Linux cross-build job")
+        body = job.group("body")
+
+        self.assertIn("name: 'build: linux (${{ matrix.target }})'", body)
+        self.assertIn("fail-fast: false", body)
+        self.assertIn('CGO_ENABLED: "0"', body)
+        self.assertIn("GOOS: linux", body)
+        self.assertIn("GOARCH: ${{ matrix.goarch }}", body)
+        self.assertIn('GOARM: ${{ matrix.goarm }}', body)
+        for target in ("amd64", "arm64", "armv7"):
+            with self.subTest(target=target):
+                self.assertIn(f"target: {target}", body)
+        self.assertIn("goarch: arm", body)
+        self.assertIn('goarm: "7"', body)
+        self.assertIn(
+            "key: go-build-v2-${{ runner.os }}-"
+            "${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}",
+            body,
+        )
+        self.assertIn(
+            "restore-keys: go-build-v2-${{ runner.os }}-"
+            "${{ hashFiles('**/go.sum') }}-",
+            body,
+        )
+        self.assertIn(
+            'go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/teagramd" ./cmd/teagramd',
+            body,
+        )
+        self.assertIn("stat -c '%s' \"$RUNNER_TEMP/teagramd\"", body)
+        self.assertIn('"$GITHUB_STEP_SUMMARY"', body)
+        self.assertIn("${size_bytes} bytes", body)
+        self.assertIn(
+            "name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-"
+            "build-linux-${{ matrix.target }}",
+            body,
+        )
 
     def test_e2e_admin_go_module_cache_save_is_best_effort_and_uses_resolved_key(
         self,
