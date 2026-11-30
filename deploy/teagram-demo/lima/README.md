@@ -64,7 +64,7 @@ Limits of the long-running services, in MiB. The sum stays at or below 200.
 | postgres | 49 | 43.82 MiB under 9-client pgbench with 8 MiB `shared_buffers`; 5.18 MiB above the sample |
 | teagramd | 48 | 43.25 MiB pinned-image upload run under an earlier 24 MiB Go soft limit; 4.75 MiB above the sample |
 | cloudflared | 30 | Existing 25 MiB sample; 5 MiB above the sample |
-| turnstile-egress (squid) | 40 | Lima OOM-killed at the prior 24 MiB cap with about 16 MiB anon RSS; the Compose startup probe records the new cgroup peak and requires 2 MiB headroom |
+| turnstile-egress (squid) | 40 | Hosted x86 CI startup probe: 29,646,848-byte cgroup peak (28.27 MiB), 12,296,192 bytes (11.73 MiB) below the cap, `oom_kill=0` ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46536310362/job/142263253803)); Lima OOM-killed at the prior 24 MiB cap with about 16 MiB anon RSS |
 | haproxy | 20 | Lima OOM-killed at the prior 10 MiB cap; the Compose startup probe records the new cgroup peak and requires 2 MiB headroom |
 | edge (nginx) | 6 | Existing 2 MiB sample; 4 MiB above the sample |
 | **Total** | **193** | **7 MiB below the 200 MiB limit budget** |

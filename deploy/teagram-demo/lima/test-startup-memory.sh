@@ -8,6 +8,7 @@ COMPOSE_FILE="$SCRIPT_DIR/compose.yaml"
 IDLE_SECONDS=${LIMA_STARTUP_MEMORY_IDLE_SECONDS:-15}
 PROJECT="teagram-lima-memory-$(date +%s)-$$"
 TMP_DIR=$(mktemp -d)
+HAPROXY_CONFIG_DIR=
 COMPOSE=(docker compose --env-file "$TMP_DIR/lima.env" --project-directory "$REPO_ROOT"
   --file "$COMPOSE_FILE" --file "$TMP_DIR/override.yaml" --project-name "$PROJECT")
 
@@ -27,15 +28,18 @@ cleanup() {
   fi
   compose down --volumes --remove-orphans || rc=1
   rm -rf -- "$TMP_DIR"
+  [[ -z $HAPROXY_CONFIG_DIR ]] || rm -rf -- "$HAPROXY_CONFIG_DIR"
   exit "$rc"
 }
 trap cleanup EXIT
+
+HAPROXY_CONFIG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/teagram-lima-haproxy-config.XXXXXX")
+chmod 0755 "$HAPROXY_CONFIG_DIR"
 
 mkdir -p \
   "$TMP_DIR/secrets" \
   "$TMP_DIR/turnstile-tmp" \
   "$TMP_DIR/haproxy-tmp" \
-  "$TMP_DIR/haproxy-config" \
   "$TMP_DIR/haproxy-run"
 chmod 1777 "$TMP_DIR/turnstile-tmp" "$TMP_DIR/haproxy-tmp"
 # This disposable host path is writable by HAProxy's unprivileged container
@@ -43,7 +47,7 @@ chmod 1777 "$TMP_DIR/turnstile-tmp" "$TMP_DIR/haproxy-tmp"
 chmod 0777 "$TMP_DIR/haproxy-run"
 python3 "$REPO_ROOT/deploy/teagram-demo/render-haproxy-config.py" \
   teagramd "$REPO_ROOT/deploy/teagram-demo/haproxy.cfg" \
-  "$TMP_DIR/haproxy-config/haproxy.cfg"
+  "$HAPROXY_CONFIG_DIR/haproxy.cfg"
 
 cat > "$TMP_DIR/lima.env" <<ENV
 POSTGRES_PASSWORD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -77,7 +81,7 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: $TMP_DIR/haproxy-config
+        source: $HAPROXY_CONFIG_DIR
         target: /usr/local/etc/haproxy
         read_only: true
       - type: bind
