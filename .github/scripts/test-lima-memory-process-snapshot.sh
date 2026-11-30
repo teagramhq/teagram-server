@@ -51,6 +51,13 @@ cleanup_fixture() {
 }
 trap cleanup_fixture EXIT
 
+replace_fixture_file() {
+  local destination=$1 contents=$2 temporary
+  temporary="${destination}.tmp.$$"
+  printf '%s' "$contents" >"$temporary"
+  mv -- "$temporary" "$destination"
+}
+
 typical_prefix="$fixture/typical-baseline"
 typical_history="$fixture/typical-baseline-history"
 typical_ready_file="$fixture/websocket-ready"
@@ -340,14 +347,10 @@ if [[ ! -r "$mapping_prefix-mappings-typical" ]]; then
   [[ ! -r $mapping_prefix-history ]] || cat "$mapping_prefix-history" >&2
   exit 1
 fi
-cat >"$proc_root/101/status" <<'EOF'
-Name:   teagramd
-VmRSS:  31000 kB
-RssAnon: 25328 kB
-EOF
-printf '101\n102\n103\n105\n' >"$mapping_cgroup/cgroup.procs"
-printf '3100000\n' >"$mapping_cgroup/memory.current"
-printf 'anon 2500000\nfile 100000\nkernel 500000\n' >"$mapping_cgroup/memory.stat"
+replace_fixture_file "$proc_root/101/status" $'Name:   teagramd\nVmRSS:  31000 kB\nRssAnon: 25328 kB\n'
+replace_fixture_file "$mapping_cgroup/cgroup.procs" $'101\n102\n103\n105\n'
+replace_fixture_file "$mapping_cgroup/memory.current" $'3100000\n'
+replace_fixture_file "$mapping_cgroup/memory.stat" $'anon 2500000\nfile 100000\nkernel 500000\n'
 for _ in $(seq 500); do
   if awk -F'|' '$9 == 25935872 { found = 1 } END { exit !found }' "$mapping_prefix-history" &&
     [[ -e "$mapping_worker_request_started" ]]; then
@@ -360,11 +363,7 @@ if ! awk -F'|' '$9 == 25935872 { found = 1 } END { exit !found }' "$mapping_pref
   printf 'mapping worker did not begin a separate capture at the first 770048-byte rise\n' >&2
   exit 1
 fi
-cat >"$proc_root/101/status" <<'EOF'
-Name:   teagramd
-VmRSS:  44000 kB
-RssAnon: 36864 kB
-EOF
+replace_fixture_file "$proc_root/101/status" $'Name:   teagramd\nVmRSS:  44000 kB\nRssAnon: 36864 kB\n'
 for _ in $(seq 500); do
   if [[ -e "$mapping_worker_request_started" ]]; then
     break
@@ -375,9 +374,9 @@ if [[ ! -e "$mapping_worker_request_started" ]]; then
   printf 'mapping worker did not begin its spike mapping request\n' >&2
   exit 1
 fi
-printf '3200000\n' >"$mapping_cgroup/memory.current"
-printf '3200000\n' >"$mapping_cgroup/memory.peak"
-printf 'anon 2600000\nfile 100000\nkernel 500000\n' >"$mapping_cgroup/memory.stat"
+replace_fixture_file "$mapping_cgroup/memory.current" $'3200000\n'
+replace_fixture_file "$mapping_cgroup/memory.peak" $'3200000\n'
+replace_fixture_file "$mapping_cgroup/memory.stat" $'anon 2600000\nfile 100000\nkernel 500000\n'
 for _ in $(seq 500); do
   if grep -Eq '^([0-9]+)[|]3200000[|]' "$mapping_prefix-history"; then
     break
@@ -400,30 +399,29 @@ if [[ ! -r "$mapping_prefix-mappings-spike" ]]; then
   printf 'mapping worker did not persist the spike sample after the blocked request completed\n' >&2
   exit 1
 fi
-cat >"$proc_root/101/status" <<'EOF'
-Name:   teagramd
-VmRSS:  44000 kB
-RssAnon: 37120 kB
-EOF
-printf '42000000\n' >"$mapping_cgroup/memory.current"
-printf '42000000\n' >"$mapping_cgroup/memory.peak"
-printf 'anon 38000000\nfile 100000\nkernel 500000\n' >"$mapping_cgroup/memory.stat"
 : >"$mapping_cgroup_stop"
 wait "$mapping_cgroup_sampler_pid"
 mapping_cgroup_sampler_pid=
+replace_fixture_file "$proc_root/101/status" $'Name:   teagramd\nVmRSS:  44000 kB\nRssAnon: 37120 kB\n'
+replace_fixture_file "$mapping_cgroup/memory.current" $'42000000\n'
+replace_fixture_file "$mapping_cgroup/memory.peak" $'42000000\n'
+replace_fixture_file "$mapping_cgroup/memory.stat" $'anon 38000000\nfile 100000\nkernel 500000\n'
 if ! lima_memory_record_cgroup_sample "$mapping_cgroup" "$proc_root" 101 "$mapping_prefix"; then
   printf 'failed to record the growing high-tail server-anon sample\n' >&2
   exit 1
 fi
+mapping_spike_refresh_complete=false
 for _ in $(seq 500); do
   if [[ -r "$mapping_prefix-mappings-spike" &&
     ! -e "$mapping_prefix-mappings-spike-request" && -e "$mapping_prefix-mappings-spike-done" ]] &&
-    grep -Fq 'server_process_anon_bytes=39845888' "$mapping_prefix-mappings-spike"; then
+    grep -Fq 'server_process_anon_bytes=38010880' "$mapping_prefix-mappings-spike"; then
+    mapping_spike_refresh_complete=true
     break
   fi
   sleep 0.01
 done
-if ! grep -Fq 'server_process_anon_bytes=38010880' "$mapping_prefix-mappings-spike"; then
+if [[ $mapping_spike_refresh_complete != true ]] ||
+  ! grep -Fq 'server_process_anon_bytes=38010880' "$mapping_prefix-mappings-spike"; then
   printf 'mapping worker did not refresh the spike snapshot at the newer server-anon high-water sample\n' >&2
   exit 1
 fi
@@ -432,7 +430,6 @@ if ! mapping_spike_delta_bytes=$(lima_memory_mapping_spike_delta_bytes) ||
   printf 'default mapping spike delta = %s, want 163840 bytes\n' "$mapping_spike_delta_bytes" >&2
   exit 1
 fi
-: >"$mapping_cgroup_stop"
 : >"$mapping_worker_stop"
 wait "$mapping_worker_pid"
 mapping_worker_pid=
