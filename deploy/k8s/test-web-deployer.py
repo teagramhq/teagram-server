@@ -142,6 +142,8 @@ for probe_pod in probe_pods:
     apply(probe_pod)
 kubectl("wait", "--for=condition=Ready", "--timeout=120s", "-n", NAMESPACE,
         *(f"pod/{name}" for name in probe_names))
+kubectl("wait", "--for=jsonpath={.subsets[0].addresses[0].ip}", "--timeout=120s",
+        "-n", NAMESPACE, "endpoints/teagram-web")
 web_pod = json.loads(kubectl("get", f"pod/{probe_names[0]}", "-n", NAMESPACE, "-o", "json"))
 web_ip = web_pod["status"]["podIP"]
 if not web_ip:
