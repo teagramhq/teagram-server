@@ -10,12 +10,12 @@ on:
   workflow_dispatch:
     inputs:
       issue:
-        description: Issue key to report this route probe to (for example MAIN-4735).
+        description: Optional issue key; leave empty to verify separate ticket creation.
         required: false
         type: string
         default: ''
       probe_smoke_failure:
-        description: Intentionally fail the route to verify Multica's separate-ticket handoff.
+        description: Intentionally fail the route through the normal workflow failure handoff.
         required: false
         type: boolean
         default: false
@@ -50,12 +50,28 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
+
+      - name: Check whether CI run has the MIPS smoke publisher
+        id: publisher
+        if: ${{ github.event_name == 'workflow_run' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          jobs=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100")
+          publisher_present=$(printf '%s' "$jobs" | \
+            python3 .github/scripts/check_mips_smoke_publisher.py)
+          echo "available=$publisher_present" >> "$GITHUB_OUTPUT"
+          if [[ "$publisher_present" == false ]]; then
+            echo "Skipping CI run $RUN_ID: it predates the MIPS smoke result publisher."
+          fi
 
       - name: Select the latest available MIPS smoke result artifact
         id: select_smoke_artifact
-        if: ${{ github.event_name == 'workflow_run' }}
+        if: ${{ github.event_name == 'workflow_run' && steps.publisher.outputs.available == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
@@ -69,7 +85,7 @@ jobs:
           echo "name=$artifact_name" >> "$GITHUB_OUTPUT"
 
       - name: Download MIPS startup smoke results from CI
-        if: ${{ github.event_name == 'workflow_run' }}
+        if: ${{ github.event_name == 'workflow_run' && steps.publisher.outputs.available == 'true' }}
         uses: actions/download-artifact@v8.0.2
         with:
           name: ${{ steps.select_smoke_artifact.outputs.name }}
@@ -90,6 +106,12 @@ jobs:
             "$PROBE_COMMIT" > "$result_file"
 
       - name: Route a main MIPS startup smoke failure
+        if: >-
+          ${{
+            (github.event_name == 'workflow_run' &&
+             steps.publisher.outputs.available == 'true') ||
+            (github.event_name == 'workflow_dispatch' && inputs.probe_smoke_failure)
+          }}
         env:
           MIPS_SMOKE_RESULTS_FILE: ${{ runner.temp }}/mips-smoke-results/results.txt
         run: bash .github/scripts/route-main-mips-smoke-failure.sh

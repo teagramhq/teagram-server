@@ -395,7 +395,11 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIn("branches: [main]", route_workflow)
         self.assertIn("workflow_dispatch:", route_workflow)
         self.assertIn("issue:", route_workflow)
+        self.assertIn("leave empty to verify separate ticket creation", route_workflow)
+        self.assertIn("default: ''", route_workflow)
+        self.assertIn("run-name: ${{ inputs.issue", route_workflow)
         self.assertIn("probe_smoke_failure:", route_workflow)
+        self.assertIn("normal workflow failure handoff", route_workflow)
         self.assertIn("github.ref == 'refs/heads/main'", route_workflow)
         self.assertIn("Generate the intentional route probe result", route_workflow)
         self.assertIn("mips=timed-out\\nmipsle=passed\\nmips_build=success", route_workflow)
@@ -405,6 +409,13 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIn("workflow_run.event == 'push'", route_workflow)
         self.assertIn("workflow_run.head_branch == 'main'", route_workflow)
         self.assertIn("github.event.workflow_run.id", route_workflow)
+        self.assertIn(
+            "Check whether CI run has the MIPS smoke publisher", route_workflow
+        )
+        self.assertIn("actions/runs/$RUN_ID/jobs?per_page=100", route_workflow)
+        self.assertIn("check_mips_smoke_publisher.py", route_workflow)
+        self.assertIn("steps.publisher.outputs.available == 'true'", route_workflow)
+        self.assertNotIn("github.event.workflow_run.head_sha", route_workflow)
         self.assertIn("gh api --paginate --slurp", route_workflow)
         self.assertIn(
             "actions/runs/$RUN_ID/artifacts?per_page=100",

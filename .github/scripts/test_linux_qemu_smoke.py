@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
+from check_mips_smoke_publisher import has_publisher_job
 from select_mips_smoke_artifact import select_artifact_name
 
 
@@ -13,6 +14,23 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
 class LinuxQemuSmokeTests(unittest.TestCase):
+    def test_detects_mips_smoke_publisher_across_job_pages(self) -> None:
+        payload = [
+            {"jobs": [{"name": "build: linux (mips)"}]},
+            {"jobs": [{"name": "ops: publish-mips-smoke-results"}]},
+        ]
+
+        self.assertTrue(has_publisher_job(payload))
+
+    def test_skips_legacy_ci_run_without_mips_smoke_publisher(self) -> None:
+        payload = {"jobs": [{"name": "build: linux (amd64)"}]}
+
+        self.assertFalse(has_publisher_job(payload))
+
+    def test_invalid_workflow_jobs_payload_fails_closed(self) -> None:
+        with self.assertRaisesRegex(ValueError, "missing a jobs list"):
+            has_publisher_job({"total_count": 0})
+
     def test_selects_highest_available_mips_smoke_artifact_attempt(self) -> None:
         payload = [
             {
