@@ -35,6 +35,7 @@ REQUIRED_TESTS = (
     "TestRealServerFixtureContextOutlivesCleanup",
     "TestRealServerFixtureContextOutlivesCleanup/fixture_cleanup",
     "TestRealServerFixturePreservesLaunchOrder",
+    "TestRealServerFixtureSerializesGitWorktreeMutations",
     "TestRealServerFixture",
     "TestRealServerFixture/ArtifactAttachment",
     "TestRealServerFixtureArtifactAttachmentFailureCleanup",

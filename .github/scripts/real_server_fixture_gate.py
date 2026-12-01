@@ -31,6 +31,7 @@ REQUIRED_TESTS = frozenset(
         "TestRealServerFixtureContextOutlivesCleanup",
         "TestRealServerFixtureContextOutlivesCleanup/fixture_cleanup",
         "TestRealServerFixturePreservesLaunchOrder",
+        "TestRealServerFixtureSerializesGitWorktreeMutations",
         "TestRealServerFixture",
         "TestRealServerFixture/ArtifactAttachment",
         "TestRealServerFixtureArtifactAttachmentFailureCleanup",
