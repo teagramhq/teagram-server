@@ -31,7 +31,7 @@ const LookupLimit = 20
 // distinct phone count is verified against the limit. COUNT DISTINCT handles
 // dedup so retries of the same phone do not double-charge.
 func (s *Store) CheckAndChargeLookup(ctx context.Context, callerID int64, phone string) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
@@ -43,7 +43,7 @@ func (s *Store) CheckAndChargeLookup(ctx context.Context, callerID int64, phone 
 		return fmt.Errorf("advisory lock: %w", err)
 	}
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	cutoff := pgtype.Timestamptz{Time: time.Now().Add(-LookupWindow), Valid: true}
 
 	// Prune expired rows for this caller only.

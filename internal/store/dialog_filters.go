@@ -197,12 +197,12 @@ func nextAvailableDialogFilterID(used map[int]struct{}) int {
 // readDialogFilters returns a repeatable-read snapshot without changing the
 // owner's folder state.
 func (s *Store) readDialogFilters(ctx context.Context, ownerID int64) (DialogFilterSnapshot, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return DialogFilterSnapshot{}, fmt.Errorf("begin dialog filters read: %w", err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	snapshot := DialogFilterSnapshot{}
 	state, err := qtx.DialogFilterState(ctx, ownerID)
@@ -556,12 +556,12 @@ func (s *Store) DialogFilterChangeAt(ctx context.Context, ownerID int64) (time.T
 	}
 }
 
-func (s *Store) beginDialogFilterMutation(ctx context.Context, ownerID int64) (pgx.Tx, *db.Queries, db.UserDialogFilterState, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+func (s *Store) beginDialogFilterMutation(ctx context.Context, ownerID int64) (Tx, Querier, db.UserDialogFilterState, error) {
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, nil, db.UserDialogFilterState{}, fmt.Errorf("begin dialog filter mutation: %w", err)
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if err := qtx.EnsureDialogFilterState(ctx, ownerID); err != nil {
 		cause := fmt.Errorf("ensure dialog filter state: %w", err)
 		return nil, nil, db.UserDialogFilterState{}, rollbackDialogFilterMutation(tx, cause)
@@ -578,7 +578,7 @@ func (s *Store) beginDialogFilterMutation(ctx context.Context, ownerID int64) (p
 	return tx, qtx, state, nil
 }
 
-func replaceDialogFilterLists(ctx context.Context, qtx *db.Queries, ownerID int64, filter DialogFilter) error {
+func replaceDialogFilterLists(ctx context.Context, qtx Querier, ownerID int64, filter DialogFilter) error {
 	filterID, err := dialogFilterSmallint(filter.ID)
 	if err != nil {
 		return err
@@ -611,7 +611,7 @@ func replaceDialogFilterLists(ctx context.Context, qtx *db.Queries, ownerID int6
 	return nil
 }
 
-func replaceDialogFilterEntities(ctx context.Context, qtx *db.Queries, ownerID int64, filter DialogFilter) error {
+func replaceDialogFilterEntities(ctx context.Context, qtx Querier, ownerID int64, filter DialogFilter) error {
 	filterID, err := dialogFilterSmallint(filter.ID)
 	if err != nil {
 		return err
@@ -646,7 +646,7 @@ func replaceDialogFilterEntities(ctx context.Context, qtx *db.Queries, ownerID i
 	return nil
 }
 
-func commitDialogFilterMutation(ctx context.Context, tx pgx.Tx, qtx *db.Queries, ownerID int64, order []int) error {
+func commitDialogFilterMutation(ctx context.Context, tx Tx, qtx Querier, ownerID int64, order []int) error {
 	if err := qtx.NotifyDialogFilterMutation(ctx, strconv.FormatInt(ownerID, 10)); err != nil {
 		return fmt.Errorf("notify dialog filter mutation: %w", err)
 	}
@@ -707,7 +707,7 @@ func dialogFilterInt32(value int) (int32, error) {
 	return int32(value), nil
 }
 
-func rollbackDialogFilterMutation(tx pgx.Tx, cause error) error {
+func rollbackDialogFilterMutation(tx Tx, cause error) error {
 	if err := tx.Rollback(context.Background()); err != nil {
 		return errors.Join(cause, fmt.Errorf("rollback dialog filter mutation: %w", err))
 	}

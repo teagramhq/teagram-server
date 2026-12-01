@@ -117,7 +117,7 @@ func (s *Store) EvaluateLastSeenPrivacy(ctx context.Context, owner User, viewerI
 	return results, nil
 }
 
-func lastSeenPrivacyInputsForViewers(ctx context.Context, q *db.Queries, ownerID int64, viewerIDs []int64) (map[int64]lastSeenPrivacyInputs, error) {
+func lastSeenPrivacyInputsForViewers(ctx context.Context, q Querier, ownerID int64, viewerIDs []int64) (map[int64]lastSeenPrivacyInputs, error) {
 	viewerIDs = ascendingUnique(viewerIDs)
 	queryViewerIDs := make([]int64, 0, len(viewerIDs))
 	for _, viewerID := range viewerIDs {
@@ -246,7 +246,7 @@ func (s *Store) GetLastSeenPrivacy(ctx context.Context, ownerID int64) (LastSeen
 	return getLastSeenPrivacy(ctx, s.q, ownerID)
 }
 
-func getLastSeenPrivacy(ctx context.Context, q *db.Queries, ownerID int64) (LastSeenPrivacyRule, bool, error) {
+func getLastSeenPrivacy(ctx context.Context, q Querier, ownerID int64) (LastSeenPrivacyRule, bool, error) {
 	baseRule, err := q.GetLastSeenPrivacyRule(ctx, ownerID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return LastSeenPrivacyRule{BaseRule: "everybody"}, false, nil
@@ -290,7 +290,7 @@ func (s *Store) SetLastSeenPrivacy(ctx context.Context, ownerID int64, rule Last
 		return err
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("set last-seen privacy begin: %w", err)
 	}
@@ -298,7 +298,7 @@ func (s *Store) SetLastSeenPrivacy(ctx context.Context, ownerID int64, rule Last
 	if err := lockOwners(ctx, tx, ownerID); err != nil {
 		return err
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	oldRule, _, err := getLastSeenPrivacy(ctx, qtx, ownerID)
 	if err != nil {
 		return err
@@ -445,7 +445,7 @@ func idSet(ids []int64) map[int64]struct{} {
 	return set
 }
 
-func dialogPartnersInTx(ctx context.Context, tx pgx.Tx, userID int64) ([]int64, error) {
+func dialogPartnersInTx(ctx context.Context, tx Tx, userID int64) ([]int64, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT DISTINCT CASE d.owner_id WHEN $1 THEN d.peer_id ELSE d.owner_id END AS partner_id
 		FROM dialogs d

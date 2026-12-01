@@ -51,12 +51,12 @@ func (s *Store) SweepExpiredMessageCopies(ctx context.Context, batchSize int) (i
 		return 0, false, nil
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, false, fmt.Errorf("begin expired message copy sweep: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	localIDsByOwner := make(map[int64][]int64)
 	ownerIDs := make([]int64, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -171,12 +171,12 @@ func (s *Store) SweepExpiredChannelPosts(ctx context.Context, batchSize int) (in
 }
 
 func (s *Store) sweepExpiredChannelPostBatch(ctx context.Context, channelID int64, candidateIDs []int64) (int, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin expired channel post sweep: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	state, err := qtx.LockChannelState(ctx, channelID)
 	if err != nil {
 		return 0, fmt.Errorf("lock channel %d for expired post sweep: %w", channelID, err)
@@ -250,7 +250,7 @@ func (s *Store) SetUserHistoryTTL(
 		return Message{}, 0, 0, false, ErrHistoryTTLPeerInvalid
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Message{}, 0, 0, false, fmt.Errorf("begin user history TTL: %w", err)
 	}
@@ -258,7 +258,7 @@ func (s *Store) SetUserHistoryTTL(
 	if err = lockOwners(ctx, tx, callerID, peerID); err != nil {
 		return Message{}, 0, 0, false, err
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	current, err := qtx.UserHistoryTTL(ctx, db.UserHistoryTTLParams{UserID: callerID, PeerID: peerID})
 	if err != nil {
 		return Message{}, 0, 0, false, fmt.Errorf("read current user history TTL: %w", err)

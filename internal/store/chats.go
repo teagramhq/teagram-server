@@ -140,12 +140,12 @@ func (s *Store) CreateChat(ctx context.Context, creatorID int64, title string, m
 		}
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Chat{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// There is no chats row lock here: the chat does not exist yet. The block
 	// check runs in this transaction before any participant row is written, so a
@@ -231,8 +231,8 @@ func (s *Store) IsMember(ctx context.Context, chatID, userID int64) (bool, error
 // row locked FOR UPDATE and the member set read under that lock. Its operation
 // acquires the needed advisory locks after checking operation-specific authority.
 type chatMutation struct {
-	tx                  pgx.Tx
-	qtx                 *db.Queries
+	tx                  Tx
+	qtx                 Querier
 	chat                db.Chat
 	creatorID           int64
 	defaultBannedRights []string
@@ -372,11 +372,11 @@ func (s *Store) SetChatPhoto(ctx context.Context, chatID, callerID, fileID int64
 //
 // The caller owns the transaction from here: it must roll back or commit.
 func (s *Store) beginChatMutation(ctx context.Context, chatID, callerID int64) (*chatMutation, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin: %w", err)
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	ok := false
 	defer func() {
@@ -543,7 +543,7 @@ func (m *chatMutation) lockOwners(ctx context.Context, extra ...int64) error {
 // lockOwners pass — see chatMutation.lockOwners — because two acquisitions in one
 // transaction is what reintroduces deadlock. The acquisition here is that set's
 // subset and re-entrant; it is kept so the invariant holds for any future caller.
-func removeParticipant(ctx context.Context, tx pgx.Tx, qtx *db.Queries, chatID, userID int64) (bool, error) {
+func removeParticipant(ctx context.Context, tx Tx, qtx Querier, chatID, userID int64) (bool, error) {
 	if err := lockOwners(ctx, tx, userID); err != nil {
 		return false, err
 	}
@@ -712,12 +712,12 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 		return ChatDeletion{}, ErrChatAdminRequired
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return ChatDeletion{}, fmt.Errorf("begin delete chat: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	chat, err := qtx.ChatByIDForUpdate(ctx, chatID)
 	switch {

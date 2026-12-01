@@ -54,12 +54,12 @@ func (s *Store) saveCloudDraft(ctx context.Context, ownerID int64, peerType Peer
 	if ownerID <= 0 || peerID <= 0 || peerType < PeerTypeUser || peerType > PeerTypeChannel {
 		return false, time.Time{}, ErrNotMember
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, time.Time{}, fmt.Errorf("begin cloud draft: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	switch peerType {
 	case PeerTypeUser:
@@ -201,7 +201,7 @@ func (s *Store) CloudDraftsForOwner(ctx context.Context, ownerID int64) ([]Cloud
 	return drafts, nil
 }
 
-func cloudDraftsForPeers(ctx context.Context, q *db.Queries, ownerID int64, peers []PeerDialogKey) (map[PeerDialogKey]CloudDraft, error) {
+func cloudDraftsForPeers(ctx context.Context, q Querier, ownerID int64, peers []PeerDialogKey) (map[PeerDialogKey]CloudDraft, error) {
 	out := make(map[PeerDialogKey]CloudDraft)
 	if len(peers) == 0 {
 		return out, nil

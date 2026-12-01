@@ -50,7 +50,7 @@ func (s *Store) ChatListInfoForMemberSnapshot(ctx context.Context, viewerID int6
 		return snapshot, nil
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -58,7 +58,7 @@ func (s *Store) ChatListInfoForMemberSnapshot(ctx context.Context, viewerID int6
 		return ChatListInfoSnapshot{}, fmt.Errorf("begin chat list info snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	chatRows, err := qtx.ChatsByIDsForMember(ctx, db.ChatsByIDsForMemberParams{
 		UserID:  viewerID,
@@ -113,7 +113,7 @@ func (s *Store) ChatInfoForMemberSnapshot(ctx context.Context, viewerID int64, c
 		return snapshot, nil
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -121,7 +121,7 @@ func (s *Store) ChatInfoForMemberSnapshot(ctx context.Context, viewerID int64, c
 		return ChatInfoSnapshot{}, fmt.Errorf("begin chat info snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	chatRows, err := qtx.ChatsByIDsForMember(ctx, db.ChatsByIDsForMemberParams{
 		UserID:  viewerID,

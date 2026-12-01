@@ -9,7 +9,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/demo"
-	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
 var chatMediaSubtypeRights = [...]string{
@@ -67,7 +66,7 @@ func checkMessageRestriction(rights []string, exempt, media bool, mediaRights []
 	return nil
 }
 
-func isDemoGeneralChatChannel(ctx context.Context, q *db.Queries, channelID int64) (bool, error) {
+func isDemoGeneralChatChannel(ctx context.Context, q Querier, channelID int64) (bool, error) {
 	owner, err := q.GetUserByUsername(ctx, demo.SeedOwnerUsername)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):

@@ -63,7 +63,7 @@ var ErrPtsUnknown = errors.New("message pts unknown")
 // without exceeding Telegram's signed int32 wire range.
 var ErrOwnerStateExhausted = errors.New("owner update state exhausted")
 
-func bumpState(ctx context.Context, q *db.Queries, ownerID int64) (db.BumpStateRow, error) {
+func bumpState(ctx context.Context, q Querier, ownerID int64) (db.BumpStateRow, error) {
 	row, err := q.BumpState(ctx, ownerID)
 	if err == nil {
 		return row, nil
@@ -71,7 +71,7 @@ func bumpState(ctx context.Context, q *db.Queries, ownerID int64) (db.BumpStateR
 	return row, classifyOwnerStateBumpError(ctx, q, ownerID, err, true)
 }
 
-func bumpPtsOnly(ctx context.Context, q *db.Queries, ownerID int64) (int64, error) {
+func bumpPtsOnly(ctx context.Context, q Querier, ownerID int64) (int64, error) {
 	pts, err := q.BumpPtsOnly(ctx, ownerID)
 	if err == nil {
 		return pts, nil
@@ -79,7 +79,7 @@ func bumpPtsOnly(ctx context.Context, q *db.Queries, ownerID int64) (int64, erro
 	return pts, classifyOwnerStateBumpError(ctx, q, ownerID, err, false)
 }
 
-func classifyOwnerStateBumpError(ctx context.Context, q *db.Queries, ownerID int64, cause error, needsLocalID bool) error {
+func classifyOwnerStateBumpError(ctx context.Context, q Querier, ownerID int64, cause error, needsLocalID bool) error {
 	if !errors.Is(cause, pgx.ErrNoRows) {
 		return cause
 	}
@@ -97,7 +97,7 @@ func classifyOwnerStateBumpError(ctx context.Context, q *db.Queries, ownerID int
 }
 
 // newMessagePts returns the pts at which owner's local_id entered the log.
-func newMessagePts(ctx context.Context, q *db.Queries, ownerID, localID int64) (int, error) {
+func newMessagePts(ctx context.Context, q Querier, ownerID, localID int64) (int, error) {
 	pts, err := q.NewMessagePts(ctx, db.NewMessagePtsParams{OwnerID: ownerID, LocalID: localID})
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -123,7 +123,7 @@ func (s *Store) EnsureUpdateState(ctx context.Context, userID int64) error {
 	return nil
 }
 
-func readState(ctx context.Context, q *db.Queries, userID int64) (State, bool, error) {
+func readState(ctx context.Context, q Querier, userID int64) (State, bool, error) {
 	row, err := q.GetState(ctx, userID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return State{}, false, nil
@@ -154,7 +154,7 @@ func (s *Store) StateWithoutUnread(ctx context.Context, userID int64) (State, er
 // total. Difference recovery uses this to preserve 1:1 and group unread counts
 // without depending on channel summary readiness.
 func (s *Store) StateWithoutChannelUnread(ctx context.Context, userID int64) (State, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -162,7 +162,7 @@ func (s *Store) StateWithoutChannelUnread(ctx context.Context, userID int64) (St
 		return State{}, fmt.Errorf("begin update state snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	state, _, err := readState(ctx, qtx, userID)
 	if err != nil {
 		return State{}, err
@@ -182,7 +182,7 @@ func (s *Store) StateWithoutChannelUnread(ctx context.Context, userID int64) (St
 // snapshot. A user with no update_state row keeps the zero update state while
 // the dialog total is still calculated.
 func (s *Store) State(ctx context.Context, userID int64) (State, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -190,7 +190,7 @@ func (s *Store) State(ctx context.Context, userID int64) (State, error) {
 		return State{}, fmt.Errorf("begin update state snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	state, _, err := readState(ctx, qtx, userID)
 	if err != nil {
 		return State{}, err

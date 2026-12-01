@@ -67,12 +67,12 @@ func (s *Store) AttemptSignInForListener(ctx context.Context, addr netip.Addr, p
 		return &RateLimitResult{Wait: time.Second}, nil
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("attempt sign in: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Advisory lock on the IP bucket serializes same-IP requests.
 	lockClass := signInFailLockClass
@@ -156,7 +156,7 @@ func (s *Store) AttemptSignInForListener(ctx context.Context, addr netip.Addr, p
 	return nil, nil //nolint:nilnil // success returns nil result and nil error
 }
 
-func phoneUserExists(ctx context.Context, q *db.Queries, phone string) (bool, error) {
+func phoneUserExists(ctx context.Context, q Querier, phone string) (bool, error) {
 	phone = NormalizePhone(phone)
 	_, err := q.UserByPhone(ctx, &phone)
 	switch {
@@ -169,7 +169,7 @@ func phoneUserExists(ctx context.Context, q *db.Queries, phone string) (bool, er
 	}
 }
 
-func chargeSignInFailure(ctx context.Context, q *db.Queries, key netip.Prefix, cfg RateLimitConfig, listener RateLimitListener) error {
+func chargeSignInFailure(ctx context.Context, q Querier, key netip.Prefix, cfg RateLimitConfig, listener RateLimitListener) error {
 	// Wrong code and unknown-account refusals use the same conditional charge.
 	// A zero-row result means another failure won the budget while this request
 	// was waiting and must fail closed rather than granting a free attempt.

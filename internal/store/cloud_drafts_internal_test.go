@@ -51,7 +51,7 @@ func TestSaveCloudDraftWaitsForConcurrentChatRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin removal transaction: %v", err)
 	}
-	qtx := s.q.WithTx(removal)
+	qtx := s.queriesForTx(removal)
 	if _, err = qtx.ChatByIDForUpdate(ctx, chat.ID); err != nil {
 		t.Fatalf("lock chat for removal: %v", err)
 	}
@@ -112,7 +112,7 @@ func TestSaveCloudDraftWaitsForConcurrentChannelRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin removal transaction: %v", err)
 	}
-	qtx := s.q.WithTx(removal)
+	qtx := s.queriesForTx(removal)
 	if _, err = qtx.LockChannel(ctx, channel.ID); err != nil {
 		t.Fatalf("lock channel for removal: %v", err)
 	}

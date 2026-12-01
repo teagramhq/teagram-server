@@ -21,12 +21,12 @@ func (s *Store) SaveGIF(ctx context.Context, ownerID, fileID, accessHash int64) 
 	if ownerID <= 0 || fileID <= 0 {
 		return ErrSavedGIFInvalid
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("save GIF: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	inserted, err := qtx.InsertSavedGIF(ctx, db.InsertSavedGIFParams{
 		OwnerID: ownerID, ID: fileID, AccessHash: accessHash,
 	})

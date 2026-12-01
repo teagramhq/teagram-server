@@ -284,7 +284,7 @@ func RemoveChatParticipant(ctx context.Context, s *Store, chatID, userID int64) 
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err := qtx.ChatByIDForUpdate(ctx, chatID); err != nil {
 		return err
 	}
@@ -304,7 +304,7 @@ func HoldChatRowLock(ctx context.Context, s *Store, chatID int64) (release func(
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.q.WithTx(tx).ChatByIDForUpdate(ctx, chatID); err != nil {
+	if _, err := s.queriesForTx(tx).ChatByIDForUpdate(ctx, chatID); err != nil {
 		_ = tx.Rollback(ctx) //nolint:errcheck // best effort on the error path
 		return nil, err
 	}
@@ -334,7 +334,7 @@ func HoldChannelRowLock(ctx context.Context, s *Store, channelID int64) (release
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.q.WithTx(tx).LockChannel(ctx, channelID); err != nil {
+	if _, err := s.queriesForTx(tx).LockChannel(ctx, channelID); err != nil {
 		_ = tx.Rollback(ctx) //nolint:errcheck // best effort on the error path
 		return nil, err
 	}
@@ -348,7 +348,7 @@ func HoldChannelStateRowLock(ctx context.Context, s *Store, channelID int64) (re
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.q.WithTx(tx).ChannelStateForUpdate(ctx, channelID); err != nil {
+	if _, err := s.queriesForTx(tx).ChannelStateForUpdate(ctx, channelID); err != nil {
 		_ = tx.Rollback(ctx) //nolint:errcheck // best effort on the error path
 		return nil, err
 	}
@@ -365,7 +365,7 @@ func InsertChatMessageNoFanout(ctx context.Context, s *Store, ownerID, chatID in
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	b, err := qtx.BumpState(ctx, ownerID)
 	if err != nil {

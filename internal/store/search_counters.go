@@ -24,12 +24,12 @@ func (s *Store) CountSharedMedia(ctx context.Context, ownerID int64, peerType Pe
 	if mask == 0 {
 		return counts, nil
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, fmt.Errorf("begin shared media counts: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	q := s.q.WithTx(tx)
+	q := s.queriesForTx(tx)
 	if peerType == PeerTypeChat {
 		member, err := q.IsChatMember(ctx, db.IsChatMemberParams{ChatID: peerID, UserID: ownerID})
 		if err != nil {

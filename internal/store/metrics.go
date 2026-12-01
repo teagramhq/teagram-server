@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // MetricsSnapshot holds the database-side values needed for the admin metrics
@@ -56,27 +54,27 @@ func (s *Store) Metrics(ctx context.Context) (MetricsSnapshot, error) {
 	dayAgo := now.Add(-24 * time.Hour)
 
 	// Total users.
-	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&snap.TotalUsers); err != nil {
+	if err := s.rawDB().QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&snap.TotalUsers); err != nil {
 		return snap, fmt.Errorf("count users: %w", err)
 	}
 
 	// Active users (last_seen_at within window).
-	if err := s.pool.QueryRow(ctx,
+	if err := s.rawDB().QueryRow(ctx,
 		`SELECT count(*) FROM users WHERE last_seen_at >= $1`, hourAgo,
 	).Scan(&snap.ActiveUsers1H); err != nil {
 		return snap, fmt.Errorf("count active users 1h: %w", err)
 	}
-	if err := s.pool.QueryRow(ctx,
+	if err := s.rawDB().QueryRow(ctx,
 		`SELECT count(*) FROM users WHERE last_seen_at >= $1`, dayAgo,
 	).Scan(&snap.ActiveUsers24H); err != nil {
 		return snap, fmt.Errorf("count active users 24h: %w", err)
 	}
 
 	// Channels and chats.
-	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM channels`).Scan(&snap.TotalChannels); err != nil {
+	if err := s.rawDB().QueryRow(ctx, `SELECT count(*) FROM channels`).Scan(&snap.TotalChannels); err != nil {
 		return snap, fmt.Errorf("count channels: %w", err)
 	}
-	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM chats`).Scan(&snap.TotalChats); err != nil {
+	if err := s.rawDB().QueryRow(ctx, `SELECT count(*) FROM chats`).Scan(&snap.TotalChats); err != nil {
 		return snap, fmt.Errorf("count chats: %w", err)
 	}
 
@@ -84,14 +82,14 @@ func (s *Store) Metrics(ctx context.Context) (MetricsSnapshot, error) {
 	// messages table (1:1 + chat copies) and channel_messages, using the
 	// messages.date column. message_events has no timestamp — it is ordered
 	// by pts, not by wall clock.
-	if err := s.pool.QueryRow(ctx,
+	if err := s.rawDB().QueryRow(ctx,
 		`SELECT COALESCE((SELECT count(*) FROM messages WHERE date >= $1 AND NOT deleted), 0)
 		 + COALESCE((SELECT count(*) FROM channel_messages WHERE date >= $1 AND NOT deleted), 0)`,
 		hourAgo,
 	).Scan(&snap.Messages1H); err != nil {
 		return snap, fmt.Errorf("count messages 1h: %w", err)
 	}
-	if err := s.pool.QueryRow(ctx,
+	if err := s.rawDB().QueryRow(ctx,
 		`SELECT COALESCE((SELECT count(*) FROM messages WHERE date >= $1 AND NOT deleted), 0)
 		 + COALESCE((SELECT count(*) FROM channel_messages WHERE date >= $1 AND NOT deleted), 0)`,
 		dayAgo,
@@ -100,7 +98,7 @@ func (s *Store) Metrics(ctx context.Context) (MetricsSnapshot, error) {
 	}
 
 	// Rate-limit rows currently active (not yet expired).
-	if err := s.pool.QueryRow(ctx,
+	if err := s.rawDB().QueryRow(ctx,
 		`SELECT count(*) FROM rate_limits WHERE expires_at > $1`, now,
 	).Scan(&snap.RateLimitHits1H); err != nil {
 		return snap, fmt.Errorf("count rate limits: %w", err)
@@ -114,11 +112,11 @@ func (s *Store) Metrics(ctx context.Context) (MetricsSnapshot, error) {
 	sr.Users = snap.TotalUsers
 	sr.Channels = snap.TotalChannels
 	sr.Chats = snap.TotalChats
-	sr.Messages = estimatedRows(ctx, s.pool, "messages")
-	sr.Events = estimatedRows(ctx, s.pool, "message_events")
-	sr.ChannelMessages = estimatedRows(ctx, s.pool, "channel_messages")
-	sr.Files = estimatedRows(ctx, s.pool, "files")
-	sr.AuthKeys = estimatedRows(ctx, s.pool, "auth_keys")
+	sr.Messages = estimatedRows(ctx, s.rawDB(), "messages")
+	sr.Events = estimatedRows(ctx, s.rawDB(), "message_events")
+	sr.ChannelMessages = estimatedRows(ctx, s.rawDB(), "channel_messages")
+	sr.Files = estimatedRows(ctx, s.rawDB(), "files")
+	sr.AuthKeys = estimatedRows(ctx, s.rawDB(), "auth_keys")
 
 	snap.StorageRows = sr
 	return snap, nil
@@ -126,9 +124,9 @@ func (s *Store) Metrics(ctx context.Context) (MetricsSnapshot, error) {
 
 // estimatedRows returns pg_class.reltuples for relation name as an int64.
 // It is an estimate maintained by autovacuum and avoids a sequential scan.
-func estimatedRows(ctx context.Context, pool *pgxpool.Pool, tableName string) int64 {
+func estimatedRows(ctx context.Context, db DBTX, tableName string) int64 {
 	var rows int64
-	if err := pool.QueryRow(ctx,
+	if err := db.QueryRow(ctx,
 		`SELECT reltuples::int8 FROM pg_class WHERE relname = $1`, tableName,
 	).Scan(&rows); err != nil {
 		return -1
@@ -141,7 +139,7 @@ func estimatedRows(ctx context.Context, pool *pgxpool.Pool, tableName string) in
 // snapshot reports a spread of 0 and excludes all historical account state.
 func (s *Store) MaxPtsGap(ctx context.Context, liveUserIDs ...int64) (int64, error) {
 	var gap int64
-	err := s.pool.QueryRow(ctx, `
+	err := s.rawDB().QueryRow(ctx, `
 		SELECT COALESCE(MAX(us.pts) - MIN(us.pts), 0)
 		FROM update_state us
 		WHERE us.user_id = ANY($1::bigint[])
@@ -158,7 +156,7 @@ func (s *Store) MaxPtsGap(ctx context.Context, liveUserIDs ...int64) (int64, err
 // lag sample look fully caught up.
 func (s *Store) AccountHead(ctx context.Context, userID int64) (int64, error) {
 	var head int64
-	if err := s.pool.QueryRow(ctx,
+	if err := s.rawDB().QueryRow(ctx,
 		`SELECT pts FROM update_state WHERE user_id = $1`, userID,
 	).Scan(&head); err != nil {
 		return 0, fmt.Errorf("account head: %w", err)

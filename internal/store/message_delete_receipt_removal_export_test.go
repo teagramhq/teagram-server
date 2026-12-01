@@ -44,7 +44,7 @@ func BeginMessageDeleteReceiptRemovalForTest(
 		nowUnixNano := clock.UnixNano()
 		params.TestClockUnixNano = &nowUnixNano
 	}
-	rows, err := s.q.WithTx(tx).RemoveEligibleMessageDeleteReceipt(ctx, params)
+	rows, err := s.queriesForTx(tx).RemoveEligibleMessageDeleteReceipt(ctx, params)
 	if err != nil {
 		_ = tx.Rollback(ctx) //nolint:errcheck // best effort on the error path
 		return nil, fmt.Errorf("remove message delete receipt: %w", err)

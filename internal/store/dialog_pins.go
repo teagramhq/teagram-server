@@ -48,12 +48,12 @@ type DialogPinsPeerSnapshot struct {
 // DialogPinsPeerSnapshot returns the caller's currently visible default-folder
 // pins with the peer dialogs and update state rendered from the same snapshot.
 func (s *Store) DialogPinsPeerSnapshot(ctx context.Context, ownerID int64, now time.Time) (DialogPinsPeerSnapshot, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return DialogPinsPeerSnapshot{}, fmt.Errorf("begin dialog pins snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	rows, err := qtx.ListDialogPins(ctx, ownerID)
 	if err != nil {
 		return DialogPinsPeerSnapshot{}, fmt.Errorf("list dialog pins: %w", err)
@@ -181,7 +181,7 @@ type dialogsPageParams struct {
 }
 
 func (s *Store) dialogsPageWithPinsGenerated(ctx context.Context, params dialogsPageParams) ([]db.DialogsCursorPageWithPinsRow, error) {
-	q := db.New(customPlanDB{s.pool})
+	q := db.New(customPlanDB{s.rawDB()})
 	if params.offsetID == 0 && params.offsetPeerType == 0 {
 		first, err := q.DialogsFirstPageWithPins(ctx, db.DialogsFirstPageWithPinsParams{
 			OwnerID: params.ownerID, ExcludePinned: params.excludePinned,
@@ -323,8 +323,8 @@ func (s *Store) ReorderDialogPins(ctx context.Context, ownerID int64, order []Di
 	return changed, nil
 }
 
-func (s *Store) beginDialogPinMutation(ctx context.Context, ownerID int64) (pgx.Tx, *db.Queries, error) {
-	tx, err := s.pool.Begin(ctx)
+func (s *Store) beginDialogPinMutation(ctx context.Context, ownerID int64) (Tx, Querier, error) {
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("begin dialog pin mutation: %w", err)
 	}
@@ -335,10 +335,10 @@ func (s *Store) beginDialogPinMutation(ctx context.Context, ownerID int64) (pgx.
 	if s.dialogPinMutationHook != nil {
 		s.dialogPinMutationHook()
 	}
-	return tx, s.q.WithTx(tx), nil
+	return tx, s.queriesForTx(tx), nil
 }
 
-func loadDialogPins(ctx context.Context, qtx *db.Queries, ownerID int64) ([]DialogPinPeer, error) {
+func loadDialogPins(ctx context.Context, qtx Querier, ownerID int64) ([]DialogPinPeer, error) {
 	rows, err := qtx.ListDialogPins(ctx, ownerID)
 	if err != nil {
 		return nil, fmt.Errorf("list dialog pins for mutation: %w", err)
@@ -353,7 +353,7 @@ func loadDialogPins(ctx context.Context, qtx *db.Queries, ownerID int64) ([]Dial
 	return peers, nil
 }
 
-func dialogPinAccessiblePeers(ctx context.Context, qtx *db.Queries, ownerID int64, peers []DialogPinPeer, now time.Time) (map[DialogPinPeer]bool, error) {
+func dialogPinAccessiblePeers(ctx context.Context, qtx Querier, ownerID int64, peers []DialogPinPeer, now time.Time) (map[DialogPinPeer]bool, error) {
 	out := make(map[DialogPinPeer]bool, len(peers))
 	var userIDs, chatIDs, channelIDs []int64
 	for _, peer := range peers {
@@ -472,7 +472,7 @@ func sameDialogPinOrder(a, b []DialogPinPeer) bool {
 	return slices.Equal(a, b)
 }
 
-func finishDialogPinMutation(ctx context.Context, tx pgx.Tx, qtx *db.Queries, ownerID int64, order []DialogPinPeer, changed bool) error {
+func finishDialogPinMutation(ctx context.Context, tx Tx, qtx Querier, ownerID int64, order []DialogPinPeer, changed bool) error {
 	selfPeer := DialogPinPeer{PeerType: PeerTypeUser, PeerID: ownerID}
 	if dialogPinIndex(order, selfPeer) >= 0 {
 		if err := qtx.EnsureSelfDialogForOwner(ctx, ownerID); err != nil {

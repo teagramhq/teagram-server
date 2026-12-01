@@ -382,7 +382,7 @@ func (s *Store) Notify(ctx context.Context, channel, payload string) error {
 	// same deadline instead of extending it by five seconds per recipient.
 	notifyCtx, cancel := context.WithTimeout(ctx, notificationTimeout)
 	defer cancel()
-	if _, err := s.pool.Exec(notifyCtx, `SELECT pg_notify($1, $2)`, channel, payload); err != nil {
+	if _, err := s.rawDB().Exec(notifyCtx, `SELECT pg_notify($1, $2)`, channel, payload); err != nil {
 		return fmt.Errorf("notify %s: %w", channel, err)
 	}
 	return nil
@@ -618,7 +618,7 @@ func connectAndListen(ctx context.Context, dsn string) (*pgx.Conn, error) {
 	}
 	for _, ch := range []string{ChannelUpdates, ChannelTyping, ChannelEvict, ChannelPost, ChannelEncryption, ChannelStatus, ChannelEncryptedMsg, ChannelReactions, ChannelPinned, ChannelDialogFilters, ChannelDialogPins, ChannelStickerSets} {
 		// ch is a constant channel identifier, never user input (no injection).
-		if _, err := conn.Exec(ctx, "LISTEN "+ch); err != nil {
+		if _, err := execRaw(ctx, conn, "LISTEN "+ch); err != nil {
 			_ = conn.Close(ctx) //nolint:errcheck // best-effort close on setup failure
 			return nil, fmt.Errorf("listen %s: %w", ch, err)
 		}
@@ -1429,7 +1429,7 @@ func statusReconcilePayloads(userID int64, viewerIDs []int64) []string {
 	return payloads
 }
 
-func notifyStatusReconcile(ctx context.Context, tx pgx.Tx, userID int64, viewerIDs ...int64) error {
+func notifyStatusReconcile(ctx context.Context, tx Tx, userID int64, viewerIDs ...int64) error {
 	if userID <= 0 {
 		return fmt.Errorf("notify status reconciliation: invalid owner %d", userID)
 	}
@@ -1708,7 +1708,7 @@ func WaitForNotificationListener(ctx context.Context, s *Store, n int) error {
 	deadline := time.Now().Add(timeout)
 	for {
 		var got int
-		err := s.pool.QueryRow(ctx,
+		err := s.rawDB().QueryRow(ctx,
 			`SELECT count(*) FROM pg_stat_activity
 			 WHERE datname = current_database()
 			   AND wait_event_type = 'Client'

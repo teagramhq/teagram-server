@@ -35,7 +35,7 @@ func (s *Store) PeerSettingsForViewer(ctx context.Context, ownerID int64, peer P
 		return PeerSettingsSnapshot{}, false, nil
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -45,7 +45,7 @@ func (s *Store) PeerSettingsForViewer(ctx context.Context, ownerID int64, peer P
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
 	snapshot := PeerSettingsSnapshot{}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	finish := func(found bool) (PeerSettingsSnapshot, bool, error) {
 		if err := tx.Commit(ctx); err != nil {
 			return PeerSettingsSnapshot{}, false, fmt.Errorf("commit peer settings snapshot: %w", err)
