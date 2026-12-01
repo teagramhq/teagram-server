@@ -159,38 +159,54 @@ jobs:
           gomips: softfloat
           emulator: qemu-mipsel
 
-  ops-route-mips-smoke-failure:
-    name: 'ops: route-mips-smoke-failure'
-    if: >-
-      ${{
-        !cancelled() &&
-        github.event_name == 'push' &&
-        github.ref == 'refs/heads/main' &&
-        (
-          (needs.build-linux-mips.outputs.smoke_result != '' &&
-           needs.build-linux-mips.outputs.smoke_result != 'passed') ||
-          (needs.build-linux-mipsle.outputs.smoke_result != '' &&
-           needs.build-linux-mipsle.outputs.smoke_result != 'passed')
-        )
-      }}
+  ops-publish-mips-smoke-results:
+    name: 'ops: publish-mips-smoke-results'
+    if: ${{ !cancelled() }}
     needs:
       - build-linux-mips
       - build-linux-mipsle
     runs-on: ubuntu-26.04
-    continue-on-error: ${{ github.event_name == 'push' }}
+    continue-on-error: true
     timeout-minutes: 5
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Route MIPS startup smoke failure from main
+      - name: Record MIPS startup smoke results
         env:
           MIPS_SMOKE_RESULT: ${{ needs.build-linux-mips.outputs.smoke_result }}
           MIPSLE_SMOKE_RESULT: ${{ needs.build-linux-mipsle.outputs.smoke_result }}
-        run: bash .github/scripts/route-main-mips-smoke-failure.sh
+          MIPS_BUILD_RESULT: ${{ needs.build-linux-mips.result }}
+          MIPSLE_BUILD_RESULT: ${{ needs.build-linux-mipsle.result }}
+        run: |
+          set -euo pipefail
+          result_file="$RUNNER_TEMP/mips-smoke-results/results.txt"
+          mkdir -p "$(dirname "$result_file")"
+          normalize_result() {
+            case "${1:-}" in
+              passed|failed|timed-out|unavailable) printf '%s' "$1" ;;
+              *) printf '%s' not-run ;;
+            esac
+          }
+          normalize_build_result() {
+            case "${1:-}" in
+              success|failure|cancelled|skipped) printf '%s' "$1" ;;
+              *) printf '%s' unknown ;;
+            esac
+          }
+          printf 'mips=%s\nmipsle=%s\nmips_build=%s\nmipsle_build=%s\ncommit=%s\n' \
+            "$(normalize_result "$MIPS_SMOKE_RESULT")" \
+            "$(normalize_result "$MIPSLE_SMOKE_RESULT")" \
+            "$(normalize_build_result "$MIPS_BUILD_RESULT")" \
+            "$(normalize_build_result "$MIPSLE_BUILD_RESULT")" \
+            "$GITHUB_SHA" > "$result_file"
+
+      - name: Upload MIPS startup smoke results
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: mips-smoke-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mips-smoke-results/results.txt
+          if-no-files-found: error
+          retention-days: 7
 
   check-sticker-license:
     name: 'check: sticker-license'

@@ -359,42 +359,51 @@ class ActionsCachePolicyTests(unittest.TestCase):
             action,
         )
 
-    def test_main_mips_smoke_failure_is_advisory_and_routes_independently(self) -> None:
+    def test_main_mips_smoke_ticket_route_is_a_separate_workflow(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        route_job = re.search(
-            r"(?ms)^  ops-route-mips-smoke-failure:\n"
+        publish_job = re.search(
+            r"(?ms)^  ops-publish-mips-smoke-results:\n"
             r"(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
             workflow,
         )
-        self.assertIsNotNone(route_job, "main MIPS smoke routing job is missing")
-        route_body = route_job.group("body")
-        self.assertIn("name: 'ops: route-mips-smoke-failure'", route_body)
-        self.assertIn("github.event_name == 'push'", route_body)
-        self.assertIn("github.ref == 'refs/heads/main'", route_body)
-        self.assertIn("continue-on-error: ${{ github.event_name == 'push' }}", route_body)
-        self.assertIn("needs.build-linux-mips.outputs.smoke_result", route_body)
-        self.assertIn("needs.build-linux-mipsle.outputs.smoke_result", route_body)
-        self.assertIn("route-main-mips-smoke-failure.sh", route_body)
-
-        route_if = re.search(
-            r"(?ms)^    if: >-\n(?P<body>.*?)(?=^    continue-on-error:|\Z)",
-            route_body,
+        self.assertIsNotNone(publish_job, "MIPS smoke result publisher is missing")
+        publish_body = publish_job.group("body")
+        self.assertIn("name: 'ops: publish-mips-smoke-results'", publish_body)
+        self.assertIn("needs.build-linux-mips.outputs.smoke_result", publish_body)
+        self.assertIn("needs.build-linux-mipsle.outputs.smoke_result", publish_body)
+        self.assertIn("needs.build-linux-mips.result", publish_body)
+        self.assertIn("needs.build-linux-mipsle.result", publish_body)
+        self.assertIn("actions/upload-artifact@v7.0.1", publish_body)
+        self.assertIn(
+            "mips-smoke-results-${{ github.run_id }}-${{ github.run_attempt }}",
+            publish_body,
         )
-        self.assertIsNotNone(route_if, "MIPS smoke route condition is missing")
-        route_condition = route_if.group("body")
-        self.assertIn("!cancelled()", route_condition)
-        self.assertIn("||", route_condition)
-        self.assertNotIn("needs.build-linux-mips.result == 'success'", route_condition)
-        self.assertNotIn("needs.build-linux-mipsle.result == 'success'", route_condition)
+        self.assertIn("continue-on-error: true", publish_body)
 
         ci_job = re.search(
             r"(?ms)^  ci:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
             workflow,
         )
         self.assertIsNotNone(ci_job, "missing CI aggregate job")
-        self.assertNotIn("ops-route-mips-smoke-failure", ci_job.group("body"))
+        self.assertNotIn("ops-publish-mips-smoke-results", ci_job.group("body"))
+
+        route_workflow = (WORKFLOW.parent / "mips-smoke-ticket-route.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("workflows: [CI]", route_workflow)
+        self.assertIn("types: [completed]", route_workflow)
+        self.assertIn("branches: [main]", route_workflow)
+        self.assertIn("workflow_run.conclusion == 'success'", route_workflow)
+        self.assertIn("workflow_run.conclusion == 'failure'", route_workflow)
+        self.assertIn("workflow_run.event == 'push'", route_workflow)
+        self.assertIn("workflow_run.head_branch == 'main'", route_workflow)
+        self.assertIn("github.event.workflow_run.id", route_workflow)
+        self.assertIn("github.event.workflow_run.run_attempt", route_workflow)
+        self.assertIn("route-main-mips-smoke-failure.sh", route_workflow)
+        self.assertNotIn("continue-on-error", route_workflow)
 
         deploy_workflow = (WORKFLOW.parent / "deploy.yml").read_text(encoding="utf-8")
+        self.assertIn("workflows: [CI]", deploy_workflow)
         deploy_job = re.search(
             r"(?ms)^  deploy-server:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
             deploy_workflow,

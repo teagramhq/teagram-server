@@ -1,0 +1,46 @@
+name: 'CI: MIPS smoke ticket route'
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  route-mips-smoke-failure:
+    name: 'ops: route-mips-smoke-failure'
+    if: >-
+      ${{
+        (github.event.workflow_run.conclusion == 'success' ||
+         github.event.workflow_run.conclusion == 'failure') &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main'
+      }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Download MIPS startup smoke results from CI
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: mips-smoke-results-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+          path: ${{ runner.temp }}/mips-smoke-results
+          repository: ${{ github.repository }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Route a main MIPS startup smoke failure
+        env:
+          MIPS_SMOKE_RESULTS_FILE: ${{ runner.temp }}/mips-smoke-results/results.txt
+        run: bash .github/scripts/route-main-mips-smoke-failure.sh

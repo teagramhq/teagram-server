@@ -115,6 +115,29 @@ class LinuxQemuSmokeTests(unittest.TestCase):
             timeout=5,
         )
 
+    def run_ticket_route_from_artifact(
+        self, contents: str
+    ) -> subprocess.CompletedProcess[str]:
+        temporary = tempfile.TemporaryDirectory(prefix="mips-smoke-results-")
+        self.addCleanup(temporary.cleanup)
+        result_file = Path(temporary.name) / "results.txt"
+        result_file.write_text(contents, encoding="utf-8")
+        env = os.environ.copy()
+        env.update(
+            {
+                "GITHUB_SHA": COMMIT,
+                "MIPS_SMOKE_RESULTS_FILE": str(result_file),
+            }
+        )
+        return subprocess.run(
+            ["bash", str(ROUTE_SCRIPT)],
+            check=False,
+            capture_output=True,
+            env=env,
+            text=True,
+            timeout=5,
+        )
+
     def test_main_smoke_failure_emits_the_ticket_route(self) -> None:
         result = self.run_ticket_route("timed-out", "passed")
 
@@ -142,6 +165,63 @@ class LinuxQemuSmokeTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("::error::", result.stdout)
+
+    def test_artifact_smoke_failure_fails_the_separate_route_workflow(self) -> None:
+        result = self.run_ticket_route_from_artifact(
+            f"mips=timed-out\nmipsle=passed\nmips_build=success\n"
+            f"mipsle_build=success\ncommit={COMMIT}\n"
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::mips-smoke failed", result.stdout)
+        self.assertIn("mips: timed-out; mipsle: passed", result.stdout)
+        self.assertIn(f"checked-out commit: {COMMIT}", result.stdout)
+
+    def test_passing_artifact_does_not_fail_the_route_workflow(self) -> None:
+        result = self.run_ticket_route_from_artifact(
+            f"mips=passed\nmipsle=passed\nmips_build=success\n"
+            f"mipsle_build=success\ncommit={COMMIT}\n"
+        )
+
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn("::error::", result.stdout)
+
+    def test_incomplete_artifact_fails_closed(self) -> None:
+        result = self.run_ticket_route_from_artifact(f"mips=passed\ncommit={COMMIT}\n")
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(
+            "::error::MIPS smoke result artifact is incomplete", result.stdout
+        )
+
+    def test_smoke_failure_routes_when_other_target_build_fails(self) -> None:
+        result = self.run_ticket_route_from_artifact(
+            f"mips=not-run\nmipsle=timed-out\nmips_build=failure\n"
+            f"mipsle_build=success\ncommit={COMMIT}\n"
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("mips: not-run; mipsle: timed-out", result.stdout)
+
+    def test_build_failure_without_a_smoke_failure_does_not_route_a_smoke_ticket(
+        self,
+    ) -> None:
+        result = self.run_ticket_route_from_artifact(
+            f"mips=not-run\nmipsle=passed\nmips_build=failure\n"
+            f"mipsle_build=success\ncommit={COMMIT}\n"
+        )
+
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn("::error::", result.stdout)
+
+    def test_missing_smoke_result_after_a_successful_build_fails_closed(self) -> None:
+        result = self.run_ticket_route_from_artifact(
+            f"mips=not-run\nmipsle=passed\nmips_build=success\n"
+            f"mipsle_build=success\ncommit={COMMIT}\n"
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("mips: not-run; mipsle: passed", result.stdout)
 
 
 if __name__ == "__main__":
