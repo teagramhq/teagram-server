@@ -403,8 +403,11 @@ func (tx *Tx) Commit() error {
 	tx.contextMu.Lock()
 	if err := tx.ctx.Err(); err != nil {
 		rollbackErr := tx.tx.Rollback()
+		if tx.recordError != nil {
+			tx.recordError(rollbackErr)
+		}
 		tx.contextMu.Unlock()
-		tx.finish(rollbackErr)
+		tx.finish(nil)
 		return err
 	}
 	err := tx.tx.Commit()

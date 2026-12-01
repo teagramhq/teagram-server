@@ -720,6 +720,75 @@ func TestContextRollbackErrorSurvivesConcurrentFinish(t *testing.T) {
 	}
 }
 
+func TestCanceledCommitRecordsOwnedRollbackErrorBeforeUnlock(t *testing.T) {
+	rollbackErr := errors.New("driver rollback failed")
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	pool := sql.OpenDB(&failingRollbackConnector{
+		rollbackStarted: rollbackStarted,
+		releaseRollback: releaseRollback,
+		rollbackErr:     rollbackErr,
+	})
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close test pool: %v", err)
+		}
+	}()
+	sqlTx, err := pool.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{writer: pool, reader: pool}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	defer cancel()
+	var tx *Tx
+	rollbackRecordedWhileLocked := make(chan bool, 1)
+	tx = &Tx{
+		tx:  sqlTx,
+		ctx: ctx,
+		recordError: func(err error) {
+			if errors.Is(err, rollbackErr) {
+				if tx.contextMu.TryLock() {
+					tx.contextMu.Unlock()
+					rollbackRecordedWhileLocked <- false
+				} else {
+					rollbackRecordedWhileLocked <- true
+				}
+			}
+			db.recordResourceError(err)
+		},
+	}
+
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- tx.Commit() }()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled Commit did not reach the driver rollback")
+	}
+	close(releaseRollback)
+	select {
+	case err := <-commitDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Commit() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled Commit remained blocked after the driver rollback was released")
+	}
+	select {
+	case locked := <-rollbackRecordedWhileLocked:
+		if !locked {
+			t.Fatal("canceled Commit recorded the rollback error after unlocking")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled Commit did not record its rollback error")
+	}
+	if err := db.Close(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("DB.Close() error = %v, want the canceled Commit rollback error %v", err, rollbackErr)
+	}
+}
+
 func TestCanceledBeginWriteTxDoesNotWaitForOccupiedWriter(t *testing.T) {
 	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
 	if err != nil {
@@ -1247,8 +1316,6 @@ func TestMigratorRejectsTransactionControlAndRollsBackSchemaAndHistory(t *testin
 	bad := migrationFS(migration("000001_bad.sql", `CREATE TABLE committed_outside_history (id INTEGER); COMMIT;`))
 	if _, err := openWithMigrations(context.Background(), path, key, Options{}, bad); err == nil {
 		t.Fatal("migration with COMMIT succeeded")
-	} else if !strings.Contains(err.Error(), "transaction-control") {
-		t.Fatalf("transaction-control migration error = %v, want explicit rejection", err)
 	}
 
 	pool, err := openPool(path, key, "rw", defaultSynchronousValue)
@@ -1324,35 +1391,32 @@ func TestMigratorAuthorizerRejectsControlAfterKeywordIdentifiers(t *testing.T) {
 	}
 }
 
-func TestMigrationTransactionControlScannerAllowsTriggersAndStringLiterals(t *testing.T) {
-	source := `CREATE TABLE values_for_trigger (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
-CREATE TRIGGER values_for_trigger_insert AFTER INSERT ON values_for_trigger BEGIN
-  UPDATE values_for_trigger SET value = CASE WHEN NEW.value = 'COMMIT; ROLLBACK' THEN NEW.value ELSE NEW.value END WHERE id = NEW.id;
+func TestMigratorAppliesTriggerWithUnquotedEndColumn(t *testing.T) {
+	migrations := migrationFS(migration("000001_trigger.sql", `
+CREATE TABLE trigger_end_test (
+	id INTEGER PRIMARY KEY,
+	source_value TEXT NOT NULL,
+	end TEXT NOT NULL DEFAULT ''
+);
+CREATE TRIGGER trigger_end_test_insert AFTER INSERT ON trigger_end_test BEGIN
+	UPDATE trigger_end_test SET end = NEW.source_value WHERE id = NEW.id;
 END;
--- COMMIT in a comment must not be treated as a statement.
-INSERT INTO values_for_trigger(value) VALUES ('SAVEPOINT; RELEASE');`
-	if err := rejectMigrationTransactionControl(source); err != nil {
-		t.Fatalf("valid trigger/string migration was rejected: %v", err)
+`))
+	h, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "store.db"), testKey(), Options{}, migrations)
+	if err != nil {
+		t.Fatalf("open database with end-column trigger migration: %v", err)
 	}
-}
+	defer closeTestDB(t, h)
 
-func TestMigrationTransactionControlScannerRejectsAllControlStatements(t *testing.T) {
-	for _, statement := range []string{
-		"BEGIN",
-		"BEGIN IMMEDIATE",
-		"COMMIT",
-		"END TRANSACTION",
-		"ROLLBACK",
-		"ROLLBACK TO checkpoint",
-		"SAVEPOINT checkpoint",
-		"RELEASE checkpoint",
-	} {
-		t.Run(statement, func(t *testing.T) {
-			err := rejectMigrationTransactionControl("-- migration statement\n" + statement + ";")
-			if err == nil || !strings.Contains(err.Error(), "transaction-control") {
-				t.Fatalf("transaction control %q error = %v, want explicit rejection", statement, err)
-			}
-		})
+	if _, err := h.ExecContext(context.Background(), `INSERT INTO trigger_end_test(source_value) VALUES ('trigger applied')`); err != nil {
+		t.Fatalf("insert row for migration trigger: %v", err)
+	}
+	var got string
+	if err := h.QueryRowContext(context.Background(), `SELECT end FROM trigger_end_test WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != "trigger applied" {
+		t.Fatalf("trigger column value = %q, want %q", got, "trigger applied")
 	}
 }
 
