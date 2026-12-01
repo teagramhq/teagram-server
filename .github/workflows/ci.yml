@@ -395,6 +395,9 @@ jobs:
       - name: Test Actions cache write policy
         run: python3 .github/scripts/test_actions_cache_policy.py
 
+      - name: Test Linux QEMU smoke timeouts and routing
+        run: python3 .github/scripts/test_linux_qemu_smoke.py
+
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: go.mod
