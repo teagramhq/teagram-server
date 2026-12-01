@@ -229,7 +229,7 @@ func runWorker(input []byte) (workerResult, error) {
 	cpuSeconds := float64(rusage.Utime.Sec) + float64(rusage.Utime.Usec)/1e6 + float64(rusage.Stime.Sec) + float64(rusage.Stime.Usec)/1e6
 	return workerResult{
 		cpuSeconds:   cpuSeconds,
-		peakRSSBytes: rusage.Maxrss * 1024,
+		peakRSSBytes: resourceMaxRSSBytes(rusage.Maxrss),
 		fdCount:      proc.fdCount,
 		runtimeFDs:   proc.runtimeFDs,
 		oomScoreAdj:  proc.oomScoreAdj,
@@ -241,6 +241,10 @@ type workerProc struct {
 	fdCount     int
 	runtimeFDs  int
 	oomScoreAdj int
+}
+
+func resourceMaxRSSBytes[T ~int32 | ~int64](maxrss T) int64 {
+	return int64(maxrss) * 1024
 }
 
 func inspectWorker(pid int) (workerProc, error) {
