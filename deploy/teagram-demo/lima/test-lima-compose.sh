@@ -296,6 +296,7 @@ if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.
   && grep -Fq '/run/teagram-demo-stack-started-at' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'start_oom_event_monitor' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'record-oom-events.sh' "$SCRIPT_DIR/install-egress-isolation.sh" \
+  && grep -Fq 'oom-event-monitor-control.py' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'oom-events.log' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'respawn_max=0' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'need teagram-demo-egress' "$SCRIPT_DIR/install-egress-isolation.sh" \
@@ -313,6 +314,11 @@ import sys
 
 
 installer = Path(sys.argv[1]).read_text(encoding="utf-8")
+openrc_stack = installer.split('cat >"$temp_file" <<\'OPENRC\'\n', 2)[2].split(
+    "\nOPENRC", 1
+)[0]
+if "rm -f /run/teagram-demo-stack-oom-monitor.pid" in openrc_stack:
+    raise SystemExit("OpenRC must preserve the monitor PID for safe stale-process cleanup")
 supervisor = installer.split("stack_supervise() {", 1)[1].split(
     "\n}\n\ninstall_openrc_services()", 1
 )[0]
@@ -343,7 +349,8 @@ else
   not_ok 'Lima egress threat model is listed with the firewall files'
 fi
 
-for script in test-startup-memory.sh verify-runtime.sh record-oom-events.sh; do
+for script in test-startup-memory.sh verify-runtime.sh record-oom-events.sh \
+  record-oom-events.py oom-event-monitor-control.py; do
   if [[ -x "$SCRIPT_DIR/$script" ]]; then
     ok "Lima memory check is executable: $script"
   else
@@ -406,25 +413,13 @@ RUNTIME_MEMINFO=$RUNTIME_FIXTURE/meminfo
 RUNTIME_EVENT_SINCE_FILE=$RUNTIME_FIXTURE/events-since
 RUNTIME_EVENT_LOG=$RUNTIME_FIXTURE/oom-events.log
 RUNTIME_EVENT_MONITOR_PID_FILE=$RUNTIME_FIXTURE/oom-events.pid
+RUNTIME_EVENT_MONITOR_CONTROL=$MEMORY_TEST_BIN/oom-event-monitor-control.py
 mkdir -p "$MEMORY_TEST_BIN" "$RUNTIME_PROC_ROOT" "$RUNTIME_CGROUP_ROOT"
 cat > "$MEMORY_TEST_BIN/docker" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
 scenario=${TEAGRAM_TEST_MEMORY_CHECK:?}
-if [[ ${1:-} == events ]]; then
-  if [[ " $* " != *" --filter label=com.docker.compose.project=runtime-test "* \
-    || " $* " != *" --filter event=oom "* \
-    || " $* " != *" --since "* ]]; then
-    printf 'runtime OOM event query omitted required filters or cursor: %s\n' "$*" >&2
-    exit 64
-  fi
-  if [[ $scenario == runtime-oom-recorder ]]; then
-    printf 'OOM container-teagramd\n'
-  fi
-  exit 0
-fi
-
 if [[ ${1:-} == compose ]]; then
   action=
   for argument in "$@"; do
@@ -478,6 +473,16 @@ if [[ ${1:-} == inspect ]]; then
         health=starting
       fi
     fi
+    if [[ $scenario == runtime-stalled-final-inspection && $service == teagramd ]]; then
+      count_file=${TEAGRAM_TEST_RUNTIME_FIXTURE:?}/stall-inspect-count-$service
+      count=0
+      [[ ! -r $count_file ]] || read -r count < "$count_file"
+      count=$((count + 1))
+      printf '%s\n' "$count" > "$count_file"
+      if ((count >= 2)); then
+        sleep 30
+      fi
+    fi
     printf '%s %s %s %s %s %s\n' \
       "$status" "$exit_code" "$oom_killed" "$limit" "$pid" "$health"
     exit 0
@@ -518,6 +523,69 @@ printf 'unexpected docker invocation: %s\n' "$*" >&2
 exit 64
 EOF
 chmod 755 "$MEMORY_TEST_BIN/docker"
+cat > "$RUNTIME_EVENT_MONITOR_CONTROL" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+[[ ${1:-} == check && ${TEAGRAM_TEST_MEMORY_CHECK:?} != runtime-event-monitor-dead ]]
+EOF
+chmod 755 "$RUNTIME_EVENT_MONITOR_CONTROL"
+EVENT_MONITOR_TEST_BIN=$TMP_DIR/oom-monitor-test-bin
+mkdir -p "$EVENT_MONITOR_TEST_BIN"
+cat > "$EVENT_MONITOR_TEST_BIN/docker-events-server.py" <<'PY'
+#!/usr/bin/env python3
+import json
+import socket
+import sys
+import time
+from urllib.parse import parse_qs, urlsplit
+
+
+socket_path, scenario = sys.argv[1:]
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(socket_path)
+listener.listen(1)
+connection, _ = listener.accept()
+request = b""
+while b"\r\n\r\n" not in request:
+    chunk = connection.recv(4096)
+    if not chunk:
+        raise SystemExit("recorder closed before sending its Docker events request")
+    request += chunk
+request_line = request.split(b"\r\n", 1)[0].decode("ascii")
+parts = request_line.split()
+if len(parts) != 3 or parts[0] != "GET":
+    raise SystemExit(f"unexpected Docker events request: {request_line}")
+query = parse_qs(urlsplit(parts[1]).query)
+filters = json.loads(query.get("filters", ["{}"])[0])
+expected_filters = {
+    "type": ["container"],
+    "event": ["oom"],
+    "label": ["com.docker.compose.project=runtime-test"],
+}
+if parts[1].split("?", 1)[0] != "/events" or filters != expected_filters \
+        or query.get("since") != ["2026-12-01T00:00:00Z"]:
+    raise SystemExit(f"unexpected Docker events filter: {parts[1]}")
+if scenario == "recorder-stalls":
+    while connection.recv(4096):
+        pass
+    raise SystemExit(0)
+event = {
+    "Type": "container",
+    "Action": "oom",
+    "Actor": {"ID": "container-id", "Attributes": {"name": "container-teagramd"}},
+}
+body = json.dumps(event).encode("utf-8") + b"\n"
+connection.sendall(
+    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+    b"Transfer-Encoding: chunked\r\n\r\n"
+    + f"{len(body):X}\r\n".encode("ascii")
+    + body
+    + b"\r\n"
+)
+while connection.recv(4096):
+    time.sleep(0.01)
+PY
+chmod 755 "$EVENT_MONITOR_TEST_BIN/docker-events-server.py"
 
 runtime_pid() {
   case "$1" in
@@ -558,21 +626,36 @@ prepare_runtime_memory_fixture() {
   done
   printf 'MemTotal: 1048576 kB\nMemAvailable: %s kB\n' "$available_kib" > "$RUNTIME_MEMINFO"
   printf '2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_SINCE_FILE"
-  printf 'START 2026-12-01T00:00:00Z\nMONITOR 2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_LOG"
-  printf '%s\n' "$$" > "$RUNTIME_EVENT_MONITOR_PID_FILE"
+  printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z\nMONITOR 2026-12-01T00:00:00Z\n' \
+    > "$RUNTIME_EVENT_LOG"
+  printf '41007 00000000-0000-0000-0000-000000000001\n' > "$RUNTIME_EVENT_MONITOR_PID_FILE"
   case "$scenario" in
     runtime-oom-event-recovered) printf 'OOM container-teagramd\n' >> "$RUNTIME_EVENT_LOG" ;;
     runtime-event-gap) printf 'GAP event stream exited\n' >> "$RUNTIME_EVENT_LOG" ;;
-    runtime-event-no-monitor) printf 'START 2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_LOG" ;;
-    runtime-event-stale) printf 'START 2026-11-30T00:00:00Z\nMONITOR 2026-11-30T00:00:00Z\n' > "$RUNTIME_EVENT_LOG" ;;
+    runtime-event-no-monitor)
+      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_LOG"
+      ;;
+    runtime-event-no-ready)
+      printf 'START 2026-12-01T00:00:00Z\nMONITOR 2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_LOG"
+      ;;
+    runtime-event-stale)
+      printf 'START 2026-11-30T00:00:00Z\nREADY 2026-11-30T00:00:00Z\nMONITOR 2026-11-30T00:00:00Z\n' \
+        > "$RUNTIME_EVENT_LOG"
+      ;;
     runtime-event-monitor-stale)
-      printf 'START 2026-12-01T00:00:00Z\nMONITOR 2026-11-30T00:00:00Z\n' > "$RUNTIME_EVENT_LOG"
+      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z\nMONITOR 2026-11-30T00:00:00Z\n' \
+        > "$RUNTIME_EVENT_LOG"
+      ;;
+    runtime-event-monitor-dead)
+      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z\nMONITOR 2026-12-01T00:00:00Z\n' \
+        > "$RUNTIME_EVENT_LOG"
       ;;
   esac
 }
 
 run_verify_runtime_case() {
-  local scenario=$1 expected=$2 available_kib=${3:-200000} output=$TMP_DIR/verify-runtime-$1.out status
+  local scenario=$1 expected=$2 available_kib=${3:-200000} timeout_seconds=${4:-180}
+  local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS
   prepare_runtime_memory_fixture "$scenario" "$available_kib"
   if PATH="$MEMORY_TEST_BIN:$PATH" \
     TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
@@ -583,6 +666,8 @@ run_verify_runtime_case() {
     TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE="$RUNTIME_EVENT_SINCE_FILE" \
     TEAGRAM_DEMO_TEST_OOM_EVENT_LOG="$RUNTIME_EVENT_LOG" \
     TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE="$RUNTIME_EVENT_MONITOR_PID_FILE" \
+    TEAGRAM_DEMO_TEST_EVENT_MONITOR_CONTROL="$RUNTIME_EVENT_MONITOR_CONTROL" \
+    TEAGRAM_DEMO_TEST_READY_TIMEOUT_SECONDS="$timeout_seconds" \
     TEAGRAM_DEMO_MEMORY_SCENARIO=runtime-test \
     TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
     "$SCRIPT_DIR/verify-runtime.sh" > "$output" 2>&1; then
@@ -604,6 +689,14 @@ run_verify_runtime_case() {
       ok 'verify-runtime waits for delayed migration and service readiness'
     else
       not_ok 'verify-runtime waits for delayed migration and service readiness'
+      cat "$output" >&2
+    fi
+  elif [[ $scenario == runtime-stalled-final-inspection ]]; then
+    if ((status != 0 && SECONDS - started <= timeout_seconds + 2)) \
+      && grep -Fq "$expected" "$output"; then
+      ok 'verify-runtime bounds stalled Docker inspection by its deadline'
+    else
+      not_ok 'verify-runtime bounds stalled Docker inspection by its deadline'
       cat "$output" >&2
     fi
   elif ((status != 0)) && grep -Fq "$expected" "$output"; then
@@ -639,26 +732,62 @@ run_startup_memory_case() {
   fi
 }
 
-run_oom_event_recorder_case() {
-  local output=$TMP_DIR/oom-event-recorder.out status log=$RUNTIME_FIXTURE/recorder-test.log
-  printf 'START 2026-12-01T00:00:00Z\nMONITOR 2026-12-01T00:00:00Z\n' > "$log"
-  if PATH="$MEMORY_TEST_BIN:$PATH" \
-    TEAGRAM_TEST_MEMORY_CHECK=runtime-oom-recorder \
+run_oom_event_monitor_start_case() {
+  local scenario=$1 output=$TMP_DIR/oom-monitor-$1.out status
+  local since_file=$RUNTIME_FIXTURE/monitor-$scenario.since
+  local event_log=$RUNTIME_FIXTURE/monitor-$scenario.log
+  local pid_file=$RUNTIME_FIXTURE/monitor-$scenario.pid
+  local docker_socket=$RUNTIME_FIXTURE/docker-events-$scenario.sock docker_server_pid
+  printf '2026-12-01T00:00:00Z\n' > "$since_file"
+  printf 'START 2026-12-01T00:00:00Z\n' > "$event_log"
+  python3 "$EVENT_MONITOR_TEST_BIN/docker-events-server.py" "$docker_socket" "$scenario" \
+    > "$TMP_DIR/docker-events-$scenario.out" 2>&1 &
+  docker_server_pid=$!
+  for ((attempt = 0; attempt < 50; attempt++)); do
+    [[ -S $docker_socket ]] && break
+    sleep 0.1
+  done
+  if [[ ! -S $docker_socket ]]; then
+    not_ok 'OOM event test daemon started'
+    cat "$TMP_DIR/docker-events-$scenario.out" >&2
+    return
+  fi
+  if DOCKER_HOST="unix://$docker_socket" \
     TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
-    TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE="$RUNTIME_EVENT_SINCE_FILE" \
-    TEAGRAM_DEMO_TEST_OOM_EVENT_LOG="$log" \
-    "$SCRIPT_DIR/record-oom-events.sh" > "$output" 2>&1; then
+    TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE="$since_file" \
+    TEAGRAM_DEMO_TEST_OOM_EVENT_LOG="$event_log" \
+    TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE="$pid_file" \
+    TEAGRAM_DEMO_TEST_EVENT_CONNECT_TIMEOUT_SECONDS=5 \
+    TEAGRAM_DEMO_TEST_EVENT_PROBE_TIMEOUT_SECONDS=30 \
+    bash -c 'source "$1"; start_oom_event_monitor; printf "COMPOSE_STARTED\n"; sleep 0.1; stop_oom_event_monitor' \
+      test-oom-monitor "$SCRIPT_DIR/install-egress-isolation.sh" > "$output" 2>&1; then
     status=0
   else
     status=$?
   fi
-  if ((status == 0)) && grep -Fxq 'OOM container-teagramd' "$log"; then
-    ok 'OOM event recorder persists project OOM observations'
+  if [[ $scenario == recorder-live ]]; then
+    if ((status == 0)) && grep -Fxq 'READY 2026-12-01T00:00:00Z' "$event_log" \
+      && grep -Fxq 'MONITOR 2026-12-01T00:00:00Z' "$event_log" \
+      && grep -Fxq 'OOM container-teagramd' "$event_log" \
+      && grep -Fq 'COMPOSE_STARTED' "$output"; then
+      ok 'OOM monitor confirms and records its Docker event stream before Compose starts'
+    else
+      not_ok 'OOM monitor confirms and records its Docker event stream before Compose starts'
+      cat "$output" >&2
+      cat "$event_log" >&2
+    fi
+  elif ((status != 0)) && ! grep -Fq 'COMPOSE_STARTED' "$output" \
+    && grep -Fq 'did not confirm its subscription' "$output"; then
+    ok 'OOM monitor blocks Compose when its event connection never responds'
   else
-    not_ok 'OOM event recorder persists project OOM observations'
+    not_ok 'OOM monitor blocks Compose when its event connection never responds'
     cat "$output" >&2
-    cat "$log" >&2
+    cat "$event_log" >&2
   fi
+  wait "$docker_server_pid" || {
+    not_ok 'OOM event test daemon exited cleanly'
+    cat "$TMP_DIR/docker-events-$scenario.out" >&2
+  }
 }
 
 run_verify_runtime_case runtime-pass ''
@@ -666,8 +795,11 @@ run_verify_runtime_case runtime-delayed-start ''
 run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'
 run_verify_runtime_case runtime-event-gap 'FAIL startup-oom-events: event monitor continuity was interrupted'
 run_verify_runtime_case runtime-event-no-monitor 'FAIL startup-oom-events: no monitor startup record'
+run_verify_runtime_case runtime-event-no-ready 'FAIL startup-oom-events: Docker events subscription was not confirmed'
 run_verify_runtime_case runtime-event-stale 'FAIL startup-oom-events: record belongs to a different startup'
 run_verify_runtime_case runtime-event-monitor-stale 'FAIL startup-oom-events: event monitor record belongs to a different startup'
+run_verify_runtime_case runtime-event-monitor-dead 'FAIL startup-oom-events: event monitor identity is not live'
+run_verify_runtime_case runtime-stalled-final-inspection 'FAIL teagramd: docker inspect failed' 200000 5
 run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
 run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
 run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
@@ -676,7 +808,8 @@ run_startup_memory_case startup-pass ''
 run_startup_memory_case startup-oom-killed 'turnstile-egress: status=running running=true OOMKilled=true'
 run_startup_memory_case startup-oom-kill 'turnstile-egress: peak=10485760 bytes limit=41943040 bytes oom_kill=1'
 run_startup_memory_case startup-low-headroom 'turnstile-egress: peak=39845889 bytes limit=41943040 bytes oom_kill=0'
-run_oom_event_recorder_case
+run_oom_event_monitor_start_case recorder-live
+run_oom_event_monitor_start_case recorder-stalls
 
 python3 - "$SCRIPT_DIR/README.md" <<'PY'
 from pathlib import Path

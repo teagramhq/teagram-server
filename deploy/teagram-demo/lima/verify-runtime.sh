@@ -14,17 +14,20 @@ MEMINFO_FILE=${TEAGRAM_DEMO_TEST_MEMINFO_FILE:-/proc/meminfo}
 EVENT_SINCE_FILE=${TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE:-/run/teagram-demo-stack-started-at}
 EVENT_LOG_FILE=${TEAGRAM_DEMO_TEST_OOM_EVENT_LOG:-/var/lib/teagram-demo/lima/runtime/oom-events.log}
 EVENT_MONITOR_PID_FILE=${TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE:-/run/teagram-demo-stack-oom-monitor.pid}
+EVENT_MONITOR_CONTROL=${TEAGRAM_DEMO_TEST_EVENT_MONITOR_CONTROL:-$SCRIPT_DIR/oom-event-monitor-control.py}
 LONG_RUNNING_SERVICES=(postgres teagramd turnstile-egress haproxy edge cloudflared)
 ONE_SHOT_SERVICES=(migrate)
 MIN_HEADROOM_BYTES=$((2 * 1024 * 1024))
 MIN_AVAILABLE_KIB=$((100 * 1024))
-READY_TIMEOUT_SECONDS=180
+READY_TIMEOUT_SECONDS=${TEAGRAM_DEMO_TEST_READY_TIMEOUT_SECONDS:-180}
+RUNTIME_DEADLINE_SECONDS=$((SECONDS + READY_TIMEOUT_SECONDS))
 READY_POLL_SECONDS=2
 failures=0
 READINESS_FAILURE=''
 
 compose() {
-  env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
+  run_with_runtime_deadline env \
+    -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
     -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST \
     -u TG_AUTHKEY_ENC_KEY -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY \
     -u TEAGRAM_DEMO_IMAGE_REF \
@@ -33,13 +36,19 @@ compose() {
       --file "$COMPOSE_FILE" --project-name "$PROJECT_NAME" "$@"
 }
 
+run_with_runtime_deadline() {
+  local remaining=$((RUNTIME_DEADLINE_SECONDS - SECONDS - 2))
+  ((remaining > 0)) || return 124
+  timeout --kill-after=1 "$remaining" "$@"
+}
+
 fail() {
   printf 'FAIL %s: %s\n' "$1" "$2"
   failures=$((failures + 1))
 }
 
 wait_for_stack_ready() {
-  local started=$SECONDS deadline=$((SECONDS + READY_TIMEOUT_SECONDS))
+  local started=$SECONDS deadline=$RUNTIME_DEADLINE_SECONDS remaining sleep_for
   local service expected ids_output id state status exit_code oom_killed limit_bytes pid health
   local -a ids pending
 
@@ -59,7 +68,7 @@ wait_for_stack_ready() {
         pending+=("$service containers=${#ids[@]}")
         continue
       fi
-      if ! state=$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.HostConfig.Memory}} {{.State.Pid}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${ids[0]}" 2>/dev/null); then
+      if ! state=$(run_with_runtime_deadline docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.HostConfig.Memory}} {{.State.Pid}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${ids[0]}" 2>/dev/null); then
         pending+=("$service inspect=unavailable")
         continue
       fi
@@ -82,7 +91,7 @@ wait_for_stack_ready() {
         pending+=("$service containers=${#ids[@]}")
         continue
       fi
-      if ! state=$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.HostConfig.Memory}} {{.State.Pid}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${ids[0]}" 2>/dev/null); then
+      if ! state=$(run_with_runtime_deadline docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.HostConfig.Memory}} {{.State.Pid}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${ids[0]}" 2>/dev/null); then
         pending+=("$service inspect=unavailable")
         continue
       fi
@@ -101,7 +110,11 @@ wait_for_stack_ready() {
         "$((SECONDS - started))" "$READY_TIMEOUT_SECONDS"
       return 0
     fi
-    sleep "$READY_POLL_SECONDS"
+    remaining=$((deadline - SECONDS))
+    ((remaining > 0)) || break
+    sleep_for=$READY_POLL_SECONDS
+    ((sleep_for <= remaining)) || sleep_for=$remaining
+    sleep "$sleep_for"
   done
 
   READINESS_FAILURE="services not ready within ${READY_TIMEOUT_SECONDS} seconds: ${pending[*]}"
@@ -109,7 +122,8 @@ wait_for_stack_ready() {
 }
 
 check_startup_oom_record() {
-  local since first_record record monitor_pid first_line=1 monitor_seen=0 failure_count_before=$failures
+  local since first_record record monitor_pid='' monitor_token='' first_line=1 ready_seen=0
+  local monitor_seen=0 failure_count_before=$failures
   if [[ ! -r $EVENT_SINCE_FILE ]]; then
     fail startup-oom-events "startup timestamp is unavailable: $EVENT_SINCE_FILE"
     return
@@ -138,6 +152,13 @@ check_startup_oom_record() {
     fi
     [[ -n $record ]] || continue
     case "$record" in
+      'READY '*)
+        if [[ $record == "READY $since" ]]; then
+          ready_seen=1
+        else
+          fail startup-oom-events 'event subscription record belongs to a different startup'
+        fi
+        ;;
       'MONITOR '*)
         if [[ $record == "MONITOR $since" ]]; then
           monitor_seen=1
@@ -150,6 +171,10 @@ check_startup_oom_record() {
       *) fail startup-oom-events 'durable OOM record contains an invalid entry' ;;
     esac
   done < "$EVENT_LOG_FILE"
+  if ((ready_seen == 0)); then
+    fail startup-oom-events 'Docker events subscription was not confirmed'
+    return
+  fi
   if ((monitor_seen == 0)); then
     fail startup-oom-events 'no monitor startup record'
     return
@@ -158,9 +183,11 @@ check_startup_oom_record() {
     fail startup-oom-events 'event monitor pid file is unavailable'
     return
   fi
-  monitor_pid=$(<"$EVENT_MONITOR_PID_FILE")
-  if [[ ! $monitor_pid =~ ^[1-9][0-9]*$ ]] || ! kill -0 "$monitor_pid" 2>/dev/null; then
-    fail startup-oom-events 'event monitor is not running'
+  read -r monitor_pid monitor_token < "$EVENT_MONITOR_PID_FILE" || true
+  if [[ ! $monitor_pid =~ ^[1-9][0-9]*$ || ! $monitor_token =~ ^[0-9a-f-]{36}$ ]] \
+    || ! "$EVENT_MONITOR_CONTROL" check "$monitor_pid" "$monitor_token" \
+      >/dev/null 2>&1; then
+    fail startup-oom-events 'event monitor identity is not live'
     return
   fi
   if ((failures == failure_count_before)); then
@@ -207,7 +234,7 @@ check_service() {
     return
   fi
   id=${ids[0]}
-  if ! state=$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.HostConfig.Memory}} {{.State.Pid}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id"); then
+  if ! state=$(run_with_runtime_deadline docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.HostConfig.Memory}} {{.State.Pid}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id"); then
     fail "$service" 'docker inspect failed'
     return
   fi
@@ -251,8 +278,9 @@ check_service() {
     "$SCENARIO" "$service" "$status" "$health" "$peak" "$limit_bytes" "$headroom" "$oom_kill" "$oom_killed"
 }
 
-if ! command -v docker >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1; then
-  fail tools 'docker and awk are required'
+if ! command -v docker >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1 \
+  || ! command -v timeout >/dev/null 2>&1; then
+  fail tools 'docker, awk, and timeout are required'
 else
   if ! wait_for_stack_ready; then
     fail runtime-readiness "$READINESS_FAILURE"
