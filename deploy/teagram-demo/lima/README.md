@@ -73,7 +73,7 @@ The Lima Compose environment caps the server pool at `TG_PG_MAX_CONNS=3`.
 The rollout uses a short maintenance window: it stops the old teagramd before
 starting the new one, checks `/healthz`, and restarts the previous image if the
 new image fails. The two revisions never run together, so deploys do not need
-headroom for a second server. The 64 MiB `migrate` container runs while the
+headroom for a second server. The 128 MiB `migrate` container runs while the
 server is stopped. A 20-second, 9-client pgbench run sampled 43.82 MiB under
 the prior 56 MiB container limit; the Lima limit is 49 MiB, leaving 5.18 MiB
 above that sample. The local host is ARM64,
@@ -116,7 +116,7 @@ all uploads passed and `max`, `oom`, and `oom_kill` stayed at zero. On PR head
 44 MiB gate had peaks of 35.87, 36.16, and 40.22 MiB; each run reported
 `max=0`, `oom=0`, and `oom_kill=0` ([CI job 139612009143](https://github.com/teagramhq/teagram-server/actions/runs/45730687633/job/139612009143)).
 
-The long-running Lima stack uses 193 MiB of limits. `migrate` (64 MiB) is
+The long-running Lima stack uses 193 MiB of limits. `migrate` (128 MiB) is
 one-shot and outside the sum. The Lima host had 365 MiB available with the
 stack stopped, leaving 172 MiB after subtracting the configured long-running
 limits; the runtime check requires at least 100 MiB available after startup.
@@ -124,7 +124,7 @@ The Compose integration CI starts all seven pinned Lima services under their
 configured limits, captures the migration cgroup peak before its one-shot
 container exits, then records every running service's peak, cap, headroom, and
 OOM counters after first start, initial seed, reseed, and 15 seconds idle. The
-`real-client-browser-flow.yml` workflow has an opt-in `lima_memory_soak` input;
+`lima-memory-soak.yml` workflow (manual dispatch only) runs the same probe;
 its one-hour run repeats those checkpoints with the stack idle for 3,600
 seconds. Each checkpoint fails on a missing or failed service, any OOM kill,
 less than 2 MiB service headroom, or less than 100 MiB host `MemAvailable`.
@@ -140,7 +140,7 @@ reseeding, and again after one hour idle for the same per-container checks.
 | haproxy | 20 MiB | Pending CI run | Pending CI run | Pending CI run | Pending CI run |
 | edge (nginx) | 6 MiB | Pending CI run | Pending CI run | Pending CI run | Pending CI run |
 | cloudflared | 30 MiB | Pending CI run | Pending CI run | Pending CI run | Pending CI run |
-| migrate | 64 MiB | Pending CI run | Exited after first start | Exited after first start | Exited after first start |
+| migrate | 128 MiB | Pending CI run | Exited after first start | Exited after first start | Exited after first start |
 
 Each running-service cell reports `peak bytes / headroom bytes / oom_kill`; the
 migration cell reports its peak and headroom captured before the one-shot
