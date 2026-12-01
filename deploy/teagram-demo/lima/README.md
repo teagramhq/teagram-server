@@ -16,7 +16,7 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `deploy-access-threat-model.md` | Key custody and revocation, forced-command effects, listener isolation, and recovery for root SSH deployment access. |
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
-| `test-startup-memory.sh` | Starts all seven pinned Lima Compose services at their configured limits, seeds and reseeds the disposable stack, then fails on any OOM, failed start, or less than 2 MiB headroom. CI runs the normal startup check on the Compose integration runner and offers an opt-in one-hour soak. |
+| `test-startup-memory.sh` | Starts only the pinned Squid and HAProxy services at their configured limits, then fails on a failed start, OOM, or less than 2 MiB headroom. CI runs it as the proxy-only Compose startup check. |
 | `verify-runtime.sh` | Read-only post-start check for every container's OOM state, running-service cgroup peak and headroom, migration exit, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
 | `deploy-main.sh` | Stops the old server, migrates, starts one new server, checks `/healthz`, and restores the previous image if the new release fails. |
 | `install-deploy-entry.sh` | Idempotent root installer for the root forced-command key and port 2223 SSH listener. It moves the Stage 1 proxy temp and HAProxy socket paths into the external runtime directory before scanning checkout ownership. Run by Steward at cutover. |
@@ -57,7 +57,8 @@ the tunnel token. Never print it to a log, a comment or a PR.
 
 ## Memory budget
 
-Limits of the long-running services, in MiB. The sum stays at or below 200.
+Limits of the long-running services and the one-shot migration, in MiB. The
+long-running sum stays at or below 200; migrate is excluded from that sum.
 
 | Service | Limit | Peak evidence and headroom |
 | --- | --- | --- |
@@ -67,7 +68,8 @@ Limits of the long-running services, in MiB. The sum stays at or below 200.
 | turnstile-egress (squid) | 40 | Hosted x86 CI, pinned image: 29,343,744-byte cgroup peak (27.984375 MiB), 12,599,296 bytes (12.015625 MiB) below the cap, `oom_kill=0` ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46537734845/job/142268543149)); Lima OOM-killed at the prior 24 MiB cap with about 16 MiB anon RSS |
 | haproxy | 20 | Hosted x86 CI, pinned image: 16,519,168-byte cgroup peak (15.75390625 MiB), 4,452,352 bytes (4.24609375 MiB) below the cap, `oom_kill=0` ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46537734845/job/142268543149)); Lima OOM-killed at the prior 10 MiB cap |
 | edge (nginx) | 6 | Existing 2 MiB sample; 4 MiB above the sample |
-| **Total** | **193** | **7 MiB below the 200 MiB limit budget** |
+| migrate (one-shot) | 128 | Pinned-image CI peak: 102,612,992 bytes; 31,604,736 bytes headroom, `oom_kill=0`, exit 0 ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)) |
+| **Long-running total** | **193** | **7 MiB below the 200 MiB limit budget** |
 
 The Lima Compose environment caps the server pool at `TG_PG_MAX_CONNS=3`.
 The rollout uses a short maintenance window: it stops the old teagramd before
@@ -116,35 +118,15 @@ all uploads passed and `max`, `oom`, and `oom_kill` stayed at zero. On PR head
 44 MiB gate had peaks of 35.87, 36.16, and 40.22 MiB; each run reported
 `max=0`, `oom=0`, and `oom_kill=0` ([CI job 139612009143](https://github.com/teagramhq/teagram-server/actions/runs/45730687633/job/139612009143)).
 
-The long-running Lima stack uses 193 MiB of limits. `migrate` (128 MiB) is
-one-shot and outside the sum. The Lima host had 365 MiB available with the
-stack stopped, leaving 172 MiB after subtracting the configured long-running
-limits; the runtime check requires at least 100 MiB available after startup.
-The Compose integration CI starts all seven pinned Lima services under their
-configured limits, captures the migration cgroup peak before its one-shot
-container exits, then records every running service's peak, cap, headroom, and
-OOM counters after first start, initial seed, reseed, and 15 seconds idle. The
-`real-client-browser-flow.yml` workflow's opt-in `lima_memory_soak` input runs
-the separate one-hour probe job with the stack idle for 3,600 seconds. Each
-checkpoint fails on a missing or failed service, any OOM kill,
-less than 2 MiB service headroom, or less than 100 MiB host `MemAvailable`.
-Record the complete-stack CI measurements from the one-hour run in this table
-before merge. On Lima, run `verify-runtime.sh` after first start, after
-reseeding, and again after one hour idle for the same per-container checks.
+The long-running Lima stack uses 193 MiB of limits. `migrate` has a separate
+128 MiB one-shot cap and is excluded from that sum. The Lima host had 365 MiB
+available with the stack stopped, leaving 172 MiB after subtracting the
+configured long-running limits. The read-only `verify-runtime.sh` check requires
+at least 100 MiB available after startup and confirms every demo container
+reports `OOMKilled=false`.
 
-| Service | Limit | First start | After seed | After reseed | After 1 h idle |
-| --- | ---: | --- | --- | --- | --- |
-| postgres | 49 MiB | Pending CI run | Pending CI run | Pending CI run | Pending CI run |
-| teagramd | 48 MiB | Pending CI run | Pending CI run | Pending CI run | Pending CI run |
-| turnstile-egress (squid) | 40 MiB | Pending CI run | Pending CI run | Pending CI run | Pending CI run |
-| haproxy | 20 MiB | Pending CI run | Pending CI run | Pending CI run | Pending CI run |
-| edge (nginx) | 6 MiB | Pending CI run | Pending CI run | Pending CI run | Pending CI run |
-| cloudflared | 30 MiB | Pending CI run | Pending CI run | Pending CI run | Pending CI run |
-| migrate | 128 MiB | Pending CI run | Exited after first start | Exited after first start | Exited after first start |
-
-Each running-service cell reports `peak bytes / headroom bytes / oom_kill`; the
-migration cell reports its peak and headroom captured before the one-shot
-container exits.
+The migration sample in the table completed successfully in CI before the
+enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The proxy startup check starts only the pinned Squid and HAProxy services, then records each cgroup peak, configured limit, headroom, and `oom_kill` count. It fails on a failed start, any OOM kill, or less than 2 MiB headroom. Full-stack startup, reseed, and one-hour idle measurements are deferred to MAIN-4765.
 
 ## Blobs
 

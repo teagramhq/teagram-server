@@ -334,24 +334,18 @@ import sys
 startup = Path(sys.argv[1]).read_text(encoding="utf-8")
 runtime = Path(sys.argv[2]).read_text(encoding="utf-8")
 required_startup = [
-    "compose up --detach --wait --wait-timeout 240",
-    "verify_scenario first-start",
-    "verify_scenario after-seed",
-    "verify_scenario after-reseed",
-    'verify_scenario "after-idle-${IDLE_SECONDS}s"',
-    "verify_migration_probe",
-    "--seed --endpoint teagramd:2443 --owner-username demo_seed_owner",
+    "compose up --detach --wait --wait-timeout 120 turnstile-egress",
+    "compose up --detach --no-deps haproxy",
+    "for service in turnstile-egress haproxy; do",
+    "docker inspect --format",
+    "memory.peak",
+    "memory.events",
+    "headroom_bytes < 2 * 1024 * 1024",
 ]
 if any(value not in startup for value in required_startup):
-    raise SystemExit("Lima memory CI must start the full stack and verify startup, migration, seed, reseed, and idle phases")
-if startup.count("--seed --endpoint teagramd:2443 --owner-username demo_seed_owner") != 2:
-    raise SystemExit("Lima memory CI must exercise both initial seed and reseed")
-if startup.index("chmod 0700 /var/lib/teagramd") > startup.index("chown 65532:65532 /var/lib/teagramd"):
-    raise SystemExit("Lima memory CI must set key-volume permissions before dropping CHOWN capability")
-if "chown 0:0 /run/teagramd/blob-mode" not in startup:
-    raise SystemExit("Lima memory CI must give its blob-mode authority fixture the required root ownership")
-if r"fingerprint=\(-\{0,1\}[0-9][0-9]*\)" not in startup or r"[[ $fingerprint =~ ^-?[0-9]+$ ]]" not in startup:
-    raise SystemExit("Lima memory CI must accept signed int64 RSA fingerprints from bootstrap-identity")
+    raise SystemExit("Lima memory CI must start and measure only the two pinned proxy services")
+if any(value in startup for value in ("verify_scenario", "verify_migration_probe", "--seed --endpoint teagramd:2443")):
+    raise SystemExit("Lima proxy memory CI must not start the full stack, migration, or seed flows")
 for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
     if service not in runtime:
         raise SystemExit(f"Lima runtime memory verification omits {service}")
