@@ -478,6 +478,8 @@ class RealServerFixtureGateTests(unittest.TestCase):
             "ci",
             "publish-demo-image",
             "check-demo-web-pin",
+            # Only main runs route startup smoke failures into a separate ticket check.
+            "ops-route-mips-smoke-failure",
             "mirror-rustfs-qualification-images",
             "restore-readiness",
             "rustfs-transition-qualification",

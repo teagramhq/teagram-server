@@ -135,12 +135,6 @@ jobs:
           gomips: softfloat
           emulator: qemu-mips
 
-      - name: Deliberate aggregate failure probe
-        if: ${{ github.event_name == 'pull_request' }}
-        run: |
-          echo "::error::temporary Linux aggregate failure probe"
-          exit 1
-
   build-linux-mipsle:
     name: 'build: linux (mipsle)'
     outputs:
@@ -166,7 +160,7 @@ jobs:
           emulator: qemu-mipsel
 
   ops-route-mips-smoke-failure:
-    name: 'ops: mips-smoke-ticket-route (main)'
+    name: 'ops: route-mips-smoke-failure'
     if: >-
       ${{
         github.event_name == 'push' &&

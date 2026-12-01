@@ -590,6 +590,7 @@ if [[ "${1:-}" == '--task' ]]; then
   }
   trap finish_task EXIT
   exec > "$pool_dir/$task_index.log" 2>&1
+  trap 'status=$?; trap - ERR; printf "check command failed (exit %s): %s\n" "$status" "$BASH_COMMAND" >&2; exit "$status"' ERR
   printf 'Running %s\n' "$task_name"
   cd "$REPO_ROOT"
   run_check "$task_name"

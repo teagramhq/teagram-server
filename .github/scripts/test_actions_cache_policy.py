@@ -368,7 +368,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
         )
         self.assertIsNotNone(route_job, "main MIPS smoke routing job is missing")
         route_body = route_job.group("body")
-        self.assertIn("name: 'ops: mips-smoke-ticket-route (main)'", route_body)
+        self.assertIn("name: 'ops: route-mips-smoke-failure'", route_body)
         self.assertIn("github.event_name == 'push'", route_body)
         self.assertIn("github.ref == 'refs/heads/main'", route_body)
         self.assertIn("needs.build-linux-mips.outputs.smoke_result", route_body)
