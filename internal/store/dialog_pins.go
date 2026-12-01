@@ -181,7 +181,7 @@ type dialogsPageParams struct {
 }
 
 func (s *Store) dialogsPageWithPinsGenerated(ctx context.Context, params dialogsPageParams) ([]db.DialogsCursorPageWithPinsRow, error) {
-	q := db.New(customPlanDB{s.rawDB()})
+	q := s.queriesForDBTX(customPlanDB{DBTX: s.rawDB()})
 	if params.offsetID == 0 && params.offsetPeerType == 0 {
 		first, err := q.DialogsFirstPageWithPins(ctx, db.DialogsFirstPageWithPinsParams{
 			OwnerID: params.ownerID, ExcludePinned: params.excludePinned,

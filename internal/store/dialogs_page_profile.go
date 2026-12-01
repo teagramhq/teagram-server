@@ -36,7 +36,7 @@ func (s *Store) dialogsPageWithPins(ctx context.Context, params dialogsPageParam
 	}
 	defer conn.Release()
 
-	q := db.New(dialogPageProfileDBTX{
+	q := s.queriesForDBTX(dialogPageProfileDBTX{
 		DBTX:    customPlanDB{DBTX: conn},
 		profile: &profile,
 	})

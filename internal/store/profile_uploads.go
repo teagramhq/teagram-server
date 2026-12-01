@@ -301,7 +301,7 @@ func (s *Store) ProfileUpload(ctx context.Context, req ProfileUploadRequest) (re
 		return ProfileUploadResult{}, err
 	}
 
-	qc := db.New(conn.Conn())
+	qc := s.queriesForDBTX(conn)
 
 	// (2) The receipt, before the parts are read.
 	rec, found, err := profileReceiptRead(ctx, qc, req.OwnerID, req.ClientFileID)
@@ -526,7 +526,7 @@ func (s *Store) profileMeasureParts(ctx context.Context, conn PoolConn, req Prof
 		return profileParts{}, false, fmt.Errorf("profile upload parts snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	parts, present, err := profilePartSnapshot(ctx, db.New(tx), req)
+	parts, present, err := profilePartSnapshot(ctx, s.queriesForDBTX(tx), req)
 	if err != nil {
 		return profileParts{}, false, err
 	}
@@ -635,7 +635,7 @@ func (s *Store) profileChargedRow(
 	if !acquired {
 		return File{}, ErrProfileAssemblyClaimed
 	}
-	row, err := db.New(conn.Conn()).ProfileFileForOwner(ctx, db.ProfileFileForOwnerParams{
+	row, err := s.queriesForDBTX(conn).ProfileFileForOwner(ctx, db.ProfileFileForOwnerParams{
 		ID:         fileID,
 		UploaderID: req.OwnerID,
 	})

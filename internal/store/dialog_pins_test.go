@@ -93,6 +93,14 @@ func TestDialogsWithPinsUsesCustomPlans(t *testing.T) {
 			t.Fatalf("insert dialog for peer %d: %v", dialog.peerID, err)
 		}
 	}
+	factoryCalls := 0
+	s.queryForDBTX = func(dbtx DBTX) Querier {
+		factoryCalls++
+		if _, ok := dbtx.(customPlanDB); !ok {
+			t.Errorf("dialog page query target has type %T, want custom-plan DBTX", dbtx)
+		}
+		return db.New(dbtx)
+	}
 
 	for _, page := range []struct {
 		name           string
@@ -106,12 +114,16 @@ func TestDialogsWithPinsUsesCustomPlans(t *testing.T) {
 	} {
 		t.Run(page.name, func(t *testing.T) {
 			tracer.reset()
+			factoryCalls = 0
 			got, err := s.DialogsWithPins(ctx, owner.ID, page.offsetID, page.offsetPeerType, page.offsetPeerID, 1, false)
 			if err != nil {
 				t.Fatalf("read %s page: %v", page.name, err)
 			}
 			if len(got) != 1 || got[0].PeerID != page.wantPeerID {
 				t.Fatalf("%s page = %+v, want peer %d", page.name, got, page.wantPeerID)
+			}
+			if factoryCalls != 1 {
+				t.Fatalf("%s page query factory calls = %d, want one", page.name, factoryCalls)
 			}
 			queries := tracer.snapshot()
 			if len(queries) != 1 || len(queries[0]) == 0 || queries[0][0] != pgx.QueryExecModeExec {

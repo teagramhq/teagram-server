@@ -22,10 +22,10 @@ import (
 
 // Store is the Postgres-backed persistence layer.
 type Store struct {
-	pool       storePool
-	q          Querier
-	queryForTx func(Tx) Querier
-	cipher     *keycrypt.Cipher
+	pool         storePool
+	q            Querier
+	queryForDBTX func(DBTX) Querier
+	cipher       *keycrypt.Cipher
 	// blobs is the backend in-flight upload part bytes go to; the parts rows
 	// account for them. Every Store owns one.
 	blobs blob.Store
@@ -422,11 +422,15 @@ func (s *Store) logAuthKeyUnbind(operation, reason, outcome string, authKeyID, u
 	s.log.Info("auth key unbind", attrs...)
 }
 
-func (s *Store) queriesForTx(tx Tx) Querier {
-	if s.queryForTx == nil {
-		return db.New(tx)
+func (s *Store) queriesForDBTX(dbtx DBTX) Querier {
+	if s.queryForDBTX == nil {
+		return db.New(dbtx)
 	}
-	return s.queryForTx(tx)
+	return s.queryForDBTX(dbtx)
+}
+
+func (s *Store) queriesForTx(tx Tx) Querier {
+	return s.queriesForDBTX(tx)
 }
 
 func (s *Store) rawDB() DBTX {
@@ -510,8 +514,8 @@ func Open(ctx context.Context, dsn string, encKey []byte, opts ...Option) (*Stor
 	}
 	postgres := postgresPool{pool: pool}
 	s.pool = postgres
-	s.q = db.New(postgres)
-	s.queryForTx = func(tx Tx) Querier { return db.New(tx) }
+	s.queryForDBTX = func(dbtx DBTX) Querier { return db.New(dbtx) }
+	s.q = s.queriesForDBTX(postgres)
 	// Required rather than defaulted: the part bytes live in the blob backend,
 	// so a Store without one cannot serve an upload at all, and there is no
 	// directory this package could pick on a caller's behalf that would be
