@@ -393,6 +393,13 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIn("workflows: [CI]", route_workflow)
         self.assertIn("types: [completed]", route_workflow)
         self.assertIn("branches: [main]", route_workflow)
+        self.assertIn("workflow_dispatch:", route_workflow)
+        self.assertIn("issue:", route_workflow)
+        self.assertIn("probe_smoke_failure:", route_workflow)
+        self.assertIn("github.ref == 'refs/heads/main'", route_workflow)
+        self.assertIn("Generate the intentional route probe result", route_workflow)
+        self.assertIn("mips=timed-out\\nmipsle=passed\\nmips_build=success", route_workflow)
+        self.assertIn("mipsle_build=success\\ncommit=%s\\n", route_workflow)
         self.assertIn("workflow_run.conclusion == 'success'", route_workflow)
         self.assertIn("workflow_run.conclusion == 'failure'", route_workflow)
         self.assertIn("workflow_run.event == 'push'", route_workflow)
@@ -413,6 +420,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
             "github.event.workflow_run.conclusion == 'success'",
             deploy_job.group("body"),
         )
+        self.assertNotIn("MIPS smoke ticket route", deploy_workflow)
 
         route_script = Path(__file__).with_name("route-main-mips-smoke-failure.sh")
         self.assertIn(

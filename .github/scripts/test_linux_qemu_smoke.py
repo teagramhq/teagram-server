@@ -147,6 +147,21 @@ class LinuxQemuSmokeTests(unittest.TestCase):
         self.assertIn("mips: timed-out; mipsle: passed", result.stdout)
         self.assertIn(f"checked-out commit: {COMMIT}", result.stdout)
 
+    def test_manual_smoke_route_probe_payload_fails_only_the_separate_route(self) -> None:
+        contents = (
+            "mips=timed-out\n"
+            "mipsle=passed\n"
+            "mips_build=success\n"
+            "mipsle_build=success\n"
+            f"commit={COMMIT}\n"
+        )
+        result = self.run_ticket_route_from_artifact(contents)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::mips-smoke failed", result.stdout)
+        self.assertIn("mips: timed-out; mipsle: passed", result.stdout)
+        self.assertIn(f"checked-out commit: {COMMIT}", result.stdout)
+
     def test_mipsle_smoke_failure_routes_when_mips_build_skips_smoke(self) -> None:
         result = self.run_ticket_route("", "timed-out")
 
