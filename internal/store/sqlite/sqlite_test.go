@@ -658,6 +658,68 @@ func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
 	}
 }
 
+func TestContextRollbackErrorSurvivesConcurrentFinish(t *testing.T) {
+	rollbackErr := errors.New("driver rollback failed")
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	pool := sql.OpenDB(&failingRollbackConnector{
+		rollbackStarted: rollbackStarted,
+		releaseRollback: releaseRollback,
+		rollbackErr:     rollbackErr,
+	})
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close test pool: %v", err)
+		}
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sqlTx, err := pool.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{writer: pool, reader: pool}
+	tx := &Tx{tx: sqlTx, ctx: ctx, recordError: db.recordResourceError}
+
+	cancel()
+	rollbackDone := make(chan struct{})
+	go func() {
+		tx.rollbackFromContext()
+		close(rollbackDone)
+	}()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("context rollback did not reach the driver")
+	}
+
+	finishDone := make(chan struct{})
+	go func() {
+		tx.finish(nil)
+		close(finishDone)
+	}()
+	select {
+	case <-finishDone:
+		t.Fatal("concurrent finish completed while context rollback held the transaction lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(releaseRollback)
+	select {
+	case <-rollbackDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("context rollback remained blocked after the driver was released")
+	}
+	select {
+	case <-finishDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent finish remained blocked after context rollback")
+	}
+
+	if err := db.Close(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("DB.Close() error = %v, want the context rollback error %v", err, rollbackErr)
+	}
+}
+
 func TestCanceledBeginWriteTxDoesNotWaitForOccupiedWriter(t *testing.T) {
 	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
 	if err != nil {
@@ -1147,6 +1209,47 @@ func TestMigratorRejectsTransactionControlAndRollsBackSchemaAndHistory(t *testin
 	}
 }
 
+func TestMigratorAuthorizerRejectsControlAfterKeywordIdentifiers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	key := testKey()
+	h, err := openWithMigrations(context.Background(), path, key, Options{}, migrationFS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	bad := migrationFS(migration("000001_bad.sql", `CREATE TABLE trigger (begin TEXT); COMMIT;`))
+	if _, err := openWithMigrations(context.Background(), path, key, Options{}, bad); err == nil {
+		t.Fatal("migration COMMIT after keyword identifiers succeeded")
+	}
+
+	pool, err := openPool(path, key, "rw", defaultSynchronousValue)
+	if err != nil {
+		t.Fatalf("inspect database after rejected migration: %v", err)
+	}
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close database inspection pool: %v", err)
+		}
+	}()
+	var schemaCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'trigger'`).Scan(&schemaCount); err != nil {
+		t.Fatal(err)
+	}
+	if schemaCount != 0 {
+		t.Fatalf("transaction-control migration left %d schema tables behind, want 0", schemaCount)
+	}
+	var migrationCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM _sqlite_migrations`).Scan(&migrationCount); err != nil {
+		t.Fatal(err)
+	}
+	if migrationCount != 0 {
+		t.Fatalf("transaction-control migration recorded %d applied versions, want 0", migrationCount)
+	}
+}
+
 func TestMigrationTransactionControlScannerAllowsTriggersAndStringLiterals(t *testing.T) {
 	source := `CREATE TABLE values_for_trigger (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
 CREATE TRIGGER values_for_trigger_insert AFTER INSERT ON values_for_trigger BEGIN
@@ -1318,6 +1421,58 @@ func (tx *blockingCommitTx) Commit() error {
 
 func (tx *blockingCommitTx) Rollback() error {
 	return nil
+}
+
+type failingRollbackConnector struct {
+	rollbackStarted chan struct{}
+	releaseRollback <-chan struct{}
+	rollbackErr     error
+}
+
+func (connector *failingRollbackConnector) Connect(context.Context) (driver.Conn, error) {
+	return &failingRollbackConn{connector: connector}, nil
+}
+
+func (connector *failingRollbackConnector) Driver() driver.Driver {
+	return connector
+}
+
+func (connector *failingRollbackConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+type failingRollbackConn struct {
+	connector *failingRollbackConnector
+}
+
+func (conn *failingRollbackConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (conn *failingRollbackConn) Close() error {
+	return nil
+}
+
+func (conn *failingRollbackConn) Begin() (driver.Tx, error) {
+	return conn.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+func (conn *failingRollbackConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &failingRollbackTx{connector: conn.connector}, nil
+}
+
+type failingRollbackTx struct {
+	connector *failingRollbackConnector
+}
+
+func (tx *failingRollbackTx) Commit() error {
+	return nil
+}
+
+func (tx *failingRollbackTx) Rollback() error {
+	close(tx.connector.rollbackStarted)
+	<-tx.connector.releaseRollback
+	return tx.connector.rollbackErr
 }
 
 func closeTestRows(t *testing.T, rows *Rows) {

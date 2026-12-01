@@ -70,18 +70,16 @@ func idleRSS() {
 		panic(err)
 	}
 	defer closeDB(db)
-	rows := make([]*sqlite.Rows, 0, 4)
 	for range 4 {
 		result, err := db.QueryContext(context.Background(), `SELECT 1 UNION ALL SELECT 2`)
 		if err != nil {
 			panic(err)
 		}
+		defer closeRows([]*sqlite.Rows{result})
 		if !result.Next() {
 			panic(result.Err())
 		}
-		rows = append(rows, result)
 	}
-	defer closeRows(rows)
 	runtime.GC()
 	fmt.Printf("idle_rss_mib=%.1f\n", residentMiB())
 }
@@ -108,6 +106,18 @@ func workload() {
 	if err != nil {
 		panic(err)
 	}
+	count := scanWorkloadRows(rows)
+	elapsed := time.Since(start)
+	fmt.Printf("workload_ms=%d rows=%d rss_mib=%.1f\n", elapsed.Milliseconds(), count, residentMiB())
+}
+
+func scanWorkloadRows(rows *sqlite.Rows) int {
+	rowsOpen := true
+	defer func() {
+		if rowsOpen {
+			closeRows([]*sqlite.Rows{rows})
+		}
+	}()
 	count := 0
 	for rows.Next() {
 		var id int
@@ -124,14 +134,14 @@ func workload() {
 	if err := rows.Err(); err != nil {
 		panic(err)
 	}
+	rowsOpen = false
 	if err := rows.Close(); err != nil {
 		panic(err)
 	}
 	if count != 10_000 {
 		panic(fmt.Sprintf("read %d rows, want 10000", count))
 	}
-	elapsed := time.Since(start)
-	fmt.Printf("workload_ms=%d rows=%d rss_mib=%.1f\n", elapsed.Milliseconds(), count, residentMiB())
+	return count
 }
 
 func residentMiB() float64 {

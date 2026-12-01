@@ -431,8 +431,12 @@ func (tx *Tx) rollbackFromContext() {
 	}
 	tx.contextMu.Lock()
 	err := tx.tx.Rollback()
+	// Record before unlocking because another terminal call can win releaseOnce.
+	if tx.recordError != nil {
+		tx.recordError(err)
+	}
 	tx.contextMu.Unlock()
-	tx.finish(err)
+	tx.finish(nil)
 }
 
 func (tx *Tx) stopContextCleanup() {

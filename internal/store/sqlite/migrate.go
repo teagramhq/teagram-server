@@ -13,6 +13,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	sqlite3 "github.com/ncruces/go-sqlite3"
+	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
 
 type migrationSource struct {
@@ -72,22 +75,64 @@ func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
 			continue
 		}
 
-		tx, err := db.BeginTx(ctx, nil)
+		conn, err := db.Conn(ctx)
 		if err != nil {
 			return fmt.Errorf("sqlite: begin migration %s: %w", file.version, err)
 		}
-		if _, err := tx.ExecContext(ctx, string(file.sql)); err != nil {
-			return rollback(tx, fmt.Errorf("sqlite: apply migration %s: %w", file.version, err))
+		// Pool acquisition above is cancelable; the transaction must not auto-rollback while its authorizer is installed.
+		tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+		if err != nil {
+			return errors.Join(fmt.Errorf("sqlite: begin migration %s: %w", file.version, err), conn.Close())
+		}
+		if err := setMigrationTransactionControlAuthorizer(conn, true); err != nil {
+			return rollbackMigration(conn, tx, fmt.Errorf("sqlite: protect migration %s transaction: %w", file.version, err))
+		}
+		_, applyErr := tx.ExecContext(ctx, string(file.sql))
+		authorizerErr := setMigrationTransactionControlAuthorizer(conn, false)
+		if applyErr != nil || authorizerErr != nil {
+			var cause error
+			if applyErr != nil {
+				cause = errors.Join(cause, fmt.Errorf("sqlite: apply migration %s: %w", file.version, applyErr))
+			}
+			if authorizerErr != nil {
+				cause = errors.Join(cause, fmt.Errorf("sqlite: remove migration %s transaction protection: %w", file.version, authorizerErr))
+			}
+			return rollbackMigration(conn, tx, cause)
 		}
 		versionKey := strconv.FormatUint(file.order, 10)
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(version, sha256) VALUES (?, ?)`, migrationMetadataTable), versionKey, file.hash); err != nil {
-			return rollback(tx, fmt.Errorf("sqlite: record migration %s: %w", file.version, err))
+			return rollbackMigration(conn, tx, fmt.Errorf("sqlite: record migration %s: %w", file.version, err))
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("sqlite: commit migration %s: %w", file.version, err)
+			return errors.Join(fmt.Errorf("sqlite: commit migration %s: %w", file.version, err), conn.Close())
+		}
+		if err := conn.Close(); err != nil {
+			return fmt.Errorf("sqlite: close connection after migration %s: %w", file.version, err)
 		}
 	}
 	return nil
+}
+
+func rollbackMigration(conn *sql.Conn, tx *sql.Tx, cause error) error {
+	return errors.Join(cause, tx.Rollback(), conn.Close())
+}
+
+func setMigrationTransactionControlAuthorizer(conn *sql.Conn, reject bool) error {
+	return conn.Raw(func(driverConn any) error {
+		sqliteConn, ok := driverConn.(sqlite3driver.Conn)
+		if !ok {
+			return fmt.Errorf("sqlite: unexpected migration driver connection type %T", driverConn)
+		}
+		if !reject {
+			return sqliteConn.Raw().SetAuthorizer(nil)
+		}
+		return sqliteConn.Raw().SetAuthorizer(func(action sqlite3.AuthorizerActionCode, _, _, _, _ string) sqlite3.AuthorizerReturnCode {
+			if action == sqlite3.AUTH_TRANSACTION || action == sqlite3.AUTH_SAVEPOINT {
+				return sqlite3.AUTH_DENY
+			}
+			return sqlite3.AUTH_OK
+		})
+	})
 }
 
 func readAppliedMigrations(ctx context.Context, db *sql.DB) (applied map[uint64]string, resultErr error) {
