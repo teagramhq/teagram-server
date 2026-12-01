@@ -6,6 +6,8 @@ REPO_ROOT=$(cd -P "$SCRIPT_DIR/../../.." && pwd)
 ENV_FILE=${TEAGRAM_DEMO_LIMA_ENV_FILE:-/var/lib/teagram-demo/lima.env}
 SECRETS_DIR=${TEAGRAM_DEMO_SECRETS_DIR:-/var/lib/teagram-demo/secrets}
 COMPOSE_FILE="$SCRIPT_DIR/compose.yaml"
+PROJECT_NAME=${TEAGRAM_DEMO_COMPOSE_PROJECT_NAME:-teagram-demo}
+SCENARIO=${TEAGRAM_DEMO_MEMORY_SCENARIO:-runtime}
 LONG_RUNNING_SERVICES=(postgres teagramd turnstile-egress haproxy edge cloudflared)
 ONE_SHOT_SERVICES=(migrate)
 MIN_HEADROOM_BYTES=$((2 * 1024 * 1024))
@@ -19,7 +21,7 @@ compose() {
     -u TEAGRAM_DEMO_IMAGE_REF \
     TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
     docker compose --env-file "$ENV_FILE" --project-directory "$REPO_ROOT" \
-      --file "$COMPOSE_FILE" --project-name teagram-demo "$@"
+      --file "$COMPOSE_FILE" --project-name "$PROJECT_NAME" "$@"
 }
 
 fail() {
@@ -105,8 +107,8 @@ check_service() {
   if ((headroom < MIN_HEADROOM_BYTES)); then
     fail "$service" "peak=$peak bytes limit=$limit_bytes bytes headroom=$headroom bytes; need at least 2097152 bytes"
   fi
-  printf '%s status=%s health=%s peak=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s OOMKilled=%s\n' \
-    "$service" "$status" "$health" "$peak" "$limit_bytes" "$headroom" "$oom_kill" "$oom_killed"
+  printf 'scenario=%s service=%s status=%s health=%s peak=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s OOMKilled=%s\n' \
+    "$SCENARIO" "$service" "$status" "$health" "$peak" "$limit_bytes" "$headroom" "$oom_kill" "$oom_killed"
 }
 
 if ! command -v docker >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1; then
@@ -130,7 +132,7 @@ else
 fi
 
 if ((failures == 0)); then
-  printf 'Lima runtime memory check passed\n'
+  printf 'Lima runtime memory check passed scenario=%s project=%s\n' "$SCENARIO" "$PROJECT_NAME"
   exit 0
 fi
 printf 'Lima runtime memory check failed (%d checks)\n' "$failures"

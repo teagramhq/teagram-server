@@ -326,6 +326,35 @@ for script in test-startup-memory.sh verify-runtime.sh; do
   fi
 done
 
+python3 - "$SCRIPT_DIR/test-startup-memory.sh" "$SCRIPT_DIR/verify-runtime.sh" <<'PY'
+from pathlib import Path
+import sys
+
+
+startup = Path(sys.argv[1]).read_text(encoding="utf-8")
+runtime = Path(sys.argv[2]).read_text(encoding="utf-8")
+required_startup = [
+    "compose up --detach --wait --wait-timeout 240",
+    "verify_scenario first-start",
+    "verify_scenario after-seed",
+    "verify_scenario after-reseed",
+    'verify_scenario "after-idle-${IDLE_SECONDS}s"',
+    "verify_migration_probe",
+    "--seed --endpoint teagramd:2443 --owner-username demo_seed_owner",
+]
+if any(value not in startup for value in required_startup):
+    raise SystemExit("Lima memory CI must start the full stack and verify startup, migration, seed, reseed, and idle phases")
+if startup.count("--seed --endpoint teagramd:2443 --owner-username demo_seed_owner") != 2:
+    raise SystemExit("Lima memory CI must exercise both initial seed and reseed")
+for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
+    if service not in runtime:
+        raise SystemExit(f"Lima runtime memory verification omits {service}")
+if "ONE_SHOT_SERVICES=(migrate)" not in runtime:
+    raise SystemExit("Lima runtime memory verification omits the migration one-shot service")
+if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SCENARIO" not in runtime:
+    raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
+PY
+
 python3 - "$SCRIPT_DIR/README.md" <<'PY'
 from pathlib import Path
 import sys
