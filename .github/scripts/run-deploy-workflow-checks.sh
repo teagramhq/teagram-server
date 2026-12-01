@@ -314,6 +314,7 @@ run_check() {
         deploy/teagram-demo/lima/test-lima-compose.sh \
         deploy/teagram-demo/lima/test-startup-memory.sh \
         deploy/teagram-demo/lima/verify-runtime.sh \
+        deploy/teagram-demo/lima/record-oom-events.sh \
         deploy/teagram-demo/ops/weekly-wipe.sh \
         deploy/teagram-demo/test-turnstile-signin-rollout.sh \
         deploy/teagram-demo/test-image-release.sh \
