@@ -85,6 +85,7 @@ demo_require_postgres_configuration_current() {
   local target_render="$1" target_hash="$2" live_hash="$3"
   local previous_compose="$TMP_DIR/previous-docker-compose.yml"
   local previous_render="$TMP_DIR/previous-docker-compose.json"
+  local previous_postgresql_config="$TMP_DIR/previous-postgresql.conf"
   local previous_hash
 
   [[ "$target_hash" =~ ^[0-9a-f]{64}$ && "$live_hash" =~ ^[0-9a-f]{64}$ ]] || {
@@ -113,6 +114,14 @@ demo_require_postgres_configuration_current() {
     demo_fail 'running PostgreSQL Compose settings differ from the previous deployment'
     return 1
   }
+  git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:deploy/teagram-demo/postgresql.conf" > "$previous_postgresql_config" || {
+    demo_fail 'previous PostgreSQL configuration file is unavailable'
+    return 1
+  }
+  cmp -s "$previous_postgresql_config" "$DEMO_REPO_ROOT/deploy/teagram-demo/postgresql.conf" || {
+    demo_fail 'PostgreSQL configuration file changed; handle database configuration changes separately'
+    return 1
+  }
   # shellcheck disable=SC2016 # These are jq variables, not shell expansions.
   jq -e --slurpfile previous "$previous_render" '
     ((.services.postgres | del(.healthcheck)) ==
@@ -123,7 +132,7 @@ demo_require_postgres_configuration_current() {
     demo_fail 'PostgreSQL Compose settings changed; handle database image or volume migrations separately'
     return 1
   }
-  printf 'demo PostgreSQL change is healthcheck-only; database image, environment, volumes, and backend network match the previous deployment\n'
+  printf 'demo PostgreSQL change is healthcheck-only; database image, environment, volumes, backend network, and PostgreSQL configuration file match the previous deployment\n'
 }
 
 demo_restore_legacy_edge_after_rollback() {

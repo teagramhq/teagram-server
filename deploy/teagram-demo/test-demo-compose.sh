@@ -1763,6 +1763,8 @@ for fragment in (
     'del(.healthcheck)',
     '(.volumes // {}) == ($previous[0].volumes // {})',
     '(.networks.backend // {}) == ($previous[0].networks.backend // {})',
+    'git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:deploy/teagram-demo/postgresql.conf"',
+    'cmp -s "$previous_postgresql_config" "$DEMO_REPO_ROOT/deploy/teagram-demo/postgresql.conf"',
 ):
     if fragment not in postgres_guard:
         raise SystemExit(f"deploy-main.sh: PostgreSQL healthcheck allowance is missing {fragment}")
@@ -2096,7 +2098,13 @@ PY
 POSTGRES_GUARD_FUNCTION="$TMP_DIR/demo-postgres-compose-guard.sh"
 POSTGRES_GUARD_TEST="$TMP_DIR/demo-postgres-compose-guard-test.sh"
 POSTGRES_GUARD_FIXTURES="$TMP_DIR/postgres-compose-guard"
-mkdir -p "$POSTGRES_GUARD_FIXTURES"
+mkdir -p "$POSTGRES_GUARD_FIXTURES/repo/deploy/teagram-demo"
+cp "$SCRIPT_DIR/postgresql.conf" "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf"
+cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
+  "$POSTGRES_GUARD_FIXTURES/repo/deploy/teagram-demo/postgresql.conf"
+cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
+  "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
+printf '\n# fixture drift\n' >> "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
 sed -n '/^demo_require_postgres_configuration_current() {$/,/^}/p' \
   "$SCRIPT_DIR/deploy-main.sh" > "$POSTGRES_GUARD_FUNCTION"
 jq -n '
@@ -2138,8 +2146,13 @@ DRIFT_HASH=$(printf '3%.0s' {1..64})
 LIVE_HASH=$PREVIOUS_HASH
 demo_fail() { printf 'fixture failure: %s\n' "$1" >&2; return 1; }
 git() {
-  [[ "$*" == "-C $DEMO_REPO_ROOT show $PREV_SHA:docker-compose.yml" ]] || return 1
-  printf 'services: {}\n'
+  case "$*" in
+    "-C $DEMO_REPO_ROOT show $PREV_SHA:docker-compose.yml") printf 'services: {}\n' ;;
+    "-C $DEMO_REPO_ROOT show $PREV_SHA:deploy/teagram-demo/postgresql.conf")
+      cat "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf"
+      ;;
+    *) return 1 ;;
+  esac
 }
 demo_compose_with_file() {
   local compose_file="$1"
@@ -2165,6 +2178,17 @@ for changed_config in image-change volume-change volume-name-change network-chan
     exit 1
   fi
 done
+
+cp "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf" \
+  "$DEMO_REPO_ROOT/deploy/teagram-demo/postgresql.conf"
+if demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" \
+  > /dev/null 2>&1; then
+  printf 'PostgreSQL configuration file change bypassed the deployment guard\n' >&2
+  exit 1
+fi
+cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
+  "$DEMO_REPO_ROOT/deploy/teagram-demo/postgresql.conf"
 
 if demo_require_postgres_configuration_current \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$DRIFT_HASH" \
