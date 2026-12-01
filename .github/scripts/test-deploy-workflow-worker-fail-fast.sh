@@ -46,6 +46,10 @@ grep -Fq 'injected bash syntax failure' "$task_log" || {
   printf 'worker task did not reach the injected syntax failure\n' >&2
   exit 1
 }
+grep -Fq 'check command failed (exit 42): bash -n .github/scripts/perf-run.sh' "$task_log" || {
+  printf 'worker task did not report the command that failed\n' >&2
+  exit 1
+}
 grep -Fq 'FAILED: Check workflow contract script syntax' "$worker_log" || {
   printf 'worker did not report the failed check by name\n' >&2
   exit 1

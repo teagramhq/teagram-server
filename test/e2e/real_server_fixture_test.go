@@ -171,6 +171,23 @@ func TestRealServerFixtureUsesUniqueGitWorktreeRegistrationName(t *testing.T) {
 	}
 }
 
+func TestRealServerFixtureSerializesGitWorktreeMutations(t *testing.T) {
+	startScript, err := os.ReadFile(filepath.Join("real_server_fixture", "start.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, operation := range [][]byte{
+		[]byte(`GIT_WORKTREE_LOCK="$GIT_COMMON_DIR/teagram-fixture-worktree.lock"`),
+		[]byte(`flock "$GIT_WORKTREE_LOCK" git -C "$REPO_ROOT" worktree "$@"`),
+		[]byte(`git_worktree add --detach "$SERVER_WORKTREE" "$SERVER_REVISION"`),
+		[]byte(`git_worktree remove --force "$SERVER_WORKTREE"`),
+	} {
+		if !bytes.Contains(startScript, operation) {
+			t.Fatalf("fixture worktree operation is missing its shared lock: %s", operation)
+		}
+	}
+}
+
 func TestRealServerFixtureValidatesDockerEndpointBeforeDaemonAccess(t *testing.T) {
 	cases := []struct {
 		name              string

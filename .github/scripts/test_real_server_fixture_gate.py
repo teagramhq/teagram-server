@@ -35,6 +35,7 @@ REQUIRED_TESTS = (
     "TestRealServerFixtureContextOutlivesCleanup",
     "TestRealServerFixtureContextOutlivesCleanup/fixture_cleanup",
     "TestRealServerFixturePreservesLaunchOrder",
+    "TestRealServerFixtureSerializesGitWorktreeMutations",
     "TestRealServerFixture",
     "TestRealServerFixture/ArtifactAttachment",
     "TestRealServerFixtureArtifactAttachmentFailureCleanup",
@@ -478,6 +479,8 @@ class RealServerFixtureGateTests(unittest.TestCase):
             "ci",
             "publish-demo-image",
             "check-demo-web-pin",
+            # The result publisher is advisory; its separate workflow owns ticket routing.
+            "ops-publish-mips-smoke-results",
             "mirror-rustfs-qualification-images",
             "restore-readiness",
             "rustfs-transition-qualification",
@@ -488,6 +491,11 @@ class RealServerFixtureGateTests(unittest.TestCase):
         expected_lanes = workflow_jobs - excluded_jobs
         variant_names = {
             "build-darwin": "build: darwin (arm64)",
+            "build-linux-amd64": "build: linux (amd64)",
+            "build-linux-arm64": "build: linux (arm64)",
+            "build-linux-armv7": "build: linux (armv7)",
+            "build-linux-mips": "build: linux (mips)",
+            "build-linux-mipsle": "build: linux (mipsle)",
             "build-browser-acceptance-image": "build: browser-acceptance-image (${{ matrix.arch }})",
             "test-photo-worker": "test: photo-worker (${{ matrix.arch }})",
         }

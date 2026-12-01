@@ -1,0 +1,140 @@
+name: Cross-build Linux teagramd
+description: Cross-compile and report one stripped teagramd binary.
+inputs:
+  target:
+    description: Linux target name used in summaries and cache artifacts.
+    required: true
+  goarch:
+    description: Go architecture for the target.
+    required: true
+  goarm:
+    description: GOARM value for ARM targets.
+    required: false
+    default: ""
+  gomips:
+    description: GOMIPS value for MIPS targets.
+    required: false
+    default: ""
+  emulator:
+    description: QEMU user-mode emulator used for startup smoke tests.
+    required: false
+    default: ""
+outputs:
+  build-cache-artifact-id:
+    description: Artifact ID of the main-only Go build cache snapshot.
+    value: ${{ steps.upload_build_cache.outputs.artifact-id }}
+  smoke-result:
+    description: MIPS startup smoke result, when emulation is enabled.
+    value: ${{ steps.mips_smoke.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v7.0.0
+      with:
+        go-version-file: go.mod
+        cache: false
+
+    - name: Restore Go modules
+      uses: actions/cache/restore@v6.1.0
+      with:
+        path: ~/go/pkg/mod
+        key: go-mod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+        restore-keys: go-mod-${{ runner.os }}-
+
+    - name: Download Go modules
+      shell: bash
+      run: go mod download
+
+    - name: Restore Go build cache
+      uses: actions/cache/restore@v6.1.0
+      with:
+        path: ~/.cache/go-build
+        key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
+
+    - name: Install MIPS user-mode emulation
+      id: qemu_install
+      if: ${{ inputs.emulator != '' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        QEMU_EMULATOR: ${{ inputs.emulator }}
+      run: |
+        set -euo pipefail
+
+        if ! command -v "$QEMU_EMULATOR" >/dev/null 2>&1; then
+          run_bounded_setup() {
+            local phase="$1" status=0
+            shift
+            if timeout --signal=TERM --kill-after=15s 180s "$@"; then
+              return 0
+            else
+              status=$?
+            fi
+            if [[ "$status" == 124 || "$status" == 137 ]]; then
+              printf 'result=timed-out\nexit_status=%s\n' "$status" >> "$GITHUB_OUTPUT"
+              echo "::warning::MIPS emulator setup timed out during ${phase}"
+            else
+              printf 'result=failed\nexit_status=%s\n' "$status" >> "$GITHUB_OUTPUT"
+              echo "::warning::MIPS emulator setup failed during ${phase} (exit ${status})"
+            fi
+            return "$status"
+          }
+
+          run_bounded_setup 'apt-get update' sudo apt-get update || exit $?
+          run_bounded_setup 'qemu-user install' sudo apt-get install -y --no-install-recommends qemu-user || exit $?
+        fi
+        if command -v "$QEMU_EMULATOR" >/dev/null 2>&1; then
+          printf 'result=available\nexit_status=0\n' >> "$GITHUB_OUTPUT"
+        else
+          printf 'result=unavailable\nexit_status=127\n' >> "$GITHUB_OUTPUT"
+          echo "::warning::MIPS emulator unavailable after setup"
+          exit 127
+        fi
+
+    - name: Cross-build teagramd
+      shell: bash
+      env:
+        CGO_ENABLED: "0"
+        GOOS: linux
+        GOARCH: ${{ inputs.goarch }}
+        GOARM: ${{ inputs.goarm }}
+        GOMIPS: ${{ inputs.gomips }}
+      run: |
+        go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/teagramd" ./cmd/teagramd
+
+    - name: Smoke-test MIPS startup under user-mode emulation
+      id: mips_smoke
+      if: ${{ inputs.emulator != '' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        QEMU_EMULATOR: ${{ inputs.emulator }}
+        QEMU_INSTALL_RESULT: ${{ steps.qemu_install.outputs.result }}
+        QEMU_INSTALL_EXIT_STATUS: ${{ steps.qemu_install.outputs.exit_status }}
+      run: bash .github/scripts/run-linux-qemu-smoke.sh
+
+    - name: Report stripped binary size
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        size_bytes=$(stat -c '%s' "$RUNNER_TEMP/teagramd")
+        echo "### teagramd linux/${TARGET}" >> "$GITHUB_STEP_SUMMARY"
+        echo "- Stripped binary size: ${size_bytes} bytes" >> "$GITHUB_STEP_SUMMARY"
+        echo "teagramd linux/${TARGET}: ${size_bytes} bytes"
+
+    - name: Archive Go build cache snapshot
+      if: ${{ success() && github.ref == 'refs/heads/main' }}
+      shell: bash
+      run: tar -cf "$RUNNER_TEMP/go-build-cache.tar" -C "$HOME/.cache" go-build
+
+    - name: Upload Go build cache snapshot
+      id: upload_build_cache
+      if: ${{ success() && github.ref == 'refs/heads/main' }}
+      uses: actions/upload-artifact@v7.0.1
+      with:
+        name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-build-linux-${{ inputs.target }}
+        path: ${{ runner.temp }}/go-build-cache.tar
+        if-no-files-found: error
+        retention-days: 1

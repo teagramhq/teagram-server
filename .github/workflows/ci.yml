@@ -47,6 +47,167 @@ jobs:
           GOARCH: arm64
         run: go build ./...
 
+  build-linux-amd64:
+    name: 'build: linux (amd64)'
+    outputs:
+      build_cache_artifact_id: ${{ steps.linux_cross_build.outputs.build-cache-artifact-id }}
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build linux/amd64 target
+        id: linux_cross_build
+        uses: ./.github/actions/linux-cross-build
+        with:
+          target: amd64
+          goarch: amd64
+
+  build-linux-arm64:
+    name: 'build: linux (arm64)'
+    outputs:
+      build_cache_artifact_id: ${{ steps.linux_cross_build.outputs.build-cache-artifact-id }}
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build linux/arm64 target
+        id: linux_cross_build
+        uses: ./.github/actions/linux-cross-build
+        with:
+          target: arm64
+          goarch: arm64
+
+  build-linux-armv7:
+    name: 'build: linux (armv7)'
+    outputs:
+      build_cache_artifact_id: ${{ steps.linux_cross_build.outputs.build-cache-artifact-id }}
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build linux/armv7 target
+        id: linux_cross_build
+        uses: ./.github/actions/linux-cross-build
+        with:
+          target: armv7
+          goarch: arm
+          goarm: "7"
+
+  build-linux-mips:
+    name: 'build: linux (mips)'
+    outputs:
+      build_cache_artifact_id: ${{ steps.linux_cross_build.outputs.build-cache-artifact-id }}
+      smoke_result: ${{ steps.linux_cross_build.outputs.smoke-result }}
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build linux/mips target
+        id: linux_cross_build
+        uses: ./.github/actions/linux-cross-build
+        with:
+          target: mips
+          goarch: mips
+          gomips: softfloat
+          emulator: qemu-mips
+
+  build-linux-mipsle:
+    name: 'build: linux (mipsle)'
+    outputs:
+      build_cache_artifact_id: ${{ steps.linux_cross_build.outputs.build-cache-artifact-id }}
+      smoke_result: ${{ steps.linux_cross_build.outputs.smoke-result }}
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build linux/mipsle target
+        id: linux_cross_build
+        uses: ./.github/actions/linux-cross-build
+        with:
+          target: mipsle
+          goarch: mipsle
+          gomips: softfloat
+          emulator: qemu-mipsel
+
+  ops-publish-mips-smoke-results:
+    name: 'ops: publish-mips-smoke-results'
+    if: ${{ !cancelled() }}
+    needs:
+      - build-linux-mips
+      - build-linux-mipsle
+    runs-on: ubuntu-26.04
+    continue-on-error: true
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Record MIPS startup smoke results
+        env:
+          MIPS_SMOKE_RESULT: ${{ needs.build-linux-mips.outputs.smoke_result }}
+          MIPSLE_SMOKE_RESULT: ${{ needs.build-linux-mipsle.outputs.smoke_result }}
+          MIPS_BUILD_RESULT: ${{ needs.build-linux-mips.result }}
+          MIPSLE_BUILD_RESULT: ${{ needs.build-linux-mipsle.result }}
+        run: |
+          set -euo pipefail
+          result_file="$RUNNER_TEMP/mips-smoke-results/results.txt"
+          mkdir -p "$(dirname "$result_file")"
+          normalize_result() {
+            case "${1:-}" in
+              passed|failed|timed-out|unavailable) printf '%s' "$1" ;;
+              *) printf '%s' not-run ;;
+            esac
+          }
+          normalize_build_result() {
+            case "${1:-}" in
+              success|failure|cancelled|skipped) printf '%s' "$1" ;;
+              *) printf '%s' unknown ;;
+            esac
+          }
+          printf 'mips=%s\nmipsle=%s\nmips_build=%s\nmipsle_build=%s\ncommit=%s\n' \
+            "$(normalize_result "$MIPS_SMOKE_RESULT")" \
+            "$(normalize_result "$MIPSLE_SMOKE_RESULT")" \
+            "$(normalize_build_result "$MIPS_BUILD_RESULT")" \
+            "$(normalize_build_result "$MIPSLE_BUILD_RESULT")" \
+            "$GITHUB_SHA" > "$result_file"
+
+      - name: Upload MIPS startup smoke results
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: mips-smoke-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mips-smoke-results/results.txt
+          if-no-files-found: error
+          retention-days: 7
+
   check-sticker-license:
     name: 'check: sticker-license'
     if: ${{ !cancelled() }}
@@ -249,6 +410,9 @@ jobs:
 
       - name: Test Actions cache write policy
         run: python3 .github/scripts/test_actions_cache_policy.py
+
+      - name: Test Linux QEMU smoke timeouts and routing
+        run: python3 .github/scripts/test_linux_qemu_smoke.py
 
       - uses: actions/setup-go@v7.0.0
         with:
@@ -997,6 +1161,11 @@ jobs:
       - test-go
       - test-go-e2e
       - test-go-fleet-cap
+      - build-linux-amd64
+      - build-linux-arm64
+      - build-linux-armv7
+      - build-linux-mips
+      - build-linux-mipsle
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -1010,26 +1179,53 @@ jobs:
           TEST_GO_RESULT: ${{ needs.test-go.result }}
           TEST_GO_E2E_RESULT: ${{ needs.test-go-e2e.result }}
           TEST_GO_FLEET_CAP_RESULT: ${{ needs.test-go-fleet-cap.result }}
+          BUILD_LINUX_AMD64_RESULT: ${{ needs.build-linux-amd64.result }}
+          BUILD_LINUX_ARM64_RESULT: ${{ needs.build-linux-arm64.result }}
+          BUILD_LINUX_ARMV7_RESULT: ${{ needs.build-linux-armv7.result }}
+          BUILD_LINUX_MIPS_RESULT: ${{ needs.build-linux-mips.result }}
+          BUILD_LINUX_MIPSLE_RESULT: ${{ needs.build-linux-mipsle.result }}
           TEST_GO_CACHE_ARTIFACT_ID: ${{ needs.test-go.outputs.build_cache_artifact_id }}
           TEST_GO_E2E_CACHE_ARTIFACT_ID: ${{ needs.test-go-e2e.outputs.build_cache_artifact_id }}
           TEST_GO_FLEET_CAP_CACHE_ARTIFACT_ID: ${{ needs.test-go-fleet-cap.outputs.build_cache_artifact_id }}
+          BUILD_LINUX_AMD64_CACHE_ARTIFACT_ID: ${{ needs.build-linux-amd64.outputs.build_cache_artifact_id }}
+          BUILD_LINUX_ARM64_CACHE_ARTIFACT_ID: ${{ needs.build-linux-arm64.outputs.build_cache_artifact_id }}
+          BUILD_LINUX_ARMV7_CACHE_ARTIFACT_ID: ${{ needs.build-linux-armv7.outputs.build_cache_artifact_id }}
+          BUILD_LINUX_MIPS_CACHE_ARTIFACT_ID: ${{ needs.build-linux-mips.outputs.build_cache_artifact_id }}
+          BUILD_LINUX_MIPSLE_CACHE_ARTIFACT_ID: ${{ needs.build-linux-mipsle.outputs.build_cache_artifact_id }}
         run: |
           if [[ "$GITHUB_REF" == "refs/heads/main" &&
                 "$TEST_GO_RESULT" == "success" &&
                 "$TEST_GO_E2E_RESULT" == "success" &&
-                "$TEST_GO_FLEET_CAP_RESULT" == "success" ]]; then
-            for artifact_id in "$TEST_GO_CACHE_ARTIFACT_ID" "$TEST_GO_E2E_CACHE_ARTIFACT_ID" "$TEST_GO_FLEET_CAP_CACHE_ARTIFACT_ID"; do
+                "$TEST_GO_FLEET_CAP_RESULT" == "success" &&
+                "$BUILD_LINUX_AMD64_RESULT" == "success" &&
+                "$BUILD_LINUX_ARM64_RESULT" == "success" &&
+                "$BUILD_LINUX_ARMV7_RESULT" == "success" &&
+                "$BUILD_LINUX_MIPS_RESULT" == "success" &&
+                "$BUILD_LINUX_MIPSLE_RESULT" == "success" ]]; then
+            artifact_ids=(
+              "$TEST_GO_CACHE_ARTIFACT_ID"
+              "$TEST_GO_E2E_CACHE_ARTIFACT_ID"
+              "$TEST_GO_FLEET_CAP_CACHE_ARTIFACT_ID"
+              "$BUILD_LINUX_AMD64_CACHE_ARTIFACT_ID"
+              "$BUILD_LINUX_ARM64_CACHE_ARTIFACT_ID"
+              "$BUILD_LINUX_ARMV7_CACHE_ARTIFACT_ID"
+              "$BUILD_LINUX_MIPS_CACHE_ARTIFACT_ID"
+              "$BUILD_LINUX_MIPSLE_CACHE_ARTIFACT_ID"
+            )
+            validated_artifact_ids=()
+            for artifact_id in "${artifact_ids[@]}"; do
               if [[ ! "$artifact_id" =~ ^[0-9]+$ ]]; then
                 echo "::error::missing valid Go build cache artifact ID"
                 exit 1
               fi
+              for existing_id in "${validated_artifact_ids[@]}"; do
+                if [[ "$artifact_id" == "$existing_id" ]]; then
+                  echo "::error::Go build cache artifact IDs must be distinct"
+                  exit 1
+                fi
+              done
+              validated_artifact_ids+=("$artifact_id")
             done
-            if [[ "$TEST_GO_CACHE_ARTIFACT_ID" == "$TEST_GO_E2E_CACHE_ARTIFACT_ID" ||
-                  "$TEST_GO_CACHE_ARTIFACT_ID" == "$TEST_GO_FLEET_CAP_CACHE_ARTIFACT_ID" ||
-                  "$TEST_GO_E2E_CACHE_ARTIFACT_ID" == "$TEST_GO_FLEET_CAP_CACHE_ARTIFACT_ID" ]]; then
-              echo "::error::Go build cache artifact IDs must be distinct"
-              exit 1
-            fi
             echo "eligible=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -1070,6 +1266,41 @@ jobs:
           artifact-ids: ${{ needs.test-go-fleet-cap.outputs.build_cache_artifact_id }}
           path: ${{ runner.temp }}/go-build-cache/test-go-fleet-cap
 
+      - name: Download Go build cache from linux amd64
+        if: ${{ steps.eligibility.outputs.eligible == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-linux-amd64.outputs.build_cache_artifact_id }}
+          path: ${{ runner.temp }}/go-build-cache/build-linux-amd64
+
+      - name: Download Go build cache from linux arm64
+        if: ${{ steps.eligibility.outputs.eligible == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-linux-arm64.outputs.build_cache_artifact_id }}
+          path: ${{ runner.temp }}/go-build-cache/build-linux-arm64
+
+      - name: Download Go build cache from linux armv7
+        if: ${{ steps.eligibility.outputs.eligible == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-linux-armv7.outputs.build_cache_artifact_id }}
+          path: ${{ runner.temp }}/go-build-cache/build-linux-armv7
+
+      - name: Download Go build cache from linux mips
+        if: ${{ steps.eligibility.outputs.eligible == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-linux-mips.outputs.build_cache_artifact_id }}
+          path: ${{ runner.temp }}/go-build-cache/build-linux-mips
+
+      - name: Download Go build cache from linux mipsle
+        if: ${{ steps.eligibility.outputs.eligible == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-linux-mipsle.outputs.build_cache_artifact_id }}
+          path: ${{ runner.temp }}/go-build-cache/build-linux-mipsle
+
       - name: Restore Go build cache file modes
         if: ${{ steps.eligibility.outputs.eligible == 'true' }}
         run: |
@@ -1082,8 +1313,9 @@ jobs:
             tar -xf "$snapshot" -C "$HOME/.cache"
           done
 
-      # These single-ID downloads fail if any snapshot is absent. Keep pruning
-      # after all three so a partial rerun cannot save an incomplete cache.
+      # Single-artifact downloads fail if a snapshot is absent. Prune only
+      # after every source cache is present so a partial rerun cannot save an
+      # incomplete cache.
       - name: Prune previous Go build snapshots
         if: ${{ steps.eligibility.outputs.eligible == 'true' }}
         env:
@@ -2404,6 +2636,11 @@ jobs:
       - test-k8s-deploy
       - publish-k8s-images
       - build-darwin
+      - build-linux-amd64
+      - build-linux-arm64
+      - build-linux-armv7
+      - build-linux-mips
+      - build-linux-mipsle
       - test-go-e2e
       - test-go-fleet-cap
       - ops-go-build-cache
@@ -2438,6 +2675,11 @@ jobs:
           K8S_DEPLOY_RESULT: ${{ needs.test-k8s-deploy.result }}
           PUBLISH_K8S_IMAGES_RESULT: ${{ needs.publish-k8s-images.result }}
           BUILD_DARWIN_RESULT: ${{ needs.build-darwin.result }}
+          BUILD_LINUX_AMD64_RESULT: ${{ needs.build-linux-amd64.result }}
+          BUILD_LINUX_ARM64_RESULT: ${{ needs.build-linux-arm64.result }}
+          BUILD_LINUX_ARMV7_RESULT: ${{ needs.build-linux-armv7.result }}
+          BUILD_LINUX_MIPS_RESULT: ${{ needs.build-linux-mips.result }}
+          BUILD_LINUX_MIPSLE_RESULT: ${{ needs.build-linux-mipsle.result }}
           TEST_GO_E2E_RESULT: ${{ needs.test-go-e2e.result }}
           TEST_GO_FLEET_CAP_RESULT: ${{ needs.test-go-fleet-cap.result }}
           GO_BUILD_CACHE_RESULT: ${{ needs.ops-go-build-cache.result }}
@@ -2476,6 +2718,11 @@ jobs:
             "test-k8s-deploy=$K8S_DEPLOY_RESULT"
             "publish-k8s-images=$PUBLISH_K8S_IMAGES_RESULT"
             "build-darwin=$BUILD_DARWIN_RESULT"
+            "build-linux-amd64=$BUILD_LINUX_AMD64_RESULT"
+            "build-linux-arm64=$BUILD_LINUX_ARM64_RESULT"
+            "build-linux-armv7=$BUILD_LINUX_ARMV7_RESULT"
+            "build-linux-mips=$BUILD_LINUX_MIPS_RESULT"
+            "build-linux-mipsle=$BUILD_LINUX_MIPSLE_RESULT"
             "test-go-e2e=$TEST_GO_E2E_RESULT"
             "test-go-fleet-cap=$TEST_GO_FLEET_CAP_RESULT"
             "ops-go-build-cache=$GO_BUILD_CACHE_RESULT"
@@ -2505,6 +2752,11 @@ jobs:
                 "$K8S_DEPLOY_RESULT" != "success" ||
                 "$PUBLISH_K8S_IMAGES_RESULT" != "$expected_publish_result" ||
                 "$BUILD_DARWIN_RESULT" != "success" ||
+                "$BUILD_LINUX_AMD64_RESULT" != "success" ||
+                "$BUILD_LINUX_ARM64_RESULT" != "success" ||
+                "$BUILD_LINUX_ARMV7_RESULT" != "success" ||
+                "$BUILD_LINUX_MIPS_RESULT" != "success" ||
+                "$BUILD_LINUX_MIPSLE_RESULT" != "success" ||
                 "$TEST_GO_E2E_RESULT" != "success" ||
                 "$TEST_GO_FLEET_CAP_RESULT" != "success" ||
                 "$GO_BUILD_CACHE_RESULT" != "success" ||

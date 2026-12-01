@@ -133,6 +133,9 @@ class ActionsCachePolicyTests(unittest.TestCase):
         cache_body = cache_job.group("body")
         self.assertIn("name: 'ops: go-build-cache'", cache_body)
         self.assertIn("if: ${{ always() }}", cache_body)
+        linux_targets = ("amd64", "arm64", "armv7", "mips", "mipsle")
+        for target in linux_targets:
+            self.assertIn(f"      - build-linux-{target}\n", cache_body)
         self.assertIn(
             "key: go-build-v2-${{ runner.os }}-"
             "${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}",
@@ -146,6 +149,11 @@ class ActionsCachePolicyTests(unittest.TestCase):
         ):
             self.assertIn(f"{env_name}: ${{{{ needs.{job_name}.result }}}}", eligibility)
             self.assertIn(f'"${env_name}" == "success"', eligibility)
+        for target in linux_targets:
+            job_name = f"build-linux-{target}"
+            env_name = f"BUILD_LINUX_{target.upper()}_RESULT"
+            self.assertIn(f"{env_name}: ${{{{ needs.{job_name}.result }}}}", eligibility)
+            self.assertIn(f'"${env_name}" == "success"', eligibility)
         for job_name, env_name in (
             ("test-go", "TEST_GO_CACHE_ARTIFACT_ID"),
             ("test-go-e2e", "TEST_GO_E2E_CACHE_ARTIFACT_ID"),
@@ -155,22 +163,23 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 f"{env_name}: ${{{{ needs.{job_name}.outputs.build_cache_artifact_id }}}}",
                 eligibility,
             )
-        self.assertIn(
-            'for artifact_id in "$TEST_GO_CACHE_ARTIFACT_ID" '
-            '"$TEST_GO_E2E_CACHE_ARTIFACT_ID" "$TEST_GO_FLEET_CAP_CACHE_ARTIFACT_ID"; do',
-            eligibility,
-        )
+        for target in linux_targets:
+            job_name = f"build-linux-{target}"
+            env_name = f"BUILD_LINUX_{target.upper()}_CACHE_ARTIFACT_ID"
+            self.assertIn(
+                f"{env_name}: ${{{{ needs.{job_name}.outputs.build_cache_artifact_id }}}}",
+                eligibility,
+            )
+        self.assertIn("artifact_ids=(", eligibility)
+        self.assertIn('for artifact_id in "${artifact_ids[@]}"; do', eligibility)
         self.assertIn('[[ ! "$artifact_id" =~ ^[0-9]+$ ]]', eligibility)
-        for first, second in (
-            ("TEST_GO_CACHE_ARTIFACT_ID", "TEST_GO_E2E_CACHE_ARTIFACT_ID"),
-            ("TEST_GO_CACHE_ARTIFACT_ID", "TEST_GO_FLEET_CAP_CACHE_ARTIFACT_ID"),
-            ("TEST_GO_E2E_CACHE_ARTIFACT_ID", "TEST_GO_FLEET_CAP_CACHE_ARTIFACT_ID"),
-        ):
-            self.assertIn(f'"${first}" == "${second}"', eligibility)
+        self.assertIn("validated_artifact_ids=()", eligibility)
+        self.assertIn('for existing_id in "${validated_artifact_ids[@]}"; do', eligibility)
+        self.assertIn('validated_artifact_ids+=("$artifact_id")', eligibility)
         self.assertIn('"$GITHUB_REF" == "refs/heads/main"', eligibility)
         self.assertIn("steps.eligibility.outputs.eligible == 'true'", cache_body)
         self.assertIn("uses: actions/cache/restore@v6.1.0", cache_body)
-        self.assertEqual(cache_body.count("uses: actions/download-artifact@v8.0.2"), 3)
+        self.assertEqual(cache_body.count("uses: actions/download-artifact@v8.0.2"), 8)
         self.assertNotIn("pattern: go-build-cache-", cache_body)
         for job_name in test_jobs:
             self.assertIn(f"- name: Download Go build cache from {job_name}", cache_body)
@@ -184,6 +193,21 @@ class ActionsCachePolicyTests(unittest.TestCase):
             )
             self.assertLess(
                 cache_body.index(f"- name: Download Go build cache from {job_name}"),
+                cache_body.index("- name: Prune previous Go build snapshots"),
+            )
+        for target in linux_targets:
+            step_name = f"Download Go build cache from linux {target}"
+            self.assertIn(f"- name: {step_name}", cache_body)
+            self.assertIn(
+                f"artifact-ids: ${{{{ needs.build-linux-{target}.outputs.build_cache_artifact_id }}}}",
+                cache_body,
+            )
+            self.assertIn(
+                f"path: ${{{{ runner.temp }}}}/go-build-cache/build-linux-{target}",
+                cache_body,
+            )
+            self.assertLess(
+                cache_body.index(f"- name: {step_name}"),
                 cache_body.index("- name: Prune previous Go build snapshots"),
             )
         self.assertLess(
@@ -220,6 +244,13 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIn("GO_BUILD_CACHE_RESULT: ${{ needs.ops-go-build-cache.result }}", ci_body)
         self.assertIn('"ops-go-build-cache=$GO_BUILD_CACHE_RESULT"', ci_body)
         self.assertIn('"$GO_BUILD_CACHE_RESULT" != "success"', ci_body)
+        for target in linux_targets:
+            job_name = f"build-linux-{target}"
+            env_name = f"BUILD_LINUX_{target.upper()}_RESULT"
+            self.assertIn(f"      - {job_name}\n", ci_body)
+            self.assertIn(f"{env_name}: ${{{{ needs.{job_name}.result }}}}", ci_body)
+            self.assertIn(f'"{job_name}=${env_name}"', ci_body)
+            self.assertIn(f'"${env_name}" != "success"', ci_body)
 
         publisher = re.search(
             r"(?ms)^  publish-k8s-images:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
@@ -227,6 +258,195 @@ class ActionsCachePolicyTests(unittest.TestCase):
         )
         self.assertIsNotNone(publisher, "missing k8s image publisher job")
         self.assertNotIn("ops-go-build-cache", publisher.group("body"))
+
+    def test_linux_cross_build_lanes_and_stripped_size_summary(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        action_path = Path(__file__).parents[1] / "actions" / "linux-cross-build" / "action.yml"
+        action = action_path.read_text(encoding="utf-8")
+        targets = {
+            "amd64": ("amd64", None, None),
+            "arm64": ("arm64", None, None),
+            "armv7": ("arm", 'goarm: "7"', None),
+            "mips": ("mips", "gomips: softfloat", "emulator: qemu-mips"),
+            "mipsle": ("mipsle", "gomips: softfloat", "emulator: qemu-mipsel"),
+        }
+        for target, (goarch, tuning, emulator) in targets.items():
+            job_name = f"build-linux-{target}"
+            job = re.search(
+                rf"(?ms)^  {re.escape(job_name)}:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+                workflow,
+            )
+            self.assertIsNotNone(job, f"missing {job_name} job")
+            body = job.group("body")
+            with self.subTest(target=target):
+                self.assertIn(f"name: 'build: linux ({target})'", body)
+                self.assertIn(
+                    "build_cache_artifact_id: ${{ steps.linux_cross_build.outputs.build-cache-artifact-id }}",
+                    body,
+                )
+                self.assertIn("uses: actions/checkout@v7.0.1", body)
+                self.assertIn("persist-credentials: false", body)
+                self.assertLess(
+                    body.index("uses: actions/checkout@v7.0.1"),
+                    body.index("uses: ./.github/actions/linux-cross-build"),
+                )
+                self.assertIn("uses: ./.github/actions/linux-cross-build", body)
+                self.assertIn(f"target: {target}", body)
+                self.assertIn(f"goarch: {goarch}", body)
+                self.assertIn("id: linux_cross_build", body)
+                if tuning is not None:
+                    self.assertIn(tuning, body)
+                if emulator is not None:
+                    self.assertIn(emulator, body)
+                    self.assertIn(
+                        "smoke_result: ${{ steps.linux_cross_build.outputs.smoke-result }}",
+                        body,
+                    )
+
+        self.assertNotIn("actions/checkout@", action)
+        self.assertIn('CGO_ENABLED: "0"', action)
+        self.assertIn("GOOS: linux", action)
+        self.assertIn("GOARCH: ${{ inputs.goarch }}", action)
+        self.assertIn("GOARM: ${{ inputs.goarm }}", action)
+        self.assertIn("GOMIPS: ${{ inputs.gomips }}", action)
+        self.assertIn(
+            "key: go-build-v2-${{ runner.os }}-"
+            "${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}",
+            action,
+        )
+        self.assertIn(
+            "restore-keys: go-build-v2-${{ runner.os }}-"
+            "${{ hashFiles('**/go.sum') }}-",
+            action,
+        )
+        self.assertIn(
+            'go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/teagramd" ./cmd/teagramd',
+            action,
+        )
+        self.assertIn("stat -c '%s' \"$RUNNER_TEMP/teagramd\"", action)
+        self.assertIn('"$GITHUB_STEP_SUMMARY"', action)
+        self.assertIn("${size_bytes} bytes", action)
+        self.assertIn("Install MIPS user-mode emulation", action)
+        self.assertIn("qemu-user", action)
+        self.assertIn("timeout --signal=TERM --kill-after=15s 180s", action)
+        self.assertIn("Smoke-test MIPS startup under user-mode emulation", action)
+        self.assertIn("bash .github/scripts/run-linux-qemu-smoke.sh", action)
+        self.assertEqual(action.count("continue-on-error: true"), 2)
+        smoke_step = re.search(
+            r"(?ms)^    - name: Smoke-test MIPS startup under user-mode emulation\n"
+            r"(?P<body>.*?)(?=^    - name:|\Z)",
+            action,
+        )
+        self.assertIsNotNone(smoke_step, "MIPS smoke step is missing")
+        self.assertIn("continue-on-error: true", smoke_step.group("body"))
+        smoke_script = action_path.parents[2] / "scripts" / "run-linux-qemu-smoke.sh"
+        self.assertIn(
+            'timeout --signal=TERM --kill-after=5s "${smoke_timeout_seconds}s"',
+            smoke_script.read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "value: ${{ steps.mips_smoke.outputs.result }}",
+            action,
+        )
+        self.assertIn(
+            "value: ${{ steps.upload_build_cache.outputs.artifact-id }}",
+            action,
+        )
+        self.assertIn("id: upload_build_cache", action)
+        self.assertIn(
+            "name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-"
+            "build-linux-${{ inputs.target }}",
+            action,
+        )
+
+    def test_main_mips_smoke_ticket_route_is_a_separate_workflow(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        publish_job = re.search(
+            r"(?ms)^  ops-publish-mips-smoke-results:\n"
+            r"(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+            workflow,
+        )
+        self.assertIsNotNone(publish_job, "MIPS smoke result publisher is missing")
+        publish_body = publish_job.group("body")
+        self.assertIn("name: 'ops: publish-mips-smoke-results'", publish_body)
+        self.assertIn("needs.build-linux-mips.outputs.smoke_result", publish_body)
+        self.assertIn("needs.build-linux-mipsle.outputs.smoke_result", publish_body)
+        self.assertIn("needs.build-linux-mips.result", publish_body)
+        self.assertIn("needs.build-linux-mipsle.result", publish_body)
+        self.assertIn("actions/upload-artifact@v7.0.1", publish_body)
+        self.assertIn(
+            "mips-smoke-results-${{ github.run_id }}-${{ github.run_attempt }}",
+            publish_body,
+        )
+        self.assertIn("continue-on-error: true", publish_body)
+
+        ci_job = re.search(
+            r"(?ms)^  ci:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+            workflow,
+        )
+        self.assertIsNotNone(ci_job, "missing CI aggregate job")
+        self.assertNotIn("ops-publish-mips-smoke-results", ci_job.group("body"))
+
+        route_workflow = (WORKFLOW.parent / "mips-smoke-ticket-route.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("workflows: [CI]", route_workflow)
+        self.assertIn("types: [completed]", route_workflow)
+        self.assertIn("branches: [main]", route_workflow)
+        self.assertIn("workflow_dispatch:", route_workflow)
+        self.assertIn("issue:", route_workflow)
+        self.assertIn("leave empty to verify separate ticket creation", route_workflow)
+        self.assertIn("default: ''", route_workflow)
+        self.assertIn("run-name: ${{ inputs.issue", route_workflow)
+        self.assertIn("probe_smoke_failure:", route_workflow)
+        self.assertIn("normal workflow failure handoff", route_workflow)
+        self.assertIn("github.ref == 'refs/heads/main'", route_workflow)
+        self.assertIn("Generate the intentional route probe result", route_workflow)
+        self.assertIn("mips=timed-out\\nmipsle=passed\\nmips_build=success", route_workflow)
+        self.assertIn("mipsle_build=success\\ncommit=%s\\n", route_workflow)
+        self.assertIn("workflow_run.conclusion == 'success'", route_workflow)
+        self.assertIn("workflow_run.conclusion == 'failure'", route_workflow)
+        self.assertIn("workflow_run.event == 'push'", route_workflow)
+        self.assertIn("workflow_run.head_branch == 'main'", route_workflow)
+        self.assertIn("github.event.workflow_run.id", route_workflow)
+        self.assertIn(
+            "Check whether CI run has the MIPS smoke publisher", route_workflow
+        )
+        self.assertIn(
+            "actions/runs/$RUN_ID/jobs?filter=all&per_page=100", route_workflow
+        )
+        self.assertIn("check_mips_smoke_publisher.py", route_workflow)
+        self.assertIn("steps.publisher.outputs.available == 'true'", route_workflow)
+        self.assertNotIn("github.event.workflow_run.head_sha", route_workflow)
+        self.assertIn("gh api --paginate --slurp", route_workflow)
+        self.assertIn(
+            "actions/runs/$RUN_ID/artifacts?per_page=100",
+            route_workflow,
+        )
+        self.assertIn("select_mips_smoke_artifact.py", route_workflow)
+        self.assertIn("steps.select_smoke_artifact.outputs.name", route_workflow)
+        self.assertNotIn("github.event.workflow_run.run_attempt", route_workflow)
+        self.assertIn("route-main-mips-smoke-failure.sh", route_workflow)
+        self.assertNotIn("continue-on-error", route_workflow)
+
+        deploy_workflow = (WORKFLOW.parent / "deploy.yml").read_text(encoding="utf-8")
+        self.assertIn("workflows: [CI]", deploy_workflow)
+        deploy_job = re.search(
+            r"(?ms)^  deploy-server:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+            deploy_workflow,
+        )
+        self.assertIsNotNone(deploy_job, "production deploy job is missing")
+        self.assertIn(
+            "github.event.workflow_run.conclusion == 'success'",
+            deploy_job.group("body"),
+        )
+        self.assertNotIn("MIPS smoke ticket route", deploy_workflow)
+
+        route_script = Path(__file__).with_name("route-main-mips-smoke-failure.sh")
+        self.assertIn(
+            "category: phase-failure; phase: qemu-startup",
+            route_script.read_text(encoding="utf-8"),
+        )
 
     def test_e2e_admin_go_module_cache_save_is_best_effort_and_uses_resolved_key(
         self,
