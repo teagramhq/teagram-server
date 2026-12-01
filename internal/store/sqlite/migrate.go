@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,17 +32,44 @@ func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
 		return fmt.Errorf("sqlite: create migration metadata table: %w", err)
 	}
 
+	applied, err := readAppliedMigrations(ctx, db)
+	if err != nil {
+		return err
+	}
+	filesByOrder := make(map[uint64]migrationSource, len(files))
 	for _, file := range files {
-		var appliedHash string
-		err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT sha256 FROM %s WHERE version = ?`, migrationMetadataTable), file.version).Scan(&appliedHash)
-		if err == nil {
-			if appliedHash != file.hash {
-				return fmt.Errorf("sqlite: applied migration %s changed (recorded sha256 %s, embedded sha256 %s)", file.version, appliedHash, file.hash)
-			}
-			continue
+		filesByOrder[file.order] = file
+	}
+	appliedOrders := make([]uint64, 0, len(applied))
+	for order := range applied {
+		appliedOrders = append(appliedOrders, order)
+	}
+	slices.Sort(appliedOrders)
+	var highestApplied uint64
+	hasApplied := false
+	for _, order := range appliedOrders {
+		appliedHash := applied[order]
+		file, ok := filesByOrder[order]
+		if !ok {
+			return fmt.Errorf("sqlite: recorded migration %d has no embedded file", order)
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("sqlite: read migration %s state: %w", file.version, err)
+		if appliedHash != file.hash {
+			return fmt.Errorf("sqlite: applied migration %s changed (recorded sha256 %s, embedded sha256 %s)", file.version, appliedHash, file.hash)
+		}
+		if !hasApplied || order > highestApplied {
+			highestApplied = order
+			hasApplied = true
+		}
+	}
+	for _, file := range files {
+		if _, ok := applied[file.order]; !ok && hasApplied && file.order < highestApplied {
+			return fmt.Errorf("sqlite: pending migration %s precedes applied migration %d", file.version, highestApplied)
+		}
+	}
+
+	for _, file := range files {
+		if _, ok := applied[file.order]; ok {
+			continue
 		}
 
 		tx, err := db.BeginTx(ctx, nil)
@@ -51,7 +79,8 @@ func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
 		if _, err := tx.ExecContext(ctx, string(file.sql)); err != nil {
 			return rollback(tx, fmt.Errorf("sqlite: apply migration %s: %w", file.version, err))
 		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(version, sha256) VALUES (?, ?)`, migrationMetadataTable), file.version, file.hash); err != nil {
+		versionKey := strconv.FormatUint(file.order, 10)
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(version, sha256) VALUES (?, ?)`, migrationMetadataTable), versionKey, file.hash); err != nil {
 			return rollback(tx, fmt.Errorf("sqlite: record migration %s: %w", file.version, err))
 		}
 		if err := tx.Commit(); err != nil {
@@ -59,6 +88,39 @@ func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
 		}
 	}
 	return nil
+}
+
+func readAppliedMigrations(ctx context.Context, db *sql.DB) (applied map[uint64]string, resultErr error) {
+	rows, err := db.QueryContext(ctx, `SELECT version, sha256 FROM `+migrationMetadataTable)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: read migration state: %w", err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("sqlite: close migration state rows: %w", err))
+		}
+	}()
+
+	applied = make(map[uint64]string)
+	for rows.Next() {
+		var version string
+		var hash string
+		if err := rows.Scan(&version, &hash); err != nil {
+			return nil, fmt.Errorf("sqlite: read migration state row: %w", err)
+		}
+		order, err := strconv.ParseUint(version, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: recorded migration version %q is invalid: %w", version, err)
+		}
+		if _, exists := applied[order]; exists {
+			return nil, fmt.Errorf("sqlite: duplicate recorded migration version %d", order)
+		}
+		applied[order] = hash
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: read migration state rows: %w", err)
+	}
+	return applied, nil
 }
 
 func readMigrations(fsys fs.FS) ([]migrationSource, error) {

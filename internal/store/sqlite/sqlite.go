@@ -55,8 +55,8 @@ type Options struct {
 
 // DB owns the single writer and read-only connection pools for one database file.
 type DB struct {
-	Writer *sql.DB
-	Reader *sql.DB
+	writer *sql.DB
+	reader *sql.DB
 
 	lockFile  *os.File
 	closeOnce sync.Once
@@ -79,16 +79,51 @@ func (db *DB) Close() error {
 	}
 	db.closeOnce.Do(func() {
 		var readerErr, writerErr error
-		if db.Reader != nil {
-			readerErr = db.Reader.Close()
+		if db.reader != nil {
+			readerErr = db.reader.Close()
 		}
-		if db.Writer != nil {
-			writerErr = db.Writer.Close()
+		if db.writer != nil {
+			writerErr = db.writer.Close()
 		}
 		db.closeErr = errors.Join(readerErr, writerErr, releaseDatabaseLock(db.lockFile))
 		db.lockFile = nil
 	})
 	return db.closeErr
+}
+
+// ExecContext executes a statement through the single writer connection.
+func (db *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return db.writer.ExecContext(ctx, query, args...)
+}
+
+// QueryContext executes a read query through the read-only connection pool.
+func (db *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return db.reader.QueryContext(ctx, query, args...)
+}
+
+// QueryRowContext executes a single-row read query through the read-only connection pool.
+func (db *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return db.reader.QueryRowContext(ctx, query, args...)
+}
+
+// WriteQueryContext executes a writer query that returns rows, such as a RETURNING statement.
+func (db *DB) WriteQueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return db.writer.QueryContext(ctx, query, args...)
+}
+
+// WriteQueryRowContext executes a writer query that returns one row, such as a RETURNING statement.
+func (db *DB) WriteQueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return db.writer.QueryRowContext(ctx, query, args...)
+}
+
+// BeginWriteTx starts a transaction on the single writer connection.
+func (db *DB) BeginWriteTx(ctx context.Context) (*sql.Tx, error) {
+	return db.writer.BeginTx(ctx, nil)
+}
+
+// BeginReadTx starts a transaction on the read-only connection pool.
+func (db *DB) BeginReadTx(ctx context.Context) (*sql.Tx, error) {
+	return db.reader.BeginTx(ctx, nil)
 }
 
 func openWithMigrations(ctx context.Context, path string, key []byte, opts Options, migrations fs.FS) (result *DB, resultErr error) {
@@ -160,7 +195,7 @@ func openWithMigrations(ctx context.Context, path string, key []byte, opts Optio
 	}
 
 	keepLock = true
-	return &DB{Writer: writer, Reader: reader, lockFile: lockFile}, nil
+	return &DB{writer: writer, reader: reader, lockFile: lockFile}, nil
 }
 
 func canonicalDatabasePath(path string) (string, error) {
