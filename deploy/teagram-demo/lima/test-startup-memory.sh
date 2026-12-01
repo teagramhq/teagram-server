@@ -269,12 +269,6 @@ services:
         bind:
           create_host_path: false
   edge:
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 10s
     volumes:
       - type: bind
         source: $RUNTIME_DIR/tmp/edge
@@ -398,9 +392,20 @@ verify_scenario() {
     | tee -a "$REPORT_FILE"
 }
 
+# The edge container has no healthcheck: it is capped at 6 MiB, and a
+# `docker exec` into it OOM-kills runc before the probe starts. Production
+# checks /healthz from outside too, so probe it from the edge network and
+# allow nginx a moment to listen after Compose reports the container running.
 probe_frontdoor() {
-  docker run --rm --network "${PROJECT}_edge" "$BUSYBOX_IMAGE" \
-    wget -q -O /dev/null http://edge:8080/healthz
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if docker run --rm --network "${PROJECT}_edge" "$BUSYBOX_IMAGE" \
+      wget -q -O /dev/null -T 3 http://edge:8080/healthz; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
 }
 
 verify_migration_probe() {
