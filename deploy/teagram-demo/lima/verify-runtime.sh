@@ -8,6 +8,9 @@ SECRETS_DIR=${TEAGRAM_DEMO_SECRETS_DIR:-/var/lib/teagram-demo/secrets}
 COMPOSE_FILE="$SCRIPT_DIR/compose.yaml"
 PROJECT_NAME=${TEAGRAM_DEMO_COMPOSE_PROJECT_NAME:-teagram-demo}
 SCENARIO=${TEAGRAM_DEMO_MEMORY_SCENARIO:-runtime}
+PROC_ROOT=${TEAGRAM_DEMO_TEST_PROC_ROOT:-/proc}
+CGROUP_ROOT=${TEAGRAM_DEMO_TEST_CGROUP_ROOT:-/sys/fs/cgroup}
+MEMINFO_FILE=${TEAGRAM_DEMO_TEST_MEMINFO_FILE:-/proc/meminfo}
 LONG_RUNNING_SERVICES=(postgres teagramd turnstile-egress haproxy edge cloudflared)
 ONE_SHOT_SERVICES=(migrate)
 MIN_HEADROOM_BYTES=$((2 * 1024 * 1024))
@@ -31,16 +34,16 @@ fail() {
 
 memory_cgroup_path() {
   local pid=$1 relative
-  [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/cgroup ]] || return 1
-  relative=$(awk -F: '$1 == "0" { print $3; exit }' "/proc/$pid/cgroup")
+  [[ $pid =~ ^[1-9][0-9]*$ && -r $PROC_ROOT/$pid/cgroup ]] || return 1
+  relative=$(awk -F: '$1 == "0" { print $3; exit }' "$PROC_ROOT/$pid/cgroup")
   if [[ -n $relative ]]; then
     [[ $relative == /* && $relative != *../* ]] || return 1
-    printf '/sys/fs/cgroup%s\n' "$relative"
+    printf '%s%s\n' "${CGROUP_ROOT%/}" "$relative"
     return
   fi
-  relative=$(awk -F: '$2 ~ /(^|,)memory(,|$)/ { print $3; exit }' "/proc/$pid/cgroup")
+  relative=$(awk -F: '$2 ~ /(^|,)memory(,|$)/ { print $3; exit }' "$PROC_ROOT/$pid/cgroup")
   [[ $relative == /* && $relative != *../* ]] || return 1
-  printf '/sys/fs/cgroup/memory%s\n' "$relative"
+  printf '%s/memory%s\n' "${CGROUP_ROOT%/}" "$relative"
 }
 
 read_memory_counters() {
@@ -122,7 +125,7 @@ else
   done
 fi
 
-available_kib=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)
+available_kib=$(awk '/^MemAvailable:/ { print $2; exit }' "$MEMINFO_FILE")
 if [[ ! $available_kib =~ ^[0-9]+$ ]]; then
   fail host-memory 'could not read MemAvailable from /proc/meminfo'
 elif ((available_kib < MIN_AVAILABLE_KIB)); then

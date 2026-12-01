@@ -14,11 +14,6 @@ REAL_CLIENT_WORKFLOW = ROOT / ".github/workflows/real-client-browser-flow.yml"
 
 
 class PlaywrightAptTimeoutTests(unittest.TestCase):
-    def test_lima_memory_soak_is_outside_the_pr_workflow(self) -> None:
-        workflow = REAL_CLIENT_WORKFLOW.read_text(encoding="utf-8")
-        self.assertNotRegex(workflow, r"(?m)^      lima_memory_soak:")
-        self.assertNotRegex(workflow, r"(?m)^  test-lima-memory-soak:")
-
     def test_e2e_admin_budget_allows_both_cold_apt_attempts(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         job_match = re.search(

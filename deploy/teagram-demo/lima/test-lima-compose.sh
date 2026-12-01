@@ -371,6 +371,205 @@ if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SC
     raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
 PY
 
+# Exercise both memory-check scripts against deterministic container and
+# cgroup fixtures so their OOM and headroom failures are covered before Lima.
+MEMORY_TEST_BIN=$TMP_DIR/memory-test-bin
+RUNTIME_FIXTURE=$TMP_DIR/runtime-memory-fixture
+RUNTIME_PROC_ROOT=$RUNTIME_FIXTURE/proc
+RUNTIME_CGROUP_ROOT=$RUNTIME_FIXTURE/cgroup
+RUNTIME_MEMINFO=$RUNTIME_FIXTURE/meminfo
+mkdir -p "$MEMORY_TEST_BIN" "$RUNTIME_PROC_ROOT" "$RUNTIME_CGROUP_ROOT"
+cat > "$MEMORY_TEST_BIN/docker" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+scenario=${TEAGRAM_TEST_MEMORY_CHECK:?}
+if [[ ${1:-} == compose ]]; then
+  action=
+  for argument in "$@"; do
+    case "$argument" in
+      up|ps|down|logs) action=$argument ;;
+    esac
+  done
+  case "$action" in
+    ps)
+      if [[ " $* " == *" --quiet "* ]]; then
+        service=${!#}
+        printf 'container-%s\n' "$service"
+      fi
+      exit 0
+      ;;
+    up|down|logs) exit 0 ;;
+  esac
+fi
+
+if [[ ${1:-} == inspect ]]; then
+  format=${3:-}
+  id=${!#}
+  service=${id#container-}
+  if [[ $format == *'.State.Pid'* ]]; then
+    status=running
+    exit_code=0
+    oom_killed=false
+    health=healthy
+    case "$service" in
+      postgres) limit=51380224; pid=41001 ;;
+      teagramd) limit=50331648; pid=41002 ;;
+      turnstile-egress) limit=41943040; pid=41003 ;;
+      haproxy) limit=20971520; pid=41004 ;;
+      edge) limit=6291456; pid=41005 ;;
+      cloudflared) limit=31457280; pid=41006 ;;
+      migrate) status=exited; limit=134217728; pid=0; health=none ;;
+      *) printf 'unexpected runtime service: %s\n' "$service" >&2; exit 64 ;;
+    esac
+    if [[ $scenario == runtime-oom-killed && $service == teagramd ]]; then
+      oom_killed=true
+    fi
+    printf '%s %s %s %s %s %s\n' \
+      "$status" "$exit_code" "$oom_killed" "$limit" "$pid" "$health"
+    exit 0
+  fi
+
+  case "$service" in
+    turnstile-egress) limit=41943040 ;;
+    haproxy) limit=20971520 ;;
+    *) printf 'unexpected proxy service: %s\n' "$service" >&2; exit 64 ;;
+  esac
+  oom_killed=false
+  if [[ $scenario == startup-oom-killed && $service == turnstile-egress ]]; then
+    oom_killed=true
+  fi
+  printf 'running true %s %s\n' "$oom_killed" "$limit"
+  exit 0
+fi
+
+if [[ ${1:-} == exec ]]; then
+  id=${2:-}
+  service=${id#container-}
+  case "$service" in
+    turnstile-egress) limit=41943040; peak=10485760 ;;
+    haproxy) limit=20971520; peak=5242880 ;;
+    *) printf 'unexpected proxy exec: %s\n' "$service" >&2; exit 64 ;;
+  esac
+  oom_kill=0
+  if [[ $scenario == startup-oom-kill && $service == turnstile-egress ]]; then
+    oom_kill=1
+  elif [[ $scenario == startup-low-headroom && $service == turnstile-egress ]]; then
+    peak=$((limit - 2097151))
+  fi
+  printf '%s %s\n' "$peak" "$oom_kill"
+  exit 0
+fi
+
+printf 'unexpected docker invocation: %s\n' "$*" >&2
+exit 64
+EOF
+chmod 755 "$MEMORY_TEST_BIN/docker"
+
+runtime_pid() {
+  case "$1" in
+    postgres) printf '41001\n' ;;
+    teagramd) printf '41002\n' ;;
+    turnstile-egress) printf '41003\n' ;;
+    haproxy) printf '41004\n' ;;
+    edge) printf '41005\n' ;;
+    cloudflared) printf '41006\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+prepare_runtime_memory_fixture() {
+  local scenario=$1 available_kib=$2 service pid limit peak oom_kill
+  for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
+    pid=$(runtime_pid "$service")
+    case "$service" in
+      postgres) limit=51380224 ;;
+      teagramd) limit=50331648 ;;
+      turnstile-egress) limit=41943040 ;;
+      haproxy) limit=20971520 ;;
+      edge) limit=6291456 ;;
+      cloudflared) limit=31457280 ;;
+    esac
+    peak=$((limit / 2))
+    oom_kill=0
+    if [[ $scenario == runtime-oom-kill && $service == haproxy ]]; then
+      oom_kill=1
+    elif [[ $scenario == runtime-low-headroom && $service == edge ]]; then
+      peak=$((limit - 2097151))
+    fi
+    mkdir -p "$RUNTIME_PROC_ROOT/$pid" "$RUNTIME_CGROUP_ROOT/lima-test/$service"
+    printf '0::/lima-test/%s\n' "$service" > "$RUNTIME_PROC_ROOT/$pid/cgroup"
+    printf '%s\n' "$peak" > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.peak"
+    printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill %s\n' "$oom_kill" \
+      > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.events"
+  done
+  printf 'MemTotal: 1048576 kB\nMemAvailable: %s kB\n' "$available_kib" > "$RUNTIME_MEMINFO"
+}
+
+run_verify_runtime_case() {
+  local scenario=$1 expected=$2 available_kib=${3:-200000} output=$TMP_DIR/verify-runtime-$1.out status
+  prepare_runtime_memory_fixture "$scenario" "$available_kib"
+  if PATH="$MEMORY_TEST_BIN:$PATH" \
+    TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
+    TEAGRAM_DEMO_TEST_PROC_ROOT="$RUNTIME_PROC_ROOT" \
+    TEAGRAM_DEMO_TEST_CGROUP_ROOT="$RUNTIME_CGROUP_ROOT" \
+    TEAGRAM_DEMO_TEST_MEMINFO_FILE="$RUNTIME_MEMINFO" \
+    TEAGRAM_DEMO_MEMORY_SCENARIO=runtime-test \
+    "$SCRIPT_DIR/verify-runtime.sh" > "$output" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ $scenario == runtime-pass ]]; then
+    if ((status == 0)) && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
+      ok 'verify-runtime accepts healthy services with sufficient memory headroom'
+    else
+      not_ok 'verify-runtime accepts healthy services with sufficient memory headroom'
+      cat "$output" >&2
+    fi
+  elif ((status != 0)) && grep -Fq "$expected" "$output"; then
+    ok "verify-runtime rejects $scenario"
+  else
+    not_ok "verify-runtime rejects $scenario"
+    cat "$output" >&2
+  fi
+}
+
+run_startup_memory_case() {
+  local scenario=$1 expected=$2 output=$TMP_DIR/startup-memory-$1.out status
+  if PATH="$MEMORY_TEST_BIN:$PATH" \
+    TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
+    LIMA_STARTUP_MEMORY_IDLE_SECONDS=0 \
+    "$SCRIPT_DIR/test-startup-memory.sh" > "$output" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ $scenario == startup-pass ]]; then
+    if ((status == 0)) && grep -Fq 'Lima Compose proxy startup memory check passed' "$output"; then
+      ok 'startup memory check accepts proxies with sufficient memory headroom'
+    else
+      not_ok 'startup memory check accepts proxies with sufficient memory headroom'
+      cat "$output" >&2
+    fi
+  elif ((status != 0)) && grep -Fq "$expected" "$output"; then
+    ok "startup memory check rejects $scenario"
+  else
+    not_ok "startup memory check rejects $scenario"
+    cat "$output" >&2
+  fi
+}
+
+run_verify_runtime_case runtime-pass ''
+run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
+run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
+run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
+run_verify_runtime_case runtime-low-memavailable 'FAIL host-memory: MemAvailable=102399 KiB' 102399
+run_startup_memory_case startup-pass ''
+run_startup_memory_case startup-oom-killed 'turnstile-egress: status=running running=true OOMKilled=true'
+run_startup_memory_case startup-oom-kill 'turnstile-egress: peak=10485760 bytes limit=41943040 bytes oom_kill=1'
+run_startup_memory_case startup-low-headroom 'turnstile-egress: peak=39845889 bytes limit=41943040 bytes oom_kill=0'
+
 python3 - "$SCRIPT_DIR/README.md" <<'PY'
 from pathlib import Path
 import sys
