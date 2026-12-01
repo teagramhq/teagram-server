@@ -26,6 +26,7 @@ concurrency:
 jobs:
   real-client-browser-flow:
     name: real-client-browser-flow
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.lima_memory_soak }}
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:

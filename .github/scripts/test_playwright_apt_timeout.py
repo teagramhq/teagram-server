@@ -24,6 +24,16 @@ class PlaywrightAptTimeoutTests(unittest.TestCase):
             r"        default: false\n"
             r"        type: boolean$",
         )
+        browser_job = re.search(
+            r"(?ms)^  real-client-browser-flow:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+            workflow,
+        )
+        self.assertIsNotNone(browser_job, "real-client browser-flow job is missing")
+        self.assertIn(
+            "if: ${{ github.event_name != 'workflow_dispatch' || !inputs.lima_memory_soak }}",
+            browser_job.group("body"),
+        )
+        self.assertRegex(browser_job.group("body"), r"(?m)^    timeout-minutes: 45$")
         job_match = re.search(
             r"(?ms)^  test-lima-memory-soak:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
             workflow,
