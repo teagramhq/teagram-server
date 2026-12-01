@@ -11,11 +11,22 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
-// DBTX executes raw SQL statements and is implemented by the Postgres pool and transactions.
+// DBTX executes raw SQL statements on the store's database backend.
 type DBTX interface {
 	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+// storePool supplies the store's database operations, transactions, and
+// checked-out connections. Open installs the Postgres adapter today; other
+// backends can implement the same contract without changing Store methods.
+type storePool interface {
+	DBTX
+	Begin(context.Context) (Tx, error)
+	BeginTx(context.Context, pgx.TxOptions) (Tx, error)
+	Acquire(context.Context) (PoolConn, error)
+	Close()
 }
 
 func execRaw(ctx context.Context, db DBTX, sql string, args ...any) (pgconn.CommandTag, error) {
@@ -36,19 +47,19 @@ type Tx interface {
 // PoolConn is a checked-out backend connection held for session-level work.
 type PoolConn interface {
 	DBTX
-	Begin(context.Context) (pgx.Tx, error)
-	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+	Begin(context.Context) (Tx, error)
+	BeginTx(context.Context, pgx.TxOptions) (Tx, error)
 	Conn() *pgx.Conn
 	Hijack() *pgx.Conn
 	Release()
 }
 
 type transactionBeginner interface {
-	Begin(context.Context) (pgx.Tx, error)
+	Begin(context.Context) (Tx, error)
 }
 
 type transactionOptionsBeginner interface {
-	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+	BeginTx(context.Context, pgx.TxOptions) (Tx, error)
 }
 
 func beginWith(ctx context.Context, db transactionBeginner) (Tx, error) {

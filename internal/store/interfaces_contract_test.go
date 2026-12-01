@@ -9,8 +9,7 @@ import (
 )
 
 var (
-	_ store.Querier  = (*db.Queries)(nil)
-	_ store.Tx       = (pgx.Tx)(nil)
-	_ store.DBTX     = (*pgxpool.Pool)(nil)
-	_ store.PoolConn = (*pgxpool.Conn)(nil)
+	_ store.Querier = (*db.Queries)(nil)
+	_ store.Tx      = (pgx.Tx)(nil)
+	_ store.DBTX    = (*pgxpool.Pool)(nil)
 )

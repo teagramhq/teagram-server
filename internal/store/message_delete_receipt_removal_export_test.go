@@ -30,7 +30,7 @@ func BeginMessageDeleteReceiptRemovalForTest(
 	inventoryDays int32,
 	clock *time.Time,
 ) (*MessageDeleteReceiptRemovalForTest, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := StorePool(s).Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin receipt removal: %w", err)
 	}

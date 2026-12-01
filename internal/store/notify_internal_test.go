@@ -7,8 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 )
 
@@ -29,9 +27,9 @@ func TestNotifyHasFiniteBudgetWhenPoolIsSaturated(t *testing.T) {
 		}
 	})
 
-	connections := make([]*pgxpool.Conn, 0, 2)
+	connections := make([]PoolConn, 0, 2)
 	for range 2 {
-		conn, err := s.pool.Acquire(context.Background())
+		conn, err := s.acquire(context.Background())
 		if err != nil {
 			t.Fatalf("saturate store pool: %v", err)
 		}
@@ -73,9 +71,9 @@ func TestNotifyFanoutSharesOneBudgetWhenPoolIsSaturated(t *testing.T) {
 		}
 	})
 
-	connections := make([]*pgxpool.Conn, 0, 2)
+	connections := make([]PoolConn, 0, 2)
 	for range 2 {
-		conn, err := s.pool.Acquire(context.Background())
+		conn, err := s.acquire(context.Background())
 		if err != nil {
 			t.Fatalf("saturate store pool: %v", err)
 		}

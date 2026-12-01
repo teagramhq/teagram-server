@@ -22,9 +22,8 @@ import (
 
 // Store is the Postgres-backed persistence layer.
 type Store struct {
-	pool       *pgxpool.Pool
+	pool       storePool
 	q          Querier
-	dbtx       DBTX
 	queryForTx func(Tx) Querier
 	cipher     *keycrypt.Cipher
 	// blobs is the backend in-flight upload part bytes go to; the parts rows
@@ -431,9 +430,6 @@ func (s *Store) queriesForTx(tx Tx) Querier {
 }
 
 func (s *Store) rawDB() DBTX {
-	if s.dbtx != nil {
-		return s.dbtx
-	}
 	return s.pool
 }
 
@@ -512,9 +508,9 @@ func Open(ctx context.Context, dsn string, encKey []byte, opts ...Option) (*Stor
 		pool.Close()
 		return nil, fmt.Errorf("ping: %w", err)
 	}
-	s.pool = pool
-	s.q = db.New(pool)
-	s.dbtx = pool
+	postgres := postgresPool{pool: pool}
+	s.pool = postgres
+	s.q = db.New(postgres)
 	s.queryForTx = func(tx Tx) Querier { return db.New(tx) }
 	// Required rather than defaulted: the part bytes live in the blob backend,
 	// so a Store without one cannot serve an upload at all, and there is no
