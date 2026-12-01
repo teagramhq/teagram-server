@@ -233,7 +233,7 @@ docker volume create --label "com.docker.compose.project=$PROJECT" \
 docker run --rm --network none --user 0:0 --cap-drop ALL --cap-add CHOWN \
   --mount "type=volume,source=${PROJECT}_tgkey,target=/var/lib/teagramd" \
   --entrypoint /bin/sh "$POSTGRES_IMAGE" -ec \
-  'chown 65532:65532 /var/lib/teagramd && chmod 0700 /var/lib/teagramd'
+  'chmod 0700 /var/lib/teagramd && chown 65532:65532 /var/lib/teagramd'
 identity_output=$(docker run --rm --network none --read-only --user 65532:65532 --cap-drop ALL \
   --mount "type=volume,source=${PROJECT}_tgkey,target=/var/lib/teagramd" \
   teagramd:local bootstrap-identity)

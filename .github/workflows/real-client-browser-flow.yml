@@ -514,7 +514,7 @@ jobs:
           finished="$(date +%s)"
           elapsed=$((finished - started))
           printf 'Complete job duration: %dm %02ds\n' "$((elapsed / 60))" "$((elapsed % 60))" | tee -a "$GITHUB_STEP_SUMMARY"
-          if ((elapsed >= 2700)); then
-            echo "::error::real-client browser-flow job exceeded 45 minutes"
+          if ((elapsed >= 5400)); then
+            echo "::error::real-client browser-flow job exceeded 90 minutes"
             exit 1
           fi

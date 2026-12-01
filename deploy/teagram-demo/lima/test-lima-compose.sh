@@ -346,6 +346,8 @@ if any(value not in startup for value in required_startup):
     raise SystemExit("Lima memory CI must start the full stack and verify startup, migration, seed, reseed, and idle phases")
 if startup.count("--seed --endpoint teagramd:2443 --owner-username demo_seed_owner") != 2:
     raise SystemExit("Lima memory CI must exercise both initial seed and reseed")
+if startup.index("chmod 0700 /var/lib/teagramd") > startup.index("chown 65532:65532 /var/lib/teagramd"):
+    raise SystemExit("Lima memory CI must set key-volume permissions before dropping CHOWN capability")
 for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
     if service not in runtime:
         raise SystemExit(f"Lima runtime memory verification omits {service}")
