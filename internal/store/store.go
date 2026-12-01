@@ -576,54 +576,54 @@ type queryRower interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// checkSchema fails fast when the database has not been migrated to the current
-// version, turning a confusing runtime "column does not exist" into a clear
-// startup error.
-//
-// ponytail: presence-check of required migration artifacts, not a version
-// table — pgtest applies raw SQL and has no Atlas revisions table to read.
-// Update these sentinels when a migration adds required schema.
-//
-// Indexes count as schema here. A database that stops short of one, or carries
-// one left invalid by a failed concurrent build, still opens clean on every
-// column check and then plans a different query — the media reference predicate
-// silently degrades to a per-row Seq Scan of messages — so either state is
-// exactly the un-migrated state this is here to refuse.
-// getDialogs also requires the dialog-count table and a valid page index.
-func (s *Store) checkSchema(ctx context.Context, q queryRower) error {
-	var hasParticipants, hasFanoutID, hasEvents, hasUserStatus, hasEncryptedEvents, hasFwdFromID, hasReactions, hasPinnedChat, hasPinnedChannel, hasNameTsv, hasRateLimits, hasNotifySettings, hasSendCodeIP, hasSignInFail, hasLoginMode, hasAuthorizationTTL, hasAdminSessions, hasPartSize, hasPartBlobKey, hasPartPayload, hasMessageFileIdx, hasPartBlobKeyIdx, hasBlockedUsers, hasRegistrationInvites, hasRegistrationInviteLiveIdx, hasServerAdministration, hasFileSubtypeRights, hasValidatedFileSubtypeRights, hasFileMediaMetadata, hasValidatedFileMediaMetadata, hasLanguageCatalog, hasChannelReadState, hasFleetSnapshots, hasFleetLiveAccounts, hasSRPChallenges, hasAuthKeysEverBound, hasValidatedAuthKeysEverBound, hasChatPhotoColumns, hasChatPhotoPair, hasChatPhotoOwnership, hasChatPhotoIndex, hasChatPhotoReceiptIndex, hasOwnerDialogCounts, hasDialogsOwnerPageIdx bool
-	err := q.QueryRow(ctx, `
+// schemaCheckQuery reads every sentinel checkSchema requires in one round
+// trip. Column checks read pg_attribute, not information_schema.columns: the
+// view's expansion makes the planner allocate about 17 MiB for this query, which
+// OOM-kills a backend inside the Lima demo's 56 MiB postgres container at the
+// first server start after a migration.
+const schemaCheckQuery = `
 		SELECT to_regclass('public.chat_participants') IS NOT NULL,
-		       EXISTS(SELECT 1 FROM information_schema.columns
-		              WHERE table_name = 'messages' AND column_name = 'fanout_id'),
+		       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.messages')
+		                AND attname = 'fanout_id' AND attnum > 0 AND NOT attisdropped),
 		       to_regclass('public.message_events') IS NOT NULL,
-		       EXISTS(SELECT 1 FROM information_schema.columns
-		              WHERE table_name = 'users' AND column_name = 'is_online'),
+		       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.users')
+		                AND attname = 'is_online' AND attnum > 0 AND NOT attisdropped),
 		       to_regclass('public.encrypted_events') IS NOT NULL,
-		       EXISTS(SELECT 1 FROM information_schema.columns
-		              WHERE table_name = 'messages' AND column_name = 'fwd_from_id'),
+		       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.messages')
+		                AND attname = 'fwd_from_id' AND attnum > 0 AND NOT attisdropped),
 		       to_regclass('public.message_reactions') IS NOT NULL,
-		       EXISTS(SELECT 1 FROM information_schema.columns
-		              WHERE table_name = 'chats' AND column_name = 'pinned_message_id'),
-		       EXISTS(SELECT 1 FROM information_schema.columns
-		              WHERE table_name = 'channels' AND column_name = 'pinned_message_id'),
-		       EXISTS(SELECT 1 FROM information_schema.columns
-		              WHERE table_name = 'users' AND column_name = 'name_tsv'),
+		       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.chats')
+		                AND attname = 'pinned_message_id' AND attnum > 0 AND NOT attisdropped),
+		       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.channels')
+		                AND attname = 'pinned_message_id' AND attnum > 0 AND NOT attisdropped),
+		       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.users')
+		                AND attname = 'name_tsv' AND attnum > 0 AND NOT attisdropped),
 		       to_regclass('public.rate_limits') IS NOT NULL,
 		       to_regclass('public.user_notify_settings') IS NOT NULL,
 		       to_regclass('public.send_code_ip_calls') IS NOT NULL,
 		       to_regclass('public.sign_in_fail_calls') IS NOT NULL,
-		       EXISTS(SELECT 1 FROM information_schema.columns
-		              WHERE table_name = 'users' AND column_name = 'login_mode'),
-		       EXISTS(SELECT 1 FROM information_schema.columns
-		              WHERE table_name = 'users' AND column_name = 'authorization_ttl_days'),
+		       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.users')
+		                AND attname = 'login_mode' AND attnum > 0 AND NOT attisdropped),
+		       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.users')
+		                AND attname = 'authorization_ttl_days' AND attnum > 0 AND NOT attisdropped),
 		       to_regclass('public.admin_sessions') IS NOT NULL,
-		       EXISTS(SELECT 1 FROM information_schema.columns
-		              WHERE table_name = 'upload_parts' AND column_name = 'size'),
-		       EXISTS(SELECT 1 FROM information_schema.columns
-		              WHERE table_name = 'upload_parts' AND column_name = 'blob_key'),
-		       EXISTS(SELECT 1 FROM information_schema.columns
-		                   WHERE table_name = 'upload_parts' AND column_name = 'payload'),
+		       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.upload_parts')
+		                AND attname = 'size' AND attnum > 0 AND NOT attisdropped),
+		       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.upload_parts')
+		                AND attname = 'blob_key' AND attnum > 0 AND NOT attisdropped),
+		       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.upload_parts')
+		                AND attname = 'payload' AND attnum > 0 AND NOT attisdropped),
 		       EXISTS(SELECT 1 FROM pg_catalog.pg_index
 		              WHERE indexrelid = to_regclass('public.messages_file_idx')
 		                AND indisvalid),
@@ -636,15 +636,22 @@ func (s *Store) checkSchema(ctx context.Context, q queryRower) error {
 		              WHERE indexrelid = to_regclass('public.registration_invites_live_handle_idx')
 		                AND indisvalid),
 	       to_regclass('public.server_administration') IS NOT NULL,
-	       EXISTS(SELECT 1 FROM information_schema.columns
-	              WHERE table_name = 'files' AND column_name = 'subtype_rights'),
+	       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.files')
+		                AND attname = 'subtype_rights' AND attnum > 0 AND NOT attisdropped),
 	       EXISTS(SELECT 1 FROM pg_catalog.pg_constraint
 	              WHERE conrelid = to_regclass('public.files')
 	                AND conname = 'files_subtype_rights_valid'
 	                AND convalidated),
-	       (EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name = 'files' AND column_name = 'media_kind')
-	        AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name = 'files' AND column_name = 'width')
-	        AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name = 'files' AND column_name = 'height')),
+	       (EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.files')
+		                AND attname = 'media_kind' AND attnum > 0 AND NOT attisdropped)
+	        AND EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.files')
+		                AND attname = 'width' AND attnum > 0 AND NOT attisdropped)
+	        AND EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.files')
+		                AND attname = 'height' AND attnum > 0 AND NOT attisdropped)),
 	       EXISTS(SELECT 1 FROM pg_catalog.pg_constraint
 	              WHERE conrelid = to_regclass('public.files')
 	                AND conname = 'files_media_metadata_valid'
@@ -654,15 +661,20 @@ func (s *Store) checkSchema(ctx context.Context, q queryRower) error {
 	       to_regclass('public.fleet_process_snapshots') IS NOT NULL,
 	       to_regclass('public.fleet_live_accounts') IS NOT NULL,
 	       to_regclass('public.srp_challenges') IS NOT NULL,
-	       EXISTS(SELECT 1 FROM information_schema.columns
-	              WHERE table_schema = 'public' AND table_name = 'auth_keys' AND column_name = 'ever_bound_at'),
+	       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.auth_keys')
+		                AND attname = 'ever_bound_at' AND attnum > 0 AND NOT attisdropped),
 	       EXISTS(SELECT 1 FROM pg_catalog.pg_constraint
 	              WHERE conrelid = to_regclass('public.auth_keys')
 	                AND conname = 'auth_keys_user_requires_ever_bound'
 	                AND contype = 'c'
 	                AND convalidated),
-	       (EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name = 'chats' AND column_name = 'current_photo_file_id')
-	        AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name = 'chats' AND column_name = 'current_photo_uploader_id')),
+	       (EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.chats')
+		                AND attname = 'current_photo_file_id' AND attnum > 0 AND NOT attisdropped)
+	        AND EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+		              WHERE attrelid = to_regclass('public.chats')
+		                AND attname = 'current_photo_uploader_id' AND attnum > 0 AND NOT attisdropped)),
 	       EXISTS(SELECT 1 FROM pg_catalog.pg_constraint
 	              WHERE conrelid = to_regclass('public.chats')
 	                AND conname = 'chats_current_photo_fields_paired'
@@ -680,8 +692,25 @@ func (s *Store) checkSchema(ctx context.Context, q queryRower) error {
 	       to_regclass('public.owner_dialog_counts') IS NOT NULL,
 	       EXISTS(SELECT 1 FROM pg_catalog.pg_index
 	              WHERE indexrelid = to_regclass('public.dialogs_owner_page_idx')
-	                AND indisvalid)`,
-	).Scan(&hasParticipants, &hasFanoutID, &hasEvents, &hasUserStatus, &hasEncryptedEvents, &hasFwdFromID, &hasReactions, &hasPinnedChat, &hasPinnedChannel, &hasNameTsv, &hasRateLimits, &hasNotifySettings, &hasSendCodeIP, &hasSignInFail, &hasLoginMode, &hasAuthorizationTTL, &hasAdminSessions, &hasPartSize, &hasPartBlobKey, &hasPartPayload, &hasMessageFileIdx, &hasPartBlobKeyIdx, &hasBlockedUsers, &hasRegistrationInvites, &hasRegistrationInviteLiveIdx, &hasServerAdministration, &hasFileSubtypeRights, &hasValidatedFileSubtypeRights, &hasFileMediaMetadata, &hasValidatedFileMediaMetadata, &hasLanguageCatalog, &hasChannelReadState, &hasFleetSnapshots, &hasFleetLiveAccounts, &hasSRPChallenges, &hasAuthKeysEverBound, &hasValidatedAuthKeysEverBound, &hasChatPhotoColumns, &hasChatPhotoPair, &hasChatPhotoOwnership, &hasChatPhotoIndex, &hasChatPhotoReceiptIndex, &hasOwnerDialogCounts, &hasDialogsOwnerPageIdx)
+	                AND indisvalid)`
+
+// checkSchema fails fast when the database has not been migrated to the current
+// version, turning a confusing runtime "column does not exist" into a clear
+// startup error.
+//
+// ponytail: presence-check of required migration artifacts, not a version
+// table — pgtest applies raw SQL and has no Atlas revisions table to read.
+// Update these sentinels when a migration adds required schema.
+//
+// Indexes count as schema here. A database that stops short of one, or carries
+// one left invalid by a failed concurrent build, still opens clean on every
+// column check and then plans a different query — the media reference predicate
+// silently degrades to a per-row Seq Scan of messages — so either state is
+// exactly the un-migrated state this is here to refuse.
+// getDialogs also requires the dialog-count table and a valid page index.
+func (s *Store) checkSchema(ctx context.Context, q queryRower) error {
+	var hasParticipants, hasFanoutID, hasEvents, hasUserStatus, hasEncryptedEvents, hasFwdFromID, hasReactions, hasPinnedChat, hasPinnedChannel, hasNameTsv, hasRateLimits, hasNotifySettings, hasSendCodeIP, hasSignInFail, hasLoginMode, hasAuthorizationTTL, hasAdminSessions, hasPartSize, hasPartBlobKey, hasPartPayload, hasMessageFileIdx, hasPartBlobKeyIdx, hasBlockedUsers, hasRegistrationInvites, hasRegistrationInviteLiveIdx, hasServerAdministration, hasFileSubtypeRights, hasValidatedFileSubtypeRights, hasFileMediaMetadata, hasValidatedFileMediaMetadata, hasLanguageCatalog, hasChannelReadState, hasFleetSnapshots, hasFleetLiveAccounts, hasSRPChallenges, hasAuthKeysEverBound, hasValidatedAuthKeysEverBound, hasChatPhotoColumns, hasChatPhotoPair, hasChatPhotoOwnership, hasChatPhotoIndex, hasChatPhotoReceiptIndex, hasOwnerDialogCounts, hasDialogsOwnerPageIdx bool
+	err := q.QueryRow(ctx, schemaCheckQuery).Scan(&hasParticipants, &hasFanoutID, &hasEvents, &hasUserStatus, &hasEncryptedEvents, &hasFwdFromID, &hasReactions, &hasPinnedChat, &hasPinnedChannel, &hasNameTsv, &hasRateLimits, &hasNotifySettings, &hasSendCodeIP, &hasSignInFail, &hasLoginMode, &hasAuthorizationTTL, &hasAdminSessions, &hasPartSize, &hasPartBlobKey, &hasPartPayload, &hasMessageFileIdx, &hasPartBlobKeyIdx, &hasBlockedUsers, &hasRegistrationInvites, &hasRegistrationInviteLiveIdx, &hasServerAdministration, &hasFileSubtypeRights, &hasValidatedFileSubtypeRights, &hasFileMediaMetadata, &hasValidatedFileMediaMetadata, &hasLanguageCatalog, &hasChannelReadState, &hasFleetSnapshots, &hasFleetLiveAccounts, &hasSRPChallenges, &hasAuthKeysEverBound, &hasValidatedAuthKeysEverBound, &hasChatPhotoColumns, &hasChatPhotoPair, &hasChatPhotoOwnership, &hasChatPhotoIndex, &hasChatPhotoReceiptIndex, &hasOwnerDialogCounts, &hasDialogsOwnerPageIdx)
 	if err != nil {
 		return fmt.Errorf("schema check: %w", err)
 	}

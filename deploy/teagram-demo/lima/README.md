@@ -123,8 +123,14 @@ all uploads passed and `max`, `oom`, and `oom_kill` stayed at zero. On PR head
 `max=0`, `oom=0`, and `oom_kill=0` ([CI job 139612009143](https://github.com/teagramhq/teagram-server/actions/runs/45730687633/job/139612009143)).
 
 The full-stack cold start killed a Postgres backend during the teagramd schema
-check at the former 49 MiB cap. Postgres now has 56 MiB, using the
-remaining 7 MiB of Lima's service budget; the other service limits are unchanged.
+check at the former 49 MiB cap, and again at 56 MiB. The cause was the check
+query itself: its 18 `information_schema.columns` lookups made the planner
+allocate 17 MiB (backend peak RSS 48 MiB on a freshly migrated database). The
+check now reads `pg_attribute`, which plans in under 1 MiB (backend peak RSS
+19 MiB) and returns the same result. Postgres has 56 MiB, using the
+remaining 7 MiB of Lima's service budget, so a fresh backend and the other
+server slot's connections do not share a 49 MiB cap; the other service limits
+are unchanged.
 The long-running Lima stack uses 200 MiB of limits. `migrate` has a separate
 128 MiB one-shot cap and is excluded from that sum. The Lima host had 365 MiB
 available with the stack stopped, leaving 172 MiB after subtracting the
