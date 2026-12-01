@@ -856,8 +856,17 @@ stack_supervise() {
   require_root
   require_repo_path
   trap stack_supervise_stop TERM INT
-  start_oom_event_monitor
   while true; do
+    if ! docker_info_ready "$DOCKER_INFO_PROBE_TIMEOUT_SECONDS"; then
+      if [[ $docker_state != unavailable ]]; then
+        printf '%s\n' 'Docker daemon is unavailable; waiting before starting the Lima demo stack'
+      fi
+      docker_state=unavailable
+      sleep 10
+      continue
+    fi
+    docker_state=available
+    start_oom_event_monitor
     stack_lock_try
     if (( STACK_LOCK_SKIPPED == 1 )); then
       sleep 5

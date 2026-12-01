@@ -640,6 +640,8 @@ stack_lock_try() { STACK_LOCK_SKIPPED=0; STACK_LOCK_ACQUIRED=0; }
 stack_start_locked() { :; }
 stack_reconcile_locked() { :; }
 stack_stop() { :; }
+start_oom_event_monitor() { printf 'started\n' >> "$TEAGRAM_TEST_MONITOR_LOG"; }
+stop_oom_event_monitor() { :; }
 sleep() { kill -TERM "$BASHPID"; }
 stack_supervise
 '''
@@ -656,6 +658,9 @@ stack_supervise
                     ),
                     "TEAGRAM_TEST_DOCKER_CALL_LOG": str(
                         state_file.with_name("docker-calls.log")
+                    ),
+                    "TEAGRAM_TEST_MONITOR_LOG": str(
+                        state_file.with_name("oom-monitor-starts.log")
                     ),
                 }
             )
@@ -676,6 +681,10 @@ stack_supervise
                 encoding="utf-8"
             )
             self.assertEqual(calls, "1")
+            self.assertFalse(
+                state_file.with_name("oom-monitor-starts.log").exists(),
+                "the OOM event monitor must wait for Docker readiness",
+            )
 
     def test_supervisor_reapplies_rules_after_tailscale_forward_hook(self) -> None:
         shell = r'''
@@ -688,6 +697,8 @@ stack_lock_try() { STACK_LOCK_SKIPPED=0; STACK_LOCK_ACQUIRED=0; }
 stack_start_locked() { :; }
 stack_reconcile_locked() { :; }
 stack_stop() { :; }
+start_oom_event_monitor() { :; }
+stop_oom_event_monitor() { :; }
 sleep() { kill -TERM "$BASHPID"; }
 stack_supervise
 '''
