@@ -326,13 +326,16 @@ for script in test-startup-memory.sh verify-runtime.sh; do
   fi
 done
 
-python3 - "$SCRIPT_DIR/test-startup-memory.sh" "$SCRIPT_DIR/verify-runtime.sh" <<'PY'
+python3 - "$SCRIPT_DIR/test-startup-memory.sh" "$SCRIPT_DIR/verify-runtime.sh" \
+  "$REPO_ROOT/.github/workflows/ci.yml" <<'PY'
 from pathlib import Path
+import re
 import sys
 
 
 startup = Path(sys.argv[1]).read_text(encoding="utf-8")
 runtime = Path(sys.argv[2]).read_text(encoding="utf-8")
+workflow = Path(sys.argv[3]).read_text(encoding="utf-8")
 required_startup = [
     "compose up --detach --wait --wait-timeout 120 turnstile-egress",
     "compose up --detach --no-deps haproxy",
@@ -346,6 +349,19 @@ if any(value not in startup for value in required_startup):
     raise SystemExit("Lima memory CI must start and measure only the two pinned proxy services")
 if any(value in startup for value in ("verify_scenario", "verify_migration_probe", "--seed --endpoint teagramd:2443")):
     raise SystemExit("Lima proxy memory CI must not start the full stack, migration, or seed flows")
+job = re.search(r"(?ms)^  test-compose:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow)
+if job is None:
+    raise SystemExit("CI must define the Compose test job for the Lima proxy memory check")
+step = re.search(
+    r"(?ms)^      - name: Verify Lima proxy startup stays within memory limits\n"
+    r"(?P<body>.*?)(?=^      - name: |\Z)",
+    job.group("body"),
+)
+if step is None or not re.search(
+    r"(?m)^        run: bash deploy/teagram-demo/lima/test-startup-memory\.sh$",
+    step.group("body"),
+):
+    raise SystemExit("CI Compose test job must run the proxy-only Lima startup memory check")
 for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
     if service not in runtime:
         raise SystemExit(f"Lima runtime memory verification omits {service}")
