@@ -335,7 +335,7 @@ sed -i "s/^TG_RSA_KEY_FINGERPRINT=0$/TG_RSA_KEY_FINGERPRINT=$fingerprint/" "$TMP
 chmod 0600 "$TMP_DIR/lima.env"
 
 verify_key_volume() {
-  docker run --rm --network none --read-only --user 0:0 --cap-drop ALL \
+  docker run --rm --network none --read-only --user 65532:65532 --cap-drop ALL \
     --mount "type=volume,source=${PROJECT}_tgkey,target=/var/lib/teagramd,readonly" \
     --entrypoint /bin/sh "$POSTGRES_IMAGE" -ec '
       test "$(stat -c "%u:%g:%a" /var/lib/teagramd)" = "65532:65532:700"
@@ -449,7 +449,6 @@ DEMO_TURNSTILE_QA_BYPASS_FILE="$SECRETS_DIR/turnstile-qa-bypass-token"
 DEMO_SEED_PASSWORD_FILE="$SECRETS_DIR/seed-owner-password"
 DEMO_SEED_OWNER_SESSION_FILE="$SECRETS_DIR/seed-owner.session"
 DEMO_SEED_ACCOUNT_DIR="$SECRETS_DIR/demo-accounts"
-DEMO_SEED_ACCOUNT_PASSWORD_FILE="$SECRETS_DIR/demo-accounts/inventory.json"
 DEMO_SEED_OWNER_MARKER="$SECRETS_DIR/seed-owner-created"
 demo_seed_owner_admin_command() {
   local active_server=$1

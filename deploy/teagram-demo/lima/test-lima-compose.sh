@@ -394,6 +394,9 @@ required_startup = [
 ]
 if any(value not in startup for value in required_startup):
     raise SystemExit("Lima memory CI must prepare and measure a full production-shaped stack")
+key_volume_check = startup.split("verify_key_volume() {", 1)[1].split("\n}", 1)[0]
+if "--user 65532:65532" not in key_volume_check:
+    raise SystemExit("Lima key-volume metadata must be checked as its owning runtime user")
 if any(value in startup for value in (
     'chmod 0644 "$SECRETS_DIR/turnstile-secret-key"',
     'chmod 0644 "$SECRETS_DIR/turnstile-qa-bypass-token"',
