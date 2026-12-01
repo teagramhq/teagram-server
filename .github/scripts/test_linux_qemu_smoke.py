@@ -4,6 +4,8 @@ import subprocess
 import tempfile
 import unittest
 
+from select_mips_smoke_artifact import select_artifact_name
+
 
 SCRIPT = Path(__file__).with_name("run-linux-qemu-smoke.sh")
 ROUTE_SCRIPT = Path(__file__).with_name("route-main-mips-smoke-failure.sh")
@@ -11,6 +13,45 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
 class LinuxQemuSmokeTests(unittest.TestCase):
+    def test_selects_highest_available_mips_smoke_artifact_attempt(self) -> None:
+        payload = [
+            {
+                "artifacts": [
+                    {"name": "mips-smoke-results-12345-1", "expired": False},
+                    {"name": "mips-smoke-results-12345-4", "expired": False},
+                    {"name": "mips-smoke-results-12345-7", "expired": True},
+                    {"name": "mips-smoke-results-99999-9", "expired": False},
+                    {"name": "unrelated-artifact", "expired": False},
+                ]
+            },
+            {"artifacts": [{"name": "mips-smoke-results-12345-2", "expired": False}]},
+        ]
+
+        self.assertEqual(
+            select_artifact_name(payload, "12345"),
+            "mips-smoke-results-12345-4",
+        )
+
+    def test_mips_smoke_artifact_selection_fails_closed_when_missing(self) -> None:
+        with self.assertRaisesRegex(ValueError, "no unexpired MIPS smoke result"):
+            select_artifact_name(
+                {"artifacts": [{"name": "mips-smoke-results-12345-1", "expired": True}]},
+                "12345",
+            )
+
+    def test_selects_prior_attempt_when_partial_rerun_has_no_new_artifact(self) -> None:
+        payload = {
+            "artifacts": [
+                {"name": "mips-smoke-results-12345-1", "expired": False},
+                {"name": "mips-smoke-results-99999-2", "expired": False},
+            ]
+        }
+
+        self.assertEqual(
+            select_artifact_name(payload, "12345"),
+            "mips-smoke-results-12345-1",
+        )
+
     def run_smoke(
         self,
         emulator_body: str,

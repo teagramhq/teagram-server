@@ -53,11 +53,26 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
+      - name: Select the latest available MIPS smoke result artifact
+        id: select_smoke_artifact
+        if: ${{ github.event_name == 'workflow_run' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          artifacts=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100")
+          artifact_name=$(printf '%s' "$artifacts" | \
+            python3 .github/scripts/select_mips_smoke_artifact.py "$RUN_ID")
+          echo "Selected MIPS smoke result artifact: $artifact_name"
+          echo "name=$artifact_name" >> "$GITHUB_OUTPUT"
+
       - name: Download MIPS startup smoke results from CI
         if: ${{ github.event_name == 'workflow_run' }}
         uses: actions/download-artifact@v8.0.2
         with:
-          name: mips-smoke-results-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+          name: ${{ steps.select_smoke_artifact.outputs.name }}
           path: ${{ runner.temp }}/mips-smoke-results
           repository: ${{ github.repository }}
           run-id: ${{ github.event.workflow_run.id }}

@@ -405,7 +405,14 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIn("workflow_run.event == 'push'", route_workflow)
         self.assertIn("workflow_run.head_branch == 'main'", route_workflow)
         self.assertIn("github.event.workflow_run.id", route_workflow)
-        self.assertIn("github.event.workflow_run.run_attempt", route_workflow)
+        self.assertIn("gh api --paginate --slurp", route_workflow)
+        self.assertIn(
+            "actions/runs/$RUN_ID/artifacts?per_page=100",
+            route_workflow,
+        )
+        self.assertIn("select_mips_smoke_artifact.py", route_workflow)
+        self.assertIn("steps.select_smoke_artifact.outputs.name", route_workflow)
+        self.assertNotIn("github.event.workflow_run.run_attempt", route_workflow)
         self.assertIn("route-main-mips-smoke-failure.sh", route_workflow)
         self.assertNotIn("continue-on-error", route_workflow)
 
