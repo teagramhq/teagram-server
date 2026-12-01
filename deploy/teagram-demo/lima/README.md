@@ -16,6 +16,11 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `deploy-access-threat-model.md` | Key custody and revocation, forced-command effects, listener isolation, and recovery for root SSH deployment access. |
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
+| `test-startup-memory.sh` | Starts only the pinned Squid and HAProxy services at their configured limits, then fails on a failed start, OOM, or less than 2 MiB headroom. CI runs it as the proxy-only Compose startup check. |
+| `verify-runtime.sh` | Read-only post-start check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, cgroup peak and headroom, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
+| `record-oom-events.sh` | Starts the Docker event recorder before Compose and waits for its unique internal-network sentinel event before allowing startup. |
+| `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
+| `oom-event-monitor-control.py` | Uses Linux pidfds and a per-recorder token to inspect or stop the OOM event monitor without signaling a recycled PID. |
 | `deploy-main.sh` | Stops the old server, migrates, starts one new server, checks `/healthz`, and restores the previous image if the new release fails. |
 | `install-deploy-entry.sh` | Idempotent root installer for the root forced-command key and port 2223 SSH listener. It moves the Stage 1 proxy temp and HAProxy socket paths into the external runtime directory before scanning checkout ownership. Run by Steward at cutover. |
 
@@ -55,23 +60,25 @@ the tunnel token. Never print it to a log, a comment or a PR.
 
 ## Memory budget
 
-Limits of the long-running services, in MiB. The sum stays at or below 200.
+Limits of the long-running services and the one-shot migration, in MiB. The
+long-running sum stays at or below 200; migrate is excluded from that sum.
 
-| Service | Limit | Measured (charlie unless noted) |
+| Service | Limit | Peak evidence and headroom |
 | --- | --- | --- |
-| postgres | 49 | 83 (128 MB `shared_buffers`); 43.82 under 9-client pgbench with 8 MB `shared_buffers` (local ARM64 image, measured under the prior 56 MiB cap) |
-| teagramd | 46 | 46 on Charlie before Lima; 30.09 MiB profile-only at 40 MiB; pinned-image combined runs at 37.72 and 43.25 MiB with `GOMEMLIMIT=24MiB`; prior built-image WebSocket and memory-gate runs used a 44 MiB cap |
-| cloudflared | 25 | 25 |
-| turnstile-egress (squid) | 24 | 23 |
-| haproxy | 10 | 10 |
-| edge (nginx) | 6 | 2 |
-| **Total** | **160** | |
+| postgres | 49 | 43.82 MiB under 9-client pgbench with 8 MiB `shared_buffers`; 5.18 MiB above the sample |
+| teagramd | 48 | 43.25 MiB pinned-image upload run under an earlier 24 MiB Go soft limit; 4.75 MiB above the sample |
+| cloudflared | 30 | Existing 25 MiB sample; 5 MiB above the sample |
+| turnstile-egress (squid) | 40 | Hosted x86 CI, pinned image: 29,343,744-byte cgroup peak (27.984375 MiB), 12,599,296 bytes (12.015625 MiB) below the cap, `oom_kill=0` ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46537734845/job/142268543149)); Lima OOM-killed at the prior 24 MiB cap with about 16 MiB anon RSS |
+| haproxy | 20 | Hosted x86 CI, pinned image: 16,519,168-byte cgroup peak (15.75390625 MiB), 4,452,352 bytes (4.24609375 MiB) below the cap, `oom_kill=0` ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46537734845/job/142268543149)); Lima OOM-killed at the prior 10 MiB cap |
+| edge (nginx) | 6 | Existing 2 MiB sample; 4 MiB above the sample |
+| migrate (one-shot) | 128 | Pinned-image CI peak: 102,612,992 bytes; 31,604,736 bytes headroom, `oom_kill=0`, exit 0 ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)) |
+| **Long-running total** | **193** | **7 MiB below the 200 MiB limit budget** |
 
 The Lima Compose environment caps the server pool at `TG_PG_MAX_CONNS=3`.
 The rollout uses a short maintenance window: it stops the old teagramd before
 starting the new one, checks `/healthz`, and restarts the previous image if the
 new image fails. The two revisions never run together, so deploys do not need
-headroom for a second server. The 64 MiB `migrate` container runs while the
+headroom for a second server. The 128 MiB `migrate` container runs while the
 server is stopped. A 20-second, 9-client pgbench run sampled 43.82 MiB under
 the prior 56 MiB container limit; the Lima limit is 49 MiB, leaving 5.18 MiB
 above that sample. The local host is ARM64,
@@ -95,7 +102,7 @@ probe enabled Lima's WebSocket listener at `:2446` with the Compose origin and
 browser-only settings. It peaked at 39.13 MiB (41,029,632 bytes), with
 `memory.max=46,137,344`, `max=0`, `oom=0`, and `oom_kill=0`; both uploads passed
 ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/45721450279/job/139580703653)).
-Each memory probe runs in a 46 MiB cgroup with `GOMEMLIMIT=17MiB` and passes
+Each server memory probe runs in a 46 MiB cgroup with `GOMEMLIMIT=17MiB` and passes
 only when that run stays at or below 44 MiB. CI defaults to three attempts and
 allows ten for diagnostics through the `LIMA_MEMORY_PROBE_ATTEMPTS` Actions
 variable. The
@@ -103,8 +110,9 @@ previous 20 MiB soft limit reached 44.31 MiB and 44.04 MiB on PR head
 `fab6469765ac507753abbba443ee2e42559e9b00`, leaving less than the required
 two-MiB margin. An 18 MiB limit narrowly missed that margin in one of ten runs
 on PR head `3c5e6a984006efc2e409115ccb73e276128f14df` (44.05 MiB, with no cgroup
-pressure or OOM events), so the soft limit is lowered another MiB. The 46 MiB
-cap remains within the 200 MiB Lima budget. Earlier 44 MiB-capped runs
+pressure or OOM events), so the soft limit is lowered another MiB. The Lima
+Compose server limit is now 48 MiB; the 46 MiB CI probe cap remains unchanged.
+Earlier 44 MiB-capped runs
 completed the same synchronized uploads successfully. The run on PR head
 `e1b212ae3457194d5500219bbfc76c6593f4e58e` peaked at 43.00,
 40.13, and 41.98 MiB; the first exceeded the former 42 MiB threshold, although
@@ -113,8 +121,31 @@ all uploads passed and `max`, `oom`, and `oom_kill` stayed at zero. On PR head
 44 MiB gate had peaks of 35.87, 36.16, and 40.22 MiB; each run reported
 `max=0`, `oom=0`, and `oom_kill=0` ([CI job 139612009143](https://github.com/teagramhq/teagram-server/actions/runs/45730687633/job/139612009143)).
 
-The long-running Lima stack uses 160 MiB of limits. `migrate` (64 MiB) is
-one-shot and outside the sum.
+The long-running Lima stack uses 193 MiB of limits. `migrate` has a separate
+128 MiB one-shot cap and is excluded from that sum. The Lima host had 365 MiB
+available with the stack stopped, leaving 172 MiB after subtracting the
+configured long-running limits. The read-only `verify-runtime.sh` check requires
+at least 100 MiB available after startup and confirms every demo container
+reports `OOMKilled=false`. OpenRC records the stack supervisor start time and
+resets `/var/lib/teagram-demo/lima/runtime/oom-events.log` before launch. The
+supervisor starts `record-oom-events.sh` before Compose. The recorder converts
+the stack's RFC 3339 start time to Docker's Unix-seconds event cursor and opens a
+stream for container and network events. Since Docker returns HTTP headers
+before registering the event subscriber, the recorder creates a uniquely named
+internal network and waits for that network's create event on the stream. It
+removes the network and durably writes a token-scoped `READY` record only after
+receiving the sentinel; container OOM events are then filtered by Compose
+project and appended durably. The contract test exercises early HTTP headers and
+a stalled stream, and also runs this handshake against the CI Docker daemon. A
+monitor exit adds a gap entry, so the verifier fails closed if observation was
+interrupted. The verifier requires the log and monitor identity to match the
+current stack start. Its 180-second deadline bounds every Docker readiness query
+and final inspection. This avoids dependence on Docker's bounded event history
+and still catches a recovered OOM-killed container after Docker clears its
+current `OOMKilled` state.
+
+The migration sample in the table completed successfully in CI before the
+enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The proxy startup check starts only the pinned Squid and HAProxy services, then records each cgroup peak, configured limit, headroom, and `oom_kill` count. It fails on a failed start, any OOM kill, or less than 2 MiB headroom. Full-stack startup, reseed, and one-hour idle measurements are deferred to MAIN-4765.
 
 ## Blobs
 
@@ -200,6 +231,7 @@ deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
   deploy/teagram-demo/lima/check.sh && \
   deploy/teagram-demo/lima/install-egress-isolation.sh && \
   rc-service teagram-demo-stack start && \
+  deploy/teagram-demo/lima/verify-runtime.sh && \
   deploy/teagram-demo/lima/install-egress-isolation.sh check
 ```
 
@@ -294,7 +326,8 @@ deploy/teagram-demo/lima/install-egress-isolation.sh remove
     TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
     deploy/teagram-demo/lima/check.sh && \
     deploy/teagram-demo/lima/install-egress-isolation.sh && \
-    rc-service teagram-demo-stack start
+    rc-service teagram-demo-stack start && \
+    deploy/teagram-demo/lima/verify-runtime.sh
   ```
 
   The runtime preparation reads the active server selection and does not touch

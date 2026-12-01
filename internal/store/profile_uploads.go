@@ -18,7 +18,6 @@ import (
 	"math"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
@@ -267,7 +266,7 @@ func (s *Store) ProfileUpload(ctx context.Context, req ProfileUploadRequest) (re
 	// The whole operation pins one connection: the domain hold and the assembly
 	// claim both live on it, and the blob Put runs while it is pinned. The lane
 	// bound above is what caps that pinning.
-	conn, err := s.pool.Acquire(ctx)
+	conn, err := s.acquire(ctx)
 	if err != nil {
 		return ProfileUploadResult{}, fmt.Errorf("profile upload: acquire connection: %w", err)
 	}
@@ -302,7 +301,7 @@ func (s *Store) ProfileUpload(ctx context.Context, req ProfileUploadRequest) (re
 		return ProfileUploadResult{}, err
 	}
 
-	qc := db.New(conn.Conn())
+	qc := s.queriesForDBTX(conn)
 
 	// (2) The receipt, before the parts are read.
 	rec, found, err := profileReceiptRead(ctx, qc, req.OwnerID, req.ClientFileID)
@@ -384,7 +383,7 @@ func (s *Store) ProfileUpload(ctx context.Context, req ProfileUploadRequest) (re
 
 // profileReceiptRead is the dedup lookup. pgx.ErrNoRows is the absent key, not
 // an error.
-func profileReceiptRead(ctx context.Context, qc *db.Queries, ownerID, clientFileID int64) (db.ProfileUploadReceipt, bool, error) {
+func profileReceiptRead(ctx context.Context, qc Querier, ownerID, clientFileID int64) (db.ProfileUploadReceipt, bool, error) {
 	rec, err := qc.ProfileUploadReceipt(ctx, db.ProfileUploadReceiptParams{
 		UserID:       ownerID,
 		ClientFileID: clientFileID,
@@ -408,7 +407,7 @@ func profileReceiptRead(ctx context.Context, qc *db.Queries, ownerID, clientFile
 // without one is a state this lane refuses to serve, because re-assembling it
 // would resurrect a photo its owner deleted.
 func (s *Store) profileCompletedRetry(
-	ctx context.Context, qc *db.Queries, ownerID, clientFileID int64, rec db.ProfileUploadReceipt,
+	ctx context.Context, qc Querier, ownerID, clientFileID int64, rec db.ProfileUploadReceipt,
 ) (ProfileUploadResult, error) {
 	if rec.FileID == nil {
 		return ProfileUploadResult{}, ErrProfilePhotoUnavailable
@@ -464,7 +463,7 @@ func (s *Store) profileCompletedRetry(
 // declares, each with bytes: a gap is a client that has not finished, not a
 // partial file to charge for. Count, total and the cap all come out of the one
 // result set, so they cannot be read from two instants.
-func profilePartSnapshot(ctx context.Context, q *db.Queries, req ProfileUploadRequest) (profileParts, bool, error) {
+func profilePartSnapshot(ctx context.Context, q Querier, req ProfileUploadRequest) (profileParts, bool, error) {
 	refs, err := q.UploadPartRefs(ctx, db.UploadPartRefsParams{
 		UserID: req.OwnerID,
 		FileID: req.ClientFileID,
@@ -521,13 +520,13 @@ func (s *Store) profileDigestParts(ctx context.Context, parts profileParts) ([]b
 // payload_digest one claim about one content: a size from one instant and a
 // digest from another names a pair no measurement can reproduce, and the key's
 // coherent retry would be rejected for the rest of the key's life.
-func (s *Store) profileMeasureParts(ctx context.Context, conn *pgxpool.Conn, req ProfileUploadRequest) (profileParts, bool, error) {
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+func (s *Store) profileMeasureParts(ctx context.Context, conn PoolConn, req ProfileUploadRequest) (profileParts, bool, error) {
+	tx, err := beginWithOptions(ctx, conn, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return profileParts{}, false, fmt.Errorf("profile upload parts snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	parts, present, err := profilePartSnapshot(ctx, db.New(tx), req)
+	parts, present, err := profilePartSnapshot(ctx, s.queriesForDBTX(tx), req)
 	if err != nil {
 		return profileParts{}, false, err
 	}
@@ -566,7 +565,7 @@ func (s *Store) profileMeasureParts(ctx context.Context, conn *pgxpool.Conn, req
 // closed, leaving the receipt pending. The invariant is that a pending key is
 // recoverable by restoring the parts its receipt recorded.
 func (s *Store) profileReconcileParts(
-	ctx context.Context, qtx *db.Queries, req ProfileUploadRequest, rec db.ProfileUploadReceipt,
+	ctx context.Context, qtx Querier, req ProfileUploadRequest, rec db.ProfileUploadReceipt,
 	parts profileParts,
 ) (profileParts, error) {
 	cur, present, err := profilePartSnapshot(ctx, qtx, req)
@@ -595,7 +594,7 @@ func (s *Store) profileReconcileParts(
 // allocation, so a request that cannot add an entry does no work at all, and the
 // completion re-checks it under its own row locks. It is always after the receipt
 // lookup, which is what lets a completed key answer under a full gallery.
-func profileGalleryHasRoom(ctx context.Context, q *db.Queries, ownerID int64, galleryCap int) (bool, error) {
+func profileGalleryHasRoom(ctx context.Context, q Querier, ownerID int64, galleryCap int) (bool, error) {
 	if galleryCap <= 0 {
 		return true, nil
 	}
@@ -617,7 +616,7 @@ func profileGalleryHasRoom(ctx context.Context, q *db.Queries, ownerID int64, ga
 // two cases that can be settled up front, and both mean the charge the receipt
 // carried has been retired.
 func (s *Store) profileChargedRow(
-	ctx context.Context, conn *pgxpool.Conn, req ProfileUploadRequest,
+	ctx context.Context, conn PoolConn, req ProfileUploadRequest,
 	rec db.ProfileUploadReceipt, found bool, parts profileParts, claim *fileAssemblyClaim,
 ) (File, error) {
 	if !found {
@@ -636,7 +635,7 @@ func (s *Store) profileChargedRow(
 	if !acquired {
 		return File{}, ErrProfileAssemblyClaimed
 	}
-	row, err := db.New(conn.Conn()).ProfileFileForOwner(ctx, db.ProfileFileForOwnerParams{
+	row, err := s.queriesForDBTX(conn).ProfileFileForOwner(ctx, db.ProfileFileForOwnerParams{
 		ID:         fileID,
 		UploaderID: req.OwnerID,
 	})
@@ -660,16 +659,16 @@ func (s *Store) profileChargedRow(
 // assembly path takes it, and the uploader advisory key is taken inside this
 // transaction for the quota sum and released by its commit.
 func (s *Store) profileAllocate(
-	ctx context.Context, conn *pgxpool.Conn, req ProfileUploadRequest,
+	ctx context.Context, conn PoolConn, req ProfileUploadRequest,
 	parts profileParts, claim *fileAssemblyClaim, repoint bool,
 ) (File, error) {
-	tx, err := conn.Begin(ctx)
+	tx, err := beginWith(ctx, conn)
 	if err != nil {
 		return File{}, fmt.Errorf("profile upload: begin allocation: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	file, err := allocateFileTx(ctx, tx, qtx, req.OwnerID, parts.total, req.MimeType, req.FileName, req.MaxUserBytes, nil, false, 0)
 	if err != nil {
 		return File{}, err
@@ -728,16 +727,16 @@ func (s *Store) profileAllocate(
 // blob write rolls this back: the row stays unstored, the receipt stays pending,
 // and no gallery entry exists, so an incomplete file can never become visible.
 func (s *Store) profileComplete(
-	ctx context.Context, conn *pgxpool.Conn, req ProfileUploadRequest,
+	ctx context.Context, conn PoolConn, req ProfileUploadRequest,
 	file File, parts profileParts,
 ) (ProfileUploadResult, error) {
-	tx, err := conn.Begin(ctx)
+	tx, err := beginWith(ctx, conn)
 	if err != nil {
 		return ProfileUploadResult{}, fmt.Errorf("profile upload: begin completion: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	rec, err := qtx.LockProfileUploadReceipt(ctx, db.LockProfileUploadReceiptParams{
 		UserID:       req.OwnerID,
@@ -919,8 +918,8 @@ type profileOwnerHold struct {
 }
 
 // acquire takes the hold, waiting for a duplicate's in-flight upload.
-func (h *profileOwnerHold) acquire(ctx context.Context, conn *pgxpool.Conn) error {
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1::int, $2::int)`, h.class, h.obj); err != nil {
+func (h *profileOwnerHold) acquire(ctx context.Context, conn PoolConn) error {
+	if _, err := execRaw(ctx, conn, `SELECT pg_advisory_lock($1::int, $2::int)`, h.class, h.obj); err != nil {
 		h.discard = true
 		return fmt.Errorf("profile serialization hold: acquire %d/%d: %w", h.class, h.obj, err)
 	}
@@ -932,7 +931,7 @@ func (h *profileOwnerHold) acquire(ctx context.Context, conn *pgxpool.Conn) erro
 // only use of the connection, so the lock cleanup stays in one place.
 func (h *profileOwnerHold) unlock(ctx context.Context, conn *pgx.Conn) (bool, error) {
 	var released bool
-	err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock($1::int, $2::int)`, h.class, h.obj).Scan(&released)
+	err := queryRowRaw(ctx, conn, `SELECT pg_advisory_unlock($1::int, $2::int)`, h.class, h.obj).Scan(&released)
 	return released, err
 }
 
@@ -944,7 +943,7 @@ func (h *profileOwnerHold) unlock(ctx context.Context, conn *pgx.Conn) (bool, er
 // closing the session, and closing is a one-shot hijack of the pooled
 // connection: two independent cleanups on one connection is a panic path.
 type profileLocks struct {
-	conn  *pgxpool.Conn
+	conn  PoolConn
 	claim *fileAssemblyClaim
 	hold  *profileOwnerHold
 }

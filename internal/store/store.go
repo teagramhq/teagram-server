@@ -22,9 +22,10 @@ import (
 
 // Store is the Postgres-backed persistence layer.
 type Store struct {
-	pool   *pgxpool.Pool
-	q      *db.Queries
-	cipher *keycrypt.Cipher
+	pool         storePool
+	q            Querier
+	queryForDBTX func(DBTX) Querier
+	cipher       *keycrypt.Cipher
 	// blobs is the backend in-flight upload part bytes go to; the parts rows
 	// account for them. Every Store owns one.
 	blobs blob.Store
@@ -421,6 +422,33 @@ func (s *Store) logAuthKeyUnbind(operation, reason, outcome string, authKeyID, u
 	s.log.Info("auth key unbind", attrs...)
 }
 
+func (s *Store) queriesForDBTX(dbtx DBTX) Querier {
+	if s.queryForDBTX == nil {
+		return db.New(dbtx)
+	}
+	return s.queryForDBTX(dbtx)
+}
+
+func (s *Store) queriesForTx(tx Tx) Querier {
+	return s.queriesForDBTX(tx)
+}
+
+func (s *Store) rawDB() DBTX {
+	return s.pool
+}
+
+func (s *Store) begin(ctx context.Context) (Tx, error) {
+	return s.pool.Begin(ctx)
+}
+
+func (s *Store) beginTx(ctx context.Context, opts pgx.TxOptions) (Tx, error) {
+	return s.pool.BeginTx(ctx, opts)
+}
+
+func (s *Store) acquire(ctx context.Context) (PoolConn, error) {
+	return s.pool.Acquire(ctx)
+}
+
 // Open connects to Postgres and verifies the schema is migrated. encKey is the
 // 32-byte master key used to encrypt auth keys at rest. The schema is owned by
 // the Atlas migrations; Open does not apply them, but fails fast if the target
@@ -484,8 +512,10 @@ func Open(ctx context.Context, dsn string, encKey []byte, opts ...Option) (*Stor
 		pool.Close()
 		return nil, fmt.Errorf("ping: %w", err)
 	}
-	s.pool = pool
-	s.q = db.New(pool)
+	postgres := postgresPool{pool: pool}
+	s.pool = postgres
+	s.queryForDBTX = func(dbtx DBTX) Querier { return db.New(dbtx) }
+	s.q = s.queriesForDBTX(postgres)
 	// Required rather than defaulted: the part bytes live in the blob backend,
 	// so a Store without one cannot serve an upload at all, and there is no
 	// directory this package could pick on a caller's behalf that would be

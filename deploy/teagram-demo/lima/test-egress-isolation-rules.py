@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import unittest
 
 
 SCRIPT = pathlib.Path(__file__).with_name("install-egress-isolation.sh")
+MONITOR_CONTROL = pathlib.Path(__file__).with_name("oom-event-monitor-control.py")
 IPTABLES_CHAIN = "TEAGRAM_DEMO_EGRESS"
 INPUT_CHAIN = "TEAGRAM_DEMO_INPUT"
 EXAMPLE_IPV4_SUBNET = "198.18.90.0/24"
@@ -631,6 +633,56 @@ class EgressIsolationRuleTests(unittest.TestCase):
             )
             self.assertEqual(calls, "1")
 
+    def test_oom_monitor_control_does_not_signal_recycled_pid(self) -> None:
+        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+            self.skipTest("Linux pidfd support is required for safe process signaling")
+
+        unrelated_token = "00000000-0000-0000-0000-000000000001"
+        with subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"]
+        ) as process:
+            try:
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(MONITOR_CONTROL),
+                        "stop",
+                        str(process.pid),
+                        unrelated_token,
+                        "1",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIsNone(process.poll(), "the unrelated process must remain alive")
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
+
+    def test_supervisor_stops_stack_when_monitor_cleanup_fails(self) -> None:
+        shell = r'''
+source "$1"
+stop_oom_event_monitor() { return 7; }
+stack_stop() { printf 'stopped\n' > "$TEAGRAM_TEST_STACK_STOP_MARKER"; }
+stack_supervise_stop
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            marker = pathlib.Path(directory) / "stack-stop.log"
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_STACK_STOP_MARKER"] = str(marker)
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-supervisor-stop", str(SCRIPT)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "stopped\n")
+
     def test_supervisor_bounds_stalled_docker_info_probe(self) -> None:
         shell = r'''
 source "$1"
@@ -640,6 +692,8 @@ stack_lock_try() { STACK_LOCK_SKIPPED=0; STACK_LOCK_ACQUIRED=0; }
 stack_start_locked() { :; }
 stack_reconcile_locked() { :; }
 stack_stop() { :; }
+start_oom_event_monitor() { printf 'started\n' >> "$TEAGRAM_TEST_MONITOR_LOG"; }
+stop_oom_event_monitor() { :; }
 sleep() { kill -TERM "$BASHPID"; }
 stack_supervise
 '''
@@ -656,6 +710,9 @@ stack_supervise
                     ),
                     "TEAGRAM_TEST_DOCKER_CALL_LOG": str(
                         state_file.with_name("docker-calls.log")
+                    ),
+                    "TEAGRAM_TEST_MONITOR_LOG": str(
+                        state_file.with_name("oom-monitor-starts.log")
                     ),
                 }
             )
@@ -676,6 +733,10 @@ stack_supervise
                 encoding="utf-8"
             )
             self.assertEqual(calls, "1")
+            self.assertFalse(
+                state_file.with_name("oom-monitor-starts.log").exists(),
+                "the OOM event monitor must wait for Docker readiness",
+            )
 
     def test_supervisor_reapplies_rules_after_tailscale_forward_hook(self) -> None:
         shell = r'''
@@ -688,6 +749,8 @@ stack_lock_try() { STACK_LOCK_SKIPPED=0; STACK_LOCK_ACQUIRED=0; }
 stack_start_locked() { :; }
 stack_reconcile_locked() { :; }
 stack_stop() { :; }
+start_oom_event_monitor() { :; }
+stop_oom_event_monitor() { :; }
 sleep() { kill -TERM "$BASHPID"; }
 stack_supervise
 '''

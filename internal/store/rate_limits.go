@@ -95,7 +95,7 @@ func (e *RateLimitedError) Error() string {
 // subjects never contend. Within one subject this is the same lock the
 // handler-level checkers take, and those run as single statements, so no
 // transaction ever holds a counter lock while acquiring a second lock class.
-func (s *Store) consumeRateLimitTx(ctx context.Context, qtx *db.Queries, subjectID int64, surface string, cfg RateLimitConfig, cost int) error {
+func (s *Store) consumeRateLimitTx(ctx context.Context, qtx Querier, subjectID int64, surface string, cfg RateLimitConfig, cost int) error {
 	if !cfg.enabled() {
 		return nil
 	}
@@ -142,7 +142,7 @@ func (s *Store) consumeRateLimitTx(ctx context.Context, qtx *db.Queries, subject
 	return &RateLimitedError{Surface: surface, Wait: waitUntil(s.now(), expiresAt.Time)}
 }
 
-func (s *Store) consumeRateLimitChargesTx(ctx context.Context, qtx *db.Queries, subjectID int64, charges []RateLimitCharge) error {
+func (s *Store) consumeRateLimitChargesTx(ctx context.Context, qtx Querier, subjectID int64, charges []RateLimitCharge) error {
 	ordered := append([]RateLimitCharge(nil), charges...)
 	sort.Slice(ordered, func(i, j int) bool {
 		return ordered[i].Surface < ordered[j].Surface
@@ -275,7 +275,7 @@ func (s *Store) CheckRateLimitBudgetCost(
 }
 
 func (s *Store) checkRateLimitBudgetCost(
-	ctx context.Context, q *db.Queries, subjectID int64, surface string, cfg RateLimitConfig, cost int,
+	ctx context.Context, q Querier, subjectID int64, surface string, cfg RateLimitConfig, cost int,
 ) (*RateLimitResult, error) {
 	if !cfg.enabled() {
 		return nil, nil //nolint:nilnil // disabled config is not an error

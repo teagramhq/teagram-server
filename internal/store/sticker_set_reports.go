@@ -73,7 +73,7 @@ func (s *Store) UserStickerSetReportMessagesVisible(
 // document references on those rows, never from the caller.
 func resolveUserStickerSetReportMessages(
 	ctx context.Context,
-	q *db.Queries,
+	q Querier,
 	reporterID int64,
 	peerType PeerType,
 	peerID int64,
@@ -188,12 +188,12 @@ func (s *Store) createUserStickerSetReports(
 		return false, ErrUserStickerSetReportInputInvalid
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin user sticker-set report: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	// The reporter's owner advisory lock serializes the quota check, and it is
 	// the lock LeaveChannel, SetChannelBan and RemoveChatUser hold while they
 	// revoke membership, so the visibility read below cannot interleave with a

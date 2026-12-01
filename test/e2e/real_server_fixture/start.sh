@@ -28,6 +28,12 @@ AUTH_PROGRESS_FRONT_COUNTER=front-websocket-101-count
 AUTH_PROGRESS_FRONT_SOURCE=front.healthz.websocket_101_count
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(git -C "$SCRIPT_DIR/../../.." rev-parse --show-toplevel)"
+GIT_COMMON_DIR="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir)"
+GIT_WORKTREE_LOCK="$GIT_COMMON_DIR/teagram-fixture-worktree.lock"
+
+git_worktree() {
+	flock "$GIT_WORKTREE_LOCK" git -C "$REPO_ROOT" worktree "$@"
+}
 
 if [[ ! $SERVER_REVISION =~ ^[0-9a-f]{40}$ || ! $WEB_REVISION =~ ^[0-9a-f]{40}$ ]]; then
 	printf 'server and web revisions must be full lowercase 40-character SHAs\n' >&2
@@ -448,7 +454,7 @@ cleanup() {
 		if [[ -e $SECRET_DIR || -e "$SECRET_DIR/server-key.pem" ]]; then cleanup_failed=1; fi
 	fi
 	if ((SERVER_WORKTREE_ADDED)); then
-		if ! git -C "$REPO_ROOT" worktree remove --force "$SERVER_WORKTREE"; then
+		if ! git_worktree remove --force "$SERVER_WORKTREE"; then
 			printf 'cleanup could not remove the owned server worktree\n' >&2
 			cleanup_failed=1
 		fi
@@ -476,7 +482,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-git -C "$REPO_ROOT" worktree add --detach "$SERVER_WORKTREE" "$SERVER_REVISION" >&2
+git_worktree add --detach "$SERVER_WORKTREE" "$SERVER_REVISION" >&2
 SERVER_WORKTREE_ADDED=1
 # Historical revisions used cmd/telegramd before the rename. Build either
 # package into the stable teagramd fixture binary path.

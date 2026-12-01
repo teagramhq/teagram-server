@@ -7,13 +7,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // beginProfilePhotoMutation begins a transaction after taking the existing
 // profile-domain advisory lock. It never touches the messaging owner lock, and
 // both pool admission and lock contention share the same bounded wait.
-func (s *Store) beginProfilePhotoMutation(ctx context.Context, ownerID int64) (*pgxpool.Conn, pgx.Tx, error) {
+func (s *Store) beginProfilePhotoMutation(ctx context.Context, ownerID int64) (PoolConn, Tx, error) {
 	return s.beginProfilePhotoMutationWithWait(ctx, ownerID, ProfilePhotoSelectionWait)
 }
 
@@ -21,7 +20,7 @@ func (s *Store) beginProfilePhotoMutationWithWait(
 	ctx context.Context,
 	ownerID int64,
 	wait time.Duration,
-) (*pgxpool.Conn, pgx.Tx, error) {
+) (PoolConn, Tx, error) {
 	class, object, ok := profileOwnerLockKey(ownerID)
 	if !ok {
 		return nil, nil, ErrProfilePhotoUnavailable
@@ -45,7 +44,7 @@ func (s *Store) beginProfilePhotoMutationWithWait(
 		}
 	}
 
-	conn, err := s.pool.Acquire(lockCtx)
+	conn, err := s.acquire(lockCtx)
 	if err != nil {
 		if lockWaitExpired() {
 			return nil, nil, ErrProfilePhotoBusy
@@ -56,7 +55,7 @@ func (s *Store) beginProfilePhotoMutationWithWait(
 		return nil, nil, fmt.Errorf("profile photo mutation: acquire connection: %w", err)
 	}
 
-	tx, err := conn.Begin(lockCtx)
+	tx, err := beginWith(lockCtx, conn)
 	if err != nil {
 		conn.Release()
 		if lockWaitExpired() {

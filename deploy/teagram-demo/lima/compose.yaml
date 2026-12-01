@@ -12,7 +12,7 @@
 # password and the tunnel token. Never print it into a log or a comment.
 #
 # Images are pinned by digest and never built here. Memory limits (mem_limit,
-# MiB) of all long-running services add up to 160 MiB; migrate is one-shot.
+# MiB) of all long-running services add up to 193 MiB; migrate is one-shot.
 # Fixed subnets: backend 198.18.130.0/24, egress 198.18.132.0/24, edge
 # 198.18.133.0/24. The source-scoped FORWARD and DOCKER-USER isolation hooks
 # name these.
@@ -71,15 +71,15 @@ x-server-environment: &server-environment
   TG_TURNSTILE_QA_BYPASS_TOKEN_FILE: /run/secrets/teagram_demo_turnstile_qa_bypass
   TG_BLOB_DIR: /var/lib/teagramd-blobs
   GOMAXPROCS: "1"
-  # Soft limit leaves extra room below the 46 MiB container limit for
+  # Soft limit leaves extra room below the 48 MiB container limit for
   # non-heap memory and concurrent uploads.
   GOMEMLIMIT: 17MiB
 
 x-server: &server
   image: ${TEAGRAM_DEMO_IMAGE_REF:?set TEAGRAM_DEMO_IMAGE_REF to the digest-pinned teagramd image in the lima env file}
   stop_grace_period: 120s
-  mem_limit: 46m
-  memswap_limit: 46m
+  mem_limit: 48m
+  memswap_limit: 48m
   cpus: "0.5"
   pids_limit: 128
   environment: *server-environment
@@ -121,7 +121,7 @@ services:
       PGDATA: /var/lib/postgresql/18/docker
     command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d teagram"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]
       interval: 2s
       timeout: 5s
       retries: 20
@@ -140,8 +140,8 @@ services:
   migrate:
     image: mirror.gcr.io/arigaio/atlas:1.3.0-alpine@sha256:bb21d31eaf260e43513a35b87be575cecf8ab556795aa8c039e7bb3b43bdd3fe
     platform: linux/amd64
-    mem_limit: 64m
-    memswap_limit: 64m
+    mem_limit: 128m
+    memswap_limit: 128m
     cpus: "0.25"
     pids_limit: 64
     command:
@@ -176,8 +176,8 @@ services:
     user: "584792:584792"
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 24m
-    memswap_limit: 24m
+    mem_limit: 40m
+    memswap_limit: 40m
     cpus: "0.25"
     pids_limit: 64
     tmpfs:
@@ -221,8 +221,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 10m
-    memswap_limit: 10m
+    mem_limit: 20m
+    memswap_limit: 20m
     cpus: "0.25"
     pids_limit: 64
     volumes:
@@ -309,8 +309,8 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=4m
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 25m
-    memswap_limit: 25m
+    mem_limit: 30m
+    memswap_limit: 30m
     cpus: "0.25"
     pids_limit: 64
     depends_on:

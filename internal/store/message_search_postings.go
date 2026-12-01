@@ -69,7 +69,7 @@ func (s *Store) initializeMessageSearchPostingsDialogChunk(
 	dialog db.MessageSearchUnreadyDialogsRow,
 	batchSize int32,
 ) (done, found bool, resultErr error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, false, fmt.Errorf("begin message search postings dialog %d/%d/%d: %w", dialog.OwnerID, dialog.PeerType, dialog.PeerID, err)
 	}
@@ -80,7 +80,7 @@ func (s *Store) initializeMessageSearchPostingsDialogChunk(
 		}
 	}()
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	params := db.LockMessageSearchUnreadyDialogParams(dialog)
 	lastLocalID, err := qtx.LockMessageSearchUnreadyDialog(ctx, params)
 	if errors.Is(err, pgx.ErrNoRows) {

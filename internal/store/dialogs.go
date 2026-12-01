@@ -66,12 +66,12 @@ func (s *Store) CountDialogs(ctx context.Context, ownerID int64) (int, error) {
 // dialog with peer there is nothing to read: both current pts are returned
 // unchanged.
 func (s *Store) ReadHistory(ctx context.Context, ownerID, peerID, maxID int64) (readerPts, peerPts int, err error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, 0, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	if err = lockOwners(ctx, tx, ownerID, peerID); err != nil {
 		return 0, 0, err

@@ -127,12 +127,12 @@ func (s *Store) CreatePoll(ctx context.Context, creatorID int64, ref PollMessage
 	if _, err = normalizePollDraftShape(draft); err != nil {
 		return Poll{}, false, err
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Poll{}, false, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	var lockedChat db.Chat
 	if ref.PeerType == PeerTypeChat {
 		if err = pollPeerAccess(ctx, qtx, creatorID, ref); err != nil {
@@ -177,7 +177,7 @@ func (s *Store) CreatePoll(ctx context.Context, creatorID int64, ref PollMessage
 // never attach a new poll to an unrelated existing message.
 func createPollForMessageTx(
 	ctx context.Context,
-	q *db.Queries,
+	q Querier,
 	creatorID int64,
 	msg db.Message,
 	copies []db.Message,
@@ -293,7 +293,7 @@ func createPollForMessageTx(
 
 func createChannelPollTx(
 	ctx context.Context,
-	q *db.Queries,
+	q Querier,
 	channelID, creatorID, randomID, localID int64,
 	draft PollDraft,
 	now time.Time,
@@ -383,12 +383,12 @@ func (s *Store) PollForMessage(ctx context.Context, viewerID int64, ref PollMess
 	if err := validatePollRef(viewerID, ref); err != nil {
 		return Poll{}, err
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return Poll{}, fmt.Errorf("begin poll read: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if err = pollPeerAccess(ctx, qtx, viewerID, ref); err != nil {
 		return Poll{}, err
 	}
@@ -524,12 +524,12 @@ func (s *Store) CastPollVoteWithUpdates(ctx context.Context, viewerID int64, ref
 	if err := validatePollRef(viewerID, ref); err != nil {
 		return Poll{}, nil, false, err
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Poll{}, nil, false, fmt.Errorf("begin poll vote: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	var copies []db.Message
 	var pollRow db.Poll
 	if ref.PeerType == PeerTypeChannel {
@@ -680,12 +680,12 @@ func (s *Store) PollVoters(ctx context.Context, viewerID int64, ref PollMessageR
 	if err != nil {
 		return PollVoterPage{}, err
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return PollVoterPage{}, fmt.Errorf("begin poll voter read: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if err = pollPeerAccess(ctx, qtx, viewerID, ref); err != nil {
 		return PollVoterPage{}, err
 	}
@@ -836,12 +836,12 @@ func (s *Store) ClosePollWithUpdates(ctx context.Context, callerID int64, ref Po
 	if ref.PeerType == PeerTypeChannel {
 		return s.closeChannelPollWithUpdates(ctx, callerID, ref)
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, nil, fmt.Errorf("begin poll close: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	_, copies, err := lockPollMessage(ctx, tx, qtx, callerID, ref)
 	if err != nil {
 		return false, nil, err
@@ -931,12 +931,12 @@ func (s *Store) ClosePollWithUpdates(ctx context.Context, callerID int64, ref Po
 }
 
 func (s *Store) closeChannelPollWithUpdates(ctx context.Context, callerID int64, ref PollMessageRef) (bool, map[int64]int, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, nil, fmt.Errorf("begin channel poll close: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if err = pollPeerAccess(ctx, qtx, callerID, ref); err != nil {
 		return false, nil, err
 	}
@@ -1037,7 +1037,7 @@ func validatePollRef(viewerID int64, ref PollMessageRef) error {
 	return nil
 }
 
-func pollPeerAccess(ctx context.Context, q *db.Queries, viewerID int64, ref PollMessageRef) error {
+func pollPeerAccess(ctx context.Context, q Querier, viewerID int64, ref PollMessageRef) error {
 	if err := validatePollRef(viewerID, ref); err != nil {
 		return err
 	}
@@ -1074,7 +1074,7 @@ func pollPeerAccess(ctx context.Context, q *db.Queries, viewerID int64, ref Poll
 	return nil
 }
 
-func lockPollMessage(ctx context.Context, tx pgx.Tx, q *db.Queries, viewerID int64, ref PollMessageRef) (db.Message, []db.Message, error) {
+func lockPollMessage(ctx context.Context, tx Tx, q Querier, viewerID int64, ref PollMessageRef) (db.Message, []db.Message, error) {
 	if err := pollPeerAccess(ctx, q, viewerID, ref); err != nil {
 		return db.Message{}, nil, err
 	}
@@ -1153,7 +1153,7 @@ func lockPollMessage(ctx context.Context, tx pgx.Tx, q *db.Queries, viewerID int
 	return msg, copies, nil
 }
 
-func lockPollForMutation(ctx context.Context, tx pgx.Tx, q *db.Queries, viewerID int64, ref PollMessageRef) (db.Message, []db.Message, db.Poll, error) {
+func lockPollForMutation(ctx context.Context, tx Tx, q Querier, viewerID int64, ref PollMessageRef) (db.Message, []db.Message, db.Poll, error) {
 	msg, copies, err := lockPollMessage(ctx, tx, q, viewerID, ref)
 	if err != nil {
 		return db.Message{}, nil, db.Poll{}, err
@@ -1180,7 +1180,7 @@ func lockPollForMutation(ctx context.Context, tx pgx.Tx, q *db.Queries, viewerID
 	return msg, copies, locked, nil
 }
 
-func lockChannelPollForMutation(ctx context.Context, q *db.Queries, viewerID int64, ref PollMessageRef) (db.Poll, error) {
+func lockChannelPollForMutation(ctx context.Context, q Querier, viewerID int64, ref PollMessageRef) (db.Poll, error) {
 	participant, err := q.ChannelPollParticipantForUpdate(ctx, db.ChannelPollParticipantForUpdateParams{
 		ChannelID: ref.PeerID,
 		UserID:    viewerID,
@@ -1395,7 +1395,7 @@ func samePollSelection(previous [][]byte, selected [][]byte) bool {
 	return true
 }
 
-func pollView(ctx context.Context, q *db.Queries, row db.Poll, viewerID int64) (Poll, error) {
+func pollView(ctx context.Context, q Querier, row db.Poll, viewerID int64) (Poll, error) {
 	closed, err := q.PollIsClosed(ctx, row.ID)
 	if err != nil {
 		return Poll{}, fmt.Errorf("poll closed state: %w", err)

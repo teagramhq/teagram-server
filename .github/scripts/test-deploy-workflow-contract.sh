@@ -172,7 +172,15 @@ check_ci_contract() {
     ! grep -Fq 'deploy/teagram-demo/lima/install-egress-isolation.sh' .github/scripts/run-deploy-workflow-checks.sh ||
     ! grep -Fq '.github/scripts/lima-memory-process-snapshot.sh' .github/scripts/run-deploy-workflow-checks.sh ||
     ! grep -Fq '.github/scripts/test-lima-memory-process-snapshot.sh' .github/scripts/run-deploy-workflow-checks.sh; then
-    ci_fail 'the deploy workflow pool must retain the new main-branch syntax and snapshot checks'
+    ci_fail 'the deploy workflow validation must retain the Lima process snapshot fixture'
+  fi
+  snapshot_fixture_line=$(grep -nF 'if bash .github/scripts/test-lima-memory-process-snapshot.sh; then' \
+    .github/scripts/run-deploy-workflow-checks.sh | cut -d: -f1)
+  pool_summary_line=$(grep -nF 'Deployment workflow checks used %d fixed workers; pool wall time %s.' \
+    .github/scripts/run-deploy-workflow-checks.sh | cut -d: -f1)
+  if [[ ! $snapshot_fixture_line =~ ^[0-9]+$ || ! $pool_summary_line =~ ^[0-9]+$ ]] ||
+    (( snapshot_fixture_line <= pool_summary_line )); then
+    ci_fail 'the 10 ms Lima process snapshot fixture must run alone after the deploy workflow worker pool'
   fi
   [[ "$(ci_query '.on.merge_group.types | join(",")')" == 'checks_requested' ]] ||
     ci_fail 'merge-group CI must run when checks are requested'

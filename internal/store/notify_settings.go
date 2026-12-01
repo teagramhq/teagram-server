@@ -127,12 +127,12 @@ func (s *Store) updateNotifySettings(ctx context.Context, ownerID int64, key Not
 	if !validNotifySettingsValue(value) {
 		return false, ErrNotifySettingsSoundInvalid
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin notification settings mutation: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if err = lockNotifySettingsKey(ctx, tx, qtx, ownerID, key); err != nil {
 		return false, err
 	}
@@ -422,7 +422,7 @@ func (s *Store) DeleteNotifySettingsDifferenceCursor(ctx context.Context, authKe
 	return nil
 }
 
-func lockNotifySettingsKey(ctx context.Context, tx pgx.Tx, qtx *db.Queries, ownerID int64, key NotifySettingsKey) error {
+func lockNotifySettingsKey(ctx context.Context, tx Tx, qtx Querier, ownerID int64, key NotifySettingsKey) error {
 	switch key.Scope {
 	case NotifySettingsScopeUsers, NotifySettingsScopeChats, NotifySettingsScopeBroadcasts:
 		if err := lockOwners(ctx, tx, ownerID); err != nil {
@@ -490,7 +490,7 @@ func lockNotifySettingsKey(ctx context.Context, tx pgx.Tx, qtx *db.Queries, owne
 	return nil
 }
 
-func readNotifySettings(ctx context.Context, qtx *db.Queries, ownerID int64, key NotifySettingsKey) (NotifySettingsValue, bool, error) {
+func readNotifySettings(ctx context.Context, qtx Querier, ownerID int64, key NotifySettingsKey) (NotifySettingsValue, bool, error) {
 	row, err := qtx.NotifySettingsForKey(ctx, db.NotifySettingsForKeyParams{
 		OwnerID: ownerID, Scope: int16(key.Scope), PeerType: int16(key.PeerType), PeerID: key.PeerID,
 	})

@@ -44,12 +44,12 @@ func (s *Store) SetChannelAvailableReactions(
 		customEmojiIDs = []int64{}
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin channel reaction setting: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	channel, err := qtx.LockChannel(ctx, channelID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -119,7 +119,7 @@ func validateAvailableReactions(available ChatAvailableReactions) error {
 	return nil
 }
 
-func channelAvailableReactions(ctx context.Context, qtx *db.Queries, channelID int64) (ChatAvailableReactions, error) {
+func channelAvailableReactions(ctx context.Context, qtx Querier, channelID int64) (ChatAvailableReactions, error) {
 	rows, err := qtx.ChannelAvailableReactionsByIDs(ctx, []int64{channelID})
 	if err != nil {
 		return ChatAvailableReactions{}, fmt.Errorf("load channel available reactions: %w", err)
@@ -172,12 +172,12 @@ func (s *Store) setChannelMessageReaction(
 	reaction string,
 	customDocumentID int64,
 ) ([]ChannelReactionCount, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin channel message reaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	if _, err := qtx.LockChannelForReaction(ctx, channelID); errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotMember
@@ -262,7 +262,7 @@ func (s *Store) ChannelMessageReactionsByMessageIDs(
 
 func channelMessageReactionsByMessageIDs(
 	ctx context.Context,
-	qtx *db.Queries,
+	qtx Querier,
 	channelID, reactorID int64,
 	localIDs []int64,
 ) (map[int64][]ChannelReactionCount, error) {

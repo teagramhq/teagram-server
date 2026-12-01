@@ -30,12 +30,12 @@ func (s *Store) InstallStickerSet(ctx context.Context, userID, setID int64) (boo
 	if userID <= 0 || setID == 0 {
 		return false, errors.New("install sticker set: invalid user or set identity")
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin install sticker set: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err = qtx.LockUserStickerSetOwner(ctx, userID); err != nil {
 		return false, fmt.Errorf("lock sticker set owner %d: %w", userID, err)
 	}
@@ -79,12 +79,12 @@ func (s *Store) UninstallStickerSet(ctx context.Context, userID, setID int64) (b
 	if userID <= 0 || setID == 0 {
 		return false, errors.New("uninstall sticker set: invalid user or set identity")
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin uninstall sticker set: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err = qtx.LockUserStickerSetOwner(ctx, userID); err != nil {
 		return false, fmt.Errorf("lock sticker set owner %d: %w", userID, err)
 	}
@@ -136,12 +136,12 @@ func (s *Store) ReorderInstalledStickerSets(ctx context.Context, userID int64, l
 	if userID <= 0 {
 		return nil, errors.New("reorder sticker sets: invalid user identity")
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin reorder sticker sets: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err = qtx.LockUserStickerSetOwner(ctx, userID); err != nil {
 		return nil, fmt.Errorf("lock sticker set owner %d: %w", userID, err)
 	}
@@ -221,12 +221,12 @@ func (s *Store) NotifyStickerSetOrderChanged(
 
 	notifyCtx, cancel := context.WithTimeout(ctx, notificationTimeout)
 	defer cancel()
-	tx, err := s.pool.Begin(notifyCtx)
+	tx, err := s.begin(notifyCtx)
 	if err != nil {
 		return fmt.Errorf("begin sticker-set order notification: %w", err)
 	}
 	defer func() { _ = tx.Rollback(notifyCtx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err = qtx.LockUserStickerSetOwner(notifyCtx, ownerID); err != nil {
 		return fmt.Errorf("lock sticker-set owner %d for notification: %w", ownerID, err)
 	}

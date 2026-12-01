@@ -43,7 +43,7 @@ func ComposeDeleteMessagesForTest(
 }
 
 func messageDeleteCaptureHookForTest(epoch int64, stream erasureledger.StreamID, afterWrite func() error) messageDeleteCaptureHook {
-	return func(ctx context.Context, qtx *db.Queries, changed []messageCopyRef) (MessageDeleteReceiptCaptureReference, error) {
+	return func(ctx context.Context, qtx Querier, changed []messageCopyRef) (MessageDeleteReceiptCaptureReference, error) {
 		copies := make([]erasureledger.MessageCopy, 0, len(changed))
 		for _, ref := range changed {
 			if ref.localID < 1 || ref.localID > math.MaxInt32 {

@@ -151,7 +151,7 @@ func (c SecretChat) Other(userID int64) int64 {
 // writeMu in internal/mtproto/send.go. The counter row lock the charge takes is
 // acquired after them and is the last lock this transaction takes.
 func (s *Store) CreateSecretChatRequest(ctx context.Context, adminID, participantID int64, gA, gAHash []byte, randomID int64, budget RateLimitConfig) (SecretChat, bool, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return SecretChat{}, false, fmt.Errorf("begin: %w", err)
 	}
@@ -160,7 +160,7 @@ func (s *Store) CreateSecretChatRequest(ctx context.Context, adminID, participan
 	if err := lockOwners(ctx, tx, adminID, participantID); err != nil {
 		return SecretChat{}, false, err
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Dedup lookup: if the caller already has a 'requested' row with this
 	// random_id, return it. Skips cap check and insert.
@@ -284,12 +284,12 @@ func (s *Store) AcceptSecretChat(ctx context.Context, id int32, participantID in
 // spent budget. Only the caller that wins the transition pays. A refusal from the
 // budget rolls the UPDATE back, leaving state and date exactly as they were.
 func (s *Store) DiscardSecretChat(ctx context.Context, id int32, callerID int64, budget RateLimitConfig) (SecretChat, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return SecretChat{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	row, err := qtx.DiscardSecretChat(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -361,7 +361,7 @@ type EncryptedSend struct {
 // relative to writeMu in internal/mtproto/send.go. The transaction takes no
 // other lock; the message_send rate limit is charged by the handler before it.
 func (s *Store) SendEncryptedMessage(ctx context.Context, p EncryptedSend) (event EncryptedEvent, dup bool, err error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return EncryptedEvent{}, false, fmt.Errorf("begin: %w", err)
 	}
@@ -370,7 +370,7 @@ func (s *Store) SendEncryptedMessage(ctx context.Context, p EncryptedSend) (even
 	if err := lockOwners(ctx, tx, p.SenderID, p.RecipientID); err != nil {
 		return EncryptedEvent{}, false, err
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	existing, ok, err := encryptedAnswerByRandomID(ctx, qtx, p.RecipientID, p.RandomID)
 	if err != nil {
@@ -433,7 +433,7 @@ func (s *Store) SendEncryptedMessage(ctx context.Context, p EncryptedSend) (even
 // (recipientID, randomID): the stored event while the recipient has not acked
 // it, else the recorded answer. Events from before encrypted_send_answers
 // existed have no answer row, so the event is read first.
-func encryptedAnswerByRandomID(ctx context.Context, q *db.Queries, recipientID, randomID int64) (EncryptedEvent, bool, error) {
+func encryptedAnswerByRandomID(ctx context.Context, q Querier, recipientID, randomID int64) (EncryptedEvent, bool, error) {
 	row, err := q.GetEncryptedEventByRandomID(ctx, db.GetEncryptedEventByRandomIDParams{
 		OwnerID:  recipientID,
 		RandomID: randomID,

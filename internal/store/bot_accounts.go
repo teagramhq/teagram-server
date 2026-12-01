@@ -61,12 +61,12 @@ func (s *Store) CreateBot(ctx context.Context, username, firstName string) (BotA
 	defer clear(secret[:])
 	defer clear(tokenHash[:])
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return BotAccount{}, "", fmt.Errorf("create bot: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	botID, err := qtx.CreateBotUser(ctx, firstName)
 	if err != nil {

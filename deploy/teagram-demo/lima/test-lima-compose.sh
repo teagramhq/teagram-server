@@ -292,6 +292,12 @@ expect 'criterion 1: outbound services use public DNS upstreams' \
 
 if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'command_args_foreground="stack-supervise"' "$SCRIPT_DIR/install-egress-isolation.sh" \
+  && grep -Fq 'start_pre() {' "$SCRIPT_DIR/install-egress-isolation.sh" \
+  && grep -Fq '/run/teagram-demo-stack-started-at' "$SCRIPT_DIR/install-egress-isolation.sh" \
+  && grep -Fq 'start_oom_event_monitor' "$SCRIPT_DIR/install-egress-isolation.sh" \
+  && grep -Fq 'record-oom-events.sh' "$SCRIPT_DIR/install-egress-isolation.sh" \
+  && grep -Fq 'oom-event-monitor-control.py' "$SCRIPT_DIR/install-egress-isolation.sh" \
+  && grep -Fq 'oom-events.log' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'respawn_max=0' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'need teagram-demo-egress' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'after tailscale' "$SCRIPT_DIR/install-egress-isolation.sh" \
@@ -300,6 +306,31 @@ if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.
   ok 'OpenRC supervises service recovery after firewall-first startup'
 else
   not_ok 'OpenRC supervises service recovery after firewall-first startup'
+fi
+
+if python3 - "$SCRIPT_DIR/install-egress-isolation.sh" <<'PY'
+from pathlib import Path
+import sys
+
+
+installer = Path(sys.argv[1]).read_text(encoding="utf-8")
+openrc_stack = installer.split('cat >"$temp_file" <<\'OPENRC\'\n', 2)[2].split(
+    "\nOPENRC", 1
+)[0]
+if "rm -f /run/teagram-demo-stack-oom-monitor.pid" in openrc_stack:
+    raise SystemExit("OpenRC must preserve the monitor PID for safe stale-process cleanup")
+supervisor = installer.split("stack_supervise() {", 1)[1].split(
+    "\n}\n\ninstall_openrc_services()", 1
+)[0]
+monitor_start = supervisor.find("start_oom_event_monitor")
+stack_start = supervisor.find("stack_start_locked")
+if monitor_start < 0 or stack_start < 0 or monitor_start > stack_start:
+    raise SystemExit("Lima OOM event monitor must start before Compose startup")
+PY
+then
+  ok 'Lima OOM event monitor starts before Compose startup'
+else
+  not_ok 'Lima OOM event monitor starts before Compose startup'
 fi
 
 if grep -Fq 'FIREWALL_LOCK_TIMEOUT_SECONDS=30' "$SCRIPT_DIR/install-egress-isolation.sh" \
@@ -318,6 +349,611 @@ else
   not_ok 'Lima egress threat model is listed with the firewall files'
 fi
 
+for script in test-startup-memory.sh verify-runtime.sh record-oom-events.sh \
+  record-oom-events.py oom-event-monitor-control.py; do
+  if [[ -x "$SCRIPT_DIR/$script" ]]; then
+    ok "Lima memory check is executable: $script"
+  else
+    not_ok "Lima memory check is executable: $script"
+  fi
+done
+
+python3 - "$SCRIPT_DIR/test-startup-memory.sh" "$SCRIPT_DIR/verify-runtime.sh" \
+  "$REPO_ROOT/.github/workflows/ci.yml" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+
+startup = Path(sys.argv[1]).read_text(encoding="utf-8")
+runtime = Path(sys.argv[2]).read_text(encoding="utf-8")
+workflow = Path(sys.argv[3]).read_text(encoding="utf-8")
+required_startup = [
+    "compose up --detach --wait --wait-timeout 120 turnstile-egress",
+    "compose up --detach --no-deps haproxy",
+    "for service in turnstile-egress haproxy; do",
+    "docker inspect --format",
+    "memory.peak",
+    "memory.events",
+    "headroom_bytes < 2 * 1024 * 1024",
+]
+if any(value not in startup for value in required_startup):
+    raise SystemExit("Lima memory CI must start and measure only the two pinned proxy services")
+if any(value in startup for value in ("verify_scenario", "verify_migration_probe", "--seed --endpoint teagramd:2443")):
+    raise SystemExit("Lima proxy memory CI must not start the full stack, migration, or seed flows")
+job = re.search(r"(?ms)^  test-compose:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow)
+if job is None:
+    raise SystemExit("CI must define the Compose test job for the Lima proxy memory check")
+step = re.search(
+    r"(?ms)^      - name: Verify Lima proxy startup stays within memory limits\n"
+    r"(?P<body>.*?)(?=^      - name: |\Z)",
+    job.group("body"),
+)
+if step is None or not re.search(
+    r"(?m)^        run: bash deploy/teagram-demo/lima/test-startup-memory\.sh$",
+    step.group("body"),
+):
+    raise SystemExit("CI Compose test job must run the proxy-only Lima startup memory check")
+for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
+    if service not in runtime:
+        raise SystemExit(f"Lima runtime memory verification omits {service}")
+if "ONE_SHOT_SERVICES=(migrate)" not in runtime:
+    raise SystemExit("Lima runtime memory verification omits the migration one-shot service")
+if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SCENARIO" not in runtime:
+    raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
+PY
+
+# Exercise both memory-check scripts against deterministic container and
+# cgroup fixtures so their OOM and headroom failures are covered before Lima.
+MEMORY_TEST_BIN=$TMP_DIR/memory-test-bin
+RUNTIME_FIXTURE=$TMP_DIR/runtime-memory-fixture
+RUNTIME_PROC_ROOT=$RUNTIME_FIXTURE/proc
+RUNTIME_CGROUP_ROOT=$RUNTIME_FIXTURE/cgroup
+RUNTIME_MEMINFO=$RUNTIME_FIXTURE/meminfo
+RUNTIME_EVENT_SINCE_FILE=$RUNTIME_FIXTURE/events-since
+RUNTIME_EVENT_LOG=$RUNTIME_FIXTURE/oom-events.log
+RUNTIME_EVENT_MONITOR_PID_FILE=$RUNTIME_FIXTURE/oom-events.pid
+RUNTIME_EVENT_TOKEN=00000000-0000-0000-0000-000000000001
+RUNTIME_EVENT_MONITOR_CONTROL=$MEMORY_TEST_BIN/oom-event-monitor-control.py
+mkdir -p "$MEMORY_TEST_BIN" "$RUNTIME_PROC_ROOT" "$RUNTIME_CGROUP_ROOT"
+cat > "$MEMORY_TEST_BIN/docker" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+scenario=${TEAGRAM_TEST_MEMORY_CHECK:?}
+if [[ ${1:-} == compose ]]; then
+  action=
+  for argument in "$@"; do
+    case "$argument" in
+      up|ps|down|logs) action=$argument ;;
+    esac
+  done
+  case "$action" in
+    ps)
+      if [[ " $* " == *" --quiet "* ]]; then
+        service=${!#}
+        printf 'container-%s\n' "$service"
+      fi
+      exit 0
+      ;;
+    up|down|logs) exit 0 ;;
+  esac
+fi
+
+if [[ ${1:-} == inspect ]]; then
+  format=${3:-}
+  id=${!#}
+  service=${id#container-}
+  if [[ $format == *'.State.Pid'* ]]; then
+    status=running
+    exit_code=0
+    oom_killed=false
+    health=healthy
+    case "$service" in
+      postgres) limit=51380224; pid=41001 ;;
+      teagramd) limit=50331648; pid=41002 ;;
+      turnstile-egress) limit=41943040; pid=41003 ;;
+      haproxy) limit=20971520; pid=41004 ;;
+      edge) limit=6291456; pid=41005 ;;
+      cloudflared) limit=31457280; pid=41006 ;;
+      migrate) status=exited; limit=134217728; pid=0; health=none ;;
+      *) printf 'unexpected runtime service: %s\n' "$service" >&2; exit 64 ;;
+    esac
+    if [[ $scenario == runtime-oom-killed && $service == teagramd ]]; then
+      oom_killed=true
+    fi
+    if [[ $scenario == runtime-delayed-start ]]; then
+      count_file=${TEAGRAM_TEST_RUNTIME_FIXTURE:?}/inspect-count-$service
+      count=0
+      [[ ! -r $count_file ]] || read -r count < "$count_file"
+      count=$((count + 1))
+      printf '%s\n' "$count" > "$count_file"
+      if [[ $service == migrate && $count -le 2 ]]; then
+        status=running
+      elif [[ $service == cloudflared && $count -le 2 ]]; then
+        health=starting
+      fi
+    fi
+    if [[ $scenario == runtime-stalled-final-inspection && $service == teagramd ]]; then
+      count_file=${TEAGRAM_TEST_RUNTIME_FIXTURE:?}/stall-inspect-count-$service
+      count=0
+      [[ ! -r $count_file ]] || read -r count < "$count_file"
+      count=$((count + 1))
+      printf '%s\n' "$count" > "$count_file"
+      if ((count >= 2)); then
+        sleep 30
+      fi
+    fi
+    printf '%s %s %s %s %s %s\n' \
+      "$status" "$exit_code" "$oom_killed" "$limit" "$pid" "$health"
+    exit 0
+  fi
+
+  case "$service" in
+    turnstile-egress) limit=41943040 ;;
+    haproxy) limit=20971520 ;;
+    *) printf 'unexpected proxy service: %s\n' "$service" >&2; exit 64 ;;
+  esac
+  oom_killed=false
+  if [[ $scenario == startup-oom-killed && $service == turnstile-egress ]]; then
+    oom_killed=true
+  fi
+  printf 'running true %s %s\n' "$oom_killed" "$limit"
+  exit 0
+fi
+
+if [[ ${1:-} == exec ]]; then
+  id=${2:-}
+  service=${id#container-}
+  case "$service" in
+    turnstile-egress) limit=41943040; peak=10485760 ;;
+    haproxy) limit=20971520; peak=5242880 ;;
+    *) printf 'unexpected proxy exec: %s\n' "$service" >&2; exit 64 ;;
+  esac
+  oom_kill=0
+  if [[ $scenario == startup-oom-kill && $service == turnstile-egress ]]; then
+    oom_kill=1
+  elif [[ $scenario == startup-low-headroom && $service == turnstile-egress ]]; then
+    peak=$((limit - 2097151))
+  fi
+  printf '%s %s\n' "$peak" "$oom_kill"
+  exit 0
+fi
+
+printf 'unexpected docker invocation: %s\n' "$*" >&2
+exit 64
+EOF
+chmod 755 "$MEMORY_TEST_BIN/docker"
+cat > "$RUNTIME_EVENT_MONITOR_CONTROL" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+[[ ${1:-} == check && ${TEAGRAM_TEST_MEMORY_CHECK:?} != runtime-event-monitor-dead ]]
+EOF
+chmod 755 "$RUNTIME_EVENT_MONITOR_CONTROL"
+EVENT_MONITOR_TEST_BIN=$TMP_DIR/oom-monitor-test-bin
+mkdir -p "$EVENT_MONITOR_TEST_BIN"
+cat > "$EVENT_MONITOR_TEST_BIN/docker-events-server.py" <<'PY'
+#!/usr/bin/env python3
+import calendar
+import datetime
+import json
+import select
+import socket
+import sys
+import time
+from urllib.parse import parse_qs, urlsplit
+
+
+socket_path, scenario = sys.argv[1:]
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(socket_path)
+listener.settimeout(10)
+listener.listen(3)
+
+
+def read_request(connection):
+    request = b""
+    while b"\r\n\r\n" not in request:
+        chunk = connection.recv(4096)
+        if not chunk:
+            raise SystemExit("recorder closed before completing its Docker API request")
+        request += chunk
+    head, body = request.split(b"\r\n\r\n", 1)
+    lines = head.decode("ascii").split("\r\n")
+    method, target, _protocol = lines[0].split()
+    headers = {}
+    for line in lines[1:]:
+        key, value = line.split(":", 1)
+        headers[key.lower()] = value.strip()
+    content_length = int(headers.get("content-length", "0"))
+    while len(body) < content_length:
+        body += connection.recv(4096)
+    return method, target, body[:content_length]
+
+
+def respond(connection, status, body=b""):
+    reasons = {201: "Created", 204: "No Content"}
+    connection.sendall(
+        f"HTTP/1.1 {status} {reasons[status]}\r\n".encode("ascii")
+        + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+        + body
+    )
+
+
+def send_event(stream, event):
+    body = json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n"
+    stream.sendall(f"{len(body):X}\r\n".encode("ascii") + body + b"\r\n")
+
+
+event_stream = None
+probe_token = None
+for request_number in range(3):
+    connection, _ = listener.accept()
+    method, target, body = read_request(connection)
+    parsed = urlsplit(target)
+    if request_number == 0:
+        if method != "GET" or parsed.path != "/events":
+            raise SystemExit(f"unexpected Docker events request: {method} {target}")
+        query = parse_qs(parsed.query)
+        filters = json.loads(query.get("filters", ["{}"])[0])
+        expected_filters = {"type": ["container", "network"]}
+        expected_cursor = str(calendar.timegm(datetime.datetime.strptime(
+            "2026-12-01T00:00:00Z", "%Y-%m-%dT%H:%M:%SZ").timetuple()))
+        if filters != expected_filters or query.get("since") != [expected_cursor]:
+            raise SystemExit(f"unexpected Docker event cursor or filters: {target}")
+        event_stream = connection
+        connection.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+        )
+        # Return headers before registering the stream; the recorder must wait
+        # for the sentinel event below, not HTTP 200.
+        continue
+
+    if method == "POST" and parsed.path == "/networks/create":
+        if request_number != 1 or event_stream is None:
+            raise SystemExit(f"unexpected Docker network create request: {target}")
+        payload = json.loads(body)
+        network_name = payload.get("Name", "")
+        labels = payload.get("Labels", {})
+        probe_token = labels.get("com.teagram.demo.oom-monitor-token")
+        if parsed.query or not probe_token or network_name != f"tdom-{probe_token}" \
+                or payload.get("Driver") != "bridge" or payload.get("Internal") is not True \
+                or labels.get("com.docker.compose.project") != "runtime-test":
+            raise SystemExit("recorder did not create its isolated sentinel network")
+        respond(connection, 201, json.dumps({"Id": "probe-network-id"}).encode("ascii"))
+        if scenario == "recorder-live":
+            time.sleep(0.05)
+            send_event(event_stream, {
+                "Type": "network",
+                "Action": "create",
+                "Actor": {"ID": "probe-network-id", "Attributes": {"name": network_name}},
+            })
+            send_event(event_stream, {
+                "Type": "container",
+                "Action": "oom",
+                "Actor": {
+                    "ID": "container-id",
+                    "Attributes": {
+                        "name": "container-teagramd",
+                        "com.docker.compose.project": "runtime-test",
+                    },
+                },
+            })
+        connection.close()
+        continue
+
+    if method == "DELETE" and parsed.path == f"/networks/tdom-{probe_token}":
+        if request_number != 2 or probe_token is None:
+            raise SystemExit(f"unexpected Docker probe network removal: {target}")
+        respond(connection, 204)
+        connection.close()
+        break
+    raise SystemExit(f"unexpected Docker API request: {method} {target}")
+
+if event_stream is None:
+    raise SystemExit("recorder did not open a Docker event stream")
+end = time.monotonic() + 8
+while time.monotonic() < end:
+    readable, _, _ = select.select([event_stream], [], [], 0.1)
+    if readable and not event_stream.recv(1):
+        break
+else:
+    raise SystemExit("recorder left its Docker event stream open after shutdown")
+event_stream.close()
+listener.close()
+PY
+chmod 755 "$EVENT_MONITOR_TEST_BIN/docker-events-server.py"
+
+runtime_pid() {
+  case "$1" in
+    postgres) printf '41001\n' ;;
+    teagramd) printf '41002\n' ;;
+    turnstile-egress) printf '41003\n' ;;
+    haproxy) printf '41004\n' ;;
+    edge) printf '41005\n' ;;
+    cloudflared) printf '41006\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+prepare_runtime_memory_fixture() {
+  local scenario=$1 available_kib=$2 service pid limit peak oom_kill
+  for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
+    pid=$(runtime_pid "$service")
+    case "$service" in
+      postgres) limit=51380224 ;;
+      teagramd) limit=50331648 ;;
+      turnstile-egress) limit=41943040 ;;
+      haproxy) limit=20971520 ;;
+      edge) limit=6291456 ;;
+      cloudflared) limit=31457280 ;;
+    esac
+    peak=$((limit / 2))
+    oom_kill=0
+    if [[ $scenario == runtime-oom-kill && $service == haproxy ]]; then
+      oom_kill=1
+    elif [[ $scenario == runtime-low-headroom && $service == edge ]]; then
+      peak=$((limit - 2097151))
+    fi
+    mkdir -p "$RUNTIME_PROC_ROOT/$pid" "$RUNTIME_CGROUP_ROOT/lima-test/$service"
+    printf '0::/lima-test/%s\n' "$service" > "$RUNTIME_PROC_ROOT/$pid/cgroup"
+    printf '%s\n' "$peak" > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.peak"
+    printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill %s\n' "$oom_kill" \
+      > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.events"
+  done
+  printf 'MemTotal: 1048576 kB\nMemAvailable: %s kB\n' "$available_kib" > "$RUNTIME_MEMINFO"
+  printf '2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_SINCE_FILE"
+  printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z 00000000-0000-0000-0000-000000000002\nREADY 2026-12-01T00:00:00Z %s\nMONITOR 2026-12-01T00:00:00Z\n' \
+    "$RUNTIME_EVENT_TOKEN" > "$RUNTIME_EVENT_LOG"
+  printf '41007 %s\n' "$RUNTIME_EVENT_TOKEN" > "$RUNTIME_EVENT_MONITOR_PID_FILE"
+  case "$scenario" in
+    runtime-oom-event-recovered) printf 'OOM container-teagramd\n' >> "$RUNTIME_EVENT_LOG" ;;
+    runtime-event-gap) printf 'GAP event stream exited\n' >> "$RUNTIME_EVENT_LOG" ;;
+    runtime-event-no-monitor)
+      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z %s\n' \
+        "$RUNTIME_EVENT_TOKEN" > "$RUNTIME_EVENT_LOG"
+      ;;
+    runtime-event-no-ready)
+      printf 'START 2026-12-01T00:00:00Z\nMONITOR 2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_LOG"
+      ;;
+    runtime-event-ready-old-only)
+      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z 00000000-0000-0000-0000-000000000002\nMONITOR 2026-12-01T00:00:00Z\n' \
+        > "$RUNTIME_EVENT_LOG"
+      ;;
+    runtime-event-stale)
+      printf 'START 2026-11-30T00:00:00Z\nREADY 2026-11-30T00:00:00Z %s\nMONITOR 2026-11-30T00:00:00Z\n' \
+        "$RUNTIME_EVENT_TOKEN" \
+        > "$RUNTIME_EVENT_LOG"
+      ;;
+    runtime-event-monitor-stale)
+      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z %s\nMONITOR 2026-11-30T00:00:00Z\n' \
+        "$RUNTIME_EVENT_TOKEN" \
+        > "$RUNTIME_EVENT_LOG"
+      ;;
+    runtime-event-monitor-dead)
+      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z %s\nMONITOR 2026-12-01T00:00:00Z\n' \
+        "$RUNTIME_EVENT_TOKEN" \
+        > "$RUNTIME_EVENT_LOG"
+      ;;
+  esac
+}
+
+run_verify_runtime_case() {
+  local scenario=$1 expected=$2 available_kib=${3:-200000} timeout_seconds=${4:-180}
+  local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS
+  prepare_runtime_memory_fixture "$scenario" "$available_kib"
+  if PATH="$MEMORY_TEST_BIN:$PATH" \
+    TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
+    TEAGRAM_TEST_RUNTIME_FIXTURE="$RUNTIME_FIXTURE" \
+    TEAGRAM_DEMO_TEST_PROC_ROOT="$RUNTIME_PROC_ROOT" \
+    TEAGRAM_DEMO_TEST_CGROUP_ROOT="$RUNTIME_CGROUP_ROOT" \
+    TEAGRAM_DEMO_TEST_MEMINFO_FILE="$RUNTIME_MEMINFO" \
+    TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE="$RUNTIME_EVENT_SINCE_FILE" \
+    TEAGRAM_DEMO_TEST_OOM_EVENT_LOG="$RUNTIME_EVENT_LOG" \
+    TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE="$RUNTIME_EVENT_MONITOR_PID_FILE" \
+    TEAGRAM_DEMO_TEST_EVENT_MONITOR_CONTROL="$RUNTIME_EVENT_MONITOR_CONTROL" \
+    TEAGRAM_DEMO_TEST_READY_TIMEOUT_SECONDS="$timeout_seconds" \
+    TEAGRAM_DEMO_MEMORY_SCENARIO=runtime-test \
+    TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
+    "$SCRIPT_DIR/verify-runtime.sh" > "$output" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ $scenario == runtime-pass ]]; then
+    if ((status == 0)) && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
+      ok 'verify-runtime accepts healthy services with sufficient memory headroom'
+    else
+      not_ok 'verify-runtime accepts healthy services with sufficient memory headroom'
+      cat "$output" >&2
+    fi
+  elif [[ $scenario == runtime-delayed-start ]]; then
+    if ((status == 0)) && grep -Fq 'PASS runtime-readiness' "$output" \
+      && [[ $(<"$RUNTIME_FIXTURE/inspect-count-migrate") -ge 3 ]] \
+      && [[ $(<"$RUNTIME_FIXTURE/inspect-count-cloudflared") -ge 3 ]]; then
+      ok 'verify-runtime waits for delayed migration and service readiness'
+    else
+      not_ok 'verify-runtime waits for delayed migration and service readiness'
+      cat "$output" >&2
+    fi
+  elif [[ $scenario == runtime-stalled-final-inspection ]]; then
+    if ((status != 0 && SECONDS - started <= timeout_seconds + 2)) \
+      && grep -Fq "$expected" "$output"; then
+      ok 'verify-runtime bounds stalled Docker inspection by its deadline'
+    else
+      not_ok 'verify-runtime bounds stalled Docker inspection by its deadline'
+      cat "$output" >&2
+    fi
+  elif ((status != 0)) && grep -Fq "$expected" "$output"; then
+    ok "verify-runtime rejects $scenario"
+  else
+    not_ok "verify-runtime rejects $scenario"
+    cat "$output" >&2
+  fi
+}
+
+run_startup_memory_case() {
+  local scenario=$1 expected=$2 output=$TMP_DIR/startup-memory-$1.out status
+  if PATH="$MEMORY_TEST_BIN:$PATH" \
+    TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
+    LIMA_STARTUP_MEMORY_IDLE_SECONDS=0 \
+    "$SCRIPT_DIR/test-startup-memory.sh" > "$output" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ $scenario == startup-pass ]]; then
+    if ((status == 0)) && grep -Fq 'Lima Compose proxy startup memory check passed' "$output"; then
+      ok 'startup memory check accepts proxies with sufficient memory headroom'
+    else
+      not_ok 'startup memory check accepts proxies with sufficient memory headroom'
+      cat "$output" >&2
+    fi
+  elif ((status != 0)) && grep -Fq "$expected" "$output"; then
+    ok "startup memory check rejects $scenario"
+  else
+    not_ok "startup memory check rejects $scenario"
+    cat "$output" >&2
+  fi
+}
+
+run_oom_event_monitor_start_case() {
+  local scenario=$1 output=$TMP_DIR/oom-monitor-$1.out status
+  local since_file=$RUNTIME_FIXTURE/monitor-$scenario.since
+  local event_log=$RUNTIME_FIXTURE/monitor-$scenario.log
+  local pid_file=$RUNTIME_FIXTURE/monitor-$scenario.pid
+  local docker_socket=$RUNTIME_FIXTURE/docker-events-$scenario.sock docker_server_pid
+  printf '2026-12-01T00:00:00Z\n' > "$since_file"
+  printf 'START 2026-12-01T00:00:00Z\n' > "$event_log"
+  if [[ $scenario == recorder-stalls ]]; then
+    printf 'READY 2026-12-01T00:00:00Z 00000000-0000-0000-0000-000000000002\n' \
+      >> "$event_log"
+  fi
+  python3 "$EVENT_MONITOR_TEST_BIN/docker-events-server.py" "$docker_socket" "$scenario" \
+    > "$TMP_DIR/docker-events-$scenario.out" 2>&1 &
+  docker_server_pid=$!
+  for ((attempt = 0; attempt < 50; attempt++)); do
+    [[ -S $docker_socket ]] && break
+    sleep 0.1
+  done
+  if [[ ! -S $docker_socket ]]; then
+    not_ok 'OOM event test daemon started'
+    cat "$TMP_DIR/docker-events-$scenario.out" >&2
+    return
+  fi
+  if DOCKER_HOST="unix://$docker_socket" \
+    TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
+    TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE="$since_file" \
+    TEAGRAM_DEMO_TEST_OOM_EVENT_LOG="$event_log" \
+    TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE="$pid_file" \
+    TEAGRAM_DEMO_TEST_EVENT_CONNECT_TIMEOUT_SECONDS=5 \
+    TEAGRAM_DEMO_TEST_EVENT_PROBE_TIMEOUT_SECONDS=30 \
+    bash -c 'source "$1"; start_oom_event_monitor; printf "COMPOSE_STARTED\n"; sleep 0.1; stop_oom_event_monitor' \
+      test-oom-monitor "$SCRIPT_DIR/install-egress-isolation.sh" > "$output" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ $scenario == recorder-live ]]; then
+    if ((status == 0)) \
+      && grep -Eq '^READY 2026-12-01T00:00:00Z [0-9a-f-]{36}$' "$event_log" \
+      && grep -Fxq 'MONITOR 2026-12-01T00:00:00Z' "$event_log" \
+      && grep -Fxq 'OOM container-teagramd' "$event_log" \
+      && grep -Fq 'COMPOSE_STARTED' "$output"; then
+      ok 'OOM monitor waits for a stream sentinel and records OOM events before Compose starts'
+    else
+      not_ok 'OOM monitor waits for a stream sentinel and records OOM events before Compose starts'
+      cat "$output" >&2
+      cat "$event_log" >&2
+    fi
+  elif ((status != 0)) && ! grep -Fq 'COMPOSE_STARTED' "$output" \
+    && grep -Fq 'did not confirm its subscription' "$output"; then
+    ok 'OOM monitor rejects early HTTP headers and a prior READY without a stream sentinel'
+  else
+    not_ok 'OOM monitor rejects early HTTP headers and a prior READY without a stream sentinel'
+    cat "$output" >&2
+    cat "$event_log" >&2
+  fi
+  wait "$docker_server_pid" || {
+    not_ok 'OOM event test daemon exited cleanly'
+    cat "$TMP_DIR/docker-events-$scenario.out" >&2
+  }
+}
+
+run_oom_event_monitor_real_daemon_case() {
+  local since project output status ready_line token networks
+  if ! "$REAL_DOCKER" info >/dev/null 2>&1; then
+    if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+      not_ok 'OOM event recorder subscribes to the CI Docker daemon'
+      return
+    fi
+    printf 'skip - real Docker daemon is unavailable for the OOM event recorder integration test\n'
+    return
+  fi
+
+  since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  project="lima-oom-recorder-test-$$"
+  output=$TMP_DIR/oom-monitor-real-daemon.out
+  local since_file=$RUNTIME_FIXTURE/real-daemon.since
+  local event_log=$RUNTIME_FIXTURE/real-daemon.log
+  local pid_file=$RUNTIME_FIXTURE/real-daemon.pid
+  printf '%s\n' "$since" > "$since_file"
+  printf 'START %s\n' "$since" > "$event_log"
+  if DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock} \
+    TEAGRAM_DEMO_COMPOSE_PROJECT_NAME="$project" \
+    TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE="$since_file" \
+    TEAGRAM_DEMO_TEST_OOM_EVENT_LOG="$event_log" \
+    TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE="$pid_file" \
+    TEAGRAM_DEMO_TEST_EVENT_CONNECT_TIMEOUT_SECONDS=10 \
+    TEAGRAM_DEMO_TEST_EVENT_PROBE_TIMEOUT_SECONDS=10 \
+    bash -c 'source "$1"; start_oom_event_monitor; stop_oom_event_monitor' \
+      test-oom-monitor "$SCRIPT_DIR/install-egress-isolation.sh" > "$output" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  ready_line=$(grep -E "^READY $since [0-9a-f-]{36}$" "$event_log" || true)
+  token=${ready_line##* }
+  networks=$("$REAL_DOCKER" network ls --format '{{.Name}}')
+  if ((status == 0)) && [[ -n $ready_line ]] \
+    && grep -Fxq "MONITOR $since" "$event_log" \
+    && ! grep -Fq 'GAP ' "$event_log" \
+    && ! grep -Fxq "tdom-$token" <<<"$networks"; then
+    ok 'OOM event recorder confirms its subscription against the real Docker daemon'
+  else
+    not_ok 'OOM event recorder confirms its subscription against the real Docker daemon'
+    cat "$output" >&2
+    cat "$event_log" >&2
+    if [[ -n $token ]] && grep -Fxq "tdom-$token" <<<"$networks"; then
+      "$REAL_DOCKER" network rm "tdom-$token" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+run_verify_runtime_case runtime-pass ''
+run_verify_runtime_case runtime-delayed-start ''
+run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'
+run_verify_runtime_case runtime-event-gap 'FAIL startup-oom-events: event monitor continuity was interrupted'
+run_verify_runtime_case runtime-event-no-monitor 'FAIL startup-oom-events: no monitor startup record'
+run_verify_runtime_case runtime-event-no-ready 'FAIL startup-oom-events: Docker events subscription was not confirmed'
+run_verify_runtime_case runtime-event-ready-old-only 'FAIL startup-oom-events: Docker events subscription was not confirmed'
+run_verify_runtime_case runtime-event-stale 'FAIL startup-oom-events: record belongs to a different startup'
+run_verify_runtime_case runtime-event-monitor-stale 'FAIL startup-oom-events: event monitor record belongs to a different startup'
+run_verify_runtime_case runtime-event-monitor-dead 'FAIL startup-oom-events: event monitor identity is not live'
+run_verify_runtime_case runtime-stalled-final-inspection 'FAIL teagramd: docker inspect failed' 200000 5
+run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
+run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
+run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
+run_verify_runtime_case runtime-low-memavailable 'FAIL host-memory: MemAvailable=102399 KiB' 102399
+run_startup_memory_case startup-pass ''
+run_startup_memory_case startup-oom-killed 'turnstile-egress: status=running running=true OOMKilled=true'
+run_startup_memory_case startup-oom-kill 'turnstile-egress: peak=10485760 bytes limit=41943040 bytes oom_kill=1'
+run_startup_memory_case startup-low-headroom 'turnstile-egress: peak=39845889 bytes limit=41943040 bytes oom_kill=0'
+run_oom_event_monitor_start_case recorder-live
+run_oom_event_monitor_start_case recorder-stalls
+run_oom_event_monitor_real_daemon_case
+
 python3 - "$SCRIPT_DIR/README.md" <<'PY'
 from pathlib import Path
 import sys
@@ -329,6 +965,7 @@ commands = [
     "deploy/teagram-demo/lima/check.sh && \\",
     "deploy/teagram-demo/lima/install-egress-isolation.sh && \\",
     "rc-service teagram-demo-stack start",
+    "deploy/teagram-demo/lima/verify-runtime.sh",
 ]
 for heading in ("## Egress isolation", "## Cutover notes"):
     section = readme.split(heading, 1)[1]
@@ -347,12 +984,12 @@ expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
   '[.services[] | select((.mem_limit | tonumber) < 6291456 or (.memswap_limit | tonumber) < 6291456)] | length == 0'
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
-expect 'criterion 2: long-running limits total exactly 160 MiB' \
-  '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add == 160 * 1048576'
+expect 'criterion 2: service limits include startup headroom and total 193 MiB' \
+  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 193 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "51380224" and .services.teagramd.mem_limit == "50331648" and .services.cloudflared.mem_limit == "31457280" and .services["turnstile-egress"].mem_limit == "41943040" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
-expect 'criterion 2: server has a 46 MiB limit and 17 MiB Go memory limit' \
-  '(.services.teagramd.mem_limit | tonumber) == 48234496 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
+expect 'criterion 2: server has a 48 MiB limit and 17 MiB Go memory limit' \
+  '(.services.teagramd.mem_limit | tonumber) == 50331648 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
 PROBE_GOMEMLIMIT=$(sed -n 's/^LIMA_GOMEMLIMIT=//p' "$REPO_ROOT/.github/scripts/test-lima-server-memory.sh")
 if [[ $PROBE_GOMEMLIMIT == 20MiB ]]; then
   ok 'criterion 2: memory probe keeps its 20 MiB diagnostic Go memory limit'
@@ -363,6 +1000,8 @@ expect 'criterion 2: postgres is capped at 49 MiB after rebalancing' \
   '(.services.postgres.mem_limit | tonumber) == 51380224'
 expect 'criterion 2: postgres runs with the lima config file' \
   '.services.postgres.volumes | any(.target == "/etc/postgresql/postgresql.conf" and (.source | endswith("deploy/teagram-demo/lima/postgresql.conf")))'
+expect 'criterion 2: Postgres readiness uses TCP past the temporary initdb server' \
+  '.services.postgres.healthcheck.test == ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]'
 expect 'criterion 2: only the edge publishes a host port' \
   '[.services | to_entries[] | select(.value.ports != null) | .key] == ["edge"]'
 expect 'criterion 2: Lima edge exposes only loopback port 8080' \
@@ -458,7 +1097,7 @@ assert_config_failure 'check.sh rejects a build key' 'FAIL config-build:' "$TAMP
 assert_config_failure 'check.sh rejects qa-invite' 'FAIL config-qa-invite:' "$TAMPERED_CONFIG_DIR/qa-invite.json"
 assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL postgres-pool:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
 assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
-  'FAIL mem-limits: all services except one-shot migrate total 210 MiB, budget is 200 MiB' \
+  'FAIL mem-limits: all services except one-shot migrate total 243 MiB, budget is 200 MiB' \
   "$TAMPERED_CONFIG_DIR/memory.json"
 assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
@@ -754,7 +1393,7 @@ for name in env-file secret-files tunnel-token compose-config haproxy-config con
     not_ok "check.sh passes $name on the fixture"
   fi
 done
-if grep -q '^PASS mem-limits (160 MiB of 200 MiB)$' "$CHECK_OUT"; then
+if grep -q '^PASS mem-limits (193 MiB of 200 MiB)$' "$CHECK_OUT"; then
   ok 'check.sh validates the single-server memory ceiling'
 else
   not_ok 'check.sh validates the single-server memory ceiling'

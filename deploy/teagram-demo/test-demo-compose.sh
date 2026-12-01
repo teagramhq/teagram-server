@@ -197,6 +197,20 @@ TG_UPLOADS_DISABLED=false env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE
   -u TG_TURNSTILE_SIGNIN_ENABLED \
   -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_TURNSTILE_SECRET_KEY_FILE \
   "${compose[@]}" config --format json > "$TMP_DIR/target.json"
+jq -e '.services.postgres.healthcheck.test == ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]' \
+  "$TMP_DIR/target.json" >/dev/null || {
+  printf 'demo Postgres readiness must use TCP, not the temporary initdb Unix socket\n' >&2
+  exit 1
+}
+env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
+  -u TG_TURNSTILE_SIGNIN_ENABLED \
+  -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_TURNSTILE_SECRET_KEY_FILE \
+  "${compose[@]}" --profile local config --format json > "$TMP_DIR/local.json"
+jq -e '.services["local-postgres"].healthcheck.test == ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]' \
+  "$TMP_DIR/local.json" >/dev/null || {
+  printf 'local Postgres readiness must use TCP, not the temporary initdb Unix socket\n' >&2
+  exit 1
+}
 jq -e '
   .services.teagramd.environment.TG_FRAGMENT_LINK_HOST == "demo.teagram.io"
   and .services["teagramd-next"].environment.TG_FRAGMENT_LINK_HOST == "demo.teagram.io"
@@ -308,6 +322,7 @@ jq -e \
   and .secrets.teagram_demo_turnstile.file == $secretFile
   and .secrets.teagram_demo_turnstile_qa_bypass.file == "/var/lib/teagram-demo/secrets/turnstile-qa-bypass-token"
   and .services.postgres.environment.PGDATA == "/var/lib/postgresql/18/docker"
+  and .services.postgres.healthcheck.test == ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]
   and .services.postgres.platform == "linux/amd64"
   and .services.postgres.networks.backend.ipv4_address == "198.18.130.3"
   and (.services.postgres.mem_limit | tostring) == "335544320"

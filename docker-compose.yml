@@ -134,10 +134,10 @@ services:
       POSTGRES_DB: teagram
       PGDATA: /var/lib/postgresql/18/docker
     command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
-    # An open port is not readiness: Postgres accepts connections during its own
-    # init and then drops them. migrate waits on this instead of racing it.
+    # The image's temporary initdb server accepts Unix-socket connections and
+    # then stops. Force TCP so migrate waits for the final server listener.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d teagram"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]
       interval: 2s
       timeout: 5s
       retries: 20
@@ -581,7 +581,7 @@ services:
       PGDATA: /var/lib/postgresql/18/docker
     command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d teagram"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]
       interval: 2s
       timeout: 5s
       retries: 20
@@ -1190,7 +1190,7 @@ services:
       PGDATA: /var/lib/postgresql/18/docker
     command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d teagram"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]
       interval: 2s
       timeout: 5s
       retries: 20

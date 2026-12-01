@@ -51,7 +51,7 @@ func (s *Store) ChannelParticipantForViewer(
 	channelID, viewerID, participantID int64,
 ) (ChannelParticipantSnapshot, bool, error) {
 	var snapshot ChannelParticipantSnapshot
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -59,7 +59,7 @@ func (s *Store) ChannelParticipantForViewer(
 		return snapshot, false, fmt.Errorf("begin channel participant snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	channel, err := qtx.ChannelByID(ctx, channelID)
 	switch {
@@ -130,7 +130,7 @@ func (s *Store) ChannelParticipantsPageForViewer(
 	offset, limit int32,
 ) (ChannelParticipantsPageSnapshot, bool, error) {
 	var snapshot ChannelParticipantsPageSnapshot
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -138,7 +138,7 @@ func (s *Store) ChannelParticipantsPageForViewer(
 		return snapshot, false, fmt.Errorf("begin channel participants page snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	channel, err := qtx.ChannelByID(ctx, channelID)
 	switch {

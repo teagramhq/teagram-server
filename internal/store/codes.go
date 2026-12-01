@@ -48,12 +48,12 @@ func (a TurnstileAction) Valid() bool {
 // of whether a row exists yet.
 func (s *Store) IssueCode(ctx context.Context, phone string) (string, string, error) {
 	phone = NormalizePhone(phone)
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return "", "", fmt.Errorf("issue code: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Advisory lock on the normalized identifier serializes concurrent IssueCode
 	// calls for the same phone, preventing TOCTTOU on the cooldown check. The
@@ -173,7 +173,7 @@ func (s *Store) VerifyCode(ctx context.Context, phone, hash, code string) error 
 
 // verifyCodeWith is the body of VerifyCode, parameterized on the queries
 // interface so it can be called within a transaction.
-func (s *Store) verifyCodeWith(ctx context.Context, q *db.Queries, phone, hash, code string) error {
+func (s *Store) verifyCodeWith(ctx context.Context, q Querier, phone, hash, code string) error {
 	row, err := q.GetCodeByHash(ctx, hash)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
