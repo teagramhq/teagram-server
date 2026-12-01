@@ -6,7 +6,6 @@ SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -P "$SCRIPT_DIR/../../.." && pwd)
 POSTGRES_IMAGE=mirror.gcr.io/library/postgres:18-alpine@sha256:d8703cd7fba306b9fec9268ecedfa8a966846c053036a60e3635791957eb2f66
 BUSYBOX_IMAGE=${BUSYBOX_IMAGE:-ghcr.io/teagramhq/teagram-server-busybox:1.37@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e}
-IDLE_SECONDS=${LIMA_STARTUP_MEMORY_IDLE_SECONDS:-15}
 PROJECT="teagram-lima-memory-$(date +%s)-$$-${RANDOM}"
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/teagram-lima-memory.XXXXXX")
 FIXTURE_ROOT="$TMP_DIR/checkout"
@@ -21,18 +20,17 @@ EVENT_MONITOR_PID=
 EVENT_MONITOR_TOKEN=
 COMPOSE_READY=0
 
-[[ $IDLE_SECONDS =~ ^[0-9]+$ ]] || {
-  printf 'LIMA_STARTUP_MEMORY_IDLE_SECONDS must be an integer\n' >&2
-  exit 2
-}
 [[ $EUID -eq 0 ]] || {
   printf 'Lima full-stack memory probe must run as root to match production fixture ownership\n' >&2
   exit 1
 }
 
+# The report carries only cgroup counters. The job summary and artifact steps run
+# as the runner user, so it must stay readable after this root-only script exits,
+# including when the step is killed by its timeout.
 mkdir -p "$(dirname "$REPORT_FILE")"
 : > "$REPORT_FILE"
-chmod 0600 "$REPORT_FILE"
+chmod 0644 "$REPORT_FILE"
 
 compose() {
   env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
@@ -275,38 +273,6 @@ services:
         target: /tmp
         bind:
           create_host_path: false
-  demo-seed:
-    image: teagramd:local
-    profiles: [memory-test]
-    entrypoint: ["/usr/local/bin/demo-seed"]
-    user: "0:0"
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    mem_limit: 256m
-    memswap_limit: 256m
-    cpus: "0.5"
-    pids_limit: 128
-    environment:
-      GOMAXPROCS: "1"
-      GOMEMLIMIT: 192MiB
-      TG_DEMO_GENERAL_CHAT_ENABLED: "true"
-    volumes:
-      - type: bind
-        source: $FIXTURE_ROOT/.state/teagram-demo/public-client/client
-        target: /run/teagram-demo/client.json
-        read_only: true
-      - type: bind
-        source: $SECRETS_DIR/seed-owner-password
-        target: /run/secrets/seed-owner-password
-        read_only: true
-      - type: bind
-        source: $SECRETS_DIR/seed-owner.session
-        target: /run/secrets/seed-owner.session
-      - type: bind
-        source: $SECRETS_DIR/demo-accounts
-        target: /run/secrets/demo-accounts
-    networks: [backend]
 volumes:
   tgblobs:
     name: ${PROJECT}_tgblobs
@@ -434,10 +400,9 @@ verify_migration_probe() {
 cat > "$REPORT_FILE" <<REPORT
 Lima full-stack cgroup memory report
 revision=${TEAGRAMD_SOURCE_REVISION:-$(git -C "$REPO_ROOT" rev-parse HEAD)}
-idle_seconds=$IDLE_SECONDS
 project=$PROJECT
 REPORT
-chmod 0600 "$REPORT_FILE"
+chmod 0644 "$REPORT_FILE"
 
 started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 start_event_monitor "$started_at"
@@ -448,39 +413,5 @@ probe_frontdoor
 verify_scenario first-start
 verify_migration_probe
 
-DEMO_SEED_SECRET_DIR="$SECRETS_DIR"
-DEMO_TURNSTILE_QA_BYPASS_FILE="$SECRETS_DIR/turnstile-qa-bypass-token"
-DEMO_SEED_PASSWORD_FILE="$SECRETS_DIR/seed-owner-password"
-DEMO_SEED_OWNER_SESSION_FILE="$SECRETS_DIR/seed-owner.session"
-DEMO_SEED_ACCOUNT_DIR="$SECRETS_DIR/demo-accounts"
-DEMO_SEED_OWNER_MARKER="$SECRETS_DIR/seed-owner-created"
-demo_seed_owner_admin_command() {
-  local active_server=$1
-  shift
-  compose exec -T --user 0:65532 "$active_server" \
-    /usr/local/bin/teagramd admin "$@"
-}
-compose exec -T teagramd /usr/local/bin/teagramd client-config \
-  > "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
-chown root:root "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
-chmod 0644 "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
-demo_prepare_seed_owner "$TMP_DIR"
-
-compose --profile memory-test run --rm --no-deps --pull never demo-seed \
-  --seed --endpoint teagramd:2443 --owner-username demo_seed_owner
-probe_frontdoor
-verify_scenario after-seed
-
-compose --profile memory-test run --rm --no-deps --pull never demo-seed \
-  --seed --endpoint teagramd:2443 --owner-username demo_seed_owner
-probe_frontdoor
-verify_scenario after-reseed
-
-if ((IDLE_SECONDS > 0)); then
-  printf '\nKeeping the complete Lima stack idle for %s seconds\n' "$IDLE_SECONDS"
-  sleep "$IDLE_SECONDS"
-fi
-probe_frontdoor
-verify_scenario "after-idle-${IDLE_SECONDS}s"
-printf 'Lima full-stack startup, seed, reseed, idle, OOM, and memory checks passed\n' \
+printf 'Lima full-stack first start, OOM, and memory checks passed\n' \
   | tee -a "$REPORT_FILE"

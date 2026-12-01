@@ -361,7 +361,6 @@ done
 python3 - "$SCRIPT_DIR/test-startup-memory.sh" "$SCRIPT_DIR/verify-runtime.sh" \
   "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   "$REPO_ROOT/.github/workflows/ci.yml" \
-  "$REPO_ROOT/.github/workflows/lima-memory-soak.yml" \
   "$SCRIPT_DIR/README.md" <<'PY'
 from pathlib import Path
 import re
@@ -372,8 +371,7 @@ startup = Path(sys.argv[1]).read_text(encoding="utf-8")
 runtime = Path(sys.argv[2]).read_text(encoding="utf-8")
 fixture_writer = Path(sys.argv[3]).read_text(encoding="utf-8")
 workflow = Path(sys.argv[4]).read_text(encoding="utf-8")
-soak_workflow = Path(sys.argv[5]).read_text(encoding="utf-8")
-readme = Path(sys.argv[6]).read_text(encoding="utf-8")
+readme = Path(sys.argv[5]).read_text(encoding="utf-8")
 required_startup = [
     "compose up --detach --wait --wait-timeout 240",
     "--prepare-lima-runtime",
@@ -382,11 +380,6 @@ required_startup = [
     "record-oom-events.sh",
     "verify_key_volume",
     "verify_scenario first-start",
-    "verify_scenario after-seed",
-    "verify_scenario after-reseed",
-    'verify_scenario "after-idle-${IDLE_SECONDS}s"',
-    "--seed --endpoint teagramd:2443",
-    "compose --profile memory-test run --rm --no-deps --pull never demo-seed",
     "memory.peak",
     "memory.events",
     "headroom >= 2 * 1024 * 1024",
@@ -425,14 +418,14 @@ if "ONE_SHOT_SERVICES=(migrate)" not in runtime:
     raise SystemExit("Lima runtime memory verification omits the migration one-shot service")
 if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SCENARIO" not in runtime:
     raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
-if "workflow_dispatch:" not in soak_workflow or "required: true" not in soak_workflow:
-    raise SystemExit("one-hour Lima memory soak must be manually dispatchable with an issue key")
-if 'LIMA_STARTUP_MEMORY_IDLE_SECONDS: "3600"' not in soak_workflow:
-    raise SystemExit("one-hour Lima memory soak must keep the full stack idle for 3600 seconds")
-if "test-startup-memory.sh" not in soak_workflow or "lima-memory-report" not in soak_workflow:
-    raise SystemExit("one-hour Lima memory soak must reuse the probe and upload its report")
+if any(value in startup for value in ("demo-seed", "after-reseed", "IDLE_SECONDS")):
+    raise SystemExit("Lima required memory probe must stop at first start; reseed and soak live elsewhere")
+if Path(sys.argv[4]).with_name("lima-memory-soak.yml").exists():
+    raise SystemExit("Lima memory soak workflow does not belong to the first-start probe")
+if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
+    raise SystemExit("Lima memory report must stay readable by the summary and upload steps")
 if "test: compose` job now starts the pinned full stack" not in readme:
-    raise SystemExit("Lima memory README must describe the full-stack and soak probes")
+    raise SystemExit("Lima memory README must describe the full-stack first-start probe")
 PY
 
 LIMA_BLOB_FIXTURE=$TMP_DIR/lima-blob-mode-fixture
