@@ -359,7 +359,10 @@ for script in test-startup-memory.sh verify-runtime.sh record-oom-events.sh \
 done
 
 python3 - "$SCRIPT_DIR/test-startup-memory.sh" "$SCRIPT_DIR/verify-runtime.sh" \
-  "$REPO_ROOT/.github/workflows/ci.yml" <<'PY'
+  "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  "$REPO_ROOT/.github/workflows/ci.yml" \
+  "$REPO_ROOT/.github/workflows/lima-memory-soak.yml" \
+  "$SCRIPT_DIR/README.md" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -367,33 +370,51 @@ import sys
 
 startup = Path(sys.argv[1]).read_text(encoding="utf-8")
 runtime = Path(sys.argv[2]).read_text(encoding="utf-8")
-workflow = Path(sys.argv[3]).read_text(encoding="utf-8")
+fixture_writer = Path(sys.argv[3]).read_text(encoding="utf-8")
+workflow = Path(sys.argv[4]).read_text(encoding="utf-8")
+soak_workflow = Path(sys.argv[5]).read_text(encoding="utf-8")
+readme = Path(sys.argv[6]).read_text(encoding="utf-8")
 required_startup = [
-    "compose up --detach --wait --wait-timeout 120 turnstile-egress",
-    "compose up --detach --no-deps haproxy",
-    "for service in turnstile-egress haproxy; do",
-    "docker inspect --format",
+    "compose up --detach --wait --wait-timeout 240",
+    "--prepare-lima-runtime",
+    "demo_prepare_runtime_secret_access",
+    "write-lima-blob-mode-fixture.py",
+    "record-oom-events.sh",
+    "verify_key_volume",
+    "verify_scenario first-start",
+    "verify_scenario after-seed",
+    "verify_scenario after-reseed",
+    'verify_scenario "after-idle-${IDLE_SECONDS}s"',
+    "--seed --endpoint teagramd:2443",
+    "compose --profile memory-test run --rm --no-deps --pull never demo-seed",
     "memory.peak",
     "memory.events",
-    "headroom_bytes < 2 * 1024 * 1024",
+    "headroom >= 2 * 1024 * 1024",
+    'stop "$EVENT_MONITOR_PID" "$EVENT_MONITOR_TOKEN" 5',
 ]
 if any(value not in startup for value in required_startup):
-    raise SystemExit("Lima memory CI must start and measure only the two pinned proxy services")
-if any(value in startup for value in ("verify_scenario", "verify_migration_probe", "--seed --endpoint teagramd:2443")):
-    raise SystemExit("Lima proxy memory CI must not start the full stack, migration, or seed flows")
+    raise SystemExit("Lima memory CI must prepare and measure a full production-shaped stack")
+if any(value in startup for value in (
+    'chmod 0644 "$SECRETS_DIR/turnstile-secret-key"',
+    'chmod 0644 "$SECRETS_DIR/turnstile-qa-bypass-token"',
+    'chmod 0777 "$TMP_DIR/blob-data"',
+)):
+    raise SystemExit("Lima memory fixtures must preserve production secret and blob ownership")
+if "create_initial_authority" not in fixture_writer or "current_authority" not in fixture_writer:
+    raise SystemExit("Lima blob-mode fixture must use and validate the production authority writer")
 job = re.search(r"(?ms)^  test-compose:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow)
 if job is None:
-    raise SystemExit("CI must define the Compose test job for the Lima proxy memory check")
+    raise SystemExit("CI must define the Compose test job for Lima full-stack memory checks")
+job_body = job.group("body")
 step = re.search(
-    r"(?ms)^      - name: Verify Lima proxy startup stays within memory limits\n"
+    r"(?ms)^      - name: Verify Lima full-stack memory headroom\n"
     r"(?P<body>.*?)(?=^      - name: |\Z)",
-    job.group("body"),
+    job_body,
 )
-if step is None or not re.search(
-    r"(?m)^        run: bash deploy/teagram-demo/lima/test-startup-memory\.sh$",
-    step.group("body"),
-):
-    raise SystemExit("CI Compose test job must run the proxy-only Lima startup memory check")
+if step is None or "bash deploy/teagram-demo/lima/test-startup-memory.sh" not in step.group("body"):
+    raise SystemExit("CI Compose test job must run the full-stack Lima memory check")
+if job_body.find("name: Build image") > job_body.find("name: Verify Lima full-stack memory headroom"):
+    raise SystemExit("Lima full-stack memory check must reuse the image built in test-compose")
 for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
     if service not in runtime:
         raise SystemExit(f"Lima runtime memory verification omits {service}")
@@ -401,10 +422,28 @@ if "ONE_SHOT_SERVICES=(migrate)" not in runtime:
     raise SystemExit("Lima runtime memory verification omits the migration one-shot service")
 if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SCENARIO" not in runtime:
     raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
+if "workflow_dispatch:" not in soak_workflow or "required: true" not in soak_workflow:
+    raise SystemExit("one-hour Lima memory soak must be manually dispatchable with an issue key")
+if 'LIMA_STARTUP_MEMORY_IDLE_SECONDS: "3600"' not in soak_workflow:
+    raise SystemExit("one-hour Lima memory soak must keep the full stack idle for 3600 seconds")
+if "test-startup-memory.sh" not in soak_workflow or "lima-memory-report" not in soak_workflow:
+    raise SystemExit("one-hour Lima memory soak must reuse the probe and upload its report")
+if "test: compose` job now starts the pinned full stack" not in readme:
+    raise SystemExit("Lima memory README must describe the full-stack and soak probes")
 PY
 
-# Exercise both memory-check scripts against deterministic container and
-# cgroup fixtures so their OOM and headroom failures are covered before Lima.
+LIMA_BLOB_FIXTURE=$TMP_DIR/lima-blob-mode-fixture
+mkdir -p "$LIMA_BLOB_FIXTURE/deploy"
+cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$LIMA_BLOB_FIXTURE/deploy/teagram-demo"
+if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --checkout "$LIMA_BLOB_FIXTURE" --blob-volume ci_lima_blobs >/dev/null; then
+  ok 'Lima runtime blob-mode fixture is published and read with production code'
+else
+  not_ok 'Lima runtime blob-mode fixture is published and read with production code'
+fi
+
+# Exercise the runtime memory verifier against deterministic container and
+# cgroup fixtures. The full-stack startup probe runs after the image build in CI.
 MEMORY_TEST_BIN=$TMP_DIR/memory-test-bin
 RUNTIME_FIXTURE=$TMP_DIR/runtime-memory-fixture
 RUNTIME_PROC_ROOT=$RUNTIME_FIXTURE/proc
@@ -678,7 +717,7 @@ runtime_pid() {
 }
 
 prepare_runtime_memory_fixture() {
-  local scenario=$1 available_kib=$2 service pid limit peak oom_kill
+  local scenario=$1 available_kib=$2 service pid limit cgroup_limit peak oom_kill
   for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
     pid=$(runtime_pid "$service")
     case "$service" in
@@ -689,6 +728,10 @@ prepare_runtime_memory_fixture() {
       edge) limit=6291456 ;;
       cloudflared) limit=31457280 ;;
     esac
+    cgroup_limit=$limit
+    if [[ $scenario == runtime-cgroup-limit-mismatch && $service == edge ]]; then
+      cgroup_limit=$((limit - 1))
+    fi
     peak=$((limit / 2))
     oom_kill=0
     if [[ $scenario == runtime-oom-kill && $service == haproxy ]]; then
@@ -699,6 +742,7 @@ prepare_runtime_memory_fixture() {
     mkdir -p "$RUNTIME_PROC_ROOT/$pid" "$RUNTIME_CGROUP_ROOT/lima-test/$service"
     printf '0::/lima-test/%s\n' "$service" > "$RUNTIME_PROC_ROOT/$pid/cgroup"
     printf '%s\n' "$peak" > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.peak"
+    printf '%s\n' "$cgroup_limit" > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.max"
     printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill %s\n' "$oom_kill" \
       > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.events"
   done
@@ -789,31 +833,6 @@ run_verify_runtime_case() {
     ok "verify-runtime rejects $scenario"
   else
     not_ok "verify-runtime rejects $scenario"
-    cat "$output" >&2
-  fi
-}
-
-run_startup_memory_case() {
-  local scenario=$1 expected=$2 output=$TMP_DIR/startup-memory-$1.out status
-  if PATH="$MEMORY_TEST_BIN:$PATH" \
-    TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
-    LIMA_STARTUP_MEMORY_IDLE_SECONDS=0 \
-    "$SCRIPT_DIR/test-startup-memory.sh" > "$output" 2>&1; then
-    status=0
-  else
-    status=$?
-  fi
-  if [[ $scenario == startup-pass ]]; then
-    if ((status == 0)) && grep -Fq 'Lima Compose proxy startup memory check passed' "$output"; then
-      ok 'startup memory check accepts proxies with sufficient memory headroom'
-    else
-      not_ok 'startup memory check accepts proxies with sufficient memory headroom'
-      cat "$output" >&2
-    fi
-  elif ((status != 0)) && grep -Fq "$expected" "$output"; then
-    ok "startup memory check rejects $scenario"
-  else
-    not_ok "startup memory check rejects $scenario"
     cat "$output" >&2
   fi
 }
@@ -944,12 +963,9 @@ run_verify_runtime_case runtime-event-monitor-dead 'FAIL startup-oom-events: eve
 run_verify_runtime_case runtime-stalled-final-inspection 'FAIL teagramd: docker inspect failed' 200000 5
 run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
 run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
+run_verify_runtime_case runtime-cgroup-limit-mismatch 'FAIL edge: cgroup limit=6291455 bytes does not match Compose limit=6291456 bytes'
 run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
 run_verify_runtime_case runtime-low-memavailable 'FAIL host-memory: MemAvailable=102399 KiB' 102399
-run_startup_memory_case startup-pass ''
-run_startup_memory_case startup-oom-killed 'turnstile-egress: status=running running=true OOMKilled=true'
-run_startup_memory_case startup-oom-kill 'turnstile-egress: peak=10485760 bytes limit=41943040 bytes oom_kill=1'
-run_startup_memory_case startup-low-headroom 'turnstile-egress: peak=39845889 bytes limit=41943040 bytes oom_kill=0'
 run_oom_event_monitor_start_case recorder-live
 run_oom_event_monitor_start_case recorder-stalls
 run_oom_event_monitor_real_daemon_case

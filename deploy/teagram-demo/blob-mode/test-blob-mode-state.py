@@ -299,10 +299,14 @@ class BlobModeStateTests(unittest.TestCase):
             evidence["object_count"] = 3
             evidence["byte_total"] = 30
 
-    def create_initial_authority(self, root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
-        checkout = root / "checkout"
+    def create_initial_authority(
+        self,
+        root: pathlib.Path,
+        checkout_dir: pathlib.Path | None = None,
+    ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+        checkout = checkout_dir or root / "checkout"
         state_dir = checkout / ".state" / "blob-mode"
-        checkout.mkdir()
+        checkout.mkdir(parents=True, exist_ok=checkout_dir is not None)
         report_root = root / "reports"
         report_root.mkdir(mode=0o700)
         override = checkout / "docker-compose.override.yml"

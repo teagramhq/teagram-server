@@ -220,23 +220,26 @@ memory_cgroup_path() {
 }
 
 read_memory_counters() {
-  local path=$1 peak oom_kill
-  if [[ -r $path/memory.peak && -r $path/memory.events ]]; then
+  local path=$1 peak limit oom_kill
+  if [[ -r $path/memory.peak && -r $path/memory.max && -r $path/memory.events ]]; then
     peak=$(<"$path/memory.peak")
+    limit=$(<"$path/memory.max")
     oom_kill=$(awk '$1 == "oom_kill" { print $2 }' "$path/memory.events")
-  elif [[ -r $path/memory.max_usage_in_bytes && -r $path/memory.oom_control ]]; then
+  elif [[ -r $path/memory.max_usage_in_bytes && -r $path/memory.limit_in_bytes \
+      && -r $path/memory.oom_control ]]; then
     peak=$(<"$path/memory.max_usage_in_bytes")
+    limit=$(<"$path/memory.limit_in_bytes")
     oom_kill=$(awk '$1 == "oom_kill" { print $2 }' "$path/memory.oom_control")
   else
     return 1
   fi
-  [[ $peak =~ ^[0-9]+$ && $oom_kill =~ ^[0-9]+$ ]] || return 1
-  printf '%s %s\n' "$peak" "$oom_kill"
+  [[ $peak =~ ^[0-9]+$ && $limit =~ ^[1-9][0-9]*$ && $oom_kill =~ ^[0-9]+$ ]] || return 1
+  printf '%s %s %s\n' "$peak" "$limit" "$oom_kill"
 }
 
 check_service() {
   local service=$1 expected=$2
-  local ids=() id state status exit_code oom_killed limit_bytes pid health cgroup counters peak oom_kill headroom
+  local ids=() id state status exit_code oom_killed limit_bytes pid health cgroup counters peak cgroup_limit oom_kill headroom
   mapfile -t ids < <(compose ps --all --quiet "$service")
   if ((${#ids[@]} != 1)); then
     fail "$service" "expected one Compose container, found ${#ids[@]}"
@@ -275,7 +278,11 @@ check_service() {
     fail "$service" 'memory cgroup peak or OOM counters are unavailable'
     return
   fi
-  read -r peak oom_kill <<<"$counters"
+  read -r peak cgroup_limit oom_kill <<<"$counters"
+  if [[ $cgroup_limit != "$limit_bytes" ]]; then
+    fail "$service" "cgroup limit=$cgroup_limit bytes does not match Compose limit=$limit_bytes bytes"
+    return
+  fi
   headroom=$((limit_bytes - peak))
   if ((oom_kill != 0)); then
     fail "$service" "memory cgroup reports oom_kill=$oom_kill"

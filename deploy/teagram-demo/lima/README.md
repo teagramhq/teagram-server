@@ -16,7 +16,8 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `deploy-access-threat-model.md` | Key custody and revocation, forced-command effects, listener isolation, and recovery for root SSH deployment access. |
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
-| `test-startup-memory.sh` | Starts only the pinned Squid and HAProxy services at their configured limits, then fails on a failed start, OOM, or less than 2 MiB headroom. CI runs it as the proxy-only Compose startup check. |
+| `test-startup-memory.sh` | Starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories; seeds and reseeds it, checks the front door, and records each service's cgroup peak, limit, headroom, and OOM state. |
+| `.github/workflows/lima-memory-soak.yml` | Manually runs the same full-stack probe with a one-hour idle period and uploads its per-service memory report. |
 | `verify-runtime.sh` | Read-only post-start check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, cgroup peak and headroom, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
 | `record-oom-events.sh` | Starts the Docker event recorder before Compose and waits for its unique internal-network sentinel event before allowing startup. |
 | `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
@@ -145,7 +146,7 @@ and still catches a recovered OOM-killed container after Docker clears its
 current `OOMKilled` state.
 
 The migration sample in the table completed successfully in CI before the
-enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The proxy startup check starts only the pinned Squid and HAProxy services, then records each cgroup peak, configured limit, headroom, and `oom_kill` count. It fails on a failed start, any OOM kill, or less than 2 MiB headroom. Full-stack startup, reseed, and one-hour idle measurements are deferred to MAIN-4765.
+enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The `test: compose` job now starts the pinned full stack, captures startup and migration values, seeds and reseeds the demo, then records a short idle checkpoint. It fails on an OOM or less than 2 MiB headroom for any long-running service or migration. The `Lima memory soak` workflow repeats those steps with a 3600-second idle checkpoint. Both workflows upload the raw per-service cgroup report; the one-hour values will be added to this section after the first post-merge soak run.
 
 ## Blobs
 
