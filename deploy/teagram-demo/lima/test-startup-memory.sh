@@ -65,6 +65,12 @@ chmod 0700 "$TMP_DIR/secrets" "$TMP_DIR/secrets/demo-accounts"
 chmod 0755 "$TMP_DIR/public-client" "$TMP_DIR/blob-mode"
 chmod 0777 "$TMP_DIR/blob-data" "$TMP_DIR/edge-tmp" "$TMP_DIR/haproxy-run"
 chmod 1777 "$TMP_DIR/turnstile-tmp" "$TMP_DIR/haproxy-tmp"
+# blob-mode.Read requires the authority directory to be root-owned, including
+# the empty fixture used for a fresh S3-backed stack.
+docker run --rm --network none --read-only --user 0:0 --cap-drop ALL --cap-add CHOWN \
+  --mount "type=bind,source=$TMP_DIR/blob-mode,target=/run/teagramd/blob-mode" \
+  --entrypoint /bin/sh "$POSTGRES_IMAGE" -ec \
+  'chown 0:0 /run/teagramd/blob-mode'
 
 python3 "$REPO_ROOT/deploy/teagram-demo/render-haproxy-config.py" \
   teagramd "$REPO_ROOT/deploy/teagram-demo/haproxy.cfg" \
