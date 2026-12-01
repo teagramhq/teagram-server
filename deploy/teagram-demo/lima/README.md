@@ -124,9 +124,9 @@ The Compose integration CI starts all seven pinned Lima services under their
 configured limits, captures the migration cgroup peak before its one-shot
 container exits, then records every running service's peak, cap, headroom, and
 OOM counters after first start, initial seed, reseed, and 15 seconds idle. The
-`lima-memory-soak.yml` workflow (manual dispatch only) runs the same probe;
-its one-hour run repeats those checkpoints with the stack idle for 3,600
-seconds. Each checkpoint fails on a missing or failed service, any OOM kill,
+`real-client-browser-flow.yml` workflow's opt-in `lima_memory_soak` input runs
+the separate one-hour probe job with the stack idle for 3,600 seconds. Each
+checkpoint fails on a missing or failed service, any OOM kill,
 less than 2 MiB service headroom, or less than 100 MiB host `MemAvailable`.
 Record the complete-stack CI measurements from the one-hour run in this table
 before merge. On Lima, run `verify-runtime.sh` after first start, after

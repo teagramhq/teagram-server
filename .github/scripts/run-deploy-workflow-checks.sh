@@ -418,8 +418,7 @@ run_check() {
         .github/workflows/deploy-demo-target.yml \
         .github/workflows/deploy-dev-target.yml \
         .github/workflows/perf.yml \
-        .github/workflows/real-client-browser-flow.yml \
-        .github/workflows/lima-memory-soak.yml
+        .github/workflows/real-client-browser-flow.yml
       # actionlint v1.7.12 predates GitHub's concurrency.queue key.
       # The deploy and QA contracts validate the permitted value and location.
       actionlint -ignore 'label "ubuntu-26.04" is unknown' \

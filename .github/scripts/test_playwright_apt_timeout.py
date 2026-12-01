@@ -14,6 +14,41 @@ REAL_CLIENT_WORKFLOW = ROOT / ".github/workflows/real-client-browser-flow.yml"
 
 
 class PlaywrightAptTimeoutTests(unittest.TestCase):
+    def test_lima_memory_soak_is_manual_and_separately_bounded(self) -> None:
+        workflow = REAL_CLIENT_WORKFLOW.read_text(encoding="utf-8")
+        self.assertRegex(
+            workflow,
+            r"(?ms)^      lima_memory_soak:\n"
+            r'        description: .*one-hour idle memory soak\."\n'
+            r"        required: false\n"
+            r"        default: false\n"
+            r"        type: boolean$",
+        )
+        job_match = re.search(
+            r"(?ms)^  test-lima-memory-soak:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+            workflow,
+        )
+        self.assertIsNotNone(job_match, "Lima memory-soak job is missing")
+        job = job_match.group("body")
+        self.assertIn('name: "test: lima-memory-soak"', job)
+        self.assertIn(
+            "if: ${{ github.event_name == 'workflow_dispatch' && inputs.lima_memory_soak }}",
+            job,
+        )
+        self.assertRegex(job, r"(?m)^    timeout-minutes: 90$")
+        self.assertRegex(
+            job,
+            r"(?m)^    permissions:\n"
+            r"      actions: read\n"
+            r"      contents: read\n"
+            r"      packages: read$",
+        )
+        self.assertIn("timeout-minutes: 70", job)
+        self.assertIn('LIMA_STARTUP_MEMORY_IDLE_SECONDS: "3600"', job)
+        self.assertIn(
+            "run: bash deploy/teagram-demo/lima/test-startup-memory.sh", job
+        )
+
     def test_e2e_admin_budget_allows_both_cold_apt_attempts(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         job_match = re.search(
