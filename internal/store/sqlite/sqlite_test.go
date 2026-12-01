@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -395,24 +396,7 @@ func TestCloseKeepsProcessLockWhileTransactionIsActive(t *testing.T) {
 		t.Fatalf("transaction could not use its connection while Close was waiting: %v", err)
 	}
 
-	command := os.Args[0]
-	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
-	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command = emulator
-		args = append([]string{os.Args[0]}, args...)
-	}
-	//nolint:gosec // command is this test binary or its configured local emulator.
-	cmd := exec.CommandContext(context.Background(), command, args...)
-	cmd.Env = append(os.Environ(), "TEAGRAM_SQLITE_LOCK_HELPER=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		rollbackTestTx(t, tx)
-		t.Fatalf("second-process open helper failed during transaction shutdown: %v\n%s", err, output)
-	}
-	if !strings.Contains(string(output), "already open") || !strings.Contains(string(output), strconv.Itoa(os.Getpid())) {
-		rollbackTestTx(t, tx)
-		t.Fatalf("second-process error during transaction shutdown = %q, want holder PID %d", output, os.Getpid())
-	}
+	assertSecondProcessOpenFails(t, path)
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -666,11 +650,112 @@ func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	if err := tx.Commit(); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Commit() error = %v, want context.Canceled", err)
+	if err := tx.Commit(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		t.Fatalf("Commit() error = %v, want nil or sql.ErrTxDone after context rollback", err)
 	}
 	if err := h.Close(); err != nil {
 		t.Fatalf("Close() after canceled Commit(): %v", err)
+	}
+}
+
+func TestCloseKeepsProcessLockDuringCanceledCommit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+	if err := h.writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	commitStarted := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	connector := &blockingCommitConnector{commitStarted: commitStarted, releaseCommit: releaseCommit}
+	h.writer = sql.OpenDB(connector)
+	h.writer.SetMaxOpenConns(1)
+
+	var releaseOnce sync.Once
+	releaseDriverCommit := func() {
+		releaseOnce.Do(func() { close(releaseCommit) })
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var tx *Tx
+	defer func() {
+		releaseDriverCommit()
+		if tx != nil {
+			if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+				t.Errorf("rollback transaction after test failure: %v", err)
+			}
+		}
+	}()
+
+	tx, err = h.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- tx.Commit() }()
+	select {
+	case <-commitStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("driver Commit did not start")
+	}
+
+	cancel()
+	rollbackDone := make(chan struct{})
+	go func() {
+		tx.rollbackFromContext()
+		close(rollbackDone)
+	}()
+	closeDone := make(chan error, 1)
+	closeStarted := make(chan struct{})
+	go func() {
+		close(closeStarted)
+		closeDone <- h.Close()
+	}()
+	<-closeStarted
+	select {
+	case <-rollbackDone:
+		t.Fatal("context rollback finished while driver Commit was still blocked")
+	case <-time.After(100 * time.Millisecond):
+	}
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close() returned while driver Commit was still blocked: %v", err)
+	default:
+	}
+	assertSecondProcessOpenFails(t, path)
+
+	releaseDriverCommit()
+	select {
+	case err := <-commitDone:
+		if err != nil {
+			t.Fatalf("Commit() after releasing driver: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Commit() remained blocked after releasing driver")
+	}
+	select {
+	case <-rollbackDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("context rollback remained blocked after Commit() returned")
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() after Commit() returned: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() remained blocked after Commit() returned")
+	}
+
+	reopened, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatalf("Open() after transaction connection was released: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close() reopened database: %v", err)
 	}
 }
 
@@ -1070,6 +1155,77 @@ func closeTestDB(t *testing.T, h *DB) {
 	if err := h.Close(); err != nil {
 		t.Errorf("Close(): %v", err)
 	}
+}
+
+func assertSecondProcessOpenFails(t *testing.T, path string) {
+	t.Helper()
+	command := os.Args[0]
+	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
+	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
+		command = emulator
+		args = append([]string{os.Args[0]}, args...)
+	}
+	//nolint:gosec // command is this test binary or its configured local emulator.
+	cmd := exec.CommandContext(context.Background(), command, args...)
+	cmd.Env = append(os.Environ(), "TEAGRAM_SQLITE_LOCK_HELPER=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("second-process open helper failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "already open") || !strings.Contains(string(output), strconv.Itoa(os.Getpid())) {
+		t.Fatalf("second-process open error = %q, want holder PID %d", output, os.Getpid())
+	}
+}
+
+type blockingCommitConnector struct {
+	commitStarted chan<- struct{}
+	releaseCommit <-chan struct{}
+}
+
+func (connector *blockingCommitConnector) Connect(context.Context) (driver.Conn, error) {
+	return &blockingCommitConn{connector: connector}, nil
+}
+
+func (connector *blockingCommitConnector) Driver() driver.Driver {
+	return connector
+}
+
+func (connector *blockingCommitConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+type blockingCommitConn struct {
+	connector *blockingCommitConnector
+}
+
+func (conn *blockingCommitConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (conn *blockingCommitConn) Close() error {
+	return nil
+}
+
+func (conn *blockingCommitConn) Begin() (driver.Tx, error) {
+	return conn.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+func (conn *blockingCommitConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &blockingCommitTx{connector: conn.connector}, nil
+}
+
+type blockingCommitTx struct {
+	connector *blockingCommitConnector
+}
+
+func (tx *blockingCommitTx) Commit() error {
+	close(tx.connector.commitStarted)
+	<-tx.connector.releaseCommit
+	return nil
+}
+
+func (tx *blockingCommitTx) Rollback() error {
+	return nil
 }
 
 func closeTestRows(t *testing.T, rows *Rows) {

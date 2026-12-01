@@ -92,7 +92,7 @@ type Tx struct {
 	tx          *sql.Tx
 	release     func()
 	recordError func(error)
-	contextMu   sync.Mutex
+	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
 	stopContext func() bool
 	releaseOnce sync.Once
 }
@@ -199,7 +199,7 @@ func (db *DB) beginTx(ctx context.Context, pool *sql.DB) (*Tx, error) {
 	if !db.acquireResource() {
 		return nil, errDBClosing
 	}
-	tx, err := pool.BeginTx(ctx, nil)
+	tx, err := pool.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		db.releaseResource()
 		return nil, err
@@ -387,7 +387,9 @@ func (tx *Tx) Commit() error {
 	if tx == nil || tx.tx == nil {
 		return sql.ErrTxDone
 	}
+	tx.contextMu.Lock()
 	err := tx.tx.Commit()
+	tx.contextMu.Unlock()
 	tx.finish(nil)
 	return err
 }
@@ -397,7 +399,9 @@ func (tx *Tx) Rollback() error {
 	if tx == nil || tx.tx == nil {
 		return sql.ErrTxDone
 	}
+	tx.contextMu.Lock()
 	err := tx.tx.Rollback()
+	tx.contextMu.Unlock()
 	tx.finish(nil)
 	return err
 }
@@ -406,7 +410,10 @@ func (tx *Tx) rollbackFromContext() {
 	if tx == nil || tx.tx == nil {
 		return
 	}
-	tx.finish(tx.tx.Rollback())
+	tx.contextMu.Lock()
+	err := tx.tx.Rollback()
+	tx.contextMu.Unlock()
+	tx.finish(err)
 }
 
 func (tx *Tx) stopContextCleanup() {
