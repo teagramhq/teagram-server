@@ -294,6 +294,9 @@ if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.
   && grep -Fq 'command_args_foreground="stack-supervise"' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'start_pre() {' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq '/run/teagram-demo-stack-started-at' "$SCRIPT_DIR/install-egress-isolation.sh" \
+  && grep -Fq 'start_oom_event_monitor' "$SCRIPT_DIR/install-egress-isolation.sh" \
+  && grep -Fq 'record-oom-events.sh' "$SCRIPT_DIR/install-egress-isolation.sh" \
+  && grep -Fq 'oom-events.log' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'respawn_max=0' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'need teagram-demo-egress' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'after tailscale' "$SCRIPT_DIR/install-egress-isolation.sh" \
@@ -302,6 +305,26 @@ if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.
   ok 'OpenRC supervises service recovery after firewall-first startup'
 else
   not_ok 'OpenRC supervises service recovery after firewall-first startup'
+fi
+
+if python3 - "$SCRIPT_DIR/install-egress-isolation.sh" <<'PY'
+from pathlib import Path
+import sys
+
+
+installer = Path(sys.argv[1]).read_text(encoding="utf-8")
+supervisor = installer.split("stack_supervise() {", 1)[1].split(
+    "\n}\n\ninstall_openrc_services()", 1
+)[0]
+monitor_start = supervisor.find("start_oom_event_monitor")
+stack_start = supervisor.find("stack_start_locked")
+if monitor_start < 0 or stack_start < 0 or monitor_start > stack_start:
+    raise SystemExit("Lima OOM event monitor must start before Compose startup")
+PY
+then
+  ok 'Lima OOM event monitor starts before Compose startup'
+else
+  not_ok 'Lima OOM event monitor starts before Compose startup'
 fi
 
 if grep -Fq 'FIREWALL_LOCK_TIMEOUT_SECONDS=30' "$SCRIPT_DIR/install-egress-isolation.sh" \
@@ -320,7 +343,7 @@ else
   not_ok 'Lima egress threat model is listed with the firewall files'
 fi
 
-for script in test-startup-memory.sh verify-runtime.sh; do
+for script in test-startup-memory.sh verify-runtime.sh record-oom-events.sh; do
   if [[ -x "$SCRIPT_DIR/$script" ]]; then
     ok "Lima memory check is executable: $script"
   else
@@ -381,6 +404,8 @@ RUNTIME_PROC_ROOT=$RUNTIME_FIXTURE/proc
 RUNTIME_CGROUP_ROOT=$RUNTIME_FIXTURE/cgroup
 RUNTIME_MEMINFO=$RUNTIME_FIXTURE/meminfo
 RUNTIME_EVENT_SINCE_FILE=$RUNTIME_FIXTURE/events-since
+RUNTIME_EVENT_LOG=$RUNTIME_FIXTURE/oom-events.log
+RUNTIME_EVENT_MONITOR_PID_FILE=$RUNTIME_FIXTURE/oom-events.pid
 mkdir -p "$MEMORY_TEST_BIN" "$RUNTIME_PROC_ROOT" "$RUNTIME_CGROUP_ROOT"
 cat > "$MEMORY_TEST_BIN/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -390,13 +415,12 @@ scenario=${TEAGRAM_TEST_MEMORY_CHECK:?}
 if [[ ${1:-} == events ]]; then
   if [[ " $* " != *" --filter label=com.docker.compose.project=runtime-test "* \
     || " $* " != *" --filter event=oom "* \
-    || " $* " != *" --since "* \
-    || " $* " != *" --until "* ]]; then
-    printf 'runtime OOM event query omitted required filters or bounds: %s\n' "$*" >&2
+    || " $* " != *" --since "* ]]; then
+    printf 'runtime OOM event query omitted required filters or cursor: %s\n' "$*" >&2
     exit 64
   fi
-  if [[ $scenario == runtime-oom-event-recovered ]]; then
-    printf 'container-teagramd\n'
+  if [[ $scenario == runtime-oom-recorder ]]; then
+    printf 'OOM container-teagramd\n'
   fi
   exit 0
 fi
@@ -534,6 +558,17 @@ prepare_runtime_memory_fixture() {
   done
   printf 'MemTotal: 1048576 kB\nMemAvailable: %s kB\n' "$available_kib" > "$RUNTIME_MEMINFO"
   printf '2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_SINCE_FILE"
+  printf 'START 2026-12-01T00:00:00Z\nMONITOR 2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_LOG"
+  printf '%s\n' "$$" > "$RUNTIME_EVENT_MONITOR_PID_FILE"
+  case "$scenario" in
+    runtime-oom-event-recovered) printf 'OOM container-teagramd\n' >> "$RUNTIME_EVENT_LOG" ;;
+    runtime-event-gap) printf 'GAP event stream exited\n' >> "$RUNTIME_EVENT_LOG" ;;
+    runtime-event-no-monitor) printf 'START 2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_LOG" ;;
+    runtime-event-stale) printf 'START 2026-11-30T00:00:00Z\nMONITOR 2026-11-30T00:00:00Z\n' > "$RUNTIME_EVENT_LOG" ;;
+    runtime-event-monitor-stale)
+      printf 'START 2026-12-01T00:00:00Z\nMONITOR 2026-11-30T00:00:00Z\n' > "$RUNTIME_EVENT_LOG"
+      ;;
+  esac
 }
 
 run_verify_runtime_case() {
@@ -546,6 +581,8 @@ run_verify_runtime_case() {
     TEAGRAM_DEMO_TEST_CGROUP_ROOT="$RUNTIME_CGROUP_ROOT" \
     TEAGRAM_DEMO_TEST_MEMINFO_FILE="$RUNTIME_MEMINFO" \
     TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE="$RUNTIME_EVENT_SINCE_FILE" \
+    TEAGRAM_DEMO_TEST_OOM_EVENT_LOG="$RUNTIME_EVENT_LOG" \
+    TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE="$RUNTIME_EVENT_MONITOR_PID_FILE" \
     TEAGRAM_DEMO_MEMORY_SCENARIO=runtime-test \
     TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
     "$SCRIPT_DIR/verify-runtime.sh" > "$output" 2>&1; then
@@ -602,9 +639,35 @@ run_startup_memory_case() {
   fi
 }
 
+run_oom_event_recorder_case() {
+  local output=$TMP_DIR/oom-event-recorder.out status log=$RUNTIME_FIXTURE/recorder-test.log
+  printf 'START 2026-12-01T00:00:00Z\nMONITOR 2026-12-01T00:00:00Z\n' > "$log"
+  if PATH="$MEMORY_TEST_BIN:$PATH" \
+    TEAGRAM_TEST_MEMORY_CHECK=runtime-oom-recorder \
+    TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
+    TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE="$RUNTIME_EVENT_SINCE_FILE" \
+    TEAGRAM_DEMO_TEST_OOM_EVENT_LOG="$log" \
+    "$SCRIPT_DIR/record-oom-events.sh" > "$output" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  if ((status == 0)) && grep -Fxq 'OOM container-teagramd' "$log"; then
+    ok 'OOM event recorder persists project OOM observations'
+  else
+    not_ok 'OOM event recorder persists project OOM observations'
+    cat "$output" >&2
+    cat "$log" >&2
+  fi
+}
+
 run_verify_runtime_case runtime-pass ''
 run_verify_runtime_case runtime-delayed-start ''
-run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: container-teagramd'
+run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'
+run_verify_runtime_case runtime-event-gap 'FAIL startup-oom-events: event monitor continuity was interrupted'
+run_verify_runtime_case runtime-event-no-monitor 'FAIL startup-oom-events: no monitor startup record'
+run_verify_runtime_case runtime-event-stale 'FAIL startup-oom-events: record belongs to a different startup'
+run_verify_runtime_case runtime-event-monitor-stale 'FAIL startup-oom-events: event monitor record belongs to a different startup'
 run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
 run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
 run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
@@ -613,6 +676,7 @@ run_startup_memory_case startup-pass ''
 run_startup_memory_case startup-oom-killed 'turnstile-egress: status=running running=true OOMKilled=true'
 run_startup_memory_case startup-oom-kill 'turnstile-egress: peak=10485760 bytes limit=41943040 bytes oom_kill=1'
 run_startup_memory_case startup-low-headroom 'turnstile-egress: peak=39845889 bytes limit=41943040 bytes oom_kill=0'
+run_oom_event_recorder_case
 
 python3 - "$SCRIPT_DIR/README.md" <<'PY'
 from pathlib import Path

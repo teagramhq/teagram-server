@@ -12,6 +12,8 @@ PROC_ROOT=${TEAGRAM_DEMO_TEST_PROC_ROOT:-/proc}
 CGROUP_ROOT=${TEAGRAM_DEMO_TEST_CGROUP_ROOT:-/sys/fs/cgroup}
 MEMINFO_FILE=${TEAGRAM_DEMO_TEST_MEMINFO_FILE:-/proc/meminfo}
 EVENT_SINCE_FILE=${TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE:-/run/teagram-demo-stack-started-at}
+EVENT_LOG_FILE=${TEAGRAM_DEMO_TEST_OOM_EVENT_LOG:-/var/lib/teagram-demo/lima/runtime/oom-events.log}
+EVENT_MONITOR_PID_FILE=${TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE:-/run/teagram-demo-stack-oom-monitor.pid}
 LONG_RUNNING_SERVICES=(postgres teagramd turnstile-egress haproxy edge cloudflared)
 ONE_SHOT_SERVICES=(migrate)
 MIN_HEADROOM_BYTES=$((2 * 1024 * 1024))
@@ -106,8 +108,8 @@ wait_for_stack_ready() {
   return 1
 }
 
-check_startup_oom_events() {
-  local since now events container
+check_startup_oom_record() {
+  local since first_record record monitor_pid first_line=1 monitor_seen=0 failure_count_before=$failures
   if [[ ! -r $EVENT_SINCE_FILE ]]; then
     fail startup-oom-events "startup timestamp is unavailable: $EVENT_SINCE_FILE"
     return
@@ -117,23 +119,54 @@ check_startup_oom_events() {
     fail startup-oom-events "invalid startup timestamp in $EVENT_SINCE_FILE"
     return
   fi
-  if ! now=$(date -u +%Y-%m-%dT%H:%M:%SZ); then
-    fail startup-oom-events 'could not read the current UTC time'
+  if [[ ! -r $EVENT_LOG_FILE ]]; then
+    fail startup-oom-events "durable OOM record is unavailable: $EVENT_LOG_FILE"
     return
   fi
-  if ! events=$(docker events --filter type=container --filter event=oom \
-    --filter "label=com.docker.compose.project=$PROJECT_NAME" \
-    --since "$since" --until "$now" --format '{{.Actor.Attributes.name}}'); then
-    fail startup-oom-events 'docker events query failed'
+  if ! IFS= read -r first_record < "$EVENT_LOG_FILE"; then
+    fail startup-oom-events 'durable OOM record is empty'
     return
   fi
-  while IFS= read -r container; do
-    [[ -n $container ]] || continue
-    fail startup-oom-events "$container emitted an OOM event since $since"
-  done <<< "$events"
-  if [[ -z $events ]]; then
+  if [[ $first_record != "START $since" ]]; then
+    fail startup-oom-events 'record belongs to a different startup'
+    return
+  fi
+  while IFS= read -r record || [[ -n $record ]]; do
+    if ((first_line)); then
+      first_line=0
+      continue
+    fi
+    [[ -n $record ]] || continue
+    case "$record" in
+      'MONITOR '*)
+        if [[ $record == "MONITOR $since" ]]; then
+          monitor_seen=1
+        else
+          fail startup-oom-events 'event monitor record belongs to a different startup'
+        fi
+        ;;
+      'OOM '*) fail startup-oom-events "OOM event for ${record#OOM }" ;;
+      'GAP '*) fail startup-oom-events "event monitor continuity was interrupted: ${record#GAP }" ;;
+      *) fail startup-oom-events 'durable OOM record contains an invalid entry' ;;
+    esac
+  done < "$EVENT_LOG_FILE"
+  if ((monitor_seen == 0)); then
+    fail startup-oom-events 'no monitor startup record'
+    return
+  fi
+  if [[ ! -r $EVENT_MONITOR_PID_FILE ]]; then
+    fail startup-oom-events 'event monitor pid file is unavailable'
+    return
+  fi
+  monitor_pid=$(<"$EVENT_MONITOR_PID_FILE")
+  if [[ ! $monitor_pid =~ ^[1-9][0-9]*$ ]] || ! kill -0 "$monitor_pid" 2>/dev/null; then
+    fail startup-oom-events 'event monitor is not running'
+    return
+  fi
+  if ((failures == failure_count_before)); then
     printf 'PASS startup-oom-events project=%s since=%s\n' "$PROJECT_NAME" "$since"
   fi
+  return 0
 }
 
 memory_cgroup_path() {
@@ -242,7 +275,7 @@ else
 fi
 
 if command -v docker >/dev/null 2>&1; then
-  check_startup_oom_events
+  check_startup_oom_record
 fi
 
 if ((failures == 0)); then

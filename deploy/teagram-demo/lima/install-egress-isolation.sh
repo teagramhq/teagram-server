@@ -15,6 +15,8 @@ readonly REPO_ROOT=/opt/teagram-demo
 readonly COMPOSE_FILE=/opt/teagram-demo/deploy/teagram-demo/lima/compose.yaml
 readonly COMPOSE_ENV_FILE=${TEAGRAM_DEMO_LIMA_ENV_FILE:-/var/lib/teagram-demo/lima.env}
 readonly COMPOSE_SECRETS_DIR=${TEAGRAM_DEMO_SECRETS_DIR:-/var/lib/teagram-demo/secrets}
+readonly OOM_EVENT_LOG=/var/lib/teagram-demo/lima/runtime/oom-events.log
+readonly OOM_EVENT_MONITOR_PID_FILE=/run/teagram-demo-stack-oom-monitor.pid
 readonly -a DEMO_IPV4_SUBNETS=(
   198.18.130.0/24
   198.18.132.0/24
@@ -46,6 +48,7 @@ STACK_LOCK_ACQUIRED=0
 STACK_LOCK_SKIPPED=0
 FIREWALL_LOCK_ACQUIRED=0
 FRAGMENT_LINK_HOST_MIGRATED=0
+OOM_EVENT_MONITOR_PID=''
 
 fail() {
   printf 'demo egress isolation: %s\n' "$1" >&2
@@ -763,9 +766,87 @@ stack_reconcile_locked() {
   stack_lock_release
 }
 
+start_oom_event_monitor() {
+  local script_dir started_at status previous_pid
+  if [[ -n $OOM_EVENT_MONITOR_PID ]]; then
+    if kill -0 "$OOM_EVENT_MONITOR_PID" 2>/dev/null; then
+      return 0
+    fi
+    status=0
+    wait "$OOM_EVENT_MONITOR_PID" || status=$?
+    printf 'GAP event monitor exited with status=%s\n' "$status" >> "$OOM_EVENT_LOG" \
+      || fail 'cannot persist the OOM event monitor interruption'
+    OOM_EVENT_MONITOR_PID=''
+  elif [[ -e $OOM_EVENT_MONITOR_PID_FILE ]]; then
+    previous_pid=$(<"$OOM_EVENT_MONITOR_PID_FILE")
+    printf '%s\n' 'GAP supervisor restarted while OOM event monitoring was active' >> "$OOM_EVENT_LOG" \
+      || fail 'cannot persist the OOM event monitor interruption'
+    if [[ $previous_pid =~ ^[1-9][0-9]*$ ]] && kill -0 "$previous_pid" 2>/dev/null; then
+      kill -TERM "$previous_pid" \
+        || fail 'cannot stop the orphaned OOM event monitor'
+      for ((status = 0; status < 5; status++)); do
+        kill -0 "$previous_pid" 2>/dev/null || break
+        sleep 1
+      done
+      if kill -0 "$previous_pid" 2>/dev/null; then
+        kill -KILL "$previous_pid" \
+          || fail 'cannot terminate the orphaned OOM event monitor'
+      fi
+    fi
+  fi
+
+  started_at=$(<"/run/teagram-demo-stack-started-at") \
+    || fail 'cannot read the OOM event monitor start time'
+  script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  "$script_dir/record-oom-events.sh" &
+  OOM_EVENT_MONITOR_PID=$!
+  (umask 077; printf '%s\n' "$OOM_EVENT_MONITOR_PID" > "$OOM_EVENT_MONITOR_PID_FILE") \
+    || fail 'cannot write the OOM event monitor pid file'
+  sleep 1
+  if ! kill -0 "$OOM_EVENT_MONITOR_PID" 2>/dev/null; then
+    status=0
+    wait "$OOM_EVENT_MONITOR_PID" || status=$?
+    printf 'GAP event monitor failed during startup with status=%s\n' "$status" >> "$OOM_EVENT_LOG" \
+      || fail 'cannot persist the OOM event monitor interruption'
+    rm -f -- "$OOM_EVENT_MONITOR_PID_FILE"
+    OOM_EVENT_MONITOR_PID=''
+    fail "Docker OOM event monitor did not stay connected (exit $status)"
+  fi
+  printf 'MONITOR %s\n' "$started_at" >> "$OOM_EVENT_LOG" \
+    || fail 'cannot persist OOM event monitor startup'
+}
+
+stop_oom_event_monitor() {
+  local monitor_pid=$OOM_EVENT_MONITOR_PID status
+  if [[ -z $monitor_pid && -r $OOM_EVENT_MONITOR_PID_FILE ]]; then
+    monitor_pid=$(<"$OOM_EVENT_MONITOR_PID_FILE")
+  fi
+  if [[ $monitor_pid =~ ^[1-9][0-9]*$ ]] && kill -0 "$monitor_pid" 2>/dev/null; then
+    kill -TERM "$monitor_pid" || fail 'cannot stop the Lima OOM event monitor'
+    if [[ $monitor_pid == "$OOM_EVENT_MONITOR_PID" ]]; then
+      status=0
+      wait "$monitor_pid" || status=$?
+      if ((status != 0 && status != 143)); then
+        fail "Lima OOM event monitor exited unexpectedly with status $status"
+      fi
+    else
+      for ((status = 0; status < 5; status++)); do
+        kill -0 "$monitor_pid" 2>/dev/null || break
+        sleep 1
+      done
+      if kill -0 "$monitor_pid" 2>/dev/null; then
+        kill -KILL "$monitor_pid" || fail 'cannot terminate the Lima OOM event monitor'
+      fi
+    fi
+  fi
+  rm -f -- "$OOM_EVENT_MONITOR_PID_FILE" || fail 'cannot remove the OOM event monitor pid file'
+  OOM_EVENT_MONITOR_PID=''
+}
+
 stack_supervise_stop() {
   trap - TERM INT
   printf '%s\n' 'stopping the supervised Lima demo stack'
+  stop_oom_event_monitor
   stack_stop || fail 'could not stop the supervised Lima demo stack'
   exit 0
 }
@@ -775,6 +856,7 @@ stack_supervise() {
   require_root
   require_repo_path
   trap stack_supervise_stop TERM INT
+  start_oom_event_monitor
   while true; do
     stack_lock_try
     if (( STACK_LOCK_SKIPPED == 1 )); then
@@ -791,6 +873,7 @@ stack_supervise() {
         printf '%s\n' 'Docker daemon recovered; checking Lima demo services'
       fi
       docker_state=available
+      start_oom_event_monitor
       stack_lock_try
       if (( STACK_LOCK_SKIPPED == 0 )); then
         ensure_firewall_rules_current
@@ -846,7 +929,12 @@ depend() {
 
 start_pre() {
   umask 077
-  date -u +%Y-%m-%dT%H:%M:%SZ > /run/teagram-demo-stack-started-at
+  started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || return 1
+  mkdir -p /var/lib/teagram-demo/lima/runtime || return 1
+  printf '%s\n' "$started_at" > /run/teagram-demo-stack-started-at || return 1
+  printf 'START %s\n' "$started_at" > /var/lib/teagram-demo/lima/runtime/oom-events.log || return 1
+  chmod 0600 /var/lib/teagram-demo/lima/runtime/oom-events.log || return 1
+  rm -f /run/teagram-demo-stack-oom-monitor.pid
 }
 
 supervisor=supervise-daemon
