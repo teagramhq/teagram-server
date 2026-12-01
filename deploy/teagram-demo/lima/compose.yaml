@@ -12,7 +12,7 @@
 # password and the tunnel token. Never print it into a log or a comment.
 #
 # Images are pinned by digest and never built here. Memory limits (mem_limit,
-# MiB) of all long-running services add up to 193 MiB; migrate is one-shot.
+# MiB) of all long-running services add up to 200 MiB; migrate is one-shot.
 # Fixed subnets: backend 198.18.130.0/24, egress 198.18.132.0/24, edge
 # 198.18.133.0/24. The source-scoped FORWARD and DOCKER-USER isolation hooks
 # name these.
@@ -110,8 +110,8 @@ services:
   postgres:
     image: mirror.gcr.io/library/postgres:18-alpine@sha256:d8703cd7fba306b9fec9268ecedfa8a966846c053036a60e3635791957eb2f66
     platform: linux/amd64
-    mem_limit: 49m
-    memswap_limit: 49m
+    mem_limit: 56m
+    memswap_limit: 56m
     cpus: "0.5"
     pids_limit: 64
     shm_size: 16m

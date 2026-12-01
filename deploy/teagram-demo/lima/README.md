@@ -9,7 +9,7 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | File | Purpose |
 | --- | --- |
 | `compose.yaml` | The stack: postgres, migrate, one teagramd, turnstile-egress, haproxy, edge, cloudflared. |
-| `postgresql.conf` | Postgres settings sized for its 49 MiB limit. |
+| `postgresql.conf` | Postgres settings sized for its 56 MiB limit. |
 | `prepare-blobs.sh` | Root, idempotent: fully allocated 4 GiB ext4 filesystem at `/srv/teagram-demo-blobs`, preserving 100 MiB free on the host filesystem, and proxy runtime directories outside the privileged checkout. Run once before starting the stack. |
 | `install-egress-isolation.sh` | Root, idempotent: installs source-scoped `FORWARD`, `DOCKER-USER`, and host `INPUT` rules and enables ordered OpenRC firewall and stack services. |
 | `egress-isolation-threat-model.md` | Scope, trust boundaries, controls, and residual risks for the Lima demo firewall policy. |
@@ -66,14 +66,14 @@ long-running sum stays at or below 200; migrate is excluded from that sum.
 
 | Service | Limit | Peak evidence and headroom |
 | --- | --- | --- |
-| postgres | 49 | 43.82 MiB under 9-client pgbench with 8 MiB `shared_buffers`; 5.18 MiB above the sample |
+| postgres | 56 | 43.82 MiB under 9-client pgbench with 8 MiB `shared_buffers`; 12.18 MiB above the sample |
 | teagramd | 48 | 43.25 MiB pinned-image upload run under an earlier 24 MiB Go soft limit; 4.75 MiB above the sample |
 | cloudflared | 30 | Existing 25 MiB sample; 5 MiB above the sample |
 | turnstile-egress (squid) | 40 | Hosted x86 CI, pinned image: 29,343,744-byte cgroup peak (27.984375 MiB), 12,599,296 bytes (12.015625 MiB) below the cap, `oom_kill=0` ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46537734845/job/142268543149)); Lima OOM-killed at the prior 24 MiB cap with about 16 MiB anon RSS |
 | haproxy | 20 | Hosted x86 CI, pinned image: 16,519,168-byte cgroup peak (15.75390625 MiB), 4,452,352 bytes (4.24609375 MiB) below the cap, `oom_kill=0` ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46537734845/job/142268543149)); Lima OOM-killed at the prior 10 MiB cap |
 | edge (nginx) | 6 | Existing 2 MiB sample; 4 MiB above the sample |
 | migrate (one-shot) | 128 | Pinned-image CI peak: 102,612,992 bytes; 31,604,736 bytes headroom, `oom_kill=0`, exit 0 ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)) |
-| **Long-running total** | **193** | **7 MiB below the 200 MiB limit budget** |
+| **Long-running total** | **200** | **At the 200 MiB limit budget** |
 
 The Lima Compose environment caps the server pool at `TG_PG_MAX_CONNS=3`.
 The rollout uses a short maintenance window: it stops the old teagramd before
@@ -81,7 +81,7 @@ starting the new one, checks `/healthz`, and restarts the previous image if the
 new image fails. The two revisions never run together, so deploys do not need
 headroom for a second server. The 128 MiB `migrate` container runs while the
 server is stopped. A 20-second, 9-client pgbench run sampled 43.82 MiB under
-the prior 56 MiB container limit; the Lima limit is 49 MiB, leaving 5.18 MiB
+the 56 MiB container limit; the Lima limit is also 56 MiB, leaving 12.18 MiB
 above that sample. The local host is ARM64,
 so this measurement used its local PostgreSQL 18.7 ARM64 image; the Lima
 Compose image remains pinned to linux/amd64.
@@ -122,7 +122,10 @@ all uploads passed and `max`, `oom`, and `oom_kill` stayed at zero. On PR head
 44 MiB gate had peaks of 35.87, 36.16, and 40.22 MiB; each run reported
 `max=0`, `oom=0`, and `oom_kill=0` ([CI job 139612009143](https://github.com/teagramhq/teagram-server/actions/runs/45730687633/job/139612009143)).
 
-The long-running Lima stack uses 193 MiB of limits. `migrate` has a separate
+The full-stack cold start killed a Postgres backend during the teagramd schema
+check at the former 49 MiB cap. Postgres now has 56 MiB, using the
+remaining 7 MiB of Lima's service budget; the other service limits are unchanged.
+The long-running Lima stack uses 200 MiB of limits. `migrate` has a separate
 128 MiB one-shot cap and is excluded from that sum. The Lima host had 365 MiB
 available with the stack stopped, leaving 172 MiB after subtracting the
 configured long-running limits. The read-only `verify-runtime.sh` check requires
