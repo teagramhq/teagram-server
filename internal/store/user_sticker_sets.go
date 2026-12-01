@@ -275,12 +275,12 @@ func (s *Store) CreateUserStickerSet(ctx context.Context, set UserStickerSet, it
 		contentHashes[i] = fingerprint.digest[:]
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return UserStickerSet{}, fmt.Errorf("begin user sticker set: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err = qtx.LockUserStickerSetOwner(ctx, set.CreatorID); errors.Is(err, pgx.ErrNoRows) {
 		return UserStickerSet{}, ErrStickerDocumentInvalid
 	} else if err != nil {
@@ -403,12 +403,12 @@ func (s *Store) AddUserStickerSetItem(ctx context.Context, ownerID, setID int64,
 		fingerprint.accessHash != item.AccessHash || fingerprint.size != item.Size {
 		return UserStickerSet{}, ErrStickerDocumentInvalid
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return UserStickerSet{}, fmt.Errorf("begin add sticker set item: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if err = qtx.LockStickerSetCreateInterlock(ctx); err != nil {
 		return UserStickerSet{}, fmt.Errorf("lock sticker-set add interlock: %w", err)
 	}
@@ -527,12 +527,12 @@ func (s *Store) AddUserStickerSetItem(ctx context.Context, ownerID, setID int64,
 // RemoveUserStickerSetItem makes a sticker unavailable for future sends but
 // keeps its row as a reference for messages that were sent before removal.
 func (s *Store) RemoveUserStickerSetItem(ctx context.Context, ownerID, fileID, accessHash int64) (UserStickerSet, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return UserStickerSet{}, fmt.Errorf("begin remove sticker set item: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	row, err := lockOwnedStickerSetByFile(ctx, qtx, ownerID, fileID, accessHash)
 	if err != nil {
 		return UserStickerSet{}, err
@@ -613,12 +613,12 @@ func (s *Store) RemoveUserStickerSetItem(ctx context.Context, ownerID, fileID, a
 // ChangeUserStickerSetItemPosition moves one live item to its requested
 // zero-based position while preserving removed items as historical references.
 func (s *Store) ChangeUserStickerSetItemPosition(ctx context.Context, ownerID, fileID, accessHash int64, position int) (UserStickerSet, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return UserStickerSet{}, fmt.Errorf("begin move sticker set item: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	row, err := lockOwnedStickerSetByFile(ctx, qtx, ownerID, fileID, accessHash)
 	if err != nil {
 		return UserStickerSet{}, err
@@ -669,12 +669,12 @@ func (s *Store) ChangeUserStickerSetItemPosition(ctx context.Context, ownerID, f
 // ChangeUserStickerSetItem updates only the metadata fields present in the
 // request; its set row lock serializes the edit with send and delete operations.
 func (s *Store) ChangeUserStickerSetItem(ctx context.Context, ownerID, fileID, accessHash int64, update UserStickerSetItemUpdate) (UserStickerSet, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return UserStickerSet{}, fmt.Errorf("begin change sticker set item: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	row, err := lockOwnedStickerSetByFile(ctx, qtx, ownerID, fileID, accessHash)
 	if err != nil {
 		return UserStickerSet{}, err
@@ -745,12 +745,12 @@ func (s *Store) UserStickerSetByOwnedSticker(ctx context.Context, ownerID, fileI
 // RenameUserStickerSet changes the title of a caller-owned live set and stores
 // a new list hash before returning the full owner view.
 func (s *Store) RenameUserStickerSet(ctx context.Context, ownerID, setID int64, title string) (UserStickerSet, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return UserStickerSet{}, fmt.Errorf("begin rename sticker set: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	row, err := lockOwnedStickerSet(ctx, qtx, ownerID, setID)
 	if err != nil {
 		return UserStickerSet{}, err
@@ -783,12 +783,12 @@ func (s *Store) SetUserStickerSetThumb(ctx context.Context, ownerID, setID int64
 	if ownerID <= 0 || setID <= 0 || thumbDocumentID < 0 {
 		return UserStickerSet{}, ErrStickerSetNotFound
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return UserStickerSet{}, fmt.Errorf("begin set sticker set thumbnail: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	row, err := lockOwnedStickerSet(ctx, qtx, ownerID, setID)
 	if err != nil {
 		return UserStickerSet{}, err
@@ -897,12 +897,12 @@ func (s *Store) SetUserStickerSetThumb(ctx context.Context, ownerID, setID int64
 // Item and thumbnail references stay in place so sent messages and erasure
 // accounting retain their files.
 func (s *Store) DeleteUserStickerSet(ctx context.Context, ownerID, setID int64) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin delete sticker set: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	row, err := lockOwnedStickerSet(ctx, qtx, ownerID, setID)
 	if err != nil {
 		return err
@@ -947,7 +947,7 @@ func validStoredStickerItem(item UserStickerSetItem) bool {
 		(item.Format == "WEBP" || item.Format == "TGS" || item.Format == "WEBM")
 }
 
-func lockOwnedStickerSet(ctx context.Context, qtx *db.Queries, ownerID, setID int64) (db.UserCreatedStickerSet, error) {
+func lockOwnedStickerSet(ctx context.Context, qtx Querier, ownerID, setID int64) (db.UserCreatedStickerSet, error) {
 	if ownerID <= 0 || setID <= 0 {
 		return db.UserCreatedStickerSet{}, ErrStickerSetNotFound
 	}
@@ -961,7 +961,7 @@ func lockOwnedStickerSet(ctx context.Context, qtx *db.Queries, ownerID, setID in
 	return row, nil
 }
 
-func lockOwnedStickerSetByFile(ctx context.Context, qtx *db.Queries, ownerID, fileID, accessHash int64) (db.UserCreatedStickerSet, error) {
+func lockOwnedStickerSetByFile(ctx context.Context, qtx Querier, ownerID, fileID, accessHash int64) (db.UserCreatedStickerSet, error) {
 	if ownerID <= 0 || fileID <= 0 || accessHash == 0 {
 		return db.UserCreatedStickerSet{}, ErrStickerSetNotFound
 	}
@@ -977,11 +977,11 @@ func lockOwnedStickerSetByFile(ctx context.Context, qtx *db.Queries, ownerID, fi
 	return row, nil
 }
 
-func activeUserStickerSet(ctx context.Context, qtx *db.Queries, row db.UserCreatedStickerSet) (UserStickerSet, error) {
+func activeUserStickerSet(ctx context.Context, qtx Querier, row db.UserCreatedStickerSet) (UserStickerSet, error) {
 	return userStickerSetWithItemsQuery(ctx, qtx, userStickerSetFromRow(row))
 }
 
-func updateUserStickerSetCountAndHash(ctx context.Context, qtx *db.Queries, set *UserStickerSet) error {
+func updateUserStickerSetCountAndHash(ctx context.Context, qtx Querier, set *UserStickerSet) error {
 	rows, err := qtx.UserCreatedStickerSetItems(ctx, set.ID)
 	if err != nil {
 		return fmt.Errorf("reload active sticker set items: %w", err)
@@ -1048,7 +1048,7 @@ func userStickerSetItemFromMutation(row db.UserCreatedStickerSetItemsForMutation
 	}
 }
 
-func archiveLegacyStickerPositions(ctx context.Context, qtx *db.Queries, setID int64) error {
+func archiveLegacyStickerPositions(ctx context.Context, qtx Querier, setID int64) error {
 	rows, err := qtx.UserCreatedStickerSetArchivedItemsInPositionRange(ctx, db.UserCreatedStickerSetArchivedItemsInPositionRangeParams{
 		SetID: setID, MaxPosition: userStickerSetPositionOffset + MaxUserEmojiCount - 1,
 	})
@@ -1083,7 +1083,7 @@ func archiveLegacyStickerPositions(ctx context.Context, qtx *db.Queries, setID i
 	return nil
 }
 
-func nextStickerArchivePosition(ctx context.Context, qtx *db.Queries, setID int64) (int32, error) {
+func nextStickerArchivePosition(ctx context.Context, qtx Querier, setID int64) (int32, error) {
 	maxPosition, err := qtx.UserCreatedStickerSetMaxPosition(ctx, setID)
 	if err != nil {
 		return 0, fmt.Errorf("find last archived sticker position: %w", err)
@@ -1095,7 +1095,7 @@ func nextStickerArchivePosition(ctx context.Context, qtx *db.Queries, setID int6
 	return int32(next), nil
 }
 
-func shiftActiveStickerPositions(ctx context.Context, qtx *db.Queries, setID int64, activeCount int) error {
+func shiftActiveStickerPositions(ctx context.Context, qtx Querier, setID int64, activeCount int) error {
 	shifted, err := qtx.ShiftUserCreatedStickerSetItemPositions(ctx, db.ShiftUserCreatedStickerSetItemPositionsParams{
 		ShiftBy: userStickerSetPositionOffset, SetID: setID,
 	})
@@ -1108,7 +1108,7 @@ func shiftActiveStickerPositions(ctx context.Context, qtx *db.Queries, setID int
 	return nil
 }
 
-func setActiveStickerPositions(ctx context.Context, qtx *db.Queries, setID int64, activeIDs []int64) error {
+func setActiveStickerPositions(ctx context.Context, qtx Querier, setID int64, activeIDs []int64) error {
 	if len(activeIDs) > MaxUserEmojiCount {
 		return fmt.Errorf("active sticker order has %d items, maximum is %d", len(activeIDs), MaxUserEmojiCount)
 	}
@@ -1376,7 +1376,7 @@ func (s *Store) userStickerSetWithItems(ctx context.Context, set UserStickerSet)
 	return userStickerSetWithItemsQuery(ctx, s.q, set)
 }
 
-func userStickerSetWithItemsQuery(ctx context.Context, q *db.Queries, set UserStickerSet) (UserStickerSet, error) {
+func userStickerSetWithItemsQuery(ctx context.Context, q Querier, set UserStickerSet) (UserStickerSet, error) {
 	rows, err := q.UserCreatedStickerSetItems(ctx, set.ID)
 	if err != nil {
 		return UserStickerSet{}, fmt.Errorf("load user sticker set items: %w", err)
@@ -1500,7 +1500,7 @@ func newPositiveCustomEmojiDocumentIDs(previous, next []PollDescriptionEntity) [
 	return ids
 }
 
-func validateLiveUserCustomEmojiDocuments(ctx context.Context, qtx *db.Queries, documentIDs ...int64) error {
+func validateLiveUserCustomEmojiDocuments(ctx context.Context, qtx Querier, documentIDs ...int64) error {
 	ids := ascendingUnique(documentIDs)
 	if len(ids) == 0 {
 		return nil
@@ -1523,7 +1523,7 @@ func validateLiveUserCustomEmojiDocuments(ctx context.Context, qtx *db.Queries, 
 // lockLiveUserStickerDocuments is the write-side liveness boundary for message
 // references to user-set documents. It resolves each positive document through
 // active set membership and holds its live set FOR SHARE until commit.
-func lockLiveUserStickerDocuments(ctx context.Context, qtx *db.Queries, documentIDs ...int64) error {
+func lockLiveUserStickerDocuments(ctx context.Context, qtx Querier, documentIDs ...int64) error {
 	var ids []int64
 	for _, id := range documentIDs {
 		if id > 0 {

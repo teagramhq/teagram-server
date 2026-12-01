@@ -45,12 +45,12 @@ func (s *Store) markDialogUnread(ctx context.Context, ownerID int64, peer PeerDi
 	if ownerID <= 0 || peer.PeerID <= 0 || peer.PeerType < PeerTypeUser || peer.PeerType > PeerTypeChannel {
 		return false, ErrDialogUnreadMarkPeerInvalid
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin dialog unread mark: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	switch peer.PeerType {
 	case PeerTypeUser:

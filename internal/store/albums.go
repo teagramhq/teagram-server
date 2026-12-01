@@ -111,7 +111,7 @@ func (s *Store) UserAlbumRetry(ctx context.Context, ownerID int64, peerType Peer
 // answers ErrMediaInvalid like sendMedia's deleted-original refusal, so a
 // resend cannot say which items a recipient deleted, and any other mix is
 // refused whole rather than sending the remainder.
-func userAlbumDedup(ctx context.Context, q *db.Queries, ownerID int64, peerType PeerType, peerID int64, randomIDs []int64) ([]db.Message, bool, error) {
+func userAlbumDedup(ctx context.Context, q Querier, ownerID int64, peerType PeerType, peerID int64, randomIDs []int64) ([]db.Message, bool, error) {
 	rows, expired, err := albumDedupRows(ctx, len(randomIDs),
 		func(ctx context.Context) ([]int64, error) {
 			expired, err := q.ExpiredMessageRandomIDs(ctx, db.ExpiredMessageRandomIDsParams{OwnerID: ownerID, RandomIds: randomIDs})
@@ -197,7 +197,7 @@ func albumDedupRows[T any](
 	return rows, false, nil
 }
 
-func userAlbumReplay(ctx context.Context, q *db.Queries, ownerID int64, rows []db.Message) (AlbumResult, error) {
+func userAlbumReplay(ctx context.Context, q Querier, ownerID int64, rows []db.Message) (AlbumResult, error) {
 	result := AlbumResult{Duplicate: true, Messages: make([]Message, len(rows)), Pts: make([]int, len(rows))}
 	for i, row := range rows {
 		pts, err := newMessagePts(ctx, q, ownerID, row.LocalID)
@@ -224,7 +224,7 @@ func userAlbumReplay(ctx context.Context, q *db.Queries, ownerID int64, rows []d
 // The grant rows are then locked in ascending file_id order before the delete,
 // so two albums naming the same grants in any item order queue on the lowest.
 // Returns each item's stored subtype rights in item order.
-func consumeAlbumGrants(ctx context.Context, qtx *db.Queries, ownerID int64, items []AlbumItem, ttl time.Duration) ([][]string, error) {
+func consumeAlbumGrants(ctx context.Context, qtx Querier, ownerID int64, items []AlbumItem, ttl time.Duration) ([][]string, error) {
 	if ttl <= 0 {
 		return nil, errors.New("upload grant TTL must be positive")
 	}
@@ -285,7 +285,7 @@ func consumeAlbumGrants(ctx context.Context, qtx *db.Queries, ownerID int64, ite
 
 // bumpStateBy allocates n consecutive local ids and pts values for one owner
 // and returns the first of each.
-func bumpStateBy(ctx context.Context, q *db.Queries, ownerID int64, n int) (firstLocalID, firstPts int64, err error) {
+func bumpStateBy(ctx context.Context, q Querier, ownerID int64, n int) (firstLocalID, firstPts int64, err error) {
 	row, err := q.BumpStateBy(ctx, db.BumpStateByParams{N: int64(n), UserID: ownerID})
 	if err == nil {
 		return row.LocalID - int64(n) + 1, row.Pts - int64(n) + 1, nil
@@ -327,7 +327,7 @@ func (r *albumRows) add(owner, localID, peerID, randomID, peerLocalID, fanoutID,
 	r.outs = append(r.outs, out)
 }
 
-func (r *albumRows) write(ctx context.Context, qtx *db.Queries, peerType PeerType, fromID, groupedID int64) error {
+func (r *albumRows) write(ctx context.Context, qtx Querier, peerType PeerType, fromID, groupedID int64) error {
 	if err := qtx.InsertAlbumMessages(ctx, db.InsertAlbumMessagesParams{
 		OwnerIds: r.owners, LocalIds: r.localIDs, PeerType: int16(peerType), PeerIds: r.peerIDs, FromID: fromID,
 		Texts: r.texts, Outs: r.outs, RandomIds: r.randomIDs, PeerLocalIds: r.peerLocalIDs,
@@ -384,12 +384,12 @@ func (s *Store) SendUserAlbum(ctx context.Context, toID int64, a AlbumSend) (Alb
 		return AlbumResult{}, err
 	}
 	fromID, n := a.FromID, len(a.Items)
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return AlbumResult{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	if err = lockOwners(ctx, tx, fromID, toID); err != nil {
 		return AlbumResult{}, err
@@ -493,12 +493,12 @@ func (s *Store) SendChatAlbum(ctx context.Context, chatID int64, a AlbumSend) (A
 		return AlbumResult{}, ErrNotMember
 	}
 	fromID, n := a.FromID, len(a.Items)
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return AlbumResult{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	member, err := qtx.IsChatMember(ctx, db.IsChatMemberParams{ChatID: chatID, UserID: fromID})
 	if err != nil {
@@ -617,7 +617,7 @@ func (s *Store) SendChatAlbum(ctx context.Context, chatID int64, a AlbumSend) (A
 	return result, nil
 }
 
-func senderAlbumResult(ctx context.Context, qtx *db.Queries, fromID int64, randomIDs []int64, firstPts int64) (AlbumResult, error) {
+func senderAlbumResult(ctx context.Context, qtx Querier, fromID int64, randomIDs []int64, firstPts int64) (AlbumResult, error) {
 	stored, err := qtx.MessagesByRandomIDs(ctx, db.MessagesByRandomIDsParams{OwnerID: fromID, RandomIds: randomIDs})
 	if err != nil {
 		return AlbumResult{}, fmt.Errorf("reload album: %w", err)
@@ -641,12 +641,12 @@ func (s *Store) ChannelAlbumRetryAs(ctx context.Context, channelID, fromID int64
 	if channelID == 0 || fromID == 0 {
 		return ChannelAlbumResult{}, ErrMessageInvalid
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return ChannelAlbumResult{}, fmt.Errorf("begin channel album retry: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	if _, err = checkPostRights(ctx, qtx, channelID, fromID); err != nil {
 		return ChannelAlbumResult{}, err
@@ -684,7 +684,7 @@ func SetChannelAlbumRetryAfterCommitHook(s *Store, fn func(context.Context, int6
 // channelAlbumDedup is userAlbumDedup in a channel's own (channel_id,
 // random_id) space. A replayable post is the caller's own live photo post of
 // one album that has exactly these posts.
-func channelAlbumDedup(ctx context.Context, qtx *db.Queries, channelID, fromID int64, randomIDs []int64) (ChannelAlbumResult, error) {
+func channelAlbumDedup(ctx context.Context, qtx Querier, channelID, fromID int64, randomIDs []int64) (ChannelAlbumResult, error) {
 	rows, expired, err := albumDedupRows(ctx, len(randomIDs),
 		func(ctx context.Context) ([]int64, error) {
 			expired, err := qtx.ExpiredChannelMessageRandomIDs(ctx, db.ExpiredChannelMessageRandomIDsParams{ChannelID: channelID, RandomIds: randomIDs})
@@ -767,12 +767,12 @@ func (s *Store) PostChannelAlbumAs(
 		}
 	}
 	fromID, n := a.FromID, len(a.Items)
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return ChannelAlbumResult{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	if _, err = checkPostRights(ctx, qtx, channelID, fromID); err != nil {
 		return ChannelAlbumResult{}, err

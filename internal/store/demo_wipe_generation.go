@@ -20,7 +20,7 @@ const demoWipeGenerationQuery = `
 
 // DemoWipeGeneration reads the generation seeded by the database migration.
 func (s *Store) DemoWipeGeneration(ctx context.Context) (string, error) {
-	return readDemoWipeGeneration(ctx, s.pool)
+	return readDemoWipeGeneration(ctx, s.rawDB())
 }
 
 // ReadDemoWipeGeneration opens a short-lived pool for commands that need the

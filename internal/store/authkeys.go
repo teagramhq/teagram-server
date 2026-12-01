@@ -143,7 +143,7 @@ func (s *Store) SaveAuthKey(ctx context.Context, id int64, value []byte) error {
 // which is the explicit first-bootstrap case.
 func (s *Store) ValidateAuthKeyEncryption(ctx context.Context) (bool, error) {
 	var encrypted []byte
-	err := s.pool.QueryRow(ctx, `SELECT key_value FROM auth_keys ORDER BY id LIMIT 1`).Scan(&encrypted)
+	err := s.rawDB().QueryRow(ctx, `SELECT key_value FROM auth_keys ORDER BY id LIMIT 1`).Scan(&encrypted)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return false, nil
@@ -322,12 +322,12 @@ func (s *Store) PromotePendingUserWithMetadata(ctx context.Context, id, userID i
 	metadataParams := s.authorizationMetadataParams(metadata)
 	// Lock separately: PostgreSQL may not recheck UPDATE predicates for an
 	// unchanged row after it waits for the row lock.
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("promote pending user: begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err := qtx.LockAuthKeyForPromotion(ctx, id); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrAuthKeyNotFound
@@ -429,13 +429,13 @@ func (s *Store) ResetAuthorization(ctx context.Context, ownerID, keyID int64) (r
 	if keyID == 0 {
 		return false, nil
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("reset authorization: begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	rows, err := qtx.ResetAuthorization(ctx, db.ResetAuthorizationParams{ID: keyID, OwnerID: &ownerID})
 	if err != nil {
 		return false, fmt.Errorf("reset authorization: unbind key: %w", err)
@@ -467,13 +467,13 @@ func (s *Store) LogOutAuthKey(ctx context.Context, keyID int64) (userID int64, f
 		s.logAuthKeyUnbind("auth.logOut", "client_logout", outcome, keyID, userID)
 	}()
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, false, fmt.Errorf("log out auth key: begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	userID, err = qtx.UnbindAuthKeyForLogout(ctx, keyID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
@@ -540,13 +540,13 @@ func (s *Store) SetAuthorizationTTL(ctx context.Context, ownerID, callerKeyID in
 	default:
 		return fmt.Errorf("set authorization TTL: unsupported days %d", days)
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("set authorization TTL: begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	updated, err := qtx.SetAuthorizationTTLDays(ctx, db.SetAuthorizationTTLDaysParams{
 		UserID:               ownerID,
 		AuthorizationTtlDays: ttlDays,
@@ -598,13 +598,13 @@ func (s *Store) SweepExpiredAuthorizations(ctx context.Context, batch int) ([]Au
 	var revoked []AuthKey
 	for {
 		batchRevoked, rowCount, err := func() ([]AuthKey, int, error) {
-			tx, err := s.pool.Begin(ctx)
+			tx, err := s.begin(ctx)
 			if err != nil {
 				return nil, 0, fmt.Errorf("sweep expired authorization batch: begin transaction: %w", err)
 			}
 			defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-			qtx := s.q.WithTx(tx)
+			qtx := s.queriesForTx(tx)
 			rows, err := qtx.SweepExpiredAuthorizationBatch(ctx, batchLimit)
 			if err != nil {
 				return nil, 0, fmt.Errorf("sweep expired authorization batch: unbind keys: %w", err)
@@ -674,7 +674,7 @@ func (s *Store) SweepNeverBoundAuthKeys(ctx context.Context, idleWindow, maxAge,
 	deleted := 0
 	for {
 		batchDeleted, err := func() (batchDeleted int, batchErr error) {
-			tx, err := s.pool.Begin(ctx)
+			tx, err := s.begin(ctx)
 			if err != nil {
 				return 0, fmt.Errorf("sweep never-bound auth-key batch: begin transaction: %w", err)
 			}
@@ -684,7 +684,7 @@ func (s *Store) SweepNeverBoundAuthKeys(ctx context.Context, idleWindow, maxAge,
 				}
 			}()
 
-			rows, err := s.q.WithTx(tx).SweepNeverBoundAuthKeyBatch(ctx, params)
+			rows, err := s.queriesForTx(tx).SweepNeverBoundAuthKeyBatch(ctx, params)
 			if err != nil {
 				return 0, fmt.Errorf("sweep never-bound auth-key batch: delete keys: %w", err)
 			}
@@ -703,7 +703,7 @@ func (s *Store) SweepNeverBoundAuthKeys(ctx context.Context, idleWindow, maxAge,
 	}
 }
 
-func rollbackNeverBoundAuthKeySweepBatch(tx pgx.Tx, operationErr error) error {
+func rollbackNeverBoundAuthKeySweepBatch(tx Tx, operationErr error) error {
 	rollbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if rollbackErr := tx.Rollback(rollbackCtx); rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
@@ -734,7 +734,7 @@ func (s *Store) ResetAuthorizations(ctx context.Context, ownerID, callerKeyID in
 		return nil, ErrAuthKeyUnauthorized
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("reset authorizations: begin transaction: %w", err)
 	}
@@ -745,7 +745,7 @@ func (s *Store) ResetAuthorizations(ctx context.Context, ownerID, callerKeyID in
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", ownerID); err != nil {
 		return nil, fmt.Errorf("reset authorizations: lock owner: %w", err)
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err := qtx.LockAuthKeyForResetAuthorization(ctx, db.LockAuthKeyForResetAuthorizationParams{
 		CallerID: callerKeyID,
 		OwnerID:  &ownerID,
@@ -791,7 +791,7 @@ func (s *Store) ResetAuthorizations(ctx context.Context, ownerID, callerKeyID in
 	return removedBound, nil
 }
 
-func commitAuthKeyRevocation(ctx context.Context, tx pgx.Tx, operation string) error {
+func commitAuthKeyRevocation(ctx context.Context, tx Tx, operation string) error {
 	if err := ctx.Err(); err != nil {
 		rollbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

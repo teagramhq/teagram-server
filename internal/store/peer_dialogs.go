@@ -59,7 +59,7 @@ func SetPeerDialogsSnapshotHook(s *Store, fn func()) { s.peerDialogsSnapshotHook
 // User peers from that set may receive a public profile by the validated hash;
 // user ids derived from selected dialog rows remain subject to live entitlement.
 func (s *Store) PeerDialogsSnapshot(ctx context.Context, ownerID int64, peers []PeerDialogKey) (PeerDialogsSnapshot, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -77,7 +77,7 @@ func (s *Store) PeerDialogsSnapshot(ctx context.Context, ownerID int64, peers []
 	return snapshot, nil
 }
 
-func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx pgx.Tx, ownerID int64, peers []PeerDialogKey, includeMembershipOnlyChats bool) (PeerDialogsSnapshot, error) {
+func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx Tx, ownerID int64, peers []PeerDialogKey, includeMembershipOnlyChats bool) (PeerDialogsSnapshot, error) {
 	snapshot := PeerDialogsSnapshot{
 		CloudDrafts:       map[PeerDialogKey]CloudDraft{},
 		Users:             map[int64]User{},
@@ -94,7 +94,7 @@ func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx pgx.Tx, ownerID 
 	if s.peerDialogsSnapshotHook != nil {
 		s.peerDialogsSnapshotHook()
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	userIDs, chatIDs, channelIDs := peerIDLists(peers)
 	dialogRows, err := qtx.PeerDialogsForOwner(ctx, db.PeerDialogsForOwnerParams{

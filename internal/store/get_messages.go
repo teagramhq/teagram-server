@@ -65,7 +65,7 @@ func (s *Store) MessagesForLookupSnapshot(ctx context.Context, ownerID int64, lo
 		return snapshot, nil
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -73,7 +73,7 @@ func (s *Store) MessagesForLookupSnapshot(ctx context.Context, ownerID int64, lo
 		return snapshot, fmt.Errorf("begin messages read snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	sourceRows, err := qtx.MessagesByOwnerLocalIDs(ctx, db.MessagesByOwnerLocalIDsParams{
 		OwnerID:  ownerID,
@@ -221,7 +221,7 @@ func emptyMessagesReadSnapshot(resultCount int) MessagesReadSnapshot {
 	}
 }
 
-func (s *Store) hydrateMessagesReadSnapshot(ctx context.Context, qtx *db.Queries, ownerID int64, messages []Message, snapshot *MessagesReadSnapshot) error {
+func (s *Store) hydrateMessagesReadSnapshot(ctx context.Context, qtx Querier, ownerID int64, messages []Message, snapshot *MessagesReadSnapshot) error {
 	if len(messages) == 0 {
 		return nil
 	}

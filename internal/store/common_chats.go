@@ -37,7 +37,7 @@ func (s *Store) CommonChatsForUsers(ctx context.Context, viewerID, targetID, max
 		return CommonChatsPage{}, errors.New("common chats: limit must be positive")
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -45,7 +45,7 @@ func (s *Store) CommonChatsForUsers(ctx context.Context, viewerID, targetID, max
 		return CommonChatsPage{}, fmt.Errorf("begin common chats snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	rows, err := qtx.CommonChatsForUsers(ctx, db.CommonChatsForUsersParams{
 		ViewerID: viewerID,
 		TargetID: targetID,

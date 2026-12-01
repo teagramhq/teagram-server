@@ -138,12 +138,12 @@ func (s *Store) IssueInvite(ctx context.Context, handle string, lifetimes ...tim
 		return RegistrationInvite{}, "", err
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return RegistrationInvite{}, "", fmt.Errorf("issue invite: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	if _, err := qtx.ExpireRegistrationInvite(ctx, handle); err != nil {
 		return RegistrationInvite{}, "", fmt.Errorf("issue invite: expire old row: %w", err)
@@ -189,12 +189,12 @@ func (s *Store) IssueUserInvite(ctx context.Context, inviterUserID int64, lifeti
 		return RegistrationInvite{}, "", fmt.Errorf("issue user invite: random secret: %w", err)
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return RegistrationInvite{}, "", fmt.Errorf("issue user invite: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	row, err := s.q.WithTx(tx).InsertUserRegistrationInvite(ctx, db.InsertUserRegistrationInviteParams{
+	row, err := s.queriesForTx(tx).InsertUserRegistrationInvite(ctx, db.InsertUserRegistrationInviteParams{
 		InviterUserID: &inviterUserID,
 		SecretDigest:  digest,
 		LifetimeUs:    lifetime.Microseconds(),
@@ -223,7 +223,7 @@ func (s *Store) CreateUserInvite(ctx context.Context, inviterUserID int64, quota
 		return RegistrationInvite{}, "", ErrUserInviteMinimumAgeInvalid
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return RegistrationInvite{}, "", fmt.Errorf("create user invite: begin: %w", err)
 	}
@@ -231,7 +231,7 @@ func (s *Store) CreateUserInvite(ctx context.Context, inviterUserID int64, quota
 	if err := lockOwners(ctx, tx, inviterUserID); err != nil {
 		return RegistrationInvite{}, "", fmt.Errorf("create user invite: lock inviter: %w", err)
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	accountAge, err := qtx.UserInviteAccountAge(ctx, inviterUserID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RegistrationInvite{}, "", ErrInviteInviterInvalid
@@ -300,12 +300,12 @@ func (s *Store) ListUserInvites(ctx context.Context, inviterUserID int64) ([]Reg
 	if inviterUserID <= 0 {
 		return nil, 0, nil, ErrInviteInviterInvalid
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, 0, nil, fmt.Errorf("list user invites: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	usage, err := qtx.UserInviteUsage(ctx, inviterUserID)
 	if err != nil {
 		return nil, 0, nil, fmt.Errorf("list user invites: usage: %w", err)
@@ -372,7 +372,7 @@ func inviteLifetime(lifetimes []time.Duration) (time.Duration, error) {
 // semantic failures return ErrInviteInvalid. The digest lookup and decision
 // run in a transaction with the row lock, and expiry uses PostgreSQL time.
 func (s *Store) VerifyInvite(ctx context.Context, handle, secret string) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("verify invite: begin: %w", err)
 	}
@@ -387,9 +387,9 @@ func (s *Store) VerifyInvite(ctx context.Context, handle, secret string) error {
 	return nil
 }
 
-func (s *Store) registrationInviteBySecretDigestForUpdate(ctx context.Context, tx pgx.Tx, handle, secret string) (db.RegistrationInviteBySecretDigestForUpdateRow, error) {
+func (s *Store) registrationInviteBySecretDigestForUpdate(ctx context.Context, tx Tx, handle, secret string) (db.RegistrationInviteBySecretDigestForUpdateRow, error) {
 	digest := sha256.Sum256([]byte(secret))
-	return s.q.WithTx(tx).RegistrationInviteBySecretDigestForUpdate(ctx, db.RegistrationInviteBySecretDigestForUpdateParams{
+	return s.queriesForTx(tx).RegistrationInviteBySecretDigestForUpdate(ctx, db.RegistrationInviteBySecretDigestForUpdateParams{
 		Handle:       strings.ToLower(handle),
 		SecretDigest: digest[:],
 	})
@@ -421,7 +421,8 @@ func (s *Store) ConsumeInviteForUser(ctx context.Context, tx pgx.Tx, handle, sec
 	if tx == nil {
 		return ErrInviteTransactionRequired
 	}
-	row, err := s.registrationInviteBySecretDigestForUpdate(ctx, tx, handle, secret)
+	storeTx := Tx(tx)
+	row, err := s.registrationInviteBySecretDigestForUpdate(ctx, storeTx, handle, secret)
 	if err != nil {
 		return fmt.Errorf("consume invite: load: %w", err)
 	}
@@ -431,7 +432,7 @@ func (s *Store) ConsumeInviteForUser(ctx context.Context, tx pgx.Tx, handle, sec
 	if row.Handle == nil && redeemerUserID <= 0 {
 		return ErrInviteInvalid
 	}
-	return consumeLockedRegistrationInvite(ctx, s.q.WithTx(tx), row, redeemerUserID)
+	return consumeLockedRegistrationInvite(ctx, s.queriesForTx(storeTx), row, redeemerUserID)
 }
 
 func inviteAcceptsHandle(row db.RegistrationInviteBySecretDigestForUpdateRow, handle, secret string, allowUserInvites bool, userInviteQuota int) bool {
@@ -445,7 +446,7 @@ func inviteAcceptsHandle(row db.RegistrationInviteBySecretDigestForUpdateRow, ha
 	return row.InviterUserID != nil && *row.InviterUserID > 0 && allowUserInvites && userInviteQuota > 0 && !row.OperatorHandleReserved
 }
 
-func consumeLockedRegistrationInvite(ctx context.Context, qtx *db.Queries, row db.RegistrationInviteBySecretDigestForUpdateRow, redeemerUserID int64) error {
+func consumeLockedRegistrationInvite(ctx context.Context, qtx Querier, row db.RegistrationInviteBySecretDigestForUpdateRow, redeemerUserID int64) error {
 	var redeemerID *int64
 	if redeemerUserID > 0 {
 		redeemerID = &redeemerUserID
@@ -469,12 +470,12 @@ func consumeLockedRegistrationInvite(ctx context.Context, qtx *db.Queries, row d
 // the same decision boundary as ConsumeInvite: whichever operation acquires
 // that lock first wins, and the loser observes the terminal state.
 func (s *Store) RevokeInvite(ctx context.Context, id int64) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("revoke invite: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err := qtx.LockRegistrationInvite(ctx, id); errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	} else if err != nil {

@@ -82,7 +82,7 @@ func (s *Store) RenewLimitLease(ctx context.Context, lease *LimitLease, ttl time
 		return fmt.Errorf("renew limit lease %q: ttl must be positive", lease.Surface)
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("renew limit lease %q: begin: %w", lease.Surface, err)
 	}
@@ -96,7 +96,7 @@ func (s *Store) RenewLimitLease(ctx context.Context, lease *LimitLease, ttl time
 		return fmt.Errorf("renew limit lease %q: advisory lock: %w", lease.Surface, err)
 	}
 
-	rows, err := s.q.WithTx(tx).RenewServerLimitLease(ctx, db.RenewServerLimitLeaseParams{
+	rows, err := s.queriesForTx(tx).RenewServerLimitLease(ctx, db.RenewServerLimitLeaseParams{
 		LeaseID:   lease.ID[:],
 		SubjectID: lease.SubjectID,
 		Surface:   lease.Surface,
@@ -122,7 +122,7 @@ func (s *Store) tryAcquireLimitLeaseOnce(
 	ttl time.Duration,
 	id [16]byte,
 ) (*LimitLease, *RateLimitResult, bool, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("acquire limit lease %q: begin: %w", surface, err)
 	}
@@ -136,7 +136,7 @@ func (s *Store) tryAcquireLimitLeaseOnce(
 		return nil, nil, false, fmt.Errorf("acquire limit lease %q: advisory lock: %w", surface, err)
 	}
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if err := qtx.DeleteExpiredServerLimitLeasesForSubject(ctx, db.DeleteExpiredServerLimitLeasesForSubjectParams{
 		SubjectID: subjectID,
 		Surface:   surface,
@@ -197,7 +197,7 @@ func (s *Store) ReleaseLimitLease(ctx context.Context, lease *LimitLease) error 
 	if lease == nil {
 		return nil
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("release limit lease %q: begin: %w", lease.Surface, err)
 	}
@@ -209,7 +209,7 @@ func (s *Store) ReleaseLimitLease(ctx context.Context, lease *LimitLease) error 
 	); err != nil {
 		return fmt.Errorf("release limit lease %q: advisory lock: %w", lease.Surface, err)
 	}
-	if _, err := s.q.WithTx(tx).DeleteServerLimitLease(ctx, db.DeleteServerLimitLeaseParams{
+	if _, err := s.queriesForTx(tx).DeleteServerLimitLease(ctx, db.DeleteServerLimitLeaseParams{
 		LeaseID:   lease.ID[:],
 		SubjectID: lease.SubjectID,
 		Surface:   lease.Surface,

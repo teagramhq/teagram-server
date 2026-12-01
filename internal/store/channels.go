@@ -258,7 +258,7 @@ func randomChannelID() (int64, error) {
 // channels_pkey violation is a collision — any other unique violation is a real
 // error and is returned, not retried. Exhausting channelIDAttempts is likewise
 // an error: the sequence is never the answer to a draw that will not land.
-func (s *Store) insertChannel(ctx context.Context, tx pgx.Tx, p db.InsertChannelParams) (db.Channel, error) {
+func (s *Store) insertChannel(ctx context.Context, tx Tx, p db.InsertChannelParams) (db.Channel, error) {
 	var last error
 	for range channelIDAttempts {
 		id, err := s.newChannelID()
@@ -267,11 +267,11 @@ func (s *Store) insertChannel(ctx context.Context, tx pgx.Tx, p db.InsertChannel
 		}
 		p.ID = id
 
-		sp, err := tx.Begin(ctx)
+		sp, err := beginPostgresSavepoint(ctx, tx)
 		if err != nil {
 			return db.Channel{}, fmt.Errorf("channel id savepoint: %w", err)
 		}
-		row, err := s.q.WithTx(sp).InsertChannel(ctx, p)
+		row, err := s.queriesForTx(sp).InsertChannel(ctx, p)
 		if err == nil {
 			if err = sp.Commit(ctx); err != nil {
 				return db.Channel{}, fmt.Errorf("release channel id savepoint: %w", err)
@@ -311,12 +311,12 @@ func (s *Store) CreateChannel(ctx context.Context, creatorID int64, title, about
 // account lock covers the count and inserts so they are atomic with other
 // admission paths.
 func (s *Store) CreateChannelWithServiceMessage(ctx context.Context, creatorID int64, title, about string, megagroup bool) (Channel, ChannelMessage, int, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Channel{}, ChannelMessage{}, 0, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if err = lockOwners(ctx, tx, creatorID); err != nil {
 		return Channel{}, ChannelMessage{}, 0, fmt.Errorf("lock channel cap owner: %w", err)
 	}
@@ -407,7 +407,7 @@ type ChannelViewerSnapshot struct {
 // membership rows from that same snapshot; banned members receive no photo.
 func (s *Store) hydrateCurrentChannelPhotos(
 	ctx context.Context,
-	q *db.Queries,
+	q Querier,
 	channels []Channel,
 	members map[int64]ChannelMember,
 ) error {
@@ -443,12 +443,12 @@ func (s *Store) ChannelsForViewer(ctx context.Context, channelIDs []int64, viewe
 	if len(ids) == 0 || viewerID <= 0 {
 		return []ChannelViewerSnapshot{}, nil
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, fmt.Errorf("begin channel viewer snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	rows, err := qtx.ChannelsByIDs(ctx, ids)
 	if err != nil {
@@ -619,12 +619,12 @@ func (s *Store) CreateChannelInvite(ctx context.Context, channelID, creatorID in
 		return "", fmt.Errorf("invite hash: %w", err)
 	}
 	hash := base64.RawURLEncoding.EncodeToString(buf[:])
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return "", fmt.Errorf("begin channel invite: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	channel, err := qtx.LockChannel(ctx, channelID)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -705,12 +705,12 @@ func (s *Store) RevokeChannelInvite(ctx context.Context, hash string, channelID 
 // probeable. ErrChannelFull and ErrTooManyChannels may be distinct because they
 // are only reachable with a hash the caller already holds.
 func (s *Store) JoinChannelByInvite(ctx context.Context, hash string, userID int64) (Channel, ChannelMember, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Channel{}, ChannelMember{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	invite, err := qtx.ChannelInviteByHash(ctx, hash)
 	switch {
@@ -864,12 +864,12 @@ func (s *Store) AddChannelMembersWithRateLimit(
 func (s *Store) addChannelMembers(
 	ctx context.Context, channelID, callerID int64, targetIDs []int64, budget RateLimitConfig,
 ) ([]int64, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	member, err := qtx.IsChannelMember(ctx, db.IsChannelMemberParams{ChannelID: channelID, UserID: callerID})
 	if err != nil {
@@ -1018,7 +1018,7 @@ func (s *Store) addChannelMembers(
 // it and must roll back or commit.
 func (s *Store) beginChannelMutation(
 	ctx context.Context, channelID, callerID, targetID int64,
-) (pgx.Tx, *db.Queries, db.ChannelParticipant, db.ChannelParticipant, error) {
+) (Tx, Querier, db.ChannelParticipant, db.ChannelParticipant, error) {
 	var none db.ChannelParticipant
 
 	// Self as target is rejected on both methods unconditionally: LeaveChannel is
@@ -1027,12 +1027,12 @@ func (s *Store) beginChannelMutation(
 		return nil, nil, none, none, ErrNotMember
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, nil, none, none, fmt.Errorf("begin: %w", err)
 	}
-	qtx := s.q.WithTx(tx)
-	fail := func(e error) (pgx.Tx, *db.Queries, db.ChannelParticipant, db.ChannelParticipant, error) {
+	qtx := s.queriesForTx(tx)
+	fail := func(e error) (Tx, Querier, db.ChannelParticipant, db.ChannelParticipant, error) {
 		_ = tx.Rollback(ctx) //nolint:errcheck // best effort on the error path
 		return nil, nil, none, none, e
 	}
@@ -1178,16 +1178,16 @@ func (s *Store) SetChannelRoleWithRights(
 // edit cannot race a metadata write.
 func (s *Store) beginChannelInfoMutation(
 	ctx context.Context, channelID, callerID int64,
-) (pgx.Tx, *db.Queries, db.Channel, error) {
+) (Tx, Querier, db.Channel, error) {
 	if channelID <= 0 || callerID <= 0 {
 		return nil, nil, db.Channel{}, ErrNotMember
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, nil, db.Channel{}, fmt.Errorf("begin channel info mutation: %w", err)
 	}
-	qtx := s.q.WithTx(tx)
-	fail := func(e error) (pgx.Tx, *db.Queries, db.Channel, error) {
+	qtx := s.queriesForTx(tx)
+	fail := func(e error) (Tx, Querier, db.Channel, error) {
 		_ = tx.Rollback(ctx) //nolint:errcheck // best effort on the error path
 		return nil, nil, db.Channel{}, e
 	}
@@ -1375,12 +1375,12 @@ func (s *Store) SetChannelSignatures(
 func (s *Store) SetChannelPreHistoryHidden(
 	ctx context.Context, channelID, callerID int64, enabled bool,
 ) (Channel, ChannelMember, bool, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Channel{}, ChannelMember{}, false, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	locked, err := qtx.LockChannel(ctx, channelID)
 	if err != nil {
@@ -1592,12 +1592,12 @@ func (s *Store) SetChannelBan(
 func (s *Store) SetChannelDefaultBannedRights(
 	ctx context.Context, channelID, callerID int64, rights []string,
 ) (channel Channel, changed bool, err error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Channel{}, false, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Filter outsiders before they take the row lock; the locked read below is
 	// still the authorization decision because membership can change after this.
@@ -1658,12 +1658,12 @@ func (s *Store) SetChannelSlowMode(
 	channelID, callerID int64,
 	seconds int16,
 ) (channel Channel, changed bool, err error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Channel{}, false, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Filter outsiders before they take the row lock. The locked membership read
 	// below remains authoritative because removal or demotion can race this check.
@@ -1732,12 +1732,12 @@ func (s *Store) SetChannelSlowMode(
 // serializes their current-membership check without introducing a reverse lock
 // edge against channel mutations.
 func (s *Store) LeaveChannel(ctx context.Context, channelID, userID int64) (bool, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	if _, err = qtx.LockChannel(ctx, channelID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1787,12 +1787,12 @@ func (s *Store) DeleteChannel(ctx context.Context, channelID, callerID int64) ([
 	if channelID <= 0 || callerID <= 0 {
 		return nil, ErrNotMember
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin channel delete: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	channel, err := qtx.ChannelByID(ctx, channelID)
 	switch {
@@ -1948,7 +1948,7 @@ type AdminedPublicChannel struct {
 // authoritative usernames row, and the participant predicate scopes the
 // result to this account.
 func (s *Store) AdminedPublicChannels(ctx context.Context, userID int64) ([]AdminedPublicChannel, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -1956,7 +1956,7 @@ func (s *Store) AdminedPublicChannels(ctx context.Context, userID int64) ([]Admi
 		return nil, fmt.Errorf("begin admined public channels snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	rows, err := qtx.AdminedPublicChannels(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("admined public channels: %w", err)
@@ -2119,7 +2119,7 @@ func (s *Store) SearchPublicChannels(ctx context.Context, query string, limit in
 func (s *Store) SearchMemberChannels(
 	ctx context.Context, viewerID int64, query string, limit int32,
 ) ([]MemberChannelMatch, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -2127,7 +2127,7 @@ func (s *Store) SearchMemberChannels(
 		return nil, fmt.Errorf("begin member channel search snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	channelIDs, err := qtx.MemberChannelIDs(ctx, viewerID)
 	if err != nil {
@@ -2213,7 +2213,7 @@ func (s *Store) ChannelDialogsForUser(ctx context.Context, userID int64) ([]Chan
 // ChannelDialogsForUserWithPins optionally excludes active default-folder pins
 // before the first-page channel block is assembled.
 func (s *Store) ChannelDialogsForUserWithPins(ctx context.Context, userID int64, excludePinned bool) ([]ChannelDialogRow, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -2221,7 +2221,7 @@ func (s *Store) ChannelDialogsForUserWithPins(ctx context.Context, userID int64,
 		return nil, fmt.Errorf("begin channel dialogs snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	rows, err := qtx.ChannelDialogsForUser(ctx, db.ChannelDialogsForUserParams{UserID: userID, ExcludePinned: excludePinned})
 	if err != nil {
 		return nil, fmt.Errorf("channel dialogs for user: %w", err)
@@ -2375,12 +2375,12 @@ type ChannelPinChange struct {
 // channel row lock.
 // ErrMessageInvalid when pinnedID names a post that does not exist or is deleted.
 func (s *Store) SetChannelPinnedMessage(ctx context.Context, channelID, callerID int64, pinnedID *int32) (ch Channel, change ChannelPinChange, err error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Channel{}, ChannelPinChange{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Early reject, ahead of the channels row lock. Same filter pattern as
 	// beginChannelMutation: turns away a caller who was never a member, and the
@@ -2523,12 +2523,12 @@ const ChannelUsernameChangeWindow = 24 * time.Hour
 // collapses to ErrNotMember. A distinguishable rejection turns the refusal into
 // an existence oracle for every id an attacker can name.
 func (s *Store) JoinChannelByUsername(ctx context.Context, channelID, userID int64) (Channel, ChannelMember, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Channel{}, ChannelMember{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	channel, err := qtx.LockChannel(ctx, channelID)
 	switch {
@@ -2650,7 +2650,7 @@ func (s *Store) JoinChannelByUsername(ctx context.Context, channelID, userID int
 // Returns ErrUsernameOccupied when the handle is already taken.
 // Returns ErrUsernameFloodWait when the per-channel rate limit is exceeded.
 func (s *Store) EditChannelUsername(ctx context.Context, channelID, callerID int64, username string) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
@@ -2662,7 +2662,7 @@ func (s *Store) EditChannelUsername(ctx context.Context, channelID, callerID int
 		return fmt.Errorf("advisory lock: %w", err)
 	}
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Lock the channel row and check membership/role under it.
 	lockedChannel, err := qtx.LockChannel(ctx, channelID)

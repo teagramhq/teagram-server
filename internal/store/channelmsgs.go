@@ -45,7 +45,7 @@ func requireChannelStateCapacity(channelID, pts, nextLocalID, ptsAdvances, local
 	return nil
 }
 
-func bumpChannelState(ctx context.Context, q *db.Queries, channelID int64) (db.BumpChannelStateRow, error) {
+func bumpChannelState(ctx context.Context, q Querier, channelID int64) (db.BumpChannelStateRow, error) {
 	row, err := q.BumpChannelState(ctx, channelID)
 	if err == nil {
 		return row, nil
@@ -53,7 +53,7 @@ func bumpChannelState(ctx context.Context, q *db.Queries, channelID int64) (db.B
 	return row, classifyChannelStateBumpError(ctx, q, channelID, err, true)
 }
 
-func bumpChannelPtsOnly(ctx context.Context, q *db.Queries, channelID int64) (int64, error) {
+func bumpChannelPtsOnly(ctx context.Context, q Querier, channelID int64) (int64, error) {
 	pts, err := q.BumpChannelPtsOnly(ctx, channelID)
 	if err == nil {
 		return pts, nil
@@ -61,7 +61,7 @@ func bumpChannelPtsOnly(ctx context.Context, q *db.Queries, channelID int64) (in
 	return pts, classifyChannelStateBumpError(ctx, q, channelID, err, false)
 }
 
-func classifyChannelStateBumpError(ctx context.Context, q *db.Queries, channelID int64, cause error, needsLocalID bool) error {
+func classifyChannelStateBumpError(ctx context.Context, q Querier, channelID int64, cause error, needsLocalID bool) error {
 	if !errors.Is(cause, pgx.ErrNoRows) {
 		return cause
 	}
@@ -249,12 +249,12 @@ func (s *Store) DeleteChannelMessages(ctx context.Context, channelID, userID int
 	if channelID == 0 || userID == 0 {
 		return 0, 0, ErrNotMember
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, 0, fmt.Errorf("begin channel message delete: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	state, err := qtx.LockChannelState(ctx, channelID)
 	switch {
@@ -316,7 +316,7 @@ func (s *Store) DeleteChannelMessages(ctx context.Context, channelID, userID int
 }
 
 func tombstoneChannelMessages(
-	ctx context.Context, qtx *db.Queries, channelID, pts, nextLocalID int64, localIDs []int64,
+	ctx context.Context, qtx Querier, channelID, pts, nextLocalID int64, localIDs []int64,
 ) (int, int, error) {
 	if err := requireChannelStateCapacity(channelID, pts, nextLocalID, int64(len(localIDs)), 0); err != nil {
 		return 0, 0, err
@@ -366,12 +366,12 @@ const DeletedChannelPostTombstoneBatch = 1000
 // resumable cleanup retires its stored post rows and allows the existing media
 // eraser to observe the dropped references.
 func (s *Store) SweepDeletedChannelPosts(ctx context.Context) (int, bool, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, false, fmt.Errorf("begin deleted channel post sweep: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	job, err := qtx.NextChannelDeletionJob(ctx)
 	switch {
@@ -438,7 +438,7 @@ func (s *Store) SweepDeletedChannelPosts(ctx context.Context) (int, bool, error)
 
 // newChannelPostPts returns the pts at which the channel's localID entered the
 // log. Same contract as newMessagePts, including ErrPtsUnknown.
-func newChannelPostPts(ctx context.Context, q *db.Queries, channelID, localID int64) (int, error) {
+func newChannelPostPts(ctx context.Context, q Querier, channelID, localID int64) (int, error) {
 	pts, err := q.NewChannelPostPts(ctx, db.NewChannelPostPtsParams{ChannelID: channelID, LocalID: localID})
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -566,12 +566,12 @@ func (s *Store) ChannelPhotoRetryAs(
 		return ChannelMessage{}, 0, false, nil
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return ChannelMessage{}, 0, false, fmt.Errorf("begin channel photo retry: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Same shape as the post transaction: an early reject that decides nothing
 	// but keeps an outsider from probing random ids at all, then the
@@ -621,12 +621,12 @@ func (s *Store) ChannelStickerRetryAs(
 	if stickerDocumentID == 0 {
 		return ChannelMessage{}, 0, false, ErrMediaInvalid
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return ChannelMessage{}, 0, false, fmt.Errorf("begin channel sticker retry: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err = checkPostRights(ctx, qtx, channelID, fromID); err != nil {
 		return ChannelMessage{}, 0, false, err
 	}
@@ -787,12 +787,12 @@ func (s *Store) ChannelTextMessageRetryAs(
 		return ChannelMessage{}, 0, false, nil
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return ChannelMessage{}, 0, false, fmt.Errorf("begin channel text retry: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Reject before EnsureChannelState so an absent or unauthorized channel
 	// cannot be distinguished by probing a random id.
@@ -843,12 +843,12 @@ func (s *Store) ChannelPollRetryAs(
 		return ChannelMessage{}, poll, 0, false, nil
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return ChannelMessage{}, poll, 0, false, fmt.Errorf("begin channel poll retry: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Match PostChannelPollAs: reject outsiders before EnsureChannelState, then
 	// repeat the authorization check under the channel state lock before reading
@@ -893,12 +893,12 @@ func (s *Store) postChannelMessage(
 		return ChannelMessage{}, 0, false, ErrMediaInvalid
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return ChannelMessage{}, 0, false, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Early reject, ahead of EnsureChannelState. It decides nothing — the
 	// authoritative check is the identical call under the row lock below — but
@@ -1141,7 +1141,7 @@ func (s *Store) postChannelMessage(
 	return message, int(b.Pts), false, nil
 }
 
-func channelPostAuthorName(ctx context.Context, qtx *db.Queries, userID int64) (string, error) {
+func channelPostAuthorName(ctx context.Context, qtx Querier, userID int64) (string, error) {
 	user, err := qtx.UserByID(ctx, userID)
 	if err != nil {
 		return "", fmt.Errorf("read channel post author: %w", err)
@@ -1151,7 +1151,7 @@ func channelPostAuthorName(ctx context.Context, qtx *db.Queries, userID int64) (
 }
 
 func channelMessageRetry(
-	ctx context.Context, qtx *db.Queries, channelID, fromID, randomID int64, pollResult *Poll, textOnly, photoRetry bool, stickerDocumentID *int64,
+	ctx context.Context, qtx Querier, channelID, fromID, randomID int64, pollResult *Poll, textOnly, photoRetry bool, stickerDocumentID *int64,
 ) (ChannelMessage, int, bool, error) {
 	existing, err := channelMessageRowByRandomID(ctx, qtx, channelID, randomID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1232,7 +1232,7 @@ func channelMessageRetry(
 	return message, pts, true, nil
 }
 
-func channelMessageRowByRandomID(ctx context.Context, qtx *db.Queries, channelID, randomID int64) (db.ChannelMessageByRandomIDRow, error) {
+func channelMessageRowByRandomID(ctx context.Context, qtx Querier, channelID, randomID int64) (db.ChannelMessageByRandomIDRow, error) {
 	row, err := qtx.ChannelMessageByRandomID(ctx, db.ChannelMessageByRandomIDParams{
 		ChannelID: channelID, RandomID: randomID,
 	})
@@ -1257,7 +1257,7 @@ func channelMessageRowByRandomID(ctx context.Context, qtx *db.Queries, channelID
 // demotion that commits while an upload is being assembled must be seen by the
 // authoritative check, so the check cannot settle for a snapshot read.
 // Polls already took this lock; photos inherit it.
-func checkChannelMediaPostRights(ctx context.Context, qtx *db.Queries, channelID, fromID int64) (int, error) {
+func checkChannelMediaPostRights(ctx context.Context, qtx Querier, channelID, fromID int64) (int, error) {
 	row, err := qtx.ChannelPollParticipantForUpdate(ctx, db.ChannelPollParticipantForUpdateParams{
 		ChannelID: channelID,
 		UserID:    fromID,
@@ -1291,7 +1291,7 @@ func checkChannelMediaPostRights(ctx context.Context, qtx *db.Queries, channelID
 // Default message restrictions are checked after the dedup read so a committed
 // retry remains idempotent. Every rejection here is ErrNotMember; see
 // PostChannelMessageAs for why they are not distinguishable.
-func checkPostRights(ctx context.Context, qtx *db.Queries, channelID, fromID int64) (int, error) {
+func checkPostRights(ctx context.Context, qtx Querier, channelID, fromID int64) (int, error) {
 	row, err := qtx.ChannelParticipantByUser(ctx, db.ChannelParticipantByUserParams{
 		ChannelID: channelID, UserID: fromID,
 	})
@@ -1454,7 +1454,7 @@ func (s *Store) ChannelHistoryWithOffset(
 	channelID, ownerID, offsetID, offsetDate, addOffset, maxID, minID int64,
 	limit int,
 ) ([]ChannelMessage, int, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -1462,7 +1462,7 @@ func (s *Store) ChannelHistoryWithOffset(
 		return nil, 0, fmt.Errorf("begin channel history snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	countRow, err := qtx.CountChannelHistory(ctx, db.CountChannelHistoryParams{
 		ChannelID: channelID,
@@ -1690,7 +1690,7 @@ func (s *Store) SearchFilteredChannelPosts(
 	default:
 		return nil, 0, fmt.Errorf("unsupported channel media search filter %d", filter)
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -1698,7 +1698,7 @@ func (s *Store) SearchFilteredChannelPosts(
 		return nil, 0, fmt.Errorf("begin filtered channel search snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if hook := s.filteredChannelSearchSnapshotHook; hook != nil {
 		hook()
 	}

@@ -34,12 +34,12 @@ func (s *Store) AdmitUsernameWithMetadata(ctx context.Context, handle, phoneCode
 func (s *Store) AdmitUsernameWithInvitePolicy(ctx context.Context, handle, phoneCodeHash string, authKeyID int64, firstName, lastName string, invitePolicy InviteAdmissionPolicy, metadata AuthorizationMetadata) (User, error) {
 	handle = strings.ToLower(handle)
 	metadataParams := s.authorizationMetadataParams(metadata)
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return User{}, fmt.Errorf("admit username: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Serialize all attempts for the connection key before reading any handle,
 	// invite, or code-dependent state. A pending password challenge is allowed

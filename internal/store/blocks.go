@@ -41,7 +41,7 @@ func (s *Store) BlockUser(ctx context.Context, blockerID, blockedID int64) (chan
 	if !validBlockIDs(blockerID, blockedID) {
 		return false, ErrInvalidBlock
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin: %w", err)
 	}
@@ -49,7 +49,7 @@ func (s *Store) BlockUser(ctx context.Context, blockerID, blockedID int64) (chan
 	if err := lockOwners(ctx, tx, blockerID, blockedID); err != nil {
 		return false, err
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	inputsByViewer, err := lastSeenPrivacyInputsForViewers(ctx, qtx, blockerID, []int64{blockedID})
 	if err != nil {
 		return false, fmt.Errorf("evaluate status access before blocking user: %w", err)
@@ -84,7 +84,7 @@ func (s *Store) UnblockUser(ctx context.Context, blockerID, blockedID int64) (ch
 	if !validBlockIDs(blockerID, blockedID) {
 		return false, ErrInvalidBlock
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin: %w", err)
 	}
@@ -92,7 +92,7 @@ func (s *Store) UnblockUser(ctx context.Context, blockerID, blockedID int64) (ch
 	if err := lockOwners(ctx, tx, blockerID, blockedID); err != nil {
 		return false, err
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	inputsByViewer, err := lastSeenPrivacyInputsForViewers(ctx, qtx, blockerID, []int64{blockedID})
 	if err != nil {
 		return false, fmt.Errorf("evaluate status access before unblocking user: %w", err)
@@ -128,7 +128,7 @@ func (s *Store) UnblockUser(ctx context.Context, blockerID, blockedID int64) (ch
 // stored answer. ErrYouBlockedUser when the sender blocked the recipient, which
 // is checked first so a mutual block reads the sender's own state; withhold is
 // true when the recipient blocked the sender and must receive nothing.
-func withholdDirectSend(ctx context.Context, qtx *db.Queries, fromID, toID int64) (withhold bool, err error) {
+func withholdDirectSend(ctx context.Context, qtx Querier, fromID, toID int64) (withhold bool, err error) {
 	if fromID == toID {
 		return false, nil
 	}

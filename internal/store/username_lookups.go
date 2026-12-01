@@ -44,7 +44,7 @@ const UsernameLookupBurstLimit = 20
 // distinct handle count is verified against both limits. COUNT DISTINCT handles
 // dedup so retries of the same handle do not double-charge.
 func (s *Store) CheckAndChargeUsernameLookup(ctx context.Context, callerID int64, handle string) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
@@ -62,7 +62,7 @@ func (s *Store) CheckAndChargeUsernameLookup(ctx context.Context, callerID int64
 	// and commit uncounted.
 	now := time.Now()
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	windowCutoff := pgtype.Timestamptz{Time: now.Add(-UsernameLookupWindow), Valid: true}
 	burstCutoff := pgtype.Timestamptz{Time: now.Add(-UsernameLookupBurstWindow), Valid: true}
 

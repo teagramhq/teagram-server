@@ -129,7 +129,7 @@ func (s *Store) SaveUploadPart(ctx context.Context, userID, fileID int64, partIn
 	}
 	size := int64(len(payload))
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
@@ -138,7 +138,7 @@ func (s *Store) SaveUploadPart(ctx context.Context, userID, fileID int64, partIn
 	if err = lockOwners(ctx, tx, userID); err != nil {
 		return err
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	superseded, err := qtx.UpsertUploadPart(ctx, db.UpsertUploadPartParams{
 		UserID:    userID,
@@ -551,12 +551,12 @@ func (s *Store) retirePartRows(ctx context.Context, rows []db.DeleteUploadPartBy
 	if len(rows) == 0 {
 		return 0, nil
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	retired := make([]string, 0, len(rows))
 	for _, r := range rows {
 		n, err := qtx.DeleteUploadPartByKey(ctx, r)

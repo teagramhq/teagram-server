@@ -89,13 +89,13 @@ type FanOut struct {
 // The sender's copy is the zero Message when FromID is not among the recipients,
 // which happens only for a service message announcing its own sender's removal.
 func (s *Store) SendChatMessage(ctx context.Context, f FanOut) (sender Message, perOwner map[int64]int, dup bool, err error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Message{}, nil, false, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	sender, perOwner, dup, err = fanOut(ctx, tx, s.q.WithTx(tx), s.log, f)
+	sender, perOwner, dup, err = fanOut(ctx, tx, s.queriesForTx(tx), s.log, f)
 	if err != nil {
 		return Message{}, nil, false, err
 	}
@@ -113,12 +113,12 @@ func (s *Store) SendChatPollMessage(ctx context.Context, f FanOut, draft PollDra
 		return Message{}, nil, Poll{}, false, err
 	}
 	f.additionalCustomEmojiDocumentIDs = positiveCustomEmojiDocumentIDs(draft.DescriptionEntities)
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Message{}, nil, Poll{}, false, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	sender, perOwner, dup, err = fanOut(ctx, tx, qtx, s.log, f)
 	if err != nil {
 		return Message{}, nil, Poll{}, false, err
@@ -181,7 +181,7 @@ func (s *Store) SendChatPollMessage(ctx context.Context, f FanOut, draft PollDra
 // Action rather than on a RequireSenderMember field means no caller can open the
 // hole by forgetting to ask for it, at the cost of every future non-text action
 // owing its own in-transaction check.
-func fanOut(ctx context.Context, tx pgx.Tx, qtx *db.Queries, log *slog.Logger, f FanOut) (sender Message, perOwner map[int64]int, dup bool, err error) {
+func fanOut(ctx context.Context, tx Tx, qtx Querier, log *slog.Logger, f FanOut) (sender Message, perOwner map[int64]int, dup bool, err error) {
 	if f.ChatID == 0 || f.FromID == 0 {
 		return Message{}, nil, false, ErrMessageInvalid
 	}
@@ -457,7 +457,7 @@ func fanOut(ctx context.Context, tx pgx.Tx, qtx *db.Queries, log *slog.Logger, f
 // what does not stand is answering it quietly, hence the record. It names the
 // dedup key that reached here and both destinations, which is what an
 // investigation needs to tell a client bug from the id-space collision.
-func fanoutPts(ctx context.Context, qtx *db.Queries, log *slog.Logger, f FanOut, existing db.Message, owners []int64) (map[int64]int, error) {
+func fanoutPts(ctx context.Context, qtx Querier, log *slog.Logger, f FanOut, existing db.Message, owners []int64) (map[int64]int, error) {
 	if existing.FanoutID == 0 {
 		pts, err := ptsFor(ctx, qtx, owners)
 		if err != nil {
@@ -490,7 +490,7 @@ func fanoutPts(ctx context.Context, qtx *db.Queries, log *slog.Logger, f FanOut,
 }
 
 // ptsFor reads each owner's current pts without advancing it.
-func ptsFor(ctx context.Context, qtx *db.Queries, owners []int64) (map[int64]int, error) {
+func ptsFor(ctx context.Context, qtx Querier, owners []int64) (map[int64]int, error) {
 	out := make(map[int64]int, len(owners))
 	for _, owner := range owners {
 		st, err := qtx.GetState(ctx, owner)

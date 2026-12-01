@@ -27,7 +27,7 @@ func (s *Store) DeleteProfilePhotos(ctx context.Context, ownerID int64, fileIDs 
 	}
 	defer conn.Release()
 	defer func() { _ = tx.Rollback(context.Background()) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	live, err := qtx.LiveProfilePhotosForDeletion(ctx, db.LiveProfilePhotosForDeletionParams{
 		UserID: ownerID, FileIds: fileIDs,
@@ -117,7 +117,7 @@ func (s *Store) ClearCurrentProfilePhotoWithWait(
 	}
 	defer conn.Release()
 	defer func() { _ = tx.Rollback(context.Background()) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	if _, err := qtx.DeleteExpiredProfilePhotoDeleteOperations(ctx, ownerID); err != nil {
 		return fmt.Errorf("profile photo clear: expire old request receipts: %w", err)

@@ -139,12 +139,12 @@ func (s *Store) InitializeChannelPostSummaries(ctx context.Context, channelID in
 		return ErrChannelPostSummarySchemaMissing
 	}
 
-	markTx, err := s.pool.Begin(ctx)
+	markTx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin channel post summary readiness update: %w", err)
 	}
 	defer func() { _ = markTx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qmark := s.q.WithTx(markTx)
+	qmark := s.queriesForTx(markTx)
 	_, err = qmark.LockChannelStateForPostSummaryInitialization(ctx, channelID)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -159,12 +159,12 @@ func (s *Store) InitializeChannelPostSummaries(ctx context.Context, channelID in
 		return fmt.Errorf("commit channel post summary readiness update: %w", err)
 	}
 
-	populateTx, err := s.pool.Begin(ctx)
+	populateTx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin channel post summary initialization: %w", err)
 	}
 	defer func() { _ = populateTx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	if err = s.q.WithTx(populateTx).InitializeChannelPostSummaries(ctx, channelID); err != nil {
+	if err = s.queriesForTx(populateTx).InitializeChannelPostSummaries(ctx, channelID); err != nil {
 		return fmt.Errorf("initialize channel post summaries: %w", err)
 	}
 	if err = populateTx.Commit(ctx); err != nil {
@@ -181,7 +181,7 @@ func (s *Store) ChannelPostUnreadCount(ctx context.Context, channelID, viewerID,
 		return 0, errors.New("channel post unread count: IDs must be positive and marker nonnegative")
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -190,7 +190,7 @@ func (s *Store) ChannelPostUnreadCount(ctx context.Context, channelID, viewerID,
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	installed, err := channelPostSummarySchemaInstalled(ctx, qtx)
 	if err != nil {
 		return 0, fmt.Errorf("check channel post summary schema: %w", err)
@@ -267,12 +267,12 @@ func (s *Store) AdvanceChannelReadMarker(ctx context.Context, channelID, viewerI
 		return 0, ErrChannelPostSummarySchemaMissing
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin channel read marker update: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err = qtx.LockChannel(ctx, channelID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return 0, ErrNotMember
@@ -321,7 +321,7 @@ func (s *Store) AdvanceChannelReadMarker(ctx context.Context, channelID, viewerI
 	return next, nil
 }
 
-func channelPostSummarySchemaInstalled(ctx context.Context, q *db.Queries) (bool, error) {
+func channelPostSummarySchemaInstalled(ctx context.Context, q Querier) (bool, error) {
 	installed, err := q.ChannelPostSummarySchemaInstalled(ctx)
 	return installed != nil && *installed, err
 }
@@ -387,12 +387,12 @@ func (s *Store) InitializeChannelPostExpiringSummaries(ctx context.Context, batc
 }
 
 func (s *Store) initializeChannelPostExpiringSummaries(ctx context.Context, channelID int64) (bool, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin channel %d expiring summary rebuild: %w", channelID, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	rebuilt, err := s.q.WithTx(tx).InitializeChannelPostExpiringSummaries(ctx, channelID)
+	rebuilt, err := s.queriesForTx(tx).InitializeChannelPostExpiringSummaries(ctx, channelID)
 	if err != nil {
 		return false, fmt.Errorf("rebuild channel %d expiring summaries: %w", channelID, err)
 	}

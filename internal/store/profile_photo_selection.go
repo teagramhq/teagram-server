@@ -37,7 +37,7 @@ func (s *Store) SelectProfilePhoto(ctx context.Context, ownerID, fileID int64) (
 	defer conn.Release()
 	defer func() { _ = tx.Rollback(context.Background()) }() //nolint:errcheck // no-op after commit
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	state, err := qtx.LockProfilePhotoState(ctx, ownerID)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):

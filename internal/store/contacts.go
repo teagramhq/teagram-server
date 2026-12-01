@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
@@ -65,7 +63,7 @@ func (s *Store) AddContact(ctx context.Context, ownerID, contactID int64) (chang
 	if !validContactIDs(ownerID, contactID) {
 		return false, ErrInvalidContact
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin: %w", err)
 	}
@@ -73,7 +71,7 @@ func (s *Store) AddContact(ctx context.Context, ownerID, contactID int64) (chang
 	if err := lockOwners(ctx, tx, ownerID); err != nil {
 		return false, err
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	exists, err := qtx.ContactExists(ctx, db.ContactExistsParams{
 		OwnerID:   ownerID,
 		ContactID: contactID,
@@ -128,7 +126,7 @@ func (s *Store) RemoveContact(ctx context.Context, ownerID, contactID int64) (ch
 	if !validContactIDs(ownerID, contactID) {
 		return false, ErrInvalidContact
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin: %w", err)
 	}
@@ -136,7 +134,7 @@ func (s *Store) RemoveContact(ctx context.Context, ownerID, contactID int64) (ch
 	if err := lockOwners(ctx, tx, ownerID); err != nil {
 		return false, err
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	inputsByViewer, err := lastSeenPrivacyInputsForViewers(ctx, qtx, ownerID, []int64{contactID})
 	if err != nil {
 		return false, fmt.Errorf("evaluate status access before deleting contact: %w", err)
@@ -179,7 +177,7 @@ func (s *Store) RemoveContacts(ctx context.Context, ownerID int64, contactIDs []
 	if len(contactIDs) == 0 {
 		return false, nil
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin: %w", err)
 	}
@@ -187,7 +185,7 @@ func (s *Store) RemoveContacts(ctx context.Context, ownerID int64, contactIDs []
 	if err := lockOwners(ctx, tx, ownerID); err != nil {
 		return false, err
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	deletedContactIDs, err := contactIDsToDelete(ctx, tx, ownerID, contactIDs)
 	if err != nil {
 		return false, err
@@ -220,7 +218,7 @@ func (s *Store) RemoveContacts(ctx context.Context, ownerID int64, contactIDs []
 	return n > 0, nil
 }
 
-func contactIDsToDelete(ctx context.Context, tx pgx.Tx, ownerID int64, contactIDs []int64) ([]int64, error) {
+func contactIDsToDelete(ctx context.Context, tx Tx, ownerID int64, contactIDs []int64) ([]int64, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT contact_id
 		FROM user_contacts

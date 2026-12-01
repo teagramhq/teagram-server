@@ -405,12 +405,12 @@ func (s *Store) eraseCandidate(ctx context.Context, c ErasureCandidate, olderTha
 	if s.eraseHook != nil {
 		s.eraseHook(c.ID)
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return retained, fmt.Errorf("erase file %d: begin: %w", c.ID, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// No row means the row is contended or already gone. Both are somebody
 	// else's business and neither is an error: a held row is a reference being

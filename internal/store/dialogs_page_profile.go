@@ -29,14 +29,14 @@ func (s *Store) dialogsPageWithPins(ctx context.Context, params dialogsPageParam
 
 	profile := dialogsPageProfile{enabled: true}
 	started := time.Now()
-	conn, err := s.pool.Acquire(ctx)
+	conn, err := s.acquire(ctx)
 	profile.poolAcquire = time.Since(started)
 	if err != nil {
 		return nil, profile, err
 	}
 	defer conn.Release()
 
-	q := db.New(dialogPageProfileDBTX{
+	q := s.queriesForDBTX(dialogPageProfileDBTX{
 		DBTX:    customPlanDB{DBTX: conn},
 		profile: &profile,
 	})

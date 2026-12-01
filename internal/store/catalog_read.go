@@ -47,7 +47,7 @@ type catalogCurrentRow struct {
 // LoadCatalogSnapshot reads a validated current snapshot and its latest
 // per-key history in one repeatable-read, read-only transaction.
 func (s *Store) LoadCatalogSnapshot(ctx context.Context) (*catalog.Snapshot, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, fmt.Errorf("catalog snapshot begin: %w", err)
 	}
@@ -224,7 +224,7 @@ func (s *Store) CatalogSnapshot() *catalog.Snapshot {
 	return s.catalogSnapshot.Load()
 }
 
-func loadCatalogPackRows(ctx context.Context, tx pgx.Tx) ([]catalogPackRow, error) {
+func loadCatalogPackRows(ctx context.Context, tx Tx) ([]catalogPackRow, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT lang_pack, lang_code, current_version, name, native_name,
 		       plural_code, current_content_sha256, current_manifest_sha256,
@@ -252,7 +252,7 @@ func loadCatalogPackRows(ctx context.Context, tx pgx.Tx) ([]catalogPackRow, erro
 	return result, nil
 }
 
-func loadCatalogOldestVersions(ctx context.Context, tx pgx.Tx) (map[catalogPackID]int64, error) {
+func loadCatalogOldestVersions(ctx context.Context, tx Tx) (map[catalogPackID]int64, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT p.lang_pack, p.lang_code,
 		       COALESCE((
@@ -284,7 +284,7 @@ func loadCatalogOldestVersions(ctx context.Context, tx pgx.Tx) (map[catalogPackI
 	return result, nil
 }
 
-func loadCatalogCurrentStrings(ctx context.Context, tx pgx.Tx) (map[catalogPackID][]catalogCurrentRow, error) {
+func loadCatalogCurrentStrings(ctx context.Context, tx Tx) (map[catalogPackID][]catalogCurrentRow, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT lang_pack, lang_code, key, kind, value, plural_zero, plural_one,
 		       plural_two, plural_few, plural_many, plural_other, deleted,
@@ -359,7 +359,7 @@ const catalogLatestTombstonesSQL = `
 	SELECT lang_pack, lang_code, version, key FROM latest
 `
 
-func loadCatalogChanges(ctx context.Context, tx pgx.Tx) (map[catalogPackID][]catalog.Change, error) {
+func loadCatalogChanges(ctx context.Context, tx Tx) (map[catalogPackID][]catalog.Change, error) {
 	rows, err := tx.Query(ctx, catalogLatestChangesSQL, catalog.LanguageEnglish)
 	if err != nil {
 		return nil, fmt.Errorf("catalog snapshot changes: %w", err)
@@ -382,7 +382,7 @@ func loadCatalogChanges(ctx context.Context, tx pgx.Tx) (map[catalogPackID][]cat
 	return result, nil
 }
 
-func loadCatalogTombstones(ctx context.Context, tx pgx.Tx) (map[catalogPackID][]catalog.Change, error) {
+func loadCatalogTombstones(ctx context.Context, tx Tx) (map[catalogPackID][]catalog.Change, error) {
 	rows, err := tx.Query(ctx, catalogLatestTombstonesSQL, catalog.LanguageEnglish)
 	if err != nil {
 		return nil, fmt.Errorf("catalog snapshot tombstones: %w", err)

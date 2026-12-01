@@ -400,7 +400,7 @@ func TestUserStickerSetMessageReferencedFileIDsScopesPrivateAndChannelHistoryAtS
 		t.Fatal(err)
 	}
 	defer traced.Close()
-	store := &Store{pool: traced, q: db.New(traced)}
+	store := &Store{pool: postgresPool{pool: traced}, q: db.New(traced)}
 	referenced, err := store.UserStickerSetMessageReferencedFileIDs(ctx, ownerID, fileIDs)
 	if err != nil {
 		t.Fatalf("resolve scale historical emoji references: %v", err)
@@ -724,7 +724,7 @@ func TestPollCustomEmojiLookupsStartFromRequestedIDsAtScale(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer traced.Close()
-	store := &Store{pool: traced, q: db.New(traced)}
+	store := &Store{pool: postgresPool{pool: traced}, q: db.New(traced)}
 	referenced, err := store.UserStickerSetMessageReferencedFileIDs(ctx, ownerID, []int64{fileID})
 	if err != nil || len(referenced) != 1 {
 		t.Fatalf("resolve scale poll custom emoji references = %v, err %v", referenced, err)
@@ -847,7 +847,7 @@ func TestUserCreatedStickerSetActiveItemsStayBoundedWithArchivedHistory(t *testi
 		t.Fatal(err)
 	}
 	defer traced.Close()
-	store := &Store{pool: traced, q: db.New(traced)}
+	store := &Store{pool: postgresPool{pool: traced}, q: db.New(traced)}
 	set, err := store.UserStickerSetByID(ctx, setID, setAccessHash)
 	if err != nil {
 		t.Fatalf("get scale sticker set: %v", err)
@@ -970,7 +970,7 @@ func TestContactsWithUsersAvoidsWindowAggAndBoundsReverseEdgeReads(t *testing.T)
 		t.Fatal(err)
 	}
 	defer traced.Close()
-	store := &Store{pool: traced, q: db.New(traced)}
+	store := &Store{pool: postgresPool{pool: traced}, q: db.New(traced)}
 	rows, total, err := store.ContactsWithUsers(ctx, 1)
 	if err != nil {
 		t.Fatalf("list contacts with users: %v", err)
@@ -1200,7 +1200,7 @@ func TestHotQueryPlansAtScale(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	st := &Store{pool: traced}
+	st := &Store{pool: postgresPool{pool: traced}}
 	fleet, err := st.FleetSnapshot(ctx)
 	if err != nil {
 		t.Fatal(err)

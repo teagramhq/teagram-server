@@ -53,7 +53,7 @@ func (s *Store) ChannelFullInfoForViewer(
 	channelID, viewerID int64,
 ) (ChannelFullInfoSnapshot, bool, error) {
 	var snapshot ChannelFullInfoSnapshot
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -61,7 +61,7 @@ func (s *Store) ChannelFullInfoForViewer(
 		return ChannelFullInfoSnapshot{}, false, fmt.Errorf("begin channel full-info snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	channel, err := qtx.ChannelByID(ctx, channelID)
 	switch {

@@ -68,12 +68,12 @@ func NormalizePhone(phone string) string {
 // provisions the account's update_state row in the same transaction so the
 // update APIs and the two-sided send lock ordering never race a missing row.
 func (s *Store) CreateUser(ctx context.Context, phone string) (User, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return User{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	normalized := NormalizePhone(phone)
 	inserted, err := qtx.InsertUser(ctx, &normalized)
@@ -124,12 +124,12 @@ func (s *Store) CreateUsernameUser(ctx context.Context, handle, firstName, lastN
 	if handle == "" {
 		return User{}, errors.New("CreateUsernameUser: handle required")
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return User{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	u, err := qtx.CreateUsernameUser(ctx, db.CreateUsernameUserParams{
 		FirstName: firstName,
@@ -164,12 +164,12 @@ func (s *Store) CreateUsernameAccountWithPassword(ctx context.Context, handle st
 	}
 	defer clear(sealedVerifier)
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return User{}, fmt.Errorf("create username account: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	u, err := qtx.CreateUsernameUser(ctx, db.CreateUsernameUserParams{})
 	if err != nil {
@@ -362,12 +362,12 @@ func (s *Store) SetUserStatus(ctx context.Context, userID int64, online bool) er
 // set row, matching sticker-set writes' owner-then-set order. Both locks and
 // the liveness check share the status transaction. Zero clears the status.
 func (s *Store) SetUserEmojiStatus(ctx context.Context, userID, documentID int64) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin user emoji status: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if documentID > 0 {
 		if _, err := qtx.LockUserStickerSetOwner(ctx, userID); errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("set user emoji status: user %d not found", userID)
@@ -434,7 +434,7 @@ func (s *Store) UserAbout(ctx context.Context, userID int64) (string, error) {
 // DialogPartners returns the distinct set of user IDs that share a 1:1 dialog
 // row with userID. Used as the fan-out target set for status changes.
 func (s *Store) DialogPartners(ctx context.Context, userID int64) ([]int64, error) {
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.rawDB().Query(ctx, `
 		SELECT DISTINCT CASE d.owner_id WHEN $1 THEN d.peer_id ELSE d.owner_id END AS partner_id
 		FROM dialogs d
 		WHERE d.peer_type = 1
@@ -485,7 +485,7 @@ func (s *Store) UpdateUsernameUnmetered(ctx context.Context, userID int64, usern
 }
 
 func (s *Store) updateUsername(ctx context.Context, userID int64, username string, rateLimited bool) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
@@ -497,7 +497,7 @@ func (s *Store) updateUsername(ctx context.Context, userID int64, username strin
 		return fmt.Errorf("advisory lock: %w", err)
 	}
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Block username changes for accounts whose handle is the login credential.
 	// This guard lives in the store, not the handler, so M16 and any future
@@ -617,12 +617,12 @@ func (s *Store) SearchContacts(ctx context.Context, ownerID int64, query string,
 // ErrUsernameOccupied.
 func (s *Store) ClaimUsername(ctx context.Context, userID int64, handle string) error {
 	xHandle := strings.ToLower(handle)
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	// Release the caller's existing handle first.
 	if _, err := qtx.ReleaseUsernameByOwner(ctx, db.ReleaseUsernameByOwnerParams{
 		OwnerType: "user",
@@ -654,12 +654,12 @@ func (s *Store) ClaimUsername(ctx context.Context, userID int64, handle string) 
 // violating the non-oracle invariant.
 func (s *Store) ClaimChannelUsername(ctx context.Context, channelID int64, handle string) error {
 	xHandle := strings.ToLower(handle)
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err := qtx.ClaimUsername(ctx, db.ClaimUsernameParams{
 		Handle:    xHandle,
 		OwnerType: "channel",
