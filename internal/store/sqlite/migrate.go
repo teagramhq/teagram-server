@@ -103,12 +103,22 @@ func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(version, sha256) VALUES (?, ?)`, migrationMetadataTable), versionKey, file.hash); err != nil {
 			return rollbackMigration(conn, tx, fmt.Errorf("sqlite: record migration %s: %w", file.version, err))
 		}
-		if err := tx.Commit(); err != nil {
-			return errors.Join(fmt.Errorf("sqlite: commit migration %s: %w", file.version, err), conn.Close())
+		if err := commitMigration(ctx, conn, tx, file.version); err != nil {
+			return err
 		}
-		if err := conn.Close(); err != nil {
-			return fmt.Errorf("sqlite: close connection after migration %s: %w", file.version, err)
-		}
+	}
+	return nil
+}
+
+func commitMigration(ctx context.Context, conn *sql.Conn, tx *sql.Tx, version string) error {
+	if err := ctx.Err(); err != nil {
+		return rollbackMigration(conn, tx, fmt.Errorf("sqlite: commit migration %s: %w", version, err))
+	}
+	if err := tx.Commit(); err != nil {
+		return errors.Join(fmt.Errorf("sqlite: commit migration %s: %w", version, err), conn.Close())
+	}
+	if err := conn.Close(); err != nil {
+		return fmt.Errorf("sqlite: close connection after migration %s: %w", version, err)
 	}
 	return nil
 }

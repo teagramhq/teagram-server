@@ -1160,6 +1160,80 @@ func TestMigratorRollsBackFailedMigration(t *testing.T) {
 	}
 }
 
+func TestCanceledMigrationRollsBackBeforeCommit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := openWithMigrations(context.Background(), path, testKey(), Options{}, migrationFS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conn, err := h.writer.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Errorf("close migration connection after begin failure: %v", closeErr)
+		}
+		t.Fatal(err)
+	}
+	migrationFinished := false
+	defer func() {
+		if migrationFinished {
+			return
+		}
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("rollback migration transaction: %v", err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Errorf("close migration connection: %v", err)
+		}
+	}()
+	if _, err := tx.ExecContext(context.Background(), `CREATE TABLE canceled_migration (id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(context.Background(), `INSERT INTO _sqlite_migrations(version, sha256) VALUES ('1', 'test-hash')`); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	err = commitMigration(ctx, conn, tx, "000001_test")
+	migrationFinished = true
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("commitMigration() error = %v, want context.Canceled", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	pool, err := openPool(path, testKey(), "rw", defaultSynchronousValue)
+	if err != nil {
+		t.Fatalf("inspect database after canceled migration: %v", err)
+	}
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close database inspection pool: %v", err)
+		}
+	}()
+	var schemaCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'canceled_migration'`).Scan(&schemaCount); err != nil {
+		t.Fatal(err)
+	}
+	if schemaCount != 0 {
+		t.Fatalf("canceled migration left %d schema tables behind, want 0", schemaCount)
+	}
+	var migrationCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM _sqlite_migrations WHERE version = '1'`).Scan(&migrationCount); err != nil {
+		t.Fatal(err)
+	}
+	if migrationCount != 0 {
+		t.Fatalf("canceled migration left %d history rows behind, want 0", migrationCount)
+	}
+}
+
 func TestMigratorRejectsTransactionControlAndRollsBackSchemaAndHistory(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	key := testKey()
