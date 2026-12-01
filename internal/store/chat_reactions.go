@@ -86,7 +86,7 @@ func (s *Store) SetChatAvailableReactions(ctx context.Context, chatID, callerID 
 	return nil
 }
 
-func chatAvailableReactions(ctx context.Context, qtx *db.Queries, chatID int64) (ChatAvailableReactions, error) {
+func chatAvailableReactions(ctx context.Context, qtx Querier, chatID int64) (ChatAvailableReactions, error) {
 	rows, err := qtx.ChatAvailableReactionsByIDs(ctx, []int64{chatID})
 	if err != nil {
 		return ChatAvailableReactions{}, fmt.Errorf("load chat available reactions: %w", err)
@@ -103,7 +103,7 @@ func chatAvailableReactions(ctx context.Context, qtx *db.Queries, chatID int64) 
 	}, nil
 }
 
-func chatHasMember(ctx context.Context, qtx *db.Queries, chatID, userID int64) (bool, error) {
+func chatHasMember(ctx context.Context, qtx Querier, chatID, userID int64) (bool, error) {
 	member, err := qtx.IsChatMember(ctx, db.IsChatMemberParams{ChatID: chatID, UserID: userID})
 	if err != nil {
 		return false, fmt.Errorf("check chat reaction member: %w", err)
@@ -111,7 +111,7 @@ func chatHasMember(ctx context.Context, qtx *db.Queries, chatID, userID int64) (
 	return member, nil
 }
 
-func lockChatForReaction(ctx context.Context, qtx *db.Queries, chatID int64) error {
+func lockChatForReaction(ctx context.Context, qtx Querier, chatID int64) error {
 	_, err := qtx.ChatByIDForUpdate(ctx, chatID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotMember

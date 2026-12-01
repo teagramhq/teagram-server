@@ -41,7 +41,7 @@ type UsernamePasswordReset struct {
 // SRP verifier. It verifies the current verifier with the configured master key
 // before writing so a misconfigured key cannot strand the account.
 func (s *Store) ResetUsernamePassword(ctx context.Context, handle string, salt1, salt2, verifier []byte) (UsernamePasswordReset, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return UsernamePasswordReset{}, fmt.Errorf("begin password reset: %w", err)
 	}

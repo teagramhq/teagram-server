@@ -38,7 +38,7 @@ func (s *Store) SearchResultsCalendar(
 		return nil, nil, 0, fmt.Errorf("negative calendar search limit %d", limit)
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -50,7 +50,7 @@ func (s *Store) SearchResultsCalendar(
 			retErr = errors.Join(retErr, fmt.Errorf("rollback search results calendar snapshot: %w", rollbackErr))
 		}
 	}()
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	if peerType == PeerTypeChat {
 		member, err := qtx.IsChatMember(ctx, db.IsChatMemberParams{ChatID: peerID, UserID: ownerID})

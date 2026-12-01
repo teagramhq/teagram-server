@@ -175,7 +175,7 @@ func (s *Store) MessageByRandomID(ctx context.Context, ownerID, randomID int64) 
 	return messageFromRow(r), true, nil
 }
 
-func messageRowByRandomID(ctx context.Context, q *db.Queries, ownerID, randomID int64) (db.Message, error) {
+func messageRowByRandomID(ctx context.Context, q Querier, ownerID, randomID int64) (db.Message, error) {
 	r, err := q.MessageByRandomID(ctx, db.MessageByRandomIDParams{OwnerID: ownerID, RandomID: randomID})
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return r, err
@@ -223,7 +223,7 @@ func (s *Store) SendBotMessage(ctx context.Context, botID, userID int64, text st
 	return sender, senderPts, recipientPts, err
 }
 
-func requireBotSendTarget(ctx context.Context, qtx *db.Queries, botID, userID int64) error {
+func requireBotSendTarget(ctx context.Context, qtx Querier, botID, userID int64) error {
 	botKind, err := qtx.UserKindByID(ctx, botID)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && botKind != UserKindBot) {
 		return ErrBotRecipientForbidden
@@ -273,12 +273,12 @@ func (s *Store) sendMessageWithMediaEntities(ctx context.Context, fromID, toID i
 	if err != nil {
 		return Message{}, 0, 0, false, fmt.Errorf("encode message entities: %w", err)
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Message{}, 0, 0, false, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Take the sorted advisory locks before any per-owner insert. Provisioning
 	// state rows before locking could deadlock two opposite-direction first sends
@@ -500,7 +500,7 @@ func (s *Store) SendUserPollMessage(ctx context.Context, fromID, toID, randomID 
 	if _, err = normalizePollDraftShape(draft); err != nil {
 		return Message{}, nil, Poll{}, false, err
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Message{}, nil, Poll{}, false, fmt.Errorf("begin private poll: %w", err)
 	}
@@ -508,7 +508,7 @@ func (s *Store) SendUserPollMessage(ctx context.Context, fromID, toID, randomID 
 	if err = lockOwners(ctx, tx, fromID, toID); err != nil {
 		return Message{}, nil, Poll{}, false, err
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if err = qtx.EnsureUpdateState(ctx, fromID); err != nil {
 		return Message{}, nil, Poll{}, false, fmt.Errorf("ensure private poll sender state: %w", err)
 	}
@@ -648,7 +648,7 @@ func (s *Store) SendSavedPollMessage(ctx context.Context, userID, randomID int64
 	if _, err = normalizePollDraftShape(draft); err != nil {
 		return Message{}, 0, Poll{}, false, err
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Message{}, 0, Poll{}, false, fmt.Errorf("begin saved poll: %w", err)
 	}
@@ -656,7 +656,7 @@ func (s *Store) SendSavedPollMessage(ctx context.Context, userID, randomID int64
 	if err = lockOwners(ctx, tx, userID); err != nil {
 		return Message{}, 0, Poll{}, false, err
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if err = qtx.EnsureUpdateState(ctx, userID); err != nil {
 		return Message{}, 0, Poll{}, false, fmt.Errorf("ensure saved poll state: %w", err)
 	}
@@ -750,7 +750,7 @@ func (s *Store) HistoryWithDate(ctx context.Context, ownerID int64, peerType Pee
 	return messagesFromRows(rows), nil
 }
 
-func historyPage(ctx context.Context, q *db.Queries, ownerID int64, peerType PeerType, peerID int64, offsetID, offsetDate, addOffset, limit int) ([]db.Message, error) {
+func historyPage(ctx context.Context, q Querier, ownerID int64, peerType PeerType, peerID int64, offsetID, offsetDate, addOffset, limit int) ([]db.Message, error) {
 	if offsetID < 0 {
 		return []db.Message{}, nil
 	}
@@ -881,7 +881,7 @@ func (s *Store) SearchFilteredMessages(
 	default:
 		return nil, 0, fmt.Errorf("unsupported message media search filter %d", filter)
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -889,7 +889,7 @@ func (s *Store) SearchFilteredMessages(
 		return nil, 0, fmt.Errorf("begin filtered message search snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	if peerType == PeerTypeChat {
 		member, err := qtx.IsChatMember(ctx, db.IsChatMemberParams{ChatID: peerID, UserID: ownerID})
@@ -971,12 +971,12 @@ func (s *Store) EditMessageWithEntities(ctx context.Context, ownerID, localID in
 	if err != nil {
 		return 0, 0, fmt.Errorf("encode message entities: %w", err)
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, 0, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Discover the peer to lock; validated again after the lock (fail closed).
 	pre, err := qtx.MessageByOwnerLocal(ctx, db.MessageByOwnerLocalParams{OwnerID: ownerID, LocalID: localID})
@@ -1068,7 +1068,7 @@ func (s *Store) EditMessageWithEntities(ctx context.Context, ownerID, localID in
 // A chat-peer row carrying fanout_id = 0 has no fan-out to walk: 0 is the "not a
 // chat message" sentinel every 1:1 row carries, so treating it as an id would
 // reach the entire 1:1 table. Fail closed rather than query on it.
-func chatCopies(ctx context.Context, qtx *db.Queries, pre db.Message) ([]db.Message, error) {
+func chatCopies(ctx context.Context, qtx Querier, pre db.Message) ([]db.Message, error) {
 	if pre.FanoutID == 0 {
 		return nil, ErrMessageInvalid
 	}
@@ -1096,7 +1096,7 @@ func chatCopies(ctx context.Context, qtx *db.Queries, pre db.Message) ([]db.Mess
 // affected user, so once every copy owner's lock is held a removal has either
 // committed and is visible here, or is blocked behind this transaction. Reading
 // the set any earlier reopens exactly the window both uses exist to close.
-func chatMembers(ctx context.Context, qtx *db.Queries, chatID int64) (map[int64]bool, error) {
+func chatMembers(ctx context.Context, qtx Querier, chatID int64) (map[int64]bool, error) {
 	parts, err := qtx.ChatParticipants(ctx, chatID)
 	if err != nil {
 		return nil, fmt.Errorf("chat participants: %w", err)
@@ -1132,7 +1132,7 @@ type messageDeleteDialog struct {
 // set in the helper's stable bucket order. The initializer uses the same
 // message-row-before-bucket order for each chunk, so a writer never holds a
 // bucket while waiting for a row the initializer has locked.
-func lockMessageCopiesForSearchPostings(ctx context.Context, qtx *db.Queries, refs []messageCopyRef) error {
+func lockMessageCopiesForSearchPostings(ctx context.Context, qtx Querier, refs []messageCopyRef) error {
 	if len(refs) == 0 {
 		return nil
 	}
@@ -1193,7 +1193,7 @@ func lockMessageCopiesForSearchPostings(ctx context.Context, qtx *db.Queries, re
 
 // lockMessageSearchPostingBucketsForOwners takes the whole fan-out's buckets
 // before its first insert so per-row triggers cannot form opposing lock orders.
-func lockMessageSearchPostingBucketsForOwners(ctx context.Context, qtx *db.Queries, owners []int64, peerType PeerType, peerID int64) error {
+func lockMessageSearchPostingBucketsForOwners(ctx context.Context, qtx Querier, owners []int64, peerType PeerType, peerID int64) error {
 	owners = ascendingUnique(owners)
 	if len(owners) == 0 {
 		return nil
@@ -1218,7 +1218,7 @@ func lockMessageSearchPostingBucketsForOwners(ctx context.Context, qtx *db.Queri
 // the message rows a delete batch will update. The IDs are sorted before taking
 // row locks so concurrent batches with different message orders share one lock
 // order, and callers must already hold the complete owner-lock set.
-func lockPollsForDeletedMessageCopies(ctx context.Context, qtx *db.Queries, refs []messageCopyRef) error {
+func lockPollsForDeletedMessageCopies(ctx context.Context, qtx Querier, refs []messageCopyRef) error {
 	if len(refs) == 0 {
 		return nil
 	}
@@ -1263,7 +1263,7 @@ func lockPollsForDeletedMessageCopies(ctx context.Context, qtx *db.Queries, refs
 // as the chats row lock here. Leaving the chats row out is what lets
 // DeleteMessages accept a batch spanning several chats without breaking the
 // one-chats-row-per-transaction rule.
-func editChatMessage(ctx context.Context, tx pgx.Tx, qtx *db.Queries, pre db.Message, text, entityData string, entities []PollDescriptionEntity) (int, error) {
+func editChatMessage(ctx context.Context, tx Tx, qtx Querier, pre db.Message, text, entityData string, entities []PollDescriptionEntity) (int, error) {
 	copies, err := chatCopies(ctx, qtx, pre)
 	if err != nil {
 		return 0, err
@@ -1383,12 +1383,12 @@ func (s *Store) DeleteHistoryBatch(
 		return DeleteHistoryResult{}, ErrMessageInvalid
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return DeleteHistoryResult{}, fmt.Errorf("begin delete history: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	lockIDs := []int64{ownerID}
 	if revoke && peerID != ownerID {
 		lockIDs = append(lockIDs, peerID)
@@ -1479,7 +1479,7 @@ func (s *Store) DeleteHistoryBatch(
 	}, nil
 }
 
-func refreshDialogSummariesAfterDelete(ctx context.Context, qtx *db.Queries, keys map[messageDeleteDialog]struct{}) error {
+func refreshDialogSummariesAfterDelete(ctx context.Context, qtx Querier, keys map[messageDeleteDialog]struct{}) error {
 	dialogs := make([]messageDeleteDialog, 0, len(keys))
 	for key := range keys {
 		dialogs = append(dialogs, key)
@@ -1515,7 +1515,7 @@ func refreshDialogSummariesAfterDelete(ctx context.Context, qtx *db.Queries, key
 	return nil
 }
 
-func markMessageCopyDeleted(ctx context.Context, qtx *db.Queries, ownerID, localID int64) (int, bool, error) {
+func markMessageCopyDeleted(ctx context.Context, qtx Querier, ownerID, localID int64) (int, bool, error) {
 	changed, err := qtx.SetDeleted(ctx, db.SetDeletedParams{OwnerID: ownerID, LocalID: localID})
 	if err != nil {
 		return 0, false, fmt.Errorf("set deleted: %w", err)
@@ -1538,7 +1538,7 @@ func markMessageCopyDeleted(ctx context.Context, qtx *db.Queries, ownerID, local
 // deleteMessages is the shared resolution and mutation path for live deletes
 // and the disposable verification seams. A live caller passes nil: it takes no
 // extra lock and writes no erasure-ledger table.
-type messageDeleteCaptureHook func(context.Context, *db.Queries, []messageCopyRef) (MessageDeleteReceiptCaptureReference, error)
+type messageDeleteCaptureHook func(context.Context, Querier, []messageCopyRef) (MessageDeleteReceiptCaptureReference, error)
 
 func (s *Store) deleteMessages(ctx context.Context, ownerID int64, localIDs []int64, revoke bool, capture messageDeleteCaptureHook) (map[int64]int, error) {
 	return s.deleteMessagesWithReceipt(ctx, ownerID, localIDs, revoke, capture, nil)
@@ -1555,12 +1555,12 @@ func (s *Store) deleteMessagesWithReceipt(
 	if len(localIDs) == 0 && receipt == nil {
 		return map[int64]int{}, nil
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if receipt != nil && s.messageDeleteReceiptBeforeResolutionHook != nil {
 		if err := s.messageDeleteReceiptBeforeResolutionHook(); err != nil {
 			return nil, err
@@ -1915,7 +1915,7 @@ func (s *Store) deleteMessagesWithReceipt(
 // A send withheld from a recipient who blocked the sender is this send's own
 // row with no counterpart by design; it reports 0, the same "no recipient
 // copy" answer the original withheld send gave.
-func mirrorPts(ctx context.Context, q *db.Queries, log *slog.Logger, existing db.Message, toID int64) (int, error) {
+func mirrorPts(ctx context.Context, q Querier, log *slog.Logger, existing db.Message, toID int64) (int, error) {
 	if PeerType(existing.PeerType) == PeerTypeUser && existing.OwnerID == toID && existing.PeerID == toID {
 		return newMessagePts(ctx, q, existing.OwnerID, existing.LocalID)
 	}
@@ -1942,7 +1942,7 @@ func mirrorPts(ctx context.Context, q *db.Queries, log *slog.Logger, existing db
 }
 
 // currentPts returns both owners' current pts without advancing them.
-func currentPts(ctx context.Context, q *db.Queries, aID, bID int64) (int, int, error) {
+func currentPts(ctx context.Context, q Querier, aID, bID int64) (int, int, error) {
 	as, err := q.GetState(ctx, aID)
 	if err != nil {
 		return 0, 0, fmt.Errorf("state a: %w", err)
@@ -1962,7 +1962,7 @@ func currentPts(ctx context.Context, q *db.Queries, aID, bID int64) (int, int, e
 // other. Chat send and membership paths take their chats row lock before these;
 // channel admission paths take their channel-specific locks before them. Other
 // call sites document their own lock order.
-func lockOwners(ctx context.Context, tx pgx.Tx, ids ...int64) error {
+func lockOwners(ctx context.Context, tx Tx, ids ...int64) error {
 	for _, id := range ascendingUnique(ids) {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, id); err != nil {
 			return fmt.Errorf("advisory lock %d: %w", id, err)
@@ -2046,12 +2046,12 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 		return nil, nil, ErrMessageInvalid
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Collect all owners to lock: fromID + destPeerID (for 1:1) or chat members.
 	var lockIDs []int64
@@ -2345,7 +2345,7 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 // block a forward or form a cycle with the eraser. The caller holds destination
 // chat and advisory owner locks first, and takes file-reference locks only
 // after this function succeeds.
-func lockChannelForwardSources(ctx context.Context, qtx *db.Queries, fromID int64, sources []ForwardSource) error {
+func lockChannelForwardSources(ctx context.Context, qtx Querier, fromID int64, sources []ForwardSource) error {
 	channelID := int64(0)
 	for _, src := range sources {
 		if src.ChannelID == 0 {

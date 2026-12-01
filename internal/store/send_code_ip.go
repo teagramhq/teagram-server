@@ -127,7 +127,7 @@ func (s *Store) CheckAndChargeSendCodeIPForListener(ctx context.Context, addr ne
 	}
 	phone = NormalizePhone(phone)
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin: %w", err)
 	}
@@ -143,7 +143,7 @@ func (s *Store) CheckAndChargeSendCodeIPForListener(ctx context.Context, addr ne
 	); err != nil {
 		return nil, fmt.Errorf("advisory lock: %w", err)
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	// Call counter first, then distinct numbers: the order decides which wait a
 	// call over both limits is told, and the call window is the shorter one.
@@ -176,7 +176,7 @@ func (s *Store) CheckAndChargeSendCodeIPForListener(ctx context.Context, addr ne
 
 // chargeSendCodeIPCall consumes one token from the key's fixed-window call
 // counter, returning the remaining wait when the window is already spent.
-func chargeSendCodeIPCall(ctx context.Context, q *db.Queries, key netip.Prefix, cfg RateLimitConfig, listener RateLimitListener) (*RateLimitResult, error) {
+func chargeSendCodeIPCall(ctx context.Context, q Querier, key netip.Prefix, cfg RateLimitConfig, listener RateLimitListener) (*RateLimitResult, error) {
 	if !cfg.enabled() {
 		return nil, nil //nolint:nilnil // disabled counter is not an error
 	}
@@ -215,7 +215,7 @@ func chargeSendCodeIPCall(ctx context.Context, q *db.Queries, key netip.Prefix, 
 
 // chargeSendCodeIPPhone charges one distinct phone number to the key, returning
 // the wait until the key's oldest number frees a slot when the quota is spent.
-func chargeSendCodeIPPhone(ctx context.Context, q *db.Queries, key netip.Prefix, phone string, cfg RateLimitConfig, listener RateLimitListener) (*RateLimitResult, error) {
+func chargeSendCodeIPPhone(ctx context.Context, q Querier, key netip.Prefix, phone string, cfg RateLimitConfig, listener RateLimitListener) (*RateLimitResult, error) {
 	if !cfg.enabled() {
 		return nil, nil //nolint:nilnil // disabled counter is not an error
 	}

@@ -54,11 +54,11 @@ func ExecChannelPostSummarySQL(ctx context.Context, s *Store, query string, args
 }
 
 func ChannelPostSummaryControlConnection(ctx context.Context, s *Store) (*pgx.Conn, error) {
-	return pgx.Connect(ctx, s.pool.Config().ConnString())
+	return pgx.Connect(ctx, StorePool(s).Config().ConnString())
 }
 
 func ListenUpdateNotificationsForTest(ctx context.Context, s *Store) (*pgx.Conn, error) {
-	conn, err := pgx.Connect(ctx, s.pool.Config().ConnString())
+	conn, err := pgx.Connect(ctx, StorePool(s).Config().ConnString())
 	if err != nil {
 		return nil, err
 	}
@@ -69,7 +69,7 @@ func ListenUpdateNotificationsForTest(ctx context.Context, s *Store) (*pgx.Conn,
 }
 
 func BeginChannelPostSummaryStateHold(ctx context.Context, s *Store) (pgx.Tx, error) {
-	return s.pool.Begin(ctx)
+	return StorePool(s).Begin(ctx)
 }
 
 func SetChannelStateNextLocalID(ctx context.Context, s *Store, channelID, nextLocalID int64) error {
@@ -147,7 +147,7 @@ func ChannelPostDeliveryFingerprints(ctx context.Context, s *Store, channelID in
 }
 
 func ListenChannelPostNotificationsForTest(ctx context.Context, s *Store) (*pgx.Conn, error) {
-	conn, err := pgx.Connect(ctx, s.pool.Config().ConnString())
+	conn, err := pgx.Connect(ctx, StorePool(s).Config().ConnString())
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +284,7 @@ func RemoveChatParticipant(ctx context.Context, s *Store, chatID, userID int64) 
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err := qtx.ChatByIDForUpdate(ctx, chatID); err != nil {
 		return err
 	}
@@ -304,7 +304,7 @@ func HoldChatRowLock(ctx context.Context, s *Store, chatID int64) (release func(
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.q.WithTx(tx).ChatByIDForUpdate(ctx, chatID); err != nil {
+	if _, err := s.queriesForTx(tx).ChatByIDForUpdate(ctx, chatID); err != nil {
 		_ = tx.Rollback(ctx) //nolint:errcheck // best effort on the error path
 		return nil, err
 	}
@@ -334,7 +334,7 @@ func HoldChannelRowLock(ctx context.Context, s *Store, channelID int64) (release
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.q.WithTx(tx).LockChannel(ctx, channelID); err != nil {
+	if _, err := s.queriesForTx(tx).LockChannel(ctx, channelID); err != nil {
 		_ = tx.Rollback(ctx) //nolint:errcheck // best effort on the error path
 		return nil, err
 	}
@@ -348,7 +348,7 @@ func HoldChannelStateRowLock(ctx context.Context, s *Store, channelID int64) (re
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.q.WithTx(tx).ChannelStateForUpdate(ctx, channelID); err != nil {
+	if _, err := s.queriesForTx(tx).ChannelStateForUpdate(ctx, channelID); err != nil {
 		_ = tx.Rollback(ctx) //nolint:errcheck // best effort on the error path
 		return nil, err
 	}
@@ -365,7 +365,7 @@ func InsertChatMessageNoFanout(ctx context.Context, s *Store, ownerID, chatID in
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	b, err := qtx.BumpState(ctx, ownerID)
 	if err != nil {
@@ -586,15 +586,21 @@ func HoldInviteRowLock(ctx context.Context, s *Store, hash string) (release func
 	return func() { _ = tx.Rollback(ctx) }, nil //nolint:errcheck // nothing to commit
 }
 
-// StorePool returns the Store's pgxpool.Pool for tests that need a raw
-// connection independent of the Store's query layer.
-func StorePool(s *Store) *pgxpool.Pool { return s.pool }
+// StorePool returns the Postgres pool for tests that need driver-specific
+// inspection or a raw connection independent of the Store's query layer.
+func StorePool(s *Store) *pgxpool.Pool {
+	postgres, ok := s.pool.(postgresPool)
+	if !ok {
+		panic("StorePool requires a Postgres-backed Store")
+	}
+	return postgres.pool
+}
 
 // RegistrationInviteTableAccesses reports table/index scans recorded for the
 // invite table. Tests use the per-database counter to prove that validation
 // paths perform the same database work for present and absent handles.
 func RegistrationInviteTableAccesses(ctx context.Context, s *Store) (int64, error) {
-	for _, c := range s.pool.AcquireAllIdle(ctx) {
+	for _, c := range StorePool(s).AcquireAllIdle(ctx) {
 		_, err := c.Exec(ctx, `SELECT pg_stat_force_next_flush()`)
 		c.Release()
 		if err != nil {
@@ -663,7 +669,7 @@ type FileRowHold struct {
 // HoldFileRow takes fileID's files row FOR UPDATE in a transaction of its own
 // and holds it until the caller releases or erases it.
 func HoldFileRow(ctx context.Context, s *Store, fileID int64) (*FileRowHold, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := StorePool(s).Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -723,7 +729,7 @@ func HoldFileRowShared(ctx context.Context, s *Store, fileID int64) (release fun
 // Safe to read per test because internal/pgtest clones one database per test,
 // and these counters are keyed by database.
 func FilesTableAccesses(ctx context.Context, s *Store) (int64, error) {
-	for _, c := range s.pool.AcquireAllIdle(ctx) {
+	for _, c := range StorePool(s).AcquireAllIdle(ctx) {
 		_, err := c.Exec(ctx, `SELECT pg_stat_force_next_flush()`)
 		c.Release()
 		if err != nil {

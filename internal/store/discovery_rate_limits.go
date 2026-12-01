@@ -35,7 +35,7 @@ func (s *Store) CheckDiscoveryRateLimit(
 	}
 
 	key, hasNetwork := IPBucketKey(addr)
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("check discovery rate limit: begin: %w", err)
 	}
@@ -47,7 +47,7 @@ func (s *Store) CheckDiscoveryRateLimit(
 	); err != nil {
 		return nil, fmt.Errorf("check discovery rate limit: advisory lock: %w", err)
 	}
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if global.Enabled() {
 		denied, err := checkDiscoveryRateLimitSubject(ctx, qtx, 0, discoveryGlobalSurface, global, s.now)
 		if err != nil {
@@ -74,7 +74,7 @@ func (s *Store) CheckDiscoveryRateLimit(
 
 func checkDiscoveryRateLimitSubject(
 	ctx context.Context,
-	q *db.Queries,
+	q Querier,
 	subjectID int64,
 	surface string,
 	cfg RateLimitConfig,

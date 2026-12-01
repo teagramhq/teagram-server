@@ -10,7 +10,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/teagramhq/teagram-server/internal/blob"
 	"github.com/teagramhq/teagram-server/internal/store/db"
@@ -165,7 +164,7 @@ func photoDerivativesFromRow(mWidth, mHeight, mSize *int32, stripped []byte) *Ph
 	return derivatives
 }
 
-func filesByIDs(ctx context.Context, q *db.Queries, ids []int64) (map[int64]File, error) {
+func filesByIDs(ctx context.Context, q Querier, ids []int64) (map[int64]File, error) {
 	files := make(map[int64]File, len(ids))
 	if len(ids) == 0 {
 		return files, nil
@@ -226,13 +225,13 @@ func (s *Store) AllocateFile(ctx context.Context, uploaderID, size int64, mimeTy
 	if size <= 0 {
 		return File{}, fmt.Errorf("allocate file: size %d is not positive", size)
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return File{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	file, err := allocateFileTx(ctx, tx, s.q.WithTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, nil, false, 0)
+	file, err := allocateFileTx(ctx, tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, nil, false, 0)
 	if err != nil {
 		return File{}, err
 	}
@@ -426,7 +425,7 @@ func (s *Store) allocateAndCompleteFile(
 	}
 	defer releaseSlot()
 
-	conn, err := s.pool.Acquire(ctx)
+	conn, err := s.acquire(ctx)
 	if err != nil {
 		return File{}, fmt.Errorf("allocate file: acquire connection: %w", err)
 	}
@@ -462,13 +461,13 @@ func (s *Store) allocateAndCompleteFile(
 	}()
 
 	if err = func() error {
-		tx, err := conn.Begin(ctx)
+		tx, err := beginWith(ctx, conn)
 		if err != nil {
 			return fmt.Errorf("allocate file: begin: %w", err)
 		}
 		defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-		file, err = allocateFileTx(ctx, tx, s.q.WithTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, photo, grantTTL)
+		file, err = allocateFileTx(ctx, tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, photo, grantTTL)
 		if err != nil {
 			return err
 		}
@@ -488,13 +487,13 @@ func (s *Store) allocateAndCompleteFile(
 		s.assemblyClaimHook(file.ID)
 	}
 
-	tx, err := conn.Begin(ctx)
+	tx, err := beginWith(ctx, conn)
 	if err != nil {
 		return File{}, fmt.Errorf("complete file assembly: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if err := lockFileRefs(ctx, qtx, file.ID); err != nil {
 		return File{}, err
 	}
@@ -625,8 +624,8 @@ func photoDerivativesFromInput(derivative *PhotoDerivativeInput) *PhotoDerivativ
 // carries an assembly claim before it commits.
 func allocateFileTx(
 	ctx context.Context,
-	tx pgx.Tx,
-	qtx *db.Queries,
+	tx Tx,
+	qtx Querier,
 	uploaderID, size int64,
 	mimeType, fileName string,
 	maxUserBytes int64,
@@ -673,7 +672,7 @@ func allocateFileTx(
 	return fileFromRow(row), nil
 }
 
-func checkUploadGrantSlot(ctx context.Context, qtx *db.Queries, ownerID int64, grantTTL time.Duration) error {
+func checkUploadGrantSlot(ctx context.Context, qtx Querier, ownerID int64, grantTTL time.Duration) error {
 	cutoff := time.Now().Add(-grantTTL)
 	if err := qtx.DeleteExpiredFileUploadGrants(ctx, db.DeleteExpiredFileUploadGrantsParams{
 		OwnerID: ownerID, CreatedAt: pgtype.Timestamptz{Time: cutoff, Valid: true},
@@ -692,13 +691,13 @@ func checkUploadGrantSlot(ctx context.Context, qtx *db.Queries, ownerID int64, g
 	return nil
 }
 
-func (s *Store) cleanupUploadGrantCandidate(ctx context.Context, conn *pgxpool.Conn, fileID int64) error {
-	tx, err := conn.Begin(ctx)
+func (s *Store) cleanupUploadGrantCandidate(ctx context.Context, conn PoolConn, fileID int64) error {
+	tx, err := beginWith(ctx, conn)
 	if err != nil {
 		return fmt.Errorf("begin cleanup: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if _, err := qtx.LockFileForUploadGrantCleanup(ctx, fileID); err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("lock candidate: %w", err)
@@ -734,7 +733,7 @@ func (s *Store) cleanupUploadGrantCandidate(ctx context.Context, conn *pgxpool.C
 // transaction commits while the claim remains held, and the connection stays
 // checked out until the blob Put and MarkFileStored commit finish.
 type fileAssemblyClaim struct {
-	conn        *pgxpool.Conn
+	conn        PoolConn
 	key         int64
 	held        bool
 	discard     bool
@@ -769,7 +768,7 @@ func (c *fileAssemblyClaim) acquire(ctx context.Context, fileID int64) error {
 func (c *fileAssemblyClaim) tryAcquire(ctx context.Context, fileID int64) (bool, error) {
 	c.key = fileAssemblyLockKey(fileID)
 	var acquired bool
-	row := c.conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, c.key)
+	row := queryRowRaw(ctx, c.conn, `SELECT pg_try_advisory_lock($1)`, c.key)
 	scan := c.scan
 	if scan == nil {
 		scan = func(_ int64, row pgx.Row, acquired *bool) error {
@@ -800,7 +799,7 @@ func (c *fileAssemblyClaim) unlockCurrent(ctx context.Context) error {
 	}
 	key := c.key
 	var released bool
-	if err := c.conn.QueryRow(ctx, `SELECT pg_advisory_unlock($1)`, key).Scan(&released); err != nil {
+	if err := queryRowRaw(ctx, c.conn, `SELECT pg_advisory_unlock($1)`, key).Scan(&released); err != nil {
 		// A session advisory lock survives the failed query, so the session
 		// may still hold the claim and cannot go back to the pool.
 		c.discard = true
@@ -824,18 +823,18 @@ func (c *fileAssemblyClaim) unlock(ctx context.Context, conn *pgx.Conn) (bool, e
 		return c.unlockHook(ctx, conn, c.key)
 	}
 	var released bool
-	err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock($1)`, c.key).Scan(&released)
+	err := queryRowRaw(ctx, conn, `SELECT pg_advisory_unlock($1)`, c.key).Scan(&released)
 	return released, err
 }
 
-func discardFileAssemblyConnection(conn *pgxpool.Conn) error {
+func discardFileAssemblyConnection(conn PoolConn) error {
 	raw := conn.Hijack()
 	ctx, cancel := context.WithTimeout(context.Background(), assemblyClaimUnlockTimeout)
 	defer cancel()
 	return raw.Close(ctx)
 }
 
-func (c *fileAssemblyClaim) discardConnection(conn *pgxpool.Conn) error {
+func (c *fileAssemblyClaim) discardConnection(conn PoolConn) error {
 	if c.discardHook != nil {
 		c.discardHook()
 	}
@@ -903,7 +902,7 @@ func (c *fileAssemblyClaim) release() error {
 // calls this. A live assembly's session claim makes the try-lock fail; the
 // eraser commits its no-op and retains the row instead of waiting on the
 // connection that is holding the blob Put open.
-func tryFileAssemblyClaim(ctx context.Context, tx pgx.Tx, fileID int64) (bool, error) {
+func tryFileAssemblyClaim(ctx context.Context, tx Tx, fileID int64) (bool, error) {
 	var acquired bool
 	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, fileAssemblyLockKey(fileID)).Scan(&acquired); err != nil {
 		return false, fmt.Errorf("file assembly claim: try: %w", err)
@@ -1055,7 +1054,7 @@ func (s *Store) PhotoDerivativeChunkForDownload(
 // the ids are taken ascending, so a caller naming several files cannot hold one
 // and wait for another a second caller holds the other way round — the same
 // rule lockOwners follows, and the one an eraser has to follow too.
-func lockFileRefs(ctx context.Context, qtx *db.Queries, ids ...int64) error {
+func lockFileRefs(ctx context.Context, qtx Querier, ids ...int64) error {
 	live := make([]int64, 0, len(ids))
 	for _, id := range ids {
 		if id != 0 {

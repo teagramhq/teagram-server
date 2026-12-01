@@ -30,7 +30,7 @@ func BeginMessageDeleteReceiptRemovalForTest(
 	inventoryDays int32,
 	clock *time.Time,
 ) (*MessageDeleteReceiptRemovalForTest, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := StorePool(s).Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin receipt removal: %w", err)
 	}
@@ -44,7 +44,7 @@ func BeginMessageDeleteReceiptRemovalForTest(
 		nowUnixNano := clock.UnixNano()
 		params.TestClockUnixNano = &nowUnixNano
 	}
-	rows, err := s.q.WithTx(tx).RemoveEligibleMessageDeleteReceipt(ctx, params)
+	rows, err := s.queriesForTx(tx).RemoveEligibleMessageDeleteReceipt(ctx, params)
 	if err != nil {
 		_ = tx.Rollback(ctx) //nolint:errcheck // best effort on the error path
 		return nil, fmt.Errorf("remove message delete receipt: %w", err)

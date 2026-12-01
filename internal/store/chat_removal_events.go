@@ -75,12 +75,12 @@ func (s *Store) IssueChatRemovalEventsForAuthKey(
 	if len(chatIDs) == 0 {
 		return candidateDate, nil
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := s.beginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return 0, fmt.Errorf("begin chat removal state reservation: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	stateDate, err := qtx.ReserveChatRemovalDifferenceStateDateForAuthKey(ctx, db.ReserveChatRemovalDifferenceStateDateForAuthKeyParams{
 		OwnerID: ownerID, AuthKeyID: authKeyID, CandidateDate: int64(candidateDate),
 	})

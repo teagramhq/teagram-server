@@ -169,12 +169,12 @@ func (s *Store) setUserStickerSetLive(
 			return nil, err
 		}
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin sticker-set %s: %w", action, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	if err = qtx.LockStickerTakedownInterlock(ctx); err != nil {
 		return nil, fmt.Errorf("lock sticker takedown interlock: %w", err)
 	}

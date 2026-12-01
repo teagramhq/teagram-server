@@ -33,7 +33,7 @@ func (s *Store) ChatHistoryForMemberSnapshot(ctx context.Context, viewerID, chat
 		Users:         map[int64]User{},
 		EntitledUsers: map[int64]bool{},
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
@@ -41,7 +41,7 @@ func (s *Store) ChatHistoryForMemberSnapshot(ctx context.Context, viewerID, chat
 		return ChatHistorySnapshot{}, fmt.Errorf("begin chat history snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	chatRows, err := qtx.ChatsByIDsForMember(ctx, db.ChatsByIDsForMemberParams{
 		UserID:  viewerID,

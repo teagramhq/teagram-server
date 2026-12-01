@@ -85,12 +85,12 @@ func (s *Store) SendCustomEmojiReaction(ctx context.Context, ownerID, localID, d
 }
 
 func (s *Store) sendReaction(ctx context.Context, ownerID, localID int64, reaction string, customDocumentID int64) ([]ReactionTarget, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	msg, err := qtx.MessageByOwnerLocal(ctx, db.MessageByOwnerLocalParams{OwnerID: ownerID, LocalID: localID})
 	if err != nil {
@@ -190,12 +190,12 @@ func (s *Store) sendReaction(ctx context.Context, ownerID, localID int64, reacti
 // ClearReaction removes the caller's reaction from a message they own.
 // Returns the set of (ownerID, localID) pairs whose copies were affected.
 func (s *Store) ClearReaction(ctx context.Context, ownerID, localID int64) ([]ReactionTarget, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	msg, err := qtx.MessageByOwnerLocal(ctx, db.MessageByOwnerLocalParams{OwnerID: ownerID, LocalID: localID})
 	if err != nil {
@@ -288,7 +288,7 @@ func (s *Store) ClearReaction(ctx context.Context, ownerID, localID int64) ([]Re
 //
 // Takes the chats row lock before the member-owner advisory locks so a
 // concurrent settings or membership change is serialized with this write.
-func sendChatReaction(ctx context.Context, tx pgx.Tx, qtx *db.Queries, reactorID int64, pre db.Message, reaction string, customDocumentID int64) ([]ReactionTarget, error) {
+func sendChatReaction(ctx context.Context, tx Tx, qtx Querier, reactorID int64, pre db.Message, reaction string, customDocumentID int64) ([]ReactionTarget, error) {
 	member, err := chatHasMember(ctx, qtx, pre.PeerID, reactorID)
 	if err != nil {
 		return nil, err
@@ -369,7 +369,7 @@ func sendChatReaction(ctx context.Context, tx pgx.Tx, qtx *db.Queries, reactorID
 	return affected, nil
 }
 
-func lockLiveReactionCustomEmoji(ctx context.Context, qtx *db.Queries, documentID int64) error {
+func lockLiveReactionCustomEmoji(ctx context.Context, qtx Querier, documentID int64) error {
 	if documentID <= 0 {
 		return nil
 	}
@@ -392,7 +392,7 @@ func lockLiveReactionCustomEmoji(ctx context.Context, qtx *db.Queries, documentI
 // copy of the chat message. Returns the (ownerID, localID) pairs affected.
 //
 // Same locking pattern as sendChatReaction.
-func clearChatReaction(ctx context.Context, tx pgx.Tx, qtx *db.Queries, reactorID int64, pre db.Message) ([]ReactionTarget, error) {
+func clearChatReaction(ctx context.Context, tx Tx, qtx Querier, reactorID int64, pre db.Message) ([]ReactionTarget, error) {
 	copies, err := chatCopies(ctx, qtx, pre)
 	if err != nil {
 		return nil, err
@@ -460,7 +460,7 @@ func (s *Store) ReactionsByOwnerLocalIDs(ctx context.Context, ownerID int64, loc
 	return reactionsByOwnerLocalIDs(ctx, s.q, ownerID, localIDs)
 }
 
-func reactionsByOwnerLocalIDs(ctx context.Context, q *db.Queries, ownerID int64, localIDs []int64) (map[int64][]Reaction, error) {
+func reactionsByOwnerLocalIDs(ctx context.Context, q Querier, ownerID int64, localIDs []int64) (map[int64][]Reaction, error) {
 	if len(localIDs) == 0 {
 		return map[int64][]Reaction{}, nil
 	}

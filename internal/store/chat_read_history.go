@@ -71,12 +71,12 @@ func (s *Store) ReadChatHistory(ctx context.Context, ownerID, chatID, maxID int6
 }
 
 func (s *Store) readChatHistoryAttempt(ctx context.Context, ownerID, chatID, bound int64, memberIDs []int64) (result ChatReadHistoryResult, retry bool, err error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return ChatReadHistoryResult{}, false, fmt.Errorf("begin chat read: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit or retry
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	ownerIDs := append([]int64(nil), memberIDs...)
 	if err := lockOwners(ctx, tx, ownerIDs...); err != nil {
@@ -122,7 +122,7 @@ func (s *Store) readChatHistoryAttempt(ctx context.Context, ownerID, chatID, bou
 	return result, false, nil
 }
 
-func advanceChatReadHistory(ctx context.Context, qtx *db.Queries, ownerID, chatID, bound int64, memberIDs []int64) (ChatReadHistoryResult, error) {
+func advanceChatReadHistory(ctx context.Context, qtx Querier, ownerID, chatID, bound int64, memberIDs []int64) (ChatReadHistoryResult, error) {
 	markers, err := qtx.ReadMarkers(ctx, db.ReadMarkersParams{
 		OwnerID: ownerID, PeerType: int16(PeerTypeChat), PeerID: chatID,
 	})

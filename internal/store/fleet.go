@@ -91,7 +91,7 @@ func (s *Store) PublishFleetSnapshot(ctx context.Context, sample FleetProcessSam
 	ctx, cancel := context.WithTimeout(ctx, FleetWriterDeadline)
 	defer cancel()
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin fleet snapshot publication: %w", err)
 	}
@@ -141,7 +141,7 @@ func (s *Store) PublishFleetSnapshot(ctx context.Context, sample FleetProcessSam
 	return nil
 }
 
-func syncFleetAccountSet(ctx context.Context, tx pgx.Tx, sample FleetProcessSample) error {
+func syncFleetAccountSet(ctx context.Context, tx Tx, sample FleetProcessSample) error {
 	if !sample.AccountsComplete || len(sample.AccountIDs) == 0 {
 		if _, err := tx.Exec(ctx, `DELETE FROM fleet_live_accounts WHERE generation = $1`, sample.Generation); err != nil {
 			return fmt.Errorf("clear unavailable or empty account set: %w", err)
@@ -157,9 +157,10 @@ func syncFleetAccountSet(ctx context.Context, tx pgx.Tx, sample FleetProcessSamp
 		return fmt.Errorf("check current account set: %w", err)
 	}
 	if !hasCurrentAccounts {
-		if _, err := tx.CopyFrom(
+		if _, err := copyFromPostgres(
 			ctx,
-			pgx.Identifier{"fleet_live_accounts"},
+			tx,
+			[]string{"fleet_live_accounts"},
 			[]string{"generation", "user_id"},
 			newFleetAccountCopySource(sample.AccountIDs, &sample.Generation),
 		); err != nil {
@@ -174,9 +175,10 @@ func syncFleetAccountSet(ctx context.Context, tx pgx.Tx, sample FleetProcessSamp
 	`); err != nil {
 		return fmt.Errorf("create pending account set: %w", err)
 	}
-	if _, err := tx.CopyFrom(
+	if _, err := copyFromPostgres(
 		ctx,
-		pgx.Identifier{"fleet_live_accounts_pending"},
+		tx,
+		[]string{"fleet_live_accounts_pending"},
 		[]string{"user_id"},
 		newFleetAccountCopySource(sample.AccountIDs, nil),
 	); err != nil {
@@ -206,9 +208,10 @@ func syncFleetAccountSet(ctx context.Context, tx pgx.Tx, sample FleetProcessSamp
 		return nil
 	}
 	if retainedAccounts == 0 {
-		if _, err := tx.CopyFrom(
+		if _, err := copyFromPostgres(
 			ctx,
-			pgx.Identifier{"fleet_live_accounts"},
+			tx,
+			[]string{"fleet_live_accounts"},
 			[]string{"generation", "user_id"},
 			newFleetAccountCopySource(sample.AccountIDs, &sample.Generation),
 		); err != nil {
@@ -281,7 +284,7 @@ func (s *Store) FleetSnapshot(ctx context.Context) (FleetSnapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, FleetReaderDeadline)
 	defer cancel()
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return FleetSnapshot{}, fmt.Errorf("begin fleet snapshot read: %w", err)
 	}
@@ -427,7 +430,7 @@ func (s *Store) DeleteFleetSnapshot(ctx context.Context, generation string) erro
 	ctx, cancel := context.WithTimeout(ctx, FleetWriterDeadline)
 	defer cancel()
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin fleet snapshot cleanup: %w", err)
 	}
@@ -499,7 +502,7 @@ func (s *Store) CleanupExpiredFleetTelemetry(ctx context.Context) error {
 }
 
 func (s *Store) cleanupExpiredFleetTelemetry(ctx context.Context) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin expired fleet telemetry cleanup: %w", err)
 	}
@@ -527,7 +530,7 @@ func (s *Store) cleanupExpiredFleetTelemetry(ctx context.Context) error {
 	return nil
 }
 
-func cleanExpiredFleetTelemetry(ctx context.Context, tx pgx.Tx) error {
+func cleanExpiredFleetTelemetry(ctx context.Context, tx Tx) error {
 	// Select candidates from snapshot metadata only. Acquire all available
 	// generation locks in one order before inspecting or mutating account rows.
 	rows, err := tx.Query(ctx, `
@@ -630,7 +633,7 @@ func cleanExpiredFleetTelemetry(ctx context.Context, tx pgx.Tx) error {
 
 // lockFleetGeneration coordinates telemetry for a generation even when its
 // snapshot row is absent. The transaction lock is held through commit/rollback.
-func lockFleetGeneration(ctx context.Context, tx pgx.Tx, generation string) error {
+func lockFleetGeneration(ctx context.Context, tx Tx, generation string) error {
 	if _, err := tx.Exec(ctx, `
 		SELECT pg_advisory_xact_lock(
 		    hashtextextended('teagram:fleet-generation:' || $1, 0)
@@ -641,7 +644,7 @@ func lockFleetGeneration(ctx context.Context, tx pgx.Tx, generation string) erro
 	return nil
 }
 
-func setFleetTransactionLimits(ctx context.Context, tx pgx.Tx) error {
+func setFleetTransactionLimits(ctx context.Context, tx Tx) error {
 	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '1500ms'`); err != nil {
 		return err
 	}
@@ -651,7 +654,7 @@ func setFleetTransactionLimits(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-func fleetDistinctCounts(ctx context.Context, tx pgx.Tx, generations []string) (map[string]int64, error) {
+func fleetDistinctCounts(ctx context.Context, tx Tx, generations []string) (map[string]int64, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT generation, count(*)
 		  FROM fleet_live_accounts

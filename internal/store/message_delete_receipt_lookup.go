@@ -75,7 +75,7 @@ func (s *Store) LookupMessageDeleteReceipt(
 
 func lookupMessageDeleteReceipt(
 	ctx context.Context,
-	q *db.Queries,
+	q Querier,
 	identity MessageDeleteReceiptLookupIdentity,
 	request MessageDeleteReceiptLookupRequest,
 ) (MessageDeleteReceiptLookup, error) {

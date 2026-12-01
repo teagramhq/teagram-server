@@ -22,12 +22,12 @@ func (s *Store) ReadChannelHistory(ctx context.Context, channelID, userID, maxID
 		return ErrMessageInvalid
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return fmt.Errorf("begin channel read: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	memberExists, err := qtx.IsChannelMember(ctx, db.IsChannelMemberParams{
 		ChannelID: channelID,
@@ -85,7 +85,7 @@ func (s *Store) ReadChannelHistory(ctx context.Context, channelID, userID, maxID
 	return nil
 }
 
-func insertInitialChannelReadState(ctx context.Context, qtx *db.Queries, channelID, userID, topID int64) error {
+func insertInitialChannelReadState(ctx context.Context, qtx Querier, channelID, userID, topID int64) error {
 	return qtx.InsertChannelReadStateForNewMember(ctx, db.InsertChannelReadStateForNewMemberParams{
 		ChannelID: channelID,
 		UserID:    userID,

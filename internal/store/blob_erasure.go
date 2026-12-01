@@ -328,12 +328,12 @@ func (s *Store) SweepBlobErasure(ctx context.Context, tempOlderThan, unassembled
 // mtime cutoff that found the candidate. Database failures are kept separate
 // from unlink failures for the worker-local counters.
 func (s *Store) reclaimTempBlob(ctx context.Context, c blobErasureCandidate, unassembledOlderThan time.Time) (removed, contended, unlinkFailed bool, err error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, false, false, fmt.Errorf("blob erasure: check temporary %q: begin: %w", c.key, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 
 	if _, err := qtx.LockFileForErase(ctx, c.id); err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -396,13 +396,13 @@ func (s *Store) reclaimTempBlob(ctx context.Context, c blobErasureCandidate, una
 // result distinguishes a storage unlink failure from a database failure for
 // the operator-facing counters.
 func (s *Store) reclaimOrphanBlob(ctx context.Context, c blobErasureCandidate) (removed, unlinkFailed bool, err error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, false, fmt.Errorf("blob erasure: check %q: begin: %w", c.key, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	exists, err := s.q.WithTx(tx).FileExistsForBlob(ctx, c.id)
+	exists, err := s.queriesForTx(tx).FileExistsForBlob(ctx, c.id)
 	if err != nil {
 		return false, false, fmt.Errorf("blob erasure: check %q: %w", c.key, err)
 	}

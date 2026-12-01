@@ -6,8 +6,6 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
-
-	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
 // ErrServerAdministrationInvalid is returned when the durable singleton is
@@ -43,7 +41,7 @@ func (s *Store) IsServerAdministrator(ctx context.Context, userID int64) (bool, 
 // election state are all verified from the database before the sole authority
 // field is changed.
 func (s *Store) AssignOperatorServerAdministrator(ctx context.Context) (err error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin operator administration: %w", err)
 	}
@@ -60,7 +58,7 @@ func (s *Store) AssignOperatorServerAdministrator(ctx context.Context) (err erro
 		return fmt.Errorf("lock users relation: %w", err)
 	}
 
-	qtx := s.q.WithTx(tx)
+	qtx := s.queriesForTx(tx)
 	administration, err := qtx.LockServerAdministration(ctx)
 	if err != nil {
 		return fmt.Errorf("lock server administration: %w", err)
@@ -116,7 +114,7 @@ func (s *Store) AssignOperatorServerAdministrator(ctx context.Context) (err erro
 	return nil
 }
 
-func lockOperatorAccount(ctx context.Context, tx pgx.Tx) (int64, error) {
+func lockOperatorAccount(ctx context.Context, tx Tx) (int64, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT id, phone, username, login_mode
 		FROM users
@@ -160,7 +158,7 @@ func lockOperatorAccount(ctx context.Context, tx pgx.Tx) (int64, error) {
 	return operatorID, nil
 }
 
-func lockOperatorUsername(ctx context.Context, tx pgx.Tx, operatorID int64) error {
+func lockOperatorUsername(ctx context.Context, tx Tx, operatorID int64) error {
 	rows, err := tx.Query(ctx, `
 		SELECT handle, owner_type, owner_id
 		FROM usernames
@@ -197,7 +195,7 @@ func lockOperatorUsername(ctx context.Context, tx pgx.Tx, operatorID int64) erro
 	return nil
 }
 
-func (s *Store) lockReadableOperatorVerifier(ctx context.Context, tx pgx.Tx, operatorID int64) error {
+func (s *Store) lockReadableOperatorVerifier(ctx context.Context, tx Tx, operatorID int64) error {
 	rows, err := tx.Query(ctx, `
 		SELECT user_id, verifier
 		FROM user_passwords
@@ -246,7 +244,7 @@ func (s *Store) lockReadableOperatorVerifier(ctx context.Context, tx pgx.Tx, ope
 // caller's account-creation transaction. The row lock makes the integrity
 // check and the conditional update one database-owned decision while still
 // allowing a transaction that rolls back to leave the election open.
-func (s *Store) electServerAdministrator(ctx context.Context, qtx *db.Queries, userID int64) error {
+func (s *Store) electServerAdministrator(ctx context.Context, qtx Querier, userID int64) error {
 	rows, err := qtx.LockServerAdministration(ctx)
 	if err != nil {
 		return fmt.Errorf("lock server administration: %w", err)
@@ -279,7 +277,7 @@ func (s *Store) electServerAdministrator(ctx context.Context, qtx *db.Queries, u
 // assigning authority. The caller has already inserted the ordinary account
 // in the same transaction, so the deferred users trigger sees a closed state
 // when the transaction commits.
-func closeServerAdministratorElection(ctx context.Context, qtx *db.Queries) error {
+func closeServerAdministratorElection(ctx context.Context, qtx Querier) error {
 	rows, err := qtx.LockServerAdministration(ctx)
 	if err != nil {
 		return fmt.Errorf("lock server administration: %w", err)
