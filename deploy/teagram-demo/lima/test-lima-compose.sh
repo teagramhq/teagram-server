@@ -292,6 +292,8 @@ expect 'criterion 1: outbound services use public DNS upstreams' \
 
 if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'command_args_foreground="stack-supervise"' "$SCRIPT_DIR/install-egress-isolation.sh" \
+  && grep -Fq 'start_pre() {' "$SCRIPT_DIR/install-egress-isolation.sh" \
+  && grep -Fq '/run/teagram-demo-stack-started-at' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'respawn_max=0' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'need teagram-demo-egress' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'after tailscale' "$SCRIPT_DIR/install-egress-isolation.sh" \
@@ -378,12 +380,27 @@ RUNTIME_FIXTURE=$TMP_DIR/runtime-memory-fixture
 RUNTIME_PROC_ROOT=$RUNTIME_FIXTURE/proc
 RUNTIME_CGROUP_ROOT=$RUNTIME_FIXTURE/cgroup
 RUNTIME_MEMINFO=$RUNTIME_FIXTURE/meminfo
+RUNTIME_EVENT_SINCE_FILE=$RUNTIME_FIXTURE/events-since
 mkdir -p "$MEMORY_TEST_BIN" "$RUNTIME_PROC_ROOT" "$RUNTIME_CGROUP_ROOT"
 cat > "$MEMORY_TEST_BIN/docker" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
 scenario=${TEAGRAM_TEST_MEMORY_CHECK:?}
+if [[ ${1:-} == events ]]; then
+  if [[ " $* " != *" --filter label=com.docker.compose.project=runtime-test "* \
+    || " $* " != *" --filter event=oom "* \
+    || " $* " != *" --since "* \
+    || " $* " != *" --until "* ]]; then
+    printf 'runtime OOM event query omitted required filters or bounds: %s\n' "$*" >&2
+    exit 64
+  fi
+  if [[ $scenario == runtime-oom-event-recovered ]]; then
+    printf 'container-teagramd\n'
+  fi
+  exit 0
+fi
+
 if [[ ${1:-} == compose ]]; then
   action=
   for argument in "$@"; do
@@ -424,6 +441,18 @@ if [[ ${1:-} == inspect ]]; then
     esac
     if [[ $scenario == runtime-oom-killed && $service == teagramd ]]; then
       oom_killed=true
+    fi
+    if [[ $scenario == runtime-delayed-start ]]; then
+      count_file=${TEAGRAM_TEST_RUNTIME_FIXTURE:?}/inspect-count-$service
+      count=0
+      [[ ! -r $count_file ]] || read -r count < "$count_file"
+      count=$((count + 1))
+      printf '%s\n' "$count" > "$count_file"
+      if [[ $service == migrate && $count -le 2 ]]; then
+        status=running
+      elif [[ $service == cloudflared && $count -le 2 ]]; then
+        health=starting
+      fi
     fi
     printf '%s %s %s %s %s %s\n' \
       "$status" "$exit_code" "$oom_killed" "$limit" "$pid" "$health"
@@ -504,6 +533,7 @@ prepare_runtime_memory_fixture() {
       > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.events"
   done
   printf 'MemTotal: 1048576 kB\nMemAvailable: %s kB\n' "$available_kib" > "$RUNTIME_MEMINFO"
+  printf '2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_SINCE_FILE"
 }
 
 run_verify_runtime_case() {
@@ -511,10 +541,13 @@ run_verify_runtime_case() {
   prepare_runtime_memory_fixture "$scenario" "$available_kib"
   if PATH="$MEMORY_TEST_BIN:$PATH" \
     TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
+    TEAGRAM_TEST_RUNTIME_FIXTURE="$RUNTIME_FIXTURE" \
     TEAGRAM_DEMO_TEST_PROC_ROOT="$RUNTIME_PROC_ROOT" \
     TEAGRAM_DEMO_TEST_CGROUP_ROOT="$RUNTIME_CGROUP_ROOT" \
     TEAGRAM_DEMO_TEST_MEMINFO_FILE="$RUNTIME_MEMINFO" \
+    TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE="$RUNTIME_EVENT_SINCE_FILE" \
     TEAGRAM_DEMO_MEMORY_SCENARIO=runtime-test \
+    TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
     "$SCRIPT_DIR/verify-runtime.sh" > "$output" 2>&1; then
     status=0
   else
@@ -525,6 +558,15 @@ run_verify_runtime_case() {
       ok 'verify-runtime accepts healthy services with sufficient memory headroom'
     else
       not_ok 'verify-runtime accepts healthy services with sufficient memory headroom'
+      cat "$output" >&2
+    fi
+  elif [[ $scenario == runtime-delayed-start ]]; then
+    if ((status == 0)) && grep -Fq 'PASS runtime-readiness' "$output" \
+      && [[ $(<"$RUNTIME_FIXTURE/inspect-count-migrate") -ge 3 ]] \
+      && [[ $(<"$RUNTIME_FIXTURE/inspect-count-cloudflared") -ge 3 ]]; then
+      ok 'verify-runtime waits for delayed migration and service readiness'
+    else
+      not_ok 'verify-runtime waits for delayed migration and service readiness'
       cat "$output" >&2
     fi
   elif ((status != 0)) && grep -Fq "$expected" "$output"; then
@@ -561,6 +603,8 @@ run_startup_memory_case() {
 }
 
 run_verify_runtime_case runtime-pass ''
+run_verify_runtime_case runtime-delayed-start ''
+run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: container-teagramd'
 run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
 run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
 run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='

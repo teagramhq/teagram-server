@@ -11,11 +11,15 @@ SCENARIO=${TEAGRAM_DEMO_MEMORY_SCENARIO:-runtime}
 PROC_ROOT=${TEAGRAM_DEMO_TEST_PROC_ROOT:-/proc}
 CGROUP_ROOT=${TEAGRAM_DEMO_TEST_CGROUP_ROOT:-/sys/fs/cgroup}
 MEMINFO_FILE=${TEAGRAM_DEMO_TEST_MEMINFO_FILE:-/proc/meminfo}
+EVENT_SINCE_FILE=${TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE:-/run/teagram-demo-stack-started-at}
 LONG_RUNNING_SERVICES=(postgres teagramd turnstile-egress haproxy edge cloudflared)
 ONE_SHOT_SERVICES=(migrate)
 MIN_HEADROOM_BYTES=$((2 * 1024 * 1024))
 MIN_AVAILABLE_KIB=$((100 * 1024))
+READY_TIMEOUT_SECONDS=180
+READY_POLL_SECONDS=2
 failures=0
+READINESS_FAILURE=''
 
 compose() {
   env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
@@ -30,6 +34,106 @@ compose() {
 fail() {
   printf 'FAIL %s: %s\n' "$1" "$2"
   failures=$((failures + 1))
+}
+
+wait_for_stack_ready() {
+  local started=$SECONDS deadline=$((SECONDS + READY_TIMEOUT_SECONDS))
+  local service expected ids_output id state status exit_code oom_killed limit_bytes pid health
+  local -a ids pending
+
+  while ((SECONDS < deadline)); do
+    pending=()
+    for service in "${LONG_RUNNING_SERVICES[@]}"; do
+      expected=running
+      if ! ids_output=$(compose ps --all --quiet "$service" 2>/dev/null); then
+        pending+=("$service compose-ps=unavailable")
+        continue
+      fi
+      ids=()
+      while IFS= read -r id; do
+        [[ -n $id ]] && ids+=("$id")
+      done <<< "$ids_output"
+      if ((${#ids[@]} != 1)); then
+        pending+=("$service containers=${#ids[@]}")
+        continue
+      fi
+      if ! state=$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.HostConfig.Memory}} {{.State.Pid}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${ids[0]}" 2>/dev/null); then
+        pending+=("$service inspect=unavailable")
+        continue
+      fi
+      read -r status exit_code oom_killed limit_bytes pid health <<<"$state"
+      if [[ $status != "$expected" || ( $health != none && $health != healthy ) ]]; then
+        pending+=("$service status=$status health=$health")
+      fi
+    done
+
+    for service in "${ONE_SHOT_SERVICES[@]}"; do
+      if ! ids_output=$(compose ps --all --quiet "$service" 2>/dev/null); then
+        pending+=("$service compose-ps=unavailable")
+        continue
+      fi
+      ids=()
+      while IFS= read -r id; do
+        [[ -n $id ]] && ids+=("$id")
+      done <<< "$ids_output"
+      if ((${#ids[@]} != 1)); then
+        pending+=("$service containers=${#ids[@]}")
+        continue
+      fi
+      if ! state=$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.HostConfig.Memory}} {{.State.Pid}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${ids[0]}" 2>/dev/null); then
+        pending+=("$service inspect=unavailable")
+        continue
+      fi
+      read -r status exit_code oom_killed limit_bytes pid health <<<"$state"
+      if [[ $status == exited && $exit_code != 0 ]]; then
+        READINESS_FAILURE="migrate exited unsuccessfully with status $exit_code"
+        return 1
+      fi
+      if [[ $status != exited || $exit_code != 0 ]]; then
+        pending+=("$service status=$status exit=$exit_code")
+      fi
+    done
+
+    if ((${#pending[@]} == 0)); then
+      printf 'PASS runtime-readiness elapsed=%s seconds timeout=%s seconds\n' \
+        "$((SECONDS - started))" "$READY_TIMEOUT_SECONDS"
+      return 0
+    fi
+    sleep "$READY_POLL_SECONDS"
+  done
+
+  READINESS_FAILURE="services not ready within ${READY_TIMEOUT_SECONDS} seconds: ${pending[*]}"
+  return 1
+}
+
+check_startup_oom_events() {
+  local since now events container
+  if [[ ! -r $EVENT_SINCE_FILE ]]; then
+    fail startup-oom-events "startup timestamp is unavailable: $EVENT_SINCE_FILE"
+    return
+  fi
+  since=$(<"$EVENT_SINCE_FILE")
+  if [[ ! $since =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+    fail startup-oom-events "invalid startup timestamp in $EVENT_SINCE_FILE"
+    return
+  fi
+  if ! now=$(date -u +%Y-%m-%dT%H:%M:%SZ); then
+    fail startup-oom-events 'could not read the current UTC time'
+    return
+  fi
+  if ! events=$(docker events --filter type=container --filter event=oom \
+    --filter "label=com.docker.compose.project=$PROJECT_NAME" \
+    --since "$since" --until "$now" --format '{{.Actor.Attributes.name}}'); then
+    fail startup-oom-events 'docker events query failed'
+    return
+  fi
+  while IFS= read -r container; do
+    [[ -n $container ]] || continue
+    fail startup-oom-events "$container emitted an OOM event since $since"
+  done <<< "$events"
+  if [[ -z $events ]]; then
+    printf 'PASS startup-oom-events project=%s since=%s\n' "$PROJECT_NAME" "$since"
+  fi
 }
 
 memory_cgroup_path() {
@@ -117,6 +221,9 @@ check_service() {
 if ! command -v docker >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1; then
   fail tools 'docker and awk are required'
 else
+  if ! wait_for_stack_ready; then
+    fail runtime-readiness "$READINESS_FAILURE"
+  fi
   for service in "${LONG_RUNNING_SERVICES[@]}"; do
     check_service "$service" running
   done
@@ -132,6 +239,10 @@ elif ((available_kib < MIN_AVAILABLE_KIB)); then
   fail host-memory "MemAvailable=${available_kib} KiB; need at least ${MIN_AVAILABLE_KIB} KiB"
 else
   printf 'PASS host-memory MemAvailable=%s KiB minimum=%s KiB\n' "$available_kib" "$MIN_AVAILABLE_KIB"
+fi
+
+if command -v docker >/dev/null 2>&1; then
+  check_startup_oom_events
 fi
 
 if ((failures == 0)); then

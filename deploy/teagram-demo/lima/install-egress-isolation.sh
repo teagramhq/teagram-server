@@ -844,6 +844,11 @@ depend() {
   need teagram-demo-egress
 }
 
+start_pre() {
+  umask 077
+  date -u +%Y-%m-%dT%H:%M:%SZ > /run/teagram-demo-stack-started-at
+}
+
 supervisor=supervise-daemon
 command=/opt/teagram-demo/deploy/teagram-demo/lima/install-egress-isolation.sh
 command_args_foreground="stack-supervise"

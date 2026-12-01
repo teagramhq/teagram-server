@@ -17,7 +17,7 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
 | `test-startup-memory.sh` | Starts only the pinned Squid and HAProxy services at their configured limits, then fails on a failed start, OOM, or less than 2 MiB headroom. CI runs it as the proxy-only Compose startup check. |
-| `verify-runtime.sh` | Read-only post-start check for every container's OOM state, running-service cgroup peak and headroom, migration exit, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
+| `verify-runtime.sh` | Read-only post-start check that waits up to 180 seconds for successful migration and ready services, checks project OOM events since OpenRC startup, then verifies container OOM state, cgroup peak and headroom, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
 | `deploy-main.sh` | Stops the old server, migrates, starts one new server, checks `/healthz`, and restores the previous image if the new release fails. |
 | `install-deploy-entry.sh` | Idempotent root installer for the root forced-command key and port 2223 SSH listener. It moves the Stage 1 proxy temp and HAProxy socket paths into the external runtime directory before scanning checkout ownership. Run by Steward at cutover. |
 
@@ -123,7 +123,13 @@ The long-running Lima stack uses 193 MiB of limits. `migrate` has a separate
 available with the stack stopped, leaving 172 MiB after subtracting the
 configured long-running limits. The read-only `verify-runtime.sh` check requires
 at least 100 MiB available after startup and confirms every demo container
-reports `OOMKilled=false`.
+reports `OOMKilled=false`. OpenRC records the stack supervisor start time before
+launching it; the verifier waits up to 180 seconds for `migrate` to exit 0,
+long-running services to be running, and configured healthchecks to pass before
+collecting memory metrics. It also queries Docker's project-filtered OOM event
+history from that start time, so a service that was OOM-killed and then
+restarted still fails the check even if Docker has cleared the container's
+current `OOMKilled` state.
 
 The migration sample in the table completed successfully in CI before the
 enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The proxy startup check starts only the pinned Squid and HAProxy services, then records each cgroup peak, configured limit, headroom, and `oom_kill` count. It fails on a failed start, any OOM kill, or less than 2 MiB headroom. Full-stack startup, reseed, and one-hour idle measurements are deferred to MAIN-4765.
