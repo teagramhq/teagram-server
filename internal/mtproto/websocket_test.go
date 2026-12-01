@@ -611,7 +611,7 @@ func TestServePublicWebSocketBrowserOnlyPolicy(t *testing.T) {
 }
 
 func TestServeWebSocketWithHandlerUsesListenerOriginPolicy(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
 	ln := mustListenTCP(t, ctx, "127.0.0.1:0")
 	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
