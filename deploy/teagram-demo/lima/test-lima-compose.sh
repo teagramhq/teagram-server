@@ -348,6 +348,8 @@ if startup.count("--seed --endpoint teagramd:2443 --owner-username demo_seed_own
     raise SystemExit("Lima memory CI must exercise both initial seed and reseed")
 if startup.index("chmod 0700 /var/lib/teagramd") > startup.index("chown 65532:65532 /var/lib/teagramd"):
     raise SystemExit("Lima memory CI must set key-volume permissions before dropping CHOWN capability")
+if r"fingerprint=\(-\{0,1\}[0-9][0-9]*\)" not in startup or r"[[ $fingerprint =~ ^-?[0-9]+$ ]]" not in startup:
+    raise SystemExit("Lima memory CI must accept signed int64 RSA fingerprints from bootstrap-identity")
 for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
     if service not in runtime:
         raise SystemExit(f"Lima runtime memory verification omits {service}")

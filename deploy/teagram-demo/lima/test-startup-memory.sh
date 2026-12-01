@@ -237,8 +237,8 @@ docker run --rm --network none --user 0:0 --cap-drop ALL --cap-add CHOWN \
 identity_output=$(docker run --rm --network none --read-only --user 65532:65532 --cap-drop ALL \
   --mount "type=volume,source=${PROJECT}_tgkey,target=/var/lib/teagramd" \
   teagramd:local bootstrap-identity)
-fingerprint=$(sed -n 's/.*fingerprint=\([0-9][0-9]*\).*/\1/p' <<<"$identity_output")
-[[ $fingerprint =~ ^[1-9][0-9]*$ ]] || {
+fingerprint=$(sed -n 's/.*fingerprint=\(-\{0,1\}[0-9][0-9]*\).*/\1/p' <<<"$identity_output")
+[[ $fingerprint =~ ^-?[0-9]+$ ]] || {
   printf 'could not parse disposable server identity fingerprint\n' >&2
   exit 1
 }
