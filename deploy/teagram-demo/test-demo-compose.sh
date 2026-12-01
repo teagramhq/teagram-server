@@ -1751,6 +1751,19 @@ assert_text_order(deploy_preflight, "deploy-main.sh proxy preflight", [
     'demo_reload_edge',
     'demo_render_config "$TARGET_RENDER"',
 ])
+postgres_guard_call = deploy.split('TARGET_POSTGRES_HASH=', 1)[1].split(
+    'python3 "$MODE_HELPER" containers', 1
+)[0]
+if 'demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH"' not in postgres_guard_call:
+    raise SystemExit("deploy-main.sh: deployment must validate PostgreSQL changes against the prior config")
+postgres_guard = deploy.split('demo_require_postgres_configuration_current() {', 1)[1].split("\n}", 1)[0]
+for fragment in (
+    'git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:docker-compose.yml"',
+    '"$live_hash" == "$previous_hash"',
+    'del(.healthcheck)',
+):
+    if fragment not in postgres_guard:
+        raise SystemExit(f"deploy-main.sh: PostgreSQL healthcheck allowance is missing {fragment}")
 resume_match = deploy.split("demo_interrupted_install_matches() {", 1)[1].split("\n}", 1)[0]
 assert_text_order(resume_match, "deploy-main.sh interrupted install state", [
     '[[ -f "$DEMO_AUTHORITY_DIR/mode.json" && ! -L "$DEMO_AUTHORITY_DIR/mode.json" ]]',
@@ -2077,6 +2090,83 @@ assert_text_order(wipe, "wipe-weekly.sh persistent identity check", [
     '[[ "$ACTIVE_GENERATION" == "$AFTER_GENERATION" ]]',
 ])
 PY
+
+POSTGRES_GUARD_FUNCTION="$TMP_DIR/demo-postgres-compose-guard.sh"
+POSTGRES_GUARD_TEST="$TMP_DIR/demo-postgres-compose-guard-test.sh"
+POSTGRES_GUARD_FIXTURES="$TMP_DIR/postgres-compose-guard"
+mkdir -p "$POSTGRES_GUARD_FIXTURES"
+sed -n '/^demo_require_postgres_configuration_current() {$/,/^}/p' \
+  "$SCRIPT_DIR/deploy-main.sh" > "$POSTGRES_GUARD_FUNCTION"
+jq -n '
+  {services: {postgres: {
+    image: "mirror.gcr.io/library/postgres:18-alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    platform: "linux/amd64",
+    environment: {POSTGRES_PASSWORD: "fixture", POSTGRES_DB: "teagram"},
+    volumes: [{type: "volume", source: "pgdata", target: "/var/lib/postgresql"}],
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U postgres -d teagram"]}
+  }}}
+' > "$POSTGRES_GUARD_FIXTURES/previous.json"
+jq '.services.postgres.healthcheck.test = ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]' \
+  "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json"
+jq '.services.postgres.image = "postgres:19-alpine"' \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/image-change.json"
+jq '.services.postgres.volumes[0].source = "replacement-pgdata"' \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/volume-change.json"
+cat > "$POSTGRES_GUARD_TEST" <<'BASH'
+set -Eeuo pipefail
+source "$POSTGRES_GUARD_FUNCTION"
+TMP_DIR="$POSTGRES_GUARD_FIXTURES/tmp"
+mkdir -p "$TMP_DIR"
+DEMO_REPO_ROOT="$POSTGRES_GUARD_FIXTURES/repo"
+PREV_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+PREVIOUS_RENDER="$POSTGRES_GUARD_FIXTURES/previous.json"
+PREVIOUS_HASH=$(printf '1%.0s' {1..64})
+TARGET_HASH=$(printf '2%.0s' {1..64})
+DRIFT_HASH=$(printf '3%.0s' {1..64})
+LIVE_HASH=$PREVIOUS_HASH
+demo_fail() { printf 'fixture failure: %s\n' "$1" >&2; return 1; }
+git() {
+  [[ "$*" == "-C $DEMO_REPO_ROOT show $PREV_SHA:docker-compose.yml" ]] || return 1
+  printf 'services: {}\n'
+}
+demo_compose_with_file() {
+  local compose_file="$1"
+  shift
+  [[ "$compose_file" == "$TMP_DIR/previous-docker-compose.yml" ]] || return 1
+  case "$*" in
+    'config --format json') cat "$PREVIOUS_RENDER" ;;
+    'config --hash postgres') printf 'postgres %s\n' "$PREVIOUS_HASH" ;;
+    *) return 1 ;;
+  esac
+}
+
+demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" \
+  > "$POSTGRES_GUARD_FIXTURES/accepted.log"
+grep -Fq 'healthcheck-only' "$POSTGRES_GUARD_FIXTURES/accepted.log"
+
+for changed_config in image-change volume-change; do
+  if demo_require_postgres_configuration_current \
+    "$POSTGRES_GUARD_FIXTURES/$changed_config.json" "$TARGET_HASH" "$LIVE_HASH" \
+    > /dev/null 2>&1; then
+    printf 'PostgreSQL %s change bypassed the deployment guard\n' "$changed_config" >&2
+    exit 1
+  fi
+done
+
+if demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$DRIFT_HASH" \
+  > /dev/null 2>&1; then
+  printf 'PostgreSQL live drift bypassed the deployment guard\n' >&2
+  exit 1
+fi
+
+demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$TARGET_HASH"
+BASH
+env POSTGRES_GUARD_FUNCTION="$POSTGRES_GUARD_FUNCTION" \
+  POSTGRES_GUARD_FIXTURES="$POSTGRES_GUARD_FIXTURES" \
+  bash "$POSTGRES_GUARD_TEST"
 
 SEED_SLOT_BIN="$TMP_DIR/seed-slot-bin"
 SEED_SLOT_STATE="$TMP_DIR/seed-slot-state"

@@ -81,6 +81,49 @@ demo_restore_env_after_rollback() {
   DEMO_ENV_BACKUP=
 }
 
+demo_require_postgres_configuration_current() {
+  local target_render="$1" target_hash="$2" live_hash="$3"
+  local previous_compose="$TMP_DIR/previous-docker-compose.yml"
+  local previous_render="$TMP_DIR/previous-docker-compose.json"
+  local previous_hash
+
+  [[ "$target_hash" =~ ^[0-9a-f]{64}$ && "$live_hash" =~ ^[0-9a-f]{64}$ ]] || {
+    demo_fail 'PostgreSQL Compose hash is invalid'
+    return 1
+  }
+  [[ "$target_hash" == "$live_hash" ]] && return 0
+  [[ "$PREV_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+    demo_fail 'previous deployment revision is unavailable for PostgreSQL comparison'
+    return 1
+  }
+  git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:docker-compose.yml" > "$previous_compose" || {
+    demo_fail 'previous PostgreSQL Compose configuration is unavailable'
+    return 1
+  }
+  demo_compose_with_file "$previous_compose" config --format json > "$previous_render" || {
+    demo_fail 'previous PostgreSQL Compose configuration could not be rendered'
+    return 1
+  }
+  previous_hash=$(demo_compose_with_file "$previous_compose" config --hash postgres |
+    awk '$1 == "postgres" {print $2}') || {
+    demo_fail 'previous PostgreSQL Compose hash could not be read'
+    return 1
+  }
+  [[ "$previous_hash" =~ ^[0-9a-f]{64}$ && "$live_hash" == "$previous_hash" ]] || {
+    demo_fail 'running PostgreSQL Compose settings differ from the previous deployment'
+    return 1
+  }
+  # shellcheck disable=SC2016 # These are jq variables, not shell expansions.
+  jq -e --slurpfile previous "$previous_render" '
+    (.services.postgres | del(.healthcheck)) ==
+    ($previous[0].services.postgres | del(.healthcheck))
+  ' "$target_render" >/dev/null || {
+    demo_fail 'PostgreSQL Compose settings changed; handle database image or volume migrations separately'
+    return 1
+  }
+  printf 'demo PostgreSQL change is healthcheck-only; database image, environment, and volumes match the previous deployment\n'
+}
+
 demo_restore_legacy_edge_after_rollback() {
   local legacy_compose="$TMP_DIR/legacy-edge-compose.yaml"
   local legacy_nginx="$TMP_DIR/legacy-edge-nginx.conf"
@@ -460,8 +503,7 @@ mapfile -t POSTGRES_IDS < <(demo_compose ps -q postgres)
 (("${#POSTGRES_IDS[@]}" == 1)) || demo_fail 'running demo database is missing or ambiguous'
 TARGET_POSTGRES_HASH=$(demo_compose config --hash postgres | awk '$1 == "postgres" {print $2}')
 LIVE_POSTGRES_HASH=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "${POSTGRES_IDS[0]}")
-[[ "$TARGET_POSTGRES_HASH" =~ ^[0-9a-f]{64}$ && "$LIVE_POSTGRES_HASH" == "$TARGET_POSTGRES_HASH" ]] ||
-  demo_fail 'PostgreSQL Compose settings changed; handle database image or volume migrations separately'
+demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH"
 python3 "$MODE_HELPER" containers --checkout "$DEMO_REPO_ROOT" \
   < "$TMP_DIR/containers.raw.json" > "$TMP_DIR/containers.json"
 python3 "$MODE_HELPER" compose --checkout "$DEMO_REPO_ROOT" \
