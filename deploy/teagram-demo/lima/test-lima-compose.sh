@@ -534,7 +534,10 @@ EVENT_MONITOR_TEST_BIN=$TMP_DIR/oom-monitor-test-bin
 mkdir -p "$EVENT_MONITOR_TEST_BIN"
 cat > "$EVENT_MONITOR_TEST_BIN/docker-events-server.py" <<'PY'
 #!/usr/bin/env python3
+import calendar
+import datetime
 import json
+import select
 import socket
 import sys
 import time
@@ -544,47 +547,121 @@ from urllib.parse import parse_qs, urlsplit
 socket_path, scenario = sys.argv[1:]
 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 listener.bind(socket_path)
-listener.listen(1)
-connection, _ = listener.accept()
-request = b""
-while b"\r\n\r\n" not in request:
-    chunk = connection.recv(4096)
-    if not chunk:
-        raise SystemExit("recorder closed before sending its Docker events request")
-    request += chunk
-request_line = request.split(b"\r\n", 1)[0].decode("ascii")
-parts = request_line.split()
-if len(parts) != 3 or parts[0] != "GET":
-    raise SystemExit(f"unexpected Docker events request: {request_line}")
-query = parse_qs(urlsplit(parts[1]).query)
-filters = json.loads(query.get("filters", ["{}"])[0])
-expected_filters = {
-    "type": ["container"],
-    "event": ["oom"],
-    "label": ["com.docker.compose.project=runtime-test"],
-}
-if parts[1].split("?", 1)[0] != "/events" or filters != expected_filters \
-        or query.get("since") != ["2026-12-01T00:00:00Z"]:
-    raise SystemExit(f"unexpected Docker events filter: {parts[1]}")
-if scenario == "recorder-stalls":
-    while connection.recv(4096):
-        pass
-    raise SystemExit(0)
-event = {
-    "Type": "container",
-    "Action": "oom",
-    "Actor": {"ID": "container-id", "Attributes": {"name": "container-teagramd"}},
-}
-body = json.dumps(event).encode("utf-8") + b"\n"
-connection.sendall(
-    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-    b"Transfer-Encoding: chunked\r\n\r\n"
-    + f"{len(body):X}\r\n".encode("ascii")
-    + body
-    + b"\r\n"
-)
-while connection.recv(4096):
-    time.sleep(0.01)
+listener.settimeout(10)
+listener.listen(3)
+
+
+def read_request(connection):
+    request = b""
+    while b"\r\n\r\n" not in request:
+        chunk = connection.recv(4096)
+        if not chunk:
+            raise SystemExit("recorder closed before completing its Docker API request")
+        request += chunk
+    head, body = request.split(b"\r\n\r\n", 1)
+    lines = head.decode("ascii").split("\r\n")
+    method, target, _protocol = lines[0].split()
+    headers = {}
+    for line in lines[1:]:
+        key, value = line.split(":", 1)
+        headers[key.lower()] = value.strip()
+    content_length = int(headers.get("content-length", "0"))
+    while len(body) < content_length:
+        body += connection.recv(4096)
+    return method, target, body[:content_length]
+
+
+def respond(connection, status, body=b""):
+    reasons = {201: "Created", 204: "No Content"}
+    connection.sendall(
+        f"HTTP/1.1 {status} {reasons[status]}\r\n".encode("ascii")
+        + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+        + body
+    )
+
+
+def send_event(stream, event):
+    body = json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n"
+    stream.sendall(f"{len(body):X}\r\n".encode("ascii") + body + b"\r\n")
+
+
+event_stream = None
+probe_token = None
+for request_number in range(3):
+    connection, _ = listener.accept()
+    method, target, body = read_request(connection)
+    parsed = urlsplit(target)
+    if request_number == 0:
+        if method != "GET" or parsed.path != "/events":
+            raise SystemExit(f"unexpected Docker events request: {method} {target}")
+        query = parse_qs(parsed.query)
+        filters = json.loads(query.get("filters", ["{}"])[0])
+        expected_filters = {"type": ["container", "network"]}
+        expected_cursor = str(calendar.timegm(datetime.datetime.strptime(
+            "2026-12-01T00:00:00Z", "%Y-%m-%dT%H:%M:%SZ").timetuple()))
+        if filters != expected_filters or query.get("since") != [expected_cursor]:
+            raise SystemExit(f"unexpected Docker event cursor or filters: {target}")
+        event_stream = connection
+        connection.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+        )
+        # Return headers before registering the stream; the recorder must wait
+        # for the sentinel event below, not HTTP 200.
+        continue
+
+    if method == "POST" and parsed.path == "/networks/create":
+        if request_number != 1 or event_stream is None:
+            raise SystemExit(f"unexpected Docker network create request: {target}")
+        payload = json.loads(body)
+        network_name = payload.get("Name", "")
+        labels = payload.get("Labels", {})
+        probe_token = labels.get("com.teagram.demo.oom-monitor-token")
+        if parsed.query or not probe_token or network_name != f"tdom-{probe_token}" \
+                or payload.get("Driver") != "bridge" or payload.get("Internal") is not True \
+                or labels.get("com.docker.compose.project") != "runtime-test":
+            raise SystemExit("recorder did not create its isolated sentinel network")
+        respond(connection, 201, json.dumps({"Id": "probe-network-id"}).encode("ascii"))
+        if scenario == "recorder-live":
+            time.sleep(0.05)
+            send_event(event_stream, {
+                "Type": "network",
+                "Action": "create",
+                "Actor": {"ID": "probe-network-id", "Attributes": {"name": network_name}},
+            })
+            send_event(event_stream, {
+                "Type": "container",
+                "Action": "oom",
+                "Actor": {
+                    "ID": "container-id",
+                    "Attributes": {
+                        "name": "container-teagramd",
+                        "com.docker.compose.project": "runtime-test",
+                    },
+                },
+            })
+        connection.close()
+        continue
+
+    if method == "DELETE" and parsed.path == f"/networks/tdom-{probe_token}":
+        if request_number != 2 or probe_token is None:
+            raise SystemExit(f"unexpected Docker probe network removal: {target}")
+        respond(connection, 204)
+        connection.close()
+        break
+    raise SystemExit(f"unexpected Docker API request: {method} {target}")
+
+if event_stream is None:
+    raise SystemExit("recorder did not open a Docker event stream")
+end = time.monotonic() + 8
+while time.monotonic() < end:
+    readable, _, _ = select.select([event_stream], [], [], 0.1)
+    if readable and not event_stream.recv(1):
+        break
+else:
+    raise SystemExit("recorder left its Docker event stream open after shutdown")
+event_stream.close()
+listener.close()
 PY
 chmod 755 "$EVENT_MONITOR_TEST_BIN/docker-events-server.py"
 
@@ -784,17 +861,17 @@ run_oom_event_monitor_start_case() {
       && grep -Fxq 'MONITOR 2026-12-01T00:00:00Z' "$event_log" \
       && grep -Fxq 'OOM container-teagramd' "$event_log" \
       && grep -Fq 'COMPOSE_STARTED' "$output"; then
-      ok 'OOM monitor confirms and records its Docker event stream before Compose starts'
+      ok 'OOM monitor waits for a stream sentinel and records OOM events before Compose starts'
     else
-      not_ok 'OOM monitor confirms and records its Docker event stream before Compose starts'
+      not_ok 'OOM monitor waits for a stream sentinel and records OOM events before Compose starts'
       cat "$output" >&2
       cat "$event_log" >&2
     fi
   elif ((status != 0)) && ! grep -Fq 'COMPOSE_STARTED' "$output" \
     && grep -Fq 'did not confirm its subscription' "$output"; then
-    ok 'OOM monitor ignores a prior READY when its event connection never responds'
+    ok 'OOM monitor rejects early HTTP headers and a prior READY without a stream sentinel'
   else
-    not_ok 'OOM monitor ignores a prior READY when its event connection never responds'
+    not_ok 'OOM monitor rejects early HTTP headers and a prior READY without a stream sentinel'
     cat "$output" >&2
     cat "$event_log" >&2
   fi
@@ -802,6 +879,56 @@ run_oom_event_monitor_start_case() {
     not_ok 'OOM event test daemon exited cleanly'
     cat "$TMP_DIR/docker-events-$scenario.out" >&2
   }
+}
+
+run_oom_event_monitor_real_daemon_case() {
+  local since project output status ready_line token networks
+  if ! "$REAL_DOCKER" info >/dev/null 2>&1; then
+    if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+      not_ok 'OOM event recorder subscribes to the CI Docker daemon'
+      return
+    fi
+    printf 'skip - real Docker daemon is unavailable for the OOM event recorder integration test\n'
+    return
+  fi
+
+  since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  project="lima-oom-recorder-test-$$"
+  output=$TMP_DIR/oom-monitor-real-daemon.out
+  local since_file=$RUNTIME_FIXTURE/real-daemon.since
+  local event_log=$RUNTIME_FIXTURE/real-daemon.log
+  local pid_file=$RUNTIME_FIXTURE/real-daemon.pid
+  printf '%s\n' "$since" > "$since_file"
+  printf 'START %s\n' "$since" > "$event_log"
+  if DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock} \
+    TEAGRAM_DEMO_COMPOSE_PROJECT_NAME="$project" \
+    TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE="$since_file" \
+    TEAGRAM_DEMO_TEST_OOM_EVENT_LOG="$event_log" \
+    TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE="$pid_file" \
+    TEAGRAM_DEMO_TEST_EVENT_CONNECT_TIMEOUT_SECONDS=10 \
+    TEAGRAM_DEMO_TEST_EVENT_PROBE_TIMEOUT_SECONDS=10 \
+    bash -c 'source "$1"; start_oom_event_monitor; stop_oom_event_monitor' \
+      test-oom-monitor "$SCRIPT_DIR/install-egress-isolation.sh" > "$output" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  ready_line=$(grep -E "^READY $since [0-9a-f-]{36}$" "$event_log" || true)
+  token=${ready_line##* }
+  networks=$("$REAL_DOCKER" network ls --format '{{.Name}}')
+  if ((status == 0)) && [[ -n $ready_line ]] \
+    && grep -Fxq "MONITOR $since" "$event_log" \
+    && ! grep -Fq 'GAP ' "$event_log" \
+    && ! grep -Fxq "tdom-$token" <<<"$networks"; then
+    ok 'OOM event recorder confirms its subscription against the real Docker daemon'
+  else
+    not_ok 'OOM event recorder confirms its subscription against the real Docker daemon'
+    cat "$output" >&2
+    cat "$event_log" >&2
+    if [[ -n $token ]] && grep -Fxq "tdom-$token" <<<"$networks"; then
+      "$REAL_DOCKER" network rm "tdom-$token" >/dev/null 2>&1 || true
+    fi
+  fi
 }
 
 run_verify_runtime_case runtime-pass ''
@@ -825,6 +952,7 @@ run_startup_memory_case startup-oom-kill 'turnstile-egress: peak=10485760 bytes 
 run_startup_memory_case startup-low-headroom 'turnstile-egress: peak=39845889 bytes limit=41943040 bytes oom_kill=0'
 run_oom_event_monitor_start_case recorder-live
 run_oom_event_monitor_start_case recorder-stalls
+run_oom_event_monitor_real_daemon_case
 
 python3 - "$SCRIPT_DIR/README.md" <<'PY'
 from pathlib import Path

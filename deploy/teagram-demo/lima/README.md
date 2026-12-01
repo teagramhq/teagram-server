@@ -18,8 +18,8 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
 | `test-startup-memory.sh` | Starts only the pinned Squid and HAProxy services at their configured limits, then fails on a failed start, OOM, or less than 2 MiB headroom. CI runs it as the proxy-only Compose startup check. |
 | `verify-runtime.sh` | Read-only post-start check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, cgroup peak and headroom, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
-| `record-oom-events.sh` | Starts the project-filtered Docker event recorder before Compose and only marks it ready after Docker confirms the live stream. |
-| `record-oom-events.py` | Writes a token-scoped `READY` record after Docker confirms the live stream, then durably appends OOM observations while the OpenRC stack supervisor is running. |
+| `record-oom-events.sh` | Starts the Docker event recorder before Compose and waits for its unique internal-network sentinel event before allowing startup. |
+| `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
 | `oom-event-monitor-control.py` | Uses Linux pidfds and a per-recorder token to inspect or stop the OOM event monitor without signaling a recycled PID. |
 | `deploy-main.sh` | Stops the old server, migrates, starts one new server, checks `/healthz`, and restores the previous image if the new release fails. |
 | `install-deploy-entry.sh` | Idempotent root installer for the root forced-command key and port 2223 SSH listener. It moves the Stage 1 proxy temp and HAProxy socket paths into the external runtime directory before scanning checkout ownership. Run by Steward at cutover. |
@@ -128,15 +128,21 @@ configured long-running limits. The read-only `verify-runtime.sh` check requires
 at least 100 MiB available after startup and confirms every demo container
 reports `OOMKilled=false`. OpenRC records the stack supervisor start time and
 resets `/var/lib/teagram-demo/lima/runtime/oom-events.log` before launch. The
-supervisor starts `record-oom-events.sh` before Compose. The recorder opens the
-project-filtered Docker event stream and writes `READY` only after Docker
-returns HTTP 200 for that live subscription; it then durably appends OOM
-observations. A monitor exit adds a gap entry, so the verifier fails closed if
-observation was interrupted. The verifier requires the log and monitor
-identity to match the current stack start. Its 180-second deadline bounds
-every Docker readiness query and final inspection. This avoids dependence on
-Docker's bounded event history and still catches a recovered OOM-killed
-container after Docker clears its current `OOMKilled` state.
+supervisor starts `record-oom-events.sh` before Compose. The recorder converts
+the stack's RFC 3339 start time to Docker's Unix-seconds event cursor and opens a
+stream for container and network events. Since Docker returns HTTP headers
+before registering the event subscriber, the recorder creates a uniquely named
+internal network and waits for that network's create event on the stream. It
+removes the network and durably writes a token-scoped `READY` record only after
+receiving the sentinel; container OOM events are then filtered by Compose
+project and appended durably. The contract test exercises early HTTP headers and
+a stalled stream, and also runs this handshake against the CI Docker daemon. A
+monitor exit adds a gap entry, so the verifier fails closed if observation was
+interrupted. The verifier requires the log and monitor identity to match the
+current stack start. Its 180-second deadline bounds every Docker readiness query
+and final inspection. This avoids dependence on Docker's bounded event history
+and still catches a recovered OOM-killed container after Docker clears its
+current `OOMKilled` state.
 
 The migration sample in the table completed successfully in CI before the
 enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The proxy startup check starts only the pinned Squid and HAProxy services, then records each cgroup peak, configured limit, headroom, and `oom_kill` count. It fails on a failed start, any OOM kill, or less than 2 MiB headroom. Full-stack startup, reseed, and one-hour idle measurements are deferred to MAIN-4765.
