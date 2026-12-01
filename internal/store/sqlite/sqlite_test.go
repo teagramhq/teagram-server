@@ -653,6 +653,27 @@ func TestReadPoolUsesDeferredTransactionsWhileWriterIsActive(t *testing.T) {
 	}
 }
 
+func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	tx, err := h.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := tx.Commit(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Commit() error = %v, want context.Canceled", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close() after canceled Commit(): %v", err)
+	}
+}
+
 func TestConcurrentReadersSeeIntactCommittedRows(t *testing.T) {
 	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
 	if err != nil {

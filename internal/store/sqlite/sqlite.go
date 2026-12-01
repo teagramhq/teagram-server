@@ -388,7 +388,7 @@ func (tx *Tx) Commit() error {
 		return sql.ErrTxDone
 	}
 	err := tx.tx.Commit()
-	tx.finish(err)
+	tx.finish(nil)
 	return err
 }
 
@@ -398,7 +398,7 @@ func (tx *Tx) Rollback() error {
 		return sql.ErrTxDone
 	}
 	err := tx.tx.Rollback()
-	tx.finish(err)
+	tx.finish(nil)
 	return err
 }
 
