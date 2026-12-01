@@ -219,27 +219,37 @@ memory_cgroup_path() {
   printf '%s/memory%s\n' "${CGROUP_ROOT%/}" "$relative"
 }
 
+# Prints the cgroup peak, its limit, the oom_kill count and the unreclaimable
+# bytes (anon, shmem and kernel from memory.stat) at this moment. memory.peak
+# alone cannot gate headroom: it counts reclaimable page cache, which fills any
+# cap and never causes an OOM kill.
 read_memory_counters() {
-  local path=$1 peak limit oom_kill
-  if [[ -r $path/memory.peak && -r $path/memory.max && -r $path/memory.events ]]; then
+  local path=$1 peak limit oom_kill unreclaimable
+  if [[ -r $path/memory.peak && -r $path/memory.max && -r $path/memory.events \
+      && -r $path/memory.stat ]]; then
     peak=$(<"$path/memory.peak")
     limit=$(<"$path/memory.max")
     oom_kill=$(awk '$1 == "oom_kill" { print $2 }' "$path/memory.events")
+    unreclaimable=$(awk '$1 == "anon" || $1 == "shmem" || $1 == "kernel" { sum += $2; seen++ }
+      END { if (seen == 3) print sum }' "$path/memory.stat")
   elif [[ -r $path/memory.max_usage_in_bytes && -r $path/memory.limit_in_bytes \
-      && -r $path/memory.oom_control ]]; then
+      && -r $path/memory.oom_control && -r $path/memory.stat ]]; then
     peak=$(<"$path/memory.max_usage_in_bytes")
     limit=$(<"$path/memory.limit_in_bytes")
     oom_kill=$(awk '$1 == "oom_kill" { print $2 }' "$path/memory.oom_control")
+    unreclaimable=$(awk '$1 == "rss" || $1 == "shmem" { sum += $2; seen++ }
+      END { if (seen == 2) print sum }' "$path/memory.stat")
   else
     return 1
   fi
-  [[ $peak =~ ^[0-9]+$ && $limit =~ ^[1-9][0-9]*$ && $oom_kill =~ ^[0-9]+$ ]] || return 1
-  printf '%s %s %s\n' "$peak" "$limit" "$oom_kill"
+  [[ $peak =~ ^[0-9]+$ && $limit =~ ^[1-9][0-9]*$ && $oom_kill =~ ^[0-9]+$ \
+    && $unreclaimable =~ ^[0-9]+$ ]] || return 1
+  printf '%s %s %s %s\n' "$peak" "$limit" "$oom_kill" "$unreclaimable"
 }
 
 check_service() {
   local service=$1 expected=$2
-  local ids=() id state status exit_code oom_killed limit_bytes pid health cgroup counters peak cgroup_limit oom_kill headroom
+  local ids=() id state status exit_code oom_killed limit_bytes pid health cgroup counters peak cgroup_limit oom_kill unreclaimable headroom
   mapfile -t ids < <(compose ps --all --quiet "$service")
   if ((${#ids[@]} != 1)); then
     fail "$service" "expected one Compose container, found ${#ids[@]}"
@@ -278,20 +288,20 @@ check_service() {
     fail "$service" 'memory cgroup peak or OOM counters are unavailable'
     return
   fi
-  read -r peak cgroup_limit oom_kill <<<"$counters"
+  read -r peak cgroup_limit oom_kill unreclaimable <<<"$counters"
   if [[ $cgroup_limit != "$limit_bytes" ]]; then
     fail "$service" "cgroup limit=$cgroup_limit bytes does not match Compose limit=$limit_bytes bytes"
     return
   fi
-  headroom=$((limit_bytes - peak))
+  headroom=$((limit_bytes - unreclaimable))
   if ((oom_kill != 0)); then
     fail "$service" "memory cgroup reports oom_kill=$oom_kill"
   fi
   if ((headroom < MIN_HEADROOM_BYTES)); then
-    fail "$service" "peak=$peak bytes limit=$limit_bytes bytes headroom=$headroom bytes; need at least 2097152 bytes"
+    fail "$service" "peak=$peak bytes unreclaimable=$unreclaimable bytes limit=$limit_bytes bytes headroom=$headroom bytes; need at least 2097152 bytes"
   fi
-  printf 'scenario=%s service=%s status=%s health=%s peak=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s OOMKilled=%s\n' \
-    "$SCENARIO" "$service" "$status" "$health" "$peak" "$limit_bytes" "$headroom" "$oom_kill" "$oom_killed"
+  printf 'scenario=%s service=%s status=%s health=%s peak=%s bytes unreclaimable=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s OOMKilled=%s\n' \
+    "$SCENARIO" "$service" "$status" "$health" "$peak" "$unreclaimable" "$limit_bytes" "$headroom" "$oom_kill" "$oom_killed"
 }
 
 if ! command -v docker >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1 \

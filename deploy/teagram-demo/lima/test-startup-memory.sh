@@ -397,8 +397,7 @@ verify_scenario() {
 # checks /healthz from outside too, so probe it from the edge network and
 # allow nginx a moment to listen after Compose reports the container running.
 probe_frontdoor() {
-  local attempt
-  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
     if docker run --rm --network "${PROJECT}_edge" "$BUSYBOX_IMAGE" \
       wget -q -O /dev/null -T 3 http://edge:8080/healthz; then
       return 0

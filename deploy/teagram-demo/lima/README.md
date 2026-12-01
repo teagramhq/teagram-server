@@ -18,7 +18,7 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
 | `test-startup-memory.sh` | Starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories; seeds and reseeds it, checks the front door, and records each service's cgroup peak, limit, headroom, and OOM state. |
 | `.github/workflows/lima-memory-soak.yml` | Manually runs the same full-stack probe with a one-hour idle period and uploads its per-service memory report. |
-| `verify-runtime.sh` | Read-only post-start check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, cgroup peak and headroom, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
+| `verify-runtime.sh` | Read-only post-start check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, any `oom_kill`, headroom against unreclaimable memory (anon, shmem and kernel from `memory.stat`, sampled at the check) with the raw cgroup peak printed beside it, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
 | `record-oom-events.sh` | Starts the Docker event recorder before Compose and waits for its unique internal-network sentinel event before allowing startup. |
 | `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
 | `oom-event-monitor-control.py` | Uses Linux pidfds and a per-recorder token to inspect or stop the OOM event monitor without signaling a recycled PID. |
@@ -131,6 +131,10 @@ check now reads `pg_attribute`, which plans in under 1 MiB (backend peak RSS
 remaining 7 MiB of Lima's service budget, so a fresh backend and the other
 server slot's connections do not share a 49 MiB cap; the other service limits
 are unchanged.
+Headroom is measured against unreclaimable memory, not `memory.peak`: the peak
+counts reclaimable page cache, so postgres reaches its cap on file cache alone
+(58,720,256 of 58,720,256 bytes at first start) with `oom_kill=0`, and no limit
+could pass a gate on it. Both numbers are printed; any `oom_kill` fails.
 The long-running Lima stack uses 200 MiB of limits. `migrate` has a separate
 128 MiB one-shot cap and is excluded from that sum. The Lima host had 365 MiB
 available with the stack stopped, leaving 172 MiB after subtracting the

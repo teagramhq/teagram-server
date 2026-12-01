@@ -720,7 +720,7 @@ runtime_pid() {
 }
 
 prepare_runtime_memory_fixture() {
-  local scenario=$1 available_kib=$2 service pid limit cgroup_limit peak oom_kill
+  local scenario=$1 available_kib=$2 service pid limit cgroup_limit peak oom_kill anon
   for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
     pid=$(runtime_pid "$service")
     case "$service" in
@@ -736,11 +736,14 @@ prepare_runtime_memory_fixture() {
       cgroup_limit=$((limit - 1))
     fi
     peak=$((limit / 2))
+    anon=$((limit / 4))
     oom_kill=0
     if [[ $scenario == runtime-oom-kill && $service == haproxy ]]; then
       oom_kill=1
     elif [[ $scenario == runtime-low-headroom && $service == edge ]]; then
-      peak=$((limit - 2097151))
+      anon=$((limit - 2097151))
+    elif [[ $scenario == runtime-cache-filled-peak && ( $service == postgres || $service == haproxy ) ]]; then
+      peak=$limit
     fi
     mkdir -p "$RUNTIME_PROC_ROOT/$pid" "$RUNTIME_CGROUP_ROOT/lima-test/$service"
     printf '0::/lima-test/%s\n' "$service" > "$RUNTIME_PROC_ROOT/$pid/cgroup"
@@ -748,6 +751,8 @@ prepare_runtime_memory_fixture() {
     printf '%s\n' "$cgroup_limit" > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.max"
     printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill %s\n' "$oom_kill" \
       > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.events"
+    printf 'anon %s\nfile %s\nkernel %s\nshmem %s\n' "$anon" "$((limit - anon))" 0 0 \
+      > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.stat"
   done
   printf 'MemTotal: 1048576 kB\nMemAvailable: %s kB\n' "$available_kib" > "$RUNTIME_MEMINFO"
   printf '2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_SINCE_FILE"
@@ -813,6 +818,15 @@ run_verify_runtime_case() {
       ok 'verify-runtime accepts healthy services with sufficient memory headroom'
     else
       not_ok 'verify-runtime accepts healthy services with sufficient memory headroom'
+      cat "$output" >&2
+    fi
+  elif [[ $scenario == runtime-cache-filled-peak ]]; then
+    if ((status == 0)) && grep -Fq 'service=postgres ' "$output" \
+      && grep -Fq 'peak=58720256 bytes unreclaimable=14680064 bytes' "$output" \
+      && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
+      ok 'verify-runtime accepts a cache-filled cgroup peak with unreclaimable headroom'
+    else
+      not_ok 'verify-runtime accepts a cache-filled cgroup peak with unreclaimable headroom'
       cat "$output" >&2
     fi
   elif [[ $scenario == runtime-delayed-start ]]; then
@@ -968,6 +982,7 @@ run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect report
 run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
 run_verify_runtime_case runtime-cgroup-limit-mismatch 'FAIL edge: cgroup limit=6291455 bytes does not match Compose limit=6291456 bytes'
 run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
+run_verify_runtime_case runtime-cache-filled-peak ''
 run_verify_runtime_case runtime-low-memavailable 'FAIL host-memory: MemAvailable=102399 KiB' 102399
 run_oom_event_monitor_start_case recorder-live
 run_oom_event_monitor_start_case recorder-stalls
