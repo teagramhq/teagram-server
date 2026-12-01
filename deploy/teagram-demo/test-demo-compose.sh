@@ -1761,6 +1761,8 @@ for fragment in (
     'git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:docker-compose.yml"',
     '"$live_hash" == "$previous_hash"',
     'del(.healthcheck)',
+    '(.volumes // {}) == ($previous[0].volumes // {})',
+    '(.networks.backend // {}) == ($previous[0].networks.backend // {})',
 ):
     if fragment not in postgres_guard:
         raise SystemExit(f"deploy-main.sh: PostgreSQL healthcheck allowance is missing {fragment}")
@@ -2104,6 +2106,12 @@ jq -n '
     environment: {POSTGRES_PASSWORD: "fixture", POSTGRES_DB: "teagram"},
     volumes: [{type: "volume", source: "pgdata", target: "/var/lib/postgresql"}],
     healthcheck: {test: ["CMD-SHELL", "pg_isready -U postgres -d teagram"]}
+  }},
+  volumes: {pgdata: {name: "teagram-demo_pgdata"}},
+  networks: {backend: {
+    name: "teagram-demo_backend",
+    internal: true,
+    ipam: {config: [{subnet: "198.18.130.0/24", ip_range: "198.18.130.128/26"}]}
   }}}
 ' > "$POSTGRES_GUARD_FIXTURES/previous.json"
 jq '.services.postgres.healthcheck.test = ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]' \
@@ -2112,6 +2120,10 @@ jq '.services.postgres.image = "postgres:19-alpine"' \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/image-change.json"
 jq '.services.postgres.volumes[0].source = "replacement-pgdata"' \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/volume-change.json"
+jq '.volumes.pgdata.name = "replacement-pgdata"' \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/volume-name-change.json"
+jq '.networks.backend.name = "replacement-backend"' \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/network-change.json"
 cat > "$POSTGRES_GUARD_TEST" <<'BASH'
 set -Eeuo pipefail
 source "$POSTGRES_GUARD_FUNCTION"
@@ -2145,7 +2157,7 @@ demo_require_postgres_configuration_current \
   > "$POSTGRES_GUARD_FIXTURES/accepted.log"
 grep -Fq 'healthcheck-only' "$POSTGRES_GUARD_FIXTURES/accepted.log"
 
-for changed_config in image-change volume-change; do
+for changed_config in image-change volume-change volume-name-change network-change; do
   if demo_require_postgres_configuration_current \
     "$POSTGRES_GUARD_FIXTURES/$changed_config.json" "$TARGET_HASH" "$LIVE_HASH" \
     > /dev/null 2>&1; then

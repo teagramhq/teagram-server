@@ -115,13 +115,15 @@ demo_require_postgres_configuration_current() {
   }
   # shellcheck disable=SC2016 # These are jq variables, not shell expansions.
   jq -e --slurpfile previous "$previous_render" '
-    (.services.postgres | del(.healthcheck)) ==
-    ($previous[0].services.postgres | del(.healthcheck))
+    ((.services.postgres | del(.healthcheck)) ==
+      ($previous[0].services.postgres | del(.healthcheck)))
+    and ((.volumes // {}) == ($previous[0].volumes // {}))
+    and ((.networks.backend // {}) == ($previous[0].networks.backend // {}))
   ' "$target_render" >/dev/null || {
     demo_fail 'PostgreSQL Compose settings changed; handle database image or volume migrations separately'
     return 1
   }
-  printf 'demo PostgreSQL change is healthcheck-only; database image, environment, and volumes match the previous deployment\n'
+  printf 'demo PostgreSQL change is healthcheck-only; database image, environment, volumes, and backend network match the previous deployment\n'
 }
 
 demo_restore_legacy_edge_after_rollback() {
