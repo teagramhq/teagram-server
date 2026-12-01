@@ -269,7 +269,7 @@ verify_migration_probe() {
   }
   local peak=${BASH_REMATCH[1]} limit=${BASH_REMATCH[2]} headroom=${BASH_REMATCH[3]}
   local oom_kill=${BASH_REMATCH[4]} exit_code=${BASH_REMATCH[5]}
-  ((limit == 64 * 1024 * 1024 && oom_kill == 0 && exit_code == 0 && headroom >= 2 * 1024 * 1024)) || {
+  ((limit == 128 * 1024 * 1024 && oom_kill == 0 && exit_code == 0 && headroom >= 2 * 1024 * 1024)) || {
     printf 'migration memory probe failed its cap, headroom, OOM, or exit gate\n' >&2
     return 1
   }
