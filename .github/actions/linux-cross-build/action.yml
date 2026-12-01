@@ -19,6 +19,13 @@ inputs:
     description: QEMU user-mode emulator used for startup smoke tests.
     required: false
     default: ""
+outputs:
+  build-cache-artifact-id:
+    description: Artifact ID of the main-only Go build cache snapshot.
+    value: ${{ steps.upload_build_cache.outputs.artifact-id }}
+  smoke-result:
+    description: MIPS startup smoke result, when emulation is enabled.
+    value: ${{ steps.mips_smoke.outputs.result }}
 runs:
   using: composite
   steps:
@@ -46,18 +53,44 @@ runs:
         restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
 
     - name: Install MIPS user-mode emulation
-      id: qemu-install
+      id: qemu_install
       if: ${{ inputs.emulator != '' }}
       continue-on-error: true
       shell: bash
       env:
         QEMU_EMULATOR: ${{ inputs.emulator }}
       run: |
+        set -euo pipefail
+
         if ! command -v "$QEMU_EMULATOR" >/dev/null 2>&1; then
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user
+          run_bounded_setup() {
+            local phase="$1" status=0
+            shift
+            if timeout --signal=TERM --kill-after=15s 180s "$@"; then
+              return 0
+            else
+              status=$?
+            fi
+            if [[ "$status" == 124 || "$status" == 137 ]]; then
+              printf 'result=timed-out\nexit_status=%s\n' "$status" >> "$GITHUB_OUTPUT"
+              echo "::warning::MIPS emulator setup timed out during ${phase}"
+            else
+              printf 'result=failed\nexit_status=%s\n' "$status" >> "$GITHUB_OUTPUT"
+              echo "::warning::MIPS emulator setup failed during ${phase} (exit ${status})"
+            fi
+            return "$status"
+          }
+
+          run_bounded_setup 'apt-get update' sudo apt-get update || exit $?
+          run_bounded_setup 'qemu-user install' sudo apt-get install -y --no-install-recommends qemu-user || exit $?
         fi
-        command -v "$QEMU_EMULATOR"
+        if command -v "$QEMU_EMULATOR" >/dev/null 2>&1; then
+          printf 'result=available\nexit_status=0\n' >> "$GITHUB_OUTPUT"
+        else
+          printf 'result=unavailable\nexit_status=127\n' >> "$GITHUB_OUTPUT"
+          echo "::warning::MIPS emulator unavailable after setup"
+          exit 127
+        fi
 
     - name: Cross-build teagramd
       shell: bash
@@ -71,29 +104,15 @@ runs:
         go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/teagramd" ./cmd/teagramd
 
     - name: Smoke-test MIPS startup under user-mode emulation
+      id: mips_smoke
       if: ${{ inputs.emulator != '' }}
       continue-on-error: true
       shell: bash
       env:
         QEMU_EMULATOR: ${{ inputs.emulator }}
-        QEMU_INSTALL_RESULT: ${{ steps.qemu-install.outcome }}
-      run: |
-        if ! command -v "$QEMU_EMULATOR" >/dev/null 2>&1; then
-          smoke_status=127
-          smoke_result="unavailable (emulator install ${QEMU_INSTALL_RESULT})"
-        elif "$QEMU_EMULATOR" "$RUNNER_TEMP/teagramd" client-config --help; then
-          smoke_status=0
-          smoke_result=passed
-        else
-          smoke_status=$?
-          smoke_result="failed (exit ${smoke_status})"
-        fi
-        {
-          echo '### MIPS startup smoke'
-          echo "- Result: ${smoke_result}"
-        } >> "$GITHUB_STEP_SUMMARY"
-        echo "MIPS startup smoke: ${smoke_result}"
-        exit "$smoke_status"
+        QEMU_INSTALL_RESULT: ${{ steps.qemu_install.outputs.result }}
+        QEMU_INSTALL_EXIT_STATUS: ${{ steps.qemu_install.outputs.exit_status }}
+      run: bash .github/scripts/run-linux-qemu-smoke.sh
 
     - name: Report stripped binary size
       shell: bash
@@ -111,6 +130,7 @@ runs:
       run: tar -cf "$RUNNER_TEMP/go-build-cache.tar" -C "$HOME/.cache" go-build
 
     - name: Upload Go build cache snapshot
+      id: upload_build_cache
       if: ${{ success() && github.ref == 'refs/heads/main' }}
       uses: actions/upload-artifact@v7.0.1
       with:
