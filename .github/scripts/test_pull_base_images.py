@@ -217,6 +217,24 @@ class PullBaseImagesTests(unittest.TestCase):
                 self.assertIsNotNone(job, f"{job_name} job is missing")
                 self.assertRegex(" ".join(job.group(1).split()), command)
 
+    def test_real_server_fixture_job_preloads_atlas_with_fallback_helper(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = re.search(
+            r"(?ms)^  test-real-server-fixtures:\n(.*?)(?=^  [a-z0-9-]+:|\Z)",
+            workflow,
+        )
+        self.assertIsNotNone(job, "real-server-fixtures job is missing")
+        body = job.group(1)
+        pull_command = (
+            "run: bash .github/scripts/pull-base-images.sh "
+            "--image mirror.gcr.io/postgres:18-alpine "
+            "--image mirror.gcr.io/arigaio/atlas:1.3.0-alpine"
+        )
+        self.assertIn(pull_command, body)
+        self.assertLess(
+            body.index(pull_command), body.index("Test real-server fixtures")
+        )
+
     def test_ci_does_not_reference_deleted_minio_test_dockerfile(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertNotIn("Dockerfile.minio-test", workflow)
