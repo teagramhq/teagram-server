@@ -658,6 +658,83 @@ func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
 	}
 }
 
+func TestCanceledBeginWriteTxDoesNotWaitForOccupiedWriter(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	activeTx, err := h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCount := h.writer.Stats().WaitCount
+	ctx, cancel := context.WithCancel(context.Background())
+	type beginResult struct {
+		tx  *Tx
+		err error
+	}
+	beginDone := make(chan beginResult, 1)
+	go func() {
+		tx, err := h.BeginWriteTx(ctx)
+		beginDone <- beginResult{tx: tx, err: err}
+	}()
+	beginResultRead := false
+	defer func() {
+		cancel()
+		if err := activeTx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("rollback active transaction after test failure: %v", err)
+		}
+		if !beginResultRead {
+			select {
+			case result := <-beginDone:
+				if result.tx != nil {
+					rollbackTestTx(t, result.tx)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("second BeginWriteTx did not finish during cleanup")
+			}
+		}
+	}()
+
+	waitForPoolWaitCount(t, h.writer, waitCount+1)
+	cancel()
+	var result beginResult
+	select {
+	case result = <-beginDone:
+		beginResultRead = true
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled BeginWriteTx remained blocked behind the active writer")
+	}
+	if result.tx != nil {
+		rollbackTestTx(t, result.tx)
+		t.Fatal("canceled BeginWriteTx returned an active transaction")
+	}
+	if !errors.Is(result.err, context.Canceled) {
+		t.Fatalf("canceled BeginWriteTx error = %v, want context.Canceled", result.err)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- h.Close() }()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close() returned while the original transaction was active: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := activeTx.Rollback(); err != nil {
+		t.Fatalf("rollback original transaction: %v", err)
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() after original transaction rollback: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() remained blocked after the original transaction was released")
+	}
+}
+
 func TestCloseKeepsProcessLockDuringCanceledCommit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	h, err := Open(path, testKey(), Options{})
@@ -1154,6 +1231,21 @@ func closeTestDB(t *testing.T, h *DB) {
 	t.Helper()
 	if err := h.Close(); err != nil {
 		t.Errorf("Close(): %v", err)
+	}
+}
+
+func waitForPoolWaitCount(t *testing.T, pool *sql.DB, waitCount int64) {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	ticker := time.NewTicker(time.Millisecond)
+	defer timer.Stop()
+	defer ticker.Stop()
+	for pool.Stats().WaitCount < waitCount {
+		select {
+		case <-ticker.C:
+		case <-timer.C:
+			t.Fatalf("SQL pool WaitCount remained below %d", waitCount)
+		}
 	}
 }
 

@@ -90,6 +90,7 @@ type Row struct {
 // Tx wraps a writer or reader transaction and tracks its lifetime for DB.Close.
 type Tx struct {
 	tx          *sql.Tx
+	conn        *sql.Conn
 	release     func()
 	recordError func(error)
 	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
@@ -199,12 +200,23 @@ func (db *DB) beginTx(ctx context.Context, pool *sql.DB) (*Tx, error) {
 	if !db.acquireResource() {
 		return nil, errDBClosing
 	}
-	tx, err := pool.BeginTx(context.WithoutCancel(ctx), nil)
+	conn, err := pool.Conn(ctx)
 	if err != nil {
 		db.releaseResource()
 		return nil, err
 	}
-	result := &Tx{tx: tx, release: db.releaseResource, recordError: db.recordResourceError}
+	if err := ctx.Err(); err != nil {
+		closeErr := conn.Close()
+		db.releaseResource()
+		return nil, errors.Join(err, closeErr)
+	}
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		closeErr := conn.Close()
+		db.releaseResource()
+		return nil, errors.Join(err, closeErr)
+	}
+	result := &Tx{tx: tx, conn: conn, release: db.releaseResource, recordError: db.recordResourceError}
 	result.contextMu.Lock()
 	result.stopContext = context.AfterFunc(ctx, result.rollbackFromContext)
 	result.contextMu.Unlock()
@@ -431,6 +443,11 @@ func (tx *Tx) finish(err error) {
 		tx.stopContextCleanup()
 		if tx.recordError != nil {
 			tx.recordError(err)
+		}
+		if tx.conn != nil {
+			if closeErr := tx.conn.Close(); tx.recordError != nil {
+				tx.recordError(closeErr)
+			}
 		}
 		if tx.release != nil {
 			tx.release()
