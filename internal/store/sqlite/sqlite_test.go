@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
@@ -238,6 +239,194 @@ func TestOpenEnforcesSingleProcessPerDatabase(t *testing.T) {
 	}
 }
 
+func TestCloseKeepsProcessLockWhileRowsAreActive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecContext(context.Background(), `CREATE TABLE shutdown_lock_test (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecContext(context.Background(), `INSERT INTO shutdown_lock_test(id) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := h.QueryContext(context.Background(), `SELECT id FROM shutdown_lock_test`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		closeTestRows(t, rows)
+		t.Fatalf("read active row: %v", rows.Err())
+	}
+	var id int
+	if err := rows.Scan(&id); err != nil {
+		closeTestRows(t, rows)
+		t.Fatal(err)
+	}
+	if id != 1 {
+		closeTestRows(t, rows)
+		t.Fatalf("active row id = %d, want 1", id)
+	}
+
+	closeStarted := make(chan struct{})
+	closeDone := make(chan error, 1)
+	go func() {
+		close(closeStarted)
+		closeDone <- h.Close()
+	}()
+	<-closeStarted
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close() returned while rows still held a connection: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	command := os.Args[0]
+	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
+	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
+		command = emulator
+		args = append([]string{os.Args[0]}, args...)
+	}
+	//nolint:gosec // command is this test binary or its configured local emulator.
+	cmd := exec.CommandContext(context.Background(), command, args...)
+	cmd.Env = append(os.Environ(), "TEAGRAM_SQLITE_LOCK_HELPER=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		closeTestRows(t, rows)
+		t.Fatalf("second-process open helper failed during shutdown: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "already open") || !strings.Contains(string(output), strconv.Itoa(os.Getpid())) {
+		closeTestRows(t, rows)
+		t.Fatalf("second-process error during shutdown = %q, want holder PID %d", output, os.Getpid())
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() after rows closed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() remained blocked after rows closed")
+	}
+}
+
+func TestRowsErrCanRaceWithClose(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	for iteration := range 50 {
+		rows, err := h.QueryContext(context.Background(), `SELECT 1`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		var inspectors sync.WaitGroup
+		for range 4 {
+			inspectors.Go(func() {
+				<-start
+				for range 100 {
+					if err := rows.Err(); err != nil {
+						t.Errorf("Rows.Err() at iteration %d: %v", iteration, err)
+					}
+				}
+			})
+		}
+		closeDone := make(chan error, 1)
+		go func() {
+			<-start
+			closeDone <- rows.Close()
+		}()
+		close(start)
+		inspectors.Wait()
+		if err := <-closeDone; err != nil {
+			t.Fatalf("close rows at iteration %d: %v", iteration, err)
+		}
+	}
+}
+
+func TestCloseKeepsProcessLockWhileTransactionIsActive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecContext(context.Background(), `CREATE TABLE shutdown_tx_lock_test (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	txActive := true
+	closeStarted := make(chan struct{})
+	closeDone := make(chan error, 1)
+	go func() {
+		close(closeStarted)
+		closeDone <- h.Close()
+	}()
+	defer func() {
+		if txActive {
+			if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+				t.Errorf("rollback transaction after test failure: %v", err)
+			}
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Errorf("Close() after transaction rollback: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("Close() remained blocked after transaction rollback")
+			}
+		}
+	}()
+	<-closeStarted
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close() returned while a transaction still held a connection: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := tx.ExecContext(context.Background(), `INSERT INTO shutdown_tx_lock_test(id) VALUES (1)`); err != nil {
+		t.Fatalf("transaction could not use its connection while Close was waiting: %v", err)
+	}
+
+	command := os.Args[0]
+	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
+	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
+		command = emulator
+		args = append([]string{os.Args[0]}, args...)
+	}
+	//nolint:gosec // command is this test binary or its configured local emulator.
+	cmd := exec.CommandContext(context.Background(), command, args...)
+	cmd.Env = append(os.Environ(), "TEAGRAM_SQLITE_LOCK_HELPER=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		rollbackTestTx(t, tx)
+		t.Fatalf("second-process open helper failed during transaction shutdown: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "already open") || !strings.Contains(string(output), strconv.Itoa(os.Getpid())) {
+		rollbackTestTx(t, tx)
+		t.Fatalf("second-process error during transaction shutdown = %q, want holder PID %d", output, os.Getpid())
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	txActive = false
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() after transaction commit: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() remained blocked after transaction commit")
+	}
+}
+
 func TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses(t *testing.T) {
 	const helperEnv = "TEAGRAM_SQLITE_HARDLINK_HELPER"
 	if os.Getenv(helperEnv) == "1" {
@@ -327,6 +516,54 @@ func TestOpenRejectsWrongKey(t *testing.T) {
 	}
 	if value != "preserved" {
 		t.Fatalf("stored value after wrong-key attempt = %q, want preserved", value)
+	}
+}
+
+func TestOpenRecoversInterruptedInitializationWithoutAcceptingWrongKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	key := testKey()
+	pool, err := openPool(path, key, "rwc", defaultSynchronousValue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.PingContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var journalMode string
+	if err := pool.QueryRowContext(context.Background(), `PRAGMA journal_mode=WAL`).Scan(&journalMode); err != nil {
+		if closeErr := pool.Close(); closeErr != nil {
+			t.Errorf("close interrupted-initialization pool: %v", closeErr)
+		}
+		t.Fatalf("simulate WAL header written before format marker: %v", err)
+	}
+	if journalMode != "wal" {
+		t.Fatalf("simulated journal_mode = %q, want wal", journalMode)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() == 0 {
+		t.Fatal("interrupted initialization did not leave a database header")
+	}
+
+	wrongKey := append([]byte(nil), key...)
+	wrongKey[0] ^= 0xff
+	if h, err := Open(path, wrongKey, Options{}); err == nil {
+		if closeErr := h.Close(); closeErr != nil {
+			t.Errorf("close database opened with wrong key: %v", closeErr)
+		}
+		t.Fatal("Open() recovered interrupted initialization with a wrong key")
+	}
+	h, err := Open(path, key, Options{})
+	if err != nil {
+		t.Fatalf("Open() with original key after interrupted initialization: %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -427,38 +664,72 @@ func TestConcurrentReadersSeeIntactCommittedRows(t *testing.T) {
 	}
 
 	const readerCount = 4
-	const rowCount = 250
+	const rowCount = 100
+	type scanRequest struct {
+		minimumRows int
+		release     <-chan struct{}
+	}
+	type scanReady struct {
+		readerID int
+		err      error
+	}
+	type scanResult struct {
+		readerID int
+		err      error
+	}
+	requests := make([]chan scanRequest, readerCount)
+	ready := make(chan scanReady, readerCount)
+	results := make(chan scanResult, readerCount)
 	stop := make(chan struct{})
-	errs := make(chan error, readerCount)
 	var readers sync.WaitGroup
-	for range readerCount {
+	for readerID := range readerCount {
+		requests[readerID] = make(chan scanRequest)
 		readers.Go(func() {
 			for {
 				select {
 				case <-stop:
 					return
-				default:
-				}
-				if err := verifyConcurrentRows(h); err != nil {
-					errs <- err
-					return
+				case request := <-requests[readerID]:
+					results <- scanResult{readerID: readerID, err: verifyConcurrentRowsAtSnapshot(h, request.minimumRows, func(err error) {
+						ready <- scanReady{readerID: readerID, err: err}
+						<-request.release
+					})}
 				}
 			}
 		})
 	}
+	defer func() {
+		close(stop)
+		readers.Wait()
+	}()
 
-	for id := 1; id <= rowCount; id++ {
-		if _, err := h.ExecContext(context.Background(), `INSERT INTO concurrent_rows(id, value) VALUES (?, ?)`, id, fmt.Sprintf("row-%04d", id)); err != nil {
-			close(stop)
-			readers.Wait()
-			t.Fatal(err)
-		}
-	}
-	close(stop)
-	readers.Wait()
-	close(errs)
-	for err := range errs {
+	if _, err := h.ExecContext(context.Background(), `INSERT INTO concurrent_rows(id, value) VALUES (1, ?)`, "row-0001"); err != nil {
 		t.Fatal(err)
+	}
+	for id := 1; id <= rowCount; id++ {
+		release := make(chan struct{})
+		for readerID := range readerCount {
+			requests[readerID] <- scanRequest{minimumRows: id, release: release}
+		}
+		for range readerCount {
+			if result := <-ready; result.err != nil {
+				close(release)
+				t.Fatalf("reader %d could not start scan after %d committed rows: %v", result.readerID, id, result.err)
+			}
+		}
+		if id < rowCount {
+			nextID := id + 1
+			if _, err := h.ExecContext(context.Background(), `INSERT INTO concurrent_rows(id, value) VALUES (?, ?)`, nextID, fmt.Sprintf("row-%04d", nextID)); err != nil {
+				close(release)
+				t.Fatal(err)
+			}
+		}
+		close(release)
+		for range readerCount {
+			if result := <-results; result.err != nil {
+				t.Fatalf("reader %d scan failed: %v", result.readerID, result.err)
+			}
+		}
 	}
 	var count int
 	if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM concurrent_rows`).Scan(&count); err != nil {
@@ -466,6 +737,9 @@ func TestConcurrentReadersSeeIntactCommittedRows(t *testing.T) {
 	}
 	if count != rowCount {
 		t.Fatalf("committed row count = %d, want %d", count, rowCount)
+	}
+	if err := verifyConcurrentRowsAtSnapshot(h, rowCount, nil); err != nil {
+		t.Fatalf("final committed row values: %v", err)
 	}
 }
 
@@ -641,6 +915,87 @@ func TestMigratorRollsBackFailedMigration(t *testing.T) {
 	}
 }
 
+func TestMigratorRejectsTransactionControlAndRollsBackSchemaAndHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	key := testKey()
+	h, err := openWithMigrations(context.Background(), path, key, Options{}, migrationFS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bad := migrationFS(migration("000001_bad.sql", `CREATE TABLE committed_outside_history (id INTEGER); COMMIT;`))
+	if _, err := openWithMigrations(context.Background(), path, key, Options{}, bad); err == nil {
+		t.Fatal("migration with COMMIT succeeded")
+	} else if !strings.Contains(err.Error(), "transaction-control") {
+		t.Fatalf("transaction-control migration error = %v, want explicit rejection", err)
+	}
+
+	pool, err := openPool(path, key, "rw", defaultSynchronousValue)
+	if err != nil {
+		t.Fatalf("inspect database after rejected migration: %v", err)
+	}
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close database inspection pool: %v", err)
+		}
+	}()
+	var schemaCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'committed_outside_history'`).Scan(&schemaCount); err != nil {
+		t.Fatal(err)
+	}
+	if schemaCount != 0 {
+		t.Fatalf("transaction-control migration left %d schema tables behind, want 0", schemaCount)
+	}
+	var migrationTableCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = '_sqlite_migrations'`).Scan(&migrationTableCount); err != nil {
+		t.Fatal(err)
+	}
+	if migrationTableCount != 1 {
+		t.Fatalf("migration history table count = %d, want the existing table", migrationTableCount)
+	}
+	var migrationCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM _sqlite_migrations`).Scan(&migrationCount); err != nil {
+		t.Fatal(err)
+	}
+	if migrationCount != 0 {
+		t.Fatalf("transaction-control migration recorded %d applied versions, want 0", migrationCount)
+	}
+}
+
+func TestMigrationTransactionControlScannerAllowsTriggersAndStringLiterals(t *testing.T) {
+	source := `CREATE TABLE values_for_trigger (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+CREATE TRIGGER values_for_trigger_insert AFTER INSERT ON values_for_trigger BEGIN
+  UPDATE values_for_trigger SET value = CASE WHEN NEW.value = 'COMMIT; ROLLBACK' THEN NEW.value ELSE NEW.value END WHERE id = NEW.id;
+END;
+-- COMMIT in a comment must not be treated as a statement.
+INSERT INTO values_for_trigger(value) VALUES ('SAVEPOINT; RELEASE');`
+	if err := rejectMigrationTransactionControl(source); err != nil {
+		t.Fatalf("valid trigger/string migration was rejected: %v", err)
+	}
+}
+
+func TestMigrationTransactionControlScannerRejectsAllControlStatements(t *testing.T) {
+	for _, statement := range []string{
+		"BEGIN",
+		"BEGIN IMMEDIATE",
+		"COMMIT",
+		"END TRANSACTION",
+		"ROLLBACK",
+		"ROLLBACK TO checkpoint",
+		"SAVEPOINT checkpoint",
+		"RELEASE checkpoint",
+	} {
+		t.Run(statement, func(t *testing.T) {
+			err := rejectMigrationTransactionControl("-- migration statement\n" + statement + ";")
+			if err == nil || !strings.Contains(err.Error(), "transaction-control") {
+				t.Fatalf("transaction control %q error = %v, want explicit rejection", statement, err)
+			}
+		})
+	}
+}
+
 type migrationFile struct {
 	name string
 	body string
@@ -696,30 +1051,71 @@ func closeTestDB(t *testing.T, h *DB) {
 	}
 }
 
-func verifyConcurrentRows(db interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}) (resultErr error) {
+func closeTestRows(t *testing.T, rows *Rows) {
+	t.Helper()
+	if err := rows.Close(); err != nil {
+		t.Errorf("close rows: %v", err)
+	}
+}
+
+func verifyConcurrentRowsAtSnapshot(db interface {
+	QueryContext(context.Context, string, ...any) (*Rows, error)
+}, minimumRows int, onReady func(error)) (resultErr error) {
 	rows, err := db.QueryContext(context.Background(), `SELECT id, value FROM concurrent_rows ORDER BY id`)
 	if err != nil {
+		if onReady != nil {
+			onReady(err)
+		}
 		return err
 	}
 	defer func() {
 		resultErr = errors.Join(resultErr, rows.Close())
 	}()
-	for expectedID := 1; rows.Next(); expectedID++ {
+	seen := 0
+	var firstErr error
+	if !rows.Next() {
+		firstErr = rows.Err()
+		if firstErr == nil {
+			firstErr = errors.New("reader scan returned no rows")
+		}
+	} else {
+		var id int
+		var value string
+		if err := rows.Scan(&id, &value); err != nil {
+			firstErr = err
+		} else if id != 1 || value != "row-0001" {
+			firstErr = fmt.Errorf("reader saw id=%d value=%q, expected id=1 value=%q", id, value, "row-0001")
+		} else {
+			seen = 1
+		}
+	}
+	if onReady != nil {
+		onReady(firstErr)
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	for expectedID := 2; rows.Next(); expectedID++ {
 		var id int
 		var value string
 		if err := rows.Scan(&id, &value); err != nil {
 			return err
 		}
-		if id != expectedID || value != fmt.Sprintf("row-%04d", id) {
-			return fmt.Errorf("reader saw id=%d value=%q, expected id=%d", id, value, expectedID)
+		if id != expectedID || value != fmt.Sprintf("row-%04d", expectedID) {
+			return fmt.Errorf("reader saw id=%d value=%q, expected id=%d value=%q", id, value, expectedID, fmt.Sprintf("row-%04d", expectedID))
 		}
+		seen++
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if seen != minimumRows {
+		return fmt.Errorf("reader scan saw %d rows, want exactly %d rows committed before it began", seen, minimumRows)
+	}
+	return nil
 }
 
-func rollbackTestTx(t *testing.T, tx *sql.Tx) {
+func rollbackTestTx(t *testing.T, tx interface{ Rollback() error }) {
 	t.Helper()
 	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
 		t.Errorf("rollback transaction: %v", err)

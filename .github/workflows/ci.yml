@@ -660,6 +660,19 @@ jobs:
       - name: Build
         run: go build ./...
 
+      - name: Measure native amd64 SQLite package
+        run: |
+          test "$(uname -m)" = x86_64
+          printf 'native_arch=%s\n' "$(uname -m)"
+          CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/sqlite-measurements" ./cmd/sqlite-measurements
+          CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/sqlite-baseline" ./cmd/sqlite-measurements/baseline
+          package_size=$(stat -c '%s' "$RUNNER_TEMP/sqlite-measurements")
+          baseline_size=$(stat -c '%s' "$RUNNER_TEMP/sqlite-baseline")
+          printf 'stripped_size_delta_bytes=%s\n' "$((package_size - baseline_size))"
+          for i in 1 2 3 4 5; do "$RUNNER_TEMP/sqlite-measurements" cold; done
+          "$RUNNER_TEMP/sqlite-measurements" idle
+          for i in 1 2 3; do "$RUNNER_TEMP/sqlite-measurements" workload; done
+
       - name: Set up Buildx for link-edge image checks
         uses: docker/setup-buildx-action@v4.4.1
         with:

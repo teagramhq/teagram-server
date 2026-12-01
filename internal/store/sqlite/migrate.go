@@ -146,6 +146,9 @@ func readMigrations(fsys fs.FS) ([]migrationSource, error) {
 		if err != nil {
 			return fmt.Errorf("read %q: %w", name, err)
 		}
+		if err := rejectMigrationTransactionControl(string(contents)); err != nil {
+			return fmt.Errorf("migration %q: %w", name, err)
+		}
 		hash := sha256.Sum256(contents)
 		files = append(files, migrationSource{
 			version: version,
@@ -168,4 +171,135 @@ func readMigrations(fsys fs.FS) ([]migrationSource, error) {
 		}
 	}
 	return files, nil
+}
+
+func rejectMigrationTransactionControl(source string) error {
+	var statement []string
+	inTriggerBody := false
+	caseDepth := 0
+	for offset := 0; offset < len(source); {
+		word, semicolon, next := nextMigrationSQLToken(source, offset)
+		offset = next
+		if semicolon {
+			if inTriggerBody {
+				continue
+			}
+			if err := checkMigrationTransactionControl(statement); err != nil {
+				return err
+			}
+			statement = statement[:0]
+			continue
+		}
+		if word == "" {
+			continue
+		}
+		statement = append(statement, word)
+		if inTriggerBody {
+			switch word {
+			case "CASE":
+				caseDepth++
+			case "END":
+				if caseDepth > 0 {
+					caseDepth--
+				} else {
+					inTriggerBody = false
+				}
+			}
+		} else if word == "BEGIN" && migrationStatementIsTrigger(statement) {
+			inTriggerBody = true
+		}
+	}
+	if !inTriggerBody {
+		return checkMigrationTransactionControl(statement)
+	}
+	return nil
+}
+
+func checkMigrationTransactionControl(statement []string) error {
+	if len(statement) == 0 {
+		return nil
+	}
+	switch statement[0] {
+	case "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE":
+		return fmt.Errorf("transaction-control statement %s is not allowed", statement[0])
+	default:
+		return nil
+	}
+}
+
+func migrationStatementIsTrigger(statement []string) bool {
+	if len(statement) == 0 || statement[0] != "CREATE" {
+		return false
+	}
+	for _, word := range statement[1:] {
+		if word == "TRIGGER" {
+			return true
+		}
+		if word == "BEGIN" || word == ";" {
+			return false
+		}
+	}
+	return false
+}
+
+func nextMigrationSQLToken(source string, offset int) (word string, semicolon bool, next int) {
+	for offset < len(source) {
+		current := source[offset]
+		switch {
+		case current == ' ' || current == '\t' || current == '\n' || current == '\r' || current == '\f':
+			offset++
+			continue
+		case current == '-' && offset+1 < len(source) && source[offset+1] == '-':
+			offset += 2
+			for offset < len(source) && source[offset] != '\n' && source[offset] != '\r' {
+				offset++
+			}
+			continue
+		case current == '/' && offset+1 < len(source) && source[offset+1] == '*':
+			offset += 2
+			for offset+1 < len(source) && (source[offset] != '*' || source[offset+1] != '/') {
+				offset++
+			}
+			if offset+1 < len(source) {
+				offset += 2
+			} else {
+				return "", false, len(source)
+			}
+			continue
+		case current == ';':
+			return "", true, offset + 1
+		case current == '\'' || current == '"' || current == '`' || current == '[':
+			closing := current
+			if current == '[' {
+				closing = ']'
+			}
+			offset++
+			for offset < len(source) {
+				if source[offset] != closing {
+					offset++
+					continue
+				}
+				if offset+1 < len(source) && source[offset+1] == closing {
+					offset += 2
+					continue
+				}
+				offset++
+				break
+			}
+			return "", false, offset
+		case isMigrationWordByte(current):
+			start := offset
+			for offset < len(source) && isMigrationWordByte(source[offset]) {
+				offset++
+			}
+			return strings.ToUpper(source[start:offset]), false, offset
+		default:
+			return "", false, offset + 1
+		}
+	}
+	return "", false, len(source)
+}
+
+func isMigrationWordByte(current byte) bool {
+	return current == '_' || current >= 'a' && current <= 'z' || current >= 'A' && current <= 'Z' || current >= '0' && current <= '9'
 }
