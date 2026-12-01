@@ -91,6 +91,7 @@ type Row struct {
 type Tx struct {
 	tx          *sql.Tx
 	conn        *sql.Conn
+	ctx         context.Context
 	release     func()
 	recordError func(error)
 	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
@@ -216,7 +217,7 @@ func (db *DB) beginTx(ctx context.Context, pool *sql.DB) (*Tx, error) {
 		db.releaseResource()
 		return nil, errors.Join(err, closeErr)
 	}
-	result := &Tx{tx: tx, conn: conn, release: db.releaseResource, recordError: db.recordResourceError}
+	result := &Tx{tx: tx, conn: conn, ctx: ctx, release: db.releaseResource, recordError: db.recordResourceError}
 	result.contextMu.Lock()
 	result.stopContext = context.AfterFunc(ctx, result.rollbackFromContext)
 	result.contextMu.Unlock()
@@ -400,6 +401,12 @@ func (tx *Tx) Commit() error {
 		return sql.ErrTxDone
 	}
 	tx.contextMu.Lock()
+	if err := tx.ctx.Err(); err != nil {
+		rollbackErr := tx.tx.Rollback()
+		tx.contextMu.Unlock()
+		tx.finish(rollbackErr)
+		return err
+	}
 	err := tx.tx.Commit()
 	tx.contextMu.Unlock()
 	tx.finish(nil)

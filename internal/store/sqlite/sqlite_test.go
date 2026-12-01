@@ -650,8 +650,8 @@ func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	if err := tx.Commit(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-		t.Fatalf("Commit() error = %v, want nil or sql.ErrTxDone after context rollback", err)
+	if err := tx.Commit(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Commit() error = %v, want context.Canceled", err)
 	}
 	if err := h.Close(); err != nil {
 		t.Fatalf("Close() after canceled Commit(): %v", err)
