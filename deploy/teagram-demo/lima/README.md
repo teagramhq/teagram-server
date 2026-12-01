@@ -19,7 +19,7 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `test-startup-memory.sh` | Starts only the pinned Squid and HAProxy services at their configured limits, then fails on a failed start, OOM, or less than 2 MiB headroom. CI runs it as the proxy-only Compose startup check. |
 | `verify-runtime.sh` | Read-only post-start check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, cgroup peak and headroom, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
 | `record-oom-events.sh` | Starts the project-filtered Docker event recorder before Compose and only marks it ready after Docker confirms the live stream. |
-| `record-oom-events.py` | Reads the confirmed project event stream and durably appends OOM observations while the OpenRC stack supervisor is running. |
+| `record-oom-events.py` | Writes a token-scoped `READY` record after Docker confirms the live stream, then durably appends OOM observations while the OpenRC stack supervisor is running. |
 | `oom-event-monitor-control.py` | Uses Linux pidfds and a per-recorder token to inspect or stop the OOM event monitor without signaling a recycled PID. |
 | `deploy-main.sh` | Stops the old server, migrates, starts one new server, checks `/healthz`, and restores the previous image if the new release fails. |
 | `install-deploy-entry.sh` | Idempotent root installer for the root forced-command key and port 2223 SSH listener. It moves the Stage 1 proxy temp and HAProxy socket paths into the external runtime directory before scanning checkout ownership. Run by Steward at cutover. |

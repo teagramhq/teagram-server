@@ -122,7 +122,8 @@ wait_for_stack_ready() {
 }
 
 check_startup_oom_record() {
-  local since first_record record monitor_pid='' monitor_token='' first_line=1 ready_seen=0
+  local since first_record record monitor_pid='' monitor_token='' ready_token
+  local first_line=1 ready_seen=0
   local monitor_seen=0 failure_count_before=$failures
   if [[ ! -r $EVENT_SINCE_FILE ]]; then
     fail startup-oom-events "startup timestamp is unavailable: $EVENT_SINCE_FILE"
@@ -145,6 +146,15 @@ check_startup_oom_record() {
     fail startup-oom-events 'record belongs to a different startup'
     return
   fi
+  if [[ ! -r $EVENT_MONITOR_PID_FILE ]]; then
+    fail startup-oom-events 'event monitor pid file is unavailable'
+    return
+  fi
+  read -r monitor_pid monitor_token < "$EVENT_MONITOR_PID_FILE" || true
+  if [[ ! $monitor_pid =~ ^[1-9][0-9]*$ || ! $monitor_token =~ ^[0-9a-f-]{36}$ ]]; then
+    fail startup-oom-events 'event monitor identity is invalid'
+    return
+  fi
   while IFS= read -r record || [[ -n $record ]]; do
     if ((first_line)); then
       first_line=0
@@ -153,10 +163,15 @@ check_startup_oom_record() {
     [[ -n $record ]] || continue
     case "$record" in
       'READY '*)
-        if [[ $record == "READY $since" ]]; then
+        if [[ $record == "READY $since $monitor_token" ]]; then
           ready_seen=1
+        elif [[ $record == "READY $since "* ]]; then
+          ready_token=${record#"READY $since "}
+          if [[ ! $ready_token =~ ^[0-9a-f-]{36}$ ]]; then
+            fail startup-oom-events 'event subscription record has an invalid monitor identity'
+          fi
         else
-          fail startup-oom-events 'event subscription record belongs to a different startup'
+          fail startup-oom-events 'event subscription record belongs to a different startup or monitor'
         fi
         ;;
       'MONITOR '*)
@@ -179,13 +194,7 @@ check_startup_oom_record() {
     fail startup-oom-events 'no monitor startup record'
     return
   fi
-  if [[ ! -r $EVENT_MONITOR_PID_FILE ]]; then
-    fail startup-oom-events 'event monitor pid file is unavailable'
-    return
-  fi
-  read -r monitor_pid monitor_token < "$EVENT_MONITOR_PID_FILE" || true
-  if [[ ! $monitor_pid =~ ^[1-9][0-9]*$ || ! $monitor_token =~ ^[0-9a-f-]{36}$ ]] \
-    || ! "$EVENT_MONITOR_CONTROL" check "$monitor_pid" "$monitor_token" \
+  if ! "$EVENT_MONITOR_CONTROL" check "$monitor_pid" "$monitor_token" \
       >/dev/null 2>&1; then
     fail startup-oom-events 'event monitor identity is not live'
     return

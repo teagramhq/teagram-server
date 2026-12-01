@@ -413,6 +413,7 @@ RUNTIME_MEMINFO=$RUNTIME_FIXTURE/meminfo
 RUNTIME_EVENT_SINCE_FILE=$RUNTIME_FIXTURE/events-since
 RUNTIME_EVENT_LOG=$RUNTIME_FIXTURE/oom-events.log
 RUNTIME_EVENT_MONITOR_PID_FILE=$RUNTIME_FIXTURE/oom-events.pid
+RUNTIME_EVENT_TOKEN=00000000-0000-0000-0000-000000000001
 RUNTIME_EVENT_MONITOR_CONTROL=$MEMORY_TEST_BIN/oom-event-monitor-control.py
 mkdir -p "$MEMORY_TEST_BIN" "$RUNTIME_PROC_ROOT" "$RUNTIME_CGROUP_ROOT"
 cat > "$MEMORY_TEST_BIN/docker" <<'EOF'
@@ -626,28 +627,36 @@ prepare_runtime_memory_fixture() {
   done
   printf 'MemTotal: 1048576 kB\nMemAvailable: %s kB\n' "$available_kib" > "$RUNTIME_MEMINFO"
   printf '2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_SINCE_FILE"
-  printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z\nMONITOR 2026-12-01T00:00:00Z\n' \
-    > "$RUNTIME_EVENT_LOG"
-  printf '41007 00000000-0000-0000-0000-000000000001\n' > "$RUNTIME_EVENT_MONITOR_PID_FILE"
+  printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z 00000000-0000-0000-0000-000000000002\nREADY 2026-12-01T00:00:00Z %s\nMONITOR 2026-12-01T00:00:00Z\n' \
+    "$RUNTIME_EVENT_TOKEN" > "$RUNTIME_EVENT_LOG"
+  printf '41007 %s\n' "$RUNTIME_EVENT_TOKEN" > "$RUNTIME_EVENT_MONITOR_PID_FILE"
   case "$scenario" in
     runtime-oom-event-recovered) printf 'OOM container-teagramd\n' >> "$RUNTIME_EVENT_LOG" ;;
     runtime-event-gap) printf 'GAP event stream exited\n' >> "$RUNTIME_EVENT_LOG" ;;
     runtime-event-no-monitor)
-      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_LOG"
+      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z %s\n' \
+        "$RUNTIME_EVENT_TOKEN" > "$RUNTIME_EVENT_LOG"
       ;;
     runtime-event-no-ready)
       printf 'START 2026-12-01T00:00:00Z\nMONITOR 2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_LOG"
       ;;
+    runtime-event-ready-old-only)
+      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z 00000000-0000-0000-0000-000000000002\nMONITOR 2026-12-01T00:00:00Z\n' \
+        > "$RUNTIME_EVENT_LOG"
+      ;;
     runtime-event-stale)
-      printf 'START 2026-11-30T00:00:00Z\nREADY 2026-11-30T00:00:00Z\nMONITOR 2026-11-30T00:00:00Z\n' \
+      printf 'START 2026-11-30T00:00:00Z\nREADY 2026-11-30T00:00:00Z %s\nMONITOR 2026-11-30T00:00:00Z\n' \
+        "$RUNTIME_EVENT_TOKEN" \
         > "$RUNTIME_EVENT_LOG"
       ;;
     runtime-event-monitor-stale)
-      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z\nMONITOR 2026-11-30T00:00:00Z\n' \
+      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z %s\nMONITOR 2026-11-30T00:00:00Z\n' \
+        "$RUNTIME_EVENT_TOKEN" \
         > "$RUNTIME_EVENT_LOG"
       ;;
     runtime-event-monitor-dead)
-      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z\nMONITOR 2026-12-01T00:00:00Z\n' \
+      printf 'START 2026-12-01T00:00:00Z\nREADY 2026-12-01T00:00:00Z %s\nMONITOR 2026-12-01T00:00:00Z\n' \
+        "$RUNTIME_EVENT_TOKEN" \
         > "$RUNTIME_EVENT_LOG"
       ;;
   esac
@@ -740,6 +749,10 @@ run_oom_event_monitor_start_case() {
   local docker_socket=$RUNTIME_FIXTURE/docker-events-$scenario.sock docker_server_pid
   printf '2026-12-01T00:00:00Z\n' > "$since_file"
   printf 'START 2026-12-01T00:00:00Z\n' > "$event_log"
+  if [[ $scenario == recorder-stalls ]]; then
+    printf 'READY 2026-12-01T00:00:00Z 00000000-0000-0000-0000-000000000002\n' \
+      >> "$event_log"
+  fi
   python3 "$EVENT_MONITOR_TEST_BIN/docker-events-server.py" "$docker_socket" "$scenario" \
     > "$TMP_DIR/docker-events-$scenario.out" 2>&1 &
   docker_server_pid=$!
@@ -766,7 +779,8 @@ run_oom_event_monitor_start_case() {
     status=$?
   fi
   if [[ $scenario == recorder-live ]]; then
-    if ((status == 0)) && grep -Fxq 'READY 2026-12-01T00:00:00Z' "$event_log" \
+    if ((status == 0)) \
+      && grep -Eq '^READY 2026-12-01T00:00:00Z [0-9a-f-]{36}$' "$event_log" \
       && grep -Fxq 'MONITOR 2026-12-01T00:00:00Z' "$event_log" \
       && grep -Fxq 'OOM container-teagramd' "$event_log" \
       && grep -Fq 'COMPOSE_STARTED' "$output"; then
@@ -778,9 +792,9 @@ run_oom_event_monitor_start_case() {
     fi
   elif ((status != 0)) && ! grep -Fq 'COMPOSE_STARTED' "$output" \
     && grep -Fq 'did not confirm its subscription' "$output"; then
-    ok 'OOM monitor blocks Compose when its event connection never responds'
+    ok 'OOM monitor ignores a prior READY when its event connection never responds'
   else
-    not_ok 'OOM monitor blocks Compose when its event connection never responds'
+    not_ok 'OOM monitor ignores a prior READY when its event connection never responds'
     cat "$output" >&2
     cat "$event_log" >&2
   fi
@@ -796,6 +810,7 @@ run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OO
 run_verify_runtime_case runtime-event-gap 'FAIL startup-oom-events: event monitor continuity was interrupted'
 run_verify_runtime_case runtime-event-no-monitor 'FAIL startup-oom-events: no monitor startup record'
 run_verify_runtime_case runtime-event-no-ready 'FAIL startup-oom-events: Docker events subscription was not confirmed'
+run_verify_runtime_case runtime-event-ready-old-only 'FAIL startup-oom-events: Docker events subscription was not confirmed'
 run_verify_runtime_case runtime-event-stale 'FAIL startup-oom-events: record belongs to a different startup'
 run_verify_runtime_case runtime-event-monitor-stale 'FAIL startup-oom-events: event monitor record belongs to a different startup'
 run_verify_runtime_case runtime-event-monitor-dead 'FAIL startup-oom-events: event monitor identity is not live'

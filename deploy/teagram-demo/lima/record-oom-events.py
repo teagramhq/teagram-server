@@ -6,6 +6,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import socket
 import sys
 from urllib.parse import urlencode
@@ -45,6 +46,10 @@ def main() -> int:
         return 2
     since, project_name, event_log, timeout_value = sys.argv[1:]
     timeout_seconds = int(timeout_value)
+    monitor_token = os.environ.get("TEAGRAM_DEMO_OOM_MONITOR_TOKEN", "")
+    if not re.fullmatch(r"[0-9a-f-]{36}", monitor_token):
+        print("Lima OOM event recorder: monitor identity is unavailable", file=sys.stderr)
+        return 1
     connection: UnixHTTPConnection | None = None
     try:
         socket_path, endpoint = event_endpoint()
@@ -63,7 +68,7 @@ def main() -> int:
         if connection.sock is None:
             raise RuntimeError("Docker event stream closed before subscription was confirmed")
         connection.sock.settimeout(None)
-        write_record(event_log, f"READY {since}")
+        write_record(event_log, f"READY {since} {monitor_token}")
 
         while True:
             line = response.readline()

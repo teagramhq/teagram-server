@@ -814,7 +814,7 @@ start_oom_event_monitor() {
     || fail 'cannot write the OOM event monitor pid file'
   connect_deadline=$((SECONDS + OOM_EVENT_MONITOR_CONNECT_TIMEOUT_SECONDS))
   while ((SECONDS < connect_deadline)); do
-    if grep -Fqx "READY $started_at" "$OOM_EVENT_LOG"; then
+    if grep -Fqx "READY $started_at $OOM_EVENT_MONITOR_TOKEN" "$OOM_EVENT_LOG"; then
       if "$control_script" check "$OOM_EVENT_MONITOR_PID" "$OOM_EVENT_MONITOR_TOKEN" 2>/dev/null; then
         printf 'MONITOR %s\n' "$started_at" >> "$OOM_EVENT_LOG" \
           || fail 'cannot persist OOM event monitor startup'
