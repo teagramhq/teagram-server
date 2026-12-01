@@ -109,6 +109,9 @@ func openWithMigrations(ctx context.Context, path string, key []byte, opts Optio
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: resolve database path: %w", err)
 	}
+	if err := rejectHardLinkedDatabase(path); err != nil {
+		return nil, err
+	}
 	path, err = canonicalDatabasePath(path)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: resolve database path: %w", err)
@@ -176,6 +179,29 @@ func canonicalDatabasePath(path string) (string, error) {
 		return "", parentErr
 	}
 	return filepath.Clean(path), nil
+}
+
+func rejectHardLinkedDatabase(path string) error {
+	// The path is an explicit caller-supplied database location.
+	//nolint:gosec // The API intentionally inspects the caller's local database path.
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("sqlite: inspect database hard links: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return errors.New("sqlite: cannot inspect database hard links on this filesystem")
+	}
+	if stat.Nlink > 1 {
+		return fmt.Errorf("sqlite: hard-linked database files are not supported: %q has %d links", path, stat.Nlink)
+	}
+	return nil
 }
 
 func acquireDatabaseLock(path string) (*os.File, error) {

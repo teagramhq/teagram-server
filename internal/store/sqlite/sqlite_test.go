@@ -238,6 +238,59 @@ func TestOpenEnforcesSingleProcessPerDatabase(t *testing.T) {
 	}
 }
 
+func TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses(t *testing.T) {
+	const helperEnv = "TEAGRAM_SQLITE_HARDLINK_HELPER"
+	if os.Getenv(helperEnv) == "1" {
+		_, err := Open(os.Getenv("TEAGRAM_SQLITE_LOCK_PATH"), testKey(), Options{})
+		if err == nil {
+			t.Fatal("second process opened a hard-linked database alias")
+		}
+		if _, writeErr := fmt.Fprintln(os.Stdout, err); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		return
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.db")
+	alias := filepath.Join(dir, "store-alias.db")
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+	if _, err := h.Writer.ExecContext(context.Background(), `CREATE TABLE hard_link_test (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, alias); err != nil {
+		t.Fatalf("create hard-linked database alias: %v", err)
+	}
+
+	command := os.Args[0]
+	args := []string{"-test.run=^TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses$"}
+	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
+		command = emulator
+		args = append([]string{os.Args[0]}, args...)
+	}
+	//nolint:gosec // command is this test binary or its configured local emulator.
+	cmd := exec.CommandContext(context.Background(), command, args...)
+	cmd.Env = append(os.Environ(), helperEnv+"=1", "TEAGRAM_SQLITE_LOCK_PATH="+alias)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("second-process alias helper failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "hard-linked database") {
+		t.Fatalf("second-process alias error = %q, want hard-linked database rejection", output)
+	}
+	var writes int
+	if err := h.Writer.QueryRowContext(context.Background(), `SELECT count(*) FROM hard_link_test`).Scan(&writes); err != nil {
+		t.Fatal(err)
+	}
+	if writes != 0 {
+		t.Fatalf("second-process alias open wrote %d rows, want 0", writes)
+	}
+}
+
 func TestOpenRejectsWrongKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	h, err := Open(path, testKey(), Options{})
