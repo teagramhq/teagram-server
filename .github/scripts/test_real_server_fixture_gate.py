@@ -488,6 +488,11 @@ class RealServerFixtureGateTests(unittest.TestCase):
         expected_lanes = workflow_jobs - excluded_jobs
         variant_names = {
             "build-darwin": "build: darwin (arm64)",
+            "build-linux-amd64": "build: linux (amd64)",
+            "build-linux-arm64": "build: linux (arm64)",
+            "build-linux-armv7": "build: linux (armv7)",
+            "build-linux-mips": "build: linux (mips)",
+            "build-linux-mipsle": "build: linux (mipsle)",
             "build-browser-acceptance-image": "build: browser-acceptance-image (${{ matrix.arch }})",
             "test-photo-worker": "test: photo-worker (${{ matrix.arch }})",
         }

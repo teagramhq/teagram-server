@@ -133,7 +133,9 @@ class ActionsCachePolicyTests(unittest.TestCase):
         cache_body = cache_job.group("body")
         self.assertIn("name: 'ops: go-build-cache'", cache_body)
         self.assertIn("if: ${{ always() }}", cache_body)
-        self.assertIn("      - build-linux\n", cache_body)
+        linux_targets = ("amd64", "arm64", "armv7", "mips", "mipsle")
+        for target in linux_targets:
+            self.assertIn(f"      - build-linux-{target}\n", cache_body)
         self.assertIn(
             "key: go-build-v2-${{ runner.os }}-"
             "${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}",
@@ -144,8 +146,12 @@ class ActionsCachePolicyTests(unittest.TestCase):
             ("test-go", "TEST_GO_RESULT"),
             ("test-go-e2e", "TEST_GO_E2E_RESULT"),
             ("test-go-fleet-cap", "TEST_GO_FLEET_CAP_RESULT"),
-            ("build-linux", "BUILD_LINUX_RESULT"),
         ):
+            self.assertIn(f"{env_name}: ${{{{ needs.{job_name}.result }}}}", eligibility)
+            self.assertIn(f'"${env_name}" == "success"', eligibility)
+        for target in linux_targets:
+            job_name = f"build-linux-{target}"
+            env_name = f"BUILD_LINUX_{target.upper()}_RESULT"
             self.assertIn(f"{env_name}: ${{{{ needs.{job_name}.result }}}}", eligibility)
             self.assertIn(f'"${env_name}" == "success"', eligibility)
         for job_name, env_name in (
@@ -172,7 +178,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIn('"$GITHUB_REF" == "refs/heads/main"', eligibility)
         self.assertIn("steps.eligibility.outputs.eligible == 'true'", cache_body)
         self.assertIn("uses: actions/cache/restore@v6.1.0", cache_body)
-        self.assertEqual(cache_body.count("uses: actions/download-artifact@v8.0.2"), 6)
+        self.assertEqual(cache_body.count("uses: actions/download-artifact@v8.0.2"), 8)
         self.assertNotIn("pattern: go-build-cache-", cache_body)
         for job_name in test_jobs:
             self.assertIn(f"- name: Download Go build cache from {job_name}", cache_body)
@@ -188,7 +194,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 cache_body.index(f"- name: Download Go build cache from {job_name}"),
                 cache_body.index("- name: Prune previous Go build snapshots"),
             )
-        for target in ("amd64", "arm64", "armv7"):
+        for target in linux_targets:
             step_name = f"Download Go build cache from linux {target}"
             self.assertIn(f"- name: {step_name}", cache_body)
             self.assertIn(
@@ -235,13 +241,16 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIsNotNone(ci_job, "missing CI aggregate job")
         ci_body = ci_job.group("body")
         self.assertIn("      - ops-go-build-cache\n", ci_body)
-        self.assertIn("      - build-linux\n", ci_body)
         self.assertIn("GO_BUILD_CACHE_RESULT: ${{ needs.ops-go-build-cache.result }}", ci_body)
-        self.assertIn("BUILD_LINUX_RESULT: ${{ needs.build-linux.result }}", ci_body)
         self.assertIn('"ops-go-build-cache=$GO_BUILD_CACHE_RESULT"', ci_body)
-        self.assertIn('"build-linux=$BUILD_LINUX_RESULT"', ci_body)
         self.assertIn('"$GO_BUILD_CACHE_RESULT" != "success"', ci_body)
-        self.assertIn('"$BUILD_LINUX_RESULT" != "success"', ci_body)
+        for target in linux_targets:
+            job_name = f"build-linux-{target}"
+            env_name = f"BUILD_LINUX_{target.upper()}_RESULT"
+            self.assertIn(f"      - {job_name}\n", ci_body)
+            self.assertIn(f"{env_name}: ${{{{ needs.{job_name}.result }}}}", ci_body)
+            self.assertIn(f'"{job_name}=${env_name}"', ci_body)
+            self.assertIn(f'"${env_name}" != "success"', ci_body)
 
         publisher = re.search(
             r"(?ms)^  publish-k8s-images:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
@@ -250,47 +259,74 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIsNotNone(publisher, "missing k8s image publisher job")
         self.assertNotIn("ops-go-build-cache", publisher.group("body"))
 
-    def test_linux_cross_build_targets_and_stripped_size_summary(self) -> None:
+    def test_linux_cross_build_lanes_and_stripped_size_summary(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        job = re.search(
-            r"(?ms)^  build-linux:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
-            workflow,
-        )
-        self.assertIsNotNone(job, "missing Linux cross-build job")
-        body = job.group("body")
-
-        self.assertIn("name: 'build: linux (${{ matrix.target }})'", body)
-        self.assertIn("fail-fast: false", body)
-        self.assertIn('CGO_ENABLED: "0"', body)
-        self.assertIn("GOOS: linux", body)
-        self.assertIn("GOARCH: ${{ matrix.goarch }}", body)
-        self.assertIn('GOARM: ${{ matrix.goarm }}', body)
-        for target in ("amd64", "arm64", "armv7"):
+        action_path = Path(__file__).parents[1] / "actions" / "linux-cross-build" / "action.yml"
+        action = action_path.read_text(encoding="utf-8")
+        targets = {
+            "amd64": ("amd64", None, None),
+            "arm64": ("arm64", None, None),
+            "armv7": ("arm", 'goarm: "7"', None),
+            "mips": ("mips", "gomips: softfloat", "emulator: qemu-mips"),
+            "mipsle": ("mipsle", "gomips: softfloat", "emulator: qemu-mipsel"),
+        }
+        for target, (goarch, tuning, emulator) in targets.items():
+            job_name = f"build-linux-{target}"
+            job = re.search(
+                rf"(?ms)^  {re.escape(job_name)}:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+                workflow,
+            )
+            self.assertIsNotNone(job, f"missing {job_name} job")
+            body = job.group("body")
             with self.subTest(target=target):
+                self.assertIn(f"name: 'build: linux ({target})'", body)
+                self.assertIn("uses: actions/checkout@v7.0.1", body)
+                self.assertIn("persist-credentials: false", body)
+                self.assertLess(
+                    body.index("uses: actions/checkout@v7.0.1"),
+                    body.index("uses: ./.github/actions/linux-cross-build"),
+                )
+                self.assertIn("uses: ./.github/actions/linux-cross-build", body)
                 self.assertIn(f"target: {target}", body)
-        self.assertIn("goarch: arm", body)
-        self.assertIn('goarm: "7"', body)
+                self.assertIn(f"goarch: {goarch}", body)
+                if tuning is not None:
+                    self.assertIn(tuning, body)
+                if emulator is not None:
+                    self.assertIn(emulator, body)
+
+        self.assertNotIn("actions/checkout@", action)
+        self.assertIn('CGO_ENABLED: "0"', action)
+        self.assertIn("GOOS: linux", action)
+        self.assertIn("GOARCH: ${{ inputs.goarch }}", action)
+        self.assertIn("GOARM: ${{ inputs.goarm }}", action)
+        self.assertIn("GOMIPS: ${{ inputs.gomips }}", action)
         self.assertIn(
             "key: go-build-v2-${{ runner.os }}-"
             "${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}",
-            body,
+            action,
         )
         self.assertIn(
             "restore-keys: go-build-v2-${{ runner.os }}-"
             "${{ hashFiles('**/go.sum') }}-",
-            body,
+            action,
         )
         self.assertIn(
             'go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/teagramd" ./cmd/teagramd',
-            body,
+            action,
         )
-        self.assertIn("stat -c '%s' \"$RUNNER_TEMP/teagramd\"", body)
-        self.assertIn('"$GITHUB_STEP_SUMMARY"', body)
-        self.assertIn("${size_bytes} bytes", body)
+        self.assertIn("stat -c '%s' \"$RUNNER_TEMP/teagramd\"", action)
+        self.assertIn('"$GITHUB_STEP_SUMMARY"', action)
+        self.assertIn("${size_bytes} bytes", action)
+        self.assertIn("Install MIPS user-mode emulation", action)
+        self.assertIn("qemu-user", action)
+        self.assertIn("Smoke-test MIPS startup under user-mode emulation", action)
+        self.assertIn('"$QEMU_EMULATOR" "$RUNNER_TEMP/teagramd" client-config --help', action)
+        self.assertEqual(action.count("continue-on-error: true"), 2)
+        self.assertIn('echo "- Result: ${smoke_result}"', action)
         self.assertIn(
             "name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-"
-            "build-linux-${{ matrix.target }}",
-            body,
+            "build-linux-${{ inputs.target }}",
+            action,
         )
 
     def test_e2e_admin_go_module_cache_save_is_best_effort_and_uses_resolved_key(

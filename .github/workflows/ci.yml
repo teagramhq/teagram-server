@@ -47,84 +47,100 @@ jobs:
           GOARCH: arm64
         run: go build ./...
 
-  build-linux:
-    name: 'build: linux (${{ matrix.target }})'
+  build-linux-amd64:
+    name: 'build: linux (amd64)'
     if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: amd64
-            goarch: amd64
-            goarm: ""
-          - target: arm64
-            goarch: arm64
-            goarm: ""
-          - target: armv7
-            goarch: arm
-            goarm: "7"
-
-    env:
-      CGO_ENABLED: "0"
-      GOOS: linux
-      GOARCH: ${{ matrix.goarch }}
-      GOARM: ${{ matrix.goarm }}
-
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@v7.0.0
+      - name: Build linux/amd64 target
+        uses: ./.github/actions/linux-cross-build
         with:
-          go-version-file: go.mod
-          cache: false
+          target: amd64
+          goarch: amd64
 
-      - name: Restore Go modules
-        uses: actions/cache/restore@v6.1.0
+  build-linux-arm64:
+    name: 'build: linux (arm64)'
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
         with:
-          path: ~/go/pkg/mod
-          key: go-mod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
-          restore-keys: go-mod-${{ runner.os }}-
+          persist-credentials: false
 
-      - name: Download Go modules
-        run: go mod download
-
-      - name: Restore Go build cache
-        uses: actions/cache/restore@v6.1.0
+      - name: Build linux/arm64 target
+        uses: ./.github/actions/linux-cross-build
         with:
-          path: ~/.cache/go-build
-          key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
+          target: arm64
+          goarch: arm64
 
-      - name: Cross-build teagramd
-        run: go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/teagramd" ./cmd/teagramd
-
-      - name: Report stripped binary size
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          size_bytes=$(stat -c '%s' "$RUNNER_TEMP/teagramd")
-          echo "### teagramd linux/${TARGET}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Stripped binary size: ${size_bytes} bytes" >> "$GITHUB_STEP_SUMMARY"
-          echo "teagramd linux/${TARGET}: ${size_bytes} bytes"
-
-      - name: Archive Go build cache snapshot
-        if: ${{ success() && github.ref == 'refs/heads/main' }}
-        run: tar -cf "$RUNNER_TEMP/go-build-cache.tar" -C "$HOME/.cache" go-build
-
-      - name: Upload Go build cache snapshot
-        if: ${{ success() && github.ref == 'refs/heads/main' }}
-        uses: actions/upload-artifact@v7.0.1
+  build-linux-armv7:
+    name: 'build: linux (armv7)'
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
         with:
-          name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-build-linux-${{ matrix.target }}
-          path: ${{ runner.temp }}/go-build-cache.tar
-          if-no-files-found: error
-          retention-days: 1
+          persist-credentials: false
+
+      - name: Build linux/armv7 target
+        uses: ./.github/actions/linux-cross-build
+        with:
+          target: armv7
+          goarch: arm
+          goarm: "7"
+
+  build-linux-mips:
+    name: 'build: linux (mips)'
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build linux/mips target
+        uses: ./.github/actions/linux-cross-build
+        with:
+          target: mips
+          goarch: mips
+          gomips: softfloat
+          emulator: qemu-mips
+
+  build-linux-mipsle:
+    name: 'build: linux (mipsle)'
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build linux/mipsle target
+        uses: ./.github/actions/linux-cross-build
+        with:
+          target: mipsle
+          goarch: mipsle
+          gomips: softfloat
+          emulator: qemu-mipsel
 
   check-sticker-license:
     name: 'check: sticker-license'
@@ -1076,7 +1092,11 @@ jobs:
       - test-go
       - test-go-e2e
       - test-go-fleet-cap
-      - build-linux
+      - build-linux-amd64
+      - build-linux-arm64
+      - build-linux-armv7
+      - build-linux-mips
+      - build-linux-mipsle
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -1090,7 +1110,11 @@ jobs:
           TEST_GO_RESULT: ${{ needs.test-go.result }}
           TEST_GO_E2E_RESULT: ${{ needs.test-go-e2e.result }}
           TEST_GO_FLEET_CAP_RESULT: ${{ needs.test-go-fleet-cap.result }}
-          BUILD_LINUX_RESULT: ${{ needs.build-linux.result }}
+          BUILD_LINUX_AMD64_RESULT: ${{ needs.build-linux-amd64.result }}
+          BUILD_LINUX_ARM64_RESULT: ${{ needs.build-linux-arm64.result }}
+          BUILD_LINUX_ARMV7_RESULT: ${{ needs.build-linux-armv7.result }}
+          BUILD_LINUX_MIPS_RESULT: ${{ needs.build-linux-mips.result }}
+          BUILD_LINUX_MIPSLE_RESULT: ${{ needs.build-linux-mipsle.result }}
           TEST_GO_CACHE_ARTIFACT_ID: ${{ needs.test-go.outputs.build_cache_artifact_id }}
           TEST_GO_E2E_CACHE_ARTIFACT_ID: ${{ needs.test-go-e2e.outputs.build_cache_artifact_id }}
           TEST_GO_FLEET_CAP_CACHE_ARTIFACT_ID: ${{ needs.test-go-fleet-cap.outputs.build_cache_artifact_id }}
@@ -1099,7 +1123,11 @@ jobs:
                 "$TEST_GO_RESULT" == "success" &&
                 "$TEST_GO_E2E_RESULT" == "success" &&
                 "$TEST_GO_FLEET_CAP_RESULT" == "success" &&
-                "$BUILD_LINUX_RESULT" == "success" ]]; then
+                "$BUILD_LINUX_AMD64_RESULT" == "success" &&
+                "$BUILD_LINUX_ARM64_RESULT" == "success" &&
+                "$BUILD_LINUX_ARMV7_RESULT" == "success" &&
+                "$BUILD_LINUX_MIPS_RESULT" == "success" &&
+                "$BUILD_LINUX_MIPSLE_RESULT" == "success" ]]; then
             for artifact_id in "$TEST_GO_CACHE_ARTIFACT_ID" "$TEST_GO_E2E_CACHE_ARTIFACT_ID" "$TEST_GO_FLEET_CAP_CACHE_ARTIFACT_ID"; do
               if [[ ! "$artifact_id" =~ ^[0-9]+$ ]]; then
                 echo "::error::missing valid Go build cache artifact ID"
@@ -1173,6 +1201,20 @@ jobs:
           name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-build-linux-armv7
           path: ${{ runner.temp }}/go-build-cache/build-linux-armv7
 
+      - name: Download Go build cache from linux mips
+        if: ${{ steps.eligibility.outputs.eligible == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-build-linux-mips
+          path: ${{ runner.temp }}/go-build-cache/build-linux-mips
+
+      - name: Download Go build cache from linux mipsle
+        if: ${{ steps.eligibility.outputs.eligible == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-build-linux-mipsle
+          path: ${{ runner.temp }}/go-build-cache/build-linux-mipsle
+
       - name: Restore Go build cache file modes
         if: ${{ steps.eligibility.outputs.eligible == 'true' }}
         run: |
@@ -1185,8 +1227,9 @@ jobs:
             tar -xf "$snapshot" -C "$HOME/.cache"
           done
 
-      # These single-ID downloads fail if any snapshot is absent. Keep pruning
-      # after all three so a partial rerun cannot save an incomplete cache.
+      # Single-artifact downloads fail if a snapshot is absent. Prune only
+      # after every source cache is present so a partial rerun cannot save an
+      # incomplete cache.
       - name: Prune previous Go build snapshots
         if: ${{ steps.eligibility.outputs.eligible == 'true' }}
         env:
@@ -2507,11 +2550,15 @@ jobs:
       - test-k8s-deploy
       - publish-k8s-images
       - build-darwin
+      - build-linux-amd64
+      - build-linux-arm64
+      - build-linux-armv7
+      - build-linux-mips
+      - build-linux-mipsle
       - test-go-e2e
       - test-go-fleet-cap
       - ops-go-build-cache
       - test-alpha-bootstrap
-      - build-linux
     runs-on: ubuntu-26.04
     timeout-minutes: 5
 
@@ -2542,7 +2589,11 @@ jobs:
           K8S_DEPLOY_RESULT: ${{ needs.test-k8s-deploy.result }}
           PUBLISH_K8S_IMAGES_RESULT: ${{ needs.publish-k8s-images.result }}
           BUILD_DARWIN_RESULT: ${{ needs.build-darwin.result }}
-          BUILD_LINUX_RESULT: ${{ needs.build-linux.result }}
+          BUILD_LINUX_AMD64_RESULT: ${{ needs.build-linux-amd64.result }}
+          BUILD_LINUX_ARM64_RESULT: ${{ needs.build-linux-arm64.result }}
+          BUILD_LINUX_ARMV7_RESULT: ${{ needs.build-linux-armv7.result }}
+          BUILD_LINUX_MIPS_RESULT: ${{ needs.build-linux-mips.result }}
+          BUILD_LINUX_MIPSLE_RESULT: ${{ needs.build-linux-mipsle.result }}
           TEST_GO_E2E_RESULT: ${{ needs.test-go-e2e.result }}
           TEST_GO_FLEET_CAP_RESULT: ${{ needs.test-go-fleet-cap.result }}
           GO_BUILD_CACHE_RESULT: ${{ needs.ops-go-build-cache.result }}
@@ -2581,7 +2632,11 @@ jobs:
             "test-k8s-deploy=$K8S_DEPLOY_RESULT"
             "publish-k8s-images=$PUBLISH_K8S_IMAGES_RESULT"
             "build-darwin=$BUILD_DARWIN_RESULT"
-            "build-linux=$BUILD_LINUX_RESULT"
+            "build-linux-amd64=$BUILD_LINUX_AMD64_RESULT"
+            "build-linux-arm64=$BUILD_LINUX_ARM64_RESULT"
+            "build-linux-armv7=$BUILD_LINUX_ARMV7_RESULT"
+            "build-linux-mips=$BUILD_LINUX_MIPS_RESULT"
+            "build-linux-mipsle=$BUILD_LINUX_MIPSLE_RESULT"
             "test-go-e2e=$TEST_GO_E2E_RESULT"
             "test-go-fleet-cap=$TEST_GO_FLEET_CAP_RESULT"
             "ops-go-build-cache=$GO_BUILD_CACHE_RESULT"
@@ -2611,7 +2666,11 @@ jobs:
                 "$K8S_DEPLOY_RESULT" != "success" ||
                 "$PUBLISH_K8S_IMAGES_RESULT" != "$expected_publish_result" ||
                 "$BUILD_DARWIN_RESULT" != "success" ||
-                "$BUILD_LINUX_RESULT" != "success" ||
+                "$BUILD_LINUX_AMD64_RESULT" != "success" ||
+                "$BUILD_LINUX_ARM64_RESULT" != "success" ||
+                "$BUILD_LINUX_ARMV7_RESULT" != "success" ||
+                "$BUILD_LINUX_MIPS_RESULT" != "success" ||
+                "$BUILD_LINUX_MIPSLE_RESULT" != "success" ||
                 "$TEST_GO_E2E_RESULT" != "success" ||
                 "$TEST_GO_FLEET_CAP_RESULT" != "success" ||
                 "$GO_BUILD_CACHE_RESULT" != "success" ||
