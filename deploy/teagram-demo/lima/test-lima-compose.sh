@@ -616,6 +616,8 @@ expect 'criterion 2: postgres is capped at 49 MiB after rebalancing' \
   '(.services.postgres.mem_limit | tonumber) == 51380224'
 expect 'criterion 2: postgres runs with the lima config file' \
   '.services.postgres.volumes | any(.target == "/etc/postgresql/postgresql.conf" and (.source | endswith("deploy/teagram-demo/lima/postgresql.conf")))'
+expect 'criterion 2: Postgres readiness uses TCP past the temporary initdb server' \
+  '.services.postgres.healthcheck.test == ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]'
 expect 'criterion 2: only the edge publishes a host port' \
   '[.services | to_entries[] | select(.value.ports != null) | .key] == ["edge"]'
 expect 'criterion 2: Lima edge exposes only loopback port 8080' \
