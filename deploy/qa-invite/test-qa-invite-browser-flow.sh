@@ -26,9 +26,17 @@ TLS_DIR=$STATE_DIR/tls
 CLIENT_CONFIG=$CLIENT_DIR/teagram-config.json
 ENV_FILE=$TMP_ROOT/qa-invite.env
 COMPOSE_FILE=$REPO_ROOT/docker-compose.yml
+QA_HUB_FALLBACK_FILE=$SCRIPT_DIR/compose.hub-fallback.yml
 IMAGE_BUILD_LOG=$TMP_ROOT/server-image-build.log
 TEST_HOME=$TMP_ROOT/home
 ACCOUNT_FILE=$TMP_ROOT/account-password
+COMPOSE_ARGS=(
+  --project-name "$PROJECT"
+  --project-directory "$REPO_ROOT"
+  --env-file "$ENV_FILE"
+  --file "$COMPOSE_FILE"
+  --profile qa-invite
+)
 COMPOSE_READY=0
 IMAGE_BUILT=0
 VOLUMES_CREATED=0
@@ -44,13 +52,7 @@ compose() {
     TEAGRAM_QA_INVITE_PUBLIC_CLIENT_DIR="$WEB_CLIENT_DIR" \
     COMPOSE_PROFILES=qa-invite \
     TG_PUBLIC_LINK_PREFIX=https://invalid.example/ \
-    docker compose \
-    --project-name "$PROJECT" \
-    --project-directory "$REPO_ROOT" \
-    --env-file "$ENV_FILE" \
-    --file "$COMPOSE_FILE" \
-    --profile qa-invite \
-    "$@"
+    docker compose "${COMPOSE_ARGS[@]}" "$@"
 }
 
 # shellcheck source=deploy/qa-invite/tls.sh
@@ -227,26 +229,20 @@ if ! docker buildx build --progress=plain \
   fail 'could not build the server image for the isolated invite stack'
 fi
 IMAGE_BUILT=1
-COMPOSE_CONFIG_FILE=$TMP_ROOT/qa-invite-compose.json
-SUPPORT_IMAGE_FILE=$TMP_ROOT/qa-invite-support-images.txt
-compose config --format json > "$COMPOSE_CONFIG_FILE" || fail 'could not render the QA invite Compose configuration'
-jq -er '
-  .services as $services
-  | [
-      $services["qa-invite-postgres"].image,
-      $services["qa-invite-migrate"].image,
-      $services["qa-invite-tls-edge"].image
-    ] as $images
-  | if all($images[]; type == "string" and length > 0) then $images[]
-    else error("QA support service image reference is missing")
-    end
-' "$COMPOSE_CONFIG_FILE" > "$SUPPORT_IMAGE_FILE" || fail 'could not resolve pinned QA stack support images'
-SUPPORT_IMAGE_ARGS=()
-while IFS= read -r image; do
-  SUPPORT_IMAGE_ARGS+=(--image "$image")
-done < "$SUPPORT_IMAGE_FILE"
-bash "$REPO_ROOT/.github/scripts/pull-base-images.sh" "${SUPPORT_IMAGE_ARGS[@]}" ||
-  fail 'could not pull pinned QA stack support images'
+if ! TEAGRAM_QA_INVITE_PROJECT_NAME="$PROJECT" \
+  TEAGRAM_QA_INVITE_PUBLIC_CLIENT_DIR="$WEB_CLIENT_DIR" \
+  COMPOSE_PROFILES=qa-invite \
+  TG_PUBLIC_LINK_PREFIX=https://invalid.example/ \
+  bash "$SCRIPT_DIR/pull-support-images.sh" "$TMP_ROOT/registry-source" "$QA_HUB_FALLBACK_FILE" \
+  "${COMPOSE_ARGS[@]}" -- qa-invite-postgres qa-invite-migrate qa-invite-tls-edge qa-invite-haproxy; then
+  fail 'could not pull the pinned QA stack support images from the mirror or Docker Hub'
+fi
+registry_source=$(<"$TMP_ROOT/registry-source")
+case "$registry_source" in
+  mirror) ;;
+  docker-hub) COMPOSE_ARGS+=(--file "$QA_HUB_FALLBACK_FILE") ;;
+  *) fail 'QA support image pull did not report a valid registry source' ;;
+esac
 COMPOSE_READY=1
 compose run --rm --no-deps qa-invite-teagramd bootstrap-identity >/dev/null || fail 'could not initialize the isolated server identity'
 compose up -d --wait || fail 'isolated invite stack did not become healthy'

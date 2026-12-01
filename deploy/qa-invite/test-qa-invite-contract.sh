@@ -21,6 +21,9 @@ TLS_TEST=$SCRIPT_DIR/test-qa-invite-tls.sh
 NGINX=$SCRIPT_DIR/nginx.conf
 QA_BROWSER_FLOW=$SCRIPT_DIR/test-qa-invite-browser-flow.sh
 QA_BROWSER_RUNNER=$SCRIPT_DIR/test-qa-invite-browser-flow.cjs
+QA_HUB_FALLBACK_COMPOSE=$SCRIPT_DIR/compose.hub-fallback.yml
+QA_SUPPORT_PULLER=$SCRIPT_DIR/pull-support-images.sh
+QA_SUPPORT_PULL_TEST=$SCRIPT_DIR/test-pull-support-images.sh
 LIVE_SNAPSHOT=$SCRIPT_DIR/testdata/live-state.json
 CONTRACT_TMP=$(mktemp -d)
 trap 'rm -rf -- "$CONTRACT_TMP"' EXIT
@@ -30,11 +33,11 @@ fail() {
   exit 1
 }
 
-for path in "$COMPOSE" "$WORKFLOW" "$BROWSER_WORKFLOW" "$CI_WORKFLOW" "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$NGINX" "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" "$LIVE_SNAPSHOT"; do
+for path in "$COMPOSE" "$WORKFLOW" "$BROWSER_WORKFLOW" "$CI_WORKFLOW" "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$NGINX" "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" "$QA_HUB_FALLBACK_COMPOSE" "$QA_SUPPORT_PULLER" "$QA_SUPPORT_PULL_TEST" "$LIVE_SNAPSHOT"; do
   [[ -f "$path" && ! -L "$path" ]] || fail "missing regular file: $path"
 done
 
-bash -n "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$QA_BROWSER_FLOW" || fail 'shell syntax failed'
+bash -n "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$QA_BROWSER_FLOW" "$QA_SUPPORT_PULLER" "$QA_SUPPORT_PULL_TEST" || fail 'shell syntax failed'
 node --check "$QA_BROWSER_RUNNER" || fail 'QA browser runner syntax failed'
 python3 - "$REMOTE" <<'PY'
 import sys
@@ -131,6 +134,22 @@ TEAGRAM_QA_INVITE_PROJECT_NAME=teagram-qa-invite TG_PUBLIC_LINK_PREFIX=https://i
   --env-file "$CONTRACT_TMP/qa-invite.env" --file "$COMPOSE" --profile qa-invite \
   config --format json > "$CONTRACT_TMP/compose.json" ||
   fail 'could not render QA Compose bind sources'
+TEAGRAM_QA_INVITE_PROJECT_NAME=teagram-qa-invite TG_PUBLIC_LINK_PREFIX=https://invalid.example/ \
+  docker compose --project-name teagram-qa-invite --project-directory "$test_project_dir" \
+  --env-file "$CONTRACT_TMP/qa-invite.env" --file "$COMPOSE" --file "$QA_HUB_FALLBACK_COMPOSE" --profile qa-invite \
+  config --format json > "$CONTRACT_TMP/compose-hub-fallback.json" ||
+  fail 'could not render the pinned Docker Hub fallback Compose configuration'
+jq -e '
+  .services["qa-invite-postgres"].image == "docker.io/library/postgres@sha256:d8703cd7fba306b9fec9268ecedfa8a966846c053036a60e3635791957eb2f66"
+  and .services["qa-invite-migrate"].image == "docker.io/arigaio/atlas@sha256:bb21d31eaf260e43513a35b87be575cecf8ab556795aa8c039e7bb3b43bdd3fe"
+  and .services["qa-invite-tls-edge"].image == "docker.io/library/nginx@sha256:09ab424a8c788f8d0fe3a64429f6d19dfa526885c8609b748d0943a75dcb9f8c"
+  and .services["qa-invite-haproxy"].image == "docker.io/library/haproxy@sha256:51f173c6825753d9e3a888b1004a1c2cb730936cc9178730a5c555246bd161a2"
+' "$CONTRACT_TMP/compose-hub-fallback.json" >/dev/null || fail 'Docker Hub fallback changed a pinned QA support image'
+jq -S '.services | map_values(del(.image))' "$CONTRACT_TMP/compose.json" > "$CONTRACT_TMP/base-services.json"
+jq -S '.services | map_values(del(.image))' "$CONTRACT_TMP/compose-hub-fallback.json" > "$CONTRACT_TMP/fallback-services.json"
+cmp -s "$CONTRACT_TMP/base-services.json" "$CONTRACT_TMP/fallback-services.json" || fail 'Docker Hub fallback changed QA service configuration beyond image registry names'
+bash "$QA_SUPPORT_PULL_TEST" || fail 'QA support image mirror fallback fixture failed'
+grep -Fq 'docker-hub) COMPOSE_ARGS+=(--file "$QA_HUB_FALLBACK_FILE") ;;' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not retain Docker Hub image references after fallback pulls'
 jq -e '
   (.services | keys | sort) == ["qa-invite-migrate", "qa-invite-postgres", "qa-invite-teagramd", "qa-invite-tls-edge"]
   and ([.services[] | select((.ports // []) | length > 0)] | length == 1)
