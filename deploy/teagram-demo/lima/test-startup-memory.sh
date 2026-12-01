@@ -10,8 +10,6 @@ IDLE_SECONDS=${LIMA_STARTUP_MEMORY_IDLE_SECONDS:-15}
 PROJECT="teagram-lima-memory-$(date +%s)-$$"
 TMP_DIR=$(mktemp -d)
 HAPROXY_CONFIG_DIR=
-COMPOSE=(docker compose --env-file "$TMP_DIR/lima.env" --project-directory "$REPO_ROOT"
-  --file "$COMPOSE_FILE" --file "$TMP_DIR/override.yaml" --project-name "$PROJECT")
 
 [[ $IDLE_SECONDS =~ ^[0-9]+$ ]] || {
   printf 'LIMA_STARTUP_MEMORY_IDLE_SECONDS must be an integer\n' >&2
@@ -74,6 +72,9 @@ python3 "$REPO_ROOT/deploy/teagram-demo/render-haproxy-config.py" \
 
 printf 'fixture-secret\n' > "$TMP_DIR/secrets/turnstile-secret-key"
 printf 'fixture-bypass-token-0123456789abcdef\n' > "$TMP_DIR/secrets/turnstile-qa-bypass-token"
+# teagramd runs as an unprivileged uid and reads these bind-mounted files; the
+# values are fixtures inside the 0700 temporary directory.
+chmod 0644 "$TMP_DIR/secrets/turnstile-secret-key" "$TMP_DIR/secrets/turnstile-qa-bypass-token"
 python3 - "$TMP_DIR/secrets/cloudflared.env" <<'PY'
 import base64
 import json
@@ -284,12 +285,12 @@ verify_migration_probe
 compose exec -T --user 0:65532 teagramd /usr/local/bin/teagramd admin create-user \
   --username demo_seed_owner < "$TMP_DIR/secrets/seed-owner-password" \
   > "$TMP_DIR/seed-owner-create.stdout" 2> "$TMP_DIR/seed-owner-create.stderr"
-[[ ! -s "$TMP_DIR/seed-owner-create.stdout" ]] &&
-  grep -Eq '^User created: demo_seed_owner \(user id: [0-9]+\)$' "$TMP_DIR/seed-owner-create.stderr" || {
-    printf 'could not create disposable seed owner\n' >&2
-    cat "$TMP_DIR/seed-owner-create.stderr" >&2
-    exit 1
-  }
+if [[ -s "$TMP_DIR/seed-owner-create.stdout" ]] ||
+  ! grep -Eq '^User created: demo_seed_owner \(user id: [0-9]+\)$' "$TMP_DIR/seed-owner-create.stderr"; then
+  printf 'could not create disposable seed owner\n' >&2
+  cat "$TMP_DIR/seed-owner-create.stderr" >&2
+  exit 1
+fi
 compose exec -T teagramd /usr/local/bin/teagramd client-config > "$TMP_DIR/public-client/client"
 chmod 0644 "$TMP_DIR/public-client/client"
 

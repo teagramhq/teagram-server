@@ -61,7 +61,7 @@ grep -Fq 'id: sticker-bundle-cache' "$BROWSER_WORKFLOW" || fail 'QA browser job 
 grep -Fq 'node22-python3.12.15-${{' "$BROWSER_WORKFLOW" || fail 'QA sticker bundle cache key does not match the generated toolchain'
 grep -Fq 'tools/stickerbundle/package-lock.json' "$BROWSER_WORKFLOW" || fail 'QA sticker bundle cache key omits its Node lockfile'
 LICENSE_STICKER_CACHE_KEY=$(sed -n 's/^[[:space:]]*key: \(sticker-bundle-.*\)$/\1/p' "$CI_WORKFLOW")
-BROWSER_STICKER_CACHE_KEY=$(sed -n 's/^[[:space:]]*key: \(sticker-bundle-.*\)$/\1/p' "$BROWSER_WORKFLOW")
+BROWSER_STICKER_CACHE_KEY=$(sed -n 's/^[[:space:]]*key: \(sticker-bundle-.*\)$/\1/;t found;d;:found;p;q' "$BROWSER_WORKFLOW")
 [[ -n "$LICENSE_STICKER_CACHE_KEY" && "$LICENSE_STICKER_CACHE_KEY" == "$BROWSER_STICKER_CACHE_KEY" ]] || fail 'QA browser job does not reuse the license-checked sticker bundle cache key'
 LICENSE_STICKER_CACHE_PATH=$(awk '/id: sticker-bundle-cache/{restore=1} restore && /^[[:space:]]*path:/{sub(/^[[:space:]]*path:[[:space:]]*/, ""); print; exit}' "$CI_WORKFLOW")
 BROWSER_STICKER_CACHE_PATH=$(awk '/id: sticker-bundle-cache/{restore=1} restore && /^[[:space:]]*path:/{sub(/^[[:space:]]*path:[[:space:]]*/, ""); print; exit}' "$BROWSER_WORKFLOW")
