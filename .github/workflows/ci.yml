@@ -163,10 +163,9 @@ jobs:
     name: 'ops: route-mips-smoke-failure'
     if: >-
       ${{
+        !cancelled() &&
         github.event_name == 'push' &&
         github.ref == 'refs/heads/main' &&
-        needs.build-linux-mips.result == 'success' &&
-        needs.build-linux-mipsle.result == 'success' &&
         (
           (needs.build-linux-mips.outputs.smoke_result != '' &&
            needs.build-linux-mips.outputs.smoke_result != 'passed') ||
@@ -178,6 +177,7 @@ jobs:
       - build-linux-mips
       - build-linux-mipsle
     runs-on: ubuntu-26.04
+    continue-on-error: ${{ github.event_name == 'push' }}
     timeout-minutes: 5
     permissions:
       contents: read

@@ -124,6 +124,13 @@ class LinuxQemuSmokeTests(unittest.TestCase):
         self.assertIn("mips: timed-out; mipsle: passed", result.stdout)
         self.assertIn(f"checked-out commit: {COMMIT}", result.stdout)
 
+    def test_mipsle_smoke_failure_routes_when_mips_build_skips_smoke(self) -> None:
+        result = self.run_ticket_route("", "timed-out")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::mips-smoke failed", result.stdout)
+        self.assertIn("mips: not-run; mipsle: timed-out", result.stdout)
+
     def test_no_smoke_failures_do_not_emit_a_ticket_route(self) -> None:
         result = self.run_ticket_route("passed", "passed")
 
