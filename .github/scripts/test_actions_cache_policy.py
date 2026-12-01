@@ -412,7 +412,9 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIn(
             "Check whether CI run has the MIPS smoke publisher", route_workflow
         )
-        self.assertIn("actions/runs/$RUN_ID/jobs?per_page=100", route_workflow)
+        self.assertIn(
+            "actions/runs/$RUN_ID/jobs?filter=all&per_page=100", route_workflow
+        )
         self.assertIn("check_mips_smoke_publisher.py", route_workflow)
         self.assertIn("steps.publisher.outputs.available == 'true'", route_workflow)
         self.assertNotIn("github.event.workflow_run.head_sha", route_workflow)

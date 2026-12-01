@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           jobs=$(gh api --paginate --slurp \
-            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100")
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?filter=all&per_page=100")
           publisher_present=$(printf '%s' "$jobs" | \
             python3 .github/scripts/check_mips_smoke_publisher.py)
           echo "available=$publisher_present" >> "$GITHUB_OUTPUT"

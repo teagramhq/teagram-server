@@ -22,6 +22,12 @@ class LinuxQemuSmokeTests(unittest.TestCase):
 
         self.assertTrue(has_publisher_job(payload))
 
+    def test_detects_publisher_when_only_an_earlier_attempt_has_it(self) -> None:
+        latest_attempt = {"jobs": [{"name": "build: linux (mips)"}]}
+        earlier_attempt = {"jobs": [{"name": "ops: publish-mips-smoke-results"}]}
+
+        self.assertTrue(has_publisher_job([latest_attempt, earlier_attempt]))
+
     def test_skips_legacy_ci_run_without_mips_smoke_publisher(self) -> None:
         payload = {"jobs": [{"name": "build: linux (amd64)"}]}
 
