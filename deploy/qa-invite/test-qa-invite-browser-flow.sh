@@ -221,11 +221,11 @@ docker volume create "$PROJECT-identity" >/dev/null
 docker volume create "$PROJECT-blobs" >/dev/null
 [[ -s "$STICKER_BUNDLE_DIR/manifest.json" ]] || fail 'validated sticker bundle is unavailable'
 
-if ! docker buildx build --progress=plain \
+if ! bash "$SCRIPT_DIR/build-server-image.sh" "$REPO_ROOT/Dockerfile" "$TMP_ROOT/Dockerfile.dockerhub" "$IMAGE_BUILD_LOG" -- \
+  --progress=plain \
   --build-context sticker-bundle="$(dirname "$STICKER_BUNDLE_DIR")" \
   --build-arg STICKER_BUNDLE_SOURCE=sticker-bundle \
-  --tag "$IMAGE_REF" --load "$REPO_ROOT" >"$IMAGE_BUILD_LOG" 2>&1; then
-  cat "$IMAGE_BUILD_LOG" >&2
+  --tag "$IMAGE_REF" --load "$REPO_ROOT"; then
   fail 'could not build the server image for the isolated invite stack'
 fi
 IMAGE_BUILT=1

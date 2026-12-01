@@ -73,6 +73,9 @@ run_check() {
       ;;
     'Check isolated QA invite deployment contract')
       deploy/qa-invite/test-qa-invite-contract.sh
+      shellcheck deploy/qa-invite/test-qa-invite-browser-flow.sh \
+        deploy/qa-invite/pull-support-images.sh deploy/qa-invite/test-pull-support-images.sh \
+        deploy/qa-invite/build-server-image.sh deploy/qa-invite/test-build-server-image.sh
       ;;
     'Check QA bot workflow and operation fixtures')
       bash deploy/k8s/test-qa-bot-workflow-contract.sh

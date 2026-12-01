@@ -24,6 +24,8 @@ QA_BROWSER_RUNNER=$SCRIPT_DIR/test-qa-invite-browser-flow.cjs
 QA_HUB_FALLBACK_COMPOSE=$SCRIPT_DIR/compose.hub-fallback.yml
 QA_SUPPORT_PULLER=$SCRIPT_DIR/pull-support-images.sh
 QA_SUPPORT_PULL_TEST=$SCRIPT_DIR/test-pull-support-images.sh
+QA_BUILD_IMAGE_HELPER=$SCRIPT_DIR/build-server-image.sh
+QA_BUILD_IMAGE_TEST=$SCRIPT_DIR/test-build-server-image.sh
 LIVE_SNAPSHOT=$SCRIPT_DIR/testdata/live-state.json
 CONTRACT_TMP=$(mktemp -d)
 trap 'rm -rf -- "$CONTRACT_TMP"' EXIT
@@ -33,11 +35,11 @@ fail() {
   exit 1
 }
 
-for path in "$COMPOSE" "$WORKFLOW" "$BROWSER_WORKFLOW" "$CI_WORKFLOW" "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$NGINX" "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" "$QA_HUB_FALLBACK_COMPOSE" "$QA_SUPPORT_PULLER" "$QA_SUPPORT_PULL_TEST" "$LIVE_SNAPSHOT"; do
+for path in "$COMPOSE" "$WORKFLOW" "$BROWSER_WORKFLOW" "$CI_WORKFLOW" "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$NGINX" "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" "$QA_HUB_FALLBACK_COMPOSE" "$QA_SUPPORT_PULLER" "$QA_SUPPORT_PULL_TEST" "$QA_BUILD_IMAGE_HELPER" "$QA_BUILD_IMAGE_TEST" "$LIVE_SNAPSHOT"; do
   [[ -f "$path" && ! -L "$path" ]] || fail "missing regular file: $path"
 done
 
-bash -n "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$QA_BROWSER_FLOW" "$QA_SUPPORT_PULLER" "$QA_SUPPORT_PULL_TEST" || fail 'shell syntax failed'
+bash -n "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$QA_BROWSER_FLOW" "$QA_SUPPORT_PULLER" "$QA_SUPPORT_PULL_TEST" "$QA_BUILD_IMAGE_HELPER" "$QA_BUILD_IMAGE_TEST" || fail 'shell syntax failed'
 node --check "$QA_BROWSER_RUNNER" || fail 'QA browser runner syntax failed'
 python3 - "$REMOTE" <<'PY'
 import sys
@@ -75,7 +77,7 @@ grep -Fq 'tools/stickerbundle/generate.sh --output "$RUNNER_TEMP/sticker-bundle"
 grep -Fq 'STICKER_BUNDLE_DIR: ${{ runner.temp }}/sticker-bundle' "$BROWSER_WORKFLOW" || fail 'QA browser flow does not use the cached sticker bundle path'
 grep -Fq -- '--build-context sticker-bundle="$(dirname "$STICKER_BUNDLE_DIR")"' "$QA_BROWSER_FLOW" || fail 'QA server image does not use the validated sticker bundle'
 grep -Fq -- '--build-arg STICKER_BUNDLE_SOURCE=sticker-bundle' "$QA_BROWSER_FLOW" || fail 'QA server image build does not select the validated sticker bundle'
-grep -Fq 'cat "$IMAGE_BUILD_LOG" >&2' "$QA_BROWSER_FLOW" || fail 'QA server image build failure hides its diagnostic'
+grep -Fq 'cat "$log_file" >&2' "$QA_BUILD_IMAGE_HELPER" || fail 'QA server image build failure hides its diagnostic'
 grep -Fq "certutil -d \"sql:\$TEST_HOME/.pki/nssdb\" -A -t 'C,,'" "$QA_BROWSER_FLOW" || fail 'QA browser smoke does not trust the test CA in Chromium'
 ! grep -Eq 'ignoreHTTPSErrors|ignore-certificate-errors|--insecure' "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" || fail 'QA browser smoke bypasses TLS verification'
 grep -Fq 'attempt <= 3' "$QA_BROWSER_RUNNER" || fail 'QA Web browser smoke does not repeat sign-in three times'
@@ -150,6 +152,8 @@ jq -S '.services | map_values(del(.image))' "$CONTRACT_TMP/compose-hub-fallback.
 cmp -s "$CONTRACT_TMP/base-services.json" "$CONTRACT_TMP/fallback-services.json" || fail 'Docker Hub fallback changed QA service configuration beyond image registry names'
 bash "$QA_SUPPORT_PULL_TEST" || fail 'QA support image mirror fallback fixture failed'
 grep -Fq 'docker-hub) COMPOSE_ARGS+=(--file "$QA_HUB_FALLBACK_FILE") ;;' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not retain Docker Hub image references after fallback pulls'
+grep -Fq 'bash "$SCRIPT_DIR/build-server-image.sh" "$REPO_ROOT/Dockerfile"' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not use the bounded Docker Hub fallback for its server image build'
+bash "$QA_BUILD_IMAGE_TEST" || fail 'QA server image mirror fallback fixture failed'
 jq -e '
   (.services | keys | sort) == ["qa-invite-migrate", "qa-invite-postgres", "qa-invite-teagramd", "qa-invite-tls-edge"]
   and ([.services[] | select((.ports // []) | length > 0)] | length == 1)
