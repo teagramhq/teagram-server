@@ -126,6 +126,7 @@ jq -e '
   and .volumes.qa_invite_pgdata.name == "teagram-qa-invite-postgres"
   and .volumes.qa_invite_tgkey.name == "teagram-qa-invite-identity"
   and .volumes.qa_invite_tgblobs.name == "teagram-qa-invite-blobs"
+  and .services["qa-invite-postgres"].healthcheck.test == ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]
   and .services["qa-invite-teagramd"].environment.TG_CLIENT_ADDR_TRUST == "cf-connecting-ip"
   and .services["qa-invite-teagramd"].environment.TG_CLIENT_ADDR_CF_PROXY_CIDRS == "198.18.131.3/32"
   and ((.services["qa-invite-teagramd"].networks.qa_invite_backend.aliases // []) | index("teagramd")) != null
