@@ -20,7 +20,11 @@ WRAPPER="$TEST_DIR/forced-command.sh"
 GIT_SHIM_DIR="$TEST_DIR/bin"
 GIT_RESET_LOG="$TEST_DIR/git-resets.log"
 TARGET_SHA=$(git -C "$REPO_ROOT" rev-parse HEAD)
-PREVIOUS_SHA=$TARGET_SHA
+if PREVIOUS_SHA=$(git -C "$REPO_ROOT" rev-parse --verify "${TARGET_SHA}^2" 2>/dev/null); then
+  :
+else
+  PREVIOUS_SHA=$(git -C "$REPO_ROOT" rev-parse --verify "${TARGET_SHA}^1")
+fi
 ZERO_HASH=$(printf '%064d' 0)
 REAL_GIT=$(command -v git)
 export GIT_CONFIG_COUNT=1
