@@ -82,11 +82,9 @@ cleanup() {
   if ((COMPOSE_READY)); then
     compose down --volumes --remove-orphans || rc=1
   fi
-  for volume in "${PROJECT}_tgkey"; do
-    if docker volume inspect "$volume" >/dev/null 2>&1; then
-      docker volume rm "$volume" >/dev/null || rc=1
-    fi
-  done
+  if docker volume inspect "${PROJECT}_tgkey" >/dev/null 2>&1; then
+    docker volume rm "${PROJECT}_tgkey" >/dev/null || rc=1
+  fi
   rm -rf -- "$TMP_DIR"
   exit "$rc"
 }
@@ -341,7 +339,8 @@ probe_frontdoor() {
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     tunnel_url=$(compose logs --no-color --no-log-prefix cloudflared 2>/dev/null \
       | sed -nE 's#.*(https://[a-zA-Z0-9-]+\.trycloudflare\.com).*#\1#p' | tail -n 1)
-    if [[ -n $tunnel_url ]] && docker run --rm --network "${PROJECT}_edge" "$BUSYBOX_IMAGE" \
+    if [[ -n $tunnel_url ]] && docker run --rm --network "${PROJECT}_edge" \
+      --dns 1.1.1.1 --dns 1.0.0.1 "$BUSYBOX_IMAGE" \
       wget -q -O /dev/null -T 3 "$tunnel_url/healthz"; then
       return 0
     fi
