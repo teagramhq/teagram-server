@@ -488,6 +488,101 @@ func TestReaderRowsPreserveCancellationDuringIteration(t *testing.T) {
 	}
 }
 
+func TestRowsErrIgnoresCancellationAfterIterationCompletes(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	t.Run("reader", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		rows, err := h.QueryContext(ctx, `SELECT 1 UNION ALL SELECT 2`)
+		if err != nil {
+			cancel()
+			t.Fatalf("open reader rows: %v", err)
+		}
+		var count int
+		for rows.Next() {
+			var value int
+			if err := rows.Scan(&value); err != nil {
+				cancel()
+				closeTestRows(t, rows)
+				t.Fatalf("scan reader row: %v", err)
+			}
+			count++
+		}
+		if count != 2 {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("reader returned %d rows, want 2", count)
+		}
+		if err := rows.Err(); err != nil {
+			cancel()
+			t.Fatalf("reader Rows.Err() after iteration: %v", err)
+		}
+
+		cancel()
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close exhausted reader rows: %v", err)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("reader Rows.Err() after later cancellation: %v", err)
+		}
+	})
+
+	t.Run("writer returning", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		const userID int64 = 9876543
+		rows, err := h.WriteQueryContext(ctx, `INSERT INTO users(id, kind) VALUES (?, 'bot') RETURNING id`, userID)
+		if err != nil {
+			cancel()
+			t.Fatalf("open writer rows: %v", err)
+		}
+		if !rows.Next() {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("writer rows returned no row: %v", rows.Err())
+		}
+		var returnedID int64
+		if err := rows.Scan(&returnedID); err != nil {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("scan writer row: %v", err)
+		}
+		if returnedID != userID {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("returned user id = %d, want %d", returnedID, userID)
+		}
+		if rows.Next() {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatal("writer RETURNING query returned more than one row")
+		}
+		if err := rows.Err(); err != nil {
+			cancel()
+			t.Fatalf("writer Rows.Err() after iteration: %v", err)
+		}
+
+		cancel()
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close exhausted writer rows: %v", err)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("writer Rows.Err() after later cancellation: %v", err)
+		}
+
+		var persistedID int64
+		if err := h.QueryRowContext(context.Background(), `SELECT id FROM users WHERE id = ?`, userID).Scan(&persistedID); err != nil {
+			t.Fatalf("read inserted user: %v", err)
+		}
+		if persistedID != userID {
+			t.Fatalf("persisted user id = %d, want %d", persistedID, userID)
+		}
+	})
+}
+
 func TestWriterRowsCleanupErrorIsRecordedBeforeDBClose(t *testing.T) {
 	cleanupErr := errors.New("writer rows close failed")
 	pool := sql.OpenDB(&rowsCloseErrorConnector{closeErr: cleanupErr})

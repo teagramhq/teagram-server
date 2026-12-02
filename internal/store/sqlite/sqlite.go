@@ -453,11 +453,14 @@ func (rows *Rows) finishWithErrors(iterationErr, contextErr error) {
 	if rows == nil || rows.rows == nil {
 		return
 	}
-	if contextErr == nil && rows.queryContext != nil {
-		contextErr = rows.queryContext.Err()
-	}
 	rows.errMu.Lock()
-	rows.rowsErr = joinRowsError(rows.rowsErr, joinRowsError(iterationErr, contextErr))
+	if rows.finished {
+		rows.rowsErr = joinRowsError(rows.rowsErr, iterationErr)
+		rows.errMu.Unlock()
+		return
+	}
+	rows.rowsErr = joinRowsError(rows.rowsErr, iterationErr)
+	rows.rowsErr = joinRowsError(rows.rowsErr, contextErr)
 	rows.errMu.Unlock()
 	rows.closeOnce.Do(func() {
 		rows.contextMu.Lock()
