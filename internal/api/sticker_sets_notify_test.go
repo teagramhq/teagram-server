@@ -323,9 +323,10 @@ func TestStickerSetReorderResolvesCurrentOrderForDelayedNotification(t *testing.
 	}
 }
 
-func TestStickerSetOrderLookupFailureRefreshesEverySession(t *testing.T) {
+func TestStickerSetOrderLookupTimeoutRefreshesKindForEverySession(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	blobs := testBlobs(t)
 	dsn := pgtest.DSN(t)
 	s := openStickerStore(t, blobs, dsn)
@@ -344,6 +345,26 @@ func TestStickerSetOrderLookupFailureRefreshesEverySession(t *testing.T) {
 		t.Fatalf("wait for sticker-set listener: %v", err)
 	}
 
+	locker, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect table locker: %v", err)
+	}
+	lockTx, err := locker.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin table lock: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := lockTx.Rollback(context.Background()); err != nil {
+			t.Errorf("release installed sticker-set lock: %v", err)
+		}
+		if err := locker.Close(context.Background()); err != nil {
+			t.Errorf("close table locker: %v", err)
+		}
+	})
+	if _, err := lockTx.Exec(ctx, "LOCK TABLE user_sticker_sets IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatalf("lock installed sticker sets: %v", err)
+	}
+
 	publisher, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatalf("connect notification publisher: %v", err)
@@ -353,27 +374,31 @@ func TestStickerSetOrderLookupFailureRefreshesEverySession(t *testing.T) {
 			t.Errorf("close notification publisher: %v", err)
 		}
 	})
-	if err := s.Close(); err != nil {
-		t.Fatalf("close store before order lookup: %v", err)
-	}
 
-	payload := store.StickerSetOrderChangedPayload(owner.ID, origin.AuthKeyID(), 11, "regular", ids)
-	if _, err := publisher.Exec(ctx, "SELECT pg_notify($1, $2)", store.ChannelStickerSets, payload); err != nil {
-		t.Fatalf("publish sticker-set order: %v", err)
+	cases := []struct {
+		kind   string
+		masks  bool
+		emojis bool
+	}{
+		{kind: "mask", masks: true},
+		{kind: "emojis", emojis: true},
 	}
-	if !waitStickerSetNotifyWrites(1, originTransport, siblingTransport) {
-		t.Fatalf("lookup failure refresh writes: origin=%d sibling=%d", originTransport.sends.Load(), siblingTransport.sends.Load())
-	}
-	for name, transport := range map[string]*stickerSetNotifyTransport{
-		"origin":  originTransport,
-		"sibling": siblingTransport,
-	} {
-		body := decryptPushedFrame(t, transport.lastSent())
-		if !bytes.Contains(body, littleEndianUint32(tg.UpdateStickerSetsTypeID)) {
-			t.Errorf("%s lookup-failure update lacks updateStickerSets refresh", name)
+	for i, tc := range cases {
+		payload := store.StickerSetOrderChangedPayload(owner.ID, origin.AuthKeyID(), 11, tc.kind, ids)
+		if _, err := publisher.Exec(ctx, "SELECT pg_notify($1, $2)", store.ChannelStickerSets, payload); err != nil {
+			t.Fatalf("publish %s sticker-set order: %v", tc.kind, err)
 		}
-		if bytes.Contains(body, littleEndianUint32(tg.UpdateStickerSetsOrderTypeID)) {
-			t.Errorf("%s lookup-failure update carries stale order", name)
+		if !waitStickerSetNotifyWrites(int32(i+1), originTransport, siblingTransport) {
+			t.Fatalf("%s lookup-timeout refresh writes: origin=%d sibling=%d", tc.kind, originTransport.sends.Load(), siblingTransport.sends.Load())
+		}
+		for name, transport := range map[string]*stickerSetNotifyTransport{
+			"origin":  originTransport,
+			"sibling": siblingTransport,
+		} {
+			update := decodeStickerSetsRefresh(t, transport.lastSent())
+			if update.Masks != tc.masks || update.Emojis != tc.emojis {
+				t.Errorf("%s %s refresh flags = masks:%t emojis:%t, want masks:%t emojis:%t", tc.kind, name, update.Masks, update.Emojis, tc.masks, tc.emojis)
+			}
 		}
 	}
 }
@@ -443,6 +468,20 @@ func decodeStickerSetOrder(t *testing.T, frame []byte) *tg.UpdateStickerSetsOrde
 	var update tg.UpdateStickerSetsOrder
 	if err := update.Decode(&bin.Buffer{Buf: body[start:]}); err != nil {
 		t.Fatalf("decode updateStickerSetsOrder: %v", err)
+	}
+	return &update
+}
+
+func decodeStickerSetsRefresh(t *testing.T, frame []byte) *tg.UpdateStickerSets {
+	t.Helper()
+	body := decryptPushedFrame(t, frame)
+	start := bytes.Index(body, littleEndianUint32(tg.UpdateStickerSetsTypeID))
+	if start < 0 {
+		t.Fatalf("frame lacks updateStickerSets: %x", body)
+	}
+	var update tg.UpdateStickerSets
+	if err := update.Decode(&bin.Buffer{Buf: body[start:]}); err != nil {
+		t.Fatalf("decode updateStickerSets: %v", err)
 	}
 	return &update
 }

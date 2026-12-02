@@ -140,6 +140,8 @@ func (u *Updater) DeliverDialogPins(ctx context.Context, ownerID int64) {
 	u.pushTransientFanout(ctx, pushes)
 }
 
+const stickerSetOrderLookupTimeout = time.Second
+
 // DeliverStickerSets fans out account sticker-set changes to live sessions on
 // this replica. A nil order sends updateStickerSets, omitting the session that
 // made the RPC; otherwise it sends the kind's new order as
@@ -152,7 +154,13 @@ func (u *Updater) DeliverStickerSets(ctx context.Context, ownerID, authKeyID, se
 		return
 	}
 	includeOrigin := order != nil
-	var change tg.UpdateClass = &tg.UpdateStickerSets{}
+	refresh := &tg.UpdateStickerSets{}
+	if order != nil {
+		refresh.Masks = order.Kind == "mask"
+		refresh.Emojis = order.Kind == "emojis"
+		refresh.SetFlags()
+	}
+	var change tg.UpdateClass = refresh
 	if order != nil {
 		if u.h == nil || u.h.store == nil {
 			u.log.Warn("resolve current sticker-set order", "user_id", ownerID, "kind", order.Kind, "reason", "store is unavailable")
@@ -160,18 +168,23 @@ func (u *Updater) DeliverStickerSets(ctx context.Context, ownerID, authKeyID, se
 		} else if catalog, err := u.h.stickerSetCatalog(); err != nil {
 			u.log.Warn("load sticker-set catalogue for order update", "user_id", ownerID, "err", err)
 			order = nil
-		} else if currentOrder, err := u.h.store.InstalledStickerSetOrder(ctx, ownerID, order.Kind, stickerSetCatalogKinds(catalog)); err != nil {
-			u.log.Info("resolve current sticker-set order", "user_id", ownerID, "kind", order.Kind, "err", err)
-			order = nil
 		} else {
-			order = &store.StickerSetOrder{Kind: order.Kind, IDs: currentOrder}
-			orderUpdate := &tg.UpdateStickerSetsOrder{
-				Masks:  order.Kind == "mask",
-				Emojis: order.Kind == "emojis",
-				Order:  order.IDs,
+			lookupCtx, cancel := context.WithTimeout(ctx, stickerSetOrderLookupTimeout)
+			currentOrder, err := u.h.store.InstalledStickerSetOrder(lookupCtx, ownerID, order.Kind, stickerSetCatalogKinds(catalog))
+			cancel()
+			if err != nil {
+				u.log.Info("resolve current sticker-set order", "user_id", ownerID, "kind", order.Kind, "err", err)
+				order = nil
+			} else {
+				order = &store.StickerSetOrder{Kind: order.Kind, IDs: currentOrder}
+				orderUpdate := &tg.UpdateStickerSetsOrder{
+					Masks:  order.Kind == "mask",
+					Emojis: order.Kind == "emojis",
+					Order:  order.IDs,
+				}
+				orderUpdate.SetFlags()
+				change = orderUpdate
 			}
-			orderUpdate.SetFlags()
-			change = orderUpdate
 		}
 	}
 	update := &tg.Updates{
