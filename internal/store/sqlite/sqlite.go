@@ -77,6 +77,8 @@ var errServerAdministrationElectionOpen = errors.New("server administrator elect
 // Rows wraps sql.Rows so Close can keep the process lock until the connection returns to its pool.
 type Rows struct {
 	rows              *sql.Rows
+	queryContext      context.Context
+	snapshotRowsErr   bool
 	release           func()
 	recordError       func(error)
 	finishTransaction func(error) error
@@ -101,6 +103,7 @@ type Tx struct {
 	tx               *sql.Tx
 	conn             *sql.Conn
 	ctx              context.Context
+	writer           bool
 	serverAdminGuard bool
 	release          func()
 	recordError      func(error)
@@ -231,13 +234,18 @@ func (db *DB) queryContext(ctx context.Context, pool *sql.DB, query string, args
 		db.releaseResource()
 		return nil, err
 	}
-	result := &Rows{rows: rows, release: db.releaseResource, recordError: db.recordResourceError}
+	result := &Rows{
+		rows: rows, queryContext: ctx, snapshotRowsErr: pool == db.writer,
+		release: db.releaseResource, recordError: db.recordResourceError,
+	}
 	if err := rows.Err(); err != nil {
 		closeErr := result.Close()
 		return nil, errors.Join(err, closeErr)
 	}
 	result.contextMu.Lock()
-	result.stopContext = context.AfterFunc(ctx, result.finish)
+	result.stopContext = context.AfterFunc(ctx, func() {
+		result.finishWithContextError(ctx.Err())
+	})
 	result.contextMu.Unlock()
 	return result, nil
 }
@@ -264,6 +272,7 @@ func (db *DB) beginTx(ctx context.Context, pool *sql.DB) (*Tx, error) {
 	}
 	result := &Tx{
 		tx: tx, conn: conn, ctx: ctx,
+		writer:           pool == db.writer,
 		serverAdminGuard: pool == db.writer && db.serverAdminGuard,
 		release:          db.releaseResource, recordError: db.recordResourceError,
 	}
@@ -319,7 +328,7 @@ func (rows *Rows) Next() bool {
 	if rows.rows.Next() {
 		return true
 	}
-	rows.finish()
+	rows.finishAfterIteration()
 	return false
 }
 
@@ -331,7 +340,7 @@ func (rows *Rows) NextResultSet() bool {
 	if rows.rows.NextResultSet() {
 		return true
 	}
-	rows.finish()
+	rows.finishAfterIteration()
 	return false
 }
 
@@ -406,7 +415,11 @@ func (rows *Rows) Err() error {
 	}
 	transactionErr := rows.transactionErr
 	rows.errMu.Unlock()
-	return errors.Join(rows.rows.Err(), transactionErr)
+	queryErr := error(nil)
+	if rows.queryContext != nil {
+		queryErr = rows.queryContext.Err()
+	}
+	return errors.Join(joinRowsError(rows.rows.Err(), queryErr), transactionErr)
 }
 
 // Close closes the result set and releases its connection.
@@ -422,9 +435,30 @@ func (rows *Rows) Close() error {
 }
 
 func (rows *Rows) finish() {
+	rows.finishWithErrors(nil, nil)
+}
+
+func (rows *Rows) finishWithContextError(contextErr error) {
+	rows.finishWithErrors(nil, contextErr)
+}
+
+func (rows *Rows) finishAfterIteration() {
 	if rows == nil || rows.rows == nil {
 		return
 	}
+	rows.finishWithErrors(rows.rows.Err(), nil)
+}
+
+func (rows *Rows) finishWithErrors(iterationErr, contextErr error) {
+	if rows == nil || rows.rows == nil {
+		return
+	}
+	if contextErr == nil && rows.queryContext != nil {
+		contextErr = rows.queryContext.Err()
+	}
+	rows.errMu.Lock()
+	rows.rowsErr = joinRowsError(rows.rowsErr, joinRowsError(iterationErr, contextErr))
+	rows.errMu.Unlock()
 	rows.closeOnce.Do(func() {
 		rows.contextMu.Lock()
 		stopContext := rows.stopContext
@@ -433,10 +467,19 @@ func (rows *Rows) finish() {
 		if stopContext != nil {
 			stopContext()
 		}
-		rowsErr := rows.rows.Err()
-		rows.errMu.Lock()
-		rows.rowsErr = rowsErr
-		rows.errMu.Unlock()
+		if contextErr == nil && rows.queryContext != nil {
+			contextErr = rows.queryContext.Err()
+		}
+		if contextErr != nil {
+			rows.errMu.Lock()
+			rows.rowsErr = joinRowsError(rows.rowsErr, contextErr)
+			rows.errMu.Unlock()
+		}
+		if rows.snapshotRowsErr && iterationErr == nil && contextErr == nil {
+			rows.errMu.Lock()
+			rows.rowsErr = joinRowsError(rows.rowsErr, rows.rows.Err())
+			rows.errMu.Unlock()
+		}
 		closeErr := rows.rows.Close()
 		rows.errMu.Lock()
 		rows.closeErr = closeErr
@@ -445,6 +488,9 @@ func (rows *Rows) finish() {
 			rows.recordError(closeErr)
 		}
 		if rows.finishTransaction != nil {
+			rows.errMu.Lock()
+			rowsErr := rows.rowsErr
+			rows.errMu.Unlock()
 			transactionErr := rows.finishTransaction(errors.Join(rowsErr, closeErr))
 			rows.errMu.Lock()
 			rows.transactionErr = transactionErr
@@ -457,6 +503,13 @@ func (rows *Rows) finish() {
 		rows.finished = true
 		rows.errMu.Unlock()
 	})
+}
+
+func joinRowsError(err, other error) error {
+	if other == nil || errors.Is(err, other) {
+		return err
+	}
+	return errors.Join(err, other)
 }
 
 // Columns returns the column names.
@@ -509,11 +562,11 @@ func (tx *Tx) QueryContext(ctx context.Context, query string, args ...any) (*Row
 		return nil, err
 	}
 	if err := rows.Err(); err != nil {
-		result := &Rows{rows: rows, recordError: tx.recordError}
+		result := &Rows{rows: rows, queryContext: ctx, snapshotRowsErr: tx.writer, recordError: tx.recordError}
 		closeErr := result.Close()
 		return nil, errors.Join(err, closeErr)
 	}
-	return &Rows{rows: rows, recordError: tx.recordError}, nil
+	return &Rows{rows: rows, queryContext: ctx, snapshotRowsErr: tx.writer, recordError: tx.recordError}, nil
 }
 
 // QueryRowContext executes a single-row query within the transaction.

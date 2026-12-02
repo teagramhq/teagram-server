@@ -431,6 +431,63 @@ func TestWriteQueryEarlyCloseKeepsSuccessfulErrAndInsert(t *testing.T) {
 	}
 }
 
+func TestReaderRowsPreserveCancellationDuringIteration(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	for iteration := range 50 {
+		ctx, cancel := context.WithCancel(context.Background())
+		rows, err := h.QueryContext(ctx, `
+			WITH RECURSIVE sequence(value) AS (
+				SELECT 1
+				UNION ALL SELECT value + 1 FROM sequence WHERE value < 10000
+			)
+			SELECT value FROM sequence
+		`)
+		if err != nil {
+			cancel()
+			t.Fatalf("open reader rows at iteration %d: %v", iteration, err)
+		}
+		if !rows.Next() {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("reader rows at iteration %d returned no first row: %v", iteration, rows.Err())
+		}
+		var value int64
+		if err := rows.Scan(&value); err != nil {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("scan first reader row at iteration %d: %v", iteration, err)
+		}
+		if value != 1 {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("first reader value at iteration %d = %d, want 1", iteration, value)
+		}
+
+		cancel()
+		for rows.Next() {
+			if err := rows.Scan(&value); err != nil {
+				closeTestRows(t, rows)
+				t.Fatalf("scan reader row at iteration %d: %v", iteration, err)
+			}
+			if value == 10000 {
+				closeTestRows(t, rows)
+				t.Fatalf("reader query completed after cancellation at iteration %d", iteration)
+			}
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close canceled reader rows at iteration %d: %v", iteration, err)
+		}
+		if err := rows.Err(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("reader Rows.Err() after cancellation at iteration %d: %v, want context.Canceled", iteration, err)
+		}
+	}
+}
+
 func TestWriterRowsCleanupErrorIsRecordedBeforeDBClose(t *testing.T) {
 	cleanupErr := errors.New("writer rows close failed")
 	pool := sql.OpenDB(&rowsCloseErrorConnector{closeErr: cleanupErr})
