@@ -16,7 +16,6 @@ import {
 const GUEST_SIGNUP_SCENARIOS = 'guest-signup';
 const REVISION_PATTERN = /^[0-9a-f]{40}$/;
 const EVENT_TIMEOUTS = {serverReady: 8 * 60_000, artifactReady: 3 * 60_000};
-const PRIVATE_ARTIFACT_BUILD_TIMEOUT_MS = 6 * 60_000;
 const TOTAL_BUDGET_MS = 12 * 60_000;
 const CLEANUP_RESERVE_MS = 90_000;
 
@@ -466,7 +465,7 @@ async function main() {
       cwd: webRoot,
       env: buildEnvironment,
       stage: runStage,
-      timeoutMs: stageTimeout(startedAt, PRIVATE_ARTIFACT_BUILD_TIMEOUT_MS, runStage)
+      timeoutMs: stageTimeout(startedAt, 4 * 60_000, runStage)
     });
     await runCommand('node', ['scripts/check-bundle-mangling.mjs', artifactDirectory], {
       cwd: webRoot,
