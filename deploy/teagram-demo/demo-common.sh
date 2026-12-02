@@ -23,6 +23,9 @@ else
     --profile demo
   )
 fi
+if [[ -n "${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" ]]; then
+  DEMO_COMPOSE_ARGS+=(--file "$TEAGRAM_COMPOSE_HUB_FALLBACK_FILE")
+fi
 # These variables are shared with scripts that source this file.
 # shellcheck disable=SC2034
 DEMO_STATE_DIR="$DEMO_REPO_ROOT/.state/teagram-demo"

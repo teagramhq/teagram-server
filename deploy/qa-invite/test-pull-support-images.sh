@@ -16,7 +16,11 @@ printf '%s\n' "$*" >> "$FAKE_DOCKER_CALLS"
 if [[ " $* " == *" $FAKE_DOCKER_FALLBACK "* ]]; then
   exit "${FAKE_DOCKER_FALLBACK_STATUS:-0}"
 fi
-exit "${FAKE_DOCKER_MIRROR_STATUS:-0}"
+mirror_status=${FAKE_DOCKER_MIRROR_STATUS:-0}
+if [[ "$mirror_status" -ne 0 ]]; then
+  printf '429 Too Many Requests from mirror.gcr.io\n' >&2
+fi
+exit "$mirror_status"
 DOCKER
 chmod +x "$TEST_ROOT/bin/docker"
 
@@ -27,10 +31,15 @@ export FAKE_DOCKER_FALLBACK="$FALLBACK"
 if ! PATH="$PATH" FAKE_DOCKER_MIRROR_STATUS=17 FAKE_DOCKER_FALLBACK_STATUS=0 \
   bash "$PULLER" "$TEST_ROOT/registry-source" "$FALLBACK" \
   --file "$SCRIPT_DIR/../../docker-compose.yml" --profile qa-invite -- \
-  qa-invite-postgres qa-invite-migrate qa-invite-tls-edge qa-invite-haproxy; then
+  qa-invite-postgres qa-invite-migrate qa-invite-tls-edge qa-invite-haproxy \
+  >"$TEST_ROOT/digest-429-retry.log" 2>&1; then
   printf 'QA support image pull did not recover through the pinned Docker Hub fallback\n' >&2
   exit 1
 fi
+grep -Fq '429 Too Many Requests from mirror.gcr.io' "$TEST_ROOT/digest-429-retry.log" || {
+  printf 'QA image fallback fixture did not simulate a digest-pull 429\n' >&2
+  exit 1
+}
 [[ "$(<"$TEST_ROOT/registry-source")" == docker-hub ]] || {
   printf 'QA support image pull did not select Docker Hub after a mirror failure\n' >&2
   exit 1

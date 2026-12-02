@@ -9,6 +9,16 @@ source "$SCRIPT_DIR/demo-common.sh"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf -- "$TMP_DIR"' EXIT
 
+(
+  fallback_compose=$TMP_DIR/compose-hub-fallback.yml
+  : > "$fallback_compose"
+  TEAGRAM_COMPOSE_HUB_FALLBACK_FILE=$fallback_compose
+  # shellcheck source=deploy/teagram-demo/demo-common.sh
+  source "$SCRIPT_DIR/demo-common.sh"
+  [[ "${DEMO_COMPOSE_ARGS[-2]}" == --file &&
+    "${DEMO_COMPOSE_ARGS[-1]}" == "$fallback_compose" ]]
+)
+
 python3 - "$SCRIPT_DIR/test-general-moderation-compose.sh" <<'PY'
 import sys
 from pathlib import Path

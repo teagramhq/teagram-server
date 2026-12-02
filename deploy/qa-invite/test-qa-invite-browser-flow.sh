@@ -228,20 +228,15 @@ if ! bash "$SCRIPT_DIR/build-server-image.sh" "$REPO_ROOT/Dockerfile" "$TMP_ROOT
   fail 'could not build the server image for the isolated invite stack'
 fi
 IMAGE_BUILT=1
-if ! TEAGRAM_QA_INVITE_PROJECT_NAME="$PROJECT" \
-  TEAGRAM_QA_INVITE_PUBLIC_CLIENT_DIR="$WEB_CLIENT_DIR" \
-  COMPOSE_PROFILES=qa-invite \
-  TG_PUBLIC_LINK_PREFIX=https://invalid.example/ \
-  bash "$SCRIPT_DIR/pull-support-images.sh" "$TMP_ROOT/registry-source" "$QA_HUB_FALLBACK_FILE" \
-  "${COMPOSE_ARGS[@]}" -- qa-invite-postgres qa-invite-migrate qa-invite-tls-edge qa-invite-haproxy; then
-  fail 'could not pull the pinned QA stack support images from the mirror or Docker Hub'
+COMPOSE_CONFIG_FILE=$TMP_ROOT/qa-invite-compose.json
+compose config --format json > "$COMPOSE_CONFIG_FILE" || fail 'could not render the QA invite Compose configuration'
+REGISTRY_SOURCE_FILE=$TMP_ROOT/qa-invite-registry-source
+bash "$SCRIPT_DIR/pull-support-images.sh" "$REGISTRY_SOURCE_FILE" "$SCRIPT_DIR/compose.hub-fallback.yml" \
+  "${COMPOSE_ARGS[@]}" -- qa-invite-postgres qa-invite-migrate qa-invite-tls-edge qa-invite-haproxy ||
+  fail 'could not pull pinned QA stack support images'
+if [[ "$(<"$REGISTRY_SOURCE_FILE")" == docker-hub ]]; then
+  COMPOSE_ARGS+=(--file "$SCRIPT_DIR/compose.hub-fallback.yml")
 fi
-registry_source=$(<"$TMP_ROOT/registry-source")
-case "$registry_source" in
-  mirror) ;;
-  docker-hub) COMPOSE_ARGS+=(--file "$QA_HUB_FALLBACK_FILE") ;;
-  *) fail 'QA support image pull did not report a valid registry source' ;;
-esac
 COMPOSE_READY=1
 compose run --rm --no-deps qa-invite-teagramd bootstrap-identity >/dev/null || fail 'could not initialize the isolated server identity'
 compose up -d --wait || fail 'isolated invite stack did not become healthy'

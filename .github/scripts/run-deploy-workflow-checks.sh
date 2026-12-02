@@ -75,6 +75,7 @@ run_check() {
       deploy/qa-invite/test-qa-invite-contract.sh
       shellcheck -x deploy/qa-invite/test-qa-invite-browser-flow.sh \
         deploy/qa-invite/pull-support-images.sh deploy/qa-invite/test-pull-support-images.sh \
+        .github/scripts/pull-compose-service-images.sh \
         deploy/qa-invite/build-server-image.sh deploy/qa-invite/test-build-server-image.sh
       ;;
     'Check QA bot workflow and operation fixtures')

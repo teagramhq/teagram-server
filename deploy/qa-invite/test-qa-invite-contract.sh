@@ -24,6 +24,7 @@ QA_BROWSER_RUNNER=$SCRIPT_DIR/test-qa-invite-browser-flow.cjs
 QA_HUB_FALLBACK_COMPOSE=$SCRIPT_DIR/compose.hub-fallback.yml
 QA_SUPPORT_PULLER=$SCRIPT_DIR/pull-support-images.sh
 QA_SUPPORT_PULL_TEST=$SCRIPT_DIR/test-pull-support-images.sh
+COMPOSE_IMAGE_PULLER=$REPO_ROOT/.github/scripts/pull-compose-service-images.sh
 QA_BUILD_IMAGE_HELPER=$SCRIPT_DIR/build-server-image.sh
 QA_BUILD_IMAGE_TEST=$SCRIPT_DIR/test-build-server-image.sh
 LIVE_SNAPSHOT=$SCRIPT_DIR/testdata/live-state.json
@@ -35,11 +36,11 @@ fail() {
   exit 1
 }
 
-for path in "$COMPOSE" "$WORKFLOW" "$BROWSER_WORKFLOW" "$CI_WORKFLOW" "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$NGINX" "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" "$QA_HUB_FALLBACK_COMPOSE" "$QA_SUPPORT_PULLER" "$QA_SUPPORT_PULL_TEST" "$QA_BUILD_IMAGE_HELPER" "$QA_BUILD_IMAGE_TEST" "$LIVE_SNAPSHOT"; do
+for path in "$COMPOSE" "$WORKFLOW" "$BROWSER_WORKFLOW" "$CI_WORKFLOW" "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$NGINX" "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" "$QA_HUB_FALLBACK_COMPOSE" "$QA_SUPPORT_PULLER" "$QA_SUPPORT_PULL_TEST" "$COMPOSE_IMAGE_PULLER" "$QA_BUILD_IMAGE_HELPER" "$QA_BUILD_IMAGE_TEST" "$LIVE_SNAPSHOT"; do
   [[ -f "$path" && ! -L "$path" ]] || fail "missing regular file: $path"
 done
 
-bash -n "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$QA_BROWSER_FLOW" "$QA_SUPPORT_PULLER" "$QA_SUPPORT_PULL_TEST" "$QA_BUILD_IMAGE_HELPER" "$QA_BUILD_IMAGE_TEST" || fail 'shell syntax failed'
+bash -n "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$QA_BROWSER_FLOW" "$QA_SUPPORT_PULLER" "$QA_SUPPORT_PULL_TEST" "$COMPOSE_IMAGE_PULLER" "$QA_BUILD_IMAGE_HELPER" "$QA_BUILD_IMAGE_TEST" || fail 'shell syntax failed'
 node --check "$QA_BROWSER_RUNNER" || fail 'QA browser runner syntax failed'
 python3 - "$REMOTE" <<'PY'
 import sys
@@ -180,8 +181,9 @@ fi
 jq -S '.services | map_values(del(.image))' "$CONTRACT_TMP/compose.json" > "$CONTRACT_TMP/base-services.json"
 jq -S '.services | map_values(del(.image))' "$CONTRACT_TMP/compose-hub-fallback.json" > "$CONTRACT_TMP/fallback-services.json"
 cmp -s "$CONTRACT_TMP/base-services.json" "$CONTRACT_TMP/fallback-services.json" || fail 'Docker Hub fallback changed QA service configuration beyond image registry names'
-bash "$QA_SUPPORT_PULL_TEST" || fail 'QA support image mirror fallback fixture failed'
-grep -Fq 'bash "$REPO_ROOT/.github/scripts/pull-base-images.sh" "${SUPPORT_IMAGE_ARGS[@]}"' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not use the shared mirror fallback for rendered support images'
+bash "$QA_SUPPORT_PULL_TEST" || fail 'digest-pinned Compose image pull did not retry after a mirror 429'
+grep -Fq 'bash "$SCRIPT_DIR/pull-support-images.sh" "$REGISTRY_SOURCE_FILE" "$SCRIPT_DIR/compose.hub-fallback.yml"' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not pull digest-pinned support services with the Docker Hub Compose override'
+grep -Fq 'COMPOSE_ARGS+=(--file "$SCRIPT_DIR/compose.hub-fallback.yml")' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not run with the pinned Docker Hub images after fallback'
 grep -Fq 'bash "$SCRIPT_DIR/build-server-image.sh" "$REPO_ROOT/Dockerfile"' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not use the bounded Docker Hub fallback for its server image build'
 bash "$QA_BUILD_IMAGE_TEST" || fail 'QA server image mirror fallback fixture failed'
 jq -e '

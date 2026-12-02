@@ -36,13 +36,20 @@ mkdir -p "$(dirname "$REPORT_FILE")"
 chmod 0644 "$REPORT_FILE"
 
 compose() {
+  local -a compose_args=(
+    --env-file "$TMP_DIR/lima.env"
+    --project-directory "$FIXTURE_ROOT"
+    --file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.yaml"
+    --file "$TMP_DIR/override.yaml"
+  )
+  if [[ -n "${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" ]]; then
+    compose_args+=(--file "$TEAGRAM_COMPOSE_HUB_FALLBACK_FILE")
+  fi
   env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
     -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST \
     -u TG_AUTHKEY_ENC_KEY -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY \
     -u TEAGRAM_DEMO_IMAGE_REF \
-    docker compose --env-file "$TMP_DIR/lima.env" --project-directory "$FIXTURE_ROOT" \
-      --file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.yaml" \
-      --file "$TMP_DIR/override.yaml" --project-name "$PROJECT" "$@"
+    docker compose "${compose_args[@]}" --project-name "$PROJECT" "$@"
 }
 
 stop_event_monitor() {

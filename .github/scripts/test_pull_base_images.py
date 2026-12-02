@@ -248,16 +248,68 @@ class PullBaseImagesTests(unittest.TestCase):
         self.assertIsNotNone(job, "compose job is missing")
         body = job.group(1)
         self.assertIn("- name: Preload Compose service images", body)
-        for image in (
-            "mirror.gcr.io/library/postgres:18-alpine",
-            "mirror.gcr.io/arigaio/atlas:1.3.0-alpine",
-        ):
-            with self.subTest(image=image):
-                self.assertIn(f"--image {image}", body)
+        self.assertIn(
+            "bash .github/scripts/pull-compose-service-images.sh", body
+        )
+        self.assertIn("deploy/qa-invite/compose.hub-fallback.yml", body)
+        self.assertIn("TEAGRAM_COMPOSE_HUB_FALLBACK_FILE", body)
+        self.assertIn('COMPOSE_FILE=%s:%s\\n', body)
+        self.assertIn(
+            "postgres migrate haproxy turnstile-egress edge",
+            body,
+        )
         self.assertLess(
             body.index("Preload Compose service images"),
             body.index("docker compose"),
         )
+
+    def test_digest_pinned_compose_services_have_matching_hub_overrides(self) -> None:
+        compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        fallback = (
+            ROOT / "deploy/qa-invite/compose.hub-fallback.yml"
+        ).read_text(encoding="utf-8")
+
+        def image_for(source: str, service: str) -> str:
+            lines = source.splitlines()
+            for index, line in enumerate(lines):
+                if line != f"  {service}:":
+                    continue
+                for nested in lines[index + 1 :]:
+                    if nested.startswith("  ") and not nested.startswith("    "):
+                        break
+                    match = re.match(r"^\s+image:\s*(\S+)\s*$", nested)
+                    if match:
+                        return match.group(1)
+            self.fail(f"Compose service {service} has no image")
+
+        def identity(image: str) -> tuple[str, str]:
+            match = re.fullmatch(
+                r"(?P<repository>.+)@(?P<digest>sha256:[0-9a-f]{64})", image
+            )
+            self.assertIsNotNone(match, f"{image} is not digest-pinned")
+            repository = match.group("repository")
+            parts = repository.split("/")
+            if "." in parts[0] or ":" in parts[0]:
+                parts = parts[1:]
+            parts[-1] = parts[-1].split(":", 1)[0]
+            return "/".join(parts), match.group("digest")
+
+        for service in (
+            "postgres",
+            "migrate",
+            "haproxy",
+            "turnstile-egress",
+            "edge",
+        ):
+            with self.subTest(service=service):
+                fallback_image = image_for(fallback, service)
+                self.assertTrue(
+                    fallback_image.startswith("docker.io/"), fallback_image
+                )
+                self.assertEqual(
+                    identity(image_for(compose, service)),
+                    identity(fallback_image),
+                )
 
     def test_persistent_failure_fails_with_the_registry_error(self) -> None:
         result = self.run_script(failures=4)
@@ -291,13 +343,13 @@ class PullBaseImagesTests(unittest.TestCase):
             ROOT / "deploy/qa-invite/test-qa-invite-browser-flow.sh"
         ).read_text(encoding="utf-8")
         pull_step = (
-            'bash "$REPO_ROOT/.github/scripts/pull-base-images.sh" '
-            '"${SUPPORT_IMAGE_ARGS[@]}"'
+            'bash "$SCRIPT_DIR/pull-support-images.sh" "$REGISTRY_SOURCE_FILE" '
+            '"$SCRIPT_DIR/compose.hub-fallback.yml"'
         )
 
         self.assertIn("compose config --format json", script)
         self.assertIn(pull_step, script)
-        self.assertNotIn("compose pull qa-invite-", script)
+        self.assertIn('COMPOSE_ARGS+=(--file "$SCRIPT_DIR/compose.hub-fallback.yml")', script)
         self.assertLess(script.index(pull_step), script.index("compose up -d --wait"))
         for service in (
             "qa-invite-postgres",
@@ -305,7 +357,7 @@ class PullBaseImagesTests(unittest.TestCase):
             "qa-invite-tls-edge",
         ):
             with self.subTest(service=service):
-                self.assertIn(f'"{service}"', script)
+                self.assertIn(service, script)
 
     def test_dockerfile_without_base_images_fails(self) -> None:
         self.dockerfile.write_text("RUN true\n", encoding="utf-8")
