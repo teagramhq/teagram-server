@@ -227,7 +227,7 @@ services:
           create_host_path: false
   cloudflared:
     image: $NGINX_IMAGE
-    cap_add: [CHOWN]
+    user: "101:101"
     command:
       - nginx
       - -c
