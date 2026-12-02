@@ -234,20 +234,22 @@ demo_require_postgres_configuration_current() {
     demo_fail 'PostgreSQL configuration file changed; handle database configuration changes separately'
     return 1
   }
-  # shellcheck disable=SC2016 # These are jq variables, not shell expansions.
-  jq -e --slurpfile previous "$previous_render" '
-    ((.services.postgres | del(.healthcheck)) ==
-      ($previous[0].services.postgres | del(.healthcheck)))
-    and ((.volumes // {}) == ($previous[0].volumes // {}))
-    and ((.networks.backend // {}) == ($previous[0].networks.backend // {}))
-  ' "$target_render" >/dev/null || {
-    demo_fail 'PostgreSQL Compose settings changed; handle database image or volume migrations separately'
-    return 1
-  }
+  if [[ "$target_hash" != "$live_hash" ]]; then
+    # shellcheck disable=SC2016 # These are jq variables, not shell expansions.
+    jq -e --slurpfile previous "$previous_render" '
+      ((.services.postgres | del(.healthcheck)) ==
+        ($previous[0].services.postgres | del(.healthcheck)))
+      and ((.volumes // {}) == ($previous[0].volumes // {}))
+      and ((.networks.backend // {}) == ($previous[0].networks.backend // {}))
+    ' "$target_render" >/dev/null || {
+      demo_fail 'PostgreSQL Compose settings changed; handle database image or volume migrations separately'
+      return 1
+    }
+  fi
   if (( baseline_missing == 1 )); then
     demo_write_postgres_config_baseline "$baseline_sha" || return 1
   fi
-  printf 'demo PostgreSQL target is healthcheck-only relative to the last applied configuration\n'
+  printf 'demo PostgreSQL target passes the last-applied configuration guard\n'
 }
 
 demo_valid_signup_username() {

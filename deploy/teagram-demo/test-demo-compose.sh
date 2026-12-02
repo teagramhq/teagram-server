@@ -2140,6 +2140,8 @@ jq -n '
 ' > "$POSTGRES_GUARD_FIXTURES/previous.json"
 jq '.services.postgres.healthcheck.test = ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]' \
   "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json"
+jq '.volumes.unrelated = {name: "unrelated-volume"}' \
+  "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-volume.json"
 cp "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" \
   "$POSTGRES_GUARD_FIXTURES/new-previous.json"
 jq '.services.postgres.image = "postgres:19-alpine"' \
@@ -2230,17 +2232,23 @@ demo_wipe_apply_postgres() {
 demo_require_postgres_configuration_current \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$PREV_SHA" \
   > "$POSTGRES_GUARD_FIXTURES/accepted.log"
-grep -Fq 'healthcheck-only' "$POSTGRES_GUARD_FIXTURES/accepted.log"
+grep -Fq 'passes the last-applied configuration guard' "$POSTGRES_GUARD_FIXTURES/accepted.log"
 [[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" ]] || {
   printf 'first healthcheck-only rollout did not preserve the applied PostgreSQL baseline\n' >&2
   exit 1
 }
 
+demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-volume.json" "$OLD_HASH" "$LIVE_HASH" \
+  > "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-volume.log"
+grep -Fq 'passes the last-applied configuration guard' \
+  "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-volume.log"
+
 PREV_SHA=$NEW_SHA
 demo_require_postgres_configuration_current \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" \
   > "$POSTGRES_GUARD_FIXTURES/second-rollout.log"
-grep -Fq 'healthcheck-only' "$POSTGRES_GUARD_FIXTURES/second-rollout.log"
+grep -Fq 'passes the last-applied configuration guard' "$POSTGRES_GUARD_FIXTURES/second-rollout.log"
 [[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" ]] || {
   printf 'second rollout advanced the PostgreSQL baseline before maintenance\n' >&2
   exit 1
@@ -2279,6 +2287,12 @@ if demo_require_postgres_configuration_current \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" \
   > /dev/null 2>&1; then
   printf 'PostgreSQL configuration file change bypassed the deployment guard\n' >&2
+  exit 1
+fi
+if demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-volume.json" "$OLD_HASH" "$LIVE_HASH" \
+  > /dev/null 2>&1; then
+  printf 'PostgreSQL configuration file change bypassed the equal-hash guard\n' >&2
   exit 1
 fi
 cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
