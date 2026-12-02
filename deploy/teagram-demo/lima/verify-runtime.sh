@@ -20,10 +20,24 @@ ONE_SHOT_SERVICES=(migrate)
 MIN_HEADROOM_BYTES=$((2 * 1024 * 1024))
 MIN_AVAILABLE_KIB=$((100 * 1024))
 READY_TIMEOUT_SECONDS=${TEAGRAM_DEMO_TEST_READY_TIMEOUT_SECONDS:-180}
+OMIT_CLOUDFLARED=${TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED:-0}
 RUNTIME_DEADLINE_SECONDS=$((SECONDS + READY_TIMEOUT_SECONDS))
 READY_POLL_SECONDS=2
 failures=0
 READINESS_FAILURE=''
+
+# CI cannot hold a connected tunnel, so its isolated start omits cloudflared.
+# The post-deploy check on lima, which never sets this, still requires it healthy.
+if [[ $OMIT_CLOUDFLARED != 0 && $OMIT_CLOUDFLARED != 1 ]] \
+  || [[ $OMIT_CLOUDFLARED == 1 \
+    && ( $SCENARIO != first-start && $SCENARIO != runtime-test \
+      || -z ${TEAGRAM_DEMO_TEST_RUNTIME_FIXTURE:-} ) ]]; then
+  printf 'FAIL runtime-readiness: invalid test-only cloudflared omission\n'
+  exit 1
+fi
+if [[ $OMIT_CLOUDFLARED == 1 ]]; then
+  LONG_RUNNING_SERVICES=(postgres teagramd turnstile-egress haproxy edge)
+fi
 
 compose() {
   run_with_runtime_deadline env \
@@ -73,6 +87,14 @@ wait_for_stack_ready() {
         continue
       fi
       read -r status exit_code oom_killed limit_bytes pid health <<<"$state"
+      if [[ $service == cloudflared && $health == none ]]; then
+        READINESS_FAILURE='cloudflared tunnel readiness healthcheck is unavailable'
+        return 1
+      fi
+      if [[ $health == unhealthy ]]; then
+        READINESS_FAILURE="$service health=unhealthy"
+        return 1
+      fi
       if [[ $status != "$expected" || ( $health != none && $health != healthy ) ]]; then
         pending+=("$service status=$status health=$health")
       fi
@@ -219,24 +241,37 @@ memory_cgroup_path() {
   printf '%s/memory%s\n' "${CGROUP_ROOT%/}" "$relative"
 }
 
+# Prints the cgroup peak, its limit, the oom_kill count and the unreclaimable
+# bytes (anon, shmem and kernel from memory.stat) at this moment. memory.peak
+# alone cannot gate headroom: it counts reclaimable page cache, which fills any
+# cap and never causes an OOM kill.
 read_memory_counters() {
-  local path=$1 peak oom_kill
-  if [[ -r $path/memory.peak && -r $path/memory.events ]]; then
+  local path=$1 peak limit oom_kill unreclaimable
+  if [[ -r $path/memory.peak && -r $path/memory.max && -r $path/memory.events \
+      && -r $path/memory.stat ]]; then
     peak=$(<"$path/memory.peak")
+    limit=$(<"$path/memory.max")
     oom_kill=$(awk '$1 == "oom_kill" { print $2 }' "$path/memory.events")
-  elif [[ -r $path/memory.max_usage_in_bytes && -r $path/memory.oom_control ]]; then
+    unreclaimable=$(awk '$1 == "anon" || $1 == "shmem" || $1 == "kernel" { sum += $2; seen++ }
+      END { if (seen == 3) print sum }' "$path/memory.stat")
+  elif [[ -r $path/memory.max_usage_in_bytes && -r $path/memory.limit_in_bytes \
+      && -r $path/memory.oom_control && -r $path/memory.stat ]]; then
     peak=$(<"$path/memory.max_usage_in_bytes")
+    limit=$(<"$path/memory.limit_in_bytes")
     oom_kill=$(awk '$1 == "oom_kill" { print $2 }' "$path/memory.oom_control")
+    unreclaimable=$(awk '$1 == "rss" || $1 == "shmem" { sum += $2; seen++ }
+      END { if (seen == 2) print sum }' "$path/memory.stat")
   else
     return 1
   fi
-  [[ $peak =~ ^[0-9]+$ && $oom_kill =~ ^[0-9]+$ ]] || return 1
-  printf '%s %s\n' "$peak" "$oom_kill"
+  [[ $peak =~ ^[0-9]+$ && $limit =~ ^[1-9][0-9]*$ && $oom_kill =~ ^[0-9]+$ \
+    && $unreclaimable =~ ^[0-9]+$ ]] || return 1
+  printf '%s %s %s %s\n' "$peak" "$limit" "$oom_kill" "$unreclaimable"
 }
 
 check_service() {
   local service=$1 expected=$2
-  local ids=() id state status exit_code oom_killed limit_bytes pid health cgroup counters peak oom_kill headroom
+  local ids=() id state status exit_code oom_killed limit_bytes pid health cgroup counters peak cgroup_limit oom_kill unreclaimable headroom
   mapfile -t ids < <(compose ps --all --quiet "$service")
   if ((${#ids[@]} != 1)); then
     fail "$service" "expected one Compose container, found ${#ids[@]}"
@@ -255,7 +290,15 @@ check_service() {
     fail "$service" "expected running, got $status"
     return
   fi
-  if [[ $expected == running && $health != none && $health != healthy ]]; then
+  if [[ $service == cloudflared ]]; then
+    if [[ $health == none ]]; then
+      fail "$service" 'tunnel readiness healthcheck is unavailable'
+      return
+    fi
+    if [[ $health != healthy ]]; then
+      fail "$service" "expected healthy, got $health"
+    fi
+  elif [[ $expected == running && $health != none && $health != healthy ]]; then
     fail "$service" "expected healthy, got $health"
   fi
   if [[ $expected == completed && ( $status != exited || $exit_code != 0 ) ]]; then
@@ -275,16 +318,23 @@ check_service() {
     fail "$service" 'memory cgroup peak or OOM counters are unavailable'
     return
   fi
-  read -r peak oom_kill <<<"$counters"
-  headroom=$((limit_bytes - peak))
+  read -r peak cgroup_limit oom_kill unreclaimable <<<"$counters"
+  if [[ $cgroup_limit != "$limit_bytes" ]]; then
+    fail "$service" "cgroup limit=$cgroup_limit bytes does not match Compose limit=$limit_bytes bytes"
+    return
+  fi
+  if ((peak > cgroup_limit)); then
+    fail "$service" "memory.peak=$peak bytes exceeds memory.max=$cgroup_limit bytes"
+  fi
+  headroom=$((limit_bytes - unreclaimable))
   if ((oom_kill != 0)); then
     fail "$service" "memory cgroup reports oom_kill=$oom_kill"
   fi
   if ((headroom < MIN_HEADROOM_BYTES)); then
-    fail "$service" "peak=$peak bytes limit=$limit_bytes bytes headroom=$headroom bytes; need at least 2097152 bytes"
+    fail "$service" "peak=$peak bytes unreclaimable=$unreclaimable bytes limit=$limit_bytes bytes headroom=$headroom bytes; need at least 2097152 bytes"
   fi
-  printf 'scenario=%s service=%s status=%s health=%s peak=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s OOMKilled=%s\n' \
-    "$SCENARIO" "$service" "$status" "$health" "$peak" "$limit_bytes" "$headroom" "$oom_kill" "$oom_killed"
+  printf 'scenario=%s sample=end-of-start service=%s status=%s health=%s peak=%s bytes unreclaimable=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s OOMKilled=%s\n' \
+    "$SCENARIO" "$service" "$status" "$health" "$peak" "$unreclaimable" "$limit_bytes" "$headroom" "$oom_kill" "$oom_killed"
 }
 
 if ! command -v docker >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1 \

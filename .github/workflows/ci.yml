@@ -3757,14 +3757,11 @@ jobs:
         timeout-minutes: 10
         run: >-
           bash .github/scripts/pull-base-images.sh
-          --image mirror.gcr.io/library/postgres:18-alpine
-          --image mirror.gcr.io/arigaio/atlas:1.3.0-alpine
+          --image mirror.gcr.io/library/postgres:18-alpine@sha256:d8703cd7fba306b9fec9268ecedfa8a966846c053036a60e3635791957eb2f66
+          --image mirror.gcr.io/arigaio/atlas:1.3.0-alpine@sha256:bb21d31eaf260e43513a35b87be575cecf8ab556795aa8c039e7bb3b43bdd3fe
           --image mirror.gcr.io/library/haproxy:3.2-alpine@sha256:51f173c6825753d9e3a888b1004a1c2cb730936cc9178730a5c555246bd161a2
           --image mirror.gcr.io/ubuntu/squid:7.2-26.04_edge@sha256:f6843088c0eab9e63ecb8a1c215d939cd97d0370611bb2bdb65c4a8e48b3c3eb
-
-      - name: Verify Lima proxy startup stays within memory limits
-        timeout-minutes: 5
-        run: bash deploy/teagram-demo/lima/test-startup-memory.sh
+          --image mirror.gcr.io/library/nginx:1.28.0-alpine@sha256:09ab424a8c788f8d0fe3a64429f6d19dfa526885c8609b748d0943a75dcb9f8c
 
       - name: Build image
         uses: docker/build-push-action@v7.4.0
@@ -3785,6 +3782,41 @@ jobs:
           revision=$(docker image inspect teagramd:local --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
           test "$revision" = "$TEAGRAMD_SOURCE_REVISION" \
             || { echo "Compose image revision label is '$revision'"; exit 1; }
+
+      - name: Verify Lima full-stack memory headroom
+        timeout-minutes: 10
+        env:
+          LIMA_STARTUP_MEMORY_REPORT: ${{ runner.temp }}/lima-full-stack-memory.txt
+        run: |
+          if sudo -n env "PATH=$PATH" BUSYBOX_IMAGE="$BUSYBOX_IMAGE" \
+            LIMA_STARTUP_MEMORY_REPORT="$LIMA_STARTUP_MEMORY_REPORT" \
+            TEAGRAMD_SOURCE_REVISION="$TEAGRAMD_SOURCE_REVISION" \
+            bash deploy/teagram-demo/lima/test-startup-memory.sh; then
+            status=0
+          else
+            status=$?
+          fi
+          exit "$status"
+
+      - name: Add Lima memory report to the job summary
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/lima-full-stack-memory.txt" ]]; then
+            {
+              printf '%s\n\n' '## Lima full-stack cgroup memory report' '```text'
+              cat "$RUNNER_TEMP/lima-full-stack-memory.txt"
+              printf '%s\n' '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Lima memory report
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: lima-memory-report
+          path: ${{ runner.temp }}/lima-full-stack-memory.txt
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Check identity import against the built server image
         run: sudo -n env "PATH=$PATH" TEAGRAM_TEST_SERVER_IMAGE=teagramd:local bash deploy/teagram-demo/test-identity-import.sh

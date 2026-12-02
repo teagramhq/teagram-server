@@ -227,7 +227,27 @@ if ! docker buildx build --progress=plain \
   fail 'could not build the server image for the isolated invite stack'
 fi
 IMAGE_BUILT=1
-compose pull qa-invite-postgres qa-invite-migrate qa-invite-tls-edge qa-invite-haproxy >/dev/null || fail 'could not pull the pinned QA stack support images'
+COMPOSE_CONFIG_FILE=$TMP_ROOT/qa-invite-compose.json
+SUPPORT_IMAGE_FILE=$TMP_ROOT/qa-invite-support-images.txt
+compose config --format json > "$COMPOSE_CONFIG_FILE" || fail 'could not render the QA invite Compose configuration'
+jq -er '
+  .services as $services
+  | [
+      $services["qa-invite-postgres"].image,
+      $services["qa-invite-migrate"].image,
+      $services["qa-invite-tls-edge"].image,
+      $services["qa-invite-haproxy"].image
+    ] as $images
+  | if all($images[]; type == "string" and length > 0) then $images[]
+    else error("QA support service image reference is missing")
+    end
+' "$COMPOSE_CONFIG_FILE" > "$SUPPORT_IMAGE_FILE" || fail 'could not resolve pinned QA stack support images'
+SUPPORT_IMAGE_ARGS=()
+while IFS= read -r image; do
+  SUPPORT_IMAGE_ARGS+=(--image "$image")
+done < "$SUPPORT_IMAGE_FILE"
+bash "$REPO_ROOT/.github/scripts/pull-base-images.sh" "${SUPPORT_IMAGE_ARGS[@]}" ||
+  fail 'could not pull pinned QA stack support images'
 COMPOSE_READY=1
 compose run --rm --no-deps qa-invite-teagramd bootstrap-identity >/dev/null || fail 'could not initialize the isolated server identity'
 compose up -d --wait || fail 'isolated invite stack did not become healthy'

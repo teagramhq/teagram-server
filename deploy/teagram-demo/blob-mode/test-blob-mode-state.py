@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -299,10 +300,14 @@ class BlobModeStateTests(unittest.TestCase):
             evidence["object_count"] = 3
             evidence["byte_total"] = 30
 
-    def create_initial_authority(self, root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
-        checkout = root / "checkout"
+    def create_initial_authority(
+        self,
+        root: pathlib.Path,
+        checkout_dir: pathlib.Path | None = None,
+    ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+        checkout = checkout_dir or root / "checkout"
         state_dir = checkout / ".state" / "blob-mode"
-        checkout.mkdir()
+        checkout.mkdir(parents=True, exist_ok=checkout_dir is not None)
         report_root = root / "reports"
         report_root.mkdir(mode=0o700)
         override = checkout / "docker-compose.override.yml"
@@ -1717,6 +1722,28 @@ class BlobModeStateTests(unittest.TestCase):
             self.assertEqual(report["target"]["artifact_sha256"], "a" * 64)
             self.assertEqual(report["target"]["compose"], target_compose)
             self.assertEqual(report["target"]["compose"]["services"][0]["blob_mode_mounts"], [mode_mount])
+
+    def test_initial_local_reader_rejects_ci_only_inspection_kind(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            state_dir, report_root, _lock_path = self.create_initial_authority(root)
+            record_path = state_dir / "mode.json"
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            report_path = blob_mode.report_path(report_root, record["transition_id"])
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report["inspection_kind"] = "ci-lima-bind-fixture"
+            report_bytes = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+            report_path.write_bytes(report_bytes)
+            record["evidence"]["report_sha256"] = hashlib.sha256(report_bytes).hexdigest()
+            record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+            (state_dir / "journal/0000000001.json").write_bytes(record_bytes)
+            record_path.write_bytes(record_bytes)
+
+            with patch.object(blob_mode, "file_stat", side_effect=self.allow_unowned_private_files):
+                self.assert_rejects(
+                    lambda: blob_mode.current_authority(state_dir, report_root),
+                    "initial-report-provenance",
+                )
 
     def test_initial_local_transition_rejects_drift_from_passing_fixture(self) -> None:
         mode_source = self.mode_source

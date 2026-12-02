@@ -268,6 +268,28 @@ class PullBaseImagesTests(unittest.TestCase):
         self.assertIn(pull_step, workflow)
         self.assertLess(workflow.index(pull_step), workflow.index(fixture_step))
 
+    def test_qa_invite_flow_pulls_support_images_with_retry_helper(self) -> None:
+        script = (
+            ROOT / "deploy/qa-invite/test-qa-invite-browser-flow.sh"
+        ).read_text(encoding="utf-8")
+        pull_step = (
+            'bash "$REPO_ROOT/.github/scripts/pull-base-images.sh" '
+            '"${SUPPORT_IMAGE_ARGS[@]}"'
+        )
+
+        self.assertIn("compose config --format json", script)
+        self.assertIn(pull_step, script)
+        self.assertNotIn("compose pull qa-invite-", script)
+        self.assertLess(script.index(pull_step), script.index("compose up -d --wait"))
+        for service in (
+            "qa-invite-postgres",
+            "qa-invite-migrate",
+            "qa-invite-tls-edge",
+            "qa-invite-haproxy",
+        ):
+            with self.subTest(service=service):
+                self.assertIn(f'"{service}"', script)
+
     def test_dockerfile_without_base_images_fails(self) -> None:
         self.dockerfile.write_text("RUN true\n", encoding="utf-8")
         result = self.run_script(failures=0)

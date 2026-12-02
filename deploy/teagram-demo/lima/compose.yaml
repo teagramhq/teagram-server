@@ -12,7 +12,7 @@
 # password and the tunnel token. Never print it into a log or a comment.
 #
 # Images are pinned by digest and never built here. Memory limits (mem_limit,
-# MiB) of all long-running services add up to 193 MiB; migrate is one-shot.
+# MiB) of all long-running services add up to 200 MiB; migrate is one-shot.
 # Fixed subnets: backend 198.18.130.0/24, egress 198.18.132.0/24, edge
 # 198.18.133.0/24. The source-scoped FORWARD and DOCKER-USER isolation hooks
 # name these.
@@ -248,6 +248,8 @@ services:
       retries: 3
       start_period: 10s
     depends_on:
+      teagramd:
+        condition: service_started
       turnstile-egress:
         condition: service_healthy
     networks:
@@ -301,7 +303,7 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:2026.10.5@sha256:85b1ec2fdc5b311d309abd268f70eef071a595f011a38bf878938af25d084d17
     dns: *public-dns
-    command: ["tunnel", "--no-autoupdate", "--loglevel", "info", "run"]
+    command: ["tunnel", "--no-autoupdate", "--loglevel", "info", "--metrics", "127.0.0.1:20241", "run"]
     env_file:
       - ${TEAGRAM_DEMO_SECRETS_DIR:-/var/lib/teagram-demo/secrets}/cloudflared.env
     read_only: true
@@ -316,6 +318,11 @@ services:
     depends_on:
       edge:
         condition: service_started
+    healthcheck:
+      test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
     networks: [edge]
     restart: "no"
     logging: *logging

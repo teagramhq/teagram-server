@@ -23,7 +23,7 @@ not_ok() {
 }
 
 # Fixture values. The password is distinctive so the leak check can find it.
-PASSWORD_FIXTURE=fixture-db-password-7f3a
+PASSWORD_FIXTURE='fixture-db-password-7f3a'
 DIGEST=$(printf 'a%.0s' {1..64})
 ENV_FILE=$TMP_DIR/lima.env
 SECRETS_DIR=$TMP_DIR/secrets
@@ -289,6 +289,19 @@ expect 'criterion 1: Docker does not auto-start demo containers before isolation
   '[.services[] | select(.restart != "no")] | length == 0'
 expect 'criterion 1: outbound services use public DNS upstreams' \
   '.services["turnstile-egress"].dns == ["1.1.1.1", "1.0.0.1"] and .services.edge.dns == ["1.1.1.1", "1.0.0.1"] and .services.cloudflared.dns == ["1.1.1.1", "1.0.0.1"]'
+expect 'cloudflared health requires an active tunnel connection' \
+  '.services.cloudflared.healthcheck.test == ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]'
+expect 'cloudflared metrics bind to loopback' \
+  '.services.cloudflared.command[5] == "127.0.0.1:20241"'
+if grep -Fq 'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'compose up --detach --wait --wait-timeout 240 teagramd edge' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'http://edge:8080/healthz' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && [[ ! -e "$SCRIPT_DIR/ci-tunnel-fixture.conf" ]] \
+  && ! grep -Eqi 'trycloudflare|ci-tunnel|internal: true' "$SCRIPT_DIR/test-startup-memory.sh"; then
+  ok 'CI starts the stack without cloudflared and probes edge directly'
+else
+  not_ok 'CI starts the stack without cloudflared and probes edge directly'
+fi
 
 if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'command_args_foreground="stack-supervise"' "$SCRIPT_DIR/install-egress-isolation.sh" \
@@ -349,7 +362,7 @@ else
   not_ok 'Lima egress threat model is listed with the firewall files'
 fi
 
-for script in test-startup-memory.sh verify-runtime.sh record-oom-events.sh \
+for script in test-startup-memory.sh migrate-memory-probe.sh verify-runtime.sh record-oom-events.sh \
   record-oom-events.py oom-event-monitor-control.py; do
   if [[ -x "$SCRIPT_DIR/$script" ]]; then
     ok "Lima memory check is executable: $script"
@@ -359,7 +372,12 @@ for script in test-startup-memory.sh verify-runtime.sh record-oom-events.sh \
 done
 
 python3 - "$SCRIPT_DIR/test-startup-memory.sh" "$SCRIPT_DIR/verify-runtime.sh" \
-  "$REPO_ROOT/.github/workflows/ci.yml" <<'PY'
+  "$SCRIPT_DIR/migrate-memory-probe.sh" \
+  "$LIMA_COMPOSE" \
+  "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  "$REPO_ROOT/.github/workflows/ci.yml" \
+  "$SCRIPT_DIR/README.md" \
+  "$SCRIPT_DIR/migration-memory-gate.sh" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -367,33 +385,94 @@ import sys
 
 startup = Path(sys.argv[1]).read_text(encoding="utf-8")
 runtime = Path(sys.argv[2]).read_text(encoding="utf-8")
-workflow = Path(sys.argv[3]).read_text(encoding="utf-8")
+migration_probe = Path(sys.argv[3]).read_text(encoding="utf-8")
+lima_compose = Path(sys.argv[4]).read_text(encoding="utf-8")
+fixture_writer = Path(sys.argv[5]).read_text(encoding="utf-8")
+workflow = Path(sys.argv[6]).read_text(encoding="utf-8")
+readme = Path(sys.argv[7]).read_text(encoding="utf-8")
+memory_gate = Path(sys.argv[8]).read_text(encoding="utf-8")
 required_startup = [
-    "compose up --detach --wait --wait-timeout 120 turnstile-egress",
-    "compose up --detach --no-deps haproxy",
-    "for service in turnstile-egress haproxy; do",
-    "docker inspect --format",
-    "memory.peak",
-    "memory.events",
-    "headroom_bytes < 2 * 1024 * 1024",
+    "compose up --detach",
+    "--prepare-lima-runtime",
+    "demo_prepare_runtime_secret_access",
+    "write-lima-blob-mode-fixture.py",
+    "record-oom-events.sh",
+    "verify_key_volume",
+    'source "$SCRIPT_DIR/migration-memory-gate.sh"',
+    "verify_scenario first-start",
+    'stop "$EVENT_MONITOR_PID" "$EVENT_MONITOR_TOKEN" 5',
+    "--rendered-compose",
+    "--expected-blob-source",
+    "--key-volume-metadata",
+    "--validate-only",
+    'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1',
+    "http://edge:8080/healthz",
+    'long_running_limit > 200 * 1024 * 1024',
+    'CI long-running Compose limits exceed 200 MiB',
 ]
 if any(value not in startup for value in required_startup):
-    raise SystemExit("Lima memory CI must start and measure only the two pinned proxy services")
-if any(value in startup for value in ("verify_scenario", "verify_migration_probe", "--seed --endpoint teagramd:2443")):
-    raise SystemExit("Lima proxy memory CI must not start the full stack, migration, or seed flows")
+    raise SystemExit("Lima memory CI must prepare and measure a full production-shaped stack")
+required_migration_probe = [
+    '"$ATLAS_BIN" "$@" &',
+    'while kill -0 "$child"',
+    'memory.peak',
+    'memory.events',
+    'memory.stat',
+    '"anon"',
+    '"shmem"',
+    '"kernel"',
+    'sleep 0.05',
+    'headroom=$((limit - max_unreclaimable))',
+    'migrate peak=%s bytes unreclaimable=%s bytes limit=%s bytes headroom=%s bytes',
+]
+if any(value not in migration_probe for value in required_migration_probe):
+    raise SystemExit("Lima migration probe must sample unreclaimable memory during Atlas and retain raw peak")
+if "verify_migration_probe_line" not in startup or "headroom >= 2 * 1024 * 1024" not in memory_gate:
+    raise SystemExit("Lima startup memory check must apply the tested migration memory gate")
+haproxy = re.search(r"(?ms)^  haproxy:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", lima_compose)
+if haproxy is None or "    depends_on:\n      teagramd:\n        condition: service_started" not in haproxy.group("body"):
+    raise SystemExit("Lima HAProxy must start after teagramd to keep its startup health gate valid")
+key_volume_check = startup.split("verify_key_volume() {", 1)[1].split("\n}", 1)[0]
+if "--user 65532:65532" not in key_volume_check:
+    raise SystemExit("Lima key-volume metadata must be checked as its owning runtime user")
+if "key volume metadata mismatch" not in key_volume_check or "expected uid:gid:mode=%s actual=%s" not in key_volume_check:
+    raise SystemExit("Lima key-volume metadata failures must report expected and actual ownership and mode")
+if any(value in startup for value in (
+    'chmod 0644 "$SECRETS_DIR/turnstile-secret-key"',
+    'chmod 0644 "$SECRETS_DIR/turnstile-qa-bypass-token"',
+    'chmod 0777 "$TMP_DIR/blob-data"',
+)):
+    raise SystemExit("Lima memory fixtures must preserve production secret and blob ownership")
+if 'blob-mode-state.py" authority' in startup:
+    raise SystemExit("Lima bind fixture must use its test-only validator, not production authority")
+if (
+    "create_initial_authority" not in fixture_writer
+    or "validate_published_fixture" not in fixture_writer
+    or "current_authority" in fixture_writer
+    or "--validate-only" not in fixture_writer
+    or 'mount.get("type") != "bind"' not in fixture_writer
+    or 'mount.get("target") == "/var/lib/teagramd-blobs"' not in fixture_writer
+    or 'storage_id = "lima-bind:"' not in fixture_writer
+    or "rendered_key_volume" not in fixture_writer
+    or "rendered_authority_bind" not in fixture_writer
+    or '"metadata": key_metadata' not in fixture_writer
+    or 'mount.get("target") == "/run/teagramd/blob-mode"' not in fixture_writer
+    or 'mount.get("read_only") is not True' not in fixture_writer
+):
+    raise SystemExit("Lima blob-mode fixture must publish the rendered bind and key-volume metadata")
 job = re.search(r"(?ms)^  test-compose:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow)
 if job is None:
-    raise SystemExit("CI must define the Compose test job for the Lima proxy memory check")
+    raise SystemExit("CI must define the Compose test job for Lima full-stack memory checks")
+job_body = job.group("body")
 step = re.search(
-    r"(?ms)^      - name: Verify Lima proxy startup stays within memory limits\n"
+    r"(?ms)^      - name: Verify Lima full-stack memory headroom\n"
     r"(?P<body>.*?)(?=^      - name: |\Z)",
-    job.group("body"),
+    job_body,
 )
-if step is None or not re.search(
-    r"(?m)^        run: bash deploy/teagram-demo/lima/test-startup-memory\.sh$",
-    step.group("body"),
-):
-    raise SystemExit("CI Compose test job must run the proxy-only Lima startup memory check")
+if step is None or "bash deploy/teagram-demo/lima/test-startup-memory.sh" not in step.group("body"):
+    raise SystemExit("CI Compose test job must run the full-stack Lima memory check")
+if job_body.find("name: Build image") > job_body.find("name: Verify Lima full-stack memory headroom"):
+    raise SystemExit("Lima full-stack memory check must reuse the image built in test-compose")
 for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
     if service not in runtime:
         raise SystemExit(f"Lima runtime memory verification omits {service}")
@@ -401,10 +480,276 @@ if "ONE_SHOT_SERVICES=(migrate)" not in runtime:
     raise SystemExit("Lima runtime memory verification omits the migration one-shot service")
 if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SCENARIO" not in runtime:
     raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
+if "sample=end-of-start" not in runtime:
+    raise SystemExit("Lima runtime headroom report must identify its end-of-start sample")
+if "historical full-stack first start with a" not in readme or "does not describe the current 49 MiB cap" not in readme:
+    raise SystemExit("Lima memory README must label the 56 MiB first-start evidence as historical")
+if any(value in startup for value in ("demo-seed", "after-reseed", "IDLE_SECONDS")):
+    raise SystemExit("Lima required memory probe must stop at first start; reseed and soak live elsewhere")
+if Path(sys.argv[6]).with_name("lima-memory-soak.yml").exists():
+    raise SystemExit("Lima memory soak workflow does not belong to the first-start probe")
+if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
+    raise SystemExit("Lima memory report must stay readable by the summary and upload steps")
+if "test: compose` job starts the pinned full stack" not in readme:
+    raise SystemExit("Lima memory README must describe the full-stack first-start probe")
 PY
 
-# Exercise both memory-check scripts against deterministic container and
-# cgroup fixtures so their OOM and headroom failures are covered before Lima.
+render_fixture_compose() {
+  local checkout=$1 destination=$2
+  jq --arg source "$checkout/.state/blob-mode" \
+    '.services.teagramd.volumes |= map(if .target == "/run/teagramd/blob-mode" then .source = $source else . end)' \
+    "$LIMA_JSON" > "$destination"
+}
+
+create_lima_blob_fixture() {
+  local checkout=$1 rendered_compose=$2
+  mkdir -p "$checkout/deploy"
+  cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$checkout/deploy/teagram-demo"
+  render_fixture_compose "$checkout" "$rendered_compose"
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+    --checkout "$checkout" \
+    --rendered-compose "$rendered_compose" \
+    --expected-blob-source /srv/teagram-demo-blobs/data \
+    --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null
+}
+
+# Keep the artifact digest from masking the mount mismatch each test exercises.
+publish_fixture_report_for_compose() {
+  local checkout=$1 rendered_compose=$2
+  python3 - "$checkout" "$rendered_compose" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+checkout = pathlib.Path(sys.argv[1])
+rendered_compose = pathlib.Path(sys.argv[2])
+state = checkout / ".state/blob-mode"
+record_path = state / "mode.json"
+journal_path = state / "journal/0000000001.json"
+record = json.loads(record_path.read_text(encoding="utf-8"))
+report_path = checkout / ".state/teagram-demo/reports" / (
+    f"teagramd-blob-mode-report-{record['transition_id']}.json"
+)
+report = json.loads(report_path.read_text(encoding="utf-8"))
+target = report.get("target")
+if not isinstance(target, dict):
+    raise SystemExit("published Lima blob-mode report has no rendered target")
+target["artifact_sha256"] = hashlib.sha256(rendered_compose.read_bytes()).hexdigest()
+report_bytes = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode()
+report_path.write_bytes(report_bytes)
+record["evidence"]["report_sha256"] = hashlib.sha256(report_bytes).hexdigest()
+record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+journal_path.write_bytes(record_bytes)
+record_path.write_bytes(record_bytes)
+PY
+}
+
+assert_fixture_error() {
+  local expected_error=$1 description=$2 output
+  shift 2
+  if output=$("$@" 2>&1); then
+    not_ok "$description"
+  elif [[ $output == *"$expected_error"* ]]; then
+    ok "$description"
+  else
+    printf 'expected validator error containing %s, got:\n%s\n' \
+      "$expected_error" "$output" >&2
+    not_ok "$description"
+  fi
+}
+
+LIMA_BLOB_FIXTURE=$TMP_DIR/lima-blob-mode-fixture
+LIMA_BLOB_FIXTURE_COMPOSE=$TMP_DIR/lima-blob-mode-compose.json
+KEY_VOLUME_METADATA_FILE=$TMP_DIR/key-volume-metadata.txt
+printf '65532:65532:700\n65532:65532:600\n' > "$KEY_VOLUME_METADATA_FILE"
+mkdir -p "$LIMA_BLOB_FIXTURE/deploy"
+cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$LIMA_BLOB_FIXTURE/deploy/teagram-demo"
+render_fixture_compose "$LIMA_BLOB_FIXTURE" "$LIMA_BLOB_FIXTURE_COMPOSE"
+if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --checkout "$LIMA_BLOB_FIXTURE" \
+  --rendered-compose "$LIMA_BLOB_FIXTURE_COMPOSE" \
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null; then
+  ok 'Lima runtime blob-mode fixture validates against rendered Lima mounts'
+else
+  not_ok 'Lima runtime blob-mode fixture validates against rendered Lima mounts'
+fi
+LIMA_BLOB_MISMATCH_FIXTURE=$TMP_DIR/lima-blob-mode-mismatch-fixture
+LIMA_BLOB_MISMATCH_COMPOSE=$TMP_DIR/lima-blob-mode-mismatch-compose.json
+mkdir -p "$LIMA_BLOB_MISMATCH_FIXTURE/deploy"
+cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$LIMA_BLOB_MISMATCH_FIXTURE/deploy/teagram-demo"
+render_fixture_compose "$LIMA_BLOB_MISMATCH_FIXTURE" "$LIMA_BLOB_MISMATCH_COMPOSE"
+jq '.services.teagramd.volumes |= map(if .target == "/var/lib/teagramd-blobs" then .type = "volume" else . end)' \
+  "$LIMA_BLOB_MISMATCH_COMPOSE" > "$TAMPERED_CONFIG_DIR/blob-volume.json"
+if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --checkout "$LIMA_BLOB_MISMATCH_FIXTURE" \
+  --rendered-compose "$TAMPERED_CONFIG_DIR/blob-volume.json" \
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null 2>&1; then
+  not_ok 'Lima blob-mode fixture rejects a rendered blob mount type mismatch'
+else
+  ok 'Lima blob-mode fixture rejects a rendered blob mount type mismatch'
+fi
+
+LIMA_BLOB_TAMPER_FIXTURE=$TMP_DIR/lima-blob-mode-tampered-fixture
+LIMA_BLOB_TAMPER_COMPOSE=$TMP_DIR/lima-blob-mode-tampered-compose.json
+create_lima_blob_fixture "$LIMA_BLOB_TAMPER_FIXTURE" "$LIMA_BLOB_TAMPER_COMPOSE"
+python3 - "$LIMA_BLOB_TAMPER_FIXTURE" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+checkout = pathlib.Path(sys.argv[1])
+state = checkout / ".state/blob-mode"
+record_path = state / "mode.json"
+record = json.loads(record_path.read_text(encoding="utf-8"))
+report_path = checkout / ".state/teagram-demo/reports" / (
+    f"teagramd-blob-mode-report-{record['transition_id']}.json"
+)
+report = json.loads(report_path.read_text(encoding="utf-8"))
+report["lima_ci_fixture"]["blob_mount"]["source"] = "/srv/unexpected-blob-bind"
+report_bytes = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode()
+report_path.write_bytes(report_bytes)
+record["evidence"]["report_sha256"] = hashlib.sha256(report_bytes).hexdigest()
+record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+(state / "journal/0000000001.json").write_bytes(record_bytes)
+record_path.write_bytes(record_bytes)
+PY
+assert_fixture_error \
+  'published Lima blob-mode report disagrees with rendered bind or key-volume metadata' \
+  'Lima test validator rejects published bind-source drift' \
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --validate-only \
+  --checkout "$LIMA_BLOB_TAMPER_FIXTURE" \
+  --rendered-compose "$LIMA_BLOB_TAMPER_COMPOSE" \
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
+
+LIMA_KEY_TAMPER_FIXTURE=$TMP_DIR/lima-key-volume-tampered-fixture
+LIMA_KEY_TAMPER_COMPOSE=$TMP_DIR/lima-key-volume-tampered-compose.json
+create_lima_blob_fixture "$LIMA_KEY_TAMPER_FIXTURE" "$LIMA_KEY_TAMPER_COMPOSE"
+python3 - "$LIMA_KEY_TAMPER_FIXTURE" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+checkout = pathlib.Path(sys.argv[1])
+state = checkout / ".state/blob-mode"
+record_path = state / "mode.json"
+record = json.loads(record_path.read_text(encoding="utf-8"))
+report_path = checkout / ".state/teagram-demo/reports" / (
+    f"teagramd-blob-mode-report-{record['transition_id']}.json"
+)
+report = json.loads(report_path.read_text(encoding="utf-8"))
+report["lima_ci_fixture"]["key_volume"]["name"] = "unexpected_tgkey"
+report_bytes = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode()
+report_path.write_bytes(report_bytes)
+record["evidence"]["report_sha256"] = hashlib.sha256(report_bytes).hexdigest()
+record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+(state / "journal/0000000001.json").write_bytes(record_bytes)
+record_path.write_bytes(record_bytes)
+PY
+assert_fixture_error \
+  'published Lima blob-mode report disagrees with rendered bind or key-volume metadata' \
+  'Lima test validator rejects published key-volume drift' \
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --validate-only \
+  --checkout "$LIMA_KEY_TAMPER_FIXTURE" \
+  --rendered-compose "$LIMA_KEY_TAMPER_COMPOSE" \
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
+
+LIMA_BLOB_RECORD_TAMPER_FIXTURE=$TMP_DIR/lima-blob-mode-record-tampered-fixture
+LIMA_BLOB_RECORD_TAMPER_COMPOSE=$TMP_DIR/lima-blob-record-tampered-compose.json
+create_lima_blob_fixture \
+  "$LIMA_BLOB_RECORD_TAMPER_FIXTURE" "$LIMA_BLOB_RECORD_TAMPER_COMPOSE"
+python3 - "$LIMA_BLOB_RECORD_TAMPER_FIXTURE" <<'PY'
+import json
+import pathlib
+import sys
+
+checkout = pathlib.Path(sys.argv[1])
+state = checkout / ".state/blob-mode"
+record_path = state / "mode.json"
+record = json.loads(record_path.read_text(encoding="utf-8"))
+record["volumes"]["tgblobs"] = "lima-bind:" + "f" * 64
+record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+(state / "journal/0000000001.json").write_bytes(record_bytes)
+record_path.write_bytes(record_bytes)
+PY
+assert_fixture_error \
+  'published Lima blob-mode record does not describe the rendered blob bind' \
+  'Lima test validator rejects a published record that disagrees with the rendered bind' \
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --validate-only \
+  --checkout "$LIMA_BLOB_RECORD_TAMPER_FIXTURE" \
+  --rendered-compose "$LIMA_BLOB_RECORD_TAMPER_COMPOSE" \
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
+
+LIMA_AUTHORITY_MOUNT_MISSING_CONFIG=$TAMPERED_CONFIG_DIR/missing-mode-authority.json
+LIMA_AUTHORITY_MOUNT_MISSING_BASE=$TMP_DIR/missing-mode-authority-base.json
+LIMA_AUTHORITY_MOUNT_MISSING_FIXTURE=$TMP_DIR/lima-mode-mount-missing-fixture
+create_lima_blob_fixture \
+  "$LIMA_AUTHORITY_MOUNT_MISSING_FIXTURE" "$LIMA_AUTHORITY_MOUNT_MISSING_BASE"
+jq '.services.teagramd.volumes |= map(select(.target != "/run/teagramd/blob-mode"))' \
+  "$LIMA_AUTHORITY_MOUNT_MISSING_BASE" > "$LIMA_AUTHORITY_MOUNT_MISSING_CONFIG"
+publish_fixture_report_for_compose \
+  "$LIMA_AUTHORITY_MOUNT_MISSING_FIXTURE" "$LIMA_AUTHORITY_MOUNT_MISSING_CONFIG"
+assert_fixture_error \
+  'rendered Lima Compose config must have exactly one teagramd mode.json mount' \
+  'Lima test validator rejects a missing teagramd mode.json mount' \
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --validate-only \
+  --checkout "$LIMA_AUTHORITY_MOUNT_MISSING_FIXTURE" \
+  --rendered-compose "$LIMA_AUTHORITY_MOUNT_MISSING_CONFIG" \
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
+
+LIMA_AUTHORITY_MOUNT_WRITABLE_CONFIG=$TAMPERED_CONFIG_DIR/writable-mode-authority.json
+LIMA_AUTHORITY_MOUNT_WRITABLE_FIXTURE=$TMP_DIR/lima-mode-mount-writable-fixture
+LIMA_AUTHORITY_MOUNT_WRITABLE_BASE=$TMP_DIR/writable-mode-authority-base.json
+create_lima_blob_fixture \
+  "$LIMA_AUTHORITY_MOUNT_WRITABLE_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRITABLE_BASE"
+jq '.services.teagramd.volumes |= map(if .target == "/run/teagramd/blob-mode" then .read_only = false else . end)' \
+  "$LIMA_AUTHORITY_MOUNT_WRITABLE_BASE" > "$LIMA_AUTHORITY_MOUNT_WRITABLE_CONFIG"
+publish_fixture_report_for_compose \
+  "$LIMA_AUTHORITY_MOUNT_WRITABLE_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRITABLE_CONFIG"
+assert_fixture_error \
+  'rendered Lima teagramd mode.json mount mismatch' \
+  'Lima test validator rejects a writable teagramd mode.json mount' \
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --validate-only \
+  --checkout "$LIMA_AUTHORITY_MOUNT_WRITABLE_FIXTURE" \
+  --rendered-compose "$LIMA_AUTHORITY_MOUNT_WRITABLE_CONFIG" \
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
+
+LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_CONFIG=$TAMPERED_CONFIG_DIR/wrong-mode-authority-source.json
+LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE=$TMP_DIR/lima-mode-mount-wrong-source-fixture
+LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_BASE=$TMP_DIR/wrong-mode-authority-source-base.json
+create_lima_blob_fixture \
+  "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_BASE"
+jq --arg source "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE/.state/other-blob-mode" \
+  '.services.teagramd.volumes |= map(if .target == "/run/teagramd/blob-mode" then .source = $source else . end)' \
+  "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_BASE" > "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_CONFIG"
+publish_fixture_report_for_compose \
+  "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_CONFIG"
+assert_fixture_error \
+  'rendered Lima teagramd mode.json mount mismatch' \
+  'Lima test validator rejects a wrong teagramd mode.json bind source' \
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --validate-only \
+  --checkout "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE" \
+  --rendered-compose "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_CONFIG" \
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
+
+# Exercise the runtime memory verifier against deterministic container and
+# cgroup fixtures. The full-stack startup probe runs after the image build in CI.
 MEMORY_TEST_BIN=$TMP_DIR/memory-test-bin
 RUNTIME_FIXTURE=$TMP_DIR/runtime-memory-fixture
 RUNTIME_PROC_ROOT=$RUNTIME_FIXTURE/proc
@@ -461,6 +806,13 @@ if [[ ${1:-} == inspect ]]; then
     esac
     if [[ $scenario == runtime-oom-killed && $service == teagramd ]]; then
       oom_killed=true
+    fi
+    if [[ $scenario == runtime-cloudflared-disconnected && $service == cloudflared ]] \
+      || [[ $scenario == runtime-cloudflared-omitted && $service == cloudflared ]]; then
+      health=unhealthy
+    fi
+    if [[ $scenario == runtime-cloudflared-no-healthcheck && $service == cloudflared ]]; then
+      health=none
     fi
     if [[ $scenario == runtime-delayed-start ]]; then
       count_file=${TEAGRAM_TEST_RUNTIME_FIXTURE:?}/inspect-count-$service
@@ -678,7 +1030,7 @@ runtime_pid() {
 }
 
 prepare_runtime_memory_fixture() {
-  local scenario=$1 available_kib=$2 service pid limit peak oom_kill
+  local scenario=$1 available_kib=$2 service pid limit cgroup_limit peak oom_kill anon kernel shmem
   for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
     pid=$(runtime_pid "$service")
     case "$service" in
@@ -689,18 +1041,33 @@ prepare_runtime_memory_fixture() {
       edge) limit=6291456 ;;
       cloudflared) limit=31457280 ;;
     esac
+    cgroup_limit=$limit
+    if [[ $scenario == runtime-cgroup-limit-mismatch && $service == edge ]]; then
+      cgroup_limit=$((limit - 1))
+    fi
     peak=$((limit / 2))
+    anon=$((limit / 4))
+    kernel=$((limit / 8))
+    shmem=$((limit / 16))
     oom_kill=0
     if [[ $scenario == runtime-oom-kill && $service == haproxy ]]; then
       oom_kill=1
+    elif [[ $scenario == runtime-over-cap && $service == edge ]]; then
+      peak=$((limit + 1))
     elif [[ $scenario == runtime-low-headroom && $service == edge ]]; then
-      peak=$((limit - 2097151))
+      anon=$((limit - 2097151 - kernel - shmem))
+    elif [[ $scenario == runtime-cache-filled-peak && ( $service == postgres || $service == haproxy ) ]]; then
+      peak=$limit
     fi
     mkdir -p "$RUNTIME_PROC_ROOT/$pid" "$RUNTIME_CGROUP_ROOT/lima-test/$service"
     printf '0::/lima-test/%s\n' "$service" > "$RUNTIME_PROC_ROOT/$pid/cgroup"
     printf '%s\n' "$peak" > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.peak"
+    printf '%s\n' "$cgroup_limit" > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.max"
     printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill %s\n' "$oom_kill" \
       > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.events"
+    printf 'anon %s\nfile %s\nkernel %s\nshmem %s\n' "$anon" \
+      "$((limit - anon - kernel - shmem))" "$kernel" "$shmem" \
+      > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.stat"
   done
   printf 'MemTotal: 1048576 kB\nMemAvailable: %s kB\n' "$available_kib" > "$RUNTIME_MEMINFO"
   printf '2026-12-01T00:00:00Z\n' > "$RUNTIME_EVENT_SINCE_FILE"
@@ -739,13 +1106,95 @@ prepare_runtime_memory_fixture() {
   esac
 }
 
+run_migration_probe_case() {
+  local atlas_exit=${1:-0}
+  local fixture=$TMP_DIR/migration-probe-fixture
+  local atlas=$TMP_DIR/migration-probe-atlas.sh output status
+  mkdir -p "$fixture"
+  printf '98000000\n' > "$fixture/memory.peak"
+  printf '100000000\n' > "$fixture/memory.max"
+  printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' > "$fixture/memory.events"
+  printf 'anon 1000000\nfile 96000000\nkernel 1000000\nshmem 2000000\n' \
+    > "$fixture/memory.stat"
+  cat > "$atlas" <<'SH'
+#!/bin/sh
+set -eu
+stat_file=$TEAGRAM_DEMO_TEST_CGROUP_ROOT/memory.stat
+printf 'anon 10000000\nfile 80000000\nkernel 3000000\nshmem 5000000\n' > "$stat_file.tmp"
+mv "$stat_file.tmp" "$stat_file"
+sleep 0.25
+printf 'anon 4000000\nfile 94000000\nkernel 1000000\nshmem 1000000\n' > "$stat_file.tmp"
+mv "$stat_file.tmp" "$stat_file"
+exit "${TEAGRAM_DEMO_TEST_ATLAS_EXIT:-0}"
+SH
+  chmod 755 "$atlas"
+  if output=$(TEAGRAM_DEMO_TEST_CGROUP_ROOT="$fixture" \
+    TEAGRAM_DEMO_TEST_ATLAS="$atlas" \
+    TEAGRAM_DEMO_TEST_ATLAS_EXIT="$atlas_exit" \
+    "$SCRIPT_DIR/migrate-memory-probe.sh" fixture-argument 2>&1); then
+    status=0
+  else
+    status=$?
+  fi
+  if ((status == atlas_exit)) && grep -Fxq \
+    "migrate peak=98000000 bytes unreclaimable=18000000 bytes limit=100000000 bytes headroom=82000000 bytes oom_kill=0 exit=$atlas_exit" \
+    <<< "$output"; then
+    if ((atlas_exit == 0)); then
+      ok 'migration probe samples anon, shmem, and kernel while retaining raw peak'
+    else
+      ok 'migration probe preserves a nonzero Atlas exit status'
+    fi
+  else
+    if ((atlas_exit == 0)); then
+      not_ok 'migration probe samples anon, shmem, and kernel while retaining raw peak'
+    else
+      not_ok 'migration probe preserves a nonzero Atlas exit status'
+    fi
+    printf '%s\n' "$output" >&2
+  fi
+}
+
+verify_migration_memory_gate_case() {
+  local name=$1 line=$2 should_pass=$3 output status
+  if output=$(verify_migration_probe_line "$line" 2>&1); then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ $should_pass == yes && $status == 0 ]] \
+    && grep -Fq 'service=migrate' <<<"$output"; then
+    ok "migration memory gate accepts $name"
+  elif [[ $should_pass == no && $status != 0 ]] \
+    && grep -Fq 'migration memory probe failed' <<<"$output"; then
+    ok "migration memory gate rejects $name"
+  else
+    not_ok "migration memory gate handles $name"
+    printf '%s\n' "$output" >&2
+  fi
+}
+
+run_migration_memory_gate_cases() {
+  # shellcheck source=deploy/teagram-demo/lima/migration-memory-gate.sh
+  source "$SCRIPT_DIR/migration-memory-gate.sh"
+  verify_migration_memory_gate_case 'healthy measurements' \
+    'migrate peak=98000000 bytes unreclaimable=18000000 bytes limit=134217728 bytes headroom=116217728 bytes oom_kill=0 exit=0' yes
+  verify_migration_memory_gate_case 'oom_kill=1' \
+    'migrate peak=98000000 bytes unreclaimable=18000000 bytes limit=134217728 bytes headroom=116217728 bytes oom_kill=1 exit=0' no
+  verify_migration_memory_gate_case 'headroom below 2 MiB' \
+    'migrate peak=132120576 bytes unreclaimable=132120576 bytes limit=134217728 bytes headroom=2097151 bytes oom_kill=0 exit=0' no
+  verify_migration_memory_gate_case 'nonzero Atlas exit' \
+    'migrate peak=98000000 bytes unreclaimable=18000000 bytes limit=134217728 bytes headroom=116217728 bytes oom_kill=0 exit=1' no
+}
+
 run_verify_runtime_case() {
   local scenario=$1 expected=$2 available_kib=${3:-200000} timeout_seconds=${4:-180}
-  local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS
+  local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS omit_cloudflared=0
   prepare_runtime_memory_fixture "$scenario" "$available_kib"
+  [[ $scenario != runtime-cloudflared-omitted ]] || omit_cloudflared=1
   if PATH="$MEMORY_TEST_BIN:$PATH" \
     TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
     TEAGRAM_TEST_RUNTIME_FIXTURE="$RUNTIME_FIXTURE" \
+    TEAGRAM_DEMO_TEST_RUNTIME_FIXTURE="$RUNTIME_FIXTURE" \
     TEAGRAM_DEMO_TEST_PROC_ROOT="$RUNTIME_PROC_ROOT" \
     TEAGRAM_DEMO_TEST_CGROUP_ROOT="$RUNTIME_CGROUP_ROOT" \
     TEAGRAM_DEMO_TEST_MEMINFO_FILE="$RUNTIME_MEMINFO" \
@@ -754,6 +1203,7 @@ run_verify_runtime_case() {
     TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE="$RUNTIME_EVENT_MONITOR_PID_FILE" \
     TEAGRAM_DEMO_TEST_EVENT_MONITOR_CONTROL="$RUNTIME_EVENT_MONITOR_CONTROL" \
     TEAGRAM_DEMO_TEST_READY_TIMEOUT_SECONDS="$timeout_seconds" \
+    TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED="$omit_cloudflared" \
     TEAGRAM_DEMO_MEMORY_SCENARIO=runtime-test \
     TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
     "$SCRIPT_DIR/verify-runtime.sh" > "$output" 2>&1; then
@@ -766,6 +1216,24 @@ run_verify_runtime_case() {
       ok 'verify-runtime accepts healthy services with sufficient memory headroom'
     else
       not_ok 'verify-runtime accepts healthy services with sufficient memory headroom'
+      cat "$output" >&2
+    fi
+  elif [[ $scenario == runtime-cloudflared-omitted ]]; then
+    if ((status == 0)) && ! grep -Fq 'service=cloudflared ' "$output" \
+      && grep -Fq 'service=edge ' "$output" \
+      && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
+      ok 'verify-runtime leaves cloudflared out only when the CI start omits it'
+    else
+      not_ok 'verify-runtime leaves cloudflared out only when the CI start omits it'
+      cat "$output" >&2
+    fi
+  elif [[ $scenario == runtime-cache-filled-peak ]]; then
+    if ((status == 0)) && grep -Fq 'service=postgres ' "$output" \
+      && grep -Fq 'peak=51380224 bytes unreclaimable=22478848 bytes limit=51380224 bytes headroom=28901376 bytes' "$output" \
+      && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
+      ok 'verify-runtime includes anon, kernel, and shmem in cache-filled cgroup headroom'
+    else
+      not_ok 'verify-runtime includes anon, kernel, and shmem in cache-filled cgroup headroom'
       cat "$output" >&2
     fi
   elif [[ $scenario == runtime-delayed-start ]]; then
@@ -789,31 +1257,6 @@ run_verify_runtime_case() {
     ok "verify-runtime rejects $scenario"
   else
     not_ok "verify-runtime rejects $scenario"
-    cat "$output" >&2
-  fi
-}
-
-run_startup_memory_case() {
-  local scenario=$1 expected=$2 output=$TMP_DIR/startup-memory-$1.out status
-  if PATH="$MEMORY_TEST_BIN:$PATH" \
-    TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
-    LIMA_STARTUP_MEMORY_IDLE_SECONDS=0 \
-    "$SCRIPT_DIR/test-startup-memory.sh" > "$output" 2>&1; then
-    status=0
-  else
-    status=$?
-  fi
-  if [[ $scenario == startup-pass ]]; then
-    if ((status == 0)) && grep -Fq 'Lima Compose proxy startup memory check passed' "$output"; then
-      ok 'startup memory check accepts proxies with sufficient memory headroom'
-    else
-      not_ok 'startup memory check accepts proxies with sufficient memory headroom'
-      cat "$output" >&2
-    fi
-  elif ((status != 0)) && grep -Fq "$expected" "$output"; then
-    ok "startup memory check rejects $scenario"
-  else
-    not_ok "startup memory check rejects $scenario"
     cat "$output" >&2
   fi
 }
@@ -931,8 +1374,14 @@ run_oom_event_monitor_real_daemon_case() {
   fi
 }
 
+run_migration_probe_case 0
+run_migration_probe_case 7
+run_migration_memory_gate_cases
 run_verify_runtime_case runtime-pass ''
 run_verify_runtime_case runtime-delayed-start ''
+run_verify_runtime_case runtime-cloudflared-omitted ''
+run_verify_runtime_case runtime-cloudflared-disconnected 'FAIL cloudflared: expected healthy, got unhealthy'
+run_verify_runtime_case runtime-cloudflared-no-healthcheck 'FAIL cloudflared: tunnel readiness healthcheck is unavailable'
 run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'
 run_verify_runtime_case runtime-event-gap 'FAIL startup-oom-events: event monitor continuity was interrupted'
 run_verify_runtime_case runtime-event-no-monitor 'FAIL startup-oom-events: no monitor startup record'
@@ -944,12 +1393,11 @@ run_verify_runtime_case runtime-event-monitor-dead 'FAIL startup-oom-events: eve
 run_verify_runtime_case runtime-stalled-final-inspection 'FAIL teagramd: docker inspect failed' 200000 5
 run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
 run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
+run_verify_runtime_case runtime-cgroup-limit-mismatch 'FAIL edge: cgroup limit=6291455 bytes does not match Compose limit=6291456 bytes'
+run_verify_runtime_case runtime-over-cap 'FAIL edge: memory.peak=6291457 bytes exceeds memory.max=6291456 bytes'
 run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
+run_verify_runtime_case runtime-cache-filled-peak ''
 run_verify_runtime_case runtime-low-memavailable 'FAIL host-memory: MemAvailable=102399 KiB' 102399
-run_startup_memory_case startup-pass ''
-run_startup_memory_case startup-oom-killed 'turnstile-egress: status=running running=true OOMKilled=true'
-run_startup_memory_case startup-oom-kill 'turnstile-egress: peak=10485760 bytes limit=41943040 bytes oom_kill=1'
-run_startup_memory_case startup-low-headroom 'turnstile-egress: peak=39845889 bytes limit=41943040 bytes oom_kill=0'
 run_oom_event_monitor_start_case recorder-live
 run_oom_event_monitor_start_case recorder-stalls
 run_oom_event_monitor_real_daemon_case
@@ -984,7 +1432,7 @@ expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
   '[.services[] | select((.mem_limit | tonumber) < 6291456 or (.memswap_limit | tonumber) < 6291456)] | length == 0'
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
-expect 'criterion 2: service limits include startup headroom and total 193 MiB' \
+expect 'criterion 2: service limits total 193 MiB within the 200 MiB budget' \
   '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 193 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "51380224" and .services.teagramd.mem_limit == "50331648" and .services.cloudflared.mem_limit == "31457280" and .services["turnstile-egress"].mem_limit == "41943040" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
@@ -996,7 +1444,7 @@ if [[ $PROBE_GOMEMLIMIT == 20MiB ]]; then
 else
   not_ok 'criterion 2: memory probe keeps its 20 MiB diagnostic Go memory limit'
 fi
-expect 'criterion 2: postgres is capped at 49 MiB after rebalancing' \
+expect 'criterion 2: postgres is capped at 49 MiB for full-stack startup' \
   '(.services.postgres.mem_limit | tonumber) == 51380224'
 expect 'criterion 2: postgres runs with the lima config file' \
   '.services.postgres.volumes | any(.target == "/etc/postgresql/postgresql.conf" and (.source | endswith("deploy/teagram-demo/lima/postgresql.conf")))'
@@ -1616,7 +2064,7 @@ fi
 # Compose dotenv parse errors can echo the offending value. Verify the
 # preflight withholds the parser text from both stdout and stderr.
 CHECK_ERR=$TMP_DIR/check.err
-MALFORMED_DB_SECRET=fixture-malformed-db-secret-must-not-leak
+MALFORMED_DB_SECRET='fixture-malformed-db-secret-must-not-leak'
 MALFORMED_DB_ENV=$TMP_DIR/malformed-db.env
 sed "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=\"$MALFORMED_DB_SECRET/" "$ENV_FILE" > "$MALFORMED_DB_ENV"
 chmod 600 "$MALFORMED_DB_ENV"
@@ -1634,7 +2082,7 @@ else
   not_ok 'check.sh withholds malformed database dotenv values from both streams'
 fi
 
-MALFORMED_TUNNEL_SECRET=fixture-malformed-tunnel-secret-must-not-leak
+MALFORMED_TUNNEL_SECRET='fixture-malformed-tunnel-secret-must-not-leak'
 cp "$SECRETS_DIR/cloudflared.env" "$TMP_DIR/cloudflared.env.saved"
 printf 'TUNNEL_TOKEN="%s\n' "$MALFORMED_TUNNEL_SECRET" > "$SECRETS_DIR/cloudflared.env"
 chmod 600 "$SECRETS_DIR/cloudflared.env"

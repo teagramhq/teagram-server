@@ -1186,6 +1186,31 @@ func TestOpenRejectsPrePartBlobSchema(t *testing.T) {
 	requireOpenMigrationError(t, ctx, dsn)
 }
 
+func TestOpenRejectsMissingUploadPartSize(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dsn := pgtest.DSN(t)
+
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(ctx); err != nil {
+			t.Errorf("close connection: %v", err)
+		}
+	})
+	if _, err := conn.Exec(ctx, `ALTER TABLE upload_parts DROP COLUMN size`); err != nil {
+		t.Fatalf("drop upload_parts.size sentinel: %v", err)
+	}
+
+	if _, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t))); err == nil {
+		t.Fatal("Open must fail when upload_parts.size is missing")
+	} else if !strings.Contains(err.Error(), "upload_parts.size") {
+		t.Fatalf("schema refusal does not name upload_parts.size: %v", err)
+	}
+}
+
 // TestOpenRejectsPartBlobPayloadNotDropped proves the sentinel's payload clause
 // fires on its own: with the migration's size and blob_key columns already in
 // place, the one thing left is dropping payload. Without that clause the
@@ -1205,7 +1230,11 @@ func TestOpenRejectsPartBlobPayloadNotDropped(t *testing.T) {
 		t.Fatalf("re-add payload: %v", err)
 	}
 
-	requireOpenMigrationError(t, ctx, dsn)
+	if _, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t))); err == nil {
+		t.Fatal("Open must fail while upload_parts.payload remains")
+	} else if !strings.Contains(err.Error(), "upload_parts.payload") {
+		t.Fatalf("schema refusal does not name upload_parts.payload: %v", err)
+	}
 }
 
 // TestOpenRejectsMissingMessageFileIdx proves the sentinel covers an index and
