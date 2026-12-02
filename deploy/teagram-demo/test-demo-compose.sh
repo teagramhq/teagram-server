@@ -1444,8 +1444,11 @@ assert_text_order(wipe, "wipe-weekly.sh activity gate", [
     'demo_wipe_take_exclusive_lock "$LEGACY_ACTIVITY_LOCK" 1200 7',
     "demo_compose stop edge haproxy",
     'demo_compose up -d --wait --wait-timeout 120 postgres',
+    'demo_write_postgres_config_baseline "$POSTGRES_CONFIG_BASELINE_SHA"',
     "dropdb -U postgres --if-exists teagram",
 ])
+if 'POSTGRES_CONFIG_BASELINE_SHA=$(git -C "$DEMO_REPO_ROOT" rev-parse HEAD)' not in wipe:
+    raise SystemExit("wipe-weekly.sh: applied PostgreSQL baseline must identify the checkout revision")
 PY
 
 for stale in \
@@ -1760,13 +1763,16 @@ if 'demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGR
     raise SystemExit("deploy-main.sh: deployment must validate PostgreSQL changes against the prior config")
 postgres_guard = deploy.split('demo_require_postgres_configuration_current() {', 1)[1].split("\n}", 1)[0]
 for fragment in (
-    'git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:docker-compose.yml"',
+    'demo_read_postgres_config_baseline',
+    'baseline_sha="$PREV_SHA"',
+    'git -C "$DEMO_REPO_ROOT" show "$baseline_sha:docker-compose.yml"',
     '"$live_hash" == "$previous_hash"',
     'del(.healthcheck)',
     '(.volumes // {}) == ($previous[0].volumes // {})',
     '(.networks.backend // {}) == ($previous[0].networks.backend // {})',
-    'git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:deploy/teagram-demo/postgresql.conf"',
+    'git -C "$DEMO_REPO_ROOT" show "$baseline_sha:deploy/teagram-demo/postgresql.conf"',
     'cmp -s "$previous_postgresql_config" "$DEMO_REPO_ROOT/deploy/teagram-demo/postgresql.conf"',
+    'demo_write_postgres_config_baseline "$baseline_sha"',
 ):
     if fragment not in postgres_guard:
         raise SystemExit(f"deploy-main.sh: PostgreSQL healthcheck allowance is missing {fragment}")
@@ -1937,6 +1943,7 @@ assert_text_order(wipe, "wipe-weekly.sh wipe generation publication", [
 ])
 assert_text_order(init, "init-demo.sh resume client config after migrations", [
     "demo_wait_migration demo_bootstrap_compose 'resume migrations'",
+    'demo_write_postgres_config_baseline "$SHA"',
     'client-config > "$TMP_DIR/client.json"',
     'mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG"',
     'demo_prepare_tailnet_client_config',
@@ -1944,6 +1951,7 @@ assert_text_order(init, "init-demo.sh resume client config after migrations", [
 bootstrap_wait = init.index("demo_wait_migration demo_bootstrap_compose 'bootstrap migrations'")
 assert_text_order(init, "init-demo.sh fresh client config after migrations", [
     "demo_wait_migration demo_bootstrap_compose 'bootstrap migrations'",
+    'demo_write_postgres_config_baseline "$SHA"',
     'client-config > "$TMP_DIR/client.json"',
     'mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG"',
     'demo_prepare_tailnet_client_config',
@@ -2082,6 +2090,8 @@ if 'demo_compose down --volumes' in resume_path or 'demo_compose down -v' in res
     raise SystemExit("init-demo.sh: resume network recreation must preserve named volumes")
 if "demo_wait_migration demo_bootstrap_compose 'bootstrap migrations'" not in init:
     raise SystemExit("init-demo.sh: bootstrap must wait for migration completion")
+if 'demo_write_postgres_config_baseline "$SHA"' not in init:
+    raise SystemExit("init-demo.sh: applied PostgreSQL baseline must be persisted after bootstrap")
 if "MIGRATE_STATUS=$(docker inspect" in init:
     raise SystemExit("init-demo.sh: detached bootstrap migration status must be checked after waiting")
 if "demo_wait_migration demo_compose 'post-reset migrations'" not in Path(sys.argv[1]).read_text(encoding="utf-8"):
@@ -2100,6 +2110,7 @@ assert_text_order(wipe, "wipe-weekly.sh persistent identity check", [
 PY
 
 POSTGRES_GUARD_FUNCTION="$TMP_DIR/demo-postgres-compose-guard.sh"
+POSTGRES_BASELINE_FUNCTIONS="$TMP_DIR/demo-postgres-config-baseline-functions.sh"
 POSTGRES_GUARD_TEST="$TMP_DIR/demo-postgres-compose-guard-test.sh"
 POSTGRES_GUARD_FIXTURES="$TMP_DIR/postgres-compose-guard"
 mkdir -p "$POSTGRES_GUARD_FIXTURES/repo/deploy/teagram-demo"
@@ -2111,6 +2122,8 @@ cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
 printf '\n# fixture drift\n' >> "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
 sed -n '/^demo_require_postgres_configuration_current() {$/,/^}/p' \
   "$SCRIPT_DIR/deploy-main.sh" > "$POSTGRES_GUARD_FUNCTION"
+sed -n '/^demo_read_postgres_config_baseline() {$/,/^}/p; /^demo_write_postgres_config_baseline() {$/,/^}/p' \
+  "$SCRIPT_DIR/demo-common.sh" > "$POSTGRES_BASELINE_FUNCTIONS"
 jq -n '
   {services: {postgres: {
     image: "mirror.gcr.io/library/postgres:18-alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -2128,6 +2141,8 @@ jq -n '
 ' > "$POSTGRES_GUARD_FIXTURES/previous.json"
 jq '.services.postgres.healthcheck.test = ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]' \
   "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json"
+cp "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" \
+  "$POSTGRES_GUARD_FIXTURES/new-previous.json"
 jq '.services.postgres.image = "postgres:19-alpine"' \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/image-change.json"
 jq '.services.postgres.volumes[0].source = "replacement-pgdata"' \
@@ -2138,33 +2153,61 @@ jq '.networks.backend.name = "replacement-backend"' \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/network-change.json"
 cat > "$POSTGRES_GUARD_TEST" <<'BASH'
 set -Eeuo pipefail
+source "$POSTGRES_BASELINE_FUNCTIONS"
 source "$POSTGRES_GUARD_FUNCTION"
 TMP_DIR="$POSTGRES_GUARD_FIXTURES/tmp"
 mkdir -p "$TMP_DIR"
 DEMO_REPO_ROOT="$POSTGRES_GUARD_FIXTURES/repo"
-PREV_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-PREVIOUS_RENDER="$POSTGRES_GUARD_FIXTURES/previous.json"
-PREVIOUS_HASH=$(printf '1%.0s' {1..64})
+DEMO_STATE_DIR="$POSTGRES_GUARD_FIXTURES/state"
+DEMO_POSTGRES_CONFIG_BASELINE_FILE="$DEMO_STATE_DIR/postgres-config-baseline.sha"
+mkdir -p "$DEMO_STATE_DIR"
+OLD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+NEW_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+PREV_SHA=$OLD_SHA
+OLD_HASH=$(printf '1%.0s' {1..64})
+NEW_HASH=$(printf '2%.0s' {1..64})
 TARGET_HASH=$(printf '2%.0s' {1..64})
 DRIFT_HASH=$(printf '3%.0s' {1..64})
-LIVE_HASH=$PREVIOUS_HASH
+LIVE_HASH=$OLD_HASH
 demo_fail() { printf 'fixture failure: %s\n' "$1" >&2; return 1; }
+chown() { :; }
+stat() {
+  local output
+  output=$(command stat "$@") || return
+  if [[ "$*" == *'%u:%a'* ]]; then output="0:${output#*:}"; fi
+  printf '%s\n' "$output"
+}
 git() {
   case "$*" in
-    "-C $DEMO_REPO_ROOT show $PREV_SHA:docker-compose.yml") printf 'services: {}\n' ;;
-    "-C $DEMO_REPO_ROOT show $PREV_SHA:deploy/teagram-demo/postgresql.conf")
+    "-C $DEMO_REPO_ROOT show $OLD_SHA:docker-compose.yml") printf 'old-baseline\n' ;;
+    "-C $DEMO_REPO_ROOT show $NEW_SHA:docker-compose.yml") printf 'new-baseline\n' ;;
+    "-C $DEMO_REPO_ROOT show $OLD_SHA:deploy/teagram-demo/postgresql.conf"|\
+    "-C $DEMO_REPO_ROOT show $NEW_SHA:deploy/teagram-demo/postgresql.conf")
       cat "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf"
       ;;
     *) return 1 ;;
   esac
 }
 demo_compose_with_file() {
-  local compose_file="$1"
+  local compose_file="$1" baseline
   shift
   [[ "$compose_file" == "$TMP_DIR/previous-docker-compose.yml" ]] || return 1
+  baseline=$(<"$compose_file")
   case "$*" in
-    'config --format json') cat "$PREVIOUS_RENDER" ;;
-    'config --hash postgres') printf 'postgres %s\n' "$PREVIOUS_HASH" ;;
+    'config --format json')
+      case "$baseline" in
+        old-baseline) cat "$POSTGRES_GUARD_FIXTURES/previous.json" ;;
+        new-baseline) cat "$POSTGRES_GUARD_FIXTURES/new-previous.json" ;;
+        *) return 1 ;;
+      esac
+      ;;
+    'config --hash postgres')
+      case "$baseline" in
+        old-baseline) printf 'postgres %s\n' "$OLD_HASH" ;;
+        new-baseline) printf 'postgres %s\n' "$NEW_HASH" ;;
+        *) return 1 ;;
+      esac
+      ;;
     *) return 1 ;;
   esac
 }
@@ -2173,6 +2216,20 @@ demo_require_postgres_configuration_current \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" \
   > "$POSTGRES_GUARD_FIXTURES/accepted.log"
 grep -Fq 'healthcheck-only' "$POSTGRES_GUARD_FIXTURES/accepted.log"
+[[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" ]] || {
+  printf 'first healthcheck-only rollout did not preserve the applied PostgreSQL baseline\n' >&2
+  exit 1
+}
+
+PREV_SHA=$NEW_SHA
+demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" \
+  > "$POSTGRES_GUARD_FIXTURES/second-rollout.log"
+grep -Fq 'healthcheck-only' "$POSTGRES_GUARD_FIXTURES/second-rollout.log"
+[[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" ]] || {
+  printf 'second rollout advanced the PostgreSQL baseline before maintenance\n' >&2
+  exit 1
+}
 
 for changed_config in image-change volume-change volume-name-change network-change; do
   if demo_require_postgres_configuration_current \
@@ -2203,8 +2260,15 @@ fi
 
 demo_require_postgres_configuration_current \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$TARGET_HASH"
+
+demo_write_postgres_config_baseline "$NEW_SHA"
+[[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$NEW_SHA" ]] || {
+  printf 'maintenance did not advance the applied PostgreSQL baseline\n' >&2
+  exit 1
+}
 BASH
 env POSTGRES_GUARD_FUNCTION="$POSTGRES_GUARD_FUNCTION" \
+  POSTGRES_BASELINE_FUNCTIONS="$POSTGRES_BASELINE_FUNCTIONS" \
   POSTGRES_GUARD_FIXTURES="$POSTGRES_GUARD_FIXTURES" \
   bash "$POSTGRES_GUARD_TEST"
 

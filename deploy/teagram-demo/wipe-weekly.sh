@@ -32,6 +32,10 @@ else
   exec 9> "$LOCK_PATH"
   flock -x 9
 fi
+POSTGRES_CONFIG_BASELINE_SHA=$(git -C "$DEMO_REPO_ROOT" rev-parse HEAD) ||
+  demo_fail 'current PostgreSQL configuration revision could not be read'
+[[ "$POSTGRES_CONFIG_BASELINE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+  demo_fail 'current PostgreSQL configuration revision is invalid'
 
 TMP_DIR=$(mktemp -d "$DEMO_STATE_DIR/wipe.XXXXXXXX")
 chmod 0700 "$TMP_DIR"
@@ -117,6 +121,7 @@ demo_compose stop edge haproxy "$ACTIVE_SERVER" turnstile-egress
 # Compose healthcheck metadata changes require a new PostgreSQL container.
 # Apply them only in this database maintenance window, after public traffic is stopped.
 demo_compose up -d --wait --wait-timeout 120 postgres
+demo_write_postgres_config_baseline "$POSTGRES_CONFIG_BASELINE_SHA"
 demo_prune_deploy_backups
 demo_compose exec -T postgres dropdb -U postgres --if-exists teagram </dev/null
 demo_compose exec -T postgres createdb -U postgres teagram </dev/null

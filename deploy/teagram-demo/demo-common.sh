@@ -60,6 +60,7 @@ DEMO_SEED_OWNER_USERNAME="demo_seed_owner"
 DEMO_IMAGE_REPOSITORY="ghcr.io/teagramhq/teagram-server-demo"
 DEMO_ACTIVE_RELEASE_FILE="$DEMO_STATE_DIR/active-release.json"
 DEMO_TAILNET_ENABLED_FILE="$DEMO_STATE_DIR/tailnet-enabled"
+DEMO_POSTGRES_CONFIG_BASELINE_FILE="$DEMO_STATE_DIR/postgres-config-baseline.sha"
 DEMO_TAILNET_COMPOSE_FILE="$DEMO_SCRIPT_DIR/teagram-dev-tailnet.compose.yaml"
 DEMO_TAILNET_ORIGIN="https://teagram-dev.tailaa4918.ts.net"
 demo_fail() {
@@ -133,6 +134,56 @@ demo_persist_tailnet_enabled() {
   if ! mv -f -- "$temporary" "$DEMO_TAILNET_ENABLED_FILE"; then
     rm -f -- "$temporary"
     demo_fail 'tailnet setting could not be installed'
+    return 1
+  fi
+}
+
+demo_read_postgres_config_baseline() {
+  local baseline_sha
+
+  [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" &&
+    -f "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" && ! -L "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" &&
+    "$(stat -c '%u:%a' "$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == '0:600' ]] || {
+    demo_fail 'PostgreSQL configuration baseline is missing, unsafe, or has invalid permissions'
+    return 1
+  }
+  baseline_sha=$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE") || {
+    demo_fail 'PostgreSQL configuration baseline could not be read'
+    return 1
+  }
+  [[ "$baseline_sha" =~ ^[0-9a-f]{40}$ ]] || {
+    demo_fail 'PostgreSQL configuration baseline revision is invalid'
+    return 1
+  }
+  printf '%s\n' "$baseline_sha"
+}
+
+demo_write_postgres_config_baseline() {
+  local baseline_sha="${1:-}" temporary
+
+  [[ "$baseline_sha" =~ ^[0-9a-f]{40}$ ]] || {
+    demo_fail 'PostgreSQL configuration baseline revision is invalid'
+    return 1
+  }
+  [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" &&
+    ! -L "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" && -d "$DEMO_STATE_DIR" &&
+    ( ! -e "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" || -f "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" ) ]] || {
+    demo_fail 'PostgreSQL configuration baseline path is unsafe'
+    return 1
+  }
+  if ! temporary=$(mktemp "$DEMO_STATE_DIR/.postgres-config-baseline.XXXXXXXX"); then
+    demo_fail 'PostgreSQL configuration baseline could not be staged'
+    return 1
+  fi
+  if ! printf '%s\n' "$baseline_sha" > "$temporary" ||
+    ! chown root:root "$temporary" || ! chmod 0600 "$temporary"; then
+    rm -f -- "$temporary"
+    demo_fail 'PostgreSQL configuration baseline could not be written securely'
+    return 1
+  fi
+  if ! mv -f -- "$temporary" "$DEMO_POSTGRES_CONFIG_BASELINE_FILE"; then
+    rm -f -- "$temporary"
+    demo_fail 'PostgreSQL configuration baseline could not be installed'
     return 1
   fi
 }

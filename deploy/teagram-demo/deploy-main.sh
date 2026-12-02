@@ -179,18 +179,24 @@ demo_require_postgres_configuration_current() {
   local previous_compose="$TMP_DIR/previous-docker-compose.yml"
   local previous_render="$TMP_DIR/previous-docker-compose.json"
   local previous_postgresql_config="$TMP_DIR/previous-postgresql.conf"
-  local previous_hash
+  local baseline_sha previous_hash baseline_missing=0
 
   [[ "$target_hash" =~ ^[0-9a-f]{64}$ && "$live_hash" =~ ^[0-9a-f]{64}$ ]] || {
     demo_fail 'PostgreSQL Compose hash is invalid'
     return 1
   }
   [[ "$target_hash" == "$live_hash" ]] && return 0
-  [[ "$PREV_SHA" =~ ^[0-9a-f]{40}$ ]] || {
-    demo_fail 'previous deployment revision is unavailable for PostgreSQL comparison'
-    return 1
-  }
-  git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:docker-compose.yml" > "$previous_compose" || {
+  if [[ -e "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" || -L "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" ]]; then
+    baseline_sha=$(demo_read_postgres_config_baseline) || return 1
+  else
+    baseline_sha="$PREV_SHA"
+    [[ "$baseline_sha" =~ ^[0-9a-f]{40}$ ]] || {
+      demo_fail 'previous deployment revision is unavailable for PostgreSQL comparison'
+      return 1
+    }
+    baseline_missing=1
+  fi
+  git -C "$DEMO_REPO_ROOT" show "$baseline_sha:docker-compose.yml" > "$previous_compose" || {
     demo_fail 'previous PostgreSQL Compose configuration is unavailable'
     return 1
   }
@@ -204,10 +210,10 @@ demo_require_postgres_configuration_current() {
     return 1
   }
   [[ "$previous_hash" =~ ^[0-9a-f]{64}$ && "$live_hash" == "$previous_hash" ]] || {
-    demo_fail 'running PostgreSQL Compose settings differ from the previous deployment'
+    demo_fail 'running PostgreSQL Compose settings differ from the last applied configuration'
     return 1
   }
-  git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:deploy/teagram-demo/postgresql.conf" > "$previous_postgresql_config" || {
+  git -C "$DEMO_REPO_ROOT" show "$baseline_sha:deploy/teagram-demo/postgresql.conf" > "$previous_postgresql_config" || {
     demo_fail 'previous PostgreSQL configuration file is unavailable'
     return 1
   }
@@ -225,7 +231,10 @@ demo_require_postgres_configuration_current() {
     demo_fail 'PostgreSQL Compose settings changed; handle database image or volume migrations separately'
     return 1
   }
-  printf 'demo PostgreSQL change is healthcheck-only; database image, environment, volumes, backend network, and PostgreSQL configuration file match the previous deployment\n'
+  if (( baseline_missing == 1 )); then
+    demo_write_postgres_config_baseline "$baseline_sha" || return 1
+  fi
+  printf 'demo PostgreSQL change is healthcheck-only; database image, environment, volumes, backend network, and PostgreSQL configuration file match the last applied configuration\n'
 }
 
 demo_restore_legacy_edge_after_rollback() {
