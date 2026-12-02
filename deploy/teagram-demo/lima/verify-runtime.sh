@@ -316,7 +316,7 @@ check_service() {
       if [[ $health != unhealthy ]]; then
         fail "$service" "expected isolated tunnel to remain not-ready, got $health"
       else
-        readiness=expected-not-ready
+        readiness='expected-not-ready'
       fi
     elif [[ $health != healthy ]]; then
       fail "$service" "expected healthy, got $health"

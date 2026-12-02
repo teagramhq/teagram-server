@@ -418,6 +418,7 @@ required_startup = [
     "--rendered-compose",
     "--expected-blob-source",
     "--key-volume-metadata",
+    "--validate-only",
     "ci-tunnel-fixture.conf",
     "http://ci-tunnel-proxy:8080/healthz",
     "CI tunnel connector /healthz",
@@ -459,6 +460,8 @@ if any(value in startup for value in (
     'chmod 0777 "$TMP_DIR/blob-data"',
 )):
     raise SystemExit("Lima memory fixtures must preserve production secret and blob ownership")
+if 'blob-mode-state.py" authority' in startup:
+    raise SystemExit("Lima bind fixture must use its test-only validator, not production authority")
 if (
     "create_initial_authority" not in fixture_writer
     or "validate_published_fixture" not in fixture_writer

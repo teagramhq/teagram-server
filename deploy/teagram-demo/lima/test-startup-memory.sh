@@ -376,9 +376,12 @@ python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --rendered-compose "$TMP_DIR/rendered-compose.json" \
   --expected-blob-source "$TMP_DIR/blob-data" \
   --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
-python3 "$FIXTURE_ROOT/deploy/teagram-demo/blob-mode/blob-mode-state.py" authority \
-  --state-dir "$FIXTURE_ROOT/.state/blob-mode" \
-  --report-root "$FIXTURE_ROOT/.state/teagram-demo/reports" >/dev/null
+python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --validate-only \
+  --checkout "$FIXTURE_ROOT" \
+  --rendered-compose "$TMP_DIR/rendered-compose.json" \
+  --expected-blob-source "$TMP_DIR/blob-data" \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null
 
 start_event_monitor() {
   local started_at=$1 deadline
