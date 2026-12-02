@@ -21,6 +21,7 @@ MIN_HEADROOM_BYTES=$((2 * 1024 * 1024))
 MIN_AVAILABLE_KIB=$((100 * 1024))
 READY_TIMEOUT_SECONDS=${TEAGRAM_DEMO_TEST_READY_TIMEOUT_SECONDS:-180}
 OMIT_CLOUDFLARED=${TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED:-0}
+SAMPLE=${TEAGRAM_DEMO_MEMORY_SAMPLE:-end-of-start}
 RUNTIME_DEADLINE_SECONDS=$((SECONDS + READY_TIMEOUT_SECONDS))
 READY_POLL_SECONDS=2
 failures=0
@@ -30,7 +31,9 @@ READINESS_FAILURE=''
 # The post-deploy check on lima, which never sets this, still requires it healthy.
 if [[ $OMIT_CLOUDFLARED != 0 && $OMIT_CLOUDFLARED != 1 ]] \
   || [[ $OMIT_CLOUDFLARED == 1 \
-    && ( $SCENARIO != first-start && $SCENARIO != runtime-test \
+    && ( $SCENARIO != first-start && $SCENARIO != after-seed \
+      && $SCENARIO != after-reseed && $SCENARIO != after-idle-3600s \
+      && $SCENARIO != runtime-test \
       || -z ${TEAGRAM_DEMO_TEST_RUNTIME_FIXTURE:-} ) ]]; then
   printf 'FAIL runtime-readiness: invalid test-only cloudflared omission\n'
   exit 1
@@ -331,8 +334,8 @@ check_service() {
   if ((headroom < MIN_HEADROOM_BYTES)); then
     fail "$service" "peak=$peak bytes unreclaimable=$unreclaimable bytes limit=$limit_bytes bytes headroom=$headroom bytes; need at least 2097152 bytes"
   fi
-  printf 'scenario=%s sample=end-of-start service=%s status=%s health=%s peak=%s bytes unreclaimable=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s OOMKilled=%s\n' \
-    "$SCENARIO" "$service" "$status" "$health" "$peak" "$unreclaimable" "$limit_bytes" "$headroom" "$oom_kill" "$oom_killed"
+  printf 'scenario=%s sample=%s service=%s status=%s health=%s peak=%s bytes unreclaimable=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s OOMKilled=%s\n' \
+    "$SCENARIO" "$SAMPLE" "$service" "$status" "$health" "$peak" "$unreclaimable" "$limit_bytes" "$headroom" "$oom_kill" "$oom_killed"
 }
 
 if ! command -v docker >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1 \

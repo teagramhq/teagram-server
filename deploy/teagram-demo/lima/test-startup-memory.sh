@@ -4,6 +4,20 @@ umask 077
 
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -P "$SCRIPT_DIR/../../.." && pwd)
+MODE=first-start
+case "${1:-}" in
+  '') ;;
+  --reseed) MODE=reseed ;;
+  --idle-soak) MODE=idle-soak ;;
+  *)
+    printf 'usage: %s [--reseed|--idle-soak]\n' "${0##*/}" >&2
+    exit 2
+    ;;
+esac
+(( $# <= 1 )) || {
+  printf 'usage: %s [--reseed|--idle-soak]\n' "${0##*/}" >&2
+  exit 2
+}
 BUSYBOX_IMAGE=${BUSYBOX_IMAGE:-ghcr.io/teagramhq/teagram-server-busybox:1.37@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e}
 PROJECT="teagram-lima-memory-$(date +%s)-$$-${RANDOM}"
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/teagram-lima-memory.XXXXXX")
@@ -41,6 +55,9 @@ compose() {
     --file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.yaml"
     --file "$TMP_DIR/override.yaml"
   )
+  if [[ -f $TMP_DIR/seed-override.yaml ]]; then
+    compose_args+=(--file "$TMP_DIR/seed-override.yaml")
+  fi
   if [[ -n "${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" ]]; then
     # The shared fallback includes services outside this Lima stack.
     compose_args+=(--file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.hub-fallback.yml")
@@ -340,10 +357,12 @@ start_event_monitor() {
 }
 
 verify_scenario() {
-  local scenario=$1
+  local scenario=$1 sample=end-of-start
+  [[ $scenario == first-start ]] || sample=$scenario
   printf '\nLima cgroup memory checkpoint: %s\n' "$scenario" | tee -a "$REPORT_FILE"
   TEAGRAM_DEMO_COMPOSE_PROJECT_NAME="$PROJECT" \
     TEAGRAM_DEMO_MEMORY_SCENARIO="$scenario" \
+    TEAGRAM_DEMO_MEMORY_SAMPLE="$sample" \
     TEAGRAM_DEMO_LIMA_ENV_FILE="$TMP_DIR/lima.env" \
     TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
     TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE="$EVENT_START_FILE" \
@@ -384,9 +403,84 @@ verify_migration_probe() {
   verify_migration_probe_line "$line" | tee -a "$REPORT_FILE"
 }
 
+prepare_seed_fixture() {
+  export DEMO_SEED_SECRET_DIR="$SECRETS_DIR"
+  export DEMO_TURNSTILE_QA_BYPASS_FILE="$SECRETS_DIR/turnstile-qa-bypass-token"
+  export DEMO_SEED_PASSWORD_FILE="$SECRETS_DIR/seed-owner-password"
+  export DEMO_SEED_OWNER_SESSION_FILE="$SECRETS_DIR/seed-owner.session"
+  export DEMO_SEED_ACCOUNT_DIR="$SECRETS_DIR/demo-accounts"
+  export DEMO_SEED_OWNER_MARKER="$SECRETS_DIR/seed-owner-created"
+
+  demo_seed_owner_admin_command() {
+    local active_server=$1
+    shift
+    compose exec -T --user 0:65532 "$active_server" \
+      /usr/local/bin/teagramd admin "$@"
+  }
+
+  compose exec -T teagramd /usr/local/bin/teagramd client-config \
+    > "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
+  chown root:root "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
+  chmod 0644 "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
+  demo_prepare_seed_owner "$TMP_DIR"
+
+  cat > "$TMP_DIR/seed-override.yaml" <<YAML
+services:
+  demo-seed:
+    image: teagramd:local
+    profiles: [memory-test]
+    entrypoint: ["/usr/local/bin/demo-seed"]
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: "0.5"
+    pids_limit: 128
+    environment:
+      GOMAXPROCS: "1"
+      GOMEMLIMIT: 192MiB
+      TG_DEMO_GENERAL_CHAT_ENABLED: "true"
+    volumes:
+      - type: bind
+        source: $FIXTURE_ROOT/.state/teagram-demo/public-client/client
+        target: /run/teagram-demo/client.json
+        read_only: true
+      - type: bind
+        source: $SECRETS_DIR/seed-owner-password
+        target: /run/secrets/seed-owner-password
+        read_only: true
+      - type: bind
+        source: $SECRETS_DIR/seed-owner.session
+        target: /run/secrets/seed-owner.session
+      - type: bind
+        source: $SECRETS_DIR/demo-accounts
+        target: /run/secrets/demo-accounts
+    networks: [backend]
+YAML
+  compose config --quiet
+}
+
+run_demo_seed() {
+  local phase=$1 started=$SECONDS status=0
+  printf 'Starting demo-seed phase=%s\n' "$phase" | tee -a "$REPORT_FILE"
+  if compose --profile memory-test run --rm --no-deps --pull never demo-seed \
+    --seed --endpoint teagramd:2443 --owner-username demo_seed_owner; then
+    printf 'Completed demo-seed phase=%s elapsed_seconds=%s\n' \
+      "$phase" "$((SECONDS - started))" | tee -a "$REPORT_FILE"
+  else
+    status=$?
+    printf 'Failed demo-seed phase=%s elapsed_seconds=%s exit=%s\n' \
+      "$phase" "$((SECONDS - started))" "$status" | tee -a "$REPORT_FILE"
+    return "$status"
+  fi
+}
+
 cat > "$REPORT_FILE" <<REPORT
 Lima full-stack cgroup memory report
 revision=${TEAGRAMD_SOURCE_REVISION:-$(git -C "$REPO_ROOT" rev-parse HEAD)}
+mode=$MODE
 project=$PROJECT
 REPORT
 chmod 0644 "$REPORT_FILE"
@@ -400,5 +494,33 @@ probe_frontdoor
 verify_scenario first-start
 verify_migration_probe
 
-printf 'Lima full-stack first start, OOM, and memory checks passed\n' \
-  | tee -a "$REPORT_FILE"
+case "$MODE" in
+  first-start)
+    printf 'Lima full-stack first start, OOM, and memory checks passed\n' \
+      | tee -a "$REPORT_FILE"
+    ;;
+  reseed)
+    prepare_seed_fixture
+    run_demo_seed initial
+    probe_frontdoor
+    verify_scenario after-seed
+    run_demo_seed reseed
+    probe_frontdoor
+    verify_scenario after-reseed
+    printf 'Lima full-stack reseed, OOM, and memory checks passed\n' \
+      | tee -a "$REPORT_FILE"
+    ;;
+  idle-soak)
+    prepare_seed_fixture
+    run_demo_seed initial
+    probe_frontdoor
+    verify_scenario after-seed
+    printf 'Starting Lima idle soak seconds=3600\n' | tee -a "$REPORT_FILE"
+    sleep 3600
+    printf 'Completed Lima idle soak seconds=3600\n' | tee -a "$REPORT_FILE"
+    probe_frontdoor
+    verify_scenario after-idle-3600s
+    printf 'Lima full-stack one-hour idle soak, OOM, and memory checks passed\n' \
+      | tee -a "$REPORT_FILE"
+    ;;
+esac

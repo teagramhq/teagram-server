@@ -3711,10 +3711,9 @@ jobs:
       - check-sticker-license
     if: ${{ !cancelled() && needs.check-sticker-license.result == 'success' }}
     runs-on: ubuntu-26.04
-    # The image build plus RustFS and media verification, which is the slow part
-    # at roughly a minute; this only catches a hang before it
-    # burns six hours.
-    timeout-minutes: 30
+    # The reseed probe includes first start and runs demo-seed twice. Each
+    # invocation has a 15-minute context deadline.
+    timeout-minutes: 75
 
     # Same reason as the build-server-image job: the cache backend is the Actions API, and a
     # job-level block replaces the workflow-level contents: read entirely.
@@ -3797,40 +3796,40 @@ jobs:
           test "$revision" = "$TEAGRAMD_SOURCE_REVISION" \
             || { echo "Compose image revision label is '$revision'"; exit 1; }
 
-      - name: Verify Lima full-stack memory headroom
-        timeout-minutes: 10
+      - name: Verify Lima startup and reseed memory headroom
+        timeout-minutes: 45
         env:
-          LIMA_STARTUP_MEMORY_REPORT: ${{ runner.temp }}/lima-full-stack-memory.txt
+          LIMA_STARTUP_MEMORY_REPORT: ${{ runner.temp }}/lima-reseed-memory.txt
         run: |
           if sudo -n env "PATH=$PATH" \
             "TEAGRAM_COMPOSE_HUB_FALLBACK_FILE=${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" \
             BUSYBOX_IMAGE="$BUSYBOX_IMAGE" \
             LIMA_STARTUP_MEMORY_REPORT="$LIMA_STARTUP_MEMORY_REPORT" \
             TEAGRAMD_SOURCE_REVISION="$TEAGRAMD_SOURCE_REVISION" \
-            bash deploy/teagram-demo/lima/test-startup-memory.sh; then
+            bash deploy/teagram-demo/lima/test-startup-memory.sh --reseed; then
             status=0
           else
             status=$?
           fi
           exit "$status"
 
-      - name: Add Lima memory report to the job summary
+      - name: Add Lima startup and reseed memory report to the job summary
         if: always()
         run: |
-          if [[ -f "$RUNNER_TEMP/lima-full-stack-memory.txt" ]]; then
+          if [[ -f "$RUNNER_TEMP/lima-reseed-memory.txt" ]]; then
             {
-              printf '%s\n\n' '## Lima full-stack cgroup memory report' '```text'
-              cat "$RUNNER_TEMP/lima-full-stack-memory.txt"
+              printf '%s\n\n' '## Lima startup and reseed cgroup memory report' '```text'
+              cat "$RUNNER_TEMP/lima-reseed-memory.txt"
               printf '%s\n' '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload Lima memory report
+      - name: Upload Lima startup and reseed memory report
         if: always()
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: lima-memory-report
-          path: ${{ runner.temp }}/lima-full-stack-memory.txt
+          name: lima-reseed-memory
+          path: ${{ runner.temp }}/lima-reseed-memory.txt
           if-no-files-found: warn
           retention-days: 30
 

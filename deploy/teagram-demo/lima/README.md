@@ -17,8 +17,8 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `deploy-access-threat-model.md` | Key custody and revocation, forced-command effects, listener isolation, and recovery for root SSH deployment access. |
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
-| `test-startup-memory.sh` | Starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, checks the edge `/healthz` from the Compose network, and records each service's cgroup peak and end-of-start unreclaimable memory, limit, headroom, and OOM state.  It starts everything except cloudflared, which cannot hold a connected tunnel offline. |
-| `verify-runtime.sh` | Read-only post-start check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, any `oom_kill`, end-of-start headroom against unreclaimable memory (anon, shmem and kernel from `memory.stat`) with the raw cgroup peak printed beside it, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
+| `test-startup-memory.sh` | By default, starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, checks the edge `/healthz` from the Compose network, and records each service's cgroup peak and end-of-start unreclaimable memory, limit, headroom, and OOM state. `--reseed` measures a repeated demo seed; `--idle-soak` seeds once and waits exactly one hour before the final sample. CI omits cloudflared because its tunnel cannot be connected with test credentials. |
+| `verify-runtime.sh` | Read-only checkpoint check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, any `oom_kill`, headroom against unreclaimable memory (anon, shmem and kernel from `memory.stat`) with the raw cgroup peak printed beside it, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
 | `record-oom-events.sh` | Starts the Docker event recorder before Compose and waits for its unique internal-network sentinel event before allowing startup. |
 | `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
 | `oom-event-monitor-control.py` | Uses Linux pidfds and a per-recorder token to inspect or stop the OOM event monitor without signaling a recycled PID. |
@@ -162,7 +162,22 @@ and still catches a recovered OOM-killed container after Docker clears its
 current `OOMKilled` state.
 
 The migration sample in the table completed successfully in CI before the
-enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The `test: compose` job starts the pinned full stack with digest-pinned Lima images and records each service's first-start cgroup peak, unreclaimable memory, limit and headroom, plus the migration values. It leaves cloudflared out: that container exits when it cannot reach Cloudflare, so CI cannot hold it connected. Its memory evidence is the production sample above, and `verify-runtime.sh` on lima requires the connected connector to be healthy after deploy. The job fails on any OOM kill or less than 2 MiB of headroom for a long-running service or migration, and uploads the raw report. Reseed and one-hour idle measurements are tracked separately (MAIN-4804).
+enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The `test: compose` job starts the pinned full stack with digest-pinned Lima images and records each service's first-start cgroup peak, unreclaimable memory, limit and headroom, plus the migration values. It leaves cloudflared out: that container exits when it cannot reach Cloudflare, so CI cannot hold it connected. Its memory evidence is the production sample above, and `verify-runtime.sh` on lima requires the connected connector to be healthy after deploy. The job fails on any OOM kill or less than 2 MiB of headroom for a long-running service or migration, and uploads the raw report.
+
+The `test: compose` job checks first start and migration, then seeds and
+reseeds the running stack and records the post-reseed checkpoint.
+`.github/workflows/lima-memory-soak.yml`
+dispatches the same probe with a one-hour idle period and reports the final
+checkpoint. Both use the same headroom calculation and fail on any `oom_kill`.
+The earlier `test: compose` step on PR head
+[`0b510382`](https://github.com/teagramhq/teagram-server/actions/runs/46768144956/job/143074518505)
+completed first-start checks at 23:20:11Z, then created the `demo-seed` run at
+23:20:15Z. Its ten-minute Actions step ended at 23:29:40Z, before
+`cmd/demo-seed`'s 15-minute context deadline could return a result. The outer
+step timeout, rather than a reported OOM or memory-limit failure, explains why
+that run ended without a seed result. The reseed step now has room for both
+15-minute seed calls. The measured reseed and idle figures will be added with
+their CI run links after both jobs complete.
 
 ## Blobs
 

@@ -559,6 +559,24 @@ if any(value not in migration_probe for value in required_migration_probe):
     raise SystemExit("Lima migration probe must sample unreclaimable memory during Atlas and retain raw peak")
 if "verify_migration_probe_line" not in startup or "headroom >= 2 * 1024 * 1024" not in memory_gate:
     raise SystemExit("Lima startup memory check must apply the tested migration memory gate")
+if "MODE=first-start" not in startup or 'case "$MODE" in' not in startup:
+    raise SystemExit("Lima memory probe must keep first-start as its default scenario")
+first_start_scenario = re.search(
+    r'(?ms)^case "\$MODE" in\n  first-start\)\n(?P<body>.*?)(?=^  reseed\))',
+    startup,
+)
+if first_start_scenario is None or "run_demo_seed" in first_start_scenario.group("body"):
+    raise SystemExit("the first-start gate must not run demo-seed")
+for value in (
+    "compose --profile memory-test run --rm --no-deps --pull never demo-seed",
+    "run_demo_seed initial",
+    "run_demo_seed reseed",
+    "verify_scenario after-reseed",
+    "sleep 3600",
+    "verify_scenario after-idle-3600s",
+):
+    if value not in startup:
+        raise SystemExit(f"Lima reseed and idle probes omit {value}")
 haproxy = re.search(r"(?ms)^  haproxy:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", lima_compose)
 if haproxy is None or "    depends_on:\n      teagramd:\n        condition: service_started" not in haproxy.group("body"):
     raise SystemExit("Lima HAProxy must start after teagramd to keep its startup health gate valid")
@@ -595,14 +613,32 @@ if job is None:
     raise SystemExit("CI must define the Compose test job for Lima full-stack memory checks")
 job_body = job.group("body")
 step = re.search(
-    r"(?ms)^      - name: Verify Lima full-stack memory headroom\n"
+    r"(?ms)^      - name: Verify Lima startup and reseed memory headroom\n"
     r"(?P<body>.*?)(?=^      - name: |\Z)",
     job_body,
 )
-if step is None or "bash deploy/teagram-demo/lima/test-startup-memory.sh" not in step.group("body"):
-    raise SystemExit("CI Compose test job must run the full-stack Lima memory check")
-if job_body.find("name: Build image") > job_body.find("name: Verify Lima full-stack memory headroom"):
+if step is None or "bash deploy/teagram-demo/lima/test-startup-memory.sh --reseed" not in step.group("body"):
+    raise SystemExit("CI Compose test job must run the full-stack Lima startup and reseed memory checks")
+if job_body.find("name: Build image") > job_body.find("name: Verify Lima startup and reseed memory headroom"):
     raise SystemExit("Lima full-stack memory check must reuse the image built in test-compose")
+if "timeout-minutes: 45" not in step.group("body") or "timeout-minutes: 75" not in job_body:
+    raise SystemExit("Lima startup and reseed need a 45-minute step and a 75-minute Compose job budget")
+soak_workflow_path = Path(sys.argv[6]).with_name("lima-memory-soak.yml")
+if not soak_workflow_path.exists():
+    raise SystemExit("Lima one-hour memory soak workflow is missing")
+soak_workflow = soak_workflow_path.read_text(encoding="utf-8")
+for value in (
+    "workflow_dispatch:",
+    "      issue:",
+    "        required: true",
+    "    name: 'test: lima-memory-soak'",
+    "timeout-minutes: 120",
+    "timeout-minutes: 100",
+    "bash deploy/teagram-demo/lima/test-startup-memory.sh --idle-soak",
+    "name: lima-memory-soak-${{ github.run_id }}",
+):
+    if value not in soak_workflow:
+        raise SystemExit(f"Lima one-hour dispatch workflow omits {value}")
 for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
     if service not in runtime:
         raise SystemExit(f"Lima runtime memory verification omits {service}")
@@ -610,14 +646,10 @@ if "ONE_SHOT_SERVICES=(migrate)" not in runtime:
     raise SystemExit("Lima runtime memory verification omits the migration one-shot service")
 if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SCENARIO" not in runtime:
     raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
-if "sample=end-of-start" not in runtime:
-    raise SystemExit("Lima runtime headroom report must identify its end-of-start sample")
+if "SAMPLE=${TEAGRAM_DEMO_MEMORY_SAMPLE:-end-of-start}" not in runtime or "sample=%s service=%s" not in runtime:
+    raise SystemExit("Lima runtime headroom report must label each end-of-checkpoint sample")
 if "historical full-stack first start with a" not in readme or "does not describe the current 49 MiB cap" not in readme:
     raise SystemExit("Lima memory README must label the 56 MiB first-start evidence as historical")
-if any(value in startup for value in ("demo-seed", "after-reseed", "IDLE_SECONDS")):
-    raise SystemExit("Lima required memory probe must stop at first start; reseed and soak live elsewhere")
-if Path(sys.argv[6]).with_name("lima-memory-soak.yml").exists():
-    raise SystemExit("Lima memory soak workflow does not belong to the first-start probe")
 if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
     raise SystemExit("Lima memory report must stay readable by the summary and upload steps")
 if "test: compose` job starts the pinned full stack" not in readme:
@@ -1452,6 +1484,7 @@ run_migration_memory_gate_cases() {
 
 run_verify_runtime_case() {
   local scenario=$1 expected=$2 available_kib=${3:-200000} timeout_seconds=${4:-180}
+  local memory_scenario=${5:-runtime-test} memory_sample=${6:-end-of-start}
   local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS omit_cloudflared=0
   prepare_runtime_memory_fixture "$scenario" "$available_kib"
   [[ $scenario != runtime-cloudflared-omitted ]] || omit_cloudflared=1
@@ -1468,7 +1501,8 @@ run_verify_runtime_case() {
     TEAGRAM_DEMO_TEST_EVENT_MONITOR_CONTROL="$RUNTIME_EVENT_MONITOR_CONTROL" \
     TEAGRAM_DEMO_TEST_READY_TIMEOUT_SECONDS="$timeout_seconds" \
     TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED="$omit_cloudflared" \
-    TEAGRAM_DEMO_MEMORY_SCENARIO=runtime-test \
+    TEAGRAM_DEMO_MEMORY_SCENARIO="$memory_scenario" \
+    TEAGRAM_DEMO_MEMORY_SAMPLE="$memory_sample" \
     TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
     "$SCRIPT_DIR/verify-runtime.sh" > "$output" 2>&1; then
     status=0
@@ -1476,7 +1510,7 @@ run_verify_runtime_case() {
     status=$?
   fi
   if [[ $scenario == runtime-pass ]]; then
-    if ((status == 0)) && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
+    if ((status == 0)) && grep -Fq "Lima runtime memory check passed scenario=$memory_scenario" "$output"; then
       ok 'verify-runtime accepts healthy services with sufficient memory headroom'
     else
       not_ok 'verify-runtime accepts healthy services with sufficient memory headroom'
@@ -1485,16 +1519,17 @@ run_verify_runtime_case() {
   elif [[ $scenario == runtime-cloudflared-omitted ]]; then
     if ((status == 0)) && ! grep -Fq 'service=cloudflared ' "$output" \
       && grep -Fq 'service=edge ' "$output" \
-      && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
-      ok 'verify-runtime leaves cloudflared out only when the CI start omits it'
+      && grep -Fq "Lima runtime memory check passed scenario=$memory_scenario" "$output" \
+      && grep -Fq "scenario=$memory_scenario sample=$memory_sample service=edge" "$output"; then
+      ok "verify-runtime records the $memory_scenario checkpoint without cloudflared"
     else
-      not_ok 'verify-runtime leaves cloudflared out only when the CI start omits it'
+      not_ok "verify-runtime records the $memory_scenario checkpoint without cloudflared"
       cat "$output" >&2
     fi
   elif [[ $scenario == runtime-cache-filled-peak ]]; then
     if ((status == 0)) && grep -Fq 'service=postgres ' "$output" \
       && grep -Fq 'peak=51380224 bytes unreclaimable=22478848 bytes limit=51380224 bytes headroom=28901376 bytes' "$output" \
-      && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
+      && grep -Fq "Lima runtime memory check passed scenario=$memory_scenario" "$output"; then
       ok 'verify-runtime includes anon, kernel, and shmem in cache-filled cgroup headroom'
     else
       not_ok 'verify-runtime includes anon, kernel, and shmem in cache-filled cgroup headroom'
@@ -1653,6 +1688,9 @@ run_migration_memory_gate_cases
 run_verify_runtime_case runtime-pass ''
 run_verify_runtime_case runtime-delayed-start ''
 run_verify_runtime_case runtime-cloudflared-omitted ''
+run_verify_runtime_case runtime-cloudflared-omitted '' 200000 180 after-seed after-seed
+run_verify_runtime_case runtime-cloudflared-omitted '' 200000 180 after-reseed after-reseed
+run_verify_runtime_case runtime-cloudflared-omitted '' 200000 180 after-idle-3600s after-idle-3600s
 run_verify_runtime_case runtime-cloudflared-disconnected 'FAIL cloudflared: expected healthy, got unhealthy'
 run_verify_runtime_case runtime-cloudflared-no-healthcheck 'FAIL cloudflared: tunnel readiness healthcheck is unavailable'
 run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'
