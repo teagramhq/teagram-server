@@ -82,7 +82,7 @@ cleanup() {
   if ((COMPOSE_READY)); then
     compose down --volumes --remove-orphans || rc=1
   fi
-  for volume in "${PROJECT}_tgkey" "${PROJECT}_tgblobs"; do
+  for volume in "${PROJECT}_tgkey"; do
     if docker volume inspect "$volume" >/dev/null 2>&1; then
       docker volume rm "$volume" >/dev/null || rc=1
     fi
@@ -92,7 +92,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for tool in docker openssl python3 awk install stat sed grep date sleep; do
+for tool in docker openssl python3 awk install stat sed grep tail date sleep; do
   command -v "$tool" >/dev/null 2>&1 || {
     printf 'required command is missing: %s\n' "$tool" >&2
     exit 1
@@ -133,22 +133,7 @@ printf 'fixture-qa-bypass-token-%s\n' "$(openssl rand -hex 16)" \
 chown root:root "$SECRETS_DIR/turnstile-secret-key" "$SECRETS_DIR/turnstile-qa-bypass-token"
 chmod 0600 "$SECRETS_DIR/turnstile-secret-key" "$SECRETS_DIR/turnstile-qa-bypass-token"
 
-python3 - "$SECRETS_DIR/cloudflared.env" <<'PY'
-import base64
-import json
-import pathlib
-import secrets
-import sys
-import uuid
-
-payload = {
-    "a": "00000000000000000000000000000000",
-    "s": base64.b64encode(secrets.token_bytes(32)).decode("ascii"),
-    "t": str(uuid.UUID("00000000-0000-4000-8000-000000000001")),
-}
-token = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode("ascii")
-pathlib.Path(sys.argv[1]).write_text(f"TUNNEL_TOKEN={token}\n", encoding="utf-8")
-PY
+printf 'TUNNEL_TOKEN=\n' > "$SECRETS_DIR/cloudflared.env"
 chown root:root "$SECRETS_DIR/cloudflared.env"
 chmod 0600 "$SECRETS_DIR/cloudflared.env"
 
@@ -192,14 +177,6 @@ demo_prepare_client_config_dir
 
 docker volume create --label "com.docker.compose.project=$PROJECT" \
   --label com.docker.compose.volume=tgkey "${PROJECT}_tgkey" >/dev/null
-docker volume create --label "com.docker.compose.project=$PROJECT" \
-  --label com.docker.compose.volume=tgblobs "${PROJECT}_tgblobs" >/dev/null
-
-python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
-  --checkout "$FIXTURE_ROOT" --blob-volume "${PROJECT}_tgblobs"
-python3 "$FIXTURE_ROOT/deploy/teagram-demo/blob-mode/blob-mode-state.py" authority \
-  --state-dir "$FIXTURE_ROOT/.state/blob-mode" \
-  --report-root "$FIXTURE_ROOT/.state/teagram-demo/reports" >/dev/null
 
 cat > "$TMP_DIR/override.yaml" <<YAML
 services:
@@ -243,9 +220,18 @@ services:
         target: /tmp
         bind:
           create_host_path: false
-volumes:
-  tgblobs:
-    name: ${PROJECT}_tgblobs
+  cloudflared:
+    environment:
+      TUNNEL_TOKEN: ""
+    command:
+      - tunnel
+      - --no-autoupdate
+      - --loglevel
+      - info
+      - --metrics
+      - 0.0.0.0:20241
+      - --url
+      - http://edge:8080
 YAML
 COMPOSE_READY=1
 
@@ -286,6 +272,14 @@ verify_key_volume() {
 }
 verify_key_volume
 compose config --quiet
+compose config --format json > "$TMP_DIR/rendered-compose.json"
+python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --checkout "$FIXTURE_ROOT" \
+  --rendered-compose "$TMP_DIR/rendered-compose.json" \
+  --expected-blob-source "$TMP_DIR/blob-data"
+python3 "$FIXTURE_ROOT/deploy/teagram-demo/blob-mode/blob-mode-state.py" authority \
+  --state-dir "$FIXTURE_ROOT/.state/blob-mode" \
+  --report-root "$FIXTURE_ROOT/.state/teagram-demo/reports" >/dev/null
 
 start_event_monitor() {
   local started_at=$1 deadline
@@ -340,20 +334,20 @@ verify_scenario() {
     | tee -a "$REPORT_FILE"
 }
 
-# The edge container has no healthcheck: it is capped at 6 MiB, and a
-# `docker exec` into it OOM-kills runc before the probe starts. Production
-# checks /healthz from outside too, so probe it from the edge network and
-# allow nginx a moment to listen after Compose reports the container running.
+# Probe the origin through the per-run Cloudflare Quick Tunnel. The edge
+# container is capped at 6 MiB, and a `docker exec` into it OOM-kills runc.
 probe_frontdoor() {
+  local tunnel_url=
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if docker run --rm --network "${PROJECT}_edge" "$BUSYBOX_IMAGE" \
-      wget -q -O /dev/null -T 3 http://edge:8080/healthz; then
+    tunnel_url=$(compose logs --no-color --no-log-prefix cloudflared 2>/dev/null \
+      | sed -nE 's#.*(https://[a-zA-Z0-9-]+\.trycloudflare\.com).*#\1#p' | tail -n 1)
+    if [[ -n $tunnel_url ]] && docker run --rm --network "${PROJECT}_edge" "$BUSYBOX_IMAGE" \
+      wget -q -O /dev/null -T 3 "$tunnel_url/healthz"; then
       return 0
     fi
     sleep 2
   done
-  printf 'edge /healthz was unreachable on project edge network %s after 10 attempts\n' \
-    "${PROJECT}_edge" >&2
+  printf 'cloudflared quick-tunnel /healthz was unreachable after 10 attempts\n' >&2
   return 1
 }
 

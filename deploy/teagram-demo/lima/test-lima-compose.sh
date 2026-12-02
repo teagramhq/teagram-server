@@ -289,6 +289,8 @@ expect 'criterion 1: Docker does not auto-start demo containers before isolation
   '[.services[] | select(.restart != "no")] | length == 0'
 expect 'criterion 1: outbound services use public DNS upstreams' \
   '.services["turnstile-egress"].dns == ["1.1.1.1", "1.0.0.1"] and .services.edge.dns == ["1.1.1.1", "1.0.0.1"] and .services.cloudflared.dns == ["1.1.1.1", "1.0.0.1"]'
+expect 'cloudflared health requires an active tunnel connection' \
+  '.services.cloudflared.healthcheck.test == ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]'
 
 if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'command_args_foreground="stack-supervise"' "$SCRIPT_DIR/install-egress-isolation.sh" \
@@ -388,6 +390,11 @@ required_startup = [
     'source "$SCRIPT_DIR/migration-memory-gate.sh"',
     "verify_scenario first-start",
     'stop "$EVENT_MONITOR_PID" "$EVENT_MONITOR_TOKEN" 5',
+    "--rendered-compose",
+    "--expected-blob-source",
+    "--url",
+    "http://edge:8080",
+    "quick-tunnel /healthz",
 ]
 if any(value not in startup for value in required_startup):
     raise SystemExit("Lima memory CI must prepare and measure a full production-shaped stack")
@@ -422,8 +429,13 @@ if any(value in startup for value in (
     'chmod 0777 "$TMP_DIR/blob-data"',
 )):
     raise SystemExit("Lima memory fixtures must preserve production secret and blob ownership")
-if "create_initial_authority" not in fixture_writer or "current_authority" not in fixture_writer:
-    raise SystemExit("Lima blob-mode fixture must use and validate the production authority writer")
+if (
+    "create_initial_authority" not in fixture_writer
+    or "current_authority" not in fixture_writer
+    or 'mount.get("type") != "bind"' not in fixture_writer
+    or 'mount.get("target") == "/var/lib/teagramd-blobs"' not in fixture_writer
+):
+    raise SystemExit("Lima blob-mode fixture must bind its authority to the rendered Lima blob mount")
 job = re.search(r"(?ms)^  test-compose:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow)
 if job is None:
     raise SystemExit("CI must define the Compose test job for Lima full-stack memory checks")
@@ -462,10 +474,25 @@ LIMA_BLOB_FIXTURE=$TMP_DIR/lima-blob-mode-fixture
 mkdir -p "$LIMA_BLOB_FIXTURE/deploy"
 cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$LIMA_BLOB_FIXTURE/deploy/teagram-demo"
 if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
-  --checkout "$LIMA_BLOB_FIXTURE" --blob-volume ci_lima_blobs >/dev/null; then
+  --checkout "$LIMA_BLOB_FIXTURE" \
+  --rendered-compose "$LIMA_JSON" \
+  --expected-blob-source /srv/teagram-demo-blobs/data >/dev/null; then
   ok 'Lima runtime blob-mode fixture is published and read with production code'
 else
   not_ok 'Lima runtime blob-mode fixture is published and read with production code'
+fi
+jq '.services.teagramd.volumes |= map(if .target == "/var/lib/teagramd-blobs" then .type = "volume" else . end)' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/blob-volume.json"
+LIMA_BLOB_MISMATCH_FIXTURE=$TMP_DIR/lima-blob-mode-mismatch-fixture
+mkdir -p "$LIMA_BLOB_MISMATCH_FIXTURE/deploy"
+cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$LIMA_BLOB_MISMATCH_FIXTURE/deploy/teagram-demo"
+if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --checkout "$LIMA_BLOB_MISMATCH_FIXTURE" \
+  --rendered-compose "$TAMPERED_CONFIG_DIR/blob-volume.json" \
+  --expected-blob-source /srv/teagram-demo-blobs/data >/dev/null 2>&1; then
+  not_ok 'Lima blob-mode fixture rejects a rendered blob mount type mismatch'
+else
+  ok 'Lima blob-mode fixture rejects a rendered blob mount type mismatch'
 fi
 
 # Exercise the runtime memory verifier against deterministic container and
@@ -526,6 +553,12 @@ if [[ ${1:-} == inspect ]]; then
     esac
     if [[ $scenario == runtime-oom-killed && $service == teagramd ]]; then
       oom_killed=true
+    fi
+    if [[ $scenario == runtime-cloudflared-disconnected && $service == cloudflared ]]; then
+      health=unhealthy
+    fi
+    if [[ $scenario == runtime-cloudflared-no-healthcheck && $service == cloudflared ]]; then
+      health=none
     fi
     if [[ $scenario == runtime-delayed-start ]]; then
       count_file=${TEAGRAM_TEST_RUNTIME_FIXTURE:?}/inspect-count-$service
@@ -765,6 +798,8 @@ prepare_runtime_memory_fixture() {
     oom_kill=0
     if [[ $scenario == runtime-oom-kill && $service == haproxy ]]; then
       oom_kill=1
+    elif [[ $scenario == runtime-over-cap && $service == edge ]]; then
+      peak=$((limit + 1))
     elif [[ $scenario == runtime-low-headroom && $service == edge ]]; then
       anon=$((limit - 2097151 - kernel - shmem))
     elif [[ $scenario == runtime-cache-filled-peak && ( $service == postgres || $service == haproxy ) ]]; then
@@ -1078,6 +1113,8 @@ run_migration_probe_case 7
 run_migration_memory_gate_cases
 run_verify_runtime_case runtime-pass ''
 run_verify_runtime_case runtime-delayed-start ''
+run_verify_runtime_case runtime-cloudflared-disconnected 'FAIL cloudflared: expected healthy, got unhealthy'
+run_verify_runtime_case runtime-cloudflared-no-healthcheck 'FAIL cloudflared: tunnel readiness healthcheck is unavailable'
 run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'
 run_verify_runtime_case runtime-event-gap 'FAIL startup-oom-events: event monitor continuity was interrupted'
 run_verify_runtime_case runtime-event-no-monitor 'FAIL startup-oom-events: no monitor startup record'
@@ -1090,6 +1127,7 @@ run_verify_runtime_case runtime-stalled-final-inspection 'FAIL teagramd: docker 
 run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
 run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
 run_verify_runtime_case runtime-cgroup-limit-mismatch 'FAIL edge: cgroup limit=6291455 bytes does not match Compose limit=6291456 bytes'
+run_verify_runtime_case runtime-over-cap 'FAIL edge: memory.peak=6291457 bytes exceeds memory.max=6291456 bytes'
 run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
 run_verify_runtime_case runtime-cache-filled-peak ''
 run_verify_runtime_case runtime-low-memavailable 'FAIL host-memory: MemAvailable=102399 KiB' 102399

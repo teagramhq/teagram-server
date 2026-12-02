@@ -73,6 +73,14 @@ wait_for_stack_ready() {
         continue
       fi
       read -r status exit_code oom_killed limit_bytes pid health <<<"$state"
+      if [[ $service == cloudflared && $health == none ]]; then
+        READINESS_FAILURE='cloudflared tunnel readiness healthcheck is unavailable'
+        return 1
+      fi
+      if [[ $health == unhealthy ]]; then
+        READINESS_FAILURE="$service health=unhealthy"
+        return 1
+      fi
       if [[ $status != "$expected" || ( $health != none && $health != healthy ) ]]; then
         pending+=("$service status=$status health=$health")
       fi
@@ -268,6 +276,10 @@ check_service() {
     fail "$service" "expected running, got $status"
     return
   fi
+  if [[ $service == cloudflared && $health == none ]]; then
+    fail "$service" 'tunnel readiness healthcheck is unavailable'
+    return
+  fi
   if [[ $expected == running && $health != none && $health != healthy ]]; then
     fail "$service" "expected healthy, got $health"
   fi
@@ -292,6 +304,9 @@ check_service() {
   if [[ $cgroup_limit != "$limit_bytes" ]]; then
     fail "$service" "cgroup limit=$cgroup_limit bytes does not match Compose limit=$limit_bytes bytes"
     return
+  fi
+  if ((peak > cgroup_limit)); then
+    fail "$service" "memory.peak=$peak bytes exceeds memory.max=$cgroup_limit bytes"
   fi
   headroom=$((limit_bytes - unreclaimable))
   if ((oom_kill != 0)); then
