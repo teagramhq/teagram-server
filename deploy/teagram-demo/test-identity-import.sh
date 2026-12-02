@@ -670,6 +670,7 @@ assert_not_contains 'bootstrap-identity' "$CASE_LOG"
 assert_no_secret_output
 
 new_case prepare-runtime
+printf 'TG_RSA_KEY_FINGERPRINT=%s\n' "$EXPECTED_FINGERPRINT" >> "$CASE_ENV"
 mkdir -p "$CASE_ROOT/blob-mount/data"
 if ! env PATH="$MOCK_BIN:$PATH" TEAGRAM_DEMO_LIMA_ENV_FILE="$CASE_ENV" \
   TEAGRAM_DEMO_SECRETS_DIR="$CASE_ROOT/secrets" \
