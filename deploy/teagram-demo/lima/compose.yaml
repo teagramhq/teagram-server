@@ -303,7 +303,7 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:2026.10.5@sha256:85b1ec2fdc5b311d309abd268f70eef071a595f011a38bf878938af25d084d17
     dns: *public-dns
-    command: ["tunnel", "--no-autoupdate", "--loglevel", "info", "--metrics", "0.0.0.0:20241", "run"]
+    command: ["tunnel", "--no-autoupdate", "--loglevel", "info", "--metrics", "127.0.0.1:20241", "run"]
     env_file:
       - ${TEAGRAM_DEMO_SECRETS_DIR:-/var/lib/teagram-demo/secrets}/cloudflared.env
     read_only: true

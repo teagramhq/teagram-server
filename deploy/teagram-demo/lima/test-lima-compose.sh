@@ -291,6 +291,14 @@ expect 'criterion 1: outbound services use public DNS upstreams' \
   '.services["turnstile-egress"].dns == ["1.1.1.1", "1.0.0.1"] and .services.edge.dns == ["1.1.1.1", "1.0.0.1"] and .services.cloudflared.dns == ["1.1.1.1", "1.0.0.1"]'
 expect 'cloudflared health requires an active tunnel connection' \
   '.services.cloudflared.healthcheck.test == ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]'
+expect 'cloudflared metrics bind to loopback' \
+  '.services.cloudflared.command[5] == "127.0.0.1:20241"'
+if grep -Fq '      - 127.0.0.1:20241' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'CI Quick Tunnel metrics must bind to loopback' "$SCRIPT_DIR/test-startup-memory.sh"; then
+  ok 'CI Quick Tunnel override keeps metrics on loopback and checks rendered config'
+else
+  not_ok 'CI Quick Tunnel override keeps metrics on loopback and checks rendered config'
+fi
 if grep -Fq 'TG_REGISTRATION: closed' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'TG_PUBLIC_REGISTRATION: closed' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'TG_ADVERTISE_DEMO_GUEST_SIGN_UP: "false"' "$SCRIPT_DIR/test-startup-memory.sh" \
@@ -300,10 +308,11 @@ else
   not_ok 'CI Quick Tunnel fixture disables guest registration and asserts rendered settings'
 fi
 if grep -Fq 'max_attempts=30' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq 'unreachable after %s attempts' "$SCRIPT_DIR/test-startup-memory.sh"; then
-  ok 'CI Quick Tunnel probe allows 60 seconds for hostname propagation'
+  && grep -Fq 'unreachable after %s attempts' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq '| tail -n 1 || true)' "$SCRIPT_DIR/test-startup-memory.sh"; then
+  ok 'CI Quick Tunnel probe tolerates hostname propagation and log-read failures'
 else
-  not_ok 'CI Quick Tunnel probe allows 60 seconds for hostname propagation'
+  not_ok 'CI Quick Tunnel probe tolerates hostname propagation and log-read failures'
 fi
 
 if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.sh" \

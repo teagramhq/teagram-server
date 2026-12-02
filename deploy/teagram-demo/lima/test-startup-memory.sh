@@ -232,7 +232,7 @@ services:
       - --loglevel
       - info
       - --metrics
-      - 0.0.0.0:20241
+      - 127.0.0.1:20241
       - --url
       - http://edge:8080
 YAML
@@ -296,6 +296,21 @@ for key, value in expected.items():
         raise SystemExit(
             f"CI Quick Tunnel fixture must set {key}={value}, got {actual!r}"
         )
+
+cloudflared_command = config["services"]["cloudflared"]["command"]
+metrics_address = next(
+    (
+        cloudflared_command[index + 1]
+        for index, value in enumerate(cloudflared_command[:-1])
+        if value == "--metrics"
+    ),
+    None,
+)
+if metrics_address != "127.0.0.1:20241":
+    raise SystemExit(
+        "CI Quick Tunnel metrics must bind to loopback, "
+        f"got {metrics_address!r}"
+    )
 PY
 python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --checkout "$FIXTURE_ROOT" \
@@ -364,8 +379,9 @@ probe_frontdoor() {
   local tunnel_url='' attempt max_attempts=30
   # cloudflared reports that the Quick Tunnel hostname may take time to resolve.
   for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-    tunnel_url=$(compose logs --no-color --no-log-prefix cloudflared 2>/dev/null \
-      | sed -nE 's#.*(https://[a-zA-Z0-9-]+\.trycloudflare\.com).*#\1#p' | tail -n 1)
+    tunnel_url=$(compose logs --no-color --no-log-prefix cloudflared \
+      | sed -nE 's#.*(https://[a-zA-Z0-9-]+\.trycloudflare\.com).*#\1#p' \
+      | tail -n 1 || true)
     if [[ -n $tunnel_url ]] && docker run --rm --network "${PROJECT}_edge" \
       --dns 1.1.1.1 --dns 1.0.0.1 "$BUSYBOX_IMAGE" \
       wget -q -O /dev/null -T 3 "$tunnel_url/healthz"; then
