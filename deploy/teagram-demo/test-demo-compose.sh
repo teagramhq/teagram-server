@@ -1804,8 +1804,13 @@ assert_text_order(deploy_preflight, "deploy-main.sh proxy preflight", [
     'demo_reload_edge',
     'demo_render_config "$TARGET_RENDER"',
 ])
-deploy_guard = deploy.split('demo_require_root\n', 1)[1]
+deploy_guard = deploy.split('LOCK_PATH="$DEMO_REPO_ROOT/.state/deploy.lock"', 1)[1].split(
+    'demo_require_env', 1
+)[0]
 assert_text_order(deploy_guard, "deploy-main.sh pending maintenance guard", [
+    'if [[ "${DEMO_DEPLOY_LOCK_HELD:-0}" != 1 ]]; then',
+    'flock -x 9',
+    'fi',
     'demo_require_no_pending_postgres_config_transition',
     'demo_prepare_edge_config_permissions',
     'demo_capture_env_for_rollback',

@@ -490,8 +490,6 @@ demo_resume_interrupted_install() {
 }
 
 demo_require_root
-demo_require_no_pending_postgres_config_transition
-demo_prepare_edge_config_permissions
 [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || demo_fail 'DEPLOY_SHA must be a full 40-hex commit SHA'
 [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || demo_fail 'DEPLOY_IMAGE_DIGEST must be a trusted sha256 digest'
 [[ "$PREV_SHA" =~ ^[0-9a-f]{40}$ ]] || demo_fail 'PREVIOUS_SHA must be a full 40-hex commit SHA'
@@ -501,6 +499,8 @@ if [[ "${DEMO_DEPLOY_LOCK_HELD:-0}" != 1 ]]; then
   exec 9> "$LOCK_PATH"
   flock -x 9
 fi
+demo_require_no_pending_postgres_config_transition
+demo_prepare_edge_config_permissions
 demo_capture_env_for_rollback
 demo_require_env
 [[ "$(git -C "$DEMO_REPO_ROOT" rev-parse HEAD)" == "$SHA" ]] || demo_fail 'checkout is not the requested deployment SHA'
