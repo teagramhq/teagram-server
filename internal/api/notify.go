@@ -144,35 +144,35 @@ func (u *Updater) DeliverDialogPins(ctx context.Context, ownerID int64) {
 // this replica. A nil order sends updateStickerSets, omitting the session that
 // made the RPC; otherwise it sends the kind's new order as
 // updateStickerSetsOrder to all sessions, including the origin so it can
-// reconcile after any older order push already in flight. The snapshotted
-// binding is checked again under the conn's write lock.
+// reconcile after any older order push already in flight. If resolving an
+// order fails, it sends updateStickerSets to every session to trigger refresh.
+// The snapshotted binding is checked again under the conn's write lock.
 func (u *Updater) DeliverStickerSets(ctx context.Context, ownerID, authKeyID, sessionID int64, order *store.StickerSetOrder) {
 	if ownerID <= 0 || authKeyID == 0 || u.registry == nil {
 		return
 	}
+	includeOrigin := order != nil
 	var change tg.UpdateClass = &tg.UpdateStickerSets{}
 	if order != nil {
 		if u.h == nil || u.h.store == nil {
-			return
-		}
-		catalog, err := u.h.stickerSetCatalog()
-		if err != nil {
+			u.log.Warn("resolve current sticker-set order", "user_id", ownerID, "kind", order.Kind, "reason", "store is unavailable")
+			order = nil
+		} else if catalog, err := u.h.stickerSetCatalog(); err != nil {
 			u.log.Warn("load sticker-set catalogue for order update", "user_id", ownerID, "err", err)
-			return
-		}
-		currentOrder, err := u.h.store.InstalledStickerSetOrder(ctx, ownerID, order.Kind, stickerSetCatalogKinds(catalog))
-		if err != nil {
+			order = nil
+		} else if currentOrder, err := u.h.store.InstalledStickerSetOrder(ctx, ownerID, order.Kind, stickerSetCatalogKinds(catalog)); err != nil {
 			u.log.Info("resolve current sticker-set order", "user_id", ownerID, "kind", order.Kind, "err", err)
-			return
+			order = nil
+		} else {
+			order = &store.StickerSetOrder{Kind: order.Kind, IDs: currentOrder}
+			orderUpdate := &tg.UpdateStickerSetsOrder{
+				Masks:  order.Kind == "mask",
+				Emojis: order.Kind == "emojis",
+				Order:  order.IDs,
+			}
+			orderUpdate.SetFlags()
+			change = orderUpdate
 		}
-		order = &store.StickerSetOrder{Kind: order.Kind, IDs: currentOrder}
-		orderUpdate := &tg.UpdateStickerSetsOrder{
-			Masks:  order.Kind == "mask",
-			Emojis: order.Kind == "emojis",
-			Order:  order.IDs,
-		}
-		orderUpdate.SetFlags()
-		change = orderUpdate
 	}
 	update := &tg.Updates{
 		Updates: []tg.UpdateClass{change},
@@ -182,7 +182,7 @@ func (u *Updater) DeliverStickerSets(ctx context.Context, ownerID, authKeyID, se
 	pushes := make([]transientPush, 0)
 	for _, conn := range u.registry.Conns(ownerID) {
 		connAuthKeyID, connSessionID := conn.SessionIdentity()
-		if order == nil && connAuthKeyID == authKeyID && connSessionID == sessionID {
+		if order == nil && !includeOrigin && connAuthKeyID == authKeyID && connSessionID == sessionID {
 			continue
 		}
 		pushes = append(pushes, transientPush{

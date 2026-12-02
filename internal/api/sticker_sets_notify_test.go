@@ -30,10 +30,10 @@ type stickerSetNotifyTransport struct {
 }
 
 func (t *stickerSetNotifyTransport) Send(_ context.Context, b *bin.Buffer) error {
-	t.sends.Add(1)
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.sent = append(t.sent, bytes.Clone(b.Buf))
+	t.mu.Unlock()
+	t.sends.Add(1)
 	return nil
 }
 
@@ -320,6 +320,61 @@ func TestStickerSetReorderResolvesCurrentOrderForDelayedNotification(t *testing.
 	}
 	if got := decodeStickerSetOrder(t, transport.lastSent()).Order; !slices.Equal(got, latestOrder) {
 		t.Errorf("delayed older notification pushed order %v, want current order %v", got, latestOrder)
+	}
+}
+
+func TestStickerSetOrderLookupFailureRefreshesEverySession(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	blobs := testBlobs(t)
+	dsn := pgtest.DSN(t)
+	s := openStickerStore(t, blobs, dsn)
+	owner, err := s.CreateUser(ctx, "+15551830023")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	ids := createInstalledUserStickerSets(t, s, fullChannelDispatcher(s), blobs, owner.ID, "lookup_error_alpha", "lookup_error_bravo")
+
+	registry := mtproto.NewSessionRegistry()
+	origin, originTransport := newStickerSetNotifyConn(t, registry, owner.ID, 11)
+	_, siblingTransport := newStickerSetNotifyConn(t, registry, owner.ID, 22)
+	updater := api.NewUpdater(s, 2, registry, nil, pgtest.PeerDeriver())
+	startStickerSetNotifyListener(t, ctx, dsn, updater)
+	if err := store.WaitForNotificationListener(ctx, s, 1); err != nil {
+		t.Fatalf("wait for sticker-set listener: %v", err)
+	}
+
+	publisher, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect notification publisher: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := publisher.Close(ctx); err != nil {
+			t.Errorf("close notification publisher: %v", err)
+		}
+	})
+	if err := s.Close(); err != nil {
+		t.Fatalf("close store before order lookup: %v", err)
+	}
+
+	payload := store.StickerSetOrderChangedPayload(owner.ID, origin.AuthKeyID(), 11, "regular", ids)
+	if _, err := publisher.Exec(ctx, "SELECT pg_notify($1, $2)", store.ChannelStickerSets, payload); err != nil {
+		t.Fatalf("publish sticker-set order: %v", err)
+	}
+	if !waitStickerSetNotifyWrites(1, originTransport, siblingTransport) {
+		t.Fatalf("lookup failure refresh writes: origin=%d sibling=%d", originTransport.sends.Load(), siblingTransport.sends.Load())
+	}
+	for name, transport := range map[string]*stickerSetNotifyTransport{
+		"origin":  originTransport,
+		"sibling": siblingTransport,
+	} {
+		body := decryptPushedFrame(t, transport.lastSent())
+		if !bytes.Contains(body, littleEndianUint32(tg.UpdateStickerSetsTypeID)) {
+			t.Errorf("%s lookup-failure update lacks updateStickerSets refresh", name)
+		}
+		if bytes.Contains(body, littleEndianUint32(tg.UpdateStickerSetsOrderTypeID)) {
+			t.Errorf("%s lookup-failure update carries stale order", name)
+		}
 	}
 }
 
