@@ -227,6 +227,7 @@ services:
           create_host_path: false
   cloudflared:
     image: $NGINX_IMAGE
+    cap_add: [CHOWN]
     command:
       - nginx
       - -c

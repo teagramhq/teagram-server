@@ -161,7 +161,7 @@ and still catches a recovered OOM-killed container after Docker clears its
 current `OOMKilled` state.
 
 The migration sample in the table completed successfully in CI before the
-enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The `test: compose` job now starts the digest-pinned Lima stack and records each service's first-start cgroup peak, unreclaimable memory, limit and headroom, plus the migration values. It uses the isolated CI connector proxy in the Cloudflare service slot, so this report measures the proxy under the production 30 MiB cap rather than Cloudflared itself. It fails on any OOM kill or less than 2 MiB of headroom for a long-running service or migration, and uploads the raw report. Reseed and one-hour idle measurements are tracked separately (MAIN-4804).
+enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The `test: compose` job now starts the pinned full stack with digest-pinned Lima images and records each service's first-start cgroup peak, unreclaimable memory, limit and headroom, plus the migration values. It uses the isolated CI connector proxy in the Cloudflare service slot, so this report measures the proxy under the production 30 MiB cap rather than Cloudflared itself. It fails on any OOM kill or less than 2 MiB of headroom for a long-running service or migration, and uploads the raw report. Reseed and one-hour idle measurements are tracked separately (MAIN-4804).
 
 ## Blobs
 

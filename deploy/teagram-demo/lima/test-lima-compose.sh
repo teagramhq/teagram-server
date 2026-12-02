@@ -490,6 +490,8 @@ if "historical full-stack first start with a" not in readme or "does not describ
     raise SystemExit("Lima memory README must label the 56 MiB first-start evidence as historical")
 if any(value in startup for value in ("demo-seed", "after-reseed", "IDLE_SECONDS")):
     raise SystemExit("Lima required memory probe must stop at first start; reseed and soak live elsewhere")
+if "cap_add: [CHOWN]" not in startup:
+    raise SystemExit("CI connector proxy must retain only CHOWN needed for nginx temp-file ownership")
 if Path(sys.argv[6]).with_name("lima-memory-soak.yml").exists():
     raise SystemExit("Lima memory soak workflow does not belong to the first-start probe")
 if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
