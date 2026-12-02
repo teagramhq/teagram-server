@@ -35,6 +35,8 @@ type indexShape struct {
 	primary     bool
 	columns     []string
 	expressions []string
+	directions  []string
+	collations  []string
 	predicate   string
 }
 
@@ -670,6 +672,13 @@ func readPostgresSchema(t *testing.T, ctx context.Context, conn *pgx.Conn) schem
 	             FROM unnest(pi.indkey) WITH ORDINALITY AS key(attnum,ordinality)
 	             LEFT JOIN pg_attribute att ON att.attrelid=pi.indrelid AND att.attnum=key.attnum
 	             WHERE key.ordinality<=pi.indnkeyatts ORDER BY key.ordinality),
+		       ARRAY(SELECT CASE WHEN (option.flag & 1) = 1 THEN 'DESC' ELSE 'ASC' END
+	             FROM unnest(pi.indoption) WITH ORDINALITY AS option(flag,ordinality)
+	             WHERE option.ordinality<=pi.indnkeyatts ORDER BY option.ordinality),
+		       ARRAY(SELECT COALESCE(col.collname, '')
+	             FROM unnest(pi.indcollation) WITH ORDINALITY AS indexed(collation_oid,ordinality)
+	             LEFT JOIN pg_collation col ON col.oid=indexed.collation_oid
+	             WHERE indexed.ordinality<=pi.indnkeyatts ORDER BY indexed.ordinality),
 		       COALESCE(pg_get_expr(pi.indpred, pi.indrelid, true), '')
 		FROM pg_index pi JOIN pg_class tbl ON tbl.oid=pi.indrelid
 		JOIN pg_namespace ns ON ns.oid=tbl.relnamespace JOIN pg_class idx ON idx.oid=pi.indexrelid
@@ -679,9 +688,15 @@ func readPostgresSchema(t *testing.T, ctx context.Context, conn *pgx.Conn) schem
 	}
 	for rows.Next() {
 		var index indexShape
-		if err := rows.Scan(&index.table, &index.name, &index.method, &index.unique, &index.primary, &index.partial, &index.columns, &index.expressions, &index.predicate); err != nil {
+		if err := rows.Scan(&index.table, &index.name, &index.method, &index.unique, &index.primary, &index.partial, &index.columns, &index.expressions, &index.directions, &index.collations, &index.predicate); err != nil {
 			rows.Close()
 			t.Fatalf("scan Postgres index: %v", err)
+		}
+		for i := range index.directions {
+			index.directions[i] = strings.ToUpper(index.directions[i])
+		}
+		for i := range index.collations {
+			index.collations[i] = normalizeIndexCollation(index.collations[i])
 		}
 		schema.indexes = append(schema.indexes, index)
 		if index.primary {
@@ -817,6 +832,12 @@ func readSQLiteSchema(t *testing.T, ctx context.Context, db *sql.DB) schemaShape
 					t.Fatalf("scan SQLite index %s part: %v", name, err)
 				}
 				if key == 1 {
+					direction := "ASC"
+					if descending != 0 {
+						direction = "DESC"
+					}
+					index.directions = append(index.directions, direction)
+					index.collations = append(index.collations, normalizeIndexCollation(collation.String))
 					if column.Valid {
 						index.columns = append(index.columns, column.String)
 						index.expressions = append(index.expressions, "")
@@ -1004,8 +1025,28 @@ func indexKey(index indexShape) string {
 		if column == "<expression>" && i < len(index.expressions) {
 			keys[i] += "(" + normalizeIndexSQL(index.expressions[i]) + ")"
 		}
+		direction := "ASC"
+		if i < len(index.directions) && index.directions[i] != "" {
+			direction = strings.ToUpper(index.directions[i])
+		}
+		collation := "default"
+		if i < len(index.collations) && index.collations[i] != "" {
+			collation = normalizeIndexCollation(index.collations[i])
+		}
+		keys[i] += " COLLATE " + collation + " " + direction
 	}
 	return fmt.Sprintf("%s|unique=%t|partial=%t|predicate=%s|%s", index.table, index.unique, index.partial, normalizeIndexSQL(index.predicate), strings.Join(keys, ","))
+}
+
+func normalizeIndexCollation(collation string) string {
+	// SQLite reports BINARY for its default; PostgreSQL reports default. C/POSIX
+	// collations are bytewise like SQLite BINARY, while other names stay distinct.
+	switch strings.ToLower(collation) {
+	case "", "binary", "default", "c", "posix", "c.utf-8", "c.utf8":
+		return "default"
+	default:
+		return strings.ToLower(collation)
+	}
 }
 
 func normalizeIndexSQL(expression string) string {
@@ -1359,6 +1400,68 @@ func TestIndexKeyIncludesNormalizedPredicatesAndExpressions(t *testing.T) {
 	changedExpression.expressions = []string{"lower(title)"}
 	if indexKey(base) == indexKey(changedExpression) {
 		t.Fatal("index key ignores a changed expression definition")
+	}
+}
+
+func TestSchemaIndexParityChecksCollationAndSortOrder(t *testing.T) {
+	ctx := context.Background()
+	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
+	if err != nil {
+		t.Fatalf("connect to migrated Postgres schema: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := postgres.Close(ctx); err != nil {
+			t.Errorf("close Postgres schema connection: %v", err)
+		}
+	})
+
+	sqliteDB, err := Open(filepath.Join(t.TempDir(), "index-parity.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open embedded SQLite schema: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sqliteDB.Close(); err != nil {
+			t.Errorf("close SQLite schema database: %v", err)
+		}
+	})
+
+	if _, err := postgres.Exec(ctx, `CREATE TABLE parity_index_probe (value TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create Postgres index probe: %v", err)
+	}
+	if _, err := postgres.Exec(ctx, `CREATE UNIQUE INDEX parity_index_collation_idx ON parity_index_probe (value COLLATE "C" ASC)`); err != nil {
+		t.Fatalf("create Postgres collation probe: %v", err)
+	}
+	if _, err := postgres.Exec(ctx, `CREATE UNIQUE INDEX parity_index_direction_idx ON parity_index_probe (value COLLATE "C" ASC)`); err != nil {
+		t.Fatalf("create Postgres direction probe: %v", err)
+	}
+	if _, err := sqliteDB.ExecContext(ctx, `CREATE TABLE parity_index_probe (value TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create SQLite index probe: %v", err)
+	}
+	if _, err := sqliteDB.ExecContext(ctx, `CREATE UNIQUE INDEX parity_index_collation_idx ON parity_index_probe (value COLLATE NOCASE ASC)`); err != nil {
+		t.Fatalf("create SQLite collation probe: %v", err)
+	}
+	if _, err := sqliteDB.ExecContext(ctx, `CREATE UNIQUE INDEX parity_index_direction_idx ON parity_index_probe (value COLLATE BINARY DESC)`); err != nil {
+		t.Fatalf("create SQLite direction probe: %v", err)
+	}
+
+	postgresSchema := readPostgresSchema(t, ctx, postgres)
+	sqliteSchema := readSQLiteSchema(t, ctx, sqliteDB.reader)
+	indexByName := func(indexes []indexShape, name string) indexShape {
+		t.Helper()
+		for _, index := range indexes {
+			if index.name == name {
+				return index
+			}
+		}
+		t.Fatalf("index %s missing from schema", name)
+		return indexShape{}
+	}
+	for _, name := range []string{"parity_index_collation_idx", "parity_index_direction_idx"} {
+		postgresIndex := indexByName(postgresSchema.indexes, name)
+		sqliteIndex := indexByName(sqliteSchema.indexes, name)
+		if indexKey(postgresIndex) == indexKey(sqliteIndex) {
+			t.Errorf("index key accepted mismatched collation or sort order for %s", name)
+		}
 	}
 }
 
