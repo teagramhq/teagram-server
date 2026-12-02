@@ -690,7 +690,7 @@ if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SC
     raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
 if "SAMPLE=${TEAGRAM_DEMO_MEMORY_SAMPLE:-end-of-start}" not in runtime or "sample=%s service=%s" not in runtime:
     raise SystemExit("Lima runtime headroom report must label each end-of-checkpoint sample")
-if "historical full-stack first start with a" not in readme or "does not describe the current 49 MiB cap" not in readme:
+if "historical full-stack first start with a" not in readme or "does not establish current 56 MiB reseed headroom" not in readme:
     raise SystemExit("Lima memory README must label the 56 MiB first-start evidence as historical")
 if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
     raise SystemExit("Lima memory report must stay readable by the summary and upload steps")
@@ -1133,7 +1133,7 @@ if [[ ${1:-} == inspect ]]; then
     oom_killed=false
     health=healthy
     case "$service" in
-      postgres) limit=51380224; pid=41001 ;;
+      postgres) limit=58720256; pid=41001 ;;
       teagramd) limit=50331648; pid=41002 ;;
       turnstile-egress) limit=41943040; pid=41003 ;;
       haproxy) limit=20971520; pid=41004 ;;
@@ -1372,7 +1372,7 @@ prepare_runtime_memory_fixture() {
   for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
     pid=$(runtime_pid "$service")
     case "$service" in
-      postgres) limit=51380224 ;;
+      postgres) limit=58720256 ;;
       teagramd) limit=50331648 ;;
       turnstile-egress) limit=41943040 ;;
       haproxy) limit=20971520 ;;
@@ -1570,7 +1570,7 @@ run_verify_runtime_case() {
     fi
   elif [[ $scenario == runtime-cache-filled-peak ]]; then
     if ((status == 0)) && grep -Fq 'service=postgres ' "$output" \
-      && grep -Fq 'peak=51380224 bytes unreclaimable=22478848 bytes limit=51380224 bytes headroom=28901376 bytes' "$output" \
+      && grep -Fq 'peak=58720256 bytes unreclaimable=25690112 bytes limit=58720256 bytes headroom=33030144 bytes' "$output" \
       && grep -Fq "Lima runtime memory check passed scenario=$memory_scenario" "$output"; then
       ok 'verify-runtime includes anon, kernel, and shmem in cache-filled cgroup headroom'
     else
@@ -1785,8 +1785,8 @@ expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
   '[.services[] | select((.mem_limit | tonumber) < 6291456 or (.memswap_limit | tonumber) < 6291456)] | length == 0'
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
-expect 'criterion 2: service limits total 193 MiB within the 200 MiB budget' \
-  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 193 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "51380224" and .services.teagramd.mem_limit == "50331648" and .services.cloudflared.mem_limit == "31457280" and .services["turnstile-egress"].mem_limit == "41943040" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
+expect 'criterion 2: service limits total 200 MiB within the 200 MiB budget' \
+  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 200 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "58720256" and .services.teagramd.mem_limit == "50331648" and .services.cloudflared.mem_limit == "31457280" and .services["turnstile-egress"].mem_limit == "41943040" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
 expect 'criterion 2: server has a 48 MiB limit and 17 MiB Go memory limit' \
@@ -1797,8 +1797,8 @@ if [[ $PROBE_GOMEMLIMIT == 20MiB ]]; then
 else
   not_ok 'criterion 2: memory probe keeps its 20 MiB diagnostic Go memory limit'
 fi
-expect 'criterion 2: postgres is capped at 49 MiB for full-stack startup' \
-  '(.services.postgres.mem_limit | tonumber) == 51380224'
+expect 'criterion 2: postgres is capped at 56 MiB for full-stack startup and reseed' \
+  '(.services.postgres.mem_limit | tonumber) == 58720256'
 expect 'criterion 2: postgres runs with the lima config file' \
   '.services.postgres.volumes | any(.target == "/etc/postgresql/postgresql.conf" and (.source | endswith("deploy/teagram-demo/lima/postgresql.conf")))'
 expect 'criterion 2: Postgres readiness uses TCP past the temporary initdb server' \
@@ -1876,7 +1876,7 @@ expect 'criterion 4: fixed subnets are documented values' \
   '.networks.backend.ipam.config[0].subnet == "198.18.130.0/24" and .networks.egress.ipam.config[0].subnet == "198.18.132.0/24" and .networks.edge.ipam.config[0].subnet == "198.18.133.0/24"'
 
 # Postgres sized for its limit: the config file must keep shared_buffers and
-# max_connections small enough to fit 49 MiB.
+# max_connections small enough to fit 56 MiB.
 if grep -Eq '^shared_buffers = ([1-8])MB$' "$SCRIPT_DIR/postgresql.conf" \
   && grep -Eq '^max_connections = (2[0-9]|3[0-2])$' "$SCRIPT_DIR/postgresql.conf"; then
   ok 'postgres config: shared_buffers at most 8 MB, max_connections at most 32'
@@ -1898,7 +1898,7 @@ assert_config_failure 'check.sh rejects a build key' 'FAIL config-build:' "$TAMP
 assert_config_failure 'check.sh rejects qa-invite' 'FAIL config-qa-invite:' "$TAMPERED_CONFIG_DIR/qa-invite.json"
 assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL postgres-pool:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
 assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
-  'FAIL mem-limits: all services except one-shot migrate total 243 MiB, budget is 200 MiB' \
+  'FAIL mem-limits: all services except one-shot migrate total 250 MiB, budget is 200 MiB' \
   "$TAMPERED_CONFIG_DIR/memory.json"
 assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
@@ -2194,7 +2194,7 @@ for name in env-file secret-files tunnel-token compose-config haproxy-config con
     not_ok "check.sh passes $name on the fixture"
   fi
 done
-if grep -q '^PASS mem-limits (193 MiB of 200 MiB)$' "$CHECK_OUT"; then
+if grep -q '^PASS mem-limits (200 MiB of 200 MiB)$' "$CHECK_OUT"; then
   ok 'check.sh validates the single-server memory ceiling'
 else
   not_ok 'check.sh validates the single-server memory ceiling'
