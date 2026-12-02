@@ -129,9 +129,10 @@ check now reads `pg_attribute`, which plans in under 1 MiB (backend peak RSS
 19 MiB) and returns the same result. The configured Postgres cap is restored
 to 49 MiB; the other service limits are unchanged.
 Headroom is measured against unreclaimable memory, not `memory.peak`: the peak
-counts reclaimable page cache, so postgres reaches its cap on file cache alone
-(58,720,256 of 58,720,256 bytes at first start) with `oom_kill=0`, and no limit
-could pass a gate on it. Both numbers are printed; any `oom_kill` fails.
+counts reclaimable page cache. In a historical full-stack first start with a
+56 MiB Postgres cap, page cache brought `memory.peak` to 58,720,256 bytes (the
+cap) with `oom_kill=0`; that run does not describe the current 49 MiB cap. Both
+numbers are printed; any `oom_kill` fails.
 The long-running Lima stack uses 193 MiB of limits within its 200 MiB budget.
 `migrate` has a separate 128 MiB one-shot cap and is excluded from that sum.
 The Lima host had 365 MiB available with the stack stopped, leaving at least

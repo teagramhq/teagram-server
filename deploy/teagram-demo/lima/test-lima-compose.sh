@@ -446,6 +446,8 @@ if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SC
     raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
 if "sample=end-of-start" not in runtime:
     raise SystemExit("Lima runtime headroom report must identify its end-of-start sample")
+if "historical full-stack first start with a" not in readme or "does not describe the current 49 MiB cap" not in readme:
+    raise SystemExit("Lima memory README must label the 56 MiB first-start evidence as historical")
 if any(value in startup for value in ("demo-seed", "after-reseed", "IDLE_SECONDS")):
     raise SystemExit("Lima required memory probe must stop at first start; reseed and soak live elsewhere")
 if Path(sys.argv[6]).with_name("lima-memory-soak.yml").exists():

@@ -1195,7 +1195,11 @@ func TestOpenRejectsMissingUploadPartSize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	defer func() { _ = conn.Close(ctx) }() //nolint:errcheck // best-effort close
+	t.Cleanup(func() {
+		if err := conn.Close(ctx); err != nil {
+			t.Errorf("close connection: %v", err)
+		}
+	})
 	if _, err := conn.Exec(ctx, `ALTER TABLE upload_parts DROP COLUMN size`); err != nil {
 		t.Fatalf("drop upload_parts.size sentinel: %v", err)
 	}
