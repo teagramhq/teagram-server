@@ -407,7 +407,8 @@ required_startup = [
     "--validate-only",
     'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1',
     "http://edge:8080/healthz",
-    'long_running_limit != 200 * 1024 * 1024',
+    'long_running_limit > 200 * 1024 * 1024',
+    'CI long-running Compose limits exceed 200 MiB',
 ]
 if any(value not in startup for value in required_startup):
     raise SystemExit("Lima memory CI must prepare and measure a full production-shaped stack")

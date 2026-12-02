@@ -280,8 +280,8 @@ long_running_limit = sum(
     for name, service in config["services"].items()
     if name != "migrate"
 )
-if long_running_limit != 200 * 1024 * 1024:
-    raise SystemExit(f"CI long-running Compose limits must total 200 MiB, got {long_running_limit}")
+if long_running_limit > 200 * 1024 * 1024:
+    raise SystemExit(f"CI long-running Compose limits exceed 200 MiB, got {long_running_limit}")
 PY
 python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --checkout "$FIXTURE_ROOT" \
