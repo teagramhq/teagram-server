@@ -258,7 +258,7 @@ func randomChannelID() (int64, error) {
 // channels_pkey violation is a collision — any other unique violation is a real
 // error and is returned, not retried. Exhausting channelIDAttempts is likewise
 // an error: the sequence is never the answer to a draw that will not land.
-func (s *Store) insertChannel(ctx context.Context, tx Tx, p db.InsertChannelParams) (db.Channel, error) {
+func (s *Store) insertChannel(ctx context.Context, tx NotifyingTx, p db.InsertChannelParams) (db.Channel, error) {
 	var last error
 	for range channelIDAttempts {
 		id, err := s.newChannelID()
@@ -2658,7 +2658,7 @@ func (s *Store) EditChannelUsername(ctx context.Context, channelID, callerID int
 
 	// Serialize concurrent edits for the same channel so the prune/count/insert
 	// sequence cannot race with itself.
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", channelID); err != nil {
+	if err := s.lockerForUse().XactLock(ctx, tx, channelID); err != nil {
 		return fmt.Errorf("advisory lock: %w", err)
 	}
 

@@ -29,35 +29,11 @@ type stickerSetNotifyTransport struct {
 	sent  [][]byte
 }
 
-type blockingStickerSetNotifyTransport struct {
-	stickerSetNotifyTransport
-
-	entered chan struct{}
-	release <-chan struct{}
-	first   sync.Once
-}
-
-func (t *blockingStickerSetNotifyTransport) Send(ctx context.Context, b *bin.Buffer) error {
-	blocked := false
-	t.first.Do(func() {
-		blocked = true
-		close(t.entered)
-	})
-	if blocked {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-t.release:
-		}
-	}
-	return t.stickerSetNotifyTransport.Send(ctx, b)
-}
-
 func (t *stickerSetNotifyTransport) Send(_ context.Context, b *bin.Buffer) error {
-	t.sends.Add(1)
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.sent = append(t.sent, bytes.Clone(b.Buf))
+	t.mu.Unlock()
+	t.sends.Add(1)
 	return nil
 }
 
@@ -287,7 +263,7 @@ func TestStickerSetReorderPushesKindOrderToSessions(t *testing.T) {
 	}
 }
 
-func TestStickerSetReorderReconcilesOriginAfterOlderPush(t *testing.T) {
+func TestStickerSetReorderResolvesCurrentOrderForDelayedNotification(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	blobs := testBlobs(t)
@@ -300,46 +276,14 @@ func TestStickerSetReorderReconcilesOriginAfterOlderPush(t *testing.T) {
 	ids := createInstalledUserStickerSets(t, s, fullChannelDispatcher(s), blobs, owner.ID, "push_race_alpha", "push_race_bravo")
 
 	registry := mtproto.NewSessionRegistry()
-	release := make(chan struct{})
-	transport := &blockingStickerSetNotifyTransport{entered: make(chan struct{}), release: release}
-	conn := mtproto.NewTestConn(transport, testKey())
-	conn.SetOwner(owner.ID)
-	conn.SetSession(22)
-	if !registry.Add(owner.ID, conn) {
-		t.Fatal("register originating session")
-	}
-	var releaseOnce sync.Once
-	releaseFirstPush := func() { releaseOnce.Do(func() { close(release) }) }
-	firstDone := make(chan struct{})
-	firstStarted := false
-	t.Cleanup(func() {
-		releaseFirstPush()
-		if firstStarted {
-			select {
-			case <-firstDone:
-			case <-time.After(5 * time.Second):
-				t.Error("older sticker-set order push did not finish after release")
-			}
-		}
-		registry.Remove(owner.ID, conn)
-	})
+	conn, transport := newStickerSetNotifyConn(t, registry, owner.ID, 22)
 
-	updater := api.NewUpdater(s, 2, registry, nil, pgtest.PeerDeriver())
 	olderOrder := []int64{ids[1], ids[0]}
 	if _, err := s.ReorderInstalledStickerSets(ctx, owner.ID, olderOrder); err != nil {
 		t.Fatalf("commit older reorder: %v", err)
 	}
 	authKeyID := conn.AuthKeyID()
-	firstStarted = true
-	go func() {
-		updater.DeliverStickerSets(ctx, owner.ID, authKeyID, 11, &store.StickerSetOrder{Kind: "regular", IDs: olderOrder})
-		close(firstDone)
-	}()
-	select {
-	case <-transport.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("older order push did not reach the originating session")
-	}
+	olderPayload := store.StickerSetOrderChangedPayload(owner.ID, authKeyID, 11, "regular", olderOrder)
 
 	latestOrder := []int64{ids[0], ids[1]}
 	committed, err := s.ReorderInstalledStickerSets(ctx, owner.ID, latestOrder)
@@ -349,22 +293,113 @@ func TestStickerSetReorderReconcilesOriginAfterOlderPush(t *testing.T) {
 	if len(committed) != len(latestOrder) || committed[0].ID != latestOrder[0] || committed[1].ID != latestOrder[1] {
 		t.Fatalf("newer committed order = %v, want %v", committed, latestOrder)
 	}
-	releaseFirstPush()
-	select {
-	case <-firstDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("older order push did not finish after release")
-	}
-	if got := decodeStickerSetOrder(t, transport.lastSent()).Order; !slices.Equal(got, olderOrder) {
-		t.Fatalf("delayed older order = %v, want %v", got, olderOrder)
+
+	updater := api.NewUpdater(s, 2, registry, nil, pgtest.PeerDeriver())
+	startStickerSetNotifyListener(t, ctx, dsn, updater)
+	if err := store.WaitForNotificationListener(ctx, s, 1); err != nil {
+		t.Fatalf("wait for sticker-set listener: %v", err)
 	}
 
-	updater.DeliverStickerSets(ctx, owner.ID, authKeyID, 22, &store.StickerSetOrder{Kind: "regular", IDs: latestOrder})
-	if got := transport.sends.Load(); got != 2 {
-		t.Fatalf("originating session order writes = %d, want older and reconciliation updates", got)
+	// Hold the older post-commit publish until the newer reorder has committed
+	// and its notification has already been delivered.
+	latestPayload := store.StickerSetOrderChangedPayload(owner.ID, authKeyID, 22, "regular", latestOrder)
+	if err := s.Notify(ctx, store.ChannelStickerSets, latestPayload); err != nil {
+		t.Fatalf("publish newer order: %v", err)
+	}
+	if !waitStickerSetNotifyWrites(1, transport) {
+		t.Fatal("newer sticker-set order was not delivered")
 	}
 	if got := decodeStickerSetOrder(t, transport.lastSent()).Order; !slices.Equal(got, latestOrder) {
-		t.Errorf("originating session's final order = %v, want committed order %v", got, latestOrder)
+		t.Fatalf("newer order push = %v, want committed order %v", got, latestOrder)
+	}
+	if err := s.Notify(ctx, store.ChannelStickerSets, olderPayload); err != nil {
+		t.Fatalf("release older post-commit publish: %v", err)
+	}
+	if !waitStickerSetNotifyWrites(2, transport) {
+		t.Fatal("delayed older sticker-set order was not delivered")
+	}
+	if got := decodeStickerSetOrder(t, transport.lastSent()).Order; !slices.Equal(got, latestOrder) {
+		t.Errorf("delayed older notification pushed order %v, want current order %v", got, latestOrder)
+	}
+}
+
+func TestStickerSetOrderLookupTimeoutRefreshesKindForEverySession(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	blobs := testBlobs(t)
+	dsn := pgtest.DSN(t)
+	s := openStickerStore(t, blobs, dsn)
+	owner, err := s.CreateUser(ctx, "+15551830023")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	ids := createInstalledUserStickerSets(t, s, fullChannelDispatcher(s), blobs, owner.ID, "lookup_error_alpha", "lookup_error_bravo")
+
+	registry := mtproto.NewSessionRegistry()
+	origin, originTransport := newStickerSetNotifyConn(t, registry, owner.ID, 11)
+	_, siblingTransport := newStickerSetNotifyConn(t, registry, owner.ID, 22)
+	updater := api.NewUpdater(s, 2, registry, nil, pgtest.PeerDeriver())
+	startStickerSetNotifyListener(t, ctx, dsn, updater)
+	if err := store.WaitForNotificationListener(ctx, s, 1); err != nil {
+		t.Fatalf("wait for sticker-set listener: %v", err)
+	}
+
+	locker, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect table locker: %v", err)
+	}
+	lockTx, err := locker.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin table lock: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := lockTx.Rollback(context.Background()); err != nil {
+			t.Errorf("release installed sticker-set lock: %v", err)
+		}
+		if err := locker.Close(context.Background()); err != nil {
+			t.Errorf("close table locker: %v", err)
+		}
+	})
+	if _, err := lockTx.Exec(ctx, "LOCK TABLE user_sticker_sets IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatalf("lock installed sticker sets: %v", err)
+	}
+
+	publisher, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect notification publisher: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := publisher.Close(ctx); err != nil {
+			t.Errorf("close notification publisher: %v", err)
+		}
+	})
+
+	cases := []struct {
+		kind   string
+		masks  bool
+		emojis bool
+	}{
+		{kind: "mask", masks: true},
+		{kind: "emojis", emojis: true},
+	}
+	for i, tc := range cases {
+		payload := store.StickerSetOrderChangedPayload(owner.ID, origin.AuthKeyID(), 11, tc.kind, ids)
+		if _, err := publisher.Exec(ctx, "SELECT pg_notify($1, $2)", store.ChannelStickerSets, payload); err != nil {
+			t.Fatalf("publish %s sticker-set order: %v", tc.kind, err)
+		}
+		if !waitStickerSetNotifyWrites(int32(i+1), originTransport, siblingTransport) {
+			t.Fatalf("%s lookup-timeout refresh writes: origin=%d sibling=%d", tc.kind, originTransport.sends.Load(), siblingTransport.sends.Load())
+		}
+		for name, transport := range map[string]*stickerSetNotifyTransport{
+			"origin":  originTransport,
+			"sibling": siblingTransport,
+		} {
+			update := decodeStickerSetsRefresh(t, transport.lastSent())
+			if update.Masks != tc.masks || update.Emojis != tc.emojis {
+				t.Errorf("%s %s refresh flags = masks:%t emojis:%t, want masks:%t emojis:%t", tc.kind, name, update.Masks, update.Emojis, tc.masks, tc.emojis)
+			}
+		}
 	}
 }
 
@@ -433,6 +468,20 @@ func decodeStickerSetOrder(t *testing.T, frame []byte) *tg.UpdateStickerSetsOrde
 	var update tg.UpdateStickerSetsOrder
 	if err := update.Decode(&bin.Buffer{Buf: body[start:]}); err != nil {
 		t.Fatalf("decode updateStickerSetsOrder: %v", err)
+	}
+	return &update
+}
+
+func decodeStickerSetsRefresh(t *testing.T, frame []byte) *tg.UpdateStickerSets {
+	t.Helper()
+	body := decryptPushedFrame(t, frame)
+	start := bytes.Index(body, littleEndianUint32(tg.UpdateStickerSetsTypeID))
+	if start < 0 {
+		t.Fatalf("frame lacks updateStickerSets: %x", body)
+	}
+	var update tg.UpdateStickerSets
+	if err := update.Decode(&bin.Buffer{Buf: body[start:]}); err != nil {
+		t.Fatalf("decode updateStickerSets: %v", err)
 	}
 	return &update
 }

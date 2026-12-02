@@ -422,7 +422,7 @@ func (s *Store) eraseCandidate(ctx context.Context, c ErasureCandidate, olderTha
 		}
 		return retained, fmt.Errorf("erase file %d: lock: %w", c.ID, err)
 	}
-	claimed, err := tryFileAssemblyClaim(ctx, tx, c.ID)
+	claimed, err := s.tryFileAssemblyClaim(ctx, tx, c.ID)
 	if err != nil {
 		return retained, fmt.Errorf("erase file %d: assembly claim: %w", c.ID, err)
 	}

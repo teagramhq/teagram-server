@@ -52,7 +52,7 @@ func (s *Store) CheckAndChargeUsernameLookup(ctx context.Context, callerID int64
 
 	// Serialize concurrent lookups for the same caller so the prune/count/insert
 	// sequence cannot race with itself.
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", callerID); err != nil {
+	if err := s.lockerForUse().XactLock(ctx, tx, callerID); err != nil {
 		return fmt.Errorf("advisory lock: %w", err)
 	}
 

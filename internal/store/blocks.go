@@ -68,7 +68,7 @@ func (s *Store) BlockUser(ctx context.Context, blockerID, blockedID int64) (chan
 		return false, fmt.Errorf("insert blocked user: %w", err)
 	}
 	if n > 0 {
-		if err := notifyStatusReconcile(ctx, tx, blockerID, changedViewers...); err != nil {
+		if err := s.notifyStatusReconcile(ctx, tx, blockerID, changedViewers...); err != nil {
 			return false, fmt.Errorf("notify status after blocking user: %w", err)
 		}
 	}
@@ -111,7 +111,7 @@ func (s *Store) UnblockUser(ctx context.Context, blockerID, blockedID int64) (ch
 		return false, fmt.Errorf("delete blocked user: %w", err)
 	}
 	if n > 0 {
-		if err := notifyStatusReconcile(ctx, tx, blockerID, changedViewers...); err != nil {
+		if err := s.notifyStatusReconcile(ctx, tx, blockerID, changedViewers...); err != nil {
 			return false, fmt.Errorf("notify status after unblocking user: %w", err)
 		}
 	}

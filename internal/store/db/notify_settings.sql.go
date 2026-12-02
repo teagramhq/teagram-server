@@ -36,15 +36,6 @@ func (q *Queries) DeleteNotifySettingsDifferenceCursor(ctx context.Context, auth
 	return err
 }
 
-const notifyNotifySettings = `-- name: NotifyNotifySettings :exec
-SELECT pg_notify('tg_updates', $1::text)
-`
-
-func (q *Queries) NotifyNotifySettings(ctx context.Context, payload string) error {
-	_, err := q.db.Exec(ctx, notifyNotifySettings, payload)
-	return err
-}
-
 const notifySettingsChangesForOwnerSince = `-- name: NotifySettingsChangesForOwnerSince :many
 SELECT setting.scope, setting.peer_type, setting.peer_id,
        setting.show_previews, setting.silent, setting.mute_until, setting.sound,

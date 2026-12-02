@@ -290,15 +290,6 @@ func (q *Queries) DialogUnreadMarksForPeers(ctx context.Context, arg DialogUnrea
 	return items, nil
 }
 
-const notifyDialogUnreadMark = `-- name: NotifyDialogUnreadMark :exec
-SELECT pg_notify('tg_updates', $1)
-`
-
-func (q *Queries) NotifyDialogUnreadMark(ctx context.Context, pgNotify string) error {
-	_, err := q.db.Exec(ctx, notifyDialogUnreadMark, pgNotify)
-	return err
-}
-
 const upsertDialogUnreadMark = `-- name: UpsertDialogUnreadMark :exec
 INSERT INTO user_dialog_unread_marks (owner_id, peer_type, peer_id, unread, changed_at)
 VALUES ($1, $2, $3, $4, $5)

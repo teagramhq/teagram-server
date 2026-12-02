@@ -924,6 +924,14 @@ func builtInStickerSetKind(set *builtInStickerSet) string {
 	}
 }
 
+func stickerSetCatalogKinds(catalog *stickerSetCatalog) map[int64]string {
+	kinds := make(map[int64]string, len(catalog.byID))
+	for id, set := range catalog.byID {
+		kinds[id] = builtInStickerSetKind(set)
+	}
+	return kinds
+}
+
 // handleReorderStickerSets stores the caller's order for installed sets of one
 // kind. Listed ids of other kinds, and ids not installed, are ignored.
 func (h *handlers) handleReorderStickerSets(_ *mtproto.Conn, r *mtproto.Request) (bin.Encoder, func(), error) {
@@ -971,10 +979,7 @@ func (h *handlers) handleReorderStickerSets(_ *mtproto.Conn, r *mtproto.Request)
 		h.log.Error("reorder sticker sets", "user_id", r.UserID, "err", err)
 		return nil, nil, errInternal
 	}
-	catalogKinds := make(map[int64]string, len(catalog.byID))
-	for id, set := range catalog.byID {
-		catalogKinds[id] = builtInStickerSetKind(set)
-	}
+	catalogKinds := stickerSetCatalogKinds(catalog)
 	return &tg.BoolTrue{}, func() {
 		h.notifyStickerSetOrderChanged(r, kind, catalogKinds)
 	}, nil

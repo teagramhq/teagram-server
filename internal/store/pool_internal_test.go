@@ -40,11 +40,13 @@ func TestStoreOperationsUseStoreOwnedPool(t *testing.T) {
 	s := &Store{pool: pool}
 
 	gotTx, err := s.begin(ctx)
-	if err != nil || gotTx != wantTx {
+	wrappedTx, ok := gotTx.(*notifyingTx)
+	if err != nil || !ok || wrappedTx.Tx != wantTx {
 		t.Fatalf("begin() = (%v, %v), want (%v, nil)", gotTx, err, wantTx)
 	}
 	gotTx, err = s.beginTx(ctx, options)
-	if err != nil || gotTx != wantTx {
+	wrappedTx, ok = gotTx.(*notifyingTx)
+	if err != nil || !ok || wrappedTx.Tx != wantTx {
 		t.Fatalf("beginTx() = (%v, %v), want (%v, nil)", gotTx, err, wantTx)
 	}
 	if pool.beginTx != options {

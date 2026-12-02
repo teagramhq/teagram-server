@@ -175,7 +175,7 @@ func (s *Store) setUserStickerSetLive(
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	qtx := s.queriesForTx(tx)
-	if err = qtx.LockStickerTakedownInterlock(ctx); err != nil {
+	if err = s.lockerForUse().XactLockPair(ctx, tx, 1145132116, 237731251); err != nil {
 		return nil, fmt.Errorf("lock sticker takedown interlock: %w", err)
 	}
 

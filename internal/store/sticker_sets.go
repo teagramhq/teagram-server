@@ -201,38 +201,23 @@ func (s *Store) ReorderInstalledStickerSets(ctx context.Context, userID int64, l
 	return order, nil
 }
 
-// NotifyStickerSetOrderChanged publishes the current installed order for kind.
-// It holds the same owner lock as reorders until the notification transaction
-// commits, so a delayed post-reorder callback cannot publish an older snapshot.
-func (s *Store) NotifyStickerSetOrderChanged(
-	ctx context.Context,
-	ownerID, authKeyID, sessionID int64,
-	kind string,
-	catalogKinds map[int64]string,
-) error {
-	if ownerID <= 0 || authKeyID == 0 {
-		return errors.New("notify sticker-set order: invalid owner or auth key")
+// InstalledStickerSetOrder resolves the current installed order for one kind.
+// Catalogue kinds come from the server's validated catalogue; user-created
+// kinds are read from their installed metadata.
+func (s *Store) InstalledStickerSetOrder(ctx context.Context, ownerID int64, kind string, catalogKinds map[int64]string) ([]int64, error) {
+	if ownerID <= 0 {
+		return nil, errors.New("list sticker-set order: invalid owner")
 	}
-	switch kind {
-	case "regular", "mask", "emojis":
-	default:
-		return errors.New("notify sticker-set order: invalid kind")
+	if err := validateStickerSetKind(kind); err != nil {
+		return nil, err
 	}
+	return installedStickerSetOrder(ctx, s.q, ownerID, kind, catalogKinds)
+}
 
-	notifyCtx, cancel := context.WithTimeout(ctx, notificationTimeout)
-	defer cancel()
-	tx, err := s.begin(notifyCtx)
+func installedStickerSetOrder(ctx context.Context, q Querier, ownerID int64, kind string, catalogKinds map[int64]string) ([]int64, error) {
+	rows, err := q.StickerSetsByOwner(ctx, ownerID)
 	if err != nil {
-		return fmt.Errorf("begin sticker-set order notification: %w", err)
-	}
-	defer func() { _ = tx.Rollback(notifyCtx) }() //nolint:errcheck // no-op after commit
-	qtx := s.queriesForTx(tx)
-	if _, err = qtx.LockUserStickerSetOwner(notifyCtx, ownerID); err != nil {
-		return fmt.Errorf("lock sticker-set owner %d for notification: %w", ownerID, err)
-	}
-	rows, err := qtx.StickerSetsByOwner(notifyCtx, ownerID)
-	if err != nil {
-		return fmt.Errorf("list sticker sets for notification: %w", err)
+		return nil, fmt.Errorf("list sticker sets for owner %d: %w", ownerID, err)
 	}
 	userSetIDs := make([]int64, 0, len(rows))
 	for _, row := range rows {
@@ -242,9 +227,9 @@ func (s *Store) NotifyStickerSetOrderChanged(
 	}
 	userSetKinds := make(map[int64]string, len(userSetIDs))
 	if len(userSetIDs) > 0 {
-		userSets, lookupErr := qtx.UserCreatedStickerSetsByInstalledIDs(notifyCtx, userSetIDs)
+		userSets, lookupErr := q.UserCreatedStickerSetsByInstalledIDs(ctx, userSetIDs)
 		if lookupErr != nil {
-			return fmt.Errorf("list user-created sticker-set kinds for notification: %w", lookupErr)
+			return nil, fmt.Errorf("list user-created sticker-set kinds for owner %d: %w", ownerID, lookupErr)
 		}
 		for _, set := range userSets {
 			userSetKinds[set.ID] = set.Kind
@@ -260,8 +245,52 @@ func (s *Store) NotifyStickerSetOrderChanged(
 			order = append(order, row.SetID)
 		}
 	}
+	return order, nil
+}
+
+func validateStickerSetKind(kind string) error {
+	switch kind {
+	case "regular", "mask", "emojis":
+		return nil
+	default:
+		return errors.New("invalid sticker-set kind")
+	}
+}
+
+// NotifyStickerSetOrderChanged captures the installed order under the same
+// owner lock as reorders. A listener resolves the current order again before
+// pushing because post-commit notifications can be delayed and arrive out of
+// order.
+func (s *Store) NotifyStickerSetOrderChanged(
+	ctx context.Context,
+	ownerID, authKeyID, sessionID int64,
+	kind string,
+	catalogKinds map[int64]string,
+) error {
+	if ownerID <= 0 || authKeyID == 0 {
+		return errors.New("notify sticker-set order: invalid owner or auth key")
+	}
+	if err := validateStickerSetKind(kind); err != nil {
+		return errors.New("notify sticker-set order: invalid kind")
+	}
+
+	notifyCtx, cancel := context.WithTimeout(ctx, notificationTimeout)
+	defer cancel()
+	tx, err := s.begin(notifyCtx)
+	if err != nil {
+		return fmt.Errorf("begin sticker-set order notification: %w", err)
+	}
+	defer func() { _ = tx.Rollback(notifyCtx) }() //nolint:errcheck // no-op after commit
+	qtx := s.queriesForTx(tx)
+	if _, err = qtx.LockUserStickerSetOwner(notifyCtx, ownerID); err != nil {
+		return fmt.Errorf("lock sticker-set owner %d for notification: %w", ownerID, err)
+	}
+	order, err := installedStickerSetOrder(notifyCtx, qtx, ownerID, kind, catalogKinds)
+	if err != nil {
+		return fmt.Errorf("resolve sticker-set order for notification: %w", err)
+	}
 	payload := StickerSetOrderChangedPayload(ownerID, authKeyID, sessionID, kind, order)
-	if _, err = tx.Exec(notifyCtx, `SELECT pg_notify($1, $2)`, ChannelStickerSets, payload); err != nil {
+	if err = s.notifyTx(notifyCtx, tx, ChannelStickerSets, payload); err != nil {
 		return fmt.Errorf("notify sticker-set order: %w", err)
 	}
 	if err = tx.Commit(notifyCtx); err != nil {

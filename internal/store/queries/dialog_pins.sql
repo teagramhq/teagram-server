@@ -30,9 +30,6 @@ SELECT changed_at
 FROM user_dialog_pins
 WHERE owner_id = $1 AND peer_type = 0 AND peer_id = 0;
 
--- name: NotifyDialogPinMutation :exec
-SELECT pg_notify('tg_dialog_pins', $1);
-
 -- EnsureSelfDialogForOwner creates the empty Saved Messages dialog on its
 -- first pin without advancing message pts.
 -- name: EnsureSelfDialogForOwner :exec

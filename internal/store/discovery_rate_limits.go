@@ -41,10 +41,7 @@ func (s *Store) CheckDiscoveryRateLimit(
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	if _, err := tx.Exec(ctx,
-		"SELECT pg_advisory_xact_lock($1, hashtext($2))",
-		discoveryRateLimitLockClass, "local_discovery",
-	); err != nil {
+	if err := s.lockerForUse().XactLockHashed(ctx, tx, discoveryRateLimitLockClass, "local_discovery"); err != nil {
 		return nil, fmt.Errorf("check discovery rate limit: advisory lock: %w", err)
 	}
 	qtx := s.queriesForTx(tx)

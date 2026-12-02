@@ -742,7 +742,7 @@ func (s *Store) ResetAuthorizations(ctx context.Context, ownerID, callerKeyID in
 
 	// Serialize resets for this owner, then lock and recheck the retained caller
 	// so it cannot be revoked or rebound between authorization and deletion.
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", ownerID); err != nil {
+	if err := s.lockerForUse().XactLock(ctx, tx, ownerID); err != nil {
 		return nil, fmt.Errorf("reset authorizations: lock owner: %w", err)
 	}
 	qtx := s.queriesForTx(tx)

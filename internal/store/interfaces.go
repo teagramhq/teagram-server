@@ -29,14 +29,6 @@ type storePool interface {
 	Close()
 }
 
-func execRaw(ctx context.Context, db DBTX, sql string, args ...any) (pgconn.CommandTag, error) {
-	return db.Exec(ctx, sql, args...)
-}
-
-func queryRowRaw(ctx context.Context, db DBTX, sql string, args ...any) pgx.Row {
-	return db.QueryRow(ctx, sql, args...)
-}
-
 // Tx is a transaction that can execute raw SQL and finish its transaction.
 type Tx interface {
 	DBTX
@@ -541,8 +533,6 @@ type Querier interface {
 	LockProfileUploadReceiptsForDeletion(ctx context.Context, arg db.LockProfileUploadReceiptsForDeletionParams) ([]db.LockProfileUploadReceiptsForDeletionRow, error)
 	LockRegistrationInvite(ctx context.Context, id int64) (int64, error)
 	LockServerAdministration(ctx context.Context) ([]db.ServerAdministration, error)
-	LockStickerSetCreateInterlock(ctx context.Context) error
-	LockStickerTakedownInterlock(ctx context.Context) error
 	LockUnboundAuthKey(ctx context.Context, id int64) (int64, error)
 	LockUpdateState(ctx context.Context, userID int64) (int64, error)
 	LockUploadGrants(ctx context.Context, arg db.LockUploadGrantsParams) ([]int64, error)
@@ -581,10 +571,6 @@ type Querier interface {
 	NextChannelDeletionJob(ctx context.Context) (db.NextChannelDeletionJobRow, error)
 	NextFanoutID(ctx context.Context) (int64, error)
 	NextSecretChatID(ctx context.Context) (int64, error)
-	NotifyDialogFilterMutation(ctx context.Context, pgNotify string) error
-	NotifyDialogPinMutation(ctx context.Context, pgNotify string) error
-	NotifyDialogUnreadMark(ctx context.Context, pgNotify string) error
-	NotifyNotifySettings(ctx context.Context, payload string) error
 	NotifySettingsChangesForOwnerSince(ctx context.Context, arg db.NotifySettingsChangesForOwnerSinceParams) ([]db.NotifySettingsChangesForOwnerSinceRow, error)
 	NotifySettingsDifferenceCursorByAuthKey(ctx context.Context, authKeyID int64) (db.NotifySettingsDifferenceCursorByAuthKeyRow, error)
 	NotifySettingsExceptions(ctx context.Context, arg db.NotifySettingsExceptionsParams) ([]db.NotifySettingsExceptionsRow, error)

@@ -75,14 +75,11 @@ func (s *Store) AttemptSignInForListener(ctx context.Context, addr netip.Addr, p
 	qtx := s.queriesForTx(tx)
 
 	// Advisory lock on the IP bucket serializes same-IP requests.
-	lockClass := signInFailLockClass
+	lockClass := int32(signInFailLockClass)
 	if listener == RateLimitListenerPublic {
 		lockClass = publicSignInFailLockClass
 	}
-	if _, err := tx.Exec(ctx,
-		"SELECT pg_advisory_xact_lock($1, hashtext($2))",
-		lockClass, key.String(),
-	); err != nil {
+	if err := s.lockerForUse().XactLockHashed(ctx, tx, lockClass, key.String()); err != nil {
 		return nil, fmt.Errorf("attempt sign in: %w", err)
 	}
 

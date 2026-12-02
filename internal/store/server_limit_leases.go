@@ -89,10 +89,7 @@ func (s *Store) RenewLimitLease(ctx context.Context, lease *LimitLease, ttl time
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
 	lockKey := fmt.Sprintf("%d:%s", lease.SubjectID, lease.Surface)
-	if _, err := tx.Exec(ctx,
-		"SELECT pg_advisory_xact_lock($1, hashtext($2))",
-		serverLimitLeaseLockClass, lockKey,
-	); err != nil {
+	if err := s.lockerForUse().XactLockHashed(ctx, tx, serverLimitLeaseLockClass, lockKey); err != nil {
 		return fmt.Errorf("renew limit lease %q: advisory lock: %w", lease.Surface, err)
 	}
 
@@ -129,10 +126,7 @@ func (s *Store) tryAcquireLimitLeaseOnce(
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
 	lockKey := fmt.Sprintf("%d:%s", subjectID, surface)
-	if _, err := tx.Exec(ctx,
-		"SELECT pg_advisory_xact_lock($1, hashtext($2))",
-		serverLimitLeaseLockClass, lockKey,
-	); err != nil {
+	if err := s.lockerForUse().XactLockHashed(ctx, tx, serverLimitLeaseLockClass, lockKey); err != nil {
 		return nil, nil, false, fmt.Errorf("acquire limit lease %q: advisory lock: %w", surface, err)
 	}
 
@@ -203,10 +197,7 @@ func (s *Store) ReleaseLimitLease(ctx context.Context, lease *LimitLease) error 
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	lockKey := fmt.Sprintf("%d:%s", lease.SubjectID, lease.Surface)
-	if _, err := tx.Exec(ctx,
-		"SELECT pg_advisory_xact_lock($1, hashtext($2))",
-		serverLimitLeaseLockClass, lockKey,
-	); err != nil {
+	if err := s.lockerForUse().XactLockHashed(ctx, tx, serverLimitLeaseLockClass, lockKey); err != nil {
 		return fmt.Errorf("release limit lease %q: advisory lock: %w", lease.Surface, err)
 	}
 	if _, err := s.queriesForTx(tx).DeleteServerLimitLease(ctx, db.DeleteServerLimitLeaseParams{

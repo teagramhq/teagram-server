@@ -1963,8 +1963,12 @@ func currentPts(ctx context.Context, q Querier, aID, bID int64) (int, int, error
 // channel admission paths take their channel-specific locks before them. Other
 // call sites document their own lock order.
 func lockOwners(ctx context.Context, tx Tx, ids ...int64) error {
+	return lockOwnersWith(lockerForTransaction(tx), ctx, tx, ids...)
+}
+
+func lockOwnersWith(locker Locker, ctx context.Context, tx Tx, ids ...int64) error {
 	for _, id := range ascendingUnique(ids) {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, id); err != nil {
+		if err := locker.XactLock(ctx, tx, id); err != nil {
 			return fmt.Errorf("advisory lock %d: %w", id, err)
 		}
 	}
