@@ -13,11 +13,12 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `prepare-blobs.sh` | Root, idempotent: fully allocated 4 GiB ext4 filesystem at `/srv/teagram-demo-blobs`, preserving 100 MiB free on the host filesystem, and proxy runtime directories outside the privileged checkout. Run once before starting the stack. |
 | `install-egress-isolation.sh` | Root, idempotent: installs source-scoped `FORWARD`, `DOCKER-USER`, and host `INPUT` rules and enables ordered OpenRC firewall and stack services. |
 | `egress-isolation-threat-model.md` | Scope, trust boundaries, controls, and residual risks for the Lima demo firewall policy. |
-| `ci-startup-threat-model.md` | Public Quick Tunnel exposure, fixture assets, registration controls, and residual CI risk for the full-stack probe. |
+| `ci-startup-threat-model.md` | Trust boundaries, isolated connector fixture, registration controls, and residual CI risk for the full-stack probe. |
+| `ci-tunnel-fixture.conf` | CI-only connector proxy. Its readiness and `/healthz` probes must reach the edge origin over the isolated Compose network. |
 | `deploy-access-threat-model.md` | Key custody and revocation, forced-command effects, listener isolation, and recovery for root SSH deployment access. |
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
-| `test-startup-memory.sh` | Starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, closes both registration paths, checks the front door, and records each service's cgroup peak and end-of-start unreclaimable memory, limit, headroom, and OOM state. |
+| `test-startup-memory.sh` | Starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, closes both registration paths, checks `/healthz` through the isolated CI connector fixture, and records each service's cgroup peak and end-of-start unreclaimable memory, limit, headroom, and OOM state. The connector slot uses a pinned nginx proxy with the production 30 MiB cap; its usage is not a measurement of the Cloudflare binary. |
 | `verify-runtime.sh` | Read-only post-start check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, any `oom_kill`, end-of-start headroom against unreclaimable memory (anon, shmem and kernel from `memory.stat`) with the raw cgroup peak printed beside it, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
 | `record-oom-events.sh` | Starts the Docker event recorder before Compose and waits for its unique internal-network sentinel event before allowing startup. |
 | `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
@@ -160,7 +161,7 @@ and still catches a recovered OOM-killed container after Docker clears its
 current `OOMKilled` state.
 
 The migration sample in the table completed successfully in CI before the
-enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The `test: compose` job now starts the pinned full stack and records each service's first-start cgroup peak, unreclaimable memory, limit and headroom, plus the migration values. It fails on any OOM kill or less than 2 MiB of headroom for a long-running service or migration, and uploads the raw report. Reseed and one-hour idle measurements are tracked separately (MAIN-4804).
+enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The `test: compose` job now starts the digest-pinned Lima stack and records each service's first-start cgroup peak, unreclaimable memory, limit and headroom, plus the migration values. It uses the isolated CI connector proxy in the Cloudflare service slot, so this report measures the proxy under the production 30 MiB cap rather than Cloudflared itself. It fails on any OOM kill or less than 2 MiB of headroom for a long-running service or migration, and uploads the raw report. Reseed and one-hour idle measurements are tracked separately (MAIN-4804).
 
 ## Blobs
 

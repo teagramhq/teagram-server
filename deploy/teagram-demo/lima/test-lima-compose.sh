@@ -293,26 +293,27 @@ expect 'cloudflared health requires an active tunnel connection' \
   '.services.cloudflared.healthcheck.test == ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]'
 expect 'cloudflared metrics bind to loopback' \
   '.services.cloudflared.command[5] == "127.0.0.1:20241"'
-if grep -Fq '      - 127.0.0.1:20241' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq 'CI Quick Tunnel metrics must bind to loopback' "$SCRIPT_DIR/test-startup-memory.sh"; then
-  ok 'CI Quick Tunnel override keeps metrics on loopback and checks rendered config'
+if grep -Fq 'ci-tunnel-fixture.conf' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'http://cloudflared:8080/healthz' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'proxy_pass http://edge:8080/healthz;' "$SCRIPT_DIR/ci-tunnel-fixture.conf"; then
+  ok 'CI connector fixture checks the edge health route through its proxy'
 else
-  not_ok 'CI Quick Tunnel override keeps metrics on loopback and checks rendered config'
+  not_ok 'CI connector fixture checks the edge health route through its proxy'
 fi
 if grep -Fq 'TG_REGISTRATION: closed' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'TG_PUBLIC_REGISTRATION: closed' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'TG_ADVERTISE_DEMO_GUEST_SIGN_UP: "false"' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq 'CI Quick Tunnel fixture must set' "$SCRIPT_DIR/test-startup-memory.sh"; then
-  ok 'CI Quick Tunnel fixture disables guest registration and asserts rendered settings'
+  && grep -Fq 'CI connector fixture must set' "$SCRIPT_DIR/test-startup-memory.sh"; then
+  ok 'CI connector fixture disables guest registration and asserts rendered settings'
 else
-  not_ok 'CI Quick Tunnel fixture disables guest registration and asserts rendered settings'
+  not_ok 'CI connector fixture disables guest registration and asserts rendered settings'
 fi
 if grep -Fq 'max_attempts=30' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'unreachable after %s attempts' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq '| tail -n 1 || true)' "$SCRIPT_DIR/test-startup-memory.sh"; then
-  ok 'CI Quick Tunnel probe tolerates hostname propagation and log-read failures'
+  && ! grep -Fq 'trycloudflare.com' "$SCRIPT_DIR/test-startup-memory.sh"; then
+  ok 'CI connector probe retries only its isolated health route without external DNS'
 else
-  not_ok 'CI Quick Tunnel probe tolerates hostname propagation and log-read failures'
+  not_ok 'CI connector probe retries only its isolated health route without external DNS'
 fi
 
 if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.sh" \
@@ -415,9 +416,10 @@ required_startup = [
     'stop "$EVENT_MONITOR_PID" "$EVENT_MONITOR_TOKEN" 5',
     "--rendered-compose",
     "--expected-blob-source",
-    "--url",
-    "http://edge:8080",
-    "quick-tunnel /healthz",
+    "--key-volume-metadata",
+    "ci-tunnel-fixture.conf",
+    "http://cloudflared:8080/healthz",
+    "CI tunnel connector /healthz",
 ]
 if any(value not in startup for value in required_startup):
     raise SystemExit("Lima memory CI must prepare and measure a full production-shaped stack")
@@ -457,8 +459,11 @@ if (
     or "current_authority" not in fixture_writer
     or 'mount.get("type") != "bind"' not in fixture_writer
     or 'mount.get("target") == "/var/lib/teagramd-blobs"' not in fixture_writer
+    or 'storage_id = "lima-bind:"' not in fixture_writer
+    or "rendered_key_volume" not in fixture_writer
+    or '"metadata": key_metadata' not in fixture_writer
 ):
-    raise SystemExit("Lima blob-mode fixture must bind its authority to the rendered Lima blob mount")
+    raise SystemExit("Lima blob-mode fixture must publish the rendered bind and key-volume metadata")
 job = re.search(r"(?ms)^  test-compose:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow)
 if job is None:
     raise SystemExit("CI must define the Compose test job for Lima full-stack memory checks")
@@ -494,12 +499,15 @@ if "test: compose` job now starts the pinned full stack" not in readme:
 PY
 
 LIMA_BLOB_FIXTURE=$TMP_DIR/lima-blob-mode-fixture
+KEY_VOLUME_METADATA_FILE=$TMP_DIR/key-volume-metadata.txt
+printf '65532:65532:700\n65532:65532:600\n' > "$KEY_VOLUME_METADATA_FILE"
 mkdir -p "$LIMA_BLOB_FIXTURE/deploy"
 cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$LIMA_BLOB_FIXTURE/deploy/teagram-demo"
 if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --checkout "$LIMA_BLOB_FIXTURE" \
   --rendered-compose "$LIMA_JSON" \
-  --expected-blob-source /srv/teagram-demo-blobs/data >/dev/null; then
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null; then
   ok 'Lima runtime blob-mode fixture is published and read with production code'
 else
   not_ok 'Lima runtime blob-mode fixture is published and read with production code'
@@ -512,10 +520,137 @@ cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$LIMA_BLOB_MISMATCH_FIXTURE/deploy/te
 if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --checkout "$LIMA_BLOB_MISMATCH_FIXTURE" \
   --rendered-compose "$TAMPERED_CONFIG_DIR/blob-volume.json" \
-  --expected-blob-source /srv/teagram-demo-blobs/data >/dev/null 2>&1; then
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null 2>&1; then
   not_ok 'Lima blob-mode fixture rejects a rendered blob mount type mismatch'
 else
   ok 'Lima blob-mode fixture rejects a rendered blob mount type mismatch'
+fi
+
+LIMA_BLOB_TAMPER_FIXTURE=$TMP_DIR/lima-blob-mode-tampered-fixture
+cp -a -- "$LIMA_BLOB_FIXTURE" "$LIMA_BLOB_TAMPER_FIXTURE"
+python3 - "$LIMA_BLOB_TAMPER_FIXTURE" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+checkout = pathlib.Path(sys.argv[1])
+state = checkout / ".state/blob-mode"
+record_path = state / "mode.json"
+record = json.loads(record_path.read_text(encoding="utf-8"))
+report_path = checkout / ".state/teagram-demo/reports" / (
+    f"teagramd-blob-mode-report-{record['transition_id']}.json"
+)
+report = json.loads(report_path.read_text(encoding="utf-8"))
+report["lima_ci_fixture"]["blob_mount"]["source"] = "/srv/unexpected-blob-bind"
+report_bytes = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode()
+report_path.write_bytes(report_bytes)
+record["evidence"]["report_sha256"] = hashlib.sha256(report_bytes).hexdigest()
+record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+(state / "journal/0000000001.json").write_bytes(record_bytes)
+record_path.write_bytes(record_bytes)
+PY
+if python3 - "$LIMA_BLOB_TAMPER_FIXTURE" <<'PY'
+import importlib.util
+import pathlib
+import stat
+import sys
+from unittest.mock import patch
+
+checkout = pathlib.Path(sys.argv[1])
+source = checkout / "deploy/teagram-demo/blob-mode/blob-mode-state.py"
+spec = importlib.util.spec_from_file_location("lima_blob_mode_reader", source)
+if spec is None or spec.loader is None:
+    raise SystemExit("could not load Lima blob-mode reader")
+reader = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(reader)
+
+def allow_fixture_files(path, kind, expected_mode=None):
+    info = pathlib.Path(path).lstat()
+    if stat.S_IFMT(info.st_mode) != kind or info.st_mode & 0o022:
+        raise reader.Reject("fixture-file-metadata")
+    if expected_mode is not None and stat.S_IMODE(info.st_mode) != expected_mode:
+        raise reader.Reject("fixture-file-mode")
+    return info
+
+try:
+    with patch.object(reader, "file_stat", side_effect=allow_fixture_files):
+        reader.current_authority(
+            checkout / ".state/blob-mode",
+            checkout / ".state/teagram-demo/reports",
+        )
+except reader.Reject:
+    raise SystemExit(0)
+raise SystemExit("reader accepted published blob-source drift")
+PY
+then
+  ok 'Lima published blob authority rejects bind-source drift in its report'
+else
+  not_ok 'Lima published blob authority rejects bind-source drift in its report'
+fi
+
+LIMA_KEY_TAMPER_FIXTURE=$TMP_DIR/lima-key-volume-tampered-fixture
+cp -a -- "$LIMA_BLOB_FIXTURE" "$LIMA_KEY_TAMPER_FIXTURE"
+python3 - "$LIMA_KEY_TAMPER_FIXTURE" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+checkout = pathlib.Path(sys.argv[1])
+state = checkout / ".state/blob-mode"
+record_path = state / "mode.json"
+record = json.loads(record_path.read_text(encoding="utf-8"))
+report_path = checkout / ".state/teagram-demo/reports" / (
+    f"teagramd-blob-mode-report-{record['transition_id']}.json"
+)
+report = json.loads(report_path.read_text(encoding="utf-8"))
+report["lima_ci_fixture"]["key_volume"]["name"] = "unexpected_tgkey"
+report_bytes = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode()
+report_path.write_bytes(report_bytes)
+record["evidence"]["report_sha256"] = hashlib.sha256(report_bytes).hexdigest()
+record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+(state / "journal/0000000001.json").write_bytes(record_bytes)
+record_path.write_bytes(record_bytes)
+PY
+if python3 - "$LIMA_KEY_TAMPER_FIXTURE" <<'PY'
+import importlib.util
+import pathlib
+import stat
+import sys
+from unittest.mock import patch
+
+checkout = pathlib.Path(sys.argv[1])
+source = checkout / "deploy/teagram-demo/blob-mode/blob-mode-state.py"
+spec = importlib.util.spec_from_file_location("lima_blob_mode_reader", source)
+if spec is None or spec.loader is None:
+    raise SystemExit("could not load Lima blob-mode reader")
+reader = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(reader)
+
+def allow_fixture_files(path, kind, expected_mode=None):
+    info = pathlib.Path(path).lstat()
+    if stat.S_IFMT(info.st_mode) != kind or info.st_mode & 0o022:
+        raise reader.Reject("fixture-file-metadata")
+    if expected_mode is not None and stat.S_IMODE(info.st_mode) != expected_mode:
+        raise reader.Reject("fixture-file-mode")
+    return info
+
+try:
+    with patch.object(reader, "file_stat", side_effect=allow_fixture_files):
+        reader.current_authority(
+            checkout / ".state/blob-mode",
+            checkout / ".state/teagram-demo/reports",
+        )
+except reader.Reject:
+    raise SystemExit(0)
+raise SystemExit("reader accepted published key-volume drift")
+PY
+then
+  ok 'Lima published blob authority rejects key-volume drift in its report'
+else
+  not_ok 'Lima published blob authority rejects key-volume drift in its report'
 fi
 
 # Exercise the runtime memory verifier against deterministic container and

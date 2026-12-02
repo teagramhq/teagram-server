@@ -5,6 +5,7 @@ umask 077
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -P "$SCRIPT_DIR/../../.." && pwd)
 POSTGRES_IMAGE=mirror.gcr.io/library/postgres:18-alpine@sha256:d8703cd7fba306b9fec9268ecedfa8a966846c053036a60e3635791957eb2f66
+NGINX_IMAGE=mirror.gcr.io/library/nginx:1.28.0-alpine@sha256:09ab424a8c788f8d0fe3a64429f6d19dfa526885c8609b748d0943a75dcb9f8c
 BUSYBOX_IMAGE=${BUSYBOX_IMAGE:-ghcr.io/teagramhq/teagram-server-busybox:1.37@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e}
 PROJECT="teagram-lima-memory-$(date +%s)-$$-${RANDOM}"
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/teagram-lima-memory.XXXXXX")
@@ -18,6 +19,7 @@ EVENT_START_FILE="$TMP_DIR/stack-started-at"
 EVENT_LOG_FILE="$TMP_DIR/oom-events.log"
 EVENT_MONITOR_PID_FILE="$TMP_DIR/oom-event-monitor.pid"
 EVENT_MONITOR_LOG="$TMP_DIR/oom-event-monitor.log"
+KEY_VOLUME_METADATA_FILE="$TMP_DIR/key-volume-metadata.txt"
 EVENT_MONITOR_PID=
 EVENT_MONITOR_TOKEN=
 COMPOSE_READY=0
@@ -224,17 +226,20 @@ services:
         bind:
           create_host_path: false
   cloudflared:
-    environment:
-      TUNNEL_TOKEN: ""
+    image: $NGINX_IMAGE
     command:
-      - tunnel
-      - --no-autoupdate
-      - --loglevel
-      - info
-      - --metrics
-      - 127.0.0.1:20241
-      - --url
-      - http://edge:8080
+      - nginx
+      - -c
+      - /etc/nginx/nginx.conf
+      - -g
+      - daemon off;
+    volumes:
+      - type: bind
+        source: $FIXTURE_ROOT/deploy/teagram-demo/lima/ci-tunnel-fixture.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/ready"]
 YAML
 COMPOSE_READY=1
 
@@ -254,7 +259,8 @@ sed -i "s/^TG_RSA_KEY_FINGERPRINT=0$/TG_RSA_KEY_FINGERPRINT=$fingerprint/" "$TMP
 chmod 0600 "$TMP_DIR/lima.env"
 
 verify_key_volume() {
-  docker run --rm --network none --read-only --user 65532:65532 --cap-drop ALL \
+  local metadata
+  metadata=$(docker run --rm --network none --read-only --user 65532:65532 --cap-drop ALL \
     --mount "type=volume,source=${PROJECT}_tgkey,target=/var/lib/teagramd,readonly" \
     --entrypoint /bin/sh "$POSTGRES_IMAGE" -ec '
       check_metadata() {
@@ -271,18 +277,26 @@ verify_key_volume() {
       }
       check_metadata 65532:65532:700 /var/lib/teagramd
       check_metadata 65532:65532:600 /var/lib/teagramd/server_key.pem
-    '
+      stat -c "%u:%g:%a" /var/lib/teagramd /var/lib/teagramd/server_key.pem
+    ')
+  [[ $metadata == $'65532:65532:700\n65532:65532:600' ]] || {
+    printf 'key volume metadata output was not canonical: %s\n' "$metadata" >&2
+    return 1
+  }
+  printf '%s\n' "$metadata" > "$KEY_VOLUME_METADATA_FILE"
 }
 verify_key_volume
 compose config --quiet
 compose config --format json > "$TMP_DIR/rendered-compose.json"
-python3 - "$TMP_DIR/rendered-compose.json" <<'PY'
+CI_TUNNEL_CONFIG="$FIXTURE_ROOT/deploy/teagram-demo/lima/ci-tunnel-fixture.conf"
+python3 - "$TMP_DIR/rendered-compose.json" "$NGINX_IMAGE" <<'PY'
 import json
 import sys
 
 
 with open(sys.argv[1], encoding="utf-8") as rendered_file:
     config = json.load(rendered_file)
+expected_connector_image = sys.argv[2]
 
 environment = config["services"]["teagramd"]["environment"]
 expected = {
@@ -294,28 +308,26 @@ for key, value in expected.items():
     actual = environment.get(key)
     if actual != value:
         raise SystemExit(
-            f"CI Quick Tunnel fixture must set {key}={value}, got {actual!r}"
+            f"CI connector fixture must set {key}={value}, got {actual!r}"
         )
 
-cloudflared_command = config["services"]["cloudflared"]["command"]
-metrics_address = next(
-    (
-        cloudflared_command[index + 1]
-        for index, value in enumerate(cloudflared_command[:-1])
-        if value == "--metrics"
-    ),
-    None,
-)
-if metrics_address != "127.0.0.1:20241":
-    raise SystemExit(
-        "CI Quick Tunnel metrics must bind to loopback, "
-        f"got {metrics_address!r}"
-    )
+connector = config["services"]["cloudflared"]
+if connector["image"] != expected_connector_image:
+    raise SystemExit("CI tunnel connector fixture must use its pinned local proxy image")
+if connector["healthcheck"]["test"] != [
+    "CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/ready"
+]:
+    raise SystemExit("CI tunnel connector readiness must probe its origin route")
 PY
+grep -Fq 'proxy_pass http://edge:8080/healthz;' "$CI_TUNNEL_CONFIG" || {
+  printf 'CI tunnel connector fixture must proxy readiness and health through edge\n' >&2
+  exit 1
+}
 python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --checkout "$FIXTURE_ROOT" \
   --rendered-compose "$TMP_DIR/rendered-compose.json" \
-  --expected-blob-source "$TMP_DIR/blob-data"
+  --expected-blob-source "$TMP_DIR/blob-data" \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
 python3 "$FIXTURE_ROOT/deploy/teagram-demo/blob-mode/blob-mode-state.py" authority \
   --state-dir "$FIXTURE_ROOT/.state/blob-mode" \
   --report-root "$FIXTURE_ROOT/.state/teagram-demo/reports" >/dev/null
@@ -373,23 +385,20 @@ verify_scenario() {
     | tee -a "$REPORT_FILE"
 }
 
-# Probe the origin through the per-run Cloudflare Quick Tunnel. The edge
-# container is capped at 6 MiB, and a `docker exec` into it OOM-kills runc.
+# Probe the origin through a CI-controlled connector proxy. Its /ready check
+# only succeeds while the edge /healthz route is reachable; this stays entirely
+# on the isolated Compose network and needs no public Quick Tunnel provisioning.
 probe_frontdoor() {
-  local tunnel_url='' attempt max_attempts=30
-  # cloudflared reports that the Quick Tunnel hostname may take time to resolve.
+  local attempt max_attempts=30
   for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-    tunnel_url=$(compose logs --no-color --no-log-prefix cloudflared \
-      | sed -nE 's#.*(https://[a-zA-Z0-9-]+\.trycloudflare\.com).*#\1#p' \
-      | tail -n 1 || true)
-    if [[ -n $tunnel_url ]] && docker run --rm --network "${PROJECT}_edge" \
+    if docker run --rm --network "${PROJECT}_edge" \
       --dns 1.1.1.1 --dns 1.0.0.1 "$BUSYBOX_IMAGE" \
-      wget -q -O /dev/null -T 3 "$tunnel_url/healthz"; then
+      wget -q -O /dev/null -T 3 http://cloudflared:8080/healthz; then
       return 0
     fi
     sleep 2
   done
-  printf 'cloudflared quick-tunnel /healthz was unreachable after %s attempts\n' \
+  printf 'CI tunnel connector /healthz was unreachable after %s attempts\n' \
     "$max_attempts" >&2
   return 1
 }
