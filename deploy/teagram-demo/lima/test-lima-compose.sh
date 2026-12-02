@@ -569,6 +569,10 @@ if first_start_scenario is None or "run_demo_seed" in first_start_scenario.group
     raise SystemExit("the first-start gate must not run demo-seed")
 for value in (
     "compose --profile memory-test run --rm --no-deps --pull never demo-seed",
+    "TG_CLIENT_ADDR_TRUST: socket",
+    "TG_CLIENT_ADDR_PROXY_CIDRS: \"\"",
+    "activate_seed_server",
+    "restore_production_server",
     "run_demo_seed initial",
     "run_demo_seed reseed",
     "verify_scenario after-reseed",
@@ -577,6 +581,44 @@ for value in (
 ):
     if value not in startup:
         raise SystemExit(f"Lima reseed and idle probes omit {value}")
+reseed_scenario = re.search(
+    r"(?ms)^  reseed\)\n(?P<body>.*?)(?=^  idle-soak\))",
+    startup,
+)
+idle_scenario = re.search(
+    r"(?ms)^  idle-soak\)\n(?P<body>.*?)(?=^esac$)",
+    startup,
+)
+for name, scenario, ordered_values in (
+    (
+        "reseed",
+        reseed_scenario,
+        (
+            "prepare_seed_fixture",
+            "activate_seed_server",
+            "run_demo_seed initial",
+            "run_demo_seed reseed",
+            "restore_production_server",
+            "verify_scenario after-reseed",
+        ),
+    ),
+    (
+        "idle soak",
+        idle_scenario,
+        (
+            "prepare_seed_fixture",
+            "activate_seed_server",
+            "run_demo_seed initial",
+            "restore_production_server",
+            "verify_scenario after-seed",
+            "sleep 3600",
+            "verify_scenario after-idle-3600s",
+        ),
+    ),
+):
+    positions = [] if scenario is None else [scenario.group("body").find(value) for value in ordered_values]
+    if scenario is None or any(position < 0 for position in positions) or positions != sorted(positions):
+        raise SystemExit(f"Lima {name} probe must use the private seed server and restore production before sampling")
 haproxy = re.search(r"(?ms)^  haproxy:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", lima_compose)
 if haproxy is None or "    depends_on:\n      teagramd:\n        condition: service_started" not in haproxy.group("body"):
     raise SystemExit("Lima HAProxy must start after teagramd to keep its startup health gate valid")

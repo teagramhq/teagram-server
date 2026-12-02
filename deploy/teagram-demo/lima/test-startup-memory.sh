@@ -418,14 +418,30 @@ prepare_seed_fixture() {
       /usr/local/bin/teagramd admin "$@"
   }
 
-  compose exec -T teagramd /usr/local/bin/teagramd client-config \
-    > "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
-  chown root:root "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
-  chmod 0644 "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
-  demo_prepare_seed_owner "$TMP_DIR"
-
+  # Match the private seed server profile; direct seed clients do not send PROXYv2.
   cat > "$TMP_DIR/seed-override.yaml" <<YAML
 services:
+  teagramd:
+    environment:
+      TG_UPLOADS_DISABLED: "false"
+      TG_CLIENT_ADDR_TRUST: socket
+      TG_CLIENT_ADDR_PROXY_CIDRS: ""
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      TG_TURNSTILE_SITE_KEY: ""
+      TG_TURNSTILE_SECRET_KEY_FILE: ""
+      TG_TURNSTILE_QA_BYPASS_TOKEN_FILE: ""
+      TG_TURNSTILE_SIGNIN_ENABLED: "false"
+      TG_RATE_LIMIT_SIGN_UP_IP: "32"
+      TG_RATE_LIMIT_SIGN_UP_IP_WINDOW: 1h
+      TG_RATE_LIMIT_SEND_CODE_IP: "256"
+      TG_RATE_LIMIT_SEND_CODE_IP_WINDOW: 1h
+      TG_RATE_LIMIT_SEND_CODE_IP_PHONES: "32"
+      TG_RATE_LIMIT_GET_PASSWORD_IP: "256"
+      TG_RATE_LIMIT_KEY_EXCHANGE_IP: "256"
+      TG_RATE_LIMIT_KEY_EXCHANGE_IP_TAILNET: "256"
+      TG_RATE_LIMIT_KEY_EXCHANGE_IP_WINDOW: 1h
+      TG_RATE_LIMIT_SEND: "0"
   demo-seed:
     image: teagramd:local
     profiles: [memory-test]
@@ -460,6 +476,21 @@ services:
     networks: [backend]
 YAML
   compose config --quiet
+}
+
+activate_seed_server() {
+  compose up --detach --no-deps --force-recreate --wait --wait-timeout 240 teagramd
+  compose exec -T teagramd /usr/local/bin/teagramd client-config \
+    > "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
+  chown root:root "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
+  chmod 0644 "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
+  demo_prepare_seed_owner "$TMP_DIR"
+}
+
+restore_production_server() {
+  [[ -f $TMP_DIR/seed-override.yaml ]] || return 0
+  rm -f -- "$TMP_DIR/seed-override.yaml"
+  compose up --detach --no-deps --force-recreate --wait --wait-timeout 240 teagramd
 }
 
 run_demo_seed() {
@@ -501,10 +532,10 @@ case "$MODE" in
     ;;
   reseed)
     prepare_seed_fixture
+    activate_seed_server
     run_demo_seed initial
-    probe_frontdoor
-    verify_scenario after-seed
     run_demo_seed reseed
+    restore_production_server
     probe_frontdoor
     verify_scenario after-reseed
     printf 'Lima full-stack reseed, OOM, and memory checks passed\n' \
@@ -512,7 +543,9 @@ case "$MODE" in
     ;;
   idle-soak)
     prepare_seed_fixture
+    activate_seed_server
     run_demo_seed initial
+    restore_production_server
     probe_frontdoor
     verify_scenario after-seed
     printf 'Starting Lima idle soak seconds=3600\n' | tee -a "$REPORT_FILE"
