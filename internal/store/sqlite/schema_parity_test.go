@@ -4,6 +4,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -76,11 +77,13 @@ var postgresOnlyIndexes = map[string]string{
 }
 
 func TestEmbeddedSQLiteSchemaMatchesPostgres(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
 	if err != nil {
 		t.Fatalf("connect to migrated Postgres schema: %v", err)
 	}
+	assertPostgresDatabaseUsesBytewiseDefaultCollation(t, ctx, postgres)
 	t.Cleanup(func() {
 		if err := postgres.Close(ctx); err != nil {
 			t.Errorf("close Postgres schema connection: %v", err)
@@ -103,16 +106,32 @@ func TestEmbeddedSQLiteSchemaMatchesPostgres(t *testing.T) {
 	}
 }
 
+func assertPostgresDatabaseUsesBytewiseDefaultCollation(t *testing.T, ctx context.Context, conn *pgx.Conn) {
+	t.Helper()
+	var collation string
+	if err := conn.QueryRow(ctx, `SELECT datcollate FROM pg_database WHERE datname=current_database()`).Scan(&collation); err != nil {
+		t.Fatalf("read Postgres database collation: %v", err)
+	}
+	if collation != "C" && collation != "POSIX" {
+		t.Fatalf("Postgres database collation is %q, want C or POSIX for SQLite BINARY parity", collation)
+	}
+}
+
 func TestPostgresMigrationsAfterSQLiteCutoffHaveSQLiteCoverage(t *testing.T) {
 	const cutoff uint64 = 20261127000002
 
 	postgresDir := filepath.Join("..", "..", "..", "migrations")
 	sqliteDir := "migrations_sqlite"
-	postgresFS := os.DirFS(postgresDir)
-	sqliteFS := os.DirFS(sqliteDir)
+	if err := validatePostgresMigrationsHaveSQLiteCoverage(t, os.DirFS(postgresDir), os.DirFS(sqliteDir), cutoff); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func validatePostgresMigrationsHaveSQLiteCoverage(t *testing.T, postgresFS, sqliteFS fs.FS, cutoff uint64) error {
+	t.Helper()
 	sqliteMigrations, err := readMigrations(sqliteFS)
 	if err != nil {
-		t.Fatalf("read SQLite migrations: %v", err)
+		return fmt.Errorf("read SQLite migrations: %w", err)
 	}
 	sqliteVersions := make(map[uint64]bool, len(sqliteMigrations))
 	for _, migration := range sqliteMigrations {
@@ -120,7 +139,7 @@ func TestPostgresMigrationsAfterSQLiteCutoffHaveSQLiteCoverage(t *testing.T) {
 	}
 	postgresMigrations, err := readMigrations(postgresFS)
 	if err != nil {
-		t.Fatalf("read Postgres migrations: %v", err)
+		return fmt.Errorf("read Postgres migrations: %w", err)
 	}
 	for _, migration := range postgresMigrations {
 		if migration.order <= cutoff || sqliteVersions[migration.order] {
@@ -128,16 +147,68 @@ func TestPostgresMigrationsAfterSQLiteCutoffHaveSQLiteCoverage(t *testing.T) {
 		}
 		chain, err := sqliteMigrationChainFS(postgresFS, sqliteFS, cutoff, migration.order)
 		if err != nil {
-			t.Fatalf("build SQLite migration chain through %s: %v", migration.name, err)
+			return fmt.Errorf("build SQLite migration chain through %s: %w", migration.name, err)
 		}
 		db, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "migration-"+migration.version+".db"), testKey(), Options{}, chain)
 		if err != nil {
-			t.Fatalf("apply SQLite-compatible migration chain through %s: Postgres migration needs migrations_sqlite/%s_*.sql: %v", migration.version, migration.version, err)
+			return fmt.Errorf("apply SQLite-compatible migration chain through %s: Postgres migration needs migrations_sqlite/%s_*.sql: %w", migration.version, migration.version, err)
 		}
-		closeErr := db.Close()
-		if closeErr != nil {
-			t.Fatalf("close SQLite migration chain through %s: %v", migration.version, closeErr)
+		if err := db.Close(); err != nil {
+			return fmt.Errorf("close SQLite migration chain through %s: %w", migration.version, err)
 		}
+	}
+	return nil
+}
+
+func TestPostgresMigrationCoverageGate(t *testing.T) {
+	const cutoff uint64 = 20261127000002
+
+	tests := []struct {
+		name           string
+		postgres       string
+		sqlite         string
+		wantErrorMatch string
+	}{
+		{
+			name:           "unpaired non-applicable migration fails",
+			postgres:       "CREATE INDEX baseline_value_idx ON baseline USING gin (value);",
+			wantErrorMatch: "migrations_sqlite/20261128000001_*.sql",
+		},
+		{
+			name:     "unpaired applicable migration passes",
+			postgres: "ALTER TABLE baseline ADD COLUMN extra TEXT;",
+		},
+		{
+			name:     "paired migration is skipped by coverage gate",
+			postgres: "CREATE INDEX baseline_value_idx ON baseline USING gin (value);",
+			sqlite:   "THIS IS NOT SQLITE SQL;",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			postgresFS := fstest.MapFS{
+				"20261128000001_candidate.sql": {Data: []byte(tt.postgres)},
+			}
+			sqliteFS := fstest.MapFS{
+				"20261127000002_baseline.sql": {Data: []byte("CREATE TABLE baseline (id INTEGER PRIMARY KEY, value TEXT);\n")},
+			}
+			if tt.sqlite != "" {
+				sqliteFS["20261128000001_candidate.sql"] = &fstest.MapFile{Data: []byte(tt.sqlite)}
+			}
+
+			err := validatePostgresMigrationsHaveSQLiteCoverage(t, postgresFS, sqliteFS, cutoff)
+			if tt.wantErrorMatch != "" {
+				if err == nil {
+					t.Fatal("coverage gate accepted an unpaired non-applicable migration")
+				}
+				if !strings.Contains(err.Error(), tt.wantErrorMatch) {
+					t.Fatalf("coverage gate failed for the wrong reason: %v", err)
+				}
+			}
+			if tt.wantErrorMatch == "" && err != nil {
+				t.Fatalf("coverage gate rejected migration: %v", err)
+			}
+		})
 	}
 }
 
@@ -234,6 +305,7 @@ func TestSQLiteTimestampsRoundTripAsUnixMicroseconds(t *testing.T) {
 	wholeSecond := time.Date(2026, time.December, 2, 1, 2, 3, 0, time.UTC)
 	firstFraction := wholeSecond.Add(123456 * time.Microsecond)
 	secondFraction := firstFraction.Add(time.Microsecond)
+	halfMicrosecond := wholeSecond.Add(500 * time.Nanosecond)
 	if _, err := db.ExecContext(ctx, `INSERT INTO timestamp_probe(id, at) VALUES (?, ?)`, 1, secondFraction); err != nil {
 		t.Fatalf("insert timestamp %s: %v", secondFraction.Format(time.RFC3339Nano), err)
 	}
@@ -242,6 +314,9 @@ func TestSQLiteTimestampsRoundTripAsUnixMicroseconds(t *testing.T) {
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO timestamp_probe(id, at) VALUES (?, ?)`, 3, sql.NullTime{Time: firstFraction, Valid: true}); err != nil {
 		t.Fatalf("insert timestamp %s through NullTime: %v", firstFraction.Format(time.RFC3339Nano), err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO timestamp_probe(id, at) VALUES (?, ?)`, 4, halfMicrosecond); err != nil {
+		t.Fatalf("insert sub-microsecond timestamp %s: %v", halfMicrosecond.Format(time.RFC3339Nano), err)
 	}
 
 	var nonIntegerValues int
@@ -252,7 +327,7 @@ func TestSQLiteTimestampsRoundTripAsUnixMicroseconds(t *testing.T) {
 		t.Fatalf("%d timestamps are not stored as integers", nonIntegerValues)
 	}
 
-	rows, err := db.QueryContext(ctx, `SELECT at FROM timestamp_probe ORDER BY at`)
+	rows, err := db.QueryContext(ctx, `SELECT at FROM timestamp_probe ORDER BY at, id`)
 	if err != nil {
 		t.Fatalf("read timestamps in order: %v", err)
 	}
@@ -261,7 +336,7 @@ func TestSQLiteTimestampsRoundTripAsUnixMicroseconds(t *testing.T) {
 			t.Errorf("close timestamp rows: %v", err)
 		}
 	}()
-	want := []time.Time{wholeSecond, firstFraction, secondFraction}
+	want := []time.Time{wholeSecond, wholeSecond, firstFraction, secondFraction}
 	for i, expected := range want {
 		if !rows.Next() {
 			t.Fatalf("timestamp row %d missing: %v", i, rows.Err())
@@ -305,10 +380,11 @@ func TestSQLiteBaselineMaintainsCoreTriggerInvariants(t *testing.T) {
 			t.Fatalf("insert %s user %d: %v", user.kind, user.id, err)
 		}
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE users SET kind='human' WHERE id=1`); err == nil {
+	if _, err := db.ExecContext(ctx, `UPDATE users SET kind='human' WHERE id=1`); err != nil {
+		requireErrorContains(t, err, "user kind is immutable")
+	} else {
 		t.Fatal("users_kind_immutable allowed a user kind update")
 	}
-
 	if _, err := db.ExecContext(ctx, `INSERT INTO auth_keys(id, key_value, user_id) VALUES (1, ?, 1)`, make([]byte, 256)); err != nil {
 		t.Fatalf("insert bound auth key: %v", err)
 	}
@@ -316,20 +392,44 @@ func TestSQLiteBaselineMaintainsCoreTriggerInvariants(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT ever_bound_at FROM auth_keys WHERE id=1`).Scan(&everBound); err != nil || everBound <= 0 {
 		t.Fatalf("auth key ever_bound_at = %d, err=%v; want a positive Unix-microsecond timestamp", everBound, err)
 	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO auth_keys(id, key_value, user_id) VALUES (2, ?, NULL)`, make([]byte, 256)); err != nil {
+		t.Fatalf("insert unbound auth key: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE auth_keys SET user_id=1 WHERE id=2`); err != nil {
+		t.Fatalf("bind previously unbound auth key: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT ever_bound_at FROM auth_keys WHERE id=2`).Scan(&everBound); err != nil || everBound <= 0 {
+		t.Fatalf("bound auth key ever_bound_at = %d, err=%v; want a positive Unix-microsecond timestamp", everBound, err)
+	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO files(id, uploader_id, access_hash, size, mime_type, file_name) VALUES (10, 1, 1, 3, 'image/jpeg', 'trigger.jpg')`); err != nil {
 		t.Fatalf("insert derivative parent file: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO photo_derivatives(file_id, stripped) VALUES (10, ?)`, []byte{1, 20, 20}); err != nil {
 		t.Fatalf("insert photo derivative: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE photo_derivatives SET stripped=? WHERE file_id=10`, []byte{1, 21, 21}); err == nil {
+	if _, err := db.ExecContext(ctx, `UPDATE photo_derivatives SET stripped=? WHERE file_id=10`, []byte{1, 21, 21}); err != nil {
+		requireErrorContains(t, err, "photo derivatives cannot be updated")
+	} else {
 		t.Fatal("photo derivative update succeeded")
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE files SET stored=1 WHERE id=10`); err != nil {
 		t.Fatalf("publish derivative parent file: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM photo_derivatives WHERE file_id=10`); err == nil {
+	if _, err := db.ExecContext(ctx, `DELETE FROM photo_derivatives WHERE file_id=10`); err != nil {
+		requireErrorContains(t, err, "published photo derivatives cannot be deleted")
+	} else {
 		t.Fatal("published photo derivative delete succeeded")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO files(id, uploader_id, access_hash, size, mime_type, file_name) VALUES (11, 1, 2, 3, 'image/jpeg', 'published.jpg')`); err != nil {
+		t.Fatalf("insert published derivative parent file: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE files SET stored=1 WHERE id=11`); err != nil {
+		t.Fatalf("publish second derivative parent file: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO photo_derivatives(file_id, stripped) VALUES (11, ?)`, []byte{1, 20, 20}); err != nil {
+		requireErrorContains(t, err, "photo derivatives require an unstored parent file")
+	} else {
+		t.Fatal("photo derivative insert succeeded for a stored parent file")
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO profile_upload_receipt(user_id, client_file_id, file_id, state, request_size, part_count, payload_digest, media_mode) VALUES (1, 10, 10, 0, 0, 0, ?, 'photo')`, make([]byte, 32)); err != nil {
 		t.Fatalf("insert profile upload receipt: %v", err)
@@ -349,26 +449,36 @@ func TestSQLiteBaselineMaintainsCoreTriggerInvariants(t *testing.T) {
 		make([]byte, 8), append([]byte{1}, make([]byte, 15)...), receiptCompletedAt, receiptCompletedAt.Add(100*24*time.Hour)); err != nil {
 		t.Fatalf("insert terminal message-delete receipt: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE message_delete_receipts SET local_completed_at=? WHERE owner_id=1 AND session_id=1 AND msg_id=1`, receiptCompletedAt.Add(time.Second)); err == nil {
+	if _, err := db.ExecContext(ctx, `UPDATE message_delete_receipts SET local_completed_at=? WHERE owner_id=1 AND session_id=1 AND msg_id=1`, receiptCompletedAt.Add(time.Second)); err != nil {
+		requireErrorContains(t, err, "terminal message-delete receipt fields are immutable")
+	} else {
 		t.Fatal("local no-change receipt completion anchor changed")
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE message_delete_receipts SET retain_until=? WHERE owner_id=1 AND session_id=1 AND msg_id=1`, receiptCompletedAt.Add(99*24*time.Hour)); err == nil {
+	if _, err := db.ExecContext(ctx, `UPDATE message_delete_receipts SET retain_until=? WHERE owner_id=1 AND session_id=1 AND msg_id=1`, receiptCompletedAt.Add(99*24*time.Hour)); err != nil {
+		requireErrorContains(t, err, "terminal message-delete receipt fields are immutable")
+	} else {
 		t.Fatal("terminal receipt retention deadline decreased")
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO message_delete_receipts(
 		owner_id, auth_key_id, session_id, msg_id, method, id_space, revoke, target_ids,
 		pts, pts_count, receipt_key, state, local_completed_at, retain_until
 	) VALUES (1, ?, 1, 2, 'messages.deleteMessages', 'owner_message', 0, '[2,1]', 0, 0, ?, 'local_no_change', ?, ?)`,
-		[]byte{1, 0, 0, 0, 0, 0, 0, 0}, append([]byte{2}, make([]byte, 15)...), receiptCompletedAt, receiptCompletedAt.Add(100*24*time.Hour)); err == nil {
+		[]byte{1, 0, 0, 0, 0, 0, 0, 0}, append([]byte{2}, make([]byte, 15)...), receiptCompletedAt, receiptCompletedAt.Add(100*24*time.Hour)); err != nil {
+		requireErrorContains(t, err, "message_delete_receipts_target_ids_check")
+	} else {
 		t.Fatal("unnormalized message-delete receipt target IDs were accepted")
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO admin_sticker_set_events(id, action, set_id, set_title, set_short_name, reason, session_fingerprint) VALUES (1, 'takedown', 10, 'title', 'short', 'reason', ?)`, make([]byte, 32)); err != nil {
 		t.Fatalf("insert admin sticker-set audit event: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE admin_sticker_set_events SET reason='changed' WHERE id=1`); err == nil {
+	if _, err := db.ExecContext(ctx, `UPDATE admin_sticker_set_events SET reason='changed' WHERE id=1`); err != nil {
+		requireErrorContains(t, err, "admin sticker-set audit records are append-only")
+	} else {
 		t.Fatal("admin sticker-set audit event update succeeded")
 	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM admin_sticker_set_events WHERE id=1`); err == nil {
+	if _, err := db.ExecContext(ctx, `DELETE FROM admin_sticker_set_events WHERE id=1`); err != nil {
+		requireErrorContains(t, err, "admin sticker-set audit records are append-only")
+	} else {
 		t.Fatal("admin sticker-set audit event delete succeeded")
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO chats(id, title, creator_id) VALUES (20, 'archive probe', 1)`); err != nil {
@@ -471,6 +581,149 @@ func TestSQLiteBaselineMaintainsCoreTriggerInvariants(t *testing.T) {
 	if ttlPeriod != 86400 || !expiresAt.Equal(ttlAt.Add(24*time.Hour)) {
 		t.Fatalf("TTL message = %d/%s, want 86400/%s", ttlPeriod, expiresAt.Format(time.RFC3339Nano), ttlAt.Add(24*time.Hour).Format(time.RFC3339Nano))
 	}
+	if _, err := db.ExecContext(ctx, `UPDATE channels SET ttl_period=86400 WHERE id=10`); err != nil {
+		t.Fatalf("set channel history TTL: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO channel_messages(channel_id, local_id, from_id, date, message) VALUES (10, 1, 1, ?, 'channel ttl probe')`, ttlAt); err != nil {
+		t.Fatalf("insert channel TTL message: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT ttl_period, expires_at FROM channel_messages WHERE channel_id=10 AND local_id=1`).Scan(&ttlPeriod, &expiresAt); err != nil {
+		t.Fatalf("read channel TTL message: %v", err)
+	}
+	if ttlPeriod != 86400 || !expiresAt.Equal(ttlAt.Add(24*time.Hour)) {
+		t.Fatalf("channel TTL message = %d/%s, want 86400/%s", ttlPeriod, expiresAt.Format(time.RFC3339Nano), ttlAt.Add(24*time.Hour).Format(time.RFC3339Nano))
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE channels SET ttl_period=0 WHERE id=10`); err != nil {
+		t.Fatalf("clear channel history TTL: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO channel_messages(channel_id, local_id, from_id, date, message) VALUES (10, 2, 1, ?, 'channel no TTL probe')`, ttlAt); err != nil {
+		t.Fatalf("insert channel message without history TTL: %v", err)
+	}
+	var noTTLExpiry sql.NullTime
+	if err := db.QueryRowContext(ctx, `SELECT ttl_period, expires_at FROM channel_messages WHERE channel_id=10 AND local_id=2`).Scan(&ttlPeriod, &noTTLExpiry); err != nil {
+		t.Fatalf("read channel message without history TTL: %v", err)
+	}
+	if ttlPeriod != 0 || noTTLExpiry.Valid {
+		t.Fatalf("channel message without TTL = %d/%v, want 0/null", ttlPeriod, noTTLExpiry)
+	}
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO channel_messages(channel_id, local_id, from_id, message, action_type) VALUES (10, 0, 1, 'invalid insert', 1)`); err != nil {
+		requireErrorContains(t, err, "channel post identity IDs must be positive")
+	} else {
+		t.Fatal("channel message insert accepted a zero local ID")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO channel_messages(channel_id, local_id, from_id, message, action_type) VALUES (10, 3, 1, 'update guard', 1)`); err != nil {
+		t.Fatalf("insert channel message for update guard: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE channel_messages SET from_id=0 WHERE channel_id=10 AND local_id=3`); err != nil {
+		requireErrorContains(t, err, "channel post identity IDs must be positive")
+	} else {
+		t.Fatal("channel message update accepted a zero sender ID")
+	}
+	if _, err := db.ExecContext(ctx, `DROP TRIGGER channel_messages_summary_validate_ids`); err != nil {
+		t.Fatalf("disable insert guard to seed a corrupt legacy row: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO channel_messages(channel_id, local_id, from_id, message, action_type) VALUES (10, 0, 1, 'legacy invalid row', 1)`); err != nil {
+		t.Fatalf("seed corrupt legacy channel message: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM channel_messages WHERE channel_id=10 AND local_id=0`); err != nil {
+		requireErrorContains(t, err, "channel post identity IDs must be positive")
+	} else {
+		t.Fatal("channel message delete accepted an invalid legacy row")
+	}
+}
+
+func TestServerAdministrationDeleteClearsClosedElectionMarker(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "election-delete.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `INSERT INTO server_administration(singleton_id, election_closed) VALUES (1, 1)`); err != nil {
+		t.Fatalf("close server administration election: %v", err)
+	}
+	var closedCount int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM _sqlite_server_admin_closed WHERE singleton_id=1`).Scan(&closedCount); err != nil || closedCount != 1 {
+		t.Fatalf("closed-election marker count after insert = %d, err=%v; want 1", closedCount, err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM server_administration WHERE singleton_id=1`); err != nil {
+		t.Fatalf("delete server administration row: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM _sqlite_server_admin_closed WHERE singleton_id=1`).Scan(&closedCount); err != nil || closedCount != 0 {
+		t.Fatalf("closed-election marker count after delete = %d, err=%v; want 0", closedCount, err)
+	}
+}
+
+func requireErrorContains(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected error containing %q, got nil", want)
+	}
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("error %q does not contain %q", err, want)
+	}
+}
+
+func TestSQLiteSchemaCheckFunctionBoundaries(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "check-boundaries.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	targetsJSON := func(count int) string {
+		targets := make([]int, count)
+		for i := range targets {
+			targets[i] = i + 1
+		}
+		encoded, err := json.Marshal(targets)
+		if err != nil {
+			t.Fatalf("marshal %d target IDs: %v", count, err)
+		}
+		return string(encoded)
+	}
+	keywords := func(count int) string {
+		values := make([]string, count)
+		for i := range values {
+			values[i] = "k"
+		}
+		return strings.Join(values, ",")
+	}
+	tests := []struct {
+		name string
+		sql  string
+		arg  string
+		want bool
+	}{
+		{"100 targets accepted", `SELECT message_delete_receipt_targets_are_normalized(?)`, targetsJSON(100), true},
+		{"101 targets rejected", `SELECT message_delete_receipt_targets_are_normalized(?)`, targetsJSON(101), false},
+		{"20 keywords accepted", `SELECT user_created_sticker_keywords_within_limits(?)`, keywords(20), true},
+		{"21 keywords rejected", `SELECT user_created_sticker_keywords_within_limits(?)`, keywords(21), false},
+		{"64-byte keyword accepted", `SELECT user_created_sticker_keywords_within_limits(?)`, strings.Repeat("a", 64), true},
+		{"65-byte keyword rejected", `SELECT user_created_sticker_keywords_within_limits(?)`, strings.Repeat("a", 65), false},
+		{"33 two-byte characters rejected by byte limit", `SELECT user_created_sticker_keywords_within_limits(?)`, strings.Repeat("é", 33), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got bool
+			if err := db.QueryRowContext(ctx, tt.sql, tt.arg).Scan(&got); err != nil {
+				t.Fatalf("evaluate CHECK helper: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("CHECK helper result = %t, want %t", got, tt.want)
+			}
+		})
+	}
 }
 
 func TestSQLiteServerAdministrationConstraintIsDeferred(t *testing.T) {
@@ -513,7 +766,9 @@ func TestSQLiteServerAdministrationConstraintIsDeferred(t *testing.T) {
 	if _, err := openTx.ExecContext(ctx, `INSERT INTO users(id, kind) VALUES (1, 'human')`); err != nil {
 		t.Fatalf("insert human for deferred guard: %v", err)
 	}
-	if err := openTx.Commit(); err == nil {
+	if err := openTx.Commit(); err != nil {
+		requireErrorContains(t, err, "FOREIGN KEY constraint failed")
+	} else {
 		t.Fatal("commit succeeded with a human user and an open administrator election")
 	}
 	if err := openDB.Close(); err != nil {
@@ -522,6 +777,7 @@ func TestSQLiteServerAdministrationConstraintIsDeferred(t *testing.T) {
 }
 
 func TestSQLiteOpenEnforcesMessageSearchPostingCascade(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
 	if err != nil {
@@ -654,7 +910,12 @@ func readPostgresSchema(t *testing.T, ctx context.Context, conn *pgx.Conn) schem
 			rows.Close()
 			t.Fatalf("scan Postgres column: %v", err)
 		}
-		schema.tables[table][name] = columnShape{class: postgresColumnClass(dataType, udtName), nullable: nullable == "YES"}
+		class := postgresColumnClass(dataType, udtName)
+		if strings.HasPrefix(class, "unmapped:") {
+			rows.Close()
+			t.Fatalf("unmapped Postgres column type %q (%s) at %s.%s", udtName, dataType, table, name)
+		}
+		schema.tables[table][name] = columnShape{class: class, nullable: nullable == "YES"}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -771,6 +1032,7 @@ func readSQLiteSchema(t *testing.T, ctx context.Context, db *sql.DB) schemaShape
 			t.Fatalf("inspect SQLite table %s: %v", table, err)
 		}
 		pkPositions := make(map[int]string)
+		pkDeclaredTypes := make(map[int]string)
 		for columns.Next() {
 			var cid, notNull, primary, hidden int
 			var name, declaredType string
@@ -779,9 +1041,10 @@ func readSQLiteSchema(t *testing.T, ctx context.Context, db *sql.DB) schemaShape
 				closeSQLiteRows(t, columns, "SQLite columns")
 				t.Fatalf("scan SQLite column %s: %v", table, err)
 			}
-			schema.tables[table][name] = columnShape{class: sqliteColumnClass(declaredType), nullable: notNull == 0 && primary == 0}
+			schema.tables[table][name] = columnShape{class: sqliteColumnClass(declaredType), nullable: notNull == 0}
 			if primary > 0 {
 				pkPositions[primary] = name
+				pkDeclaredTypes[primary] = declaredType
 			}
 		}
 		if err := columns.Err(); err != nil {
@@ -797,6 +1060,7 @@ func readSQLiteSchema(t *testing.T, ctx context.Context, db *sql.DB) schemaShape
 		if err != nil {
 			t.Fatalf("list SQLite indexes for %s: %v", table, err)
 		}
+		hasPrimaryIndex := false
 		for indexes.Next() {
 			var seq, unique, partial int
 			var name, origin string
@@ -805,6 +1069,7 @@ func readSQLiteSchema(t *testing.T, ctx context.Context, db *sql.DB) schemaShape
 				t.Fatalf("scan SQLite index for %s: %v", table, err)
 			}
 			if origin == "pk" {
+				hasPrimaryIndex = true
 				continue
 			}
 			index := indexShape{table: table, name: name, method: "btree", unique: unique != 0, partial: partial != 0}
@@ -866,6 +1131,13 @@ func readSQLiteSchema(t *testing.T, ctx context.Context, db *sql.DB) schemaShape
 			t.Fatalf("iterate SQLite indexes for %s: %v", table, err)
 		}
 		closeSQLiteRows(t, indexes, "SQLite indexes")
+		if !hasPrimaryIndex && len(pkPositions) == 1 && strings.EqualFold(strings.TrimSpace(pkDeclaredTypes[1]), "INTEGER") {
+			// An INTEGER PRIMARY KEY without a separate PK index aliases rowid;
+			// SQLite enforces it as non-null even though table_xinfo reports 0.
+			column := schema.tables[table][pkPositions[1]]
+			column.nullable = false
+			schema.tables[table][pkPositions[1]] = column
+		}
 
 		fks, err := db.QueryContext(ctx, `PRAGMA foreign_key_list(`+quotedTable+`)`)
 		if err != nil {
@@ -954,6 +1226,109 @@ func compareSchemaShapes(expected, actual schemaShape) []string {
 	differences = append(differences, compareSchemaForeignKeys(expected.foreignKeys, actual.foreignKeys)...)
 	sort.Strings(differences)
 	return differences
+}
+
+func TestCompareSchemaShapesReportsColumnAndForeignKeyDifferences(t *testing.T) {
+	t.Parallel()
+	expected := schemaShape{
+		tables: map[string]map[string]columnShape{
+			"sessions": {"user_id": {class: "integer", nullable: false}},
+			"users": {
+				"id":    {class: "integer", nullable: false},
+				"phone": {class: "text", nullable: true},
+			},
+		},
+		primaryKeys: map[string][]string{
+			"users": {"id"},
+		},
+		foreignKeys: []foreignKeyShape{{
+			table:      "sessions",
+			columns:    []string{"user_id"},
+			reference:  "users",
+			refColumns: []string{"id"},
+			onUpdate:   "NO ACTION",
+			onDelete:   "CASCADE",
+		}},
+	}
+	actual := schemaShape{
+		tables: map[string]map[string]columnShape{
+			"sessions": {"user_id": {class: "integer", nullable: false}},
+			"users":    {"id": {class: "integer", nullable: true}},
+		},
+		primaryKeys: expected.primaryKeys,
+		foreignKeys: []foreignKeyShape{{
+			table:      "sessions",
+			columns:    []string{"user_id"},
+			reference:  "users",
+			refColumns: []string{"id"},
+			onUpdate:   "NO ACTION",
+			onDelete:   "NO ACTION",
+		}},
+	}
+
+	differences := strings.Join(compareSchemaShapes(expected, actual), "\n")
+	for _, want := range []string{
+		"column users.phone is missing from SQLite",
+		"column users.id nullable is SQLite true, Postgres false",
+		"foreign key missing from SQLite: sessions(user_id)->users(id) ON UPDATE NO ACTION ON DELETE CASCADE",
+		"SQLite-only foreign key: sessions(user_id)->users(id) ON UPDATE NO ACTION ON DELETE NO ACTION",
+	} {
+		if !strings.Contains(differences, want) {
+			t.Errorf("schema comparison missing %q in differences:\n%s", want, differences)
+		}
+	}
+}
+
+func TestSQLitePrimaryKeyNullabilityParity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "pk-nullability.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	for _, statement := range []string{
+		`CREATE TABLE pk_nullable_probe (id TEXT PRIMARY KEY)`,
+		`CREATE TABLE pk_rowid_probe (id INTEGER PRIMARY KEY)`,
+	} {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("create primary-key probe: %v", err)
+		}
+	}
+
+	read := readSQLiteSchema(t, ctx, db.reader)
+	actual := schemaShape{
+		tables:      map[string]map[string]columnShape{},
+		primaryKeys: map[string][]string{},
+	}
+	expected := schemaShape{
+		tables: map[string]map[string]columnShape{
+			"pk_nullable_probe": {"id": {class: "text", nullable: false}},
+			"pk_rowid_probe":    {"id": {class: "integer", nullable: false}},
+		},
+		primaryKeys: map[string][]string{
+			"pk_nullable_probe": {"id"},
+			"pk_rowid_probe":    {"id"},
+		},
+	}
+	for name := range postgresOnlyIndexes {
+		expected.indexes = append(expected.indexes, indexShape{name: name, method: "gin"})
+	}
+	for _, table := range []string{"pk_nullable_probe", "pk_rowid_probe"} {
+		actual.tables[table] = read.tables[table]
+		actual.primaryKeys[table] = read.primaryKeys[table]
+	}
+	differences := strings.Join(compareSchemaShapes(expected, actual), "\n")
+	if !strings.Contains(differences, "column pk_nullable_probe.id nullable is SQLite true, Postgres false") {
+		t.Fatalf("missing NOT NULL on non-rowid primary key was not reported: %s", differences)
+	}
+	if strings.Contains(differences, "pk_rowid_probe") {
+		t.Fatalf("INTEGER PRIMARY KEY rowid alias was reported nullable: %s", differences)
+	}
 }
 
 func compareSchemaIndexes(expected, actual []indexShape) []string {
@@ -1405,6 +1780,7 @@ func TestIndexKeyIncludesNormalizedPredicatesAndExpressions(t *testing.T) {
 }
 
 func TestSchemaIndexParityChecksCollationAndSortOrder(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
 	if err != nil {
@@ -1467,6 +1843,7 @@ func TestSchemaIndexParityChecksCollationAndSortOrder(t *testing.T) {
 }
 
 func TestSchemaIndexParityChecksNullTreatment(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
 	if err != nil {
@@ -1548,21 +1925,39 @@ func equalStrings(left, right []string) bool {
 }
 
 func postgresColumnClass(dataType, udtName string) string {
-	switch {
-	case udtName == "bool" || strings.HasPrefix(udtName, "int") || udtName == "oid":
+	switch udtName {
+	case "bool", "int2", "int4", "int8", "oid":
 		return "integer"
-	case udtName == "float4" || udtName == "float8":
+	case "float4", "float8":
 		return "real"
-	case udtName == "numeric":
+	case "numeric":
 		return "numeric"
-	case udtName == "bytea":
+	case "bytea":
 		return "blob"
-	case udtName == "timestamptz" || udtName == "timestamp":
+	case "timestamptz", "timestamp":
 		return "integer"
-	case dataType == "ARRAY" || dataType == "USER-DEFINED":
+	case "text", "varchar", "bpchar", "char", "name", "date", "interval", "uuid", "inet", "cidr", "json", "jsonb", "tsvector", "tsquery":
 		return "text"
+	}
+	switch dataType {
+	case "ARRAY":
+		return "text"
+	case "USER-DEFINED":
+		return "unmapped:" + udtName
 	default:
-		return "text"
+		return "unmapped:" + dataType + "/" + udtName
+	}
+}
+
+func TestPostgresColumnClassRejectsUnmappedTypes(t *testing.T) {
+	t.Parallel()
+	for _, udtName := range []string{"date", "interval", "uuid", "inet"} {
+		if got := postgresColumnClass(strings.ToUpper(udtName), udtName); got != "text" {
+			t.Errorf("postgresColumnClass(%q, %q) = %q, want text", strings.ToUpper(udtName), udtName, got)
+		}
+	}
+	if got := postgresColumnClass("USER-DEFINED", "future_type"); got != "unmapped:future_type" {
+		t.Fatalf("unmapped PostgreSQL type class = %q, want unmapped:future_type", got)
 	}
 }
 

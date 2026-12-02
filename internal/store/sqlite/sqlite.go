@@ -903,43 +903,43 @@ func sqliteArgs(args []any) []any {
 	for i, arg := range converted {
 		switch value := arg.(type) {
 		case time.Time:
-			converted[i] = value.Round(time.Microsecond).UTC().UnixMicro()
+			converted[i] = value.UTC().UnixMicro()
 		case *time.Time:
 			if value != nil {
-				converted[i] = value.Round(time.Microsecond).UTC().UnixMicro()
+				converted[i] = value.UTC().UnixMicro()
 			}
 		case sql.NullTime:
 			if value.Valid {
-				converted[i] = value.Time.Round(time.Microsecond).UTC().UnixMicro()
+				converted[i] = value.Time.UTC().UnixMicro()
 			} else {
 				converted[i] = nil
 			}
 		case sql.NamedArg:
 			switch timestamp := value.Value.(type) {
 			case time.Time:
-				converted[i] = sql.Named(value.Name, timestamp.Round(time.Microsecond).UTC().UnixMicro())
+				converted[i] = sql.Named(value.Name, timestamp.UTC().UnixMicro())
 			case *time.Time:
 				if timestamp != nil {
-					converted[i] = sql.Named(value.Name, timestamp.Round(time.Microsecond).UTC().UnixMicro())
+					converted[i] = sql.Named(value.Name, timestamp.UTC().UnixMicro())
 				} else {
 					converted[i] = sql.Named(value.Name, nil)
 				}
 			case sql.NullTime:
 				if timestamp.Valid {
-					converted[i] = sql.Named(value.Name, timestamp.Time.Round(time.Microsecond).UTC().UnixMicro())
+					converted[i] = sql.Named(value.Name, timestamp.Time.UTC().UnixMicro())
 				} else {
 					converted[i] = sql.Named(value.Name, nil)
 				}
 			case *sql.NullTime:
 				if timestamp != nil && timestamp.Valid {
-					converted[i] = sql.Named(value.Name, timestamp.Time.Round(time.Microsecond).UTC().UnixMicro())
+					converted[i] = sql.Named(value.Name, timestamp.Time.UTC().UnixMicro())
 				} else {
 					converted[i] = sql.Named(value.Name, nil)
 				}
 			}
 		case *sql.NullTime:
 			if value != nil && value.Valid {
-				converted[i] = value.Time.Round(time.Microsecond).UTC().UnixMicro()
+				converted[i] = value.Time.UTC().UnixMicro()
 			} else {
 				converted[i] = nil
 			}
