@@ -503,6 +503,97 @@ func TestOpenRejectsWrongKey(t *testing.T) {
 	}
 }
 
+func TestOpenWrongKeyPreservesUncheckpointedWAL(t *testing.T) {
+	const helperEnv = "TEAGRAM_SQLITE_UNCLEAN_SHUTDOWN_HELPER"
+	if os.Getenv(helperEnv) == "1" {
+		h, err := Open(os.Getenv("TEAGRAM_SQLITE_UNCLEAN_SHUTDOWN_PATH"), testKey(), Options{})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		if _, err := h.ExecContext(context.Background(), `CREATE TABLE unclean_shutdown_marker (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		for id := range 3 {
+			value := fmt.Sprintf("marker-%d", id+1)
+			if _, err := h.ExecContext(context.Background(), `INSERT INTO unclean_shutdown_marker(id, value) VALUES (?, ?)`, id+1, value); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(2)
+			}
+		}
+		os.Exit(0)
+	}
+
+	path := filepath.Join(t.TempDir(), "store.db")
+	command := os.Args[0]
+	args := []string{"-test.run=^TestOpenWrongKeyPreservesUncheckpointedWAL$"}
+	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
+		command = emulator
+		args = append([]string{os.Args[0]}, args...)
+	}
+	//nolint:gosec // command is this test binary or its configured local emulator.
+	cmd := exec.CommandContext(context.Background(), command, args...)
+	cmd.Env = append(os.Environ(), helperEnv+"=1", "TEAGRAM_SQLITE_UNCLEAN_SHUTDOWN_PATH="+path)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("unclean-shutdown helper failed: %v\n%s", err, output)
+	}
+	walInfo, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatalf("stat WAL after unclean shutdown: %v", err)
+	}
+	if walInfo.Size() <= 32 {
+		t.Fatalf("unclean-shutdown WAL size = %d, want a header and committed frames", walInfo.Size())
+	}
+
+	wrong := testKey()
+	wrong[0] ^= 0xff
+	if h, err := Open(path, wrong, Options{}); err == nil {
+		if closeErr := h.Close(); closeErr != nil {
+			t.Errorf("close database unexpectedly opened with wrong key: %v", closeErr)
+		}
+		t.Fatal("Open() with wrong key succeeded")
+	}
+	walInfo, err = os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatalf("stat WAL after wrong-key open: %v", err)
+	}
+	if walInfo.Size() <= 32 {
+		t.Fatalf("wrong-key open discarded the uncheckpointed WAL (size %d)", walInfo.Size())
+	}
+
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open with original key after wrong-key attempt: %v", err)
+	}
+	defer closeTestDB(t, h)
+	rows, err := h.QueryContext(context.Background(), `SELECT id, value FROM unclean_shutdown_marker ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestRows(t, rows)
+	for id := range 3 {
+		if !rows.Next() {
+			t.Fatalf("read marker row %d: %v", id+1, rows.Err())
+		}
+		var gotID int
+		var gotValue string
+		if err := rows.Scan(&gotID, &gotValue); err != nil {
+			t.Fatal(err)
+		}
+		if gotID != id+1 || gotValue != fmt.Sprintf("marker-%d", id+1) {
+			t.Fatalf("marker row %d = (%d, %q), want (%d, %q)", id+1, gotID, gotValue, id+1, fmt.Sprintf("marker-%d", id+1))
+		}
+	}
+	if rows.Next() {
+		t.Fatal("read an unexpected extra marker row")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read marker rows: %v", err)
+	}
+}
+
 func TestOpenRecoversInterruptedInitializationWithoutAcceptingWrongKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	key := testKey()

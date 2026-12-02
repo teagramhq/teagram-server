@@ -505,6 +505,9 @@ func openWithMigrations(ctx context.Context, path string, key []byte, opts Optio
 		}
 	}()
 	pageKey := append([]byte(nil), key...)
+	if err := verifyEncryptionKey(path, pageKey); err != nil {
+		return nil, err
+	}
 
 	writer, err := openPool(path, pageKey, "rwc", synchronous)
 	if err != nil {
@@ -632,15 +635,49 @@ func releaseDatabaseLock(file *os.File) error {
 	return errors.Join(unlockErr, closeErr)
 }
 
-func openPool(path string, key []byte, mode string, synchronous string) (*sql.DB, error) {
+func verifyEncryptionKey(path string, key []byte) (resultErr error) {
+	conn, err := sqlite3.OpenFlags(encryptedDatabaseURI(path, "rwc"), sqlite3.OPEN_READWRITE|sqlite3.OPEN_CREATE|sqlite3.OPEN_URI)
+	if err != nil {
+		return fmt.Errorf("sqlite: open encrypted key probe: %w", err)
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, conn.Close())
+	}()
+	if disabled, err := conn.Config(sqlite3.DBCONFIG_NO_CKPT_ON_CLOSE, true); err != nil {
+		return fmt.Errorf("sqlite: disable checkpoint for encrypted key probe: %w", err)
+	} else if !disabled {
+		return errors.New("sqlite: failed to disable checkpoint for encrypted key probe")
+	}
+	if err := conn.Exec("PRAGMA hexkey='" + hex.EncodeToString(key) + "';"); err != nil {
+		return fmt.Errorf("sqlite: set Adiantum page key for probe: %w", err)
+	}
+	stmt, _, err := conn.Prepare(`SELECT count(*) FROM sqlite_schema`)
+	if err != nil {
+		return fmt.Errorf("sqlite: verify encrypted database key: %w", err)
+	}
+	if !stmt.Step() {
+		stepErr := stmt.Err()
+		if stepErr == nil {
+			stepErr = errors.New("sqlite: schema validation returned no row")
+		}
+		return errors.Join(fmt.Errorf("sqlite: verify encrypted database key: %w", stepErr), stmt.Close())
+	}
+	return stmt.Close()
+}
+
+func encryptedDatabaseURI(path string, mode string) string {
 	u := url.URL{Scheme: "file", Path: path}
 	query := u.Query()
 	query.Set("mode", mode)
 	query.Set("vfs", "adiantum")
 	u.RawQuery = query.Encode()
+	return u.String()
+}
+
+func openPool(path string, key []byte, mode string, synchronous string) (*sql.DB, error) {
 	keyHex := hex.EncodeToString(key)
 
-	db, err := driver.Open(u.String(), func(conn *sqlite3.Conn) error {
+	db, err := driver.Open(encryptedDatabaseURI(path, mode), func(conn *sqlite3.Conn) error {
 		if err := conn.Exec("PRAGMA hexkey='" + keyHex + "';"); err != nil {
 			return fmt.Errorf("set Adiantum page key: %w", err)
 		}
