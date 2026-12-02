@@ -493,15 +493,102 @@ restore_production_server() {
   compose up --detach --no-deps --force-recreate --wait --wait-timeout 240 teagramd
 }
 
+# Prints the memory cgroup directory of the running postgres container.
+postgres_cgroup_dir() {
+  local id pid relative
+  id=$(compose ps --quiet postgres) || return 1
+  [[ -n $id ]] || return 1
+  pid=$(docker inspect --format '{{.State.Pid}}' "$id") || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  relative=$(awk -F: '$1 == "0" { print $3; exit }' "/proc/$pid/cgroup") || return 1
+  [[ -n $relative && -d /sys/fs/cgroup$relative ]] || return 1
+  printf '%s\n' "/sys/fs/cgroup$relative"
+}
+
+# One line of postgres cgroup counters. Only counters leave the host.
+postgres_memory_line() {
+  local cgroup=$1 seconds=$2 current events stat
+  current=$(<"$cgroup/memory.current") || return 1
+  events=$(tr '\n' ' ' <"$cgroup/memory.events") || return 1
+  stat=$(awk '$1 == "anon" || $1 == "file" || $1 == "file_dirty" || $1 == "file_writeback" \
+    || $1 == "shmem" || $1 == "kernel" || $1 == "slab_unreclaimable" { printf "%s=%s ", $1, $2 }' \
+    "$cgroup/memory.stat") || return 1
+  printf 'seed-sample t=%ss current=%s %s%s\n' "$seconds" "$current" "$stat" "$events"
+}
+
+# Per-process private memory with the postgres process title, which names the
+# backend state (idle, SELECT, autovacuum worker) and nothing else.
+postgres_process_lines() {
+  local cgroup=$1 pid title
+  while read -r pid; do
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || continue
+    title=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | cut -c1-100) || continue
+    awk -v pid="$pid" -v title="$title" '
+      $1 == "RssAnon:" { anon = $2 } $1 == "RssShmem:" { shmem = $2 }
+      END { printf "seed-process pid=%s rss_anon_kb=%s rss_shmem_kb=%s title=%s\n", pid, anon, shmem, title }
+    ' "/proc/$pid/status" 2>/dev/null || continue
+  done <"$cgroup/cgroup.procs"
+}
+
+kill_seed_container() {
+  docker ps --quiet \
+    --filter "label=com.docker.compose.project=$PROJECT" \
+    --filter "label=com.docker.compose.service=demo-seed" \
+    | xargs -r docker kill >/dev/null
+}
+
+# Samples postgres every two seconds while the seed runs and stops the seed as
+# soon as postgres is no longer running: a seed talking to a dead database only
+# waits out its own 15-minute deadline.
+watch_seed_postgres() {
+  local seed_pid=$1 started=$2 cgroup=$3 pg_id=$4
+  local seconds line processes last_processes='' state oom_killed exit_code
+  local max_unreclaimable=0 unreclaimable
+  while kill -0 "$seed_pid" 2>/dev/null; do
+    seconds=$((SECONDS - started))
+    if ! state=$(docker inspect --format '{{.State.Status}} {{.State.OOMKilled}} {{.State.ExitCode}}' "$pg_id" 2>/dev/null); then
+      state='gone false -1'
+    fi
+    read -r state oom_killed exit_code <<<"$state"
+    if [[ $state != running ]]; then
+      printf 'seed-postgres-stopped t=%ss status=%s exit=%s OOMKilled=%s\n' \
+        "$seconds" "$state" "$exit_code" "$oom_killed" | tee -a "$REPORT_FILE"
+      if [[ -n $last_processes ]]; then
+        printf 'last processes before the stop:\n%s\n' "$last_processes" | tee -a "$REPORT_FILE"
+      fi
+      kill_seed_container || true
+      return 0
+    fi
+    if line=$(postgres_memory_line "$cgroup" "$seconds" 2>/dev/null); then
+      printf '%s\n' "$line" | tee -a "$REPORT_FILE"
+      unreclaimable=$(awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "=");
+        if (kv[1] == "anon" || kv[1] == "shmem" || kv[1] == "kernel") sum += kv[2] } } END { print sum + 0 }' <<<"$line")
+      if ((unreclaimable > max_unreclaimable)); then
+        max_unreclaimable=$unreclaimable
+        if processes=$(postgres_process_lines "$cgroup" 2>/dev/null); then
+          last_processes=$processes
+          printf '%s\n' "$processes" | tee -a "$REPORT_FILE"
+        fi
+      fi
+    fi
+    sleep 2
+  done
+}
+
 run_demo_seed() {
-  local phase=$1 started=$SECONDS status=0
+  local phase=$1 started=$SECONDS status=0 seed_pid cgroup pg_id
   printf 'Starting demo-seed phase=%s\n' "$phase" | tee -a "$REPORT_FILE"
-  if compose --profile memory-test run --rm --no-deps --pull never demo-seed \
-    --seed --endpoint teagramd:2443 --owner-username demo_seed_owner; then
+  pg_id=$(compose ps --quiet postgres)
+  cgroup=$(postgres_cgroup_dir)
+  compose --profile memory-test run --rm --no-deps --pull never demo-seed \
+    --seed --endpoint teagramd:2443 --owner-username demo_seed_owner &
+  seed_pid=$!
+  watch_seed_postgres "$seed_pid" "$started" "$cgroup" "$pg_id"
+  wait "$seed_pid" || status=$?
+  if ((status == 0)); then
     printf 'Completed demo-seed phase=%s elapsed_seconds=%s\n' \
       "$phase" "$((SECONDS - started))" | tee -a "$REPORT_FILE"
   else
-    status=$?
     printf 'Failed demo-seed phase=%s elapsed_seconds=%s exit=%s\n' \
       "$phase" "$((SECONDS - started))" "$status" | tee -a "$REPORT_FILE"
     return "$status"
