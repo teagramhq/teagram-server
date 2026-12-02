@@ -6,10 +6,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -26,13 +27,15 @@ type columnShape struct {
 }
 
 type indexShape struct {
-	table   string
-	name    string
-	method  string
-	unique  bool
-	partial bool
-	primary bool
-	columns []string
+	table       string
+	name        string
+	method      string
+	unique      bool
+	partial     bool
+	primary     bool
+	columns     []string
+	expressions []string
+	predicate   string
 }
 
 type foreignKeyShape struct {
@@ -102,64 +105,111 @@ func TestPostgresMigrationsAfterSQLiteCutoffHaveSQLiteCoverage(t *testing.T) {
 
 	postgresDir := filepath.Join("..", "..", "..", "migrations")
 	sqliteDir := "migrations_sqlite"
-	sqliteEntries, err := os.ReadDir(sqliteDir)
+	postgresFS := os.DirFS(postgresDir)
+	sqliteFS := os.DirFS(sqliteDir)
+	sqliteMigrations, err := readMigrations(sqliteFS)
 	if err != nil {
 		t.Fatalf("read SQLite migrations: %v", err)
 	}
-	sqliteVersions := make(map[uint64]bool, len(sqliteEntries))
-	for _, entry := range sqliteEntries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".sql" {
-			continue
-		}
-		version, _, ok := strings.Cut(strings.TrimSuffix(entry.Name(), ".sql"), "_")
-		if !ok {
-			t.Fatalf("SQLite migration %q has no numeric version prefix", entry.Name())
-		}
-		order, err := strconv.ParseUint(version, 10, 64)
-		if err != nil {
-			t.Fatalf("parse SQLite migration %q version: %v", entry.Name(), err)
-		}
-		sqliteVersions[order] = true
+	sqliteVersions := make(map[uint64]bool, len(sqliteMigrations))
+	for _, migration := range sqliteMigrations {
+		sqliteVersions[migration.order] = true
 	}
-
-	postgresEntries, err := os.ReadDir(postgresDir)
+	postgresMigrations, err := readMigrations(postgresFS)
 	if err != nil {
 		t.Fatalf("read Postgres migrations: %v", err)
 	}
-	baselineName := "20261127000002_baseline.sql"
-	baseline, err := os.ReadFile(filepath.Join(sqliteDir, baselineName))
-	if err != nil {
-		t.Fatalf("read SQLite baseline: %v", err)
-	}
-	baselineFS := fstest.MapFS{baselineName: &fstest.MapFile{Data: baseline}}
-	for _, entry := range postgresEntries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".sql" {
+	for _, migration := range postgresMigrations {
+		if migration.order <= cutoff || sqliteVersions[migration.order] {
 			continue
 		}
-		version, _, ok := strings.Cut(strings.TrimSuffix(entry.Name(), ".sql"), "_")
-		if !ok {
-			t.Fatalf("Postgres migration %q has no numeric version prefix", entry.Name())
-		}
-		order, err := strconv.ParseUint(version, 10, 64)
+		chain, err := sqliteMigrationChainFS(postgresFS, sqliteFS, cutoff, migration.order)
 		if err != nil {
-			t.Fatalf("parse Postgres migration %q version: %v", entry.Name(), err)
+			t.Fatalf("build SQLite migration chain through %s: %v", migration.name, err)
 		}
-		if order <= cutoff || sqliteVersions[order] {
-			continue
-		}
-		contents, err := os.ReadFile(filepath.Join(postgresDir, entry.Name()))
+		db, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "migration-"+migration.version+".db"), testKey(), Options{}, chain)
 		if err != nil {
-			t.Fatalf("read Postgres migration %q: %v", entry.Name(), err)
+			t.Fatalf("apply SQLite-compatible migration chain through %s: Postgres migration needs migrations_sqlite/%s_*.sql: %v", migration.version, migration.version, err)
 		}
-		db, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "migration-"+version+".db"), testKey(), Options{}, baselineFS)
-		if err != nil {
-			t.Fatalf("open SQLite baseline for Postgres migration %s: %v", version, err)
-		}
-		_, applyErr := db.ExecContext(context.Background(), string(contents))
 		closeErr := db.Close()
-		if applyErr != nil || closeErr != nil {
-			t.Fatalf("Postgres migration %s is not SQLite-compatible and needs migrations_sqlite/%s_*.sql: %v", version, version, errors.Join(applyErr, closeErr))
+		if closeErr != nil {
+			t.Fatalf("close SQLite migration chain through %s: %v", migration.version, closeErr)
 		}
+	}
+}
+
+func sqliteMigrationChainFS(postgresFS, sqliteFS fs.FS, cutoff, through uint64) (fstest.MapFS, error) {
+	if through < cutoff {
+		return nil, fmt.Errorf("migration %d precedes SQLite baseline %d", through, cutoff)
+	}
+	postgresMigrations, err := readMigrations(postgresFS)
+	if err != nil {
+		return nil, fmt.Errorf("read Postgres migrations: %w", err)
+	}
+	sqliteMigrations, err := readMigrations(sqliteFS)
+	if err != nil {
+		return nil, fmt.Errorf("read SQLite migrations: %w", err)
+	}
+	var baseline *migrationSource
+	selected := make(map[uint64]migrationSource)
+	for _, migration := range postgresMigrations {
+		if migration.order > cutoff && migration.order <= through {
+			selected[migration.order] = migration
+		}
+	}
+	for i := range sqliteMigrations {
+		migration := sqliteMigrations[i]
+		if migration.order == cutoff {
+			baseline = &sqliteMigrations[i]
+			continue
+		}
+		if migration.order > cutoff && migration.order <= through {
+			selected[migration.order] = migration
+		}
+	}
+	if baseline == nil {
+		return nil, fmt.Errorf("SQLite migrations have no baseline at cutoff %d", cutoff)
+	}
+	if _, ok := selected[through]; !ok {
+		return nil, fmt.Errorf("no SQLite or Postgres migration at candidate version %d", through)
+	}
+	chain := fstest.MapFS{baseline.name: &fstest.MapFile{Data: baseline.sql}}
+	for _, migration := range selected {
+		chain[migration.name] = &fstest.MapFile{Data: migration.sql}
+	}
+	return chain, nil
+}
+
+func TestSQLiteMigrationChainUsesPriorSidecar(t *testing.T) {
+	const cutoff uint64 = 20261127000002
+	const candidate uint64 = 20261128000002
+
+	postgresMigrations := fstest.MapFS{
+		"20261127000002_baseline.sql":  {Data: []byte("CREATE TABLE baseline (id INTEGER PRIMARY KEY);\n")},
+		"20261128000001_prior.sql":     {Data: []byte("CREATE TABLE sidecar_dependency (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY);\n")},
+		"20261128000002_candidate.sql": {Data: []byte("CREATE INDEX sidecar_dependency_id_idx ON sidecar_dependency (id);\n")},
+	}
+	sqliteMigrations := fstest.MapFS{
+		"20261127000002_baseline.sql": {Data: []byte("CREATE TABLE baseline (id INTEGER PRIMARY KEY);\n")},
+		"20261128000001_prior.sql":    {Data: []byte("CREATE TABLE sidecar_dependency (id INTEGER PRIMARY KEY);\n")},
+	}
+
+	chain, err := sqliteMigrationChainFS(postgresMigrations, sqliteMigrations, cutoff, candidate)
+	if err != nil {
+		t.Fatalf("build SQLite migration chain: %v", err)
+	}
+	db, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "migration-chain.db"), testKey(), Options{}, chain)
+	if err != nil {
+		t.Fatalf("open SQLite migration chain through candidate %d: %v", candidate, err)
+	}
+	defer closeTestDB(t, db)
+
+	var indexCount int
+	if err := db.reader.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='sidecar_dependency_id_idx'`).Scan(&indexCount); err != nil {
+		t.Fatalf("check candidate index: %v", err)
+	}
+	if indexCount != 1 {
+		t.Fatalf("candidate index count = %d, want 1", indexCount)
 	}
 }
 
@@ -612,10 +662,15 @@ func readPostgresSchema(t *testing.T, ctx context.Context, conn *pgx.Conn) schem
 	rows, err = conn.Query(ctx, `
 		SELECT tbl.relname, idx.relname, am.amname, pi.indisunique, pi.indisprimary,
 		       (pi.indpred IS NOT NULL),
-		       ARRAY(SELECT COALESCE(att.attname, pg_get_indexdef(pi.indexrelid,key.ordinality::int,true))
+		       ARRAY(SELECT COALESCE(att.attname, '<expression>')
 	             FROM unnest(pi.indkey) WITH ORDINALITY AS key(attnum,ordinality)
 	             LEFT JOIN pg_attribute att ON att.attrelid=pi.indrelid AND att.attnum=key.attnum
-	             WHERE key.ordinality<=pi.indnkeyatts ORDER BY key.ordinality)
+	             WHERE key.ordinality<=pi.indnkeyatts ORDER BY key.ordinality),
+		       ARRAY(SELECT CASE WHEN att.attnum IS NULL THEN pg_get_indexdef(pi.indexrelid,key.ordinality::int,true) ELSE '' END
+	             FROM unnest(pi.indkey) WITH ORDINALITY AS key(attnum,ordinality)
+	             LEFT JOIN pg_attribute att ON att.attrelid=pi.indrelid AND att.attnum=key.attnum
+	             WHERE key.ordinality<=pi.indnkeyatts ORDER BY key.ordinality),
+		       COALESCE(pg_get_expr(pi.indpred, pi.indrelid, true), '')
 		FROM pg_index pi JOIN pg_class tbl ON tbl.oid=pi.indrelid
 		JOIN pg_namespace ns ON ns.oid=tbl.relnamespace JOIN pg_class idx ON idx.oid=pi.indexrelid
 		JOIN pg_am am ON am.oid=idx.relam WHERE ns.nspname='public' ORDER BY tbl.relname,idx.relname`)
@@ -624,14 +679,9 @@ func readPostgresSchema(t *testing.T, ctx context.Context, conn *pgx.Conn) schem
 	}
 	for rows.Next() {
 		var index indexShape
-		if err := rows.Scan(&index.table, &index.name, &index.method, &index.unique, &index.primary, &index.partial, &index.columns); err != nil {
+		if err := rows.Scan(&index.table, &index.name, &index.method, &index.unique, &index.primary, &index.partial, &index.columns, &index.expressions, &index.predicate); err != nil {
 			rows.Close()
 			t.Fatalf("scan Postgres index: %v", err)
-		}
-		for i, column := range index.columns {
-			if strings.ContainsAny(column, "() ") {
-				index.columns[i] = "<expression>"
-			}
 		}
 		schema.indexes = append(schema.indexes, index)
 		if index.primary {
@@ -742,6 +792,17 @@ func readSQLiteSchema(t *testing.T, ctx context.Context, db *sql.DB) schemaShape
 				continue
 			}
 			index := indexShape{table: table, name: name, method: "btree", unique: unique != 0, partial: partial != 0}
+			var definition sql.NullString
+			if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE type='index' AND name=?`, name).Scan(&definition); err != nil {
+				closeSQLiteRows(t, indexes, "SQLite indexes")
+				t.Fatalf("read SQLite index definition %s: %v", name, err)
+			}
+			keyDefinitions, predicate, err := sqliteIndexDefinitionParts(definition.String)
+			if err != nil {
+				closeSQLiteRows(t, indexes, "SQLite indexes")
+				t.Fatalf("parse SQLite index definition %s: %v", name, err)
+			}
+			index.predicate = predicate
 			parts, err := db.QueryContext(ctx, `PRAGMA index_xinfo("`+strings.ReplaceAll(name, `"`, `""`)+`")`)
 			if err != nil {
 				closeSQLiteRows(t, indexes, "SQLite indexes")
@@ -758,8 +819,15 @@ func readSQLiteSchema(t *testing.T, ctx context.Context, db *sql.DB) schemaShape
 				if key == 1 {
 					if column.Valid {
 						index.columns = append(index.columns, column.String)
+						index.expressions = append(index.expressions, "")
 					} else {
 						index.columns = append(index.columns, "<expression>")
+						if seqNo >= len(keyDefinitions) {
+							closeSQLiteRows(t, parts, "SQLite index parts")
+							closeSQLiteRows(t, indexes, "SQLite indexes")
+							t.Fatalf("SQLite index %s has an expression key without a CREATE INDEX definition", name)
+						}
+						index.expressions = append(index.expressions, keyDefinitions[seqNo])
 					}
 				}
 			}
@@ -930,7 +998,368 @@ func compareSchemaForeignKeys(expected, actual []foreignKeyShape) []string {
 }
 
 func indexKey(index indexShape) string {
-	return fmt.Sprintf("%s|unique=%t|partial=%t|%s", index.table, index.unique, index.partial, strings.Join(index.columns, ","))
+	keys := make([]string, len(index.columns))
+	for i, column := range index.columns {
+		keys[i] = column
+		if column == "<expression>" && i < len(index.expressions) {
+			keys[i] += "(" + normalizeIndexSQL(index.expressions[i]) + ")"
+		}
+	}
+	return fmt.Sprintf("%s|unique=%t|partial=%t|predicate=%s|%s", index.table, index.unique, index.partial, normalizeIndexSQL(index.predicate), strings.Join(keys, ","))
+}
+
+func normalizeIndexSQL(expression string) string {
+	tokens := tokenizeIndexSQL(expression)
+	for hasRedundantOuterParens(tokens) {
+		tokens = tokens[1 : len(tokens)-1]
+	}
+	tokens = stripRedundantPredicateParens(tokens)
+	for hasRedundantOuterParens(tokens) {
+		tokens = tokens[1 : len(tokens)-1]
+	}
+
+	var normalized []string
+	for i := 0; i < len(tokens); i++ {
+		token := tokens[i]
+		if token.kind == 's' && i+2 < len(tokens) && tokens[i+1].value == "::" && tokens[i+2].kind == 'i' && tokens[i+2].value == "text" {
+			i += 2
+		}
+		normalized = append(normalized, token.value)
+	}
+	return strings.Join(normalized, " ")
+}
+
+func stripRedundantPredicateParens(tokens []indexSQLToken) []indexSQLToken {
+	for {
+		stripped := false
+		for start, token := range tokens {
+			if token.kind != 'p' || token.value != "(" || previousIndexSQLTokenIsCall(tokens, start) {
+				continue
+			}
+			depth := 0
+		endGroup:
+			for end := start; end < len(tokens); end++ {
+				if tokens[end].kind != 'p' {
+					continue
+				}
+				switch tokens[end].value {
+				case "(":
+					depth++
+				case ")":
+					depth--
+					if depth == 0 {
+						if isPredicateAtom(tokens[start+1 : end]) {
+							stripped = true
+							without := make([]indexSQLToken, 0, len(tokens)-2)
+							without = append(without, tokens[:start]...)
+							without = append(without, tokens[start+1:end]...)
+							without = append(without, tokens[end+1:]...)
+							tokens = without
+						}
+						break endGroup
+					}
+				}
+			}
+			if stripped {
+				break
+			}
+		}
+		if !stripped {
+			return tokens
+		}
+	}
+}
+
+func previousIndexSQLTokenIsCall(tokens []indexSQLToken, start int) bool {
+	if start == 0 {
+		return false
+	}
+	previous := tokens[start-1]
+	if previous.value == ")" {
+		return true
+	}
+	if previous.kind != 'i' {
+		return false
+	}
+	switch previous.value {
+	case "and", "or", "not", "is", "in", "between", "like", "exists":
+		return false
+	default:
+		return true
+	}
+}
+
+func isPredicateAtom(tokens []indexSQLToken) bool {
+	depth := 0
+	hasPredicateOperator := false
+	for _, token := range tokens {
+		if token.kind == 'p' {
+			switch token.value {
+			case "(":
+				depth++
+			case ")":
+				depth--
+			case "=", "<", ">", "<=", ">=", "<>", "!=":
+				if depth == 0 {
+					hasPredicateOperator = true
+				}
+			}
+			continue
+		}
+		if depth == 0 {
+			if token.kind == 'i' && (token.value == "and" || token.value == "or") {
+				return false
+			}
+			if token.kind == 'i' && (token.value == "is" || token.value == "like" || token.value == "in" || token.value == "between" || token.value == "glob" || token.value == "match" || token.value == "regexp") {
+				hasPredicateOperator = true
+			}
+		}
+	}
+	return hasPredicateOperator || len(tokens) > 0 && tokens[0].kind == 'i' && tokens[0].value == "not"
+}
+
+type indexSQLToken struct {
+	kind  byte
+	value string
+}
+
+var indexSQLTokenPattern = regexp.MustCompile(`'(''|[^'])*'|"(""|[^"])*"|[[:alpha:]_][[:alnum:]_$]*|[0-9]+([.][0-9]+)?|::|<=|>=|<>|!=|[^[:space:]]`)
+
+func tokenizeIndexSQL(expression string) []indexSQLToken {
+	var tokens []indexSQLToken
+	for _, value := range indexSQLTokenPattern.FindAllString(expression, -1) {
+		switch value[0] {
+		case '\'':
+			tokens = append(tokens, indexSQLToken{kind: 's', value: value})
+		case '"':
+			tokens = append(tokens, indexSQLToken{kind: 'i', value: strings.ReplaceAll(value[1:len(value)-1], `""`, `"`)})
+		default:
+			if value[0] >= '0' && value[0] <= '9' {
+				tokens = append(tokens, indexSQLToken{kind: 'n', value: value})
+				continue
+			}
+			if (value[0] >= 'a' && value[0] <= 'z') || (value[0] >= 'A' && value[0] <= 'Z') || value[0] == '_' {
+				word := strings.ToLower(value)
+				switch word {
+				case "true":
+					tokens = append(tokens, indexSQLToken{kind: 'n', value: "1"})
+				case "false":
+					tokens = append(tokens, indexSQLToken{kind: 'n', value: "0"})
+				default:
+					tokens = append(tokens, indexSQLToken{kind: 'i', value: word})
+				}
+				continue
+			}
+			tokens = append(tokens, indexSQLToken{kind: 'p', value: value})
+		}
+	}
+	return tokens
+}
+
+func isIndexSQLIdentifierPart(value byte) bool {
+	return value == '_' || value == '$' || value >= '0' && value <= '9' || value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z'
+}
+
+func hasRedundantOuterParens(tokens []indexSQLToken) bool {
+	if len(tokens) < 2 || tokens[0].kind != 'p' || tokens[0].value != "(" || tokens[len(tokens)-1].kind != 'p' || tokens[len(tokens)-1].value != ")" {
+		return false
+	}
+	depth := 0
+	for i, token := range tokens {
+		switch token.value {
+		case "(":
+			if token.kind != 'p' {
+				continue
+			}
+			depth++
+		case ")":
+			if token.kind != 'p' {
+				continue
+			}
+			depth--
+			if depth == 0 && i != len(tokens)-1 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+func sqliteIndexDefinitionParts(definition string) ([]string, string, error) {
+	if strings.TrimSpace(definition) == "" {
+		return nil, "", nil
+	}
+	open := findSQLParen(definition, 0)
+	if open < 0 {
+		return nil, "", errors.New("CREATE INDEX statement has no key list")
+	}
+	closeParen, err := matchingSQLParen(definition, open)
+	if err != nil {
+		return nil, "", err
+	}
+	keys, err := splitSQLList(definition[open+1 : closeParen])
+	if err != nil {
+		return nil, "", err
+	}
+	predicate := ""
+	if where := findSQLKeyword(definition, closeParen+1, "WHERE"); where >= 0 {
+		predicate = strings.TrimSpace(definition[where+len("WHERE"):])
+	}
+	return keys, predicate, nil
+}
+
+func findSQLParen(sql string, start int) int {
+	quote := byte(0)
+	for i := start; i < len(sql); i++ {
+		char := sql[i]
+		if quote != 0 {
+			if char == quote {
+				if quote != ']' && i+1 < len(sql) && sql[i+1] == quote {
+					i++
+				} else {
+					quote = 0
+				}
+			}
+			continue
+		}
+		switch char {
+		case '\'', '"', '`':
+			quote = char
+		case '[':
+			quote = ']'
+		case '(':
+			return i
+		}
+	}
+	return -1
+}
+
+func matchingSQLParen(sql string, open int) (int, error) {
+	depth := 0
+	quote := byte(0)
+	for i := open; i < len(sql); i++ {
+		char := sql[i]
+		if quote != 0 {
+			if char == quote {
+				if quote != ']' && i+1 < len(sql) && sql[i+1] == quote {
+					i++
+				} else {
+					quote = 0
+				}
+			}
+			continue
+		}
+		switch char {
+		case '\'', '"', '`':
+			quote = char
+		case '[':
+			quote = ']'
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i, nil
+			}
+		}
+	}
+	return 0, errors.New("CREATE INDEX statement has an unclosed key list")
+}
+
+func splitSQLList(sql string) ([]string, error) {
+	var values []string
+	start := 0
+	depth := 0
+	quote := byte(0)
+	for i := 0; i < len(sql); i++ {
+		char := sql[i]
+		if quote != 0 {
+			if char == quote {
+				if quote != ']' && i+1 < len(sql) && sql[i+1] == quote {
+					i++
+				} else {
+					quote = 0
+				}
+			}
+			continue
+		}
+		switch char {
+		case '\'', '"', '`':
+			quote = char
+		case '[':
+			quote = ']'
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				values = append(values, strings.TrimSpace(sql[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	if quote != 0 || depth != 0 {
+		return nil, errors.New("CREATE INDEX key list has an unterminated quote or parenthesis")
+	}
+	values = append(values, strings.TrimSpace(sql[start:]))
+	return values, nil
+}
+
+func findSQLKeyword(sql string, start int, keyword string) int {
+	quote := byte(0)
+	for i := start; i+len(keyword) <= len(sql); i++ {
+		char := sql[i]
+		if quote != 0 {
+			if char == quote {
+				if quote != ']' && i+1 < len(sql) && sql[i+1] == quote {
+					i++
+				} else {
+					quote = 0
+				}
+			}
+			continue
+		}
+		switch char {
+		case '\'', '"', '`':
+			quote = char
+		case '[':
+			quote = ']'
+		default:
+			if strings.EqualFold(sql[i:i+len(keyword)], keyword) && (i == 0 || !isIndexSQLIdentifierPart(sql[i-1])) && (i+len(keyword) == len(sql) || !isIndexSQLIdentifierPart(sql[i+len(keyword)])) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func TestIndexKeyIncludesNormalizedPredicatesAndExpressions(t *testing.T) {
+	base := indexShape{
+		table:       "user_created_sticker_sets",
+		unique:      true,
+		partial:     true,
+		columns:     []string{"<expression>"},
+		expressions: []string{"lower(short_name)"},
+		predicate:   "((deleted = false) AND (state = 'issued'::text))",
+	}
+	formattedEquivalent := base
+	formattedEquivalent.expressions = []string{`LOWER ( "short_name" )`}
+	formattedEquivalent.predicate = "deleted = 0 AND state='issued'"
+	if indexKey(base) != indexKey(formattedEquivalent) {
+		t.Fatalf("equivalent index definitions have different keys: %q and %q", indexKey(base), indexKey(formattedEquivalent))
+	}
+
+	changedPredicate := base
+	changedPredicate.predicate = "(state = 'closed')"
+	if indexKey(base) == indexKey(changedPredicate) {
+		t.Fatal("index key ignores a changed partial-index predicate")
+	}
+	changedExpression := base
+	changedExpression.expressions = []string{"lower(title)"}
+	if indexKey(base) == indexKey(changedExpression) {
+		t.Fatal("index key ignores a changed expression definition")
+	}
 }
 
 func foreignKeyKey(fk foreignKeyShape) string {
