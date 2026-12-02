@@ -1442,6 +1442,10 @@ assert_text_order(wipe, "wipe-weekly.sh activity gate", [
     'demo_wipe_take_exclusive_lock "$WIPE_LOCK" 1200',
     'demo_wipe_lock_prepare "$LEGACY_ACTIVITY_LOCK" 0',
     'demo_wipe_take_exclusive_lock "$LEGACY_ACTIVITY_LOCK" 1200 7',
+    'mapfile -t POSTGRES_IDS < <(demo_compose ps --status running -q postgres)',
+    'TARGET_POSTGRES_HASH=$(demo_compose config --hash postgres',
+    'LIVE_POSTGRES_HASH=$(docker inspect',
+    'demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH"',
     "demo_compose stop edge haproxy",
     'demo_compose up -d --wait --wait-timeout 120 postgres',
     'demo_write_postgres_config_baseline "$POSTGRES_CONFIG_BASELINE_SHA"',
@@ -1756,15 +1760,13 @@ assert_text_order(deploy_preflight, "deploy-main.sh proxy preflight", [
     'demo_reload_edge',
     'demo_render_config "$TARGET_RENDER"',
 ])
-postgres_guard_call = deploy.split('TARGET_POSTGRES_HASH=', 1)[1].split(
-    'python3 "$MODE_HELPER" containers', 1
-)[0]
-if 'demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH"' not in postgres_guard_call:
+deploy_flat = " ".join(deploy.replace("\\\n", " ").split())
+if 'demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH" "$PREV_SHA"' not in deploy_flat:
     raise SystemExit("deploy-main.sh: deployment must validate PostgreSQL changes against the prior config")
-postgres_guard = deploy.split('demo_require_postgres_configuration_current() {', 1)[1].split("\n}", 1)[0]
+postgres_guard = common.split('demo_require_postgres_configuration_current() {', 1)[1].split("\n}", 1)[0]
 for fragment in (
     'demo_read_postgres_config_baseline',
-    'baseline_sha="$PREV_SHA"',
+    'baseline_sha="$fallback_sha"',
     'git -C "$DEMO_REPO_ROOT" show "$baseline_sha:docker-compose.yml"',
     '"$live_hash" == "$previous_hash"',
     'del(.healthcheck)',
@@ -2110,7 +2112,6 @@ assert_text_order(wipe, "wipe-weekly.sh persistent identity check", [
 PY
 
 POSTGRES_GUARD_FUNCTION="$TMP_DIR/demo-postgres-compose-guard.sh"
-POSTGRES_BASELINE_FUNCTIONS="$TMP_DIR/demo-postgres-config-baseline-functions.sh"
 POSTGRES_GUARD_TEST="$TMP_DIR/demo-postgres-compose-guard-test.sh"
 POSTGRES_GUARD_FIXTURES="$TMP_DIR/postgres-compose-guard"
 mkdir -p "$POSTGRES_GUARD_FIXTURES/repo/deploy/teagram-demo"
@@ -2120,10 +2121,8 @@ cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
 cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
   "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
 printf '\n# fixture drift\n' >> "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
-sed -n '/^demo_require_postgres_configuration_current() {$/,/^}/p' \
-  "$SCRIPT_DIR/deploy-main.sh" > "$POSTGRES_GUARD_FUNCTION"
-sed -n '/^demo_read_postgres_config_baseline() {$/,/^}/p; /^demo_write_postgres_config_baseline() {$/,/^}/p' \
-  "$SCRIPT_DIR/demo-common.sh" > "$POSTGRES_BASELINE_FUNCTIONS"
+sed -n '/^demo_read_postgres_config_baseline() {$/,/^}/p; /^demo_write_postgres_config_baseline() {$/,/^}/p; /^demo_require_postgres_configuration_current() {$/,/^}/p' \
+  "$SCRIPT_DIR/demo-common.sh" > "$POSTGRES_GUARD_FUNCTION"
 jq -n '
   {services: {postgres: {
     image: "mirror.gcr.io/library/postgres:18-alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -2153,7 +2152,6 @@ jq '.networks.backend.name = "replacement-backend"' \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/network-change.json"
 cat > "$POSTGRES_GUARD_TEST" <<'BASH'
 set -Eeuo pipefail
-source "$POSTGRES_BASELINE_FUNCTIONS"
 source "$POSTGRES_GUARD_FUNCTION"
 TMP_DIR="$POSTGRES_GUARD_FIXTURES/tmp"
 mkdir -p "$TMP_DIR"
@@ -2212,8 +2210,25 @@ demo_compose_with_file() {
   esac
 }
 
+WIPE_COMPOSE_CALLS="$POSTGRES_GUARD_FIXTURES/wipe-compose-calls"
+demo_compose() {
+  printf '%s\n' "$*" >> "$WIPE_COMPOSE_CALLS"
+  if [[ "$*" == 'up -d --wait --wait-timeout 120 postgres' &&
+    "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" != "$OLD_SHA" ]]; then
+    printf 'weekly wipe advanced the PostgreSQL baseline before applying it\n' >&2
+    return 1
+  fi
+}
+demo_wipe_apply_postgres() {
+  local target_render="$1" target_hash="$2" live_hash="$3" baseline_sha="$4"
+  demo_require_postgres_configuration_current "$target_render" "$target_hash" "$live_hash" || return 1
+  demo_compose stop edge haproxy teagramd turnstile-egress
+  demo_compose up -d --wait --wait-timeout 120 postgres
+  demo_write_postgres_config_baseline "$baseline_sha"
+}
+
 demo_require_postgres_configuration_current \
-  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$PREV_SHA" \
   > "$POSTGRES_GUARD_FIXTURES/accepted.log"
 grep -Fq 'healthcheck-only' "$POSTGRES_GUARD_FIXTURES/accepted.log"
 [[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" ]] || {
@@ -2230,6 +2245,24 @@ grep -Fq 'healthcheck-only' "$POSTGRES_GUARD_FIXTURES/second-rollout.log"
   printf 'second rollout advanced the PostgreSQL baseline before maintenance\n' >&2
   exit 1
 }
+
+for refused_config in image-change volume-change; do
+  : > "$WIPE_COMPOSE_CALLS"
+  if demo_wipe_apply_postgres \
+    "$POSTGRES_GUARD_FIXTURES/$refused_config.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA"; then
+    printf 'weekly wipe accepted the refused PostgreSQL %s change\n' "$refused_config" >&2
+    exit 1
+  fi
+  if grep -Fq 'up -d --wait --wait-timeout 120 postgres' "$WIPE_COMPOSE_CALLS" ||
+    grep -Fq 'stop edge haproxy' "$WIPE_COMPOSE_CALLS"; then
+    printf 'weekly wipe stopped traffic or recreated PostgreSQL for refused %s change\n' "$refused_config" >&2
+    exit 1
+  fi
+  [[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" ]] || {
+    printf 'weekly wipe advanced the PostgreSQL baseline for refused %s change\n' "$refused_config" >&2
+    exit 1
+  }
+done
 
 for changed_config in image-change volume-change volume-name-change network-change; do
   if demo_require_postgres_configuration_current \
@@ -2258,17 +2291,21 @@ if demo_require_postgres_configuration_current \
   exit 1
 fi
 
-demo_require_postgres_configuration_current \
-  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$TARGET_HASH"
-
-demo_write_postgres_config_baseline "$NEW_SHA"
+LIVE_HASH=$OLD_HASH
+: > "$WIPE_COMPOSE_CALLS"
+demo_wipe_apply_postgres \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA"
+grep -Fq 'stop edge haproxy teagramd turnstile-egress' "$WIPE_COMPOSE_CALLS"
+grep -Fq 'up -d --wait --wait-timeout 120 postgres' "$WIPE_COMPOSE_CALLS"
 [[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$NEW_SHA" ]] || {
   printf 'maintenance did not advance the applied PostgreSQL baseline\n' >&2
   exit 1
 }
+LIVE_HASH=$NEW_HASH
+demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH"
 BASH
 env POSTGRES_GUARD_FUNCTION="$POSTGRES_GUARD_FUNCTION" \
-  POSTGRES_BASELINE_FUNCTIONS="$POSTGRES_BASELINE_FUNCTIONS" \
   POSTGRES_GUARD_FIXTURES="$POSTGRES_GUARD_FIXTURES" \
   bash "$POSTGRES_GUARD_TEST"
 

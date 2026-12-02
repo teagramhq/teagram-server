@@ -115,6 +115,13 @@ if [[ "$WIPE_LOCK" != "$LEGACY_ACTIVITY_LOCK" ]]; then
   demo_wipe_take_exclusive_lock "$LEGACY_ACTIVITY_LOCK" 1200 7 ||
     demo_fail 'timed out waiting for legacy activity to stop'
 fi
+mapfile -t POSTGRES_IDS < <(demo_compose ps --status running -q postgres)
+((${#POSTGRES_IDS[@]} == 1)) || demo_fail 'running demo database is missing or ambiguous before weekly wipe'
+TARGET_POSTGRES_HASH=$(demo_compose config --hash postgres | awk '$1 == "postgres" {print $2}') ||
+  demo_fail 'target PostgreSQL Compose hash could not be read before weekly wipe'
+LIVE_POSTGRES_HASH=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
+  "${POSTGRES_IDS[0]}") || demo_fail 'live PostgreSQL Compose hash could not be read before weekly wipe'
+demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH"
 # Stop every public path before resetting data. The seed-only overlay never
 # starts HAProxy or edge.
 demo_compose stop edge haproxy "$ACTIVE_SERVER" turnstile-egress
