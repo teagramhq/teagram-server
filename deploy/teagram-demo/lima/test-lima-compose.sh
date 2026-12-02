@@ -299,6 +299,12 @@ if grep -Fq 'TG_REGISTRATION: closed' "$SCRIPT_DIR/test-startup-memory.sh" \
 else
   not_ok 'CI Quick Tunnel fixture disables guest registration and asserts rendered settings'
 fi
+if grep -Fq 'max_attempts=30' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'unreachable after %s attempts' "$SCRIPT_DIR/test-startup-memory.sh"; then
+  ok 'CI Quick Tunnel probe allows 60 seconds for hostname propagation'
+else
+  not_ok 'CI Quick Tunnel probe allows 60 seconds for hostname propagation'
+fi
 
 if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'command_args_foreground="stack-supervise"' "$SCRIPT_DIR/install-egress-isolation.sh" \

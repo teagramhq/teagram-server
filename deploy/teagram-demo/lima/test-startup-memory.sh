@@ -361,8 +361,9 @@ verify_scenario() {
 # Probe the origin through the per-run Cloudflare Quick Tunnel. The edge
 # container is capped at 6 MiB, and a `docker exec` into it OOM-kills runc.
 probe_frontdoor() {
-  local tunnel_url=
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  local tunnel_url= attempt max_attempts=30
+  # cloudflared reports that the Quick Tunnel hostname may take time to resolve.
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
     tunnel_url=$(compose logs --no-color --no-log-prefix cloudflared 2>/dev/null \
       | sed -nE 's#.*(https://[a-zA-Z0-9-]+\.trycloudflare\.com).*#\1#p' | tail -n 1)
     if [[ -n $tunnel_url ]] && docker run --rm --network "${PROJECT}_edge" \
@@ -372,7 +373,8 @@ probe_frontdoor() {
     fi
     sleep 2
   done
-  printf 'cloudflared quick-tunnel /healthz was unreachable after 10 attempts\n' >&2
+  printf 'cloudflared quick-tunnel /healthz was unreachable after %s attempts\n' \
+    "$max_attempts" >&2
   return 1
 }
 
