@@ -1500,6 +1500,110 @@ func TestMigratorAppliesInVersionOrderOnceAndRejectsChangedHash(t *testing.T) {
 	}
 }
 
+func TestMigratorRebuildPreservesCascadingChildrenAndRestoresForeignKeys(t *testing.T) {
+	migrations := migrationFS(
+		migration("000001_create_parent.sql", `
+CREATE TABLE parents (
+	id INTEGER PRIMARY KEY,
+	name TEXT NOT NULL
+);
+CREATE TABLE children (
+	id INTEGER PRIMARY KEY,
+	parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE
+);
+INSERT INTO parents(id, name) VALUES (1, 'parent');
+INSERT INTO children(id, parent_id) VALUES (1, 1);
+`),
+		migration("000002_rebuild_parent.sql", `
+CREATE TABLE parents_new (
+	id INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	note TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO parents_new(id, name) SELECT id, name FROM parents;
+DROP TABLE parents;
+ALTER TABLE parents_new RENAME TO parents;
+`),
+	)
+	h, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "store.db"), testKey(), Options{}, migrations)
+	if err != nil {
+		t.Fatalf("open database with parent rebuild migration: %v", err)
+	}
+	defer closeTestDB(t, h)
+
+	var childCount int
+	if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM children`).Scan(&childCount); err != nil {
+		t.Fatalf("count children after parent rebuild: %v", err)
+	}
+	if childCount != 1 {
+		t.Fatalf("child count after parent rebuild = %d, want 1", childCount)
+	}
+	if got := pragmaInt(t, h.writer, "foreign_keys"); got != 1 {
+		t.Fatalf("foreign_keys after migration = %d, want 1", got)
+	}
+	if _, err := h.ExecContext(context.Background(), `DELETE FROM parents WHERE id = 1`); err != nil {
+		t.Fatalf("delete parent after migration: %v", err)
+	}
+	if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM children`).Scan(&childCount); err != nil {
+		t.Fatalf("count children after cascading delete: %v", err)
+	}
+	if childCount != 0 {
+		t.Fatalf("child count after cascading delete = %d, want 0", childCount)
+	}
+}
+
+func TestMigratorRejectsForeignKeyViolationsAndKeepsMigrationPending(t *testing.T) {
+	const schema = `
+CREATE TABLE parents (id INTEGER PRIMARY KEY);
+CREATE TABLE children (
+	id INTEGER PRIMARY KEY,
+	parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE
+);
+INSERT INTO parents(id) VALUES (1);
+INSERT INTO children(id, parent_id) VALUES (1, 1);
+`
+	path := filepath.Join(t.TempDir(), "store.db")
+	key := testKey()
+	baseline := migrationFS(migration("000001_schema.sql", schema))
+	h, err := openWithMigrations(context.Background(), path, key, Options{}, baseline)
+	if err != nil {
+		t.Fatalf("open baseline database: %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close baseline database: %v", err)
+	}
+
+	withOrphan := migrationFS(
+		migration("000001_schema.sql", schema),
+		migration("000002_orphan_child.sql", `DELETE FROM parents WHERE id = 1;`),
+	)
+	if _, err := openWithMigrations(context.Background(), path, key, Options{}, withOrphan); err == nil || !strings.Contains(err.Error(), "foreign-key violation") {
+		t.Fatalf("orphaning migration error = %v, want a foreign-key violation", err)
+	}
+
+	h, err = openWithMigrations(context.Background(), path, key, Options{}, baseline)
+	if err != nil {
+		t.Fatalf("reopen after rejecting orphaning migration: %v", err)
+	}
+	defer closeTestDB(t, h)
+	for _, table := range []string{"parents", "children"} {
+		var count int
+		if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM `+table).Scan(&count); err != nil {
+			t.Fatalf("count %s after rejected migration: %v", table, err)
+		}
+		if count != 1 {
+			t.Fatalf("%s row count after rejected migration = %d, want 1", table, count)
+		}
+	}
+	var applied int
+	if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM _sqlite_migrations WHERE version = '2'`).Scan(&applied); err != nil {
+		t.Fatalf("read migration history after rejection: %v", err)
+	}
+	if applied != 0 {
+		t.Fatalf("orphaning migration history rows = %d, want 0", applied)
+	}
+}
+
 func TestMigratorRejectsPendingMigrationBeforeAppliedVersion(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	key := testKey()
