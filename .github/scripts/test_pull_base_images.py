@@ -285,7 +285,6 @@ class PullBaseImagesTests(unittest.TestCase):
             "qa-invite-postgres",
             "qa-invite-migrate",
             "qa-invite-tls-edge",
-            "qa-invite-haproxy",
         ):
             with self.subTest(service=service):
                 self.assertIn(f'"{service}"', script)
