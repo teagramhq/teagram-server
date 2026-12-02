@@ -3761,6 +3761,7 @@ jobs:
           fallback_file="$GITHUB_WORKSPACE/deploy/qa-invite/compose.hub-fallback.yml"
           registry_source_file="$RUNNER_TEMP/compose-registry-source"
           POSTGRES_PASSWORD=compose-config-only \
+          TG_PUBLIC_LINK_PREFIX=https://invalid.example/ \
             bash .github/scripts/pull-compose-service-images.sh \
               "$registry_source_file" "$fallback_file" \
               --project-directory "$GITHUB_WORKSPACE" \

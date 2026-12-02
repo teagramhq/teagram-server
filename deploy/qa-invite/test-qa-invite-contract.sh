@@ -183,6 +183,7 @@ jq -S '.services | map_values(del(.image))' "$CONTRACT_TMP/compose-hub-fallback.
 cmp -s "$CONTRACT_TMP/base-services.json" "$CONTRACT_TMP/fallback-services.json" || fail 'Docker Hub fallback changed QA service configuration beyond image registry names'
 bash "$QA_SUPPORT_PULL_TEST" || fail 'digest-pinned Compose image pull did not retry after a mirror 429'
 grep -Fq 'bash "$SCRIPT_DIR/pull-support-images.sh" "$REGISTRY_SOURCE_FILE" "$SCRIPT_DIR/compose.hub-fallback.yml"' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not pull digest-pinned support services with the Docker Hub Compose override'
+grep -Fq 'TG_PUBLIC_LINK_PREFIX=https://invalid.example/' "$QA_BROWSER_FLOW" || fail 'QA browser image pull does not supply the required Compose interpolation context'
 grep -Fq 'COMPOSE_ARGS+=(--file "$SCRIPT_DIR/compose.hub-fallback.yml")' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not run with the pinned Docker Hub images after fallback'
 grep -Fq 'bash "$SCRIPT_DIR/build-server-image.sh" "$REPO_ROOT/Dockerfile"' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not use the bounded Docker Hub fallback for its server image build'
 bash "$QA_BUILD_IMAGE_TEST" || fail 'QA server image mirror fallback fixture failed'

@@ -231,7 +231,11 @@ IMAGE_BUILT=1
 COMPOSE_CONFIG_FILE=$TMP_ROOT/qa-invite-compose.json
 compose config --format json > "$COMPOSE_CONFIG_FILE" || fail 'could not render the QA invite Compose configuration'
 REGISTRY_SOURCE_FILE=$TMP_ROOT/qa-invite-registry-source
-bash "$SCRIPT_DIR/pull-support-images.sh" "$REGISTRY_SOURCE_FILE" "$SCRIPT_DIR/compose.hub-fallback.yml" \
+TEAGRAM_QA_INVITE_PROJECT_NAME="$PROJECT" \
+TEAGRAM_QA_INVITE_PUBLIC_CLIENT_DIR="$WEB_CLIENT_DIR" \
+COMPOSE_PROFILES=qa-invite \
+TG_PUBLIC_LINK_PREFIX=https://invalid.example/ \
+  bash "$SCRIPT_DIR/pull-support-images.sh" "$REGISTRY_SOURCE_FILE" "$SCRIPT_DIR/compose.hub-fallback.yml" \
   "${COMPOSE_ARGS[@]}" -- qa-invite-postgres qa-invite-migrate qa-invite-tls-edge qa-invite-haproxy ||
   fail 'could not pull pinned QA stack support images'
 if [[ "$(<"$REGISTRY_SOURCE_FILE")" == docker-hub ]]; then

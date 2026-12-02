@@ -254,6 +254,7 @@ class PullBaseImagesTests(unittest.TestCase):
         self.assertIn("deploy/qa-invite/compose.hub-fallback.yml", body)
         self.assertIn("TEAGRAM_COMPOSE_HUB_FALLBACK_FILE", body)
         self.assertIn('COMPOSE_FILE=%s:%s\\n', body)
+        self.assertIn("TG_PUBLIC_LINK_PREFIX=https://invalid.example/", body)
         self.assertIn(
             "postgres migrate haproxy turnstile-egress edge",
             body,
@@ -349,6 +350,7 @@ class PullBaseImagesTests(unittest.TestCase):
 
         self.assertIn("compose config --format json", script)
         self.assertIn(pull_step, script)
+        self.assertIn("TG_PUBLIC_LINK_PREFIX=https://invalid.example/", script)
         self.assertIn('COMPOSE_ARGS+=(--file "$SCRIPT_DIR/compose.hub-fallback.yml")', script)
         self.assertLess(script.index(pull_step), script.index("compose up -d --wait"))
         for service in (

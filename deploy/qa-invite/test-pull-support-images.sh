@@ -13,6 +13,10 @@ cat > "$TEST_ROOT/bin/docker" <<'DOCKER'
 set -euo pipefail
 printf '%s\n' "$*" >> "$FAKE_DOCKER_CALLS"
 [[ "$1" == compose ]] || exit 64
+[[ "${TG_PUBLIC_LINK_PREFIX:-}" == "https://invalid.example/" ]] || {
+  printf 'Compose pull did not receive the config-only public link prefix\n' >&2
+  exit 64
+}
 if [[ " $* " == *" $FAKE_DOCKER_FALLBACK "* ]]; then
   exit "${FAKE_DOCKER_FALLBACK_STATUS:-0}"
 fi
@@ -28,7 +32,8 @@ export PATH="$TEST_ROOT/bin:$PATH"
 export FAKE_DOCKER_CALLS="$TEST_ROOT/docker-calls"
 export FAKE_DOCKER_FALLBACK="$FALLBACK"
 
-if ! PATH="$PATH" FAKE_DOCKER_MIRROR_STATUS=17 FAKE_DOCKER_FALLBACK_STATUS=0 \
+if ! TG_PUBLIC_LINK_PREFIX=https://invalid.example/ PATH="$PATH" \
+  FAKE_DOCKER_MIRROR_STATUS=17 FAKE_DOCKER_FALLBACK_STATUS=0 \
   bash "$PULLER" "$TEST_ROOT/registry-source" "$FALLBACK" \
   --file "$SCRIPT_DIR/../../docker-compose.yml" --profile qa-invite -- \
   qa-invite-postgres qa-invite-migrate qa-invite-tls-edge qa-invite-haproxy \
@@ -58,7 +63,8 @@ sed -n '2p' "$FAKE_DOCKER_CALLS" | grep -Fq -- "--file $FALLBACK pull qa-invite-
 }
 
 : > "$FAKE_DOCKER_CALLS"
-if ! PATH="$PATH" FAKE_DOCKER_MIRROR_STATUS=0 FAKE_DOCKER_FALLBACK_STATUS=0 \
+if ! TG_PUBLIC_LINK_PREFIX=https://invalid.example/ PATH="$PATH" \
+  FAKE_DOCKER_MIRROR_STATUS=0 FAKE_DOCKER_FALLBACK_STATUS=0 \
   bash "$PULLER" "$TEST_ROOT/registry-source" "$FALLBACK" \
   --file "$SCRIPT_DIR/../../docker-compose.yml" --profile qa-invite -- \
   qa-invite-postgres qa-invite-migrate qa-invite-tls-edge qa-invite-haproxy; then
