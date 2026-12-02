@@ -34,8 +34,10 @@ cp "$SCRIPT_DIR/validate-env.py" "$TEST_SCRIPT_DIR/validate-env.py"
 cp "$SCRIPT_DIR/haproxy.cfg" "$TEST_SCRIPT_DIR/haproxy.cfg"
 cp "$SCRIPT_DIR/render-haproxy-config.py" "$TEST_SCRIPT_DIR/render-haproxy-config.py"
 mkdir -p "$TEST_SCRIPT_DIR/nginx-config"
+mkdir -p "$TEST_SCRIPT_DIR/blob-mode"
 cp "$SCRIPT_DIR/nginx-config/nginx.conf" "$TEST_SCRIPT_DIR/nginx-config/nginx.conf"
 cp "$SCRIPT_DIR/nginx-config/common-locations.conf" "$TEST_SCRIPT_DIR/nginx-config/common-locations.conf"
+cp "$SCRIPT_DIR/blob-mode/blob-mode-state.py" "$TEST_SCRIPT_DIR/blob-mode/blob-mode-state.py"
 cp "$SCRIPT_DIR/lima/compose.yaml" "$TEST_SCRIPT_DIR/lima/compose.yaml"
 chmod 0755 "$TEST_INIT"
 
@@ -668,8 +670,10 @@ assert_not_contains 'bootstrap-identity' "$CASE_LOG"
 assert_no_secret_output
 
 new_case prepare-runtime
+mkdir -p "$CASE_ROOT/blob-mount/data"
 if ! env PATH="$MOCK_BIN:$PATH" TEAGRAM_DEMO_LIMA_ENV_FILE="$CASE_ENV" \
   TEAGRAM_DEMO_SECRETS_DIR="$CASE_ROOT/secrets" \
+  TEAGRAM_DEMO_BLOB_MOUNT="$CASE_ROOT/blob-mount" \
   DEMO_DEPLOY_TARGET=charlie \
   TEAGRAM_TEST_DOCKER_LOG="$CASE_LOG" "$TEST_INIT" --prepare-lima-runtime \
   >"$CASE_OUTPUT" 2>&1; then
@@ -681,7 +685,13 @@ fi
 [[ ! -e "$TEST_REPO/.state/teagram-demo/haproxy-run" &&
   ! -L "$TEST_REPO/.state/teagram-demo/haproxy-run" ]]
 [[ ! -e "$CASE_VOLUME_ROOT/$VOLUME_NAME" ]]
-[[ ! -s "$CASE_LOG" ]]
+[[ -f "$TEST_REPO/.state/blob-mode/mode.json" ]]
+python3 "$TEST_SCRIPT_DIR/blob-mode/blob-mode-state.py" authority \
+  --state-dir "$TEST_REPO/.state/blob-mode" \
+  --report-root "$TEST_REPO/.state/teagram-demo/reports" >/dev/null
+grep -Fq 'config --format json' "$CASE_LOG"
+assert_not_contains 'volume create' "$CASE_LOG"
+assert_not_contains 'compose up' "$CASE_LOG"
 assert_no_secret_output
 
 printf 'demo identity import contract holds\n'

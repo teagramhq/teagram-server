@@ -39,7 +39,7 @@ Nothing secret is in the repository.
 
 `TEAGRAM_DEMO_LIMA_ENV_FILE` and `TEAGRAM_DEMO_SECRETS_DIR` override the
 default paths, for tests only. `TEAGRAM_DEMO_BLOB_MOUNT` can likewise point the
-preflight at a test fixture.
+preflight and rendered Compose bind at a test fixture.
 
 Import the copied Charlie identity before starting the Lima stack:
 
@@ -252,9 +252,12 @@ deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
 
 The first-start sequence assumes the imported identity, Lima environment and
 secrets, and blob mount are already prepared. `--prepare-lima-runtime` renders
-the HAProxy config from the current checkout without re-importing the identity
-or changing Docker volumes. The Lima HAProxy socket directory remains under
-the external runtime path. Run the read-only check before enabling the stack;
+the HAProxy config and records the local blob-mode authority from the resolved
+Lima Compose config before the stack starts. When `mode.json` already exists, it
+validates it without changing the authority or journal. A journal without
+`mode.json` still refuses preparation. The command does not re-import the
+identity or change Docker volumes. The Lima HAProxy socket directory remains
+under the external runtime path. Run the read-only check before enabling the stack;
 it rejects if the file bound at
 `/usr/local/etc/haproxy/haproxy.cfg` is missing or unsafe.
 
@@ -345,8 +348,11 @@ deploy/teagram-demo/lima/install-egress-isolation.sh remove
     deploy/teagram-demo/lima/verify-runtime.sh
   ```
 
-  The runtime preparation reads the active server selection and does not touch
-  the imported identity or persistent volumes.
+  The runtime preparation records the initial local blob-mode authority from
+  rendered Compose when the authority directory is empty. It validates and
+  preserves an existing authority and refuses a journal without `mode.json`.
+  It reads the active server selection and does not touch the imported identity
+  or persistent volumes.
 
 - The Cloudflare tunnel's origin for `demo.teagram.io` must be `http://edge:8080`
   once the stack runs on lima. The connector runs in a container, so

@@ -90,7 +90,7 @@ x-server: &server
     # volume would live on lima's root disk, so the bind is explicit, and
     # create_host_path refuses to start if the capped mount is missing.
     - type: bind
-      source: /srv/teagram-demo-blobs/data
+      source: "${TEAGRAM_DEMO_BLOB_MOUNT:-/srv/teagram-demo-blobs}/data"
       target: /var/lib/teagramd-blobs
       bind:
         create_host_path: false

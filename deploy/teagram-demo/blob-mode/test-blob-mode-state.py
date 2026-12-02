@@ -1607,6 +1607,97 @@ class BlobModeStateTests(unittest.TestCase):
             self.assertEqual(str(caught.exception), "state-already-exists")
             self.assertEqual(authority.read_text(encoding="utf-8"), "published authority")
 
+    def test_lima_initial_authority_is_published_once_and_refuses_orphan_journal(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            blob_source = root / "data"
+            blob_source.mkdir()
+            state_dir = checkout / ".state" / "blob-mode"
+            report_root = checkout / ".state" / "teagram-demo" / "reports"
+            mode_source = os.path.realpath(state_dir)
+            compose = {
+                "services": {
+                    "teagramd": {
+                        "environment": {"TG_BLOB_DIR": blob_mode.BLOB_TARGET},
+                        "network_mode": "none",
+                        "volumes": [
+                            {
+                                "type": "bind", "source": str(blob_source),
+                                "target": blob_mode.BLOB_TARGET, "read_only": False,
+                            },
+                            {
+                                "type": "bind", "source": mode_source,
+                                "target": blob_mode.MODE_TARGET, "read_only": True,
+                            },
+                            {
+                                "type": "volume", "source": "tgkey",
+                                "target": blob_mode.KEY_TARGET, "read_only": False,
+                            },
+                        ],
+                    },
+                },
+                "volumes": {
+                    "tgblobs": {"name": "unused_tgblobs"},
+                    "tgkey": {"name": "lima_tgkey"},
+                },
+            }
+            rendered_compose = root / "rendered-compose.json"
+            rendered_compose.write_text(json.dumps(compose), encoding="utf-8")
+            rendered_compose.chmod(0o600)
+            compose_artifact = root / "compose.yaml"
+            compose_artifact.write_text("lima compose artifact\n", encoding="utf-8")
+            args = SimpleNamespace(
+                state_dir=state_dir,
+                report_root=report_root,
+                rendered_compose=rendered_compose,
+                compose_artifact=compose_artifact,
+                checkout=checkout,
+                lock_path=checkout / ".state" / "deploy.lock",
+            )
+            with (
+                patch.object(blob_mode, "require_runner_lock"),
+                patch.object(blob_mode, "file_stat", side_effect=self.allow_unowned_private_files),
+                patch.object(blob_mode.os, "fchown"),
+                patch.object(blob_mode.os, "chown"),
+            ):
+                blob_mode.initialize_lima(args)
+                record = blob_mode.current_authority(state_dir, report_root)
+                self.assertEqual(record["outcome"], "initial-local")
+                self.assertEqual(record["backend"], {"kind": "local", "dir": blob_mode.BLOB_TARGET})
+                expected_storage_id = blob_mode.LIMA_BLOB_BIND_PREFIX + blob_mode.hashlib.sha256(
+                    str(blob_source).encode("utf-8")
+                ).hexdigest()
+                self.assertEqual(record["volumes"]["tgblobs"], expected_storage_id)
+                before = {
+                    path.relative_to(state_dir): path.read_bytes()
+                    for path in state_dir.rglob("*") if path.is_file()
+                }
+                blob_mode.initialize_lima(args)
+                after = {
+                    path.relative_to(state_dir): path.read_bytes()
+                    for path in state_dir.rglob("*") if path.is_file()
+                }
+                self.assertEqual(after, before)
+                self.assertEqual((state_dir / "mode.json").read_bytes(), (state_dir / "journal/0000000001.json").read_bytes())
+
+            orphan_state = root / "orphan-checkout" / ".state" / "blob-mode"
+            orphan_journal = orphan_state / "journal"
+            orphan_journal.mkdir(parents=True)
+            journal_file = orphan_journal / "0000000001.json"
+            journal_file.write_bytes(b"orphaned journal\n")
+            orphan_args = SimpleNamespace(
+                **{**vars(args), "state_dir": orphan_state, "checkout": root / "orphan-checkout"}
+            )
+            with (
+                patch.object(blob_mode, "require_runner_lock"),
+                patch.object(blob_mode, "file_stat", side_effect=self.allow_unowned_private_files),
+            ):
+                self.assert_rejects(lambda: blob_mode.initialize_lima(orphan_args), "journal-without-mode")
+            self.assertEqual(journal_file.read_bytes(), b"orphaned journal\n")
+            self.assertFalse((orphan_state / "mode.json").exists())
+
     def test_initial_local_report_keeps_captured_inventories(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)

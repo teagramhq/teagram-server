@@ -115,11 +115,11 @@ docker image inspect "$BUSYBOX_IMAGE" >/dev/null 2>&1 || {
 }
 
 mkdir -p "$FIXTURE_ROOT/deploy" "$SECRETS_DIR/demo-accounts" \
-  "$TMP_DIR/public-client" "$TMP_DIR/blob-data" "$RUNTIME_DIR/tmp"
+  "$TMP_DIR/public-client" "$TMP_DIR/data" "$RUNTIME_DIR/tmp"
 cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$FIXTURE_ROOT/deploy/teagram-demo"
 cp -a -- "$REPO_ROOT/migrations" "$FIXTURE_ROOT/migrations"
 install -d -o root -g root -m 0755 "$FIXTURE_ROOT/.state"
-install -d -o 65532 -g 65532 -m 0700 "$TMP_DIR/blob-data"
+install -d -o 65532 -g 65532 -m 0700 "$TMP_DIR/data"
 install -d -o 584792 -g 584792 -m 1777 "$RUNTIME_DIR/tmp/turnstile-egress"
 install -d -o root -g root -m 1777 "$RUNTIME_DIR/tmp/haproxy" "$RUNTIME_DIR/tmp/edge"
 install -d -o 99 -g 99 -m 0700 "$RUNTIME_DIR/haproxy-run"
@@ -154,6 +154,7 @@ chown root:root "$TMP_DIR/lima.env"
 chmod 0600 "$TMP_DIR/lima.env"
 
 export DEMO_DEPLOY_TARGET=lima TEAGRAM_DEMO_VARIANT=lima
+export TEAGRAM_DEMO_BLOB_MOUNT="$TMP_DIR"
 export TEAGRAM_DEMO_LIMA_ENV_FILE="$TMP_DIR/lima.env"
 export TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR"
 "$FIXTURE_ROOT/deploy/teagram-demo/init-demo.sh" --prepare-lima-runtime
@@ -169,7 +170,7 @@ demo_prepare_client_config_dir
 [[ $(stat -c '%u:%g:%a' "$SECRETS_DIR/turnstile-secret-key") == 0:65532:440 ]]
 [[ $(stat -c '%u:%g:%a' "$SECRETS_DIR/turnstile-qa-bypass-token") == 0:65532:440 ]]
 [[ $(stat -c '%u:%g:%a' "$SECRETS_DIR/cloudflared.env") == 0:0:600 ]]
-[[ $(stat -c '%u:%g:%a' "$TMP_DIR/blob-data") == 65532:65532:700 ]]
+[[ $(stat -c '%u:%g:%a' "$TMP_DIR/data") == 65532:65532:700 ]]
 [[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/tmp/turnstile-egress") == 584792:584792:1777 ]]
 [[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/tmp/haproxy") == 0:0:1777 ]]
 [[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/tmp/edge") == 0:0:1777 ]]
@@ -190,7 +191,7 @@ services:
   teagramd:
     volumes:
       - type: bind
-        source: $TMP_DIR/blob-data
+        source: $TMP_DIR/data
         target: /var/lib/teagramd-blobs
         bind:
           create_host_path: false
@@ -283,17 +284,9 @@ long_running_limit = sum(
 if long_running_limit > 200 * 1024 * 1024:
     raise SystemExit(f"CI long-running Compose limits exceed 200 MiB, got {long_running_limit}")
 PY
-python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
-  --checkout "$FIXTURE_ROOT" \
-  --rendered-compose "$TMP_DIR/rendered-compose.json" \
-  --expected-blob-source "$TMP_DIR/blob-data" \
-  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
-python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
-  --validate-only \
-  --checkout "$FIXTURE_ROOT" \
-  --rendered-compose "$TMP_DIR/rendered-compose.json" \
-  --expected-blob-source "$TMP_DIR/blob-data" \
-  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null
+python3 "$FIXTURE_ROOT/deploy/teagram-demo/blob-mode/blob-mode-state.py" authority \
+  --state-dir "$FIXTURE_ROOT/.state/blob-mode" \
+  --report-root "$FIXTURE_ROOT/.state/teagram-demo/reports" >/dev/null
 
 start_event_monitor() {
   local started_at=$1 deadline
