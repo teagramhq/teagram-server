@@ -1,0 +1,1796 @@
+//nolint:testpackage // in-package tests need migration injection for the internal migrator.
+package sqlite
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
+)
+
+func testKey() []byte {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	return key
+}
+
+func TestOpenRejectsMissingOrWrongLengthKey(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		key  []byte
+		want string
+	}{
+		{name: "missing", want: "key is required"},
+		{name: "wrong length", key: []byte("short"), want: "32 bytes"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := Open(filepath.Join(t.TempDir(), "store.db"), test.key, Options{})
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Open() error = %v, want error containing %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestOpenConfiguresEncryptedWALAndReadPool(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.db")
+	marker := "sqlite page encryption marker 74d0f0b5"
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecContext(context.Background(), `CREATE TABLE secrets (value TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecContext(context.Background(), `INSERT INTO secrets(value) VALUES (?)`, marker); err != nil {
+		t.Fatal(err)
+	}
+	walInfo, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatalf("stat populated WAL: %v", err)
+	}
+	if walInfo.Size() == 0 {
+		t.Fatal("populated WAL is empty")
+	}
+	assertNoPlaintextMarker(t, dir, marker)
+	if got := pragmaString(t, h.writer, "journal_mode"); got != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", got)
+	}
+	if got := pragmaInt(t, h.writer, "synchronous"); got != 1 {
+		t.Fatalf("synchronous = %d, want NORMAL (1)", got)
+	}
+	if got := pragmaInt(t, h.writer, "busy_timeout"); got != 5000 {
+		t.Fatalf("busy_timeout = %d, want 5000", got)
+	}
+	if got := pragmaInt(t, h.writer, "temp_store"); got != 2 {
+		t.Fatalf("temp_store = %d, want MEMORY (2)", got)
+	}
+	if got := pragmaInt(t, h.writer, "cache_size"); got >= 0 {
+		t.Fatalf("cache_size = %d, want a bounded KiB value", got)
+	}
+	if got, supported := pragmaIntOptional(t, h.writer, "mmap_size"); supported && got != 0 {
+		t.Fatalf("mmap_size = %d, want 0", got)
+	}
+	var busy, walFrames, checkpointedFrames int
+	if err := h.writer.QueryRowContext(context.Background(), `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &walFrames, &checkpointedFrames); err != nil {
+		t.Fatalf("checkpoint WAL: %v", err)
+	}
+	if busy != 0 {
+		t.Fatalf("WAL checkpoint busy = %d", busy)
+	}
+	if _, err := h.reader.ExecContext(context.Background(), `CREATE TABLE forbidden (id INTEGER)`); err == nil {
+		t.Fatal("read pool accepted a write")
+	}
+	var readMarker string
+	if err := h.QueryRowContext(context.Background(), `SELECT value FROM secrets`).Scan(&readMarker); err != nil {
+		t.Fatalf("read pool cannot read encrypted database: %v", err)
+	}
+	if readMarker != marker {
+		t.Fatalf("read pool value = %q, want marker", readMarker)
+	}
+	if got := pragmaString(t, h.reader, "journal_mode"); got != "wal" {
+		t.Fatalf("read pool journal_mode = %q, want wal", got)
+	}
+	if got := pragmaInt(t, h.reader, "busy_timeout"); got != 5000 {
+		t.Fatalf("read pool busy_timeout = %d, want 5000", got)
+	}
+	if got := h.reader.Stats().MaxOpenConnections; got != 4 {
+		t.Fatalf("read pool max connections = %d, want 4", got)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	assertNoPlaintextMarker(t, dir, marker)
+
+	plain, err := sqlite3driver.Open("file:" + path + "?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := plain.Close(); err != nil {
+			t.Errorf("close plain SQLite pool: %v", err)
+		}
+	})
+	var plainValue string
+	if err := plain.QueryRowContext(context.Background(), `SELECT value FROM secrets LIMIT 1`).Scan(&plainValue); err == nil || !strings.Contains(strings.ToLower(err.Error()), "file is not a database") {
+		t.Fatalf("plain SQLite query error = %v, want file is not a database", err)
+	}
+}
+
+func TestEncryptedRollbackJournalDoesNotContainPlaintext(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.db")
+	marker := "rollback journal encryption marker 74d0f0b5"
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.writer.ExecContext(context.Background(), `CREATE TABLE journal_marker (value TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.writer.ExecContext(context.Background(), `INSERT INTO journal_marker(value) VALUES (?)`, marker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.writer.ExecContext(context.Background(), `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := pragmaString(t, h.writer, "journal_mode"); got != "wal" {
+		t.Fatalf("journal_mode before rollback-journal test = %q, want wal", got)
+	}
+	var mode string
+	if err := h.writer.QueryRowContext(context.Background(), `PRAGMA journal_mode=DELETE`).Scan(&mode); err != nil {
+		t.Fatalf("switch to rollback journal: %v", err)
+	}
+	if mode != "delete" {
+		t.Fatalf("journal_mode = %q, want delete", mode)
+	}
+	tx, err := h.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(context.Background(), `UPDATE journal_marker SET value = 'replaced value'`); err != nil {
+		rollbackTestTx(t, tx)
+		t.Fatal(err)
+	}
+	journalInfo, err := os.Stat(path + "-journal")
+	if err != nil {
+		rollbackTestTx(t, tx)
+		t.Fatalf("stat active rollback journal: %v", err)
+	}
+	if journalInfo.Size() == 0 {
+		rollbackTestTx(t, tx)
+		t.Fatal("active rollback journal is empty")
+	}
+	assertNoPlaintextMarker(t, dir, marker)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenEnforcesSingleProcessPerDatabase(t *testing.T) {
+	const helperEnv = "TEAGRAM_SQLITE_LOCK_HELPER"
+	if os.Getenv(helperEnv) == "1" {
+		_, err := Open(os.Getenv("TEAGRAM_SQLITE_LOCK_PATH"), testKey(), Options{})
+		if err == nil {
+			t.Fatal("second process opened a database that is already in use")
+		}
+		if _, writeErr := fmt.Fprintln(os.Stdout, err); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		return
+	}
+
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+	if _, err := h.writer.ExecContext(context.Background(), `CREATE TABLE process_lock_test (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+
+	command := os.Args[0]
+	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
+	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
+		command = emulator
+		args = append([]string{os.Args[0]}, args...)
+	}
+	//nolint:gosec // command is this test binary or its configured local emulator.
+	cmd := exec.CommandContext(context.Background(), command, args...)
+	cmd.Env = append(os.Environ(), helperEnv+"=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("second-process open helper failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "already open") || !strings.Contains(string(output), strconv.Itoa(os.Getpid())) {
+		t.Fatalf("second-process error = %q, want holder PID %d", output, os.Getpid())
+	}
+	var writes int
+	if err := h.writer.QueryRowContext(context.Background(), `SELECT count(*) FROM process_lock_test`).Scan(&writes); err != nil {
+		t.Fatal(err)
+	}
+	if writes != 0 {
+		t.Fatalf("second-process failed open wrote %d rows, want 0", writes)
+	}
+}
+
+func TestCloseKeepsProcessLockWhileRowsAreActive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecContext(context.Background(), `CREATE TABLE shutdown_lock_test (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecContext(context.Background(), `INSERT INTO shutdown_lock_test(id) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := h.QueryContext(context.Background(), `SELECT id FROM shutdown_lock_test`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		closeTestRows(t, rows)
+		t.Fatalf("read active row: %v", rows.Err())
+	}
+	var id int
+	if err := rows.Scan(&id); err != nil {
+		closeTestRows(t, rows)
+		t.Fatal(err)
+	}
+	if id != 1 {
+		closeTestRows(t, rows)
+		t.Fatalf("active row id = %d, want 1", id)
+	}
+
+	closeStarted := make(chan struct{})
+	closeDone := make(chan error, 1)
+	go func() {
+		close(closeStarted)
+		closeDone <- h.Close()
+	}()
+	<-closeStarted
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close() returned while rows still held a connection: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	command := os.Args[0]
+	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
+	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
+		command = emulator
+		args = append([]string{os.Args[0]}, args...)
+	}
+	//nolint:gosec // command is this test binary or its configured local emulator.
+	cmd := exec.CommandContext(context.Background(), command, args...)
+	cmd.Env = append(os.Environ(), "TEAGRAM_SQLITE_LOCK_HELPER=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		closeTestRows(t, rows)
+		t.Fatalf("second-process open helper failed during shutdown: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "already open") || !strings.Contains(string(output), strconv.Itoa(os.Getpid())) {
+		closeTestRows(t, rows)
+		t.Fatalf("second-process error during shutdown = %q, want holder PID %d", output, os.Getpid())
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() after rows closed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() remained blocked after rows closed")
+	}
+}
+
+func TestRowsErrCanRaceWithClose(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	for iteration := range 50 {
+		rows, err := h.QueryContext(context.Background(), `SELECT 1`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		var inspectors sync.WaitGroup
+		for range 4 {
+			inspectors.Go(func() {
+				<-start
+				for range 100 {
+					if err := rows.Err(); err != nil {
+						t.Errorf("Rows.Err() at iteration %d: %v", iteration, err)
+					}
+				}
+			})
+		}
+		closeDone := make(chan error, 1)
+		go func() {
+			<-start
+			closeDone <- rows.Close()
+		}()
+		close(start)
+		inspectors.Wait()
+		if err := <-closeDone; err != nil {
+			t.Fatalf("close rows at iteration %d: %v", iteration, err)
+		}
+	}
+}
+
+func TestCloseKeepsProcessLockWhileTransactionIsActive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecContext(context.Background(), `CREATE TABLE shutdown_tx_lock_test (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	txActive := true
+	closeStarted := make(chan struct{})
+	closeDone := make(chan error, 1)
+	go func() {
+		close(closeStarted)
+		closeDone <- h.Close()
+	}()
+	defer func() {
+		if txActive {
+			if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+				t.Errorf("rollback transaction after test failure: %v", err)
+			}
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Errorf("Close() after transaction rollback: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("Close() remained blocked after transaction rollback")
+			}
+		}
+	}()
+	<-closeStarted
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close() returned while a transaction still held a connection: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := tx.ExecContext(context.Background(), `INSERT INTO shutdown_tx_lock_test(id) VALUES (1)`); err != nil {
+		t.Fatalf("transaction could not use its connection while Close was waiting: %v", err)
+	}
+
+	assertSecondProcessOpenFails(t, path)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	txActive = false
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() after transaction commit: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() remained blocked after transaction commit")
+	}
+}
+
+func TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses(t *testing.T) {
+	const helperEnv = "TEAGRAM_SQLITE_HARDLINK_HELPER"
+	if os.Getenv(helperEnv) == "1" {
+		_, err := Open(os.Getenv("TEAGRAM_SQLITE_LOCK_PATH"), testKey(), Options{})
+		if err == nil {
+			t.Fatal("second process opened a hard-linked database alias")
+		}
+		if _, writeErr := fmt.Fprintln(os.Stdout, err); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		return
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.db")
+	alias := filepath.Join(dir, "store-alias.db")
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+	if _, err := h.writer.ExecContext(context.Background(), `CREATE TABLE hard_link_test (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, alias); err != nil {
+		t.Fatalf("create hard-linked database alias: %v", err)
+	}
+
+	command := os.Args[0]
+	args := []string{"-test.run=^TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses$"}
+	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
+		command = emulator
+		args = append([]string{os.Args[0]}, args...)
+	}
+	//nolint:gosec // command is this test binary or its configured local emulator.
+	cmd := exec.CommandContext(context.Background(), command, args...)
+	cmd.Env = append(os.Environ(), helperEnv+"=1", "TEAGRAM_SQLITE_LOCK_PATH="+alias)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("second-process alias helper failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "hard-linked database") {
+		t.Fatalf("second-process alias error = %q, want hard-linked database rejection", output)
+	}
+	var writes int
+	if err := h.writer.QueryRowContext(context.Background(), `SELECT count(*) FROM hard_link_test`).Scan(&writes); err != nil {
+		t.Fatal(err)
+	}
+	if writes != 0 {
+		t.Fatalf("second-process alias open wrote %d rows, want 0", writes)
+	}
+}
+
+func TestOpenRejectsWrongKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.writer.ExecContext(context.Background(), `CREATE TABLE marker (value TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.writer.ExecContext(context.Background(), `INSERT INTO marker(value) VALUES ('preserved')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	wrong := testKey()
+	wrong[0] ^= 0xff
+	h, err = Open(path, wrong, Options{})
+	if err == nil {
+		if closeErr := h.Close(); closeErr != nil {
+			t.Errorf("close unexpectedly opened database: %v", closeErr)
+		}
+		t.Fatal("Open() with wrong key succeeded")
+	}
+	h, err = Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatalf("Open() with original key after wrong-key attempt: %v", err)
+	}
+	defer closeTestDB(t, h)
+	var value string
+	if err := h.reader.QueryRowContext(context.Background(), `SELECT value FROM marker`).Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	if value != "preserved" {
+		t.Fatalf("stored value after wrong-key attempt = %q, want preserved", value)
+	}
+}
+
+func TestOpenWrongKeyPreservesUncheckpointedWAL(t *testing.T) {
+	const helperEnv = "TEAGRAM_SQLITE_UNCLEAN_SHUTDOWN_HELPER"
+	if os.Getenv(helperEnv) == "1" {
+		h, err := Open(os.Getenv("TEAGRAM_SQLITE_UNCLEAN_SHUTDOWN_PATH"), testKey(), Options{})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		if _, err := h.ExecContext(context.Background(), `CREATE TABLE unclean_shutdown_marker (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		for id := range 3 {
+			value := fmt.Sprintf("marker-%d", id+1)
+			if _, err := h.ExecContext(context.Background(), `INSERT INTO unclean_shutdown_marker(id, value) VALUES (?, ?)`, id+1, value); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(2)
+			}
+		}
+		os.Exit(0)
+	}
+
+	path := filepath.Join(t.TempDir(), "store.db")
+	command := os.Args[0]
+	args := []string{"-test.run=^TestOpenWrongKeyPreservesUncheckpointedWAL$"}
+	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
+		command = emulator
+		args = append([]string{os.Args[0]}, args...)
+	}
+	//nolint:gosec // command is this test binary or its configured local emulator.
+	cmd := exec.CommandContext(context.Background(), command, args...)
+	cmd.Env = append(os.Environ(), helperEnv+"=1", "TEAGRAM_SQLITE_UNCLEAN_SHUTDOWN_PATH="+path)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("unclean-shutdown helper failed: %v\n%s", err, output)
+	}
+	walInfo, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatalf("stat WAL after unclean shutdown: %v", err)
+	}
+	if walInfo.Size() <= 32 {
+		t.Fatalf("unclean-shutdown WAL size = %d, want a header and committed frames", walInfo.Size())
+	}
+
+	wrong := testKey()
+	wrong[0] ^= 0xff
+	if h, err := Open(path, wrong, Options{}); err == nil {
+		if closeErr := h.Close(); closeErr != nil {
+			t.Errorf("close database unexpectedly opened with wrong key: %v", closeErr)
+		}
+		t.Fatal("Open() with wrong key succeeded")
+	}
+	walInfo, err = os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatalf("stat WAL after wrong-key open: %v", err)
+	}
+	if walInfo.Size() <= 32 {
+		t.Fatalf("wrong-key open discarded the uncheckpointed WAL (size %d)", walInfo.Size())
+	}
+
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open with original key after wrong-key attempt: %v", err)
+	}
+	defer closeTestDB(t, h)
+	rows, err := h.QueryContext(context.Background(), `SELECT id, value FROM unclean_shutdown_marker ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestRows(t, rows)
+	for id := range 3 {
+		if !rows.Next() {
+			t.Fatalf("read marker row %d: %v", id+1, rows.Err())
+		}
+		var gotID int
+		var gotValue string
+		if err := rows.Scan(&gotID, &gotValue); err != nil {
+			t.Fatal(err)
+		}
+		if gotID != id+1 || gotValue != fmt.Sprintf("marker-%d", id+1) {
+			t.Fatalf("marker row %d = (%d, %q), want (%d, %q)", id+1, gotID, gotValue, id+1, fmt.Sprintf("marker-%d", id+1))
+		}
+	}
+	if rows.Next() {
+		t.Fatal("read an unexpected extra marker row")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read marker rows: %v", err)
+	}
+}
+
+func TestOpenRecoversInterruptedInitializationWithoutAcceptingWrongKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	key := testKey()
+	pool, err := openPool(path, key, "rwc", defaultSynchronousValue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.PingContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var journalMode string
+	if err := pool.QueryRowContext(context.Background(), `PRAGMA journal_mode=WAL`).Scan(&journalMode); err != nil {
+		if closeErr := pool.Close(); closeErr != nil {
+			t.Errorf("close interrupted-initialization pool: %v", closeErr)
+		}
+		t.Fatalf("simulate WAL header written before format marker: %v", err)
+	}
+	if journalMode != "wal" {
+		t.Fatalf("simulated journal_mode = %q, want wal", journalMode)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() == 0 {
+		t.Fatal("interrupted initialization did not leave a database header")
+	}
+
+	wrongKey := append([]byte(nil), key...)
+	wrongKey[0] ^= 0xff
+	if h, err := Open(path, wrongKey, Options{}); err == nil {
+		if closeErr := h.Close(); closeErr != nil {
+			t.Errorf("close database opened with wrong key: %v", closeErr)
+		}
+		t.Fatal("Open() recovered interrupted initialization with a wrong key")
+	}
+	h, err := Open(path, key, Options{})
+	if err != nil {
+		t.Fatalf("Open() with original key after interrupted initialization: %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenSupportsRequiredSQLiteFeaturesAndFullSync(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{Synchronous: SyncFull})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	var jsonValue int
+	if err := h.writer.QueryRowContext(context.Background(), `SELECT value FROM json_each('[1,2,3]') WHERE value = 2`).Scan(&jsonValue); err != nil {
+		t.Fatalf("json_each: %v", err)
+	}
+	if jsonValue != 2 {
+		t.Fatalf("json_each returned %d, want 2", jsonValue)
+	}
+	if _, err := h.writer.ExecContext(context.Background(), `CREATE VIRTUAL TABLE search USING fts5(body)`); err != nil {
+		t.Fatalf("FTS5 create: %v", err)
+	}
+	if _, err := h.writer.ExecContext(context.Background(), `INSERT INTO search(body) VALUES ('hello sqlite')`); err != nil {
+		t.Fatalf("FTS5 insert: %v", err)
+	}
+	var matches int
+	if err := h.writer.QueryRowContext(context.Background(), `SELECT count(*) FROM search WHERE search MATCH 'hello'`).Scan(&matches); err != nil {
+		t.Fatalf("FTS5 query: %v", err)
+	}
+	if matches != 1 {
+		t.Fatalf("FTS5 matches = %d, want 1", matches)
+	}
+	if _, err := h.writer.ExecContext(context.Background(), `CREATE TABLE upsert_test (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	var value string
+	if err := h.WriteQueryRowContext(context.Background(), `INSERT INTO upsert_test(id, value) VALUES (1, 'first') ON CONFLICT(id) DO UPDATE SET value = excluded.value RETURNING value`).Scan(&value); err != nil {
+		t.Fatalf("UPSERT RETURNING: %v", err)
+	}
+	if value != "first" {
+		t.Fatalf("UPSERT RETURNING value = %q, want first", value)
+	}
+	if got := pragmaInt(t, h.writer, "synchronous"); got != 2 {
+		t.Fatalf("synchronous = %d, want FULL (2)", got)
+	}
+}
+
+func TestReadPoolUsesDeferredTransactionsWhileWriterIsActive(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+	if _, err := h.ExecContext(context.Background(), `CREATE TABLE writer_tx_visibility (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecContext(context.Background(), `INSERT INTO writer_tx_visibility(id) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	writerTx, err := h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := writerTx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("rollback writer transaction: %v", err)
+		}
+	}()
+	if _, err := writerTx.ExecContext(context.Background(), `INSERT INTO writer_tx_visibility(id) VALUES (2)`); err != nil {
+		t.Fatalf("write inside active writer transaction: %v", err)
+	}
+
+	readerTx, err := h.BeginReadTx(context.Background())
+	if err != nil {
+		t.Fatalf("read-only transaction blocked by writer: %v", err)
+	}
+	defer func() {
+		if err := readerTx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("rollback reader transaction: %v", err)
+		}
+	}()
+	var committedRows int
+	if err := readerTx.QueryRowContext(context.Background(), `SELECT count(*) FROM writer_tx_visibility`).Scan(&committedRows); err != nil {
+		t.Fatal(err)
+	}
+	if committedRows != 1 {
+		t.Fatalf("reader saw %d rows while writer has an uncommitted insert, want 1 committed row", committedRows)
+	}
+}
+
+func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	tx, err := h.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := tx.Commit(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Commit() error = %v, want context.Canceled", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close() after canceled Commit(): %v", err)
+	}
+}
+
+func TestContextRollbackErrorSurvivesConcurrentFinish(t *testing.T) {
+	rollbackErr := errors.New("driver rollback failed")
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	pool := sql.OpenDB(&failingRollbackConnector{
+		rollbackStarted: rollbackStarted,
+		releaseRollback: releaseRollback,
+		rollbackErr:     rollbackErr,
+	})
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close test pool: %v", err)
+		}
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sqlTx, err := pool.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{writer: pool, reader: pool}
+	tx := &Tx{tx: sqlTx, ctx: ctx, recordError: db.recordResourceError}
+
+	cancel()
+	rollbackDone := make(chan struct{})
+	go func() {
+		tx.rollbackFromContext()
+		close(rollbackDone)
+	}()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("context rollback did not reach the driver")
+	}
+
+	finishDone := make(chan struct{})
+	go func() {
+		tx.finish(nil)
+		close(finishDone)
+	}()
+	select {
+	case <-finishDone:
+		t.Fatal("concurrent finish completed while context rollback held the transaction lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(releaseRollback)
+	select {
+	case <-rollbackDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("context rollback remained blocked after the driver was released")
+	}
+	select {
+	case <-finishDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent finish remained blocked after context rollback")
+	}
+
+	if err := db.Close(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("DB.Close() error = %v, want the context rollback error %v", err, rollbackErr)
+	}
+}
+
+func TestCanceledCommitRecordsOwnedRollbackErrorBeforeUnlock(t *testing.T) {
+	rollbackErr := errors.New("driver rollback failed")
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	pool := sql.OpenDB(&failingRollbackConnector{
+		rollbackStarted: rollbackStarted,
+		releaseRollback: releaseRollback,
+		rollbackErr:     rollbackErr,
+	})
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close test pool: %v", err)
+		}
+	}()
+	sqlTx, err := pool.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{writer: pool, reader: pool}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	defer cancel()
+	var tx *Tx
+	rollbackRecordedWhileLocked := make(chan bool, 1)
+	tx = &Tx{
+		tx:  sqlTx,
+		ctx: ctx,
+		recordError: func(err error) {
+			if errors.Is(err, rollbackErr) {
+				if tx.contextMu.TryLock() {
+					tx.contextMu.Unlock()
+					rollbackRecordedWhileLocked <- false
+				} else {
+					rollbackRecordedWhileLocked <- true
+				}
+			}
+			db.recordResourceError(err)
+		},
+	}
+
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- tx.Commit() }()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled Commit did not reach the driver rollback")
+	}
+	close(releaseRollback)
+	select {
+	case err := <-commitDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Commit() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled Commit remained blocked after the driver rollback was released")
+	}
+	select {
+	case locked := <-rollbackRecordedWhileLocked:
+		if !locked {
+			t.Fatal("canceled Commit recorded the rollback error after unlocking")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled Commit did not record its rollback error")
+	}
+	if err := db.Close(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("DB.Close() error = %v, want the canceled Commit rollback error %v", err, rollbackErr)
+	}
+}
+
+func TestCanceledBeginWriteTxDoesNotWaitForOccupiedWriter(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	activeTx, err := h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitCount := h.writer.Stats().WaitCount
+	ctx, cancel := context.WithCancel(context.Background())
+	type beginResult struct {
+		tx  *Tx
+		err error
+	}
+	beginDone := make(chan beginResult, 1)
+	go func() {
+		tx, err := h.BeginWriteTx(ctx)
+		beginDone <- beginResult{tx: tx, err: err}
+	}()
+	beginResultRead := false
+	defer func() {
+		cancel()
+		if err := activeTx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("rollback active transaction after test failure: %v", err)
+		}
+		if !beginResultRead {
+			select {
+			case result := <-beginDone:
+				if result.tx != nil {
+					rollbackTestTx(t, result.tx)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("second BeginWriteTx did not finish during cleanup")
+			}
+		}
+	}()
+
+	waitForPoolWaitCount(t, h.writer, waitCount+1)
+	cancel()
+	var result beginResult
+	select {
+	case result = <-beginDone:
+		beginResultRead = true
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled BeginWriteTx remained blocked behind the active writer")
+	}
+	if result.tx != nil {
+		rollbackTestTx(t, result.tx)
+		t.Fatal("canceled BeginWriteTx returned an active transaction")
+	}
+	if !errors.Is(result.err, context.Canceled) {
+		t.Fatalf("canceled BeginWriteTx error = %v, want context.Canceled", result.err)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- h.Close() }()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close() returned while the original transaction was active: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := activeTx.Rollback(); err != nil {
+		t.Fatalf("rollback original transaction: %v", err)
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() after original transaction rollback: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() remained blocked after the original transaction was released")
+	}
+}
+
+func TestCloseKeepsProcessLockDuringCanceledCommit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+	if err := h.writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	commitStarted := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	connector := &blockingCommitConnector{commitStarted: commitStarted, releaseCommit: releaseCommit}
+	h.writer = sql.OpenDB(connector)
+	h.writer.SetMaxOpenConns(1)
+
+	var releaseOnce sync.Once
+	releaseDriverCommit := func() {
+		releaseOnce.Do(func() { close(releaseCommit) })
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var tx *Tx
+	defer func() {
+		releaseDriverCommit()
+		if tx != nil {
+			if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+				t.Errorf("rollback transaction after test failure: %v", err)
+			}
+		}
+	}()
+
+	tx, err = h.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- tx.Commit() }()
+	select {
+	case <-commitStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("driver Commit did not start")
+	}
+
+	cancel()
+	rollbackDone := make(chan struct{})
+	go func() {
+		tx.rollbackFromContext()
+		close(rollbackDone)
+	}()
+	closeDone := make(chan error, 1)
+	closeStarted := make(chan struct{})
+	go func() {
+		close(closeStarted)
+		closeDone <- h.Close()
+	}()
+	<-closeStarted
+	select {
+	case <-rollbackDone:
+		t.Fatal("context rollback finished while driver Commit was still blocked")
+	case <-time.After(100 * time.Millisecond):
+	}
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close() returned while driver Commit was still blocked: %v", err)
+	default:
+	}
+	assertSecondProcessOpenFails(t, path)
+
+	releaseDriverCommit()
+	select {
+	case err := <-commitDone:
+		if err != nil {
+			t.Fatalf("Commit() after releasing driver: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Commit() remained blocked after releasing driver")
+	}
+	select {
+	case <-rollbackDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("context rollback remained blocked after Commit() returned")
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() after Commit() returned: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() remained blocked after Commit() returned")
+	}
+
+	reopened, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatalf("Open() after transaction connection was released: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close() reopened database: %v", err)
+	}
+}
+
+func TestConcurrentReadersSeeIntactCommittedRows(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+	if _, err := h.ExecContext(context.Background(), `CREATE TABLE concurrent_rows (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+
+	const readerCount = 4
+	const rowCount = 100
+	type scanRequest struct {
+		minimumRows int
+		release     <-chan struct{}
+	}
+	type scanReady struct {
+		readerID int
+		err      error
+	}
+	type scanResult struct {
+		readerID int
+		err      error
+	}
+	requests := make([]chan scanRequest, readerCount)
+	ready := make(chan scanReady, readerCount)
+	results := make(chan scanResult, readerCount)
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for readerID := range readerCount {
+		requests[readerID] = make(chan scanRequest)
+		readers.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				case request := <-requests[readerID]:
+					results <- scanResult{readerID: readerID, err: verifyConcurrentRowsAtSnapshot(h, request.minimumRows, func(err error) {
+						ready <- scanReady{readerID: readerID, err: err}
+						<-request.release
+					})}
+				}
+			}
+		})
+	}
+	defer func() {
+		close(stop)
+		readers.Wait()
+	}()
+
+	if _, err := h.ExecContext(context.Background(), `INSERT INTO concurrent_rows(id, value) VALUES (1, ?)`, "row-0001"); err != nil {
+		t.Fatal(err)
+	}
+	for id := 1; id <= rowCount; id++ {
+		release := make(chan struct{})
+		for readerID := range readerCount {
+			requests[readerID] <- scanRequest{minimumRows: id, release: release}
+		}
+		for range readerCount {
+			if result := <-ready; result.err != nil {
+				close(release)
+				t.Fatalf("reader %d could not start scan after %d committed rows: %v", result.readerID, id, result.err)
+			}
+		}
+		if id < rowCount {
+			nextID := id + 1
+			if _, err := h.ExecContext(context.Background(), `INSERT INTO concurrent_rows(id, value) VALUES (?, ?)`, nextID, fmt.Sprintf("row-%04d", nextID)); err != nil {
+				close(release)
+				t.Fatal(err)
+			}
+		}
+		close(release)
+		for range readerCount {
+			if result := <-results; result.err != nil {
+				t.Fatalf("reader %d scan failed: %v", result.readerID, result.err)
+			}
+		}
+	}
+	var count int
+	if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM concurrent_rows`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != rowCount {
+		t.Fatalf("committed row count = %d, want %d", count, rowCount)
+	}
+	if err := verifyConcurrentRowsAtSnapshot(h, rowCount, nil); err != nil {
+		t.Fatalf("final committed row values: %v", err)
+	}
+}
+
+func TestMigratorAppliesInVersionOrderOnceAndRejectsChangedHash(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	key := testKey()
+	migrations := migrationFS(
+		migration("000002_second.sql", `INSERT INTO migration_order(value) VALUES ('second');`),
+		migration("000001_first.sql", `CREATE TABLE migration_order (value TEXT NOT NULL); INSERT INTO migration_order(value) VALUES ('first');`),
+	)
+	h, err := openWithMigrations(context.Background(), path, key, Options{}, migrations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotHash string
+	if err := h.writer.QueryRowContext(context.Background(), `SELECT sha256 FROM _sqlite_migrations WHERE version = '1'`).Scan(&gotHash); err != nil {
+		t.Fatal(err)
+	}
+	wantHash := sha256.Sum256([]byte(`CREATE TABLE migration_order (value TEXT NOT NULL); INSERT INTO migration_order(value) VALUES ('first');`))
+	if gotHash != hex.EncodeToString(wantHash[:]) {
+		t.Fatalf("stored migration hash = %q, want %x", gotHash, wantHash)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	renamedMigrations := migrationFS(
+		migration("2_second_renamed.sql", `INSERT INTO migration_order(value) VALUES ('second');`),
+		migration("1_first_renamed.sql", `CREATE TABLE migration_order (value TEXT NOT NULL); INSERT INTO migration_order(value) VALUES ('first');`),
+	)
+	h, err = openWithMigrations(context.Background(), path, key, Options{}, renamedMigrations)
+	if err != nil {
+		t.Fatalf("second open: %v", err)
+	}
+	var count int
+	if err := h.writer.QueryRowContext(context.Background(), `SELECT count(*) FROM migration_order`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("migration side effect count = %d, want 2", count)
+	}
+	var first, second string
+	if err := h.writer.QueryRowContext(context.Background(), `SELECT value FROM migration_order ORDER BY rowid LIMIT 1`).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.writer.QueryRowContext(context.Background(), `SELECT value FROM migration_order ORDER BY rowid DESC LIMIT 1`).Scan(&second); err != nil {
+		t.Fatal(err)
+	}
+	if first != "first" || second != "second" {
+		t.Fatalf("migration order = %q, %q, want first, second", first, second)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	changed := migrationFS(
+		migration("000002_second.sql", `INSERT INTO migration_order(value) VALUES ('second');`),
+		migration("000001_first.sql", `CREATE TABLE changed (value TEXT);`),
+	)
+	_, err = openWithMigrations(context.Background(), path, key, Options{}, changed)
+	if err == nil || !strings.Contains(err.Error(), "000001") {
+		t.Fatalf("changed applied migration error = %v, want version 000001", err)
+	}
+}
+
+func TestMigratorRejectsPendingMigrationBeforeAppliedVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	key := testKey()
+	applied := migrationFS(migration("000002_second.sql", `CREATE TABLE applied_second (value TEXT); INSERT INTO applied_second VALUES ('second');`))
+	h, err := openWithMigrations(context.Background(), path, key, Options{}, applied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	withOlderPending := migrationFS(
+		migration("000001_first.sql", `CREATE TABLE pending_first (value TEXT); INSERT INTO pending_first VALUES ('first');`),
+		migration("000002_second.sql", `CREATE TABLE applied_second (value TEXT); INSERT INTO applied_second VALUES ('second');`),
+	)
+	unexpected, err := openWithMigrations(context.Background(), path, key, Options{}, withOlderPending)
+	if err == nil {
+		if closeErr := unexpected.Close(); closeErr != nil {
+			t.Errorf("close database after applying out-of-order migration: %v", closeErr)
+		}
+		t.Fatal("pending migration below the highest applied version succeeded")
+	}
+	if !strings.Contains(err.Error(), "precedes applied migration") {
+		t.Fatalf("out-of-order migration error = %v, want pending-version ordering context", err)
+	}
+
+	h, err = openWithMigrations(context.Background(), path, key, Options{}, applied)
+	if err != nil {
+		t.Fatalf("reopen after rejecting out-of-order migration: %v", err)
+	}
+	var pendingTables int
+	if err := h.writer.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'pending_first'`).Scan(&pendingTables); err != nil {
+		t.Fatal(err)
+	}
+	if pendingTables != 0 {
+		t.Fatalf("out-of-order migration created %d tables, want 0", pendingTables)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMigratorRejectsMissingAppliedMigrationFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	key := testKey()
+	applied := migrationFS(migration("000001_first.sql", `CREATE TABLE applied_first (value TEXT); INSERT INTO applied_first VALUES ('first');`))
+	h, err := openWithMigrations(context.Background(), path, key, Options{}, applied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	removedFirst := migrationFS(migration("000002_second.sql", `CREATE TABLE pending_second (value TEXT);`))
+	unexpected, err := openWithMigrations(context.Background(), path, key, Options{}, removedFirst)
+	if err == nil {
+		if closeErr := unexpected.Close(); closeErr != nil {
+			t.Errorf("close database after ignoring removed migration: %v", closeErr)
+		}
+		t.Fatal("missing applied migration file was ignored")
+	}
+	if !strings.Contains(err.Error(), "recorded migration 1 has no embedded file") {
+		t.Fatalf("missing migration error = %v, want missing version 1", err)
+	}
+
+	h, err = openWithMigrations(context.Background(), path, key, Options{}, applied)
+	if err != nil {
+		t.Fatalf("reopen after rejecting removed migration: %v", err)
+	}
+	var pendingTables int
+	if err := h.writer.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'pending_second'`).Scan(&pendingTables); err != nil {
+		t.Fatal(err)
+	}
+	if pendingTables != 0 {
+		t.Fatalf("missing-migration open created %d pending tables, want 0", pendingTables)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMigratorRollsBackFailedMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	bad := migrationFS(migration("000001_bad.sql", `CREATE TABLE rolled_back (id INTEGER); SELECT id FROM missing_table;`))
+	h, err := openWithMigrations(context.Background(), path, testKey(), Options{}, bad)
+	if err == nil {
+		if closeErr := h.Close(); closeErr != nil {
+			t.Errorf("close database after invalid migration: %v", closeErr)
+		}
+		t.Fatal("migration with invalid SQL succeeded")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "missing_table") {
+		t.Fatalf("migration error = %v, want missing_table context", err)
+	}
+	if h != nil {
+		if closeErr := h.Close(); closeErr != nil {
+			t.Errorf("close database after failed migration: %v", closeErr)
+		}
+	}
+	good := migrationFS(migration("000001_bad.sql", `CREATE TABLE rolled_back (id INTEGER);`))
+	h, err = openWithMigrations(context.Background(), path, testKey(), Options{}, good)
+	if err != nil {
+		t.Fatalf("retry after failed migration: %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCanceledMigrationRollsBackBeforeCommit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := openWithMigrations(context.Background(), path, testKey(), Options{}, migrationFS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conn, err := h.writer.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Errorf("close migration connection after begin failure: %v", closeErr)
+		}
+		t.Fatal(err)
+	}
+	migrationFinished := false
+	defer func() {
+		if migrationFinished {
+			return
+		}
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("rollback migration transaction: %v", err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Errorf("close migration connection: %v", err)
+		}
+	}()
+	if _, err := tx.ExecContext(context.Background(), `CREATE TABLE canceled_migration (id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(context.Background(), `INSERT INTO _sqlite_migrations(version, sha256) VALUES ('1', 'test-hash')`); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	err = commitMigration(ctx, conn, tx, "000001_test")
+	migrationFinished = true
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("commitMigration() error = %v, want context.Canceled", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	pool, err := openPool(path, testKey(), "rw", defaultSynchronousValue)
+	if err != nil {
+		t.Fatalf("inspect database after canceled migration: %v", err)
+	}
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close database inspection pool: %v", err)
+		}
+	}()
+	var schemaCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'canceled_migration'`).Scan(&schemaCount); err != nil {
+		t.Fatal(err)
+	}
+	if schemaCount != 0 {
+		t.Fatalf("canceled migration left %d schema tables behind, want 0", schemaCount)
+	}
+	var migrationCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM _sqlite_migrations WHERE version = '1'`).Scan(&migrationCount); err != nil {
+		t.Fatal(err)
+	}
+	if migrationCount != 0 {
+		t.Fatalf("canceled migration left %d history rows behind, want 0", migrationCount)
+	}
+}
+
+func TestMigratorRejectsTransactionControlAndRollsBackSchemaAndHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	key := testKey()
+	h, err := openWithMigrations(context.Background(), path, key, Options{}, migrationFS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bad := migrationFS(migration("000001_bad.sql", `CREATE TABLE committed_outside_history (id INTEGER); COMMIT;`))
+	if _, err := openWithMigrations(context.Background(), path, key, Options{}, bad); err == nil {
+		t.Fatal("migration with COMMIT succeeded")
+	}
+
+	pool, err := openPool(path, key, "rw", defaultSynchronousValue)
+	if err != nil {
+		t.Fatalf("inspect database after rejected migration: %v", err)
+	}
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close database inspection pool: %v", err)
+		}
+	}()
+	var schemaCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'committed_outside_history'`).Scan(&schemaCount); err != nil {
+		t.Fatal(err)
+	}
+	if schemaCount != 0 {
+		t.Fatalf("transaction-control migration left %d schema tables behind, want 0", schemaCount)
+	}
+	var migrationTableCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = '_sqlite_migrations'`).Scan(&migrationTableCount); err != nil {
+		t.Fatal(err)
+	}
+	if migrationTableCount != 1 {
+		t.Fatalf("migration history table count = %d, want the existing table", migrationTableCount)
+	}
+	var migrationCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM _sqlite_migrations`).Scan(&migrationCount); err != nil {
+		t.Fatal(err)
+	}
+	if migrationCount != 0 {
+		t.Fatalf("transaction-control migration recorded %d applied versions, want 0", migrationCount)
+	}
+}
+
+func TestMigratorAuthorizerRejectsControlAfterKeywordIdentifiers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	key := testKey()
+	h, err := openWithMigrations(context.Background(), path, key, Options{}, migrationFS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	bad := migrationFS(migration("000001_bad.sql", `CREATE TABLE trigger (begin TEXT); COMMIT;`))
+	if _, err := openWithMigrations(context.Background(), path, key, Options{}, bad); err == nil {
+		t.Fatal("migration COMMIT after keyword identifiers succeeded")
+	}
+
+	pool, err := openPool(path, key, "rw", defaultSynchronousValue)
+	if err != nil {
+		t.Fatalf("inspect database after rejected migration: %v", err)
+	}
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close database inspection pool: %v", err)
+		}
+	}()
+	var schemaCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'trigger'`).Scan(&schemaCount); err != nil {
+		t.Fatal(err)
+	}
+	if schemaCount != 0 {
+		t.Fatalf("transaction-control migration left %d schema tables behind, want 0", schemaCount)
+	}
+	var migrationCount int
+	if err := pool.QueryRowContext(context.Background(), `SELECT count(*) FROM _sqlite_migrations`).Scan(&migrationCount); err != nil {
+		t.Fatal(err)
+	}
+	if migrationCount != 0 {
+		t.Fatalf("transaction-control migration recorded %d applied versions, want 0", migrationCount)
+	}
+}
+
+func TestMigratorAppliesTriggerWithUnquotedEndColumn(t *testing.T) {
+	migrations := migrationFS(migration("000001_trigger.sql", `
+CREATE TABLE trigger_end_test (
+	id INTEGER PRIMARY KEY,
+	source_value TEXT NOT NULL,
+	end TEXT NOT NULL DEFAULT ''
+);
+CREATE TRIGGER trigger_end_test_insert AFTER INSERT ON trigger_end_test BEGIN
+	UPDATE trigger_end_test SET end = NEW.source_value WHERE id = NEW.id;
+END;
+`))
+	h, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "store.db"), testKey(), Options{}, migrations)
+	if err != nil {
+		t.Fatalf("open database with end-column trigger migration: %v", err)
+	}
+	defer closeTestDB(t, h)
+
+	if _, err := h.ExecContext(context.Background(), `INSERT INTO trigger_end_test(source_value) VALUES ('trigger applied')`); err != nil {
+		t.Fatalf("insert row for migration trigger: %v", err)
+	}
+	var got string
+	if err := h.QueryRowContext(context.Background(), `SELECT end FROM trigger_end_test WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != "trigger applied" {
+		t.Fatalf("trigger column value = %q, want %q", got, "trigger applied")
+	}
+}
+
+type migrationFile struct {
+	name string
+	body string
+}
+
+func migration(name, body string) migrationFile {
+	return migrationFile{name: name, body: body}
+}
+
+func migrationFS(files ...migrationFile) fs.FS {
+	mapped := make(fstest.MapFS, len(files))
+	for _, file := range files {
+		mapped[file.name] = &fstest.MapFile{Data: []byte(file.body)}
+	}
+	return mapped
+}
+
+func pragmaString(t *testing.T, db *sql.DB, name string) string {
+	t.Helper()
+	var value string
+	if err := db.QueryRowContext(context.Background(), "PRAGMA "+name).Scan(&value); err != nil {
+		t.Fatalf("PRAGMA %s: %v", name, err)
+	}
+	return value
+}
+
+func pragmaInt(t *testing.T, db *sql.DB, name string) int {
+	t.Helper()
+	var value int
+	if err := db.QueryRowContext(context.Background(), "PRAGMA "+name).Scan(&value); err != nil {
+		t.Fatalf("PRAGMA %s: %v", name, err)
+	}
+	return value
+}
+
+func pragmaIntOptional(t *testing.T, db *sql.DB, name string) (int, bool) {
+	t.Helper()
+	var value int
+	err := db.QueryRowContext(context.Background(), "PRAGMA "+name).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false
+	}
+	if err != nil {
+		t.Fatalf("PRAGMA %s: %v", name, err)
+	}
+	return value, true
+}
+
+func closeTestDB(t *testing.T, h *DB) {
+	t.Helper()
+	if err := h.Close(); err != nil {
+		t.Errorf("Close(): %v", err)
+	}
+}
+
+func waitForPoolWaitCount(t *testing.T, pool *sql.DB, waitCount int64) {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	ticker := time.NewTicker(time.Millisecond)
+	defer timer.Stop()
+	defer ticker.Stop()
+	for pool.Stats().WaitCount < waitCount {
+		select {
+		case <-ticker.C:
+		case <-timer.C:
+			t.Fatalf("SQL pool WaitCount remained below %d", waitCount)
+		}
+	}
+}
+
+func assertSecondProcessOpenFails(t *testing.T, path string) {
+	t.Helper()
+	command := os.Args[0]
+	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
+	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
+		command = emulator
+		args = append([]string{os.Args[0]}, args...)
+	}
+	//nolint:gosec // command is this test binary or its configured local emulator.
+	cmd := exec.CommandContext(context.Background(), command, args...)
+	cmd.Env = append(os.Environ(), "TEAGRAM_SQLITE_LOCK_HELPER=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("second-process open helper failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "already open") || !strings.Contains(string(output), strconv.Itoa(os.Getpid())) {
+		t.Fatalf("second-process open error = %q, want holder PID %d", output, os.Getpid())
+	}
+}
+
+type blockingCommitConnector struct {
+	commitStarted chan<- struct{}
+	releaseCommit <-chan struct{}
+}
+
+func (connector *blockingCommitConnector) Connect(context.Context) (driver.Conn, error) {
+	return &blockingCommitConn{connector: connector}, nil
+}
+
+func (connector *blockingCommitConnector) Driver() driver.Driver {
+	return connector
+}
+
+func (connector *blockingCommitConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+type blockingCommitConn struct {
+	connector *blockingCommitConnector
+}
+
+func (conn *blockingCommitConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (conn *blockingCommitConn) Close() error {
+	return nil
+}
+
+func (conn *blockingCommitConn) Begin() (driver.Tx, error) {
+	return conn.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+func (conn *blockingCommitConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &blockingCommitTx{connector: conn.connector}, nil
+}
+
+type blockingCommitTx struct {
+	connector *blockingCommitConnector
+}
+
+func (tx *blockingCommitTx) Commit() error {
+	close(tx.connector.commitStarted)
+	<-tx.connector.releaseCommit
+	return nil
+}
+
+func (tx *blockingCommitTx) Rollback() error {
+	return nil
+}
+
+type failingRollbackConnector struct {
+	rollbackStarted chan struct{}
+	releaseRollback <-chan struct{}
+	rollbackErr     error
+}
+
+func (connector *failingRollbackConnector) Connect(context.Context) (driver.Conn, error) {
+	return &failingRollbackConn{connector: connector}, nil
+}
+
+func (connector *failingRollbackConnector) Driver() driver.Driver {
+	return connector
+}
+
+func (connector *failingRollbackConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+type failingRollbackConn struct {
+	connector *failingRollbackConnector
+}
+
+func (conn *failingRollbackConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (conn *failingRollbackConn) Close() error {
+	return nil
+}
+
+func (conn *failingRollbackConn) Begin() (driver.Tx, error) {
+	return conn.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+func (conn *failingRollbackConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &failingRollbackTx{connector: conn.connector}, nil
+}
+
+type failingRollbackTx struct {
+	connector *failingRollbackConnector
+}
+
+func (tx *failingRollbackTx) Commit() error {
+	return nil
+}
+
+func (tx *failingRollbackTx) Rollback() error {
+	close(tx.connector.rollbackStarted)
+	<-tx.connector.releaseRollback
+	return tx.connector.rollbackErr
+}
+
+func closeTestRows(t *testing.T, rows *Rows) {
+	t.Helper()
+	if err := rows.Close(); err != nil {
+		t.Errorf("close rows: %v", err)
+	}
+}
+
+func verifyConcurrentRowsAtSnapshot(db interface {
+	QueryContext(context.Context, string, ...any) (*Rows, error)
+}, minimumRows int, onReady func(error)) (resultErr error) {
+	rows, err := db.QueryContext(context.Background(), `SELECT id, value FROM concurrent_rows ORDER BY id`)
+	if err != nil {
+		if onReady != nil {
+			onReady(err)
+		}
+		return err
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, rows.Close())
+	}()
+	seen := 0
+	var firstErr error
+	if !rows.Next() {
+		firstErr = rows.Err()
+		if firstErr == nil {
+			firstErr = errors.New("reader scan returned no rows")
+		}
+	} else {
+		var id int
+		var value string
+		if err := rows.Scan(&id, &value); err != nil {
+			firstErr = err
+		} else if id != 1 || value != "row-0001" {
+			firstErr = fmt.Errorf("reader saw id=%d value=%q, expected id=1 value=%q", id, value, "row-0001")
+		} else {
+			seen = 1
+		}
+	}
+	if onReady != nil {
+		onReady(firstErr)
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	for expectedID := 2; rows.Next(); expectedID++ {
+		var id int
+		var value string
+		if err := rows.Scan(&id, &value); err != nil {
+			return err
+		}
+		if id != expectedID || value != fmt.Sprintf("row-%04d", expectedID) {
+			return fmt.Errorf("reader saw id=%d value=%q, expected id=%d value=%q", id, value, expectedID, fmt.Sprintf("row-%04d", expectedID))
+		}
+		seen++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if seen != minimumRows {
+		return fmt.Errorf("reader scan saw %d rows, want exactly %d rows committed before it began", seen, minimumRows)
+	}
+	return nil
+}
+
+func rollbackTestTx(t *testing.T, tx interface{ Rollback() error }) {
+	t.Helper()
+	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		t.Errorf("rollback transaction: %v", err)
+	}
+}
+
+func assertNoPlaintextMarker(t *testing.T, dir, marker string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		contents, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(contents), marker) {
+			t.Fatalf("database file %q contains plaintext marker", entry.Name())
+		}
+	}
+}
