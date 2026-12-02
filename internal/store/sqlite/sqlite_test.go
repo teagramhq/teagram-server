@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -348,6 +349,103 @@ func TestRowsErrCanRaceWithClose(t *testing.T) {
 		if err := <-closeDone; err != nil {
 			t.Fatalf("close rows at iteration %d: %v", iteration, err)
 		}
+	}
+
+	for iteration := range 50 {
+		rows, err := h.WriteQueryContext(context.Background(), `INSERT INTO users(id, kind) VALUES (1, 'human') RETURNING id`)
+		if err != nil {
+			t.Fatalf("open writer rows at iteration %d: %v", iteration, err)
+		}
+		if !rows.Next() {
+			t.Fatalf("writer rows at iteration %d returned no row: %v", iteration, rows.Err())
+		}
+		var userID int64
+		if err := rows.Scan(&userID); err != nil {
+			t.Fatalf("scan writer row at iteration %d: %v", iteration, err)
+		}
+		start := make(chan struct{})
+		var inspectors sync.WaitGroup
+		for range 4 {
+			inspectors.Go(func() {
+				<-start
+				for range 100 {
+					if err := rows.Err(); err != nil && !strings.Contains(err.Error(), "server administrator election is open") {
+						t.Errorf("writer Rows.Err() at iteration %d: %v", iteration, err)
+					}
+				}
+			})
+		}
+		closeDone := make(chan error, 1)
+		go func() {
+			<-start
+			closeDone <- rows.Close()
+		}()
+		close(start)
+		inspectors.Wait()
+		if err := <-closeDone; err == nil || !strings.Contains(err.Error(), "server administrator election is open") {
+			t.Fatalf("close writer rows at iteration %d: %v, want election commit failure", iteration, err)
+		}
+		if err := rows.Err(); err == nil || !strings.Contains(err.Error(), "server administrator election is open") {
+			t.Fatalf("writer Rows.Err() after close at iteration %d: %v, want election commit failure", iteration, err)
+		}
+	}
+}
+
+func TestWriterRowsCleanupErrorIsRecordedBeforeDBClose(t *testing.T) {
+	cleanupErr := errors.New("writer rows close failed")
+	pool := sql.OpenDB(&rowsCloseErrorConnector{closeErr: cleanupErr})
+	pool.SetMaxOpenConns(1)
+	db := &DB{writer: pool, reader: pool}
+	db.lifecycleCond = sync.NewCond(&db.lifecycleMu)
+	tx, err := db.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin writer transaction: %v", err)
+	}
+	rows, err := tx.QueryContext(context.Background(), `SELECT 1`)
+	if err != nil {
+		t.Fatalf("query writer rows: %v", err)
+	}
+	actualRelease := tx.release
+	releaseStarted := make(chan struct{})
+	allowRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(allowRelease) })
+	}
+	tx.release = func() {
+		actualRelease()
+		close(releaseStarted)
+		<-allowRelease
+	}
+	rows.finishTransaction = func(error) error { return tx.Commit() }
+	defer release()
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- db.Close() }()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("DB.Close() returned while writer rows held the transaction: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	rowsCloseDone := make(chan error, 1)
+	go func() { rowsCloseDone <- rows.Close() }()
+	select {
+	case <-releaseStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer rows did not release their transaction")
+	}
+	select {
+	case err := <-closeDone:
+		if !errors.Is(err, cleanupErr) {
+			t.Fatalf("DB.Close() error = %v, want writer rows cleanup error %v", err, cleanupErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DB.Close() remained blocked after writer transaction release")
+	}
+	release()
+	if err := <-rowsCloseDone; !errors.Is(err, cleanupErr) {
+		t.Fatalf("writer Rows.Close() error = %v, want %v", err, cleanupErr)
 	}
 }
 
@@ -1605,6 +1703,78 @@ func assertSecondProcessOpenFails(t *testing.T, path string) {
 type blockingCommitConnector struct {
 	commitStarted chan<- struct{}
 	releaseCommit <-chan struct{}
+}
+
+type rowsCloseErrorConnector struct {
+	closeErr error
+}
+
+func (connector *rowsCloseErrorConnector) Connect(context.Context) (driver.Conn, error) {
+	return &rowsCloseErrorConn{connector: connector}, nil
+}
+
+func (connector *rowsCloseErrorConnector) Driver() driver.Driver {
+	return connector
+}
+
+func (connector *rowsCloseErrorConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+type rowsCloseErrorConn struct {
+	connector *rowsCloseErrorConnector
+}
+
+func (conn *rowsCloseErrorConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (conn *rowsCloseErrorConn) Close() error {
+	return nil
+}
+
+func (conn *rowsCloseErrorConn) Begin() (driver.Tx, error) {
+	return conn.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+func (conn *rowsCloseErrorConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return rowsCloseErrorTx{}, nil
+}
+
+func (conn *rowsCloseErrorConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return &rowsCloseErrorRows{closeErr: conn.connector.closeErr}, nil
+}
+
+type rowsCloseErrorTx struct{}
+
+func (rowsCloseErrorTx) Commit() error {
+	return nil
+}
+
+func (rowsCloseErrorTx) Rollback() error {
+	return nil
+}
+
+type rowsCloseErrorRows struct {
+	closeErr error
+	yielded  bool
+}
+
+func (rows *rowsCloseErrorRows) Columns() []string {
+	return []string{"id"}
+}
+
+func (rows *rowsCloseErrorRows) Close() error {
+	return rows.closeErr
+}
+
+func (rows *rowsCloseErrorRows) Next(dest []driver.Value) error {
+	if rows.yielded {
+		return io.EOF
+	}
+	dest[0] = int64(1)
+	rows.yielded = true
+	return nil
 }
 
 func (connector *blockingCommitConnector) Connect(context.Context) (driver.Conn, error) {

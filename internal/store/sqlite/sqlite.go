@@ -81,6 +81,7 @@ type Rows struct {
 	recordError       func(error)
 	finishTransaction func(error) error
 	contextMu         sync.Mutex
+	errMu             sync.Mutex
 	stopContext       func() bool
 	closeOnce         sync.Once
 	closeErr          error
@@ -395,7 +396,10 @@ func (rows *Rows) Err() error {
 	if rows == nil || rows.rows == nil {
 		return nil
 	}
-	return errors.Join(rows.rows.Err(), rows.transactionErr)
+	rows.errMu.Lock()
+	transactionErr := rows.transactionErr
+	rows.errMu.Unlock()
+	return errors.Join(rows.rows.Err(), transactionErr)
 }
 
 // Close closes the result set and releases its connection.
@@ -404,7 +408,10 @@ func (rows *Rows) Close() error {
 		return nil
 	}
 	rows.finish()
-	return errors.Join(rows.closeErr, rows.transactionErr)
+	rows.errMu.Lock()
+	err := errors.Join(rows.closeErr, rows.transactionErr)
+	rows.errMu.Unlock()
+	return err
 }
 
 func (rows *Rows) finish() {
@@ -420,12 +427,17 @@ func (rows *Rows) finish() {
 			stopContext()
 		}
 		closeErr := rows.rows.Close()
+		rows.errMu.Lock()
 		rows.closeErr = closeErr
-		if rows.finishTransaction != nil {
-			rows.transactionErr = rows.finishTransaction(errors.Join(rows.rows.Err(), closeErr))
-		}
+		rows.errMu.Unlock()
 		if rows.recordError != nil {
 			rows.recordError(closeErr)
+		}
+		if rows.finishTransaction != nil {
+			transactionErr := rows.finishTransaction(errors.Join(rows.rows.Err(), closeErr))
+			rows.errMu.Lock()
+			rows.transactionErr = transactionErr
+			rows.errMu.Unlock()
 		}
 		if rows.release != nil {
 			rows.release()
