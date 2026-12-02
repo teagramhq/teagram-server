@@ -501,6 +501,64 @@ render_fixture_compose() {
     "$LIMA_JSON" > "$destination"
 }
 
+create_lima_blob_fixture() {
+  local checkout=$1 rendered_compose=$2
+  mkdir -p "$checkout/deploy"
+  cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$checkout/deploy/teagram-demo"
+  render_fixture_compose "$checkout" "$rendered_compose"
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+    --checkout "$checkout" \
+    --rendered-compose "$rendered_compose" \
+    --expected-blob-source /srv/teagram-demo-blobs/data \
+    --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null
+}
+
+# Keep the artifact digest from masking the mount mismatch each test exercises.
+publish_fixture_report_for_compose() {
+  local checkout=$1 rendered_compose=$2
+  python3 - "$checkout" "$rendered_compose" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+checkout = pathlib.Path(sys.argv[1])
+rendered_compose = pathlib.Path(sys.argv[2])
+state = checkout / ".state/blob-mode"
+record_path = state / "mode.json"
+journal_path = state / "journal/0000000001.json"
+record = json.loads(record_path.read_text(encoding="utf-8"))
+report_path = checkout / ".state/teagram-demo/reports" / (
+    f"teagramd-blob-mode-report-{record['transition_id']}.json"
+)
+report = json.loads(report_path.read_text(encoding="utf-8"))
+target = report.get("target")
+if not isinstance(target, dict):
+    raise SystemExit("published Lima blob-mode report has no rendered target")
+target["artifact_sha256"] = hashlib.sha256(rendered_compose.read_bytes()).hexdigest()
+report_bytes = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode()
+report_path.write_bytes(report_bytes)
+record["evidence"]["report_sha256"] = hashlib.sha256(report_bytes).hexdigest()
+record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+journal_path.write_bytes(record_bytes)
+record_path.write_bytes(record_bytes)
+PY
+}
+
+assert_fixture_error() {
+  local expected_error=$1 description=$2 output
+  shift 2
+  if output=$("$@" 2>&1); then
+    not_ok "$description"
+  elif [[ $output == *"$expected_error"* ]]; then
+    ok "$description"
+  else
+    printf 'expected validator error containing %s, got:\n%s\n' \
+      "$expected_error" "$output" >&2
+    not_ok "$description"
+  fi
+}
+
 LIMA_BLOB_FIXTURE=$TMP_DIR/lima-blob-mode-fixture
 LIMA_BLOB_FIXTURE_COMPOSE=$TMP_DIR/lima-blob-mode-compose.json
 KEY_VOLUME_METADATA_FILE=$TMP_DIR/key-volume-metadata.txt
@@ -535,9 +593,8 @@ else
 fi
 
 LIMA_BLOB_TAMPER_FIXTURE=$TMP_DIR/lima-blob-mode-tampered-fixture
-cp -a -- "$LIMA_BLOB_FIXTURE" "$LIMA_BLOB_TAMPER_FIXTURE"
 LIMA_BLOB_TAMPER_COMPOSE=$TMP_DIR/lima-blob-mode-tampered-compose.json
-render_fixture_compose "$LIMA_BLOB_TAMPER_FIXTURE" "$LIMA_BLOB_TAMPER_COMPOSE"
+create_lima_blob_fixture "$LIMA_BLOB_TAMPER_FIXTURE" "$LIMA_BLOB_TAMPER_COMPOSE"
 python3 - "$LIMA_BLOB_TAMPER_FIXTURE" <<'PY'
 import hashlib
 import json
@@ -560,22 +617,19 @@ record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
 (state / "journal/0000000001.json").write_bytes(record_bytes)
 record_path.write_bytes(record_bytes)
 PY
-if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+assert_fixture_error \
+  'published Lima blob-mode report disagrees with rendered bind or key-volume metadata' \
+  'Lima test validator rejects published bind-source drift' \
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --validate-only \
   --checkout "$LIMA_BLOB_TAMPER_FIXTURE" \
   --rendered-compose "$LIMA_BLOB_TAMPER_COMPOSE" \
   --expected-blob-source /srv/teagram-demo-blobs/data \
-  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null 2>&1
-then
-  not_ok 'Lima test validator rejects published bind-source drift'
-else
-  ok 'Lima test validator rejects published bind-source drift'
-fi
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
 
 LIMA_KEY_TAMPER_FIXTURE=$TMP_DIR/lima-key-volume-tampered-fixture
-cp -a -- "$LIMA_BLOB_FIXTURE" "$LIMA_KEY_TAMPER_FIXTURE"
 LIMA_KEY_TAMPER_COMPOSE=$TMP_DIR/lima-key-volume-tampered-compose.json
-render_fixture_compose "$LIMA_KEY_TAMPER_FIXTURE" "$LIMA_KEY_TAMPER_COMPOSE"
+create_lima_blob_fixture "$LIMA_KEY_TAMPER_FIXTURE" "$LIMA_KEY_TAMPER_COMPOSE"
 python3 - "$LIMA_KEY_TAMPER_FIXTURE" <<'PY'
 import hashlib
 import json
@@ -598,22 +652,20 @@ record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
 (state / "journal/0000000001.json").write_bytes(record_bytes)
 record_path.write_bytes(record_bytes)
 PY
-if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+assert_fixture_error \
+  'published Lima blob-mode report disagrees with rendered bind or key-volume metadata' \
+  'Lima test validator rejects published key-volume drift' \
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --validate-only \
   --checkout "$LIMA_KEY_TAMPER_FIXTURE" \
   --rendered-compose "$LIMA_KEY_TAMPER_COMPOSE" \
   --expected-blob-source /srv/teagram-demo-blobs/data \
-  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null 2>&1
-then
-  not_ok 'Lima test validator rejects published key-volume drift'
-else
-  ok 'Lima test validator rejects published key-volume drift'
-fi
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
 
 LIMA_BLOB_RECORD_TAMPER_FIXTURE=$TMP_DIR/lima-blob-mode-record-tampered-fixture
-cp -a -- "$LIMA_BLOB_FIXTURE" "$LIMA_BLOB_RECORD_TAMPER_FIXTURE"
 LIMA_BLOB_RECORD_TAMPER_COMPOSE=$TMP_DIR/lima-blob-record-tampered-compose.json
-render_fixture_compose "$LIMA_BLOB_RECORD_TAMPER_FIXTURE" "$LIMA_BLOB_RECORD_TAMPER_COMPOSE"
+create_lima_blob_fixture \
+  "$LIMA_BLOB_RECORD_TAMPER_FIXTURE" "$LIMA_BLOB_RECORD_TAMPER_COMPOSE"
 python3 - "$LIMA_BLOB_RECORD_TAMPER_FIXTURE" <<'PY'
 import json
 import pathlib
@@ -628,75 +680,73 @@ record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
 (state / "journal/0000000001.json").write_bytes(record_bytes)
 record_path.write_bytes(record_bytes)
 PY
-if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+assert_fixture_error \
+  'published Lima blob-mode record does not describe the rendered blob bind' \
+  'Lima test validator rejects a published record that disagrees with the rendered bind' \
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --validate-only \
   --checkout "$LIMA_BLOB_RECORD_TAMPER_FIXTURE" \
   --rendered-compose "$LIMA_BLOB_RECORD_TAMPER_COMPOSE" \
   --expected-blob-source /srv/teagram-demo-blobs/data \
-  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null 2>&1
-then
-  not_ok 'Lima test validator rejects a published record that disagrees with the rendered bind'
-else
-  ok 'Lima test validator rejects a published record that disagrees with the rendered bind'
-fi
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
 
 LIMA_AUTHORITY_MOUNT_MISSING_CONFIG=$TAMPERED_CONFIG_DIR/missing-mode-authority.json
 LIMA_AUTHORITY_MOUNT_MISSING_BASE=$TMP_DIR/missing-mode-authority-base.json
 LIMA_AUTHORITY_MOUNT_MISSING_FIXTURE=$TMP_DIR/lima-mode-mount-missing-fixture
-cp -a -- "$LIMA_BLOB_FIXTURE" "$LIMA_AUTHORITY_MOUNT_MISSING_FIXTURE"
-render_fixture_compose "$LIMA_AUTHORITY_MOUNT_MISSING_FIXTURE" "$LIMA_AUTHORITY_MOUNT_MISSING_BASE"
+create_lima_blob_fixture \
+  "$LIMA_AUTHORITY_MOUNT_MISSING_FIXTURE" "$LIMA_AUTHORITY_MOUNT_MISSING_BASE"
 jq '.services.teagramd.volumes |= map(select(.target != "/run/teagramd/blob-mode"))' \
   "$LIMA_AUTHORITY_MOUNT_MISSING_BASE" > "$LIMA_AUTHORITY_MOUNT_MISSING_CONFIG"
-if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+publish_fixture_report_for_compose \
+  "$LIMA_AUTHORITY_MOUNT_MISSING_FIXTURE" "$LIMA_AUTHORITY_MOUNT_MISSING_CONFIG"
+assert_fixture_error \
+  'rendered Lima Compose config must have exactly one teagramd mode.json mount' \
+  'Lima test validator rejects a missing teagramd mode.json mount' \
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --validate-only \
   --checkout "$LIMA_AUTHORITY_MOUNT_MISSING_FIXTURE" \
   --rendered-compose "$LIMA_AUTHORITY_MOUNT_MISSING_CONFIG" \
   --expected-blob-source /srv/teagram-demo-blobs/data \
-  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null 2>&1
-then
-  not_ok 'Lima test validator rejects a missing teagramd mode.json mount'
-else
-  ok 'Lima test validator rejects a missing teagramd mode.json mount'
-fi
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
 
 LIMA_AUTHORITY_MOUNT_WRITABLE_CONFIG=$TAMPERED_CONFIG_DIR/writable-mode-authority.json
 LIMA_AUTHORITY_MOUNT_WRITABLE_FIXTURE=$TMP_DIR/lima-mode-mount-writable-fixture
-cp -a -- "$LIMA_BLOB_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRITABLE_FIXTURE"
 LIMA_AUTHORITY_MOUNT_WRITABLE_BASE=$TMP_DIR/writable-mode-authority-base.json
-render_fixture_compose "$LIMA_AUTHORITY_MOUNT_WRITABLE_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRITABLE_BASE"
+create_lima_blob_fixture \
+  "$LIMA_AUTHORITY_MOUNT_WRITABLE_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRITABLE_BASE"
 jq '.services.teagramd.volumes |= map(if .target == "/run/teagramd/blob-mode" then .read_only = false else . end)' \
   "$LIMA_AUTHORITY_MOUNT_WRITABLE_BASE" > "$LIMA_AUTHORITY_MOUNT_WRITABLE_CONFIG"
-if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+publish_fixture_report_for_compose \
+  "$LIMA_AUTHORITY_MOUNT_WRITABLE_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRITABLE_CONFIG"
+assert_fixture_error \
+  'rendered Lima teagramd mode.json mount mismatch' \
+  'Lima test validator rejects a writable teagramd mode.json mount' \
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --validate-only \
   --checkout "$LIMA_AUTHORITY_MOUNT_WRITABLE_FIXTURE" \
   --rendered-compose "$LIMA_AUTHORITY_MOUNT_WRITABLE_CONFIG" \
   --expected-blob-source /srv/teagram-demo-blobs/data \
-  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null 2>&1
-then
-  not_ok 'Lima test validator rejects a writable teagramd mode.json mount'
-else
-  ok 'Lima test validator rejects a writable teagramd mode.json mount'
-fi
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
 
 LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_CONFIG=$TAMPERED_CONFIG_DIR/wrong-mode-authority-source.json
 LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE=$TMP_DIR/lima-mode-mount-wrong-source-fixture
 LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_BASE=$TMP_DIR/wrong-mode-authority-source-base.json
-cp -a -- "$LIMA_BLOB_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE"
-render_fixture_compose "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_BASE"
+create_lima_blob_fixture \
+  "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_BASE"
 jq --arg source "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE/.state/other-blob-mode" \
   '.services.teagramd.volumes |= map(if .target == "/run/teagramd/blob-mode" then .source = $source else . end)' \
   "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_BASE" > "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_CONFIG"
-if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+publish_fixture_report_for_compose \
+  "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_CONFIG"
+assert_fixture_error \
+  'rendered Lima teagramd mode.json mount mismatch' \
+  'Lima test validator rejects a wrong teagramd mode.json bind source' \
+  python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --validate-only \
   --checkout "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE" \
   --rendered-compose "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_CONFIG" \
   --expected-blob-source /srv/teagram-demo-blobs/data \
-  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null 2>&1
-then
-  not_ok 'Lima test validator rejects a wrong teagramd mode.json bind source'
-else
-  ok 'Lima test validator rejects a wrong teagramd mode.json bind source'
-fi
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
 
 # Exercise the runtime memory verifier against deterministic container and
 # cgroup fixtures. The full-stack startup probe runs after the image build in CI.
