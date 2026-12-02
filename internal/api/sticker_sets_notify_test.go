@@ -29,30 +29,6 @@ type stickerSetNotifyTransport struct {
 	sent  [][]byte
 }
 
-type blockingStickerSetNotifyTransport struct {
-	stickerSetNotifyTransport
-
-	entered chan struct{}
-	release <-chan struct{}
-	first   sync.Once
-}
-
-func (t *blockingStickerSetNotifyTransport) Send(ctx context.Context, b *bin.Buffer) error {
-	blocked := false
-	t.first.Do(func() {
-		blocked = true
-		close(t.entered)
-	})
-	if blocked {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-t.release:
-		}
-	}
-	return t.stickerSetNotifyTransport.Send(ctx, b)
-}
-
 func (t *stickerSetNotifyTransport) Send(_ context.Context, b *bin.Buffer) error {
 	t.sends.Add(1)
 	t.mu.Lock()
@@ -287,7 +263,7 @@ func TestStickerSetReorderPushesKindOrderToSessions(t *testing.T) {
 	}
 }
 
-func TestStickerSetReorderReconcilesOriginAfterOlderPush(t *testing.T) {
+func TestStickerSetReorderResolvesCurrentOrderForDelayedNotification(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	blobs := testBlobs(t)
@@ -300,46 +276,14 @@ func TestStickerSetReorderReconcilesOriginAfterOlderPush(t *testing.T) {
 	ids := createInstalledUserStickerSets(t, s, fullChannelDispatcher(s), blobs, owner.ID, "push_race_alpha", "push_race_bravo")
 
 	registry := mtproto.NewSessionRegistry()
-	release := make(chan struct{})
-	transport := &blockingStickerSetNotifyTransport{entered: make(chan struct{}), release: release}
-	conn := mtproto.NewTestConn(transport, testKey())
-	conn.SetOwner(owner.ID)
-	conn.SetSession(22)
-	if !registry.Add(owner.ID, conn) {
-		t.Fatal("register originating session")
-	}
-	var releaseOnce sync.Once
-	releaseFirstPush := func() { releaseOnce.Do(func() { close(release) }) }
-	firstDone := make(chan struct{})
-	firstStarted := false
-	t.Cleanup(func() {
-		releaseFirstPush()
-		if firstStarted {
-			select {
-			case <-firstDone:
-			case <-time.After(5 * time.Second):
-				t.Error("older sticker-set order push did not finish after release")
-			}
-		}
-		registry.Remove(owner.ID, conn)
-	})
+	conn, transport := newStickerSetNotifyConn(t, registry, owner.ID, 22)
 
-	updater := api.NewUpdater(s, 2, registry, nil, pgtest.PeerDeriver())
 	olderOrder := []int64{ids[1], ids[0]}
 	if _, err := s.ReorderInstalledStickerSets(ctx, owner.ID, olderOrder); err != nil {
 		t.Fatalf("commit older reorder: %v", err)
 	}
 	authKeyID := conn.AuthKeyID()
-	firstStarted = true
-	go func() {
-		updater.DeliverStickerSets(ctx, owner.ID, authKeyID, 11, &store.StickerSetOrder{Kind: "regular", IDs: olderOrder})
-		close(firstDone)
-	}()
-	select {
-	case <-transport.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("older order push did not reach the originating session")
-	}
+	olderPayload := store.StickerSetOrderChangedPayload(owner.ID, authKeyID, 11, "regular", olderOrder)
 
 	latestOrder := []int64{ids[0], ids[1]}
 	committed, err := s.ReorderInstalledStickerSets(ctx, owner.ID, latestOrder)
@@ -349,22 +293,33 @@ func TestStickerSetReorderReconcilesOriginAfterOlderPush(t *testing.T) {
 	if len(committed) != len(latestOrder) || committed[0].ID != latestOrder[0] || committed[1].ID != latestOrder[1] {
 		t.Fatalf("newer committed order = %v, want %v", committed, latestOrder)
 	}
-	releaseFirstPush()
-	select {
-	case <-firstDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("older order push did not finish after release")
-	}
-	if got := decodeStickerSetOrder(t, transport.lastSent()).Order; !slices.Equal(got, olderOrder) {
-		t.Fatalf("delayed older order = %v, want %v", got, olderOrder)
+
+	updater := api.NewUpdater(s, 2, registry, nil, pgtest.PeerDeriver())
+	startStickerSetNotifyListener(t, ctx, dsn, updater)
+	if err := store.WaitForNotificationListener(ctx, s, 1); err != nil {
+		t.Fatalf("wait for sticker-set listener: %v", err)
 	}
 
-	updater.DeliverStickerSets(ctx, owner.ID, authKeyID, 22, &store.StickerSetOrder{Kind: "regular", IDs: latestOrder})
-	if got := transport.sends.Load(); got != 2 {
-		t.Fatalf("originating session order writes = %d, want older and reconciliation updates", got)
+	// Hold the older post-commit publish until the newer reorder has committed
+	// and its notification has already been delivered.
+	latestPayload := store.StickerSetOrderChangedPayload(owner.ID, authKeyID, 22, "regular", latestOrder)
+	if err := s.Notify(ctx, store.ChannelStickerSets, latestPayload); err != nil {
+		t.Fatalf("publish newer order: %v", err)
+	}
+	if !waitStickerSetNotifyWrites(1, transport) {
+		t.Fatal("newer sticker-set order was not delivered")
 	}
 	if got := decodeStickerSetOrder(t, transport.lastSent()).Order; !slices.Equal(got, latestOrder) {
-		t.Errorf("originating session's final order = %v, want committed order %v", got, latestOrder)
+		t.Fatalf("newer order push = %v, want committed order %v", got, latestOrder)
+	}
+	if err := s.Notify(ctx, store.ChannelStickerSets, olderPayload); err != nil {
+		t.Fatalf("release older post-commit publish: %v", err)
+	}
+	if !waitStickerSetNotifyWrites(2, transport) {
+		t.Fatal("delayed older sticker-set order was not delivered")
+	}
+	if got := decodeStickerSetOrder(t, transport.lastSent()).Order; !slices.Equal(got, latestOrder) {
+		t.Errorf("delayed older notification pushed order %v, want current order %v", got, latestOrder)
 	}
 }
 

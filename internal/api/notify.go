@@ -152,6 +152,20 @@ func (u *Updater) DeliverStickerSets(ctx context.Context, ownerID, authKeyID, se
 	}
 	var change tg.UpdateClass = &tg.UpdateStickerSets{}
 	if order != nil {
+		if u.h == nil || u.h.store == nil {
+			return
+		}
+		catalog, err := u.h.stickerSetCatalog()
+		if err != nil {
+			u.log.Warn("load sticker-set catalogue for order update", "user_id", ownerID, "err", err)
+			return
+		}
+		currentOrder, err := u.h.store.InstalledStickerSetOrder(ctx, ownerID, order.Kind, stickerSetCatalogKinds(catalog))
+		if err != nil {
+			u.log.Info("resolve current sticker-set order", "user_id", ownerID, "kind", order.Kind, "err", err)
+			return
+		}
+		order = &store.StickerSetOrder{Kind: order.Kind, IDs: currentOrder}
 		orderUpdate := &tg.UpdateStickerSetsOrder{
 			Masks:  order.Kind == "mask",
 			Emojis: order.Kind == "emojis",
