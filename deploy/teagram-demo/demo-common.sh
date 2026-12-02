@@ -190,6 +190,7 @@ demo_write_postgres_config_baseline() {
 }
 
 demo_read_postgres_config_transition() {
+  local phase
   local -a fields=()
 
   [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" &&
@@ -202,29 +203,45 @@ demo_read_postgres_config_transition() {
     demo_fail 'PostgreSQL configuration transition could not be read'
     return 1
   }
-  [[ "${#fields[@]}" == 6 &&
+  if [[ "${#fields[@]}" == 6 ]]; then
+    # Older transitions wrote the candidate hash immediately before publish.
+    # Treat those as publication recovery so a retry never resets guest data.
+    phase=resetting
+    [[ "${fields[4]}" == - ]] || phase=publishing
+    fields+=("$phase")
+  fi
+  [[ "${#fields[@]}" == 7 &&
     "${fields[0]}" =~ ^[0-9a-f]{40}$ &&
     "${fields[1]}" =~ ^[0-9a-f]{40}$ &&
     "${fields[2]}" =~ ^[0-9a-f]{64}$ &&
     "${fields[3]}" =~ ^[0-9a-f]{64}$ &&
     ( "${fields[4]}" == - || "${fields[4]}" =~ ^[0-9a-f]{64}$ ) &&
-    "${fields[5]}" =~ ^[0-9a-f]{64}$ ]] || {
+    "${fields[5]}" =~ ^[0-9a-f]{64}$ &&
+    "${fields[6]}" =~ ^(resetting|post-reset|publishing|verifying)$ &&
+    ( ( "${fields[6]}" == resetting || "${fields[6]}" == post-reset ) && "${fields[4]}" == - ||
+      ( "${fields[6]}" == publishing || "${fields[6]}" == verifying ) &&
+        "${fields[4]}" =~ ^[0-9a-f]{64}$ ) ]] || {
     demo_fail 'PostgreSQL configuration transition is invalid'
     return 1
   }
-  printf '%s %s %s %s %s %s\n' \
-    "${fields[0]}" "${fields[1]}" "${fields[2]}" "${fields[3]}" "${fields[4]}" "${fields[5]}"
+  printf '%s %s %s %s %s %s %s\n' \
+    "${fields[0]}" "${fields[1]}" "${fields[2]}" "${fields[3]}" \
+    "${fields[4]}" "${fields[5]}" "${fields[6]}"
 }
 
 demo_write_postgres_config_transition() {
   local from_sha="${1:-}" target_sha="${2:-}" target_hash="${3:-}"
   local client_config_sha="${4:-}" next_client_config_sha="${5:-}"
-  local blob_validation_sha="${6:-}" temporary
+  local blob_validation_sha="${6:-}" phase="${7:-resetting}" temporary
 
   [[ "$from_sha" =~ ^[0-9a-f]{40}$ && "$target_sha" =~ ^[0-9a-f]{40}$ &&
     "$target_hash" =~ ^[0-9a-f]{64}$ && "$client_config_sha" =~ ^[0-9a-f]{64}$ &&
     ( "$next_client_config_sha" == - || "$next_client_config_sha" =~ ^[0-9a-f]{64}$ ) &&
-    "$blob_validation_sha" =~ ^[0-9a-f]{64}$ ]] || {
+    "$blob_validation_sha" =~ ^[0-9a-f]{64}$ &&
+    "$phase" =~ ^(resetting|post-reset|publishing|verifying)$ &&
+    ( ( "$phase" == resetting || "$phase" == post-reset ) && "$next_client_config_sha" == - ||
+      ( "$phase" == publishing || "$phase" == verifying ) &&
+        "$next_client_config_sha" =~ ^[0-9a-f]{64}$ ) ]] || {
     demo_fail 'PostgreSQL configuration transition values are invalid'
     return 1
   }
@@ -238,9 +255,9 @@ demo_write_postgres_config_transition() {
     demo_fail 'PostgreSQL configuration transition could not be staged'
     return 1
   fi
-  if ! printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+  if ! printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "$from_sha" "$target_sha" "$target_hash" "$client_config_sha" \
-    "$next_client_config_sha" "$blob_validation_sha" > "$temporary" ||
+    "$next_client_config_sha" "$blob_validation_sha" "$phase" > "$temporary" ||
     ! chown root:root "$temporary" || ! chmod 0600 "$temporary"; then
     rm -f -- "$temporary"
     demo_fail 'PostgreSQL configuration transition could not be written securely'
@@ -255,14 +272,14 @@ demo_write_postgres_config_transition() {
 
 demo_require_postgres_config_transition_evidence() {
   local client_config_sha="${1:-}" blob_validation_sha="${2:-}"
-  local transition from_sha target_sha target_hash expected_client_sha next_client_sha expected_blob_sha
+  local transition from_sha target_sha target_hash expected_client_sha next_client_sha expected_blob_sha phase
 
   [[ "$client_config_sha" =~ ^[0-9a-f]{64}$ && "$blob_validation_sha" =~ ^[0-9a-f]{64}$ ]] || {
     demo_fail 'PostgreSQL configuration transition evidence is invalid'
     return 1
   }
   transition=$(demo_read_postgres_config_transition) || return 1
-  read -r from_sha target_sha target_hash expected_client_sha next_client_sha expected_blob_sha <<< "$transition"
+  read -r from_sha target_sha target_hash expected_client_sha next_client_sha expected_blob_sha phase <<< "$transition"
   : "$from_sha" "$target_sha" "$target_hash"
   [[ "$client_config_sha" == "$expected_client_sha" ||
     ( "$next_client_sha" != - && "$client_config_sha" == "$next_client_sha" ) ]] || {
@@ -271,6 +288,97 @@ demo_require_postgres_config_transition_evidence() {
   }
   [[ "$blob_validation_sha" == "$expected_blob_sha" ]] || {
     demo_fail 'blob-mode validation changed since PostgreSQL maintenance began'
+    return 1
+  }
+  if [[ "$phase" == verifying && "$client_config_sha" != "$next_client_sha" ]]; then
+    demo_fail 'published client config differs from the PostgreSQL maintenance transition'
+    return 1
+  fi
+}
+
+demo_postgres_config_transition_wipe_mode() {
+  local transition from_sha target_sha target_hash client_config_sha next_client_sha blob_validation_sha phase
+
+  transition=$(demo_read_postgres_config_transition) || return 1
+  read -r from_sha target_sha target_hash client_config_sha next_client_sha blob_validation_sha phase <<< "$transition"
+  : "$from_sha" "$target_sha" "$target_hash" "$client_config_sha" "$next_client_sha" "$blob_validation_sha"
+  case "$phase" in
+    resetting) printf 'reset\n' ;;
+    post-reset|publishing|verifying) printf 'resume\n' ;;
+    *) demo_fail 'PostgreSQL configuration transition phase is unsupported'; return 1 ;;
+  esac
+}
+
+demo_recover_stopped_postgres_config_transition() {
+  local expected_hash="${1:-}" target_hash stopped_hash running_hash health_status running_status postgres_id
+  local -a postgres_ids=() running_ids=()
+
+  [[ "$expected_hash" =~ ^[0-9a-f]{64}$ ]] || {
+    demo_fail 'pending PostgreSQL configuration hash is invalid during maintenance recovery'
+    return 1
+  }
+  mapfile -t postgres_ids < <(demo_compose ps -a -q postgres)
+  mapfile -t running_ids < <(demo_compose ps --status running -q postgres)
+  if ((${#running_ids[@]} == 1)); then
+    ((${#postgres_ids[@]} == 1)) && [[ "${postgres_ids[0]}" == "${running_ids[0]}" ]] || {
+      demo_fail 'PostgreSQL containers are ambiguous during maintenance recovery'
+      return 1
+    }
+    return 0
+  fi
+  ((${#running_ids[@]} == 0 && ${#postgres_ids[@]} == 1)) || {
+    demo_fail 'stopped PostgreSQL replacement is missing or ambiguous during maintenance recovery'
+    return 1
+  }
+
+  postgres_id=${postgres_ids[0]}
+  running_status=$(docker inspect --format '{{.State.Running}}' "$postgres_id") || {
+    demo_fail 'stopped PostgreSQL replacement state could not be inspected'
+    return 1
+  }
+  [[ "$running_status" == false ]] || {
+    demo_fail 'PostgreSQL replacement is not in a stopped state during maintenance recovery'
+    return 1
+  }
+  stopped_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
+    "$postgres_id") || {
+    demo_fail 'stopped PostgreSQL replacement hash could not be inspected'
+    return 1
+  }
+  target_hash=$(demo_compose config --hash postgres | awk '$1 == "postgres" {print $2}') || {
+    demo_fail 'target PostgreSQL Compose hash could not be read during maintenance recovery'
+    return 1
+  }
+  [[ "$stopped_hash" == "$expected_hash" && "$target_hash" == "$expected_hash" ]] || {
+    demo_fail 'stopped PostgreSQL replacement does not match the approved transition'
+    return 1
+  }
+
+  demo_compose up -d --no-deps --no-recreate --wait --wait-timeout 120 postgres || {
+    demo_fail 'approved stopped PostgreSQL replacement could not be started and made healthy'
+    return 1
+  }
+  mapfile -t running_ids < <(demo_compose ps --status running -q postgres)
+  ((${#running_ids[@]} == 1)) && [[ "${running_ids[0]}" == "$postgres_id" ]] || {
+    demo_fail 'PostgreSQL container changed while starting the approved replacement'
+    return 1
+  }
+  running_status=$(docker inspect --format '{{.State.Running}}' "$postgres_id") || {
+    demo_fail 'started PostgreSQL replacement state could not be inspected'
+    return 1
+  }
+  running_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
+    "$postgres_id") || {
+    demo_fail 'started PostgreSQL replacement hash could not be inspected'
+    return 1
+  }
+  health_status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
+    "$postgres_id") || {
+    demo_fail 'started PostgreSQL replacement health could not be inspected'
+    return 1
+  }
+  [[ "$running_status" == true && "$running_hash" == "$expected_hash" && "$health_status" == healthy ]] || {
+    demo_fail 'started PostgreSQL replacement is not running with the approved healthy configuration'
     return 1
   }
 }
@@ -290,7 +398,7 @@ demo_clear_postgres_config_transition() {
 
 demo_reconcile_postgres_config_transition() {
   local live_hash="$1" health_status="$2" transition from_sha target_sha target_hash
-  local client_config_sha next_client_config_sha blob_validation_sha
+  local client_config_sha next_client_config_sha blob_validation_sha phase
   local baseline_sha pending_compose="$TMP_DIR/pending-postgres-docker-compose.yml" pending_hash
 
   [[ "$live_hash" =~ ^[0-9a-f]{64}$ ]] || {
@@ -301,8 +409,8 @@ demo_reconcile_postgres_config_transition() {
     return 0
   fi
   transition=$(demo_read_postgres_config_transition) || return 1
-  read -r from_sha target_sha target_hash client_config_sha next_client_config_sha blob_validation_sha <<< "$transition"
-  : "$client_config_sha" "$next_client_config_sha" "$blob_validation_sha"
+  read -r from_sha target_sha target_hash client_config_sha next_client_config_sha blob_validation_sha phase <<< "$transition"
+  : "$client_config_sha" "$next_client_config_sha" "$blob_validation_sha" "$phase"
   baseline_sha=$(demo_read_postgres_config_baseline) || return 1
   [[ "$baseline_sha" == "$from_sha" || "$baseline_sha" == "$target_sha" ]] || {
     demo_fail 'PostgreSQL configuration transition does not match the applied baseline'

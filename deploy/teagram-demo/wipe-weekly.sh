@@ -67,9 +67,25 @@ INACTIVE_SERVER=$(demo_inactive_server)
 ACTIVE_ENDPOINT="$ACTIVE_SERVER:2443"
 demo_render_config "$TARGET_RENDER"
 demo_check_blob_mount "$TARGET_RENDER"
+BLOB_PATH=$(jq -er '.volumes.tgblobs.driver_opts.device' "$TARGET_RENDER")
 POSTGRES_TRANSITION_RESUMED=0
 if [[ -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
   POSTGRES_TRANSITION_RESUMED=1
+fi
+POSTGRES_TRANSITION_FROM_SHA=
+POSTGRES_TRANSITION_TARGET_SHA="$POSTGRES_CONFIG_BASELINE_SHA"
+POSTGRES_TRANSITION_TARGET_HASH=
+POSTGRES_TRANSITION_NEXT_CLIENT_CONFIG_SHA=-
+POSTGRES_TRANSITION_PHASE=resetting
+POSTGRES_WIPE_MODE=reset
+if (( POSTGRES_TRANSITION_RESUMED == 1 )); then
+  POSTGRES_TRANSITION_RECORD=$(demo_read_postgres_config_transition) || demo_fail 'pending PostgreSQL transition could not be read'
+  read -r POSTGRES_TRANSITION_FROM_SHA POSTGRES_TRANSITION_TARGET_SHA \
+    POSTGRES_TRANSITION_TARGET_HASH _POSTGRES_TRANSITION_CLIENT_CONFIG_SHA \
+    POSTGRES_TRANSITION_NEXT_CLIENT_CONFIG_SHA _POSTGRES_TRANSITION_BLOB_VALIDATION_SHA \
+    POSTGRES_TRANSITION_PHASE <<< "$POSTGRES_TRANSITION_RECORD"
+  POSTGRES_WIPE_MODE=$(demo_postgres_config_transition_wipe_mode) ||
+    demo_fail 'pending PostgreSQL wipe phase could not be read'
 fi
 
 CLIENT_CONFIG="$DEMO_CLIENT_CONFIG"
@@ -86,11 +102,7 @@ if (( POSTGRES_TRANSITION_RESUMED == 0 )); then
   [[ -z "$(demo_compose ps --status running -q "$INACTIVE_SERVER")" ]] ||
     demo_fail 'inactive server slot is running; reconcile the rollout before wiping demo data'
 else
-  mapfile -t POSTGRES_RECONCILE_IDS < <(demo_compose ps --status running -q postgres)
-  ((${#POSTGRES_RECONCILE_IDS[@]} == 1)) ||
-    demo_fail 'running demo database is missing or ambiguous during maintenance recovery'
   mapfile -t CONTAINER_IDS < <(demo_compose ps -q)
-  ((${#CONTAINER_IDS[@]} >= 1)) || demo_fail 'running demo containers are unavailable during maintenance recovery'
 fi
 
 BLOB_MODE_CONTAINER_ARGS=()
@@ -99,7 +111,11 @@ if (( POSTGRES_TRANSITION_RESUMED == 1 )); then
   BLOB_MODE_CONTAINER_ARGS+=(--allow-empty)
   BLOB_MODE_VALIDATE_ARGS+=(--allow-empty-containers)
 fi
-docker inspect "${CONTAINER_IDS[@]}" > "$TMP_DIR/containers.raw.json"
+if ((${#CONTAINER_IDS[@]} == 0)); then
+  printf '[]\n' > "$TMP_DIR/containers.raw.json"
+else
+  docker inspect "${CONTAINER_IDS[@]}" > "$TMP_DIR/containers.raw.json"
+fi
 python3 "$DEMO_SCRIPT_DIR/blob-mode/blob-mode-state.py" containers \
   --checkout "$DEMO_REPO_ROOT" "${BLOB_MODE_CONTAINER_ARGS[@]}" \
   < "$TMP_DIR/containers.raw.json" > "$TMP_DIR/containers.json"
@@ -124,11 +140,6 @@ if (( POSTGRES_TRANSITION_RESUMED == 0 )); then
   cmp -s "$CLIENT_CONFIG" "$TMP_DIR/public-client.json" || demo_fail 'public client config differs from the current server identity'
 else
   demo_require_postgres_config_transition_evidence "$CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"
-  RECONCILE_POSTGRES_HASH=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
-    "${POSTGRES_RECONCILE_IDS[0]}") || demo_fail 'live PostgreSQL Compose hash could not be read during maintenance recovery'
-  RECONCILE_POSTGRES_HEALTH=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
-    "${POSTGRES_RECONCILE_IDS[0]}") || demo_fail 'PostgreSQL health could not be read during maintenance recovery'
-  demo_reconcile_postgres_config_transition "$RECONCILE_POSTGRES_HASH" "$RECONCILE_POSTGRES_HEALTH"
 fi
 
 # On a fresh wipe, seed, public identity, and full blob-mode checks run before
@@ -153,87 +164,128 @@ if [[ "$WIPE_LOCK" != "$LEGACY_ACTIVITY_LOCK" ]]; then
   demo_wipe_take_exclusive_lock "$LEGACY_ACTIVITY_LOCK" 1200 7 ||
     demo_fail 'timed out waiting for legacy activity to stop'
 fi
+if (( POSTGRES_TRANSITION_RESUMED == 1 )); then
+  demo_recover_stopped_postgres_config_transition "$POSTGRES_TRANSITION_TARGET_HASH"
+fi
 mapfile -t POSTGRES_IDS < <(demo_compose ps --status running -q postgres)
 ((${#POSTGRES_IDS[@]} == 1)) || demo_fail 'running demo database is missing or ambiguous before weekly wipe'
 TARGET_POSTGRES_HASH=$(demo_compose config --hash postgres | awk '$1 == "postgres" {print $2}') ||
   demo_fail 'target PostgreSQL Compose hash could not be read before weekly wipe'
+if (( POSTGRES_TRANSITION_RESUMED == 1 )); then
+  [[ "$TARGET_POSTGRES_HASH" == "$POSTGRES_TRANSITION_TARGET_HASH" ]] ||
+    demo_fail 'PostgreSQL Compose target changed during maintenance recovery'
+fi
 LIVE_POSTGRES_HASH=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
   "${POSTGRES_IDS[0]}") || demo_fail 'live PostgreSQL Compose hash could not be read before weekly wipe'
+if (( POSTGRES_TRANSITION_RESUMED == 1 )); then
+  RECONCILE_POSTGRES_HEALTH=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
+    "${POSTGRES_IDS[0]}") || demo_fail 'PostgreSQL health could not be read during maintenance recovery'
+  demo_reconcile_postgres_config_transition "$LIVE_POSTGRES_HASH" "$RECONCILE_POSTGRES_HEALTH"
+fi
 demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH"
-POSTGRES_CONFIG_BASELINE_FROM_SHA=$(demo_read_postgres_config_baseline) ||
-  demo_fail 'applied PostgreSQL configuration baseline could not be read before weekly wipe'
-demo_write_postgres_config_transition \
-  "$POSTGRES_CONFIG_BASELINE_FROM_SHA" "$POSTGRES_CONFIG_BASELINE_SHA" "$TARGET_POSTGRES_HASH" \
-  "$CLIENT_CONFIG_SHA256" - "$BLOB_MODE_VALIDATION_SHA256"
-# Stop every public path before resetting data. The seed-only overlay never
-# starts HAProxy or edge.
-demo_compose stop edge haproxy "$ACTIVE_SERVER" turnstile-egress
-# Compose healthcheck metadata changes require a new PostgreSQL container.
-# Apply them only in this database maintenance window, after public traffic is stopped.
-demo_compose up -d --wait --wait-timeout 120 postgres
-demo_write_postgres_config_baseline "$POSTGRES_CONFIG_BASELINE_SHA"
-demo_prune_deploy_backups
-demo_compose exec -T postgres dropdb -U postgres --if-exists teagram </dev/null
-demo_compose exec -T postgres createdb -U postgres teagram </dev/null
-demo_reset_seed_owner_marker
-BLOB_PATH=$(jq -er '.volumes.tgblobs.driver_opts.device' "$TARGET_RENDER")
-find "$BLOB_PATH" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-demo_compose rm -sf migrate >/dev/null
-demo_compose up -d migrate
-demo_wait_migration demo_compose 'post-reset migrations'
+if (( POSTGRES_TRANSITION_RESUMED == 0 )); then
+  POSTGRES_TRANSITION_FROM_SHA=$(demo_read_postgres_config_baseline) ||
+    demo_fail 'applied PostgreSQL configuration baseline could not be read before weekly wipe'
+  POSTGRES_TRANSITION_TARGET_SHA="$POSTGRES_CONFIG_BASELINE_SHA"
+  POSTGRES_TRANSITION_TARGET_HASH="$TARGET_POSTGRES_HASH"
+  demo_write_postgres_config_transition \
+    "$POSTGRES_TRANSITION_FROM_SHA" "$POSTGRES_TRANSITION_TARGET_SHA" "$POSTGRES_TRANSITION_TARGET_HASH" \
+    "$CLIENT_CONFIG_SHA256" - "$BLOB_MODE_VALIDATION_SHA256" resetting
+fi
 
-demo_seed_compose up -d "$ACTIVE_SERVER"
-demo_prepare_seed_owner "$TMP_DIR"
-"$SEED_SCRIPT" --seed \
-  --endpoint "$ACTIVE_ENDPOINT" \
-  --owner-username "$DEMO_SEED_OWNER_USERNAME" \
-  --owner-password-file "$DEMO_SEED_PASSWORD_FILE"
-"$SEED_SCRIPT" --verify-seed --endpoint "$ACTIVE_ENDPOINT"
+if [[ "$POSTGRES_WIPE_MODE" == reset ]]; then
+  # Reset-phase retries stop public traffic again before repeating destructive
+  # steps. Later phases never drop the database or delete blobs.
+  demo_compose stop edge haproxy "$ACTIVE_SERVER" turnstile-egress
+  # Compose healthcheck metadata changes require a new PostgreSQL container.
+  # Apply them only in this database maintenance window, after public traffic is stopped.
+  demo_compose up -d --wait --wait-timeout 120 postgres
+  demo_write_postgres_config_baseline "$POSTGRES_TRANSITION_TARGET_SHA"
+  demo_prune_deploy_backups
+  demo_compose exec -T postgres dropdb -U postgres --if-exists teagram </dev/null
+  demo_compose exec -T postgres createdb -U postgres teagram </dev/null
+  demo_reset_seed_owner_marker
+  find "$BLOB_PATH" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+  demo_compose rm -sf migrate >/dev/null
+  demo_compose up -d migrate
+  demo_wait_migration demo_compose 'post-reset migrations'
 
-# Re-run the API seeder in the private seed lane and compare verified counts.
-"$SCRIPT_DIR/test-seed-compose.sh" "$BEFORE_GENERATION"
+  demo_seed_compose up -d "$ACTIVE_SERVER"
+  demo_prepare_seed_owner "$TMP_DIR"
+  "$SEED_SCRIPT" --seed \
+    --endpoint "$ACTIVE_ENDPOINT" \
+    --owner-username "$DEMO_SEED_OWNER_USERNAME" \
+    --owner-password-file "$DEMO_SEED_PASSWORD_FILE"
+  "$SEED_SCRIPT" --verify-seed --endpoint "$ACTIVE_ENDPOINT"
 
-# The seed and convergence checks deliberately exercise many auth flows while
-# production rate limits are relaxed. Remove only the limiter state they
-# created before the private production-config Turnstile probe runs.
-demo_compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d teagram \
-  -c 'DELETE FROM rate_limits; DELETE FROM send_code_ip_calls; DELETE FROM send_code_ip_phones; DELETE FROM public_send_code_ip_calls; DELETE FROM public_send_code_ip_phones;'
+  # Re-run the API seeder in the private seed lane and compare verified counts.
+  "$SCRIPT_DIR/test-seed-compose.sh" "$BEFORE_GENERATION"
 
-# Exercise both operator moderation commands against the production Compose
-# profile while the public edge is stopped. The smoke test prepares its guest
-# session through the private seed lane before enabling sign-in Turnstile.
-MODERATION_SMOKE_MARKER=$(openssl rand -hex 16)
-"$SCRIPT_DIR/test-general-moderation-compose.sh" "$ACTIVE_ENDPOINT" "$MODERATION_SMOKE_MARKER"
+  # The seed and convergence checks deliberately exercise many auth flows while
+  # production rate limits are relaxed. Remove only the limiter state they
+  # created before the private production-config Turnstile probe runs.
+  demo_compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d teagram \
+    -c 'DELETE FROM rate_limits; DELETE FROM send_code_ip_calls; DELETE FROM send_code_ip_phones; DELETE FROM public_send_code_ip_calls; DELETE FROM public_send_code_ip_phones;'
 
-# The moderation smoke test leaves the production server and HAProxy ready for
-# the public identity and browser checks below.
-demo_server_client_config "$ACTIVE_SERVER" > "$TMP_DIR/client-after-wipe.json"
-jq -e '
+  # Exercise operator moderation while the public edge is stopped.
+  MODERATION_SMOKE_MARKER=$(openssl rand -hex 16)
+  "$SCRIPT_DIR/test-general-moderation-compose.sh" "$ACTIVE_ENDPOINT" "$MODERATION_SMOKE_MARKER"
+
+  # Record completion before publishing the new client config. From this point,
+  # retries resume publication or verification and preserve any guest writes.
+  demo_write_postgres_config_transition \
+    "$POSTGRES_TRANSITION_FROM_SHA" "$POSTGRES_TRANSITION_TARGET_SHA" "$POSTGRES_TRANSITION_TARGET_HASH" \
+    "$CLIENT_CONFIG_SHA256" - "$BLOB_MODE_VALIDATION_SHA256" post-reset
+  POSTGRES_TRANSITION_PHASE=post-reset
+fi
+
+if [[ "$POSTGRES_TRANSITION_PHASE" == verifying ||
+  ( "$POSTGRES_TRANSITION_PHASE" == publishing &&
+    "$CLIENT_CONFIG_SHA256" == "$POSTGRES_TRANSITION_NEXT_CLIENT_CONFIG_SHA" ) ]]; then
+  [[ "$CLIENT_CONFIG_SHA256" == "$POSTGRES_TRANSITION_NEXT_CLIENT_CONFIG_SHA" ]] ||
+    demo_fail 'published client config differs from the PostgreSQL maintenance transition'
+  AFTER_SPKI=$(jq -er '.mtproto.rsa_spki' "$CLIENT_CONFIG")
+  AFTER_GENERATION=$(jq -er '.demo.wipe_generation' "$CLIENT_CONFIG")
+else
+  [[ "$POSTGRES_TRANSITION_PHASE" == post-reset || "$POSTGRES_TRANSITION_PHASE" == publishing ]] ||
+    demo_fail 'PostgreSQL maintenance cannot resume client publication from its recorded phase'
+  demo_server_client_config "$ACTIVE_SERVER" > "$TMP_DIR/client-after-wipe.json"
+  jq -e '
   .version == 1
   and .mtproto.endpoint == "demo.teagram.io:443"
   and (.mtproto.rsa_spki | type == "string" and length > 0)
   and .websocket.endpoint == "wss://demo.teagram.io/apiws"
   and .demo.guest_sign_up == true
   and (.demo.wipe_generation | type == "string" and test("^[0-9a-f]{64}$"))
-' "$TMP_DIR/client-after-wipe.json" >/dev/null || demo_fail 'client-config lacks the approved demo wipe generation binding'
-AFTER_SPKI=$(jq -er '.mtproto.rsa_spki' "$TMP_DIR/client-after-wipe.json")
-AFTER_GENERATION=$(jq -er '.demo.wipe_generation' "$TMP_DIR/client-after-wipe.json")
-[[ "$AFTER_SPKI" == "$BEFORE_SPKI" ]] || demo_fail 'weekly wipe changed the persistent RSA identity'
-[[ "$AFTER_GENERATION" != "$BEFORE_GENERATION" ]] || demo_fail 'weekly wipe reused the previous wipe generation'
-AFTER_CLIENT_CONFIG_SHA256=$(sha256sum -- "$TMP_DIR/client-after-wipe.json" | awk '{print $1}') ||
-  demo_fail 'new public client config digest could not be read'
-demo_write_postgres_config_transition \
-  "$POSTGRES_CONFIG_BASELINE_FROM_SHA" "$POSTGRES_CONFIG_BASELINE_SHA" "$TARGET_POSTGRES_HASH" \
-  "$CLIENT_CONFIG_SHA256" "$AFTER_CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"
-install -o root -g root -m 0644 "$TMP_DIR/client-after-wipe.json" "$DEMO_CLIENT_CONFIG.next"
-mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG"
-CLIENT_CONFIG_SHA256="$AFTER_CLIENT_CONFIG_SHA256"
+  ' "$TMP_DIR/client-after-wipe.json" >/dev/null || demo_fail 'client-config lacks the approved demo wipe generation binding'
+  AFTER_SPKI=$(jq -er '.mtproto.rsa_spki' "$TMP_DIR/client-after-wipe.json")
+  AFTER_GENERATION=$(jq -er '.demo.wipe_generation' "$TMP_DIR/client-after-wipe.json")
+  [[ "$AFTER_SPKI" == "$BEFORE_SPKI" ]] || demo_fail 'weekly wipe changed the persistent RSA identity'
+  [[ "$AFTER_GENERATION" != "$BEFORE_GENERATION" ]] || demo_fail 'weekly wipe reused the previous wipe generation'
+  AFTER_CLIENT_CONFIG_SHA256=$(sha256sum -- "$TMP_DIR/client-after-wipe.json" | awk '{print $1}') ||
+    demo_fail 'new public client config digest could not be read'
+  demo_write_postgres_config_transition \
+    "$POSTGRES_TRANSITION_FROM_SHA" "$POSTGRES_TRANSITION_TARGET_SHA" "$POSTGRES_TRANSITION_TARGET_HASH" \
+    "$CLIENT_CONFIG_SHA256" "$AFTER_CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256" publishing
+  POSTGRES_TRANSITION_PHASE=publishing
+  POSTGRES_TRANSITION_NEXT_CLIENT_CONFIG_SHA="$AFTER_CLIENT_CONFIG_SHA256"
+  install -o root -g root -m 0644 "$TMP_DIR/client-after-wipe.json" "$DEMO_CLIENT_CONFIG.next"
+  mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG"
+  CLIENT_CONFIG_SHA256="$AFTER_CLIENT_CONFIG_SHA256"
+fi
+if [[ "$POSTGRES_TRANSITION_PHASE" != verifying ]]; then
+  demo_write_postgres_config_transition \
+    "$POSTGRES_TRANSITION_FROM_SHA" "$POSTGRES_TRANSITION_TARGET_SHA" "$POSTGRES_TRANSITION_TARGET_HASH" \
+    "$CLIENT_CONFIG_SHA256" "$POSTGRES_TRANSITION_NEXT_CLIENT_CONFIG_SHA" \
+    "$BLOB_MODE_VALIDATION_SHA256" verifying
+  POSTGRES_TRANSITION_PHASE=verifying
+fi
 demo_prepare_tailnet_client_config
 demo_compose up -d edge
 python3 "$SCRIPT_DIR/smoke.py" "$CLIENT_CONFIG"
 demo_compose exec -T "$ACTIVE_SERVER" /usr/local/bin/teagramd client-config > "$TMP_DIR/client-active-after-wipe.json"
 ACTIVE_SPKI=$(jq -er '.mtproto.rsa_spki' "$TMP_DIR/client-active-after-wipe.json")
-[[ "$ACTIVE_SPKI" == "$BEFORE_SPKI" ]] || demo_fail 'weekly wipe changed the persistent RSA identity'
+[[ "$ACTIVE_SPKI" == "$AFTER_SPKI" ]] || demo_fail 'active server advertises a different RSA identity'
 ACTIVE_GENERATION=$(jq -er '.demo.wipe_generation' "$TMP_DIR/client-active-after-wipe.json")
 [[ "$ACTIVE_GENERATION" == "$AFTER_GENERATION" ]] || demo_fail 'active server advertises a different wipe generation'
 demo_clear_postgres_config_transition

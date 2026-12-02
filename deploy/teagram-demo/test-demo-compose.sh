@@ -1442,34 +1442,41 @@ wipe_recovery_preflight = wipe.split('demo_render_config "$TARGET_RENDER"', 1)[1
 )[0]
 assert_text_order(wipe_recovery_preflight, "wipe-weekly.sh interrupted maintenance recovery", [
     'if [[ -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then',
+    'POSTGRES_TRANSITION_RECORD=$(demo_read_postgres_config_transition)',
     'CLIENT_CONFIG_SHA256=$(sha256sum -- "$CLIENT_CONFIG"',
     'if (( POSTGRES_TRANSITION_RESUMED == 0 )); then\n  mapfile -t CONTAINER_IDS < <(demo_compose ps -q)',
     'BLOB_MODE_CONTAINER_ARGS+=(--allow-empty)',
     'BLOB_MODE_VALIDATE_ARGS+=(--allow-empty-containers)',
+    "printf '[]\\n' > \"$TMP_DIR/containers.raw.json\"",
     'BLOB_MODE_VALIDATION_RESULT=$(python3',
     'BLOB_MODE_VALIDATION_SHA256=$(printf',
     'if (( POSTGRES_TRANSITION_RESUMED == 0 )); then\n  curl --fail --silent --show-error --max-time 10',
     'demo_require_postgres_config_transition_evidence "$CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"',
-    'demo_reconcile_postgres_config_transition "$RECONCILE_POSTGRES_HASH" "$RECONCILE_POSTGRES_HEALTH"',
 ])
 assert_text_order(wipe, "wipe-weekly.sh activity gate", [
     'WIPE_LOCK=$(demo_wipe_lock_select "$WIPE_LOCK" 0)',
     'demo_wipe_take_exclusive_lock "$WIPE_LOCK" 1200',
     'demo_wipe_lock_prepare "$LEGACY_ACTIVITY_LOCK" 0',
     'demo_wipe_take_exclusive_lock "$LEGACY_ACTIVITY_LOCK" 1200 7',
+    'demo_recover_stopped_postgres_config_transition "$POSTGRES_TRANSITION_TARGET_HASH"',
     'mapfile -t POSTGRES_IDS < <(demo_compose ps --status running -q postgres)',
     'TARGET_POSTGRES_HASH=$(demo_compose config --hash postgres',
     'LIVE_POSTGRES_HASH=$(docker inspect',
+    'demo_reconcile_postgres_config_transition "$LIVE_POSTGRES_HASH" "$RECONCILE_POSTGRES_HEALTH"',
     'demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH"',
-    'POSTGRES_CONFIG_BASELINE_FROM_SHA=$(demo_read_postgres_config_baseline)',
+    'POSTGRES_TRANSITION_FROM_SHA=$(demo_read_postgres_config_baseline)',
     'demo_write_postgres_config_transition',
+    'if [[ "$POSTGRES_WIPE_MODE" == reset ]]; then',
     "demo_compose stop edge haproxy",
     'demo_compose up -d --wait --wait-timeout 120 postgres',
-    'demo_write_postgres_config_baseline "$POSTGRES_CONFIG_BASELINE_SHA"',
+    'demo_write_postgres_config_baseline "$POSTGRES_TRANSITION_TARGET_SHA"',
     "dropdb -U postgres --if-exists teagram",
+    '"$SCRIPT_DIR/test-general-moderation-compose.sh"',
+    'POSTGRES_TRANSITION_PHASE=post-reset',
 ])
 assert_text_order(wipe, "wipe-weekly.sh transition evidence before destructive steps", [
     'demo_require_postgres_config_transition_evidence "$CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"',
+    'if [[ "$POSTGRES_WIPE_MODE" == reset ]]; then',
     'dropdb -U postgres --if-exists teagram',
 ])
 post_wipe_client_transition = wipe.split('AFTER_CLIENT_CONFIG_SHA256=$(sha256sum', 1)[1]
@@ -1478,6 +1485,15 @@ assert_text_order(post_wipe_client_transition, "wipe-weekly.sh resumable client 
     '"$CLIENT_CONFIG_SHA256" "$AFTER_CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"',
     'install -o root -g root -m 0644 "$TMP_DIR/client-after-wipe.json" "$DEMO_CLIENT_CONFIG.next"',
     'mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG"',
+])
+assert_text_order(wipe, "wipe-weekly.sh post-reset recovery", [
+    'if [[ "$POSTGRES_WIPE_MODE" == reset ]]; then',
+    'if [[ "$POSTGRES_TRANSITION_PHASE" == verifying ||',
+    'AFTER_CLIENT_CONFIG_SHA256=$(sha256sum',
+    'POSTGRES_TRANSITION_PHASE=verifying',
+    'demo_compose up -d edge',
+    'python3 "$SCRIPT_DIR/smoke.py" "$CLIENT_CONFIG"',
+    'demo_clear_postgres_config_transition',
 ])
 if 'POSTGRES_CONFIG_BASELINE_SHA=$(git -C "$DEMO_REPO_ROOT" rev-parse HEAD)' not in wipe:
     raise SystemExit("wipe-weekly.sh: applied PostgreSQL baseline must identify the checkout revision")
@@ -1672,7 +1688,7 @@ def assert_order(path: Path, fragments: list[str], start: int = 0) -> None:
 
 rate_limit_reset_command = "demo_compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d teagram"
 rate_limit_reset_sql = "-c 'DELETE FROM rate_limits; DELETE FROM send_code_ip_calls; DELETE FROM send_code_ip_phones; DELETE FROM public_send_code_ip_calls; DELETE FROM public_send_code_ip_phones;'"
-rate_limit_reset = rate_limit_reset_command + " \\\n  " + rate_limit_reset_sql
+rate_limit_reset = rate_limit_reset_command + " \\\n    " + rate_limit_reset_sql
 assert_order(Path(sys.argv[1]), [
     'demo_compose stop edge haproxy "$ACTIVE_SERVER" turnstile-egress',
     'demo_compose up -d --wait --wait-timeout 120 postgres',
@@ -1960,11 +1976,15 @@ forced_command = Path(sys.argv[5]).read_text(encoding="utf-8")
 wipe = Path(sys.argv[1]).read_text(encoding="utf-8")
 if 'LOCK_PATH="$DEMO_REPO_ROOT/.state/deploy.lock"' not in wipe:
     raise SystemExit("wipe-weekly.sh: deploy and wipe must share the deploy lock")
-assert_text_order(wipe, "wipe-weekly.sh wipe generation publication", [
+assert_text_order(wipe, "wipe-weekly.sh wipe generation reset", [
     'BEFORE_GENERATION=$(jq -er',
     'dropdb -U postgres --if-exists teagram',
     "demo_wait_migration demo_compose 'post-reset migrations'",
-    'demo_server_client_config "$ACTIVE_SERVER" > "$TMP_DIR/client-after-wipe.json"',
+])
+wipe_generation_publication = wipe.split(
+    'demo_server_client_config "$ACTIVE_SERVER" > "$TMP_DIR/client-after-wipe.json"', 1
+)[1]
+assert_text_order(wipe_generation_publication, "wipe-weekly.sh wipe generation publication", [
     'AFTER_GENERATION=$(jq -er',
     '[[ "$AFTER_GENERATION" != "$BEFORE_GENERATION" ]]',
     'install -o root -g root -m 0644 "$TMP_DIR/client-after-wipe.json" "$DEMO_CLIENT_CONFIG.next"',
@@ -2134,7 +2154,7 @@ assert_text_order(wipe, "wipe-weekly.sh persistent identity check", [
     'python3 "$SCRIPT_DIR/smoke.py" "$CLIENT_CONFIG"',
     'demo_compose exec -T "$ACTIVE_SERVER" /usr/local/bin/teagramd client-config > "$TMP_DIR/client-active-after-wipe.json"',
     "ACTIVE_SPKI=$(jq -er '.mtproto.rsa_spki' \"$TMP_DIR/client-active-after-wipe.json\")",
-    '[[ "$ACTIVE_SPKI" == "$BEFORE_SPKI" ]]',
+    '[[ "$ACTIVE_SPKI" == "$AFTER_SPKI" ]]',
     "ACTIVE_GENERATION=$(jq -er '.demo.wipe_generation' \"$TMP_DIR/client-active-after-wipe.json\")",
     '[[ "$ACTIVE_GENERATION" == "$AFTER_GENERATION" ]]',
     'demo_clear_postgres_config_transition',
@@ -2151,7 +2171,7 @@ cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
 cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
   "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
 printf '\n# fixture drift\n' >> "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
-sed -n '/^demo_read_postgres_config_baseline() {$/,/^}/p; /^demo_write_postgres_config_baseline() {$/,/^}/p; /^demo_read_postgres_config_transition() {$/,/^}/p; /^demo_write_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_config_transition_evidence() {$/,/^}/p; /^demo_clear_postgres_config_transition() {$/,/^}/p; /^demo_reconcile_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_configuration_current() {$/,/^}/p' \
+sed -n '/^demo_read_postgres_config_baseline() {$/,/^}/p; /^demo_write_postgres_config_baseline() {$/,/^}/p; /^demo_read_postgres_config_transition() {$/,/^}/p; /^demo_write_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_config_transition_evidence() {$/,/^}/p; /^demo_postgres_config_transition_wipe_mode() {$/,/^}/p; /^demo_recover_stopped_postgres_config_transition() {$/,/^}/p; /^demo_clear_postgres_config_transition() {$/,/^}/p; /^demo_reconcile_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_configuration_current() {$/,/^}/p' \
   "$SCRIPT_DIR/demo-common.sh" > "$POSTGRES_GUARD_FUNCTION"
 jq -n '
   {services: {postgres: {
@@ -2255,8 +2275,37 @@ demo_compose_with_file() {
 
 WIPE_COMPOSE_CALLS="$POSTGRES_GUARD_FIXTURES/wipe-compose-calls"
 WIPE_EXPECTED_BASELINE="$OLD_SHA"
+MOCK_POSTGRES_ID=postgres-running
+MOCK_POSTGRES_HASH=$OLD_HASH
+MOCK_POSTGRES_RUNNING=true
+MOCK_POSTGRES_HEALTH=healthy
+MOCK_COMPOSE_POSTGRES_HASH=$TARGET_HASH
+MOCK_INTERRUPT_BEFORE_POSTGRES_START=false
+MOCK_ALL_POSTGRES_IDS=(postgres-running)
+MOCK_RUNNING_POSTGRES_IDS=(postgres-running)
 demo_compose() {
   printf '%s\n' "$*" >> "$WIPE_COMPOSE_CALLS"
+  case "$*" in
+    'ps -a -q postgres')
+      ((${#MOCK_ALL_POSTGRES_IDS[@]} == 0)) || printf '%s\n' "${MOCK_ALL_POSTGRES_IDS[@]}"
+      return 0
+      ;;
+    'ps --status running -q postgres')
+      ((${#MOCK_RUNNING_POSTGRES_IDS[@]} == 0)) || printf '%s\n' "${MOCK_RUNNING_POSTGRES_IDS[@]}"
+      return 0
+      ;;
+    'config --hash postgres')
+      printf 'postgres %s\n' "$MOCK_COMPOSE_POSTGRES_HASH"
+      return 0
+      ;;
+    'up -d --no-deps --no-recreate --wait --wait-timeout 120 postgres')
+      MOCK_RUNNING_POSTGRES_IDS=("$MOCK_POSTGRES_ID")
+      MOCK_POSTGRES_RUNNING=true
+      MOCK_POSTGRES_HEALTH=healthy
+      LIVE_HASH=$MOCK_POSTGRES_HASH
+      return 0
+      ;;
+  esac
   if [[ "$1" == stop && ! -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
     printf 'weekly wipe stopped traffic before recording the PostgreSQL transition\n' >&2
     return 1
@@ -2267,8 +2316,29 @@ demo_compose() {
     return 1
   fi
   if [[ "$*" == 'up -d --wait --wait-timeout 120 postgres' ]]; then
-    LIVE_HASH=$NEW_HASH
+    if [[ "$MOCK_INTERRUPT_BEFORE_POSTGRES_START" == true ]]; then
+      MOCK_POSTGRES_ID=postgres-stopped-replacement
+      MOCK_POSTGRES_HASH=$TARGET_HASH
+      MOCK_POSTGRES_RUNNING=false
+      MOCK_POSTGRES_HEALTH=starting
+      MOCK_ALL_POSTGRES_IDS=("$MOCK_POSTGRES_ID")
+      MOCK_RUNNING_POSTGRES_IDS=()
+    else
+      LIVE_HASH=$NEW_HASH
+      MOCK_POSTGRES_HASH=$NEW_HASH
+      MOCK_ALL_POSTGRES_IDS=("$MOCK_POSTGRES_ID")
+      MOCK_RUNNING_POSTGRES_IDS=("$MOCK_POSTGRES_ID")
+    fi
   fi
+}
+docker() {
+  [[ "$1" == inspect && "$2" == --format && "$4" == "$MOCK_POSTGRES_ID" ]] || return 1
+  case "$3" in
+    '{{.State.Running}}') printf '%s\n' "$MOCK_POSTGRES_RUNNING" ;;
+    '{{index .Config.Labels "com.docker.compose.config-hash"}}') printf '%s\n' "$MOCK_POSTGRES_HASH" ;;
+    '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}') printf '%s\n' "$MOCK_POSTGRES_HEALTH" ;;
+    *) return 1 ;;
+  esac
 }
 demo_wipe_apply_postgres() {
   local target_render="$1" target_hash="$2" live_hash="$3" baseline_sha="$4"
@@ -2393,6 +2463,7 @@ demo_clear_postgres_config_transition
 
 demo_write_postgres_config_baseline "$OLD_SHA"
 LIVE_HASH=$OLD_HASH
+MOCK_INTERRUPT_BEFORE_POSTGRES_START=true
 : > "$WIPE_COMPOSE_CALLS"
 if demo_wipe_apply_postgres \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
@@ -2400,11 +2471,21 @@ if demo_wipe_apply_postgres \
   printf 'interrupted maintenance unexpectedly wrote the PostgreSQL baseline\n' >&2
   exit 1
 fi
-[[ "$LIVE_HASH" == "$NEW_HASH" && "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" &&
+MOCK_INTERRUPT_BEFORE_POSTGRES_START=false
+[[ "$MOCK_POSTGRES_RUNNING" == false && "$MOCK_POSTGRES_HASH" == "$TARGET_HASH" &&
+  "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" &&
   -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
-  printf 'interrupted maintenance did not retain its pending PostgreSQL transition\n' >&2
+  printf 'interrupted maintenance did not retain its stopped PostgreSQL replacement\n' >&2
   exit 1
 }
+demo_recover_stopped_postgres_config_transition "$TARGET_HASH"
+grep -Fq 'up -d --no-deps --no-recreate --wait --wait-timeout 120 postgres' "$WIPE_COMPOSE_CALLS"
+[[ "$MOCK_POSTGRES_ID" == postgres-stopped-replacement && "$MOCK_POSTGRES_RUNNING" == true &&
+  "$MOCK_POSTGRES_HASH" == "$TARGET_HASH" && "$MOCK_POSTGRES_HEALTH" == healthy ]] || {
+  printf 'maintenance recovery did not start and verify the approved stopped PostgreSQL replacement\n' >&2
+  exit 1
+}
+LIVE_HASH=$NEW_HASH
 : > "$WIPE_COMPOSE_CALLS"
 if demo_wipe_apply_postgres \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
@@ -2433,7 +2514,7 @@ if grep -Fq 'dropdb -U postgres --if-exists teagram' "$WIPE_COMPOSE_CALLS"; then
   exit 1
 fi
 demo_write_postgres_config_transition "$OLD_SHA" "$NEW_SHA" "$TARGET_HASH" \
-  "$CLIENT_CONFIG_SHA" "$CHANGED_CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"
+  "$CLIENT_CONFIG_SHA" "$CHANGED_CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA" publishing
 demo_require_postgres_config_transition_evidence "$CHANGED_CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"
 demo_reconcile_postgres_config_transition "$LIVE_HASH" healthy
 [[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$NEW_SHA" &&
@@ -2454,6 +2535,38 @@ demo_clear_postgres_config_transition
   printf 'completed maintenance left a pending PostgreSQL transition\n' >&2
   exit 1
 }
+
+GUEST_DATA_FILE="$POSTGRES_GUARD_FIXTURES/guest-data.txt"
+GUEST_WIPE_CALLS="$POSTGRES_GUARD_FIXTURES/guest-wipe-calls"
+wipe_resume_fixture() {
+  local smoke_result="$1" mode
+  mode=$(demo_postgres_config_transition_wipe_mode) || return 1
+  if [[ "$mode" == reset ]]; then
+    printf 'dropdb\n' >> "$GUEST_WIPE_CALLS"
+    : > "$GUEST_DATA_FILE"
+  fi
+  demo_compose up -d edge || return 1
+  [[ "$smoke_result" == pass ]] || return 1
+  demo_clear_postgres_config_transition
+}
+demo_write_postgres_config_transition "$OLD_SHA" "$NEW_SHA" "$TARGET_HASH" \
+  "$CLIENT_CONFIG_SHA" "$CHANGED_CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA" verifying
+: > "$GUEST_WIPE_CALLS"
+if wipe_resume_fixture fail; then
+  printf 'public smoke failure unexpectedly cleared the maintenance transition\n' >&2
+  exit 1
+fi
+printf 'guest-created-after-public-edge-reopened\n' > "$GUEST_DATA_FILE"
+[[ "$(demo_postgres_config_transition_wipe_mode)" == resume ]] || {
+  printf 'published wipe transition incorrectly requested another database reset\n' >&2
+  exit 1
+}
+wipe_resume_fixture pass
+grep -Fxq 'guest-created-after-public-edge-reopened' "$GUEST_DATA_FILE"
+if grep -Fq 'dropdb' "$GUEST_WIPE_CALLS"; then
+  printf 'retry after public smoke failure erased guest writes made after reopening\n' >&2
+  exit 1
+fi
 BASH
 env POSTGRES_GUARD_FUNCTION="$POSTGRES_GUARD_FUNCTION" \
   POSTGRES_GUARD_FIXTURES="$POSTGRES_GUARD_FIXTURES" \
