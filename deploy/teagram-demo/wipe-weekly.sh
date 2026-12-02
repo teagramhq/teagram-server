@@ -67,37 +67,9 @@ INACTIVE_SERVER=$(demo_inactive_server)
 ACTIVE_ENDPOINT="$ACTIVE_SERVER:2443"
 demo_render_config "$TARGET_RENDER"
 demo_check_blob_mount "$TARGET_RENDER"
-# The transition is written only after preflight and before public services stop.
-# On retry, reconcile it before checks that require those services to be running.
 POSTGRES_TRANSITION_RESUMED=0
 if [[ -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
   POSTGRES_TRANSITION_RESUMED=1
-  mapfile -t POSTGRES_RECONCILE_IDS < <(demo_compose ps --status running -q postgres)
-  ((${#POSTGRES_RECONCILE_IDS[@]} == 1)) ||
-    demo_fail 'running demo database is missing or ambiguous during maintenance recovery'
-  RECONCILE_POSTGRES_HASH=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
-    "${POSTGRES_RECONCILE_IDS[0]}") || demo_fail 'live PostgreSQL Compose hash could not be read during maintenance recovery'
-  RECONCILE_POSTGRES_HEALTH=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
-    "${POSTGRES_RECONCILE_IDS[0]}") || demo_fail 'PostgreSQL health could not be read during maintenance recovery'
-  demo_reconcile_postgres_config_transition "$RECONCILE_POSTGRES_HASH" "$RECONCILE_POSTGRES_HEALTH"
-fi
-if (( POSTGRES_TRANSITION_RESUMED == 0 )); then
-  mapfile -t CONTAINER_IDS < <(demo_compose ps -q)
-  ((${#CONTAINER_IDS[@]} >= 4)) || demo_fail 'demo database, server, HAProxy, or edge container is not running'
-  [[ -z "$(demo_compose ps --status running -q "$INACTIVE_SERVER")" ]] ||
-    demo_fail 'inactive server slot is running; reconcile the rollout before wiping demo data'
-  docker inspect "${CONTAINER_IDS[@]}" > "$TMP_DIR/containers.raw.json"
-  python3 "$DEMO_SCRIPT_DIR/blob-mode/blob-mode-state.py" containers \
-    --checkout "$DEMO_REPO_ROOT" < "$TMP_DIR/containers.raw.json" > "$TMP_DIR/containers.json"
-  python3 "$DEMO_SCRIPT_DIR/blob-mode/blob-mode-state.py" compose \
-    --checkout "$DEMO_REPO_ROOT" < "$TARGET_RENDER" > "$TARGET_INVENTORY"
-  python3 "$DEMO_SCRIPT_DIR/blob-mode/blob-mode-state.py" validate \
-    --state-dir "$DEMO_AUTHORITY_DIR" \
-    --report-root "$DEMO_STATE_DIR/reports" \
-    --containers "$TMP_DIR/containers.json" \
-    --compose "$TARGET_INVENTORY" \
-    --override /dev/null \
-    --checkout "$DEMO_REPO_ROOT"
 fi
 
 CLIENT_CONFIG="$DEMO_CLIENT_CONFIG"
@@ -106,15 +78,62 @@ BEFORE_SPKI=$(jq -er '.mtproto.rsa_spki' "$CLIENT_CONFIG")
 BEFORE_GENERATION=$(jq -er '.demo.wipe_generation | select(type == "string" and test("^[0-9a-f]{64}$"))' "$CLIENT_CONFIG")
 [[ "$(jq -er '.websocket.endpoint' "$CLIENT_CONFIG")" == 'wss://demo.teagram.io/apiws' ]] ||
   demo_fail 'current client config does not match the approved demo WebSocket endpoint'
+CLIENT_CONFIG_SHA256=$(sha256sum -- "$CLIENT_CONFIG" | awk '{print $1}') ||
+  demo_fail 'current public client config digest could not be read'
+if (( POSTGRES_TRANSITION_RESUMED == 0 )); then
+  mapfile -t CONTAINER_IDS < <(demo_compose ps -q)
+  ((${#CONTAINER_IDS[@]} >= 4)) || demo_fail 'demo database, server, HAProxy, or edge container is not running'
+  [[ -z "$(demo_compose ps --status running -q "$INACTIVE_SERVER")" ]] ||
+    demo_fail 'inactive server slot is running; reconcile the rollout before wiping demo data'
+else
+  mapfile -t POSTGRES_RECONCILE_IDS < <(demo_compose ps --status running -q postgres)
+  ((${#POSTGRES_RECONCILE_IDS[@]} == 1)) ||
+    demo_fail 'running demo database is missing or ambiguous during maintenance recovery'
+  mapfile -t CONTAINER_IDS < <(demo_compose ps -q)
+  ((${#CONTAINER_IDS[@]} >= 1)) || demo_fail 'running demo containers are unavailable during maintenance recovery'
+fi
+
+BLOB_MODE_CONTAINER_ARGS=()
+BLOB_MODE_VALIDATE_ARGS=()
+if (( POSTGRES_TRANSITION_RESUMED == 1 )); then
+  BLOB_MODE_CONTAINER_ARGS+=(--allow-empty)
+  BLOB_MODE_VALIDATE_ARGS+=(--allow-empty-containers)
+fi
+docker inspect "${CONTAINER_IDS[@]}" > "$TMP_DIR/containers.raw.json"
+python3 "$DEMO_SCRIPT_DIR/blob-mode/blob-mode-state.py" containers \
+  --checkout "$DEMO_REPO_ROOT" "${BLOB_MODE_CONTAINER_ARGS[@]}" \
+  < "$TMP_DIR/containers.raw.json" > "$TMP_DIR/containers.json"
+python3 "$DEMO_SCRIPT_DIR/blob-mode/blob-mode-state.py" compose \
+  --checkout "$DEMO_REPO_ROOT" < "$TARGET_RENDER" > "$TARGET_INVENTORY"
+BLOB_MODE_VALIDATION_RESULT=$(python3 "$DEMO_SCRIPT_DIR/blob-mode/blob-mode-state.py" validate \
+  --state-dir "$DEMO_AUTHORITY_DIR" \
+  --report-root "$DEMO_STATE_DIR/reports" \
+  --containers "$TMP_DIR/containers.json" \
+  --compose "$TARGET_INVENTORY" \
+  --override /dev/null \
+  --checkout "$DEMO_REPO_ROOT" \
+  "${BLOB_MODE_VALIDATE_ARGS[@]}") || demo_fail 'blob-mode runtime validation failed before weekly wipe'
+BLOB_MODE_VALIDATION_SHA256=$(printf '%s\n' "$BLOB_MODE_VALIDATION_RESULT" | sha256sum | awk '{print $1}') ||
+  demo_fail 'blob-mode validation result digest could not be computed'
+printf '%s\n' "$BLOB_MODE_VALIDATION_RESULT"
+
 "$SEED_SCRIPT" --check
 if (( POSTGRES_TRANSITION_RESUMED == 0 )); then
   curl --fail --silent --show-error --max-time 10 \
     https://demo.teagram.io/.well-known/teagramd/client > "$TMP_DIR/public-client.json"
   cmp -s "$CLIENT_CONFIG" "$TMP_DIR/public-client.json" || demo_fail 'public client config differs from the current server identity'
+else
+  demo_require_postgres_config_transition_evidence "$CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"
+  RECONCILE_POSTGRES_HASH=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
+    "${POSTGRES_RECONCILE_IDS[0]}") || demo_fail 'live PostgreSQL Compose hash could not be read during maintenance recovery'
+  RECONCILE_POSTGRES_HEALTH=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
+    "${POSTGRES_RECONCILE_IDS[0]}") || demo_fail 'PostgreSQL health could not be read during maintenance recovery'
+  demo_reconcile_postgres_config_transition "$RECONCILE_POSTGRES_HASH" "$RECONCILE_POSTGRES_HEALTH"
 fi
 
-# On a fresh wipe, the seed check and public identity probe run before any
-# destructive operation. A pending transition records that they passed earlier.
+# On a fresh wipe, seed, public identity, and full blob-mode checks run before
+# the transition records their evidence. A retry compares that evidence before
+# continuing, even though the public services are stopped.
 # The separate tgkey volume and .env are deliberately never removed or rewritten.
 # Hold the wipe lock exclusively until exit, so scheduled activity skips rather
 # than posting into a reset. Wait a bounded time for an in-flight activity run;
@@ -144,7 +163,8 @@ demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_H
 POSTGRES_CONFIG_BASELINE_FROM_SHA=$(demo_read_postgres_config_baseline) ||
   demo_fail 'applied PostgreSQL configuration baseline could not be read before weekly wipe'
 demo_write_postgres_config_transition \
-  "$POSTGRES_CONFIG_BASELINE_FROM_SHA" "$POSTGRES_CONFIG_BASELINE_SHA" "$TARGET_POSTGRES_HASH"
+  "$POSTGRES_CONFIG_BASELINE_FROM_SHA" "$POSTGRES_CONFIG_BASELINE_SHA" "$TARGET_POSTGRES_HASH" \
+  "$CLIENT_CONFIG_SHA256" - "$BLOB_MODE_VALIDATION_SHA256"
 # Stop every public path before resetting data. The seed-only overlay never
 # starts HAProxy or edge.
 demo_compose stop edge haproxy "$ACTIVE_SERVER" turnstile-egress
@@ -200,8 +220,14 @@ AFTER_SPKI=$(jq -er '.mtproto.rsa_spki' "$TMP_DIR/client-after-wipe.json")
 AFTER_GENERATION=$(jq -er '.demo.wipe_generation' "$TMP_DIR/client-after-wipe.json")
 [[ "$AFTER_SPKI" == "$BEFORE_SPKI" ]] || demo_fail 'weekly wipe changed the persistent RSA identity'
 [[ "$AFTER_GENERATION" != "$BEFORE_GENERATION" ]] || demo_fail 'weekly wipe reused the previous wipe generation'
+AFTER_CLIENT_CONFIG_SHA256=$(sha256sum -- "$TMP_DIR/client-after-wipe.json" | awk '{print $1}') ||
+  demo_fail 'new public client config digest could not be read'
+demo_write_postgres_config_transition \
+  "$POSTGRES_CONFIG_BASELINE_FROM_SHA" "$POSTGRES_CONFIG_BASELINE_SHA" "$TARGET_POSTGRES_HASH" \
+  "$CLIENT_CONFIG_SHA256" "$AFTER_CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"
 install -o root -g root -m 0644 "$TMP_DIR/client-after-wipe.json" "$DEMO_CLIENT_CONFIG.next"
 mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG"
+CLIENT_CONFIG_SHA256="$AFTER_CLIENT_CONFIG_SHA256"
 demo_prepare_tailnet_client_config
 demo_compose up -d edge
 python3 "$SCRIPT_DIR/smoke.py" "$CLIENT_CONFIG"

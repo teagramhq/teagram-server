@@ -202,21 +202,29 @@ demo_read_postgres_config_transition() {
     demo_fail 'PostgreSQL configuration transition could not be read'
     return 1
   }
-  [[ "${#fields[@]}" == 3 &&
+  [[ "${#fields[@]}" == 6 &&
     "${fields[0]}" =~ ^[0-9a-f]{40}$ &&
     "${fields[1]}" =~ ^[0-9a-f]{40}$ &&
-    "${fields[2]}" =~ ^[0-9a-f]{64}$ ]] || {
+    "${fields[2]}" =~ ^[0-9a-f]{64}$ &&
+    "${fields[3]}" =~ ^[0-9a-f]{64}$ &&
+    ( "${fields[4]}" == - || "${fields[4]}" =~ ^[0-9a-f]{64}$ ) &&
+    "${fields[5]}" =~ ^[0-9a-f]{64}$ ]] || {
     demo_fail 'PostgreSQL configuration transition is invalid'
     return 1
   }
-  printf '%s %s %s\n' "${fields[0]}" "${fields[1]}" "${fields[2]}"
+  printf '%s %s %s %s %s %s\n' \
+    "${fields[0]}" "${fields[1]}" "${fields[2]}" "${fields[3]}" "${fields[4]}" "${fields[5]}"
 }
 
 demo_write_postgres_config_transition() {
-  local from_sha="${1:-}" target_sha="${2:-}" target_hash="${3:-}" temporary
+  local from_sha="${1:-}" target_sha="${2:-}" target_hash="${3:-}"
+  local client_config_sha="${4:-}" next_client_config_sha="${5:-}"
+  local blob_validation_sha="${6:-}" temporary
 
   [[ "$from_sha" =~ ^[0-9a-f]{40}$ && "$target_sha" =~ ^[0-9a-f]{40}$ &&
-    "$target_hash" =~ ^[0-9a-f]{64}$ ]] || {
+    "$target_hash" =~ ^[0-9a-f]{64}$ && "$client_config_sha" =~ ^[0-9a-f]{64}$ &&
+    ( "$next_client_config_sha" == - || "$next_client_config_sha" =~ ^[0-9a-f]{64}$ ) &&
+    "$blob_validation_sha" =~ ^[0-9a-f]{64}$ ]] || {
     demo_fail 'PostgreSQL configuration transition values are invalid'
     return 1
   }
@@ -230,7 +238,9 @@ demo_write_postgres_config_transition() {
     demo_fail 'PostgreSQL configuration transition could not be staged'
     return 1
   fi
-  if ! printf '%s\n%s\n%s\n' "$from_sha" "$target_sha" "$target_hash" > "$temporary" ||
+  if ! printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+    "$from_sha" "$target_sha" "$target_hash" "$client_config_sha" \
+    "$next_client_config_sha" "$blob_validation_sha" > "$temporary" ||
     ! chown root:root "$temporary" || ! chmod 0600 "$temporary"; then
     rm -f -- "$temporary"
     demo_fail 'PostgreSQL configuration transition could not be written securely'
@@ -241,6 +251,28 @@ demo_write_postgres_config_transition() {
     demo_fail 'PostgreSQL configuration transition could not be installed'
     return 1
   fi
+}
+
+demo_require_postgres_config_transition_evidence() {
+  local client_config_sha="${1:-}" blob_validation_sha="${2:-}"
+  local transition from_sha target_sha target_hash expected_client_sha next_client_sha expected_blob_sha
+
+  [[ "$client_config_sha" =~ ^[0-9a-f]{64}$ && "$blob_validation_sha" =~ ^[0-9a-f]{64}$ ]] || {
+    demo_fail 'PostgreSQL configuration transition evidence is invalid'
+    return 1
+  }
+  transition=$(demo_read_postgres_config_transition) || return 1
+  read -r from_sha target_sha target_hash expected_client_sha next_client_sha expected_blob_sha <<< "$transition"
+  : "$from_sha" "$target_sha" "$target_hash"
+  [[ "$client_config_sha" == "$expected_client_sha" ||
+    ( "$next_client_sha" != - && "$client_config_sha" == "$next_client_sha" ) ]] || {
+    demo_fail 'public client config changed since PostgreSQL maintenance began'
+    return 1
+  }
+  [[ "$blob_validation_sha" == "$expected_blob_sha" ]] || {
+    demo_fail 'blob-mode validation changed since PostgreSQL maintenance began'
+    return 1
+  }
 }
 
 demo_clear_postgres_config_transition() {
@@ -258,6 +290,7 @@ demo_clear_postgres_config_transition() {
 
 demo_reconcile_postgres_config_transition() {
   local live_hash="$1" health_status="$2" transition from_sha target_sha target_hash
+  local client_config_sha next_client_config_sha blob_validation_sha
   local baseline_sha pending_compose="$TMP_DIR/pending-postgres-docker-compose.yml" pending_hash
 
   [[ "$live_hash" =~ ^[0-9a-f]{64}$ ]] || {
@@ -268,7 +301,8 @@ demo_reconcile_postgres_config_transition() {
     return 0
   fi
   transition=$(demo_read_postgres_config_transition) || return 1
-  read -r from_sha target_sha target_hash <<< "$transition"
+  read -r from_sha target_sha target_hash client_config_sha next_client_config_sha blob_validation_sha <<< "$transition"
+  : "$client_config_sha" "$next_client_config_sha" "$blob_validation_sha"
   baseline_sha=$(demo_read_postgres_config_baseline) || return 1
   [[ "$baseline_sha" == "$from_sha" || "$baseline_sha" == "$target_sha" ]] || {
     demo_fail 'PostgreSQL configuration transition does not match the applied baseline'

@@ -1442,10 +1442,15 @@ wipe_recovery_preflight = wipe.split('demo_render_config "$TARGET_RENDER"', 1)[1
 )[0]
 assert_text_order(wipe_recovery_preflight, "wipe-weekly.sh interrupted maintenance recovery", [
     'if [[ -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then',
-    'demo_reconcile_postgres_config_transition "$RECONCILE_POSTGRES_HASH" "$RECONCILE_POSTGRES_HEALTH"',
-    'if (( POSTGRES_TRANSITION_RESUMED == 0 )); then',
-    'mapfile -t CONTAINER_IDS < <(demo_compose ps -q)',
+    'CLIENT_CONFIG_SHA256=$(sha256sum -- "$CLIENT_CONFIG"',
+    'if (( POSTGRES_TRANSITION_RESUMED == 0 )); then\n  mapfile -t CONTAINER_IDS < <(demo_compose ps -q)',
+    'BLOB_MODE_CONTAINER_ARGS+=(--allow-empty)',
+    'BLOB_MODE_VALIDATE_ARGS+=(--allow-empty-containers)',
+    'BLOB_MODE_VALIDATION_RESULT=$(python3',
+    'BLOB_MODE_VALIDATION_SHA256=$(printf',
     'if (( POSTGRES_TRANSITION_RESUMED == 0 )); then\n  curl --fail --silent --show-error --max-time 10',
+    'demo_require_postgres_config_transition_evidence "$CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"',
+    'demo_reconcile_postgres_config_transition "$RECONCILE_POSTGRES_HASH" "$RECONCILE_POSTGRES_HEALTH"',
 ])
 assert_text_order(wipe, "wipe-weekly.sh activity gate", [
     'WIPE_LOCK=$(demo_wipe_lock_select "$WIPE_LOCK" 0)',
@@ -1462,6 +1467,17 @@ assert_text_order(wipe, "wipe-weekly.sh activity gate", [
     'demo_compose up -d --wait --wait-timeout 120 postgres',
     'demo_write_postgres_config_baseline "$POSTGRES_CONFIG_BASELINE_SHA"',
     "dropdb -U postgres --if-exists teagram",
+])
+assert_text_order(wipe, "wipe-weekly.sh transition evidence before destructive steps", [
+    'demo_require_postgres_config_transition_evidence "$CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"',
+    'dropdb -U postgres --if-exists teagram',
+])
+post_wipe_client_transition = wipe.split('AFTER_CLIENT_CONFIG_SHA256=$(sha256sum', 1)[1]
+assert_text_order(post_wipe_client_transition, "wipe-weekly.sh resumable client config publication", [
+    'demo_write_postgres_config_transition',
+    '"$CLIENT_CONFIG_SHA256" "$AFTER_CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"',
+    'install -o root -g root -m 0644 "$TMP_DIR/client-after-wipe.json" "$DEMO_CLIENT_CONFIG.next"',
+    'mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG"',
 ])
 if 'POSTGRES_CONFIG_BASELINE_SHA=$(git -C "$DEMO_REPO_ROOT" rev-parse HEAD)' not in wipe:
     raise SystemExit("wipe-weekly.sh: applied PostgreSQL baseline must identify the checkout revision")
@@ -2135,7 +2151,7 @@ cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
 cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
   "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
 printf '\n# fixture drift\n' >> "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
-sed -n '/^demo_read_postgres_config_baseline() {$/,/^}/p; /^demo_write_postgres_config_baseline() {$/,/^}/p; /^demo_read_postgres_config_transition() {$/,/^}/p; /^demo_write_postgres_config_transition() {$/,/^}/p; /^demo_clear_postgres_config_transition() {$/,/^}/p; /^demo_reconcile_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_configuration_current() {$/,/^}/p' \
+sed -n '/^demo_read_postgres_config_baseline() {$/,/^}/p; /^demo_write_postgres_config_baseline() {$/,/^}/p; /^demo_read_postgres_config_transition() {$/,/^}/p; /^demo_write_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_config_transition_evidence() {$/,/^}/p; /^demo_clear_postgres_config_transition() {$/,/^}/p; /^demo_reconcile_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_configuration_current() {$/,/^}/p' \
   "$SCRIPT_DIR/demo-common.sh" > "$POSTGRES_GUARD_FUNCTION"
 jq -n '
   {services: {postgres: {
@@ -2188,6 +2204,10 @@ OLD_HASH=$(printf '1%.0s' {1..64})
 NEW_HASH=$(printf '2%.0s' {1..64})
 TARGET_HASH=$(printf '2%.0s' {1..64})
 DRIFT_HASH=$(printf '3%.0s' {1..64})
+CLIENT_CONFIG_SHA=$(printf '4%.0s' {1..64})
+BLOB_VALIDATION_SHA=$(printf '5%.0s' {1..64})
+CHANGED_CLIENT_CONFIG_SHA=$(printf '6%.0s' {1..64})
+CHANGED_BLOB_VALIDATION_SHA=$(printf '7%.0s' {1..64})
 LIVE_HASH=$OLD_HASH
 demo_fail() { printf 'fixture failure: %s\n' "$1" >&2; return 1; }
 chown() { :; }
@@ -2252,15 +2272,20 @@ demo_compose() {
 }
 demo_wipe_apply_postgres() {
   local target_render="$1" target_hash="$2" live_hash="$3" baseline_sha="$4"
-  local interrupt_after_up="${5:-false}" previous_baseline
+  local client_config_sha="$5" blob_validation_sha="$6" interrupt_after_up="${7:-false}" previous_baseline
+  if [[ -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
+    demo_require_postgres_config_transition_evidence "$client_config_sha" "$blob_validation_sha" || return 1
+  fi
   demo_reconcile_postgres_config_transition "$live_hash" healthy || return 1
   demo_require_postgres_configuration_current "$target_render" "$target_hash" "$live_hash" || return 1
   previous_baseline=$(demo_read_postgres_config_baseline) || return 1
-  demo_write_postgres_config_transition "$previous_baseline" "$baseline_sha" "$target_hash"
+  demo_write_postgres_config_transition "$previous_baseline" "$baseline_sha" "$target_hash" \
+    "$client_config_sha" - "$blob_validation_sha"
   demo_compose stop edge haproxy teagramd turnstile-egress
   demo_compose up -d --wait --wait-timeout 120 postgres
   [[ "$interrupt_after_up" != true ]] || return 75
   demo_write_postgres_config_baseline "$baseline_sha"
+  demo_compose exec -T postgres dropdb -U postgres --if-exists teagram
 }
 
 demo_require_postgres_configuration_current \
@@ -2300,7 +2325,8 @@ grep -Fq 'passes the last-applied configuration guard' "$POSTGRES_GUARD_FIXTURES
 for refused_config in image-change volume-change; do
   : > "$WIPE_COMPOSE_CALLS"
   if demo_wipe_apply_postgres \
-    "$POSTGRES_GUARD_FIXTURES/$refused_config.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA"; then
+    "$POSTGRES_GUARD_FIXTURES/$refused_config.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
+    "$CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"; then
     printf 'weekly wipe accepted the refused PostgreSQL %s change\n' "$refused_config" >&2
     exit 1
   fi
@@ -2351,7 +2377,8 @@ fi
 LIVE_HASH=$OLD_HASH
 : > "$WIPE_COMPOSE_CALLS"
 demo_wipe_apply_postgres \
-  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA"
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
+  "$CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"
 grep -Fq 'stop edge haproxy teagramd turnstile-egress' "$WIPE_COMPOSE_CALLS"
 grep -Fq 'up -d --wait --wait-timeout 120 postgres' "$WIPE_COMPOSE_CALLS"
 [[ -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
@@ -2368,7 +2395,8 @@ demo_write_postgres_config_baseline "$OLD_SHA"
 LIVE_HASH=$OLD_HASH
 : > "$WIPE_COMPOSE_CALLS"
 if demo_wipe_apply_postgres \
-  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" true; then
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
+  "$CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA" true; then
   printf 'interrupted maintenance unexpectedly wrote the PostgreSQL baseline\n' >&2
   exit 1
 fi
@@ -2377,6 +2405,36 @@ fi
   printf 'interrupted maintenance did not retain its pending PostgreSQL transition\n' >&2
   exit 1
 }
+: > "$WIPE_COMPOSE_CALLS"
+if demo_wipe_apply_postgres \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
+  "$CHANGED_CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"; then
+  printf 'resumed weekly wipe accepted a changed public client identity\n' >&2
+  exit 1
+fi
+if grep -Fq 'dropdb -U postgres --if-exists teagram' "$WIPE_COMPOSE_CALLS"; then
+  printf 'resumed weekly wipe dropped the database after client identity changed\n' >&2
+  exit 1
+fi
+[[ "$LIVE_HASH" == "$NEW_HASH" && "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" &&
+  -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
+  printf 'resumed weekly wipe changed PostgreSQL state after client identity mismatch\n' >&2
+  exit 1
+}
+: > "$WIPE_COMPOSE_CALLS"
+if demo_wipe_apply_postgres \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
+  "$CLIENT_CONFIG_SHA" "$CHANGED_BLOB_VALIDATION_SHA"; then
+  printf 'resumed weekly wipe accepted changed blob-mode validation\n' >&2
+  exit 1
+fi
+if grep -Fq 'dropdb -U postgres --if-exists teagram' "$WIPE_COMPOSE_CALLS"; then
+  printf 'resumed weekly wipe dropped the database after blob-mode validation changed\n' >&2
+  exit 1
+fi
+demo_write_postgres_config_transition "$OLD_SHA" "$NEW_SHA" "$TARGET_HASH" \
+  "$CLIENT_CONFIG_SHA" "$CHANGED_CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"
+demo_require_postgres_config_transition_evidence "$CHANGED_CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"
 demo_reconcile_postgres_config_transition "$LIVE_HASH" healthy
 [[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$NEW_SHA" &&
   -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
@@ -2388,7 +2446,8 @@ demo_require_postgres_configuration_current \
 WIPE_EXPECTED_BASELINE=$NEW_SHA
 : > "$WIPE_COMPOSE_CALLS"
 demo_wipe_apply_postgres \
-  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA"
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
+  "$CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"
 grep -Fq 'up -d --wait --wait-timeout 120 postgres' "$WIPE_COMPOSE_CALLS"
 demo_clear_postgres_config_transition
 [[ ! -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
