@@ -23,7 +23,7 @@ not_ok() {
 }
 
 # Fixture values. The password is distinctive so the leak check can find it.
-PASSWORD_FIXTURE=fixture-db-password-7f3a
+PASSWORD_FIXTURE='fixture-db-password-7f3a'
 DIGEST=$(printf 'a%.0s' {1..64})
 ENV_FILE=$TMP_DIR/lima.env
 SECRETS_DIR=$TMP_DIR/secrets
@@ -360,6 +360,7 @@ done
 
 python3 - "$SCRIPT_DIR/test-startup-memory.sh" "$SCRIPT_DIR/verify-runtime.sh" \
   "$SCRIPT_DIR/migrate-memory-probe.sh" \
+  "$LIMA_COMPOSE" \
   "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   "$REPO_ROOT/.github/workflows/ci.yml" \
   "$SCRIPT_DIR/README.md" <<'PY'
@@ -371,9 +372,10 @@ import sys
 startup = Path(sys.argv[1]).read_text(encoding="utf-8")
 runtime = Path(sys.argv[2]).read_text(encoding="utf-8")
 migration_probe = Path(sys.argv[3]).read_text(encoding="utf-8")
-fixture_writer = Path(sys.argv[4]).read_text(encoding="utf-8")
-workflow = Path(sys.argv[5]).read_text(encoding="utf-8")
-readme = Path(sys.argv[6]).read_text(encoding="utf-8")
+lima_compose = Path(sys.argv[4]).read_text(encoding="utf-8")
+fixture_writer = Path(sys.argv[5]).read_text(encoding="utf-8")
+workflow = Path(sys.argv[6]).read_text(encoding="utf-8")
+readme = Path(sys.argv[7]).read_text(encoding="utf-8")
 required_startup = [
     "compose up --detach --wait --wait-timeout 240",
     "--prepare-lima-runtime",
@@ -402,6 +404,9 @@ required_migration_probe = [
 ]
 if any(value not in migration_probe for value in required_migration_probe):
     raise SystemExit("Lima migration probe must sample unreclaimable memory during Atlas and retain raw peak")
+haproxy = re.search(r"(?ms)^  haproxy:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", lima_compose)
+if haproxy is None or "    depends_on:\n      teagramd:\n        condition: service_started" not in haproxy.group("body"):
+    raise SystemExit("Lima HAProxy must start after teagramd to keep its startup health gate valid")
 key_volume_check = startup.split("verify_key_volume() {", 1)[1].split("\n}", 1)[0]
 if "--user 65532:65532" not in key_volume_check:
     raise SystemExit("Lima key-volume metadata must be checked as its owning runtime user")
@@ -435,7 +440,7 @@ if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SC
     raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
 if any(value in startup for value in ("demo-seed", "after-reseed", "IDLE_SECONDS")):
     raise SystemExit("Lima required memory probe must stop at first start; reseed and soak live elsewhere")
-if Path(sys.argv[5]).with_name("lima-memory-soak.yml").exists():
+if Path(sys.argv[6]).with_name("lima-memory-soak.yml").exists():
     raise SystemExit("Lima memory soak workflow does not belong to the first-start probe")
 if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
     raise SystemExit("Lima memory report must stay readable by the summary and upload steps")
@@ -1699,7 +1704,7 @@ fi
 # Compose dotenv parse errors can echo the offending value. Verify the
 # preflight withholds the parser text from both stdout and stderr.
 CHECK_ERR=$TMP_DIR/check.err
-MALFORMED_DB_SECRET=fixture-malformed-db-secret-must-not-leak
+MALFORMED_DB_SECRET='fixture-malformed-db-secret-must-not-leak'
 MALFORMED_DB_ENV=$TMP_DIR/malformed-db.env
 sed "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=\"$MALFORMED_DB_SECRET/" "$ENV_FILE" > "$MALFORMED_DB_ENV"
 chmod 600 "$MALFORMED_DB_ENV"
@@ -1717,7 +1722,7 @@ else
   not_ok 'check.sh withholds malformed database dotenv values from both streams'
 fi
 
-MALFORMED_TUNNEL_SECRET=fixture-malformed-tunnel-secret-must-not-leak
+MALFORMED_TUNNEL_SECRET='fixture-malformed-tunnel-secret-must-not-leak'
 cp "$SECRETS_DIR/cloudflared.env" "$TMP_DIR/cloudflared.env.saved"
 printf 'TUNNEL_TOKEN="%s\n' "$MALFORMED_TUNNEL_SECRET" > "$SECRETS_DIR/cloudflared.env"
 chmod 600 "$SECRETS_DIR/cloudflared.env"
