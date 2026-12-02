@@ -181,7 +181,7 @@ jq -S '.services | map_values(del(.image))' "$CONTRACT_TMP/compose.json" > "$CON
 jq -S '.services | map_values(del(.image))' "$CONTRACT_TMP/compose-hub-fallback.json" > "$CONTRACT_TMP/fallback-services.json"
 cmp -s "$CONTRACT_TMP/base-services.json" "$CONTRACT_TMP/fallback-services.json" || fail 'Docker Hub fallback changed QA service configuration beyond image registry names'
 bash "$QA_SUPPORT_PULL_TEST" || fail 'QA support image mirror fallback fixture failed'
-grep -Fq 'docker-hub) COMPOSE_ARGS+=(--file "$QA_HUB_FALLBACK_FILE") ;;' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not retain Docker Hub image references after fallback pulls'
+grep -Fq 'bash "$REPO_ROOT/.github/scripts/pull-base-images.sh" "${SUPPORT_IMAGE_ARGS[@]}"' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not use the shared mirror fallback for rendered support images'
 grep -Fq 'bash "$SCRIPT_DIR/build-server-image.sh" "$REPO_ROOT/Dockerfile"' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not use the bounded Docker Hub fallback for its server image build'
 bash "$QA_BUILD_IMAGE_TEST" || fail 'QA server image mirror fallback fixture failed'
 jq -e '

@@ -26,7 +26,6 @@ TLS_DIR=$STATE_DIR/tls
 CLIENT_CONFIG=$CLIENT_DIR/teagram-config.json
 ENV_FILE=$TMP_ROOT/qa-invite.env
 COMPOSE_FILE=$REPO_ROOT/docker-compose.yml
-QA_HUB_FALLBACK_FILE=$SCRIPT_DIR/compose.hub-fallback.yml
 IMAGE_BUILD_LOG=$TMP_ROOT/server-image-build.log
 TEST_HOME=$TMP_ROOT/home
 ACCOUNT_FILE=$TMP_ROOT/account-password
