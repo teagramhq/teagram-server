@@ -2536,41 +2536,11 @@ demo_clear_postgres_config_transition
   exit 1
 }
 
-GUEST_DATA_FILE="$POSTGRES_GUARD_FIXTURES/guest-data.txt"
-GUEST_WIPE_CALLS="$POSTGRES_GUARD_FIXTURES/guest-wipe-calls"
-wipe_resume_fixture() {
-  local smoke_result="$1" mode
-  mode=$(demo_postgres_config_transition_wipe_mode) || return 1
-  if [[ "$mode" == reset ]]; then
-    printf 'dropdb\n' >> "$GUEST_WIPE_CALLS"
-    : > "$GUEST_DATA_FILE"
-  fi
-  demo_compose up -d edge || return 1
-  [[ "$smoke_result" == pass ]] || return 1
-  demo_clear_postgres_config_transition
-}
-demo_write_postgres_config_transition "$OLD_SHA" "$NEW_SHA" "$TARGET_HASH" \
-  "$CLIENT_CONFIG_SHA" "$CHANGED_CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA" verifying
-: > "$GUEST_WIPE_CALLS"
-if wipe_resume_fixture fail; then
-  printf 'public smoke failure unexpectedly cleared the maintenance transition\n' >&2
-  exit 1
-fi
-printf 'guest-created-after-public-edge-reopened\n' > "$GUEST_DATA_FILE"
-[[ "$(demo_postgres_config_transition_wipe_mode)" == resume ]] || {
-  printf 'published wipe transition incorrectly requested another database reset\n' >&2
-  exit 1
-}
-wipe_resume_fixture pass
-grep -Fxq 'guest-created-after-public-edge-reopened' "$GUEST_DATA_FILE"
-if grep -Fq 'dropdb' "$GUEST_WIPE_CALLS"; then
-  printf 'retry after public smoke failure erased guest writes made after reopening\n' >&2
-  exit 1
-fi
 BASH
 env POSTGRES_GUARD_FUNCTION="$POSTGRES_GUARD_FUNCTION" \
   POSTGRES_GUARD_FIXTURES="$POSTGRES_GUARD_FIXTURES" \
   bash "$POSTGRES_GUARD_TEST"
+"$SCRIPT_DIR/test-wipe-weekly-resume.sh" "$TMP_DIR/wipe-weekly-resume"
 
 SEED_SLOT_BIN="$TMP_DIR/seed-slot-bin"
 SEED_SLOT_STATE="$TMP_DIR/seed-slot-state"
