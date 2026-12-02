@@ -81,6 +81,43 @@ demo_restore_env_after_rollback() {
   DEMO_ENV_BACKUP=
 }
 
+demo_run_migrations_preserving_postgres() {
+  local description="$1" postgres_id postgres_running postgres_health
+  local -a postgres_ids=() postgres_ids_after=()
+
+  mapfile -t postgres_ids < <(demo_compose ps --status running -q postgres)
+  ((${#postgres_ids[@]} == 1)) || {
+    demo_fail 'running demo database is missing or ambiguous before migrations'
+    return 1
+  }
+  postgres_id=${postgres_ids[0]}
+  if ! postgres_running=$(docker inspect --format '{{.State.Running}}' "$postgres_id") ||
+    [[ "$postgres_running" != true ]]; then
+    demo_fail 'demo database is not running before migrations'
+    return 1
+  fi
+  if ! postgres_health=$(docker inspect --format '{{.State.Health.Status}}' "$postgres_id") ||
+    [[ "$postgres_health" != healthy ]]; then
+    demo_fail 'demo database is not healthy before migrations'
+    return 1
+  fi
+
+  demo_compose rm -sf migrate >/dev/null
+  demo_compose up -d --no-deps migrate
+  demo_wait_migration demo_compose "$description"
+
+  mapfile -t postgres_ids_after < <(demo_compose ps --status running -q postgres)
+  ((${#postgres_ids_after[@]} == 1)) && [[ "${postgres_ids_after[0]}" == "$postgres_id" ]] || {
+    demo_fail 'demo database container changed while migrations were running'
+    return 1
+  }
+  if ! postgres_running=$(docker inspect --format '{{.State.Running}}' "$postgres_id") ||
+    [[ "$postgres_running" != true ]]; then
+    demo_fail 'demo database stopped while migrations were running'
+    return 1
+  fi
+}
+
 demo_require_postgres_configuration_current() {
   local target_render="$1" target_hash="$2" live_hash="$3"
   local previous_compose="$TMP_DIR/previous-docker-compose.yml"
@@ -571,9 +608,7 @@ OLD_SPKI=$(jq -er '.mtproto.rsa_spki' "$BACKUP_DIR/client.json")
 CANDIDATE_SPKI=$(jq -er '.mtproto.rsa_spki' "$TMP_DIR/client-before-migration.json")
 [[ "$CANDIDATE_SPKI" == "$OLD_SPKI" ]] || demo_fail 'candidate changed the persistent RSA identity'
 
-demo_compose rm -sf migrate >/dev/null
-demo_compose up -d migrate
-demo_wait_migration demo_compose 'deployment migrations'
+demo_run_migrations_preserving_postgres 'deployment migrations'
 demo_compose run --rm --no-deps teagramd-maintenance client-config > "$TMP_DIR/client.json"
 jq -e '
   .version == 1

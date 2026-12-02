@@ -1443,6 +1443,7 @@ assert_text_order(wipe, "wipe-weekly.sh activity gate", [
     'demo_wipe_lock_prepare "$LEGACY_ACTIVITY_LOCK" 0',
     'demo_wipe_take_exclusive_lock "$LEGACY_ACTIVITY_LOCK" 1200 7',
     "demo_compose stop edge haproxy",
+    'demo_compose up -d --wait --wait-timeout 120 postgres',
     "dropdb -U postgres --if-exists teagram",
 ])
 PY
@@ -1639,6 +1640,7 @@ rate_limit_reset_sql = "-c 'DELETE FROM rate_limits; DELETE FROM send_code_ip_ca
 rate_limit_reset = rate_limit_reset_command + " \\\n  " + rate_limit_reset_sql
 assert_order(Path(sys.argv[1]), [
     'demo_compose stop edge haproxy "$ACTIVE_SERVER" turnstile-egress',
+    'demo_compose up -d --wait --wait-timeout 120 postgres',
     "demo_prune_deploy_backups\n",
     "dropdb -U postgres --if-exists teagram",
     'demo_seed_compose up -d "$ACTIVE_SERVER"',
@@ -1813,8 +1815,7 @@ deploy_steps = [
     'demo_compose run --rm --no-deps -e TG_ADVERTISE_DEMO_GUEST_SIGN_UP=false teagramd-maintenance client-config > "$TMP_DIR/client-before-migration.json"',
     'CANDIDATE_SPKI=$(jq -er',
     '[[ "$CANDIDATE_SPKI" == "$OLD_SPKI" ]]',
-    "demo_compose up -d migrate",
-    "demo_wait_migration demo_compose 'deployment migrations'",
+    "demo_run_migrations_preserving_postgres 'deployment migrations'",
     'demo_compose run --rm --no-deps teagramd-maintenance client-config > "$TMP_DIR/client.json"',
     'demo_seed_compose up -d "$CANDIDATE_SERVER"',
     'CANDIDATE_IMAGE_ID=$(demo_seed_candidate_image_id "$CANDIDATE_SERVER" "$SHA")',
@@ -1859,8 +1860,7 @@ assert_order(deploy_path, [
     'CANDIDATE_IMAGE_REF=$(demo_pull_image_by_sha "$SHA" "$IMAGE_DIGEST")',
     "demo_backup_database\n",
     'export TEAGRAM_DEMO_IMAGE_REF="$CANDIDATE_IMAGE_REF"',
-    "demo_compose up -d migrate",
-    "demo_wait_migration demo_compose 'deployment migrations'",
+    "demo_run_migrations_preserving_postgres 'deployment migrations'",
     'demo_seed_compose up -d "$CANDIDATE_SERVER"',
     'CANDIDATE_IMAGE_ID=$(demo_seed_candidate_image_id "$CANDIDATE_SERVER" "$SHA")',
     '"$SCRIPT_DIR/seed-demo.sh" --seed --endpoint "$CANDIDATE_ENDPOINT"',
@@ -1945,7 +1945,7 @@ assert_text_order(init, "init-demo.sh fresh client config after migrations", [
     'demo_prepare_tailnet_client_config',
 ], start=bootstrap_wait)
 assert_text_order(deploy, "deploy-main.sh client config after migrations", [
-    "demo_wait_migration demo_compose 'deployment migrations'",
+    "demo_run_migrations_preserving_postgres 'deployment migrations'",
     'client-config > "$TMP_DIR/client.json"',
     'and .demo.guest_sign_up == true',
     'NEW_GENERATION=$(jq -er',
@@ -2942,6 +2942,52 @@ fi
 BASH
 env TMP_DIR="$TMP_DIR" MIGRATION_FUNCTION="$MIGRATION_FUNCTION" \
   bash "$TMP_DIR/migration-wait-regression.sh"
+
+MIGRATION_ROLLOUT_FUNCTION="$TMP_DIR/demo-migrate-preserving-postgres.sh"
+sed -n '/^demo_run_migrations_preserving_postgres() {$/,/^}/p' \
+  "$SCRIPT_DIR/deploy-main.sh" > "$MIGRATION_ROLLOUT_FUNCTION"
+cat > "$TMP_DIR/migration-postgres-rollout-regression.sh" <<'BASH'
+set -Eeuo pipefail
+source "$MIGRATION_FUNCTION"
+source "$MIGRATION_ROLLOUT_FUNCTION"
+POSTGRES_ID_FILE="$TMP_DIR/postgres-id"
+POSTGRES_RUNNING_FILE="$TMP_DIR/postgres-running"
+COMPOSE_CALLS="$TMP_DIR/migration-postgres-compose-calls"
+printf '%s\n' postgres-container-original > "$POSTGRES_ID_FILE"
+printf '%s\n' true > "$POSTGRES_RUNNING_FILE"
+demo_fail() { printf 'fixture failure: %s\n' "$1" >&2; return 1; }
+demo_compose() {
+  printf '%s\n' "$*" >> "$COMPOSE_CALLS"
+  case "$*" in
+    'ps --status running -q postgres')
+      [[ "$(<"$POSTGRES_RUNNING_FILE")" == true ]] && cat "$POSTGRES_ID_FILE"
+      ;;
+    'rm -sf migrate') ;;
+    'up -d --no-deps migrate') ;;
+    'up -d migrate')
+      printf '%s\n' postgres-container-recreated > "$POSTGRES_ID_FILE"
+      ;;
+    'ps -a -q migrate') printf '%s\n' migration-container ;;
+    *) printf 'unexpected fixture Compose call: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+docker() {
+  case "$*" in
+    'inspect --format {{.State.Running}} postgres-container-original') printf '%s\n' true ;;
+    'inspect --format {{.State.Running}} postgres-container-recreated') printf '%s\n' true ;;
+    'inspect --format {{.State.Health.Status}} postgres-container-original') printf '%s\n' healthy ;;
+    'wait migration-container') printf '%s\n' 0 ;;
+    *) printf 'unexpected fixture Docker call: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+demo_run_migrations_preserving_postgres 'fixture migrations'
+[[ "$(<"$POSTGRES_ID_FILE")" == postgres-container-original ]]
+[[ "$(<"$POSTGRES_RUNNING_FILE")" == true ]]
+grep -Fxq 'up -d --no-deps migrate' "$COMPOSE_CALLS"
+BASH
+env TMP_DIR="$TMP_DIR" MIGRATION_FUNCTION="$MIGRATION_FUNCTION" \
+  MIGRATION_ROLLOUT_FUNCTION="$MIGRATION_ROLLOUT_FUNCTION" \
+  bash "$TMP_DIR/migration-postgres-rollout-regression.sh"
 
 CLEANUP_FUNCTION="$TMP_DIR/init-demo-cleanup.sh"
 COMPOSE_CALLS="$TMP_DIR/init-demo-compose-calls"

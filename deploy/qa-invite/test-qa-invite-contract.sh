@@ -147,6 +147,36 @@ jq -e '
   and .services["qa-invite-tls-edge"].image == "docker.io/library/nginx@sha256:09ab424a8c788f8d0fe3a64429f6d19dfa526885c8609b748d0943a75dcb9f8c"
   and .services["qa-invite-haproxy"].image == "docker.io/library/haproxy@sha256:51f173c6825753d9e3a888b1004a1c2cb730936cc9178730a5c555246bd161a2"
 ' "$CONTRACT_TMP/compose-hub-fallback.json" >/dev/null || fail 'Docker Hub fallback changed a pinned QA support image'
+cat > "$CONTRACT_TMP/qa-support-images.jq" <<'JQ'
+def image_identity:
+  capture("^(?<name>.+)@(?<digest>sha256:[0-9a-f]{64})$") as $image
+  | ($image.name | split("/")) as $parts
+  | (if ($parts[0] | test("[.:]")) then $parts[1:] else $parts end) as $repo_parts
+  | ($repo_parts[-1] | sub(":[^/]+$"; "")) as $last
+  | {
+      repository: (($repo_parts[0:-1] + [$last]) | join("/")),
+      digest: $image.digest
+    };
+def support_image_identities:
+  [
+    .["qa-invite-postgres"].image,
+    .["qa-invite-migrate"].image,
+    .["qa-invite-tls-edge"].image,
+    .["qa-invite-haproxy"].image
+  ] | map(image_identity);
+.services as $fallback
+| ($base[0].services | support_image_identities) == ($fallback | support_image_identities)
+JQ
+# Registry prefixes and optional tags may differ, but each outage fallback must
+# resolve to the same repository and immutable digest as the mirror image.
+jq -e --slurpfile base "$CONTRACT_TMP/compose.json" -f "$CONTRACT_TMP/qa-support-images.jq" \
+  "$CONTRACT_TMP/compose-hub-fallback.json" >/dev/null || fail 'Docker Hub fallback images differ from the mirror repositories or digests'
+jq '.services["qa-invite-postgres"].image |= sub("sha256:[0-9a-f]{64}$"; "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")' \
+  "$CONTRACT_TMP/compose.json" > "$CONTRACT_TMP/compose-mismatched-image.json"
+if jq -e --slurpfile base "$CONTRACT_TMP/compose-mismatched-image.json" \
+  -f "$CONTRACT_TMP/qa-support-images.jq" "$CONTRACT_TMP/compose-hub-fallback.json" >/dev/null; then
+  fail 'QA support image contract accepted a mirror and fallback digest mismatch'
+fi
 jq -S '.services | map_values(del(.image))' "$CONTRACT_TMP/compose.json" > "$CONTRACT_TMP/base-services.json"
 jq -S '.services | map_values(del(.image))' "$CONTRACT_TMP/compose-hub-fallback.json" > "$CONTRACT_TMP/fallback-services.json"
 cmp -s "$CONTRACT_TMP/base-services.json" "$CONTRACT_TMP/fallback-services.json" || fail 'Docker Hub fallback changed QA service configuration beyond image registry names'

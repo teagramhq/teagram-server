@@ -114,6 +114,9 @@ fi
 # Stop every public path before resetting data. The seed-only overlay never
 # starts HAProxy or edge.
 demo_compose stop edge haproxy "$ACTIVE_SERVER" turnstile-egress
+# Compose healthcheck metadata changes require a new PostgreSQL container.
+# Apply them only in this database maintenance window, after public traffic is stopped.
+demo_compose up -d --wait --wait-timeout 120 postgres
 demo_prune_deploy_backups
 demo_compose exec -T postgres dropdb -U postgres --if-exists teagram </dev/null
 demo_compose exec -T postgres createdb -U postgres teagram </dev/null
