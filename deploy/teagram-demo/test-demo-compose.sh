@@ -2059,7 +2059,11 @@ assert_text_order(forced_command, "forced-command.sh deploy lock", [
     'LOCK_PATH="$REPO/.state/deploy.lock"',
     'exec 9> "$LOCK_PATH"',
     "flock -x 9",
-    'git -C "$REPO" fetch',
+    'git -C "$REPO" diff --quiet HEAD --',
+    'if [[ "$ACTION" == server ]]; then',
+    'source "$REPO/deploy/teagram-demo/demo-common.sh"',
+    'demo_require_no_pending_postgres_config_transition',
+    '\nfi\ngit -C "$REPO" fetch',
     'git -C "$REPO" reset --hard "$SHA"',
 ])
 charlie_deploy_start = forced_command.index(
@@ -3640,6 +3644,7 @@ BASH
 
 python3 "$SCRIPT_DIR/test-validate-env.py"
 python3 "$SCRIPT_DIR/test-fragment-link-host.py"
+"$SCRIPT_DIR/test-forced-command.sh"
 if [[ "$EUID" -eq 0 ]] || sudo -n true >/dev/null 2>&1; then
   "$SCRIPT_DIR/test-identity-import.sh"
 else
