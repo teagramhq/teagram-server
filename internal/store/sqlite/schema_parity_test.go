@@ -52,10 +52,11 @@ type foreignKeyShape struct {
 }
 
 type schemaShape struct {
-	tables      map[string]map[string]columnShape
-	primaryKeys map[string][]string
-	indexes     []indexShape
-	foreignKeys []foreignKeyShape
+	tables          map[string]map[string]columnShape
+	primaryKeys     map[string][]string
+	indexes         []indexShape
+	foreignKeys     []foreignKeyShape
+	timestampFields map[string][]string
 }
 
 // SQLite does not provide equivalent access methods for these PostgreSQL indexes.
@@ -100,9 +101,14 @@ func TestEmbeddedSQLiteSchemaMatchesPostgres(t *testing.T) {
 		}
 	})
 
-	differences := compareSchemaShapes(readPostgresSchema(t, ctx, postgres), readSQLiteSchema(t, ctx, sqliteDB.reader))
+	postgresSchema := readPostgresSchema(t, ctx, postgres)
+	differences := compareSchemaShapes(postgresSchema, readSQLiteSchema(t, ctx, sqliteDB.reader))
 	if len(differences) != 0 {
 		t.Fatalf("SQLite schema differs from Postgres:\n - %s", strings.Join(differences, "\n - "))
+	}
+	timestampDifferences := compareTimestampStorage(ctx, postgresSchema, sqliteDB.reader)
+	if len(timestampDifferences) != 0 {
+		t.Fatalf("SQLite timestamp columns lack INTEGER storage checks:\n - %s", strings.Join(timestampDifferences, "\n - "))
 	}
 }
 
@@ -288,6 +294,7 @@ func TestSQLiteMigrationChainUsesPriorSidecar(t *testing.T) {
 }
 
 func TestSQLiteTimestampsRoundTripAsUnixMicroseconds(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "timestamps.db"), testKey(), Options{})
 	if err != nil {
@@ -357,6 +364,332 @@ func TestSQLiteTimestampsRoundTripAsUnixMicroseconds(t *testing.T) {
 	}
 }
 
+func TestSQLiteNullableTimestampBindingUsesIntegerStorage(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "nullable-timestamp.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `INSERT INTO users(id, kind) VALUES (1, 'bot')`); err != nil {
+		t.Fatalf("insert message owner: %v", err)
+	}
+
+	at := time.Date(2026, 12, 2, 11, 12, 13, 123456000, time.UTC)
+	value := sql.Null[time.Time]{V: at, Valid: true}
+	if _, err := db.ExecContext(ctx, `INSERT INTO messages(owner_id, local_id, peer_id, from_id, message, out, edit_date) VALUES (1, 1, 2, 1, 'timestamp probe', 1, ?)`, value); err != nil {
+		t.Fatalf("insert nullable timestamp: %v", err)
+	}
+	var storageClass string
+	var got int64
+	if err := db.QueryRowContext(ctx, `SELECT typeof(edit_date), edit_date FROM messages WHERE owner_id=1 AND local_id=1`).Scan(&storageClass, &got); err != nil {
+		t.Fatalf("read nullable timestamp: %v", err)
+	}
+	if storageClass != "integer" {
+		t.Fatalf("nullable timestamp storage class = %q, want integer", storageClass)
+	}
+	if got != at.UnixMicro() {
+		t.Fatalf("nullable timestamp = %d, want Unix microseconds %d", got, at.UnixMicro())
+	}
+
+	var inRange int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE edit_date >= ? AND edit_date < ?`, at.Add(-time.Microsecond), at.Add(time.Microsecond)).Scan(&inRange); err != nil {
+		t.Fatalf("query timestamp range: %v", err)
+	}
+	if inRange != 1 {
+		t.Fatalf("timestamp range count = %d, want 1", inRange)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE messages SET edit_date='2026-12-02T11:12:13Z' WHERE owner_id=1 AND local_id=1`); err == nil {
+		t.Fatal("messages.edit_date accepted text instead of integer microseconds")
+	} else {
+		requireErrorContains(t, err, "messages_edit_date_integer")
+	}
+}
+
+func TestSQLiteFileIDsAreNotReusedAfterCommittedDelete(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "file-id-allocation.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `INSERT INTO users(id, kind) VALUES (1, 'bot')`); err != nil {
+		t.Fatalf("insert file uploader: %v", err)
+	}
+	insertFile := func() int64 {
+		t.Helper()
+		var id int64
+		if err := db.WriteQueryRowContext(ctx, `INSERT INTO files(uploader_id, access_hash, size, mime_type, file_name) VALUES (1, 1, 1, 'application/octet-stream', 'probe') RETURNING id`).Scan(&id); err != nil {
+			t.Fatalf("insert file: %v", err)
+		}
+		return id
+	}
+	firstID := insertFile()
+	highestID := insertFile()
+	if highestID <= firstID {
+		t.Fatalf("second file id = %d, want greater than %d", highestID, firstID)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM files WHERE id=?`, highestID); err != nil {
+		t.Fatalf("delete highest committed file id %d: %v", highestID, err)
+	}
+	newID := insertFile()
+	if newID <= highestID {
+		t.Fatalf("new file id = %d, reused deleted committed id %d", newID, highestID)
+	}
+}
+
+func TestSQLiteServerAdministrationSeedAndTransactionScopeMatchPostgres(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
+	if err != nil {
+		t.Fatalf("connect to Postgres: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := postgres.Close(ctx); err != nil {
+			t.Errorf("close Postgres connection: %v", err)
+		}
+	})
+	sqliteDB, err := Open(filepath.Join(t.TempDir(), "server-administration.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sqliteDB.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	var postgresSingleton int
+	var postgresClosed bool
+	if err := postgres.QueryRow(ctx, `SELECT singleton_id, election_closed FROM server_administration`).Scan(&postgresSingleton, &postgresClosed); err != nil {
+		t.Fatalf("read seeded Postgres election: %v", err)
+	}
+	var sqliteSingleton, sqliteClosed int
+	if err := sqliteDB.QueryRowContext(ctx, `SELECT singleton_id, election_closed FROM server_administration`).Scan(&sqliteSingleton, &sqliteClosed); err != nil {
+		t.Fatalf("read seeded SQLite election: %v", err)
+	}
+	if postgresSingleton != 1 || postgresClosed || sqliteSingleton != 1 || sqliteClosed != 0 {
+		t.Fatalf("fresh election states: Postgres=(%d,%t), SQLite=(%d,%d), want (1,false) in both", postgresSingleton, postgresClosed, sqliteSingleton, sqliteClosed)
+	}
+
+	pgTx, err := postgres.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin Postgres first-user transaction: %v", err)
+	}
+	defer pgTx.Rollback(ctx) //nolint:errcheck // Rollback releases the transaction when a prior assertion fails.
+	if _, err := pgTx.Exec(ctx, `INSERT INTO users(id, phone, kind) VALUES (1, 'election-user', 'human')`); err != nil {
+		t.Fatalf("insert first Postgres human: %v", err)
+	}
+	if _, err := pgTx.Exec(ctx, `UPDATE server_administration SET administrator_user_id=1, election_closed=true WHERE singleton_id=1`); err != nil {
+		t.Fatalf("close Postgres election: %v", err)
+	}
+	if err := pgTx.Commit(ctx); err != nil {
+		t.Fatalf("commit closed Postgres election: %v", err)
+	}
+
+	sqliteTx, err := sqliteDB.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin SQLite first-user transaction: %v", err)
+	}
+	defer sqliteTx.Rollback() //nolint:errcheck // Rollback releases the transaction when a prior assertion fails.
+	if _, err := sqliteTx.ExecContext(ctx, `INSERT INTO users(id, phone, kind) VALUES (1, 'election-user', 'human')`); err != nil {
+		t.Fatalf("insert first SQLite human: %v", err)
+	}
+	if _, err := sqliteTx.ExecContext(ctx, `UPDATE server_administration SET administrator_user_id=1, election_closed=1 WHERE singleton_id=1`); err != nil {
+		t.Fatalf("close SQLite election: %v", err)
+	}
+	if err := sqliteTx.Commit(); err != nil {
+		t.Fatalf("commit closed SQLite election: %v", err)
+	}
+
+	pgOpenTx, err := postgres.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin Postgres open-election transaction: %v", err)
+	}
+	defer pgOpenTx.Rollback(ctx) //nolint:errcheck // Rollback releases the transaction when a prior assertion fails.
+	if _, err := pgOpenTx.Exec(ctx, `UPDATE server_administration SET administrator_user_id=NULL, election_closed=false WHERE singleton_id=1`); err != nil {
+		t.Fatalf("reopen Postgres election: %v", err)
+	}
+	if _, err := pgOpenTx.Exec(ctx, `INSERT INTO users(id, phone, kind) VALUES (2, 'open-election-user', 'human')`); err != nil {
+		t.Fatalf("insert human into reopened Postgres election: %v", err)
+	}
+	if err := pgOpenTx.Commit(ctx); err != nil {
+		requireErrorContains(t, err, "server administrator election is open")
+	} else {
+		t.Fatal("Postgres committed a human insert with an open election")
+	}
+
+	sqliteOpenTx, err := sqliteDB.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin SQLite open-election transaction: %v", err)
+	}
+	defer sqliteOpenTx.Rollback() //nolint:errcheck // Rollback releases the transaction when a prior assertion fails.
+	if _, err := sqliteOpenTx.ExecContext(ctx, `UPDATE server_administration SET administrator_user_id=NULL, election_closed=0 WHERE singleton_id=1`); err != nil {
+		t.Fatalf("reopen SQLite election: %v", err)
+	}
+	if _, err := sqliteOpenTx.ExecContext(ctx, `INSERT INTO users(id, phone, kind) VALUES (2, 'open-election-user', 'human')`); err != nil {
+		t.Fatalf("insert human into reopened SQLite election: %v", err)
+	}
+	if err := sqliteOpenTx.Commit(); err != nil {
+		requireErrorContains(t, err, "FOREIGN KEY constraint failed")
+	} else {
+		t.Fatal("SQLite committed a human insert with an open election")
+	}
+
+	pgLaterTx, err := postgres.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin later Postgres admin transaction: %v", err)
+	}
+	defer pgLaterTx.Rollback(ctx) //nolint:errcheck // Rollback releases the transaction when a prior assertion fails.
+	if _, err := pgLaterTx.Exec(ctx, `UPDATE server_administration SET administrator_user_id=NULL, election_closed=false WHERE singleton_id=1`); err != nil {
+		t.Fatalf("reopen Postgres election in later transaction: %v", err)
+	}
+	if _, err := pgLaterTx.Exec(ctx, `DELETE FROM server_administration WHERE singleton_id=1`); err != nil {
+		t.Fatalf("delete Postgres singleton in later transaction: %v", err)
+	}
+	if err := pgLaterTx.Commit(ctx); err != nil {
+		t.Fatalf("commit later Postgres admin transaction: %v", err)
+	}
+	sqliteLaterTx, err := sqliteDB.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin later SQLite admin transaction: %v", err)
+	}
+	defer sqliteLaterTx.Rollback() //nolint:errcheck // Rollback releases the transaction when a prior assertion fails.
+	if _, err := sqliteLaterTx.ExecContext(ctx, `UPDATE server_administration SET administrator_user_id=NULL, election_closed=0 WHERE singleton_id=1`); err != nil {
+		t.Fatalf("reopen SQLite election in later transaction: %v", err)
+	}
+	if _, err := sqliteLaterTx.ExecContext(ctx, `DELETE FROM server_administration WHERE singleton_id=1`); err != nil {
+		t.Fatalf("delete SQLite singleton in later transaction: %v", err)
+	}
+	if err := sqliteLaterTx.Commit(); err != nil {
+		t.Fatalf("commit later SQLite admin transaction: %v", err)
+	}
+}
+
+func TestSQLitePollMessageCleanupMatchesPostgres(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
+	if err != nil {
+		t.Fatalf("connect to Postgres: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := postgres.Close(ctx); err != nil {
+			t.Errorf("close Postgres connection: %v", err)
+		}
+	})
+	sqliteDB, err := Open(filepath.Join(t.TempDir(), "poll-cleanup.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sqliteDB.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	pgExec := func(query string) error {
+		_, err := postgres.Exec(ctx, query)
+		return err
+	}
+	sqliteExec := func(query string) error {
+		_, err := sqliteDB.ExecContext(ctx, query)
+		return err
+	}
+	for _, exec := range []struct {
+		name string
+		fn   func(string) error
+	}{{"Postgres", pgExec}, {"SQLite", sqliteExec}} {
+		for _, user := range []int{1, 2} {
+			query := fmt.Sprintf(`INSERT INTO users(id, phone, kind) VALUES (%d, 'poll-user-%d', 'bot')`, user, user)
+			if err := exec.fn(query); err != nil {
+				t.Fatalf("insert %s poll user %d: %v", exec.name, user, err)
+			}
+		}
+	}
+
+	for _, scenario := range []struct {
+		name      string
+		pollID    int
+		messageID int
+		deleteSQL string
+		wantPolls int
+		wantVotes int
+	}{
+		{name: "hard delete preserves canonical poll and vote", pollID: 100, messageID: 100, deleteSQL: `DELETE FROM messages WHERE owner_id=1 AND local_id=100`, wantPolls: 1, wantVotes: 1},
+		{name: "soft delete removes empty canonical poll and vote", pollID: 101, messageID: 101, deleteSQL: `UPDATE messages SET deleted=TRUE WHERE owner_id=1 AND local_id=101`},
+	} {
+		for _, exec := range []struct {
+			name string
+			fn   func(string) error
+		}{{"Postgres", pgExec}, {"SQLite", sqliteExec}} {
+			statements := []string{
+				fmt.Sprintf(`INSERT INTO polls(id, creator_id, source_local_id, question) VALUES (%d, 1, %d, %s)`, scenario.pollID, scenario.messageID, map[bool]string{true: `decode('71','hex')`, false: `X'71'`}[exec.name == "Postgres"]),
+				fmt.Sprintf(`INSERT INTO messages(owner_id, local_id, peer_id, from_id, message, out) VALUES (1, %d, 2, 1, 'poll message', FALSE)`, scenario.messageID),
+				fmt.Sprintf(`INSERT INTO poll_message_copies(owner_id, local_id, poll_id) VALUES (1, %d, %d)`, scenario.messageID, scenario.pollID),
+				fmt.Sprintf(`INSERT INTO poll_votes(poll_id, voter_id) VALUES (%d, 2)`, scenario.pollID),
+				scenario.deleteSQL,
+			}
+			for _, statement := range statements {
+				if err := exec.fn(statement); err != nil {
+					t.Fatalf("%s %s: %v", exec.name, scenario.name, err)
+				}
+			}
+		}
+	}
+
+	for _, exec := range []struct {
+		name string
+		pg   bool
+	}{{"Postgres", true}, {"SQLite", false}} {
+		for _, scenario := range []struct {
+			name      string
+			pollID    int
+			wantPolls int
+			wantVotes int
+		}{
+			{name: "hard delete", pollID: 100, wantPolls: 1, wantVotes: 1},
+			{name: "soft delete", pollID: 101},
+		} {
+			var polls, votes, copies int
+			if exec.pg {
+				err = postgres.QueryRow(ctx, `SELECT count(*) FROM polls WHERE id=$1`, scenario.pollID).Scan(&polls)
+				if err == nil {
+					err = postgres.QueryRow(ctx, `SELECT count(*) FROM poll_votes WHERE poll_id=$1`, scenario.pollID).Scan(&votes)
+				}
+				if err == nil {
+					err = postgres.QueryRow(ctx, `SELECT count(*) FROM poll_message_copies WHERE poll_id=$1`, scenario.pollID).Scan(&copies)
+				}
+			} else {
+				err = sqliteDB.QueryRowContext(ctx, `SELECT count(*) FROM polls WHERE id=?`, scenario.pollID).Scan(&polls)
+				if err == nil {
+					err = sqliteDB.QueryRowContext(ctx, `SELECT count(*) FROM poll_votes WHERE poll_id=?`, scenario.pollID).Scan(&votes)
+				}
+				if err == nil {
+					err = sqliteDB.QueryRowContext(ctx, `SELECT count(*) FROM poll_message_copies WHERE poll_id=?`, scenario.pollID).Scan(&copies)
+				}
+			}
+			if err != nil {
+				t.Fatalf("read %s %s state: %v", exec.name, scenario.name, err)
+			}
+			if polls != scenario.wantPolls || votes != scenario.wantVotes || copies != 0 {
+				t.Errorf("%s %s state = polls/votes/copies %d/%d/%d, want %d/%d/0", exec.name, scenario.name, polls, votes, copies, scenario.wantPolls, scenario.wantVotes)
+			}
+		}
+	}
+}
+
 func TestSQLiteBaselineMaintainsCoreTriggerInvariants(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "invariants.db"), testKey(), Options{})
@@ -369,7 +702,7 @@ func TestSQLiteBaselineMaintainsCoreTriggerInvariants(t *testing.T) {
 		}
 	})
 
-	if _, err := db.ExecContext(ctx, `INSERT INTO server_administration(singleton_id, election_closed) VALUES (1, 1)`); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE server_administration SET election_closed=1 WHERE singleton_id=1`); err != nil {
 		t.Fatalf("close server administration election: %v", err)
 	}
 	for _, user := range []struct {
@@ -644,7 +977,7 @@ func TestServerAdministrationDeleteClearsClosedElectionMarker(t *testing.T) {
 			t.Errorf("close SQLite store: %v", err)
 		}
 	})
-	if _, err := db.ExecContext(ctx, `INSERT INTO server_administration(singleton_id, election_closed) VALUES (1, 1)`); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE server_administration SET election_closed=1 WHERE singleton_id=1`); err != nil {
 		t.Fatalf("close server administration election: %v", err)
 	}
 	var closedCount int
@@ -736,9 +1069,7 @@ func TestSQLiteServerAdministrationConstraintIsDeferred(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin first-user transaction: %v", err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO server_administration(singleton_id, election_closed) VALUES (1, 0)`); err != nil {
-		t.Fatalf("open administrator election: %v", err)
-	}
+	defer tx.Rollback() //nolint:errcheck // Rollback releases the transaction when a prior assertion fails.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO users(id, kind) VALUES (1, 'human')`); err != nil {
 		t.Fatalf("insert first human before closing election: %v", err)
 	}
@@ -760,9 +1091,7 @@ func TestSQLiteServerAdministrationConstraintIsDeferred(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin open-election transaction: %v", err)
 	}
-	if _, err := openTx.ExecContext(ctx, `INSERT INTO server_administration(singleton_id, election_closed) VALUES (1, 0)`); err != nil {
-		t.Fatalf("open administrator election: %v", err)
-	}
+	defer openTx.Rollback() //nolint:errcheck // Rollback releases the transaction when a prior assertion fails.
 	if _, err := openTx.ExecContext(ctx, `INSERT INTO users(id, kind) VALUES (1, 'human')`); err != nil {
 		t.Fatalf("insert human for deferred guard: %v", err)
 	}
@@ -881,7 +1210,7 @@ func assertForeignKeysEnabled(t *testing.T, ctx context.Context, db *DB) {
 
 func readPostgresSchema(t *testing.T, ctx context.Context, conn *pgx.Conn) schemaShape {
 	t.Helper()
-	schema := schemaShape{tables: make(map[string]map[string]columnShape), primaryKeys: make(map[string][]string)}
+	schema := schemaShape{tables: make(map[string]map[string]columnShape), primaryKeys: make(map[string][]string), timestampFields: make(map[string][]string)}
 	rows, err := conn.Query(ctx, `SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY table_name`)
 	if err != nil {
 		t.Fatalf("list Postgres tables: %v", err)
@@ -916,6 +1245,9 @@ func readPostgresSchema(t *testing.T, ctx context.Context, conn *pgx.Conn) schem
 			t.Fatalf("unmapped Postgres column type %q (%s) at %s.%s", udtName, dataType, table, name)
 		}
 		schema.tables[table][name] = columnShape{class: class, nullable: nullable == "YES"}
+		if udtName == "timestamptz" || udtName == "timestamp" {
+			schema.timestampFields[table] = append(schema.timestampFields[table], name)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -1000,6 +1332,29 @@ func readPostgresSchema(t *testing.T, ctx context.Context, conn *pgx.Conn) schem
 	}
 	rows.Close()
 	return schema
+}
+
+func compareTimestampStorage(ctx context.Context, postgres schemaShape, sqliteDB *sql.DB) []string {
+	var differences []string
+	tables := make([]string, 0, len(postgres.timestampFields))
+	for table := range postgres.timestampFields {
+		tables = append(tables, table)
+	}
+	sort.Strings(tables)
+	for _, table := range tables {
+		var ddl string
+		if err := sqliteDB.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE type='table' AND name=?`, table).Scan(&ddl); err != nil {
+			differences = append(differences, fmt.Sprintf("%s: cannot read SQLite table definition: %v", table, err))
+			continue
+		}
+		for _, column := range postgres.timestampFields[table] {
+			pattern := regexp.MustCompile(`(?i)typeof\s*\(\s*"?` + regexp.QuoteMeta(column) + `"?\s*\)\s*=\s*'integer'`)
+			if !pattern.MatchString(ddl) {
+				differences = append(differences, table+"."+column)
+			}
+		}
+	}
+	return differences
 }
 
 func readSQLiteSchema(t *testing.T, ctx context.Context, db *sql.DB) schemaShape {

@@ -721,6 +721,7 @@ func encryptedDatabaseURI(path string, mode string) string {
 	u := url.URL{Scheme: "file", Path: path}
 	query := u.Query()
 	query.Set("mode", mode)
+	query.Set("_timefmt", "unixepoch_micro")
 	query.Set("vfs", "adiantum")
 	u.RawQuery = query.Encode()
 	return u.String()

@@ -5,8 +5,8 @@
 CREATE TABLE admin_sessions (
     session_hash BLOB NOT NULL,
     token_fingerprint BLOB NOT NULL,
-    expires_at INTEGER NOT NULL,
-    last_activity INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    expires_at INTEGER NOT NULL CONSTRAINT admin_sessions_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
+    last_activity INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT admin_sessions_last_activity_integer CHECK (last_activity IS NULL OR typeof(last_activity) = 'integer'),
     CONSTRAINT admin_sessions_pkey PRIMARY KEY (session_hash)
 );
 
@@ -18,7 +18,7 @@ CREATE TABLE admin_sticker_set_events (
     set_short_name TEXT NOT NULL,
     reason TEXT NOT NULL,
     session_fingerprint BLOB NOT NULL,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT admin_sticker_set_events_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
     CONSTRAINT admin_sticker_set_events_action_check CHECK ((action IN ('takedown', 'restore'))),
     CONSTRAINT admin_sticker_set_events_reason_check CHECK (((length(CAST(reason AS BLOB)) >= 1) AND (length(CAST(reason AS BLOB)) <= 512))),
     CONSTRAINT admin_sticker_set_events_session_fingerprint_check CHECK ((length(CAST(session_fingerprint AS BLOB)) = 32))
@@ -28,17 +28,17 @@ CREATE TABLE auth_keys (
     id INTEGER NOT NULL,
     key_value BLOB NOT NULL,
     user_id INTEGER,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    last_seen_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT auth_keys_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
+    last_seen_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT auth_keys_last_seen_at_integer CHECK (last_seen_at IS NULL OR typeof(last_seen_at) = 'integer'),
     pending_user_id INTEGER,
-    pending_started_at INTEGER,
+    pending_started_at INTEGER CONSTRAINT auth_keys_pending_started_at_integer CHECK (pending_started_at IS NULL OR typeof(pending_started_at) = 'integer'),
     device_model TEXT,
     platform TEXT,
     system_version TEXT,
     api_id INTEGER,
     app_version TEXT,
     ip TEXT,
-    ever_bound_at INTEGER,
+    ever_bound_at INTEGER CONSTRAINT auth_keys_ever_bound_at_integer CHECK (ever_bound_at IS NULL OR typeof(ever_bound_at) = 'integer'),
     user_kind TEXT GENERATED ALWAYS AS ('human') STORED,
     pending_user_kind TEXT GENERATED ALWAYS AS ('human') STORED,
     CONSTRAINT auth_keys_pkey PRIMARY KEY (id),
@@ -56,7 +56,7 @@ CREATE TABLE auth_keys (
 CREATE TABLE blocked_users (
     blocker_id INTEGER NOT NULL,
     blocked_id INTEGER NOT NULL,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT blocked_users_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
     CONSTRAINT blocked_users_pkey PRIMARY KEY (blocker_id, blocked_id),
     CONSTRAINT blocked_users_blocked_id_fkey FOREIGN KEY (blocked_id) REFERENCES users(id),
     CONSTRAINT blocked_users_blocker_id_fkey FOREIGN KEY (blocker_id) REFERENCES users(id),
@@ -67,8 +67,8 @@ CREATE TABLE bot_tokens (
     user_id INTEGER NOT NULL,
     user_kind TEXT GENERATED ALWAYS AS ('bot') STORED,
     token_hash BLOB,
-    issued_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    revoked_at INTEGER,
+    issued_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT bot_tokens_issued_at_integer CHECK (issued_at IS NULL OR typeof(issued_at) = 'integer'),
+    revoked_at INTEGER CONSTRAINT bot_tokens_revoked_at_integer CHECK (revoked_at IS NULL OR typeof(revoked_at) = 'integer'),
     update_offset INTEGER DEFAULT 0 NOT NULL,
     poll_generation INTEGER DEFAULT 0 NOT NULL,
     CONSTRAINT bot_tokens_pkey PRIMARY KEY (user_id),
@@ -85,7 +85,7 @@ CREATE TABLE browser_acceptance_binding_evidence (
     epoch INTEGER NOT NULL,
     additions INTEGER NOT NULL,
     removals INTEGER NOT NULL,
-    last_added_created_at INTEGER,
+    last_added_created_at INTEGER CONSTRAINT browser_acceptance_binding_evidence_last_added_created_at_integer CHECK (last_added_created_at IS NULL OR typeof(last_added_created_at) = 'integer'),
     CONSTRAINT browser_acceptance_binding_evidence_pkey PRIMARY KEY (user_id),
     CONSTRAINT browser_acceptance_binding_evidence_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
     CONSTRAINT browser_acceptance_binding_evidence_additions_check CHECK ((additions >= 0)),
@@ -110,7 +110,7 @@ CREATE TABLE channel_available_reactions (
 CREATE TABLE channel_deletion_jobs (
     channel_id INTEGER NOT NULL,
     post_cursor INTEGER DEFAULT 0 NOT NULL,
-    posts_tombstoned_at INTEGER,
+    posts_tombstoned_at INTEGER CONSTRAINT channel_deletion_jobs_posts_tombstoned_at_integer CHECK (posts_tombstoned_at IS NULL OR typeof(posts_tombstoned_at) = 'integer'),
     CONSTRAINT channel_deletion_jobs_pkey PRIMARY KEY (channel_id),
     CONSTRAINT channel_deletion_jobs_channel_id_fkey FOREIGN KEY (channel_id) REFERENCES channels(id),
     CONSTRAINT channel_deletion_jobs_post_cursor_check CHECK ((post_cursor >= 0))
@@ -129,8 +129,8 @@ CREATE TABLE channel_invites (
     hash TEXT NOT NULL,
     channel_id INTEGER NOT NULL,
     creator_id INTEGER NOT NULL,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    revoked_at INTEGER,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT channel_invites_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
+    revoked_at INTEGER CONSTRAINT channel_invites_revoked_at_integer CHECK (revoked_at IS NULL OR typeof(revoked_at) = 'integer'),
     CONSTRAINT channel_invites_pkey PRIMARY KEY (hash),
     CONSTRAINT channel_invites_channel_id_fkey FOREIGN KEY (channel_id) REFERENCES channels(id),
     CONSTRAINT channel_invites_creator_id_fkey FOREIGN KEY (creator_id) REFERENCES users(id)
@@ -141,7 +141,7 @@ CREATE TABLE channel_message_reactions (
     local_id INTEGER NOT NULL,
     reactor_id INTEGER NOT NULL,
     reaction TEXT NOT NULL,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT channel_message_reactions_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
     CONSTRAINT channel_message_reactions_pkey PRIMARY KEY (channel_id, local_id, reactor_id),
     CONSTRAINT channel_message_reactions_channel_id_local_id_fkey FOREIGN KEY (channel_id, local_id) REFERENCES channel_messages(channel_id, local_id) ON DELETE CASCADE,
     CONSTRAINT channel_message_reactions_reaction_check CHECK (((length(reaction) >= 1) AND (length(reaction) <= 32)))
@@ -151,9 +151,9 @@ CREATE TABLE channel_messages (
     channel_id INTEGER NOT NULL,
     local_id INTEGER NOT NULL,
     from_id INTEGER NOT NULL,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT channel_messages_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
     message TEXT NOT NULL,
-    edit_date INTEGER,
+    edit_date INTEGER CONSTRAINT channel_messages_edit_date_integer CHECK (edit_date IS NULL OR typeof(edit_date) = 'integer'),
     deleted INTEGER DEFAULT 0 NOT NULL,
     random_id INTEGER DEFAULT 0 NOT NULL,
     file_id INTEGER,
@@ -163,7 +163,7 @@ CREATE TABLE channel_messages (
     grouped_id INTEGER,
     post_author TEXT,
     ttl_period INTEGER DEFAULT 0 NOT NULL,
-    expires_at INTEGER,
+    expires_at INTEGER CONSTRAINT channel_messages_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     entities TEXT,
     sticker_document_id INTEGER,
     CONSTRAINT channel_messages_pkey PRIMARY KEY (channel_id, local_id),
@@ -184,10 +184,10 @@ CREATE TABLE channel_participants (
     channel_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
     role INTEGER DEFAULT 0 NOT NULL,
-    banned_until INTEGER,
+    banned_until INTEGER CONSTRAINT channel_participants_banned_until_integer CHECK (banned_until IS NULL OR typeof(banned_until) = 'integer'),
     join_pts INTEGER DEFAULT 0 NOT NULL,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    last_post_at INTEGER,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT channel_participants_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
+    last_post_at INTEGER CONSTRAINT channel_participants_last_post_at_integer CHECK (last_post_at IS NULL OR typeof(last_post_at) = 'integer'),
     admin_change_info INTEGER DEFAULT 0 NOT NULL,
     available_min_id INTEGER DEFAULT 0 NOT NULL,
     CONSTRAINT channel_participants_pkey PRIMARY KEY (channel_id, user_id),
@@ -209,7 +209,7 @@ CREATE TABLE channel_poll_messages (
 CREATE TABLE channel_post_markers (
     channel_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
-    last_post_at INTEGER NOT NULL,
+    last_post_at INTEGER NOT NULL CONSTRAINT channel_post_markers_last_post_at_integer CHECK (last_post_at IS NULL OR typeof(last_post_at) = 'integer'),
     CONSTRAINT channel_post_markers_pkey PRIMARY KEY (channel_id, user_id),
     CONSTRAINT channel_post_markers_channel_id_fkey FOREIGN KEY (channel_id) REFERENCES channels(id),
     CONSTRAINT channel_post_markers_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id)
@@ -253,14 +253,14 @@ CREATE TABLE channel_state (
     channel_id INTEGER NOT NULL,
     pts INTEGER DEFAULT 0 NOT NULL,
     next_local_id INTEGER DEFAULT 1 NOT NULL,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT channel_state_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
     CONSTRAINT channel_state_pkey PRIMARY KEY (channel_id),
     CONSTRAINT channel_state_channel_id_fkey FOREIGN KEY (channel_id) REFERENCES channels(id)
 );
 
 CREATE TABLE channel_username_changes (
     channel_id INTEGER NOT NULL,
-    changed_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    changed_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT channel_username_changes_changed_at_integer CHECK (changed_at IS NULL OR typeof(changed_at) = 'integer'),
     CONSTRAINT channel_username_changes_pkey PRIMARY KEY (channel_id, changed_at),
     CONSTRAINT channel_username_changes_channel_id_fkey FOREIGN KEY (channel_id) REFERENCES channels(id)
 );
@@ -272,7 +272,7 @@ CREATE TABLE channels (
     creator_id INTEGER NOT NULL,
     megagroup INTEGER DEFAULT 0 NOT NULL,
     version INTEGER DEFAULT 1 NOT NULL,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT channels_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
     pinned_message_id INTEGER,
     username TEXT,
     title_tsv TEXT,
@@ -280,7 +280,7 @@ CREATE TABLE channels (
     default_banned_rights TEXT DEFAULT '[]' NOT NULL,
     slowmode_seconds INTEGER DEFAULT 0 NOT NULL,
     pre_history_hidden INTEGER DEFAULT 0 NOT NULL,
-    deleted_at INTEGER,
+    deleted_at INTEGER CONSTRAINT channels_deleted_at_integer CHECK (deleted_at IS NULL OR typeof(deleted_at) = 'integer'),
     signatures INTEGER DEFAULT 0 NOT NULL,
     ttl_period INTEGER DEFAULT 0 NOT NULL,
     current_photo_file_id INTEGER,
@@ -351,7 +351,7 @@ CREATE TABLE chat_participants (
     chat_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
     inviter_id INTEGER NOT NULL,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT chat_participants_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
     is_admin INTEGER DEFAULT 0 NOT NULL,
     CONSTRAINT chat_participants_pkey PRIMARY KEY (chat_id, user_id),
     CONSTRAINT chat_participants_chat_id_fkey FOREIGN KEY (chat_id) REFERENCES chats(id),
@@ -362,8 +362,8 @@ CREATE TABLE chat_read_receipts (
     chat_id INTEGER NOT NULL,
     fanout_id INTEGER NOT NULL,
     reader_id INTEGER NOT NULL,
-    sent_at INTEGER NOT NULL,
-    read_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    sent_at INTEGER NOT NULL CONSTRAINT chat_read_receipts_sent_at_integer CHECK (sent_at IS NULL OR typeof(sent_at) = 'integer'),
+    read_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT chat_read_receipts_read_at_integer CHECK (read_at IS NULL OR typeof(read_at) = 'integer'),
     CONSTRAINT chat_read_receipts_pkey PRIMARY KEY (chat_id, fanout_id, reader_id),
     CONSTRAINT chat_read_receipts_reader_id_fkey FOREIGN KEY (reader_id) REFERENCES users(id) ON DELETE CASCADE,
     CONSTRAINT chat_read_receipts_fanout_id_check CHECK ((fanout_id <> 0))
@@ -373,8 +373,8 @@ CREATE TABLE chat_removal_client_state (
     owner_id INTEGER NOT NULL,
     chat_id INTEGER NOT NULL,
     auth_key_id INTEGER NOT NULL,
-    delivered_at INTEGER NOT NULL,
-    acknowledged_at INTEGER,
+    delivered_at INTEGER NOT NULL CONSTRAINT chat_removal_client_state_delivered_at_integer CHECK (delivered_at IS NULL OR typeof(delivered_at) = 'integer'),
+    acknowledged_at INTEGER CONSTRAINT chat_removal_client_state_acknowledged_at_integer CHECK (acknowledged_at IS NULL OR typeof(acknowledged_at) = 'integer'),
     difference_state_pts INTEGER,
     difference_state_qts INTEGER,
     difference_state_date INTEGER,
@@ -417,7 +417,7 @@ CREATE TABLE chats (
     title TEXT NOT NULL,
     creator_id INTEGER NOT NULL,
     version INTEGER DEFAULT 1 NOT NULL,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT chats_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
     pinned_message_id INTEGER,
     default_banned_rights TEXT DEFAULT '[]' NOT NULL,
     ttl_period INTEGER DEFAULT 0 NOT NULL,
@@ -434,7 +434,7 @@ CREATE TABLE cloud_draft_sync (
     owner_id INTEGER NOT NULL,
     peer_type INTEGER NOT NULL,
     peer_id INTEGER NOT NULL,
-    changed_at INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL CONSTRAINT cloud_draft_sync_changed_at_integer CHECK (changed_at IS NULL OR typeof(changed_at) = 'integer'),
     CONSTRAINT cloud_draft_sync_pkey PRIMARY KEY (owner_id, peer_type, peer_id),
     CONSTRAINT cloud_draft_sync_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
     CONSTRAINT cloud_draft_sync_peer CHECK ((((peer_type >= 1) AND (peer_type <= 3)) AND (peer_id > 0)))
@@ -447,7 +447,7 @@ CREATE TABLE cloud_drafts (
     message TEXT NOT NULL,
     no_webpage INTEGER DEFAULT 0 NOT NULL,
     reply_to_msg_id INTEGER,
-    updated_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL CONSTRAINT cloud_drafts_updated_at_integer CHECK (updated_at IS NULL OR typeof(updated_at) = 'integer'),
     CONSTRAINT cloud_drafts_pkey PRIMARY KEY (owner_id, peer_type, peer_id),
     CONSTRAINT cloud_drafts_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
     CONSTRAINT cloud_drafts_peer CHECK ((((peer_type >= 1) AND (peer_type <= 3)) AND (peer_id > 0))),
@@ -480,7 +480,7 @@ CREATE TABLE encrypted_events (
     chat_id INTEGER NOT NULL,
     random_id INTEGER NOT NULL,
     bytes BLOB NOT NULL,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT encrypted_events_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
     CONSTRAINT encrypted_events_owner_id_random_id_key UNIQUE (owner_id, random_id),
     CONSTRAINT encrypted_events_pkey PRIMARY KEY (owner_id, qts),
     CONSTRAINT encrypted_events_chat_id_fkey FOREIGN KEY (chat_id) REFERENCES secret_chats(id),
@@ -490,7 +490,7 @@ CREATE TABLE encrypted_events (
 CREATE TABLE encrypted_send_answers (
     recipient_id INTEGER NOT NULL,
     random_id INTEGER NOT NULL,
-    date INTEGER NOT NULL,
+    date INTEGER NOT NULL CONSTRAINT encrypted_send_answers_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
     CONSTRAINT encrypted_send_answers_pkey PRIMARY KEY (recipient_id, random_id),
     CONSTRAINT encrypted_send_answers_recipient_id_fkey FOREIGN KEY (recipient_id) REFERENCES users(id)
 );
@@ -585,21 +585,21 @@ CREATE TABLE erasure_stream_counter (
 CREATE TABLE file_upload_grants (
     file_id INTEGER NOT NULL,
     owner_id INTEGER NOT NULL,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT file_upload_grants_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
     CONSTRAINT file_upload_grants_pkey PRIMARY KEY (file_id),
     CONSTRAINT file_upload_grants_file_id_fkey FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE,
     CONSTRAINT file_upload_grants_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
 CREATE TABLE files (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     uploader_id INTEGER NOT NULL,
     access_hash INTEGER NOT NULL,
     size INTEGER NOT NULL,
     mime_type TEXT NOT NULL,
     file_name TEXT NOT NULL,
     stored INTEGER DEFAULT 0 NOT NULL,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT files_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
     subtype_rights TEXT,
     media_kind TEXT DEFAULT 'document' NOT NULL,
     width INTEGER,
@@ -624,9 +624,9 @@ CREATE TABLE fleet_process_snapshots (
     generation TEXT NOT NULL,
     replica_id TEXT,
     version TEXT DEFAULT '' NOT NULL,
-    process_started_at INTEGER NOT NULL,
-    heartbeat_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
+    process_started_at INTEGER NOT NULL CONSTRAINT fleet_process_snapshots_process_started_at_integer CHECK (process_started_at IS NULL OR typeof(process_started_at) = 'integer'),
+    heartbeat_at INTEGER NOT NULL CONSTRAINT fleet_process_snapshots_heartbeat_at_integer CHECK (heartbeat_at IS NULL OR typeof(heartbeat_at) = 'integer'),
+    expires_at INTEGER NOT NULL CONSTRAINT fleet_process_snapshots_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     connections INTEGER NOT NULL,
     sessions INTEGER NOT NULL,
     accounts_complete INTEGER NOT NULL,
@@ -695,7 +695,7 @@ CREATE TABLE language_catalog_packs (
     source_sha256 BLOB NOT NULL,
     source_notice TEXT NOT NULL,
     attribution TEXT NOT NULL,
-    updated_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    updated_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT language_catalog_packs_updated_at_integer CHECK (updated_at IS NULL OR typeof(updated_at) = 'integer'),
     CONSTRAINT language_catalog_packs_pkey PRIMARY KEY (lang_pack, lang_code),
     CONSTRAINT language_catalog_packs_current_content_sha256_check CHECK ((length(CAST(current_content_sha256 AS BLOB)) = 32)),
     CONSTRAINT language_catalog_packs_current_manifest_sha256_check CHECK ((length(CAST(current_manifest_sha256 AS BLOB)) = 32)),
@@ -716,7 +716,7 @@ CREATE TABLE language_catalog_publication_audit (
     manifest_sha256 BLOB NOT NULL,
     validator_result TEXT NOT NULL,
     os_user TEXT NOT NULL,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT language_catalog_publication_audit_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
     CONSTRAINT language_catalog_publication_audit_content_sha256_check CHECK ((length(CAST(content_sha256 AS BLOB)) = 32)),
     CONSTRAINT language_catalog_publication_audit_manifest_sha256_check CHECK ((length(CAST(manifest_sha256 AS BLOB)) = 32)),
     CONSTRAINT language_catalog_publication_audit_new_version_check CHECK ((new_version > 0)),
@@ -748,7 +748,7 @@ CREATE TABLE language_catalog_versions (
     source_sha256 BLOB NOT NULL,
     source_notice TEXT NOT NULL,
     attribution TEXT NOT NULL,
-    published_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    published_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT language_catalog_versions_published_at_integer CHECK (published_at IS NULL OR typeof(published_at) = 'integer'),
     CONSTRAINT language_catalog_versions_pkey PRIMARY KEY (lang_pack, lang_code, version),
     CONSTRAINT language_catalog_versions_content_sha256_check CHECK ((length(CAST(content_sha256 AS BLOB)) = 32)),
     CONSTRAINT language_catalog_versions_manifest_sha256_check CHECK ((length(CAST(manifest_sha256 AS BLOB)) = 32)),
@@ -781,9 +781,9 @@ CREATE TABLE message_delete_receipts (
     epoch INTEGER,
     stream_id BLOB,
     "position" INTEGER,
-    confirmed_at INTEGER,
-    local_completed_at INTEGER,
-    retain_until INTEGER,
+    confirmed_at INTEGER CONSTRAINT message_delete_receipts_confirmed_at_integer CHECK (confirmed_at IS NULL OR typeof(confirmed_at) = 'integer'),
+    local_completed_at INTEGER CONSTRAINT message_delete_receipts_local_completed_at_integer CHECK (local_completed_at IS NULL OR typeof(local_completed_at) = 'integer'),
+    retain_until INTEGER CONSTRAINT message_delete_receipts_retain_until_integer CHECK (retain_until IS NULL OR typeof(retain_until) = 'integer'),
     CONSTRAINT message_delete_receipts_key_unique UNIQUE (receipt_key),
     CONSTRAINT message_delete_receipts_pkey PRIMARY KEY (owner_id, auth_key_id, session_id, msg_id),
     CONSTRAINT message_delete_receipts_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -813,7 +813,7 @@ CREATE TABLE message_reactions (
     local_id INTEGER NOT NULL,
     reactor_id INTEGER NOT NULL,
     reaction TEXT NOT NULL,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT message_reactions_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
     CONSTRAINT message_reactions_pk PRIMARY KEY (owner_id, local_id, reactor_id)
 );
 
@@ -850,10 +850,10 @@ CREATE TABLE messages (
     local_id INTEGER NOT NULL,
     peer_id INTEGER NOT NULL,
     from_id INTEGER NOT NULL,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT messages_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
     message TEXT NOT NULL,
     "out" INTEGER NOT NULL,
-    edit_date INTEGER,
+    edit_date INTEGER CONSTRAINT messages_edit_date_integer CHECK (edit_date IS NULL OR typeof(edit_date) = 'integer'),
     deleted INTEGER DEFAULT 0 NOT NULL,
     random_id INTEGER DEFAULT 0 NOT NULL,
     peer_local_id INTEGER DEFAULT 0 NOT NULL,
@@ -864,7 +864,7 @@ CREATE TABLE messages (
     file_id INTEGER DEFAULT 0 NOT NULL,
     reply_to_msg_id INTEGER,
     fwd_from_id INTEGER,
-    fwd_date INTEGER,
+    fwd_date INTEGER CONSTRAINT messages_fwd_date_integer CHECK (fwd_date IS NULL OR typeof(fwd_date) = 'integer'),
     fwd_channel_id INTEGER,
     fwd_channel_post INTEGER,
     message_tsv TEXT,
@@ -872,7 +872,7 @@ CREATE TABLE messages (
     grouped_id INTEGER,
     fwd_post_author TEXT,
     ttl_period INTEGER DEFAULT 0 NOT NULL,
-    expires_at INTEGER,
+    expires_at INTEGER CONSTRAINT messages_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     entities TEXT,
     sticker_document_id INTEGER,
     CONSTRAINT messages_pkey PRIMARY KEY (owner_id, local_id),
@@ -883,13 +883,13 @@ CREATE TABLE messages (
 CREATE TABLE notify_settings_difference_cursors (
     auth_key_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
-    cutoff INTEGER NOT NULL,
+    cutoff INTEGER NOT NULL CONSTRAINT notify_settings_difference_cursors_cutoff_integer CHECK (cutoff IS NULL OR typeof(cutoff) = 'integer'),
     resume_date INTEGER NOT NULL,
-    secret_chat_resume_at INTEGER CONSTRAINT notify_settings_difference_curso_secret_chat_resume_at_not_null NOT NULL,
+    secret_chat_resume_at INTEGER CONSTRAINT notify_settings_difference_curso_secret_chat_resume_at_not_null NOT NULL CONSTRAINT notify_settings_difference_cursors_secret_chat_resume_at_integer CHECK (secret_chat_resume_at IS NULL OR typeof(secret_chat_resume_at) = 'integer'),
     secret_chat_resume_id INTEGER,
     secret_chat_acknowledged TEXT DEFAULT '[]' CONSTRAINT notify_settings_difference_cu_secret_chat_acknowledged_not_null NOT NULL,
     secret_chat_issued TEXT DEFAULT '[]' NOT NULL,
-    last_changed_at INTEGER NOT NULL,
+    last_changed_at INTEGER NOT NULL CONSTRAINT notify_settings_difference_cursors_last_changed_at_integer CHECK (last_changed_at IS NULL OR typeof(last_changed_at) = 'integer'),
     last_scope INTEGER NOT NULL,
     last_peer_type INTEGER NOT NULL,
     last_peer_id INTEGER NOT NULL,
@@ -927,10 +927,10 @@ CREATE TABLE phone_codes (
     phone TEXT NOT NULL,
     code_hash TEXT NOT NULL,
     code TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CONSTRAINT phone_codes_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     attempts INTEGER DEFAULT 0 NOT NULL,
-    consumed_at INTEGER,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    consumed_at INTEGER CONSTRAINT phone_codes_consumed_at_integer CHECK (consumed_at IS NULL OR typeof(consumed_at) = 'integer'),
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT phone_codes_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
     id INTEGER NOT NULL,
     turnstile_action TEXT,
     turnstile_auth_key_id INTEGER,
@@ -940,7 +940,7 @@ CREATE TABLE phone_codes (
 CREATE TABLE phone_lookups (
     caller_id INTEGER NOT NULL,
     phone TEXT NOT NULL,
-    looked_up_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    looked_up_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT phone_lookups_looked_up_at_integer CHECK (looked_up_at IS NULL OR typeof(looked_up_at) = 'integer'),
     CONSTRAINT phone_lookups_pkey PRIMARY KEY (caller_id, phone, looked_up_at),
     CONSTRAINT phone_lookups_caller_id_fkey FOREIGN KEY (caller_id) REFERENCES users(id)
 );
@@ -1002,7 +1002,7 @@ CREATE TABLE poll_vote_options (
 CREATE TABLE poll_votes (
     poll_id INTEGER NOT NULL,
     voter_id INTEGER NOT NULL,
-    first_voted_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    first_voted_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT poll_votes_first_voted_at_integer CHECK (first_voted_at IS NULL OR typeof(first_voted_at) = 'integer'),
     CONSTRAINT poll_votes_pkey PRIMARY KEY (poll_id, voter_id),
     CONSTRAINT poll_votes_poll_id_fkey FOREIGN KEY (poll_id) REFERENCES polls(id) ON DELETE CASCADE,
     CONSTRAINT poll_votes_voter_id_fkey FOREIGN KEY (voter_id) REFERENCES users(id) ON DELETE CASCADE
@@ -1020,9 +1020,9 @@ CREATE TABLE polls (
     shuffle_answers INTEGER DEFAULT 0 NOT NULL,
     revoting_disabled INTEGER DEFAULT 0 NOT NULL,
     closed INTEGER DEFAULT 0 NOT NULL,
-    close_date INTEGER,
+    close_date INTEGER CONSTRAINT polls_close_date_integer CHECK (close_date IS NULL OR typeof(close_date) = 'integer'),
     solution BLOB,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT polls_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
     description_entities TEXT DEFAULT '{"version": 1, "entities": []}' NOT NULL,
     CONSTRAINT polls_pkey PRIMARY KEY (id),
     CONSTRAINT polls_creator_id_fkey FOREIGN KEY (creator_id) REFERENCES users(id),
@@ -1040,7 +1040,7 @@ CREATE TABLE profile_delete_operation (
     target_file_id INTEGER,
     client_file_id INTEGER,
     clear_revision INTEGER,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT profile_delete_operation_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
     CONSTRAINT profile_delete_operation_operation_key_key UNIQUE (operation_key),
     CONSTRAINT profile_delete_operation_pkey PRIMARY KEY (user_id, auth_key_id, session_id, msg_id),
     CONSTRAINT profile_delete_operation_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -1067,8 +1067,8 @@ CREATE TABLE profile_upload_receipt (
     part_count INTEGER NOT NULL,
     payload_digest BLOB NOT NULL,
     media_mode TEXT NOT NULL,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    updated_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT profile_upload_receipt_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
+    updated_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT profile_upload_receipt_updated_at_integer CHECK (updated_at IS NULL OR typeof(updated_at) = 'integer'),
     CONSTRAINT profile_upload_receipt_pkey PRIMARY KEY (user_id, client_file_id),
     CONSTRAINT profile_upload_receipt_file_owned_by_owner FOREIGN KEY (file_id, user_id) REFERENCES files(id, uploader_id) ON DELETE NO ACTION,
     CONSTRAINT profile_upload_receipt_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -1082,23 +1082,23 @@ CREATE TABLE profile_upload_receipt (
 CREATE TABLE public_send_code_ip_calls (
     ip_key TEXT NOT NULL,
     token_count INTEGER NOT NULL,
-    window_start INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    expires_at INTEGER NOT NULL,
+    window_start INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT public_send_code_ip_calls_window_start_integer CHECK (window_start IS NULL OR typeof(window_start) = 'integer'),
+    expires_at INTEGER NOT NULL CONSTRAINT public_send_code_ip_calls_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     CONSTRAINT public_send_code_ip_calls_pkey PRIMARY KEY (ip_key)
 );
 
 CREATE TABLE public_send_code_ip_phones (
     ip_key TEXT NOT NULL,
     phone TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CONSTRAINT public_send_code_ip_phones_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     CONSTRAINT public_send_code_ip_phones_pkey PRIMARY KEY (ip_key, phone)
 );
 
 CREATE TABLE public_sign_in_fail_calls (
     ip_key TEXT NOT NULL,
     token_count INTEGER NOT NULL,
-    window_start INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    expires_at INTEGER NOT NULL,
+    window_start INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT public_sign_in_fail_calls_window_start_integer CHECK (window_start IS NULL OR typeof(window_start) = 'integer'),
+    expires_at INTEGER NOT NULL CONSTRAINT public_sign_in_fail_calls_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     CONSTRAINT public_sign_in_fail_calls_pkey PRIMARY KEY (ip_key)
 );
 
@@ -1106,8 +1106,8 @@ CREATE TABLE rate_limits (
     subject_id INTEGER NOT NULL,
     surface TEXT NOT NULL,
     token_count INTEGER DEFAULT 0 NOT NULL,
-    window_start INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    expires_at INTEGER NOT NULL,
+    window_start INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT rate_limits_window_start_integer CHECK (window_start IS NULL OR typeof(window_start) = 'integer'),
+    expires_at INTEGER NOT NULL CONSTRAINT rate_limits_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     CONSTRAINT rate_limits_pkey PRIMARY KEY (subject_id, surface)
 );
 
@@ -1115,11 +1115,11 @@ CREATE TABLE registration_invites (
     id INTEGER PRIMARY KEY,
     handle TEXT,
     secret_digest BLOB NOT NULL,
-    issued_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    expires_at INTEGER NOT NULL,
+    issued_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT registration_invites_issued_at_integer CHECK (issued_at IS NULL OR typeof(issued_at) = 'integer'),
+    expires_at INTEGER NOT NULL CONSTRAINT registration_invites_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     state TEXT DEFAULT 'issued' NOT NULL,
-    consumed_at INTEGER,
-    revoked_at INTEGER,
+    consumed_at INTEGER CONSTRAINT registration_invites_consumed_at_integer CHECK (consumed_at IS NULL OR typeof(consumed_at) = 'integer'),
+    revoked_at INTEGER CONSTRAINT registration_invites_revoked_at_integer CHECK (revoked_at IS NULL OR typeof(revoked_at) = 'integer'),
     inviter_user_id INTEGER,
     consumed_by_user_id INTEGER,
     CONSTRAINT registration_invites_consumed_by_user_id_fkey FOREIGN KEY (consumed_by_user_id) REFERENCES users(id),
@@ -1136,7 +1136,7 @@ CREATE TABLE registration_invites (
 CREATE TABLE saved_gifs (
     owner_id INTEGER NOT NULL,
     file_id INTEGER NOT NULL,
-    saved_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    saved_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT saved_gifs_saved_at_integer CHECK (saved_at IS NULL OR typeof(saved_at) = 'integer'),
     CONSTRAINT saved_gifs_pkey PRIMARY KEY (owner_id, file_id),
     CONSTRAINT saved_gifs_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -1150,7 +1150,7 @@ CREATE TABLE secret_chats (
     g_a BLOB,
     g_a_or_b BLOB,
     key_fingerprint INTEGER,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT secret_chats_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
     random_id INTEGER DEFAULT 0 NOT NULL,
     withheld INTEGER DEFAULT 0 NOT NULL,
     CONSTRAINT secret_chats_pkey PRIMARY KEY (id),
@@ -1162,15 +1162,15 @@ CREATE TABLE secret_chats (
 CREATE TABLE send_code_ip_calls (
     ip_key TEXT NOT NULL,
     token_count INTEGER NOT NULL,
-    window_start INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    expires_at INTEGER NOT NULL,
+    window_start INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT send_code_ip_calls_window_start_integer CHECK (window_start IS NULL OR typeof(window_start) = 'integer'),
+    expires_at INTEGER NOT NULL CONSTRAINT send_code_ip_calls_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     CONSTRAINT send_code_ip_calls_pkey PRIMARY KEY (ip_key)
 );
 
 CREATE TABLE send_code_ip_phones (
     ip_key TEXT NOT NULL,
     phone TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CONSTRAINT send_code_ip_phones_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     CONSTRAINT send_code_ip_phones_pkey PRIMARY KEY (ip_key, phone)
 );
 
@@ -1189,7 +1189,7 @@ CREATE TABLE server_limit_leases (
     lease_id BLOB NOT NULL,
     subject_id INTEGER NOT NULL,
     surface TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CONSTRAINT server_limit_leases_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     CONSTRAINT server_limit_leases_pkey PRIMARY KEY (lease_id),
     CONSTRAINT server_limit_leases_lease_id_check CHECK ((length(CAST(lease_id AS BLOB)) = 16))
 );
@@ -1197,8 +1197,8 @@ CREATE TABLE server_limit_leases (
 CREATE TABLE sign_in_fail_calls (
     ip_key TEXT NOT NULL,
     token_count INTEGER NOT NULL,
-    window_start INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    expires_at INTEGER NOT NULL,
+    window_start INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT sign_in_fail_calls_window_start_integer CHECK (window_start IS NULL OR typeof(window_start) = 'integer'),
+    expires_at INTEGER NOT NULL CONSTRAINT sign_in_fail_calls_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     CONSTRAINT sign_in_fail_calls_pkey PRIMARY KEY (ip_key)
 );
 
@@ -1208,7 +1208,7 @@ CREATE TABLE srp_challenges (
     user_id INTEGER NOT NULL,
     b_secret BLOB NOT NULL,
     b_public BLOB NOT NULL,
-    expires_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CONSTRAINT srp_challenges_expires_at_integer CHECK (expires_at IS NULL OR typeof(expires_at) = 'integer'),
     CONSTRAINT srp_challenges_auth_key_id_user_id_key UNIQUE (auth_key_id, user_id),
     CONSTRAINT srp_challenges_pkey PRIMARY KEY (srp_id),
     CONSTRAINT srp_challenges_auth_key_id_fkey FOREIGN KEY (auth_key_id) REFERENCES auth_keys(id) ON DELETE CASCADE,
@@ -1220,7 +1220,7 @@ CREATE TABLE update_state (
     user_id INTEGER NOT NULL,
     pts INTEGER DEFAULT 0 NOT NULL,
     seq INTEGER DEFAULT 0 NOT NULL,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT update_state_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
     next_local_id INTEGER DEFAULT 1 NOT NULL,
     qts INTEGER DEFAULT 0 NOT NULL,
     CONSTRAINT update_state_pkey PRIMARY KEY (user_id),
@@ -1231,7 +1231,7 @@ CREATE TABLE upload_parts (
     user_id INTEGER NOT NULL,
     file_id INTEGER NOT NULL,
     part_index INTEGER NOT NULL,
-    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    date INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT upload_parts_date_integer CHECK (date IS NULL OR typeof(date) = 'integer'),
     size INTEGER DEFAULT 0 NOT NULL,
     blob_key TEXT DEFAULT '' NOT NULL,
     CONSTRAINT upload_parts_pkey PRIMARY KEY (user_id, file_id, part_index),
@@ -1286,7 +1286,7 @@ CREATE TABLE user_created_sticker_sets (
     item_count INTEGER NOT NULL,
     set_hash INTEGER DEFAULT 1 NOT NULL,
     is_live INTEGER DEFAULT 1 NOT NULL,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT user_created_sticker_sets_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
     thumb_file_id INTEGER,
     thumb_format TEXT,
     thumb_size INTEGER,
@@ -1344,8 +1344,8 @@ CREATE TABLE user_dialog_filter_peers (
 CREATE TABLE user_dialog_filter_state (
     owner_id INTEGER NOT NULL,
     order_ids TEXT DEFAULT '[0]' NOT NULL,
-    changed_at INTEGER,
-    defaults_seeded_at INTEGER,
+    changed_at INTEGER CONSTRAINT user_dialog_filter_state_changed_at_integer CHECK (changed_at IS NULL OR typeof(changed_at) = 'integer'),
+    defaults_seeded_at INTEGER CONSTRAINT user_dialog_filter_state_defaults_seeded_at_integer CHECK (defaults_seeded_at IS NULL OR typeof(defaults_seeded_at) = 'integer'),
     CONSTRAINT user_dialog_filter_state_pkey PRIMARY KEY (owner_id),
     CONSTRAINT user_dialog_filter_state_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES users(id)
 );
@@ -1387,7 +1387,7 @@ CREATE TABLE user_dialog_pins (
     peer_type INTEGER NOT NULL,
     peer_id INTEGER NOT NULL,
     "position" INTEGER,
-    changed_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    changed_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT user_dialog_pins_changed_at_integer CHECK (changed_at IS NULL OR typeof(changed_at) = 'integer'),
     CONSTRAINT user_dialog_pins_pkey PRIMARY KEY (owner_id, peer_type, peer_id),
     CONSTRAINT user_dialog_pins_position_unique UNIQUE (owner_id, "position"),
     CONSTRAINT user_dialog_pins_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -1399,7 +1399,7 @@ CREATE TABLE user_dialog_unread_marks (
     peer_type INTEGER NOT NULL,
     peer_id INTEGER NOT NULL,
     unread INTEGER NOT NULL,
-    changed_at INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL CONSTRAINT user_dialog_unread_marks_changed_at_integer CHECK (changed_at IS NULL OR typeof(changed_at) = 'integer'),
     CONSTRAINT user_dialog_unread_marks_pkey PRIMARY KEY (owner_id, peer_type, peer_id),
     CONSTRAINT user_dialog_unread_marks_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
     CONSTRAINT user_dialog_unread_marks_peer CHECK ((((peer_type >= 1) AND (peer_type <= 3)) AND (peer_id > 0)))
@@ -1414,7 +1414,7 @@ CREATE TABLE user_notify_settings (
     silent INTEGER,
     mute_until INTEGER,
     sound INTEGER,
-    changed_at INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL CONSTRAINT user_notify_settings_changed_at_integer CHECK (changed_at IS NULL OR typeof(changed_at) = 'integer'),
     CONSTRAINT user_notify_settings_pkey PRIMARY KEY (owner_id, scope, peer_type, peer_id),
     CONSTRAINT user_notify_settings_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
     CONSTRAINT user_notify_settings_scope_key CHECK ((((scope = 1) AND ((peer_type >= 1) AND (peer_type <= 3)) AND (peer_id > 0)) OR (((scope >= 2) AND (scope <= 4)) AND (peer_type = 0) AND (peer_id = 0)))),
@@ -1429,8 +1429,8 @@ CREATE TABLE user_passwords (
     hint TEXT DEFAULT '' NOT NULL,
     recovery_email TEXT,
     has_recovery INTEGER DEFAULT 0 NOT NULL,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    updated_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT user_passwords_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
+    updated_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT user_passwords_updated_at_integer CHECK (updated_at IS NULL OR typeof(updated_at) = 'integer'),
     CONSTRAINT user_passwords_pkey PRIMARY KEY (user_id),
     CONSTRAINT user_passwords_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id)
 );
@@ -1439,7 +1439,7 @@ CREATE TABLE user_photos (
     user_id INTEGER NOT NULL,
     file_id INTEGER NOT NULL,
     client_file_id INTEGER NOT NULL,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT user_photos_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
     CONSTRAINT user_photos_file_id_key UNIQUE (file_id),
     CONSTRAINT user_photos_pkey PRIMARY KEY (user_id, file_id),
     CONSTRAINT user_photos_user_id_client_file_id_key UNIQUE (user_id, client_file_id),
@@ -1479,8 +1479,8 @@ CREATE TABLE user_sticker_set_reports (
     reason TEXT NOT NULL,
     comment TEXT DEFAULT '' NOT NULL,
     status TEXT DEFAULT 'open' NOT NULL,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
-    closed_at INTEGER,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT user_sticker_set_reports_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
+    closed_at INTEGER CONSTRAINT user_sticker_set_reports_closed_at_integer CHECK (closed_at IS NULL OR typeof(closed_at) = 'integer'),
     CONSTRAINT user_sticker_set_reports_reporter_id_fkey FOREIGN KEY (reporter_id) REFERENCES users(id),
     CONSTRAINT user_sticker_set_reports_set_id_fkey FOREIGN KEY (set_id) REFERENCES user_created_sticker_sets(id),
     CONSTRAINT user_sticker_set_reports_closed_at_check CHECK (((status = 'open') = (closed_at IS NULL))),
@@ -1496,7 +1496,7 @@ CREATE TABLE user_sticker_set_reports (
 CREATE TABLE user_sticker_sets (
     user_id INTEGER NOT NULL,
     set_id INTEGER NOT NULL,
-    installed_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    installed_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT user_sticker_sets_installed_at_integer CHECK (installed_at IS NULL OR typeof(installed_at) = 'integer'),
     sort_position INTEGER,
     CONSTRAINT user_sticker_sets_pkey PRIMARY KEY (user_id, set_id),
     CONSTRAINT user_sticker_sets_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -1505,7 +1505,7 @@ CREATE TABLE user_sticker_sets (
 
 CREATE TABLE username_changes (
     user_id INTEGER NOT NULL,
-    changed_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    changed_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT username_changes_changed_at_integer CHECK (changed_at IS NULL OR typeof(changed_at) = 'integer'),
     CONSTRAINT username_changes_pkey PRIMARY KEY (user_id, changed_at),
     CONSTRAINT username_changes_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id)
 );
@@ -1513,7 +1513,7 @@ CREATE TABLE username_changes (
 CREATE TABLE username_lookups (
     caller_id INTEGER NOT NULL,
     handle TEXT NOT NULL,
-    looked_up_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    looked_up_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT username_lookups_looked_up_at_integer CHECK (looked_up_at IS NULL OR typeof(looked_up_at) = 'integer'),
     CONSTRAINT username_lookups_pkey PRIMARY KEY (caller_id, handle, looked_up_at),
     CONSTRAINT username_lookups_caller_id_fkey FOREIGN KEY (caller_id) REFERENCES users(id)
 );
@@ -1523,7 +1523,7 @@ CREATE TABLE usernames (
     owner_type TEXT NOT NULL,
     owner_id INTEGER NOT NULL,
     hold_creator_id INTEGER,
-    hold_until INTEGER,
+    hold_until INTEGER CONSTRAINT usernames_hold_until_integer CHECK (hold_until IS NULL OR typeof(hold_until) = 'integer'),
     CONSTRAINT usernames_pkey PRIMARY KEY (handle),
     CONSTRAINT usernames_channel_hold_fields_check CHECK ((((owner_type = 'channel_hold') AND (hold_creator_id IS NOT NULL) AND (hold_until IS NOT NULL)) OR ((owner_type <> 'channel_hold') AND (hold_creator_id IS NULL) AND (hold_until IS NULL)))),
     CONSTRAINT usernames_owner_type_check CHECK ((owner_type IN ('user', 'channel', 'channel_hold')))
@@ -1534,9 +1534,9 @@ CREATE TABLE users (
     phone TEXT,
     first_name TEXT DEFAULT '' NOT NULL,
     last_name TEXT DEFAULT '' NOT NULL,
-    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL,
+    created_at INTEGER DEFAULT (sqlite_now_unix_micros()) NOT NULL CONSTRAINT users_created_at_integer CHECK (created_at IS NULL OR typeof(created_at) = 'integer'),
     is_online INTEGER DEFAULT 0 NOT NULL,
-    last_seen_at INTEGER,
+    last_seen_at INTEGER CONSTRAINT users_last_seen_at_integer CHECK (last_seen_at IS NULL OR typeof(last_seen_at) = 'integer'),
     username TEXT,
     name_tsv TEXT,
     login_mode TEXT DEFAULT 'phone' NOT NULL,
@@ -1549,6 +1549,8 @@ CREATE TABLE users (
     CONSTRAINT users_kind_check CHECK ((kind IN ('human', 'bot'))),
     CONSTRAINT users_login_mode_check CHECK ((login_mode IN ('phone', 'username')))
 );
+
+INSERT INTO server_administration (singleton_id, election_closed) VALUES (1, 0);
 
 CREATE INDEX admin_sessions_expires_at_idx ON admin_sessions (expires_at);
 CREATE INDEX admin_sticker_set_events_created_at_idx ON admin_sticker_set_events (created_at DESC, id DESC);
@@ -1703,6 +1705,7 @@ AFTER UPDATE OF election_closed ON server_administration
 WHEN NEW.election_closed = 1
 BEGIN
     INSERT OR IGNORE INTO _sqlite_server_admin_closed(singleton_id) VALUES (NEW.singleton_id);
+    DELETE FROM _sqlite_human_user_guard;
 END;
 
 CREATE TRIGGER server_administration_open_after_update
@@ -1721,6 +1724,7 @@ END;
 CREATE TRIGGER users_require_closed_server_administration
 AFTER INSERT ON users
 WHEN NEW.kind <> 'bot'
+ AND NOT EXISTS (SELECT 1 FROM _sqlite_server_admin_closed WHERE singleton_id = 1)
 BEGIN
     INSERT INTO _sqlite_human_user_guard(user_id) VALUES (NEW.id);
 END;
@@ -1890,15 +1894,17 @@ CREATE TRIGGER messages_poll_copy_cleanup
 AFTER UPDATE OF deleted ON messages
 WHEN OLD.deleted = 0 AND NEW.deleted = 1
 BEGIN
-    DELETE FROM poll_message_copies WHERE owner_id = NEW.owner_id AND local_id = NEW.local_id;
-END;
-
-CREATE TRIGGER poll_message_copies_delete_empty_poll
-AFTER DELETE ON poll_message_copies
-BEGIN
     DELETE FROM polls
-     WHERE id = OLD.poll_id
-       AND NOT EXISTS (SELECT 1 FROM poll_message_copies WHERE poll_id = OLD.poll_id);
+     WHERE id IN (
+         SELECT poll_id FROM poll_message_copies
+          WHERE owner_id = NEW.owner_id AND local_id = NEW.local_id
+     )
+       AND NOT EXISTS (
+           SELECT 1 FROM poll_message_copies AS remaining
+            WHERE remaining.poll_id = polls.id
+              AND (remaining.owner_id <> NEW.owner_id OR remaining.local_id <> NEW.local_id)
+       );
+    DELETE FROM poll_message_copies WHERE owner_id = NEW.owner_id AND local_id = NEW.local_id;
 END;
 
 CREATE TRIGGER photo_derivatives_guard_insert
