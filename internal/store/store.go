@@ -438,7 +438,7 @@ func (s *Store) rawDB() DBTX {
 	return s.pool
 }
 
-func (s *Store) begin(ctx context.Context) (Tx, error) {
+func (s *Store) begin(ctx context.Context) (NotifyingTx, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -446,7 +446,7 @@ func (s *Store) begin(ctx context.Context) (Tx, error) {
 	return s.wrapTransaction(tx), nil
 }
 
-func (s *Store) beginTx(ctx context.Context, opts pgx.TxOptions) (Tx, error) {
+func (s *Store) beginTx(ctx context.Context, opts pgx.TxOptions) (NotifyingTx, error) {
 	tx, err := s.pool.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err

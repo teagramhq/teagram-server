@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 )
 
 // Locker is the store-owned boundary for transaction and session advisory locks.
@@ -40,7 +41,7 @@ type NotificationTransport interface {
 // those notifications.
 type Notifier interface {
 	Notify(context.Context, string, string) error
-	NotifyTx(context.Context, Tx, string, string) error
+	NotifyTx(context.Context, NotifyingTx, string, string) error
 	Listen(context.Context, string, []string) (NotificationTransport, error)
 }
 
@@ -53,11 +54,18 @@ type notificationBuffer interface {
 	bufferNotification(string, string) error
 }
 
+// NotifyingTx is a Store transaction that buffers notifications until commit.
+type NotifyingTx interface {
+	Tx
+	notificationBuffer
+}
+
 type notifyingTx struct {
 	Tx
 
 	notifier Notifier
 	locker   Locker
+	log      *slog.Logger
 	parent   *notifyingTx
 	pending  []transactionNotification
 	seen     map[transactionNotification]struct{}
@@ -110,13 +118,12 @@ func (tx *notifyingTx) Commit(ctx context.Context) error {
 
 	notifyCtx, cancel := NotificationContext(ctx)
 	defer cancel()
-	var notifyErr error
 	for _, notification := range pending {
 		if err := tx.notifier.Notify(notifyCtx, notification.channel, notification.payload); err != nil {
-			notifyErr = errors.Join(notifyErr, fmt.Errorf("notify %s after commit: %w", notification.channel, err))
+			tx.log.Error("post-commit notification failed", "channel", notification.channel, "err", err)
 		}
 	}
-	return notifyErr
+	return nil
 }
 
 func (tx *notifyingTx) Rollback(ctx context.Context) error {
@@ -139,15 +146,15 @@ func (s *Store) notifierForUse() Notifier {
 	return postgresNotifier{db: s.rawDB()}
 }
 
-func (s *Store) notifyTx(ctx context.Context, tx Tx, channel, payload string) error {
+func (s *Store) notifyTx(ctx context.Context, tx NotifyingTx, channel, payload string) error {
 	return s.notifierForUse().NotifyTx(ctx, tx, channel, payload)
 }
 
-func (s *Store) wrapTransaction(tx Tx) Tx {
-	if wrapped, ok := wrapPostgresTransaction(tx, s.notifierForUse(), s.lockerForUse(), nil); ok {
+func (s *Store) wrapTransaction(tx Tx) NotifyingTx {
+	if wrapped, ok := wrapPostgresTransaction(tx, s.notifierForUse(), s.lockerForUse(), s.log, nil); ok {
 		return wrapped
 	}
-	return &notifyingTx{Tx: tx, notifier: s.notifierForUse(), locker: s.lockerForUse()}
+	return &notifyingTx{Tx: tx, notifier: s.notifierForUse(), locker: s.lockerForUse(), log: s.log}
 }
 
 func lockerForTransaction(tx Tx) Locker {

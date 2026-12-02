@@ -258,7 +258,7 @@ func randomChannelID() (int64, error) {
 // channels_pkey violation is a collision — any other unique violation is a real
 // error and is returned, not retried. Exhausting channelIDAttempts is likewise
 // an error: the sequence is never the answer to a draw that will not land.
-func (s *Store) insertChannel(ctx context.Context, tx Tx, p db.InsertChannelParams) (db.Channel, error) {
+func (s *Store) insertChannel(ctx context.Context, tx NotifyingTx, p db.InsertChannelParams) (db.Channel, error) {
 	var last error
 	for range channelIDAttempts {
 		id, err := s.newChannelID()

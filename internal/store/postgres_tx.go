@@ -11,12 +11,20 @@ type postgresSavepointBeginner interface {
 	Begin(context.Context) (pgx.Tx, error)
 }
 
-func beginPostgresSavepoint(ctx context.Context, tx Tx) (Tx, error) {
+func beginPostgresSavepoint(ctx context.Context, tx NotifyingTx) (NotifyingTx, error) {
 	beginner, ok := tx.(postgresSavepointBeginner)
 	if !ok {
 		return nil, errors.New("store: transaction does not support savepoints")
 	}
-	return beginner.Begin(ctx)
+	savepoint, err := beginner.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	buffered, ok := savepoint.(NotifyingTx)
+	if !ok {
+		return nil, errors.New("store: savepoint transaction does not buffer notifications")
+	}
+	return buffered, nil
 }
 
 type postgresCopyFrom interface {

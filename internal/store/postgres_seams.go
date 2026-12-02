@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -15,12 +16,12 @@ type postgresNotifyingTx struct {
 	pgx.Tx
 }
 
-func wrapPostgresTransaction(tx Tx, notifier Notifier, locker Locker, parent *notifyingTx) (Tx, bool) {
+func wrapPostgresTransaction(tx Tx, notifier Notifier, locker Locker, log *slog.Logger, parent *notifyingTx) (NotifyingTx, bool) {
 	postgresTx, ok := tx.(pgx.Tx)
 	if !ok {
 		return nil, false
 	}
-	buffer := &notifyingTx{Tx: postgresTx, notifier: notifier, locker: locker, parent: parent}
+	buffer := &notifyingTx{Tx: postgresTx, notifier: notifier, locker: locker, log: log, parent: parent}
 	return &postgresNotifyingTx{notifyingTx: buffer, Tx: postgresTx}, true
 }
 
@@ -29,7 +30,7 @@ func (tx *postgresNotifyingTx) Begin(ctx context.Context) (pgx.Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	wrapped, ok := wrapPostgresTransaction(nested, tx.notifier, tx.locker, tx.notifyingTx)
+	wrapped, ok := wrapPostgresTransaction(nested, tx.notifier, tx.locker, tx.log, tx.notifyingTx)
 	if !ok {
 		return nil, errors.New("store: Postgres savepoint did not return a pgx transaction")
 	}
@@ -141,12 +142,8 @@ func (n postgresNotifier) Notify(ctx context.Context, channel, payload string) e
 	return nil
 }
 
-func (postgresNotifier) NotifyTx(_ context.Context, tx Tx, channel, payload string) error {
-	buffer, ok := tx.(notificationBuffer)
-	if !ok {
-		return errors.New("store: transaction does not buffer notifications")
-	}
-	return buffer.bufferNotification(channel, payload)
+func (postgresNotifier) NotifyTx(_ context.Context, tx NotifyingTx, channel, payload string) error {
+	return tx.bufferNotification(channel, payload)
 }
 
 func (postgresNotifier) Listen(ctx context.Context, dsn string, channels []string) (NotificationTransport, error) {

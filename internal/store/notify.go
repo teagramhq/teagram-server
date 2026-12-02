@@ -1415,7 +1415,7 @@ func statusReconcilePayloads(userID int64, viewerIDs []int64) []string {
 	return payloads
 }
 
-func (s *Store) notifyStatusReconcile(ctx context.Context, tx Tx, userID int64, viewerIDs ...int64) error {
+func (s *Store) notifyStatusReconcile(ctx context.Context, tx NotifyingTx, userID int64, viewerIDs ...int64) error {
 	if userID <= 0 {
 		return fmt.Errorf("notify status reconciliation: invalid owner %d", userID)
 	}

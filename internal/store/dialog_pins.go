@@ -323,7 +323,7 @@ func (s *Store) ReorderDialogPins(ctx context.Context, ownerID int64, order []Di
 	return changed, nil
 }
 
-func (s *Store) beginDialogPinMutation(ctx context.Context, ownerID int64) (Tx, Querier, error) {
+func (s *Store) beginDialogPinMutation(ctx context.Context, ownerID int64) (NotifyingTx, Querier, error) {
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("begin dialog pin mutation: %w", err)
@@ -472,7 +472,7 @@ func sameDialogPinOrder(a, b []DialogPinPeer) bool {
 	return slices.Equal(a, b)
 }
 
-func (s *Store) finishDialogPinMutation(ctx context.Context, tx Tx, qtx Querier, ownerID int64, order []DialogPinPeer, changed bool) error {
+func (s *Store) finishDialogPinMutation(ctx context.Context, tx NotifyingTx, qtx Querier, ownerID int64, order []DialogPinPeer, changed bool) error {
 	selfPeer := DialogPinPeer{PeerType: PeerTypeUser, PeerID: ownerID}
 	if dialogPinIndex(order, selfPeer) >= 0 {
 		if err := qtx.EnsureSelfDialogForOwner(ctx, ownerID); err != nil {
