@@ -346,6 +346,38 @@ END;
 	}
 }
 
+func TestSQLiteMigrationRejectsHumanWhenElectionOpen(t *testing.T) {
+	t.Parallel()
+	migrations := fstest.MapFS{
+		"20261127000002_baseline.sql": {Data: []byte(`
+CREATE TABLE server_administration (
+    singleton_id INTEGER PRIMARY KEY,
+    election_closed INTEGER NOT NULL
+);
+INSERT INTO server_administration(singleton_id, election_closed) VALUES (1, 0);
+CREATE TABLE _sqlite_server_admin_closed (singleton_id INTEGER PRIMARY KEY);
+CREATE TABLE _sqlite_human_user_guard (
+    guard_id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    singleton_id INTEGER NOT NULL DEFAULT 1
+        REFERENCES _sqlite_server_admin_closed(singleton_id) DEFERRABLE INITIALLY DEFERRED
+);
+CREATE TABLE users (id INTEGER PRIMARY KEY, kind TEXT NOT NULL);
+CREATE TRIGGER users_require_closed_server_administration
+AFTER INSERT ON users
+WHEN NEW.kind <> 'bot'
+BEGIN
+    INSERT INTO _sqlite_human_user_guard(user_id) VALUES (NEW.id);
+END;
+`)},
+		"20261128000001_insert_human.sql": {Data: []byte(`INSERT INTO users(id, kind) VALUES (1, 'human');`)},
+	}
+	_, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "migration-open-election.db"), testKey(), Options{}, migrations)
+	if err == nil || !strings.Contains(err.Error(), "server administrator election is open") {
+		t.Fatalf("open-election human migration error = %v, want election-open error", err)
+	}
+}
+
 func TestSQLiteTimestampsRoundTripAsUnixMicroseconds(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
