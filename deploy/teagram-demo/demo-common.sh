@@ -312,7 +312,7 @@ demo_postgres_config_transition_wipe_mode() {
 demo_recover_stopped_postgres_config_transition() {
   local expected_hash="${1:-}" target_render="${2:-}" target_hash transition
   local from_sha target_sha transition_hash client_config_sha next_client_config_sha blob_validation_sha phase
-  local baseline_sha applied_hash applied_id= pending_id= applied_running=false pending_running=false
+  local baseline_sha applied_hash applied_id='' pending_id='' applied_running=false pending_running=false
   local container_id container_hash container_running container_name pending_name pending_mount applied_mount
   local health_status running_status attempt
   local previous_compose="$TMP_DIR/applied-postgres-docker-compose.yml"
