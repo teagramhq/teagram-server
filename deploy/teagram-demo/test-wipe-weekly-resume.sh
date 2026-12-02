@@ -219,6 +219,7 @@ COMPOSE_CALLS="$TEST_DIR/compose-calls"
 SMOKE_STATE="$TEST_DIR/smoke-state"
 EDGE_UP="$TEST_DIR/edge-up"
 EDGE_STOPPED="$TEST_DIR/edge-stopped"
+ROLLOUT_MARKER="$TEST_DIR/rollout-started"
 SETUP_SCRIPT="$TEST_DIR/setup-transition.sh"
 cat > "$SETUP_SCRIPT" <<'BASH'
 set -Eeuo pipefail
@@ -266,6 +267,31 @@ grep -Fq 'simulated public smoke failure' "$TEST_DIR/first-run.log"
   "$(grep -Fc 'stop edge haproxy teagramd turnstile-egress' "$COMPOSE_CALLS")" == 1 &&
   "$(grep -Fc 'blob-wipe' "$TEST_DIR/reset-calls")" == 1 ]] || {
   printf 'fresh weekly wipe did not perform exactly one database and blob reset before smoke verification\n' >&2
+  exit 1
+}
+
+ROLLOUT_GUARD_SCRIPT="$TEST_DIR/rollout-guard.sh"
+cat > "$ROLLOUT_GUARD_SCRIPT" <<'BASH'
+set -Eeuo pipefail
+source "$WIPE_RETRY_SCRIPT_DIR/demo-common.sh"
+demo_require_root
+demo_require_no_pending_postgres_config_transition
+: > "$WIPE_RETRY_ROLLOUT_MARKER"
+BASH
+if env WIPE_RETRY_TEST_DIR="$TEST_DIR" WIPE_RETRY_SCRIPT_DIR="$DEMO_DIR" \
+  WIPE_RETRY_ROLLOUT_MARKER="$ROLLOUT_MARKER" \
+  bash "$ROLLOUT_GUARD_SCRIPT" > "$TEST_DIR/rollout.log" 2>&1; then
+  printf 'deployment rollout passed while weekly wipe verification was pending\n' >&2
+  exit 1
+fi
+grep -Fq 'weekly PostgreSQL maintenance transition is pending' "$TEST_DIR/rollout.log" || {
+  cat "$TEST_DIR/rollout.log" >&2
+  printf 'deployment rollout was not rejected by the pending maintenance guard\n' >&2
+  exit 1
+}
+[[ ! -e "$ROLLOUT_MARKER" && -f "$TRANSITION_FILE" &&
+  "$(tail -n 1 "$TRANSITION_FILE")" == verifying ]] || {
+  printf 'deployment rollout changed state while weekly wipe verification was pending\n' >&2
   exit 1
 }
 

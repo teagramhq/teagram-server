@@ -1804,6 +1804,12 @@ assert_text_order(deploy_preflight, "deploy-main.sh proxy preflight", [
     'demo_reload_edge',
     'demo_render_config "$TARGET_RENDER"',
 ])
+deploy_guard = deploy.split('demo_require_root\n', 1)[1]
+assert_text_order(deploy_guard, "deploy-main.sh pending maintenance guard", [
+    'demo_require_no_pending_postgres_config_transition',
+    'demo_prepare_edge_config_permissions',
+    'demo_capture_env_for_rollback',
+])
 deploy_flat = " ".join(deploy.replace("\\\n", " ").split())
 if 'demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH" "$PREV_SHA"' not in deploy_flat:
     raise SystemExit("deploy-main.sh: deployment must validate PostgreSQL changes against the prior config")
@@ -2171,7 +2177,7 @@ cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
 cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
   "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
 printf '\n# fixture drift\n' >> "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
-sed -n '/^demo_read_postgres_config_baseline() {$/,/^}/p; /^demo_write_postgres_config_baseline() {$/,/^}/p; /^demo_read_postgres_config_transition() {$/,/^}/p; /^demo_write_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_config_transition_evidence() {$/,/^}/p; /^demo_postgres_config_transition_wipe_mode() {$/,/^}/p; /^demo_recover_stopped_postgres_config_transition() {$/,/^}/p; /^demo_clear_postgres_config_transition() {$/,/^}/p; /^demo_reconcile_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_configuration_current() {$/,/^}/p' \
+sed -n '/^demo_read_postgres_config_baseline() {$/,/^}/p; /^demo_write_postgres_config_baseline() {$/,/^}/p; /^demo_read_postgres_config_transition() {$/,/^}/p; /^demo_write_postgres_config_transition() {$/,/^}/p; /^demo_require_no_pending_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_config_transition_evidence() {$/,/^}/p; /^demo_postgres_config_transition_wipe_mode() {$/,/^}/p; /^demo_recover_stopped_postgres_config_transition() {$/,/^}/p; /^demo_clear_postgres_config_transition() {$/,/^}/p; /^demo_reconcile_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_configuration_current() {$/,/^}/p' \
   "$SCRIPT_DIR/demo-common.sh" > "$POSTGRES_GUARD_FUNCTION"
 jq -n '
   {services: {postgres: {
@@ -2546,6 +2552,21 @@ grep -Fqx 'start postgres-stopped-replacement' "$MOCK_DOCKER_CALLS"
   printf 'maintenance recovery did not start and verify the approved stopped PostgreSQL replacement\n' >&2
   exit 1
 }
+
+demo_write_postgres_config_baseline "$NEW_SHA"
+MOCK_POSTGRES_RUNNING=false
+MOCK_POSTGRES_HEALTH=starting
+MOCK_RUNNING_POSTGRES_IDS=()
+: > "$MOCK_DOCKER_CALLS"
+demo_recover_stopped_postgres_config_transition "$TARGET_HASH" \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json"
+grep -Fqx 'start postgres-stopped-replacement' "$MOCK_DOCKER_CALLS"
+[[ "$MOCK_POSTGRES_RUNNING" == true && "$MOCK_POSTGRES_HASH" == "$TARGET_HASH" &&
+  "$MOCK_POSTGRES_HEALTH" == healthy ]] || {
+  printf 'maintenance recovery did not start the stopped PostgreSQL container when applied and pending hashes matched\n' >&2
+  exit 1
+}
+demo_write_postgres_config_baseline "$OLD_SHA"
 
 setup_mock_postgres_replacement_pair() {
   MOCK_PAIR_MODE=true

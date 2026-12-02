@@ -229,6 +229,15 @@ demo_read_postgres_config_transition() {
     "${fields[4]}" "${fields[5]}" "${fields[6]}"
 }
 
+demo_require_no_pending_postgres_config_transition() {
+  if [[ ! -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" &&
+    ! -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
+    return 0
+  fi
+  demo_read_postgres_config_transition > /dev/null || return 1
+  demo_fail 'weekly PostgreSQL maintenance transition is pending; retry the wipe before deployment'
+}
+
 demo_write_postgres_config_transition() {
   local from_sha="${1:-}" target_sha="${2:-}" target_hash="${3:-}"
   local client_config_sha="${4:-}" next_client_config_sha="${5:-}"
@@ -414,7 +423,11 @@ demo_recover_stopped_postgres_config_transition() {
       demo_fail 'PostgreSQL replacement state could not be inspected during maintenance recovery'
       return 1
     }
-    if [[ "$container_hash" == "$applied_hash" ]]; then
+    if ((${#postgres_ids[@]} == 1)) &&
+      [[ "$container_running" == false && "$container_hash" == "$expected_hash" ]]; then
+      pending_id="$container_id"
+      pending_running=false
+    elif [[ "$container_hash" == "$applied_hash" ]]; then
       [[ -z "$applied_id" ]] || {
         demo_fail 'multiple PostgreSQL containers match the applied maintenance configuration'
         return 1
