@@ -1,0 +1,768 @@
+// Package sqlite opens the encrypted SQLite database used by the local store.
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	sqlite3 "github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/driver"
+	"github.com/ncruces/go-sqlite3/ext/fts5"
+	_ "github.com/ncruces/go-sqlite3/vfs/adiantum"
+)
+
+const (
+	pageKeySize             = 32
+	readConnections         = 4
+	cacheSizeKiB            = 2048
+	busyTimeout             = 5 * time.Second
+	storeFormat             = "teagram-sqlite-v1"
+	storeMetadataTable      = "_sqlite_store_meta"
+	migrationMetadataTable  = "_sqlite_migrations"
+	defaultSynchronousValue = "NORMAL"
+)
+
+//go:embed migrations_sqlite
+var embeddedMigrations embed.FS
+
+// SyncMode controls SQLite's synchronous pragma.
+type SyncMode uint8
+
+const (
+	// SyncNormal is the default and may lose the latest committed transactions on power loss.
+	SyncNormal SyncMode = iota
+	// SyncFull asks SQLite to sync the database file after each commit.
+	SyncFull
+)
+
+// Options contains SQLite settings that may vary by deployment.
+type Options struct {
+	Synchronous SyncMode
+}
+
+// DB owns the single writer and read-only connection pools for one database file.
+type DB struct {
+	writer *sql.DB
+	reader *sql.DB
+
+	lockFile       *os.File
+	closeOnce      sync.Once
+	closeErr       error
+	lifecycleMu    sync.Mutex
+	lifecycleCond  *sync.Cond
+	lifecycleErr   error
+	activeResource int
+	closing        bool
+}
+
+var errDBClosing = errors.New("sqlite: database is closed or closing")
+
+// Rows wraps sql.Rows so Close can keep the process lock until the connection returns to its pool.
+type Rows struct {
+	rows        *sql.Rows
+	release     func()
+	recordError func(error)
+	contextMu   sync.Mutex
+	stopContext func() bool
+	closeOnce   sync.Once
+	closeErr    error
+}
+
+// Row is the single-row read result returned by DB and Tx query methods.
+type Row struct {
+	rows *Rows
+	err  error
+}
+
+// Tx wraps a writer or reader transaction and tracks its lifetime for DB.Close.
+type Tx struct {
+	tx          *sql.Tx
+	conn        *sql.Conn
+	ctx         context.Context
+	release     func()
+	recordError func(error)
+	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
+	stopContext func() bool
+	releaseOnce sync.Once
+}
+
+// Open opens the encrypted database, verifies its format, and applies embedded migrations.
+func Open(path string, key []byte, opts Options) (*DB, error) {
+	migrations, err := fs.Sub(embeddedMigrations, "migrations_sqlite")
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: locate embedded migrations: %w", err)
+	}
+	return openWithMigrations(context.Background(), path, key, opts, migrations)
+}
+
+// Close waits for active rows and transactions to finish, then closes both pools and releases the process lock.
+func (db *DB) Close() error {
+	if db == nil {
+		return nil
+	}
+	db.closeOnce.Do(func() {
+		db.lifecycleMu.Lock()
+		db.closing = true
+		for db.activeResource > 0 {
+			if db.lifecycleCond == nil {
+				db.lifecycleCond = sync.NewCond(&db.lifecycleMu)
+			}
+			db.lifecycleCond.Wait()
+		}
+		lifecycleErr := db.lifecycleErr
+		db.lifecycleMu.Unlock()
+
+		var readerErr, writerErr error
+		if db.reader != nil {
+			readerErr = db.reader.Close()
+		}
+		if db.writer != nil {
+			writerErr = db.writer.Close()
+		}
+		db.closeErr = errors.Join(lifecycleErr, readerErr, writerErr, releaseDatabaseLock(db.lockFile))
+		db.lockFile = nil
+	})
+	return db.closeErr
+}
+
+// ExecContext executes a statement through the single writer connection.
+func (db *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if !db.acquireResource() {
+		return nil, errDBClosing
+	}
+	defer db.releaseResource()
+	return db.writer.ExecContext(ctx, query, args...)
+}
+
+// QueryContext executes a read query through the read-only connection pool.
+func (db *DB) QueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
+	return db.queryContext(ctx, db.reader, query, args...)
+}
+
+// QueryRowContext executes a single-row read query through the read-only connection pool.
+func (db *DB) QueryRowContext(ctx context.Context, query string, args ...any) *Row {
+	return queryRow(db.QueryContext(ctx, query, args...))
+}
+
+// WriteQueryContext executes a writer query that returns rows, such as a RETURNING statement.
+func (db *DB) WriteQueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
+	return db.queryContext(ctx, db.writer, query, args...)
+}
+
+// WriteQueryRowContext executes a writer query that returns one row, such as a RETURNING statement.
+func (db *DB) WriteQueryRowContext(ctx context.Context, query string, args ...any) *Row {
+	return queryRow(db.WriteQueryContext(ctx, query, args...))
+}
+
+// BeginWriteTx starts a transaction on the single writer connection.
+func (db *DB) BeginWriteTx(ctx context.Context) (*Tx, error) {
+	return db.beginTx(ctx, db.writer)
+}
+
+// BeginReadTx starts a transaction on the read-only connection pool.
+func (db *DB) BeginReadTx(ctx context.Context) (*Tx, error) {
+	return db.beginTx(ctx, db.reader)
+}
+
+func (db *DB) queryContext(ctx context.Context, pool *sql.DB, query string, args ...any) (*Rows, error) {
+	if !db.acquireResource() {
+		return nil, errDBClosing
+	}
+	rows, err := pool.QueryContext(ctx, query, args...)
+	if err != nil {
+		db.releaseResource()
+		return nil, err
+	}
+	result := &Rows{rows: rows, release: db.releaseResource, recordError: db.recordResourceError}
+	if err := rows.Err(); err != nil {
+		closeErr := result.Close()
+		return nil, errors.Join(err, closeErr)
+	}
+	result.contextMu.Lock()
+	result.stopContext = context.AfterFunc(ctx, result.finish)
+	result.contextMu.Unlock()
+	return result, nil
+}
+
+func (db *DB) beginTx(ctx context.Context, pool *sql.DB) (*Tx, error) {
+	if !db.acquireResource() {
+		return nil, errDBClosing
+	}
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		db.releaseResource()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		closeErr := conn.Close()
+		db.releaseResource()
+		return nil, errors.Join(err, closeErr)
+	}
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		closeErr := conn.Close()
+		db.releaseResource()
+		return nil, errors.Join(err, closeErr)
+	}
+	result := &Tx{tx: tx, conn: conn, ctx: ctx, release: db.releaseResource, recordError: db.recordResourceError}
+	result.contextMu.Lock()
+	result.stopContext = context.AfterFunc(ctx, result.rollbackFromContext)
+	result.contextMu.Unlock()
+	return result, nil
+}
+
+func (db *DB) acquireResource() bool {
+	if db == nil {
+		return false
+	}
+	db.lifecycleMu.Lock()
+	defer db.lifecycleMu.Unlock()
+	if db.closing || db.writer == nil || db.reader == nil {
+		return false
+	}
+	db.activeResource++
+	return true
+}
+
+func (db *DB) releaseResource() {
+	db.lifecycleMu.Lock()
+	db.activeResource--
+	if db.activeResource == 0 && db.lifecycleCond != nil {
+		db.lifecycleCond.Broadcast()
+	}
+	db.lifecycleMu.Unlock()
+}
+
+func (db *DB) recordResourceError(err error) {
+	if err == nil || errors.Is(err, sql.ErrTxDone) {
+		return
+	}
+	db.lifecycleMu.Lock()
+	db.lifecycleErr = errors.Join(db.lifecycleErr, err)
+	db.lifecycleMu.Unlock()
+}
+
+func queryRow(rows *Rows, err error) *Row {
+	if err != nil {
+		return &Row{err: err}
+	}
+	return &Row{rows: rows}
+}
+
+// Next advances to the next row and releases its connection at end of results.
+func (rows *Rows) Next() bool {
+	if rows == nil || rows.rows == nil {
+		return false
+	}
+	if rows.rows.Next() {
+		return true
+	}
+	rows.finish()
+	return false
+}
+
+// NextResultSet advances to the next result set and releases its connection when exhausted.
+func (rows *Rows) NextResultSet() bool {
+	if rows == nil || rows.rows == nil {
+		return false
+	}
+	if rows.rows.NextResultSet() {
+		return true
+	}
+	rows.finish()
+	return false
+}
+
+// Scan copies the current row's columns into dest.
+func (rows *Rows) Scan(dest ...any) error {
+	if rows == nil || rows.rows == nil {
+		return sql.ErrNoRows
+	}
+	return rows.rows.Scan(dest...)
+}
+
+// Err returns the error, if any, encountered during iteration.
+func (rows *Rows) Err() error {
+	if rows == nil || rows.rows == nil {
+		return nil
+	}
+	return rows.rows.Err()
+}
+
+// Close closes the result set and releases its connection.
+func (rows *Rows) Close() error {
+	if rows == nil || rows.rows == nil {
+		return nil
+	}
+	rows.finish()
+	return rows.closeErr
+}
+
+func (rows *Rows) finish() {
+	if rows == nil || rows.rows == nil {
+		return
+	}
+	rows.closeOnce.Do(func() {
+		rows.contextMu.Lock()
+		stopContext := rows.stopContext
+		rows.stopContext = nil
+		rows.contextMu.Unlock()
+		if stopContext != nil {
+			stopContext()
+		}
+		rows.closeErr = rows.rows.Close()
+		if rows.recordError != nil {
+			rows.recordError(rows.closeErr)
+		}
+		if rows.release != nil {
+			rows.release()
+		}
+	})
+}
+
+// Columns returns the column names.
+func (rows *Rows) Columns() ([]string, error) {
+	if rows == nil || rows.rows == nil {
+		return nil, sql.ErrNoRows
+	}
+	return rows.rows.Columns()
+}
+
+// ColumnTypes returns column metadata.
+func (rows *Rows) ColumnTypes() ([]*sql.ColumnType, error) {
+	if rows == nil || rows.rows == nil {
+		return nil, sql.ErrNoRows
+	}
+	return rows.rows.ColumnTypes()
+}
+
+// Scan reads the first result row and closes the result set.
+func (row *Row) Scan(dest ...any) error {
+	if row == nil {
+		return errDBClosing
+	}
+	if row.err != nil {
+		return row.err
+	}
+	if row.rows == nil {
+		return sql.ErrNoRows
+	}
+	if !row.rows.Next() {
+		err := row.rows.Err()
+		if err == nil {
+			err = sql.ErrNoRows
+		}
+		return errors.Join(err, row.rows.Close())
+	}
+	err := row.rows.Scan(dest...)
+	return errors.Join(err, row.rows.Close())
+}
+
+// ExecContext executes a statement within the transaction.
+func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return tx.tx.ExecContext(ctx, query, args...)
+}
+
+// QueryContext executes a query within the transaction.
+func (tx *Tx) QueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
+	rows, err := tx.tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		result := &Rows{rows: rows, recordError: tx.recordError}
+		closeErr := result.Close()
+		return nil, errors.Join(err, closeErr)
+	}
+	return &Rows{rows: rows, recordError: tx.recordError}, nil
+}
+
+// QueryRowContext executes a single-row query within the transaction.
+func (tx *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *Row {
+	return queryRow(tx.QueryContext(ctx, query, args...))
+}
+
+// Commit commits the transaction and releases its database lifetime reference.
+func (tx *Tx) Commit() error {
+	if tx == nil || tx.tx == nil {
+		return sql.ErrTxDone
+	}
+	tx.contextMu.Lock()
+	if err := tx.ctx.Err(); err != nil {
+		rollbackErr := tx.tx.Rollback()
+		if tx.recordError != nil {
+			tx.recordError(rollbackErr)
+		}
+		tx.contextMu.Unlock()
+		tx.finish(nil)
+		return err
+	}
+	err := tx.tx.Commit()
+	tx.contextMu.Unlock()
+	tx.finish(nil)
+	return err
+}
+
+// Rollback rolls back the transaction and releases its database lifetime reference.
+func (tx *Tx) Rollback() error {
+	if tx == nil || tx.tx == nil {
+		return sql.ErrTxDone
+	}
+	tx.contextMu.Lock()
+	err := tx.tx.Rollback()
+	tx.contextMu.Unlock()
+	tx.finish(nil)
+	return err
+}
+
+func (tx *Tx) rollbackFromContext() {
+	if tx == nil || tx.tx == nil {
+		return
+	}
+	tx.contextMu.Lock()
+	err := tx.tx.Rollback()
+	// Record before unlocking because another terminal call can win releaseOnce.
+	if tx.recordError != nil {
+		tx.recordError(err)
+	}
+	tx.contextMu.Unlock()
+	tx.finish(nil)
+}
+
+func (tx *Tx) stopContextCleanup() {
+	tx.contextMu.Lock()
+	stopContext := tx.stopContext
+	tx.stopContext = nil
+	tx.contextMu.Unlock()
+	if stopContext != nil {
+		stopContext()
+	}
+}
+
+func (tx *Tx) finish(err error) {
+	tx.releaseOnce.Do(func() {
+		tx.stopContextCleanup()
+		if tx.recordError != nil {
+			tx.recordError(err)
+		}
+		if tx.conn != nil {
+			if closeErr := tx.conn.Close(); tx.recordError != nil {
+				tx.recordError(closeErr)
+			}
+		}
+		if tx.release != nil {
+			tx.release()
+		}
+	})
+}
+
+func openWithMigrations(ctx context.Context, path string, key []byte, opts Options, migrations fs.FS) (result *DB, resultErr error) {
+	if len(key) == 0 {
+		return nil, errors.New("sqlite: encryption key is required")
+	}
+	if len(key) != pageKeySize {
+		return nil, fmt.Errorf("sqlite: encryption key must be exactly %d bytes (got %d)", pageKeySize, len(key))
+	}
+	if strings.TrimSpace(path) == "" || path == ":memory:" || strings.HasPrefix(path, "file:") {
+		return nil, errors.New("sqlite: database path must be a filesystem path")
+	}
+	synchronous, err := synchronousPragma(opts.Synchronous)
+	if err != nil {
+		return nil, err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: resolve database path: %w", err)
+	}
+	if err := rejectHardLinkedDatabase(path); err != nil {
+		return nil, err
+	}
+	path, err = canonicalDatabasePath(path)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: resolve database path: %w", err)
+	}
+	lockFile, err := acquireDatabaseLock(path)
+	if err != nil {
+		return nil, err
+	}
+	keepLock := false
+	defer func() {
+		if !keepLock {
+			resultErr = errors.Join(resultErr, releaseDatabaseLock(lockFile))
+		}
+	}()
+	pageKey := append([]byte(nil), key...)
+	if err := verifyEncryptionKey(path, pageKey); err != nil {
+		return nil, err
+	}
+
+	writer, err := openPool(path, pageKey, "rwc", synchronous)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: open encrypted writer: %w", err)
+	}
+	writer.SetMaxOpenConns(1)
+	writer.SetMaxIdleConns(1)
+	if err := writer.PingContext(ctx); err != nil {
+		return nil, closeWriterOnError(writer, fmt.Errorf("sqlite: initialize encrypted writer: %w", err))
+	}
+	if err := verifyDatabaseFormat(ctx, writer); err != nil {
+		return nil, closeWriterOnError(writer, err)
+	}
+	if err := enableWAL(ctx, writer); err != nil {
+		return nil, closeWriterOnError(writer, err)
+	}
+	if err := migrate(ctx, writer, migrations); err != nil {
+		return nil, closeWriterOnError(writer, err)
+	}
+
+	reader, err := openPool(path, pageKey, "ro", synchronous)
+	if err != nil {
+		return nil, closeWriterOnError(writer, fmt.Errorf("sqlite: open encrypted reader: %w", err))
+	}
+	reader.SetMaxOpenConns(readConnections)
+	reader.SetMaxIdleConns(readConnections)
+	if err := reader.PingContext(ctx); err != nil {
+		readerErr := reader.Close()
+		return nil, closeWriterOnError(writer, errors.Join(fmt.Errorf("sqlite: initialize encrypted reader: %w", err), readerErr))
+	}
+
+	keepLock = true
+	result = &DB{writer: writer, reader: reader, lockFile: lockFile}
+	result.lifecycleCond = sync.NewCond(&result.lifecycleMu)
+	return result, nil
+}
+
+func canonicalDatabasePath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	parent, parentErr := filepath.EvalSymlinks(filepath.Dir(path))
+	if parentErr == nil {
+		return filepath.Join(parent, filepath.Base(path)), nil
+	}
+	if !errors.Is(parentErr, os.ErrNotExist) {
+		return "", parentErr
+	}
+	return filepath.Clean(path), nil
+}
+
+func rejectHardLinkedDatabase(path string) error {
+	// The path is an explicit caller-supplied database location.
+	//nolint:gosec // The API intentionally inspects the caller's local database path.
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("sqlite: inspect database hard links: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return errors.New("sqlite: cannot inspect database hard links on this filesystem")
+	}
+	if stat.Nlink > 1 {
+		return fmt.Errorf("sqlite: hard-linked database files are not supported: %q has %d links", path, stat.Nlink)
+	}
+	return nil
+}
+
+func acquireDatabaseLock(path string) (*os.File, error) {
+	lockPath := path + ".lock"
+	// The path is an explicit caller-supplied database location.
+	//nolint:gosec // The API intentionally opens the caller's local database path.
+	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: open database lock: %w", err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			var content [128]byte
+			count, readErr := file.ReadAt(content[:], 0)
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				return nil, errors.Join(fmt.Errorf("sqlite: read database lock owner: %w", readErr), file.Close())
+			}
+			holder := strings.TrimSpace(string(content[:count]))
+			if holder == "" {
+				holder = "an unknown process"
+			} else {
+				holder = "pid " + holder
+			}
+			return nil, errors.Join(fmt.Errorf("sqlite: database is already open by %s", holder), file.Close())
+		}
+		return nil, errors.Join(fmt.Errorf("sqlite: lock database: %w", err), file.Close())
+	}
+	if err := file.Truncate(0); err != nil {
+		return nil, errors.Join(fmt.Errorf("sqlite: write database lock owner: %w", err), releaseDatabaseLock(file))
+	}
+	owner := []byte(fmt.Sprintf("%d\n", os.Getpid()))
+	if written, err := file.WriteAt(owner, 0); err != nil {
+		return nil, errors.Join(fmt.Errorf("sqlite: write database lock owner: %w", err), releaseDatabaseLock(file))
+	} else if written != len(owner) {
+		return nil, errors.Join(fmt.Errorf("sqlite: write database lock owner: %w", io.ErrShortWrite), releaseDatabaseLock(file))
+	}
+	if err := file.Sync(); err != nil {
+		return nil, errors.Join(fmt.Errorf("sqlite: sync database lock owner: %w", err), releaseDatabaseLock(file))
+	}
+	return file, nil
+}
+
+func releaseDatabaseLock(file *os.File) error {
+	if file == nil {
+		return nil
+	}
+	unlockErr := syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	closeErr := file.Close()
+	return errors.Join(unlockErr, closeErr)
+}
+
+func verifyEncryptionKey(path string, key []byte) (resultErr error) {
+	conn, err := sqlite3.OpenFlags(encryptedDatabaseURI(path, "rwc"), sqlite3.OPEN_READWRITE|sqlite3.OPEN_CREATE|sqlite3.OPEN_URI)
+	if err != nil {
+		return fmt.Errorf("sqlite: open encrypted key probe: %w", err)
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, conn.Close())
+	}()
+	if disabled, err := conn.Config(sqlite3.DBCONFIG_NO_CKPT_ON_CLOSE, true); err != nil {
+		return fmt.Errorf("sqlite: disable checkpoint for encrypted key probe: %w", err)
+	} else if !disabled {
+		return errors.New("sqlite: failed to disable checkpoint for encrypted key probe")
+	}
+	if err := conn.Exec("PRAGMA hexkey='" + hex.EncodeToString(key) + "';"); err != nil {
+		return fmt.Errorf("sqlite: set Adiantum page key for probe: %w", err)
+	}
+	stmt, _, err := conn.Prepare(`SELECT count(*) FROM sqlite_schema`)
+	if err != nil {
+		return fmt.Errorf("sqlite: verify encrypted database key: %w", err)
+	}
+	if !stmt.Step() {
+		stepErr := stmt.Err()
+		if stepErr == nil {
+			stepErr = errors.New("sqlite: schema validation returned no row")
+		}
+		return errors.Join(fmt.Errorf("sqlite: verify encrypted database key: %w", stepErr), stmt.Close())
+	}
+	return stmt.Close()
+}
+
+func encryptedDatabaseURI(path string, mode string) string {
+	u := url.URL{Scheme: "file", Path: path}
+	query := u.Query()
+	query.Set("mode", mode)
+	query.Set("vfs", "adiantum")
+	u.RawQuery = query.Encode()
+	return u.String()
+}
+
+func openPool(path string, key []byte, mode string, synchronous string) (*sql.DB, error) {
+	keyHex := hex.EncodeToString(key)
+
+	db, err := driver.Open(encryptedDatabaseURI(path, mode), func(conn *sqlite3.Conn) error {
+		if err := conn.Exec("PRAGMA hexkey='" + keyHex + "';"); err != nil {
+			return fmt.Errorf("set Adiantum page key: %w", err)
+		}
+		if err := conn.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d;", busyTimeout.Milliseconds())); err != nil {
+			return fmt.Errorf("set busy timeout: %w", err)
+		}
+		if err := conn.Exec(fmt.Sprintf("PRAGMA synchronous=%s; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-%d; PRAGMA mmap_size=0;", synchronous, cacheSizeKiB)); err != nil {
+			return fmt.Errorf("configure SQLite connection: %w", err)
+		}
+		if err := fts5.Register(conn); err != nil {
+			return fmt.Errorf("register FTS5: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return db, nil
+}
+
+func synchronousPragma(mode SyncMode) (string, error) {
+	switch mode {
+	case SyncNormal:
+		return defaultSynchronousValue, nil
+	case SyncFull:
+		return "FULL", nil
+	default:
+		return "", fmt.Errorf("sqlite: unsupported synchronous mode %d", mode)
+	}
+}
+
+func verifyDatabaseFormat(ctx context.Context, db *sql.DB) error {
+	var markerTable string
+	if err := db.QueryRowContext(ctx, `SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?`, storeMetadataTable).Scan(&markerTable); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("sqlite: verify encrypted database format: wrong key or unreadable database: %w", err)
+		}
+		var schemaObjects int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema`).Scan(&schemaObjects); err != nil {
+			return fmt.Errorf("sqlite: inspect encrypted database schema: wrong key or unreadable database: %w", err)
+		}
+		if schemaObjects != 0 {
+			return errors.New("sqlite: database format marker is missing from a nonempty database")
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("sqlite: begin encrypted database initialization: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE %s (id INTEGER PRIMARY KEY CHECK (id = 1), format TEXT NOT NULL)`, storeMetadataTable)); err != nil {
+			return rollback(tx, fmt.Errorf("sqlite: create encrypted database marker: %w", err))
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(id, format) VALUES (1, ?)`, storeMetadataTable), storeFormat); err != nil {
+			return rollback(tx, fmt.Errorf("sqlite: write encrypted database marker: %w", err))
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("sqlite: commit encrypted database initialization: %w", err)
+		}
+		return nil
+	}
+
+	var format string
+	if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT format FROM %s WHERE id = 1`, storeMetadataTable)).Scan(&format); err != nil {
+		return fmt.Errorf("sqlite: database format marker is missing or unreadable; wrong key or uninitialized database: %w", err)
+	}
+	if format != storeFormat {
+		return fmt.Errorf("sqlite: unsupported database format %q", format)
+	}
+	return nil
+}
+
+func enableWAL(ctx context.Context, db *sql.DB) error {
+	var mode string
+	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
+		return fmt.Errorf("sqlite: enable WAL after database format initialization: %w", err)
+	}
+	if !strings.EqualFold(mode, "wal") {
+		return fmt.Errorf("sqlite: enable WAL: journal mode is %q, want wal", mode)
+	}
+	return nil
+}
+
+func closeWriterOnError(writer *sql.DB, cause error) error {
+	return errors.Join(cause, writer.Close())
+}
+
+func rollback(tx *sql.Tx, cause error) error {
+	return errors.Join(cause, tx.Rollback())
+}
