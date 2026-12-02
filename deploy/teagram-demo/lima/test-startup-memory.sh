@@ -12,6 +12,8 @@ FIXTURE_ROOT="$TMP_DIR/checkout"
 SECRETS_DIR="$TMP_DIR/secrets"
 RUNTIME_DIR="$TMP_DIR/runtime"
 REPORT_FILE=${LIMA_STARTUP_MEMORY_REPORT:-$TMP_DIR/lima-memory-report.txt}
+# shellcheck source=deploy/teagram-demo/lima/migration-memory-gate.sh
+source "$SCRIPT_DIR/migration-memory-gate.sh"
 EVENT_START_FILE="$TMP_DIR/stack-started-at"
 EVENT_LOG_FILE="$TMP_DIR/oom-events.log"
 EVENT_MONITOR_PID_FILE="$TMP_DIR/oom-event-monitor.pid"
@@ -266,8 +268,20 @@ verify_key_volume() {
   docker run --rm --network none --read-only --user 65532:65532 --cap-drop ALL \
     --mount "type=volume,source=${PROJECT}_tgkey,target=/var/lib/teagramd,readonly" \
     --entrypoint /bin/sh "$POSTGRES_IMAGE" -ec '
-      test "$(stat -c "%u:%g:%a" /var/lib/teagramd)" = "65532:65532:700"
-      test "$(stat -c "%u:%g:%a" /var/lib/teagramd/server_key.pem)" = "65532:65532:600"
+      check_metadata() {
+        expected=$1
+        path=$2
+        if ! actual=$(stat -c "%u:%g:%a" "$path"); then
+          printf "key volume metadata unavailable: expected uid:gid:mode=%s path=%s\n" "$expected" "$path" >&2
+          return 1
+        fi
+        if [ "$actual" != "$expected" ]; then
+          printf "key volume metadata mismatch: expected uid:gid:mode=%s actual=%s path=%s\n" "$expected" "$actual" "$path" >&2
+          return 1
+        fi
+      }
+      check_metadata 65532:65532:700 /var/lib/teagramd
+      check_metadata 65532:65532:600 /var/lib/teagramd/server_key.pem
     '
 }
 verify_key_volume
@@ -338,6 +352,8 @@ probe_frontdoor() {
     fi
     sleep 2
   done
+  printf 'edge /healthz was unreachable on project edge network %s after 10 attempts\n' \
+    "${PROJECT}_edge" >&2
   return 1
 }
 
@@ -350,20 +366,7 @@ verify_migration_probe() {
     return 1
   }
   line=${lines[0]}
-  [[ $line =~ ^migrate\ peak=([0-9]+)\ bytes\ unreclaimable=([0-9]+)\ bytes\ limit=([0-9]+)\ bytes\ headroom=(-?[0-9]+)\ bytes\ oom_kill=([0-9]+)\ exit=([0-9]+)$ ]] || {
-    printf 'migration cgroup memory measurement is malformed: %s\n' "$line" >&2
-    return 1
-  }
-  local peak=${BASH_REMATCH[1]} unreclaimable=${BASH_REMATCH[2]} limit=${BASH_REMATCH[3]}
-  local headroom=${BASH_REMATCH[4]} oom_kill=${BASH_REMATCH[5]} exit_code=${BASH_REMATCH[6]}
-  ((limit == 128 * 1024 * 1024 && peak <= limit && oom_kill == 0 \
-    && exit_code == 0 && headroom >= 2 * 1024 * 1024)) || {
-    printf 'migration memory probe failed its cap, headroom, OOM, or exit gate\n' >&2
-    return 1
-  }
-  printf 'scenario=first-start service=migrate peak=%s bytes unreclaimable=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s exit=%s\n' \
-    "$peak" "$unreclaimable" "$limit" "$headroom" "$oom_kill" "$exit_code" \
-    | tee -a "$REPORT_FILE"
+  verify_migration_probe_line "$line" | tee -a "$REPORT_FILE"
 }
 
 cat > "$REPORT_FILE" <<REPORT

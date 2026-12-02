@@ -3784,7 +3784,6 @@ jobs:
           else
             status=$?
           fi
-          sudo -n chmod 0644 "$LIMA_STARTUP_MEMORY_REPORT" 2>/dev/null || true
           exit "$status"
 
       - name: Add Lima memory report to the job summary

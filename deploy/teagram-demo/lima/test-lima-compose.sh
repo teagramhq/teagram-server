@@ -363,7 +363,8 @@ python3 - "$SCRIPT_DIR/test-startup-memory.sh" "$SCRIPT_DIR/verify-runtime.sh" \
   "$LIMA_COMPOSE" \
   "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   "$REPO_ROOT/.github/workflows/ci.yml" \
-  "$SCRIPT_DIR/README.md" <<'PY'
+  "$SCRIPT_DIR/README.md" \
+  "$SCRIPT_DIR/migration-memory-gate.sh" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -376,6 +377,7 @@ lima_compose = Path(sys.argv[4]).read_text(encoding="utf-8")
 fixture_writer = Path(sys.argv[5]).read_text(encoding="utf-8")
 workflow = Path(sys.argv[6]).read_text(encoding="utf-8")
 readme = Path(sys.argv[7]).read_text(encoding="utf-8")
+memory_gate = Path(sys.argv[8]).read_text(encoding="utf-8")
 required_startup = [
     "compose up --detach --wait --wait-timeout 240",
     "--prepare-lima-runtime",
@@ -383,8 +385,8 @@ required_startup = [
     "write-lima-blob-mode-fixture.py",
     "record-oom-events.sh",
     "verify_key_volume",
+    'source "$SCRIPT_DIR/migration-memory-gate.sh"',
     "verify_scenario first-start",
-    "headroom >= 2 * 1024 * 1024",
     'stop "$EVENT_MONITOR_PID" "$EVENT_MONITOR_TOKEN" 5',
 ]
 if any(value not in startup for value in required_startup):
@@ -404,12 +406,16 @@ required_migration_probe = [
 ]
 if any(value not in migration_probe for value in required_migration_probe):
     raise SystemExit("Lima migration probe must sample unreclaimable memory during Atlas and retain raw peak")
+if "verify_migration_probe_line" not in startup or "headroom >= 2 * 1024 * 1024" not in memory_gate:
+    raise SystemExit("Lima startup memory check must apply the tested migration memory gate")
 haproxy = re.search(r"(?ms)^  haproxy:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", lima_compose)
 if haproxy is None or "    depends_on:\n      teagramd:\n        condition: service_started" not in haproxy.group("body"):
     raise SystemExit("Lima HAProxy must start after teagramd to keep its startup health gate valid")
 key_volume_check = startup.split("verify_key_volume() {", 1)[1].split("\n}", 1)[0]
 if "--user 65532:65532" not in key_volume_check:
     raise SystemExit("Lima key-volume metadata must be checked as its owning runtime user")
+if "key volume metadata mismatch" not in key_volume_check or "expected uid:gid:mode=%s actual=%s" not in key_volume_check:
+    raise SystemExit("Lima key-volume metadata failures must report expected and actual ownership and mode")
 if any(value in startup for value in (
     'chmod 0644 "$SECRETS_DIR/turnstile-secret-key"',
     'chmod 0644 "$SECRETS_DIR/turnstile-qa-bypass-token"',
@@ -438,6 +444,8 @@ if "ONE_SHOT_SERVICES=(migrate)" not in runtime:
     raise SystemExit("Lima runtime memory verification omits the migration one-shot service")
 if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SCENARIO" not in runtime:
     raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
+if "sample=end-of-start" not in runtime:
+    raise SystemExit("Lima runtime headroom report must identify its end-of-start sample")
 if any(value in startup for value in ("demo-seed", "after-reseed", "IDLE_SECONDS")):
     raise SystemExit("Lima required memory probe must stop at first start; reseed and soak live elsewhere")
 if Path(sys.argv[6]).with_name("lima-memory-soak.yml").exists():
@@ -505,7 +513,7 @@ if [[ ${1:-} == inspect ]]; then
     oom_killed=false
     health=healthy
     case "$service" in
-      postgres) limit=58720256; pid=41001 ;;
+      postgres) limit=51380224; pid=41001 ;;
       teagramd) limit=50331648; pid=41002 ;;
       turnstile-egress) limit=41943040; pid=41003 ;;
       haproxy) limit=20971520; pid=41004 ;;
@@ -737,7 +745,7 @@ prepare_runtime_memory_fixture() {
   for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
     pid=$(runtime_pid "$service")
     case "$service" in
-      postgres) limit=58720256 ;;
+      postgres) limit=51380224 ;;
       teagramd) limit=50331648 ;;
       turnstile-egress) limit=41943040 ;;
       haproxy) limit=20971520 ;;
@@ -808,6 +816,7 @@ prepare_runtime_memory_fixture() {
 }
 
 run_migration_probe_case() {
+  local atlas_exit=${1:-0}
   local fixture=$TMP_DIR/migration-probe-fixture
   local atlas=$TMP_DIR/migration-probe-atlas.sh output status
   mkdir -p "$fixture"
@@ -825,23 +834,65 @@ mv "$stat_file.tmp" "$stat_file"
 sleep 0.25
 printf 'anon 4000000\nfile 94000000\nkernel 1000000\nshmem 1000000\n' > "$stat_file.tmp"
 mv "$stat_file.tmp" "$stat_file"
+exit "${TEAGRAM_DEMO_TEST_ATLAS_EXIT:-0}"
 SH
   chmod 755 "$atlas"
   if output=$(TEAGRAM_DEMO_TEST_CGROUP_ROOT="$fixture" \
     TEAGRAM_DEMO_TEST_ATLAS="$atlas" \
+    TEAGRAM_DEMO_TEST_ATLAS_EXIT="$atlas_exit" \
     "$SCRIPT_DIR/migrate-memory-probe.sh" fixture-argument 2>&1); then
     status=0
   else
     status=$?
   fi
-  if ((status == 0)) && grep -Fxq \
-    'migrate peak=98000000 bytes unreclaimable=18000000 bytes limit=100000000 bytes headroom=82000000 bytes oom_kill=0 exit=0' \
+  if ((status == atlas_exit)) && grep -Fxq \
+    "migrate peak=98000000 bytes unreclaimable=18000000 bytes limit=100000000 bytes headroom=82000000 bytes oom_kill=0 exit=$atlas_exit" \
     <<< "$output"; then
-    ok 'migration probe samples anon, shmem, and kernel while retaining raw peak'
+    if ((atlas_exit == 0)); then
+      ok 'migration probe samples anon, shmem, and kernel while retaining raw peak'
+    else
+      ok 'migration probe preserves a nonzero Atlas exit status'
+    fi
   else
-    not_ok 'migration probe samples anon, shmem, and kernel while retaining raw peak'
+    if ((atlas_exit == 0)); then
+      not_ok 'migration probe samples anon, shmem, and kernel while retaining raw peak'
+    else
+      not_ok 'migration probe preserves a nonzero Atlas exit status'
+    fi
     printf '%s\n' "$output" >&2
   fi
+}
+
+verify_migration_memory_gate_case() {
+  local name=$1 line=$2 should_pass=$3 output status
+  if output=$(verify_migration_probe_line "$line" 2>&1); then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ $should_pass == yes && $status == 0 ]] \
+    && grep -Fq 'service=migrate' <<<"$output"; then
+    ok "migration memory gate accepts $name"
+  elif [[ $should_pass == no && $status != 0 ]] \
+    && grep -Fq 'migration memory probe failed' <<<"$output"; then
+    ok "migration memory gate rejects $name"
+  else
+    not_ok "migration memory gate handles $name"
+    printf '%s\n' "$output" >&2
+  fi
+}
+
+run_migration_memory_gate_cases() {
+  # shellcheck source=deploy/teagram-demo/lima/migration-memory-gate.sh
+  source "$SCRIPT_DIR/migration-memory-gate.sh"
+  verify_migration_memory_gate_case 'healthy measurements' \
+    'migrate peak=98000000 bytes unreclaimable=18000000 bytes limit=134217728 bytes headroom=116217728 bytes oom_kill=0 exit=0' yes
+  verify_migration_memory_gate_case 'oom_kill=1' \
+    'migrate peak=98000000 bytes unreclaimable=18000000 bytes limit=134217728 bytes headroom=116217728 bytes oom_kill=1 exit=0' no
+  verify_migration_memory_gate_case 'headroom below 2 MiB' \
+    'migrate peak=132120576 bytes unreclaimable=132120576 bytes limit=134217728 bytes headroom=2097151 bytes oom_kill=0 exit=0' no
+  verify_migration_memory_gate_case 'nonzero Atlas exit' \
+    'migrate peak=98000000 bytes unreclaimable=18000000 bytes limit=134217728 bytes headroom=116217728 bytes oom_kill=0 exit=1' no
 }
 
 run_verify_runtime_case() {
@@ -875,7 +926,7 @@ run_verify_runtime_case() {
     fi
   elif [[ $scenario == runtime-cache-filled-peak ]]; then
     if ((status == 0)) && grep -Fq 'service=postgres ' "$output" \
-      && grep -Fq 'peak=58720256 bytes unreclaimable=25690112 bytes limit=58720256 bytes headroom=33030144 bytes' "$output" \
+      && grep -Fq 'peak=51380224 bytes unreclaimable=22478848 bytes limit=51380224 bytes headroom=28901376 bytes' "$output" \
       && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
       ok 'verify-runtime includes anon, kernel, and shmem in cache-filled cgroup headroom'
     else
@@ -1020,7 +1071,9 @@ run_oom_event_monitor_real_daemon_case() {
   fi
 }
 
-run_migration_probe_case
+run_migration_probe_case 0
+run_migration_probe_case 7
+run_migration_memory_gate_cases
 run_verify_runtime_case runtime-pass ''
 run_verify_runtime_case runtime-delayed-start ''
 run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'
@@ -1072,8 +1125,8 @@ expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
   '[.services[] | select((.mem_limit | tonumber) < 6291456 or (.memswap_limit | tonumber) < 6291456)] | length == 0'
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
-expect 'criterion 2: service limits include startup headroom and total 200 MiB' \
-  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 200 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "58720256" and .services.teagramd.mem_limit == "50331648" and .services.cloudflared.mem_limit == "31457280" and .services["turnstile-egress"].mem_limit == "41943040" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
+expect 'criterion 2: service limits total 193 MiB within the 200 MiB budget' \
+  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 193 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "51380224" and .services.teagramd.mem_limit == "50331648" and .services.cloudflared.mem_limit == "31457280" and .services["turnstile-egress"].mem_limit == "41943040" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
 expect 'criterion 2: server has a 48 MiB limit and 17 MiB Go memory limit' \
@@ -1084,8 +1137,8 @@ if [[ $PROBE_GOMEMLIMIT == 20MiB ]]; then
 else
   not_ok 'criterion 2: memory probe keeps its 20 MiB diagnostic Go memory limit'
 fi
-expect 'criterion 2: postgres is capped at 56 MiB for full-stack startup' \
-  '(.services.postgres.mem_limit | tonumber) == 58720256'
+expect 'criterion 2: postgres is capped at 49 MiB for full-stack startup' \
+  '(.services.postgres.mem_limit | tonumber) == 51380224'
 expect 'criterion 2: postgres runs with the lima config file' \
   '.services.postgres.volumes | any(.target == "/etc/postgresql/postgresql.conf" and (.source | endswith("deploy/teagram-demo/lima/postgresql.conf")))'
 expect 'criterion 2: Postgres readiness uses TCP past the temporary initdb server' \
@@ -1163,7 +1216,7 @@ expect 'criterion 4: fixed subnets are documented values' \
   '.networks.backend.ipam.config[0].subnet == "198.18.130.0/24" and .networks.egress.ipam.config[0].subnet == "198.18.132.0/24" and .networks.edge.ipam.config[0].subnet == "198.18.133.0/24"'
 
 # Postgres sized for its limit: the config file must keep shared_buffers and
-# max_connections small enough to fit 56 MiB.
+# max_connections small enough to fit 49 MiB.
 if grep -Eq '^shared_buffers = ([1-8])MB$' "$SCRIPT_DIR/postgresql.conf" \
   && grep -Eq '^max_connections = (2[0-9]|3[0-2])$' "$SCRIPT_DIR/postgresql.conf"; then
   ok 'postgres config: shared_buffers at most 8 MB, max_connections at most 32'
@@ -1185,7 +1238,7 @@ assert_config_failure 'check.sh rejects a build key' 'FAIL config-build:' "$TAMP
 assert_config_failure 'check.sh rejects qa-invite' 'FAIL config-qa-invite:' "$TAMPERED_CONFIG_DIR/qa-invite.json"
 assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL postgres-pool:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
 assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
-  'FAIL mem-limits: all services except one-shot migrate total 250 MiB, budget is 200 MiB' \
+  'FAIL mem-limits: all services except one-shot migrate total 243 MiB, budget is 200 MiB' \
   "$TAMPERED_CONFIG_DIR/memory.json"
 assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
@@ -1481,7 +1534,7 @@ for name in env-file secret-files tunnel-token compose-config haproxy-config con
     not_ok "check.sh passes $name on the fixture"
   fi
 done
-if grep -q '^PASS mem-limits (200 MiB of 200 MiB)$' "$CHECK_OUT"; then
+if grep -q '^PASS mem-limits (193 MiB of 200 MiB)$' "$CHECK_OUT"; then
   ok 'check.sh validates the single-server memory ceiling'
 else
   not_ok 'check.sh validates the single-server memory ceiling'

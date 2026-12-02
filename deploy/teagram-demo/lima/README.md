@@ -9,15 +9,15 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | File | Purpose |
 | --- | --- |
 | `compose.yaml` | The stack: postgres, migrate, one teagramd, turnstile-egress, haproxy, edge, cloudflared. |
-| `postgresql.conf` | Postgres settings sized for its 56 MiB limit. |
+| `postgresql.conf` | Postgres settings sized for its 49 MiB limit. |
 | `prepare-blobs.sh` | Root, idempotent: fully allocated 4 GiB ext4 filesystem at `/srv/teagram-demo-blobs`, preserving 100 MiB free on the host filesystem, and proxy runtime directories outside the privileged checkout. Run once before starting the stack. |
 | `install-egress-isolation.sh` | Root, idempotent: installs source-scoped `FORWARD`, `DOCKER-USER`, and host `INPUT` rules and enables ordered OpenRC firewall and stack services. |
 | `egress-isolation-threat-model.md` | Scope, trust boundaries, controls, and residual risks for the Lima demo firewall policy. |
 | `deploy-access-threat-model.md` | Key custody and revocation, forced-command effects, listener isolation, and recovery for root SSH deployment access. |
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
-| `test-startup-memory.sh` | Starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, checks the front door, and records each service's first-start cgroup peak, unreclaimable memory, limit, headroom, and OOM state. |
-| `verify-runtime.sh` | Read-only post-start check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, any `oom_kill`, headroom against unreclaimable memory (anon, shmem and kernel from `memory.stat`, sampled at the check) with the raw cgroup peak printed beside it, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
+| `test-startup-memory.sh` | Starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, checks the front door, and records each service's cgroup peak and end-of-start unreclaimable memory, limit, headroom, and OOM state. |
+| `verify-runtime.sh` | Read-only post-start check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, any `oom_kill`, end-of-start headroom against unreclaimable memory (anon, shmem and kernel from `memory.stat`) with the raw cgroup peak printed beside it, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
 | `record-oom-events.sh` | Starts the Docker event recorder before Compose and waits for its unique internal-network sentinel event before allowing startup. |
 | `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
 | `oom-event-monitor-control.py` | Uses Linux pidfds and a per-recorder token to inspect or stop the OOM event monitor without signaling a recycled PID. |
@@ -65,14 +65,14 @@ long-running sum stays at or below 200; migrate is excluded from that sum.
 
 | Service | Limit | Peak evidence and headroom |
 | --- | --- | --- |
-| postgres | 56 | 43.82 MiB under 9-client pgbench with 8 MiB `shared_buffers`; 12.18 MiB above the sample |
+| postgres | 49 | 43.82 MiB under 9-client pgbench with 8 MiB `shared_buffers`; 5.18 MiB below the cap |
 | teagramd | 48 | 43.25 MiB pinned-image upload run under an earlier 24 MiB Go soft limit; 4.75 MiB above the sample |
 | cloudflared | 30 | Existing 25 MiB sample; 5 MiB above the sample |
 | turnstile-egress (squid) | 40 | Hosted x86 CI, pinned image: 29,343,744-byte cgroup peak (27.984375 MiB), 12,599,296 bytes (12.015625 MiB) below the cap, `oom_kill=0` ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46537734845/job/142268543149)); Lima OOM-killed at the prior 24 MiB cap with about 16 MiB anon RSS |
 | haproxy | 20 | Hosted x86 CI, pinned image: 16,519,168-byte cgroup peak (15.75390625 MiB), 4,452,352 bytes (4.24609375 MiB) below the cap, `oom_kill=0` ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46537734845/job/142268543149)); Lima OOM-killed at the prior 10 MiB cap |
 | edge (nginx) | 6 | Existing 2 MiB sample; 4 MiB above the sample |
 | migrate (one-shot) | 128 | Pinned-image CI peak: 102,612,992 bytes; 31,604,736 bytes headroom, `oom_kill=0`, exit 0 ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)) |
-| **Long-running total** | **200** | **At the 200 MiB limit budget** |
+| **Long-running total** | **193** | **7 MiB remains unallocated within the 200 MiB budget** |
 
 The Lima Compose environment caps the server pool at `TG_PG_MAX_CONNS=3`.
 The rollout uses a short maintenance window: it stops the old teagramd before
@@ -80,8 +80,8 @@ starting the new one, checks `/healthz`, and restarts the previous image if the
 new image fails. The two revisions never run together, so deploys do not need
 headroom for a second server. The 128 MiB `migrate` container runs while the
 server is stopped. A 20-second, 9-client pgbench run sampled 43.82 MiB under
-the 56 MiB container limit; the Lima limit is also 56 MiB, leaving 12.18 MiB
-above that sample. The local host is ARM64,
+the 56 MiB test container limit; the configured Lima cap is 49 MiB, leaving
+5.18 MiB above that sample. The local host is ARM64,
 so this measurement used its local PostgreSQL 18.7 ARM64 image; the Lima
 Compose image remains pinned to linux/amd64.
 
@@ -126,20 +126,20 @@ check at the former 49 MiB cap, and again at 56 MiB. The cause was the check
 query itself: its 18 `information_schema.columns` lookups made the planner
 allocate 17 MiB (backend peak RSS 48 MiB on a freshly migrated database). The
 check now reads `pg_attribute`, which plans in under 1 MiB (backend peak RSS
-19 MiB) and returns the same result. Postgres has 56 MiB, using the
-remaining 7 MiB of Lima's service budget, so a fresh backend and the other
-server slot's connections do not share a 49 MiB cap; the other service limits
-are unchanged.
+19 MiB) and returns the same result. The configured Postgres cap is restored
+to 49 MiB; the other service limits are unchanged.
 Headroom is measured against unreclaimable memory, not `memory.peak`: the peak
 counts reclaimable page cache, so postgres reaches its cap on file cache alone
 (58,720,256 of 58,720,256 bytes at first start) with `oom_kill=0`, and no limit
 could pass a gate on it. Both numbers are printed; any `oom_kill` fails.
-The long-running Lima stack uses 200 MiB of limits. `migrate` has a separate
-128 MiB one-shot cap and is excluded from that sum. The Lima host had 365 MiB
-available with the stack stopped, leaving 172 MiB after subtracting the
-configured long-running limits. The read-only `verify-runtime.sh` check requires
-at least 100 MiB available after startup and confirms every demo container
-reports `OOMKilled=false`. OpenRC records the stack supervisor start time and
+The long-running Lima stack uses 193 MiB of limits within its 200 MiB budget.
+`migrate` has a separate 128 MiB one-shot cap and is excluded from that sum.
+The Lima host had 365 MiB available with the stack stopped, leaving at least
+165 MiB after reserving the full 200 MiB budget. The read-only
+`verify-runtime.sh` check requires at least 100 MiB available after startup and
+confirms every demo container reports `OOMKilled=false`. Its unreclaimable
+memory and headroom fields are end-of-start samples, not startup-window maxima.
+OpenRC records the stack supervisor start time and
 resets `/var/lib/teagram-demo/lima/runtime/oom-events.log` before launch. The
 supervisor starts `record-oom-events.sh` before Compose. The recorder converts
 the stack's RFC 3339 start time to Docker's Unix-seconds event cursor and opens a

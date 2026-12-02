@@ -579,7 +579,7 @@ type queryRower interface {
 // schemaCheckQuery reads every sentinel checkSchema requires in one round
 // trip. Column checks read pg_attribute, not information_schema.columns: the
 // view's expansion makes the planner allocate about 17 MiB for this query, which
-// OOM-kills a backend inside the Lima demo's 56 MiB postgres container at the
+// OOM-kills a backend inside the Lima demo's 49 MiB postgres container at the
 // first server start after a migration.
 const schemaCheckQuery = `
 		SELECT to_regclass('public.chat_participants') IS NOT NULL,
@@ -714,7 +714,13 @@ func (s *Store) checkSchema(ctx context.Context, q queryRower) error {
 	if err != nil {
 		return fmt.Errorf("schema check: %w", err)
 	}
-	if !hasParticipants || !hasFanoutID || !hasEvents || !hasUserStatus || !hasEncryptedEvents || !hasFwdFromID || !hasReactions || !hasPinnedChat || !hasPinnedChannel || !hasNameTsv || !hasRateLimits || !hasNotifySettings || !hasSendCodeIP || !hasSignInFail || !hasLoginMode || !hasAuthorizationTTL || !hasAdminSessions || !hasPartSize || !hasPartBlobKey || hasPartPayload || !hasMessageFileIdx || !hasPartBlobKeyIdx || !hasBlockedUsers || !hasRegistrationInvites || !hasRegistrationInviteLiveIdx || !hasServerAdministration || !hasFileSubtypeRights || !hasValidatedFileSubtypeRights || !hasFileMediaMetadata || !hasValidatedFileMediaMetadata || !hasLanguageCatalog || !hasChannelReadState || !hasFleetSnapshots || !hasFleetLiveAccounts || !hasSRPChallenges || !hasAuthKeysEverBound || !hasValidatedAuthKeysEverBound || !hasChatPhotoColumns || !hasChatPhotoPair || !hasChatPhotoOwnership || !hasChatPhotoIndex || !hasChatPhotoReceiptIndex || !hasOwnerDialogCounts || !hasDialogsOwnerPageIdx {
+	if !hasPartSize {
+		return errors.New("database schema is not migrated: required column upload_parts.size is missing; run: atlas migrate apply --env local")
+	}
+	if hasPartPayload {
+		return errors.New("database schema is not migrated: obsolete column upload_parts.payload is present; run: atlas migrate apply --env local")
+	}
+	if !hasParticipants || !hasFanoutID || !hasEvents || !hasUserStatus || !hasEncryptedEvents || !hasFwdFromID || !hasReactions || !hasPinnedChat || !hasPinnedChannel || !hasNameTsv || !hasRateLimits || !hasNotifySettings || !hasSendCodeIP || !hasSignInFail || !hasLoginMode || !hasAuthorizationTTL || !hasAdminSessions || !hasPartBlobKey || !hasMessageFileIdx || !hasPartBlobKeyIdx || !hasBlockedUsers || !hasRegistrationInvites || !hasRegistrationInviteLiveIdx || !hasServerAdministration || !hasFileSubtypeRights || !hasValidatedFileSubtypeRights || !hasFileMediaMetadata || !hasValidatedFileMediaMetadata || !hasLanguageCatalog || !hasChannelReadState || !hasFleetSnapshots || !hasFleetLiveAccounts || !hasSRPChallenges || !hasAuthKeysEverBound || !hasValidatedAuthKeysEverBound || !hasChatPhotoColumns || !hasChatPhotoPair || !hasChatPhotoOwnership || !hasChatPhotoIndex || !hasChatPhotoReceiptIndex || !hasOwnerDialogCounts || !hasDialogsOwnerPageIdx {
 		return errors.New("database schema is not migrated; run: atlas migrate apply --env local")
 	}
 	return nil
