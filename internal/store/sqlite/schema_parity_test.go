@@ -27,17 +27,18 @@ type columnShape struct {
 }
 
 type indexShape struct {
-	table       string
-	name        string
-	method      string
-	unique      bool
-	partial     bool
-	primary     bool
-	columns     []string
-	expressions []string
-	directions  []string
-	collations  []string
-	predicate   string
+	table            string
+	name             string
+	method           string
+	unique           bool
+	nullsNotDistinct bool
+	partial          bool
+	primary          bool
+	columns          []string
+	expressions      []string
+	directions       []string
+	collations       []string
+	predicate        string
 }
 
 type foreignKeyShape struct {
@@ -662,7 +663,7 @@ func readPostgresSchema(t *testing.T, ctx context.Context, conn *pgx.Conn) schem
 	rows.Close()
 
 	rows, err = conn.Query(ctx, `
-		SELECT tbl.relname, idx.relname, am.amname, pi.indisunique, pi.indisprimary,
+		SELECT tbl.relname, idx.relname, am.amname, pi.indisunique, pi.indnullsnotdistinct, pi.indisprimary,
 		       (pi.indpred IS NOT NULL),
 		       ARRAY(SELECT COALESCE(att.attname, '<expression>')
 	             FROM unnest(pi.indkey) WITH ORDINALITY AS key(attnum,ordinality)
@@ -688,7 +689,7 @@ func readPostgresSchema(t *testing.T, ctx context.Context, conn *pgx.Conn) schem
 	}
 	for rows.Next() {
 		var index indexShape
-		if err := rows.Scan(&index.table, &index.name, &index.method, &index.unique, &index.primary, &index.partial, &index.columns, &index.expressions, &index.directions, &index.collations, &index.predicate); err != nil {
+		if err := rows.Scan(&index.table, &index.name, &index.method, &index.unique, &index.nullsNotDistinct, &index.primary, &index.partial, &index.columns, &index.expressions, &index.directions, &index.collations, &index.predicate); err != nil {
 			rows.Close()
 			t.Fatalf("scan Postgres index: %v", err)
 		}
@@ -1035,7 +1036,7 @@ func indexKey(index indexShape) string {
 		}
 		keys[i] += " COLLATE " + collation + " " + direction
 	}
-	return fmt.Sprintf("%s|unique=%t|partial=%t|predicate=%s|%s", index.table, index.unique, index.partial, normalizeIndexSQL(index.predicate), strings.Join(keys, ","))
+	return fmt.Sprintf("%s|unique=%t|nulls-not-distinct=%t|partial=%t|predicate=%s|%s", index.table, index.unique, index.nullsNotDistinct, index.partial, normalizeIndexSQL(index.predicate), strings.Join(keys, ","))
 }
 
 func normalizeIndexCollation(collation string) string {
@@ -1462,6 +1463,71 @@ func TestSchemaIndexParityChecksCollationAndSortOrder(t *testing.T) {
 		if indexKey(postgresIndex) == indexKey(sqliteIndex) {
 			t.Errorf("index key accepted mismatched collation or sort order for %s", name)
 		}
+	}
+}
+
+func TestSchemaIndexParityChecksNullTreatment(t *testing.T) {
+	ctx := context.Background()
+	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
+	if err != nil {
+		t.Fatalf("connect to migrated Postgres schema: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := postgres.Close(ctx); err != nil {
+			t.Errorf("close Postgres schema connection: %v", err)
+		}
+	})
+
+	sqliteDB, err := Open(filepath.Join(t.TempDir(), "null-treatment.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open embedded SQLite schema: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sqliteDB.Close(); err != nil {
+			t.Errorf("close SQLite schema database: %v", err)
+		}
+	})
+
+	if _, err := postgres.Exec(ctx, `CREATE TABLE parity_null_probe (value TEXT)`); err != nil {
+		t.Fatalf("create Postgres null-treatment probe: %v", err)
+	}
+	if _, err := postgres.Exec(ctx, `CREATE UNIQUE INDEX parity_nulls_not_distinct_idx ON parity_null_probe (value) NULLS NOT DISTINCT`); err != nil {
+		t.Fatalf("create Postgres NULLS NOT DISTINCT index: %v", err)
+	}
+	if _, err := postgres.Exec(ctx, `CREATE UNIQUE INDEX parity_nulls_distinct_idx ON parity_null_probe (value) NULLS DISTINCT`); err != nil {
+		t.Fatalf("create Postgres NULLS DISTINCT index: %v", err)
+	}
+	if _, err := sqliteDB.ExecContext(ctx, `CREATE TABLE parity_null_probe (value TEXT)`); err != nil {
+		t.Fatalf("create SQLite null-treatment probe: %v", err)
+	}
+	for _, name := range []string{"parity_nulls_not_distinct_idx", "parity_nulls_distinct_idx"} {
+		if _, err := sqliteDB.ExecContext(ctx, `CREATE UNIQUE INDEX `+name+` ON parity_null_probe (value)`); err != nil {
+			t.Fatalf("create SQLite index %s: %v", name, err)
+		}
+	}
+
+	postgresSchema := readPostgresSchema(t, ctx, postgres)
+	sqliteSchema := readSQLiteSchema(t, ctx, sqliteDB.reader)
+	indexByName := func(indexes []indexShape, name string) indexShape {
+		t.Helper()
+		for _, index := range indexes {
+			if index.name == name {
+				return index
+			}
+		}
+		t.Fatalf("index %s missing from schema", name)
+		return indexShape{}
+	}
+	notDistinct := indexByName(postgresSchema.indexes, "parity_nulls_not_distinct_idx")
+	sqliteNullsDistinct := indexByName(sqliteSchema.indexes, "parity_nulls_not_distinct_idx")
+	if indexKey(notDistinct) == indexKey(sqliteNullsDistinct) {
+		t.Fatal("index key accepted PostgreSQL NULLS NOT DISTINCT as SQLite NULLS DISTINCT")
+	}
+
+	postgresNullsDistinct := indexByName(postgresSchema.indexes, "parity_nulls_distinct_idx")
+	sqliteNullsDistinct = indexByName(sqliteSchema.indexes, "parity_nulls_distinct_idx")
+	if indexKey(postgresNullsDistinct) != indexKey(sqliteNullsDistinct) {
+		t.Fatalf("equivalent NULLS DISTINCT index keys differ: %q and %q", indexKey(postgresNullsDistinct), indexKey(sqliteNullsDistinct))
 	}
 }
 
