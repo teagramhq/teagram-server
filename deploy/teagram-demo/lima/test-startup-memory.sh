@@ -199,45 +199,13 @@ python3 "$FIXTURE_ROOT/deploy/teagram-demo/blob-mode/blob-mode-state.py" authori
   --state-dir "$FIXTURE_ROOT/.state/blob-mode" \
   --report-root "$FIXTURE_ROOT/.state/teagram-demo/reports" >/dev/null
 
-cat > "$TMP_DIR/migrate-memory-probe.sh" <<'SH'
-#!/bin/sh
-set -u
-/atlas "$@" &
-child=$!
-set +e
-wait "$child"
-exit_code=$?
-set -e
-
-if [ -r /sys/fs/cgroup/memory.peak ] && [ -r /sys/fs/cgroup/memory.max ] && [ -r /sys/fs/cgroup/memory.events ]; then
-  peak=$(cat /sys/fs/cgroup/memory.peak)
-  limit=$(cat /sys/fs/cgroup/memory.max)
-  oom_kill=$(awk '$1 == "oom_kill" { print $2 }' /sys/fs/cgroup/memory.events)
-elif [ -r /sys/fs/cgroup/memory/memory.max_usage_in_bytes ] && [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ] && [ -r /sys/fs/cgroup/memory/memory.oom_control ]; then
-  peak=$(cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes)
-  limit=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes)
-  oom_kill=$(awk '$1 == "oom_kill" { print $2 }' /sys/fs/cgroup/memory/memory.oom_control)
-else
-  echo 'migration memory cgroup counters are unavailable' >&2
-  exit 2
-fi
-case "$peak:$limit:$oom_kill" in
-  *[!0-9:]*|:*|*:) echo 'migration memory cgroup counters are invalid' >&2; exit 2 ;;
-esac
-headroom=$((limit - peak))
-printf 'migrate peak=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s exit=%s\n' \
-  "$peak" "$limit" "$headroom" "$oom_kill" "$exit_code"
-exit "$exit_code"
-SH
-chmod 0644 "$TMP_DIR/migrate-memory-probe.sh"
-
 cat > "$TMP_DIR/override.yaml" <<YAML
 services:
   migrate:
     entrypoint: ["/bin/sh", "/tmp/migrate-memory-probe.sh"]
     volumes:
       - type: bind
-        source: $TMP_DIR/migrate-memory-probe.sh
+        source: $FIXTURE_ROOT/deploy/teagram-demo/lima/migrate-memory-probe.sh
         target: /tmp/migrate-memory-probe.sh
         read_only: true
   teagramd:
@@ -382,18 +350,19 @@ verify_migration_probe() {
     return 1
   }
   line=${lines[0]}
-  [[ $line =~ ^migrate\ peak=([0-9]+)\ bytes\ limit=([0-9]+)\ bytes\ headroom=(-?[0-9]+)\ bytes\ oom_kill=([0-9]+)\ exit=([0-9]+)$ ]] || {
+  [[ $line =~ ^migrate\ peak=([0-9]+)\ bytes\ unreclaimable=([0-9]+)\ bytes\ limit=([0-9]+)\ bytes\ headroom=(-?[0-9]+)\ bytes\ oom_kill=([0-9]+)\ exit=([0-9]+)$ ]] || {
     printf 'migration cgroup memory measurement is malformed: %s\n' "$line" >&2
     return 1
   }
-  local peak=${BASH_REMATCH[1]} limit=${BASH_REMATCH[2]} headroom=${BASH_REMATCH[3]}
-  local oom_kill=${BASH_REMATCH[4]} exit_code=${BASH_REMATCH[5]}
-  ((limit == 128 * 1024 * 1024 && oom_kill == 0 && exit_code == 0 && headroom >= 2 * 1024 * 1024)) || {
+  local peak=${BASH_REMATCH[1]} unreclaimable=${BASH_REMATCH[2]} limit=${BASH_REMATCH[3]}
+  local headroom=${BASH_REMATCH[4]} oom_kill=${BASH_REMATCH[5]} exit_code=${BASH_REMATCH[6]}
+  ((limit == 128 * 1024 * 1024 && peak <= limit && oom_kill == 0 \
+    && exit_code == 0 && headroom >= 2 * 1024 * 1024)) || {
     printf 'migration memory probe failed its cap, headroom, OOM, or exit gate\n' >&2
     return 1
   }
-  printf 'scenario=first-start service=migrate peak=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s exit=%s\n' \
-    "$peak" "$limit" "$headroom" "$oom_kill" "$exit_code" \
+  printf 'scenario=first-start service=migrate peak=%s bytes unreclaimable=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s exit=%s\n' \
+    "$peak" "$unreclaimable" "$limit" "$headroom" "$oom_kill" "$exit_code" \
     | tee -a "$REPORT_FILE"
 }
 

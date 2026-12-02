@@ -349,7 +349,7 @@ else
   not_ok 'Lima egress threat model is listed with the firewall files'
 fi
 
-for script in test-startup-memory.sh verify-runtime.sh record-oom-events.sh \
+for script in test-startup-memory.sh migrate-memory-probe.sh verify-runtime.sh record-oom-events.sh \
   record-oom-events.py oom-event-monitor-control.py; do
   if [[ -x "$SCRIPT_DIR/$script" ]]; then
     ok "Lima memory check is executable: $script"
@@ -359,6 +359,7 @@ for script in test-startup-memory.sh verify-runtime.sh record-oom-events.sh \
 done
 
 python3 - "$SCRIPT_DIR/test-startup-memory.sh" "$SCRIPT_DIR/verify-runtime.sh" \
+  "$SCRIPT_DIR/migrate-memory-probe.sh" \
   "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   "$REPO_ROOT/.github/workflows/ci.yml" \
   "$SCRIPT_DIR/README.md" <<'PY'
@@ -369,9 +370,10 @@ import sys
 
 startup = Path(sys.argv[1]).read_text(encoding="utf-8")
 runtime = Path(sys.argv[2]).read_text(encoding="utf-8")
-fixture_writer = Path(sys.argv[3]).read_text(encoding="utf-8")
-workflow = Path(sys.argv[4]).read_text(encoding="utf-8")
-readme = Path(sys.argv[5]).read_text(encoding="utf-8")
+migration_probe = Path(sys.argv[3]).read_text(encoding="utf-8")
+fixture_writer = Path(sys.argv[4]).read_text(encoding="utf-8")
+workflow = Path(sys.argv[5]).read_text(encoding="utf-8")
+readme = Path(sys.argv[6]).read_text(encoding="utf-8")
 required_startup = [
     "compose up --detach --wait --wait-timeout 240",
     "--prepare-lima-runtime",
@@ -380,13 +382,26 @@ required_startup = [
     "record-oom-events.sh",
     "verify_key_volume",
     "verify_scenario first-start",
-    "memory.peak",
-    "memory.events",
     "headroom >= 2 * 1024 * 1024",
     'stop "$EVENT_MONITOR_PID" "$EVENT_MONITOR_TOKEN" 5',
 ]
 if any(value not in startup for value in required_startup):
     raise SystemExit("Lima memory CI must prepare and measure a full production-shaped stack")
+required_migration_probe = [
+    '"$ATLAS_BIN" "$@" &',
+    'while kill -0 "$child"',
+    'memory.peak',
+    'memory.events',
+    'memory.stat',
+    '"anon"',
+    '"shmem"',
+    '"kernel"',
+    'sleep 0.05',
+    'headroom=$((limit - max_unreclaimable))',
+    'migrate peak=%s bytes unreclaimable=%s bytes limit=%s bytes headroom=%s bytes',
+]
+if any(value not in migration_probe for value in required_migration_probe):
+    raise SystemExit("Lima migration probe must sample unreclaimable memory during Atlas and retain raw peak")
 key_volume_check = startup.split("verify_key_volume() {", 1)[1].split("\n}", 1)[0]
 if "--user 65532:65532" not in key_volume_check:
     raise SystemExit("Lima key-volume metadata must be checked as its owning runtime user")
@@ -420,7 +435,7 @@ if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SC
     raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
 if any(value in startup for value in ("demo-seed", "after-reseed", "IDLE_SECONDS")):
     raise SystemExit("Lima required memory probe must stop at first start; reseed and soak live elsewhere")
-if Path(sys.argv[4]).with_name("lima-memory-soak.yml").exists():
+if Path(sys.argv[5]).with_name("lima-memory-soak.yml").exists():
     raise SystemExit("Lima memory soak workflow does not belong to the first-start probe")
 if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
     raise SystemExit("Lima memory report must stay readable by the summary and upload steps")
@@ -713,7 +728,7 @@ runtime_pid() {
 }
 
 prepare_runtime_memory_fixture() {
-  local scenario=$1 available_kib=$2 service pid limit cgroup_limit peak oom_kill anon
+  local scenario=$1 available_kib=$2 service pid limit cgroup_limit peak oom_kill anon kernel shmem
   for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
     pid=$(runtime_pid "$service")
     case "$service" in
@@ -730,11 +745,13 @@ prepare_runtime_memory_fixture() {
     fi
     peak=$((limit / 2))
     anon=$((limit / 4))
+    kernel=$((limit / 8))
+    shmem=$((limit / 16))
     oom_kill=0
     if [[ $scenario == runtime-oom-kill && $service == haproxy ]]; then
       oom_kill=1
     elif [[ $scenario == runtime-low-headroom && $service == edge ]]; then
-      anon=$((limit - 2097151))
+      anon=$((limit - 2097151 - kernel - shmem))
     elif [[ $scenario == runtime-cache-filled-peak && ( $service == postgres || $service == haproxy ) ]]; then
       peak=$limit
     fi
@@ -744,7 +761,8 @@ prepare_runtime_memory_fixture() {
     printf '%s\n' "$cgroup_limit" > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.max"
     printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill %s\n' "$oom_kill" \
       > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.events"
-    printf 'anon %s\nfile %s\nkernel %s\nshmem %s\n' "$anon" "$((limit - anon))" 0 0 \
+    printf 'anon %s\nfile %s\nkernel %s\nshmem %s\n' "$anon" \
+      "$((limit - anon - kernel - shmem))" "$kernel" "$shmem" \
       > "$RUNTIME_CGROUP_ROOT/lima-test/$service/memory.stat"
   done
   printf 'MemTotal: 1048576 kB\nMemAvailable: %s kB\n' "$available_kib" > "$RUNTIME_MEMINFO"
@@ -784,6 +802,43 @@ prepare_runtime_memory_fixture() {
   esac
 }
 
+run_migration_probe_case() {
+  local fixture=$TMP_DIR/migration-probe-fixture
+  local atlas=$TMP_DIR/migration-probe-atlas.sh output status
+  mkdir -p "$fixture"
+  printf '98000000\n' > "$fixture/memory.peak"
+  printf '100000000\n' > "$fixture/memory.max"
+  printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' > "$fixture/memory.events"
+  printf 'anon 1000000\nfile 96000000\nkernel 1000000\nshmem 2000000\n' \
+    > "$fixture/memory.stat"
+  cat > "$atlas" <<'SH'
+#!/bin/sh
+set -eu
+stat_file=$TEAGRAM_DEMO_TEST_CGROUP_ROOT/memory.stat
+printf 'anon 10000000\nfile 80000000\nkernel 3000000\nshmem 5000000\n' > "$stat_file.tmp"
+mv "$stat_file.tmp" "$stat_file"
+sleep 0.25
+printf 'anon 4000000\nfile 94000000\nkernel 1000000\nshmem 1000000\n' > "$stat_file.tmp"
+mv "$stat_file.tmp" "$stat_file"
+SH
+  chmod 755 "$atlas"
+  if output=$(TEAGRAM_DEMO_TEST_CGROUP_ROOT="$fixture" \
+    TEAGRAM_DEMO_TEST_ATLAS="$atlas" \
+    "$SCRIPT_DIR/migrate-memory-probe.sh" fixture-argument 2>&1); then
+    status=0
+  else
+    status=$?
+  fi
+  if ((status == 0)) && grep -Fxq \
+    'migrate peak=98000000 bytes unreclaimable=18000000 bytes limit=100000000 bytes headroom=82000000 bytes oom_kill=0 exit=0' \
+    <<< "$output"; then
+    ok 'migration probe samples anon, shmem, and kernel while retaining raw peak'
+  else
+    not_ok 'migration probe samples anon, shmem, and kernel while retaining raw peak'
+    printf '%s\n' "$output" >&2
+  fi
+}
+
 run_verify_runtime_case() {
   local scenario=$1 expected=$2 available_kib=${3:-200000} timeout_seconds=${4:-180}
   local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS
@@ -815,11 +870,11 @@ run_verify_runtime_case() {
     fi
   elif [[ $scenario == runtime-cache-filled-peak ]]; then
     if ((status == 0)) && grep -Fq 'service=postgres ' "$output" \
-      && grep -Fq 'peak=58720256 bytes unreclaimable=14680064 bytes' "$output" \
+      && grep -Fq 'peak=58720256 bytes unreclaimable=25690112 bytes limit=58720256 bytes headroom=33030144 bytes' "$output" \
       && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
-      ok 'verify-runtime accepts a cache-filled cgroup peak with unreclaimable headroom'
+      ok 'verify-runtime includes anon, kernel, and shmem in cache-filled cgroup headroom'
     else
-      not_ok 'verify-runtime accepts a cache-filled cgroup peak with unreclaimable headroom'
+      not_ok 'verify-runtime includes anon, kernel, and shmem in cache-filled cgroup headroom'
       cat "$output" >&2
     fi
   elif [[ $scenario == runtime-delayed-start ]]; then
@@ -960,6 +1015,7 @@ run_oom_event_monitor_real_daemon_case() {
   fi
 }
 
+run_migration_probe_case
 run_verify_runtime_case runtime-pass ''
 run_verify_runtime_case runtime-delayed-start ''
 run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'
