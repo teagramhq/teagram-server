@@ -1514,7 +1514,7 @@ CREATE TABLE children (
 INSERT INTO parents(id, name) VALUES (1, 'parent');
 INSERT INTO children(id, parent_id) VALUES (1, 1);
 `),
-		migration("000002_rebuild_parent.sql", `
+		migration("000002_rebuild_parent.sql", `-- teagram: foreign-keys=off
 CREATE TABLE parents_new (
 	id INTEGER PRIMARY KEY,
 	name TEXT NOT NULL,
@@ -1552,6 +1552,40 @@ ALTER TABLE parents_new RENAME TO parents;
 	}
 }
 
+func TestMigratorKeepsForeignKeyActionsEnabledForOrdinaryMigrations(t *testing.T) {
+	migrations := migrationFS(
+		migration("000001_create_parent.sql", `
+CREATE TABLE parents (
+	id INTEGER PRIMARY KEY,
+	name TEXT NOT NULL
+);
+CREATE TABLE children (
+	id INTEGER PRIMARY KEY,
+	parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE
+);
+INSERT INTO parents(id, name) VALUES (1, 'original');
+INSERT INTO children(id, parent_id) VALUES (1, 1);
+`),
+		migration("000002_replace_parent.sql", `
+DELETE FROM parents WHERE id = 1;
+INSERT INTO parents(id, name) VALUES (1, 'replacement');
+`),
+	)
+	h, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "store.db"), testKey(), Options{}, migrations)
+	if err != nil {
+		t.Fatalf("open database with parent replacement migration: %v", err)
+	}
+	defer closeTestDB(t, h)
+
+	var childCount int
+	if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM children`).Scan(&childCount); err != nil {
+		t.Fatalf("count children after parent replacement: %v", err)
+	}
+	if childCount != 0 {
+		t.Fatalf("child count after parent replacement = %d, want 0 after ON DELETE CASCADE", childCount)
+	}
+}
+
 func TestMigratorRejectsForeignKeyViolationsAndKeepsMigrationPending(t *testing.T) {
 	const schema = `
 CREATE TABLE parents (id INTEGER PRIMARY KEY);
@@ -1575,7 +1609,8 @@ INSERT INTO children(id, parent_id) VALUES (1, 1);
 
 	withOrphan := migrationFS(
 		migration("000001_schema.sql", schema),
-		migration("000002_orphan_child.sql", `DELETE FROM parents WHERE id = 1;`),
+		migration("000002_orphan_child.sql", `-- teagram: foreign-keys=off
+DELETE FROM parents WHERE id = 1;`),
 	)
 	if _, err := openWithMigrations(context.Background(), path, key, Options{}, withOrphan); err == nil || !strings.Contains(err.Error(), "foreign-key violation") {
 		t.Fatalf("orphaning migration error = %v, want a foreign-key violation", err)

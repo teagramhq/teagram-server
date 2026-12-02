@@ -10,3 +10,10 @@ are documented in the baseline.
 Timestamps are stored as Unix microseconds. The opener registers validation
 functions used by the baseline checks and a timestamp source for timestamp
 defaults, then enables foreign keys on every connection.
+
+Foreign-key enforcement stays enabled for migrations by default. A migration
+that rebuilds a referenced table may start with `-- teagram: foreign-keys=off`
+to prevent `DROP TABLE` from applying delete actions during the rebuild. The
+migrator checks all foreign keys before commit and restores enforcement before
+returning the connection to the pool. Keep ordinary data changes under normal
+foreign-key enforcement so their declared actions run.

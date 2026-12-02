@@ -20,11 +20,12 @@ import (
 )
 
 type migrationSource struct {
-	version string
-	order   uint64
-	name    string
-	sql     []byte
-	hash    string
+	version            string
+	order              uint64
+	name               string
+	sql                []byte
+	hash               string
+	disableForeignKeys bool
 }
 
 func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
@@ -80,8 +81,10 @@ func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
 		if err != nil {
 			return fmt.Errorf("sqlite: begin migration %s: %w", file.version, err)
 		}
-		if err := setMigrationForeignKeys(ctx, conn, false); err != nil {
-			return errors.Join(fmt.Errorf("sqlite: disable foreign keys for migration %s: %w", file.version, err), closeMigrationConnection(conn))
+		if file.disableForeignKeys {
+			if err := setMigrationForeignKeys(ctx, conn, false); err != nil {
+				return errors.Join(fmt.Errorf("sqlite: disable foreign keys for migration %s: %w", file.version, err), closeMigrationConnection(conn))
+			}
 		}
 		// Pool acquisition above is cancelable; the transaction must not auto-rollback while its authorizer is installed.
 		tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
@@ -291,11 +294,12 @@ func readMigrations(fsys fs.FS) ([]migrationSource, error) {
 		}
 		hash := sha256.Sum256(contents)
 		files = append(files, migrationSource{
-			version: version,
-			order:   order,
-			name:    name,
-			sql:     contents,
-			hash:    hex.EncodeToString(hash[:]),
+			version:            version,
+			order:              order,
+			name:               name,
+			sql:                contents,
+			hash:               hex.EncodeToString(hash[:]),
+			disableForeignKeys: migrationDisablesForeignKeys(contents),
 		})
 		return nil
 	})
@@ -311,4 +315,11 @@ func readMigrations(fsys fs.FS) ([]migrationSource, error) {
 		}
 	}
 	return files, nil
+}
+
+const migrationForeignKeysOffDirective = "-- teagram: foreign-keys=off"
+
+func migrationDisablesForeignKeys(contents []byte) bool {
+	firstLine, _, _ := strings.Cut(string(contents), "\n")
+	return strings.TrimSpace(firstLine) == migrationForeignKeysOffDirective
 }
