@@ -255,7 +255,7 @@ func (s *Store) ToggleDialogPin(ctx context.Context, ownerID int64, peer DialogP
 		desired = append(desired[:index], desired[index+1:]...)
 	}
 	changed := pruned || !sameDialogPinOrder(active, desired)
-	if err := finishDialogPinMutation(ctx, tx, qtx, ownerID, desired, changed); err != nil {
+	if err := s.finishDialogPinMutation(ctx, tx, qtx, ownerID, desired, changed); err != nil {
 		return false, err
 	}
 	return changed, nil
@@ -317,7 +317,7 @@ func (s *Store) ReorderDialogPins(ctx context.Context, ownerID int64, order []Di
 		return false, ErrDialogPinsTooMuch
 	}
 	changed := pruned || !sameDialogPinOrder(active, desired)
-	if err := finishDialogPinMutation(ctx, tx, qtx, ownerID, desired, changed); err != nil {
+	if err := s.finishDialogPinMutation(ctx, tx, qtx, ownerID, desired, changed); err != nil {
 		return false, err
 	}
 	return changed, nil
@@ -472,7 +472,7 @@ func sameDialogPinOrder(a, b []DialogPinPeer) bool {
 	return slices.Equal(a, b)
 }
 
-func finishDialogPinMutation(ctx context.Context, tx Tx, qtx Querier, ownerID int64, order []DialogPinPeer, changed bool) error {
+func (s *Store) finishDialogPinMutation(ctx context.Context, tx Tx, qtx Querier, ownerID int64, order []DialogPinPeer, changed bool) error {
 	selfPeer := DialogPinPeer{PeerType: PeerTypeUser, PeerID: ownerID}
 	if dialogPinIndex(order, selfPeer) >= 0 {
 		if err := qtx.EnsureSelfDialogForOwner(ctx, ownerID); err != nil {
@@ -501,7 +501,7 @@ func finishDialogPinMutation(ctx context.Context, tx Tx, qtx Querier, ownerID in
 	if err := qtx.MarkDialogPinsChanged(ctx, ownerID); err != nil {
 		return fmt.Errorf("mark dialog pins changed: %w", err)
 	}
-	if err := qtx.NotifyDialogPinMutation(ctx, strconv.FormatInt(ownerID, 10)); err != nil {
+	if err := s.notifyTx(ctx, tx, ChannelDialogPins, strconv.FormatInt(ownerID, 10)); err != nil {
 		return fmt.Errorf("notify dialog pin mutation: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {

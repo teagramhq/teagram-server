@@ -261,7 +261,7 @@ func (s *Store) NotifyStickerSetOrderChanged(
 		}
 	}
 	payload := StickerSetOrderChangedPayload(ownerID, authKeyID, sessionID, kind, order)
-	if _, err = tx.Exec(notifyCtx, `SELECT pg_notify($1, $2)`, ChannelStickerSets, payload); err != nil {
+	if err = s.notifyTx(notifyCtx, tx, ChannelStickerSets, payload); err != nil {
 		return fmt.Errorf("notify sticker-set order: %w", err)
 	}
 	if err = tx.Commit(notifyCtx); err != nil {

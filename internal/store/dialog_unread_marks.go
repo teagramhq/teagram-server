@@ -147,7 +147,7 @@ func (s *Store) markDialogUnread(ctx context.Context, ownerID int64, peer PeerDi
 	}); err != nil {
 		return false, fmt.Errorf("save dialog unread mark: %w", err)
 	}
-	if err = qtx.NotifyDialogUnreadMark(ctx, DialogUnreadMarkNotificationPayload(ownerID, peer)); err != nil {
+	if err = s.notifyTx(ctx, tx, ChannelUpdates, DialogUnreadMarkNotificationPayload(ownerID, peer)); err != nil {
 		return false, fmt.Errorf("notify dialog unread mark: %w", err)
 	}
 	if err = tx.Commit(ctx); err != nil {

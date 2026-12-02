@@ -355,7 +355,7 @@ func (s *Store) reclaimTempBlob(ctx context.Context, c blobErasureCandidate, una
 		return true, false, false, nil
 	}
 
-	claimed, err := tryFileAssemblyClaim(ctx, tx, c.id)
+	claimed, err := s.tryFileAssemblyClaim(ctx, tx, c.id)
 	if err != nil {
 		return false, false, false, fmt.Errorf("blob erasure: check temporary %q: assembly claim: %w", c.key, err)
 	}

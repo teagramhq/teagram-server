@@ -132,9 +132,6 @@ UPDATE user_dialog_filter_state
 SET order_ids = $2, changed_at = clock_timestamp()
 WHERE owner_id = $1;
 
--- name: NotifyDialogFilterMutation :exec
-SELECT pg_notify('tg_dialog_filters', $1);
-
 -- name: DialogFilterChatMemberships :many
 SELECT chat_id
 FROM chat_participants

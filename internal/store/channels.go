@@ -2658,7 +2658,7 @@ func (s *Store) EditChannelUsername(ctx context.Context, channelID, callerID int
 
 	// Serialize concurrent edits for the same channel so the prune/count/insert
 	// sequence cannot race with itself.
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", channelID); err != nil {
+	if err := s.lockerForUse().XactLock(ctx, tx, channelID); err != nil {
 		return fmt.Errorf("advisory lock: %w", err)
 	}
 

@@ -175,7 +175,7 @@ func (s *Store) SeedDefaultDialogFilters(ctx context.Context, ownerID int64) (bo
 	if err := qtx.MarkDialogFilterDefaultsSeeded(ctx, ownerID); err != nil {
 		return false, rollbackDialogFilterMutation(tx, fmt.Errorf("mark default dialog filters seeded: %w", err))
 	}
-	if err := commitDialogFilterMutation(ctx, tx, qtx, ownerID, order); err != nil {
+	if err := s.commitDialogFilterMutation(ctx, tx, qtx, ownerID, order); err != nil {
 		return false, rollbackDialogFilterMutation(tx, err)
 	}
 	return true, nil
@@ -473,7 +473,7 @@ func (s *Store) SaveDialogFilter(ctx context.Context, ownerID int64, filter Dial
 	if !slices.Contains(current, filter.ID) {
 		current = append(current, filter.ID)
 	}
-	return commitDialogFilterMutation(ctx, tx, qtx, ownerID, current)
+	return s.commitDialogFilterMutation(ctx, tx, qtx, ownerID, current)
 }
 
 // DeleteDialogFilter deletes a folder if it exists. Deleting an absent id is a
@@ -506,7 +506,7 @@ func (s *Store) DeleteDialogFilter(ctx context.Context, ownerID int64, filterID 
 		}
 		return false, nil
 	}
-	if err := commitDialogFilterMutation(ctx, tx, qtx, ownerID, order); err != nil {
+	if err := s.commitDialogFilterMutation(ctx, tx, qtx, ownerID, order); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -534,7 +534,7 @@ func (s *Store) UpdateDialogFilterOrder(ctx context.Context, ownerID int64, requ
 		}
 		return false, nil
 	}
-	if err := commitDialogFilterMutation(ctx, tx, qtx, ownerID, order); err != nil {
+	if err := s.commitDialogFilterMutation(ctx, tx, qtx, ownerID, order); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -646,8 +646,8 @@ func replaceDialogFilterEntities(ctx context.Context, qtx Querier, ownerID int64
 	return nil
 }
 
-func commitDialogFilterMutation(ctx context.Context, tx Tx, qtx Querier, ownerID int64, order []int) error {
-	if err := qtx.NotifyDialogFilterMutation(ctx, strconv.FormatInt(ownerID, 10)); err != nil {
+func (s *Store) commitDialogFilterMutation(ctx context.Context, tx Tx, qtx Querier, ownerID int64, order []int) error {
+	if err := s.notifyTx(ctx, tx, ChannelDialogFilters, strconv.FormatInt(ownerID, 10)); err != nil {
 		return fmt.Errorf("notify dialog filter mutation: %w", err)
 	}
 	orderIDs, err := dialogFilterOrderIDs(order)

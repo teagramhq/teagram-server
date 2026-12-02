@@ -133,14 +133,11 @@ func (s *Store) CheckAndChargeSendCodeIPForListener(ctx context.Context, addr ne
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	lockClass := sendCodeIPLockClass
+	lockClass := int32(sendCodeIPLockClass)
 	if listener == RateLimitListenerPublic {
 		lockClass = publicSendCodeIPLockClass
 	}
-	if _, err := tx.Exec(ctx,
-		"SELECT pg_advisory_xact_lock($1, hashtext($2))",
-		lockClass, key.String(),
-	); err != nil {
+	if err := s.lockerForUse().XactLockHashed(ctx, tx, lockClass, key.String()); err != nil {
 		return nil, fmt.Errorf("advisory lock: %w", err)
 	}
 	qtx := s.queriesForTx(tx)

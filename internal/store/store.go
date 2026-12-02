@@ -25,6 +25,8 @@ type Store struct {
 	pool         storePool
 	q            Querier
 	queryForDBTX func(DBTX) Querier
+	locker       Locker
+	notifier     Notifier
 	cipher       *keycrypt.Cipher
 	// blobs is the backend in-flight upload part bytes go to; the parts rows
 	// account for them. Every Store owns one.
@@ -183,11 +185,10 @@ type Store struct {
 	// production callers.
 	assemblyClaimHook func(fileID int64)
 
-	// assemblyClaimScanHook is a test-only replacement for the claim result
-	// scan. It can consume a result and then return an error, modeling the
-	// ambiguous case where PostgreSQL may have taken the session lock but the
-	// caller never receives a usable result.
-	assemblyClaimScanHook func(fileID int64, row pgx.Row, acquired *bool) error
+	// assemblyClaimScanHook is a test-only replacement for a claim attempt. It
+	// can acquire the session lock and then return an error, modeling the
+	// ambiguous case where the caller never receives a usable result.
+	assemblyClaimScanHook func(fileID int64, try func() (bool, error)) (bool, error)
 
 	// assemblyClaimUnlockHook is a test-only replacement for the claim unlock
 	// operation. It controls a stalled cleanup without exposing a production
@@ -438,11 +439,19 @@ func (s *Store) rawDB() DBTX {
 }
 
 func (s *Store) begin(ctx context.Context) (Tx, error) {
-	return s.pool.Begin(ctx)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.wrapTransaction(tx), nil
 }
 
 func (s *Store) beginTx(ctx context.Context, opts pgx.TxOptions) (Tx, error) {
-	return s.pool.BeginTx(ctx, opts)
+	tx, err := s.pool.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return s.wrapTransaction(tx), nil
 }
 
 func (s *Store) acquire(ctx context.Context) (PoolConn, error) {
@@ -514,6 +523,8 @@ func Open(ctx context.Context, dsn string, encKey []byte, opts ...Option) (*Stor
 	}
 	postgres := postgresPool{pool: pool}
 	s.pool = postgres
+	s.locker = postgresLocker{}
+	s.notifier = postgresNotifier{db: postgres}
 	s.queryForDBTX = func(dbtx DBTX) Querier { return db.New(dbtx) }
 	s.q = s.queriesForDBTX(postgres)
 	// Required rather than defaulted: the part bytes live in the blob backend,

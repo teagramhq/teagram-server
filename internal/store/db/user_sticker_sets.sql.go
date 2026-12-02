@@ -607,31 +607,6 @@ func (q *Queries) LockOwnedLiveUserStickerSetBySticker(ctx context.Context, arg 
 	return i, err
 }
 
-const lockStickerSetCreateInterlock = `-- name: LockStickerSetCreateInterlock :exec
-SELECT pg_advisory_xact_lock_shared(1145132116, 237731251)
-`
-
-// Lock order for sticker-set writes is owner users FOR UPDATE, this interlock,
-// set-row locks, then file-reference locks in ascending file ID order. A path
-// may omit a class but must not acquire an earlier class after a later one.
-// Fingerprinting is done before opening the transaction; the shared/exclusive
-// modes serialize the final blocked-content check with takedown hash publication.
-// Create and add transactions share this gate. Takedown and restore use the
-// exclusive lock below, so they wait before publishing blocked-content state.
-func (q *Queries) LockStickerSetCreateInterlock(ctx context.Context) error {
-	_, err := q.db.Exec(ctx, lockStickerSetCreateInterlock)
-	return err
-}
-
-const lockStickerTakedownInterlock = `-- name: LockStickerTakedownInterlock :exec
-SELECT pg_advisory_xact_lock(1145132116, 237731251)
-`
-
-func (q *Queries) LockStickerTakedownInterlock(ctx context.Context) error {
-	_, err := q.db.Exec(ctx, lockStickerTakedownInterlock)
-	return err
-}
-
 const lockUserStickerSetOwner = `-- name: LockUserStickerSetOwner :one
 SELECT id FROM users WHERE id = $1 FOR UPDATE
 `
@@ -1930,6 +1905,11 @@ SELECT EXISTS (
 )
 `
 
+// Lock order for sticker-set writes is owner users FOR UPDATE, this interlock,
+// set-row locks, then file-reference locks in ascending file ID order. A path
+// may omit a class but must not acquire an earlier class after a later one.
+// Fingerprinting is done before opening the transaction; the shared/exclusive
+// modes serialize the final blocked-content check with takedown hash publication.
 func (q *Queries) UserStickerBlockedContentExists(ctx context.Context, contentSha256 [][]byte) (bool, error) {
 	row := q.db.QueryRow(ctx, userStickerBlockedContentExists, contentSha256)
 	var exists bool

@@ -275,11 +275,12 @@ func (s *Store) ProfileUpload(ctx context.Context, req ProfileUploadRequest) (re
 		conn: conn,
 		claim: &fileAssemblyClaim{
 			conn:        conn,
+			locker:      s.lockerForUse(),
 			scan:        s.assemblyClaimScanHook,
 			unlockHook:  s.assemblyClaimUnlockHook,
 			discardHook: s.assemblyClaimDiscardHook,
 		},
-		hold: &profileOwnerHold{class: class, obj: obj},
+		hold: &profileOwnerHold{class: class, obj: obj, locker: s.lockerForUse()},
 	}
 	// The connection is handed back before the lane token is released, and the
 	// lock cleanup runs first inside it: cleanup may wait on a database operation,
@@ -669,7 +670,7 @@ func (s *Store) profileAllocate(
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
 	qtx := s.queriesForTx(tx)
-	file, err := allocateFileTx(ctx, tx, qtx, req.OwnerID, parts.total, req.MimeType, req.FileName, req.MaxUserBytes, nil, false, 0)
+	file, err := allocateFileTx(ctx, s.lockerForUse(), tx, qtx, req.OwnerID, parts.total, req.MimeType, req.FileName, req.MaxUserBytes, nil, false, 0)
 	if err != nil {
 		return File{}, err
 	}
@@ -908,9 +909,10 @@ func profileFileFromRow(r db.ProfileFileForOwnerRow) File {
 // crashed process loses the connection and with it the hold, and a waiting
 // duplicate then finds the receipt its predecessor left.
 type profileOwnerHold struct {
-	class int32
-	obj   int32
-	held  bool
+	class  int32
+	obj    int32
+	locker Locker
+	held   bool
 	// discard records that the acquisition's result was not consumed. A session
 	// advisory lock survives a query cancellation, so this session may be holding
 	// the lock, and the release path closes it rather than pooling it.
@@ -919,7 +921,7 @@ type profileOwnerHold struct {
 
 // acquire takes the hold, waiting for a duplicate's in-flight upload.
 func (h *profileOwnerHold) acquire(ctx context.Context, conn PoolConn) error {
-	if _, err := execRaw(ctx, conn, `SELECT pg_advisory_lock($1::int, $2::int)`, h.class, h.obj); err != nil {
+	if err := h.lockerForUse().SessionLockPair(ctx, conn, h.class, h.obj); err != nil {
 		h.discard = true
 		return fmt.Errorf("profile serialization hold: acquire %d/%d: %w", h.class, h.obj, err)
 	}
@@ -930,9 +932,14 @@ func (h *profileOwnerHold) acquire(ctx context.Context, conn PoolConn) error {
 // unlock releases the hold on the session that took it. It is the release path's
 // only use of the connection, so the lock cleanup stays in one place.
 func (h *profileOwnerHold) unlock(ctx context.Context, conn *pgx.Conn) (bool, error) {
-	var released bool
-	err := queryRowRaw(ctx, conn, `SELECT pg_advisory_unlock($1::int, $2::int)`, h.class, h.obj).Scan(&released)
-	return released, err
+	return h.lockerForUse().SessionUnlockPair(ctx, conn, h.class, h.obj)
+}
+
+func (h *profileOwnerHold) lockerForUse() Locker {
+	if h.locker != nil {
+		return h.locker
+	}
+	return postgresLocker{}
 }
 
 // profileLocks owns the one pinned connection the gallery lane holds for a whole

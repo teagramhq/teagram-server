@@ -496,15 +496,6 @@ func (q *Queries) MarkDialogFilterDefaultsSeeded(ctx context.Context, ownerID in
 	return err
 }
 
-const notifyDialogFilterMutation = `-- name: NotifyDialogFilterMutation :exec
-SELECT pg_notify('tg_dialog_filters', $1)
-`
-
-func (q *Queries) NotifyDialogFilterMutation(ctx context.Context, pgNotify string) error {
-	_, err := q.db.Exec(ctx, notifyDialogFilterMutation, pgNotify)
-	return err
-}
-
 const upsertDialogFilter = `-- name: UpsertDialogFilter :exec
 INSERT INTO user_dialog_filters (
     owner_id, filter_id, title, emoticon, color, contacts, non_contacts,

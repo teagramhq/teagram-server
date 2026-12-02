@@ -299,20 +299,12 @@ func (q *Queries) RotateBotToken(ctx context.Context, arg RotateBotTokenParams) 
 }
 
 const startBotUpdatePoll = `-- name: StartBotUpdatePoll :one
-WITH claimed AS (
-    UPDATE bot_tokens
-    SET poll_generation = poll_generation + 1
-    WHERE user_id = $1
-      AND revoked_at IS NULL
-      AND token_hash = $2
-    RETURNING user_id, update_offset, poll_generation
-), notified AS (
-    SELECT pg_notify('tg_updates', user_id::text)
-    FROM claimed
-)
-SELECT claimed.update_offset, claimed.poll_generation
-FROM claimed
-CROSS JOIN notified
+UPDATE bot_tokens
+SET poll_generation = poll_generation + 1
+WHERE user_id = $1
+  AND revoked_at IS NULL
+  AND token_hash = $2
+RETURNING update_offset, poll_generation
 `
 
 type StartBotUpdatePollParams struct {

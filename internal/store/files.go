@@ -231,7 +231,7 @@ func (s *Store) AllocateFile(ctx context.Context, uploaderID, size int64, mimeTy
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	file, err := allocateFileTx(ctx, tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, nil, false, 0)
+	file, err := allocateFileTx(ctx, s.lockerForUse(), tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, nil, false, 0)
 	if err != nil {
 		return File{}, err
 	}
@@ -431,6 +431,7 @@ func (s *Store) allocateAndCompleteFile(
 	}
 	claim := fileAssemblyClaim{
 		conn:        conn,
+		locker:      s.lockerForUse(),
 		scan:        s.assemblyClaimScanHook,
 		unlockHook:  s.assemblyClaimUnlockHook,
 		discardHook: s.assemblyClaimDiscardHook,
@@ -467,7 +468,7 @@ func (s *Store) allocateAndCompleteFile(
 		}
 		defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-		file, err = allocateFileTx(ctx, tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, photo, grantTTL)
+		file, err = allocateFileTx(ctx, s.lockerForUse(), tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, photo, grantTTL)
 		if err != nil {
 			return err
 		}
@@ -546,7 +547,7 @@ func (s *Store) allocateAndCompleteFile(
 		// row is shared-locked. Reference writers use the same shared file lock,
 		// so they can finish and release the owner lock; erasure does not wait on
 		// the owner lock.
-		if err := lockOwners(ctx, tx, uploaderID); err != nil {
+		if err := lockOwnersWith(s.lockerForUse(), ctx, tx, uploaderID); err != nil {
 			return File{}, fmt.Errorf("lock upload grant owner: %w", err)
 		}
 		if err := checkUploadGrantSlot(ctx, qtx, uploaderID, grantTTL); err != nil {
@@ -624,6 +625,7 @@ func photoDerivativesFromInput(derivative *PhotoDerivativeInput) *PhotoDerivativ
 // carries an assembly claim before it commits.
 func allocateFileTx(
 	ctx context.Context,
+	locker Locker,
 	tx Tx,
 	qtx Querier,
 	uploaderID, size int64,
@@ -633,7 +635,7 @@ func allocateFileTx(
 	photo bool,
 	grantTTL time.Duration,
 ) (File, error) {
-	if err := lockOwners(ctx, tx, uploaderID); err != nil {
+	if err := lockOwnersWith(locker, ctx, tx, uploaderID); err != nil {
 		return File{}, err
 	}
 	if grantTTL > 0 {
@@ -734,10 +736,11 @@ func (s *Store) cleanupUploadGrantCandidate(ctx context.Context, conn PoolConn, 
 // checked out until the blob Put and MarkFileStored commit finish.
 type fileAssemblyClaim struct {
 	conn        PoolConn
+	locker      Locker
 	key         int64
 	held        bool
 	discard     bool
-	scan        func(fileID int64, row pgx.Row, acquired *bool) error
+	scan        func(fileID int64, try func() (bool, error)) (bool, error)
 	unlockHook  func(context.Context, *pgx.Conn, int64) (bool, error)
 	discardHook func()
 }
@@ -767,15 +770,17 @@ func (c *fileAssemblyClaim) acquire(ctx context.Context, fileID int64) error {
 // error.
 func (c *fileAssemblyClaim) tryAcquire(ctx context.Context, fileID int64) (bool, error) {
 	c.key = fileAssemblyLockKey(fileID)
-	var acquired bool
-	row := queryRowRaw(ctx, c.conn, `SELECT pg_try_advisory_lock($1)`, c.key)
-	scan := c.scan
-	if scan == nil {
-		scan = func(_ int64, row pgx.Row, acquired *bool) error {
-			return row.Scan(acquired)
-		}
+	try := func() (bool, error) {
+		return c.lockerForUse().TrySessionLock(ctx, c.conn, c.key)
 	}
-	if err := scan(fileID, row, &acquired); err != nil {
+	var acquired bool
+	var err error
+	if c.scan != nil {
+		acquired, err = c.scan(fileID, try)
+	} else {
+		acquired, err = try()
+	}
+	if err != nil {
 		// A session advisory lock survives transaction rollback. An error while
 		// consuming this result therefore makes the connection unsafe to pool,
 		// even though held has not yet been recorded.
@@ -789,6 +794,13 @@ func (c *fileAssemblyClaim) tryAcquire(ctx context.Context, fileID int64) (bool,
 	return true, nil
 }
 
+func (c *fileAssemblyClaim) lockerForUse() Locker {
+	if c.locker != nil {
+		return c.locker
+	}
+	return postgresLocker{}
+}
+
 // unlockCurrent releases the session claim this helper last took, if it holds one.
 // The gallery lane needs it: when a receipt's row turns out to be gone, the
 // operation moves to a newly allocated file id, and a per-file claim on the row
@@ -798,8 +810,8 @@ func (c *fileAssemblyClaim) unlockCurrent(ctx context.Context) error {
 		return nil
 	}
 	key := c.key
-	var released bool
-	if err := queryRowRaw(ctx, c.conn, `SELECT pg_advisory_unlock($1)`, key).Scan(&released); err != nil {
+	released, err := c.lockerForUse().SessionUnlock(ctx, c.conn, key)
+	if err != nil {
 		// A session advisory lock survives the failed query, so the session
 		// may still hold the claim and cannot go back to the pool.
 		c.discard = true
@@ -822,9 +834,7 @@ func (c *fileAssemblyClaim) unlock(ctx context.Context, conn *pgx.Conn) (bool, e
 	if c.unlockHook != nil {
 		return c.unlockHook(ctx, conn, c.key)
 	}
-	var released bool
-	err := queryRowRaw(ctx, conn, `SELECT pg_advisory_unlock($1)`, c.key).Scan(&released)
-	return released, err
+	return c.lockerForUse().SessionUnlock(ctx, conn, c.key)
 }
 
 func discardFileAssemblyConnection(conn PoolConn) error {
@@ -902,9 +912,9 @@ func (c *fileAssemblyClaim) release() error {
 // calls this. A live assembly's session claim makes the try-lock fail; the
 // eraser commits its no-op and retains the row instead of waiting on the
 // connection that is holding the blob Put open.
-func tryFileAssemblyClaim(ctx context.Context, tx Tx, fileID int64) (bool, error) {
-	var acquired bool
-	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, fileAssemblyLockKey(fileID)).Scan(&acquired); err != nil {
+func (s *Store) tryFileAssemblyClaim(ctx context.Context, tx Tx, fileID int64) (bool, error) {
+	acquired, err := s.lockerForUse().TryXactLock(ctx, tx, fileAssemblyLockKey(fileID))
+	if err != nil {
 		return false, fmt.Errorf("file assembly claim: try: %w", err)
 	}
 	return acquired, nil

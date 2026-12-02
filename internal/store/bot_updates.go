@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 
@@ -69,7 +70,12 @@ func (s *Store) StartBotUpdatePoll(ctx context.Context, botID int64, token strin
 		return BotUpdatePoll{}, ErrBotTokenNotFound
 	}
 
-	row, err := s.q.StartBotUpdatePoll(ctx, db.StartBotUpdatePollParams{
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return BotUpdatePoll{}, fmt.Errorf("start bot update poll: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
+	row, err := s.queriesForTx(tx).StartBotUpdatePoll(ctx, db.StartBotUpdatePollParams{
 		UserID: botID, TokenHash: wantHash,
 	})
 	switch {
@@ -77,9 +83,14 @@ func (s *Store) StartBotUpdatePoll(ctx context.Context, botID int64, token strin
 		return BotUpdatePoll{}, ErrBotTokenNotFound
 	case err != nil:
 		return BotUpdatePoll{}, fmt.Errorf("start bot update poll: %w", err)
-	default:
-		return BotUpdatePoll{Offset: row.UpdateOffset, Generation: BotPollGeneration(row.PollGeneration)}, nil
 	}
+	if err := s.notifyTx(ctx, tx, ChannelUpdates, strconv.FormatInt(botID, 10)); err != nil {
+		return BotUpdatePoll{}, fmt.Errorf("start bot update poll: notify: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return BotUpdatePoll{}, fmt.Errorf("start bot update poll: commit: %w", err)
+	}
+	return BotUpdatePoll{Offset: row.UpdateOffset, Generation: BotPollGeneration(row.PollGeneration)}, nil
 }
 
 // CheckBotUpdatePoll returns ErrBotPollSuperseded unless the token still owns

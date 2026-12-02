@@ -286,7 +286,7 @@ func (s *Store) CreateUserStickerSet(ctx context.Context, set UserStickerSet, it
 	} else if err != nil {
 		return UserStickerSet{}, fmt.Errorf("lock sticker set owner: %w", err)
 	}
-	if err = qtx.LockStickerSetCreateInterlock(ctx); err != nil {
+	if err = s.lockerForUse().XactLockSharedPair(ctx, tx, 1145132116, 237731251); err != nil {
 		return UserStickerSet{}, fmt.Errorf("lock sticker-set creation interlock: %w", err)
 	}
 	count, err := qtx.UserCreatedStickerSetCount(ctx, set.CreatorID)
@@ -409,7 +409,7 @@ func (s *Store) AddUserStickerSetItem(ctx context.Context, ownerID, setID int64,
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	qtx := s.queriesForTx(tx)
-	if err = qtx.LockStickerSetCreateInterlock(ctx); err != nil {
+	if err = s.lockerForUse().XactLockSharedPair(ctx, tx, 1145132116, 237731251); err != nil {
 		return UserStickerSet{}, fmt.Errorf("lock sticker-set add interlock: %w", err)
 	}
 	row, err := qtx.LockOwnedLiveUserStickerSet(ctx, db.LockOwnedLiveUserStickerSetParams{ID: setID, CreatorID: ownerID})

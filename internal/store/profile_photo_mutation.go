@@ -68,8 +68,7 @@ func (s *Store) beginProfilePhotoMutationWithWait(
 	}
 
 	for {
-		var acquired bool
-		err := tx.QueryRow(lockCtx, `SELECT pg_try_advisory_xact_lock($1::int, $2::int)`, class, object).Scan(&acquired)
+		acquired, err := s.lockerForUse().TryXactLockPair(lockCtx, tx, class, object)
 		if err != nil {
 			rollbackErr := tx.Rollback(context.Background())
 			conn.Release()
