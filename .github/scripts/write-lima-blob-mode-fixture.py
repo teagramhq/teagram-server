@@ -87,6 +87,40 @@ def rendered_key_volume(compose_path: pathlib.Path) -> tuple[str, str]:
     return source, name
 
 
+def rendered_authority_bind(compose_path: pathlib.Path, expected_source: pathlib.Path) -> str:
+    try:
+        compose = json.loads(compose_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise SystemExit(f"could not read rendered Lima Compose config: {error}") from error
+    services = compose.get("services") if isinstance(compose, dict) else None
+    teagramd = services.get("teagramd") if isinstance(services, dict) else None
+    mounts = teagramd.get("volumes") if isinstance(teagramd, dict) else None
+    if not isinstance(mounts, list):
+        raise SystemExit("rendered Lima Compose config has no teagramd mounts")
+    authority_mounts = [
+        mount for mount in mounts
+        if isinstance(mount, dict) and mount.get("target") == "/run/teagramd/blob-mode"
+    ]
+    if len(authority_mounts) != 1:
+        raise SystemExit(
+            "rendered Lima Compose config must have exactly one teagramd mode.json mount"
+        )
+    mount = authority_mounts[0]
+    source = mount.get("source")
+    if (
+        mount.get("type") != "bind"
+        or not isinstance(source, str)
+        or pathlib.Path(source) != expected_source
+        or not pathlib.Path(source).is_absolute()
+        or mount.get("read_only") is not True
+    ):
+        raise SystemExit(
+            "rendered Lima teagramd mode.json mount mismatch: expected read-only bind "
+            f"source={expected_source} target=/run/teagramd/blob-mode, got {mount!r}"
+        )
+    return source
+
+
 def key_volume_metadata(path: pathlib.Path) -> dict[str, dict[str, str | int]]:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -110,6 +144,9 @@ def validate_published_fixture(
     blob_mode = fixture_module.blob_mode
     blob_source = rendered_blob_bind(rendered_compose_path, expected_blob_source)
     key_source, key_name = rendered_key_volume(rendered_compose_path)
+    rendered_authority_bind(
+        rendered_compose_path, checkout / ".state/blob-mode"
+    )
     key_metadata = key_volume_metadata(key_volume_metadata_path)
     storage_id = "lima-bind:" + hashlib.sha256(blob_source.encode("utf-8")).hexdigest()
 
@@ -252,6 +289,7 @@ def main() -> None:
 
     blob_source = rendered_blob_bind(args.rendered_compose, args.expected_blob_source)
     key_source, key_name = rendered_key_volume(args.rendered_compose)
+    rendered_authority_bind(args.rendered_compose, checkout / ".state/blob-mode")
     key_metadata = key_volume_metadata(args.key_volume_metadata)
     storage_id = "lima-bind:" + hashlib.sha256(blob_source.encode("utf-8")).hexdigest()
     if (
