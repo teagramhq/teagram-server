@@ -20,21 +20,23 @@ ONE_SHOT_SERVICES=(migrate)
 MIN_HEADROOM_BYTES=$((2 * 1024 * 1024))
 MIN_AVAILABLE_KIB=$((100 * 1024))
 READY_TIMEOUT_SECONDS=${TEAGRAM_DEMO_TEST_READY_TIMEOUT_SECONDS:-180}
-EXPECT_CLOUDFLARED_NOT_READY=${TEAGRAM_DEMO_TEST_EXPECT_CLOUDFLARED_NOT_READY:-0}
+OMIT_CLOUDFLARED=${TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED:-0}
 RUNTIME_DEADLINE_SECONDS=$((SECONDS + READY_TIMEOUT_SECONDS))
 READY_POLL_SECONDS=2
 failures=0
 READINESS_FAILURE=''
 
-if [[ $EXPECT_CLOUDFLARED_NOT_READY != 0 && $EXPECT_CLOUDFLARED_NOT_READY != 1 ]] \
-  || [[ $EXPECT_CLOUDFLARED_NOT_READY == 1 \
+# CI cannot hold a connected tunnel, so its isolated start omits cloudflared.
+# The post-deploy check on lima, which never sets this, still requires it healthy.
+if [[ $OMIT_CLOUDFLARED != 0 && $OMIT_CLOUDFLARED != 1 ]] \
+  || [[ $OMIT_CLOUDFLARED == 1 \
     && ( $SCENARIO != first-start && $SCENARIO != runtime-test \
       || -z ${TEAGRAM_DEMO_TEST_RUNTIME_FIXTURE:-} ) ]]; then
-  printf 'FAIL runtime-readiness: invalid test-only Cloudflared readiness expectation\n'
+  printf 'FAIL runtime-readiness: invalid test-only cloudflared omission\n'
   exit 1
 fi
-if [[ -n ${TEAGRAM_DEMO_TEST_RUNTIME_FIXTURE:-} ]]; then
-  LONG_RUNNING_SERVICES+=(ci-tunnel-proxy)
+if [[ $OMIT_CLOUDFLARED == 1 ]]; then
+  LONG_RUNNING_SERVICES=(postgres teagramd turnstile-egress haproxy edge)
 fi
 
 compose() {
@@ -88,25 +90,6 @@ wait_for_stack_ready() {
       if [[ $service == cloudflared && $health == none ]]; then
         READINESS_FAILURE='cloudflared tunnel readiness healthcheck is unavailable'
         return 1
-      fi
-      if [[ $service == ci-tunnel-proxy && $health == none ]]; then
-        READINESS_FAILURE='CI tunnel proxy readiness healthcheck is unavailable'
-        return 1
-      fi
-      if [[ $service == cloudflared && $EXPECT_CLOUDFLARED_NOT_READY == 1 ]]; then
-        if [[ $status != running ]]; then
-          READINESS_FAILURE="cloudflared must remain running in isolated CI mode, got $status"
-          return 1
-        fi
-        if [[ $health == healthy ]]; then
-          READINESS_FAILURE='cloudflared unexpectedly established a tunnel in isolated CI mode'
-          return 1
-        fi
-        if [[ $health == unhealthy ]]; then
-          continue
-        fi
-        pending+=("$service status=$status health=$health (awaiting expected not-ready result)")
-        continue
       fi
       if [[ $health == unhealthy ]]; then
         READINESS_FAILURE="$service health=unhealthy"
@@ -288,7 +271,7 @@ read_memory_counters() {
 
 check_service() {
   local service=$1 expected=$2
-  local ids=() id state status exit_code oom_killed limit_bytes pid health cgroup counters peak cgroup_limit oom_kill unreclaimable headroom readiness=healthy
+  local ids=() id state status exit_code oom_killed limit_bytes pid health cgroup counters peak cgroup_limit oom_kill unreclaimable headroom
   mapfile -t ids < <(compose ps --all --quiet "$service")
   if ((${#ids[@]} != 1)); then
     fail "$service" "expected one Compose container, found ${#ids[@]}"
@@ -310,20 +293,6 @@ check_service() {
   if [[ $service == cloudflared ]]; then
     if [[ $health == none ]]; then
       fail "$service" 'tunnel readiness healthcheck is unavailable'
-      return
-    fi
-    if [[ $EXPECT_CLOUDFLARED_NOT_READY == 1 ]]; then
-      if [[ $health != unhealthy ]]; then
-        fail "$service" "expected isolated tunnel to remain not-ready, got $health"
-      else
-        readiness='expected-not-ready'
-      fi
-    elif [[ $health != healthy ]]; then
-      fail "$service" "expected healthy, got $health"
-    fi
-  elif [[ $service == ci-tunnel-proxy ]]; then
-    if [[ $health == none ]]; then
-      fail "$service" 'CI tunnel proxy readiness healthcheck is unavailable'
       return
     fi
     if [[ $health != healthy ]]; then
@@ -364,8 +333,8 @@ check_service() {
   if ((headroom < MIN_HEADROOM_BYTES)); then
     fail "$service" "peak=$peak bytes unreclaimable=$unreclaimable bytes limit=$limit_bytes bytes headroom=$headroom bytes; need at least 2097152 bytes"
   fi
-  printf 'scenario=%s sample=end-of-start service=%s status=%s health=%s readiness=%s peak=%s bytes unreclaimable=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s OOMKilled=%s\n' \
-    "$SCENARIO" "$service" "$status" "$health" "$readiness" "$peak" "$unreclaimable" "$limit_bytes" "$headroom" "$oom_kill" "$oom_killed"
+  printf 'scenario=%s sample=end-of-start service=%s status=%s health=%s peak=%s bytes unreclaimable=%s bytes limit=%s bytes headroom=%s bytes oom_kill=%s OOMKilled=%s\n' \
+    "$SCENARIO" "$service" "$status" "$health" "$peak" "$unreclaimable" "$limit_bytes" "$headroom" "$oom_kill" "$oom_killed"
 }
 
 if ! command -v docker >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1 \

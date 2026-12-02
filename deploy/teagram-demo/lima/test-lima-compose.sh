@@ -293,28 +293,14 @@ expect 'cloudflared health requires an active tunnel connection' \
   '.services.cloudflared.healthcheck.test == ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]'
 expect 'cloudflared metrics bind to loopback' \
   '.services.cloudflared.command[5] == "127.0.0.1:20241"'
-if grep -Fq 'ci-tunnel-fixture.conf' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq 'http://ci-tunnel-proxy:8080/healthz' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq 'TEAGRAM_DEMO_TEST_EXPECT_CLOUDFLARED_NOT_READY=1' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq 'proxy_pass http://edge:8080/healthz;' "$SCRIPT_DIR/ci-tunnel-fixture.conf"; then
-  ok 'CI runs isolated Cloudflared and checks the edge health route through its proxy'
+if grep -Fq 'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'compose up --detach --wait --wait-timeout 240 teagramd edge' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'http://edge:8080/healthz' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && [[ ! -e "$SCRIPT_DIR/ci-tunnel-fixture.conf" ]] \
+  && ! grep -Eqi 'trycloudflare|ci-tunnel|internal: true' "$SCRIPT_DIR/test-startup-memory.sh"; then
+  ok 'CI starts the stack without cloudflared and probes edge directly'
 else
-  not_ok 'CI runs isolated Cloudflared and checks the edge health route through its proxy'
-fi
-if grep -Fq 'TG_REGISTRATION: closed' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq 'TG_PUBLIC_REGISTRATION: closed' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq 'TG_ADVERTISE_DEMO_GUEST_SIGN_UP: "false"' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq 'CI connector fixture must set' "$SCRIPT_DIR/test-startup-memory.sh"; then
-  ok 'CI connector fixture disables guest registration and asserts rendered settings'
-else
-  not_ok 'CI connector fixture disables guest registration and asserts rendered settings'
-fi
-if grep -Fq 'max_attempts=30' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq 'unreachable after %s attempts' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && ! grep -Fq 'trycloudflare.com' "$SCRIPT_DIR/test-startup-memory.sh"; then
-  ok 'CI connector probe retries only its isolated health route without external DNS'
-else
-  not_ok 'CI connector probe retries only its isolated health route without external DNS'
+  not_ok 'CI starts the stack without cloudflared and probes edge directly'
 fi
 
 if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.sh" \
@@ -419,13 +405,8 @@ required_startup = [
     "--expected-blob-source",
     "--key-volume-metadata",
     "--validate-only",
-    "ci-tunnel-fixture.conf",
-    "http://ci-tunnel-proxy:8080/healthz",
-    "CI tunnel connector /healthz",
-    "CI tunnel proxy must wait until edge has a DNS record",
-    'TEAGRAM_DEMO_TEST_EXPECT_CLOUDFLARED_NOT_READY=1',
-    'internal: true',
-    'mem_limit: 7m',
+    'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1',
+    "http://edge:8080/healthz",
     'long_running_limit != 200 * 1024 * 1024',
 ]
 if any(value not in startup for value in required_startup):
@@ -488,7 +469,7 @@ if step is None or "bash deploy/teagram-demo/lima/test-startup-memory.sh" not in
     raise SystemExit("CI Compose test job must run the full-stack Lima memory check")
 if job_body.find("name: Build image") > job_body.find("name: Verify Lima full-stack memory headroom"):
     raise SystemExit("Lima full-stack memory check must reuse the image built in test-compose")
-for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared", "ci-tunnel-proxy"):
+for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
     if service not in runtime:
         raise SystemExit(f"Lima runtime memory verification omits {service}")
 if "ONE_SHOT_SERVICES=(migrate)" not in runtime:
@@ -501,8 +482,6 @@ if "historical full-stack first start with a" not in readme or "does not describ
     raise SystemExit("Lima memory README must label the 56 MiB first-start evidence as historical")
 if any(value in startup for value in ("demo-seed", "after-reseed", "IDLE_SECONDS")):
     raise SystemExit("Lima required memory probe must stop at first start; reseed and soak live elsewhere")
-if 'user: "101:101"' not in startup:
-    raise SystemExit("CI connector proxy must run as nginx's unprivileged uid and gid")
 if Path(sys.argv[6]).with_name("lima-memory-soak.yml").exists():
     raise SystemExit("Lima memory soak workflow does not belong to the first-start probe")
 if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
@@ -693,7 +672,6 @@ if [[ ${1:-} == inspect ]]; then
       haproxy) limit=20971520; pid=41004 ;;
       edge) limit=6291456; pid=41005 ;;
       cloudflared) limit=31457280; pid=41006 ;;
-      ci-tunnel-proxy) limit=7340032; pid=41008 ;;
       migrate) status=exited; limit=134217728; pid=0; health=none ;;
       *) printf 'unexpected runtime service: %s\n' "$service" >&2; exit 64 ;;
     esac
@@ -701,7 +679,7 @@ if [[ ${1:-} == inspect ]]; then
       oom_killed=true
     fi
     if [[ $scenario == runtime-cloudflared-disconnected && $service == cloudflared ]] \
-      || [[ $scenario == runtime-cloudflared-expected-not-ready && $service == cloudflared ]]; then
+      || [[ $scenario == runtime-cloudflared-omitted && $service == cloudflared ]]; then
       health=unhealthy
     fi
     if [[ $scenario == runtime-cloudflared-no-healthcheck && $service == cloudflared ]]; then
@@ -918,14 +896,13 @@ runtime_pid() {
     haproxy) printf '41004\n' ;;
     edge) printf '41005\n' ;;
     cloudflared) printf '41006\n' ;;
-    ci-tunnel-proxy) printf '41008\n' ;;
     *) return 1 ;;
   esac
 }
 
 prepare_runtime_memory_fixture() {
   local scenario=$1 available_kib=$2 service pid limit cgroup_limit peak oom_kill anon kernel shmem
-  for service in postgres teagramd turnstile-egress haproxy edge cloudflared ci-tunnel-proxy; do
+  for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
     pid=$(runtime_pid "$service")
     case "$service" in
       postgres) limit=51380224 ;;
@@ -934,7 +911,6 @@ prepare_runtime_memory_fixture() {
       haproxy) limit=20971520 ;;
       edge) limit=6291456 ;;
       cloudflared) limit=31457280 ;;
-      ci-tunnel-proxy) limit=7340032 ;;
     esac
     cgroup_limit=$limit
     if [[ $scenario == runtime-cgroup-limit-mismatch && $service == edge ]]; then
@@ -1083,9 +1059,9 @@ run_migration_memory_gate_cases() {
 
 run_verify_runtime_case() {
   local scenario=$1 expected=$2 available_kib=${3:-200000} timeout_seconds=${4:-180}
-  local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS expect_not_ready=0
+  local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS omit_cloudflared=0
   prepare_runtime_memory_fixture "$scenario" "$available_kib"
-  [[ $scenario != runtime-cloudflared-expected-not-ready ]] || expect_not_ready=1
+  [[ $scenario != runtime-cloudflared-omitted ]] || omit_cloudflared=1
   if PATH="$MEMORY_TEST_BIN:$PATH" \
     TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
     TEAGRAM_TEST_RUNTIME_FIXTURE="$RUNTIME_FIXTURE" \
@@ -1098,7 +1074,7 @@ run_verify_runtime_case() {
     TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE="$RUNTIME_EVENT_MONITOR_PID_FILE" \
     TEAGRAM_DEMO_TEST_EVENT_MONITOR_CONTROL="$RUNTIME_EVENT_MONITOR_CONTROL" \
     TEAGRAM_DEMO_TEST_READY_TIMEOUT_SECONDS="$timeout_seconds" \
-    TEAGRAM_DEMO_TEST_EXPECT_CLOUDFLARED_NOT_READY="$expect_not_ready" \
+    TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED="$omit_cloudflared" \
     TEAGRAM_DEMO_MEMORY_SCENARIO=runtime-test \
     TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
     "$SCRIPT_DIR/verify-runtime.sh" > "$output" 2>&1; then
@@ -1113,15 +1089,13 @@ run_verify_runtime_case() {
       not_ok 'verify-runtime accepts healthy services with sufficient memory headroom'
       cat "$output" >&2
     fi
-  elif [[ $scenario == runtime-cloudflared-expected-not-ready ]]; then
-    if ((status == 0)) \
-      && grep -Fq 'service=cloudflared ' "$output" \
-      && grep -Fq 'health=unhealthy readiness=expected-not-ready' "$output" \
-      && grep -Fq 'service=ci-tunnel-proxy ' "$output" \
+  elif [[ $scenario == runtime-cloudflared-omitted ]]; then
+    if ((status == 0)) && ! grep -Fq 'service=cloudflared ' "$output" \
+      && grep -Fq 'service=edge ' "$output" \
       && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
-      ok 'verify-runtime measures the real disconnected Cloudflared process and ready proxy'
+      ok 'verify-runtime leaves cloudflared out only when the CI start omits it'
     else
-      not_ok 'verify-runtime measures the real disconnected Cloudflared process and ready proxy'
+      not_ok 'verify-runtime leaves cloudflared out only when the CI start omits it'
       cat "$output" >&2
     fi
   elif [[ $scenario == runtime-cache-filled-peak ]]; then
@@ -1276,7 +1250,7 @@ run_migration_probe_case 7
 run_migration_memory_gate_cases
 run_verify_runtime_case runtime-pass ''
 run_verify_runtime_case runtime-delayed-start ''
-run_verify_runtime_case runtime-cloudflared-expected-not-ready ''
+run_verify_runtime_case runtime-cloudflared-omitted ''
 run_verify_runtime_case runtime-cloudflared-disconnected 'FAIL cloudflared: expected healthy, got unhealthy'
 run_verify_runtime_case runtime-cloudflared-no-healthcheck 'FAIL cloudflared: tunnel readiness healthcheck is unavailable'
 run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'

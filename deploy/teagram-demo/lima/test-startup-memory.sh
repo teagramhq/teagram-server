@@ -5,7 +5,6 @@ umask 077
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -P "$SCRIPT_DIR/../../.." && pwd)
 POSTGRES_IMAGE=mirror.gcr.io/library/postgres:18-alpine@sha256:d8703cd7fba306b9fec9268ecedfa8a966846c053036a60e3635791957eb2f66
-NGINX_IMAGE=mirror.gcr.io/library/nginx:1.28.0-alpine@sha256:09ab424a8c788f8d0fe3a64429f6d19dfa526885c8609b748d0943a75dcb9f8c
 BUSYBOX_IMAGE=${BUSYBOX_IMAGE:-ghcr.io/teagramhq/teagram-server-busybox:1.37@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e}
 PROJECT="teagram-lima-memory-$(date +%s)-$$-${RANDOM}"
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/teagram-lima-memory.XXXXXX")
@@ -39,8 +38,7 @@ chmod 0644 "$REPORT_FILE"
 compose() {
   env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
     -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST \
-    -u TG_AUTHKEY_ENC_KEY -u TG_REGISTRATION -u TG_PUBLIC_REGISTRATION \
-    -u TG_ADVERTISE_DEMO_GUEST_SIGN_UP -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY \
+    -u TG_AUTHKEY_ENC_KEY -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY \
     -u TEAGRAM_DEMO_IMAGE_REF \
     docker compose --env-file "$TMP_DIR/lima.env" --project-directory "$FIXTURE_ROOT" \
       --file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.yaml" \
@@ -77,7 +75,7 @@ cleanup() {
   if ((rc != 0)) && ((COMPOSE_READY)); then
     compose ps --all >&2 || true
     compose logs --no-color --tail 80 postgres migrate teagramd turnstile-egress \
-      haproxy edge cloudflared ci-tunnel-proxy >&2 || true
+      haproxy edge >&2 || true
   fi
   if ! stop_event_monitor; then
     ((rc != 0)) || rc=1
@@ -134,21 +132,8 @@ printf 'fixture-qa-bypass-token-%s\n' "$(openssl rand -hex 16)" \
 chown root:root "$SECRETS_DIR/turnstile-secret-key" "$SECRETS_DIR/turnstile-qa-bypass-token"
 chmod 0600 "$SECRETS_DIR/turnstile-secret-key" "$SECRETS_DIR/turnstile-qa-bypass-token"
 
-TUNNEL_TOKEN=$(python3 - <<'PY'
-import base64
-import json
-import secrets
-import uuid
-
-credentials = {
-    "a": secrets.token_hex(16),
-    "s": base64.b64encode(secrets.token_bytes(32)).decode("ascii"),
-    "t": str(uuid.uuid4()),
-}
-print(base64.b64encode(json.dumps(credentials, separators=(",", ":")).encode()).decode())
-PY
-)
-printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN" > "$SECRETS_DIR/cloudflared.env"
+# cloudflared is not started in CI; Compose still reads its env file.
+printf 'TUNNEL_TOKEN=\n' > "$SECRETS_DIR/cloudflared.env"
 chown root:root "$SECRETS_DIR/cloudflared.env"
 chmod 0600 "$SECRETS_DIR/cloudflared.env"
 
@@ -203,10 +188,6 @@ services:
         target: /tmp/migrate-memory-probe.sh
         read_only: true
   teagramd:
-    environment:
-      TG_REGISTRATION: closed
-      TG_PUBLIC_REGISTRATION: closed
-      TG_ADVERTISE_DEMO_GUEST_SIGN_UP: "false"
     volumes:
       - type: bind
         source: $TMP_DIR/blob-data
@@ -239,35 +220,6 @@ services:
         target: /tmp
         bind:
           create_host_path: false
-  ci-tunnel-proxy:
-    image: $NGINX_IMAGE
-    user: "101:101"
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    mem_limit: 7m
-    memswap_limit: 7m
-    cpus: "0.25"
-    pids_limit: 64
-    depends_on:
-      edge:
-        condition: service_started
-    command:
-      - nginx
-      - -c
-      - /etc/nginx/nginx.conf
-      - -g
-      - daemon off;
-    volumes:
-      - type: bind
-        source: $FIXTURE_ROOT/deploy/teagram-demo/lima/ci-tunnel-fixture.conf
-        target: /etc/nginx/nginx.conf
-        read_only: true
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/ready"]
-    networks: [edge]
-networks:
-  edge:
-    internal: true
 YAML
 COMPOSE_READY=1
 
@@ -316,50 +268,13 @@ verify_key_volume() {
 verify_key_volume
 compose config --quiet
 compose config --format json > "$TMP_DIR/rendered-compose.json"
-CI_TUNNEL_CONFIG="$FIXTURE_ROOT/deploy/teagram-demo/lima/ci-tunnel-fixture.conf"
-python3 - "$TMP_DIR/rendered-compose.json" "$NGINX_IMAGE" <<'PY'
+python3 - "$TMP_DIR/rendered-compose.json" <<'PY'
 import json
 import sys
 
 
 with open(sys.argv[1], encoding="utf-8") as rendered_file:
     config = json.load(rendered_file)
-expected_connector_image = sys.argv[2]
-
-environment = config["services"]["teagramd"]["environment"]
-expected = {
-    "TG_REGISTRATION": "closed",
-    "TG_PUBLIC_REGISTRATION": "closed",
-    "TG_ADVERTISE_DEMO_GUEST_SIGN_UP": "false",
-}
-for key, value in expected.items():
-    actual = environment.get(key)
-    if actual != value:
-        raise SystemExit(
-            f"CI connector fixture must set {key}={value}, got {actual!r}"
-        )
-
-cloudflared = config["services"]["cloudflared"]
-if not cloudflared["image"].startswith("cloudflare/cloudflared:"):
-    raise SystemExit("CI memory probe must run the pinned production cloudflared image")
-if cloudflared["healthcheck"]["test"] != [
-    "CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"
-]:
-    raise SystemExit("CI memory probe must retain the production cloudflared readiness check")
-if config["networks"]["edge"].get("internal") is not True:
-    raise SystemExit("CI cloudflared network must block outbound tunnel connections")
-if "edge" not in cloudflared.get("networks", []):
-    raise SystemExit("CI Cloudflared must run on the isolated edge network")
-
-connector = config["services"]["ci-tunnel-proxy"]
-if connector["image"] != expected_connector_image:
-    raise SystemExit("CI tunnel connector fixture must use its pinned local proxy image")
-if connector["mem_limit"] != "7340032" or connector["memswap_limit"] != "7340032":
-    raise SystemExit("CI tunnel proxy must use its separate 7 MiB test-only limit")
-if "edge" not in connector.get("networks", []):
-    raise SystemExit("CI tunnel proxy must share the isolated edge network")
-if connector.get("depends_on", {}).get("edge", {}).get("condition") != "service_started":
-    raise SystemExit("CI tunnel proxy must wait until edge has a DNS record")
 long_running_limit = sum(
     int(service["mem_limit"])
     for name, service in config["services"].items()
@@ -367,15 +282,7 @@ long_running_limit = sum(
 )
 if long_running_limit != 200 * 1024 * 1024:
     raise SystemExit(f"CI long-running Compose limits must total 200 MiB, got {long_running_limit}")
-if connector["healthcheck"]["test"] != [
-    "CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/ready"
-]:
-    raise SystemExit("CI tunnel connector readiness must probe its origin route")
 PY
-grep -Fq 'proxy_pass http://edge:8080/healthz;' "$CI_TUNNEL_CONFIG" || {
-  printf 'CI tunnel connector fixture must proxy readiness and health through edge\n' >&2
-  exit 1
-}
 python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --checkout "$FIXTURE_ROOT" \
   --rendered-compose "$TMP_DIR/rendered-compose.json" \
@@ -438,26 +345,24 @@ verify_scenario() {
     TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE="$EVENT_MONITOR_PID_FILE" \
     TEAGRAM_DEMO_TEST_EVENT_MONITOR_CONTROL="$FIXTURE_ROOT/deploy/teagram-demo/lima/oom-event-monitor-control.py" \
     TEAGRAM_DEMO_TEST_RUNTIME_FIXTURE="$TMP_DIR" \
-    TEAGRAM_DEMO_TEST_EXPECT_CLOUDFLARED_NOT_READY=1 \
+    TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1 \
     bash "$FIXTURE_ROOT/deploy/teagram-demo/lima/verify-runtime.sh" \
     | tee -a "$REPORT_FILE"
 }
 
-# Probe the origin through a CI-controlled connector proxy. Its /ready check
-# only succeeds while the edge /healthz route is reachable. The real Cloudflared
-# container runs on the internal edge network with a synthetic token, so it
-# cannot establish a tunnel or expose this disposable fixture publicly.
+# Cloudflared is left out of the CI start: it cannot hold a connected tunnel
+# offline, and the post-deploy check on lima gates the real connector. Probe the
+# origin from the edge network, and allow nginx a moment to listen.
 probe_frontdoor() {
   local attempt max_attempts=30
   for ((attempt = 1; attempt <= max_attempts; attempt++)); do
     if docker run --rm --network "${PROJECT}_edge" "$BUSYBOX_IMAGE" \
-      wget -q -O /dev/null -T 3 http://ci-tunnel-proxy:8080/healthz; then
+      wget -q -O /dev/null -T 3 http://edge:8080/healthz; then
       return 0
     fi
     sleep 2
   done
-  printf 'CI tunnel connector /healthz was unreachable after %s attempts\n' \
-    "$max_attempts" >&2
+  printf 'edge /healthz was unreachable after %s attempts\n' "$max_attempts" >&2
   return 1
 }
 
@@ -482,8 +387,8 @@ chmod 0644 "$REPORT_FILE"
 
 started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 start_event_monitor "$started_at"
-printf 'Starting Lima Compose stack with production services and isolated CI fixtures\n'
-compose up --detach
+printf 'Starting the Lima Compose stack, without cloudflared, with production limits\n'
+compose up --detach --wait --wait-timeout 240 teagramd edge
 verify_key_volume
 probe_frontdoor
 verify_scenario first-start
