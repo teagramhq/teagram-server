@@ -85,7 +85,9 @@ type Rows struct {
 	stopContext       func() bool
 	closeOnce         sync.Once
 	closeErr          error
+	rowsErr           error
 	transactionErr    error
+	finished          bool
 }
 
 // Row is the single-row read result returned by DB and Tx query methods.
@@ -397,6 +399,11 @@ func (rows *Rows) Err() error {
 		return nil
 	}
 	rows.errMu.Lock()
+	if rows.finished {
+		err := errors.Join(rows.rowsErr, rows.transactionErr)
+		rows.errMu.Unlock()
+		return err
+	}
 	transactionErr := rows.transactionErr
 	rows.errMu.Unlock()
 	return errors.Join(rows.rows.Err(), transactionErr)
@@ -426,6 +433,10 @@ func (rows *Rows) finish() {
 		if stopContext != nil {
 			stopContext()
 		}
+		rowsErr := rows.rows.Err()
+		rows.errMu.Lock()
+		rows.rowsErr = rowsErr
+		rows.errMu.Unlock()
 		closeErr := rows.rows.Close()
 		rows.errMu.Lock()
 		rows.closeErr = closeErr
@@ -434,7 +445,7 @@ func (rows *Rows) finish() {
 			rows.recordError(closeErr)
 		}
 		if rows.finishTransaction != nil {
-			transactionErr := rows.finishTransaction(errors.Join(rows.rows.Err(), closeErr))
+			transactionErr := rows.finishTransaction(errors.Join(rowsErr, closeErr))
 			rows.errMu.Lock()
 			rows.transactionErr = transactionErr
 			rows.errMu.Unlock()
@@ -442,6 +453,9 @@ func (rows *Rows) finish() {
 		if rows.release != nil {
 			rows.release()
 		}
+		rows.errMu.Lock()
+		rows.finished = true
+		rows.errMu.Unlock()
 	})
 }
 

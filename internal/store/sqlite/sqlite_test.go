@@ -391,6 +391,46 @@ func TestRowsErrCanRaceWithClose(t *testing.T) {
 	}
 }
 
+func TestWriteQueryEarlyCloseKeepsSuccessfulErrAndInsert(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	for iteration := range 50 {
+		userID := int64(iteration + 1)
+		rows, err := h.WriteQueryContext(context.Background(), `INSERT INTO users(id, kind) VALUES (?, 'bot') RETURNING id`, userID)
+		if err != nil {
+			t.Fatalf("open writer rows at iteration %d: %v", iteration, err)
+		}
+		if !rows.Next() {
+			t.Fatalf("writer rows at iteration %d returned no row: %v", iteration, rows.Err())
+		}
+		var returnedID int64
+		if err := rows.Scan(&returnedID); err != nil {
+			t.Fatalf("scan writer row at iteration %d: %v", iteration, err)
+		}
+		if returnedID != userID {
+			t.Fatalf("returned user id at iteration %d = %d, want %d", iteration, returnedID, userID)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close writer rows at iteration %d: %v", iteration, err)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("writer Rows.Err() after successful close at iteration %d: %v", iteration, err)
+		}
+
+		var persistedID int64
+		if err := h.QueryRowContext(context.Background(), `SELECT id FROM users WHERE id = ?`, userID).Scan(&persistedID); err != nil {
+			t.Fatalf("read inserted user at iteration %d: %v", iteration, err)
+		}
+		if persistedID != userID {
+			t.Fatalf("persisted user id at iteration %d = %d, want %d", iteration, persistedID, userID)
+		}
+	}
+}
+
 func TestWriterRowsCleanupErrorIsRecordedBeforeDBClose(t *testing.T) {
 	cleanupErr := errors.New("writer rows close failed")
 	pool := sql.OpenDB(&rowsCloseErrorConnector{closeErr: cleanupErr})
