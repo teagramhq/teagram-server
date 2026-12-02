@@ -248,6 +248,9 @@ services:
     memswap_limit: 7m
     cpus: "0.25"
     pids_limit: 64
+    depends_on:
+      edge:
+        condition: service_started
     command:
       - nginx
       - -c
@@ -355,6 +358,8 @@ if connector["mem_limit"] != "7340032" or connector["memswap_limit"] != "7340032
     raise SystemExit("CI tunnel proxy must use its separate 7 MiB test-only limit")
 if "edge" not in connector.get("networks", []):
     raise SystemExit("CI tunnel proxy must share the isolated edge network")
+if connector.get("depends_on", {}).get("edge", {}).get("condition") != "service_started":
+    raise SystemExit("CI tunnel proxy must wait until edge has a DNS record")
 long_running_limit = sum(
     int(service["mem_limit"])
     for name, service in config["services"].items()

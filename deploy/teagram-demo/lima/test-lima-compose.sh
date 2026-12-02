@@ -422,6 +422,7 @@ required_startup = [
     "ci-tunnel-fixture.conf",
     "http://ci-tunnel-proxy:8080/healthz",
     "CI tunnel connector /healthz",
+    "CI tunnel proxy must wait until edge has a DNS record",
     'TEAGRAM_DEMO_TEST_EXPECT_CLOUDFLARED_NOT_READY=1',
     'internal: true',
     'mem_limit: 7m',
