@@ -1769,9 +1769,10 @@ for fragment in (
     'baseline_sha="$fallback_sha"',
     'git -C "$DEMO_REPO_ROOT" show "$baseline_sha:docker-compose.yml"',
     '"$live_hash" == "$previous_hash"',
+    'if [[ "$target_hash" != "$live_hash" ]]',
     'del(.healthcheck)',
-    '(.volumes // {}) == ($previous[0].volumes // {})',
-    '(.networks.backend // {}) == ($previous[0].networks.backend // {})',
+    '((.volumes // {}).pgdata == ($previous[0].volumes // {}).pgdata)',
+    '((.networks // {}).backend == ($previous[0].networks // {}).backend)',
     'git -C "$DEMO_REPO_ROOT" show "$baseline_sha:deploy/teagram-demo/postgresql.conf"',
     'cmp -s "$previous_postgresql_config" "$DEMO_REPO_ROOT/deploy/teagram-demo/postgresql.conf"',
     'demo_write_postgres_config_baseline "$baseline_sha"',
@@ -2140,8 +2141,13 @@ jq -n '
 ' > "$POSTGRES_GUARD_FIXTURES/previous.json"
 jq '.services.postgres.healthcheck.test = ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]' \
   "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json"
-jq '.volumes.unrelated = {name: "unrelated-volume"}' \
-  "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-volume.json"
+jq '.volumes.unrelated = {name: "unrelated-volume"} |
+  .networks.observability = {name: "observability"}' \
+  "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-resources.json"
+jq '.volumes.pgdata.name = "replacement-pgdata"' \
+  "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/equal-hash-pgdata-change.json"
+jq '.networks.backend.name = "replacement-backend"' \
+  "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/equal-hash-backend-change.json"
 cp "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" \
   "$POSTGRES_GUARD_FIXTURES/new-previous.json"
 jq '.services.postgres.image = "postgres:19-alpine"' \
@@ -2239,10 +2245,19 @@ grep -Fq 'passes the last-applied configuration guard' "$POSTGRES_GUARD_FIXTURES
 }
 
 demo_require_postgres_configuration_current \
-  "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-volume.json" "$OLD_HASH" "$LIVE_HASH" \
-  > "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-volume.log"
+  "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-resources.json" "$OLD_HASH" "$LIVE_HASH" \
+  > "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-resources.log"
 grep -Fq 'passes the last-applied configuration guard' \
-  "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-volume.log"
+  "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-resources.log"
+
+for equal_hash_drift in equal-hash-pgdata-change equal-hash-backend-change; do
+  if demo_require_postgres_configuration_current \
+    "$POSTGRES_GUARD_FIXTURES/$equal_hash_drift.json" "$OLD_HASH" "$LIVE_HASH" \
+    > /dev/null 2>&1; then
+    printf 'PostgreSQL %s bypassed the equal-hash deployment guard\n' "$equal_hash_drift" >&2
+    exit 1
+  fi
+done
 
 PREV_SHA=$NEW_SHA
 demo_require_postgres_configuration_current \
@@ -2290,7 +2305,7 @@ if demo_require_postgres_configuration_current \
   exit 1
 fi
 if demo_require_postgres_configuration_current \
-  "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-volume.json" "$OLD_HASH" "$LIVE_HASH" \
+  "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-resources.json" "$OLD_HASH" "$LIVE_HASH" \
   > /dev/null 2>&1; then
   printf 'PostgreSQL configuration file change bypassed the equal-hash guard\n' >&2
   exit 1

@@ -234,13 +234,21 @@ demo_require_postgres_configuration_current() {
     demo_fail 'PostgreSQL configuration file changed; handle database configuration changes separately'
     return 1
   }
+  # PostgreSQL's volume and backend network are top-level Compose resources,
+  # so they are not included in the service hash.
+  # shellcheck disable=SC2016 # These are jq variables, not shell expansions.
+  jq -e --slurpfile previous "$previous_render" '
+    ((.volumes // {}).pgdata == ($previous[0].volumes // {}).pgdata)
+    and ((.networks // {}).backend == ($previous[0].networks // {}).backend)
+  ' "$target_render" >/dev/null || {
+    demo_fail 'PostgreSQL volume or backend network changed; handle database resource migrations separately'
+    return 1
+  }
   if [[ "$target_hash" != "$live_hash" ]]; then
     # shellcheck disable=SC2016 # These are jq variables, not shell expansions.
     jq -e --slurpfile previous "$previous_render" '
       ((.services.postgres | del(.healthcheck)) ==
         ($previous[0].services.postgres | del(.healthcheck)))
-      and ((.volumes // {}) == ($previous[0].volumes // {}))
-      and ((.networks.backend // {}) == ($previous[0].networks.backend // {}))
     ' "$target_render" >/dev/null || {
       demo_fail 'PostgreSQL Compose settings changed; handle database image or volume migrations separately'
       return 1
