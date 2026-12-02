@@ -678,6 +678,26 @@ else
   ok 'Lima test validator rejects a writable teagramd mode.json mount'
 fi
 
+LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_CONFIG=$TAMPERED_CONFIG_DIR/wrong-mode-authority-source.json
+LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE=$TMP_DIR/lima-mode-mount-wrong-source-fixture
+LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_BASE=$TMP_DIR/wrong-mode-authority-source-base.json
+cp -a -- "$LIMA_BLOB_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE"
+render_fixture_compose "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE" "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_BASE"
+jq --arg source "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE/.state/other-blob-mode" \
+  '.services.teagramd.volumes |= map(if .target == "/run/teagramd/blob-mode" then .source = $source else . end)' \
+  "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_BASE" > "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_CONFIG"
+if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --validate-only \
+  --checkout "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_FIXTURE" \
+  --rendered-compose "$LIMA_AUTHORITY_MOUNT_WRONG_SOURCE_CONFIG" \
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null 2>&1
+then
+  not_ok 'Lima test validator rejects a wrong teagramd mode.json bind source'
+else
+  ok 'Lima test validator rejects a wrong teagramd mode.json bind source'
+fi
+
 # Exercise the runtime memory verifier against deterministic container and
 # cgroup fixtures. The full-stack startup probe runs after the image build in CI.
 MEMORY_TEST_BIN=$TMP_DIR/memory-test-bin
