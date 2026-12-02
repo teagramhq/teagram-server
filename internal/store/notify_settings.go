@@ -193,7 +193,7 @@ func (s *Store) updateNotifySettings(ctx context.Context, ownerID int64, key Not
 	}); err != nil {
 		return false, fmt.Errorf("save notification settings: %w", err)
 	}
-	if err = qtx.NotifyNotifySettings(ctx, NotifySettingsNotificationPayload(ownerID, key)); err != nil {
+	if err = s.notifyTx(ctx, tx, ChannelUpdates, NotifySettingsNotificationPayload(ownerID, key)); err != nil {
 		return false, fmt.Errorf("notify notification settings: %w", err)
 	}
 	if err = tx.Commit(ctx); err != nil {

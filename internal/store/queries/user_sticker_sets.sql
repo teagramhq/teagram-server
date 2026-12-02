@@ -498,14 +498,6 @@ SELECT EXISTS (
 -- may omit a class but must not acquire an earlier class after a later one.
 -- Fingerprinting is done before opening the transaction; the shared/exclusive
 -- modes serialize the final blocked-content check with takedown hash publication.
--- Create and add transactions share this gate. Takedown and restore use the
--- exclusive lock below, so they wait before publishing blocked-content state.
--- name: LockStickerSetCreateInterlock :exec
-SELECT pg_advisory_xact_lock_shared(1145132116, 237731251);
-
--- name: LockStickerTakedownInterlock :exec
-SELECT pg_advisory_xact_lock(1145132116, 237731251);
-
 -- name: UserStickerBlockedContentExists :one
 SELECT EXISTS (
     SELECT 1

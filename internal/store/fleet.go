@@ -565,14 +565,10 @@ func cleanExpiredFleetTelemetry(ctx context.Context, tx Tx) error {
 
 	lockedGenerations := make([]string, 0, len(generations))
 	for _, generation := range generations {
-		var locked bool
 		// A busy generation is left for a later pass instead of making cleanup
 		// wait while it holds part of a multi-generation lock set.
-		if err := tx.QueryRow(ctx, `
-			SELECT pg_try_advisory_xact_lock(
-			    hashtextextended('teagram:fleet-generation:' || $1, 0)
-			)
-		`, generation).Scan(&locked); err != nil {
+		locked, err := lockerForTransaction(tx).TryXactLockExtendedHash(ctx, tx, "teagram:fleet-generation:", generation)
+		if err != nil {
 			return fmt.Errorf("coordinate expired fleet generation: %w", err)
 		}
 		if locked {
@@ -634,11 +630,7 @@ func cleanExpiredFleetTelemetry(ctx context.Context, tx Tx) error {
 // lockFleetGeneration coordinates telemetry for a generation even when its
 // snapshot row is absent. The transaction lock is held through commit/rollback.
 func lockFleetGeneration(ctx context.Context, tx Tx, generation string) error {
-	if _, err := tx.Exec(ctx, `
-		SELECT pg_advisory_xact_lock(
-		    hashtextextended('teagram:fleet-generation:' || $1, 0)
-		)
-	`, generation); err != nil {
+	if err := lockerForTransaction(tx).XactLockExtendedHash(ctx, tx, "teagram:fleet-generation:", generation); err != nil {
 		return fmt.Errorf("lock fleet generation: %w", err)
 	}
 	return nil

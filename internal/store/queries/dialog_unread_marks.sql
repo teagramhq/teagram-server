@@ -32,9 +32,6 @@ ON CONFLICT (owner_id, peer_type, peer_id) DO UPDATE
 SET unread = EXCLUDED.unread,
     changed_at = EXCLUDED.changed_at;
 
--- name: NotifyDialogUnreadMark :exec
-SELECT pg_notify('tg_updates', $1);
-
 -- DialogUnreadMarksForPeers reads only currently visible, marked dialogs.
 -- Removed or banned group/channel members cannot hydrate stale private marks.
 -- name: DialogUnreadMarksForPeers :many

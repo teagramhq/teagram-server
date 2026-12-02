@@ -493,7 +493,7 @@ func (s *Store) updateUsername(ctx context.Context, userID int64, username strin
 
 	// Serialize concurrent changes for the same user so the prune/count/insert
 	// sequence cannot race with itself.
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", userID); err != nil {
+	if err := s.lockerForUse().XactLock(ctx, tx, userID); err != nil {
 		return fmt.Errorf("advisory lock: %w", err)
 	}
 

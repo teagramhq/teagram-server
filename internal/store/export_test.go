@@ -623,11 +623,11 @@ func RegistrationInviteTableAccesses(ctx context.Context, s *Store) (int64, erro
 // exposing a production callback.
 func SetAssemblyClaimHook(s *Store, fn func(fileID int64)) { s.assemblyClaimHook = fn }
 
-// SetAssemblyClaimScanHook replaces one assembly claim result scan for tests.
-// The hook receives the live row, so it can consume a successful PostgreSQL
-// result and then return an error to model an ambiguous acquire. The claim must
-// discard that connection rather than return it to the pool.
-func SetAssemblyClaimScanHook(s *Store, fn func(fileID int64, row pgx.Row, acquired *bool) error) {
+// SetAssemblyClaimScanHook replaces one assembly claim attempt for tests. The
+// hook can acquire the session lock and then return an error to model an
+// ambiguous acquire. The claim must discard that connection rather than return
+// it to the pool.
+func SetAssemblyClaimScanHook(s *Store, fn func(fileID int64, try func() (bool, error)) (bool, error)) {
 	s.assemblyClaimScanHook = fn
 }
 

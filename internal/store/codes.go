@@ -60,10 +60,7 @@ func (s *Store) IssueCode(ctx context.Context, phone string) (string, string, er
 	// lock is transaction-scoped (xact) so it is released on commit or rollback.
 	// Two-argument form with a class constant keeps this keyspace disjoint from
 	// single-argument advisory locks used elsewhere in the store.
-	if _, err := tx.Exec(ctx,
-		"SELECT pg_advisory_xact_lock($1, hashtext($2))",
-		issueCodeLockClass, phone,
-	); err != nil {
+	if err := s.lockerForUse().XactLockHashed(ctx, tx, issueCodeLockClass, phone); err != nil {
 		return "", "", fmt.Errorf("issue code: %w", err)
 	}
 

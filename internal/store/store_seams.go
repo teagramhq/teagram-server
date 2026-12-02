@@ -1,0 +1,165 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+)
+
+// Locker is the store-owned boundary for transaction and session advisory locks.
+type Locker interface {
+	XactLock(context.Context, Tx, int64) error
+	TryXactLock(context.Context, Tx, int64) (bool, error)
+	XactLockPair(context.Context, Tx, int32, int32) error
+	TryXactLockPair(context.Context, Tx, int32, int32) (bool, error)
+	XactLockHashed(context.Context, Tx, int32, string) error
+	XactLockExtendedHash(context.Context, Tx, string, string) error
+	TryXactLockExtendedHash(context.Context, Tx, string, string) (bool, error)
+	XactLockSharedPair(context.Context, Tx, int32, int32) error
+	SessionLock(context.Context, DBTX, int64) error
+	TrySessionLock(context.Context, DBTX, int64) (bool, error)
+	SessionUnlock(context.Context, DBTX, int64) (bool, error)
+	SessionLockPair(context.Context, DBTX, int32, int32) error
+	SessionUnlockPair(context.Context, DBTX, int32, int32) (bool, error)
+}
+
+// Notification is the channel and payload delivered by a Notifier transport.
+type Notification struct {
+	Channel string
+	Payload string
+}
+
+// NotificationTransport receives Postgres LISTEN/NOTIFY or a future backend's
+// equivalent transport.
+type NotificationTransport interface {
+	WaitForNotification(context.Context) (*Notification, error)
+	Close(context.Context) error
+}
+
+// Notifier publishes committed changes and owns the transport that receives
+// those notifications.
+type Notifier interface {
+	Notify(context.Context, string, string) error
+	NotifyTx(context.Context, NotifyingTx, string, string) error
+	Listen(context.Context, string, []string) (NotificationTransport, error)
+}
+
+type transactionNotification struct {
+	channel string
+	payload string
+}
+
+type notificationBuffer interface {
+	bufferNotification(string, string) error
+}
+
+// NotifyingTx is a Store transaction that buffers notifications until commit.
+type NotifyingTx interface {
+	Tx
+	notificationBuffer
+}
+
+type notifyingTx struct {
+	Tx
+
+	notifier Notifier
+	locker   Locker
+	log      *slog.Logger
+	parent   *notifyingTx
+	pending  []transactionNotification
+	seen     map[transactionNotification]struct{}
+}
+
+type transactionLocker interface {
+	storeLocker() Locker
+}
+
+func (tx *notifyingTx) storeLocker() Locker {
+	return tx.locker
+}
+
+func (tx *notifyingTx) bufferNotification(channel, payload string) error {
+	if channel == "" {
+		return errors.New("store: notification channel is empty")
+	}
+	n := transactionNotification{channel: channel, payload: payload}
+	if tx.seen == nil {
+		tx.seen = make(map[transactionNotification]struct{})
+	}
+	if _, exists := tx.seen[n]; exists {
+		return nil
+	}
+	tx.seen[n] = struct{}{}
+	tx.pending = append(tx.pending, n)
+	return nil
+}
+
+func (tx *notifyingTx) Commit(ctx context.Context) error {
+	if err := tx.Tx.Commit(ctx); err != nil {
+		tx.pending = nil
+		tx.seen = nil
+		return err
+	}
+	pending := tx.pending
+	tx.pending = nil
+	tx.seen = nil
+	if len(pending) == 0 {
+		return nil
+	}
+	if tx.parent != nil {
+		for _, notification := range pending {
+			if err := tx.parent.bufferNotification(notification.channel, notification.payload); err != nil {
+				return fmt.Errorf("merge notification from savepoint: %w", err)
+			}
+		}
+		return nil
+	}
+
+	notifyCtx, cancel := NotificationContext(ctx)
+	defer cancel()
+	for _, notification := range pending {
+		if err := tx.notifier.Notify(notifyCtx, notification.channel, notification.payload); err != nil {
+			tx.log.Error("post-commit notification failed", "channel", notification.channel, "err", err)
+		}
+	}
+	return nil
+}
+
+func (tx *notifyingTx) Rollback(ctx context.Context) error {
+	tx.pending = nil
+	tx.seen = nil
+	return tx.Tx.Rollback(ctx)
+}
+
+func (s *Store) lockerForUse() Locker {
+	if s.locker != nil {
+		return s.locker
+	}
+	return postgresLocker{}
+}
+
+func (s *Store) notifierForUse() Notifier {
+	if s.notifier != nil {
+		return s.notifier
+	}
+	return postgresNotifier{db: s.rawDB()}
+}
+
+func (s *Store) notifyTx(ctx context.Context, tx NotifyingTx, channel, payload string) error {
+	return s.notifierForUse().NotifyTx(ctx, tx, channel, payload)
+}
+
+func (s *Store) wrapTransaction(tx Tx) NotifyingTx {
+	if wrapped, ok := wrapPostgresTransaction(tx, s.notifierForUse(), s.lockerForUse(), s.log, nil); ok {
+		return wrapped
+	}
+	return &notifyingTx{Tx: tx, notifier: s.notifierForUse(), locker: s.lockerForUse(), log: s.log}
+}
+
+func lockerForTransaction(tx Tx) Locker {
+	if holder, ok := tx.(transactionLocker); ok && holder.storeLocker() != nil {
+		return holder.storeLocker()
+	}
+	return postgresLocker{}
+}

@@ -386,12 +386,13 @@ func TestAmbiguousAssemblyClaimDiscardsConnection(t *testing.T) {
 	u := mustUser(t, s, "+15559100029")
 	ambiguous := errors.New("test ambiguous claim result")
 	var fileID int64
-	store.SetAssemblyClaimScanHook(s, func(id int64, row pgx.Row, acquired *bool) error {
+	store.SetAssemblyClaimScanHook(s, func(id int64, try func() (bool, error)) (bool, error) {
 		fileID = id
-		if err := row.Scan(acquired); err != nil {
-			return err
+		acquired, err := try()
+		if err != nil {
+			return acquired, err
 		}
-		return ambiguous
+		return acquired, ambiguous
 	})
 	defer store.SetAssemblyClaimScanHook(s, nil)
 

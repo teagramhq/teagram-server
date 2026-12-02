@@ -10,8 +10,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // Postgres LISTEN/NOTIFY channels used for cross-replica update delivery.
@@ -382,10 +380,7 @@ func (s *Store) Notify(ctx context.Context, channel, payload string) error {
 	// same deadline instead of extending it by five seconds per recipient.
 	notifyCtx, cancel := context.WithTimeout(ctx, notificationTimeout)
 	defer cancel()
-	if _, err := s.rawDB().Exec(notifyCtx, `SELECT pg_notify($1, $2)`, channel, payload); err != nil {
-		return fmt.Errorf("notify %s: %w", channel, err)
-	}
-	return nil
+	return s.notifierForUse().Notify(notifyCtx, channel, payload)
 }
 
 const notificationTimeout = 5 * time.Second
@@ -489,7 +484,7 @@ func StartListener(
 	log *slog.Logger,
 	notifyMetrics ...*NotificationMetrics,
 ) (*Listener, func() error, error) {
-	return startListener(ctx, dsn, deliver, typing, evict, channelPost, encryption, status, encryptedMsg, reactions, pinned, nil, nil, nil, nil, log, notifyMetrics...)
+	return startListener(ctx, postgresNotifier{}, dsn, deliver, typing, evict, channelPost, encryption, status, encryptedMsg, reactions, pinned, nil, nil, nil, nil, log, notifyMetrics...)
 }
 
 // StartListenerWithDialogFilters adds private-folder invalidation and listener
@@ -511,7 +506,7 @@ func StartListenerWithDialogFilters(
 	log *slog.Logger,
 	notifyMetrics ...*NotificationMetrics,
 ) (*Listener, func() error, error) {
-	return startListener(ctx, dsn, deliver, typing, evict, channelPost, encryption, status, encryptedMsg, reactions, pinned, dialogFilters, nil, nil, reconnected, log, notifyMetrics...)
+	return startListener(ctx, postgresNotifier{}, dsn, deliver, typing, evict, channelPost, encryption, status, encryptedMsg, reactions, pinned, dialogFilters, nil, nil, reconnected, log, notifyMetrics...)
 }
 
 // StartListenerWithDialogPins adds owner-scoped pin notifications alongside
@@ -534,7 +529,7 @@ func StartListenerWithDialogPins(
 	log *slog.Logger,
 	notifyMetrics ...*NotificationMetrics,
 ) (*Listener, func() error, error) {
-	return startListener(ctx, dsn, deliver, typing, evict, channelPost, encryption, status, encryptedMsg, reactions, pinned, dialogFilters, dialogPins, nil, reconnected, log, notifyMetrics...)
+	return startListener(ctx, postgresNotifier{}, dsn, deliver, typing, evict, channelPost, encryption, status, encryptedMsg, reactions, pinned, dialogFilters, dialogPins, nil, reconnected, log, notifyMetrics...)
 }
 
 // StartListenerWithDialogPinsAndStickerSets adds account-scoped transient
@@ -558,11 +553,12 @@ func StartListenerWithDialogPinsAndStickerSets(
 	log *slog.Logger,
 	notifyMetrics ...*NotificationMetrics,
 ) (*Listener, func() error, error) {
-	return startListener(ctx, dsn, deliver, typing, evict, channelPost, encryption, status, encryptedMsg, reactions, pinned, dialogFilters, dialogPins, stickerSets, reconnected, log, notifyMetrics...)
+	return startListener(ctx, postgresNotifier{}, dsn, deliver, typing, evict, channelPost, encryption, status, encryptedMsg, reactions, pinned, dialogFilters, dialogPins, stickerSets, reconnected, log, notifyMetrics...)
 }
 
 func startListener(
 	ctx context.Context,
+	notifier Notifier,
 	dsn string,
 	deliver func(ctx context.Context, userID int64),
 	typing func(ctx context.Context, peerID, fromID int64),
@@ -583,7 +579,7 @@ func startListener(
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	conn, err := connectAndListen(ctx, dsn)
+	conn, err := connectAndListen(ctx, notifier, dsn)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -596,7 +592,7 @@ func startListener(
 	l := &Listener{log: log, metrics: metrics, scheduler: newNotificationScheduler(loopCtx)}
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		l.run(loopCtx, conn, dsn, deliver, typing, evict, channelPost, encryption, status, encryptedMsg, reactions, pinned, dialogFilters, dialogPins, stickerSets, reconnected)
+		l.run(loopCtx, conn, notifier, dsn, deliver, typing, evict, channelPost, encryption, status, encryptedMsg, reactions, pinned, dialogFilters, dialogPins, stickerSets, reconnected)
 	})
 
 	stop := func() error {
@@ -611,19 +607,8 @@ func startListener(
 // connectAndListen opens a connection subscribed to every channel. They are
 // always subscribed together: a connection carrying only some of them silently
 // drops a whole class of delivery.
-func connectAndListen(ctx context.Context, dsn string) (*pgx.Conn, error) {
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		return nil, fmt.Errorf("listener connect: %w", err)
-	}
-	for _, ch := range []string{ChannelUpdates, ChannelTyping, ChannelEvict, ChannelPost, ChannelEncryption, ChannelStatus, ChannelEncryptedMsg, ChannelReactions, ChannelPinned, ChannelDialogFilters, ChannelDialogPins, ChannelStickerSets} {
-		// ch is a constant channel identifier, never user input (no injection).
-		if _, err := execRaw(ctx, conn, "LISTEN "+ch); err != nil {
-			_ = conn.Close(ctx) //nolint:errcheck // best-effort close on setup failure
-			return nil, fmt.Errorf("listen %s: %w", ch, err)
-		}
-	}
-	return conn, nil
+func connectAndListen(ctx context.Context, notifier Notifier, dsn string) (NotificationTransport, error) {
+	return notifier.Listen(ctx, dsn, []string{ChannelUpdates, ChannelTyping, ChannelEvict, ChannelPost, ChannelEncryption, ChannelStatus, ChannelEncryptedMsg, ChannelReactions, ChannelPinned, ChannelDialogFilters, ChannelDialogPins, ChannelStickerSets})
 }
 
 // run dispatches notifications until ctx is canceled, reconnecting whenever the
@@ -632,7 +617,8 @@ func connectAndListen(ctx context.Context, dsn string) (*pgx.Conn, error) {
 // ordering against writeMu or the session registry.
 func (l *Listener) run(
 	ctx context.Context,
-	conn *pgx.Conn,
+	conn NotificationTransport,
+	notifier Notifier,
 	dsn string,
 	deliver func(ctx context.Context, userID int64),
 	typing func(ctx context.Context, peerID, fromID int64),
@@ -654,7 +640,7 @@ func (l *Listener) run(
 			if !sleepCtx(ctx, backoff) {
 				return // canceled mid-backoff: nothing open to close
 			}
-			c, err := connectAndListen(ctx, dsn)
+			c, err := connectAndListen(ctx, notifier, dsn)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -687,7 +673,7 @@ func (l *Listener) run(
 // connection fails, returning the error that ended it.
 func (l *Listener) dispatch(
 	ctx context.Context,
-	conn *pgx.Conn,
+	conn NotificationTransport,
 	deliver func(ctx context.Context, userID int64),
 	typing func(ctx context.Context, peerID, fromID int64),
 	evict func(ctx context.Context, userID, authKeyID int64),
@@ -1429,7 +1415,7 @@ func statusReconcilePayloads(userID int64, viewerIDs []int64) []string {
 	return payloads
 }
 
-func notifyStatusReconcile(ctx context.Context, tx Tx, userID int64, viewerIDs ...int64) error {
+func (s *Store) notifyStatusReconcile(ctx context.Context, tx NotifyingTx, userID int64, viewerIDs ...int64) error {
 	if userID <= 0 {
 		return fmt.Errorf("notify status reconciliation: invalid owner %d", userID)
 	}
@@ -1440,7 +1426,7 @@ func notifyStatusReconcile(ctx context.Context, tx Tx, userID int64, viewerIDs .
 		}
 	}
 	for i, payload := range statusReconcilePayloads(userID, viewerIDs) {
-		if _, err := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, ChannelStatus, payload); err != nil {
+		if err := s.notifyTx(ctx, tx, ChannelStatus, payload); err != nil {
 			return fmt.Errorf("notify status reconciliation chunk %d: %w", i+1, err)
 		}
 	}

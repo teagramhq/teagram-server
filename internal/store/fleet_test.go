@@ -294,7 +294,7 @@ func TestFleetSnapshotExpiryCleanupSkipsInFlightUnchangedRefresh(t *testing.T) {
 
 	refreshDone := make(chan error, 1)
 	go func() { refreshDone <- st.PublishFleetSnapshot(ctx, sample) }()
-	if err := waitForFleetAdvisoryWaiters(ctx, control, "INSERT INTO fleet_process_snapshots", 1); err != nil {
+	if err := waitForFleetAdvisoryWaiters(ctx, control, "INSERT INTO fleet_process_snapshots", "", 1); err != nil {
 		t.Fatal(err)
 	}
 
@@ -393,13 +393,13 @@ func TestFleetSnapshotCleanupFirstThenRepublishExpiredGeneration(t *testing.T) {
 
 	cleanupDone := make(chan error, 1)
 	go func() { cleanupDone <- st.CleanupExpiredFleetTelemetry(ctx) }()
-	if err := waitForFleetAdvisoryWaiters(ctx, control, "DELETE FROM fleet_live_accounts", 1); err != nil {
+	if err := waitForFleetAdvisoryWaiters(ctx, control, "DELETE FROM fleet_live_accounts", "", 1); err != nil {
 		t.Fatal(err)
 	}
 
 	refreshDone := make(chan error, 1)
 	go func() { refreshDone <- st.PublishFleetSnapshot(ctx, sample) }()
-	if err := waitForFleetAdvisoryWaiters(ctx, control, "teagram:fleet-generation:", 1); err != nil {
+	if err := waitForFleetAdvisoryWaiters(ctx, control, "", "teagram:fleet-generation:"+generation, 1); err != nil {
 		t.Fatal(err)
 	}
 	releaseGate()
@@ -457,12 +457,12 @@ func TestFleetSnapshotGracefulDeletionSerializesWithPublication(t *testing.T) {
 	}()
 	refreshDone := make(chan error, 1)
 	go func() { refreshDone <- st.PublishFleetSnapshot(ctx, sample) }()
-	if err := waitForFleetAdvisoryWaiters(ctx, control, "INSERT INTO fleet_process_snapshots", 1); err != nil {
+	if err := waitForFleetAdvisoryWaiters(ctx, control, "INSERT INTO fleet_process_snapshots", "", 1); err != nil {
 		t.Fatal(err)
 	}
 	deleteDone := make(chan error, 1)
 	go func() { deleteDone <- st.DeleteFleetSnapshot(ctx, generation) }()
-	if err := waitForFleetAdvisoryWaiters(ctx, control, "teagram:fleet-generation:", 1); err != nil {
+	if err := waitForFleetAdvisoryWaiters(ctx, control, "", "teagram:fleet-generation:"+generation, 1); err != nil {
 		releaseGate()
 		gateHeld = false
 		refreshErr := <-refreshDone
@@ -994,7 +994,7 @@ func holdFleetTestAdvisoryGate(t *testing.T, ctx context.Context, conn *pgx.Conn
 	return release
 }
 
-func waitForFleetAdvisoryWaiters(ctx context.Context, conn *pgx.Conn, queryFragment string, want int) error {
+func waitForFleetAdvisoryWaiters(ctx context.Context, conn *pgx.Conn, queryFragment, lockKey string, want int) error {
 	deadline := time.Now().Add(5 * time.Second)
 	maxWaiters := 0
 	maxQueries := "<none>"
@@ -1002,14 +1002,31 @@ func waitForFleetAdvisoryWaiters(ctx context.Context, conn *pgx.Conn, queryFragm
 		var waiters int
 		var queries string
 		if err := conn.QueryRow(ctx, `
-			SELECT count(*), COALESCE(string_agg(query, E'\\n'), '<none>')
-			  FROM pg_stat_activity
-			 WHERE datname = current_database()
-			   AND pid <> pg_backend_pid()
-			   AND wait_event_type = 'Lock'
-			   AND wait_event = 'advisory'
-			   AND query LIKE '%' || $1 || '%'
-		`, queryFragment).Scan(&waiters, &queries); err != nil {
+			WITH expected_lock AS (
+				SELECT hashtextextended($2, 0) AS key
+			)
+			SELECT count(*), COALESCE(string_agg(activity.query, E'\\n'), '<none>')
+			  FROM pg_locks AS lock
+			  JOIN pg_stat_activity AS activity ON activity.pid = lock.pid
+			 CROSS JOIN expected_lock
+			 WHERE lock.locktype = 'advisory'
+			   AND lock.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+			   AND lock.mode = 'ExclusiveLock'
+			   AND NOT lock.granted
+			   AND activity.datname = current_database()
+			   AND activity.pid <> pg_backend_pid()
+			   AND activity.wait_event_type = 'Lock'
+			   AND activity.wait_event = 'advisory'
+			   AND (
+			       ($1 <> '' AND activity.query LIKE '%' || $1 || '%')
+			       OR (
+			           $2 <> ''
+			           AND lock.classid = ((expected_lock.key >> 32) & 4294967295)::oid
+			           AND lock.objid = (expected_lock.key & 4294967295)::oid
+			           AND lock.objsubid = 1
+			       )
+			   )
+		`, queryFragment, lockKey).Scan(&waiters, &queries); err != nil {
 			return fmt.Errorf("inspect fleet advisory waiters: %w", err)
 		}
 		if waiters >= want {
@@ -1021,7 +1038,7 @@ func waitForFleetAdvisoryWaiters(ctx context.Context, conn *pgx.Conn, queryFragm
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	return fmt.Errorf("saw at most %d of %d waiters for %q; waiting queries: %s", maxWaiters, want, queryFragment, maxQueries)
+	return fmt.Errorf("saw at most %d of %d waiters for query %q or advisory key %q; waiting queries: %s", maxWaiters, want, queryFragment, lockKey, maxQueries)
 }
 
 func TestFleetSnapshotReplicaOrderIsStable(t *testing.T) {

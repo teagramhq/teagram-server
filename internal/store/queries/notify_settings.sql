@@ -315,6 +315,3 @@ FROM user_notify_settings
 WHERE owner_id = sqlc.arg(owner_id)
   AND scope = 1
   AND (show_previews IS NOT NULL OR silent IS NOT NULL OR mute_until IS NOT NULL OR sound IS NOT NULL);
-
--- name: NotifyNotifySettings :exec
-SELECT pg_notify('tg_updates', sqlc.arg(payload)::text);

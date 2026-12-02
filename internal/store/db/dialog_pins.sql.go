@@ -170,12 +170,3 @@ func (q *Queries) MarkDialogPinsChanged(ctx context.Context, ownerID int64) erro
 	_, err := q.db.Exec(ctx, markDialogPinsChanged, ownerID)
 	return err
 }
-
-const notifyDialogPinMutation = `-- name: NotifyDialogPinMutation :exec
-SELECT pg_notify('tg_dialog_pins', $1)
-`
-
-func (q *Queries) NotifyDialogPinMutation(ctx context.Context, pgNotify string) error {
-	_, err := q.db.Exec(ctx, notifyDialogPinMutation, pgNotify)
-	return err
-}

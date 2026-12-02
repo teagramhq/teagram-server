@@ -22,20 +22,12 @@ WHERE user_id = sqlc.arg(user_id)
 -- StartBotUpdatePoll atomically claims a new generation and wakes existing
 -- polls on every replica through the same update notification channel.
 -- name: StartBotUpdatePoll :one
-WITH claimed AS (
-    UPDATE bot_tokens
-    SET poll_generation = poll_generation + 1
-    WHERE user_id = sqlc.arg(user_id)
-      AND revoked_at IS NULL
-      AND token_hash = sqlc.arg(token_hash)
-    RETURNING user_id, update_offset, poll_generation
-), notified AS (
-    SELECT pg_notify('tg_updates', user_id::text)
-    FROM claimed
-)
-SELECT claimed.update_offset, claimed.poll_generation
-FROM claimed
-CROSS JOIN notified;
+UPDATE bot_tokens
+SET poll_generation = poll_generation + 1
+WHERE user_id = sqlc.arg(user_id)
+  AND revoked_at IS NULL
+  AND token_hash = sqlc.arg(token_hash)
+RETURNING update_offset, poll_generation;
 
 -- name: ActiveBotPollGeneration :one
 SELECT token_hash, poll_generation
