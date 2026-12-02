@@ -1685,7 +1685,8 @@ CREATE TABLE _sqlite_server_admin_closed (
 );
 
 CREATE TABLE _sqlite_human_user_guard (
-    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    guard_id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
     singleton_id INTEGER NOT NULL DEFAULT 1
         REFERENCES _sqlite_server_admin_closed(singleton_id) DEFERRABLE INITIALLY DEFERRED
 );
@@ -1705,7 +1706,6 @@ AFTER UPDATE OF election_closed ON server_administration
 WHEN NEW.election_closed = 1
 BEGIN
     INSERT OR IGNORE INTO _sqlite_server_admin_closed(singleton_id) VALUES (NEW.singleton_id);
-    DELETE FROM _sqlite_human_user_guard;
 END;
 
 CREATE TRIGGER server_administration_open_after_update
@@ -1724,7 +1724,6 @@ END;
 CREATE TRIGGER users_require_closed_server_administration
 AFTER INSERT ON users
 WHEN NEW.kind <> 'bot'
- AND NOT EXISTS (SELECT 1 FROM _sqlite_server_admin_closed WHERE singleton_id = 1)
 BEGIN
     INSERT INTO _sqlite_human_user_guard(user_id) VALUES (NEW.id);
 END;

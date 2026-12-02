@@ -973,6 +973,7 @@ func TestCloseKeepsProcessLockDuringCanceledCommit(t *testing.T) {
 	connector := &blockingCommitConnector{commitStarted: commitStarted, releaseCommit: releaseCommit}
 	h.writer = sql.OpenDB(connector)
 	h.writer.SetMaxOpenConns(1)
+	h.serverAdminGuard = false
 
 	var releaseOnce sync.Once
 	releaseDriverCommit := func() {

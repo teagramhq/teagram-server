@@ -57,8 +57,9 @@ type Options struct {
 
 // DB owns the single writer and read-only connection pools for one database file.
 type DB struct {
-	writer *sql.DB
-	reader *sql.DB
+	writer           *sql.DB
+	reader           *sql.DB
+	serverAdminGuard bool
 
 	lockFile       *os.File
 	closeOnce      sync.Once
@@ -71,16 +72,18 @@ type DB struct {
 }
 
 var errDBClosing = errors.New("sqlite: database is closed or closing")
+var errServerAdministrationElectionOpen = errors.New("server administrator election is open")
 
 // Rows wraps sql.Rows so Close can keep the process lock until the connection returns to its pool.
 type Rows struct {
-	rows        *sql.Rows
-	release     func()
-	recordError func(error)
-	contextMu   sync.Mutex
-	stopContext func() bool
-	closeOnce   sync.Once
-	closeErr    error
+	rows              *sql.Rows
+	release           func()
+	recordError       func(error)
+	finishTransaction func(error) error
+	contextMu         sync.Mutex
+	stopContext       func() bool
+	closeOnce         sync.Once
+	closeErr          error
 }
 
 // Row is the single-row read result returned by DB and Tx query methods.
@@ -91,14 +94,15 @@ type Row struct {
 
 // Tx wraps a writer or reader transaction and tracks its lifetime for DB.Close.
 type Tx struct {
-	tx          *sql.Tx
-	conn        *sql.Conn
-	ctx         context.Context
-	release     func()
-	recordError func(error)
-	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
-	stopContext func() bool
-	releaseOnce sync.Once
+	tx               *sql.Tx
+	conn             *sql.Conn
+	ctx              context.Context
+	serverAdminGuard bool
+	release          func()
+	recordError      func(error)
+	contextMu        sync.Mutex // protects stopContext and serializes terminal transaction calls.
+	stopContext      func() bool
+	releaseOnce      sync.Once
 }
 
 // Open opens the encrypted database, verifies its format, and applies embedded migrations.
@@ -142,6 +146,20 @@ func (db *DB) Close() error {
 
 // ExecContext executes a statement through the single writer connection.
 func (db *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if db != nil && db.serverAdminGuard {
+		tx, err := db.BeginWriteTx(ctx)
+		if err != nil {
+			return nil, err
+		}
+		result, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return nil, errors.Join(err, tx.Rollback())
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
 	if !db.acquireResource() {
 		return nil, errDBClosing
 	}
@@ -161,6 +179,27 @@ func (db *DB) QueryRowContext(ctx context.Context, query string, args ...any) *R
 
 // WriteQueryContext executes a writer query that returns rows, such as a RETURNING statement.
 func (db *DB) WriteQueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
+	if db != nil && db.serverAdminGuard {
+		tx, err := db.BeginWriteTx(ctx)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, errors.Join(err, tx.Rollback())
+		}
+		rows.finishTransaction = func(queryErr error) error {
+			if queryErr != nil {
+				rollbackErr := tx.Rollback()
+				if errors.Is(rollbackErr, sql.ErrTxDone) {
+					rollbackErr = nil
+				}
+				return errors.Join(queryErr, rollbackErr)
+			}
+			return tx.Commit()
+		}
+		return rows, nil
+	}
 	return db.queryContext(ctx, db.writer, query, args...)
 }
 
@@ -219,7 +258,11 @@ func (db *DB) beginTx(ctx context.Context, pool *sql.DB) (*Tx, error) {
 		db.releaseResource()
 		return nil, errors.Join(err, closeErr)
 	}
-	result := &Tx{tx: tx, conn: conn, ctx: ctx, release: db.releaseResource, recordError: db.recordResourceError}
+	result := &Tx{
+		tx: tx, conn: conn, ctx: ctx,
+		serverAdminGuard: pool == db.writer && db.serverAdminGuard,
+		release:          db.releaseResource, recordError: db.recordResourceError,
+	}
 	result.contextMu.Lock()
 	result.stopContext = context.AfterFunc(ctx, result.rollbackFromContext)
 	result.contextMu.Unlock()
@@ -376,6 +419,9 @@ func (rows *Rows) finish() {
 			stopContext()
 		}
 		rows.closeErr = rows.rows.Close()
+		if rows.finishTransaction != nil {
+			rows.closeErr = rows.finishTransaction(errors.Join(rows.rows.Err(), rows.closeErr))
+		}
 		if rows.recordError != nil {
 			rows.recordError(rows.closeErr)
 		}
@@ -462,10 +508,48 @@ func (tx *Tx) Commit() error {
 		tx.finish(nil)
 		return err
 	}
+	if tx.serverAdminGuard {
+		if err := tx.validateServerAdministrationGuard(context.WithoutCancel(tx.ctx)); err != nil {
+			rollbackErr := tx.tx.Rollback()
+			tx.contextMu.Unlock()
+			tx.finish(nil)
+			return errors.Join(err, rollbackErr)
+		}
+	}
 	err := tx.tx.Commit()
 	tx.contextMu.Unlock()
 	tx.finish(nil)
 	return err
+}
+
+func (tx *Tx) validateServerAdministrationGuard(ctx context.Context) error {
+	var hasGuard bool
+	if err := tx.tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM _sqlite_human_user_guard)`).Scan(&hasGuard); err != nil {
+		return fmt.Errorf("sqlite: check human-user election guard: %w", err)
+	}
+	if !hasGuard {
+		return nil
+	}
+
+	var electionClosed bool
+	if err := tx.tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM server_administration
+			WHERE singleton_id = 1 AND election_closed = 1
+			  AND EXISTS (
+				SELECT 1 FROM _sqlite_server_admin_closed WHERE singleton_id = 1
+			  )
+		)
+	`).Scan(&electionClosed); err != nil {
+		return fmt.Errorf("sqlite: check final server-administration election state: %w", err)
+	}
+	if !electionClosed {
+		return errServerAdministrationElectionOpen
+	}
+	if _, err := tx.tx.ExecContext(ctx, `DELETE FROM _sqlite_human_user_guard`); err != nil {
+		return fmt.Errorf("sqlite: clear validated human-user election guard: %w", err)
+	}
+	return nil
 }
 
 // Rollback rolls back the transaction and releases its database lifetime reference.
@@ -579,6 +663,15 @@ func openWithMigrations(ctx context.Context, path string, key []byte, opts Optio
 	if err := migrate(ctx, writer, migrations); err != nil {
 		return nil, closeWriterOnError(writer, err)
 	}
+	var serverAdminGuard bool
+	if err := writer.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM sqlite_schema
+			WHERE type = 'table' AND name = '_sqlite_human_user_guard'
+		)
+	`).Scan(&serverAdminGuard); err != nil {
+		return nil, closeWriterOnError(writer, fmt.Errorf("sqlite: detect server-administration guard: %w", err))
+	}
 
 	reader, err := openPool(path, pageKey, "ro", synchronous)
 	if err != nil {
@@ -592,7 +685,7 @@ func openWithMigrations(ctx context.Context, path string, key []byte, opts Optio
 	}
 
 	keepLock = true
-	result = &DB{writer: writer, reader: reader, lockFile: lockFile}
+	result = &DB{writer: writer, reader: reader, lockFile: lockFile, serverAdminGuard: serverAdminGuard}
 	result.lifecycleCond = sync.NewCond(&result.lifecycleMu)
 	return result, nil
 }

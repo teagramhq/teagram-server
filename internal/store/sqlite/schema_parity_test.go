@@ -512,6 +512,13 @@ func TestSQLiteServerAdministrationSeedAndTransactionScopeMatchPostgres(t *testi
 	if err := sqliteTx.Commit(); err != nil {
 		t.Fatalf("commit closed SQLite election: %v", err)
 	}
+	var sqliteGuardRows int
+	if err := sqliteDB.QueryRowContext(ctx, `SELECT count(*) FROM _sqlite_human_user_guard`).Scan(&sqliteGuardRows); err != nil {
+		t.Fatalf("read cleared SQLite election guard: %v", err)
+	}
+	if sqliteGuardRows != 0 {
+		t.Fatalf("committed SQLite election guard rows = %d, want 0", sqliteGuardRows)
+	}
 
 	pgOpenTx, err := postgres.Begin(ctx)
 	if err != nil {
@@ -523,6 +530,12 @@ func TestSQLiteServerAdministrationSeedAndTransactionScopeMatchPostgres(t *testi
 	}
 	if _, err := pgOpenTx.Exec(ctx, `INSERT INTO users(id, phone, kind) VALUES (2, 'open-election-user', 'human')`); err != nil {
 		t.Fatalf("insert human into reopened Postgres election: %v", err)
+	}
+	if _, err := pgOpenTx.Exec(ctx, `UPDATE server_administration SET election_closed=true WHERE singleton_id=1`); err != nil {
+		t.Fatalf("close Postgres election after human insert: %v", err)
+	}
+	if _, err := pgOpenTx.Exec(ctx, `UPDATE server_administration SET election_closed=false WHERE singleton_id=1`); err != nil {
+		t.Fatalf("reopen Postgres election before commit: %v", err)
 	}
 	if err := pgOpenTx.Commit(ctx); err != nil {
 		requireErrorContains(t, err, "server administrator election is open")
@@ -541,10 +554,65 @@ func TestSQLiteServerAdministrationSeedAndTransactionScopeMatchPostgres(t *testi
 	if _, err := sqliteOpenTx.ExecContext(ctx, `INSERT INTO users(id, phone, kind) VALUES (2, 'open-election-user', 'human')`); err != nil {
 		t.Fatalf("insert human into reopened SQLite election: %v", err)
 	}
+	if _, err := sqliteOpenTx.ExecContext(ctx, `UPDATE server_administration SET election_closed=1 WHERE singleton_id=1`); err != nil {
+		t.Fatalf("close SQLite election after human insert: %v", err)
+	}
+	if _, err := sqliteOpenTx.ExecContext(ctx, `UPDATE server_administration SET election_closed=0 WHERE singleton_id=1`); err != nil {
+		t.Fatalf("reopen SQLite election before commit: %v", err)
+	}
 	if err := sqliteOpenTx.Commit(); err != nil {
-		requireErrorContains(t, err, "FOREIGN KEY constraint failed")
+		requireErrorContains(t, err, "server administrator election is open")
 	} else {
 		t.Fatal("SQLite committed a human insert with an open election")
+	}
+
+	pgClosedInsertTx, err := postgres.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin Postgres closed-election insert transaction: %v", err)
+	}
+	if _, err := pgClosedInsertTx.Exec(ctx, `INSERT INTO users(id, phone, kind) VALUES (3, 'closed-election-user', 'human')`); err != nil {
+		t.Fatalf("insert human into closed Postgres election: %v", err)
+	}
+	if _, err := pgClosedInsertTx.Exec(ctx, `UPDATE server_administration SET administrator_user_id=NULL, election_closed=false WHERE singleton_id=1`); err != nil {
+		t.Fatalf("reopen Postgres election after human insert: %v", err)
+	}
+	if err := pgClosedInsertTx.Commit(ctx); err != nil {
+		requireErrorContains(t, err, "server administrator election is open")
+	} else {
+		t.Fatal("Postgres committed a human insert after reopening the election")
+	}
+
+	sqliteClosedInsertTx, err := sqliteDB.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin SQLite closed-election insert transaction: %v", err)
+	}
+	if _, err := sqliteClosedInsertTx.ExecContext(ctx, `INSERT INTO users(id, phone, kind) VALUES (3, 'closed-election-user', 'human')`); err != nil {
+		t.Fatalf("insert human into closed SQLite election: %v", err)
+	}
+	if _, err := sqliteClosedInsertTx.ExecContext(ctx, `UPDATE server_administration SET administrator_user_id=NULL, election_closed=0 WHERE singleton_id=1`); err != nil {
+		t.Fatalf("reopen SQLite election after human insert: %v", err)
+	}
+	if err := sqliteClosedInsertTx.Commit(); err != nil {
+		requireErrorContains(t, err, "server administrator election is open")
+	} else {
+		t.Fatal("SQLite committed a human insert after reopening the election")
+	}
+
+	if _, err := postgres.Exec(ctx, `INSERT INTO users(id, phone, kind) VALUES (4, 'committed-closed-election-user', 'human')`); err != nil {
+		t.Fatalf("insert human into closed Postgres election in autocommit: %v", err)
+	}
+	if _, err := sqliteDB.ExecContext(ctx, `INSERT INTO users(id, phone, kind) VALUES (4, 'committed-closed-election-user', 'human')`); err != nil {
+		t.Fatalf("insert human into closed SQLite election in autocommit: %v", err)
+	}
+	var postgresReturnedUserID, sqliteReturnedUserID int64
+	if err := postgres.QueryRow(ctx, `INSERT INTO users(id, phone, kind) VALUES (5, 'returned-closed-election-user', 'human') RETURNING id`).Scan(&postgresReturnedUserID); err != nil {
+		t.Fatalf("insert human into closed Postgres election with RETURNING: %v", err)
+	}
+	if err := sqliteDB.WriteQueryRowContext(ctx, `INSERT INTO users(id, phone, kind) VALUES (5, 'returned-closed-election-user', 'human') RETURNING id`).Scan(&sqliteReturnedUserID); err != nil {
+		t.Fatalf("insert human into closed SQLite election with RETURNING: %v", err)
+	}
+	if postgresReturnedUserID != sqliteReturnedUserID || sqliteReturnedUserID != 5 {
+		t.Fatalf("returned human IDs: Postgres=%d SQLite=%d, want 5", postgresReturnedUserID, sqliteReturnedUserID)
 	}
 
 	pgLaterTx, err := postgres.Begin(ctx)
@@ -1096,7 +1164,7 @@ func TestSQLiteServerAdministrationConstraintIsDeferred(t *testing.T) {
 		t.Fatalf("insert human for deferred guard: %v", err)
 	}
 	if err := openTx.Commit(); err != nil {
-		requireErrorContains(t, err, "FOREIGN KEY constraint failed")
+		requireErrorContains(t, err, "server administrator election is open")
 	} else {
 		t.Fatal("commit succeeded with a human user and an open administrator election")
 	}
