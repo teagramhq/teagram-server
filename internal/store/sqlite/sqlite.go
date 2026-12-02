@@ -84,6 +84,7 @@ type Rows struct {
 	stopContext       func() bool
 	closeOnce         sync.Once
 	closeErr          error
+	transactionErr    error
 }
 
 // Row is the single-row read result returned by DB and Tx query methods.
@@ -394,7 +395,7 @@ func (rows *Rows) Err() error {
 	if rows == nil || rows.rows == nil {
 		return nil
 	}
-	return rows.rows.Err()
+	return errors.Join(rows.rows.Err(), rows.transactionErr)
 }
 
 // Close closes the result set and releases its connection.
@@ -403,7 +404,7 @@ func (rows *Rows) Close() error {
 		return nil
 	}
 	rows.finish()
-	return rows.closeErr
+	return errors.Join(rows.closeErr, rows.transactionErr)
 }
 
 func (rows *Rows) finish() {
@@ -418,12 +419,13 @@ func (rows *Rows) finish() {
 		if stopContext != nil {
 			stopContext()
 		}
-		rows.closeErr = rows.rows.Close()
+		closeErr := rows.rows.Close()
+		rows.closeErr = closeErr
 		if rows.finishTransaction != nil {
-			rows.closeErr = rows.finishTransaction(errors.Join(rows.rows.Err(), rows.closeErr))
+			rows.transactionErr = rows.finishTransaction(errors.Join(rows.rows.Err(), closeErr))
 		}
 		if rows.recordError != nil {
-			rows.recordError(rows.closeErr)
+			rows.recordError(closeErr)
 		}
 		if rows.release != nil {
 			rows.release()
@@ -523,8 +525,12 @@ func (tx *Tx) Commit() error {
 }
 
 func (tx *Tx) validateServerAdministrationGuard(ctx context.Context) error {
+	return validateServerAdministrationGuard(ctx, tx.tx)
+}
+
+func validateServerAdministrationGuard(ctx context.Context, tx *sql.Tx) error {
 	var hasGuard bool
-	if err := tx.tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM _sqlite_human_user_guard)`).Scan(&hasGuard); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM _sqlite_human_user_guard)`).Scan(&hasGuard); err != nil {
 		return fmt.Errorf("sqlite: check human-user election guard: %w", err)
 	}
 	if !hasGuard {
@@ -532,7 +538,7 @@ func (tx *Tx) validateServerAdministrationGuard(ctx context.Context) error {
 	}
 
 	var electionClosed bool
-	if err := tx.tx.QueryRowContext(ctx, `
+	if err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM server_administration
 			WHERE singleton_id = 1 AND election_closed = 1
@@ -546,7 +552,7 @@ func (tx *Tx) validateServerAdministrationGuard(ctx context.Context) error {
 	if !electionClosed {
 		return errServerAdministrationElectionOpen
 	}
-	if _, err := tx.tx.ExecContext(ctx, `DELETE FROM _sqlite_human_user_guard`); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM _sqlite_human_user_guard`); err != nil {
 		return fmt.Errorf("sqlite: clear validated human-user election guard: %w", err)
 	}
 	return nil

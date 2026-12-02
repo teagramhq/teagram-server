@@ -114,6 +114,9 @@ func commitMigration(ctx context.Context, conn *sql.Conn, tx *sql.Tx, version st
 	if err := ctx.Err(); err != nil {
 		return rollbackMigration(conn, tx, fmt.Errorf("sqlite: commit migration %s: %w", version, err))
 	}
+	if err := validateMigrationServerAdministrationGuard(ctx, tx); err != nil {
+		return rollbackMigration(conn, tx, fmt.Errorf("sqlite: validate migration %s server-administration election: %w", version, err))
+	}
 	if err := tx.Commit(); err != nil {
 		return errors.Join(fmt.Errorf("sqlite: commit migration %s: %w", version, err), conn.Close())
 	}
@@ -121,6 +124,22 @@ func commitMigration(ctx context.Context, conn *sql.Conn, tx *sql.Tx, version st
 		return fmt.Errorf("sqlite: close connection after migration %s: %w", version, err)
 	}
 	return nil
+}
+
+func validateMigrationServerAdministrationGuard(ctx context.Context, tx *sql.Tx) error {
+	var guardTableExists bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM sqlite_schema
+			WHERE type = 'table' AND name = '_sqlite_human_user_guard'
+		)
+	`).Scan(&guardTableExists); err != nil {
+		return fmt.Errorf("sqlite: detect migration server-administration guard: %w", err)
+	}
+	if !guardTableExists {
+		return nil
+	}
+	return validateServerAdministrationGuard(ctx, tx)
 }
 
 func rollbackMigration(conn *sql.Conn, tx *sql.Tx, cause error) error {

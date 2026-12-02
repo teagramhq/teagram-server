@@ -293,6 +293,59 @@ func TestSQLiteMigrationChainUsesPriorSidecar(t *testing.T) {
 	}
 }
 
+func TestSQLiteMigrationCommitClearsServerAdministrationGuard(t *testing.T) {
+	t.Parallel()
+	migrations := fstest.MapFS{
+		"20261127000002_baseline.sql": {Data: []byte(`
+CREATE TABLE server_administration (
+    singleton_id INTEGER PRIMARY KEY,
+    election_closed INTEGER NOT NULL
+);
+INSERT INTO server_administration(singleton_id, election_closed) VALUES (1, 1);
+CREATE TABLE _sqlite_server_admin_closed (singleton_id INTEGER PRIMARY KEY);
+INSERT INTO _sqlite_server_admin_closed(singleton_id) VALUES (1);
+CREATE TABLE _sqlite_human_user_guard (
+    guard_id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    singleton_id INTEGER NOT NULL DEFAULT 1
+        REFERENCES _sqlite_server_admin_closed(singleton_id) DEFERRABLE INITIALLY DEFERRED
+);
+CREATE TABLE users (id INTEGER PRIMARY KEY, kind TEXT NOT NULL);
+CREATE TRIGGER users_require_closed_server_administration
+AFTER INSERT ON users
+WHEN NEW.kind <> 'bot'
+BEGIN
+    INSERT INTO _sqlite_human_user_guard(user_id) VALUES (NEW.id);
+END;
+`)},
+		"20261128000001_insert_human.sql": {Data: []byte(`INSERT INTO users(id, kind) VALUES (1, 'human');`)},
+	}
+	db, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "migration-election-guard.db"), testKey(), Options{}, migrations)
+	if err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+	defer closeTestDB(t, db)
+
+	var guardRows int
+	if err := db.QueryRowContext(context.Background(), `SELECT count(*) FROM _sqlite_human_user_guard`).Scan(&guardRows); err != nil {
+		t.Fatalf("read migration election guards: %v", err)
+	}
+	if guardRows != 0 {
+		t.Fatalf("guard rows after migration = %d, want 0", guardRows)
+	}
+
+	tx, err := db.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin election reopen transaction: %v", err)
+	}
+	if _, err := tx.ExecContext(context.Background(), `UPDATE server_administration SET election_closed=0 WHERE singleton_id=1`); err != nil {
+		t.Fatalf("reopen election after migration: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit election reopen after migration: %v", err)
+	}
+}
+
 func TestSQLiteTimestampsRoundTripAsUnixMicroseconds(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -1170,6 +1223,61 @@ func TestSQLiteServerAdministrationConstraintIsDeferred(t *testing.T) {
 	}
 	if err := openDB.Close(); err != nil {
 		t.Fatalf("close failed election database: %v", err)
+	}
+}
+
+func TestSQLiteWriteQueryReportsElectionCommitFailure(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "write-query-election.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	defer closeTestDB(t, db)
+
+	rows, err := db.WriteQueryContext(ctx, `INSERT INTO users(id, kind) VALUES (1, 'human') RETURNING id`)
+	if err != nil {
+		t.Fatalf("insert human with RETURNING: %v", err)
+	}
+	var returnedID int64
+	for rows.Next() {
+		if err := rows.Scan(&returnedID); err != nil {
+			t.Fatalf("scan returned user ID: %v", err)
+		}
+	}
+	if returnedID != 1 {
+		t.Fatalf("returned user ID = %d, want 1", returnedID)
+	}
+	if err := rows.Err(); err == nil || !strings.Contains(err.Error(), "server administrator election is open") {
+		t.Fatalf("Rows.Err() = %v, want election commit failure", err)
+	}
+	if err := rows.Close(); err == nil || !strings.Contains(err.Error(), "server administrator election is open") {
+		t.Fatalf("close failed write rows: %v, want election commit failure", err)
+	}
+
+	var userCount int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE id=1`).Scan(&userCount); err != nil {
+		t.Fatalf("check rolled-back user: %v", err)
+	}
+	if userCount != 0 {
+		t.Fatalf("users after rejected write = %d, want 0", userCount)
+	}
+}
+
+func TestSQLiteRejectedWriteQueryRowDoesNotPoisonClose(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "write-query-row-election.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	defer closeTestDB(t, db)
+
+	var returnedID int64
+	if err := db.WriteQueryRowContext(ctx, `INSERT INTO users(id, kind) VALUES (1, 'human') RETURNING id`).Scan(&returnedID); err == nil || !strings.Contains(err.Error(), "server administrator election is open") {
+		t.Fatalf("WriteQueryRowContext error = %v, want election commit failure", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close SQLite store after rejected write: %v", err)
 	}
 }
 
