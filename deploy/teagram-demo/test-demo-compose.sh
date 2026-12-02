@@ -1817,12 +1817,13 @@ deploy_steps = [
     '[[ "$CANDIDATE_SPKI" == "$OLD_SPKI" ]]',
     "demo_run_migrations_preserving_postgres 'deployment migrations'",
     'demo_compose run --rm --no-deps teagramd-maintenance client-config > "$TMP_DIR/client.json"',
-    'demo_seed_compose up -d --no-recreate "$CANDIDATE_SERVER"',
+    'demo_seed_compose up -d --no-deps "$CANDIDATE_SERVER"',
     'CANDIDATE_IMAGE_ID=$(demo_seed_candidate_image_id "$CANDIDATE_SERVER" "$SHA")',
     '"$SCRIPT_DIR/seed-demo.sh" --seed --endpoint "$CANDIDATE_ENDPOINT"',
     '"$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint "$CANDIDATE_ENDPOINT"',
-    'demo_compose up -d --no-recreate --wait --wait-timeout 120 "$CANDIDATE_SERVER"',
+    'demo_compose up -d --no-deps --wait --wait-timeout 120 "$CANDIDATE_SERVER"',
     'demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate',
+    'demo_require_candidate_image_current "$CANDIDATE_SERVER" "$SHA" "$CANDIDATE_IMAGE_ID"',
     'demo_haproxy_control enable "$CANDIDATE_SERVER"',
     'demo_haproxy_control wait-healthy "$CANDIDATE_SERVER" --timeout 60',
     'demo_haproxy_control drain "$ACTIVE_SERVER"',
@@ -1862,12 +1863,13 @@ assert_order(deploy_path, [
     "demo_backup_database\n",
     'export TEAGRAM_DEMO_IMAGE_REF="$CANDIDATE_IMAGE_REF"',
     "demo_run_migrations_preserving_postgres 'deployment migrations'",
-    'demo_seed_compose up -d --no-recreate "$CANDIDATE_SERVER"',
+    'demo_seed_compose up -d --no-deps "$CANDIDATE_SERVER"',
     'CANDIDATE_IMAGE_ID=$(demo_seed_candidate_image_id "$CANDIDATE_SERVER" "$SHA")',
     '"$SCRIPT_DIR/seed-demo.sh" --seed --endpoint "$CANDIDATE_ENDPOINT"',
     '"$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint "$CANDIDATE_ENDPOINT"',
-    'demo_compose up -d --no-recreate --wait --wait-timeout 120 "$CANDIDATE_SERVER"',
+    'demo_compose up -d --no-deps --wait --wait-timeout 120 "$CANDIDATE_SERVER"',
     'demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate',
+    'demo_require_candidate_image_current "$CANDIDATE_SERVER" "$SHA" "$CANDIDATE_IMAGE_ID"',
     'demo_compose stop "$ACTIVE_SERVER"',
 ], start=normal_deploy_start)
 seed_demo = Path(sys.argv[3]).with_name("seed-demo.sh").read_text(encoding="utf-8")
@@ -2950,15 +2952,27 @@ sed -n '/^demo_run_migrations_preserving_postgres() {$/,/^}/p' \
   "$SCRIPT_DIR/deploy-main.sh" > "$MIGRATION_ROLLOUT_FUNCTION"
 sed -n '/^demo_require_postgres_container_unchanged() {$/,/^}/p' \
   "$SCRIPT_DIR/deploy-main.sh" >> "$MIGRATION_ROLLOUT_FUNCTION"
+sed -n '/^demo_require_candidate_image_current() {$/,/^}/p' \
+  "$SCRIPT_DIR/deploy-main.sh" >> "$MIGRATION_ROLLOUT_FUNCTION"
 cat > "$TMP_DIR/migration-postgres-rollout-regression.sh" <<'BASH'
 set -Eeuo pipefail
 source "$MIGRATION_FUNCTION"
 source "$MIGRATION_ROLLOUT_FUNCTION"
 POSTGRES_ID_FILE="$TMP_DIR/postgres-id"
 POSTGRES_RUNNING_FILE="$TMP_DIR/postgres-running"
+POSTGRES_ID_BEFORE_ROLLOUT=postgres-container-original
+CANDIDATE_STATE_FILE="$TMP_DIR/candidate-state"
+CANDIDATE_ID_FILE="$TMP_DIR/candidate-id"
+CANDIDATE_IMAGE_FILE="$TMP_DIR/candidate-image"
 COMPOSE_CALLS="$TMP_DIR/migration-postgres-compose-calls"
 printf '%s\n' postgres-container-original > "$POSTGRES_ID_FILE"
 printf '%s\n' true > "$POSTGRES_RUNNING_FILE"
+printf '%s\n' stopped > "$CANDIDATE_STATE_FILE"
+printf '%s\n' stale-candidate-container > "$CANDIDATE_ID_FILE"
+printf '%s\n' sha256:stale-image > "$CANDIDATE_IMAGE_FILE"
+FIXTURE_SHA=0123456789abcdef0123456789abcdef01234567
+CURRENT_IMAGE_ID=sha256:current-image
+STALE_IMAGE_ID=sha256:stale-image
 demo_fail() { printf 'fixture failure: %s\n' "$1" >&2; return 1; }
 demo_compose() {
   printf '%s\n' "$*" >> "$COMPOSE_CALLS"
@@ -2966,14 +2980,29 @@ demo_compose() {
     'ps --status running -q postgres')
       [[ "$(<"$POSTGRES_RUNNING_FILE")" == true ]] && cat "$POSTGRES_ID_FILE"
       ;;
+    'ps --status running -q teagramd-next')
+      [[ "$(<"$CANDIDATE_STATE_FILE")" == running ]] && cat "$CANDIDATE_ID_FILE"
+      ;;
     'rm -sf migrate') ;;
     'up -d --no-deps migrate') ;;
     'up -d migrate')
       printf '%s\n' postgres-container-recreated > "$POSTGRES_ID_FILE"
       ;;
+    'up -d --no-deps teagramd-next-seed') ;;
+    'up -d --no-deps --wait --wait-timeout 120 teagramd-next')
+      if [[ "$(<"$CANDIDATE_STATE_FILE")" != running ]]; then
+        printf '%s\n' running > "$CANDIDATE_STATE_FILE"
+        printf '%s\n' current-candidate-container > "$CANDIDATE_ID_FILE"
+        printf '%s\n' "$CURRENT_IMAGE_ID" > "$CANDIDATE_IMAGE_FILE"
+      fi
+      ;;
     *'up '*teagramd-next*)
-      if [[ "$*" != *--no-recreate* ]]; then
+      if [[ "$*" != *--no-deps* ]]; then
         printf '%s\n' postgres-container-recreated > "$POSTGRES_ID_FILE"
+      fi
+      if [[ "$(<"$CANDIDATE_STATE_FILE")" != running ]]; then
+        printf '%s\n' running > "$CANDIDATE_STATE_FILE"
+        printf '%s\n' stale-candidate-container > "$CANDIDATE_ID_FILE"
       fi
       ;;
     'ps -a -q migrate') printf '%s\n' migration-container ;;
@@ -2997,19 +3026,37 @@ docker() {
     'inspect --format {{.State.Running}} postgres-container-original') printf '%s\n' true ;;
     'inspect --format {{.State.Running}} postgres-container-recreated') printf '%s\n' true ;;
     'inspect --format {{.State.Health.Status}} postgres-container-original') printf '%s\n' healthy ;;
+    'inspect --format {{.Image}} current-candidate-container'|'inspect --format {{.Image}} stale-candidate-container')
+      cat "$CANDIDATE_IMAGE_FILE"
+      ;;
+    "image inspect --format {{index .Config.Labels \"org.opencontainers.image.revision\"}} $CURRENT_IMAGE_ID") printf '%s\n' "$FIXTURE_SHA" ;;
+    "image inspect --format {{index .Config.Labels \"org.opencontainers.image.revision\"}} $STALE_IMAGE_ID") printf '%s\n' stale-revision ;;
     'wait migration-container') printf '%s\n' 0 ;;
     *) printf 'unexpected fixture Docker call: %s\n' "$*" >&2; return 2 ;;
   esac
 }
 demo_run_migrations_preserving_postgres 'fixture migrations'
-demo_seed_compose up -d --no-recreate teagramd-next
-demo_compose up -d --no-recreate --wait --wait-timeout 120 teagramd-next
+demo_seed_compose up -d --no-deps teagramd-next
+demo_compose up -d --no-deps --wait --wait-timeout 120 teagramd-next
 demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate
+demo_require_candidate_image_current teagramd-next "$FIXTURE_SHA" "$CURRENT_IMAGE_ID"
 [[ "$(<"$POSTGRES_ID_FILE")" == postgres-container-original ]]
 [[ "$(<"$POSTGRES_RUNNING_FILE")" == true ]]
 grep -Fxq 'up -d --no-deps migrate' "$COMPOSE_CALLS"
-grep -Fxq 'up -d --no-recreate teagramd-next-seed' "$COMPOSE_CALLS"
-grep -Fxq 'up -d --no-recreate --wait --wait-timeout 120 teagramd-next' "$COMPOSE_CALLS"
+grep -Fxq 'up -d --no-deps teagramd-next-seed' "$COMPOSE_CALLS"
+grep -Fxq 'up -d --no-deps --wait --wait-timeout 120 teagramd-next' "$COMPOSE_CALLS"
+printf '%s\n' stopped > "$CANDIDATE_STATE_FILE"
+printf '%s\n' stale-candidate-container > "$CANDIDATE_ID_FILE"
+printf '%s\n' "$STALE_IMAGE_ID" > "$CANDIDATE_IMAGE_FILE"
+demo_compose up -d --no-recreate --wait --wait-timeout 120 teagramd-next
+if demo_require_candidate_image_current teagramd-next "$FIXTURE_SHA" "$CURRENT_IMAGE_ID" >/dev/null 2>&1; then
+  printf 'stopped stale candidate passed the rollout image guard\n' >&2
+  exit 1
+fi
+if demo_require_candidate_image_current teagramd-next "$FIXTURE_SHA" "$STALE_IMAGE_ID" >/dev/null 2>&1; then
+  printf 'candidate image with a stale revision passed the rollout image guard\n' >&2
+  exit 1
+fi
 demo_compose up -d teagramd-next
 if demo_require_postgres_container_unchanged \
   "$POSTGRES_ID_BEFORE_ROLLOUT" candidate >/dev/null 2>&1; then

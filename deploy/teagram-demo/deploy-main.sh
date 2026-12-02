@@ -141,6 +141,39 @@ demo_require_postgres_container_unchanged() {
   fi
 }
 
+demo_require_candidate_image_current() {
+  local server="$1" expected_sha="$2" expected_image_id="$3"
+  local candidate_id image_id revision
+  local -a candidate_ids=()
+
+  case "$server" in
+    teagramd|teagramd-next) ;;
+    *) demo_fail 'candidate server is not a known demo slot'; return 1 ;;
+  esac
+  mapfile -t candidate_ids < <(demo_compose ps --status running -q "$server")
+  (("${#candidate_ids[@]}" == 1)) || {
+    demo_fail 'running demo candidate is missing or ambiguous'
+    return 1
+  }
+  candidate_id=${candidate_ids[0]}
+  if ! image_id=$(docker inspect --format '{{.Image}}' "$candidate_id"); then
+    demo_fail 'running demo candidate image could not be inspected'
+    return 1
+  fi
+  [[ "$image_id" == "$expected_image_id" ]] || {
+    demo_fail 'running demo candidate image differs from the pulled candidate image'
+    return 1
+  }
+  if ! revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_id"); then
+    demo_fail 'running demo candidate revision could not be inspected'
+    return 1
+  fi
+  [[ "$revision" == "$expected_sha" ]] || {
+    demo_fail 'running demo candidate revision does not match the requested SHA'
+    return 1
+  }
+}
+
 demo_require_postgres_configuration_current() {
   local target_render="$1" target_hash="$2" live_hash="$3"
   local previous_compose="$TMP_DIR/previous-docker-compose.yml"
@@ -656,12 +689,13 @@ if [[ -n "$BACKUP_GENERATION" ]]; then
   [[ "$NEW_GENERATION" == "$BACKUP_GENERATION" ]] || demo_fail 'deployment changed the stored wipe generation'
 fi
 CANDIDATE_STARTED=1
-demo_seed_compose up -d --no-recreate "$CANDIDATE_SERVER"
+demo_seed_compose up -d --no-deps "$CANDIDATE_SERVER"
 CANDIDATE_IMAGE_ID=$(demo_seed_candidate_image_id "$CANDIDATE_SERVER" "$SHA")
 "$SCRIPT_DIR/seed-demo.sh" --seed --endpoint "$CANDIDATE_ENDPOINT"
 "$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint "$CANDIDATE_ENDPOINT"
-demo_compose up -d --no-recreate --wait --wait-timeout 120 "$CANDIDATE_SERVER"
+demo_compose up -d --no-deps --wait --wait-timeout 120 "$CANDIDATE_SERVER"
 demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate
+demo_require_candidate_image_current "$CANDIDATE_SERVER" "$SHA" "$CANDIDATE_IMAGE_ID"
 
 # HAProxy checks both candidate listeners before routing to them. The previous
 # server remains enabled until both candidate checks pass.
