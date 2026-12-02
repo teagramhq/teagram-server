@@ -29,7 +29,7 @@ rollback_failed_up() {
   fi
   if [[ -n "$previous_ref" && "$restore_ok" == 1 ]]; then
     write_env "$previous_ref"
-    compose up -d --wait --no-deps qa-invite-teagramd qa-invite-tls-edge qa-invite-haproxy || {
+    compose up -d --wait --no-deps qa-invite-teagramd qa-invite-tls-edge || {
       restore_ok=0
       printf '%s\n' 'qa-invite: previous image could not be restored automatically' >&2
     }
