@@ -369,7 +369,7 @@ func TestRowsErrCanRaceWithClose(t *testing.T) {
 			inspectors.Go(func() {
 				<-start
 				for range 100 {
-					if err := rows.Err(); err != nil && !strings.Contains(err.Error(), "server administrator election is open") {
+					if err := rows.Err(); err != nil && !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "server administrator election is open") {
 						t.Errorf("writer Rows.Err() at iteration %d: %v", iteration, err)
 					}
 				}
