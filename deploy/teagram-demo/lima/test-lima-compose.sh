@@ -291,6 +291,14 @@ expect 'criterion 1: outbound services use public DNS upstreams' \
   '.services["turnstile-egress"].dns == ["1.1.1.1", "1.0.0.1"] and .services.edge.dns == ["1.1.1.1", "1.0.0.1"] and .services.cloudflared.dns == ["1.1.1.1", "1.0.0.1"]'
 expect 'cloudflared health requires an active tunnel connection' \
   '.services.cloudflared.healthcheck.test == ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]'
+if grep -Fq 'TG_REGISTRATION: closed' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'TG_PUBLIC_REGISTRATION: closed' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'TG_ADVERTISE_DEMO_GUEST_SIGN_UP: "false"' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'CI Quick Tunnel fixture must set' "$SCRIPT_DIR/test-startup-memory.sh"; then
+  ok 'CI Quick Tunnel fixture disables guest registration and asserts rendered settings'
+else
+  not_ok 'CI Quick Tunnel fixture disables guest registration and asserts rendered settings'
+fi
 
 if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.sh" \
   && grep -Fq 'command_args_foreground="stack-supervise"' "$SCRIPT_DIR/install-egress-isolation.sh" \

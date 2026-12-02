@@ -37,7 +37,8 @@ chmod 0644 "$REPORT_FILE"
 compose() {
   env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
     -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST \
-    -u TG_AUTHKEY_ENC_KEY -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY \
+    -u TG_AUTHKEY_ENC_KEY -u TG_REGISTRATION -u TG_PUBLIC_REGISTRATION \
+    -u TG_ADVERTISE_DEMO_GUEST_SIGN_UP -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY \
     -u TEAGRAM_DEMO_IMAGE_REF \
     docker compose --env-file "$TMP_DIR/lima.env" --project-directory "$FIXTURE_ROOT" \
       --file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.yaml" \
@@ -186,6 +187,10 @@ services:
         target: /tmp/migrate-memory-probe.sh
         read_only: true
   teagramd:
+    environment:
+      TG_REGISTRATION: closed
+      TG_PUBLIC_REGISTRATION: closed
+      TG_ADVERTISE_DEMO_GUEST_SIGN_UP: "false"
     volumes:
       - type: bind
         source: $TMP_DIR/blob-data
@@ -271,6 +276,27 @@ verify_key_volume() {
 verify_key_volume
 compose config --quiet
 compose config --format json > "$TMP_DIR/rendered-compose.json"
+python3 - "$TMP_DIR/rendered-compose.json" <<'PY'
+import json
+import sys
+
+
+with open(sys.argv[1], encoding="utf-8") as rendered_file:
+    config = json.load(rendered_file)
+
+environment = config["services"]["teagramd"]["environment"]
+expected = {
+    "TG_REGISTRATION": "closed",
+    "TG_PUBLIC_REGISTRATION": "closed",
+    "TG_ADVERTISE_DEMO_GUEST_SIGN_UP": "false",
+}
+for key, value in expected.items():
+    actual = environment.get(key)
+    if actual != value:
+        raise SystemExit(
+            f"CI Quick Tunnel fixture must set {key}={value}, got {actual!r}"
+        )
+PY
 python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --checkout "$FIXTURE_ROOT" \
   --rendered-compose "$TMP_DIR/rendered-compose.json" \
