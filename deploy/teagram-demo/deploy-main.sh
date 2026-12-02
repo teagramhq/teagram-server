@@ -25,6 +25,7 @@ PREV_IMAGE_REVISION=
 PREV_IMAGE_REF=
 CANDIDATE_IMAGE_REF=
 CANDIDATE_IMAGE_ID=
+POSTGRES_ID_BEFORE_ROLLOUT=
 DB_DUMP=
 RESTORE_DB=
 RESTORE_DB_CREATED=0
@@ -101,6 +102,7 @@ demo_run_migrations_preserving_postgres() {
     demo_fail 'demo database is not healthy before migrations'
     return 1
   fi
+  POSTGRES_ID_BEFORE_ROLLOUT=$postgres_id
 
   demo_compose rm -sf migrate >/dev/null
   demo_compose up -d --no-deps migrate
@@ -114,6 +116,27 @@ demo_run_migrations_preserving_postgres() {
   if ! postgres_running=$(docker inspect --format '{{.State.Running}}' "$postgres_id") ||
     [[ "$postgres_running" != true ]]; then
     demo_fail 'demo database stopped while migrations were running'
+    return 1
+  fi
+}
+
+demo_require_postgres_container_unchanged() {
+  local expected_id="$1" phase="$2" postgres_id postgres_running
+  local -a postgres_ids=()
+
+  [[ -n "$expected_id" ]] || {
+    demo_fail 'expected demo database container ID is missing'
+    return 1
+  }
+  mapfile -t postgres_ids < <(demo_compose ps --status running -q postgres)
+  (("${#postgres_ids[@]}" == 1)) && [[ "${postgres_ids[0]}" == "$expected_id" ]] || {
+    demo_fail "demo database container changed during $phase"
+    return 1
+  }
+  postgres_id=${postgres_ids[0]}
+  if ! postgres_running=$(docker inspect --format '{{.State.Running}}' "$postgres_id") ||
+    [[ "$postgres_running" != true ]]; then
+    demo_fail "demo database stopped during $phase"
     return 1
   fi
 }
@@ -633,11 +656,12 @@ if [[ -n "$BACKUP_GENERATION" ]]; then
   [[ "$NEW_GENERATION" == "$BACKUP_GENERATION" ]] || demo_fail 'deployment changed the stored wipe generation'
 fi
 CANDIDATE_STARTED=1
-demo_seed_compose up -d "$CANDIDATE_SERVER"
+demo_seed_compose up -d --no-recreate "$CANDIDATE_SERVER"
 CANDIDATE_IMAGE_ID=$(demo_seed_candidate_image_id "$CANDIDATE_SERVER" "$SHA")
 "$SCRIPT_DIR/seed-demo.sh" --seed --endpoint "$CANDIDATE_ENDPOINT"
 "$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint "$CANDIDATE_ENDPOINT"
-demo_compose up -d --wait --wait-timeout 120 "$CANDIDATE_SERVER"
+demo_compose up -d --no-recreate --wait --wait-timeout 120 "$CANDIDATE_SERVER"
+demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate
 
 # HAProxy checks both candidate listeners before routing to them. The previous
 # server remains enabled until both candidate checks pass.

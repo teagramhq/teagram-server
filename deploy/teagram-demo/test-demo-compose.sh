@@ -1817,11 +1817,12 @@ deploy_steps = [
     '[[ "$CANDIDATE_SPKI" == "$OLD_SPKI" ]]',
     "demo_run_migrations_preserving_postgres 'deployment migrations'",
     'demo_compose run --rm --no-deps teagramd-maintenance client-config > "$TMP_DIR/client.json"',
-    'demo_seed_compose up -d "$CANDIDATE_SERVER"',
+    'demo_seed_compose up -d --no-recreate "$CANDIDATE_SERVER"',
     'CANDIDATE_IMAGE_ID=$(demo_seed_candidate_image_id "$CANDIDATE_SERVER" "$SHA")',
     '"$SCRIPT_DIR/seed-demo.sh" --seed --endpoint "$CANDIDATE_ENDPOINT"',
     '"$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint "$CANDIDATE_ENDPOINT"',
-    'demo_compose up -d --wait --wait-timeout 120 "$CANDIDATE_SERVER"',
+    'demo_compose up -d --no-recreate --wait --wait-timeout 120 "$CANDIDATE_SERVER"',
+    'demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate',
     'demo_haproxy_control enable "$CANDIDATE_SERVER"',
     'demo_haproxy_control wait-healthy "$CANDIDATE_SERVER" --timeout 60',
     'demo_haproxy_control drain "$ACTIVE_SERVER"',
@@ -1861,11 +1862,12 @@ assert_order(deploy_path, [
     "demo_backup_database\n",
     'export TEAGRAM_DEMO_IMAGE_REF="$CANDIDATE_IMAGE_REF"',
     "demo_run_migrations_preserving_postgres 'deployment migrations'",
-    'demo_seed_compose up -d "$CANDIDATE_SERVER"',
+    'demo_seed_compose up -d --no-recreate "$CANDIDATE_SERVER"',
     'CANDIDATE_IMAGE_ID=$(demo_seed_candidate_image_id "$CANDIDATE_SERVER" "$SHA")',
     '"$SCRIPT_DIR/seed-demo.sh" --seed --endpoint "$CANDIDATE_ENDPOINT"',
     '"$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint "$CANDIDATE_ENDPOINT"',
-    'demo_compose up -d --wait --wait-timeout 120 "$CANDIDATE_SERVER"',
+    'demo_compose up -d --no-recreate --wait --wait-timeout 120 "$CANDIDATE_SERVER"',
+    'demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate',
     'demo_compose stop "$ACTIVE_SERVER"',
 ], start=normal_deploy_start)
 seed_demo = Path(sys.argv[3]).with_name("seed-demo.sh").read_text(encoding="utf-8")
@@ -2946,6 +2948,8 @@ env TMP_DIR="$TMP_DIR" MIGRATION_FUNCTION="$MIGRATION_FUNCTION" \
 MIGRATION_ROLLOUT_FUNCTION="$TMP_DIR/demo-migrate-preserving-postgres.sh"
 sed -n '/^demo_run_migrations_preserving_postgres() {$/,/^}/p' \
   "$SCRIPT_DIR/deploy-main.sh" > "$MIGRATION_ROLLOUT_FUNCTION"
+sed -n '/^demo_require_postgres_container_unchanged() {$/,/^}/p' \
+  "$SCRIPT_DIR/deploy-main.sh" >> "$MIGRATION_ROLLOUT_FUNCTION"
 cat > "$TMP_DIR/migration-postgres-rollout-regression.sh" <<'BASH'
 set -Eeuo pipefail
 source "$MIGRATION_FUNCTION"
@@ -2967,9 +2971,26 @@ demo_compose() {
     'up -d migrate')
       printf '%s\n' postgres-container-recreated > "$POSTGRES_ID_FILE"
       ;;
+    *'up '*teagramd-next*)
+      if [[ "$*" != *--no-recreate* ]]; then
+        printf '%s\n' postgres-container-recreated > "$POSTGRES_ID_FILE"
+      fi
+      ;;
     'ps -a -q migrate') printf '%s\n' migration-container ;;
     *) printf 'unexpected fixture Compose call: %s\n' "$*" >&2; return 2 ;;
   esac
+}
+demo_seed_compose() {
+  local arg
+  local -a mapped_args=()
+  for arg in "$@"; do
+    case "$arg" in
+      teagramd) mapped_args+=(teagramd-seed) ;;
+      teagramd-next) mapped_args+=(teagramd-next-seed) ;;
+      *) mapped_args+=("$arg") ;;
+    esac
+  done
+  demo_compose "${mapped_args[@]}"
 }
 docker() {
   case "$*" in
@@ -2981,9 +3002,20 @@ docker() {
   esac
 }
 demo_run_migrations_preserving_postgres 'fixture migrations'
+demo_seed_compose up -d --no-recreate teagramd-next
+demo_compose up -d --no-recreate --wait --wait-timeout 120 teagramd-next
+demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate
 [[ "$(<"$POSTGRES_ID_FILE")" == postgres-container-original ]]
 [[ "$(<"$POSTGRES_RUNNING_FILE")" == true ]]
 grep -Fxq 'up -d --no-deps migrate' "$COMPOSE_CALLS"
+grep -Fxq 'up -d --no-recreate teagramd-next-seed' "$COMPOSE_CALLS"
+grep -Fxq 'up -d --no-recreate --wait --wait-timeout 120 teagramd-next' "$COMPOSE_CALLS"
+demo_compose up -d teagramd-next
+if demo_require_postgres_container_unchanged \
+  "$POSTGRES_ID_BEFORE_ROLLOUT" candidate >/dev/null 2>&1; then
+  printf 'candidate Compose up recreated PostgreSQL without failing the rollout guard\n' >&2
+  exit 1
+fi
 BASH
 env TMP_DIR="$TMP_DIR" MIGRATION_FUNCTION="$MIGRATION_FUNCTION" \
   MIGRATION_ROLLOUT_FUNCTION="$MIGRATION_ROLLOUT_FUNCTION" \
