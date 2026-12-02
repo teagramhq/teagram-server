@@ -294,11 +294,12 @@ expect 'cloudflared health requires an active tunnel connection' \
 expect 'cloudflared metrics bind to loopback' \
   '.services.cloudflared.command[5] == "127.0.0.1:20241"'
 if grep -Fq 'ci-tunnel-fixture.conf' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq 'http://cloudflared:8080/healthz' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'http://ci-tunnel-proxy:8080/healthz' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'TEAGRAM_DEMO_TEST_EXPECT_CLOUDFLARED_NOT_READY=1' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'proxy_pass http://edge:8080/healthz;' "$SCRIPT_DIR/ci-tunnel-fixture.conf"; then
-  ok 'CI connector fixture checks the edge health route through its proxy'
+  ok 'CI runs isolated Cloudflared and checks the edge health route through its proxy'
 else
-  not_ok 'CI connector fixture checks the edge health route through its proxy'
+  not_ok 'CI runs isolated Cloudflared and checks the edge health route through its proxy'
 fi
 if grep -Fq 'TG_REGISTRATION: closed' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'TG_PUBLIC_REGISTRATION: closed' "$SCRIPT_DIR/test-startup-memory.sh" \
@@ -405,7 +406,7 @@ workflow = Path(sys.argv[6]).read_text(encoding="utf-8")
 readme = Path(sys.argv[7]).read_text(encoding="utf-8")
 memory_gate = Path(sys.argv[8]).read_text(encoding="utf-8")
 required_startup = [
-    "compose up --detach --wait --wait-timeout 240",
+    "compose up --detach",
     "--prepare-lima-runtime",
     "demo_prepare_runtime_secret_access",
     "write-lima-blob-mode-fixture.py",
@@ -418,8 +419,12 @@ required_startup = [
     "--expected-blob-source",
     "--key-volume-metadata",
     "ci-tunnel-fixture.conf",
-    "http://cloudflared:8080/healthz",
+    "http://ci-tunnel-proxy:8080/healthz",
     "CI tunnel connector /healthz",
+    'TEAGRAM_DEMO_TEST_EXPECT_CLOUDFLARED_NOT_READY=1',
+    'internal: true',
+    'mem_limit: 7m',
+    'long_running_limit != 200 * 1024 * 1024',
 ]
 if any(value not in startup for value in required_startup):
     raise SystemExit("Lima memory CI must prepare and measure a full production-shaped stack")
@@ -456,7 +461,9 @@ if any(value in startup for value in (
     raise SystemExit("Lima memory fixtures must preserve production secret and blob ownership")
 if (
     "create_initial_authority" not in fixture_writer
-    or "current_authority" not in fixture_writer
+    or "validate_published_fixture" not in fixture_writer
+    or "current_authority" in fixture_writer
+    or "--validate-only" not in fixture_writer
     or 'mount.get("type") != "bind"' not in fixture_writer
     or 'mount.get("target") == "/var/lib/teagramd-blobs"' not in fixture_writer
     or 'storage_id = "lima-bind:"' not in fixture_writer
@@ -477,7 +484,7 @@ if step is None or "bash deploy/teagram-demo/lima/test-startup-memory.sh" not in
     raise SystemExit("CI Compose test job must run the full-stack Lima memory check")
 if job_body.find("name: Build image") > job_body.find("name: Verify Lima full-stack memory headroom"):
     raise SystemExit("Lima full-stack memory check must reuse the image built in test-compose")
-for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
+for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared", "ci-tunnel-proxy"):
     if service not in runtime:
         raise SystemExit(f"Lima runtime memory verification omits {service}")
 if "ONE_SHOT_SERVICES=(migrate)" not in runtime:
@@ -496,7 +503,7 @@ if Path(sys.argv[6]).with_name("lima-memory-soak.yml").exists():
     raise SystemExit("Lima memory soak workflow does not belong to the first-start probe")
 if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
     raise SystemExit("Lima memory report must stay readable by the summary and upload steps")
-if "test: compose` job now starts the pinned full stack" not in readme:
+if "test: compose` job starts the pinned full stack" not in readme:
     raise SystemExit("Lima memory README must describe the full-stack first-start probe")
 PY
 
@@ -510,9 +517,9 @@ if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   --rendered-compose "$LIMA_JSON" \
   --expected-blob-source /srv/teagram-demo-blobs/data \
   --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null; then
-  ok 'Lima runtime blob-mode fixture is published and read with production code'
+  ok 'Lima runtime blob-mode fixture validates against rendered Lima mounts'
 else
-  not_ok 'Lima runtime blob-mode fixture is published and read with production code'
+  not_ok 'Lima runtime blob-mode fixture validates against rendered Lima mounts'
 fi
 jq '.services.teagramd.volumes |= map(if .target == "/var/lib/teagramd-blobs" then .type = "volume" else . end)' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/blob-volume.json"
@@ -553,43 +560,16 @@ record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
 (state / "journal/0000000001.json").write_bytes(record_bytes)
 record_path.write_bytes(record_bytes)
 PY
-if python3 - "$LIMA_BLOB_TAMPER_FIXTURE" <<'PY'
-import importlib.util
-import pathlib
-import stat
-import sys
-from unittest.mock import patch
-
-checkout = pathlib.Path(sys.argv[1])
-source = checkout / "deploy/teagram-demo/blob-mode/blob-mode-state.py"
-spec = importlib.util.spec_from_file_location("lima_blob_mode_reader", source)
-if spec is None or spec.loader is None:
-    raise SystemExit("could not load Lima blob-mode reader")
-reader = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(reader)
-
-def allow_fixture_files(path, kind, expected_mode=None):
-    info = pathlib.Path(path).lstat()
-    if stat.S_IFMT(info.st_mode) != kind or info.st_mode & 0o022:
-        raise reader.Reject("fixture-file-metadata")
-    if expected_mode is not None and stat.S_IMODE(info.st_mode) != expected_mode:
-        raise reader.Reject("fixture-file-mode")
-    return info
-
-try:
-    with patch.object(reader, "file_stat", side_effect=allow_fixture_files):
-        reader.current_authority(
-            checkout / ".state/blob-mode",
-            checkout / ".state/teagram-demo/reports",
-        )
-except reader.Reject:
-    raise SystemExit(0)
-raise SystemExit("reader accepted published blob-source drift")
-PY
+if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --validate-only \
+  --checkout "$LIMA_BLOB_TAMPER_FIXTURE" \
+  --rendered-compose "$LIMA_JSON" \
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null 2>&1
 then
-  ok 'Lima published blob authority rejects bind-source drift in its report'
+  not_ok 'Lima test validator rejects published bind-source drift'
 else
-  not_ok 'Lima published blob authority rejects bind-source drift in its report'
+  ok 'Lima test validator rejects published bind-source drift'
 fi
 
 LIMA_KEY_TAMPER_FIXTURE=$TMP_DIR/lima-key-volume-tampered-fixture
@@ -616,43 +596,44 @@ record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
 (state / "journal/0000000001.json").write_bytes(record_bytes)
 record_path.write_bytes(record_bytes)
 PY
-if python3 - "$LIMA_KEY_TAMPER_FIXTURE" <<'PY'
-import importlib.util
+if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --validate-only \
+  --checkout "$LIMA_KEY_TAMPER_FIXTURE" \
+  --rendered-compose "$LIMA_JSON" \
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null 2>&1
+then
+  not_ok 'Lima test validator rejects published key-volume drift'
+else
+  ok 'Lima test validator rejects published key-volume drift'
+fi
+
+LIMA_BLOB_RECORD_TAMPER_FIXTURE=$TMP_DIR/lima-blob-mode-record-tampered-fixture
+cp -a -- "$LIMA_BLOB_FIXTURE" "$LIMA_BLOB_RECORD_TAMPER_FIXTURE"
+python3 - "$LIMA_BLOB_RECORD_TAMPER_FIXTURE" <<'PY'
+import json
 import pathlib
-import stat
 import sys
-from unittest.mock import patch
 
 checkout = pathlib.Path(sys.argv[1])
-source = checkout / "deploy/teagram-demo/blob-mode/blob-mode-state.py"
-spec = importlib.util.spec_from_file_location("lima_blob_mode_reader", source)
-if spec is None or spec.loader is None:
-    raise SystemExit("could not load Lima blob-mode reader")
-reader = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(reader)
-
-def allow_fixture_files(path, kind, expected_mode=None):
-    info = pathlib.Path(path).lstat()
-    if stat.S_IFMT(info.st_mode) != kind or info.st_mode & 0o022:
-        raise reader.Reject("fixture-file-metadata")
-    if expected_mode is not None and stat.S_IMODE(info.st_mode) != expected_mode:
-        raise reader.Reject("fixture-file-mode")
-    return info
-
-try:
-    with patch.object(reader, "file_stat", side_effect=allow_fixture_files):
-        reader.current_authority(
-            checkout / ".state/blob-mode",
-            checkout / ".state/teagram-demo/reports",
-        )
-except reader.Reject:
-    raise SystemExit(0)
-raise SystemExit("reader accepted published key-volume drift")
+state = checkout / ".state/blob-mode"
+record_path = state / "mode.json"
+record = json.loads(record_path.read_text(encoding="utf-8"))
+record["volumes"]["tgblobs"] = "lima-bind:" + "f" * 64
+record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+(state / "journal/0000000001.json").write_bytes(record_bytes)
+record_path.write_bytes(record_bytes)
 PY
+if python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
+  --validate-only \
+  --checkout "$LIMA_BLOB_RECORD_TAMPER_FIXTURE" \
+  --rendered-compose "$LIMA_JSON" \
+  --expected-blob-source /srv/teagram-demo-blobs/data \
+  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null 2>&1
 then
-  ok 'Lima published blob authority rejects key-volume drift in its report'
+  not_ok 'Lima test validator rejects a published record that disagrees with the rendered bind'
 else
-  not_ok 'Lima published blob authority rejects key-volume drift in its report'
+  ok 'Lima test validator rejects a published record that disagrees with the rendered bind'
 fi
 
 # Exercise the runtime memory verifier against deterministic container and
@@ -708,13 +689,15 @@ if [[ ${1:-} == inspect ]]; then
       haproxy) limit=20971520; pid=41004 ;;
       edge) limit=6291456; pid=41005 ;;
       cloudflared) limit=31457280; pid=41006 ;;
+      ci-tunnel-proxy) limit=7340032; pid=41008 ;;
       migrate) status=exited; limit=134217728; pid=0; health=none ;;
       *) printf 'unexpected runtime service: %s\n' "$service" >&2; exit 64 ;;
     esac
     if [[ $scenario == runtime-oom-killed && $service == teagramd ]]; then
       oom_killed=true
     fi
-    if [[ $scenario == runtime-cloudflared-disconnected && $service == cloudflared ]]; then
+    if [[ $scenario == runtime-cloudflared-disconnected && $service == cloudflared ]] \
+      || [[ $scenario == runtime-cloudflared-expected-not-ready && $service == cloudflared ]]; then
       health=unhealthy
     fi
     if [[ $scenario == runtime-cloudflared-no-healthcheck && $service == cloudflared ]]; then
@@ -931,13 +914,14 @@ runtime_pid() {
     haproxy) printf '41004\n' ;;
     edge) printf '41005\n' ;;
     cloudflared) printf '41006\n' ;;
+    ci-tunnel-proxy) printf '41008\n' ;;
     *) return 1 ;;
   esac
 }
 
 prepare_runtime_memory_fixture() {
   local scenario=$1 available_kib=$2 service pid limit cgroup_limit peak oom_kill anon kernel shmem
-  for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
+  for service in postgres teagramd turnstile-egress haproxy edge cloudflared ci-tunnel-proxy; do
     pid=$(runtime_pid "$service")
     case "$service" in
       postgres) limit=51380224 ;;
@@ -946,6 +930,7 @@ prepare_runtime_memory_fixture() {
       haproxy) limit=20971520 ;;
       edge) limit=6291456 ;;
       cloudflared) limit=31457280 ;;
+      ci-tunnel-proxy) limit=7340032 ;;
     esac
     cgroup_limit=$limit
     if [[ $scenario == runtime-cgroup-limit-mismatch && $service == edge ]]; then
@@ -1094,11 +1079,13 @@ run_migration_memory_gate_cases() {
 
 run_verify_runtime_case() {
   local scenario=$1 expected=$2 available_kib=${3:-200000} timeout_seconds=${4:-180}
-  local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS
+  local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS expect_not_ready=0
   prepare_runtime_memory_fixture "$scenario" "$available_kib"
+  [[ $scenario != runtime-cloudflared-expected-not-ready ]] || expect_not_ready=1
   if PATH="$MEMORY_TEST_BIN:$PATH" \
     TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
     TEAGRAM_TEST_RUNTIME_FIXTURE="$RUNTIME_FIXTURE" \
+    TEAGRAM_DEMO_TEST_RUNTIME_FIXTURE="$RUNTIME_FIXTURE" \
     TEAGRAM_DEMO_TEST_PROC_ROOT="$RUNTIME_PROC_ROOT" \
     TEAGRAM_DEMO_TEST_CGROUP_ROOT="$RUNTIME_CGROUP_ROOT" \
     TEAGRAM_DEMO_TEST_MEMINFO_FILE="$RUNTIME_MEMINFO" \
@@ -1107,6 +1094,7 @@ run_verify_runtime_case() {
     TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE="$RUNTIME_EVENT_MONITOR_PID_FILE" \
     TEAGRAM_DEMO_TEST_EVENT_MONITOR_CONTROL="$RUNTIME_EVENT_MONITOR_CONTROL" \
     TEAGRAM_DEMO_TEST_READY_TIMEOUT_SECONDS="$timeout_seconds" \
+    TEAGRAM_DEMO_TEST_EXPECT_CLOUDFLARED_NOT_READY="$expect_not_ready" \
     TEAGRAM_DEMO_MEMORY_SCENARIO=runtime-test \
     TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
     "$SCRIPT_DIR/verify-runtime.sh" > "$output" 2>&1; then
@@ -1119,6 +1107,17 @@ run_verify_runtime_case() {
       ok 'verify-runtime accepts healthy services with sufficient memory headroom'
     else
       not_ok 'verify-runtime accepts healthy services with sufficient memory headroom'
+      cat "$output" >&2
+    fi
+  elif [[ $scenario == runtime-cloudflared-expected-not-ready ]]; then
+    if ((status == 0)) \
+      && grep -Fq 'service=cloudflared ' "$output" \
+      && grep -Fq 'health=unhealthy readiness=expected-not-ready' "$output" \
+      && grep -Fq 'service=ci-tunnel-proxy ' "$output" \
+      && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
+      ok 'verify-runtime measures the real disconnected Cloudflared process and ready proxy'
+    else
+      not_ok 'verify-runtime measures the real disconnected Cloudflared process and ready proxy'
       cat "$output" >&2
     fi
   elif [[ $scenario == runtime-cache-filled-peak ]]; then
@@ -1273,6 +1272,7 @@ run_migration_probe_case 7
 run_migration_memory_gate_cases
 run_verify_runtime_case runtime-pass ''
 run_verify_runtime_case runtime-delayed-start ''
+run_verify_runtime_case runtime-cloudflared-expected-not-ready ''
 run_verify_runtime_case runtime-cloudflared-disconnected 'FAIL cloudflared: expected healthy, got unhealthy'
 run_verify_runtime_case runtime-cloudflared-no-healthcheck 'FAIL cloudflared: tunnel readiness healthcheck is unavailable'
 run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'

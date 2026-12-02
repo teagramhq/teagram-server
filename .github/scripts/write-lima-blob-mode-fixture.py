@@ -10,7 +10,6 @@ import json
 import os
 import pathlib
 import shutil
-from unittest.mock import patch
 
 
 def load_fixture_module(checkout: pathlib.Path):
@@ -101,16 +100,156 @@ def key_volume_metadata(path: pathlib.Path) -> dict[str, dict[str, str | int]]:
     }
 
 
+def validate_published_fixture(
+    checkout: pathlib.Path,
+    rendered_compose_path: pathlib.Path,
+    expected_blob_source: pathlib.Path,
+    key_volume_metadata_path: pathlib.Path,
+) -> tuple[str, str]:
+    fixture_module = load_fixture_module(checkout)
+    blob_mode = fixture_module.blob_mode
+    blob_source = rendered_blob_bind(rendered_compose_path, expected_blob_source)
+    key_source, key_name = rendered_key_volume(rendered_compose_path)
+    key_metadata = key_volume_metadata(key_volume_metadata_path)
+    storage_id = "lima-bind:" + hashlib.sha256(blob_source.encode("utf-8")).hexdigest()
+
+    state_dir = checkout / ".state/blob-mode"
+    record_path = state_dir / "mode.json"
+    journal_path = state_dir / "journal/0000000001.json"
+    try:
+        record_bytes = record_path.read_bytes()
+        journal_bytes = journal_path.read_bytes()
+        record = json.loads(record_bytes)
+    except (OSError, json.JSONDecodeError) as error:
+        raise SystemExit(f"could not read published Lima blob-mode authority: {error}") from error
+    if record_bytes != journal_bytes:
+        raise SystemExit("published Lima blob-mode record does not match its journal head")
+    if (
+        not isinstance(record, dict)
+        or record.get("schema") != blob_mode.SCHEMA
+        or type(record.get("generation")) is not int
+        or record.get("generation") != 1
+        or record.get("outcome") != "initial-local"
+        or not isinstance(record.get("transition_id"), str)
+        or record.get("backend") != {"kind": "local", "dir": blob_mode.BLOB_TARGET}
+        or record.get("volumes") != {"tgblobs": storage_id, "rustfsdata": None}
+        or not isinstance(record.get("evidence"), dict)
+    ):
+        raise SystemExit("published Lima blob-mode record does not describe the rendered blob bind")
+
+    report_path = blob_mode.report_path(
+        checkout / ".state/teagram-demo/reports", record["transition_id"]
+    )
+    try:
+        report_bytes = report_path.read_bytes()
+        report = json.loads(report_bytes)
+    except (OSError, json.JSONDecodeError) as error:
+        raise SystemExit(f"could not read published Lima blob-mode report: {error}") from error
+    if hashlib.sha256(report_bytes).hexdigest() != record["evidence"].get("report_sha256"):
+        raise SystemExit("published Lima blob-mode report digest does not match its authority")
+
+    try:
+        rendered_bytes = rendered_compose_path.read_bytes()
+        json.loads(rendered_bytes)
+    except (OSError, json.JSONDecodeError) as error:
+        raise SystemExit(f"could not read rendered Lima Compose config: {error}") from error
+    fixture = report.get("lima_ci_fixture") if isinstance(report, dict) else None
+    baseline = report.get("baseline") if isinstance(report, dict) else None
+    target = report.get("target") if isinstance(report, dict) else None
+    baseline_info = baseline if isinstance(baseline, dict) else {}
+    target_info = target if isinstance(target, dict) else {}
+    baseline_containers = baseline.get("containers") if isinstance(baseline, dict) else None
+    baseline_items = baseline_containers.get("containers") if isinstance(baseline_containers, dict) else None
+    baseline_teagramd = [
+        item for item in baseline_items
+        if isinstance(item, dict) and item.get("service") == "teagramd"
+    ] if isinstance(baseline_items, list) else []
+    compose = target.get("compose") if isinstance(target, dict) else None
+    services = compose.get("services") if isinstance(compose, dict) else None
+    volumes = compose.get("volumes") if isinstance(compose, dict) else None
+    target_teagramd = [
+        item for item in services
+        if isinstance(item, dict) and item.get("name") == "teagramd"
+    ] if isinstance(services, list) else []
+    expected_blob = {
+        "type": "bind",
+        "source": blob_source,
+        "target": blob_mode.BLOB_TARGET,
+        "read_only": False,
+        "storage_id": storage_id,
+    }
+    expected_baseline_blob = {
+        "type": "bind",
+        "source": blob_source,
+        "target": blob_mode.BLOB_TARGET,
+        "rw": True,
+        "storage_id": storage_id,
+    }
+    expected_key_mount = {
+        "type": "volume",
+        "source": key_name,
+        "target": blob_mode.KEY_TARGET,
+        "read_only": False,
+    }
+    expected_fixture = {
+        "blob_mount": expected_blob,
+        "key_volume": {
+            "compose_source": key_source,
+            "name": key_name,
+            "target": blob_mode.KEY_TARGET,
+            "read_only": False,
+            "metadata": key_metadata,
+        },
+    }
+    if (
+        not isinstance(report, dict)
+        or report.get("schema") != blob_mode.REPORT_SCHEMA
+        or report.get("inspection_kind") != "ci-lima-bind-fixture"
+        or baseline_info.get("source") != "ci-lima-rendered-compose"
+        or target_info.get("source") != "rendered-lima-compose"
+        or fixture != expected_fixture
+        or target_info.get("artifact_sha256") != hashlib.sha256(rendered_bytes).hexdigest()
+        or len(baseline_teagramd) != 1
+        or baseline_teagramd[0].get("backend") != record["backend"]
+        or baseline_teagramd[0].get("tgblobs_mounts") != [expected_baseline_blob]
+        or baseline_teagramd[0].get("tgkey_mounts") != [expected_key_mount]
+        or len(target_teagramd) != 1
+        or target_teagramd[0].get("backend") != record["backend"]
+        or target_teagramd[0].get("tgblobs_mounts") != [expected_blob]
+        or target_teagramd[0].get("tgkey_mounts") != [expected_key_mount]
+        or not isinstance(volumes, dict)
+        or volumes.get("tgblobs") != storage_id
+        or volumes.get("tgkey") != key_name
+        or volumes.get("rustfsdata") is not None
+    ):
+        raise SystemExit("published Lima blob-mode report disagrees with rendered bind or key-volume metadata")
+    return blob_source, key_name
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", type=pathlib.Path, required=True)
     parser.add_argument("--rendered-compose", type=pathlib.Path, required=True)
     parser.add_argument("--expected-blob-source", type=pathlib.Path, required=True)
     parser.add_argument("--key-volume-metadata", type=pathlib.Path, required=True)
+    parser.add_argument("--validate-only", action="store_true")
     args = parser.parse_args()
 
     checkout = args.checkout.resolve(strict=True)
     fixture_root = checkout.parent
+    if args.validate_only:
+        blob_source, key_name = validate_published_fixture(
+            checkout,
+            args.rendered_compose,
+            args.expected_blob_source,
+            args.key_volume_metadata,
+        )
+        print(
+            "blob_mode=valid outcome=initial-local backend=local "
+            f"lima_blob_bind={blob_source} lima_key_volume={key_name}"
+        )
+        return
+
     blob_source = rendered_blob_bind(args.rendered_compose, args.expected_blob_source)
     key_source, key_name = rendered_key_volume(args.rendered_compose)
     key_metadata = key_volume_metadata(args.key_volume_metadata)
@@ -202,16 +341,12 @@ def main() -> None:
     (state_dir / "journal/0000000001.json").write_bytes(record_bytes)
     record_path.write_bytes(record_bytes)
 
-    if os.geteuid() == 0:
-        record = blob_mode.current_authority(state_dir, production_report_root)
-    else:
-        with patch.object(blob_mode, "file_stat", side_effect=fixture.allow_unowned_private_files):
-            record = blob_mode.current_authority(state_dir, production_report_root)
-    if record.get("outcome") != "initial-local" or record.get("backend") != {
-        "kind": "local",
-        "dir": blob_mode.BLOB_TARGET,
-    }:
-        raise SystemExit("production blob-mode reader rejected the Lima fixture")
+    blob_source, key_name = validate_published_fixture(
+        checkout,
+        args.rendered_compose,
+        args.expected_blob_source,
+        args.key_volume_metadata,
+    )
 
     shutil.rmtree(fixture_root / "reports", ignore_errors=True)
     print(
