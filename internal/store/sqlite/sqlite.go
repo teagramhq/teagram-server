@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -144,7 +146,7 @@ func (db *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.R
 		return nil, errDBClosing
 	}
 	defer db.releaseResource()
-	return db.writer.ExecContext(ctx, query, args...)
+	return db.writer.ExecContext(ctx, query, sqliteArgs(args)...)
 }
 
 // QueryContext executes a read query through the read-only connection pool.
@@ -181,7 +183,7 @@ func (db *DB) queryContext(ctx context.Context, pool *sql.DB, query string, args
 	if !db.acquireResource() {
 		return nil, errDBClosing
 	}
-	rows, err := pool.QueryContext(ctx, query, args...)
+	rows, err := pool.QueryContext(ctx, query, sqliteArgs(args)...)
 	if err != nil {
 		db.releaseResource()
 		return nil, err
@@ -291,7 +293,57 @@ func (rows *Rows) Scan(dest ...any) error {
 	if rows == nil || rows.rows == nil {
 		return sql.ErrNoRows
 	}
-	return rows.rows.Scan(dest...)
+	converted := make([]any, len(dest))
+	timestamps := make(map[int]timestampScanTarget)
+	for i, target := range dest {
+		switch value := target.(type) {
+		case *time.Time:
+			scan := &unixMicroScanner{}
+			converted[i] = scan
+			timestamps[i] = timestampScanTarget{scanner: scan, timeValue: value}
+		case *sql.NullTime:
+			scan := &unixMicroScanner{}
+			converted[i] = scan
+			timestamps[i] = timestampScanTarget{scanner: scan, nullableTime: value}
+		case **time.Time:
+			scan := &unixMicroScanner{}
+			converted[i] = scan
+			timestamps[i] = timestampScanTarget{scanner: scan, timePointer: value}
+		default:
+			converted[i] = target
+		}
+	}
+	if err := rows.rows.Scan(converted...); err != nil {
+		return err
+	}
+	for _, target := range timestamps {
+		if target.scanner == nil {
+			continue
+		}
+		if target.timeValue != nil {
+			if !target.scanner.valid {
+				return errors.New("sqlite: cannot scan NULL timestamp into time.Time")
+			}
+			*target.timeValue = time.UnixMicro(target.scanner.value).UTC()
+		}
+		if target.nullableTime != nil {
+			target.nullableTime.Valid = target.scanner.valid
+			if target.scanner.valid {
+				target.nullableTime.Time = time.UnixMicro(target.scanner.value).UTC()
+			} else {
+				target.nullableTime.Time = time.Time{}
+			}
+		}
+		if target.timePointer != nil {
+			if target.scanner.valid {
+				value := time.UnixMicro(target.scanner.value).UTC()
+				*target.timePointer = &value
+			} else {
+				*target.timePointer = nil
+			}
+		}
+	}
+	return nil
 }
 
 // Err returns the error, if any, encountered during iteration.
@@ -373,12 +425,12 @@ func (row *Row) Scan(dest ...any) error {
 
 // ExecContext executes a statement within the transaction.
 func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return tx.tx.ExecContext(ctx, query, args...)
+	return tx.tx.ExecContext(ctx, query, sqliteArgs(args)...)
 }
 
 // QueryContext executes a query within the transaction.
 func (tx *Tx) QueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
-	rows, err := tx.tx.QueryContext(ctx, query, args...)
+	rows, err := tx.tx.QueryContext(ctx, query, sqliteArgs(args)...)
 	if err != nil {
 		return nil, err
 	}
@@ -684,11 +736,17 @@ func openPool(path string, key []byte, mode string, synchronous string) (*sql.DB
 		if err := conn.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d;", busyTimeout.Milliseconds())); err != nil {
 			return fmt.Errorf("set busy timeout: %w", err)
 		}
+		if err := conn.Exec("PRAGMA foreign_keys=ON;"); err != nil {
+			return fmt.Errorf("enable foreign keys: %w", err)
+		}
 		if err := conn.Exec(fmt.Sprintf("PRAGMA synchronous=%s; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-%d; PRAGMA mmap_size=0;", synchronous, cacheSizeKiB)); err != nil {
 			return fmt.Errorf("configure SQLite connection: %w", err)
 		}
 		if err := fts5.Register(conn); err != nil {
 			return fmt.Errorf("register FTS5: %w", err)
+		}
+		if err := registerSchemaFunctions(conn); err != nil {
+			return fmt.Errorf("register schema functions: %w", err)
 		}
 		return nil
 	})
@@ -696,6 +754,225 @@ func openPool(path string, key []byte, mode string, synchronous string) (*sql.DB
 		return nil, err
 	}
 	return db, nil
+}
+
+func registerSchemaFunctions(conn *sqlite3.Conn) error {
+	functions := []struct {
+		name  string
+		args  int
+		flags sqlite3.FunctionFlag
+		fn    sqlite3.ScalarFunction
+	}{
+		{"message_delete_receipt_targets_are_normalized", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, normalizedMessageDeleteTargets},
+		{"user_created_sticker_keywords_within_limits", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, stickerKeywordsWithinLimits},
+		{"sqlite_text_array_valid", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayValid},
+		{"sqlite_text_array_contains", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayContains},
+		{"sqlite_text_array_equals", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayEquals},
+		{"sqlite_blob_byte", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobByte},
+		{"sqlite_now_unix_micros", 0, sqlite3.INNOCUOUS, sqliteNowUnixMicros},
+	}
+	for _, function := range functions {
+		if err := conn.CreateFunction(function.name, function.args, function.flags, function.fn); err != nil {
+			return fmt.Errorf("%s: %w", function.name, err)
+		}
+	}
+	return nil
+}
+
+func normalizedMessageDeleteTargets(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	var targets []int64
+	if err := json.Unmarshal(args[0].RawText(), &targets); err != nil || targets == nil || len(targets) > 100 {
+		ctx.ResultBool(false)
+		return
+	}
+	for i, target := range targets {
+		if target <= 0 || (i > 0 && targets[i-1] >= target) {
+			ctx.ResultBool(false)
+			return
+		}
+	}
+	ctx.ResultBool(true)
+}
+
+func stickerKeywordsWithinLimits(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	keywords := strings.Split(args[0].Text(), ",")
+	if len(keywords) > 20 {
+		ctx.ResultBool(false)
+		return
+	}
+	for _, keyword := range keywords {
+		if len(keyword) > 64 {
+			ctx.ResultBool(false)
+			return
+		}
+	}
+	ctx.ResultBool(true)
+}
+
+func sqliteTextArrayValid(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	var values, allowed []string
+	if err := json.Unmarshal(args[0].RawText(), &values); err != nil || values == nil {
+		ctx.ResultBool(false)
+		return
+	}
+	if err := json.Unmarshal(args[1].RawText(), &allowed); err != nil {
+		ctx.ResultBool(false)
+		return
+	}
+	valid := make(map[string]struct{}, len(allowed))
+	for _, value := range allowed {
+		valid[value] = struct{}{}
+	}
+	for _, value := range values {
+		if _, ok := valid[value]; !ok {
+			ctx.ResultBool(false)
+			return
+		}
+	}
+	ctx.ResultBool(true)
+}
+
+func sqliteTextArrayContains(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	var values []string
+	if err := json.Unmarshal(args[0].RawText(), &values); err != nil {
+		ctx.ResultBool(false)
+		return
+	}
+	ctx.ResultBool(slices.Contains(values, args[1].Text()))
+}
+
+func sqliteTextArrayEquals(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	var values, expected []string
+	if err := json.Unmarshal(args[0].RawText(), &values); err != nil {
+		ctx.ResultBool(false)
+		return
+	}
+	if err := json.Unmarshal(args[1].RawText(), &expected); err != nil {
+		ctx.ResultBool(false)
+		return
+	}
+	if len(values) != len(expected) {
+		ctx.ResultBool(false)
+		return
+	}
+	for i := range values {
+		if values[i] != expected[i] {
+			ctx.ResultBool(false)
+			return
+		}
+	}
+	ctx.ResultBool(true)
+}
+
+func sqliteBlobByte(ctx sqlite3.Context, args ...sqlite3.Value) {
+	index := args[1].Int()
+	value := args[0].Blob(nil)
+	if index < 0 || index >= len(value) {
+		ctx.ResultError(fmt.Errorf("byte index %d out of range for blob of length %d", index, len(value)))
+		return
+	}
+	ctx.ResultInt(int(value[index]))
+}
+
+func sqliteNowUnixMicros(ctx sqlite3.Context, _ ...sqlite3.Value) {
+	ctx.ResultInt64(time.Now().UTC().UnixMicro())
+}
+
+func sqliteArgs(args []any) []any {
+	converted := append([]any(nil), args...)
+	for i, arg := range converted {
+		switch value := arg.(type) {
+		case time.Time:
+			converted[i] = value.Round(time.Microsecond).UTC().UnixMicro()
+		case *time.Time:
+			if value != nil {
+				converted[i] = value.Round(time.Microsecond).UTC().UnixMicro()
+			}
+		case sql.NullTime:
+			if value.Valid {
+				converted[i] = value.Time.Round(time.Microsecond).UTC().UnixMicro()
+			} else {
+				converted[i] = nil
+			}
+		case sql.NamedArg:
+			switch timestamp := value.Value.(type) {
+			case time.Time:
+				converted[i] = sql.Named(value.Name, timestamp.Round(time.Microsecond).UTC().UnixMicro())
+			case *time.Time:
+				if timestamp != nil {
+					converted[i] = sql.Named(value.Name, timestamp.Round(time.Microsecond).UTC().UnixMicro())
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
+			case sql.NullTime:
+				if timestamp.Valid {
+					converted[i] = sql.Named(value.Name, timestamp.Time.Round(time.Microsecond).UTC().UnixMicro())
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
+			case *sql.NullTime:
+				if timestamp != nil && timestamp.Valid {
+					converted[i] = sql.Named(value.Name, timestamp.Time.Round(time.Microsecond).UTC().UnixMicro())
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
+			}
+		case *sql.NullTime:
+			if value != nil && value.Valid {
+				converted[i] = value.Time.Round(time.Microsecond).UTC().UnixMicro()
+			} else {
+				converted[i] = nil
+			}
+		}
+	}
+	return converted
+}
+
+type unixMicroScanner struct {
+	value int64
+	valid bool
+}
+
+func (scanner *unixMicroScanner) Scan(source any) error {
+	switch value := source.(type) {
+	case int64:
+		scanner.value = value
+		scanner.valid = true
+		return nil
+	case nil:
+		scanner.value = 0
+		scanner.valid = false
+		return nil
+	default:
+		return fmt.Errorf("sqlite: timestamp is %T, want integer unix microseconds", source)
+	}
+}
+
+type timestampScanTarget struct {
+	scanner      *unixMicroScanner
+	timeValue    *time.Time
+	nullableTime *sql.NullTime
+	timePointer  **time.Time
 }
 
 func synchronousPragma(mode SyncMode) (string, error) {
