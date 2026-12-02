@@ -61,6 +61,7 @@ DEMO_IMAGE_REPOSITORY="ghcr.io/teagramhq/teagram-server-demo"
 DEMO_ACTIVE_RELEASE_FILE="$DEMO_STATE_DIR/active-release.json"
 DEMO_TAILNET_ENABLED_FILE="$DEMO_STATE_DIR/tailnet-enabled"
 DEMO_POSTGRES_CONFIG_BASELINE_FILE="$DEMO_STATE_DIR/postgres-config-baseline.sha"
+DEMO_POSTGRES_CONFIG_TRANSITION_FILE="$DEMO_STATE_DIR/postgres-config-transition"
 DEMO_TAILNET_COMPOSE_FILE="$DEMO_SCRIPT_DIR/teagram-dev-tailnet.compose.yaml"
 DEMO_TAILNET_ORIGIN="https://teagram-dev.tailaa4918.ts.net"
 demo_fail() {
@@ -185,6 +186,118 @@ demo_write_postgres_config_baseline() {
     rm -f -- "$temporary"
     demo_fail 'PostgreSQL configuration baseline could not be installed'
     return 1
+  fi
+}
+
+demo_read_postgres_config_transition() {
+  local -a fields=()
+
+  [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" &&
+    -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" && ! -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" &&
+    "$(stat -c '%u:%a' "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE")" == '0:600' ]] || {
+    demo_fail 'PostgreSQL configuration transition is missing, unsafe, or has invalid permissions'
+    return 1
+  }
+  mapfile -t fields < "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || {
+    demo_fail 'PostgreSQL configuration transition could not be read'
+    return 1
+  }
+  [[ "${#fields[@]}" == 3 &&
+    "${fields[0]}" =~ ^[0-9a-f]{40}$ &&
+    "${fields[1]}" =~ ^[0-9a-f]{40}$ &&
+    "${fields[2]}" =~ ^[0-9a-f]{64}$ ]] || {
+    demo_fail 'PostgreSQL configuration transition is invalid'
+    return 1
+  }
+  printf '%s %s %s\n' "${fields[0]}" "${fields[1]}" "${fields[2]}"
+}
+
+demo_write_postgres_config_transition() {
+  local from_sha="${1:-}" target_sha="${2:-}" target_hash="${3:-}" temporary
+
+  [[ "$from_sha" =~ ^[0-9a-f]{40}$ && "$target_sha" =~ ^[0-9a-f]{40}$ &&
+    "$target_hash" =~ ^[0-9a-f]{64}$ ]] || {
+    demo_fail 'PostgreSQL configuration transition values are invalid'
+    return 1
+  }
+  [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" &&
+    ! -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" && -d "$DEMO_STATE_DIR" &&
+    ( ! -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ) ]] || {
+    demo_fail 'PostgreSQL configuration transition path is unsafe'
+    return 1
+  }
+  if ! temporary=$(mktemp "$DEMO_STATE_DIR/.postgres-config-transition.XXXXXXXX"); then
+    demo_fail 'PostgreSQL configuration transition could not be staged'
+    return 1
+  fi
+  if ! printf '%s\n%s\n%s\n' "$from_sha" "$target_sha" "$target_hash" > "$temporary" ||
+    ! chown root:root "$temporary" || ! chmod 0600 "$temporary"; then
+    rm -f -- "$temporary"
+    demo_fail 'PostgreSQL configuration transition could not be written securely'
+    return 1
+  fi
+  if ! mv -f -- "$temporary" "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE"; then
+    rm -f -- "$temporary"
+    demo_fail 'PostgreSQL configuration transition could not be installed'
+    return 1
+  fi
+}
+
+demo_clear_postgres_config_transition() {
+  [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" &&
+    ! -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" &&
+    ( ! -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ) ]] || {
+    demo_fail 'PostgreSQL configuration transition path is unsafe'
+    return 1
+  }
+  rm -f -- "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || {
+    demo_fail 'PostgreSQL configuration transition could not be cleared'
+    return 1
+  }
+}
+
+demo_reconcile_postgres_config_transition() {
+  local live_hash="$1" health_status="$2" transition from_sha target_sha target_hash
+  local baseline_sha pending_compose="$TMP_DIR/pending-postgres-docker-compose.yml" pending_hash
+
+  [[ "$live_hash" =~ ^[0-9a-f]{64}$ ]] || {
+    demo_fail 'live PostgreSQL Compose hash is invalid during transition reconciliation'
+    return 1
+  }
+  if [[ ! -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" && ! -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
+    return 0
+  fi
+  transition=$(demo_read_postgres_config_transition) || return 1
+  read -r from_sha target_sha target_hash <<< "$transition"
+  baseline_sha=$(demo_read_postgres_config_baseline) || return 1
+  [[ "$baseline_sha" == "$from_sha" || "$baseline_sha" == "$target_sha" ]] || {
+    demo_fail 'PostgreSQL configuration transition does not match the applied baseline'
+    return 1
+  }
+  if [[ "$live_hash" != "$target_hash" ]]; then
+    [[ "$baseline_sha" == "$from_sha" ]] && return 0
+    demo_fail 'applied PostgreSQL baseline differs from its pending transition'
+    return 1
+  fi
+  [[ "$health_status" == healthy ]] || {
+    demo_fail 'PostgreSQL is not healthy for configuration transition reconciliation'
+    return 1
+  }
+  git -C "$DEMO_REPO_ROOT" show "$target_sha:docker-compose.yml" > "$pending_compose" || {
+    demo_fail 'pending PostgreSQL Compose configuration is unavailable'
+    return 1
+  }
+  pending_hash=$(demo_compose_with_file "$pending_compose" config --hash postgres |
+    awk '$1 == "postgres" {print $2}') || {
+    demo_fail 'pending PostgreSQL Compose hash could not be read'
+    return 1
+  }
+  [[ "$pending_hash" == "$target_hash" ]] || {
+    demo_fail 'running PostgreSQL does not match its pending configuration transition'
+    return 1
+  }
+  if [[ "$baseline_sha" == "$from_sha" ]]; then
+    demo_write_postgres_config_baseline "$target_sha" || return 1
   fi
 }
 

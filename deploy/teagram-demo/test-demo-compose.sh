@@ -1437,6 +1437,16 @@ for fragment in [
         raise SystemExit("wipe-weekly.sh: the wipe must hold the shared wipe lock exclusively")
 if 'DEMO_DEPLOY_LOCK_HELD' not in wipe or 'flock -n 9' not in wipe:
     raise SystemExit("wipe-weekly.sh: ops invocation must reuse and verify the inherited deployment lock")
+wipe_recovery_preflight = wipe.split('demo_render_config "$TARGET_RENDER"', 1)[1].split(
+    'ACTIVITY_STATE_DIR=', 1
+)[0]
+assert_text_order(wipe_recovery_preflight, "wipe-weekly.sh interrupted maintenance recovery", [
+    'if [[ -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then',
+    'demo_reconcile_postgres_config_transition "$RECONCILE_POSTGRES_HASH" "$RECONCILE_POSTGRES_HEALTH"',
+    'if (( POSTGRES_TRANSITION_RESUMED == 0 )); then',
+    'mapfile -t CONTAINER_IDS < <(demo_compose ps -q)',
+    'if (( POSTGRES_TRANSITION_RESUMED == 0 )); then\n  curl --fail --silent --show-error --max-time 10',
+])
 assert_text_order(wipe, "wipe-weekly.sh activity gate", [
     'WIPE_LOCK=$(demo_wipe_lock_select "$WIPE_LOCK" 0)',
     'demo_wipe_take_exclusive_lock "$WIPE_LOCK" 1200',
@@ -1446,6 +1456,8 @@ assert_text_order(wipe, "wipe-weekly.sh activity gate", [
     'TARGET_POSTGRES_HASH=$(demo_compose config --hash postgres',
     'LIVE_POSTGRES_HASH=$(docker inspect',
     'demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH"',
+    'POSTGRES_CONFIG_BASELINE_FROM_SHA=$(demo_read_postgres_config_baseline)',
+    'demo_write_postgres_config_transition',
     "demo_compose stop edge haproxy",
     'demo_compose up -d --wait --wait-timeout 120 postgres',
     'demo_write_postgres_config_baseline "$POSTGRES_CONFIG_BASELINE_SHA"',
@@ -2109,6 +2121,7 @@ assert_text_order(wipe, "wipe-weekly.sh persistent identity check", [
     '[[ "$ACTIVE_SPKI" == "$BEFORE_SPKI" ]]',
     "ACTIVE_GENERATION=$(jq -er '.demo.wipe_generation' \"$TMP_DIR/client-active-after-wipe.json\")",
     '[[ "$ACTIVE_GENERATION" == "$AFTER_GENERATION" ]]',
+    'demo_clear_postgres_config_transition',
 ])
 PY
 
@@ -2122,7 +2135,7 @@ cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
 cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
   "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
 printf '\n# fixture drift\n' >> "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
-sed -n '/^demo_read_postgres_config_baseline() {$/,/^}/p; /^demo_write_postgres_config_baseline() {$/,/^}/p; /^demo_require_postgres_configuration_current() {$/,/^}/p' \
+sed -n '/^demo_read_postgres_config_baseline() {$/,/^}/p; /^demo_write_postgres_config_baseline() {$/,/^}/p; /^demo_read_postgres_config_transition() {$/,/^}/p; /^demo_write_postgres_config_transition() {$/,/^}/p; /^demo_clear_postgres_config_transition() {$/,/^}/p; /^demo_reconcile_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_configuration_current() {$/,/^}/p' \
   "$SCRIPT_DIR/demo-common.sh" > "$POSTGRES_GUARD_FUNCTION"
 jq -n '
   {services: {postgres: {
@@ -2166,6 +2179,7 @@ mkdir -p "$TMP_DIR"
 DEMO_REPO_ROOT="$POSTGRES_GUARD_FIXTURES/repo"
 DEMO_STATE_DIR="$POSTGRES_GUARD_FIXTURES/state"
 DEMO_POSTGRES_CONFIG_BASELINE_FILE="$DEMO_STATE_DIR/postgres-config-baseline.sha"
+DEMO_POSTGRES_CONFIG_TRANSITION_FILE="$DEMO_STATE_DIR/postgres-config-transition"
 mkdir -p "$DEMO_STATE_DIR"
 OLD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 NEW_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -2197,7 +2211,8 @@ git() {
 demo_compose_with_file() {
   local compose_file="$1" baseline
   shift
-  [[ "$compose_file" == "$TMP_DIR/previous-docker-compose.yml" ]] || return 1
+  [[ "$compose_file" == "$TMP_DIR/previous-docker-compose.yml" ||
+    "$compose_file" == "$TMP_DIR/pending-postgres-docker-compose.yml" ]] || return 1
   baseline=$(<"$compose_file")
   case "$*" in
     'config --format json')
@@ -2219,19 +2234,32 @@ demo_compose_with_file() {
 }
 
 WIPE_COMPOSE_CALLS="$POSTGRES_GUARD_FIXTURES/wipe-compose-calls"
+WIPE_EXPECTED_BASELINE="$OLD_SHA"
 demo_compose() {
   printf '%s\n' "$*" >> "$WIPE_COMPOSE_CALLS"
+  if [[ "$1" == stop && ! -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
+    printf 'weekly wipe stopped traffic before recording the PostgreSQL transition\n' >&2
+    return 1
+  fi
   if [[ "$*" == 'up -d --wait --wait-timeout 120 postgres' &&
-    "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" != "$OLD_SHA" ]]; then
+    "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" != "$WIPE_EXPECTED_BASELINE" ]]; then
     printf 'weekly wipe advanced the PostgreSQL baseline before applying it\n' >&2
     return 1
+  fi
+  if [[ "$*" == 'up -d --wait --wait-timeout 120 postgres' ]]; then
+    LIVE_HASH=$NEW_HASH
   fi
 }
 demo_wipe_apply_postgres() {
   local target_render="$1" target_hash="$2" live_hash="$3" baseline_sha="$4"
+  local interrupt_after_up="${5:-false}" previous_baseline
+  demo_reconcile_postgres_config_transition "$live_hash" healthy || return 1
   demo_require_postgres_configuration_current "$target_render" "$target_hash" "$live_hash" || return 1
+  previous_baseline=$(demo_read_postgres_config_baseline) || return 1
+  demo_write_postgres_config_transition "$previous_baseline" "$baseline_sha" "$target_hash"
   demo_compose stop edge haproxy teagramd turnstile-egress
   demo_compose up -d --wait --wait-timeout 120 postgres
+  [[ "$interrupt_after_up" != true ]] || return 75
   demo_write_postgres_config_baseline "$baseline_sha"
 }
 
@@ -2326,13 +2354,47 @@ demo_wipe_apply_postgres \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA"
 grep -Fq 'stop edge haproxy teagramd turnstile-egress' "$WIPE_COMPOSE_CALLS"
 grep -Fq 'up -d --wait --wait-timeout 120 postgres' "$WIPE_COMPOSE_CALLS"
+[[ -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
+  printf 'successful PostgreSQL update cleared its transition before the wipe finished\n' >&2
+  exit 1
+}
 [[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$NEW_SHA" ]] || {
   printf 'maintenance did not advance the applied PostgreSQL baseline\n' >&2
   exit 1
 }
-LIVE_HASH=$NEW_HASH
+demo_clear_postgres_config_transition
+
+demo_write_postgres_config_baseline "$OLD_SHA"
+LIVE_HASH=$OLD_HASH
+: > "$WIPE_COMPOSE_CALLS"
+if demo_wipe_apply_postgres \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" true; then
+  printf 'interrupted maintenance unexpectedly wrote the PostgreSQL baseline\n' >&2
+  exit 1
+fi
+[[ "$LIVE_HASH" == "$NEW_HASH" && "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" &&
+  -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
+  printf 'interrupted maintenance did not retain its pending PostgreSQL transition\n' >&2
+  exit 1
+}
+demo_reconcile_postgres_config_transition "$LIVE_HASH" healthy
+[[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$NEW_SHA" &&
+  -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
+  printf 'retry did not reconcile the replaced PostgreSQL configuration safely\n' >&2
+  exit 1
+}
 demo_require_postgres_configuration_current \
   "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH"
+WIPE_EXPECTED_BASELINE=$NEW_SHA
+: > "$WIPE_COMPOSE_CALLS"
+demo_wipe_apply_postgres \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA"
+grep -Fq 'up -d --wait --wait-timeout 120 postgres' "$WIPE_COMPOSE_CALLS"
+demo_clear_postgres_config_transition
+[[ ! -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
+  printf 'completed maintenance left a pending PostgreSQL transition\n' >&2
+  exit 1
+}
 BASH
 env POSTGRES_GUARD_FUNCTION="$POSTGRES_GUARD_FUNCTION" \
   POSTGRES_GUARD_FIXTURES="$POSTGRES_GUARD_FIXTURES" \
