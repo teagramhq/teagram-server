@@ -37,13 +37,14 @@ git clone --quiet "$TEST_ORIGIN" "$TEST_REPO"
 git -C "$TEST_REPO" checkout --quiet --detach "$PREVIOUS_SHA"
 
 mkdir -p "$TEST_REPO/.state/teagram-demo"
-TRANSITION_CONTENT="$PREVIOUS_SHA $TARGET_SHA $ZERO_HASH $ZERO_HASH - $ZERO_HASH resetting"
 if [[ "$ROOTLESS_FIXTURE" == true ]]; then
-  printf '%s\n' "$TRANSITION_CONTENT" > "$TEST_DIR/transition"
+  printf '%s\n' "$PREVIOUS_SHA" "$TARGET_SHA" "$ZERO_HASH" "$ZERO_HASH" - "$ZERO_HASH" resetting \
+    > "$TEST_DIR/transition"
   ln -s "$TEST_DIR/transition" "$TEST_REPO/.state/teagram-demo/postgres-config-transition"
 else
   install -d -o root -g root -m 0700 "$TEST_REPO/.state/teagram-demo"
-  printf '%s\n' "$TRANSITION_CONTENT" > "$TEST_REPO/.state/teagram-demo/postgres-config-transition"
+  printf '%s\n' "$PREVIOUS_SHA" "$TARGET_SHA" "$ZERO_HASH" "$ZERO_HASH" - "$ZERO_HASH" resetting \
+    > "$TEST_REPO/.state/teagram-demo/postgres-config-transition"
   chown root:root "$TEST_REPO/.state/teagram-demo/postgres-config-transition"
   chmod 0600 "$TEST_REPO/.state/teagram-demo/postgres-config-transition"
 fi
