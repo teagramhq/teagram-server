@@ -165,7 +165,7 @@ if [[ "$WIPE_LOCK" != "$LEGACY_ACTIVITY_LOCK" ]]; then
     demo_fail 'timed out waiting for legacy activity to stop'
 fi
 if (( POSTGRES_TRANSITION_RESUMED == 1 )); then
-  demo_recover_stopped_postgres_config_transition "$POSTGRES_TRANSITION_TARGET_HASH"
+  demo_recover_stopped_postgres_config_transition "$POSTGRES_TRANSITION_TARGET_HASH" "$TARGET_RENDER"
 fi
 mapfile -t POSTGRES_IDS < <(demo_compose ps --status running -q postgres)
 ((${#POSTGRES_IDS[@]} == 1)) || demo_fail 'running demo database is missing or ambiguous before weekly wipe'

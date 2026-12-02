@@ -105,7 +105,15 @@ demo_prepare_tailnet_client_config() { :; }
 demo_reset_seed_owner_marker() { :; }
 demo_prepare_seed_owner() { :; }
 demo_wait_migration() { :; }
+curl() { cat "$DEMO_CLIENT_CONFIG"; }
 chown() { :; }
+install() {
+  if [[ "$1" == -o && "$2" == root && "$3" == -g && "$4" == root ]]; then
+    command install -m "$6" "$7" "$8"
+  else
+    command install "$@"
+  fi
+}
 stat() {
   local output
   output=$(command stat "$@") || return
@@ -138,13 +146,22 @@ demo_compose() {
       ;;
     'exec -T postgres createdb -U postgres teagram'|'rm -sf migrate'|'up -d migrate') : ;;
     'exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d teagram'*) : ;;
-    'up -d edge') : > "$WIPE_RETRY_EDGE_UP" ;;
+    'up -d edge') rm -f -- "$WIPE_RETRY_EDGE_STOPPED"; : > "$WIPE_RETRY_EDGE_UP" ;;
     'exec -T teagramd /usr/local/bin/teagramd client-config') cat "$DEMO_CLIENT_CONFIG" ;;
     *) printf 'unexpected fixture Compose call: %s\n' "$*" >&2; return 1 ;;
   esac
 }
 demo_seed_compose() { :; }
-demo_server_client_config() { cat "$DEMO_CLIENT_CONFIG"; }
+demo_server_client_config() {
+  jq --arg generation "$WIPE_RETRY_NEW_GENERATION" \
+    '.demo.wipe_generation = $generation' "$DEMO_CLIENT_CONFIG"
+}
+find() {
+  if [[ "$1" == "$WIPE_RETRY_BLOB_DIR" ]]; then
+    printf '%s\n' 'blob-wipe' >> "$WIPE_RETRY_RESET_CALLS"
+  fi
+  command find "$@"
+}
 docker() {
   if [[ "$1" == inspect && "$2" == --format ]]; then
     case "$3" in
@@ -153,6 +170,7 @@ docker() {
         printf '%s\n' "$WIPE_RETRY_POSTGRES_HASH"
         ;;
       '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}') printf 'healthy\n' ;;
+      '{{.Name}}') printf '/teagram-demo_postgres_1\n' ;;
       *) return 1 ;;
     esac
   elif [[ "$1" == inspect ]]; then
@@ -174,6 +192,7 @@ git -C "$REPO" commit -qm 'weekly wipe resume fixture'
 BASELINE_SHA=$(git -C "$REPO" rev-parse HEAD)
 POSTGRES_HASH=$(printf 'a%.0s' {1..64})
 VALIDATION_RESULT='blob_mode=valid outcome=fixture generation=1 transition_id=00000000-0000-0000-0000-000000000001'
+NEW_GENERATION=$(printf 'b%.0s' {1..64})
 RENDER="$TEST_DIR/render.json"
 jq -n --arg blob_path "$BLOB_DIR" '
   {services: {postgres: {
@@ -200,22 +219,15 @@ COMPOSE_CALLS="$TEST_DIR/compose-calls"
 SMOKE_STATE="$TEST_DIR/smoke-state"
 EDGE_UP="$TEST_DIR/edge-up"
 EDGE_STOPPED="$TEST_DIR/edge-stopped"
-CLIENT_CONFIG_SHA=$(sha256sum "$CLIENT_CONFIG" | awk '{print $1}')
-BLOB_VALIDATION_SHA=$(printf '%s\n' "$VALIDATION_RESULT" | sha256sum | awk '{print $1}')
 SETUP_SCRIPT="$TEST_DIR/setup-transition.sh"
 cat > "$SETUP_SCRIPT" <<'BASH'
 set -Eeuo pipefail
 source "$WIPE_RETRY_SCRIPT_DIR/demo-common.sh"
 mkdir -p "$DEMO_STATE_DIR"
 demo_write_postgres_config_baseline "$WIPE_RETRY_SHA"
-demo_write_postgres_config_transition "$WIPE_RETRY_SHA" "$WIPE_RETRY_SHA" \
-  "$WIPE_RETRY_POSTGRES_HASH" "$WIPE_RETRY_CLIENT_CONFIG_SHA" \
-  "$WIPE_RETRY_CLIENT_CONFIG_SHA" "$WIPE_RETRY_BLOB_VALIDATION_SHA" verifying
 BASH
 env WIPE_RETRY_TEST_DIR="$TEST_DIR" WIPE_RETRY_SCRIPT_DIR="$DEMO_DIR" \
   WIPE_RETRY_SHA="$BASELINE_SHA" WIPE_RETRY_POSTGRES_HASH="$POSTGRES_HASH" \
-  WIPE_RETRY_CLIENT_CONFIG_SHA="$CLIENT_CONFIG_SHA" \
-  WIPE_RETRY_BLOB_VALIDATION_SHA="$BLOB_VALIDATION_SHA" \
   WIPE_RETRY_RENDER="$RENDER" bash "$SETUP_SCRIPT"
 
 run_wipe_retry_fixture() {
@@ -223,12 +235,19 @@ run_wipe_retry_fixture() {
     WIPE_RETRY_RENDER="$RENDER" WIPE_RETRY_POSTGRES_HASH="$POSTGRES_HASH" \
     WIPE_RETRY_VALIDATION_RESULT="$VALIDATION_RESULT" \
     WIPE_RETRY_COMPOSE_CALLS="$COMPOSE_CALLS" \
+    WIPE_RETRY_RESET_CALLS="$TEST_DIR/reset-calls" \
+    WIPE_RETRY_BLOB_DIR="$BLOB_DIR" WIPE_RETRY_NEW_GENERATION="$NEW_GENERATION" \
     WIPE_RETRY_GUEST_DATABASE_WRITE="$GUEST_DATABASE_WRITE" \
     WIPE_RETRY_SMOKE_STATE="$SMOKE_STATE" WIPE_RETRY_EDGE_UP="$EDGE_UP" \
     WIPE_RETRY_EDGE_STOPPED="$EDGE_STOPPED" \
     bash "$DEMO_DIR/wipe-weekly.sh"
 }
 
+TRANSITION_FILE="$STATE_DIR/postgres-config-transition"
+[[ ! -e "$TRANSITION_FILE" ]] || {
+  printf 'weekly wipe fixture must start without a pending transition\n' >&2
+  exit 1
+}
 if run_wipe_retry_fixture > "$TEST_DIR/first-run.log" 2>&1; then
   printf 'weekly wipe fixture unexpectedly passed its injected public smoke failure\n' >&2
   exit 1
@@ -238,9 +257,15 @@ grep -Fq 'simulated public smoke failure' "$TEST_DIR/first-run.log"
   printf 'weekly wipe fixture did not reopen the edge before its failed public smoke\n' >&2
   exit 1
 }
-TRANSITION_FILE="$STATE_DIR/postgres-config-transition"
 [[ -f "$TRANSITION_FILE" && "$(tail -n 1 "$TRANSITION_FILE")" == verifying ]] || {
   printf 'failed public smoke cleared or advanced the resumable PostgreSQL transition\n' >&2
+  exit 1
+}
+[[ "$(grep -Fc 'exec -T postgres dropdb -U postgres --if-exists teagram' "$COMPOSE_CALLS")" == 1 &&
+  "$(grep -Fc 'up -d --wait --wait-timeout 120 postgres' "$COMPOSE_CALLS")" == 1 &&
+  "$(grep -Fc 'stop edge haproxy teagramd turnstile-egress' "$COMPOSE_CALLS")" == 1 &&
+  "$(grep -Fc 'blob-wipe' "$TEST_DIR/reset-calls")" == 1 ]] || {
+  printf 'fresh weekly wipe did not perform exactly one database and blob reset before smoke verification\n' >&2
   exit 1
 }
 
@@ -251,15 +276,23 @@ if ! run_wipe_retry_fixture > "$TEST_DIR/retry.log" 2>&1; then
   printf 'weekly wipe retry failed after the injected public smoke failure\n' >&2
   exit 1
 fi
-grep -Fxq 'guest write created after edge reopen' "$GUEST_DATABASE_WRITE"
-grep -Fxq 'guest blob created after edge reopen' "$GUEST_BLOB_WRITE"
+grep -Fxq 'guest write created after edge reopen' "$GUEST_DATABASE_WRITE" || {
+  printf 'weekly wipe retry erased a database write made after edge reopen\n' >&2
+  exit 1
+}
+grep -Fxq 'guest blob created after edge reopen' "$GUEST_BLOB_WRITE" || {
+  printf 'weekly wipe retry erased a blob write made after edge reopen\n' >&2
+  exit 1
+}
 [[ ! -e "$TRANSITION_FILE" ]] || {
   printf 'successful weekly wipe retry left its transition pending\n' >&2
   exit 1
 }
-if grep -Eq '^exec -T postgres dropdb|^stop edge haproxy|^up -d --wait --wait-timeout 120 postgres$' \
-  "$COMPOSE_CALLS"; then
-  printf 'weekly wipe repeated database reset after public smoke failed and erased guest writes\n' >&2
+[[ "$(grep -Fc 'exec -T postgres dropdb -U postgres --if-exists teagram' "$COMPOSE_CALLS")" == 1 &&
+  "$(grep -Fc 'up -d --wait --wait-timeout 120 postgres' "$COMPOSE_CALLS")" == 1 &&
+  "$(grep -Fc 'stop edge haproxy teagramd turnstile-egress' "$COMPOSE_CALLS")" == 1 &&
+  "$(grep -Fc 'blob-wipe' "$TEST_DIR/reset-calls")" == 1 ]] || {
+  printf 'weekly wipe retry repeated the database or blob reset after public smoke failed\n' >&2
   exit 1
-fi
+}
 printf '%s\n' 'wipe-weekly-resume=passed failed_smoke_retry=preserved_guest_database_and_blob_writes'

@@ -310,75 +310,250 @@ demo_postgres_config_transition_wipe_mode() {
 }
 
 demo_recover_stopped_postgres_config_transition() {
-  local expected_hash="${1:-}" target_hash stopped_hash running_hash health_status running_status postgres_id
+  local expected_hash="${1:-}" target_render="${2:-}" target_hash transition
+  local from_sha target_sha transition_hash client_config_sha next_client_config_sha blob_validation_sha phase
+  local baseline_sha applied_hash applied_id= pending_id= applied_running=false pending_running=false
+  local container_id container_hash container_running container_name pending_name pending_mount applied_mount
+  local health_status running_status attempt
+  local previous_compose="$TMP_DIR/applied-postgres-docker-compose.yml"
   local -a postgres_ids=() running_ids=()
 
-  [[ "$expected_hash" =~ ^[0-9a-f]{64}$ ]] || {
+  [[ "$expected_hash" =~ ^[0-9a-f]{64}$ && -f "$target_render" && ! -L "$target_render" ]] || {
     demo_fail 'pending PostgreSQL configuration hash is invalid during maintenance recovery'
     return 1
   }
-  mapfile -t postgres_ids < <(demo_compose ps -a -q postgres)
-  mapfile -t running_ids < <(demo_compose ps --status running -q postgres)
-  if ((${#running_ids[@]} == 1)); then
-    ((${#postgres_ids[@]} == 1)) && [[ "${postgres_ids[0]}" == "${running_ids[0]}" ]] || {
-      demo_fail 'PostgreSQL containers are ambiguous during maintenance recovery'
-      return 1
-    }
-    return 0
-  fi
-  ((${#running_ids[@]} == 0 && ${#postgres_ids[@]} == 1)) || {
-    demo_fail 'stopped PostgreSQL replacement is missing or ambiguous during maintenance recovery'
+  transition=$(demo_read_postgres_config_transition) || return 1
+  read -r from_sha target_sha transition_hash client_config_sha next_client_config_sha \
+    blob_validation_sha phase <<< "$transition"
+  : "$target_sha" "$client_config_sha" "$next_client_config_sha" "$blob_validation_sha" "$phase"
+  [[ "$transition_hash" == "$expected_hash" ]] || {
+    demo_fail 'pending PostgreSQL transition hash changed during maintenance recovery'
     return 1
   }
-
-  postgres_id=${postgres_ids[0]}
-  running_status=$(docker inspect --format '{{.State.Running}}' "$postgres_id") || {
-    demo_fail 'stopped PostgreSQL replacement state could not be inspected'
+  baseline_sha=$(demo_read_postgres_config_baseline) || return 1
+  [[ "$baseline_sha" == "$from_sha" || "$baseline_sha" == "$target_sha" ]] || {
+    demo_fail 'PostgreSQL replacement does not match the applied maintenance baseline'
     return 1
   }
-  [[ "$running_status" == false ]] || {
-    demo_fail 'PostgreSQL replacement is not in a stopped state during maintenance recovery'
+  git -C "$DEMO_REPO_ROOT" show "$baseline_sha:docker-compose.yml" > "$previous_compose" || {
+    demo_fail 'applied PostgreSQL Compose configuration is unavailable during maintenance recovery'
     return 1
   }
-  stopped_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
-    "$postgres_id") || {
-    demo_fail 'stopped PostgreSQL replacement hash could not be inspected'
+  applied_hash=$(demo_compose_with_file "$previous_compose" config --hash postgres |
+    awk '$1 == "postgres" {print $2}') || {
+    demo_fail 'applied PostgreSQL Compose hash could not be read during maintenance recovery'
+    return 1
+  }
+  [[ "$applied_hash" =~ ^[0-9a-f]{64}$ ]] || {
+    demo_fail 'applied PostgreSQL Compose hash is invalid during maintenance recovery'
     return 1
   }
   target_hash=$(demo_compose config --hash postgres | awk '$1 == "postgres" {print $2}') || {
     demo_fail 'target PostgreSQL Compose hash could not be read during maintenance recovery'
     return 1
   }
-  [[ "$stopped_hash" == "$expected_hash" && "$target_hash" == "$expected_hash" ]] || {
-    demo_fail 'stopped PostgreSQL replacement does not match the approved transition'
+  [[ "$target_hash" == "$expected_hash" ]] || {
+    demo_fail 'target PostgreSQL Compose hash changed during maintenance recovery'
+    return 1
+  }
+  demo_require_postgres_configuration_current "$target_render" "$expected_hash" "$applied_hash" || return 1
+
+  mapfile -t postgres_ids < <(demo_compose ps -a -q postgres)
+  mapfile -t running_ids < <(demo_compose ps --status running -q postgres)
+  if ((${#running_ids[@]} == 1 && ${#postgres_ids[@]} == 1)); then
+    [[ "${postgres_ids[0]}" == "${running_ids[0]}" ]] || {
+      demo_fail 'PostgreSQL containers are ambiguous during maintenance recovery'
+      return 1
+    }
+    container_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
+      "${running_ids[0]}") || {
+      demo_fail 'running PostgreSQL configuration hash could not be inspected during maintenance recovery'
+      return 1
+    }
+    [[ "$container_hash" == "$expected_hash" || "$container_hash" == "$applied_hash" ]] || {
+      demo_fail 'running PostgreSQL does not match the applied or pending maintenance configuration'
+      return 1
+    }
+    if [[ "$container_hash" == "$expected_hash" ]]; then
+      pending_name=$(docker inspect --format '{{.Name}}' "${running_ids[0]}") || {
+        demo_fail 'running PostgreSQL replacement name could not be inspected'
+        return 1
+      }
+      pending_name=${pending_name#/}
+      if [[ "${pending_name:0:12}" =~ ^[0-9a-f]{12}$ && "${pending_name:12:1}" == _ ]]; then
+        pending_name=${pending_name:13}
+        [[ -n "$pending_name" ]] || {
+          demo_fail 'running PostgreSQL replacement name is invalid'
+          return 1
+        }
+        docker rename "${running_ids[0]}" "$pending_name" || {
+          demo_fail 'running PostgreSQL replacement could not be renamed for maintenance recovery'
+          return 1
+        }
+      fi
+    fi
+    return 0
+  fi
+
+  ((${#running_ids[@]} <= 1)) || {
+    demo_fail 'multiple PostgreSQL containers are running during maintenance recovery'
+    return 1
+  }
+  ((${#postgres_ids[@]} == 1 || ${#postgres_ids[@]} == 2)) || {
+    demo_fail 'stopped PostgreSQL replacement is missing or ambiguous during maintenance recovery'
     return 1
   }
 
-  demo_compose up -d --no-deps --no-recreate --wait --wait-timeout 120 postgres || {
-    demo_fail 'approved stopped PostgreSQL replacement could not be started and made healthy'
+  for container_id in "${postgres_ids[@]}"; do
+    container_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
+      "$container_id") || {
+      demo_fail 'PostgreSQL replacement configuration hash could not be inspected during maintenance recovery'
+      return 1
+    }
+    container_running=$(docker inspect --format '{{.State.Running}}' "$container_id") || {
+      demo_fail 'PostgreSQL replacement state could not be inspected during maintenance recovery'
+      return 1
+    }
+    if [[ "$container_hash" == "$applied_hash" ]]; then
+      [[ -z "$applied_id" ]] || {
+        demo_fail 'multiple PostgreSQL containers match the applied maintenance configuration'
+        return 1
+      }
+      applied_id="$container_id"
+      applied_running="$container_running"
+    elif [[ "$container_hash" == "$expected_hash" ]]; then
+      [[ -z "$pending_id" ]] || {
+        demo_fail 'multiple PostgreSQL containers match the pending maintenance configuration'
+        return 1
+      }
+      pending_id="$container_id"
+      pending_running="$container_running"
+    else
+      demo_fail 'PostgreSQL replacement pair does not match the applied and pending configurations'
+      return 1
+    fi
+  done
+
+  if ((${#postgres_ids[@]} == 1)); then
+    [[ -z "$applied_id" && -n "$pending_id" && "$pending_running" == false ]] || {
+      demo_fail 'stopped PostgreSQL replacement does not match the approved transition'
+      return 1
+    }
+    pending_name=$(docker inspect --format '{{.Name}}' "$pending_id") || {
+      demo_fail 'stopped PostgreSQL replacement name could not be inspected'
+      return 1
+    }
+    pending_name=${pending_name#/}
+    if [[ "${pending_name:0:12}" =~ ^[0-9a-f]{12}$ && "${pending_name:12:1}" == _ ]]; then
+      pending_name=${pending_name:13}
+      [[ -n "$pending_name" ]] || {
+        demo_fail 'stopped PostgreSQL replacement name is invalid'
+        return 1
+      }
+      docker rename "$pending_id" "$pending_name" || {
+        demo_fail 'stopped PostgreSQL replacement could not be renamed for maintenance recovery'
+        return 1
+      }
+    fi
+  else
+    [[ "$applied_hash" != "$expected_hash" && -n "$applied_id" && -n "$pending_id" &&
+      ( "$applied_running" == true || "$applied_running" == false ) &&
+      ( "$pending_running" == true || "$pending_running" == false ) &&
+      ! ( "$applied_running" == true && "$pending_running" == true ) ]] || {
+      demo_fail 'PostgreSQL replacement pair is ambiguous during maintenance recovery'
+      return 1
+    }
+    applied_mount=$(docker inspect --format \
+      '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Type}} {{.Name}}{{end}}{{end}}' \
+      "$applied_id") || {
+      demo_fail 'applied PostgreSQL data volume could not be inspected during maintenance recovery'
+      return 1
+    }
+    pending_mount=$(docker inspect --format \
+      '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Type}} {{.Name}}{{end}}{{end}}' \
+      "$pending_id") || {
+      demo_fail 'pending PostgreSQL data volume could not be inspected during maintenance recovery'
+      return 1
+    }
+    [[ "$applied_mount" =~ ^volume[[:space:]]+[^[:space:]]+$ && "$pending_mount" == "$applied_mount" ]] || {
+      demo_fail 'PostgreSQL replacement does not preserve the applied data volume'
+      return 1
+    }
+    container_name=$(docker inspect --format '{{.Name}}' "$applied_id") || {
+      demo_fail 'applied PostgreSQL container name could not be inspected'
+      return 1
+    }
+    container_name=${container_name#/}
+    pending_name=$(docker inspect --format '{{.Name}}' "$pending_id") || {
+      demo_fail 'pending PostgreSQL replacement name could not be inspected'
+      return 1
+    }
+    pending_name=${pending_name#/}
+    [[ "${pending_name:0:12}" =~ ^[0-9a-f]{12}$ && "${pending_name:12:1}" == _ &&
+      "${pending_name:13}" == "$container_name" ]] || {
+      demo_fail 'pending PostgreSQL replacement does not replace the applied container'
+      return 1
+    }
+    if [[ "$applied_running" == true ]]; then
+      docker stop --time 120 "$applied_id" || {
+        demo_fail 'applied PostgreSQL container could not be stopped during maintenance recovery'
+        return 1
+      }
+    fi
+  fi
+
+  if [[ "$pending_running" != true ]]; then
+    docker start "$pending_id" || {
+      demo_fail 'approved stopped PostgreSQL replacement could not be started'
+      return 1
+    }
+  fi
+  for ((attempt = 0; attempt < 120; attempt++)); do
+    running_status=$(docker inspect --format '{{.State.Running}}' "$pending_id") || {
+      demo_fail 'started PostgreSQL replacement state could not be inspected'
+      return 1
+    }
+    container_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
+      "$pending_id") || {
+      demo_fail 'started PostgreSQL replacement hash could not be inspected'
+      return 1
+    }
+    health_status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
+      "$pending_id") || {
+      demo_fail 'started PostgreSQL replacement health could not be inspected'
+      return 1
+    }
+    [[ "$running_status" == true && "$container_hash" == "$expected_hash" ]] || {
+      demo_fail 'started PostgreSQL replacement does not match the approved healthy configuration'
+      return 1
+    }
+    [[ "$health_status" == healthy ]] && break
+    [[ "$health_status" == starting ]] || {
+      demo_fail 'started PostgreSQL replacement is not healthy'
+      return 1
+    }
+    sleep 1
+  done
+  [[ "$health_status" == healthy ]] || {
+    demo_fail 'started PostgreSQL replacement did not become healthy within 120 seconds'
     return 1
   }
+  if [[ -n "$applied_id" ]]; then
+    # Do not pass -v: the validated pgdata volume must survive container replacement.
+    docker rm "$applied_id" || {
+      demo_fail 'applied PostgreSQL container could not be removed during maintenance recovery'
+      return 1
+    }
+    docker rename "$pending_id" "$container_name" || {
+      demo_fail 'pending PostgreSQL replacement could not be renamed during maintenance recovery'
+      return 1
+    }
+  fi
   mapfile -t running_ids < <(demo_compose ps --status running -q postgres)
-  ((${#running_ids[@]} == 1)) && [[ "${running_ids[0]}" == "$postgres_id" ]] || {
-    demo_fail 'PostgreSQL container changed while starting the approved replacement'
-    return 1
-  }
-  running_status=$(docker inspect --format '{{.State.Running}}' "$postgres_id") || {
-    demo_fail 'started PostgreSQL replacement state could not be inspected'
-    return 1
-  }
-  running_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
-    "$postgres_id") || {
-    demo_fail 'started PostgreSQL replacement hash could not be inspected'
-    return 1
-  }
-  health_status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
-    "$postgres_id") || {
-    demo_fail 'started PostgreSQL replacement health could not be inspected'
-    return 1
-  }
-  [[ "$running_status" == true && "$running_hash" == "$expected_hash" && "$health_status" == healthy ]] || {
-    demo_fail 'started PostgreSQL replacement is not running with the approved healthy configuration'
+  mapfile -t postgres_ids < <(demo_compose ps -a -q postgres)
+  ((${#running_ids[@]} == 1 && ${#postgres_ids[@]} == 1)) &&
+    [[ "${running_ids[0]}" == "$pending_id" && "${postgres_ids[0]}" == "$pending_id" ]] || {
+    demo_fail 'PostgreSQL replacement inventory changed during maintenance recovery'
     return 1
   }
 }
