@@ -609,6 +609,7 @@ if (
     or "could not confirm demo-seed container stopped" not in seed_wait.group("body")
     or kill_failure is None
     or "wait_seed_container_stopped" not in kill_failure.group("body")
+    or 'return "$kill_status"' not in kill_failure.group("body")
     or seed_watch is None
     or "if ! kill_seed_container" not in seed_watch.group("body")
     or "postgres_oom_kill_count" not in seed_watch.group("body")

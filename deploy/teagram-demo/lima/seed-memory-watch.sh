@@ -121,12 +121,12 @@ kill_seed_container() {
     return "$?"
   else
     kill_status=$?
+    printf 'docker kill failed for demo-seed container(s): %s\n' "$ids" >&2
+    if ! wait_seed_container_stopped; then
+      return 1
+    fi
+    return "$kill_status"
   fi
-  printf 'docker kill failed for demo-seed container(s): %s\n' "$ids" >&2
-  if ! wait_seed_container_stopped; then
-    return 1
-  fi
-  return "$kill_status"
 }
 
 # Samples PostgreSQL while the seed runs; a backend OOM can leave the
