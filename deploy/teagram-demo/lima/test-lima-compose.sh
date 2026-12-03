@@ -1507,7 +1507,7 @@ prepare_runtime_memory_fixture() {
     oom_kill=0
     if [[ $scenario == runtime-oom-kill && $service == haproxy ]]; then
       oom_kill=1
-    elif [[ $scenario == runtime-transient-over-limit && $service == postgres ]]; then
+    elif [[ $scenario == runtime-transient-peak-overshoot && $service == postgres ]]; then
       peak=$((limit + 4096))
     elif [[ $scenario == runtime-low-headroom && $service == edge ]]; then
       anon=$((limit - 2097151 - kernel - shmem))
@@ -1673,6 +1673,16 @@ run_verify_runtime_case() {
       ok 'verify-runtime accepts healthy services with sufficient memory headroom'
     else
       not_ok 'verify-runtime accepts healthy services with sufficient memory headroom'
+      cat "$output" >&2
+    fi
+  elif [[ $scenario == runtime-transient-peak-overshoot ]]; then
+    if ((status == 0)) \
+      && grep -Fq 'service=postgres ' "$output" \
+      && grep -Fq 'peak=71307264 bytes unreclaimable=31195136 bytes limit=71303168 bytes headroom=40108032 bytes oom_kill=0' "$output" \
+      && grep -Fq "Lima runtime memory check passed scenario=$memory_scenario" "$output"; then
+      ok 'verify-runtime accepts transient memory.max overshoot with sufficient headroom'
+    else
+      not_ok 'verify-runtime accepts transient memory.max overshoot with sufficient headroom'
       cat "$output" >&2
     fi
   elif [[ $scenario == runtime-cloudflared-omitted ]]; then
@@ -1864,7 +1874,7 @@ run_verify_runtime_case runtime-stalled-final-inspection 'FAIL teagramd: docker 
 run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
 run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
 run_verify_runtime_case runtime-cgroup-limit-mismatch 'FAIL edge: cgroup limit=6291455 bytes does not match Compose limit=6291456 bytes'
-run_verify_runtime_case runtime-transient-over-limit ''
+run_verify_runtime_case runtime-transient-peak-overshoot ''
 run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
 run_verify_runtime_case runtime-cache-filled-peak ''
 run_verify_runtime_case runtime-low-memavailable 'FAIL host-memory: MemAvailable=102399 KiB' 102399

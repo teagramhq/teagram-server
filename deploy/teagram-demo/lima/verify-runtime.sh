@@ -327,6 +327,8 @@ check_service() {
     fail "$service" "cgroup limit=$cgroup_limit bytes does not match Compose limit=$limit_bytes bytes"
     return
   fi
+  # memory.peak is diagnostic; cgroup accounting can briefly overshoot
+  # memory.max without an OOM kill. Gate on unreclaimable headroom and OOMs.
   headroom=$((limit_bytes - unreclaimable))
   if ((oom_kill != 0)); then
     fail "$service" "memory cgroup reports oom_kill=$oom_kill"
