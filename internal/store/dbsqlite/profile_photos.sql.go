@@ -69,7 +69,7 @@ func (q *Queries) CountUserPhotos(ctx context.Context, userID int64) (int64, err
 
 const deleteUserPhotosByIDs = `-- name: DeleteUserPhotosByIDs :many
 DELETE FROM user_photos
-WHERE user_id = ?1 AND sqlite_json_array_contains(CAST(?2 AS TEXT), file_id)
+WHERE user_id = ?1 AND file_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 RETURNING file_id;
 
 
@@ -357,7 +357,7 @@ SELECT r.client_file_id, r.state
 FROM user_photos up
 JOIN profile_upload_receipt r
   ON r.user_id = up.user_id AND r.client_file_id = up.client_file_id
-WHERE up.user_id = ?1 AND sqlite_json_array_contains(CAST(?2 AS TEXT), up.file_id)
+WHERE up.user_id = ?1 AND up.file_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 ORDER BY r.client_file_id;
 
 
@@ -577,7 +577,7 @@ const terminalizeProfileUploadReceiptsForDeletion = `-- name: TerminalizeProfile
 UPDATE profile_upload_receipt
 SET state = 2, updated_at = sqlite_now_unix_micros()
 WHERE user_id = ?1
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), client_file_id)
+  AND client_file_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND state <> 2;
 
 

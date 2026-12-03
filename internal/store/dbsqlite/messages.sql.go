@@ -109,7 +109,7 @@ const chatMessageCopiesForDeletion = `-- name: ChatMessageCopiesForDeletion :man
 SELECT * FROM messages
 WHERE peer_type = 2
   AND peer_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), owner_id)
+  AND owner_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND deleted = false
 ORDER BY owner_id, local_id;
 

@@ -29,7 +29,7 @@ func (q *Queries) BasicUnreadCountForOwner(ctx context.Context, ownerID int64) (
 
 const chatParticipantsByChatIDs = `-- name: ChatParticipantsByChatIDs :many
 SELECT * FROM chat_participants
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), chat_id)
+WHERE chat_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)))
 ORDER BY chat_id, user_id;
 
 
@@ -67,7 +67,7 @@ func (q *Queries) ChatParticipantsByChatIDs(ctx context.Context, chatIds []int64
 
 const chatsByIDs = `-- name: ChatsByIDs :many
 SELECT * FROM chats
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), id);
+WHERE id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)));
 
 `
 
@@ -105,7 +105,7 @@ func (q *Queries) ChatsByIDs(ctx context.Context, chatIds []int64) ([]Chat, erro
 const messagesByOwnerLocals = `-- name: MessagesByOwnerLocals :many
 SELECT * FROM messages
 WHERE owner_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), local_id)
+  AND local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND deleted = false
   AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros());
 
@@ -173,8 +173,8 @@ const peerDialogsForOwner = `
 SELECT * FROM dialogs
 WHERE owner_id = CAST(?1 AS INTEGER)
   AND (
-    (peer_type = 1 AND sqlite_json_array_contains(CAST(?2 AS TEXT), peer_id))
-    OR (peer_type = 2 AND sqlite_json_array_contains(CAST(?3 AS TEXT), peer_id))
+    (peer_type = 1 AND peer_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT))))
+    OR (peer_type = 2 AND peer_id IN (SELECT value FROM json_each(CAST(?3 AS TEXT))))
   );
 
 `

@@ -54,8 +54,8 @@ const dialogPinDialogsForOwner = `-- name: DialogPinDialogsForOwner :many
 SELECT peer_type, peer_id
 FROM dialogs
 WHERE owner_id = ?1
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), peer_type)
-  AND sqlite_json_array_contains(CAST(?3 AS TEXT), peer_id);
+  AND peer_type IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
+  AND peer_id IN (SELECT value FROM json_each(CAST(?3 AS TEXT)));
 
 `
 

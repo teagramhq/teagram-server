@@ -96,7 +96,7 @@ func (q *Queries) DialogFilterChangeAt(ctx context.Context, ownerID int64) (pgty
 const dialogFilterChannelMemberships = `-- name: DialogFilterChannelMemberships :many
 SELECT *
 FROM channel_participants
-WHERE user_id = ?1 AND sqlite_json_array_contains(CAST(?2 AS TEXT), channel_id);
+WHERE user_id = ?1 AND channel_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)));
 `
 
 type DialogFilterChannelMembershipsParams struct {
@@ -137,7 +137,7 @@ func (q *Queries) DialogFilterChannelMemberships(ctx context.Context, arg Dialog
 const dialogFilterChatMemberships = `-- name: DialogFilterChatMemberships :many
 SELECT chat_id
 FROM chat_participants
-WHERE user_id = ?1 AND sqlite_json_array_contains(CAST(?2 AS TEXT), chat_id);
+WHERE user_id = ?1 AND chat_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)));
 
 `
 

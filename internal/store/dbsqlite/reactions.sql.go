@@ -29,7 +29,7 @@ func (q *Queries) DeleteReaction(ctx context.Context, arg DeleteReactionParams) 
 const messagesByOwnerLocalIDs = `-- name: MessagesByOwnerLocalIDs :many
 SELECT * FROM messages
 WHERE owner_id = ?1
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), local_id)
+  AND local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros());
 `
 
@@ -134,7 +134,7 @@ func (q *Queries) ReactionsByMessage(ctx context.Context, arg ReactionsByMessage
 const reactionsByMessages = `-- name: ReactionsByMessages :many
 SELECT * FROM message_reactions
 WHERE message_reactions.owner_id = ?1
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), message_reactions.local_id)
+  AND message_reactions.local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND EXISTS (
       SELECT 1 FROM messages m
       WHERE m.owner_id = message_reactions.owner_id AND m.local_id = message_reactions.local_id

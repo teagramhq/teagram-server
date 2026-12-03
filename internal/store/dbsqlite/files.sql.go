@@ -405,7 +405,7 @@ func (q *Queries) DeleteUnreferencedFile(ctx context.Context, arg DeleteUnrefere
 }
 
 const existingFileIDs = `-- name: ExistingFileIDs :many
-SELECT id FROM files WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), id);
+SELECT id FROM files WHERE id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)));
 
 
 
@@ -564,7 +564,7 @@ func (q *Queries) FileUploadGrantCount(ctx context.Context, arg FileUploadGrantC
 }
 
 const filesByIDs = `-- name: FilesByIDs :many
-SELECT * FROM files WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), id) AND stored = true;
+SELECT * FROM files WHERE id IN (SELECT value FROM json_each(CAST(?1 AS TEXT))) AND stored = true;
 
 
 
@@ -1131,7 +1131,7 @@ func (q *Queries) PhotoDerivativeForDownload(ctx context.Context, arg PhotoDeriv
 const photoDerivativesByFileIDs = `-- name: PhotoDerivativesByFileIDs :many
 SELECT file_id, m_width, m_height, m_size, stripped
 FROM photo_derivatives
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), file_id);
+WHERE file_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)));
 
 
 

@@ -78,7 +78,7 @@ SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        action_type, ttl_period, post_author, entities
 FROM channel_messages
 WHERE channel_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), random_id)
+  AND random_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND random_id <> 0
   AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros())
 ORDER BY local_id;
@@ -212,7 +212,7 @@ func (q *Queries) CountGroupedMessagesInRange(ctx context.Context, arg CountGrou
 const expiredChannelMessageRandomIDs = `-- name: ExpiredChannelMessageRandomIDs :many
 SELECT random_id FROM channel_messages
 WHERE channel_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), random_id)
+  AND random_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND random_id <> 0
   AND expires_at <= sqlite_now_unix_micros()
 ORDER BY random_id;
@@ -251,7 +251,7 @@ func (q *Queries) ExpiredChannelMessageRandomIDs(ctx context.Context, arg Expire
 const expiredMessageRandomIDs = `-- name: ExpiredMessageRandomIDs :many
 SELECT random_id FROM messages
 WHERE owner_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), random_id)
+  AND random_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND random_id <> 0
   AND expires_at <= sqlite_now_unix_micros()
 ORDER BY random_id;
@@ -291,7 +291,7 @@ func (q *Queries) ExpiredMessageRandomIDs(ctx context.Context, arg ExpiredMessag
 const lockUploadGrants = `-- name: LockUploadGrants :many
 SELECT file_id FROM file_upload_grants
 WHERE owner_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), file_id)
+  AND file_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 ORDER BY file_id;
 
 
@@ -334,7 +334,7 @@ func (q *Queries) LockUploadGrants(ctx context.Context, arg LockUploadGrantsPara
 const messagesByRandomIDs = `-- name: MessagesByRandomIDs :many
 SELECT * FROM messages
 WHERE owner_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), random_id)
+  AND random_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND random_id <> 0
   AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros())
 ORDER BY local_id;
@@ -407,7 +407,7 @@ const ownedUploadGrantFileIDs = `
 -- name: OwnedUploadGrantFileIDs :many
 SELECT file_id FROM file_upload_grants
 WHERE owner_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), file_id);
+  AND file_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)));
 
 
 

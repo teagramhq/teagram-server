@@ -250,7 +250,7 @@ SELECT participant.*, state.pts
 FROM channel_participants AS participant
 JOIN channel_state AS state ON state.channel_id = participant.channel_id
 WHERE participant.channel_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), participant.user_id)
+  AND participant.user_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 ORDER BY participant.user_id;
 
 `
@@ -407,7 +407,7 @@ func (q *Queries) ChannelMegagroup(ctx context.Context, id int64) (bool, error) 
 const channelMembersByUserChannelIDs = `-- name: ChannelMembersByUserChannelIDs :many
 SELECT * FROM channel_participants
 WHERE user_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), channel_id);
+  AND channel_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)));
 
 `
 
@@ -600,7 +600,7 @@ func (q *Queries) ChannelParticipants(ctx context.Context, channelID int64) ([]C
 const channelParticipantsForViewer = `-- name: ChannelParticipantsForViewer :many
 SELECT * FROM channel_participants
 WHERE user_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), channel_id);
+  AND channel_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)));
 
 `
 
@@ -896,7 +896,7 @@ func (q *Queries) ChannelStateForUpdate(ctx context.Context, channelID int64) (C
 }
 
 const channelsByIDs = `-- name: ChannelsByIDs :many
-SELECT * FROM channels WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), id);
+SELECT * FROM channels WHERE id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)));
 
 `
 
@@ -1920,7 +1920,7 @@ const tombstoneDeletedChannelPosts = `-- name: TombstoneDeletedChannelPosts :exe
 UPDATE channel_messages
 SET deleted = true
 WHERE channel_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), local_id)
+  AND local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND deleted = false;
 
 `

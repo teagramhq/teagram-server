@@ -588,7 +588,7 @@ func (q *Queries) ChannelMessageRandomIDExpired(ctx context.Context, arg Channel
 const channelMessageTombstonesByLocalIDs = `-- name: ChannelMessageTombstonesByLocalIDs :many
 SELECT channel_id, local_id
 FROM channel_messages
-WHERE channel_id = ?1 AND sqlite_json_array_contains(CAST(?2 AS TEXT), local_id) AND deleted = true;
+WHERE channel_id = ?1 AND local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT))) AND deleted = true;
 
 
 
@@ -634,7 +634,7 @@ SELECT cm.channel_id, cm.local_id
 FROM channel_messages cm
 JOIN channel_participants cp ON cp.channel_id = cm.channel_id AND cp.user_id = CAST(?1 AS INTEGER)
 WHERE cm.channel_id = CAST(?2 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?3 AS TEXT), cm.local_id)
+  AND cm.local_id IN (SELECT value FROM json_each(CAST(?3 AS TEXT)))
   AND cm.deleted = true
   AND cm.local_id > cp.available_min_id
   AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
@@ -687,7 +687,7 @@ SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
        action_type, ttl_period, post_author, entities
 FROM channel_messages
-WHERE channel_id = ?1 AND sqlite_json_array_contains(CAST(?2 AS TEXT), local_id) AND deleted = false
+WHERE channel_id = ?1 AND local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT))) AND deleted = false
   AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros())
   AND EXISTS (SELECT 1 FROM channels c WHERE c.id = ?1 AND c.deleted_at IS NULL);
 
@@ -763,7 +763,7 @@ SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        action_type, ttl_period, post_author, entities
 FROM channel_messages
 WHERE channel_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), local_id)
+  AND local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 ORDER BY local_id;
 
 `
@@ -838,7 +838,7 @@ SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date
        cm.post_author, cm.entities
 FROM channel_messages cm
 WHERE cm.channel_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), cm.local_id)
+  AND cm.local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND cm.deleted = false
   AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
   AND cm.action_type = 0
@@ -931,7 +931,7 @@ SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date
 FROM channel_messages cm
 JOIN channel_participants cp ON cp.channel_id = cm.channel_id AND cp.user_id = CAST(?1 AS INTEGER)
 WHERE cm.channel_id = CAST(?2 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?3 AS TEXT), cm.local_id)
+  AND cm.local_id IN (SELECT value FROM json_each(CAST(?3 AS TEXT)))
   AND cm.deleted = false
   AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
   AND cm.local_id > cp.available_min_id
@@ -1305,7 +1305,7 @@ const expiredChannelPostsForDelete = `-- name: ExpiredChannelPostsForDelete :man
 SELECT post.local_id
 FROM channel_messages AS post
 WHERE post.channel_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), post.local_id)
+  AND post.local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND post.deleted = false
   AND post.action_type = 0
   AND post.expires_at <= sqlite_now_unix_micros()

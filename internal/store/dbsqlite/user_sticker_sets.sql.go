@@ -1288,7 +1288,7 @@ SELECT s.id AS set_id, s.access_hash AS set_access_hash, s.creator_id,
 FROM user_created_sticker_set_items i
 JOIN user_created_sticker_sets s ON s.id = i.set_id
 JOIN files f ON f.id = i.file_id
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), i.file_id) AND f.stored = true
+WHERE i.file_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT))) AND f.stored = true
 ORDER BY i.file_id;
 
 
@@ -1372,7 +1372,7 @@ SELECT i.set_id, i.position, i.file_id, f.access_hash, f.size, f.date,
 FROM user_created_sticker_set_items i
 JOIN user_created_sticker_sets s ON s.id = i.set_id
 JOIN files f ON f.id = i.file_id
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), i.set_id) AND s.is_live = true AND f.stored = true
+WHERE i.set_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT))) AND s.is_live = true AND f.stored = true
   AND i.is_active = true
 ORDER BY i.set_id, i.position;
 
@@ -1555,17 +1555,11 @@ SELECT id, access_hash
 FROM user_created_sticker_sets
 WHERE is_live = true
   AND (
-      public.user_sticker_set_search_key(lower(title))
-          LIKE '%' || public.user_sticker_set_search_key(lower(?1)) || '%'
-      OR public.user_sticker_set_search_key(lower(short_name))
-          LIKE '%' || public.user_sticker_set_search_key(lower(?1)) || '%'
+      instr(lower(title), lower(?1)) > 0
+      OR instr(lower(short_name), lower(?1)) > 0
   )
-  AND (strpos(lower(title), lower(?1)) > 0 OR strpos(lower(short_name), lower(?1)) > 0)
 ORDER BY id
 LIMIT 50;
-
-
-
 `
 
 type UserCreatedStickerSetSearchCandidatesByEncodedSubstringRow struct {
@@ -1639,7 +1633,7 @@ SELECT id, access_hash, creator_id, title, short_name, software, kind,
        thumb_format, thumb_size, thumb_width, thumb_height, thumb_duration_ns,
        thumb_version, thumb_document_id
 FROM user_created_sticker_sets
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), id) AND is_live = true
+WHERE id IN (SELECT value FROM json_each(CAST(?1 AS TEXT))) AND is_live = true
 ORDER BY id;
 
 
@@ -1702,9 +1696,11 @@ SELECT EXISTS (
           ORDER BY e.id DESC
           LIMIT 1
       ) = 'takedown'
-      AND sqlite_json_array_contains(CAST(?1 AS TEXT), i.content_sha256)
+      AND i.content_sha256 IN (
+          SELECT sqlite_blob_from_base64(value)
+          FROM json_each(CAST(?1 AS TEXT))
+      )
 );
-
 `
 
 // Lock order for sticker-set writes is owner users FOR UPDATE, this interlock,
@@ -1747,7 +1743,7 @@ const userStickerDocumentSetIDs = `-- name: UserStickerDocumentSetIDs :many
 SELECT i.file_id, i.set_id
 FROM user_created_sticker_set_items i
 JOIN user_created_sticker_sets s ON s.id = i.set_id
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), i.file_id) AND s.is_live = true AND i.is_active = true
+WHERE i.file_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT))) AND s.is_live = true AND i.is_active = true
 ORDER BY i.set_id, i.file_id;
 
 `

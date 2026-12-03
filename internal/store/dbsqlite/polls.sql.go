@@ -335,7 +335,7 @@ const pollMessageCopiesByOwnerLocalIDs = `-- name: PollMessageCopiesByOwnerLocal
 SELECT local_id
 FROM poll_message_copies
 WHERE owner_id = ?1
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), local_id)
+  AND local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 ORDER BY local_id;
 
 `

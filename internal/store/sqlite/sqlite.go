@@ -966,7 +966,7 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		{"sqlite_text_array_valid", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayValid},
 		{"sqlite_text_array_contains", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayContains},
 		{"sqlite_text_array_equals", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayEquals},
-		{"sqlite_json_array_contains", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteJSONArrayContains},
+		{"sqlite_blob_from_base64", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobFromBase64},
 		{"sqlite_greatest", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteGreatest},
 		{"sqlite_least", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteLeast},
 		{"sqlite_unescape_like", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnescapeLike},
@@ -1170,54 +1170,17 @@ func sqliteTextArrayEquals(ctx sqlite3.Context, args ...sqlite3.Value) {
 	ctx.ResultBool(true)
 }
 
-func sqliteJSONArrayContains(ctx sqlite3.Context, args ...sqlite3.Value) {
+func sqliteBlobFromBase64(ctx sqlite3.Context, args ...sqlite3.Value) {
 	if args[0].Type() == sqlite3.NULL {
 		ctx.ResultNull()
 		return
 	}
-	decoder := json.NewDecoder(bytes.NewReader(args[0].RawText()))
-	decoder.UseNumber()
-	var values []any
-	if err := decoder.Decode(&values); err != nil {
-		ctx.ResultError(fmt.Errorf("decode SQLite JSON array: %w", err))
+	value, err := base64.StdEncoding.DecodeString(args[0].Text())
+	if err != nil {
+		ctx.ResultError(fmt.Errorf("decode SQLite byte-array value: %w", err))
 		return
 	}
-	if values == nil {
-		ctx.ResultNull()
-		return
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		if err == nil {
-			err = errors.New("unexpected trailing JSON value")
-		}
-		ctx.ResultError(fmt.Errorf("decode SQLite JSON array: %w", err))
-		return
-	}
-	if len(values) == 0 {
-		ctx.ResultBool(false)
-		return
-	}
-	if args[1].Type() == sqlite3.NULL {
-		ctx.ResultNull()
-		return
-	}
-	hasNull := false
-	for _, value := range values {
-		if value == nil {
-			hasNull = true
-			continue
-		}
-		if sqliteJSONValueMatches(value, args[1]) {
-			ctx.ResultBool(true)
-			return
-		}
-	}
-	if hasNull {
-		ctx.ResultNull()
-		return
-	}
-	ctx.ResultBool(false)
+	ctx.ResultBlob(value)
 }
 
 func sqliteUnescapeLike(ctx sqlite3.Context, args ...sqlite3.Value) {
@@ -1235,35 +1198,6 @@ func sqliteUnescapeLike(ctx sqlite3.Context, args ...sqlite3.Value) {
 		unescaped.WriteByte(value[i])
 	}
 	ctx.ResultText(unescaped.String())
-}
-
-func sqliteJSONValueMatches(value any, target sqlite3.Value) bool {
-	switch target.Type() {
-	case sqlite3.INTEGER:
-		switch candidate := value.(type) {
-		case json.Number:
-			integer, err := candidate.Int64()
-			return err == nil && integer == target.Int64()
-		case bool:
-			return target.Bool() == candidate
-		}
-	case sqlite3.FLOAT:
-		if candidate, ok := value.(json.Number); ok {
-			floating, err := candidate.Float64()
-			return err == nil && floating == target.Float()
-		}
-	case sqlite3.TEXT:
-		candidate, ok := value.(string)
-		return ok && candidate == target.Text()
-	case sqlite3.BLOB:
-		candidate, ok := value.(string)
-		if !ok {
-			return false
-		}
-		decoded, err := base64.StdEncoding.DecodeString(candidate)
-		return err == nil && bytes.Equal(decoded, target.Blob(nil))
-	}
-	return false
 }
 
 func sqliteBlobByte(ctx sqlite3.Context, args ...sqlite3.Value) {
@@ -1337,7 +1271,7 @@ func sqliteArgs(args []any) []any {
 			} else {
 				converted[i] = nil
 			}
-		case []int64, []int32, []int16, []string, []bool:
+		case []int64, []int32, []int16, []string, []bool, [][]byte:
 			if encoded, err := json.Marshal(value); err == nil {
 				converted[i] = string(encoded)
 			}

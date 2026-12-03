@@ -24,7 +24,7 @@ var (
 	emptySelect        = regexp.MustCompile(`(?i)\bSELECT\s+FROM\b`)
 	postgresFunction   = regexp.MustCompile(`(?i)\b(pg_[a-z_][a-z0-9_]*)\s*\(`)
 	catalogFunction    = regexp.MustCompile(`(?i)\b(to_regclass|to_regprocedure)\s*\(`)
-	customPostgresFunc = regexp.MustCompile(`(?i)\b(channel_post_unread_suffix_counts|initialize_channel_post_expiring_summaries|initialize_channel_post_summaries|message_custom_emoji_document_ids)\s*\(`)
+	customPostgresFunc = regexp.MustCompile(`(?i)\b(channel_post_unread_suffix_counts|initialize_channel_post_expiring_summaries|initialize_channel_post_summaries|message_custom_emoji_document_ids|user_sticker_set_search_key)\s*\(`)
 	octetLength        = regexp.MustCompile(`(?i)\boctet_length\s*\(`)
 	unsupportedRules   = []unsupportedRule{
 		{name: "LATERAL", pattern: regexp.MustCompile(`(?i)\bLATERAL\b`)},
@@ -181,7 +181,7 @@ func rewritePostgresCode(code string, positionalNames map[int]string) (string, e
 		}
 		return "sqlc.arg(" + name + ")"
 	})
-	code = arrayAny.ReplaceAllString(code, `sqlite_json_array_contains(CAST($2 AS TEXT), $1)`)
+	code = arrayAny.ReplaceAllString(code, `$1 IN (SELECT value FROM json_each(CAST($2 AS TEXT)))`)
 	code = octetLength.ReplaceAllString(code, "length(")
 	code = distinctFrom.ReplaceAllString(code, "IS NOT")
 	code = rewriteUpdateAliases(code)

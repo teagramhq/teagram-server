@@ -28,7 +28,7 @@ func (q *Queries) BumpChannelVersionForAvailableReactions(ctx context.Context, c
 const channelAvailableReactionsByIDs = `-- name: ChannelAvailableReactionsByIDs :many
 SELECT channel_id, mode, reactions, allow_custom, custom_emoji_ids
 FROM channel_available_reactions
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), channel_id)
+WHERE channel_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)))
 ORDER BY channel_id;
 
 `
@@ -70,7 +70,7 @@ JOIN channel_messages AS message
 JOIN channels AS channel ON channel.id = message.channel_id
 WHERE reaction.channel_id = CAST(?1 AS INTEGER)
   AND reaction.reactor_id = CAST(?2 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?3 AS TEXT), reaction.local_id)
+  AND reaction.local_id IN (SELECT value FROM json_each(CAST(?3 AS TEXT)))
   AND message.action_type = 0
   AND message.deleted = false
   AND (message.expires_at IS NULL OR message.expires_at > sqlite_now_unix_micros())
@@ -124,7 +124,7 @@ JOIN channel_messages AS message
 JOIN channels AS channel
   ON channel.id = message.channel_id
 WHERE reaction.channel_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), reaction.local_id)
+  AND reaction.local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND message.action_type = 0
   AND message.deleted = false
   AND (message.expires_at IS NULL OR message.expires_at > sqlite_now_unix_micros())
@@ -262,7 +262,7 @@ func (q *Queries) DeleteChannelMessageReaction(ctx context.Context, arg DeleteCh
 const deleteChannelMessageReactions = `-- name: DeleteChannelMessageReactions :exec
 DELETE FROM channel_message_reactions
 WHERE channel_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), local_id);
+  AND local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)));
 
 `
 

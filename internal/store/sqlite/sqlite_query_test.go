@@ -1,0 +1,131 @@
+package sqlite_test
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
+	"github.com/teagramhq/teagram-server/internal/store/sqlite"
+)
+
+func openStickerQueryTestDB(t *testing.T) *sqlite.DB {
+	t.Helper()
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "sticker-queries.db"), key, sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	return db
+}
+
+func execStickerQueryFixture(t *testing.T, db *sqlite.DB, query string, args ...any) {
+	t.Helper()
+	if _, err := db.ExecContext(context.Background(), query, args...); err != nil {
+		t.Fatalf("execute SQLite sticker query fixture: %v", err)
+	}
+}
+
+func TestSQLiteEncodedStickerSearchSupportsSeparatorSubstrings(t *testing.T) {
+	db := openStickerQueryTestDB(t)
+	ctx := context.Background()
+	execStickerQueryFixture(t, db, `INSERT INTO users (id, kind) VALUES (1, 'bot')`)
+	execStickerQueryFixture(t, db, `
+		INSERT INTO user_created_sticker_sets (id, access_hash, creator_id, title, short_name, kind, item_count, is_live)
+		VALUES (1, 91, 1, 'winter.+collection', 'wintercollection', 'regular', 1, 1)
+	`)
+
+	got, err := dbsqlite.New(db).UserCreatedStickerSetSearchCandidatesByEncodedSubstring(ctx, ".+")
+	if err != nil {
+		t.Fatalf("search sticker sets for a separator substring: %v", err)
+	}
+	want := []dbsqlite.UserCreatedStickerSetSearchCandidatesByEncodedSubstringRow{{ID: 1, AccessHash: 91}}
+	if len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("separator search candidates = %#v, want %#v", got, want)
+	}
+}
+
+func TestSQLiteBlockedStickerQueryAcceptsByteArrayParameters(t *testing.T) {
+	db := openStickerQueryTestDB(t)
+	ctx := context.Background()
+	hash := []byte("0123456789abcdef0123456789abcdef")
+	execStickerQueryFixture(t, db, `INSERT INTO users (id, kind) VALUES (1, 'bot')`)
+	execStickerQueryFixture(t, db, `
+		INSERT INTO files (id, uploader_id, access_hash, size, mime_type, file_name)
+		VALUES (1, 1, 92, 0, 'image/webp', 'sticker.webp')
+	`)
+	execStickerQueryFixture(t, db, `
+		INSERT INTO user_created_sticker_sets (id, access_hash, creator_id, title, short_name, kind, item_count, is_live)
+		VALUES (1, 93, 1, 'taken down set', 'takendownset', 'regular', 1, 0)
+	`)
+	execStickerQueryFixture(t, db, `
+		INSERT INTO user_created_sticker_set_items (set_id, "position", file_id, emoji, format, width, height, content_sha256)
+		VALUES (1, 0, 1, '🙂', 'WEBP', 1, 1, ?)
+	`, hash)
+	execStickerQueryFixture(t, db, `
+		INSERT INTO admin_sticker_set_events (id, action, set_id, set_title, set_short_name, reason, session_fingerprint)
+		VALUES (1, 'takedown', 1, 'taken down set', 'takendownset', 'review fixture', ?)
+	`, make([]byte, 32))
+
+	queries := dbsqlite.New(db)
+	got, err := queries.UserStickerBlockedContentExists(ctx, [][]byte{hash})
+	if err != nil {
+		t.Fatalf("check sticker blocked-content hash: %v", err)
+	}
+	if !got {
+		t.Fatal("blocked-content query did not match the stored SHA-256")
+	}
+	got, err = queries.UserStickerBlockedContentExists(ctx, [][]byte{[]byte("abcdef0123456789abcdef0123456789")})
+	if err != nil {
+		t.Fatalf("check nonmatching sticker blocked-content hash: %v", err)
+	}
+	if got {
+		t.Fatal("blocked-content query matched an absent SHA-256")
+	}
+}
+
+func TestSQLiteByteArrayMembershipUsesContentHashIndex(t *testing.T) {
+	db := openStickerQueryTestDB(t)
+	rows, err := db.QueryContext(context.Background(), `
+		EXPLAIN QUERY PLAN
+		SELECT 1
+		FROM user_created_sticker_set_items AS i
+		WHERE i.content_sha256 IN (
+			SELECT sqlite_blob_from_base64(value)
+			FROM json_each(CAST(? AS TEXT))
+		)
+	`, [][]byte{[]byte("0123456789abcdef0123456789abcdef")})
+	if err != nil {
+		t.Fatalf("explain byte-array membership: %v", err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Errorf("close byte-array membership plan rows: %v", err)
+		}
+	}()
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			t.Fatalf("scan byte-array membership plan: %v", err)
+		}
+		plan.WriteString(detail)
+		plan.WriteByte('\n')
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read byte-array membership plan: %v", err)
+	}
+	if !strings.Contains(plan.String(), "user_created_sticker_set_items_content_sha256_idx") {
+		t.Fatalf("byte-array membership does not use the content SHA-256 index:\n%s", plan.String())
+	}
+}

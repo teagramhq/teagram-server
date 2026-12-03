@@ -13,7 +13,7 @@ const channelPollMessageLocalIDs = `-- name: ChannelPollMessageLocalIDs :many
 SELECT local_id
 FROM channel_poll_messages
 WHERE channel_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), local_id)
+  AND local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 ORDER BY local_id;
 
 `

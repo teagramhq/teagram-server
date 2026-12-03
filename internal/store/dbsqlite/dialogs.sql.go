@@ -143,7 +143,7 @@ WITH covered AS (
       AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
       AND m.local_id > CAST(?4 AS INTEGER)
       AND m.local_id <= CAST(?5 AS INTEGER)
-      AND sqlite_json_array_contains(CAST(?6 AS TEXT), m.from_id)
+      AND m.from_id IN (SELECT value FROM json_each(CAST(?6 AS TEXT)))
 )
 SELECT covered.from_id AS sender_id, CAST(MAX(sender.local_id) AS INTEGER) AS max_id
 FROM covered

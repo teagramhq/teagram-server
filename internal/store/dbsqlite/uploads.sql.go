@@ -193,7 +193,7 @@ func (q *Queries) FileOutstandingBytes(ctx context.Context, arg FileOutstandingB
 
 const livePartKeys = `-- name: LivePartKeys :many
 SELECT blob_key FROM upload_parts
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), blob_key);
+WHERE blob_key IN (SELECT value FROM json_each(CAST(?1 AS TEXT)));
 
 
 

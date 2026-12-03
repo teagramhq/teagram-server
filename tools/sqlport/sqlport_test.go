@@ -195,12 +195,12 @@ func TestRewriteQueryUsesSQLitePostgresGreatestAndLeastFunctions(t *testing.T) {
 	}
 }
 
-func TestRewriteQueryEncodesArrayMembershipWithSQLiteFunction(t *testing.T) {
+func TestRewriteQueryUsesIndexableJSONEachArrayMembership(t *testing.T) {
 	got, err := rewriteQuery("UsersByIDs", `SELECT id FROM users WHERE id = ANY($2::bigint[]) AND kind = $1`)
 	if err != nil {
 		t.Fatalf("rewrite query: %v", err)
 	}
-	want := `SELECT id FROM users WHERE sqlite_json_array_contains(CAST(sqlc.arg(positional_2) AS TEXT), id) AND kind = sqlc.arg(positional_1)`
+	want := `SELECT id FROM users WHERE id IN (SELECT value FROM json_each(CAST(sqlc.arg(positional_2) AS TEXT))) AND kind = sqlc.arg(positional_1)`
 	if got != want {
 		t.Fatalf("rewritten query = %q, want %q", got, want)
 	}
@@ -327,6 +327,7 @@ func TestRewriteQueryMarksPostgresFunctionsPending(t *testing.T) {
 		{"SequenceValue", `SELECT pg_sequence_last_value('x')`, "PostgreSQL function pg_sequence_last_value"},
 		{"IntervalValue", `SELECT make_interval(secs => 1)`, "PostgreSQL date or interval function"},
 		{"CatalogLookup", `SELECT to_regclass('public.users')`, "PostgreSQL function to_regclass"},
+		{"StickerSearchKey", `SELECT public.user_sticker_set_search_key(lower(title))`, "PostgreSQL function user_sticker_set_search_key"},
 	} {
 		_, err := rewriteQuery(query.name, query.sql)
 		var unsupported unsupportedConstructError

@@ -112,7 +112,7 @@ func (q *Queries) OwnedMessageDate(ctx context.Context, arg OwnedMessageDatePara
 const ownedMessagesByLocalIDs = `-- name: OwnedMessagesByLocalIDs :many
 SELECT * FROM messages
 WHERE owner_id = ?1
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), local_id)
+  AND local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND deleted = false
   AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros());
 `

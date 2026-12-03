@@ -52,7 +52,7 @@ func TestOpenRejectsMissingOrWrongLengthKey(t *testing.T) {
 	}
 }
 
-func TestSQLiteJSONArrayContainsPreservesTypesAndEmptyArrays(t *testing.T) {
+func TestSQLiteJSONEachArrayMembershipPreservesTypesAndEmptyArrays(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "array-membership.db"), testKey(), Options{})
 	if err != nil {
 		t.Fatalf("open SQLite database: %v", err)
@@ -65,19 +65,19 @@ func TestSQLiteJSONArrayContainsPreservesTypesAndEmptyArrays(t *testing.T) {
 
 	for _, test := range []struct {
 		name  string
-		array string
+		array any
 		value any
 		want  sql.NullBool
 	}{
-		{name: "64-bit integer", array: `[9007199254740992,9007199254740993]`, value: int64(9007199254740993), want: sql.NullBool{Bool: true, Valid: true}},
-		{name: "distinct 64-bit integer", array: `[9007199254740992,9007199254740993]`, value: int64(9007199254740994), want: sql.NullBool{Bool: false, Valid: true}},
-		{name: "empty", array: `[]`, value: int64(42), want: sql.NullBool{Bool: false, Valid: true}},
-		{name: "text", array: `["alpha","beta"]`, value: "beta", want: sql.NullBool{Bool: true, Valid: true}},
+		{name: "64-bit integer", array: []int64{9_007_199_254_740_992, 9_007_199_254_740_993}, value: int64(9_007_199_254_740_993), want: sql.NullBool{Bool: true, Valid: true}},
+		{name: "distinct 64-bit integer", array: []int64{9_007_199_254_740_992, 9_007_199_254_740_993}, value: int64(9_007_199_254_740_994), want: sql.NullBool{Bool: false, Valid: true}},
+		{name: "empty", array: []int64{}, value: int64(42), want: sql.NullBool{Bool: false, Valid: true}},
+		{name: "text", array: []string{"alpha", "beta"}, value: "beta", want: sql.NullBool{Bool: true, Valid: true}},
 		{name: "null element", array: `[null,1]`, value: int64(2), want: sql.NullBool{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var got sql.NullBool
-			if err := db.QueryRowContext(context.Background(), `SELECT sqlite_json_array_contains(?, ?)`, test.array, test.value).Scan(&got); err != nil {
+			if err := db.QueryRowContext(context.Background(), `SELECT ? IN (SELECT value FROM json_each(CAST(? AS TEXT)))`, test.value, test.array).Scan(&got); err != nil {
 				t.Fatalf("query array membership: %v", err)
 			}
 			if got != test.want {
@@ -95,6 +95,7 @@ func TestSQLiteArgsEncodeArrayJSONAndPostgresTimestamps(t *testing.T) {
 		[]int16{1, 2},
 		[]string{"first", "second"},
 		[]bool{true, false},
+		[][]byte{{0x01, 0x02}, {0xff}},
 		pgtype.Timestamptz{Time: when, Valid: true},
 		pgtype.Timestamptz{},
 	})
@@ -104,6 +105,7 @@ func TestSQLiteArgsEncodeArrayJSONAndPostgresTimestamps(t *testing.T) {
 		`[1,2]`,
 		`["first","second"]`,
 		`[true,false]`,
+		`["AQI=","/w=="]`,
 		when.UnixMicro(),
 		nil,
 	}

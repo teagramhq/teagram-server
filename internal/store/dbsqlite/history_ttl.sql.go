@@ -54,7 +54,7 @@ const expiredMessageCopyRowsForDelete = `-- name: ExpiredMessageCopyRowsForDelet
 SELECT message.owner_id, message.local_id, message.peer_type, message.peer_id
 FROM messages AS message
 WHERE message.owner_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), message.local_id)
+  AND message.local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
   AND message.deleted = false
   AND message.expires_at <= sqlite_now_unix_micros()
 ORDER BY message.local_id;

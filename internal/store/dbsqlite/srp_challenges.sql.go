@@ -38,7 +38,7 @@ func (q *Queries) ConsumeSRPChallenge(ctx context.Context, arg ConsumeSRPChallen
 
 const deleteSRPChallengesForAuthKeys = `-- name: DeleteSRPChallengesForAuthKeys :execrows
 DELETE FROM srp_challenges
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), auth_key_id);
+WHERE auth_key_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)));
 
 `
 

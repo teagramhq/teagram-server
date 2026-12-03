@@ -39,7 +39,7 @@ LEFT JOIN user_contacts AS reverse
   ON reverse.owner_id = uc.contact_id
  AND reverse.contact_id = uc.owner_id
 WHERE uc.owner_id = ?1
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), uc.contact_id)
+  AND uc.contact_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 ORDER BY uc.contact_id;
 `
 
@@ -109,7 +109,7 @@ func (q *Queries) DeleteContact(ctx context.Context, arg DeleteContactParams) (i
 const deleteContacts = `-- name: DeleteContacts :execrows
 DELETE FROM user_contacts
 WHERE owner_id = ?1
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), contact_id);
+  AND contact_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)));
 
 `
 

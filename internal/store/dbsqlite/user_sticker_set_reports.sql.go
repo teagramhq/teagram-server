@@ -122,7 +122,7 @@ func (q *Queries) InsertUserStickerSetReport(ctx context.Context, arg InsertUser
 
 const lockLiveUserStickerSetReportTargets = `-- name: LockLiveUserStickerSetReportTargets :many
 SELECT id FROM user_created_sticker_sets
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), id) AND is_live = true
+WHERE id IN (SELECT value FROM json_each(CAST(?1 AS TEXT))) AND is_live = true
 ORDER BY id;
 
 `

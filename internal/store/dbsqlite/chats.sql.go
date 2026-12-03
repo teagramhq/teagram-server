@@ -55,7 +55,7 @@ SELECT participant.chat_id, CAST(COALESCE(description.about, '') AS TEXT) AS abo
 FROM chat_participants AS participant
 LEFT JOIN chat_about AS description ON description.chat_id = participant.chat_id
 WHERE participant.user_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), participant.chat_id)
+  AND participant.chat_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 ORDER BY participant.chat_id;
 
 `
@@ -133,7 +133,7 @@ func (q *Queries) ChatAdminEventRecipientsByEvent(ctx context.Context, eventID i
 
 const chatAdminEventsByIDs = `-- name: ChatAdminEventsByIDs :many
 SELECT * FROM chat_admin_events
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), id)
+WHERE id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)))
 ORDER BY id;
 
 
@@ -238,7 +238,7 @@ func (q *Queries) ChatAdminSnapshotsForMember(ctx context.Context, arg ChatAdmin
 const chatAvailableReactionsByIDs = `-- name: ChatAvailableReactionsByIDs :many
 SELECT chat_id, mode, reactions, allow_custom, custom_emoji_ids
 FROM chat_available_reactions
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), chat_id)
+WHERE chat_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)))
 ORDER BY chat_id;
 
 `
@@ -330,7 +330,7 @@ func (q *Queries) ChatByIDForUpdate(ctx context.Context, id int64) (Chat, error)
 const chatParticipantCountsByChatIDs = `-- name: ChatParticipantCountsByChatIDs :many
 SELECT chat_id, CAST(count(*) AS INTEGER) AS participant_count
 FROM chat_participants
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), chat_id)
+WHERE chat_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)))
 GROUP BY chat_id
 ORDER BY chat_id;
 
@@ -698,7 +698,7 @@ const chatsByIDsForMember = `-- name: ChatsByIDsForMember :many
 SELECT c.* FROM chats c
 JOIN chat_participants p ON p.chat_id = c.id
 WHERE p.user_id = CAST(?1 AS INTEGER)
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), c.id)
+  AND c.id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 ORDER BY c.id;
 
 `
@@ -820,7 +820,7 @@ func (q *Queries) DeleteChatAbout(ctx context.Context, chatID int64) (int64, err
 const deleteChatAdminStateMarkersByEventIDs = `-- name: DeleteChatAdminStateMarkersByEventIDs :exec
 DELETE FROM chat_admin_state_markers
 WHERE owner_id = ?1
-  AND sqlite_json_array_contains(CAST(?2 AS TEXT), event_id);
+  AND event_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)));
 
 `
 

@@ -66,7 +66,7 @@ FROM profile_photo_state s
 JOIN users u ON u.id = s.user_id
 JOIN user_photos up ON up.user_id = s.user_id AND up.file_id = s.current_file_id
 JOIN files f ON f.id = up.file_id AND f.uploader_id = up.user_id
-WHERE sqlite_json_array_contains(CAST(?1 AS TEXT), s.user_id)
+WHERE s.user_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)))
   AND s.current_file_id IS NOT NULL
   AND f.stored = true
   AND f.media_kind = 'photo'
