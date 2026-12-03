@@ -1283,8 +1283,10 @@ if [[ ! -r "$runtime_file" ]] ||
   printf 'runtime sampler did not pair the sub-threshold max-current row\n' >&2
   exit 1
 fi
+expected_peak_runtime_timestamp=$(jq -er '.runtime.sample_unix_nano' "$runtime_file")
+expected_peak_cgroup_sample=$(jq -er '.cgroup_sample' "$runtime_file")
 # The peak was paired with the in-flight runtime sample. A later lower current
-# must not trigger a flush that relabels that runtime sample.
+# must not replace the persisted pair. A nearer low-current history row is valid.
 printf '2800000\n' >"$runtime_cgroup/memory.current"
 printf '101\n102\n103\n' >"$runtime_cgroup/cgroup.procs"
 rm -f -- "$proc_root/105/status"
@@ -1301,8 +1303,6 @@ touch "$runtime_stop"
 wait "$runtime_sampler_pid"
 runtime_sampler_pid=
 final_runtime_timestamp=$(jq -er '.runtime.sample_unix_nano' "$runtime_file")
-final_aligned_sample=$(lima_memory_nearest_cgroup_sample "$runtime_prefix-history" "$final_runtime_timestamp")
-IFS='|' read -r _ final_sample_current _ <<<"$final_aligned_sample"
 if [[ -e "$runtime_error" ]]; then
   cat "$runtime_error" >&2
   exit 1
@@ -1313,12 +1313,14 @@ peak_request_count=$(wc -l <"$runtime_request_samples")
 last_peak_request_timestamp=$(awk -F'|' -v count="$peak_request_count" '$1 == count { print $2 }' \
   "$runtime_request_samples")
 if [[ -z "$runtime_metrics" ||
-  $(jq -r '.sample_unix_nano' <<<"$runtime_metrics") != "$last_peak_request_timestamp" ]] ||
+  "$final_runtime_timestamp" != "$expected_peak_runtime_timestamp" ||
+  "$final_runtime_timestamp" != "$last_peak_request_timestamp" ]] ||
   ! IFS='|' read -r _ paired_current _ <<<"$paired_sample" ||
-  [[ "$paired_current" != 3150000 || "$final_sample_current" != 3150000 || $peak_request_count -lt 2 ]]; then
-  printf 'runtime flush relabeled a later cgroup sample: metrics=%s cgroup_sample=%s request_count=%s request_timestamp=%s final_sample_current=%s\n' \
-    "$runtime_metrics" "$paired_sample" "$peak_request_count" "$last_peak_request_timestamp" \
-    "$final_sample_current" >&2
+  [[ "$paired_current" != 3150000 || "$paired_sample" != "$expected_peak_cgroup_sample" ||
+    $peak_request_count -lt 2 ]]; then
+  printf 'runtime flush replaced the persisted high-water pair: metrics=%s cgroup_sample=%s expected_cgroup_sample=%s request_count=%s request_timestamp=%s expected_runtime_timestamp=%s\n' \
+    "$runtime_metrics" "$paired_sample" "$expected_peak_cgroup_sample" "$peak_request_count" \
+    "$last_peak_request_timestamp" "$expected_peak_runtime_timestamp" >&2
   exit 1
 fi
 

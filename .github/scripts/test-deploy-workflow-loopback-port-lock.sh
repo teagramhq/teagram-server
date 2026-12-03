@@ -129,6 +129,7 @@ MOCK_XARGS
 chmod 0755 "$shim_dir/xargs"
 
 TMPDIR="$tmp_dir" \
+  DEPLOY_CHECK_TEST_SKIP_IDLE_FIXTURE=1 \
   PATH="$shim_dir:$PATH" \
   LOCK_TEST_RUNNER="$runner" \
   LOCK_TEST_DIR="$tmp_dir" \
@@ -154,6 +155,15 @@ if ! wait "$pool_pid"; then
   exit 1
 fi
 pool_pid=
+
+grep -Fq 'Skipping the idle-runner Lima fixture in the nested test runner' "$tmp_dir/pool.log" || {
+  printf 'nested loopback-lock runner did not report isolating the idle-only Lima fixture\n' >&2
+  exit 1
+}
+if grep -Fq '===== Idle-runner Lima process snapshot fixture =====' "$tmp_dir/pool.log"; then
+  printf 'nested loopback-lock runner executed the idle-only Lima fixture inside the worker pool\n' >&2
+  exit 1
+fi
 
 [[ -e $tmp_dir/worker-5-entered ]] || {
   printf 'worker 5 did not enter the fixture after worker 3 released the lock\n' >&2

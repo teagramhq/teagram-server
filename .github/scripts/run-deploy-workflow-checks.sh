@@ -660,34 +660,38 @@ if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
   } >> "$GITHUB_STEP_SUMMARY"
 fi
 
-# This fixture validates 10 ms sampling while runtime requests are blocked.
-# Run it alone after the pool so worker contention cannot distort that timing assertion.
-printf '\n===== Idle-runner Lima process snapshot fixture =====\n'
-idle_fixture_started_ns=$(date +%s%N)
-idle_fixture_status=0
-if bash .github/scripts/test-lima-memory-process-snapshot.sh; then
-  idle_fixture_result=passed
+if [[ ${DEPLOY_CHECK_TEST_SKIP_IDLE_FIXTURE:-0} == 1 ]]; then
+  printf '\nSkipping the idle-runner Lima fixture in the nested test runner; the top-level runner executes it after the pool.\n'
 else
-  idle_fixture_status=$?
-  idle_fixture_result=failed
-  pool_failed=1
-fi
-idle_fixture_finished_ns=$(date +%s%N)
-idle_fixture_elapsed_ms=$(((idle_fixture_finished_ns - idle_fixture_started_ns) / 1000000))
-if [[ $idle_fixture_status == 0 ]]; then
-  printf 'PASS: Idle-runner Lima process snapshot fixture (%s)\n' \
-    "$(format_duration "$idle_fixture_elapsed_ms")"
-else
-  printf 'FAILED: Idle-runner Lima process snapshot fixture (exit %s, %s)\n' \
-    "$idle_fixture_status" "$(format_duration "$idle_fixture_elapsed_ms")"
-fi
-if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
-  {
-    printf '\n### Idle-runner deploy workflow check\n\n'
-    printf '| Check | Runtime | Result |\n| --- | ---: | --- |\n'
-    printf '| Lima process snapshot fixture | %s | %s |\n' \
-      "$(format_duration "$idle_fixture_elapsed_ms")" "$idle_fixture_result"
-  } >> "$GITHUB_STEP_SUMMARY"
+  # This fixture validates 10 ms sampling while runtime requests are blocked.
+  # Run it alone after the pool so worker contention cannot distort that timing assertion.
+  printf '\n===== Idle-runner Lima process snapshot fixture =====\n'
+  idle_fixture_started_ns=$(date +%s%N)
+  idle_fixture_status=0
+  if bash .github/scripts/test-lima-memory-process-snapshot.sh; then
+    idle_fixture_result=passed
+  else
+    idle_fixture_status=$?
+    idle_fixture_result=failed
+    pool_failed=1
+  fi
+  idle_fixture_finished_ns=$(date +%s%N)
+  idle_fixture_elapsed_ms=$(((idle_fixture_finished_ns - idle_fixture_started_ns) / 1000000))
+  if [[ $idle_fixture_status == 0 ]]; then
+    printf 'PASS: Idle-runner Lima process snapshot fixture (%s)\n' \
+      "$(format_duration "$idle_fixture_elapsed_ms")"
+  else
+    printf 'FAILED: Idle-runner Lima process snapshot fixture (exit %s, %s)\n' \
+      "$idle_fixture_status" "$(format_duration "$idle_fixture_elapsed_ms")"
+  fi
+  if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+    {
+      printf '\n### Idle-runner deploy workflow check\n\n'
+      printf '| Check | Runtime | Result |\n| --- | ---: | --- |\n'
+      printf '| Lima process snapshot fixture | %s | %s |\n' \
+        "$(format_duration "$idle_fixture_elapsed_ms")" "$idle_fixture_result"
+    } >> "$GITHUB_STEP_SUMMARY"
+  fi
 fi
 
 exit "$pool_failed"
