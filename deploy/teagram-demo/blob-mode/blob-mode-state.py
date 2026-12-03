@@ -43,6 +43,7 @@ REPORT_LOSS_ATTESTATION_PREFIX = "teagramd-blob-mode-report-loss-attestation-"
 REPORT_LOSS_ARCHIVE_MANIFEST = "teagramd-blob-mode-report-loss-archive-manifest.json"
 REPORT_LOSS_CENSUS_MANIFEST = "teagramd-blob-mode-report-loss-census-manifest.json"
 STACK_MOVE_OUTCOME = "stack-moved-local"
+LIMA_BLOB_BIND_PREFIX = "lima-bind:"
 STACK_MOVE_SOURCE_VOLUMES = {
     "tgblobs": "telegram-server_tgblobs",
     "rustfsdata": "telegram-server_rustfsdata",
@@ -347,6 +348,48 @@ def runtime_blob_targets(service: object, layout: dict[str, str] | None = None) 
     return targets
 
 
+def lima_blob_storage_id(source: str) -> str:
+    if not isinstance(source, str) or not pathlib.Path(source).is_absolute():
+        reject("compose-blob-bind")
+    canonical_source = os.path.realpath(source)
+    return LIMA_BLOB_BIND_PREFIX + hashlib.sha256(canonical_source.encode("utf-8")).hexdigest()
+
+
+def lima_blob_bind_source(compose: dict[str, object]) -> str | None:
+    services = compose.get("services")
+    if not isinstance(services, dict):
+        reject("compose-shape")
+    mounts = []
+    for name in sorted(services):
+        service = services.get(name)
+        if not isinstance(service, dict):
+            reject("compose-service")
+        raw_mounts = service.get("volumes", [])
+        if not isinstance(raw_mounts, list):
+            reject("compose-mounts")
+        for mount in raw_mounts:
+            if not isinstance(mount, dict):
+                reject("compose-mount")
+            if mount.get("target") in runtime_blob_targets(name):
+                mounts.append(mount)
+    bind_mounts = [mount for mount in mounts if mount.get("type") == "bind"]
+    if not bind_mounts:
+        return None
+    if len(bind_mounts) != len(mounts):
+        reject("compose-blob-mount")
+    sources = set()
+    for mount in bind_mounts:
+        source = mount.get("source")
+        if mount.get("read_only") is True:
+            reject("compose-blob-mount")
+        if not isinstance(source, str) or not pathlib.Path(source).is_absolute():
+            reject("compose-blob-bind")
+        sources.add(os.path.realpath(source))
+    if len(sources) != 1:
+        reject("compose-blob-bind")
+    return sources.pop()
+
+
 def is_runtime_service(service: object) -> bool:
     return runtime_layout(service) is not None
 
@@ -530,6 +573,11 @@ def resolved_volumes(compose: dict[str, object]) -> dict[str, str | None]:
     )
     result: dict[str, str] = {}
     for key in ("tgblobs", "rustfsdata"):
+        if key == "tgblobs":
+            bind_source = lima_blob_bind_source(compose)
+            if bind_source is not None:
+                result[key] = lima_blob_storage_id(bind_source)
+                continue
         item = raw.get(blob_volume_key if key == "tgblobs" else key)
         if key == "rustfsdata" and item is None:
             result[key] = None
@@ -579,11 +627,17 @@ def service_mounts(
             mode_mounts.append({"type": kind, "source": source, "target": target, "read_only": read_only})
         if target in blob_targets:
             volume_key = "local_tgblobs" if service_name == "local-teagramd" else "tgblobs"
-            if kind != "volume" or source != volume_key:
+            if kind == "volume" and source == volume_key:
+                storage_id = volumes["tgblobs"]
+            elif kind == "bind" and volumes["tgblobs"].startswith(LIMA_BLOB_BIND_PREFIX):
+                if lima_blob_storage_id(source) != volumes["tgblobs"]:
+                    reject("compose-blob-bind")
+                storage_id = volumes["tgblobs"]
+            else:
                 reject("compose-blob-mount")
             blob_mounts.append({
                 "type": kind,
-                "source": volumes["tgblobs"],
+                "source": storage_id,
                 "target": target,
                 "read_only": read_only,
             })
@@ -1798,6 +1852,9 @@ def validate_report(
         if report.get("schema") != REPORT_SCHEMA:
             reject("report-schema")
         inspection_kind = report.get("inspection_kind")
+        if inspection_kind == "lima-first-start":
+            validate_lima_initial_report(report, record)
+            return True
         if (
             inspection_kind not in ("unguarded-local-baseline", "unguarded-local-baseline-to-pinned-target")
             or type(report.get("generation")) is not int
@@ -1949,6 +2006,85 @@ def private_report_bytes(path: pathlib.Path) -> bytes:
         return path.read_bytes()
     except OSError:
         reject("report-attestation-evidence")
+
+
+def validate_lima_initial_report(report: dict[str, object], record: dict[str, object]) -> None:
+    if set(report) != {
+        "schema", "generation", "transition_id", "outcome", "inspection_kind",
+        "journal_entries", "backend", "lima", "target",
+    }:
+        reject("lima-initial-report")
+    lima = report.get("lima")
+    target = report.get("target")
+    if (
+        not isinstance(lima, dict)
+        or set(lima) != {"blob_source"}
+        or not isinstance(target, dict)
+        or set(target) != {"source", "artifact_sha256", "compose"}
+        or target.get("source") != "rendered-lima-compose"
+        or not digest(target.get("artifact_sha256"))
+        or type(report.get("generation")) is not int
+        or report.get("generation") != 1
+        or type(report.get("journal_entries")) is not int
+        or report.get("journal_entries") != 0
+        or report.get("backend") != record.get("backend")
+    ):
+        reject("lima-initial-report")
+    blob_source = lima.get("blob_source")
+    if (
+        not isinstance(blob_source, str)
+        or not pathlib.Path(blob_source).is_absolute()
+        or os.path.realpath(blob_source) != blob_source
+    ):
+        reject("lima-initial-report")
+    storage_id = LIMA_BLOB_BIND_PREFIX + hashlib.sha256(blob_source.encode("utf-8")).hexdigest()
+    volumes = record.get("volumes")
+    if (
+        not isinstance(volumes, dict)
+        or volumes.get("tgblobs") != storage_id
+        or volumes.get("rustfsdata") is not None
+    ):
+        reject("lima-initial-report")
+    compose = target.get("compose")
+    if not isinstance(compose, dict):
+        reject("lima-initial-report")
+    mode_source = compose.get("mode_source")
+    services = compose.get("services")
+    rendered_volumes = compose.get("volumes")
+    if (
+        not isinstance(mode_source, str)
+        or not pathlib.Path(mode_source).is_absolute()
+        or pathlib.Path(mode_source).name != "blob-mode"
+        or pathlib.Path(mode_source).parent.name != ".state"
+        or not isinstance(services, list)
+        or not services
+        or not isinstance(rendered_volumes, dict)
+        or rendered_volumes.get("tgblobs") != storage_id
+        or rendered_volumes.get("rustfsdata") is not None
+    ):
+        reject("lima-initial-report")
+    names = set()
+    for service in services:
+        if not isinstance(service, dict):
+            reject("lima-initial-report")
+        name = service.get("name")
+        layout = runtime_layout(name)
+        if (
+            layout is None
+            or name in names
+            or service.get("backend") != record.get("backend")
+            or service.get("blob_mode_mounts") != guarded_mode_mounts(name, mode_source)
+            or service.get("tgblobs_mounts") != [{
+                "type": "bind",
+                "source": storage_id,
+                "target": layout["blobs"],
+                "read_only": False,
+            }]
+        ):
+            reject("lima-initial-report")
+        names.add(name)
+    if "teagramd" not in names:
+        reject("lima-initial-report")
 
 
 def read_report_loss_attestation(report_root: pathlib.Path) -> tuple[dict[str, object], bytes] | None:
@@ -2835,6 +2971,109 @@ def preflight_initial_local(args: argparse.Namespace) -> None:
     )
 
 
+def initialize_lima(args: argparse.Namespace) -> None:
+    require_runner_lock(args.lock_path)
+    state_dir = args.state_dir
+    validate_state_parent(state_dir)
+    if state_dir.is_symlink():
+        reject("state-symlink")
+    mode_path = state_dir / "mode.json"
+    if mode_path.exists() or mode_path.is_symlink():
+        record = current_authority(state_dir, args.report_root)
+        print(
+            f"blob_mode=valid outcome={record['outcome']} "
+            f"generation={record['generation']} transition_id={record['transition_id']}"
+        )
+        return
+    journal = state_dir / "journal"
+    if journal.exists() or journal.is_symlink():
+        reject("journal-without-mode")
+    if state_dir.exists():
+        file_stat(state_dir, stat.S_IFDIR)
+        try:
+            if list(state_dir.iterdir()):
+                reject("state-already-exists")
+        except OSError:
+            reject("state-unavailable")
+
+    file_stat(args.rendered_compose, stat.S_IFREG, 0o600)
+    compose = read_json(args.rendered_compose)
+    if not isinstance(compose, dict):
+        reject("compose-shape")
+    inventory = compose_inventory(compose, args.checkout)
+    blob_source = lima_blob_bind_source(compose)
+    if blob_source is None:
+        reject("lima-blob-bind-missing")
+    source_path = pathlib.Path(blob_source)
+    try:
+        source_info = source_path.lstat()
+    except OSError:
+        reject("lima-blob-source-unavailable")
+    if not stat.S_ISDIR(source_info.st_mode) or stat.S_ISLNK(source_info.st_mode):
+        reject("lima-blob-source-invalid")
+    if os.path.realpath(blob_source) != blob_source:
+        reject("lima-blob-source-invalid")
+
+    try:
+        artifact_info = args.compose_artifact.lstat()
+        if not stat.S_ISREG(artifact_info.st_mode) or stat.S_ISLNK(artifact_info.st_mode):
+            reject("lima-compose-artifact-invalid")
+        artifact_sha256 = hashlib.sha256(args.compose_artifact.read_bytes()).hexdigest()
+    except OSError:
+        reject("lima-compose-artifact-unavailable")
+
+    transition_id = str(uuid.uuid4())
+    backend = {"kind": "local", "dir": BLOB_TARGET}
+    storage_id = lima_blob_storage_id(blob_source)
+    report = {
+        "schema": REPORT_SCHEMA,
+        "generation": 1,
+        "transition_id": transition_id,
+        "outcome": "initial-local",
+        "backend": backend,
+        "inspection_kind": "lima-first-start",
+        "journal_entries": 0,
+        "lima": {"blob_source": blob_source},
+        "target": {
+            "source": "rendered-lima-compose",
+            "artifact_sha256": artifact_sha256,
+            "compose": inventory,
+        },
+    }
+    record = {
+        "schema": SCHEMA,
+        "generation": 1,
+        "transition_id": transition_id,
+        "supersedes": None,
+        "outcome": "initial-local",
+        "backend": backend,
+        "volumes": {"tgblobs": storage_id, "rustfsdata": None},
+        "evidence": {"report_sha256": "0" * 64},
+        "published_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+    }
+    validate_lima_initial_report(report, record)
+    report_bytes = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    record["evidence"]["report_sha256"] = hashlib.sha256(report_bytes).hexdigest()
+    record_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(record_bytes) > 4096:
+        reject("record-oversize")
+
+    secure_state_parent(state_dir)
+    secure_dir(args.report_root.parent, create=True, mode=0o755)
+    fsync_dir(args.report_root.parent.parent)
+    secure_dir(args.report_root, create=True, mode=0o700)
+    fsync_dir(args.report_root.parent)
+    report_file = report_path(args.report_root, transition_id)
+    write_synced(report_file, report_bytes, 0o600)
+    fsync_dir(args.report_root)
+    atomic_publish_state(state_dir, record_bytes, transition_id)
+    record = current_authority(state_dir, args.report_root)
+    print(
+        f"blob_mode=initialized outcome={record['outcome']} "
+        f"generation={record['generation']} transition_id={record['transition_id']}"
+    )
+
+
 def init_local(args: argparse.Namespace) -> None:
     require_runner_lock(args.lock_path)
     state_dir = args.state_dir
@@ -3248,6 +3487,13 @@ def main() -> int:
     initial = commands.add_parser("initialize-local")
     initial.add_argument("--report-root", type=pathlib.Path, required=True)
     add_initial_local_arguments(initial, include_current=True)
+    lima_initial = commands.add_parser("initialize-lima")
+    lima_initial.add_argument("--state-dir", type=pathlib.Path, required=True)
+    lima_initial.add_argument("--report-root", type=pathlib.Path, required=True)
+    lima_initial.add_argument("--rendered-compose", type=pathlib.Path, required=True)
+    lima_initial.add_argument("--compose-artifact", type=pathlib.Path, required=True)
+    lima_initial.add_argument("--checkout", type=pathlib.Path, required=True)
+    lima_initial.add_argument("--lock-path", type=pathlib.Path, required=True)
     migration = commands.add_parser("migrate-reports")
     migration.add_argument("--state-dir", type=pathlib.Path, required=True)
     migration.add_argument("--old-root", type=pathlib.Path, required=True)
@@ -3279,6 +3525,8 @@ def main() -> int:
             preflight_initial_local(args)
         elif args.command == "initialize-local":
             init_local(args)
+        elif args.command == "initialize-lima":
+            initialize_lima(args)
         else:
             reconcile(args)
     except Reject as error:
