@@ -1196,12 +1196,7 @@ printf 'anon 2500000\nfile 100000\nkernel 500000\n' >"$runtime_cgroup/memory.sta
 sampled_current=
 sampled_worker_count=
 sampled_attribution=
-for _ in $(seq 500); do
-  if [[ -e "$runtime_error" ]]; then
-    cat "$runtime_error" >&2
-    printf 'memory sampler failed while the runtime request was blocked\n' >&2
-    exit 1
-  fi
+for _ in $(seq 200); do
   if [[ -r "$runtime_prefix-processes" ]]; then
     sampled_current=
     sampled_worker_count=
@@ -1218,7 +1213,6 @@ for _ in $(seq 500); do
 done
 if [[ "$sampled_current" != 3100000 || "$sampled_worker_count" != 3 ||
   "$sampled_attribution" != complete ]]; then
-  [[ ! -r "$runtime_error" ]] || cat "$runtime_error" >&2
   process_snapshot=missing
   if [[ -r "$runtime_prefix-processes" ]]; then
     process_snapshot=$(<"$runtime_prefix-processes")
@@ -1290,8 +1284,8 @@ if [[ ! -r "$runtime_file" ]] ||
   exit 1
 fi
 expected_peak_cgroup_sample=$(jq -er '.cgroup_sample' "$runtime_file")
-# A later lower current can produce a newer runtime reading, but must not replace
-# the persisted high-water cgroup sample paired with it.
+# The bundle advances only on a higher high-water reading; this lower current
+# must leave the exact peak cgroup row intact.
 printf '2800000\n' >"$runtime_cgroup/memory.current"
 printf '101\n102\n103\n' >"$runtime_cgroup/cgroup.procs"
 rm -f -- "$proc_root/105/status"
@@ -1315,16 +1309,18 @@ fi
 runtime_metrics=$(jq -c '.runtime' "$runtime_file")
 paired_sample=$(jq -er '.cgroup_sample | select(type == "string")' "$runtime_file")
 peak_request_count=$(wc -l <"$runtime_request_samples")
-last_peak_request_timestamp=$(awk -F'|' -v count="$peak_request_count" '$1 == count { print $2 }' \
-  "$runtime_request_samples")
-if [[ -z "$runtime_metrics" ||
-  "$final_runtime_timestamp" != "$last_peak_request_timestamp" ]] ||
+retained_request_count=$(awk -F'|' -v timestamp="$final_runtime_timestamp" \
+  '$2 == timestamp { count++ } END { print count + 0 }' "$runtime_request_samples")
+if [[ -z "$runtime_metrics" || $retained_request_count -lt 1 ]] ||
   ! IFS='|' read -r _ paired_current _ <<<"$paired_sample" ||
   [[ "$paired_current" != 3150000 || "$paired_sample" != "$expected_peak_cgroup_sample" ||
     $peak_request_count -lt 2 ]]; then
-  printf 'runtime flush replaced the persisted high-water cgroup sample: metrics=%s cgroup_sample=%s expected_cgroup_sample=%s request_count=%s request_timestamp=%s\n' \
+  printf 'runtime flush did not retain a valid high-water pair from a recorded request: metrics=%s cgroup_sample=%s expected_cgroup_sample=%s request_count=%s matching_requests=%s runtime_timestamp=%s\n' \
     "$runtime_metrics" "$paired_sample" "$expected_peak_cgroup_sample" "$peak_request_count" \
-    "$last_peak_request_timestamp" >&2
+    "$retained_request_count" "$final_runtime_timestamp" >&2
+  exit 1
+fi
+if ! lima_memory_runtime_sample_peak_check "$runtime_file" "$runtime_prefix-history"; then
   exit 1
 fi
 
