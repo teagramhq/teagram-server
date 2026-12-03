@@ -18,6 +18,12 @@ esac
   printf 'usage: %s [--reseed|--idle-soak]\n' "${0##*/}" >&2
   exit 2
 }
+if [[ -n ${LIMA_POSTGRES_CAP_MIB:-} ]] && {
+  [[ ! $LIMA_POSTGRES_CAP_MIB =~ ^[1-9][0-9]{0,2}$ ]] || ((LIMA_POSTGRES_CAP_MIB > 200));
+}; then
+  printf 'LIMA_POSTGRES_CAP_MIB must be an integer from 1 through 200\n' >&2
+  exit 2
+fi
 BUSYBOX_IMAGE=${BUSYBOX_IMAGE:-ghcr.io/teagramhq/teagram-server-busybox:1.37@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e}
 PROJECT="teagram-lima-memory-$(date +%s)-$$-${RANDOM}"
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/teagram-lima-memory.XXXXXX")
@@ -274,6 +280,13 @@ services:
         bind:
           create_host_path: false
 YAML
+if [[ -n ${LIMA_POSTGRES_CAP_MIB:-} ]]; then
+  cat >> "$TMP_DIR/override.yaml" <<YAML
+  postgres:
+    mem_limit: ${LIMA_POSTGRES_CAP_MIB}m
+    memswap_limit: ${LIMA_POSTGRES_CAP_MIB}m
+YAML
+fi
 COMPOSE_READY=1
 # Resolve the image after applying the selected registry fallback.
 POSTGRES_IMAGE=$(compose config --format json | jq -er '.services.postgres.image') || {
@@ -562,6 +575,7 @@ cat > "$REPORT_FILE" <<REPORT
 Lima full-stack cgroup memory report
 revision=${TEAGRAMD_SOURCE_REVISION:-$(git -C "$REPO_ROOT" rev-parse HEAD)}
 mode=$MODE
+postgres_cap_override_mib=${LIMA_POSTGRES_CAP_MIB:-compose}
 project=$PROJECT
 REPORT
 chmod 0644 "$REPORT_FILE"

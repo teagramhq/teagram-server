@@ -3796,6 +3796,54 @@ jobs:
           test "$revision" = "$TEAGRAMD_SOURCE_REVISION" \
             || { echo "Compose image revision label is '$revision'"; exit 1; }
 
+      - name: Diagnose the historical seed stall at 49 MiB
+        if: ${{ github.event_name == 'pull_request' }}
+        timeout-minutes: 15
+        env:
+          LIMA_STARTUP_MEMORY_REPORT: ${{ runner.temp }}/lima-49m-diagnostic.txt
+          LIMA_POSTGRES_CAP_MIB: "49"
+        run: |
+          status=0
+          if sudo -n env "PATH=$PATH" \
+            "TEAGRAM_COMPOSE_HUB_FALLBACK_FILE=${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" \
+            BUSYBOX_IMAGE="$BUSYBOX_IMAGE" \
+            LIMA_POSTGRES_CAP_MIB="$LIMA_POSTGRES_CAP_MIB" \
+            LIMA_STARTUP_MEMORY_REPORT="$LIMA_STARTUP_MEMORY_REPORT" \
+            TEAGRAMD_SOURCE_REVISION="$TEAGRAMD_SOURCE_REVISION" \
+            bash deploy/teagram-demo/lima/test-startup-memory.sh --reseed; then
+            printf '49 MiB diagnostic completed without reproducing the seed failure\n' >&2
+            exit 1
+          else
+            status=$?
+          fi
+          if [[ ! -s "$LIMA_STARTUP_MEMORY_REPORT" ]] ||
+            ! grep -Fq 'seed-postgres-oom-kill' "$LIMA_STARTUP_MEMORY_REPORT"; then
+            printf '49 MiB diagnostic did not record a PostgreSQL backend OOM kill (exit %s)\n' "$status" >&2
+            [[ ! -f "$LIMA_STARTUP_MEMORY_REPORT" ]] || cat "$LIMA_STARTUP_MEMORY_REPORT" >&2
+            exit 1
+          fi
+          printf 'Reproduced PostgreSQL backend OOM during demo-seed at 49 MiB (exit %s)\n' "$status"
+
+      - name: Add 49 MiB seed diagnostic to the job summary
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        run: |
+          if [[ -f "$RUNNER_TEMP/lima-49m-diagnostic.txt" ]]; then
+            {
+              printf '%s\n\n' '## Lima 49 MiB seed diagnostic' '```text'
+              cat "$RUNNER_TEMP/lima-49m-diagnostic.txt"
+              printf '%s\n' '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload 49 MiB seed diagnostic
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: lima-seed-diagnostic-49m
+          path: ${{ runner.temp }}/lima-49m-diagnostic.txt
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: Verify Lima startup and reseed memory headroom
         timeout-minutes: 45
         env:

@@ -515,6 +515,10 @@ memory_gate = Path(sys.argv[8]).read_text(encoding="utf-8")
 seed_watch_source = Path(sys.argv[9]).read_text(encoding="utf-8")
 required_startup = [
     "compose up --detach",
+    "LIMA_POSTGRES_CAP_MIB must be an integer from 1 through 200",
+    'mem_limit: ${LIMA_POSTGRES_CAP_MIB}m',
+    'memswap_limit: ${LIMA_POSTGRES_CAP_MIB}m',
+    'postgres_cap_override_mib=${LIMA_POSTGRES_CAP_MIB:-compose}',
     "--prepare-lima-runtime",
     "demo_prepare_runtime_secret_access",
     'blob-mode-state.py" authority',
@@ -704,8 +708,20 @@ step = re.search(
     r"(?P<body>.*?)(?=^      - name: |\Z)",
     job_body,
 )
+diagnostic_step = re.search(
+    r"(?ms)^      - name: Diagnose the historical seed stall at 49 MiB\n"
+    r"(?P<body>.*?)(?=^      - name: |\Z)",
+    job_body,
+)
 if step is None or "bash deploy/teagram-demo/lima/test-startup-memory.sh --reseed" not in step.group("body"):
     raise SystemExit("CI Compose test job must run the full-stack Lima startup and reseed memory checks")
+if (
+    diagnostic_step is None
+    or 'LIMA_POSTGRES_CAP_MIB: "49"' not in diagnostic_step.group("body")
+    or "seed-postgres-oom-kill" not in diagnostic_step.group("body")
+    or not (0 <= job_body.find(diagnostic_step.group(0)) < job_body.find(step.group(0)))
+):
+    raise SystemExit("CI must reproduce a seed-time PostgreSQL OOM at 49 MiB before the raised-cap reseed check")
 if job_body.find("name: Build image") > job_body.find("name: Verify Lima startup and reseed memory headroom"):
     raise SystemExit("Lima full-stack memory check must reuse the image built in test-compose")
 if "timeout-minutes: 45" not in step.group("body") or "timeout-minutes: 75" not in job_body:
