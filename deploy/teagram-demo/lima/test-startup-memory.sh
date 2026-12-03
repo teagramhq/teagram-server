@@ -397,8 +397,14 @@ start_event_monitor() {
 }
 
 verify_scenario() {
-  local scenario=$1 sample=end-of-start
-  [[ $scenario == first-start ]] || sample=$scenario
+  local scenario=$1 sample
+  if (( $# > 1 )); then
+    sample=$2
+  elif [[ $scenario == first-start ]]; then
+    sample=end-of-start
+  else
+    sample=$scenario
+  fi
   printf '\nLima cgroup memory checkpoint: %s\n' "$scenario" | tee -a "$REPORT_FILE"
   TEAGRAM_DEMO_COMPOSE_PROJECT_NAME="$PROJECT" \
     TEAGRAM_DEMO_MEMORY_SCENARIO="$scenario" \
@@ -534,21 +540,28 @@ restore_production_server() {
 }
 
 run_demo_seed() {
-  local phase=$1 started=$SECONDS status=0 seed_pid cgroup pg_id oom_kill_start seed_started_at
+  local phase=$1 started=$SECONDS status=0 seed_pid cgroup pg_id max_start oom_kill_start seed_started_at
   printf 'Starting demo-seed phase=%s\n' "$phase" | tee -a "$REPORT_FILE"
   pg_id=$(compose ps --quiet postgres)
   cgroup=$(postgres_cgroup_dir)
+  if ! max_start=$(postgres_memory_max_count "$cgroup"); then
+    printf 'could not read PostgreSQL max counter before demo-seed phase=%s\n' \
+      "$phase" | tee -a "$REPORT_FILE" >&2
+    return 1
+  fi
   if ! oom_kill_start=$(postgres_oom_kill_count "$cgroup"); then
     printf 'could not read PostgreSQL oom_kill counter before demo-seed phase=%s\n' \
       "$phase" | tee -a "$REPORT_FILE" >&2
     return 1
   fi
+  printf 'seed-phase-start phase=%s max=%s oom_kill=%s\n' \
+    "$phase" "$max_start" "$oom_kill_start" | tee -a "$REPORT_FILE"
   seed_started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   compose --profile memory-test run --rm --no-deps --pull never demo-seed \
     --seed --endpoint teagramd:2443 --owner-username demo_seed_owner &
   seed_pid=$!
   SEED_PID=$seed_pid
-  if watch_seed_postgres "$seed_pid" "$started" "$cgroup" "$pg_id" "$oom_kill_start"; then
+  if watch_seed_postgres "$seed_pid" "$started" "$cgroup" "$pg_id" "$oom_kill_start" "$phase"; then
     if wait "$seed_pid"; then
       status=0
     else
@@ -559,7 +572,7 @@ run_demo_seed() {
     status=$?
   fi
   if ((status != 0)); then
-    if ! report_postgres_seed_container_state "$pg_id"; then
+    if ! report_postgres_seed_container_state "$pg_id" "$phase"; then
       printf 'could not report PostgreSQL container state after failed demo-seed phase=%s\n' \
         "$phase" | tee -a "$REPORT_FILE" >&2
     fi
@@ -606,9 +619,10 @@ case "$MODE" in
     activate_seed_server
     run_demo_seed initial
     run_demo_seed reseed
+    verify_scenario after-reseed seed-server
     restore_production_server
     probe_frontdoor
-    verify_scenario after-reseed
+    verify_scenario after-reseed restored-server
     printf 'Lima full-stack reseed, OOM, and memory checks passed\n' \
       | tee -a "$REPORT_FILE"
     ;;

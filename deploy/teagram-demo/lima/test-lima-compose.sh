@@ -526,6 +526,8 @@ required_startup = [
     "verify_key_volume",
     'source "$SCRIPT_DIR/migration-memory-gate.sh"',
     'source "$SCRIPT_DIR/seed-memory-watch.sh"',
+    'postgres_memory_max_count "$cgroup"',
+    'seed-phase-start phase=%s max=%s oom_kill=%s',
     'report_postgres_seed_log_events "$pg_id" "$seed_started_at"',
     "verify_scenario first-start",
     'stop "$EVENT_MONITOR_PID" "$EVENT_MONITOR_TOKEN" 5',
@@ -617,9 +619,10 @@ if (
     or re.search(r"kill_seed_container\s+\|\|", startup)
     or seed_runner is None
     or "postgres_oom_kill_count \"$cgroup\"" not in seed_runner.group("body")
+    or "postgres_memory_max_count \"$cgroup\"" not in seed_runner.group("body")
     or '"$oom_kill_start"' not in seed_runner.group("body")
     or 'report_postgres_seed_log_events "$pg_id" "$seed_started_at"' not in seed_runner.group("body")
-    or 'report_postgres_seed_container_state "$pg_id"' not in seed_runner.group("body")
+    or 'report_postgres_seed_container_state "$pg_id" "$phase"' not in seed_runner.group("body")
     or cleanup is None
 ):
     raise SystemExit("Lima seed watcher must surface stop errors and confirm the container stopped")
@@ -656,8 +659,9 @@ for name, scenario, ordered_values in (
             "activate_seed_server",
             "run_demo_seed initial",
             "run_demo_seed reseed",
+            "verify_scenario after-reseed seed-server",
             "restore_production_server",
-            "verify_scenario after-reseed",
+            "verify_scenario after-reseed restored-server",
         ),
     ),
     (
@@ -676,7 +680,7 @@ for name, scenario, ordered_values in (
 ):
     positions = [] if scenario is None else [scenario.group("body").find(value) for value in ordered_values]
     if scenario is None or any(position < 0 for position in positions) or positions != sorted(positions):
-        raise SystemExit(f"Lima {name} probe must use the private seed server and restore production before sampling")
+        raise SystemExit(f"Lima {name} probe must measure the seed-serving and restored server in order")
 haproxy = re.search(r"(?ms)^  haproxy:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", lima_compose)
 if haproxy is None or "    depends_on:\n      teagramd:\n        condition: service_started" not in haproxy.group("body"):
     raise SystemExit("Lima HAProxy must start after teagramd to keep its startup health gate valid")
@@ -788,6 +792,8 @@ if "test: compose` job starts the pinned full stack" not in readme:
     raise SystemExit("Lima memory README must describe the full-stack first-start probe")
 PY
 
+bash "$REPO_ROOT/.github/scripts/test-lima-seed-diagnostic-classifier.sh"
+
 run_seed_oom_watch_case() {
   local fixture=$TMP_DIR/seed-watch-oom report=$TMP_DIR/seed-watch-oom.txt
   local harness=$TMP_DIR/seed-watch-oom-test.sh output=$TMP_DIR/seed-watch-oom.out
@@ -831,7 +837,7 @@ sleep() {
 }
 
 status=0
-if watch_seed_postgres "$$" "$SECONDS" "$fixture" postgres-container 0; then
+if watch_seed_postgres "$$" "$SECONDS" "$fixture" postgres-container 0 initial; then
   printf 'watcher unexpectedly accepted a PostgreSQL backend OOM kill\n' >&2
   exit 1
 else
@@ -840,7 +846,7 @@ fi
 [[ $status == 1 ]] || { printf 'watcher exited %s instead of 1\n' "$status" >&2; exit 1; }
 [[ -e $fixture/seed-killed ]] || { printf 'watcher did not kill demo-seed\n' >&2; exit 1; }
 [[ $(<"$fixture/sleep-count") == 1 ]] || { printf 'watcher did not fail on the first OOM sample\n' >&2; exit 1; }
-grep -Fq 'seed-postgres-oom-kill t=' "$REPORT_FILE" \
+grep -Fq 'seed-postgres-oom-kill phase=initial t=' "$REPORT_FILE" \
   || { printf 'watcher did not report the backend OOM kill\n' >&2; exit 1; }
 SH
   chmod 755 "$harness"
@@ -930,6 +936,10 @@ else
 fi
 [[ $status == 1 ]] || { printf 'run_demo_seed exited %s instead of 1\n' "$status" >&2; exit 1; }
 [[ -e $fixture/seed-killed ]] || { printf 'run_demo_seed did not stop demo-seed\n' >&2; exit 1; }
+grep -Fq 'seed-phase-start phase=initial max=0 oom_kill=0' "$REPORT_FILE" \
+  || { printf 'failed seed report omitted the phase counter baseline\n' >&2; exit 1; }
+grep -Fq 'seed-sample phase=initial ' "$REPORT_FILE" \
+  || { printf 'failed seed report omitted the phase label on memory samples\n' >&2; exit 1; }
 grep -Fq 'seed-postgres-container-state status=running exit=0 OOMKilled=false' "$REPORT_FILE" \
   || { printf 'failed seed report omitted Docker container OOMKilled state\n' >&2; exit 1; }
 grep -Fq 'seed-postgres-backend-sigkill pid=244' "$REPORT_FILE" \
@@ -992,7 +1002,7 @@ sleep() {
   touch "$fixture/postgres-stopped"
 }
 
-if ! watch_seed_postgres "$$" "$SECONDS" "$fixture" postgres-container 0; then
+if ! watch_seed_postgres "$$" "$SECONDS" "$fixture" postgres-container 0 initial; then
   printf 'watcher failed while stopping demo-seed after PostgreSQL exited\n' >&2
   exit 1
 fi

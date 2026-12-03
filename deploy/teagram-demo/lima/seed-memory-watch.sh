@@ -19,15 +19,25 @@ postgres_oom_kill_count() {
   printf '%s\n' "$count"
 }
 
+# The max counter is cumulative for the lifetime of the Postgres cgroup.
+postgres_memory_max_count() {
+  local cgroup=$1 count
+  count=$(awk '$1 == "max" { value = $2; found = 1 }
+    END { if (!found) exit 1; print value }' "$cgroup/memory.events") || return 1
+  [[ $count =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$count"
+}
+
 # One line of postgres cgroup counters. Only counters leave the host.
 postgres_memory_line() {
-  local cgroup=$1 seconds=$2 current events stat
+  local cgroup=$1 seconds=$2 phase=${3:-unknown} current events stat
   current=$(<"$cgroup/memory.current") || return 1
   events=$(tr '\n' ' ' <"$cgroup/memory.events") || return 1
   stat=$(awk '$1 == "anon" || $1 == "file" || $1 == "file_dirty" || $1 == "file_writeback" \
     || $1 == "shmem" || $1 == "kernel" || $1 == "slab_unreclaimable" { printf "%s=%s ", $1, $2 }' \
     "$cgroup/memory.stat") || return 1
-  printf 'seed-sample t=%ss current=%s %s%s\n' "$seconds" "$current" "$stat" "$events"
+  printf 'seed-sample phase=%s t=%ss current=%s %s%s\n' \
+    "$phase" "$seconds" "$current" "$stat" "$events"
 }
 
 # Per-process private memory with the postgres process title, which names the
@@ -52,7 +62,7 @@ seed_container_ids() {
 
 # Preserve the Postgres container's terminal state before Compose cleanup.
 report_postgres_seed_container_state() {
-  local pg_id=$1 details status exit_code oom_killed
+  local pg_id=$1 phase=${2:-unknown} details status exit_code oom_killed
   if ! details=$(docker inspect \
     --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$pg_id"); then
     printf 'could not inspect PostgreSQL container after failed demo-seed\n' >&2
@@ -64,11 +74,11 @@ report_postgres_seed_container_state() {
     printf 'PostgreSQL container state was not canonical after failed demo-seed\n' >&2
     return 1
   }
-  printf 'seed-postgres-container-state status=%s exit=%s OOMKilled=%s\n' \
-    "$status" "$exit_code" "$oom_killed" | tee -a "$REPORT_FILE"
+  printf 'seed-postgres-container-state status=%s exit=%s OOMKilled=%s phase=%s\n' \
+    "$status" "$exit_code" "$oom_killed" "$phase" | tee -a "$REPORT_FILE"
   if [[ $status != running ]]; then
-    printf 'seed-postgres-container-stopped status=%s exit=%s OOMKilled=%s\n' \
-      "$status" "$exit_code" "$oom_killed" | tee -a "$REPORT_FILE"
+    printf 'seed-postgres-container-stopped status=%s exit=%s OOMKilled=%s phase=%s\n' \
+      "$status" "$exit_code" "$oom_killed" "$phase" | tee -a "$REPORT_FILE"
   fi
 }
 
@@ -134,7 +144,7 @@ kill_seed_container() {
 # Samples PostgreSQL while the seed runs; a backend OOM can leave the
 # postmaster alive, so fail the seed as soon as the cgroup counter rises.
 watch_seed_postgres() {
-  local seed_pid=$1 started=$2 cgroup=$3 pg_id=$4 oom_kill_start=$5
+  local seed_pid=$1 started=$2 cgroup=$3 pg_id=$4 oom_kill_start=$5 phase=${6:-unknown}
   local seconds line processes last_processes='' state oom_killed exit_code oom_kill_now
   local max_unreclaimable=0 unreclaimable
   while kill -0 "$seed_pid" 2>/dev/null; do
@@ -144,8 +154,8 @@ watch_seed_postgres() {
     fi
     read -r state oom_killed exit_code <<<"$state"
     if [[ $state != running ]]; then
-      printf 'seed-postgres-container-stopped t=%ss status=%s exit=%s OOMKilled=%s\n' \
-        "$seconds" "$state" "$exit_code" "$oom_killed" | tee -a "$REPORT_FILE"
+      printf 'seed-postgres-container-stopped phase=%s t=%ss status=%s exit=%s OOMKilled=%s\n' \
+        "$phase" "$seconds" "$state" "$exit_code" "$oom_killed" | tee -a "$REPORT_FILE"
       if [[ -n $last_processes ]]; then
         printf 'last processes before the stop:\n%s\n' "$last_processes" | tee -a "$REPORT_FILE"
       fi
@@ -166,15 +176,15 @@ watch_seed_postgres() {
       return 1
     fi
     if ((oom_kill_now > oom_kill_start)); then
-      printf 'seed-postgres-oom-kill t=%ss baseline=%s current=%s\n' \
-        "$seconds" "$oom_kill_start" "$oom_kill_now" | tee -a "$REPORT_FILE" >&2
+      printf 'seed-postgres-oom-kill phase=%s t=%ss baseline=%s current=%s\n' \
+        "$phase" "$seconds" "$oom_kill_start" "$oom_kill_now" | tee -a "$REPORT_FILE" >&2
       if ! kill_seed_container; then
         printf 'failed to stop demo-seed after PostgreSQL backend OOM kill\n' \
           | tee -a "$REPORT_FILE" >&2
       fi
       return 1
     fi
-    if line=$(postgres_memory_line "$cgroup" "$seconds" 2>/dev/null); then
+    if line=$(postgres_memory_line "$cgroup" "$seconds" "$phase" 2>/dev/null); then
       printf '%s\n' "$line" | tee -a "$REPORT_FILE"
       unreclaimable=$(awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "=");
         if (kv[1] == "anon" || kv[1] == "shmem" || kv[1] == "kernel") sum += kv[2] } } END { print sum + 0 }' <<<"$line")
