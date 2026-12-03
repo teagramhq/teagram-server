@@ -529,7 +529,14 @@ FIRST_START_DOCKER_LOG=$TMP_DIR/lima-first-start-docker.log
 FIRST_START_OUTPUT=$TMP_DIR/lima-first-start.out
 mkdir -p "$FIRST_START_CHECKOUT/deploy" "$FIRST_START_BLOB_DATA"
 cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$FIRST_START_CHECKOUT/deploy/teagram-demo"
+# init-demo.sh validates the env file; the shared fixture password is
+# deliberately non-hex so the leak checks can find it, so use a valid one here.
+VALID_PASSWORD_FIXTURE=$(printf 'b%.0s' {1..64})
+use_valid_password() {
+  sed -i "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$VALID_PASSWORD_FIXTURE/" "$1"
+}
 cp -- "$ENV_FILE" "$FIRST_START_ENV"
+use_valid_password "$FIRST_START_ENV"
 chmod 0600 "$FIRST_START_ENV"
 jq --arg mode_source "$FIRST_START_CHECKOUT/.state/blob-mode" \
   --arg blob_source "$FIRST_START_BLOB_DATA" '
@@ -630,6 +637,7 @@ JOURNAL_DOCKER_LOG=$TMP_DIR/lima-journal-without-mode-docker.log
 mkdir -p "$JOURNAL_CHECKOUT/deploy" "$(dirname "$JOURNAL_FILE")"
 cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$JOURNAL_CHECKOUT/deploy/teagram-demo"
 cp -- "$ENV_FILE" "$JOURNAL_ENV"
+use_valid_password "$JOURNAL_ENV"
 chmod 0600 "$JOURNAL_ENV"
 printf 'preserve journal without mode\n' > "$JOURNAL_FILE"
 chmod 0644 "$JOURNAL_FILE"
