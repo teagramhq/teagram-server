@@ -13,8 +13,14 @@ check-catalog-deps:
 bin/sqlc:
 	go -C tools build -o "$(CURDIR)/bin/sqlc" github.com/sqlc-dev/sqlc/cmd/sqlc
 
-sqlc: bin/sqlc
+SQLPORT_SOURCES := $(filter-out %_test.go,$(wildcard tools/cmd/sqlport/*.go tools/sqlport/*.go))
+
+bin/sqlport: $(SQLPORT_SOURCES) tools/go.mod tools/go.sum
+	go -C tools build -o "$(CURDIR)/bin/sqlport" ./cmd/sqlport
+
+sqlc: bin/sqlc bin/sqlport
 	"$(CURDIR)/bin/sqlc" generate
+	"$(CURDIR)/bin/sqlport"
 
 sqlfluff-install:
 	python3.12 -m venv .venv-sqlfluff

@@ -2,9 +2,11 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	sqlite3 "github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/driver"
 	"github.com/ncruces/go-sqlite3/ext/fts5"
@@ -357,6 +360,10 @@ func (rows *Rows) Scan(dest ...any) error {
 			scan := &unixMicroScanner{}
 			converted[i] = scan
 			timestamps[i] = timestampScanTarget{scanner: scan, timeValue: value}
+		case *pgtype.Timestamptz:
+			scan := &unixMicroScanner{}
+			converted[i] = scan
+			timestamps[i] = timestampScanTarget{scanner: scan, timestamptz: value}
 		case *sql.NullTime:
 			scan := &unixMicroScanner{}
 			converted[i] = scan
@@ -396,6 +403,15 @@ func (rows *Rows) Scan(dest ...any) error {
 				*target.timePointer = &value
 			} else {
 				*target.timePointer = nil
+			}
+		}
+		if target.timestamptz != nil {
+			if target.scanner.valid {
+				target.timestamptz.Time = time.UnixMicro(target.scanner.value).UTC()
+				target.timestamptz.Valid = true
+				target.timestamptz.InfinityModifier = pgtype.Finite
+			} else {
+				*target.timestamptz = pgtype.Timestamptz{}
 			}
 		}
 	}
@@ -950,6 +966,10 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		{"sqlite_text_array_valid", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayValid},
 		{"sqlite_text_array_contains", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayContains},
 		{"sqlite_text_array_equals", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayEquals},
+		{"sqlite_json_array_contains", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteJSONArrayContains},
+		{"sqlite_greatest", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteGreatest},
+		{"sqlite_least", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteLeast},
+		{"sqlite_unescape_like", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnescapeLike},
 		{"sqlite_blob_byte", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobByte},
 		{"sqlite_now_unix_micros", 0, sqlite3.INNOCUOUS, sqliteNowUnixMicros},
 	}
@@ -959,6 +979,90 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		}
 	}
 	return nil
+}
+
+func sqliteGreatest(ctx sqlite3.Context, args ...sqlite3.Value) {
+	sqliteExtreme(ctx, true, args...)
+}
+
+func sqliteLeast(ctx sqlite3.Context, args ...sqlite3.Value) {
+	sqliteExtreme(ctx, false, args...)
+}
+
+func sqliteExtreme(ctx sqlite3.Context, greatest bool, args ...sqlite3.Value) {
+	best := -1
+	for i, value := range args {
+		if value.Type() == sqlite3.NULL {
+			continue
+		}
+		if best == -1 {
+			best = i
+			continue
+		}
+		comparison := compareSQLiteValues(value, args[best])
+		if (greatest && comparison > 0) || (!greatest && comparison < 0) {
+			best = i
+		}
+	}
+	if best == -1 {
+		ctx.ResultNull()
+		return
+	}
+	ctx.ResultValue(args[best])
+}
+
+func compareSQLiteValues(left, right sqlite3.Value) int {
+	leftType, rightType := left.NumericType(), right.NumericType()
+	leftNumeric := leftType == sqlite3.INTEGER || leftType == sqlite3.FLOAT
+	rightNumeric := rightType == sqlite3.INTEGER || rightType == sqlite3.FLOAT
+	if leftNumeric && rightNumeric {
+		if leftType == sqlite3.INTEGER && rightType == sqlite3.INTEGER {
+			switch {
+			case left.Int64() < right.Int64():
+				return -1
+			case left.Int64() > right.Int64():
+				return 1
+			default:
+				return 0
+			}
+		}
+		switch {
+		case left.Float() < right.Float():
+			return -1
+		case left.Float() > right.Float():
+			return 1
+		default:
+			return 0
+		}
+	}
+	leftRank, rightRank := sqliteStorageRank(left.Type()), sqliteStorageRank(right.Type())
+	if leftRank < rightRank {
+		return -1
+	}
+	if leftRank > rightRank {
+		return 1
+	}
+	switch left.Type() {
+	case sqlite3.TEXT:
+		return bytes.Compare(left.RawText(), right.RawText())
+	case sqlite3.BLOB:
+		return bytes.Compare(left.RawBlob(), right.RawBlob())
+	default:
+		return 0
+	}
+}
+
+func sqliteStorageRank(valueType sqlite3.Datatype) int {
+	switch valueType {
+	case sqlite3.INTEGER, sqlite3.FLOAT:
+		return 1
+	case sqlite3.TEXT:
+		return 2
+	case sqlite3.BLOB:
+		return 3
+	default:
+		return 0
+	}
 }
 
 func normalizedMessageDeleteTargets(ctx sqlite3.Context, args ...sqlite3.Value) {
@@ -1066,6 +1170,102 @@ func sqliteTextArrayEquals(ctx sqlite3.Context, args ...sqlite3.Value) {
 	ctx.ResultBool(true)
 }
 
+func sqliteJSONArrayContains(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	decoder := json.NewDecoder(bytes.NewReader(args[0].RawText()))
+	decoder.UseNumber()
+	var values []any
+	if err := decoder.Decode(&values); err != nil {
+		ctx.ResultError(fmt.Errorf("decode SQLite JSON array: %w", err))
+		return
+	}
+	if values == nil {
+		ctx.ResultNull()
+		return
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("unexpected trailing JSON value")
+		}
+		ctx.ResultError(fmt.Errorf("decode SQLite JSON array: %w", err))
+		return
+	}
+	if len(values) == 0 {
+		ctx.ResultBool(false)
+		return
+	}
+	if args[1].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	hasNull := false
+	for _, value := range values {
+		if value == nil {
+			hasNull = true
+			continue
+		}
+		if sqliteJSONValueMatches(value, args[1]) {
+			ctx.ResultBool(true)
+			return
+		}
+	}
+	if hasNull {
+		ctx.ResultNull()
+		return
+	}
+	ctx.ResultBool(false)
+}
+
+func sqliteUnescapeLike(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	value := args[0].Text()
+	var unescaped strings.Builder
+	unescaped.Grow(len(value))
+	for i := 0; i < len(value); i++ {
+		if value[i] == '\\' && i+1 < len(value) {
+			i++
+		}
+		unescaped.WriteByte(value[i])
+	}
+	ctx.ResultText(unescaped.String())
+}
+
+func sqliteJSONValueMatches(value any, target sqlite3.Value) bool {
+	switch target.Type() {
+	case sqlite3.INTEGER:
+		switch candidate := value.(type) {
+		case json.Number:
+			integer, err := candidate.Int64()
+			return err == nil && integer == target.Int64()
+		case bool:
+			return target.Bool() == candidate
+		}
+	case sqlite3.FLOAT:
+		if candidate, ok := value.(json.Number); ok {
+			floating, err := candidate.Float64()
+			return err == nil && floating == target.Float()
+		}
+	case sqlite3.TEXT:
+		candidate, ok := value.(string)
+		return ok && candidate == target.Text()
+	case sqlite3.BLOB:
+		candidate, ok := value.(string)
+		if !ok {
+			return false
+		}
+		decoded, err := base64.StdEncoding.DecodeString(candidate)
+		return err == nil && bytes.Equal(decoded, target.Blob(nil))
+	}
+	return false
+}
+
 func sqliteBlobByte(ctx sqlite3.Context, args ...sqlite3.Value) {
 	index := args[1].Int()
 	value := args[0].Blob(nil)
@@ -1125,6 +1325,22 @@ func sqliteArgs(args []any) []any {
 			} else {
 				converted[i] = nil
 			}
+		case pgtype.Timestamptz:
+			if value.Valid {
+				converted[i] = value.Time.UTC().UnixMicro()
+			} else {
+				converted[i] = nil
+			}
+		case *pgtype.Timestamptz:
+			if value != nil && value.Valid {
+				converted[i] = value.Time.UTC().UnixMicro()
+			} else {
+				converted[i] = nil
+			}
+		case []int64, []int32, []int16, []string, []bool:
+			if encoded, err := json.Marshal(value); err == nil {
+				converted[i] = string(encoded)
+			}
 		}
 	}
 	return converted
@@ -1155,6 +1371,7 @@ type timestampScanTarget struct {
 	timeValue    *time.Time
 	nullableTime *sql.NullTime
 	timePointer  **time.Time
+	timestamptz  *pgtype.Timestamptz
 }
 
 func synchronousPragma(mode SyncMode) (string, error) {
