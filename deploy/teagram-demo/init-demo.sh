@@ -755,6 +755,7 @@ if [[ -e "$MODE_FILE" || -L "$MODE_FILE" ]]; then
   demo_compose down --remove-orphans
   demo_bootstrap_compose up -d migrate
   demo_wait_migration demo_bootstrap_compose 'resume migrations'
+  demo_write_postgres_config_baseline "$SHA"
   demo_compose run --rm --no-deps teagramd-maintenance client-config > "$TMP_DIR/client.json"
   jq -e '
     .version == 1
@@ -830,6 +831,7 @@ FINGERPRINT=$(sed -n 's/.*fingerprint=\(-\{0,1\}[0-9][0-9]*\).*/\1/p' "$TMP_DIR/
 
 demo_bootstrap_compose up -d migrate
 demo_wait_migration demo_bootstrap_compose 'bootstrap migrations'
+demo_write_postgres_config_baseline "$SHA"
 demo_compose run --rm --no-deps teagramd-maintenance client-config > "$TMP_DIR/client.json"
 jq -e '
   .version == 1

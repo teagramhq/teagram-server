@@ -1356,8 +1356,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Pre-pull the shared PostgreSQL test image with retry
-        run: bash .github/scripts/pull-base-images.sh --image mirror.gcr.io/postgres:18-alpine
+      - name: Pre-pull PostgreSQL and Atlas fixture images with retry
+        run: bash .github/scripts/pull-base-images.sh --image mirror.gcr.io/postgres:18-alpine --image mirror.gcr.io/arigaio/atlas:1.3.0-alpine
 
       - name: Pin migration timestamps for the test cache
         run: touch -d @0 migrations/* migrations
@@ -1589,6 +1589,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 2
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -3755,13 +3757,22 @@ jobs:
 
       - name: Preload Compose service images
         timeout-minutes: 10
-        run: >-
-          bash .github/scripts/pull-base-images.sh
-          --image mirror.gcr.io/library/postgres:18-alpine@sha256:d8703cd7fba306b9fec9268ecedfa8a966846c053036a60e3635791957eb2f66
-          --image mirror.gcr.io/arigaio/atlas:1.3.0-alpine@sha256:bb21d31eaf260e43513a35b87be575cecf8ab556795aa8c039e7bb3b43bdd3fe
-          --image mirror.gcr.io/library/haproxy:3.2-alpine@sha256:51f173c6825753d9e3a888b1004a1c2cb730936cc9178730a5c555246bd161a2
-          --image mirror.gcr.io/ubuntu/squid:7.2-26.04_edge@sha256:f6843088c0eab9e63ecb8a1c215d939cd97d0370611bb2bdb65c4a8e48b3c3eb
-          --image mirror.gcr.io/library/nginx:1.28.0-alpine@sha256:09ab424a8c788f8d0fe3a64429f6d19dfa526885c8609b748d0943a75dcb9f8c
+        run: |
+          fallback_file="$GITHUB_WORKSPACE/deploy/qa-invite/compose.hub-fallback.yml"
+          registry_source_file="$RUNNER_TEMP/compose-registry-source"
+          POSTGRES_PASSWORD=compose-config-only \
+          TG_PUBLIC_LINK_PREFIX=https://invalid.example/ \
+            bash .github/scripts/pull-compose-service-images.sh \
+              "$registry_source_file" "$fallback_file" \
+              --project-directory "$GITHUB_WORKSPACE" \
+              --project-name teagram-demo \
+              --file "$GITHUB_WORKSPACE/docker-compose.yml" \
+              --profile demo -- \
+              postgres migrate haproxy turnstile-egress edge
+          if [[ "$(<"$registry_source_file")" == docker-hub ]]; then
+            printf 'TEAGRAM_COMPOSE_HUB_FALLBACK_FILE=%s\n' "$fallback_file" >> "$GITHUB_ENV"
+            printf 'COMPOSE_FILE=%s:%s\n' "$GITHUB_WORKSPACE/docker-compose.yml" "$fallback_file" >> "$GITHUB_ENV"
+          fi
 
       - name: Verify the QA invite deployment contract
         run: bash deploy/qa-invite/test-qa-invite-contract.sh
@@ -3791,7 +3802,9 @@ jobs:
         env:
           LIMA_STARTUP_MEMORY_REPORT: ${{ runner.temp }}/lima-full-stack-memory.txt
         run: |
-          if sudo -n env "PATH=$PATH" BUSYBOX_IMAGE="$BUSYBOX_IMAGE" \
+          if sudo -n env "PATH=$PATH" \
+            "TEAGRAM_COMPOSE_HUB_FALLBACK_FILE=${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" \
+            BUSYBOX_IMAGE="$BUSYBOX_IMAGE" \
             LIMA_STARTUP_MEMORY_REPORT="$LIMA_STARTUP_MEMORY_REPORT" \
             TEAGRAMD_SOURCE_REVISION="$TEAGRAMD_SOURCE_REVISION" \
             bash deploy/teagram-demo/lima/test-startup-memory.sh; then
@@ -3826,7 +3839,10 @@ jobs:
 
       - name: Exercise demo General moderation through isolated Compose
         timeout-minutes: 20
-        run: sudo -n env "PATH=$PATH" bash deploy/teagram-demo/test-general-moderation-isolated-compose.sh
+        run: |
+          sudo -n env "PATH=$PATH" \
+            "TEAGRAM_COMPOSE_HUB_FALLBACK_FILE=${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" \
+            bash deploy/teagram-demo/test-general-moderation-isolated-compose.sh
 
       - name: Assert Compose image contains the gated bundle and loader path
         run: |
@@ -4049,7 +4065,11 @@ jobs:
               image: ghcr.io/rustfs/rustfs@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c
           YAML
 
-          export COMPOSE_FILE=docker-compose.yml:$RUNNER_TEMP/rustfs-ci-image.yml
+          compose_file="docker-compose.yml:$RUNNER_TEMP/rustfs-ci-image.yml"
+          if [[ -n "${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" ]]; then
+            compose_file="$compose_file:$TEAGRAM_COMPOSE_HUB_FALLBACK_FILE"
+          fi
+          export COMPOSE_FILE=$compose_file
           compose() {
             docker compose "$@"
           }

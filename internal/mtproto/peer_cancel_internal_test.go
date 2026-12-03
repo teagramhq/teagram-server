@@ -816,7 +816,10 @@ func TestMonitoredPendingLoginCeilingClosesOnTCPAndWebSocket(t *testing.T) {
 			}
 			select {
 			case err := <-serveDone:
-				if !errors.Is(err, context.DeadlineExceeded) && !isDisconnect(err) {
+				// A server-owned timeout close can cancel a WebSocket read.
+				if !errors.Is(err, context.DeadlineExceeded) &&
+					!errors.Is(err, context.Canceled) &&
+					!isDisconnect(err) {
 					t.Fatalf("monitored pending-login serve result = %v, want ceiling close", err)
 				}
 			case <-time.After(time.Second):

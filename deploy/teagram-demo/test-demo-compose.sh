@@ -3,11 +3,64 @@ set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -P "$SCRIPT_DIR/../.." && pwd)
+if [[ "${1:-}" == --print-compose-fallback-args ||
+  "${1:-}" == --capture-demo-compose-with-file-args ]]; then
+  # shellcheck source=deploy/teagram-demo/demo-common.sh
+  source "$SCRIPT_DIR/demo-common.sh"
+  if [[ "$1" == --print-compose-fallback-args ]]; then
+    printf '%s\n' "${DEMO_COMPOSE_ARGS[@]: -2}"
+  else
+    demo_prepare_runtime_tmp_dirs_for_up() { :; }
+    demo_compose_image_ref() { printf '%s\n' teagramd:fixture; }
+    demo_compose_with_file "$DEMO_REPO_ROOT/docker-compose.yml" config --format json
+  fi
+  exit 0
+fi
 unset TG_UPLOADS_DISABLED
 # shellcheck source=deploy/teagram-demo/demo-common.sh
 source "$SCRIPT_DIR/demo-common.sh"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf -- "$TMP_DIR"' EXIT
+
+fallback_compose=$TMP_DIR/compose-hub-fallback.yml
+: > "$fallback_compose"
+fallback_args=$(TEAGRAM_COMPOSE_HUB_FALLBACK_FILE="$fallback_compose" \
+  bash "$SCRIPT_DIR/test-demo-compose.sh" --print-compose-fallback-args)
+[[ "$fallback_args" == $'--file\n'"$fallback_compose" ]] || {
+  echo "demo-compose: Compose args did not append the hub fallback file" >&2
+  exit 1
+}
+
+compose_capture_dir="$TMP_DIR/compose-with-fallback"
+mkdir -p "$compose_capture_dir/bin"
+cat > "$compose_capture_dir/bin/docker" <<'BASH'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$DEMO_TEST_COMPOSE_ARGS_CAPTURE"
+if [[ "${COMPOSE_FILE+x}" == x ]]; then
+  printf '%s\n' set > "$DEMO_TEST_COMPOSE_FILE_ENV_CAPTURE"
+else
+  printf '%s\n' unset > "$DEMO_TEST_COMPOSE_FILE_ENV_CAPTURE"
+fi
+BASH
+chmod +x "$compose_capture_dir/bin/docker"
+env TEAGRAM_COMPOSE_HUB_FALLBACK_FILE="$fallback_compose" \
+  TEAGRAM_DEV_TAILNET_ENABLED=false COMPOSE_FILE=caller-compose.yml \
+  DEMO_TEST_COMPOSE_ARGS_CAPTURE="$compose_capture_dir/args" \
+  DEMO_TEST_COMPOSE_FILE_ENV_CAPTURE="$compose_capture_dir/compose-file-env" \
+  PATH="$compose_capture_dir/bin:$PATH" \
+  bash "$SCRIPT_DIR/test-demo-compose.sh" --capture-demo-compose-with-file-args
+python3 - "$compose_capture_dir/args" "$compose_capture_dir/compose-file-env" \
+  "$DEMO_REPO_ROOT/docker-compose.yml" "$fallback_compose" <<'PY'
+import sys
+from pathlib import Path
+
+args = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+compose_file_env = Path(sys.argv[2]).read_text(encoding="utf-8").strip()
+expected_files = [sys.argv[3], sys.argv[4]]
+actual_files = [args[index + 1] for index, value in enumerate(args[:-1]) if value == "--file"]
+if args[0] != "compose" or actual_files != expected_files or compose_file_env != "unset":
+    raise SystemExit("demo-compose: demo_compose_with_file omitted the hub fallback override")
+PY
 
 python3 - "$SCRIPT_DIR/test-general-moderation-compose.sh" <<'PY'
 import sys
@@ -1437,14 +1490,66 @@ for fragment in [
         raise SystemExit("wipe-weekly.sh: the wipe must hold the shared wipe lock exclusively")
 if 'DEMO_DEPLOY_LOCK_HELD' not in wipe or 'flock -n 9' not in wipe:
     raise SystemExit("wipe-weekly.sh: ops invocation must reuse and verify the inherited deployment lock")
+wipe_recovery_preflight = wipe.split('demo_render_config "$TARGET_RENDER"', 1)[1].split(
+    'ACTIVITY_STATE_DIR=', 1
+)[0]
+assert_text_order(wipe_recovery_preflight, "wipe-weekly.sh interrupted maintenance recovery", [
+    'if [[ -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then',
+    'POSTGRES_TRANSITION_RECORD=$(demo_read_postgres_config_transition)',
+    'CLIENT_CONFIG_SHA256=$(sha256sum -- "$CLIENT_CONFIG"',
+    'if (( POSTGRES_TRANSITION_RESUMED == 0 )); then\n  mapfile -t CONTAINER_IDS < <(demo_compose ps -q)',
+    'BLOB_MODE_CONTAINER_ARGS+=(--allow-empty)',
+    'BLOB_MODE_VALIDATE_ARGS+=(--allow-empty-containers)',
+    "printf '[]\\n' > \"$TMP_DIR/containers.raw.json\"",
+    'BLOB_MODE_VALIDATION_RESULT=$(python3',
+    'BLOB_MODE_VALIDATION_SHA256=$(printf',
+    'if (( POSTGRES_TRANSITION_RESUMED == 0 )); then\n  curl --fail --silent --show-error --max-time 10',
+    'demo_require_postgres_config_transition_evidence "$CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"',
+])
 assert_text_order(wipe, "wipe-weekly.sh activity gate", [
     'WIPE_LOCK=$(demo_wipe_lock_select "$WIPE_LOCK" 0)',
     'demo_wipe_take_exclusive_lock "$WIPE_LOCK" 1200',
     'demo_wipe_lock_prepare "$LEGACY_ACTIVITY_LOCK" 0',
     'demo_wipe_take_exclusive_lock "$LEGACY_ACTIVITY_LOCK" 1200 7',
+    'demo_recover_stopped_postgres_config_transition "$POSTGRES_TRANSITION_TARGET_HASH" "$TARGET_RENDER"',
+    'mapfile -t POSTGRES_IDS < <(demo_compose ps --status running -q postgres)',
+    'TARGET_POSTGRES_HASH=$(demo_compose config --hash postgres',
+    'LIVE_POSTGRES_HASH=$(docker inspect',
+    'demo_reconcile_postgres_config_transition "$LIVE_POSTGRES_HASH" "$RECONCILE_POSTGRES_HEALTH"',
+    'demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH"',
+    'POSTGRES_TRANSITION_FROM_SHA=$(demo_read_postgres_config_baseline)',
+    'demo_write_postgres_config_transition',
+    'if [[ "$POSTGRES_WIPE_MODE" == reset ]]; then',
     "demo_compose stop edge haproxy",
+    'demo_compose up -d --wait --wait-timeout 120 postgres',
+    'demo_write_postgres_config_baseline "$POSTGRES_TRANSITION_TARGET_SHA"',
     "dropdb -U postgres --if-exists teagram",
+    '"$SCRIPT_DIR/test-general-moderation-compose.sh"',
+    'POSTGRES_TRANSITION_PHASE=post-reset',
 ])
+assert_text_order(wipe, "wipe-weekly.sh transition evidence before destructive steps", [
+    'demo_require_postgres_config_transition_evidence "$CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"',
+    'if [[ "$POSTGRES_WIPE_MODE" == reset ]]; then',
+    'dropdb -U postgres --if-exists teagram',
+])
+post_wipe_client_transition = wipe.split('AFTER_CLIENT_CONFIG_SHA256=$(sha256sum', 1)[1]
+assert_text_order(post_wipe_client_transition, "wipe-weekly.sh resumable client config publication", [
+    'demo_write_postgres_config_transition',
+    '"$CLIENT_CONFIG_SHA256" "$AFTER_CLIENT_CONFIG_SHA256" "$BLOB_MODE_VALIDATION_SHA256"',
+    'install -o root -g root -m 0644 "$TMP_DIR/client-after-wipe.json" "$DEMO_CLIENT_CONFIG.next"',
+    'mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG"',
+])
+assert_text_order(wipe, "wipe-weekly.sh post-reset recovery", [
+    'if [[ "$POSTGRES_WIPE_MODE" == reset ]]; then',
+    'if [[ "$POSTGRES_TRANSITION_PHASE" == verifying ||',
+    'AFTER_CLIENT_CONFIG_SHA256=$(sha256sum',
+    'POSTGRES_TRANSITION_PHASE=verifying',
+    'demo_compose up -d edge',
+    'python3 "$SCRIPT_DIR/smoke.py" "$CLIENT_CONFIG"',
+    'demo_clear_postgres_config_transition',
+])
+if 'POSTGRES_CONFIG_BASELINE_SHA=$(git -C "$DEMO_REPO_ROOT" rev-parse HEAD)' not in wipe:
+    raise SystemExit("wipe-weekly.sh: applied PostgreSQL baseline must identify the checkout revision")
 PY
 
 for stale in \
@@ -1636,9 +1741,10 @@ def assert_order(path: Path, fragments: list[str], start: int = 0) -> None:
 
 rate_limit_reset_command = "demo_compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d teagram"
 rate_limit_reset_sql = "-c 'DELETE FROM rate_limits; DELETE FROM send_code_ip_calls; DELETE FROM send_code_ip_phones; DELETE FROM public_send_code_ip_calls; DELETE FROM public_send_code_ip_phones;'"
-rate_limit_reset = rate_limit_reset_command + " \\\n  " + rate_limit_reset_sql
+rate_limit_reset = rate_limit_reset_command + " \\\n    " + rate_limit_reset_sql
 assert_order(Path(sys.argv[1]), [
     'demo_compose stop edge haproxy "$ACTIVE_SERVER" turnstile-egress',
+    'demo_compose up -d --wait --wait-timeout 120 postgres',
     "demo_prune_deploy_backups\n",
     "dropdb -U postgres --if-exists teagram",
     'demo_seed_compose up -d "$ACTIVE_SERVER"',
@@ -1751,6 +1857,36 @@ assert_text_order(deploy_preflight, "deploy-main.sh proxy preflight", [
     'demo_reload_edge',
     'demo_render_config "$TARGET_RENDER"',
 ])
+deploy_guard = deploy.split('LOCK_PATH="$DEMO_REPO_ROOT/.state/deploy.lock"', 1)[1].split(
+    'demo_require_env', 1
+)[0]
+assert_text_order(deploy_guard, "deploy-main.sh pending maintenance guard", [
+    'if [[ "${DEMO_DEPLOY_LOCK_HELD:-0}" != 1 ]]; then',
+    'flock -x 9',
+    'fi',
+    'demo_require_no_pending_postgres_config_transition',
+    'demo_prepare_edge_config_permissions',
+    'demo_capture_env_for_rollback',
+])
+deploy_flat = " ".join(deploy.replace("\\\n", " ").split())
+if 'demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH" "$PREV_SHA"' not in deploy_flat:
+    raise SystemExit("deploy-main.sh: deployment must validate PostgreSQL changes against the prior config")
+postgres_guard = common.split('demo_require_postgres_configuration_current() {', 1)[1].split("\n}", 1)[0]
+for fragment in (
+    'demo_read_postgres_config_baseline',
+    'baseline_sha="$fallback_sha"',
+    'git -C "$DEMO_REPO_ROOT" show "$baseline_sha:docker-compose.yml"',
+    '"$live_hash" == "$previous_hash"',
+    'if [[ "$target_hash" != "$live_hash" ]]',
+    'del(.healthcheck)',
+    '((.volumes // {}).pgdata == ($previous[0].volumes // {}).pgdata)',
+    '((.networks // {}).backend == ($previous[0].networks // {}).backend)',
+    'git -C "$DEMO_REPO_ROOT" show "$baseline_sha:deploy/teagram-demo/postgresql.conf"',
+    'cmp -s "$previous_postgresql_config" "$DEMO_REPO_ROOT/deploy/teagram-demo/postgresql.conf"',
+    'demo_write_postgres_config_baseline "$baseline_sha"',
+):
+    if fragment not in postgres_guard:
+        raise SystemExit(f"deploy-main.sh: PostgreSQL healthcheck allowance is missing {fragment}")
 resume_match = deploy.split("demo_interrupted_install_matches() {", 1)[1].split("\n}", 1)[0]
 assert_text_order(resume_match, "deploy-main.sh interrupted install state", [
     '[[ -f "$DEMO_AUTHORITY_DIR/mode.json" && ! -L "$DEMO_AUTHORITY_DIR/mode.json" ]]',
@@ -1796,14 +1932,15 @@ deploy_steps = [
     'demo_compose run --rm --no-deps -e TG_ADVERTISE_DEMO_GUEST_SIGN_UP=false teagramd-maintenance client-config > "$TMP_DIR/client-before-migration.json"',
     'CANDIDATE_SPKI=$(jq -er',
     '[[ "$CANDIDATE_SPKI" == "$OLD_SPKI" ]]',
-    "demo_compose up -d migrate",
-    "demo_wait_migration demo_compose 'deployment migrations'",
+    "demo_run_migrations_preserving_postgres 'deployment migrations'",
     'demo_compose run --rm --no-deps teagramd-maintenance client-config > "$TMP_DIR/client.json"',
-    'demo_seed_compose up -d "$CANDIDATE_SERVER"',
+    'demo_seed_compose up -d --no-deps "$CANDIDATE_SERVER"',
     'CANDIDATE_IMAGE_ID=$(demo_seed_candidate_image_id "$CANDIDATE_SERVER" "$SHA")',
     '"$SCRIPT_DIR/seed-demo.sh" --seed --endpoint "$CANDIDATE_ENDPOINT"',
     '"$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint "$CANDIDATE_ENDPOINT"',
-    'demo_compose up -d --wait --wait-timeout 120 "$CANDIDATE_SERVER"',
+    'demo_compose up -d --no-deps --wait --wait-timeout 120 "$CANDIDATE_SERVER"',
+    'demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate',
+    'demo_require_candidate_image_current "$CANDIDATE_SERVER" "$SHA" "$CANDIDATE_IMAGE_ID"',
     'demo_haproxy_control enable "$CANDIDATE_SERVER"',
     'demo_haproxy_control wait-healthy "$CANDIDATE_SERVER" --timeout 60',
     'demo_haproxy_control drain "$ACTIVE_SERVER"',
@@ -1842,13 +1979,14 @@ assert_order(deploy_path, [
     'CANDIDATE_IMAGE_REF=$(demo_pull_image_by_sha "$SHA" "$IMAGE_DIGEST")',
     "demo_backup_database\n",
     'export TEAGRAM_DEMO_IMAGE_REF="$CANDIDATE_IMAGE_REF"',
-    "demo_compose up -d migrate",
-    "demo_wait_migration demo_compose 'deployment migrations'",
-    'demo_seed_compose up -d "$CANDIDATE_SERVER"',
+    "demo_run_migrations_preserving_postgres 'deployment migrations'",
+    'demo_seed_compose up -d --no-deps "$CANDIDATE_SERVER"',
     'CANDIDATE_IMAGE_ID=$(demo_seed_candidate_image_id "$CANDIDATE_SERVER" "$SHA")',
     '"$SCRIPT_DIR/seed-demo.sh" --seed --endpoint "$CANDIDATE_ENDPOINT"',
     '"$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint "$CANDIDATE_ENDPOINT"',
-    'demo_compose up -d --wait --wait-timeout 120 "$CANDIDATE_SERVER"',
+    'demo_compose up -d --no-deps --wait --wait-timeout 120 "$CANDIDATE_SERVER"',
+    'demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate',
+    'demo_require_candidate_image_current "$CANDIDATE_SERVER" "$SHA" "$CANDIDATE_IMAGE_ID"',
     'demo_compose stop "$ACTIVE_SERVER"',
 ], start=normal_deploy_start)
 seed_demo = Path(sys.argv[3]).with_name("seed-demo.sh").read_text(encoding="utf-8")
@@ -1902,11 +2040,15 @@ forced_command = Path(sys.argv[5]).read_text(encoding="utf-8")
 wipe = Path(sys.argv[1]).read_text(encoding="utf-8")
 if 'LOCK_PATH="$DEMO_REPO_ROOT/.state/deploy.lock"' not in wipe:
     raise SystemExit("wipe-weekly.sh: deploy and wipe must share the deploy lock")
-assert_text_order(wipe, "wipe-weekly.sh wipe generation publication", [
+assert_text_order(wipe, "wipe-weekly.sh wipe generation reset", [
     'BEFORE_GENERATION=$(jq -er',
     'dropdb -U postgres --if-exists teagram',
     "demo_wait_migration demo_compose 'post-reset migrations'",
-    'demo_server_client_config "$ACTIVE_SERVER" > "$TMP_DIR/client-after-wipe.json"',
+])
+wipe_generation_publication = wipe.split(
+    'demo_server_client_config "$ACTIVE_SERVER" > "$TMP_DIR/client-after-wipe.json"', 1
+)[1]
+assert_text_order(wipe_generation_publication, "wipe-weekly.sh wipe generation publication", [
     'AFTER_GENERATION=$(jq -er',
     '[[ "$AFTER_GENERATION" != "$BEFORE_GENERATION" ]]',
     'install -o root -g root -m 0644 "$TMP_DIR/client-after-wipe.json" "$DEMO_CLIENT_CONFIG.next"',
@@ -1916,6 +2058,7 @@ assert_text_order(wipe, "wipe-weekly.sh wipe generation publication", [
 ])
 assert_text_order(init, "init-demo.sh resume client config after migrations", [
     "demo_wait_migration demo_bootstrap_compose 'resume migrations'",
+    'demo_write_postgres_config_baseline "$SHA"',
     'client-config > "$TMP_DIR/client.json"',
     'mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG"',
     'demo_prepare_tailnet_client_config',
@@ -1923,12 +2066,13 @@ assert_text_order(init, "init-demo.sh resume client config after migrations", [
 bootstrap_wait = init.index("demo_wait_migration demo_bootstrap_compose 'bootstrap migrations'")
 assert_text_order(init, "init-demo.sh fresh client config after migrations", [
     "demo_wait_migration demo_bootstrap_compose 'bootstrap migrations'",
+    'demo_write_postgres_config_baseline "$SHA"',
     'client-config > "$TMP_DIR/client.json"',
     'mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG"',
     'demo_prepare_tailnet_client_config',
 ], start=bootstrap_wait)
 assert_text_order(deploy, "deploy-main.sh client config after migrations", [
-    "demo_wait_migration demo_compose 'deployment migrations'",
+    "demo_run_migrations_preserving_postgres 'deployment migrations'",
     'client-config > "$TMP_DIR/client.json"',
     'and .demo.guest_sign_up == true',
     'NEW_GENERATION=$(jq -er',
@@ -1968,7 +2112,11 @@ assert_text_order(forced_command, "forced-command.sh deploy lock", [
     'LOCK_PATH="$REPO/.state/deploy.lock"',
     'exec 9> "$LOCK_PATH"',
     "flock -x 9",
-    'git -C "$REPO" fetch',
+    'git -C "$REPO" diff --quiet HEAD --',
+    'if [[ "$ACTION" == server ]]; then',
+    'source "$REPO/deploy/teagram-demo/demo-common.sh"',
+    'demo_require_no_pending_postgres_config_transition',
+    '\nfi\ngit -C "$REPO" fetch',
     'git -C "$REPO" reset --hard "$SHA"',
 ])
 charlie_deploy_start = forced_command.index(
@@ -2061,6 +2209,8 @@ if 'demo_compose down --volumes' in resume_path or 'demo_compose down -v' in res
     raise SystemExit("init-demo.sh: resume network recreation must preserve named volumes")
 if "demo_wait_migration demo_bootstrap_compose 'bootstrap migrations'" not in init:
     raise SystemExit("init-demo.sh: bootstrap must wait for migration completion")
+if 'demo_write_postgres_config_baseline "$SHA"' not in init:
+    raise SystemExit("init-demo.sh: applied PostgreSQL baseline must be persisted after bootstrap")
 if "MIGRATE_STATUS=$(docker inspect" in init:
     raise SystemExit("init-demo.sh: detached bootstrap migration status must be checked after waiting")
 if "demo_wait_migration demo_compose 'post-reset migrations'" not in Path(sys.argv[1]).read_text(encoding="utf-8"):
@@ -2072,11 +2222,543 @@ assert_text_order(wipe, "wipe-weekly.sh persistent identity check", [
     'python3 "$SCRIPT_DIR/smoke.py" "$CLIENT_CONFIG"',
     'demo_compose exec -T "$ACTIVE_SERVER" /usr/local/bin/teagramd client-config > "$TMP_DIR/client-active-after-wipe.json"',
     "ACTIVE_SPKI=$(jq -er '.mtproto.rsa_spki' \"$TMP_DIR/client-active-after-wipe.json\")",
-    '[[ "$ACTIVE_SPKI" == "$BEFORE_SPKI" ]]',
+    '[[ "$ACTIVE_SPKI" == "$AFTER_SPKI" ]]',
     "ACTIVE_GENERATION=$(jq -er '.demo.wipe_generation' \"$TMP_DIR/client-active-after-wipe.json\")",
     '[[ "$ACTIVE_GENERATION" == "$AFTER_GENERATION" ]]',
+    'demo_clear_postgres_config_transition',
 ])
 PY
+
+POSTGRES_GUARD_FUNCTION="$TMP_DIR/demo-postgres-compose-guard.sh"
+POSTGRES_GUARD_TEST="$TMP_DIR/demo-postgres-compose-guard-test.sh"
+POSTGRES_GUARD_FIXTURES="$TMP_DIR/postgres-compose-guard"
+mkdir -p "$POSTGRES_GUARD_FIXTURES/repo/deploy/teagram-demo"
+cp "$SCRIPT_DIR/postgresql.conf" "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf"
+cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
+  "$POSTGRES_GUARD_FIXTURES/repo/deploy/teagram-demo/postgresql.conf"
+cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
+  "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
+printf '\n# fixture drift\n' >> "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf"
+sed -n '/^demo_read_postgres_config_baseline() {$/,/^}/p; /^demo_write_postgres_config_baseline() {$/,/^}/p; /^demo_read_postgres_config_transition() {$/,/^}/p; /^demo_write_postgres_config_transition() {$/,/^}/p; /^demo_require_no_pending_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_config_transition_evidence() {$/,/^}/p; /^demo_postgres_config_transition_wipe_mode() {$/,/^}/p; /^demo_recover_stopped_postgres_config_transition() {$/,/^}/p; /^demo_clear_postgres_config_transition() {$/,/^}/p; /^demo_reconcile_postgres_config_transition() {$/,/^}/p; /^demo_require_postgres_configuration_current() {$/,/^}/p' \
+  "$SCRIPT_DIR/demo-common.sh" > "$POSTGRES_GUARD_FUNCTION"
+jq -n '
+  {services: {postgres: {
+    image: "mirror.gcr.io/library/postgres:18-alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    platform: "linux/amd64",
+    environment: {POSTGRES_PASSWORD: "fixture", POSTGRES_DB: "teagram"},
+    volumes: [{type: "volume", source: "pgdata", target: "/var/lib/postgresql"}],
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U postgres -d teagram"]}
+  }},
+  volumes: {pgdata: {name: "teagram-demo_pgdata"}},
+  networks: {backend: {
+    name: "teagram-demo_backend",
+    internal: true,
+    ipam: {config: [{subnet: "198.18.130.0/24", ip_range: "198.18.130.128/26"}]}
+  }}}
+' > "$POSTGRES_GUARD_FIXTURES/previous.json"
+jq '.services.postgres.healthcheck.test = ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]' \
+  "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json"
+jq '.volumes.unrelated = {name: "unrelated-volume"} |
+  .networks.observability = {name: "observability"}' \
+  "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-resources.json"
+jq '.volumes.pgdata.name = "replacement-pgdata"' \
+  "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/equal-hash-pgdata-change.json"
+jq '.networks.backend.name = "replacement-backend"' \
+  "$POSTGRES_GUARD_FIXTURES/previous.json" > "$POSTGRES_GUARD_FIXTURES/equal-hash-backend-change.json"
+cp "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" \
+  "$POSTGRES_GUARD_FIXTURES/new-previous.json"
+jq '.services.postgres.image = "postgres:19-alpine"' \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/image-change.json"
+jq '.services.postgres.volumes[0].source = "replacement-pgdata"' \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/volume-change.json"
+jq '.volumes.pgdata.name = "replacement-pgdata"' \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/volume-name-change.json"
+jq '.networks.backend.name = "replacement-backend"' \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" > "$POSTGRES_GUARD_FIXTURES/network-change.json"
+cat > "$POSTGRES_GUARD_TEST" <<'BASH'
+set -Eeuo pipefail
+source "$POSTGRES_GUARD_FUNCTION"
+TMP_DIR="$POSTGRES_GUARD_FIXTURES/tmp"
+mkdir -p "$TMP_DIR"
+DEMO_REPO_ROOT="$POSTGRES_GUARD_FIXTURES/repo"
+DEMO_STATE_DIR="$POSTGRES_GUARD_FIXTURES/state"
+DEMO_POSTGRES_CONFIG_BASELINE_FILE="$DEMO_STATE_DIR/postgres-config-baseline.sha"
+DEMO_POSTGRES_CONFIG_TRANSITION_FILE="$DEMO_STATE_DIR/postgres-config-transition"
+mkdir -p "$DEMO_STATE_DIR"
+OLD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+NEW_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+PREV_SHA=$OLD_SHA
+OLD_HASH=$(printf '1%.0s' {1..64})
+NEW_HASH=$(printf '2%.0s' {1..64})
+TARGET_HASH=$(printf '2%.0s' {1..64})
+DRIFT_HASH=$(printf '3%.0s' {1..64})
+CLIENT_CONFIG_SHA=$(printf '4%.0s' {1..64})
+BLOB_VALIDATION_SHA=$(printf '5%.0s' {1..64})
+CHANGED_CLIENT_CONFIG_SHA=$(printf '6%.0s' {1..64})
+CHANGED_BLOB_VALIDATION_SHA=$(printf '7%.0s' {1..64})
+LIVE_HASH=$OLD_HASH
+demo_fail() { printf 'fixture failure: %s\n' "$1" >&2; return 1; }
+chown() { :; }
+stat() {
+  local output
+  output=$(command stat "$@") || return
+  if [[ "$*" == *'%u:%a'* ]]; then output="0:${output#*:}"; fi
+  printf '%s\n' "$output"
+}
+git() {
+  case "$*" in
+    "-C $DEMO_REPO_ROOT show $OLD_SHA:docker-compose.yml") printf 'old-baseline\n' ;;
+    "-C $DEMO_REPO_ROOT show $NEW_SHA:docker-compose.yml") printf 'new-baseline\n' ;;
+    "-C $DEMO_REPO_ROOT show $OLD_SHA:deploy/teagram-demo/postgresql.conf"|\
+    "-C $DEMO_REPO_ROOT show $NEW_SHA:deploy/teagram-demo/postgresql.conf")
+      cat "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf"
+      ;;
+    *) return 1 ;;
+  esac
+}
+demo_compose_with_file() {
+  local compose_file="$1" baseline
+  shift
+  [[ "$compose_file" == "$TMP_DIR/applied-postgres-docker-compose.yml" ||
+    "$compose_file" == "$TMP_DIR/previous-docker-compose.yml" ||
+    "$compose_file" == "$TMP_DIR/pending-postgres-docker-compose.yml" ]] || return 1
+  baseline=$(<"$compose_file")
+  case "$*" in
+    'config --format json')
+      case "$baseline" in
+        old-baseline) cat "$POSTGRES_GUARD_FIXTURES/previous.json" ;;
+        new-baseline) cat "$POSTGRES_GUARD_FIXTURES/new-previous.json" ;;
+        *) return 1 ;;
+      esac
+      ;;
+    'config --hash postgres')
+      case "$baseline" in
+        old-baseline) printf 'postgres %s\n' "$OLD_HASH" ;;
+        new-baseline) printf 'postgres %s\n' "$NEW_HASH" ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+WIPE_COMPOSE_CALLS="$POSTGRES_GUARD_FIXTURES/wipe-compose-calls"
+WIPE_EXPECTED_BASELINE="$OLD_SHA"
+MOCK_POSTGRES_ID=postgres-running
+MOCK_POSTGRES_HASH=$OLD_HASH
+MOCK_POSTGRES_RUNNING=true
+MOCK_POSTGRES_HEALTH=healthy
+MOCK_COMPOSE_POSTGRES_HASH=$TARGET_HASH
+MOCK_INTERRUPT_BEFORE_POSTGRES_START=false
+MOCK_PAIR_MODE=false
+MOCK_ALL_POSTGRES_IDS=(postgres-running)
+MOCK_RUNNING_POSTGRES_IDS=(postgres-running)
+MOCK_DOCKER_CALLS="$POSTGRES_GUARD_FIXTURES/docker-calls"
+declare -A MOCK_PAIR_HASH_BY_ID=()
+declare -A MOCK_PAIR_RUNNING_BY_ID=()
+declare -A MOCK_PAIR_HEALTH_BY_ID=()
+declare -A MOCK_PAIR_VOLUME_BY_ID=()
+declare -A MOCK_PAIR_NAME_BY_ID=()
+demo_compose() {
+  printf '%s\n' "$*" >> "$WIPE_COMPOSE_CALLS"
+  case "$*" in
+    'ps -a -q postgres')
+      ((${#MOCK_ALL_POSTGRES_IDS[@]} == 0)) || printf '%s\n' "${MOCK_ALL_POSTGRES_IDS[@]}"
+      return 0
+      ;;
+    'ps --status running -q postgres')
+      ((${#MOCK_RUNNING_POSTGRES_IDS[@]} == 0)) || printf '%s\n' "${MOCK_RUNNING_POSTGRES_IDS[@]}"
+      return 0
+      ;;
+    'config --hash postgres')
+      printf 'postgres %s\n' "$MOCK_COMPOSE_POSTGRES_HASH"
+      return 0
+      ;;
+  esac
+  if [[ "$1" == stop && ! -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
+    printf 'weekly wipe stopped traffic before recording the PostgreSQL transition\n' >&2
+    return 1
+  fi
+  if [[ "$*" == 'up -d --wait --wait-timeout 120 postgres' &&
+    "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" != "$WIPE_EXPECTED_BASELINE" ]]; then
+    printf 'weekly wipe advanced the PostgreSQL baseline before applying it\n' >&2
+    return 1
+  fi
+  if [[ "$*" == 'up -d --wait --wait-timeout 120 postgres' ]]; then
+    if [[ "$MOCK_INTERRUPT_BEFORE_POSTGRES_START" == true ]]; then
+      MOCK_POSTGRES_ID=postgres-stopped-replacement
+      MOCK_POSTGRES_HASH=$TARGET_HASH
+      MOCK_POSTGRES_RUNNING=false
+      MOCK_POSTGRES_HEALTH=starting
+      MOCK_ALL_POSTGRES_IDS=("$MOCK_POSTGRES_ID")
+      MOCK_RUNNING_POSTGRES_IDS=()
+    else
+      LIVE_HASH=$NEW_HASH
+      MOCK_POSTGRES_HASH=$NEW_HASH
+      MOCK_ALL_POSTGRES_IDS=("$MOCK_POSTGRES_ID")
+      MOCK_RUNNING_POSTGRES_IDS=("$MOCK_POSTGRES_ID")
+    fi
+  fi
+}
+docker() {
+  printf '%s\n' "$*" >> "$MOCK_DOCKER_CALLS"
+  if [[ "$1" == inspect && "$2" == --format ]]; then
+    local container_id="$4"
+    if [[ "$MOCK_PAIR_MODE" == true ]]; then
+      case "$3" in
+        '{{.State.Running}}') printf '%s\n' "${MOCK_PAIR_RUNNING_BY_ID[$container_id]:-}" ;;
+        '{{index .Config.Labels "com.docker.compose.config-hash"}}')
+          printf '%s\n' "${MOCK_PAIR_HASH_BY_ID[$container_id]:-}"
+          ;;
+        '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}')
+          printf '%s\n' "${MOCK_PAIR_HEALTH_BY_ID[$container_id]:-}"
+          ;;
+        '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Type}} {{.Name}}{{end}}{{end}}')
+          printf '%s\n' "${MOCK_PAIR_VOLUME_BY_ID[$container_id]:-}"
+          ;;
+        '{{.Name}}') printf '/%s\n' "${MOCK_PAIR_NAME_BY_ID[$container_id]:-}" ;;
+        *) return 1 ;;
+      esac
+    else
+      [[ "$container_id" == "$MOCK_POSTGRES_ID" ]] || return 1
+      case "$3" in
+        '{{.State.Running}}') printf '%s\n' "$MOCK_POSTGRES_RUNNING" ;;
+        '{{index .Config.Labels "com.docker.compose.config-hash"}}') printf '%s\n' "$MOCK_POSTGRES_HASH" ;;
+        '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}') printf '%s\n' "$MOCK_POSTGRES_HEALTH" ;;
+        '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Type}} {{.Name}}{{end}}{{end}}')
+          printf '%s\n' 'volume teagram-demo_pgdata'
+          ;;
+        '{{.Name}}') printf '%s\n' '/teagram-demo_postgres_1' ;;
+        *) return 1 ;;
+      esac
+    fi
+  elif [[ "$MOCK_PAIR_MODE" == true && "$1" == stop && "$2" == --time && "$3" == 120 ]]; then
+    MOCK_PAIR_RUNNING_BY_ID[$4]=false
+    MOCK_PAIR_HEALTH_BY_ID[$4]=stopped
+    MOCK_RUNNING_POSTGRES_IDS=()
+  elif [[ "$MOCK_PAIR_MODE" == true && "$1" == rm ]]; then
+    local container_id="$2"
+    local -a remaining_ids=()
+    local existing_id
+    for existing_id in "${MOCK_ALL_POSTGRES_IDS[@]}"; do
+      [[ "$existing_id" == "$container_id" ]] || remaining_ids+=("$existing_id")
+    done
+    MOCK_ALL_POSTGRES_IDS=("${remaining_ids[@]}")
+    remaining_ids=()
+    for existing_id in "${MOCK_RUNNING_POSTGRES_IDS[@]}"; do
+      [[ "$existing_id" == "$container_id" ]] || remaining_ids+=("$existing_id")
+    done
+    MOCK_RUNNING_POSTGRES_IDS=("${remaining_ids[@]}")
+    unset "MOCK_PAIR_HASH_BY_ID[$container_id]" "MOCK_PAIR_RUNNING_BY_ID[$container_id]" \
+      "MOCK_PAIR_HEALTH_BY_ID[$container_id]" "MOCK_PAIR_VOLUME_BY_ID[$container_id]" \
+      "MOCK_PAIR_NAME_BY_ID[$container_id]"
+  elif [[ "$MOCK_PAIR_MODE" == true && "$1" == rename ]]; then
+    MOCK_PAIR_NAME_BY_ID[$2]="$3"
+  elif [[ "$1" == start ]]; then
+    if [[ "$MOCK_PAIR_MODE" == true ]]; then
+      MOCK_PAIR_RUNNING_BY_ID[$2]=true
+      MOCK_PAIR_HEALTH_BY_ID[$2]=healthy
+      MOCK_RUNNING_POSTGRES_IDS=("$2")
+    else
+      MOCK_POSTGRES_RUNNING=true
+      MOCK_POSTGRES_HEALTH=healthy
+      MOCK_RUNNING_POSTGRES_IDS=("$MOCK_POSTGRES_ID")
+    fi
+  else
+    return 1
+  fi
+}
+demo_wipe_apply_postgres() {
+  local target_render="$1" target_hash="$2" live_hash="$3" baseline_sha="$4"
+  local client_config_sha="$5" blob_validation_sha="$6" interrupt_after_up="${7:-false}" previous_baseline
+  if [[ -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
+    demo_require_postgres_config_transition_evidence "$client_config_sha" "$blob_validation_sha" || return 1
+  fi
+  demo_reconcile_postgres_config_transition "$live_hash" healthy || return 1
+  demo_require_postgres_configuration_current "$target_render" "$target_hash" "$live_hash" || return 1
+  previous_baseline=$(demo_read_postgres_config_baseline) || return 1
+  demo_write_postgres_config_transition "$previous_baseline" "$baseline_sha" "$target_hash" \
+    "$client_config_sha" - "$blob_validation_sha"
+  demo_compose stop edge haproxy teagramd turnstile-egress
+  demo_compose up -d --wait --wait-timeout 120 postgres
+  [[ "$interrupt_after_up" != true ]] || return 75
+  demo_write_postgres_config_baseline "$baseline_sha"
+  demo_compose exec -T postgres dropdb -U postgres --if-exists teagram
+}
+
+demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$PREV_SHA" \
+  > "$POSTGRES_GUARD_FIXTURES/accepted.log"
+grep -Fq 'passes the last-applied configuration guard' "$POSTGRES_GUARD_FIXTURES/accepted.log"
+[[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" ]] || {
+  printf 'first healthcheck-only rollout did not preserve the applied PostgreSQL baseline\n' >&2
+  exit 1
+}
+
+demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-resources.json" "$OLD_HASH" "$LIVE_HASH" \
+  > "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-resources.log"
+grep -Fq 'passes the last-applied configuration guard' \
+  "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-resources.log"
+
+for equal_hash_drift in equal-hash-pgdata-change equal-hash-backend-change; do
+  if demo_require_postgres_configuration_current \
+    "$POSTGRES_GUARD_FIXTURES/$equal_hash_drift.json" "$OLD_HASH" "$LIVE_HASH" \
+    > /dev/null 2>&1; then
+    printf 'PostgreSQL %s bypassed the equal-hash deployment guard\n' "$equal_hash_drift" >&2
+    exit 1
+  fi
+done
+
+PREV_SHA=$NEW_SHA
+demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" \
+  > "$POSTGRES_GUARD_FIXTURES/second-rollout.log"
+grep -Fq 'passes the last-applied configuration guard' "$POSTGRES_GUARD_FIXTURES/second-rollout.log"
+[[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" ]] || {
+  printf 'second rollout advanced the PostgreSQL baseline before maintenance\n' >&2
+  exit 1
+}
+
+for refused_config in image-change volume-change; do
+  : > "$WIPE_COMPOSE_CALLS"
+  if demo_wipe_apply_postgres \
+    "$POSTGRES_GUARD_FIXTURES/$refused_config.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
+    "$CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"; then
+    printf 'weekly wipe accepted the refused PostgreSQL %s change\n' "$refused_config" >&2
+    exit 1
+  fi
+  if grep -Fq 'up -d --wait --wait-timeout 120 postgres' "$WIPE_COMPOSE_CALLS" ||
+    grep -Fq 'stop edge haproxy' "$WIPE_COMPOSE_CALLS"; then
+    printf 'weekly wipe stopped traffic or recreated PostgreSQL for refused %s change\n' "$refused_config" >&2
+    exit 1
+  fi
+  [[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" ]] || {
+    printf 'weekly wipe advanced the PostgreSQL baseline for refused %s change\n' "$refused_config" >&2
+    exit 1
+  }
+done
+
+for changed_config in image-change volume-change volume-name-change network-change; do
+  if demo_require_postgres_configuration_current \
+    "$POSTGRES_GUARD_FIXTURES/$changed_config.json" "$TARGET_HASH" "$LIVE_HASH" \
+    > /dev/null 2>&1; then
+    printf 'PostgreSQL %s change bypassed the deployment guard\n' "$changed_config" >&2
+    exit 1
+  fi
+done
+
+cp "$POSTGRES_GUARD_FIXTURES/changed-postgresql.conf" \
+  "$DEMO_REPO_ROOT/deploy/teagram-demo/postgresql.conf"
+if demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" \
+  > /dev/null 2>&1; then
+  printf 'PostgreSQL configuration file change bypassed the deployment guard\n' >&2
+  exit 1
+fi
+if demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/equal-hash-unrelated-resources.json" "$OLD_HASH" "$LIVE_HASH" \
+  > /dev/null 2>&1; then
+  printf 'PostgreSQL configuration file change bypassed the equal-hash guard\n' >&2
+  exit 1
+fi
+cp "$POSTGRES_GUARD_FIXTURES/previous-postgresql.conf" \
+  "$DEMO_REPO_ROOT/deploy/teagram-demo/postgresql.conf"
+
+if demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$DRIFT_HASH" \
+  > /dev/null 2>&1; then
+  printf 'PostgreSQL live drift bypassed the deployment guard\n' >&2
+  exit 1
+fi
+
+LIVE_HASH=$OLD_HASH
+: > "$WIPE_COMPOSE_CALLS"
+demo_wipe_apply_postgres \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
+  "$CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"
+grep -Fq 'stop edge haproxy teagramd turnstile-egress' "$WIPE_COMPOSE_CALLS"
+grep -Fq 'up -d --wait --wait-timeout 120 postgres' "$WIPE_COMPOSE_CALLS"
+[[ -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
+  printf 'successful PostgreSQL update cleared its transition before the wipe finished\n' >&2
+  exit 1
+}
+[[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$NEW_SHA" ]] || {
+  printf 'maintenance did not advance the applied PostgreSQL baseline\n' >&2
+  exit 1
+}
+demo_clear_postgres_config_transition
+
+demo_write_postgres_config_baseline "$OLD_SHA"
+LIVE_HASH=$OLD_HASH
+MOCK_INTERRUPT_BEFORE_POSTGRES_START=true
+: > "$WIPE_COMPOSE_CALLS"
+if demo_wipe_apply_postgres \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
+  "$CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA" true; then
+  printf 'interrupted maintenance unexpectedly wrote the PostgreSQL baseline\n' >&2
+  exit 1
+fi
+MOCK_INTERRUPT_BEFORE_POSTGRES_START=false
+[[ "$MOCK_POSTGRES_RUNNING" == false && "$MOCK_POSTGRES_HASH" == "$TARGET_HASH" &&
+  "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" &&
+  -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
+  printf 'interrupted maintenance did not retain its stopped PostgreSQL replacement\n' >&2
+  exit 1
+}
+demo_recover_stopped_postgres_config_transition "$TARGET_HASH" \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json"
+grep -Fqx 'start postgres-stopped-replacement' "$MOCK_DOCKER_CALLS"
+[[ "$MOCK_POSTGRES_ID" == postgres-stopped-replacement && "$MOCK_POSTGRES_RUNNING" == true &&
+  "$MOCK_POSTGRES_HASH" == "$TARGET_HASH" && "$MOCK_POSTGRES_HEALTH" == healthy ]] || {
+  printf 'maintenance recovery did not start and verify the approved stopped PostgreSQL replacement\n' >&2
+  exit 1
+}
+
+demo_write_postgres_config_baseline "$NEW_SHA"
+MOCK_POSTGRES_RUNNING=false
+MOCK_POSTGRES_HEALTH=starting
+MOCK_RUNNING_POSTGRES_IDS=()
+: > "$MOCK_DOCKER_CALLS"
+demo_recover_stopped_postgres_config_transition "$TARGET_HASH" \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json"
+grep -Fqx 'start postgres-stopped-replacement' "$MOCK_DOCKER_CALLS"
+[[ "$MOCK_POSTGRES_RUNNING" == true && "$MOCK_POSTGRES_HASH" == "$TARGET_HASH" &&
+  "$MOCK_POSTGRES_HEALTH" == healthy ]] || {
+  printf 'maintenance recovery did not start the stopped PostgreSQL container when applied and pending hashes matched\n' >&2
+  exit 1
+}
+demo_write_postgres_config_baseline "$OLD_SHA"
+
+setup_mock_postgres_replacement_pair() {
+  MOCK_PAIR_MODE=true
+  MOCK_ALL_POSTGRES_IDS=(postgres-applied postgres-pending)
+  MOCK_RUNNING_POSTGRES_IDS=(postgres-applied)
+  MOCK_PAIR_HASH_BY_ID[postgres-applied]=$OLD_HASH
+  MOCK_PAIR_HASH_BY_ID[postgres-pending]=$TARGET_HASH
+  MOCK_PAIR_RUNNING_BY_ID[postgres-applied]=true
+  MOCK_PAIR_RUNNING_BY_ID[postgres-pending]=false
+  MOCK_PAIR_HEALTH_BY_ID[postgres-applied]=healthy
+  MOCK_PAIR_HEALTH_BY_ID[postgres-pending]=starting
+  MOCK_PAIR_VOLUME_BY_ID[postgres-applied]='volume teagram-demo_pgdata'
+  MOCK_PAIR_VOLUME_BY_ID[postgres-pending]='volume teagram-demo_pgdata'
+  MOCK_PAIR_NAME_BY_ID[postgres-applied]=teagram-demo_postgres_1
+  MOCK_PAIR_NAME_BY_ID[postgres-pending]=abcdef012345_teagram-demo_postgres_1
+}
+
+setup_mock_postgres_replacement_pair
+: > "$MOCK_DOCKER_CALLS"
+demo_recover_stopped_postgres_config_transition "$TARGET_HASH" \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json"
+PAIR_START_LINE=$(grep -nFx 'start postgres-pending' "$MOCK_DOCKER_CALLS" | cut -d: -f1)
+PAIR_REMOVE_LINE=$(grep -nFx 'rm postgres-applied' "$MOCK_DOCKER_CALLS" | cut -d: -f1)
+grep -Fqx 'stop --time 120 postgres-applied' "$MOCK_DOCKER_CALLS"
+grep -Fqx 'rm postgres-applied' "$MOCK_DOCKER_CALLS"
+grep -Fqx 'rename postgres-pending teagram-demo_postgres_1' "$MOCK_DOCKER_CALLS"
+grep -Fqx 'start postgres-pending' "$MOCK_DOCKER_CALLS"
+[[ "$PAIR_START_LINE" -lt "$PAIR_REMOVE_LINE" ]] || {
+  printf 'maintenance recovery removed the applied container before the replacement was healthy\n' >&2
+  exit 1
+}
+[[ "${#MOCK_ALL_POSTGRES_IDS[@]}" == 1 && "${MOCK_ALL_POSTGRES_IDS[0]}" == postgres-pending &&
+  "${#MOCK_RUNNING_POSTGRES_IDS[@]}" == 1 && "${MOCK_RUNNING_POSTGRES_IDS[0]}" == postgres-pending &&
+  "${MOCK_PAIR_HASH_BY_ID[postgres-pending]}" == "$TARGET_HASH" &&
+  "${MOCK_PAIR_RUNNING_BY_ID[postgres-pending]}" == true &&
+  "${MOCK_PAIR_HEALTH_BY_ID[postgres-pending]}" == healthy &&
+  "${MOCK_PAIR_VOLUME_BY_ID[postgres-pending]}" == 'volume teagram-demo_pgdata' &&
+  "${MOCK_PAIR_NAME_BY_ID[postgres-pending]}" == teagram-demo_postgres_1 ]] || {
+  printf 'maintenance recovery did not promote the approved replacement on the existing data volume\n' >&2
+  exit 1
+}
+
+setup_mock_postgres_replacement_pair
+MOCK_PAIR_VOLUME_BY_ID[postgres-pending]='volume replacement_pgdata'
+: > "$MOCK_DOCKER_CALLS"
+if demo_recover_stopped_postgres_config_transition "$TARGET_HASH" \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json"; then
+  printf 'maintenance recovery accepted a PostgreSQL replacement on a different data volume\n' >&2
+  exit 1
+fi
+if grep -Eq '^(stop|rm|rename|start) ' "$MOCK_DOCKER_CALLS"; then
+  printf 'maintenance recovery changed containers before rejecting a different data volume\n' >&2
+  exit 1
+fi
+
+setup_mock_postgres_replacement_pair
+MOCK_PAIR_HASH_BY_ID[postgres-pending]=$DRIFT_HASH
+: > "$MOCK_DOCKER_CALLS"
+if demo_recover_stopped_postgres_config_transition "$TARGET_HASH" \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json"; then
+  printf 'maintenance recovery accepted a pair outside the applied and pending configurations\n' >&2
+  exit 1
+fi
+if grep -Eq '^(stop|rm|rename|start) ' "$MOCK_DOCKER_CALLS"; then
+  printf 'maintenance recovery changed containers before rejecting an unapproved pair\n' >&2
+  exit 1
+fi
+MOCK_PAIR_MODE=false
+MOCK_POSTGRES_ID=postgres-stopped-replacement
+MOCK_POSTGRES_HASH=$TARGET_HASH
+MOCK_POSTGRES_RUNNING=true
+MOCK_POSTGRES_HEALTH=healthy
+MOCK_ALL_POSTGRES_IDS=("$MOCK_POSTGRES_ID")
+MOCK_RUNNING_POSTGRES_IDS=("$MOCK_POSTGRES_ID")
+LIVE_HASH=$NEW_HASH
+: > "$WIPE_COMPOSE_CALLS"
+if demo_wipe_apply_postgres \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
+  "$CHANGED_CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"; then
+  printf 'resumed weekly wipe accepted a changed public client identity\n' >&2
+  exit 1
+fi
+if grep -Fq 'dropdb -U postgres --if-exists teagram' "$WIPE_COMPOSE_CALLS"; then
+  printf 'resumed weekly wipe dropped the database after client identity changed\n' >&2
+  exit 1
+fi
+[[ "$LIVE_HASH" == "$NEW_HASH" && "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$OLD_SHA" &&
+  -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
+  printf 'resumed weekly wipe changed PostgreSQL state after client identity mismatch\n' >&2
+  exit 1
+}
+: > "$WIPE_COMPOSE_CALLS"
+if demo_wipe_apply_postgres \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
+  "$CLIENT_CONFIG_SHA" "$CHANGED_BLOB_VALIDATION_SHA"; then
+  printf 'resumed weekly wipe accepted changed blob-mode validation\n' >&2
+  exit 1
+fi
+if grep -Fq 'dropdb -U postgres --if-exists teagram' "$WIPE_COMPOSE_CALLS"; then
+  printf 'resumed weekly wipe dropped the database after blob-mode validation changed\n' >&2
+  exit 1
+fi
+demo_write_postgres_config_transition "$OLD_SHA" "$NEW_SHA" "$TARGET_HASH" \
+  "$CLIENT_CONFIG_SHA" "$CHANGED_CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA" publishing
+demo_require_postgres_config_transition_evidence "$CHANGED_CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"
+demo_reconcile_postgres_config_transition "$LIVE_HASH" healthy
+[[ "$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == "$NEW_SHA" &&
+  -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
+  printf 'retry did not reconcile the replaced PostgreSQL configuration safely\n' >&2
+  exit 1
+}
+demo_require_postgres_configuration_current \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH"
+WIPE_EXPECTED_BASELINE=$NEW_SHA
+: > "$WIPE_COMPOSE_CALLS"
+demo_wipe_apply_postgres \
+  "$POSTGRES_GUARD_FIXTURES/healthcheck-only.json" "$TARGET_HASH" "$LIVE_HASH" "$NEW_SHA" \
+  "$CLIENT_CONFIG_SHA" "$BLOB_VALIDATION_SHA"
+grep -Fq 'up -d --wait --wait-timeout 120 postgres' "$WIPE_COMPOSE_CALLS"
+demo_clear_postgres_config_transition
+[[ ! -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]] || {
+  printf 'completed maintenance left a pending PostgreSQL transition\n' >&2
+  exit 1
+}
+
+BASH
+env POSTGRES_GUARD_FUNCTION="$POSTGRES_GUARD_FUNCTION" \
+  POSTGRES_GUARD_FIXTURES="$POSTGRES_GUARD_FIXTURES" \
+  bash "$POSTGRES_GUARD_TEST"
+"$SCRIPT_DIR/test-wipe-weekly-resume.sh" "$TMP_DIR/wipe-weekly-resume"
 
 SEED_SLOT_BIN="$TMP_DIR/seed-slot-bin"
 SEED_SLOT_STATE="$TMP_DIR/seed-slot-state"
@@ -2817,6 +3499,127 @@ BASH
 env TMP_DIR="$TMP_DIR" MIGRATION_FUNCTION="$MIGRATION_FUNCTION" \
   bash "$TMP_DIR/migration-wait-regression.sh"
 
+MIGRATION_ROLLOUT_FUNCTION="$TMP_DIR/demo-migrate-preserving-postgres.sh"
+sed -n '/^demo_run_migrations_preserving_postgres() {$/,/^}/p' \
+  "$SCRIPT_DIR/deploy-main.sh" > "$MIGRATION_ROLLOUT_FUNCTION"
+sed -n '/^demo_require_postgres_container_unchanged() {$/,/^}/p' \
+  "$SCRIPT_DIR/deploy-main.sh" >> "$MIGRATION_ROLLOUT_FUNCTION"
+sed -n '/^demo_require_candidate_image_current() {$/,/^}/p' \
+  "$SCRIPT_DIR/deploy-main.sh" >> "$MIGRATION_ROLLOUT_FUNCTION"
+cat > "$TMP_DIR/migration-postgres-rollout-regression.sh" <<'BASH'
+set -Eeuo pipefail
+source "$MIGRATION_FUNCTION"
+source "$MIGRATION_ROLLOUT_FUNCTION"
+POSTGRES_ID_FILE="$TMP_DIR/postgres-id"
+POSTGRES_RUNNING_FILE="$TMP_DIR/postgres-running"
+POSTGRES_ID_BEFORE_ROLLOUT=postgres-container-original
+CANDIDATE_STATE_FILE="$TMP_DIR/candidate-state"
+CANDIDATE_ID_FILE="$TMP_DIR/candidate-id"
+CANDIDATE_IMAGE_FILE="$TMP_DIR/candidate-image"
+COMPOSE_CALLS="$TMP_DIR/migration-postgres-compose-calls"
+printf '%s\n' postgres-container-original > "$POSTGRES_ID_FILE"
+printf '%s\n' true > "$POSTGRES_RUNNING_FILE"
+printf '%s\n' stopped > "$CANDIDATE_STATE_FILE"
+printf '%s\n' stale-candidate-container > "$CANDIDATE_ID_FILE"
+printf '%s\n' sha256:stale-image > "$CANDIDATE_IMAGE_FILE"
+FIXTURE_SHA=0123456789abcdef0123456789abcdef01234567
+CURRENT_IMAGE_ID=sha256:current-image
+STALE_IMAGE_ID=sha256:stale-image
+demo_fail() { printf 'fixture failure: %s\n' "$1" >&2; return 1; }
+demo_compose() {
+  printf '%s\n' "$*" >> "$COMPOSE_CALLS"
+  case "$*" in
+    'ps --status running -q postgres')
+      [[ "$(<"$POSTGRES_RUNNING_FILE")" == true ]] && cat "$POSTGRES_ID_FILE"
+      ;;
+    'ps --status running -q teagramd-next')
+      [[ "$(<"$CANDIDATE_STATE_FILE")" == running ]] && cat "$CANDIDATE_ID_FILE"
+      ;;
+    'rm -sf migrate') ;;
+    'up -d --no-deps migrate') ;;
+    'up -d migrate')
+      printf '%s\n' postgres-container-recreated > "$POSTGRES_ID_FILE"
+      ;;
+    'up -d --no-deps teagramd-next-seed') ;;
+    'up -d --no-deps --wait --wait-timeout 120 teagramd-next')
+      if [[ "$(<"$CANDIDATE_STATE_FILE")" != running ]]; then
+        printf '%s\n' running > "$CANDIDATE_STATE_FILE"
+        printf '%s\n' current-candidate-container > "$CANDIDATE_ID_FILE"
+        printf '%s\n' "$CURRENT_IMAGE_ID" > "$CANDIDATE_IMAGE_FILE"
+      fi
+      ;;
+    *'up '*teagramd-next*)
+      if [[ "$*" != *--no-deps* ]]; then
+        printf '%s\n' postgres-container-recreated > "$POSTGRES_ID_FILE"
+      fi
+      if [[ "$(<"$CANDIDATE_STATE_FILE")" != running ]]; then
+        printf '%s\n' running > "$CANDIDATE_STATE_FILE"
+        printf '%s\n' stale-candidate-container > "$CANDIDATE_ID_FILE"
+      fi
+      ;;
+    'ps -a -q migrate') printf '%s\n' migration-container ;;
+    *) printf 'unexpected fixture Compose call: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+demo_seed_compose() {
+  local arg
+  local -a mapped_args=()
+  for arg in "$@"; do
+    case "$arg" in
+      teagramd) mapped_args+=(teagramd-seed) ;;
+      teagramd-next) mapped_args+=(teagramd-next-seed) ;;
+      *) mapped_args+=("$arg") ;;
+    esac
+  done
+  demo_compose "${mapped_args[@]}"
+}
+docker() {
+  case "$*" in
+    'inspect --format {{.State.Running}} postgres-container-original') printf '%s\n' true ;;
+    'inspect --format {{.State.Running}} postgres-container-recreated') printf '%s\n' true ;;
+    'inspect --format {{.State.Health.Status}} postgres-container-original') printf '%s\n' healthy ;;
+    'inspect --format {{.Image}} current-candidate-container'|'inspect --format {{.Image}} stale-candidate-container')
+      cat "$CANDIDATE_IMAGE_FILE"
+      ;;
+    "image inspect --format {{index .Config.Labels \"org.opencontainers.image.revision\"}} $CURRENT_IMAGE_ID") printf '%s\n' "$FIXTURE_SHA" ;;
+    "image inspect --format {{index .Config.Labels \"org.opencontainers.image.revision\"}} $STALE_IMAGE_ID") printf '%s\n' stale-revision ;;
+    'wait migration-container') printf '%s\n' 0 ;;
+    *) printf 'unexpected fixture Docker call: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+demo_run_migrations_preserving_postgres 'fixture migrations'
+demo_seed_compose up -d --no-deps teagramd-next
+demo_compose up -d --no-deps --wait --wait-timeout 120 teagramd-next
+demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate
+demo_require_candidate_image_current teagramd-next "$FIXTURE_SHA" "$CURRENT_IMAGE_ID"
+[[ "$(<"$POSTGRES_ID_FILE")" == postgres-container-original ]]
+[[ "$(<"$POSTGRES_RUNNING_FILE")" == true ]]
+grep -Fxq 'up -d --no-deps migrate' "$COMPOSE_CALLS"
+grep -Fxq 'up -d --no-deps teagramd-next-seed' "$COMPOSE_CALLS"
+grep -Fxq 'up -d --no-deps --wait --wait-timeout 120 teagramd-next' "$COMPOSE_CALLS"
+printf '%s\n' stopped > "$CANDIDATE_STATE_FILE"
+printf '%s\n' stale-candidate-container > "$CANDIDATE_ID_FILE"
+printf '%s\n' "$STALE_IMAGE_ID" > "$CANDIDATE_IMAGE_FILE"
+demo_compose up -d --no-recreate --wait --wait-timeout 120 teagramd-next
+if demo_require_candidate_image_current teagramd-next "$FIXTURE_SHA" "$CURRENT_IMAGE_ID" >/dev/null 2>&1; then
+  printf 'stopped stale candidate passed the rollout image guard\n' >&2
+  exit 1
+fi
+if demo_require_candidate_image_current teagramd-next "$FIXTURE_SHA" "$STALE_IMAGE_ID" >/dev/null 2>&1; then
+  printf 'candidate image with a stale revision passed the rollout image guard\n' >&2
+  exit 1
+fi
+demo_compose up -d teagramd-next
+if demo_require_postgres_container_unchanged \
+  "$POSTGRES_ID_BEFORE_ROLLOUT" candidate >/dev/null 2>&1; then
+  printf 'candidate Compose up recreated PostgreSQL without failing the rollout guard\n' >&2
+  exit 1
+fi
+BASH
+env TMP_DIR="$TMP_DIR" MIGRATION_FUNCTION="$MIGRATION_FUNCTION" \
+  MIGRATION_ROLLOUT_FUNCTION="$MIGRATION_ROLLOUT_FUNCTION" \
+  bash "$TMP_DIR/migration-postgres-rollout-regression.sh"
+
 CLEANUP_FUNCTION="$TMP_DIR/init-demo-cleanup.sh"
 COMPOSE_CALLS="$TMP_DIR/init-demo-compose-calls"
 TMP_WORK_DIR="$TMP_DIR/init-demo-work"
@@ -2894,6 +3697,7 @@ BASH
 
 python3 "$SCRIPT_DIR/test-validate-env.py"
 python3 "$SCRIPT_DIR/test-fragment-link-host.py"
+"$SCRIPT_DIR/test-forced-command.sh"
 if [[ "$EUID" -eq 0 ]] || sudo -n true >/dev/null 2>&1; then
   "$SCRIPT_DIR/test-identity-import.sh"
 else

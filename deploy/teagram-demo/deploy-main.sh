@@ -25,6 +25,7 @@ PREV_IMAGE_REVISION=
 PREV_IMAGE_REF=
 CANDIDATE_IMAGE_REF=
 CANDIDATE_IMAGE_ID=
+POSTGRES_ID_BEFORE_ROLLOUT=
 DB_DUMP=
 RESTORE_DB=
 RESTORE_DB_CREATED=0
@@ -79,6 +80,98 @@ demo_restore_env_after_rollback() {
     return 1
   }
   DEMO_ENV_BACKUP=
+}
+
+demo_run_migrations_preserving_postgres() {
+  local description="$1" postgres_id postgres_running postgres_health
+  local -a postgres_ids=() postgres_ids_after=()
+
+  mapfile -t postgres_ids < <(demo_compose ps --status running -q postgres)
+  ((${#postgres_ids[@]} == 1)) || {
+    demo_fail 'running demo database is missing or ambiguous before migrations'
+    return 1
+  }
+  postgres_id=${postgres_ids[0]}
+  if ! postgres_running=$(docker inspect --format '{{.State.Running}}' "$postgres_id") ||
+    [[ "$postgres_running" != true ]]; then
+    demo_fail 'demo database is not running before migrations'
+    return 1
+  fi
+  if ! postgres_health=$(docker inspect --format '{{.State.Health.Status}}' "$postgres_id") ||
+    [[ "$postgres_health" != healthy ]]; then
+    demo_fail 'demo database is not healthy before migrations'
+    return 1
+  fi
+  POSTGRES_ID_BEFORE_ROLLOUT=$postgres_id
+
+  demo_compose rm -sf migrate >/dev/null
+  demo_compose up -d --no-deps migrate
+  demo_wait_migration demo_compose "$description"
+
+  mapfile -t postgres_ids_after < <(demo_compose ps --status running -q postgres)
+  ((${#postgres_ids_after[@]} == 1)) && [[ "${postgres_ids_after[0]}" == "$postgres_id" ]] || {
+    demo_fail 'demo database container changed while migrations were running'
+    return 1
+  }
+  if ! postgres_running=$(docker inspect --format '{{.State.Running}}' "$postgres_id") ||
+    [[ "$postgres_running" != true ]]; then
+    demo_fail 'demo database stopped while migrations were running'
+    return 1
+  fi
+}
+
+demo_require_postgres_container_unchanged() {
+  local expected_id="$1" phase="$2" postgres_id postgres_running
+  local -a postgres_ids=()
+
+  [[ -n "$expected_id" ]] || {
+    demo_fail 'expected demo database container ID is missing'
+    return 1
+  }
+  mapfile -t postgres_ids < <(demo_compose ps --status running -q postgres)
+  (("${#postgres_ids[@]}" == 1)) && [[ "${postgres_ids[0]}" == "$expected_id" ]] || {
+    demo_fail "demo database container changed during $phase"
+    return 1
+  }
+  postgres_id=${postgres_ids[0]}
+  if ! postgres_running=$(docker inspect --format '{{.State.Running}}' "$postgres_id") ||
+    [[ "$postgres_running" != true ]]; then
+    demo_fail "demo database stopped during $phase"
+    return 1
+  fi
+}
+
+demo_require_candidate_image_current() {
+  local server="$1" expected_sha="$2" expected_image_id="$3"
+  local candidate_id image_id revision
+  local -a candidate_ids=()
+
+  case "$server" in
+    teagramd|teagramd-next) ;;
+    *) demo_fail 'candidate server is not a known demo slot'; return 1 ;;
+  esac
+  mapfile -t candidate_ids < <(demo_compose ps --status running -q "$server")
+  (("${#candidate_ids[@]}" == 1)) || {
+    demo_fail 'running demo candidate is missing or ambiguous'
+    return 1
+  }
+  candidate_id=${candidate_ids[0]}
+  if ! image_id=$(docker inspect --format '{{.Image}}' "$candidate_id"); then
+    demo_fail 'running demo candidate image could not be inspected'
+    return 1
+  fi
+  [[ "$image_id" == "$expected_image_id" ]] || {
+    demo_fail 'running demo candidate image differs from the pulled candidate image'
+    return 1
+  }
+  if ! revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_id"); then
+    demo_fail 'running demo candidate revision could not be inspected'
+    return 1
+  fi
+  [[ "$revision" == "$expected_sha" ]] || {
+    demo_fail 'running demo candidate revision does not match the requested SHA'
+    return 1
+  }
 }
 
 demo_restore_legacy_edge_after_rollback() {
@@ -397,7 +490,6 @@ demo_resume_interrupted_install() {
 }
 
 demo_require_root
-demo_prepare_edge_config_permissions
 [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || demo_fail 'DEPLOY_SHA must be a full 40-hex commit SHA'
 [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || demo_fail 'DEPLOY_IMAGE_DIGEST must be a trusted sha256 digest'
 [[ "$PREV_SHA" =~ ^[0-9a-f]{40}$ ]] || demo_fail 'PREVIOUS_SHA must be a full 40-hex commit SHA'
@@ -407,6 +499,8 @@ if [[ "${DEMO_DEPLOY_LOCK_HELD:-0}" != 1 ]]; then
   exec 9> "$LOCK_PATH"
   flock -x 9
 fi
+demo_require_no_pending_postgres_config_transition
+demo_prepare_edge_config_permissions
 demo_capture_env_for_rollback
 demo_require_env
 [[ "$(git -C "$DEMO_REPO_ROOT" rev-parse HEAD)" == "$SHA" ]] || demo_fail 'checkout is not the requested deployment SHA'
@@ -460,8 +554,8 @@ mapfile -t POSTGRES_IDS < <(demo_compose ps -q postgres)
 (("${#POSTGRES_IDS[@]}" == 1)) || demo_fail 'running demo database is missing or ambiguous'
 TARGET_POSTGRES_HASH=$(demo_compose config --hash postgres | awk '$1 == "postgres" {print $2}')
 LIVE_POSTGRES_HASH=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "${POSTGRES_IDS[0]}")
-[[ "$TARGET_POSTGRES_HASH" =~ ^[0-9a-f]{64}$ && "$LIVE_POSTGRES_HASH" == "$TARGET_POSTGRES_HASH" ]] ||
-  demo_fail 'PostgreSQL Compose settings changed; handle database image or volume migrations separately'
+demo_require_postgres_configuration_current \
+  "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH" "$PREV_SHA"
 python3 "$MODE_HELPER" containers --checkout "$DEMO_REPO_ROOT" \
   < "$TMP_DIR/containers.raw.json" > "$TMP_DIR/containers.json"
 python3 "$MODE_HELPER" compose --checkout "$DEMO_REPO_ROOT" \
@@ -518,9 +612,7 @@ OLD_SPKI=$(jq -er '.mtproto.rsa_spki' "$BACKUP_DIR/client.json")
 CANDIDATE_SPKI=$(jq -er '.mtproto.rsa_spki' "$TMP_DIR/client-before-migration.json")
 [[ "$CANDIDATE_SPKI" == "$OLD_SPKI" ]] || demo_fail 'candidate changed the persistent RSA identity'
 
-demo_compose rm -sf migrate >/dev/null
-demo_compose up -d migrate
-demo_wait_migration demo_compose 'deployment migrations'
+demo_run_migrations_preserving_postgres 'deployment migrations'
 demo_compose run --rm --no-deps teagramd-maintenance client-config > "$TMP_DIR/client.json"
 jq -e '
   .version == 1
@@ -545,11 +637,13 @@ if [[ -n "$BACKUP_GENERATION" ]]; then
   [[ "$NEW_GENERATION" == "$BACKUP_GENERATION" ]] || demo_fail 'deployment changed the stored wipe generation'
 fi
 CANDIDATE_STARTED=1
-demo_seed_compose up -d "$CANDIDATE_SERVER"
+demo_seed_compose up -d --no-deps "$CANDIDATE_SERVER"
 CANDIDATE_IMAGE_ID=$(demo_seed_candidate_image_id "$CANDIDATE_SERVER" "$SHA")
 "$SCRIPT_DIR/seed-demo.sh" --seed --endpoint "$CANDIDATE_ENDPOINT"
 "$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint "$CANDIDATE_ENDPOINT"
-demo_compose up -d --wait --wait-timeout 120 "$CANDIDATE_SERVER"
+demo_compose up -d --no-deps --wait --wait-timeout 120 "$CANDIDATE_SERVER"
+demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate
+demo_require_candidate_image_current "$CANDIDATE_SERVER" "$SHA" "$CANDIDATE_IMAGE_ID"
 
 # HAProxy checks both candidate listeners before routing to them. The previous
 # server remains enabled until both candidate checks pass.
