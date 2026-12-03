@@ -322,6 +322,39 @@ for obsolete_menu_verb in hostname live ps logs env-names fingerprints run help;
   [[ "$cutover_text" != *"\`$obsolete_menu_verb\`"* ]] ||
     fail "the cutover must not list Compose-era menu verb: $obsolete_menu_verb"
 done
+inline_menu_commands_status=0
+inline_menu_commands="$(grep --extended-regexp --only-matching \
+  '`ssh[[:space:]]+teagram-ops[[:space:]]+[^`]+`' <<< "$cutover_text")" ||
+  inline_menu_commands_status=$?
+case "$inline_menu_commands_status" in
+  0) ;;
+  1) inline_menu_commands='' ;;
+  *) fail 'could not inspect inline teagram-ops commands' ;;
+esac
+while IFS= read -r inline_menu_command; do
+  [[ -n "$inline_menu_command" ]] || continue
+  case "$inline_menu_command" in
+    '`ssh teagram-ops status`'|\
+    '`ssh teagram-ops logs <pod>`'|\
+    '`ssh teagram-ops restart`'|\
+    '`ssh teagram-ops rollout history`') ;;
+    *) fail "the cutover must use an accepted inline teagram-ops command: $inline_menu_command" ;;
+  esac
+done <<< "$inline_menu_commands"
+logs_forms_status=0
+logs_forms="$(grep --extended-regexp --only-matching \
+  'logs[[:space:]]+<[^>]+>' <<< "$cutover_text")" ||
+  logs_forms_status=$?
+case "$logs_forms_status" in
+  0) ;;
+  1) fail 'the cutover must document the accepted logs <pod> form' ;;
+  *) fail 'could not inspect teagram-ops logs forms' ;;
+esac
+while IFS= read -r logs_form; do
+  [[ -n "$logs_form" ]] || continue
+  [[ "$logs_form" == 'logs <pod>' ]] ||
+    fail "the only accepted teagram-ops logs form is logs <pod>: $logs_form"
+done <<< "$logs_forms"
 tracked_doc_globs=('*.md' '*.mdx' '*.rst' '*.adoc')
 legacy_ssh_status=0
 git grep -n -E \
