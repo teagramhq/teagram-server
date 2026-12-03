@@ -80,12 +80,16 @@ migrate_legacy_runtime_paths() {
     [[ ! -L "$path" ]] || fail "legacy runtime parent is a symlink: $path"
   done
 
-  prepare_runtime_dirs || fail 'could not prepare proxy runtime paths for legacy migration'
-  migrate_legacy_runtime_path "$legacy_tmp/turnstile-egress" "$RUNTIME_DIR/tmp/turnstile-egress"
+  prepare_runtime_dirs || fail 'could not prepare runtime directories for legacy migration'
+  if [[ -e "$legacy_tmp/turnstile-egress" || -L "$legacy_tmp/turnstile-egress" ]]; then
+    install -d -o root -g root -m 0755 "$RUNTIME_DIR/tmp/turnstile-egress" \
+      || fail 'could not prepare the legacy egress-proxy runtime path'
+    migrate_legacy_runtime_path "$legacy_tmp/turnstile-egress" "$RUNTIME_DIR/tmp/turnstile-egress"
+  fi
   migrate_legacy_runtime_path "$legacy_tmp/haproxy" "$RUNTIME_DIR/tmp/haproxy"
   migrate_legacy_runtime_path "$legacy_tmp/edge" "$RUNTIME_DIR/tmp/edge"
   migrate_legacy_runtime_path "$legacy_state/haproxy-run" "$RUNTIME_DIR/haproxy-run"
-  prepare_runtime_dirs || fail 'migrated proxy runtime paths have unexpected ownership or modes'
+  prepare_runtime_dirs || fail 'migrated runtime paths have unexpected ownership or modes'
 }
 
 cleanup() {

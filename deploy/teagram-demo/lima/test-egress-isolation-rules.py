@@ -1329,7 +1329,7 @@ compose_stack() {
       fi
     done
     if (( ${#services[@]} == 0 )); then
-      services=(postgres migrate teagramd turnstile-egress haproxy edge cloudflared)
+      services=(postgres migrate teagramd haproxy edge cloudflared)
     fi
     for service in "${services[@]}"; do
       if ! grep -Fqx "$service" "$TEAGRAM_TEST_RUNNING_SERVICES"; then
@@ -1349,7 +1349,7 @@ stack_reconcile_locked
             log = pathlib.Path(directory) / "reconcile.log"
             running_services = pathlib.Path(directory) / "running-services"
             running_services.write_text(
-                "\n".join(("postgres", "teagramd", "turnstile-egress", "haproxy", "edge"))
+                "\n".join(("postgres", "teagramd", "haproxy", "edge"))
                 + "\n",
                 encoding="utf-8",
             )
@@ -1437,8 +1437,6 @@ stack_reconcile_locked
                     f"compose:{active_ref}:up -d --no-build --no-deps "
                     "--wait --wait-timeout 120 postgres",
                     f"compose:{active_ref}:up -d --no-build --no-deps "
-                    "--wait --wait-timeout 120 turnstile-egress",
-                    f"compose:{active_ref}:up -d --no-build --no-deps "
                     "--wait --wait-timeout 120 teagramd",
                     f"compose:{active_ref}:up -d --no-build --no-deps "
                     "--wait --wait-timeout 120 haproxy",
@@ -1452,7 +1450,6 @@ stack_reconcile_locked
                 set(running_services.read_text(encoding="utf-8").splitlines()),
                 {
                     "postgres",
-                    "turnstile-egress",
                     "haproxy",
                     "teagramd",
                     "edge",
@@ -1490,7 +1487,7 @@ compose_stack() {
       fi
     done
     if (( ${#services[@]} == 0 )); then
-      services=(postgres migrate turnstile-egress teagramd haproxy edge cloudflared)
+      services=(postgres migrate teagramd haproxy edge cloudflared)
     fi
     for service in "${services[@]}"; do
       if [[ $service == "$TEAGRAM_TEST_FAIL_SERVICE" && ! -e $TEAGRAM_TEST_FAIL_ONCE_FILE ]]; then
@@ -1513,7 +1510,7 @@ stack_start_locked
             log = pathlib.Path(directory) / "supervisor-restart.log"
             running_services = pathlib.Path(directory) / "running-services"
             running_services.write_text(
-                "\n".join(("postgres", "turnstile-egress", "teagramd")) + "\n",
+                "\n".join(("postgres", "teagramd")) + "\n",
                 encoding="utf-8",
             )
             failed_once = pathlib.Path(directory) / "failed-once"
@@ -1550,7 +1547,6 @@ stack_start_locked
                 running,
                 {
                     "postgres",
-                    "turnstile-egress",
                     "teagramd",
                     "haproxy",
                     "edge",
@@ -1582,7 +1578,7 @@ compose_stack() {
   shift
   printf 'compose:%s:%s\n' "$image_ref" "$*" >> "$TEAGRAM_TEST_STACK_LOG"
   if [[ "$1" == ps ]]; then
-    printf '%s\n' postgres turnstile-egress haproxy edge cloudflared
+    printf '%s\n' postgres haproxy edge cloudflared
   fi
 }
 apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }

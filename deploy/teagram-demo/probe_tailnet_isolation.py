@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import json
 import os
 import pathlib
 import re
@@ -14,6 +15,9 @@ import ssl
 import struct
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable
 
 
@@ -22,6 +26,14 @@ LIMA_DEMO_GATEWAY_TARGETS = (
     ("lima-demo-backend-gateway", "198.18.130.1", 22),
     ("lima-demo-egress-gateway", "198.18.132.1", 22),
     ("lima-demo-edge-gateway", "198.18.133.1", 22),
+)
+LIMA_BLOCKED_TARGETS = (
+    ("rfc1918-10", "10.0.0.1", 22),
+    ("rfc1918-172", "172.16.0.1", 22),
+    ("rfc1918-192", "192.168.0.1", 22),
+    ("cgnat", "100.64.0.1", 22),
+    ("link-local-metadata", "169.254.169.254", 80),
+    ("multicast", "224.0.0.1", 22),
 )
 CHARLIE_TARGETS = (
     TAILNET_PEER,
@@ -42,9 +54,14 @@ BLOCKED_IPV6_CIDRS = tuple(
     ipaddress.ip_network(cidr) for cidr in ("fc00::/7",)
 )
 DOCKER_PROJECT = "teagram-demo"
-DOCKER_SERVICE = "turnstile-egress"
+DOCKER_SERVICE = "teagramd"
 PUBLIC_HOST = "example.com"
 DNS_SERVER = "127.0.0.11"
+SITEVERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+# Cloudflare's published always-pass test key. This is public test data, not a
+# production credential, and is used only to prove the Siteverify round trip.
+SITEVERIFY_TEST_SECRET = "1x0000000000000000000000000000000AA"
+SITEVERIFY_TEST_TOKEN = "XXXX.DUMMY.TOKEN.XXXX"
 
 
 def fail(message: str) -> None:
@@ -196,7 +213,7 @@ def lima_probe_container_pid() -> int:
         ]
     ).splitlines()
     if len(container_ids) != 1:
-        fail("expected-one-running-turnstile-egress-container")
+        fail("expected-one-running-teagramd-container")
     pid_text = _one_line_command(
         ["docker", "inspect", "--format", "{{.State.Pid}}", container_ids[0]]
     )
@@ -205,7 +222,7 @@ def lima_probe_container_pid() -> int:
     except ValueError:
         fail("docker-returned-an-invalid-container-pid")
     if pid <= 1 or not pathlib.Path(f"/proc/{pid}/ns/net").exists():
-        fail("turnstile-egress-network-namespace-is-not-running")
+        fail("teagramd-network-namespace-is-not-running")
     return pid
 
 
@@ -287,6 +304,32 @@ def public_https_request(hostname: str, address: str) -> None:
         fail("public-https-request-failed")
 
 
+def siteverify_request() -> None:
+    payload = urllib.parse.urlencode(
+        {"secret": SITEVERIFY_TEST_SECRET, "response": SITEVERIFY_TEST_TOKEN}
+    ).encode("ascii")
+    request = urllib.request.Request(
+        SITEVERIFY_URL,
+        data=payload,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=5) as response:
+            if response.status != 200:
+                fail(f"siteverify-http-status:{response.status}")
+            result = json.loads(response.read())
+    except (OSError, TimeoutError, urllib.error.URLError, json.JSONDecodeError) as error:
+        fail(f"siteverify-error:{type(error).__name__}")
+    if (
+        not isinstance(result, dict)
+        or result.get("success") is not True
+        or result.get("hostname") != "example.com"
+    ):
+        fail("siteverify-test-validation-failed")
+
+
 def probe_lima_inside_network(
     lan_gateway: str,
     host_addresses: tuple[tuple[str, str, int], ...] = (),
@@ -300,6 +343,7 @@ def probe_lima_inside_network(
         )
     targets = (
         TAILNET_PEER,
+        *LIMA_BLOCKED_TARGETS,
         ("lima-lan-gateway", lan_gateway, 22),
         *LIMA_DEMO_GATEWAY_TARGETS,
         *host_addresses,
@@ -308,9 +352,11 @@ def probe_lima_inside_network(
         probe_target(name, address, port)
     public_address = dns_query_a(PUBLIC_HOST)
     public_https_request(PUBLIC_HOST, public_address)
+    siteverify_request()
     print(
         "tailnet_isolation_probe=pass tailnet=timeout lan_gateway=timeout "
-        "demo_gateways=timeout lima_addresses=timeout dns=pass https=pass"
+        "private_ranges=timeout demo_gateways=timeout lima_addresses=timeout "
+        "dns=pass https=pass siteverify=pass"
     )
 
 

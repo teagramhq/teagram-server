@@ -28,6 +28,19 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
             ),
         )
 
+    def test_lima_probe_targets_each_blocked_destination_class(self) -> None:
+        self.assertEqual(
+            probe_tailnet_isolation.LIMA_BLOCKED_TARGETS,
+            (
+                ("rfc1918-10", "10.0.0.1", 22),
+                ("rfc1918-172", "172.16.0.1", 22),
+                ("rfc1918-192", "192.168.0.1", 22),
+                ("cgnat", "100.64.0.1", 22),
+                ("link-local-metadata", "169.254.169.254", 80),
+                ("multicast", "224.0.0.1", 22),
+            ),
+        )
+
     def test_lima_targets_tailnet_peer_and_discovered_lan_gateway(self) -> None:
         host_targets = (
             ("lima-host-eth0", "10.0.0.2", 22),
@@ -43,6 +56,7 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
                 probe_tailnet_isolation, "dns_query_a", return_value="93.184.216.34"
             ) as dns,
             mock.patch.object(probe_tailnet_isolation, "public_https_request") as https,
+            mock.patch.object(probe_tailnet_isolation, "siteverify_request") as siteverify,
         ):
             probe_tailnet_isolation.probe_lima_inside_network("10.0.0.1", host_targets)
 
@@ -50,6 +64,10 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
             [call.args[0] for call in connect.call_args_list],
             [
                 ("100.124.236.66", 22),
+                *[
+                    (address, port)
+                    for _, address, port in probe_tailnet_isolation.LIMA_BLOCKED_TARGETS
+                ],
                 ("10.0.0.1", 22),
                 *(
                     (address, port)
@@ -61,8 +79,9 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
         )
         dns.assert_called_once_with("example.com")
         https.assert_called_once_with("example.com", "93.184.216.34")
+        siteverify.assert_called_once_with()
 
-    def test_lima_probe_enters_the_running_egress_network_namespace(self) -> None:
+    def test_lima_probe_enters_the_running_teagramd_network_namespace(self) -> None:
         with (
             mock.patch.object(probe_tailnet_isolation.os, "geteuid", return_value=0),
             mock.patch.object(
@@ -125,6 +144,7 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
                 probe_tailnet_isolation, "dns_query_a", return_value="93.184.216.34"
             ),
             mock.patch.object(probe_tailnet_isolation, "public_https_request"),
+            mock.patch.object(probe_tailnet_isolation, "siteverify_request"),
         ):
             probe_tailnet_isolation.probe_lima_inside_network(
                 "10.0.0.1", host_addresses, ipv6_enabled=False
@@ -281,7 +301,7 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
                     "--filter",
                     "label=com.docker.compose.project=teagram-demo",
                     "--filter",
-                    "label=com.docker.compose.service=turnstile-egress",
+                    "label=com.docker.compose.service=teagramd",
                 ],
             )
 
@@ -364,6 +384,65 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
                 self.assertEqual(context.verify_mode, probe_tailnet_isolation.ssl.CERT_REQUIRED)
                 self.assertIs(context.raw_socket, raw_socket)
                 self.assertEqual(context.server_hostname, "example.com")
+
+    def test_siteverify_posts_public_test_credentials_without_a_proxy(self) -> None:
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self) -> "FakeResponse":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'{"success":true,"hostname":"example.com"}'
+
+        opener = mock.Mock()
+        opener.open.return_value = FakeResponse()
+        with mock.patch.object(
+            probe_tailnet_isolation.urllib.request,
+            "build_opener",
+            return_value=opener,
+        ) as build_opener:
+            probe_tailnet_isolation.siteverify_request()
+
+        handler = build_opener.call_args.args[0]
+        self.assertIsInstance(handler, probe_tailnet_isolation.urllib.request.ProxyHandler)
+        self.assertEqual(handler.proxies, {})
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, probe_tailnet_isolation.SITEVERIFY_URL)
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("Content-type"), "application/x-www-form-urlencoded")
+        self.assertIn(
+            b"secret=" + probe_tailnet_isolation.SITEVERIFY_TEST_SECRET.encode("ascii"),
+            request.data,
+        )
+
+    def test_siteverify_probe_rejects_non_success_response(self) -> None:
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self) -> "FakeResponse":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'{"success":false}'
+
+        opener = mock.Mock()
+        opener.open.return_value = FakeResponse()
+        with (
+            mock.patch.object(
+                probe_tailnet_isolation.urllib.request,
+                "build_opener",
+                return_value=opener,
+            ),
+            self.assertRaises(SystemExit),
+        ):
+            probe_tailnet_isolation.siteverify_request()
 
     def test_dns_lookup_uses_docker_embedded_dns(self) -> None:
         fake_socket = mock.MagicMock()

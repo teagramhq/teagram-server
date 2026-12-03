@@ -857,7 +857,7 @@ checks = {
     and 'restore_checkout_after_deploy "$deploy_rc" "$previous"' in forced,
     "all writable proxy paths are outside the privileged checkout": all(
         f"/var/lib/teagram-demo/lima/runtime/{suffix}" in compose
-        for suffix in ("tmp/turnstile-egress", "tmp/haproxy", "tmp/edge", "haproxy-run")
+        for suffix in ("tmp/haproxy", "tmp/edge", "haproxy-run")
     ) and ".state/teagram-demo/tmp/" not in compose,
     "rollback removes the candidate and restarts the previous image": 'rm -f teagramd' in cleanup
     and 'lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate' in cleanup,

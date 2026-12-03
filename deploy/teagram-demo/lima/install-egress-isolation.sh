@@ -743,7 +743,7 @@ stack_reconcile_locked() {
   local -a running_services_list=()
   local -a missing_services=()
   local -A running=()
-  local -a expected_services=(postgres turnstile-egress teagramd haproxy edge cloudflared)
+  local -a expected_services=(postgres teagramd haproxy edge cloudflared)
 
   active_image_ref=$(active_release_image_ref) \
     || fail 'cannot read the validated active Lima release'
