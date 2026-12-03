@@ -722,8 +722,8 @@ diagnostic_step = re.search(
     r"(?P<body>.*?)(?=^      - name: |\Z)",
     job_body,
 )
-diagnostic_gate = re.search(
-    r"(?ms)^      - name: Enforce the 49 MiB seed diagnostic result\n"
+diagnostic_summary = re.search(
+    r"(?ms)^      - name: Add 49 MiB seed diagnostic to the job summary\n"
     r"(?P<body>.*?)(?=^      - name: |\Z)",
     job_body,
 )
@@ -740,11 +740,12 @@ if (
 ):
     raise SystemExit("CI must classify attributable PostgreSQL OOM evidence before the raised-cap reseed check")
 if (
-    diagnostic_gate is None
-    or "steps.seed_diagnostic.outcome" not in diagnostic_gate.group("body")
-    or job_body.find(diagnostic_gate.group(0)) < job_body.find("name: Tear down")
+    diagnostic_summary is None
+    or "steps.seed_diagnostic.outputs.result" not in diagnostic_summary.group("body")
+    or "steps.seed_diagnostic.outcome" not in diagnostic_summary.group("body")
+    or "Enforce the 49 MiB seed diagnostic result" in job_body
 ):
-    raise SystemExit("CI must enforce the diagnostic result after collecting the raised-cap reseed report")
+    raise SystemExit("CI must report inconclusive diagnostics without gating the raised-cap reseed check")
 if job_body.find("name: Build image") > job_body.find("name: Verify Lima startup and reseed memory headroom"):
     raise SystemExit("Lima full-stack memory check must reuse the image built in test-compose")
 if "timeout-minutes: 45" not in step.group("body") or "timeout-minutes: 75" not in job_body:

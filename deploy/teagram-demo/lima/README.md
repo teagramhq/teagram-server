@@ -200,9 +200,11 @@ During the seed, `memory.events` reached `max=413` while `oom=0` and
 `oom_kill=0`. A backend SIGKILL plus memory pressure does not identify who sent
 signal 9 and is inconclusive as OOM evidence. In run 47024405346, healthy
 initial and reseed calls completed in 49 seconds and 45 seconds. The 49 MiB
-diagnostic gate now accepts only a recorded cgroup OOM kill or a Docker-confirmed
+diagnostic classifies only a recorded cgroup OOM kill or a Docker-confirmed
 container OOM kill with increased cgroup `max` events; a backend SIGKILL alone
-does not pass the gate.
+remains inconclusive. This cap-pressure experiment is intermittent, so an
+inconclusive result is retained in the CI summary and artifact without failing
+the independent raised-cap reseed check.
 
 On PR head `bee08f34`, [CI run 47069683537](https://github.com/teagramhq/teagram-server/actions/runs/47069683537)
 failed in the 49 MiB diagnostic, before the raised-cap reseed. Its artifact
@@ -228,6 +230,16 @@ the old `0b510382` run itself emitted no logs that prove its exact termination
 cause. The same run continued to the raised-cap reseed, which passed and
 produced the per-service measurements in the table above ([`test: compose` job
 144148658165](https://github.com/teagramhq/teagram-server/actions/runs/47076314455/job/144148658165)).
+
+On PR head `e9ea4b8d`, [CI run 47083727459](https://github.com/teagramhq/teagram-server/actions/runs/47083727459)
+recorded a backend SIGKILL and PostgreSQL postmaster recovery during the 49 MiB
+diagnostic. `memory.events:max` rose from 301 to 358 while `oom=0` and
+`oom_kill=0`, and the PostgreSQL container remained running, so the classifier
+correctly reported this run as inconclusive. The raised-cap reseed step passed
+and uploaded its report; the overall job failed later because the former final
+gate treated an inconclusive diagnostic as a failure. The workflow now keeps
+that result visible without making the diagnostic's intermittent reproduction
+a gate.
 
 ## Blobs
 
