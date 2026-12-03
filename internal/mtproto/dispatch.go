@@ -89,6 +89,9 @@ type Request struct {
 	// contentRPCAdmitted records that concurrent dispatch performed replay
 	// admission before recording an invokeWithLayer declaration.
 	contentRPCAdmitted bool
+	// msgIDTimeChecked records that concurrent dispatch validated the request
+	// before replay admission, so a queued worker does not validate it again.
+	msgIDTimeChecked bool
 
 	// rpcMethod and rpcResult are set by the dispatcher and reply path for the
 	// optional RPC tracing boundary. rpcTypeID supports acknowledgement failure

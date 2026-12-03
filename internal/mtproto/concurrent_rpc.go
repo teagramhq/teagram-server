@@ -251,6 +251,14 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 		return false, nil
 	}
 	if method.hasLayer {
+		// Validate before replay admission. A rejected request must remain
+		// eligible for a bad_msg_notification when the client retransmits it.
+		if s.checkMsgIDTime {
+			if msgIDTimeError(req.MsgID, s.clock.Now()) != 0 {
+				return false, nil
+			}
+			req.msgIDTimeChecked = true
+		}
 		// Replay admission is the receive-order boundary for a declaration. A
 		// retransmission must be discarded or answered before it can change the
 		// connection's layer, even when its original RPC is queued or complete.

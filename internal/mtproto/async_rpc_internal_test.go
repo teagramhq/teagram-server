@@ -334,6 +334,94 @@ func TestQueuedConcurrentRPCDoesNotOverwriteNewerLayer(t *testing.T) {
 	}
 }
 
+type concurrentLayerTimeWindowHandler struct {
+	mu                 sync.Mutex
+	conn               *Conn
+	searchCounterCalls int
+	configCalls        int
+}
+
+func (*concurrentLayerTimeWindowHandler) CanRunConcurrently(id uint32) bool {
+	return id == tg.MessagesGetSearchCountersRequestTypeID
+}
+
+func (h *concurrentLayerTimeWindowHandler) OnMessage(c *Conn, req *Request) error {
+	id, err := req.BodyBuffer().PeekID()
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	h.conn = c
+	switch id {
+	case tg.MessagesGetSearchCountersRequestTypeID:
+		h.searchCounterCalls++
+	case tg.HelpGetConfigRequestTypeID:
+		h.configCalls++
+	}
+	h.mu.Unlock()
+	return c.SendResult(req, &tg.BoolTrue{})
+}
+
+func TestOutOfWindowLayeredConcurrentRPCIsRejectedBeforeReplayAdmission(t *testing.T) {
+	key := shutdownTestAuthKey()
+	now := time.Now()
+	staleID := int64(proto.NewMessageID(now.Add(-10*time.Minute), proto.MessageFromClient))
+	staleID -= staleID % 4
+	currentID := int64(proto.NewMessageID(now, proto.MessageFromClient))
+	currentID -= currentID % 4
+	handler := &concurrentLayerTimeWindowHandler{}
+	layeredCounter := &tg.InvokeWithLayerRequest{
+		Layer: 228,
+		Query: &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}},
+	}
+	server, conn := asyncRPCBatchServer(t, key, handler,
+		shutdownClientFrame(t, key, 42, staleID, layeredCounter),
+		shutdownClientFrame(t, key, 42, staleID, layeredCounter),
+		shutdownClientFrame(t, key, 42, currentID, &tg.HelpGetConfigRequest{}),
+	)
+	server.checkMsgIDTime = true
+
+	served := make(chan error, 1)
+	go func() { served <- server.ServeConn(context.Background(), conn) }()
+	conn.end()
+	select {
+	case err := <-served:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("ServeConn = %v, want io.EOF", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve loop did not finish after out-of-window layered RPCs")
+	}
+
+	handler.mu.Lock()
+	searchCounterCalls, configCalls, observedConn := handler.searchCounterCalls, handler.configCalls, handler.conn
+	handler.mu.Unlock()
+	if searchCounterCalls != 0 {
+		t.Errorf("out-of-window getSearchCounters handler calls = %d, want 0", searchCounterCalls)
+	}
+	if configCalls != 1 || observedConn == nil {
+		t.Fatalf("valid config handler calls/connection = %d/%t, want 1/true", configCalls, observedConn != nil)
+	}
+	if layer, known := observedConn.DeclaredLayer(); known {
+		t.Errorf("declared layer after rejected requests = %d, want unknown", layer)
+	}
+
+	var badCodes []int
+	replies := conn.repliesForKey(t, key)
+	for _, reply := range replies {
+		var bad mt.BadMsgNotification
+		if err := bad.Decode(&bin.Buffer{Buf: reply.body}); err == nil && bad.BadMsgID == staleID {
+			badCodes = append(badCodes, bad.ErrorCode)
+		}
+	}
+	if !slices.Equal(badCodes, []int{badMsgIDTooLow, badMsgIDTooLow}) {
+		t.Errorf("bad_msg_notification codes for retransmitted stale request = %v, want [%d %d]", badCodes, badMsgIDTooLow, badMsgIDTooLow)
+	}
+	if _, _, ok := asyncRPCResult(t, replies, currentID); !ok {
+		t.Errorf("no rpc_result for valid config request %d", currentID)
+	}
+}
+
 type concurrentLayerReplayHandler struct {
 	mu        sync.Mutex
 	started   chan int64

@@ -404,7 +404,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 	switch id {
 	case proto.MessageContainerTypeID, mt.MsgsAckTypeID, mt.MsgsAllInfoTypeID:
 	default:
-		if !s.checkMsgIDTime {
+		if !s.checkMsgIDTime || req.msgIDTimeChecked {
 			break
 		}
 		if code := msgIDTimeError(req.MsgID, s.clock.Now()); code != 0 {
