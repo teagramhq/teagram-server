@@ -4,7 +4,6 @@ umask 077
 
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -P "$SCRIPT_DIR/../../.." && pwd)
-POSTGRES_IMAGE=mirror.gcr.io/library/postgres:18-alpine@sha256:d8703cd7fba306b9fec9268ecedfa8a966846c053036a60e3635791957eb2f66
 BUSYBOX_IMAGE=${BUSYBOX_IMAGE:-ghcr.io/teagramhq/teagram-server-busybox:1.37@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e}
 PROJECT="teagram-lima-memory-$(date +%s)-$$-${RANDOM}"
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/teagram-lima-memory.XXXXXX")
@@ -43,7 +42,8 @@ compose() {
     --file "$TMP_DIR/override.yaml"
   )
   if [[ -n "${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" ]]; then
-    compose_args+=(--file "$TEAGRAM_COMPOSE_HUB_FALLBACK_FILE")
+    # The shared fallback includes services outside this Lima stack.
+    compose_args+=(--file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.hub-fallback.yml")
   fi
   env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
     -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST \
@@ -98,7 +98,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for tool in docker openssl python3 awk install stat sed grep tail date sleep; do
+for tool in docker openssl python3 jq awk install stat sed grep tail date sleep; do
   command -v "$tool" >/dev/null 2>&1 || {
     printf 'required command is missing: %s\n' "$tool" >&2
     exit 1
@@ -231,6 +231,11 @@ services:
           create_host_path: false
 YAML
 COMPOSE_READY=1
+# Resolve the image after applying the selected registry fallback.
+POSTGRES_IMAGE=$(compose config --format json | jq -er '.services.postgres.image') || {
+  printf 'could not resolve PostgreSQL image from the effective Lima Compose configuration\n' >&2
+  exit 1
+}
 
 docker run --rm --network none --user 0:0 --cap-drop ALL --cap-add CHOWN \
   --mount "type=volume,source=${PROJECT}_tgkey,target=/var/lib/teagramd" \
