@@ -442,9 +442,9 @@ weekly wipe.
 
 The separate `multica-daemon@delta` root key is restricted to
 `/usr/local/sbin/teagram-demo-ops`. It accepts `hostname`, `live`, `ps`,
-`env-names`, `fingerprints`, `logs <RFC3339-UTC>`, and
-`run <main-sha> <name>`. `run` fetches `origin/main` and executes only the
-executable `deploy/teagram-demo/ops/<name>.sh` blob from that commit. The menu
+`env-names`, `fingerprints`, `logs <RFC3339-UTC>`, and `run`. The `run` verb
+fetches `origin/main` and executes only an executable
+`deploy/teagram-demo/ops/<name>.sh` blob from that commit. The menu
 does not accept shell commands. The charlie `DEMO_DEPLOY_SSH_KEY` remains bound
 to `forced-command.sh`; demo deploys still send a tested SHA and image digest.
 Lima authorizes the same key for `root` only on its separate port 2223 listener
@@ -483,11 +483,16 @@ the prior root-only `.env` under
 `/var/backups/teagram-demo-turnstile-signin/`, validates the rendered Compose
 settings and redeploys the active tested image through `deploy-main.sh`, which
 takes a database dump and checks the candidate before HAProxy cutover. Signup
-keys, signup advertisement and verification remain unchanged. To disable the
-signin challenge, run `ssh -T teagram-demo 'run <main-sha> turnstile-signin-off'`;
-to restore it, use `turnstile-signin-on`. If a deployment fails, the script
-restores the prior `.env` snapshot and redeploys that flag state. It never prints
-Turnstile key values.
+keys, signup advertisement and verification remain unchanged. Use these menu
+commands to disable or restore the signin challenge:
+
+```sh
+ssh -T teagram-demo 'run <main-sha> turnstile-signin-off'
+ssh -T teagram-demo 'run <main-sha> turnstile-signin-on'
+```
+
+If a deployment fails, the script restores the prior `.env` snapshot and
+redeploys that flag state. It never prints Turnstile key values.
 
 The reviewed rotate-turnstile-qa-bypass-token operation snapshots the old
 token under the root-only /var/backups/teagram-demo-turnstile-qa-bypass
@@ -504,8 +509,12 @@ the reviewed operation to generate another fresh token; never restore the
 snapshot, because the old value is compromised.
 On a rerun, it accepts healthy HAProxy checks in `UP` or `DRAIN` state and only
 enables the active slot after both checks pass. The operation prints only the
-snapshot path, token length, active slot and HAProxy readiness.
-Run it with ssh -T teagram-demo 'run <main-sha> rotate-turnstile-qa-bypass-token'.
+snapshot path, token length, active slot and HAProxy readiness. Run it from its
+reviewed `main` commit:
+
+```sh
+ssh -T teagram-demo 'run <main-sha> rotate-turnstile-qa-bypass-token'
+```
 
 After rotation, an authorized workspace admin must copy the new value into
 QA's existing audited custom_env entry without printing it. QA should read
@@ -540,8 +549,8 @@ prints the challenge family with the site key redacted. The enable/disable ops
 script also requires TCP timeouts to the documented tailnet host, demo-host
 LAN address and LAN router before reporting success. If the public signin probe
 fails, disable signin with
-`ssh -T teagram-demo 'run <main-sha> turnstile-signin-off'` and verify the
-rollback with `go run ./deploy/teagram-demo/turnstile-signin-probe.go disabled`.
+`ssh -T teagram-demo 'run <main-sha> turnstile-signin-off'`. Verify the rollback
+with `go run ./deploy/teagram-demo/turnstile-signin-probe.go disabled`.
 
 Do not use `docker compose down -v`. The named `pgdata`, `tgkey` and `tgblobs`
 volumes have independent lifetimes; especially, removing `tgkey` changes the
@@ -796,8 +805,8 @@ The installer refuses to schedule the wipe without that seed command or without
 a running cron daemon, and reinstalling keeps exactly one crontab line for it.
 Check the last run in `/var/log/teagram-demo/weekly-wipe.log`; manually
 triggering the wipe is a destructive reset of public demo content.
-After a reviewed fix is deployed, the operations menu runs the wipe in the
-foreground and reports its own exit status and verification line:
+After a reviewed fix is deployed, run the wipe in the foreground; it reports
+its own exit status and verification line:
 
 ```sh
 ssh -T teagram-demo 'run <main-sha> weekly-wipe'

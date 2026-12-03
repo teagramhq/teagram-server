@@ -5,13 +5,8 @@ below is no longer the production operations path. Current production runs on
 k3s; see the [deployment guide](../../k8s/README.md). Treat all commands and
 procedures here as historical, not instructions for the live production stack.
 
-Ops scripts run as root in `/tmp` through the forced command:
-
-```sh
-ssh teagram run <40-hex-main-sha> <target-failure-report|rollout-evidence|invite-web-signup-url|start-server|encrypt-media|cleanup-media|backup-media-key|attest-blob-mode-reports|bot-api-qa-bot|quarantine-unaccounted-media|qa-password-timestamps> [args]
-```
-
-The current dispatcher accepts only these eleven operations:
+The ops scripts execute as root in `/tmp` through the `teagram-ops`
+forced-command menu. Its `run` verb accepts only these eleven operation names:
 `target-failure-report`, `rollout-evidence`, `invite-web-signup-url`,
 `start-server`, `encrypt-media`, `cleanup-media`, `backup-media-key`,
 `attest-blob-mode-reports`, `bot-api-qa-bot`, `quarantine-unaccounted-media`,
@@ -78,7 +73,7 @@ operation from the dispatcher and allowlist when it is no longer needed.
 Run it from its merged `main` commit:
 
 ```sh
-ssh teagram run <reviewed-main-sha> qa-password-timestamps
+ssh teagram-ops run <reviewed-main-sha> qa-password-timestamps
 ```
 
 ## Bot API QA relays
@@ -179,13 +174,19 @@ and evidence path where relevant. A repeated invocation must not change the
 live service state. The forced-command runner removes only the `/tmp/teagram-ops.*`
 directory it created with `mktemp`.
 
-`rollout-evidence.sh` is read-only and takes no arguments. Run it through the
-same CLI as `ssh teagram run <main-sha> rollout-evidence`. It reports the
-latest failed target gate, the bounded readiness sample tail when present, and
-allowlisted summary lines from the matching runner log's final 80 lines. The
-runner log captures child-process stdout and stderr and may contain secrets or
-configuration values, so this operation emits only the validated failure-gate
-and rollback summary shapes; every other line is omitted. If the target failure
+`rollout-evidence.sh` is read-only and takes no arguments. From a reviewed
+`main` SHA, run:
+
+```sh
+ssh teagram-ops run <reviewed-main-sha> rollout-evidence
+```
+
+It reports the latest failed target gate, the bounded readiness sample tail
+when present, and allowlisted summary lines from the matching runner log's
+final 80 lines. The runner log captures child-process stdout and stderr and
+may contain secrets or configuration values, so this operation emits only
+validated failure-gate and rollback summary shapes; every other line is omitted.
+If the target failure
 marker could not be persisted, it uses the matching rollback warning and
 identifies the target failure marker and capture time as unavailable. It reads
 only validated root-owned mode-0600 files from mode-0700 evidence directories.
@@ -316,7 +317,7 @@ writes after it is running.
 Run the operation from a merged `main` commit:
 
 ```sh
-ssh teagram run <reviewed-main-sha> start-server
+ssh teagram-ops run <reviewed-main-sha> start-server
 ```
 
 There is no staging LXC. The preflight and fixture suite are the preview gate;
@@ -358,17 +359,32 @@ monitoring, account enforcement, or revocation of exposed links.
 
 `invite-web-signup-url.sh` adds only the public Web signup target to `.env` and
 updates `.state/rollout-env` to keep the next verified rollout's environment
-baseline consistent. Run `ssh teagram run <main-sha> invite-web-signup-url
---check` before the no-argument apply. It refuses a mismatched rollout record,
-an existing different or duplicate target, or any `TG_INVITE_DESKTOP_URL`
-assignment. The target is the live Web app root at
+baseline consistent. Check the current state before the no-argument apply:
+
+```sh
+ssh teagram-ops run <reviewed-main-sha> invite-web-signup-url --check
+ssh teagram-ops run <reviewed-main-sha> invite-web-signup-url
+```
+
+The operation refuses a mismatched rollout record, an existing different or
+duplicate target, or any `TG_INVITE_DESKTOP_URL` assignment. The target is the
+live Web app root at
 `https://web.teagram.io/`; the `/signup` path is not the app route. To undo the
-addition, run `ssh teagram run <main-sha> invite-web-signup-url --rollback`.
+addition, use its `--rollback` mode:
+
+```sh
+ssh teagram-ops run <reviewed-main-sha> invite-web-signup-url --rollback
+```
 
 ## Backing up the media key
 
-After deploying the reviewed SHA, run `ssh teagram run <deployed-main-sha>
-backup-media-key`. The operation copies the mounted version 1 key to
+After deploying the reviewed SHA, run:
+
+```sh
+ssh teagram-ops run <deployed-main-sha> backup-media-key
+```
+
+The operation copies the mounted version 1 key to
 `/etc/teagramd/media-key-backups/1.key`, verifies it without displaying key
 material or digests, and refuses to overwrite an existing backup. Retain the
 backup for recovery; investigate any mismatch before proceeding. The operation
@@ -381,7 +397,7 @@ blob-mode verification reports missing transition reports and the deployment
 head is still S3-backed:
 
 ```sh
-ssh teagram run <reviewed-main-sha> attest-blob-mode-reports
+ssh teagram-ops run <reviewed-main-sha> attest-blob-mode-reports
 ```
 
 The one-shot operation holds the deployment lock, checks the current Compose
@@ -418,11 +434,13 @@ with encrypted authority unchanged and `teagramd` still running.
 `--restore <run-id>` restores verified copies from an earlier run. The operation
 does not restart services.
 
+Use the operation's check, apply, post-check, and restore modes as needed:
+
 ```sh
-ssh teagram run <deployed-main-sha> quarantine-unaccounted-media --check
-ssh teagram run <deployed-main-sha> quarantine-unaccounted-media --apply
-ssh teagram run <deployed-main-sha> quarantine-unaccounted-media --check-post <run-id>
-ssh teagram run <deployed-main-sha> quarantine-unaccounted-media --restore <run-id>
+ssh teagram-ops run <deployed-main-sha> quarantine-unaccounted-media --check
+ssh teagram-ops run <deployed-main-sha> quarantine-unaccounted-media --apply
+ssh teagram-ops run <deployed-main-sha> quarantine-unaccounted-media --check-post <run-id>
+ssh teagram-ops run <deployed-main-sha> quarantine-unaccounted-media --restore <run-id>
 ```
 
 ## Encrypting and cleaning up media
@@ -445,7 +463,7 @@ Run it only from the exact deployed `main` SHA after the reviewed migration
 code is live:
 
 ```sh
-ssh teagram run <deployed-main-sha> encrypt-media
+ssh teagram-ops run <deployed-main-sha> encrypt-media
 ```
 
 The private evidence directory
@@ -478,8 +496,11 @@ full-tree inventory. These objects have no database reference and remain
 untouched for explicit operator review; cleanup cannot report success while
 they remain.
 
+Run the cleanup from the exact deployed `main` SHA with the
+`--acceptance-passed` argument:
+
 ```sh
-ssh teagram run <deployed-main-sha> cleanup-media --acceptance-passed
+ssh teagram-ops run <deployed-main-sha> cleanup-media --acceptance-passed
 ```
 
 The encrypted copies and encrypted authority remain in place after cleanup.
