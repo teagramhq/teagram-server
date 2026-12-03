@@ -73,6 +73,12 @@ mkdir -p "$(dirname "$LOCK_PATH")"
 exec 9> "$LOCK_PATH"
 flock -x 9
 git -C "$REPO" diff --quiet HEAD -- || { echo 'demo checkout has tracked changes' >&2; exit 1; }
+if [[ "$ACTION" == server ]]; then
+  # Check the live maintenance state before changing the checkout used by a retry.
+  # shellcheck source=deploy/teagram-demo/demo-common.sh
+  source "$REPO/deploy/teagram-demo/demo-common.sh"
+  demo_require_no_pending_postgres_config_transition || exit 1
+fi
 git -C "$REPO" fetch -q origin +refs/heads/main:refs/remotes/origin/main
 
 

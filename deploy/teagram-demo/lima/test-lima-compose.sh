@@ -264,6 +264,98 @@ if jq -e '
 else
   not_ok 'Compose keeps the production blob bind fixed when the host override is set'
 fi
+
+LIMA_HUB_FALLBACK_COMPOSE="$SCRIPT_DIR/compose.hub-fallback.yml"
+LIMA_HUB_FALLBACK_JSON=$TMP_DIR/lima-hub-fallback.json
+LIMA_PULL_SOURCE_FILE=$TMP_DIR/lima-registry-source
+LIMA_PULL_CALLS=$TMP_DIR/lima-pull-calls
+LIMA_PULL_MOCK_BIN=$TMP_DIR/lima-pull-mock-bin
+mkdir -p "$LIMA_PULL_MOCK_BIN"
+cat > "$LIMA_PULL_MOCK_BIN/docker" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+printf '%s\n' "$*" >> "$TEAGRAM_TEST_LIMA_PULL_CALLS"
+if [[ "$*" == *"--file $TEAGRAM_TEST_LIMA_FALLBACK_COMPOSE pull postgres"* ]]; then
+  exit 0
+fi
+if [[ "$*" == *"pull postgres"* ]]; then
+  printf 'HEAD https://mirror.gcr.io/v2/library/postgres/manifests/18-alpine: 429 Too Many Requests\n' >&2
+  exit 1
+fi
+printf 'unexpected Compose pull in Lima fallback fixture: %s\n' "$*" >&2
+exit 2
+EOF
+chmod 755 "$LIMA_PULL_MOCK_BIN/docker"
+if PATH="$LIMA_PULL_MOCK_BIN:$PATH" \
+  TEAGRAM_TEST_LIMA_PULL_CALLS="$LIMA_PULL_CALLS" \
+  TEAGRAM_TEST_LIMA_FALLBACK_COMPOSE="$LIMA_HUB_FALLBACK_COMPOSE" \
+  bash "$REPO_ROOT/.github/scripts/pull-compose-service-images.sh" \
+    "$LIMA_PULL_SOURCE_FILE" "$LIMA_HUB_FALLBACK_COMPOSE" \
+    --project-directory "$REPO_ROOT" --env-file "$ENV_FILE" --file "$LIMA_COMPOSE" \
+    -- postgres; then
+  mapfile -t lima_pull_calls < "$LIMA_PULL_CALLS"
+  if [[ "$(<"$LIMA_PULL_SOURCE_FILE")" == docker-hub && ${#lima_pull_calls[@]} == 2 &&
+    "${lima_pull_calls[0]}" != *"$LIMA_HUB_FALLBACK_COMPOSE"* &&
+    "${lima_pull_calls[1]}" == *"$LIMA_HUB_FALLBACK_COMPOSE pull postgres"* ]]; then
+    ok 'PostgreSQL mirror 429 selects the Lima-only Docker Hub override'
+  else
+    not_ok 'PostgreSQL mirror 429 selects the Lima-only Docker Hub override'
+  fi
+else
+  not_ok 'PostgreSQL mirror 429 selects the Lima-only Docker Hub override'
+fi
+compose -f "$LIMA_COMPOSE" --file "$LIMA_HUB_FALLBACK_COMPOSE" \
+  --project-name teagram-demo config --format json > "$LIMA_HUB_FALLBACK_JSON"
+if python3 - "$LIMA_JSON" "$LIMA_HUB_FALLBACK_JSON" <<'PY'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source_file:
+    source = json.load(source_file)
+with open(sys.argv[2], encoding="utf-8") as fallback_file:
+    fallback = json.load(fallback_file)
+source_services = source["services"]
+fallback_services = fallback["services"]
+expected_overrides = {"postgres", "migrate", "turnstile-egress", "haproxy", "edge"}
+
+
+def image_identity(image):
+    match = re.fullmatch(
+        r"(?P<repository>.+)@(?P<digest>sha256:[0-9a-f]{64})", image
+    )
+    if match is None:
+        raise SystemExit(f"Lima fallback image is not digest-pinned: {image}")
+    parts = match.group("repository").split("/")
+    if "." in parts[0] or ":" in parts[0]:
+        parts = parts[1:]
+    parts[-1] = parts[-1].split(":", 1)[0]
+    return "/".join(parts), match.group("digest")
+
+
+if set(fallback_services) != set(source_services):
+    raise SystemExit("Lima fallback changed the rendered service set")
+if not expected_overrides.issubset(fallback_services):
+    raise SystemExit("Lima fallback omits an image service from the Lima stack")
+for name, service in source_services.items():
+    fallback_service = fallback_services[name]
+    for limit in ("mem_limit", "memswap_limit"):
+        if service.get(limit) != fallback_service.get(limit):
+            raise SystemExit(f"Lima fallback changed {name}.{limit}")
+    if name not in expected_overrides and service.get("image") != fallback_service.get("image"):
+        raise SystemExit(f"Lima fallback changed the non-mirror image for {name}")
+    if name in expected_overrides:
+        fallback_image = fallback_service["image"]
+        if not fallback_image.startswith("docker.io/"):
+            raise SystemExit(f"Lima fallback did not select Docker Hub for {name}")
+        if image_identity(service["image"]) != image_identity(fallback_image):
+            raise SystemExit(f"Lima fallback changed the repository or digest for {name}")
+PY
+then
+  ok 'Lima fallback preserves service set and memory limits'
+else
+  not_ok 'Lima fallback preserves service set and memory limits'
+fi
 HAPROXY_CONFIG_DIR=$TMP_DIR/haproxy-config
 LIMA_CHECK_CONFIG=$TMP_DIR/lima-check.json
 mkdir -p "$HAPROXY_CONFIG_DIR"
@@ -436,6 +528,20 @@ required_startup = [
 ]
 if any(value not in startup for value in required_startup):
     raise SystemExit("Lima memory CI must prepare and measure a full production-shaped stack")
+compose_body = startup.split("compose() {", 1)[1].split("\n}", 1)[0]
+if (
+    'compose_args+=(--file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.hub-fallback.yml")'
+    not in compose_body
+    or 'compose_args+=(--file "$TEAGRAM_COMPOSE_HUB_FALLBACK_FILE")' in compose_body
+):
+    raise SystemExit("Lima memory fallback must use the Lima-only Compose override")
+if (
+    "POSTGRES_IMAGE=$(compose config --format json | jq -er '.services.postgres.image')"
+    not in startup
+    or startup.count('"$POSTGRES_IMAGE"') != 2
+    or "mirror.gcr.io/library/postgres" in startup
+):
+    raise SystemExit("both Lima volume probes must use the PostgreSQL image from effective Compose config")
 required_migration_probe = [
     '"$ATLAS_BIN" "$@" &',
     'while kill -0 "$child"',

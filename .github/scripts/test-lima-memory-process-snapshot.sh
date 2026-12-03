@@ -1283,10 +1283,9 @@ if [[ ! -r "$runtime_file" ]] ||
   printf 'runtime sampler did not pair the sub-threshold max-current row\n' >&2
   exit 1
 fi
-expected_peak_runtime_timestamp=$(jq -er '.runtime.sample_unix_nano' "$runtime_file")
 expected_peak_cgroup_sample=$(jq -er '.cgroup_sample' "$runtime_file")
-# The peak was paired with the in-flight runtime sample. A later lower current
-# must not replace the persisted pair. A nearer low-current history row is valid.
+# The bundle advances only on a higher high-water reading; this lower current
+# must leave the exact peak cgroup row intact.
 printf '2800000\n' >"$runtime_cgroup/memory.current"
 printf '101\n102\n103\n' >"$runtime_cgroup/cgroup.procs"
 rm -f -- "$proc_root/105/status"
@@ -1310,17 +1309,18 @@ fi
 runtime_metrics=$(jq -c '.runtime' "$runtime_file")
 paired_sample=$(jq -er '.cgroup_sample | select(type == "string")' "$runtime_file")
 peak_request_count=$(wc -l <"$runtime_request_samples")
-last_peak_request_timestamp=$(awk -F'|' -v count="$peak_request_count" '$1 == count { print $2 }' \
-  "$runtime_request_samples")
-if [[ -z "$runtime_metrics" ||
-  "$final_runtime_timestamp" != "$expected_peak_runtime_timestamp" ||
-  "$final_runtime_timestamp" != "$last_peak_request_timestamp" ]] ||
+retained_request_count=$(awk -F'|' -v timestamp="$final_runtime_timestamp" \
+  '$2 == timestamp { count++ } END { print count + 0 }' "$runtime_request_samples")
+if [[ -z "$runtime_metrics" || $retained_request_count -lt 1 ]] ||
   ! IFS='|' read -r _ paired_current _ <<<"$paired_sample" ||
   [[ "$paired_current" != 3150000 || "$paired_sample" != "$expected_peak_cgroup_sample" ||
     $peak_request_count -lt 2 ]]; then
-  printf 'runtime flush replaced the persisted high-water pair: metrics=%s cgroup_sample=%s expected_cgroup_sample=%s request_count=%s request_timestamp=%s expected_runtime_timestamp=%s\n' \
+  printf 'runtime flush did not retain a valid high-water pair from a recorded request: metrics=%s cgroup_sample=%s expected_cgroup_sample=%s request_count=%s matching_requests=%s runtime_timestamp=%s\n' \
     "$runtime_metrics" "$paired_sample" "$expected_peak_cgroup_sample" "$peak_request_count" \
-    "$last_peak_request_timestamp" "$expected_peak_runtime_timestamp" >&2
+    "$retained_request_count" "$final_runtime_timestamp" >&2
+  exit 1
+fi
+if ! lima_memory_runtime_sample_peak_check "$runtime_file" "$runtime_prefix-history"; then
   exit 1
 fi
 
