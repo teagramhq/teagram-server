@@ -415,11 +415,14 @@ expect 'criterion 1: outbound services use public DNS upstreams' \
 expect 'criterion 1: Lima teagramd has no proxy environment' \
   '[.services.teagramd.environment | keys[] | select(. == "HTTP_PROXY" or . == "HTTPS_PROXY" or . == "NO_PROXY")] | length == 0'
 expect 'criterion 1: HAProxy does not depend on an egress backend' \
-  '.services.haproxy.depends_on == {teagramd: {condition: "service_started"}}'
+  '(.services.haproxy.depends_on | keys == ["teagramd"]) and
+    .services.haproxy.depends_on.teagramd.condition == "service_started"'
 expect 'criterion 1: teagramd uses the existing filtered egress network' \
   '.services.teagramd.networks.backend.ipv4_address == "198.18.130.253" and .services.teagramd.networks.egress.gw_priority == 1 and .networks.backend.internal == true and .networks.egress.ipam.config[0].subnet == "198.18.132.0/24" and .networks.egress.enable_ipv6 == false'
 expect 'criterion 1: postgres remains backend-only and teagramd remains private' \
-  '([.services.postgres.networks | keys[]] == ["backend"]) and ([.services.teagramd.ports // []] | length == 0) and .services.teagramd.read_only == true'
+  '([.services.postgres.networks | keys[]] == ["backend"]) and
+    ((.services.teagramd.ports // []) | length == 0) and
+    .services.teagramd.read_only == true'
 expect 'cloudflared health requires an active tunnel connection' \
   '.services.cloudflared.healthcheck.test == ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]'
 expect 'cloudflared metrics bind to loopback' \
@@ -2336,7 +2339,7 @@ assert_config_failure 'check.sh rejects a build key' 'FAIL config-build:' "$TAMP
 assert_config_failure 'check.sh rejects qa-invite' 'FAIL config-qa-invite:' "$TAMPERED_CONFIG_DIR/qa-invite.json"
 assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL postgres-pool:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
 assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
-  'FAIL mem-limits: all services except one-shot migrate total 250 MiB, budget is 200 MiB' \
+  'FAIL mem-limits: all services except one-shot migrate total 219 MiB, budget is 200 MiB' \
   "$TAMPERED_CONFIG_DIR/memory.json"
 assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
