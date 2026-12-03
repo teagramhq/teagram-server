@@ -34,20 +34,28 @@ export GIT_CONFIG_VALUE_0="$REPO_ROOT"
 git clone --bare --shared --quiet "$REPO_ROOT" "$TEST_ORIGIN"
 git --git-dir "$TEST_ORIGIN" update-ref refs/heads/main "$TARGET_SHA"
 git clone --quiet "$TEST_ORIGIN" "$TEST_REPO"
-# Keep the wrapper and the demo-common helper it sources on the same revision.
-git -C "$TEST_REPO" checkout --quiet --detach "$TARGET_SHA"
+git -C "$TEST_REPO" checkout --quiet --detach "$PREVIOUS_SHA"
 
-mkdir -p "$TEST_REPO/.state/teagram-demo"
+# Keep current helper code and its fixture state outside the previous checkout.
+mkdir -p "$TEST_DIR/deploy/teagram-demo/nginx-config" "$TEST_DIR/.state/teagram-demo"
+cp -- "$REPO_ROOT/deploy/teagram-demo/demo-common.sh" \
+  "$TEST_DIR/deploy/teagram-demo/demo-common.sh"
+cp -- "$REPO_ROOT/deploy/teagram-demo/haproxy.cfg" \
+  "$REPO_ROOT/deploy/teagram-demo/render-haproxy-config.py" \
+  "$TEST_DIR/deploy/teagram-demo/"
+cp -- "$REPO_ROOT/deploy/teagram-demo/nginx-config/nginx.conf" \
+  "$REPO_ROOT/deploy/teagram-demo/nginx-config/common-locations.conf" \
+  "$TEST_DIR/deploy/teagram-demo/nginx-config/"
 if [[ "$ROOTLESS_FIXTURE" == true ]]; then
   printf '%s\n' "$PREVIOUS_SHA" "$TARGET_SHA" "$ZERO_HASH" "$ZERO_HASH" - "$ZERO_HASH" resetting \
     > "$TEST_DIR/transition"
-  ln -s "$TEST_DIR/transition" "$TEST_REPO/.state/teagram-demo/postgres-config-transition"
+  ln -s "$TEST_DIR/transition" "$TEST_DIR/.state/teagram-demo/postgres-config-transition"
 else
-  install -d -o root -g root -m 0700 "$TEST_REPO/.state/teagram-demo"
+  install -d -o root -g root -m 0700 "$TEST_DIR/.state/teagram-demo"
   printf '%s\n' "$PREVIOUS_SHA" "$TARGET_SHA" "$ZERO_HASH" "$ZERO_HASH" - "$ZERO_HASH" resetting \
-    > "$TEST_REPO/.state/teagram-demo/postgres-config-transition"
-  chown root:root "$TEST_REPO/.state/teagram-demo/postgres-config-transition"
-  chmod 0600 "$TEST_REPO/.state/teagram-demo/postgres-config-transition"
+    > "$TEST_DIR/.state/teagram-demo/postgres-config-transition"
+  chown root:root "$TEST_DIR/.state/teagram-demo/postgres-config-transition"
+  chmod 0600 "$TEST_DIR/.state/teagram-demo/postgres-config-transition"
 fi
 
 python3 - "$SCRIPT_DIR/forced-command.sh" "$WRAPPER" "$TEST_REPO" "$ROOTLESS_FIXTURE" <<'PY'
@@ -60,9 +68,16 @@ destination = Path(sys.argv[2])
 repo = shlex.quote(sys.argv[3])
 rootless = sys.argv[4] == "true"
 original = "readonly REPO=/opt/teagram-demo"
+original_common = 'source "$REPO/deploy/teagram-demo/demo-common.sh"'
 if source.count(original) != 1:
     raise SystemExit("forced-command.sh: fixture repository path was not found exactly once")
+if source.count(original_common) != 1:
+    raise SystemExit("forced-command.sh: demo-common source was not found exactly once")
 source = source.replace(original, f"readonly REPO={repo}")
+source = source.replace(
+    original_common,
+    'source "$REPO_ROOT/deploy/teagram-demo/demo-common.sh"',
+)
 if rootless:
     root_guard = 'if [[ "$EUID" -ne 0 ]]; then'
     if source.count(root_guard) != 1:
@@ -85,11 +100,12 @@ SH
 chmod 0755 "$GIT_SHIM_DIR/git"
 
 before=$(git -C "$TEST_REPO" rev-parse HEAD)
-[[ "$before" == "$TARGET_SHA" ]]
+[[ "$before" == "$PREVIOUS_SHA" ]]
 output=''
 status=0
 if output=$(PATH="$GIT_SHIM_DIR:$PATH" \
   TEST_REPO="$TEST_REPO" REAL_GIT="$REAL_GIT" GIT_RESET_LOG="$GIT_RESET_LOG" \
+  REPO_ROOT="$TEST_DIR" \
   SSH_ORIGINAL_COMMAND="$TARGET_SHA sha256:$ZERO_HASH" \
   "$WRAPPER" 2>&1); then
   printf 'forced-command accepted a deployment while PostgreSQL maintenance was pending\n' >&2

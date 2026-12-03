@@ -1284,9 +1284,8 @@ if [[ ! -r "$runtime_file" ]] ||
   exit 1
 fi
 expected_peak_cgroup_sample=$(jq -er '.cgroup_sample' "$runtime_file")
-# A runtime request can lag the cgroup sampler. A follow-up request may refresh
-# runtime metrics after the lower current is recorded, but the persisted bundle
-# must retain the exact max-current cgroup row.
+# The bundle advances only on a higher high-water reading; this lower current
+# must leave the exact peak cgroup row intact.
 printf '2800000\n' >"$runtime_cgroup/memory.current"
 printf '101\n102\n103\n' >"$runtime_cgroup/cgroup.procs"
 rm -f -- "$proc_root/105/status"
