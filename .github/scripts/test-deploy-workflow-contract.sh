@@ -133,9 +133,6 @@ SH
 )
 
 check_ci_contract() {
-  if ! bash .github/scripts/test-lima-seed-diagnostic-classifier.sh; then
-    ci_fail 'the Lima seed diagnostic classifier must reject unattributed backend SIGKILL evidence'
-  fi
   [[ "$(ci_query '.on | keys | sort | join(",")')" == 'merge_group,pull_request,push' ]] ||
     ci_fail 'triggers must be exactly merge_group, pull_request, and push'
   [[ "$(ci_query '.jobs."build-server-image".steps[] | select(.name == "Measure the built Lima image with concurrent photo uploads and WebSocket") | (.env | has("LIMA_MEMORY_CAPTURE_MAPS"))')" == 'false' ]] ||

@@ -210,10 +210,10 @@ The latest 49 MiB diagnostic in
 [run 47122361930](https://github.com/teagramhq/teagram-server/actions/runs/47122361930)
 recorded the PostgreSQL container exiting 137 with `OOMKilled=true` during the
 initial seed. In that phase, `memory.events:max` rose from 293 to 345 while
-`oom=0` and `oom_kill=0`; the phase-baseline classifier reports
-`container-oom-kill-under-cap-pressure`. This reproduces a container OOM during
-seed at 49 MiB and supports cap pressure as a failure mechanism, though the
-older 0b510382 run still lacks enough state to prove its exact stall cause.
+`oom=0` and `oom_kill=0`. This reproduces a container OOM during seed at 49 MiB
+and supports cap pressure as a failure mechanism, though the older 0b510382 run
+still lacks enough state to prove its exact stall cause. The per-PR diagnostic
+step was removed after this evidence was recorded.
 
 ## Blobs
 
