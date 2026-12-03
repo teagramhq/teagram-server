@@ -80,6 +80,9 @@ func Generate(root string) error {
 	if err := writePending(pendingPath, prepared.pending); err != nil {
 		return err
 	}
+	if err := generateSQLitePositionalParameterProbe(root); err != nil {
+		return err
+	}
 	fmt.Printf("SQLite SQL generation: %d unchanged, %d rewritten, %d overridden, %d pending\n", prepared.unchanged, prepared.rewritten, prepared.overridden, len(prepared.pending))
 	return nil
 }

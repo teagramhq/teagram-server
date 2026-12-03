@@ -8,8 +8,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
-	"github.com/teagramhq/teagram-server/internal/store/db"
-	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
 	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
@@ -39,20 +37,25 @@ func TestRepeatedOutOfOrderPositionalParametersMatchPostgres(t *testing.T) {
 		}
 	})
 
-	params := db.PositionalParameterProbeParams{Column1: 11, Column2: 22}
-	postgresRow, err := db.New(postgres).PositionalParameterProbe(ctx, params)
+	const postgresQuery = `SELECT $2::bigint AS second_value, $1::bigint AS first_value, $2::bigint AS repeated_second_value`
+	var postgresRow positionalParameterProbeRow
+	err = postgres.QueryRow(ctx, postgresQuery, int64(11), int64(22)).Scan(
+		&postgresRow.SecondValue,
+		&postgresRow.FirstValue,
+		&postgresRow.RepeatedSecondValue,
+	)
 	if err != nil {
-		t.Fatalf("query Postgres generated positional parameters: %v", err)
+		t.Fatalf("query Postgres positional parameters: %v", err)
 	}
-	sqliteRow, err := dbsqlite.New(database).PositionalParameterProbe(ctx, dbsqlite.PositionalParameterProbeParams{Column1: 11, Column2: 22})
+	sqliteRow, err := positionalParameterProbe(ctx, database, 11, 22)
 	if err != nil {
 		t.Fatalf("query SQLite generated positional parameters: %v", err)
 	}
-	want := db.PositionalParameterProbeRow{SecondValue: 22, FirstValue: 11, RepeatedSecondValue: 22}
+	want := positionalParameterProbeRow{SecondValue: 22, FirstValue: 11, RepeatedSecondValue: 22}
 	if postgresRow != want {
 		t.Fatalf("Postgres generated row = %#v, want %#v", postgresRow, want)
 	}
-	if sqliteRow != (dbsqlite.PositionalParameterProbeRow{SecondValue: postgresRow.SecondValue, FirstValue: postgresRow.FirstValue, RepeatedSecondValue: postgresRow.RepeatedSecondValue}) {
+	if sqliteRow != postgresRow {
 		t.Fatalf("SQLite generated row = %#v, Postgres generated row = %#v", sqliteRow, postgresRow)
 	}
 }

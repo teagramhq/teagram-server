@@ -272,12 +272,39 @@ SELECT messages.local_id FROM messages WHERE owner_id = sqlc.arg(owner_id)::bigi
 	}
 }
 
+func TestGenerateSQLitePositionalProbeKeepsItInTestPackage(t *testing.T) {
+	root := t.TempDir()
+	queryDir := filepath.Join(root, "internal", "store", "sqlite", "testdata")
+	if err := os.MkdirAll(queryDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	query := `-- name: PositionalParameterProbe :one
+SELECT $2::bigint AS second_value, $1::bigint AS first_value, $2::bigint AS repeated_second_value;`
+	if err := os.WriteFile(filepath.Join(queryDir, "positional_parameters_test.sql"), []byte(query), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := generateSQLitePositionalParameterProbe(root); err != nil {
+		t.Fatalf("generate SQLite positional probe: %v", err)
+	}
+
+	outputPath := filepath.Join(root, "internal", "store", "sqlite", "positional_parameters_probe_test.go")
+	generated, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatalf("read generated test query: %v", err)
+	}
+	for _, want := range []string{"package sqlite_test", "SELECT CAST(?2 AS INTEGER) AS second_value, CAST(?1 AS INTEGER) AS first_value, CAST(?2 AS INTEGER) AS repeated_second_value", "func positionalParameterProbe("} {
+		if !strings.Contains(string(generated), want) {
+			t.Errorf("generated test query %s does not contain %q", outputPath, want)
+		}
+	}
+}
+
 func TestRewriteQueryCastsExpressionContainingStringLiteral(t *testing.T) {
-	got, err := rewriteQuery("CastFunctionExpression", `SELECT coalesce(max(1), 0)::bigint`)
+	got, err := rewriteQuery("CastFunctionExpression", `SELECT coalesce(lower('files_id_seq'), '')::bigint`)
 	if err != nil {
 		t.Fatalf("rewrite query: %v", err)
 	}
-	want := `SELECT CAST(coalesce(max(1), 0) AS INTEGER)`
+	want := `SELECT CAST(coalesce(lower('files_id_seq'), '') AS INTEGER)`
 	if got != want {
 		t.Fatalf("rewritten query = %q, want %q", got, want)
 	}
