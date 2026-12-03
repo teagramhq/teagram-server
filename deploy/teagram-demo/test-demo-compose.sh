@@ -2006,6 +2006,8 @@ if 'DEMO_DEPLOY_LOCK_HELD' not in init or 'flock -n 9' not in init:
     raise SystemExit("init-demo.sh: deploy recovery must reuse and verify the inherited deploy lock")
 if '  --lock-path "$LOCK_PATH"' not in init:
     raise SystemExit("init-demo.sh: fresh install must pass its acquired lock path to authority initialization")
+# --prepare-lima-runtime has an earlier mode check; anchor the install-resume branch.
+resume_mode_check = init.rindex('if [[ -e "$MODE_FILE" || -L "$MODE_FILE" ]]; then')
 assert_order(Path(sys.argv[2]), [
     "PUBLIC_SERVICES_MAY_BE_RUNNING=1",
     'demo_compose up -d --wait --wait-timeout 120 "$ACTIVE_SERVER" haproxy',
@@ -2014,7 +2016,7 @@ assert_order(Path(sys.argv[2]), [
     "TAILNET_ENABLED=$(demo_tailnet_enabled)",
     'python3 "$SCRIPT_DIR/smoke.py" --bootstrap "${TAILNET_SMOKE_ARGS[@]}" "$DEMO_CLIENT_CONFIG"',
     "exit 0",
-], start=init.index('if [[ -e "$MODE_FILE" || -L "$MODE_FILE" ]]; then'))
+], start=resume_mode_check)
 assert_order(Path(sys.argv[2]), [
     "PUBLIC_SERVICES_MAY_BE_RUNNING=1",
     'demo_compose up -d --wait --wait-timeout 120 "$ACTIVE_SERVER" haproxy',

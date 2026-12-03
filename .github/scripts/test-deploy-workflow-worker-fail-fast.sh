@@ -73,7 +73,7 @@ MOCK_XARGS_HANG
 chmod 0755 "$shim_dir/xargs"
 
 hang_output="$tmp_dir/pool-hang-output.log"
-if TMPDIR="$tmp_dir" PATH="$shim_dir:$PATH" SIMULATE_WORKER_HANG=1 \
+if DEPLOY_CHECK_TEST_SKIP_IDLE_FIXTURE=1 TMPDIR="$tmp_dir" PATH="$shim_dir:$PATH" SIMULATE_WORKER_HANG=1 \
   timeout --signal=TERM --kill-after=1s 1s \
     /usr/bin/bash "$script_dir/run-deploy-workflow-checks.sh" > "$hang_output" 2>&1; then
   printf 'worker completed the injected hanging check before timeout\n' >&2
@@ -107,7 +107,7 @@ MOCK_XARGS
 chmod 0755 "$shim_dir/xargs"
 
 pool_output="$tmp_dir/pool-output.log"
-if TMPDIR="$tmp_dir" PATH="$shim_dir:$PATH" \
+if DEPLOY_CHECK_TEST_SKIP_IDLE_FIXTURE=1 TMPDIR="$tmp_dir" PATH="$shim_dir:$PATH" \
   /usr/bin/bash "$script_dir/run-deploy-workflow-checks.sh" > "$pool_output" 2>&1; then
   printf 'worker pool reported success after a worker status failed\n' >&2
   exit 1
@@ -117,5 +117,13 @@ grep -Fq 'FAILED:' "$pool_output" || {
   printf 'worker pool exited non-zero without reporting the failed worker\n' >&2
   exit 1
 }
+grep -Fq 'Skipping the idle-runner Lima fixture in the nested test runner' "$pool_output" || {
+  printf 'nested worker-failure runner did not isolate the idle-only Lima fixture\n' >&2
+  exit 1
+}
+if grep -Fq '===== Idle-runner Lima process snapshot fixture =====' "$pool_output"; then
+  printf 'nested worker-failure runner executed the idle-only Lima fixture inside the worker pool\n' >&2
+  exit 1
+fi
 
 printf 'worker pool reported a failed worker status\n'

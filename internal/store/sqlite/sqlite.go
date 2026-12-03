@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -55,8 +57,9 @@ type Options struct {
 
 // DB owns the single writer and read-only connection pools for one database file.
 type DB struct {
-	writer *sql.DB
-	reader *sql.DB
+	writer           *sql.DB
+	reader           *sql.DB
+	serverAdminGuard bool
 
 	lockFile       *os.File
 	closeOnce      sync.Once
@@ -69,16 +72,24 @@ type DB struct {
 }
 
 var errDBClosing = errors.New("sqlite: database is closed or closing")
+var errServerAdministrationElectionOpen = errors.New("server administrator election is open")
 
 // Rows wraps sql.Rows so Close can keep the process lock until the connection returns to its pool.
 type Rows struct {
-	rows        *sql.Rows
-	release     func()
-	recordError func(error)
-	contextMu   sync.Mutex
-	stopContext func() bool
-	closeOnce   sync.Once
-	closeErr    error
+	rows              *sql.Rows
+	queryContext      context.Context
+	snapshotRowsErr   bool
+	release           func()
+	recordError       func(error)
+	finishTransaction func(error) error
+	contextMu         sync.Mutex
+	errMu             sync.Mutex
+	stopContext       func() bool
+	closeOnce         sync.Once
+	closeErr          error
+	rowsErr           error
+	transactionErr    error
+	finished          bool
 }
 
 // Row is the single-row read result returned by DB and Tx query methods.
@@ -89,14 +100,16 @@ type Row struct {
 
 // Tx wraps a writer or reader transaction and tracks its lifetime for DB.Close.
 type Tx struct {
-	tx          *sql.Tx
-	conn        *sql.Conn
-	ctx         context.Context
-	release     func()
-	recordError func(error)
-	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
-	stopContext func() bool
-	releaseOnce sync.Once
+	tx               *sql.Tx
+	conn             *sql.Conn
+	ctx              context.Context
+	writer           bool
+	serverAdminGuard bool
+	release          func()
+	recordError      func(error)
+	contextMu        sync.Mutex // protects stopContext and serializes terminal transaction calls.
+	stopContext      func() bool
+	releaseOnce      sync.Once
 }
 
 // Open opens the encrypted database, verifies its format, and applies embedded migrations.
@@ -140,11 +153,25 @@ func (db *DB) Close() error {
 
 // ExecContext executes a statement through the single writer connection.
 func (db *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if db != nil && db.serverAdminGuard {
+		tx, err := db.BeginWriteTx(ctx)
+		if err != nil {
+			return nil, err
+		}
+		result, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return nil, errors.Join(err, tx.Rollback())
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
 	if !db.acquireResource() {
 		return nil, errDBClosing
 	}
 	defer db.releaseResource()
-	return db.writer.ExecContext(ctx, query, args...)
+	return db.writer.ExecContext(ctx, query, sqliteArgs(args)...)
 }
 
 // QueryContext executes a read query through the read-only connection pool.
@@ -159,6 +186,27 @@ func (db *DB) QueryRowContext(ctx context.Context, query string, args ...any) *R
 
 // WriteQueryContext executes a writer query that returns rows, such as a RETURNING statement.
 func (db *DB) WriteQueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
+	if db != nil && db.serverAdminGuard {
+		tx, err := db.BeginWriteTx(ctx)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, errors.Join(err, tx.Rollback())
+		}
+		rows.finishTransaction = func(queryErr error) error {
+			if queryErr != nil {
+				rollbackErr := tx.Rollback()
+				if errors.Is(rollbackErr, sql.ErrTxDone) {
+					rollbackErr = nil
+				}
+				return errors.Join(queryErr, rollbackErr)
+			}
+			return tx.Commit()
+		}
+		return rows, nil
+	}
 	return db.queryContext(ctx, db.writer, query, args...)
 }
 
@@ -181,18 +229,23 @@ func (db *DB) queryContext(ctx context.Context, pool *sql.DB, query string, args
 	if !db.acquireResource() {
 		return nil, errDBClosing
 	}
-	rows, err := pool.QueryContext(ctx, query, args...)
+	rows, err := pool.QueryContext(ctx, query, sqliteArgs(args)...)
 	if err != nil {
 		db.releaseResource()
 		return nil, err
 	}
-	result := &Rows{rows: rows, release: db.releaseResource, recordError: db.recordResourceError}
+	result := &Rows{
+		rows: rows, queryContext: ctx, snapshotRowsErr: pool == db.writer,
+		release: db.releaseResource, recordError: db.recordResourceError,
+	}
 	if err := rows.Err(); err != nil {
 		closeErr := result.Close()
 		return nil, errors.Join(err, closeErr)
 	}
 	result.contextMu.Lock()
-	result.stopContext = context.AfterFunc(ctx, result.finish)
+	result.stopContext = context.AfterFunc(ctx, func() {
+		result.finishWithContextError(ctx.Err())
+	})
 	result.contextMu.Unlock()
 	return result, nil
 }
@@ -217,7 +270,12 @@ func (db *DB) beginTx(ctx context.Context, pool *sql.DB) (*Tx, error) {
 		db.releaseResource()
 		return nil, errors.Join(err, closeErr)
 	}
-	result := &Tx{tx: tx, conn: conn, ctx: ctx, release: db.releaseResource, recordError: db.recordResourceError}
+	result := &Tx{
+		tx: tx, conn: conn, ctx: ctx,
+		writer:           pool == db.writer,
+		serverAdminGuard: pool == db.writer && db.serverAdminGuard,
+		release:          db.releaseResource, recordError: db.recordResourceError,
+	}
 	result.contextMu.Lock()
 	result.stopContext = context.AfterFunc(ctx, result.rollbackFromContext)
 	result.contextMu.Unlock()
@@ -270,7 +328,7 @@ func (rows *Rows) Next() bool {
 	if rows.rows.Next() {
 		return true
 	}
-	rows.finish()
+	rows.finishAfterIteration()
 	return false
 }
 
@@ -282,7 +340,7 @@ func (rows *Rows) NextResultSet() bool {
 	if rows.rows.NextResultSet() {
 		return true
 	}
-	rows.finish()
+	rows.finishAfterIteration()
 	return false
 }
 
@@ -291,7 +349,57 @@ func (rows *Rows) Scan(dest ...any) error {
 	if rows == nil || rows.rows == nil {
 		return sql.ErrNoRows
 	}
-	return rows.rows.Scan(dest...)
+	converted := make([]any, len(dest))
+	timestamps := make(map[int]timestampScanTarget)
+	for i, target := range dest {
+		switch value := target.(type) {
+		case *time.Time:
+			scan := &unixMicroScanner{}
+			converted[i] = scan
+			timestamps[i] = timestampScanTarget{scanner: scan, timeValue: value}
+		case *sql.NullTime:
+			scan := &unixMicroScanner{}
+			converted[i] = scan
+			timestamps[i] = timestampScanTarget{scanner: scan, nullableTime: value}
+		case **time.Time:
+			scan := &unixMicroScanner{}
+			converted[i] = scan
+			timestamps[i] = timestampScanTarget{scanner: scan, timePointer: value}
+		default:
+			converted[i] = target
+		}
+	}
+	if err := rows.rows.Scan(converted...); err != nil {
+		return err
+	}
+	for _, target := range timestamps {
+		if target.scanner == nil {
+			continue
+		}
+		if target.timeValue != nil {
+			if !target.scanner.valid {
+				return errors.New("sqlite: cannot scan NULL timestamp into time.Time")
+			}
+			*target.timeValue = time.UnixMicro(target.scanner.value).UTC()
+		}
+		if target.nullableTime != nil {
+			target.nullableTime.Valid = target.scanner.valid
+			if target.scanner.valid {
+				target.nullableTime.Time = time.UnixMicro(target.scanner.value).UTC()
+			} else {
+				target.nullableTime.Time = time.Time{}
+			}
+		}
+		if target.timePointer != nil {
+			if target.scanner.valid {
+				value := time.UnixMicro(target.scanner.value).UTC()
+				*target.timePointer = &value
+			} else {
+				*target.timePointer = nil
+			}
+		}
+	}
+	return nil
 }
 
 // Err returns the error, if any, encountered during iteration.
@@ -299,7 +407,19 @@ func (rows *Rows) Err() error {
 	if rows == nil || rows.rows == nil {
 		return nil
 	}
-	return rows.rows.Err()
+	rows.errMu.Lock()
+	if rows.finished {
+		err := errors.Join(rows.rowsErr, rows.transactionErr)
+		rows.errMu.Unlock()
+		return err
+	}
+	transactionErr := rows.transactionErr
+	rows.errMu.Unlock()
+	queryErr := error(nil)
+	if rows.queryContext != nil {
+		queryErr = rows.queryContext.Err()
+	}
+	return errors.Join(joinRowsError(rows.rows.Err(), queryErr), transactionErr)
 }
 
 // Close closes the result set and releases its connection.
@@ -308,13 +428,40 @@ func (rows *Rows) Close() error {
 		return nil
 	}
 	rows.finish()
-	return rows.closeErr
+	rows.errMu.Lock()
+	err := errors.Join(rows.closeErr, rows.transactionErr)
+	rows.errMu.Unlock()
+	return err
 }
 
 func (rows *Rows) finish() {
+	rows.finishWithErrors(nil, nil)
+}
+
+func (rows *Rows) finishWithContextError(contextErr error) {
+	rows.finishWithErrors(nil, contextErr)
+}
+
+func (rows *Rows) finishAfterIteration() {
 	if rows == nil || rows.rows == nil {
 		return
 	}
+	rows.finishWithErrors(rows.rows.Err(), nil)
+}
+
+func (rows *Rows) finishWithErrors(iterationErr, contextErr error) {
+	if rows == nil || rows.rows == nil {
+		return
+	}
+	rows.errMu.Lock()
+	if rows.finished {
+		rows.rowsErr = joinRowsError(rows.rowsErr, iterationErr)
+		rows.errMu.Unlock()
+		return
+	}
+	rows.rowsErr = joinRowsError(rows.rowsErr, iterationErr)
+	rows.rowsErr = joinRowsError(rows.rowsErr, contextErr)
+	rows.errMu.Unlock()
 	rows.closeOnce.Do(func() {
 		rows.contextMu.Lock()
 		stopContext := rows.stopContext
@@ -323,14 +470,49 @@ func (rows *Rows) finish() {
 		if stopContext != nil {
 			stopContext()
 		}
-		rows.closeErr = rows.rows.Close()
+		if contextErr == nil && rows.queryContext != nil {
+			contextErr = rows.queryContext.Err()
+		}
+		if contextErr != nil {
+			rows.errMu.Lock()
+			rows.rowsErr = joinRowsError(rows.rowsErr, contextErr)
+			rows.errMu.Unlock()
+		}
+		if rows.snapshotRowsErr && iterationErr == nil && contextErr == nil {
+			rows.errMu.Lock()
+			rows.rowsErr = joinRowsError(rows.rowsErr, rows.rows.Err())
+			rows.errMu.Unlock()
+		}
+		closeErr := rows.rows.Close()
+		rows.errMu.Lock()
+		rows.closeErr = closeErr
+		rows.errMu.Unlock()
 		if rows.recordError != nil {
-			rows.recordError(rows.closeErr)
+			rows.recordError(closeErr)
+		}
+		if rows.finishTransaction != nil {
+			rows.errMu.Lock()
+			rowsErr := rows.rowsErr
+			rows.errMu.Unlock()
+			transactionErr := rows.finishTransaction(errors.Join(rowsErr, closeErr))
+			rows.errMu.Lock()
+			rows.transactionErr = transactionErr
+			rows.errMu.Unlock()
 		}
 		if rows.release != nil {
 			rows.release()
 		}
+		rows.errMu.Lock()
+		rows.finished = true
+		rows.errMu.Unlock()
 	})
+}
+
+func joinRowsError(err, other error) error {
+	if other == nil || errors.Is(err, other) {
+		return err
+	}
+	return errors.Join(err, other)
 }
 
 // Columns returns the column names.
@@ -373,21 +555,21 @@ func (row *Row) Scan(dest ...any) error {
 
 // ExecContext executes a statement within the transaction.
 func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return tx.tx.ExecContext(ctx, query, args...)
+	return tx.tx.ExecContext(ctx, query, sqliteArgs(args)...)
 }
 
 // QueryContext executes a query within the transaction.
 func (tx *Tx) QueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
-	rows, err := tx.tx.QueryContext(ctx, query, args...)
+	rows, err := tx.tx.QueryContext(ctx, query, sqliteArgs(args)...)
 	if err != nil {
 		return nil, err
 	}
 	if err := rows.Err(); err != nil {
-		result := &Rows{rows: rows, recordError: tx.recordError}
+		result := &Rows{rows: rows, queryContext: ctx, snapshotRowsErr: tx.writer, recordError: tx.recordError}
 		closeErr := result.Close()
 		return nil, errors.Join(err, closeErr)
 	}
-	return &Rows{rows: rows, recordError: tx.recordError}, nil
+	return &Rows{rows: rows, queryContext: ctx, snapshotRowsErr: tx.writer, recordError: tx.recordError}, nil
 }
 
 // QueryRowContext executes a single-row query within the transaction.
@@ -410,10 +592,52 @@ func (tx *Tx) Commit() error {
 		tx.finish(nil)
 		return err
 	}
+	if tx.serverAdminGuard {
+		if err := tx.validateServerAdministrationGuard(context.WithoutCancel(tx.ctx)); err != nil {
+			rollbackErr := tx.tx.Rollback()
+			tx.contextMu.Unlock()
+			tx.finish(nil)
+			return errors.Join(err, rollbackErr)
+		}
+	}
 	err := tx.tx.Commit()
 	tx.contextMu.Unlock()
 	tx.finish(nil)
 	return err
+}
+
+func (tx *Tx) validateServerAdministrationGuard(ctx context.Context) error {
+	return validateServerAdministrationGuard(ctx, tx.tx)
+}
+
+func validateServerAdministrationGuard(ctx context.Context, tx *sql.Tx) error {
+	var hasGuard bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM _sqlite_human_user_guard)`).Scan(&hasGuard); err != nil {
+		return fmt.Errorf("sqlite: check human-user election guard: %w", err)
+	}
+	if !hasGuard {
+		return nil
+	}
+
+	var electionClosed bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM server_administration
+			WHERE singleton_id = 1 AND election_closed = 1
+			  AND EXISTS (
+				SELECT 1 FROM _sqlite_server_admin_closed WHERE singleton_id = 1
+			  )
+		)
+	`).Scan(&electionClosed); err != nil {
+		return fmt.Errorf("sqlite: check final server-administration election state: %w", err)
+	}
+	if !electionClosed {
+		return errServerAdministrationElectionOpen
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM _sqlite_human_user_guard`); err != nil {
+		return fmt.Errorf("sqlite: clear validated human-user election guard: %w", err)
+	}
+	return nil
 }
 
 // Rollback rolls back the transaction and releases its database lifetime reference.
@@ -527,6 +751,15 @@ func openWithMigrations(ctx context.Context, path string, key []byte, opts Optio
 	if err := migrate(ctx, writer, migrations); err != nil {
 		return nil, closeWriterOnError(writer, err)
 	}
+	var serverAdminGuard bool
+	if err := writer.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM sqlite_schema
+			WHERE type = 'table' AND name = '_sqlite_human_user_guard'
+		)
+	`).Scan(&serverAdminGuard); err != nil {
+		return nil, closeWriterOnError(writer, fmt.Errorf("sqlite: detect server-administration guard: %w", err))
+	}
 
 	reader, err := openPool(path, pageKey, "ro", synchronous)
 	if err != nil {
@@ -540,7 +773,7 @@ func openWithMigrations(ctx context.Context, path string, key []byte, opts Optio
 	}
 
 	keepLock = true
-	result = &DB{writer: writer, reader: reader, lockFile: lockFile}
+	result = &DB{writer: writer, reader: reader, lockFile: lockFile, serverAdminGuard: serverAdminGuard}
 	result.lifecycleCond = sync.NewCond(&result.lifecycleMu)
 	return result, nil
 }
@@ -669,6 +902,7 @@ func encryptedDatabaseURI(path string, mode string) string {
 	u := url.URL{Scheme: "file", Path: path}
 	query := u.Query()
 	query.Set("mode", mode)
+	query.Set("_timefmt", "unixepoch_micro")
 	query.Set("vfs", "adiantum")
 	u.RawQuery = query.Encode()
 	return u.String()
@@ -684,11 +918,17 @@ func openPool(path string, key []byte, mode string, synchronous string) (*sql.DB
 		if err := conn.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d;", busyTimeout.Milliseconds())); err != nil {
 			return fmt.Errorf("set busy timeout: %w", err)
 		}
+		if err := conn.Exec("PRAGMA foreign_keys=ON;"); err != nil {
+			return fmt.Errorf("enable foreign keys: %w", err)
+		}
 		if err := conn.Exec(fmt.Sprintf("PRAGMA synchronous=%s; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-%d; PRAGMA mmap_size=0;", synchronous, cacheSizeKiB)); err != nil {
 			return fmt.Errorf("configure SQLite connection: %w", err)
 		}
 		if err := fts5.Register(conn); err != nil {
 			return fmt.Errorf("register FTS5: %w", err)
+		}
+		if err := registerSchemaFunctions(conn); err != nil {
+			return fmt.Errorf("register schema functions: %w", err)
 		}
 		return nil
 	})
@@ -696,6 +936,225 @@ func openPool(path string, key []byte, mode string, synchronous string) (*sql.DB
 		return nil, err
 	}
 	return db, nil
+}
+
+func registerSchemaFunctions(conn *sqlite3.Conn) error {
+	functions := []struct {
+		name  string
+		args  int
+		flags sqlite3.FunctionFlag
+		fn    sqlite3.ScalarFunction
+	}{
+		{"message_delete_receipt_targets_are_normalized", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, normalizedMessageDeleteTargets},
+		{"user_created_sticker_keywords_within_limits", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, stickerKeywordsWithinLimits},
+		{"sqlite_text_array_valid", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayValid},
+		{"sqlite_text_array_contains", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayContains},
+		{"sqlite_text_array_equals", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayEquals},
+		{"sqlite_blob_byte", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobByte},
+		{"sqlite_now_unix_micros", 0, sqlite3.INNOCUOUS, sqliteNowUnixMicros},
+	}
+	for _, function := range functions {
+		if err := conn.CreateFunction(function.name, function.args, function.flags, function.fn); err != nil {
+			return fmt.Errorf("%s: %w", function.name, err)
+		}
+	}
+	return nil
+}
+
+func normalizedMessageDeleteTargets(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	var targets []int64
+	if err := json.Unmarshal(args[0].RawText(), &targets); err != nil || targets == nil || len(targets) > 100 {
+		ctx.ResultBool(false)
+		return
+	}
+	for i, target := range targets {
+		if target <= 0 || (i > 0 && targets[i-1] >= target) {
+			ctx.ResultBool(false)
+			return
+		}
+	}
+	ctx.ResultBool(true)
+}
+
+func stickerKeywordsWithinLimits(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	keywords := strings.Split(args[0].Text(), ",")
+	if len(keywords) > 20 {
+		ctx.ResultBool(false)
+		return
+	}
+	for _, keyword := range keywords {
+		if len(keyword) > 64 {
+			ctx.ResultBool(false)
+			return
+		}
+	}
+	ctx.ResultBool(true)
+}
+
+func sqliteTextArrayValid(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	var values, allowed []string
+	if err := json.Unmarshal(args[0].RawText(), &values); err != nil || values == nil {
+		ctx.ResultBool(false)
+		return
+	}
+	if err := json.Unmarshal(args[1].RawText(), &allowed); err != nil {
+		ctx.ResultBool(false)
+		return
+	}
+	valid := make(map[string]struct{}, len(allowed))
+	for _, value := range allowed {
+		valid[value] = struct{}{}
+	}
+	for _, value := range values {
+		if _, ok := valid[value]; !ok {
+			ctx.ResultBool(false)
+			return
+		}
+	}
+	ctx.ResultBool(true)
+}
+
+func sqliteTextArrayContains(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	var values []string
+	if err := json.Unmarshal(args[0].RawText(), &values); err != nil {
+		ctx.ResultBool(false)
+		return
+	}
+	ctx.ResultBool(slices.Contains(values, args[1].Text()))
+}
+
+func sqliteTextArrayEquals(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	var values, expected []string
+	if err := json.Unmarshal(args[0].RawText(), &values); err != nil {
+		ctx.ResultBool(false)
+		return
+	}
+	if err := json.Unmarshal(args[1].RawText(), &expected); err != nil {
+		ctx.ResultBool(false)
+		return
+	}
+	if len(values) != len(expected) {
+		ctx.ResultBool(false)
+		return
+	}
+	for i := range values {
+		if values[i] != expected[i] {
+			ctx.ResultBool(false)
+			return
+		}
+	}
+	ctx.ResultBool(true)
+}
+
+func sqliteBlobByte(ctx sqlite3.Context, args ...sqlite3.Value) {
+	index := args[1].Int()
+	value := args[0].Blob(nil)
+	if index < 0 || index >= len(value) {
+		ctx.ResultError(fmt.Errorf("byte index %d out of range for blob of length %d", index, len(value)))
+		return
+	}
+	ctx.ResultInt(int(value[index]))
+}
+
+func sqliteNowUnixMicros(ctx sqlite3.Context, _ ...sqlite3.Value) {
+	ctx.ResultInt64(time.Now().UTC().UnixMicro())
+}
+
+func sqliteArgs(args []any) []any {
+	converted := append([]any(nil), args...)
+	for i, arg := range converted {
+		switch value := arg.(type) {
+		case time.Time:
+			converted[i] = value.UTC().UnixMicro()
+		case *time.Time:
+			if value != nil {
+				converted[i] = value.UTC().UnixMicro()
+			}
+		case sql.NullTime:
+			if value.Valid {
+				converted[i] = value.Time.UTC().UnixMicro()
+			} else {
+				converted[i] = nil
+			}
+		case sql.NamedArg:
+			switch timestamp := value.Value.(type) {
+			case time.Time:
+				converted[i] = sql.Named(value.Name, timestamp.UTC().UnixMicro())
+			case *time.Time:
+				if timestamp != nil {
+					converted[i] = sql.Named(value.Name, timestamp.UTC().UnixMicro())
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
+			case sql.NullTime:
+				if timestamp.Valid {
+					converted[i] = sql.Named(value.Name, timestamp.Time.UTC().UnixMicro())
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
+			case *sql.NullTime:
+				if timestamp != nil && timestamp.Valid {
+					converted[i] = sql.Named(value.Name, timestamp.Time.UTC().UnixMicro())
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
+			}
+		case *sql.NullTime:
+			if value != nil && value.Valid {
+				converted[i] = value.Time.UTC().UnixMicro()
+			} else {
+				converted[i] = nil
+			}
+		}
+	}
+	return converted
+}
+
+type unixMicroScanner struct {
+	value int64
+	valid bool
+}
+
+func (scanner *unixMicroScanner) Scan(source any) error {
+	switch value := source.(type) {
+	case int64:
+		scanner.value = value
+		scanner.valid = true
+		return nil
+	case nil:
+		scanner.value = 0
+		scanner.valid = false
+		return nil
+	default:
+		return fmt.Errorf("sqlite: timestamp is %T, want integer unix microseconds", source)
+	}
+}
+
+type timestampScanTarget struct {
+	scanner      *unixMicroScanner
+	timeValue    *time.Time
+	nullableTime *sql.NullTime
+	timePointer  **time.Time
 }
 
 func synchronousPragma(mode SyncMode) (string, error) {
