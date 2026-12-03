@@ -325,11 +325,14 @@ for required_access in \
   [[ "$cutover_text" == *"$required_access"* ]] ||
     fail "the cutover must document current access and deferred cleanup: $required_access"
 done
+tracked_doc_globs=('*.md' '*.mdx' '*.rst' '*.adoc')
 legacy_ssh_status=0
-grep -rnE 'ssh teagram(-logs)?\b[^-]' deploy/ docs/ >/dev/null || legacy_ssh_status=$?
-require_no_match_status "$legacy_ssh_status" 'the retired teagram SSH aliases in repository docs'
-[[ "$cutover_text" != *'run <sha> <name>'* ]] ||
-  fail 'the k3s cutover must not document the retired run entry'
+git grep -n -E \
+  'ssh[[:space:]]+teagram(-logs)?([^[:alnum:]_-]|$)' -- "${tracked_doc_globs[@]}" >/dev/null || legacy_ssh_status=$?
+require_no_match_status "$legacy_ssh_status" 'the retired teagram SSH aliases in tracked docs'
+legacy_run_status=0
+git grep --fixed-strings -n 'run <sha> <name>' -- "${tracked_doc_globs[@]}" >/dev/null || legacy_run_status=$?
+require_no_match_status "$legacy_run_status" 'the retired run entry in tracked docs'
 grep --fixed-strings --quiet 'No agent holds a Kubernetes API token' deploy/k8s/README.md ||
   fail 'the README must prohibit agent API credentials'
 grep --fixed-strings --quiet 'inert because no token is minted' deploy/k8s/README.md ||
