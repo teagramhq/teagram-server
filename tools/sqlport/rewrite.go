@@ -225,14 +225,36 @@ func rewriteCasts(code string) (string, error) {
 		if !ok {
 			return "", fmt.Errorf("cannot determine type after cast at byte %d", castAt)
 		}
+		expression := strings.TrimSpace(code[start:castAt])
+		if strings.EqualFold(typ, "interval") && !isSQLiteIntervalParameter(expression) {
+			return "", unsupportedConstructError{construct: "cast to interval"}
+		}
 		mapped, ok := sqliteCastType(typ)
 		if !ok {
 			return "", unsupportedConstructError{construct: "cast to " + typ}
 		}
-		expression := strings.TrimSpace(code[start:castAt])
 		code = code[:start] + "CAST(" + expression + " AS " + mapped + ")" + code[end:]
 		searchFrom = start + len("CAST(") + len(expression) + len(" AS ") + len(mapped) + 1
 	}
+}
+
+func isSQLiteIntervalParameter(expression string) bool {
+	for _, prefix := range []string{"sqlc.arg(", "sqlc.narg("} {
+		if !strings.HasPrefix(expression, prefix) || !strings.HasSuffix(expression, ")") {
+			continue
+		}
+		argument := expression[len(prefix) : len(expression)-1]
+		if argument == "" {
+			return false
+		}
+		for i := range len(argument) {
+			if !isSQLIdent(argument[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func castExpressionStart(sql string, end int) (int, bool) {
@@ -402,7 +424,7 @@ func castType(sql string, start int) (string, int, bool) {
 
 func sqliteCastType(typ string) (string, bool) {
 	switch strings.ToLower(typ) {
-	case "bigint", "int8", "integer", "int", "int4", "smallint", "int2", "boolean", "bool", "timestamptz", "timestamp with time zone", "timestamp", "date", "time":
+	case "bigint", "int8", "integer", "int", "int4", "smallint", "int2", "boolean", "bool", "timestamptz", "timestamp with time zone", "timestamp", "date", "time", "interval":
 		return "INTEGER", true
 	case "text", "varchar", "character varying", "character", "uuid", "inet", "citext", "json", "jsonb":
 		return "TEXT", true

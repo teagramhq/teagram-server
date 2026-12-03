@@ -89,7 +89,7 @@ func (q *Queries) GetEarliestServerLimitLeaseExpiry(ctx context.Context, arg Get
 
 const insertServerLimitLease = `-- name: InsertServerLimitLease :execrows
 INSERT INTO server_limit_leases (lease_id, subject_id, surface, expires_at)
-VALUES (?1, ?2, ?3, sqlite_now_unix_micros() + CAST(?4 AS TEXT))
+VALUES (?1, ?2, ?3, sqlite_now_unix_micros() + CAST(?4 AS INTEGER))
 ON CONFLICT (lease_id) DO NOTHING;
 
 `
@@ -116,7 +116,7 @@ func (q *Queries) InsertServerLimitLease(ctx context.Context, arg InsertServerLi
 
 const renewServerLimitLease = `-- name: RenewServerLimitLease :execrows
 UPDATE server_limit_leases
-SET expires_at = sqlite_now_unix_micros() + CAST(?4 AS TEXT)
+SET expires_at = sqlite_now_unix_micros() + CAST(?4 AS INTEGER)
 WHERE lease_id = ?1
   AND subject_id = ?2
   AND surface = ?3

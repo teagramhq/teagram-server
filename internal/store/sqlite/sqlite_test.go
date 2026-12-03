@@ -89,7 +89,7 @@ func TestSQLiteJSONEachArrayMembershipPreservesTypesAndEmptyArrays(t *testing.T)
 
 func TestSQLiteArgsEncodeArrayJSONAndPostgresTimestamps(t *testing.T) {
 	when := time.Unix(1_700_000_000, 123_456_000).UTC()
-	got := sqliteArgs([]any{
+	got, err := sqliteArgs([]any{
 		[]int64{9_007_199_254_740_993, 17},
 		[]int64{},
 		[]int16{1, 2},
@@ -98,7 +98,12 @@ func TestSQLiteArgsEncodeArrayJSONAndPostgresTimestamps(t *testing.T) {
 		[][]byte{{0x01, 0x02}, {0xff}},
 		pgtype.Timestamptz{Time: when, Valid: true},
 		pgtype.Timestamptz{},
+		pgtype.Interval{Microseconds: time.Minute.Microseconds(), Valid: true},
+		pgtype.Interval{},
 	})
+	if err != nil {
+		t.Fatalf("sqliteArgs(): %v", err)
+	}
 	want := []any{
 		`[9007199254740993,17]`,
 		`[]`,
@@ -108,9 +113,28 @@ func TestSQLiteArgsEncodeArrayJSONAndPostgresTimestamps(t *testing.T) {
 		`["AQI=","/w=="]`,
 		when.UnixMicro(),
 		nil,
+		time.Minute.Microseconds(),
+		nil,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("sqliteArgs() = %#v, want %#v", got, want)
+	}
+}
+
+func TestSQLiteArgsRejectsCalendarIntervalsAndPropagatesError(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "calendar-interval.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	_, err = db.ExecContext(context.Background(), `SELECT ?`, pgtype.Interval{Months: 1, Valid: true})
+	if err == nil || !strings.Contains(err.Error(), "calendar interval") {
+		t.Fatalf("execute with calendar interval error = %v, want unsupported calendar interval", err)
 	}
 }
 

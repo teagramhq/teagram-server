@@ -110,7 +110,7 @@ func (q *Queries) GetSendCodeIPPhoneNextExpiry(ctx context.Context, ipKey netip.
 
 const insertPublicSendCodeIPPhone = `-- name: InsertPublicSendCodeIPPhone :exec
 INSERT INTO public_send_code_ip_phones (ip_key, phone, expires_at)
-VALUES (?1, ?2, sqlite_now_unix_micros() + CAST(?3 AS TEXT))
+VALUES (?1, ?2, sqlite_now_unix_micros() + CAST(?3 AS INTEGER))
 ON CONFLICT (ip_key, phone) DO NOTHING;
 
 `
@@ -131,7 +131,7 @@ const insertSendCodeIPPhone = `-- name: InsertSendCodeIPPhone :exec
 
 
 INSERT INTO send_code_ip_phones (ip_key, phone, expires_at)
-VALUES (?1, ?2, sqlite_now_unix_micros() + CAST(?3 AS TEXT))
+VALUES (?1, ?2, sqlite_now_unix_micros() + CAST(?3 AS INTEGER))
 ON CONFLICT (ip_key, phone) DO NOTHING;
 
 `
@@ -218,7 +218,7 @@ func (q *Queries) SweepExpiredSendCodeIPPhones(ctx context.Context) (int64, erro
 
 const tryConsumePublicSendCodeIPCall = `-- name: TryConsumePublicSendCodeIPCall :one
 INSERT INTO public_send_code_ip_calls (ip_key, token_count, window_start, expires_at)
-VALUES (?1, 1, sqlite_now_unix_micros(), sqlite_now_unix_micros() + CAST(?2 AS TEXT))
+VALUES (?1, 1, sqlite_now_unix_micros(), sqlite_now_unix_micros() + CAST(?2 AS INTEGER))
 ON CONFLICT (ip_key) DO UPDATE SET
     token_count = CASE
         WHEN public_send_code_ip_calls.expires_at <= sqlite_now_unix_micros() THEN 1
@@ -229,7 +229,7 @@ ON CONFLICT (ip_key) DO UPDATE SET
         ELSE public_send_code_ip_calls.window_start
     END,
     expires_at = CASE
-        WHEN public_send_code_ip_calls.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?2 AS TEXT)
+        WHEN public_send_code_ip_calls.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?2 AS INTEGER)
         ELSE public_send_code_ip_calls.expires_at
     END
 WHERE public_send_code_ip_calls.expires_at <= sqlite_now_unix_micros()
@@ -279,7 +279,7 @@ const tryConsumeSendCodeIPCall = `-- name: TryConsumeSendCodeIPCall :one
 
 
 INSERT INTO send_code_ip_calls (ip_key, token_count, window_start, expires_at)
-VALUES (?1, 1, sqlite_now_unix_micros(), sqlite_now_unix_micros() + CAST(?2 AS TEXT))
+VALUES (?1, 1, sqlite_now_unix_micros(), sqlite_now_unix_micros() + CAST(?2 AS INTEGER))
 ON CONFLICT (ip_key) DO UPDATE SET
     token_count = CASE
         WHEN send_code_ip_calls.expires_at <= sqlite_now_unix_micros() THEN 1
@@ -290,7 +290,7 @@ ON CONFLICT (ip_key) DO UPDATE SET
         ELSE send_code_ip_calls.window_start
     END,
     expires_at = CASE
-        WHEN send_code_ip_calls.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?2 AS TEXT)
+        WHEN send_code_ip_calls.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?2 AS INTEGER)
         ELSE send_code_ip_calls.expires_at
     END
 WHERE send_code_ip_calls.expires_at <= sqlite_now_unix_micros()

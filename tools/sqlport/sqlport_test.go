@@ -21,6 +21,25 @@ func TestRewriteQueryPreservesPositionalParameterIdentity(t *testing.T) {
 	}
 }
 
+func TestRewriteQueryCastsIntervalArgumentsToIntegerMicros(t *testing.T) {
+	got, err := rewriteQuery("LeaseExpiry", `SELECT clock_timestamp() + $1::interval`)
+	if err != nil {
+		t.Fatalf("rewrite query: %v", err)
+	}
+	want := `SELECT sqlite_now_unix_micros() + CAST(sqlc.arg(positional_1) AS INTEGER)`
+	if got != want {
+		t.Fatalf("rewritten query = %q, want %q", got, want)
+	}
+}
+
+func TestRewriteQueryMarksNonParameterIntervalCastsAsPending(t *testing.T) {
+	_, err := rewriteQuery("IntervalLiteral", `SELECT now() + '1 minute'::interval`)
+	var unsupported unsupportedConstructError
+	if !errors.As(err, &unsupported) || unsupported.query != "IntervalLiteral" || unsupported.construct != "cast to interval" {
+		t.Fatalf("rewrite error = %#v, want interval literal pending", err)
+	}
+}
+
 func TestRewriteSQLiteArgumentsUsesPostgresParameterOrder(t *testing.T) {
 	got, err := rewriteSQLiteArguments("RepeatedOutOfOrder", `SELECT sqlc.arg(local_id), sqlc.arg(owner_id), sqlc.arg(local_id)`, map[int]string{1: "owner_id", 2: "local_id"})
 	if err != nil {

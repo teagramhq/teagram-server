@@ -16,7 +16,7 @@ const chargeRateLimit = `-- name: ChargeRateLimit :exec
 
 
 INSERT INTO rate_limits (subject_id, surface, token_count, window_start, expires_at)
-VALUES (?1, ?2, 1, sqlite_now_unix_micros(), sqlite_now_unix_micros() + CAST(?3 AS TEXT))
+VALUES (?1, ?2, 1, sqlite_now_unix_micros(), sqlite_now_unix_micros() + CAST(?3 AS INTEGER))
 ON CONFLICT (subject_id, surface) DO UPDATE SET
     token_count = CASE
         WHEN rate_limits.expires_at <= sqlite_now_unix_micros() THEN 1
@@ -27,7 +27,7 @@ ON CONFLICT (subject_id, surface) DO UPDATE SET
         ELSE rate_limits.window_start
     END,
     expires_at = CASE
-        WHEN rate_limits.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?3 AS TEXT)
+        WHEN rate_limits.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?3 AS INTEGER)
         ELSE rate_limits.expires_at
     END;
 
@@ -179,7 +179,7 @@ const tryConsumeRateLimit = `-- name: TryConsumeRateLimit :one
 
 
 INSERT INTO rate_limits (subject_id, surface, token_count, window_start, expires_at)
-VALUES (?1, ?2, 1, sqlite_now_unix_micros(), sqlite_now_unix_micros() + CAST(?3 AS TEXT))
+VALUES (?1, ?2, 1, sqlite_now_unix_micros(), sqlite_now_unix_micros() + CAST(?3 AS INTEGER))
 ON CONFLICT (subject_id, surface) DO UPDATE SET
     token_count = CASE
         WHEN rate_limits.expires_at <= sqlite_now_unix_micros() THEN 1
@@ -190,7 +190,7 @@ ON CONFLICT (subject_id, surface) DO UPDATE SET
         ELSE rate_limits.window_start
     END,
     expires_at = CASE
-        WHEN rate_limits.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?3 AS TEXT)
+        WHEN rate_limits.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?3 AS INTEGER)
         ELSE rate_limits.expires_at
     END
 WHERE rate_limits.expires_at <= sqlite_now_unix_micros()
@@ -255,7 +255,7 @@ SELECT CAST(?1 AS INTEGER),
        CAST(?2 AS TEXT),
        CAST(?3 AS INTEGER),
        sqlite_now_unix_micros(),
-       sqlite_now_unix_micros() + CAST(?4 AS TEXT)
+       sqlite_now_unix_micros() + CAST(?4 AS INTEGER)
 WHERE CAST(?3 AS INTEGER) <= CAST(?5 AS INTEGER)
 ON CONFLICT (subject_id, surface) DO UPDATE SET
     token_count = CASE
@@ -267,7 +267,7 @@ ON CONFLICT (subject_id, surface) DO UPDATE SET
         ELSE rate_limits.window_start
     END,
     expires_at = CASE
-        WHEN rate_limits.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?4 AS TEXT)
+        WHEN rate_limits.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?4 AS INTEGER)
         ELSE rate_limits.expires_at
     END
 WHERE rate_limits.expires_at <= sqlite_now_unix_micros()

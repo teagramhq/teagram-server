@@ -14,7 +14,7 @@ import (
 
 const chargePublicSignInFailCall = `-- name: ChargePublicSignInFailCall :execrows
 INSERT INTO public_sign_in_fail_calls (ip_key, token_count, window_start, expires_at)
-VALUES (?1, 1, sqlite_now_unix_micros(), sqlite_now_unix_micros() + CAST(?2 AS TEXT))
+VALUES (?1, 1, sqlite_now_unix_micros(), sqlite_now_unix_micros() + CAST(?2 AS INTEGER))
 ON CONFLICT (ip_key) DO UPDATE SET
     token_count = CASE
         WHEN public_sign_in_fail_calls.expires_at <= sqlite_now_unix_micros() THEN 1
@@ -25,7 +25,7 @@ ON CONFLICT (ip_key) DO UPDATE SET
         ELSE public_sign_in_fail_calls.window_start
     END,
     expires_at = CASE
-        WHEN public_sign_in_fail_calls.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?2 AS TEXT)
+        WHEN public_sign_in_fail_calls.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?2 AS INTEGER)
         ELSE public_sign_in_fail_calls.expires_at
     END
 WHERE public_sign_in_fail_calls.expires_at <= sqlite_now_unix_micros()
@@ -52,7 +52,7 @@ const chargeSignInFailCall = `-- name: ChargeSignInFailCall :execrows
 
 
 INSERT INTO sign_in_fail_calls (ip_key, token_count, window_start, expires_at)
-VALUES (?1, 1, sqlite_now_unix_micros(), sqlite_now_unix_micros() + CAST(?2 AS TEXT))
+VALUES (?1, 1, sqlite_now_unix_micros(), sqlite_now_unix_micros() + CAST(?2 AS INTEGER))
 ON CONFLICT (ip_key) DO UPDATE SET
     token_count = CASE
         WHEN sign_in_fail_calls.expires_at <= sqlite_now_unix_micros() THEN 1
@@ -63,7 +63,7 @@ ON CONFLICT (ip_key) DO UPDATE SET
         ELSE sign_in_fail_calls.window_start
     END,
     expires_at = CASE
-        WHEN sign_in_fail_calls.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?2 AS TEXT)
+        WHEN sign_in_fail_calls.expires_at <= sqlite_now_unix_micros() THEN sqlite_now_unix_micros() + CAST(?2 AS INTEGER)
         ELSE sign_in_fail_calls.expires_at
     END
 WHERE sign_in_fail_calls.expires_at <= sqlite_now_unix_micros()

@@ -5,10 +5,23 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
 	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
+
+type sqliteWriteQueryDB struct{ *sqlite.DB }
+
+func (db sqliteWriteQueryDB) QueryContext(ctx context.Context, query string, args ...any) (*sqlite.Rows, error) {
+	return db.WriteQueryContext(ctx, query, args...)
+}
+
+func (db sqliteWriteQueryDB) QueryRowContext(ctx context.Context, query string, args ...any) *sqlite.Row {
+	return db.WriteQueryRowContext(ctx, query, args...)
+}
 
 func openStickerQueryTestDB(t *testing.T) *sqlite.DB {
 	t.Helper()
@@ -154,5 +167,58 @@ func TestSQLiteByteArrayMembershipUsesContentHashIndex(t *testing.T) {
 	}
 	if !strings.Contains(plan.String(), "user_created_sticker_set_items_content_sha256_idx") {
 		t.Fatalf("byte-array membership does not use the content SHA-256 index:\n%s", plan.String())
+	}
+}
+
+func TestSQLiteServerLimitLeaseExpiresAfterOneMinute(t *testing.T) {
+	db := openStickerQueryTestDB(t)
+	ctx := context.Background()
+	queries := dbsqlite.New(db)
+	insertedAt := time.Now()
+	_, err := queries.InsertServerLimitLease(ctx, dbsqlite.InsertServerLimitLeaseParams{
+		LeaseID:   []byte("lease-one-minute"),
+		SubjectID: 1,
+		Surface:   "api",
+		Column4:   pgtype.Interval{Microseconds: time.Minute.Microseconds(), Valid: true},
+	})
+	if err != nil {
+		t.Fatalf("insert one-minute server-limit lease: %v", err)
+	}
+
+	expiresAt, err := queries.GetEarliestServerLimitLeaseExpiry(ctx, dbsqlite.GetEarliestServerLimitLeaseExpiryParams{
+		SubjectID: 1,
+		Surface:   "api",
+	})
+	if err != nil {
+		t.Fatalf("get server-limit lease expiry: %v", err)
+	}
+	if !expiresAt.Valid {
+		t.Fatal("server-limit lease expiry is invalid")
+	}
+	remaining := expiresAt.Time.Sub(insertedAt)
+	if remaining < 59*time.Second || remaining > 61*time.Second {
+		t.Fatalf("server-limit lease expires in %s, want approximately one minute", remaining)
+	}
+}
+
+func TestSQLiteRateLimitWindowExpiresAfterOneMinute(t *testing.T) {
+	db := openStickerQueryTestDB(t)
+	ctx := context.Background()
+	insertedAt := time.Now()
+	got, err := dbsqlite.New(sqliteWriteQueryDB{DB: db}).TryConsumeRateLimit(ctx, dbsqlite.TryConsumeRateLimitParams{
+		SubjectID:  1,
+		Surface:    "api",
+		Column3:    pgtype.Interval{Microseconds: time.Minute.Microseconds(), Valid: true},
+		TokenCount: 1,
+	})
+	if err != nil {
+		t.Fatalf("consume first rate-limit token: %v", err)
+	}
+	if !got.ExpiresAt.Valid {
+		t.Fatal("rate-limit expiry is invalid")
+	}
+	remaining := got.ExpiresAt.Time.Sub(insertedAt)
+	if remaining < 59*time.Second || remaining > 61*time.Second {
+		t.Fatalf("rate-limit window expires in %s, want approximately one minute", remaining)
 	}
 }
