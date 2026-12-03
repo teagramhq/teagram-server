@@ -141,6 +141,8 @@ check_ci_contract() {
     ci_fail 'build-server-image must not run optional mapping diagnostics'
   [[ "$(ci_query '.jobs."check-deploy-workflow".name')" == 'check: deploy-workflow' ]] ||
     ci_fail 'the deploy workflow check name must stay unchanged'
+  [[ "$(ci_query '.jobs."check-deploy-workflow".steps[] | select(.uses == "actions/checkout@v7.0.1") | .with."fetch-depth"')" == '2' ]] ||
+    ci_fail 'the deploy workflow checkout must include the merge commit parents used by its wrapper fixture'
   [[ "$(ci_query '.jobs."check-deploy-workflow".steps[] | select(.name == "Run independent deploy workflow checks in a fixed 5-worker pool") | .run')" == 'bash .github/scripts/run-deploy-workflow-checks.sh' ]] ||
     ci_fail 'the deploy workflow contracts must use the bounded check runner'
   grep -Fq 'readonly WORKER_COUNT=5' .github/scripts/run-deploy-workflow-checks.sh ||
