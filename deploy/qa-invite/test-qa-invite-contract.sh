@@ -92,6 +92,8 @@ grep -Fq '"" 127.0.0.1:2444;' "$NGINX" || fail 'raw MTProto traffic does not use
 grep -Fq 'default 127.0.0.1:8443;' "$NGINX" || fail 'TLS traffic does not use the loopback HTTPS listener'
 grep -Fq 'listen 8444;' "$NGINX" || fail 'QA TLS edge stream listener is missing'
 grep -Fq 'ssl_preread on;' "$NGINX" || fail 'QA TLS edge does not inspect the TLS ClientHello'
+stream_listener=$(sed -n '/listen 8444;/,/^  }/p' "$NGINX")
+grep -Fq 'preread_timeout 5s;' <<< "$stream_listener" || fail 'QA TLS and raw MTProto classification timeout must be five seconds'
 grep -Fq 'proxy_protocol on;' "$NGINX" || fail 'QA stream listener does not preserve the peer address to loopback'
 grep -Fq 'listen 127.0.0.1:2444 proxy_protocol;' "$NGINX" || fail 'raw MTProto relay is not restricted to loopback'
 grep -Fq 'proxy_pass teagramd:2443;' "$NGINX" || fail 'raw MTProto does not reach teagramd:2443'
