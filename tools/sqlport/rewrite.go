@@ -8,6 +8,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	pg_query "github.com/pganalyze/pg_query_go/v6"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 var (
@@ -16,6 +19,8 @@ var (
 	leastFunction      = regexp.MustCompile(`(?i)\bLEAST\s*\(`)
 	lockClause         = regexp.MustCompile(`(?i)\s+FOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE)(?:\s+OF\s+[a-z_][a-z0-9_]*(?:\s*,\s*[a-z_][a-z0-9_]*)*)?(?:\s+(?:NOWAIT|SKIP\s+LOCKED))?`)
 	arrayAny           = regexp.MustCompile(`(?is)([a-z_][a-z0-9_.]*)\s*=\s*ANY\s*\(\s*(sqlc\.arg\([a-z_][a-z0-9_]*\)|\$[1-9][0-9]*)\s*(?:::\s*[a-z_][a-z0-9_]*(?:\[\])?)?\s*\)`)
+	sqlFunctionCall    = regexp.MustCompile(`(?i)\b([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)\s*\(`)
+	sqlcArgumentCall   = regexp.MustCompile(`(?i)\bsqlc\.(?:arg|narg)\s*\([^()]*\)`)
 	unnestFunction     = regexp.MustCompile(`(?i)\bunnest\s*\(`)
 	positionalAny      = regexp.MustCompile(`\$([1-9][0-9]*)`)
 	distinctFrom       = regexp.MustCompile(`(?i)\bIS\s+DISTINCT\s+FROM\b`)
@@ -27,7 +32,31 @@ var (
 	customPostgresFunc = regexp.MustCompile(`(?i)\b(channel_post_unread_suffix_counts|initialize_channel_post_expiring_summaries|initialize_channel_post_summaries|message_custom_emoji_document_ids|user_sticker_set_search_key)\s*\(`)
 	postgresDatePart   = regexp.MustCompile(`(?i)\b(date_part)\s*\(`)
 	octetLength        = regexp.MustCompile(`(?i)\boctet_length\s*\(`)
-	unsupportedRules   = []unsupportedRule{
+	// sqliteFunctions lists built-in and registered calls that the SQLite rewrite supports.
+	sqliteFunctions = map[string]struct{}{
+		"abs": {}, "avg": {}, "changes": {}, "char": {}, "coalesce": {}, "concat": {}, "concat_ws": {},
+		"count": {}, "date": {}, "datetime": {}, "glob": {}, "group_concat": {}, "hex": {}, "ifnull": {},
+		"iif": {}, "instr": {}, "json": {}, "json_array": {}, "json_array_length": {}, "json_each": {},
+		"json_error_position": {}, "json_extract": {}, "json_group_array": {}, "json_group_object": {},
+		"json_insert": {}, "json_object": {}, "json_patch": {}, "json_quote": {}, "json_remove": {},
+		"json_replace": {}, "json_set": {}, "json_tree": {}, "json_type": {}, "json_valid": {},
+		"julianday": {}, "length": {}, "likelihood": {}, "likely": {}, "lower": {}, "ltrim": {},
+		"max": {}, "min": {}, "nullif": {}, "now": {}, "octet_length": {}, "printf": {}, "quote": {}, "random": {},
+		"randomblob": {}, "replace": {}, "round": {}, "rtrim": {}, "sqlite_compileoption_get": {},
+		"sqlite_compileoption_used": {}, "sqlite_greatest": {}, "sqlite_least": {}, "sqlite_now_unix_micros": {},
+		"sqlite_source_id": {}, "sqlite_version": {}, "strftime": {}, "statement_timestamp": {}, "substr": {}, "substring": {},
+		"sum": {}, "time": {}, "total": {}, "total_changes": {}, "trim": {}, "typeof": {}, "unicode": {},
+		"transaction_timestamp": {}, "clock_timestamp": {}, "unixepoch": {}, "upper": {}, "zeroblob": {},
+		"greatest": {}, "least": {},
+		"dense_rank": {}, "first_value": {}, "lag": {}, "last_value": {}, "lead": {}, "nth_value": {},
+		"ntile": {}, "percent_rank": {}, "rank": {}, "row_number": {}, "cume_dist": {},
+		"sqlc.arg": {}, "sqlc.narg": {},
+	}
+	sqlFunctionSyntax = map[string]struct{}{
+		"all": {}, "and": {}, "any": {}, "as": {}, "case": {}, "exists": {}, "filter": {}, "from": {},
+		"in": {}, "join": {}, "not": {}, "or": {}, "over": {}, "select": {}, "values": {}, "with": {},
+	}
+	unsupportedRules = []unsupportedRule{
 		{name: "LATERAL", pattern: regexp.MustCompile(`(?i)\bLATERAL\b`)},
 		{name: "MATERIALIZED CTE", pattern: regexp.MustCompile(`(?i)\bAS\s+MATERIALIZED\b`)},
 		{name: "PostgreSQL data-modifying CTE", pattern: regexp.MustCompile(`(?is)\bAS\s*\(\s*(?:UPDATE|INSERT|DELETE|REPLACE)\b`)},
@@ -147,6 +176,7 @@ func normalizeSQLArgumentName(name string) string {
 }
 
 func rewriteQueryWithPositions(name, query string, positionalNames map[int]string) (string, error) {
+	originalQuery := query
 	if unnestFunction.MatchString(sqlCodeOnly(query)) {
 		return "", unsupportedConstructError{query: name, construct: "unnest"}
 	}
@@ -160,7 +190,11 @@ func rewriteQueryWithPositions(name, query string, positionalNames map[int]strin
 		}
 		return "", fmt.Errorf("SQLite query rewrite %s: %w", name, err)
 	}
-	if construct := unsupportedConstruct(query); construct != "" {
+	construct, err := unsupportedConstruct(query, originalQuery)
+	if err != nil {
+		return "", fmt.Errorf("SQLite query rewrite %s: %w", name, err)
+	}
+	if construct != "" {
 		return "", unsupportedConstructError{query: name, construct: construct}
 	}
 	return query, nil
@@ -447,29 +481,155 @@ func sqliteCastType(typ string) (string, bool) {
 	}
 }
 
-func unsupportedConstruct(query string) string {
+func unsupportedConstruct(query, originalQuery string) (string, error) {
 	code := sqlCodeOnly(query)
 	if hasPostgresUpdateFrom(code) {
-		return "PostgreSQL UPDATE FROM"
+		return "PostgreSQL UPDATE FROM", nil
 	}
 	if function := customPostgresFunc.FindStringSubmatch(code); function != nil {
-		return "PostgreSQL function " + strings.ToLower(function[1])
+		return "PostgreSQL function " + strings.ToLower(function[1]), nil
 	}
 	if function := postgresFunction.FindStringSubmatch(code); function != nil {
-		return "PostgreSQL function " + strings.ToLower(function[1])
+		return "PostgreSQL function " + strings.ToLower(function[1]), nil
 	}
 	if function := catalogFunction.FindStringSubmatch(code); function != nil {
-		return "PostgreSQL function " + strings.ToLower(function[1])
+		return "PostgreSQL function " + strings.ToLower(function[1]), nil
 	}
 	if function := postgresDatePart.FindStringSubmatch(code); function != nil {
-		return "PostgreSQL function " + strings.ToLower(function[1])
+		return "PostgreSQL function " + strings.ToLower(function[1]), nil
 	}
 	for _, rule := range unsupportedRules {
 		if rule.pattern.MatchString(code) {
-			return rule.name
+			return rule.name, nil
 		}
 	}
-	return ""
+	function, err := unsupportedSQLiteFunction(originalQuery)
+	if err != nil {
+		return "", err
+	}
+	if function != "" {
+		return "SQL function " + function, nil
+	}
+	return "", nil
+}
+
+func unsupportedSQLiteFunction(sql string) (string, error) {
+	code := sqlCodeOnly(sql)
+	needsParse := hasQuotedSQLIdentifier(sql)
+	for _, candidate := range sqlFunctionCall.FindAllStringSubmatch(code, -1) {
+		name := normalizeSQLiteFunctionName(candidate[1])
+		if _, ok := sqliteFunctions[name]; ok {
+			continue
+		}
+		if _, ok := sqlFunctionSyntax[name]; ok {
+			continue
+		}
+		needsParse = true
+		break
+	}
+	if !needsParse {
+		return "", nil
+	}
+	normalized, err := rewriteOutsideSQL(sql, func(code string) (string, error) {
+		return sqlcArgumentCall.ReplaceAllString(code, "$$1"), nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("normalize SQL arguments while checking SQLite function support: %w", err)
+	}
+	tree, err := pg_query.Parse(normalized)
+	if err != nil {
+		return "", fmt.Errorf("parse SQL while checking SQLite function support: %w", err)
+	}
+	var unsupported []string
+	var visit func(protoreflect.Message)
+	visit = func(message protoreflect.Message) {
+		if !message.IsValid() {
+			return
+		}
+		if message.Descriptor().Name() == "FuncCall" {
+			name := normalizeSQLiteFunctionName(sqlFunctionName(message))
+			if name != "" {
+				if _, ok := sqliteFunctions[name]; !ok {
+					unsupported = append(unsupported, name)
+				}
+			}
+		}
+		message.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+			if field.Kind() != protoreflect.MessageKind {
+				return true
+			}
+			if field.IsList() {
+				list := value.List()
+				listLength := list.Len()
+				for index := range listLength {
+					visit(list.Get(index).Message())
+				}
+				return true
+			}
+			visit(value.Message())
+			return true
+		})
+	}
+	visit(tree.ProtoReflect())
+	if len(unsupported) > 0 {
+		sort.Strings(unsupported)
+		return unsupported[0], nil
+	}
+	return "", nil
+}
+
+func sqlFunctionName(message protoreflect.Message) string {
+	field := message.Descriptor().Fields().ByName("funcname")
+	if field == nil || !field.IsList() {
+		return ""
+	}
+	functionParts := message.Get(field).List()
+	parts := make([]string, 0, functionParts.Len())
+	partsLength := functionParts.Len()
+	for index := range partsLength {
+		var name string
+		functionParts.Get(index).Message().Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+			if field.Kind() != protoreflect.MessageKind {
+				return true
+			}
+			identifier := value.Message()
+			if identifier.Descriptor().Name() != "String" {
+				return true
+			}
+			valueField := identifier.Descriptor().Fields().ByName("sval")
+			if valueField != nil {
+				name = identifier.Get(valueField).String()
+			}
+			return false
+		})
+		if name != "" {
+			parts = append(parts, name)
+		}
+	}
+	return strings.Join(parts, ".")
+}
+
+func normalizeSQLiteFunctionName(name string) string {
+	name = strings.ToLower(name)
+	if after, ok := strings.CutPrefix(name, "pg_catalog."); ok {
+		return after
+	}
+	return name
+}
+
+func hasQuotedSQLIdentifier(sql string) bool {
+	for i := 0; i < len(sql); {
+		end, ok := sqlQuotedOrCommentEnd(sql, i)
+		if !ok {
+			i++
+			continue
+		}
+		if sql[i] == '"' {
+			return true
+		}
+		i = end
+	}
+	return false
 }
 
 func sqlCodeOnly(sql string) string {

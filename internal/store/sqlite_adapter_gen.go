@@ -8974,35 +8974,13 @@ func (q *sqliteQuerier) NextChannelDeletionJob(ctx context.Context) (db.NextChan
 }
 
 func (q *sqliteQuerier) NextFanoutID(ctx context.Context) (int64, error) {
-	sqliteResult, err := q.queries.NextFanoutID(ctx)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero int64
-		return zero, err
-	}
-	convertedResult, err := sqliteConvert[int64](sqliteResult)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero int64
-		return zero, err
-	}
-	return convertedResult, nil
+	var zero0 int64
+	return zero0, &QueryNotPortedError{Query: "NextFanoutID"}
 }
 
 func (q *sqliteQuerier) NextSecretChatID(ctx context.Context) (int64, error) {
-	sqliteResult, err := q.queries.NextSecretChatID(ctx)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero int64
-		return zero, err
-	}
-	convertedResult, err := sqliteConvert[int64](sqliteResult)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero int64
-		return zero, err
-	}
-	return convertedResult, nil
+	var zero0 int64
+	return zero0, &QueryNotPortedError{Query: "NextSecretChatID"}
 }
 
 func (q *sqliteQuerier) NotifySettingsChangesForOwnerSince(ctx context.Context, arg db.NotifySettingsChangesForOwnerSinceParams) ([]db.NotifySettingsChangesForOwnerSinceRow, error) {

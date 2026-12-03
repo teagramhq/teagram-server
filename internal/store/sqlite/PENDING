@@ -69,6 +69,8 @@ MarkPhotoFileStored	cast to text[]
 MediaErasureScan	LATERAL
 MessageDeleteReceiptRetentionEligible	PostgreSQL date or interval function
 MessageReactionListForOwner	MATERIALIZED CTE
+NextFanoutID	SQL function nextval
+NextSecretChatID	SQL function nextval
 PeerChannelDialogsForOwner	PostgreSQL function channel_post_unread_suffix_counts
 PendingLoginByID	PostgreSQL date or interval function
 PollIDsForMessageCopies	unnest

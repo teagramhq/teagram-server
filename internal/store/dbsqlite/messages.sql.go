@@ -794,25 +794,6 @@ func (q *Queries) MessagesByFanout(ctx context.Context, fanoutID int64) ([]Messa
 	return items, nil
 }
 
-const nextFanoutID = `-- name: NextFanoutID :one
-SELECT CAST(nextval('message_fanout_seq') AS INTEGER) AS fanout_id;
-
-
-
-
-
-
-`
-
-// NextFanoutID allocates the id shared by every per-member copy of one chat
-// message. One value per fan-out, never 0.
-func (q *Queries) NextFanoutID(ctx context.Context) (int64, error) {
-	row := q.db.QueryRowContext(ctx, nextFanoutID)
-	var fanout_id int64
-	err := row.Scan(&fanout_id)
-	return fanout_id, err
-}
-
 const setDeleted = `-- name: SetDeleted :execrows
 UPDATE messages SET deleted = true WHERE owner_id = ?1 AND local_id = ?2 AND NOT deleted;
 

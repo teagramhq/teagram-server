@@ -41,10 +41,15 @@ func TestRewriteQueryMarksNonParameterIntervalCastsAsPending(t *testing.T) {
 }
 
 func TestRewriteQueryMarksUnknownFunctionAsPending(t *testing.T) {
-	_, err := rewriteQuery("UnknownDateFunction", `SELECT date_part('year', created_at) FROM records`)
-	var unsupported unsupportedConstructError
-	if !errors.As(err, &unsupported) || unsupported.query != "UnknownDateFunction" || !strings.Contains(unsupported.construct, "date_part") {
-		t.Fatalf("rewrite error = %#v, want query and unsupported date_part function", err)
+	for _, query := range []struct{ name, sql, function string }{
+		{"UnknownDatePart", `SELECT date_part('year', created_at) FROM records`, "date_part"},
+		{"UnknownDateBin", `SELECT date_bin('1 hour', created_at, '2000-01-01') FROM records`, "date_bin"},
+	} {
+		_, err := rewriteQuery(query.name, query.sql)
+		var unsupported unsupportedConstructError
+		if !errors.As(err, &unsupported) || unsupported.query != query.name || !strings.Contains(unsupported.construct, query.function) {
+			t.Errorf("rewrite %s error = %#v, want query and unsupported %s function", query.name, err, query.function)
+		}
 	}
 }
 
@@ -268,11 +273,11 @@ SELECT messages.local_id FROM messages WHERE owner_id = sqlc.arg(owner_id)::bigi
 }
 
 func TestRewriteQueryCastsExpressionContainingStringLiteral(t *testing.T) {
-	got, err := rewriteQuery("AllocatedFileIDCeiling", `SELECT coalesce(sequence_last_value('files_id_seq'), 0)::bigint`)
+	got, err := rewriteQuery("CastFunctionExpression", `SELECT coalesce(max(1), 0)::bigint`)
 	if err != nil {
 		t.Fatalf("rewrite query: %v", err)
 	}
-	want := `SELECT CAST(coalesce(sequence_last_value('files_id_seq'), 0) AS INTEGER)`
+	want := `SELECT CAST(coalesce(max(1), 0) AS INTEGER)`
 	if got != want {
 		t.Fatalf("rewritten query = %q, want %q", got, want)
 	}
@@ -453,6 +458,19 @@ func TestPrepareQueriesRejectsUnlistedNewPendingQuery(t *testing.T) {
 	_, err := prepareQueries(source, nil, map[string]struct{}{}, true)
 	if err == nil || !strings.Contains(err.Error(), "NeedsArray") || !strings.Contains(err.Error(), "PENDING") {
 		t.Fatalf("prepare error = %v, want rejection naming new pending query", err)
+	}
+}
+
+func TestPrepareQueriesKeepsNextvalQueriesPending(t *testing.T) {
+	source := map[string]namedQuery{
+		"NextFanoutID": {name: "NextFanoutID", text: "-- name: NextFanoutID :one\nSELECT nextval('message_fanout_seq')::bigint"},
+	}
+	prepared, err := prepareQueries(source, nil, map[string]struct{}{"NextFanoutID": {}}, true)
+	if err != nil {
+		t.Fatalf("prepare nextval query: %v", err)
+	}
+	if len(prepared.queries) != 0 || prepared.pending["NextFanoutID"] != "SQL function nextval" {
+		t.Fatalf("prepared nextval query = %#v, want a pending query with typed not-ported behavior", prepared)
 	}
 }
 
