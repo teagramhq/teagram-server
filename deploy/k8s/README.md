@@ -552,10 +552,14 @@ connectivity must not force re-registration.
 ## One-time API cutover and cleanup
 
 Agents on the `multica-daemon` tailnet node reach the cluster only through
-`ssh teagram-ops`, the forced-command menu. Its accepted verbs are `hostname`,
-`live`, `ps`, `logs`, `env-names`, `fingerprints`, `run`, and `help` (`-h` and
-`--help` are also accepted). Preserve the menu's forced-command
-`authorized_keys` line. Agents do not run `kubectl` on their host.
+`ssh teagram-ops`, the forced-command menu. Its accepted forms are `status`,
+`logs <pod>`, `restart <teagramd|postgres|rustfs|linklanding|linkselector|cloudflared>` and
+`rollout history <teagramd|postgres|rustfs|linklanding|linkselector|cloudflared>`;
+it accepts nothing else. For example, `ssh teagram-ops logs teagramd-0` uses a
+concrete pod name, while `ssh teagram-ops restart teagramd` and
+`ssh teagram-ops rollout history teagramd` name the required workload. Preserve
+the menu's forced-command `authorized_keys` line. Agents do not run `kubectl` on
+their host.
 
 Only after teagram-web `Deploy.` succeeds on the tailnet API route may the
 alpha Serve TCP 6443 route and Incus `api` device be removed. Leave both in

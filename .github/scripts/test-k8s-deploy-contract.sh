@@ -10,6 +10,32 @@ fail() {
   exit 1
 }
 
+teagram_ops_workloads=(teagramd postgres rustfs linklanding linkselector cloudflared)
+teagram_ops_workload_enum="$(IFS='|'; printf '%s' "${teagram_ops_workloads[*]}")"
+
+is_supported_teagram_ops_command() {
+  local command="$1" pod workload
+  case "$command" in
+    'ssh teagram-ops status'|'ssh teagram-ops logs <pod>') return 0 ;;
+    'ssh teagram-ops logs '*)
+      pod="${command#ssh teagram-ops logs }"
+      [[ "$pod" =~ ^[a-z0-9][a-z0-9.-]*$ ]]
+      return
+      ;;
+  esac
+  if [[ "$command" == "ssh teagram-ops restart <$teagram_ops_workload_enum>" ||
+        "$command" == "ssh teagram-ops rollout history <$teagram_ops_workload_enum>" ]]; then
+    return 0
+  fi
+  for workload in "${teagram_ops_workloads[@]}"; do
+    if [[ "$command" == "ssh teagram-ops restart $workload" ||
+          "$command" == "ssh teagram-ops rollout history $workload" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 require_no_match_status() {
   local status="$1"
   local description="$2"
@@ -307,24 +333,72 @@ case "$cutover_text" in
   *'### Completed server cutover (historical)'*'Do not rerun these steps or unset `K3S_TAILNET_API_READY` on a healthy route.'*'Keep `K3S_TAILNET_API_READY` unset'*) ;;
   *) fail 'the historical warning must precede the original cutover instructions' ;;
 esac
+accepted_menu_forms="Its accepted forms are \`status\`, \`logs <pod>\`,"
+accepted_menu_forms+=" \`restart <$teagram_ops_workload_enum>\` and"
+accepted_menu_forms+=" \`rollout history <$teagram_ops_workload_enum>\`; it accepts nothing else."
 for required_access in \
   '`multica-daemon` tailnet node' \
   'reach the cluster only through' \
   '`ssh teagram-ops`, the forced-command menu' \
-  'Its accepted verbs are `hostname`' \
-  '`live`' \
-  '`ps`' \
-  '`logs`' \
-  '`env-names`' \
-  '`fingerprints`' \
-  '`run`' \
-  '`help`' \
+  "$accepted_menu_forms" \
   'forced-command `authorized_keys` line' \
   'Only after teagram-web `Deploy.` succeeds on the tailnet API route' \
   'alpha Serve TCP 6443 route and Incus `api` device'; do
   [[ "$cutover_text" == *"$required_access"* ]] ||
     fail "the cutover must document current access and deferred cleanup: $required_access"
 done
+for obsolete_menu_verb in hostname live ps logs env-names fingerprints run help; do
+  [[ "$cutover_text" != *"\`$obsolete_menu_verb\`"* ]] ||
+    fail "the cutover must not list Compose-era menu verb: $obsolete_menu_verb"
+done
+for supported_menu_command in \
+  'ssh teagram-ops status' \
+  'ssh teagram-ops logs <pod>' \
+  'ssh teagram-ops logs teagramd-0' \
+  'ssh teagram-ops restart teagramd' \
+  'ssh teagram-ops rollout history teagramd'; do
+  is_supported_teagram_ops_command "$supported_menu_command" ||
+    fail "the contract must accept installed menu command: $supported_menu_command"
+done
+for unsupported_menu_command in \
+  'ssh teagram-ops logs <since>' \
+  'ssh teagram-ops ps' \
+  'ssh teagram-ops restart' \
+  'ssh teagram-ops rollout history' \
+  'ssh teagram-ops restart worker'; do
+  if is_supported_teagram_ops_command "$unsupported_menu_command"; then
+    fail "the contract must reject unsupported menu command: $unsupported_menu_command"
+  fi
+done
+inline_menu_commands_status=0
+inline_menu_commands="$(grep --extended-regexp --only-matching \
+  '`ssh[[:space:]]+teagram-ops[[:space:]]+[^`]+`' <<< "$cutover_text")" ||
+  inline_menu_commands_status=$?
+case "$inline_menu_commands_status" in
+  0) ;;
+  1) inline_menu_commands='' ;;
+  *) fail 'could not inspect inline teagram-ops commands' ;;
+esac
+while IFS= read -r inline_menu_command; do
+  [[ -n "$inline_menu_command" ]] || continue
+  command_body="${inline_menu_command:1:${#inline_menu_command}-2}"
+  is_supported_teagram_ops_command "$command_body" ||
+    fail "the cutover must use an accepted inline teagram-ops command: $inline_menu_command"
+done <<< "$inline_menu_commands"
+logs_forms_status=0
+logs_forms="$(grep --extended-regexp --only-matching \
+  'logs[[:space:]]+<[^>]+>' <<< "$cutover_text")" ||
+  logs_forms_status=$?
+case "$logs_forms_status" in
+  0) ;;
+  1) fail 'the cutover must document the accepted logs <pod> form' ;;
+  *) fail 'could not inspect teagram-ops logs forms' ;;
+esac
+while IFS= read -r logs_form; do
+  [[ -n "$logs_form" ]] || continue
+  [[ "$logs_form" == 'logs <pod>' ]] ||
+    fail "the only accepted teagram-ops logs form is logs <pod>: $logs_form"
+done <<< "$logs_forms"
 tracked_doc_globs=('*.md' '*.mdx' '*.rst' '*.adoc')
 legacy_ssh_status=0
 git grep -n -E \
