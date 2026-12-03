@@ -50,6 +50,13 @@ type LiveAccountsSnapshot struct {
 	Complete    bool
 }
 
+// ConnectionLayerCounts is the process-local distribution of live registered
+// connections by their declared MTProto API layer.
+type ConnectionLayerCounts struct {
+	ByLayer map[int64]int
+	Unknown int
+}
+
 // DeliveryLagSample is the aggregate result of sampling the live authenticated
 // connections in one registry snapshot. It carries no account or connection
 // identity; the registry keeps those details private to the sampling pass.
@@ -490,6 +497,25 @@ func (r *SessionRegistry) TotalSessions() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.m)
+}
+
+// DeclaredLayerCounts returns a point-in-time distribution of registered
+// live connections. Unknown includes connections that have not sent
+// invokeWithLayer.
+func (r *SessionRegistry) DeclaredLayerCounts() ConnectionLayerCounts {
+	counts := ConnectionLayerCounts{ByLayer: make(map[int64]int)}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, conns := range r.m {
+		for _, conn := range conns {
+			if layer, ok := conn.DeclaredLayer(); ok {
+				counts.ByLayer[layer]++
+			} else {
+				counts.Unknown++
+			}
+		}
+	}
+	return counts
 }
 
 // SnapshotLiveAccounts copies the distinct account IDs and connection count

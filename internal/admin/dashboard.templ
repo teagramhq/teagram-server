@@ -263,6 +263,22 @@ templ metricsFragment(d DashboardData) {
 					@simpleReading("v-sessions", "sessions", "Authenticated accounts connected", d.Sessions, "Distinct accounts with a live connection on this replica; an account can appear on another replica too.", "")
 				}
 			}
+			@card.Card() {
+				@card.Header() {
+					<h3 class="dashboard-card-title">Connected sessions by API layer</h3>
+					<p class="dashboard-card-description">Connections grouped by the layer declared in invokeWithLayer.</p>
+				}
+				@card.Content() {
+					<div id="v-connections-by-layer" data-metric="connections_by_layer">
+						<dl class="dashboard-meta-grid" aria-label="Connected sessions by API layer">
+							for _, layer := range d.ConnectionsByLayer {
+								<dt>{ layer.Layer }</dt>
+								<dd class="tabular-nums">{ layer.Connections }</dd>
+							}
+						</dl>
+					</div>
+				}
+			}
 		</div>
 	</section>
 

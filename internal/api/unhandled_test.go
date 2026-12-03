@@ -97,6 +97,7 @@ func TestUnhandledLogsResolvedMethodName(t *testing.T) {
 	want := map[string]string{
 		"type_id":    "0xec86017a",
 		"method":     "account.registerDevice#ec86017a",
+		"layer":      "unknown",
 		"error_code": "400",
 		"error":      "INPUT_METHOD_INVALID",
 	}
@@ -105,6 +106,40 @@ func TestUnhandledLogsResolvedMethodName(t *testing.T) {
 		if got[k] != v {
 			t.Errorf("attr %s = %q, want %q", k, got[k], v)
 		}
+	}
+}
+
+func TestUnhandledLogsDeclaredLayerAcrossUnwrappedRequests(t *testing.T) {
+	conn := unhandledConn()
+	wrapped := &tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.InitConnectionRequest{
+		APIID: 1, DeviceModel: "test", SystemVersion: "1.0", AppVersion: "1.0",
+		SystemLangCode: "en", LangCode: "en", Query: &tg.HelpGetConfigRequest{},
+	}}
+	var body bin.Buffer
+	if err := wrapped.Encode(&body); err != nil {
+		t.Fatalf("encode layer declaration: %v", err)
+	}
+	pass := mtproto.HandlerFunc(func(_ *mtproto.Conn, _ *mtproto.Request) error { return nil })
+	if err := mtproto.UnpackInvokeWithAfterMsg(pass, nil).OnMessage(conn, &mtproto.Request{Buf: &body}); err != nil {
+		t.Fatalf("dispatch layer declaration: %v", err)
+	}
+	var unwrapped bin.Buffer
+	if err := (&tg.HelpGetConfigRequest{}).Encode(&unwrapped); err != nil {
+		t.Fatalf("encode unwrapped request: %v", err)
+	}
+	if err := mtproto.UnpackInvokeWithAfterMsg(pass, nil).OnMessage(conn, &mtproto.Request{Buf: &unwrapped}); err != nil {
+		t.Fatalf("dispatch unwrapped request: %v", err)
+	}
+
+	h := &captureHandler{}
+	if err := api.UnhandledForTest(slog.New(h), conn, registerDeviceBody(t)); err == nil {
+		t.Fatal("unimplemented method accepted")
+	}
+	if len(h.records) != 1 {
+		t.Fatalf("captured %d records, want 1", len(h.records))
+	}
+	if got := attrs(h.records[0])["layer"]; got != "228" {
+		t.Errorf("layer = %q, want declared layer 228", got)
 	}
 }
 

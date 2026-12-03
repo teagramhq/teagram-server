@@ -212,33 +212,53 @@ func ConcurrentRPCBarriers(next Handler, typeIDs ...uint32) Handler {
 // concurrentRPCMethodID returns a direct method ID through the two stateless
 // envelopes used around ordinary client requests. Other wrappers retain their
 // sequencing semantics and cannot opt a request into concurrent dispatch.
-func concurrentRPCMethodID(body *bin.Buffer) (uint32, bool) {
+type concurrentRPCMethod struct {
+	typeID        uint32
+	declaredLayer int
+	hasLayer      bool
+	valid         bool
+}
+
+func concurrentRPCMethodID(body *bin.Buffer) concurrentRPCMethod {
 	if body == nil {
-		return 0, false
+		return concurrentRPCMethod{}
 	}
 	b := &bin.Buffer{Buf: body.Buf}
 	id, err := b.PeekID()
 	if err != nil {
-		return 0, false
+		return concurrentRPCMethod{}
 	}
+	var declaredLayer int
+	hasDeclaredLayer := false
 	for id == tg.InvokeWithLayerRequestTypeID || id == tg.InvokeWithoutUpdatesRequestTypeID {
 		obj := &peekIDObject{}
 		var wrapper bin.Decoder
+		var layer *tg.InvokeWithLayerRequest
 		switch id {
 		case tg.InvokeWithLayerRequestTypeID:
-			wrapper = &tg.InvokeWithLayerRequest{Query: obj}
+			layer = &tg.InvokeWithLayerRequest{Query: obj}
+			wrapper = layer
 		case tg.InvokeWithoutUpdatesRequestTypeID:
 			wrapper = &tg.InvokeWithoutUpdatesRequest{Query: obj}
 		}
 		if err := wrapper.Decode(b); err != nil {
-			return 0, false
+			return concurrentRPCMethod{}
+		}
+		if layer != nil {
+			declaredLayer = layer.Layer
+			hasDeclaredLayer = true
 		}
 		id = obj.TypeID
 	}
 	if id == proto.MessageContainerTypeID || id == proto.GZIPTypeID || isInvokeWrapper(id) {
-		return 0, false
+		return concurrentRPCMethod{}
 	}
-	return id, true
+	return concurrentRPCMethod{
+		typeID:        id,
+		declaredLayer: declaredLayer,
+		hasLayer:      hasDeclaredLayer,
+		valid:         true,
+	}
 }
 
 // BodyBuffer returns the logical RPC body. Request.Buf remains the packed
@@ -422,11 +442,13 @@ func UnpackInvoke(next Handler) Handler {
 
 		obj := &peekIDObject{}
 		var r bin.Decoder
+		var layer *tg.InvokeWithLayerRequest
 		for {
 			setRPCMethodForHandler(req, id, next)
 			switch id {
 			case tg.InvokeWithLayerRequestTypeID:
-				r = &tg.InvokeWithLayerRequest{Query: obj}
+				layer = &tg.InvokeWithLayerRequest{Query: obj}
+				r = layer
 			case tg.InitConnectionRequestTypeID:
 				if err := unpackInitConnection(c, req, obj); err != nil {
 					return err
@@ -441,6 +463,10 @@ func UnpackInvoke(next Handler) Handler {
 
 			if err := r.Decode(req.BodyBuffer()); err != nil {
 				return err
+			}
+			if layer != nil && c != nil {
+				c.setDeclaredLayer(layer.Layer)
+				layer = nil
 			}
 			id = obj.TypeID
 		}
@@ -565,8 +591,12 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 		setRPCMethodForHandler(req, id, next)
 		switch id {
 		case tg.InvokeWithLayerRequestTypeID:
-			if err := (&tg.InvokeWithLayerRequest{Query: obj}).Decode(req.BodyBuffer()); err != nil {
+			layer := &tg.InvokeWithLayerRequest{Query: obj}
+			if err := layer.Decode(req.BodyBuffer()); err != nil {
 				return err
+			}
+			if c != nil {
+				c.setDeclaredLayer(layer.Layer)
 			}
 			id = obj.TypeID
 		case tg.InitConnectionRequestTypeID:

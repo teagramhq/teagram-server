@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
+
 	"github.com/teagramhq/teagram-server/internal/admin"
 	"github.com/teagramhq/teagram-server/internal/admin/assets"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
@@ -43,6 +46,18 @@ func TestDashboardHandler_returns_html(t *testing.T) {
 	rawToken := "dashboard-test-token"
 	tokenHash := sha256hex([]byte(rawToken))
 	registry := mtproto.NewSessionRegistry()
+	declared := &mtproto.Conn{}
+	var layerBody bin.Buffer
+	if err := (&tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.HelpGetConfigRequest{}}).Encode(&layerBody); err != nil {
+		t.Fatalf("encode layer declaration: %v", err)
+	}
+	pass := mtproto.HandlerFunc(func(_ *mtproto.Conn, _ *mtproto.Request) error { return nil })
+	if err := mtproto.UnpackInvokeWithAfterMsg(pass, nil).OnMessage(declared, &mtproto.Request{Buf: &layerBody}); err != nil {
+		t.Fatalf("dispatch layer declaration: %v", err)
+	}
+	if !registry.Add(1, declared) || !registry.Add(2, &mtproto.Conn{}) {
+		t.Fatal("register test connections")
+	}
 
 	h := admin.AdminRouter(admin.LoginHandlerConfig{
 		Store:     st,
@@ -73,6 +88,9 @@ func TestDashboardHandler_returns_html(t *testing.T) {
 	}
 	if !strings.Contains(body, `data-metric="total_users"`) {
 		t.Error("body missing total_users metric element")
+	}
+	if !strings.Contains(body, "Connected sessions by API layer") || !strings.Contains(body, "228") || !strings.Contains(body, "unknown") {
+		t.Error("body missing the connected-session API layer breakdown")
 	}
 
 	// CSRF token is embedded for the logout form.
@@ -583,10 +601,11 @@ func TestRenderFragment_non_empty(t *testing.T) {
 	t.Parallel()
 
 	m := admin.MetricsResponse{
-		Connections:   5,
-		Sessions:      3,
-		TotalUsers:    100,
-		ActiveUsers1H: 12,
+		Connections:        5,
+		ConnectionsByLayer: map[string]int{"228": 2, "unknown": 3},
+		Sessions:           3,
+		TotalUsers:         100,
+		ActiveUsers1H:      12,
 	}
 	data := admin.BuildDashboardData(m, "")
 
@@ -613,6 +632,11 @@ func TestRenderFragment_non_empty(t *testing.T) {
 	// Connection count must appear.
 	if !strings.Contains(body, "5") {
 		t.Error("fragment missing connection count")
+	}
+	for _, want := range []string{`data-metric="connections_by_layer"`, "228", "unknown", ">2<", ">3<"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("fragment missing connection-layer metric %q", want)
+		}
 	}
 	// CSRF token must never appear.
 	if strings.Contains(body, "csrf_token") {

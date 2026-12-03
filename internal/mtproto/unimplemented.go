@@ -228,7 +228,12 @@ func (c *Conn) FlushUnimplementedLog() {
 	if !ok {
 		return
 	}
+	var layer any = "unknown"
+	if declared, ok := c.DeclaredLayer(); ok {
+		layer = declared
+	}
 	c.log.Warn("method not implemented",
+		"layer", layer,
 		"suppressed", suppressed,
 	)
 }

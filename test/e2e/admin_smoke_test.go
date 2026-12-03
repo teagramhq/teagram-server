@@ -24,6 +24,40 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
+func testSmokeAPILayerMetrics(t *testing.T) {
+	t.Helper()
+	f := newSmokeFixture(t)
+	const phone = "+15551048911"
+	seedSmokeUsers(t, f, phone)
+	client := newSmokeClient(t, f, "API layer metrics", phone)
+	if _, err := client.client.API().HelpGetConfig(f.ctx); err != nil {
+		t.Fatalf("help.getConfig after layer declaration: %v", err)
+	}
+
+	conns := f.registry.Conns(client.id)
+	if len(conns) == 0 {
+		t.Fatal("client has no registered connection")
+	}
+	want := map[string]int{"unknown": 0}
+	for _, conn := range conns {
+		if layer, ok := conn.DeclaredLayer(); ok {
+			want[strconv.FormatInt(layer, 10)]++
+		} else {
+			want["unknown"]++
+		}
+	}
+
+	_, metrics, _ := requestObservabilityMetrics(t, f.ctx, admin.Handler(f.registry, f.store), "")
+	if len(metrics.ConnectionsByLayer) != len(want) {
+		t.Fatalf("connections_by_layer = %#v, want %#v", metrics.ConnectionsByLayer, want)
+	}
+	for layer, count := range want {
+		if got := metrics.ConnectionsByLayer[layer]; got != count {
+			t.Errorf("connections_by_layer[%q] = %d, want %d", layer, got, count)
+		}
+	}
+}
+
 func testSmokeAdminProxyLogin(t *testing.T) {
 	t.Helper()
 	f := newSmokeFixture(t)

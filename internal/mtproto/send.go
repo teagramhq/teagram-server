@@ -96,6 +96,11 @@ type Conn struct {
 	connectionID string
 	openedAt     time.Time
 	listenerPath ListenerPath
+	// declaredLayer and declaredLayerSet store the most recent invokeWithLayer
+	// value without adding a connection lock. Metrics may sample this while the
+	// serving goroutine handles a request.
+	declaredLayer    atomic.Int64
+	declaredLayerSet atomic.Bool
 
 	// pushDeliveryMu forms a barrier between update delivery and state snapshots.
 	// Pushes take its read lock before writeMu; updates.getState holds its write
@@ -244,6 +249,23 @@ type Conn struct {
 	// rpcReplay answers retransmitted requests without running them again.
 	// It is guarded by writeMu and, unlike rpcOutcomes, survives owner changes.
 	rpcReplay rpcReplayCache
+}
+
+func (c *Conn) setDeclaredLayer(layer int) {
+	c.declaredLayer.Store(int64(layer))
+	c.declaredLayerSet.Store(true)
+}
+
+// DeclaredLayer reports the layer most recently declared on this connection.
+// Its boolean is false until invokeWithLayer has been received.
+func (c *Conn) DeclaredLayer() (int64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	if !c.declaredLayerSet.Load() {
+		return 0, false
+	}
+	return c.declaredLayer.Load(), true
 }
 
 type dialogFilterRecovery struct {

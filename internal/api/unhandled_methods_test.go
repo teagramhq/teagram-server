@@ -182,7 +182,7 @@ func TestUnhandledDistinctNameTrackingIsBounded(t *testing.T) {
 func assertUnhandledLogsOmit(t *testing.T, h *captureHandler, secret string) {
 	t.Helper()
 	allowed := map[string]bool{
-		"type_id": true, "method": true, "error_code": true, "error": true, "suppressed": true,
+		"type_id": true, "method": true, "layer": true, "error_code": true, "error": true, "suppressed": true,
 	}
 	for i, record := range h.records {
 		if strings.Contains(record.Message, secret) {

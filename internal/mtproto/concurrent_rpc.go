@@ -151,8 +151,7 @@ func concurrentRPCBarrier(req *Request) bool {
 	if !isInvokeWrapper(id) {
 		return false
 	}
-	_, transparent := concurrentRPCMethodID(body)
-	return !transparent
+	return !concurrentRPCMethodID(body).valid
 }
 
 func concurrentRPCRequestView(req *Request) (*Request, bool) {
@@ -232,10 +231,11 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 	if !valid {
 		return false, nil
 	}
-	typeID, directMethod := concurrentRPCMethodID(view.BodyBuffer())
-	if !directMethod {
+	method := concurrentRPCMethodID(view.BodyBuffer())
+	if !method.valid {
 		return false, nil
 	}
+	typeID := method.typeID
 	if barrier, ok := handler.(ConcurrentRPCBarrierClassifier); ok && barrier.MustWaitForConcurrentRPC(typeID) && c.concurrentRPCs.pending() {
 		if err := c.concurrentRPCs.wait(); err != nil {
 			return true, err
@@ -249,6 +249,9 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 	// bodies cannot turn the queue into per-connection memory amplification.
 	if len(req.Buf.Buf) > maxConcurrentRPCBodyBytes || len(view.BodyBuffer().Buf) > maxConcurrentRPCBodyBytes {
 		return false, nil
+	}
+	if method.hasLayer {
+		c.setDeclaredLayer(method.declaredLayer)
 	}
 	req.rpcTypeID = typeID
 	req.rpcTypeIDSet = true

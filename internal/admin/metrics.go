@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"strconv"
 	"sync"
 	"time"
 
@@ -87,6 +88,9 @@ type MetricsResponse struct {
 
 	// Connections is the number of currently open MTProto connections.
 	Connections int `json:"connections"`
+	// ConnectionsByLayer counts live connections by their declared API layer.
+	// The unknown key counts connections that have not declared one.
+	ConnectionsByLayer map[string]int `json:"connections_by_layer"`
 	// Sessions is the number of authenticated sessions (distinct users with
 	// at least one live connection).
 	Sessions int `json:"sessions"`
@@ -432,6 +436,7 @@ func collectMetricsWithDeliveryLag(ctx context.Context, reg *mtproto.SessionRegi
 		Timestamp:                      time.Now().UTC(),
 		SampleState:                    SampleStateAvailable,
 		Connections:                    reg.TotalConns(),
+		ConnectionsByLayer:             connectionsByLayer(reg),
 		Sessions:                       reg.TotalSessions(),
 		FleetConnections:               fleet.Connections,
 		FleetSessions:                  fleet.Sessions,
@@ -479,6 +484,16 @@ func collectMetricsWithDeliveryLag(ctx context.Context, reg *mtproto.SessionRegi
 			AuthKeys:        snap.StorageRows.AuthKeys,
 		},
 	}, nil
+}
+
+func connectionsByLayer(reg *mtproto.SessionRegistry) map[string]int {
+	counts := reg.DeclaredLayerCounts()
+	byLayer := make(map[string]int, len(counts.ByLayer)+1)
+	byLayer["unknown"] = counts.Unknown
+	for layer, connections := range counts.ByLayer {
+		byLayer[strconv.FormatInt(layer, 10)] = connections
+	}
+	return byLayer
 }
 
 func fleetReplicas(replicas []store.FleetReplicaSnapshot) []FleetReplica {
