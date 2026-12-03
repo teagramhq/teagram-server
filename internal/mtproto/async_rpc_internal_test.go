@@ -207,6 +207,31 @@ func asyncRPCBatchHandlerForTest() *asyncRPCBatchHandler {
 	}
 }
 
+func TestDispatchConcurrentRPCRecordsDeclaredLayer(t *testing.T) {
+	var body bin.Buffer
+	if err := (&tg.InvokeWithLayerRequest{
+		Layer: 228,
+		Query: &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}},
+	}).Encode(&body); err != nil {
+		t.Fatalf("encode layered concurrent request: %v", err)
+	}
+
+	conn := &Conn{}
+	conn.concurrentRPCs.active = maxConcurrentRPCsPerConn
+	request := &Request{Buf: &body, Body: &body, MsgID: 1 << 32}
+	scheduled, err := (&Server{}).dispatchConcurrentRPC(conn, request, asyncRPCBatchHandlerForTest())
+	if err != nil {
+		t.Fatalf("dispatch concurrent RPC: %v", err)
+	}
+	if !scheduled {
+		t.Fatal("layered getSearchCounters request was not scheduled")
+	}
+
+	if layer, ok := conn.DeclaredLayer(); !ok || layer != 228 {
+		t.Fatalf("declared layer = %d, %t; want 228, true", layer, ok)
+	}
+}
+
 type asyncRPCReply struct {
 	key     [8]byte
 	session int64

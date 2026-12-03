@@ -269,6 +269,7 @@ templ metricsFragment(d DashboardData) {
 					<p class="dashboard-card-description">Connections grouped by the layer declared in invokeWithLayer.</p>
 				}
 				@card.Content() {
+					<p class="text-xs text-muted-foreground">{ d.ConnectionsByLayerCoverage } · { d.ConnectionsByLayerSampled } of { d.ConnectionsByLayerEligible } eligible connections</p>
 					<div id="v-connections-by-layer" data-metric="connections_by_layer">
 						<dl class="dashboard-meta-grid" aria-label="Connected sessions by API layer">
 							for _, layer := range d.ConnectionsByLayer {

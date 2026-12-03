@@ -53,8 +53,11 @@ type LiveAccountsSnapshot struct {
 // ConnectionLayerCounts is the process-local distribution of live registered
 // connections by their declared MTProto API layer.
 type ConnectionLayerCounts struct {
-	ByLayer map[int64]int
-	Unknown int
+	ByLayer             map[int64]int
+	Unknown             int
+	EligibleConnections int
+	SampledConnections  int
+	Complete            bool
 }
 
 // DeliveryLagSample is the aggregate result of sampling the live authenticated
@@ -262,8 +265,9 @@ func (r *SessionRegistry) setMaxUserConns(limit int) error {
 }
 
 const (
-	deliveryLagSnapshotLimit = 1024
-	deliveryLagLockRetry     = time.Millisecond
+	deliveryLagSnapshotLimit     = 1024
+	deliveryLagLockRetry         = time.Millisecond
+	declaredLayerSnapshotTimeout = 10 * deliveryLagLockRetry
 )
 
 // Add registers c as a live connection for userID, reporting whether it fit
@@ -499,20 +503,30 @@ func (r *SessionRegistry) TotalSessions() int {
 	return len(r.m)
 }
 
-// DeclaredLayerCounts returns a point-in-time distribution of registered
-// live connections. Unknown includes connections that have not sent
-// invokeWithLayer.
+// DeclaredLayerCounts returns a bounded distribution of registered live
+// connections. Unknown includes connections that have not sent invokeWithLayer.
+// The registry lock is held only while copying at most 1024 connection
+// pointers; layer values are read after releasing it. Complete reports whether
+// every eligible connection was included in the sample.
 func (r *SessionRegistry) DeclaredLayerCounts() ConnectionLayerCounts {
-	counts := ConnectionLayerCounts{ByLayer: make(map[int64]int)}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, conns := range r.m {
-		for _, conn := range conns {
-			if layer, ok := conn.DeclaredLayer(); ok {
-				counts.ByLayer[layer]++
-			} else {
-				counts.Unknown++
-			}
+	ctx, cancel := context.WithTimeout(context.Background(), declaredLayerSnapshotTimeout)
+	defer cancel()
+	connections, eligible, snapshotComplete := r.deliveryLagSnapshot(ctx)
+	counts := ConnectionLayerCounts{
+		ByLayer:             make(map[int64]int),
+		EligibleConnections: eligible,
+		SampledConnections:  len(connections),
+		Complete:            snapshotComplete && len(connections) == eligible,
+	}
+	for _, connection := range connections {
+		if connection.conn == nil {
+			counts.Unknown++
+			continue
+		}
+		if layer, ok := connection.conn.DeclaredLayer(); ok {
+			counts.ByLayer[layer]++
+		} else {
+			counts.Unknown++
 		}
 	}
 	return counts

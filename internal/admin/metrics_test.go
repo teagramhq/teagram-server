@@ -168,7 +168,10 @@ func TestMetricsHandlerCountsConnectionsByDeclaredLayer(t *testing.T) {
 		t.Fatalf("GET /admin/metrics returned %d: %s", rec.Code, rec.Body.String())
 	}
 	var response struct {
-		ConnectionsByLayer map[string]int `json:"connections_by_layer"`
+		ConnectionsByLayer         map[string]int `json:"connections_by_layer"`
+		ConnectionsByLayerEligible int            `json:"connections_by_layer_eligible"`
+		ConnectionsByLayerSampled  int            `json:"connections_by_layer_sampled"`
+		ConnectionsByLayerComplete bool           `json:"connections_by_layer_complete"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
 		t.Fatalf("decode metrics: %v", err)
@@ -176,6 +179,9 @@ func TestMetricsHandlerCountsConnectionsByDeclaredLayer(t *testing.T) {
 	want := map[string]int{"228": 1, "unknown": 1}
 	if !reflect.DeepEqual(response.ConnectionsByLayer, want) {
 		t.Errorf("connections_by_layer = %#v, want %#v", response.ConnectionsByLayer, want)
+	}
+	if response.ConnectionsByLayerEligible != 2 || response.ConnectionsByLayerSampled != 2 || !response.ConnectionsByLayerComplete {
+		t.Errorf("connections_by_layer snapshot = eligible %d, sampled %d, complete %t; want 2, 2, true", response.ConnectionsByLayerEligible, response.ConnectionsByLayerSampled, response.ConnectionsByLayerComplete)
 	}
 }
 

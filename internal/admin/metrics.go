@@ -91,6 +91,12 @@ type MetricsResponse struct {
 	// ConnectionsByLayer counts live connections by their declared API layer.
 	// The unknown key counts connections that have not declared one.
 	ConnectionsByLayer map[string]int `json:"connections_by_layer"`
+	// ConnectionsByLayerEligible is the exact number of live connections
+	// considered for the layer distribution; Sampled and Complete describe its
+	// bounded snapshot.
+	ConnectionsByLayerEligible int  `json:"connections_by_layer_eligible"`
+	ConnectionsByLayerSampled  int  `json:"connections_by_layer_sampled"`
+	ConnectionsByLayerComplete bool `json:"connections_by_layer_complete"`
 	// Sessions is the number of authenticated sessions (distinct users with
 	// at least one live connection).
 	Sessions int `json:"sessions"`
@@ -432,11 +438,15 @@ func collectMetricsWithDeliveryLag(ctx context.Context, reg *mtproto.SessionRegi
 
 	notify := notificationSnapshot(notifyMetrics...)
 	pushUninstrumented := pushMetricsUninstrumented(notifyMetrics...)
+	layerCounts := reg.DeclaredLayerCounts()
 	return MetricsResponse{
 		Timestamp:                      time.Now().UTC(),
 		SampleState:                    SampleStateAvailable,
 		Connections:                    reg.TotalConns(),
-		ConnectionsByLayer:             connectionsByLayer(reg),
+		ConnectionsByLayer:             connectionsByLayer(layerCounts),
+		ConnectionsByLayerEligible:     layerCounts.EligibleConnections,
+		ConnectionsByLayerSampled:      layerCounts.SampledConnections,
+		ConnectionsByLayerComplete:     layerCounts.Complete,
 		Sessions:                       reg.TotalSessions(),
 		FleetConnections:               fleet.Connections,
 		FleetSessions:                  fleet.Sessions,
@@ -486,8 +496,7 @@ func collectMetricsWithDeliveryLag(ctx context.Context, reg *mtproto.SessionRegi
 	}, nil
 }
 
-func connectionsByLayer(reg *mtproto.SessionRegistry) map[string]int {
-	counts := reg.DeclaredLayerCounts()
+func connectionsByLayer(counts mtproto.ConnectionLayerCounts) map[string]int {
 	byLayer := make(map[string]int, len(counts.ByLayer)+1)
 	byLayer["unknown"] = counts.Unknown
 	for layer, connections := range counts.ByLayer {

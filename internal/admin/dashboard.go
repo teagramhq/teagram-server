@@ -102,11 +102,14 @@ type connectionLayerDisplay struct {
 type DashboardData struct {
 	// Legacy fields are retained for the JSON/SSE compatibility renderer and
 	// existing callers. The page uses the grouped M21 data below.
-	Connections        string
-	Sessions           string
-	ConnectionsByLayer []connectionLayerDisplay
-	Messages1H         string
-	MaxPtsGap          string
+	Connections                string
+	Sessions                   string
+	ConnectionsByLayer         []connectionLayerDisplay
+	ConnectionsByLayerCoverage string
+	ConnectionsByLayerSampled  string
+	ConnectionsByLayerEligible string
+	Messages1H                 string
+	MaxPtsGap                  string
 
 	// Accounts
 	TotalUsers      string
@@ -376,6 +379,18 @@ func BuildDashboardData(m MetricsResponse, csrfToken string) DashboardData {
 		d.ReplicaID = *m.ReplicaID
 	}
 	layers := make([]string, 0, len(m.ConnectionsByLayer))
+	d.ConnectionsByLayerSampled = safeCount(int64(m.ConnectionsByLayerSampled))
+	d.ConnectionsByLayerEligible = safeCount(int64(m.ConnectionsByLayerEligible))
+	switch {
+	case m.ConnectionsByLayerComplete && m.ConnectionsByLayerEligible == 0:
+		d.ConnectionsByLayerCoverage = "No live connections"
+	case m.ConnectionsByLayerComplete:
+		d.ConnectionsByLayerCoverage = "Full coverage"
+	case m.ConnectionsByLayerSampled > 0:
+		d.ConnectionsByLayerCoverage = "Partial coverage"
+	default:
+		d.ConnectionsByLayerCoverage = "Unavailable"
+	}
 	for layer := range m.ConnectionsByLayer {
 		layers = append(layers, layer)
 	}

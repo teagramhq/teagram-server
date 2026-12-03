@@ -601,11 +601,14 @@ func TestRenderFragment_non_empty(t *testing.T) {
 	t.Parallel()
 
 	m := admin.MetricsResponse{
-		Connections:        5,
-		ConnectionsByLayer: map[string]int{"228": 2, "unknown": 3},
-		Sessions:           3,
-		TotalUsers:         100,
-		ActiveUsers1H:      12,
+		Connections:                5,
+		ConnectionsByLayer:         map[string]int{"228": 2, "unknown": 3},
+		ConnectionsByLayerEligible: 5,
+		ConnectionsByLayerSampled:  5,
+		ConnectionsByLayerComplete: true,
+		Sessions:                   3,
+		TotalUsers:                 100,
+		ActiveUsers1H:              12,
 	}
 	data := admin.BuildDashboardData(m, "")
 
@@ -633,7 +636,7 @@ func TestRenderFragment_non_empty(t *testing.T) {
 	if !strings.Contains(body, "5") {
 		t.Error("fragment missing connection count")
 	}
-	for _, want := range []string{`data-metric="connections_by_layer"`, "228", "unknown", ">2<", ">3<"} {
+	for _, want := range []string{`data-metric="connections_by_layer"`, "228", "unknown", ">2<", ">3<", "Full coverage", "5 of 5 eligible connections"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("fragment missing connection-layer metric %q", want)
 		}

@@ -35,6 +35,48 @@ func TestSessionRegistrySampleDeliveryLagLockContention(t *testing.T) {
 	}
 }
 
+func TestSessionRegistryDeclaredLayerCountsLockContention(t *testing.T) {
+	r := NewSessionRegistry()
+	if !r.Add(1, &Conn{}) {
+		t.Fatal("register connection")
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	result := make(chan ConnectionLayerCounts, 1)
+	go func() {
+		result <- r.DeclaredLayerCounts()
+	}()
+
+	select {
+	case counts := <-result:
+		if counts.EligibleConnections != 1 || counts.SampledConnections != 0 || counts.Complete {
+			t.Fatalf("lock-contention counts = %+v, want eligible=1, sampled=0, incomplete", counts)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("declared layer count waited on the registry lock")
+	}
+}
+
+func TestSessionRegistryDeclaredLayerCountsCapsSnapshot(t *testing.T) {
+	r := NewSessionRegistry()
+	for i := range deliveryLagSnapshotLimit + 1 {
+		conn := &Conn{}
+		conn.setDeclaredLayer(228)
+		if !r.Add(int64(i+1), conn) {
+			t.Fatalf("register connection %d", i)
+		}
+	}
+
+	counts := r.DeclaredLayerCounts()
+	if got := counts.ByLayer[228]; got != deliveryLagSnapshotLimit {
+		t.Errorf("layer 228 count = %d, want snapshot cap %d", got, deliveryLagSnapshotLimit)
+	}
+	if counts.EligibleConnections != deliveryLagSnapshotLimit+1 || counts.SampledConnections != deliveryLagSnapshotLimit || counts.Complete {
+		t.Errorf("capped counts = %+v, want eligible=%d, sampled=%d, incomplete", counts, deliveryLagSnapshotLimit+1, deliveryLagSnapshotLimit)
+	}
+}
+
 func TestSessionRegistryTailnetConnectionsDoNotUseLimitedPathCap(t *testing.T) {
 	r := NewSessionRegistry()
 	if err := r.setMaxUserConns(1); err != nil {

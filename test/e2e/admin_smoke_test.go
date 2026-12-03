@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gotd/td/tg"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/admin"
@@ -38,14 +39,7 @@ func testSmokeAPILayerMetrics(t *testing.T) {
 	if len(conns) == 0 {
 		t.Fatal("client has no registered connection")
 	}
-	want := map[string]int{"unknown": 0}
-	for _, conn := range conns {
-		if layer, ok := conn.DeclaredLayer(); ok {
-			want[strconv.FormatInt(layer, 10)]++
-		} else {
-			want["unknown"]++
-		}
-	}
+	want := map[string]int{strconv.Itoa(tg.Layer): 1, "unknown": 0}
 
 	_, metrics, _ := requestObservabilityMetrics(t, f.ctx, admin.Handler(f.registry, f.store), "")
 	if len(metrics.ConnectionsByLayer) != len(want) {
