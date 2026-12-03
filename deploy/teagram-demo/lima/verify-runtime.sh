@@ -243,8 +243,9 @@ memory_cgroup_path() {
 
 # Prints the cgroup peak, its limit, the oom_kill count and the unreclaimable
 # bytes (anon, shmem and kernel from memory.stat) at this moment. memory.peak
-# alone cannot gate headroom: it counts reclaimable page cache, which fills any
-# cap and never causes an OOM kill.
+# is diagnostic only: it counts reclaimable page cache, and cgroup v2 permits
+# usage to exceed memory.max temporarily. Gate on OOM kills and unreclaimable
+# headroom instead.
 read_memory_counters() {
   local path=$1 peak limit oom_kill unreclaimable
   if [[ -r $path/memory.peak && -r $path/memory.max && -r $path/memory.events \
@@ -322,9 +323,6 @@ check_service() {
   if [[ $cgroup_limit != "$limit_bytes" ]]; then
     fail "$service" "cgroup limit=$cgroup_limit bytes does not match Compose limit=$limit_bytes bytes"
     return
-  fi
-  if ((peak > cgroup_limit)); then
-    fail "$service" "memory.peak=$peak bytes exceeds memory.max=$cgroup_limit bytes"
   fi
   headroom=$((limit_bytes - unreclaimable))
   if ((oom_kill != 0)); then
