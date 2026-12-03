@@ -14,13 +14,15 @@ bin/sqlc:
 	go -C tools build -o "$(CURDIR)/bin/sqlc" github.com/sqlc-dev/sqlc/cmd/sqlc
 
 SQLPORT_SOURCES := $(filter-out %_test.go,$(wildcard tools/cmd/sqlport/*.go tools/sqlport/*.go))
+SQLPORT_TARGET := $(if $(wildcard tools/go.mod),bin/sqlport)
+SQLPORT_COMMAND := $(if $(SQLPORT_TARGET),"$(CURDIR)/bin/sqlport",:)
 
 bin/sqlport: $(SQLPORT_SOURCES) tools/go.mod tools/go.sum
 	go -C tools build -o "$(CURDIR)/bin/sqlport" ./cmd/sqlport
 
-sqlc: bin/sqlc bin/sqlport
+sqlc: bin/sqlc $(SQLPORT_TARGET)
 	"$(CURDIR)/bin/sqlc" generate
-	"$(CURDIR)/bin/sqlport"
+	$(SQLPORT_COMMAND)
 
 sqlfluff-install:
 	python3.12 -m venv .venv-sqlfluff
