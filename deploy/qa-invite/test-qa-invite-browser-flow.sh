@@ -236,7 +236,7 @@ TEAGRAM_QA_INVITE_PUBLIC_CLIENT_DIR="$WEB_CLIENT_DIR" \
 COMPOSE_PROFILES=qa-invite \
 TG_PUBLIC_LINK_PREFIX=https://invalid.example/ \
   bash "$SCRIPT_DIR/pull-support-images.sh" "$REGISTRY_SOURCE_FILE" "$SCRIPT_DIR/compose.hub-fallback.yml" \
-  "${COMPOSE_ARGS[@]}" -- qa-invite-postgres qa-invite-migrate qa-invite-tls-edge qa-invite-haproxy ||
+  "${COMPOSE_ARGS[@]}" -- qa-invite-postgres qa-invite-migrate qa-invite-tls-edge ||
   fail 'could not pull pinned QA stack support images'
 if [[ "$(<"$REGISTRY_SOURCE_FILE")" == docker-hub ]]; then
   COMPOSE_ARGS+=(--file "$SCRIPT_DIR/compose.hub-fallback.yml")

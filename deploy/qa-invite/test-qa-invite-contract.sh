@@ -146,7 +146,6 @@ jq -e '
   .services["qa-invite-postgres"].image == "docker.io/library/postgres@sha256:d8703cd7fba306b9fec9268ecedfa8a966846c053036a60e3635791957eb2f66"
   and .services["qa-invite-migrate"].image == "docker.io/arigaio/atlas@sha256:bb21d31eaf260e43513a35b87be575cecf8ab556795aa8c039e7bb3b43bdd3fe"
   and .services["qa-invite-tls-edge"].image == "docker.io/library/nginx@sha256:09ab424a8c788f8d0fe3a64429f6d19dfa526885c8609b748d0943a75dcb9f8c"
-  and .services["qa-invite-haproxy"].image == "docker.io/library/haproxy@sha256:51f173c6825753d9e3a888b1004a1c2cb730936cc9178730a5c555246bd161a2"
 ' "$CONTRACT_TMP/compose-hub-fallback.json" >/dev/null || fail 'Docker Hub fallback changed a pinned QA support image'
 cat > "$CONTRACT_TMP/qa-support-images.jq" <<'JQ'
 def image_identity:
@@ -162,8 +161,7 @@ def support_image_identities:
   [
     .["qa-invite-postgres"].image,
     .["qa-invite-migrate"].image,
-    .["qa-invite-tls-edge"].image,
-    .["qa-invite-haproxy"].image
+    .["qa-invite-tls-edge"].image
   ] | map(image_identity);
 .services as $fallback
 | ($base[0].services | support_image_identities) == ($fallback | support_image_identities)

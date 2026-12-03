@@ -36,7 +36,7 @@ if ! TG_PUBLIC_LINK_PREFIX=https://invalid.example/ PATH="$PATH" \
   FAKE_DOCKER_MIRROR_STATUS=17 FAKE_DOCKER_FALLBACK_STATUS=0 \
   bash "$PULLER" "$TEST_ROOT/registry-source" "$FALLBACK" \
   --file "$SCRIPT_DIR/../../docker-compose.yml" --profile qa-invite -- \
-  qa-invite-postgres qa-invite-migrate qa-invite-tls-edge qa-invite-haproxy \
+  qa-invite-postgres qa-invite-migrate qa-invite-tls-edge \
   >"$TEST_ROOT/digest-429-retry.log" 2>&1; then
   printf 'QA support image pull did not recover through the pinned Docker Hub fallback\n' >&2
   exit 1
@@ -67,7 +67,7 @@ if ! TG_PUBLIC_LINK_PREFIX=https://invalid.example/ PATH="$PATH" \
   FAKE_DOCKER_MIRROR_STATUS=0 FAKE_DOCKER_FALLBACK_STATUS=0 \
   bash "$PULLER" "$TEST_ROOT/registry-source" "$FALLBACK" \
   --file "$SCRIPT_DIR/../../docker-compose.yml" --profile qa-invite -- \
-  qa-invite-postgres qa-invite-migrate qa-invite-tls-edge qa-invite-haproxy; then
+  qa-invite-postgres qa-invite-migrate qa-invite-tls-edge; then
   printf 'QA support image pull failed despite a successful mirror pull\n' >&2
   exit 1
 fi
