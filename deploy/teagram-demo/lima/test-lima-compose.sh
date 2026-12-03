@@ -247,6 +247,23 @@ compose() {
 
 LIMA_JSON=$TMP_DIR/lima.json
 compose -f "$LIMA_COMPOSE" --project-name teagram-demo config --format json > "$LIMA_JSON"
+LIMA_OVERRIDE_JSON=$TMP_DIR/lima-blob-override.json
+env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
+  -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST -u TG_AUTHKEY_ENC_KEY \
+  -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_IMAGE_REF -u TG_RSA_KEY_FINGERPRINT \
+  TEAGRAM_DEMO_BLOB_MOUNT="$TMP_DIR/redirected-blobs" \
+  TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
+  docker compose --env-file "$ENV_FILE" --project-directory "$REPO_ROOT" \
+    -f "$LIMA_COMPOSE" --project-name teagram-demo config --format json > "$LIMA_OVERRIDE_JSON"
+if jq -e '
+  [.services.teagramd.volumes[] |
+    select(.type == "bind" and .target == "/var/lib/teagramd-blobs")] as $mounts |
+  ($mounts | length) == 1 and $mounts[0].source == "/srv/teagram-demo-blobs/data"
+' "$LIMA_OVERRIDE_JSON" >/dev/null; then
+  ok 'Compose keeps the production blob bind fixed when the host override is set'
+else
+  not_ok 'Compose keeps the production blob bind fixed when the host override is set'
+fi
 HAPROXY_CONFIG_DIR=$TMP_DIR/haproxy-config
 LIMA_CHECK_CONFIG=$TMP_DIR/lima-check.json
 mkdir -p "$HAPROXY_CONFIG_DIR"
@@ -549,14 +566,13 @@ jq --arg mode_source "$FIRST_START_CHECKOUT/.state/blob-mode" \
 chmod 0600 "$FIRST_START_COMPOSE"
 
 run_lima_prepare() {
-  local checkout=$1 env_file=$2 rendered_compose=$3 blob_mount=$4 docker_log=$5
+  local checkout=$1 env_file=$2 rendered_compose=$3 docker_log=$4
   PATH="$MOCK_BIN:$PATH" \
     TEAGRAM_TEST_REAL_DOCKER="$REAL_DOCKER" \
     TEAGRAM_TEST_CONFIG_FILE="$rendered_compose" \
     TEAGRAM_TEST_DOCKER_LOG="$docker_log" \
     TEAGRAM_DEMO_LIMA_ENV_FILE="$env_file" \
     TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
-    TEAGRAM_DEMO_BLOB_MOUNT="$blob_mount" \
     DEMO_DEPLOY_TARGET=charlie \
     "$checkout/deploy/teagram-demo/init-demo.sh" --prepare-lima-runtime
 }
@@ -578,7 +594,7 @@ MODE_PATH=$FIRST_START_CHECKOUT/.state/blob-mode/mode.json
 JOURNAL_HEAD=$FIRST_START_CHECKOUT/.state/blob-mode/journal/0000000001.json
 AUTHORITY_HELPER=$FIRST_START_CHECKOUT/deploy/teagram-demo/blob-mode/blob-mode-state.py
 if run_lima_prepare "$FIRST_START_CHECKOUT" "$FIRST_START_ENV" "$FIRST_START_COMPOSE" \
-  "$FIRST_START_BLOB_MOUNT" "$FIRST_START_DOCKER_LOG" > "$FIRST_START_OUTPUT" 2>&1; then
+  "$FIRST_START_DOCKER_LOG" > "$FIRST_START_OUTPUT" 2>&1; then
   EXPECTED_BLOB_ID="lima-bind:$(printf '%s' "$(readlink -f -- "$FIRST_START_BLOB_DATA")" | sha256sum | cut -d' ' -f1)"
   if [[ -f "$MODE_PATH" && -f "$JOURNAL_HEAD" && -s "$FIRST_START_DOCKER_LOG" ]] \
     && cmp -s "$MODE_PATH" "$JOURNAL_HEAD" \
@@ -614,7 +630,7 @@ if [[ -f "$MODE_PATH" ]]; then
   AUTHORITY_BEFORE=$(lima_authority_snapshot "$FIRST_START_CHECKOUT/.state/blob-mode")
   DOCKER_CALLS_BEFORE=$(< "$FIRST_START_DOCKER_LOG")
   if run_lima_prepare "$FIRST_START_CHECKOUT" "$FIRST_START_ENV" "$FIRST_START_COMPOSE" \
-    "$FIRST_START_BLOB_MOUNT" "$FIRST_START_DOCKER_LOG" > "$FIRST_START_OUTPUT" 2>&1; then
+    "$FIRST_START_DOCKER_LOG" > "$FIRST_START_OUTPUT" 2>&1; then
     AUTHORITY_AFTER=$(lima_authority_snapshot "$FIRST_START_CHECKOUT/.state/blob-mode")
     DOCKER_CALLS_AFTER=$(< "$FIRST_START_DOCKER_LOG")
     if [[ "$AUTHORITY_AFTER" == "$AUTHORITY_BEFORE" && "$DOCKER_CALLS_AFTER" == "$DOCKER_CALLS_BEFORE" ]]; then
@@ -643,7 +659,7 @@ printf 'preserve journal without mode\n' > "$JOURNAL_FILE"
 chmod 0644 "$JOURNAL_FILE"
 JOURNAL_SHA_BEFORE=$(sha256sum "$JOURNAL_FILE")
 if run_lima_prepare "$JOURNAL_CHECKOUT" "$JOURNAL_ENV" "$FIRST_START_COMPOSE" \
-  "$FIRST_START_BLOB_MOUNT" "$JOURNAL_DOCKER_LOG" > "$FIRST_START_OUTPUT" 2>&1; then
+  "$JOURNAL_DOCKER_LOG" > "$FIRST_START_OUTPUT" 2>&1; then
   not_ok 'Lima runtime preparation refuses a journal without mode.json'
 elif grep -Fq 'blob-mode journal exists without mode.json' "$FIRST_START_OUTPUT" \
   && [[ ! -e "$JOURNAL_CHECKOUT/.state/blob-mode/mode.json" ]] \

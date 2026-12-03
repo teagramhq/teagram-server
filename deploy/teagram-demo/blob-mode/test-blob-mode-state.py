@@ -1698,13 +1698,55 @@ class BlobModeStateTests(unittest.TestCase):
                 checkout=checkout,
                 lock_path=checkout / ".state" / "deploy.lock",
             )
+            sync_events: list[tuple[str, pathlib.Path]] = []
+            real_fsync_dir = blob_mode.fsync_dir
+            real_atomic_publish_state = blob_mode.atomic_publish_state
+
+            def record_fsync(path: pathlib.Path) -> None:
+                sync_events.append(("sync", path))
+                real_fsync_dir(path)
+
+            def record_publish(
+                publish_state_dir: pathlib.Path,
+                record_bytes: bytes,
+                transition_id: str,
+                generation: int = 1,
+            ) -> None:
+                sync_events.append(("publish", publish_state_dir))
+                real_atomic_publish_state(
+                    publish_state_dir, record_bytes, transition_id, generation
+                )
+
             with (
                 patch.object(blob_mode, "require_runner_lock"),
                 patch.object(blob_mode, "file_stat", side_effect=self.allow_unowned_private_files),
                 patch.object(blob_mode.os, "fchown"),
                 patch.object(blob_mode.os, "chown"),
+                patch.object(blob_mode, "fsync_dir", side_effect=record_fsync),
+                patch.object(blob_mode, "atomic_publish_state", side_effect=record_publish),
             ):
                 blob_mode.initialize_lima(args)
+                publish_index = next(
+                    index for index, (event, _) in enumerate(sync_events) if event == "publish"
+                )
+                synced_before_publish = [
+                    path for event, path in sync_events[:publish_index] if event == "sync"
+                ]
+                report_parent_chain = (
+                    report_root.parent.parent,
+                    report_root.parent,
+                    report_root,
+                )
+                for path in report_parent_chain:
+                    self.assertIn(path, synced_before_publish)
+                self.assertLess(
+                    synced_before_publish.index(report_parent_chain[0]),
+                    synced_before_publish.index(report_parent_chain[1]),
+                )
+                self.assertLess(
+                    synced_before_publish.index(report_parent_chain[1]),
+                    synced_before_publish.index(report_parent_chain[2]),
+                )
                 record = blob_mode.current_authority(state_dir, report_root)
                 self.assertEqual(record["outcome"], "initial-local")
                 self.assertEqual(record["backend"], {"kind": "local", "dir": blob_mode.BLOB_TARGET})

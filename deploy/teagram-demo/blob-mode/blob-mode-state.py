@@ -3060,7 +3060,9 @@ def initialize_lima(args: argparse.Namespace) -> None:
 
     secure_state_parent(state_dir)
     secure_dir(args.report_root.parent, create=True, mode=0o755)
+    fsync_dir(args.report_root.parent.parent)
     secure_dir(args.report_root, create=True, mode=0o700)
+    fsync_dir(args.report_root.parent)
     report_file = report_path(args.report_root, transition_id)
     write_synced(report_file, report_bytes, 0o600)
     fsync_dir(args.report_root)

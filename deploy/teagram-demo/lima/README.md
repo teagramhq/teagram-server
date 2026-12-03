@@ -38,8 +38,10 @@ Nothing secret is in the repository.
 | `.../secrets/cloudflared.env` | root:root 0600 | `TUNNEL_TOKEN=...` and nothing else. |
 
 `TEAGRAM_DEMO_LIMA_ENV_FILE` and `TEAGRAM_DEMO_SECRETS_DIR` override the
-default paths, for tests only. `TEAGRAM_DEMO_BLOB_MOUNT` can likewise point the
-preflight and rendered Compose bind at a test fixture.
+default paths, for tests only. The production Compose bind stays fixed at
+`/srv/teagram-demo-blobs/data`; tests that need another blob path rewrite a
+fixture Compose render. `TEAGRAM_DEMO_BLOB_MOUNT` only selects the host path
+checked by `check.sh` and does not change the Compose bind.
 
 Import the copied Charlie identity before starting the Lima stack:
 

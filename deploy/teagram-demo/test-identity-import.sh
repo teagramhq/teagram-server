@@ -672,9 +672,10 @@ assert_no_secret_output
 new_case prepare-runtime
 printf 'TG_RSA_KEY_FINGERPRINT=%s\n' "$EXPECTED_FINGERPRINT" >> "$CASE_ENV"
 mkdir -p "$CASE_ROOT/blob-mount/data"
+sed -i "s#/srv/teagram-demo-blobs/data#$CASE_ROOT/blob-mount/data#" \
+  "$TEST_SCRIPT_DIR/lima/compose.yaml"
 if ! env PATH="$MOCK_BIN:$PATH" TEAGRAM_DEMO_LIMA_ENV_FILE="$CASE_ENV" \
   TEAGRAM_DEMO_SECRETS_DIR="$CASE_ROOT/secrets" \
-  TEAGRAM_DEMO_BLOB_MOUNT="$CASE_ROOT/blob-mount" \
   DEMO_DEPLOY_TARGET=charlie \
   TEAGRAM_TEST_REAL_DOCKER="$REAL_DOCKER" \
   TEAGRAM_TEST_VOLUME_ROOT="$CASE_VOLUME_ROOT" \

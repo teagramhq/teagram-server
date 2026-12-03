@@ -117,6 +117,8 @@ docker image inspect "$BUSYBOX_IMAGE" >/dev/null 2>&1 || {
 mkdir -p "$FIXTURE_ROOT/deploy" "$SECRETS_DIR/demo-accounts" \
   "$TMP_DIR/public-client" "$TMP_DIR/data" "$RUNTIME_DIR/tmp"
 cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$FIXTURE_ROOT/deploy/teagram-demo"
+sed -i "s#/srv/teagram-demo-blobs/data#$TMP_DIR/data#" \
+  "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.yaml"
 cp -a -- "$REPO_ROOT/migrations" "$FIXTURE_ROOT/migrations"
 install -d -o root -g root -m 0755 "$FIXTURE_ROOT/.state"
 install -d -o 65532 -g 65532 -m 0700 "$TMP_DIR/data"
@@ -154,7 +156,6 @@ chown root:root "$TMP_DIR/lima.env"
 chmod 0600 "$TMP_DIR/lima.env"
 
 export DEMO_DEPLOY_TARGET=lima TEAGRAM_DEMO_VARIANT=lima
-export TEAGRAM_DEMO_BLOB_MOUNT="$TMP_DIR"
 export TEAGRAM_DEMO_LIMA_ENV_FILE="$TMP_DIR/lima.env"
 export TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR"
 "$FIXTURE_ROOT/deploy/teagram-demo/init-demo.sh" --prepare-lima-runtime
