@@ -8,6 +8,8 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store/db"
+	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
 	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
@@ -37,15 +39,20 @@ func TestRepeatedOutOfOrderPositionalParametersMatchPostgres(t *testing.T) {
 		}
 	})
 
-	var postgresSecond, postgresFirst, postgresAgain int64
-	if err := postgres.QueryRow(ctx, `SELECT $2::bigint, $1::bigint, $2::bigint`, int64(11), int64(22)).Scan(&postgresSecond, &postgresFirst, &postgresAgain); err != nil {
-		t.Fatalf("query Postgres positional parameters: %v", err)
+	params := db.PositionalParameterProbeParams{Column1: 11, Column2: 22}
+	postgresRow, err := db.New(postgres).PositionalParameterProbe(ctx, params)
+	if err != nil {
+		t.Fatalf("query Postgres generated positional parameters: %v", err)
 	}
-	var sqliteSecond, sqliteFirst, sqliteAgain int64
-	if err := database.QueryRowContext(ctx, `SELECT CAST(?2 AS INTEGER), CAST(?1 AS INTEGER), CAST(?2 AS INTEGER)`, int64(11), int64(22)).Scan(&sqliteSecond, &sqliteFirst, &sqliteAgain); err != nil {
-		t.Fatalf("query SQLite positional parameters: %v", err)
+	sqliteRow, err := dbsqlite.New(database).PositionalParameterProbe(ctx, dbsqlite.PositionalParameterProbeParams{Column1: 11, Column2: 22})
+	if err != nil {
+		t.Fatalf("query SQLite generated positional parameters: %v", err)
 	}
-	if sqliteSecond != postgresSecond || sqliteFirst != postgresFirst || sqliteAgain != postgresAgain {
-		t.Fatalf("Postgres rows = %d/%d/%d, SQLite rows = %d/%d/%d", postgresSecond, postgresFirst, postgresAgain, sqliteSecond, sqliteFirst, sqliteAgain)
+	want := db.PositionalParameterProbeRow{SecondValue: 22, FirstValue: 11, RepeatedSecondValue: 22}
+	if postgresRow != want {
+		t.Fatalf("Postgres generated row = %#v, want %#v", postgresRow, want)
+	}
+	if sqliteRow != (dbsqlite.PositionalParameterProbeRow{SecondValue: postgresRow.SecondValue, FirstValue: postgresRow.FirstValue, RepeatedSecondValue: postgresRow.RepeatedSecondValue}) {
+		t.Fatalf("SQLite generated row = %#v, Postgres generated row = %#v", sqliteRow, postgresRow)
 	}
 }

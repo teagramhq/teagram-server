@@ -3069,6 +3069,33 @@ jobs:
       - name: Regenerate query code
         run: rm -rf internal/store/db internal/store/dbsqlite internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING && make sqlc
 
+      # Regeneration deliberately starts without PENDING so it can also detect
+      # orphaned generated methods. Compare the rebuilt query names with the
+      # merge base separately, once a baseline file exists.
+      - name: Check SQLite PENDING does not grow
+        env:
+          SQLITE_PENDING_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          if [ -z "$SQLITE_PENDING_BASE_SHA" ]; then
+            echo "No pull request or merge group base is available; skipping the PENDING growth comparison."
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$SQLITE_PENDING_BASE_SHA"
+          if ! git cat-file -e "$SQLITE_PENDING_BASE_SHA:internal/store/sqlite/PENDING" 2>/dev/null; then
+            echo "The base has no SQLite PENDING file yet; skipping the growth comparison."
+            exit 0
+          fi
+          git show "$SQLITE_PENDING_BASE_SHA:internal/store/sqlite/PENDING" > "$RUNNER_TEMP/sqlite-PENDING-base"
+          ./bin/sqlport check-pending-growth "$RUNNER_TEMP/sqlite-PENDING-base" internal/store/sqlite/PENDING
+
+          cp internal/store/sqlite/PENDING "$RUNNER_TEMP/sqlite-PENDING-growth-probe"
+          printf '\n__PendingGrowthGateProbe__\tregression fixture\n' >> "$RUNNER_TEMP/sqlite-PENDING-growth-probe"
+          if ./bin/sqlport check-pending-growth "$RUNNER_TEMP/sqlite-PENDING-base" "$RUNNER_TEMP/sqlite-PENDING-growth-probe"; then
+            echo "The PENDING growth check accepted an injected query name." >&2
+            exit 1
+          fi
+          echo "The PENDING growth check rejected an injected query name."
+
       # Staged so an added file shows up as a diff rather than as untracked
       # output git would ignore. The diff is the report: it names every file
       # that is out of date, and the fix is `make sqlc` and commit the result.

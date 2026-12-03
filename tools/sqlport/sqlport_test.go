@@ -40,6 +40,14 @@ func TestRewriteQueryMarksNonParameterIntervalCastsAsPending(t *testing.T) {
 	}
 }
 
+func TestRewriteQueryMarksUnknownFunctionAsPending(t *testing.T) {
+	_, err := rewriteQuery("UnknownDateFunction", `SELECT date_part('year', created_at) FROM records`)
+	var unsupported unsupportedConstructError
+	if !errors.As(err, &unsupported) || unsupported.query != "UnknownDateFunction" || !strings.Contains(unsupported.construct, "date_part") {
+		t.Fatalf("rewrite error = %#v, want query and unsupported date_part function", err)
+	}
+}
+
 func TestRewriteSQLiteArgumentsUsesPostgresParameterOrder(t *testing.T) {
 	got, err := rewriteSQLiteArguments("RepeatedOutOfOrder", `SELECT sqlc.arg(local_id), sqlc.arg(owner_id), sqlc.arg(local_id)`, map[int]string{1: "owner_id", 2: "local_id"})
 	if err != nil {

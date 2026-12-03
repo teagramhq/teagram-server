@@ -25,6 +25,7 @@ var (
 	postgresFunction   = regexp.MustCompile(`(?i)\b(pg_[a-z_][a-z0-9_]*)\s*\(`)
 	catalogFunction    = regexp.MustCompile(`(?i)\b(to_regclass|to_regprocedure)\s*\(`)
 	customPostgresFunc = regexp.MustCompile(`(?i)\b(channel_post_unread_suffix_counts|initialize_channel_post_expiring_summaries|initialize_channel_post_summaries|message_custom_emoji_document_ids|user_sticker_set_search_key)\s*\(`)
+	postgresDatePart   = regexp.MustCompile(`(?i)\b(date_part)\s*\(`)
 	octetLength        = regexp.MustCompile(`(?i)\boctet_length\s*\(`)
 	unsupportedRules   = []unsupportedRule{
 		{name: "LATERAL", pattern: regexp.MustCompile(`(?i)\bLATERAL\b`)},
@@ -458,6 +459,9 @@ func unsupportedConstruct(query string) string {
 		return "PostgreSQL function " + strings.ToLower(function[1])
 	}
 	if function := catalogFunction.FindStringSubmatch(code); function != nil {
+		return "PostgreSQL function " + strings.ToLower(function[1])
+	}
+	if function := postgresDatePart.FindStringSubmatch(code); function != nil {
 		return "PostgreSQL function " + strings.ToLower(function[1])
 	}
 	for _, rule := range unsupportedRules {

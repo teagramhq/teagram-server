@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -365,6 +366,8 @@ func (rows *Rows) Scan(dest ...any) error {
 	timestamps := make(map[int]timestampScanTarget)
 	for i, target := range dest {
 		switch value := target.(type) {
+		case *[]string:
+			converted[i] = &jsonStringSliceScanner{target: value}
 		case *time.Time:
 			scan := &unixMicroScanner{}
 			converted[i] = scan
@@ -1258,6 +1261,14 @@ func sqliteArgs(args []any) ([]any, error) {
 			}
 		case sql.NamedArg:
 			switch timestamp := value.Value.(type) {
+			case netip.Prefix:
+				converted[i] = sql.Named(value.Name, timestamp.String())
+			case *netip.Prefix:
+				if timestamp != nil {
+					converted[i] = sql.Named(value.Name, timestamp.String())
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
 			case time.Time:
 				converted[i] = sql.Named(value.Name, timestamp.UTC().UnixMicro())
 			case *time.Time:
@@ -1345,6 +1356,14 @@ func sqliteArgs(args []any) ([]any, error) {
 			} else {
 				converted[i] = nil
 			}
+		case netip.Prefix:
+			converted[i] = value.String()
+		case *netip.Prefix:
+			if value != nil {
+				converted[i] = value.String()
+			} else {
+				converted[i] = nil
+			}
 		case []int64, []int32, []int16, []string, []bool, [][]byte:
 			encoded, err := json.Marshal(value)
 			if err != nil {
@@ -1354,6 +1373,32 @@ func sqliteArgs(args []any) ([]any, error) {
 		}
 	}
 	return converted, nil
+}
+
+type jsonStringSliceScanner struct {
+	target *[]string
+}
+
+func (scanner *jsonStringSliceScanner) Scan(source any) error {
+	if source == nil {
+		*scanner.target = nil
+		return nil
+	}
+	var encoded []byte
+	switch value := source.(type) {
+	case string:
+		encoded = []byte(value)
+	case []byte:
+		encoded = value
+	default:
+		return fmt.Errorf("sqlite: JSON string array is %T, want text", source)
+	}
+	var decoded []string
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return fmt.Errorf("sqlite: decode JSON string array: %w", err)
+	}
+	*scanner.target = decoded
+	return nil
 }
 
 func sqliteIntervalArgument(value pgtype.Interval) (int64, bool, error) {

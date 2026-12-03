@@ -2,7 +2,11 @@ package sqlite_test
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -220,5 +224,151 @@ func TestSQLiteRateLimitWindowExpiresAfterOneMinute(t *testing.T) {
 	remaining := got.ExpiresAt.Time.Sub(insertedAt)
 	if remaining < 59*time.Second || remaining > 61*time.Second {
 		t.Fatalf("rate-limit window expires in %s, want approximately one minute", remaining)
+	}
+}
+
+func TestSQLiteAuthRateLimitsBindPrefixesAndPreserveBudgets(t *testing.T) {
+	db := openStickerQueryTestDB(t)
+	ctx := context.Background()
+	queries := dbsqlite.New(sqliteWriteQueryDB{DB: db})
+	ipKey := netip.MustParsePrefix("192.0.2.0/24")
+	window := pgtype.Interval{Microseconds: time.Minute.Microseconds(), Valid: true}
+
+	for i := range 2 {
+		changed, err := queries.ChargeSignInFailCall(ctx, dbsqlite.ChargeSignInFailCallParams{
+			IpKey:      ipKey,
+			Column2:    window,
+			TokenCount: 2,
+		})
+		if err != nil {
+			t.Fatalf("charge sign-in failure %d: %v", i+1, err)
+		}
+		if changed != 1 {
+			t.Fatalf("sign-in failure charge %d affected %d rows, want 1", i+1, changed)
+		}
+	}
+	signInBudget, err := queries.CheckSignInFailBudget(ctx, ipKey)
+	if err != nil {
+		t.Fatalf("look up sign-in failure budget: %v", err)
+	}
+	if signInBudget.TokenCount != 2 || !signInBudget.ExpiresAt.Valid {
+		t.Fatalf("sign-in failure budget = %#v, want 2 tokens and an expiry", signInBudget)
+	}
+	changed, err := queries.ChargeSignInFailCall(ctx, dbsqlite.ChargeSignInFailCallParams{
+		IpKey: ipKey, Column2: window, TokenCount: 2,
+	})
+	if err != nil {
+		t.Fatalf("charge exhausted sign-in failure budget: %v", err)
+	}
+	if changed != 0 {
+		t.Fatalf("exhausted sign-in failure budget affected %d rows, want 0", changed)
+	}
+
+	publicSignInChanged, err := queries.ChargePublicSignInFailCall(ctx, dbsqlite.ChargePublicSignInFailCallParams{
+		IpKey: ipKey, Column2: window, TokenCount: 1,
+	})
+	if err != nil {
+		t.Fatalf("charge public sign-in failure budget: %v", err)
+	}
+	if publicSignInChanged != 1 {
+		t.Fatalf("public sign-in failure charge affected %d rows, want 1", publicSignInChanged)
+	}
+	publicSignInBudget, err := queries.CheckPublicSignInFailBudget(ctx, ipKey)
+	if err != nil {
+		t.Fatalf("look up public sign-in failure budget: %v", err)
+	}
+	if publicSignInBudget.TokenCount != 1 || !publicSignInBudget.ExpiresAt.Valid {
+		t.Fatalf("public sign-in failure budget = %#v, want independent 1-token budget", publicSignInBudget)
+	}
+
+	for _, consume := range []struct {
+		name string
+		call func() (int32, pgtype.Timestamptz, error)
+	}{
+		{
+			name: "tailnet send-code",
+			call: func() (int32, pgtype.Timestamptz, error) {
+				result, err := queries.TryConsumeSendCodeIPCall(ctx, dbsqlite.TryConsumeSendCodeIPCallParams{
+					IpKey: ipKey, Column2: window, TokenCount: 1,
+				})
+				return result.TokenCount, result.ExpiresAt, err
+			},
+		},
+		{
+			name: "public send-code",
+			call: func() (int32, pgtype.Timestamptz, error) {
+				result, err := queries.TryConsumePublicSendCodeIPCall(ctx, dbsqlite.TryConsumePublicSendCodeIPCallParams{
+					IpKey: ipKey, Column2: window, TokenCount: 1,
+				})
+				return result.TokenCount, result.ExpiresAt, err
+			},
+		},
+	} {
+		t.Run(consume.name, func(t *testing.T) {
+			tokenCount, returnedExpiry, err := consume.call()
+			if err != nil {
+				t.Fatalf("consume first send-code token: %v", err)
+			}
+			if tokenCount != 1 || !returnedExpiry.Valid {
+				t.Fatalf("first send-code result = %d tokens, expiry %#v", tokenCount, returnedExpiry)
+			}
+			var expiry pgtype.Timestamptz
+			if consume.name == "tailnet send-code" {
+				expiry, err = queries.GetSendCodeIPCallExpiry(ctx, ipKey)
+			} else {
+				expiry, err = queries.GetPublicSendCodeIPCallExpiry(ctx, ipKey)
+			}
+			if err != nil {
+				t.Fatalf("look up send-code expiry: %v", err)
+			}
+			if !expiry.Valid || !expiry.Time.Equal(returnedExpiry.Time) {
+				t.Fatalf("looked-up send-code expiry = %#v, want returned expiry %#v", expiry, returnedExpiry)
+			}
+			if _, _, err := consume.call(); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("consume exhausted send-code budget error = %v, want sql.ErrNoRows", err)
+			}
+		})
+	}
+}
+
+func TestSQLiteGeneratedQueriesScanAndWriteDefaultBannedRights(t *testing.T) {
+	db := openStickerQueryTestDB(t)
+	ctx := context.Background()
+	execStickerQueryFixture(t, db, `INSERT INTO users (id, kind) VALUES (10, 'bot')`)
+	execStickerQueryFixture(t, db, `
+		INSERT INTO channels (id, title, creator_id, default_banned_rights)
+		VALUES (20, 'channel', 10, '["send_messages"]')
+	`)
+	execStickerQueryFixture(t, db, `
+		INSERT INTO chats (id, title, creator_id, default_banned_rights)
+		VALUES (30, 'chat', 10, '["send_messages"]')
+	`)
+
+	queries := dbsqlite.New(db)
+	channel, err := queries.ChannelByID(ctx, 20)
+	if err != nil {
+		t.Fatalf("read channel default banned rights: %v", err)
+	}
+	if !slices.Equal(channel.DefaultBannedRights, []string{"send_messages"}) {
+		t.Fatalf("channel default banned rights = %#v, want [send_messages]", channel.DefaultBannedRights)
+	}
+
+	writerQueries := dbsqlite.New(sqliteWriteQueryDB{DB: db})
+	want := []string{"send_media", "send_stickers"}
+	chat, err := writerQueries.SetChatDefaultBannedRights(ctx, dbsqlite.SetChatDefaultBannedRightsParams{
+		ID: 30, DefaultBannedRights: want,
+	})
+	if err != nil {
+		t.Fatalf("write chat default banned rights: %v", err)
+	}
+	if !slices.Equal(chat.DefaultBannedRights, want) {
+		t.Fatalf("updated chat default banned rights = %#v, want %#v", chat.DefaultBannedRights, want)
+	}
+	chat, err = queries.ChatByID(ctx, 30)
+	if err != nil {
+		t.Fatalf("read updated chat default banned rights: %v", err)
+	}
+	if !slices.Equal(chat.DefaultBannedRights, want) {
+		t.Fatalf("persisted chat default banned rights = %#v, want %#v", chat.DefaultBannedRights, want)
 	}
 }
