@@ -734,14 +734,11 @@ if (
     or "id: seed_diagnostic" not in diagnostic_step.group("body")
     or "continue-on-error: true" not in diagnostic_step.group("body")
     or 'LIMA_POSTGRES_CAP_MIB: "49"' not in diagnostic_step.group("body")
-    or "seed-postgres-oom-kill" not in diagnostic_step.group("body")
-    or "seed-postgres-container-stopped" not in diagnostic_step.group("body")
-    or "OOMKilled=true" not in diagnostic_step.group("body")
-    or "seed-postgres-backend-sigkill" not in diagnostic_step.group("body")
-    or "seed-postgres-reinitializing" not in diagnostic_step.group("body")
+    or ".github/scripts/classify-lima-seed-diagnostic.sh" not in diagnostic_step.group("body")
+    or "backend-sigkill-under-cap-pressure" in diagnostic_step.group("body")
     or not (0 <= job_body.find(diagnostic_step.group(0)) < job_body.find(step.group(0)))
 ):
-    raise SystemExit("CI must reproduce a seed-time PostgreSQL backend kill under cgroup pressure before the raised-cap reseed check")
+    raise SystemExit("CI must classify attributable PostgreSQL OOM evidence before the raised-cap reseed check")
 if (
     diagnostic_gate is None
     or "steps.seed_diagnostic.outcome" not in diagnostic_gate.group("body")
