@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import ipaddress
 import json
 import os
@@ -15,9 +16,7 @@ import ssl
 import struct
 import subprocess
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable
 
 
@@ -57,7 +56,8 @@ DOCKER_PROJECT = "teagram-demo"
 DOCKER_SERVICE = "teagramd"
 PUBLIC_HOST = "example.com"
 DNS_SERVER = "127.0.0.11"
-SITEVERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+SITEVERIFY_HOST = "challenges.cloudflare.com"
+SITEVERIFY_PATH = "/turnstile/v0/siteverify"
 # Cloudflare's published always-pass test key. This is public test data, not a
 # production credential, and is used only to prove the Siteverify round trip.
 SITEVERIFY_TEST_SECRET = "1x0000000000000000000000000000000AA"
@@ -304,23 +304,31 @@ def public_https_request(hostname: str, address: str) -> None:
         fail("public-https-request-failed")
 
 
-def siteverify_request() -> None:
+def siteverify_request(address: str) -> None:
     payload = urllib.parse.urlencode(
         {"secret": SITEVERIFY_TEST_SECRET, "response": SITEVERIFY_TEST_TOKEN}
     ).encode("ascii")
-    request = urllib.request.Request(
-        SITEVERIFY_URL,
-        data=payload,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        method="POST",
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = (
+        f"POST {SITEVERIFY_PATH} HTTP/1.1\r\n"
+        f"Host: {SITEVERIFY_HOST}\r\n"
+        "Content-Type: application/x-www-form-urlencoded\r\n"
+        f"Content-Length: {len(payload)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii") + payload
     try:
-        with opener.open(request, timeout=5) as response:
-            if response.status != 200:
-                fail(f"siteverify-http-status:{response.status}")
-            result = json.loads(response.read())
-    except (OSError, TimeoutError, urllib.error.URLError, json.JSONDecodeError) as error:
+        with socket.create_connection((address, 443), timeout=5) as raw_socket:
+            context = ssl.create_default_context()
+            with context.wrap_socket(
+                raw_socket, server_hostname=SITEVERIFY_HOST
+            ) as connection:
+                connection.settimeout(5)
+                connection.sendall(request)
+                with http.client.HTTPResponse(connection) as response:
+                    response.begin()
+                    if response.status != 200:
+                        fail(f"siteverify-http-status:{response.status}")
+                    result = json.loads(response.read())
+    except (OSError, http.client.HTTPException, json.JSONDecodeError) as error:
         fail(f"siteverify-error:{type(error).__name__}")
     if (
         not isinstance(result, dict)
@@ -352,7 +360,8 @@ def probe_lima_inside_network(
         probe_target(name, address, port)
     public_address = dns_query_a(PUBLIC_HOST)
     public_https_request(PUBLIC_HOST, public_address)
-    siteverify_request()
+    siteverify_address = dns_query_a(SITEVERIFY_HOST)
+    siteverify_request(siteverify_address)
     print(
         "tailnet_isolation_probe=pass tailnet=timeout lan_gateway=timeout "
         "private_ranges=timeout demo_gateways=timeout lima_addresses=timeout "

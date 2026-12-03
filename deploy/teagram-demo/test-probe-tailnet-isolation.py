@@ -53,7 +53,9 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
                 side_effect=TimeoutError,
             ) as connect,
             mock.patch.object(
-                probe_tailnet_isolation, "dns_query_a", return_value="93.184.216.34"
+                probe_tailnet_isolation,
+                "dns_query_a",
+                side_effect=("93.184.216.34", "104.16.132.229"),
             ) as dns,
             mock.patch.object(probe_tailnet_isolation, "public_https_request") as https,
             mock.patch.object(probe_tailnet_isolation, "siteverify_request") as siteverify,
@@ -77,9 +79,14 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
                 ("100.100.0.3", 22),
             ],
         )
-        dns.assert_called_once_with("example.com")
+        dns.assert_has_calls(
+            [
+                mock.call("example.com"),
+                mock.call("challenges.cloudflare.com"),
+            ]
+        )
         https.assert_called_once_with("example.com", "93.184.216.34")
-        siteverify.assert_called_once_with()
+        siteverify.assert_called_once_with("104.16.132.229")
 
     def test_lima_probe_enters_the_running_teagramd_network_namespace(self) -> None:
         with (
@@ -344,7 +351,9 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
             def __init__(self, connection: FakeConnection) -> None:
                 self.connection = connection
 
-            def wrap_socket(self, raw_socket: object, *, server_hostname: str) -> FakeConnection:
+            def wrap_socket(
+                self, raw_socket: object, *, server_hostname: str
+            ) -> FakeConnection:
                 self.raw_socket = raw_socket
                 self.server_hostname = server_hostname
                 return self.connection
@@ -385,9 +394,37 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
                 self.assertIs(context.raw_socket, raw_socket)
                 self.assertEqual(context.server_hostname, "example.com")
 
-    def test_siteverify_posts_public_test_credentials_without_a_proxy(self) -> None:
+    def test_siteverify_uses_resolved_address_and_hostname_for_tls(self) -> None:
+        class FakeConnection:
+            def __enter__(self) -> "FakeConnection":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def settimeout(self, timeout: float) -> None:
+                self.timeout = timeout
+
+            def sendall(self, request: bytes) -> None:
+                self.request = request
+
+        class FakeTLSContext:
+            check_hostname = True
+            verify_mode = probe_tailnet_isolation.ssl.CERT_REQUIRED
+
+            def __init__(self, connection: FakeConnection) -> None:
+                self.connection = connection
+
+            def wrap_socket(self, raw_socket: object, *, server_hostname: str) -> FakeConnection:
+                self.raw_socket = raw_socket
+                self.server_hostname = server_hostname
+                return self.connection
+
         class FakeResponse:
             status = 200
+
+            def __init__(self, body: bytes) -> None:
+                self.body = body
 
             def __enter__(self) -> "FakeResponse":
                 return self
@@ -395,65 +432,92 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
             def __exit__(self, *args: object) -> None:
                 return None
 
-            def read(self) -> bytes:
-                return b'{"success":true,"hostname":"example.com"}'
-
-        opener = mock.Mock()
-        opener.open.return_value = FakeResponse()
-        with mock.patch.object(
-            probe_tailnet_isolation.urllib.request,
-            "build_opener",
-            return_value=opener,
-        ) as build_opener:
-            probe_tailnet_isolation.siteverify_request()
-
-        handler = build_opener.call_args.args[0]
-        self.assertIsInstance(handler, probe_tailnet_isolation.urllib.request.ProxyHandler)
-        self.assertEqual(handler.proxies, {})
-        request = opener.open.call_args.args[0]
-        self.assertEqual(request.full_url, probe_tailnet_isolation.SITEVERIFY_URL)
-        self.assertEqual(request.get_method(), "POST")
-        self.assertEqual(request.get_header("Content-type"), "application/x-www-form-urlencoded")
-        self.assertIn(
-            b"secret=" + probe_tailnet_isolation.SITEVERIFY_TEST_SECRET.encode("ascii"),
-            request.data,
-        )
-
-    def test_siteverify_probe_rejects_non_success_response(self) -> None:
-        class FakeResponse:
-            status = 200
-
-            def __enter__(self) -> "FakeResponse":
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
+            def begin(self) -> None:
+                pass
 
             def read(self) -> bytes:
-                return b'{"success":false}'
+                return self.body
 
-        opener = mock.Mock()
-        opener.open.return_value = FakeResponse()
-        with (
-            mock.patch.object(
-                probe_tailnet_isolation.urllib.request,
-                "build_opener",
-                return_value=opener,
-            ),
-            self.assertRaises(SystemExit),
+        for body, should_fail in (
+            (b'{"success":true,"hostname":"example.com"}', False),
+            (b'{"success":false}', True),
         ):
-            probe_tailnet_isolation.siteverify_request()
+            with self.subTest(body=body):
+                raw_socket = mock.MagicMock()
+                raw_socket.__enter__.return_value = raw_socket
+                connection = FakeConnection()
+                context = FakeTLSContext(connection)
+                response = FakeResponse(body)
+                with (
+                    mock.patch.object(
+                        probe_tailnet_isolation.socket,
+                        "create_connection",
+                        return_value=raw_socket,
+                    ) as create_connection,
+                    mock.patch.object(
+                        probe_tailnet_isolation.ssl,
+                        "create_default_context",
+                        return_value=context,
+                    ) as default_context,
+                    mock.patch.object(
+                        probe_tailnet_isolation.http.client,
+                        "HTTPResponse",
+                        return_value=response,
+                    ),
+                ):
+                    if should_fail:
+                        with self.assertRaises(SystemExit):
+                            probe_tailnet_isolation.siteverify_request("104.16.132.229")
+                    else:
+                        probe_tailnet_isolation.siteverify_request("104.16.132.229")
+
+                create_connection.assert_called_once_with(
+                    ("104.16.132.229", 443), timeout=5
+                )
+                default_context.assert_called_once_with()
+                self.assertEqual(
+                    context.server_hostname, "challenges.cloudflare.com"
+                )
+                self.assertIs(context.raw_socket, raw_socket)
+                self.assertTrue(context.check_hostname)
+                self.assertEqual(
+                    context.verify_mode, probe_tailnet_isolation.ssl.CERT_REQUIRED
+                )
+                self.assertEqual(connection.timeout, 5)
+                headers, payload = connection.request.split(b"\r\n\r\n", 1)
+                self.assertTrue(
+                    headers.startswith(b"POST /turnstile/v0/siteverify HTTP/1.1")
+                )
+                self.assertIn(b"Host: challenges.cloudflare.com", headers)
+                self.assertIn(
+                    b"Content-Type: application/x-www-form-urlencoded", headers
+                )
+                self.assertIn(
+                    b"secret="
+                    + probe_tailnet_isolation.SITEVERIFY_TEST_SECRET.encode("ascii"),
+                    payload,
+                )
+                self.assertIn(
+                    b"response="
+                    + probe_tailnet_isolation.SITEVERIFY_TEST_TOKEN.encode("ascii"),
+                    payload,
+                )
 
     def test_dns_lookup_uses_docker_embedded_dns(self) -> None:
+        hostname = probe_tailnet_isolation.SITEVERIFY_HOST
+        question_name = b"".join(
+            bytes((len(label),)) + label
+            for label in hostname.encode("ascii").split(b".")
+        ) + b"\0"
+        question = question_name + struct.pack("!HH", 1, 1)
         fake_socket = mock.MagicMock()
         fake_socket.__enter__.return_value = fake_socket
         fake_socket.recvfrom.return_value = (
             struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
-            + b"\x07example\x03com\0"
-            + struct.pack("!HH", 1, 1)
+            + question
             + b"\xc0\x0c"
             + struct.pack("!HHIH", 1, 1, 30, 4)
-            + socket.inet_aton("93.184.216.34"),
+            + socket.inet_aton("104.16.132.229"),
             ("127.0.0.11", 53),
         )
         with (
@@ -462,10 +526,11 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
                 probe_tailnet_isolation.socket, "socket", return_value=fake_socket
             ),
         ):
-            result = probe_tailnet_isolation.dns_query_a("example.com")
+            result = probe_tailnet_isolation.dns_query_a(hostname)
 
-        self.assertEqual(result, "93.184.216.34")
+        self.assertEqual(result, "104.16.132.229")
         fake_socket.sendto.assert_called_once()
+        self.assertIn(question, fake_socket.sendto.call_args.args[0])
         self.assertEqual(fake_socket.sendto.call_args.args[1], ("127.0.0.11", 53))
 
     def test_charlie_mode_keeps_its_existing_private_targets(self) -> None:
