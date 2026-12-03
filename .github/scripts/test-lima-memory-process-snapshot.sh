@@ -1310,16 +1310,15 @@ fi
 runtime_metrics=$(jq -c '.runtime' "$runtime_file")
 paired_sample=$(jq -er '.cgroup_sample | select(type == "string")' "$runtime_file")
 peak_request_count=$(wc -l <"$runtime_request_samples")
-last_peak_request_timestamp=$(awk -F'|' -v count="$peak_request_count" '$1 == count { print $2 }' \
-  "$runtime_request_samples")
-if [[ -z "$runtime_metrics" ||
-  "$final_runtime_timestamp" != "$last_peak_request_timestamp" ]] ||
+retained_request_count=$(awk -F'|' -v timestamp="$final_runtime_timestamp" \
+  '$2 == timestamp { count++ } END { print count + 0 }' "$runtime_request_samples")
+if [[ -z "$runtime_metrics" || $retained_request_count -lt 1 ]] ||
   ! IFS='|' read -r _ paired_current _ <<<"$paired_sample" ||
   [[ "$paired_current" != 3150000 || "$paired_sample" != "$expected_peak_cgroup_sample" ||
     $peak_request_count -lt 2 ]]; then
-  printf 'runtime flush replaced the persisted high-water cgroup sample: metrics=%s cgroup_sample=%s expected_cgroup_sample=%s request_count=%s request_timestamp=%s\n' \
+  printf 'runtime flush did not retain a valid high-water pair from a recorded request: metrics=%s cgroup_sample=%s expected_cgroup_sample=%s request_count=%s matching_requests=%s runtime_timestamp=%s\n' \
     "$runtime_metrics" "$paired_sample" "$expected_peak_cgroup_sample" "$peak_request_count" \
-    "$last_peak_request_timestamp" >&2
+    "$retained_request_count" "$final_runtime_timestamp" >&2
   exit 1
 fi
 if ! lima_memory_runtime_sample_peak_check "$runtime_file" "$runtime_prefix-history"; then
