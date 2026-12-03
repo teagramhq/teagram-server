@@ -292,6 +292,10 @@ func readMigrations(fsys fs.FS) ([]migrationSource, error) {
 		if err != nil {
 			return fmt.Errorf("read %q: %w", name, err)
 		}
+		disableForeignKeys, err := migrationDisablesForeignKeys(contents)
+		if err != nil {
+			return fmt.Errorf("migration %q: %w", name, err)
+		}
 		hash := sha256.Sum256(contents)
 		files = append(files, migrationSource{
 			version:            version,
@@ -299,7 +303,7 @@ func readMigrations(fsys fs.FS) ([]migrationSource, error) {
 			name:               name,
 			sql:                contents,
 			hash:               hex.EncodeToString(hash[:]),
-			disableForeignKeys: migrationDisablesForeignKeys(contents),
+			disableForeignKeys: disableForeignKeys,
 		})
 		return nil
 	})
@@ -319,7 +323,24 @@ func readMigrations(fsys fs.FS) ([]migrationSource, error) {
 
 const migrationForeignKeysOffDirective = "-- teagram: foreign-keys=off"
 
-func migrationDisablesForeignKeys(contents []byte) bool {
-	firstLine, _, _ := strings.Cut(string(contents), "\n")
-	return strings.TrimSpace(firstLine) == migrationForeignKeysOffDirective
+func migrationDisablesForeignKeys(contents []byte) (bool, error) {
+	lines := strings.Split(string(contents), "\n")
+	disabled := false
+	for index, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		comment := strings.TrimLeft(line, " \t")
+		comment = strings.TrimPrefix(comment, "\ufeff")
+		comment = strings.TrimLeft(comment, " \t")
+		if !strings.HasPrefix(comment, "--") || !strings.HasPrefix(strings.TrimLeft(comment[2:], " \t"), "teagram:") {
+			continue
+		}
+		if index != 0 {
+			return false, fmt.Errorf("teagram migration directive must be on the first line (found on line %d)", index+1)
+		}
+		if line != migrationForeignKeysOffDirective {
+			return false, fmt.Errorf("unsupported or malformed teagram migration directive %q", line)
+		}
+		disabled = true
+	}
+	return disabled, nil
 }

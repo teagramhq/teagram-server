@@ -1552,6 +1552,70 @@ ALTER TABLE parents_new RENAME TO parents;
 	}
 }
 
+func TestMigratorRejectsMalformedForeignKeyDirectives(t *testing.T) {
+	const schema = `
+CREATE TABLE parents (id INTEGER PRIMARY KEY);
+CREATE TABLE children (
+	id INTEGER PRIMARY KEY,
+	parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE
+);
+INSERT INTO parents(id) VALUES (1);
+INSERT INTO children(id, parent_id) VALUES (1, 1);
+`
+	const rebuild = `
+CREATE TABLE parents_new (id INTEGER PRIMARY KEY);
+INSERT INTO parents_new(id) SELECT id FROM parents;
+DROP TABLE parents;
+ALTER TABLE parents_new RENAME TO parents;
+`
+
+	for _, test := range []struct {
+		name      string
+		directive string
+	}{
+		{name: "misplaced", directive: "-- migration header\n-- teagram: foreign-keys=off\n"},
+		{name: "misspelled", directive: "--teagram: foreign-keys=off\n"},
+		{name: "byte order mark", directive: "\ufeff-- teagram: foreign-keys=off\n"},
+		{name: "unknown directive", directive: "-- teagram: foreign-keys=on\n"},
+		{name: "whitespace", directive: " -- teagram: foreign-keys=off\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store.db")
+			key := testKey()
+			baseline := migrationFS(migration("000001_schema.sql", schema))
+			h, err := openWithMigrations(context.Background(), path, key, Options{}, baseline)
+			if err != nil {
+				t.Fatalf("open baseline database: %v", err)
+			}
+			if err := h.Close(); err != nil {
+				t.Fatalf("close baseline database: %v", err)
+			}
+
+			migrations := migrationFS(
+				migration("000001_schema.sql", schema),
+				migration("000002_rebuild_parent.sql", test.directive+rebuild),
+			)
+			if _, err := openWithMigrations(context.Background(), path, key, Options{}, migrations); err == nil || !strings.Contains(err.Error(), "directive") {
+				t.Fatalf("malformed foreign-key directive error = %v, want directive validation error", err)
+			}
+
+			h, err = openWithMigrations(context.Background(), path, key, Options{}, baseline)
+			if err != nil {
+				t.Fatalf("reopen after rejecting malformed directive: %v", err)
+			}
+			defer closeTestDB(t, h)
+
+			var childCount int
+			if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM children`).Scan(&childCount); err != nil {
+				t.Fatalf("count children after rejecting malformed directive: %v", err)
+			}
+			if childCount != 1 {
+				t.Fatalf("child count after rejecting malformed directive = %d, want 1", childCount)
+			}
+		})
+	}
+}
+
 func TestMigratorKeepsForeignKeyActionsEnabledForOrdinaryMigrations(t *testing.T) {
 	migrations := migrationFS(
 		migration("000001_create_parent.sql", `
