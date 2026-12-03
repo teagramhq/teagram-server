@@ -18,6 +18,7 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
 | `test-startup-memory.sh` | By default, starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, checks the edge `/healthz` from the Compose network, and records each service's cgroup peak and end-of-start unreclaimable memory, limit, headroom, and OOM state. `--reseed` measures a repeated demo seed; `--idle-soak` seeds once and waits exactly one hour before the final sample. CI omits cloudflared because its tunnel cannot be connected with test credentials. |
+| `seed-memory-watch.sh` | Samples PostgreSQL cgroup counters during demo-seed and stops the seed immediately on a backend OOM kill or PostgreSQL exit. |
 | `verify-runtime.sh` | Read-only checkpoint check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, any `oom_kill`, headroom against unreclaimable memory (anon, shmem and kernel from `memory.stat`) with the raw cgroup peak printed beside it, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
 | `record-oom-events.sh` | Starts the Docker event recorder before Compose and waits for its unique internal-network sentinel event before allowing startup. |
 | `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
@@ -70,7 +71,7 @@ long-running sum stays at or below 200; migrate is excluded from that sum.
 | --- | --- | --- |
 | postgres | 68 | After reseed: `peak=71,303,168 bytes`, `unreclaimable=23,003,136 bytes`, `limit=71,303,168 bytes`, `headroom=48,300,032 bytes`, `oom_kill=0` ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)) |
 | teagramd | 46 | After reseed: `peak=19,599,360 bytes`, `unreclaimable=19,177,472 bytes`, `limit=48,234,496 bytes`, `headroom=29,057,024 bytes`, `oom_kill=0` ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)) |
-| cloudflared | 28 | Excluded from the offline CI probe because it cannot hold a tunnel; the existing 25 MiB sample leaves 3 MiB, and the Lima runtime check requires a connected healthy tunnel |
+| cloudflared | 28 | AC1's offline reseed report excludes it because CI cannot keep a connected tunnel; the earlier 25 MiB sample leaves 3 MiB, and Lima's runtime check requires a connected healthy tunnel |
 | turnstile-egress (squid) | 32 | After reseed: `peak=29,622,272 bytes`, `unreclaimable=24,547,328 bytes`, `limit=33,554,432 bytes`, `headroom=9,007,104 bytes`, `oom_kill=0` ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)) |
 | haproxy | 20 | After reseed: `peak=20,910,080 bytes`, `unreclaimable=15,863,808 bytes`, `limit=20,971,520 bytes`, `headroom=5,107,712 bytes`, `oom_kill=0` ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)) |
 | edge (nginx) | 6 | After reseed: `peak=4,616,192 bytes`, `unreclaimable=3,317,760 bytes`, `limit=6,291,456 bytes`, `headroom=2,973,696 bytes`, `oom_kill=0` ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)) |
@@ -181,21 +182,20 @@ enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](
 The `test: compose` job checks first start and migration, then seeds and
 reseeds the running stack and records the post-reseed checkpoint. Run
 47002490561 is the calibration report under the temporary Postgres cap; run
-47024405346 records the passing final-cap reseed. The one-hour soak report
-will be added after its main-branch dispatch.
-`.github/workflows/lima-memory-soak.yml`
-dispatches the same probe with a one-hour idle period and reports the final
-checkpoint. Both use the same headroom calculation and fail on any `oom_kill`.
+47024405346 records the passing final-cap reseed. The separate one-hour idle
+soak uses the same probe and reports the final checkpoint. Both use the same
+headroom calculation and fail on any `oom_kill`.
+
 The earlier `test: compose` step on PR head
 [`0b510382`](https://github.com/teagramhq/teagram-server/actions/runs/46768144956/job/143074518505)
 completed first-start checks at 23:20:11Z, then created the `demo-seed` run at
-23:20:15Z. Its ten-minute Actions step ended at 23:29:40Z, before
-`cmd/demo-seed`'s 15-minute context deadline could return a result. The outer
-step timeout, rather than a reported OOM or memory-limit failure, explains why
-that run ended without a seed result. The reseed step now has room for both
-15-minute seed calls. GitHub exposes `workflow_dispatch` after a workflow reaches
-the default branch. The existing issue wakeup dispatches the one-hour soak after
-merge and opens a metrics follow-up with the final-cap reseed and idle reports.
+23:20:15Z and produced no seed result before the step failed at 23:29:40Z. The
+cause remains unresolved. In run 47024405346, healthy initial and reseed calls
+completed in 49 seconds and 45 seconds. PostgreSQL backend OOM at the 49 MiB
+cap is a candidate based on the calibration failures above, but the earlier
+probe did not check `memory.events` during a seed, so it cannot establish that
+as the cause of this hang. The reseed step now has room for both 15-minute seed
+calls and stops promptly if PostgreSQL records a backend OOM kill.
 
 ## Blobs
 

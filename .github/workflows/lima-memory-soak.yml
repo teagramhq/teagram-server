@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       issue:
-        description: Issue key for routing the soak result
+        description: Issue key shown in the job summary
         required: true
         type: string
 

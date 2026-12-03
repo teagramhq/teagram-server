@@ -497,7 +497,8 @@ python3 - "$SCRIPT_DIR/test-startup-memory.sh" "$SCRIPT_DIR/verify-runtime.sh" \
   "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   "$REPO_ROOT/.github/workflows/ci.yml" \
   "$SCRIPT_DIR/README.md" \
-  "$SCRIPT_DIR/migration-memory-gate.sh" <<'PY'
+  "$SCRIPT_DIR/migration-memory-gate.sh" \
+  "$SCRIPT_DIR/seed-memory-watch.sh" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -511,6 +512,7 @@ fixture_writer = Path(sys.argv[5]).read_text(encoding="utf-8")
 workflow = Path(sys.argv[6]).read_text(encoding="utf-8")
 readme = Path(sys.argv[7]).read_text(encoding="utf-8")
 memory_gate = Path(sys.argv[8]).read_text(encoding="utf-8")
+seed_watch_source = Path(sys.argv[9]).read_text(encoding="utf-8")
 required_startup = [
     "compose up --detach",
     "--prepare-lima-runtime",
@@ -519,6 +521,7 @@ required_startup = [
     "record-oom-events.sh",
     "verify_key_volume",
     'source "$SCRIPT_DIR/migration-memory-gate.sh"',
+    'source "$SCRIPT_DIR/seed-memory-watch.sh"',
     "verify_scenario first-start",
     'stop "$EVENT_MONITOR_PID" "$EVENT_MONITOR_TOKEN" 5',
     'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1',
@@ -581,9 +584,9 @@ for value in (
 ):
     if value not in startup:
         raise SystemExit(f"Lima reseed and idle probes omit {value}")
-seed_kill = re.search(r"(?ms)^kill_seed_container\(\) \{\n(?P<body>.*?)^\}", startup)
-seed_wait = re.search(r"(?ms)^wait_seed_container_stopped\(\) \{\n(?P<body>.*?)^\}", startup)
-seed_watch = re.search(r"(?ms)^watch_seed_postgres\(\) \{\n(?P<body>.*?)^\}", startup)
+seed_kill = re.search(r"(?ms)^kill_seed_container\(\) \{\n(?P<body>.*?)^\}", seed_watch_source)
+seed_wait = re.search(r"(?ms)^wait_seed_container_stopped\(\) \{\n(?P<body>.*?)^\}", seed_watch_source)
+seed_watch = re.search(r"(?ms)^watch_seed_postgres\(\) \{\n(?P<body>.*?)^\}", seed_watch_source)
 seed_runner = re.search(r"(?ms)^run_demo_seed\(\) \{\n(?P<body>.*?)^\}", startup)
 cleanup = re.search(r"(?ms)^cleanup\(\) \{\n(?P<body>.*?)^\}", startup)
 kill_failure = (
@@ -601,8 +604,12 @@ if (
     or "wait_seed_container_stopped" not in kill_failure.group("body")
     or seed_watch is None
     or "if ! kill_seed_container" not in seed_watch.group("body")
+    or "postgres_oom_kill_count" not in seed_watch.group("body")
+    or "oom_kill_now > oom_kill_start" not in seed_watch.group("body")
     or re.search(r"kill_seed_container\s+\|\|", startup)
     or seed_runner is None
+    or "postgres_oom_kill_count \"$cgroup\"" not in seed_runner.group("body")
+    or '"$oom_kill_start"' not in seed_runner.group("body")
     or cleanup is None
 ):
     raise SystemExit("Lima seed watcher must surface stop errors and confirm the container stopped")
@@ -707,6 +714,8 @@ soak_workflow_path = Path(sys.argv[6]).with_name("lima-memory-soak.yml")
 if not soak_workflow_path.exists():
     raise SystemExit("Lima one-hour memory soak workflow is missing")
 soak_workflow = soak_workflow_path.read_text(encoding="utf-8")
+if "Issue key shown in the job summary" not in soak_workflow:
+    raise SystemExit("Lima idle-soak issue input must describe how the key is used")
 for value in (
     "workflow_dispatch:",
     "      issue:",
@@ -738,6 +747,73 @@ if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPO
 if "test: compose` job starts the pinned full stack" not in readme:
     raise SystemExit("Lima memory README must describe the full-stack first-start probe")
 PY
+
+run_seed_oom_watch_case() {
+  local fixture=$TMP_DIR/seed-watch-oom report=$TMP_DIR/seed-watch-oom.txt
+  local harness=$TMP_DIR/seed-watch-oom-test.sh output=$TMP_DIR/seed-watch-oom.out
+  mkdir -p "$fixture"
+  printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' > "$fixture/memory.events"
+  printf '0\n' > "$fixture/memory.current"
+  printf 'anon 0\nfile 0\nkernel 0\nshmem 0\n' > "$fixture/memory.stat"
+  : > "$fixture/cgroup.procs"
+  cat > "$harness" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fixture=$1
+source_file=$2
+REPORT_FILE=$3
+PROJECT=seed-watch-oom-test
+source "$source_file"
+
+docker() {
+  case ${1:-} in
+    inspect) printf 'running false 0\n' ;;
+    ps)
+      [[ -e $fixture/seed-killed ]] || printf 'seed-container\n'
+      ;;
+    kill)
+      touch "$fixture/seed-killed"
+      ;;
+    *) printf 'unexpected docker command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+sleep() {
+  local count=0
+  [[ ! -f $fixture/sleep-count ]] || count=$(<"$fixture/sleep-count")
+  count=$((count + 1))
+  printf '%s\n' "$count" > "$fixture/sleep-count"
+  if [[ ${1:-} == 2 && ! -e $fixture/oom-injected ]]; then
+    printf 'low 0\nhigh 0\nmax 0\noom 1\noom_kill 1\n' > "$fixture/memory.events.tmp"
+    mv "$fixture/memory.events.tmp" "$fixture/memory.events"
+    touch "$fixture/oom-injected"
+  fi
+}
+
+status=0
+if watch_seed_postgres "$$" "$SECONDS" "$fixture" postgres-container 0; then
+  printf 'watcher unexpectedly accepted a PostgreSQL backend OOM kill\n' >&2
+  exit 1
+else
+  status=$?
+fi
+[[ $status == 1 ]] || { printf 'watcher exited %s instead of 1\n' "$status" >&2; exit 1; }
+[[ -e $fixture/seed-killed ]] || { printf 'watcher did not kill demo-seed\n' >&2; exit 1; }
+[[ $(<"$fixture/sleep-count") == 1 ]] || { printf 'watcher did not fail on the first OOM sample\n' >&2; exit 1; }
+grep -Fq 'seed-postgres-oom-kill t=' "$REPORT_FILE" \
+  || { printf 'watcher did not report the backend OOM kill\n' >&2; exit 1; }
+SH
+  chmod 755 "$harness"
+  if bash "$harness" "$fixture" "$SCRIPT_DIR/seed-memory-watch.sh" "$report" > "$output" 2>&1; then
+    ok 'Lima seed watcher kills demo-seed and fails on a PostgreSQL backend OOM kill'
+  else
+    not_ok 'Lima seed watcher kills demo-seed and fails on a PostgreSQL backend OOM kill'
+    cat "$output" >&2
+    [[ ! -f $report ]] || cat "$report" >&2
+  fi
+}
+
+run_seed_oom_watch_case
 
 render_fixture_compose() {
   local checkout=$1 destination=$2
