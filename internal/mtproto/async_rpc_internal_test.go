@@ -32,8 +32,10 @@ type asyncRPCFrameConn struct {
 	index      int
 	eof        chan struct{}
 	closed     chan struct{}
+	drained    chan struct{}
 	once       sync.Once
 	closeOnce  sync.Once
+	drainOnce  sync.Once
 	mu         sync.Mutex
 	sent       [][]byte
 	sentNotify chan struct{}
@@ -42,6 +44,9 @@ type asyncRPCFrameConn struct {
 
 func (c *asyncRPCFrameConn) Recv(_ context.Context, b *bin.Buffer) error {
 	if c.index == len(c.frames) {
+		if c.drained != nil {
+			c.drainOnce.Do(func() { close(c.drained) })
+		}
 		select {
 		case <-c.eof:
 			return io.EOF
@@ -218,7 +223,7 @@ func TestDispatchConcurrentRPCRecordsDeclaredLayer(t *testing.T) {
 
 	conn := &Conn{}
 	conn.concurrentRPCs.active = maxConcurrentRPCsPerConn
-	request := &Request{Buf: &body, Body: &body, MsgID: 1 << 32}
+	request := &Request{Buf: &body, Body: &body, MsgID: 1 << 32, Ctx: context.Background()}
 	scheduled, err := (&Server{}).dispatchConcurrentRPC(conn, request, asyncRPCBatchHandlerForTest())
 	if err != nil {
 		t.Fatalf("dispatch concurrent RPC: %v", err)
@@ -326,6 +331,131 @@ func TestQueuedConcurrentRPCDoesNotOverwriteNewerLayer(t *testing.T) {
 	secondActive = false
 	if err := conn.concurrentRPCs.wait(); err != nil {
 		t.Fatalf("wait for queued RPCs: %v", err)
+	}
+}
+
+type concurrentLayerReplayHandler struct {
+	mu        sync.Mutex
+	started   chan int64
+	completed chan int64
+	release   chan struct{}
+	conn      *Conn
+	calls     map[int64]int
+}
+
+func (*concurrentLayerReplayHandler) CanRunConcurrently(id uint32) bool {
+	return id == tg.MessagesGetSearchCountersRequestTypeID
+}
+
+func (h *concurrentLayerReplayHandler) OnMessage(c *Conn, req *Request) error {
+	h.mu.Lock()
+	h.conn = c
+	h.calls[req.MsgID]++
+	h.mu.Unlock()
+	if req.MsgID == 1<<32 || req.MsgID == 2<<32 {
+		h.started <- req.MsgID
+		<-h.release
+	}
+	err := c.SendResult(req, &tg.BoolTrue{})
+	if err == nil {
+		h.completed <- req.MsgID
+	}
+	return err
+}
+
+func TestConcurrentLayerRetransmissionDoesNotRedeclareThroughProductionWrapper(t *testing.T) {
+	key := shutdownTestAuthKey()
+	handler := &concurrentLayerReplayHandler{
+		started: make(chan int64, 2), completed: make(chan int64, 8),
+		release: make(chan struct{}), calls: make(map[int64]int),
+	}
+	dispatcher := ConcurrentRPCs(UnpackInvokeWithAfterMsg(handler, nil), tg.MessagesGetSearchCountersRequestTypeID)
+	keys := NewMemoryAuthKeyStore()
+	if err := keys.Save(context.Background(), key); err != nil {
+		t.Fatalf("save test auth key: %v", err)
+	}
+	server := New(exchange.PrivateKey{}, 2, keys, dispatcher, nil)
+	frames := [][]byte{
+		shutdownClientFrame(t, key, 42, 1<<32, &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}}),
+		shutdownClientFrame(t, key, 42, 2<<32, &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}}),
+		shutdownClientFrame(t, key, 42, 3<<32, &tg.InvokeWithLayerRequest{Layer: 228,
+			Query: &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}},
+		}),
+		shutdownClientFrame(t, key, 42, 4<<32, &tg.InvokeWithLayerRequest{Layer: 233,
+			Query: &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}},
+		}),
+		shutdownClientFrame(t, key, 42, 3<<32, &tg.InvokeWithLayerRequest{Layer: 228,
+			Query: &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}},
+		}),
+	}
+	frameConn := &asyncRPCFrameConn{
+		frames: frames, eof: make(chan struct{}), closed: make(chan struct{}),
+		drained: make(chan struct{}), recvNotify: make(chan int, len(frames)+1),
+	}
+	defer stopShutdownTimers(server.shutdown)
+	released := false
+	release := func() {
+		if !released {
+			close(handler.release)
+			released = true
+		}
+	}
+	t.Cleanup(func() {
+		release()
+		frameConn.end()
+	})
+	served := make(chan error, 1)
+	go func() { served <- server.ServeConn(context.Background(), frameConn) }()
+	for range 2 {
+		select {
+		case <-handler.started:
+		case <-time.After(time.Second):
+			t.Fatal("concurrent worker did not occupy both slots")
+		}
+	}
+	select {
+	case <-frameConn.drained:
+	case <-time.After(time.Second):
+		t.Fatal("server did not dispatch all retransmitted frames")
+	}
+	handler.mu.Lock()
+	conn := handler.conn
+	handler.mu.Unlock()
+	if conn == nil {
+		t.Fatal("concurrent handler did not receive a connection")
+	}
+	if layer, ok := conn.DeclaredLayer(); !ok || layer != 233 {
+		t.Fatalf("layer after queued retransmission = %d, %t; want 233, true", layer, ok)
+	}
+
+	release()
+	completed := map[int64]bool{}
+	for len(completed) < 2 {
+		select {
+		case msgID := <-handler.completed:
+			if msgID == 3<<32 || msgID == 4<<32 {
+				completed[msgID] = true
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("queued declared-layer RPCs did not complete after releasing workers")
+		}
+	}
+	frameConn.end()
+	select {
+	case err := <-served:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("ServeConn = %v, want EOF", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve loop did not finish after releasing concurrent workers")
+	}
+
+	handler.mu.Lock()
+	defer handler.mu.Unlock()
+	for _, msgID := range []int64{1 << 32, 2 << 32, 3 << 32, 4 << 32} {
+		if got := handler.calls[msgID]; got != 1 {
+			t.Errorf("handler calls for msg_id %d = %d, want 1", msgID, got)
+		}
 	}
 }
 

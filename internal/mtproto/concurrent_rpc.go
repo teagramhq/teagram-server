@@ -251,6 +251,14 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 		return false, nil
 	}
 	if method.hasLayer {
+		// Replay admission is the receive-order boundary for a declaration. A
+		// retransmission must be discarded or answered before it can change the
+		// connection's layer, even when its original RPC is queued or complete.
+		execute, err := c.admitContentRPC(req)
+		if err != nil || !execute {
+			return true, err
+		}
+		req.contentRPCAdmitted = true
 		c.setDeclaredLayer(method.declaredLayer)
 		req.declaredLayerRecorded = true
 	}

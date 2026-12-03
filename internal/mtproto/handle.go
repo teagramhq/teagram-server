@@ -543,7 +543,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 
 	// Only content requests reach this point, gzip already unwrapped under the
 	// outer msg_id. A retransmit of one already dispatched is never run again.
-	if c != nil {
+	if c != nil && !req.contentRPCAdmitted {
 		execute, err := c.admitContentRPC(req)
 		if err != nil || !execute {
 			return err

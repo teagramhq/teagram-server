@@ -14,6 +14,9 @@ import (
 // SessionRegistry tracks live connections by authenticated user for update
 // delivery and remembers the session-created notifications sent by this server.
 type SessionRegistry struct {
+	// Lock order is layerCountsMu then mu. Mutations acquire the metrics lock
+	// before the delivery lock so a metrics snapshot never makes Conns wait.
+	layerCountsMu      sync.RWMutex
 	mu                 sync.Mutex
 	m                  map[int64][]*Conn
 	limitedUserConns   map[int64]int
@@ -26,7 +29,6 @@ type SessionRegistry struct {
 	registeredLayers   map[*Conn]connLayerRegistration
 	connectionsByLayer map[int64]int
 	unknownLayerConns  int
-	layerCounts        atomic.Pointer[ConnectionLayerCounts]
 
 	createdSessionsMu       sync.Mutex
 	createdSessions         map[createdSessionKey]*createdSessionEntry
@@ -106,7 +108,6 @@ func NewSessionRegistry() *SessionRegistry {
 		inFlightCreatedSessions: map[createdSessionKey]chan struct{}{},
 		maxUserConns:            MaxUserConns,
 	}
-	r.layerCounts.Store(&ConnectionLayerCounts{ByLayer: map[int64]int{}, Complete: true})
 	return r
 }
 
@@ -301,6 +302,8 @@ func (r *SessionRegistry) AddWithStatus(userID int64, c *Conn) (bool, *StatusCha
 }
 
 func (r *SessionRegistry) add(userID int64, c *Conn, trackStatus bool) (bool, *StatusChange) {
+	r.layerCountsMu.Lock()
+	defer r.layerCountsMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if c.listenerPath != ListenerPathTailnet && r.limitedUserConns[userID] >= r.maxUserConns {
@@ -320,6 +323,7 @@ func (r *SessionRegistry) add(userID int64, c *Conn, trackStatus bool) (bool, *S
 	registration.connections++
 	r.registeredLayers[c] = registration
 	r.adjustDeclaredLayerCountLocked(registration, 1)
+	r.totalConns.Add(1)
 	if c.listenerPath != ListenerPathTailnet {
 		if r.limitedUserConns == nil {
 			r.limitedUserConns = make(map[int64]int)
@@ -327,8 +331,6 @@ func (r *SessionRegistry) add(userID int64, c *Conn, trackStatus bool) (bool, *S
 		r.limitedUserConns[userID]++
 	}
 	r.recoveryConns = append(r.recoveryConns, c)
-	r.totalConns.Add(1)
-	r.publishDeclaredLayerCountsLocked()
 	if trackStatus {
 		return true, r.queueStatusChangeLocked(userID, true)
 	}
@@ -351,6 +353,8 @@ func (r *SessionRegistry) RemoveWithStatus(userID int64, c *Conn) (bool, *Status
 }
 
 func (r *SessionRegistry) remove(userID int64, c *Conn, trackStatus bool) (bool, *StatusChange) {
+	r.layerCountsMu.Lock()
+	defer r.layerCountsMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	conns := r.m[userID]
@@ -360,6 +364,7 @@ func (r *SessionRegistry) remove(userID int64, c *Conn, trackStatus bool) (bool,
 			r.m[userID] = append(conns[:i], conns[i+1:]...)
 			registration := r.registeredLayers[c]
 			r.adjustDeclaredLayerCountLocked(registration, -1)
+			r.totalConns.Add(-1)
 			registration.connections--
 			if registration.connections == 0 {
 				delete(r.registeredLayers, c)
@@ -376,8 +381,6 @@ func (r *SessionRegistry) remove(userID int64, c *Conn, trackStatus bool) (bool,
 					delete(r.limitedUserConns, userID)
 				}
 			}
-			r.totalConns.Add(-1)
-			r.publishDeclaredLayerCountsLocked()
 			removed = true
 			break
 		}
@@ -546,12 +549,16 @@ func (r *SessionRegistry) TotalSessions() int {
 // DeclaredLayerCounts returns an exact distribution of registered live
 // connections. Unknown includes connections that have not sent invokeWithLayer.
 func (r *SessionRegistry) DeclaredLayerCounts() ConnectionLayerCounts {
-	snapshot := r.layerCounts.Load()
-	if snapshot == nil {
-		return ConnectionLayerCounts{ByLayer: map[int64]int{}, Complete: true}
+	r.layerCountsMu.RLock()
+	defer r.layerCountsMu.RUnlock()
+	counts := ConnectionLayerCounts{
+		ByLayer:             make(map[int64]int, len(r.connectionsByLayer)),
+		Unknown:             r.unknownLayerConns,
+		EligibleConnections: int(r.totalConns.Load()),
+		SampledConnections:  int(r.totalConns.Load()),
+		Complete:            true,
 	}
-	counts := *snapshot
-	counts.ByLayer = maps.Clone(snapshot.ByLayer)
+	maps.Copy(counts.ByLayer, r.connectionsByLayer)
 	return counts
 }
 
@@ -559,6 +566,8 @@ func (r *SessionRegistry) updateDeclaredLayer(c *Conn) {
 	if c == nil {
 		return
 	}
+	r.layerCountsMu.Lock()
+	defer r.layerCountsMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	layer, known := c.DeclaredLayer()
@@ -571,7 +580,6 @@ func (r *SessionRegistry) updateDeclaredLayer(c *Conn) {
 	registration.known = known
 	r.registeredLayers[c] = registration
 	r.adjustDeclaredLayerCountLocked(registration, registration.connections)
-	r.publishDeclaredLayerCountsLocked()
 }
 
 func (r *SessionRegistry) adjustDeclaredLayerCountLocked(registration connLayerRegistration, delta int) {
@@ -585,18 +593,6 @@ func (r *SessionRegistry) adjustDeclaredLayerCountLocked(registration connLayerR
 		return
 	}
 	r.connectionsByLayer[registration.layer] = count
-}
-
-func (r *SessionRegistry) publishDeclaredLayerCountsLocked() {
-	connections := int(r.totalConns.Load())
-	snapshot := &ConnectionLayerCounts{
-		ByLayer:             maps.Clone(r.connectionsByLayer),
-		Unknown:             r.unknownLayerConns,
-		EligibleConnections: connections,
-		SampledConnections:  connections,
-		Complete:            true,
-	}
-	r.layerCounts.Store(snapshot)
 }
 
 // SnapshotLiveAccounts copies the distinct account IDs and connection count

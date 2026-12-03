@@ -86,6 +86,9 @@ type Request struct {
 	// declaredLayerRecorded is set before concurrent dispatch so a worker does
 	// not apply an older request's wrapper after a newer declaration arrived.
 	declaredLayerRecorded bool
+	// contentRPCAdmitted records that concurrent dispatch performed replay
+	// admission before recording an invokeWithLayer declaration.
+	contentRPCAdmitted bool
 
 	// rpcMethod and rpcResult are set by the dispatcher and reply path for the
 	// optional RPC tracing boundary. rpcTypeID supports acknowledgement failure

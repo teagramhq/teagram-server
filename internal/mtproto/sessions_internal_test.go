@@ -60,12 +60,32 @@ func TestSessionRegistryDeclaredLayerCountsLockContention(t *testing.T) {
 	}
 }
 
+func TestSessionRegistryConnsDoNotWaitForDeclaredLayerSnapshot(t *testing.T) {
+	r := NewSessionRegistry()
+	if !r.Add(1, &Conn{}) {
+		t.Fatal("register connection")
+	}
+
+	r.layerCountsMu.Lock()
+	defer r.layerCountsMu.Unlock()
+	result := make(chan []*Conn, 1)
+	go func() { result <- r.Conns(1) }()
+	select {
+	case conns := <-result:
+		if len(conns) != 1 {
+			t.Fatalf("connection snapshot has %d connections, want 1", len(conns))
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("connection delivery snapshot waited on the declared-layer metrics lock")
+	}
+}
+
 func TestSessionRegistryDeclaredLayerCountsExactBeyondSnapshotLimit(t *testing.T) {
 	r := NewSessionRegistry()
 	conns := make([]*Conn, deliveryLagSnapshotLimit+1)
 	for i := range conns {
 		conn := &Conn{}
-		conn.setDeclaredLayer(228)
+		conn.setDeclaredLayer(10000 + i)
 		if !r.Add(int64(i+1), conn) {
 			t.Fatalf("register connection %d", i)
 		}
@@ -73,8 +93,13 @@ func TestSessionRegistryDeclaredLayerCountsExactBeyondSnapshotLimit(t *testing.T
 	}
 
 	counts := r.DeclaredLayerCounts()
-	if got := counts.ByLayer[228]; got != len(conns) {
-		t.Errorf("layer 228 count = %d, want %d", got, len(conns))
+	for i := range conns {
+		if got := counts.ByLayer[int64(10000+i)]; got != 1 {
+			t.Errorf("layer %d count = %d, want 1", 10000+i, got)
+		}
+	}
+	if counts.Unknown != 0 {
+		t.Errorf("initial unknown count = %d, want 0", counts.Unknown)
 	}
 	if counts.EligibleConnections != len(conns) || counts.SampledConnections != len(conns) || !counts.Complete {
 		t.Errorf("initial counts = %+v, want eligible=sampled=%d, complete", counts, len(conns))
@@ -86,8 +111,13 @@ func TestSessionRegistryDeclaredLayerCountsExactBeyondSnapshotLimit(t *testing.T
 	}
 	conns[0].setDeclaredLayer(233)
 	counts = r.DeclaredLayerCounts()
-	if counts.ByLayer[228] != len(conns)-1 || counts.ByLayer[233] != 1 || counts.Unknown != 1 {
-		t.Errorf("counts after redeclaration = %+v, want layer 228=%d, layer 233=1, unknown=1", counts, len(conns)-1)
+	if counts.ByLayer[10000] != 0 || counts.ByLayer[233] != 1 || counts.Unknown != 1 {
+		t.Errorf("counts after redeclaration = %+v, want old layer absent, layer 233=1, unknown=1", counts)
+	}
+	for i := 1; i < len(conns); i++ {
+		if got := counts.ByLayer[int64(10000+i)]; got != 1 {
+			t.Errorf("layer %d count after redeclaration = %d, want 1", 10000+i, got)
+		}
 	}
 	if counts.EligibleConnections != len(conns)+1 || counts.SampledConnections != len(conns)+1 || !counts.Complete {
 		t.Errorf("counts after registration = %+v, want eligible=sampled=%d, complete", counts, len(conns)+1)
@@ -96,8 +126,13 @@ func TestSessionRegistryDeclaredLayerCountsExactBeyondSnapshotLimit(t *testing.T
 	r.Remove(1, conns[0])
 	r.Remove(deliveryLagSnapshotLimit+2, unknown)
 	counts = r.DeclaredLayerCounts()
-	if counts.ByLayer[228] != len(conns)-1 || counts.ByLayer[233] != 0 || counts.Unknown != 0 {
-		t.Errorf("counts after removal = %+v, want layer 228=%d, layer 233=0, unknown=0", counts, len(conns)-1)
+	if counts.ByLayer[10000] != 0 || counts.ByLayer[233] != 0 || counts.Unknown != 0 {
+		t.Errorf("counts after removal = %+v, want removed layers and unknown absent", counts)
+	}
+	for i := 1; i < len(conns); i++ {
+		if got := counts.ByLayer[int64(10000+i)]; got != 1 {
+			t.Errorf("layer %d count after removal = %d, want 1", 10000+i, got)
+		}
 	}
 	if counts.EligibleConnections != len(conns)-1 || counts.SampledConnections != len(conns)-1 || !counts.Complete {
 		t.Errorf("counts after removal = %+v, want eligible=sampled=%d, complete", counts, len(conns)-1)
