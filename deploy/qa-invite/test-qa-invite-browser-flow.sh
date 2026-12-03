@@ -284,10 +284,14 @@ QA_INVITE_ADDRESS_PROBE_ID="$ADDRESS_PROBE_ID" \
 QA_INVITE_STREAM_PROBE_FILE="$TMP_ROOT/stream-probes.json" \
 HOME="$TEST_HOME" \
   node "$SCRIPT_DIR/test-qa-invite-browser-flow.cjs" || fail 'trusted browser sign-in or repeated WebSocket flow failed'
-SILENT_SOURCE_PORT=$(jq -er '.silentSourcePort | select(type == "number" and . > 0 and . <= 65535)' "$TMP_ROOT/stream-probes.json") ||
-  fail 'silent client source port was not recorded'
-RAW_SOURCE_PORT=$(jq -er '.rawSourcePort | select(type == "number" and . > 0 and . <= 65535)' "$TMP_ROOT/stream-probes.json") ||
-  fail 'raw MTProto source port was not recorded'
+RAW_STARTED_AT=$(jq -er '.raw.startedAtMs | select(type == "number" and . > 0)' "$TMP_ROOT/stream-probes.json") ||
+  fail 'raw MTProto probe start time was not recorded'
+RAW_CLOSED_AT=$(jq -er '.raw.closedAtMs | select(type == "number" and . > 0)' "$TMP_ROOT/stream-probes.json") ||
+  fail 'raw MTProto probe end time was not recorded'
+SILENT_STARTED_AT=$(jq -er '.silent.startedAtMs | select(type == "number" and . > 0)' "$TMP_ROOT/stream-probes.json") ||
+  fail 'silent client start time was not recorded'
+SILENT_CLOSED_AT=$(jq -er '.silent.closedAtMs | select(type == "number" and . > 0)' "$TMP_ROOT/stream-probes.json") ||
+  fail 'silent client close time was not recorded'
 
 curl --fail --silent --show-error --cacert "$TLS_PUBLIC_DIR/ca.crt" --resolve "$HOST_NAME:443:$HOST_ADDRESS" \
   "https://$HOST_NAME/.well-known/teagramd/client" > "$TMP_ROOT/served-discovery.json" || fail 'trusted TLS discovery request failed'
@@ -310,13 +314,13 @@ TEAGRAMD_CONTAINER=$(compose ps -q qa-invite-teagramd) || fail 'could not inspec
 [[ -n "$TLS_EDGE_CONTAINER" && -n "$TEAGRAMD_CONTAINER" ]] || fail 'QA TLS edge or server container is missing'
 docker logs "$TLS_EDGE_CONTAINER" > "$TMP_ROOT/tls-edge.log" 2>&1 || fail 'could not collect QA edge WebSocket upgrade logs'
 docker logs "$TEAGRAMD_CONTAINER" > "$TMP_ROOT/teagramd.log" 2>&1 || fail 'could not collect QA server address logs'
-if ! awk -v port="$SILENT_SOURCE_PORT" \
-  '$1 ~ (":" port "$") && $2 == "TCP" && $3 == "200" && $7 == "-" && ($6 + 0) >= 4.5 && ($6 + 0) <= 6.5 { found = 1 } END { exit !found }' \
+if ! awk -v started_at="$SILENT_STARTED_AT" -v closed_at="$SILENT_CLOSED_AT" \
+  '$2 == "TCP" && $3 == "200" && $7 == "-" && ($6 + 0) >= 4.5 && ($6 + 0) <= 6.5 && ($8 * 1000) >= started_at - 2000 && ($8 * 1000) <= closed_at + 2000 { found = 1 } END { exit !found }' \
   "$TMP_ROOT/tls-edge.log"; then
   fail 'silent client did not close at the five-second classification timeout'
 fi
-if ! awk -v port="$RAW_SOURCE_PORT" \
-  '$1 ~ (":" port "$") && $2 == "TCP" && $3 == "200" && $7 ~ /:2443$/ && ($6 + 0) < 4.5 { found = 1 } END { exit !found }' \
+if ! awk -v started_at="$RAW_STARTED_AT" -v closed_at="$RAW_CLOSED_AT" \
+  '$2 == "TCP" && $3 == "200" && $7 ~ /:2443$/ && ($6 + 0) < 4.5 && ($8 * 1000) >= started_at - 2000 && ($8 * 1000) <= closed_at + 2000 { found = 1 } END { exit !found }' \
   "$TMP_ROOT/tls-edge.log"; then
   fail 'raw MTProto bytes did not reach teagramd:2443 without waiting for the classification timeout'
 fi

@@ -67,13 +67,12 @@ async function connectToQaEdge() {
 
 async function verifySilentClientTimeout() {
   const socket = await connectToQaEdge();
-  const sourcePort = socket.localPort;
-  const connectedAt = Date.now();
+  const startedAtMs = Date.now();
   try {
     const closedAt = await waitForClose(socket, 7000, 'silent client was not closed by the five-second classification timeout');
-    const elapsed = closedAt - connectedAt;
+    const elapsed = closedAt - startedAtMs;
     assert.ok(elapsed >= 4500 && elapsed <= 6500, `silent client closed after ${elapsed}ms, outside the five-second timeout window`);
-    return sourcePort;
+    return {startedAtMs, closedAtMs: closedAt};
   } finally {
     socket.destroy();
   }
@@ -81,21 +80,21 @@ async function verifySilentClientTimeout() {
 
 async function verifyRawBytesRoute() {
   const socket = await connectToQaEdge();
-  const sourcePort = socket.localPort;
   socket.on('error', () => {});
+  const startedAtMs = Date.now();
   try {
     socket.write(Buffer.from([0xef, 1, 0, 0, 0]));
     await new Promise((resolve) => setTimeout(resolve, 250));
-    return sourcePort;
+    return {startedAtMs, closedAtMs: Date.now()};
   } finally {
     socket.destroy();
   }
 }
 
 async function verifyStreamRouting() {
-  const rawSourcePort = await verifyRawBytesRoute();
-  const silentSourcePort = await verifySilentClientTimeout();
-  writeFileSync(streamProbeFile, JSON.stringify({rawSourcePort, silentSourcePort}), {mode: 0o600});
+  const raw = await verifyRawBytesRoute();
+  const silent = await verifySilentClientTimeout();
+  writeFileSync(streamProbeFile, JSON.stringify({raw, silent}), {mode: 0o600});
 }
 
 async function rejectOutsideCertificate() {
