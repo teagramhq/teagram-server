@@ -67,15 +67,17 @@ the tunnel token. Never print it to a log, a comment or a PR.
 Limits of the long-running services and the one-shot migration, in MiB. The
 long-running sum stays at or below 200; migrate is excluded from that sum.
 
-| Service | Limit | Peak evidence and headroom |
+PR-head reseed evidence from [test: compose run 47122361930, job 144309681301](https://github.com/teagramhq/teagram-server/actions/runs/47122361930/job/144309681301) at head `8a535698`. Both `seed-server` and `restored-server` checkpoints passed with `oom_kill=0` and at least 2 MiB headroom.
+
+| Service | Limit | Reseed peaks and headroom |
 | --- | --- | --- |
-| postgres | 68 | Restored-server checkpoint: `peak=71,303,168 bytes`, `unreclaimable=23,621,632 bytes`, `limit=71,303,168 bytes`, `headroom=47,681,536 bytes`, `oom_kill=0` ([CI job 144198511047](https://github.com/teagramhq/teagram-server/actions/runs/47090618895/job/144198511047)) |
-| teagramd | 47 | Restored-server checkpoint: `peak=16,150,528 bytes`, `unreclaimable=15,462,400 bytes`, `limit=49,283,072 bytes`, `headroom=33,820,672 bytes`, `oom_kill=0` ([CI job 144198511047](https://github.com/teagramhq/teagram-server/actions/runs/47090618895/job/144198511047)). An isolated upload probe peaked at `46,682,112 bytes` (44.52 MiB) under a 46 MiB cap, leaving only `1,552,384 bytes`; the 47 MiB cap leaves `2,600,960 bytes` to that measured peak ([CI job 144100767706](https://github.com/teagramhq/teagram-server/actions/runs/47062306458/job/144100767706)). |
+| postgres | 68 | `seed-server`: `peak=71,303,168 bytes`, `unreclaimable=63,418,368 bytes`, `limit=71,303,168 bytes`, `headroom=7,884,800 bytes`, `oom_kill=0`; `restored-server`: `peak=71,303,168 bytes`, `unreclaimable=22,487,040 bytes`, `limit=71,303,168 bytes`, `headroom=48,816,128 bytes`, `oom_kill=0` |
+| teagramd | 47 | `seed-server`: `peak=39,546,880 bytes`, `unreclaimable=26,030,080 bytes`, `limit=49,283,072 bytes`, `headroom=23,252,992 bytes`, `oom_kill=0`; `restored-server`: `peak=14,401,536 bytes`, `unreclaimable=13,811,712 bytes`, `limit=49,283,072 bytes`, `headroom=35,471,360 bytes`, `oom_kill=0`. An isolated upload probe peaked at `46,682,112 bytes` (44.52 MiB) under a 46 MiB cap, leaving only `1,552,384 bytes`; the 47 MiB cap leaves `2,600,960 bytes` to that measured peak ([CI job 144100767706](https://github.com/teagramhq/teagram-server/actions/runs/47062306458/job/144100767706)). |
 | cloudflared | 28 | AC1's offline reseed report excludes it because CI cannot keep a connected tunnel; the earlier 25 MiB sample leaves 3 MiB, and Lima's runtime check requires a connected healthy tunnel |
-| turnstile-egress (squid) | 31 | Restored-server checkpoint: `peak=29,691,904 bytes`, `unreclaimable=24,592,384 bytes`, `limit=32,505,856 bytes`, `headroom=7,913,472 bytes`, `oom_kill=0` ([CI job 144198511047](https://github.com/teagramhq/teagram-server/actions/runs/47090618895/job/144198511047)) |
-| haproxy | 20 | Restored-server checkpoint: `peak=20,959,232 bytes`, `unreclaimable=15,818,752 bytes`, `limit=20,971,520 bytes`, `headroom=5,152,768 bytes`, `oom_kill=0` ([CI job 144198511047](https://github.com/teagramhq/teagram-server/actions/runs/47090618895/job/144198511047)) |
-| edge (nginx) | 6 | Restored-server checkpoint: `peak=4,857,856 bytes`, `unreclaimable=3,235,840 bytes`, `limit=6,291,456 bytes`, `headroom=3,055,616 bytes`, `oom_kill=0` ([CI job 144198511047](https://github.com/teagramhq/teagram-server/actions/runs/47090618895/job/144198511047)) |
-| migrate (one-shot) | 128 | In the same run's first-start sample: `peak=103,567,360 bytes`, `unreclaimable=102,678,528 bytes`, `limit=134,217,728 bytes`, `headroom=31,539,200 bytes`, `oom_kill=0`, exit 0 ([CI job 144198511047](https://github.com/teagramhq/teagram-server/actions/runs/47090618895/job/144198511047)) |
+| turnstile-egress (squid) | 31 | `seed-server`: `peak=29,687,808 bytes`, `unreclaimable=28,778,496 bytes`, `limit=32,505,856 bytes`, `headroom=3,727,360 bytes`, `oom_kill=0`; `restored-server`: `peak=29,769,728 bytes`, `unreclaimable=24,653,824 bytes`, `limit=32,505,856 bytes`, `headroom=7,852,032 bytes`, `oom_kill=0` |
+| haproxy | 20 | `seed-server`: `peak=20,930,560 bytes`, `unreclaimable=15,810,560 bytes`, `limit=20,971,520 bytes`, `headroom=5,160,960 bytes`, `oom_kill=0`; `restored-server`: `peak=20,930,560 bytes`, `unreclaimable=15,810,560 bytes`, `limit=20,971,520 bytes`, `headroom=5,160,960 bytes`, `oom_kill=0` |
+| edge (nginx) | 6 | `seed-server`: `peak=5,132,288 bytes`, `unreclaimable=3,223,552 bytes`, `limit=6,291,456 bytes`, `headroom=3,067,904 bytes`, `oom_kill=0`; `restored-server`: `peak=5,132,288 bytes`, `unreclaimable=3,223,552 bytes`, `limit=6,291,456 bytes`, `headroom=3,067,904 bytes`, `oom_kill=0` |
+| migrate (one-shot) | 128 | First-start sample in run 47122361930: `peak=104,968,192 bytes`, `unreclaimable=104,079,360 bytes`, `limit=134,217,728 bytes`, `headroom=30,138,368 bytes`, `oom_kill=0`, exit 0 ([test: compose job](https://github.com/teagramhq/teagram-server/actions/runs/47122361930/job/144309681301)) |
 | **Long-running total** | **200** | **At the 200 MiB budget** |
 
 The Lima Compose environment caps the server pool at `TG_PG_MAX_CONNS=3`.
@@ -186,8 +188,8 @@ The `test: compose` job checks first start and migration, then seeds and
 reseeds the running stack. Each reseed run records and gates two checkpoints:
 `sample=seed-server` before recreating teagramd and `sample=restored-server`
 afterward. Both use the same unreclaimable-memory headroom calculation and
-fail on any `oom_kill` or less than 2 MiB of headroom. The linked table values
-are the restored-server checkpoint from run 47090618895.
+fail on any `oom_kill` or less than 2 MiB of headroom. The table records both
+checkpoints measured at PR head `8a535698`.
 
 The `0b510382` Compose attempt started `demo-seed` at 23:20:15Z and produced no
 seed result before the job failed at 23:29:40Z. That run did not capture enough
@@ -202,13 +204,13 @@ calls completed in 49 and 45 seconds in
 [run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346).
 
 The latest 49 MiB diagnostic in
-[run 47090618895](https://github.com/teagramhq/teagram-server/actions/runs/47090618895)
-recorded backend PID 245 terminated by SIGKILL and postmaster recovery;
-`memory.events:max` rose from 281 to 325 while `oom=0` and `oom_kill=0`. The
-artifact did not contain Docker's `OOMKilled` state, so this diagnostic is
-inconclusive. A backend SIGKILL alone does not establish an OOM cause. The
-classifier keeps inconclusive cap-pressure experiments visible in the summary
-and artifact without gating the independent raised-cap reseed check.
+[run 47122361930](https://github.com/teagramhq/teagram-server/actions/runs/47122361930)
+recorded the PostgreSQL container exiting 137 with `OOMKilled=true` during the
+initial seed. In that phase, `memory.events:max` rose from 293 to 345 while
+`oom=0` and `oom_kill=0`; the phase-baseline classifier reports
+`container-oom-kill-under-cap-pressure`. This reproduces a container OOM during
+seed at 49 MiB and supports cap pressure as a failure mechanism, though the
+older 0b510382 run still lacks enough state to prove its exact stall cause.
 
 ## Blobs
 
