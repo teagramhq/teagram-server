@@ -405,7 +405,8 @@ verify_scenario() {
   else
     sample=$scenario
   fi
-  printf '\nLima cgroup memory checkpoint: %s\n' "$scenario" | tee -a "$REPORT_FILE"
+  printf '\nLima cgroup memory checkpoint: %s sample=%s\n' \
+    "$scenario" "$sample" | tee -a "$REPORT_FILE"
   TEAGRAM_DEMO_COMPOSE_PROJECT_NAME="$PROJECT" \
     TEAGRAM_DEMO_MEMORY_SCENARIO="$scenario" \
     TEAGRAM_DEMO_MEMORY_SAMPLE="$sample" \
@@ -630,9 +631,10 @@ case "$MODE" in
     prepare_seed_fixture
     activate_seed_server
     run_demo_seed initial
+    verify_scenario after-seed seed-server
     restore_production_server
     probe_frontdoor
-    verify_scenario after-seed
+    verify_scenario after-seed restored-server
     printf 'Starting Lima idle soak seconds=3600\n' | tee -a "$REPORT_FILE"
     sleep 3600
     printf 'Completed Lima idle soak seconds=3600\n' | tee -a "$REPORT_FILE"

@@ -191,6 +191,10 @@ afterward. Both use the same unreclaimable-memory headroom calculation and
 fail on any `oom_kill` or less than 2 MiB of headroom. The table records both
 checkpoints measured at PR head `8a535698`.
 
+The one-hour idle-soak path also gates the `seed-server` and `restored-server`
+checkpoints after the initial seed, before it begins the hour-long wait. It then
+records and gates the `after-idle-3600s` sample.
+
 The `0b510382` Compose attempt started `demo-seed` at 23:20:15Z and produced no
 seed result before the job failed at 23:29:40Z. That run did not capture enough
 seed or container state to identify its exact stall cause. In run
