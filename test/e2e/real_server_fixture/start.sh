@@ -616,7 +616,7 @@ docker run --detach --name "$BACKEND" --label "$OWNER_LABEL=$OWNER_TOKEN" --labe
 	--read-only --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges:true \
 	--memory 512m --memory-swap 512m --cpus 0.5 --pids-limit 64 --ulimit core=0 \
 	--tmpfs /usr/local/bin:rw,exec,nosuid,nodev,size=16m,uid=0,gid=0,mode=0755 \
-	--tmpfs /run/app:rw,exec,nosuid,nodev,size=64m,uid=65532,gid=65532 \
+	--tmpfs /run/app:rw,exec,nosuid,nodev,size=128m,uid=65532,gid=65532 \
 	--tmpfs /run/secrets:rw,noexec,nosuid,nodev,size=2m,uid=65532,gid=65532 \
 	--tmpfs /run/log:rw,noexec,nosuid,nodev,size=8m,uid=65532,gid=65532 \
 	--tmpfs /var/lib/teagramd-blobs:rw,noexec,nosuid,nodev,size=16m,uid=65532,gid=65532 \

@@ -3036,15 +3036,22 @@ jobs:
       - name: Check the committed CSS matches the templates
         run: git diff --exit-code internal/admin/assets/dashboard.css
 
-  # internal/store/db is sqlc output that is committed, so a branch can edit a
-  # file under internal/store/queries and never run `make sqlc`. That happened
+  # internal/store/db, the SQLite query package and adapter, and the positional
+  # probe test are committed generated outputs, so a branch can edit a SQL
+  # source and never run `make sqlc`. That happened
   # on MAIN-328: a locking invariant written as a query comment never reached
   # the Go file a later author reads, and every check stayed green. The second
   # cost is delayed — the next unrelated `make sqlc` sweeps the stale hunk into
   # someone else's diff.
   #
   # Local repro:
-  #   rm -rf internal/store/db && make sqlc && git status --short internal/store/db
+  #   rm -rf internal/store/db internal/store/dbsqlite \
+  #     internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING \
+  #     internal/store/sqlite/positional_parameters_probe_test.go
+  #   make sqlc
+  #   git status --short internal/store/db internal/store/dbsqlite \
+  #     internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING \
+  #     internal/store/sqlite/positional_parameters_probe_test.go
   #
   # No database: sqlc reads the schema from migrations/ statically. The version
   # is whatever tools/go.mod pins, because `make sqlc` builds the binary from
@@ -3066,17 +3073,53 @@ jobs:
 
       # Emptied first so the check also catches a generated file that no longer
       # has a query behind it; regenerating in place would leave that orphan
-      # committed and undetected. Everything in the directory is sqlc output.
+      # committed and undetected. This covers both sqlc packages, the adapter,
+      # the generated PENDING list, and the test-only positional probe.
       - name: Regenerate query code
-        run: rm -rf internal/store/db && make sqlc
+        run: |
+          rm -rf internal/store/db internal/store/dbsqlite \
+            internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING \
+            internal/store/sqlite/positional_parameters_probe_test.go
+          make sqlc
+
+      # Regeneration deliberately starts without PENDING so it can also detect
+      # orphaned generated methods. Compare the rebuilt query names with the
+      # merge base separately, once a baseline file exists.
+      - name: Check SQLite PENDING does not grow
+        env:
+          SQLITE_PENDING_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          if [ -z "$SQLITE_PENDING_BASE_SHA" ]; then
+            echo "No pull request or merge group base is available; skipping the PENDING growth comparison."
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$SQLITE_PENDING_BASE_SHA"
+          if ! git cat-file -e "$SQLITE_PENDING_BASE_SHA:internal/store/sqlite/PENDING" 2>/dev/null; then
+            echo "The base has no SQLite PENDING file yet; skipping the growth comparison."
+            exit 0
+          fi
+          git show "$SQLITE_PENDING_BASE_SHA:internal/store/sqlite/PENDING" > "$RUNNER_TEMP/sqlite-PENDING-base"
+          ./bin/sqlport check-pending-growth "$RUNNER_TEMP/sqlite-PENDING-base" internal/store/sqlite/PENDING
+
+          cp internal/store/sqlite/PENDING "$RUNNER_TEMP/sqlite-PENDING-growth-probe"
+          printf '\n__PendingGrowthGateProbe__\tregression fixture\n' >> "$RUNNER_TEMP/sqlite-PENDING-growth-probe"
+          if ./bin/sqlport check-pending-growth "$RUNNER_TEMP/sqlite-PENDING-base" "$RUNNER_TEMP/sqlite-PENDING-growth-probe"; then
+            echo "The PENDING growth check accepted an injected query name." >&2
+            exit 1
+          fi
+          echo "The PENDING growth check rejected an injected query name."
 
       # Staged so an added file shows up as a diff rather than as untracked
       # output git would ignore. The diff is the report: it names every file
       # that is out of date, and the fix is `make sqlc` and commit the result.
       - name: Check the committed query code matches the queries
         run: |
-          git add --all internal/store/db
-          git diff --cached --exit-code internal/store/db
+          git add --all internal/store/db internal/store/dbsqlite \
+            internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING \
+            internal/store/sqlite/positional_parameters_probe_test.go
+          git diff --cached --exit-code internal/store/db internal/store/dbsqlite \
+            internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING \
+            internal/store/sqlite/positional_parameters_probe_test.go
 
   # Drives the admin dashboard through a real browser (test/e2e/admin.spec.ts).
   # Everything the suite needs is started by Playwright's webServer:

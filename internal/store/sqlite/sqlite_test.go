@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +23,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
 
@@ -47,6 +50,284 @@ func TestOpenRejectsMissingOrWrongLengthKey(t *testing.T) {
 				t.Fatalf("Open() error = %v, want error containing %q", err, test.want)
 			}
 		})
+	}
+}
+
+func TestSQLiteJSONEachArrayMembershipPreservesTypesAndEmptyArrays(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "array-membership.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	for _, test := range []struct {
+		name  string
+		array any
+		value any
+		want  sql.NullBool
+	}{
+		{name: "64-bit integer", array: []int64{9_007_199_254_740_992, 9_007_199_254_740_993}, value: int64(9_007_199_254_740_993), want: sql.NullBool{Bool: true, Valid: true}},
+		{name: "distinct 64-bit integer", array: []int64{9_007_199_254_740_992, 9_007_199_254_740_993}, value: int64(9_007_199_254_740_994), want: sql.NullBool{Bool: false, Valid: true}},
+		{name: "empty", array: []int64{}, value: int64(42), want: sql.NullBool{Bool: false, Valid: true}},
+		{name: "text", array: []string{"alpha", "beta"}, value: "beta", want: sql.NullBool{Bool: true, Valid: true}},
+		{name: "null element", array: `[null,1]`, value: int64(2), want: sql.NullBool{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var got sql.NullBool
+			if err := db.QueryRowContext(context.Background(), `SELECT ? IN (SELECT value FROM json_each(CAST(? AS TEXT)))`, test.value, test.array).Scan(&got); err != nil {
+				t.Fatalf("query array membership: %v", err)
+			}
+			if got != test.want {
+				t.Fatalf("array membership = %#v, want %#v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestSQLiteArgsEncodeArrayJSONAndPostgresTimestamps(t *testing.T) {
+	when := time.Unix(1_700_000_000, 123_456_000).UTC()
+	got, err := sqliteArgs([]any{
+		[]int64{9_007_199_254_740_993, 17},
+		[]int64{},
+		[]int16{1, 2},
+		[]string{"first", "second"},
+		[]bool{true, false},
+		[][]byte{{0x01, 0x02}, {0xff}},
+		pgtype.Timestamptz{Time: when, Valid: true},
+		pgtype.Timestamptz{},
+		pgtype.Interval{Microseconds: time.Minute.Microseconds(), Valid: true},
+		pgtype.Interval{},
+	})
+	if err != nil {
+		t.Fatalf("sqliteArgs(): %v", err)
+	}
+	want := []any{
+		`[9007199254740993,17]`,
+		`[]`,
+		`[1,2]`,
+		`["first","second"]`,
+		`[true,false]`,
+		`["AQI=","/w=="]`,
+		when.UnixMicro(),
+		nil,
+		time.Minute.Microseconds(),
+		nil,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sqliteArgs() = %#v, want %#v", got, want)
+	}
+}
+
+func TestSQLiteArgsRejectsCalendarIntervalsAndPropagatesError(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "calendar-interval.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	_, err = db.ExecContext(context.Background(), `SELECT ?`, pgtype.Interval{Months: 1, Valid: true})
+	if err == nil || !strings.Contains(err.Error(), "calendar interval") {
+		t.Fatalf("execute with calendar interval error = %v, want unsupported calendar interval", err)
+	}
+}
+
+func TestSQLiteGreatestAndLeastIgnoreNullsAndPreserveInt64(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "extrema.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	const lower int64 = 9007199254740992
+	const upper int64 = 9007199254740993
+	var greatest, least int64
+	if err := db.QueryRowContext(context.Background(), `SELECT sqlite_greatest(?, ?, ?), sqlite_least(?, ?, ?)`, lower, nil, upper, upper, nil, lower).Scan(&greatest, &least); err != nil {
+		t.Fatalf("query integer extrema: %v", err)
+	}
+	if greatest != upper || least != lower {
+		t.Fatalf("extrema = %d/%d, want %d/%d", greatest, least, upper, lower)
+	}
+
+	var nullGreatest, nullLeast sql.NullInt64
+	if err := db.QueryRowContext(context.Background(), `SELECT sqlite_greatest(NULL, NULL), sqlite_least(NULL, NULL)`).Scan(&nullGreatest, &nullLeast); err != nil {
+		t.Fatalf("query all-NULL extrema: %v", err)
+	}
+	if nullGreatest.Valid || nullLeast.Valid {
+		t.Fatalf("all-NULL extrema = %#v/%#v, want NULL/NULL", nullGreatest, nullLeast)
+	}
+}
+
+func TestSQLiteUnescapeLikeMatchesLiteralSearchTerms(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "unescape-like.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	var got string
+	if err := db.QueryRowContext(context.Background(), `SELECT sqlite_unescape_like(?)`, `literal\%\_\\`).Scan(&got); err != nil {
+		t.Fatalf("unescape SQLite LIKE query: %v", err)
+	}
+	if want := `literal%_\`; got != want {
+		t.Fatalf("unescaped search term = %q, want %q", got, want)
+	}
+	var nullValue sql.NullString
+	if err := db.QueryRowContext(context.Background(), `SELECT sqlite_unescape_like(NULL)`).Scan(&nullValue); err != nil {
+		t.Fatalf("unescape NULL LIKE query: %v", err)
+	}
+	if nullValue.Valid {
+		t.Fatalf("unescaped NULL = %#v, want NULL", nullValue)
+	}
+}
+
+func TestSQLiteRowsScanIntegerMicrosecondsIntoPostgresTimestamp(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "timestamp-scan.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	want := time.Date(2026, time.December, 3, 12, 34, 56, 789123000, time.FixedZone("test", 3600)).UTC()
+	var got pgtype.Timestamptz
+	if err := db.QueryRowContext(context.Background(), `SELECT ?`, want.UnixMicro()).Scan(&got); err != nil {
+		t.Fatalf("scan timestamp: %v", err)
+	}
+	if !got.Valid || !got.Time.Equal(want) || got.InfinityModifier != pgtype.Finite {
+		t.Fatalf("timestamp = %#v, want finite valid %s", got, want)
+	}
+
+	got = pgtype.Timestamptz{Time: want, Valid: true}
+	if err := db.QueryRowContext(context.Background(), `SELECT NULL`).Scan(&got); err != nil {
+		t.Fatalf("scan nullable timestamp: %v", err)
+	}
+	if got.Valid {
+		t.Fatalf("NULL timestamp = %#v, want invalid", got)
+	}
+}
+
+func TestSQLiteRowsScanPostgresTimestampInfinities(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "timestamp-infinity-scan.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	for _, test := range []struct {
+		name     string
+		value    int64
+		modifier pgtype.InfinityModifier
+	}{
+		{name: "positive", value: math.MaxInt64, modifier: pgtype.Infinity},
+		{name: "negative", value: math.MinInt64, modifier: pgtype.NegativeInfinity},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var got pgtype.Timestamptz
+			if err := db.QueryRowContext(context.Background(), `SELECT ?`, test.value).Scan(&got); err != nil {
+				t.Fatalf("scan timestamp infinity: %v", err)
+			}
+			if !got.Valid || got.InfinityModifier != test.modifier || !got.Time.IsZero() {
+				t.Fatalf("timestamp infinity = %#v, want valid zero time with modifier %v", got, test.modifier)
+			}
+		})
+	}
+}
+
+func TestSQLiteArgsPreservePostgresTimestampInfinities(t *testing.T) {
+	positive := pgtype.Timestamptz{InfinityModifier: pgtype.Infinity, Valid: true}
+	negative := pgtype.Timestamptz{InfinityModifier: pgtype.NegativeInfinity, Valid: true}
+	got, err := sqliteArgs([]any{
+		positive,
+		&positive,
+		negative,
+		&negative,
+		sql.Named("positive", positive),
+		sql.Named("negative", &negative),
+	})
+	if err != nil {
+		t.Fatalf("sqliteArgs(): %v", err)
+	}
+	want := []any{
+		int64(math.MaxInt64), int64(math.MaxInt64), int64(math.MinInt64), int64(math.MinInt64),
+		sql.Named("positive", int64(math.MaxInt64)), sql.Named("negative", int64(math.MinInt64)),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sqliteArgs() = %#v, want %#v", got, want)
+	}
+}
+
+func TestSQLiteNowAndBoundTimeShareOrderedIntegerMicroseconds(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "timestamp-order.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE timestamp_order (source TEXT NOT NULL, happened_at INTEGER NOT NULL)`); err != nil {
+		t.Fatalf("create timestamp table: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO timestamp_order(source, happened_at) VALUES ('now', sqlite_now_unix_micros())`); err != nil {
+		t.Fatalf("insert query clock: %v", err)
+	}
+	bound := time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond)
+	if _, err := db.ExecContext(ctx, `INSERT INTO timestamp_order(source, happened_at) VALUES ('bound', ?)`, bound); err != nil {
+		t.Fatalf("insert bound time: %v", err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT source, happened_at FROM timestamp_order ORDER BY happened_at`)
+	if err != nil {
+		t.Fatalf("order timestamp rows: %v", err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Errorf("close timestamp rows: %v", err)
+		}
+	}()
+	var sources []string
+	var values []int64
+	for rows.Next() {
+		var source string
+		var value int64
+		if err := rows.Scan(&source, &value); err != nil {
+			t.Fatalf("scan timestamp row: %v", err)
+		}
+		sources = append(sources, source)
+		values = append(values, value)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read timestamp rows: %v", err)
+	}
+	if len(sources) != 2 || sources[0] != "now" || sources[1] != "bound" {
+		t.Fatalf("timestamp order = %v, want [now bound]", sources)
+	}
+	if values[1] != bound.UnixMicro() || values[0] >= values[1] {
+		t.Fatalf("timestamp micros = %v, bound = %d", values, bound.UnixMicro())
 	}
 }
 
