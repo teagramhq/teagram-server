@@ -1552,7 +1552,7 @@ ALTER TABLE parents_new RENAME TO parents;
 	}
 }
 
-func TestMigratorRejectsMalformedForeignKeyDirectives(t *testing.T) {
+func TestMigratorRejectsUnsafeDropTableDirectiveForms(t *testing.T) {
 	const schema = `
 CREATE TABLE parents (id INTEGER PRIMARY KEY);
 CREATE TABLE children (
@@ -1573,10 +1573,12 @@ ALTER TABLE parents_new RENAME TO parents;
 		name      string
 		directive string
 	}{
+		{name: "missing directive"},
 		{name: "misplaced", directive: "-- migration header\n-- teagram: foreign-keys=off\n"},
 		{name: "misspelled", directive: "--teagram: foreign-keys=off\n"},
 		{name: "uppercase marker", directive: "-- Teagram: foreign-keys=off\n"},
 		{name: "missing colon", directive: "-- teagram foreign-keys=off\n"},
+		{name: "alphanumeric marker", directive: "-- teagramforeignkeys=off\n"},
 		{name: "underscore marker", directive: "-- teagram_foreign_keys=off\n"},
 		{name: "hyphen marker", directive: "-- teagram-foreign-keys=off\n"},
 		{name: "byte order mark", directive: "\ufeff-- teagram: foreign-keys=off\n"},
@@ -1600,7 +1602,7 @@ ALTER TABLE parents_new RENAME TO parents;
 				migration("000002_rebuild_parent.sql", test.directive+rebuild),
 			)
 			if _, err := openWithMigrations(context.Background(), path, key, Options{}, migrations); err == nil || !strings.Contains(err.Error(), "directive") {
-				t.Fatalf("malformed foreign-key directive error = %v, want directive validation error", err)
+				t.Fatalf("migration error = %v, want rejection requiring the exact directive", err)
 			}
 
 			h, err = openWithMigrations(context.Background(), path, key, Options{}, baseline)

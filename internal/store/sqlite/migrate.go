@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -32,6 +33,11 @@ func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
 	files, err := readMigrations(migrations)
 	if err != nil {
 		return fmt.Errorf("sqlite: read embedded migrations: %w", err)
+	}
+	for _, file := range files {
+		if migrationDropsTable(file.sql) && !file.disableForeignKeys {
+			return fmt.Errorf("sqlite: migration %s contains DROP TABLE without the exact first-line %q directive", file.version, migrationForeignKeysOffDirective)
+		}
 	}
 	if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (version TEXT PRIMARY KEY NOT NULL, sha256 TEXT NOT NULL)`, migrationMetadataTable)); err != nil {
 		return fmt.Errorf("sqlite: create migration metadata table: %w", err)
@@ -322,6 +328,12 @@ func readMigrations(fsys fs.FS) ([]migrationSource, error) {
 }
 
 const migrationForeignKeysOffDirective = "-- teagram: foreign-keys=off"
+
+var migrationDropTablePattern = regexp.MustCompile(`(?i)\bdrop\s+table\b`)
+
+func migrationDropsTable(contents []byte) bool {
+	return migrationDropTablePattern.Match(contents)
+}
 
 func migrationDisablesForeignKeys(contents []byte) (bool, error) {
 	lines := strings.Split(string(contents), "\n")
