@@ -237,6 +237,7 @@ grep -Fq ':2443$' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not assert ro
 grep -Fq '$upstream_addr $msec' "$NGINX" || fail 'QA stream access logs cannot correlate probe sessions across the published-port proxy'
 grep -Fq 'RAW_STARTED_AT' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not correlate raw MTProto routing with its probe time'
 grep -Fq 'SILENT_STARTED_AT' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not correlate silent-client closure with its probe time'
+grep -Fq '($8 * 1000) >= started_at && ($8 * 1000) <= closed_at + 500' "$QA_BROWSER_FLOW" || fail 'QA raw-route check accepts stream records outside the raw probe interval'
 grep -Fq '/home/qa/.qa-accounts-invite' "$WRITER" || fail 'operator credentials are not stored on the QA user'
 grep -Fq "chmod 0600 \"\$temp\"" "$WRITER" || fail 'QA credential file mode is not restricted'
 grep -Fq 'qa-invite\ ([0-9a-f]{40})\ (up)' "$FORCED_COMMAND" || fail 'forced command does not accept only the reviewed up operation'

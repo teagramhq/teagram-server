@@ -320,7 +320,7 @@ if ! awk -v started_at="$SILENT_STARTED_AT" -v closed_at="$SILENT_CLOSED_AT" \
   fail 'silent client did not close at the five-second classification timeout'
 fi
 if ! awk -v started_at="$RAW_STARTED_AT" -v closed_at="$RAW_CLOSED_AT" \
-  '$2 == "TCP" && $3 == "200" && $7 ~ /:2443$/ && ($6 + 0) < 4.5 && ($8 * 1000) >= started_at - 2000 && ($8 * 1000) <= closed_at + 2000 { found = 1 } END { exit !found }' \
+  '$2 == "TCP" && $3 == "200" && $7 ~ /:2443$/ && ($6 + 0) < 4.5 && ($8 * 1000) >= started_at && ($8 * 1000) <= closed_at + 500 { found = 1 } END { exit !found }' \
   "$TMP_ROOT/tls-edge.log"; then
   fail 'raw MTProto bytes did not reach teagramd:2443 without waiting for the classification timeout'
 fi
