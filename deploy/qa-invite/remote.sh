@@ -329,7 +329,7 @@ do_up() {
       fi
       stop_legacy_services || fail 'could not stop the previous QA services after the database backup'
     else
-      compose_up -d --wait qa-invite-postgres || {
+      compose up -d --wait qa-invite-postgres || {
         [[ -z "$previous_ref" ]] || write_env "$previous_ref"
         fail 'Postgres did not become healthy before the safety dump'
       }

@@ -7,6 +7,11 @@ TMP=$(mktemp -d)
 trap 'rm -rf -- "$TMP"' EXIT
 EVENTS=$TMP/events
 COMPOSE_UP_FUNCTION=$TMP/compose-up.sh
+DO_UP_FUNCTION=$TMP/do-up.sh
+STATE_DIR=$TMP/state
+mkdir -p "$STATE_DIR"
+printf '%s\n' 'ghcr.io/teagramhq/teagram-server-demo@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' > "$STATE_DIR/active-image"
+chmod 0600 "$STATE_DIR/active-image"
 
 fail() {
   printf 'qa-invite root-profile upgrade test: %s\n' "$1" >&2
@@ -14,40 +19,107 @@ fail() {
 }
 
 sed -n '/^compose_up() {/,/^}/p' "$REMOTE" > "$COMPOSE_UP_FUNCTION"
-[[ -s "$COMPOSE_UP_FUNCTION" ]] || fail 'could not extract compose_up'
+sed -n '/^do_up() {/,/^}/p' "$REMOTE" > "$DO_UP_FUNCTION"
+[[ -s "$COMPOSE_UP_FUNCTION" && -s "$DO_UP_FUNCTION" ]] || fail 'could not extract Compose helpers'
 
-do_up=$(sed -n '/^do_up() {/,/^}/p' "$REMOTE")
-grep -Fq 'compose_up -d --wait qa-invite-postgres' <<< "$do_up" ||
-  fail 'root-profile upgrade does not remove orphans while starting qa-invite-postgres'
-grep -Fq 'if ! compose_up -d --wait' <<< "$do_up" ||
-  fail 'QA rollout does not remove orphans before starting the TLS edge'
+do_up=$(<"$DO_UP_FUNCTION")
+stage_line=$(awk '/compose up -d --wait qa-invite-postgres/ { print NR; exit }' <<< "$do_up")
+dump_line=$(awk '/backup_database/ { print NR; exit }' <<< "$do_up")
+final_line=$(awk '/if ! compose_up -d --wait/ { print NR; exit }' <<< "$do_up")
+[[ -n "$stage_line" && -n "$dump_line" && -n "$final_line" ]] || fail 'do_up no longer stages Postgres, validates its dump, and removes orphans at final rollout'
+((stage_line < dump_line && dump_line < final_line)) || fail 'orphan cleanup runs before the database dump is validated'
+grep -Fq 'com.docker.compose.service=postgres' <<< "$do_up" || fail 'root-profile upgrade fixture no longer follows the qa-invite-postgres fallback path'
+! grep -Fq 'compose_up -d --wait qa-invite-postgres' <<< "$do_up" || fail 'Postgres-only startup must preserve the existing root-profile listener'
 
-EVENTS=$EVENTS COMPOSE_UP_FUNCTION=$COMPOSE_UP_FUNCTION bash -Eeuo pipefail -c '
-  # The base branch root profile has qa-invite-postgres and qa-invite-haproxy.
-  # The latter is absent from the new compose model and must be removed before the edge starts.
-  orphan_present=true
+if EVENTS=$EVENTS STATE_DIR=$STATE_DIR DO_UP_FUNCTION=$DO_UP_FUNCTION bash -Eeuo pipefail -c '
+  TEMP_FILES=()
+  IMAGE_REPOSITORY=ghcr.io/teagramhq/teagram-server-demo
+  listener_active=true
+  fail() { printf "qa-invite: %s\n" "$1" >&2; exit 1; }
+  stat() {
+    if [[ "$1" == -c && "$2" == "%u:%a" && "$3" == "$STATE_DIR/active-image" ]]; then
+      printf "0:600\n"
+    else
+      command stat "$@"
+    fi
+  }
+  verify_image() { printf "%s@%s\n" "$IMAGE_REPOSITORY" "$2"; }
+  ensure_tls() { :; }
+  ensure_client_assets() { :; }
+  write_env() { :; }
+  prepare_runtime_tmp_dirs() { :; }
   compose() {
-    [[ "$1" == up && "$2" == --remove-orphans ]] || return 41
-    shift 2
-    if [[ "$orphan_present" == true ]]; then
+    printf "compose %s\n" "$*" >> "$EVENTS"
+    if [[ "$1" == config ]]; then return 0; fi
+    [[ "$1" == up ]] || return 1
+    if [[ " $* " == *" --remove-orphans "* ]]; then
       printf "remove qa-invite-haproxy\n" >> "$EVENTS"
-      orphan_present=false
+      listener_active=false
     fi
     if [[ " $* " == *" qa-invite-postgres "* ]]; then
-      printf "start qa-invite-postgres\n" >> "$EVENTS"
+      printf "start qa-invite-postgres listener=%s\n" "$listener_active" >> "$EVENTS"
+      return 0
+    fi
+    [[ "$listener_active" == false ]] || return 2
+    printf "start qa-invite-tls-edge\n" >> "$EVENTS"
+  }
+  ensure_persistent_volumes() { :; }
+  ensure_identity() { :; }
+  # The root profile qa-invite-postgres name misses the legacy postgres lookup.
+  docker() {
+    printf "docker %s\n" "$*" >> "$EVENTS"
+    [[ "$1" == ps ]]
+  }
+  backup_database() { printf "database dump failed\n" >> "$EVENTS"; return 1; }
+  rollback_failed_up() { :; }
+  reload_qa_tls() { :; }
+  probe_endpoint() { :; }
+  tls_ca_fingerprint() { :; }
+  source "$DO_UP_FUNCTION"
+  do_up 1111111111111111111111111111111111111111 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+' >/dev/null 2>&1; then
+  fail 'do_up unexpectedly succeeded with a failed database dump'
+fi
+grep -Fq 'start qa-invite-postgres listener=true' "$EVENTS" || fail 'Postgres-only startup did not leave the old listener running'
+grep -Fq 'database dump failed' "$EVENTS" || fail 'fixture did not fail the safety dump'
+! grep -Fq 'remove qa-invite-haproxy' "$EVENTS" || fail 'failed dump removed the active HAProxy listener'
+! grep -Fq 'start qa-invite-tls-edge' "$EVENTS" || fail 'final rollout ran after the database dump failed'
+
+: > "$EVENTS"
+EVENTS=$EVENTS COMPOSE_UP_FUNCTION=$COMPOSE_UP_FUNCTION bash -Eeuo pipefail -c '
+  orphan_present=true
+  listener_active=true
+  compose() {
+    [[ "$1" == up ]] || return 41
+    shift
+    if [[ "${1:-}" == --remove-orphans ]]; then
+      shift
+      if [[ "$orphan_present" == true ]]; then
+        printf "remove qa-invite-haproxy\n" >> "$EVENTS"
+        orphan_present=false
+        listener_active=false
+      fi
+    fi
+    if [[ " $* " == *" qa-invite-postgres "* ]]; then
+      printf "start qa-invite-postgres listener=%s\n" "$listener_active" >> "$EVENTS"
     else
-      [[ "$orphan_present" == false ]] || return 42
+      [[ "$orphan_present" == false && "$listener_active" == false ]] || return 42
       printf "start qa-invite-tls-edge\n" >> "$EVENTS"
     fi
   }
   source "$COMPOSE_UP_FUNCTION"
-  compose_up -d --wait qa-invite-postgres
+  compose up -d --wait qa-invite-postgres
+  [[ "$orphan_present" == true && "$listener_active" == true ]]
+  printf "database dump validated\n" >> "$EVENTS"
   compose_up -d --wait
-' || fail 'root-profile upgrade fixture failed'
+' || fail 'successful root-profile upgrade fixture failed'
 
+stage_listener_line=$(awk '$1 == "start" && $2 == "qa-invite-postgres" { print NR; exit }' "$EVENTS")
+validated_dump_line=$(awk '$1 == "database" && $2 == "dump" { print NR; exit }' "$EVENTS")
 remove_line=$(awk '$1 == "remove" && $2 == "qa-invite-haproxy" { print NR; exit }' "$EVENTS")
 edge_line=$(awk '$1 == "start" && $2 == "qa-invite-tls-edge" { print NR; exit }' "$EVENTS")
-[[ -n "$remove_line" && -n "$edge_line" ]] || fail 'fixture did not remove the root-profile haproxy before starting the TLS edge'
-((remove_line < edge_line)) || fail 'root-profile haproxy still owns port 443 when the TLS edge starts'
+[[ -n "$stage_listener_line" && -n "$validated_dump_line" && -n "$remove_line" && -n "$edge_line" ]] || fail 'fixture did not stage Postgres, validate the dump, and start the TLS edge'
+((stage_listener_line < validated_dump_line && validated_dump_line < remove_line && remove_line < edge_line)) ||
+  fail 'root-profile proxy was not removed after backup validation and before the TLS edge started'
 
-printf '%s\n' 'qa-invite root-profile upgrade removes the orphan haproxy before the TLS edge starts'
+printf '%s\n' 'qa-invite root-profile upgrade keeps the listener through a failed dump and removes the orphan only before final rollout'
