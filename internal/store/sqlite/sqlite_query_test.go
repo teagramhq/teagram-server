@@ -52,6 +52,87 @@ func execStickerQueryFixture(t *testing.T, db *sqlite.DB, query string, args ...
 	}
 }
 
+func TestSQLiteGeneratedReactionQueriesDecodeCustomEmojiIDs(t *testing.T) {
+	db := openStickerQueryTestDB(t)
+	ctx := context.Background()
+	execStickerQueryFixture(t, db, `INSERT INTO users (id, kind) VALUES (1, 'bot')`)
+	execStickerQueryFixture(t, db, `INSERT INTO chats (id, title, creator_id) VALUES (10, 'empty', 1), (11, 'large', 1)`)
+	execStickerQueryFixture(t, db, `INSERT INTO channels (id, title, creator_id) VALUES (20, 'large', 1), (21, 'empty', 1)`)
+	execStickerQueryFixture(t, db, `
+		INSERT INTO chat_available_reactions (chat_id, mode, reactions, allow_custom, custom_emoji_ids)
+		VALUES (10, 'some', '[]', 0, '[]'), (11, 'some', '[]', 0, '[9007199254740993]')
+	`)
+	execStickerQueryFixture(t, db, `
+		INSERT INTO channel_available_reactions (channel_id, mode, reactions, allow_custom, custom_emoji_ids)
+		VALUES (20, 'some', '[]', 0, '[9007199254740993]'), (21, 'some', '[]', 0, '[]')
+	`)
+
+	queries := dbsqlite.New(db)
+	chats, err := queries.ChatAvailableReactionsByIDs(ctx, []int64{10, 11})
+	if err != nil {
+		t.Fatalf("read chat reaction settings: %v", err)
+	}
+	if len(chats) != 2 || chats[0].ChatID != 10 || chats[0].CustomEmojiIds == nil || len(chats[0].CustomEmojiIds) != 0 ||
+		chats[1].ChatID != 11 || !slices.Equal(chats[1].CustomEmojiIds, []int64{9_007_199_254_740_993}) {
+		t.Fatalf("chat reaction settings = %#v, want empty and exact large custom emoji IDs", chats)
+	}
+
+	channels, err := queries.ChannelAvailableReactionsByIDs(ctx, []int64{20, 21})
+	if err != nil {
+		t.Fatalf("read channel reaction settings: %v", err)
+	}
+	if len(channels) != 2 || channels[0].ChannelID != 20 || !slices.Equal(channels[0].CustomEmojiIds, []int64{9_007_199_254_740_993}) ||
+		channels[1].ChannelID != 21 || channels[1].CustomEmojiIds == nil || len(channels[1].CustomEmojiIds) != 0 {
+		t.Fatalf("channel reaction settings = %#v, want exact large and empty custom emoji IDs", channels)
+	}
+}
+
+func TestSQLiteGeneratedDeleteReceiptQueriesDecodeTargetIDs(t *testing.T) {
+	db := openStickerQueryTestDB(t)
+	ctx := context.Background()
+	execStickerQueryFixture(t, db, `INSERT INTO users (id, kind) VALUES (1, 'bot')`)
+	queries := dbsqlite.New(db)
+	writerQueries := dbsqlite.New(sqliteWriteQueryDB{DB: db})
+	epoch, position := int64(1), int64(1)
+	_, err := writerQueries.InsertMessageDeletePendingReceipt(ctx, dbsqlite.InsertMessageDeletePendingReceiptParams{
+		OwnerID: 1, AuthKeyID: []byte{1, 2, 3, 4, 5, 6, 7, 8}, SessionID: 2, MsgID: 3,
+		Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{7, 1_900_000_001},
+		ReceiptKey: []byte("receipt-key-0001"), OperationKey: []byte("operation-key-01"),
+		Epoch: &epoch, StreamID: []byte("stream-id-000001"), Position: &position,
+	})
+	if err != nil {
+		t.Fatalf("insert pending delete receipt: %v", err)
+	}
+	got, err := queries.MessageDeleteReceiptForLookup(ctx, dbsqlite.MessageDeleteReceiptForLookupParams{
+		OwnerID: 1, AuthKeyID: []byte{1, 2, 3, 4, 5, 6, 7, 8}, SessionID: 2, MsgID: 3,
+	})
+	if err != nil {
+		t.Fatalf("look up pending delete receipt: %v", err)
+	}
+	if !slices.Equal(got.TargetIds, []int32{7, 1_900_000_001}) {
+		t.Fatalf("pending delete targets = %#v, want [7 1900000001]", got.TargetIds)
+	}
+
+	execStickerQueryFixture(t, db, `
+		INSERT INTO message_delete_receipts (
+			owner_id, auth_key_id, session_id, msg_id, method, id_space, revoke, target_ids,
+			pts, pts_count, receipt_key, state, local_completed_at, retain_until
+		) VALUES (
+			1, X'1112131415161718', 4, 5, 'messages.deleteMessages', 'owner_message', 0, '[]',
+			0, 0, X'1112131415161718191a1b1c1d1e1f20', 'local_no_change', 100, 8380800000100
+		)
+	`)
+	empty, err := queries.MessageDeleteReceiptForLookup(ctx, dbsqlite.MessageDeleteReceiptForLookupParams{
+		OwnerID: 1, AuthKeyID: []byte{0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18}, SessionID: 4, MsgID: 5,
+	})
+	if err != nil {
+		t.Fatalf("look up empty-target delete receipt: %v", err)
+	}
+	if empty.TargetIds == nil || len(empty.TargetIds) != 0 {
+		t.Fatalf("empty-target delete receipt targets = %#v, want a non-nil empty slice", empty.TargetIds)
+	}
+}
+
 func TestSQLiteEncodedStickerSearchSupportsSeparatorSubstrings(t *testing.T) {
 	db := openStickerQueryTestDB(t)
 	ctx := context.Background()

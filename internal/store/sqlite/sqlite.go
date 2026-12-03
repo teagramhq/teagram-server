@@ -367,7 +367,11 @@ func (rows *Rows) Scan(dest ...any) error {
 	for i, target := range dest {
 		switch value := target.(type) {
 		case *[]string:
-			converted[i] = &jsonStringSliceScanner{target: value}
+			converted[i] = &jsonSliceScanner[string]{target: value, elementType: "string"}
+		case *[]int64:
+			converted[i] = &jsonSliceScanner[int64]{target: value, elementType: "int64"}
+		case *[]int32:
+			converted[i] = &jsonSliceScanner[int32]{target: value, elementType: "int32"}
 		case *time.Time:
 			scan := &unixMicroScanner{}
 			converted[i] = scan
@@ -1375,11 +1379,12 @@ func sqliteArgs(args []any) ([]any, error) {
 	return converted, nil
 }
 
-type jsonStringSliceScanner struct {
-	target *[]string
+type jsonSliceScanner[T any] struct {
+	target      *[]T
+	elementType string
 }
 
-func (scanner *jsonStringSliceScanner) Scan(source any) error {
+func (scanner *jsonSliceScanner[T]) Scan(source any) error {
 	if source == nil {
 		*scanner.target = nil
 		return nil
@@ -1391,11 +1396,11 @@ func (scanner *jsonStringSliceScanner) Scan(source any) error {
 	case []byte:
 		encoded = value
 	default:
-		return fmt.Errorf("sqlite: JSON string array is %T, want text", source)
+		return fmt.Errorf("sqlite: JSON %s array is %T, want text", scanner.elementType, source)
 	}
-	var decoded []string
+	var decoded []T
 	if err := json.Unmarshal(encoded, &decoded); err != nil {
-		return fmt.Errorf("sqlite: decode JSON string array: %w", err)
+		return fmt.Errorf("sqlite: decode JSON %s array: %w", scanner.elementType, err)
 	}
 	*scanner.target = decoded
 	return nil

@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	sqlite3 "github.com/ncruces/go-sqlite3"
 )
 
 func TestRewriteQueryPreservesPositionalParameterIdentity(t *testing.T) {
@@ -50,6 +52,97 @@ func TestRewriteQueryMarksUnknownFunctionAsPending(t *testing.T) {
 		if !errors.As(err, &unsupported) || unsupported.query != query.name || !strings.Contains(unsupported.construct, query.function) {
 			t.Errorf("rewrite %s error = %#v, want query and unsupported %s function", query.name, err, query.function)
 		}
+	}
+}
+
+func TestRewriteQueryRemovesCatalogQualifierAndCompilesWithSQLite(t *testing.T) {
+	got, err := rewriteQuery("CatalogLower", `SELECT pg_catalog.lower('Files_ID_Seq')`)
+	if err != nil {
+		t.Fatalf("rewrite query: %v", err)
+	}
+	if got != `SELECT lower('Files_ID_Seq')` {
+		t.Fatalf("rewritten query = %q, want unqualified SQLite lower()", got)
+	}
+	validateWithSQLite(t, got)
+}
+
+func TestRewriteQueryMarksLimitAllAsPending(t *testing.T) {
+	_, err := rewriteQuery("UnboundedLimit", `SELECT 1 LIMIT ALL`)
+	var unsupported unsupportedConstructError
+	if !errors.As(err, &unsupported) || unsupported.query != "UnboundedLimit" || unsupported.construct != "LIMIT ALL" {
+		t.Fatalf("rewrite error = %#v, want named LIMIT ALL pending", err)
+	}
+}
+
+func TestRewriteQueryConvertsRowConstructorsForSQLite(t *testing.T) {
+	got, err := rewriteQuery("TupleComparison", `SELECT (1, 2) > ROW(1, 1)`)
+	if err != nil {
+		t.Fatalf("rewrite query: %v", err)
+	}
+	if got != `SELECT (1, 2) > (1, 1)` {
+		t.Fatalf("rewritten query = %q, want SQLite row-value comparison", got)
+	}
+	validateWithSQLite(t, got)
+}
+
+func TestSQLiteValidationReportsQueryAndSyntaxError(t *testing.T) {
+	err := validateSQLiteQuery("InvalidSQLiteSyntax", `SELECT (1`)
+	var unsupported unsupportedConstructError
+	if !errors.As(err, &unsupported) || unsupported.query != "InvalidSQLiteSyntax" || !strings.Contains(unsupported.construct, "SQLite SQL error") {
+		t.Fatalf("SQLite validation error = %#v, want named SQLite syntax error", err)
+	}
+}
+
+func TestSQLiteQueryValidatorChecksAgainstMigrationSchema(t *testing.T) {
+	start, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatalf("resolve test directory: %v", err)
+	}
+	root, err := repositoryRoot(start)
+	if err != nil {
+		t.Fatalf("find repository root: %v", err)
+	}
+	validator, err := newSQLiteQueryValidator(root)
+	if err != nil {
+		t.Fatalf("create SQLite query validator: %v", err)
+	}
+	defer func() {
+		if err := validator.Close(); err != nil {
+			t.Errorf("close SQLite query validator: %v", err)
+		}
+	}()
+	if err := validator.Validate("ChatIDs", `SELECT id FROM chats`); err != nil {
+		t.Fatalf("validate SQLite query against chats schema: %v", err)
+	}
+	err = validator.Validate("UnknownFunction", `SELECT missing_sqlite_function(title) FROM chats`)
+	var unsupported unsupportedConstructError
+	if !errors.As(err, &unsupported) || unsupported.query != "UnknownFunction" || !strings.Contains(unsupported.construct, "missing_sqlite_function") {
+		t.Fatalf("SQLite validation error = %#v, want named unsupported function error", err)
+	}
+}
+
+func validateWithSQLite(t *testing.T, query string) {
+	t.Helper()
+	conn, err := sqlite3.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open SQLite validator: %v", err)
+	}
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("close SQLite validator: %v", err)
+		}
+	}()
+	stmt, tail, err := conn.Prepare(query)
+	if err != nil {
+		t.Fatalf("SQLite rejected final query %q: %v", query, err)
+	}
+	if stmt != nil {
+		if err := stmt.Close(); err != nil {
+			t.Fatalf("close prepared SQLite query: %v", err)
+		}
+	}
+	if strings.TrimSpace(tail) != "" {
+		t.Fatalf("SQLite left trailing SQL after preparing %q: %q", query, tail)
 	}
 }
 

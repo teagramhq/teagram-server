@@ -9,29 +9,34 @@ import (
 	"strconv"
 	"strings"
 
+	sqlite3 "github.com/ncruces/go-sqlite3"
 	pg_query "github.com/pganalyze/pg_query_go/v6"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 var (
-	clockFunction      = regexp.MustCompile(`(?i)\b(?:now|transaction_timestamp|statement_timestamp|clock_timestamp)\s*\(\s*\)`)
-	greatestFunction   = regexp.MustCompile(`(?i)\bGREATEST\s*\(`)
-	leastFunction      = regexp.MustCompile(`(?i)\bLEAST\s*\(`)
-	lockClause         = regexp.MustCompile(`(?i)\s+FOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE)(?:\s+OF\s+[a-z_][a-z0-9_]*(?:\s*,\s*[a-z_][a-z0-9_]*)*)?(?:\s+(?:NOWAIT|SKIP\s+LOCKED))?`)
-	arrayAny           = regexp.MustCompile(`(?is)([a-z_][a-z0-9_.]*)\s*=\s*ANY\s*\(\s*(sqlc\.arg\([a-z_][a-z0-9_]*\)|\$[1-9][0-9]*)\s*(?:::\s*[a-z_][a-z0-9_]*(?:\[\])?)?\s*\)`)
-	sqlFunctionCall    = regexp.MustCompile(`(?i)\b([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)\s*\(`)
-	sqlcArgumentCall   = regexp.MustCompile(`(?i)\bsqlc\.(?:arg|narg)\s*\([^()]*\)`)
-	unnestFunction     = regexp.MustCompile(`(?i)\bunnest\s*\(`)
-	positionalAny      = regexp.MustCompile(`\$([1-9][0-9]*)`)
-	distinctFrom       = regexp.MustCompile(`(?i)\bIS\s+DISTINCT\s+FROM\b`)
-	updateAlias        = regexp.MustCompile(`(?i)\bUPDATE\s+([a-z_][a-z0-9_.]*)\s+(?:AS\s+)?([a-z_][a-z0-9_]*)\s+(SET\b)`)
-	deleteAlias        = regexp.MustCompile(`(?i)\bDELETE\s+FROM\s+([a-z_][a-z0-9_.]*)\s+(?:AS\s+)?([a-z_][a-z0-9_]*)\s+(WHERE\b|USING\b|RETURNING\b)`)
-	emptySelect        = regexp.MustCompile(`(?i)\bSELECT\s+FROM\b`)
-	postgresFunction   = regexp.MustCompile(`(?i)\b(pg_[a-z_][a-z0-9_]*)\s*\(`)
-	catalogFunction    = regexp.MustCompile(`(?i)\b(to_regclass|to_regprocedure)\s*\(`)
-	customPostgresFunc = regexp.MustCompile(`(?i)\b(channel_post_unread_suffix_counts|initialize_channel_post_expiring_summaries|initialize_channel_post_summaries|message_custom_emoji_document_ids|user_sticker_set_search_key)\s*\(`)
-	postgresDatePart   = regexp.MustCompile(`(?i)\b(date_part)\s*\(`)
-	octetLength        = regexp.MustCompile(`(?i)\boctet_length\s*\(`)
+	clockFunction       = regexp.MustCompile(`(?i)\b(?:now|transaction_timestamp|statement_timestamp|clock_timestamp)\s*\(\s*\)`)
+	greatestFunction    = regexp.MustCompile(`(?i)\bGREATEST\s*\(`)
+	leastFunction       = regexp.MustCompile(`(?i)\bLEAST\s*\(`)
+	lockClause          = regexp.MustCompile(`(?i)\s+FOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE)(?:\s+OF\s+[a-z_][a-z0-9_]*(?:\s*,\s*[a-z_][a-z0-9_]*)*)?(?:\s+(?:NOWAIT|SKIP\s+LOCKED))?`)
+	arrayAny            = regexp.MustCompile(`(?is)([a-z_][a-z0-9_.]*)\s*=\s*ANY\s*\(\s*(sqlc\.arg\([a-z_][a-z0-9_]*\)|\$[1-9][0-9]*)\s*(?:::\s*[a-z_][a-z0-9_]*(?:\[\])?)?\s*\)`)
+	rowConstructor      = regexp.MustCompile(`(?i)\bROW\s*\(`)
+	sqlFunctionCall     = regexp.MustCompile(`(?i)\b([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?)\s*\(`)
+	sqlcArgumentCall    = regexp.MustCompile(`(?i)\bsqlc\.(?:arg|narg)\s*\([^()]*\)`)
+	unnestFunction      = regexp.MustCompile(`(?i)\bunnest\s*\(`)
+	positionalAny       = regexp.MustCompile(`\$([1-9][0-9]*)`)
+	distinctFrom        = regexp.MustCompile(`(?i)\bIS\s+DISTINCT\s+FROM\b`)
+	updateAlias         = regexp.MustCompile(`(?i)\bUPDATE\s+([a-z_][a-z0-9_.]*)\s+(?:AS\s+)?([a-z_][a-z0-9_]*)\s+(SET\b)`)
+	deleteAlias         = regexp.MustCompile(`(?i)\bDELETE\s+FROM\s+([a-z_][a-z0-9_.]*)\s+(?:AS\s+)?([a-z_][a-z0-9_]*)\s+(WHERE\b|USING\b|RETURNING\b)`)
+	emptySelect         = regexp.MustCompile(`(?i)\bSELECT\s+FROM\b`)
+	postgresFunction    = regexp.MustCompile(`(?i)\b(pg_[a-z_][a-z0-9_]*)\s*\(`)
+	catalogFunction     = regexp.MustCompile(`(?i)\b(to_regclass|to_regprocedure)\s*\(`)
+	customPostgresFunc  = regexp.MustCompile(`(?i)\b(channel_post_unread_suffix_counts|initialize_channel_post_expiring_summaries|initialize_channel_post_summaries|message_custom_emoji_document_ids|user_sticker_set_search_key)\s*\(`)
+	postgresDatePart    = regexp.MustCompile(`(?i)\b(date_part)\s*\(`)
+	octetLength         = regexp.MustCompile(`(?i)\boctet_length\s*\(`)
+	catalogFunctionCall = regexp.MustCompile(`(?i)\bpg_catalog\s*\.\s*([a-z_][a-z0-9_]*)\s*\(`)
+	sqliteTableClause   = regexp.MustCompile(`(?i)\b(?:FROM|JOIN|INTO|UPDATE|DELETE)\b`)
+	sqliteLimitAll      = regexp.MustCompile(`(?i)\bLIMIT\s+ALL\b`)
 	// sqliteFunctions lists built-in and registered calls that the SQLite rewrite supports.
 	sqliteFunctions = map[string]struct{}{
 		"abs": {}, "avg": {}, "changes": {}, "char": {}, "coalesce": {}, "concat": {}, "concat_ws": {},
@@ -79,6 +84,7 @@ var (
 		{name: "ILIKE", pattern: regexp.MustCompile(`(?i)\bILIKE\b`)},
 		{name: "DISTINCT ON", pattern: regexp.MustCompile(`(?i)\bDISTINCT\s+ON\s*\(`)},
 		{name: "PostgreSQL boolean aggregate", pattern: regexp.MustCompile(`(?i)\b(?:bool_or|bool_and)\s*\(`)},
+		{name: "LIMIT ALL", pattern: sqliteLimitAll},
 	}
 )
 
@@ -176,6 +182,10 @@ func normalizeSQLArgumentName(name string) string {
 }
 
 func rewriteQueryWithPositions(name, query string, positionalNames map[int]string) (string, error) {
+	return rewriteQueryWithValidator(name, query, positionalNames, nil)
+}
+
+func rewriteQueryWithValidator(name, query string, positionalNames map[int]string, validator *sqliteQueryValidator) (string, error) {
 	originalQuery := query
 	if unnestFunction.MatchString(sqlCodeOnly(query)) {
 		return "", unsupportedConstructError{query: name, construct: "unnest"}
@@ -197,10 +207,21 @@ func rewriteQueryWithPositions(name, query string, positionalNames map[int]strin
 	if construct != "" {
 		return "", unsupportedConstructError{query: name, construct: construct}
 	}
+	var validationErr error
+	if validator != nil {
+		validationErr = validator.Validate(name, query)
+	} else {
+		validationErr = validateSQLiteQuery(name, query)
+	}
+	if validationErr != nil {
+		return "", validationErr
+	}
 	return query, nil
 }
 
 func rewritePostgresCode(code string, positionalNames map[int]string) (string, error) {
+	code = rewriteCatalogFunctionCalls(code)
+	code = rowConstructor.ReplaceAllString(code, "(")
 	code = clockFunction.ReplaceAllString(code, "sqlite_now_unix_micros()")
 	code = greatestFunction.ReplaceAllString(code, "sqlite_greatest(")
 	code = leastFunction.ReplaceAllString(code, "sqlite_least(")
@@ -224,6 +245,60 @@ func rewritePostgresCode(code string, positionalNames map[int]string) (string, e
 	code = emptySelect.ReplaceAllString(code, "SELECT 1 FROM")
 	code = lockClause.ReplaceAllString(code, "")
 	return rewriteCasts(code)
+}
+
+func rewriteCatalogFunctionCalls(code string) string {
+	return catalogFunctionCall.ReplaceAllStringFunc(code, func(call string) string {
+		function := catalogFunctionCall.FindStringSubmatch(call)
+		if len(function) != 2 {
+			return call
+		}
+		name := strings.ToLower(function[1])
+		if _, supported := sqliteFunctions[name]; !supported {
+			return call
+		}
+		return name + "("
+	})
+}
+
+func validateSQLiteQuery(name, query string) error {
+	code := sqlCodeOnly(query)
+	if sqliteTableClause.MatchString(code) {
+		return nil
+	}
+	if sqliteLimitAll.MatchString(code) {
+		return unsupportedConstructError{query: name, construct: "LIMIT ALL"}
+	}
+	query, err := rewriteOutsideSQL(query, func(code string) (string, error) {
+		return sqlcArgumentCall.ReplaceAllString(code, "?"), nil
+	})
+	if err != nil {
+		return fmt.Errorf("SQLite query validation %s: %w", name, err)
+	}
+	conn, err := sqlite3.Open(":memory:")
+	if err != nil {
+		return fmt.Errorf("open SQLite query validator: %w", err)
+	}
+	defer func() {
+		_ = conn.Close()
+	}()
+	for function := range sqliteFunctions {
+		if !strings.HasPrefix(function, "sqlite_") {
+			continue
+		}
+		if err := conn.CreateFunction(function, -1, 0, func(ctx sqlite3.Context, _ ...sqlite3.Value) {
+			ctx.ResultNull()
+		}); err != nil {
+			return fmt.Errorf("register SQLite validation function %s: %w", function, err)
+		}
+	}
+	if err := validateSQLiteStatement(conn, name, query); err != nil {
+		if unsupported, ok := errors.AsType[unsupportedConstructError](err); ok && strings.Contains(strings.ToLower(unsupported.construct), "no such column:") {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func rewriteUpdateAliases(code string) string {

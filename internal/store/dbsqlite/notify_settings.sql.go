@@ -46,8 +46,8 @@ WHERE setting.owner_id = ?1
   AND setting.changed_at >= ?2
   AND (
       CAST(?3 AS INTEGER) IS NULL
-      OR ROW(setting.changed_at, setting.scope, setting.peer_type, setting.peer_id) >
-         ROW(CAST(?3 AS INTEGER),
+      OR (setting.changed_at, setting.scope, setting.peer_type, setting.peer_id) >
+         (CAST(?3 AS INTEGER),
              CAST(?4 AS INTEGER),
              CAST(?5 AS INTEGER),
              CAST(?6 AS INTEGER))

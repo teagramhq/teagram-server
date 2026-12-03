@@ -144,6 +144,14 @@ func readPending(path string) (result map[string]struct{}, exists bool, err erro
 }
 
 func prepareQueries(source, overrides map[string]namedQuery, knownPending map[string]struct{}, hasPending bool, positionalNames ...map[string]map[int]string) (preparedQueries, error) {
+	positions := map[string]map[int]string(nil)
+	if len(positionalNames) > 0 {
+		positions = positionalNames[0]
+	}
+	return prepareQueriesWithValidator(source, overrides, knownPending, hasPending, positions, nil)
+}
+
+func prepareQueriesWithValidator(source, overrides map[string]namedQuery, knownPending map[string]struct{}, hasPending bool, positions map[string]map[int]string, validator *sqliteQueryValidator) (preparedQueries, error) {
 	sourceNames := make(map[string]struct{}, len(source))
 	overrideNames := make(map[string]struct{}, len(overrides))
 	for name := range source {
@@ -161,18 +169,19 @@ func prepareQueries(source, overrides map[string]namedQuery, knownPending map[st
 	}
 	sort.Strings(names)
 	result := preparedQueries{pending: make(map[string]string)}
-	positions := map[string]map[int]string(nil)
-	if len(positionalNames) > 0 {
-		positions = positionalNames[0]
-	}
 	for _, name := range names {
 		query := source[name]
 		if override, ok := overrides[name]; ok {
+			if validator != nil {
+				if err := validator.Validate(name, override.text); err != nil {
+					return preparedQueries{}, fmt.Errorf("SQLite override %s failed SQLite validation: %w", name, err)
+				}
+			}
 			result.queries = append(result.queries, override)
 			result.overridden++
 			continue
 		}
-		rewritten, err := rewriteQueryWithPositions(name, query.text, positions[name])
+		rewritten, err := rewriteQueryWithValidator(name, query.text, positions[name], validator)
 		if err == nil {
 			if stripSQLiteQueryDocumentation(rewritten) == stripSQLiteQueryDocumentation(query.text) {
 				result.unchanged++

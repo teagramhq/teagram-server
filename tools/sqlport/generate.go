@@ -49,9 +49,17 @@ func Generate(root string) error {
 	if err != nil {
 		return err
 	}
-	prepared, err := prepareQueries(source, overrides, knownPending, hasPending, positionalNames)
+	validator, err := newSQLiteQueryValidator(root)
 	if err != nil {
 		return err
+	}
+	prepared, prepareErr := prepareQueriesWithValidator(source, overrides, knownPending, hasPending, positionalNames, validator)
+	closeErr := validator.Close()
+	if prepareErr != nil {
+		return prepareErr
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close SQLite query validator: %w", closeErr)
 	}
 	sqliteOut := filepath.Join(root, "internal", "store", "dbsqlite")
 	if err := os.RemoveAll(sqliteOut); err != nil {

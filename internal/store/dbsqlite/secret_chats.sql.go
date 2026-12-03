@@ -472,7 +472,7 @@ func (q *Queries) SecretChatByID(ctx context.Context, id int32) (SecretChat, err
 const secretChatsAfterPosition = `-- name: SecretChatsAfterPosition :many
 SELECT * FROM secret_chats
 WHERE (admin_id = ?1 OR (participant_id = ?1 AND NOT withheld))
-  AND ROW(date, id) > ROW(?2, CAST(?3 AS INTEGER))
+  AND (date, id) > (?2, CAST(?3 AS INTEGER))
 ORDER BY date, id;
 
 
