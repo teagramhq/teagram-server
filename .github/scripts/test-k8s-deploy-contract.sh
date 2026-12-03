@@ -309,20 +309,27 @@ case "$cutover_text" in
 esac
 for required_access in \
   '`multica-daemon` tailnet node' \
-  'reach production only through `ssh teagram` and `ssh teagram-logs`' \
-  '`teagram-ops` forced-command menu' \
-  '`ssh teagram`' \
-  '`ssh teagram-logs`' \
-  '`run <sha> <name>`' \
+  'reach the cluster only through' \
+  '`ssh teagram-ops`, the forced-command menu' \
+  'Its accepted verbs are `hostname`' \
+  '`live`' \
+  '`ps`' \
+  '`logs`' \
+  '`env-names`' \
+  '`fingerprints`' \
+  '`run`' \
+  '`help`' \
   'forced-command `authorized_keys` line' \
-  'Incus `ops-ssh` device' \
-  'alpha Serve TCP 2222 route' \
-  'sshd in the LXC' \
   'Only after teagram-web `Deploy.` succeeds on the tailnet API route' \
   'alpha Serve TCP 6443 route and Incus `api` device'; do
   [[ "$cutover_text" == *"$required_access"* ]] ||
-    fail "the cutover must document the preserved access and deferred cleanup: $required_access"
+    fail "the cutover must document current access and deferred cleanup: $required_access"
 done
+legacy_ssh_status=0
+grep -rnE 'ssh teagram(-logs)?\b[^-]' deploy/ docs/ >/dev/null || legacy_ssh_status=$?
+require_no_match_status "$legacy_ssh_status" 'the retired teagram SSH aliases in repository docs'
+[[ "$cutover_text" != *'run <sha> <name>'* ]] ||
+  fail 'the k3s cutover must not document the retired run entry'
 grep --fixed-strings --quiet 'No agent holds a Kubernetes API token' deploy/k8s/README.md ||
   fail 'the README must prohibit agent API credentials'
 grep --fixed-strings --quiet 'inert because no token is minted' deploy/k8s/README.md ||
