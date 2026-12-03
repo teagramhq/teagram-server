@@ -9,7 +9,7 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | File | Purpose |
 | --- | --- |
 | `compose.yaml` | The stack: postgres, migrate, one teagramd, turnstile-egress, haproxy, edge, cloudflared. |
-| `postgresql.conf` | Postgres settings sized for its 49 MiB limit. |
+| `postgresql.conf` | Postgres settings sized for its 68 MiB limit. |
 | `prepare-blobs.sh` | Root, idempotent: fully allocated 4 GiB ext4 filesystem at `/srv/teagram-demo-blobs`, preserving 100 MiB free on the host filesystem, and proxy runtime directories outside the privileged checkout. Run once before starting the stack. |
 | `install-egress-isolation.sh` | Root, idempotent: installs source-scoped `FORWARD`, `DOCKER-USER`, and host `INPUT` rules and enables ordered OpenRC firewall and stack services. |
 | `egress-isolation-threat-model.md` | Scope, trust boundaries, controls, and residual risks for the Lima demo firewall policy. |
@@ -17,8 +17,9 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `deploy-access-threat-model.md` | Key custody and revocation, forced-command effects, listener isolation, and recovery for root SSH deployment access. |
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
-| `test-startup-memory.sh` | Starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, checks the edge `/healthz` from the Compose network, and records each service's cgroup peak and end-of-start unreclaimable memory, limit, headroom, and OOM state.  It starts everything except cloudflared, which cannot hold a connected tunnel offline. |
-| `verify-runtime.sh` | Read-only post-start check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, any `oom_kill`, end-of-start headroom against unreclaimable memory (anon, shmem and kernel from `memory.stat`) with the raw cgroup peak printed beside it, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
+| `test-startup-memory.sh` | By default, starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, checks the edge `/healthz` from the Compose network, and records each service's cgroup peak and end-of-start unreclaimable memory, limit, headroom, and OOM state. `--reseed` measures a repeated demo seed; `--idle-soak` seeds once and waits exactly one hour before the final sample. CI omits cloudflared because its tunnel cannot be connected with test credentials. |
+| `seed-memory-watch.sh` | Samples PostgreSQL cgroup counters during demo-seed and stops the seed immediately on a backend OOM kill or PostgreSQL exit. |
+| `verify-runtime.sh` | Read-only checkpoint check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, any `oom_kill`, headroom against unreclaimable memory (anon, shmem and kernel from `memory.stat`) with the raw cgroup peak printed beside it, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
 | `record-oom-events.sh` | Starts the Docker event recorder before Compose and waits for its unique internal-network sentinel event before allowing startup. |
 | `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
 | `oom-event-monitor-control.py` | Uses Linux pidfds and a per-recorder token to inspect or stop the OOM event monitor without signaling a recycled PID. |
@@ -66,16 +67,18 @@ the tunnel token. Never print it to a log, a comment or a PR.
 Limits of the long-running services and the one-shot migration, in MiB. The
 long-running sum stays at or below 200; migrate is excluded from that sum.
 
-| Service | Limit | Peak evidence and headroom |
+PR-head reseed evidence from [test: compose run 47163164866, job 144456334591](https://github.com/teagramhq/teagram-server/actions/runs/47163164866/job/144456334591) at head `fcea355e`. Both `seed-server` and `restored-server` checkpoints passed with `oom_kill=0` and at least 2 MiB headroom.
+
+| Service | Limit | Reseed peaks and headroom |
 | --- | --- | --- |
-| postgres | 49 | 43.82 MiB under 9-client pgbench with 8 MiB `shared_buffers`; 5.18 MiB below the cap |
-| teagramd | 48 | 43.25 MiB pinned-image upload run under an earlier 24 MiB Go soft limit; 4.75 MiB above the sample |
-| cloudflared | 30 | Existing 25 MiB sample; 5 MiB above the sample |
-| turnstile-egress (squid) | 40 | Hosted x86 CI, pinned image: 29,343,744-byte cgroup peak (27.984375 MiB), 12,599,296 bytes (12.015625 MiB) below the cap, `oom_kill=0` ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46537734845/job/142268543149)); Lima OOM-killed at the prior 24 MiB cap with about 16 MiB anon RSS |
-| haproxy | 20 | Hosted x86 CI, pinned image: 16,519,168-byte cgroup peak (15.75390625 MiB), 4,452,352 bytes (4.24609375 MiB) below the cap, `oom_kill=0` ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46537734845/job/142268543149)); Lima OOM-killed at the prior 10 MiB cap |
-| edge (nginx) | 6 | Existing 2 MiB sample; 4 MiB above the sample |
-| migrate (one-shot) | 128 | Pinned-image CI peak: 102,612,992 bytes; 31,604,736 bytes headroom, `oom_kill=0`, exit 0 ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)) |
-| **Long-running total** | **193** | **7 MiB remains unallocated within the 200 MiB budget** |
+| postgres | 68 | `seed-server`: `peak=71,303,168 bytes`, `unreclaimable=62,513,152 bytes`, `limit=71,303,168 bytes`, `headroom=8,790,016 bytes`, `oom_kill=0`; `restored-server`: `peak=71,303,168 bytes`, `unreclaimable=22,458,368 bytes`, `limit=71,303,168 bytes`, `headroom=48,844,800 bytes`, `oom_kill=0` |
+| teagramd | 47 | `seed-server`: `peak=40,304,640 bytes`, `unreclaimable=26,603,520 bytes`, `limit=49,283,072 bytes`, `headroom=22,679,552 bytes`, `oom_kill=0`; `restored-server`: `peak=16,019,456 bytes`, `unreclaimable=15,515,648 bytes`, `limit=49,283,072 bytes`, `headroom=33,767,424 bytes`, `oom_kill=0`. An isolated upload probe peaked at `46,682,112 bytes` (44.52 MiB) under a 46 MiB cap, leaving only `1,552,384 bytes`; the 47 MiB cap leaves `2,600,960 bytes` to that measured peak ([CI job 144100767706](https://github.com/teagramhq/teagram-server/actions/runs/47062306458/job/144100767706)). |
+| cloudflared | 28 | AC1's offline reseed report excludes it because CI cannot keep a connected tunnel; the earlier 25 MiB sample leaves 3 MiB, and Lima's runtime check requires a connected healthy tunnel |
+| turnstile-egress (squid) | 31 | `seed-server`: `peak=29,614,080 bytes`, `unreclaimable=24,604,672 bytes`, `limit=32,505,856 bytes`, `headroom=7,901,184 bytes`, `oom_kill=0`; `restored-server`: `peak=29,614,080 bytes`, `unreclaimable=24,604,672 bytes`, `limit=32,505,856 bytes`, `headroom=7,901,184 bytes`, `oom_kill=0` |
+| haproxy | 20 | `seed-server`: `peak=20,922,368 bytes`, `unreclaimable=15,880,192 bytes`, `limit=20,971,520 bytes`, `headroom=5,091,328 bytes`, `oom_kill=0`; `restored-server`: `peak=20,922,368 bytes`, `unreclaimable=15,880,192 bytes`, `limit=20,971,520 bytes`, `headroom=5,091,328 bytes`, `oom_kill=0` |
+| edge (nginx) | 6 | `seed-server`: `peak=4,616,192 bytes`, `unreclaimable=3,223,552 bytes`, `limit=6,291,456 bytes`, `headroom=3,067,904 bytes`, `oom_kill=0`; `restored-server`: `peak=4,616,192 bytes`, `unreclaimable=3,223,552 bytes`, `limit=6,291,456 bytes`, `headroom=3,067,904 bytes`, `oom_kill=0` |
+| migrate (one-shot) | 128 | First-start sample in run 47163164866: `peak=106,217,472 bytes`, `unreclaimable=105,287,680 bytes`, `limit=134,217,728 bytes`, `headroom=28,930,048 bytes`, `oom_kill=0`, exit 0 ([test: compose job](https://github.com/teagramhq/teagram-server/actions/runs/47163164866/job/144456334591)) |
+| **Long-running total** | **200** | **At the 200 MiB budget** |
 
 The Lima Compose environment caps the server pool at `TG_PG_MAX_CONNS=3`.
 The rollout uses a short maintenance window: it stops the old teagramd before
@@ -83,8 +86,8 @@ starting the new one, checks `/healthz`, and restarts the previous image if the
 new image fails. The two revisions never run together, so deploys do not need
 headroom for a second server. The 128 MiB `migrate` container runs while the
 server is stopped. A 20-second, 9-client pgbench run sampled 43.82 MiB under
-the 56 MiB test container limit; the configured Lima cap is 49 MiB, leaving
-5.18 MiB above that sample. The local host is ARM64,
+the 56 MiB test container limit; the configured Lima cap is 68 MiB, leaving
+24.18 MiB above that sample. The local host is ARM64,
 so this measurement used its local PostgreSQL 18.7 ARM64 image; the Lima
 Compose image remains pinned to linux/amd64.
 
@@ -105,16 +108,18 @@ probe enabled Lima's WebSocket listener at `:2446` with the Compose origin and
 browser-only settings. It peaked at 39.13 MiB (41,029,632 bytes), with
 `memory.max=46,137,344`, `max=0`, `oom=0`, and `oom_kill=0`; both uploads passed
 ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/45721450279/job/139580703653)).
-Each server memory probe runs in a 46 MiB cgroup with `GOMEMLIMIT=17MiB` and passes
-only when that run stays at or below 44 MiB. CI defaults to three attempts and
-allows ten for diagnostics through the `LIMA_MEMORY_PROBE_ATTEMPTS` Actions
-variable. The
-previous 20 MiB soft limit reached 44.31 MiB and 44.04 MiB on PR head
+The production teagramd Compose service runs in a 47 MiB cgroup with
+`GOMEMLIMIT=17MiB`; the Lima memory-test override and isolated CI upload probe
+use an effective Go memory limit of 14 MiB in a 47 MiB cgroup. Raising the
+probe cgroup cap from 46 to 47 MiB moved its 2 MiB-headroom peak gate from at
+or below 44 MiB to at or below 45 MiB. CI defaults to three attempts and allows ten
+for diagnostics through the `LIMA_MEMORY_PROBE_ATTEMPTS` Actions variable. The
+Compose service's previous 20 MiB soft limit reached 44.31 MiB and 44.04 MiB on PR head
 `fab6469765ac507753abbba443ee2e42559e9b00`, leaving less than the required
 two-MiB margin. An 18 MiB limit narrowly missed that margin in one of ten runs
 on PR head `3c5e6a984006efc2e409115ccb73e276128f14df` (44.05 MiB, with no cgroup
 pressure or OOM events), so the soft limit is lowered another MiB. The Lima
-Compose server limit is now 48 MiB; the 46 MiB CI probe cap remains unchanged.
+Compose server limit is now 47 MiB; the isolated CI probe uses the same cap.
 Earlier 44 MiB-capped runs
 completed the same synchronized uploads successfully. The run on PR head
 `e1b212ae3457194d5500219bbfc76c6593f4e58e` peaked at 43.00,
@@ -129,14 +134,29 @@ check at the former 49 MiB cap, and again at 56 MiB. The cause was the check
 query itself: its 18 `information_schema.columns` lookups made the planner
 allocate 17 MiB (backend peak RSS 48 MiB on a freshly migrated database). The
 check now reads `pg_attribute`, which plans in under 1 MiB (backend peak RSS
-19 MiB) and returns the same result. The configured Postgres cap is restored
-to 49 MiB; the other service limits are unchanged.
+19 MiB) and returns the same result. At that time the configured Postgres cap
+was restored to 49 MiB; that historical fix predates the reseed measurements
+below.
 Headroom is measured against unreclaimable memory, not `memory.peak`: the peak
 counts reclaimable page cache. In a historical full-stack first start with a
 56 MiB Postgres cap, page cache brought `memory.peak` to 58,720,256 bytes (the
-cap) with `oom_kill=0`; that run does not describe the current 49 MiB cap. Both
-numbers are printed; any `oom_kill` fails.
-The long-running Lima stack uses 193 MiB of limits within its 200 MiB budget.
+cap) with `oom_kill=0`; that run does not establish current 68 MiB reseed
+headroom. On 2026-12-02, PostgreSQL killed a `CountChannelHistory` backend at
+the 49 MiB cap. The calibration run on PR head `1a4d700` sampled 54.531 MiB
+unreclaimable during initial seed and 57.625 MiB during reseed, with
+`oom_kill=0`, under a temporary 128 MiB Postgres cap ([CI run
+47002490561](https://github.com/teagramhq/teagram-server/actions/runs/47002490561)).
+The 60 MiB production-cap run recorded two Postgres OOM kills during initial
+seed; the 64 MiB rerun killed a `SearchPublicChannels` backend during reseed
+and reported `memory.peak=67112960` bytes and `oom_kill=1` ([CI runs
+47012054386](https://github.com/teagramhq/teagram-server/actions/runs/47012054386),
+[47019041594](https://github.com/teagramhq/teagram-server/actions/runs/47019041594)).
+On `main`, the long-running Lima Compose caps totaled 193 MiB, including a
+49 MiB Postgres cap. Raising Postgres from 49 to 68 MiB adds 19 MiB. Lowering
+teagramd from 48 to 47 MiB, Squid from 40 to 31 MiB, and cloudflared from 30 to
+28 MiB releases 12 MiB; the other 7 MiB comes from previously unallocated
+budget, bringing the long-running total to 200 MiB. The final-cap reseed passed
+with `oom_kill=0`.
 `migrate` has a separate 128 MiB one-shot cap and is excluded from that sum.
 The Lima host had 365 MiB available with the stack stopped, leaving at least
 165 MiB after reserving the full 200 MiB budget. The read-only
@@ -161,8 +181,39 @@ and final inspection. This avoids dependence on Docker's bounded event history
 and still catches a recovered OOM-killed container after Docker clears its
 current `OOMKilled` state.
 
-The migration sample in the table completed successfully in CI before the
-enclosing Compose job failed on the `teagramd` blob-mode fixture ([run and job](https://github.com/teagramhq/teagram-server/actions/runs/46562591843/job/142353734554)). The `test: compose` job starts the pinned full stack with digest-pinned Lima images and records each service's first-start cgroup peak, unreclaimable memory, limit and headroom, plus the migration values. It leaves cloudflared out: that container exits when it cannot reach Cloudflare, so CI cannot hold it connected. Its memory evidence is the production sample above, and `verify-runtime.sh` on lima requires the connected connector to be healthy after deploy. The job fails on any OOM kill or less than 2 MiB of headroom for a long-running service or migration, and uploads the raw report. Reseed and one-hour idle measurements are tracked separately (MAIN-4804).
+The `test: compose` job starts the pinned full stack with digest-pinned Lima images and records each service's first-start cgroup peak, unreclaimable memory, limit and headroom, plus the migration values. It leaves cloudflared out: that container exits when it cannot reach Cloudflare, so CI cannot hold it connected. Its memory evidence is the production sample above, and `verify-runtime.sh` on lima requires the connected connector to be healthy after deploy. The job fails on any OOM kill or less than 2 MiB of headroom for a long-running service or migration, and uploads the raw report.
+
+The `test: compose` job checks first start and migration, then seeds and
+reseeds the running stack. Each reseed run records and gates two checkpoints:
+`sample=seed-server` before recreating teagramd and `sample=restored-server`
+afterward. Both use the same unreclaimable-memory headroom calculation and
+fail on any `oom_kill` or less than 2 MiB of headroom. The table records both
+checkpoints measured at PR head `fcea355e`.
+
+The one-hour idle-soak path also gates the `seed-server` and `restored-server`
+checkpoints after the initial seed, before it begins the hour-long wait. It then
+records and gates the `after-idle-3600s` sample.
+
+The `0b510382` Compose attempt started `demo-seed` at 23:20:15Z and produced no
+seed result before the job failed at 23:29:40Z. That run did not capture enough
+seed or container state to identify its exact stall cause. In run
+[47076314455](https://github.com/teagramhq/teagram-server/actions/runs/47076314455),
+the 49 MiB diagnostic stopped PostgreSQL during seed with exit 137 and
+`OOMKilled=true`; cgroup `max` rose from 302 to 347 while `oom=0` and
+`oom_kill=0`. This reproduces a container OOM during seed under the constrained
+cap and supports cap pressure as a failure mechanism, though it cannot prove
+the exact termination cause of the earlier stall. Healthy initial and reseed
+calls completed in 49 and 45 seconds in
+[run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346).
+
+The latest 49 MiB diagnostic in
+[run 47122361930](https://github.com/teagramhq/teagram-server/actions/runs/47122361930)
+recorded the PostgreSQL container exiting 137 with `OOMKilled=true` during the
+initial seed. In that phase, `memory.events:max` rose from 293 to 345 while
+`oom=0` and `oom_kill=0`. This reproduces a container OOM during seed at 49 MiB
+and supports cap pressure as a failure mechanism, though the older 0b510382 run
+still lacks enough state to prove its exact stall cause. The per-PR diagnostic
+step was removed after this evidence was recorded.
 
 ## Blobs
 

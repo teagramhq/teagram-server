@@ -9,7 +9,7 @@ LIMA_SERVICE_IMAGE=${LIMA_SERVICE_IMAGE:-teagramd:ci}
 CONTAINER=teagramd-lima-memory
 KEY_VOLUME=tg-lima-memory-key
 BLOB_VOLUME=tg-lima-memory-blobs
-EXPECTED_LIMIT=${LIMA_MEMORY_PROBE_CGROUP_LIMIT_BYTES:-$((46 * 1024 * 1024))}
+EXPECTED_LIMIT=${LIMA_MEMORY_PROBE_CGROUP_LIMIT_BYTES:-$((47 * 1024 * 1024))}
 if [[ ! $EXPECTED_LIMIT =~ ^[1-9][0-9]*$ ]]; then
   printf 'LIMA_MEMORY_PROBE_CGROUP_LIMIT_BYTES must be a positive integer, got %s\n' "$EXPECTED_LIMIT" >&2
   exit 2
@@ -293,7 +293,7 @@ docker run --detach --name "$CONTAINER" \
   --env GOMAXPROCS=1 --env "GOMEMLIMIT=$LIMA_GOMEMLIMIT" \
   "$IMAGE_ID" >/dev/null
 
-# Setup CLI processes do not belong in the server's measured 46 MiB cgroup.
+# Setup CLI processes do not belong in the server's measured 47 MiB cgroup.
 run_setup_command() {
   local -a docker_flags=(
     --rm

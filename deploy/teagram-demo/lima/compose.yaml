@@ -71,15 +71,15 @@ x-server-environment: &server-environment
   TG_TURNSTILE_QA_BYPASS_TOKEN_FILE: /run/secrets/teagram_demo_turnstile_qa_bypass
   TG_BLOB_DIR: /var/lib/teagramd-blobs
   GOMAXPROCS: "1"
-  # Soft limit leaves extra room below the 48 MiB container limit for
+  # Soft limit leaves extra room below the 47 MiB container limit for
   # non-heap memory and concurrent uploads.
   GOMEMLIMIT: 17MiB
 
 x-server: &server
   image: ${TEAGRAM_DEMO_IMAGE_REF:?set TEAGRAM_DEMO_IMAGE_REF to the digest-pinned teagramd image in the lima env file}
   stop_grace_period: 120s
-  mem_limit: 48m
-  memswap_limit: 48m
+  mem_limit: 47m
+  memswap_limit: 47m
   cpus: "0.5"
   pids_limit: 128
   environment: *server-environment
@@ -110,8 +110,8 @@ services:
   postgres:
     image: mirror.gcr.io/library/postgres:18-alpine@sha256:d8703cd7fba306b9fec9268ecedfa8a966846c053036a60e3635791957eb2f66
     platform: linux/amd64
-    mem_limit: 49m
-    memswap_limit: 49m
+    mem_limit: 68m
+    memswap_limit: 68m
     cpus: "0.5"
     pids_limit: 64
     shm_size: 16m
@@ -176,8 +176,8 @@ services:
     user: "584792:584792"
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 40m
-    memswap_limit: 40m
+    mem_limit: 31m
+    memswap_limit: 31m
     cpus: "0.25"
     pids_limit: 64
     tmpfs:
@@ -311,8 +311,8 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=4m
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 30m
-    memswap_limit: 30m
+    mem_limit: 28m
+    memswap_limit: 28m
     cpus: "0.25"
     pids_limit: 64
     depends_on:

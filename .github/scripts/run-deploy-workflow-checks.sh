@@ -230,6 +230,7 @@ run_check() {
       bash -n deploy/teagram-demo/test-identity-import.sh
       bash -n deploy/teagram-demo/lima/install-egress-isolation.sh
       bash -n deploy/teagram-demo/lima/migration-memory-gate.sh
+      bash -n deploy/teagram-demo/lima/seed-memory-watch.sh
       sh -n deploy/teagram-demo/lima/migrate-memory-probe.sh
       bash -n deploy/teagram-demo/ops/weekly-wipe.sh
       bash -n deploy/teagram-demo/test-turnstile-signin-rollout.sh
@@ -319,6 +320,7 @@ run_check() {
         deploy/teagram-demo/lima/test-lima-compose.sh \
         deploy/teagram-demo/lima/migrate-memory-probe.sh \
         deploy/teagram-demo/lima/migration-memory-gate.sh \
+        deploy/teagram-demo/lima/seed-memory-watch.sh \
         deploy/teagram-demo/lima/test-startup-memory.sh \
         deploy/teagram-demo/lima/verify-runtime.sh \
         deploy/teagram-demo/lima/record-oom-events.sh \

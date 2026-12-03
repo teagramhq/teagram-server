@@ -497,7 +497,8 @@ python3 - "$SCRIPT_DIR/test-startup-memory.sh" "$SCRIPT_DIR/verify-runtime.sh" \
   "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
   "$REPO_ROOT/.github/workflows/ci.yml" \
   "$SCRIPT_DIR/README.md" \
-  "$SCRIPT_DIR/migration-memory-gate.sh" <<'PY'
+  "$SCRIPT_DIR/migration-memory-gate.sh" \
+  "$SCRIPT_DIR/seed-memory-watch.sh" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -511,14 +512,24 @@ fixture_writer = Path(sys.argv[5]).read_text(encoding="utf-8")
 workflow = Path(sys.argv[6]).read_text(encoding="utf-8")
 readme = Path(sys.argv[7]).read_text(encoding="utf-8")
 memory_gate = Path(sys.argv[8]).read_text(encoding="utf-8")
+seed_watch_source = Path(sys.argv[9]).read_text(encoding="utf-8")
 required_startup = [
     "compose up --detach",
+    "LIMA_POSTGRES_CAP_MIB must be an integer from 1 through 200",
+    'mem_limit: ${LIMA_POSTGRES_CAP_MIB}m',
+    'memswap_limit: ${LIMA_POSTGRES_CAP_MIB}m',
+    'postgres_cap_override_mib=${LIMA_POSTGRES_CAP_MIB:-compose}',
     "--prepare-lima-runtime",
     "demo_prepare_runtime_secret_access",
     'blob-mode-state.py" authority',
     "record-oom-events.sh",
     "verify_key_volume",
     'source "$SCRIPT_DIR/migration-memory-gate.sh"',
+    'source "$SCRIPT_DIR/seed-memory-watch.sh"',
+    'postgres_memory_max_count "$cgroup"',
+    'seed-phase-start phase=%s max=%s oom_kill=%s',
+    'Lima cgroup memory checkpoint: %s sample=%s',
+    'report_postgres_seed_log_events "$pg_id" "$seed_started_at"',
     "verify_scenario first-start",
     'stop "$EVENT_MONITOR_PID" "$EVENT_MONITOR_TOKEN" 5',
     'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1',
@@ -559,6 +570,119 @@ if any(value not in migration_probe for value in required_migration_probe):
     raise SystemExit("Lima migration probe must sample unreclaimable memory during Atlas and retain raw peak")
 if "verify_migration_probe_line" not in startup or "headroom >= 2 * 1024 * 1024" not in memory_gate:
     raise SystemExit("Lima startup memory check must apply the tested migration memory gate")
+if "MODE=first-start" not in startup or 'case "$MODE" in' not in startup:
+    raise SystemExit("Lima memory probe must keep first-start as its default scenario")
+first_start_scenario = re.search(
+    r'(?ms)^case "\$MODE" in\n  first-start\)\n(?P<body>.*?)(?=^  reseed\))',
+    startup,
+)
+if first_start_scenario is None or "run_demo_seed" in first_start_scenario.group("body"):
+    raise SystemExit("the first-start gate must not run demo-seed")
+for value in (
+    "compose --profile memory-test run --rm --no-deps --pull never demo-seed",
+    "TG_CLIENT_ADDR_TRUST: socket",
+    "TG_CLIENT_ADDR_PROXY_CIDRS: \"\"",
+    "activate_seed_server",
+    "restore_production_server",
+    "run_demo_seed initial",
+    "run_demo_seed reseed",
+    "verify_scenario after-reseed",
+    "sleep 3600",
+    "verify_scenario after-idle-3600s",
+):
+    if value not in startup:
+        raise SystemExit(f"Lima reseed and idle probes omit {value}")
+seed_kill = re.search(r"(?ms)^kill_seed_container\(\) \{\n(?P<body>.*?)^\}", seed_watch_source)
+seed_wait = re.search(r"(?ms)^wait_seed_container_stopped\(\) \{\n(?P<body>.*?)^\}", seed_watch_source)
+seed_watch = re.search(r"(?ms)^watch_seed_postgres\(\) \{\n(?P<body>.*?)^\}", seed_watch_source)
+seed_runner = re.search(r"(?ms)^run_demo_seed\(\) \{\n(?P<body>.*?)^\}", startup)
+cleanup = re.search(r"(?ms)^cleanup\(\) \{\n(?P<body>.*?)^\}", startup)
+kill_failure = (
+    re.search(r"else(?P<body>.*?)\n  fi", seed_kill.group("body"), re.S)
+    if seed_kill is not None
+    else None
+)
+if (
+    seed_kill is None
+    or "docker kill" not in seed_kill.group("body")
+    or "wait_seed_container_stopped" not in seed_kill.group("body")
+    or 'kill_status=$?' not in seed_kill.group("body")
+    or 'return "$kill_status"' not in seed_kill.group("body")
+    or seed_wait is None
+    or "could not confirm demo-seed container stopped" not in seed_wait.group("body")
+    or kill_failure is None
+    or "wait_seed_container_stopped" not in kill_failure.group("body")
+    or 'return "$kill_status"' not in kill_failure.group("body")
+    or seed_watch is None
+    or "if ! kill_seed_container" not in seed_watch.group("body")
+    or "postgres_oom_kill_count" not in seed_watch.group("body")
+    or "oom_kill_now > oom_kill_start" not in seed_watch.group("body")
+    or re.search(r"kill_seed_container\s+\|\|", startup)
+    or seed_runner is None
+    or "postgres_oom_kill_count \"$cgroup\"" not in seed_runner.group("body")
+    or "postgres_memory_max_count \"$cgroup\"" not in seed_runner.group("body")
+    or '"$oom_kill_start"' not in seed_runner.group("body")
+    or 'report_postgres_seed_log_events "$pg_id" "$seed_started_at"' not in seed_runner.group("body")
+    or 'report_postgres_seed_container_state "$pg_id" "$phase"' not in seed_runner.group("body")
+    or cleanup is None
+):
+    raise SystemExit("Lima seed watcher must surface stop errors and confirm the container stopped")
+seed_runner_body = seed_runner.group("body")
+if not (
+    0 <= seed_runner_body.find("if watch_seed_postgres")
+    < seed_runner_body.find('if wait "$seed_pid"')
+    < seed_runner_body.find('if ((status != 0))')
+    < seed_runner_body.find('report_postgres_seed_container_state "$pg_id"')
+    < seed_runner_body.find('report_postgres_seed_log_events "$pg_id" "$seed_started_at"')
+    < seed_runner_body.find('return "$status"')
+):
+    raise SystemExit("Lima seed watcher must report Postgres state and logs before returning a seed error")
+cleanup_body = cleanup.group("body")
+if not (
+    0 <= cleanup_body.find('kill -KILL "$SEED_PID"')
+    < cleanup_body.find('wait "$SEED_PID"')
+):
+    raise SystemExit("Lima seed cleanup must bound the Compose client wait after stop errors")
+reseed_scenario = re.search(
+    r"(?ms)^  reseed\)\n(?P<body>.*?)(?=^  idle-soak\))",
+    startup,
+)
+idle_scenario = re.search(
+    r"(?ms)^  idle-soak\)\n(?P<body>.*?)(?=^esac$)",
+    startup,
+)
+for name, scenario, ordered_values in (
+    (
+        "reseed",
+        reseed_scenario,
+        (
+            "prepare_seed_fixture",
+            "activate_seed_server",
+            "run_demo_seed initial",
+            "run_demo_seed reseed",
+            "verify_scenario after-reseed seed-server",
+            "restore_production_server",
+            "verify_scenario after-reseed restored-server",
+        ),
+    ),
+    (
+        "idle soak",
+        idle_scenario,
+        (
+            "prepare_seed_fixture",
+            "activate_seed_server",
+            "run_demo_seed initial",
+            "verify_scenario after-seed seed-server",
+            "restore_production_server",
+            "verify_scenario after-seed restored-server",
+            "sleep 3600",
+            "verify_scenario after-idle-3600s",
+        ),
+    ),
+):
+    positions = [] if scenario is None else [scenario.group("body").find(value) for value in ordered_values]
+    if scenario is None or any(position < 0 for position in positions) or positions != sorted(positions):
+        raise SystemExit(f"Lima {name} probe must measure the seed-serving and restored server in order")
 haproxy = re.search(r"(?ms)^  haproxy:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", lima_compose)
 if haproxy is None or "    depends_on:\n      teagramd:\n        condition: service_started" not in haproxy.group("body"):
     raise SystemExit("Lima HAProxy must start after teagramd to keep its startup health gate valid")
@@ -594,15 +718,41 @@ job = re.search(r"(?ms)^  test-compose:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z
 if job is None:
     raise SystemExit("CI must define the Compose test job for Lima full-stack memory checks")
 job_body = job.group("body")
+if re.search(
+    r"(?m)^      - name: (?:Diagnose a seed-time PostgreSQL kill at 49 MiB|"
+    r"Add 49 MiB seed diagnostic to the job summary|Upload 49 MiB seed diagnostic)$",
+    job_body,
+):
+    raise SystemExit("CI Compose test job must not rerun the recorded 49 MiB seed diagnostic on every PR")
 step = re.search(
-    r"(?ms)^      - name: Verify Lima full-stack memory headroom\n"
+    r"(?ms)^      - name: Verify Lima startup and reseed memory headroom\n"
     r"(?P<body>.*?)(?=^      - name: |\Z)",
     job_body,
 )
-if step is None or "bash deploy/teagram-demo/lima/test-startup-memory.sh" not in step.group("body"):
-    raise SystemExit("CI Compose test job must run the full-stack Lima memory check")
-if job_body.find("name: Build image") > job_body.find("name: Verify Lima full-stack memory headroom"):
+if step is None or "bash deploy/teagram-demo/lima/test-startup-memory.sh --reseed" not in step.group("body"):
+    raise SystemExit("CI Compose test job must run the full-stack Lima startup and reseed memory checks")
+if job_body.find("name: Build image") > job_body.find("name: Verify Lima startup and reseed memory headroom"):
     raise SystemExit("Lima full-stack memory check must reuse the image built in test-compose")
+if "timeout-minutes: 45" not in step.group("body") or "timeout-minutes: 75" not in job_body:
+    raise SystemExit("Lima startup and reseed need a 45-minute step and a 75-minute Compose job budget")
+soak_workflow_path = Path(sys.argv[6]).with_name("lima-memory-soak.yml")
+if not soak_workflow_path.exists():
+    raise SystemExit("Lima one-hour memory soak workflow is missing")
+soak_workflow = soak_workflow_path.read_text(encoding="utf-8")
+if "Issue key shown in the job summary" not in soak_workflow:
+    raise SystemExit("Lima idle-soak issue input must describe how the key is used")
+for value in (
+    "workflow_dispatch:",
+    "      issue:",
+    "        required: true",
+    "    name: 'test: lima-memory-soak'",
+    "timeout-minutes: 120",
+    "timeout-minutes: 100",
+    "bash deploy/teagram-demo/lima/test-startup-memory.sh --idle-soak",
+    "name: lima-memory-soak-${{ github.run_id }}",
+):
+    if value not in soak_workflow:
+        raise SystemExit(f"Lima one-hour dispatch workflow omits {value}")
 for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
     if service not in runtime:
         raise SystemExit(f"Lima runtime memory verification omits {service}")
@@ -610,19 +760,365 @@ if "ONE_SHOT_SERVICES=(migrate)" not in runtime:
     raise SystemExit("Lima runtime memory verification omits the migration one-shot service")
 if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SCENARIO" not in runtime:
     raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
-if "sample=end-of-start" not in runtime:
-    raise SystemExit("Lima runtime headroom report must identify its end-of-start sample")
-if "historical full-stack first start with a" not in readme or "does not describe the current 49 MiB cap" not in readme:
+if "SAMPLE=${TEAGRAM_DEMO_MEMORY_SAMPLE:-end-of-start}" not in runtime or "sample=%s service=%s" not in runtime:
+    raise SystemExit("Lima runtime headroom report must label each end-of-checkpoint sample")
+if "historical full-stack first start with a" not in readme or not re.search(
+    r"does not establish current 68 MiB reseed\s+headroom",
+    readme,
+):
     raise SystemExit("Lima memory README must label the 56 MiB first-start evidence as historical")
-if any(value in startup for value in ("demo-seed", "after-reseed", "IDLE_SECONDS")):
-    raise SystemExit("Lima required memory probe must stop at first start; reseed and soak live elsewhere")
-if Path(sys.argv[6]).with_name("lima-memory-soak.yml").exists():
-    raise SystemExit("Lima memory soak workflow does not belong to the first-start probe")
 if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
     raise SystemExit("Lima memory report must stay readable by the summary and upload steps")
 if "test: compose` job starts the pinned full stack" not in readme:
     raise SystemExit("Lima memory README must describe the full-stack first-start probe")
 PY
+
+run_seed_oom_watch_case() {
+  local fixture=$TMP_DIR/seed-watch-oom report=$TMP_DIR/seed-watch-oom.txt
+  local harness=$TMP_DIR/seed-watch-oom-test.sh output=$TMP_DIR/seed-watch-oom.out
+  mkdir -p "$fixture"
+  printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' > "$fixture/memory.events"
+  printf '0\n' > "$fixture/memory.current"
+  printf 'anon 0\nfile 0\nkernel 0\nshmem 0\n' > "$fixture/memory.stat"
+  : > "$fixture/cgroup.procs"
+  cat > "$harness" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fixture=$1
+source_file=$2
+REPORT_FILE=$3
+PROJECT=seed-watch-oom-test
+source "$source_file"
+
+docker() {
+  case ${1:-} in
+    inspect) printf 'running false 0\n' ;;
+    ps)
+      [[ -e $fixture/seed-killed ]] || printf 'seed-container\n'
+      ;;
+    kill)
+      touch "$fixture/seed-killed"
+      ;;
+    *) printf 'unexpected docker command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+sleep() {
+  local count=0
+  [[ ! -f $fixture/sleep-count ]] || count=$(<"$fixture/sleep-count")
+  count=$((count + 1))
+  printf '%s\n' "$count" > "$fixture/sleep-count"
+  if [[ ${1:-} == 2 && ! -e $fixture/oom-injected ]]; then
+    printf 'low 0\nhigh 0\nmax 0\noom 1\noom_kill 1\n' > "$fixture/memory.events.tmp"
+    mv "$fixture/memory.events.tmp" "$fixture/memory.events"
+    touch "$fixture/oom-injected"
+  fi
+}
+
+status=0
+if watch_seed_postgres "$$" "$SECONDS" "$fixture" postgres-container 0 initial; then
+  printf 'watcher unexpectedly accepted a PostgreSQL backend OOM kill\n' >&2
+  exit 1
+else
+  status=$?
+fi
+[[ $status == 1 ]] || { printf 'watcher exited %s instead of 1\n' "$status" >&2; exit 1; }
+[[ -e $fixture/seed-killed ]] || { printf 'watcher did not kill demo-seed\n' >&2; exit 1; }
+[[ $(<"$fixture/sleep-count") == 1 ]] || { printf 'watcher did not fail on the first OOM sample\n' >&2; exit 1; }
+grep -Fq 'seed-postgres-oom-kill phase=initial t=' "$REPORT_FILE" \
+  || { printf 'watcher did not report the backend OOM kill\n' >&2; exit 1; }
+SH
+  chmod 755 "$harness"
+  if bash "$harness" "$fixture" "$SCRIPT_DIR/seed-memory-watch.sh" "$report" > "$output" 2>&1; then
+    ok 'Lima seed watcher kills demo-seed and fails on a PostgreSQL backend OOM kill'
+  else
+    not_ok 'Lima seed watcher kills demo-seed and fails on a PostgreSQL backend OOM kill'
+    cat "$output" >&2
+    [[ ! -f $report ]] || cat "$report" >&2
+  fi
+}
+
+run_seed_oom_watch_case
+
+run_seed_runner_oom_report_case() {
+  local fixture=$TMP_DIR/seed-runner-oom report=$TMP_DIR/seed-runner-oom.txt
+  local harness=$TMP_DIR/seed-runner-oom-test.sh output=$TMP_DIR/seed-runner-oom.out
+  mkdir -p "$fixture"
+  printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' > "$fixture/memory.events"
+  printf '0\n' > "$fixture/memory.current"
+  printf 'anon 0\nfile 0\nkernel 0\nshmem 0\n' > "$fixture/memory.stat"
+  : > "$fixture/cgroup.procs"
+  cat > "$fixture/postgres.log" <<'LOG'
+2026-12-03 08:00:28.966 LOG: client backend (PID 244) was terminated by signal 9: Killed
+2026-12-03 08:00:28.966 LOG: terminating any other active server processes
+2026-12-03 08:00:29.002 LOG: all server processes terminated; reinitializing
+LOG
+  cat > "$harness" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fixture=$1
+source_file=$2
+REPORT_FILE=$3
+PROJECT=seed-runner-oom-test
+SEED_PID=
+source "$source_file"
+
+postgres_cgroup_dir() { printf '%s\n' "$fixture"; }
+
+compose() {
+  case ${1:-} in
+    ps) printf 'postgres-container\n' ;;
+    --profile)
+      while [[ ! -e $fixture/seed-killed ]]; do command sleep 0.01; done
+      ;;
+    *) printf 'unexpected compose command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+docker() {
+  case ${1:-} in
+    inspect)
+      case ${3:-} in
+        '{{.State.Status}} {{.State.OOMKilled}} {{.State.ExitCode}}') printf 'running false 0\n' ;;
+        '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}') printf 'running 0 false\n' ;;
+        *) printf 'unexpected inspect format: %s\n' "${3:-}" >&2; return 2 ;;
+      esac
+      ;;
+    logs) cat "$fixture/postgres.log" ;;
+    ps) [[ -e $fixture/seed-killed ]] || printf 'seed-container\n' ;;
+    kill) touch "$fixture/seed-killed" ;;
+    *) printf 'unexpected docker command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+sleep() {
+  if [[ ${1:-} == 2 && ! -e $fixture/oom-injected ]]; then
+    printf 'low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\n' > "$fixture/memory.events.tmp"
+    mv "$fixture/memory.events.tmp" "$fixture/memory.events"
+    touch "$fixture/oom-injected"
+  elif [[ ${1:-} != 1 ]]; then
+    printf 'unexpected sleep: %s\n' "$*" >&2
+    return 2
+  fi
+}
+SH
+  sed -n '/^run_demo_seed() {$/,/^}$/p' "$SCRIPT_DIR/test-startup-memory.sh" >> "$harness"
+  cat >> "$harness" <<'SH'
+
+: > "$REPORT_FILE"
+status=0
+if run_demo_seed initial; then
+  printf 'run_demo_seed unexpectedly accepted a PostgreSQL cgroup OOM kill\n' >&2
+  exit 1
+else
+  status=$?
+fi
+[[ $status == 1 ]] || { printf 'run_demo_seed exited %s instead of 1\n' "$status" >&2; exit 1; }
+[[ -e $fixture/seed-killed ]] || { printf 'run_demo_seed did not stop demo-seed\n' >&2; exit 1; }
+grep -Fq 'seed-phase-start phase=initial max=0 oom_kill=0' "$REPORT_FILE" \
+  || { printf 'failed seed report omitted the phase counter baseline\n' >&2; exit 1; }
+grep -Fq 'seed-sample phase=initial ' "$REPORT_FILE" \
+  || { printf 'failed seed report omitted the phase label on memory samples\n' >&2; exit 1; }
+grep -Fq 'seed-postgres-container-state status=running exit=0 OOMKilled=false' "$REPORT_FILE" \
+  || { printf 'failed seed report omitted Docker container OOMKilled state\n' >&2; exit 1; }
+grep -Fq 'seed-postgres-backend-sigkill pid=244' "$REPORT_FILE" \
+  || { printf 'failed seed report omitted the backend SIGKILL pid\n' >&2; exit 1; }
+wait "$SEED_PID"
+SH
+  chmod 755 "$harness"
+  if bash "$harness" "$fixture" "$SCRIPT_DIR/seed-memory-watch.sh" "$report" > "$output" 2>&1; then
+    ok 'Lima seed runner reports PostgreSQL state and backend logs before returning on cgroup OOM'
+  else
+    not_ok 'Lima seed runner reports PostgreSQL state and backend logs before returning on cgroup OOM'
+    cat "$output" >&2
+    [[ ! -f $report ]] || cat "$report" >&2
+  fi
+}
+
+run_seed_runner_oom_report_case
+
+run_seed_postgres_stop_case() {
+  local fixture=$TMP_DIR/seed-watch-postgres-stop report=$TMP_DIR/seed-watch-postgres-stop.txt
+  local harness=$TMP_DIR/seed-watch-postgres-stop-test.sh output=$TMP_DIR/seed-watch-postgres-stop.out
+  mkdir -p "$fixture"
+  printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' > "$fixture/memory.events"
+  printf '0\n' > "$fixture/memory.current"
+  printf 'anon 0\nfile 0\nkernel 0\nshmem 0\n' > "$fixture/memory.stat"
+  : > "$fixture/cgroup.procs"
+  cat > "$harness" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fixture=$1
+source_file=$2
+REPORT_FILE=$3
+PROJECT=seed-watch-postgres-stop-test
+source "$source_file"
+
+docker() {
+  case ${1:-} in
+    inspect)
+      if [[ -e $fixture/postgres-stopped ]]; then
+        printf 'exited false 137\n'
+      else
+        printf 'running false 0\n'
+      fi
+      ;;
+    ps)
+      [[ -e $fixture/seed-killed ]] || printf 'seed-container\n'
+      ;;
+    kill)
+      touch "$fixture/seed-killed"
+      ;;
+    *) printf 'unexpected docker command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+sleep() {
+  [[ ${1:-} == 2 ]] || { printf 'unexpected sleep: %s\n' "$*" >&2; return 2; }
+  local count=0
+  [[ ! -f $fixture/sleep-count ]] || count=$(<"$fixture/sleep-count")
+  printf '%s\n' "$((count + 1))" > "$fixture/sleep-count"
+  touch "$fixture/postgres-stopped"
+}
+
+if ! watch_seed_postgres "$$" "$SECONDS" "$fixture" postgres-container 0 initial; then
+  printf 'watcher failed while stopping demo-seed after PostgreSQL exited\n' >&2
+  exit 1
+fi
+[[ -e $fixture/seed-killed ]] || { printf 'watcher did not kill demo-seed\n' >&2; exit 1; }
+[[ $(<"$fixture/sleep-count") == 1 ]] || { printf 'watcher did not stop on the first stopped-container sample\n' >&2; exit 1; }
+grep -Eq 'seed-postgres-container-stopped .*status=exited exit=137 OOMKilled=false' "$REPORT_FILE" \
+  || { printf 'watcher did not report the stopped PostgreSQL container\n' >&2; exit 1; }
+SH
+  chmod 755 "$harness"
+  if bash "$harness" "$fixture" "$SCRIPT_DIR/seed-memory-watch.sh" "$report" > "$output" 2>&1; then
+    ok 'Lima seed watcher stops demo-seed promptly when PostgreSQL exits'
+  else
+    not_ok 'Lima seed watcher stops demo-seed promptly when PostgreSQL exits'
+    cat "$output" >&2
+    [[ ! -f $report ]] || cat "$report" >&2
+  fi
+}
+
+run_seed_postgres_stop_case
+
+run_seed_kill_error_case() {
+  local fixture=$TMP_DIR/seed-watch-kill-error
+  local harness=$TMP_DIR/seed-watch-kill-error-test.sh output=$TMP_DIR/seed-watch-kill-error.out
+  mkdir -p "$fixture"
+  cat > "$harness" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fixture=$1
+source_file=$2
+PROJECT=seed-watch-kill-error-test
+source "$source_file"
+
+docker() {
+  case ${1:-} in
+    ps)
+      local count=0
+      [[ ! -f $fixture/ps-count ]] || count=$(<"$fixture/ps-count")
+      count=$((count + 1))
+      printf '%s\n' "$count" > "$fixture/ps-count"
+      if ((count == 1)); then
+        printf 'seed-container\n'
+      fi
+      ;;
+    kill)
+      printf 'injected docker kill failure\n' >&2
+      return 42
+      ;;
+    *) printf 'unexpected docker command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+status=0
+if kill_seed_container; then
+  printf 'docker kill failure was masked by the stopped-container check\n' >&2
+  exit 1
+else
+  status=$?
+fi
+[[ $status == 42 ]] || { printf 'kill_seed_container returned %s instead of 42\n' "$status" >&2; exit 1; }
+[[ $(<"$fixture/ps-count") == 2 ]] || { printf 'seed stop was not confirmed after docker kill failed\n' >&2; exit 1; }
+SH
+  chmod 755 "$harness"
+  if bash "$harness" "$fixture" "$SCRIPT_DIR/seed-memory-watch.sh" > "$output" 2>&1; then
+    ok 'Lima seed watcher preserves Docker kill failures after confirming the seed stopped'
+  else
+    not_ok 'Lima seed watcher preserves Docker kill failures after confirming the seed stopped'
+    cat "$output" >&2
+  fi
+}
+
+run_seed_kill_error_case
+
+run_seed_postgres_log_case() {
+  local fixture=$TMP_DIR/seed-postgres-log report=$TMP_DIR/seed-postgres-log.txt
+  local harness=$TMP_DIR/seed-postgres-log-test.sh output=$TMP_DIR/seed-postgres-log.out
+  mkdir -p "$fixture"
+  cat > "$fixture/postgres.log" <<'LOG'
+2026-12-03 08:00:28.966 LOG: client backend (PID 244) was terminated by signal 9: Killed
+2026-12-03 08:00:28.966 DETAIL: Failed process was running: commit
+2026-12-03 08:00:28.966 LOG: terminating any other active server processes
+2026-12-03 08:00:29.002 LOG: all server processes terminated; reinitializing
+LOG
+  cat > "$harness" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fixture=$1
+source_file=$2
+REPORT_FILE=$3
+source "$source_file"
+docker() {
+  case ${1:-} in
+    logs)
+      [[ ${2:-} == --since && ${3:-} == 2026-12-03T08:00:00Z &&
+        ${4:-} == postgres-container ]] || {
+        printf 'unexpected docker logs arguments: %s\n' "$*" >&2
+        return 2
+      }
+      cat "$fixture/postgres.log"
+      ;;
+    inspect)
+      [[ ${2:-} == --format && ${3:-} == '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' &&
+        ${4:-} == postgres-container ]] || {
+        printf 'unexpected docker inspect arguments: %s\n' "$*" >&2
+        return 2
+      }
+      printf 'exited 137 false\n'
+      ;;
+    *) printf 'unexpected docker command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+: > "$REPORT_FILE"
+report_postgres_seed_container_state postgres-container
+report_postgres_seed_log_events postgres-container 2026-12-03T08:00:00Z
+grep -Fq 'seed-postgres-container-stopped status=exited exit=137 OOMKilled=false' "$REPORT_FILE" \
+  || { printf 'report omitted the Postgres container exit state\n' >&2; exit 1; }
+grep -Fq 'seed-postgres-backend-sigkill pid=244' "$REPORT_FILE" \
+  || { printf 'report omitted the backend SIGKILL marker\n' >&2; exit 1; }
+grep -Fq 'seed-postgres-recovery-started' "$REPORT_FILE" \
+  || { printf 'report omitted postmaster recovery start\n' >&2; exit 1; }
+grep -Fq 'seed-postgres-reinitializing' "$REPORT_FILE" \
+  || { printf 'report omitted postmaster reinitialization\n' >&2; exit 1; }
+if grep -Fq 'Failed process was running' "$REPORT_FILE"; then
+  printf 'report leaked PostgreSQL query text\n' >&2
+  exit 1
+fi
+SH
+  chmod 755 "$harness"
+  if bash "$harness" "$fixture" "$SCRIPT_DIR/seed-memory-watch.sh" "$report" > "$output" 2>&1; then
+    ok 'Lima seed diagnostics retain sanitized PostgreSQL backend kill and recovery events'
+  else
+    not_ok 'Lima seed diagnostics retain sanitized PostgreSQL backend kill and recovery events'
+    cat "$output" >&2
+    [[ ! -f $report ]] || cat "$report" >&2
+  fi
+}
+
+run_seed_postgres_log_case
 
 render_fixture_compose() {
   local checkout=$1 destination=$2
@@ -1059,12 +1555,12 @@ if [[ ${1:-} == inspect ]]; then
     oom_killed=false
     health=healthy
     case "$service" in
-      postgres) limit=51380224; pid=41001 ;;
-      teagramd) limit=50331648; pid=41002 ;;
-      turnstile-egress) limit=41943040; pid=41003 ;;
+      postgres) limit=71303168; pid=41001 ;;
+      teagramd) limit=49283072; pid=41002 ;;
+      turnstile-egress) limit=32505856; pid=41003 ;;
       haproxy) limit=20971520; pid=41004 ;;
       edge) limit=6291456; pid=41005 ;;
-      cloudflared) limit=31457280; pid=41006 ;;
+      cloudflared) limit=29360128; pid=41006 ;;
       migrate) status=exited; limit=134217728; pid=0; health=none ;;
       *) printf 'unexpected runtime service: %s\n' "$service" >&2; exit 64 ;;
     esac
@@ -1106,7 +1602,7 @@ if [[ ${1:-} == inspect ]]; then
   fi
 
   case "$service" in
-    turnstile-egress) limit=41943040 ;;
+    turnstile-egress) limit=32505856 ;;
     haproxy) limit=20971520 ;;
     *) printf 'unexpected proxy service: %s\n' "$service" >&2; exit 64 ;;
   esac
@@ -1122,7 +1618,7 @@ if [[ ${1:-} == exec ]]; then
   id=${2:-}
   service=${id#container-}
   case "$service" in
-    turnstile-egress) limit=41943040; peak=10485760 ;;
+    turnstile-egress) limit=32505856; peak=10485760 ;;
     haproxy) limit=20971520; peak=5242880 ;;
     *) printf 'unexpected proxy exec: %s\n' "$service" >&2; exit 64 ;;
   esac
@@ -1298,12 +1794,12 @@ prepare_runtime_memory_fixture() {
   for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
     pid=$(runtime_pid "$service")
     case "$service" in
-      postgres) limit=51380224 ;;
-      teagramd) limit=50331648 ;;
-      turnstile-egress) limit=41943040 ;;
+      postgres) limit=71303168 ;;
+      teagramd) limit=49283072 ;;
+      turnstile-egress) limit=32505856 ;;
       haproxy) limit=20971520 ;;
       edge) limit=6291456 ;;
-      cloudflared) limit=31457280 ;;
+      cloudflared) limit=29360128 ;;
     esac
     cgroup_limit=$limit
     if [[ $scenario == runtime-cgroup-limit-mismatch && $service == edge ]]; then
@@ -1316,7 +1812,7 @@ prepare_runtime_memory_fixture() {
     oom_kill=0
     if [[ $scenario == runtime-oom-kill && $service == haproxy ]]; then
       oom_kill=1
-    elif [[ $scenario == runtime-transient-over-limit && $service == postgres ]]; then
+    elif [[ $scenario == runtime-transient-peak-overshoot && $service == postgres ]]; then
       peak=$((limit + 4096))
     elif [[ $scenario == runtime-low-headroom && $service == edge ]]; then
       anon=$((limit - 2097151 - kernel - shmem))
@@ -1452,6 +1948,7 @@ run_migration_memory_gate_cases() {
 
 run_verify_runtime_case() {
   local scenario=$1 expected=$2 available_kib=${3:-200000} timeout_seconds=${4:-180}
+  local memory_scenario=${5:-runtime-test} memory_sample=${6:-end-of-start}
   local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS omit_cloudflared=0
   prepare_runtime_memory_fixture "$scenario" "$available_kib"
   [[ $scenario != runtime-cloudflared-omitted ]] || omit_cloudflared=1
@@ -1468,7 +1965,8 @@ run_verify_runtime_case() {
     TEAGRAM_DEMO_TEST_EVENT_MONITOR_CONTROL="$RUNTIME_EVENT_MONITOR_CONTROL" \
     TEAGRAM_DEMO_TEST_READY_TIMEOUT_SECONDS="$timeout_seconds" \
     TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED="$omit_cloudflared" \
-    TEAGRAM_DEMO_MEMORY_SCENARIO=runtime-test \
+    TEAGRAM_DEMO_MEMORY_SCENARIO="$memory_scenario" \
+    TEAGRAM_DEMO_MEMORY_SAMPLE="$memory_sample" \
     TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
     "$SCRIPT_DIR/verify-runtime.sh" > "$output" 2>&1; then
     status=0
@@ -1476,25 +1974,36 @@ run_verify_runtime_case() {
     status=$?
   fi
   if [[ $scenario == runtime-pass ]]; then
-    if ((status == 0)) && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
+    if ((status == 0)) && grep -Fq "Lima runtime memory check passed scenario=$memory_scenario" "$output"; then
       ok 'verify-runtime accepts healthy services with sufficient memory headroom'
     else
       not_ok 'verify-runtime accepts healthy services with sufficient memory headroom'
       cat "$output" >&2
     fi
+  elif [[ $scenario == runtime-transient-peak-overshoot ]]; then
+    if ((status == 0)) \
+      && grep -Fq 'service=postgres ' "$output" \
+      && grep -Fq 'peak=71307264 bytes unreclaimable=31195136 bytes limit=71303168 bytes headroom=40108032 bytes oom_kill=0' "$output" \
+      && grep -Fq "Lima runtime memory check passed scenario=$memory_scenario" "$output"; then
+      ok 'verify-runtime accepts transient memory.max overshoot with sufficient headroom'
+    else
+      not_ok 'verify-runtime accepts transient memory.max overshoot with sufficient headroom'
+      cat "$output" >&2
+    fi
   elif [[ $scenario == runtime-cloudflared-omitted ]]; then
     if ((status == 0)) && ! grep -Fq 'service=cloudflared ' "$output" \
       && grep -Fq 'service=edge ' "$output" \
-      && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
-      ok 'verify-runtime leaves cloudflared out only when the CI start omits it'
+      && grep -Fq "Lima runtime memory check passed scenario=$memory_scenario" "$output" \
+      && grep -Fq "scenario=$memory_scenario sample=$memory_sample service=edge" "$output"; then
+      ok "verify-runtime records the $memory_scenario checkpoint without cloudflared"
     else
-      not_ok 'verify-runtime leaves cloudflared out only when the CI start omits it'
+      not_ok "verify-runtime records the $memory_scenario checkpoint without cloudflared"
       cat "$output" >&2
     fi
   elif [[ $scenario == runtime-cache-filled-peak ]]; then
     if ((status == 0)) && grep -Fq 'service=postgres ' "$output" \
-      && grep -Fq 'peak=51380224 bytes unreclaimable=22478848 bytes limit=51380224 bytes headroom=28901376 bytes' "$output" \
-      && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
+      && grep -Fq 'peak=71303168 bytes unreclaimable=31195136 bytes limit=71303168 bytes headroom=40108032 bytes' "$output" \
+      && grep -Fq "Lima runtime memory check passed scenario=$memory_scenario" "$output"; then
       ok 'verify-runtime includes anon, kernel, and shmem in cache-filled cgroup headroom'
     else
       not_ok 'verify-runtime includes anon, kernel, and shmem in cache-filled cgroup headroom'
@@ -1653,6 +2162,9 @@ run_migration_memory_gate_cases
 run_verify_runtime_case runtime-pass ''
 run_verify_runtime_case runtime-delayed-start ''
 run_verify_runtime_case runtime-cloudflared-omitted ''
+run_verify_runtime_case runtime-cloudflared-omitted '' 200000 180 after-seed after-seed
+run_verify_runtime_case runtime-cloudflared-omitted '' 200000 180 after-reseed after-reseed
+run_verify_runtime_case runtime-cloudflared-omitted '' 200000 180 after-idle-3600s after-idle-3600s
 run_verify_runtime_case runtime-cloudflared-disconnected 'FAIL cloudflared: expected healthy, got unhealthy'
 run_verify_runtime_case runtime-cloudflared-no-healthcheck 'FAIL cloudflared: tunnel readiness healthcheck is unavailable'
 run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'
@@ -1667,7 +2179,7 @@ run_verify_runtime_case runtime-stalled-final-inspection 'FAIL teagramd: docker 
 run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
 run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
 run_verify_runtime_case runtime-cgroup-limit-mismatch 'FAIL edge: cgroup limit=6291455 bytes does not match Compose limit=6291456 bytes'
-run_verify_runtime_case runtime-transient-over-limit ''
+run_verify_runtime_case runtime-transient-peak-overshoot ''
 run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
 run_verify_runtime_case runtime-cache-filled-peak ''
 run_verify_runtime_case runtime-low-memavailable 'FAIL host-memory: MemAvailable=102399 KiB' 102399
@@ -1705,20 +2217,20 @@ expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
   '[.services[] | select((.mem_limit | tonumber) < 6291456 or (.memswap_limit | tonumber) < 6291456)] | length == 0'
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
-expect 'criterion 2: service limits total 193 MiB within the 200 MiB budget' \
-  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 193 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "51380224" and .services.teagramd.mem_limit == "50331648" and .services.cloudflared.mem_limit == "31457280" and .services["turnstile-egress"].mem_limit == "41943040" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
+expect 'criterion 2: service limits total 200 MiB within the 200 MiB budget' \
+  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 200 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "71303168" and .services.teagramd.mem_limit == "49283072" and .services.cloudflared.mem_limit == "29360128" and .services["turnstile-egress"].mem_limit == "32505856" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
-expect 'criterion 2: server has a 48 MiB limit and 17 MiB Go memory limit' \
-  '(.services.teagramd.mem_limit | tonumber) == 50331648 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
+expect 'criterion 2: server has a 47 MiB limit and 17 MiB Go memory limit' \
+  '(.services.teagramd.mem_limit | tonumber) == 49283072 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
 PROBE_GOMEMLIMIT=$(sed -n 's/^LIMA_GOMEMLIMIT=//p' "$REPO_ROOT/.github/scripts/test-lima-server-memory.sh")
 if [[ $PROBE_GOMEMLIMIT == 20MiB ]]; then
   ok 'criterion 2: memory probe keeps its 20 MiB diagnostic Go memory limit'
 else
   not_ok 'criterion 2: memory probe keeps its 20 MiB diagnostic Go memory limit'
 fi
-expect 'criterion 2: postgres is capped at 49 MiB for full-stack startup' \
-  '(.services.postgres.mem_limit | tonumber) == 51380224'
+expect 'criterion 2: postgres is capped at 68 MiB for full-stack startup and reseed' \
+  '(.services.postgres.mem_limit | tonumber) == 71303168'
 expect 'criterion 2: postgres runs with the lima config file' \
   '.services.postgres.volumes | any(.target == "/etc/postgresql/postgresql.conf" and (.source | endswith("deploy/teagram-demo/lima/postgresql.conf")))'
 expect 'criterion 2: Postgres readiness uses TCP past the temporary initdb server' \
@@ -1796,7 +2308,7 @@ expect 'criterion 4: fixed subnets are documented values' \
   '.networks.backend.ipam.config[0].subnet == "198.18.130.0/24" and .networks.egress.ipam.config[0].subnet == "198.18.132.0/24" and .networks.edge.ipam.config[0].subnet == "198.18.133.0/24"'
 
 # Postgres sized for its limit: the config file must keep shared_buffers and
-# max_connections small enough to fit 49 MiB.
+# max_connections small enough to fit 68 MiB.
 if grep -Eq '^shared_buffers = ([1-8])MB$' "$SCRIPT_DIR/postgresql.conf" \
   && grep -Eq '^max_connections = (2[0-9]|3[0-2])$' "$SCRIPT_DIR/postgresql.conf"; then
   ok 'postgres config: shared_buffers at most 8 MB, max_connections at most 32'
@@ -1818,7 +2330,7 @@ assert_config_failure 'check.sh rejects a build key' 'FAIL config-build:' "$TAMP
 assert_config_failure 'check.sh rejects qa-invite' 'FAIL config-qa-invite:' "$TAMPERED_CONFIG_DIR/qa-invite.json"
 assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL postgres-pool:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
 assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
-  'FAIL mem-limits: all services except one-shot migrate total 243 MiB, budget is 200 MiB' \
+  'FAIL mem-limits: all services except one-shot migrate total 250 MiB, budget is 200 MiB' \
   "$TAMPERED_CONFIG_DIR/memory.json"
 assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
@@ -2114,7 +2626,7 @@ for name in env-file secret-files tunnel-token compose-config haproxy-config con
     not_ok "check.sh passes $name on the fixture"
   fi
 done
-if grep -q '^PASS mem-limits (193 MiB of 200 MiB)$' "$CHECK_OUT"; then
+if grep -q '^PASS mem-limits (200 MiB of 200 MiB)$' "$CHECK_OUT"; then
   ok 'check.sh validates the single-server memory ceiling'
 else
   not_ok 'check.sh validates the single-server memory ceiling'
