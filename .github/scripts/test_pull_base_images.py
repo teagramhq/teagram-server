@@ -207,7 +207,6 @@ class PullBaseImagesTests(unittest.TestCase):
             "test-go-fleet-cap",
             "test-smoke",
             "test-e2e-admin",
-            "test-real-server-fixtures",
         ):
             with self.subTest(job=job_name):
                 job = re.search(
@@ -217,22 +216,43 @@ class PullBaseImagesTests(unittest.TestCase):
                 self.assertIsNotNone(job, f"{job_name} job is missing")
                 self.assertRegex(" ".join(job.group(1).split()), command)
 
-    def test_real_server_fixture_job_preloads_atlas_with_fallback_helper(self) -> None:
+    def test_real_server_fixture_job_preloads_its_postgres_image_and_atlas(self) -> None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        start_script = (
+            ROOT / "test/e2e/real_server_fixture/start.sh"
+        ).read_text(encoding="utf-8")
         job = re.search(
             r"(?ms)^  test-real-server-fixtures:\n(.*?)(?=^  [a-z0-9-]+:|\Z)",
             workflow,
         )
         self.assertIsNotNone(job, "real-server-fixtures job is missing")
         body = job.group(1)
-        pull_command = (
-            "run: bash .github/scripts/pull-base-images.sh "
-            "--image mirror.gcr.io/postgres:18-alpine "
-            "--image mirror.gcr.io/arigaio/atlas:1.3.0-alpine"
+        pull_step = re.search(
+            r"(?m)^\s+run: bash \.github/scripts/pull-base-images\.sh (?P<command>[^\n]+)",
+            body,
         )
-        self.assertIn(pull_command, body)
+        self.assertIsNotNone(pull_step, "fixture job does not pre-pull its images")
+        preloaded_postgres = set(
+            re.findall(
+                r"--image (mirror\.gcr\.io/(?:library/)?postgres:\S+)",
+                pull_step.group("command"),
+            )
+        )
+        fixture_postgres = set(
+            re.findall(r"mirror\.gcr\.io/(?:library/)?postgres:\S+", start_script)
+        )
+        self.assertTrue(fixture_postgres, "fixture does not name a Postgres image")
         self.assertLess(
-            body.index(pull_command), body.index("Test real-server fixtures")
+            body.index(pull_step.group(0)), body.index("Test real-server fixtures")
+        )
+        self.assertTrue(
+            fixture_postgres <= preloaded_postgres,
+            f"fixture Postgres images {sorted(fixture_postgres)} are not all preloaded: "
+            f"{sorted(preloaded_postgres)}",
+        )
+        self.assertIn(
+            "mirror.gcr.io/arigaio/atlas:1.3.0-alpine",
+            pull_step.group("command"),
         )
 
     def test_ci_does_not_reference_deleted_minio_test_dockerfile(self) -> None:
