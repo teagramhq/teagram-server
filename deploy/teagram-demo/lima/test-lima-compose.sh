@@ -308,6 +308,7 @@ compose -f "$LIMA_COMPOSE" --file "$LIMA_HUB_FALLBACK_COMPOSE" \
   --project-name teagram-demo config --format json > "$LIMA_HUB_FALLBACK_JSON"
 if python3 - "$LIMA_JSON" "$LIMA_HUB_FALLBACK_JSON" <<'PY'
 import json
+import re
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as source_file:
@@ -317,6 +318,21 @@ with open(sys.argv[2], encoding="utf-8") as fallback_file:
 source_services = source["services"]
 fallback_services = fallback["services"]
 expected_overrides = {"postgres", "migrate", "turnstile-egress", "haproxy", "edge"}
+
+
+def image_identity(image):
+    match = re.fullmatch(
+        r"(?P<repository>.+)@(?P<digest>sha256:[0-9a-f]{64})", image
+    )
+    if match is None:
+        raise SystemExit(f"Lima fallback image is not digest-pinned: {image}")
+    parts = match.group("repository").split("/")
+    if "." in parts[0] or ":" in parts[0]:
+        parts = parts[1:]
+    parts[-1] = parts[-1].split(":", 1)[0]
+    return "/".join(parts), match.group("digest")
+
+
 if set(fallback_services) != set(source_services):
     raise SystemExit("Lima fallback changed the rendered service set")
 if not expected_overrides.issubset(fallback_services):
@@ -328,8 +344,12 @@ for name, service in source_services.items():
             raise SystemExit(f"Lima fallback changed {name}.{limit}")
     if name not in expected_overrides and service.get("image") != fallback_service.get("image"):
         raise SystemExit(f"Lima fallback changed the non-mirror image for {name}")
-    if name in expected_overrides and not fallback_service["image"].startswith("docker.io/"):
-        raise SystemExit(f"Lima fallback did not select Docker Hub for {name}")
+    if name in expected_overrides:
+        fallback_image = fallback_service["image"]
+        if not fallback_image.startswith("docker.io/"):
+            raise SystemExit(f"Lima fallback did not select Docker Hub for {name}")
+        if image_identity(service["image"]) != image_identity(fallback_image):
+            raise SystemExit(f"Lima fallback changed the repository or digest for {name}")
 PY
 then
   ok 'Lima fallback preserves service set and memory limits'
