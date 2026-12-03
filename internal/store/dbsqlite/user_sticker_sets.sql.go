@@ -1515,8 +1515,8 @@ SELECT id, access_hash
 FROM user_created_sticker_sets
 WHERE is_live = true
   AND (
-      instr(lower(title), lower(sqlite_unescape_like(?1))) > 0
-      OR instr(lower(short_name), lower(sqlite_unescape_like(?1))) > 0
+      instr(sqlite_unicode_lower(title), sqlite_unicode_lower(sqlite_unescape_like(?1))) > 0
+      OR instr(sqlite_unicode_lower(short_name), sqlite_unicode_lower(sqlite_unescape_like(?1))) > 0
   )
 ORDER BY id
 LIMIT 50;
@@ -1555,8 +1555,8 @@ SELECT id, access_hash
 FROM user_created_sticker_sets
 WHERE is_live = true
   AND (
-      instr(lower(title), lower(?1)) > 0
-      OR instr(lower(short_name), lower(?1)) > 0
+      instr(sqlite_unicode_lower(title), sqlite_unicode_lower(?1)) > 0
+      OR instr(sqlite_unicode_lower(short_name), sqlite_unicode_lower(?1)) > 0
   )
 ORDER BY id
 LIMIT 50;

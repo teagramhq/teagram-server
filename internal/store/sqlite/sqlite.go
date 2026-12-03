@@ -969,6 +969,7 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		{"sqlite_blob_from_base64", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobFromBase64},
 		{"sqlite_greatest", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteGreatest},
 		{"sqlite_least", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteLeast},
+		{"sqlite_unicode_lower", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnicodeLower},
 		{"sqlite_unescape_like", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnescapeLike},
 		{"sqlite_blob_byte", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobByte},
 		{"sqlite_now_unix_micros", 0, sqlite3.INNOCUOUS, sqliteNowUnixMicros},
@@ -1198,6 +1199,14 @@ func sqliteUnescapeLike(ctx sqlite3.Context, args ...sqlite3.Value) {
 		unescaped.WriteByte(value[i])
 	}
 	ctx.ResultText(unescaped.String())
+}
+
+func sqliteUnicodeLower(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	ctx.ResultText(strings.ToLower(args[0].Text()))
 }
 
 func sqliteBlobByte(ctx sqlite3.Context, args ...sqlite3.Value) {

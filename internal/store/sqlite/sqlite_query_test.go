@@ -54,6 +54,33 @@ func TestSQLiteEncodedStickerSearchSupportsSeparatorSubstrings(t *testing.T) {
 	}
 }
 
+func TestSQLiteStickerSearchUsesUnicodeCaseFolding(t *testing.T) {
+	db := openStickerQueryTestDB(t)
+	ctx := context.Background()
+	execStickerQueryFixture(t, db, `INSERT INTO users (id, kind) VALUES (1, 'bot')`)
+	execStickerQueryFixture(t, db, `
+		INSERT INTO user_created_sticker_sets (id, access_hash, creator_id, title, short_name, kind, item_count, is_live)
+		VALUES (1, 94, 1, 'Äpfel.+Collection', 'apfelcollection', 'regular', 1, 1)
+	`)
+
+	queries := dbsqlite.New(db)
+	normal, err := queries.UserCreatedStickerSetSearchCandidates(ctx, "äpfel")
+	if err != nil {
+		t.Fatalf("search sticker sets for a Unicode substring: %v", err)
+	}
+	if len(normal) != 1 || normal[0].ID != 1 {
+		t.Fatalf("Unicode sticker search candidates = %#v, want set 1", normal)
+	}
+
+	encoded, err := queries.UserCreatedStickerSetSearchCandidatesByEncodedSubstring(ctx, "äpfel")
+	if err != nil {
+		t.Fatalf("search sticker sets for a Unicode encoded substring: %v", err)
+	}
+	if len(encoded) != 1 || encoded[0].ID != 1 {
+		t.Fatalf("Unicode encoded sticker search candidates = %#v, want set 1", encoded)
+	}
+}
+
 func TestSQLiteBlockedStickerQueryAcceptsByteArrayParameters(t *testing.T) {
 	db := openStickerQueryTestDB(t)
 	ctx := context.Background()
