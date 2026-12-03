@@ -3029,9 +3029,9 @@ jobs:
       - name: Check the committed CSS matches the templates
         run: git diff --exit-code internal/admin/assets/dashboard.css
 
-  # internal/store/db and the SQLite query package and adapter are generated
-  # outputs that are committed, so a branch can edit a file under
-  # internal/store/queries and never run `make sqlc`. That happened
+  # internal/store/db, the SQLite query package and adapter, and the positional
+  # probe test are committed generated outputs, so a branch can edit a SQL
+  # source and never run `make sqlc`. That happened
   # on MAIN-328: a locking invariant written as a query comment never reached
   # the Go file a later author reads, and every check stayed green. The second
   # cost is delayed — the next unrelated `make sqlc` sweeps the stale hunk into
@@ -3039,10 +3039,12 @@ jobs:
   #
   # Local repro:
   #   rm -rf internal/store/db internal/store/dbsqlite \
-  #     internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING
+  #     internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING \
+  #     internal/store/sqlite/positional_parameters_probe_test.go
   #   make sqlc
   #   git status --short internal/store/db internal/store/dbsqlite \
-  #     internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING
+  #     internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING \
+  #     internal/store/sqlite/positional_parameters_probe_test.go
   #
   # No database: sqlc reads the schema from migrations/ statically. The version
   # is whatever tools/go.mod pins, because `make sqlc` builds the binary from
@@ -3065,9 +3067,13 @@ jobs:
       # Emptied first so the check also catches a generated file that no longer
       # has a query behind it; regenerating in place would leave that orphan
       # committed and undetected. This covers both sqlc packages, the adapter,
-      # and the generated PENDING list.
+      # the generated PENDING list, and the test-only positional probe.
       - name: Regenerate query code
-        run: rm -rf internal/store/db internal/store/dbsqlite internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING && make sqlc
+        run: |
+          rm -rf internal/store/db internal/store/dbsqlite \
+            internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING \
+            internal/store/sqlite/positional_parameters_probe_test.go
+          make sqlc
 
       # Regeneration deliberately starts without PENDING so it can also detect
       # orphaned generated methods. Compare the rebuilt query names with the
@@ -3101,8 +3107,12 @@ jobs:
       # that is out of date, and the fix is `make sqlc` and commit the result.
       - name: Check the committed query code matches the queries
         run: |
-          git add --all internal/store/db internal/store/dbsqlite internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING
-          git diff --cached --exit-code internal/store/db internal/store/dbsqlite internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING
+          git add --all internal/store/db internal/store/dbsqlite \
+            internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING \
+            internal/store/sqlite/positional_parameters_probe_test.go
+          git diff --cached --exit-code internal/store/db internal/store/dbsqlite \
+            internal/store/sqlite_adapter_gen.go internal/store/sqlite/PENDING \
+            internal/store/sqlite/positional_parameters_probe_test.go
 
   # Drives the admin dashboard through a real browser (test/e2e/admin.spec.ts).
   # Everything the suite needs is started by Playwright's webServer:
