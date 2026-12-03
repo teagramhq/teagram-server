@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -221,6 +222,60 @@ func TestSQLiteRowsScanIntegerMicrosecondsIntoPostgresTimestamp(t *testing.T) {
 	}
 	if got.Valid {
 		t.Fatalf("NULL timestamp = %#v, want invalid", got)
+	}
+}
+
+func TestSQLiteRowsScanPostgresTimestampInfinities(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "timestamp-infinity-scan.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	for _, test := range []struct {
+		name     string
+		value    int64
+		modifier pgtype.InfinityModifier
+	}{
+		{name: "positive", value: math.MaxInt64, modifier: pgtype.Infinity},
+		{name: "negative", value: math.MinInt64, modifier: pgtype.NegativeInfinity},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var got pgtype.Timestamptz
+			if err := db.QueryRowContext(context.Background(), `SELECT ?`, test.value).Scan(&got); err != nil {
+				t.Fatalf("scan timestamp infinity: %v", err)
+			}
+			if !got.Valid || got.InfinityModifier != test.modifier || !got.Time.IsZero() {
+				t.Fatalf("timestamp infinity = %#v, want valid zero time with modifier %v", got, test.modifier)
+			}
+		})
+	}
+}
+
+func TestSQLiteArgsPreservePostgresTimestampInfinities(t *testing.T) {
+	positive := pgtype.Timestamptz{InfinityModifier: pgtype.Infinity, Valid: true}
+	negative := pgtype.Timestamptz{InfinityModifier: pgtype.NegativeInfinity, Valid: true}
+	got, err := sqliteArgs([]any{
+		positive,
+		&positive,
+		negative,
+		&negative,
+		sql.Named("positive", positive),
+		sql.Named("negative", &negative),
+	})
+	if err != nil {
+		t.Fatalf("sqliteArgs(): %v", err)
+	}
+	want := []any{
+		int64(math.MaxInt64), int64(math.MaxInt64), int64(math.MinInt64), int64(math.MinInt64),
+		sql.Named("positive", int64(math.MaxInt64)), sql.Named("negative", int64(math.MinInt64)),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sqliteArgs() = %#v, want %#v", got, want)
 	}
 }
 

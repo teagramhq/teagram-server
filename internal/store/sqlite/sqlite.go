@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -422,12 +423,19 @@ func (rows *Rows) Scan(dest ...any) error {
 			}
 		}
 		if target.timestamptz != nil {
-			if target.scanner.valid {
-				target.timestamptz.Time = time.UnixMicro(target.scanner.value).UTC()
-				target.timestamptz.Valid = true
-				target.timestamptz.InfinityModifier = pgtype.Finite
-			} else {
+			if !target.scanner.valid {
 				*target.timestamptz = pgtype.Timestamptz{}
+				continue
+			}
+			switch target.scanner.value {
+			case math.MaxInt64:
+				*target.timestamptz = pgtype.Timestamptz{InfinityModifier: pgtype.Infinity, Valid: true}
+			case math.MinInt64:
+				*target.timestamptz = pgtype.Timestamptz{InfinityModifier: pgtype.NegativeInfinity, Valid: true}
+			default:
+				*target.timestamptz = pgtype.Timestamptz{
+					Time: time.UnixMicro(target.scanner.value).UTC(), InfinityModifier: pgtype.Finite, Valid: true,
+				}
 			}
 		}
 	}
@@ -1287,6 +1295,24 @@ func sqliteArgs(args []any) ([]any, error) {
 				} else {
 					converted[i] = sql.Named(value.Name, nil)
 				}
+			case pgtype.Timestamptz:
+				convertedValue, valid := sqliteTimestamptzArgument(timestamp)
+				if valid {
+					converted[i] = sql.Named(value.Name, convertedValue)
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
+			case *pgtype.Timestamptz:
+				if timestamp == nil {
+					converted[i] = sql.Named(value.Name, nil)
+					continue
+				}
+				convertedValue, valid := sqliteTimestamptzArgument(*timestamp)
+				if valid {
+					converted[i] = sql.Named(value.Name, convertedValue)
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
 			case *sql.NullTime:
 				if timestamp != nil && timestamp.Valid {
 					converted[i] = sql.Named(value.Name, timestamp.Time.UTC().UnixMicro())
@@ -1325,14 +1351,20 @@ func sqliteArgs(args []any) ([]any, error) {
 				converted[i] = nil
 			}
 		case pgtype.Timestamptz:
-			if value.Valid {
-				converted[i] = value.Time.UTC().UnixMicro()
+			convertedValue, valid := sqliteTimestamptzArgument(value)
+			if valid {
+				converted[i] = convertedValue
 			} else {
 				converted[i] = nil
 			}
 		case *pgtype.Timestamptz:
-			if value != nil && value.Valid {
-				converted[i] = value.Time.UTC().UnixMicro()
+			if value == nil {
+				converted[i] = nil
+				continue
+			}
+			convertedValue, valid := sqliteTimestamptzArgument(*value)
+			if valid {
+				converted[i] = convertedValue
 			} else {
 				converted[i] = nil
 			}
@@ -1377,6 +1409,20 @@ func sqliteArgs(args []any) ([]any, error) {
 		}
 	}
 	return converted, nil
+}
+
+func sqliteTimestamptzArgument(value pgtype.Timestamptz) (int64, bool) {
+	if !value.Valid {
+		return 0, false
+	}
+	switch value.InfinityModifier {
+	case pgtype.Infinity:
+		return int64(math.MaxInt64), true
+	case pgtype.NegativeInfinity:
+		return int64(math.MinInt64), true
+	default:
+		return value.Time.UTC().UnixMicro(), true
+	}
 }
 
 type jsonSliceScanner[T any] struct {

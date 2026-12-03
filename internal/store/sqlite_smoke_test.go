@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/teagramhq/teagram-server/internal/store/db"
 	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
@@ -114,6 +115,63 @@ func TestSQLiteStoreSendsMessageAndReadsBothHistories(t *testing.T) {
 	}
 	if len(empty) != 0 {
 		t.Fatalf("empty owner/local id arrays returned %+v", empty)
+	}
+}
+
+func TestSQLiteStorePreservesPermanentChannelBan(t *testing.T) {
+	ctx := context.Background()
+	database, err := sqlite.Open(filepath.Join(t.TempDir(), "permanent-ban.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open encrypted SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	pool := &sqliteSmokePool{db: database}
+	s := &Store{
+		pool: pool,
+		q:    newSQLiteQuerier(dbsqlite.New(sqliteSmokeDBQueries{db: database})),
+		queryForDBTX: func(DBTX) Querier {
+			if tx := pool.currentTx(); tx != nil {
+				return newSQLiteQuerier(dbsqlite.New(sqliteSmokeTxQueries{tx: tx}))
+			}
+			return newSQLiteQuerier(dbsqlite.New(sqliteSmokeDBQueries{db: database}))
+		},
+		locker:   sqliteSmokeLocker{},
+		notifier: sqliteSmokeNotifier{},
+		log:      slog.Default(),
+	}
+
+	for _, query := range []string{
+		`INSERT INTO users (id, kind) VALUES (1001, 'bot'), (1002, 'bot')`,
+		`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (2001, 'Permanent ban', 1001, 1)`,
+		`INSERT INTO channel_state (channel_id) VALUES (2001)`,
+		`INSERT INTO channel_participants (channel_id, user_id, role) VALUES (2001, 1001, 2), (2001, 1002, 0)`,
+	} {
+		if _, err := database.ExecContext(ctx, query); err != nil {
+			t.Fatalf("insert permanent-ban fixture: %v", err)
+		}
+	}
+	if err := s.SetChannelBan(ctx, 2001, 1001, 1002, nil, true); err != nil {
+		t.Fatalf("ban member forever: %v", err)
+	}
+
+	participant, err := s.q.ChannelParticipantByUser(ctx, db.ChannelParticipantByUserParams{
+		ChannelID: 2001, UserID: 1002,
+	})
+	if err != nil {
+		t.Fatalf("read banned participant: %v", err)
+	}
+	if !participant.BannedUntil.Valid || participant.BannedUntil.InfinityModifier != pgtype.Infinity {
+		t.Fatalf("banned_until = %#v, want PostgreSQL infinity", participant.BannedUntil)
+	}
+	if _, err := s.q.ChannelParticipantForDelete(ctx, db.ChannelParticipantForDeleteParams{
+		ChannelID: 2001, UserID: 1002,
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("ported delete authorization query error = %v, want no row for permanent ban", err)
 	}
 }
 
