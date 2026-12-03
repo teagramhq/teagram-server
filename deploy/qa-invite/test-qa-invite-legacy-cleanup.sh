@@ -18,7 +18,7 @@ sed -n '/^stop_legacy_services() {/,/^}/p' "$REMOTE" > "$STOP_FUNCTION"
 
 do_up=$(sed -n '/^do_up() {/,/^}/p' "$REMOTE")
 stop_line=$(awk '/stop_legacy_services \|\| fail / { print NR; exit }' <<< "$do_up")
-compose_line=$(awk '/if ! compose up -d --wait \|\| ! reload_qa_tls/ { print NR; exit }' <<< "$do_up")
+compose_line=$(awk '/if ! compose_up -d --wait \|\| ! reload_qa_tls/ { print NR; exit }' <<< "$do_up")
 [[ -n "$stop_line" && -n "$compose_line" ]] || fail 'do_up no longer wires legacy cleanup before the rollout'
 ((stop_line < compose_line)) || fail 'do_up starts Compose before removing the legacy services'
 

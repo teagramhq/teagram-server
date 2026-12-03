@@ -124,6 +124,10 @@ compose() {
     "$@"
 }
 
+compose_up() {
+  compose up --remove-orphans "$@"
+}
+
 prepare_runtime_tmp_dirs() {
   local tls_edge_tmp_dir="$RUNTIME_TMP_DIR/tls-edge"
 
@@ -325,7 +329,7 @@ do_up() {
       fi
       stop_legacy_services || fail 'could not stop the previous QA services after the database backup'
     else
-      compose up -d --wait qa-invite-postgres || {
+      compose_up -d --wait qa-invite-postgres || {
         [[ -z "$previous_ref" ]] || write_env "$previous_ref"
         fail 'Postgres did not become healthy before the safety dump'
       }
@@ -335,7 +339,7 @@ do_up() {
       fi
     fi
   fi
-  if ! compose up -d --wait || ! reload_qa_tls || ! probe_endpoint; then
+  if ! compose_up -d --wait || ! reload_qa_tls || ! probe_endpoint; then
     rollback_failed_up "$previous_ref" "$dump"
     fail 'QA stack rollout or endpoint check failed; previous state restored where possible'
   fi

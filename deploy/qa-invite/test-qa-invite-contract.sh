@@ -14,6 +14,7 @@ REMOTE=$SCRIPT_DIR/remote.sh
 INSTALLER=$REPO_ROOT/deploy/teagram-demo/ops/install-qa-invite-command.sh
 ROLLBACK_TEST=$SCRIPT_DIR/test-qa-invite-rollback.sh
 LEGACY_CLEANUP_TEST=$SCRIPT_DIR/test-qa-invite-legacy-cleanup.sh
+ROOT_PROFILE_UPGRADE_TEST=$SCRIPT_DIR/test-qa-invite-root-profile-upgrade.sh
 ROLLBACK=$SCRIPT_DIR/rollback.sh
 TLS_HELPER=$SCRIPT_DIR/tls.sh
 TLS_TEST=$SCRIPT_DIR/test-qa-invite-tls.sh
@@ -29,11 +30,11 @@ fail() {
   exit 1
 }
 
-for path in "$COMPOSE" "$WORKFLOW" "$BROWSER_WORKFLOW" "$CI_WORKFLOW" "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$TLS_HELPER" "$TLS_TEST" "$NGINX" "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" "$LIVE_SNAPSHOT"; do
+for path in "$COMPOSE" "$WORKFLOW" "$BROWSER_WORKFLOW" "$CI_WORKFLOW" "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$NGINX" "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" "$LIVE_SNAPSHOT"; do
   [[ -f "$path" && ! -L "$path" ]] || fail "missing regular file: $path"
 done
 
-bash -n "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$TLS_HELPER" "$TLS_TEST" "$QA_BROWSER_FLOW" || fail 'shell syntax failed'
+bash -n "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$QA_BROWSER_FLOW" || fail 'shell syntax failed'
 node --check "$QA_BROWSER_RUNNER" || fail 'QA browser runner syntax failed'
 python3 - "$REMOTE" <<'PY'
 import sys
@@ -50,7 +51,7 @@ for expected in (
 start = source.index("do_up() {")
 end = source.index("\n}", start)
 body = source[start:end]
-if body.index("prepare_runtime_tmp_dirs\n") > body.index("compose up"):
+if body.index("prepare_runtime_tmp_dirs\n") > body.index("compose_up"):
     raise SystemExit("remote.sh: QA /tmp directories must be prepared before Compose up")
 PY
 python3 "$REPO_ROOT/.github/scripts/test_real_server_fixture_gate.py" \
@@ -230,6 +231,7 @@ grep -Fq 'compose down --remove-orphans' "$ROLLBACK" || fail 'rollback must stop
 ! grep -Fq 'compose down --remove-orphans || true' "$ROLLBACK" || fail 'up rollback must not ignore Compose shutdown errors'
 bash "$ROLLBACK_TEST" || fail 'up rollback stop-before-restore fixtures failed'
 bash "$LEGACY_CLEANUP_TEST" || fail 'legacy QA services are not stopped before the Compose rollout'
+bash "$ROOT_PROFILE_UPGRADE_TEST" || fail 'root-profile QA upgrade does not remove its orphaned proxy before the edge starts'
 grep -Fq 'verifySilentClientTimeout' "$QA_BROWSER_RUNNER" || fail 'QA browser flow does not exercise the silent-client timeout'
 grep -Fq 'verifyRawBytesRoute' "$QA_BROWSER_RUNNER" || fail 'QA browser flow does not exercise prompt raw MTProto routing'
 grep -Fq 'Buffer.from([0xef, 1, 0, 0, 0])' "$QA_BROWSER_RUNNER" || fail 'QA stream probe does not send an abridged MTProto frame prefix'
