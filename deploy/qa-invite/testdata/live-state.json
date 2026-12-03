@@ -4,7 +4,6 @@
   "workflowRun": 41928140381,
   "projectName": "teagram-qa-invite",
   "activeServices": [
-    "haproxy",
     "postgres",
     "teagramd",
     "tls-edge"

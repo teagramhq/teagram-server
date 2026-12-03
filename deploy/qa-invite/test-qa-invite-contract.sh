@@ -13,6 +13,7 @@ WRITER=$SCRIPT_DIR/qa-account-writer.sh
 REMOTE=$SCRIPT_DIR/remote.sh
 INSTALLER=$REPO_ROOT/deploy/teagram-demo/ops/install-qa-invite-command.sh
 ROLLBACK_TEST=$SCRIPT_DIR/test-qa-invite-rollback.sh
+LEGACY_CLEANUP_TEST=$SCRIPT_DIR/test-qa-invite-legacy-cleanup.sh
 ROLLBACK=$SCRIPT_DIR/rollback.sh
 TLS_HELPER=$SCRIPT_DIR/tls.sh
 TLS_TEST=$SCRIPT_DIR/test-qa-invite-tls.sh
@@ -28,11 +29,11 @@ fail() {
   exit 1
 }
 
-for path in "$COMPOSE" "$WORKFLOW" "$BROWSER_WORKFLOW" "$CI_WORKFLOW" "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$TLS_HELPER" "$TLS_TEST" "$NGINX" "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" "$LIVE_SNAPSHOT"; do
+for path in "$COMPOSE" "$WORKFLOW" "$BROWSER_WORKFLOW" "$CI_WORKFLOW" "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$TLS_HELPER" "$TLS_TEST" "$NGINX" "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" "$LIVE_SNAPSHOT"; do
   [[ -f "$path" && ! -L "$path" ]] || fail "missing regular file: $path"
 done
 
-bash -n "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$TLS_HELPER" "$TLS_TEST" "$QA_BROWSER_FLOW" || fail 'shell syntax failed'
+bash -n "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$TLS_HELPER" "$TLS_TEST" "$QA_BROWSER_FLOW" || fail 'shell syntax failed'
 node --check "$QA_BROWSER_RUNNER" || fail 'QA browser runner syntax failed'
 python3 - "$REMOTE" <<'PY'
 import sys
@@ -92,6 +93,8 @@ grep -Fq '"" 127.0.0.1:2444;' "$NGINX" || fail 'raw MTProto traffic does not use
 grep -Fq 'default 127.0.0.1:8443;' "$NGINX" || fail 'TLS traffic does not use the loopback HTTPS listener'
 grep -Fq 'listen 8444;' "$NGINX" || fail 'QA TLS edge stream listener is missing'
 grep -Fq 'ssl_preread on;' "$NGINX" || fail 'QA TLS edge does not inspect the TLS ClientHello'
+grep -Fq 'access_log /dev/stdout qa_stream;' "$NGINX" || fail 'QA stream connections are not recorded in container logs'
+grep -Fq '$upstream_addr' "$NGINX" || fail 'QA stream connection logs omit the selected upstream'
 stream_listener=$(sed -n '/listen 8444;/,/^  }/p' "$NGINX")
 grep -Fq 'preread_timeout 5s;' <<< "$stream_listener" || fail 'QA TLS and raw MTProto classification timeout must be five seconds'
 grep -Fq 'proxy_protocol on;' "$NGINX" || fail 'QA stream listener does not preserve the peer address to loopback'
@@ -162,6 +165,7 @@ jq -e --arg state "$test_state_dir" --arg web_source /opt/teagram-demo/.state/te
   | $live[0] as $snapshot
   | ($config.name == $snapshot.projectName)
     and ($snapshot.activeServices | length > 0)
+    and (($snapshot.activeServices | index("haproxy")) == null)
     and $config.services["qa-invite-tls-edge"].ports[0].host_ip == $snapshot.bindAddress
     and ($config.services["qa-invite-tls-edge"].ports[0].published | tonumber) == $snapshot.bindPort
     and $config.services["qa-invite-teagramd"].environment.TG_REGISTRATION == $snapshot.registrationMode
@@ -225,6 +229,11 @@ grep -Fq 'compose down --remove-orphans' "$ROLLBACK" || fail 'rollback must stop
 ! grep -Eq 'compose down .*--volumes|compose down .* -v' "$REMOTE" || fail 'down must preserve isolated state'
 ! grep -Fq 'compose down --remove-orphans || true' "$ROLLBACK" || fail 'up rollback must not ignore Compose shutdown errors'
 bash "$ROLLBACK_TEST" || fail 'up rollback stop-before-restore fixtures failed'
+bash "$LEGACY_CLEANUP_TEST" || fail 'legacy QA services are not stopped before the Compose rollout'
+grep -Fq 'verifySilentClientTimeout' "$QA_BROWSER_RUNNER" || fail 'QA browser flow does not exercise the silent-client timeout'
+grep -Fq 'verifyRawBytesRoute' "$QA_BROWSER_RUNNER" || fail 'QA browser flow does not exercise prompt raw MTProto routing'
+grep -Fq 'Buffer.from([0xef, 1, 0, 0, 0])' "$QA_BROWSER_RUNNER" || fail 'QA stream probe does not send an abridged MTProto frame prefix'
+grep -Fq ':2443$' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not assert routing to the raw MTProto service'
 grep -Fq '/home/qa/.qa-accounts-invite' "$WRITER" || fail 'operator credentials are not stored on the QA user'
 grep -Fq "chmod 0600 \"\$temp\"" "$WRITER" || fail 'QA credential file mode is not restricted'
 grep -Fq 'qa-invite\ ([0-9a-f]{40})\ (up)' "$FORCED_COMMAND" || fail 'forced command does not accept only the reviewed up operation'

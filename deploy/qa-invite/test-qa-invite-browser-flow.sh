@@ -281,8 +281,13 @@ QA_INVITE_PROBE_CERT="$TMP_ROOT/outside.crt" \
 QA_INVITE_PROBE_KEY="$TMP_ROOT/outside.key" \
 QA_INVITE_CA_CERT="$TLS_PUBLIC_DIR/ca.crt" \
 QA_INVITE_ADDRESS_PROBE_ID="$ADDRESS_PROBE_ID" \
+QA_INVITE_STREAM_PROBE_FILE="$TMP_ROOT/stream-probes.json" \
 HOME="$TEST_HOME" \
   node "$SCRIPT_DIR/test-qa-invite-browser-flow.cjs" || fail 'trusted browser sign-in or repeated WebSocket flow failed'
+SILENT_SOURCE_PORT=$(jq -er '.silentSourcePort | select(type == "number" and . > 0 and . <= 65535)' "$TMP_ROOT/stream-probes.json") ||
+  fail 'silent client source port was not recorded'
+RAW_SOURCE_PORT=$(jq -er '.rawSourcePort | select(type == "number" and . > 0 and . <= 65535)' "$TMP_ROOT/stream-probes.json") ||
+  fail 'raw MTProto source port was not recorded'
 
 curl --fail --silent --show-error --cacert "$TLS_PUBLIC_DIR/ca.crt" --resolve "$HOST_NAME:443:$HOST_ADDRESS" \
   "https://$HOST_NAME/.well-known/teagramd/client" > "$TMP_ROOT/served-discovery.json" || fail 'trusted TLS discovery request failed'
@@ -305,6 +310,16 @@ TEAGRAMD_CONTAINER=$(compose ps -q qa-invite-teagramd) || fail 'could not inspec
 [[ -n "$TLS_EDGE_CONTAINER" && -n "$TEAGRAMD_CONTAINER" ]] || fail 'QA TLS edge or server container is missing'
 docker logs "$TLS_EDGE_CONTAINER" > "$TMP_ROOT/tls-edge.log" 2>&1 || fail 'could not collect QA edge WebSocket upgrade logs'
 docker logs "$TEAGRAMD_CONTAINER" > "$TMP_ROOT/teagramd.log" 2>&1 || fail 'could not collect QA server address logs'
+if ! awk -v port="$SILENT_SOURCE_PORT" \
+  '$1 ~ (":" port "$") && $2 == "TCP" && $3 == "200" && $7 == "-" && ($6 + 0) >= 4.5 && ($6 + 0) <= 6.5 { found = 1 } END { exit !found }' \
+  "$TMP_ROOT/tls-edge.log"; then
+  fail 'silent client did not close at the five-second classification timeout'
+fi
+if ! awk -v port="$RAW_SOURCE_PORT" \
+  '$1 ~ (":" port "$") && $2 == "TCP" && $3 == "200" && $7 ~ /:2443$/ && ($6 + 0) < 4.5 { found = 1 } END { exit !found }' \
+  "$TMP_ROOT/tls-edge.log"; then
+  fail 'raw MTProto bytes did not reach teagramd:2443 without waiting for the classification timeout'
+fi
 UPGRADES=$(grep -Ec '"GET /apiws HTTP/[0-9.]+" 101([[:space:]]|$)' "$TMP_ROOT/tls-edge.log" || true)
 if [[ ! "$UPGRADES" =~ ^[0-9]+$ ]] || ((UPGRADES < 3)); then
   fail "QA edge accepted only $UPGRADES API WebSocket connections; expected at least three"
