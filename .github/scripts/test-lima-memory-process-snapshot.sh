@@ -1196,7 +1196,12 @@ printf 'anon 2500000\nfile 100000\nkernel 500000\n' >"$runtime_cgroup/memory.sta
 sampled_current=
 sampled_worker_count=
 sampled_attribution=
-for _ in $(seq 200); do
+for _ in $(seq 500); do
+  if [[ -e "$runtime_error" ]]; then
+    cat "$runtime_error" >&2
+    printf 'memory sampler failed while the runtime request was blocked\n' >&2
+    exit 1
+  fi
   if [[ -r "$runtime_prefix-processes" ]]; then
     sampled_current=
     sampled_worker_count=
@@ -1213,6 +1218,7 @@ for _ in $(seq 200); do
 done
 if [[ "$sampled_current" != 3100000 || "$sampled_worker_count" != 3 ||
   "$sampled_attribution" != complete ]]; then
+  [[ ! -r "$runtime_error" ]] || cat "$runtime_error" >&2
   process_snapshot=missing
   if [[ -r "$runtime_prefix-processes" ]]; then
     process_snapshot=$(<"$runtime_prefix-processes")
