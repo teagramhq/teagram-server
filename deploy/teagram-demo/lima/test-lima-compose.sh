@@ -626,13 +626,13 @@ if (
 seed_runner_body = seed_runner.group("body")
 if not (
     0 <= seed_runner_body.find("if watch_seed_postgres")
-    < seed_runner_body.find('return "$status"')
     < seed_runner_body.find('if wait "$seed_pid"')
     < seed_runner_body.find('if ((status != 0))')
     < seed_runner_body.find('report_postgres_seed_container_state "$pg_id"')
     < seed_runner_body.find('report_postgres_seed_log_events "$pg_id" "$seed_started_at"')
+    < seed_runner_body.find('return "$status"')
 ):
-    raise SystemExit("Lima seed watcher must return on a stop error before waiting for demo-seed")
+    raise SystemExit("Lima seed watcher must report Postgres state and logs before returning a seed error")
 cleanup_body = cleanup.group("body")
 if not (
     0 <= cleanup_body.find('kill -KILL "$SEED_PID"')
@@ -854,6 +854,99 @@ SH
 }
 
 run_seed_oom_watch_case
+
+run_seed_runner_oom_report_case() {
+  local fixture=$TMP_DIR/seed-runner-oom report=$TMP_DIR/seed-runner-oom.txt
+  local harness=$TMP_DIR/seed-runner-oom-test.sh output=$TMP_DIR/seed-runner-oom.out
+  mkdir -p "$fixture"
+  printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' > "$fixture/memory.events"
+  printf '0\n' > "$fixture/memory.current"
+  printf 'anon 0\nfile 0\nkernel 0\nshmem 0\n' > "$fixture/memory.stat"
+  : > "$fixture/cgroup.procs"
+  cat > "$fixture/postgres.log" <<'LOG'
+2026-12-03 08:00:28.966 LOG: client backend (PID 244) was terminated by signal 9: Killed
+2026-12-03 08:00:28.966 LOG: terminating any other active server processes
+2026-12-03 08:00:29.002 LOG: all server processes terminated; reinitializing
+LOG
+  cat > "$harness" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fixture=$1
+source_file=$2
+REPORT_FILE=$3
+PROJECT=seed-runner-oom-test
+SEED_PID=
+source "$source_file"
+
+postgres_cgroup_dir() { printf '%s\n' "$fixture"; }
+
+compose() {
+  case ${1:-} in
+    ps) printf 'postgres-container\n' ;;
+    --profile)
+      while [[ ! -e $fixture/seed-killed ]]; do command sleep 0.01; done
+      ;;
+    *) printf 'unexpected compose command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+docker() {
+  case ${1:-} in
+    inspect)
+      case ${3:-} in
+        '{{.State.Status}} {{.State.OOMKilled}} {{.State.ExitCode}}') printf 'running false 0\n' ;;
+        '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}') printf 'running 0 false\n' ;;
+        *) printf 'unexpected inspect format: %s\n' "${3:-}" >&2; return 2 ;;
+      esac
+      ;;
+    logs) cat "$fixture/postgres.log" ;;
+    ps) [[ -e $fixture/seed-killed ]] || printf 'seed-container\n' ;;
+    kill) touch "$fixture/seed-killed" ;;
+    *) printf 'unexpected docker command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+sleep() {
+  if [[ ${1:-} == 2 && ! -e $fixture/oom-injected ]]; then
+    printf 'low 0\nhigh 0\nmax 1\noom 1\noom_kill 1\n' > "$fixture/memory.events.tmp"
+    mv "$fixture/memory.events.tmp" "$fixture/memory.events"
+    touch "$fixture/oom-injected"
+  elif [[ ${1:-} != 1 ]]; then
+    printf 'unexpected sleep: %s\n' "$*" >&2
+    return 2
+  fi
+}
+SH
+  sed -n '/^run_demo_seed() {$/,/^}$/p' "$SCRIPT_DIR/test-startup-memory.sh" >> "$harness"
+  cat >> "$harness" <<'SH'
+
+: > "$REPORT_FILE"
+status=0
+if run_demo_seed initial; then
+  printf 'run_demo_seed unexpectedly accepted a PostgreSQL cgroup OOM kill\n' >&2
+  exit 1
+else
+  status=$?
+fi
+[[ $status == 1 ]] || { printf 'run_demo_seed exited %s instead of 1\n' "$status" >&2; exit 1; }
+[[ -e $fixture/seed-killed ]] || { printf 'run_demo_seed did not stop demo-seed\n' >&2; exit 1; }
+grep -Fq 'seed-postgres-container-state status=running exit=0 OOMKilled=false' "$REPORT_FILE" \
+  || { printf 'failed seed report omitted Docker container OOMKilled state\n' >&2; exit 1; }
+grep -Fq 'seed-postgres-backend-sigkill pid=244' "$REPORT_FILE" \
+  || { printf 'failed seed report omitted the backend SIGKILL pid\n' >&2; exit 1; }
+wait "$SEED_PID"
+SH
+  chmod 755 "$harness"
+  if bash "$harness" "$fixture" "$SCRIPT_DIR/seed-memory-watch.sh" "$report" > "$output" 2>&1; then
+    ok 'Lima seed runner reports PostgreSQL state and backend logs before returning on cgroup OOM'
+  else
+    not_ok 'Lima seed runner reports PostgreSQL state and backend logs before returning on cgroup OOM'
+    cat "$output" >&2
+    [[ ! -f $report ]] || cat "$report" >&2
+  fi
+}
+
+run_seed_runner_oom_report_case
 
 run_seed_postgres_stop_case() {
   local fixture=$TMP_DIR/seed-watch-postgres-stop report=$TMP_DIR/seed-watch-postgres-stop.txt

@@ -549,19 +549,15 @@ run_demo_seed() {
   seed_pid=$!
   SEED_PID=$seed_pid
   if watch_seed_postgres "$seed_pid" "$started" "$cgroup" "$pg_id" "$oom_kill_start"; then
-    :
-  else
-    status=$?
-    printf 'Failed demo-seed phase=%s elapsed_seconds=%s exit=%s\n' \
-      "$phase" "$((SECONDS - started))" "$status" | tee -a "$REPORT_FILE"
-    return "$status"
-  fi
-  if wait "$seed_pid"; then
-    status=0
+    if wait "$seed_pid"; then
+      status=0
+    else
+      status=$?
+    fi
+    SEED_PID=
   else
     status=$?
   fi
-  SEED_PID=
   if ((status != 0)); then
     if ! report_postgres_seed_container_state "$pg_id"; then
       printf 'could not report PostgreSQL container state after failed demo-seed phase=%s\n' \

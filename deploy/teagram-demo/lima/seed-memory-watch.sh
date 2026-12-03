@@ -64,6 +64,8 @@ report_postgres_seed_container_state() {
     printf 'PostgreSQL container state was not canonical after failed demo-seed\n' >&2
     return 1
   }
+  printf 'seed-postgres-container-state status=%s exit=%s OOMKilled=%s\n' \
+    "$status" "$exit_code" "$oom_killed" | tee -a "$REPORT_FILE"
   if [[ $status != running ]]; then
     printf 'seed-postgres-container-stopped status=%s exit=%s OOMKilled=%s\n' \
       "$status" "$exit_code" "$oom_killed" | tee -a "$REPORT_FILE"

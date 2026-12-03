@@ -4399,7 +4399,6 @@ jobs:
           [ -e .env ] || exit 0
           docker compose down -v
 
-
   test-photo-worker:
     name: 'test: photo-worker (${{ matrix.arch }})'
     needs:
