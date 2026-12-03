@@ -1210,8 +1210,8 @@ prepare_runtime_memory_fixture() {
     oom_kill=0
     if [[ $scenario == runtime-oom-kill && $service == haproxy ]]; then
       oom_kill=1
-    elif [[ $scenario == runtime-over-cap && $service == edge ]]; then
-      peak=$((limit + 1))
+    elif [[ $scenario == runtime-transient-over-limit && $service == postgres ]]; then
+      peak=$((limit + 4096))
     elif [[ $scenario == runtime-low-headroom && $service == edge ]]; then
       anon=$((limit - 2097151 - kernel - shmem))
     elif [[ $scenario == runtime-cache-filled-peak && ( $service == postgres || $service == haproxy ) ]]; then
@@ -1394,6 +1394,15 @@ run_verify_runtime_case() {
       not_ok 'verify-runtime includes anon, kernel, and shmem in cache-filled cgroup headroom'
       cat "$output" >&2
     fi
+  elif [[ $scenario == runtime-transient-over-limit ]]; then
+    if ((status == 0)) \
+      && grep -Fq 'peak=51384320 bytes unreclaimable=22478848 bytes limit=51380224 bytes headroom=28901376 bytes' "$output" \
+      && grep -Fq 'Lima runtime memory check passed scenario=runtime-test' "$output"; then
+      ok 'verify-runtime accepts transient memory.max overshoot with sufficient headroom'
+    else
+      not_ok 'verify-runtime accepts transient memory.max overshoot with sufficient headroom'
+      cat "$output" >&2
+    fi
   elif [[ $scenario == runtime-delayed-start ]]; then
     if ((status == 0)) && grep -Fq 'PASS runtime-readiness' "$output" \
       && [[ $(<"$RUNTIME_FIXTURE/inspect-count-migrate") -ge 3 ]] \
@@ -1552,7 +1561,7 @@ run_verify_runtime_case runtime-stalled-final-inspection 'FAIL teagramd: docker 
 run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
 run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
 run_verify_runtime_case runtime-cgroup-limit-mismatch 'FAIL edge: cgroup limit=6291455 bytes does not match Compose limit=6291456 bytes'
-run_verify_runtime_case runtime-over-cap 'FAIL edge: memory.peak=6291457 bytes exceeds memory.max=6291456 bytes'
+run_verify_runtime_case runtime-transient-over-limit ''
 run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
 run_verify_runtime_case runtime-cache-filled-peak ''
 run_verify_runtime_case runtime-low-memavailable 'FAIL host-memory: MemAvailable=102399 KiB' 102399
