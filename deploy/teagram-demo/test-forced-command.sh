@@ -34,7 +34,8 @@ export GIT_CONFIG_VALUE_0="$REPO_ROOT"
 git clone --bare --shared --quiet "$REPO_ROOT" "$TEST_ORIGIN"
 git --git-dir "$TEST_ORIGIN" update-ref refs/heads/main "$TARGET_SHA"
 git clone --quiet "$TEST_ORIGIN" "$TEST_REPO"
-git -C "$TEST_REPO" checkout --quiet --detach "$PREVIOUS_SHA"
+# Keep the wrapper and the demo-common helper it sources on the same revision.
+git -C "$TEST_REPO" checkout --quiet --detach "$TARGET_SHA"
 
 mkdir -p "$TEST_REPO/.state/teagram-demo"
 if [[ "$ROOTLESS_FIXTURE" == true ]]; then
@@ -84,7 +85,7 @@ SH
 chmod 0755 "$GIT_SHIM_DIR/git"
 
 before=$(git -C "$TEST_REPO" rev-parse HEAD)
-[[ "$before" == "$PREVIOUS_SHA" ]]
+[[ "$before" == "$TARGET_SHA" ]]
 output=''
 status=0
 if output=$(PATH="$GIT_SHIM_DIR:$PATH" \
