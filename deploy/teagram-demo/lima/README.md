@@ -201,7 +201,8 @@ During the seed, `memory.events` reached `max=413` while `oom=0` and
 pressure, but it does not identify what sent signal 9 or prove that this caused
 the `0b510382` timeout, whose job emitted no PostgreSQL or seed error logs. A
 cap-pressure backend failure remains a plausible cause, not an established one.
-The diagnostic artifact is `lima-seed-diagnostic-49m`. In run 47024405346,
+The `lima-seed-diagnostic-49m` artifact contains the cgroup samples; the
+backend signal and recovery messages are in the linked job log. In run 47024405346,
 healthy initial and reseed calls completed in 49 seconds and 45 seconds. The
 49 MiB diagnostic gate accepts either a recorded cgroup OOM kill or a backend
 SIGKILL followed by postmaster recovery while the cgroup limit is being hit,
