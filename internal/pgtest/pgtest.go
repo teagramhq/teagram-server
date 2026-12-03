@@ -126,7 +126,7 @@ func setup() {
 		errSetup = err
 		return
 	}
-	templateName = templatePrefix + schemaHash(migrations)
+	templateName = templatePrefix + "collate_c_" + schemaHash(migrations)
 	errSetup = ensureTemplate(ctx)
 }
 
@@ -263,7 +263,7 @@ func ensureTemplate(ctx context.Context) (retErr error) {
 	if _, err := conn.Exec(ctx, `DROP DATABASE IF EXISTS `+building+` WITH (FORCE)`); err != nil {
 		return fmt.Errorf("drop stale building: %w", err)
 	}
-	if _, err := conn.Exec(ctx, `CREATE DATABASE `+building); err != nil {
+	if _, err := conn.Exec(ctx, `CREATE DATABASE `+building+` TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C'`); err != nil {
 		return fmt.Errorf("create building: %w", err)
 	}
 	defer func() {

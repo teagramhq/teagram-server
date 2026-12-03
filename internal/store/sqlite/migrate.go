@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	sqldriver "database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,17 +14,19 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	sqlite3 "github.com/ncruces/go-sqlite3"
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
 
 type migrationSource struct {
-	version string
-	order   uint64
-	name    string
-	sql     []byte
-	hash    string
+	version            string
+	order              uint64
+	name               string
+	sql                []byte
+	hash               string
+	disableForeignKeys bool
 }
 
 func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
@@ -74,21 +77,35 @@ func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
 		if _, ok := applied[file.order]; ok {
 			continue
 		}
+		disableForeignKeys, err := migrationDisablesForeignKeys(file.sql)
+		if err != nil {
+			return fmt.Errorf("sqlite: read embedded migration %q: %w", file.name, err)
+		}
+		file.disableForeignKeys = disableForeignKeys
 
 		conn, err := db.Conn(ctx)
 		if err != nil {
 			return fmt.Errorf("sqlite: begin migration %s: %w", file.version, err)
 		}
+		if file.disableForeignKeys {
+			if err := setMigrationForeignKeys(ctx, conn, false); err != nil {
+				return errors.Join(fmt.Errorf("sqlite: disable foreign keys for migration %s: %w", file.version, err), closeMigrationConnection(conn))
+			}
+		}
 		// Pool acquisition above is cancelable; the transaction must not auto-rollback while its authorizer is installed.
 		tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
 		if err != nil {
-			return errors.Join(fmt.Errorf("sqlite: begin migration %s: %w", file.version, err), conn.Close())
+			return errors.Join(fmt.Errorf("sqlite: begin migration %s: %w", file.version, err), closeMigrationConnection(conn))
 		}
-		if err := setMigrationTransactionControlAuthorizer(conn, true); err != nil {
+		var dropTableRejected atomic.Bool
+		if err := setMigrationAuthorizer(conn, true, !file.disableForeignKeys, &dropTableRejected); err != nil {
 			return rollbackMigration(conn, tx, fmt.Errorf("sqlite: protect migration %s transaction: %w", file.version, err))
 		}
 		_, applyErr := tx.ExecContext(ctx, string(file.sql))
-		authorizerErr := setMigrationTransactionControlAuthorizer(conn, false)
+		if dropTableRejected.Load() {
+			applyErr = errors.Join(applyErr, fmt.Errorf("DROP TABLE requires the exact first-line %q directive", migrationForeignKeysOffDirective))
+		}
+		authorizerErr := setMigrationAuthorizer(conn, false, false, nil)
 		if applyErr != nil || authorizerErr != nil {
 			var cause error
 			if applyErr != nil {
@@ -114,30 +131,118 @@ func commitMigration(ctx context.Context, conn *sql.Conn, tx *sql.Tx, version st
 	if err := ctx.Err(); err != nil {
 		return rollbackMigration(conn, tx, fmt.Errorf("sqlite: commit migration %s: %w", version, err))
 	}
-	if err := tx.Commit(); err != nil {
-		return errors.Join(fmt.Errorf("sqlite: commit migration %s: %w", version, err), conn.Close())
+	if err := validateMigrationServerAdministrationGuard(ctx, tx); err != nil {
+		return rollbackMigration(conn, tx, fmt.Errorf("sqlite: validate migration %s server-administration election: %w", version, err))
 	}
-	if err := conn.Close(); err != nil {
+	if err := validateMigrationForeignKeys(ctx, tx); err != nil {
+		return rollbackMigration(conn, tx, fmt.Errorf("sqlite: validate migration %s foreign keys: %w", version, err))
+	}
+	if err := tx.Commit(); err != nil {
+		return errors.Join(fmt.Errorf("sqlite: commit migration %s: %w", version, err), closeMigrationConnection(conn))
+	}
+	if err := closeMigrationConnection(conn); err != nil {
 		return fmt.Errorf("sqlite: close connection after migration %s: %w", version, err)
 	}
 	return nil
 }
 
-func rollbackMigration(conn *sql.Conn, tx *sql.Tx, cause error) error {
-	return errors.Join(cause, tx.Rollback(), conn.Close())
+func validateMigrationForeignKeys(ctx context.Context, tx *sql.Tx) (resultErr error) {
+	rows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return fmt.Errorf("sqlite: run foreign-key check: %w", err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("sqlite: close foreign-key check rows: %w", err))
+		}
+	}()
+
+	if rows.Next() {
+		var table, parent string
+		var rowID sql.NullInt64
+		var constraint int
+		if err := rows.Scan(&table, &rowID, &parent, &constraint); err != nil {
+			return fmt.Errorf("sqlite: read foreign-key check result: %w", err)
+		}
+		location := "WITHOUT ROWID table"
+		if rowID.Valid {
+			location = "row " + strconv.FormatInt(rowID.Int64, 10)
+		}
+		return fmt.Errorf("foreign-key violation in table %q %s references %q (constraint %d)", table, location, parent, constraint)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("sqlite: read foreign-key check results: %w", err)
+	}
+	return nil
 }
 
-func setMigrationTransactionControlAuthorizer(conn *sql.Conn, reject bool) error {
+func setMigrationForeignKeys(ctx context.Context, conn *sql.Conn, enabled bool) error {
+	pragma := "OFF"
+	want := 0
+	if enabled {
+		pragma = "ON"
+		want = 1
+	}
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys="+pragma); err != nil {
+		return err
+	}
+	var got int
+	if err := conn.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&got); err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("foreign_keys = %d, want %d", got, want)
+	}
+	return nil
+}
+
+func closeMigrationConnection(conn *sql.Conn) error {
+	if err := setMigrationForeignKeys(context.Background(), conn, true); err != nil {
+		// A connection whose pragma state cannot be restored must not return to the pool.
+		discardErr := conn.Raw(func(any) error { return sqldriver.ErrBadConn })
+		if discardErr != nil && !errors.Is(discardErr, sqldriver.ErrBadConn) {
+			err = errors.Join(err, fmt.Errorf("sqlite: discard migration connection: %w", discardErr))
+		}
+		return errors.Join(fmt.Errorf("sqlite: restore migration foreign-key enforcement: %w", err), conn.Close())
+	}
+	return conn.Close()
+}
+
+func validateMigrationServerAdministrationGuard(ctx context.Context, tx *sql.Tx) error {
+	var guardTableExists bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM sqlite_schema
+			WHERE type = 'table' AND name = '_sqlite_human_user_guard'
+		)
+	`).Scan(&guardTableExists); err != nil {
+		return fmt.Errorf("sqlite: detect migration server-administration guard: %w", err)
+	}
+	if !guardTableExists {
+		return nil
+	}
+	return validateServerAdministrationGuard(ctx, tx)
+}
+
+func rollbackMigration(conn *sql.Conn, tx *sql.Tx, cause error) error {
+	return errors.Join(cause, tx.Rollback(), closeMigrationConnection(conn))
+}
+
+func setMigrationAuthorizer(conn *sql.Conn, rejectTransactionControl, rejectTableDrops bool, dropTableRejected *atomic.Bool) error {
 	return conn.Raw(func(driverConn any) error {
 		sqliteConn, ok := driverConn.(sqlite3driver.Conn)
 		if !ok {
 			return fmt.Errorf("sqlite: unexpected migration driver connection type %T", driverConn)
 		}
-		if !reject {
+		if !rejectTransactionControl && !rejectTableDrops {
 			return sqliteConn.Raw().SetAuthorizer(nil)
 		}
 		return sqliteConn.Raw().SetAuthorizer(func(action sqlite3.AuthorizerActionCode, _, _, _, _ string) sqlite3.AuthorizerReturnCode {
-			if action == sqlite3.AUTH_TRANSACTION || action == sqlite3.AUTH_SAVEPOINT {
+			if rejectTableDrops && action == sqlite3.AUTH_DROP_TABLE {
+				dropTableRejected.Store(true)
+				return sqlite3.AUTH_DENY
+			}
+			if rejectTransactionControl && (action == sqlite3.AUTH_TRANSACTION || action == sqlite3.AUTH_SAVEPOINT) {
 				return sqlite3.AUTH_DENY
 			}
 			return sqlite3.AUTH_OK
@@ -223,4 +328,38 @@ func readMigrations(fsys fs.FS) ([]migrationSource, error) {
 		}
 	}
 	return files, nil
+}
+
+const migrationForeignKeysOffDirective = "-- teagram: foreign-keys=off"
+
+func migrationDisablesForeignKeys(contents []byte) (bool, error) {
+	lines := strings.Split(string(contents), "\n")
+	disabled := false
+	for index, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		comment := strings.TrimLeft(line, " \t")
+		comment = strings.TrimPrefix(comment, "\ufeff")
+		comment = strings.TrimLeft(comment, " \t")
+		if !strings.HasPrefix(comment, "--") {
+			continue
+		}
+		marker := strings.ToLower(strings.TrimLeft(comment[2:], " \t"))
+		if !strings.HasPrefix(marker, "teagram") {
+			continue
+		}
+		if len(marker) > len("teagram") {
+			next := marker[len("teagram")]
+			if next >= 'a' && next <= 'z' || next >= '0' && next <= '9' {
+				continue
+			}
+		}
+		if index != 0 {
+			return false, fmt.Errorf("teagram migration directive must be on the first line (found on line %d)", index+1)
+		}
+		if line != migrationForeignKeysOffDirective {
+			return false, fmt.Errorf("unsupported or malformed teagram migration directive %q", line)
+		}
+		disabled = true
+	}
+	return disabled, nil
 }
