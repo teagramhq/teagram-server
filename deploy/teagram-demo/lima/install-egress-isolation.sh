@@ -692,7 +692,7 @@ stack_start_locked() {
   if [[ -n $active_image_ref ]]; then
     stack_reconcile_locked
   else
-    compose_stack "$active_image_ref" up -d --no-build \
+    compose_stack "$active_image_ref" up -d --no-build --remove-orphans \
       || fail 'cannot start the Lima demo stack after applying its egress rules'
   fi
   stack_lock_release
@@ -738,6 +738,19 @@ stack_lock_release() {
   fi
 }
 
+remove_legacy_squid_containers() {
+  local container_ids
+  local -a containers=()
+  container_ids=$(docker ps --all --quiet \
+    --filter label=com.docker.compose.project=teagram-demo \
+    --filter label=com.docker.compose.service=turnstile-egress) \
+    || fail 'cannot inspect legacy Lima Squid containers'
+  [[ -n $container_ids ]] || return 0
+  mapfile -t containers <<<"$container_ids"
+  docker rm --force "${containers[@]}" >/dev/null \
+    || fail 'cannot remove legacy Lima Squid containers'
+}
+
 stack_reconcile_locked() {
   local active_image_ref running_services service
   local -a running_services_list=()
@@ -747,6 +760,7 @@ stack_reconcile_locked() {
 
   active_image_ref=$(active_release_image_ref) \
     || fail 'cannot read the validated active Lima release'
+  remove_legacy_squid_containers
   running_services=$(compose_stack "$active_image_ref" ps --status running --services) \
     || fail 'cannot inspect running Lima demo services'
   mapfile -t running_services_list <<<"$running_services"

@@ -1302,6 +1302,58 @@ stack_supervise
                                 f"{chain} lost its active staged hook for {subnet}",
                             )
 
+    def test_stack_reconciler_removes_legacy_squid_by_compose_labels(self) -> None:
+        shell = r'''
+source "$1"
+active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+docker() {
+  printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  if [[ "$1" == ps ]]; then
+    printf '%s\n' "$TEAGRAM_TEST_LEGACY_CONTAINER_IDS"
+  elif [[ "$1" == rm && "$2" == --force ]]; then
+    return 0
+  else
+    return 2
+  fi
+}
+compose_stack() {
+  local image_ref=$1
+  shift
+  [[ "$1" == ps ]] || return 2
+  printf 'postgres\nteagramd\nhaproxy\nedge\ncloudflared\n'
+  printf 'compose:%s:%s\n' "$image_ref" "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+}
+stack_lock_release() { :; }
+stack_reconcile_locked
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            log = pathlib.Path(directory) / "reconcile.log"
+            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+            env["TEAGRAM_TEST_LEGACY_CONTAINER_IDS"] = "legacy-squid-1\nlegacy-squid-2"
+
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-stack-reconcile", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [
+                    "docker:ps --all --quiet --filter "
+                    "label=com.docker.compose.project=teagram-demo --filter "
+                    "label=com.docker.compose.service=turnstile-egress",
+                    "docker:rm --force legacy-squid-1 legacy-squid-2",
+                    f"compose:{active_ref}:ps --status running --services",
+                ],
+            )
+
     def test_stack_reconciler_recovers_missing_services_and_leaves_migrate_stopped(
         self,
     ) -> None:
@@ -1643,7 +1695,7 @@ stack_start_locked
                 [
                     "compose::create --no-build",
                     "firewall",
-                    "compose::up -d --no-build",
+                    "compose::up -d --no-build --remove-orphans",
                 ],
             )
 
