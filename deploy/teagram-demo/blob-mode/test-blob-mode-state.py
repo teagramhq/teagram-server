@@ -825,6 +825,48 @@ class BlobModeStateTests(unittest.TestCase):
         with self.assertRaises(blob_mode.Reject):
             blob_mode.compose_runtime_services({"teagramd-bootstrap": {}, "teagramd-seed": {}})
 
+    def test_lima_blob_bind_source_rejects_non_runtime_blob_mounts(self) -> None:
+        runtime_mount = {
+            "type": "bind", "source": "/srv/teagram-blobs",
+            "target": blob_mode.BLOB_TARGET, "read_only": False,
+        }
+        cases = (
+            (
+                "different helper bind source",
+                {
+                    "type": "bind", "source": "/srv/other-blobs",
+                    "target": blob_mode.BLOB_TARGET, "read_only": False,
+                },
+                "compose-blob-bind",
+            ),
+            (
+                "mixed helper volume",
+                {
+                    "type": "volume", "source": "tgblobs",
+                    "target": blob_mode.BLOB_TARGET, "read_only": False,
+                },
+                "compose-blob-mount",
+            ),
+            (
+                "read-only helper bind",
+                {
+                    "type": "bind", "source": "/srv/teagram-blobs",
+                    "target": blob_mode.BLOB_TARGET, "read_only": True,
+                },
+                "compose-blob-mount",
+            ),
+        )
+        for label, helper_mount, reason in cases:
+            with self.subTest(case=label):
+                compose = {
+                    "services": {
+                        "teagramd": {"volumes": [runtime_mount]},
+                        "blob-helper": {"volumes": [helper_mount]},
+                    },
+                    "volumes": {},
+                }
+                self.assert_rejects(lambda: blob_mode.resolved_volumes(compose), reason)
+
     def test_initial_local_environment_ignores_only_disabled_public_websocket_defaults(self) -> None:
         baseline = {
             "TG_RSA_KEY_PATH": blob_mode.IMAGE_ENV_DEFAULTS["TG_RSA_KEY_PATH"],

@@ -360,7 +360,7 @@ def lima_blob_bind_source(compose: dict[str, object]) -> str | None:
     if not isinstance(services, dict):
         reject("compose-shape")
     mounts = []
-    for name in sorted(compose_runtime_services(services)):
+    for name in sorted(services):
         service = services.get(name)
         if not isinstance(service, dict):
             reject("compose-service")
