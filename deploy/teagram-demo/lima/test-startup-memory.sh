@@ -55,6 +55,9 @@ compose() {
     --file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.yaml"
     --file "$TMP_DIR/override.yaml"
   )
+  if [[ -f $TMP_DIR/probe-override.yaml ]]; then
+    compose_files+=(--file "$TMP_DIR/probe-override.yaml")
+  fi
   if [[ -f $TMP_DIR/seed-override.yaml ]]; then
     compose_args+=(--file "$TMP_DIR/seed-override.yaml")
   fi
@@ -478,7 +481,24 @@ YAML
   compose config --quiet
 }
 
+# Measurement only: runs postgres under a larger cap so the seed's real need is
+# reported instead of an OOM kill. The Compose file keeps the 200 MiB budget.
+raise_postgres_cap_for_probe() {
+  [[ -n ${LIMA_PROBE_POSTGRES_LIMIT:-} ]] || return 0
+  [[ $LIMA_PROBE_POSTGRES_LIMIT =~ ^[1-9][0-9]*m$ ]] || return 1
+  cat > "$TMP_DIR/probe-override.yaml" <<YAML
+services:
+  postgres:
+    mem_limit: $LIMA_PROBE_POSTGRES_LIMIT
+    memswap_limit: $LIMA_PROBE_POSTGRES_LIMIT
+YAML
+  printf 'Probe: postgres runs under a %s cap for this measurement\n' \
+    "$LIMA_PROBE_POSTGRES_LIMIT" | tee -a "$REPORT_FILE"
+  compose up --detach --no-deps --force-recreate --wait --wait-timeout 240 postgres
+}
+
 activate_seed_server() {
+  raise_postgres_cap_for_probe
   compose up --detach --no-deps --force-recreate --wait --wait-timeout 240 teagramd
   compose exec -T teagramd /usr/local/bin/teagramd client-config \
     > "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
