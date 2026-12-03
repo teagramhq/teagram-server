@@ -1628,6 +1628,50 @@ ALTER TABLE parents_new RENAME TO parents;
 	}
 }
 
+func TestMigratorAllowsDropTableMentionsInCommentsAndStrings(t *testing.T) {
+	migrations := migrationFS(
+		migration("000001_schema.sql", `
+CREATE TABLE parents (id INTEGER PRIMARY KEY);
+CREATE TABLE children (
+	id INTEGER PRIMARY KEY,
+	parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE
+);
+INSERT INTO parents(id) VALUES (1);
+INSERT INTO children(id, parent_id) VALUES (1, 1);
+`),
+		migration("000002_notes.sql", `
+-- DROP TABLE parents is mentioned here, but this migration keeps the table.
+CREATE TABLE migration_notes (
+	message TEXT NOT NULL DEFAULT 'DROP TABLE parents'
+);
+INSERT INTO migration_notes DEFAULT VALUES;
+`),
+	)
+	h, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "store.db"), testKey(), Options{}, migrations)
+	if err != nil {
+		t.Fatalf("open database with DROP TABLE mentions in comments and strings: %v", err)
+	}
+	defer closeTestDB(t, h)
+
+	if got := pragmaInt(t, h.writer, "foreign_keys"); got != 1 {
+		t.Fatalf("foreign_keys after migration = %d, want 1", got)
+	}
+	var childCount int
+	if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM children`).Scan(&childCount); err != nil {
+		t.Fatalf("count children after mention-only migration: %v", err)
+	}
+	if childCount != 1 {
+		t.Fatalf("child count after mention-only migration = %d, want 1", childCount)
+	}
+	var message string
+	if err := h.QueryRowContext(context.Background(), `SELECT message FROM migration_notes`).Scan(&message); err != nil {
+		t.Fatalf("read migration note: %v", err)
+	}
+	if message != "DROP TABLE parents" {
+		t.Fatalf("migration note = %q, want literal DROP TABLE mention", message)
+	}
+}
+
 func TestMigratorKeepsForeignKeyActionsEnabledForOrdinaryMigrations(t *testing.T) {
 	migrations := migrationFS(
 		migration("000001_create_parent.sql", `

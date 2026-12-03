@@ -189,6 +189,11 @@ func TestPostgresMigrationCoverageGate(t *testing.T) {
 			postgres: "CREATE INDEX baseline_value_idx ON baseline USING gin (value);",
 			sqlite:   "THIS IS NOT SQLITE SQL;",
 		},
+		{
+			name:     "paired migration with Teagram PostgreSQL header is skipped",
+			postgres: "-- Teagram migration notes\nCREATE INDEX baseline_value_idx ON baseline USING gin (value);",
+			sqlite:   "ALTER TABLE baseline ADD COLUMN extra TEXT;",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

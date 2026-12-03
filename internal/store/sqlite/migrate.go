@@ -10,11 +10,11 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	sqlite3 "github.com/ncruces/go-sqlite3"
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
@@ -33,11 +33,6 @@ func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
 	files, err := readMigrations(migrations)
 	if err != nil {
 		return fmt.Errorf("sqlite: read embedded migrations: %w", err)
-	}
-	for _, file := range files {
-		if migrationDropsTable(file.sql) && !file.disableForeignKeys {
-			return fmt.Errorf("sqlite: migration %s contains DROP TABLE without the exact first-line %q directive", file.version, migrationForeignKeysOffDirective)
-		}
 	}
 	if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (version TEXT PRIMARY KEY NOT NULL, sha256 TEXT NOT NULL)`, migrationMetadataTable)); err != nil {
 		return fmt.Errorf("sqlite: create migration metadata table: %w", err)
@@ -82,6 +77,11 @@ func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
 		if _, ok := applied[file.order]; ok {
 			continue
 		}
+		disableForeignKeys, err := migrationDisablesForeignKeys(file.sql)
+		if err != nil {
+			return fmt.Errorf("sqlite: read embedded migration %q: %w", file.name, err)
+		}
+		file.disableForeignKeys = disableForeignKeys
 
 		conn, err := db.Conn(ctx)
 		if err != nil {
@@ -97,11 +97,15 @@ func migrate(ctx context.Context, db *sql.DB, migrations fs.FS) error {
 		if err != nil {
 			return errors.Join(fmt.Errorf("sqlite: begin migration %s: %w", file.version, err), closeMigrationConnection(conn))
 		}
-		if err := setMigrationTransactionControlAuthorizer(conn, true); err != nil {
+		var dropTableRejected atomic.Bool
+		if err := setMigrationAuthorizer(conn, true, !file.disableForeignKeys, &dropTableRejected); err != nil {
 			return rollbackMigration(conn, tx, fmt.Errorf("sqlite: protect migration %s transaction: %w", file.version, err))
 		}
 		_, applyErr := tx.ExecContext(ctx, string(file.sql))
-		authorizerErr := setMigrationTransactionControlAuthorizer(conn, false)
+		if dropTableRejected.Load() {
+			applyErr = errors.Join(applyErr, fmt.Errorf("DROP TABLE requires the exact first-line %q directive", migrationForeignKeysOffDirective))
+		}
+		authorizerErr := setMigrationAuthorizer(conn, false, false, nil)
 		if applyErr != nil || authorizerErr != nil {
 			var cause error
 			if applyErr != nil {
@@ -224,17 +228,21 @@ func rollbackMigration(conn *sql.Conn, tx *sql.Tx, cause error) error {
 	return errors.Join(cause, tx.Rollback(), closeMigrationConnection(conn))
 }
 
-func setMigrationTransactionControlAuthorizer(conn *sql.Conn, reject bool) error {
+func setMigrationAuthorizer(conn *sql.Conn, rejectTransactionControl, rejectTableDrops bool, dropTableRejected *atomic.Bool) error {
 	return conn.Raw(func(driverConn any) error {
 		sqliteConn, ok := driverConn.(sqlite3driver.Conn)
 		if !ok {
 			return fmt.Errorf("sqlite: unexpected migration driver connection type %T", driverConn)
 		}
-		if !reject {
+		if !rejectTransactionControl && !rejectTableDrops {
 			return sqliteConn.Raw().SetAuthorizer(nil)
 		}
 		return sqliteConn.Raw().SetAuthorizer(func(action sqlite3.AuthorizerActionCode, _, _, _, _ string) sqlite3.AuthorizerReturnCode {
-			if action == sqlite3.AUTH_TRANSACTION || action == sqlite3.AUTH_SAVEPOINT {
+			if rejectTableDrops && action == sqlite3.AUTH_DROP_TABLE {
+				dropTableRejected.Store(true)
+				return sqlite3.AUTH_DENY
+			}
+			if rejectTransactionControl && (action == sqlite3.AUTH_TRANSACTION || action == sqlite3.AUTH_SAVEPOINT) {
 				return sqlite3.AUTH_DENY
 			}
 			return sqlite3.AUTH_OK
@@ -298,18 +306,13 @@ func readMigrations(fsys fs.FS) ([]migrationSource, error) {
 		if err != nil {
 			return fmt.Errorf("read %q: %w", name, err)
 		}
-		disableForeignKeys, err := migrationDisablesForeignKeys(contents)
-		if err != nil {
-			return fmt.Errorf("migration %q: %w", name, err)
-		}
 		hash := sha256.Sum256(contents)
 		files = append(files, migrationSource{
-			version:            version,
-			order:              order,
-			name:               name,
-			sql:                contents,
-			hash:               hex.EncodeToString(hash[:]),
-			disableForeignKeys: disableForeignKeys,
+			version: version,
+			order:   order,
+			name:    name,
+			sql:     contents,
+			hash:    hex.EncodeToString(hash[:]),
 		})
 		return nil
 	})
@@ -328,12 +331,6 @@ func readMigrations(fsys fs.FS) ([]migrationSource, error) {
 }
 
 const migrationForeignKeysOffDirective = "-- teagram: foreign-keys=off"
-
-var migrationDropTablePattern = regexp.MustCompile(`(?i)\bdrop(?:\s|/\*[\s\S]*?\*/|--[^\r\n]*(?:\r?\n|$))+table\b`)
-
-func migrationDropsTable(contents []byte) bool {
-	return migrationDropTablePattern.Match(contents)
-}
 
 func migrationDisablesForeignKeys(contents []byte) (bool, error) {
 	lines := strings.Split(string(contents), "\n")
