@@ -120,12 +120,8 @@ for the browser's current NSS database path.
 The browser must trust the root CA and should not use a TLS exception or per-app
 certificate override.
 
-After merge, update the demo deploy key to the stable reviewed wrapper once via
-the already restricted demo ops menu:
-
-```sh
-ssh -T teagram-demo "run <main-sha> install-qa-invite-command"
-```
+After merge, invoke the reviewed `install-qa-invite-command` operation once
+through the already restricted demo ops menu.
 
 That script verifies the current-main wrapper, backs up the root
 `authorized_keys`, and changes only the demo deploy key's forced-command path.

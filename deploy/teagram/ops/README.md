@@ -5,13 +5,8 @@ below is no longer the production operations path. Current production runs on
 k3s; see the [deployment guide](../../k8s/README.md). Treat all commands and
 procedures here as historical, not instructions for the live production stack.
 
-Ops scripts run as root in `/tmp` through the forced command:
-
-```sh
-ssh teagram-ops run <40-hex-main-sha> <target-failure-report|rollout-evidence|invite-web-signup-url|start-server|encrypt-media|cleanup-media|backup-media-key|attest-blob-mode-reports|bot-api-qa-bot|quarantine-unaccounted-media|qa-password-timestamps> [args]
-```
-
-The current dispatcher accepts only these eleven operations:
+The ops scripts execute as root in `/tmp` through the `teagram-ops`
+forced-command menu. Its `run` verb accepts only these eleven operation names:
 `target-failure-report`, `rollout-evidence`, `invite-web-signup-url`,
 `start-server`, `encrypt-media`, `cleanup-media`, `backup-media-key`,
 `attest-blob-mode-reports`, `bot-api-qa-bot`, `quarantine-unaccounted-media`,
@@ -75,11 +70,8 @@ described above. Because the operation remains allowlisted after merge, this
 is a standing disclosure risk for every authorized key holder; remove the
 operation from the dispatcher and allowlist when it is no longer needed.
 
-Run it from its merged `main` commit:
-
-```sh
-ssh teagram-ops run <reviewed-main-sha> qa-password-timestamps
-```
+Invoke `qa-password-timestamps` through the `teagram-ops` menu from its merged
+`main` commit.
 
 ## Bot API QA relays
 
@@ -179,9 +171,9 @@ and evidence path where relevant. A repeated invocation must not change the
 live service state. The forced-command runner removes only the `/tmp/teagram-ops.*`
 directory it created with `mktemp`.
 
-`rollout-evidence.sh` is read-only and takes no arguments. Run it through the
-same CLI as `ssh teagram-ops run <main-sha> rollout-evidence`. It reports the
-latest failed target gate, the bounded readiness sample tail when present, and
+`rollout-evidence.sh` is read-only and takes no arguments. Invoke it through
+the `teagram-ops` menu. It reports the latest failed target gate, the bounded
+readiness sample tail when present, and
 allowlisted summary lines from the matching runner log's final 80 lines. The
 runner log captures child-process stdout and stderr and may contain secrets or
 configuration values, so this operation emits only the validated failure-gate
@@ -313,11 +305,8 @@ health checks. It does not create or replace server containers, run migrations,
 or issue volume operations; the resumed server can make its normal database
 writes after it is running.
 
-Run the operation from a merged `main` commit:
-
-```sh
-ssh teagram-ops run <reviewed-main-sha> start-server
-```
+Invoke `start-server` through the `teagram-ops` menu from a merged `main`
+commit.
 
 There is no staging LXC. The preflight and fixture suite are the preview gate;
 the operation reports success only after Postgres is ready and `teagramd` is
@@ -358,17 +347,17 @@ monitoring, account enforcement, or revocation of exposed links.
 
 `invite-web-signup-url.sh` adds only the public Web signup target to `.env` and
 updates `.state/rollout-env` to keep the next verified rollout's environment
-baseline consistent. Run `ssh teagram-ops run <main-sha> invite-web-signup-url
---check` before the no-argument apply. It refuses a mismatched rollout record,
+baseline consistent. Use the `invite-web-signup-url` operation's `--check`
+mode before its no-argument apply mode. It refuses a mismatched rollout record,
 an existing different or duplicate target, or any `TG_INVITE_DESKTOP_URL`
 assignment. The target is the live Web app root at
 `https://web.teagram.io/`; the `/signup` path is not the app route. To undo the
-addition, run `ssh teagram-ops run <main-sha> invite-web-signup-url --rollback`.
+addition, use its `--rollback` mode.
 
 ## Backing up the media key
 
-After deploying the reviewed SHA, run `ssh teagram-ops run <deployed-main-sha>
-backup-media-key`. The operation copies the mounted version 1 key to
+After deploying the reviewed SHA, invoke the `backup-media-key` operation
+through the `teagram-ops` menu. It copies the mounted version 1 key to
 `/etc/teagramd/media-key-backups/1.key`, verifies it without displaying key
 material or digests, and refuses to overwrite an existing backup. Retain the
 backup for recovery; investigate any mismatch before proceeding. The operation
@@ -376,13 +365,9 @@ does not restart services.
 
 ## Attesting missing blob-mode reports
 
-Run `attest-blob-mode-reports` from its reviewed `main` SHA only when strict
-blob-mode verification reports missing transition reports and the deployment
-head is still S3-backed:
-
-```sh
-ssh teagram-ops run <reviewed-main-sha> attest-blob-mode-reports
-```
+Invoke `attest-blob-mode-reports` through the `teagram-ops` menu from its
+reviewed `main` SHA only when strict blob-mode verification reports missing
+transition reports and the deployment head is still S3-backed.
 
 The one-shot operation holds the deployment lock, checks the current Compose
 and S3 authority, compares a live S3 object census with database references,
@@ -418,12 +403,8 @@ with encrypted authority unchanged and `teagramd` still running.
 `--restore <run-id>` restores verified copies from an earlier run. The operation
 does not restart services.
 
-```sh
-ssh teagram-ops run <deployed-main-sha> quarantine-unaccounted-media --check
-ssh teagram-ops run <deployed-main-sha> quarantine-unaccounted-media --apply
-ssh teagram-ops run <deployed-main-sha> quarantine-unaccounted-media --check-post <run-id>
-ssh teagram-ops run <deployed-main-sha> quarantine-unaccounted-media --restore <run-id>
-```
+Use the `quarantine-unaccounted-media` operation's `--check`, `--apply`,
+`--check-post <run-id>`, and `--restore <run-id>` modes as needed.
 
 ## Encrypting and cleaning up media
 
@@ -441,12 +422,8 @@ The operation fails closed if the full-tree inventory reports an object with no
 database reference; its key is retained in the private inventory report for
 review, and the script does not claim migration completion.
 
-Run it only from the exact deployed `main` SHA after the reviewed migration
-code is live:
-
-```sh
-ssh teagram-ops run <deployed-main-sha> encrypt-media
-```
+Invoke `encrypt-media` through the `teagram-ops` menu only from the exact
+deployed `main` SHA after the reviewed migration code is live.
 
 The private evidence directory
 `/var/lib/teagram-blob-mode-reports/teagram-media-encryption` stores the
@@ -478,9 +455,8 @@ full-tree inventory. These objects have no database reference and remain
 untouched for explicit operator review; cleanup cannot report success while
 they remain.
 
-```sh
-ssh teagram-ops run <deployed-main-sha> cleanup-media --acceptance-passed
-```
+Invoke `cleanup-media` through the `teagram-ops` menu from the exact deployed
+`main` SHA with the `--acceptance-passed` argument.
 
 The encrypted copies and encrypted authority remain in place after cleanup.
 If cleanup stops partway through, retain encrypted authority and rerun it only
