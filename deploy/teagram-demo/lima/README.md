@@ -70,9 +70,9 @@ long-running sum stays at or below 200; migrate is excluded from that sum.
 | Service | Limit | Peak evidence and headroom |
 | --- | --- | --- |
 | postgres | 68 | After reseed: `peak=71,303,168 bytes`, `unreclaimable=23,003,136 bytes`, `limit=71,303,168 bytes`, `headroom=48,300,032 bytes`, `oom_kill=0` ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)) |
-| teagramd | 46 | After reseed: `peak=19,599,360 bytes`, `unreclaimable=19,177,472 bytes`, `limit=48,234,496 bytes`, `headroom=29,057,024 bytes`, `oom_kill=0` ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)) |
+| teagramd | 47 | Prior 46 MiB reseed: `peak=19,599,360 bytes`, `unreclaimable=19,177,472 bytes`, `limit=48,234,496 bytes`, `headroom=29,057,024 bytes`, `oom_kill=0` ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)). An isolated upload probe peaked at `46,682,112 bytes` (44.52 MiB) under a 46 MiB cap, leaving only `1,552,384 bytes`; the 47 MiB cap leaves `2,600,960 bytes` to that measured peak ([CI job 144100767706](https://github.com/teagramhq/teagram-server/actions/runs/47062306458/job/144100767706)). |
 | cloudflared | 28 | AC1's offline reseed report excludes it because CI cannot keep a connected tunnel; the earlier 25 MiB sample leaves 3 MiB, and Lima's runtime check requires a connected healthy tunnel |
-| turnstile-egress (squid) | 32 | After reseed: `peak=29,622,272 bytes`, `unreclaimable=24,547,328 bytes`, `limit=33,554,432 bytes`, `headroom=9,007,104 bytes`, `oom_kill=0` ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)) |
+| turnstile-egress (squid) | 31 | Prior 32 MiB reseed: `peak=29,622,272 bytes`, `unreclaimable=24,547,328 bytes`, `limit=33,554,432 bytes`, `headroom=9,007,104 bytes`, `oom_kill=0` ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)). The measured unreclaimable value leaves `7,958,528 bytes` under the current 31 MiB allocation. |
 | haproxy | 20 | After reseed: `peak=20,910,080 bytes`, `unreclaimable=15,863,808 bytes`, `limit=20,971,520 bytes`, `headroom=5,107,712 bytes`, `oom_kill=0` ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)) |
 | edge (nginx) | 6 | After reseed: `peak=4,616,192 bytes`, `unreclaimable=3,317,760 bytes`, `limit=6,291,456 bytes`, `headroom=2,973,696 bytes`, `oom_kill=0` ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)) |
 | migrate (one-shot) | 128 | In the same run: `peak=97,947,648 bytes`, `unreclaimable=97,054,720 bytes`, `limit=134,217,728 bytes`, `headroom=37,163,008 bytes`, `oom_kill=0`, exit 0 ([CI run 47024405346](https://github.com/teagramhq/teagram-server/actions/runs/47024405346)) |
@@ -106,16 +106,17 @@ probe enabled Lima's WebSocket listener at `:2446` with the Compose origin and
 browser-only settings. It peaked at 39.13 MiB (41,029,632 bytes), with
 `memory.max=46,137,344`, `max=0`, `oom=0`, and `oom_kill=0`; both uploads passed
 ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/45721450279/job/139580703653)).
-Each server memory probe runs in a 46 MiB cgroup with `GOMEMLIMIT=17MiB` and passes
-only when that run stays at or below 44 MiB. CI defaults to three attempts and
-allows ten for diagnostics through the `LIMA_MEMORY_PROBE_ATTEMPTS` Actions
-variable. The
-previous 20 MiB soft limit reached 44.31 MiB and 44.04 MiB on PR head
+The production Compose service runs in a 47 MiB cgroup with `GOMEMLIMIT=17MiB`;
+Lima applies an effective 14 MiB Go memory limit. The isolated CI upload probe
+uses the same 14 MiB effective limit in a 47 MiB cgroup and must stay at or
+below 45 MiB for 2 MiB headroom. CI defaults to three attempts and allows ten
+for diagnostics through the `LIMA_MEMORY_PROBE_ATTEMPTS` Actions variable. The
+Compose service's previous 20 MiB soft limit reached 44.31 MiB and 44.04 MiB on PR head
 `fab6469765ac507753abbba443ee2e42559e9b00`, leaving less than the required
 two-MiB margin. An 18 MiB limit narrowly missed that margin in one of ten runs
 on PR head `3c5e6a984006efc2e409115ccb73e276128f14df` (44.05 MiB, with no cgroup
 pressure or OOM events), so the soft limit is lowered another MiB. The Lima
-Compose server limit is now 46 MiB; the 46 MiB CI probe cap remains unchanged.
+Compose server limit is now 47 MiB; the isolated CI probe uses the same cap.
 Earlier 44 MiB-capped runs
 completed the same synchronized uploads successfully. The run on PR head
 `e1b212ae3457194d5500219bbfc76c6593f4e58e` peaked at 43.00,
@@ -190,12 +191,21 @@ The earlier `test: compose` step on PR head
 [`0b510382`](https://github.com/teagramhq/teagram-server/actions/runs/46768144956/job/143074518505)
 completed first-start checks at 23:20:11Z, then created the `demo-seed` run at
 23:20:15Z and produced no seed result before the step failed at 23:29:40Z. The
-cause remains unresolved. In run 47024405346, healthy initial and reseed calls
-completed in 49 seconds and 45 seconds. PostgreSQL backend OOM at the 49 MiB
-cap is a candidate based on the calibration failures above, but the earlier
-probe did not check `memory.events` during a seed, so it cannot establish that
-as the cause of this hang. The reseed step now has room for both 15-minute seed
-calls and stops promptly if PostgreSQL records a backend OOM kill.
+49 MiB diagnostic run [47062306458](https://github.com/teagramhq/teagram-server/actions/runs/47062306458/job/144100767735)
+did not record a cgroup `oom_kill` or reproduce the earlier 10-minute hang. It
+did capture PostgreSQL backend PID 244 being terminated by signal 9 while
+running `COMMIT`; the postmaster then terminated other backends and
+reinitialized, and `demo-seed` returned an internal RPC error after 25 seconds.
+During the seed, `memory.events` reached `max=413` while `oom=0` and
+`oom_kill=0`. This reproduces a backend SIGKILL during a seed under cgroup
+pressure, but it does not identify what sent signal 9 or prove that this caused
+the `0b510382` timeout, whose job emitted no PostgreSQL or seed error logs. A
+cap-pressure backend failure remains a plausible cause, not an established one.
+The diagnostic artifact is `lima-seed-diagnostic-49m`. In run 47024405346,
+healthy initial and reseed calls completed in 49 seconds and 45 seconds. The
+49 MiB diagnostic gate accepts either a recorded cgroup OOM kill or a backend
+SIGKILL followed by postmaster recovery while the cgroup limit is being hit,
+before the raised-cap reseed runs.
 
 ## Blobs
 

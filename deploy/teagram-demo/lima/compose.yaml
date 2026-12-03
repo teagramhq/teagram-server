@@ -71,15 +71,15 @@ x-server-environment: &server-environment
   TG_TURNSTILE_QA_BYPASS_TOKEN_FILE: /run/secrets/teagram_demo_turnstile_qa_bypass
   TG_BLOB_DIR: /var/lib/teagramd-blobs
   GOMAXPROCS: "1"
-  # Soft limit leaves extra room below the 46 MiB container limit for
+  # Soft limit leaves extra room below the 47 MiB container limit for
   # non-heap memory and concurrent uploads.
   GOMEMLIMIT: 17MiB
 
 x-server: &server
   image: ${TEAGRAM_DEMO_IMAGE_REF:?set TEAGRAM_DEMO_IMAGE_REF to the digest-pinned teagramd image in the lima env file}
   stop_grace_period: 120s
-  mem_limit: 46m
-  memswap_limit: 46m
+  mem_limit: 47m
+  memswap_limit: 47m
   cpus: "0.5"
   pids_limit: 128
   environment: *server-environment
@@ -176,8 +176,8 @@ services:
     user: "584792:584792"
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 32m
-    memswap_limit: 32m
+    mem_limit: 31m
+    memswap_limit: 31m
     cpus: "0.25"
     pids_limit: 64
     tmpfs:

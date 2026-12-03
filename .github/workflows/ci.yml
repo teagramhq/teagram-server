@@ -3796,7 +3796,7 @@ jobs:
           test "$revision" = "$TEAGRAMD_SOURCE_REVISION" \
             || { echo "Compose image revision label is '$revision'"; exit 1; }
 
-      - name: Diagnose the historical seed stall at 49 MiB
+      - name: Diagnose a seed-time PostgreSQL kill at 49 MiB
         if: ${{ github.event_name == 'pull_request' }}
         timeout-minutes: 15
         env:
@@ -3804,6 +3804,7 @@ jobs:
           LIMA_POSTGRES_CAP_MIB: "49"
         run: |
           status=0
+          reproduction=
           if sudo -n env "PATH=$PATH" \
             "TEAGRAM_COMPOSE_HUB_FALLBACK_FILE=${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" \
             BUSYBOX_IMAGE="$BUSYBOX_IMAGE" \
@@ -3816,13 +3817,25 @@ jobs:
           else
             status=$?
           fi
-          if [[ ! -s "$LIMA_STARTUP_MEMORY_REPORT" ]] ||
-            ! grep -Fq 'seed-postgres-oom-kill' "$LIMA_STARTUP_MEMORY_REPORT"; then
-            printf '49 MiB diagnostic did not record a PostgreSQL backend OOM kill (exit %s)\n' "$status" >&2
+          if [[ -s "$LIMA_STARTUP_MEMORY_REPORT" ]] &&
+            grep -Fq 'seed-postgres-oom-kill' "$LIMA_STARTUP_MEMORY_REPORT"; then
+            reproduction=cgroup-oom-kill
+          elif [[ -s "$LIMA_STARTUP_MEMORY_REPORT" ]] &&
+            grep -Fq 'seed-postgres-backend-sigkill' "$LIMA_STARTUP_MEMORY_REPORT" &&
+            grep -Fq 'seed-postgres-reinitializing' "$LIMA_STARTUP_MEMORY_REPORT" &&
+            grep -Eq 'seed-sample .*max [1-9][0-9]* .*oom_kill 0' "$LIMA_STARTUP_MEMORY_REPORT"; then
+            reproduction=backend-sigkill-under-cap-pressure
+          fi
+          if [[ -z $reproduction ]]; then
+            printf '49 MiB diagnostic did not record a seed-time PostgreSQL backend kill under cgroup pressure (exit %s)\n' "$status" >&2
             [[ ! -f "$LIMA_STARTUP_MEMORY_REPORT" ]] || cat "$LIMA_STARTUP_MEMORY_REPORT" >&2
             exit 1
           fi
-          printf 'Reproduced PostgreSQL backend OOM during demo-seed at 49 MiB (exit %s)\n' "$status"
+          if [[ $reproduction == cgroup-oom-kill ]]; then
+            printf 'Reproduced PostgreSQL cgroup oom_kill during demo-seed at 49 MiB (exit %s)\n' "$status"
+          else
+            printf 'Reproduced a PostgreSQL backend SIGKILL during demo-seed under 49 MiB cgroup pressure; oom_kill stayed zero (exit %s)\n' "$status"
+          fi
 
       - name: Add 49 MiB seed diagnostic to the job summary
         if: ${{ always() && github.event_name == 'pull_request' }}

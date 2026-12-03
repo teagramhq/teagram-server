@@ -50,6 +50,27 @@ seed_container_ids() {
     --filter "label=com.docker.compose.service=demo-seed"
 }
 
+# Keep only backend termination and postmaster recovery markers. PostgreSQL
+# logs may contain query text, so never copy their full contents into the
+# report artifact.
+report_postgres_seed_log_events() {
+  local pg_id=$1 started_at=$2 logs
+  if ! logs=$(docker logs --since "$started_at" "$pg_id" 2>&1); then
+    printf 'could not read PostgreSQL logs after failed demo-seed\n' >&2
+    return 1
+  fi
+  awk '
+    /client backend \(PID [0-9]+\) was terminated by signal 9: Killed/ {
+      pid = $0
+      sub(/^.*client backend \(PID /, "", pid)
+      sub(/\).*$/, "", pid)
+      print "seed-postgres-backend-sigkill pid=" pid
+    }
+    /terminating any other active server processes/ { print "seed-postgres-recovery-started" }
+    /all server processes terminated; reinitializing/ { print "seed-postgres-reinitializing" }
+  ' <<<"$logs" | tee -a "$REPORT_FILE"
+}
+
 wait_seed_container_stopped() {
   local deadline=$((SECONDS + 15)) ids
   while ((SECONDS < deadline)); do

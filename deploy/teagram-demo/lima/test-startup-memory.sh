@@ -534,7 +534,7 @@ restore_production_server() {
 }
 
 run_demo_seed() {
-  local phase=$1 started=$SECONDS status=0 seed_pid cgroup pg_id oom_kill_start
+  local phase=$1 started=$SECONDS status=0 seed_pid cgroup pg_id oom_kill_start seed_started_at
   printf 'Starting demo-seed phase=%s\n' "$phase" | tee -a "$REPORT_FILE"
   pg_id=$(compose ps --quiet postgres)
   cgroup=$(postgres_cgroup_dir)
@@ -543,6 +543,7 @@ run_demo_seed() {
       "$phase" | tee -a "$REPORT_FILE" >&2
     return 1
   fi
+  seed_started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   compose --profile memory-test run --rm --no-deps --pull never demo-seed \
     --seed --endpoint teagramd:2443 --owner-username demo_seed_owner &
   seed_pid=$!
@@ -561,6 +562,12 @@ run_demo_seed() {
     status=$?
   fi
   SEED_PID=
+  if ((status != 0)); then
+    if ! report_postgres_seed_log_events "$pg_id" "$seed_started_at"; then
+      printf 'could not report PostgreSQL backend events after failed demo-seed phase=%s\n' \
+        "$phase" | tee -a "$REPORT_FILE" >&2
+    fi
+  fi
   if ((status == 0)); then
     printf 'Completed demo-seed phase=%s elapsed_seconds=%s\n' \
       "$phase" "$((SECONDS - started))" | tee -a "$REPORT_FILE"

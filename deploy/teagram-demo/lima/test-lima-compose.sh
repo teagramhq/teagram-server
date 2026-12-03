@@ -526,6 +526,7 @@ required_startup = [
     "verify_key_volume",
     'source "$SCRIPT_DIR/migration-memory-gate.sh"',
     'source "$SCRIPT_DIR/seed-memory-watch.sh"',
+    'report_postgres_seed_log_events "$pg_id" "$seed_started_at"',
     "verify_scenario first-start",
     'stop "$EVENT_MONITOR_PID" "$EVENT_MONITOR_TOKEN" 5',
     'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1',
@@ -614,6 +615,7 @@ if (
     or seed_runner is None
     or "postgres_oom_kill_count \"$cgroup\"" not in seed_runner.group("body")
     or '"$oom_kill_start"' not in seed_runner.group("body")
+    or 'report_postgres_seed_log_events "$pg_id" "$seed_started_at"' not in seed_runner.group("body")
     or cleanup is None
 ):
     raise SystemExit("Lima seed watcher must surface stop errors and confirm the container stopped")
@@ -622,6 +624,8 @@ if not (
     0 <= seed_runner_body.find("if watch_seed_postgres")
     < seed_runner_body.find('return "$status"')
     < seed_runner_body.find('if wait "$seed_pid"')
+    < seed_runner_body.find('if ((status != 0))')
+    < seed_runner_body.find('report_postgres_seed_log_events "$pg_id" "$seed_started_at"')
 ):
     raise SystemExit("Lima seed watcher must return on a stop error before waiting for demo-seed")
 cleanup_body = cleanup.group("body")
@@ -709,7 +713,7 @@ step = re.search(
     job_body,
 )
 diagnostic_step = re.search(
-    r"(?ms)^      - name: Diagnose the historical seed stall at 49 MiB\n"
+    r"(?ms)^      - name: Diagnose a seed-time PostgreSQL kill at 49 MiB\n"
     r"(?P<body>.*?)(?=^      - name: |\Z)",
     job_body,
 )
@@ -719,9 +723,11 @@ if (
     diagnostic_step is None
     or 'LIMA_POSTGRES_CAP_MIB: "49"' not in diagnostic_step.group("body")
     or "seed-postgres-oom-kill" not in diagnostic_step.group("body")
+    or "seed-postgres-backend-sigkill" not in diagnostic_step.group("body")
+    or "seed-postgres-reinitializing" not in diagnostic_step.group("body")
     or not (0 <= job_body.find(diagnostic_step.group(0)) < job_body.find(step.group(0)))
 ):
-    raise SystemExit("CI must reproduce a seed-time PostgreSQL OOM at 49 MiB before the raised-cap reseed check")
+    raise SystemExit("CI must reproduce a seed-time PostgreSQL backend kill under cgroup pressure before the raised-cap reseed check")
 if job_body.find("name: Build image") > job_body.find("name: Verify Lima startup and reseed memory headroom"):
     raise SystemExit("Lima full-stack memory check must reuse the image built in test-compose")
 if "timeout-minutes: 45" not in step.group("body") or "timeout-minutes: 75" not in job_body:
@@ -830,6 +836,56 @@ SH
 }
 
 run_seed_oom_watch_case
+
+run_seed_postgres_log_case() {
+  local fixture=$TMP_DIR/seed-postgres-log report=$TMP_DIR/seed-postgres-log.txt
+  local harness=$TMP_DIR/seed-postgres-log-test.sh output=$TMP_DIR/seed-postgres-log.out
+  mkdir -p "$fixture"
+  cat > "$fixture/postgres.log" <<'LOG'
+2026-12-03 08:00:28.966 LOG: client backend (PID 244) was terminated by signal 9: Killed
+2026-12-03 08:00:28.966 DETAIL: Failed process was running: commit
+2026-12-03 08:00:28.966 LOG: terminating any other active server processes
+2026-12-03 08:00:29.002 LOG: all server processes terminated; reinitializing
+LOG
+  cat > "$harness" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fixture=$1
+source_file=$2
+REPORT_FILE=$3
+source "$source_file"
+docker() {
+  [[ ${1:-} == logs && ${2:-} == --since && ${3:-} == 2026-12-03T08:00:00Z &&
+    ${4:-} == postgres-container ]] || {
+    printf 'unexpected docker logs arguments: %s\n' "$*" >&2
+    return 2
+  }
+  cat "$fixture/postgres.log"
+}
+: > "$REPORT_FILE"
+report_postgres_seed_log_events postgres-container 2026-12-03T08:00:00Z
+grep -Fq 'seed-postgres-backend-sigkill pid=244' "$REPORT_FILE" \
+  || { printf 'report omitted the backend SIGKILL marker\n' >&2; exit 1; }
+grep -Fq 'seed-postgres-recovery-started' "$REPORT_FILE" \
+  || { printf 'report omitted postmaster recovery start\n' >&2; exit 1; }
+grep -Fq 'seed-postgres-reinitializing' "$REPORT_FILE" \
+  || { printf 'report omitted postmaster reinitialization\n' >&2; exit 1; }
+if grep -Fq 'Failed process was running' "$REPORT_FILE"; then
+  printf 'report leaked PostgreSQL query text\n' >&2
+  exit 1
+fi
+SH
+  chmod 755 "$harness"
+  if bash "$harness" "$fixture" "$SCRIPT_DIR/seed-memory-watch.sh" "$report" > "$output" 2>&1; then
+    ok 'Lima seed diagnostics retain sanitized PostgreSQL backend kill and recovery events'
+  else
+    not_ok 'Lima seed diagnostics retain sanitized PostgreSQL backend kill and recovery events'
+    cat "$output" >&2
+    [[ ! -f $report ]] || cat "$report" >&2
+  fi
+}
+
+run_seed_postgres_log_case
 
 render_fixture_compose() {
   local checkout=$1 destination=$2
@@ -1267,8 +1323,8 @@ if [[ ${1:-} == inspect ]]; then
     health=healthy
     case "$service" in
       postgres) limit=71303168; pid=41001 ;;
-      teagramd) limit=48234496; pid=41002 ;;
-      turnstile-egress) limit=33554432; pid=41003 ;;
+      teagramd) limit=49283072; pid=41002 ;;
+      turnstile-egress) limit=32505856; pid=41003 ;;
       haproxy) limit=20971520; pid=41004 ;;
       edge) limit=6291456; pid=41005 ;;
       cloudflared) limit=29360128; pid=41006 ;;
@@ -1313,7 +1369,7 @@ if [[ ${1:-} == inspect ]]; then
   fi
 
   case "$service" in
-    turnstile-egress) limit=33554432 ;;
+    turnstile-egress) limit=32505856 ;;
     haproxy) limit=20971520 ;;
     *) printf 'unexpected proxy service: %s\n' "$service" >&2; exit 64 ;;
   esac
@@ -1329,7 +1385,7 @@ if [[ ${1:-} == exec ]]; then
   id=${2:-}
   service=${id#container-}
   case "$service" in
-    turnstile-egress) limit=33554432; peak=10485760 ;;
+    turnstile-egress) limit=32505856; peak=10485760 ;;
     haproxy) limit=20971520; peak=5242880 ;;
     *) printf 'unexpected proxy exec: %s\n' "$service" >&2; exit 64 ;;
   esac
@@ -1506,8 +1562,8 @@ prepare_runtime_memory_fixture() {
     pid=$(runtime_pid "$service")
     case "$service" in
       postgres) limit=71303168 ;;
-      teagramd) limit=48234496 ;;
-      turnstile-egress) limit=33554432 ;;
+      teagramd) limit=49283072 ;;
+      turnstile-egress) limit=32505856 ;;
       haproxy) limit=20971520 ;;
       edge) limit=6291456 ;;
       cloudflared) limit=29360128 ;;
@@ -1929,11 +1985,11 @@ expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
 expect 'criterion 2: service limits total 200 MiB within the 200 MiB budget' \
-  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 200 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "71303168" and .services.teagramd.mem_limit == "48234496" and .services.cloudflared.mem_limit == "29360128" and .services["turnstile-egress"].mem_limit == "33554432" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
+  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 200 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "71303168" and .services.teagramd.mem_limit == "49283072" and .services.cloudflared.mem_limit == "29360128" and .services["turnstile-egress"].mem_limit == "32505856" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
-expect 'criterion 2: server has a 46 MiB limit and 17 MiB Go memory limit' \
-  '(.services.teagramd.mem_limit | tonumber) == 48234496 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
+expect 'criterion 2: server has a 47 MiB limit and 17 MiB Go memory limit' \
+  '(.services.teagramd.mem_limit | tonumber) == 49283072 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
 PROBE_GOMEMLIMIT=$(sed -n 's/^LIMA_GOMEMLIMIT=//p' "$REPO_ROOT/.github/scripts/test-lima-server-memory.sh")
 if [[ $PROBE_GOMEMLIMIT == 20MiB ]]; then
   ok 'criterion 2: memory probe keeps its 20 MiB diagnostic Go memory limit'
