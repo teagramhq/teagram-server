@@ -1294,15 +1294,16 @@ for _ in $(seq 200); do
   fi
   sleep 0.01
 done
+if ! grep -Eq '^([0-9]+)[|]2800000[|]' "$runtime_prefix-history"; then
+  printf 'cgroup sampler did not record the lower-current sample\n' >&2
+  exit 1
+fi
 : >"$runtime_cgroup_stop"
 wait "$cgroup_sampler_pid"
 cgroup_sampler_pid=
 touch "$runtime_stop"
 wait "$runtime_sampler_pid"
 runtime_sampler_pid=
-final_runtime_timestamp=$(jq -er '.runtime.sample_unix_nano' "$runtime_file")
-final_aligned_sample=$(lima_memory_nearest_cgroup_sample "$runtime_prefix-history" "$final_runtime_timestamp")
-IFS='|' read -r _ final_sample_current _ <<<"$final_aligned_sample"
 if [[ -e "$runtime_error" ]]; then
   cat "$runtime_error" >&2
   exit 1
@@ -1312,13 +1313,14 @@ paired_sample=$(jq -er '.cgroup_sample | select(type == "string")' "$runtime_fil
 peak_request_count=$(wc -l <"$runtime_request_samples")
 last_peak_request_timestamp=$(awk -F'|' -v count="$peak_request_count" '$1 == count { print $2 }' \
   "$runtime_request_samples")
+# A later lower-current row can be nearer to this timestamp; assert the
+# persisted peak pair instead of selecting a new nearest row from history.
 if [[ -z "$runtime_metrics" ||
   $(jq -r '.sample_unix_nano' <<<"$runtime_metrics") != "$last_peak_request_timestamp" ]] ||
   ! IFS='|' read -r _ paired_current _ <<<"$paired_sample" ||
-  [[ "$paired_current" != 3150000 || "$final_sample_current" != 3150000 || $peak_request_count -lt 2 ]]; then
-  printf 'runtime flush relabeled a later cgroup sample: metrics=%s cgroup_sample=%s request_count=%s request_timestamp=%s final_sample_current=%s\n' \
-    "$runtime_metrics" "$paired_sample" "$peak_request_count" "$last_peak_request_timestamp" \
-    "$final_sample_current" >&2
+  [[ "$paired_current" != 3150000 || $peak_request_count -lt 2 ]]; then
+  printf 'runtime peak pairing mismatch: metrics=%s cgroup_sample=%s request_count=%s request_timestamp=%s\n' \
+    "$runtime_metrics" "$paired_sample" "$peak_request_count" "$last_peak_request_timestamp" >&2
   exit 1
 fi
 
