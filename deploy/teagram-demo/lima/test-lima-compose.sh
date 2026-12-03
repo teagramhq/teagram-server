@@ -581,6 +581,44 @@ for value in (
 ):
     if value not in startup:
         raise SystemExit(f"Lima reseed and idle probes omit {value}")
+seed_kill = re.search(r"(?ms)^kill_seed_container\(\) \{\n(?P<body>.*?)^\}", startup)
+seed_wait = re.search(r"(?ms)^wait_seed_container_stopped\(\) \{\n(?P<body>.*?)^\}", startup)
+seed_watch = re.search(r"(?ms)^watch_seed_postgres\(\) \{\n(?P<body>.*?)^\}", startup)
+seed_runner = re.search(r"(?ms)^run_demo_seed\(\) \{\n(?P<body>.*?)^\}", startup)
+cleanup = re.search(r"(?ms)^cleanup\(\) \{\n(?P<body>.*?)^\}", startup)
+kill_failure = (
+    re.search(r"if ! docker kill .*?; then(?P<body>.*?)\n  fi", seed_kill.group("body"), re.S)
+    if seed_kill is not None
+    else None
+)
+if (
+    seed_kill is None
+    or "docker kill" not in seed_kill.group("body")
+    or "wait_seed_container_stopped" not in seed_kill.group("body")
+    or seed_wait is None
+    or "could not confirm demo-seed container stopped" not in seed_wait.group("body")
+    or kill_failure is None
+    or "wait_seed_container_stopped" not in kill_failure.group("body")
+    or seed_watch is None
+    or "if ! kill_seed_container" not in seed_watch.group("body")
+    or re.search(r"kill_seed_container\s+\|\|", startup)
+    or seed_runner is None
+    or cleanup is None
+):
+    raise SystemExit("Lima seed watcher must surface stop errors and confirm the container stopped")
+seed_runner_body = seed_runner.group("body")
+if not (
+    0 <= seed_runner_body.find("if watch_seed_postgres")
+    < seed_runner_body.find('return "$status"')
+    < seed_runner_body.find('if wait "$seed_pid"')
+):
+    raise SystemExit("Lima seed watcher must return on a stop error before waiting for demo-seed")
+cleanup_body = cleanup.group("body")
+if not (
+    0 <= cleanup_body.find('kill -KILL "$SEED_PID"')
+    < cleanup_body.find('wait "$SEED_PID"')
+):
+    raise SystemExit("Lima seed cleanup must bound the Compose client wait after stop errors")
 reseed_scenario = re.search(
     r"(?ms)^  reseed\)\n(?P<body>.*?)(?=^  idle-soak\))",
     startup,
@@ -690,7 +728,10 @@ if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SC
     raise SystemExit("Lima runtime memory verification must support isolated, labeled checkpoints")
 if "SAMPLE=${TEAGRAM_DEMO_MEMORY_SAMPLE:-end-of-start}" not in runtime or "sample=%s service=%s" not in runtime:
     raise SystemExit("Lima runtime headroom report must label each end-of-checkpoint sample")
-if "historical full-stack first start with a" not in readme or "does not establish current 56 MiB reseed headroom" not in readme:
+if "historical full-stack first start with a" not in readme or not re.search(
+    r"does not establish current 60 MiB reseed\s+headroom",
+    readme,
+):
     raise SystemExit("Lima memory README must label the 56 MiB first-start evidence as historical")
 if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
     raise SystemExit("Lima memory report must stay readable by the summary and upload steps")
@@ -1133,9 +1174,9 @@ if [[ ${1:-} == inspect ]]; then
     oom_killed=false
     health=healthy
     case "$service" in
-      postgres) limit=58720256; pid=41001 ;;
+      postgres) limit=62914560; pid=41001 ;;
       teagramd) limit=50331648; pid=41002 ;;
-      turnstile-egress) limit=41943040; pid=41003 ;;
+      turnstile-egress) limit=37748736; pid=41003 ;;
       haproxy) limit=20971520; pid=41004 ;;
       edge) limit=6291456; pid=41005 ;;
       cloudflared) limit=31457280; pid=41006 ;;
@@ -1180,7 +1221,7 @@ if [[ ${1:-} == inspect ]]; then
   fi
 
   case "$service" in
-    turnstile-egress) limit=41943040 ;;
+    turnstile-egress) limit=37748736 ;;
     haproxy) limit=20971520 ;;
     *) printf 'unexpected proxy service: %s\n' "$service" >&2; exit 64 ;;
   esac
@@ -1196,7 +1237,7 @@ if [[ ${1:-} == exec ]]; then
   id=${2:-}
   service=${id#container-}
   case "$service" in
-    turnstile-egress) limit=41943040; peak=10485760 ;;
+    turnstile-egress) limit=37748736; peak=10485760 ;;
     haproxy) limit=20971520; peak=5242880 ;;
     *) printf 'unexpected proxy exec: %s\n' "$service" >&2; exit 64 ;;
   esac
@@ -1372,9 +1413,9 @@ prepare_runtime_memory_fixture() {
   for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
     pid=$(runtime_pid "$service")
     case "$service" in
-      postgres) limit=58720256 ;;
+      postgres) limit=62914560 ;;
       teagramd) limit=50331648 ;;
-      turnstile-egress) limit=41943040 ;;
+      turnstile-egress) limit=37748736 ;;
       haproxy) limit=20971520 ;;
       edge) limit=6291456 ;;
       cloudflared) limit=31457280 ;;
@@ -1570,7 +1611,7 @@ run_verify_runtime_case() {
     fi
   elif [[ $scenario == runtime-cache-filled-peak ]]; then
     if ((status == 0)) && grep -Fq 'service=postgres ' "$output" \
-      && grep -Fq 'peak=58720256 bytes unreclaimable=25690112 bytes limit=58720256 bytes headroom=33030144 bytes' "$output" \
+      && grep -Fq 'peak=62914560 bytes unreclaimable=27525120 bytes limit=62914560 bytes headroom=35389440 bytes' "$output" \
       && grep -Fq "Lima runtime memory check passed scenario=$memory_scenario" "$output"; then
       ok 'verify-runtime includes anon, kernel, and shmem in cache-filled cgroup headroom'
     else
@@ -1786,7 +1827,7 @@ expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
 expect 'criterion 2: service limits total 200 MiB within the 200 MiB budget' \
-  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 200 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "58720256" and .services.teagramd.mem_limit == "50331648" and .services.cloudflared.mem_limit == "31457280" and .services["turnstile-egress"].mem_limit == "41943040" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
+  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 200 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "62914560" and .services.teagramd.mem_limit == "50331648" and .services.cloudflared.mem_limit == "31457280" and .services["turnstile-egress"].mem_limit == "37748736" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
 expect 'criterion 2: server has a 48 MiB limit and 17 MiB Go memory limit' \
@@ -1797,8 +1838,8 @@ if [[ $PROBE_GOMEMLIMIT == 20MiB ]]; then
 else
   not_ok 'criterion 2: memory probe keeps its 20 MiB diagnostic Go memory limit'
 fi
-expect 'criterion 2: postgres is capped at 56 MiB for full-stack startup and reseed' \
-  '(.services.postgres.mem_limit | tonumber) == 58720256'
+expect 'criterion 2: postgres is capped at 60 MiB for full-stack startup and reseed' \
+  '(.services.postgres.mem_limit | tonumber) == 62914560'
 expect 'criterion 2: postgres runs with the lima config file' \
   '.services.postgres.volumes | any(.target == "/etc/postgresql/postgresql.conf" and (.source | endswith("deploy/teagram-demo/lima/postgresql.conf")))'
 expect 'criterion 2: Postgres readiness uses TCP past the temporary initdb server' \
@@ -1876,7 +1917,7 @@ expect 'criterion 4: fixed subnets are documented values' \
   '.networks.backend.ipam.config[0].subnet == "198.18.130.0/24" and .networks.egress.ipam.config[0].subnet == "198.18.132.0/24" and .networks.edge.ipam.config[0].subnet == "198.18.133.0/24"'
 
 # Postgres sized for its limit: the config file must keep shared_buffers and
-# max_connections small enough to fit 56 MiB.
+# max_connections small enough to fit 60 MiB.
 if grep -Eq '^shared_buffers = ([1-8])MB$' "$SCRIPT_DIR/postgresql.conf" \
   && grep -Eq '^max_connections = (2[0-9]|3[0-2])$' "$SCRIPT_DIR/postgresql.conf"; then
   ok 'postgres config: shared_buffers at most 8 MB, max_connections at most 32'

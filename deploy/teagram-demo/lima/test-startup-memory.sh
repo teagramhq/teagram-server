@@ -35,6 +35,7 @@ KEY_VOLUME_METADATA_FILE="$TMP_DIR/key-volume-metadata.txt"
 EVENT_MONITOR_PID=
 EVENT_MONITOR_TOKEN=
 COMPOSE_READY=0
+SEED_PID=
 
 [[ $EUID -eq 0 ]] || {
   printf 'Lima full-stack memory probe must run as root to match production fixture ownership\n' >&2
@@ -55,9 +56,6 @@ compose() {
     --file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.yaml"
     --file "$TMP_DIR/override.yaml"
   )
-  if [[ -f $TMP_DIR/probe-override.yaml ]]; then
-    compose_files+=(--file "$TMP_DIR/probe-override.yaml")
-  fi
   if [[ -f $TMP_DIR/seed-override.yaml ]]; then
     compose_args+=(--file "$TMP_DIR/seed-override.yaml")
   fi
@@ -97,7 +95,7 @@ stop_event_monitor() {
 }
 
 cleanup() {
-  local rc=$?
+  local rc=$? seed_status=0
   trap - EXIT
   if ((rc != 0)) && ((COMPOSE_READY)); then
     compose ps --all >&2 || true
@@ -109,6 +107,30 @@ cleanup() {
   fi
   if ((COMPOSE_READY)); then
     compose down --volumes --remove-orphans || rc=1
+  fi
+  if [[ -n $SEED_PID ]]; then
+    if kill -0 "$SEED_PID" 2>/dev/null; then
+      # This is only the Compose client, not the container. `compose down`
+      # above has already stopped the project; force the client out so an
+      # earlier Docker kill failure cannot leave cleanup waiting on demo-seed's
+      # 15-minute context deadline.
+      if ! kill -KILL "$SEED_PID"; then
+        printf 'could not terminate demo-seed Compose client pid=%s during cleanup\n' \
+          "$SEED_PID" >&2
+        ((rc != 0)) || rc=1
+      fi
+    fi
+    if wait "$SEED_PID"; then
+      seed_status=0
+    else
+      seed_status=$?
+    fi
+    if ((seed_status != 0 && rc == 0)); then
+      printf 'demo-seed Compose client exited during cleanup=%s\n' \
+        "$seed_status" >&2
+      rc=1
+    fi
+    SEED_PID=
   fi
   if docker volume inspect "${PROJECT}_tgkey" >/dev/null 2>&1; then
     docker volume rm "${PROJECT}_tgkey" >/dev/null || rc=1
@@ -481,24 +503,7 @@ YAML
   compose config --quiet
 }
 
-# Measurement only: runs postgres under a larger cap so the seed's real need is
-# reported instead of an OOM kill. The Compose file keeps the 200 MiB budget.
-raise_postgres_cap_for_probe() {
-  [[ -n ${LIMA_PROBE_POSTGRES_LIMIT:-} ]] || return 0
-  [[ $LIMA_PROBE_POSTGRES_LIMIT =~ ^[1-9][0-9]*m$ ]] || return 1
-  cat > "$TMP_DIR/probe-override.yaml" <<YAML
-services:
-  postgres:
-    mem_limit: $LIMA_PROBE_POSTGRES_LIMIT
-    memswap_limit: $LIMA_PROBE_POSTGRES_LIMIT
-YAML
-  printf 'Probe: postgres runs under a %s cap for this measurement\n' \
-    "$LIMA_PROBE_POSTGRES_LIMIT" | tee -a "$REPORT_FILE"
-  compose up --detach --no-deps --force-recreate --wait --wait-timeout 240 postgres
-}
-
 activate_seed_server() {
-  raise_postgres_cap_for_probe
   compose up --detach --no-deps --force-recreate --wait --wait-timeout 240 teagramd
   compose exec -T teagramd /usr/local/bin/teagramd client-config \
     > "$FIXTURE_ROOT/.state/teagram-demo/public-client/client"
@@ -550,11 +555,43 @@ postgres_process_lines() {
   done <"$cgroup/cgroup.procs"
 }
 
-kill_seed_container() {
+seed_container_ids() {
   docker ps --quiet \
     --filter "label=com.docker.compose.project=$PROJECT" \
-    --filter "label=com.docker.compose.service=demo-seed" \
-    | xargs -r docker kill >/dev/null
+    --filter "label=com.docker.compose.service=demo-seed"
+}
+
+wait_seed_container_stopped() {
+  local deadline=$((SECONDS + 15)) ids
+  while ((SECONDS < deadline)); do
+    if ! ids=$(seed_container_ids); then
+      printf 'could not confirm demo-seed container stopped after Postgres exited\n' >&2
+      return 1
+    fi
+    [[ -z $ids ]] && return 0
+    sleep 1
+  done
+  printf 'demo-seed container still running after stop request: %s\n' "$ids" >&2
+  return 1
+}
+
+kill_seed_container() {
+  local ids id
+  local -a container_ids=()
+  if ! ids=$(seed_container_ids); then
+    printf 'could not list demo-seed containers after Postgres exited\n' >&2
+    return 1
+  fi
+  [[ -n $ids ]] || return 0
+  while IFS= read -r id; do
+    [[ -n $id ]] && container_ids+=("$id")
+  done <<<"$ids"
+  if ! docker kill "${container_ids[@]}" >/dev/null; then
+    printf 'docker kill failed for demo-seed container(s): %s\n' "$ids" >&2
+    wait_seed_container_stopped
+    return "$?"
+  fi
+  wait_seed_container_stopped
 }
 
 # Samples postgres every two seconds while the seed runs and stops the seed as
@@ -576,7 +613,11 @@ watch_seed_postgres() {
       if [[ -n $last_processes ]]; then
         printf 'last processes before the stop:\n%s\n' "$last_processes" | tee -a "$REPORT_FILE"
       fi
-      kill_seed_container || true
+      if ! kill_seed_container; then
+        printf 'failed to stop demo-seed after PostgreSQL stopped\n' \
+          | tee -a "$REPORT_FILE" >&2
+        return 1
+      fi
       return 0
     fi
     if line=$(postgres_memory_line "$cgroup" "$seconds" 2>/dev/null); then
@@ -603,8 +644,21 @@ run_demo_seed() {
   compose --profile memory-test run --rm --no-deps --pull never demo-seed \
     --seed --endpoint teagramd:2443 --owner-username demo_seed_owner &
   seed_pid=$!
-  watch_seed_postgres "$seed_pid" "$started" "$cgroup" "$pg_id"
-  wait "$seed_pid" || status=$?
+  SEED_PID=$seed_pid
+  if watch_seed_postgres "$seed_pid" "$started" "$cgroup" "$pg_id"; then
+    :
+  else
+    status=$?
+    printf 'Failed demo-seed phase=%s elapsed_seconds=%s exit=%s\n' \
+      "$phase" "$((SECONDS - started))" "$status" | tee -a "$REPORT_FILE"
+    return "$status"
+  fi
+  if wait "$seed_pid"; then
+    status=0
+  else
+    status=$?
+  fi
+  SEED_PID=
   if ((status == 0)); then
     printf 'Completed demo-seed phase=%s elapsed_seconds=%s\n' \
       "$phase" "$((SECONDS - started))" | tee -a "$REPORT_FILE"

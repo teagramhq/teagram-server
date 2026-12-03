@@ -3805,7 +3805,6 @@ jobs:
             "TEAGRAM_COMPOSE_HUB_FALLBACK_FILE=${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" \
             BUSYBOX_IMAGE="$BUSYBOX_IMAGE" \
             LIMA_STARTUP_MEMORY_REPORT="$LIMA_STARTUP_MEMORY_REPORT" \
-            LIMA_PROBE_POSTGRES_LIMIT=128m \
             TEAGRAMD_SOURCE_REVISION="$TEAGRAMD_SOURCE_REVISION" \
             bash deploy/teagram-demo/lima/test-startup-memory.sh --reseed; then
             status=0
