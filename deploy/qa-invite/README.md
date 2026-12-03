@@ -2,18 +2,21 @@
 
 This isolated Compose project shares a host with the public demo but owns
 separate PostgreSQL and server identity volumes, an internal-only Docker
-network, and a TLS/WebSocket proxy. Its private HTTPS endpoint is reachable
-from the QA environment; the public demo's PostgreSQL, edge, HAProxy, Cloudflare
+network, and a TLS/WebSocket edge. Its private HTTPS endpoint is reachable
+from the QA environment; the public demo's PostgreSQL, edge, proxy, Cloudflare
 Tunnel, and release state are untouched. The edge serves the verified public
 Web artifact with a same-origin config for the invite stack. Its page and API
 WebSocket share the QA-only origin. Turnstile is absent.
 
-HAProxy sends the browser peer address to Nginx with PROXY v2. Nginx trusts
-that preamble only from HAProxy's fixed backend address, then overwrites
-`CF-Connecting-IP` with the resolved client address on discovery and WebSocket
-requests. teagramd trusts that header only from Nginx's fixed backend address;
-the raw MTProto listener keeps socket-based addressing. The isolated QA backend
-uses `198.18.131.0/24`, separate from the public demo's `198.18.130.0/24`.
+Nginx's stream listener routes TLS ClientHello traffic to its loopback HTTPS
+listener and raw MTProto traffic through a loopback relay. The HTTPS listener
+trusts PROXY protocol only from loopback and overwrites `CF-Connecting-IP` with
+the resolved client address on discovery and WebSocket requests. The raw relay
+consumes its loopback-scoped PROXY header and sends the original MTProto bytes
+to `teagramd:2443` without one. teagramd trusts `CF-Connecting-IP` only from
+Nginx's fixed backend address, `198.18.131.3`; raw MTProto keeps socket-based
+addressing. The isolated QA backend uses `198.18.131.0/24`, separate from the
+public demo's `198.18.130.0/24`.
 
 The Compose memory limits total 1088 MiB at peak migration time. Postgres and
 the server have separate persistent volumes. Logs use Docker's bounded JSON
@@ -24,11 +27,10 @@ the previous image and database where the previous release is available.
 `down` removes only the containers and network; it retains volumes, the
 environment, TLS identity, and rollback dumps.
 
-The `tls-edge` and `haproxy` `/tmp` directories are disk-backed bind mounts at
-`$STATE_DIR/tmp/<service>`, with one root-owned mode `1777` directory per
-service. The deploy creates them before Compose starts the stack. These writable
-mounts remain available while each container's root filesystem stays
-read-only.
+The `tls-edge` `/tmp` directory is a disk-backed bind mount at
+`$STATE_DIR/tmp/tls-edge`, owned by root with mode `1777`. The deploy creates it
+before Compose starts the stack. This writable mount remains available while
+the container's root filesystem stays read-only.
 
 ## Operations
 

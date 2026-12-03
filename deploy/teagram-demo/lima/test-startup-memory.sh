@@ -4,7 +4,6 @@ umask 077
 
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -P "$SCRIPT_DIR/../../.." && pwd)
-POSTGRES_IMAGE=mirror.gcr.io/library/postgres:18-alpine@sha256:d8703cd7fba306b9fec9268ecedfa8a966846c053036a60e3635791957eb2f66
 BUSYBOX_IMAGE=${BUSYBOX_IMAGE:-ghcr.io/teagramhq/teagram-server-busybox:1.37@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e}
 PROJECT="teagram-lima-memory-$(date +%s)-$$-${RANDOM}"
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/teagram-lima-memory.XXXXXX")
@@ -36,13 +35,21 @@ mkdir -p "$(dirname "$REPORT_FILE")"
 chmod 0644 "$REPORT_FILE"
 
 compose() {
+  local -a compose_args=(
+    --env-file "$TMP_DIR/lima.env"
+    --project-directory "$FIXTURE_ROOT"
+    --file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.yaml"
+    --file "$TMP_DIR/override.yaml"
+  )
+  if [[ -n "${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" ]]; then
+    # The shared fallback includes services outside this Lima stack.
+    compose_args+=(--file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.hub-fallback.yml")
+  fi
   env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
     -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST \
     -u TG_AUTHKEY_ENC_KEY -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY \
     -u TEAGRAM_DEMO_IMAGE_REF \
-    docker compose --env-file "$TMP_DIR/lima.env" --project-directory "$FIXTURE_ROOT" \
-      --file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.yaml" \
-      --file "$TMP_DIR/override.yaml" --project-name "$PROJECT" "$@"
+    docker compose "${compose_args[@]}" --project-name "$PROJECT" "$@"
 }
 
 stop_event_monitor() {
@@ -91,7 +98,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for tool in docker openssl python3 awk install stat sed grep tail date sleep; do
+for tool in docker openssl python3 jq awk install stat sed grep tail date sleep; do
   command -v "$tool" >/dev/null 2>&1 || {
     printf 'required command is missing: %s\n' "$tool" >&2
     exit 1
@@ -115,11 +122,13 @@ docker image inspect "$BUSYBOX_IMAGE" >/dev/null 2>&1 || {
 }
 
 mkdir -p "$FIXTURE_ROOT/deploy" "$SECRETS_DIR/demo-accounts" \
-  "$TMP_DIR/public-client" "$TMP_DIR/blob-data" "$RUNTIME_DIR/tmp"
+  "$TMP_DIR/public-client" "$TMP_DIR/data" "$RUNTIME_DIR/tmp"
 cp -a -- "$REPO_ROOT/deploy/teagram-demo" "$FIXTURE_ROOT/deploy/teagram-demo"
+sed -i "s#/srv/teagram-demo-blobs/data#$TMP_DIR/data#" \
+  "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.yaml"
 cp -a -- "$REPO_ROOT/migrations" "$FIXTURE_ROOT/migrations"
 install -d -o root -g root -m 0755 "$FIXTURE_ROOT/.state"
-install -d -o 65532 -g 65532 -m 0700 "$TMP_DIR/blob-data"
+install -d -o 65532 -g 65532 -m 0700 "$TMP_DIR/data"
 install -d -o 584792 -g 584792 -m 1777 "$RUNTIME_DIR/tmp/turnstile-egress"
 install -d -o root -g root -m 1777 "$RUNTIME_DIR/tmp/haproxy" "$RUNTIME_DIR/tmp/edge"
 install -d -o 99 -g 99 -m 0700 "$RUNTIME_DIR/haproxy-run"
@@ -169,7 +178,7 @@ demo_prepare_client_config_dir
 [[ $(stat -c '%u:%g:%a' "$SECRETS_DIR/turnstile-secret-key") == 0:65532:440 ]]
 [[ $(stat -c '%u:%g:%a' "$SECRETS_DIR/turnstile-qa-bypass-token") == 0:65532:440 ]]
 [[ $(stat -c '%u:%g:%a' "$SECRETS_DIR/cloudflared.env") == 0:0:600 ]]
-[[ $(stat -c '%u:%g:%a' "$TMP_DIR/blob-data") == 65532:65532:700 ]]
+[[ $(stat -c '%u:%g:%a' "$TMP_DIR/data") == 65532:65532:700 ]]
 [[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/tmp/turnstile-egress") == 584792:584792:1777 ]]
 [[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/tmp/haproxy") == 0:0:1777 ]]
 [[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/tmp/edge") == 0:0:1777 ]]
@@ -190,7 +199,7 @@ services:
   teagramd:
     volumes:
       - type: bind
-        source: $TMP_DIR/blob-data
+        source: $TMP_DIR/data
         target: /var/lib/teagramd-blobs
         bind:
           create_host_path: false
@@ -222,6 +231,11 @@ services:
           create_host_path: false
 YAML
 COMPOSE_READY=1
+# Resolve the image after applying the selected registry fallback.
+POSTGRES_IMAGE=$(compose config --format json | jq -er '.services.postgres.image') || {
+  printf 'could not resolve PostgreSQL image from the effective Lima Compose configuration\n' >&2
+  exit 1
+}
 
 docker run --rm --network none --user 0:0 --cap-drop ALL --cap-add CHOWN \
   --mount "type=volume,source=${PROJECT}_tgkey,target=/var/lib/teagramd" \
@@ -283,17 +297,9 @@ long_running_limit = sum(
 if long_running_limit > 200 * 1024 * 1024:
     raise SystemExit(f"CI long-running Compose limits exceed 200 MiB, got {long_running_limit}")
 PY
-python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
-  --checkout "$FIXTURE_ROOT" \
-  --rendered-compose "$TMP_DIR/rendered-compose.json" \
-  --expected-blob-source "$TMP_DIR/blob-data" \
-  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE"
-python3 "$REPO_ROOT/.github/scripts/write-lima-blob-mode-fixture.py" \
-  --validate-only \
-  --checkout "$FIXTURE_ROOT" \
-  --rendered-compose "$TMP_DIR/rendered-compose.json" \
-  --expected-blob-source "$TMP_DIR/blob-data" \
-  --key-volume-metadata "$KEY_VOLUME_METADATA_FILE" >/dev/null
+python3 "$FIXTURE_ROOT/deploy/teagram-demo/blob-mode/blob-mode-state.py" authority \
+  --state-dir "$FIXTURE_ROOT/.state/blob-mode" \
+  --report-root "$FIXTURE_ROOT/.state/teagram-demo/reports" >/dev/null
 
 start_event_monitor() {
   local started_at=$1 deadline

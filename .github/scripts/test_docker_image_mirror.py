@@ -157,9 +157,14 @@ class DockerImageMirrorTests(unittest.TestCase):
         self.assertIn('docker pull "$rustfs_image"', job)
         self.assertIn(f"image: {image}", job)
         self.assertIn(
-            "export COMPOSE_FILE=docker-compose.yml:$RUNNER_TEMP/rustfs-ci-image.yml",
+            'compose_file="docker-compose.yml:$RUNNER_TEMP/rustfs-ci-image.yml"',
             job,
         )
+        self.assertIn(
+            'compose_file="$compose_file:$TEAGRAM_COMPOSE_HUB_FALLBACK_FILE"',
+            job,
+        )
+        self.assertIn("export COMPOSE_FILE=$compose_file", job)
         self.assertLess(
             job.index('docker pull "$rustfs_image"'),
             job.index("compose up -d local-postgres local-migrate local-teagramd rustfs rustfs-init"),

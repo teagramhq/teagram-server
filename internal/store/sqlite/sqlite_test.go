@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -348,6 +349,295 @@ func TestRowsErrCanRaceWithClose(t *testing.T) {
 		if err := <-closeDone; err != nil {
 			t.Fatalf("close rows at iteration %d: %v", iteration, err)
 		}
+	}
+
+	for iteration := range 50 {
+		rows, err := h.WriteQueryContext(context.Background(), `INSERT INTO users(id, kind) VALUES (1, 'human') RETURNING id`)
+		if err != nil {
+			t.Fatalf("open writer rows at iteration %d: %v", iteration, err)
+		}
+		if !rows.Next() {
+			t.Fatalf("writer rows at iteration %d returned no row: %v", iteration, rows.Err())
+		}
+		var userID int64
+		if err := rows.Scan(&userID); err != nil {
+			t.Fatalf("scan writer row at iteration %d: %v", iteration, err)
+		}
+		start := make(chan struct{})
+		var inspectors sync.WaitGroup
+		for range 4 {
+			inspectors.Go(func() {
+				<-start
+				for range 100 {
+					if err := rows.Err(); err != nil && !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "server administrator election is open") {
+						t.Errorf("writer Rows.Err() at iteration %d: %v", iteration, err)
+					}
+				}
+			})
+		}
+		closeDone := make(chan error, 1)
+		go func() {
+			<-start
+			closeDone <- rows.Close()
+		}()
+		close(start)
+		inspectors.Wait()
+		if err := <-closeDone; err == nil || !strings.Contains(err.Error(), "server administrator election is open") {
+			t.Fatalf("close writer rows at iteration %d: %v, want election commit failure", iteration, err)
+		}
+		if err := rows.Err(); err == nil || !strings.Contains(err.Error(), "server administrator election is open") {
+			t.Fatalf("writer Rows.Err() after close at iteration %d: %v, want election commit failure", iteration, err)
+		}
+	}
+}
+
+func TestWriteQueryEarlyCloseKeepsSuccessfulErrAndInsert(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	for iteration := range 50 {
+		userID := int64(iteration + 1)
+		rows, err := h.WriteQueryContext(context.Background(), `INSERT INTO users(id, kind) VALUES (?, 'bot') RETURNING id`, userID)
+		if err != nil {
+			t.Fatalf("open writer rows at iteration %d: %v", iteration, err)
+		}
+		if !rows.Next() {
+			t.Fatalf("writer rows at iteration %d returned no row: %v", iteration, rows.Err())
+		}
+		var returnedID int64
+		if err := rows.Scan(&returnedID); err != nil {
+			t.Fatalf("scan writer row at iteration %d: %v", iteration, err)
+		}
+		if returnedID != userID {
+			t.Fatalf("returned user id at iteration %d = %d, want %d", iteration, returnedID, userID)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close writer rows at iteration %d: %v", iteration, err)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("writer Rows.Err() after successful close at iteration %d: %v", iteration, err)
+		}
+
+		var persistedID int64
+		if err := h.QueryRowContext(context.Background(), `SELECT id FROM users WHERE id = ?`, userID).Scan(&persistedID); err != nil {
+			t.Fatalf("read inserted user at iteration %d: %v", iteration, err)
+		}
+		if persistedID != userID {
+			t.Fatalf("persisted user id at iteration %d = %d, want %d", iteration, persistedID, userID)
+		}
+	}
+}
+
+func TestReaderRowsPreserveCancellationDuringIteration(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	for iteration := range 50 {
+		ctx, cancel := context.WithCancel(context.Background())
+		rows, err := h.QueryContext(ctx, `
+			WITH RECURSIVE sequence(value) AS (
+				SELECT 1
+				UNION ALL SELECT value + 1 FROM sequence WHERE value < 10000
+			)
+			SELECT value FROM sequence
+		`)
+		if err != nil {
+			cancel()
+			t.Fatalf("open reader rows at iteration %d: %v", iteration, err)
+		}
+		if !rows.Next() {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("reader rows at iteration %d returned no first row: %v", iteration, rows.Err())
+		}
+		var value int64
+		if err := rows.Scan(&value); err != nil {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("scan first reader row at iteration %d: %v", iteration, err)
+		}
+		if value != 1 {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("first reader value at iteration %d = %d, want 1", iteration, value)
+		}
+
+		cancel()
+		for rows.Next() {
+			if err := rows.Scan(&value); err != nil {
+				closeTestRows(t, rows)
+				t.Fatalf("scan reader row at iteration %d: %v", iteration, err)
+			}
+			if value == 10000 {
+				closeTestRows(t, rows)
+				t.Fatalf("reader query completed after cancellation at iteration %d", iteration)
+			}
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close canceled reader rows at iteration %d: %v", iteration, err)
+		}
+		if err := rows.Err(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("reader Rows.Err() after cancellation at iteration %d: %v, want context.Canceled", iteration, err)
+		}
+	}
+}
+
+func TestRowsErrIgnoresCancellationAfterIterationCompletes(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "store.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+
+	t.Run("reader", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		rows, err := h.QueryContext(ctx, `SELECT 1 UNION ALL SELECT 2`)
+		if err != nil {
+			cancel()
+			t.Fatalf("open reader rows: %v", err)
+		}
+		var count int
+		for rows.Next() {
+			var value int
+			if err := rows.Scan(&value); err != nil {
+				cancel()
+				closeTestRows(t, rows)
+				t.Fatalf("scan reader row: %v", err)
+			}
+			count++
+		}
+		if count != 2 {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("reader returned %d rows, want 2", count)
+		}
+		if err := rows.Err(); err != nil {
+			cancel()
+			t.Fatalf("reader Rows.Err() after iteration: %v", err)
+		}
+
+		cancel()
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close exhausted reader rows: %v", err)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("reader Rows.Err() after later cancellation: %v", err)
+		}
+	})
+
+	t.Run("writer returning", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		const userID int64 = 9876543
+		rows, err := h.WriteQueryContext(ctx, `INSERT INTO users(id, kind) VALUES (?, 'bot') RETURNING id`, userID)
+		if err != nil {
+			cancel()
+			t.Fatalf("open writer rows: %v", err)
+		}
+		if !rows.Next() {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("writer rows returned no row: %v", rows.Err())
+		}
+		var returnedID int64
+		if err := rows.Scan(&returnedID); err != nil {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("scan writer row: %v", err)
+		}
+		if returnedID != userID {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatalf("returned user id = %d, want %d", returnedID, userID)
+		}
+		if rows.Next() {
+			cancel()
+			closeTestRows(t, rows)
+			t.Fatal("writer RETURNING query returned more than one row")
+		}
+		if err := rows.Err(); err != nil {
+			cancel()
+			t.Fatalf("writer Rows.Err() after iteration: %v", err)
+		}
+
+		cancel()
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close exhausted writer rows: %v", err)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("writer Rows.Err() after later cancellation: %v", err)
+		}
+
+		var persistedID int64
+		if err := h.QueryRowContext(context.Background(), `SELECT id FROM users WHERE id = ?`, userID).Scan(&persistedID); err != nil {
+			t.Fatalf("read inserted user: %v", err)
+		}
+		if persistedID != userID {
+			t.Fatalf("persisted user id = %d, want %d", persistedID, userID)
+		}
+	})
+}
+
+func TestWriterRowsCleanupErrorIsRecordedBeforeDBClose(t *testing.T) {
+	cleanupErr := errors.New("writer rows close failed")
+	pool := sql.OpenDB(&rowsCloseErrorConnector{closeErr: cleanupErr})
+	pool.SetMaxOpenConns(1)
+	db := &DB{writer: pool, reader: pool}
+	db.lifecycleCond = sync.NewCond(&db.lifecycleMu)
+	tx, err := db.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin writer transaction: %v", err)
+	}
+	rows, err := tx.QueryContext(context.Background(), `SELECT 1`)
+	if err != nil {
+		t.Fatalf("query writer rows: %v", err)
+	}
+	actualRelease := tx.release
+	releaseStarted := make(chan struct{})
+	allowRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(allowRelease) })
+	}
+	tx.release = func() {
+		actualRelease()
+		close(releaseStarted)
+		<-allowRelease
+	}
+	rows.finishTransaction = func(error) error { return tx.Commit() }
+	defer release()
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- db.Close() }()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("DB.Close() returned while writer rows held the transaction: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	rowsCloseDone := make(chan error, 1)
+	go func() { rowsCloseDone <- rows.Close() }()
+	select {
+	case <-releaseStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer rows did not release their transaction")
+	}
+	select {
+	case err := <-closeDone:
+		if !errors.Is(err, cleanupErr) {
+			t.Fatalf("DB.Close() error = %v, want writer rows cleanup error %v", err, cleanupErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DB.Close() remained blocked after writer transaction release")
+	}
+	release()
+	if err := <-rowsCloseDone; !errors.Is(err, cleanupErr) {
+		t.Fatalf("writer Rows.Close() error = %v, want %v", err, cleanupErr)
 	}
 }
 
@@ -973,6 +1263,7 @@ func TestCloseKeepsProcessLockDuringCanceledCommit(t *testing.T) {
 	connector := &blockingCommitConnector{commitStarted: commitStarted, releaseCommit: releaseCommit}
 	h.writer = sql.OpenDB(connector)
 	h.writer.SetMaxOpenConns(1)
+	h.serverAdminGuard = false
 
 	var releaseOnce sync.Once
 	releaseDriverCommit := func() {
@@ -1206,6 +1497,265 @@ func TestMigratorAppliesInVersionOrderOnceAndRejectsChangedHash(t *testing.T) {
 	_, err = openWithMigrations(context.Background(), path, key, Options{}, changed)
 	if err == nil || !strings.Contains(err.Error(), "000001") {
 		t.Fatalf("changed applied migration error = %v, want version 000001", err)
+	}
+}
+
+func TestMigratorRebuildPreservesCascadingChildrenAndRestoresForeignKeys(t *testing.T) {
+	migrations := migrationFS(
+		migration("000001_create_parent.sql", `
+CREATE TABLE parents (
+	id INTEGER PRIMARY KEY,
+	name TEXT NOT NULL
+);
+CREATE TABLE children (
+	id INTEGER PRIMARY KEY,
+	parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE
+);
+INSERT INTO parents(id, name) VALUES (1, 'parent');
+INSERT INTO children(id, parent_id) VALUES (1, 1);
+`),
+		migration("000002_rebuild_parent.sql", `-- teagram: foreign-keys=off
+CREATE TABLE parents_new (
+	id INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	note TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO parents_new(id, name) SELECT id, name FROM parents;
+DROP TABLE parents;
+ALTER TABLE parents_new RENAME TO parents;
+`),
+	)
+	h, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "store.db"), testKey(), Options{}, migrations)
+	if err != nil {
+		t.Fatalf("open database with parent rebuild migration: %v", err)
+	}
+	defer closeTestDB(t, h)
+
+	var childCount int
+	if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM children`).Scan(&childCount); err != nil {
+		t.Fatalf("count children after parent rebuild: %v", err)
+	}
+	if childCount != 1 {
+		t.Fatalf("child count after parent rebuild = %d, want 1", childCount)
+	}
+	if got := pragmaInt(t, h.writer, "foreign_keys"); got != 1 {
+		t.Fatalf("foreign_keys after migration = %d, want 1", got)
+	}
+	if _, err := h.ExecContext(context.Background(), `DELETE FROM parents WHERE id = 1`); err != nil {
+		t.Fatalf("delete parent after migration: %v", err)
+	}
+	if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM children`).Scan(&childCount); err != nil {
+		t.Fatalf("count children after cascading delete: %v", err)
+	}
+	if childCount != 0 {
+		t.Fatalf("child count after cascading delete = %d, want 0", childCount)
+	}
+}
+
+func TestMigratorRejectsUnsafeDropTableDirectiveForms(t *testing.T) {
+	const schema = `
+CREATE TABLE parents (id INTEGER PRIMARY KEY);
+CREATE TABLE children (
+	id INTEGER PRIMARY KEY,
+	parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE
+);
+INSERT INTO parents(id) VALUES (1);
+INSERT INTO children(id, parent_id) VALUES (1, 1);
+`
+	const rebuild = `
+CREATE TABLE parents_new (id INTEGER PRIMARY KEY);
+INSERT INTO parents_new(id) SELECT id FROM parents;
+DROP TABLE parents;
+ALTER TABLE parents_new RENAME TO parents;
+`
+
+	for _, test := range []struct {
+		name          string
+		directive     string
+		dropStatement string
+	}{
+		{name: "missing directive"},
+		{name: "comment between drop table keywords", dropStatement: "DROP/* a comment is SQLite whitespace */TABLE"},
+		{name: "misplaced", directive: "-- migration header\n-- teagram: foreign-keys=off\n"},
+		{name: "misspelled", directive: "--teagram: foreign-keys=off\n"},
+		{name: "uppercase marker", directive: "-- Teagram: foreign-keys=off\n"},
+		{name: "missing colon", directive: "-- teagram foreign-keys=off\n"},
+		{name: "alphanumeric marker", directive: "-- teagramforeignkeys=off\n"},
+		{name: "underscore marker", directive: "-- teagram_foreign_keys=off\n"},
+		{name: "hyphen marker", directive: "-- teagram-foreign-keys=off\n"},
+		{name: "byte order mark", directive: "\ufeff-- teagram: foreign-keys=off\n"},
+		{name: "unknown directive", directive: "-- teagram: foreign-keys=on\n"},
+		{name: "whitespace", directive: " -- teagram: foreign-keys=off\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "store.db")
+			key := testKey()
+			baseline := migrationFS(migration("000001_schema.sql", schema))
+			h, err := openWithMigrations(context.Background(), path, key, Options{}, baseline)
+			if err != nil {
+				t.Fatalf("open baseline database: %v", err)
+			}
+			if err := h.Close(); err != nil {
+				t.Fatalf("close baseline database: %v", err)
+			}
+
+			rebuildSQL := rebuild
+			if test.dropStatement != "" {
+				rebuildSQL = strings.Replace(rebuild, "DROP TABLE", test.dropStatement, 1)
+			}
+			migrations := migrationFS(
+				migration("000001_schema.sql", schema),
+				migration("000002_rebuild_parent.sql", test.directive+rebuildSQL),
+			)
+			if _, err := openWithMigrations(context.Background(), path, key, Options{}, migrations); err == nil || !strings.Contains(err.Error(), "directive") {
+				t.Fatalf("migration error = %v, want rejection requiring the exact directive", err)
+			}
+
+			h, err = openWithMigrations(context.Background(), path, key, Options{}, baseline)
+			if err != nil {
+				t.Fatalf("reopen after rejecting malformed directive: %v", err)
+			}
+			defer closeTestDB(t, h)
+
+			var childCount int
+			if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM children`).Scan(&childCount); err != nil {
+				t.Fatalf("count children after rejecting malformed directive: %v", err)
+			}
+			if childCount != 1 {
+				t.Fatalf("child count after rejecting malformed directive = %d, want 1", childCount)
+			}
+		})
+	}
+}
+
+func TestMigratorAllowsDropTableMentionsInCommentsAndStrings(t *testing.T) {
+	migrations := migrationFS(
+		migration("000001_schema.sql", `
+CREATE TABLE parents (id INTEGER PRIMARY KEY);
+CREATE TABLE children (
+	id INTEGER PRIMARY KEY,
+	parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE
+);
+INSERT INTO parents(id) VALUES (1);
+INSERT INTO children(id, parent_id) VALUES (1, 1);
+`),
+		migration("000002_notes.sql", `
+-- DROP TABLE parents is mentioned here, but this migration keeps the table.
+CREATE TABLE migration_notes (
+	message TEXT NOT NULL DEFAULT 'DROP TABLE parents'
+);
+INSERT INTO migration_notes DEFAULT VALUES;
+`),
+	)
+	h, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "store.db"), testKey(), Options{}, migrations)
+	if err != nil {
+		t.Fatalf("open database with DROP TABLE mentions in comments and strings: %v", err)
+	}
+	defer closeTestDB(t, h)
+
+	if got := pragmaInt(t, h.writer, "foreign_keys"); got != 1 {
+		t.Fatalf("foreign_keys after migration = %d, want 1", got)
+	}
+	var childCount int
+	if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM children`).Scan(&childCount); err != nil {
+		t.Fatalf("count children after mention-only migration: %v", err)
+	}
+	if childCount != 1 {
+		t.Fatalf("child count after mention-only migration = %d, want 1", childCount)
+	}
+	var message string
+	if err := h.QueryRowContext(context.Background(), `SELECT message FROM migration_notes`).Scan(&message); err != nil {
+		t.Fatalf("read migration note: %v", err)
+	}
+	if message != "DROP TABLE parents" {
+		t.Fatalf("migration note = %q, want literal DROP TABLE mention", message)
+	}
+}
+
+func TestMigratorKeepsForeignKeyActionsEnabledForOrdinaryMigrations(t *testing.T) {
+	migrations := migrationFS(
+		migration("000001_create_parent.sql", `
+CREATE TABLE parents (
+	id INTEGER PRIMARY KEY,
+	name TEXT NOT NULL
+);
+CREATE TABLE children (
+	id INTEGER PRIMARY KEY,
+	parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE
+);
+INSERT INTO parents(id, name) VALUES (1, 'original');
+INSERT INTO children(id, parent_id) VALUES (1, 1);
+`),
+		migration("000002_replace_parent.sql", `
+DELETE FROM parents WHERE id = 1;
+INSERT INTO parents(id, name) VALUES (1, 'replacement');
+`),
+	)
+	h, err := openWithMigrations(context.Background(), filepath.Join(t.TempDir(), "store.db"), testKey(), Options{}, migrations)
+	if err != nil {
+		t.Fatalf("open database with parent replacement migration: %v", err)
+	}
+	defer closeTestDB(t, h)
+
+	var childCount int
+	if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM children`).Scan(&childCount); err != nil {
+		t.Fatalf("count children after parent replacement: %v", err)
+	}
+	if childCount != 0 {
+		t.Fatalf("child count after parent replacement = %d, want 0 after ON DELETE CASCADE", childCount)
+	}
+}
+
+func TestMigratorRejectsForeignKeyViolationsAndKeepsMigrationPending(t *testing.T) {
+	const schema = `
+CREATE TABLE parents (id INTEGER PRIMARY KEY);
+CREATE TABLE children (
+	id INTEGER PRIMARY KEY,
+	parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE
+);
+INSERT INTO parents(id) VALUES (1);
+INSERT INTO children(id, parent_id) VALUES (1, 1);
+`
+	path := filepath.Join(t.TempDir(), "store.db")
+	key := testKey()
+	baseline := migrationFS(migration("000001_schema.sql", schema))
+	h, err := openWithMigrations(context.Background(), path, key, Options{}, baseline)
+	if err != nil {
+		t.Fatalf("open baseline database: %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close baseline database: %v", err)
+	}
+
+	withOrphan := migrationFS(
+		migration("000001_schema.sql", schema),
+		migration("000002_orphan_child.sql", `-- teagram: foreign-keys=off
+DELETE FROM parents WHERE id = 1;`),
+	)
+	if _, err := openWithMigrations(context.Background(), path, key, Options{}, withOrphan); err == nil || !strings.Contains(err.Error(), "foreign-key violation") {
+		t.Fatalf("orphaning migration error = %v, want a foreign-key violation", err)
+	}
+
+	h, err = openWithMigrations(context.Background(), path, key, Options{}, baseline)
+	if err != nil {
+		t.Fatalf("reopen after rejecting orphaning migration: %v", err)
+	}
+	defer closeTestDB(t, h)
+	for _, table := range []string{"parents", "children"} {
+		var count int
+		if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM `+table).Scan(&count); err != nil {
+			t.Fatalf("count %s after rejected migration: %v", table, err)
+		}
+		if count != 1 {
+			t.Fatalf("%s row count after rejected migration = %d, want 1", table, count)
+		}
+	}
+	var applied int
+	if err := h.QueryRowContext(context.Background(), `SELECT count(*) FROM _sqlite_migrations WHERE version = '2'`).Scan(&applied); err != nil {
+		t.Fatalf("read migration history after rejection: %v", err)
+	}
+	if applied != 0 {
+		t.Fatalf("orphaning migration history rows = %d, want 0", applied)
 	}
 }
 
@@ -1604,6 +2154,78 @@ func assertSecondProcessOpenFails(t *testing.T, path string) {
 type blockingCommitConnector struct {
 	commitStarted chan<- struct{}
 	releaseCommit <-chan struct{}
+}
+
+type rowsCloseErrorConnector struct {
+	closeErr error
+}
+
+func (connector *rowsCloseErrorConnector) Connect(context.Context) (driver.Conn, error) {
+	return &rowsCloseErrorConn{connector: connector}, nil
+}
+
+func (connector *rowsCloseErrorConnector) Driver() driver.Driver {
+	return connector
+}
+
+func (connector *rowsCloseErrorConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+type rowsCloseErrorConn struct {
+	connector *rowsCloseErrorConnector
+}
+
+func (conn *rowsCloseErrorConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (conn *rowsCloseErrorConn) Close() error {
+	return nil
+}
+
+func (conn *rowsCloseErrorConn) Begin() (driver.Tx, error) {
+	return conn.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+func (conn *rowsCloseErrorConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return rowsCloseErrorTx{}, nil
+}
+
+func (conn *rowsCloseErrorConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return &rowsCloseErrorRows{closeErr: conn.connector.closeErr}, nil
+}
+
+type rowsCloseErrorTx struct{}
+
+func (rowsCloseErrorTx) Commit() error {
+	return nil
+}
+
+func (rowsCloseErrorTx) Rollback() error {
+	return nil
+}
+
+type rowsCloseErrorRows struct {
+	closeErr error
+	yielded  bool
+}
+
+func (rows *rowsCloseErrorRows) Columns() []string {
+	return []string{"id"}
+}
+
+func (rows *rowsCloseErrorRows) Close() error {
+	return rows.closeErr
+}
+
+func (rows *rowsCloseErrorRows) Next(dest []driver.Value) error {
+	if rows.yielded {
+		return io.EOF
+	}
+	dest[0] = int64(1)
+	rows.yielded = true
+	return nil
 }
 
 func (connector *blockingCommitConnector) Connect(context.Context) (driver.Conn, error) {

@@ -23,6 +23,9 @@ else
     --profile demo
   )
 fi
+if [[ -n "${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" ]]; then
+  DEMO_COMPOSE_ARGS+=(--file "$TEAGRAM_COMPOSE_HUB_FALLBACK_FILE")
+fi
 # These variables are shared with scripts that source this file.
 # shellcheck disable=SC2034
 DEMO_STATE_DIR="$DEMO_REPO_ROOT/.state/teagram-demo"
@@ -60,6 +63,8 @@ DEMO_SEED_OWNER_USERNAME="demo_seed_owner"
 DEMO_IMAGE_REPOSITORY="ghcr.io/teagramhq/teagram-server-demo"
 DEMO_ACTIVE_RELEASE_FILE="$DEMO_STATE_DIR/active-release.json"
 DEMO_TAILNET_ENABLED_FILE="$DEMO_STATE_DIR/tailnet-enabled"
+DEMO_POSTGRES_CONFIG_BASELINE_FILE="$DEMO_STATE_DIR/postgres-config-baseline.sha"
+DEMO_POSTGRES_CONFIG_TRANSITION_FILE="$DEMO_STATE_DIR/postgres-config-transition"
 DEMO_TAILNET_COMPOSE_FILE="$DEMO_SCRIPT_DIR/teagram-dev-tailnet.compose.yaml"
 DEMO_TAILNET_ORIGIN="https://teagram-dev.tailaa4918.ts.net"
 demo_fail() {
@@ -135,6 +140,570 @@ demo_persist_tailnet_enabled() {
     demo_fail 'tailnet setting could not be installed'
     return 1
   fi
+}
+
+demo_read_postgres_config_baseline() {
+  local baseline_sha
+
+  [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" &&
+    -f "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" && ! -L "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" &&
+    "$(stat -c '%u:%a' "$DEMO_POSTGRES_CONFIG_BASELINE_FILE")" == '0:600' ]] || {
+    demo_fail 'PostgreSQL configuration baseline is missing, unsafe, or has invalid permissions'
+    return 1
+  }
+  baseline_sha=$(<"$DEMO_POSTGRES_CONFIG_BASELINE_FILE") || {
+    demo_fail 'PostgreSQL configuration baseline could not be read'
+    return 1
+  }
+  [[ "$baseline_sha" =~ ^[0-9a-f]{40}$ ]] || {
+    demo_fail 'PostgreSQL configuration baseline revision is invalid'
+    return 1
+  }
+  printf '%s\n' "$baseline_sha"
+}
+
+demo_write_postgres_config_baseline() {
+  local baseline_sha="${1:-}" temporary
+
+  [[ "$baseline_sha" =~ ^[0-9a-f]{40}$ ]] || {
+    demo_fail 'PostgreSQL configuration baseline revision is invalid'
+    return 1
+  }
+  [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" &&
+    ! -L "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" && -d "$DEMO_STATE_DIR" &&
+    ( ! -e "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" || -f "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" ) ]] || {
+    demo_fail 'PostgreSQL configuration baseline path is unsafe'
+    return 1
+  }
+  if ! temporary=$(mktemp "$DEMO_STATE_DIR/.postgres-config-baseline.XXXXXXXX"); then
+    demo_fail 'PostgreSQL configuration baseline could not be staged'
+    return 1
+  fi
+  if ! printf '%s\n' "$baseline_sha" > "$temporary" ||
+    ! chown root:root "$temporary" || ! chmod 0600 "$temporary"; then
+    rm -f -- "$temporary"
+    demo_fail 'PostgreSQL configuration baseline could not be written securely'
+    return 1
+  fi
+  if ! mv -f -- "$temporary" "$DEMO_POSTGRES_CONFIG_BASELINE_FILE"; then
+    rm -f -- "$temporary"
+    demo_fail 'PostgreSQL configuration baseline could not be installed'
+    return 1
+  fi
+}
+
+demo_read_postgres_config_transition() {
+  local phase
+  local -a fields=()
+
+  [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" &&
+    -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" && ! -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" &&
+    "$(stat -c '%u:%a' "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE")" == '0:600' ]] || {
+    demo_fail 'PostgreSQL configuration transition is missing, unsafe, or has invalid permissions'
+    return 1
+  }
+  mapfile -t fields < "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || {
+    demo_fail 'PostgreSQL configuration transition could not be read'
+    return 1
+  }
+  if [[ "${#fields[@]}" == 6 ]]; then
+    # Older transitions wrote the candidate hash immediately before publish.
+    # Treat those as publication recovery so a retry never resets guest data.
+    phase=resetting
+    [[ "${fields[4]}" == - ]] || phase=publishing
+    fields+=("$phase")
+  fi
+  [[ "${#fields[@]}" == 7 &&
+    "${fields[0]}" =~ ^[0-9a-f]{40}$ &&
+    "${fields[1]}" =~ ^[0-9a-f]{40}$ &&
+    "${fields[2]}" =~ ^[0-9a-f]{64}$ &&
+    "${fields[3]}" =~ ^[0-9a-f]{64}$ &&
+    ( "${fields[4]}" == - || "${fields[4]}" =~ ^[0-9a-f]{64}$ ) &&
+    "${fields[5]}" =~ ^[0-9a-f]{64}$ &&
+    "${fields[6]}" =~ ^(resetting|post-reset|publishing|verifying)$ &&
+    ( ( "${fields[6]}" == resetting || "${fields[6]}" == post-reset ) && "${fields[4]}" == - ||
+      ( "${fields[6]}" == publishing || "${fields[6]}" == verifying ) &&
+        "${fields[4]}" =~ ^[0-9a-f]{64}$ ) ]] || {
+    demo_fail 'PostgreSQL configuration transition is invalid'
+    return 1
+  }
+  printf '%s %s %s %s %s %s %s\n' \
+    "${fields[0]}" "${fields[1]}" "${fields[2]}" "${fields[3]}" \
+    "${fields[4]}" "${fields[5]}" "${fields[6]}"
+}
+
+demo_require_no_pending_postgres_config_transition() {
+  if [[ ! -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" &&
+    ! -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
+    return 0
+  fi
+  demo_read_postgres_config_transition > /dev/null || return 1
+  demo_fail 'weekly PostgreSQL maintenance transition is pending; retry the wipe before deployment'
+}
+
+demo_write_postgres_config_transition() {
+  local from_sha="${1:-}" target_sha="${2:-}" target_hash="${3:-}"
+  local client_config_sha="${4:-}" next_client_config_sha="${5:-}"
+  local blob_validation_sha="${6:-}" phase="${7:-resetting}" temporary
+
+  [[ "$from_sha" =~ ^[0-9a-f]{40}$ && "$target_sha" =~ ^[0-9a-f]{40}$ &&
+    "$target_hash" =~ ^[0-9a-f]{64}$ && "$client_config_sha" =~ ^[0-9a-f]{64}$ &&
+    ( "$next_client_config_sha" == - || "$next_client_config_sha" =~ ^[0-9a-f]{64}$ ) &&
+    "$blob_validation_sha" =~ ^[0-9a-f]{64}$ &&
+    "$phase" =~ ^(resetting|post-reset|publishing|verifying)$ &&
+    ( ( "$phase" == resetting || "$phase" == post-reset ) && "$next_client_config_sha" == - ||
+      ( "$phase" == publishing || "$phase" == verifying ) &&
+        "$next_client_config_sha" =~ ^[0-9a-f]{64}$ ) ]] || {
+    demo_fail 'PostgreSQL configuration transition values are invalid'
+    return 1
+  }
+  [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" &&
+    ! -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" && -d "$DEMO_STATE_DIR" &&
+    ( ! -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ) ]] || {
+    demo_fail 'PostgreSQL configuration transition path is unsafe'
+    return 1
+  }
+  if ! temporary=$(mktemp "$DEMO_STATE_DIR/.postgres-config-transition.XXXXXXXX"); then
+    demo_fail 'PostgreSQL configuration transition could not be staged'
+    return 1
+  fi
+  if ! printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+    "$from_sha" "$target_sha" "$target_hash" "$client_config_sha" \
+    "$next_client_config_sha" "$blob_validation_sha" "$phase" > "$temporary" ||
+    ! chown root:root "$temporary" || ! chmod 0600 "$temporary"; then
+    rm -f -- "$temporary"
+    demo_fail 'PostgreSQL configuration transition could not be written securely'
+    return 1
+  fi
+  if ! mv -f -- "$temporary" "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE"; then
+    rm -f -- "$temporary"
+    demo_fail 'PostgreSQL configuration transition could not be installed'
+    return 1
+  fi
+}
+
+demo_require_postgres_config_transition_evidence() {
+  local client_config_sha="${1:-}" blob_validation_sha="${2:-}"
+  local transition from_sha target_sha target_hash expected_client_sha next_client_sha expected_blob_sha phase
+
+  [[ "$client_config_sha" =~ ^[0-9a-f]{64}$ && "$blob_validation_sha" =~ ^[0-9a-f]{64}$ ]] || {
+    demo_fail 'PostgreSQL configuration transition evidence is invalid'
+    return 1
+  }
+  transition=$(demo_read_postgres_config_transition) || return 1
+  read -r from_sha target_sha target_hash expected_client_sha next_client_sha expected_blob_sha phase <<< "$transition"
+  : "$from_sha" "$target_sha" "$target_hash"
+  [[ "$client_config_sha" == "$expected_client_sha" ||
+    ( "$next_client_sha" != - && "$client_config_sha" == "$next_client_sha" ) ]] || {
+    demo_fail 'public client config changed since PostgreSQL maintenance began'
+    return 1
+  }
+  [[ "$blob_validation_sha" == "$expected_blob_sha" ]] || {
+    demo_fail 'blob-mode validation changed since PostgreSQL maintenance began'
+    return 1
+  }
+  if [[ "$phase" == verifying && "$client_config_sha" != "$next_client_sha" ]]; then
+    demo_fail 'published client config differs from the PostgreSQL maintenance transition'
+    return 1
+  fi
+}
+
+demo_postgres_config_transition_wipe_mode() {
+  local transition from_sha target_sha target_hash client_config_sha next_client_sha blob_validation_sha phase
+
+  transition=$(demo_read_postgres_config_transition) || return 1
+  read -r from_sha target_sha target_hash client_config_sha next_client_sha blob_validation_sha phase <<< "$transition"
+  : "$from_sha" "$target_sha" "$target_hash" "$client_config_sha" "$next_client_sha" "$blob_validation_sha"
+  case "$phase" in
+    resetting) printf 'reset\n' ;;
+    post-reset|publishing|verifying) printf 'resume\n' ;;
+    *) demo_fail 'PostgreSQL configuration transition phase is unsupported'; return 1 ;;
+  esac
+}
+
+demo_recover_stopped_postgres_config_transition() {
+  local expected_hash="${1:-}" target_render="${2:-}" target_hash transition
+  local from_sha target_sha transition_hash client_config_sha next_client_config_sha blob_validation_sha phase
+  local baseline_sha applied_hash applied_id='' pending_id='' applied_running=false pending_running=false
+  local container_id container_hash container_running container_name pending_name pending_mount applied_mount
+  local health_status running_status attempt
+  local previous_compose="$TMP_DIR/applied-postgres-docker-compose.yml"
+  local -a postgres_ids=() running_ids=()
+
+  [[ "$expected_hash" =~ ^[0-9a-f]{64}$ && -f "$target_render" && ! -L "$target_render" ]] || {
+    demo_fail 'pending PostgreSQL configuration hash is invalid during maintenance recovery'
+    return 1
+  }
+  transition=$(demo_read_postgres_config_transition) || return 1
+  read -r from_sha target_sha transition_hash client_config_sha next_client_config_sha \
+    blob_validation_sha phase <<< "$transition"
+  : "$target_sha" "$client_config_sha" "$next_client_config_sha" "$blob_validation_sha" "$phase"
+  [[ "$transition_hash" == "$expected_hash" ]] || {
+    demo_fail 'pending PostgreSQL transition hash changed during maintenance recovery'
+    return 1
+  }
+  baseline_sha=$(demo_read_postgres_config_baseline) || return 1
+  [[ "$baseline_sha" == "$from_sha" || "$baseline_sha" == "$target_sha" ]] || {
+    demo_fail 'PostgreSQL replacement does not match the applied maintenance baseline'
+    return 1
+  }
+  git -C "$DEMO_REPO_ROOT" show "$baseline_sha:docker-compose.yml" > "$previous_compose" || {
+    demo_fail 'applied PostgreSQL Compose configuration is unavailable during maintenance recovery'
+    return 1
+  }
+  applied_hash=$(demo_compose_with_file "$previous_compose" config --hash postgres |
+    awk '$1 == "postgres" {print $2}') || {
+    demo_fail 'applied PostgreSQL Compose hash could not be read during maintenance recovery'
+    return 1
+  }
+  [[ "$applied_hash" =~ ^[0-9a-f]{64}$ ]] || {
+    demo_fail 'applied PostgreSQL Compose hash is invalid during maintenance recovery'
+    return 1
+  }
+  target_hash=$(demo_compose config --hash postgres | awk '$1 == "postgres" {print $2}') || {
+    demo_fail 'target PostgreSQL Compose hash could not be read during maintenance recovery'
+    return 1
+  }
+  [[ "$target_hash" == "$expected_hash" ]] || {
+    demo_fail 'target PostgreSQL Compose hash changed during maintenance recovery'
+    return 1
+  }
+  demo_require_postgres_configuration_current "$target_render" "$expected_hash" "$applied_hash" || return 1
+
+  mapfile -t postgres_ids < <(demo_compose ps -a -q postgres)
+  mapfile -t running_ids < <(demo_compose ps --status running -q postgres)
+  if ((${#running_ids[@]} == 1 && ${#postgres_ids[@]} == 1)); then
+    [[ "${postgres_ids[0]}" == "${running_ids[0]}" ]] || {
+      demo_fail 'PostgreSQL containers are ambiguous during maintenance recovery'
+      return 1
+    }
+    container_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
+      "${running_ids[0]}") || {
+      demo_fail 'running PostgreSQL configuration hash could not be inspected during maintenance recovery'
+      return 1
+    }
+    [[ "$container_hash" == "$expected_hash" || "$container_hash" == "$applied_hash" ]] || {
+      demo_fail 'running PostgreSQL does not match the applied or pending maintenance configuration'
+      return 1
+    }
+    if [[ "$container_hash" == "$expected_hash" ]]; then
+      pending_name=$(docker inspect --format '{{.Name}}' "${running_ids[0]}") || {
+        demo_fail 'running PostgreSQL replacement name could not be inspected'
+        return 1
+      }
+      pending_name=${pending_name#/}
+      if [[ "${pending_name:0:12}" =~ ^[0-9a-f]{12}$ && "${pending_name:12:1}" == _ ]]; then
+        pending_name=${pending_name:13}
+        [[ -n "$pending_name" ]] || {
+          demo_fail 'running PostgreSQL replacement name is invalid'
+          return 1
+        }
+        docker rename "${running_ids[0]}" "$pending_name" || {
+          demo_fail 'running PostgreSQL replacement could not be renamed for maintenance recovery'
+          return 1
+        }
+      fi
+    fi
+    return 0
+  fi
+
+  ((${#running_ids[@]} <= 1)) || {
+    demo_fail 'multiple PostgreSQL containers are running during maintenance recovery'
+    return 1
+  }
+  ((${#postgres_ids[@]} == 1 || ${#postgres_ids[@]} == 2)) || {
+    demo_fail 'stopped PostgreSQL replacement is missing or ambiguous during maintenance recovery'
+    return 1
+  }
+
+  for container_id in "${postgres_ids[@]}"; do
+    container_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
+      "$container_id") || {
+      demo_fail 'PostgreSQL replacement configuration hash could not be inspected during maintenance recovery'
+      return 1
+    }
+    container_running=$(docker inspect --format '{{.State.Running}}' "$container_id") || {
+      demo_fail 'PostgreSQL replacement state could not be inspected during maintenance recovery'
+      return 1
+    }
+    if ((${#postgres_ids[@]} == 1)) &&
+      [[ "$container_running" == false && "$container_hash" == "$expected_hash" ]]; then
+      pending_id="$container_id"
+      pending_running=false
+    elif [[ "$container_hash" == "$applied_hash" ]]; then
+      [[ -z "$applied_id" ]] || {
+        demo_fail 'multiple PostgreSQL containers match the applied maintenance configuration'
+        return 1
+      }
+      applied_id="$container_id"
+      applied_running="$container_running"
+    elif [[ "$container_hash" == "$expected_hash" ]]; then
+      [[ -z "$pending_id" ]] || {
+        demo_fail 'multiple PostgreSQL containers match the pending maintenance configuration'
+        return 1
+      }
+      pending_id="$container_id"
+      pending_running="$container_running"
+    else
+      demo_fail 'PostgreSQL replacement pair does not match the applied and pending configurations'
+      return 1
+    fi
+  done
+
+  if ((${#postgres_ids[@]} == 1)); then
+    [[ -z "$applied_id" && -n "$pending_id" && "$pending_running" == false ]] || {
+      demo_fail 'stopped PostgreSQL replacement does not match the approved transition'
+      return 1
+    }
+    pending_name=$(docker inspect --format '{{.Name}}' "$pending_id") || {
+      demo_fail 'stopped PostgreSQL replacement name could not be inspected'
+      return 1
+    }
+    pending_name=${pending_name#/}
+    if [[ "${pending_name:0:12}" =~ ^[0-9a-f]{12}$ && "${pending_name:12:1}" == _ ]]; then
+      pending_name=${pending_name:13}
+      [[ -n "$pending_name" ]] || {
+        demo_fail 'stopped PostgreSQL replacement name is invalid'
+        return 1
+      }
+      docker rename "$pending_id" "$pending_name" || {
+        demo_fail 'stopped PostgreSQL replacement could not be renamed for maintenance recovery'
+        return 1
+      }
+    fi
+  else
+    [[ "$applied_hash" != "$expected_hash" && -n "$applied_id" && -n "$pending_id" &&
+      ( "$applied_running" == true || "$applied_running" == false ) &&
+      ( "$pending_running" == true || "$pending_running" == false ) &&
+      ! ( "$applied_running" == true && "$pending_running" == true ) ]] || {
+      demo_fail 'PostgreSQL replacement pair is ambiguous during maintenance recovery'
+      return 1
+    }
+    applied_mount=$(docker inspect --format \
+      '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Type}} {{.Name}}{{end}}{{end}}' \
+      "$applied_id") || {
+      demo_fail 'applied PostgreSQL data volume could not be inspected during maintenance recovery'
+      return 1
+    }
+    pending_mount=$(docker inspect --format \
+      '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Type}} {{.Name}}{{end}}{{end}}' \
+      "$pending_id") || {
+      demo_fail 'pending PostgreSQL data volume could not be inspected during maintenance recovery'
+      return 1
+    }
+    [[ "$applied_mount" =~ ^volume[[:space:]]+[^[:space:]]+$ && "$pending_mount" == "$applied_mount" ]] || {
+      demo_fail 'PostgreSQL replacement does not preserve the applied data volume'
+      return 1
+    }
+    container_name=$(docker inspect --format '{{.Name}}' "$applied_id") || {
+      demo_fail 'applied PostgreSQL container name could not be inspected'
+      return 1
+    }
+    container_name=${container_name#/}
+    pending_name=$(docker inspect --format '{{.Name}}' "$pending_id") || {
+      demo_fail 'pending PostgreSQL replacement name could not be inspected'
+      return 1
+    }
+    pending_name=${pending_name#/}
+    [[ "${pending_name:0:12}" =~ ^[0-9a-f]{12}$ && "${pending_name:12:1}" == _ &&
+      "${pending_name:13}" == "$container_name" ]] || {
+      demo_fail 'pending PostgreSQL replacement does not replace the applied container'
+      return 1
+    }
+    if [[ "$applied_running" == true ]]; then
+      docker stop --time 120 "$applied_id" || {
+        demo_fail 'applied PostgreSQL container could not be stopped during maintenance recovery'
+        return 1
+      }
+    fi
+  fi
+
+  if [[ "$pending_running" != true ]]; then
+    docker start "$pending_id" || {
+      demo_fail 'approved stopped PostgreSQL replacement could not be started'
+      return 1
+    }
+  fi
+  for ((attempt = 0; attempt < 120; attempt++)); do
+    running_status=$(docker inspect --format '{{.State.Running}}' "$pending_id") || {
+      demo_fail 'started PostgreSQL replacement state could not be inspected'
+      return 1
+    }
+    container_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' \
+      "$pending_id") || {
+      demo_fail 'started PostgreSQL replacement hash could not be inspected'
+      return 1
+    }
+    health_status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
+      "$pending_id") || {
+      demo_fail 'started PostgreSQL replacement health could not be inspected'
+      return 1
+    }
+    [[ "$running_status" == true && "$container_hash" == "$expected_hash" ]] || {
+      demo_fail 'started PostgreSQL replacement does not match the approved healthy configuration'
+      return 1
+    }
+    [[ "$health_status" == healthy ]] && break
+    [[ "$health_status" == starting ]] || {
+      demo_fail 'started PostgreSQL replacement is not healthy'
+      return 1
+    }
+    sleep 1
+  done
+  [[ "$health_status" == healthy ]] || {
+    demo_fail 'started PostgreSQL replacement did not become healthy within 120 seconds'
+    return 1
+  }
+  if [[ -n "$applied_id" ]]; then
+    # Do not pass -v: the validated pgdata volume must survive container replacement.
+    docker rm "$applied_id" || {
+      demo_fail 'applied PostgreSQL container could not be removed during maintenance recovery'
+      return 1
+    }
+    docker rename "$pending_id" "$container_name" || {
+      demo_fail 'pending PostgreSQL replacement could not be renamed during maintenance recovery'
+      return 1
+    }
+  fi
+  mapfile -t running_ids < <(demo_compose ps --status running -q postgres)
+  mapfile -t postgres_ids < <(demo_compose ps -a -q postgres)
+  ((${#running_ids[@]} == 1 && ${#postgres_ids[@]} == 1)) &&
+    [[ "${running_ids[0]}" == "$pending_id" && "${postgres_ids[0]}" == "$pending_id" ]] || {
+    demo_fail 'PostgreSQL replacement inventory changed during maintenance recovery'
+    return 1
+  }
+}
+
+demo_clear_postgres_config_transition() {
+  [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" &&
+    ! -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" &&
+    ( ! -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || -f "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ) ]] || {
+    demo_fail 'PostgreSQL configuration transition path is unsafe'
+    return 1
+  }
+  rm -f -- "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || {
+    demo_fail 'PostgreSQL configuration transition could not be cleared'
+    return 1
+  }
+}
+
+demo_reconcile_postgres_config_transition() {
+  local live_hash="$1" health_status="$2" transition from_sha target_sha target_hash
+  local client_config_sha next_client_config_sha blob_validation_sha phase
+  local baseline_sha pending_compose="$TMP_DIR/pending-postgres-docker-compose.yml" pending_hash
+
+  [[ "$live_hash" =~ ^[0-9a-f]{64}$ ]] || {
+    demo_fail 'live PostgreSQL Compose hash is invalid during transition reconciliation'
+    return 1
+  }
+  if [[ ! -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" && ! -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
+    return 0
+  fi
+  transition=$(demo_read_postgres_config_transition) || return 1
+  read -r from_sha target_sha target_hash client_config_sha next_client_config_sha blob_validation_sha phase <<< "$transition"
+  : "$client_config_sha" "$next_client_config_sha" "$blob_validation_sha" "$phase"
+  baseline_sha=$(demo_read_postgres_config_baseline) || return 1
+  [[ "$baseline_sha" == "$from_sha" || "$baseline_sha" == "$target_sha" ]] || {
+    demo_fail 'PostgreSQL configuration transition does not match the applied baseline'
+    return 1
+  }
+  if [[ "$live_hash" != "$target_hash" ]]; then
+    [[ "$baseline_sha" == "$from_sha" ]] && return 0
+    demo_fail 'applied PostgreSQL baseline differs from its pending transition'
+    return 1
+  fi
+  [[ "$health_status" == healthy ]] || {
+    demo_fail 'PostgreSQL is not healthy for configuration transition reconciliation'
+    return 1
+  }
+  git -C "$DEMO_REPO_ROOT" show "$target_sha:docker-compose.yml" > "$pending_compose" || {
+    demo_fail 'pending PostgreSQL Compose configuration is unavailable'
+    return 1
+  }
+  pending_hash=$(demo_compose_with_file "$pending_compose" config --hash postgres |
+    awk '$1 == "postgres" {print $2}') || {
+    demo_fail 'pending PostgreSQL Compose hash could not be read'
+    return 1
+  }
+  [[ "$pending_hash" == "$target_hash" ]] || {
+    demo_fail 'running PostgreSQL does not match its pending configuration transition'
+    return 1
+  }
+  if [[ "$baseline_sha" == "$from_sha" ]]; then
+    demo_write_postgres_config_baseline "$target_sha" || return 1
+  fi
+}
+
+demo_require_postgres_configuration_current() {
+  local target_render="$1" target_hash="$2" live_hash="$3" fallback_sha="${4:-}"
+  local previous_compose="$TMP_DIR/previous-docker-compose.yml"
+  local previous_render="$TMP_DIR/previous-docker-compose.json"
+  local previous_postgresql_config="$TMP_DIR/previous-postgresql.conf"
+  local baseline_sha previous_hash baseline_missing=0
+
+  [[ "$target_hash" =~ ^[0-9a-f]{64}$ && "$live_hash" =~ ^[0-9a-f]{64}$ ]] || {
+    demo_fail 'PostgreSQL Compose hash is invalid'
+    return 1
+  }
+  if [[ -e "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" || -L "$DEMO_POSTGRES_CONFIG_BASELINE_FILE" ]]; then
+    baseline_sha=$(demo_read_postgres_config_baseline) || return 1
+  else
+    baseline_sha="$fallback_sha"
+    [[ "$baseline_sha" =~ ^[0-9a-f]{40}$ ]] || {
+      demo_fail 'last applied PostgreSQL configuration baseline is unavailable'
+      return 1
+    }
+    baseline_missing=1
+  fi
+  git -C "$DEMO_REPO_ROOT" show "$baseline_sha:docker-compose.yml" > "$previous_compose" || {
+    demo_fail 'previous PostgreSQL Compose configuration is unavailable'
+    return 1
+  }
+  demo_compose_with_file "$previous_compose" config --format json > "$previous_render" || {
+    demo_fail 'previous PostgreSQL Compose configuration could not be rendered'
+    return 1
+  }
+  previous_hash=$(demo_compose_with_file "$previous_compose" config --hash postgres |
+    awk '$1 == "postgres" {print $2}') || {
+    demo_fail 'previous PostgreSQL Compose hash could not be read'
+    return 1
+  }
+  [[ "$previous_hash" =~ ^[0-9a-f]{64}$ && "$live_hash" == "$previous_hash" ]] || {
+    demo_fail 'running PostgreSQL Compose settings differ from the last applied configuration'
+    return 1
+  }
+  git -C "$DEMO_REPO_ROOT" show "$baseline_sha:deploy/teagram-demo/postgresql.conf" > "$previous_postgresql_config" || {
+    demo_fail 'previous PostgreSQL configuration file is unavailable'
+    return 1
+  }
+  cmp -s "$previous_postgresql_config" "$DEMO_REPO_ROOT/deploy/teagram-demo/postgresql.conf" || {
+    demo_fail 'PostgreSQL configuration file changed; handle database configuration changes separately'
+    return 1
+  }
+  # PostgreSQL's volume and backend network are top-level Compose resources,
+  # so they are not included in the service hash.
+  # shellcheck disable=SC2016 # These are jq variables, not shell expansions.
+  jq -e --slurpfile previous "$previous_render" '
+    ((.volumes // {}).pgdata == ($previous[0].volumes // {}).pgdata)
+    and ((.networks // {}).backend == ($previous[0].networks // {}).backend)
+  ' "$target_render" >/dev/null || {
+    demo_fail 'PostgreSQL volume or backend network changed; handle database resource migrations separately'
+    return 1
+  }
+  if [[ "$target_hash" != "$live_hash" ]]; then
+    # shellcheck disable=SC2016 # These are jq variables, not shell expansions.
+    jq -e --slurpfile previous "$previous_render" '
+      ((.services.postgres | del(.healthcheck)) ==
+        ($previous[0].services.postgres | del(.healthcheck)))
+    ' "$target_render" >/dev/null || {
+      demo_fail 'PostgreSQL Compose settings changed; handle database image or volume migrations separately'
+      return 1
+    }
+  fi
+  if (( baseline_missing == 1 )); then
+    demo_write_postgres_config_baseline "$baseline_sha" || return 1
+  fi
+  printf 'demo PostgreSQL target passes the last-applied configuration guard\n'
 }
 
 demo_valid_signup_username() {
@@ -1288,6 +1857,9 @@ demo_compose_with_file() {
   fi
   if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then
     compose_args+=(--profile demo)
+  fi
+  if [[ -n "${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" ]]; then
+    compose_args+=(--file "$TEAGRAM_COMPOSE_HUB_FALLBACK_FILE")
   fi
   shift
   demo_prepare_runtime_tmp_dirs_for_up "$@" || return 1

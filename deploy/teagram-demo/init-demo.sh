@@ -643,7 +643,33 @@ if (( IMPORT_MODE == 1 )); then
   exit 0
 fi
 if (( PREPARE_RUNTIME_MODE == 1 )); then
+  MODE_HELPER="$DEMO_SCRIPT_DIR/blob-mode/blob-mode-state.py"
+  MODE_FILE="$DEMO_AUTHORITY_DIR/mode.json"
+  JOURNAL_DIR="$DEMO_AUTHORITY_DIR/journal"
+  if [[ ! -e "$MODE_FILE" && ! -L "$MODE_FILE" &&
+    ( -e "$JOURNAL_DIR" || -L "$JOURNAL_DIR" ) ]]; then
+    demo_fail 'blob-mode journal exists without mode.json; preserve state and reconcile it before retrying'
+  fi
   demo_prepare_haproxy_runtime
+  if [[ -e "$MODE_FILE" || -L "$MODE_FILE" ]]; then
+    python3 "$MODE_HELPER" authority \
+      --state-dir "$DEMO_AUTHORITY_DIR" \
+      --report-root "$DEMO_STATE_DIR/reports" >/dev/null
+  else
+    TMP_DIR=$(mktemp -d "$DEMO_REPO_ROOT/.state/teagram-demo/init.XXXXXXXX")
+    chmod 0700 "$TMP_DIR"
+    if ! demo_compose config --format json \
+      > "$TMP_DIR/lima-compose.json" 2> "$TMP_DIR/compose.stderr"; then
+      demo_fail 'Lima Compose configuration could not be rendered for blob-mode initialization'
+    fi
+    python3 "$MODE_HELPER" initialize-lima \
+      --state-dir "$DEMO_AUTHORITY_DIR" \
+      --report-root "$DEMO_STATE_DIR/reports" \
+      --rendered-compose "$TMP_DIR/lima-compose.json" \
+      --compose-artifact "$DEMO_COMPOSE_FILE" \
+      --checkout "$DEMO_REPO_ROOT" \
+      --lock-path "$LOCK_PATH"
+  fi
   printf 'teagram-demo: Lima runtime configuration prepared\n'
   exit 0
 fi
@@ -729,6 +755,7 @@ if [[ -e "$MODE_FILE" || -L "$MODE_FILE" ]]; then
   demo_compose down --remove-orphans
   demo_bootstrap_compose up -d migrate
   demo_wait_migration demo_bootstrap_compose 'resume migrations'
+  demo_write_postgres_config_baseline "$SHA"
   demo_compose run --rm --no-deps teagramd-maintenance client-config > "$TMP_DIR/client.json"
   jq -e '
     .version == 1
@@ -804,6 +831,7 @@ FINGERPRINT=$(sed -n 's/.*fingerprint=\(-\{0,1\}[0-9][0-9]*\).*/\1/p' "$TMP_DIR/
 
 demo_bootstrap_compose up -d migrate
 demo_wait_migration demo_bootstrap_compose 'bootstrap migrations'
+demo_write_postgres_config_baseline "$SHA"
 demo_compose run --rm --no-deps teagramd-maintenance client-config > "$TMP_DIR/client.json"
 jq -e '
   .version == 1
