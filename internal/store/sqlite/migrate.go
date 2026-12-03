@@ -329,7 +329,7 @@ func readMigrations(fsys fs.FS) ([]migrationSource, error) {
 
 const migrationForeignKeysOffDirective = "-- teagram: foreign-keys=off"
 
-var migrationDropTablePattern = regexp.MustCompile(`(?i)\bdrop\s+table\b`)
+var migrationDropTablePattern = regexp.MustCompile(`(?i)\bdrop(?:\s|/\*[\s\S]*?\*/|--[^\r\n]*(?:\r?\n|$))+table\b`)
 
 func migrationDropsTable(contents []byte) bool {
 	return migrationDropTablePattern.Match(contents)

@@ -1570,10 +1570,12 @@ ALTER TABLE parents_new RENAME TO parents;
 `
 
 	for _, test := range []struct {
-		name      string
-		directive string
+		name          string
+		directive     string
+		dropStatement string
 	}{
 		{name: "missing directive"},
+		{name: "comment between drop table keywords", dropStatement: "DROP/* a comment is SQLite whitespace */TABLE"},
 		{name: "misplaced", directive: "-- migration header\n-- teagram: foreign-keys=off\n"},
 		{name: "misspelled", directive: "--teagram: foreign-keys=off\n"},
 		{name: "uppercase marker", directive: "-- Teagram: foreign-keys=off\n"},
@@ -1597,9 +1599,13 @@ ALTER TABLE parents_new RENAME TO parents;
 				t.Fatalf("close baseline database: %v", err)
 			}
 
+			rebuildSQL := rebuild
+			if test.dropStatement != "" {
+				rebuildSQL = strings.Replace(rebuild, "DROP TABLE", test.dropStatement, 1)
+			}
 			migrations := migrationFS(
 				migration("000001_schema.sql", schema),
-				migration("000002_rebuild_parent.sql", test.directive+rebuild),
+				migration("000002_rebuild_parent.sql", test.directive+rebuildSQL),
 			)
 			if _, err := openWithMigrations(context.Background(), path, key, Options{}, migrations); err == nil || !strings.Contains(err.Error(), "directive") {
 				t.Fatalf("migration error = %v, want rejection requiring the exact directive", err)
