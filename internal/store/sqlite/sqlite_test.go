@@ -1577,6 +1577,8 @@ ALTER TABLE parents_new RENAME TO parents;
 		{name: "misspelled", directive: "--teagram: foreign-keys=off\n"},
 		{name: "uppercase marker", directive: "-- Teagram: foreign-keys=off\n"},
 		{name: "missing colon", directive: "-- teagram foreign-keys=off\n"},
+		{name: "underscore marker", directive: "-- teagram_foreign_keys=off\n"},
+		{name: "hyphen marker", directive: "-- teagram-foreign-keys=off\n"},
 		{name: "byte order mark", directive: "\ufeff-- teagram: foreign-keys=off\n"},
 		{name: "unknown directive", directive: "-- teagram: foreign-keys=on\n"},
 		{name: "whitespace", directive: " -- teagram: foreign-keys=off\n"},

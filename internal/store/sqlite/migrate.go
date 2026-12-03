@@ -338,8 +338,11 @@ func migrationDisablesForeignKeys(contents []byte) (bool, error) {
 		if !strings.HasPrefix(marker, "teagram") {
 			continue
 		}
-		if len(marker) > len("teagram") && marker[len("teagram")] != ':' && marker[len("teagram")] != ' ' && marker[len("teagram")] != '\t' {
-			continue
+		if len(marker) > len("teagram") {
+			next := marker[len("teagram")]
+			if next >= 'a' && next <= 'z' || next >= '0' && next <= '9' {
+				continue
+			}
 		}
 		if index != 0 {
 			return false, fmt.Errorf("teagram migration directive must be on the first line (found on line %d)", index+1)
