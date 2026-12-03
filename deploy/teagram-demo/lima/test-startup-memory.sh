@@ -563,6 +563,10 @@ run_demo_seed() {
   fi
   SEED_PID=
   if ((status != 0)); then
+    if ! report_postgres_seed_container_state "$pg_id"; then
+      printf 'could not report PostgreSQL container state after failed demo-seed phase=%s\n' \
+        "$phase" | tee -a "$REPORT_FILE" >&2
+    fi
     if ! report_postgres_seed_log_events "$pg_id" "$seed_started_at"; then
       printf 'could not report PostgreSQL backend events after failed demo-seed phase=%s\n' \
         "$phase" | tee -a "$REPORT_FILE" >&2

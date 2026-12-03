@@ -50,6 +50,26 @@ seed_container_ids() {
     --filter "label=com.docker.compose.service=demo-seed"
 }
 
+# Preserve the Postgres container's terminal state before Compose cleanup.
+report_postgres_seed_container_state() {
+  local pg_id=$1 details status exit_code oom_killed
+  if ! details=$(docker inspect \
+    --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$pg_id"); then
+    printf 'could not inspect PostgreSQL container after failed demo-seed\n' >&2
+    return 1
+  fi
+  read -r status exit_code oom_killed <<<"$details"
+  [[ $status =~ ^(created|running|paused|restarting|removing|exited|dead)$ &&
+    $exit_code =~ ^-?[0-9]+$ && ($oom_killed == true || $oom_killed == false) ]] || {
+    printf 'PostgreSQL container state was not canonical after failed demo-seed\n' >&2
+    return 1
+  }
+  if [[ $status != running ]]; then
+    printf 'seed-postgres-container-stopped status=%s exit=%s OOMKilled=%s\n' \
+      "$status" "$exit_code" "$oom_killed" | tee -a "$REPORT_FILE"
+  fi
+}
+
 # Keep only backend termination and postmaster recovery markers. PostgreSQL
 # logs may contain query text, so never copy their full contents into the
 # report artifact.
@@ -86,7 +106,7 @@ wait_seed_container_stopped() {
 }
 
 kill_seed_container() {
-  local ids id
+  local ids id kill_status
   local -a container_ids=()
   if ! ids=$(seed_container_ids); then
     printf 'could not list demo-seed containers after PostgreSQL failure\n' >&2
@@ -96,12 +116,17 @@ kill_seed_container() {
   while IFS= read -r id; do
     [[ -n $id ]] && container_ids+=("$id")
   done <<<"$ids"
-  if ! docker kill "${container_ids[@]}" >/dev/null; then
-    printf 'docker kill failed for demo-seed container(s): %s\n' "$ids" >&2
+  if docker kill "${container_ids[@]}" >/dev/null; then
     wait_seed_container_stopped
     return "$?"
+  else
+    kill_status=$?
   fi
-  wait_seed_container_stopped
+  printf 'docker kill failed for demo-seed container(s): %s\n' "$ids" >&2
+  if ! wait_seed_container_stopped; then
+    return 1
+  fi
+  return "$kill_status"
 }
 
 # Samples PostgreSQL while the seed runs; a backend OOM can leave the
@@ -117,7 +142,7 @@ watch_seed_postgres() {
     fi
     read -r state oom_killed exit_code <<<"$state"
     if [[ $state != running ]]; then
-      printf 'seed-postgres-stopped t=%ss status=%s exit=%s OOMKilled=%s\n' \
+      printf 'seed-postgres-container-stopped t=%ss status=%s exit=%s OOMKilled=%s\n' \
         "$seconds" "$state" "$exit_code" "$oom_killed" | tee -a "$REPORT_FILE"
       if [[ -n $last_processes ]]; then
         printf 'last processes before the stop:\n%s\n' "$last_processes" | tee -a "$REPORT_FILE"

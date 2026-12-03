@@ -595,7 +595,7 @@ seed_watch = re.search(r"(?ms)^watch_seed_postgres\(\) \{\n(?P<body>.*?)^\}", se
 seed_runner = re.search(r"(?ms)^run_demo_seed\(\) \{\n(?P<body>.*?)^\}", startup)
 cleanup = re.search(r"(?ms)^cleanup\(\) \{\n(?P<body>.*?)^\}", startup)
 kill_failure = (
-    re.search(r"if ! docker kill .*?; then(?P<body>.*?)\n  fi", seed_kill.group("body"), re.S)
+    re.search(r"else(?P<body>.*?)\n  fi", seed_kill.group("body"), re.S)
     if seed_kill is not None
     else None
 )
@@ -603,6 +603,8 @@ if (
     seed_kill is None
     or "docker kill" not in seed_kill.group("body")
     or "wait_seed_container_stopped" not in seed_kill.group("body")
+    or 'kill_status=$?' not in seed_kill.group("body")
+    or 'return "$kill_status"' not in seed_kill.group("body")
     or seed_wait is None
     or "could not confirm demo-seed container stopped" not in seed_wait.group("body")
     or kill_failure is None
@@ -616,6 +618,7 @@ if (
     or "postgres_oom_kill_count \"$cgroup\"" not in seed_runner.group("body")
     or '"$oom_kill_start"' not in seed_runner.group("body")
     or 'report_postgres_seed_log_events "$pg_id" "$seed_started_at"' not in seed_runner.group("body")
+    or 'report_postgres_seed_container_state "$pg_id"' not in seed_runner.group("body")
     or cleanup is None
 ):
     raise SystemExit("Lima seed watcher must surface stop errors and confirm the container stopped")
@@ -625,6 +628,7 @@ if not (
     < seed_runner_body.find('return "$status"')
     < seed_runner_body.find('if wait "$seed_pid"')
     < seed_runner_body.find('if ((status != 0))')
+    < seed_runner_body.find('report_postgres_seed_container_state "$pg_id"')
     < seed_runner_body.find('report_postgres_seed_log_events "$pg_id" "$seed_started_at"')
 ):
     raise SystemExit("Lima seed watcher must return on a stop error before waiting for demo-seed")
@@ -717,17 +721,32 @@ diagnostic_step = re.search(
     r"(?P<body>.*?)(?=^      - name: |\Z)",
     job_body,
 )
+diagnostic_gate = re.search(
+    r"(?ms)^      - name: Enforce the 49 MiB seed diagnostic result\n"
+    r"(?P<body>.*?)(?=^      - name: |\Z)",
+    job_body,
+)
 if step is None or "bash deploy/teagram-demo/lima/test-startup-memory.sh --reseed" not in step.group("body"):
     raise SystemExit("CI Compose test job must run the full-stack Lima startup and reseed memory checks")
 if (
     diagnostic_step is None
+    or "id: seed_diagnostic" not in diagnostic_step.group("body")
+    or "continue-on-error: true" not in diagnostic_step.group("body")
     or 'LIMA_POSTGRES_CAP_MIB: "49"' not in diagnostic_step.group("body")
     or "seed-postgres-oom-kill" not in diagnostic_step.group("body")
+    or "seed-postgres-container-stopped" not in diagnostic_step.group("body")
+    or "OOMKilled=true" not in diagnostic_step.group("body")
     or "seed-postgres-backend-sigkill" not in diagnostic_step.group("body")
     or "seed-postgres-reinitializing" not in diagnostic_step.group("body")
     or not (0 <= job_body.find(diagnostic_step.group(0)) < job_body.find(step.group(0)))
 ):
     raise SystemExit("CI must reproduce a seed-time PostgreSQL backend kill under cgroup pressure before the raised-cap reseed check")
+if (
+    diagnostic_gate is None
+    or "steps.seed_diagnostic.outcome" not in diagnostic_gate.group("body")
+    or job_body.find(diagnostic_gate.group(0)) < job_body.find("name: Tear down")
+):
+    raise SystemExit("CI must enforce the diagnostic result after collecting the raised-cap reseed report")
 if job_body.find("name: Build image") > job_body.find("name: Verify Lima startup and reseed memory headroom"):
     raise SystemExit("Lima full-stack memory check must reuse the image built in test-compose")
 if "timeout-minutes: 45" not in step.group("body") or "timeout-minutes: 75" not in job_body:
@@ -837,6 +856,123 @@ SH
 
 run_seed_oom_watch_case
 
+run_seed_postgres_stop_case() {
+  local fixture=$TMP_DIR/seed-watch-postgres-stop report=$TMP_DIR/seed-watch-postgres-stop.txt
+  local harness=$TMP_DIR/seed-watch-postgres-stop-test.sh output=$TMP_DIR/seed-watch-postgres-stop.out
+  mkdir -p "$fixture"
+  printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' > "$fixture/memory.events"
+  printf '0\n' > "$fixture/memory.current"
+  printf 'anon 0\nfile 0\nkernel 0\nshmem 0\n' > "$fixture/memory.stat"
+  : > "$fixture/cgroup.procs"
+  cat > "$harness" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fixture=$1
+source_file=$2
+REPORT_FILE=$3
+PROJECT=seed-watch-postgres-stop-test
+source "$source_file"
+
+docker() {
+  case ${1:-} in
+    inspect)
+      if [[ -e $fixture/postgres-stopped ]]; then
+        printf 'exited false 137\n'
+      else
+        printf 'running false 0\n'
+      fi
+      ;;
+    ps)
+      [[ -e $fixture/seed-killed ]] || printf 'seed-container\n'
+      ;;
+    kill)
+      touch "$fixture/seed-killed"
+      ;;
+    *) printf 'unexpected docker command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+sleep() {
+  [[ ${1:-} == 2 ]] || { printf 'unexpected sleep: %s\n' "$*" >&2; return 2; }
+  local count=0
+  [[ ! -f $fixture/sleep-count ]] || count=$(<"$fixture/sleep-count")
+  printf '%s\n' "$((count + 1))" > "$fixture/sleep-count"
+  touch "$fixture/postgres-stopped"
+}
+
+if ! watch_seed_postgres "$$" "$SECONDS" "$fixture" postgres-container 0; then
+  printf 'watcher failed while stopping demo-seed after PostgreSQL exited\n' >&2
+  exit 1
+fi
+[[ -e $fixture/seed-killed ]] || { printf 'watcher did not kill demo-seed\n' >&2; exit 1; }
+[[ $(<"$fixture/sleep-count") == 1 ]] || { printf 'watcher did not stop on the first stopped-container sample\n' >&2; exit 1; }
+grep -Eq 'seed-postgres-container-stopped .*status=exited exit=137 OOMKilled=false' "$REPORT_FILE" \
+  || { printf 'watcher did not report the stopped PostgreSQL container\n' >&2; exit 1; }
+SH
+  chmod 755 "$harness"
+  if bash "$harness" "$fixture" "$SCRIPT_DIR/seed-memory-watch.sh" "$report" > "$output" 2>&1; then
+    ok 'Lima seed watcher stops demo-seed promptly when PostgreSQL exits'
+  else
+    not_ok 'Lima seed watcher stops demo-seed promptly when PostgreSQL exits'
+    cat "$output" >&2
+    [[ ! -f $report ]] || cat "$report" >&2
+  fi
+}
+
+run_seed_postgres_stop_case
+
+run_seed_kill_error_case() {
+  local fixture=$TMP_DIR/seed-watch-kill-error
+  local harness=$TMP_DIR/seed-watch-kill-error-test.sh output=$TMP_DIR/seed-watch-kill-error.out
+  mkdir -p "$fixture"
+  cat > "$harness" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fixture=$1
+source_file=$2
+PROJECT=seed-watch-kill-error-test
+source "$source_file"
+
+docker() {
+  case ${1:-} in
+    ps)
+      local count=0
+      [[ ! -f $fixture/ps-count ]] || count=$(<"$fixture/ps-count")
+      count=$((count + 1))
+      printf '%s\n' "$count" > "$fixture/ps-count"
+      if ((count == 1)); then
+        printf 'seed-container\n'
+      fi
+      ;;
+    kill)
+      printf 'injected docker kill failure\n' >&2
+      return 42
+      ;;
+    *) printf 'unexpected docker command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+status=0
+if kill_seed_container; then
+  printf 'docker kill failure was masked by the stopped-container check\n' >&2
+  exit 1
+else
+  status=$?
+fi
+[[ $status == 42 ]] || { printf 'kill_seed_container returned %s instead of 42\n' "$status" >&2; exit 1; }
+[[ $(<"$fixture/ps-count") == 2 ]] || { printf 'seed stop was not confirmed after docker kill failed\n' >&2; exit 1; }
+SH
+  chmod 755 "$harness"
+  if bash "$harness" "$fixture" "$SCRIPT_DIR/seed-memory-watch.sh" > "$output" 2>&1; then
+    ok 'Lima seed watcher preserves Docker kill failures after confirming the seed stopped'
+  else
+    not_ok 'Lima seed watcher preserves Docker kill failures after confirming the seed stopped'
+    cat "$output" >&2
+  fi
+}
+
+run_seed_kill_error_case
+
 run_seed_postgres_log_case() {
   local fixture=$TMP_DIR/seed-postgres-log report=$TMP_DIR/seed-postgres-log.txt
   local harness=$TMP_DIR/seed-postgres-log-test.sh output=$TMP_DIR/seed-postgres-log.out
@@ -855,15 +991,31 @@ source_file=$2
 REPORT_FILE=$3
 source "$source_file"
 docker() {
-  [[ ${1:-} == logs && ${2:-} == --since && ${3:-} == 2026-12-03T08:00:00Z &&
-    ${4:-} == postgres-container ]] || {
-    printf 'unexpected docker logs arguments: %s\n' "$*" >&2
-    return 2
-  }
-  cat "$fixture/postgres.log"
+  case ${1:-} in
+    logs)
+      [[ ${2:-} == --since && ${3:-} == 2026-12-03T08:00:00Z &&
+        ${4:-} == postgres-container ]] || {
+        printf 'unexpected docker logs arguments: %s\n' "$*" >&2
+        return 2
+      }
+      cat "$fixture/postgres.log"
+      ;;
+    inspect)
+      [[ ${2:-} == --format && ${3:-} == '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' &&
+        ${4:-} == postgres-container ]] || {
+        printf 'unexpected docker inspect arguments: %s\n' "$*" >&2
+        return 2
+      }
+      printf 'exited 137 false\n'
+      ;;
+    *) printf 'unexpected docker command: %s\n' "$*" >&2; return 2 ;;
+  esac
 }
 : > "$REPORT_FILE"
+report_postgres_seed_container_state postgres-container
 report_postgres_seed_log_events postgres-container 2026-12-03T08:00:00Z
+grep -Fq 'seed-postgres-container-stopped status=exited exit=137 OOMKilled=false' "$REPORT_FILE" \
+  || { printf 'report omitted the Postgres container exit state\n' >&2; exit 1; }
 grep -Fq 'seed-postgres-backend-sigkill pid=244' "$REPORT_FILE" \
   || { printf 'report omitted the backend SIGKILL marker\n' >&2; exit 1; }
 grep -Fq 'seed-postgres-recovery-started' "$REPORT_FILE" \

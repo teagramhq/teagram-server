@@ -204,9 +204,24 @@ cap-pressure backend failure remains a plausible cause, not an established one.
 The `lima-seed-diagnostic-49m` artifact contains the cgroup samples; the
 backend signal and recovery messages are in the linked job log. In run 47024405346,
 healthy initial and reseed calls completed in 49 seconds and 45 seconds. The
-49 MiB diagnostic gate accepts either a recorded cgroup OOM kill or a backend
-SIGKILL followed by postmaster recovery while the cgroup limit is being hit,
-before the raised-cap reseed runs.
+49 MiB diagnostic gate accepts a recorded cgroup OOM kill, a Docker-confirmed
+container OOM kill under cgroup pressure, or a backend SIGKILL followed by
+postmaster recovery while the cgroup limit is being hit, before the raised-cap
+reseed runs.
+
+On PR head `bee08f34`, [CI run 47069683537](https://github.com/teagramhq/teagram-server/actions/runs/47069683537)
+failed in the 49 MiB diagnostic, before the raised-cap reseed. Its artifact
+recorded `current=51,261,440 bytes`, `max=409`, `oom=0`, and `oom_kill=0` at
+19 seconds; `demo-seed` then returned an INTERNAL RPC error and exited after
+21 seconds. The job log's final Compose state showed PostgreSQL `Exited (137)`.
+This is a PostgreSQL container SIGKILL after `memory.events:max` had increased,
+not a recorded backend `oom_kill`; the run did not capture Docker's
+`OOMKilled` state, so it cannot establish who sent the signal or count as a
+confirmed OOM reproduction. It did not reproduce the 10-minute stall on
+`0b510382`, so that run's cause remains unresolved. Since this
+diagnostic stopped the job before the final-cap reseed, the successful 68 MiB
+per-service measurements in the table above remain from run 47024405346 and
+are not measurements from `bee08f34`.
 
 ## Blobs
 

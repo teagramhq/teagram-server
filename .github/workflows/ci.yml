@@ -3797,7 +3797,9 @@ jobs:
             || { echo "Compose image revision label is '$revision'"; exit 1; }
 
       - name: Diagnose a seed-time PostgreSQL kill at 49 MiB
+        id: seed_diagnostic
         if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
         timeout-minutes: 15
         env:
           LIMA_STARTUP_MEMORY_REPORT: ${{ runner.temp }}/lima-49m-diagnostic.txt
@@ -3821,18 +3823,24 @@ jobs:
             grep -Fq 'seed-postgres-oom-kill' "$LIMA_STARTUP_MEMORY_REPORT"; then
             reproduction=cgroup-oom-kill
           elif [[ -s "$LIMA_STARTUP_MEMORY_REPORT" ]] &&
+            grep -Eq 'seed-postgres-container-stopped .*status=exited exit=137 OOMKilled=true' "$LIMA_STARTUP_MEMORY_REPORT" &&
+            grep -Eq 'seed-sample .*max [1-9][0-9]* .*oom_kill 0' "$LIMA_STARTUP_MEMORY_REPORT"; then
+            reproduction=container-oom-kill-under-cap-pressure
+          elif [[ -s "$LIMA_STARTUP_MEMORY_REPORT" ]] &&
             grep -Fq 'seed-postgres-backend-sigkill' "$LIMA_STARTUP_MEMORY_REPORT" &&
             grep -Fq 'seed-postgres-reinitializing' "$LIMA_STARTUP_MEMORY_REPORT" &&
             grep -Eq 'seed-sample .*max [1-9][0-9]* .*oom_kill 0' "$LIMA_STARTUP_MEMORY_REPORT"; then
             reproduction=backend-sigkill-under-cap-pressure
           fi
           if [[ -z $reproduction ]]; then
-            printf '49 MiB diagnostic did not record a seed-time PostgreSQL backend kill under cgroup pressure (exit %s)\n' "$status" >&2
+            printf '49 MiB diagnostic did not confirm a PostgreSQL OOM kill or backend SIGKILL under cgroup pressure (exit %s)\n' "$status" >&2
             [[ ! -f "$LIMA_STARTUP_MEMORY_REPORT" ]] || cat "$LIMA_STARTUP_MEMORY_REPORT" >&2
             exit 1
           fi
           if [[ $reproduction == cgroup-oom-kill ]]; then
             printf 'Reproduced PostgreSQL cgroup oom_kill during demo-seed at 49 MiB (exit %s)\n' "$status"
+          elif [[ $reproduction == container-oom-kill-under-cap-pressure ]]; then
+            printf 'Docker marked the PostgreSQL container OOM-killed during demo-seed at 49 MiB; cgroup max events increased (exit %s)\n' "$status"
           else
             printf 'Reproduced a PostgreSQL backend SIGKILL during demo-seed under 49 MiB cgroup pressure; oom_kill stayed zero (exit %s)\n' "$status"
           fi
@@ -4401,6 +4409,16 @@ jobs:
           # failed before it was written left nothing up to tear down.
           [ -e .env ] || exit 0
           docker compose down -v
+
+      - name: Enforce the 49 MiB seed diagnostic result
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        env:
+          DIAGNOSTIC_OUTCOME: ${{ steps.seed_diagnostic.outcome }}
+        run: |
+          if [[ "$DIAGNOSTIC_OUTCOME" != success ]]; then
+            printf '49 MiB seed diagnostic did not establish the failure mechanism; see its report above\n' >&2
+            exit 1
+          fi
 
   test-photo-worker:
     name: 'test: photo-worker (${{ matrix.arch }})'
