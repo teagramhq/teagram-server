@@ -331,7 +331,14 @@ func migrationDisablesForeignKeys(contents []byte) (bool, error) {
 		comment := strings.TrimLeft(line, " \t")
 		comment = strings.TrimPrefix(comment, "\ufeff")
 		comment = strings.TrimLeft(comment, " \t")
-		if !strings.HasPrefix(comment, "--") || !strings.HasPrefix(strings.TrimLeft(comment[2:], " \t"), "teagram:") {
+		if !strings.HasPrefix(comment, "--") {
+			continue
+		}
+		marker := strings.ToLower(strings.TrimLeft(comment[2:], " \t"))
+		if !strings.HasPrefix(marker, "teagram") {
+			continue
+		}
+		if len(marker) > len("teagram") && marker[len("teagram")] != ':' && marker[len("teagram")] != ' ' && marker[len("teagram")] != '\t' {
 			continue
 		}
 		if index != 0 {
