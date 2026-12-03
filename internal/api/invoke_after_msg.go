@@ -37,6 +37,7 @@ func (h *handlers) handleInvokeAfterMsgRefusal(c *mtproto.Conn, req *mtproto.Req
 			h.log.Warn("invokeAfterMsg dependency unavailable",
 				"type_id", fmt.Sprintf("%#x", innerID),
 				"method", methodName(innerID),
+				"layer", declaredLayerLogValue(c),
 				"error", errMethodNotImplBurst.Error(),
 				"suppressed", suppressed,
 			)
@@ -51,6 +52,7 @@ func (h *handlers) handleInvokeAfterMsgRefusal(c *mtproto.Conn, req *mtproto.Req
 		h.log.Warn("invokeAfterMsg dependency unavailable",
 			"type_id", fmt.Sprintf("%#x", innerID),
 			"method", methodName(innerID),
+			"layer", declaredLayerLogValue(c),
 			"error_code", answer.Code,
 			"error", answer.Message,
 			"suppressed", suppressed,

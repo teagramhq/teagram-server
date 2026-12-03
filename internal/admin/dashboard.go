@@ -92,15 +92,24 @@ func metricsStreamOpenHTML(d DashboardData) string {
 		`" data-replica-id="` + html.EscapeString(d.ReplicaID) + `">`
 }
 
+type connectionLayerDisplay struct {
+	Layer       string
+	Connections string
+}
+
 // DashboardData is the template data for GET /admin/dashboard. Exported for
 // testing.
 type DashboardData struct {
 	// Legacy fields are retained for the JSON/SSE compatibility renderer and
 	// existing callers. The page uses the grouped M21 data below.
-	Connections string
-	Sessions    string
-	Messages1H  string
-	MaxPtsGap   string
+	Connections                string
+	Sessions                   string
+	ConnectionsByLayer         []connectionLayerDisplay
+	ConnectionsByLayerCoverage string
+	ConnectionsByLayerSampled  string
+	ConnectionsByLayerEligible string
+	Messages1H                 string
+	MaxPtsGap                  string
 
 	// Accounts
 	TotalUsers      string
@@ -368,6 +377,29 @@ func BuildDashboardData(m MetricsResponse, csrfToken string) DashboardData {
 	}
 	if m.ReplicaID != nil {
 		d.ReplicaID = *m.ReplicaID
+	}
+	layers := make([]string, 0, len(m.ConnectionsByLayer))
+	d.ConnectionsByLayerSampled = safeCount(int64(m.ConnectionsByLayerSampled))
+	d.ConnectionsByLayerEligible = safeCount(int64(m.ConnectionsByLayerEligible))
+	switch {
+	case m.ConnectionsByLayerComplete && m.ConnectionsByLayerEligible == 0:
+		d.ConnectionsByLayerCoverage = "No live connections"
+	case m.ConnectionsByLayerComplete:
+		d.ConnectionsByLayerCoverage = "Full coverage"
+	case m.ConnectionsByLayerSampled > 0:
+		d.ConnectionsByLayerCoverage = "Partial coverage"
+	default:
+		d.ConnectionsByLayerCoverage = "Unavailable"
+	}
+	for layer := range m.ConnectionsByLayer {
+		layers = append(layers, layer)
+	}
+	slices.Sort(layers)
+	for _, layer := range layers {
+		d.ConnectionsByLayer = append(d.ConnectionsByLayer, connectionLayerDisplay{
+			Layer:       layer,
+			Connections: safeCount(int64(m.ConnectionsByLayer[layer])),
+		})
 	}
 	replicaLabel := d.ReplicaID
 	if replicaLabel == "" {

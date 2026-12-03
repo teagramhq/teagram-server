@@ -151,8 +151,7 @@ func concurrentRPCBarrier(req *Request) bool {
 	if !isInvokeWrapper(id) {
 		return false
 	}
-	_, transparent := concurrentRPCMethodID(body)
-	return !transparent
+	return !concurrentRPCMethodID(body).valid
 }
 
 func concurrentRPCRequestView(req *Request) (*Request, bool) {
@@ -232,10 +231,11 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 	if !valid {
 		return false, nil
 	}
-	typeID, directMethod := concurrentRPCMethodID(view.BodyBuffer())
-	if !directMethod {
+	method := concurrentRPCMethodID(view.BodyBuffer())
+	if !method.valid {
 		return false, nil
 	}
+	typeID := method.typeID
 	if barrier, ok := handler.(ConcurrentRPCBarrierClassifier); ok && barrier.MustWaitForConcurrentRPC(typeID) && c.concurrentRPCs.pending() {
 		if err := c.concurrentRPCs.wait(); err != nil {
 			return true, err
@@ -249,6 +249,26 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 	// bodies cannot turn the queue into per-connection memory amplification.
 	if len(req.Buf.Buf) > maxConcurrentRPCBodyBytes || len(view.BodyBuffer().Buf) > maxConcurrentRPCBodyBytes {
 		return false, nil
+	}
+	if method.hasLayer {
+		// Validate before replay admission. A rejected request must remain
+		// eligible for a bad_msg_notification when the client retransmits it.
+		if s.checkMsgIDTime {
+			if msgIDTimeError(req.MsgID, s.clock.Now()) != 0 {
+				return false, nil
+			}
+			req.msgIDTimeChecked = true
+		}
+		// Replay admission is the receive-order boundary for a declaration. A
+		// retransmission must be discarded or answered before it can change the
+		// connection's layer, even when its original RPC is queued or complete.
+		execute, err := c.admitContentRPC(req)
+		if err != nil || !execute {
+			return true, err
+		}
+		req.contentRPCAdmitted = true
+		c.setDeclaredLayer(method.declaredLayer)
+		req.declaredLayerRecorded = true
 	}
 	req.rpcTypeID = typeID
 	req.rpcTypeIDSet = true

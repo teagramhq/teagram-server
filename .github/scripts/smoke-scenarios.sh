@@ -76,5 +76,6 @@ SMOKE_SCENARIOS=(
   secret-chat-blocked-message
   provisioned-account-login
   admin-proxy-login
+  api-layer-metrics
   admin-sticker-takedown
 )

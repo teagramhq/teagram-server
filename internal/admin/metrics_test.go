@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/admin"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
@@ -129,6 +133,55 @@ func TestMetricsHandler(t *testing.T) {
 		if !strings.Contains(body, field) {
 			t.Errorf("metrics response missing notification field %s", field)
 		}
+	}
+}
+
+func TestMetricsHandlerCountsConnectionsByDeclaredLayer(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dsn := pgtest.DSN(t)
+	st, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }() //nolint:errcheck // best-effort close in test
+
+	registry := mtproto.NewSessionRegistry()
+	declared := &mtproto.Conn{}
+	var body bin.Buffer
+	if err := (&tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.HelpGetConfigRequest{}}).Encode(&body); err != nil {
+		t.Fatalf("encode layer declaration: %v", err)
+	}
+	pass := mtproto.HandlerFunc(func(_ *mtproto.Conn, _ *mtproto.Request) error { return nil })
+	if err := mtproto.UnpackInvokeWithAfterMsg(pass, nil).OnMessage(declared, &mtproto.Request{Buf: &body}); err != nil {
+		t.Fatalf("dispatch layer declaration: %v", err)
+	}
+	if !registry.Add(1, declared) || !registry.Add(2, &mtproto.Conn{}) {
+		t.Fatal("register test connections")
+	}
+
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/admin/metrics", nil)
+	rec := httptest.NewRecorder()
+	admin.Handler(registry, st).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin/metrics returned %d: %s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		ConnectionsByLayer         map[string]int `json:"connections_by_layer"`
+		ConnectionsByLayerEligible int            `json:"connections_by_layer_eligible"`
+		ConnectionsByLayerSampled  int            `json:"connections_by_layer_sampled"`
+		ConnectionsByLayerComplete bool           `json:"connections_by_layer_complete"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode metrics: %v", err)
+	}
+	want := map[string]int{"228": 1, "unknown": 1}
+	if !reflect.DeepEqual(response.ConnectionsByLayer, want) {
+		t.Errorf("connections_by_layer = %#v, want %#v", response.ConnectionsByLayer, want)
+	}
+	if response.ConnectionsByLayerEligible != 2 || response.ConnectionsByLayerSampled != 2 || !response.ConnectionsByLayerComplete {
+		t.Errorf("connections_by_layer snapshot = eligible %d, sampled %d, complete %t; want 2, 2, true", response.ConnectionsByLayerEligible, response.ConnectionsByLayerSampled, response.ConnectionsByLayerComplete)
 	}
 }
 

@@ -403,6 +403,20 @@ class RealServerFixtureGateTests(unittest.TestCase):
             r"          ref: \$\{\{ env\.REAL_CLIENT_WEB_REVISION \}\}$",
         )
 
+    def test_real_client_fixture_uses_shared_go_build_cache(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        workflow = (repo_root / ".github/workflows/real-client-browser-flow.yml").read_text(encoding="utf-8")
+        setup = re.search(
+            r"(?ms)^      - uses: actions/setup-go@v7\.0\.0\n        with:\n(?P<body>(?:          [^\n]*\n)+)",
+            workflow,
+        )
+        self.assertIsNotNone(setup)
+        self.assertRegex(setup.group("body"), r"(?m)^          go-version-file: go\.mod$")
+        self.assertRegex(setup.group("body"), r"(?m)^          cache: true$")
+        self.assertRegex(setup.group("body"), r"(?m)^          cache-dependency-path: go\.sum$")
+        fixture_step = workflow.index("      - name: Run fixture, private build, and all supported browser scenarios")
+        self.assertLess(workflow.index("      - uses: actions/setup-go@v7.0.0"), fixture_step)
+
     def test_ci_checkouts_do_not_persist_write_scoped_tokens(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
         workflow = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

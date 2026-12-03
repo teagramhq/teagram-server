@@ -404,7 +404,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 	switch id {
 	case proto.MessageContainerTypeID, mt.MsgsAckTypeID, mt.MsgsAllInfoTypeID:
 	default:
-		if !s.checkMsgIDTime {
+		if !s.checkMsgIDTime || req.msgIDTimeChecked {
 			break
 		}
 		if code := msgIDTimeError(req.MsgID, s.clock.Now()); code != 0 {
@@ -543,7 +543,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 
 	// Only content requests reach this point, gzip already unwrapped under the
 	// outer msg_id. A retransmit of one already dispatched is never run again.
-	if c != nil {
+	if c != nil && !req.contentRPCAdmitted {
 		execute, err := c.admitContentRPC(req)
 		if err != nil || !execute {
 			return err

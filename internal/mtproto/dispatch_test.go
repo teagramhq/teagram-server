@@ -274,6 +274,18 @@ func TestUnpackInvokePeelsWrappers(t *testing.T) {
 	}
 }
 
+func TestUnpackInvokeRecordsDeclaredLayer(t *testing.T) {
+	conn := &mtproto.Conn{}
+	next := mtproto.HandlerFunc(func(_ *mtproto.Conn, _ *mtproto.Request) error { return nil })
+	wrapped := &tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.HelpGetConfigRequest{}}
+	if err := mtproto.UnpackInvoke(next).OnMessage(conn, encodeReq(t, wrapped)); err != nil {
+		t.Fatalf("UnpackInvoke: %v", err)
+	}
+	if layer, ok := conn.DeclaredLayer(); !ok || layer != 228 {
+		t.Fatalf("DeclaredLayer() = %d, %v; want 228, true", layer, ok)
+	}
+}
+
 func TestUnpackInvokePassesThroughPlainRequest(t *testing.T) {
 	var gotID uint32
 	next := mtproto.HandlerFunc(func(_ *mtproto.Conn, req *mtproto.Request) error {

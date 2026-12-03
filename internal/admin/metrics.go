@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"strconv"
 	"sync"
 	"time"
 
@@ -87,6 +88,15 @@ type MetricsResponse struct {
 
 	// Connections is the number of currently open MTProto connections.
 	Connections int `json:"connections"`
+	// ConnectionsByLayer counts live connections by their declared API layer.
+	// The unknown key counts connections that have not declared one.
+	ConnectionsByLayer map[string]int `json:"connections_by_layer"`
+	// ConnectionsByLayerEligible is the exact number of live connections
+	// represented in the exact layer distribution. Sampled and Complete are
+	// retained for compatibility and match the eligible count.
+	ConnectionsByLayerEligible int  `json:"connections_by_layer_eligible"`
+	ConnectionsByLayerSampled  int  `json:"connections_by_layer_sampled"`
+	ConnectionsByLayerComplete bool `json:"connections_by_layer_complete"`
 	// Sessions is the number of authenticated sessions (distinct users with
 	// at least one live connection).
 	Sessions int `json:"sessions"`
@@ -428,10 +438,15 @@ func collectMetricsWithDeliveryLag(ctx context.Context, reg *mtproto.SessionRegi
 
 	notify := notificationSnapshot(notifyMetrics...)
 	pushUninstrumented := pushMetricsUninstrumented(notifyMetrics...)
+	layerCounts := reg.DeclaredLayerCounts()
 	return MetricsResponse{
 		Timestamp:                      time.Now().UTC(),
 		SampleState:                    SampleStateAvailable,
 		Connections:                    reg.TotalConns(),
+		ConnectionsByLayer:             connectionsByLayer(layerCounts),
+		ConnectionsByLayerEligible:     layerCounts.EligibleConnections,
+		ConnectionsByLayerSampled:      layerCounts.SampledConnections,
+		ConnectionsByLayerComplete:     layerCounts.Complete,
 		Sessions:                       reg.TotalSessions(),
 		FleetConnections:               fleet.Connections,
 		FleetSessions:                  fleet.Sessions,
@@ -479,6 +494,15 @@ func collectMetricsWithDeliveryLag(ctx context.Context, reg *mtproto.SessionRegi
 			AuthKeys:        snap.StorageRows.AuthKeys,
 		},
 	}, nil
+}
+
+func connectionsByLayer(counts mtproto.ConnectionLayerCounts) map[string]int {
+	byLayer := make(map[string]int, len(counts.ByLayer)+1)
+	byLayer["unknown"] = counts.Unknown
+	for layer, connections := range counts.ByLayer {
+		byLayer[strconv.FormatInt(layer, 10)] = connections
+	}
+	return byLayer
 }
 
 func fleetReplicas(replicas []store.FleetReplicaSnapshot) []FleetReplica {

@@ -26,6 +26,13 @@ func methodName(id uint32) string {
 	return "unknown"
 }
 
+func declaredLayerLogValue(c *mtproto.Conn) any {
+	if layer, ok := c.DeclaredLayer(); ok {
+		return layer
+	}
+	return "unknown"
+}
+
 // errMethodNotImplBurst ends a connection that has spent the whole of what one
 // may spend on methods this server does not implement. It is deliberately not
 // an RPC error: a peer past the ceiling is owed no answer, and writing one is
@@ -71,6 +78,7 @@ func (h *handlers) handleUnknown(c *mtproto.Conn, req *mtproto.Request) error {
 			if suppressed, ok := c.LogUnimplementedClose(); ok {
 				h.log.Warn("method not implemented: peek id failed",
 					"method", "unknown",
+					"layer", declaredLayerLogValue(c),
 					"error", errMethodNotImplBurst.Error(),
 					"suppressed", suppressed,
 				)
@@ -80,6 +88,7 @@ func (h *handlers) handleUnknown(c *mtproto.Conn, req *mtproto.Request) error {
 		if suppressed, ok := c.LogUnimplemented("unknown"); ok {
 			h.log.Warn("method not implemented: peek id failed",
 				"method", "unknown",
+				"layer", declaredLayerLogValue(c),
 				"error_code", answer.Code,
 				"error", answer.Message,
 				"suppressed", suppressed,
@@ -96,6 +105,7 @@ func (h *handlers) handleUnknown(c *mtproto.Conn, req *mtproto.Request) error {
 			h.log.Warn("method not implemented",
 				"type_id", fmt.Sprintf("%#x", id),
 				"method", method,
+				"layer", declaredLayerLogValue(c),
 				"error", errMethodNotImplBurst.Error(),
 				"suppressed", suppressed,
 			)
@@ -106,6 +116,7 @@ func (h *handlers) handleUnknown(c *mtproto.Conn, req *mtproto.Request) error {
 		h.log.Warn("method not implemented",
 			"type_id", fmt.Sprintf("%#x", id),
 			"method", method,
+			"layer", declaredLayerLogValue(c),
 			"error_code", answer.Code,
 			"error", answer.Message,
 			"suppressed", suppressed,
@@ -161,6 +172,7 @@ func (h *handlers) handleUnknownGated(c *mtproto.Conn, req *mtproto.Request) err
 				h.log.Warn("method not implemented",
 					"type_id", fmt.Sprintf("%#x", id),
 					"method", method,
+					"layer", declaredLayerLogValue(c),
 					"error", errMethodNotImplBurst.Error(),
 					"suppressed", suppressed,
 				)
@@ -173,6 +185,7 @@ func (h *handlers) handleUnknownGated(c *mtproto.Conn, req *mtproto.Request) err
 			h.log.Warn("method not implemented",
 				"type_id", fmt.Sprintf("%#x", id),
 				"method", method,
+				"layer", declaredLayerLogValue(c),
 				"error_code", answer.Code,
 				"error", answer.Message,
 				"suppressed", suppressed,
