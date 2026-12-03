@@ -3,10 +3,17 @@ set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -P "$SCRIPT_DIR/../.." && pwd)
-if [[ "${1:-}" == --print-compose-fallback-args ]]; then
+if [[ "${1:-}" == --print-compose-fallback-args ||
+  "${1:-}" == --capture-demo-compose-with-file-args ]]; then
   # shellcheck source=deploy/teagram-demo/demo-common.sh
   source "$SCRIPT_DIR/demo-common.sh"
-  printf '%s\n' "${DEMO_COMPOSE_ARGS[@]: -2}"
+  if [[ "$1" == --print-compose-fallback-args ]]; then
+    printf '%s\n' "${DEMO_COMPOSE_ARGS[@]: -2}"
+  else
+    demo_prepare_runtime_tmp_dirs_for_up() { :; }
+    demo_compose_image_ref() { printf '%s\n' teagramd:fixture; }
+    demo_compose_with_file "$DEMO_REPO_ROOT/docker-compose.yml" config --format json
+  fi
   exit 0
 fi
 unset TG_UPLOADS_DISABLED
@@ -23,6 +30,37 @@ fallback_args=$(TEAGRAM_COMPOSE_HUB_FALLBACK_FILE="$fallback_compose" \
   echo "demo-compose: Compose args did not append the hub fallback file" >&2
   exit 1
 }
+
+compose_capture_dir="$TMP_DIR/compose-with-fallback"
+mkdir -p "$compose_capture_dir/bin"
+cat > "$compose_capture_dir/bin/docker" <<'BASH'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$DEMO_TEST_COMPOSE_ARGS_CAPTURE"
+if [[ "${COMPOSE_FILE+x}" == x ]]; then
+  printf '%s\n' set > "$DEMO_TEST_COMPOSE_FILE_ENV_CAPTURE"
+else
+  printf '%s\n' unset > "$DEMO_TEST_COMPOSE_FILE_ENV_CAPTURE"
+fi
+BASH
+chmod +x "$compose_capture_dir/bin/docker"
+env TEAGRAM_COMPOSE_HUB_FALLBACK_FILE="$fallback_compose" \
+  TEAGRAM_DEV_TAILNET_ENABLED=false COMPOSE_FILE=caller-compose.yml \
+  DEMO_TEST_COMPOSE_ARGS_CAPTURE="$compose_capture_dir/args" \
+  DEMO_TEST_COMPOSE_FILE_ENV_CAPTURE="$compose_capture_dir/compose-file-env" \
+  PATH="$compose_capture_dir/bin:$PATH" \
+  bash "$SCRIPT_DIR/test-demo-compose.sh" --capture-demo-compose-with-file-args
+python3 - "$compose_capture_dir/args" "$compose_capture_dir/compose-file-env" \
+  "$DEMO_REPO_ROOT/docker-compose.yml" "$fallback_compose" <<'PY'
+import sys
+from pathlib import Path
+
+args = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+compose_file_env = Path(sys.argv[2]).read_text(encoding="utf-8").strip()
+expected_files = [sys.argv[3], sys.argv[4]]
+actual_files = [args[index + 1] for index, value in enumerate(args[:-1]) if value == "--file"]
+if args[0] != "compose" or actual_files != expected_files or compose_file_env != "unset":
+    raise SystemExit("demo-compose: demo_compose_with_file omitted the hub fallback override")
+PY
 
 python3 - "$SCRIPT_DIR/test-general-moderation-compose.sh" <<'PY'
 import sys

@@ -1858,6 +1858,9 @@ demo_compose_with_file() {
   if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then
     compose_args+=(--profile demo)
   fi
+  if [[ -n "${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" ]]; then
+    compose_args+=(--file "$TEAGRAM_COMPOSE_HUB_FALLBACK_FILE")
+  fi
   shift
   demo_prepare_runtime_tmp_dirs_for_up "$@" || return 1
   if ! image_ref=$(demo_compose_image_ref); then
