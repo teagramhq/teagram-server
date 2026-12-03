@@ -1818,7 +1818,8 @@ demo_prepare_haproxy_runtime() {
     install -d -o 99 -g 99 -m 0700 "$DEMO_STATE_DIR/haproxy-run"
   fi
   python3 "$DEMO_SCRIPT_DIR/render-haproxy-config.py" "$active" \
-    "$DEMO_SCRIPT_DIR/haproxy.cfg" "$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
+    "$DEMO_SCRIPT_DIR/haproxy.cfg" "$DEMO_STATE_DIR/haproxy-config/haproxy.cfg" \
+    "$DEMO_DEPLOY_TARGET"
 }
 
 demo_haproxy_control() {
