@@ -149,10 +149,12 @@ seed; the 64 MiB rerun killed a `SearchPublicChannels` backend during reseed
 and reported `memory.peak=67112960` bytes and `oom_kill=1` ([CI runs
 47012054386](https://github.com/teagramhq/teagram-server/actions/runs/47012054386),
 [47019041594](https://github.com/teagramhq/teagram-server/actions/runs/47019041594)).
-Postgres increased from 56 to 68 MiB. The 12 MiB increase is offset by lowering
+On `main`, the long-running Lima Compose caps totaled 193 MiB, including a
+49 MiB Postgres cap. Raising Postgres from 49 to 68 MiB adds 19 MiB. Lowering
 teagramd from 48 to 47 MiB, Squid from 40 to 31 MiB, and cloudflared from 30 to
-28 MiB. The final-cap reseed passed with `oom_kill=0`; the measured limits total
-200 MiB.
+28 MiB releases 12 MiB; the other 7 MiB comes from previously unallocated
+budget, bringing the long-running total to 200 MiB. The final-cap reseed passed
+with `oom_kill=0`.
 `migrate` has a separate 128 MiB one-shot cap and is excluded from that sum.
 The Lima host had 365 MiB available with the stack stopped, leaving at least
 165 MiB after reserving the full 200 MiB budget. The read-only
