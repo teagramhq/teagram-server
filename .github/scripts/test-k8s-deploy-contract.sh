@@ -311,19 +311,16 @@ for required_access in \
   '`multica-daemon` tailnet node' \
   'reach the cluster only through' \
   '`ssh teagram-ops`, the forced-command menu' \
-  'Its accepted verbs are `hostname`' \
-  '`live`' \
-  '`ps`' \
-  '`logs`' \
-  '`env-names`' \
-  '`fingerprints`' \
-  '`run`' \
-  '`help`' \
+  'Its accepted verbs are `status`, `logs <pod>`, `restart` and `rollout history`; it accepts nothing else.' \
   'forced-command `authorized_keys` line' \
   'Only after teagram-web `Deploy.` succeeds on the tailnet API route' \
   'alpha Serve TCP 6443 route and Incus `api` device'; do
   [[ "$cutover_text" == *"$required_access"* ]] ||
     fail "the cutover must document current access and deferred cleanup: $required_access"
+done
+for obsolete_menu_verb in hostname live ps logs env-names fingerprints run help; do
+  [[ "$cutover_text" != *"\`$obsolete_menu_verb\`"* ]] ||
+    fail "the cutover must not list Compose-era menu verb: $obsolete_menu_verb"
 done
 tracked_doc_globs=('*.md' '*.mdx' '*.rst' '*.adoc')
 legacy_ssh_status=0
