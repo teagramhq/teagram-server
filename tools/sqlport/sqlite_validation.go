@@ -102,7 +102,9 @@ func validateSQLiteStatement(conn *sqlite3.Conn, name, query string) error {
 		return unsupportedConstructError{query: name, construct: "SQLite SQL error: " + err.Error()}
 	}
 	if extra != nil {
-		_ = extra.Close()
+		if err := extra.Close(); err != nil {
+			return fmt.Errorf("close extra SQLite validator statement for %s: %w", name, err)
+		}
 		return unsupportedConstructError{query: name, construct: "multiple SQLite statements"}
 	}
 	if strings.TrimSpace(sqlCodeOnly(rest)) != "" {

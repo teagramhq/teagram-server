@@ -261,7 +261,7 @@ func rewriteCatalogFunctionCalls(code string) string {
 	})
 }
 
-func validateSQLiteQuery(name, query string) error {
+func validateSQLiteQuery(name, query string) (resultErr error) {
 	code := sqlCodeOnly(query)
 	if sqliteTableClause.MatchString(code) {
 		return nil
@@ -280,7 +280,7 @@ func validateSQLiteQuery(name, query string) error {
 		return fmt.Errorf("open SQLite query validator: %w", err)
 	}
 	defer func() {
-		_ = conn.Close()
+		resultErr = errors.Join(resultErr, conn.Close())
 	}()
 	for function := range sqliteFunctions {
 		if !strings.HasPrefix(function, "sqlite_") {
