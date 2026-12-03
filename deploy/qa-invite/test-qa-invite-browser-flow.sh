@@ -12,6 +12,7 @@ HOST_NAME=teagram-demo.incus
 HOST_ADDRESS=127.0.0.1
 CERT_ADDRESS=10.96.46.70
 RUN_ID=$(openssl rand -hex 8)
+ADDRESS_PROBE_ID=$(openssl rand -hex 8)
 PROJECT=qa-invite-smoke-$RUN_ID
 IMAGE_REF=localhost/teagram-server-qa-smoke:$RUN_ID
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/qa-invite-smoke.XXXXXXXX")
@@ -119,11 +120,10 @@ mkdir -p "$TLS_PRIVATE_DIR" "$TLS_PUBLIC_DIR" "$CLIENT_DIR" "$WEB_CLIENT_DIR/web
 chmod 0755 "$STATE_DIR" "$STATE_DIR/tls" "$TLS_IDENTITY_DIR" "$TLS_PUBLIC_DIR" "$CLIENT_DIR" "$WEB_CLIENT_DIR" "$WEB_CLIENT_DIR/web" "$WEB_CLIENT_DIR/web/releases"
 chmod 0700 "$TLS_PRIVATE_DIR" "$TEST_HOME"
 sudo -n install -d -o root -g root -m 0700 "$STATE_DIR/tmp" || fail 'could not create isolated QA /tmp state directory'
-sudo -n install -d -o root -g root -m 1777 "$STATE_DIR/tmp/tls-edge" "$STATE_DIR/tmp/haproxy" ||
+sudo -n install -d -o root -g root -m 1777 "$STATE_DIR/tmp/tls-edge" ||
   fail 'could not create isolated QA service /tmp directories'
 [[ "$(sudo -n stat -c '%u:%g:%a' "$STATE_DIR/tmp")" == '0:0:700' &&
-  "$(sudo -n stat -c '%u:%g:%a' "$STATE_DIR/tmp/tls-edge")" == '0:0:1777' &&
-  "$(sudo -n stat -c '%u:%g:%a' "$STATE_DIR/tmp/haproxy")" == '0:0:1777' ]] ||
+  "$(sudo -n stat -c '%u:%g:%a' "$STATE_DIR/tmp/tls-edge")" == '0:0:1777' ]] ||
   fail 'isolated QA /tmp directory ownership or mode is invalid'
 
 tar -czf "$TMP_ROOT/demo-web.tar.gz" -C "$PUBLIC_WEB_ROOT/dist-private" . || fail 'could not archive the pinned demo Web artifact'
@@ -235,8 +235,7 @@ jq -er '
   | [
       $services["qa-invite-postgres"].image,
       $services["qa-invite-migrate"].image,
-      $services["qa-invite-tls-edge"].image,
-      $services["qa-invite-haproxy"].image
+      $services["qa-invite-tls-edge"].image
     ] as $images
   | if all($images[]; type == "string" and length > 0) then $images[]
     else error("QA support service image reference is missing")
@@ -266,6 +265,34 @@ QA_KEY_SHA=$(sha256sum "$TMP_ROOT/server-public-key.der" | cut -d' ' -f1)
 compose exec -T --user 0:0 qa-invite-teagramd /usr/local/bin/teagramd admin create-user --username qa_browser_smoke < "$ACCOUNT_FILE" >/dev/null 2>&1 ||
   fail 'could not create the isolated QA browser account'
 
+chmod 0644 "$DISCOVERY_FILE"
+docker run --rm --network host --read-only --cap-drop=ALL --security-opt no-new-privileges \
+  --user 65532:65532 --volume "$DISCOVERY_FILE:/tmp/qa-invite-discovery.json:ro" \
+  --entrypoint /usr/local/bin/mtproto-smoke "$IMAGE_REF" \
+  --endpoint "$HOST_ADDRESS:443" --discovery-file /tmp/qa-invite-discovery.json ||
+  fail 'raw MTProto exchange on published port 443 did not reach teagramd'
+
+REAL_CLIENT_WEB_ROOT="$WEB_ROOT" \
+QA_INVITE_SITE="https://$HOST_NAME/" \
+QA_INVITE_USERNAME=qa_browser_smoke \
+QA_INVITE_PASSWORD="$(<"$ACCOUNT_FILE")" \
+QA_INVITE_PROFILE_ROOT="$TMP_ROOT/profiles" \
+QA_INVITE_PROBE_CERT="$TMP_ROOT/outside.crt" \
+QA_INVITE_PROBE_KEY="$TMP_ROOT/outside.key" \
+QA_INVITE_CA_CERT="$TLS_PUBLIC_DIR/ca.crt" \
+QA_INVITE_ADDRESS_PROBE_ID="$ADDRESS_PROBE_ID" \
+QA_INVITE_STREAM_PROBE_FILE="$TMP_ROOT/stream-probes.json" \
+HOME="$TEST_HOME" \
+  node "$SCRIPT_DIR/test-qa-invite-browser-flow.cjs" || fail 'trusted browser sign-in or repeated WebSocket flow failed'
+RAW_STARTED_AT=$(jq -er '.raw.startedAtMs | select(type == "number" and . > 0)' "$TMP_ROOT/stream-probes.json") ||
+  fail 'raw MTProto probe start time was not recorded'
+RAW_CLOSED_AT=$(jq -er '.raw.closedAtMs | select(type == "number" and . > 0)' "$TMP_ROOT/stream-probes.json") ||
+  fail 'raw MTProto probe end time was not recorded'
+SILENT_STARTED_AT=$(jq -er '.silent.startedAtMs | select(type == "number" and . > 0)' "$TMP_ROOT/stream-probes.json") ||
+  fail 'silent client start time was not recorded'
+SILENT_CLOSED_AT=$(jq -er '.silent.closedAtMs | select(type == "number" and . > 0)' "$TMP_ROOT/stream-probes.json") ||
+  fail 'silent client close time was not recorded'
+
 curl --fail --silent --show-error --cacert "$TLS_PUBLIC_DIR/ca.crt" --resolve "$HOST_NAME:443:$HOST_ADDRESS" \
   "https://$HOST_NAME/.well-known/teagramd/client" > "$TMP_ROOT/served-discovery.json" || fail 'trusted TLS discovery request failed'
 jq -e --arg host "$HOST_NAME" '.mtproto.endpoint == ($host + ":443") and .websocket.endpoint == ("wss://" + $host + "/apiws")' \
@@ -282,20 +309,32 @@ curl --fail --silent --show-error --cacert "$TLS_PUBLIC_DIR/ca.crt" --resolve "$
   "https://$HOST_NAME/mtproto-target.json" > "$TMP_ROOT/served-target.json" || fail 'TLS edge did not serve the demo Web target manifest'
 cmp -s "$TMP_ROOT/served-target.json" "$WEB_CLIENT_DIR/web/current/mtproto-target.json" || fail 'TLS edge served a different Web target manifest'
 
-REAL_CLIENT_WEB_ROOT="$WEB_ROOT" \
-QA_INVITE_SITE="https://$HOST_NAME/" \
-QA_INVITE_USERNAME=qa_browser_smoke \
-QA_INVITE_PASSWORD="$(<"$ACCOUNT_FILE")" \
-QA_INVITE_PROFILE_ROOT="$TMP_ROOT/profiles" \
-QA_INVITE_PROBE_CERT="$TMP_ROOT/outside.crt" \
-QA_INVITE_PROBE_KEY="$TMP_ROOT/outside.key" \
-HOME="$TEST_HOME" \
-  node "$SCRIPT_DIR/test-qa-invite-browser-flow.cjs" || fail 'trusted browser sign-in or repeated WebSocket flow failed'
-
-compose logs --no-color qa-invite-tls-edge > "$TMP_ROOT/tls-edge.log" 2>&1 || fail 'could not collect QA edge WebSocket upgrade logs'
+TLS_EDGE_CONTAINER=$(compose ps -q qa-invite-tls-edge) || fail 'could not inspect the QA TLS edge container'
+TEAGRAMD_CONTAINER=$(compose ps -q qa-invite-teagramd) || fail 'could not inspect the QA server container'
+[[ -n "$TLS_EDGE_CONTAINER" && -n "$TEAGRAMD_CONTAINER" ]] || fail 'QA TLS edge or server container is missing'
+docker logs "$TLS_EDGE_CONTAINER" > "$TMP_ROOT/tls-edge.log" 2>&1 || fail 'could not collect QA edge WebSocket upgrade logs'
+docker logs "$TEAGRAMD_CONTAINER" > "$TMP_ROOT/teagramd.log" 2>&1 || fail 'could not collect QA server address logs'
+if ! awk -v started_at="$SILENT_STARTED_AT" -v closed_at="$SILENT_CLOSED_AT" \
+  '$2 == "TCP" && $3 == "200" && $7 == "-" && ($6 + 0) >= 4.5 && ($6 + 0) <= 6.5 && ($8 * 1000) >= started_at - 2000 && ($8 * 1000) <= closed_at + 2000 { found = 1 } END { exit !found }' \
+  "$TMP_ROOT/tls-edge.log"; then
+  fail 'silent client did not close at the five-second classification timeout'
+fi
+if ! awk -v started_at="$RAW_STARTED_AT" -v closed_at="$RAW_CLOSED_AT" \
+  '$2 == "TCP" && $3 == "200" && $7 ~ /:2443$/ && ($6 + 0) < 4.5 && ($8 * 1000) >= started_at && ($8 * 1000) <= closed_at + 500 { found = 1 } END { exit !found }' \
+  "$TMP_ROOT/tls-edge.log"; then
+  fail 'raw MTProto bytes did not reach teagramd:2443 without waiting for the classification timeout'
+fi
 UPGRADES=$(grep -Ec '"GET /apiws HTTP/[0-9.]+" 101([[:space:]]|$)' "$TMP_ROOT/tls-edge.log" || true)
 if [[ ! "$UPGRADES" =~ ^[0-9]+$ ]] || ((UPGRADES < 3)); then
   fail "QA edge accepted only $UPGRADES API WebSocket connections; expected at least three"
 fi
+PROBE_ACCESS=$(grep -F "/apiws?client-address-probe=$ADDRESS_PROBE_ID HTTP/1.1" "$TMP_ROOT/tls-edge.log" || true)
+[[ -n "$PROBE_ACCESS" ]] || fail 'QA edge did not log the client-address WebSocket probe'
+PROBE_CLIENT_ADDR=${PROBE_ACCESS%% *}
+[[ "$PROBE_CLIENT_ADDR" != 203.0.113.99 ]] || fail 'test WebSocket source unexpectedly matched its spoofed header'
+grep -Fq "msg=\"trusted forwarded client address\" peer_addr=198.18.131.3 source=CF-Connecting-IP client_addr=$PROBE_CLIENT_ADDR" \
+  "$TMP_ROOT/teagramd.log" || fail 'teagramd did not credit the actual WebSocket peer address'
+! grep -Fq 'msg="trusted forwarded client address" peer_addr=198.18.131.3 source=CF-Connecting-IP client_addr=203.0.113.99' \
+  "$TMP_ROOT/teagramd.log" || fail 'teagramd trusted the client-supplied CF-Connecting-IP value'
 
-printf 'qa-invite browser flow passed: trusted TLS, discovery, Web configuration, three sign-ins, and %s accepted API WebSocket connections\n' "$UPGRADES"
+printf 'qa-invite browser flow passed: trusted TLS, raw MTProto exchange, discovery, Web configuration, three sign-ins, %s accepted API WebSocket connections, and client-address spoof rejection\n' "$UPGRADES"

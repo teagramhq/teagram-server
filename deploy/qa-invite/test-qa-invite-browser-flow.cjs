@@ -1,10 +1,13 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const {readFileSync} = require('node:fs');
+const {randomBytes} = require('node:crypto');
+const {readFileSync, writeFileSync} = require('node:fs');
 const {createServer} = require('node:https');
 const {createRequire} = require('node:module');
+const {connect: tcpConnect} = require('node:net');
 const {join} = require('node:path');
+const {connect: tlsConnect} = require('node:tls');
 
 const webRoot = process.env.REAL_CLIENT_WEB_ROOT;
 const site = process.env.QA_INVITE_SITE;
@@ -13,16 +16,86 @@ const password = process.env.QA_INVITE_PASSWORD;
 const profileRoot = process.env.QA_INVITE_PROFILE_ROOT;
 const probeCert = process.env.QA_INVITE_PROBE_CERT;
 const probeKey = process.env.QA_INVITE_PROBE_KEY;
+const caCert = process.env.QA_INVITE_CA_CERT;
+const addressProbeID = process.env.QA_INVITE_ADDRESS_PROBE_ID;
+const streamProbeFile = process.env.QA_INVITE_STREAM_PROBE_FILE;
 const expectedDiscovery = {
   mtproto: {endpoint: 'teagram-demo.incus:443'},
   websocket: {endpoint: 'wss://teagram-demo.incus/apiws'}
 };
 
-if(!webRoot || !site || !username || !password || !profileRoot || !probeCert || !probeKey) {
+if(!webRoot || !site || !username || !password || !profileRoot || !probeCert || !probeKey || !caCert || !addressProbeID || !streamProbeFile) {
   throw new Error('QA invite browser test inputs are incomplete');
 }
 
 const {chromium} = createRequire(join(webRoot, 'package.json'))('@playwright/test');
+
+function waitForClose(socket, timeoutMs, message) {
+  return new Promise((resolve, reject) => {
+    let timer;
+    const onError = () => {};
+    const finish = (error) => {
+      clearTimeout(timer);
+      socket.off('close', onClose);
+      socket.off('error', onError);
+      if(error) reject(error);
+      else resolve(Date.now());
+    };
+    const onClose = () => finish();
+    timer = setTimeout(() => finish(new Error(message)), timeoutMs);
+    socket.once('close', onClose);
+    socket.on('error', onError);
+  });
+}
+
+async function connectToQaEdge() {
+  const socket = tcpConnect({host: '127.0.0.1', port: 443});
+  await new Promise((resolve, reject) => {
+    const onConnect = () => {
+      socket.off('error', onError);
+      resolve();
+    };
+    const onError = (error) => {
+      socket.off('connect', onConnect);
+      reject(error);
+    };
+    socket.once('connect', onConnect);
+    socket.once('error', onError);
+  });
+  return socket;
+}
+
+async function verifySilentClientTimeout() {
+  const socket = await connectToQaEdge();
+  const startedAtMs = Date.now();
+  try {
+    const closedAt = await waitForClose(socket, 7000, 'silent client was not closed by the five-second classification timeout');
+    const elapsed = closedAt - startedAtMs;
+    assert.ok(elapsed >= 4500 && elapsed <= 6500, `silent client closed after ${elapsed}ms, outside the five-second timeout window`);
+    return {startedAtMs, closedAtMs: closedAt};
+  } finally {
+    socket.destroy();
+  }
+}
+
+async function verifyRawBytesRoute() {
+  const socket = await connectToQaEdge();
+  socket.on('error', () => {});
+  const startedAtMs = Date.now();
+  try {
+    socket.write(Buffer.from([0xef, 1, 0, 0, 0]));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return {startedAtMs, closedAtMs: Date.now()};
+  } finally {
+    socket.destroy();
+  }
+}
+
+async function verifyStreamRouting() {
+  const raw = await verifyRawBytesRoute();
+  const silent = await verifySilentClientTimeout();
+  writeFileSync(streamProbeFile, JSON.stringify({raw, silent}), {mode: 0o600});
+}
 
 async function rejectOutsideCertificate() {
   const server = createServer({cert: readFileSync(probeCert), key: readFileSync(probeKey)}, (_request, response) => response.end('unexpected'));
@@ -45,6 +118,53 @@ async function rejectOutsideCertificate() {
     } finally {
       await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     }
+  }
+}
+
+async function verifySpoofedClientAddress() {
+  const socket = tlsConnect({
+    host: '127.0.0.1',
+    port: 443,
+    servername: 'teagram-demo.incus',
+    ca: readFileSync(caCert)
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      socket.once('secureConnect', resolve);
+      socket.once('error', reject);
+    });
+    const response = new Promise((resolve, reject) => {
+      let data = '';
+      const timer = setTimeout(() => reject(new Error('WebSocket upgrade response timed out')), 10_000);
+      const onData = (chunk) => {
+        data += chunk.toString('latin1');
+        const end = data.indexOf('\r\n\r\n');
+        if(end < 0) return;
+        clearTimeout(timer);
+        socket.off('data', onData);
+        resolve(data.slice(0, end));
+      };
+      socket.on('data', onData);
+      socket.once('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+    });
+    socket.write([
+      `GET /apiws?client-address-probe=${addressProbeID} HTTP/1.1`,
+      'Host: teagram-demo.incus',
+      'Connection: Upgrade',
+      'Upgrade: websocket',
+      'Sec-WebSocket-Version: 13',
+      `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}`,
+      'Origin: https://teagram-demo.incus',
+      'CF-Connecting-IP: 203.0.113.99',
+      '',
+      ''
+    ].join('\r\n'));
+    assert.match(await response, /^HTTP\/1\.1 101(?:\s|$)/, 'spoofed-header WebSocket did not upgrade through the TLS edge');
+  } finally {
+    socket.destroy();
   }
 }
 
@@ -104,11 +224,13 @@ async function signInOnce(attempt) {
 }
 
 (async() => {
+  await verifyStreamRouting();
   await rejectOutsideCertificate();
+  await verifySpoofedClientAddress();
   for(let attempt = 1; attempt <= 3; attempt += 1) {
     await signInOnce(attempt);
   }
-  process.stdout.write('Chromium rejected an out-of-scope certificate and three trusted QA Web sign-ins reached the inbox\n');
+  process.stdout.write('Raw MTProto bytes routed promptly; a silent client closed at the five-second timeout; Chromium rejected an out-of-scope certificate; the TLS edge upgraded a spoofed-header WebSocket; three trusted QA Web sign-ins reached the inbox\n');
 })().catch((error) => {
   process.stderr.write(`QA invite browser flow failed: ${error?.message || 'unknown browser failure'}\n`);
   process.exitCode = 1;

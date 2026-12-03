@@ -13,6 +13,8 @@ WRITER=$SCRIPT_DIR/qa-account-writer.sh
 REMOTE=$SCRIPT_DIR/remote.sh
 INSTALLER=$REPO_ROOT/deploy/teagram-demo/ops/install-qa-invite-command.sh
 ROLLBACK_TEST=$SCRIPT_DIR/test-qa-invite-rollback.sh
+LEGACY_CLEANUP_TEST=$SCRIPT_DIR/test-qa-invite-legacy-cleanup.sh
+ROOT_PROFILE_UPGRADE_TEST=$SCRIPT_DIR/test-qa-invite-root-profile-upgrade.sh
 ROLLBACK=$SCRIPT_DIR/rollback.sh
 TLS_HELPER=$SCRIPT_DIR/tls.sh
 TLS_TEST=$SCRIPT_DIR/test-qa-invite-tls.sh
@@ -28,11 +30,11 @@ fail() {
   exit 1
 }
 
-for path in "$COMPOSE" "$WORKFLOW" "$BROWSER_WORKFLOW" "$CI_WORKFLOW" "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$TLS_HELPER" "$TLS_TEST" "$NGINX" "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" "$LIVE_SNAPSHOT"; do
+for path in "$COMPOSE" "$WORKFLOW" "$BROWSER_WORKFLOW" "$CI_WORKFLOW" "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$NGINX" "$QA_BROWSER_FLOW" "$QA_BROWSER_RUNNER" "$LIVE_SNAPSHOT"; do
   [[ -f "$path" && ! -L "$path" ]] || fail "missing regular file: $path"
 done
 
-bash -n "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$TLS_HELPER" "$TLS_TEST" "$QA_BROWSER_FLOW" || fail 'shell syntax failed'
+bash -n "$FORCED_COMMAND" "$WRITER" "$REMOTE" "$INSTALLER" "$ROLLBACK" "$ROLLBACK_TEST" "$LEGACY_CLEANUP_TEST" "$ROOT_PROFILE_UPGRADE_TEST" "$TLS_HELPER" "$TLS_TEST" "$QA_BROWSER_FLOW" || fail 'shell syntax failed'
 node --check "$QA_BROWSER_RUNNER" || fail 'QA browser runner syntax failed'
 python3 - "$REMOTE" <<'PY'
 import sys
@@ -40,8 +42,8 @@ from pathlib import Path
 
 source = Path(sys.argv[1]).read_text(encoding="utf-8")
 for expected in (
-    'install -d -o root -g root -m 1777 "$haproxy_tmp_dir" "$tls_edge_tmp_dir"',
-    '[[ "$(stat -c \'%u:%g:%a\' "$haproxy_tmp_dir")" == \'0:0:1777\'',
+    'install -d -o root -g root -m 1777 "$tls_edge_tmp_dir"',
+    '[[ "$(stat -c \'%u:%g:%a\' "$tls_edge_tmp_dir")" == \'0:0:1777\'',
 ):
     if expected not in source:
         raise SystemExit(f"remote.sh: missing /tmp directory ownership guard: {expected}")
@@ -49,7 +51,7 @@ for expected in (
 start = source.index("do_up() {")
 end = source.index("\n}", start)
 body = source[start:end]
-if body.index("prepare_runtime_tmp_dirs\n") > body.index("compose up"):
+if body.index("prepare_runtime_tmp_dirs\n") > body.index("compose_up"):
     raise SystemExit("remote.sh: QA /tmp directories must be prepared before Compose up")
 PY
 python3 "$REPO_ROOT/.github/scripts/test_real_server_fixture_gate.py" \
@@ -87,14 +89,26 @@ grep -Fq 'TG_USER_INVITE_QUOTA: "5"' "$COMPOSE" || fail 'invite quota must be fi
 grep -Fq 'TG_USER_INVITE_MIN_ACCOUNT_AGE: 0' "$COMPOSE" || fail 'new operator accounts must be allowed to issue invites'
 grep -Fq 'TG_PUBLIC_REGISTRATION: invite' "$COMPOSE" || fail 'WebSocket registration must use invite mode'
 grep -Fq 'TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS: https://web.teagram.io,https://teagram-demo.incus' "$COMPOSE" || fail 'QA Web origin is not allowed for API WebSockets'
-grep -Fq 'server tls-edge tls-edge:8443 check send-proxy-v2' "$SCRIPT_DIR/haproxy.cfg" || fail 'QA HAProxy does not preserve the browser peer address to the TLS edge'
-grep -Fq 'listen 8443 ssl proxy_protocol;' "$NGINX" || fail 'QA TLS edge does not accept HAProxy PROXY protocol'
-grep -Fq 'set_real_ip_from 198.18.131.2/32;' "$NGINX" || fail 'QA TLS edge trusts an unexpected PROXY protocol sender'
-grep -Fq 'real_ip_header proxy_protocol;' "$NGINX" || fail 'QA TLS edge does not resolve the validated browser peer address'
+grep -Fq 'map $ssl_preread_protocol $qa_invite_upstream {' "$NGINX" || fail 'QA TLS edge does not classify TLS and raw MTProto traffic'
+grep -Fq '"" 127.0.0.1:2444;' "$NGINX" || fail 'raw MTProto traffic does not use the loopback relay'
+grep -Fq 'default 127.0.0.1:8443;' "$NGINX" || fail 'TLS traffic does not use the loopback HTTPS listener'
+grep -Fq 'listen 8444;' "$NGINX" || fail 'QA TLS edge stream listener is missing'
+grep -Fq 'ssl_preread on;' "$NGINX" || fail 'QA TLS edge does not inspect the TLS ClientHello'
+grep -Fq 'access_log /dev/stdout qa_stream;' "$NGINX" || fail 'QA stream connections are not recorded in container logs'
+grep -Fq '$upstream_addr' "$NGINX" || fail 'QA stream connection logs omit the selected upstream'
+stream_listener=$(sed -n '/listen 8444;/,/^  }/p' "$NGINX")
+grep -Fq 'preread_timeout 5s;' <<< "$stream_listener" || fail 'QA TLS and raw MTProto classification timeout must be five seconds'
+grep -Fq 'proxy_protocol on;' "$NGINX" || fail 'QA stream listener does not preserve the peer address to loopback'
+grep -Fq 'listen 127.0.0.1:2444 proxy_protocol;' "$NGINX" || fail 'raw MTProto relay is not restricted to loopback'
+grep -Fq 'proxy_pass teagramd:2443;' "$NGINX" || fail 'raw MTProto does not reach teagramd:2443'
+[[ $(grep -Fc 'proxy_protocol on;' "$NGINX" || true) -eq 1 ]] || fail 'raw MTProto relay must strip PROXY protocol before teagramd'
+grep -Fq 'listen 127.0.0.1:8443 ssl proxy_protocol;' "$NGINX" || fail 'QA HTTPS listener is not loopback-only'
+[[ $(grep -Fc 'set_real_ip_from 127.0.0.1/32;' "$NGINX" || true) -eq 2 ]] || fail 'QA edge trusts a PROXY protocol sender other than its loopback hops'
+[[ $(grep -Fc 'real_ip_header proxy_protocol;' "$NGINX" || true) -eq 1 ]] || fail 'QA HTTPS edge does not resolve the validated browser peer address only at the HTTP layer'
 [[ $(grep -Fc 'proxy_set_header CF-Connecting-IP $remote_addr;' "$NGINX" || true) -eq 2 ]] || fail 'QA WebSocket and discovery do not forward the resolved client address'
 ! grep -Fq '$http_cf_connecting_ip' "$NGINX" || fail 'QA TLS edge trusts a client-supplied CF-Connecting-IP value'
 grep -Fq 'listen 127.0.0.1:9443 ssl;' "$NGINX" || fail 'QA TLS health listener is missing'
-grep -Fq 'https://127.0.0.1:9443/.well-known/teagramd/client' "$COMPOSE" || fail 'QA TLS healthcheck does not use the local non-PROXY listener'
+grep -Fq 'https://127.0.0.1:9443/' "$COMPOSE" || fail 'QA TLS healthcheck does not use the local non-PROXY listener'
 grep -Fq 'TG_TURNSTILE_SIGNIN_ENABLED: "false"' "$COMPOSE" || fail 'Turnstile must be disabled and reported absent'
 grep -Fq 'TEAGRAM_QA_INVITE_IMAGE_REF' "$COMPOSE" || fail 'server image must be selected by immutable digest'
 grep -Fq 'RELEASES_DIR=$STATE_DIR/releases' "$FORCED_COMMAND" || fail 'reviewed Compose snapshots must be retained under QA state'
@@ -118,7 +132,7 @@ TEAGRAM_QA_INVITE_PROJECT_NAME=teagram-qa-invite TG_PUBLIC_LINK_PREFIX=https://i
   config --format json > "$CONTRACT_TMP/compose.json" ||
   fail 'could not render QA Compose bind sources'
 jq -e '
-  (.services | keys | sort) == ["qa-invite-haproxy", "qa-invite-migrate", "qa-invite-postgres", "qa-invite-teagramd", "qa-invite-tls-edge"]
+  (.services | keys | sort) == ["qa-invite-migrate", "qa-invite-postgres", "qa-invite-teagramd", "qa-invite-tls-edge"]
   and ([.services[] | select((.ports // []) | length > 0)] | length == 1)
   and .volumes.qa_invite_pgdata.external == true
   and .volumes.qa_invite_tgkey.external == true
@@ -129,10 +143,20 @@ jq -e '
   and .services["qa-invite-postgres"].healthcheck.test == ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]
   and .services["qa-invite-teagramd"].environment.TG_CLIENT_ADDR_TRUST == "cf-connecting-ip"
   and .services["qa-invite-teagramd"].environment.TG_CLIENT_ADDR_CF_PROXY_CIDRS == "198.18.131.3/32"
+  and .services["qa-invite-teagramd"].environment.TG_LISTEN_ADDR == ":2443"
+  and .services["qa-invite-teagramd"].environment.TG_ADVERTISE_ADDR == "teagram-demo.incus:443"
+  and .services["qa-invite-teagramd"].environment.TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR == "teagram-demo.incus:443"
   and ((.services["qa-invite-teagramd"].networks.qa_invite_backend.aliases // []) | index("teagramd")) != null
   and ((.services["qa-invite-tls-edge"].networks.qa_invite_backend.aliases // []) | index("tls-edge")) != null
-  and .services["qa-invite-haproxy"].networks.qa_invite_backend.ipv4_address == "198.18.131.2"
   and .services["qa-invite-tls-edge"].networks.qa_invite_backend.ipv4_address == "198.18.131.3"
+  and .services["qa-invite-tls-edge"].ports[0].host_ip == "10.96.46.70"
+  and (.services["qa-invite-tls-edge"].ports[0].published | tonumber) == 443
+  and (.services["qa-invite-tls-edge"].ports[0].target | tonumber) == 8444
+  and .services["qa-invite-tls-edge"].networks.qa_invite_publish != null
+  and ((.services["qa-invite-teagramd"].networks | keys) == ["qa_invite_backend"])
+  and all([.services[] | .networks | keys[]][]; . == "qa_invite_backend" or . == "qa_invite_publish")
+  and .networks.qa_invite_backend.name == "teagram-qa-invite_backend"
+  and .networks.qa_invite_publish.name == "teagram-qa-invite_publish"
   and .networks.qa_invite_backend.ipam.config[0].subnet == "198.18.131.0/24"
   and .networks.qa_invite_backend.ipam.config[0].ip_range == "198.18.131.128/26"
 ' "$CONTRACT_TMP/compose.json" >/dev/null || fail 'QA service aliases or fixed TLS-edge trust settings do not match proxy configuration'
@@ -141,9 +165,10 @@ jq -e --arg state "$test_state_dir" --arg web_source /opt/teagram-demo/.state/te
   . as $config
   | $live[0] as $snapshot
   | ($config.name == $snapshot.projectName)
-    and all($snapshot.activeServices[]; (if . == "postgres" then "qa-invite-postgres" elif . == "teagramd" then "qa-invite-teagramd" elif . == "tls-edge" then "qa-invite-tls-edge" elif . == "haproxy" then "qa-invite-haproxy" else . end) as $name | $config.services[$name] != null)
-    and $config.services["qa-invite-haproxy"].ports[0].host_ip == $snapshot.bindAddress
-    and ($config.services["qa-invite-haproxy"].ports[0].published | tonumber) == $snapshot.bindPort
+    and ($snapshot.activeServices | length > 0)
+    and (($snapshot.activeServices | index("haproxy")) == null)
+    and $config.services["qa-invite-tls-edge"].ports[0].host_ip == $snapshot.bindAddress
+    and ($config.services["qa-invite-tls-edge"].ports[0].published | tonumber) == $snapshot.bindPort
     and $config.services["qa-invite-teagramd"].environment.TG_REGISTRATION == $snapshot.registrationMode
     and ($config.services["qa-invite-teagramd"].environment.TG_USER_INVITE_QUOTA | tonumber) == $snapshot.inviteQuota
     and ($config.services["qa-invite-teagramd"].environment.TG_TURNSTILE_SIGNIN_ENABLED == ($snapshot.turnstileEnabled | tostring))
@@ -151,10 +176,9 @@ jq -e --arg state "$test_state_dir" --arg web_source /opt/teagram-demo/.state/te
     and ($snapshot.publicDemo == "separate-compose-project")
     and (
       [$config.services[] | .volumes[]? | select(.type == "bind")] as $binds
-      | ($binds | length == 9)
+      | ($binds | length == 7)
         and all($binds[]; (.source | startswith($state + "/") or . == $web_source))
         and any($binds[]; .source == ($state + "/tmp/tls-edge") and .target == "/tmp" and (.read_only // false) == false and .bind.create_host_path == false)
-        and any($binds[]; .source == ($state + "/tmp/haproxy") and .target == "/tmp" and (.read_only // false) == false and .bind.create_host_path == false)
         and any($binds[]; .source == $web_source and .target == "/usr/share/nginx/html/.well-known/teagramd" and .read_only == true)
         and any($binds[]; .source == ($state + "/tls/identity/public") and .target == "/run/qa-invite/tls" and .read_only == true)
         and any($binds[]; .source == ($state + "/client") and .target == "/run/qa-invite/client" and .read_only == true)
@@ -165,7 +189,6 @@ jq -e --arg state "$test_state_dir" --arg web_source /opt/teagram-demo/.state/te
       startswith($state + "/") or . == $web_source
     )
     and .services["qa-invite-tls-edge"].read_only == true
-    and .services["qa-invite-haproxy"].read_only == true
     and ([.services[] | .tmpfs[]? | select(startswith("/tmp"))] | length == 0)
     and any(.services["qa-invite-tls-edge"].tmpfs[]; startswith("/var/cache/nginx:"))
     and all(
@@ -175,7 +198,7 @@ jq -e --arg state "$test_state_dir" --arg web_source /opt/teagram-demo/.state/te
 ' "$CONTRACT_TMP/compose.json" >/dev/null || fail 'rendered QA Compose differs from the sanitized live target snapshot or escapes its isolated state'
 jq -e --arg state "$test_state_dir" '
   [.services[] | .volumes[]? | select(.type == "bind") | .source] as $sources
-  | ($sources | length == 9)
+  | ($sources | length == 7)
     and all($sources[]; (startswith($state + "/") or . == "/opt/teagram-demo/.state/teagram-demo/public-client") and (startswith("/tmp/") | not))
 ' "$CONTRACT_TMP/compose.json" >/dev/null || fail 'a QA bind source is missing, outside persistent state, or under /tmp'
 jq -e '
@@ -207,6 +230,16 @@ grep -Fq 'compose down --remove-orphans' "$ROLLBACK" || fail 'rollback must stop
 ! grep -Eq 'compose down .*--volumes|compose down .* -v' "$REMOTE" || fail 'down must preserve isolated state'
 ! grep -Fq 'compose down --remove-orphans || true' "$ROLLBACK" || fail 'up rollback must not ignore Compose shutdown errors'
 bash "$ROLLBACK_TEST" || fail 'up rollback stop-before-restore fixtures failed'
+bash "$LEGACY_CLEANUP_TEST" || fail 'legacy QA services are not stopped before the Compose rollout'
+bash "$ROOT_PROFILE_UPGRADE_TEST" || fail 'root-profile QA upgrade does not remove its orphaned proxy before the edge starts'
+grep -Fq 'verifySilentClientTimeout' "$QA_BROWSER_RUNNER" || fail 'QA browser flow does not exercise the silent-client timeout'
+grep -Fq 'verifyRawBytesRoute' "$QA_BROWSER_RUNNER" || fail 'QA browser flow does not exercise prompt raw MTProto routing'
+grep -Fq 'Buffer.from([0xef, 1, 0, 0, 0])' "$QA_BROWSER_RUNNER" || fail 'QA stream probe does not send an abridged MTProto frame prefix'
+grep -Fq ':2443$' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not assert routing to the raw MTProto service'
+grep -Fq '$upstream_addr $msec' "$NGINX" || fail 'QA stream access logs cannot correlate probe sessions across the published-port proxy'
+grep -Fq 'RAW_STARTED_AT' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not correlate raw MTProto routing with its probe time'
+grep -Fq 'SILENT_STARTED_AT' "$QA_BROWSER_FLOW" || fail 'QA browser flow does not correlate silent-client closure with its probe time'
+grep -Fq '($8 * 1000) >= started_at && ($8 * 1000) <= closed_at + 500' "$QA_BROWSER_FLOW" || fail 'QA raw-route check accepts stream records outside the raw probe interval'
 grep -Fq '/home/qa/.qa-accounts-invite' "$WRITER" || fail 'operator credentials are not stored on the QA user'
 grep -Fq "chmod 0600 \"\$temp\"" "$WRITER" || fail 'QA credential file mode is not restricted'
 grep -Fq 'qa-invite\ ([0-9a-f]{40})\ (up)' "$FORCED_COMMAND" || fail 'forced command does not accept only the reviewed up operation'

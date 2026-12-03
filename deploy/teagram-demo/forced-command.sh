@@ -142,7 +142,6 @@ if [[ "$ACTION" == qa-invite ]]; then
       -f "$RELEASE_DIR/deploy/qa-invite/remote.sh" && ! -L "$RELEASE_DIR/deploy/qa-invite/remote.sh" &&
       -f "$RELEASE_DIR/deploy/qa-invite/postgresql.conf" && ! -L "$RELEASE_DIR/deploy/qa-invite/postgresql.conf" &&
       -f "$RELEASE_DIR/deploy/qa-invite/nginx.conf" && ! -L "$RELEASE_DIR/deploy/qa-invite/nginx.conf" &&
-      -f "$RELEASE_DIR/deploy/qa-invite/haproxy.cfg" && ! -L "$RELEASE_DIR/deploy/qa-invite/haproxy.cfg" &&
       -d "$RELEASE_DIR/migrations" && ! -L "$RELEASE_DIR/migrations" ]]
   }
 

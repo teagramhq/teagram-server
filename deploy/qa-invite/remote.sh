@@ -124,15 +124,17 @@ compose() {
     "$@"
 }
 
+compose_up() {
+  compose up --remove-orphans "$@"
+}
+
 prepare_runtime_tmp_dirs() {
-  local haproxy_tmp_dir="$RUNTIME_TMP_DIR/haproxy"
   local tls_edge_tmp_dir="$RUNTIME_TMP_DIR/tls-edge"
 
-  [[ ! -L "$haproxy_tmp_dir" && ! -L "$tls_edge_tmp_dir" ]] || fail 'QA /tmp state path is unsafe'
+  [[ ! -L "$tls_edge_tmp_dir" ]] || fail 'QA /tmp state path is unsafe'
   install -d -o root -g root -m 0700 "$RUNTIME_TMP_DIR"
-  install -d -o root -g root -m 1777 "$haproxy_tmp_dir" "$tls_edge_tmp_dir"
-  [[ "$(stat -c '%u:%g:%a' "$haproxy_tmp_dir")" == '0:0:1777' &&
-    "$(stat -c '%u:%g:%a' "$tls_edge_tmp_dir")" == '0:0:1777' ]] ||
+  install -d -o root -g root -m 1777 "$tls_edge_tmp_dir"
+  [[ "$(stat -c '%u:%g:%a' "$tls_edge_tmp_dir")" == '0:0:1777' ]] ||
     fail 'QA /tmp directory ownership or mode could not be verified'
 }
 
@@ -249,20 +251,15 @@ backup_legacy_database() {
 }
 
 stop_legacy_services() {
-  local service ids id network
-  for service in haproxy tls-edge teagramd migrate postgres; do
-    ids=$(docker ps --all --quiet \
-      --filter label=com.docker.compose.project=teagram-qa-invite \
-      --filter "label=com.docker.compose.service=$service") || return 1
-    [[ -z "$ids" ]] && continue
-    while IFS= read -r id; do
-      [[ -n "$id" ]] || continue
-      if [[ "$(docker inspect --format '{{.State.Running}}' "$id")" == true ]]; then
-        docker stop "$id" >/dev/null || return 1
-      fi
-      docker rm "$id" >/dev/null || return 1
-    done <<< "$ids"
-  done
+  local ids id network
+  ids=$(docker ps --all --quiet --filter label=com.docker.compose.project=teagram-qa-invite) || return 1
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    if [[ "$(docker inspect --format '{{.State.Running}}' "$id")" == true ]]; then
+      docker stop "$id" >/dev/null || return 1
+    fi
+    docker rm "$id" >/dev/null || return 1
+  done <<< "$ids"
   for network in teagram-qa-invite_backend teagram-qa-invite_publish; do
     if docker network inspect "$network" >/dev/null 2>&1; then
       docker network rm "$network" >/dev/null || return 1
@@ -342,7 +339,7 @@ do_up() {
       fi
     fi
   fi
-  if ! compose up -d --wait || ! reload_qa_tls || ! probe_endpoint; then
+  if ! compose_up -d --wait || ! reload_qa_tls || ! probe_endpoint; then
     rollback_failed_up "$previous_ref" "$dump"
     fail 'QA stack rollout or endpoint check failed; previous state restored where possible'
   fi

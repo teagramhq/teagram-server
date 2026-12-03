@@ -1293,6 +1293,8 @@ services:
     cpus: "0.25"
     pids_limit: 48
     tmpfs: ["/var/cache/nginx:size=16m,uid=101,gid=101,mode=0750"]
+    ports:
+      - "${TEAGRAM_QA_INVITE_BIND_ADDRESS:-127.0.0.1}:443:8444/tcp"
     volumes:
       - type: bind
         source: ${TEAGRAM_QA_INVITE_STATE_DIR:-/nonexistent}/tmp/tls-edge
@@ -1317,7 +1319,7 @@ services:
         target: /usr/share/nginx/html/.well-known/teagramd
         read_only: true
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-check-certificate -q -O /dev/null https://127.0.0.1:9443/.well-known/teagramd/client"]
+      test: ["CMD-SHELL", "wget --no-check-certificate -q -O /dev/null https://127.0.0.1:9443/"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -1329,45 +1331,6 @@ services:
       qa_invite_backend:
         ipv4_address: 198.18.131.3
         aliases: [tls-edge]
-    restart: unless-stopped
-    logging: *demo-logging
-
-  qa-invite-haproxy:
-    profiles: [qa-invite]
-    image: mirror.gcr.io/library/haproxy:3.2-alpine@sha256:51f173c6825753d9e3a888b1004a1c2cb730936cc9178730a5c555246bd161a2
-    platform: linux/amd64
-    user: "584792:584792"
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    mem_limit: 64m
-    memswap_limit: 64m
-    cpus: "0.25"
-    pids_limit: 48
-    ports:
-      - "${TEAGRAM_QA_INVITE_BIND_ADDRESS:-127.0.0.1}:443:8444/tcp"
-    volumes:
-      - type: bind
-        source: ${TEAGRAM_QA_INVITE_STATE_DIR:-/nonexistent}/tmp/haproxy
-        target: /tmp
-        read_only: false
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./deploy/qa-invite/haproxy.cfg
-        target: /usr/local/etc/haproxy/haproxy.cfg
-        read_only: true
-    healthcheck:
-      test: ["CMD", "haproxy", "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-    depends_on:
-      qa-invite-tls-edge:
-        condition: service_healthy
-    networks:
-      qa_invite_backend:
-        ipv4_address: 198.18.131.2
       qa_invite_publish: {}
     restart: unless-stopped
     logging: *demo-logging
