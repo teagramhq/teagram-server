@@ -92,8 +92,8 @@ type MetricsResponse struct {
 	// The unknown key counts connections that have not declared one.
 	ConnectionsByLayer map[string]int `json:"connections_by_layer"`
 	// ConnectionsByLayerEligible is the exact number of live connections
-	// considered for the layer distribution; Sampled and Complete describe its
-	// bounded snapshot.
+	// represented in the exact layer distribution. Sampled and Complete are
+	// retained for compatibility and match the eligible count.
 	ConnectionsByLayerEligible int  `json:"connections_by_layer_eligible"`
 	ConnectionsByLayerSampled  int  `json:"connections_by_layer_sampled"`
 	ConnectionsByLayerComplete bool `json:"connections_by_layer_complete"`

@@ -96,6 +96,7 @@ type Conn struct {
 	connectionID string
 	openedAt     time.Time
 	listenerPath ListenerPath
+	registry     atomic.Pointer[SessionRegistry]
 	// declaredLayer and declaredLayerSet store the most recent invokeWithLayer
 	// value without adding a connection lock. Metrics may sample this while the
 	// serving goroutine handles a request.
@@ -252,8 +253,14 @@ type Conn struct {
 }
 
 func (c *Conn) setDeclaredLayer(layer int) {
+	if c == nil {
+		return
+	}
 	c.declaredLayer.Store(int64(layer))
 	c.declaredLayerSet.Store(true)
+	if registry := c.registry.Load(); registry != nil {
+		registry.updateDeclaredLayer(c)
+	}
 }
 
 // DeclaredLayer reports the layer most recently declared on this connection.

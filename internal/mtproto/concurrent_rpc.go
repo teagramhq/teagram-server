@@ -252,6 +252,7 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 	}
 	if method.hasLayer {
 		c.setDeclaredLayer(method.declaredLayer)
+		req.declaredLayerRecorded = true
 	}
 	req.rpcTypeID = typeID
 	req.rpcTypeIDSet = true

@@ -83,6 +83,9 @@ type Request struct {
 	// ackQueued is set when the enclosing container already queued the
 	// message's acknowledgement.
 	ackQueued bool
+	// declaredLayerRecorded is set before concurrent dispatch so a worker does
+	// not apply an older request's wrapper after a newer declaration arrived.
+	declaredLayerRecorded bool
 
 	// rpcMethod and rpcResult are set by the dispatcher and reply path for the
 	// optional RPC tracing boundary. rpcTypeID supports acknowledgement failure
@@ -464,7 +467,7 @@ func UnpackInvoke(next Handler) Handler {
 			if err := r.Decode(req.BodyBuffer()); err != nil {
 				return err
 			}
-			if layer != nil && c != nil {
+			if layer != nil && c != nil && !req.declaredLayerRecorded {
 				c.setDeclaredLayer(layer.Layer)
 				layer = nil
 			}
@@ -595,7 +598,7 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 			if err := layer.Decode(req.BodyBuffer()); err != nil {
 				return err
 			}
-			if c != nil {
+			if c != nil && !req.declaredLayerRecorded {
 				c.setDeclaredLayer(layer.Layer)
 			}
 			id = obj.TypeID

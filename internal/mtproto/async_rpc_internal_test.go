@@ -232,6 +232,103 @@ func TestDispatchConcurrentRPCRecordsDeclaredLayer(t *testing.T) {
 	}
 }
 
+type queuedLayerOrderHandler struct {
+	olderMsgID   int64
+	olderStarted chan struct{}
+	releaseOlder chan struct{}
+}
+
+func (h *queuedLayerOrderHandler) CanRunConcurrently(id uint32) bool {
+	return id == tg.MessagesGetSearchCountersRequestTypeID
+}
+
+func (h *queuedLayerOrderHandler) OnMessage(_ *Conn, req *Request) error {
+	if req.MsgID == h.olderMsgID {
+		close(h.olderStarted)
+		<-h.releaseOlder
+	}
+	return nil
+}
+
+func TestQueuedConcurrentRPCDoesNotOverwriteNewerLayer(t *testing.T) {
+	const (
+		activeOne = int64(1 << 32)
+		activeTwo = int64(2 << 32)
+		olderID   = int64(3 << 32)
+		newerID   = int64(4 << 32)
+	)
+
+	conn := &Conn{}
+	conn.concurrentRPCs.entries = map[int64]chan struct{}{
+		activeOne: make(chan struct{}),
+		activeTwo: make(chan struct{}),
+	}
+	conn.concurrentRPCs.active = maxConcurrentRPCsPerConn
+	base := &queuedLayerOrderHandler{
+		olderMsgID:   olderID,
+		olderStarted: make(chan struct{}),
+		releaseOlder: make(chan struct{}),
+	}
+	handler := ConcurrentRPCs(UnpackInvoke(base), tg.MessagesGetSearchCountersRequestTypeID)
+	server := &Server{shutdown: newServerShutdown()}
+	var releaseOnce sync.Once
+	firstActive, secondActive := true, true
+	defer func() {
+		releaseOnce.Do(func() { close(base.releaseOlder) })
+		if firstActive {
+			conn.concurrentRPCs.finish(activeOne, nil)
+		}
+		if secondActive {
+			conn.concurrentRPCs.finish(activeTwo, nil)
+		}
+		if err := conn.concurrentRPCs.wait(); err != nil {
+			t.Errorf("wait for queued RPCs: %v", err)
+		}
+	}()
+
+	for _, request := range []struct {
+		msgID int64
+		layer int
+	}{{olderID, 228}, {newerID, 233}} {
+		var body bin.Buffer
+		if err := (&tg.InvokeWithLayerRequest{
+			Layer: request.layer,
+			Query: &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}},
+		}).Encode(&body); err != nil {
+			t.Fatalf("encode layered request: %v", err)
+		}
+		req := &Request{Buf: &body, Body: &body, MsgID: request.msgID, Ctx: context.Background()}
+		scheduled, err := server.dispatchConcurrentRPC(conn, req, handler)
+		if err != nil {
+			t.Fatalf("dispatch layer %d request: %v", request.layer, err)
+		}
+		if !scheduled {
+			t.Fatalf("layer %d request was not queued", request.layer)
+		}
+	}
+	if layer, ok := conn.DeclaredLayer(); !ok || layer != 233 {
+		t.Fatalf("layer before queued worker starts = %d, %t; want 233, true", layer, ok)
+	}
+
+	conn.concurrentRPCs.finish(activeOne, nil)
+	firstActive = false
+	select {
+	case <-base.olderStarted:
+	case <-time.After(time.Second):
+		t.Fatal("older queued RPC did not start")
+	}
+	if layer, ok := conn.DeclaredLayer(); !ok || layer != 233 {
+		t.Errorf("layer after older worker unwraps = %d, %t; want 233, true", layer, ok)
+	}
+
+	releaseOnce.Do(func() { close(base.releaseOlder) })
+	conn.concurrentRPCs.finish(activeTwo, nil)
+	secondActive = false
+	if err := conn.concurrentRPCs.wait(); err != nil {
+		t.Fatalf("wait for queued RPCs: %v", err)
+	}
+}
+
 type asyncRPCReply struct {
 	key     [8]byte
 	session int64
