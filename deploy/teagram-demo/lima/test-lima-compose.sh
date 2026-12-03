@@ -718,40 +718,19 @@ job = re.search(r"(?ms)^  test-compose:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z
 if job is None:
     raise SystemExit("CI must define the Compose test job for Lima full-stack memory checks")
 job_body = job.group("body")
+if re.search(
+    r"(?m)^      - name: (?:Diagnose a seed-time PostgreSQL kill at 49 MiB|"
+    r"Add 49 MiB seed diagnostic to the job summary|Upload 49 MiB seed diagnostic)$",
+    job_body,
+):
+    raise SystemExit("CI Compose test job must not rerun the recorded 49 MiB seed diagnostic on every PR")
 step = re.search(
     r"(?ms)^      - name: Verify Lima startup and reseed memory headroom\n"
     r"(?P<body>.*?)(?=^      - name: |\Z)",
     job_body,
 )
-diagnostic_step = re.search(
-    r"(?ms)^      - name: Diagnose a seed-time PostgreSQL kill at 49 MiB\n"
-    r"(?P<body>.*?)(?=^      - name: |\Z)",
-    job_body,
-)
-diagnostic_summary = re.search(
-    r"(?ms)^      - name: Add 49 MiB seed diagnostic to the job summary\n"
-    r"(?P<body>.*?)(?=^      - name: |\Z)",
-    job_body,
-)
 if step is None or "bash deploy/teagram-demo/lima/test-startup-memory.sh --reseed" not in step.group("body"):
     raise SystemExit("CI Compose test job must run the full-stack Lima startup and reseed memory checks")
-if (
-    diagnostic_step is None
-    or "id: seed_diagnostic" not in diagnostic_step.group("body")
-    or "continue-on-error: true" not in diagnostic_step.group("body")
-    or 'LIMA_POSTGRES_CAP_MIB: "49"' not in diagnostic_step.group("body")
-    or ".github/scripts/classify-lima-seed-diagnostic.sh" not in diagnostic_step.group("body")
-    or "backend-sigkill-under-cap-pressure" in diagnostic_step.group("body")
-    or not (0 <= job_body.find(diagnostic_step.group(0)) < job_body.find(step.group(0)))
-):
-    raise SystemExit("CI must classify attributable PostgreSQL OOM evidence before the raised-cap reseed check")
-if (
-    diagnostic_summary is None
-    or "steps.seed_diagnostic.outputs.result" not in diagnostic_summary.group("body")
-    or "steps.seed_diagnostic.outcome" not in diagnostic_summary.group("body")
-    or "Enforce the 49 MiB seed diagnostic result" in job_body
-):
-    raise SystemExit("CI must report inconclusive diagnostics without gating the raised-cap reseed check")
 if job_body.find("name: Build image") > job_body.find("name: Verify Lima startup and reseed memory headroom"):
     raise SystemExit("Lima full-stack memory check must reuse the image built in test-compose")
 if "timeout-minutes: 45" not in step.group("body") or "timeout-minutes: 75" not in job_body:
@@ -793,8 +772,6 @@ if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPO
 if "test: compose` job starts the pinned full stack" not in readme:
     raise SystemExit("Lima memory README must describe the full-stack first-start probe")
 PY
-
-bash "$REPO_ROOT/.github/scripts/test-lima-seed-diagnostic-classifier.sh"
 
 run_seed_oom_watch_case() {
   local fixture=$TMP_DIR/seed-watch-oom report=$TMP_DIR/seed-watch-oom.txt
