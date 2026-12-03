@@ -3,21 +3,26 @@ set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -P "$SCRIPT_DIR/../.." && pwd)
+if [[ "${1:-}" == --print-compose-fallback-args ]]; then
+  # shellcheck source=deploy/teagram-demo/demo-common.sh
+  source "$SCRIPT_DIR/demo-common.sh"
+  printf '%s\n' "${DEMO_COMPOSE_ARGS[@]: -2}"
+  exit 0
+fi
 unset TG_UPLOADS_DISABLED
 # shellcheck source=deploy/teagram-demo/demo-common.sh
 source "$SCRIPT_DIR/demo-common.sh"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf -- "$TMP_DIR"' EXIT
 
-(
-  fallback_compose=$TMP_DIR/compose-hub-fallback.yml
-  : > "$fallback_compose"
-  TEAGRAM_COMPOSE_HUB_FALLBACK_FILE=$fallback_compose
-  # shellcheck source=deploy/teagram-demo/demo-common.sh
-  source "$SCRIPT_DIR/demo-common.sh"
-  [[ "${DEMO_COMPOSE_ARGS[-2]}" == --file &&
-    "${DEMO_COMPOSE_ARGS[-1]}" == "$fallback_compose" ]]
-)
+fallback_compose=$TMP_DIR/compose-hub-fallback.yml
+: > "$fallback_compose"
+fallback_args=$(TEAGRAM_COMPOSE_HUB_FALLBACK_FILE="$fallback_compose" \
+  bash "$SCRIPT_DIR/test-demo-compose.sh" --print-compose-fallback-args)
+[[ "$fallback_args" == $'--file\n'"$fallback_compose" ]] || {
+  echo "demo-compose: Compose args did not append the hub fallback file" >&2
+  exit 1
+}
 
 python3 - "$SCRIPT_DIR/test-general-moderation-compose.sh" <<'PY'
 import sys
