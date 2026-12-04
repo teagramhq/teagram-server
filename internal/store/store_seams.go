@@ -96,6 +96,7 @@ func (tx *notifyingTx) bufferNotification(channel, payload string) error {
 }
 
 func (tx *notifyingTx) Commit(ctx context.Context) error {
+	defer tx.finishTransactionLocks()
 	pending := tx.pending
 	tx.pending = nil
 	tx.seen = nil
@@ -138,9 +139,16 @@ func (tx *notifyingTx) publishNotifications(ctx context.Context, pending []trans
 }
 
 func (tx *notifyingTx) Rollback(ctx context.Context) error {
+	defer tx.finishTransactionLocks()
 	tx.pending = nil
 	tx.seen = nil
 	return tx.Tx.Rollback(ctx)
+}
+
+func (tx *notifyingTx) finishTransactionLocks() {
+	if releaser, ok := tx.locker.(interface{ releaseTransactionLocks(Tx) }); ok {
+		releaser.releaseTransactionLocks(tx)
+	}
 }
 
 func (s *Store) lockerForUse() Locker {

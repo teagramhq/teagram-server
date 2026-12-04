@@ -32,26 +32,28 @@ type inProcessLockEntry struct {
 	users     int
 }
 
-// InProcessLocker replaces session advisory locks for a single-process SQLite
-// store. Transaction locks are unnecessary because SQLite's writer serializes
-// every write transaction.
+// InProcessLocker replaces advisory locks for a single-process SQLite store.
+// Transaction try-locks share keys with session locks to preserve file claims.
 type InProcessLocker struct {
-	mu    sync.Mutex
-	locks map[inProcessLockKey]*inProcessLockEntry
+	mu         sync.Mutex
+	locks      map[inProcessLockKey]*inProcessLockEntry
+	xactOwners map[inProcessSessionID]map[inProcessLockKey]int
 }
 
 // NewInProcessLocker creates the session lock table for one store instance.
 func NewInProcessLocker() *InProcessLocker {
-	return &InProcessLocker{locks: make(map[inProcessLockKey]*inProcessLockEntry)}
+	return &InProcessLocker{
+		locks:      make(map[inProcessLockKey]*inProcessLockEntry),
+		xactOwners: make(map[inProcessSessionID]map[inProcessLockKey]int),
+	}
 }
 
 func (*InProcessLocker) XactLock(ctx context.Context, _ Tx, _ int64) error {
 	return inProcessContextError(ctx)
 }
 
-func (*InProcessLocker) TryXactLock(ctx context.Context, _ Tx, _ int64) (bool, error) {
-	err := inProcessContextError(ctx)
-	return err == nil, err
+func (locker *InProcessLocker) TryXactLock(ctx context.Context, tx Tx, key int64) (bool, error) {
+	return locker.tryXactLock(ctx, tx, inProcessLockKey{kind: 1, first: key})
 }
 
 func (*InProcessLocker) XactLockPair(ctx context.Context, _ Tx, _, _ int32) error {
@@ -87,6 +89,94 @@ func (locker *InProcessLocker) SessionLock(ctx context.Context, conn DBTX, key i
 
 func (locker *InProcessLocker) TrySessionLock(ctx context.Context, conn DBTX, key int64) (bool, error) {
 	return locker.acquire(ctx, conn, inProcessLockKey{kind: 1, first: key}, false)
+}
+
+func (locker *InProcessLocker) tryXactLock(ctx context.Context, tx Tx, key inProcessLockKey) (bool, error) {
+	if locker == nil {
+		return false, errors.New("store: in-process locker is nil")
+	}
+	if ctx == nil {
+		return false, errors.New("store: lock context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	owner, err := inProcessSession(tx)
+	if err != nil {
+		return false, err
+	}
+
+	locker.mu.Lock()
+	defer locker.mu.Unlock()
+	if locker.locks == nil {
+		locker.locks = make(map[inProcessLockKey]*inProcessLockEntry)
+	}
+	entry := locker.locks[key]
+	if entry == nil {
+		entry = &inProcessLockEntry{available: make(chan struct{}, 1)}
+		entry.available <- struct{}{}
+		locker.locks[key] = entry
+	}
+	entry.users++
+	if entry.depth > 0 && entry.owner == owner {
+		entry.depth++
+	} else {
+		select {
+		case <-entry.available:
+			if err := ctx.Err(); err != nil {
+				entry.available <- struct{}{}
+				entry.users--
+				if entry.users == 0 && entry.depth == 0 && locker.locks[key] == entry {
+					delete(locker.locks, key)
+				}
+				return false, err
+			}
+			entry.owner = owner
+			entry.depth = 1
+		default:
+			entry.users--
+			if entry.users == 0 && entry.depth == 0 && locker.locks[key] == entry {
+				delete(locker.locks, key)
+			}
+			return false, nil
+		}
+	}
+	if locker.xactOwners == nil {
+		locker.xactOwners = make(map[inProcessSessionID]map[inProcessLockKey]int)
+	}
+	if locker.xactOwners[owner] == nil {
+		locker.xactOwners[owner] = make(map[inProcessLockKey]int)
+	}
+	locker.xactOwners[owner][key]++
+	return true, nil
+}
+
+func (locker *InProcessLocker) releaseTransactionLocks(tx Tx) {
+	if locker == nil {
+		return
+	}
+	owner, err := inProcessSession(tx)
+	if err != nil {
+		return
+	}
+	locker.mu.Lock()
+	defer locker.mu.Unlock()
+	for key, count := range locker.xactOwners[owner] {
+		entry := locker.locks[key]
+		if entry == nil || entry.owner != owner || count > entry.depth {
+			continue
+		}
+		entry.depth -= count
+		entry.users -= count
+		if entry.depth == 0 {
+			entry.owner = inProcessSessionID{}
+			entry.available <- struct{}{}
+		}
+		if entry.users == 0 {
+			delete(locker.locks, key)
+		}
+	}
+	delete(locker.xactOwners, owner)
 }
 
 func (locker *InProcessLocker) SessionUnlock(ctx context.Context, conn DBTX, key int64) (bool, error) {

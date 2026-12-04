@@ -555,6 +555,101 @@ func TestSQLiteFailedMiddleSavepointKeepsNeighborRowsPtsAndNotifications(t *test
 	}
 }
 
+func TestSQLiteFailedGroupCommitPublishesNoCallerNotifications(t *testing.T) {
+	ctx := context.Background()
+	database, err := sqlite.Open(filepath.Join(t.TempDir(), "failed-commit-notifications.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open encrypted SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	for _, query := range []string{
+		`CREATE TABLE commit_parent (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE commit_child (parent_id INTEGER NOT NULL REFERENCES commit_parent(id) DEFERRABLE INITIALLY DEFERRED)`,
+		`INSERT INTO commit_parent (id) VALUES (1)`,
+	} {
+		if _, err := database.ExecContext(ctx, query); err != nil {
+			t.Fatalf("prepare deferred constraint fixture: %v", err)
+		}
+	}
+
+	notifier := NewInProcessNotifier(4)
+	listener, err := notifier.Listen(ctx, "", []string{ChannelUpdates})
+	if err != nil {
+		t.Fatalf("listen for updates: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := listener.Close(ctx); err != nil {
+			t.Errorf("close listener: %v", err)
+		}
+	})
+	store := &Store{pool: &sqliteSmokePool{db: database}, notifier: notifier, locker: NewInProcessLocker(), log: slog.Default()}
+	first, err := store.begin(ctx)
+	if err != nil {
+		t.Fatalf("begin first caller: %v", err)
+	}
+	cleanupStoreTx(t, ctx, first)
+	if _, err := sqliteSmokeBackendTx(t, first).ExecContext(ctx, `INSERT INTO commit_child (parent_id) VALUES (99)`); err != nil {
+		t.Fatalf("write deferred invalid row: %v", err)
+	}
+	if err := store.notifyTx(ctx, first, ChannelUpdates, "first"); err != nil {
+		t.Fatalf("buffer first caller notification: %v", err)
+	}
+
+	secondStarted := make(chan struct{})
+	secondResult := make(chan struct {
+		tx  NotifyingTx
+		err error
+	}, 1)
+	go func() {
+		close(secondStarted)
+		tx, err := store.begin(ctx)
+		secondResult <- struct {
+			tx  NotifyingTx
+			err error
+		}{tx: tx, err: err}
+	}()
+	<-secondStarted
+	time.Sleep(10 * time.Millisecond)
+	firstCommit := make(chan error, 1)
+	go func() { firstCommit <- first.Commit(ctx) }()
+	second := <-secondResult
+	if second.err != nil {
+		t.Fatalf("begin second caller: %v", second.err)
+	}
+	cleanupStoreTx(t, ctx, second.tx)
+	if _, err := sqliteSmokeBackendTx(t, second.tx).ExecContext(ctx, `INSERT INTO commit_child (parent_id) VALUES (1)`); err != nil {
+		t.Fatalf("write valid second caller row: %v", err)
+	}
+	if err := store.notifyTx(ctx, second.tx, ChannelUpdates, "second"); err != nil {
+		t.Fatalf("buffer second caller notification: %v", err)
+	}
+	secondCommit := make(chan error, 1)
+	go func() { secondCommit <- second.tx.Commit(ctx) }()
+	if err := <-firstCommit; err == nil {
+		t.Fatal("first caller reported success after the group's COMMIT failed")
+	}
+	if err := <-secondCommit; err == nil {
+		t.Fatal("second caller reported success after the group's COMMIT failed")
+	}
+
+	var count int
+	if err := database.QueryRowContext(ctx, `SELECT count(*) FROM commit_child`).Scan(&count); err != nil {
+		t.Fatalf("read after failed group: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("rows after failed group = %d, want 0", count)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if notification, err := listener.WaitForNotification(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("notification after failed group = %+v, %v; want none", notification, err)
+	}
+}
+
 func cleanupStoreTx(t *testing.T, ctx context.Context, tx Tx) {
 	t.Helper()
 	t.Cleanup(func() {
@@ -562,6 +657,19 @@ func cleanupStoreTx(t *testing.T, ctx context.Context, tx Tx) {
 			t.Errorf("rollback store transaction during cleanup: %v", err)
 		}
 	})
+}
+
+func sqliteSmokeBackendTx(t *testing.T, tx NotifyingTx) *sqlite.Tx {
+	t.Helper()
+	wrapped, ok := tx.(*notifyingTx)
+	if !ok {
+		t.Fatal("SQLite smoke transaction lost notification wrapper")
+	}
+	smoke, ok := wrapped.Tx.(*sqliteSmokeTx)
+	if !ok {
+		t.Fatal("SQLite smoke transaction lost SQLite backend")
+	}
+	return smoke.tx
 }
 
 func insertGroupedSmokeUpdate(ctx context.Context, tx NotifyingTx, id, pts int64) error {

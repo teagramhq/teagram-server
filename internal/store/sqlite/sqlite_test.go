@@ -1853,6 +1853,99 @@ func TestCanceledBeginWriteTxDoesNotWaitForOccupiedWriter(t *testing.T) {
 	}
 }
 
+func TestCanceledSeparateCommitContextReleasesWriter(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "canceled-commit-context.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+	if err := h.writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	blockStarted := make(chan struct{})
+	releaseBlock := make(chan struct{})
+	connector := &blockingExecConnector{blockQuery: "BLOCK", execStarted: blockStarted, releaseExec: releaseBlock}
+	h.writer = sql.OpenDB(connector)
+	h.writer.SetMaxOpenConns(1)
+	h.serverAdminGuard = false
+
+	var releaseOnce sync.Once
+	releaseDriverBlock := func() {
+		releaseOnce.Do(func() { close(releaseBlock) })
+	}
+	var tx *Tx
+	defer func() {
+		releaseDriverBlock()
+		if tx != nil {
+			if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+				t.Errorf("rollback transaction after test failure: %v", err)
+			}
+		}
+	}()
+
+	tx, err = h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockDone := make(chan error, 1)
+	go func() {
+		_, err := tx.ExecContext(context.Background(), "BLOCK")
+		blockDone <- err
+	}()
+	select {
+	case <-blockStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocking writer command did not start")
+	}
+	for range cap(tx.group.commands) {
+		tx.group.commands <- groupedCommand{
+			kind: groupedExec, ctx: context.Background(), query: "NOOP", result: make(chan groupedResult, 1),
+		}
+	}
+
+	commitCtx, cancelCommit := context.WithCancel(context.Background())
+	cancelCommit()
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- tx.CommitWithPostCommitHook(commitCtx, nil) }()
+	select {
+	case err := <-commitDone:
+		t.Fatalf("CommitWithPostCommitHook returned before the blocked writer could cancel the caller: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	releaseDriverBlock()
+	select {
+	case err := <-blockDone:
+		if err != nil {
+			t.Fatalf("blocked writer command after release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked writer command remained blocked after release")
+	}
+	select {
+	case err := <-commitDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("CommitWithPostCommitHook error = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled commit remained blocked after writer release")
+	}
+
+	nextCtx, cancelNext := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelNext()
+	next, err := h.BeginWriteTx(nextCtx)
+	if err != nil {
+		t.Fatalf("begin later write after canceled commit: %v", err)
+	}
+	if _, err := next.ExecContext(nextCtx, "NOOP"); err != nil {
+		t.Fatalf("execute later write after canceled commit: %v", err)
+	}
+	if err := next.Commit(); err != nil {
+		t.Fatalf("commit later write after canceled commit: %v", err)
+	}
+}
+
 func TestCloseKeepsProcessLockDuringCanceledCommit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	h, err := Open(path, testKey(), Options{})
@@ -2745,6 +2838,52 @@ func assertSecondProcessOpenFails(t *testing.T, path string) {
 type blockingCommitConnector struct {
 	commitStarted chan<- struct{}
 	releaseCommit <-chan struct{}
+}
+
+type blockingExecConnector struct {
+	blockQuery  string
+	execStarted chan<- struct{}
+	releaseExec <-chan struct{}
+}
+
+func (connector *blockingExecConnector) Connect(context.Context) (driver.Conn, error) {
+	return &blockingExecConn{connector: connector}, nil
+}
+
+func (connector *blockingExecConnector) Driver() driver.Driver {
+	return connector
+}
+
+func (connector *blockingExecConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+type blockingExecConn struct {
+	connector *blockingExecConnector
+}
+
+func (conn *blockingExecConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (conn *blockingExecConn) Close() error {
+	return nil
+}
+
+func (conn *blockingExecConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("transaction API is not supported")
+}
+
+func (conn *blockingExecConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.EqualFold(strings.TrimSpace(query), conn.connector.blockQuery) {
+		close(conn.connector.execStarted)
+		select {
+		case <-conn.connector.releaseExec:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return driver.RowsAffected(1), nil
 }
 
 type rowsCloseErrorConnector struct {

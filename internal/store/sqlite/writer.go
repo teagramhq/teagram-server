@@ -23,10 +23,15 @@ type writeContextKey struct{}
 type groupedWrite struct {
 	db       *DB
 	queue    chan *groupedTx
-	cancel   chan *groupedTx
+	cancel   chan groupedCancellation
 	stop     chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
+}
+
+type groupedCancellation struct {
+	tx  *groupedTx
+	err error
 }
 
 type groupedTx struct {
@@ -75,7 +80,7 @@ func newGroupedWrite(db *DB) *groupedWrite {
 	group := &groupedWrite{
 		db:     db,
 		queue:  make(chan *groupedTx, writeQueueLimit),
-		cancel: make(chan *groupedTx, writeQueueLimit),
+		cancel: make(chan groupedCancellation, writeQueueLimit),
 		stop:   make(chan struct{}),
 		done:   make(chan struct{}),
 	}
@@ -102,10 +107,7 @@ func (group *groupedWrite) begin(ctx context.Context) (*groupedTx, error) {
 		finished: make(chan struct{}),
 	}
 	tx.stopCancel = context.AfterFunc(ctx, func() {
-		select {
-		case group.cancel <- tx:
-		case <-group.done:
-		}
+		tx.requestCancel(ctx.Err())
 	})
 	select {
 	case group.queue <- tx:
@@ -123,10 +125,7 @@ func (group *groupedWrite) begin(ctx context.Context) (*groupedTx, error) {
 		}
 		return tx, nil
 	case <-ctx.Done():
-		select {
-		case group.cancel <- tx:
-		case <-group.done:
-		}
+		tx.requestCancel(ctx.Err())
 		return nil, ctx.Err()
 	case <-group.done:
 		tx.markFinished()
@@ -156,6 +155,9 @@ func (tx *groupedTx) commit(ctx context.Context, postCommit func()) error {
 	result := make(chan groupedResult, 1)
 	command := groupedCommand{kind: groupedCommit, ctx: ctx, postCommit: postCommit, result: result}
 	if err := tx.send(command, true); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return tx.cancelAndWait(err)
+		}
 		return err
 	}
 	select {
@@ -165,11 +167,7 @@ func (tx *groupedTx) commit(ctx context.Context, postCommit func()) error {
 		tx.markFinished()
 		return err
 	case <-ctx.Done():
-		select {
-		case tx.group.cancel <- tx:
-		case <-tx.group.done:
-		}
-		return ctx.Err()
+		return tx.cancelAndWait(ctx.Err())
 	case <-tx.group.done:
 		return errDBClosing
 	}
@@ -191,6 +189,36 @@ func (tx *groupedTx) rollback() error {
 	}
 }
 
+func (tx *groupedTx) requestCancel(err error) {
+	if tx == nil || tx.group == nil {
+		return
+	}
+	if err == nil {
+		err = context.Canceled
+	}
+	select {
+	case tx.group.cancel <- groupedCancellation{tx: tx, err: err}:
+	case <-tx.group.done:
+	}
+}
+
+func (tx *groupedTx) cancelAndWait(err error) error {
+	tx.requestCancel(err)
+	select {
+	case resultErr := <-tx.done:
+		tx.markFinished()
+		return resultErr
+	case <-tx.group.done:
+		select {
+		case resultErr := <-tx.done:
+			tx.markFinished()
+			return resultErr
+		default:
+			return errDBClosing
+		}
+	}
+}
+
 func (tx *groupedTx) request(command groupedCommand) (groupedResult, error) {
 	if command.ctx == nil {
 		command.ctx = context.Background()
@@ -205,6 +233,7 @@ func (tx *groupedTx) request(command groupedCommand) (groupedResult, error) {
 	case <-tx.finished:
 		return groupedResult{}, sql.ErrTxDone
 	case <-command.ctx.Done():
+		tx.requestCancel(command.ctx.Err())
 		return groupedResult{}, command.ctx.Err()
 	case <-tx.group.done:
 		return groupedResult{}, errDBClosing
@@ -221,6 +250,9 @@ func (tx *groupedTx) send(command groupedCommand, honorContext bool) error {
 		command.ctx = context.Background()
 	}
 	if honorContext {
+		if err := command.ctx.Err(); err != nil {
+			return err
+		}
 		select {
 		case tx.commands <- command:
 		case <-command.ctx.Done():
@@ -463,13 +495,14 @@ func (group *groupedWrite) run() {
 		case <-timerC:
 			timerC = nil
 			closeBatch(nil)
-		case cancelled := <-group.cancel:
+		case cancellation := <-group.cancel:
+			cancelled := cancellation.tx
 			inGroup := active == cancelled
 			for _, item := range committed {
 				inGroup = inGroup || item.tx == cancelled
 			}
 			if inGroup {
-				abortBatch(cancelled.ctx.Err())
+				abortBatch(cancellation.err)
 				continue
 			}
 			for i, pendingTx := range pending {
@@ -477,7 +510,7 @@ func (group *groupedWrite) run() {
 					continue
 				}
 				pending = append(pending[:i], pending[i+1:]...)
-				pendingTx.started <- pendingTx.ctx.Err()
+				pendingTx.started <- cancellation.err
 				pendingTx.markFinished()
 				break
 			}

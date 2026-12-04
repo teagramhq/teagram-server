@@ -145,3 +145,53 @@ func TestInProcessLockerRejectsSessionLockInsideSQLiteWrite(t *testing.T) {
 		t.Fatalf("lock taken inside SQLite write = %v, want %v", err, ErrSessionLockInsideSQLiteWrite)
 	}
 }
+
+func TestInProcessLockerXactTryLockContendsWithFileAssemblySessionLock(t *testing.T) {
+	ctx := context.Background()
+	database, err := sqlite.Open(t.TempDir()+"/cross-mode-lock.db", bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	locker := NewInProcessLocker()
+	session := &lockerTestDBTX{id: 1}
+	otherSession := &lockerTestDBTX{id: 2}
+	key := fileAssemblyLockKey(27)
+	if err := locker.SessionLock(ctx, session, key); err != nil {
+		t.Fatalf("take file assembly session lock: %v", err)
+	}
+
+	pool := &sqliteSmokePool{db: database}
+	rawTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin SQLite write: %v", err)
+	}
+	tx := &notifyingTx{Tx: rawTx, locker: locker}
+	cleanupStoreTx(t, ctx, tx)
+	if acquired, err := locker.TryXactLock(ctx, tx, key); err != nil || acquired {
+		t.Fatalf("transaction try-lock while assembly session lock is held = %t, %v; want false", acquired, err)
+	}
+	if released, err := locker.SessionUnlock(ctx, session, key); err != nil || !released {
+		t.Fatalf("release file assembly session lock = %t, %v; want true", released, err)
+	}
+	if acquired, err := locker.TryXactLock(ctx, tx, key); err != nil || !acquired {
+		t.Fatalf("transaction try-lock after session unlock = %t, %v; want true", acquired, err)
+	}
+	if acquired, err := locker.TrySessionLock(ctx, otherSession, key); err != nil || acquired {
+		t.Fatalf("session try-lock while transaction lock is held = %t, %v; want false", acquired, err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback SQLite write: %v", err)
+	}
+	if acquired, err := locker.TrySessionLock(ctx, otherSession, key); err != nil || !acquired {
+		t.Fatalf("session try-lock after transaction rollback = %t, %v; want true", acquired, err)
+	}
+	if released, err := locker.SessionUnlock(ctx, otherSession, key); err != nil || !released {
+		t.Fatalf("release other session lock = %t, %v; want true", released, err)
+	}
+}
