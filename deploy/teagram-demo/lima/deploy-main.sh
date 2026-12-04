@@ -4,6 +4,8 @@ umask 077
 
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -P "$SCRIPT_DIR/../../.." && pwd)
+DEMO_DEPLOY_TARGET=lima
+export DEMO_DEPLOY_TARGET
 # shellcheck source=deploy/teagram-demo/demo-common.sh
 source "$SCRIPT_DIR/../demo-common.sh"
 # shellcheck source=deploy/teagram-demo/image-retention.sh
@@ -39,10 +41,22 @@ lima_cleanup_legacy_squid() {
     demo_fail 'lima egress isolation and legacy Squid cleanup failed'
 }
 
+lima_reload_haproxy_config() {
+  demo_prepare_haproxy_runtime ||
+    demo_fail 'lima HAProxy configuration could not be rendered'
+  lima_compose "$CANDIDATE_IMAGE_REF" exec -T haproxy haproxy -c \
+    -f /usr/local/etc/haproxy/haproxy.cfg ||
+    demo_fail 'rendered Lima HAProxy configuration failed validation'
+  lima_compose "$CANDIDATE_IMAGE_REF" up -d --no-deps --force-recreate \
+    --wait --wait-timeout 120 haproxy ||
+    demo_fail 'Lima HAProxy did not reload the rendered configuration'
+}
+
 lima_compose() {
   local image_ref=$1
   shift
   env -i PATH="$PATH" HOME=/root TEAGRAM_DEMO_IMAGE_REF="$image_ref" \
+    TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256="$TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256" \
     docker compose --env-file "$ENV_FILE" --project-directory "$REPO_ROOT" \
       --file "$SCRIPT_DIR/compose.yaml" --project-name teagram-demo "$@" </dev/null
 }
@@ -111,6 +125,7 @@ lima_rollout_candidate() {
   [[ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$CANDIDATE_RUNNING_IMAGE_ID")" == "$SHA" ]] ||
     demo_fail 'running lima server revision does not match the requested SHA'
 
+  lima_reload_haproxy_config
   lima_cleanup_legacy_squid
 
   if [[ -n "$PREV_WEB_RELEASE" ]]; then
