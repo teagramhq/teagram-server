@@ -31,6 +31,7 @@ ACTIVE_RELEASE_UPDATED=0
 POST_COMMIT_RETENTION_FAILED=0
 HAPROXY_CONFIG_BACKUP_READY=0
 HAPROXY_RELOAD_ATTEMPTED=0
+LEGACY_SQUID_CLEANUP_COMPLETED=0
 
 lima_preflight() {
   python3 "$SCRIPT_DIR/../update-fragment-link-host.py" "$ENV_FILE" >/dev/null ||
@@ -39,8 +40,11 @@ lima_preflight() {
 }
 
 lima_cleanup_legacy_squid() {
-  "$SCRIPT_DIR/install-egress-isolation.sh" cleanup-legacy-squid ||
+  if ! "$SCRIPT_DIR/install-egress-isolation.sh" cleanup-legacy-squid; then
     demo_fail 'lima egress isolation and legacy Squid cleanup failed'
+    return 1
+  fi
+  LEGACY_SQUID_CLEANUP_COMPLETED=1
 }
 
 lima_prepare_haproxy_runtime() {
@@ -216,7 +220,7 @@ lima_rollout_candidate() {
 }
 
 lima_cleanup() {
-  local rc=$? cleanup_failed=0 rollback_failed=0
+  local rc=$? cleanup_failed=0 rollback_failed=0 previous_server_started=0
   trap - EXIT
   if (( DEPLOY_COMMITTED == 1 && POST_COMMIT_RETENTION_FAILED == 1 )); then
     printf 'lima cutover remains committed at revision=%s; image retention failed, continuing with the verified release\n' \
@@ -247,27 +251,47 @@ lima_cleanup() {
         cleanup_failed=1
       }
     fi
-    local haproxy_restore_failed=0
-    if (( HAPROXY_RELOAD_ATTEMPTED == 1 )) && ! lima_restore_haproxy_config; then
-      haproxy_restore_failed=1
-      cleanup_failed=1
-    fi
     if ! lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate \
       --wait --wait-timeout 120 teagramd; then
       rollback_failed=1
       printf 'lima rollback could not restart the previous server requested_revision=%s previous_revision=%s; database was not restored or changed during rollback\n' \
         "$SHA" "$PREV_IMAGE_REVISION" >&2
-    elif (( haproxy_restore_failed == 1 )); then
-      rollback_failed=1
-      printf 'lima rollback HAProxy restoration failed requested_revision=%s previous_revision=%s; edge health was not checked\n' \
-        "$SHA" "$PREV_IMAGE_REVISION" >&2
-    elif ! lima_wait_health 60; then
-      rollback_failed=1
-      printf 'lima rollback health failed requested_revision=%s previous_revision=%s; database was not restored or changed during rollback\n' \
-        "$SHA" "$PREV_IMAGE_REVISION" >&2
     else
-      printf 'lima rollout rolled back to revision=%s after requested_revision=%s failed; database backup=%s\n' \
-        "$PREV_IMAGE_REVISION" "$SHA" "$BACKUP_DIR" >&2
+      previous_server_started=1
+    fi
+    if (( previous_server_started == 1 )); then
+      local haproxy_restore_failed=0
+      if (( HAPROXY_RELOAD_ATTEMPTED == 1 )); then
+        if (( LEGACY_SQUID_CLEANUP_COMPLETED == 1 )); then
+          if [[ ! ${TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256:-} =~ ^[0-9a-f]{64}$ ]]; then
+            printf 'lima rollback cannot retain the rendered HAProxy config after Squid cleanup requested_revision=%s previous_revision=%s\n' \
+              "$SHA" "$PREV_IMAGE_REVISION" >&2
+            haproxy_restore_failed=1
+            cleanup_failed=1
+          elif ! lima_compose "$PREV_IMAGE_REF" up -d --no-deps \
+            --wait --wait-timeout 120 haproxy; then
+            printf 'lima rollback could not restore HAProxy with the rendered Lima config requested_revision=%s previous_revision=%s\n' \
+              "$SHA" "$PREV_IMAGE_REVISION" >&2
+            haproxy_restore_failed=1
+            cleanup_failed=1
+          fi
+        elif ! lima_restore_haproxy_config; then
+          haproxy_restore_failed=1
+          cleanup_failed=1
+        fi
+      fi
+      if (( haproxy_restore_failed == 1 )); then
+        rollback_failed=1
+        printf 'lima rollback HAProxy restoration failed requested_revision=%s previous_revision=%s; edge health was not checked\n' \
+          "$SHA" "$PREV_IMAGE_REVISION" >&2
+      elif ! lima_wait_health 60; then
+        rollback_failed=1
+        printf 'lima rollback health failed requested_revision=%s previous_revision=%s; database was not restored or changed during rollback\n' \
+          "$SHA" "$PREV_IMAGE_REVISION" >&2
+      else
+        printf 'lima rollout rolled back to revision=%s after requested_revision=%s failed; database backup=%s\n' \
+          "$PREV_IMAGE_REVISION" "$SHA" "$BACKUP_DIR" >&2
+      fi
     fi
     if (( rollback_failed == 0 && HISTORY_READY == 1 )); then
       demo_prune_images "$PREV_IMAGE_ID" || cleanup_failed=1

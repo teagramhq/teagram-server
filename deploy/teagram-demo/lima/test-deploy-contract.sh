@@ -921,12 +921,18 @@ checks = {
     ) and ".state/teagram-demo/tmp/" not in compose,
     "rollback removes the candidate and restarts the previous image": 'rm -f teagramd' in cleanup
     and 'lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate' in cleanup,
-    "rollback restores and activates previous HAProxy before edge health check": (
-        cleanup.index("lima_restore_haproxy_config")
-        < cleanup.index('lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate')
+    "rollback starts the previous server before HAProxy and edge health": (
+        cleanup.index('lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate')
+        < cleanup.index("lima_restore_haproxy_config")
         < cleanup.index("lima_wait_health 60")
         and "haproxy.cfg" in haproxy_restore
         and "--force-recreate" in haproxy_restore
+    ),
+    "rollback retains the Lima HAProxy config after Squid cleanup": (
+        "LEGACY_SQUID_CLEANUP_COMPLETED=1" in legacy_cleanup
+        and "LEGACY_SQUID_CLEANUP_COMPLETED == 1" in cleanup
+        and 'up -d --no-deps' in cleanup
+        and '--wait-timeout 120 haproxy' in cleanup
     ),
     "rollback failure names both revisions and does not restore the database": 'requested_revision=%s previous_revision=%s' in cleanup
     and 'database was not restored or changed during rollback' in cleanup
@@ -1059,10 +1065,14 @@ CANDIDATE_STARTED=0
 ACTIVE_RELEASE_UPDATED=0
 DEPLOY_COMMITTED=0
 POST_COMMIT_RETENTION_FAILED=0
+HISTORY_READY=1
+HAPROXY_CONFIG_BACKUP_READY=1
+LEGACY_SQUID_CLEANUP_COMPLETED=0
 
 demo_pull_image_by_sha() { printf '%s\n' "$LIMA_CANDIDATE_REF"; }
 lima_compose() {
-  printf 'compose %s %s\n' "$1" "${*:2}" >> "$LIMA_ROLLOUT_LOG"
+  printf 'compose %s %s hash=%s\n' "$1" "${*:2}" \
+    "${TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256:-}" >> "$LIMA_ROLLOUT_LOG"
   if [[ "${*:2}" == 'ps --status running -q teagramd' ]]; then
     printf 'candidate-container\n'
   fi
@@ -1082,7 +1092,10 @@ demo_write_active_release() {
   printf '%s %s\n' "$1" "$2" > "$LIMA_ACTIVE_RELEASE_FILE"
   printf 'active-release %s %s\n' "$1" "$2" >> "$LIMA_ROLLOUT_LOG"
 }
-demo_record_successful_image() { printf 'record-success\n' >> "$LIMA_ROLLOUT_LOG"; }
+demo_record_successful_image() {
+  printf 'record-success\n' >> "$LIMA_ROLLOUT_LOG"
+  [[ ${FAIL_RECORD:-0} != 1 ]]
+}
 demo_prune_images() {
   printf 'prune %s\n' "$*" >> "$LIMA_ROLLOUT_LOG"
   if [[ ${FAIL_PRUNE:-0} == 1 ]]; then
@@ -1096,7 +1109,16 @@ lima_prepare_haproxy_runtime() {
   TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256=$(printf 'a%.0s' {1..64})
   export TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
 }
-lima_cleanup_legacy_squid() { printf 'cleanup-legacy-squid\n' >> "$LIMA_ROLLOUT_LOG"; }
+lima_cleanup_legacy_squid() {
+  printf 'cleanup-legacy-squid\n' >> "$LIMA_ROLLOUT_LOG"
+  LEGACY_SQUID_CLEANUP_COMPLETED=1
+}
+lima_restore_haproxy_config() {
+  printf 'restore-old-haproxy-config\n' >> "$LIMA_ROLLOUT_LOG"
+  if [[ -n ${POST_CLEANUP_CONFIG:-} ]]; then
+    printf 'old-squid-haproxy-config\n' > "$POST_CLEANUP_CONFIG"
+  fi
+}
 demo_fail() { printf '%s\n' "$1" >&2; return 1; }
 trap lima_cleanup EXIT
 
@@ -1187,6 +1209,7 @@ ACTIVE_RELEASE_UPDATED=1
 HISTORY_READY=1
 HAPROXY_CONFIG_BACKUP_READY=1
 HAPROXY_RELOAD_ATTEMPTED=1
+LEGACY_SQUID_CLEANUP_COMPLETED=0
 ROLLBACK_HEALTH_FAIL=${ROLLBACK_HEALTH_FAIL:-0}
 lima_compose() { printf 'compose %s %s\n' "$1" "${*:2}" >> "$ROLLBACK_LOG"; }
 lima_restore_haproxy_config() { printf 'restore-haproxy-config-and-recreate\n' >> "$ROLLBACK_LOG"; }
@@ -1209,18 +1232,52 @@ else
   ok 'failed candidate remains a failed deploy after rollback'
 fi
 candidate_remove_line=$(grep -nF 'compose candidate-image rm -f teagramd' "$ROLLBACK_LOG" | cut -d: -f1)
-haproxy_restore_line=$(grep -nFx 'restore-haproxy-config-and-recreate' "$ROLLBACK_LOG" | cut -d: -f1)
 previous_start_line=$(grep -nF 'compose previous-image up -d --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
   "$ROLLBACK_LOG" | cut -d: -f1)
+haproxy_restore_line=$(grep -nFx 'restore-haproxy-config-and-recreate' "$ROLLBACK_LOG" | cut -d: -f1)
 health_line=$(grep -nFx 'health-check' "$ROLLBACK_LOG" | cut -d: -f1)
-if [[ -n "$candidate_remove_line" && -n "$haproxy_restore_line" && -n "$previous_start_line" && -n "$health_line" ]] &&
-  (( candidate_remove_line < haproxy_restore_line && haproxy_restore_line < previous_start_line && previous_start_line < health_line )) &&
+if [[ -n "$candidate_remove_line" && -n "$previous_start_line" && -n "$haproxy_restore_line" && -n "$health_line" ]] &&
+  (( candidate_remove_line < previous_start_line && previous_start_line < haproxy_restore_line && haproxy_restore_line < health_line )) &&
   grep -Fq 'active teagramd previous-image' "$ROLLBACK_LOG" &&
   grep -Fq 'haproxy-recreate-failed' "$ROLLBACK_LOG" &&
   grep -Fq 'lima rollout rolled back to revision=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' "$TMP_DIR/rollback-success.err"; then
   ok 'failed HAProxy recreate restores its old config and service before rollback health'
 else
   not_ok 'failed HAProxy recreate restores its old config and service before rollback health'
+fi
+
+POST_CLEANUP_LOG="$TMP_DIR/post-cleanup-rollback.log"
+POST_CLEANUP_CONFIG="$TMP_DIR/post-cleanup-haproxy.cfg"
+printf 'rendered-lima-haproxy-config\n' > "$POST_CLEANUP_CONFIG"
+POST_CLEANUP_ACTIVE_RELEASE="$TMP_DIR/post-cleanup-active-release"
+if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" HAPROXY_FUNCTION="$HAPROXY_FUNCTION" \
+  CLEANUP_FUNCTION="$CLEANUP_FUNCTION" LIMA_ROLLOUT_LOG="$POST_CLEANUP_LOG" \
+  LIMA_ACTIVE_RELEASE_FILE="$POST_CLEANUP_ACTIVE_RELEASE" LIMA_CANDIDATE_REF="$LIMA_CANDIDATE_REF" \
+  LIMA_CANDIDATE_ID="$LIMA_CANDIDATE_ID" POST_CLEANUP_CONFIG="$POST_CLEANUP_CONFIG" \
+  FAIL_RECORD=1 bash "$TMP_DIR/lima-success-regression.sh" \
+    2> "$TMP_DIR/post-cleanup-rollback.err"; then
+  not_ok 'post-cleanup commit failure remains a failed deploy'
+else
+  ok 'post-cleanup commit failure remains a failed deploy'
+fi
+post_cleanup_squid_line=$(grep -nFx 'cleanup-legacy-squid' "$POST_CLEANUP_LOG" | cut -d: -f1)
+post_cleanup_record_line=$(grep -nFx 'record-success' "$POST_CLEANUP_LOG" | cut -d: -f1)
+post_cleanup_server_line=$(grep -nF 'compose previous-image up -d --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
+  "$POST_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
+post_cleanup_haproxy_line=$(grep -nF 'compose previous-image up -d --no-deps --wait --wait-timeout 120 haproxy hash=aaaaaaaa' \
+  "$POST_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
+post_cleanup_health_line=$(grep -nFx 'health-check' "$POST_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
+if [[ -n "$post_cleanup_squid_line" && -n "$post_cleanup_record_line" && -n "$post_cleanup_server_line" &&
+  -n "$post_cleanup_haproxy_line" && -n "$post_cleanup_health_line" ]] &&
+  (( post_cleanup_squid_line < post_cleanup_record_line && post_cleanup_record_line < post_cleanup_server_line &&
+    post_cleanup_server_line < post_cleanup_haproxy_line && post_cleanup_haproxy_line < post_cleanup_health_line )) &&
+  ! grep -Fq 'restore-old-haproxy-config' "$POST_CLEANUP_LOG" &&
+  grep -Fqx 'rendered-lima-haproxy-config' "$POST_CLEANUP_CONFIG" &&
+  grep -Fq 'lima rollout rolled back to revision=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' \
+    "$TMP_DIR/post-cleanup-rollback.err"; then
+  ok 'rollback after Squid removal keeps the Lima config and restores HAProxy after teagramd'
+else
+  not_ok 'rollback after Squid removal keeps the Lima config and restores HAProxy after teagramd'
 fi
 
 ROLLBACK_LOG="$TMP_DIR/rollback-failure.log"
