@@ -376,6 +376,16 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
                 output, "198.18.132.8", 45679, "teagram-probe-abc123"
             )
 
+        tcp_only_drop = output.replace(
+            "-d 224.0.0.0/4 -j DROP", "-p tcp -m tcp -d 224.0.0.0/4 -j DROP"
+        )
+        with mock.patch.object(
+            probe_tailnet_isolation, "fail", side_effect=SystemExit
+        ), self.assertRaises(SystemExit):
+            probe_tailnet_isolation.multicast_probe_packet_count_from_iptables_save(
+                tcp_only_drop, "198.18.132.8", 45678, "teagram-probe-abc123"
+            )
+
     def test_multicast_drop_rule_position_counts_only_the_input_chain(self) -> None:
         output = """*filter
 [0:0] -A TEAGRAM_DEMO_EGRESS -d 198.18.132.0/24 -j RETURN
@@ -399,6 +409,20 @@ COMMIT
             self.assertEqual(probe_tailnet_isolation.lima_multicast_drop_rule_position(), 10)
 
         command.assert_called_once_with(["iptables-save", "-c", "-t", "filter"])
+
+        tcp_only_drop = output.replace(
+            "-d 224.0.0.0/4 -j DROP", "-p tcp -m tcp -d 224.0.0.0/4 -j DROP"
+        )
+        with (
+            mock.patch.object(
+                probe_tailnet_isolation, "_one_line_command", return_value=tcp_only_drop
+            ),
+            mock.patch.object(
+                probe_tailnet_isolation, "fail", side_effect=SystemExit
+            ),
+            self.assertRaises(SystemExit),
+        ):
+            probe_tailnet_isolation.lima_multicast_drop_rule_position()
 
     def test_reachable_destination_fails(self) -> None:
         connection = mock.Mock()

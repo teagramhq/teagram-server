@@ -71,6 +71,17 @@ SITEVERIFY_TEST_SECRET = "1x0000000000000000000000000000000AA"
 SITEVERIFY_TEST_TOKEN = "XXXX.DUMMY.TOKEN.XXXX"
 
 
+def managed_multicast_drop_rule(rule: list[str]) -> bool:
+    return rule == [
+        "-A",
+        MULTICAST_DROP_CHAIN,
+        "-d",
+        MULTICAST_DROP_CIDR,
+        "-j",
+        "DROP",
+    ]
+
+
 def fail(message: str) -> None:
     print(f"demo isolation probe failed: {message}", file=sys.stderr)
     raise SystemExit(1)
@@ -147,10 +158,7 @@ def multicast_probe_packet_count_from_iptables_save(
     drop_rules = [
         index
         for index, (_, rule) in enumerate(chain_rules)
-        if "-d" in rule
-        and rule[rule.index("-d") + 1] == MULTICAST_DROP_CIDR
-        and "-j" in rule
-        and rule[rule.index("-j") + 1] == "DROP"
+        if managed_multicast_drop_rule(rule)
     ]
     if len(log_rules) != 1 or len(drop_rules) != 1:
         fail("multicast-probe-firewall-counter-is-missing-or-ambiguous")
@@ -173,12 +181,7 @@ def lima_multicast_drop_rule_position() -> int:
             continue
         if len(rule) >= 2 and rule[:2] == ["-A", MULTICAST_DROP_CHAIN]:
             position += 1
-            if (
-                "-d" in rule
-                and rule[rule.index("-d") + 1] == MULTICAST_DROP_CIDR
-                and "-j" in rule
-                and rule[rule.index("-j") + 1] == "DROP"
-            ):
+            if managed_multicast_drop_rule(rule):
                 drop_positions.append(position)
     if len(drop_positions) != 1:
         fail("multicast-firewall-drop-rule-is-missing-or-ambiguous")
