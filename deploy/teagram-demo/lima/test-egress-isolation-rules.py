@@ -1030,7 +1030,7 @@ stack_supervise
         os.geteuid() == 0 or shutil.which("sudo"),
         "fake firewall integration requires root or passwordless sudo",
     )
-    def test_render_failure_aborts_apply_without_changing_input_chain(self) -> None:
+    def test_apply_uses_pinned_gateways_without_python_gateway_derivation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             mock_bin, state_file = self._mock_firewall(directory)
             python = mock_bin / "python3"
@@ -1049,11 +1049,17 @@ stack_supervise
 
             result = self._run_firewall_mode(mock_bin, state_file, "apply-rules")
 
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("cannot derive the bridge gateway", result.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr)
             after = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertEqual(after["iptables"]["INPUT"], before["iptables"]["INPUT"])
-            self.assertEqual(after, before)
+            self.assertNotEqual(after, before)
+            self.assertIn(
+                f"-A {INPUT_CHAIN} -d 198.18.130.128/32 -j DROP",
+                after["iptables"][INPUT_CHAIN],
+            )
+            self.assertNotIn(
+                f"-A {INPUT_CHAIN} -d 198.18.130.1/32 -j DROP",
+                after["iptables"][INPUT_CHAIN],
+            )
 
     @unittest.skipUnless(
         os.geteuid() == 0 or shutil.which("sudo"),
