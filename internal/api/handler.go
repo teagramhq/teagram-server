@@ -705,6 +705,7 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 	register(d, tg.HelpGetPremiumPromoRequestTypeID, h.handleGetPremiumPromo)
 	register(d, tg.AicomposeGetTonesRequestTypeID, h.handleGetTones)
 	register(d, tg.StoriesGetAllStoriesRequestTypeID, h.handleGetAllStories)
+	register(d, tg.EphemeralGetWelcomeMessagesRequestTypeID, h.handleGetWelcomeMessages)
 	register(d, tg.StoriesGetPeerStoriesRequestTypeID, h.handleGetPeerStories)
 	register(d, tg.StoriesGetPinnedStoriesRequestTypeID, h.handleGetPinnedStories)
 	register(d, tg.StoriesGetStoriesArchiveRequestTypeID, h.handleGetStoriesArchive)

@@ -1,0 +1,2 @@
+# source: gotd/td v0.162.0 (_schema/telegram.tl, layer 229)
+ephemeral.getWelcomeMessages#db9ac18d peer:InputPeer hash:long = ephemeral.WelcomeMessages

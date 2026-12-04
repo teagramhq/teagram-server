@@ -434,3 +434,35 @@ not define production log retention or at-rest encryption; restrict cluster
 log access to trusted responders and apply separate controls to forwarded
 copies. See the [k3s deployment guide](../deploy/k8s/README.md) for the current
 production topology.
+
+# Threat model: empty ephemeral welcome-message RPC (MAIN-4842)
+
+## Assets and boundaries
+
+`ephemeral.getWelcomeMessages` accepts a caller-supplied peer and hash. This
+implementation stores no welcome messages and always returns
+`ephemeral.welcomeMessages` with hash `0` and an empty `messages` vector. The
+handler decodes requests through `decodeLaunchGetterRequest`, which rejects a
+request with no authenticated user as `AUTH_KEY_UNREGISTERED` before decoding
+its body. It does not read or write storage, check peer membership, or use the
+peer or hash in its response. The other `ephemeral.*` methods remain
+unregistered.
+
+The RPC exposes no peer-specific or user-generated data. A signed-in caller
+can name any peer, including one they cannot access, but the constant response
+reveals neither whether that peer exists nor whether welcome messages are
+configured. MTProto authentication and assignment of the authenticated user
+ID are upstream of this handler and are outside this method-level model.
+
+## Abuse cases and controls
+
+| Abuse case | Control and remaining risk |
+|---|---|
+| An unauthenticated or provisional session invokes the method | The shared authenticated-getter path rejects unauthorized sessions with `AUTH_KEY_UNREGISTERED`; the dispatcher test covers unauthenticated and provisional sessions. |
+| A signed-in caller probes another peer for welcome-message content or existence | The handler ignores the peer and hash after decoding, performs no storage lookup, and returns the same empty result for every request. It cannot enumerate stored content because this implementation stores and returns none. |
+| An authenticated caller repeats requests to consume resources | This handler adds no method-specific throttle. Calls still consume ordinary request processing and response bandwidth, but do not trigger database work or accumulate state. |
+
+Adding stored or peer-specific welcome messages changes this boundary. Before
+returning such data, the handler must authorize access to the requested peer
+and tests must show that an authenticated caller cannot read or enumerate
+welcome messages for a peer they cannot access.
