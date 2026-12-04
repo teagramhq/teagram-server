@@ -26,9 +26,12 @@ import (
 	"github.com/teagramhq/teagram-server/internal/config"
 )
 
-const clientFixtureDirectory = "../fixtures/client/layer-228"
+const clientFixtureRoot = "../fixtures/client"
 
 func validClientFixtureMetadata(fixture clientRequestFixture) bool {
+	if fixture.Layer == 229 {
+		return fixture.Client == "gotd/td v0.162.0"
+	}
 	return fixture.Layer == 228 &&
 		(fixture.Client == "Teagram Desktop 7.0.9" || fixture.Client == "Teagram Desktop dev b70b98b" || fixture.Client == "gotd v0.162.0" || fixture.Client == "gotd/td v0.162.0")
 }
@@ -37,18 +40,21 @@ func TestValidClientFixtureMetadata(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name   string
+		layer  int
 		client string
 		want   bool
 	}{
-		{name: "desktop", client: "Teagram Desktop 7.0.9", want: true},
-		{name: "desktop dev", client: "Teagram Desktop dev b70b98b", want: true},
-		{name: "gotd legacy", client: "gotd v0.162.0", want: true},
-		{name: "gotd td", client: "gotd/td v0.162.0", want: true},
-		{name: "unsupported", client: "unknown", want: false},
+		{name: "desktop", layer: 228, client: "Teagram Desktop 7.0.9", want: true},
+		{name: "desktop dev", layer: 228, client: "Teagram Desktop dev b70b98b", want: true},
+		{name: "gotd legacy", layer: 228, client: "gotd v0.162.0", want: true},
+		{name: "gotd td", layer: 228, client: "gotd/td v0.162.0", want: true},
+		{name: "gotd layer 229", layer: 229, client: "gotd/td v0.162.0", want: true},
+		{name: "unsupported client", layer: 228, client: "unknown", want: false},
+		{name: "unsupported layer", layer: 233, client: "gotd/td v0.162.0", want: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			fixture := clientRequestFixture{Layer: 228, Client: test.client}
+			fixture := clientRequestFixture{Layer: test.layer, Client: test.client}
 			if got := validClientFixtureMetadata(fixture); got != test.want {
 				t.Errorf("validClientFixtureMetadata(%q) = %v, want %v", test.client, got, test.want)
 			}
@@ -365,7 +371,13 @@ func TestClientTLValueRedactsProfilePhotoIdentifiers(t *testing.T) {
 }
 
 func readClientRequestFixture(name string) (clientRequestFixture, error) {
-	path := filepath.Join(clientFixtureDirectory, name+".json")
+	directory := filepath.Join(clientFixtureRoot, "layer-228")
+	filename := name
+	if strings.HasPrefix(name, "layer-") {
+		directory = filepath.Join(clientFixtureRoot, filepath.Dir(name))
+		filename = filepath.Base(name)
+	}
+	path := filepath.Join(directory, filename+".json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return clientRequestFixture{}, fmt.Errorf("read client request fixture %q: %w", name, err)
@@ -384,7 +396,7 @@ func readClientRequestFixture(name string) (clientRequestFixture, error) {
 	if !strings.HasPrefix(fixture.Source, "captures/") && !strings.HasPrefix(fixture.Source, "source-derived/") {
 		return clientRequestFixture{}, fmt.Errorf("client request fixture %q has invalid source path %q", name, fixture.Source)
 	}
-	if _, err := os.Stat(filepath.Join(clientFixtureDirectory, fixture.Source)); err != nil {
+	if _, err := os.Stat(filepath.Join(directory, fixture.Source)); err != nil {
 		return clientRequestFixture{}, fmt.Errorf("read source request for fixture %q: %w", name, err)
 	}
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
@@ -473,7 +485,7 @@ func clientInt64(value any) (int64, bool) {
 	}
 }
 
-func TestSmokeClientRequestFixturesAreLayer228Shapes(t *testing.T) {
+func TestSmokeClientRequestFixturesHaveRecordedShapes(t *testing.T) {
 	for _, name := range []string{
 		"auth.sendCode.1",
 		"auth.signIn.1",
@@ -562,6 +574,7 @@ func TestSmokeClientRequestFixturesAreLayer228Shapes(t *testing.T) {
 		"messages_setTyping.1",
 		"upload_saveFilePart.1",
 		"upload_saveFilePart.8",
+		"layer-229/ephemeral_getWelcomeMessages.1",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := readClientRequestFixture(name)
@@ -638,6 +651,25 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		if err := creator.requests.matchFixtureSince(0, fixtureName); err != nil {
 			t.Fatalf("replay login fixture %s: %v", fixtureName, err)
 		}
+	}
+	if err := fixtureClientCall(t, creator, "layer-229/ephemeral_getWelcomeMessages.1", func(ctx context.Context, api *tg.Client) error {
+		result, err := api.EphemeralGetWelcomeMessages(ctx, &tg.EphemeralGetWelcomeMessagesRequest{
+			Peer: peerUser(creator.id, member.id),
+			Hash: 42,
+		})
+		if err != nil {
+			return err
+		}
+		messages, ok := result.(*tg.EphemeralWelcomeMessages)
+		if !ok || messages == nil {
+			return fmt.Errorf("ephemeral.getWelcomeMessages result = %T, want *tg.EphemeralWelcomeMessages", result)
+		}
+		if messages.Hash != 0 || len(messages.Messages) != 0 {
+			return fmt.Errorf("ephemeral.getWelcomeMessages = hash %d with %d messages; want empty", messages.Hash, len(messages.Messages))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("replay welcome-message fixture: %v", err)
 	}
 	if err := fixtureClientCall(t, creator, "help_getAppConfig.1", func(ctx context.Context, api *tg.Client) error {
 		appConfig, err := api.HelpGetAppConfig(ctx, 0)
