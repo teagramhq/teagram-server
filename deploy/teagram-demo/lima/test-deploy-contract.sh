@@ -929,8 +929,10 @@ checks = {
         and "--force-recreate" in haproxy_restore
     ),
     "rollback retains the Lima HAProxy config after Squid cleanup": (
-        "LEGACY_SQUID_CLEANUP_COMPLETED=1" in legacy_cleanup
-        and "LEGACY_SQUID_CLEANUP_COMPLETED == 1" in cleanup
+        "LEGACY_SQUID_CLEANUP_ATTEMPTED=1" in legacy_cleanup
+        and legacy_cleanup.index("LEGACY_SQUID_CLEANUP_ATTEMPTED=1")
+        < legacy_cleanup.index('"$SCRIPT_DIR/install-egress-isolation.sh"')
+        and "LEGACY_SQUID_CLEANUP_ATTEMPTED == 1" in cleanup
         and 'up -d --no-deps' in cleanup
         and '--wait-timeout 120 haproxy' in cleanup
     ),
@@ -1067,7 +1069,7 @@ DEPLOY_COMMITTED=0
 POST_COMMIT_RETENTION_FAILED=0
 HISTORY_READY=1
 HAPROXY_CONFIG_BACKUP_READY=1
-LEGACY_SQUID_CLEANUP_COMPLETED=0
+LEGACY_SQUID_CLEANUP_ATTEMPTED=0
 
 demo_pull_image_by_sha() { printf '%s\n' "$LIMA_CANDIDATE_REF"; }
 lima_compose() {
@@ -1110,8 +1112,12 @@ lima_prepare_haproxy_runtime() {
   export TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
 }
 lima_cleanup_legacy_squid() {
+  LEGACY_SQUID_CLEANUP_ATTEMPTED=1
   printf 'cleanup-legacy-squid\n' >> "$LIMA_ROLLOUT_LOG"
-  LEGACY_SQUID_CLEANUP_COMPLETED=1
+  if [[ ${FAIL_SQUID_CLEANUP:-0} == 1 ]]; then
+    printf 'legacy-squid-partially-removed\n' >> "$LIMA_ROLLOUT_LOG"
+    return 1
+  fi
 }
 lima_restore_haproxy_config() {
   printf 'restore-old-haproxy-config\n' >> "$LIMA_ROLLOUT_LOG"
@@ -1209,7 +1215,7 @@ ACTIVE_RELEASE_UPDATED=1
 HISTORY_READY=1
 HAPROXY_CONFIG_BACKUP_READY=1
 HAPROXY_RELOAD_ATTEMPTED=1
-LEGACY_SQUID_CLEANUP_COMPLETED=0
+LEGACY_SQUID_CLEANUP_ATTEMPTED=0
 ROLLBACK_HEALTH_FAIL=${ROLLBACK_HEALTH_FAIL:-0}
 lima_compose() { printf 'compose %s %s\n' "$1" "${*:2}" >> "$ROLLBACK_LOG"; }
 lima_restore_haproxy_config() { printf 'restore-haproxy-config-and-recreate\n' >> "$ROLLBACK_LOG"; }
@@ -1278,6 +1284,39 @@ if [[ -n "$post_cleanup_squid_line" && -n "$post_cleanup_record_line" && -n "$po
   ok 'rollback after Squid removal keeps the Lima config and restores HAProxy after teagramd'
 else
   not_ok 'rollback after Squid removal keeps the Lima config and restores HAProxy after teagramd'
+fi
+
+PARTIAL_CLEANUP_LOG="$TMP_DIR/partial-cleanup-rollback.log"
+PARTIAL_CLEANUP_CONFIG="$TMP_DIR/partial-cleanup-haproxy.cfg"
+printf 'rendered-lima-haproxy-config\n' > "$PARTIAL_CLEANUP_CONFIG"
+if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" HAPROXY_FUNCTION="$HAPROXY_FUNCTION" \
+  CLEANUP_FUNCTION="$CLEANUP_FUNCTION" LIMA_ROLLOUT_LOG="$PARTIAL_CLEANUP_LOG" \
+  LIMA_ACTIVE_RELEASE_FILE="$TMP_DIR/partial-cleanup-active-release" \
+  LIMA_CANDIDATE_REF="$LIMA_CANDIDATE_REF" LIMA_CANDIDATE_ID="$LIMA_CANDIDATE_ID" \
+  POST_CLEANUP_CONFIG="$PARTIAL_CLEANUP_CONFIG" FAIL_SQUID_CLEANUP=1 \
+  bash "$TMP_DIR/lima-success-regression.sh" 2> "$TMP_DIR/partial-cleanup-rollback.err"; then
+  not_ok 'partial Squid cleanup remains a failed deploy'
+else
+  ok 'partial Squid cleanup remains a failed deploy'
+fi
+partial_cleanup_attempt_line=$(grep -nFx 'cleanup-legacy-squid' "$PARTIAL_CLEANUP_LOG" | cut -d: -f1)
+partial_squid_removed_line=$(grep -nFx 'legacy-squid-partially-removed' "$PARTIAL_CLEANUP_LOG" | cut -d: -f1)
+partial_server_line=$(grep -nF 'compose previous-image up -d --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
+  "$PARTIAL_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
+partial_haproxy_line=$(grep -nF 'compose previous-image up -d --no-deps --wait --wait-timeout 120 haproxy hash=aaaaaaaa' \
+  "$PARTIAL_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
+partial_health_line=$(grep -nFx 'health-check' "$PARTIAL_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
+if [[ -n "$partial_cleanup_attempt_line" && -n "$partial_squid_removed_line" && -n "$partial_server_line" &&
+  -n "$partial_haproxy_line" && -n "$partial_health_line" ]] &&
+  (( partial_cleanup_attempt_line < partial_squid_removed_line && partial_squid_removed_line < partial_server_line &&
+    partial_server_line < partial_haproxy_line && partial_haproxy_line < partial_health_line )) &&
+  ! grep -Fq 'restore-old-haproxy-config' "$PARTIAL_CLEANUP_LOG" &&
+  grep -Fqx 'rendered-lima-haproxy-config' "$PARTIAL_CLEANUP_CONFIG" &&
+  grep -Fq 'lima rollout rolled back to revision=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' \
+    "$TMP_DIR/partial-cleanup-rollback.err"; then
+  ok 'rollback after partial Squid removal keeps the Lima config and restores HAProxy after teagramd'
+else
+  not_ok 'rollback after partial Squid removal keeps the Lima config and restores HAProxy after teagramd'
 fi
 
 ROLLBACK_LOG="$TMP_DIR/rollback-failure.log"

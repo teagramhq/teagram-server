@@ -31,7 +31,7 @@ ACTIVE_RELEASE_UPDATED=0
 POST_COMMIT_RETENTION_FAILED=0
 HAPROXY_CONFIG_BACKUP_READY=0
 HAPROXY_RELOAD_ATTEMPTED=0
-LEGACY_SQUID_CLEANUP_COMPLETED=0
+LEGACY_SQUID_CLEANUP_ATTEMPTED=0
 
 lima_preflight() {
   python3 "$SCRIPT_DIR/../update-fragment-link-host.py" "$ENV_FILE" >/dev/null ||
@@ -40,11 +40,11 @@ lima_preflight() {
 }
 
 lima_cleanup_legacy_squid() {
+  LEGACY_SQUID_CLEANUP_ATTEMPTED=1
   if ! "$SCRIPT_DIR/install-egress-isolation.sh" cleanup-legacy-squid; then
     demo_fail 'lima egress isolation and legacy Squid cleanup failed'
     return 1
   fi
-  LEGACY_SQUID_CLEANUP_COMPLETED=1
 }
 
 lima_prepare_haproxy_runtime() {
@@ -262,9 +262,9 @@ lima_cleanup() {
     if (( previous_server_started == 1 )); then
       local haproxy_restore_failed=0
       if (( HAPROXY_RELOAD_ATTEMPTED == 1 )); then
-        if (( LEGACY_SQUID_CLEANUP_COMPLETED == 1 )); then
+        if (( LEGACY_SQUID_CLEANUP_ATTEMPTED == 1 )); then
           if [[ ! ${TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256:-} =~ ^[0-9a-f]{64}$ ]]; then
-            printf 'lima rollback cannot retain the rendered HAProxy config after Squid cleanup requested_revision=%s previous_revision=%s\n' \
+            printf 'lima rollback cannot retain the rendered HAProxy config after Squid cleanup attempt requested_revision=%s previous_revision=%s\n' \
               "$SHA" "$PREV_IMAGE_REVISION" >&2
             haproxy_restore_failed=1
             cleanup_failed=1
