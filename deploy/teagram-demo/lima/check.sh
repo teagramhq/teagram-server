@@ -235,9 +235,10 @@ check_config_shape() {
     fi
   fi
 
-  local network_policy
+  local network_policy network_gateways
   if ! network_policy=$("$SCRIPT_DIR/install-egress-isolation.sh" --print-network-subnets) ||
-    ! jq -e --argjson expected "$network_policy" '
+    ! network_gateways=$("$SCRIPT_DIR/install-egress-isolation.sh" --print-network-gateways) ||
+    ! jq -e --argjson expected "$network_policy" --argjson expected_gateways "$network_gateways" '
       (.networks // {}) as $networks
       | ([$networks | to_entries[] | select(.value.internal != true) | .key]
           - ($expected | keys)) as $uncovered
@@ -247,8 +248,13 @@ check_config_shape() {
           | ([$networks[$entry.key].ipam.config[]?.subnet? |
                 select(type == "string" and (contains(":") | not))]) as $ipv4
           | $ipv4 == [$entry.value])
+        and all($expected_gateways | to_entries[];
+          . as $entry
+          | ([$networks[$entry.key].ipam.config[]?.gateway? |
+                select(type == "string")]) as $gateways
+          | $gateways == [$entry.value])
     ' <<<"$CONFIG_JSON" >/dev/null; then
-    fail subnets "resolved non-internal network names or IPv4 subnets are outside the installer firewall policy"
+    fail subnets "resolved non-internal network names, IPv4 subnets, or gateways are outside the installer firewall policy"
   else
     mapfile -t DEMO_SUBNETS < <(jq -r '.[]' <<<"$network_policy")
     pass subnets

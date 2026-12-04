@@ -329,8 +329,9 @@ Any future user-supplied URL fetch needs a separate SSRF review.
 The INPUT chain allows established replies first, then blocks those
 destinations and each bridge gateway address without a subnet return. Docker's
 embedded DNS is queried at `127.0.0.11`; no direct DNS exception to the bridge
-gateways is needed. Other containers and host-originated traffic do not match
-the demo source ranges.
+gateways is needed. Compose pins each bridge gateway, and `check.sh` verifies
+the rendered IPAM gateways against the firewall policy. Other containers and
+host-originated traffic do not match the demo source ranges.
 
 If any Docker demo networks are absent, apply reports their names and defers
 IPv6 updates without removing an existing IPv6 chain; `check` rejects until all

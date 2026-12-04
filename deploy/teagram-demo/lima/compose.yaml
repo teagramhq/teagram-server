@@ -296,6 +296,7 @@ networks:
     ipam:
       config:
         - subnet: 198.18.130.0/24
+          gateway: 198.18.130.128
           ip_range: 198.18.130.128/26
   egress:
     driver: bridge
@@ -303,8 +304,10 @@ networks:
     ipam:
       config:
         - subnet: 198.18.132.0/24
+          gateway: 198.18.132.1
   edge:
     driver: bridge
     ipam:
       config:
         - subnet: 198.18.133.0/24
+          gateway: 198.18.133.1

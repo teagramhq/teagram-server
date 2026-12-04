@@ -2,7 +2,8 @@
 # Resolves the lima Compose stack against fixture values and asserts the lima
 # acceptance criteria: no qa-invite and no build keys, digest-pinned images,
 # memory limits of at least 6 MiB within the 200 MiB budget, direct filtered
-# server egress, a compatible flock, the blob bind, fixed subnets, and secrets
+# server egress, a compatible flock, the blob bind, fixed network addresses,
+# and secrets
 # named by check.sh. It also
 # checks that lima's teagramd environment matches the charlie file except for
 # direct egress and lima-specific memory and pool caps, and that check.sh
@@ -386,6 +387,8 @@ jq '.services.edge.memswap_limit = "3145728"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
 jq '.networks.egress.ipam.config[0].subnet = "198.18.134.0/24"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/subnet.json"
+jq '.networks.backend.ipam.config[0].gateway = "198.18.130.1"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/gateway.json"
 jq '.networks.uncovered = {driver: "bridge", ipam: {config: [{subnet: "198.18.139.0/24"}]}}' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/uncovered-network.json"
 
@@ -2314,9 +2317,9 @@ expect 'criterion 3: teagramd binds the capped blob directory' \
 expect 'container-writable proxy runtime binds are outside the checkout' \
   '. as $config | (all(["haproxy", "edge"][]; . as $service | [$config.services[$service].volumes[] | select(.target == "/tmp")] as $mounts | ($mounts | length) == 1 and $mounts[0].type == "bind" and ($mounts[0].read_only // false) == false and $mounts[0].bind.create_host_path == false and ($mounts[0].source | startswith("/var/lib/teagram-demo/lima/runtime/tmp/")))) and ([$config.services.haproxy.volumes[] | select(.target == "/run/haproxy" and .type == "bind" and .read_only != true and .bind.create_host_path == false and .source == "/var/lib/teagram-demo/lima/runtime/haproxy-run")] | length) == 1'
 
-# Criterion 4: the subnets are fixed and match the documented values.
-expect 'criterion 4: fixed subnets are documented values' \
-  '.networks.backend.ipam.config[0].subnet == "198.18.130.0/24" and .networks.egress.ipam.config[0].subnet == "198.18.132.0/24" and .networks.edge.ipam.config[0].subnet == "198.18.133.0/24"'
+# Criterion 4: subnets and gateways match the firewall policy.
+expect 'criterion 4: fixed subnets and gateway addresses match the firewall policy' \
+  '.networks.backend.ipam.config[0].subnet == "198.18.130.0/24" and .networks.backend.ipam.config[0].gateway == "198.18.130.128" and .networks.egress.ipam.config[0].subnet == "198.18.132.0/24" and .networks.egress.ipam.config[0].gateway == "198.18.132.1" and .networks.edge.ipam.config[0].subnet == "198.18.133.0/24" and .networks.edge.ipam.config[0].gateway == "198.18.133.1"'
 
 # Postgres sized for its limit: the config file must keep shared_buffers and
 # max_connections small enough to fit 68 MiB.
@@ -2346,6 +2349,7 @@ assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
 assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
 assert_config_failure 'check.sh rejects an unexpected subnet' 'FAIL subnets:' "$TAMPERED_CONFIG_DIR/subnet.json"
+assert_config_failure 'check.sh rejects a mismatched firewall gateway' 'FAIL subnets:' "$TAMPERED_CONFIG_DIR/gateway.json"
 assert_config_failure 'check.sh rejects a non-internal network outside the installer firewall list' \
   'FAIL subnets:' "$TAMPERED_CONFIG_DIR/uncovered-network.json"
 

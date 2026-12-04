@@ -19,8 +19,8 @@ import probe_tailnet_isolation  # noqa: E402
 
 DEMO_GATEWAY_TARGETS = (
     ("lima-demo-backend-gateway", "198.18.130.128", 22),
-    ("lima-demo-egress-gateway", "198.18.132.128", 22),
-    ("lima-demo-edge-gateway", "198.18.133.128", 22),
+    ("lima-demo-egress-gateway", "198.18.132.1", 22),
+    ("lima-demo-edge-gateway", "198.18.133.1", 22),
 )
 
 
@@ -42,8 +42,8 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
         )
         ipam_configurations = (
             '[{"Subnet":"198.18.130.0/24","Gateway":"198.18.130.128"}]',
-            '[{"Subnet":"198.18.132.0/24","Gateway":"198.18.132.128"}]',
-            '[{"Subnet":"198.18.133.0/24","Gateway":"198.18.133.128"}]',
+            '[{"Subnet":"198.18.132.0/24","Gateway":"198.18.132.1"}]',
+            '[{"Subnet":"198.18.133.0/24","Gateway":"198.18.133.1"}]',
         )
         with mock.patch.object(
             probe_tailnet_isolation,
@@ -192,7 +192,7 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
         )
         self.assertEqual(
             run.call_args_list[0].kwargs["env"]["TEAGRAM_DEMO_GATEWAY_ADDRESSES"],
-            "198.18.130.128 198.18.132.128 198.18.133.128",
+            "198.18.130.128 198.18.132.1 198.18.133.1",
         )
         self.assertEqual(multicast_command[:5], ["nsenter", "--target", "4321", "--net", "--"])
         self.assertEqual(multicast_command[-1], "--multicast-only")

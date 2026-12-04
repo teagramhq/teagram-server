@@ -25,6 +25,11 @@ readonly -a DEMO_IPV4_SUBNETS=(
   198.18.132.0/24
   198.18.133.0/24
 )
+readonly -a DEMO_IPV4_GATEWAYS=(
+  198.18.130.128
+  198.18.132.1
+  198.18.133.1
+)
 readonly -a DEMO_NETWORKS=(
   teagram-demo_backend
   teagram-demo_egress
@@ -145,6 +150,14 @@ render_rules() {
 }
 
 ipv4_gateway_for_subnet() {
+  local index
+  for ((index = 0; index < ${#DEMO_IPV4_SUBNETS[@]}; index++)); do
+    if [[ "$1" == "${DEMO_IPV4_SUBNETS[$index]}" ]]; then
+      printf '%s\n' "${DEMO_IPV4_GATEWAYS[$index]}"
+      return 0
+    fi
+  done
+
   python3 - "$1" <<'PY'
 import ipaddress
 import sys
@@ -204,6 +217,20 @@ render_network_subnets() {
     short_name=${DEMO_NETWORKS[$index]#teagram-demo_}
     ((index == 0)) || printf ','
     printf '"%s":"%s"' "$short_name" "${DEMO_IPV4_SUBNETS[$index]}"
+  done
+  printf '}\n'
+}
+
+render_network_gateways() {
+  local index short_name
+  ((${#DEMO_NETWORKS[@]} == ${#DEMO_IPV4_SUBNETS[@]} \
+    && ${#DEMO_NETWORKS[@]} == ${#DEMO_IPV4_GATEWAYS[@]})) \
+    || fail 'demo network and IPv4 gateway lists are inconsistent'
+  printf '{'
+  for ((index = 0; index < ${#DEMO_NETWORKS[@]}; index++)); do
+    short_name=${DEMO_NETWORKS[$index]#teagram-demo_}
+    ((index == 0)) || printf ','
+    printf '"%s":"%s"' "$short_name" "${DEMO_IPV4_GATEWAYS[$index]}"
   done
   printf '}\n'
 }
@@ -1313,6 +1340,7 @@ Usage:
   install-egress-isolation.sh apply-rules|check|remove|uninstall|cleanup-legacy-squid
   install-egress-isolation.sh stack-start|stack-stop|stack-supervise
   install-egress-isolation.sh --print-network-subnets
+  install-egress-isolation.sh --print-network-gateways
   install-egress-isolation.sh --render-v4 [source-subnet ...]
   install-egress-isolation.sh --render-v6 source-subnet [...]
 
@@ -1350,6 +1378,9 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       ;;
     --print-network-subnets)
       render_network_subnets
+      ;;
+    --print-network-gateways)
+      render_network_gateways
       ;;
     --render-v6)
       shift

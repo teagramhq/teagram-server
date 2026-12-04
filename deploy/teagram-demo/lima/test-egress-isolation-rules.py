@@ -262,6 +262,16 @@ def render(family: str, *subnets: str) -> list[str]:
     return result.stdout.splitlines()
 
 
+def configured_gateways() -> dict[str, str]:
+    result = subprocess.run(
+        [str(SCRIPT), "--print-network-gateways"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(result.stdout)
+
+
 class EgressIsolationRuleTests(unittest.TestCase):
     @staticmethod
     def _initial_firewall_state() -> dict[str, dict[str, list[str]]]:
@@ -2396,6 +2406,28 @@ compose_stack "$active_ref" config
             rules,
         )
         self.assertFalse(any("ACCEPT" in rule or "REJECT" in rule for rule in rules))
+
+    def test_input_chain_drops_the_pinned_non_first_backend_gateway(self) -> None:
+        rules = render("v4", "198.18.130.0/24")
+
+        self.assertIn(
+            f"-A {INPUT_CHAIN} -d 198.18.130.128/32 -j DROP",
+            rules,
+        )
+        self.assertNotIn(
+            f"-A {INPUT_CHAIN} -d 198.18.130.1/32 -j DROP",
+            rules,
+        )
+
+    def test_gateway_policy_matches_the_lima_compose_gateways(self) -> None:
+        self.assertEqual(
+            configured_gateways(),
+            {
+                "backend": "198.18.130.128",
+                "egress": "198.18.132.1",
+                "edge": "198.18.133.1",
+            },
+        )
 
     def test_ipv6_drops_ula_link_local_and_multicast_when_enabled(self) -> None:
         rules = render("v6", EXAMPLE_IPV6_SUBNET)
