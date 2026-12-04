@@ -2,15 +2,19 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -20,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	sqlite3 "github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/driver"
 	"github.com/ncruces/go-sqlite3/ext/fts5"
@@ -171,7 +176,11 @@ func (db *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.R
 		return nil, errDBClosing
 	}
 	defer db.releaseResource()
-	return db.writer.ExecContext(ctx, query, sqliteArgs(args)...)
+	converted, err := sqliteArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	return db.writer.ExecContext(ctx, query, converted...)
 }
 
 // QueryContext executes a read query through the read-only connection pool.
@@ -229,7 +238,12 @@ func (db *DB) queryContext(ctx context.Context, pool *sql.DB, query string, args
 	if !db.acquireResource() {
 		return nil, errDBClosing
 	}
-	rows, err := pool.QueryContext(ctx, query, sqliteArgs(args)...)
+	converted, err := sqliteArgs(args)
+	if err != nil {
+		db.releaseResource()
+		return nil, err
+	}
+	rows, err := pool.QueryContext(ctx, query, converted...)
 	if err != nil {
 		db.releaseResource()
 		return nil, err
@@ -353,10 +367,20 @@ func (rows *Rows) Scan(dest ...any) error {
 	timestamps := make(map[int]timestampScanTarget)
 	for i, target := range dest {
 		switch value := target.(type) {
+		case *[]string:
+			converted[i] = &jsonSliceScanner[string]{target: value, elementType: "string"}
+		case *[]int64:
+			converted[i] = &jsonSliceScanner[int64]{target: value, elementType: "int64"}
+		case *[]int32:
+			converted[i] = &jsonSliceScanner[int32]{target: value, elementType: "int32"}
 		case *time.Time:
 			scan := &unixMicroScanner{}
 			converted[i] = scan
 			timestamps[i] = timestampScanTarget{scanner: scan, timeValue: value}
+		case *pgtype.Timestamptz:
+			scan := &unixMicroScanner{}
+			converted[i] = scan
+			timestamps[i] = timestampScanTarget{scanner: scan, timestamptz: value}
 		case *sql.NullTime:
 			scan := &unixMicroScanner{}
 			converted[i] = scan
@@ -396,6 +420,22 @@ func (rows *Rows) Scan(dest ...any) error {
 				*target.timePointer = &value
 			} else {
 				*target.timePointer = nil
+			}
+		}
+		if target.timestamptz != nil {
+			if !target.scanner.valid {
+				*target.timestamptz = pgtype.Timestamptz{}
+				continue
+			}
+			switch target.scanner.value {
+			case math.MaxInt64:
+				*target.timestamptz = pgtype.Timestamptz{InfinityModifier: pgtype.Infinity, Valid: true}
+			case math.MinInt64:
+				*target.timestamptz = pgtype.Timestamptz{InfinityModifier: pgtype.NegativeInfinity, Valid: true}
+			default:
+				*target.timestamptz = pgtype.Timestamptz{
+					Time: time.UnixMicro(target.scanner.value).UTC(), InfinityModifier: pgtype.Finite, Valid: true,
+				}
 			}
 		}
 	}
@@ -555,12 +595,20 @@ func (row *Row) Scan(dest ...any) error {
 
 // ExecContext executes a statement within the transaction.
 func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return tx.tx.ExecContext(ctx, query, sqliteArgs(args)...)
+	converted, err := sqliteArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	return tx.tx.ExecContext(ctx, query, converted...)
 }
 
 // QueryContext executes a query within the transaction.
 func (tx *Tx) QueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
-	rows, err := tx.tx.QueryContext(ctx, query, sqliteArgs(args)...)
+	converted, err := sqliteArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.tx.QueryContext(ctx, query, converted...)
 	if err != nil {
 		return nil, err
 	}
@@ -950,6 +998,11 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		{"sqlite_text_array_valid", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayValid},
 		{"sqlite_text_array_contains", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayContains},
 		{"sqlite_text_array_equals", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayEquals},
+		{"sqlite_blob_from_base64", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobFromBase64},
+		{"sqlite_greatest", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteGreatest},
+		{"sqlite_least", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteLeast},
+		{"sqlite_unicode_lower", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnicodeLower},
+		{"sqlite_unescape_like", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnescapeLike},
 		{"sqlite_blob_byte", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobByte},
 		{"sqlite_now_unix_micros", 0, sqlite3.INNOCUOUS, sqliteNowUnixMicros},
 	}
@@ -959,6 +1012,90 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		}
 	}
 	return nil
+}
+
+func sqliteGreatest(ctx sqlite3.Context, args ...sqlite3.Value) {
+	sqliteExtreme(ctx, true, args...)
+}
+
+func sqliteLeast(ctx sqlite3.Context, args ...sqlite3.Value) {
+	sqliteExtreme(ctx, false, args...)
+}
+
+func sqliteExtreme(ctx sqlite3.Context, greatest bool, args ...sqlite3.Value) {
+	best := -1
+	for i, value := range args {
+		if value.Type() == sqlite3.NULL {
+			continue
+		}
+		if best == -1 {
+			best = i
+			continue
+		}
+		comparison := compareSQLiteValues(value, args[best])
+		if (greatest && comparison > 0) || (!greatest && comparison < 0) {
+			best = i
+		}
+	}
+	if best == -1 {
+		ctx.ResultNull()
+		return
+	}
+	ctx.ResultValue(args[best])
+}
+
+func compareSQLiteValues(left, right sqlite3.Value) int {
+	leftType, rightType := left.NumericType(), right.NumericType()
+	leftNumeric := leftType == sqlite3.INTEGER || leftType == sqlite3.FLOAT
+	rightNumeric := rightType == sqlite3.INTEGER || rightType == sqlite3.FLOAT
+	if leftNumeric && rightNumeric {
+		if leftType == sqlite3.INTEGER && rightType == sqlite3.INTEGER {
+			switch {
+			case left.Int64() < right.Int64():
+				return -1
+			case left.Int64() > right.Int64():
+				return 1
+			default:
+				return 0
+			}
+		}
+		switch {
+		case left.Float() < right.Float():
+			return -1
+		case left.Float() > right.Float():
+			return 1
+		default:
+			return 0
+		}
+	}
+	leftRank, rightRank := sqliteStorageRank(left.Type()), sqliteStorageRank(right.Type())
+	if leftRank < rightRank {
+		return -1
+	}
+	if leftRank > rightRank {
+		return 1
+	}
+	switch left.Type() {
+	case sqlite3.TEXT:
+		return bytes.Compare(left.RawText(), right.RawText())
+	case sqlite3.BLOB:
+		return bytes.Compare(left.RawBlob(), right.RawBlob())
+	default:
+		return 0
+	}
+}
+
+func sqliteStorageRank(valueType sqlite3.Datatype) int {
+	switch valueType {
+	case sqlite3.INTEGER, sqlite3.FLOAT:
+		return 1
+	case sqlite3.TEXT:
+		return 2
+	case sqlite3.BLOB:
+		return 3
+	default:
+		return 0
+	}
 }
 
 func normalizedMessageDeleteTargets(ctx sqlite3.Context, args ...sqlite3.Value) {
@@ -1066,6 +1203,44 @@ func sqliteTextArrayEquals(ctx sqlite3.Context, args ...sqlite3.Value) {
 	ctx.ResultBool(true)
 }
 
+func sqliteBlobFromBase64(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	value, err := base64.StdEncoding.DecodeString(args[0].Text())
+	if err != nil {
+		ctx.ResultError(fmt.Errorf("decode SQLite byte-array value: %w", err))
+		return
+	}
+	ctx.ResultBlob(value)
+}
+
+func sqliteUnescapeLike(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	value := args[0].Text()
+	var unescaped strings.Builder
+	unescaped.Grow(len(value))
+	for i := 0; i < len(value); i++ {
+		if value[i] == '\\' && i+1 < len(value) {
+			i++
+		}
+		unescaped.WriteByte(value[i])
+	}
+	ctx.ResultText(unescaped.String())
+}
+
+func sqliteUnicodeLower(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	ctx.ResultText(strings.ToLower(args[0].Text()))
+}
+
 func sqliteBlobByte(ctx sqlite3.Context, args ...sqlite3.Value) {
 	index := args[1].Int()
 	value := args[0].Blob(nil)
@@ -1080,7 +1255,7 @@ func sqliteNowUnixMicros(ctx sqlite3.Context, _ ...sqlite3.Value) {
 	ctx.ResultInt64(time.Now().UTC().UnixMicro())
 }
 
-func sqliteArgs(args []any) []any {
+func sqliteArgs(args []any) ([]any, error) {
 	converted := append([]any(nil), args...)
 	for i, arg := range converted {
 		switch value := arg.(type) {
@@ -1098,6 +1273,14 @@ func sqliteArgs(args []any) []any {
 			}
 		case sql.NamedArg:
 			switch timestamp := value.Value.(type) {
+			case netip.Prefix:
+				converted[i] = sql.Named(value.Name, timestamp.String())
+			case *netip.Prefix:
+				if timestamp != nil {
+					converted[i] = sql.Named(value.Name, timestamp.String())
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
 			case time.Time:
 				converted[i] = sql.Named(value.Name, timestamp.UTC().UnixMicro())
 			case *time.Time:
@@ -1112,9 +1295,51 @@ func sqliteArgs(args []any) []any {
 				} else {
 					converted[i] = sql.Named(value.Name, nil)
 				}
+			case pgtype.Timestamptz:
+				convertedValue, valid := sqliteTimestamptzArgument(timestamp)
+				if valid {
+					converted[i] = sql.Named(value.Name, convertedValue)
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
+			case *pgtype.Timestamptz:
+				if timestamp == nil {
+					converted[i] = sql.Named(value.Name, nil)
+					continue
+				}
+				convertedValue, valid := sqliteTimestamptzArgument(*timestamp)
+				if valid {
+					converted[i] = sql.Named(value.Name, convertedValue)
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
 			case *sql.NullTime:
 				if timestamp != nil && timestamp.Valid {
 					converted[i] = sql.Named(value.Name, timestamp.Time.UTC().UnixMicro())
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
+			case pgtype.Interval:
+				convertedValue, valid, err := sqliteIntervalArgument(timestamp)
+				if err != nil {
+					return nil, fmt.Errorf("sqlite: convert argument %d: %w", i+1, err)
+				}
+				if valid {
+					converted[i] = sql.Named(value.Name, convertedValue)
+				} else {
+					converted[i] = sql.Named(value.Name, nil)
+				}
+			case *pgtype.Interval:
+				if timestamp == nil {
+					converted[i] = sql.Named(value.Name, nil)
+					continue
+				}
+				convertedValue, valid, err := sqliteIntervalArgument(*timestamp)
+				if err != nil {
+					return nil, fmt.Errorf("sqlite: convert argument %d: %w", i+1, err)
+				}
+				if valid {
+					converted[i] = sql.Named(value.Name, convertedValue)
 				} else {
 					converted[i] = sql.Named(value.Name, nil)
 				}
@@ -1125,9 +1350,116 @@ func sqliteArgs(args []any) []any {
 			} else {
 				converted[i] = nil
 			}
+		case pgtype.Timestamptz:
+			convertedValue, valid := sqliteTimestamptzArgument(value)
+			if valid {
+				converted[i] = convertedValue
+			} else {
+				converted[i] = nil
+			}
+		case *pgtype.Timestamptz:
+			if value == nil {
+				converted[i] = nil
+				continue
+			}
+			convertedValue, valid := sqliteTimestamptzArgument(*value)
+			if valid {
+				converted[i] = convertedValue
+			} else {
+				converted[i] = nil
+			}
+		case pgtype.Interval:
+			convertedValue, valid, err := sqliteIntervalArgument(value)
+			if err != nil {
+				return nil, fmt.Errorf("sqlite: convert argument %d: %w", i+1, err)
+			}
+			if valid {
+				converted[i] = convertedValue
+			} else {
+				converted[i] = nil
+			}
+		case *pgtype.Interval:
+			if value == nil {
+				converted[i] = nil
+				continue
+			}
+			convertedValue, valid, err := sqliteIntervalArgument(*value)
+			if err != nil {
+				return nil, fmt.Errorf("sqlite: convert argument %d: %w", i+1, err)
+			}
+			if valid {
+				converted[i] = convertedValue
+			} else {
+				converted[i] = nil
+			}
+		case netip.Prefix:
+			converted[i] = value.String()
+		case *netip.Prefix:
+			if value != nil {
+				converted[i] = value.String()
+			} else {
+				converted[i] = nil
+			}
+		case []int64, []int32, []int16, []string, []bool, [][]byte:
+			encoded, err := json.Marshal(value)
+			if err != nil {
+				return nil, fmt.Errorf("sqlite: encode argument %d as JSON: %w", i+1, err)
+			}
+			converted[i] = string(encoded)
 		}
 	}
-	return converted
+	return converted, nil
+}
+
+func sqliteTimestamptzArgument(value pgtype.Timestamptz) (int64, bool) {
+	if !value.Valid {
+		return 0, false
+	}
+	switch value.InfinityModifier {
+	case pgtype.Infinity:
+		return int64(math.MaxInt64), true
+	case pgtype.NegativeInfinity:
+		return int64(math.MinInt64), true
+	default:
+		return value.Time.UTC().UnixMicro(), true
+	}
+}
+
+type jsonSliceScanner[T any] struct {
+	target      *[]T
+	elementType string
+}
+
+func (scanner *jsonSliceScanner[T]) Scan(source any) error {
+	if source == nil {
+		*scanner.target = nil
+		return nil
+	}
+	var encoded []byte
+	switch value := source.(type) {
+	case string:
+		encoded = []byte(value)
+	case []byte:
+		encoded = value
+	default:
+		return fmt.Errorf("sqlite: JSON %s array is %T, want text", scanner.elementType, source)
+	}
+	var decoded []T
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return fmt.Errorf("sqlite: decode JSON %s array: %w", scanner.elementType, err)
+	}
+	*scanner.target = decoded
+	return nil
+}
+
+func sqliteIntervalArgument(value pgtype.Interval) (int64, bool, error) {
+	if !value.Valid {
+		return 0, false, nil
+	}
+	if value.Months != 0 || value.Days != 0 {
+		return 0, false, fmt.Errorf("calendar interval with %d months and %d days has no fixed microsecond value", value.Months, value.Days)
+	}
+	return value.Microseconds, true, nil
 }
 
 type unixMicroScanner struct {
@@ -1155,6 +1487,7 @@ type timestampScanTarget struct {
 	timeValue    *time.Time
 	nullableTime *sql.NullTime
 	timePointer  **time.Time
+	timestamptz  *pgtype.Timestamptz
 }
 
 func synchronousPragma(mode SyncMode) (string, error) {

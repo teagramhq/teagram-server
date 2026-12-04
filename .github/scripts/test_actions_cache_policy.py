@@ -1,6 +1,10 @@
+import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -8,7 +12,9 @@ import unittest
 import zipfile
 from unittest import mock
 
+import go_build_cache_baseline
 import prune_go_build_cache
+import restore_go_build_cache_mtimes
 
 
 WORKFLOW = Path(__file__).parents[1] / "workflows" / "ci.yml"
@@ -44,14 +50,30 @@ class ActionsCachePolicyTests(unittest.TestCase):
             root = Path(temporary)
             cache = root / "cache" / "go-build"
             cache.mkdir(parents=True)
+            scripts = Path(__file__).parent
+            baseline = root / "go-build-cache-before.list"
+            subprocess.run(
+                ["bash", str(scripts / "snapshot_go_build_cache.sh"), str(cache), str(baseline)],
+                check=True,
+            )
             executable = cache / "entry" / "teagramd"
             executable.parent.mkdir()
             executable.write_bytes(b"compiled server")
             executable.chmod(0o755)
 
             archive = root / "go-build-cache.tar"
+            mtime_manifest = root / "go-build-cache-mtimes.tsv"
+            trim_state = root / "go-build-cache-trim-state.txt"
             subprocess.run(
-                ["tar", "-cf", str(archive), "-C", str(cache.parent), "go-build"],
+                [
+                    "bash",
+                    str(scripts / "archive_go_build_cache_delta.sh"),
+                    str(cache),
+                    str(baseline),
+                    str(archive),
+                    str(mtime_manifest),
+                    str(trim_state),
+                ],
                 check=True,
             )
             artifact = root / "artifact.zip"
@@ -74,12 +96,763 @@ class ActionsCachePolicyTests(unittest.TestCase):
             restored_executable = restored / "go-build" / "entry" / "teagramd"
             self.assertEqual(stat.S_IMODE(restored_executable.stat().st_mode), 0o755)
 
+    def test_go_build_cache_snapshots_archive_only_new_files(self) -> None:
+        scripts = Path(__file__).parent
+        snapshot_script = scripts / "snapshot_go_build_cache.sh"
+        archive_script = scripts / "archive_go_build_cache_delta.sh"
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-delta-") as temporary:
+            root = Path(temporary)
+            cache = root / "cache" / "go-build"
+            existing = cache / "00" / "existing-d"
+            existing.parent.mkdir(parents=True)
+            existing.write_bytes(b"from prior cache")
+            baseline = root / "go-build-cache-before.list"
+            archive = root / "go-build-cache-delta.tar"
+            mtime_manifest = root / "go-build-cache-mtimes.tsv"
+            trim_state = root / "go-build-cache-trim-state.txt"
+
+            subprocess.run(
+                ["bash", str(snapshot_script), str(cache), str(baseline)],
+                check=True,
+            )
+
+            added = cache / "01" / "new-d"
+            added.parent.mkdir()
+            added.write_bytes(b"from this job")
+            subprocess.run(
+                [
+                    "bash",
+                    str(archive_script),
+                    str(cache),
+                    str(baseline),
+                    str(archive),
+                    str(mtime_manifest),
+                    str(trim_state),
+                ],
+                check=True,
+            )
+
+            listing = subprocess.run(
+                ["tar", "-tf", str(archive)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.splitlines()
+            self.assertIn("go-build/01/new-d", listing)
+            self.assertNotIn("go-build/00/existing-d", listing)
+            self.assertEqual(mtime_manifest.read_text(encoding="ascii"), "unchanged\n")
+            self.assertEqual(trim_state.read_text(encoding="ascii"), "unchanged\n")
+
+            restored = root / "restored"
+            restored_cache = restored / "go-build"
+            restored_cache.mkdir(parents=True)
+            restored_existing = restored_cache / "00" / "existing-d"
+            restored_existing.parent.mkdir()
+            restored_existing.write_bytes(existing.read_bytes())
+            subprocess.run(
+                ["tar", "-xf", str(archive), "-C", str(restored)],
+                check=True,
+            )
+            self.assertEqual(
+                (restored_cache / "01" / "new-d").read_bytes(), b"from this job"
+            )
+
+            second = root / "go-build-cache-overlap.tar"
+            overlap = root / "overlap" / "go-build"
+            conflicting = overlap / "01" / "new-d"
+            conflicting.parent.mkdir(parents=True)
+            conflicting.write_bytes(b"from this job")
+            other = overlap / "02" / "other-d"
+            other.parent.mkdir()
+            other.write_bytes(b"another job's cache entry")
+            subprocess.run(
+                ["tar", "-cf", str(second), "-C", str(overlap.parent), "go-build"],
+                check=True,
+            )
+            subprocess.run(
+                ["tar", "-xf", str(second), "-C", str(restored)],
+                check=True,
+            )
+            self.assertEqual(
+                (restored_cache / "01" / "new-d").read_bytes(), b"from this job"
+            )
+            self.assertEqual(
+                (restored_cache / "02" / "other-d").read_bytes(),
+                b"another job's cache entry",
+            )
+
+    def test_go_build_cache_rewritten_action_index_reaches_the_next_run(self) -> None:
+        scripts = Path(__file__).parent
+        action_id = "a" * 64
+        old_output_id = "b" * 64
+        new_output_id = "c" * 64
+        old_payload = b"previous action output"
+        new_payload = b"rebuilt action output"
+        baseline_mtime_ns = 1_700_000_000_123_456_789
+        updated_mtime_ns = 1_700_000_123_456_789_000
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-index-update-") as temporary:
+            root = Path(temporary)
+            cache = root / "cache" / "go-build"
+            shard = cache / "00"
+            shard.mkdir(parents=True)
+            action_index = shard / f"{action_id}-a"
+            action_index.write_text(
+                f"v1 {action_id} {old_output_id} {len(old_payload)} 1\n",
+                encoding="ascii",
+            )
+            (shard / f"{old_output_id}-d").write_bytes(old_payload)
+            os.utime(action_index, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(shard / f"{old_output_id}-d", ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(shard, ns=(baseline_mtime_ns, baseline_mtime_ns))
+
+            baseline = root / "first-run-baseline.list"
+            subprocess.run(
+                ["bash", str(scripts / "snapshot_go_build_cache.sh"), str(cache), str(baseline)],
+                check=True,
+            )
+
+            action_index.write_text(
+                f"v1 {action_id} {new_output_id} {len(new_payload)} 2\n",
+                encoding="ascii",
+            )
+            (shard / f"{new_output_id}-d").write_bytes(new_payload)
+            os.utime(action_index, ns=(updated_mtime_ns, updated_mtime_ns))
+            os.utime(shard, ns=(updated_mtime_ns, updated_mtime_ns))
+
+            archive = root / "first-run-delta.tar"
+            mtime_manifest = root / "first-run-mtimes.tsv"
+            trim_state = root / "first-run-trim-state.txt"
+            subprocess.run(
+                [
+                    "bash",
+                    str(scripts / "archive_go_build_cache_delta.sh"),
+                    str(cache),
+                    str(baseline),
+                    str(archive),
+                    str(mtime_manifest),
+                    str(trim_state),
+                ],
+                check=True,
+            )
+            archive_files = set(
+                subprocess.run(
+                    ["tar", "-tf", str(archive)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.splitlines()
+            )
+            self.assertIn(f"go-build/00/{action_id}-a", archive_files)
+            self.assertIn(f"go-build/00/{new_output_id}-d", archive_files)
+            self.assertNotIn(f"go-build/00/{old_output_id}-d", archive_files)
+            self.assertIn(
+                f"00/{action_id}-a\t1700000123.4567890000\n",
+                mtime_manifest.read_text(encoding="ascii"),
+            )
+
+            second_run_cache = root / "second-run" / "go-build"
+            second_run_shard = second_run_cache / "00"
+            second_run_shard.mkdir(parents=True)
+            (second_run_shard / f"{action_id}-a").write_text(
+                f"v1 {action_id} {old_output_id} {len(old_payload)} 1\n",
+                encoding="ascii",
+            )
+            (second_run_shard / f"{old_output_id}-d").write_bytes(old_payload)
+            os.utime(second_run_shard / f"{action_id}-a", ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(second_run_shard / f"{old_output_id}-d", ns=(baseline_mtime_ns, baseline_mtime_ns))
+            subprocess.run(
+                ["tar", "-xf", str(archive), "-C", str(second_run_cache.parent)],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "python3",
+                    str(scripts / "restore_go_build_cache_mtimes.py"),
+                    str(second_run_cache),
+                    "--mtime-manifests",
+                    str(mtime_manifest),
+                    "--trim-state-manifests",
+                    str(trim_state),
+                ],
+                check=True,
+            )
+            restored_action_index = second_run_shard / f"{action_id}-a"
+            self.assertEqual(restored_action_index.stat().st_mtime_ns, updated_mtime_ns)
+
+            second_run_baseline = root / "second-run-baseline.list"
+            subprocess.run(
+                [
+                    "bash",
+                    str(scripts / "snapshot_go_build_cache.sh"),
+                    str(second_run_cache),
+                    str(second_run_baseline),
+                ],
+                check=True,
+            )
+            self.assertIn(
+                f"00/{action_id}-a\t1700000123.4567890000\tf\t"
+                f"{hashlib.sha256(restored_action_index.read_bytes()).hexdigest()}\n",
+                second_run_baseline.read_text(encoding="utf-8"),
+            )
+            restored_index = restored_action_index.read_text(encoding="ascii").split()
+            restored_output_id = restored_index[2]
+            self.assertEqual(restored_output_id, new_output_id)
+            self.assertEqual(
+                (second_run_shard / f"{restored_output_id}-d").read_bytes(),
+                new_payload,
+            )
+
+    def test_go_build_cache_later_hit_cannot_replace_rewritten_action_index(self) -> None:
+        scripts = Path(__file__).parent
+        action_id = "d" * 64
+        old_output_id = "e" * 64
+        new_output_id = "f" * 64
+        old_payload = b"previous action output"
+        new_payload = b"rebuilt action output"
+        baseline_mtime_ns = 1_700_000_000_123_456_789
+        rewritten_mtime_ns = 1_700_000_123_456_789_000
+        hit_mtime_ns = 1_700_000_124_456_789_000
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-index-workers-") as temporary:
+            root = Path(temporary)
+            baseline_cache = root / "baseline" / "go-build"
+            baseline_shard = baseline_cache / "00"
+            baseline_shard.mkdir(parents=True)
+            baseline_index = baseline_shard / f"{action_id}-a"
+            old_payload_path = baseline_shard / f"{old_output_id}-d"
+            old_index_content = f"v1 {action_id} {old_output_id} {len(old_payload)} 1\n"
+            baseline_index.write_text(old_index_content, encoding="ascii")
+            old_payload_path.write_bytes(old_payload)
+            os.utime(baseline_index, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(old_payload_path, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(baseline_shard, ns=(baseline_mtime_ns, baseline_mtime_ns))
+
+            workers = root / "go-build-cache"
+            worker_caches = {
+                "build-linux-amd64": workers / "build-linux-amd64" / "go-build",
+                "test-go-fleet-cap": workers / "test-go-fleet-cap" / "go-build",
+            }
+            baselines: dict[str, Path] = {}
+            archives: dict[str, Path] = {}
+            mtime_manifests: list[Path] = []
+            trim_state_manifests: list[Path] = []
+            for worker, cache in worker_caches.items():
+                cache.parent.mkdir(parents=True)
+                shutil.copytree(baseline_cache, cache)
+                baseline_manifest = root / f"{worker}-baseline.tsv"
+                baselines[worker] = baseline_manifest
+                subprocess.run(
+                    [
+                        "bash",
+                        str(scripts / "snapshot_go_build_cache.sh"),
+                        str(cache),
+                        str(baseline_manifest),
+                    ],
+                    check=True,
+                )
+
+            baseline_rows = [
+                line.split("\t")
+                for line in baselines["build-linux-amd64"].read_text(
+                    encoding="utf-8"
+                ).splitlines()
+            ]
+            index_row = next(row for row in baseline_rows if row[0].endswith("-a"))
+            payload_row = next(row for row in baseline_rows if row[0].endswith("-d"))
+            self.assertEqual(
+                index_row[3], hashlib.sha256(old_index_content.encode("ascii")).hexdigest()
+            )
+            self.assertEqual(payload_row[3], "")
+
+            rewriter_cache = worker_caches["build-linux-amd64"]
+            rewriter_shard = rewriter_cache / "00"
+            (rewriter_shard / f"{action_id}-a").write_text(
+                f"v1 {action_id} {new_output_id} {len(new_payload)} 2\n",
+                encoding="ascii",
+            )
+            (rewriter_shard / f"{new_output_id}-d").write_bytes(new_payload)
+            os.utime(
+                rewriter_shard / f"{action_id}-a",
+                ns=(rewritten_mtime_ns, rewritten_mtime_ns),
+            )
+
+            hitter_cache = worker_caches["test-go-fleet-cap"]
+            hitter_shard = hitter_cache / "00"
+            os.utime(
+                hitter_shard / f"{action_id}-a",
+                ns=(hit_mtime_ns, hit_mtime_ns),
+            )
+            os.utime(
+                hitter_shard / f"{old_output_id}-d",
+                ns=(hit_mtime_ns, hit_mtime_ns),
+            )
+
+            for worker, cache in worker_caches.items():
+                archive_dir = workers / worker
+                archive = archive_dir / "go-build-cache.tar"
+                mtime_manifest = archive_dir / "go-build-cache-mtimes.tsv"
+                trim_state = archive_dir / "go-build-cache-trim-state.txt"
+                archives[worker] = archive
+                mtime_manifests.append(mtime_manifest)
+                trim_state_manifests.append(trim_state)
+                subprocess.run(
+                    [
+                        "bash",
+                        str(scripts / "archive_go_build_cache_delta.sh"),
+                        str(cache),
+                        str(baselines[worker]),
+                        str(archive),
+                        str(mtime_manifest),
+                        str(trim_state),
+                    ],
+                    check=True,
+                )
+
+            hitter_listing = subprocess.run(
+                ["tar", "-tf", str(archives["test-go-fleet-cap"])],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.splitlines()
+            self.assertNotIn(f"go-build/00/{action_id}-a", hitter_listing)
+
+            merged = root / "merged"
+            merged_cache = merged / "go-build"
+            shutil.copytree(baseline_cache, merged_cache)
+            for worker in sorted(archives):
+                subprocess.run(
+                    ["tar", "-xf", str(archives[worker]), "-C", str(merged)],
+                    check=True,
+                )
+            subprocess.run(
+                [
+                    "python3",
+                    str(scripts / "restore_go_build_cache_mtimes.py"),
+                    str(merged_cache),
+                    "--mtime-manifests",
+                    *(str(path) for path in mtime_manifests),
+                    "--trim-state-manifests",
+                    *(str(path) for path in trim_state_manifests),
+                ],
+                check=True,
+            )
+
+            merged_index = (merged_cache / "00" / f"{action_id}-a").read_text(
+                encoding="ascii"
+            ).split()
+            self.assertEqual(merged_index[2], new_output_id)
+            self.assertEqual(
+                (merged_cache / "00" / f"{new_output_id}-d").read_bytes(),
+                new_payload,
+            )
+
+    def test_go_build_cache_worker_hit_and_merge_miss_skips_snapshot_save(self) -> None:
+        matched_key = "go-build-v2-Linux-sum-hash-12345-1"
+        mode, expected_key = go_build_cache_baseline.select_worker_baseline(
+            [matched_key] * 8
+        )
+
+        self.assertEqual((mode, expected_key), ("matched", matched_key))
+        self.assertFalse(
+            go_build_cache_baseline.baseline_is_available(
+                mode, expected_key, "", ""
+            )
+        )
+
+        self.assertEqual(
+            go_build_cache_baseline.select_worker_baseline([""] * 8),
+            ("empty", ""),
+        )
+        self.assertTrue(
+            go_build_cache_baseline.baseline_is_available("empty", "", "", "")
+        )
+
+        self.assertEqual(
+            go_build_cache_baseline.select_worker_baseline(
+                [matched_key, "", *([matched_key] * 6)]
+            ),
+            ("skip", ""),
+        )
+
+    def test_go_build_cache_exports_and_restores_touched_baseline_mtimes(self) -> None:
+        scripts = Path(__file__).parent
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-touched-") as temporary:
+            root = Path(temporary)
+            cache = root / "cache" / "go-build"
+            existing = cache / "00" / "existing-d"
+            existing.parent.mkdir(parents=True)
+            existing.write_bytes(b"from prior cache")
+            executable_dir = cache / "00" / "executable-d"
+            executable_dir.mkdir()
+            (executable_dir / "teagramd").write_bytes(b"cached executable")
+            trim_file = cache / "trim.txt"
+            trim_file.write_text("1700000000", encoding="ascii")
+            baseline_mtime_ns = 1_700_000_000_123_456_789
+            touched_mtime_ns = 1_700_000_123_456_789_000
+            os.utime(existing, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(executable_dir, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(trim_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+
+            baseline = root / "go-build-cache-before.list"
+            subprocess.run(
+                ["bash", str(scripts / "snapshot_go_build_cache.sh"), str(cache), str(baseline)],
+                check=True,
+            )
+            os.utime(existing, ns=(touched_mtime_ns, touched_mtime_ns))
+            os.utime(executable_dir, ns=(touched_mtime_ns, touched_mtime_ns))
+            trim_file.write_text("1700000123", encoding="ascii")
+            os.utime(trim_file, ns=(touched_mtime_ns, touched_mtime_ns))
+
+            archive = root / "go-build-cache-delta.tar"
+            mtime_manifest = root / "go-build-cache-mtimes.tsv"
+            trim_state = root / "go-build-cache-trim-state.txt"
+            subprocess.run(
+                [
+                    "bash",
+                    str(scripts / "archive_go_build_cache_delta.sh"),
+                    str(cache),
+                    str(baseline),
+                    str(archive),
+                    str(mtime_manifest),
+                    str(trim_state),
+                ],
+                check=True,
+            )
+            self.assertEqual(
+                mtime_manifest.read_text(encoding="utf-8"),
+                "00/executable-d\t1700000123.4567890000\n"
+                "00/existing-d\t1700000123.4567890000\n"
+                "trim.txt\t1700000123.4567890000\n",
+            )
+            self.assertEqual(trim_state.read_text(encoding="ascii"), "1700000123")
+            self.assertEqual(
+                subprocess.run(
+                    ["tar", "-tf", str(archive)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.splitlines(),
+                ["go-build/"],
+            )
+
+            restored = root / "restored" / "go-build"
+            restored_existing = restored / "00" / "existing-d"
+            restored_existing.parent.mkdir(parents=True)
+            restored_existing.write_bytes(existing.read_bytes())
+            os.utime(restored_existing, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            restored_executable_dir = restored / "00" / "executable-d"
+            restored_executable_dir.mkdir()
+            (restored_executable_dir / "teagramd").write_bytes(b"cached executable")
+            restored_trim_file = restored / "trim.txt"
+            restored_trim_file.write_text("1700000000", encoding="ascii")
+            os.utime(
+                restored_executable_dir,
+                ns=(baseline_mtime_ns, baseline_mtime_ns),
+            )
+            os.utime(restored_trim_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            subprocess.run(
+                ["tar", "-xf", str(archive), "-C", str(restored.parent)],
+                check=True,
+            )
+
+            older_manifest = root / "older-mtimes.tsv"
+            older_manifest.write_text(
+                "00/existing-d\t1700000060.000000000\n", encoding="utf-8"
+            )
+            older_trim_state = root / "older-trim-state.txt"
+            older_trim_state.write_text("1700000060", encoding="ascii")
+            subprocess.run(
+                [
+                    "python3",
+                    str(scripts / "restore_go_build_cache_mtimes.py"),
+                    str(restored),
+                    "--mtime-manifests",
+                    str(mtime_manifest),
+                    str(older_manifest),
+                    "--trim-state-manifests",
+                    str(trim_state),
+                    str(older_trim_state),
+                ],
+                check=True,
+            )
+            self.assertEqual(restored_existing.stat().st_mtime_ns, touched_mtime_ns)
+            self.assertEqual(
+                restored_executable_dir.stat().st_mtime_ns, touched_mtime_ns
+            )
+            self.assertEqual(restored_trim_file.read_text(encoding="ascii"), "1700000123")
+            self.assertEqual(restored_trim_file.stat().st_mtime_ns, touched_mtime_ns)
+
+    def test_go_build_cache_mtime_restore_rejects_unsafe_paths(self) -> None:
+        scripts = Path(__file__).parent
+        restore_script = scripts / "restore_go_build_cache_mtimes.py"
+        baseline_mtime_ns = 1_700_000_000_123_456_789
+        restored_mtime = "1800000000.0000000000"
+
+        def prepare(root: Path) -> tuple[Path, Path, Path, Path]:
+            cache = root / "cache" / "go-build"
+            sentinel = cache / "00" / "sentinel"
+            sentinel.parent.mkdir(parents=True)
+            sentinel.write_bytes(b"unchanged cache entry")
+            os.utime(sentinel, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            mtime_manifest = root / "mtimes.tsv"
+            trim_state_manifest = root / "trim-state.txt"
+            trim_state_manifest.write_text("unchanged\n", encoding="ascii")
+            return cache, sentinel, mtime_manifest, trim_state_manifest
+
+        def run_restore(
+            cache: Path, mtime_manifest: Path, trim_state_manifest: Path
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [
+                    "python3",
+                    str(restore_script),
+                    str(cache),
+                    "--mtime-manifests",
+                    str(mtime_manifest),
+                    "--trim-state-manifests",
+                    str(trim_state_manifest),
+                ],
+                capture_output=True,
+                text=True,
+            )
+
+        def assert_rejected_without_changes(
+            result: subprocess.CompletedProcess[str],
+            sentinel: Path,
+            outside_targets: tuple[Path, ...] = (),
+            expected_error: str = "",
+        ) -> None:
+            self.assertEqual(result.returncode, 1, result.stderr)
+            if expected_error:
+                self.assertIn(expected_error, result.stderr)
+            self.assertEqual(sentinel.stat().st_mtime_ns, baseline_mtime_ns)
+            for target in outside_targets:
+                self.assertEqual(target.stat().st_mtime_ns, baseline_mtime_ns)
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-invalid-path-") as temporary:
+            root = Path(temporary)
+            cache, sentinel, mtime_manifest, trim_state_manifest = prepare(root)
+            invalid_paths = (
+                ("parent traversal", "../outside"),
+                ("empty path", ""),
+                ("empty path component", "00//sentinel"),
+                ("dot path component", "00/./sentinel"),
+            )
+            for name, relative_path in invalid_paths:
+                with self.subTest(path_guard=name):
+                    mtime_manifest.write_text(
+                        f"{relative_path}\t{restored_mtime}\n", encoding="ascii"
+                    )
+                    assert_rejected_without_changes(
+                        run_restore(cache, mtime_manifest, trim_state_manifest),
+                        sentinel,
+                        expected_error="invalid cache path",
+                    )
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-symlink-") as temporary:
+            root = Path(temporary)
+            cache, sentinel, mtime_manifest, trim_state_manifest = prepare(root)
+            outside_file = root / "outside-entry"
+            outside_file.write_bytes(b"outside cache")
+            os.utime(outside_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            cache_symlink = cache / "00" / "link"
+            cache_symlink.symlink_to(outside_file)
+            os.utime(
+                cache_symlink,
+                ns=(baseline_mtime_ns, baseline_mtime_ns),
+                follow_symlinks=False,
+            )
+            mtime_manifest.write_text(
+                f"00/link\t{restored_mtime}\n", encoding="ascii"
+            )
+
+            assert_rejected_without_changes(
+                run_restore(cache, mtime_manifest, trim_state_manifest),
+                sentinel,
+                (outside_file,),
+                expected_error="cache path is a symbolic link",
+            )
+            self.assertEqual(
+                os.stat(cache_symlink, follow_symlinks=False).st_mtime_ns,
+                baseline_mtime_ns,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-escape-") as temporary:
+            root = Path(temporary)
+            cache, sentinel, mtime_manifest, trim_state_manifest = prepare(root)
+            outside_dir = root / "outside"
+            outside_dir.mkdir()
+            outside_file = outside_dir / "entry"
+            outside_file.write_bytes(b"outside cache")
+            os.utime(outside_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            (cache / "00" / "linked-dir").symlink_to(
+                outside_dir, target_is_directory=True
+            )
+            mtime_manifest.write_text(
+                f"00/linked-dir/entry\t{restored_mtime}\n", encoding="ascii"
+            )
+
+            assert_rejected_without_changes(
+                run_restore(cache, mtime_manifest, trim_state_manifest),
+                sentinel,
+                (outside_file,),
+                expected_error="cache path escapes Go build cache",
+            )
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-trim-symlink-") as temporary:
+            root = Path(temporary)
+            cache, sentinel, mtime_manifest, trim_state_manifest = prepare(root)
+            outside_file = root / "outside-trim"
+            outside_file.write_text("1700000000", encoding="ascii")
+            os.utime(outside_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            trim_symlink = cache / "trim.txt"
+            trim_symlink.symlink_to(outside_file)
+            os.utime(
+                trim_symlink,
+                ns=(baseline_mtime_ns, baseline_mtime_ns),
+                follow_symlinks=False,
+            )
+            mtime_manifest.write_text(
+                f"00/sentinel\t{restored_mtime}\n", encoding="ascii"
+            )
+            trim_state_manifest.write_text("1800000000\n", encoding="ascii")
+
+            assert_rejected_without_changes(
+                run_restore(cache, mtime_manifest, trim_state_manifest),
+                sentinel,
+                (outside_file,),
+                expected_error="trim state path is a symbolic link",
+            )
+            self.assertEqual(
+                os.stat(trim_symlink, follow_symlinks=False).st_mtime_ns,
+                baseline_mtime_ns,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-trim-type-") as temporary:
+            root = Path(temporary)
+            cache, sentinel, mtime_manifest, trim_state_manifest = prepare(root)
+            trim_dir = cache / "trim.txt"
+            trim_dir.mkdir()
+            os.utime(trim_dir, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            mtime_manifest.write_text(
+                f"00/sentinel\t{restored_mtime}\n", encoding="ascii"
+            )
+            trim_state_manifest.write_text("1800000000\n", encoding="ascii")
+
+            result = run_restore(cache, mtime_manifest, trim_state_manifest)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("trim state path is not a regular file", result.stderr)
+            self.assertEqual(sentinel.stat().st_mtime_ns, baseline_mtime_ns)
+            self.assertEqual(trim_dir.stat().st_mtime_ns, baseline_mtime_ns)
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-trim-escape-") as temporary:
+            root = Path(temporary)
+            cache, sentinel, mtime_manifest, trim_state_manifest = prepare(root)
+            trim_file = cache / "trim.txt"
+            trim_file.write_text("1700000000", encoding="ascii")
+            os.utime(trim_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            outside_file = root / "outside-trim"
+            outside_file.write_text("1700000000", encoding="ascii")
+            os.utime(outside_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            mtime_manifest.write_text(
+                f"00/sentinel\t{restored_mtime}\n", encoding="ascii"
+            )
+            trim_state_manifest.write_text("1800000000\n", encoding="ascii")
+
+            cache_root = cache.resolve()
+            resolved_trim_file = cache_root / "trim.txt"
+            resolved_outside_file = outside_file.resolve()
+            real_resolve = Path.resolve
+
+            def resolve_trim_outside_cache(
+                path: Path, *args: object, **kwargs: object
+            ) -> Path:
+                if path == resolved_trim_file:
+                    return resolved_outside_file
+                return real_resolve(path, *args, **kwargs)
+
+            arguments = [
+                str(restore_script),
+                str(cache),
+                "--mtime-manifests",
+                str(mtime_manifest),
+                "--trim-state-manifests",
+                str(trim_state_manifest),
+            ]
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(Path, "resolve", new=resolve_trim_outside_cache),
+                mock.patch("sys.argv", arguments),
+                mock.patch("sys.stderr", stderr),
+            ):
+                result = restore_go_build_cache_mtimes.main()
+
+            self.assertEqual(result, 1)
+            self.assertIn("trim state path escapes Go build cache", stderr.getvalue())
+            self.assertEqual(sentinel.stat().st_mtime_ns, baseline_mtime_ns)
+            self.assertEqual(trim_file.stat().st_mtime_ns, baseline_mtime_ns)
+            self.assertEqual(outside_file.stat().st_mtime_ns, baseline_mtime_ns)
+
+    def test_go_build_cache_empty_delta_archives_only_root_and_keeps_baseline(self) -> None:
+        scripts = Path(__file__).parent
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-empty-delta-") as temporary:
+            root = Path(temporary)
+            cache = root / "cache" / "go-build"
+            existing = cache / "00" / "existing-d"
+            existing.parent.mkdir(parents=True)
+            existing.write_bytes(b"restored baseline")
+            baseline = root / "go-build-cache-before.list"
+            archive = root / "go-build-cache-empty.tar"
+            mtime_manifest = root / "go-build-cache-mtimes.tsv"
+            trim_state = root / "go-build-cache-trim-state.txt"
+            subprocess.run(
+                ["bash", str(scripts / "snapshot_go_build_cache.sh"), str(cache), str(baseline)],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "bash",
+                    str(scripts / "archive_go_build_cache_delta.sh"),
+                    str(cache),
+                    str(baseline),
+                    str(archive),
+                    str(mtime_manifest),
+                    str(trim_state),
+                ],
+                check=True,
+            )
+
+            listing = subprocess.run(
+                ["tar", "-tf", str(archive)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.splitlines()
+            self.assertEqual(listing, ["go-build/"])
+            self.assertEqual(mtime_manifest.read_text(encoding="ascii"), "unchanged\n")
+            self.assertEqual(trim_state.read_text(encoding="ascii"), "unchanged\n")
+
+            restored = root / "restored"
+            restored_existing = restored / "go-build" / "00" / "existing-d"
+            restored_existing.parent.mkdir(parents=True)
+            restored_existing.write_bytes(existing.read_bytes())
+            subprocess.run(
+                ["tar", "-xf", str(archive), "-C", str(restored)],
+                check=True,
+            )
+            self.assertEqual(restored_existing.read_bytes(), b"restored baseline")
+
     def test_go_build_cache_is_readable_by_prs_and_all_suites_upload_outputs(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
 
         test_jobs = ("test-go", "test-go-e2e", "test-go-fleet-cap")
         artifact_output = (
             "build_cache_artifact_id: ${{ steps.upload_go_build_cache.outputs.artifact-id }}"
+        )
+        matched_key_output = (
+            "build_cache_matched_key: ${{ steps.restore_go_build_cache.outputs.cache-matched-key }}"
         )
         artifact_name = (
             "go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}"
@@ -103,23 +876,56 @@ class ActionsCachePolicyTests(unittest.TestCase):
                     body,
                 )
                 self.assertIn("uses: actions/cache/restore@v6.1.0", body)
+                self.assertIn("id: restore_go_build_cache", body)
+                baseline_step = re.search(
+                    r"(?ms)^      - name: Record Go build cache baseline\n"
+                    r"(?P<body>.*?)(?=^      - name:|\Z)",
+                    body,
+                )
+                self.assertIsNotNone(baseline_step, "cache baseline step is missing")
+                baseline_body = " ".join(baseline_step.group("body").split())
+                self.assertIn("github.ref == 'refs/heads/main'", baseline_body)
+                self.assertIn(
+                    'snapshot_go_build_cache.sh "$HOME/.cache/go-build" '
+                    '"$RUNNER_TEMP/go-build-cache-before.list"',
+                    baseline_body,
+                )
+                self.assertLess(
+                    body.index("- name: Restore Go build and test results"),
+                    body.index("- name: Record Go build cache baseline"),
+                )
                 archive_step = re.search(
-                    r"(?ms)^      - name: Archive Go build cache snapshot\n"
+                    r"(?ms)^      - name: Archive Go build cache delta\n"
                     r"(?P<body>.*?)(?=^      - name:|\Z)",
                     body,
                 )
                 self.assertIsNotNone(archive_step, "build cache archive step is missing")
+                archive_body = " ".join(archive_step.group("body").split())
                 self.assertIn(
-                    'tar -cf "$RUNNER_TEMP/go-build-cache.tar" '
-                    '-C "$HOME/.cache" go-build',
-                    archive_step.group("body"),
+                    'archive_go_build_cache_delta.sh "$HOME/.cache/go-build" '
+                    '"$RUNNER_TEMP/go-build-cache-before.list" '
+                    '"$RUNNER_TEMP/go-build-cache.tar" '
+                    '"$RUNNER_TEMP/go-build-cache-mtimes.tsv" '
+                    '"$RUNNER_TEMP/go-build-cache-trim-state.txt"',
+                    archive_body,
                 )
-                self.assertIn("name: Upload Go build cache snapshot", body)
+                self.assertLess(
+                    body.index("- name: Record Go build cache baseline"),
+                    body.index("- name: Archive Go build cache delta"),
+                )
+                self.assertIn("name: Upload Go build cache delta", body)
                 self.assertIn("id: upload_go_build_cache", body)
                 self.assertIn(artifact_output, body)
+                self.assertIn(matched_key_output, body)
                 self.assertIn(f"name: {artifact_name}", body)
                 self.assertIn(
-                    "path: ${{ runner.temp }}/go-build-cache.tar", body
+                    "${{ runner.temp }}/go-build-cache.tar", body
+                )
+                self.assertIn(
+                    "${{ runner.temp }}/go-build-cache-mtimes.tsv", body
+                )
+                self.assertIn(
+                    "${{ runner.temp }}/go-build-cache-trim-state.txt", body
                 )
                 self.assertIn("retention-days: 1", body)
                 self.assertNotIn("Prune previous Go build snapshots", body)
@@ -137,8 +943,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
         for target in linux_targets:
             self.assertIn(f"      - build-linux-{target}\n", cache_body)
         self.assertIn(
-            "key: go-build-v2-${{ runner.os }}-"
-            "${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}",
+            "key: ${{ steps.baseline_plan.outputs.key }}",
             cache_body,
         )
         eligibility = cache_body.split("- name: Check whether the complete Go cache can be saved", 1)[1]
@@ -170,6 +975,47 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 f"{env_name}: ${{{{ needs.{job_name}.outputs.build_cache_artifact_id }}}}",
                 eligibility,
             )
+        cache_key_envs = (
+            ("test-go", "TEST_GO_CACHE_MATCHED_KEY"),
+            ("test-go-e2e", "TEST_GO_E2E_CACHE_MATCHED_KEY"),
+            ("test-go-fleet-cap", "TEST_GO_FLEET_CAP_CACHE_MATCHED_KEY"),
+            *(
+                (
+                    f"build-linux-{target}",
+                    f"BUILD_LINUX_{target.upper()}_CACHE_MATCHED_KEY",
+                )
+                for target in linux_targets
+            ),
+        )
+        for job_name, env_name in cache_key_envs:
+            self.assertIn(
+                f"{env_name}: ${{{{ needs.{job_name}.outputs.build_cache_matched_key }}}}",
+                cache_body,
+            )
+        self.assertIn("python3 .github/scripts/go_build_cache_baseline.py select", cache_body)
+        self.assertIn("id: baseline_plan", cache_body)
+        self.assertIn(
+            "BASELINE_MODE: ${{ steps.baseline_plan.outputs.mode }}",
+            cache_body,
+        )
+        self.assertIn(
+            "BASELINE_KEY: ${{ steps.baseline_plan.outputs.key }}",
+            cache_body,
+        )
+        baseline_restore = re.search(
+            r"(?ms)^      - name: Restore the previous Go build snapshot\n"
+            r"(?P<body>.*?)(?=^      - name:|\Z)",
+            cache_body,
+        )
+        self.assertIsNotNone(baseline_restore, "baseline cache restore step is missing")
+        self.assertNotIn("restore-keys:", baseline_restore.group("body"))
+        self.assertIn(
+            "if: ${{ steps.eligibility.outputs.eligible == 'true' && "
+            "steps.baseline_plan.outputs.mode == 'matched' }}",
+            baseline_restore.group("body"),
+        )
+        self.assertIn("id: baseline_ready", cache_body)
+        self.assertIn("python3 .github/scripts/go_build_cache_baseline.py verify", cache_body)
         self.assertIn("artifact_ids=(", eligibility)
         self.assertIn('for artifact_id in "${artifact_ids[@]}"; do', eligibility)
         self.assertIn('[[ ! "$artifact_id" =~ ^[0-9]+$ ]]', eligibility)
@@ -195,6 +1041,24 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 cache_body.index(f"- name: Download Go build cache from {job_name}"),
                 cache_body.index("- name: Prune previous Go build snapshots"),
             )
+        baseline_ready_condition = (
+            "if: ${{ steps.eligibility.outputs.eligible == 'true' && "
+            "steps.baseline_ready.outputs.ready == 'true' }}"
+        )
+        for step_name in (
+            *(f"Download Go build cache from {job_name}" for job_name in test_jobs),
+            *(f"Download Go build cache from linux {target}" for target in linux_targets),
+            "Restore Go build cache deltas and metadata",
+            "Prune previous Go build snapshots",
+            "Save Go build and test results",
+        ):
+            step = re.search(
+                rf"(?ms)^      - name: {re.escape(step_name)}\n"
+                rf"(?P<body>.*?)(?=^      - name:|\Z)",
+                cache_body,
+            )
+            self.assertIsNotNone(step, f"missing conditional cache step: {step_name}")
+            self.assertIn(baseline_ready_condition, step.group("body"))
         for target in linux_targets:
             step_name = f"Download Go build cache from linux {target}"
             self.assertIn(f"- name: {step_name}", cache_body)
@@ -214,15 +1078,26 @@ class ActionsCachePolicyTests(unittest.TestCase):
             cache_body.index("- name: Download Go build cache from test-go-fleet-cap"),
             cache_body.index("- name: Prune previous Go build snapshots"),
         )
-        restore_modes = cache_body.index("- name: Restore Go build cache file modes")
+        restore_modes = cache_body.index("- name: Restore Go build cache deltas and metadata")
         self.assertLess(
             cache_body.index("- name: Download Go build cache from test-go-fleet-cap"),
             restore_modes,
         )
+        self.assertIn('tar -xf "$snapshot" -C "$HOME/.cache"', cache_body[restore_modes:])
+        self.assertNotIn("--skip-old-files", cache_body[restore_modes:])
         self.assertIn(
-            'tar -xf "$snapshot" -C "$HOME/.cache"',
+            "python3 .github/scripts/restore_go_build_cache_mtimes.py",
             cache_body[restore_modes:],
         )
+        self.assertIn(
+            '"$RUNNER_TEMP"/go-build-cache/*/go-build-cache-mtimes.tsv',
+            cache_body[restore_modes:],
+        )
+        self.assertIn(
+            '"$RUNNER_TEMP"/go-build-cache/*/go-build-cache-trim-state.txt',
+            cache_body[restore_modes:],
+        )
+        self.assertIn("--trim-state-manifests", cache_body[restore_modes:])
         self.assertLess(
             restore_modes,
             cache_body.index("- name: Prune previous Go build snapshots"),
@@ -284,6 +1159,10 @@ class ActionsCachePolicyTests(unittest.TestCase):
                     "build_cache_artifact_id: ${{ steps.linux_cross_build.outputs.build-cache-artifact-id }}",
                     body,
                 )
+                self.assertIn(
+                    "build_cache_matched_key: ${{ steps.linux_cross_build.outputs.build-cache-matched-key }}",
+                    body,
+                )
                 self.assertIn("uses: actions/checkout@v7.0.1", body)
                 self.assertIn("persist-credentials: false", body)
                 self.assertLess(
@@ -304,6 +1183,8 @@ class ActionsCachePolicyTests(unittest.TestCase):
                     )
 
         self.assertNotIn("actions/checkout@", action)
+        self.assertIn("build-cache-matched-key:", action)
+        self.assertIn("id: restore_go_build_cache", action)
         self.assertIn('CGO_ENABLED: "0"', action)
         self.assertIn("GOOS: linux", action)
         self.assertIn("GOARCH: ${{ inputs.goarch }}", action)
@@ -317,6 +1198,32 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIn(
             "restore-keys: go-build-v2-${{ runner.os }}-"
             "${{ hashFiles('**/go.sum') }}-",
+            action,
+        )
+        normalized_action = " ".join(action.split())
+        self.assertIn(
+            'snapshot_go_build_cache.sh "$HOME/.cache/go-build" '
+            '"$RUNNER_TEMP/go-build-cache-before.list"',
+            normalized_action,
+        )
+        self.assertIn(
+            'archive_go_build_cache_delta.sh "$HOME/.cache/go-build" '
+            '"$RUNNER_TEMP/go-build-cache-before.list" '
+            '"$RUNNER_TEMP/go-build-cache.tar" '
+            '"$RUNNER_TEMP/go-build-cache-mtimes.tsv" '
+            '"$RUNNER_TEMP/go-build-cache-trim-state.txt"',
+            normalized_action,
+        )
+        self.assertIn(
+            "${{ runner.temp }}/go-build-cache.tar",
+            action,
+        )
+        self.assertIn(
+            "${{ runner.temp }}/go-build-cache-mtimes.tsv",
+            action,
+        )
+        self.assertIn(
+            "${{ runner.temp }}/go-build-cache-trim-state.txt",
             action,
         )
         self.assertIn(

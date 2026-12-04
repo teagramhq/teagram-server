@@ -1181,6 +1181,13 @@ func TestErasureLedgerPersistenceHasNoRuntimeCaller(t *testing.T) {
 	var runtime, lookupPersistence, compositionLookups []string
 	var publicLookupWrapperCalls, transactionalLookupCalls []string
 	for _, site := range allRuntime {
+		// The generated SQLite adapter implements the Querier interface by
+		// forwarding each method to the same-named SQLite query. That is a
+		// dialect seam, not a caller: a live use still has to call the Querier
+		// method, and that call is caught here.
+		if strings.HasPrefix(site, "internal/store/sqlite_adapter_gen.go:") && isSQLiteAdapterForward(site) {
+			continue
+		}
 		if strings.HasPrefix(site, "internal/store/message_delete_receipt_composition.go:") &&
 			strings.HasSuffix(site, " (*Store).composeMessageDelete calls LookupMessageDeleteReceipt") {
 			compositionLookups = append(compositionLookups, site)
@@ -1273,6 +1280,31 @@ func TestErasureLedgerPersistenceHasNoRuntimeCaller(t *testing.T) {
 	}
 	if !foundRemovalCaller || !foundRemovalBoundaryCaller {
 		t.Fatalf("receipt removal is not confined to its test boundary: removal query %v, boundary %v", foundRemovalCaller, foundRemovalBoundaryCaller)
+	}
+}
+
+// isSQLiteAdapterForward reports whether a call site reads
+// "file:line (*sqliteQuerier).Name calls Name".
+func isSQLiteAdapterForward(site string) bool {
+	_, rest, ok := strings.Cut(site, " (*sqliteQuerier).")
+	if !ok {
+		return false
+	}
+	method, callee, ok := strings.Cut(rest, " calls ")
+	return ok && method == callee
+}
+
+func TestSQLiteAdapterForwardIsNotACaller(t *testing.T) {
+	t.Parallel()
+
+	for site, want := range map[string]bool{
+		"internal/store/sqlite_adapter_gen.go:530 (*sqliteQuerier).AllocateErasureStreamPosition calls AllocateErasureStreamPosition": true,
+		"internal/store/sqlite_adapter_gen.go:531 (*sqliteQuerier).Other calls AllocateErasureStreamPosition":                         false,
+		"internal/store/sqlite_adapter_gen.go:532 (*Store).AllocateErasureStreamPosition calls AllocateErasureStreamPosition":         false,
+	} {
+		if got := isSQLiteAdapterForward(site); got != want {
+			t.Errorf("isSQLiteAdapterForward(%q) = %v, want %v", site, got, want)
+		}
 	}
 }
 

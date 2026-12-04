@@ -79,6 +79,18 @@ PR-head reseed evidence from [test: compose run 47163164866, job 144456334591](h
 | migrate (one-shot) | 128 | First-start sample in run 47163164866: `peak=106,217,472 bytes`, `unreclaimable=105,287,680 bytes`, `limit=134,217,728 bytes`, `headroom=28,930,048 bytes`, `oom_kill=0`, exit 0 ([test: compose job](https://github.com/teagramhq/teagram-server/actions/runs/47163164866/job/144456334591)) |
 | **Long-running total** | **169** | **31 MiB below the 200 MiB budget after removing Squid's 31 MiB limit** |
 
+### One-hour idle soak
+
+The [Lima memory soak run 47193791519](https://github.com/teagramhq/teagram-server/actions/runs/47193791519) passed on `main` at `d0b5aeefc7a6e4b9b9e40f370e19b9b2760b8779`. These are the final `after-idle-3600s` readings. `unreclaimable` sums `anon`, `shmem`, and `kernel` from `memory.stat`; `headroom` is the limit minus that value, while raw `memory.peak` is shown for context. Every measured service had `oom_kill=0` and at least 2 MiB of headroom, so no limits needed to change. CI omits `cloudflared` because its tunnel cannot stay connected with test credentials; `migrate` exits before the idle sample.
+
+| Service | Peak (bytes) | Unreclaimable (bytes) | Limit (bytes) | Headroom (bytes) | `oom_kill` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| postgres | 71,303,168 | 33,681,408 | 71,303,168 | 37,621,760 | 0 |
+| teagramd | 28,270,592 | 25,337,856 | 49,283,072 | 23,945,216 | 0 |
+| turnstile-egress (squid) | 31,895,552 | 25,800,704 | 32,505,856 | 6,705,152 | 0 |
+| haproxy | 20,971,520 | 15,527,936 | 20,971,520 | 5,443,584 | 0 |
+| edge (nginx) | 4,812,800 | 3,297,280 | 6,291,456 | 2,994,176 | 0 |
+
 The Lima Compose environment caps the server pool at `TG_PG_MAX_CONNS=3`.
 The rollout uses a short maintenance window: it stops the old teagramd before
 starting the new one, checks `/healthz`, and restarts the previous image if the

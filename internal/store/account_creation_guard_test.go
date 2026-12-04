@@ -35,6 +35,14 @@ func TestAccountCreationPathsStayBehindAdmission(t *testing.T) {
 				"BindAuthKeyUserWithMetadata": true,
 			},
 		},
+		// The SQLite adapter forwards these same query primitives for Store; the
+		// production call sites remain covered by the allowlist below.
+		"internal/store/sqlite_adapter_gen.go": {
+			"ClaimUsername":               {"ClaimUsername": true},
+			"CreateUsernameUser":          {"CreateUsernameUser": true},
+			"BindAuthKeyUser":             {"BindAuthKeyUser": true},
+			"BindAuthKeyUserWithMetadata": {"BindAuthKeyUserWithMetadata": true},
+		},
 		"internal/store/authkeys.go": {
 			"BindAuthKeyUser":             {"BindAuthKeyUser": true},
 			"BindAuthKeyUserWithMetadata": {"BindAuthKeyUserWithMetadata": true},

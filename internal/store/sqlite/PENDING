@@ -1,0 +1,126 @@
+# Queries intentionally unavailable in SQLite mode. This list may only shrink.
+AcknowledgeChatRemovalEventsForState	PostgreSQL data-modifying CTE
+AdminOpenUserStickerSetReportsForSets	unnest
+AdvanceErasureFlushClaim	PostgreSQL UPDATE FROM
+AlbumPhotoFilesForUpload	unnest
+AllocatedFileIDCeiling	PostgreSQL function pg_sequence_last_value
+AuthKeyByID	PostgreSQL date or interval function
+BackfillMessageSearchDialogPostings	unnest
+BotMessageEvents	MATERIALIZED CTE
+CaptureChatReadReceipts	PostgreSQL date or interval function
+ChannelDialogsForUser	PostgreSQL function channel_post_unread_suffix_counts
+ChannelHistoryPageAroundUnexpired	LATERAL
+ChannelHistoryPageByDate	LATERAL
+ChannelHistoryPageUnexpired	LATERAL
+ChannelHistoryUsersForViewer	unnest
+ChannelMessageReactionListForMember	MATERIALIZED CTE
+ChannelParticipantsPage	PostgreSQL full-text search
+ChannelParticipantsPageCount	PostgreSQL full-text search
+ChannelPostSummarySchemaInstalled	PostgreSQL function to_regclass
+ChannelPostUnreadSuffixCounts	PostgreSQL function channel_post_unread_suffix_counts
+ChannelReadStateForViewer	PostgreSQL function channel_post_unread_suffix_counts
+ChatReadParticipantsForMessage	PostgreSQL date or interval function
+ClearExpiredPendingUser	PostgreSQL date or interval function
+CloudDraftsForPeers	unnest
+CommonChatsForUsers	cast to text[]
+ConfirmErasureFlushPosition	PostgreSQL data-modifying CTE
+ConsumeUploadGrants	unnest
+ContactsWithUsers	MATERIALIZED CTE
+CountAllFilteredChannelPosts	cast to text[]
+CountAllFilteredMessages	cast to text[]
+CountChannelHistory	PostgreSQL function channel_post_unread_suffix_counts
+CountFilteredChannelPosts	cast to text[]
+CountFilteredMessages	cast to text[]
+CountRecentUserStickerSetReports	PostgreSQL date or interval function
+DeleteExpiredChatReadReceipts	PostgreSQL DELETE USING
+DeleteExpiredProfilePhotoDeleteOperations	PostgreSQL date or interval function
+DeleteExpiredUserStickerSetReports	PostgreSQL DELETE USING
+DialogUnreadMarksForPeers	unnest
+EntitledUserIDs	unnest
+EvaluateLastSeenPrivacy	unnest
+EvaluateLastSeenPrivacyForViewer	unnest
+ExistingOpenUserStickerSetReportTargets	unnest
+ExtendMessageDeleteReceiptRetention	MATERIALIZED CTE
+FileForDownload	PostgreSQL function message_custom_emoji_document_ids
+GetPublicSendCodeIPPhoneUsage	PostgreSQL boolean aggregate
+GetSendCodeIPPhoneUsage	PostgreSQL boolean aggregate
+HistoryPageAround	MATERIALIZED CTE
+HistoryPageByDate	PostgreSQL date or interval function
+HistoryPageByDateAround	MATERIALIZED CTE
+HoldChannelUsername	PostgreSQL date or interval function
+InitializeChannelPostExpiringSummaries	PostgreSQL function initialize_channel_post_expiring_summaries
+InitializeChannelPostSummaries	PostgreSQL function initialize_channel_post_summaries
+InsertAlbumMessages	unnest
+InsertChannelAlbumMessages	unnest
+InsertChannelNewMessageEvents	unnest
+InsertLastSeenPrivacyAllowedUsers	unnest
+InsertLastSeenPrivacyDisallowedUsers	unnest
+InsertMessageDeleteNoChangeReceipt	CTE INSERT
+InsertNewMessageEvents	unnest
+InsertRegistrationInvite	CTE INSERT
+InsertSavedGIF	cast to text[]
+InsertUserRegistrationInvite	CTE INSERT
+IsServerAdministrator	PostgreSQL boolean aggregate
+LiveProfilePhotosForDeletion	cast to bigint[]
+LockMessageSearchPostingDialogBuckets	cast to bigint[]
+MarkChatRemovalEventsDeliveredForAuthKey	unnest
+MarkChatRemovalEventsIssuedForAuthKey	unnest
+MarkPhotoFileStored	cast to text[]
+MediaErasureScan	LATERAL
+MessageDeleteReceiptRetentionEligible	PostgreSQL date or interval function
+MessageReactionListForOwner	MATERIALIZED CTE
+NextFanoutID	SQL function nextval
+NextSecretChatID	SQL function nextval
+PeerChannelDialogsForOwner	PostgreSQL function channel_post_unread_suffix_counts
+PendingLoginByID	PostgreSQL date or interval function
+PollIDsForMessageCopies	unnest
+PollVotersPage	PostgreSQL string aggregate
+ProfilePhotoDeleteOperation	PostgreSQL date or interval function
+ProfilePhotosByOwner	MATERIALIZED CTE
+PromotePendingUser	PostgreSQL date or interval function
+PruneChatRemovalClientStateHistoryForAuthKey	PostgreSQL DELETE USING
+RegistrationInviteBySecretDigestForUpdate	MATERIALIZED CTE
+RemoveEligibleMessageDeleteReceipt	PostgreSQL date or interval function
+RemoveProfilePhotoStateEntries	cast to bigint[]
+ReserveChatRemovalDifferenceStateDateForAuthKey	CTE INSERT
+RevokeUserRegistrationInvite	PostgreSQL UPDATE FROM
+SavedGIFs	cast to text[]
+SearchChannelPostsPage	PostgreSQL full-text search
+SearchContactsByName	MATERIALIZED CTE
+SearchFilteredChannelPostsPage	cast to text[]
+SearchFilteredMessagesPage	cast to text[]
+SearchFilteredMessagesPageAround	cast to text[]
+SearchGlobalPage	PostgreSQL full-text search
+SearchMemberChannels	PostgreSQL full-text search
+SearchMessages	PostgreSQL full-text search
+SearchMessagesByPostings	unnest
+SearchPinnedChannelPostForMember	PostgreSQL full-text search
+SearchPinnedChatMessageForOwner	PostgreSQL full-text search
+SearchPublicChannels	PostgreSQL full-text search
+SearchResultsCalendarCount	cast to text[]
+SearchResultsCalendarPage	cast to text[]
+SearchResultsCalendarPeriods	cast to text[]
+SetChannelAvailableReactions	cast to text[]
+SetChatAvailableReactions	cast to text[]
+SetCodeByHashAndPhone	PostgreSQL regex operator
+SetInstalledStickerSetPositions	unnest
+SetPendingUser	PostgreSQL date or interval function
+StickerFilesForOwner	unnest
+StickerFilesForUserSet	unnest
+SweepExpiredAuthorizationBatch	MATERIALIZED CTE
+SweepNeverBoundAuthKeyBatch	MATERIALIZED CTE
+UnbindAuthKeyForLogout	MATERIALIZED CTE
+UnbindOtherAuthKeysForOwner	MATERIALIZED CTE
+UnreadCountForOwner	PostgreSQL function channel_post_unread_suffix_counts
+UpdateChannelPostMarker	PostgreSQL data-modifying CTE
+UpsertChatAdminEventRecipients	unnest
+UpsertChatAdminStateMarkers	unnest
+UpsertDialogs	unnest
+UpsertSRPChallenge	PostgreSQL date or interval function
+UpsertUploadPart	PostgreSQL data-modifying CTE
+UserCreatedStickerSetsBySearchCandidates	unnest
+UserInviteUsage	PostgreSQL date or interval function
+UserStickerSetMessageReferencedFileIDs	unnest
+UserStickerSetOccupiedShortNames	cast to text[]
+UserStickerSetsInOwnMessagesForReport	unnest
+UserStickerSetsInReadableChannelMessagesForReport	unnest
