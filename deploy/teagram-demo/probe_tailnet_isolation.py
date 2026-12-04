@@ -23,7 +23,7 @@ import urllib.parse
 from collections.abc import Callable
 
 
-TAILNET_PEER = ("tailnet", "100.124.236.66", 22)
+TAILNET_PEER = ("tailnet", "100.80.148.123", 22)
 LIMA_DEMO_GATEWAY_TARGETS = (
     ("lima-demo-backend-gateway", "198.18.130.1", 22),
     ("lima-demo-egress-gateway", "198.18.132.1", 22),

@@ -18,6 +18,12 @@ import probe_tailnet_isolation  # noqa: E402
 
 
 class ProbeTailnetIsolationTests(unittest.TestCase):
+    def test_lima_tailnet_target_is_the_live_charlie_peer(self) -> None:
+        self.assertEqual(
+            probe_tailnet_isolation.TAILNET_PEER,
+            ("tailnet", "100.80.148.123", 22),
+        )
+
     def test_demo_bridge_gateways_are_isolation_targets(self) -> None:
         self.assertEqual(
             probe_tailnet_isolation.LIMA_DEMO_GATEWAY_TARGETS,
@@ -65,7 +71,7 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
         self.assertEqual(
             [call.args[0] for call in connect.call_args_list],
             [
-                ("100.124.236.66", 22),
+                ("100.80.148.123", 22),
                 *[
                     (address, port)
                     for _, address, port in probe_tailnet_isolation.LIMA_BLOCKED_TARGETS
