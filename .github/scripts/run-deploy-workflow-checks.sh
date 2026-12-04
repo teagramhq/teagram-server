@@ -114,7 +114,9 @@ run_check() {
       shellcheck .github/scripts/test-perf-workflow-contract.sh .github/scripts/test-ci-main-priority.sh
       bash -n .github/scripts/test-deploy-workflow-worker-fail-fast.sh
       bash -n .github/scripts/test-deploy-workflow-loopback-port-lock.sh
+      bash -n .github/scripts/snapshot_go_build_cache.sh .github/scripts/archive_go_build_cache_delta.sh
       shellcheck .github/scripts/test-deploy-workflow-worker-fail-fast.sh .github/scripts/test-deploy-workflow-loopback-port-lock.sh
+      shellcheck .github/scripts/snapshot_go_build_cache.sh .github/scripts/archive_go_build_cache_delta.sh
       bash -n .github/scripts/publish-k8s-image-digests.sh .github/scripts/test-k8s-image-digests.sh
       shellcheck .github/scripts/publish-k8s-image-digests.sh .github/scripts/test-k8s-image-digests.sh
       bash -n deploy/k8s/deploy-release.sh \

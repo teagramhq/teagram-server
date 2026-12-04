@@ -21,8 +21,11 @@ inputs:
     default: ""
 outputs:
   build-cache-artifact-id:
-    description: Artifact ID of the main-only Go build cache snapshot.
+    description: Artifact ID of the main-only Go build cache delta.
     value: ${{ steps.upload_build_cache.outputs.artifact-id }}
+  build-cache-matched-key:
+    description: Go build cache key restored by this worker.
+    value: ${{ steps.restore_go_build_cache.outputs.cache-matched-key }}
   smoke-result:
     description: MIPS startup smoke result, when emulation is enabled.
     value: ${{ steps.mips_smoke.outputs.result }}
@@ -46,11 +49,19 @@ runs:
       run: go mod download
 
     - name: Restore Go build cache
+      id: restore_go_build_cache
       uses: actions/cache/restore@v6.1.0
       with:
         path: ~/.cache/go-build
         key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
+
+    - name: Record Go build cache baseline
+      if: ${{ success() && github.ref == 'refs/heads/main' }}
+      shell: bash
+      run: >-
+        bash .github/scripts/snapshot_go_build_cache.sh
+        "$HOME/.cache/go-build" "$RUNNER_TEMP/go-build-cache-before.list"
 
     - name: Install MIPS user-mode emulation
       id: qemu_install
@@ -124,17 +135,24 @@ runs:
         echo "- Stripped binary size: ${size_bytes} bytes" >> "$GITHUB_STEP_SUMMARY"
         echo "teagramd linux/${TARGET}: ${size_bytes} bytes"
 
-    - name: Archive Go build cache snapshot
+    - name: Archive Go build cache delta
       if: ${{ success() && github.ref == 'refs/heads/main' }}
       shell: bash
-      run: tar -cf "$RUNNER_TEMP/go-build-cache.tar" -C "$HOME/.cache" go-build
+      run: >-
+        bash .github/scripts/archive_go_build_cache_delta.sh
+        "$HOME/.cache/go-build" "$RUNNER_TEMP/go-build-cache-before.list"
+        "$RUNNER_TEMP/go-build-cache.tar" "$RUNNER_TEMP/go-build-cache-mtimes.tsv"
+        "$RUNNER_TEMP/go-build-cache-trim-state.txt"
 
-    - name: Upload Go build cache snapshot
+    - name: Upload Go build cache delta
       id: upload_build_cache
       if: ${{ success() && github.ref == 'refs/heads/main' }}
       uses: actions/upload-artifact@v7.0.1
       with:
         name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-build-linux-${{ inputs.target }}
-        path: ${{ runner.temp }}/go-build-cache.tar
+        path: |
+          ${{ runner.temp }}/go-build-cache.tar
+          ${{ runner.temp }}/go-build-cache-mtimes.tsv
+          ${{ runner.temp }}/go-build-cache-trim-state.txt
         if-no-files-found: error
         retention-days: 1
