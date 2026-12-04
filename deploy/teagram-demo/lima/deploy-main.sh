@@ -34,6 +34,11 @@ lima_preflight() {
   "$SCRIPT_DIR/check.sh"
 }
 
+lima_cleanup_legacy_squid() {
+  "$SCRIPT_DIR/install-egress-isolation.sh" cleanup-legacy-squid ||
+    demo_fail 'lima egress isolation and legacy Squid cleanup failed'
+}
+
 lima_compose() {
   local image_ref=$1
   shift
@@ -105,6 +110,8 @@ lima_rollout_candidate() {
   [[ "$CANDIDATE_RUNNING_IMAGE_ID" == "$CANDIDATE_IMAGE_ID" ]] || demo_fail 'running lima server image differs from the verified candidate'
   [[ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$CANDIDATE_RUNNING_IMAGE_ID")" == "$SHA" ]] ||
     demo_fail 'running lima server revision does not match the requested SHA'
+
+  lima_cleanup_legacy_squid
 
   if [[ -n "$PREV_WEB_RELEASE" ]]; then
     demo_write_active_release teagramd "$CANDIDATE_IMAGE_REF" \

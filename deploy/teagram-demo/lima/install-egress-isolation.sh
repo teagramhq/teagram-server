@@ -751,6 +751,14 @@ remove_legacy_squid_containers() {
     || fail 'cannot remove legacy Lima Squid containers'
 }
 
+cleanup_legacy_squid() {
+  require_root
+  require_repo_path
+  apply_rules
+  remove_legacy_squid_containers
+  printf '%s\n' 'Lima egress rules are current; legacy Squid containers are absent'
+}
+
 stack_reconcile_locked() {
   local active_image_ref running_services service
   local -a running_services_list=()
@@ -1115,7 +1123,7 @@ usage() {
   cat <<'USAGE'
 Usage:
   install-egress-isolation.sh [install]
-  install-egress-isolation.sh apply-rules|check|remove|uninstall
+  install-egress-isolation.sh apply-rules|check|remove|uninstall|cleanup-legacy-squid
   install-egress-isolation.sh stack-start|stack-stop|stack-supervise
   install-egress-isolation.sh --render-v4 [source-subnet ...]
   install-egress-isolation.sh --render-v6 source-subnet [...]
@@ -1137,6 +1145,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       install_openrc_services
       printf '%s\n' 'OpenRC egress isolation and ordered stack services enabled'
       ;;
+    cleanup-legacy-squid) cleanup_legacy_squid ;;
     apply-rules) apply_rules ;;
     check) check_rules ;;
     remove) remove_rules ;;

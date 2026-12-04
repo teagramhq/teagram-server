@@ -1354,6 +1354,50 @@ stack_reconcile_locked
                 ],
             )
 
+    def test_deploy_cleanup_applies_isolation_before_removing_legacy_squid(self) -> None:
+        shell = r'''
+source "$1"
+require_root() { :; }
+require_repo_path() { :; }
+apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
+docker() {
+  printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  if [[ "$1" == ps ]]; then
+    printf '%s\n' "$TEAGRAM_TEST_LEGACY_CONTAINER_IDS"
+  elif [[ "$1" == rm && "$2" == --force ]]; then
+    return 0
+  else
+    return 2
+  fi
+}
+cleanup_legacy_squid
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            log = pathlib.Path(directory) / "deploy-cleanup.log"
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+            env["TEAGRAM_TEST_LEGACY_CONTAINER_IDS"] = "legacy-squid-1"
+
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-deploy-cleanup", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [
+                    "firewall",
+                    "docker:ps --all --quiet --filter "
+                    "label=com.docker.compose.project=teagram-demo --filter "
+                    "label=com.docker.compose.service=turnstile-egress",
+                    "docker:rm --force legacy-squid-1",
+                ],
+            )
+
     def test_stack_reconciler_recovers_missing_services_and_leaves_migrate_stopped(
         self,
     ) -> None:

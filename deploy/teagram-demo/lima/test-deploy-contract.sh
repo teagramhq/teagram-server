@@ -823,6 +823,16 @@ compose = (root / "deploy/teagram-demo/lima/compose.yaml").read_text()
 rollout = (root / "deploy/teagram-demo/lima/deploy-main.sh").read_text()
 preflight = rollout.split("lima_preflight() {", 1)[1].split("\n}", 1)[0]
 cleanup = rollout.split("lima_cleanup() {", 1)[1].split("\n}", 1)[0]
+legacy_cleanup = (
+    rollout.split("lima_cleanup_legacy_squid() {", 1)[1].split("\n}", 1)[0]
+    if "lima_cleanup_legacy_squid() {" in rollout
+    else ""
+)
+candidate_rollout = (
+    rollout.split("lima_rollout_candidate() {", 1)[1].split("\n}", 1)[0]
+    if "lima_rollout_candidate() {" in rollout
+    else ""
+)
 charlie = (root / "deploy/teagram-demo/deploy-main.sh").read_text()
 charlie_cleanup = charlie.split("demo_cleanup() {", 1)[1].split("\n}", 1)[0]
 forced = (root / "deploy/teagram-demo/forced-command.sh").read_text()
@@ -842,6 +852,16 @@ checks = {
     ),
     "verified database backup precedes the candidate rollout": (
         rollout.index("lima_backup_database\n") < rollout.index("lima_rollout_candidate\n")
+    ),
+    "lima deploy uses the guarded isolation and legacy Squid cleanup mode": (
+        '"$SCRIPT_DIR/install-egress-isolation.sh" cleanup-legacy-squid' in legacy_cleanup
+    ),
+    "lima deploy reapplies isolation and removes legacy Squid after candidate health before commit": (
+        candidate_rollout.index("lima_wait_health 60")
+        < candidate_rollout.index("lima_cleanup_legacy_squid")
+        < candidate_rollout.index("demo_write_active_release teagramd")
+        if candidate_rollout
+        else False
     ),
     "new release health is checked through loopback /healthz": 'HEALTH_URL=http://127.0.0.1:8080/healthz' in rollout
     and 'lima_wait_health 60 || demo_fail' in rollout,
@@ -1018,6 +1038,7 @@ demo_prune_images() {
     return 1
   fi
 }
+lima_cleanup_legacy_squid() { printf 'cleanup-legacy-squid\n' >> "$LIMA_ROLLOUT_LOG"; }
 demo_fail() { printf '%s\n' "$1" >&2; return 1; }
 trap lima_cleanup EXIT
 
@@ -1038,13 +1059,15 @@ if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" CLEANUP_FUNCTION="$CLEANUP_FUNCTION" LIM
   start_line=$(grep -nF 'compose '"$LIMA_CANDIDATE_REF"' up -d --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
     "$ROLLOUT_LOG" | cut -d: -f1)
   health_line=$(grep -nFx 'health-check' "$ROLLOUT_LOG" | cut -d: -f1)
+  cleanup_line=$(grep -nFx 'cleanup-legacy-squid' "$ROLLOUT_LOG" | cut -d: -f1)
   release_line=$(grep -nF 'active-release teagramd '"$LIMA_CANDIDATE_REF" "$ROLLOUT_LOG" | cut -d: -f1)
   record_line=$(grep -nFx 'record-success' "$ROLLOUT_LOG" | cut -d: -f1)
   prune_line=$(grep -nF 'prune '"$LIMA_CANDIDATE_ID" "$ROLLOUT_LOG" | cut -d: -f1)
   if [[ -n "$stop_line" && -n "$migrate_line" && -n "$start_line" &&
-    -n "$health_line" && -n "$release_line" && -n "$record_line" && -n "$prune_line" ]] &&
+    -n "$health_line" && -n "$cleanup_line" && -n "$release_line" && -n "$record_line" && -n "$prune_line" ]] &&
     (( stop_line < migrate_line && migrate_line < start_line && start_line < health_line &&
-      health_line < release_line && release_line < record_line && record_line < prune_line )) &&
+      health_line < cleanup_line && cleanup_line < release_line && release_line < record_line &&
+      record_line < prune_line )) &&
     grep -Fqx "teagramd $LIMA_CANDIDATE_REF" "$ACTIVE_RELEASE_FILE" &&
     grep -Fq 'lima demo deployed revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$TMP_DIR/lima-success.out"; then
     ok 'healthy candidate rollout exits zero and records the active release after health'
