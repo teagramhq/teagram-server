@@ -44,6 +44,12 @@ class ActionsCachePolicyTests(unittest.TestCase):
             root = Path(temporary)
             cache = root / "cache" / "go-build"
             cache.mkdir(parents=True)
+            scripts = Path(__file__).parent
+            baseline = root / "go-build-cache-before.list"
+            subprocess.run(
+                ["bash", str(scripts / "snapshot_go_build_cache.sh"), str(cache), str(baseline)],
+                check=True,
+            )
             executable = cache / "entry" / "teagramd"
             executable.parent.mkdir()
             executable.write_bytes(b"compiled server")
@@ -51,7 +57,13 @@ class ActionsCachePolicyTests(unittest.TestCase):
 
             archive = root / "go-build-cache.tar"
             subprocess.run(
-                ["tar", "-cf", str(archive), "-C", str(cache.parent), "go-build"],
+                [
+                    "bash",
+                    str(scripts / "archive_go_build_cache_delta.sh"),
+                    str(cache),
+                    str(baseline),
+                    str(archive),
+                ],
                 check=True,
             )
             artifact = root / "artifact.zip"
@@ -73,6 +85,93 @@ class ActionsCachePolicyTests(unittest.TestCase):
 
             restored_executable = restored / "go-build" / "entry" / "teagramd"
             self.assertEqual(stat.S_IMODE(restored_executable.stat().st_mode), 0o755)
+
+    def test_go_build_cache_snapshots_archive_only_new_files(self) -> None:
+        scripts = Path(__file__).parent
+        snapshot_script = scripts / "snapshot_go_build_cache.sh"
+        archive_script = scripts / "archive_go_build_cache_delta.sh"
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-delta-") as temporary:
+            root = Path(temporary)
+            cache = root / "cache" / "go-build"
+            existing = cache / "00" / "existing-d"
+            existing.parent.mkdir(parents=True)
+            existing.write_bytes(b"from prior cache")
+            baseline = root / "go-build-cache-before.list"
+            archive = root / "go-build-cache-delta.tar"
+
+            subprocess.run(
+                ["bash", str(snapshot_script), str(cache), str(baseline)],
+                check=True,
+            )
+
+            added = cache / "01" / "new-d"
+            added.parent.mkdir()
+            added.write_bytes(b"from this job")
+            subprocess.run(
+                [
+                    "bash",
+                    str(archive_script),
+                    str(cache),
+                    str(baseline),
+                    str(archive),
+                ],
+                check=True,
+            )
+
+            listing = subprocess.run(
+                ["tar", "-tf", str(archive)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.splitlines()
+            self.assertIn("go-build/01/new-d", listing)
+            self.assertNotIn("go-build/00/existing-d", listing)
+
+            restored = root / "restored"
+            restored_cache = restored / "go-build"
+            restored_cache.mkdir(parents=True)
+            restored_existing = restored_cache / "00" / "existing-d"
+            restored_existing.parent.mkdir()
+            restored_existing.write_bytes(existing.read_bytes())
+            subprocess.run(
+                ["tar", "-xf", str(archive), "-C", str(restored)],
+                check=True,
+            )
+            self.assertEqual(
+                (restored_cache / "01" / "new-d").read_bytes(), b"from this job"
+            )
+
+            second = root / "go-build-cache-overlap.tar"
+            overlap = root / "overlap" / "go-build"
+            conflicting = overlap / "01" / "new-d"
+            conflicting.parent.mkdir(parents=True)
+            conflicting.write_bytes(b"duplicate cache entry")
+            other = overlap / "02" / "other-d"
+            other.parent.mkdir()
+            other.write_bytes(b"another job's cache entry")
+            subprocess.run(
+                ["tar", "-cf", str(second), "-C", str(overlap.parent), "go-build"],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "tar",
+                    "--skip-old-files",
+                    "-xf",
+                    str(second),
+                    "-C",
+                    str(restored),
+                ],
+                check=True,
+            )
+            self.assertEqual(
+                (restored_cache / "01" / "new-d").read_bytes(), b"from this job"
+            )
+            self.assertEqual(
+                (restored_cache / "02" / "other-d").read_bytes(),
+                b"another job's cache entry",
+            )
 
     def test_go_build_cache_is_readable_by_prs_and_all_suites_upload_outputs(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
@@ -103,18 +202,41 @@ class ActionsCachePolicyTests(unittest.TestCase):
                     body,
                 )
                 self.assertIn("uses: actions/cache/restore@v6.1.0", body)
+                baseline_step = re.search(
+                    r"(?ms)^      - name: Record Go build cache baseline\n"
+                    r"(?P<body>.*?)(?=^      - name:|\Z)",
+                    body,
+                )
+                self.assertIsNotNone(baseline_step, "cache baseline step is missing")
+                baseline_body = " ".join(baseline_step.group("body").split())
+                self.assertIn("github.ref == 'refs/heads/main'", baseline_body)
+                self.assertIn(
+                    'snapshot_go_build_cache.sh "$HOME/.cache/go-build" '
+                    '"$RUNNER_TEMP/go-build-cache-before.list"',
+                    baseline_body,
+                )
+                self.assertLess(
+                    body.index("- name: Restore Go build and test results"),
+                    body.index("- name: Record Go build cache baseline"),
+                )
                 archive_step = re.search(
-                    r"(?ms)^      - name: Archive Go build cache snapshot\n"
+                    r"(?ms)^      - name: Archive Go build cache delta\n"
                     r"(?P<body>.*?)(?=^      - name:|\Z)",
                     body,
                 )
                 self.assertIsNotNone(archive_step, "build cache archive step is missing")
+                archive_body = " ".join(archive_step.group("body").split())
                 self.assertIn(
-                    'tar -cf "$RUNNER_TEMP/go-build-cache.tar" '
-                    '-C "$HOME/.cache" go-build',
-                    archive_step.group("body"),
+                    'archive_go_build_cache_delta.sh "$HOME/.cache/go-build" '
+                    '"$RUNNER_TEMP/go-build-cache-before.list" '
+                    '"$RUNNER_TEMP/go-build-cache.tar"',
+                    archive_body,
                 )
-                self.assertIn("name: Upload Go build cache snapshot", body)
+                self.assertLess(
+                    body.index("- name: Record Go build cache baseline"),
+                    body.index("- name: Archive Go build cache delta"),
+                )
+                self.assertIn("name: Upload Go build cache delta", body)
                 self.assertIn("id: upload_go_build_cache", body)
                 self.assertIn(artifact_output, body)
                 self.assertIn(f"name: {artifact_name}", body)
@@ -220,7 +342,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
             restore_modes,
         )
         self.assertIn(
-            'tar -xf "$snapshot" -C "$HOME/.cache"',
+            'tar --skip-old-files -xf "$snapshot" -C "$HOME/.cache"',
             cache_body[restore_modes:],
         )
         self.assertLess(
@@ -318,6 +440,18 @@ class ActionsCachePolicyTests(unittest.TestCase):
             "restore-keys: go-build-v2-${{ runner.os }}-"
             "${{ hashFiles('**/go.sum') }}-",
             action,
+        )
+        normalized_action = " ".join(action.split())
+        self.assertIn(
+            'snapshot_go_build_cache.sh "$HOME/.cache/go-build" '
+            '"$RUNNER_TEMP/go-build-cache-before.list"',
+            normalized_action,
+        )
+        self.assertIn(
+            'archive_go_build_cache_delta.sh "$HOME/.cache/go-build" '
+            '"$RUNNER_TEMP/go-build-cache-before.list" '
+            '"$RUNNER_TEMP/go-build-cache.tar"',
+            normalized_action,
         )
         self.assertIn(
             'go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/teagramd" ./cmd/teagramd',

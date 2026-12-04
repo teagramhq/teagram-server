@@ -821,6 +821,12 @@ jobs:
           key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
 
+      - name: Record Go build cache baseline
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        run: >-
+          bash .github/scripts/snapshot_go_build_cache.sh
+          "$HOME/.cache/go-build" "$RUNNER_TEMP/go-build-cache-before.list"
+
       - name: Build
         run: go build ./...
 
@@ -1008,12 +1014,15 @@ jobs:
           docker logs --tail 50 "$TG_PGTEST_CONTAINER_NAME" 2>&1 || true
           free -m
 
-      # Artifact zips normalize Unix file modes; tar preserves cached executables.
-      - name: Archive Go build cache snapshot
+      # Save only immutable cache entries created by this job, not the restored baseline.
+      - name: Archive Go build cache delta
         if: ${{ success() && github.ref == 'refs/heads/main' }}
-        run: tar -cf "$RUNNER_TEMP/go-build-cache.tar" -C "$HOME/.cache" go-build
+        run: >-
+          bash .github/scripts/archive_go_build_cache_delta.sh
+          "$HOME/.cache/go-build" "$RUNNER_TEMP/go-build-cache-before.list"
+          "$RUNNER_TEMP/go-build-cache.tar"
 
-      - name: Upload Go build cache snapshot
+      - name: Upload Go build cache delta
         id: upload_go_build_cache
         if: ${{ success() && github.ref == 'refs/heads/main' }}
         uses: actions/upload-artifact@v7.0.1
@@ -1064,6 +1073,12 @@ jobs:
           key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
 
+      - name: Record Go build cache baseline
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        run: >-
+          bash .github/scripts/snapshot_go_build_cache.sh
+          "$HOME/.cache/go-build" "$RUNNER_TEMP/go-build-cache-before.list"
+
       - name: Pre-pull the shared PostgreSQL test image with retry
         run: bash .github/scripts/pull-base-images.sh --image mirror.gcr.io/postgres:18-alpine
 
@@ -1077,12 +1092,15 @@ jobs:
           docker logs --tail 50 "$TG_PGTEST_CONTAINER_NAME" 2>&1 || true
           free -m
 
-      # Artifact zips normalize Unix file modes; tar preserves cached executables.
-      - name: Archive Go build cache snapshot
+      # Save only immutable cache entries created by this job, not the restored baseline.
+      - name: Archive Go build cache delta
         if: ${{ success() && github.ref == 'refs/heads/main' }}
-        run: tar -cf "$RUNNER_TEMP/go-build-cache.tar" -C "$HOME/.cache" go-build
+        run: >-
+          bash .github/scripts/archive_go_build_cache_delta.sh
+          "$HOME/.cache/go-build" "$RUNNER_TEMP/go-build-cache-before.list"
+          "$RUNNER_TEMP/go-build-cache.tar"
 
-      - name: Upload Go build cache snapshot
+      - name: Upload Go build cache delta
         id: upload_go_build_cache
         if: ${{ success() && github.ref == 'refs/heads/main' }}
         uses: actions/upload-artifact@v7.0.1
@@ -1139,6 +1157,12 @@ jobs:
           key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
 
+      - name: Record Go build cache baseline
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        run: >-
+          bash .github/scripts/snapshot_go_build_cache.sh
+          "$HOME/.cache/go-build" "$RUNNER_TEMP/go-build-cache-before.list"
+
       - name: Pre-pull the shared PostgreSQL test image with retry
         run: bash .github/scripts/pull-base-images.sh --image mirror.gcr.io/postgres:18-alpine
 
@@ -1152,12 +1176,15 @@ jobs:
           docker logs --tail 50 "$TG_PGTEST_CONTAINER_NAME" 2>&1 || true
           free -m
 
-      # Artifact zips normalize Unix file modes; tar preserves cached executables.
-      - name: Archive Go build cache snapshot
+      # Save only immutable cache entries created by this job, not the restored baseline.
+      - name: Archive Go build cache delta
         if: ${{ success() && github.ref == 'refs/heads/main' }}
-        run: tar -cf "$RUNNER_TEMP/go-build-cache.tar" -C "$HOME/.cache" go-build
+        run: >-
+          bash .github/scripts/archive_go_build_cache_delta.sh
+          "$HOME/.cache/go-build" "$RUNNER_TEMP/go-build-cache-before.list"
+          "$RUNNER_TEMP/go-build-cache.tar"
 
-      - name: Upload Go build cache snapshot
+      - name: Upload Go build cache delta
         id: upload_go_build_cache
         if: ${{ success() && github.ref == 'refs/heads/main' }}
         uses: actions/upload-artifact@v7.0.1
@@ -1318,12 +1345,13 @@ jobs:
         if: ${{ steps.eligibility.outputs.eligible == 'true' }}
         run: |
           mkdir -p "$HOME/.cache"
+          # Workers can produce the same immutable cache entry, so apply it once.
           for snapshot in "$RUNNER_TEMP"/go-build-cache/*/go-build-cache.tar; do
             if [[ ! -f "$snapshot" ]]; then
               echo "::error::missing archived Go build cache snapshot: $snapshot"
               exit 1
             fi
-            tar -xf "$snapshot" -C "$HOME/.cache"
+            tar --skip-old-files -xf "$snapshot" -C "$HOME/.cache"
           done
 
       # Single-artifact downloads fail if a snapshot is absent. Prune only
