@@ -1,0 +1,19 @@
+{
+  "layer": 229,
+  "client": "gotd/td v0.162.0",
+  "source": "source-derived/ephemeral_getWelcomeMessages.1.txt",
+  "method": "ephemeral.getWelcomeMessages",
+  "request": {
+    "type": "ephemeral.getWelcomeMessages",
+    "fields": {
+      "peer": {
+        "type": "inputPeerUser",
+        "fields": {
+          "user_id": "<N>",
+          "access_hash": "<N>"
+        }
+      },
+      "hash": 42
+    }
+  }
+}
