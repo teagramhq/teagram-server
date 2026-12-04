@@ -833,6 +833,21 @@ haproxy_reload = (
     if "lima_reload_haproxy_config() {" in rollout
     else ""
 )
+haproxy_prepare = (
+    rollout.split("lima_prepare_haproxy_runtime() {", 1)[1].split("\n}", 1)[0]
+    if "lima_prepare_haproxy_runtime() {" in rollout
+    else ""
+)
+haproxy_restore = (
+    rollout.split("lima_restore_haproxy_config() {", 1)[1].split("\n}", 1)[0]
+    if "lima_restore_haproxy_config() {" in rollout
+    else ""
+)
+haproxy_backup = (
+    rollout.split("lima_backup_haproxy_config() {", 1)[1].split("\n}", 1)[0]
+    if "lima_backup_haproxy_config() {" in rollout
+    else ""
+)
 candidate_rollout = (
     rollout.split("lima_rollout_candidate() {", 1)[1].split("\n}", 1)[0]
     if "lima_rollout_candidate() {" in rollout
@@ -862,14 +877,20 @@ checks = {
     "verified database backup precedes the candidate rollout": (
         rollout.index("lima_backup_database\n") < rollout.index("lima_rollout_candidate\n")
     ),
+    "previous HAProxy config is backed up before candidate rollout": (
+        rollout.index("lima_backup_haproxy_config\n") < rollout.index("lima_rollout_candidate\n")
+        and "cmp -s" in haproxy_backup and "sha256sum" in haproxy_backup
+    ),
     "lima deploy uses the guarded isolation and legacy Squid cleanup mode": (
         '"$SCRIPT_DIR/install-egress-isolation.sh" cleanup-legacy-squid' in legacy_cleanup
     ),
     "lima rollout renders, validates, and reloads HAProxy before Squid cleanup": (
-        haproxy_reload.index("demo_prepare_haproxy_runtime")
+        haproxy_reload.index("lima_prepare_haproxy_runtime")
         < haproxy_reload.index("haproxy -c")
         < haproxy_reload.index("--force-recreate")
         and "/usr/local/etc/haproxy/haproxy.cfg" in haproxy_reload
+        and "demo_prepare_haproxy_runtime" in haproxy_prepare
+        and "TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256" in haproxy_prepare
         and candidate_rollout.index("lima_reload_haproxy_config")
         < candidate_rollout.index("lima_cleanup_legacy_squid")
         if haproxy_reload and candidate_rollout
@@ -900,6 +921,13 @@ checks = {
     ) and ".state/teagram-demo/tmp/" not in compose,
     "rollback removes the candidate and restarts the previous image": 'rm -f teagramd' in cleanup
     and 'lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate' in cleanup,
+    "rollback restores and activates previous HAProxy before edge health check": (
+        cleanup.index("lima_restore_haproxy_config")
+        < cleanup.index('lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate')
+        < cleanup.index("lima_wait_health 60")
+        and "haproxy.cfg" in haproxy_restore
+        and "--force-recreate" in haproxy_restore
+    ),
     "rollback failure names both revisions and does not restore the database": 'requested_revision=%s previous_revision=%s' in cleanup
     and 'database was not restored or changed during rollback' in cleanup
     and 'pg_restore' not in cleanup,
@@ -1009,6 +1037,8 @@ ROLLOUT_FUNCTION="$TMP_DIR/lima-rollout-function.sh"
 sed -n '/^lima_rollout_candidate() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$ROLLOUT_FUNCTION"
 HAPROXY_FUNCTION="$TMP_DIR/lima-haproxy-function.sh"
 sed -n '/^lima_reload_haproxy_config() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$HAPROXY_FUNCTION"
+HAPROXY_RESTORE_FUNCTION="$TMP_DIR/lima-haproxy-restore-function.sh"
+sed -n '/^lima_restore_haproxy_config() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$HAPROXY_RESTORE_FUNCTION"
 cat > "$TMP_DIR/lima-success-regression.sh" <<'BASH'
 set -Eeuo pipefail
 source "$ROLLOUT_FUNCTION"
@@ -1061,6 +1091,11 @@ demo_prune_images() {
   fi
 }
 demo_prepare_haproxy_runtime() { printf 'haproxy-render\n' >> "$LIMA_ROLLOUT_LOG"; }
+lima_prepare_haproxy_runtime() {
+  demo_prepare_haproxy_runtime
+  TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256=$(printf 'a%.0s' {1..64})
+  export TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
+}
 lima_cleanup_legacy_squid() { printf 'cleanup-legacy-squid\n' >> "$LIMA_ROLLOUT_LOG"; }
 demo_fail() { printf '%s\n' "$1" >&2; return 1; }
 trap lima_cleanup EXIT
@@ -1150,8 +1185,11 @@ CANDIDATE_STARTED=1
 DEPLOY_COMMITTED=0
 ACTIVE_RELEASE_UPDATED=1
 HISTORY_READY=1
+HAPROXY_CONFIG_BACKUP_READY=1
+HAPROXY_RELOAD_ATTEMPTED=1
 ROLLBACK_HEALTH_FAIL=${ROLLBACK_HEALTH_FAIL:-0}
 lima_compose() { printf 'compose %s %s\n' "$1" "${*:2}" >> "$ROLLBACK_LOG"; }
+lima_restore_haproxy_config() { printf 'restore-haproxy-config-and-recreate\n' >> "$ROLLBACK_LOG"; }
 lima_wait_health() {
   printf 'health-check\n' >> "$ROLLBACK_LOG"
   (( ROLLBACK_HEALTH_FAIL == 0 ))
@@ -1159,6 +1197,7 @@ lima_wait_health() {
 demo_write_active_release() { printf 'active %s %s\n' "$1" "$2" >> "$ROLLBACK_LOG"; }
 demo_prune_images() { printf 'prune %s\n' "$*" >> "$ROLLBACK_LOG"; }
 trap lima_cleanup EXIT
+printf 'haproxy-recreate-failed\n' >> "$ROLLBACK_LOG"
 false
 BASH
 
@@ -1170,15 +1209,18 @@ else
   ok 'failed candidate remains a failed deploy after rollback'
 fi
 candidate_remove_line=$(grep -nF 'compose candidate-image rm -f teagramd' "$ROLLBACK_LOG" | cut -d: -f1)
+haproxy_restore_line=$(grep -nFx 'restore-haproxy-config-and-recreate' "$ROLLBACK_LOG" | cut -d: -f1)
 previous_start_line=$(grep -nF 'compose previous-image up -d --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
   "$ROLLBACK_LOG" | cut -d: -f1)
-if [[ -n "$candidate_remove_line" && -n "$previous_start_line" ]] &&
-  (( candidate_remove_line < previous_start_line )) &&
+health_line=$(grep -nFx 'health-check' "$ROLLBACK_LOG" | cut -d: -f1)
+if [[ -n "$candidate_remove_line" && -n "$haproxy_restore_line" && -n "$previous_start_line" && -n "$health_line" ]] &&
+  (( candidate_remove_line < haproxy_restore_line && haproxy_restore_line < previous_start_line && previous_start_line < health_line )) &&
   grep -Fq 'active teagramd previous-image' "$ROLLBACK_LOG" &&
+  grep -Fq 'haproxy-recreate-failed' "$ROLLBACK_LOG" &&
   grep -Fq 'lima rollout rolled back to revision=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' "$TMP_DIR/rollback-success.err"; then
-  ok 'failed candidate is removed before the previous image starts and passes health'
+  ok 'failed HAProxy recreate restores its old config and service before rollback health'
 else
-  not_ok 'failed candidate is removed before the previous image starts and passes health'
+  not_ok 'failed HAProxy recreate restores its old config and service before rollback health'
 fi
 
 ROLLBACK_LOG="$TMP_DIR/rollback-failure.log"
@@ -1194,6 +1236,44 @@ if grep -Fq 'requested_revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa previou
   ok 'failed rollback names both revisions and does no database restore'
 else
   not_ok 'failed rollback names both revisions and does no database restore'
+fi
+
+cat > "$TMP_DIR/lima-haproxy-restore-regression.sh" <<'BASH'
+set -Eeuo pipefail
+source "$RESTORE_FUNCTION"
+DEMO_STATE_DIR=$RESTORE_ROOT/state
+BACKUP_DIR=$RESTORE_ROOT/backup
+PREV_IMAGE_REF=previous-image
+HAPROXY_CONFIG_BACKUP_READY=1
+install() {
+  if [[ ${1:-} == -o ]]; then shift 4; fi
+  command install "$@"
+}
+demo_fail() { printf '%s\n' "$1" >&2; return 1; }
+lima_compose() { printf 'compose %s %s\n' "$1" "${*:2}" >> "$RESTORE_LOG"; }
+lima_restore_haproxy_config
+cmp -s "$BACKUP_DIR/haproxy.cfg" "$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
+[[ $(stat -c '%a' "$DEMO_STATE_DIR/haproxy-config/haproxy.cfg") == 644 ]]
+BASH
+RESTORE_ROOT="$TMP_DIR/lima-haproxy-restore"
+mkdir -p "$RESTORE_ROOT/state/haproxy-config" "$RESTORE_ROOT/backup"
+printf 'previous-haproxy-config\n' > "$RESTORE_ROOT/backup/haproxy.cfg"
+printf 'candidate-haproxy-config\n' > "$RESTORE_ROOT/state/haproxy-config/haproxy.cfg"
+sha256sum -- "$RESTORE_ROOT/backup/haproxy.cfg" > "$RESTORE_ROOT/backup/haproxy.cfg.sha256"
+RESTORE_LOG="$TMP_DIR/haproxy-restore.log"
+if RESTORE_FUNCTION="$HAPROXY_RESTORE_FUNCTION" RESTORE_ROOT="$RESTORE_ROOT" \
+  RESTORE_LOG="$RESTORE_LOG" bash "$TMP_DIR/lima-haproxy-restore-regression.sh"; then
+  if grep -Fq 'compose previous-image run --rm --no-deps haproxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg' "$RESTORE_LOG" \
+    && grep -Fq 'compose previous-image up -d --no-deps --force-recreate --wait --wait-timeout 120 haproxy' "$RESTORE_LOG" \
+    && [[ $(sha256sum "$RESTORE_ROOT/state/haproxy-config/haproxy.cfg" | cut -d' ' -f1) == \
+      $(sha256sum "$RESTORE_ROOT/backup/haproxy.cfg" | cut -d' ' -f1) ]]; then
+    ok 'HAProxy rollback restores the backed-up config and recreates the previous service'
+  else
+    not_ok 'HAProxy rollback restores the backed-up config and recreates the previous service'
+    cat "$RESTORE_LOG" >&2
+  fi
+else
+  not_ok 'HAProxy rollback restores the backed-up config and recreates the previous service'
 fi
 
 if (( failures > 0 )); then

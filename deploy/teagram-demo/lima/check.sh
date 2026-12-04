@@ -19,7 +19,7 @@ BLOB_MAX_BYTES=$((4 * 1024 * 1024 * 1024))
 MEMORY_BUDGET_BYTES=$((200 * 1024 * 1024))
 MIN_SERVICE_MEMORY_BYTES=$((6 * 1024 * 1024))
 COMPOSE_RENDER_COMMAND='docker compose --env-file <lima.env> --project-directory <checkout> -f deploy/teagram-demo/lima/compose.yaml --project-name teagram-demo config --format json'
-DEMO_SUBNETS=(198.18.130.0/24 198.18.132.0/24 198.18.133.0/24)
+DEMO_SUBNETS=()
 REQUIRED_ENV_KEYS=(POSTGRES_PASSWORD TG_PUBLIC_LINK_PREFIX TG_FRAGMENT_LINK_HOST TG_AUTHKEY_ENC_KEY TEAGRAM_DEMO_TURNSTILE_SITE_KEY TEAGRAM_DEMO_IMAGE_REF TG_RSA_KEY_FINGERPRINT)
 SECRET_FILES=(turnstile-secret-key turnstile-qa-bypass-token)
 
@@ -235,11 +235,22 @@ check_config_shape() {
     fi
   fi
 
-  local subnets
-  subnets=$(jq -r '[.networks.backend.ipam.config[0].subnet, .networks.egress.ipam.config[0].subnet, .networks.edge.ipam.config[0].subnet] | join(" ")' <<<"$CONFIG_JSON")
-  if [[ $subnets != "${DEMO_SUBNETS[0]} ${DEMO_SUBNETS[1]} ${DEMO_SUBNETS[2]}" ]]; then
-    fail subnets "resolved subnets are $subnets"
+  local network_policy
+  if ! network_policy=$("$SCRIPT_DIR/install-egress-isolation.sh" --print-network-subnets) ||
+    ! jq -e --argjson expected "$network_policy" '
+      (.networks // {}) as $networks
+      | ([$networks | to_entries[] | select(.value.internal != true) | .key]
+          - ($expected | keys)) as $uncovered
+      | ($uncovered | length == 0)
+        and all($expected | to_entries[];
+          . as $entry
+          | ([$networks[$entry.key].ipam.config[]?.subnet? |
+                select(type == "string" and (contains(":") | not))]) as $ipv4
+          | $ipv4 == [$entry.value])
+    ' <<<"$CONFIG_JSON" >/dev/null; then
+    fail subnets "resolved non-internal network names or IPv4 subnets are outside the installer firewall policy"
   else
+    mapfile -t DEMO_SUBNETS < <(jq -r '.[]' <<<"$network_policy")
     pass subnets
   fi
 }
@@ -312,6 +323,10 @@ capture_docker() {
 # than the demo's own networks from an earlier deploy.
 check_subnet_overlap() {
   local ids=() ids_output id other overlaps diagnostic
+  if ((${#DEMO_SUBNETS[@]} == 0)); then
+    fail subnets-host "installer firewall subnet policy is unavailable"
+    return 0
+  fi
   if ! ids_output=$(capture_docker network ls -q); then
     diagnostic=${ids_output##*$'\n__DOCKER_ERROR__'}
     fail subnets-host "docker network ls failed: ${diagnostic:-no diagnostic}"

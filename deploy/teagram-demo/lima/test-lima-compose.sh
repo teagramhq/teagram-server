@@ -386,6 +386,8 @@ jq '.services.edge.memswap_limit = "3145728"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
 jq '.networks.egress.ipam.config[0].subnet = "198.18.134.0/24"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/subnet.json"
+jq '.networks.uncovered = {driver: "bridge", ipam: {config: [{subnet: "198.18.139.0/24"}]}}' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/uncovered-network.json"
 
 # expect DESCRIPTION JQ-FILTER: the filter must evaluate to true on lima's config.
 expect() {
@@ -2344,6 +2346,8 @@ assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
 assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
 assert_config_failure 'check.sh rejects an unexpected subnet' 'FAIL subnets:' "$TAMPERED_CONFIG_DIR/subnet.json"
+assert_config_failure 'check.sh rejects a non-internal network outside the installer firewall list' \
+  'FAIL subnets:' "$TAMPERED_CONFIG_DIR/uncovered-network.json"
 
 INCOMPATIBLE_FLOCK_BIN=$TMP_DIR/incompatible-flock-bin
 mkdir -p "$INCOMPATIBLE_FLOCK_BIN"

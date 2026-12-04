@@ -172,6 +172,7 @@ services:
     platform: linux/amd64
     labels:
       com.teagram.demo.haproxy-config-sha256: ${TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256:-}
+      com.teagram.demo.haproxy-rendered-config-sha256: ${TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256:-}
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

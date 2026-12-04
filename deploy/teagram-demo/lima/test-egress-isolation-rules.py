@@ -1323,6 +1323,8 @@ compose_stack() {
   printf 'postgres\nteagramd\nhaproxy\nedge\ncloudflared\n'
   printf 'compose:%s:%s\n' "$image_ref" "$*" >> "$TEAGRAM_TEST_STACK_LOG"
 }
+prepare_lima_haproxy_runtime() { printf 'render-haproxy\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
+activate_lima_haproxy_runtime() { printf 'activate-haproxy\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
 stack_lock_release() { :; }
 stack_reconcile_locked
 '''
@@ -1346,11 +1348,13 @@ stack_reconcile_locked
             self.assertEqual(
                 log.read_text(encoding="utf-8").splitlines(),
                 [
+                    "render-haproxy",
+                    f"compose:{active_ref}:ps --status running --services",
+                    "activate-haproxy",
                     "docker:ps --all --quiet --filter "
                     "label=com.docker.compose.project=teagram-demo --filter "
                     "label=com.docker.compose.service=turnstile-egress",
                     "docker:rm --force legacy-squid-1 legacy-squid-2",
-                    f"compose:{active_ref}:ps --status running --services",
                 ],
             )
 
@@ -1370,6 +1374,8 @@ docker() {
     return 2
   fi
 }
+active_release_image_ref() { printf 'active-image\n'; }
+activate_lima_haproxy_runtime() { printf 'activate-haproxy\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
 cleanup_legacy_squid
 '''
         with tempfile.TemporaryDirectory() as directory:
@@ -1391,12 +1397,98 @@ cleanup_legacy_squid
                 log.read_text(encoding="utf-8").splitlines(),
                 [
                     "firewall",
+                    "activate-haproxy",
                     "docker:ps --all --quiet --filter "
                     "label=com.docker.compose.project=teagram-demo --filter "
                     "label=com.docker.compose.service=turnstile-egress",
                     "docker:rm --force legacy-squid-1",
                 ],
             )
+
+    def test_stack_reconcile_repairs_old_haproxy_config_before_squid_cleanup(self) -> None:
+        shell = r'''
+source "$1"
+DEMO_STATE_DIR=$TEAGRAM_TEST_STATE
+load_demo_common_lima() { :; }
+active_release_image_ref() { printf '%s\n' active-image; }
+prepare_lima_haproxy_runtime() {
+  python3 "$TEAGRAM_TEST_RENDERER" teagramd "$TEAGRAM_TEST_TEMPLATE" \
+    "$TEAGRAM_TEST_CONFIG" lima
+  TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256=$(sha256sum "$TEAGRAM_TEST_CONFIG" | awk '{print $1}')
+  export TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
+  printf 'render-haproxy\n' >> "$TEAGRAM_TEST_STACK_LOG"
+}
+compose_stack() {
+  local image_ref=$1
+  shift
+  printf 'compose:%s:%s\n' "$image_ref" "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  if [[ "$1" == ps ]]; then
+    printf 'postgres\nteagramd\nhaproxy\nedge\ncloudflared\n'
+  elif [[ "$1" == up && " $* " == *" --force-recreate "* ]]; then
+    TEAGRAM_TEST_RUNNING_HASH=$TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
+  fi
+}
+docker() {
+  printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  if [[ "$1" == ps && "$*" == *"com.docker.compose.service=haproxy"* ]]; then
+    printf 'haproxy-container\n'
+  elif [[ "$1" == ps && "$*" == *"com.docker.compose.service=turnstile-egress"* ]]; then
+    printf 'legacy-squid\n'
+  elif [[ "$1" == inspect ]]; then
+    printf '%s\n' "$TEAGRAM_TEST_RUNNING_HASH"
+  elif [[ "$1" == rm && "$2" == --force ]]; then
+    return 0
+  else
+    return 2
+  fi
+}
+stack_lock_release() { :; }
+stack_reconcile_locked
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            log = root / "upgrade-reconcile.log"
+            state = root / "state"
+            config_dir = state / "haproxy-config"
+            config_dir.mkdir(parents=True)
+            config = config_dir / "haproxy.cfg"
+            template = SCRIPT.parent.parent / "haproxy.cfg"
+            config.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
+            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+            env["TEAGRAM_TEST_STATE"] = str(state)
+            env["TEAGRAM_TEST_RENDERER"] = str(SCRIPT.parent.parent / "render-haproxy-config.py")
+            env["TEAGRAM_TEST_TEMPLATE"] = str(template)
+            env["TEAGRAM_TEST_CONFIG"] = str(config)
+            env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
+            env["TEAGRAM_TEST_RUNNING_HASH"] = "old-rendered-hash"
+
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-old-haproxy-upgrade", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("turnstile_egress", config.read_text(encoding="utf-8"))
+            calls = log.read_text(encoding="utf-8").splitlines()
+            render_line = calls.index("render-haproxy")
+            validate_line = next(
+                index for index, line in enumerate(calls)
+                if "run --rm --no-deps haproxy haproxy -c" in line
+            )
+            recreate_line = next(
+                index for index, line in enumerate(calls)
+                if "--force-recreate --wait --wait-timeout 120 haproxy" in line
+            )
+            remove_line = calls.index("docker:rm --force legacy-squid")
+            self.assertLess(render_line, validate_line)
+            self.assertLess(validate_line, recreate_line)
+            self.assertLess(recreate_line, remove_line)
+            self.assertEqual(calls[-1], "docker:rm --force legacy-squid")
 
     def test_stack_reconciler_recovers_missing_services_and_leaves_migrate_stopped(
         self,
@@ -1438,6 +1530,9 @@ compose_stack() {
   fi
 }
 apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
+prepare_lima_haproxy_runtime() { :; }
+activate_lima_haproxy_runtime() { :; }
+remove_legacy_squid_containers() { :; }
 stack_lock_release() { :; }
 stack_reconcile_locked
 '''
@@ -1504,6 +1599,9 @@ compose_stack() {
   fi
 }
 apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
+prepare_lima_haproxy_runtime() { :; }
+activate_lima_haproxy_runtime() { :; }
+remove_legacy_squid_containers() { :; }
 stack_lock_release() { :; }
 stack_reconcile_locked
 '''
@@ -1599,6 +1697,9 @@ compose_stack() {
   fi
 }
 apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
+prepare_lima_haproxy_runtime() { :; }
+activate_lima_haproxy_runtime() { :; }
+remove_legacy_squid_containers() { :; }
 stack_lock_release() { :; }
 stack_start_locked
 '''
@@ -1677,6 +1778,9 @@ compose_stack() {
     printf '%s\n' postgres haproxy edge cloudflared
   fi
 }
+prepare_lima_haproxy_runtime() { :; }
+activate_lima_haproxy_runtime() { :; }
+remove_legacy_squid_containers() { :; }
 apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
 stack_lock_release() { :; }
 stack_start_locked
@@ -1717,6 +1821,9 @@ disable_existing_restart_policies() { :; }
 compose_stack() {
   printf 'compose:%s:%s\n' "${1:-}" "${*:2}" >> "$TEAGRAM_TEST_STACK_LOG"
 }
+prepare_lima_haproxy_runtime() { printf 'render-haproxy\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
+activate_lima_haproxy_runtime() { printf 'activate-haproxy\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
+remove_legacy_squid_containers() { printf 'remove-squid\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
 apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
 stack_lock_release() { :; }
 stack_start_locked
@@ -1739,6 +1846,10 @@ stack_start_locked
                 [
                     "compose::create --no-build",
                     "firewall",
+                    "render-haproxy",
+                    "compose::up -d --no-build",
+                    "activate-haproxy",
+                    "remove-squid",
                     "compose::up -d --no-build --remove-orphans",
                 ],
             )

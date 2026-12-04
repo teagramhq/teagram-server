@@ -29,6 +29,8 @@ DEPLOY_COMMITTED=0
 HISTORY_READY=0
 ACTIVE_RELEASE_UPDATED=0
 POST_COMMIT_RETENTION_FAILED=0
+HAPROXY_CONFIG_BACKUP_READY=0
+HAPROXY_RELOAD_ATTEMPTED=0
 
 lima_preflight() {
   python3 "$SCRIPT_DIR/../update-fragment-link-host.py" "$ENV_FILE" >/dev/null ||
@@ -41,9 +43,22 @@ lima_cleanup_legacy_squid() {
     demo_fail 'lima egress isolation and legacy Squid cleanup failed'
 }
 
-lima_reload_haproxy_config() {
+lima_prepare_haproxy_runtime() {
+  local config_file="$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
   demo_prepare_haproxy_runtime ||
     demo_fail 'lima HAProxy configuration could not be rendered'
+  [[ -f $config_file && ! -L $config_file ]] ||
+    demo_fail 'rendered Lima HAProxy configuration is missing or unsafe'
+  TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256=$(sha256sum -- "$config_file" | awk '{print $1}') ||
+    demo_fail 'rendered Lima HAProxy configuration could not be hashed'
+  [[ $TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256 =~ ^[0-9a-f]{64}$ ]] ||
+    demo_fail 'rendered Lima HAProxy configuration hash is invalid'
+  export TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
+}
+
+lima_reload_haproxy_config() {
+  HAPROXY_RELOAD_ATTEMPTED=1
+  lima_prepare_haproxy_runtime
   lima_compose "$CANDIDATE_IMAGE_REF" exec -T haproxy haproxy -c \
     -f /usr/local/etc/haproxy/haproxy.cfg ||
     demo_fail 'rendered Lima HAProxy configuration failed validation'
@@ -52,11 +67,66 @@ lima_reload_haproxy_config() {
     demo_fail 'Lima HAProxy did not reload the rendered configuration'
 }
 
+lima_backup_haproxy_config() {
+  local config_file="$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
+  local backup_file="$BACKUP_DIR/haproxy.cfg"
+  [[ -d "$DEMO_STATE_DIR/haproxy-config" && ! -L "$DEMO_STATE_DIR/haproxy-config" &&
+    -f "$config_file" && ! -L "$config_file" ]] ||
+    demo_fail 'current Lima HAProxy configuration is missing or unsafe for rollback'
+  install -o root -g root -m 0600 -- "$config_file" "$backup_file" ||
+    demo_fail 'current Lima HAProxy configuration could not be backed up'
+  cmp -s -- "$config_file" "$backup_file" ||
+    demo_fail 'Lima HAProxy configuration backup does not match the current file'
+  sha256sum -- "$backup_file" > "$BACKUP_DIR/haproxy.cfg.sha256" ||
+    demo_fail 'Lima HAProxy configuration backup checksum could not be written'
+  chmod 0600 "$BACKUP_DIR/haproxy.cfg.sha256" ||
+    demo_fail 'Lima HAProxy configuration backup checksum permissions could not be set'
+  HAPROXY_CONFIG_BACKUP_READY=1
+}
+
+lima_restore_haproxy_config() {
+  local config_file="$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
+  local backup_file="$BACKUP_DIR/haproxy.cfg"
+  local temporary="$DEMO_STATE_DIR/haproxy-config/.haproxy.cfg.restore.$$"
+  [[ $HAPROXY_CONFIG_BACKUP_READY == 1 && -f $backup_file && ! -L $backup_file &&
+    -d "$DEMO_STATE_DIR/haproxy-config" && ! -L "$DEMO_STATE_DIR/haproxy-config" &&
+    ! -e $temporary && ! -L $temporary ]] || {
+    demo_fail 'previous Lima HAProxy configuration backup is missing or unsafe'
+    return 1
+  }
+  (cd -- "$BACKUP_DIR" && sha256sum --check --status haproxy.cfg.sha256) || {
+    demo_fail 'previous Lima HAProxy configuration backup checksum is invalid'
+    return 1
+  }
+  if ! install -o root -g root -m 0644 -- "$backup_file" "$temporary" ||
+    ! mv -f -- "$temporary" "$config_file"; then
+    rm -f -- "$temporary"
+    demo_fail 'previous Lima HAProxy configuration could not be restored'
+    return 1
+  fi
+  TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256=$(sha256sum -- "$backup_file" | awk '{print $1}') || {
+    demo_fail 'previous Lima HAProxy configuration hash could not be computed'
+    return 1
+  }
+  export TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
+  lima_compose "$PREV_IMAGE_REF" run --rm --no-deps haproxy \
+    haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg || {
+    demo_fail 'previous Lima HAProxy configuration failed validation during rollback'
+    return 1
+  }
+  lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate \
+    --wait --wait-timeout 120 haproxy || {
+    demo_fail 'previous Lima HAProxy service could not be restored during rollback'
+    return 1
+  }
+}
+
 lima_compose() {
   local image_ref=$1
   shift
   env -i PATH="$PATH" HOME=/root TEAGRAM_DEMO_IMAGE_REF="$image_ref" \
     TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256="$TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256" \
+    TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256="${TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256:-}" \
     docker compose --env-file "$ENV_FILE" --project-directory "$REPO_ROOT" \
       --file "$SCRIPT_DIR/compose.yaml" --project-name teagram-demo "$@" </dev/null
 }
@@ -177,8 +247,21 @@ lima_cleanup() {
         cleanup_failed=1
       }
     fi
+    local haproxy_restore_failed=0
+    if (( HAPROXY_RELOAD_ATTEMPTED == 1 )) && ! lima_restore_haproxy_config; then
+      haproxy_restore_failed=1
+      cleanup_failed=1
+    fi
     if ! lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate \
-      --wait --wait-timeout 120 teagramd || ! lima_wait_health 60; then
+      --wait --wait-timeout 120 teagramd; then
+      rollback_failed=1
+      printf 'lima rollback could not restart the previous server requested_revision=%s previous_revision=%s; database was not restored or changed during rollback\n' \
+        "$SHA" "$PREV_IMAGE_REVISION" >&2
+    elif (( haproxy_restore_failed == 1 )); then
+      rollback_failed=1
+      printf 'lima rollback HAProxy restoration failed requested_revision=%s previous_revision=%s; edge health was not checked\n' \
+        "$SHA" "$PREV_IMAGE_REVISION" >&2
+    elif ! lima_wait_health 60; then
       rollback_failed=1
       printf 'lima rollback health failed requested_revision=%s previous_revision=%s; database was not restored or changed during rollback\n' \
         "$SHA" "$PREV_IMAGE_REVISION" >&2
@@ -258,5 +341,6 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 BACKUP_DIR="$DEMO_STATE_DIR/backups/lima-deploy-${SHA:0:12}-$TS"
 install -d -o root -g root -m 0700 "$DEMO_STATE_DIR/backups" "$BACKUP_DIR"
 [[ "$(stat -c '%u:%a' "$BACKUP_DIR")" == '0:700' ]] || demo_fail 'lima backup directory must be root-owned mode 0700'
+lima_backup_haproxy_config
 lima_backup_database
 lima_rollout_candidate
