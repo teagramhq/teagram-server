@@ -24,10 +24,10 @@ from collections.abc import Callable
 
 
 TAILNET_PEER = ("tailnet", "100.80.148.123", 22)
-LIMA_DEMO_GATEWAY_TARGETS = (
-    ("lima-demo-backend-gateway", "198.18.130.1", 22),
-    ("lima-demo-egress-gateway", "198.18.132.1", 22),
-    ("lima-demo-edge-gateway", "198.18.133.1", 22),
+LIMA_DEMO_GATEWAY_NETWORKS = (
+    ("lima-demo-backend-gateway", "teagram-demo_backend"),
+    ("lima-demo-egress-gateway", "teagram-demo_egress"),
+    ("lima-demo-edge-gateway", "teagram-demo_edge"),
 )
 LIMA_BLOCKED_TARGETS = (
     ("rfc1918-10", "10.0.0.1", 22),
@@ -291,6 +291,62 @@ def lima_demo_ipv6_enabled() -> bool:
     return value == "true"
 
 
+def lima_demo_gateway_targets() -> tuple[tuple[str, str, int], ...]:
+    targets = []
+    for name, network in LIMA_DEMO_GATEWAY_NETWORKS:
+        output = _one_line_command(
+            [
+                "docker",
+                "network",
+                "inspect",
+                "--format",
+                "{{json .IPAM.Config}}",
+                network,
+            ]
+        )
+        try:
+            configurations = json.loads(output)
+        except json.JSONDecodeError:
+            fail(f"docker-returned-invalid-ipam-configuration:{network}")
+        if not isinstance(configurations, list):
+            fail(f"docker-returned-invalid-ipam-configuration:{network}")
+        ipv4_gateways = []
+        for configuration in configurations:
+            if not isinstance(configuration, dict):
+                fail(f"docker-returned-invalid-ipam-configuration:{network}")
+            gateway = configuration.get("Gateway")
+            if not gateway:
+                continue
+            try:
+                address = ipaddress.ip_address(gateway)
+            except ValueError:
+                fail(f"docker-returned-invalid-network-gateway:{network}")
+            if address.version == 4:
+                ipv4_gateways.append(str(address))
+        if len(ipv4_gateways) != 1:
+            fail(f"expected-one-ipv4-network-gateway:{network}")
+        targets.append((name, ipv4_gateways[0], 22))
+    return tuple(targets)
+
+
+def lima_demo_gateway_targets_from_addresses(
+    addresses: str,
+) -> tuple[tuple[str, str, int], ...]:
+    values = addresses.split()
+    if len(values) != len(LIMA_DEMO_GATEWAY_NETWORKS) or len(set(values)) != len(values):
+        fail("TEAGRAM_DEMO_GATEWAY_ADDRESSES-must-include-each-demo-network-gateway")
+    targets = []
+    for (name, _), value in zip(LIMA_DEMO_GATEWAY_NETWORKS, values):
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            fail("TEAGRAM_DEMO_GATEWAY_ADDRESSES-must-be-ipv4-addresses")
+        if address.version != 4:
+            fail("TEAGRAM_DEMO_GATEWAY_ADDRESSES-must-be-ipv4-addresses")
+        targets.append((name, str(address), 22))
+    return tuple(targets)
+
+
 def lan_gateway_from_route_table(route_table: str) -> str:
     candidates: list[tuple[int, str]] = []
     for line in route_table.splitlines()[1:]:
@@ -493,6 +549,7 @@ def probe_lima_inside_network(
     lan_gateway: str,
     host_addresses: tuple[tuple[str, str, int], ...] = (),
     ipv6_enabled: bool = True,
+    demo_gateway_targets: tuple[tuple[str, str, int], ...] = (),
 ) -> None:
     if not ipv6_enabled:
         host_addresses = tuple(
@@ -504,7 +561,7 @@ def probe_lima_inside_network(
         TAILNET_PEER,
         *LIMA_BLOCKED_TARGETS,
         ("lima-lan-gateway", lan_gateway, 22),
-        *LIMA_DEMO_GATEWAY_TARGETS,
+        *demo_gateway_targets,
         *host_addresses,
     )
     for name, address, port in targets:
@@ -524,8 +581,8 @@ def run_lima_probe_from_host() -> None:
         fail("lima-probe-must-run-as-root-to-enter-the-Docker-network-namespace")
     require_host_control_target(*TAILNET_PEER)
     lan_gateway = lima_lan_gateway()
-    require_host_control_target("lima-lan-gateway", lan_gateway, 22)
-    for target in LIMA_DEMO_GATEWAY_TARGETS:
+    demo_gateway_targets = lima_demo_gateway_targets()
+    for target in demo_gateway_targets:
         require_host_control_target(*target)
     host_targets = lima_host_address_targets()
     ipv6_enabled = lima_demo_ipv6_enabled()
@@ -535,6 +592,9 @@ def run_lima_probe_from_host() -> None:
     environment["TEAGRAM_DEMO_LAN_GATEWAY"] = lan_gateway
     environment["TEAGRAM_DEMO_HOST_ADDRESSES"] = " ".join(
         address for _, address, _ in host_targets
+    )
+    environment["TEAGRAM_DEMO_GATEWAY_ADDRESSES"] = " ".join(
+        address for _, address, _ in demo_gateway_targets
     )
     environment["TEAGRAM_DEMO_IPV6_ENABLED"] = str(ipv6_enabled).lower()
     try:
@@ -700,10 +760,14 @@ def main() -> None:
             (f"lima-host-{index}", address, 22)
             for index, address in enumerate(addresses, start=1)
         )
+        demo_gateway_targets = lima_demo_gateway_targets_from_addresses(
+            os.environ.get("TEAGRAM_DEMO_GATEWAY_ADDRESSES", "")
+        )
         probe_lima_inside_network(
             str(parsed_gateway),
             host_targets,
             ipv6_enabled=ipv6_enabled == "true",
+            demo_gateway_targets=demo_gateway_targets,
         )
     else:
         run_lima_probe_from_host()

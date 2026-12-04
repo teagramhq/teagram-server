@@ -341,8 +341,11 @@ OpenRC enables `teagram-demo-egress` after Docker and Tailscale, then a
 supervised `teagram-demo-stack` service after the firewall service. Every
 Compose service has `restart: "no"`, so dockerd cannot start demo containers
 before OpenRC has installed isolation. The stack supervisor creates the
-networks, applies the rules, and then starts Compose. On each Docker-ready
-cycle, it checks firewall hook order and reapplies rules if they drift. Every
+networks, applies the rules, and then starts Compose. Before Compose creates
+containers, the supervisor removes stopped containers with the `teagram-demo`
+project label without removing named volumes, so a failed start cannot leave
+old network attachments blocking a later create. On each Docker-ready cycle,
+it checks firewall hook order and reapplies rules if they drift. Every
 ten seconds it checks the five long-running services and restarts only missing
 services one at a time in dependency order, waiting up to 120 seconds for each
 service to become healthy or start. Recovery starts `teagramd` before waiting

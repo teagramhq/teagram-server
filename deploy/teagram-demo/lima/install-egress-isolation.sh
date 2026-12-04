@@ -437,7 +437,8 @@ ensure_source_hooks() {
   mapfile -t parent_rules < <(sed -n "/^-A $parent_chain /p" <<<"$listing")
 
   for ((index = 0; index < ${#expected_hooks[@]}; index++)); do
-    if [[ "${parent_rules[$index]:-}" != "${expected_hooks[$index]}" ]]; then
+    if ! source_hook_rule_matches_order_independent \
+      "${parent_rules[$index]:-}" "${expected_hooks[$index]}"; then
       prefix_matches=0
       break
     fi
@@ -502,6 +503,57 @@ ensure_source_hooks() {
       delete_listed_rule "$binary" "$parent_chain" "$line"
     fi
   done
+}
+
+source_hook_rule_matches_order_independent() {
+  local listed_rule=$1 expected_rule=$2 index option value
+  local listed_interface listed_source listed_target
+  local expected_interface expected_source expected_target
+  local -a listed_fields=() expected_fields=()
+  local -A listed_options=() expected_options=()
+
+  read -r -a listed_fields <<<"$listed_rule"
+  read -r -a expected_fields <<<"$expected_rule"
+  ((${#listed_fields[@]} >= 2 && ${#listed_fields[@]} == ${#expected_fields[@]})) \
+    || return 1
+  [[ ${listed_fields[0]} == "${expected_fields[0]}" \
+    && ${listed_fields[1]} == "${expected_fields[1]}" ]] || return 1
+  (((${#listed_fields[@]} - 2) % 2 == 0)) || return 1
+
+  for ((index = 2; index < ${#listed_fields[@]}; index += 2)); do
+    option=${listed_fields[$index]}
+    value=${listed_fields[$((index + 1))]}
+    case $option in
+      -i) option=i ;;
+      -s) option=s ;;
+      -j) option=j ;;
+      *) return 1 ;;
+    esac
+    [[ -z ${listed_options[$option]+x} ]] || return 1
+    listed_options[$option]=$value
+  done
+  for ((index = 2; index < ${#expected_fields[@]}; index += 2)); do
+    option=${expected_fields[$index]}
+    value=${expected_fields[$((index + 1))]}
+    case $option in
+      -i) option=i ;;
+      -s) option=s ;;
+      -j) option=j ;;
+      *) return 1 ;;
+    esac
+    [[ -z ${expected_options[$option]+x} ]] || return 1
+    expected_options[$option]=$value
+  done
+  listed_interface=${listed_options[i]:-}
+  listed_source=${listed_options[s]:-}
+  listed_target=${listed_options[j]:-}
+  expected_interface=${expected_options[i]:-}
+  expected_source=${expected_options[s]:-}
+  expected_target=${expected_options[j]:-}
+  [[ $listed_interface == "$expected_interface" \
+    && $listed_source == "$expected_source" \
+    && $listed_target == "$expected_target" ]] || return 1
+  ((${#listed_options[@]} == ${#expected_options[@]}))
 }
 
 remove_family() {
@@ -586,7 +638,8 @@ check_source_hooks() {
   (( ${#parent_rules[@]} >= ${#expected_hooks[@]} )) \
     || fail "$family $parent_chain isolation hooks are missing or out of order"
   for ((index = 0; index < ${#expected_hooks[@]}; index++)); do
-    [[ "${parent_rules[$index]}" == "${expected_hooks[$index]}" ]] \
+    source_hook_rule_matches_order_independent \
+      "${parent_rules[$index]}" "${expected_hooks[$index]}" \
       || fail "$family $parent_chain isolation hooks are missing or out of order"
   done
   for line in "${parent_rules[@]}"; do
@@ -774,6 +827,27 @@ disable_existing_restart_policies() {
     || fail 'cannot disable Docker restart policies for existing teagram-demo containers'
 }
 
+remove_stopped_project_containers() {
+  local container_states container_id state extra
+  local -a containers=()
+  container_states=$(docker ps --all --format '{{.ID}} {{.State}}' \
+    --filter label=com.docker.compose.project=teagram-demo) \
+    || fail 'cannot inspect existing teagram-demo container states'
+  while IFS=' ' read -r container_id state extra; do
+    [[ -n $container_id ]] || continue
+    [[ -n $state && -z $extra ]] || fail 'Docker returned an invalid teagram-demo container state'
+    case $state in
+      exited|created|dead) containers+=("$container_id") ;;
+      running|paused|restarting) ;;
+      *) fail "Docker returned an unknown teagram-demo container state: $state" ;;
+    esac
+  done <<<"$container_states"
+  ((${#containers[@]} == 0)) && return 0
+  # Remove containers only; named volumes hold PostgreSQL data and server keys.
+  docker rm "${containers[@]}" >/dev/null \
+    || fail 'cannot remove stopped teagram-demo containers before Compose create'
+}
+
 stack_start() {
   require_root
   require_repo_path
@@ -787,6 +861,7 @@ stack_start_locked() {
   active_image_ref=$(active_release_image_ref) \
     || fail 'cannot read the validated active Lima release'
   disable_existing_restart_policies
+  remove_stopped_project_containers
   compose_stack "$active_image_ref" create --no-build \
     || fail 'cannot create Lima demo containers before applying their egress rules'
   apply_rules

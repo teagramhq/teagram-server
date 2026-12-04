@@ -17,6 +17,13 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import probe_tailnet_isolation  # noqa: E402
 
 
+DEMO_GATEWAY_TARGETS = (
+    ("lima-demo-backend-gateway", "198.18.130.128", 22),
+    ("lima-demo-egress-gateway", "198.18.132.128", 22),
+    ("lima-demo-edge-gateway", "198.18.133.128", 22),
+)
+
+
 class ProbeTailnetIsolationTests(unittest.TestCase):
     def test_lima_tailnet_target_is_the_live_charlie_peer(self) -> None:
         self.assertEqual(
@@ -24,14 +31,31 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
             ("tailnet", "100.80.148.123", 22),
         )
 
-    def test_demo_bridge_gateways_are_isolation_targets(self) -> None:
+    def test_demo_bridge_gateway_networks_are_discovered(self) -> None:
         self.assertEqual(
-            probe_tailnet_isolation.LIMA_DEMO_GATEWAY_TARGETS,
+            probe_tailnet_isolation.LIMA_DEMO_GATEWAY_NETWORKS,
             (
-                ("lima-demo-backend-gateway", "198.18.130.1", 22),
-                ("lima-demo-egress-gateway", "198.18.132.1", 22),
-                ("lima-demo-edge-gateway", "198.18.133.1", 22),
+                ("lima-demo-backend-gateway", "teagram-demo_backend"),
+                ("lima-demo-egress-gateway", "teagram-demo_egress"),
+                ("lima-demo-edge-gateway", "teagram-demo_edge"),
             ),
+        )
+        ipam_configurations = (
+            '[{"Subnet":"198.18.130.0/24","Gateway":"198.18.130.128"}]',
+            '[{"Subnet":"198.18.132.0/24","Gateway":"198.18.132.128"}]',
+            '[{"Subnet":"198.18.133.0/24","Gateway":"198.18.133.128"}]',
+        )
+        with mock.patch.object(
+            probe_tailnet_isolation,
+            "_one_line_command",
+            side_effect=ipam_configurations,
+        ) as command:
+            self.assertEqual(
+                probe_tailnet_isolation.lima_demo_gateway_targets(), DEMO_GATEWAY_TARGETS
+            )
+        self.assertEqual(
+            [call.args[0][-1] for call in command.call_args_list],
+            [network for _, network in probe_tailnet_isolation.LIMA_DEMO_GATEWAY_NETWORKS],
         )
 
     def test_lima_probe_targets_each_blocked_destination_class(self) -> None:
@@ -66,7 +90,9 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
             mock.patch.object(probe_tailnet_isolation, "siteverify_request") as siteverify,
             mock.patch.object(probe_tailnet_isolation, "probe_multicast_target") as multicast,
         ):
-            probe_tailnet_isolation.probe_lima_inside_network("10.0.0.1", host_targets)
+            probe_tailnet_isolation.probe_lima_inside_network(
+                "10.0.0.1", host_targets, demo_gateway_targets=DEMO_GATEWAY_TARGETS
+            )
 
         self.assertEqual(
             [call.args[0] for call in connect.call_args_list],
@@ -77,10 +103,7 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
                     for _, address, port in probe_tailnet_isolation.LIMA_BLOCKED_TARGETS
                 ],
                 ("10.0.0.1", 22),
-                *(
-                    (address, port)
-                    for _, address, port in probe_tailnet_isolation.LIMA_DEMO_GATEWAY_TARGETS
-                ),
+                *((address, port) for _, address, port in DEMO_GATEWAY_TARGETS),
                 ("10.0.0.2", 22),
                 ("100.100.0.3", 22),
             ],
@@ -114,6 +137,11 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
                 probe_tailnet_isolation,
                 "lima_demo_ipv6_enabled",
                 return_value=False,
+            ),
+            mock.patch.object(
+                probe_tailnet_isolation,
+                "lima_demo_gateway_targets",
+                return_value=DEMO_GATEWAY_TARGETS,
             ),
             mock.patch.object(
                 probe_tailnet_isolation,
@@ -162,6 +190,10 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
         self.assertEqual(
             run.call_args_list[0].kwargs["env"]["TEAGRAM_DEMO_IPV6_ENABLED"], "false"
         )
+        self.assertEqual(
+            run.call_args_list[0].kwargs["env"]["TEAGRAM_DEMO_GATEWAY_ADDRESSES"],
+            "198.18.130.128 198.18.132.128 198.18.133.128",
+        )
         self.assertEqual(multicast_command[:5], ["nsenter", "--target", "4321", "--net", "--"])
         self.assertEqual(multicast_command[-1], "--multicast-only")
         multicast_port = int(
@@ -193,8 +225,7 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
             [call.args for call in host_control.call_args_list],
             [
                 probe_tailnet_isolation.TAILNET_PEER,
-                ("lima-lan-gateway", "10.0.0.1", 22),
-                *probe_tailnet_isolation.LIMA_DEMO_GATEWAY_TARGETS,
+                *DEMO_GATEWAY_TARGETS,
             ],
         )
 
@@ -212,6 +243,11 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
             ),
             mock.patch.object(
                 probe_tailnet_isolation, "lima_demo_ipv6_enabled", return_value=False
+            ),
+            mock.patch.object(
+                probe_tailnet_isolation,
+                "lima_demo_gateway_targets",
+                return_value=DEMO_GATEWAY_TARGETS,
             ),
             mock.patch.object(
                 probe_tailnet_isolation,
@@ -451,8 +487,7 @@ COMMIT
     def test_host_control_timeout_fails_instead_of_proving_isolation(self) -> None:
         targets = (
             probe_tailnet_isolation.TAILNET_PEER,
-            ("lima-lan-gateway", "10.0.0.1", 22),
-            *probe_tailnet_isolation.LIMA_DEMO_GATEWAY_TARGETS,
+            *DEMO_GATEWAY_TARGETS,
         )
         for target in targets:
             with (

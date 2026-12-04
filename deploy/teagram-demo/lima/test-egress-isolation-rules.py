@@ -143,12 +143,20 @@ if operation == "-S":
     if chain not in firewall:
         missing_chain(chain)
     print(f"-N {chain}")
-    print(
-        "\n".join(
-            re.sub(r"(--comment )([^ ]+)", r'\1"\2"', rule)
-            for rule in firewall[chain]
-        )
-    )
+    listed_rules = [
+        re.sub(r"(--comment )([^ ]+)", r'\1"\2"', rule)
+        for rule in firewall[chain]
+    ]
+    if chain == "INPUT" and os.environ.get("TEAGRAM_TEST_CANONICALIZE_INPUT_HOOKS") == "1":
+        listed_rules = [
+            re.sub(
+                r"^(-A INPUT) -i (\S+) -s (\S+) (-j \S+)$",
+                r"\1 -s \3 -i \2 \4",
+                rule,
+            )
+            for rule in listed_rules
+        ]
+    print("\n".join(listed_rules))
 elif operation == "-C":
     chain = args[1]
     if chain not in firewall:
@@ -310,6 +318,7 @@ class EgressIsolationRuleTests(unittest.TestCase):
         listing_failure: str = "",
         docker_ready_after: int = 1,
         interleave_rule_change: bool = False,
+        canonicalize_input_hooks: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         path = os.pathsep.join((str(mock_bin), os.environ.get("PATH", "")))
         env = os.environ.copy()
@@ -321,6 +330,9 @@ class EgressIsolationRuleTests(unittest.TestCase):
                 "TEAGRAM_TEST_IPV6_NETWORKS": ",".join(ipv6_networks),
                 "TEAGRAM_TEST_LISTING_FAILURE": listing_failure,
                 "TEAGRAM_TEST_INTERLEAVE_RULE_CHANGE": "1" if interleave_rule_change else "0",
+                "TEAGRAM_TEST_CANONICALIZE_INPUT_HOOKS": (
+                    "1" if canonicalize_input_hooks else "0"
+                ),
                 "TEAGRAM_TEST_DOCKER_READY_AFTER": str(docker_ready_after),
                 "TEAGRAM_TEST_DOCKER_INFO_COUNT": str(
                     state_file.with_name("docker-info-count")
@@ -549,6 +561,36 @@ class EgressIsolationRuleTests(unittest.TestCase):
                         for rule in state[family][chain]
                     )
                 )
+
+    def test_input_hooks_accept_iptables_field_order_from_nf_tables_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            mock_bin, state_file = self._mock_firewall(directory)
+            initial_apply = self._run_firewall_mode(mock_bin, state_file, "apply-rules")
+            self.assertEqual(initial_apply.returncode, 0, initial_apply.stderr)
+            before = state_file.read_bytes()
+
+            canonicalized_apply = self._run_firewall_mode(
+                mock_bin,
+                state_file,
+                "apply-rules",
+                canonicalize_input_hooks=True,
+            )
+            self.assertEqual(canonicalized_apply.returncode, 0, canonicalized_apply.stderr)
+            self.assertEqual(
+                state_file.read_bytes(),
+                before,
+                "the installer should not rewrite correctly ordered INPUT hooks because "
+                "iptables listed -s before -i",
+            )
+
+            check = self._run_firewall_mode(
+                mock_bin,
+                state_file,
+                "check",
+                canonicalize_input_hooks=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr)
+            self.assertEqual(state_file.read_bytes(), before)
 
     def test_apply_waits_for_docker_api_before_inspecting_networks(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1965,6 +2007,9 @@ active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
 disable_existing_restart_policies() {
   printf '%s\n' disable-restart-policies >> "$TEAGRAM_TEST_STACK_LOG"
 }
+remove_stopped_project_containers() {
+  printf '%s\n' remove-stopped-containers >> "$TEAGRAM_TEST_STACK_LOG"
+}
 compose_stack() {
   local image_ref=$1
   shift
@@ -1999,6 +2044,7 @@ stack_start_locked
                 log.read_text(encoding="utf-8").splitlines(),
                 [
                     "disable-restart-policies",
+                    "remove-stopped-containers",
                     f"compose:{active_ref}:create --no-build",
                     "firewall",
                     f"compose:{active_ref}:ps --status running --services",
@@ -2013,6 +2059,7 @@ stack_start_locked
 source "$1"
 active_release_image_ref() { printf '\n'; }
 disable_existing_restart_policies() { :; }
+remove_stopped_project_containers() { printf 'remove-stopped-containers\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
 compose_stack() {
   printf 'compose:%s:%s\n' "${1:-}" "${*:2}" >> "$TEAGRAM_TEST_STACK_LOG"
 }
@@ -2039,12 +2086,59 @@ stack_start_locked
             self.assertEqual(
                 log.read_text(encoding="utf-8").splitlines(),
                 [
+                    "remove-stopped-containers",
                     "compose::create --no-build",
                     "firewall",
                     "render-haproxy",
                     "compose::up -d --no-build",
                     "activate-haproxy",
                     "remove-squid",
+                    "compose::up -d --no-build --remove-orphans",
+                ],
+            )
+
+    def test_stack_start_removes_stopped_project_containers_before_create(self) -> None:
+        shell = r'''
+source "$1"
+active_release_image_ref() { printf '\n'; }
+disable_existing_restart_policies() { printf 'disable-restart-policies\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
+docker() {
+  printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  if [[ $1 == ps ]]; then
+    printf 'old-postgres exited\nold-teagramd created\nrunning-edge running\n'
+  fi
+}
+compose_stack() { printf 'compose:%s:%s\n' "${1:-}" "${*:2}" >> "$TEAGRAM_TEST_STACK_LOG"; }
+apply_rules() { printf 'firewall\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
+prepare_lima_haproxy_runtime() { :; }
+activate_lima_haproxy_runtime() { :; }
+remove_legacy_squid_containers() { :; }
+stack_lock_release() { :; }
+stack_start_locked
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            log = pathlib.Path(directory) / "stack-start-stale-containers.log"
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-stack-start-stale-containers", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [
+                    "disable-restart-policies",
+                    "docker:ps --all --format {{.ID}} {{.State}} --filter "
+                    "label=com.docker.compose.project=teagram-demo",
+                    "docker:rm old-postgres old-teagramd",
+                    "compose::create --no-build",
+                    "firewall",
+                    "compose::up -d --no-build",
                     "compose::up -d --no-build --remove-orphans",
                 ],
             )
