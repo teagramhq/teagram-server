@@ -988,7 +988,7 @@ func (l *profileLocks) release() error {
 	claim, hold := l.claim, l.hold
 
 	if claim.discard || hold.discard {
-		if err := discardFileAssemblyConnection(conn); err != nil {
+		if err := discardFileAssemblyConnectionWithLockers(conn, claim.lockerForUse(), hold.lockerForUse()); err != nil {
 			return fmt.Errorf("profile upload locks: discard: %w", err)
 		}
 		return nil
@@ -1023,7 +1023,7 @@ func (l *profileLocks) release() error {
 	select {
 	case res := <-outcome:
 		if res.err != nil {
-			if closeErr := discardFileAssemblyConnection(conn); closeErr != nil {
+			if closeErr := discardFileAssemblyConnectionWithLockers(conn, claim.lockerForUse(), hold.lockerForUse()); closeErr != nil {
 				return fmt.Errorf("profile upload locks: unlock: %w; close: %w", res.err, closeErr)
 			}
 			return nil
@@ -1038,7 +1038,7 @@ func (l *profileLocks) release() error {
 		// Join the unlock before hijacking: pgx cancellation and this select race
 		// at the deadline, and Close must not run concurrently with a query.
 		<-outcome
-		if closeErr := discardFileAssemblyConnection(conn); closeErr != nil {
+		if closeErr := discardFileAssemblyConnectionWithLockers(conn, claim.lockerForUse(), hold.lockerForUse()); closeErr != nil {
 			return fmt.Errorf("profile upload locks: unlock timed out: %w; close: %w", unlockCtx.Err(), closeErr)
 		}
 		return nil

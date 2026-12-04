@@ -35,6 +35,324 @@ func testKey() []byte {
 	return key
 }
 
+func cleanupWriteTx(t *testing.T, tx *Tx) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("rollback write transaction during cleanup: %v", err)
+		}
+	})
+}
+
+func TestWriteGroupWaitsForBatchCommit(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "write-group.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE grouped_writes (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create grouped write table: %v", err)
+	}
+
+	first, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin first write: %v", err)
+	}
+	cleanupWriteTx(t, first)
+	if _, err := first.ExecContext(ctx, `INSERT INTO grouped_writes (id) VALUES (1)`); err != nil {
+		t.Fatalf("write first row: %v", err)
+	}
+
+	secondStarted := make(chan struct{})
+	secondResult := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	go func() {
+		close(secondStarted)
+		tx, err := db.BeginWriteTx(ctx)
+		secondResult <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	<-secondStarted
+	time.Sleep(10 * time.Millisecond)
+
+	firstCommit := make(chan error, 1)
+	go func() { firstCommit <- first.Commit() }()
+	second := <-secondResult
+	if second.err != nil {
+		t.Fatalf("begin second write: %v", second.err)
+	}
+	cleanupWriteTx(t, second.tx)
+	if _, err := second.tx.ExecContext(ctx, `INSERT INTO grouped_writes (id) VALUES (2)`); err != nil {
+		t.Fatalf("write second row: %v", err)
+	}
+
+	var visible int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM grouped_writes`).Scan(&visible); err != nil {
+		t.Fatalf("read before batch commit: %v", err)
+	}
+	if visible != 0 {
+		t.Fatalf("visible rows before the second caller commits = %d, want 0 until the batch COMMIT", visible)
+	}
+
+	if err := second.tx.Commit(); err != nil {
+		t.Fatalf("commit second write: %v", err)
+	}
+	if err := <-firstCommit; err != nil {
+		t.Fatalf("commit first write: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM grouped_writes`).Scan(&visible); err != nil {
+		t.Fatalf("read after batch commit: %v", err)
+	}
+	if visible != 2 {
+		t.Fatalf("visible rows after batch commit = %d, want 2", visible)
+	}
+}
+
+func TestWriteRowsCloseAfterTransactionCommitIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "rows-close-after-commit.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	tx, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin write transaction: %v", err)
+	}
+	cleanupWriteTx(t, tx)
+	rows, err := tx.QueryContext(ctx, `SELECT 1`)
+	if err != nil {
+		t.Fatalf("query from write transaction: %v", err)
+	}
+	if !rows.Next() {
+		t.Fatalf("write transaction query had no row: %v", rows.Err())
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit write transaction with open rows: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close rows after transaction commit: %v", err)
+	}
+}
+
+func TestWriteGroupRollsBackOnlyTheFailedCallerSavepoint(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "caller-savepoints.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE grouped_writes (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create grouped write table: %v", err)
+	}
+
+	first, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin first caller: %v", err)
+	}
+	cleanupWriteTx(t, first)
+	if _, err := first.ExecContext(ctx, `INSERT INTO grouped_writes (id) VALUES (1)`); err != nil {
+		t.Fatalf("write first caller: %v", err)
+	}
+
+	beginPending := func() <-chan struct {
+		tx  *Tx
+		err error
+	} {
+		result := make(chan struct {
+			tx  *Tx
+			err error
+		}, 1)
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			tx, err := db.BeginWriteTx(ctx)
+			result <- struct {
+				tx  *Tx
+				err error
+			}{tx: tx, err: err}
+		}()
+		<-started
+		return result
+	}
+	secondResult := beginPending()
+	thirdResult := beginPending()
+	time.Sleep(10 * time.Millisecond)
+	firstCommit := make(chan error, 1)
+	go func() { firstCommit <- first.Commit() }()
+
+	second := <-secondResult
+	if second.err != nil {
+		t.Fatalf("begin second caller: %v", second.err)
+	}
+	cleanupWriteTx(t, second.tx)
+	if _, err := second.tx.ExecContext(ctx, `INSERT INTO grouped_writes (id) VALUES (1)`); err == nil {
+		t.Fatal("second caller's duplicate insert succeeded")
+	}
+	if err := second.tx.Rollback(); err != nil {
+		t.Fatalf("rollback failed caller savepoint: %v", err)
+	}
+
+	third := <-thirdResult
+	if third.err != nil {
+		t.Fatalf("begin third caller: %v", third.err)
+	}
+	cleanupWriteTx(t, third.tx)
+	if _, err := third.tx.ExecContext(ctx, `INSERT INTO grouped_writes (id) VALUES (3)`); err != nil {
+		t.Fatalf("write third caller: %v", err)
+	}
+	thirdCommit := make(chan error, 1)
+	go func() { thirdCommit <- third.tx.Commit() }()
+	if err := <-firstCommit; err != nil {
+		t.Fatalf("commit first caller: %v", err)
+	}
+	if err := <-thirdCommit; err != nil {
+		t.Fatalf("commit third caller: %v", err)
+	}
+
+	rows, err := db.QueryContext(ctx, `SELECT id FROM grouped_writes ORDER BY id`)
+	if err != nil {
+		t.Fatalf("read committed callers: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := rows.Close(); err != nil {
+			t.Errorf("close committed caller rows during cleanup: %v", err)
+		}
+	})
+	var got []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan committed id: %v", err)
+		}
+		got = append(got, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate committed ids: %v", err)
+	}
+	if !reflect.DeepEqual(got, []int64{1, 3}) {
+		t.Fatalf("committed caller rows = %v, want [1 3]", got)
+	}
+}
+
+func TestWriteGroupFailedCommitFailsEveryCallerAndPublishesNoCommit(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "failed-group-commit.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	for _, query := range []string{
+		`CREATE TABLE parent (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE child (parent_id INTEGER NOT NULL REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)`,
+		`INSERT INTO parent (id) VALUES (1)`,
+	} {
+		if _, err := db.ExecContext(ctx, query); err != nil {
+			t.Fatalf("prepare deferred constraint fixture: %v", err)
+		}
+	}
+
+	first, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin first caller: %v", err)
+	}
+	cleanupWriteTx(t, first)
+	if _, err := first.ExecContext(ctx, `INSERT INTO child (parent_id) VALUES (99)`); err != nil {
+		t.Fatalf("write deferred invalid row: %v", err)
+	}
+	secondResult := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	secondStarted := make(chan struct{})
+	go func() {
+		close(secondStarted)
+		tx, err := db.BeginWriteTx(ctx)
+		secondResult <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	<-secondStarted
+	time.Sleep(10 * time.Millisecond)
+	firstCommit := make(chan error, 1)
+	go func() { firstCommit <- first.Commit() }()
+	second := <-secondResult
+	if second.err != nil {
+		t.Fatalf("begin second caller: %v", second.err)
+	}
+	cleanupWriteTx(t, second.tx)
+	if _, err := second.tx.ExecContext(ctx, `INSERT INTO child (parent_id) VALUES (1)`); err != nil {
+		t.Fatalf("write second caller row: %v", err)
+	}
+	secondCommit := make(chan error, 1)
+	go func() { secondCommit <- second.tx.Commit() }()
+	if err := <-firstCommit; err == nil {
+		t.Fatal("first caller reported success after the group's COMMIT failed")
+	}
+	if err := <-secondCommit; err == nil {
+		t.Fatal("second caller reported success after the group's COMMIT failed")
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM child`).Scan(&count); err != nil {
+		t.Fatalf("read after failed group: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("rows after failed group = %d, want 0", count)
+	}
+}
+
+func TestWriteClosureRejectsNestedWritePromptly(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "nested-write.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nested_writes (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create nested write table: %v", err)
+	}
+	err = db.WithWriteTx(ctx, func(writeCtx context.Context, tx *Tx) error {
+		if _, err := tx.ExecContext(writeCtx, `INSERT INTO nested_writes (id) VALUES (1)`); err != nil {
+			return err
+		}
+		nestedErr := db.WithWriteTx(writeCtx, func(context.Context, *Tx) error { return nil })
+		if !errors.Is(nestedErr, ErrNestedWrite) {
+			return fmt.Errorf("nested write error = %w, want %w", nestedErr, ErrNestedWrite)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("complete outer write: %v", err)
+	}
+}
+
 func TestOpenRejectsMissingOrWrongLengthKey(t *testing.T) {
 	for _, test := range []struct {
 		name string

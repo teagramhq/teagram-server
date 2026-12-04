@@ -837,7 +837,12 @@ func (c *fileAssemblyClaim) unlock(ctx context.Context, conn *pgx.Conn) (bool, e
 	return c.lockerForUse().SessionUnlock(ctx, conn, c.key)
 }
 
-func discardFileAssemblyConnection(conn PoolConn) error {
+func discardFileAssemblyConnectionWithLockers(conn PoolConn, lockers ...Locker) error {
+	for _, locker := range lockers {
+		if releaser, ok := locker.(interface{ ReleaseSessionLocks(DBTX) }); ok {
+			releaser.ReleaseSessionLocks(conn)
+		}
+	}
 	raw := conn.Hijack()
 	ctx, cancel := context.WithTimeout(context.Background(), assemblyClaimUnlockTimeout)
 	defer cancel()
@@ -848,7 +853,7 @@ func (c *fileAssemblyClaim) discardConnection(conn PoolConn) error {
 	if c.discardHook != nil {
 		c.discardHook()
 	}
-	return discardFileAssemblyConnection(conn)
+	return discardFileAssemblyConnectionWithLockers(conn, c.lockerForUse())
 }
 
 // release unlocks the session claim before returning the connection to the

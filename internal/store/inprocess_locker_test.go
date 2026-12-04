@@ -1,0 +1,147 @@
+//nolint:testpackage // verify that the store's SQLite adapter marker is enforced.
+package store
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/teagramhq/teagram-server/internal/store/sqlite"
+)
+
+type lockerTestDBTX struct{ id int }
+
+func (*lockerTestDBTX) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+
+func (*lockerTestDBTX) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return nil, errors.New("unexpected locker test query")
+}
+func (*lockerTestDBTX) QueryRow(context.Context, string, ...any) pgx.Row { return nil }
+
+func TestInProcessLockerSessionLocksAndTryLockShareKeys(t *testing.T) {
+	ctx := context.Background()
+	locker := NewInProcessLocker()
+	firstSession := &lockerTestDBTX{id: 1}
+	secondSession := &lockerTestDBTX{id: 2}
+
+	if err := locker.SessionLock(ctx, firstSession, 42); err != nil {
+		t.Fatalf("take first session lock: %v", err)
+	}
+	if acquired, err := locker.TrySessionLock(ctx, secondSession, 42); err != nil || acquired {
+		t.Fatalf("try same key on second session = %t, %v; want false", acquired, err)
+	}
+	if acquired, err := locker.TrySessionLock(ctx, firstSession, 42); err != nil || !acquired {
+		t.Fatalf("re-enter same session lock = %t, %v; want true", acquired, err)
+	}
+	if released, err := locker.SessionUnlock(ctx, secondSession, 42); err != nil || released {
+		t.Fatalf("unlock from second session = %t, %v; want false", released, err)
+	}
+	for range 2 {
+		if released, err := locker.SessionUnlock(ctx, firstSession, 42); err != nil || !released {
+			t.Fatalf("unlock from first session = %t, %v; want true", released, err)
+		}
+	}
+	if acquired, err := locker.TrySessionLock(ctx, secondSession, 42); err != nil || !acquired {
+		t.Fatalf("try released key from second session = %t, %v; want true", acquired, err)
+	}
+	if released, err := locker.SessionUnlock(ctx, secondSession, 42); err != nil || !released {
+		t.Fatalf("release second session lock = %t, %v; want true", released, err)
+	}
+}
+
+func TestInProcessLockerWaitHonorsContextCancellation(t *testing.T) {
+	locker := NewInProcessLocker()
+	firstSession := &lockerTestDBTX{id: 1}
+	secondSession := &lockerTestDBTX{id: 2}
+	if err := locker.SessionLock(context.Background(), firstSession, 7); err != nil {
+		t.Fatalf("take first session lock: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if err := locker.SessionLock(ctx, secondSession, 7); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wait for held session lock = %v, want deadline exceeded", err)
+	}
+	if released, err := locker.SessionUnlock(context.Background(), firstSession, 7); err != nil || !released {
+		t.Fatalf("release first session lock = %t, %v; want true", released, err)
+	}
+}
+
+func TestInProcessLockerBlockingLockWaitsForUnlock(t *testing.T) {
+	locker := NewInProcessLocker()
+	firstSession := &lockerTestDBTX{id: 1}
+	secondSession := &lockerTestDBTX{id: 2}
+	if err := locker.SessionLock(context.Background(), firstSession, 8); err != nil {
+		t.Fatalf("take first session lock: %v", err)
+	}
+
+	locked := make(chan error, 1)
+	go func() { locked <- locker.SessionLock(context.Background(), secondSession, 8) }()
+	time.Sleep(10 * time.Millisecond)
+	select {
+	case err := <-locked:
+		t.Fatalf("second session lock returned before release: %v", err)
+	default:
+	}
+	if released, err := locker.SessionUnlock(context.Background(), firstSession, 8); err != nil || !released {
+		t.Fatalf("release first session lock = %t, %v; want true", released, err)
+	}
+	select {
+	case err := <-locked:
+		if err != nil {
+			t.Fatalf("waiting session lock: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiting session lock was not released")
+	}
+	if released, err := locker.SessionUnlock(context.Background(), secondSession, 8); err != nil || !released {
+		t.Fatalf("release second session lock = %t, %v; want true", released, err)
+	}
+}
+
+func TestInProcessLockerReleasesLocksForDiscardedSession(t *testing.T) {
+	locker := NewInProcessLocker()
+	firstSession := &lockerTestDBTX{id: 1}
+	secondSession := &lockerTestDBTX{id: 2}
+	for _, key := range []int64{9, 10} {
+		if err := locker.SessionLock(context.Background(), firstSession, key); err != nil {
+			t.Fatalf("take session lock %d: %v", key, err)
+		}
+	}
+	locker.ReleaseSessionLocks(firstSession)
+	for _, key := range []int64{9, 10} {
+		if acquired, err := locker.TrySessionLock(context.Background(), secondSession, key); err != nil || !acquired {
+			t.Fatalf("take released session lock %d = %t, %v; want true", key, acquired, err)
+		}
+		if released, err := locker.SessionUnlock(context.Background(), secondSession, key); err != nil || !released {
+			t.Fatalf("release session lock %d = %t, %v; want true", key, released, err)
+		}
+	}
+}
+
+func TestInProcessLockerRejectsSessionLockInsideSQLiteWrite(t *testing.T) {
+	database, err := sqlite.Open(t.TempDir()+"/lock-order.db", bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	locker := NewInProcessLocker()
+	ctx := context.Background()
+	err = database.WithWriteTx(ctx, func(writeCtx context.Context, tx *sqlite.Tx) error {
+		return locker.SessionLock(writeCtx, &sqliteSmokeTx{tx: tx}, 11)
+	})
+	if !errors.Is(err, ErrSessionLockInsideSQLiteWrite) {
+		t.Fatalf("lock taken inside SQLite write = %v, want %v", err, ErrSessionLockInsideSQLiteWrite)
+	}
+}
