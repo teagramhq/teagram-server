@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import zipfile
 from unittest import mock
 
 import prune_go_build_cache
+import restore_go_build_cache_mtimes
 
 
 WORKFLOW = Path(__file__).parents[1] / "workflows" / "ci.yml"
@@ -291,6 +293,210 @@ class ActionsCachePolicyTests(unittest.TestCase):
             )
             self.assertEqual(restored_trim_file.read_text(encoding="ascii"), "1700000123")
             self.assertEqual(restored_trim_file.stat().st_mtime_ns, touched_mtime_ns)
+
+    def test_go_build_cache_mtime_restore_rejects_unsafe_paths(self) -> None:
+        scripts = Path(__file__).parent
+        restore_script = scripts / "restore_go_build_cache_mtimes.py"
+        baseline_mtime_ns = 1_700_000_000_123_456_789
+        restored_mtime = "1800000000.0000000000"
+
+        def prepare(root: Path) -> tuple[Path, Path, Path, Path]:
+            cache = root / "cache" / "go-build"
+            sentinel = cache / "00" / "sentinel"
+            sentinel.parent.mkdir(parents=True)
+            sentinel.write_bytes(b"unchanged cache entry")
+            os.utime(sentinel, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            mtime_manifest = root / "mtimes.tsv"
+            trim_state_manifest = root / "trim-state.txt"
+            trim_state_manifest.write_text("unchanged\n", encoding="ascii")
+            return cache, sentinel, mtime_manifest, trim_state_manifest
+
+        def run_restore(
+            cache: Path, mtime_manifest: Path, trim_state_manifest: Path
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [
+                    "python3",
+                    str(restore_script),
+                    str(cache),
+                    "--mtime-manifests",
+                    str(mtime_manifest),
+                    "--trim-state-manifests",
+                    str(trim_state_manifest),
+                ],
+                capture_output=True,
+                text=True,
+            )
+
+        def assert_rejected_without_changes(
+            result: subprocess.CompletedProcess[str],
+            sentinel: Path,
+            outside_targets: tuple[Path, ...] = (),
+        ) -> None:
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(sentinel.stat().st_mtime_ns, baseline_mtime_ns)
+            for target in outside_targets:
+                self.assertEqual(target.stat().st_mtime_ns, baseline_mtime_ns)
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-invalid-path-") as temporary:
+            root = Path(temporary)
+            cache, sentinel, mtime_manifest, trim_state_manifest = prepare(root)
+            invalid_paths = (
+                ("parent traversal", "../outside"),
+                ("empty path", ""),
+                ("empty path component", "00//sentinel"),
+                ("dot path component", "00/./sentinel"),
+            )
+            for name, relative_path in invalid_paths:
+                with self.subTest(path_guard=name):
+                    mtime_manifest.write_text(
+                        f"{relative_path}\t{restored_mtime}\n", encoding="ascii"
+                    )
+                    assert_rejected_without_changes(
+                        run_restore(cache, mtime_manifest, trim_state_manifest),
+                        sentinel,
+                    )
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-symlink-") as temporary:
+            root = Path(temporary)
+            cache, sentinel, mtime_manifest, trim_state_manifest = prepare(root)
+            outside_file = root / "outside-entry"
+            outside_file.write_bytes(b"outside cache")
+            os.utime(outside_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            cache_symlink = cache / "00" / "link"
+            cache_symlink.symlink_to(outside_file)
+            os.utime(
+                cache_symlink,
+                ns=(baseline_mtime_ns, baseline_mtime_ns),
+                follow_symlinks=False,
+            )
+            mtime_manifest.write_text(
+                f"00/link\t{restored_mtime}\n", encoding="ascii"
+            )
+
+            assert_rejected_without_changes(
+                run_restore(cache, mtime_manifest, trim_state_manifest),
+                sentinel,
+                (outside_file,),
+            )
+            self.assertEqual(
+                os.stat(cache_symlink, follow_symlinks=False).st_mtime_ns,
+                baseline_mtime_ns,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-escape-") as temporary:
+            root = Path(temporary)
+            cache, sentinel, mtime_manifest, trim_state_manifest = prepare(root)
+            outside_dir = root / "outside"
+            outside_dir.mkdir()
+            outside_file = outside_dir / "entry"
+            outside_file.write_bytes(b"outside cache")
+            os.utime(outside_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            (cache / "00" / "linked-dir").symlink_to(
+                outside_dir, target_is_directory=True
+            )
+            mtime_manifest.write_text(
+                f"00/linked-dir/entry\t{restored_mtime}\n", encoding="ascii"
+            )
+
+            assert_rejected_without_changes(
+                run_restore(cache, mtime_manifest, trim_state_manifest),
+                sentinel,
+                (outside_file,),
+            )
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-trim-symlink-") as temporary:
+            root = Path(temporary)
+            cache, sentinel, mtime_manifest, trim_state_manifest = prepare(root)
+            outside_file = root / "outside-trim"
+            outside_file.write_text("1700000000", encoding="ascii")
+            os.utime(outside_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            trim_symlink = cache / "trim.txt"
+            trim_symlink.symlink_to(outside_file)
+            os.utime(
+                trim_symlink,
+                ns=(baseline_mtime_ns, baseline_mtime_ns),
+                follow_symlinks=False,
+            )
+            mtime_manifest.write_text(
+                f"00/sentinel\t{restored_mtime}\n", encoding="ascii"
+            )
+            trim_state_manifest.write_text("1800000000\n", encoding="ascii")
+
+            assert_rejected_without_changes(
+                run_restore(cache, mtime_manifest, trim_state_manifest),
+                sentinel,
+                (outside_file,),
+            )
+            self.assertEqual(
+                os.stat(trim_symlink, follow_symlinks=False).st_mtime_ns,
+                baseline_mtime_ns,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-trim-type-") as temporary:
+            root = Path(temporary)
+            cache, sentinel, mtime_manifest, trim_state_manifest = prepare(root)
+            trim_dir = cache / "trim.txt"
+            trim_dir.mkdir()
+            os.utime(trim_dir, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            mtime_manifest.write_text(
+                f"00/sentinel\t{restored_mtime}\n", encoding="ascii"
+            )
+            trim_state_manifest.write_text("1800000000\n", encoding="ascii")
+
+            result = run_restore(cache, mtime_manifest, trim_state_manifest)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("trim state path is not a regular file", result.stderr)
+            self.assertEqual(sentinel.stat().st_mtime_ns, baseline_mtime_ns)
+            self.assertEqual(trim_dir.stat().st_mtime_ns, baseline_mtime_ns)
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-trim-escape-") as temporary:
+            root = Path(temporary)
+            cache, sentinel, mtime_manifest, trim_state_manifest = prepare(root)
+            trim_file = cache / "trim.txt"
+            trim_file.write_text("1700000000", encoding="ascii")
+            os.utime(trim_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            outside_file = root / "outside-trim"
+            outside_file.write_text("1700000000", encoding="ascii")
+            os.utime(outside_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            mtime_manifest.write_text(
+                f"00/sentinel\t{restored_mtime}\n", encoding="ascii"
+            )
+            trim_state_manifest.write_text("1800000000\n", encoding="ascii")
+
+            cache_root = cache.resolve()
+            resolved_trim_file = cache_root / "trim.txt"
+            resolved_outside_file = outside_file.resolve()
+            real_resolve = Path.resolve
+
+            def resolve_trim_outside_cache(
+                path: Path, *args: object, **kwargs: object
+            ) -> Path:
+                if path == resolved_trim_file:
+                    return resolved_outside_file
+                return real_resolve(path, *args, **kwargs)
+
+            arguments = [
+                str(restore_script),
+                str(cache),
+                "--mtime-manifests",
+                str(mtime_manifest),
+                "--trim-state-manifests",
+                str(trim_state_manifest),
+            ]
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(Path, "resolve", new=resolve_trim_outside_cache),
+                mock.patch("sys.argv", arguments),
+                mock.patch("sys.stderr", stderr),
+            ):
+                result = restore_go_build_cache_mtimes.main()
+
+            self.assertEqual(result, 1)
+            self.assertIn("trim state path escapes Go build cache", stderr.getvalue())
+            self.assertEqual(sentinel.stat().st_mtime_ns, baseline_mtime_ns)
+            self.assertEqual(trim_file.stat().st_mtime_ns, baseline_mtime_ns)
+            self.assertEqual(outside_file.stat().st_mtime_ns, baseline_mtime_ns)
 
     def test_go_build_cache_empty_delta_archives_only_root_and_keeps_baseline(self) -> None:
         scripts = Path(__file__).parent
