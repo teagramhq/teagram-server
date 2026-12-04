@@ -737,16 +737,14 @@ activate_lima_haproxy_runtime() {
         --wait --wait-timeout 120 haproxy \
         || fail 'Lima HAProxy did not become healthy with the rendered configuration'
     else
-      compose_stack "$active_image_ref" run --rm --no-deps haproxy \
-        haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg \
+      demo_validate_lima_haproxy_config \
         || fail 'rendered Lima HAProxy configuration failed validation'
       compose_stack "$active_image_ref" up -d --no-build --no-deps --force-recreate \
         --wait --wait-timeout 120 haproxy \
         || fail 'Lima HAProxy did not activate the rendered configuration'
     fi
   else
-    compose_stack "$active_image_ref" run --rm --no-deps haproxy \
-      haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg \
+    demo_validate_lima_haproxy_config \
       || fail 'rendered Lima HAProxy configuration failed validation'
     compose_stack "$active_image_ref" up -d --no-build --no-deps --force-recreate \
       --wait --wait-timeout 120 haproxy \

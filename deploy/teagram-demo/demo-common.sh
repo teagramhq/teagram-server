@@ -1822,6 +1822,35 @@ demo_prepare_haproxy_runtime() {
     "$DEMO_DEPLOY_TARGET"
 }
 
+demo_validate_lima_haproxy_config() {
+  local compose_config image_ref platform config_dir="$DEMO_STATE_DIR/haproxy-config"
+  [[ "$DEMO_DEPLOY_TARGET" == lima ]] || {
+    demo_fail 'isolated HAProxy validation is only supported for the Lima deployment'
+    return 1
+  }
+  [[ -d "$config_dir" && ! -L "$config_dir" &&
+    -f "$config_dir/haproxy.cfg" && ! -L "$config_dir/haproxy.cfg" ]] || {
+    demo_fail 'rendered Lima HAProxy configuration is missing or unsafe'
+    return 1
+  }
+  if ! compose_config=$(demo_compose config --format json); then
+    demo_fail 'Lima HAProxy image could not be resolved from Compose'
+    return 1
+  fi
+  if ! image_ref=$(jq -er '.services.haproxy.image | select(type == "string" and length > 0)' <<<"$compose_config"); then
+    demo_fail 'Lima HAProxy image is missing from Compose configuration'
+    return 1
+  fi
+  if ! platform=$(jq -er '.services.haproxy.platform | select(type == "string" and length > 0)' <<<"$compose_config"); then
+    demo_fail 'Lima HAProxy platform is missing from Compose configuration'
+    return 1
+  fi
+  docker run --rm --platform "$platform" --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges:true \
+    --mount "type=bind,source=$config_dir,target=/usr/local/etc/haproxy,readonly" \
+    "$image_ref" haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg
+}
+
 demo_haproxy_control() {
   python3 "$DEMO_SCRIPT_DIR/haproxy-control.py" \
     --socket "$DEMO_STATE_DIR/haproxy-run/admin.sock" "$@"

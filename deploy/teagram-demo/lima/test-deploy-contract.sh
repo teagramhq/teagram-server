@@ -1047,6 +1047,8 @@ HAPROXY_FUNCTION="$TMP_DIR/lima-haproxy-function.sh"
 sed -n '/^lima_reload_haproxy_config() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$HAPROXY_FUNCTION"
 HAPROXY_RESTORE_FUNCTION="$TMP_DIR/lima-haproxy-restore-function.sh"
 sed -n '/^lima_restore_haproxy_config() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$HAPROXY_RESTORE_FUNCTION"
+HAPROXY_VALIDATE_FUNCTION="$TMP_DIR/lima-haproxy-validate-function.sh"
+sed -n '/^demo_validate_lima_haproxy_config() {$/,/^}/p' "$SCRIPT_DIR/../demo-common.sh" > "$HAPROXY_VALIDATE_FUNCTION"
 cat > "$TMP_DIR/lima-success-regression.sh" <<'BASH'
 set -Eeuo pipefail
 source "$ROLLOUT_FUNCTION"
@@ -1337,7 +1339,9 @@ fi
 cat > "$TMP_DIR/lima-haproxy-restore-regression.sh" <<'BASH'
 set -Eeuo pipefail
 source "$RESTORE_FUNCTION"
+source "$VALIDATE_FUNCTION"
 DEMO_STATE_DIR=$RESTORE_ROOT/state
+DEMO_DEPLOY_TARGET=lima
 BACKUP_DIR=$RESTORE_ROOT/backup
 PREV_IMAGE_REF=previous-image
 HAPROXY_CONFIG_BACKUP_READY=1
@@ -1346,6 +1350,13 @@ install() {
   command install "$@"
 }
 demo_fail() { printf '%s\n' "$1" >&2; return 1; }
+demo_compose() { printf '{"services":{"haproxy":{"image":"haproxy:test","platform":"linux/amd64"}}}\n'; }
+docker() {
+  printf 'docker %s\n' "$*" >> "$RESTORE_LOG"
+  [[ "$RESTORE_LIVE_HAPROXY" == running-at-198.18.130.2 &&
+    "$1" == run && "$*" == *'--platform linux/amd64'* &&
+    "$*" == *'--network none'* && "$*" == *'haproxy:test'* ]]
+}
 lima_compose() { printf 'compose %s %s\n' "$1" "${*:2}" >> "$RESTORE_LOG"; }
 lima_restore_haproxy_config
 cmp -s "$BACKUP_DIR/haproxy.cfg" "$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
@@ -1357,9 +1368,10 @@ printf 'previous-haproxy-config\n' > "$RESTORE_ROOT/backup/haproxy.cfg"
 printf 'candidate-haproxy-config\n' > "$RESTORE_ROOT/state/haproxy-config/haproxy.cfg"
 sha256sum -- "$RESTORE_ROOT/backup/haproxy.cfg" > "$RESTORE_ROOT/backup/haproxy.cfg.sha256"
 RESTORE_LOG="$TMP_DIR/haproxy-restore.log"
-if RESTORE_FUNCTION="$HAPROXY_RESTORE_FUNCTION" RESTORE_ROOT="$RESTORE_ROOT" \
-  RESTORE_LOG="$RESTORE_LOG" bash "$TMP_DIR/lima-haproxy-restore-regression.sh"; then
-  if grep -Fq 'compose previous-image run --rm --no-deps haproxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg' "$RESTORE_LOG" \
+if RESTORE_FUNCTION="$HAPROXY_RESTORE_FUNCTION" VALIDATE_FUNCTION="$HAPROXY_VALIDATE_FUNCTION" \
+  RESTORE_ROOT="$RESTORE_ROOT" RESTORE_LOG="$RESTORE_LOG" \
+  RESTORE_LIVE_HAPROXY=running-at-198.18.130.2 bash "$TMP_DIR/lima-haproxy-restore-regression.sh"; then
+  if grep -Fq 'docker run --rm --platform linux/amd64 --network none --read-only --cap-drop ALL' "$RESTORE_LOG" \
     && grep -Fq 'compose previous-image up -d --no-deps --force-recreate --wait --wait-timeout 120 haproxy' "$RESTORE_LOG" \
     && [[ $(sha256sum "$RESTORE_ROOT/state/haproxy-config/haproxy.cfg" | cut -d' ' -f1) == \
       $(sha256sum "$RESTORE_ROOT/backup/haproxy.cfg" | cut -d' ' -f1) ]]; then

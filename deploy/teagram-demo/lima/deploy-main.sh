@@ -113,8 +113,7 @@ lima_restore_haproxy_config() {
     return 1
   }
   export TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
-  lima_compose "$PREV_IMAGE_REF" run --rm --no-deps haproxy \
-    haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg || {
+  demo_validate_lima_haproxy_config || {
     demo_fail 'previous Lima HAProxy configuration failed validation during rollback'
     return 1
   }

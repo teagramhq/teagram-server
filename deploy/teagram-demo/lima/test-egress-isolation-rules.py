@@ -1428,6 +1428,9 @@ compose_stack() {
     TEAGRAM_TEST_RUNNING_HASH=$TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
   fi
 }
+demo_validate_lima_haproxy_config() {
+  printf 'docker:run --rm --network none haproxy-config-check\n' >> "$TEAGRAM_TEST_STACK_LOG"
+}
 docker() {
   printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_STACK_LOG"
   if [[ "$1" == ps && "$*" == *"com.docker.compose.service=haproxy"* ]]; then
@@ -1478,7 +1481,7 @@ stack_reconcile_locked
             render_line = calls.index("render-haproxy")
             validate_line = next(
                 index for index, line in enumerate(calls)
-                if "run --rm --no-deps haproxy haproxy -c" in line
+                if line == "docker:run --rm --network none haproxy-config-check"
             )
             recreate_line = next(
                 index for index, line in enumerate(calls)
@@ -1489,6 +1492,53 @@ stack_reconcile_locked
             self.assertLess(validate_line, recreate_line)
             self.assertLess(recreate_line, remove_line)
             self.assertEqual(calls[-1], "docker:rm --force legacy-squid")
+
+    def test_isolated_haproxy_validation_does_not_claim_live_service_ip(self) -> None:
+        common = SCRIPT.parent.parent / "demo-common.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            state = root / "state"
+            config_dir = state / "haproxy-config"
+            config_dir.mkdir(parents=True)
+            (config_dir / "haproxy.cfg").write_text("global\n", encoding="utf-8")
+            log = root / "validation.log"
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_COMMON"] = str(common)
+            env["TEAGRAM_TEST_STATE"] = str(state)
+            env["TEAGRAM_TEST_LOG"] = str(log)
+            env["TEAGRAM_TEST_LIVE_HAPROXY"] = "running-at-198.18.130.2"
+            shell = r'''
+source "$TEAGRAM_TEST_COMMON"
+DEMO_DEPLOY_TARGET=lima
+DEMO_STATE_DIR=$TEAGRAM_TEST_STATE
+DEMO_REPO_ROOT=/repo
+demo_compose() {
+  printf '%s\n' '{"services":{"haproxy":{"image":"haproxy:test","platform":"linux/amd64"}}}'
+}
+docker() {
+  printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_LOG"
+  [[ "$TEAGRAM_TEST_LIVE_HAPROXY" == running-at-198.18.130.2 &&
+    "$1" == run && "$*" == *'--platform linux/amd64'* &&
+    "$*" == *'--network none'* && "$*" == *'haproxy:test'* ]]
+}
+demo_validate_lima_haproxy_config
+'''
+            result = subprocess.run(
+                ["bash", "-c", shell],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            call = log.read_text(encoding="utf-8").strip()
+            self.assertIn("--platform linux/amd64", call)
+            self.assertIn("--network none", call)
+            self.assertIn("--mount type=bind,source=", call)
+            self.assertIn("target=/usr/local/etc/haproxy,readonly", call)
+            self.assertIn("haproxy:test haproxy -c", call)
+            self.assertNotIn("--ip", call)
+            self.assertNotIn("docker compose run", call)
 
     def test_stack_reconciler_recovers_missing_services_and_leaves_migrate_stopped(
         self,
