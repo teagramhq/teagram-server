@@ -1,8 +1,10 @@
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -290,7 +292,8 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 check=True,
             )
             self.assertIn(
-                f"00/{action_id}-a\t1700000123.4567890000\tf\n",
+                f"00/{action_id}-a\t1700000123.4567890000\tf\t"
+                f"{hashlib.sha256(restored_action_index.read_bytes()).hexdigest()}\n",
                 second_run_baseline.read_text(encoding="utf-8"),
             )
             restored_index = restored_action_index.read_text(encoding="ascii").split()
@@ -298,6 +301,150 @@ class ActionsCachePolicyTests(unittest.TestCase):
             self.assertEqual(restored_output_id, new_output_id)
             self.assertEqual(
                 (second_run_shard / f"{restored_output_id}-d").read_bytes(),
+                new_payload,
+            )
+
+    def test_go_build_cache_later_hit_cannot_replace_rewritten_action_index(self) -> None:
+        scripts = Path(__file__).parent
+        action_id = "d" * 64
+        old_output_id = "e" * 64
+        new_output_id = "f" * 64
+        old_payload = b"previous action output"
+        new_payload = b"rebuilt action output"
+        baseline_mtime_ns = 1_700_000_000_123_456_789
+        rewritten_mtime_ns = 1_700_000_123_456_789_000
+        hit_mtime_ns = 1_700_000_124_456_789_000
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-index-workers-") as temporary:
+            root = Path(temporary)
+            baseline_cache = root / "baseline" / "go-build"
+            baseline_shard = baseline_cache / "00"
+            baseline_shard.mkdir(parents=True)
+            baseline_index = baseline_shard / f"{action_id}-a"
+            old_payload_path = baseline_shard / f"{old_output_id}-d"
+            old_index_content = f"v1 {action_id} {old_output_id} {len(old_payload)} 1\n"
+            baseline_index.write_text(old_index_content, encoding="ascii")
+            old_payload_path.write_bytes(old_payload)
+            os.utime(baseline_index, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(old_payload_path, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(baseline_shard, ns=(baseline_mtime_ns, baseline_mtime_ns))
+
+            workers = root / "go-build-cache"
+            worker_caches = {
+                "build-linux-amd64": workers / "build-linux-amd64" / "go-build",
+                "test-go-fleet-cap": workers / "test-go-fleet-cap" / "go-build",
+            }
+            baselines: dict[str, Path] = {}
+            archives: dict[str, Path] = {}
+            mtime_manifests: list[Path] = []
+            trim_state_manifests: list[Path] = []
+            for worker, cache in worker_caches.items():
+                cache.parent.mkdir(parents=True)
+                shutil.copytree(baseline_cache, cache)
+                baseline_manifest = root / f"{worker}-baseline.tsv"
+                baselines[worker] = baseline_manifest
+                subprocess.run(
+                    [
+                        "bash",
+                        str(scripts / "snapshot_go_build_cache.sh"),
+                        str(cache),
+                        str(baseline_manifest),
+                    ],
+                    check=True,
+                )
+
+            baseline_rows = [
+                line.split("\t")
+                for line in baselines["build-linux-amd64"].read_text(
+                    encoding="utf-8"
+                ).splitlines()
+            ]
+            index_row = next(row for row in baseline_rows if row[0].endswith("-a"))
+            payload_row = next(row for row in baseline_rows if row[0].endswith("-d"))
+            self.assertEqual(
+                index_row[3], hashlib.sha256(old_index_content.encode("ascii")).hexdigest()
+            )
+            self.assertEqual(payload_row[3], "")
+
+            rewriter_cache = worker_caches["build-linux-amd64"]
+            rewriter_shard = rewriter_cache / "00"
+            (rewriter_shard / f"{action_id}-a").write_text(
+                f"v1 {action_id} {new_output_id} {len(new_payload)} 2\n",
+                encoding="ascii",
+            )
+            (rewriter_shard / f"{new_output_id}-d").write_bytes(new_payload)
+            os.utime(
+                rewriter_shard / f"{action_id}-a",
+                ns=(rewritten_mtime_ns, rewritten_mtime_ns),
+            )
+
+            hitter_cache = worker_caches["test-go-fleet-cap"]
+            hitter_shard = hitter_cache / "00"
+            os.utime(
+                hitter_shard / f"{action_id}-a",
+                ns=(hit_mtime_ns, hit_mtime_ns),
+            )
+            os.utime(
+                hitter_shard / f"{old_output_id}-d",
+                ns=(hit_mtime_ns, hit_mtime_ns),
+            )
+
+            for worker, cache in worker_caches.items():
+                archive_dir = workers / worker
+                archive = archive_dir / "go-build-cache.tar"
+                mtime_manifest = archive_dir / "go-build-cache-mtimes.tsv"
+                trim_state = archive_dir / "go-build-cache-trim-state.txt"
+                archives[worker] = archive
+                mtime_manifests.append(mtime_manifest)
+                trim_state_manifests.append(trim_state)
+                subprocess.run(
+                    [
+                        "bash",
+                        str(scripts / "archive_go_build_cache_delta.sh"),
+                        str(cache),
+                        str(baselines[worker]),
+                        str(archive),
+                        str(mtime_manifest),
+                        str(trim_state),
+                    ],
+                    check=True,
+                )
+
+            hitter_listing = subprocess.run(
+                ["tar", "-tf", str(archives["test-go-fleet-cap"])],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.splitlines()
+            self.assertNotIn(f"go-build/00/{action_id}-a", hitter_listing)
+
+            merged = root / "merged"
+            merged_cache = merged / "go-build"
+            shutil.copytree(baseline_cache, merged_cache)
+            for worker in sorted(archives):
+                subprocess.run(
+                    ["tar", "-xf", str(archives[worker]), "-C", str(merged)],
+                    check=True,
+                )
+            subprocess.run(
+                [
+                    "python3",
+                    str(scripts / "restore_go_build_cache_mtimes.py"),
+                    str(merged_cache),
+                    "--mtime-manifests",
+                    *(str(path) for path in mtime_manifests),
+                    "--trim-state-manifests",
+                    *(str(path) for path in trim_state_manifests),
+                ],
+                check=True,
+            )
+
+            merged_index = (merged_cache / "00" / f"{action_id}-a").read_text(
+                encoding="ascii"
+            ).split()
+            self.assertEqual(merged_index[2], new_output_id)
+            self.assertEqual(
+                (merged_cache / "00" / f"{new_output_id}-d").read_bytes(),
                 new_payload,
             )
 

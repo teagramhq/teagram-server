@@ -22,12 +22,15 @@ fi
 
 cache_parent=$(dirname "$cache_dir")
 cache_name=$(basename "$cache_dir")
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 temporary_dir=$(mktemp -d)
 trap 'rm -rf -- "$temporary_dir"' EXIT
 
 LC_ALL=C find "$cache_dir" -mindepth 1 \( -type f -o -type d \) \
   -printf '%P\t%T@\t%y\n' \
-  | LC_ALL=C sort -t $'\t' -k1,1 > "$temporary_dir/current.tsv"
+  | LC_ALL=C sort -t $'\t' -k1,1 > "$temporary_dir/current-entries.tsv"
+python3 "$script_dir/go_build_cache_index_hashes.py" \
+  "$cache_dir" "$temporary_dir/current-entries.tsv" "$temporary_dir/current.tsv"
 awk -F '\t' '$3 == "f" { print $1 }' "$baseline" > "$temporary_dir/baseline.list"
 awk -F '\t' '$3 == "f" { print $1 }' "$temporary_dir/current.tsv" > "$temporary_dir/current.list"
 # Cache payloads are immutable, but Go rewrites action indexes when an action
@@ -37,9 +40,11 @@ LC_ALL=C comm -13 "$temporary_dir/baseline.list" "$temporary_dir/current.list" \
   > "$temporary_dir/delta.list"
 LC_ALL=C join -t $'\t' "$baseline" "$temporary_dir/current.tsv" \
   | awk -F '\t' -v updated_indexes="$temporary_dir/updated-indexes.list" \
-      '$2 != $4 || $3 != $5 {
-        print $1 "\t" $4
-        if ($1 ~ /-a$/ && $5 == "f") print $1 > updated_indexes
+      '$2 != $5 || $3 != $6 {
+        print $1 "\t" $5
+      }
+      $1 ~ /-a$/ && $6 == "f" && $4 != $7 {
+        print $1 > updated_indexes
       }' > "$temporary_dir/touched.tsv"
 cat "$temporary_dir/delta.list" "$temporary_dir/updated-indexes.list" \
   | LC_ALL=C sort -u > "$temporary_dir/archive-files.list"
