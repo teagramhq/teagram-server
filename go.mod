@@ -9,7 +9,7 @@ require (
 	github.com/coder/websocket v1.8.15
 	github.com/go-telegram-bot-api/telegram-bot-api/v5 v5.5.1
 	github.com/gotd/log v0.1.0
-	github.com/gotd/td v0.162.0
+	github.com/gotd/td v0.166.1
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/ncruces/go-sqlite3 v0.38.2
 	github.com/testcontainers/testcontainers-go v0.44.0

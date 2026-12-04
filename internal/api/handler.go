@@ -1013,6 +1013,7 @@ func registerReplyAfterSuccess(d *mtproto.Dispatcher, id uint32, fn orderedRegis
 		if provisionalBlocked(id, req) {
 			return c.SendErr(req, errAuthKeyUnreg)
 		}
+		normalizeLegacyInputReplyTo(req.BodyBuffer())
 		res, update, afterReply, err := fn(c, req)
 		if err != nil {
 			var rpc *tgerr.Error
@@ -1052,6 +1053,7 @@ func registerReplyNamedMode(d *mtproto.Dispatcher, id uint32, name string, fn re
 		if provisionalBlocked(id, req) {
 			return c.SendErr(req, errAuthKeyUnreg)
 		}
+		normalizeLegacyInputReplyTo(req.BodyBuffer())
 		res, afterReply, err := fn(c, req)
 		if err != nil {
 			var rpc *tgerr.Error

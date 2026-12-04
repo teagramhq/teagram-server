@@ -45,6 +45,27 @@ func TestPollDescriptionEntitiesCanonicalizeMentionNames(t *testing.T) {
 	}
 }
 
+func TestMessageEntitiesRejectOutOfTextRangesAtLayer233(t *testing.T) {
+	if tg.Layer != 233 {
+		t.Fatalf("gotd schema layer = %d, want layer 233", tg.Layer)
+	}
+	h := testHandlers(nil)
+	for _, test := range []struct {
+		name   string
+		entity tg.MessageEntityClass
+	}{
+		{name: "offset past text", entity: &tg.MessageEntityBold{Offset: 4, Length: 1}},
+		{name: "length past text", entity: &tg.MessageEntityBold{Offset: 1, Length: 3}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := h.encodeMessageEntities(context.Background(), 100, "abc", []tg.MessageEntityClass{test.entity})
+			if !errors.Is(err, errEntityBoundsInvalid) {
+				t.Fatalf("encode entity error = %v, want ENTITY_BOUNDS_INVALID", err)
+			}
+		})
+	}
+}
+
 func TestPollDescriptionEntitiesRejectUntrustedConstructorsAndMentions(t *testing.T) {
 	t.Parallel()
 	h := testHandlers(nil)

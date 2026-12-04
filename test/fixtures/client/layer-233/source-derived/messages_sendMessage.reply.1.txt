@@ -1,0 +1,8 @@
+# source: github.com/gotd/td v0.166.1 generated TL schema, layer 233
+body: { messages.sendMessage flags: 129
+  clear_draft: true,
+  reply_to: { inputReplyToMessage flags: 0 reply_to_msg_id: <N> },
+  peer: { inputPeerUser user_id: <N>, access_hash: <N> },
+  message: Layer 233 fixture reply,
+  random_id: <N>,
+}

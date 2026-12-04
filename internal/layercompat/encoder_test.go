@@ -1,0 +1,177 @@
+package layercompat_test
+
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
+
+	"github.com/teagramhq/teagram-server/internal/layercompat"
+)
+
+func encodeForTest(t *testing.T, enc bin.Encoder, layer int64, known bool) []byte {
+	t.Helper()
+	var b bin.Buffer
+	if err := layercompat.ForLayer(enc, layer, known).Encode(&b); err != nil {
+		t.Fatalf("encode layer %d: %v", layer, err)
+	}
+	return b.Raw()
+}
+
+func idAt(b []byte, offset int) uint32 {
+	return binary.LittleEndian.Uint32(b[offset : offset+4])
+}
+
+func TestForLayerKeepsConstructorFormsPerConnection(t *testing.T) {
+	channel := &tg.Channel{ID: 7, Photo: &tg.ChatPhotoEmpty{}}
+	channelFull := &tg.ChannelFull{
+		ID:             7,
+		About:          "about",
+		ChatPhoto:      &tg.PhotoEmpty{},
+		NotifySettings: tg.PeerNotifySettings{},
+	}
+	userFull := &tg.UsersUserFull{FullUser: tg.UserFull{ID: 7, About: "about"}}
+	replyHeader := &tg.MessageReplyHeader{ReplyToMsgID: 4}
+
+	tests := []struct {
+		name string
+		enc  bin.Encoder
+		old  uint32
+		new  uint32
+		off  int
+	}{
+		{name: "channel", enc: channel, old: 0xd49f34c6, new: 0x7ad15240, off: 0},
+		{name: "channelFull", enc: channelFull, old: 0xa04e8d3a, new: 0xc4c4dd40, off: 0},
+		{name: "userFull", enc: userFull, old: 0x06cbe645, new: 0xb90c2afd, off: 4},
+		{name: "messageReplyHeader", enc: replyHeader, old: 0x1b97dd66, new: 0xddb5ab75, off: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, layer := range []int64{227, 228, 230} {
+				old := encodeForTest(t, tt.enc, layer, true)
+				if got := idAt(old, tt.off); got != tt.old {
+					t.Fatalf("layer %d constructor = %#08x, want %#08x", layer, got, tt.old)
+				}
+			}
+
+			for _, layer := range []int64{232, 233, 234} {
+				newer := encodeForTest(t, tt.enc, layer, true)
+				if got := idAt(newer, tt.off); got != tt.new {
+					t.Fatalf("layer %d constructor = %#08x, want %#08x", layer, got, tt.new)
+				}
+			}
+
+			for _, layer := range []struct {
+				value int64
+				known bool
+			}{{known: false}, {value: 10000, known: true}} {
+				newer := encodeForTest(t, tt.enc, layer.value, layer.known)
+				if got := idAt(newer, tt.off); got != tt.new {
+					t.Fatalf("unknown/future constructor = %#08x, want %#08x", got, tt.new)
+				}
+			}
+		})
+	}
+}
+
+func TestForLayerRemovesOnlyNewFieldsFromLegacyForms(t *testing.T) {
+	channel := &tg.Channel{
+		ID:           7,
+		Photo:        &tg.ChatPhotoEmpty{},
+		InNews:       true,
+		ForumSidebar: true,
+		PinnedMsgID:  12,
+	}
+	channelFull := &tg.ChannelFull{
+		ID:             7,
+		About:          "full-about",
+		ChatPhoto:      &tg.PhotoEmpty{},
+		NotifySettings: tg.PeerNotifySettings{},
+		ShareTheme:     &tg.ShareThemeDefault{},
+	}
+	userFull := &tg.UsersUserFull{FullUser: tg.UserFull{
+		ID:         7,
+		About:      "preserved",
+		WalletCard: tg.WalletCard{Address: "omit-this-wallet"},
+		ShareTheme: &tg.ShareThemeDefault{},
+	}}
+	replyHeader := &tg.MessageReplyHeader{
+		ReplyToMsgID: 4,
+		QuoteRich:    []tg.RichTextClass{&tg.TextPlain{Text: "omit-this-quote"}},
+	}
+
+	channelBytes := encodeForTest(t, channel, 230, true)
+	if idAt(channelBytes, 0) != 0xd49f34c6 {
+		t.Fatalf("legacy channel constructor = %#08x", idAt(channelBytes, 0))
+	}
+	channelFlags2 := binary.LittleEndian.Uint32(channelBytes[8:12])
+	if channelFlags2&(1<<21|1<<22|1<<23) != 0 {
+		t.Fatalf("legacy channel has new-only flags %#08x", channelFlags2)
+	}
+	if got := binary.LittleEndian.Uint64(channelBytes[12:20]); got != 7 {
+		t.Fatalf("legacy channel id = %d, want 7", got)
+	}
+	if !channel.InNews || !channel.ForumSidebar || channel.PinnedMsgID != 12 {
+		t.Fatal("legacy encoding mutated the shared channel")
+	}
+
+	channelFullBytes := encodeForTest(t, channelFull, 230, true)
+	if got := binary.LittleEndian.Uint32(channelFullBytes[8:12]); got&(1<<25) != 0 {
+		t.Fatalf("legacy channelFull has share_theme flag %#08x", got)
+	}
+	if !bytes.Contains(channelFullBytes, []byte("full-about")) || channelFull.ShareTheme == nil || channelFull.About != "full-about" {
+		t.Fatal("legacy encoding mutated the shared channelFull")
+	}
+
+	userBytes := encodeForTest(t, userFull, 230, true)
+	if got := binary.LittleEndian.Uint32(userBytes[12:16]); got&(1<<19|1<<27) != 0 {
+		t.Fatalf("legacy userFull has new-only flags2 %#08x", got)
+	}
+	if !bytes.Contains(userBytes, []byte("preserved")) || bytes.Contains(userBytes, []byte("omit-this-wallet")) || userFull.FullUser.About != "preserved" || userFull.FullUser.WalletCard.Address != "omit-this-wallet" {
+		t.Fatal("legacy userFull was not preserved or the source was mutated")
+	}
+
+	headerBytes := encodeForTest(t, replyHeader, 230, true)
+	if got := binary.LittleEndian.Uint32(headerBytes[4:8]); got&(1<<14) != 0 {
+		t.Fatalf("legacy reply header has quote_rich flag %#08x", got)
+	}
+	if got := binary.LittleEndian.Uint32(headerBytes[8:12]); got != 4 {
+		t.Fatalf("legacy reply header message id = %d, want 4", got)
+	}
+	if bytes.Contains(headerBytes, []byte("omit-this-quote")) || replyHeader.QuoteRich == nil {
+		t.Fatal("legacy encoding mutated the shared reply header")
+	}
+}
+
+func TestForLayerAdaptsNestedConstructorInterfaces(t *testing.T) {
+	channel := &tg.Channel{ID: 7, Photo: &tg.ChatPhotoEmpty{}}
+	channels := &tg.MessagesChats{Chats: []tg.ChatClass{channel}}
+	channelBytes := encodeForTest(t, channels, 228, true)
+	if got := idAt(channelBytes, 12); got != 0xd49f34c6 {
+		t.Fatalf("nested channel constructor = %#08x, want %#08x", got, uint32(0xd49f34c6))
+	}
+
+	channelFull := &tg.ChannelFull{
+		ID:             7,
+		ChatPhoto:      &tg.PhotoEmpty{},
+		NotifySettings: tg.PeerNotifySettings{},
+	}
+	fullResponse := &tg.MessagesChatFull{FullChat: channelFull}
+	fullBytes := encodeForTest(t, fullResponse, 228, true)
+	if got := idAt(fullBytes, 4); got != 0xa04e8d3a {
+		t.Fatalf("nested channelFull constructor = %#08x, want %#08x", got, uint32(0xa04e8d3a))
+	}
+
+	header := &tg.MessageReplyHeader{ReplyToMsgID: 4}
+	message := &tg.Message{ID: 8, PeerID: &tg.PeerUser{UserID: 7}, ReplyTo: header}
+	messages := &tg.MessagesMessages{Messages: []tg.MessageClass{message}}
+	messageBytes := encodeForTest(t, messages, 228, true)
+	oldHeader := []byte{0x66, 0xdd, 0x97, 0x1b}
+	newHeader := []byte{0x75, 0xab, 0xb5, 0xdd}
+	if !bytes.Contains(messageBytes, oldHeader) || bytes.Contains(messageBytes, newHeader) {
+		t.Fatal("nested reply header did not use only the legacy constructor")
+	}
+}

@@ -27,28 +27,38 @@ import (
 )
 
 const clientFixtureDirectory = "../fixtures/client/layer-228"
+const latestClientFixtureDirectory = "../fixtures/client/layer-233"
 
 func validClientFixtureMetadata(fixture clientRequestFixture) bool {
-	return fixture.Layer == 228 &&
-		(fixture.Client == "Teagram Desktop 7.0.9" || fixture.Client == "Teagram Desktop dev b70b98b" || fixture.Client == "gotd v0.162.0" || fixture.Client == "gotd/td v0.162.0")
+	switch fixture.Layer {
+	case 228:
+		return fixture.Client == "Teagram Desktop 7.0.9" || fixture.Client == "Teagram Desktop dev b70b98b" || fixture.Client == "gotd v0.162.0" || fixture.Client == "gotd/td v0.162.0"
+	case 233:
+		return fixture.Client == "gotd v0.166.1"
+	default:
+		return false
+	}
 }
 
 func TestValidClientFixtureMetadata(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name   string
+		layer  int
 		client string
 		want   bool
 	}{
-		{name: "desktop", client: "Teagram Desktop 7.0.9", want: true},
-		{name: "desktop dev", client: "Teagram Desktop dev b70b98b", want: true},
-		{name: "gotd legacy", client: "gotd v0.162.0", want: true},
-		{name: "gotd td", client: "gotd/td v0.162.0", want: true},
-		{name: "unsupported", client: "unknown", want: false},
+		{name: "desktop", layer: 228, client: "Teagram Desktop 7.0.9", want: true},
+		{name: "desktop dev", layer: 228, client: "Teagram Desktop dev b70b98b", want: true},
+		{name: "gotd legacy", layer: 228, client: "gotd v0.162.0", want: true},
+		{name: "gotd td", layer: 228, client: "gotd/td v0.162.0", want: true},
+		{name: "gotd layer 233", layer: 233, client: "gotd v0.166.1", want: true},
+		{name: "unsupported client", layer: 228, client: "unknown", want: false},
+		{name: "unsupported layer", layer: 234, client: "gotd v0.166.1", want: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			fixture := clientRequestFixture{Layer: 228, Client: test.client}
+			fixture := clientRequestFixture{Layer: test.layer, Client: test.client}
 			if got := validClientFixtureMetadata(fixture); got != test.want {
 				t.Errorf("validClientFixtureMetadata(%q) = %v, want %v", test.client, got, test.want)
 			}
@@ -102,7 +112,11 @@ func (r *clientRequestRecorder) add(request capturedClientRequest) {
 }
 
 func (r *clientRequestRecorder) matchFixtureSince(start int, fixtureName string) error {
-	fixture, err := readClientRequestFixture(fixtureName)
+	return r.matchFixtureSinceLayer(start, 228, fixtureName)
+}
+
+func (r *clientRequestRecorder) matchFixtureSinceLayer(start, layer int, fixtureName string) error {
+	fixture, err := readClientRequestFixtureForLayer(layer, fixtureName)
 	if err != nil {
 		return err
 	}
@@ -365,7 +379,15 @@ func TestClientTLValueRedactsProfilePhotoIdentifiers(t *testing.T) {
 }
 
 func readClientRequestFixture(name string) (clientRequestFixture, error) {
-	path := filepath.Join(clientFixtureDirectory, name+".json")
+	return readClientRequestFixtureForLayer(228, name)
+}
+
+func readClientRequestFixtureForLayer(layer int, name string) (clientRequestFixture, error) {
+	directory := clientFixtureDirectory
+	if layer == 233 {
+		directory = latestClientFixtureDirectory
+	}
+	path := filepath.Join(directory, name+".json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return clientRequestFixture{}, fmt.Errorf("read client request fixture %q: %w", name, err)
@@ -376,7 +398,7 @@ func readClientRequestFixture(name string) (clientRequestFixture, error) {
 	if err := decoder.Decode(&fixture); err != nil {
 		return clientRequestFixture{}, fmt.Errorf("decode client request fixture %q: %w", name, err)
 	}
-	if !validClientFixtureMetadata(fixture) ||
+	if fixture.Layer != layer || !validClientFixtureMetadata(fixture) ||
 		(name == "messages_getCommonChats.1" && fixture.Client != "gotd v0.162.0") ||
 		fixture.Source == "" || fixture.Method == "" || fixture.Request == nil {
 		return clientRequestFixture{}, fmt.Errorf("invalid client request fixture metadata in %q", name)
@@ -384,7 +406,7 @@ func readClientRequestFixture(name string) (clientRequestFixture, error) {
 	if !strings.HasPrefix(fixture.Source, "captures/") && !strings.HasPrefix(fixture.Source, "source-derived/") {
 		return clientRequestFixture{}, fmt.Errorf("client request fixture %q has invalid source path %q", name, fixture.Source)
 	}
-	if _, err := os.Stat(filepath.Join(clientFixtureDirectory, fixture.Source)); err != nil {
+	if _, err := os.Stat(filepath.Join(directory, fixture.Source)); err != nil {
 		return clientRequestFixture{}, fmt.Errorf("read source request for fixture %q: %w", name, err)
 	}
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
@@ -572,6 +594,22 @@ func TestSmokeClientRequestFixturesAreLayer228Shapes(t *testing.T) {
 	}
 }
 
+func TestSmokeClientRequestFixturesAreLayer233Shapes(t *testing.T) {
+	for _, name := range []string{
+		"auth.sendCode.1",
+		"auth.signIn.1",
+		"messages_sendMessage.1",
+		"messages_sendMessage.reply.1",
+		"messages_getDialogs.1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := readClientRequestFixtureForLayer(233, name); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestSmokeClientRequestFixtures(t *testing.T) {
 	testSmokeClientRequestFixtures(t)
 }
@@ -637,6 +675,9 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 	for _, fixtureName := range []string{"auth.sendCode.1", "auth.signIn.1"} {
 		if err := creator.requests.matchFixtureSince(0, fixtureName); err != nil {
 			t.Fatalf("replay login fixture %s: %v", fixtureName, err)
+		}
+		if err := creator.requests.matchFixtureSinceLayer(0, 233, fixtureName); err != nil {
+			t.Fatalf("replay layer-233 login fixture %s: %v", fixtureName, err)
 		}
 	}
 	if err := fixtureClientCall(t, creator, "help_getAppConfig.1", func(ctx context.Context, api *tg.Client) error {
@@ -1188,6 +1229,7 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 	}
 
 	for i, fixtureName := range []string{"messages_getDialogs.1", "messages_getDialogs.2", "messages_getDialogs.3"} {
+		start := creator.requests.count()
 		if err := fixtureClientCall(t, creator, fixtureName, func(ctx context.Context, api *tg.Client) error {
 			request := &tg.MessagesGetDialogsRequest{
 				ExcludePinned: true,
@@ -1199,6 +1241,11 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 			return err
 		}); err != nil {
 			t.Fatalf("replay dialogs fixture %d: %v", i+1, err)
+		}
+		if i == 0 {
+			if err := creator.requests.matchFixtureSinceLayer(start, 233, "messages_getDialogs.1"); err != nil {
+				t.Fatalf("replay layer-233 dialogs fixture: %v", err)
+			}
 		}
 	}
 	if err := fixtureClientCall(t, creator, "messages_getFullChat.1", func(ctx context.Context, api *tg.Client) error {
@@ -1583,6 +1630,8 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 
 	var groupMessageID int
 	var channelMessageID int
+	var directMessageID int
+	var directRecipientMessageID int
 	for i, message := range []struct {
 		fixture string
 		peer    tg.InputPeerClass
@@ -1592,7 +1641,29 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		{fixture: "messages_sendMessage.2", peer: &tg.InputPeerChat{ChatID: chatID}, text: "Hello"},
 		{fixture: "messages_sendMessage.3", peer: peerChannel(creator.id, channelID), text: "Hello followers!"},
 	} {
+		start := creator.requests.count()
 		result := replayFixtureSendMessage(t, creator, message.fixture, message.peer, message.text, int64(13030101+i))
+		if message.fixture == "messages_sendMessage.1" {
+			if err := creator.requests.matchFixtureSinceLayer(start, 233, "messages_sendMessage.1"); err != nil {
+				t.Fatalf("replay layer-233 send fixture: %v", err)
+			}
+			outgoing, _, ok := outgoingMessage(t, result, message.text)
+			if !ok {
+				t.Fatal("layer-233 send fixture omitted its outgoing message")
+			}
+			directMessageID = outgoing.ID
+			for directRecipientMessageID == 0 {
+				incoming := recvOrCtx(t, member.lifecycle.ctx, member.push.newMsg, "layer-233 reply target getDifference push")
+				if incoming.Message != message.text {
+					continue
+				}
+				peer, peerOK := incoming.PeerID.(*tg.PeerUser)
+				from, fromOK := incoming.FromID.(*tg.PeerUser)
+				if peerOK && peer.UserID == creator.id && fromOK && from.UserID == creator.id {
+					directRecipientMessageID = incoming.ID
+				}
+			}
+		}
 		if message.fixture == "messages_sendMessage.2" {
 			outgoing, _, ok := outgoingMessage(t, result, message.text)
 			if !ok {
@@ -1626,6 +1697,47 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 			}
 		}
 	}
+	if directMessageID == 0 {
+		t.Fatal("layer-233 send fixture did not produce a reply target")
+	}
+	if directRecipientMessageID == 0 {
+		t.Fatal("layer-233 reply target was not delivered to its recipient")
+	}
+	replyRequest := &tg.MessagesSendMessageRequest{
+		Peer:     peerUser(creator.id, member.id),
+		Message:  "Layer 233 fixture reply",
+		RandomID: 13030199,
+	}
+	replyRequest.SetClearDraft(true)
+	replyRequest.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: directMessageID})
+	var replyResult tg.UpdatesClass
+	if err := fixtureClientCallForLayer(t, creator, 233, "messages_sendMessage.reply.1", func(ctx context.Context, api *tg.Client) error {
+		var err error
+		replyResult, err = api.MessagesSendMessage(ctx, replyRequest)
+		return err
+	}); err != nil {
+		t.Fatalf("replay layer-233 reply fixture: %v", err)
+	}
+	replyMessage, _, ok := outgoingMessage(t, replyResult, "Layer 233 fixture reply")
+	if !ok || replyMessage.ID == directMessageID {
+		t.Fatalf("layer-233 reply result = %#v, want a new outgoing message", replyResult)
+	}
+	assertReplyHeader := func(message *tg.Message, source string, targetID int) {
+		t.Helper()
+		header, ok := message.ReplyTo.(*tg.MessageReplyHeader)
+		if !ok || header.ReplyToMsgID != targetID {
+			t.Fatalf("%s reply header = %#v, want reply_to_msg_id %d", source, message.ReplyTo, targetID)
+		}
+	}
+	assertReplyHeader(replyMessage, "layer-233 RPC result", directMessageID)
+	var pushedReply *tg.Message
+	for pushedReply == nil {
+		message := recvOrCtx(t, member.lifecycle.ctx, member.push.newMsg, "layer-233 reply getDifference push")
+		if message.Message == "Layer 233 fixture reply" {
+			pushedReply = message
+		}
+	}
+	assertReplyHeader(pushedReply, "layer-233 getDifference push", directRecipientMessageID)
 	if groupMessageID <= 0 {
 		t.Fatalf("fixture group message id = %d, want positive", groupMessageID)
 	}
@@ -2219,10 +2331,15 @@ func replayFixtureSendMessage(t *testing.T, client *smokeClient, fixtureName str
 
 func fixtureClientCall(t *testing.T, client *smokeClient, fixtureName string, call func(context.Context, *tg.Client) error) error {
 	t.Helper()
+	return fixtureClientCallForLayer(t, client, 228, fixtureName, call)
+}
+
+func fixtureClientCallForLayer(t *testing.T, client *smokeClient, layer int, fixtureName string, call func(context.Context, *tg.Client) error) error {
+	t.Helper()
 	start := client.requests.count()
 	return client.call(client.lifecycle.ctx, func(ctx context.Context, api *tg.Client) error {
 		callErr := call(ctx, api)
-		if err := client.requests.matchFixtureSince(start, fixtureName); err != nil {
+		if err := client.requests.matchFixtureSinceLayer(start, layer, fixtureName); err != nil {
 			return err
 		}
 		return callErr
