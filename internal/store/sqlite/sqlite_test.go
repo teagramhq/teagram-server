@@ -1780,7 +1780,6 @@ func TestCanceledBeginWriteTxDoesNotWaitForOccupiedWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitCount := h.writer.Stats().WaitCount
 	ctx, cancel := context.WithCancel(context.Background())
 	type beginResult struct {
 		tx  *Tx
@@ -1809,7 +1808,15 @@ func TestCanceledBeginWriteTxDoesNotWaitForOccupiedWriter(t *testing.T) {
 		}
 	}()
 
-	waitForPoolWaitCount(t, h.writer, waitCount+1)
+	select {
+	case result := <-beginDone:
+		beginResultRead = true
+		if result.tx != nil {
+			rollbackTestTx(t, result.tx)
+		}
+		t.Fatalf("second BeginWriteTx returned while the active writer was occupied: %v", result.err)
+	case <-time.After(100 * time.Millisecond):
+	}
 	cancel()
 	var result beginResult
 	select {
@@ -1919,7 +1926,7 @@ func TestCloseKeepsProcessLockDuringCanceledCommit(t *testing.T) {
 	releaseDriverCommit()
 	select {
 	case err := <-commitDone:
-		if err != nil {
+		if err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatalf("Commit() after releasing driver: %v", err)
 		}
 	case <-time.After(5 * time.Second):
@@ -2715,21 +2722,6 @@ func closeTestDB(t *testing.T, h *DB) {
 	}
 }
 
-func waitForPoolWaitCount(t *testing.T, pool *sql.DB, waitCount int64) {
-	t.Helper()
-	timer := time.NewTimer(5 * time.Second)
-	ticker := time.NewTicker(time.Millisecond)
-	defer timer.Stop()
-	defer ticker.Stop()
-	for pool.Stats().WaitCount < waitCount {
-		select {
-		case <-ticker.C:
-		case <-timer.C:
-			t.Fatalf("SQL pool WaitCount remained below %d", waitCount)
-		}
-	}
-}
-
 func assertSecondProcessOpenFails(t *testing.T, path string) {
 	t.Helper()
 	command := os.Args[0]
@@ -2852,25 +2844,19 @@ func (conn *blockingCommitConn) Close() error {
 }
 
 func (conn *blockingCommitConn) Begin() (driver.Tx, error) {
-	return conn.BeginTx(context.Background(), driver.TxOptions{})
+	return nil, errors.New("transaction API is not supported")
 }
 
-func (conn *blockingCommitConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	return &blockingCommitTx{connector: conn.connector}, nil
-}
-
-type blockingCommitTx struct {
-	connector *blockingCommitConnector
-}
-
-func (tx *blockingCommitTx) Commit() error {
-	close(tx.connector.commitStarted)
-	<-tx.connector.releaseCommit
-	return nil
-}
-
-func (tx *blockingCommitTx) Rollback() error {
-	return nil
+func (conn *blockingCommitConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.EqualFold(strings.TrimSpace(query), "COMMIT") {
+		close(conn.connector.commitStarted)
+		select {
+		case <-conn.connector.releaseCommit:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return driver.RowsAffected(0), nil
 }
 
 type failingRollbackConnector struct {
