@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import http.client
 import ipaddress
 import json
@@ -17,6 +18,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import time
 import urllib.parse
 from collections.abc import Callable
 
@@ -36,6 +38,9 @@ LIMA_BLOCKED_TARGETS = (
 )
 LIMA_BLOCKED_MULTICAST = ("multicast", "224.0.0.1", 9)
 MULTICAST_DROP_CIDR = "224.0.0.0/4"
+MULTICAST_DROP_CHAIN = "TEAGRAM_DEMO_INPUT"
+FIREWALL_LOCK_PATH = pathlib.Path("/run/teagram-demo-egress.lock")
+FIREWALL_LOCK_TIMEOUT_SECONDS = 30
 CHARLIE_TARGETS = (
     TAILNET_PEER,
     ("charlie", "192.168.64.128", 22),
@@ -108,27 +113,6 @@ def probe_multicast_target(
         fail(f"{name}-probe-short-send")
 
 
-def multicast_drop_count_from_iptables_output(output: str) -> int:
-    for line in output.splitlines():
-        fields = line.split()
-        if len(fields) >= 9 and fields[2] == "DROP" and fields[-1] == MULTICAST_DROP_CIDR:
-            try:
-                return int(fields[0])
-            except ValueError:
-                break
-    fail("multicast-firewall-drop-counter-is-missing")
-
-
-def lima_multicast_drop_packet_count() -> int:
-    total = 0
-    for chain in ("TEAGRAM_DEMO_EGRESS", "TEAGRAM_DEMO_INPUT"):
-        output = _one_line_command(
-            ["iptables", "-w", "10", "-t", "filter", "-nvxL", chain]
-        )
-        total += multicast_drop_count_from_iptables_output(output)
-    return total
-
-
 def multicast_probe_packet_count_from_iptables_save(
     output: str, source: str, port: int, comment: str
 ) -> int:
@@ -141,7 +125,7 @@ def multicast_probe_packet_count_from_iptables_save(
             rule = shlex.split(counter.group(2))
         except ValueError:
             continue
-        if len(rule) >= 2 and rule[:2] == ["-A", "TEAGRAM_DEMO_EGRESS"]:
+        if len(rule) >= 2 and rule[:2] == ["-A", MULTICAST_DROP_CHAIN]:
             chain_rules.append((int(counter.group(1)), rule))
 
     log_rules = [
@@ -187,7 +171,7 @@ def lima_multicast_drop_rule_position() -> int:
             rule = shlex.split(counter.group(1))
         except ValueError:
             continue
-        if len(rule) >= 2 and rule[:2] == ["-A", "TEAGRAM_DEMO_EGRESS"]:
+        if len(rule) >= 2 and rule[:2] == ["-A", MULTICAST_DROP_CHAIN]:
             position += 1
             if (
                 "-d" in rule
@@ -204,6 +188,37 @@ def lima_multicast_drop_rule_position() -> int:
 def lima_multicast_probe_packet_count(source: str, port: int, comment: str) -> int:
     output = _one_line_command(["iptables-save", "-c", "-t", "filter"])
     return multicast_probe_packet_count_from_iptables_save(output, source, port, comment)
+
+
+def lima_firewall_lock_acquire() -> int:
+    flags = os.O_RDWR | os.O_CREAT
+    flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(FIREWALL_LOCK_PATH, flags, 0o600)
+    except OSError as error:
+        fail(f"could-not-open-firewall-lock:{type(error).__name__}")
+    deadline = time.monotonic() + FIREWALL_LOCK_TIMEOUT_SECONDS
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return descriptor
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(descriptor)
+                fail("timed-out-waiting-for-firewall-reconciliation-lock")
+            time.sleep(0.05)
+        except OSError as error:
+            os.close(descriptor)
+            fail(f"could-not-acquire-firewall-lock:{type(error).__name__}")
+
+
+def lima_firewall_lock_release(descriptor: int) -> None:
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+    except OSError as error:
+        fail(f"could-not-release-firewall-lock:{type(error).__name__}")
+    finally:
+        os.close(descriptor)
 
 
 def require_host_control_target(
@@ -475,7 +490,6 @@ def probe_lima_inside_network(
     lan_gateway: str,
     host_addresses: tuple[tuple[str, str, int], ...] = (),
     ipv6_enabled: bool = True,
-    multicast_port: int = LIMA_BLOCKED_MULTICAST[2],
 ) -> None:
     if not ipv6_enabled:
         host_addresses = tuple(
@@ -492,7 +506,6 @@ def probe_lima_inside_network(
     )
     for name, address, port in targets:
         probe_target(name, address, port)
-    probe_multicast_target(LIMA_BLOCKED_MULTICAST[0], LIMA_BLOCKED_MULTICAST[1], multicast_port)
     public_address = dns_query_a(PUBLIC_HOST)
     public_https_request(PUBLIC_HOST, public_address)
     siteverify_address = dns_query_a(SITEVERIFY_HOST)
@@ -521,86 +534,114 @@ def run_lima_probe_from_host() -> None:
         address for _, address, _ in host_targets
     )
     environment["TEAGRAM_DEMO_IPV6_ENABLED"] = str(ipv6_enabled).lower()
-    multicast_port = secrets.randbelow(65535 - 32768 + 1) + 32768
-    multicast_nonce = secrets.token_hex(8)
-    multicast_comment = f"teagram-probe-{multicast_nonce}"
-    multicast_drop_position = lima_multicast_drop_rule_position()
-    multicast_rule = [
-        "iptables",
-        "-w",
-        "10",
-        "-t",
-        "filter",
-        "-I",
-        "TEAGRAM_DEMO_EGRESS",
-        str(multicast_drop_position),
-        "-s",
-        f"{source_ip}/32",
-        "-d",
-        MULTICAST_DROP_CIDR,
-        "-p",
-        "udp",
-        "--dport",
-        str(multicast_port),
-        "-m",
-        "comment",
-        "--comment",
-        multicast_comment,
-        "-j",
-        "LOG",
-        "--log-prefix",
-        f"probe-{multicast_nonce}",
-    ]
-    environment["TEAGRAM_DEMO_MULTICAST_PROBE_PORT"] = str(multicast_port)
-    multicast_drops_before = lima_multicast_drop_packet_count()
-    _one_line_command(multicast_rule)
     try:
-        multicast_packets_before = lima_multicast_probe_packet_count(
-            source_ip, multicast_port, multicast_comment
-        )
-        if multicast_packets_before != 0:
-            fail("new-multicast-probe-rule-has-a-nonzero-counter")
-        try:
-            result = subprocess.run(
-                [
-                    "nsenter",
-                    "--target",
-                    str(pid),
-                    "--net",
-                    "--",
-                    sys.executable,
-                    str(script_path),
-                    "--inside",
-                ],
-                check=False,
-                env=environment,
-            )
-        except OSError as error:
-            fail(f"could-not-enter-demo-network-namespace:{type(error).__name__}")
-        if result.returncode != 0:
-            raise SystemExit(result.returncode)
-        multicast_packets_after = lima_multicast_probe_packet_count(
-            source_ip, multicast_port, multicast_comment
-        )
-        multicast_drops_after = lima_multicast_drop_packet_count()
-        if multicast_packets_after != multicast_packets_before + 1:
-            fail("multicast-probe-datagram-did-not-hit-egress-firewall")
-        if multicast_drops_after <= multicast_drops_before:
-            fail("multicast-probe-datagram-was-not-dropped")
-    finally:
-        _one_line_command(
+        result = subprocess.run(
             [
-                *multicast_rule[:5],
-                "-D",
-                multicast_rule[6],
-                *multicast_rule[8:],
-            ]
+                "nsenter",
+                "--target",
+                str(pid),
+                "--net",
+                "--",
+                sys.executable,
+                str(script_path),
+                "--inside",
+            ],
+            check=False,
+            env=environment,
         )
+    except OSError as error:
+        fail(f"could-not-enter-demo-network-namespace:{type(error).__name__}")
+    if result.returncode != 0:
+        raise SystemExit(result.returncode)
+    verify_lima_multicast_drop(pid, source_ip, script_path, environment)
     print(
         "tailnet_isolation_probe=pass tailnet=timeout lan_gateway=timeout "
         "private_ranges=timeout demo_gateways=timeout lima_addresses=timeout "
         "multicast=firewall_drop dns=pass https=pass siteverify=pass"
     )
+
+
+def verify_lima_multicast_drop(
+    pid: int, source_ip: str, script_path: pathlib.Path, environment: dict[str, str]
+) -> None:
+    multicast_port = secrets.randbelow(65535 - 32768 + 1) + 32768
+    multicast_nonce = secrets.token_hex(8)
+    multicast_comment = f"teagram-probe-{multicast_nonce}"
+    descriptor = lima_firewall_lock_acquire()
+    try:
+        multicast_rule = [
+            "iptables",
+            "-w",
+            "10",
+            "-t",
+            "filter",
+            "-I",
+            MULTICAST_DROP_CHAIN,
+            str(lima_multicast_drop_rule_position()),
+            "-s",
+            f"{source_ip}/32",
+            "-d",
+            MULTICAST_DROP_CIDR,
+            "-p",
+            "udp",
+            "--dport",
+            str(multicast_port),
+            "-m",
+            "comment",
+            "--comment",
+            multicast_comment,
+            "-j",
+            "LOG",
+            "--log-prefix",
+            f"probe-{multicast_nonce}",
+        ]
+        insertion_attempted = False
+        try:
+            _one_line_command(multicast_rule)
+            insertion_attempted = True
+            multicast_packets_before = lima_multicast_probe_packet_count(
+                source_ip, multicast_port, multicast_comment
+            )
+            if multicast_packets_before != 0:
+                fail("new-multicast-probe-rule-has-a-nonzero-counter")
+            probe_environment = environment.copy()
+            probe_environment["TEAGRAM_DEMO_MULTICAST_PROBE_PORT"] = str(multicast_port)
+            try:
+                result = subprocess.run(
+                    [
+                        "nsenter",
+                        "--target",
+                        str(pid),
+                        "--net",
+                        "--",
+                        sys.executable,
+                        str(script_path),
+                        "--multicast-only",
+                    ],
+                    check=False,
+                    env=probe_environment,
+                )
+            except OSError as error:
+                fail(f"could-not-enter-demo-network-namespace:{type(error).__name__}")
+            if result.returncode != 0:
+                raise SystemExit(result.returncode)
+            multicast_packets_after = lima_multicast_probe_packet_count(
+                source_ip, multicast_port, multicast_comment
+            )
+            if multicast_packets_after != multicast_packets_before + 1:
+                fail("multicast-probe-datagram-did-not-hit-host-input-firewall")
+        finally:
+            if insertion_attempted:
+                _one_line_command(
+                    [
+                        *multicast_rule[:5],
+                        "-D",
+                        multicast_rule[6],
+                        *multicast_rule[8:],
+                    ]
+                )
+    finally:
+        lima_firewall_lock_release(descriptor)
 
 
 def main() -> None:
@@ -616,10 +657,26 @@ def main() -> None:
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    mode.add_argument(
+        "--multicast-only",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
 
     if args.charlie:
         probe_charlie_host()
+    elif args.multicast_only:
+        multicast_port = os.environ.get("TEAGRAM_DEMO_MULTICAST_PROBE_PORT", "")
+        try:
+            parsed_multicast_port = int(multicast_port)
+        except ValueError:
+            fail("TEAGRAM_DEMO_MULTICAST_PROBE_PORT-must-be-a-port-number")
+        if not 1 <= parsed_multicast_port <= 65535:
+            fail("TEAGRAM_DEMO_MULTICAST_PROBE_PORT-must-be-a-port-number")
+        probe_multicast_target(
+            LIMA_BLOCKED_MULTICAST[0], LIMA_BLOCKED_MULTICAST[1], parsed_multicast_port
+        )
     elif args.inside:
         gateway = os.environ.get("TEAGRAM_DEMO_LAN_GATEWAY", "")
         try:
@@ -636,13 +693,6 @@ def main() -> None:
         ipv6_enabled = os.environ.get("TEAGRAM_DEMO_IPV6_ENABLED", "")
         if ipv6_enabled not in ("true", "false"):
             fail("TEAGRAM_DEMO_IPV6_ENABLED-must-be-true-or-false")
-        multicast_port = os.environ.get("TEAGRAM_DEMO_MULTICAST_PROBE_PORT", "")
-        try:
-            parsed_multicast_port = int(multicast_port)
-        except ValueError:
-            fail("TEAGRAM_DEMO_MULTICAST_PROBE_PORT-must-be-a-port-number")
-        if not 1 <= parsed_multicast_port <= 65535:
-            fail("TEAGRAM_DEMO_MULTICAST_PROBE_PORT-must-be-a-port-number")
         host_targets = tuple(
             (f"lima-host-{index}", address, 22)
             for index, address in enumerate(addresses, start=1)
@@ -651,7 +701,6 @@ def main() -> None:
             str(parsed_gateway),
             host_targets,
             ipv6_enabled=ipv6_enabled == "true",
-            multicast_port=parsed_multicast_port,
         )
     else:
         run_lima_probe_from_host()

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import collections
+import fcntl
 import ipaddress
 import json
 import os
@@ -828,6 +829,150 @@ stack_supervise
                 state["iptables"]["ts-forward"],
                 ["-A ts-forward -o tailscale0 -j ACCEPT"],
             )
+
+    def test_supervisor_waits_for_probe_firewall_lock_before_reconciling(self) -> None:
+        shell = r'''
+source "$1"
+require_root() { :; }
+require_repo_path() { :; }
+firewall_lock_path() { printf '%s\n' "$TEAGRAM_TEST_FIREWALL_LOCK_PATH"; }
+firewall_lock_timeout() { printf '%s\n' "$TEAGRAM_TEST_FIREWALL_LOCK_TIMEOUT"; }
+eval "$(declare -f firewall_lock_acquire | sed '1s/firewall_lock_acquire/firewall_lock_acquire_unwrapped/')"
+firewall_lock_acquire() {
+  printf 'lock-waiting\n' >> "$TEAGRAM_TEST_SUPERVISOR_LOG"
+  firewall_lock_acquire_unwrapped
+  printf 'lock-acquired\n' >> "$TEAGRAM_TEST_SUPERVISOR_LOG"
+}
+stack_lock_try() { STACK_LOCK_SKIPPED=0; STACK_LOCK_ACQUIRED=0; }
+stack_start_locked() { :; }
+stack_reconcile_locked() { :; }
+stack_stop() { :; }
+start_oom_event_monitor() { :; }
+stop_oom_event_monitor() { :; }
+sleep() { kill -TERM "$BASHPID"; }
+stack_supervise
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            mock_bin, state_file = self._mock_firewall(directory)
+            lock_path = state_file.with_name("firewall.lock")
+            apply = self._run_apply_rules_function(
+                mock_bin, state_file, docker_ready_after=1, lock_path=lock_path
+            )
+            self.assertEqual(apply.returncode, 0, apply.stderr)
+
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            input_rules = state["iptables"][INPUT_CHAIN]
+            drop_index = input_rules.index(
+                next(
+                    rule
+                    for rule in input_rules
+                    if rule.startswith(f"-A {INPUT_CHAIN} -d 224.0.0.0/4 -j DROP")
+                )
+            )
+            probe_rule = (
+                f"-A {INPUT_CHAIN} -s 198.18.132.8/32 -d 224.0.0.0/4 "
+                "-p udp --dport 45678 -m comment --comment teagram-probe-test "
+                "-j LOG --log-prefix probe-test"
+            )
+            input_rules.insert(drop_index, probe_rule)
+            state_file.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+            lock_path.touch(mode=0o600, exist_ok=True)
+            lock_descriptor = os.open(lock_path, os.O_RDWR)
+            fcntl.flock(lock_descriptor, fcntl.LOCK_EX)
+
+            supervisor_log = state_file.with_name("supervisor.log")
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": os.pathsep.join((str(mock_bin), env.get("PATH", ""))),
+                    "TEAGRAM_TEST_FIREWALL_STATE": str(state_file),
+                    "TEAGRAM_TEST_FIREWALL_LOCK_PATH": str(lock_path),
+                    "TEAGRAM_TEST_FIREWALL_LOCK_TIMEOUT": "5",
+                    "TEAGRAM_TEST_DOCKER_INFO_MODE": "ready",
+                    "TEAGRAM_TEST_DOCKER_READY_AFTER": "1",
+                    "TEAGRAM_TEST_DOCKER_INFO_COUNT": str(
+                        state_file.with_name("docker-info-count")
+                    ),
+                    "TEAGRAM_TEST_DOCKER_CALL_LOG": str(
+                        state_file.with_name("docker-calls.log")
+                    ),
+                    "TEAGRAM_TEST_SUPERVISOR_LOG": str(supervisor_log),
+                }
+            )
+            process = subprocess.Popen(
+                ["bash", "-c", shell, "test-firewall-supervisor", str(SCRIPT)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            try:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if supervisor_log.exists() and "lock-waiting\n" in supervisor_log.read_text(
+                        encoding="utf-8"
+                    ):
+                        break
+                    if process.poll() is not None:
+                        stdout, stderr = process.communicate()
+                        self.fail(
+                            f"supervisor exited before waiting for the firewall lock: "
+                            f"{stdout}\n{stderr}"
+                        )
+                    time.sleep(0.01)
+                else:
+                    self.fail("supervisor did not attempt firewall reconciliation")
+
+                self.assertIsNone(process.poll(), "supervisor must wait for the probe lock")
+                state_while_probe_active = json.loads(
+                    state_file.read_text(encoding="utf-8")
+                )
+                self.assertIn(
+                    probe_rule,
+                    state_while_probe_active["iptables"][INPUT_CHAIN],
+                    "supervisor must not rewrite the managed INPUT chain during the probe",
+                )
+                writes_path = state_file.with_name("firewall-writes.jsonl")
+                writes_while_probe_active = writes_path.read_bytes()
+
+                # This represents the probe reading its exact packet counter and
+                # removing its temporary LOG rule before releasing the lock.
+                state_while_probe_active["iptables"][INPUT_CHAIN].remove(probe_rule)
+                state_file.write_text(
+                    json.dumps(state_while_probe_active, sort_keys=True), encoding="utf-8"
+                )
+                with writes_path.open("a", encoding="utf-8") as writes:
+                    writes.write('{"probe":"counter-read-and-rule-removed"}\n')
+                fcntl.flock(lock_descriptor, fcntl.LOCK_UN)
+                os.close(lock_descriptor)
+                lock_descriptor = -1
+
+                stdout, stderr = process.communicate(timeout=20)
+                self.assertEqual(process.returncode, 0, f"{stdout}\n{stderr}")
+                self.assertEqual(
+                    writes_while_probe_active,
+                    writes_path.read_bytes().split(b'{"probe":"counter-read-and-rule-removed"}')[0],
+                    "firewall writes must not run while the probe owns the lock",
+                )
+                supervisor_events = supervisor_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(supervisor_events, ["lock-waiting", "lock-acquired"])
+                final_state = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertNotIn(
+                    probe_rule,
+                    final_state["iptables"][INPUT_CHAIN],
+                    "supervisor reconciliation must leave no probe rule behind",
+                )
+            finally:
+                if lock_descriptor >= 0:
+                    fcntl.flock(lock_descriptor, fcntl.LOCK_UN)
+                    os.close(lock_descriptor)
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate(timeout=5)
 
     @unittest.skipUnless(
         os.geteuid() == 0 or shutil.which("sudo"),

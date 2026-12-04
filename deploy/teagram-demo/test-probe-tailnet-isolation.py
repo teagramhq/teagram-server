@@ -87,7 +87,7 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
         )
         https.assert_called_once_with("example.com", "93.184.216.34")
         siteverify.assert_called_once_with("104.16.132.229")
-        multicast.assert_called_once_with(*probe_tailnet_isolation.LIMA_BLOCKED_MULTICAST)
+        multicast.assert_not_called()
 
     def test_lima_probe_enters_the_running_teagramd_network_namespace(self) -> None:
         with (
@@ -120,10 +120,11 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
                 return_value=mock.Mock(returncode=0),
             ) as run,
             mock.patch.object(
-                probe_tailnet_isolation,
-                "lima_multicast_drop_packet_count",
-                side_effect=(10, 11),
-            ) as multicast_counter,
+                probe_tailnet_isolation, "lima_firewall_lock_acquire", return_value=42
+            ) as acquire_lock,
+            mock.patch.object(
+                probe_tailnet_isolation, "lima_firewall_lock_release"
+            ) as release_lock,
             mock.patch.object(
                 probe_tailnet_isolation,
                 "lima_multicast_drop_rule_position",
@@ -142,16 +143,28 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
         ):
             probe_tailnet_isolation.run_lima_probe_from_host()
 
-        command = run.call_args.args[0]
-        self.assertEqual(command[:5], ["nsenter", "--target", "4321", "--net", "--"])
-        self.assertEqual(command[-1], "--inside")
-        self.assertEqual(run.call_args.kwargs["env"]["TEAGRAM_DEMO_LAN_GATEWAY"], "10.0.0.1")
-        self.assertEqual(run.call_args.kwargs["env"]["TEAGRAM_DEMO_HOST_ADDRESSES"], "10.0.0.2")
-        self.assertEqual(run.call_args.kwargs["env"]["TEAGRAM_DEMO_IPV6_ENABLED"], "false")
-        multicast_port = int(run.call_args.kwargs["env"]["TEAGRAM_DEMO_MULTICAST_PROBE_PORT"])
+        self.assertEqual(run.call_count, 2)
+        inside_command, multicast_command = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(inside_command[:5], ["nsenter", "--target", "4321", "--net", "--"])
+        self.assertEqual(inside_command[-1], "--inside")
+        self.assertEqual(
+            run.call_args_list[0].kwargs["env"]["TEAGRAM_DEMO_LAN_GATEWAY"], "10.0.0.1"
+        )
+        self.assertEqual(
+            run.call_args_list[0].kwargs["env"]["TEAGRAM_DEMO_HOST_ADDRESSES"], "10.0.0.2"
+        )
+        self.assertEqual(
+            run.call_args_list[0].kwargs["env"]["TEAGRAM_DEMO_IPV6_ENABLED"], "false"
+        )
+        self.assertEqual(multicast_command[:5], ["nsenter", "--target", "4321", "--net", "--"])
+        self.assertEqual(multicast_command[-1], "--multicast-only")
+        multicast_port = int(
+            run.call_args_list[1].kwargs["env"]["TEAGRAM_DEMO_MULTICAST_PROBE_PORT"]
+        )
         self.assertGreaterEqual(multicast_port, 32768)
         self.assertLessEqual(multicast_port, 65535)
-        multicast_counter.assert_has_calls([mock.call(), mock.call()])
+        acquire_lock.assert_called_once_with()
+        release_lock.assert_called_once_with(42)
         probe_counter.assert_has_calls(
             [
                 mock.call("198.18.132.8", multicast_port, mock.ANY),
@@ -159,7 +172,7 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
             ]
         )
         add_rule, remove_rule = [call.args[0] for call in iptables_command.call_args_list]
-        self.assertEqual(add_rule[5:8], ["-I", "TEAGRAM_DEMO_EGRESS", "3"])
+        self.assertEqual(add_rule[5:8], ["-I", "TEAGRAM_DEMO_INPUT", "3"])
         self.assertIn("198.18.132.8/32", add_rule)
         self.assertIn(str(multicast_port), add_rule)
         self.assertIn("LOG", add_rule)
@@ -179,7 +192,7 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
             ],
         )
 
-    def test_unrelated_multicast_drop_does_not_make_lima_probe_pass(self) -> None:
+    def test_missing_probe_packet_counter_does_not_make_lima_probe_pass(self) -> None:
         with (
             mock.patch.object(probe_tailnet_isolation.os, "geteuid", return_value=0),
             mock.patch.object(
@@ -205,9 +218,10 @@ class ProbeTailnetIsolationTests(unittest.TestCase):
                 return_value=mock.Mock(returncode=0),
             ),
             mock.patch.object(
-                probe_tailnet_isolation,
-                "lima_multicast_drop_packet_count",
-                side_effect=(10, 11),
+                probe_tailnet_isolation, "lima_firewall_lock_acquire", return_value=42
+            ),
+            mock.patch.object(
+                probe_tailnet_isolation, "lima_firewall_lock_release"
             ),
             mock.patch.object(
                 probe_tailnet_isolation,
@@ -335,32 +349,17 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
             b"teagram-demo-egress-probe", ("224.0.0.1", 9)
         )
 
-    def test_multicast_probe_requires_firewall_drop_counter_match(self) -> None:
-        output = """Chain TEAGRAM_DEMO_EGRESS (2 references)
- pkts bytes target prot opt in out source destination
-   3  180 DROP   all  --  *  *  0.0.0.0/0 224.0.0.0/4
-"""
-        self.assertEqual(
-            probe_tailnet_isolation.multicast_drop_count_from_iptables_output(output), 3
-        )
-        with mock.patch.object(
-            probe_tailnet_isolation, "fail", side_effect=SystemExit
-        ), self.assertRaises(SystemExit):
-            probe_tailnet_isolation.multicast_drop_count_from_iptables_output(
-                output.replace("224.0.0.0/4", "224.0.0.0/24")
-            )
-
     def test_multicast_probe_counter_matches_its_source_port_and_token(self) -> None:
         output = "\n".join(
             (
                 "*filter",
-                "[41:2460] -A TEAGRAM_DEMO_EGRESS -s 198.18.132.9/32 "
+                "[41:2460] -A TEAGRAM_DEMO_INPUT -s 198.18.132.9/32 "
                 "-d 224.0.0.0/4 -p udp -m udp --dport 45678 "
                 "-m comment --comment another-probe -j LOG --log-prefix probe-other",
-                "[1:60] -A TEAGRAM_DEMO_EGRESS -s 198.18.132.8/32 "
+                "[1:60] -A TEAGRAM_DEMO_INPUT -s 198.18.132.8/32 "
                 "-d 224.0.0.0/4 -p udp -m udp --dport 45678 "
                 "-m comment --comment teagram-probe-abc123 -j LOG --log-prefix probe-abc123",
-                "[0:0] -A TEAGRAM_DEMO_EGRESS -d 224.0.0.0/4 -j DROP",
+                "[0:0] -A TEAGRAM_DEMO_INPUT -d 224.0.0.0/4 -j DROP",
                 "COMMIT",
             )
         )
@@ -377,39 +376,29 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
                 output, "198.18.132.8", 45679, "teagram-probe-abc123"
             )
 
-    def test_multicast_drop_rule_position_counts_only_the_egress_chain(self) -> None:
+    def test_multicast_drop_rule_position_counts_only_the_input_chain(self) -> None:
         output = """*filter
 [0:0] -A TEAGRAM_DEMO_EGRESS -d 198.18.132.0/24 -j RETURN
 [0:0] -A TEAGRAM_DEMO_EGRESS -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -j RETURN
 [0:0] -A TEAGRAM_DEMO_EGRESS -d 224.0.0.0/4 -j DROP
+[0:0] -A TEAGRAM_DEMO_INPUT -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -j RETURN
+[0:0] -A TEAGRAM_DEMO_INPUT -d 198.18.130.1/32 -j DROP
+[0:0] -A TEAGRAM_DEMO_INPUT -d 198.18.132.1/32 -j DROP
+[0:0] -A TEAGRAM_DEMO_INPUT -d 198.18.133.1/32 -j DROP
+[0:0] -A TEAGRAM_DEMO_INPUT -d 10.0.0.0/8 -j DROP
+[0:0] -A TEAGRAM_DEMO_INPUT -d 172.16.0.0/12 -j DROP
+[0:0] -A TEAGRAM_DEMO_INPUT -d 192.168.0.0/16 -j DROP
+[0:0] -A TEAGRAM_DEMO_INPUT -d 100.64.0.0/10 -j DROP
+[0:0] -A TEAGRAM_DEMO_INPUT -d 169.254.0.0/16 -j DROP
 [0:0] -A TEAGRAM_DEMO_INPUT -d 224.0.0.0/4 -j DROP
 COMMIT
 """
         with mock.patch.object(
             probe_tailnet_isolation, "_one_line_command", return_value=output
         ) as command:
-            self.assertEqual(probe_tailnet_isolation.lima_multicast_drop_rule_position(), 3)
+            self.assertEqual(probe_tailnet_isolation.lima_multicast_drop_rule_position(), 10)
 
         command.assert_called_once_with(["iptables-save", "-c", "-t", "filter"])
-
-    def test_multicast_firewall_counter_sums_input_and_forward_chains(self) -> None:
-        outputs = iter(
-            (
-                " 2 120 DROP all -- * * 0.0.0.0/0 224.0.0.0/4",
-                " 5 300 DROP all -- * * 0.0.0.0/0 224.0.0.0/4",
-            )
-        )
-        with mock.patch.object(
-            probe_tailnet_isolation,
-            "_one_line_command",
-            side_effect=lambda command: next(outputs),
-        ) as command:
-            self.assertEqual(probe_tailnet_isolation.lima_multicast_drop_packet_count(), 7)
-
-        self.assertEqual(
-            [call.args[0][-1] for call in command.call_args_list],
-            ["TEAGRAM_DEMO_EGRESS", "TEAGRAM_DEMO_INPUT"],
-        )
 
     def test_reachable_destination_fails(self) -> None:
         connection = mock.Mock()
