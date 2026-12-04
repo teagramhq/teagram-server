@@ -1038,7 +1038,11 @@ stack_supervise
                 f"#!{sys.executable}\n"
                 "import os\n"
                 "import sys\n"
-                "if sys.argv[1:2] == ['-']:\n"
+                "if sys.argv[1:2] == ['-'] and sys.argv[2:] in (\n"
+                "    ['198.18.130.0/24'],\n"
+                "    ['198.18.132.0/24'],\n"
+                "    ['198.18.133.0/24'],\n"
+                "):\n"
                 "    raise SystemExit(1)\n"
                 f"real_python = {sys.executable!r}\n"
                 "os.execv(real_python, [real_python, *sys.argv[1:]])\n",
