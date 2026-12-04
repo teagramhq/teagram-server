@@ -332,8 +332,11 @@ class ActionsCachePolicyTests(unittest.TestCase):
             result: subprocess.CompletedProcess[str],
             sentinel: Path,
             outside_targets: tuple[Path, ...] = (),
+            expected_error: str = "",
         ) -> None:
             self.assertEqual(result.returncode, 1, result.stderr)
+            if expected_error:
+                self.assertIn(expected_error, result.stderr)
             self.assertEqual(sentinel.stat().st_mtime_ns, baseline_mtime_ns)
             for target in outside_targets:
                 self.assertEqual(target.stat().st_mtime_ns, baseline_mtime_ns)
@@ -355,6 +358,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
                     assert_rejected_without_changes(
                         run_restore(cache, mtime_manifest, trim_state_manifest),
                         sentinel,
+                        expected_error="invalid cache path",
                     )
 
         with tempfile.TemporaryDirectory(prefix="go-build-cache-symlink-") as temporary:
@@ -378,6 +382,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 run_restore(cache, mtime_manifest, trim_state_manifest),
                 sentinel,
                 (outside_file,),
+                expected_error="cache path is a symbolic link",
             )
             self.assertEqual(
                 os.stat(cache_symlink, follow_symlinks=False).st_mtime_ns,
@@ -403,6 +408,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 run_restore(cache, mtime_manifest, trim_state_manifest),
                 sentinel,
                 (outside_file,),
+                expected_error="cache path escapes Go build cache",
             )
 
         with tempfile.TemporaryDirectory(prefix="go-build-cache-trim-symlink-") as temporary:
@@ -427,6 +433,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 run_restore(cache, mtime_manifest, trim_state_manifest),
                 sentinel,
                 (outside_file,),
+                expected_error="trim state path is a symbolic link",
             )
             self.assertEqual(
                 os.stat(trim_symlink, follow_symlinks=False).st_mtime_ns,
