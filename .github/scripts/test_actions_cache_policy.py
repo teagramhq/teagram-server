@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -56,6 +57,8 @@ class ActionsCachePolicyTests(unittest.TestCase):
             executable.chmod(0o755)
 
             archive = root / "go-build-cache.tar"
+            mtime_manifest = root / "go-build-cache-mtimes.tsv"
+            trim_state = root / "go-build-cache-trim-state.txt"
             subprocess.run(
                 [
                     "bash",
@@ -63,6 +66,8 @@ class ActionsCachePolicyTests(unittest.TestCase):
                     str(cache),
                     str(baseline),
                     str(archive),
+                    str(mtime_manifest),
+                    str(trim_state),
                 ],
                 check=True,
             )
@@ -99,6 +104,8 @@ class ActionsCachePolicyTests(unittest.TestCase):
             existing.write_bytes(b"from prior cache")
             baseline = root / "go-build-cache-before.list"
             archive = root / "go-build-cache-delta.tar"
+            mtime_manifest = root / "go-build-cache-mtimes.tsv"
+            trim_state = root / "go-build-cache-trim-state.txt"
 
             subprocess.run(
                 ["bash", str(snapshot_script), str(cache), str(baseline)],
@@ -115,6 +122,8 @@ class ActionsCachePolicyTests(unittest.TestCase):
                     str(cache),
                     str(baseline),
                     str(archive),
+                    str(mtime_manifest),
+                    str(trim_state),
                 ],
                 check=True,
             )
@@ -127,6 +136,8 @@ class ActionsCachePolicyTests(unittest.TestCase):
             ).stdout.splitlines()
             self.assertIn("go-build/01/new-d", listing)
             self.assertNotIn("go-build/00/existing-d", listing)
+            self.assertEqual(mtime_manifest.read_text(encoding="ascii"), "unchanged\n")
+            self.assertEqual(trim_state.read_text(encoding="ascii"), "unchanged\n")
 
             restored = root / "restored"
             restored_cache = restored / "go-build"
@@ -172,6 +183,163 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 (restored_cache / "02" / "other-d").read_bytes(),
                 b"another job's cache entry",
             )
+
+    def test_go_build_cache_exports_and_restores_touched_baseline_mtimes(self) -> None:
+        scripts = Path(__file__).parent
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-touched-") as temporary:
+            root = Path(temporary)
+            cache = root / "cache" / "go-build"
+            existing = cache / "00" / "existing-d"
+            existing.parent.mkdir(parents=True)
+            existing.write_bytes(b"from prior cache")
+            executable_dir = cache / "00" / "executable-d"
+            executable_dir.mkdir()
+            (executable_dir / "teagramd").write_bytes(b"cached executable")
+            trim_file = cache / "trim.txt"
+            trim_file.write_text("1700000000", encoding="ascii")
+            baseline_mtime_ns = 1_700_000_000_123_456_789
+            touched_mtime_ns = 1_700_000_123_456_789_000
+            os.utime(existing, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(executable_dir, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(trim_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+
+            baseline = root / "go-build-cache-before.list"
+            subprocess.run(
+                ["bash", str(scripts / "snapshot_go_build_cache.sh"), str(cache), str(baseline)],
+                check=True,
+            )
+            os.utime(existing, ns=(touched_mtime_ns, touched_mtime_ns))
+            os.utime(executable_dir, ns=(touched_mtime_ns, touched_mtime_ns))
+            trim_file.write_text("1700000123", encoding="ascii")
+            os.utime(trim_file, ns=(touched_mtime_ns, touched_mtime_ns))
+
+            archive = root / "go-build-cache-delta.tar"
+            mtime_manifest = root / "go-build-cache-mtimes.tsv"
+            trim_state = root / "go-build-cache-trim-state.txt"
+            subprocess.run(
+                [
+                    "bash",
+                    str(scripts / "archive_go_build_cache_delta.sh"),
+                    str(cache),
+                    str(baseline),
+                    str(archive),
+                    str(mtime_manifest),
+                    str(trim_state),
+                ],
+                check=True,
+            )
+            self.assertEqual(
+                mtime_manifest.read_text(encoding="utf-8"),
+                "00/executable-d\t1700000123.4567890000\n"
+                "00/existing-d\t1700000123.4567890000\n"
+                "trim.txt\t1700000123.4567890000\n",
+            )
+            self.assertEqual(trim_state.read_text(encoding="ascii"), "1700000123")
+            self.assertEqual(
+                subprocess.run(
+                    ["tar", "-tf", str(archive)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.splitlines(),
+                ["go-build/"],
+            )
+
+            restored = root / "restored" / "go-build"
+            restored_existing = restored / "00" / "existing-d"
+            restored_existing.parent.mkdir(parents=True)
+            restored_existing.write_bytes(existing.read_bytes())
+            os.utime(restored_existing, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            restored_executable_dir = restored / "00" / "executable-d"
+            restored_executable_dir.mkdir()
+            (restored_executable_dir / "teagramd").write_bytes(b"cached executable")
+            restored_trim_file = restored / "trim.txt"
+            restored_trim_file.write_text("1700000000", encoding="ascii")
+            os.utime(
+                restored_executable_dir,
+                ns=(baseline_mtime_ns, baseline_mtime_ns),
+            )
+            os.utime(restored_trim_file, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            subprocess.run(
+                ["tar", "-xf", str(archive), "-C", str(restored.parent)],
+                check=True,
+            )
+
+            older_manifest = root / "older-mtimes.tsv"
+            older_manifest.write_text(
+                "00/existing-d\t1700000060.000000000\n", encoding="utf-8"
+            )
+            older_trim_state = root / "older-trim-state.txt"
+            older_trim_state.write_text("1700000060", encoding="ascii")
+            subprocess.run(
+                [
+                    "python3",
+                    str(scripts / "restore_go_build_cache_mtimes.py"),
+                    str(restored),
+                    "--mtime-manifests",
+                    str(mtime_manifest),
+                    str(older_manifest),
+                    "--trim-state-manifests",
+                    str(trim_state),
+                    str(older_trim_state),
+                ],
+                check=True,
+            )
+            self.assertEqual(restored_existing.stat().st_mtime_ns, touched_mtime_ns)
+            self.assertEqual(
+                restored_executable_dir.stat().st_mtime_ns, touched_mtime_ns
+            )
+            self.assertEqual(restored_trim_file.read_text(encoding="ascii"), "1700000123")
+            self.assertEqual(restored_trim_file.stat().st_mtime_ns, touched_mtime_ns)
+
+    def test_go_build_cache_empty_delta_archives_only_root_and_keeps_baseline(self) -> None:
+        scripts = Path(__file__).parent
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-empty-delta-") as temporary:
+            root = Path(temporary)
+            cache = root / "cache" / "go-build"
+            existing = cache / "00" / "existing-d"
+            existing.parent.mkdir(parents=True)
+            existing.write_bytes(b"restored baseline")
+            baseline = root / "go-build-cache-before.list"
+            archive = root / "go-build-cache-empty.tar"
+            mtime_manifest = root / "go-build-cache-mtimes.tsv"
+            trim_state = root / "go-build-cache-trim-state.txt"
+            subprocess.run(
+                ["bash", str(scripts / "snapshot_go_build_cache.sh"), str(cache), str(baseline)],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "bash",
+                    str(scripts / "archive_go_build_cache_delta.sh"),
+                    str(cache),
+                    str(baseline),
+                    str(archive),
+                    str(mtime_manifest),
+                    str(trim_state),
+                ],
+                check=True,
+            )
+
+            listing = subprocess.run(
+                ["tar", "-tf", str(archive)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.splitlines()
+            self.assertEqual(listing, ["go-build/"])
+            self.assertEqual(mtime_manifest.read_text(encoding="ascii"), "unchanged\n")
+            self.assertEqual(trim_state.read_text(encoding="ascii"), "unchanged\n")
+
+            restored = root / "restored"
+            restored_existing = restored / "go-build" / "00" / "existing-d"
+            restored_existing.parent.mkdir(parents=True)
+            restored_existing.write_bytes(existing.read_bytes())
+            subprocess.run(
+                ["tar", "-xf", str(archive), "-C", str(restored)],
+                check=True,
+            )
+            self.assertEqual(restored_existing.read_bytes(), b"restored baseline")
 
     def test_go_build_cache_is_readable_by_prs_and_all_suites_upload_outputs(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
@@ -229,7 +397,9 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 self.assertIn(
                     'archive_go_build_cache_delta.sh "$HOME/.cache/go-build" '
                     '"$RUNNER_TEMP/go-build-cache-before.list" '
-                    '"$RUNNER_TEMP/go-build-cache.tar"',
+                    '"$RUNNER_TEMP/go-build-cache.tar" '
+                    '"$RUNNER_TEMP/go-build-cache-mtimes.tsv" '
+                    '"$RUNNER_TEMP/go-build-cache-trim-state.txt"',
                     archive_body,
                 )
                 self.assertLess(
@@ -241,7 +411,13 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 self.assertIn(artifact_output, body)
                 self.assertIn(f"name: {artifact_name}", body)
                 self.assertIn(
-                    "path: ${{ runner.temp }}/go-build-cache.tar", body
+                    "${{ runner.temp }}/go-build-cache.tar", body
+                )
+                self.assertIn(
+                    "${{ runner.temp }}/go-build-cache-mtimes.tsv", body
+                )
+                self.assertIn(
+                    "${{ runner.temp }}/go-build-cache-trim-state.txt", body
                 )
                 self.assertIn("retention-days: 1", body)
                 self.assertNotIn("Prune previous Go build snapshots", body)
@@ -336,7 +512,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
             cache_body.index("- name: Download Go build cache from test-go-fleet-cap"),
             cache_body.index("- name: Prune previous Go build snapshots"),
         )
-        restore_modes = cache_body.index("- name: Restore Go build cache file modes")
+        restore_modes = cache_body.index("- name: Restore Go build cache deltas and metadata")
         self.assertLess(
             cache_body.index("- name: Download Go build cache from test-go-fleet-cap"),
             restore_modes,
@@ -345,6 +521,19 @@ class ActionsCachePolicyTests(unittest.TestCase):
             'tar --skip-old-files -xf "$snapshot" -C "$HOME/.cache"',
             cache_body[restore_modes:],
         )
+        self.assertIn(
+            "python3 .github/scripts/restore_go_build_cache_mtimes.py",
+            cache_body[restore_modes:],
+        )
+        self.assertIn(
+            '"$RUNNER_TEMP"/go-build-cache/*/go-build-cache-mtimes.tsv',
+            cache_body[restore_modes:],
+        )
+        self.assertIn(
+            '"$RUNNER_TEMP"/go-build-cache/*/go-build-cache-trim-state.txt',
+            cache_body[restore_modes:],
+        )
+        self.assertIn("--trim-state-manifests", cache_body[restore_modes:])
         self.assertLess(
             restore_modes,
             cache_body.index("- name: Prune previous Go build snapshots"),
@@ -450,8 +639,22 @@ class ActionsCachePolicyTests(unittest.TestCase):
         self.assertIn(
             'archive_go_build_cache_delta.sh "$HOME/.cache/go-build" '
             '"$RUNNER_TEMP/go-build-cache-before.list" '
-            '"$RUNNER_TEMP/go-build-cache.tar"',
+            '"$RUNNER_TEMP/go-build-cache.tar" '
+            '"$RUNNER_TEMP/go-build-cache-mtimes.tsv" '
+            '"$RUNNER_TEMP/go-build-cache-trim-state.txt"',
             normalized_action,
+        )
+        self.assertIn(
+            "${{ runner.temp }}/go-build-cache.tar",
+            action,
+        )
+        self.assertIn(
+            "${{ runner.temp }}/go-build-cache-mtimes.tsv",
+            action,
+        )
+        self.assertIn(
+            "${{ runner.temp }}/go-build-cache-trim-state.txt",
+            action,
         )
         self.assertIn(
             'go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/teagramd" ./cmd/teagramd',

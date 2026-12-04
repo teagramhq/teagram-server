@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-if [[ $# != 3 ]]; then
-  echo "usage: $0 <cache-dir> <baseline-manifest> <archive>" >&2
+if [[ $# != 5 ]]; then
+  echo "usage: $0 <cache-dir> <baseline-manifest> <archive> <mtime-manifest> <trim-state>" >&2
   exit 2
 fi
 
 cache_dir=$1
 baseline=$2
 archive=$3
+mtime_manifest=$4
+trim_state=$5
 if [[ ! -d "$cache_dir" ]]; then
   echo "Go build cache directory does not exist: $cache_dir" >&2
   exit 1
@@ -23,14 +25,41 @@ cache_name=$(basename "$cache_dir")
 temporary_dir=$(mktemp -d)
 trap 'rm -rf -- "$temporary_dir"' EXIT
 
-find "$cache_dir" -type f -printf '%P\n' | LC_ALL=C sort -u > "$temporary_dir/current.list"
-# Go build cache entries are immutable, so the baseline's paths need no new copy.
-LC_ALL=C comm -13 "$baseline" "$temporary_dir/current.list" > "$temporary_dir/delta.list"
+LC_ALL=C find "$cache_dir" -mindepth 1 \( -type f -o -type d \) \
+  -printf '%P\t%T@\t%y\n' \
+  | LC_ALL=C sort -t $'\t' -k1,1 > "$temporary_dir/current.tsv"
+awk -F '\t' '$3 == "f" { print $1 }' "$baseline" > "$temporary_dir/baseline.list"
+awk -F '\t' '$3 == "f" { print $1 }' "$temporary_dir/current.tsv" > "$temporary_dir/current.list"
+# Cache outputs are immutable; record refreshed mtimes and mutable trim state separately.
+LC_ALL=C comm -13 "$temporary_dir/baseline.list" "$temporary_dir/current.list" \
+  > "$temporary_dir/delta.list"
+LC_ALL=C join -t $'\t' "$baseline" "$temporary_dir/current.tsv" \
+  | awk -F '\t' '$2 != $4 || $3 != $5 { print $1 "\t" $4 }' \
+    > "$temporary_dir/touched.tsv"
 while IFS= read -r path; do
   printf '%s/%s\n' "$cache_name" "$path"
 done < "$temporary_dir/delta.list" > "$temporary_dir/archive.list"
 
-mkdir -p -- "$(dirname "$archive")"
+mkdir -p -- "$(dirname "$archive")" "$(dirname "$mtime_manifest")" \
+  "$(dirname "$trim_state")"
+if [[ -s "$temporary_dir/touched.tsv" ]]; then
+  cp -- "$temporary_dir/touched.tsv" "$mtime_manifest"
+else
+  printf 'unchanged\n' > "$mtime_manifest"
+fi
+trim_changed=0
+if grep -Fqx 'trim.txt' "$temporary_dir/delta.list"; then
+  trim_changed=1
+fi
+if awk -F '\t' '$1 == "trim.txt" { found = 1 } END { exit !found }' \
+  "$temporary_dir/touched.tsv"; then
+  trim_changed=1
+fi
+if (( trim_changed )) && [[ -f "$cache_dir/trim.txt" ]]; then
+  cp -- "$cache_dir/trim.txt" "$trim_state"
+else
+  printf 'unchanged\n' > "$trim_state"
+fi
 if [[ -s "$temporary_dir/archive.list" ]]; then
   tar -cf "$archive" -C "$cache_parent" -T "$temporary_dir/archive.list"
 else
@@ -38,5 +67,7 @@ else
 fi
 
 file_count=$(wc -l < "$temporary_dir/delta.list")
+touched_count=$(wc -l < "$temporary_dir/touched.tsv")
 archive_size=$(stat -c '%s' "$archive")
-printf 'Archived %s new Go build cache files (%s bytes)\n' "$file_count" "$archive_size"
+printf 'Archived %s new Go build cache files (%s bytes); recorded %s refreshed entries\n' \
+  "$file_count" "$archive_size" "$touched_count"

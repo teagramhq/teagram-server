@@ -137,7 +137,8 @@ runs:
       run: >-
         bash .github/scripts/archive_go_build_cache_delta.sh
         "$HOME/.cache/go-build" "$RUNNER_TEMP/go-build-cache-before.list"
-        "$RUNNER_TEMP/go-build-cache.tar"
+        "$RUNNER_TEMP/go-build-cache.tar" "$RUNNER_TEMP/go-build-cache-mtimes.tsv"
+        "$RUNNER_TEMP/go-build-cache-trim-state.txt"
 
     - name: Upload Go build cache delta
       id: upload_build_cache
@@ -145,6 +146,9 @@ runs:
       uses: actions/upload-artifact@v7.0.1
       with:
         name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-build-linux-${{ inputs.target }}
-        path: ${{ runner.temp }}/go-build-cache.tar
+        path: |
+          ${{ runner.temp }}/go-build-cache.tar
+          ${{ runner.temp }}/go-build-cache-mtimes.tsv
+          ${{ runner.temp }}/go-build-cache-trim-state.txt
         if-no-files-found: error
         retention-days: 1

@@ -1020,7 +1020,8 @@ jobs:
         run: >-
           bash .github/scripts/archive_go_build_cache_delta.sh
           "$HOME/.cache/go-build" "$RUNNER_TEMP/go-build-cache-before.list"
-          "$RUNNER_TEMP/go-build-cache.tar"
+          "$RUNNER_TEMP/go-build-cache.tar" "$RUNNER_TEMP/go-build-cache-mtimes.tsv"
+          "$RUNNER_TEMP/go-build-cache-trim-state.txt"
 
       - name: Upload Go build cache delta
         id: upload_go_build_cache
@@ -1028,7 +1029,10 @@ jobs:
         uses: actions/upload-artifact@v7.0.1
         with:
           name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-          path: ${{ runner.temp }}/go-build-cache.tar
+          path: |
+            ${{ runner.temp }}/go-build-cache.tar
+            ${{ runner.temp }}/go-build-cache-mtimes.tsv
+            ${{ runner.temp }}/go-build-cache-trim-state.txt
           if-no-files-found: error
           retention-days: 1
 
@@ -1098,7 +1102,8 @@ jobs:
         run: >-
           bash .github/scripts/archive_go_build_cache_delta.sh
           "$HOME/.cache/go-build" "$RUNNER_TEMP/go-build-cache-before.list"
-          "$RUNNER_TEMP/go-build-cache.tar"
+          "$RUNNER_TEMP/go-build-cache.tar" "$RUNNER_TEMP/go-build-cache-mtimes.tsv"
+          "$RUNNER_TEMP/go-build-cache-trim-state.txt"
 
       - name: Upload Go build cache delta
         id: upload_go_build_cache
@@ -1106,7 +1111,10 @@ jobs:
         uses: actions/upload-artifact@v7.0.1
         with:
           name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-          path: ${{ runner.temp }}/go-build-cache.tar
+          path: |
+            ${{ runner.temp }}/go-build-cache.tar
+            ${{ runner.temp }}/go-build-cache-mtimes.tsv
+            ${{ runner.temp }}/go-build-cache-trim-state.txt
           if-no-files-found: error
           retention-days: 1
 
@@ -1182,7 +1190,8 @@ jobs:
         run: >-
           bash .github/scripts/archive_go_build_cache_delta.sh
           "$HOME/.cache/go-build" "$RUNNER_TEMP/go-build-cache-before.list"
-          "$RUNNER_TEMP/go-build-cache.tar"
+          "$RUNNER_TEMP/go-build-cache.tar" "$RUNNER_TEMP/go-build-cache-mtimes.tsv"
+          "$RUNNER_TEMP/go-build-cache-trim-state.txt"
 
       - name: Upload Go build cache delta
         id: upload_go_build_cache
@@ -1190,7 +1199,10 @@ jobs:
         uses: actions/upload-artifact@v7.0.1
         with:
           name: go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-          path: ${{ runner.temp }}/go-build-cache.tar
+          path: |
+            ${{ runner.temp }}/go-build-cache.tar
+            ${{ runner.temp }}/go-build-cache-mtimes.tsv
+            ${{ runner.temp }}/go-build-cache-trim-state.txt
           if-no-files-found: error
           retention-days: 1
 
@@ -1341,7 +1353,7 @@ jobs:
           artifact-ids: ${{ needs.build-linux-mipsle.outputs.build_cache_artifact_id }}
           path: ${{ runner.temp }}/go-build-cache/build-linux-mipsle
 
-      - name: Restore Go build cache file modes
+      - name: Restore Go build cache deltas and metadata
         if: ${{ steps.eligibility.outputs.eligible == 'true' }}
         run: |
           mkdir -p "$HOME/.cache"
@@ -1353,6 +1365,10 @@ jobs:
             fi
             tar --skip-old-files -xf "$snapshot" -C "$HOME/.cache"
           done
+          python3 .github/scripts/restore_go_build_cache_mtimes.py \
+            "$HOME/.cache/go-build" \
+            --mtime-manifests "$RUNNER_TEMP"/go-build-cache/*/go-build-cache-mtimes.tsv \
+            --trim-state-manifests "$RUNNER_TEMP"/go-build-cache/*/go-build-cache-trim-state.txt
 
       # Single-artifact downloads fail if a snapshot is absent. Prune only
       # after every source cache is present so a partial rerun cannot save an
