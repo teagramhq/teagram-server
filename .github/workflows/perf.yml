@@ -13,6 +13,7 @@ on:
       - 'internal/discovery/**'
       - 'internal/fragmentlink/**'
       - 'internal/keycrypt/**'
+      - 'internal/layercompat/**'
       - 'internal/linklanding/**'
       - 'internal/mtproto/**'
       - 'internal/peerhash/**'

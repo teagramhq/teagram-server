@@ -315,7 +315,8 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	}
 
 	if err := s.registry.sendSessionCreatedOnce(ctx, c.authKey.ID, msg.SessionID, s.clock.Now, func() error {
-		return c.sendSessionCreated(ctx, saltFromKeyID(c.authKey.ID))
+		firstMsgID := firstClientMsgID(msg.MessageID, msg.Data())
+		return c.sendSessionCreated(ctx, saltFromKeyID(c.authKey.ID), firstMsgID)
 	}); err != nil {
 		return markRequestFailureCause(requestFailureSessionCreated, err)
 	}
@@ -350,6 +351,29 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		return err
 	}
 	return s.handleWithHandler(c, req, handler)
+}
+
+// firstClientMsgID reports the earliest client message represented by a frame.
+// A container's inner messages carry the IDs of pending RPCs the client may
+// resend after new_session_created, so its threshold must be their minimum ID
+// rather than the later ID of the outer container.
+func firstClientMsgID(messageID int64, body []byte) int64 {
+	buffer := &bin.Buffer{Buf: body}
+	id, err := buffer.PeekID()
+	if err != nil || id != proto.MessageContainerTypeID {
+		return messageID
+	}
+	var container proto.MessageContainer
+	if err := container.Decode(buffer); err != nil || len(container.Messages) == 0 {
+		return messageID
+	}
+	first := container.Messages[0].ID
+	for _, message := range container.Messages[1:] {
+		if message.ID < first {
+			first = message.ID
+		}
+	}
+	return first
 }
 
 func pingDelayDisconnectReadTimeout(disconnectDelay int, fallback time.Duration) time.Duration {

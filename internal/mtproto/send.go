@@ -1632,9 +1632,9 @@ func (c *Conn) SendErr(req *Request, e *tgerr.Error) error {
 }
 
 // sendSessionCreated sends the new_session_created notification.
-func (c *Conn) sendSessionCreated(ctx context.Context, serverSalt int64) error {
+func (c *Conn) sendSessionCreated(ctx context.Context, serverSalt, firstMsgID int64) error {
 	if err := c.send(ctx, proto.MessageFromServer, &mt.NewSessionCreated{
-		FirstMsgID: c.msgID.New(proto.MessageFromClient),
+		FirstMsgID: firstMsgID,
 		ServerSalt: serverSalt,
 	}); err != nil {
 		return fmt.Errorf("send session created: %w", err)
