@@ -10,6 +10,7 @@ import unittest
 import zipfile
 from unittest import mock
 
+import go_build_cache_baseline
 import prune_go_build_cache
 import restore_go_build_cache_mtimes
 
@@ -159,7 +160,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
             overlap = root / "overlap" / "go-build"
             conflicting = overlap / "01" / "new-d"
             conflicting.parent.mkdir(parents=True)
-            conflicting.write_bytes(b"duplicate cache entry")
+            conflicting.write_bytes(b"from this job")
             other = overlap / "02" / "other-d"
             other.parent.mkdir()
             other.write_bytes(b"another job's cache entry")
@@ -168,14 +169,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 check=True,
             )
             subprocess.run(
-                [
-                    "tar",
-                    "--skip-old-files",
-                    "-xf",
-                    str(second),
-                    "-C",
-                    str(restored),
-                ],
+                ["tar", "-xf", str(second), "-C", str(restored)],
                 check=True,
             )
             self.assertEqual(
@@ -185,6 +179,155 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 (restored_cache / "02" / "other-d").read_bytes(),
                 b"another job's cache entry",
             )
+
+    def test_go_build_cache_rewritten_action_index_reaches_the_next_run(self) -> None:
+        scripts = Path(__file__).parent
+        action_id = "a" * 64
+        old_output_id = "b" * 64
+        new_output_id = "c" * 64
+        old_payload = b"previous action output"
+        new_payload = b"rebuilt action output"
+        baseline_mtime_ns = 1_700_000_000_123_456_789
+        updated_mtime_ns = 1_700_000_123_456_789_000
+
+        with tempfile.TemporaryDirectory(prefix="go-build-cache-index-update-") as temporary:
+            root = Path(temporary)
+            cache = root / "cache" / "go-build"
+            shard = cache / "00"
+            shard.mkdir(parents=True)
+            action_index = shard / f"{action_id}-a"
+            action_index.write_text(
+                f"v1 {action_id} {old_output_id} {len(old_payload)} 1\n",
+                encoding="ascii",
+            )
+            (shard / f"{old_output_id}-d").write_bytes(old_payload)
+            os.utime(action_index, ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(shard / f"{old_output_id}-d", ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(shard, ns=(baseline_mtime_ns, baseline_mtime_ns))
+
+            baseline = root / "first-run-baseline.list"
+            subprocess.run(
+                ["bash", str(scripts / "snapshot_go_build_cache.sh"), str(cache), str(baseline)],
+                check=True,
+            )
+
+            action_index.write_text(
+                f"v1 {action_id} {new_output_id} {len(new_payload)} 2\n",
+                encoding="ascii",
+            )
+            (shard / f"{new_output_id}-d").write_bytes(new_payload)
+            os.utime(action_index, ns=(updated_mtime_ns, updated_mtime_ns))
+            os.utime(shard, ns=(updated_mtime_ns, updated_mtime_ns))
+
+            archive = root / "first-run-delta.tar"
+            mtime_manifest = root / "first-run-mtimes.tsv"
+            trim_state = root / "first-run-trim-state.txt"
+            subprocess.run(
+                [
+                    "bash",
+                    str(scripts / "archive_go_build_cache_delta.sh"),
+                    str(cache),
+                    str(baseline),
+                    str(archive),
+                    str(mtime_manifest),
+                    str(trim_state),
+                ],
+                check=True,
+            )
+            archive_files = set(
+                subprocess.run(
+                    ["tar", "-tf", str(archive)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.splitlines()
+            )
+            self.assertIn(f"go-build/00/{action_id}-a", archive_files)
+            self.assertIn(f"go-build/00/{new_output_id}-d", archive_files)
+            self.assertNotIn(f"go-build/00/{old_output_id}-d", archive_files)
+            self.assertIn(
+                f"00/{action_id}-a\t1700000123.4567890000\n",
+                mtime_manifest.read_text(encoding="ascii"),
+            )
+
+            second_run_cache = root / "second-run" / "go-build"
+            second_run_shard = second_run_cache / "00"
+            second_run_shard.mkdir(parents=True)
+            (second_run_shard / f"{action_id}-a").write_text(
+                f"v1 {action_id} {old_output_id} {len(old_payload)} 1\n",
+                encoding="ascii",
+            )
+            (second_run_shard / f"{old_output_id}-d").write_bytes(old_payload)
+            os.utime(second_run_shard / f"{action_id}-a", ns=(baseline_mtime_ns, baseline_mtime_ns))
+            os.utime(second_run_shard / f"{old_output_id}-d", ns=(baseline_mtime_ns, baseline_mtime_ns))
+            subprocess.run(
+                ["tar", "-xf", str(archive), "-C", str(second_run_cache.parent)],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "python3",
+                    str(scripts / "restore_go_build_cache_mtimes.py"),
+                    str(second_run_cache),
+                    "--mtime-manifests",
+                    str(mtime_manifest),
+                    "--trim-state-manifests",
+                    str(trim_state),
+                ],
+                check=True,
+            )
+            restored_action_index = second_run_shard / f"{action_id}-a"
+            self.assertEqual(restored_action_index.stat().st_mtime_ns, updated_mtime_ns)
+
+            second_run_baseline = root / "second-run-baseline.list"
+            subprocess.run(
+                [
+                    "bash",
+                    str(scripts / "snapshot_go_build_cache.sh"),
+                    str(second_run_cache),
+                    str(second_run_baseline),
+                ],
+                check=True,
+            )
+            self.assertIn(
+                f"00/{action_id}-a\t1700000123.4567890000\tf\n",
+                second_run_baseline.read_text(encoding="utf-8"),
+            )
+            restored_index = restored_action_index.read_text(encoding="ascii").split()
+            restored_output_id = restored_index[2]
+            self.assertEqual(restored_output_id, new_output_id)
+            self.assertEqual(
+                (second_run_shard / f"{restored_output_id}-d").read_bytes(),
+                new_payload,
+            )
+
+    def test_go_build_cache_worker_hit_and_merge_miss_skips_snapshot_save(self) -> None:
+        matched_key = "go-build-v2-Linux-sum-hash-12345-1"
+        mode, expected_key = go_build_cache_baseline.select_worker_baseline(
+            [matched_key] * 8
+        )
+
+        self.assertEqual((mode, expected_key), ("matched", matched_key))
+        self.assertFalse(
+            go_build_cache_baseline.baseline_is_available(
+                mode, expected_key, "", ""
+            )
+        )
+
+        self.assertEqual(
+            go_build_cache_baseline.select_worker_baseline([""] * 8),
+            ("empty", ""),
+        )
+        self.assertTrue(
+            go_build_cache_baseline.baseline_is_available("empty", "", "", "")
+        )
+
+        self.assertEqual(
+            go_build_cache_baseline.select_worker_baseline(
+                [matched_key, "", *([matched_key] * 6)]
+            ),
+            ("skip", ""),
+        )
 
     def test_go_build_cache_exports_and_restores_touched_baseline_mtimes(self) -> None:
         scripts = Path(__file__).parent
@@ -561,6 +704,9 @@ class ActionsCachePolicyTests(unittest.TestCase):
         artifact_output = (
             "build_cache_artifact_id: ${{ steps.upload_go_build_cache.outputs.artifact-id }}"
         )
+        matched_key_output = (
+            "build_cache_matched_key: ${{ steps.restore_go_build_cache.outputs.cache-matched-key }}"
+        )
         artifact_name = (
             "go-build-cache-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}"
         )
@@ -583,6 +729,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
                     body,
                 )
                 self.assertIn("uses: actions/cache/restore@v6.1.0", body)
+                self.assertIn("id: restore_go_build_cache", body)
                 baseline_step = re.search(
                     r"(?ms)^      - name: Record Go build cache baseline\n"
                     r"(?P<body>.*?)(?=^      - name:|\Z)",
@@ -622,6 +769,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 self.assertIn("name: Upload Go build cache delta", body)
                 self.assertIn("id: upload_go_build_cache", body)
                 self.assertIn(artifact_output, body)
+                self.assertIn(matched_key_output, body)
                 self.assertIn(f"name: {artifact_name}", body)
                 self.assertIn(
                     "${{ runner.temp }}/go-build-cache.tar", body
@@ -648,8 +796,7 @@ class ActionsCachePolicyTests(unittest.TestCase):
         for target in linux_targets:
             self.assertIn(f"      - build-linux-{target}\n", cache_body)
         self.assertIn(
-            "key: go-build-v2-${{ runner.os }}-"
-            "${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}",
+            "key: ${{ steps.baseline_plan.outputs.key }}",
             cache_body,
         )
         eligibility = cache_body.split("- name: Check whether the complete Go cache can be saved", 1)[1]
@@ -681,6 +828,47 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 f"{env_name}: ${{{{ needs.{job_name}.outputs.build_cache_artifact_id }}}}",
                 eligibility,
             )
+        cache_key_envs = (
+            ("test-go", "TEST_GO_CACHE_MATCHED_KEY"),
+            ("test-go-e2e", "TEST_GO_E2E_CACHE_MATCHED_KEY"),
+            ("test-go-fleet-cap", "TEST_GO_FLEET_CAP_CACHE_MATCHED_KEY"),
+            *(
+                (
+                    f"build-linux-{target}",
+                    f"BUILD_LINUX_{target.upper()}_CACHE_MATCHED_KEY",
+                )
+                for target in linux_targets
+            ),
+        )
+        for job_name, env_name in cache_key_envs:
+            self.assertIn(
+                f"{env_name}: ${{{{ needs.{job_name}.outputs.build_cache_matched_key }}}}",
+                cache_body,
+            )
+        self.assertIn("python3 .github/scripts/go_build_cache_baseline.py select", cache_body)
+        self.assertIn("id: baseline_plan", cache_body)
+        self.assertIn(
+            "BASELINE_MODE: ${{ steps.baseline_plan.outputs.mode }}",
+            cache_body,
+        )
+        self.assertIn(
+            "BASELINE_KEY: ${{ steps.baseline_plan.outputs.key }}",
+            cache_body,
+        )
+        baseline_restore = re.search(
+            r"(?ms)^      - name: Restore the previous Go build snapshot\n"
+            r"(?P<body>.*?)(?=^      - name:|\Z)",
+            cache_body,
+        )
+        self.assertIsNotNone(baseline_restore, "baseline cache restore step is missing")
+        self.assertNotIn("restore-keys:", baseline_restore.group("body"))
+        self.assertIn(
+            "if: ${{ steps.eligibility.outputs.eligible == 'true' && "
+            "steps.baseline_plan.outputs.mode == 'matched' }}",
+            baseline_restore.group("body"),
+        )
+        self.assertIn("id: baseline_ready", cache_body)
+        self.assertIn("python3 .github/scripts/go_build_cache_baseline.py verify", cache_body)
         self.assertIn("artifact_ids=(", eligibility)
         self.assertIn('for artifact_id in "${artifact_ids[@]}"; do', eligibility)
         self.assertIn('[[ ! "$artifact_id" =~ ^[0-9]+$ ]]', eligibility)
@@ -706,6 +894,24 @@ class ActionsCachePolicyTests(unittest.TestCase):
                 cache_body.index(f"- name: Download Go build cache from {job_name}"),
                 cache_body.index("- name: Prune previous Go build snapshots"),
             )
+        baseline_ready_condition = (
+            "if: ${{ steps.eligibility.outputs.eligible == 'true' && "
+            "steps.baseline_ready.outputs.ready == 'true' }}"
+        )
+        for step_name in (
+            *(f"Download Go build cache from {job_name}" for job_name in test_jobs),
+            *(f"Download Go build cache from linux {target}" for target in linux_targets),
+            "Restore Go build cache deltas and metadata",
+            "Prune previous Go build snapshots",
+            "Save Go build and test results",
+        ):
+            step = re.search(
+                rf"(?ms)^      - name: {re.escape(step_name)}\n"
+                rf"(?P<body>.*?)(?=^      - name:|\Z)",
+                cache_body,
+            )
+            self.assertIsNotNone(step, f"missing conditional cache step: {step_name}")
+            self.assertIn(baseline_ready_condition, step.group("body"))
         for target in linux_targets:
             step_name = f"Download Go build cache from linux {target}"
             self.assertIn(f"- name: {step_name}", cache_body)
@@ -730,10 +936,8 @@ class ActionsCachePolicyTests(unittest.TestCase):
             cache_body.index("- name: Download Go build cache from test-go-fleet-cap"),
             restore_modes,
         )
-        self.assertIn(
-            'tar --skip-old-files -xf "$snapshot" -C "$HOME/.cache"',
-            cache_body[restore_modes:],
-        )
+        self.assertIn('tar -xf "$snapshot" -C "$HOME/.cache"', cache_body[restore_modes:])
+        self.assertNotIn("--skip-old-files", cache_body[restore_modes:])
         self.assertIn(
             "python3 .github/scripts/restore_go_build_cache_mtimes.py",
             cache_body[restore_modes:],
@@ -808,6 +1012,10 @@ class ActionsCachePolicyTests(unittest.TestCase):
                     "build_cache_artifact_id: ${{ steps.linux_cross_build.outputs.build-cache-artifact-id }}",
                     body,
                 )
+                self.assertIn(
+                    "build_cache_matched_key: ${{ steps.linux_cross_build.outputs.build-cache-matched-key }}",
+                    body,
+                )
                 self.assertIn("uses: actions/checkout@v7.0.1", body)
                 self.assertIn("persist-credentials: false", body)
                 self.assertLess(
@@ -828,6 +1036,8 @@ class ActionsCachePolicyTests(unittest.TestCase):
                     )
 
         self.assertNotIn("actions/checkout@", action)
+        self.assertIn("build-cache-matched-key:", action)
+        self.assertIn("id: restore_go_build_cache", action)
         self.assertIn('CGO_ENABLED: "0"', action)
         self.assertIn("GOOS: linux", action)
         self.assertIn("GOARCH: ${{ inputs.goarch }}", action)

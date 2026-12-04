@@ -23,6 +23,9 @@ outputs:
   build-cache-artifact-id:
     description: Artifact ID of the main-only Go build cache delta.
     value: ${{ steps.upload_build_cache.outputs.artifact-id }}
+  build-cache-matched-key:
+    description: Go build cache key restored by this worker.
+    value: ${{ steps.restore_go_build_cache.outputs.cache-matched-key }}
   smoke-result:
     description: MIPS startup smoke result, when emulation is enabled.
     value: ${{ steps.mips_smoke.outputs.result }}
@@ -46,6 +49,7 @@ runs:
       run: go mod download
 
     - name: Restore Go build cache
+      id: restore_go_build_cache
       uses: actions/cache/restore@v6.1.0
       with:
         path: ~/.cache/go-build

@@ -30,15 +30,22 @@ LC_ALL=C find "$cache_dir" -mindepth 1 \( -type f -o -type d \) \
   | LC_ALL=C sort -t $'\t' -k1,1 > "$temporary_dir/current.tsv"
 awk -F '\t' '$3 == "f" { print $1 }' "$baseline" > "$temporary_dir/baseline.list"
 awk -F '\t' '$3 == "f" { print $1 }' "$temporary_dir/current.tsv" > "$temporary_dir/current.list"
-# Cache outputs are immutable; record refreshed mtimes and mutable trim state separately.
+# Cache payloads are immutable, but Go rewrites action indexes when an action
+# starts producing a different output. Record refreshed mtimes separately.
+: > "$temporary_dir/updated-indexes.list"
 LC_ALL=C comm -13 "$temporary_dir/baseline.list" "$temporary_dir/current.list" \
   > "$temporary_dir/delta.list"
 LC_ALL=C join -t $'\t' "$baseline" "$temporary_dir/current.tsv" \
-  | awk -F '\t' '$2 != $4 || $3 != $5 { print $1 "\t" $4 }' \
-    > "$temporary_dir/touched.tsv"
+  | awk -F '\t' -v updated_indexes="$temporary_dir/updated-indexes.list" \
+      '$2 != $4 || $3 != $5 {
+        print $1 "\t" $4
+        if ($1 ~ /-a$/ && $5 == "f") print $1 > updated_indexes
+      }' > "$temporary_dir/touched.tsv"
+cat "$temporary_dir/delta.list" "$temporary_dir/updated-indexes.list" \
+  | LC_ALL=C sort -u > "$temporary_dir/archive-files.list"
 while IFS= read -r path; do
   printf '%s/%s\n' "$cache_name" "$path"
-done < "$temporary_dir/delta.list" > "$temporary_dir/archive.list"
+done < "$temporary_dir/archive-files.list" > "$temporary_dir/archive.list"
 
 mkdir -p -- "$(dirname "$archive")" "$(dirname "$mtime_manifest")" \
   "$(dirname "$trim_state")"
@@ -66,8 +73,8 @@ else
   tar -cf "$archive" --no-recursion -C "$cache_parent" "$cache_name"
 fi
 
-file_count=$(wc -l < "$temporary_dir/delta.list")
+file_count=$(wc -l < "$temporary_dir/archive-files.list")
 touched_count=$(wc -l < "$temporary_dir/touched.tsv")
 archive_size=$(stat -c '%s' "$archive")
-printf 'Archived %s new Go build cache files (%s bytes); recorded %s refreshed entries\n' \
+printf 'Archived %s new or updated Go build cache files (%s bytes); recorded %s refreshed entries\n' \
   "$file_count" "$archive_size" "$touched_count"
