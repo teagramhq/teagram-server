@@ -747,13 +747,12 @@ func TestSQLiteFailedGroupCommitPublishesNoCallerNotifications(t *testing.T) {
 			t.Errorf("close listener: %v", err)
 		}
 	})
-	pool := &sqliteSmokePool{db: database, begin: make(chan struct{}, 2)}
+	pool := &sqliteSmokePool{db: database}
 	store := &Store{pool: pool, notifier: notifier, locker: NewInProcessLocker(), log: slog.Default()}
 	first, err := store.begin(ctx)
 	if err != nil {
 		t.Fatalf("begin first caller: %v", err)
 	}
-	<-pool.begin
 	cleanupStoreTx(t, ctx, first)
 	if _, err := sqliteSmokeBackendTx(t, first).ExecContext(ctx, `INSERT INTO commit_child (parent_id) VALUES (99)`); err != nil {
 		t.Fatalf("write deferred invalid row: %v", err)
@@ -766,17 +765,19 @@ func TestSQLiteFailedGroupCommitPublishesNoCallerNotifications(t *testing.T) {
 		tx  NotifyingTx
 		err error
 	}, 1)
+	secondQueued := make(chan struct{})
+	secondCtx := sqlite.WithWriteQueueObserver(ctx, func() { close(secondQueued) })
 	go func() {
-		tx, err := store.begin(ctx)
+		tx, err := store.begin(secondCtx)
 		secondResult <- struct {
 			tx  NotifyingTx
 			err error
 		}{tx: tx, err: err}
 	}()
 	select {
-	case <-pool.begin:
+	case <-secondQueued:
 	case <-time.After(time.Second):
-		t.Fatal("second caller did not reach the SQLite writer queue")
+		t.Fatal("second caller was not admitted to the SQLite writer queue")
 	}
 	firstCommit := make(chan error, 1)
 	go func() { firstCommit <- first.Commit(ctx) }()
