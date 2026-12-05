@@ -41,7 +41,7 @@ type legacyEncoder struct {
 }
 
 func (e legacyEncoder) Encode(b *bin.Buffer) error {
-	adapted := adapt(reflect.ValueOf(e.enc))
+	adapted, _ := adapt(reflect.ValueOf(e.enc))
 	if !adapted.IsValid() || !adapted.CanInterface() {
 		return fmt.Errorf("cannot adapt response encoder %T", e.enc)
 	}
@@ -122,7 +122,7 @@ func (u *legacyUsersUserFull) EncodeBare(b *bin.Buffer) error {
 	}
 	b.PutVectorHeader(len(u.Chats))
 	for i, chat := range u.Chats {
-		adapted := adapt(reflect.ValueOf(chat))
+		adapted, _ := adapt(reflect.ValueOf(chat))
 		if !adapted.IsValid() || !adapted.CanInterface() {
 			return fmt.Errorf("encode legacy users.userFull chat %d: invalid object", i)
 		}
@@ -143,31 +143,47 @@ func (u *legacyUsersUserFull) EncodeBare(b *bin.Buffer) error {
 	return nil
 }
 
-func adapt(value reflect.Value) reflect.Value {
+func isLeafKind(kind reflect.Kind) bool {
+	switch kind {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128,
+		reflect.String, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		return true
+	default:
+		return false
+	}
+}
+
+func adapt(value reflect.Value) (reflect.Value, bool) {
 	if !value.IsValid() {
-		return value
+		return value, false
 	}
 	if value.Kind() == reflect.Interface {
 		if value.IsNil() {
-			return value
+			return value, false
 		}
-		adapted := adapt(value.Elem())
+		adapted, changed := adapt(value.Elem())
+		if !changed {
+			return value, false
+		}
 		if !adapted.IsValid() {
-			return reflect.Zero(value.Type())
+			return reflect.Zero(value.Type()), true
 		}
 		result := reflect.New(value.Type()).Elem()
 		result.Set(adapted)
-		return result
+		return result, true
 	}
 	if value.Kind() == reflect.Pointer {
 		if value.IsNil() {
-			return value
+			return value, false
 		}
 		switch value.Type() {
 		case channelType:
 			channelPtr, ok := reflect.TypeAssert[*tg.Channel](value)
 			if !ok {
-				return value
+				return value, false
 			}
 			channel := *channelPtr
 			channel.InNews = false
@@ -177,69 +193,106 @@ func adapt(value reflect.Value) reflect.Value {
 			channel.Flags2.Unset(22)
 			channel.Flags2.Unset(23)
 			channel.SetFlags()
-			return reflect.ValueOf(&legacyChannel{Channel: &channel})
+			return reflect.ValueOf(&legacyChannel{Channel: &channel}), true
 		case channelFullType:
 			fullPtr, ok := reflect.TypeAssert[*tg.ChannelFull](value)
 			if !ok {
-				return value
+				return value, false
 			}
 			full := *fullPtr
 			full.ShareTheme = nil
 			full.Flags2.Unset(25)
 			full.SetFlags()
-			return reflect.ValueOf(&legacyChannelFull{ChannelFull: &full})
+			return reflect.ValueOf(&legacyChannelFull{ChannelFull: &full}), true
 		case messageReplyHeaderType:
 			headerPtr, ok := reflect.TypeAssert[*tg.MessageReplyHeader](value)
 			if !ok {
-				return value
+				return value, false
 			}
 			header := *headerPtr
 			header.QuoteRich = nil
 			header.Flags.Unset(14)
 			header.SetFlags()
-			return reflect.ValueOf(&legacyMessageReplyHeader{MessageReplyHeader: &header})
+			return reflect.ValueOf(&legacyMessageReplyHeader{MessageReplyHeader: &header}), true
 		case usersUserFullType:
 			resultPtr, ok := reflect.TypeAssert[*tg.UsersUserFull](value)
 			if !ok {
-				return value
+				return value, false
 			}
 			result := *resultPtr
-			return reflect.ValueOf(&legacyUsersUserFull{UsersUserFull: &result})
+			return reflect.ValueOf(&legacyUsersUserFull{UsersUserFull: &result}), true
+		}
+		adapted, changed := adapt(value.Elem())
+		if !changed {
+			return value, false
 		}
 		result := reflect.New(value.Type().Elem())
-		result.Elem().Set(adapt(value.Elem()))
-		return result
+		result.Elem().Set(adapted)
+		return result, true
 	}
 	switch value.Kind() {
 	case reflect.Struct:
-		result := reflect.New(value.Type()).Elem()
-		result.Set(value)
+		var result reflect.Value
 		for i := range value.NumField() {
 			field := value.Field(i)
-			if !result.Field(i).CanSet() || !field.CanInterface() {
+			if !field.CanInterface() {
 				continue
 			}
-			result.Field(i).Set(adapt(field))
+			adapted, changed := adapt(field)
+			if !changed {
+				continue
+			}
+			if !result.IsValid() {
+				result = reflect.New(value.Type()).Elem()
+				result.Set(value)
+			}
+			result.Field(i).Set(adapted)
 		}
-		return result
+		if !result.IsValid() {
+			return value, false
+		}
+		return result, true
 	case reflect.Slice:
-		if value.IsNil() {
-			return value
+		if isLeafKind(value.Type().Elem().Kind()) {
+			return value, false
 		}
-		result := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
+		var result reflect.Value
 		for i := range value.Len() {
-			result.Index(i).Set(adapt(value.Index(i)))
+			item := value.Index(i)
+			adapted, changed := adapt(item)
+			if !changed {
+				continue
+			}
+			if !result.IsValid() {
+				result = reflect.MakeSlice(value.Type(), value.Len(), value.Cap())
+				reflect.Copy(result, value)
+			}
+			result.Index(i).Set(adapted)
 		}
-		return result
+		if !result.IsValid() {
+			return value, false
+		}
+		return result, true
 	case reflect.Array:
-		result := reflect.New(value.Type()).Elem()
-		result.Set(value)
+		var result reflect.Value
 		for i := range value.Len() {
-			result.Index(i).Set(adapt(value.Index(i)))
+			item := value.Index(i)
+			adapted, changed := adapt(item)
+			if !changed {
+				continue
+			}
+			if !result.IsValid() {
+				result = reflect.New(value.Type()).Elem()
+				result.Set(value)
+			}
+			result.Index(i).Set(adapted)
 		}
-		return result
+		if !result.IsValid() {
+			return value, false
+		}
+		return result, true
 	default:
-		return value
+		return value, false
 	}
 }
 

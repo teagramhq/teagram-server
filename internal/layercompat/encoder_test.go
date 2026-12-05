@@ -175,3 +175,57 @@ func TestForLayerAdaptsNestedConstructorInterfaces(t *testing.T) {
 		t.Fatal("nested reply header did not use only the legacy constructor")
 	}
 }
+
+type observingEncoder struct {
+	Chat    tg.ChatClass
+	File    tg.UploadFileClass
+	Scalar  int
+	Values  []int32
+	observe func(tg.ChatClass, tg.UploadFileClass, int, []int32)
+}
+
+func (e *observingEncoder) Encode(*bin.Buffer) error {
+	e.observe(e.Chat, e.File, e.Scalar, e.Values)
+	return nil
+}
+
+func TestForLayerPreservesUntouchedPayloadWhileAdaptingTLObject(t *testing.T) {
+	payload := make([]byte, 1<<20)
+	values := []int32{3, 5, 8}
+	file := &tg.UploadFile{Bytes: payload}
+	channel := &tg.Channel{ID: 7, Photo: &tg.ChatPhotoEmpty{}}
+
+	var gotChat tg.ChatClass
+	var gotFile tg.UploadFileClass
+	var gotScalar int
+	var gotValues []int32
+	enc := &observingEncoder{
+		Chat:   channel,
+		File:   file,
+		Scalar: 42,
+		Values: values,
+		observe: func(chat tg.ChatClass, upload tg.UploadFileClass, scalar int, numbers []int32) {
+			gotChat, gotFile, gotScalar, gotValues = chat, upload, scalar, numbers
+		},
+	}
+	if err := layercompat.ForLayer(enc, 230, true).Encode(&bin.Buffer{}); err != nil {
+		t.Fatalf("encode legacy response: %v", err)
+	}
+
+	if gotChat == nil || gotChat.TypeID() != 0xd49f34c6 {
+		t.Fatalf("legacy channel constructor = %v, want %#08x", gotChat, uint32(0xd49f34c6))
+	}
+	if gotFile != file {
+		t.Fatal("legacy adaptation copied an unchanged upload.file object")
+	}
+	gotUpload, ok := gotFile.(*tg.UploadFile)
+	if !ok || len(gotUpload.Bytes) != len(payload) || &gotUpload.Bytes[0] != &payload[0] {
+		t.Fatal("legacy adaptation copied unchanged upload.file bytes")
+	}
+	if gotScalar != 42 {
+		t.Fatalf("unrelated scalar = %d, want 42", gotScalar)
+	}
+	if len(gotValues) != len(values) || &gotValues[0] != &values[0] {
+		t.Fatal("legacy adaptation copied an unrelated scalar slice")
+	}
+}
