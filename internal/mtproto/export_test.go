@@ -30,4 +30,5 @@ const (
 	RPCReplayMaxEntries    = rpcReplayMaxEntries
 	RPCReplayMaxBytes      = rpcReplayMaxBytes
 	RPCReplayMaxEntryBytes = rpcReplayMaxEntryBytes
+	RPCReplayMaxEvictedIDs = rpcReplayMaxEvictedIDs
 )

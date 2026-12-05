@@ -11,20 +11,23 @@ import (
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/proto"
+	"github.com/gotd/td/tgerr"
 
 	"github.com/teagramhq/teagram-server/internal/layercompat"
 )
 
-// Wire results are byte-bounded, and source encoders for cross-layer replays
-// are retained only for the most recent rpcReplayMaxSources entries. Evicted
-// request IDs stay marked through the msg_id acceptance window, so an
-// in-window resend is dropped rather than executed twice. Once that window
-// expires, normal msg_id validation can request a new ID and a fresh execution.
+// Wire results are byte-bounded, source encoders for cross-layer replays are
+// retained only for the most recent rpcReplayMaxSources entries, and at most
+// rpcReplayMaxEvictedIDs tombstones are kept per connection. Evicted request
+// IDs stay marked through the msg_id acceptance window, so an in-window resend
+// is dropped rather than executed twice. Once that window expires, normal
+// msg_id validation can request a new ID and a fresh execution.
 const (
 	rpcReplayMaxEntries     = 512
 	rpcReplayMaxBytes       = 512 << 10
 	rpcReplayMaxEntryBytes  = 64 << 10
 	rpcReplayDispatchWindow = msgIDMaxPast + msgIDMaxFuture
+	rpcReplayMaxEvictedIDs  = rpcReplayMaxEntries
 	// Retaining an encoder pins its complete object graph, so keep that window
 	// small and drop changed-family resends after their source is released.
 	rpcReplayMaxSources = 32
@@ -41,6 +44,7 @@ const (
 	rpcReplayAnswer
 	rpcReplayDrop
 	rpcReplayTooLow
+	rpcReplayRateLimited
 )
 
 // rpcReplayCache remembers content requests dispatched on one auth key and
@@ -89,12 +93,13 @@ func (r *rpcReplayCache) reset(authKey, session int64) {
 	*r = rpcReplayCache{authKey: authKey, session: session}
 }
 
-// begin records msgID as dispatched unless it was seen before, in which case
-// it reports how to treat the duplicate and any result to answer it with. A
-// changed-family duplicate whose source encoder aged out is silently dropped
-// instead of being answered with a result from the wrong constructor set. An
-// evicted request is also dropped while its msg_id remains within the accepted
-// time window; an unseen low-water msg_id gets the usual too-low response.
+// begin records msgID as dispatched unless it was seen before or the bounded
+// tombstone budget is full. It reports how to treat a duplicate and any result
+// to answer it with. A changed-family duplicate whose source encoder aged out
+// is silently dropped instead of being answered with a result from the wrong
+// constructor set. An evicted request is also dropped while its msg_id remains
+// within the accepted time window; an unseen low-water msg_id gets the usual
+// too-low response.
 func (r *rpcReplayCache) begin(authKey, session, msgID int64, legacyLayer bool) (rpcReplayVerdict, *rpcReplayResult) {
 	if r.authKey != authKey || r.session != session {
 		r.reset(authKey, session)
@@ -114,6 +119,9 @@ func (r *rpcReplayCache) begin(authKey, session, msgID int64, legacyLayer bool) 
 			return rpcReplayDrop, nil
 		}
 		return rpcReplayTooLow, nil
+	}
+	if len(r.recentlyEvicted) >= rpcReplayMaxEvictedIDs {
+		return rpcReplayRateLimited, nil
 	}
 	if r.results == nil {
 		r.results = make(map[int64]*rpcReplayResult)
@@ -196,6 +204,16 @@ func (r *rpcReplayCache) pruneRecentlyEvicted(now time.Time) {
 	}
 }
 
+func (r *rpcReplayCache) retryAfter(now time.Time) time.Duration {
+	if len(r.recentlyEvictedOrder) == 0 {
+		return time.Second
+	}
+	if wait := r.recentlyEvictedOrder[0].expiresAt.Sub(now); wait > time.Second {
+		return wait
+	}
+	return time.Second
+}
+
 func requestAuthKeyID(req *Request) int64 {
 	return crypto.AuthKey{ID: req.AuthKeyID}.IntID()
 }
@@ -206,6 +224,7 @@ func requestAuthKeyID(req *Request) int64 {
 // of one whose result was too large to keep, is dropped. An evicted request is
 // dropped while its msg_id remains acceptable, while an unseen request below
 // the low-water mark gets bad_msg_notification 16 so the client can correct it.
+// New requests are rate-limited when the per-connection tombstone budget is full.
 func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	writeCtx, cancel := c.boundedWriteContext(context.WithoutCancel(req.Ctx))
 	defer cancel()
@@ -250,6 +269,13 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		}
 		c.answeredLocked(req.MsgID)
 		sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &b)
+	case rpcReplayRateLimited:
+		wait := c.rpcReplay.retryAfter(time.Now())
+		seconds := int((wait + time.Second - 1) / time.Second)
+		c.writeMu.Unlock()
+		// This request was not dispatched, so don't reserve its msg_id. Tell
+		// the client when enough expired replay IDs will free bounded capacity.
+		return false, c.SendErr(req, tgerr.New(420, fmt.Sprintf("FLOOD_WAIT_%d", seconds)))
 	}
 	c.writeMu.Unlock()
 	if sendErr != nil {
