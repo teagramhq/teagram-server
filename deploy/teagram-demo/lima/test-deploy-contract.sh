@@ -84,7 +84,7 @@ sed -n '/^demo_weekly_wipe_select_target() {$/,/^}/p' "$REPO_ROOT/deploy/teagram
   > "$WIPE_TARGET_FUNCTION"
 if env -u DEMO_DEPLOY_TARGET -u TEAGRAM_DEMO_VARIANT \
   TEAGRAM_DEMO_LIMA_ENV_FILE="$TMP_DIR/pre-upgrade-lima.env" \
-  bash -c 'source "$1"; demo_weekly_wipe_select_target; [[ "$DEMO_DEPLOY_TARGET" == lima ]]' \
+  bash -c "source \"\$1\"; demo_weekly_wipe_select_target; [[ \"\$DEMO_DEPLOY_TARGET\" == lima ]]" \
   _ "$WIPE_TARGET_FUNCTION"; then
   ok 'installed weekly wipe selects the Lima stack from lima.env'
 else
@@ -92,7 +92,7 @@ else
 fi
 if env -u TEAGRAM_DEMO_VARIANT DEMO_DEPLOY_TARGET=charlie \
   TEAGRAM_DEMO_LIMA_ENV_FILE="$TMP_DIR/pre-upgrade-lima.env" \
-  bash -c 'source "$1"; demo_weekly_wipe_select_target; [[ "$DEMO_DEPLOY_TARGET" == charlie ]]' \
+  bash -c "source \"\$1\"; demo_weekly_wipe_select_target; [[ \"\$DEMO_DEPLOY_TARGET\" == charlie ]]" \
   _ "$WIPE_TARGET_FUNCTION"; then
   ok 'weekly wipe preserves an explicit deployment target'
 else
@@ -143,7 +143,8 @@ demo_lima_wipe_prepare_seed_override
 [[ -f "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" && ! -L "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" ]]
 BASH
 if env LIMA_WIPE_SEED_FUNCTION="$LIMA_WIPE_SEED_FUNCTION" \
-  LIMA_WIPE_SEED_TMP_DIR="$TMP_DIR/lima-wipe-seed" bash -c 'mkdir -m 0700 "$LIMA_WIPE_SEED_TMP_DIR"; exec bash "$1"' \
+  LIMA_WIPE_SEED_TMP_DIR="$TMP_DIR/lima-wipe-seed" \
+  bash -c "mkdir -m 0700 \"\$LIMA_WIPE_SEED_TMP_DIR\"; exec bash \"\$1\"" \
   _ "$TMP_DIR/run-lima-wipe-seed-contract.sh"; then
   ok 'Lima weekly wipe renders its seed helper from the active release image'
 else
