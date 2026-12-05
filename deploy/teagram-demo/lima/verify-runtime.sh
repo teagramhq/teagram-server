@@ -15,7 +15,7 @@ EVENT_SINCE_FILE=${TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE:-/run/teagram-demo-stack-s
 EVENT_LOG_FILE=${TEAGRAM_DEMO_TEST_OOM_EVENT_LOG:-/var/lib/teagram-demo/lima/runtime/oom-events.log}
 EVENT_MONITOR_PID_FILE=${TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE:-/run/teagram-demo-stack-oom-monitor.pid}
 EVENT_MONITOR_CONTROL=${TEAGRAM_DEMO_TEST_EVENT_MONITOR_CONTROL:-$SCRIPT_DIR/oom-event-monitor-control.py}
-LONG_RUNNING_SERVICES=(postgres teagramd turnstile-egress haproxy edge cloudflared)
+LONG_RUNNING_SERVICES=(postgres teagramd haproxy edge cloudflared)
 ONE_SHOT_SERVICES=(migrate)
 MIN_HEADROOM_BYTES=$((2 * 1024 * 1024))
 MIN_AVAILABLE_KIB=$((100 * 1024))
@@ -39,7 +39,7 @@ if [[ $OMIT_CLOUDFLARED != 0 && $OMIT_CLOUDFLARED != 1 ]] \
   exit 1
 fi
 if [[ $OMIT_CLOUDFLARED == 1 ]]; then
-  LONG_RUNNING_SERVICES=(postgres teagramd turnstile-egress haproxy edge)
+  LONG_RUNNING_SERVICES=(postgres teagramd haproxy edge)
 fi
 
 compose() {

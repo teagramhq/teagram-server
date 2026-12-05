@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Resolves the lima Compose stack against fixture values and asserts the lima
 # acceptance criteria: no qa-invite and no build keys, digest-pinned images,
-# memory limits of at least 6 MiB within the 200 MiB budget, a compatible
-# flock, the blob bind, fixed subnets, and secrets named by check.sh. It also
+# memory limits of at least 6 MiB within the 200 MiB budget, direct filtered
+# server egress, a compatible flock, the blob bind, fixed network addresses,
+# and secrets
+# named by check.sh. It also
 # checks that lima's teagramd environment matches the charlie file except for
-# the lima-specific memory and pool caps, and that check.sh never prints a
-# secret.
+# direct egress and lima-specific memory and pool caps, and that check.sh
+# never prints a secret.
 set -Eeuo pipefail
 
 if [[ "$EUID" -ne 0 ]]; then
@@ -317,7 +319,7 @@ with open(sys.argv[2], encoding="utf-8") as fallback_file:
     fallback = json.load(fallback_file)
 source_services = source["services"]
 fallback_services = fallback["services"]
-expected_overrides = {"postgres", "migrate", "turnstile-egress", "haproxy", "edge"}
+expected_overrides = {"postgres", "migrate", "haproxy", "edge"}
 
 
 def image_identity(image):
@@ -385,6 +387,10 @@ jq '.services.edge.memswap_limit = "3145728"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
 jq '.networks.egress.ipam.config[0].subnet = "198.18.134.0/24"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/subnet.json"
+jq '.networks.backend.ipam.config[0].gateway = "198.18.130.1"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/gateway.json"
+jq '.networks.uncovered = {driver: "bridge", ipam: {config: [{subnet: "198.18.139.0/24"}]}}' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/uncovered-network.json"
 
 # expect DESCRIPTION JQ-FILTER: the filter must evaluate to true on lima's config.
 expect() {
@@ -399,6 +405,8 @@ expect() {
 # Criterion 1: no qa-invite service, no build key, every image pinned by digest.
 expect 'criterion 1: no qa-invite service' \
   '[.services | keys[] | select(startswith("qa-invite"))] | length == 0'
+expect 'criterion 1: no Squid egress service' \
+  '(.services | has("turnstile-egress") | not)'
 expect 'criterion 1: no build key anywhere' \
   '[.services[] | select(has("build"))] | length == 0'
 expect 'criterion 1: every image is pinned by sha256 digest' \
@@ -408,7 +416,18 @@ expect 'criterion 1: v1 fragment links use the demo hostname' \
 expect 'criterion 1: Docker does not auto-start demo containers before isolation' \
   '[.services[] | select(.restart != "no")] | length == 0'
 expect 'criterion 1: outbound services use public DNS upstreams' \
-  '.services["turnstile-egress"].dns == ["1.1.1.1", "1.0.0.1"] and .services.edge.dns == ["1.1.1.1", "1.0.0.1"] and .services.cloudflared.dns == ["1.1.1.1", "1.0.0.1"]'
+  '.services.teagramd.dns == ["1.1.1.1", "1.0.0.1"] and .services.edge.dns == ["1.1.1.1", "1.0.0.1"] and .services.cloudflared.dns == ["1.1.1.1", "1.0.0.1"]'
+expect 'criterion 1: Lima teagramd has no proxy environment' \
+  '[.services.teagramd.environment | keys[] | select(. == "HTTP_PROXY" or . == "HTTPS_PROXY" or . == "NO_PROXY")] | length == 0'
+expect 'criterion 1: HAProxy does not depend on an egress backend' \
+  '(.services.haproxy.depends_on | keys == ["teagramd"]) and
+    .services.haproxy.depends_on.teagramd.condition == "service_started"'
+expect 'criterion 1: teagramd uses the existing filtered egress network' \
+  '.services.teagramd.networks.backend.ipv4_address == "198.18.130.253" and .services.teagramd.networks.egress.gw_priority == 1 and .networks.backend.internal == true and .networks.egress.ipam.config[0].subnet == "198.18.132.0/24" and .networks.egress.enable_ipv6 == false'
+expect 'criterion 1: postgres remains backend-only and teagramd remains private' \
+  '([.services.postgres.networks | keys[]] == ["backend"]) and
+    ((.services.teagramd.ports // []) | length == 0) and
+    .services.teagramd.read_only == true'
 expect 'cloudflared health requires an active tunnel connection' \
   '.services.cloudflared.healthcheck.test == ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]'
 expect 'cloudflared metrics bind to loopback' \
@@ -753,7 +772,7 @@ for value in (
 ):
     if value not in soak_workflow:
         raise SystemExit(f"Lima one-hour dispatch workflow omits {value}")
-for service in ("postgres", "teagramd", "turnstile-egress", "haproxy", "edge", "cloudflared"):
+for service in ("postgres", "teagramd", "haproxy", "edge", "cloudflared"):
     if service not in runtime:
         raise SystemExit(f"Lima runtime memory verification omits {service}")
 if "ONE_SHOT_SERVICES=(migrate)" not in runtime:
@@ -1557,7 +1576,6 @@ if [[ ${1:-} == inspect ]]; then
     case "$service" in
       postgres) limit=71303168; pid=41001 ;;
       teagramd) limit=49283072; pid=41002 ;;
-      turnstile-egress) limit=32505856; pid=41003 ;;
       haproxy) limit=20971520; pid=41004 ;;
       edge) limit=6291456; pid=41005 ;;
       cloudflared) limit=29360128; pid=41006 ;;
@@ -1602,12 +1620,11 @@ if [[ ${1:-} == inspect ]]; then
   fi
 
   case "$service" in
-    turnstile-egress) limit=32505856 ;;
     haproxy) limit=20971520 ;;
-    *) printf 'unexpected proxy service: %s\n' "$service" >&2; exit 64 ;;
+    *) printf 'unexpected service: %s\n' "$service" >&2; exit 64 ;;
   esac
   oom_killed=false
-  if [[ $scenario == startup-oom-killed && $service == turnstile-egress ]]; then
+  if [[ $scenario == startup-oom-killed && $service == haproxy ]]; then
     oom_killed=true
   fi
   printf 'running true %s %s\n' "$oom_killed" "$limit"
@@ -1618,14 +1635,13 @@ if [[ ${1:-} == exec ]]; then
   id=${2:-}
   service=${id#container-}
   case "$service" in
-    turnstile-egress) limit=32505856; peak=10485760 ;;
     haproxy) limit=20971520; peak=5242880 ;;
-    *) printf 'unexpected proxy exec: %s\n' "$service" >&2; exit 64 ;;
+    *) printf 'unexpected service exec: %s\n' "$service" >&2; exit 64 ;;
   esac
   oom_kill=0
-  if [[ $scenario == startup-oom-kill && $service == turnstile-egress ]]; then
+  if [[ $scenario == startup-oom-kill && $service == haproxy ]]; then
     oom_kill=1
-  elif [[ $scenario == startup-low-headroom && $service == turnstile-egress ]]; then
+  elif [[ $scenario == startup-low-headroom && $service == haproxy ]]; then
     peak=$((limit - 2097151))
   fi
   printf '%s %s\n' "$peak" "$oom_kill"
@@ -1781,7 +1797,6 @@ runtime_pid() {
   case "$1" in
     postgres) printf '41001\n' ;;
     teagramd) printf '41002\n' ;;
-    turnstile-egress) printf '41003\n' ;;
     haproxy) printf '41004\n' ;;
     edge) printf '41005\n' ;;
     cloudflared) printf '41006\n' ;;
@@ -1791,12 +1806,11 @@ runtime_pid() {
 
 prepare_runtime_memory_fixture() {
   local scenario=$1 available_kib=$2 service pid limit cgroup_limit peak oom_kill anon kernel shmem
-  for service in postgres teagramd turnstile-egress haproxy edge cloudflared; do
+  for service in postgres teagramd haproxy edge cloudflared; do
     pid=$(runtime_pid "$service")
     case "$service" in
       postgres) limit=71303168 ;;
       teagramd) limit=49283072 ;;
-      turnstile-egress) limit=32505856 ;;
       haproxy) limit=20971520 ;;
       edge) limit=6291456 ;;
       cloudflared) limit=29360128 ;;
@@ -2217,8 +2231,8 @@ expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
   '[.services[] | select((.mem_limit | tonumber) < 6291456 or (.memswap_limit | tonumber) < 6291456)] | length == 0'
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
-expect 'criterion 2: service limits total 200 MiB within the 200 MiB budget' \
-  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 200 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "71303168" and .services.teagramd.mem_limit == "49283072" and .services.cloudflared.mem_limit == "29360128" and .services["turnstile-egress"].mem_limit == "32505856" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
+expect 'criterion 2: service limits total 169 MiB within the 200 MiB budget' \
+  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 169 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "71303168" and .services.teagramd.mem_limit == "49283072" and .services.cloudflared.mem_limit == "29360128" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
 expect 'criterion 2: server has a 47 MiB limit and 17 MiB Go memory limit' \
@@ -2301,11 +2315,11 @@ expect 'criterion 3: teagramd binds the capped blob directory' \
   '.services.teagramd.volumes | any(.type == "bind" and .source == "/srv/teagram-demo-blobs/data" and .target == "/var/lib/teagramd-blobs" and .bind.create_host_path == false)'
 # shellcheck disable=SC2016 # jq variables are intentional literals.
 expect 'container-writable proxy runtime binds are outside the checkout' \
-  '. as $config | (all(["turnstile-egress", "haproxy", "edge"][]; . as $service | [$config.services[$service].volumes[] | select(.target == "/tmp")] as $mounts | ($mounts | length) == 1 and $mounts[0].type == "bind" and ($mounts[0].read_only // false) == false and $mounts[0].bind.create_host_path == false and ($mounts[0].source | startswith("/var/lib/teagram-demo/lima/runtime/tmp/")))) and ([$config.services.haproxy.volumes[] | select(.target == "/run/haproxy" and .type == "bind" and .read_only != true and .bind.create_host_path == false and .source == "/var/lib/teagram-demo/lima/runtime/haproxy-run")] | length) == 1'
+  '. as $config | (all(["haproxy", "edge"][]; . as $service | [$config.services[$service].volumes[] | select(.target == "/tmp")] as $mounts | ($mounts | length) == 1 and $mounts[0].type == "bind" and ($mounts[0].read_only // false) == false and $mounts[0].bind.create_host_path == false and ($mounts[0].source | startswith("/var/lib/teagram-demo/lima/runtime/tmp/")))) and ([$config.services.haproxy.volumes[] | select(.target == "/run/haproxy" and .type == "bind" and .read_only != true and .bind.create_host_path == false and .source == "/var/lib/teagram-demo/lima/runtime/haproxy-run")] | length) == 1'
 
-# Criterion 4: the subnets are fixed and match the documented values.
-expect 'criterion 4: fixed subnets are documented values' \
-  '.networks.backend.ipam.config[0].subnet == "198.18.130.0/24" and .networks.egress.ipam.config[0].subnet == "198.18.132.0/24" and .networks.edge.ipam.config[0].subnet == "198.18.133.0/24"'
+# Criterion 4: subnets and gateways match the firewall policy.
+expect 'criterion 4: fixed subnets and gateway addresses match the firewall policy' \
+  '.networks.backend.ipam.config[0].subnet == "198.18.130.0/24" and .networks.backend.ipam.config[0].gateway == "198.18.130.128" and .networks.egress.ipam.config[0].subnet == "198.18.132.0/24" and .networks.egress.ipam.config[0].gateway == "198.18.132.1" and .networks.edge.ipam.config[0].subnet == "198.18.133.0/24" and .networks.edge.ipam.config[0].gateway == "198.18.133.1"'
 
 # Postgres sized for its limit: the config file must keep shared_buffers and
 # max_connections small enough to fit 68 MiB.
@@ -2330,11 +2344,14 @@ assert_config_failure 'check.sh rejects a build key' 'FAIL config-build:' "$TAMP
 assert_config_failure 'check.sh rejects qa-invite' 'FAIL config-qa-invite:' "$TAMPERED_CONFIG_DIR/qa-invite.json"
 assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL postgres-pool:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
 assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
-  'FAIL mem-limits: all services except one-shot migrate total 250 MiB, budget is 200 MiB' \
+  'FAIL mem-limits: all services except one-shot migrate total 219 MiB, budget is 200 MiB' \
   "$TAMPERED_CONFIG_DIR/memory.json"
 assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
 assert_config_failure 'check.sh rejects an unexpected subnet' 'FAIL subnets:' "$TAMPERED_CONFIG_DIR/subnet.json"
+assert_config_failure 'check.sh rejects a mismatched firewall gateway' 'FAIL subnets:' "$TAMPERED_CONFIG_DIR/gateway.json"
+assert_config_failure 'check.sh rejects a non-internal network outside the installer firewall list' \
+  'FAIL subnets:' "$TAMPERED_CONFIG_DIR/uncovered-network.json"
 
 INCOMPATIBLE_FLOCK_BIN=$TMP_DIR/incompatible-flock-bin
 mkdir -p "$INCOMPATIBLE_FLOCK_BIN"
@@ -2366,11 +2383,11 @@ for unsupported_option in -w -E; do
 done
 
 # Drift guard: images shared with the charlie file are the same digests, and
-# teagramd's environment matches apart from lima's caps and single-server
-# proxy settings.
+# teagramd's environment matches apart from lima's caps, direct egress and
+# single-server settings.
 ROOT_JSON=$TMP_DIR/root.json
 compose -f "$ROOT_COMPOSE" --project-name teagram-demo --profile demo config --format json > "$ROOT_JSON"
-for service in postgres migrate turnstile-egress haproxy edge; do
+for service in postgres migrate haproxy edge; do
   if [[ "$(jq -r --arg s "$service" '.services[$s].image' "$ROOT_JSON")" \
     == "$(jq -r --arg s "$service" '.services[$s].image' "$LIMA_JSON")" ]]; then
     ok "image parity with charlie: $service"
@@ -2378,8 +2395,8 @@ for service in postgres migrate turnstile-egress haproxy edge; do
     not_ok "image parity with charlie: $service"
   fi
 done
-if diff <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT)' "$ROOT_JSON") \
-  <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT)' "$LIMA_JSON") >/dev/null; then
+if diff <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT)' "$ROOT_JSON") \
+  <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT)' "$LIMA_JSON") >/dev/null; then
   ok 'teagramd environment matches the charlie file apart from lima-specific settings'
 else
   not_ok 'teagramd environment matches the charlie file apart from lima-specific settings'
@@ -2626,10 +2643,10 @@ for name in env-file secret-files tunnel-token compose-config haproxy-config con
     not_ok "check.sh passes $name on the fixture"
   fi
 done
-if grep -q '^PASS mem-limits (200 MiB of 200 MiB)$' "$CHECK_OUT"; then
-  ok 'check.sh validates the single-server memory ceiling'
+if grep -q '^PASS mem-limits (169 MiB of 200 MiB)$' "$CHECK_OUT"; then
+  ok 'check.sh reports the Lima memory total after removing Squid'
 else
-  not_ok 'check.sh validates the single-server memory ceiling'
+  not_ok 'check.sh reports the Lima memory total after removing Squid'
 fi
 if grep -qF -- "$PASSWORD_FIXTURE" "$CHECK_OUT" || grep -qF -- "fixture-tunnel-token" "$CHECK_OUT"; then
   not_ok 'check.sh prints no secret values'

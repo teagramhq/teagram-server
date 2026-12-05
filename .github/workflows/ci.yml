@@ -1949,6 +1949,23 @@ jobs:
             --filename deploy/k8s/initialize-channel-post-expiring-summaries-job.yaml >/dev/null
           bash .github/scripts/check-k8s-prod-image-pins.sh "$RUNNER_TEMP/k8s-prod.yaml"
 
+      - name: Test production linkselector web upstream contract
+        run: |
+          set -euo pipefail
+          yq eval-all -o=json '
+            select(.kind == "Deployment" and .metadata.name == "linkselector")
+            | .spec.template.spec.containers[]
+            | select(.name == "linkselector")
+            | .args
+          ' "$RUNNER_TEMP/k8s-prod.yaml" \
+            | jq --exit-status '
+                index("-web-upstream") as $web
+                | index("-landing-upstream") as $landing
+                | $web != null and $landing != null
+                  and .[$web + 1] == "http://teagram-web:80"
+                  and .[$landing + 1] == "http://linklanding:8082"
+              '
+
       - name: Verify web deployer boundaries
         run: |
           set -euo pipefail

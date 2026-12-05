@@ -2,7 +2,7 @@
 # qa-invite, sized for a 972 MiB host that also runs other stacks.
 #
 # Run `prepare-blobs.sh` once as root before starting the stack. It also creates
-# the writable proxy runtime paths outside the root-owned checkout. Then run
+# the writable edge and HAProxy runtime paths outside the root-owned checkout. Then run
 # with the checkout as the project directory so the relative paths resolve as
 # they do in the root file:
 #   docker compose --env-file <lima env file> --project-directory <checkout> \
@@ -12,7 +12,7 @@
 # password and the tunnel token. Never print it into a log or a comment.
 #
 # Images are pinned by digest and never built here. Memory limits (mem_limit,
-# MiB) of all long-running services add up to 200 MiB; migrate is one-shot.
+# MiB) of all long-running services add up to 169 MiB; migrate is one-shot.
 # Fixed subnets: backend 198.18.130.0/24, egress 198.18.132.0/24, edge
 # 198.18.133.0/24. The source-scoped FORWARD and DOCKER-USER isolation hooks
 # name these.
@@ -58,9 +58,6 @@ x-server-environment: &server-environment
   TG_RSA_KEY_PATH: /var/lib/teagramd/server_key.pem
   TG_AUTHKEY_ENC_KEY: ${TG_AUTHKEY_ENC_KEY:?set TG_AUTHKEY_ENC_KEY in the lima env file}
   TG_AUTHKEY_ENC_KEY_FILE: ${TG_AUTHKEY_ENC_KEY_FILE:-/var/lib/teagramd/enc_key.hex}
-  HTTP_PROXY: http://turnstile-egress:3128
-  HTTPS_PROXY: http://turnstile-egress:3128
-  NO_PROXY: localhost,127.0.0.1,postgres,teagramd
   TG_REPLICA_COUNT: "1"
   TG_CLIENT_ADDR_TRUST: proxy-v2
   TG_CLIENT_ADDR_PROXY_CIDRS: 198.18.130.2/32
@@ -101,8 +98,6 @@ x-server: &server
   depends_on:
     migrate:
       condition: service_completed_successfully
-    turnstile-egress:
-      condition: service_healthy
   restart: "no"
   logging: *logging
 
@@ -165,59 +160,19 @@ services:
 
   teagramd:
     <<: *server
+    dns: *public-dns
     networks:
       backend:
         ipv4_address: 198.18.130.253
-
-  turnstile-egress:
-    image: mirror.gcr.io/ubuntu/squid:7.2-26.04_edge@sha256:f6843088c0eab9e63ecb8a1c215d939cd97d0370611bb2bdb65c4a8e48b3c3eb
-    platform: linux/amd64
-    dns: *public-dns
-    user: "584792:584792"
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    mem_limit: 31m
-    memswap_limit: 31m
-    cpus: "0.25"
-    pids_limit: 64
-    tmpfs:
-      - /run:rw,noexec,nosuid,nodev,size=4m,uid=584792,gid=584792,mode=0755
-      - /var/log/squid:rw,noexec,nosuid,nodev,size=4m,uid=584792,gid=584792,mode=0750
-      - /var/spool/squid:rw,noexec,nosuid,nodev,size=4m,uid=584792,gid=584792,mode=0750
-    volumes:
-      - type: bind
-        source: /var/lib/teagram-demo/lima/runtime/tmp/turnstile-egress
-        target: /tmp
-        read_only: false
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./deploy/teagram-demo/turnstile-egress.conf
-        target: /etc/squid/squid.conf
-        read_only: true
-      - type: bind
-        source: ./deploy/teagram-demo/pebble-health.yaml
-        target: /var/lib/pebble/default/layers/002-demo-health.yaml
-        read_only: true
-    healthcheck:
-      test: ["CMD", "/usr/bin/pebble", "health"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 10s
-    networks:
       egress:
         gw_priority: 1
-      backend:
-        ipv4_address: 198.18.130.252
-    restart: "no"
-    logging: *logging
 
   haproxy:
     image: mirror.gcr.io/library/haproxy:3.2-alpine@sha256:51f173c6825753d9e3a888b1004a1c2cb730936cc9178730a5c555246bd161a2
     platform: linux/amd64
     labels:
       com.teagram.demo.haproxy-config-sha256: ${TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256:-}
+      com.teagram.demo.haproxy-rendered-config-sha256: ${TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256:-}
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -250,8 +205,6 @@ services:
     depends_on:
       teagramd:
         condition: service_started
-      turnstile-egress:
-        condition: service_healthy
     networks:
       backend:
         ipv4_address: 198.18.130.2
@@ -343,14 +296,18 @@ networks:
     ipam:
       config:
         - subnet: 198.18.130.0/24
+          gateway: 198.18.130.128
           ip_range: 198.18.130.128/26
   egress:
     driver: bridge
+    enable_ipv6: false
     ipam:
       config:
         - subnet: 198.18.132.0/24
+          gateway: 198.18.132.1
   edge:
     driver: bridge
     ipam:
       config:
         - subnet: 198.18.133.0/24
+          gateway: 198.18.133.1

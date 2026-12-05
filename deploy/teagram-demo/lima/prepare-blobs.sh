@@ -185,29 +185,26 @@ prepare_blob_filesystem() {
 prepare_runtime_dirs() {
   local runtime_dir=$RUNTIME_DIR
   local runtime_tmp_dir="$runtime_dir/tmp"
-  local turnstile_tmp_dir="$runtime_tmp_dir/turnstile-egress"
   local haproxy_tmp_dir="$runtime_tmp_dir/haproxy"
   local edge_tmp_dir="$runtime_tmp_dir/edge"
   local haproxy_run_dir="$runtime_dir/haproxy-run" path
 
   for path in /var/lib/teagram-demo /var/lib/teagram-demo/lima "$runtime_dir" \
-    "$runtime_tmp_dir" "$turnstile_tmp_dir" "$haproxy_tmp_dir" "$edge_tmp_dir" "$haproxy_run_dir"; do
+    "$runtime_tmp_dir" "$haproxy_tmp_dir" "$edge_tmp_dir" "$haproxy_run_dir"; do
     [[ ! -L $path ]] || {
-      printf 'prepare-blobs: proxy runtime path must not be a symlink: %s\n' "$path" >&2
+      printf 'prepare-blobs: runtime path must not be a symlink: %s\n' "$path" >&2
       return 1
     }
   done
   install -d -o root -g root -m 0755 /var/lib/teagram-demo /var/lib/teagram-demo/lima \
     "$runtime_dir" "$runtime_tmp_dir" || return 1
-  install -d -o 584792 -g 584792 -m 1777 "$turnstile_tmp_dir" || return 1
   install -d -o root -g root -m 1777 "$haproxy_tmp_dir" "$edge_tmp_dir" || return 1
   install -d -o 99 -g 99 -m 0700 "$haproxy_run_dir" || return 1
   [[ $(stat -c '%u:%g:%a' "$runtime_dir") == '0:0:755' &&
-    $(stat -c '%u:%g:%a' "$turnstile_tmp_dir") == '584792:584792:1777' &&
     $(stat -c '%u:%g:%a' "$haproxy_tmp_dir") == '0:0:1777' &&
     $(stat -c '%u:%g:%a' "$edge_tmp_dir") == '0:0:1777' &&
     $(stat -c '%u:%g:%a' "$haproxy_run_dir") == '99:99:700' ]] || {
-    printf 'prepare-blobs: proxy runtime directory ownership or mode could not be verified\n' >&2
+    printf 'prepare-blobs: runtime directory ownership or mode could not be verified\n' >&2
     return 1
   }
 }
