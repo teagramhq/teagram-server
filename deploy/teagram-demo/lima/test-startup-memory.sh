@@ -44,6 +44,7 @@ EVENT_MONITOR_PID=
 EVENT_MONITOR_TOKEN=
 COMPOSE_READY=0
 SEED_PID=
+SEED_CONTAINER_NAME=
 
 [[ $EUID -eq 0 ]] || {
   printf 'Lima full-stack memory probe must run as root to match production fixture ownership\n' >&2
@@ -107,13 +108,17 @@ cleanup() {
   trap - EXIT
   if ((rc != 0)) && ((COMPOSE_READY)); then
     compose ps --all >&2 || true
-    compose logs --no-color --tail 80 postgres migrate teagramd haproxy edge >&2 || true
+    compose logs --no-color --tail 80 postgres migrate teagramd edge >&2 || true
   fi
   if ! stop_event_monitor; then
     ((rc != 0)) || rc=1
   fi
   if ((COMPOSE_READY)); then
     compose down --volumes --remove-orphans || rc=1
+  fi
+  if [[ -n $SEED_CONTAINER_NAME ]]; then
+    docker rm -f "$SEED_CONTAINER_NAME" >/dev/null 2>&1 || true
+    SEED_CONTAINER_NAME=
   fi
   if [[ -n $SEED_PID ]]; then
     if kill -0 "$SEED_PID" 2>/dev/null; then
@@ -178,8 +183,7 @@ sed -i "s#/srv/teagram-demo-blobs/data#$TMP_DIR/data#" \
 cp -a -- "$REPO_ROOT/migrations" "$FIXTURE_ROOT/migrations"
 install -d -o root -g root -m 0755 "$FIXTURE_ROOT/.state"
 install -d -o 65532 -g 65532 -m 0700 "$TMP_DIR/data"
-install -d -o root -g root -m 1777 "$RUNTIME_DIR/tmp/haproxy" "$RUNTIME_DIR/tmp/edge"
-install -d -o 99 -g 99 -m 0700 "$RUNTIME_DIR/haproxy-run"
+install -d -o root -g root -m 1777 "$RUNTIME_DIR/tmp/edge"
 install -d -o root -g root -m 0700 "$SECRETS_DIR" "$SECRETS_DIR/demo-accounts"
 
 printf 'fixture-turnstile-secret-%s\n' "$(openssl rand -hex 16)" \
@@ -227,9 +231,7 @@ demo_prepare_client_config_dir
 [[ $(stat -c '%u:%g:%a' "$SECRETS_DIR/turnstile-qa-bypass-token") == 0:65532:440 ]]
 [[ $(stat -c '%u:%g:%a' "$SECRETS_DIR/cloudflared.env") == 0:0:600 ]]
 [[ $(stat -c '%u:%g:%a' "$TMP_DIR/data") == 65532:65532:700 ]]
-[[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/tmp/haproxy") == 0:0:1777 ]]
 [[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/tmp/edge") == 0:0:1777 ]]
-[[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/haproxy-run") == 99:99:700 ]]
 
 docker volume create --label "com.docker.compose.project=$PROJECT" \
   --label com.docker.compose.volume=tgkey "${PROJECT}_tgkey" >/dev/null
@@ -248,18 +250,6 @@ services:
       - type: bind
         source: $TMP_DIR/data
         target: /var/lib/teagramd-blobs
-        bind:
-          create_host_path: false
-  haproxy:
-    volumes:
-      - type: bind
-        source: $RUNTIME_DIR/tmp/haproxy
-        target: /tmp
-        bind:
-          create_host_path: false
-      - type: bind
-        source: $RUNTIME_DIR/haproxy-run
-        target: /run/haproxy
         bind:
           create_host_path: false
   edge:
@@ -343,6 +333,10 @@ long_running_limit = sum(
 )
 if long_running_limit > 200 * 1024 * 1024:
     raise SystemExit(f"CI long-running Compose limits exceed 200 MiB, got {long_running_limit}")
+for name, service in config["services"].items():
+    nofile = service.get("ulimits", {}).get("nofile", {})
+    if nofile.get("soft") != 1048576 or nofile.get("hard") != 1048576:
+        raise SystemExit(f"Lima Compose service {name} does not set soft and hard nofile to 1048576")
 PY
 python3 "$FIXTURE_ROOT/deploy/teagram-demo/blob-mode/blob-mode-state.py" authority \
   --state-dir "$FIXTURE_ROOT/.state/blob-mode" \
@@ -428,6 +422,99 @@ probe_frontdoor() {
   return 1
 }
 
+verify_client_ip_trust() {
+  local endpoint port direct_response server_logs
+  endpoint=$(compose port edge 8080) || {
+    printf 'could not resolve the Lima edge host port for the client-IP test\n' >&2
+    return 1
+  }
+  port=${endpoint##*:}
+  [[ $port =~ ^[0-9]+$ ]] || {
+    printf 'Lima edge published an invalid test port: %s\n' "$endpoint" >&2
+    return 1
+  }
+  python3 - "$port" <<'PY'
+import base64
+import socket
+import sys
+
+
+port = int(sys.argv[1])
+websocket_key = base64.b64encode(b"teagram-test-123").decode("ascii")
+base = [
+    "GET /apiws HTTP/1.1",
+    "Host: demo.teagram.io",
+    "Origin: https://web.teagram.io",
+    "Connection: Upgrade",
+    "Upgrade: websocket",
+    "Sec-WebSocket-Version: 13",
+    f"Sec-WebSocket-Key: {websocket_key}",
+]
+
+
+def status(headers):
+    request = "\r\n".join(base + headers + ["", ""]).encode("ascii")
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+        conn.settimeout(5)
+        conn.sendall(request)
+        response = b""
+        while b"\r\n" not in response:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            response += chunk
+    line = response.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+    fields = line.split(" ", 2)
+    return int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else line
+
+
+accepted = status(["CF-Connecting-IP: 203.0.113.7"])
+missing = status([])
+duplicate = status([
+    "CF-Connecting-IP: 203.0.113.7",
+    "CF-Connecting-IP: 203.0.113.8",
+])
+if accepted != 101 or missing != 400 or duplicate != 400:
+    raise SystemExit(
+        f"edge WebSocket status mismatch: trusted={accepted} missing={missing} duplicate={duplicate}"
+    )
+print("PASS edge WebSocket trusts one CF-Connecting-IP and rejects missing or duplicate values")
+PY
+
+  if direct_response=$(docker run --rm --network "${PROJECT}_backend" "$BUSYBOX_IMAGE" \
+    wget -S -q -O /dev/null --header='CF-Connecting-IP: 203.0.113.9' \
+    http://teagramd:2446/apiws 2>&1); then
+    printf 'direct backend peer unexpectedly received a successful response with a forged CF-Connecting-IP\n' >&2
+    return 1
+  fi
+  grep -Fq '400 Bad Request' <<<"$direct_response" || {
+    printf 'direct backend request did not receive the expected WebSocket 400 response: %s\n' \
+      "$direct_response" >&2
+    return 1
+  }
+
+  server_logs=$(compose logs --no-color --no-log-prefix teagramd)
+  grep -F 'trusted forwarded client address' <<<"$server_logs" | jq -e '
+    select(.source == "CF-Connecting-IP" and .client_addr == "203.0.113.7" and .peer_addr == "198.18.130.2")
+  ' >/dev/null || {
+    printf 'teagramd did not attribute the edge request to 203.0.113.7 from the fixed edge peer\n' >&2
+    return 1
+  }
+  grep -F 'ignored forwarded client address from untrusted peer' <<<"$server_logs" | jq -e '
+    select(.source == "CF-Connecting-IP" and .peer_addr != "198.18.130.2")
+  ' >/dev/null || {
+    printf 'teagramd did not log that the direct backend peer was untrusted\n' >&2
+    return 1
+  }
+  if grep -F 'trusted forwarded client address' <<<"$server_logs" | jq -e '
+    select(.client_addr == "203.0.113.9")
+  ' >/dev/null; then
+    printf 'teagramd trusted the forged address sent by the direct backend peer\n' >&2
+    return 1
+  fi
+  printf 'PASS direct backend peer cannot choose its WebSocket client IP\n'
+}
+
 verify_migration_probe() {
   local line
   local -a lines
@@ -455,14 +542,12 @@ prepare_seed_fixture() {
       /usr/local/bin/teagramd admin "$@"
   }
 
-  # Match the private seed server profile; direct seed clients do not send PROXYv2.
+  # Direct seed clients use the private MTProto listener and never supply a proxy header.
   cat > "$TMP_DIR/seed-override.yaml" <<YAML
 services:
   teagramd:
     environment:
       TG_UPLOADS_DISABLED: "false"
-      TG_CLIENT_ADDR_TRUST: socket
-      TG_CLIENT_ADDR_PROXY_CIDRS: ""
       TG_TURNSTILE_SITE_KEY: ""
       TG_TURNSTILE_SECRET_KEY_FILE: ""
       TG_TURNSTILE_QA_BYPASS_TOKEN_FILE: ""
@@ -487,6 +572,10 @@ services:
     security_opt: ["no-new-privileges:true"]
     mem_limit: 256m
     memswap_limit: 256m
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
     cpus: "0.5"
     pids_limit: 128
     environment:
@@ -511,6 +600,19 @@ services:
     networks: [backend]
 YAML
   compose config --quiet
+  compose --profile memory-test config --format json > "$TMP_DIR/seed-rendered-compose.json"
+  python3 - "$TMP_DIR/seed-rendered-compose.json" <<'PY'
+import json
+import sys
+
+
+with open(sys.argv[1], encoding="utf-8") as rendered_file:
+    config = json.load(rendered_file)
+for name, service in config["services"].items():
+    nofile = service.get("ulimits", {}).get("nofile", {})
+    if nofile.get("soft") != 1048576 or nofile.get("hard") != 1048576:
+        raise SystemExit(f"Lima seed Compose service {name} does not set nofile to 1048576")
+PY
 }
 
 activate_seed_server() {
@@ -529,7 +631,8 @@ restore_production_server() {
 }
 
 run_demo_seed() {
-  local phase=$1 started=$SECONDS status=0 seed_pid cgroup pg_id max_start oom_kill_start seed_started_at
+  local phase=$1 started=$SECONDS status=0 seed_pid cgroup pg_id max_start oom_kill_start seed_started_at limits
+  SEED_CONTAINER_NAME="${PROJECT}-demo-seed-${phase}"
   printf 'Starting demo-seed phase=%s\n' "$phase" | tee -a "$REPORT_FILE"
   pg_id=$(compose ps --quiet postgres)
   cgroup=$(postgres_cgroup_dir)
@@ -546,7 +649,7 @@ run_demo_seed() {
   printf 'seed-phase-start phase=%s max=%s oom_kill=%s\n' \
     "$phase" "$max_start" "$oom_kill_start" | tee -a "$REPORT_FILE"
   seed_started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  compose --profile memory-test run --rm --no-deps --pull never demo-seed \
+  compose --profile memory-test run --name "$SEED_CONTAINER_NAME" --no-deps --pull never demo-seed \
     --seed --endpoint teagramd:2443 --owner-username demo_seed_owner &
   seed_pid=$!
   SEED_PID=$seed_pid
@@ -559,6 +662,26 @@ run_demo_seed() {
     SEED_PID=
   else
     status=$?
+  fi
+  if [[ -z $SEED_PID && -n $SEED_CONTAINER_NAME ]] && docker inspect "$SEED_CONTAINER_NAME" >/dev/null 2>&1; then
+    if ! limits=$(docker inspect --format '{{json .HostConfig.Ulimits}}' "$SEED_CONTAINER_NAME"); then
+      printf 'could not inspect demo-seed file-descriptor limits phase=%s\n' "$phase" >&2
+      status=1
+    elif ! jq -e 'any(.[]?; .Name == "nofile" and .Soft == 1048576 and .Hard == 1048576)' \
+      <<<"$limits" >/dev/null; then
+      printf 'demo-seed nofile soft and hard limits are not 1048576 phase=%s limits=%s\n' \
+        "$phase" "$limits" >&2
+      status=1
+    else
+      printf 'PASS demo-seed nofile_soft=1048576 nofile_hard=1048576 phase=%s\n' \
+        "$phase" | tee -a "$REPORT_FILE"
+    fi
+    if docker rm -f "$SEED_CONTAINER_NAME" >/dev/null; then
+      SEED_CONTAINER_NAME=
+    else
+      printf 'could not remove completed demo-seed container phase=%s\n' "$phase" >&2
+      status=1
+    fi
   fi
   if ((status != 0)); then
     if ! report_postgres_seed_container_state "$pg_id" "$phase"; then
@@ -585,16 +708,19 @@ Lima full-stack cgroup memory report
 revision=${TEAGRAMD_SOURCE_REVISION:-$(git -C "$REPO_ROOT" rev-parse HEAD)}
 mode=$MODE
 postgres_cap_override_mib=${LIMA_POSTGRES_CAP_MIB:-compose}
+nofile_soft=1048576
+nofile_hard=1048576
 project=$PROJECT
 REPORT
 chmod 0644 "$REPORT_FILE"
 
 started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 start_event_monitor "$started_at"
-printf 'Starting the Lima Compose stack, without cloudflared, with production limits\n'
+printf 'Starting the Lima Compose stack, without cloudflared, with production limits and nofile soft=1048576 hard=1048576\n'
 compose up --detach --wait --wait-timeout 240 teagramd edge
 verify_key_volume
 probe_frontdoor
+verify_client_ip_trust
 verify_scenario first-start
 verify_migration_probe
 

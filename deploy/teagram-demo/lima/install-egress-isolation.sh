@@ -59,7 +59,6 @@ FRAGMENT_LINK_HOST_MIGRATED=0
 OOM_EVENT_MONITOR_PID=''
 OOM_EVENT_MONITOR_TOKEN=''
 DEMO_COMMON_LOADED=0
-TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256=''
 
 fail() {
   printf 'demo egress isolation: %s\n' "$1" >&2
@@ -735,7 +734,6 @@ compose_stack() {
     -u TG_RSA_KEY_FINGERPRINT \
     "${image_override[@]}" \
     TEAGRAM_DEMO_SECRETS_DIR="$COMPOSE_SECRETS_DIR" \
-    TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256="$TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256" \
     docker compose --env-file "$COMPOSE_ENV_FILE" --project-directory "$REPO_ROOT" \
       -f "$COMPOSE_FILE" --project-name teagram-demo "$@"
 }
@@ -766,81 +764,6 @@ load_demo_common_lima() {
   # shellcheck disable=SC1091
   source "$script_dir/../demo-common.sh"
   DEMO_COMMON_LOADED=1
-}
-
-prepare_lima_haproxy_runtime() {
-  local script_dir config_file
-  script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-  load_demo_common_lima "$script_dir"
-  demo_prepare_haproxy_runtime || fail 'cannot render the Lima HAProxy configuration'
-  config_file="$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
-  [[ -f $config_file && ! -L $config_file ]] || fail 'rendered Lima HAProxy configuration is missing or unsafe'
-  TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256=$(sha256sum -- "$config_file" | awk '{print $1}') \
-    || fail 'cannot hash the rendered Lima HAProxy configuration'
-  [[ $TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256 =~ ^[0-9a-f]{64}$ ]] \
-    || fail 'rendered Lima HAProxy configuration hash is invalid'
-  export TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
-}
-
-activate_lima_haproxy_runtime() {
-  local active_image_ref=$1 container_ids rendered_hash config_file current_hash
-  local -a containers=()
-  if [[ -z $TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256 ]]; then
-    prepare_lima_haproxy_runtime
-  else
-    load_demo_common_lima
-    config_file="$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
-    [[ -f $config_file && ! -L $config_file ]] \
-      || fail 'rendered Lima HAProxy configuration is missing or unsafe'
-    current_hash=$(sha256sum -- "$config_file" | awk '{print $1}') \
-      || fail 'cannot hash the rendered Lima HAProxy configuration'
-    if [[ $current_hash != "$TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256" ]]; then
-      prepare_lima_haproxy_runtime
-    fi
-  fi
-  container_ids=$(docker ps --all --quiet \
-    --filter label=com.docker.compose.project=teagram-demo \
-    --filter label=com.docker.compose.service=haproxy) \
-    || fail 'cannot inspect the Lima HAProxy container'
-  if [[ -n $container_ids ]]; then
-    mapfile -t containers <<<"$container_ids"
-  fi
-  if ((${#containers[@]} > 1)); then
-    fail 'multiple Lima HAProxy containers are present'
-  fi
-  if ((${#containers[@]} == 1)); then
-    rendered_hash=$(docker inspect --format \
-      '{{index .Config.Labels "com.teagram.demo.haproxy-rendered-config-sha256"}}' \
-      "${containers[0]}") || fail 'cannot inspect the Lima HAProxy rendered configuration label'
-    if [[ $rendered_hash == "$TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256" ]]; then
-      compose_stack "$active_image_ref" up -d --no-build --no-deps \
-        --wait --wait-timeout 120 haproxy \
-        || fail 'Lima HAProxy did not become healthy with the rendered configuration'
-    else
-      demo_validate_lima_haproxy_config \
-        || fail 'rendered Lima HAProxy configuration failed validation'
-      compose_stack "$active_image_ref" up -d --no-build --no-deps --force-recreate \
-        --wait --wait-timeout 120 haproxy \
-        || fail 'Lima HAProxy did not activate the rendered configuration'
-    fi
-  else
-    demo_validate_lima_haproxy_config \
-      || fail 'rendered Lima HAProxy configuration failed validation'
-    compose_stack "$active_image_ref" up -d --no-build --no-deps --force-recreate \
-      --wait --wait-timeout 120 haproxy \
-      || fail 'Lima HAProxy did not activate the rendered configuration'
-  fi
-  container_ids=$(docker ps --quiet \
-    --filter label=com.docker.compose.project=teagram-demo \
-    --filter label=com.docker.compose.service=haproxy) \
-    || fail 'cannot verify the running Lima HAProxy container'
-  mapfile -t containers <<<"$container_ids"
-  ((${#containers[@]} == 1)) || fail 'expected one running Lima HAProxy container after activation'
-  rendered_hash=$(docker inspect --format \
-    '{{index .Config.Labels "com.teagram.demo.haproxy-rendered-config-sha256"}}' \
-    "${containers[0]}") || fail 'cannot verify the running Lima HAProxy configuration label'
-  [[ $rendered_hash == "$TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256" ]] \
-    || fail 'running Lima HAProxy did not load the current rendered configuration'
 }
 
 disable_existing_restart_policies() {
@@ -895,13 +818,11 @@ stack_start_locked() {
   if [[ -n $active_image_ref ]]; then
     stack_reconcile_locked
   else
-    prepare_lima_haproxy_runtime
     compose_stack "$active_image_ref" up -d --no-build \
       || fail 'cannot start the Lima demo stack after applying its egress rules'
-    activate_lima_haproxy_runtime "$active_image_ref"
     remove_legacy_squid_containers
     compose_stack "$active_image_ref" up -d --no-build --remove-orphans \
-      || fail 'cannot remove orphaned Lima demo containers after HAProxy activation'
+      || fail 'cannot remove orphaned Lima demo containers after startup'
   fi
   stack_lock_release
 }
@@ -960,13 +881,9 @@ remove_legacy_squid_containers() {
 }
 
 cleanup_legacy_squid() {
-  local active_image_ref
   require_root
   require_repo_path
   apply_rules
-  active_image_ref=$(active_release_image_ref) \
-    || fail 'cannot read the validated active Lima release before Squid cleanup'
-  activate_lima_haproxy_runtime "$active_image_ref"
   remove_legacy_squid_containers
   printf '%s\n' 'Lima egress rules are current; legacy Squid containers are absent'
 }
@@ -976,11 +893,10 @@ stack_reconcile_locked() {
   local -a running_services_list=()
   local -a missing_services=()
   local -A running=()
-  local -a expected_services=(postgres teagramd haproxy edge cloudflared)
+  local -a expected_services=(postgres teagramd edge cloudflared)
 
   active_image_ref=$(active_release_image_ref) \
     || fail 'cannot read the validated active Lima release'
-  prepare_lima_haproxy_runtime
   running_services=$(compose_stack "$active_image_ref" ps --status running --services) \
     || fail 'cannot inspect running Lima demo services'
   mapfile -t running_services_list <<<"$running_services"
@@ -1001,7 +917,6 @@ stack_reconcile_locked() {
     done
     printf 'restarted Lima demo services: %s\n' "${missing_services[*]}"
   fi
-  activate_lima_haproxy_runtime "$active_image_ref"
   remove_legacy_squid_containers
   stack_lock_release
 }

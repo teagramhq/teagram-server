@@ -25,6 +25,15 @@ still reach other services on its Compose networks or consume runner resources.
 - Compose applies the production memory and process limits, the job and probe
   have timeouts, and the shell trap removes the stack and its volumes on success
   and failure.
+- Every rendered service, including the one-shot migration and the reseed
+  helper, pins both soft and hard `nofile` to 1048576. The probe checks the
+  rendered configuration and inspects runtime containers; the report records
+  both values. cloudflared is omitted because CI has no connected tunnel, while
+  its rendered Compose limits are still checked.
+- The probe sends one forwarded client IP through edge and checks teagramd's
+  attribution log. It also sends a forged header from another backend peer and
+  verifies that teagramd ignores it, and checks HTTP 400 for missing or duplicate
+  headers at edge.
 
 ## Residual risk
 

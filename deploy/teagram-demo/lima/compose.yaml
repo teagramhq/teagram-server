@@ -2,7 +2,7 @@
 # qa-invite, sized for a 972 MiB host that also runs other stacks.
 #
 # Run `prepare-blobs.sh` once as root before starting the stack. It also creates
-# the writable edge and HAProxy runtime paths outside the root-owned checkout. Then run
+# the writable edge runtime path outside the root-owned checkout. Then run
 # with the checkout as the project directory so the relative paths resolve as
 # they do in the root file:
 #   docker compose --env-file <lima env file> --project-directory <checkout> \
@@ -12,7 +12,7 @@
 # password and the tunnel token. Never print it into a log or a comment.
 #
 # Images are pinned by digest and never built here. Memory limits (mem_limit,
-# MiB) of all long-running services add up to 169 MiB; migrate is one-shot.
+# MiB) of all long-running services add up to 149 MiB; migrate is one-shot.
 # Fixed subnets: backend 198.18.130.0/24, egress 198.18.132.0/24, edge
 # 198.18.133.0/24. The source-scoped FORWARD and DOCKER-USER isolation hooks
 # name these.
@@ -31,6 +31,11 @@ x-logging: &logging
     max-size: "5m"
     max-file: "2"
 
+x-nofile: &nofile
+  nofile:
+    soft: 1048576
+    hard: 1048576
+
 x-server-environment: &server-environment
   TG_POSTGRES_DSN: *dsn
   TG_PG_MAX_CONNS: "3"
@@ -39,8 +44,11 @@ x-server-environment: &server-environment
   TG_ADVERTISE_ADDR: ${TG_ADVERTISE_ADDR:-demo.teagram.io:443}
   TG_ADVERTISE_DEMO_GUEST_SIGN_UP: ${TG_ADVERTISE_DEMO_GUEST_SIGN_UP:-true}
   TG_DEMO_GENERAL_CHAT_ENABLED: ${TG_DEMO_GENERAL_CHAT_ENABLED:-true}
-  TG_WEBSOCKET_LISTEN_ADDR: ${TG_WEBSOCKET_LISTEN_ADDR:-:2446}
-  TG_WEBSOCKET_ALLOWED_ORIGINS: ${TG_WEBSOCKET_ALLOWED_ORIGINS:-https://web.teagram.io}
+  TG_WEBSOCKET_LISTEN_ADDR: ""
+  TG_WEBSOCKET_ALLOWED_ORIGINS: ""
+  TG_PUBLIC_WEBSOCKET_LISTEN_ADDR: ${TG_PUBLIC_WEBSOCKET_LISTEN_ADDR:-:2446}
+  TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR: ${TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR:-demo.teagram.io:443}
+  TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS: ${TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS:-https://web.teagram.io,https://demo.teagram.io}
   TG_WEBSOCKET_BROWSER_ONLY: ${TG_WEBSOCKET_BROWSER_ONLY:-false}
   TG_RATE_LIMIT_KEY_EXCHANGE_IP_TAILNET: "20"
   TG_LOG_LOGIN_CODES: ${TG_LOG_LOGIN_CODES:-false}
@@ -59,8 +67,8 @@ x-server-environment: &server-environment
   TG_AUTHKEY_ENC_KEY: ${TG_AUTHKEY_ENC_KEY:?set TG_AUTHKEY_ENC_KEY in the lima env file}
   TG_AUTHKEY_ENC_KEY_FILE: ${TG_AUTHKEY_ENC_KEY_FILE:-/var/lib/teagramd/enc_key.hex}
   TG_REPLICA_COUNT: "1"
-  TG_CLIENT_ADDR_TRUST: proxy-v2
-  TG_CLIENT_ADDR_PROXY_CIDRS: 198.18.130.2/32
+  TG_CLIENT_ADDR_TRUST: cf-connecting-ip
+  TG_CLIENT_ADDR_CF_PROXY_CIDRS: 198.18.130.2/32
   TG_TURNSTILE_SITE_KEY: ${TEAGRAM_DEMO_TURNSTILE_SITE_KEY:?set TEAGRAM_DEMO_TURNSTILE_SITE_KEY in the lima env file}
   TG_TURNSTILE_SECRET_KEY_FILE: /run/secrets/teagram_demo_turnstile
   TG_TURNSTILE_TEST_MODE: "false"
@@ -100,6 +108,7 @@ x-server: &server
       condition: service_completed_successfully
   restart: "no"
   logging: *logging
+  ulimits: *nofile
 
 services:
   postgres:
@@ -107,6 +116,7 @@ services:
     platform: linux/amd64
     mem_limit: 68m
     memswap_limit: 68m
+    ulimits: *nofile
     cpus: "0.5"
     pids_limit: 64
     shm_size: 16m
@@ -137,6 +147,7 @@ services:
     platform: linux/amd64
     mem_limit: 128m
     memswap_limit: 128m
+    ulimits: *nofile
     cpus: "0.25"
     pids_limit: 64
     command:
@@ -167,55 +178,11 @@ services:
       egress:
         gw_priority: 1
 
-  haproxy:
-    image: mirror.gcr.io/library/haproxy:3.2-alpine@sha256:51f173c6825753d9e3a888b1004a1c2cb730936cc9178730a5c555246bd161a2
-    platform: linux/amd64
-    labels:
-      com.teagram.demo.haproxy-config-sha256: ${TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256:-}
-      com.teagram.demo.haproxy-rendered-config-sha256: ${TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256:-}
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    mem_limit: 20m
-    memswap_limit: 20m
-    cpus: "0.25"
-    pids_limit: 64
-    volumes:
-      - type: bind
-        source: /var/lib/teagram-demo/lima/runtime/tmp/haproxy
-        target: /tmp
-        read_only: false
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./.state/teagram-demo/haproxy-config
-        target: /usr/local/etc/haproxy
-        read_only: true
-      - type: bind
-        source: /var/lib/teagram-demo/lima/runtime/haproxy-run
-        target: /run/haproxy
-        bind:
-          create_host_path: false
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8404/healthz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 10s
-    depends_on:
-      teagramd:
-        condition: service_started
-    networks:
-      backend:
-        ipv4_address: 198.18.130.2
-    restart: "no"
-    logging: *logging
-
   edge:
     image: mirror.gcr.io/library/nginx:1.28.0-alpine@sha256:09ab424a8c788f8d0fe3a64429f6d19dfa526885c8609b748d0943a75dcb9f8c
     platform: linux/amd64
     dns: *public-dns
-    entrypoint: ["nginx", "-c", "/etc/nginx/demo/nginx.conf", "-g", "daemon off;"]
+    entrypoint: ["nginx", "-c", "/etc/nginx/demo/lima-nginx.conf", "-g", "daemon off;"]
     user: "101:101"
     ports:
       - "${TEAGRAM_DEMO_EDGE_BIND:-127.0.0.1:8080}:8080"
@@ -224,6 +191,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     mem_limit: 6m
     memswap_limit: 6m
+    ulimits: *nofile
     cpus: "0.25"
     pids_limit: 64
     volumes:
@@ -238,13 +206,20 @@ services:
         target: /etc/nginx/demo
         read_only: true
       - type: bind
+        source: ./deploy/teagram-demo/lima/nginx.conf
+        target: /etc/nginx/demo/lima-nginx.conf
+        read_only: true
+      - type: bind
         source: ./.state/teagram-demo/public-client
         target: /usr/share/nginx/html/.well-known/teagramd
         read_only: true
     depends_on:
-      haproxy:
-        condition: service_healthy
-    networks: [backend, edge]
+      teagramd:
+        condition: service_started
+    networks:
+      backend:
+        ipv4_address: 198.18.130.2
+      edge: {}
     restart: "no"
     logging: *logging
 
@@ -266,6 +241,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     mem_limit: 28m
     memswap_limit: 28m
+    ulimits: *nofile
     cpus: "0.25"
     pids_limit: 64
     depends_on:

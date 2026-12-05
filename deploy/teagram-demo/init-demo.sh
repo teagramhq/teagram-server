@@ -481,7 +481,7 @@ run_lima_identity_import() {
     and (.volumes.tgkey.name // "teagram-demo_tgkey") == "teagram-demo_tgkey"
     and .services.teagramd.environment.TG_RSA_KEY_FINGERPRINT == $fingerprint
     and .services.teagramd.environment.TG_RSA_KEY_PATH == "/var/lib/teagramd/server_key.pem"
-    and (.services | has("teagramd-next") | not)
+    and ([.services | keys[]] | sort == ["cloudflared", "edge", "migrate", "postgres", "teagramd"])
     and (.services.teagramd.image | test("@sha256:[0-9a-f]{64}$"))
     and (.services.postgres.image | test("@sha256:[0-9a-f]{64}$"))
     and ([.services.teagramd.volumes[] | select(.type == "volume" and .target == "/var/lib/teagramd" and .source == "tgkey")] | length == 1)
@@ -650,7 +650,6 @@ if (( PREPARE_RUNTIME_MODE == 1 )); then
     ( -e "$JOURNAL_DIR" || -L "$JOURNAL_DIR" ) ]]; then
     demo_fail 'blob-mode journal exists without mode.json; preserve state and reconcile it before retrying'
   fi
-  demo_prepare_haproxy_runtime
   if [[ -e "$MODE_FILE" || -L "$MODE_FILE" ]]; then
     python3 "$MODE_HELPER" authority \
       --state-dir "$DEMO_AUTHORITY_DIR" \
