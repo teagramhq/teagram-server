@@ -48,6 +48,11 @@ def mock_kubectl() -> int:
         print("mock kubectl: missing command", file=sys.stderr)
         return 2
 
+    if state.get("rollback_api_deadline_elapsed"):
+        record(f"kubectl-after-expired-deadline args={' '.join(args)}")
+        print("mock kubectl: API call made after rollback deadline", file=sys.stderr)
+        return 42
+
     if state["proxy_api_unavailable"]:
         if state["proxy_api_failures_remaining"] > 0:
             state["proxy_api_failures_remaining"] -= 1
@@ -119,6 +124,37 @@ def mock_kubectl() -> int:
         if resource in {"deployment", "statefulset"} and len(args) >= 3:
             resource = f"{resource}/{args[2]}"
         output = args[args.index("--output") + 1] if "--output" in args else ""
+        if (
+            os.environ["DEPLOY_RELEASE_TEST_CASE"] == "expired-retry-window"
+            and state["applied"]
+            and resource == "deployment/cloudflared"
+            and state["rollback_stalled_requests_remaining"] > 0
+        ):
+            request_timeout = next(
+                (
+                    arg.split("=", maxsplit=1)[1]
+                    for arg in args
+                    if arg.startswith("--request-timeout=")
+                ),
+                "missing",
+            )
+            if request_timeout != "2s":
+                print(
+                    "mock kubectl: stalled API request had no bounded request timeout",
+                    file=sys.stderr,
+                )
+                return 42
+            state["rollback_stalled_requests_remaining"] -= 1
+            state["rollback_api_deadline_elapsed"] = True
+            save()
+            record(f"rollback-api-stalled request-timeout={request_timeout}")
+            time.sleep(float(request_timeout.removesuffix("s")) + 0.1)
+            print(
+                "net/http: request canceled "
+                "(Client.Timeout exceeded while awaiting headers)",
+                file=sys.stderr,
+            )
+            return 1
         if resource.startswith("job/") and output == "json":
             name = resource.removeprefix("job/")
             record(f"inspect job={resource}")
@@ -492,6 +528,10 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         "stalled_rollback_requests_remaining": (
             1 if case == "stalled-rollback-request" else 0
         ),
+        "rollback_stalled_requests_remaining": (
+            1 if case == "expired-retry-window" else 0
+        ),
+        "rollback_api_deadline_elapsed": False,
         "slow_rollout_elapsed_seconds": 0,
         "slow_rollout_operation_timeout": "missing",
         "slow_rollout_request_timeout": "missing",
@@ -529,7 +569,21 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
             "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: rollback-fixture\n",
             encoding="utf-8",
         )
-        shutil.copyfile(release_script, script_dir / "deploy-release.sh")
+        if case == "expired-retry-window":
+            script_text = release_script.read_text(encoding="utf-8")
+            retry_timeout = "readonly kubectl_api_retry_timeout_seconds=300"
+            if retry_timeout not in script_text:
+                raise AssertionError("could not find the Kubernetes API retry timeout")
+            script_text = script_text.replace(
+                retry_timeout,
+                "readonly kubectl_api_retry_timeout_seconds=2",
+                1,
+            )
+            (script_dir / "deploy-release.sh").write_text(
+                script_text, encoding="utf-8"
+            )
+        else:
+            shutil.copyfile(release_script, script_dir / "deploy-release.sh")
         shutil.copyfile(
             repo_root / "deploy/k8s/verify-cloudflared-client-address-trust.py",
             script_dir / "verify-cloudflared-client-address-trust.py",
@@ -646,12 +700,18 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         expected_rollbacks = set(failed_templates) | set(failed_replicas)
         if not expected_success and failure_phase != "unstable":
             expected_rollbacks.add("statefulset/tailscale-proxy")
-        for resource in expected_rollbacks:
-            marker = f"rollback=verified resource={resource} revision=1"
-            if marker not in result.stdout:
-                failures.append(f"rollback was not verified for {resource}")
+        if case == "expired-retry-window":
+            for resource in CONTROLLERS:
+                marker = f"rollback=failed resource={resource} revision="
+                if marker not in result.stdout:
+                    failures.append(f"rollback failure was not reported for {resource}")
+        else:
+            for resource in expected_rollbacks:
+                marker = f"rollback=verified resource={resource} revision=1"
+                if marker not in result.stdout:
+                    failures.append(f"rollback was not verified for {resource}")
         expected_templates = copy.deepcopy(baseline_templates)
-        if expected_success:
+        if expected_success or case == "expired-retry-window":
             expected_templates.update(candidate_templates)
         if final_state["templates"] != expected_templates:
             failures.append("workload templates do not match the expected release state")
@@ -686,6 +746,17 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                 )
             if final_state["stalled_rollback_requests_remaining"] != 0:
                 failures.append("the stalled rollback API request was not injected")
+        if case == "expired-retry-window":
+            if not final_state["rollback_api_deadline_elapsed"]:
+                failures.append("the rollback API request did not outlast its retry deadline")
+            if final_state["rollback_stalled_requests_remaining"] != 0:
+                failures.append("the stalled rollback API request was not injected")
+            if "rollback-api-stalled request-timeout=2s" not in log:
+                failures.append("the stalled rollback request was not bounded to its deadline")
+            if "kubectl-after-expired-deadline" in log:
+                failures.append("kubectl was called after the rollback retry deadline expired")
+            if "automatic rollback did not restore every changed controller" not in result.stdout:
+                failures.append("the incomplete rollback was not reported")
         if failure_phase not in {"unstable", "wait"}:
             waited_jobs = ["db-migrations-newfixture"]
             if fresh_failed_job != "db-migrations-newfixture":
@@ -729,6 +800,8 @@ def main() -> int:
         ("proxy-api-recovery", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),
         ("stalled-rollback-request", None, "job-failed", None, None,
+         None, "db-migrations-newfixture"),
+        ("expired-retry-window", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),
         ("slow-rollout", None, "success", None, None),
         ("proxy-verification-skipped", None, "success", None, None),

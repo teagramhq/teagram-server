@@ -53,9 +53,14 @@ kubectl() {
   local output last_error="" request_timeout_seconds
   local -a retry_args=("$@")
   local index
-  if ((kubectl_retry_deadline <= SECONDS)); then
+  if ((kubectl_retry_deadline == 0)); then
     command kubectl "$@"
     return
+  fi
+  if ((kubectl_retry_deadline <= SECONDS)); then
+    printf 'deploy-release: Kubernetes API retry deadline expired before kubectl %s\n' \
+      "$1" >&2
+    return 1
   fi
   for index in "${!retry_args[@]}"; do
     if [[ "${retry_args[$index]}" == --timeout=* ]]; then
