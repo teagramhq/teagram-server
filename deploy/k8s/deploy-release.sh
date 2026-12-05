@@ -58,7 +58,7 @@ kubectl() {
   fi
   for index in "${!retry_args[@]}"; do
     if [[ "${retry_args[$index]}" == --timeout=* ]]; then
-      retry_args[$index]="--timeout=${kubectl_retry_attempt_timeout}s"
+      retry_args[index]="--timeout=${kubectl_retry_attempt_timeout}s"
     fi
   done
   while ((SECONDS < kubectl_retry_deadline)); do
