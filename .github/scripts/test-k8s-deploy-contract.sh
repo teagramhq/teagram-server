@@ -438,8 +438,14 @@ grep --ignore-case --word-regexp --quiet delta deploy/k8s/README.md || agent_hos
 require_no_match_status "$agent_host_status" 'the obsolete agent host name'
 
 cutover_commands="$(awk '/^```/ { in_code = !in_code; next } in_code { print }' <<< "$cutover")"
-unsafe_kubectl="$(awk '/kubectl/ && !/incus exec teagram-k3s -- k3s kubectl/ { print }' <<< "$cutover_commands")"
+unsafe_kubectl="$(awk '/kubectl/ &&
+  !/incus exec teagram-k3s -- k3s kubectl/ &&
+  !/k3s kubectl delete --raw=/ { print }' <<< "$cutover_commands")"
 [[ -z "$unsafe_kubectl" ]] || fail 'the cutover must not run kubectl on the agent host'
+if [[ "$cutover_commands" == *'k3s kubectl delete --raw='* &&
+   "$cutover_commands" != *'sudo incus exec teagram-k3s -- sh -c'* ]]; then
+  fail 'the raw Kubernetes delete must run inside teagram-k3s'
+fi
 case "$cutover_commands" in
   *'--tcp=2222'*|*'ops-ssh'*|*'authorized_keys'*|*'teagram-ops'*|*'teagram-logs'*|*'.ssh/config'*|\
   *'deploy-target-teagram-server'*|*'tailscale serve --tcp=6443 off'*|*'incus config device remove teagram-k3s api'*)
@@ -498,6 +504,12 @@ if ! grep --fixed-strings --quiet 'get controllerrevision "$REVISION_NAME"' depl
    ! grep --fixed-strings --quiet 'ROLLBACK_HASH="$REVISION_NAME"' deploy/k8s/README.md ||
    ! grep --fixed-strings --quiet 'controller-revision-hash"] != $revision' deploy/k8s/README.md; then
   fail 'alpha-local recovery must resume from the stable ControllerRevision and delete stale Pods'
+fi
+if ! grep --fixed-strings --quiet 'kubectl delete --raw="$2" --filename "$options_file"' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'preconditions":{"uid":"%s"}' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet '.metadata.uid != $uid' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'controller-revision-hash"] == $revision' deploy/k8s/README.md; then
+  fail 'alpha-local stale Pod deletion must use a UID precondition and keep a restored replacement'
 fi
 if ! grep --fixed-strings --quiet 'Copy the block below once per `rollback=failed` marker' deploy/k8s/README.md ||
    ! grep --fixed-strings --quiet ': "${REVISION:?set from the rollback=failed marker}" || exit 1' deploy/k8s/README.md ||
