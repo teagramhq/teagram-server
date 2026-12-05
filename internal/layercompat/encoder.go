@@ -16,7 +16,9 @@ var (
 	channelType            = reflect.TypeFor[*tg.Channel]()
 	channelFullType        = reflect.TypeFor[*tg.ChannelFull]()
 	messageType            = reflect.TypeFor[*tg.Message]()
+	messageClassSliceType  = reflect.TypeFor[[]tg.MessageClass]()
 	messageReplyHeaderType = reflect.TypeFor[*tg.MessageReplyHeader]()
+	updateClassSliceType   = reflect.TypeFor[[]tg.UpdateClass]()
 	updateShortMessageType = reflect.TypeFor[*tg.UpdateShortMessage]()
 	updateShortChatType    = reflect.TypeFor[*tg.UpdateShortChatMessage]()
 	usersUserFullType      = reflect.TypeFor[*tg.UsersUserFull]()
@@ -84,17 +86,24 @@ func (c *legacyChannelFull) Encode(b *bin.Buffer) error {
 }
 
 type legacyMessageReplyHeader struct {
-	*tg.MessageReplyHeader
+	tg.MessageReplyHeader
 }
 
 func (m *legacyMessageReplyHeader) TypeID() uint32 { return 0x1b97dd66 }
 
 func (m *legacyMessageReplyHeader) Encode(b *bin.Buffer) error {
-	if m == nil || m.MessageReplyHeader == nil {
+	if m == nil {
 		return errors.New("can't encode messageReplyHeader#1b97dd66 as nil")
 	}
 	b.PutID(m.TypeID())
 	return m.EncodeBare(b)
+}
+
+func (m *legacyMessageReplyHeader) EncodeBare(b *bin.Buffer) error {
+	if m == nil {
+		return errors.New("can't encode messageReplyHeader#1b97dd66 as nil")
+	}
+	return m.MessageReplyHeader.EncodeBare(b)
 }
 
 type legacyUsersUserFull struct {
@@ -160,62 +169,164 @@ func isLeafKind(kind reflect.Kind) bool {
 }
 
 func adaptReplyHeader(reply tg.MessageReplyHeaderClass) (tg.MessageReplyHeaderClass, bool) {
-	if reply == nil {
+	header, ok := reply.(*tg.MessageReplyHeader)
+	if !ok || header == nil {
 		return reply, false
 	}
-	adapted, changed := adapt(reflect.ValueOf(reply))
+	return adaptLegacyMessageReplyHeader(header), true
+}
+
+func adaptLegacyMessageReplyHeader(header *tg.MessageReplyHeader) *legacyMessageReplyHeader {
+	result := *header
+	result.QuoteRich = nil
+	result.Flags.Unset(14)
+	result.SetFlags()
+	return &legacyMessageReplyHeader{MessageReplyHeader: result}
+}
+
+func adaptMessage(message *tg.Message) (*tg.Message, bool) {
+	if message == nil {
+		return message, false
+	}
+	reply, changed := adaptReplyHeader(message.ReplyTo)
 	if !changed {
-		return reply, false
+		return message, false
 	}
-	result, ok := reflect.TypeAssert[tg.MessageReplyHeaderClass](adapted)
+	result := *message
+	result.ReplyTo = reply
+	return &result, true
+}
+
+func adaptReplyBearingMessage(value reflect.Value) (reflect.Value, bool) {
+	if !value.IsValid() || !value.CanInterface() {
+		return value, false
+	}
+	// These message constructors have no other layer-specific fields at v0.166.1.
+	switch message := value.Interface().(type) {
+	case *tg.Message:
+		adapted, changed := adaptMessage(message)
+		if changed {
+			return reflect.ValueOf(adapted), true
+		}
+	case *tg.UpdateShortMessage:
+		if message == nil {
+			return value, false
+		}
+		reply, changed := adaptReplyHeader(message.ReplyTo)
+		if !changed {
+			return value, false
+		}
+		result := *message
+		result.ReplyTo = reply
+		return reflect.ValueOf(&result), true
+	case *tg.UpdateShortChatMessage:
+		if message == nil {
+			return value, false
+		}
+		reply, changed := adaptReplyHeader(message.ReplyTo)
+		if !changed {
+			return value, false
+		}
+		result := *message
+		result.ReplyTo = reply
+		return reflect.ValueOf(&result), true
+	}
+	return value, false
+}
+
+func adaptMessageClass(message tg.MessageClass) (tg.MessageClass, bool) {
+	if current, ok := message.(*tg.Message); ok {
+		return adaptMessage(current)
+	}
+	adapted, changed := adapt(reflect.ValueOf(message))
+	if !changed {
+		return message, false
+	}
+	result, ok := reflect.TypeAssert[tg.MessageClass](adapted)
 	if !ok {
-		return reply, false
+		return message, false
 	}
 	return result, true
 }
 
-func adaptReplyBearingMessage(value reflect.Value) (reflect.Value, bool) {
-	// These message constructors have no other layer-specific fields at v0.166.1.
-	switch value.Type() {
-	case messageType:
-		message, ok := reflect.TypeAssert[*tg.Message](value)
-		if !ok || message == nil {
-			return value, false
-		}
-		reply, changed := adaptReplyHeader(message.ReplyTo)
+func adaptMessageClasses(messages []tg.MessageClass) ([]tg.MessageClass, bool) {
+	var result []tg.MessageClass
+	for i, message := range messages {
+		adapted, changed := adaptMessageClass(message)
 		if !changed {
-			return value, false
+			continue
 		}
-		result := *message
-		result.ReplyTo = reply
-		return reflect.ValueOf(&result), true
-	case updateShortMessageType:
-		message, ok := reflect.TypeAssert[*tg.UpdateShortMessage](value)
-		if !ok || message == nil {
-			return value, false
+		if result == nil {
+			result = make([]tg.MessageClass, len(messages))
+			copy(result, messages)
 		}
-		reply, changed := adaptReplyHeader(message.ReplyTo)
-		if !changed {
-			return value, false
-		}
-		result := *message
-		result.ReplyTo = reply
-		return reflect.ValueOf(&result), true
-	case updateShortChatType:
-		message, ok := reflect.TypeAssert[*tg.UpdateShortChatMessage](value)
-		if !ok || message == nil {
-			return value, false
-		}
-		reply, changed := adaptReplyHeader(message.ReplyTo)
-		if !changed {
-			return value, false
-		}
-		result := *message
-		result.ReplyTo = reply
-		return reflect.ValueOf(&result), true
-	default:
-		return value, false
+		result[i] = adapted
 	}
+	if result == nil {
+		return messages, false
+	}
+	return result, true
+}
+
+func adaptUpdate(update tg.UpdateClass) (tg.UpdateClass, bool) {
+	var message tg.MessageClass
+	switch current := update.(type) {
+	case *tg.UpdateNewMessage:
+		if current == nil {
+			return update, false
+		}
+		message = current.Message
+	case *tg.UpdateNewChannelMessage:
+		if current == nil {
+			return update, false
+		}
+		message = current.Message
+	default:
+		adapted, changed := adapt(reflect.ValueOf(update))
+		if !changed {
+			return update, false
+		}
+		result, ok := reflect.TypeAssert[tg.UpdateClass](adapted)
+		if !ok {
+			return update, false
+		}
+		return result, true
+	}
+	adapted, changed := adaptMessageClass(message)
+	if !changed {
+		return update, false
+	}
+	switch current := update.(type) {
+	case *tg.UpdateNewMessage:
+		result := *current
+		result.Message = adapted
+		return &result, true
+	case *tg.UpdateNewChannelMessage:
+		result := *current
+		result.Message = adapted
+		return &result, true
+	default:
+		return update, false
+	}
+}
+
+func adaptUpdates(updates []tg.UpdateClass) ([]tg.UpdateClass, bool) {
+	var result []tg.UpdateClass
+	for i, update := range updates {
+		adapted, changed := adaptUpdate(update)
+		if !changed {
+			continue
+		}
+		if result == nil {
+			result = make([]tg.UpdateClass, len(updates))
+			copy(result, updates)
+		}
+		result[i] = adapted
+	}
+	if result == nil {
+		return updates, false
+	}
+	return result, true
 }
 
 func adapt(value reflect.Value) (reflect.Value, bool) {
@@ -271,11 +382,10 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 			if !ok {
 				return value, false
 			}
-			header := *headerPtr
-			header.QuoteRich = nil
-			header.Flags.Unset(14)
-			header.SetFlags()
-			return reflect.ValueOf(&legacyMessageReplyHeader{MessageReplyHeader: &header}), true
+			if headerPtr == nil {
+				return value, false
+			}
+			return reflect.ValueOf(adaptLegacyMessageReplyHeader(headerPtr)), true
 		case usersUserFullType:
 			resultPtr, ok := reflect.TypeAssert[*tg.UsersUserFull](value)
 			if !ok {
@@ -317,6 +427,28 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 		}
 		return result, true
 	case reflect.Slice:
+		if value.Type() == messageClassSliceType {
+			messages, ok := reflect.TypeAssert[[]tg.MessageClass](value)
+			if !ok {
+				return value, false
+			}
+			adapted, changed := adaptMessageClasses(messages)
+			if !changed {
+				return value, false
+			}
+			return reflect.ValueOf(adapted), true
+		}
+		if value.Type() == updateClassSliceType {
+			updates, ok := reflect.TypeAssert[[]tg.UpdateClass](value)
+			if !ok {
+				return value, false
+			}
+			adapted, changed := adaptUpdates(updates)
+			if !changed {
+				return value, false
+			}
+			return reflect.ValueOf(adapted), true
+		}
 		if isLeafKind(value.Type().Elem().Kind()) {
 			return value, false
 		}

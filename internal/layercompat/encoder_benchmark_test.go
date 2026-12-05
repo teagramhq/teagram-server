@@ -30,8 +30,10 @@ func BenchmarkForLayerMessageVectors(b *testing.B) {
 			}
 		}
 		updates := make([]tg.UpdateClass, count)
+		replyUpdates := make([]tg.UpdateClass, count)
 		for i := range count {
 			updates[i] = &tg.UpdateNewMessage{Message: messages[i], Pts: i + 1, PtsCount: 1}
+			replyUpdates[i] = &tg.UpdateNewMessage{Message: replyMessages[i], Pts: i + 1, PtsCount: 1}
 		}
 		cases := []struct {
 			name string
@@ -41,6 +43,8 @@ func BenchmarkForLayerMessageVectors(b *testing.B) {
 			{name: "difference-slice", enc: &tg.UpdatesDifferenceSlice{NewMessages: messages}},
 			{name: "difference-updates", enc: &tg.UpdatesDifferenceSlice{OtherUpdates: updates}},
 			{name: "history-with-replies", enc: &tg.MessagesMessages{Messages: replyMessages}},
+			{name: "difference-slice-with-replies", enc: &tg.UpdatesDifferenceSlice{NewMessages: replyMessages}},
+			{name: "difference-updates-with-replies", enc: &tg.UpdatesDifferenceSlice{OtherUpdates: replyUpdates}},
 		}
 
 		for _, tc := range cases {
