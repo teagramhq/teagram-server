@@ -117,12 +117,14 @@ func TestPrivacyMethodsRejectUnknownOrMissingKeys(t *testing.T) {
 		methodID uint32
 		get      bool
 		unknown  bool
+		wantErr  error
 	}{
-		{name: "get unknown", methodID: tg.AccountGetPrivacyRequestTypeID, get: true, unknown: true},
-		{name: "set unknown", methodID: tg.AccountSetPrivacyRequestTypeID, unknown: true},
-		{name: "get missing", methodID: tg.AccountGetPrivacyRequestTypeID, get: true},
-		{name: "set missing", methodID: tg.AccountSetPrivacyRequestTypeID},
+		{name: "get unknown", methodID: tg.AccountGetPrivacyRequestTypeID, get: true, unknown: true, wantErr: errPrivacyKeyInvalid},
+		{name: "set unknown", methodID: tg.AccountSetPrivacyRequestTypeID, unknown: true, wantErr: errPrivacyKeyInvalid},
+		{name: "get missing", methodID: tg.AccountGetPrivacyRequestTypeID, get: true, wantErr: errMethodNotImpl},
+		{name: "set missing", methodID: tg.AccountSetPrivacyRequestTypeID, wantErr: errMethodNotImpl},
 	}
+	h := testHandlers(nil)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			body := &bin.Buffer{}
@@ -133,14 +135,44 @@ func TestPrivacyMethodsRejectUnknownOrMissingKeys(t *testing.T) {
 			request := &mtproto.Request{Ctx: context.Background(), UserID: 1, Buf: body}
 			var err error
 			if tt.get {
-				_, err = (&handlers{}).handleGetPrivacy(request)
+				_, err = h.handleGetPrivacy(request)
 			} else {
-				_, err = (&handlers{}).handleSetPrivacy(request)
+				_, err = h.handleSetPrivacy(request)
 			}
-			if !errors.Is(err, errPrivacyKeyInvalid) {
-				t.Fatalf("privacy error = %v, want %v", err, errPrivacyKeyInvalid)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("privacy error = %v, want %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestSetPrivacyUnknownRuleConstructorReturnsMethodNotImplemented(t *testing.T) {
+	t.Parallel()
+	body := &bin.Buffer{}
+	body.PutID(tg.AccountSetPrivacyRequestTypeID)
+	body.PutID(tg.InputPrivacyKeyStatusTimestampTypeID)
+	body.PutVectorHeader(1)
+	body.PutID(0xdeadbeef)
+
+	_, err := testHandlers(nil).handleSetPrivacy(&mtproto.Request{
+		Ctx:    context.Background(),
+		UserID: 1,
+		Buf:    body,
+	})
+	if errors.Is(err, errPrivacyKeyInvalid) {
+		t.Fatalf("account.setPrivacy error = %v, want METHOD_NOT_IMPL for an unknown rule", err)
+	}
+	if !errors.Is(err, errMethodNotImpl) {
+		t.Fatalf("account.setPrivacy error = %v, want %v", err, errMethodNotImpl)
+	}
+}
+
+func TestPrivacyKeyDefinitionsHaveExactlyOneMode(t *testing.T) {
+	t.Parallel()
+	for key, definition := range privacyKeyDefinitions {
+		if definition.settable == (definition.answer != 0) {
+			t.Errorf("privacy key %#x has settable=%t and answer=%d; want exactly one mode", key, definition.settable, definition.answer)
+		}
 	}
 }
 
@@ -210,6 +242,11 @@ func TestPhoneNumberPrivacyAnswerMatchesPeerSerialization(t *testing.T) {
 		t.Fatalf("create viewer: %v", err)
 	}
 	h := testHandlers(s)
+
+	self := h.userToTL(target, target.ID, true, store.Contact{}, store.LastSeenVisibility{Level: store.LastSeenAccessExact})
+	if self.Phone != "15551740002" {
+		t.Fatalf("userToTL self phone = %q, want normalized target phone", self.Phone)
+	}
 
 	privacy, err := getPrivacyForTest(t, h, target.ID, &tg.InputPrivacyKeyPhoneNumber{})
 	if err != nil {

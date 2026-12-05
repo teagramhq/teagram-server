@@ -46,7 +46,7 @@ var privacyKeyDefinitions = map[uint32]privacyKeyDefinition{
 func (h *handlers) handleGetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
 	var req tg.AccountGetPrivacyRequest
 	body := r.BodyBuffer()
-	if err := decodePrivacyRequest(body, tg.AccountGetPrivacyRequestTypeID, func() error {
+	if err := h.decodePrivacyRequest(body, tg.AccountGetPrivacyRequestTypeID, func() error {
 		return req.Decode(body)
 	}); err != nil {
 		return nil, err
@@ -81,7 +81,7 @@ func (h *handlers) handleGetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
 func (h *handlers) handleSetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
 	var req tg.AccountSetPrivacyRequest
 	body := r.BodyBuffer()
-	if err := decodePrivacyRequest(body, tg.AccountSetPrivacyRequestTypeID, func() error {
+	if err := h.decodePrivacyRequest(body, tg.AccountSetPrivacyRequestTypeID, func() error {
 		return req.Decode(body)
 	}); err != nil {
 		return nil, err
@@ -138,19 +138,21 @@ func privacyKeyDefinitionFor(key tg.InputPrivacyKeyClass) (privacyKeyDefinition,
 	return definition, ok
 }
 
-func decodePrivacyRequest(body *bin.Buffer, methodID uint32, decode func() error) error {
-	requestID, peekErr := body.PeekID()
-	bodyLength := body.Len()
-	if err := decode(); err != nil {
-		if peekErr == nil && requestID == methodID {
-			if bodyLength < 8 {
-				return errPrivacyKeyInvalid
-			}
-			unknownID, ok := errors.AsType[*bin.UnexpectedIDErr](err)
-			if ok && unknownID != nil {
-				return errPrivacyKeyInvalid
-			}
+func (h *handlers) decodePrivacyRequest(body *bin.Buffer, methodID uint32, decode func() error) error {
+	keyBody := *body
+	if err := keyBody.ConsumeID(methodID); err != nil {
+		h.log.Error("decode privacy request method", "err", err)
+		return errMethodNotImpl
+	}
+	if _, err := tg.DecodeInputPrivacyKey(&keyBody); err != nil {
+		if unknownID, ok := errors.AsType[*bin.UnexpectedIDErr](err); ok && unknownID != nil {
+			return errPrivacyKeyInvalid
 		}
+		h.log.Error("decode privacy request key", "err", err)
+		return errMethodNotImpl
+	}
+	if err := decode(); err != nil {
+		h.log.Error("decode privacy request", "err", err)
 		return errMethodNotImpl
 	}
 	return nil
