@@ -5,12 +5,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
 	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
@@ -256,6 +260,129 @@ func TestInProcessLockerXactPairTryLockContendsWithProfileSessionLockPair(t *tes
 	}
 	if released, err := locker.SessionUnlockPair(ctx, otherSession, class, object); err != nil || !released {
 		t.Fatalf("release profile gallery session lock pair = %t, %v; want true", released, err)
+	}
+}
+
+type sqliteAllocationOrderLocker struct {
+	*InProcessLocker
+
+	pool *sqliteSmokePool
+	mu   sync.Mutex
+	keys []int64
+	err  error
+}
+
+func (locker *sqliteAllocationOrderLocker) TrySessionLock(ctx context.Context, conn DBTX, key int64) (bool, error) {
+	if _, pinned := conn.(*sqlitePinnedSmokeConn); pinned {
+		locker.mu.Lock()
+		defer locker.mu.Unlock()
+		locker.keys = append(locker.keys, key)
+		if locker.pool.currentTx() != nil {
+			locker.err = errors.New("session try-lock occurred after writer admission")
+			return false, locker.err
+		}
+	}
+	return locker.InProcessLocker.TrySessionLock(ctx, conn, key)
+}
+
+func TestSQLiteFreshUploadAllocationClaimsBeforeWriterAdmission(t *testing.T) {
+	ctx := context.Background()
+	database, err := sqlite.Open(filepath.Join(t.TempDir(), "fresh-upload-lock-order.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	smokePool := &sqliteSmokePool{db: database}
+	pool := &sqlitePinnedSmokePool{sqliteSmokePool: smokePool}
+	locker := &sqliteAllocationOrderLocker{InProcessLocker: NewInProcessLocker(), pool: smokePool}
+	store := &Store{
+		pool: pool,
+		q:    newSQLiteQuerier(dbsqlite.New(sqliteSmokeDBQueries{db: database})),
+		queryForDBTX: func(dbtx DBTX) Querier {
+			if notifying, ok := dbtx.(*notifyingTx); ok {
+				if tx, ok := notifying.Tx.(*sqliteSmokeTx); ok {
+					return newSQLiteQuerier(dbsqlite.New(sqliteSmokeTxQueries{tx: tx.tx}))
+				}
+			}
+			if tx, ok := dbtx.(*sqliteSmokeTx); ok {
+				return newSQLiteQuerier(dbsqlite.New(sqliteSmokeTxQueries{tx: tx.tx}))
+			}
+			return newSQLiteQuerier(dbsqlite.New(sqliteSmokeDBQueries{db: database}))
+		},
+		locker:        locker,
+		notifier:      sqliteSmokeNotifier{},
+		log:           slog.Default(),
+		assemblySlots: make(chan struct{}, 1),
+	}
+	owner, err := store.CreateUser(ctx, "+15551249991")
+	if err != nil {
+		t.Fatalf("create upload owner: %v", err)
+	}
+	otherSession := &lockerTestDBTX{id: 808}
+	var messageClaimKey int64
+	store.assemblyClaimHook = func(fileID int64) {
+		messageClaimKey = fileAssemblyLockKey(fileID)
+		acquired, err := locker.TrySessionLock(ctx, otherSession, messageClaimKey)
+		if err != nil {
+			t.Errorf("probe message allocation claim: %v", err)
+		} else if acquired {
+			t.Errorf("message allocation claim for file %d was not held during assembly", fileID)
+			if _, err := locker.SessionUnlock(ctx, otherSession, fileAssemblyLockKey(fileID)); err != nil {
+				t.Errorf("release unexpected message allocation claim: %v", err)
+			}
+		}
+	}
+
+	assemblyErr := errors.New("stop after allocation")
+	if _, err := store.allocateAndCompleteFile(ctx, owner.ID, 10, "text/plain", "message.txt", 1<<30, nil, false,
+		func(File) (PhotoAssembly, error) { return PhotoAssembly{}, assemblyErr }, nil, 0); !errors.Is(err, assemblyErr) {
+		t.Fatalf("stop message file assembly: %v", err)
+	}
+	if acquired, err := locker.TrySessionLock(ctx, otherSession, messageClaimKey); err != nil || !acquired {
+		t.Fatalf("message allocation claim after assembly returns = %t, %v; want free", acquired, err)
+	}
+	if _, err := locker.SessionUnlock(ctx, otherSession, messageClaimKey); err != nil {
+		t.Fatalf("release message claim probe: %v", err)
+	}
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire profile upload connection: %v", err)
+	}
+	claim := &fileAssemblyClaim{conn: conn, locker: locker}
+	request := ProfileUploadRequest{
+		OwnerID: owner.ID, ClientFileID: 99001, Parts: 1,
+		MimeType: "image/jpeg", FileName: "profile.jpg", MaxUserBytes: 1 << 30,
+	}
+	parts := profileParts{refs: []UploadPartRef{{}}, total: 10}
+	if _, err := store.profileAllocate(ctx, conn, request, parts, claim, false); err != nil {
+		t.Fatalf("allocate profile upload: %v", err)
+	}
+	if acquired, err := locker.TrySessionLock(ctx, otherSession, claim.key); err != nil || acquired {
+		t.Fatalf("profile allocation claim after commit = %t, %v; want held", acquired, err)
+	}
+	if err := claim.release(); err != nil {
+		t.Fatalf("release profile upload claim: %v", err)
+	}
+	if acquired, err := locker.TrySessionLock(ctx, otherSession, claim.key); err != nil || !acquired {
+		t.Fatalf("profile allocation claim after release = %t, %v; want free", acquired, err)
+	}
+	if _, err := locker.SessionUnlock(ctx, otherSession, claim.key); err != nil {
+		t.Fatalf("release profile claim probe: %v", err)
+	}
+	conn.Release()
+
+	locker.mu.Lock()
+	defer locker.mu.Unlock()
+	if locker.err != nil {
+		t.Fatal(locker.err)
+	}
+	if len(locker.keys) != 2 {
+		t.Fatalf("fresh allocation claim attempts = %d, want one for each upload path", len(locker.keys))
 	}
 }
 

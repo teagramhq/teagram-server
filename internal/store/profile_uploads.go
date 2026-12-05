@@ -666,10 +666,11 @@ func (s *Store) profileAllocate(
 	ctx context.Context, conn PoolConn, req ProfileUploadRequest,
 	parts profileParts, claim *fileAssemblyClaim, repoint bool,
 ) (File, error) {
-	tx, err := beginWith(ctx, conn)
+	tx, reservedFileID, unlockFileIDReservation, err := s.beginAssemblyFileAllocation(ctx, conn, claim)
 	if err != nil {
 		return File{}, fmt.Errorf("profile upload: begin allocation: %w", err)
 	}
+	defer unlockFileIDReservation()
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
 	qtx := s.queriesForTx(tx)
@@ -677,12 +678,17 @@ func (s *Store) profileAllocate(
 	if err != nil {
 		return File{}, err
 	}
-	acquired, err := claim.tryAcquire(ctx, file.ID)
-	if err != nil {
-		return File{}, err
+	if reservedFileID != 0 && file.ID != reservedFileID {
+		return File{}, fmt.Errorf("profile upload: reserved id %d but inserted id %d", reservedFileID, file.ID)
 	}
-	if !acquired {
-		return File{}, ErrProfileAssemblyClaimed
+	if reservedFileID == 0 {
+		acquired, err := claim.tryAcquire(ctx, file.ID)
+		if err != nil {
+			return File{}, err
+		}
+		if !acquired {
+			return File{}, ErrProfileAssemblyClaimed
+		}
 	}
 	if repoint {
 		// The receipt exists and its charge is being moved onto a row that
@@ -713,6 +719,7 @@ func (s *Store) profileAllocate(
 	if err = tx.Commit(ctx); err != nil {
 		return File{}, fmt.Errorf("profile upload: commit allocation: %w", err)
 	}
+	unlockFileIDReservation()
 	return file, nil
 }
 

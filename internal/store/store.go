@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,12 +23,14 @@ import (
 
 // Store is the Postgres-backed persistence layer.
 type Store struct {
-	pool         storePool
-	q            Querier
-	queryForDBTX func(DBTX) Querier
-	locker       Locker
-	notifier     Notifier
-	cipher       *keycrypt.Cipher
+	pool                  storePool
+	q                     Querier
+	queryForDBTX          func(DBTX) Querier
+	locker                Locker
+	notifier              Notifier
+	fileIDReservationOnce sync.Once
+	fileIDReservationGate chan struct{}
+	cipher                *keycrypt.Cipher
 	// blobs is the backend in-flight upload part bytes go to; the parts rows
 	// account for them. Every Store owns one.
 	blobs blob.Store
@@ -456,6 +459,25 @@ func (s *Store) beginTx(ctx context.Context, opts pgx.TxOptions) (NotifyingTx, e
 
 func (s *Store) acquire(ctx context.Context) (PoolConn, error) {
 	return s.pool.Acquire(ctx)
+}
+
+func (s *Store) lockFileIDReservation(ctx context.Context) (func(), error) {
+	if !s.lockerForUse().SessionLocksBeforeWrite() {
+		return func() {}, nil
+	}
+	if ctx == nil {
+		return nil, errors.New("store: file id reservation context is nil")
+	}
+	s.fileIDReservationOnce.Do(func() {
+		s.fileIDReservationGate = make(chan struct{}, 1)
+	})
+	select {
+	case s.fileIDReservationGate <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-s.fileIDReservationGate }) }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Open connects to Postgres and verifies the schema is migrated. encKey is the

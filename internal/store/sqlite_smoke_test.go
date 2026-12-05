@@ -1515,6 +1515,10 @@ func (queries sqliteSmokeDBQueries) QueryRowContext(ctx context.Context, query s
 	return queries.db.WriteQueryRowContext(ctx, query, args...)
 }
 
+func (queries sqliteSmokeDBQueries) ReadQueryRowContext(ctx context.Context, query string, args ...any) *sqlite.Row {
+	return queries.db.QueryRowContext(ctx, query, args...)
+}
+
 type sqliteSmokeTxQueries struct{ tx *sqlite.Tx }
 
 func (queries sqliteSmokeTxQueries) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {

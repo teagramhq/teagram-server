@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -83,7 +84,7 @@ var errServerAdministrationElectionOpen = errors.New("server administrator elect
 // Rows wraps sql.Rows so Close can keep the process lock until the connection returns to its pool.
 type Rows struct {
 	rows              *sql.Rows
-	closeProxy        func() error
+	closeProxy        func(error) error
 	queryContext      context.Context
 	snapshotRowsErr   bool
 	release           func()
@@ -709,7 +710,10 @@ func (rows *Rows) finishWithErrors(iterationErr, contextErr error) {
 		}
 		var closeErr error
 		if rows.closeProxy != nil {
-			closeErr = rows.closeProxy()
+			rows.errMu.Lock()
+			rowsErr := rows.rowsErr
+			rows.errMu.Unlock()
+			closeErr = rows.closeProxy(rowsErr)
 		} else {
 			closeErr = rows.rows.Close()
 		}
@@ -1599,6 +1603,10 @@ func sqliteArgs(args []any) ([]any, error) {
 				converted[i] = nil
 			}
 		case []int64, []int32, []int16, []string, []bool, [][]byte:
+			if reflect.ValueOf(value).IsNil() {
+				converted[i] = nil
+				continue
+			}
 			encoded, err := json.Marshal(value)
 			if err != nil {
 				return nil, fmt.Errorf("sqlite: encode argument %d as JSON: %w", i+1, err)

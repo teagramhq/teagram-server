@@ -225,6 +225,11 @@ func (s *Store) AllocateFile(ctx context.Context, uploaderID, size int64, mimeTy
 	if size <= 0 {
 		return File{}, fmt.Errorf("allocate file: size %d is not positive", size)
 	}
+	unlockFileIDReservation, err := s.lockFileIDReservation(ctx)
+	if err != nil {
+		return File{}, err
+	}
+	defer unlockFileIDReservation()
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return File{}, fmt.Errorf("begin: %w", err)
@@ -238,16 +243,18 @@ func (s *Store) AllocateFile(ctx context.Context, uploaderID, size int64, mimeTy
 	if err = tx.Commit(ctx); err != nil {
 		return File{}, fmt.Errorf("commit: %w", err)
 	}
+	unlockFileIDReservation()
 	return file, nil
 }
 
 // AllocateAndCompleteFile allocates a not-stored row and assembles it under a
 // claim that the eraser cannot mistake for an abandoned row. The claim is a
-// session advisory lock on the same connection as both transactions: it is
-// acquired after the sequence assigns the file id but before allocation
-// commits, then held through Put and MarkFileStored's commit. A crashed process
-// loses the connection and therefore the claim, leaving the row reclaimable
-// without an expiry policy.
+// session advisory lock on the same connection as both transactions and stays
+// held through Put and MarkFileStored's commit. SQLite reserves the next
+// AUTOINCREMENT id and takes its claim before admitting the allocation write;
+// Postgres takes the sequence-assigned id's claim before allocation commits. A
+// crashed process loses the connection and therefore the claim, leaving the row
+// reclaimable without an expiry policy.
 //
 // subtypeRights is persisted with the inserted row. Nil means unknown, and a
 // non-nil empty slice means known generic; the classification is never updated
@@ -462,23 +469,30 @@ func (s *Store) allocateAndCompleteFile(
 	}()
 
 	if err = func() error {
-		tx, err := beginWith(ctx, conn)
+		tx, reservedFileID, unlockFileIDReservation, err := s.beginAssemblyFileAllocation(ctx, conn, &claim)
 		if err != nil {
 			return fmt.Errorf("allocate file: begin: %w", err)
 		}
+		defer unlockFileIDReservation()
 		defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
 		file, err = allocateFileTx(ctx, s.lockerForUse(), tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, photo, grantTTL)
 		if err != nil {
 			return err
 		}
+		if reservedFileID != 0 && file.ID != reservedFileID {
+			return fmt.Errorf("allocate file: reserved id %d but inserted id %d", reservedFileID, file.ID)
+		}
 		allocatedFileID = file.ID
-		if err := claim.acquire(ctx, file.ID); err != nil {
-			return err
+		if reservedFileID == 0 {
+			if err := claim.acquire(ctx, file.ID); err != nil {
+				return err
+			}
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("allocate file: commit: %w", err)
 		}
+		unlockFileIDReservation()
 		return nil
 	}(); err != nil {
 		return File{}, err
@@ -593,6 +607,53 @@ func (s *Store) allocateAndCompleteFile(
 		}
 	}
 	return file, nil
+}
+
+func (s *Store) beginAssemblyFileAllocation(
+	ctx context.Context,
+	conn PoolConn,
+	claim *fileAssemblyClaim,
+) (Tx, int64, func(), error) {
+	if !s.lockerForUse().SessionLocksBeforeWrite() {
+		tx, err := beginWith(ctx, conn)
+		return tx, 0, func() {}, err
+	}
+
+	unlockReservation, err := s.lockFileIDReservation(ctx)
+	if err != nil {
+		return nil, 0, func() {}, err
+	}
+	fail := func(err error) (Tx, int64, func(), error) {
+		unlockReservation()
+		return nil, 0, func() {}, err
+	}
+	ceilingReader, ok := s.queriesForDBTX(conn).(interface {
+		SQLiteFileIDCeiling(context.Context) (int64, error)
+	})
+	if !ok {
+		return fail(errors.New("allocate file: SQLite adapter cannot read the file id ceiling"))
+	}
+	ceiling, err := ceilingReader.SQLiteFileIDCeiling(ctx)
+	if err != nil {
+		return fail(fmt.Errorf("allocate file: read SQLite file id ceiling: %w", err))
+	}
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if ceiling < 0 || ceiling == maxInt64 {
+		return fail(fmt.Errorf("allocate file: SQLite file id ceiling %d cannot be advanced", ceiling))
+	}
+	reservedFileID := ceiling + 1
+	acquired, err := claim.tryAcquire(ctx, reservedFileID)
+	if err != nil {
+		return fail(err)
+	}
+	if !acquired {
+		return fail(fmt.Errorf("allocate file: reserved claim key %d is already held", reservedFileID))
+	}
+	tx, err := beginWith(ctx, conn)
+	if err != nil {
+		return fail(err)
+	}
+	return tx, reservedFileID, unlockReservation, nil
 }
 
 func validPhotoDerivativeInput(derivative *PhotoDerivativeInput) bool {
