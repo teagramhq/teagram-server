@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+
+	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
 // Locker is the store-owned boundary for transaction and session advisory locks.
@@ -102,36 +104,39 @@ func (tx *notifyingTx) bufferNotification(channel, payload string) error {
 }
 
 func (tx *notifyingTx) Commit(ctx context.Context) error {
-	defer tx.finishTransactionLocks()
 	pending := tx.pending
-	tx.pending = nil
-	tx.seen = nil
+	var err error
 	if tx.parent != nil {
-		if err := tx.Tx.Commit(ctx); err != nil {
-			return err
-		}
-		for _, notification := range pending {
-			if err := tx.parent.bufferNotification(notification.channel, notification.payload); err != nil {
-				return fmt.Errorf("merge notification from savepoint: %w", err)
+		err = tx.Tx.Commit(ctx)
+		if err == nil {
+			for _, notification := range pending {
+				if mergeErr := tx.parent.bufferNotification(notification.channel, notification.payload); mergeErr != nil {
+					err = fmt.Errorf("merge notification from savepoint: %w", mergeErr)
+					break
+				}
 			}
 		}
-		return nil
-	}
-	if len(pending) == 0 {
-		return tx.Tx.Commit(ctx)
-	}
-	if committer, ok := tx.Tx.(interface {
+	} else if len(pending) == 0 {
+		err = tx.Tx.Commit(ctx)
+	} else if committer, ok := tx.Tx.(interface {
 		CommitWithPostCommitHook(context.Context, func()) error
 	}); ok {
-		return committer.CommitWithPostCommitHook(ctx, func() {
+		err = committer.CommitWithPostCommitHook(ctx, func() {
 			tx.publishNotifications(ctx, pending)
 		})
+	} else {
+		err = tx.Tx.Commit(ctx)
+		if err == nil {
+			tx.publishNotifications(ctx, pending)
+		}
 	}
-	if err := tx.Tx.Commit(ctx); err != nil {
+	if errors.Is(err, sqlite.ErrRowsOpen) {
 		return err
 	}
-	tx.publishNotifications(ctx, pending)
-	return nil
+	tx.pending = nil
+	tx.seen = nil
+	tx.finishTransactionLocks()
+	return err
 }
 
 func (tx *notifyingTx) publishNotifications(ctx context.Context, pending []transactionNotification) {

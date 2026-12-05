@@ -829,6 +829,9 @@ func (tx *Tx) CommitWithPostCommitHook(ctx context.Context, hook func()) error {
 	}
 	err := tx.backend.Commit(ctx, tx.ctx, hook)
 	tx.contextMu.Unlock()
+	if errors.Is(err, ErrRowsOpen) {
+		return err
+	}
 	tx.finish(nil)
 	return err
 }

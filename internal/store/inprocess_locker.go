@@ -120,11 +120,24 @@ func (locker *InProcessLocker) ReleaseTransactionLocks(tx Tx) error {
 	}
 	locker.mu.Lock()
 	defer locker.mu.Unlock()
-	for key, count := range locker.xactOwners[owner] {
-		locker.releaseOwnedLocked(key, owner, count)
+	owned := locker.xactOwners[owner]
+	var releaseErr error
+	for key, count := range owned {
+		entry := locker.locks[key]
+		if entry == nil || entry.depth == 0 || entry.owner != owner {
+			delete(owned, key)
+			continue
+		}
+		if !locker.releaseOwnedLocked(key, owner, count) {
+			releaseErr = errors.Join(releaseErr, fmt.Errorf("store: release transaction lock %v: invalid release count %d for depth %d", key, count, entry.depth))
+			continue
+		}
+		delete(owned, key)
 	}
-	delete(locker.xactOwners, owner)
-	return nil
+	if len(owned) == 0 {
+		delete(locker.xactOwners, owner)
+	}
+	return releaseErr
 }
 
 func (locker *InProcessLocker) SessionUnlock(ctx context.Context, conn DBTX, key int64) (bool, error) {
@@ -152,13 +165,16 @@ func (locker *InProcessLocker) ReleaseSessionLocks(conn DBTX) error {
 	}
 	locker.mu.Lock()
 	defer locker.mu.Unlock()
+	var releaseErr error
 	for key, entry := range locker.locks {
 		if entry.depth == 0 || entry.owner != owner {
 			continue
 		}
-		locker.releaseOwnedLocked(key, owner, entry.depth)
+		if !locker.releaseOwnedLocked(key, owner, entry.depth) {
+			releaseErr = errors.Join(releaseErr, fmt.Errorf("store: release session lock %v: invalid release depth %d", key, entry.depth))
+		}
 	}
-	return nil
+	return releaseErr
 }
 
 func (locker *InProcessLocker) acquire(ctx context.Context, conn DBTX, key inProcessLockKey, wait bool) (bool, error) {

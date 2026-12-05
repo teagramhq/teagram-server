@@ -423,8 +423,11 @@ func TestWriteCommandDuringOpenRowsReturnsErrorWithoutTruncatingRows(t *testing.
 	if _, err := tx.ExecContext(ctx, `CREATE TABLE should_not_run (id INTEGER)`); err == nil {
 		t.Fatal("ExecContext during open rows succeeded")
 	}
+	if err := tx.Commit(); !errors.Is(err, ErrRowsOpen) {
+		t.Fatalf("Commit during open rows = %v, want ErrRowsOpen", err)
+	}
 	if !rows.Next() {
-		t.Fatalf("second row was truncated by ExecContext: %v", rows.Err())
+		t.Fatalf("second row was truncated by rejected write command: %v", rows.Err())
 	}
 	if rows.Next() {
 		t.Fatal("query returned more than two rows")

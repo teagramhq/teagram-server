@@ -413,6 +413,82 @@ func TestSQLiteNotificationsFollowBatchCommitOrder(t *testing.T) {
 	}
 }
 
+func TestSQLiteOpenRowsCommitRetryKeepsBufferedNotification(t *testing.T) {
+	ctx := context.Background()
+	database, err := sqlite.Open(filepath.Join(t.TempDir(), "open-rows-notification.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open encrypted SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	notifier := &sqliteCommitRetryNotifier{notifications: make(chan transactionNotification, 2)}
+	store := &Store{
+		pool:     &sqliteSmokePool{db: database},
+		locker:   NewInProcessLocker(),
+		notifier: notifier,
+		log:      slog.Default(),
+	}
+	tx, err := store.begin(ctx)
+	if err != nil {
+		t.Fatalf("begin notifying transaction: %v", err)
+	}
+	defer func() {
+		if err := tx.Rollback(context.Background()); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("rollback notifying transaction during cleanup: %v", err)
+		}
+	}()
+	wrapped, ok := tx.(*notifyingTx)
+	if !ok {
+		t.Fatalf("transaction type = %T, want *notifyingTx", tx)
+	}
+	raw, ok := wrapped.Tx.(*sqliteSmokeTx)
+	if !ok {
+		t.Fatalf("underlying transaction type = %T, want *sqliteSmokeTx", wrapped.Tx)
+	}
+	rawTx := raw.tx
+	rows, err := rawTx.QueryContext(ctx, `SELECT 1 UNION ALL SELECT 2`)
+	if err != nil {
+		t.Fatalf("query rows: %v", err)
+	}
+	if !rows.Next() {
+		t.Fatalf("first row missing: %v", rows.Err())
+	}
+	if err := store.notifyTx(ctx, tx, ChannelUpdates, "retry-commit"); err != nil {
+		t.Fatalf("buffer commit notification: %v", err)
+	}
+	if err := tx.Commit(ctx); !errors.Is(err, sqlite.ErrRowsOpen) {
+		t.Fatalf("commit during open rows = %v, want ErrRowsOpen", err)
+	}
+	if !rows.Next() {
+		t.Fatalf("second row was truncated by rejected commit: %v", rows.Err())
+	}
+	if rows.Next() {
+		t.Fatal("query returned more than two rows")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read query rows: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close query rows: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit after rows closed: %v", err)
+	}
+
+	select {
+	case got := <-notifier.notifications:
+		if got.channel != ChannelUpdates || got.payload != "retry-commit" {
+			t.Fatalf("notification = %s/%q, want %s/%q", got.channel, got.payload, ChannelUpdates, "retry-commit")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("commit retry lost its buffered notification")
+	}
+}
+
 func TestSQLiteFailedMiddleSavepointKeepsNeighborRowsPtsAndNotifications(t *testing.T) {
 	ctx := context.Background()
 	database, err := sqlite.Open(filepath.Join(t.TempDir(), "failed-middle-savepoint.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
@@ -1463,3 +1539,20 @@ func (sqliteSmokeLocker) SessionLocksBeforeWrite() bool             { return fal
 type sqliteSmokeNotifier struct{ Notifier }
 
 func (sqliteSmokeNotifier) Notify(context.Context, string, string) error { return nil }
+
+type sqliteCommitRetryNotifier struct {
+	notifications chan transactionNotification
+}
+
+func (notifier *sqliteCommitRetryNotifier) Notify(_ context.Context, channel, payload string) error {
+	notifier.notifications <- transactionNotification{channel: channel, payload: payload}
+	return nil
+}
+
+func (*sqliteCommitRetryNotifier) NotifyTx(_ context.Context, tx NotifyingTx, channel, payload string) error {
+	return tx.bufferNotification(channel, payload)
+}
+
+func (*sqliteCommitRetryNotifier) Listen(context.Context, string, []string) (NotificationTransport, error) {
+	return nil, errors.New("SQLite commit retry test notifier does not listen")
+}

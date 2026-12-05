@@ -685,7 +685,7 @@ func (group *groupedWrite) run() {
 			return
 		case command := <-activeCommands:
 			if activeRows != nil && command.kind != groupedRowsClosed {
-				if command.kind != groupedCommit && command.kind != groupedRollback {
+				if command.kind != groupedRollback {
 					command.result <- groupedResult{err: ErrRowsOpen}
 					continue
 				}

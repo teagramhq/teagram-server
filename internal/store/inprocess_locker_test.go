@@ -269,6 +269,37 @@ func TestInProcessLockerSurfacesInvalidReleaseOwner(t *testing.T) {
 	}
 }
 
+func TestInProcessLockerReportsTransactionReleaseInvariant(t *testing.T) {
+	ctx := context.Background()
+	locker := NewInProcessLocker()
+	tx := &lockerTestTransaction{lockerTestDBTX: &lockerTestDBTX{id: 3}}
+	key := inProcessLockKey{kind: 3, text: "fleet:generation-b"}
+	if acquired, err := locker.TryXactLockExtendedHash(ctx, tx, "fleet:", "generation-b"); err != nil || !acquired {
+		t.Fatalf("acquire transaction lock = %t, %v; want acquired", acquired, err)
+	}
+	owner, err := inProcessSession(tx)
+	if err != nil {
+		t.Fatalf("resolve transaction owner: %v", err)
+	}
+	locker.mu.Lock()
+	locker.xactOwners[owner][key]++
+	locker.mu.Unlock()
+
+	if err := locker.ReleaseTransactionLocks(tx); err == nil {
+		t.Fatal("release with a count above the lock depth returned nil")
+	}
+	if acquired, err := locker.TryXactLockExtendedHash(ctx, &lockerTestTransaction{lockerTestDBTX: &lockerTestDBTX{id: 4}}, "fleet:", "generation-b"); err != nil || acquired {
+		t.Fatalf("transaction lock after invariant error = %t, %v; want still held", acquired, err)
+	}
+
+	locker.mu.Lock()
+	locker.xactOwners[owner][key]--
+	locker.mu.Unlock()
+	if err := locker.ReleaseTransactionLocks(tx); err != nil {
+		t.Fatalf("release corrected transaction lock record: %v", err)
+	}
+}
+
 func TestInProcessLockerTryExtendedHashReportsHeldTransactionLock(t *testing.T) {
 	ctx := context.Background()
 	locker := NewInProcessLocker()
