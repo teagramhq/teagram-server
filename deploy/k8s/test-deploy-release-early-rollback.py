@@ -174,6 +174,19 @@ def mock_kubectl() -> int:
             name = resource.removeprefix("job/")
             record(f"inspect job={resource}")
             if (
+                os.environ["DEPLOY_RELEASE_TEST_CASE"] == "job-api-recovery"
+                and state["applied"]
+                and name == "db-migrations-newfixture"
+                and not state["job_api_outage_started"]
+            ):
+                state["job_api_outage_started"] = True
+                state["proxy_api_unavailable"] = True
+                state["proxy_api_failures_remaining"] = 1
+                save()
+                record("job-api-swapping")
+                print("Unable to connect to the server: connection reset by peer", file=sys.stderr)
+                return 1
+            if (
                 os.environ["DEPLOY_RELEASE_TEST_CASE"] == "stalled-job-request"
                 and state["applied"]
                 and name == "db-migrations-newfixture"
@@ -648,6 +661,7 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         "proxy_api_unavailable": False,
         "proxy_api_failures_remaining": 0,
         "proxy_api_recoveries": 0,
+        "job_api_outage_started": False,
         "stalled_rollback_requests_remaining": (
             1 if case == "stalled-rollback-request" else 0
         ),
@@ -801,6 +815,15 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                 failures.append("the fake API did not fail every call during both proxy swaps")
             if "raw-delete-applied response=received" not in log:
                 failures.append("rollback did not delete the stale proxy pod")
+        if case == "job-api-recovery":
+            if "job-api-swapping" not in log:
+                failures.append("the fake API did not stall during Job polling")
+            if "Kubernetes API unavailable; retrying kubectl get" not in result.stdout:
+                failures.append("the transient Job API outage was not logged")
+            if "invalid API response while waiting for Job" in result.stdout:
+                failures.append("the retry notice corrupted the captured Job JSON")
+            if "Job db-migrations-newfixture failed; logs follow" not in result.stdout:
+                failures.append("Job polling did not resume after the API recovered")
         if case == "lost-proxy-delete-response":
             if "raw-delete-applied response=lost replacement=proxy-replacement-uid" not in log:
                 failures.append("the fake API did not lose the successful stale-Pod delete response")
@@ -984,6 +1007,8 @@ def main() -> int:
         ("new-migration-failure", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),
         ("proxy-api-recovery", None, "job-failed", None, None,
+         None, "db-migrations-newfixture"),
+        ("job-api-recovery", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),
         ("lost-proxy-delete-response", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),

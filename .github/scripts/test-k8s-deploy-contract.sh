@@ -463,6 +463,10 @@ grep --fixed-strings --quiet \
 grep --fixed-strings --quiet \
   'Kubernetes API unavailable while inspecting Job' deploy/k8s/deploy-release.sh ||
   fail 'Job polling must retry while the proxy API route recovers'
+grep --fixed-strings --quiet 'exec 3>&2' deploy/k8s/deploy-release.sh ||
+  fail 'retry diagnostics must have a separate descriptor from captured kubectl output'
+grep --fixed-strings --quiet '"$1" >&3' deploy/k8s/deploy-release.sh ||
+  fail 'transient Kubernetes API retries must be logged without contaminating captured JSON'
 grep --fixed-strings --quiet \
   'rollback=failed resource=%s revision=%s replicas=%s' deploy/k8s/deploy-release.sh ||
   fail 'rollback failures must include their baseline revision and replica count for alpha recovery'

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+exec 3>&2
 
 if (($# != 2)); then
   printf 'usage: %s <rendered-manifest> <source-sha>\n' "$0" >&2
@@ -82,6 +83,8 @@ kubectl() {
       printf '%s\n' "$last_error" >&2
       return 1
     fi
+    printf 'deploy-release: Kubernetes API unavailable; retrying kubectl %s\n' \
+      "$1" >&3
     sleep 2
   done
   printf 'deploy-release: Kubernetes API retry deadline expired for kubectl %s: %s\n' \
