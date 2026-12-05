@@ -82,8 +82,6 @@ kubectl() {
       printf '%s\n' "$last_error" >&2
       return 1
     fi
-    printf 'deploy-release: Kubernetes API unavailable; retrying kubectl %s\n' \
-      "$1" >&2
     sleep 2
   done
   printf 'deploy-release: Kubernetes API retry deadline expired for kubectl %s: %s\n' \
@@ -202,7 +200,13 @@ rendered_job_name() {
 
 print_job_logs() {
   local job="$1"
+  local previous_deadline="$kubectl_retry_deadline"
+  kubectl_retry_deadline=$((SECONDS + kubectl_retry_attempt_timeout))
+  if ((previous_deadline > SECONDS && previous_deadline < kubectl_retry_deadline)); then
+    kubectl_retry_deadline=$previous_deadline
+  fi
   kubectl logs "job/$job" --namespace "$namespace" --all-containers=true >&2 || true
+  kubectl_retry_deadline=$previous_deadline
 }
 
 prepare_failed_job_retry() {
@@ -244,20 +248,27 @@ prepare_failed_job_retry() {
 
 wait_for_job() {
   local job="$1" timeout_seconds="$2" deadline job_json last_api_error=""
+  local previous_deadline="$kubectl_retry_deadline" result=1 terminal_failure=false
   deadline=$((SECONDS + timeout_seconds))
+  if ((previous_deadline > 0 && previous_deadline < deadline)); then
+    deadline=$previous_deadline
+  fi
+  kubectl_retry_deadline=$deadline
   while ((SECONDS < deadline)); do
     if ! job_json="$(kubectl get "job/$job" --namespace "$namespace" \
       --output json 2>&1)"; then
       if ! is_transient_kubectl_error "$job_json"; then
         printf 'deploy-release: could not inspect Job %s: %s\n' \
           "$job" "$job_json" >&2
-        return 1
+        terminal_failure=true
+        break
       fi
       if [[ -z "$last_api_error" ]]; then
         printf 'deploy-release: Kubernetes API unavailable while inspecting Job %s; retrying until its deadline\n' \
           "$job" >&2
       fi
       last_api_error="$job_json"
+      ((SECONDS < deadline)) || break
       sleep 5
       continue
     fi
@@ -265,30 +276,41 @@ wait_for_job() {
     if ! jq --exit-status 'type == "object" and .kind == "Job"' \
       <<< "$job_json" >/dev/null; then
       printf 'deploy-release: invalid API response while waiting for Job %s\n' "$job" >&2
-      return 1
+      terminal_failure=true
+      break
     fi
     if jq --exit-status \
       'any(.status.conditions[]?; .type == "Complete" and .status == "True")' \
       <<< "$job_json" >/dev/null; then
-      return 0
+      result=0
+      break
     fi
     if jq --exit-status \
       'any(.status.conditions[]?; .type == "Failed" and .status == "True")' \
       <<< "$job_json" >/dev/null; then
       printf 'deploy-release: Job %s failed; logs follow\n' "$job" >&2
-      print_job_logs "$job"
-      return 1
+      terminal_failure=true
+      break
     fi
-    sleep 5
+    if ((SECONDS < deadline)); then
+      local sleep_seconds=$((deadline - SECONDS))
+      ((sleep_seconds > 5)) && sleep_seconds=5
+      sleep "$sleep_seconds"
+    fi
   done
-  if [[ -n "$last_api_error" ]]; then
-    printf 'deploy-release: timed out waiting for Job %s; last API error: %s; logs follow\n' \
-      "$job" "$last_api_error" >&2
-  else
-    printf 'deploy-release: timed out waiting for Job %s; logs follow\n' "$job" >&2
+  if ((result != 0)); then
+    if [[ "$terminal_failure" != true ]]; then
+      if [[ -n "$last_api_error" ]]; then
+        printf 'deploy-release: timed out waiting for Job %s; last API error: %s; logs follow\n' \
+          "$job" "$last_api_error" >&2
+      else
+        printf 'deploy-release: timed out waiting for Job %s; logs follow\n' "$job" >&2
+      fi
+    fi
+    print_job_logs "$job"
   fi
-  print_job_logs "$job"
-  return 1
+  kubectl_retry_deadline=$previous_deadline
+  return "$result"
 }
 
 wait_for_statefulset_revision() {
@@ -304,15 +326,15 @@ wait_for_statefulset_revision() {
     fi
     sleep 1
   done
-  printf 'rollback=failed resource=%s revision=%s replicas=%s reason=statefulset-revision-not-restored expected=%s actual=%s\n' \
-    "$resource" "$rollback_revision" "$rollback_replicas" \
-    "$expected_revision" "${revision:-unknown}" >&2
+  log_rollback_failure "$resource" "$rollback_revision" "$rollback_replicas" \
+    statefulset-revision-not-restored \
+    "expected=$expected_revision actual=${revision:-unknown}"
   return 1
 }
 
 delete_stale_statefulset_pods() {
   local resource="$1" expected_revision="$2" rollback_revision="$3" rollback_replicas="$4"
-  local name pods_json stale_pods pod
+  local name pods_json stale_pods pod pod_uid delete_options_file current_pod_json
   name="${resource#statefulset/}"
   if ! pods_json="$(kubectl get pods --namespace "$namespace" --output json)"; then
     log_rollback_failure "$resource" "$rollback_revision" "$rollback_replicas" pods-unreadable
@@ -322,28 +344,68 @@ delete_stale_statefulset_pods() {
     .items[]?
     | select(any(.metadata.ownerReferences[]?; .kind == "StatefulSet" and .name == $name))
     | select(.metadata.labels["controller-revision-hash"] != $revision)
-    | .metadata.name
+    | [.metadata.name // "", .metadata.uid // ""] | @tsv
   ' <<< "$pods_json")"; then
     log_rollback_failure "$resource" "$rollback_revision" "$rollback_replicas" pods-unparseable
     return 1
   fi
   [[ -n "$stale_pods" ]] || return 0
-  while IFS= read -r pod; do
+  while IFS=$'\t' read -r pod pod_uid; do
     [[ -n "$pod" ]] || continue
-    printf 'rollback=replacing-stale-pod resource=%s pod=%s revision=%s\n' \
-      "$resource" "$pod" "$expected_revision" >&2
-    if ! kubectl delete pod "$pod" --namespace "$namespace" \
-      --ignore-not-found=true --wait=true --timeout="$rollout_timeout"; then
-      printf 'rollback=failed resource=%s revision=%s replicas=%s pod=%s reason=stale-pod-delete-failed\n' \
-        "$resource" "$rollback_revision" "$rollback_replicas" "$pod" >&2
+    if [[ -z "$pod_uid" ]]; then
+      log_rollback_failure "$resource" "$rollback_revision" "$rollback_replicas" \
+        stale-pod-uid-missing "pod=$pod"
       return 1
     fi
+    printf 'rollback=replacing-stale-pod resource=%s pod=%s revision=%s\n' \
+      "$resource" "$pod" "$expected_revision" >&2
+    if ! delete_options_file="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/pod-delete-options.XXXXXX")" ||
+      ! printf '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"%s"}}' \
+        "$pod_uid" > "$delete_options_file"; then
+      if [[ -n "${delete_options_file:-}" ]]; then
+        rm -f -- "$delete_options_file"
+      fi
+      log_rollback_failure "$resource" "$rollback_revision" "$rollback_replicas" \
+        stale-pod-delete-options-failed "pod=$pod"
+      return 1
+    fi
+    if ! kubectl delete --raw="/api/v1/namespaces/$namespace/pods/$pod" \
+      --filename "$delete_options_file"; then
+      rm -f -- "$delete_options_file"
+      if ! current_pod_json="$(kubectl get pod "$pod" --namespace "$namespace" \
+        --ignore-not-found=true --output json)"; then
+        log_rollback_failure "$resource" "$rollback_revision" "$rollback_replicas" \
+          stale-pod-delete-unconfirmed "pod=$pod"
+        return 1
+      fi
+      if [[ -n "$current_pod_json" ]] && ! jq --exit-status \
+        --arg name "$name" --arg uid "$pod_uid" --arg revision "$expected_revision" '
+          type == "object"
+          and (.metadata.uid | strings)
+          and .metadata.uid != $uid
+          and .metadata.labels["controller-revision-hash"] == $revision
+          and any(.metadata.ownerReferences[]?;
+            .kind == "StatefulSet" and .name == $name)
+        ' <<< "$current_pod_json" >/dev/null; then
+        log_rollback_failure "$resource" "$rollback_revision" "$rollback_replicas" \
+          stale-pod-delete-failed "pod=$pod"
+        return 1
+      fi
+      continue
+    fi
+    rm -f -- "$delete_options_file"
   done <<< "$stale_pods"
 }
 
 log_rollback_failure() {
-  printf 'rollback=failed resource=%s revision=%s replicas=%s reason=%s\n' \
-    "$1" "${2:-unknown}" "${3:-unknown}" "$4" >&2
+  local resource="$1" revision="${2:-unknown}" replicas="${3:-unknown}"
+  local reason="$4" detail="${5:-}" revision_name="${baseline_statefulset_hashes[$1]:-}"
+  printf 'rollback=failed resource=%s revision=%s replicas=%s' \
+    "$resource" "$revision" "$replicas" >&2
+  [[ -n "$revision_name" ]] && printf ' revision_name=%s' "$revision_name" >&2
+  printf ' reason=%s' "$reason" >&2
+  [[ -n "$detail" ]] && printf ' %s' "$detail" >&2
+  printf '\n' >&2
 }
 
 rollback() {

@@ -649,7 +649,8 @@ If the production Deploy runner reports `rollback=failed` or
 `rollback=unavailable`, do not redispatch. Stop and give the Deploy run link to
 the Steward. The Steward can use alpha's local K3s API; this path does not
 depend on Tailscale. Copy the block below once per `rollback=failed` marker and
-fill its values from that marker. Restore the other controllers first and
+fill its values from that marker. For a StatefulSet, also set `REVISION_NAME`
+from its `revision_name` field. Restore the other controllers first and
 `statefulset/tailscale-proxy` last, matching the runner's rollback order. Do not
 guess a value when a marker says `unknown`.
 
@@ -657,6 +658,7 @@ guess a value when a marker says `unknown`.
 # Fill these from one rollback=failed marker before running this block.
 RESOURCE=''
 REVISION=''
+REVISION_NAME=''
 REPLICAS=''
 : "${RESOURCE:?set from the rollback=failed marker}" || exit 1
 : "${REVISION:?set from the rollback=failed marker}" || exit 1
@@ -667,6 +669,11 @@ case "$RESOURCE" in
   deployment/cloudflared) ;;
   *) printf 'Unknown rollback resource: %s\n' "$RESOURCE" >&2; exit 1 ;;
 esac
+case "$RESOURCE" in
+  statefulset/*)
+    : "${REVISION_NAME:?set from the revision_name marker field}" || exit 1
+    ;;
+esac
 case "$REVISION:$REPLICAS" in
   *[!0-9:]*|*:*:*)
     printf 'Revision and replicas must be numeric marker values\n' >&2
@@ -674,29 +681,45 @@ case "$REVISION:$REPLICAS" in
     ;;
 esac
 
-sudo incus exec teagram-k3s -- k3s kubectl rollout undo "$RESOURCE" \
-  --to-revision="$REVISION" --namespace teagram || exit 1
+case "$RESOURCE" in
+  statefulset/*)
+    STATEFULSET_NAME="${RESOURCE#statefulset/}"
+    ROLLBACK_HASH="$REVISION_NAME"
+    if ! UPDATE_REVISION="$(sudo incus exec teagram-k3s -- k3s kubectl \
+      get "$RESOURCE" --namespace teagram \
+      --output 'jsonpath={.status.updateRevision}')"; then
+      printf 'Could not read the current revision for %s; stop recovery\n' \
+        "$RESOURCE" >&2
+      exit 1
+    fi
+    if [ "$UPDATE_REVISION" != "$ROLLBACK_HASH" ]; then
+      if ! CURRENT_REVISION="$(sudo incus exec teagram-k3s -- k3s kubectl \
+        get controllerrevision "$REVISION_NAME" --namespace teagram --output json | \
+        jq -er --arg name "$STATEFULSET_NAME" --arg revision "$REVISION_NAME" '
+          select(.metadata.name == $revision)
+          | select(any(.metadata.ownerReferences[]?;
+              .kind == "StatefulSet" and .name == $name))
+          | .revision | select(type == "number" and . > 0) | tostring
+        ')"; then
+        printf 'Could not find ControllerRevision %s for %s; stop recovery\n' \
+          "$REVISION_NAME" "$RESOURCE" >&2
+        exit 1
+      fi
+      sudo incus exec teagram-k3s -- k3s kubectl rollout undo "$RESOURCE" \
+        --to-revision="$CURRENT_REVISION" --namespace teagram || exit 1
+    fi
+    ;;
+  deployment/*)
+    sudo incus exec teagram-k3s -- k3s kubectl rollout undo "$RESOURCE" \
+      --to-revision="$REVISION" --namespace teagram || exit 1
+    ;;
+esac
 sudo incus exec teagram-k3s -- k3s kubectl scale "$RESOURCE" \
   --replicas="$REPLICAS" --namespace teagram || exit 1
 
 # StatefulSets need stale Pods removed only after the restored revision is active.
 case "$RESOURCE" in
   statefulset/*)
-    STATEFULSET_NAME="${RESOURCE#statefulset/}"
-    if ! ROLLBACK_HASH="$(sudo incus exec teagram-k3s -- k3s kubectl \
-      get controllerrevision --namespace teagram --output json | \
-      jq -er --arg name "$STATEFULSET_NAME" --arg revision "$REVISION" '
-        [.items[]?
-         | select(any(.metadata.ownerReferences[]?;
-             .kind == "StatefulSet" and .name == $name))
-         | select(.revision == ($revision | tonumber))
-         | .metadata.name]
-        | if length == 1 then .[0] else error("expected one matching ControllerRevision") end
-      ')"; then
-      printf 'Could not find the ControllerRevision for %s revision %s; stop recovery\n' \
-        "$RESOURCE" "$REVISION" >&2
-      exit 1
-    fi
     ATTEMPT=0
     while [ "$ATTEMPT" -lt 60 ]; do
       if ! UPDATE_REVISION="$(sudo incus exec teagram-k3s -- k3s kubectl \

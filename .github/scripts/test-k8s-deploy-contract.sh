@@ -464,8 +464,10 @@ grep --fixed-strings --quiet \
   'Kubernetes API unavailable while inspecting Job' deploy/k8s/deploy-release.sh ||
   fail 'Job polling must retry while the proxy API route recovers'
 grep --fixed-strings --quiet \
-  'rollback=failed resource=%s revision=%s replicas=%s reason=%s' deploy/k8s/deploy-release.sh ||
+  'rollback=failed resource=%s revision=%s replicas=%s' deploy/k8s/deploy-release.sh ||
   fail 'rollback failures must include their baseline revision and replica count for alpha recovery'
+grep --fixed-strings --quiet 'revision_name=%s' deploy/k8s/deploy-release.sh ||
+  fail 'StatefulSet rollback failures must include their stable ControllerRevision name'
 grep --fixed-strings --quiet 'controller-revision-hash"] == $revision' deploy/k8s/deploy-release.sh ||
   fail 'the Tailscale proxy verification must reject a pod on the old StatefulSet revision'
 grep --fixed-strings --quiet 'containerStatuses[]?; .name == "tailscale" and .ready == true' deploy/k8s/deploy-release.sh ||
@@ -488,9 +490,10 @@ if ! grep --fixed-strings --quiet 'sudo incus exec teagram-k3s -- k3s kubectl ro
    ! grep --fixed-strings --quiet 'statefulset/tailscale-proxy' deploy/k8s/README.md; then
   fail 'the proxy API outage recovery must use alpha-local K3s access'
 fi
-if ! grep --fixed-strings --quiet 'select(.revision == ($revision | tonumber))' deploy/k8s/README.md ||
+if ! grep --fixed-strings --quiet 'get controllerrevision "$REVISION_NAME"' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'ROLLBACK_HASH="$REVISION_NAME"' deploy/k8s/README.md ||
    ! grep --fixed-strings --quiet 'controller-revision-hash"] != $revision' deploy/k8s/README.md; then
-  fail 'alpha-local recovery must delete stale Pods for the restored StatefulSet revision'
+  fail 'alpha-local recovery must resume from the stable ControllerRevision and delete stale Pods'
 fi
 if ! grep --fixed-strings --quiet 'Copy the block below once per `rollback=failed` marker' deploy/k8s/README.md ||
    ! grep --fixed-strings --quiet ': "${REVISION:?set from the rollback=failed marker}" || exit 1' deploy/k8s/README.md ||
@@ -1315,8 +1318,10 @@ grep --fixed-strings --quiet 'kubectl logs "job/$job"' "$release_script" ||
   fail 'the release runner must include failed migration and initializer logs in the Deploy. run'
 grep --fixed-strings --quiet 'kubectl rollout status "$resource"' "$release_script" ||
   fail 'the release runner must wait for every production workload rollout'
-grep --fixed-strings --quiet 'kubectl delete pod "$pod"' "$release_script" ||
+grep --fixed-strings --quiet 'kubectl delete --raw=' "$release_script" ||
   fail 'the release runner must replace failed StatefulSet Pods after reverting their template'
+grep --fixed-strings --quiet 'preconditions":{"uid":"%s"}' "$release_script" ||
+  fail 'stale StatefulSet Pod deletion must be guarded by the captured Pod UID'
 grep --fixed-strings --quiet 'controller-revision-hash' "$release_script" ||
   fail 'the release runner must preserve Pods already on the restored StatefulSet revision'
 grep --fixed-strings --quiet 'expected exactly one ready k3s tunnel connector' "$release_script" ||

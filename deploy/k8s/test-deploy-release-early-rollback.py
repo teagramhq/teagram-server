@@ -102,6 +102,8 @@ def mock_kubectl() -> int:
             state["proxy_api_failures_remaining"] = 2
             state["proxy_pod_revision"] = state["update_revisions"]["statefulset/tailscale-proxy"]
             record("proxy-api-swapping phase=apply")
+        if os.environ["DEPLOY_RELEASE_TEST_CASE"] == "lost-proxy-delete-response":
+            state["proxy_pod_revision"] = state["update_revisions"]["statefulset/tailscale-proxy"]
         changed = sorted(
             set(state["failed_templates"]) | set(state["failed_replicas"])
         )
@@ -134,6 +136,8 @@ def mock_kubectl() -> int:
         resource = args[1]
         if resource in {"deployment", "statefulset"} and len(args) >= 3:
             resource = f"{resource}/{args[2]}"
+        if resource == "pod" and len(args) >= 3:
+            resource = f"pod/{args[2]}"
         output = args[args.index("--output") + 1] if "--output" in args else ""
         if (
             os.environ["DEPLOY_RELEASE_TEST_CASE"] == "expired-retry-window"
@@ -169,6 +173,35 @@ def mock_kubectl() -> int:
         if resource.startswith("job/") and output == "json":
             name = resource.removeprefix("job/")
             record(f"inspect job={resource}")
+            if (
+                os.environ["DEPLOY_RELEASE_TEST_CASE"] == "stalled-job-request"
+                and state["applied"]
+                and name == "db-migrations-newfixture"
+                and state["stalled_job_requests_remaining"] > 0
+            ):
+                request_timeout = next(
+                    (
+                        arg.split("=", maxsplit=1)[1]
+                        for arg in args
+                        if arg.startswith("--request-timeout=")
+                    ),
+                    "missing",
+                )
+                if request_timeout == "missing":
+                    print(
+                        "mock kubectl: stalled Job request had no bounded request timeout",
+                        file=sys.stderr,
+                    )
+                    return 42
+                state["stalled_job_requests_remaining"] -= 1
+                record(f"job-api-stalled request-timeout={request_timeout}")
+                save()
+                print(
+                    "net/http: request canceled "
+                    "(Client.Timeout exceeded while awaiting headers)",
+                    file=sys.stderr,
+                )
+                return 1
             if not state["applied"]:
                 if name not in state["previous_failed_jobs"]:
                     return 0
@@ -223,7 +256,10 @@ def mock_kubectl() -> int:
                     )
                 )
                 return 0
-            if os.environ["DEPLOY_RELEASE_TEST_CASE"] == "proxy-api-recovery":
+            if os.environ["DEPLOY_RELEASE_TEST_CASE"] in {
+                "proxy-api-recovery",
+                "lost-proxy-delete-response",
+            }:
                 print(
                     json.dumps(
                         {
@@ -231,6 +267,7 @@ def mock_kubectl() -> int:
                                 {
                                     "metadata": {
                                         "name": "tailscale-proxy-0",
+                                        "uid": state["proxy_pod_uid"],
                                         "labels": {
                                             "controller-revision-hash": state["proxy_pod_revision"]
                                         },
@@ -268,6 +305,33 @@ def mock_kubectl() -> int:
                 )
             else:
                 print('{"items":[]}')
+            return 0
+        if resource == "pod/tailscale-proxy-0" and output == "json":
+            if not state["proxy_pod_exists"]:
+                return 0
+            print(
+                json.dumps(
+                    {
+                        "metadata": {
+                            "name": "tailscale-proxy-0",
+                            "uid": state["proxy_pod_uid"],
+                            "labels": {
+                                "controller-revision-hash": state["proxy_pod_revision"]
+                            },
+                            "ownerReferences": [
+                                {
+                                    "kind": "StatefulSet",
+                                    "name": "tailscale-proxy",
+                                    "controller": True,
+                                }
+                            ],
+                        },
+                        "status": {
+                            "conditions": [{"type": "Ready", "status": "True"}]
+                        },
+                    }
+                )
+            )
             return 0
         if resource == "controllerrevision":
             print("1")
@@ -435,6 +499,41 @@ def mock_kubectl() -> int:
         save()
         return 0
 
+    if args[0] == "delete" and any(arg.startswith("--raw=") for arg in args):
+        raw_path = next(arg.removeprefix("--raw=") for arg in args if arg.startswith("--raw="))
+        filename = args[args.index("--filename") + 1]
+        delete_options = json.loads(Path(filename).read_text(encoding="utf-8"))
+        expected_uid = delete_options.get("preconditions", {}).get("uid")
+        actual_uid = state["proxy_pod_uid"]
+        record(f"raw-delete pod=tailscale-proxy-0 uid={expected_uid} path={raw_path}")
+        if raw_path != "/api/v1/namespaces/teagram/pods/tailscale-proxy-0":
+            print("mock kubectl: unexpected raw delete path", file=sys.stderr)
+            return 2
+        if expected_uid != actual_uid:
+            record(
+                f"raw-delete-conflict uid={expected_uid} actual={actual_uid}"
+            )
+            print("Error from server (Conflict): UID precondition mismatch", file=sys.stderr)
+            return 1
+        state["proxy_pod_exists"] = False
+        state["proxy_pod_revision"] = state["baseline_update_revisions"][
+            "statefulset/tailscale-proxy"
+        ]
+        if (
+            os.environ["DEPLOY_RELEASE_TEST_CASE"] == "lost-proxy-delete-response"
+            and state["lost_delete_responses_remaining"] > 0
+        ):
+            state["lost_delete_responses_remaining"] -= 1
+            state["proxy_pod_exists"] = True
+            state["proxy_pod_uid"] = "proxy-replacement-uid"
+            record("raw-delete-applied response=lost replacement=proxy-replacement-uid")
+            save()
+            print("Unable to connect to the server: connection reset by peer", file=sys.stderr)
+            return 1
+        record("raw-delete-applied response=received")
+        save()
+        return 0
+
     if args[0] == "delete" and len(args) >= 2 and args[1] == "pod":
         pod = args[2]
         record(f"delete pod={pod}")
@@ -446,7 +545,15 @@ def mock_kubectl() -> int:
         return 0
 
     if args[0] == "logs" and len(args) >= 2 and args[1].startswith("job/"):
-        record(f"logs {args[1]}")
+        request_timeout = next(
+            (
+                arg.split("=", maxsplit=1)[1]
+                for arg in args
+                if arg.startswith("--request-timeout=")
+            ),
+            "missing",
+        )
+        record(f"logs {args[1]} request-timeout={request_timeout}")
         print(f"mock job logs for {args[1]}")
         return 0
 
@@ -553,6 +660,14 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         "slow_rollout_operation_timeout": "missing",
         "slow_rollout_request_timeout": "missing",
         "proxy_pod_revision": baseline_update_revisions["statefulset/tailscale-proxy"],
+        "proxy_pod_uid": "proxy-stale-uid",
+        "proxy_pod_exists": True,
+        "lost_delete_responses_remaining": (
+            1 if case == "lost-proxy-delete-response" else 0
+        ),
+        "stalled_job_requests_remaining": (
+            20 if case == "stalled-job-request" else 0
+        ),
         "failure_phase": failure_phase,
         "previous_failed_jobs": [existing_failed_job] if existing_failed_job else [],
         "fresh_failed_jobs": [fresh_failed_job] if fresh_failed_job else [],
@@ -590,8 +705,8 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
             "expired-retry-window": 2,
             "rollback-deadline-resets": 4,
         }
+        script_text = release_script.read_text(encoding="utf-8")
         if case in retry_deadlines:
-            script_text = release_script.read_text(encoding="utf-8")
             retry_timeout = "readonly kubectl_api_retry_timeout_seconds=300"
             if retry_timeout not in script_text:
                 raise AssertionError("could not find the Kubernetes API retry timeout")
@@ -600,11 +715,12 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                 f"readonly kubectl_api_retry_timeout_seconds={retry_deadlines[case]}",
                 1,
             )
-            (script_dir / "deploy-release.sh").write_text(
-                script_text, encoding="utf-8"
-            )
-        else:
-            shutil.copyfile(release_script, script_dir / "deploy-release.sh")
+        if case == "stalled-job-request":
+            job_wait = 'wait_for_job "$migration_job" 900'
+            if job_wait not in script_text:
+                raise AssertionError("could not find the migration Job deadline")
+            script_text = script_text.replace(job_wait, 'wait_for_job "$migration_job" 2', 1)
+        (script_dir / "deploy-release.sh").write_text(script_text, encoding="utf-8")
         shutil.copyfile(
             repo_root / "deploy/k8s/verify-cloudflared-client-address-trust.py",
             script_dir / "verify-cloudflared-client-address-trust.py",
@@ -683,8 +799,36 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                 failures.append("the proxy API did not recover after both template swaps")
             if log.count("proxy-api-call-failed") != 4:
                 failures.append("the fake API did not fail every call during both proxy swaps")
-            if "delete pod=tailscale-proxy-0" not in log:
+            if "raw-delete-applied response=received" not in log:
                 failures.append("rollback did not delete the stale proxy pod")
+        if case == "lost-proxy-delete-response":
+            if "raw-delete-applied response=lost replacement=proxy-replacement-uid" not in log:
+                failures.append("the fake API did not lose the successful stale-Pod delete response")
+            if "raw-delete-conflict uid=proxy-stale-uid actual=proxy-replacement-uid" not in log:
+                failures.append("the retry did not retain the stale Pod UID precondition")
+            if final_state["proxy_pod_uid"] != "proxy-replacement-uid":
+                failures.append("the healthy replacement proxy Pod was deleted")
+        if case == "stalled-job-request":
+            job_requests = [
+                line
+                for line in log.splitlines()
+                if line.startswith("job-api-stalled request-timeout=")
+            ]
+            if not job_requests:
+                failures.append("the stalled Job API request was not injected")
+            for line in job_requests:
+                timeout = line.split("=", maxsplit=1)[1]
+                try:
+                    timeout_seconds = float(timeout.removesuffix("s"))
+                except ValueError:
+                    timeout_seconds = 0
+                if timeout_seconds <= 0 or timeout_seconds > 10:
+                    failures.append("a stalled Job poll had no bounded request timeout")
+                    break
+            if "logs job/db-migrations-newfixture request-timeout=10s" not in log:
+                failures.append("the final Job log fetch was not bounded to 10 seconds")
+            if "deploy=failed sha=" not in result.stdout:
+                failures.append("the stalled Job request prevented the rollback handler")
         if case == "proxy-verification-skipped":
             if "tailscale-proxy=skipped" not in result.stdout:
                 failures.append("an empty optional proxy image was not reported as skipped")
@@ -799,7 +943,7 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                     break
             if "automatic rollback did not restore every changed controller" not in result.stdout:
                 failures.append("the incomplete rollback was not reported")
-        if failure_phase not in {"unstable", "wait"}:
+        if failure_phase not in {"unstable", "wait", "stalled-job-request"}:
             waited_jobs = ["db-migrations-newfixture"]
             if fresh_failed_job != "db-migrations-newfixture":
                 waited_jobs.append("rustfs-init-newfixture")
@@ -841,6 +985,9 @@ def main() -> int:
          None, "db-migrations-newfixture"),
         ("proxy-api-recovery", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),
+        ("lost-proxy-delete-response", None, "job-failed", None, None,
+         None, "db-migrations-newfixture"),
+        ("stalled-job-request", None, "stalled-job-request", None, None),
         ("stalled-rollback-request", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),
         ("expired-retry-window", None, "job-failed", None, None,
