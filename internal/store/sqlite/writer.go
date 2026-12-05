@@ -62,7 +62,6 @@ type groupedTx struct {
 	ctx             context.Context
 	started         chan error
 	commands        chan groupedCommand
-	done            chan error
 	finished        chan struct{}
 	finish          sync.Once
 	completeOnce    sync.Once
@@ -154,7 +153,6 @@ func (group *groupedWrite) begin(ctx context.Context) (*groupedTx, error) {
 		ctx:      ctx,
 		started:  make(chan error, 1),
 		commands: make(chan groupedCommand, 32),
-		done:     make(chan error, 1),
 		finished: make(chan struct{}),
 	}
 	tx.stopCancel = context.AfterFunc(ctx, func() {
@@ -216,13 +214,17 @@ func (tx *groupedTx) commit(ctx context.Context, postCommit func()) error {
 	select {
 	case response := <-command.result:
 		return response.err
-	case err := <-tx.done:
-		tx.markFinished()
-		return err
+	case <-tx.finished:
+		return tx.finishedError()
 	case <-ctx.Done():
 		return tx.cancelAndWait(ctx.Err())
 	case <-tx.group.done:
-		return errDBClosing
+		select {
+		case <-tx.finished:
+			return tx.finishedError()
+		default:
+			return errDBClosing
+		}
 	}
 }
 
@@ -237,18 +239,15 @@ func (tx *groupedTx) rollback() error {
 	select {
 	case response := <-command.result:
 		return response.err
-	case err := <-tx.done:
-		tx.markFinished()
-		return err
 	case <-tx.finished:
-		select {
-		case err := <-tx.done:
-			return err
-		default:
-			return sql.ErrTxDone
-		}
+		return tx.finishedError()
 	case <-tx.group.done:
-		return nil
+		select {
+		case <-tx.finished:
+			return tx.finishedError()
+		default:
+			return nil
+		}
 	}
 }
 
@@ -278,26 +277,22 @@ func (tx *groupedTx) cancelAndWait(err error) error {
 			return err
 		}
 		select {
-		case resultErr := <-tx.done:
-			tx.markFinished()
-			return resultErr
+		case <-tx.finished:
+			return tx.finishedError()
 		case <-tx.group.done:
 			select {
-			case resultErr := <-tx.done:
-				tx.markFinished()
-				return resultErr
+			case <-tx.finished:
+				return tx.finishedError()
 			default:
 				return errDBClosing
 			}
 		}
-	case resultErr := <-tx.done:
-		tx.markFinished()
-		return resultErr
+	case <-tx.finished:
+		return tx.finishedError()
 	case <-tx.group.done:
 		select {
-		case resultErr := <-tx.done:
-			tx.markFinished()
-			return resultErr
+		case <-tx.finished:
+			return tx.finishedError()
 		default:
 			return errDBClosing
 		}
@@ -318,20 +313,12 @@ func (tx *groupedTx) request(command groupedCommand) (groupedResult, error) {
 	case result := <-command.result:
 		return result, result.err
 	case <-tx.finished:
-		select {
-		case err := <-tx.done:
-			if err == nil {
-				return groupedResult{}, sql.ErrTxDone
-			}
-			return groupedResult{}, err
-		default:
-			return groupedResult{}, sql.ErrTxDone
-		}
+		return groupedResult{}, tx.requestFinishedError()
 	case <-command.ctx.Done():
 		tx.requestCancel(command.ctx.Err())
 		return groupedResult{}, command.ctx.Err()
 	case <-tx.group.done:
-		return groupedResult{}, errDBClosing
+		return groupedResult{}, tx.groupClosedError()
 	}
 }
 
@@ -408,7 +395,6 @@ func (tx *groupedTx) complete(err error) {
 		tx.completionMu.Lock()
 		tx.completionErr = err
 		tx.completionMu.Unlock()
-		tx.done <- err
 		tx.markFinished()
 	})
 }
@@ -417,6 +403,22 @@ func (tx *groupedTx) finishedError() error {
 	tx.completionMu.Lock()
 	defer tx.completionMu.Unlock()
 	return tx.completionErr
+}
+
+func (tx *groupedTx) requestFinishedError() error {
+	if err := tx.finishedError(); err != nil {
+		return err
+	}
+	return sql.ErrTxDone
+}
+
+func (tx *groupedTx) groupClosedError() error {
+	select {
+	case <-tx.finished:
+		return tx.requestFinishedError()
+	default:
+		return errDBClosing
+	}
 }
 
 func (tx *groupedTx) rowsClosed(rows *sql.Rows, rowsErr error) error {
@@ -512,19 +514,22 @@ func (group *groupedWrite) run() {
 		}
 	}
 
-	closeBatch := func(batchErr error) error {
+	closeBatch := func(batchErr error) (error, error) {
 		stopTimer()
 		committedOK := false
+		var cleanupErr error
 		if batchErr == nil {
 			if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
 				batchErr = fmt.Errorf("sqlite: commit write group: %w", err)
 				_, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK")
+				cleanupErr = errors.Join(cleanupErr, rollbackErr)
 				batchErr = errors.Join(batchErr, rollbackErr)
 			} else {
 				committedOK = true
 			}
 		} else {
 			_, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK")
+			cleanupErr = errors.Join(cleanupErr, rollbackErr)
 			batchErr = errors.Join(batchErr, rollbackErr)
 		}
 		if committedOK {
@@ -539,6 +544,7 @@ func (group *groupedWrite) run() {
 			if committedOK && closeErr != nil {
 				slog.Default().Warn("sqlite: return writer connection after committed group failed", "err", closeErr)
 			} else if !committedOK {
+				cleanupErr = errors.Join(cleanupErr, closeErr)
 				batchErr = errors.Join(batchErr, closeErr)
 			}
 			conn = nil
@@ -548,10 +554,14 @@ func (group *groupedWrite) run() {
 		}
 		committed = nil
 		batchExpired = false
-		return batchErr
+		return batchErr, cleanupErr
 	}
 	closeBatchAndReport := func(batchErr error) {
-		if err := closeBatch(batchErr); err != nil && batchErr == nil {
+		err, cleanupErr := closeBatch(batchErr)
+		if cleanupErr != nil {
+			slog.Default().Error("sqlite: write group cleanup failed", "err", cleanupErr)
+		}
+		if err != nil && batchErr == nil {
 			slog.Default().Error("sqlite: write group failed while closing", "err", err)
 		}
 	}
@@ -592,7 +602,11 @@ func (group *groupedWrite) run() {
 			beginErr := fmt.Errorf("sqlite: begin caller savepoint: %w", err)
 			tx.markFinished()
 			if isGroupAbortError(err) {
-				beginErr = closeBatch(beginErr)
+				var cleanupErr error
+				beginErr, cleanupErr = closeBatch(beginErr)
+				if cleanupErr != nil {
+					slog.Default().Error("sqlite: write group cleanup failed", "err", cleanupErr)
+				}
 				failPending(beginErr)
 			} else if len(pending) == 0 {
 				if len(committed) > 0 {
@@ -652,12 +666,16 @@ func (group *groupedWrite) run() {
 		return errors.Join(rowsErr, closeErr)
 	}
 
-	abortBatch := func(err error) error {
+	abortBatchWithCleanup := func(err error) (error, error) {
 		stopTimer()
 		batchExpired = false
-		err = errors.Join(err, closeActiveRows())
+		rowsErr := closeActiveRows()
+		cleanupErr := rowsErr
+		err = errors.Join(err, rowsErr)
 		if conn != nil {
-			err = closeBatch(err)
+			var batchCleanupErr error
+			err, batchCleanupErr = closeBatch(err)
+			cleanupErr = errors.Join(cleanupErr, batchCleanupErr)
 		}
 		if active != nil {
 			active.complete(err)
@@ -670,14 +688,24 @@ func (group *groupedWrite) run() {
 		pending = nil
 		activeRows = nil
 		scopeErr = nil
-		return err
+		return err, cleanupErr
+	}
+	abortBatch := func(err error) error {
+		terminalErr, cleanupErr := abortBatchWithCleanup(err)
+		if cleanupErr != nil {
+			slog.Default().Error("sqlite: write group abort cleanup failed", "err", cleanupErr)
+		}
+		return terminalErr
 	}
 
-	cancelActive := func(err error) error {
+	cancelActive := func(err error) (error, error) {
+		var cleanupErr error
 		if closeErr := closeActiveRows(); closeErr != nil {
+			cleanupErr = errors.Join(cleanupErr, closeErr)
 			err = errors.Join(err, closeErr)
 			if isGroupAbortError(closeErr) {
-				return abortBatch(err)
+				terminalErr, abortCleanupErr := abortBatchWithCleanup(err)
+				return terminalErr, errors.Join(cleanupErr, abortCleanupErr)
 			}
 		}
 		if scopeErr != nil {
@@ -685,11 +713,14 @@ func (group *groupedWrite) run() {
 		}
 		_, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK TO "+scopeName)
 		_, releaseErr := conn.ExecContext(context.Background(), "RELEASE "+scopeName)
-		if cleanupErr := errors.Join(rollbackErr, releaseErr); cleanupErr != nil {
-			return abortBatch(errors.Join(err, cleanupErr))
+		rollbackCleanupErr := errors.Join(rollbackErr, releaseErr)
+		if rollbackCleanupErr != nil {
+			cleanupErr = errors.Join(cleanupErr, rollbackCleanupErr)
+			terminalErr, abortCleanupErr := abortBatchWithCleanup(errors.Join(err, rollbackCleanupErr))
+			return terminalErr, errors.Join(cleanupErr, abortCleanupErr)
 		}
 		finishScope(err)
-		return err
+		return err, cleanupErr
 	}
 
 	rollbackActiveScope := func(primaryErr error) error {
@@ -698,6 +729,9 @@ func (group *groupedWrite) run() {
 		cleanupErr := errors.Join(rollbackErr, releaseErr)
 		terminalErr := errors.Join(primaryErr, cleanupErr)
 		if cleanupErr != nil || isGroupAbortError(primaryErr) {
+			if cleanupErr != nil {
+				slog.Default().Error("sqlite: caller savepoint rollback cleanup failed", "err", cleanupErr)
+			}
 			return abortBatch(terminalErr)
 		}
 		finishScope(terminalErr)
@@ -738,8 +772,11 @@ func (group *groupedWrite) run() {
 		case cancellation := <-group.cancel:
 			cancelled := cancellation.tx
 			if active == cancelled {
-				if err := cancelActive(cancellation.err); err != nil && !errors.Is(err, cancellation.err) {
-					slog.Default().Error("sqlite: write group cancellation cleanup failed", "err", err)
+				terminalErr, cleanupErr := cancelActive(cancellation.err)
+				if cleanupErr != nil {
+					slog.Default().Error("sqlite: write group cancellation cleanup failed", "err", cleanupErr)
+				} else if terminalErr != nil && !errors.Is(terminalErr, cancellation.err) {
+					slog.Default().Error("sqlite: write group cancellation failed", "err", terminalErr)
 				}
 				if cancellation.handled != nil {
 					cancellation.handled <- false
@@ -774,13 +811,19 @@ func (group *groupedWrite) run() {
 		case <-group.stop:
 			stopTimer()
 			if active != nil || len(pending) > 0 {
-				if err := abortBatch(errDBClosing); !errors.Is(err, errDBClosing) {
-					slog.Default().Error("sqlite: write group shutdown failed", "err", err)
+				terminalErr, cleanupErr := abortBatchWithCleanup(errDBClosing)
+				if cleanupErr != nil {
+					slog.Default().Error("sqlite: write group shutdown cleanup failed", "err", cleanupErr)
+				} else if terminalErr != nil && !errors.Is(terminalErr, errDBClosing) {
+					slog.Default().Error("sqlite: write group shutdown failed", "err", terminalErr)
 				}
 			}
 			if conn != nil {
-				if err := closeBatch(errDBClosing); err != nil && !errors.Is(err, errDBClosing) {
-					slog.Default().Error("sqlite: write group shutdown failed", "err", err)
+				terminalErr, cleanupErr := closeBatch(errDBClosing)
+				if cleanupErr != nil {
+					slog.Default().Error("sqlite: write group shutdown cleanup failed", "err", cleanupErr)
+				} else if terminalErr != nil && !errors.Is(terminalErr, errDBClosing) {
+					slog.Default().Error("sqlite: write group shutdown failed", "err", terminalErr)
 				}
 			}
 			return
@@ -813,7 +856,11 @@ func (group *groupedWrite) run() {
 				if isGroupAbortError(err) {
 					err = abortBatch(fmt.Errorf("sqlite: write group aborted: %w", err))
 				} else if command.ctx.Err() != nil && active != nil {
-					err = cancelActive(command.ctx.Err())
+					var cleanupErr error
+					err, cleanupErr = cancelActive(command.ctx.Err())
+					if cleanupErr != nil {
+						slog.Default().Error("sqlite: write group cancellation cleanup failed", "err", cleanupErr)
+					}
 				}
 				command.result <- groupedResult{result: result, err: err}
 			case groupedQuery:
@@ -831,7 +878,11 @@ func (group *groupedWrite) run() {
 					if isGroupAbortError(err) {
 						err = abortBatch(fmt.Errorf("sqlite: write group aborted: %w", err))
 					} else if command.ctx.Err() != nil && active != nil {
-						err = cancelActive(command.ctx.Err())
+						var cleanupErr error
+						err, cleanupErr = cancelActive(command.ctx.Err())
+						if cleanupErr != nil {
+							slog.Default().Error("sqlite: write group cancellation cleanup failed", "err", cleanupErr)
+						}
 					}
 					command.result <- groupedResult{err: err}
 					continue
