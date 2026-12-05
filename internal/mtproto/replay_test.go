@@ -428,6 +428,30 @@ func TestEvictedRequestIsDropped(t *testing.T) {
 	})
 }
 
+func TestUnseenRequestBelowLowWaterGetsTooLow(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	h := &countingHandler{reply: revokingReply}
+	const first int64 = 1 << 32
+	unseen := first - 4
+	frames := make([][]byte, 0, mtproto.RPCReplayMaxEntries+2)
+	for i := range mtproto.RPCReplayMaxEntries + 1 {
+		frames = append(frames, clientFrame(t, key, 42, first+int64(i)*4, &tg.HelpGetConfigRequest{}))
+	}
+	frames = append(frames, clientFrame(t, key, 42, unseen, &tg.HelpGetConfigRequest{}))
+	bodies := serveReplayFrames(t, &bindingKeyStore{key: key, users: []int64{7}}, h, key, frames...)
+
+	if got := h.calls[unseen]; got != 0 {
+		t.Fatalf("unseen low-water request ran %d times, want 0", got)
+	}
+	if codes := badMsgCodes(bodies, unseen); len(codes) != 1 || codes[0] != 16 {
+		t.Fatalf("bad_msg codes for unseen low-water request = %v, want [16]", codes)
+	}
+	if results := resultsFor(bodies, unseen); len(results) != 0 {
+		t.Fatalf("unseen low-water request got %d rpc_results, want none", len(results))
+	}
+}
+
 // TestOversizedResultIsNotReplayed covers a result over the per-entry cap: it
 // is remembered as answered without a body, so its duplicate is dropped.
 func TestOversizedResultIsNotReplayed(t *testing.T) {
