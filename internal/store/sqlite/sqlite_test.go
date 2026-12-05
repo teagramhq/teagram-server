@@ -348,13 +348,100 @@ func TestWriteClosureRejectsNestedWritePromptly(t *testing.T) {
 		if !errors.Is(nestedErr, ErrNestedWrite) {
 			return fmt.Errorf("nested write error = %w, want %w", nestedErr, ErrNestedWrite)
 		}
-		if _, err := db.ExecContext(closureCtx, `INSERT INTO nested_writes (id) VALUES (2)`); !errors.Is(err, ErrNestedWrite) {
+		if _, err := db.ExecContext(writeCtx, `INSERT INTO nested_writes (id) VALUES (2)`); !errors.Is(err, ErrNestedWrite) {
 			return fmt.Errorf("nested DB exec error = %w, want %w", err, ErrNestedWrite)
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("complete outer write: %v", err)
+	}
+}
+
+func TestWriteClosuresAllowConcurrentWritesWithSharedBackgroundContext(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "concurrent-shared-context-writes.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE shared_context_writes (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create shared context table: %v", err)
+	}
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(release)
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- db.WithWriteTx(ctx, func(writeCtx context.Context, tx *Tx) error {
+			if _, err := tx.ExecContext(writeCtx, `INSERT INTO shared_context_writes (id) VALUES (1)`); err != nil {
+				return err
+			}
+			close(firstStarted)
+			<-releaseFirst
+			return nil
+		})
+	}()
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first write closure did not start")
+	}
+
+	secondAttempted := make(chan struct{})
+	secondDone := make(chan error, 1)
+	go func() {
+		close(secondAttempted)
+		secondDone <- db.WithWriteTx(ctx, func(writeCtx context.Context, tx *Tx) error {
+			_, err := tx.ExecContext(writeCtx, `INSERT INTO shared_context_writes (id) VALUES (2)`)
+			return err
+		})
+	}()
+	<-secondAttempted
+	var secondErr error
+	completedEarly := false
+	select {
+	case secondErr = <-secondDone:
+		completedEarly = true
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-firstDone:
+		if err != nil {
+			t.Fatalf("complete first write closure: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first write closure did not finish")
+	}
+	if completedEarly {
+		if errors.Is(secondErr, ErrNestedWrite) {
+			t.Fatalf("independent write sharing context.Background() was rejected as nested: %v", secondErr)
+		}
+		t.Fatalf("second write returned before the first closure finished: %v", secondErr)
+	}
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("complete second write closure: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second write closure did not commit")
+	}
+
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM shared_context_writes`).Scan(&count); err != nil {
+		t.Fatalf("count shared context writes: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("shared context write count = %d, want 2", count)
 	}
 }
 

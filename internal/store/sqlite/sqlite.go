@@ -18,7 +18,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -67,9 +66,6 @@ type DB struct {
 	reader           *sql.DB
 	writerGroup      *groupedWrite
 	serverAdminGuard bool
-
-	writeClosureMu       sync.Mutex
-	writeClosureContexts []context.Context
 
 	lockFile       *os.File
 	closeOnce      sync.Once
@@ -277,9 +273,6 @@ func (db *DB) WriteQueryRowContext(ctx context.Context, query string, args ...an
 
 // BeginWriteTx starts a transaction on the single writer connection.
 func (db *DB) BeginWriteTx(ctx context.Context) (*Tx, error) {
-	if db != nil && db.writerGroup != nil && db.inWriteClosure(ctx) {
-		return nil, ErrNestedWrite
-	}
 	if db.writerGroup != nil {
 		if !db.acquireResource() {
 			return nil, errDBClosing
@@ -302,7 +295,9 @@ func (db *DB) BeginWriteTx(ctx context.Context) (*Tx, error) {
 }
 
 // WithWriteTx runs one caller's writes inside a savepoint in the batched
-// writer. A closure may use tx but cannot recursively enqueue another write.
+// writer. A closure must use the context it is given for DB write calls;
+// nested writes with that context return ErrNestedWrite. A write using a
+// captured outer context is a caller bug outside this guarantee; use tx instead.
 func (db *DB) WithWriteTx(ctx context.Context, fn func(context.Context, *Tx) error) error {
 	if fn == nil {
 		return errors.New("sqlite: write closure is nil")
@@ -318,59 +313,12 @@ func (db *DB) WithWriteTx(ctx context.Context, fn func(context.Context, *Tx) err
 	if db.writerGroup != nil {
 		writeCtx = context.WithValue(ctx, writeContextKey{}, db.writerGroup)
 	}
-	var closureErr error
-	if db.writerGroup != nil {
-		release := db.trackWriteClosureContext(ctx)
-		func() {
-			defer release()
-			closureErr = fn(writeCtx, tx)
-		}()
-	} else {
-		closureErr = fn(writeCtx, tx)
-	}
+	closureErr := fn(writeCtx, tx)
 	if closureErr != nil {
 		rollbackErr := tx.Rollback()
 		return errors.Join(closureErr, rollbackErr)
 	}
 	return tx.Commit()
-}
-
-func (db *DB) inWriteClosure(ctx context.Context) bool {
-	if db == nil || ctx == nil {
-		return false
-	}
-	db.writeClosureMu.Lock()
-	defer db.writeClosureMu.Unlock()
-	for _, active := range db.writeClosureContexts {
-		if sameContext(ctx, active) {
-			return true
-		}
-	}
-	return false
-}
-
-func (db *DB) trackWriteClosureContext(ctx context.Context) func() {
-	db.writeClosureMu.Lock()
-	db.writeClosureContexts = append(db.writeClosureContexts, ctx)
-	db.writeClosureMu.Unlock()
-	return func() {
-		db.writeClosureMu.Lock()
-		defer db.writeClosureMu.Unlock()
-		for i, active := range db.writeClosureContexts {
-			if sameContext(ctx, active) {
-				db.writeClosureContexts = append(db.writeClosureContexts[:i], db.writeClosureContexts[i+1:]...)
-				return
-			}
-		}
-	}
-}
-
-func sameContext(left, right context.Context) bool {
-	if left == nil || right == nil {
-		return false
-	}
-	typeOf := reflect.TypeOf(left)
-	return typeOf == reflect.TypeOf(right) && typeOf.Comparable() && left == right
 }
 
 // BeginReadTx starts a transaction on the read-only connection pool.
