@@ -176,7 +176,7 @@ func TestResentRequestUsesCurrentDeclaredLayer(t *testing.T) {
 	assertReplyHeaderResultLayer(t, results[1], tg.MessageReplyHeaderTypeID)
 }
 
-func TestChangedLayerReplayOutsideSourceWindowIsTooLow(t *testing.T) {
+func TestChangedLayerReplayOutsideSourceWindowIsDropped(t *testing.T) {
 	t.Parallel()
 	key := rebindTestKey()
 	const (
@@ -213,8 +213,8 @@ func TestChangedLayerReplayOutsideSourceWindowIsTooLow(t *testing.T) {
 	}
 	assertReplyHeaderResultLayer(t, results[0], 0x1b97dd66)
 	assertReplyHeaderResultLayer(t, results[1], 0x1b97dd66)
-	if codes := badMsgCodes(bodies, firstID); len(codes) != 1 || codes[0] != 16 {
-		t.Fatalf("bad_msg codes for cross-layer replay = %v, want [16]", codes)
+	if codes := badMsgCodes(bodies, firstID); len(codes) != 0 {
+		t.Fatalf("bad_msg codes for cross-layer replay = %v, want none", codes)
 	}
 }
 
@@ -373,10 +373,10 @@ func TestServiceMessagesAreNotDeduplicated(t *testing.T) {
 	}
 }
 
-// TestEvictedRequestIsRejectedTooLow covers the bound on remembered requests:
-// once the oldest entry is evicted, its resend is refused with
-// bad_msg_notification 16 rather than executed again.
-func TestEvictedRequestIsRejectedTooLow(t *testing.T) {
+// TestEvictedRequestIsDropped covers the bound on remembered requests: once
+// the oldest entry is evicted, its resend is silently dropped rather than
+// executed again or told to retry with a new msg_id.
+func TestEvictedRequestIsDropped(t *testing.T) {
 	t.Parallel()
 	request := &tg.HelpGetConfigRequest{}
 
@@ -395,8 +395,8 @@ func TestEvictedRequestIsRejectedTooLow(t *testing.T) {
 		if got := h.calls[first]; got != 1 {
 			t.Fatalf("evicted request ran %d times, want 1", got)
 		}
-		if codes := badMsgCodes(bodies, first); len(codes) != 1 || codes[0] != 16 {
-			t.Fatalf("bad_msg codes for evicted resend = %v, want [16]", codes)
+		if codes := badMsgCodes(bodies, first); len(codes) != 0 {
+			t.Fatalf("bad_msg codes for evicted resend = %v, want none", codes)
 		}
 		if results := resultsFor(bodies, first); len(results) != 1 {
 			t.Fatalf("evicted request got %d results, want 1", len(results))
@@ -422,8 +422,8 @@ func TestEvictedRequestIsRejectedTooLow(t *testing.T) {
 		if got := h.calls[first]; got != 1 {
 			t.Fatalf("evicted request ran %d times, want 1", got)
 		}
-		if codes := badMsgCodes(bodies, first); len(codes) != 1 || codes[0] != 16 {
-			t.Fatalf("bad_msg codes for evicted resend = %v, want [16]", codes)
+		if codes := badMsgCodes(bodies, first); len(codes) != 0 {
+			t.Fatalf("bad_msg codes for evicted resend = %v, want none", codes)
 		}
 	})
 }
