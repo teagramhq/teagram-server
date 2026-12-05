@@ -15,12 +15,15 @@ fi
 
 namespace=teagram
 rollout_timeout="${ROLLOUT_TIMEOUT:-300s}"
+# Production supplies the rendered image; the disposable CI overlay has no real proxy pod.
+tailscale_proxy_image="${TAILSCALE_PROXY_IMAGE:-}"
 apply_started=false
 declare -A baseline_revisions=()
 declare -A baseline_statefulset_hashes=()
 declare -A baseline_templates=()
 declare -A baseline_replicas=()
 readonly controllers=(
+  statefulset/tailscale-proxy
   statefulset/postgres
   statefulset/rustfs
   statefulset/teagramd
@@ -71,6 +74,60 @@ controller_is_stable() {
           ((.status.currentRevision // "") != "" and
            .status.currentRevision == .status.updateRevision))
     ' >/dev/null
+}
+
+verify_tailscale_proxy() {
+  local expected_image="$1" statefulset_json update_revision pods_json pod_name
+  [[ "$expected_image" =~ ^ghcr\.io/tailscale/tailscale:[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]] || {
+    printf 'deploy-release: invalid expected Tailscale proxy image reference\n' >&2
+    return 1
+  }
+  if ! statefulset_json="$(kubectl get statefulset/tailscale-proxy \
+    --namespace "$namespace" --output json)"; then
+    printf 'deploy-release: could not read the Tailscale proxy StatefulSet after rollout\n' >&2
+    return 1
+  fi
+  if ! jq --exit-status --arg image "$expected_image" '
+    .spec.replicas == 1
+    and (.status.observedGeneration // 0) >= (.metadata.generation // 0)
+    and .status.updatedReplicas == 1
+    and .status.readyReplicas == 1
+    and .status.currentRevision == .status.updateRevision
+    and any(.spec.template.spec.containers[]?; .name == "tailscale" and .image == $image)
+  ' <<< "$statefulset_json" >/dev/null; then
+    printf 'deploy-release: Tailscale proxy StatefulSet is not Ready at the expected image %s\n' \
+      "$expected_image" >&2
+    return 1
+  fi
+  update_revision="$(jq -er '.status.updateRevision | strings | select(length > 0)' \
+    <<< "$statefulset_json")" || {
+    printf 'deploy-release: Tailscale proxy has no updated StatefulSet revision\n' >&2
+    return 1
+  }
+  if ! pods_json="$(kubectl get pods --namespace "$namespace" \
+    --selector=app.kubernetes.io/name=tailscale-proxy --output json)"; then
+    printf 'deploy-release: could not list Tailscale proxy pods after rollout\n' >&2
+    return 1
+  fi
+  if ! jq --exit-status --arg image "$expected_image" --arg revision "$update_revision" '
+    (.items | length) == 1
+    and any(.items[0].metadata.ownerReferences[]?;
+      .kind == "StatefulSet" and .name == "tailscale-proxy" and .controller == true)
+    and .items[0].metadata.labels["controller-revision-hash"] == $revision
+    and any(.items[0].status.conditions[]?; .type == "Ready" and .status == "True")
+    and any(.items[0].spec.containers[]?; .name == "tailscale" and .image == $image)
+    and any(.items[0].status.containerStatuses[]?; .name == "tailscale" and .ready == true)
+  ' <<< "$pods_json" >/dev/null; then
+    printf 'deploy-release: the Ready Tailscale proxy pod does not match image %s and revision %s\n' \
+      "$expected_image" "$update_revision" >&2
+    return 1
+  fi
+  pod_name="$(jq -er '.items[0].metadata.name | strings' <<< "$pods_json")" || {
+    printf 'deploy-release: Tailscale proxy pod name is missing after rollout\n' >&2
+    return 1
+  }
+  printf 'tailscale-proxy=verified image=%s pod=%s revision=%s ready=true\n' \
+    "$expected_image" "$pod_name" "$update_revision"
 }
 
 rendered_job_name() {
@@ -304,6 +361,8 @@ rollback() {
     done
     if ((rollback_failed != 0)); then
       printf '::error::automatic rollback did not restore every changed controller\n' >&2
+      printf '%s\n' \
+        'manual-recovery=if the tailnet API route is unavailable, run on alpha: sudo incus exec teagram-k3s -- k3s kubectl rollout undo statefulset/tailscale-proxy --namespace teagram' >&2
     fi
   fi
   exit "$status"
@@ -364,6 +423,9 @@ for resource in "${controllers[@]}"; do
   kubectl rollout status "$resource" --namespace "$namespace" \
     --timeout="$rollout_timeout"
 done
+if [[ -n "$tailscale_proxy_image" ]]; then
+  verify_tailscale_proxy "$tailscale_proxy_image"
+fi
 cloudflared_replicas="$(kubectl get deployment cloudflared --namespace "$namespace" \
   --output 'jsonpath={.spec.replicas}')"
 cloudflared_ready="$(kubectl get deployment cloudflared --namespace "$namespace" \

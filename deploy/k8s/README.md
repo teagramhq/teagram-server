@@ -371,11 +371,17 @@ version has been applied. Before a production change, snapshot PostgreSQL and
 the persistent volumes. An application rollback restores the prior image
 digests and reapplies the overlay; schema rollback requires restoring the
 matching database snapshot because the Job does not run down migrations.
-`Deploy.` records the prior revisions of PostgreSQL, RustFS, teagramd, the link
-edge Deployments, and cloudflared. If apply, a Job, rollout, or smoke fails, its
-release runner issues `kubectl rollout undo` for each changed controller and
-waits for the previous revision to become ready. After a StatefulSet rollback,
-it deletes only Pods whose `controller-revision-hash` differs from the restored
+`Deploy.` records the prior revisions of `tailscale-proxy`, PostgreSQL,
+RustFS, teagramd, the link edge Deployments, and cloudflared. It waits for the
+proxy rollout, checks that its sole Ready pod uses the rendered digest and
+current StatefulSet revision, then runs the tailnet route smoke checks. If
+apply, a Job, rollout, or smoke fails, its release runner issues
+`kubectl rollout undo` for each changed controller and waits for the previous
+revision to become ready. The proxy serves the deployer's only cluster API
+route, so that remote rollback can lose access while the proxy restarts. If
+the API route does not return, use alpha's local Incus/K3s access as described
+under Proxy verification and recovery. After a StatefulSet rollback, the runner
+deletes only Pods whose `controller-revision-hash` differs from the restored
 revision; Kubernetes can otherwise leave an unready Pod on the failed template
 and stall the rollback. If an Atlas migration already completed, use the
 matching pre-deploy dump on the `postgres-backups` PVC before resuming
@@ -636,10 +642,24 @@ half-close while waiting for the server response. CI keeps the real Tailscale
 daemon scaled to zero, so it verifies the forwarder and half-close exchange
 without registering a tailnet device.
 
-During a proxy incident, run the reviewed access rollback on alpha. It stops
-the proxy and removes its API egress policy, state Role/RoleBinding, and
-ServiceAccount. It preserves both Tailscale Secrets and the deployer's
-NetworkPolicy Role/RoleBinding for recovery and future deployments:
+If the production Deploy runner loses the API route during the proxy image
+rollout, use alpha's local K3s API to restore the previous StatefulSet revision;
+this path does not depend on Tailscale. Wait for the rollback to become Ready,
+then verify the API and application tailnet routes before dispatching Deploy.
+again:
+
+```sh
+sudo incus exec teagram-k3s -- k3s kubectl rollout undo \
+  statefulset/tailscale-proxy --namespace teagram
+sudo incus exec teagram-k3s -- k3s kubectl rollout status \
+  statefulset/tailscale-proxy --namespace teagram --timeout=180s
+```
+
+To remove proxy access entirely, run the reviewed access rollback on alpha. It
+stops the proxy and removes its API egress policy, state Role/RoleBinding, and
+ServiceAccount. It is not the image rollback above. It preserves both Tailscale
+Secrets and the deployer's NetworkPolicy Role/RoleBinding for recovery and
+future deployments:
 
 ```sh
 sudo deploy/k8s/install-tailnet-proxy-access.sh --rollback

@@ -14,12 +14,17 @@ import tempfile
 
 
 CONTROLLERS = (
+    "statefulset/tailscale-proxy",
     "statefulset/postgres",
     "statefulset/rustfs",
     "statefulset/teagramd",
     "deployment/linklanding",
     "deployment/linkselector",
     "deployment/cloudflared",
+)
+TAILSCALE_PROXY_IMAGE = (
+    "ghcr.io/tailscale/tailscale:v1.106.4@sha256:"
+    "f35eb2bb8142b452a8f3bd04b163406200c3a28cb11437b539efdec9bad23a9c"
 )
 
 
@@ -52,6 +57,12 @@ def mock_kubectl() -> int:
         state["applied"] = True
         for resource, template in state["failed_templates"].items():
             state["templates"][resource] = template
+        for resource, template in state["candidate_templates"].items():
+            state["templates"][resource] = template
+            state["update_revisions"][resource] = f"candidate-{resource.split('/', maxsplit=1)[1]}"
+        for resource in state["failed_templates"]:
+            if resource in state["update_revisions"]:
+                state["update_revisions"][resource] = f"candidate-{resource.split('/', maxsplit=1)[1]}"
         for resource, replicas in state["failed_replicas"].items():
             state["replicas"][resource] = replicas
         changed = sorted(
@@ -109,6 +120,41 @@ def mock_kubectl() -> int:
             print(json.dumps({"kind": "Job", "metadata": {"name": name}, "status": status}))
             return 0
         if resource == "pods" and output == "json":
+            if "--selector=app.kubernetes.io/name=tailscale-proxy" in args:
+                proxy_resource = "statefulset/tailscale-proxy"
+                container = state["templates"][proxy_resource]["spec"]["containers"][0]
+                image = container["image"]
+                revision = state["update_revisions"][proxy_resource]
+                if os.environ["DEPLOY_RELEASE_TEST_CASE"] == "stale-proxy":
+                    image = state["baseline_templates"][proxy_resource]["spec"]["containers"][0]["image"]
+                    revision = state["baseline_update_revisions"][proxy_resource]
+                print(
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {
+                                        "name": "tailscale-proxy-0",
+                                        "labels": {"controller-revision-hash": revision},
+                                        "ownerReferences": [
+                                            {
+                                                "kind": "StatefulSet",
+                                                "name": "tailscale-proxy",
+                                                "controller": True,
+                                            }
+                                        ],
+                                    },
+                                    "spec": {"containers": [{"name": "tailscale", "image": image}]},
+                                    "status": {
+                                        "conditions": [{"type": "Ready", "status": "True"}],
+                                        "containerStatuses": [{"name": "tailscale", "ready": True}],
+                                    },
+                                }
+                            ]
+                        }
+                    )
+                )
+                return 0
             if "--selector=app.kubernetes.io/name=cloudflared" in args:
                 print(
                     json.dumps(
@@ -180,6 +226,8 @@ def mock_kubectl() -> int:
                 print("mock kubectl: unexpected rollback target", file=sys.stderr)
                 return 2
             state["templates"][resource] = state["baseline_templates"][resource]
+            if resource in state["baseline_update_revisions"]:
+                state["update_revisions"][resource] = state["baseline_update_revisions"][resource]
             record(f"undo resource={resource} revision=1")
             save()
             return 0
@@ -245,6 +293,11 @@ def fixture_templates() -> dict[str, dict[str, object]]:
     for resource in CONTROLLERS:
         name = resource.split("/", maxsplit=1)[1]
         container = {"name": name, "image": f"example/{name}:baseline"}
+        if resource == "statefulset/tailscale-proxy":
+            container = {
+                "name": "tailscale",
+                "image": "ghcr.io/tailscale/tailscale:v1.104.4@sha256:" + "1" * 64,
+            }
         if resource == "statefulset/teagramd":
             container["env"] = [
                 {"name": "TG_CLIENT_ADDR_CF_PROXY_CIDRS", "value": "10.42.0.0/16"},
@@ -266,6 +319,10 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
     baseline_templates = fixture_templates()
     failed_templates: dict[str, dict[str, object]] = {}
     failed_replicas: dict[str, int] = {}
+    candidate_templates: dict[str, dict[str, object]] = {}
+    proxy_template = copy.deepcopy(baseline_templates["statefulset/tailscale-proxy"])
+    proxy_template["spec"]["containers"][0]["image"] = TAILSCALE_PROXY_IMAGE
+    candidate_templates["statefulset/tailscale-proxy"] = proxy_template
     if failed_resource and replica_change is None:
         changed = copy.deepcopy(baseline_templates[failed_resource])
         changed["spec"]["containers"][0]["image"] = "example/failed-release"
@@ -277,6 +334,7 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         for resource in CONTROLLERS
         if resource.startswith("statefulset/")
     }
+    baseline_update_revisions = copy.deepcopy(update_revisions)
     state = {
         "applied": False,
         "failure_observed": False,
@@ -285,6 +343,8 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         "fresh_failed_jobs": [fresh_failed_job] if fresh_failed_job else [],
         "ttl_cleanup_requested": [],
         "baseline_templates": baseline_templates,
+        "baseline_update_revisions": baseline_update_revisions,
+        "candidate_templates": candidate_templates,
         "failed_templates": failed_templates,
         "templates": copy.deepcopy(baseline_templates),
         "baseline_replicas": {resource: 1 for resource in CONTROLLERS},
@@ -340,6 +400,7 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                 "DEPLOY_RELEASE_TEST_CASE": case,
                 "RUNNER_TEMP": str(runner_temp),
                 "TEAGRAMD_IMAGE": "ghcr.io/teagramhq/teagramd:ci",
+                "TAILSCALE_PROXY_IMAGE": TAILSCALE_PROXY_IMAGE,
                 "MT_PROTO_ENDPOINT": "127.0.0.1:2443",
                 "DISCOVERY_URL": (
                     "https://invalid.example/client"
@@ -395,12 +456,17 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                 failures.append(f"logs for newly failed Job {resource} were not printed")
 
         expected_rollbacks = set(failed_templates) | set(failed_replicas)
+        if not expected_success and failure_phase != "unstable":
+            expected_rollbacks.add("statefulset/tailscale-proxy")
         for resource in expected_rollbacks:
             marker = f"rollback=verified resource={resource} revision=1"
             if marker not in result.stdout:
                 failures.append(f"rollback was not verified for {resource}")
-        if final_state["templates"] != baseline_templates:
-            failures.append("post-failure workload templates do not match their baselines")
+        expected_templates = copy.deepcopy(baseline_templates)
+        if expected_success:
+            expected_templates.update(candidate_templates)
+        if final_state["templates"] != expected_templates:
+            failures.append("workload templates do not match the expected release state")
         if final_state["replicas"] != state["baseline_replicas"]:
             failures.append("post-failure replica counts do not match their baselines")
         if failure_phase not in {"unstable", "wait"}:
@@ -412,6 +478,8 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                     failures.append(f"deploy did not inspect exact rendered Job {name}")
         if expected_success and "rollout=verified sha=" not in result.stdout:
             failures.append("replayed release did not reach the verified rollout marker")
+        if case == "stale-proxy" and "Ready Tailscale proxy pod does not match" not in result.stdout:
+            failures.append("the stale Tailscale pod was not rejected by the rollout verification")
 
         if failures:
             print(f"Deploy release rollback test failed ({case}):", file=sys.stderr)
@@ -432,6 +500,7 @@ def main() -> int:
         ("early-deployment", "deployment/linkselector", "wait", None, None),
         ("smoke", "deployment/linkselector", "smoke", None, None),
         ("maintenance", "deployment/linkselector", "maintenance", None, None),
+        ("stale-proxy", None, "proxy-image", None, None),
         ("cloudflared-count", None, "cloudflared", 2, None),
         ("unstable-baseline", None, "unstable", None, "deployment/linkselector"),
         ("failed-migration-retry", None, "success", None, None,
@@ -446,7 +515,7 @@ def main() -> int:
         failures.extend(run_case(*case))
     if failures:
         return 1
-    print("Deploy release rollback tests passed (9 rollback and Job retry cases)")
+    print("Deploy release rollback tests passed (10 rollout, rollback, and Job retry cases)")
     return 0
 
 

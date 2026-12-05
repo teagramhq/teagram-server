@@ -449,9 +449,26 @@ sshd_change_status=0
 grep --extended-regexp --quiet '(systemctl|service|rc-service).*(stop|disable).*(ssh|sshd)' \
   <<< "$cutover_commands" || sshd_change_status=$?
 require_no_match_status "$sshd_change_status" 'sshd shutdown in the cutover'
-if grep --extended-regexp --quiet 'statefulset/tailscale-proxy|deployment/tailscale-proxy' deploy/k8s/deploy-release.sh; then
-  fail 'application releases must not restart the Tailscale proxy'
-fi
+proxy_controller_line="$(grep -n -m 1 -F '  statefulset/tailscale-proxy' deploy/k8s/deploy-release.sh | cut -d: -f1)"
+postgres_controller_line="$(grep -n -m 1 -F '  statefulset/postgres' deploy/k8s/deploy-release.sh | cut -d: -f1)"
+proxy_verify_call_line="$(grep -n -m 1 -F 'verify_tailscale_proxy "$tailscale_proxy_image"' deploy/k8s/deploy-release.sh | cut -d: -f1)"
+[[ "$proxy_controller_line" =~ ^[0-9]+$ && "$postgres_controller_line" =~ ^[0-9]+$ &&
+   "$proxy_controller_line" -lt "$postgres_controller_line" &&
+   "$proxy_verify_call_line" =~ ^[0-9]+$ ]] ||
+  fail 'production releases must capture the Tailscale proxy rollback baseline before application controllers'
+grep --fixed-strings --quiet 'controller-revision-hash"] == $revision' deploy/k8s/deploy-release.sh ||
+  fail 'the Tailscale proxy verification must reject a pod on the old StatefulSet revision'
+grep --fixed-strings --quiet 'containerStatuses[]?; .name == "tailscale" and .ready == true' deploy/k8s/deploy-release.sh ||
+  fail 'the Tailscale proxy verification must require a Ready container'
+grep --fixed-strings --quiet 'TAILSCALE_PROXY_IMAGE: ${{ steps.pins.outputs.tailscale_proxy }}' .github/workflows/deploy.yml ||
+  fail 'production Deploy must pass its rendered Tailscale image pin to the release verifier'
+proxy_pin_step="$(yq -r '.jobs."deploy-server".steps[] | select(.name == "Resolve and validate production image pins") | .run' .github/workflows/deploy.yml)"
+[[ "$proxy_pin_step" == *'tailscale_proxy_image=$(yq -r'* &&
+   "$proxy_pin_step" == *'echo "tailscale_proxy=$tailscale_proxy_image" >> "$GITHUB_OUTPUT"'* ]] ||
+  fail 'production Deploy must derive the expected proxy image from its rendered manifest'
+grep --fixed-strings --quiet 'sudo incus exec teagram-k3s -- k3s kubectl rollout undo \' deploy/k8s/README.md &&
+  grep --fixed-strings --quiet 'statefulset/tailscale-proxy --namespace teagram' deploy/k8s/README.md ||
+  fail 'the proxy API outage recovery must use alpha-local K3s access'
 grep --fixed-strings --quiet 'Bot API clients must keep the write side open' deploy/k8s/README.md ||
   fail 'the tailnet Bot API limitation around TCP half-close must be documented'
 python3 .github/scripts/test-tailscale-serve-routes.py <<<"$serve_config" ||
@@ -1231,17 +1248,20 @@ release_script=deploy/k8s/deploy-release.sh
 release_dry_run_line="$(grep -n -m 1 -F 'kubectl apply --dry-run=server --filename "$manifest"' "$release_script" | cut -d: -f1)"
 release_apply_line="$(grep -n -m 1 -F 'kubectl apply --filename "$manifest"' "$release_script" | cut -d: -f1)"
 release_cloudflared_ready_line="$(grep -n -m 1 -F 'cloudflared_ready="$(kubectl get deployment cloudflared' "$release_script" | cut -d: -f1)"
+release_proxy_verify_line="$(grep -n -m 1 -F 'verify_tailscale_proxy "$tailscale_proxy_image"' "$release_script" | cut -d: -f1)"
 release_trust_check_line="$(grep -n -m 1 -F 'verify-cloudflared-client-address-trust.py' "$release_script" | cut -d: -f1)"
 release_marker_line="$(grep -n -m 1 -F 'rollout=verified sha=%s' "$release_script" | cut -d: -f1)"
 release_smoke_line="$(grep -n -m 1 -F 'smoke-production.sh' "$release_script" | cut -d: -f1)"
 release_maintenance_line="$(grep -n -m 1 -F 'initialize-channel-post-expiring-summaries.sh' "$release_script" | cut -d: -f1)"
 [[ "$release_dry_run_line" =~ ^[0-9]+$ && "$release_apply_line" =~ ^[0-9]+$ &&
+   "$release_proxy_verify_line" =~ ^[0-9]+$ &&
    "$release_cloudflared_ready_line" =~ ^[0-9]+$ &&
    "$release_trust_check_line" =~ ^[0-9]+$ &&
    "$release_smoke_line" =~ ^[0-9]+$ && "$release_maintenance_line" =~ ^[0-9]+$ &&
    "$release_marker_line" =~ ^[0-9]+$ &&
    "$release_dry_run_line" -lt "$release_apply_line" &&
    "$release_apply_line" -lt "$release_cloudflared_ready_line" &&
+   "$release_proxy_verify_line" -lt "$release_cloudflared_ready_line" &&
    "$release_cloudflared_ready_line" -lt "$release_trust_check_line" &&
    "$release_trust_check_line" -lt "$release_smoke_line" &&
    "$release_apply_line" -lt "$release_smoke_line" &&
