@@ -250,12 +250,6 @@ compose() {
 
 LIMA_JSON=$TMP_DIR/lima.json
 compose -f "$LIMA_COMPOSE" --project-name teagram-demo config --format json > "$LIMA_JSON"
-expect 'criterion 1: Lima public WebSocket settings target only the public listener' \
-  '.services.teagramd.environment.TG_WEBSOCKET_LISTEN_ADDR == "" and
-    .services.teagramd.environment.TG_WEBSOCKET_ALLOWED_ORIGINS == "" and
-    .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS == "https://web.teagram.io" and
-    .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_BROWSER_ONLY == "false" and
-    (.services.teagramd.environment | has("TG_WEBSOCKET_BROWSER_ONLY") | not)'
 
 LEGACY_WEBSOCKET_ENV=$TMP_DIR/lima-legacy-websocket.env
 cp "$ENV_FILE" "$LEGACY_WEBSOCKET_ENV"
@@ -433,6 +427,13 @@ expect() {
     not_ok "$description"
   fi
 }
+
+expect 'criterion 1: Lima public WebSocket settings target only the public listener' \
+  '.services.teagramd.environment.TG_WEBSOCKET_LISTEN_ADDR == "" and
+    .services.teagramd.environment.TG_WEBSOCKET_ALLOWED_ORIGINS == "" and
+    .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS == "https://web.teagram.io" and
+    .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_BROWSER_ONLY == "false" and
+    (.services.teagramd.environment | has("TG_WEBSOCKET_BROWSER_ONLY") | not)'
 
 # Criterion 1: no qa-invite service, no build key, every image pinned by digest.
 expect 'criterion 1: no qa-invite service' \
