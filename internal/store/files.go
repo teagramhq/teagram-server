@@ -741,7 +741,7 @@ type fileAssemblyClaim struct {
 	held        bool
 	discard     bool
 	scan        func(fileID int64, try func() (bool, error)) (bool, error)
-	unlockHook  func(context.Context, *pgx.Conn, int64) (bool, error)
+	unlockHook  func(context.Context, DBTX, int64) (bool, error)
 	discardHook func()
 }
 
@@ -830,25 +830,35 @@ type fileAssemblyUnlockResult struct {
 	err      error
 }
 
-func (c *fileAssemblyClaim) unlock(ctx context.Context, conn *pgx.Conn) (bool, error) {
+func (c *fileAssemblyClaim) unlock(ctx context.Context, conn DBTX) (bool, error) {
 	if c.unlockHook != nil {
 		return c.unlockHook(ctx, conn, c.key)
 	}
 	return c.lockerForUse().SessionUnlock(ctx, conn, c.key)
 }
 
-func discardFileAssemblyConnection(conn PoolConn) error {
+func discardFileAssemblyConnectionWithLockers(conn PoolConn, lockers ...Locker) error {
+	var releaseErr error
+	for _, locker := range lockers {
+		if releaser, ok := locker.(interface{ ReleaseSessionLocks(DBTX) error }); ok {
+			releaseErr = errors.Join(releaseErr, releaser.ReleaseSessionLocks(conn))
+		}
+	}
 	raw := conn.Hijack()
+	if raw == nil {
+		conn.Release()
+		return errors.Join(releaseErr, errors.New("file assembly claim: pinned connection cannot be hijacked"))
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), assemblyClaimUnlockTimeout)
 	defer cancel()
-	return raw.Close(ctx)
+	return errors.Join(releaseErr, raw.Close(ctx))
 }
 
 func (c *fileAssemblyClaim) discardConnection(conn PoolConn) error {
 	if c.discardHook != nil {
 		c.discardHook()
 	}
-	return discardFileAssemblyConnection(conn)
+	return discardFileAssemblyConnectionWithLockers(conn, c.lockerForUse())
 }
 
 // release unlocks the session claim before returning the connection to the
@@ -875,9 +885,9 @@ func (c *fileAssemblyClaim) release() error {
 	unlockCtx, cancel := context.WithTimeout(context.Background(), assemblyClaimUnlockTimeout)
 	defer cancel()
 	result := make(chan fileAssemblyUnlockResult, 1)
-	rawConn := conn.Conn()
+	lockedConn := conn
 	go func() {
-		released, err := c.unlock(unlockCtx, rawConn)
+		released, err := c.unlock(unlockCtx, lockedConn)
 		result <- fileAssemblyUnlockResult{released: released, err: err}
 	}()
 
@@ -887,7 +897,7 @@ func (c *fileAssemblyClaim) release() error {
 			if closeErr := c.discardConnection(conn); closeErr != nil {
 				return fmt.Errorf("file assembly claim: unlock: %w; close: %w", result.err, closeErr)
 			}
-			return nil
+			return fmt.Errorf("file assembly claim: unlock: %w", result.err)
 		}
 		if !result.released {
 			conn.Release()
@@ -899,11 +909,11 @@ func (c *fileAssemblyClaim) release() error {
 		// pgx cancellation and this select race at the deadline. Join the
 		// operation before hijacking its connection; otherwise Close can run
 		// concurrently with the query on the same *pgx.Conn.
-		<-result
+		unlockResult := <-result
 		if closeErr := c.discardConnection(conn); closeErr != nil {
-			return fmt.Errorf("file assembly claim: unlock: %w; close: %w", unlockCtx.Err(), closeErr)
+			return fmt.Errorf("file assembly claim: unlock: %w; close: %w", errors.Join(unlockCtx.Err(), unlockResult.err), closeErr)
 		}
-		return nil
+		return fmt.Errorf("file assembly claim: unlock: %w", errors.Join(unlockCtx.Err(), unlockResult.err))
 	}
 }
 

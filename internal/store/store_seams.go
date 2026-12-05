@@ -96,18 +96,14 @@ func (tx *notifyingTx) bufferNotification(channel, payload string) error {
 }
 
 func (tx *notifyingTx) Commit(ctx context.Context) error {
-	if err := tx.Tx.Commit(ctx); err != nil {
-		tx.pending = nil
-		tx.seen = nil
-		return err
-	}
+	defer tx.finishTransactionLocks()
 	pending := tx.pending
 	tx.pending = nil
 	tx.seen = nil
-	if len(pending) == 0 {
-		return nil
-	}
 	if tx.parent != nil {
+		if err := tx.Tx.Commit(ctx); err != nil {
+			return err
+		}
 		for _, notification := range pending {
 			if err := tx.parent.bufferNotification(notification.channel, notification.payload); err != nil {
 				return fmt.Errorf("merge notification from savepoint: %w", err)
@@ -115,7 +111,24 @@ func (tx *notifyingTx) Commit(ctx context.Context) error {
 		}
 		return nil
 	}
+	if len(pending) == 0 {
+		return tx.Tx.Commit(ctx)
+	}
+	if committer, ok := tx.Tx.(interface {
+		CommitWithPostCommitHook(context.Context, func()) error
+	}); ok {
+		return committer.CommitWithPostCommitHook(ctx, func() {
+			tx.publishNotifications(ctx, pending)
+		})
+	}
+	if err := tx.Tx.Commit(ctx); err != nil {
+		return err
+	}
+	tx.publishNotifications(ctx, pending)
+	return nil
+}
 
+func (tx *notifyingTx) publishNotifications(ctx context.Context, pending []transactionNotification) {
 	notifyCtx, cancel := NotificationContext(ctx)
 	defer cancel()
 	for _, notification := range pending {
@@ -123,13 +136,25 @@ func (tx *notifyingTx) Commit(ctx context.Context) error {
 			tx.log.Error("post-commit notification failed", "channel", notification.channel, "err", err)
 		}
 	}
-	return nil
 }
 
 func (tx *notifyingTx) Rollback(ctx context.Context) error {
+	defer tx.finishTransactionLocks()
 	tx.pending = nil
 	tx.seen = nil
 	return tx.Tx.Rollback(ctx)
+}
+
+func (tx *notifyingTx) finishTransactionLocks() {
+	if releaser, ok := tx.locker.(interface{ releaseTransactionLocks(Tx) error }); ok {
+		if err := releaser.releaseTransactionLocks(tx); err != nil {
+			logger := tx.log
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Error("release in-process transaction locks failed", "err", err)
+		}
+	}
 }
 
 func (s *Store) lockerForUse() Locker {

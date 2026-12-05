@@ -309,7 +309,7 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 		}
 	})
 	defer store.SetAssemblyClaimDiscardHook(s, nil)
-	store.SetAssemblyClaimUnlockHook(s, func(ctx context.Context, conn *pgx.Conn, key int64) (bool, error) {
+	store.SetAssemblyClaimUnlockHook(s, func(ctx context.Context, conn store.DBTX, key int64) (bool, error) {
 		if unlockCalls.Add(1) == 1 {
 			close(unlockStarted)
 			queryCtx, cancel := context.WithTimeout(context.Background(), 1100*time.Millisecond)
@@ -356,8 +356,8 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 
 	select {
 	case err := <-firstDone:
-		if err != nil {
-			t.Fatalf("first assembly: %v", err)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("first assembly unlock result = %v, want deadline exceeded", err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("first assembly remained blocked in claim cleanup")
