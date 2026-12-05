@@ -1638,6 +1638,41 @@ func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
 	}
 }
 
+func TestGroupedTxRollbackReturnsWhenCancellationFinishesCaller(t *testing.T) {
+	group := &groupedWrite{done: make(chan struct{})}
+	defer close(group.done)
+	tx := &groupedTx{
+		group:    group,
+		commands: make(chan groupedCommand, 1),
+		done:     make(chan error, 1),
+		finished: make(chan struct{}),
+	}
+
+	rollbackResult := make(chan error, 1)
+	go func() { rollbackResult <- tx.rollback() }()
+	select {
+	case command := <-tx.commands:
+		if command.kind != groupedRollback {
+			t.Fatalf("rollback command kind = %d, want groupedRollback", command.kind)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rollback command was not enqueued")
+	}
+
+	// The writer's cancellation handler completes the active caller before it
+	// can consume the already-enqueued rollback command.
+	tx.done <- context.Canceled
+	tx.markFinished()
+	select {
+	case err := <-rollbackResult:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("rollback after cancellation = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rollback did not return after cancellation finished the caller")
+	}
+}
+
 func TestContextRollbackErrorSurvivesConcurrentFinish(t *testing.T) {
 	rollbackErr := errors.New("driver rollback failed")
 	rollbackStarted := make(chan struct{})

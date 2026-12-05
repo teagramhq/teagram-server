@@ -184,6 +184,16 @@ func (tx *groupedTx) rollback() error {
 	select {
 	case response := <-result:
 		return response.err
+	case err := <-tx.done:
+		tx.markFinished()
+		return err
+	case <-tx.finished:
+		select {
+		case err := <-tx.done:
+			return err
+		default:
+			return sql.ErrTxDone
+		}
 	case <-tx.group.done:
 		return nil
 	}
