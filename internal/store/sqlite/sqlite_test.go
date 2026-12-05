@@ -143,11 +143,17 @@ func TestWriteRowsCloseAfterTransactionCommitIsIdempotent(t *testing.T) {
 	if !rows.Next() {
 		t.Fatalf("write transaction query had no row: %v", rows.Err())
 	}
-	if err := tx.Commit(); err != nil {
-		t.Fatalf("commit write transaction with open rows: %v", err)
+	if err := tx.Commit(); !errors.Is(err, ErrRowsOpen) {
+		t.Fatalf("commit write transaction with open rows = %v, want ErrRowsOpen", err)
 	}
 	if err := rows.Close(); err != nil {
-		t.Fatalf("close rows after transaction commit: %v", err)
+		t.Fatalf("close rows before transaction commit: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit write transaction after closing rows: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close rows again after transaction commit: %v", err)
 	}
 }
 
