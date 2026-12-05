@@ -421,8 +421,9 @@ expect 'criterion 1: Lima teagramd has no proxy environment' \
 expect 'criterion 1: Lima has no HAProxy or second server service' \
   '([.services | keys[]] | sort == ["cloudflared", "edge", "migrate", "postgres", "teagramd"])'
 expect 'criterion 1: Lima edge config routes public WebSocket directly to teagramd' \
-  '.services.edge.entrypoint[1] == "/etc/nginx/demo/lima-nginx.conf" and
-    any(.services.edge.volumes[]; (.source | endswith("deploy/teagram-demo/lima/nginx.conf")) and .target == "/etc/nginx/demo/lima-nginx.conf")'
+  '.services.edge.entrypoint[2] == "/etc/nginx/demo/lima-nginx.conf" and
+    any(.services.edge.volumes[]; (.source | endswith("deploy/teagram-demo/nginx-config")) and .target == "/etc/nginx/demo" and .read_only) and
+    ([.services.edge.volumes[] | select(.target == "/etc/nginx/demo/lima-nginx.conf")] | length == 0)'
 expect 'criterion 1: edge is the only service at the trusted fixed backend address' \
   '.services.edge.networks.backend.ipv4_address == "198.18.130.2" and
     ([.services | to_entries[] | select(.value.networks.backend.ipv4_address? == "198.18.130.2") | .key] == ["edge"])'
@@ -2275,7 +2276,7 @@ expect 'criterion 2: lima has no tailnet edge listener or origin' \
 expect 'criterion 2: lima does not mount a tailnet Nginx configuration' \
   '[.services[] | .volumes[]? | select(.source | endswith("nginx-tailnet.conf"))] | length == 0'
 
-python3 - "$SCRIPT_DIR/nginx.conf" "$SCRIPT_DIR/../nginx-tailnet.conf" <<'PY'
+python3 - "$SCRIPT_DIR/../nginx-config/lima-nginx.conf" "$SCRIPT_DIR/../nginx-tailnet.conf" <<'PY'
 import re
 import sys
 from pathlib import Path

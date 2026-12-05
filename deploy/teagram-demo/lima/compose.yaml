@@ -206,10 +206,6 @@ services:
         target: /etc/nginx/demo
         read_only: true
       - type: bind
-        source: ./deploy/teagram-demo/lima/nginx.conf
-        target: /etc/nginx/demo/lima-nginx.conf
-        read_only: true
-      - type: bind
         source: ./.state/teagram-demo/public-client
         target: /usr/share/nginx/html/.well-known/teagramd
         read_only: true
