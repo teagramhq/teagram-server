@@ -282,8 +282,13 @@ func (q *Queries) SetUser(ctx context.Context, arg SetUserParams) (int64, error)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(generatedDB), "QueryContext(context.Context, string, ...interface{}) (*sqlite.Rows, error)") {
-		t.Fatalf("generated SQLite DBTX does not use SQLite rows: %s", generatedDB)
+	for _, want := range []string{
+		"QueryContext(context.Context, string, ...interface{}) (*sqlite.Rows, error)",
+		"func (q *Queries) ReadQueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row",
+	} {
+		if !strings.Contains(string(generatedDB), want) {
+			t.Errorf("generated SQLite DBTX helper does not contain %q: %s", want, generatedDB)
+		}
 	}
 }
 

@@ -41,6 +41,15 @@ func New(db DBTX) *Queries {
 func (q *Queries) WithTx(tx *sqlite.Tx) *Queries {
 	return &Queries{db: tx}
 }
+
+func (q *Queries) ReadQueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row {
+	if reader, ok := q.db.(interface {
+		ReadQueryRowContext(context.Context, string, ...interface{}) *sqlite.Row
+	}); ok {
+		return reader.ReadQueryRowContext(ctx, query, args...)
+	}
+	return q.db.QueryRowContext(ctx, query, args...)
+}
 `
 
 func writeSQLitePackageFromPostgres(dbDir, outputDir string, prepared preparedQueries, positions map[string]map[int]string) error {
