@@ -469,7 +469,7 @@ Alert on a non-Ready Tailscale proxy or an increase in its restart count.
 ## Tailscale identity and one-time installation
 
 The single-replica `tailscale-proxy` StatefulSet uses the pinned
-`ghcr.io/tailscale/tailscale:v1.104.4` image. It runs userspace networking
+`ghcr.io/tailscale/tailscale:v1.106.4` image. It runs userspace networking
 without host networking, added capabilities, subnet routes, exit-node
 advertising, Tailscale SSH, or Funnel. `TS_HOSTNAME=teagram` and the
 pre-created `teagram-tailscale-state` Secret preserve the node identity across
