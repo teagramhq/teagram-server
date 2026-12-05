@@ -153,6 +153,16 @@ func TestForLayerAdaptsNestedConstructorInterfaces(t *testing.T) {
 	if got := idAt(channelBytes, 12); got != 0xd49f34c6 {
 		t.Fatalf("nested channel constructor = %#08x, want %#08x", got, uint32(0xd49f34c6))
 	}
+	userFull := &tg.UsersUserFull{
+		FullUser: tg.UserFull{ID: 7},
+		Chats:    []tg.ChatClass{channel},
+	}
+	userFullBytes := encodeForTest(t, userFull, 228, true)
+	oldChannel := []byte{0xc6, 0x34, 0x9f, 0xd4}
+	newChannel := []byte{0x40, 0x52, 0xd1, 0x7a}
+	if !bytes.Contains(userFullBytes, oldChannel) || bytes.Contains(userFullBytes, newChannel) {
+		t.Fatal("nested users.userFull chat did not use only the legacy channel constructor")
+	}
 
 	channelFull := &tg.ChannelFull{
 		ID:             7,

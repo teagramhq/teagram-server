@@ -17,6 +17,8 @@ var (
 	channelFullType        = reflect.TypeFor[*tg.ChannelFull]()
 	messageType            = reflect.TypeFor[*tg.Message]()
 	messageClassSliceType  = reflect.TypeFor[[]tg.MessageClass]()
+	chatClassSliceType     = reflect.TypeFor[[]tg.ChatClass]()
+	userClassSliceType     = reflect.TypeFor[[]tg.UserClass]()
 	messageReplyHeaderType = reflect.TypeFor[*tg.MessageReplyHeader]()
 	updateClassSliceType   = reflect.TypeFor[[]tg.UpdateClass]()
 	updateShortMessageType = reflect.TypeFor[*tg.UpdateShortMessage]()
@@ -69,6 +71,18 @@ func (c *legacyChannel) Encode(b *bin.Buffer) error {
 	}
 	b.PutID(c.TypeID())
 	return c.EncodeBare(b)
+}
+
+func adaptLegacyChannel(channel *tg.Channel) *legacyChannel {
+	result := *channel
+	result.InNews = false
+	result.ForumSidebar = false
+	result.PinnedMsgID = 0
+	result.Flags2.Unset(21)
+	result.Flags2.Unset(22)
+	result.Flags2.Unset(23)
+	result.SetFlags()
+	return &legacyChannel{Channel: &result}
 }
 
 type legacyChannelFull struct {
@@ -134,15 +148,11 @@ func (u *legacyUsersUserFull) EncodeBare(b *bin.Buffer) error {
 	}
 	b.PutVectorHeader(len(u.Chats))
 	for i, chat := range u.Chats {
-		adapted, _ := adapt(reflect.ValueOf(chat))
-		if !adapted.IsValid() || !adapted.CanInterface() {
+		if chat == nil {
 			return fmt.Errorf("encode legacy users.userFull chat %d: invalid object", i)
 		}
-		object, ok := reflect.TypeAssert[bin.Encoder](adapted)
-		if !ok {
-			return fmt.Errorf("encode legacy users.userFull chat %d: %T is not an encoder", i, adapted.Interface())
-		}
-		if err := object.Encode(b); err != nil {
+		adapted, _ := adaptChatClass(chat)
+		if err := adapted.Encode(b); err != nil {
 			return fmt.Errorf("encode legacy users.userFull chat %d: %w", i, err)
 		}
 	}
@@ -268,6 +278,33 @@ func adaptMessageClasses(messages []tg.MessageClass) ([]tg.MessageClass, bool) {
 	return result, true
 }
 
+func adaptChatClass(chat tg.ChatClass) (tg.ChatClass, bool) {
+	channel, ok := chat.(*tg.Channel)
+	if !ok || channel == nil {
+		return chat, false
+	}
+	return adaptLegacyChannel(channel), true
+}
+
+func adaptChatClasses(chats []tg.ChatClass) ([]tg.ChatClass, bool) {
+	var result []tg.ChatClass
+	for i, chat := range chats {
+		adapted, changed := adaptChatClass(chat)
+		if !changed {
+			continue
+		}
+		if result == nil {
+			result = make([]tg.ChatClass, len(chats))
+			copy(result, chats)
+		}
+		result[i] = adapted
+	}
+	if result == nil {
+		return chats, false
+	}
+	return result, true
+}
+
 func adaptUpdate(update tg.UpdateClass) (tg.UpdateClass, bool) {
 	var message tg.MessageClass
 	switch current := update.(type) {
@@ -358,15 +395,7 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 			if !ok {
 				return value, false
 			}
-			channel := *channelPtr
-			channel.InNews = false
-			channel.ForumSidebar = false
-			channel.PinnedMsgID = 0
-			channel.Flags2.Unset(21)
-			channel.Flags2.Unset(22)
-			channel.Flags2.Unset(23)
-			channel.SetFlags()
-			return reflect.ValueOf(&legacyChannel{Channel: &channel}), true
+			return reflect.ValueOf(adaptLegacyChannel(channelPtr)), true
 		case channelFullType:
 			fullPtr, ok := reflect.TypeAssert[*tg.ChannelFull](value)
 			if !ok {
@@ -427,6 +456,20 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 		}
 		return result, true
 	case reflect.Slice:
+		if value.Type() == userClassSliceType {
+			return value, false
+		}
+		if value.Type() == chatClassSliceType {
+			chats, ok := reflect.TypeAssert[[]tg.ChatClass](value)
+			if !ok {
+				return value, false
+			}
+			adapted, changed := adaptChatClasses(chats)
+			if !changed {
+				return value, false
+			}
+			return reflect.ValueOf(adapted), true
+		}
 		if value.Type() == messageClassSliceType {
 			messages, ok := reflect.TypeAssert[[]tg.MessageClass](value)
 			if !ok {
