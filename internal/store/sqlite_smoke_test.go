@@ -808,6 +808,129 @@ func TestSQLiteAdapterPendingQueryReturnsTypedError(t *testing.T) {
 	}
 }
 
+func TestSQLiteProfileMutationWaitDoesNotBlockUploadFinalization(t *testing.T) {
+	ctx := context.Background()
+	database, err := sqlite.Open(filepath.Join(t.TempDir(), "profile-mutation-order.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open encrypted SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := database.ExecContext(ctx, `CREATE TABLE profile_upload_finalization (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create profile upload finalization table: %v", err)
+	}
+
+	pool := &sqlitePinnedSmokePool{sqliteSmokePool: &sqliteSmokePool{db: database}}
+	uploadConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire profile upload session: %v", err)
+	}
+	class, object, ok := profileOwnerLockKey(27)
+	if !ok {
+		t.Fatal("profile owner key was unavailable")
+	}
+	locker := &sqliteProfileMutationOrderingLocker{
+		InProcessLocker:     NewInProcessLocker(),
+		uploadConn:          uploadConn,
+		mutationWaitStarted: make(chan struct{}),
+	}
+	store := &Store{pool: pool, locker: locker, log: slog.Default()}
+	if err := locker.SessionLockPair(ctx, uploadConn, class, object); err != nil {
+		uploadConn.Release()
+		t.Fatalf("take profile upload session lock: %v", err)
+	}
+	profileLockHeld := true
+	t.Cleanup(func() {
+		if profileLockHeld {
+			if _, err := locker.SessionUnlockPair(context.Background(), uploadConn, class, object); err != nil {
+				t.Errorf("release profile upload session lock during cleanup: %v", err)
+			}
+		}
+		uploadConn.Release()
+	})
+
+	type mutationResult struct {
+		conn PoolConn
+		tx   Tx
+		err  error
+	}
+	mutationCtx, cancelMutation := context.WithCancel(ctx)
+	defer cancelMutation()
+	mutationDone := make(chan mutationResult, 1)
+	go func() {
+		conn, tx, err := store.beginProfilePhotoMutationWithWait(mutationCtx, 27, 10*time.Second)
+		mutationDone <- mutationResult{conn: conn, tx: tx, err: err}
+	}()
+	select {
+	case <-locker.mutationWaitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("profile mutation did not start waiting for the upload's profile lock")
+	}
+
+	uploadDone := make(chan error, 1)
+	go func() {
+		_, err := database.ExecContext(ctx, `INSERT INTO profile_upload_finalization (id) VALUES (1)`)
+		uploadDone <- err
+	}()
+	select {
+	case err := <-uploadDone:
+		if err != nil {
+			cancelMutation()
+			t.Fatalf("complete profile upload while mutation waits: %v", err)
+		}
+	case <-time.After(time.Second):
+		cancelMutation()
+		select {
+		case <-mutationDone:
+		case <-time.After(time.Second):
+			t.Fatal("profile mutation did not release its writer after cancellation")
+		}
+		if profileLockHeld {
+			if _, err := locker.SessionUnlockPair(context.Background(), uploadConn, class, object); err != nil {
+				t.Errorf("release profile upload session lock after mutation cancellation: %v", err)
+			}
+			profileLockHeld = false
+		}
+		select {
+		case <-uploadDone:
+		case <-time.After(time.Second):
+			t.Fatal("profile upload finalization remained blocked after mutation cancellation")
+		}
+		t.Fatal("profile mutation held the SQLite writer while waiting for the upload lock")
+	}
+
+	released, err := locker.SessionUnlockPair(ctx, uploadConn, class, object)
+	profileLockHeld = false
+	if err != nil || !released {
+		t.Fatalf("release profile upload session lock = %t, %v; want true", released, err)
+	}
+	var result mutationResult
+	select {
+	case result = <-mutationDone:
+	case <-time.After(time.Second):
+		t.Fatal("profile mutation did not begin after upload completion released its lock")
+	}
+	if result.err != nil {
+		t.Fatalf("begin profile mutation after upload completion: %v", result.err)
+	}
+	if err := result.tx.Commit(ctx); err != nil {
+		result.conn.Release()
+		t.Fatalf("commit profile mutation: %v", err)
+	}
+	result.conn.Release()
+
+	var count int
+	if err := database.QueryRowContext(ctx, `SELECT count(*) FROM profile_upload_finalization`).Scan(&count); err != nil {
+		t.Fatalf("read completed profile upload: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("completed profile upload rows = %d, want 1", count)
+	}
+}
+
 // The smoke pool exposes the existing Store transaction seam while the SQLite
 // backend owns query execution through its generated query adapter.
 type sqliteSmokePool struct {
@@ -851,6 +974,42 @@ func (pool *sqliteSmokePool) currentTx() *sqlite.Tx {
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
 	return pool.active
+}
+
+type sqlitePinnedSmokePool struct{ *sqliteSmokePool }
+
+func (pool *sqlitePinnedSmokePool) Acquire(context.Context) (PoolConn, error) {
+	return &sqlitePinnedSmokeConn{sqliteSmokePool: pool.sqliteSmokePool}, nil
+}
+
+type sqlitePinnedSmokeConn struct{ *sqliteSmokePool }
+
+func (*sqlitePinnedSmokeConn) Conn() *pgx.Conn   { return nil }
+func (*sqlitePinnedSmokeConn) Hijack() *pgx.Conn { return nil }
+func (*sqlitePinnedSmokeConn) Release()          {}
+
+type sqliteProfileMutationOrderingLocker struct {
+	*InProcessLocker
+
+	uploadConn          DBTX
+	mutationWaitStarted chan struct{}
+	waitStartedOnce     sync.Once
+}
+
+func (locker *sqliteProfileMutationOrderingLocker) signalMutationWait() {
+	locker.waitStartedOnce.Do(func() { close(locker.mutationWaitStarted) })
+}
+
+func (locker *sqliteProfileMutationOrderingLocker) SessionLockPair(ctx context.Context, conn DBTX, class, object int32) error {
+	if conn != locker.uploadConn {
+		locker.signalMutationWait()
+	}
+	return locker.InProcessLocker.SessionLockPair(ctx, conn, class, object)
+}
+
+func (locker *sqliteProfileMutationOrderingLocker) TryXactLockPair(ctx context.Context, tx Tx, class, object int32) (bool, error) {
+	locker.signalMutationWait()
+	return locker.InProcessLocker.TryXactLockPair(ctx, tx, class, object)
 }
 
 type sqliteSmokeTx struct {

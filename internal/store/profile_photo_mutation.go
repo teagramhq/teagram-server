@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -55,9 +57,33 @@ func (s *Store) beginProfilePhotoMutationWithWait(
 		return nil, nil, fmt.Errorf("profile photo mutation: acquire connection: %w", err)
 	}
 
-	tx, err := beginWith(lockCtx, conn)
+	locker := s.lockerForUse()
+	lockedConn := &profilePhotoMutationConn{
+		PoolConn: conn,
+		locker:   locker,
+		class:    class,
+		object:   object,
+		log:      s.log,
+	}
+	if err := locker.SessionLockPair(lockCtx, conn, class, object); err != nil {
+		lockedConn.Release()
+		if mapped := busyOr(err); errors.Is(mapped, ErrProfilePhotoBusy) || errors.Is(mapped, context.Canceled) || errors.Is(mapped, context.DeadlineExceeded) {
+			return nil, nil, mapped
+		}
+		return nil, nil, fmt.Errorf("profile photo mutation: acquire profile-domain lock: %w", err)
+	}
+	lockedConn.lockHeld = true
+	if err := lockCtx.Err(); err != nil {
+		lockedConn.Release()
+		if mapped := busyOr(err); errors.Is(mapped, ErrProfilePhotoBusy) || errors.Is(mapped, context.Canceled) || errors.Is(mapped, context.DeadlineExceeded) {
+			return nil, nil, mapped
+		}
+		return nil, nil, err
+	}
+
+	tx, err := beginWith(ctx, conn)
 	if err != nil {
-		conn.Release()
+		lockedConn.Release()
 		if lockWaitExpired() {
 			return nil, nil, ErrProfilePhotoBusy
 		}
@@ -66,38 +92,68 @@ func (s *Store) beginProfilePhotoMutationWithWait(
 		}
 		return nil, nil, fmt.Errorf("profile photo mutation: begin transaction: %w", err)
 	}
-
-	for {
-		acquired, err := s.lockerForUse().TryXactLockPair(lockCtx, tx, class, object)
-		if err != nil {
-			rollbackErr := tx.Rollback(context.Background())
-			conn.Release()
-			if mapped := busyOr(err); errors.Is(mapped, ErrProfilePhotoBusy) || errors.Is(mapped, context.Canceled) || errors.Is(mapped, context.DeadlineExceeded) {
-				return nil, nil, mapped
-			}
-			if rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
-				return nil, nil, fmt.Errorf("profile photo mutation: acquire profile-domain lock: %w; rollback: %w", err, rollbackErr)
-			}
-			return nil, nil, fmt.Errorf("profile photo mutation: acquire profile-domain lock: %w", err)
+	if err := lockCtx.Err(); err != nil {
+		rollbackErr := tx.Rollback(context.Background())
+		lockedConn.Release()
+		mapped := busyOr(err)
+		if rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
+			return nil, nil, fmt.Errorf("profile photo mutation: lock wait expired: %w; rollback: %w", mapped, rollbackErr)
 		}
-		if acquired {
-			return conn, tx, nil
-		}
-
-		timer := time.NewTimer(profilePhotoSelectionPoll)
-		select {
-		case <-lockCtx.Done():
-			timer.Stop()
-			rollbackErr := tx.Rollback(context.Background())
-			conn.Release()
-			if ctx.Err() != nil {
-				return nil, nil, ctx.Err()
-			}
-			if rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
-				return nil, nil, fmt.Errorf("profile photo mutation: lock wait expired: %w; rollback: %w", ErrProfilePhotoBusy, rollbackErr)
-			}
-			return nil, nil, ErrProfilePhotoBusy
-		case <-timer.C:
-		}
+		return nil, nil, mapped
 	}
+	return lockedConn, tx, nil
+}
+
+// profilePhotoMutationConn owns the session lock until its transaction has
+// finished and the checked-out connection is released. Waiting for this lock
+// before Begin keeps a blocked mutation from occupying the SQLite writer an
+// upload needs to commit and release the same profile key.
+type profilePhotoMutationConn struct {
+	PoolConn
+
+	locker     Locker
+	class      int32
+	object     int32
+	log        *slog.Logger
+	lockHeld   bool
+	releaseOne sync.Once
+}
+
+func (conn *profilePhotoMutationConn) Release() {
+	conn.releaseOne.Do(func() {
+		base := conn.PoolConn
+		if base == nil {
+			return
+		}
+		conn.PoolConn = nil
+
+		unlockCtx, cancel := context.WithTimeout(context.Background(), assemblyClaimUnlockTimeout)
+		released, err := conn.locker.SessionUnlockPair(unlockCtx, base, conn.class, conn.object)
+		cancel()
+		if err == nil {
+			if conn.lockHeld && !released && conn.log != nil {
+				conn.log.Error("profile photo mutation: profile-domain lock was not held during release")
+			}
+			base.Release()
+			return
+		}
+
+		if releaser, ok := conn.locker.(interface{ ReleaseSessionLocks(DBTX) }); ok {
+			releaser.ReleaseSessionLocks(base)
+		}
+		raw := base.Hijack()
+		if raw == nil {
+			base.Release()
+			if conn.log != nil {
+				conn.log.Error("profile photo mutation: failed to unlock profile-domain session lock", "err", err)
+			}
+			return
+		}
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), assemblyClaimUnlockTimeout)
+		closeErr := raw.Close(closeCtx)
+		closeCancel()
+		if conn.log != nil {
+			conn.log.Error("profile photo mutation: failed to unlock profile-domain session lock; discarded connection", "err", errors.Join(err, closeErr))
+		}
+	})
 }

@@ -17,8 +17,7 @@ const (
 	ProfilePhotoSelectionWait = 250 * time.Millisecond
 	// ProfilePhotoClearWait gives an in-flight clear and its transport replay
 	// time to serialize before the bounded profile-lock refusal.
-	ProfilePhotoClearWait     = time.Second
-	profilePhotoSelectionPoll = 10 * time.Millisecond
+	ProfilePhotoClearWait = time.Second
 )
 
 // SelectProfilePhoto makes one live photo in the owner's gallery current. The
