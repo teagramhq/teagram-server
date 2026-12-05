@@ -427,7 +427,7 @@ this probe after first start, after firewall, DNS, or egress changes, and when
 diagnosing Siteverify connectivity. Lima deploy success checks only the
 loopback `/healthz` endpoint; it does not test the outbound Siteverify path or
 the public Turnstile challenge. The full `init-demo.sh` flow separately runs
-`seed-demo.sh --verify-turnstile --endpoint teagramd:2443`. Lima's
+`seed-demo.sh --verify-turnstile --endpoint haproxy:2443`. Lima's
 `--prepare-lima-runtime` mode and `deploy-main.sh` do not run that challenge
 check, so run it manually after changes when public challenge behavior also
 needs verification. The existing `--charlie` mode keeps teagram-dev's

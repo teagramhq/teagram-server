@@ -242,13 +242,46 @@ compose() {
   env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
     -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST -u TG_AUTHKEY_ENC_KEY \
     -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_IMAGE_REF -u TEAGRAM_DEMO_BLOB_MOUNT \
-    -u TG_RSA_KEY_FINGERPRINT \
+    -u TG_RSA_KEY_FINGERPRINT -u TG_WEBSOCKET_ALLOWED_ORIGINS -u TG_WEBSOCKET_BROWSER_ONLY \
+    -u TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS -u TG_PUBLIC_WEBSOCKET_BROWSER_ONLY \
     TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
     docker compose --env-file "$ENV_FILE" --project-directory "$REPO_ROOT" "$@"
 }
 
 LIMA_JSON=$TMP_DIR/lima.json
 compose -f "$LIMA_COMPOSE" --project-name teagram-demo config --format json > "$LIMA_JSON"
+expect 'criterion 1: Lima public WebSocket settings target only the public listener' \
+  '.services.teagramd.environment.TG_WEBSOCKET_LISTEN_ADDR == "" and
+    .services.teagramd.environment.TG_WEBSOCKET_ALLOWED_ORIGINS == "" and
+    .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS == "https://web.teagram.io" and
+    .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_BROWSER_ONLY == "false" and
+    (.services.teagramd.environment | has("TG_WEBSOCKET_BROWSER_ONLY") | not)'
+
+LEGACY_WEBSOCKET_ENV=$TMP_DIR/lima-legacy-websocket.env
+cp "$ENV_FILE" "$LEGACY_WEBSOCKET_ENV"
+printf '%s\n' \
+  'TG_WEBSOCKET_ALLOWED_ORIGINS=https://legacy-web.example' \
+  'TG_PUBLIC_WEBSOCKET_BROWSER_ONLY=true' >> "$LEGACY_WEBSOCKET_ENV"
+chmod 0600 "$LEGACY_WEBSOCKET_ENV"
+LIMA_WEBSOCKET_OVERRIDE_JSON=$TMP_DIR/lima-websocket-override.json
+env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
+  -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST -u TG_AUTHKEY_ENC_KEY \
+  -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_IMAGE_REF -u TEAGRAM_DEMO_BLOB_MOUNT \
+  -u TG_RSA_KEY_FINGERPRINT -u TG_WEBSOCKET_ALLOWED_ORIGINS -u TG_WEBSOCKET_BROWSER_ONLY \
+  -u TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS -u TG_PUBLIC_WEBSOCKET_BROWSER_ONLY \
+  TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
+  docker compose --env-file "$LEGACY_WEBSOCKET_ENV" --project-directory "$REPO_ROOT" \
+    -f "$LIMA_COMPOSE" --project-name teagram-demo config --format json > "$LIMA_WEBSOCKET_OVERRIDE_JSON"
+if jq -e '
+  .services.teagramd.environment.TG_WEBSOCKET_ALLOWED_ORIGINS == "https://legacy-web.example" and
+    .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS == "https://legacy-web.example" and
+    .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_BROWSER_ONLY == "true"
+' "$LIMA_WEBSOCKET_OVERRIDE_JSON" >/dev/null; then
+  ok 'Lima public WebSocket settings honor the legacy origin and public browser-only overrides'
+else
+  not_ok 'Lima public WebSocket settings honor the legacy origin and public browser-only overrides'
+fi
+
 LIMA_OVERRIDE_JSON=$TMP_DIR/lima-blob-override.json
 env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
   -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST -u TG_AUTHKEY_ENC_KEY \
@@ -2450,8 +2483,8 @@ for service in postgres migrate edge; do
     not_ok "image parity with charlie: $service"
   fi
 done
-if diff <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT, .TG_WEBSOCKET_LISTEN_ADDR, .TG_WEBSOCKET_ALLOWED_ORIGINS, .TG_PUBLIC_WEBSOCKET_LISTEN_ADDR, .TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR, .TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS, .TG_CLIENT_ADDR_TRUST, .TG_CLIENT_ADDR_PROXY_CIDRS, .TG_CLIENT_ADDR_CF_PROXY_CIDRS)' "$ROOT_JSON") \
-  <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT, .TG_WEBSOCKET_LISTEN_ADDR, .TG_WEBSOCKET_ALLOWED_ORIGINS, .TG_PUBLIC_WEBSOCKET_LISTEN_ADDR, .TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR, .TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS, .TG_CLIENT_ADDR_TRUST, .TG_CLIENT_ADDR_PROXY_CIDRS, .TG_CLIENT_ADDR_CF_PROXY_CIDRS)' "$LIMA_JSON") >/dev/null; then
+if diff <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT, .TG_WEBSOCKET_LISTEN_ADDR, .TG_WEBSOCKET_ALLOWED_ORIGINS, .TG_PUBLIC_WEBSOCKET_LISTEN_ADDR, .TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR, .TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS, .TG_PUBLIC_WEBSOCKET_BROWSER_ONLY, .TG_CLIENT_ADDR_TRUST, .TG_CLIENT_ADDR_PROXY_CIDRS, .TG_CLIENT_ADDR_CF_PROXY_CIDRS)' "$ROOT_JSON") \
+  <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT, .TG_WEBSOCKET_LISTEN_ADDR, .TG_WEBSOCKET_ALLOWED_ORIGINS, .TG_PUBLIC_WEBSOCKET_LISTEN_ADDR, .TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR, .TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS, .TG_PUBLIC_WEBSOCKET_BROWSER_ONLY, .TG_CLIENT_ADDR_TRUST, .TG_CLIENT_ADDR_PROXY_CIDRS, .TG_CLIENT_ADDR_CF_PROXY_CIDRS)' "$LIMA_JSON") >/dev/null; then
   ok 'teagramd environment matches the charlie file apart from lima-specific settings'
 else
   not_ok 'teagramd environment matches the charlie file apart from lima-specific settings'

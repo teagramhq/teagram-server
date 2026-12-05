@@ -81,7 +81,7 @@ reading the production secret. Run this probe after first start, after firewall,
 DNS or egress changes, and when diagnosing Siteverify connectivity. Lima deploy
 success checks only loopback `/healthz`; it does not exercise Siteverify or the
 public Turnstile challenge. The full `init-demo.sh` flow separately runs
-`seed-demo.sh --verify-turnstile --endpoint teagramd:2443`. Lima's
+`seed-demo.sh --verify-turnstile --endpoint haproxy:2443`. Lima's
 `--prepare-lima-runtime` mode and `deploy-main.sh` do not run that challenge
 check, so operators must run it separately when public challenge behavior also
 needs verification.
