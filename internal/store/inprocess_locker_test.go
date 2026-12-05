@@ -16,6 +16,11 @@ import (
 
 type lockerTestDBTX struct{ id int }
 
+type lockerTestTransaction struct{ *lockerTestDBTX }
+
+func (*lockerTestTransaction) Commit(context.Context) error   { return nil }
+func (*lockerTestTransaction) Rollback(context.Context) error { return nil }
+
 func (*lockerTestDBTX) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
 	return pgconn.CommandTag{}, nil
 }
@@ -259,7 +264,29 @@ func TestInProcessLockerSurfacesInvalidReleaseOwner(t *testing.T) {
 	if err := locker.ReleaseSessionLocks(nil); err == nil {
 		t.Fatal("ReleaseSessionLocks(nil) returned nil")
 	}
-	if err := locker.releaseTransactionLocks(nil); err == nil {
-		t.Fatal("releaseTransactionLocks(nil) returned nil")
+	if err := locker.ReleaseTransactionLocks(nil); err == nil {
+		t.Fatal("ReleaseTransactionLocks(nil) returned nil")
+	}
+}
+
+func TestInProcessLockerTryExtendedHashReportsHeldTransactionLock(t *testing.T) {
+	ctx := context.Background()
+	locker := NewInProcessLocker()
+	first := &lockerTestTransaction{lockerTestDBTX: &lockerTestDBTX{id: 1}}
+	second := &lockerTestTransaction{lockerTestDBTX: &lockerTestDBTX{id: 2}}
+	if acquired, err := locker.TryXactLockExtendedHash(ctx, first, "fleet:", "generation-a"); err != nil || !acquired {
+		t.Fatalf("first extended-hash try-lock = %t, %v; want acquired", acquired, err)
+	}
+	if acquired, err := locker.TryXactLockExtendedHash(ctx, second, "fleet:", "generation-a"); err != nil || acquired {
+		t.Fatalf("duplicate extended-hash try-lock = %t, %v; want busy", acquired, err)
+	}
+	if err := locker.ReleaseTransactionLocks(first); err != nil {
+		t.Fatalf("release first transaction locks: %v", err)
+	}
+	if acquired, err := locker.TryXactLockExtendedHash(ctx, second, "fleet:", "generation-a"); err != nil || !acquired {
+		t.Fatalf("extended-hash try-lock after release = %t, %v; want acquired", acquired, err)
+	}
+	if err := locker.ReleaseTransactionLocks(second); err != nil {
+		t.Fatalf("release second transaction locks: %v", err)
 	}
 }

@@ -11,6 +11,12 @@ import (
 
 type postgresLocker struct{}
 
+func (postgresLocker) ReleaseSessionLocks(DBTX) error { return nil }
+
+func (postgresLocker) ReleaseTransactionLocks(Tx) error { return nil }
+
+func (postgresLocker) SessionLocksBeforeWrite() bool { return false }
+
 type postgresNotifyingTx struct {
 	*notifyingTx
 	pgx.Tx

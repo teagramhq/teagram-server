@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -84,9 +85,10 @@ func (b *profileBlobs) filePuts() []string {
 	return out
 }
 
-func profileStoreOn(t *testing.T, b *profileBlobs, dsn string) *store.Store {
+func profileStoreOn(t *testing.T, b *profileBlobs, dsn string, options ...store.Option) *store.Store {
 	t.Helper()
-	s, err := store.Open(context.Background(), dsn, pgtest.EncKey(), store.WithBlobStore(b))
+	storeOptions := append([]store.Option{store.WithBlobStore(b)}, options...)
+	s, err := store.Open(context.Background(), dsn, pgtest.EncKey(), storeOptions...)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -450,6 +452,54 @@ func (f *profileFixture) upload(clientFileID int64, parts, galleryCap int, quota
 	f.t.Helper()
 	return f.s.ProfileUpload(context.Background(), profileRequest(f.owner, clientFileID, parts, galleryCap, quota,
 		func(a store.ProfileAssembly) (store.PhotoDimensions, error) { return profileWriteBlob(f.s, a) }))
+}
+
+func TestProfileUploadUnlockWarningPreservesSuccessfulReceipt(t *testing.T) {
+	var logOutput bytes.Buffer
+	ctx := context.Background()
+	blobs := newProfileBlobs(t)
+	s := profileStoreOn(t, blobs, pgtest.DSN(t), store.WithLogger(slog.New(slog.NewTextHandler(&logOutput, nil))))
+	owner, err := s.CreateUser(ctx, "+15559300102")
+	if err != nil {
+		t.Fatalf("create profile owner: %v", err)
+	}
+	profilePartsT(t, s, owner.ID, 29, part('a', 100), part('b', 100))
+	unlockErr := errors.New("injected unlock observation failure")
+	var unlockKey int64
+	store.SetAssemblyClaimUnlockHook(s, func(ctx context.Context, conn store.DBTX, key int64) (bool, error) {
+		unlockKey = key
+		var released bool
+		if err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock($1)`, key).Scan(&released); err != nil {
+			return false, err
+		}
+		return released, unlockErr
+	})
+	result, err := s.ProfileUpload(ctx, profileRequest(owner.ID, 29, 2, 0, profilePhotoSize,
+		func(a store.ProfileAssembly) (store.PhotoDimensions, error) { return profileWriteBlob(s, a) }))
+	store.SetAssemblyClaimUnlockHook(s, nil)
+	if err != nil {
+		t.Fatalf("completed profile upload after cleanup warning: %v", err)
+	}
+	if result.File.ID <= 0 || !result.File.Stored {
+		t.Fatalf("completed profile upload result = %+v, want stored file", result.File)
+	}
+	logged := logOutput.String()
+	if !strings.Contains(logged, "profile upload locks release failed after successful upload") ||
+		!strings.Contains(logged, "owner_id="+strconv.FormatInt(owner.ID, 10)) ||
+		!strings.Contains(logged, "claim_key="+strconv.FormatInt(unlockKey, 10)) ||
+		!strings.Contains(logged, "client_file_id=29") ||
+		!strings.Contains(logged, unlockErr.Error()) {
+		t.Fatalf("successful profile cleanup warning = %q; want owner, receipt key, and unlock error", logged)
+	}
+
+	retry, err := s.ProfileUpload(ctx, profileRequest(owner.ID, 29, 2, 0, profilePhotoSize,
+		func(a store.ProfileAssembly) (store.PhotoDimensions, error) { return profileWriteBlob(s, a) }))
+	if err != nil {
+		t.Fatalf("retry completed profile upload: %v", err)
+	}
+	if !retry.Replayed || retry.File.ID != result.File.ID {
+		t.Fatalf("retry result = %+v, want replay of file %d", retry, result.File.ID)
+	}
 }
 
 // blobHas reports whether the assembled file's object is in the blob store,

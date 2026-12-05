@@ -8,6 +8,9 @@ import (
 )
 
 // Locker is the store-owned boundary for transaction and session advisory locks.
+// Implementations without a database transaction lock primitive serialize
+// transaction locks through their single writer; their try-lock methods still
+// report keyed contention.
 type Locker interface {
 	XactLock(context.Context, Tx, int64) error
 	TryXactLock(context.Context, Tx, int64) (bool, error)
@@ -22,6 +25,9 @@ type Locker interface {
 	SessionUnlock(context.Context, DBTX, int64) (bool, error)
 	SessionLockPair(context.Context, DBTX, int32, int32) error
 	SessionUnlockPair(context.Context, DBTX, int32, int32) (bool, error)
+	ReleaseSessionLocks(DBTX) error
+	ReleaseTransactionLocks(Tx) error
+	SessionLocksBeforeWrite() bool
 }
 
 // Notification is the channel and payload delivered by a Notifier transport.
@@ -146,8 +152,8 @@ func (tx *notifyingTx) Rollback(ctx context.Context) error {
 }
 
 func (tx *notifyingTx) finishTransactionLocks() {
-	if releaser, ok := tx.locker.(interface{ releaseTransactionLocks(Tx) error }); ok {
-		if err := releaser.releaseTransactionLocks(tx); err != nil {
+	release := func() {
+		if err := tx.locker.ReleaseTransactionLocks(tx); err != nil {
 			logger := tx.log
 			if logger == nil {
 				logger = slog.Default()
@@ -155,6 +161,10 @@ func (tx *notifyingTx) finishTransactionLocks() {
 			logger.Error("release in-process transaction locks failed", "err", err)
 		}
 	}
+	if finisher, ok := tx.Tx.(interface{ OnFinish(func()) bool }); ok && finisher.OnFinish(release) {
+		return
+	}
+	release()
 }
 
 func (s *Store) lockerForUse() Locker {

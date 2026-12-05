@@ -5,20 +5,27 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sqlite3 "github.com/ncruces/go-sqlite3"
 )
 
 const (
-	writeBatchDelay = 3 * time.Millisecond
+	writeBatchDelay = time.Millisecond
 	writeQueueLimit = 256
 )
 
 var ErrNestedWrite = errors.New("sqlite: a write cannot be queued from inside a write closure")
+var ErrRowsOpen = errors.New("sqlite: close query rows before issuing another command")
 
 type writeContextKey struct{}
+
+type writeContextScope struct {
+	active atomic.Bool
+}
 
 type groupedWrite struct {
 	db       *DB
@@ -36,14 +43,18 @@ type groupedCancellation struct {
 }
 
 type groupedTx struct {
-	group      *groupedWrite
-	ctx        context.Context
-	started    chan error
-	commands   chan groupedCommand
-	done       chan error
-	finished   chan struct{}
-	finish     sync.Once
-	stopCancel func() bool
+	group           *groupedWrite
+	ctx             context.Context
+	started         chan error
+	commands        chan groupedCommand
+	done            chan error
+	finished        chan struct{}
+	finish          sync.Once
+	completeOnce    sync.Once
+	completionMu    sync.Mutex
+	completed       bool
+	completionHooks []func()
+	stopCancel      func() bool
 }
 
 type groupedCommandKind uint8
@@ -64,6 +75,26 @@ type groupedCommand struct {
 	rows       *sql.Rows
 	postCommit func()
 	result     chan groupedResult
+}
+
+func newGroupedExecCommand(ctx context.Context, query string, args []any) groupedCommand {
+	return groupedCommand{kind: groupedExec, ctx: ctx, query: query, args: args, result: make(chan groupedResult, 1)}
+}
+
+func newGroupedQueryCommand(ctx context.Context, query string, args []any) groupedCommand {
+	return groupedCommand{kind: groupedQuery, ctx: ctx, query: query, args: args, result: make(chan groupedResult, 1)}
+}
+
+func newGroupedCommitCommand(ctx context.Context, postCommit func()) groupedCommand {
+	return groupedCommand{kind: groupedCommit, ctx: ctx, postCommit: postCommit, result: make(chan groupedResult, 1)}
+}
+
+func newGroupedRollbackCommand() groupedCommand {
+	return groupedCommand{kind: groupedRollback, ctx: context.Background(), result: make(chan groupedResult, 1)}
+}
+
+func newGroupedRowsClosedCommand(rows *sql.Rows) groupedCommand {
+	return groupedCommand{kind: groupedRowsClosed, ctx: context.Background(), rows: rows, result: make(chan groupedResult, 1)}
 }
 
 type groupedResult struct {
@@ -93,8 +124,10 @@ func (group *groupedWrite) begin(ctx context.Context) (*groupedTx, error) {
 	if ctx == nil {
 		return nil, errors.New("sqlite: write context is nil")
 	}
-	if group != nil && ctx.Value(writeContextKey{}) == group {
-		return nil, ErrNestedWrite
+	if group != nil {
+		if scope, ok := ctx.Value(writeContextKey{}).(*writeContextScope); ok && scope.active.Load() {
+			return nil, ErrNestedWrite
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -140,12 +173,12 @@ func (group *groupedWrite) close() {
 }
 
 func (tx *groupedTx) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	result, err := tx.request(groupedCommand{kind: groupedExec, ctx: ctx, query: query, args: args})
+	result, err := tx.request(newGroupedExecCommand(ctx, query, args))
 	return result.result, err
 }
 
 func (tx *groupedTx) query(ctx context.Context, query string, args ...any) (*Rows, error) {
-	result, err := tx.request(groupedCommand{kind: groupedQuery, ctx: ctx, query: query, args: args})
+	result, err := tx.request(newGroupedQueryCommand(ctx, query, args))
 	return result.rows, err
 }
 
@@ -153,8 +186,7 @@ func (tx *groupedTx) commit(ctx context.Context, postCommit func()) error {
 	if ctx == nil {
 		return errors.New("sqlite: commit context is nil")
 	}
-	result := make(chan groupedResult, 1)
-	command := groupedCommand{kind: groupedCommit, ctx: ctx, postCommit: postCommit, result: result}
+	command := newGroupedCommitCommand(ctx, postCommit)
 	if err := tx.send(command, true); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return tx.cancelAndWait(err)
@@ -162,7 +194,7 @@ func (tx *groupedTx) commit(ctx context.Context, postCommit func()) error {
 		return err
 	}
 	select {
-	case response := <-result:
+	case response := <-command.result:
 		return response.err
 	case err := <-tx.done:
 		tx.markFinished()
@@ -175,15 +207,15 @@ func (tx *groupedTx) commit(ctx context.Context, postCommit func()) error {
 }
 
 func (tx *groupedTx) rollback() error {
-	result := make(chan groupedResult, 1)
-	if err := tx.send(groupedCommand{kind: groupedRollback, ctx: context.Background(), result: result}, false); err != nil {
+	command := newGroupedRollbackCommand()
+	if err := tx.send(command, false); err != nil {
 		if errors.Is(err, errDBClosing) {
 			return nil
 		}
 		return err
 	}
 	select {
-	case response := <-result:
+	case response := <-command.result:
 		return response.err
 	case err := <-tx.done:
 		tx.markFinished()
@@ -253,10 +285,12 @@ func (tx *groupedTx) cancelAndWait(err error) error {
 }
 
 func (tx *groupedTx) request(command groupedCommand) (groupedResult, error) {
+	if command.result == nil {
+		return groupedResult{}, errors.New("sqlite: writer command has no result channel")
+	}
 	if command.ctx == nil {
 		command.ctx = context.Background()
 	}
-	command.result = make(chan groupedResult, 1)
 	if err := tx.send(command, true); err != nil {
 		return groupedResult{}, err
 	}
@@ -274,6 +308,9 @@ func (tx *groupedTx) request(command groupedCommand) (groupedResult, error) {
 }
 
 func (tx *groupedTx) send(command groupedCommand, honorContext bool) error {
+	if command.result == nil {
+		return errors.New("sqlite: writer command has no result channel")
+	}
 	select {
 	case <-tx.finished:
 		return sql.ErrTxDone
@@ -312,20 +349,49 @@ func (tx *groupedTx) markFinished() {
 		if tx.stopCancel != nil {
 			tx.stopCancel()
 		}
+		tx.completionMu.Lock()
+		tx.completed = true
+		hooks := tx.completionHooks
+		tx.completionHooks = nil
+		tx.completionMu.Unlock()
 		close(tx.finished)
+		for _, hook := range hooks {
+			hook()
+		}
+	})
+}
+
+func (tx *groupedTx) onFinish(hook func()) bool {
+	if tx == nil || hook == nil {
+		return false
+	}
+	tx.completionMu.Lock()
+	if tx.completed {
+		tx.completionMu.Unlock()
+		return false
+	}
+	tx.completionHooks = append(tx.completionHooks, hook)
+	tx.completionMu.Unlock()
+	return true
+}
+
+func (tx *groupedTx) complete(err error) {
+	tx.completeOnce.Do(func() {
+		tx.done <- err
+		tx.markFinished()
 	})
 }
 
 func (tx *groupedTx) rowsClosed(rows *sql.Rows) error {
-	result := make(chan groupedResult, 1)
-	if err := tx.send(groupedCommand{kind: groupedRowsClosed, ctx: context.Background(), rows: rows, result: result}, false); err != nil {
+	command := newGroupedRowsClosedCommand(rows)
+	if err := tx.send(command, false); err != nil {
 		if errors.Is(err, errDBClosing) || errors.Is(err, sql.ErrTxDone) {
 			return nil
 		}
 		return err
 	}
 	select {
-	case response := <-result:
+	case response := <-command.result:
 		return response.err
 	case <-tx.group.done:
 		return nil
@@ -406,16 +472,15 @@ func (group *groupedWrite) run() {
 		}
 		if conn != nil {
 			closeErr := conn.Close()
-			if committedOK {
-				group.db.recordResourceError(closeErr)
-			} else {
+			if committedOK && closeErr != nil {
+				slog.Default().Warn("sqlite: return writer connection after committed group failed", "err", closeErr)
+			} else if !committedOK {
 				batchErr = errors.Join(batchErr, closeErr)
 			}
 			conn = nil
 		}
 		for _, item := range committed {
-			item.tx.done <- batchErr
-			item.tx.markFinished()
+			item.tx.complete(batchErr)
 		}
 		committed = nil
 	}
@@ -484,8 +549,7 @@ func (group *groupedWrite) run() {
 	}
 
 	finishScope := func(err error) {
-		active.done <- err
-		active.markFinished()
+		active.complete(err)
 		active = nil
 		activeRows = nil
 		scopeErr = nil
@@ -509,8 +573,7 @@ func (group *groupedWrite) run() {
 			closeBatch(err)
 		}
 		if active != nil {
-			active.done <- err
-			active.markFinished()
+			active.complete(err)
 			active = nil
 		}
 		for _, tx := range pending {
@@ -608,6 +671,10 @@ func (group *groupedWrite) run() {
 			return
 		case command := <-activeCommands:
 			if activeRows != nil && command.kind != groupedRowsClosed {
+				if command.kind != groupedCommit && command.kind != groupedRollback {
+					command.result <- groupedResult{err: ErrRowsOpen}
+					continue
+				}
 				if err := activeRows.Close(); err != nil && scopeErr == nil {
 					scopeErr = err
 				}
@@ -615,16 +682,27 @@ func (group *groupedWrite) run() {
 			}
 			switch command.kind {
 			case groupedExec:
-				result, err := conn.ExecContext(command.ctx, command.query, command.args...)
+				result, err := conn.ExecContext(context.WithoutCancel(command.ctx), command.query, command.args...)
+				if err == nil {
+					err = command.ctx.Err()
+				}
 				if err != nil && scopeErr == nil {
 					scopeErr = err
 				}
 				command.result <- groupedResult{result: result, err: err}
 				if isGroupAbortError(err) {
 					abortBatch(fmt.Errorf("sqlite: write group aborted: %w", err))
+				} else if command.ctx.Err() != nil && active != nil {
+					cancelActive(command.ctx.Err())
 				}
 			case groupedQuery:
-				rows, err := conn.QueryContext(command.ctx, command.query, command.args...)
+				rows, err := conn.QueryContext(context.WithoutCancel(command.ctx), command.query, command.args...)
+				if err == nil {
+					err = command.ctx.Err()
+					if err != nil {
+						err = errors.Join(err, rows.Close())
+					}
+				}
 				if err != nil {
 					if scopeErr == nil {
 						scopeErr = err
@@ -632,6 +710,8 @@ func (group *groupedWrite) run() {
 					command.result <- groupedResult{err: err}
 					if isGroupAbortError(err) {
 						abortBatch(fmt.Errorf("sqlite: write group aborted: %w", err))
+					} else if command.ctx.Err() != nil && active != nil {
+						cancelActive(command.ctx.Err())
 					}
 					continue
 				}
@@ -700,7 +780,19 @@ func (group *groupedWrite) run() {
 						continue
 					}
 				}
-				if _, err := conn.ExecContext(command.ctx, "RELEASE "+scopeName); err != nil {
+				if err := command.ctx.Err(); err != nil {
+					_, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK TO "+scopeName)
+					_, releaseErr := conn.ExecContext(context.Background(), "RELEASE "+scopeName)
+					cleanupErr := errors.Join(rollbackErr, releaseErr)
+					if cleanupErr != nil {
+						abortBatch(errors.Join(err, cleanupErr))
+					} else {
+						finishScope(err)
+					}
+					command.result <- groupedResult{err: err}
+					continue
+				}
+				if _, err := conn.ExecContext(context.WithoutCancel(command.ctx), "RELEASE "+scopeName); err != nil {
 					if isGroupAbortError(err) {
 						abortBatch(fmt.Errorf("sqlite: release caller savepoint: %w", err))
 					} else {

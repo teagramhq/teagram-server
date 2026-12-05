@@ -290,8 +290,11 @@ func (s *Store) ProfileUpload(ctx context.Context, req ProfileUploadRequest) (re
 	defer func() {
 		if releaseErr := locks.release(); releaseErr != nil {
 			if err == nil {
-				res = ProfileUploadResult{}
-				err = releaseErr
+				class, object, _ := profileOwnerLockKey(req.OwnerID)
+				s.log.Warn("profile upload locks release failed after successful upload",
+					"lock_class", class, "lock_object", object, "owner_id", req.OwnerID,
+					"claim_key", fileAssemblyLockKey(res.File.ID), "client_file_id", req.ClientFileID,
+					"file_id", res.File.ID, "err", releaseErr)
 				return
 			}
 			err = fmt.Errorf("%w; %w", err, releaseErr)
@@ -909,6 +912,7 @@ func profileFileFromRow(r db.ProfileFileForOwnerRow) File {
 // crashed process loses the connection and with it the hold, and a waiting
 // duplicate then finds the receipt its predecessor left.
 type profileOwnerHold struct {
+	conn   PoolConn
 	class  int32
 	obj    int32
 	locker Locker
@@ -921,6 +925,7 @@ type profileOwnerHold struct {
 
 // acquire takes the hold, waiting for a duplicate's in-flight upload.
 func (h *profileOwnerHold) acquire(ctx context.Context, conn PoolConn) error {
+	h.conn = conn
 	if err := h.lockerForUse().SessionLockPair(ctx, conn, h.class, h.obj); err != nil {
 		h.discard = true
 		return fmt.Errorf("profile serialization hold: acquire %d/%d: %w", h.class, h.obj, err)
@@ -931,8 +936,11 @@ func (h *profileOwnerHold) acquire(ctx context.Context, conn PoolConn) error {
 
 // unlock releases the hold on the session that took it. It is the release path's
 // only use of the connection, so the lock cleanup stays in one place.
-func (h *profileOwnerHold) unlock(ctx context.Context, conn DBTX) (bool, error) {
-	return h.lockerForUse().SessionUnlockPair(ctx, conn, h.class, h.obj)
+func (h *profileOwnerHold) unlock(ctx context.Context) (bool, error) {
+	if h.conn == nil {
+		return false, errors.New("profile serialization hold: pinned connection is nil")
+	}
+	return h.lockerForUse().SessionUnlockPair(ctx, h.conn, h.class, h.obj)
 }
 
 func (h *profileOwnerHold) lockerForUse() Locker {
@@ -1001,12 +1009,11 @@ func (l *profileLocks) release() error {
 	unlockCtx, cancel := context.WithTimeout(context.Background(), assemblyClaimUnlockTimeout)
 	defer cancel()
 	outcome := make(chan profileUnlockOutcome, 1)
-	lockedConn := conn
 	go func() {
 		res := profileUnlockOutcome{}
 		defer func() { outcome <- res }()
 		if claim.held {
-			res.claimReleased, res.err = claim.unlock(unlockCtx, lockedConn)
+			res.claimReleased, res.err = claim.unlock(unlockCtx)
 			if res.err != nil {
 				return
 			}
@@ -1014,7 +1021,7 @@ func (l *profileLocks) release() error {
 			res.claimReleased = true
 		}
 		if hold.held {
-			res.holdReleased, res.err = hold.unlock(unlockCtx, lockedConn)
+			res.holdReleased, res.err = hold.unlock(unlockCtx)
 		} else {
 			res.holdReleased = true
 		}

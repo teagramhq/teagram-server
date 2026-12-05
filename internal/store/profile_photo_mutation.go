@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // beginProfilePhotoMutation preserves PostgreSQL's transaction-scoped lock
@@ -58,7 +59,7 @@ func (s *Store) beginProfilePhotoMutationWithWait(
 	}
 
 	locker := s.lockerForUse()
-	if _, inProcess := locker.(interface{ ReleaseSessionLocks(DBTX) error }); !inProcess {
+	if !locker.SessionLocksBeforeWrite() {
 		tx, err := beginWith(lockCtx, conn)
 		if err != nil {
 			conn.Release()
@@ -165,6 +166,75 @@ type profilePhotoMutationConn struct {
 	releaseOne sync.Once
 }
 
+var errProfilePhotoMutationConnReleased = errors.New("store: profile photo mutation connection is released")
+
+type profilePhotoMutationErrorRow struct{ err error }
+
+func (row profilePhotoMutationErrorRow) Scan(...any) error { return row.err }
+
+func (conn *profilePhotoMutationConn) available() (PoolConn, error) {
+	if conn == nil || conn.PoolConn == nil {
+		return nil, errProfilePhotoMutationConnReleased
+	}
+	return conn.PoolConn, nil
+}
+
+func (conn *profilePhotoMutationConn) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
+	base, err := conn.available()
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	return base.Exec(ctx, query, args...)
+}
+
+func (conn *profilePhotoMutationConn) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
+	base, err := conn.available()
+	if err != nil {
+		return nil, err
+	}
+	return base.Query(ctx, query, args...)
+}
+
+func (conn *profilePhotoMutationConn) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	base, err := conn.available()
+	if err != nil {
+		return profilePhotoMutationErrorRow{err: err}
+	}
+	return base.QueryRow(ctx, query, args...)
+}
+
+func (conn *profilePhotoMutationConn) Begin(ctx context.Context) (Tx, error) {
+	base, err := conn.available()
+	if err != nil {
+		return nil, err
+	}
+	return base.Begin(ctx)
+}
+
+func (conn *profilePhotoMutationConn) BeginTx(ctx context.Context, options pgx.TxOptions) (Tx, error) {
+	base, err := conn.available()
+	if err != nil {
+		return nil, err
+	}
+	return base.BeginTx(ctx, options)
+}
+
+func (conn *profilePhotoMutationConn) Conn() *pgx.Conn {
+	base, err := conn.available()
+	if err != nil {
+		return nil
+	}
+	return base.Conn()
+}
+
+func (conn *profilePhotoMutationConn) Hijack() *pgx.Conn {
+	base, err := conn.available()
+	if err != nil {
+		return nil
+	}
+	return base.Hijack()
+}
+
 func (conn *profilePhotoMutationConn) Release() {
 	conn.releaseOne.Do(func() {
 		base := conn.PoolConn
@@ -188,10 +258,7 @@ func (conn *profilePhotoMutationConn) Release() {
 			return
 		}
 
-		var releaseLocksErr error
-		if releaser, ok := conn.locker.(interface{ ReleaseSessionLocks(DBTX) error }); ok {
-			releaseLocksErr = releaser.ReleaseSessionLocks(base)
-		}
+		releaseLocksErr := conn.locker.ReleaseSessionLocks(base)
 		raw := base.Hijack()
 		if raw == nil {
 			base.Release()

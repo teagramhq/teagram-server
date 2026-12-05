@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	sqlite3 "github.com/ncruces/go-sqlite3"
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
 
@@ -355,6 +357,86 @@ func TestWriteClosureRejectsNestedWritePromptly(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("complete outer write: %v", err)
+	}
+}
+
+func TestWriteClosureContextIsNoLongerNestedAfterClosureReturns(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "nested-write-context-scope.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nested_write_context_scope (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create nested-write table: %v", err)
+	}
+
+	var closureCtx context.Context
+	if err := db.WithWriteTx(ctx, func(writeCtx context.Context, tx *Tx) error {
+		//nolint:fatcontext // Retaining the closure context verifies its scope closes after return.
+		closureCtx = writeCtx
+		_, err := tx.ExecContext(writeCtx, `INSERT INTO nested_write_context_scope (id) VALUES (1)`)
+		return err
+	}); err != nil {
+		t.Fatalf("complete write closure: %v", err)
+	}
+	if _, err := db.ExecContext(closureCtx, `INSERT INTO nested_write_context_scope (id) VALUES (2)`); err != nil {
+		t.Fatalf("write with the returned closure context: %v", err)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM nested_write_context_scope`).Scan(&count); err != nil {
+		t.Fatalf("count nested-write rows: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("nested-write rows = %d, want 2", count)
+	}
+}
+
+func TestWriteCommandDuringOpenRowsReturnsErrorWithoutTruncatingRows(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "write-with-open-rows.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	tx, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin write transaction: %v", err)
+	}
+	cleanupWriteTx(t, tx)
+	rows, err := tx.QueryContext(ctx, `SELECT 1 UNION ALL SELECT 2`)
+	if err != nil {
+		t.Fatalf("query rows: %v", err)
+	}
+	if !rows.Next() {
+		t.Fatalf("first row missing: %v", rows.Err())
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE should_not_run (id INTEGER)`); err == nil {
+		t.Fatal("ExecContext during open rows succeeded")
+	}
+	if !rows.Next() {
+		t.Fatalf("second row was truncated by ExecContext: %v", rows.Err())
+	}
+	if rows.Next() {
+		t.Fatal("query returned more than two rows")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read query rows: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close query rows: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit after rows closed: %v", err)
 	}
 }
 
@@ -1786,7 +1868,7 @@ func TestContextRollbackErrorSurvivesConcurrentFinish(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := &DB{writer: pool, reader: pool}
-	tx := &Tx{tx: sqlTx, ctx: ctx, recordError: db.recordResourceError}
+	tx := &Tx{backend: &sqlTxBackend{tx: sqlTx}, ctx: ctx, recordError: db.recordResourceError}
 
 	cancel()
 	rollbackDone := make(chan struct{})
@@ -1852,8 +1934,8 @@ func TestCanceledCommitRecordsOwnedRollbackErrorBeforeUnlock(t *testing.T) {
 	var tx *Tx
 	rollbackRecordedWhileLocked := make(chan bool, 1)
 	tx = &Tx{
-		tx:  sqlTx,
-		ctx: ctx,
+		backend: &sqlTxBackend{tx: sqlTx},
+		ctx:     ctx,
 		recordError: func(err error) {
 			if errors.Is(err, rollbackErr) {
 				if tx.contextMu.TryLock() {
@@ -2025,8 +2107,13 @@ func TestCanceledSeparateCommitContextReleasesWriter(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("blocking writer command did not start")
 	}
-	for range cap(tx.group.commands) {
-		tx.group.commands <- groupedCommand{
+	backend, ok := tx.backend.(groupedTxBackend)
+	if !ok {
+		t.Fatal("write transaction is not using the grouped backend")
+	}
+	group := backend.tx
+	for range cap(group.commands) {
+		group.commands <- groupedCommand{
 			kind: groupedExec, ctx: context.Background(), query: "NOOP", result: make(chan groupedResult, 1),
 		}
 	}
@@ -2073,42 +2160,191 @@ func TestCanceledSeparateCommitContextReleasesWriter(t *testing.T) {
 	}
 }
 
-func TestGroupedCommitIgnoresConnectionCloseErrorAfterCommit(t *testing.T) {
-	h, err := Open(filepath.Join(t.TempDir(), "committed-close-error.db"), testKey(), Options{})
+func TestCanceledActiveStatementOnlyRollsBackItsCaller(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "canceled-active-statement.db"), testKey(), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { closeTestDB(t, h) })
 	if err := h.writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	closeErr := errors.New("test connection close failed")
-	h.writer = sql.OpenDB(&connCloseErrorConnector{closeErr: closeErr})
+
+	firstBlockStarted := make(chan struct{})
+	firstRelease := make(chan struct{})
+	secondBlockStarted := make(chan struct{})
+	secondRelease := make(chan struct{})
+	var releaseFirstOnce, releaseSecondOnce sync.Once
+	releaseFirst := func() { releaseFirstOnce.Do(func() { close(firstRelease) }) }
+	releaseSecond := func() { releaseSecondOnce.Do(func() { close(secondRelease) }) }
+	defer releaseFirst()
+	defer releaseSecond()
+	connector := &blockingExecConnector{
+		blocks: map[string]blockingExec{
+			"BLOCK_FIRST":  {started: firstBlockStarted, release: firstRelease},
+			"BLOCK_SECOND": {started: secondBlockStarted, release: secondRelease, cancelErr: sqlite3.INTERRUPT},
+		},
+	}
+	h.writer = sql.OpenDB(connector)
 	h.writer.SetMaxOpenConns(1)
 	h.serverAdminGuard = false
-	closed := false
+
+	first, err := h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin first caller: %v", err)
+	}
+	cleanupWriteTx(t, first)
+	firstExecDone := make(chan error, 1)
+	go func() {
+		_, err := first.ExecContext(context.Background(), "BLOCK_FIRST")
+		firstExecDone <- err
+	}()
+	select {
+	case <-firstBlockStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first caller did not reach the blocking driver")
+	}
+
+	secondStarted := make(chan struct{})
+	secondResult := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	secondResultRead := false
 	t.Cleanup(func() {
-		if closed {
-			return
+		releaseFirst()
+		releaseSecond()
+		if err := first.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("rollback first caller during cleanup: %v", err)
 		}
-		if err := h.Close(); err != nil {
-			t.Errorf("close test database: %v", err)
+		h.writerGroup.close()
+		if !secondResultRead {
+			select {
+			case result := <-secondResult:
+				if result.tx != nil {
+					if err := result.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+						t.Errorf("rollback second caller during cleanup: %v", err)
+					}
+				}
+			case <-time.After(time.Second):
+				t.Error("second begin did not finish during cleanup")
+			}
 		}
 	})
+	go func() {
+		tx, err := h.BeginWriteTx(context.Background())
+		secondStarted <- struct{}{}
+		secondResult <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	waitForQueuedWriteCount(t, h.writerGroup, 1)
+	thirdResult := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	thirdResultRead := false
+	t.Cleanup(func() {
+		if !thirdResultRead {
+			select {
+			case result := <-thirdResult:
+				if result.tx != nil {
+					if err := result.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+						t.Errorf("rollback third caller during cleanup: %v", err)
+					}
+				}
+			case <-time.After(time.Second):
+				t.Error("third begin did not finish during cleanup")
+			}
+		}
+	})
+	go func() {
+		tx, err := h.BeginWriteTx(context.Background())
+		thirdResult <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	waitForQueuedWriteCount(t, h.writerGroup, 2)
+	releaseFirst()
+	if err := <-firstExecDone; err != nil {
+		t.Fatalf("first caller blocking statement: %v", err)
+	}
+	firstCommit := make(chan error, 1)
+	go func() { firstCommit <- first.Commit() }()
+	<-secondStarted
+	second := <-secondResult
+	secondResultRead = true
+	if second.err != nil {
+		t.Fatalf("begin second caller: %v", second.err)
+	}
+	cleanupWriteTx(t, second.tx)
 
-	tx, err := h.BeginWriteTx(context.Background())
-	if err != nil {
-		t.Fatalf("begin grouped write: %v", err)
+	statementCtx, cancelStatement := context.WithCancel(context.Background())
+	statementDone := make(chan error, 1)
+	go func() {
+		_, err := second.tx.ExecContext(statementCtx, "BLOCK_SECOND")
+		statementDone <- err
+	}()
+	select {
+	case <-secondBlockStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("active statement did not reach the blocking driver")
 	}
-	if _, err := tx.ExecContext(context.Background(), "NOOP"); err != nil {
-		t.Fatalf("execute grouped write: %v", err)
+	cancelStatement()
+	select {
+	case err := <-statementDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("active statement error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled active statement did not return promptly")
 	}
-	if err := tx.Commit(); err != nil {
-		t.Fatalf("committed caller received a connection close error: %v", err)
+	releaseSecond()
+	third := <-thirdResult
+	thirdResultRead = true
+	if third.err != nil {
+		t.Fatalf("begin third caller after active cancellation: %v", third.err)
 	}
-	err = h.Close()
-	closed = true
-	if !errors.Is(err, closeErr) {
-		t.Fatalf("database close error = %v, want recorded %v", err, closeErr)
+	cleanupWriteTx(t, third.tx)
+	if _, err := third.tx.ExecContext(context.Background(), "THIRD"); err != nil {
+		t.Fatalf("write third caller: %v", err)
+	}
+	thirdCommit := make(chan error, 1)
+	go func() { thirdCommit <- third.tx.Commit() }()
+	if err := <-firstCommit; err != nil {
+		t.Fatalf("first caller after sibling cancellation: %v", err)
+	}
+	if err := <-thirdCommit; err != nil {
+		t.Fatalf("third caller after sibling cancellation: %v", err)
+	}
+
+	connector.mu.Lock()
+	queries := append([]string(nil), connector.queries...)
+	connector.mu.Unlock()
+	commits, rollbacks := 0, 0
+	for _, query := range queries {
+		if strings.EqualFold(strings.TrimSpace(query), "COMMIT") {
+			commits++
+		}
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "ROLLBACK TO ") {
+			rollbacks++
+		}
+	}
+	if commits != 1 || rollbacks != 1 {
+		t.Fatalf("writer commands have COMMIT=%d, ROLLBACK TO=%d; want one batch commit and one caller rollback: %v", commits, rollbacks, queries)
+	}
+}
+
+func waitForQueuedWriteCount(t *testing.T, group *groupedWrite, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(group.queue) < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("queued writes = %d, want at least %d", len(group.queue), want)
+		}
+		runtime.Gosched()
 	}
 }
 
@@ -3010,34 +3246,16 @@ type blockingExecConnector struct {
 	blockQuery  string
 	execStarted chan<- struct{}
 	releaseExec <-chan struct{}
+	cancelErr   error
+	blocks      map[string]blockingExec
+	mu          sync.Mutex
+	queries     []string
 }
 
-type connCloseErrorConnector struct{ closeErr error }
-
-func (connector *connCloseErrorConnector) Connect(context.Context) (driver.Conn, error) {
-	return &connCloseErrorConn{connector: connector}, nil
-}
-
-func (connector *connCloseErrorConnector) Driver() driver.Driver { return connector }
-
-func (connector *connCloseErrorConnector) Open(string) (driver.Conn, error) {
-	return connector.Connect(context.Background())
-}
-
-type connCloseErrorConn struct{ connector *connCloseErrorConnector }
-
-func (*connCloseErrorConn) Prepare(string) (driver.Stmt, error) {
-	return nil, errors.New("prepare is not supported")
-}
-
-func (conn *connCloseErrorConn) Close() error { return conn.connector.closeErr }
-
-func (*connCloseErrorConn) Begin() (driver.Tx, error) {
-	return nil, errors.New("transaction API is not supported")
-}
-
-func (*connCloseErrorConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
-	return driver.RowsAffected(1), nil
+type blockingExec struct {
+	started   chan<- struct{}
+	release   <-chan struct{}
+	cancelErr error
 }
 
 func (connector *blockingExecConnector) Connect(context.Context) (driver.Conn, error) {
@@ -3069,11 +3287,29 @@ func (conn *blockingExecConn) Begin() (driver.Tx, error) {
 }
 
 func (conn *blockingExecConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
-	if strings.EqualFold(strings.TrimSpace(query), conn.connector.blockQuery) {
+	queryKey := strings.ToUpper(strings.TrimSpace(query))
+	conn.connector.mu.Lock()
+	conn.connector.queries = append(conn.connector.queries, query)
+	block, hasBlock := conn.connector.blocks[queryKey]
+	conn.connector.mu.Unlock()
+	if hasBlock {
+		close(block.started)
+		select {
+		case <-block.release:
+		case <-ctx.Done():
+			if block.cancelErr != nil {
+				return nil, block.cancelErr
+			}
+			return nil, ctx.Err()
+		}
+	} else if strings.EqualFold(strings.TrimSpace(query), conn.connector.blockQuery) {
 		close(conn.connector.execStarted)
 		select {
 		case <-conn.connector.releaseExec:
 		case <-ctx.Done():
+			if conn.connector.cancelErr != nil {
+				return nil, conn.connector.cancelErr
+			}
 			return nil, ctx.Err()
 		}
 	}

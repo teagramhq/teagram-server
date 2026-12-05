@@ -107,23 +107,95 @@ type Row struct {
 
 // Tx wraps a writer or reader transaction and tracks its lifetime for DB.Close.
 type Tx struct {
+	backend     txBackend
+	conn        *sql.Conn
+	ctx         context.Context
+	release     func()
+	recordError func(error)
+	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
+	stopContext func() bool
+	releaseOnce sync.Once
+}
+
+type txBackend interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*Rows, error)
+	Commit(context.Context, context.Context, func()) error
+	Rollback() error
+	OnFinish(func()) bool
+	IsWriteTransaction() bool
+}
+
+type sqlTxBackend struct {
 	tx               *sql.Tx
-	group            *groupedTx
-	conn             *sql.Conn
-	ctx              context.Context
 	writer           bool
 	serverAdminGuard bool
-	release          func()
 	recordError      func(error)
-	contextMu        sync.Mutex // protects stopContext and serializes terminal transaction calls.
-	stopContext      func() bool
-	releaseOnce      sync.Once
 }
+
+func (backend *sqlTxBackend) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return backend.tx.ExecContext(ctx, query, args...)
+}
+
+func (backend *sqlTxBackend) QueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
+	rows, err := backend.tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		result := &Rows{rows: rows, queryContext: ctx, snapshotRowsErr: backend.writer, recordError: backend.recordError}
+		return nil, errors.Join(err, result.Close())
+	}
+	return &Rows{rows: rows, queryContext: ctx, snapshotRowsErr: backend.writer, recordError: backend.recordError}, nil
+}
+
+func (backend *sqlTxBackend) Commit(_ context.Context, txCtx context.Context, hook func()) error {
+	if backend.serverAdminGuard {
+		if err := validateServerAdministrationGuard(context.WithoutCancel(txCtx), backend.tx); err != nil {
+			return errors.Join(err, backend.tx.Rollback())
+		}
+	}
+	err := backend.tx.Commit()
+	if err == nil && hook != nil {
+		hook()
+	}
+	return err
+}
+
+func (backend *sqlTxBackend) Rollback() error { return backend.tx.Rollback() }
+
+func (*sqlTxBackend) OnFinish(func()) bool             { return false }
+func (backend *sqlTxBackend) IsWriteTransaction() bool { return backend.writer }
+
+type groupedTxBackend struct{ tx *groupedTx }
+
+func (backend groupedTxBackend) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return backend.tx.exec(ctx, query, args...)
+}
+
+func (backend groupedTxBackend) QueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
+	return backend.tx.query(ctx, query, args...)
+}
+
+func (backend groupedTxBackend) Commit(ctx, _ context.Context, hook func()) error {
+	return backend.tx.commit(ctx, hook)
+}
+
+func (backend groupedTxBackend) Rollback() error           { return backend.tx.rollback() }
+func (backend groupedTxBackend) OnFinish(hook func()) bool { return backend.tx.onFinish(hook) }
+func (groupedTxBackend) IsWriteTransaction() bool          { return true }
 
 // IsSQLiteWriteTransaction marks transactions that hold a writer slot so
 // session locks can reject acquisition after entering the serialized writer.
 func (tx *Tx) IsSQLiteWriteTransaction() bool {
-	return tx != nil && (tx.writer || tx.group != nil)
+	return tx != nil && tx.backend != nil && tx.backend.IsWriteTransaction()
+}
+
+// OnFinish registers a hook for the end of this caller's savepoint lifecycle.
+// The grouped writer invokes it only after that caller can no longer affect the
+// batch; ordinary transactions have no deferred finish point.
+func (tx *Tx) OnFinish(hook func()) bool {
+	return tx != nil && tx.backend != nil && tx.backend.OnFinish(hook)
 }
 
 // Open opens the encrypted database, verifies its format, and applies embedded migrations.
@@ -283,8 +355,7 @@ func (db *DB) BeginWriteTx(ctx context.Context) (*Tx, error) {
 			return nil, err
 		}
 		result := &Tx{
-			ctx: ctx, writer: true, serverAdminGuard: db.serverAdminGuard,
-			group: groupTx, release: db.releaseResource,
+			ctx: ctx, backend: groupedTxBackend{tx: groupTx}, release: db.releaseResource,
 		}
 		result.contextMu.Lock()
 		result.stopContext = context.AfterFunc(ctx, result.rollbackFromContext)
@@ -310,10 +381,21 @@ func (db *DB) WithWriteTx(ctx context.Context, fn func(context.Context, *Tx) err
 		return err
 	}
 	writeCtx := ctx
+	var scope *writeContextScope
 	if db.writerGroup != nil {
-		writeCtx = context.WithValue(ctx, writeContextKey{}, db.writerGroup)
+		scope = &writeContextScope{}
+		scope.active.Store(true)
+		writeCtx = context.WithValue(ctx, writeContextKey{}, scope)
 	}
-	closureErr := fn(writeCtx, tx)
+	var closureErr error
+	if scope == nil {
+		closureErr = fn(writeCtx, tx)
+	} else {
+		func() {
+			defer scope.active.Store(false)
+			closureErr = fn(writeCtx, tx)
+		}()
+	}
 	if closureErr != nil {
 		rollbackErr := tx.Rollback()
 		return errors.Join(closureErr, rollbackErr)
@@ -377,10 +459,12 @@ func (db *DB) beginTx(ctx context.Context, pool *sql.DB) (*Tx, error) {
 		return nil, errors.Join(err, closeErr)
 	}
 	result := &Tx{
-		tx: tx, conn: conn, ctx: ctx,
-		writer:           pool == db.writer,
-		serverAdminGuard: pool == db.writer && db.serverAdminGuard,
-		release:          db.releaseResource, recordError: db.recordResourceError,
+		backend: &sqlTxBackend{
+			tx: tx, writer: pool == db.writer,
+			serverAdminGuard: pool == db.writer && db.serverAdminGuard,
+			recordError:      db.recordResourceError,
+		},
+		conn: conn, ctx: ctx, release: db.releaseResource, recordError: db.recordResourceError,
 	}
 	result.contextMu.Lock()
 	result.stopContext = context.AfterFunc(ctx, result.rollbackFromContext)
@@ -696,10 +780,10 @@ func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.R
 	if err != nil {
 		return nil, err
 	}
-	if tx.group != nil {
-		return tx.group.exec(ctx, query, converted...)
+	if tx == nil || tx.backend == nil {
+		return nil, sql.ErrTxDone
 	}
-	return tx.tx.ExecContext(ctx, query, converted...)
+	return tx.backend.ExecContext(ctx, query, converted...)
 }
 
 // QueryContext executes a query within the transaction.
@@ -708,19 +792,10 @@ func (tx *Tx) QueryContext(ctx context.Context, query string, args ...any) (*Row
 	if err != nil {
 		return nil, err
 	}
-	if tx.group != nil {
-		return tx.group.query(ctx, query, converted...)
+	if tx == nil || tx.backend == nil {
+		return nil, sql.ErrTxDone
 	}
-	rows, err := tx.tx.QueryContext(ctx, query, converted...)
-	if err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		result := &Rows{rows: rows, queryContext: ctx, snapshotRowsErr: tx.writer, recordError: tx.recordError}
-		closeErr := result.Close()
-		return nil, errors.Join(err, closeErr)
-	}
-	return &Rows{rows: rows, queryContext: ctx, snapshotRowsErr: tx.writer, recordError: tx.recordError}, nil
+	return tx.backend.QueryContext(ctx, query, converted...)
 }
 
 // QueryRowContext executes a single-row query within the transaction.
@@ -736,22 +811,15 @@ func (tx *Tx) Commit() error {
 // CommitWithPostCommitHook runs hook only after the whole writer batch commits.
 // Hooks from one group run in the same order as their caller savepoints.
 func (tx *Tx) CommitWithPostCommitHook(ctx context.Context, hook func()) error {
-	if tx == nil || tx.tx == nil {
-		if tx == nil || tx.group == nil {
-			return sql.ErrTxDone
-		}
+	if tx == nil || tx.backend == nil {
+		return sql.ErrTxDone
 	}
 	if ctx == nil {
 		return errors.New("sqlite: commit context is nil")
 	}
 	tx.contextMu.Lock()
 	if err := tx.ctx.Err(); err != nil {
-		var rollbackErr error
-		if tx.group != nil {
-			rollbackErr = tx.group.rollback()
-		} else {
-			rollbackErr = tx.tx.Rollback()
-		}
+		rollbackErr := tx.backend.Rollback()
 		if tx.recordError != nil {
 			tx.recordError(rollbackErr)
 		}
@@ -759,31 +827,10 @@ func (tx *Tx) CommitWithPostCommitHook(ctx context.Context, hook func()) error {
 		tx.finish(nil)
 		return err
 	}
-	if tx.group != nil {
-		err := tx.group.commit(ctx, hook)
-		tx.contextMu.Unlock()
-		tx.finish(nil)
-		return err
-	}
-	if tx.serverAdminGuard {
-		if err := tx.validateServerAdministrationGuard(context.WithoutCancel(tx.ctx)); err != nil {
-			rollbackErr := tx.tx.Rollback()
-			tx.contextMu.Unlock()
-			tx.finish(nil)
-			return errors.Join(err, rollbackErr)
-		}
-	}
-	err := tx.tx.Commit()
+	err := tx.backend.Commit(ctx, tx.ctx, hook)
 	tx.contextMu.Unlock()
 	tx.finish(nil)
-	if err == nil && hook != nil {
-		hook()
-	}
 	return err
-}
-
-func (tx *Tx) validateServerAdministrationGuard(ctx context.Context) error {
-	return validateServerAdministrationGuard(ctx, tx.tx)
 }
 
 type serverAdministrationTx interface {
@@ -823,32 +870,22 @@ func validateServerAdministrationGuard(ctx context.Context, tx serverAdministrat
 
 // Rollback rolls back the transaction and releases its database lifetime reference.
 func (tx *Tx) Rollback() error {
-	if tx == nil || (tx.tx == nil && tx.group == nil) {
+	if tx == nil || tx.backend == nil {
 		return sql.ErrTxDone
 	}
 	tx.contextMu.Lock()
-	var err error
-	if tx.group != nil {
-		err = tx.group.rollback()
-	} else {
-		err = tx.tx.Rollback()
-	}
+	err := tx.backend.Rollback()
 	tx.contextMu.Unlock()
 	tx.finish(nil)
 	return err
 }
 
 func (tx *Tx) rollbackFromContext() {
-	if tx == nil || (tx.tx == nil && tx.group == nil) {
+	if tx == nil || tx.backend == nil {
 		return
 	}
 	tx.contextMu.Lock()
-	var err error
-	if tx.group != nil {
-		err = tx.group.rollback()
-	} else {
-		err = tx.tx.Rollback()
-	}
+	err := tx.backend.Rollback()
 	// Record before unlocking because another terminal call can win releaseOnce.
 	if tx.recordError != nil {
 		tx.recordError(err)

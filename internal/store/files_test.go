@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -292,7 +294,8 @@ func TestMediaErasureSkipsClaimedAssembly(t *testing.T) {
 // the slot is released before that cleanup path can finish.
 func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 	t.Parallel()
-	s := openAssemblyStore(t, 4)
+	var logOutput bytes.Buffer
+	s := openAssemblyStore(t, 4, store.WithLogger(slog.New(slog.NewTextHandler(&logOutput, nil))))
 	ctx := context.Background()
 	firstUser := mustUser(t, s, "+15559100027")
 	secondUser := mustUser(t, s, "+15559100028")
@@ -301,6 +304,7 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 	unlockFinished := make(chan struct{})
 	var unlockCalls atomic.Int32
 	var discardedWhileUnlocking atomic.Bool
+	var unlockedKey atomic.Int64
 	store.SetAssemblyClaimDiscardHook(s, func() {
 		select {
 		case <-unlockFinished:
@@ -311,6 +315,7 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 	defer store.SetAssemblyClaimDiscardHook(s, nil)
 	store.SetAssemblyClaimUnlockHook(s, func(ctx context.Context, conn store.DBTX, key int64) (bool, error) {
 		if unlockCalls.Add(1) == 1 {
+			unlockedKey.Store(key)
 			close(unlockStarted)
 			queryCtx, cancel := context.WithTimeout(context.Background(), 1100*time.Millisecond)
 			defer cancel()
@@ -324,12 +329,16 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 	})
 	defer store.SetAssemblyClaimUnlockHook(s, nil)
 
-	firstDone := make(chan error, 1)
+	type assemblyResult struct {
+		file store.File
+		err  error
+	}
+	firstDone := make(chan assemblyResult, 1)
 	go func() {
-		_, err := s.AllocateAndCompleteFile(ctx, firstUser.ID, 1, "application/octet-stream", "first.bin", bigQuota, nil, func(store.File) error {
+		file, err := s.AllocateAndCompleteFile(ctx, firstUser.ID, 1, "application/octet-stream", "first.bin", bigQuota, nil, func(store.File) error {
 			return nil
 		})
-		firstDone <- err
+		firstDone <- assemblyResult{file: file, err: err}
 	}()
 	select {
 	case <-unlockStarted:
@@ -355,9 +364,12 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 	}
 
 	select {
-	case err := <-firstDone:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("first assembly unlock result = %v, want deadline exceeded", err)
+	case result := <-firstDone:
+		if result.err != nil {
+			t.Fatalf("first assembly after unlock timeout: %v", result.err)
+		}
+		if result.file.ID == 0 {
+			t.Fatal("first assembly returned a zero file after unlock timeout")
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("first assembly remained blocked in claim cleanup")
@@ -372,6 +384,12 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("second assembly did not finish after the slot was released")
+	}
+	logged := logOutput.String()
+	if !strings.Contains(logged, "file assembly claim release failed after successful upload") ||
+		!strings.Contains(logged, "lock_key="+strconv.FormatInt(unlockedKey.Load(), 10)) ||
+		!strings.Contains(logged, "owner_id="+strconv.FormatInt(firstUser.ID, 10)) {
+		t.Fatalf("successful upload cleanup warning = %q; want lock key and owner", logged)
 	}
 }
 

@@ -189,10 +189,11 @@ func TestOpenRefusesPoolWithoutAssemblyHeadroom(t *testing.T) {
 	}
 }
 
-func openAssemblyStore(t *testing.T, maxConns int) *store.Store {
+func openAssemblyStore(t *testing.T, maxConns int, options ...store.Option) *store.Store {
 	t.Helper()
 	dsn := pgtest.DSN(t) + fmt.Sprintf("&pool_max_conns=%d", maxConns)
-	s, err := store.Open(context.Background(), dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
+	storeOptions := append([]store.Option{store.WithBlobStore(testBlobs(t))}, options...)
+	s, err := store.Open(context.Background(), dsn, pgtest.EncKey(), storeOptions...)
 	if err != nil {
 		t.Fatalf("open with pool_max_conns=%d: %v", maxConns, err)
 	}

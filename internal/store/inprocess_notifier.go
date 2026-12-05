@@ -21,6 +21,7 @@ type InProcessNotifier struct {
 	nextID   uint64
 	subs     map[uint64]*inProcessSubscription
 	dropped  atomic.Uint64
+	log      *slog.Logger
 }
 
 type inProcessSubscription struct {
@@ -30,11 +31,14 @@ type inProcessSubscription struct {
 
 // NewInProcessNotifier creates a notifier with a bounded queue per listener.
 // A nonpositive capacity selects the default queue size.
-func NewInProcessNotifier(capacity int) *InProcessNotifier {
+func NewInProcessNotifier(capacity int, logger *slog.Logger) *InProcessNotifier {
 	if capacity <= 0 {
 		capacity = defaultInProcessNotificationQueue
 	}
-	return &InProcessNotifier{capacity: capacity, subs: make(map[uint64]*inProcessSubscription)}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &InProcessNotifier{capacity: capacity, subs: make(map[uint64]*inProcessSubscription), log: logger}
 }
 
 func (n *InProcessNotifier) Notify(ctx context.Context, channel, payload string) error {
@@ -59,7 +63,7 @@ func (n *InProcessNotifier) Notify(ctx context.Context, channel, payload string)
 		default:
 			dropped := n.dropped.Add(1)
 			if dropped&(dropped-1) == 0 {
-				slog.Default().Warn("in-process notification queue full", "channel", channel, "dropped", dropped)
+				n.log.Warn("in-process notification queue full", "channel", channel, "dropped", dropped)
 			}
 		}
 	}

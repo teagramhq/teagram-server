@@ -14,7 +14,7 @@ import (
 
 func TestInProcessNotifierKeepsSubscribedPayloadOrder(t *testing.T) {
 	ctx := context.Background()
-	notifier := store.NewInProcessNotifier(4)
+	notifier := store.NewInProcessNotifier(4, slog.Default())
 	listener, err := notifier.Listen(ctx, "", []string{store.ChannelUpdates})
 	if err != nil {
 		t.Fatalf("listen for updates: %v", err)
@@ -47,7 +47,7 @@ func TestInProcessNotifierKeepsSubscribedPayloadOrder(t *testing.T) {
 
 func TestInProcessNotifierDropsOverflowForLaterPollRecovery(t *testing.T) {
 	ctx := context.Background()
-	notifier := store.NewInProcessNotifier(1)
+	notifier := store.NewInProcessNotifier(1, slog.Default())
 	listener, err := notifier.Listen(ctx, "", []string{store.ChannelUpdates})
 	if err != nil {
 		t.Fatalf("listen for updates: %v", err)
@@ -79,12 +79,8 @@ func TestInProcessNotifierDropsOverflowForLaterPollRecovery(t *testing.T) {
 
 func TestInProcessNotifierLogsRateLimitedQueueDrops(t *testing.T) {
 	var output bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&output, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-
 	ctx := context.Background()
-	notifier := store.NewInProcessNotifier(1)
+	notifier := store.NewInProcessNotifier(1, slog.New(slog.NewTextHandler(&output, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	listener, err := notifier.Listen(ctx, "", []string{store.ChannelUpdates})
 	if err != nil {
 		t.Fatalf("listen for updates: %v", err)

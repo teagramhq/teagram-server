@@ -453,8 +453,8 @@ func (s *Store) allocateAndCompleteFile(
 		}
 		if releaseErr := claim.release(); releaseErr != nil {
 			if err == nil {
-				file = File{}
-				err = releaseErr
+				s.log.Warn("file assembly claim release failed after successful upload",
+					"lock_key", fileAssemblyLockKey(file.ID), "owner_id", uploaderID, "file_id", file.ID, "err", releaseErr)
 				return
 			}
 			err = fmt.Errorf("%w; %w", err, releaseErr)
@@ -736,6 +736,7 @@ func (s *Store) cleanupUploadGrantCandidate(ctx context.Context, conn PoolConn, 
 // checked out until the blob Put and MarkFileStored commit finish.
 type fileAssemblyClaim struct {
 	conn        PoolConn
+	lockConn    PoolConn
 	locker      Locker
 	key         int64
 	held        bool
@@ -790,6 +791,7 @@ func (c *fileAssemblyClaim) tryAcquire(ctx context.Context, fileID int64) (bool,
 	if !acquired {
 		return false, nil
 	}
+	c.lockConn = c.conn
 	c.held = true
 	return true, nil
 }
@@ -810,7 +812,7 @@ func (c *fileAssemblyClaim) unlockCurrent(ctx context.Context) error {
 		return nil
 	}
 	key := c.key
-	released, err := c.lockerForUse().SessionUnlock(ctx, c.conn, key)
+	released, err := c.unlock(ctx)
 	if err != nil {
 		// A session advisory lock survives the failed query, so the session
 		// may still hold the claim and cannot go back to the pool.
@@ -830,19 +832,20 @@ type fileAssemblyUnlockResult struct {
 	err      error
 }
 
-func (c *fileAssemblyClaim) unlock(ctx context.Context, conn DBTX) (bool, error) {
-	if c.unlockHook != nil {
-		return c.unlockHook(ctx, conn, c.key)
+func (c *fileAssemblyClaim) unlock(ctx context.Context) (bool, error) {
+	if c.lockConn == nil {
+		return false, errors.New("file assembly claim: acquiring connection is nil")
 	}
-	return c.lockerForUse().SessionUnlock(ctx, conn, c.key)
+	if c.unlockHook != nil {
+		return c.unlockHook(ctx, c.lockConn, c.key)
+	}
+	return c.lockerForUse().SessionUnlock(ctx, c.lockConn, c.key)
 }
 
 func discardFileAssemblyConnectionWithLockers(conn PoolConn, lockers ...Locker) error {
 	var releaseErr error
 	for _, locker := range lockers {
-		if releaser, ok := locker.(interface{ ReleaseSessionLocks(DBTX) error }); ok {
-			releaseErr = errors.Join(releaseErr, releaser.ReleaseSessionLocks(conn))
-		}
+		releaseErr = errors.Join(releaseErr, locker.ReleaseSessionLocks(conn))
 	}
 	raw := conn.Hijack()
 	if raw == nil {
@@ -871,6 +874,7 @@ func (c *fileAssemblyClaim) release() error {
 		return nil
 	}
 	c.conn = nil
+	defer func() { c.lockConn = nil }()
 	if !c.held && !c.discard {
 		conn.Release()
 		return nil
@@ -885,9 +889,8 @@ func (c *fileAssemblyClaim) release() error {
 	unlockCtx, cancel := context.WithTimeout(context.Background(), assemblyClaimUnlockTimeout)
 	defer cancel()
 	result := make(chan fileAssemblyUnlockResult, 1)
-	lockedConn := conn
 	go func() {
-		released, err := c.unlock(unlockCtx, lockedConn)
+		released, err := c.unlock(unlockCtx)
 		result <- fileAssemblyUnlockResult{released: released, err: err}
 	}()
 

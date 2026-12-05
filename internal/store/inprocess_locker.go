@@ -18,16 +18,12 @@ type inProcessLockKey struct {
 	kind   uint8
 	first  int64
 	second int64
-}
-
-type inProcessSessionID struct {
-	typeOf reflect.Type
-	ptr    uintptr
+	text   string
 }
 
 type inProcessLockEntry struct {
 	available chan struct{}
-	owner     inProcessSessionID
+	owner     DBTX
 	depth     int
 	users     int
 }
@@ -37,14 +33,14 @@ type inProcessLockEntry struct {
 type InProcessLocker struct {
 	mu         sync.Mutex
 	locks      map[inProcessLockKey]*inProcessLockEntry
-	xactOwners map[inProcessSessionID]map[inProcessLockKey]int
+	xactOwners map[DBTX]map[inProcessLockKey]int
 }
 
 // NewInProcessLocker creates the session lock table for one store instance.
 func NewInProcessLocker() *InProcessLocker {
 	return &InProcessLocker{
 		locks:      make(map[inProcessLockKey]*inProcessLockEntry),
-		xactOwners: make(map[inProcessSessionID]map[inProcessLockKey]int),
+		xactOwners: make(map[DBTX]map[inProcessLockKey]int),
 	}
 }
 
@@ -72,9 +68,8 @@ func (*InProcessLocker) XactLockExtendedHash(ctx context.Context, _ Tx, _, _ str
 	return inProcessContextError(ctx)
 }
 
-func (*InProcessLocker) TryXactLockExtendedHash(ctx context.Context, _ Tx, _, _ string) (bool, error) {
-	err := inProcessContextError(ctx)
-	return err == nil, err
+func (locker *InProcessLocker) TryXactLockExtendedHash(ctx context.Context, tx Tx, prefix, value string) (bool, error) {
+	return locker.tryXactLock(ctx, tx, inProcessLockKey{kind: 3, text: prefix + value})
 }
 
 func (*InProcessLocker) XactLockSharedPair(ctx context.Context, _ Tx, _, _ int32) error {
@@ -104,53 +99,18 @@ func (locker *InProcessLocker) tryXactLock(ctx context.Context, tx Tx, key inPro
 	if err != nil {
 		return false, err
 	}
-
-	locker.mu.Lock()
-	defer locker.mu.Unlock()
-	if locker.locks == nil {
-		locker.locks = make(map[inProcessLockKey]*inProcessLockEntry)
-	}
-	entry := locker.locks[key]
-	if entry == nil {
-		entry = &inProcessLockEntry{available: make(chan struct{}, 1)}
-		entry.available <- struct{}{}
-		locker.locks[key] = entry
-	}
-	entry.users++
-	if entry.depth > 0 && entry.owner == owner {
-		entry.depth++
-	} else {
-		select {
-		case <-entry.available:
-			if err := ctx.Err(); err != nil {
-				entry.available <- struct{}{}
-				entry.users--
-				if entry.users == 0 && entry.depth == 0 && locker.locks[key] == entry {
-					delete(locker.locks, key)
-				}
-				return false, err
-			}
-			entry.owner = owner
-			entry.depth = 1
-		default:
-			entry.users--
-			if entry.users == 0 && entry.depth == 0 && locker.locks[key] == entry {
-				delete(locker.locks, key)
-			}
-			return false, nil
+	return locker.acquireOwned(ctx, owner, key, false, func() {
+		if locker.xactOwners == nil {
+			locker.xactOwners = make(map[DBTX]map[inProcessLockKey]int)
 		}
-	}
-	if locker.xactOwners == nil {
-		locker.xactOwners = make(map[inProcessSessionID]map[inProcessLockKey]int)
-	}
-	if locker.xactOwners[owner] == nil {
-		locker.xactOwners[owner] = make(map[inProcessLockKey]int)
-	}
-	locker.xactOwners[owner][key]++
-	return true, nil
+		if locker.xactOwners[owner] == nil {
+			locker.xactOwners[owner] = make(map[inProcessLockKey]int)
+		}
+		locker.xactOwners[owner][key]++
+	})
 }
 
-func (locker *InProcessLocker) releaseTransactionLocks(tx Tx) error {
+func (locker *InProcessLocker) ReleaseTransactionLocks(tx Tx) error {
 	if locker == nil {
 		return nil
 	}
@@ -161,19 +121,7 @@ func (locker *InProcessLocker) releaseTransactionLocks(tx Tx) error {
 	locker.mu.Lock()
 	defer locker.mu.Unlock()
 	for key, count := range locker.xactOwners[owner] {
-		entry := locker.locks[key]
-		if entry == nil || entry.owner != owner || count > entry.depth {
-			continue
-		}
-		entry.depth -= count
-		entry.users -= count
-		if entry.depth == 0 {
-			entry.owner = inProcessSessionID{}
-			entry.available <- struct{}{}
-		}
-		if entry.users == 0 {
-			delete(locker.locks, key)
-		}
+		locker.releaseOwnedLocked(key, owner, count)
 	}
 	delete(locker.xactOwners, owner)
 	return nil
@@ -208,13 +156,7 @@ func (locker *InProcessLocker) ReleaseSessionLocks(conn DBTX) error {
 		if entry.depth == 0 || entry.owner != owner {
 			continue
 		}
-		entry.users -= entry.depth
-		entry.depth = 0
-		entry.owner = inProcessSessionID{}
-		entry.available <- struct{}{}
-		if entry.users == 0 {
-			delete(locker.locks, key)
-		}
+		locker.releaseOwnedLocked(key, owner, entry.depth)
 	}
 	return nil
 }
@@ -236,20 +178,27 @@ func (locker *InProcessLocker) acquire(ctx context.Context, conn DBTX, key inPro
 	if err != nil {
 		return false, err
 	}
+	return locker.acquireOwned(ctx, owner, key, wait, nil)
+}
 
+func (locker *InProcessLocker) acquireOwned(ctx context.Context, owner DBTX, key inProcessLockKey, wait bool, acquired func()) (bool, error) {
+	if locker == nil {
+		return false, errors.New("store: in-process locker is nil")
+	}
+	if ctx == nil {
+		return false, errors.New("store: lock context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	locker.mu.Lock()
-	if locker.locks == nil {
-		locker.locks = make(map[inProcessLockKey]*inProcessLockEntry)
-	}
-	entry := locker.locks[key]
-	if entry == nil {
-		entry = &inProcessLockEntry{available: make(chan struct{}, 1)}
-		entry.available <- struct{}{}
-		locker.locks[key] = entry
-	}
+	entry := locker.entryLocked(key)
 	entry.users++
 	if entry.depth > 0 && entry.owner == owner {
 		entry.depth++
+		if acquired != nil {
+			acquired()
+		}
 		locker.mu.Unlock()
 		return true, nil
 	}
@@ -284,6 +233,9 @@ func (locker *InProcessLocker) acquire(ctx context.Context, conn DBTX, key inPro
 	locker.mu.Lock()
 	entry.owner = owner
 	entry.depth = 1
+	if acquired != nil {
+		acquired()
+	}
 	locker.mu.Unlock()
 	return true, nil
 }
@@ -291,6 +243,10 @@ func (locker *InProcessLocker) acquire(ctx context.Context, conn DBTX, key inPro
 func (locker *InProcessLocker) abandon(key inProcessLockKey, entry *inProcessLockEntry) {
 	locker.mu.Lock()
 	defer locker.mu.Unlock()
+	locker.abandonLocked(key, entry)
+}
+
+func (locker *InProcessLocker) abandonLocked(key inProcessLockKey, entry *inProcessLockEntry) {
 	entry.users--
 	if entry.users == 0 && entry.depth == 0 && locker.locks[key] == entry {
 		delete(locker.locks, key)
@@ -318,21 +274,43 @@ func (locker *InProcessLocker) release(ctx context.Context, conn DBTX, key inPro
 	if entry == nil || entry.depth == 0 || entry.owner != owner {
 		return false, nil
 	}
-	entry.depth--
-	entry.users--
+	locker.releaseOwnedLocked(key, owner, 1)
+	return true, nil
+}
+
+func (locker *InProcessLocker) entryLocked(key inProcessLockKey) *inProcessLockEntry {
+	if locker.locks == nil {
+		locker.locks = make(map[inProcessLockKey]*inProcessLockEntry)
+	}
+	entry := locker.locks[key]
+	if entry == nil {
+		entry = &inProcessLockEntry{available: make(chan struct{}, 1)}
+		entry.available <- struct{}{}
+		locker.locks[key] = entry
+	}
+	return entry
+}
+
+func (locker *InProcessLocker) releaseOwnedLocked(key inProcessLockKey, owner DBTX, count int) bool {
+	entry := locker.locks[key]
+	if entry == nil || entry.owner != owner || count <= 0 || count > entry.depth {
+		return false
+	}
+	entry.depth -= count
+	entry.users -= count
 	if entry.depth == 0 {
-		entry.owner = inProcessSessionID{}
+		entry.owner = nil
 		entry.available <- struct{}{}
 	}
 	if entry.users == 0 {
 		delete(locker.locks, key)
 	}
-	return true, nil
+	return true
 }
 
-func inProcessSession(conn DBTX) (inProcessSessionID, error) {
+func inProcessSession(conn DBTX) (DBTX, error) {
 	if conn == nil {
-		return inProcessSessionID{}, errors.New("store: session lock connection is nil")
+		return nil, errors.New("store: session lock connection is nil")
 	}
 	if session, ok := conn.(interface{ Conn() *pgx.Conn }); ok {
 		if raw := session.Conn(); raw != nil {
@@ -341,9 +319,12 @@ func inProcessSession(conn DBTX) (inProcessSessionID, error) {
 	}
 	value := reflect.ValueOf(conn)
 	if value.Kind() != reflect.Pointer || value.IsNil() {
-		return inProcessSessionID{}, fmt.Errorf("store: session lock connection %T is not a pointer", conn)
+		return nil, fmt.Errorf("store: session lock connection %T is not a pointer", conn)
 	}
-	return inProcessSessionID{typeOf: value.Type(), ptr: value.Pointer()}, nil
+	if !value.Type().Comparable() {
+		return nil, fmt.Errorf("store: session lock connection %T is not comparable", conn)
+	}
+	return conn, nil
 }
 
 func isWriteTransaction(conn DBTX) bool {
@@ -360,5 +341,7 @@ func inProcessContextError(ctx context.Context) error {
 	}
 	return ctx.Err()
 }
+
+func (*InProcessLocker) SessionLocksBeforeWrite() bool { return true }
 
 var _ Locker = (*InProcessLocker)(nil)
