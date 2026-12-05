@@ -29,7 +29,7 @@ spec:
             - "-port"
             - "8081"
             - "-web-upstream"
-            - "http://web:8080"
+            - "http://teagram-web:80"
             - "-landing-upstream"
             - "http://linklanding:8082"
           env:

@@ -242,6 +242,24 @@ func startupMethods() []startupMethod {
 			repeatable:     true,
 		},
 		{
+			name:           "ephemeral welcome messages with no hash",
+			request:        func() bin.Encoder { return &tg.EphemeralGetWelcomeMessagesRequest{Peer: &tg.InputPeerSelf{}, Hash: 0} },
+			response:       func() bin.Decoder { return &tg.EphemeralWelcomeMessagesBox{} },
+			responseTypeID: tg.EphemeralWelcomeMessagesTypeID,
+			assert:         assertEmptyEphemeralWelcomeMessages,
+			repeatable:     true,
+		},
+		{
+			name: "ephemeral welcome messages with a mismatched hash",
+			request: func() bin.Encoder {
+				return &tg.EphemeralGetWelcomeMessagesRequest{Peer: &tg.InputPeerSelf{}, Hash: 123}
+			},
+			response:       func() bin.Decoder { return &tg.EphemeralWelcomeMessagesBox{} },
+			responseTypeID: tg.EphemeralWelcomeMessagesTypeID,
+			assert:         assertEmptyEphemeralWelcomeMessages,
+			repeatable:     true,
+		},
+		{
 			name:           "contact signup notification",
 			request:        func() bin.Encoder { return &tg.AccountGetContactSignUpNotificationRequest{} },
 			responseTypeID: tg.BoolFalseTypeID,
@@ -418,6 +436,21 @@ func startupMethods() []startupMethod {
 	}
 }
 
+func assertEmptyEphemeralWelcomeMessages(t *testing.T, response bin.Decoder) {
+	t.Helper()
+	box, ok := response.(*tg.EphemeralWelcomeMessagesBox)
+	if !ok {
+		t.Fatalf("response = %T, want *tg.EphemeralWelcomeMessagesBox", response)
+	}
+	got, ok := box.WelcomeMessages.(*tg.EphemeralWelcomeMessages)
+	if !ok {
+		t.Fatalf("welcome messages = %T, want *tg.EphemeralWelcomeMessages", box.WelcomeMessages)
+	}
+	if got.Hash != 0 || len(got.Messages) != 0 {
+		t.Fatalf("welcome messages = hash %d with %d messages; want empty", got.Hash, len(got.Messages))
+	}
+}
+
 type startupDispatcherTransport struct {
 	mu   sync.Mutex
 	sent [][]byte
@@ -482,6 +515,29 @@ func dispatchStartup(t *testing.T, h mtproto.Handler, method startupMethod, user
 		t.Fatalf("dispatch %s: %v", method.name, err)
 	}
 	return transport.result(t, key, msgID)
+}
+
+func dispatchStartupError(t *testing.T, h mtproto.Handler, method startupMethod, userID int64) error {
+	t.Helper()
+	key := testKey()
+	var body bin.Buffer
+	if err := method.request().Encode(&body); err != nil {
+		t.Fatalf("encode %s request: %v", method.name, err)
+	}
+	return h.OnMessage(mtproto.NewTestConn(&startupDispatcherTransport{}, key), &mtproto.Request{
+		AuthKeyID: key.ID,
+		UserID:    userID,
+		MsgID:     int64(1 << 32),
+		Buf:       &body,
+		Ctx:       context.Background(),
+	})
+}
+
+type constructorOnlyRequest uint32
+
+func (r constructorOnlyRequest) Encode(b *bin.Buffer) error {
+	b.PutID(uint32(r))
+	return nil
 }
 
 func TestStartupMethodsThroughDispatcher(t *testing.T) {
@@ -551,6 +607,49 @@ func TestStartupMethodsThroughDispatcher(t *testing.T) {
 						t.Fatalf("rejection = %d %q, want 401 AUTH_KEY_UNREGISTERED", rpc.ErrorCode, rpc.ErrorMessage)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestOtherEphemeralMethodsRemainUnimplemented(t *testing.T) {
+	h := api.New(
+		nil,
+		2,
+		&tg.Config{},
+		slog.New(slog.DiscardHandler),
+		false,
+		1,
+		nil,
+		1,
+		pgtest.PeerDeriver(), pgtest.PhotoDeriver(),
+		config.RateLimitsConfig{},
+		config.RegistrationInvite,
+	)
+
+	for _, method := range []struct {
+		name string
+		id   uint32
+	}{
+		{name: "ephemeral.sendMessage", id: tg.EphemeralSendMessageRequestTypeID},
+		{name: "ephemeral.deleteMessage", id: tg.EphemeralDeleteMessageRequestTypeID},
+		{name: "ephemeral.reportMessage", id: tg.EphemeralReportMessageRequestTypeID},
+		{name: "ephemeral.getCallbackAnswer", id: tg.EphemeralGetCallbackAnswerRequestTypeID},
+		{name: "ephemeral.editMessage", id: tg.EphemeralEditMessageRequestTypeID},
+		{name: "ephemeral.deleteWelcomeMessage", id: tg.EphemeralDeleteWelcomeMessageRequestTypeID},
+		{name: "ephemeral.deleteAllWelcomeMessages", id: tg.EphemeralDeleteAllWelcomeMessagesRequestTypeID},
+	} {
+		t.Run(method.name, func(t *testing.T) {
+			request := startupMethod{
+				name: method.name,
+				request: func() bin.Encoder {
+					return constructorOnlyRequest(method.id)
+				},
+			}
+			err := dispatchStartupError(t, h, request, 1)
+			rpc := mustRPCError(t, err)
+			if rpc.Code != 400 || rpc.Message != "INPUT_METHOD_INVALID" {
+				t.Fatalf("rejection = %d %q, want 400 INPUT_METHOD_INVALID", rpc.Code, rpc.Message)
 			}
 		})
 	}
