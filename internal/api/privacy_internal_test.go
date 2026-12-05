@@ -144,6 +144,16 @@ func TestPrivacyMethodsRejectUnknownOrMissingKeys(t *testing.T) {
 	}
 }
 
+func TestPrivacyKeyDefinitionRejectsNilKeys(t *testing.T) {
+	t.Parallel()
+	var typedNil *tg.InputPrivacyKeyPhoneNumber
+	for _, key := range []tg.InputPrivacyKeyClass{nil, typedNil} {
+		if _, ok := privacyKeyDefinitionFor(key); ok {
+			t.Errorf("privacy key definition for %#v unexpectedly exists", key)
+		}
+	}
+}
+
 func readOnlyPrivacyKeyCases() []privacyKeyCase {
 	return []privacyKeyCase{
 		{name: "phone number", key: &tg.InputPrivacyKeyPhoneNumber{}, wantRule: "disallow all"},

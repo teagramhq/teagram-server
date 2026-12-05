@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 
 	"github.com/gotd/td/bin"
@@ -25,21 +26,21 @@ type privacyKeyDefinition struct {
 	settable bool
 }
 
-var privacyKeyDefinitions = map[tg.InputPrivacyKeyClass]privacyKeyDefinition{
-	&tg.InputPrivacyKeyStatusTimestamp{}:   {settable: true},
-	&tg.InputPrivacyKeyPhoneNumber{}:       {answer: privacyAnswerDisallowAll},
-	&tg.InputPrivacyKeyAddedByPhone{}:      {answer: privacyAnswerAllowAll},
-	&tg.InputPrivacyKeyProfilePhoto{}:      {answer: privacyAnswerAllowAll},
-	&tg.InputPrivacyKeyForwards{}:          {answer: privacyAnswerAllowAll},
-	&tg.InputPrivacyKeyChatInvite{}:        {answer: privacyAnswerAllowAll},
-	&tg.InputPrivacyKeyPhoneCall{}:         {answer: privacyAnswerAllowAll},
-	&tg.InputPrivacyKeyPhoneP2P{}:          {answer: privacyAnswerAllowAll},
-	&tg.InputPrivacyKeyVoiceMessages{}:     {answer: privacyAnswerAllowAll},
-	&tg.InputPrivacyKeyAbout{}:             {answer: privacyAnswerAllowAll},
-	&tg.InputPrivacyKeyBirthday{}:          {answer: privacyAnswerAllowAll},
-	&tg.InputPrivacyKeyStarGiftsAutoSave{}: {answer: privacyAnswerAllowAll},
-	&tg.InputPrivacyKeyNoPaidMessages{}:    {answer: privacyAnswerAllowAll},
-	&tg.InputPrivacyKeySavedMusic{}:        {answer: privacyAnswerAllowAll},
+var privacyKeyDefinitions = map[uint32]privacyKeyDefinition{
+	tg.InputPrivacyKeyStatusTimestampTypeID:   {settable: true},
+	tg.InputPrivacyKeyPhoneNumberTypeID:       {answer: privacyAnswerDisallowAll},
+	tg.InputPrivacyKeyAddedByPhoneTypeID:      {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyProfilePhotoTypeID:      {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyForwardsTypeID:          {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyChatInviteTypeID:        {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyPhoneCallTypeID:         {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyPhoneP2PTypeID:          {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyVoiceMessagesTypeID:     {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyAboutTypeID:             {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyBirthdayTypeID:          {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyStarGiftsAutoSaveTypeID: {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyNoPaidMessagesTypeID:    {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeySavedMusicTypeID:        {answer: privacyAnswerAllowAll},
 }
 
 func (h *handlers) handleGetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
@@ -53,7 +54,7 @@ func (h *handlers) handleGetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
 	if r.UserID == 0 {
 		return nil, errAuthKeyUnreg
 	}
-	definition, ok := privacyKeyDefinitions[req.Key]
+	definition, ok := privacyKeyDefinitionFor(req.Key)
 	if !ok {
 		return nil, errPrivacyKeyInvalid
 	}
@@ -88,7 +89,7 @@ func (h *handlers) handleSetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
 	if r.UserID == 0 {
 		return nil, errAuthKeyUnreg
 	}
-	definition, ok := privacyKeyDefinitions[req.Key]
+	definition, ok := privacyKeyDefinitionFor(req.Key)
 	if !ok || !definition.settable {
 		return nil, errPrivacyKeyInvalid
 	}
@@ -123,6 +124,18 @@ func (h *handlers) handleSetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
 		}
 	}
 	return h.lastSeenPrivacyRulesForOwner(r.Ctx, r.UserID)
+}
+
+func privacyKeyDefinitionFor(key tg.InputPrivacyKeyClass) (privacyKeyDefinition, bool) {
+	if key == nil {
+		return privacyKeyDefinition{}, false
+	}
+	value := reflect.ValueOf(key)
+	if value.Kind() != reflect.Pointer || value.IsNil() {
+		return privacyKeyDefinition{}, false
+	}
+	definition, ok := privacyKeyDefinitions[key.TypeID()]
+	return definition, ok
 }
 
 func decodePrivacyRequest(body *bin.Buffer, methodID uint32, decode func() error) error {
