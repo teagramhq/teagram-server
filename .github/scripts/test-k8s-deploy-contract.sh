@@ -466,9 +466,10 @@ proxy_pin_step="$(yq -r '.jobs."deploy-server".steps[] | select(.name == "Resolv
 [[ "$proxy_pin_step" == *'tailscale_proxy_image=$(yq -r'* &&
    "$proxy_pin_step" == *'echo "tailscale_proxy=$tailscale_proxy_image" >> "$GITHUB_OUTPUT"'* ]] ||
   fail 'production Deploy must derive the expected proxy image from its rendered manifest'
-grep --fixed-strings --quiet 'sudo incus exec teagram-k3s -- k3s kubectl rollout undo \' deploy/k8s/README.md &&
-  grep --fixed-strings --quiet 'statefulset/tailscale-proxy --namespace teagram' deploy/k8s/README.md ||
+if ! grep --fixed-strings --quiet 'sudo incus exec teagram-k3s -- k3s kubectl rollout undo' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'statefulset/tailscale-proxy --namespace teagram' deploy/k8s/README.md; then
   fail 'the proxy API outage recovery must use alpha-local K3s access'
+fi
 grep --fixed-strings --quiet 'Bot API clients must keep the write side open' deploy/k8s/README.md ||
   fail 'the tailnet Bot API limitation around TCP half-close must be documented'
 python3 .github/scripts/test-tailscale-serve-routes.py <<<"$serve_config" ||
