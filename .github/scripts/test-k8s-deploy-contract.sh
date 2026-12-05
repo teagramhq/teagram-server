@@ -439,11 +439,11 @@ require_no_match_status "$agent_host_status" 'the obsolete agent host name'
 
 cutover_commands="$(awk '/^```/ { in_code = !in_code; next } in_code { print }' <<< "$cutover")"
 unsafe_kubectl="$(awk '/kubectl/ &&
-  !/incus exec teagram-k3s -- k3s kubectl/ &&
+  !/incus exec( --disable-stdin)? teagram-k3s -- k3s kubectl/ &&
   !/k3s kubectl delete --raw=/ { print }' <<< "$cutover_commands")"
 [[ -z "$unsafe_kubectl" ]] || fail 'the cutover must not run kubectl on the agent host'
 if [[ "$cutover_commands" == *'k3s kubectl delete --raw='* &&
-   "$cutover_commands" != *'sudo incus exec teagram-k3s -- sh -c'* ]]; then
+   "$cutover_commands" != *'sudo incus exec --disable-stdin teagram-k3s -- sh -c'* ]]; then
   fail 'the raw Kubernetes delete must run inside teagram-k3s'
 fi
 case "$cutover_commands" in
@@ -507,10 +507,16 @@ if ! grep --fixed-strings --quiet 'get controllerrevision "$REVISION_NAME"' depl
 fi
 if ! grep --fixed-strings --quiet 'kubectl delete --raw="$2" --filename "$options_file"' deploy/k8s/README.md ||
    ! grep --fixed-strings --quiet 'preconditions":{"uid":"%s"}' deploy/k8s/README.md ||
-   ! grep --fixed-strings --quiet '.metadata.uid != $uid' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'CURRENT_POD_UID" = "$POD_UID' deploy/k8s/README.md ||
    ! grep --fixed-strings --quiet 'controller-revision-hash"] == $revision' deploy/k8s/README.md; then
   fail 'alpha-local stale Pod deletion must use a UID precondition and keep a restored replacement'
 fi
+if ! grep --fixed-strings --quiet 'sudo incus exec --disable-stdin teagram-k3s -- sh -c' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'sudo incus exec --disable-stdin teagram-k3s -- k3s kubectl' deploy/k8s/README.md; then
+  fail 'alpha-local recovery must keep both per-Pod Incus commands from consuming the loop input'
+fi
+grep --fixed-strings --quiet 'Pod delete failed; Pod %s is unchanged; stop recovery' deploy/k8s/README.md ||
+  fail 'alpha-local recovery must distinguish a failed delete of the unchanged Pod'
 if ! grep --fixed-strings --quiet 'Copy the block below once per `rollback=failed` marker' deploy/k8s/README.md ||
    ! grep --fixed-strings --quiet ': "${REVISION:?set from the rollback=failed marker}" || exit 1' deploy/k8s/README.md ||
    ! grep --fixed-strings --quiet ': "${REPLICAS:?set from the rollback=failed marker}" || exit 1' deploy/k8s/README.md ||

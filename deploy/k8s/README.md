@@ -765,7 +765,7 @@ case "$RESOURCE" in
         '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"%s"}}' \
         "$POD_UID")"
       DELETE_PATH="/api/v1/namespaces/teagram/pods/$POD"
-      if ! sudo incus exec teagram-k3s -- sh -c '
+      if ! sudo incus exec --disable-stdin teagram-k3s -- sh -c '
         options_file=$(mktemp) || exit 1
         if ! printf "%s" "$1" > "$options_file"; then
           rm -f -- "$options_file"
@@ -779,25 +779,34 @@ case "$RESOURCE" in
         rm -f -- "$options_file"
         exit "$status"
       ' sh "$DELETE_OPTIONS" "$DELETE_PATH"; then
-        if ! CURRENT_POD_JSON="$(sudo incus exec teagram-k3s -- k3s kubectl \
+        if ! CURRENT_POD_JSON="$(sudo incus exec --disable-stdin teagram-k3s -- k3s kubectl \
           get pod "$POD" --namespace teagram --ignore-not-found=true --output json)"; then
           printf 'Could not confirm the stale Pod delete for %s; stop recovery\n' \
             "$POD" >&2
           exit 1
         fi
-        if [ -n "$CURRENT_POD_JSON" ] && ! printf '%s\n' "$CURRENT_POD_JSON" | \
-          jq --exit-status --arg name "$STATEFULSET_NAME" \
-            --arg uid "$POD_UID" --arg revision "$ROLLBACK_HASH" '
+        if [ -n "$CURRENT_POD_JSON" ]; then
+          if ! CURRENT_POD_UID="$(printf '%s\n' "$CURRENT_POD_JSON" | \
+            jq -er '.metadata.uid | strings')"; then
+            printf 'Could not read the current UID for Pod %s; stop recovery\n' \
+              "$POD" >&2
+            exit 1
+          fi
+          if [ "$CURRENT_POD_UID" = "$POD_UID" ]; then
+            printf 'Pod delete failed; Pod %s is unchanged; stop recovery\n' "$POD" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$CURRENT_POD_JSON" | jq --exit-status \
+            --arg name "$STATEFULSET_NAME" --arg revision "$ROLLBACK_HASH" '
               type == "object"
-              and (.metadata.uid | strings)
-              and .metadata.uid != $uid
               and .metadata.labels["controller-revision-hash"] == $revision
               and any(.metadata.ownerReferences[]?;
                 .kind == "StatefulSet" and .name == $name)
             ' >/dev/null; then
-          printf 'Pod %s changed after the snapshot and is not on the restored revision; stop recovery\n' \
-            "$POD" >&2
-          exit 1
+            printf 'Pod %s changed after the snapshot and is not on the restored revision; stop recovery\n' \
+              "$POD" >&2
+            exit 1
+          fi
         fi
       fi
     done <<EOF
