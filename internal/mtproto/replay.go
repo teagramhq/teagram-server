@@ -14,13 +14,17 @@ import (
 	"github.com/teagramhq/teagram-server/internal/layercompat"
 )
 
-// Bounds on what one connection remembers about requests it has answered.
-// Evicting an entry raises the cache's low-water mark, so the bound costs a
-// late resend a bad_msg_notification, never a second execution.
+// Wire results are byte-bounded, and source encoders for cross-layer replays
+// are retained only for the most recent rpcReplayMaxSources entries. Evicting
+// an entry raises the cache's low-water mark, so the bound costs a late resend
+// a bad_msg_notification, never a second execution.
 const (
 	rpcReplayMaxEntries    = 512
 	rpcReplayMaxBytes      = 512 << 10
 	rpcReplayMaxEntryBytes = 64 << 10
+	// Retaining an encoder pins its complete object graph, so keep that window
+	// small and reject changed-family resends after their source is released.
+	rpcReplayMaxSources = 32
 )
 
 // badMsgIDTooLow is the bad_msg_notification code for a msg_id the server can
@@ -46,13 +50,16 @@ const (
 type rpcReplayCache struct {
 	authKey int64
 	session int64
-	// results maps a dispatched msg_id to its encoded rpc_result and source
-	// encoder. A nil result means the request is still running, or its result
-	// was over rpcReplayMaxEntryBytes: either way a duplicate is dropped.
+	// results maps a dispatched msg_id to its encoded rpc_result and, for the
+	// most recent rpcReplayMaxSources entries, its source encoder. A nil result
+	// means the request is still running, or its result was over
+	// rpcReplayMaxEntryBytes: either way a duplicate is dropped.
 	results map[int64]*rpcReplayResult
 	// order holds the msg_ids in results, oldest first.
 	order []int64
-	bytes int
+	// sourceOrder contains IDs whose result still holds its encoder.
+	sourceOrder []int64
+	bytes       int
 	// lowWater is the highest evicted msg_id. A msg_id at or below it may be a
 	// resend of a forgotten request, so it is refused rather than run.
 	lowWater int64
@@ -69,14 +76,19 @@ func (r *rpcReplayCache) reset(authKey, session int64) {
 }
 
 // begin records msgID as dispatched unless it was seen before, in which case
-// it reports how to treat the duplicate and any result to answer it with.
-func (r *rpcReplayCache) begin(authKey, session, msgID int64) (rpcReplayVerdict, *rpcReplayResult) {
+// it reports how to treat the duplicate and any result to answer it with. A
+// changed-family duplicate whose source encoder aged out gets the too-low
+// response instead of a result with the wrong constructor set.
+func (r *rpcReplayCache) begin(authKey, session, msgID int64, legacyLayer bool) (rpcReplayVerdict, *rpcReplayResult) {
 	if r.authKey != authKey || r.session != session {
 		r.reset(authKey, session)
 	}
 	if result, ok := r.results[msgID]; ok {
 		if result == nil {
 			return rpcReplayDrop, nil
+		}
+		if legacyLayer != result.legacyLayer && result.message == nil {
+			return rpcReplayTooLow, nil
 		}
 		return rpcReplayAnswer, result
 	}
@@ -113,7 +125,22 @@ func (r *rpcReplayCache) record(authKey, session, msgID int64, result []byte, me
 	}
 	r.results[msgID] = &rpcReplayResult{wire: result, message: message, legacyLayer: legacyLayer}
 	r.bytes += len(result)
+	if message != nil {
+		r.sourceOrder = append(r.sourceOrder, msgID)
+		r.evictSources()
+	}
 	r.evict()
+}
+
+func (r *rpcReplayCache) evictSources() {
+	for len(r.sourceOrder) > rpcReplayMaxSources {
+		oldest := r.sourceOrder[0]
+		r.sourceOrder[0] = 0
+		r.sourceOrder = r.sourceOrder[1:]
+		if result := r.results[oldest]; result != nil {
+			result.message = nil
+		}
+	}
 }
 
 func (r *rpcReplayCache) evict() {
@@ -136,14 +163,18 @@ func requestAuthKeyID(req *Request) int64 {
 // A duplicate of an answered request is answered again with the stored
 // rpc_result under a fresh server msg_id; a duplicate of a running request, or
 // of one whose result was too large to keep, is dropped; a msg_id at or below
-// the low-water mark is refused with bad_msg_notification 16.
+// the low-water mark is refused with bad_msg_notification 16. The same
+// notification is sent for a changed-family duplicate after its source encoder
+// ages out of the bounded retention window.
 func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	writeCtx, cancel := c.boundedWriteContext(context.WithoutCancel(req.Ctx))
 	defer cancel()
 
 	var sendErr error
 	c.writeMu.Lock()
-	verdict, result := c.rpcReplay.begin(requestAuthKeyID(req), req.SessionID, req.MsgID)
+	layer, known := c.DeclaredLayer()
+	legacyLayer := layercompat.NeedsLegacyConstructors(layer, known)
+	verdict, result := c.rpcReplay.begin(requestAuthKeyID(req), req.SessionID, req.MsgID, legacyLayer)
 	switch verdict {
 	case rpcReplayExecute:
 		c.writeMu.Unlock()
@@ -158,8 +189,17 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		// execution; re-encode its source result when that changes the
 		// constructor family while keeping the original request deduplicated.
 		wire := result.wire
-		layer, known := c.DeclaredLayer()
+		layer, known = c.DeclaredLayer()
 		if layercompat.NeedsLegacyConstructors(layer, known) != result.legacyLayer {
+			if result.message == nil {
+				b, err := encodeBadMsgTooLow(req)
+				if err != nil {
+					c.writeMu.Unlock()
+					return false, err
+				}
+				sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &b)
+				break
+			}
 			wire, sendErr = encodeReplayResult(req.MsgID, result.message, layer, known)
 			if sendErr != nil {
 				c.writeMu.Unlock()
@@ -168,14 +208,10 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		}
 		sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &bin.Buffer{Buf: slices.Clone(wire)})
 	case rpcReplayTooLow:
-		var b bin.Buffer
-		if err := (&mt.BadMsgNotification{
-			BadMsgID:    req.MsgID,
-			BadMsgSeqno: req.seqNo,
-			ErrorCode:   badMsgIDTooLow,
-		}).Encode(&b); err != nil {
+		b, err := encodeBadMsgTooLow(req)
+		if err != nil {
 			c.writeMu.Unlock()
-			return false, fmt.Errorf("encode bad_msg_notification: %w", err)
+			return false, err
 		}
 		c.answeredLocked(req.MsgID)
 		sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &b)
@@ -188,6 +224,18 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		return false, fmt.Errorf("answer duplicate request: %w", sendErr)
 	}
 	return false, nil
+}
+
+func encodeBadMsgTooLow(req *Request) (bin.Buffer, error) {
+	var b bin.Buffer
+	if err := (&mt.BadMsgNotification{
+		BadMsgID:    req.MsgID,
+		BadMsgSeqno: req.seqNo,
+		ErrorCode:   badMsgIDTooLow,
+	}).Encode(&b); err != nil {
+		return bin.Buffer{}, fmt.Errorf("encode bad_msg_notification: %w", err)
+	}
+	return b, nil
 }
 
 func encodeReplayResult(msgID int64, message bin.Encoder, layer int64, known bool) ([]byte, error) {
