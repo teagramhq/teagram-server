@@ -24,8 +24,9 @@ these rules and is outside this policy's protection.
   related or established replies, drops RFC1918, carrier-grade NAT, link-local
   and multicast destinations, then returns other traffic. This preserves
   internal Compose traffic, embedded DNS at `127.0.0.11`, and public egress.
-  The egress proxy, edge and cloudflared services pin upstream DNS to the public
-  resolvers `1.1.1.1` and `1.0.0.1`, avoiding private Lima DHCP or MagicDNS
+  teagramd joins the existing filtered egress network and connects directly to
+  public destinations without Squid. teagramd, edge and cloudflared pin upstream
+  DNS to `1.1.1.1` and `1.0.0.1`, avoiding private Lima DHCP or MagicDNS
   upstreams that the policy blocks.
 - Packets from demo bridges addressed to Lima enter a separate
   `TEAGRAM_DEMO_INPUT` chain. It returns established replies, drops the bridge
@@ -63,15 +64,27 @@ these rules and is outside this policy's protection.
 The read-only installer check verifies rule contents, hook counts and hook
 precedence. Fake-firewall tests cover idempotent apply, drift detection and
 non-mutation by check. The Lima probe verifies that its host-side control
-targets answer before testing that those destinations time out from the demo
-namespace, while embedded DNS and public HTTPS still work.
+targets answer before testing that private ranges, metadata, tailnet peers and
+the bridge gateways time out from teagramd's network namespace, while embedded
+DNS and public HTTPS still work. It also posts Cloudflare's published
+always-pass test credentials to Siteverify from teagramd's namespace, without
+reading the production secret. Run this probe after first start, after firewall,
+DNS or egress changes, and when diagnosing Siteverify connectivity. Lima deploy
+success checks only loopback `/healthz`; it does not exercise Siteverify or the
+public Turnstile challenge. The full `init-demo.sh` flow separately runs
+`seed-demo.sh --verify-turnstile --endpoint haproxy:2443`. Lima's
+`--prepare-lima-runtime` mode and `deploy-main.sh` do not run that challenge
+check, so operators must run it separately when public challenge behavior also
+needs verification.
 
 This policy blocks the listed private and special-use ranges; it does not
-restrict access to public addresses. IPv6 protections apply only to networks
-that Docker reports as IPv6-enabled. The host-side probe can verify only
-addresses and ports that answer from Lima itself. Host root, Docker, or other
-firewall managers remain able to alter the policy and are trusted components.
-When tailscaled starts or restarts, its filter-table forwarding jump can briefly
-precede the demo hooks and admit demo-to-tailnet packets. The supervisor repairs
-that drift on its next Docker-ready cycle; Docker unavailability or deploy-lock
-contention can extend the window.
+restrict access to public addresses. On compromise, teagramd can send data
+directly to any public host. IPv6 protections apply only to networks that
+Docker reports as IPv6-enabled. The host-side probe can verify only addresses
+and ports that answer from Lima itself. Host root, Docker, or other firewall
+managers remain able to alter the policy and are trusted components. When
+tailscaled starts or restarts, its filter-table forwarding jump can briefly
+precede the demo hooks and admit demo-to-tailnet packets, now including
+teagramd. The supervisor repairs that drift on its next Docker-ready cycle;
+Docker unavailability or deploy-lock contention can extend the window. Any
+future user-supplied URL fetch needs a separate SSRF review.

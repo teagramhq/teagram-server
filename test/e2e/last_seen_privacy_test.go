@@ -475,8 +475,18 @@ func TestLastSeenPrivacyRejectsInvalidInputs(t *testing.T) {
 	if err := setSmokePrivacy(f.ctx, owner, &tg.InputPrivacyValueDisallowAll{}); err != nil {
 		t.Fatalf("seed saved Nobody rule: %v", err)
 	}
-	if _, err := getSmokePrivacy(f.ctx, owner, &tg.InputPrivacyKeyChatInvite{}); !tgerr.Is(err, "PRIVACY_KEY_INVALID") {
-		t.Fatalf("getPrivacy with another key = %v, want PRIVACY_KEY_INVALID", err)
+	fixedPrivacy, err := getSmokePrivacy(f.ctx, owner, &tg.InputPrivacyKeyChatInvite{})
+	if err != nil {
+		t.Fatalf("getPrivacy with read-only key: %v", err)
+	}
+	if len(fixedPrivacy.Rules) != 1 {
+		t.Fatalf("getPrivacy with read-only key returned %d rules, want one", len(fixedPrivacy.Rules))
+	}
+	if _, ok := fixedPrivacy.Rules[0].(*tg.PrivacyValueAllowAll); !ok {
+		t.Fatalf("getPrivacy with read-only key rule = %T, want *tg.PrivacyValueAllowAll", fixedPrivacy.Rules[0])
+	}
+	if len(fixedPrivacy.Users) != 0 || len(fixedPrivacy.Chats) != 0 {
+		t.Fatalf("getPrivacy with read-only key returned %d users and %d chats, want none", len(fixedPrivacy.Users), len(fixedPrivacy.Chats))
 	}
 	if err := setSmokePrivacyRequest(f.ctx, owner, &tg.InputPrivacyKeyChatInvite{}, &tg.InputPrivacyValueAllowAll{}); !tgerr.Is(err, "PRIVACY_KEY_INVALID") {
 		t.Fatalf("setPrivacy with another key = %v, want PRIVACY_KEY_INVALID", err)

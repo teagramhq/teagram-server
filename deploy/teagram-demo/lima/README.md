@@ -8,9 +8,9 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 
 | File | Purpose |
 | --- | --- |
-| `compose.yaml` | The stack: postgres, migrate, one teagramd, turnstile-egress, haproxy, edge, cloudflared. |
+| `compose.yaml` | The stack: postgres, migrate, one teagramd, haproxy, edge, cloudflared. teagramd uses the existing filtered egress network directly for public requests. |
 | `postgresql.conf` | Postgres settings sized for its 68 MiB limit. |
-| `prepare-blobs.sh` | Root, idempotent: fully allocated 4 GiB ext4 filesystem at `/srv/teagram-demo-blobs`, preserving 100 MiB free on the host filesystem, and proxy runtime directories outside the privileged checkout. Run once before starting the stack. |
+| `prepare-blobs.sh` | Root, idempotent: fully allocated 4 GiB ext4 filesystem at `/srv/teagram-demo-blobs`, preserving 100 MiB free on the host filesystem, and edge and HAProxy runtime directories outside the privileged checkout. Run once before starting the stack. |
 | `install-egress-isolation.sh` | Root, idempotent: installs source-scoped `FORWARD`, `DOCKER-USER`, and host `INPUT` rules and enables ordered OpenRC firewall and stack services. |
 | `egress-isolation-threat-model.md` | Scope, trust boundaries, controls, and residual risks for the Lima demo firewall policy. |
 | `ci-startup-threat-model.md` | Trust boundary, assets, and residual risk of the full-stack CI probe. |
@@ -24,7 +24,7 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
 | `oom-event-monitor-control.py` | Uses Linux pidfds and a per-recorder token to inspect or stop the OOM event monitor without signaling a recycled PID. |
 | `deploy-main.sh` | Stops the old server, migrates, starts one new server, checks `/healthz`, and restores the previous image if the new release fails. |
-| `install-deploy-entry.sh` | Idempotent root installer for the root forced-command key and port 2223 SSH listener. It moves the Stage 1 proxy temp and HAProxy socket paths into the external runtime directory before scanning checkout ownership. Run by Steward at cutover. |
+| `install-deploy-entry.sh` | Idempotent root installer for the root forced-command key and port 2223 SSH listener. It moves legacy runtime temp paths and the HAProxy socket path into the external runtime directory before scanning checkout ownership. Run by Steward at cutover. |
 
 ## Root-only inputs on the host
 
@@ -74,11 +74,10 @@ PR-head reseed evidence from [test: compose run 47163164866, job 144456334591](h
 | postgres | 68 | `seed-server`: `peak=71,303,168 bytes`, `unreclaimable=62,513,152 bytes`, `limit=71,303,168 bytes`, `headroom=8,790,016 bytes`, `oom_kill=0`; `restored-server`: `peak=71,303,168 bytes`, `unreclaimable=22,458,368 bytes`, `limit=71,303,168 bytes`, `headroom=48,844,800 bytes`, `oom_kill=0` |
 | teagramd | 47 | `seed-server`: `peak=40,304,640 bytes`, `unreclaimable=26,603,520 bytes`, `limit=49,283,072 bytes`, `headroom=22,679,552 bytes`, `oom_kill=0`; `restored-server`: `peak=16,019,456 bytes`, `unreclaimable=15,515,648 bytes`, `limit=49,283,072 bytes`, `headroom=33,767,424 bytes`, `oom_kill=0`. An isolated upload probe peaked at `46,682,112 bytes` (44.52 MiB) under a 46 MiB cap, leaving only `1,552,384 bytes`; the 47 MiB cap leaves `2,600,960 bytes` to that measured peak ([CI job 144100767706](https://github.com/teagramhq/teagram-server/actions/runs/47062306458/job/144100767706)). |
 | cloudflared | 28 | AC1's offline reseed report excludes it because CI cannot keep a connected tunnel; the earlier 25 MiB sample leaves 3 MiB, and Lima's runtime check requires a connected healthy tunnel |
-| turnstile-egress (squid) | 31 | `seed-server`: `peak=29,614,080 bytes`, `unreclaimable=24,604,672 bytes`, `limit=32,505,856 bytes`, `headroom=7,901,184 bytes`, `oom_kill=0`; `restored-server`: `peak=29,614,080 bytes`, `unreclaimable=24,604,672 bytes`, `limit=32,505,856 bytes`, `headroom=7,901,184 bytes`, `oom_kill=0` |
 | haproxy | 20 | `seed-server`: `peak=20,922,368 bytes`, `unreclaimable=15,880,192 bytes`, `limit=20,971,520 bytes`, `headroom=5,091,328 bytes`, `oom_kill=0`; `restored-server`: `peak=20,922,368 bytes`, `unreclaimable=15,880,192 bytes`, `limit=20,971,520 bytes`, `headroom=5,091,328 bytes`, `oom_kill=0` |
 | edge (nginx) | 6 | `seed-server`: `peak=4,616,192 bytes`, `unreclaimable=3,223,552 bytes`, `limit=6,291,456 bytes`, `headroom=3,067,904 bytes`, `oom_kill=0`; `restored-server`: `peak=4,616,192 bytes`, `unreclaimable=3,223,552 bytes`, `limit=6,291,456 bytes`, `headroom=3,067,904 bytes`, `oom_kill=0` |
 | migrate (one-shot) | 128 | First-start sample in run 47163164866: `peak=106,217,472 bytes`, `unreclaimable=105,287,680 bytes`, `limit=134,217,728 bytes`, `headroom=28,930,048 bytes`, `oom_kill=0`, exit 0 ([test: compose job](https://github.com/teagramhq/teagram-server/actions/runs/47163164866/job/144456334591)) |
-| **Long-running total** | **200** | **At the 200 MiB budget** |
+| **Long-running total** | **169** | **31 MiB below the 200 MiB budget after removing Squid's 31 MiB limit** |
 
 ### One-hour idle soak
 
@@ -163,7 +162,7 @@ seed; the 64 MiB rerun killed a `SearchPublicChannels` backend during reseed
 and reported `memory.peak=67112960` bytes and `oom_kill=1` ([CI runs
 47012054386](https://github.com/teagramhq/teagram-server/actions/runs/47012054386),
 [47019041594](https://github.com/teagramhq/teagram-server/actions/runs/47019041594)).
-On `main`, the long-running Lima Compose caps totaled 193 MiB, including a
+Before this change, the long-running Lima Compose caps totaled 193 MiB, including a
 49 MiB Postgres cap. Raising Postgres from 49 to 68 MiB adds 19 MiB. Lowering
 teagramd from 48 to 47 MiB, Squid from 40 to 31 MiB, and cloudflared from 30 to
 28 MiB releases 12 MiB; the other 7 MiB comes from previously unallocated
@@ -333,13 +332,18 @@ demo subnet at the start of `FORWARD` and in `DOCKER-USER`, plus a separate
 preserving the order of those host rules for all traffic. The egress chain
 allows traffic between demo networks, drops RFC1918, carrier-grade NAT,
 link-local and multicast destinations, then returns all other traffic to
-Docker. The proxy, edge and tunnel containers use explicit public DNS upstreams
-so forwarding DNS does not depend on Lima's private DHCP or MagicDNS resolver.
+Docker. teagramd joins the internal backend and the existing filtered egress
+network, and sends public requests directly without Squid. teagramd, edge and
+cloudflared use explicit public DNS upstreams so forwarding DNS does not depend
+on Lima's private DHCP or MagicDNS resolver. This accepts public egress to any
+destination: a compromised teagramd can send data directly to public hosts.
+Any future user-supplied URL fetch needs a separate SSRF review.
 The INPUT chain allows established replies first, then blocks those
 destinations and each bridge gateway address without a subnet return. Docker's
 embedded DNS is queried at `127.0.0.11`; no direct DNS exception to the bridge
-gateways is needed. Other containers and host-originated traffic do not match
-the demo source ranges.
+gateways is needed. Compose pins each bridge gateway, and `check.sh` verifies
+the rendered IPAM gateways against the firewall policy. Other containers and
+host-originated traffic do not match the demo source ranges.
 
 If any Docker demo networks are absent, apply reports their names and defers
 IPv6 updates without removing an existing IPv6 chain; `check` rejects until all
@@ -350,9 +354,12 @@ OpenRC enables `teagram-demo-egress` after Docker and Tailscale, then a
 supervised `teagram-demo-stack` service after the firewall service. Every
 Compose service has `restart: "no"`, so dockerd cannot start demo containers
 before OpenRC has installed isolation. The stack supervisor creates the
-networks, applies the rules, and then starts Compose. On each Docker-ready
-cycle, it checks firewall hook order and reapplies rules if they drift. Every
-ten seconds it checks the six long-running services and restarts only missing
+networks, applies the rules, and then starts Compose. Before Compose creates
+containers, the supervisor removes stopped containers with the `teagram-demo`
+project label without removing named volumes, so a failed start cannot leave
+old network attachments blocking a later create. On each Docker-ready cycle,
+it checks firewall hook order and reapplies rules if they drift. Every
+ten seconds it checks the five long-running services and restarts only missing
 services one at a time in dependency order, waiting up to 120 seconds for each
 service to become healthy or start. Recovery starts `teagramd` before waiting
 for HAProxy's health check, and disables dependency startup so the one-shot
@@ -382,12 +389,22 @@ python3 deploy/teagram-demo/probe_tailnet_isolation.py
 
 The probe first confirms the tailnet peer, Lima's private default-route
 gateway, and each demo bridge gateway answer from the host namespace, then
-enters the running `turnstile-egress` container's network namespace. It
-requires timeouts to those gateways and Lima's own private addresses; it adds
-Lima's IPv6 tailnet address only when Docker reports IPv6 enabled on the
-`teagram-demo_egress` network. It then requires Docker embedded DNS and a
-verified HTTPS response from `example.com`. The existing `--charlie` mode keeps
-teagram-dev's host-network checks for its Turnstile rollout.
+enters the running `teagramd` container's network namespace. It requires
+timeouts to RFC1918, CGNAT and tailnet, `169.254.169.254`, the bridge gateways,
+and Lima's private addresses; it adds Lima's IPv6 tailnet address only when
+Docker reports IPv6 enabled on the `teagram-demo_egress` network. It then
+requires Docker embedded DNS and a verified HTTPS response from `example.com`.
+It also posts Cloudflare's published always-pass test credentials to Siteverify
+from teagramd's network namespace, without reading the production secret. Run
+this probe after first start, after firewall, DNS, or egress changes, and when
+diagnosing Siteverify connectivity. Lima deploy success checks only the
+loopback `/healthz` endpoint; it does not test the outbound Siteverify path or
+the public Turnstile challenge. The full `init-demo.sh` flow separately runs
+`seed-demo.sh --verify-turnstile --endpoint haproxy:2443`. Lima's
+`--prepare-lima-runtime` mode and `deploy-main.sh` do not run that challenge
+check, so run it manually after changes when public challenge behavior also
+needs verification. The existing `--charlie` mode keeps teagram-dev's
+host-network checks for its Turnstile rollout.
 
 To roll the firewall change back, run as root:
 

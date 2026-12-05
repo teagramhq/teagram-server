@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"reflect"
 	"slices"
 
 	"github.com/gotd/td/bin"
@@ -13,36 +15,90 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
+type privacyAnswer uint8
+
+const (
+	privacyAnswerAllowAll privacyAnswer = iota + 1
+	privacyAnswerDisallowAll
+)
+
+type privacyKeyDefinition struct {
+	answer   privacyAnswer
+	settable bool
+}
+
+var privacyKeyDefinitions = map[uint32]privacyKeyDefinition{
+	tg.InputPrivacyKeyStatusTimestampTypeID:   {settable: true},
+	tg.InputPrivacyKeyPhoneNumberTypeID:       {answer: privacyAnswerDisallowAll},
+	tg.InputPrivacyKeyAddedByPhoneTypeID:      {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyProfilePhotoTypeID:      {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyForwardsTypeID:          {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyChatInviteTypeID:        {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyPhoneCallTypeID:         {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyPhoneP2PTypeID:          {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyVoiceMessagesTypeID:     {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyAboutTypeID:             {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyBirthdayTypeID:          {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyStarGiftsAutoSaveTypeID: {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeyNoPaidMessagesTypeID:    {answer: privacyAnswerAllowAll},
+	tg.InputPrivacyKeySavedMusicTypeID:        {answer: privacyAnswerAllowAll},
+}
+
 func (h *handlers) handleGetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
-	var req tg.AccountGetPrivacyRequest
-	if err := req.Decode(r.BodyBuffer()); err != nil {
-		return nil, errMethodNotImpl
+	body := r.BodyBuffer()
+	key, err := h.decodePrivacyKey(body, tg.AccountGetPrivacyRequestTypeID)
+	if err != nil {
+		return nil, err
 	}
 	if r.UserID == 0 {
 		return nil, errAuthKeyUnreg
 	}
-	if !isLastSeenPrivacyKey(req.Key) {
+	definition, ok := privacyKeyDefinitionFor(key)
+	if !ok {
 		return nil, errPrivacyKeyInvalid
 	}
-	return h.lastSeenPrivacyRulesForOwner(r.Ctx, r.UserID)
+	if definition.settable {
+		return h.lastSeenPrivacyRulesForOwner(r.Ctx, r.UserID)
+	}
+	var rule tg.PrivacyRuleClass
+	switch definition.answer {
+	case privacyAnswerAllowAll:
+		rule = &tg.PrivacyValueAllowAll{}
+	case privacyAnswerDisallowAll:
+		rule = &tg.PrivacyValueDisallowAll{}
+	default:
+		h.log.Error("get privacy: invalid fixed answer", "key", key)
+		return nil, errInternal
+	}
+	return &tg.AccountPrivacyRules{
+		Rules: []tg.PrivacyRuleClass{rule},
+		Chats: []tg.ChatClass{},
+		Users: []tg.UserClass{},
+	}, nil
 }
 
 func (h *handlers) handleSetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
-	var req tg.AccountSetPrivacyRequest
-	if err := req.Decode(r.BodyBuffer()); err != nil {
-		return nil, errMethodNotImpl
+	body := r.BodyBuffer()
+	key, err := h.decodePrivacyKey(body, tg.AccountSetPrivacyRequestTypeID)
+	if err != nil {
+		return nil, err
+	}
+	definition, ok := privacyKeyDefinitionFor(key)
+	if !ok || !definition.settable {
+		return nil, errPrivacyKeyInvalid
 	}
 	if r.UserID == 0 {
 		return nil, errAuthKeyUnreg
 	}
-	if !isLastSeenPrivacyKey(req.Key) {
-		return nil, errPrivacyKeyInvalid
+	rules, err := h.decodePrivacyRules(body)
+	if err != nil {
+		return nil, err
 	}
-	if lastSeenPrivacyEntryCount(req.Rules) > store.MaxLastSeenPrivacyUsers {
+	if lastSeenPrivacyEntryCount(rules) > store.MaxLastSeenPrivacyUsers {
 		return nil, errPrivacyTooLong
 	}
 
-	rule, allowUsers, disallowUsers, err := parseLastSeenPrivacyRules(req.Rules)
+	rule, allowUsers, disallowUsers, err := parseLastSeenPrivacyRules(rules)
 	if err != nil {
 		return nil, err
 	}
@@ -71,9 +127,53 @@ func (h *handlers) handleSetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
 	return h.lastSeenPrivacyRulesForOwner(r.Ctx, r.UserID)
 }
 
-func isLastSeenPrivacyKey(key tg.InputPrivacyKeyClass) bool {
-	_, ok := key.(*tg.InputPrivacyKeyStatusTimestamp)
-	return ok
+func privacyKeyDefinitionFor(key tg.InputPrivacyKeyClass) (privacyKeyDefinition, bool) {
+	if key == nil {
+		return privacyKeyDefinition{}, false
+	}
+	value := reflect.ValueOf(key)
+	if value.Kind() != reflect.Pointer || value.IsNil() {
+		return privacyKeyDefinition{}, false
+	}
+	definition, ok := privacyKeyDefinitions[key.TypeID()]
+	return definition, ok
+}
+
+func (h *handlers) decodePrivacyKey(body *bin.Buffer, methodID uint32) (tg.InputPrivacyKeyClass, error) {
+	if err := body.ConsumeID(methodID); err != nil {
+		h.log.Error("decode privacy request method", "err", err)
+		return nil, errMethodNotImpl
+	}
+	key, err := tg.DecodeInputPrivacyKey(body)
+	if err != nil {
+		if unknownID, ok := errors.AsType[*bin.UnexpectedIDErr](err); ok && unknownID != nil {
+			return nil, errPrivacyKeyInvalid
+		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, errPrivacyKeyInvalid
+		}
+		h.log.Error("decode privacy request key", "err", err)
+		return nil, errMethodNotImpl
+	}
+	return key, nil
+}
+
+func (h *handlers) decodePrivacyRules(body *bin.Buffer) ([]tg.InputPrivacyRuleClass, error) {
+	count, err := body.VectorHeader()
+	if err != nil {
+		h.log.Error("decode privacy rules", "err", err)
+		return nil, errMethodNotImpl
+	}
+	rules := make([]tg.InputPrivacyRuleClass, 0, count%bin.PreallocateLimit)
+	for range count {
+		rule, err := tg.DecodeInputPrivacyRule(body)
+		if err != nil {
+			h.log.Error("decode privacy rules", "err", err)
+			return nil, errMethodNotImpl
+		}
+		rules = append(rules, rule)
+	}
+	return rules, nil
 }
 
 func lastSeenPrivacyEntryCount(rules []tg.InputPrivacyRuleClass) int {

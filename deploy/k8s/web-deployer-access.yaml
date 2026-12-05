@@ -25,7 +25,7 @@ rules:
     verbs: ["get", "patch"]
   - apiGroups: [""]
     resources: ["services/proxy"]
-    resourceNames: ["teagram-web"]
+    resourceNames: ["teagram-web:http"]
     verbs: ["get"]
   - apiGroups: ["apps"]
     resources: ["replicasets"]
