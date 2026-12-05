@@ -413,7 +413,7 @@ probe_frontdoor() {
   local attempt max_attempts=30
   for ((attempt = 1; attempt <= max_attempts; attempt++)); do
     if docker run --rm --network "${PROJECT}_edge" "$BUSYBOX_IMAGE" \
-      wget -q -O /dev/null -T 3 http://edge:8080/healthz; then
+      wget -q -O /dev/null -T 3 --header='CF-Connecting-IP: 127.0.0.1' http://edge:8080/healthz; then
       return 0
     fi
     sleep 2

@@ -293,7 +293,9 @@ the active image is locally available for rollback, checks the live `/healthz`,
 and writes a verified PostgreSQL dump under `.state/teagram-demo/backups/`.
 It pulls the digest-pinned image, stops and removes the old server container,
 runs migrations, starts the new image, and waits up to 60 seconds for `/healthz`
-on loopback port 8080. If the new image fails, it removes the candidate,
+on loopback port 8080. The loopback probe supplies
+`CF-Connecting-IP: 127.0.0.1` so the edge can pass the required single client
+address header to teagramd. If the new image fails, it removes the candidate,
 restores the previous image and checks it. The database is not restored during
 rollback; schema changes must remain compatible with the previous image, and
 the verified dump remains available for recovery. If rollback health fails,
@@ -308,15 +310,18 @@ This retention policy also applies to charlie's `teagram-dev` deployments.
 ## Public WebSocket client address
 
 The Lima edge proxies `/apiws` directly to teagramd's public WebSocket listener
-on `teagramd:2446`; it sets one `CF-Connecting-IP` header and preserves the
-existing origin, CSP, and tailnet-origin refusal rules. teagramd uses
+on `teagramd:2446`; it forwards one `CF-Connecting-IP` header for WebSocket and
+health requests. Public WebSocket requests keep Cloudflare's client address;
+loopback health probes use `127.0.0.1`. The edge preserves the existing origin,
+CSP, and tailnet-origin refusal rules. teagramd uses
 `TG_CLIENT_ADDR_TRUST=cf-connecting-ip` with the mandatory
 `TG_CLIENT_ADDR_CF_PROXY_CIDRS=198.18.130.2/32`. Edge owns that fixed address on
 the backend network, and no other service may claim it. Requests from any
 other peer cannot choose a rate-limit address with this header; teagramd uses
 their socket peer address instead. Missing, duplicate, malformed, or
-comma-joined header values from edge receive HTTP 400. The server has no host
-published port, and cloudflared reaches only edge.
+comma-joined header values from edge receive HTTP 400. The health-check
+identity is only used for readiness probes, not user attribution. The server
+has no host-published port, and cloudflared reaches only edge.
 
 Host root and users able to connect to the host-loopback binding can still send
 a chosen header through `127.0.0.1:8080`; the server sees that request as coming

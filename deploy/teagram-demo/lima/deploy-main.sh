@@ -67,7 +67,8 @@ lima_wait_health() {
   (( probe_timeout > 0 )) || return 1
   deadline=$((SECONDS + probe_timeout))
   while (( (remaining = deadline - SECONDS) > 0 )); do
-    if timeout "$remaining" wget -q -O /dev/null -T "$remaining" "$HEALTH_URL"; then
+    if timeout "$remaining" wget -q -O /dev/null -T "$remaining" \
+      --header='CF-Connecting-IP: 127.0.0.1' "$HEALTH_URL"; then
       return 0
     fi
     remaining=$((deadline - SECONDS))
@@ -257,7 +258,8 @@ PREV_IMAGE_REVISION=$(docker image inspect --format '{{index .Config.Labels "org
   demo_fail 'active lima image reference does not match the running server'
 [[ "$(docker inspect --format '{{.State.Health.Status}}' "$ACTIVE_SERVER_ID")" == healthy ]] ||
   demo_fail 'running lima server is not healthy before deployment'
-wget -q -O /dev/null "$HEALTH_URL" || demo_fail 'lima /healthz is not passing before deployment'
+wget -q -O /dev/null --header='CF-Connecting-IP: 127.0.0.1' "$HEALTH_URL" ||
+  demo_fail 'lima /healthz is not passing before deployment'
 mapfile -t postgres_ids < <(lima_compose "$PREV_IMAGE_REF" ps --status running -q postgres)
 ((${#postgres_ids[@]} == 1)) || demo_fail 'running lima postgres is missing or ambiguous'
 [[ "$(docker inspect --format '{{.State.Health.Status}}' "${postgres_ids[0]}")" == healthy ]] ||

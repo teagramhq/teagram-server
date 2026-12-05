@@ -871,7 +871,7 @@ checks = {
     ),
     "new release health is checked through loopback /healthz": 'HEALTH_URL=http://127.0.0.1:8080/healthz' in rollout
     and 'lima_wait_health 60 || demo_fail' in rollout,
-    "each candidate health probe is bounded by the remaining deadline": 'timeout "$remaining" wget -q -O /dev/null -T "$remaining" "$HEALTH_URL"' in rollout,
+    "each candidate health probe is bounded by the remaining deadline": 'timeout "$remaining" wget -q -O /dev/null -T "$remaining" \\\n      --header=\'CF-Connecting-IP: 127.0.0.1\' "$HEALTH_URL"' in rollout,
     "post-cutover image retention failure preserves the committed revision and succeeds": 'POST_COMMIT_RETENTION_FAILED=1' in rollout
     and 'POST_COMMIT_RETENTION_FAILED == 1' in cleanup and 'rc=0' in cleanup
     and 'image retention failed' in cleanup
@@ -935,7 +935,7 @@ if lima_wait_health 1; then
 fi
 elapsed=$(( $(date +%s) - started ))
 [[ $elapsed -le 2 ]]
-[[ "$(<"$WGET_LOG")" == '-q -O /dev/null -T 1 http://127.0.0.1:8080/healthz' ]]
+[[ "$(<"$WGET_LOG")" == "-q -O /dev/null -T 1 --header=CF-Connecting-IP: 127.0.0.1 http://127.0.0.1:8080/healthz" ]]
 BASH
 if HEALTH_FUNCTION="$HEALTH_FUNCTION" WGET_LOG="$TMP_DIR/wget.log" \
   PATH="$SLOW_WGET_DIR:$PATH" bash "$TMP_DIR/lima-health-regression.sh"; then

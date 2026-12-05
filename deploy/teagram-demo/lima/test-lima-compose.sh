@@ -447,7 +447,7 @@ expect 'cloudflared metrics bind to loopback' \
   '.services.cloudflared.command[5] == "127.0.0.1:20241"'
 if grep -Fq 'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'compose up --detach --wait --wait-timeout 240 teagramd edge' "$SCRIPT_DIR/test-startup-memory.sh" \
-  && grep -Fq 'http://edge:8080/healthz' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq "wget -q -O /dev/null -T 3 --header='CF-Connecting-IP: 127.0.0.1' http://edge:8080/healthz" "$SCRIPT_DIR/test-startup-memory.sh" \
   && [[ ! -e "$SCRIPT_DIR/ci-tunnel-fixture.conf" ]] \
   && ! grep -Eqi 'trycloudflare|ci-tunnel|internal: true' "$SCRIPT_DIR/test-startup-memory.sh"; then
   ok 'CI starts the stack without cloudflared and probes edge directly'
@@ -565,6 +565,7 @@ required_startup = [
     "verify_scenario first-start",
     'stop "$EVENT_MONITOR_PID" "$EVENT_MONITOR_TOKEN" 5',
     'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1',
+    "CF-Connecting-IP: 127.0.0.1",
     "http://edge:8080/healthz",
     'long_running_limit > 200 * 1024 * 1024',
     'CI long-running Compose limits exceed 200 MiB',
@@ -2323,8 +2324,11 @@ cf_sources = re.findall(
     public_nginx,
     flags=re.MULTILINE,
 )
-if cf_sources != ["$http_cf_connecting_ip"]:
-    raise SystemExit("Lima Nginx must forward only Cloudflare's CF-Connecting-IP header")
+if cf_sources != ["$http_cf_connecting_ip"] or not re.search(
+    r"(?m)^    proxy_set_header CF-Connecting-IP \$http_cf_connecting_ip;$",
+    public_nginx,
+):
+    raise SystemExit("Lima Nginx must forward one CF-Connecting-IP header at server scope")
 if "set $teagramd http://teagramd:2446;" not in public_nginx:
     raise SystemExit("Lima Nginx must proxy the public WebSocket directly to teagramd")
 if "set $health_endpoint http://teagramd:2446/.well-known/teagramd/client;" not in public_nginx:
