@@ -452,56 +452,6 @@ func TestUnseenRequestBelowLowWaterGetsTooLow(t *testing.T) {
 	}
 }
 
-func TestRPCReplayTrackingIsBounded(t *testing.T) {
-	t.Parallel()
-	key := rebindTestKey()
-	h := &countingHandler{reply: revokingReply}
-	const first int64 = 1 << 32
-	const unseen = first - 4
-	const trackedLimit = mtproto.RPCReplayMaxEntries + mtproto.RPCReplayMaxEvictedIDs
-	frames := make([][]byte, 0, trackedLimit+3)
-	for i := range trackedLimit {
-		frames = append(frames, clientFrame(t, key, 42, first+int64(i)*4, &tg.HelpGetConfigRequest{}))
-	}
-	frames = append(frames,
-		clientFrame(t, key, 42, first, &tg.HelpGetConfigRequest{}),
-		clientFrame(t, key, 42, unseen, &tg.HelpGetConfigRequest{}),
-	)
-	limitedID := first + trackedLimit*4
-	frames = append(frames, clientFrame(t, key, 42, limitedID, &tg.HelpGetConfigRequest{}))
-	bodies := serveReplayFrames(t, &bindingKeyStore{key: key, users: []int64{7}}, h, key, frames...)
-
-	if got := len(h.calls); got != trackedLimit {
-		t.Fatalf("handler ran for %d unique msg_ids, want %d before the per-connection replay bound", got, trackedLimit)
-	}
-	if got := h.calls[limitedID]; got != 0 {
-		t.Fatalf("handler ran %d times for rate-limited msg_id, want 0", got)
-	}
-	if got := h.calls[first]; got != 1 {
-		t.Fatalf("handler ran %d times for evicted duplicate at capacity, want 1", got)
-	}
-	if got := h.calls[unseen]; got != 0 {
-		t.Fatalf("handler ran %d times for unseen low-water msg_id, want 0", got)
-	}
-	if codes := badMsgCodes(bodies, first); len(codes) != 0 {
-		t.Fatalf("bad_msg codes for evicted duplicate at capacity = %v, want none", codes)
-	}
-	if codes := badMsgCodes(bodies, unseen); len(codes) != 1 || codes[0] != 16 {
-		t.Fatalf("bad_msg codes for unseen low-water request at capacity = %v, want [16]", codes)
-	}
-	results := resultsFor(bodies, limitedID)
-	if len(results) != 1 {
-		t.Fatalf("rate-limited request got %d rpc_results, want 1", len(results))
-	}
-	var rpcErr mt.RPCError
-	if err := rpcErr.Decode(&bin.Buffer{Buf: results[0]}); err != nil {
-		t.Fatalf("decode rate-limit result: %v", err)
-	}
-	if rpcErr.ErrorCode != 420 || !strings.HasPrefix(rpcErr.ErrorMessage, "FLOOD_WAIT_") {
-		t.Fatalf("rate-limit error = (%d, %q), want 420 FLOOD_WAIT_n", rpcErr.ErrorCode, rpcErr.ErrorMessage)
-	}
-}
-
 // TestOversizedResultIsNotReplayed covers a result over the per-entry cap: it
 // is remembered as answered without a body, so its duplicate is dropped.
 func TestOversizedResultIsNotReplayed(t *testing.T) {

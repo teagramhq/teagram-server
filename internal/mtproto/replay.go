@@ -17,18 +17,22 @@ import (
 )
 
 // Wire results are byte-bounded, source encoders for cross-layer replays are
-// retained only for the most recent rpcReplayMaxSources entries, and at most
-// rpcReplayMaxEvictedIDs tombstones are kept per connection. Evicted request
-// IDs stay marked through the msg_id acceptance window, so an in-window resend
-// is dropped rather than executed twice. Once that window expires, normal
-// msg_id validation can request a new ID and a fresh execution.
+// retained only for the most recent rpcReplayMaxSources entries, and evicted
+// request IDs use a compact, time-bounded window sized for the stated peak
+// content-RPC rate. An in-window resend is dropped rather than executed twice.
+// Once that window expires, normal msg_id validation can request a new ID and
+// a fresh execution.
 const (
 	rpcReplayMaxEntries     = 512
 	rpcReplayMaxBytes       = 512 << 10
 	rpcReplayMaxEntryBytes  = 64 << 10
 	rpcReplayDispatchWindow = msgIDMaxPast + msgIDMaxFuture
-	// Real-client traffic can evict several windows of cached RPC results.
-	rpcReplayMaxEvictedIDs = 16 * rpcReplayMaxEntries
+	// Retain a full dispatch window at 256 content RPCs/s, plus batch slack and
+	// one result-cache window for RPCs admitted before their result size is known.
+	rpcReplayPeakContentRPCsPerSecond = 256
+	rpcReplayEvictionReserve          = rpcReplayMaxEntries
+	rpcReplayMaxEvictedIDs            = rpcReplayPeakContentRPCsPerSecond*int((rpcReplayDispatchWindow+time.Second)/time.Second) + rpcReplayEvictionReserve
+	rpcReplayAdmissionTombstones      = rpcReplayMaxEvictedIDs - rpcReplayEvictionReserve
 	// Retaining an encoder pins its complete object graph, so keep that window
 	// small and drop changed-family resends after their source is released.
 	rpcReplayMaxSources = 32
@@ -66,10 +70,14 @@ type rpcReplayCache struct {
 	results map[int64]*rpcReplayResult
 	// order holds the msg_ids in results, oldest first.
 	order []int64
-	// recentlyEvicted distinguishes an executed request evicted from results
-	// from an unseen low-water msg_id, for the remaining acceptance window.
-	recentlyEvicted      map[int64]time.Time
-	recentlyEvictedOrder []rpcReplayExpiry
+	// recentlyEvictedIDs distinguishes an executed request evicted from results
+	// from an unseen low-water msg_id. IDs are stored as compact int64 values;
+	// expiry batches let the FIFO discard them without a per-ID time.Time.
+	recentlyEvictedIDs       []int64
+	recentlyEvictedHead      int
+	recentlyEvictedBatches   []rpcReplayExpiryBatch
+	recentlyEvictedBatchHead int
+	recentlyEvictedEpoch     time.Time
 	// sourceOrder contains IDs whose result still holds its encoder.
 	sourceOrder []int64
 	bytes       int
@@ -79,9 +87,9 @@ type rpcReplayCache struct {
 	lowWater int64
 }
 
-type rpcReplayExpiry struct {
-	msgID     int64
-	expiresAt time.Time
+type rpcReplayExpiryBatch struct {
+	expiresAfter time.Duration
+	count        int
 }
 
 type rpcReplayResult struct {
@@ -116,12 +124,12 @@ func (r *rpcReplayCache) begin(authKey, session, msgID int64, legacyLayer bool) 
 		return rpcReplayAnswer, result
 	}
 	if msgID <= r.lowWater {
-		if _, ok := r.recentlyEvicted[msgID]; ok {
+		if slices.Contains(r.recentlyEvictedIDs[r.recentlyEvictedHead:], msgID) {
 			return rpcReplayDrop, nil
 		}
 		return rpcReplayTooLow, nil
 	}
-	if len(r.recentlyEvicted) >= rpcReplayMaxEvictedIDs {
+	if len(r.recentlyEvictedIDs)-r.recentlyEvictedHead >= rpcReplayAdmissionTombstones {
 		return rpcReplayRateLimited, nil
 	}
 	if r.results == nil {
@@ -186,30 +194,66 @@ func (r *rpcReplayCache) evict() {
 }
 
 func (r *rpcReplayCache) rememberEvicted(msgID int64) {
-	if r.recentlyEvicted == nil {
-		r.recentlyEvicted = make(map[int64]time.Time)
+	now := time.Now()
+	if r.recentlyEvictedEpoch.IsZero() {
+		r.recentlyEvictedEpoch = now
 	}
-	expiresAt := time.Now().Add(rpcReplayDispatchWindow)
-	r.recentlyEvicted[msgID] = expiresAt
-	r.recentlyEvictedOrder = append(r.recentlyEvictedOrder, rpcReplayExpiry{msgID: msgID, expiresAt: expiresAt})
+	bucket := int64(now.Sub(r.recentlyEvictedEpoch) / time.Second)
+	expiresAfter := time.Duration((bucket+1)*int64(time.Second)) + rpcReplayDispatchWindow
+	last := len(r.recentlyEvictedBatches) - 1
+	if last >= r.recentlyEvictedBatchHead && r.recentlyEvictedBatches[last].expiresAfter == expiresAfter {
+		r.recentlyEvictedBatches[last].count++
+	} else {
+		r.recentlyEvictedBatches = append(r.recentlyEvictedBatches, rpcReplayExpiryBatch{
+			expiresAfter: expiresAfter,
+			count:        1,
+		})
+	}
+	r.recentlyEvictedIDs = append(r.recentlyEvictedIDs, msgID)
 }
 
 func (r *rpcReplayCache) pruneRecentlyEvicted(now time.Time) {
-	for len(r.recentlyEvictedOrder) > 0 && !r.recentlyEvictedOrder[0].expiresAt.After(now) {
-		oldest := r.recentlyEvictedOrder[0]
-		r.recentlyEvictedOrder[0] = rpcReplayExpiry{}
-		r.recentlyEvictedOrder = r.recentlyEvictedOrder[1:]
-		if expiresAt, ok := r.recentlyEvicted[oldest.msgID]; ok && expiresAt.Equal(oldest.expiresAt) {
-			delete(r.recentlyEvicted, oldest.msgID)
-		}
+	if r.recentlyEvictedEpoch.IsZero() {
+		return
+	}
+	elapsed := now.Sub(r.recentlyEvictedEpoch)
+	for r.recentlyEvictedBatchHead < len(r.recentlyEvictedBatches) &&
+		r.recentlyEvictedBatches[r.recentlyEvictedBatchHead].expiresAfter <= elapsed {
+		batch := &r.recentlyEvictedBatches[r.recentlyEvictedBatchHead]
+		r.recentlyEvictedHead += batch.count
+		*batch = rpcReplayExpiryBatch{}
+		r.recentlyEvictedBatchHead++
+	}
+	if r.recentlyEvictedHead == len(r.recentlyEvictedIDs) {
+		r.recentlyEvictedIDs = nil
+		r.recentlyEvictedHead = 0
+		r.recentlyEvictedBatches = nil
+		r.recentlyEvictedBatchHead = 0
+		r.recentlyEvictedEpoch = time.Time{}
+		return
+	}
+	if r.recentlyEvictedHead*2 >= len(r.recentlyEvictedIDs) {
+		live := r.recentlyEvictedIDs[r.recentlyEvictedHead:]
+		compacted := make([]int64, len(live))
+		copy(compacted, live)
+		r.recentlyEvictedIDs = compacted
+		r.recentlyEvictedHead = 0
+	}
+	if r.recentlyEvictedBatchHead*2 >= len(r.recentlyEvictedBatches) {
+		live := r.recentlyEvictedBatches[r.recentlyEvictedBatchHead:]
+		compacted := make([]rpcReplayExpiryBatch, len(live))
+		copy(compacted, live)
+		r.recentlyEvictedBatches = compacted
+		r.recentlyEvictedBatchHead = 0
 	}
 }
 
 func (r *rpcReplayCache) retryAfter(now time.Time) time.Duration {
-	if len(r.recentlyEvictedOrder) == 0 {
+	if r.recentlyEvictedBatchHead >= len(r.recentlyEvictedBatches) || r.recentlyEvictedEpoch.IsZero() {
 		return time.Second
 	}
-	if wait := r.recentlyEvictedOrder[0].expiresAt.Sub(now); wait > time.Second {
+	elapsed := now.Sub(r.recentlyEvictedEpoch)
+	if wait := r.recentlyEvictedBatches[r.recentlyEvictedBatchHead].expiresAfter - elapsed; wait > time.Second {
 		return wait
 	}
 	return time.Second
