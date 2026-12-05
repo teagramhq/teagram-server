@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/blob"
@@ -153,18 +154,36 @@ func TestLegacyInputReplyToDispatcherStoresReplyAndPushesHeader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recipient: %v", err)
 	}
+	other, err := s.CreateUser(ctx, "+15551296403")
+	if err != nil {
+		t.Fatalf("other user: %v", err)
+	}
+	if _, _, _, duplicate, err := s.SendMessage(ctx, other.ID, sender.ID, "prior sender event", 9940100, 0, 0); err != nil || duplicate {
+		t.Fatalf("store prior sender event: duplicate=%v err=%v", duplicate, err)
+	}
 	target, _, _, duplicate, err := s.SendMessage(ctx, sender.ID, recipient.ID, "reply target", 9940101, 0, 0)
 	if err != nil || duplicate {
 		t.Fatalf("store reply target: duplicate=%v err=%v", duplicate, err)
-	}
-	recipientState, err := s.State(ctx, recipient.ID)
-	if err != nil {
-		t.Fatalf("recipient state before reply: %v", err)
 	}
 	recipientTarget, ok, err := s.MessageByOwnerLocal(ctx, recipient.ID, target.PeerLocalID)
 	if err != nil || !ok {
 		t.Fatalf("recipient reply target: ok=%v err=%v", ok, err)
 	}
+	registry := mtproto.NewSessionRegistry()
+	transports := []*recordingNotifyTransport{{}, {}}
+	keys := []crypto.AuthKey{retryTestKey(41), retryTestKey(42)}
+	for i, layer := range []int{228, 233} {
+		conn := mtproto.NewTestConn(transports[i], keys[i])
+		conn.SetOwner(recipient.ID)
+		declareLayerForTest(t, conn, layer)
+		if !registry.Add(recipient.ID, conn) {
+			t.Fatalf("register layer %d recipient connection", layer)
+		}
+		t.Cleanup(func() { registry.Remove(recipient.ID, conn) })
+	}
+	updater := NewUpdater(s, 2, registry, nil, pgtest.PeerDeriver())
+	updater.Deliver(ctx, recipient.ID)
+	pushStarts := []int{len(transports[0].framesFrom(0)), len(transports[1].framesFrom(0))}
 	h := testHandlers(s)
 	request := &tg.MessagesSendMessageRequest{
 		Peer: &tg.InputPeerUser{
@@ -206,14 +225,12 @@ func TestLegacyInputReplyToDispatcherStoresReplyAndPushesHeader(t *testing.T) {
 	}
 	assertLayerCompatReplyHeader(t, "legacy send RPC", frames[0].rpc.Updates, int(target.LocalID))
 
-	updates, err := h.buildUpdates(ctx, recipient.ID, recipientState.Pts, true)
-	if err != nil {
-		t.Fatalf("build recipient difference: %v", err)
+	if target.LocalID == recipientTarget.LocalID {
+		t.Fatalf("test requires distinct sender and recipient local IDs, both are %d", target.LocalID)
 	}
-	if len(updates.ups) != 1 {
-		t.Fatalf("recipient difference updates = %d, want one reply", len(updates.ups))
-	}
-	assertLayerCompatReplyHeader(t, "legacy reply getDifference push", updates.ups, int(recipientTarget.LocalID))
+	updater.Deliver(ctx, recipient.ID)
+	assertLayerCompatReplyPush(t, "layer 228 live reply fan-out", keys[0], transports[0].framesFrom(pushStarts[0]), 0x1b97dd66, int(recipientTarget.LocalID))
+	assertLayerCompatReplyPush(t, "layer 233 live reply fan-out", keys[1], transports[1].framesFrom(pushStarts[1]), tg.MessageReplyHeaderTypeID, int(recipientTarget.LocalID))
 
 	messages, err := s.History(ctx, sender.ID, store.PeerTypeUser, recipient.ID, 0, 10)
 	if err != nil {
@@ -228,6 +245,58 @@ func TestLegacyInputReplyToDispatcherStoresReplyAndPushesHeader(t *testing.T) {
 		}
 	}
 	t.Fatalf("sender history omitted legacy reply %d", request.RandomID)
+}
+
+func declareLayerForTest(t *testing.T, conn *mtproto.Conn, layer int) {
+	t.Helper()
+	var body bin.Buffer
+	if err := (&tg.InvokeWithLayerRequest{Layer: layer, Query: &tg.HelpGetConfigRequest{}}).Encode(&body); err != nil {
+		t.Fatalf("encode layer %d declaration: %v", layer, err)
+	}
+	setLayer := mtproto.UnpackInvoke(mtproto.HandlerFunc(func(*mtproto.Conn, *mtproto.Request) error { return nil }))
+	if err := setLayer.OnMessage(conn, &mtproto.Request{Buf: &body, Ctx: context.Background()}); err != nil {
+		t.Fatalf("declare layer %d: %v", layer, err)
+	}
+	if got, known := conn.DeclaredLayer(); !known || got != int64(layer) {
+		t.Fatalf("DeclaredLayer() = %d, %v; want %d, true", got, known, layer)
+	}
+}
+
+func assertLayerCompatReplyPush(t *testing.T, path string, key crypto.AuthKey, frames [][]byte, wantConstructor uint32, wantID int) {
+	t.Helper()
+	if len(frames) != 1 {
+		t.Fatalf("%s frames = %d, want one push", path, len(frames))
+	}
+	cipher := crypto.NewClientCipher(crypto.DefaultRand())
+	message, err := cipher.DecryptFromBuffer(key, &bin.Buffer{Buf: frames[0]})
+	if err != nil {
+		t.Fatalf("%s decrypt push: %v", path, err)
+	}
+	body := message.Data()
+	wantIDBytes := make([]byte, 4)
+	binary.LittleEndian.PutUint32(wantIDBytes, wantConstructor)
+	otherConstructor := uint32(tg.MessageReplyHeaderTypeID)
+	if wantConstructor == otherConstructor {
+		otherConstructor = 0x1b97dd66
+	}
+	otherIDBytes := make([]byte, 4)
+	binary.LittleEndian.PutUint32(otherIDBytes, otherConstructor)
+	if !bytes.Contains(body, wantIDBytes) || bytes.Contains(body, otherIDBytes) {
+		t.Fatalf("%s wire constructors include wanted %#08x=%t, other %#08x=%t", path, wantConstructor, bytes.Contains(body, wantIDBytes), otherConstructor, bytes.Contains(body, otherIDBytes))
+	}
+	decoded := append([]byte(nil), body...)
+	if wantConstructor == 0x1b97dd66 {
+		for offset := 0; offset+4 <= len(decoded); offset++ {
+			if binary.LittleEndian.Uint32(decoded[offset:offset+4]) == wantConstructor {
+				binary.LittleEndian.PutUint32(decoded[offset:offset+4], tg.MessageReplyHeaderTypeID)
+			}
+		}
+	}
+	updates := &tg.Updates{}
+	if err := updates.Decode(&bin.Buffer{Buf: decoded}); err != nil {
+		t.Fatalf("%s decode updates: %v", path, err)
+	}
+	assertLayerCompatReplyHeader(t, path, updates.Updates, wantID)
 }
 
 func assertLayerCompatReplyHeader(t *testing.T, path string, updates []tg.UpdateClass, wantID int) {

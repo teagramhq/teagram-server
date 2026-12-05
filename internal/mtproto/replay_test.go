@@ -1,9 +1,12 @@
 package mtproto_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -141,6 +144,80 @@ func TestResentRequestIsAnsweredFromFirstExecution(t *testing.T) {
 			t.Fatalf("result %d = %x, want boolTrue %x", i, res, want)
 		}
 	}
+}
+
+func TestResentRequestUsesCurrentDeclaredLayer(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	const (
+		sessionID = 42
+		firstID   = 1 << 32
+	)
+	keys := &bindingKeyStore{key: key, users: []int64{7}}
+	h := &countingHandler{reply: func(c *mtproto.Conn, req *mtproto.Request, _ int) error {
+		return c.SendResult(req, &tg.Updates{
+			Updates: []tg.UpdateClass{&tg.UpdateNewMessage{
+				Message: &tg.Message{
+					PeerID:  &tg.PeerUser{UserID: 7},
+					Date:    1_700_000_000,
+					Message: "replay test",
+					ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 55},
+				},
+			}},
+		})
+	}}
+	srv := mtproto.New(exchange.PrivateKey{}, 2, keys, mtproto.UnpackInvoke(h), nil)
+	conn := &recordingFrameConn{frames: [][]byte{
+		clientFrame(t, key, sessionID, firstID, &tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.HelpGetConfigRequest{}}),
+		clientFrame(t, key, sessionID, firstID+4, &tg.InvokeWithLayerRequest{Layer: 233, Query: &tg.HelpGetConfigRequest{}}),
+		clientFrame(t, key, sessionID, firstID, &tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.HelpGetConfigRequest{}}),
+	}}
+	if err := srv.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
+		t.Fatalf("ServeConn = %v, want io.EOF once the script is exhausted", err)
+	}
+	bodies := conn.replies(t, key)
+	if got := h.calls[firstID]; got != 1 {
+		t.Fatalf("handler ran %d times for one msg_id, want 1", got)
+	}
+	results := resultsFor(bodies, firstID)
+	if len(results) != 2 {
+		t.Fatalf("got %d results for the msg_id, want original and replay", len(results))
+	}
+	assertReplyHeaderResultLayer(t, results[0], 0x1b97dd66)
+	assertReplyHeaderResultLayer(t, results[1], tg.MessageReplyHeaderTypeID)
+}
+
+func assertReplyHeaderResultLayer(t *testing.T, result []byte, wantConstructor uint32) {
+	t.Helper()
+	constructor := make([]byte, 4)
+	binary.LittleEndian.PutUint32(constructor, wantConstructor)
+	if !bytes.Contains(result, constructor) {
+		t.Fatalf("reply header constructor %#08x is absent from %x", wantConstructor, result)
+	}
+	decoded := slices.Clone(result)
+	for offset := 0; offset+4 <= len(decoded); offset++ {
+		if binary.LittleEndian.Uint32(decoded[offset:offset+4]) == 0x1b97dd66 {
+			binary.LittleEndian.PutUint32(decoded[offset:offset+4], tg.MessageReplyHeaderTypeID)
+		}
+	}
+	var updates tg.Updates
+	if err := updates.Decode(&bin.Buffer{Buf: decoded}); err != nil {
+		t.Fatalf("decode replay result with normalized reply header: %v", err)
+	}
+	for _, update := range updates.Updates {
+		if messageUpdate, ok := update.(*tg.UpdateNewMessage); ok {
+			message, ok := messageUpdate.Message.(*tg.Message)
+			if !ok {
+				t.Fatalf("message = %T, want *tg.Message", messageUpdate.Message)
+			}
+			header, ok := message.ReplyTo.(*tg.MessageReplyHeader)
+			if !ok || header.ReplyToMsgID != 55 {
+				t.Fatalf("reply header = %#v, want reply id 55", message.ReplyTo)
+			}
+			return
+		}
+	}
+	t.Fatal("result has no new-message update")
 }
 
 // TestResentRequestScopedToKeyAndSession pins that a remembered result never

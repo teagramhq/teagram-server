@@ -37,10 +37,16 @@ func ForLayer(enc bin.Encoder, layer int64, known bool) bin.Encoder {
 	}); ok {
 		return layered.ForLayer(layer, known)
 	}
-	if !known || layer >= firstLayerWithNewConstructors {
+	if !NeedsLegacyConstructors(layer, known) {
 		return enc
 	}
 	return legacyEncoder{enc: enc}
+}
+
+// NeedsLegacyConstructors reports whether a declared layer uses the
+// pre-232 constructor set adapted by ForLayer.
+func NeedsLegacyConstructors(layer int64, known bool) bool {
+	return known && layer < firstLayerWithNewConstructors
 }
 
 type legacyEncoder struct {

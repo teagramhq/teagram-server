@@ -1559,6 +1559,7 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 	writeCtx, cancel := c.boundedWriteContext(context.WithoutCancel(req.Ctx))
 	defer cancel()
 
+	source := msg
 	layer, known := c.DeclaredLayer()
 	msg = layercompat.ForLayer(msg, layer, known)
 	var buf bin.Buffer
@@ -1594,7 +1595,7 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 		if req.rpcResult == "" {
 			req.rpcResult = RPCResultSuccess
 		}
-		c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, replay)
+		c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, replay, source, layercompat.NeedsLegacyConstructors(layer, known))
 		c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)
 		if onSuccess != nil {
 			onSuccess()

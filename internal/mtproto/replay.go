@@ -10,6 +10,8 @@ import (
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/proto"
+
+	"github.com/teagramhq/teagram-server/internal/layercompat"
 )
 
 // Bounds on what one connection remembers about requests it has answered.
@@ -44,10 +46,10 @@ const (
 type rpcReplayCache struct {
 	authKey int64
 	session int64
-	// results maps a dispatched msg_id to its encoded rpc_result. A nil result
-	// means the request is still running, or its result was over
-	// rpcReplayMaxEntryBytes: either way a duplicate is dropped.
-	results map[int64][]byte
+	// results maps a dispatched msg_id to its encoded rpc_result and source
+	// encoder. A nil result means the request is still running, or its result
+	// was over rpcReplayMaxEntryBytes: either way a duplicate is dropped.
+	results map[int64]*rpcReplayResult
 	// order holds the msg_ids in results, oldest first.
 	order []int64
 	bytes int
@@ -56,13 +58,19 @@ type rpcReplayCache struct {
 	lowWater int64
 }
 
+type rpcReplayResult struct {
+	wire        []byte
+	message     bin.Encoder
+	legacyLayer bool
+}
+
 func (r *rpcReplayCache) reset(authKey, session int64) {
 	*r = rpcReplayCache{authKey: authKey, session: session}
 }
 
 // begin records msgID as dispatched unless it was seen before, in which case
 // it reports how to treat the duplicate and any result to answer it with.
-func (r *rpcReplayCache) begin(authKey, session, msgID int64) (rpcReplayVerdict, []byte) {
+func (r *rpcReplayCache) begin(authKey, session, msgID int64) (rpcReplayVerdict, *rpcReplayResult) {
 	if r.authKey != authKey || r.session != session {
 		r.reset(authKey, session)
 	}
@@ -76,7 +84,7 @@ func (r *rpcReplayCache) begin(authKey, session, msgID int64) (rpcReplayVerdict,
 		return rpcReplayTooLow, nil
 	}
 	if r.results == nil {
-		r.results = make(map[int64][]byte)
+		r.results = make(map[int64]*rpcReplayResult)
 	}
 	r.results[msgID] = nil
 	r.order = append(r.order, msgID)
@@ -96,11 +104,14 @@ func (r *rpcReplayCache) awaiting(authKey, session, msgID int64) bool {
 
 // record stores the encoded rpc_result sent for msgID. A result over the
 // per-entry cap stays unrecorded, leaving the request answered without a body.
-func (r *rpcReplayCache) record(authKey, session, msgID int64, result []byte) {
+func (r *rpcReplayCache) record(authKey, session, msgID int64, result []byte, message bin.Encoder, legacyLayer bool) {
 	if !r.awaiting(authKey, session, msgID) || len(result) > rpcReplayMaxEntryBytes {
 		return
 	}
-	r.results[msgID] = result
+	if len(result) == 0 {
+		return
+	}
+	r.results[msgID] = &rpcReplayResult{wire: result, message: message, legacyLayer: legacyLayer}
 	r.bytes += len(result)
 	r.evict()
 }
@@ -109,7 +120,9 @@ func (r *rpcReplayCache) evict() {
 	for len(r.order) > rpcReplayMaxEntries || r.bytes > rpcReplayMaxBytes {
 		oldest := r.order[0]
 		r.order = r.order[1:]
-		r.bytes -= len(r.results[oldest])
+		if result := r.results[oldest]; result != nil {
+			r.bytes -= len(result.wire)
+		}
 		delete(r.results, oldest)
 		r.lowWater = max(r.lowWater, oldest)
 	}
@@ -140,8 +153,20 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		return false, nil
 	case rpcReplayAnswer:
 		c.answeredLocked(req.MsgID)
-		// sendLocked encrypts in place, so the stored result is copied.
-		sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &bin.Buffer{Buf: slices.Clone(result)})
+		// sendLocked encrypts in place, so the stored result is copied. A
+		// connection may have declared another layer since the original
+		// execution; re-encode its source result when that changes the
+		// constructor family while keeping the original request deduplicated.
+		wire := result.wire
+		layer, known := c.DeclaredLayer()
+		if layercompat.NeedsLegacyConstructors(layer, known) != result.legacyLayer {
+			wire, sendErr = encodeReplayResult(req.MsgID, result.message, layer, known)
+			if sendErr != nil {
+				c.writeMu.Unlock()
+				return false, fmt.Errorf("re-encode duplicate result for declared layer %d: %w", layer, sendErr)
+			}
+		}
+		sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &bin.Buffer{Buf: slices.Clone(wire)})
 	case rpcReplayTooLow:
 		var b bin.Buffer
 		if err := (&mt.BadMsgNotification{
@@ -163,4 +188,16 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		return false, fmt.Errorf("answer duplicate request: %w", sendErr)
 	}
 	return false, nil
+}
+
+func encodeReplayResult(msgID int64, message bin.Encoder, layer int64, known bool) ([]byte, error) {
+	var result bin.Buffer
+	if err := layercompat.ForLayer(message, layer, known).Encode(&result); err != nil {
+		return nil, fmt.Errorf("encode layer-compatible result: %w", err)
+	}
+	var wire bin.Buffer
+	if err := (&proto.Result{RequestMessageID: msgID, Result: result.Raw()}).Encode(&wire); err != nil {
+		return nil, fmt.Errorf("encode result envelope: %w", err)
+	}
+	return wire.Copy(), nil
 }
