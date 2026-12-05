@@ -14,12 +14,51 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
+def remove_lima_egress_dependency(contents: str) -> str:
+    lines = contents.splitlines(keepends=True)
+    backend_starts = [
+        index
+        for index, line in enumerate(lines)
+        if line.rstrip("\r\n") == "backend turnstile_egress"
+    ]
+    if len(backend_starts) != 1:
+        fail("template egress backend is invalid")
+    backend_start = backend_starts[0]
+    backend_end = next(
+        (
+            index
+            for index in range(backend_start + 1, len(lines))
+            if lines[index].strip() and not lines[index][0].isspace()
+        ),
+        None,
+    )
+    if backend_end is None:
+        fail("template egress backend is unterminated")
+    del lines[backend_start:backend_end]
+
+    health_dependency = "monitor fail if { nbsrv(turnstile_egress) eq 0 }"
+    health_lines = [
+        index for index, line in enumerate(lines) if line.strip() == health_dependency
+    ]
+    if len(health_lines) != 1:
+        fail("template egress health dependency is invalid")
+    del lines[health_lines[0]]
+
+    rendered = "".join(lines)
+    if "turnstile_egress" in rendered or "turnstile-egress" in rendered:
+        fail("Lima configuration still references the egress backend")
+    return rendered
+
+
 def main() -> None:
-    if len(sys.argv) != 4:
-        fail("usage: render-haproxy-config.py <active-service> <template> <destination>")
-    active, template_arg, destination_arg = sys.argv[1:]
+    if len(sys.argv) not in {4, 5}:
+        fail("usage: render-haproxy-config.py <active-service> <template> <destination> [target]")
+    active, template_arg, destination_arg = sys.argv[1:4]
+    target = sys.argv[4] if len(sys.argv) == 5 else "charlie"
     if active not in {"teagramd", "teagramd-next"}:
         fail("invalid active service")
+    if target not in {"charlie", "lima"}:
+        fail("invalid deployment target")
 
     template = pathlib.Path(template_arg)
     destination = pathlib.Path(destination_arg)
@@ -37,6 +76,8 @@ def main() -> None:
     contents = contents.replace(
         "@TEAGRAMD_NEXT_DISABLED@", "" if active == "teagramd-next" else " disabled"
     )
+    if target == "lima":
+        contents = remove_lima_egress_dependency(contents)
 
     destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     if destination.parent.is_symlink() or not destination.parent.is_dir():

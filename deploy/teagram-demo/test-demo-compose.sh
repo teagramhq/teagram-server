@@ -752,6 +752,7 @@ for cleanup_path in (
 if 'test-general-moderation-isolated-compose.sh' not in workflow:
     raise SystemExit("CI Compose job does not run the isolated General moderation smoke")
 PY
+python3 "$SCRIPT_DIR/test-haproxy-config-renderer.py"
 
 (
   demo_compose() {
@@ -2036,6 +2037,9 @@ assert_text_order(runtime_prepare, "demo-common.sh HAProxy runtime directory iso
     '\n  fi\n',
     'python3 "$DEMO_SCRIPT_DIR/render-haproxy-config.py"',
 ])
+renderer_call = runtime_prepare.split('python3 "$DEMO_SCRIPT_DIR/render-haproxy-config.py"', 1)[1]
+if '"$DEMO_DEPLOY_TARGET"' not in renderer_call:
+    raise SystemExit("demo-common.sh: HAProxy renderer must receive the deployment target")
 forced_command = Path(sys.argv[5]).read_text(encoding="utf-8")
 wipe = Path(sys.argv[1]).read_text(encoding="utf-8")
 if 'LOCK_PATH="$DEMO_REPO_ROOT/.state/deploy.lock"' not in wipe:

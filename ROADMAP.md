@@ -793,10 +793,29 @@ Tracked so shortcuts don't rot into "later means never".
   and kept in Postgres but never rendered: `tg.Channel` in gotd v0.162.0
   carries no `Version` field, unlike `tg.Chat`. — M7
 
-- **Status privacy settings.** Any account sharing a non-deleted 1:1 dialog can see any other
-  account's live status. The Telegram hide-online-status controls (hide-all,
-  hide-from-non-contacts) are deferred pending a contacts and block-list model; the fan-out target
-  set has no membership boundary to gate on until one exists. — M9
+- **Account privacy keys.** `statusTimestamp` is the only settable key; its
+  stored rules are enforced for last-seen status. The other keys are read-only
+  because the server has no per-key enforcement path: `phoneNumber` returns
+  `disallowAll` because `userToTL` and `users.getFullUser` include a phone only
+  on the owner's own record; `addedByPhone` returns `allowAll` because
+  `contacts.resolvePhone` resolves registered numbers for any signed-in caller;
+  `profilePhoto` returns `allowAll` because its only filter is the block list;
+  `about` returns `allowAll` because `users.getFullUser` exposes it to any
+  caller; `forwards` returns `allowAll` because forwarded messages name the
+  original sender to every recipient; `chatInvite` returns `allowAll` because
+  invite handlers do not check the invited person's privacy settings; and
+  `phoneCall`, `phoneP2P`, `voiceMessages`, `birthday`, `starGiftsAutoSave`,
+  `noPaidMessages`, and `savedMusic` return `allowAll` because the feature is
+  absent or has no privacy gate. `account.setPrivacy` rejects every read-only
+  key with `PRIVACY_KEY_INVALID`. Any change that adds a phone exposure path or
+  a gate for an `allowAll` key must update the key table in the same PR.
+
+- **Status privacy settings.** The stored `statusTimestamp` rule is enforced for live and last-seen
+  status, including status pushes: `everybody`, `contacts`, and `nobody` base rules, per-user
+  allow/disallow exceptions, and block state. Viewers without exact access receive coarse time
+  buckets; viewers blocked by the owner receive an empty status. Other Telegram rule variants for
+  chat participants, close friends, premium, and bots remain unsupported and return
+  `PRIVACY_VALUE_INVALID`. — M9
 - **Cross-replica status delivery in the E2E gate.** The M9 E2E status tests run single-process;
   cross-replica delivery is covered by the existing `LISTEN`/`NOTIFY` architecture but is not gated
   against a two-replica topology. — M9

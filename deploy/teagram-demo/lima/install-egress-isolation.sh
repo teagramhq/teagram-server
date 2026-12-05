@@ -25,6 +25,11 @@ readonly -a DEMO_IPV4_SUBNETS=(
   198.18.132.0/24
   198.18.133.0/24
 )
+readonly -a DEMO_IPV4_GATEWAYS=(
+  198.18.130.128
+  198.18.132.1
+  198.18.133.1
+)
 readonly -a DEMO_NETWORKS=(
   teagram-demo_backend
   teagram-demo_egress
@@ -53,6 +58,8 @@ FIREWALL_LOCK_ACQUIRED=0
 FRAGMENT_LINK_HOST_MIGRATED=0
 OOM_EVENT_MONITOR_PID=''
 OOM_EVENT_MONITOR_TOKEN=''
+DEMO_COMMON_LOADED=0
+TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256=''
 
 fail() {
   printf 'demo egress isolation: %s\n' "$1" >&2
@@ -143,6 +150,14 @@ render_rules() {
 }
 
 ipv4_gateway_for_subnet() {
+  local index
+  for ((index = 0; index < ${#DEMO_IPV4_SUBNETS[@]}; index++)); do
+    if [[ "$1" == "${DEMO_IPV4_SUBNETS[$index]}" ]]; then
+      printf '%s\n' "${DEMO_IPV4_GATEWAYS[$index]}"
+      return 0
+    fi
+  done
+
   python3 - "$1" <<'PY'
 import ipaddress
 import sys
@@ -191,6 +206,33 @@ render_mode() {
     validate_render_subnet "$family" "$subnet" || fail 'invalid render subnet'
   done
   render_rules "$family" "${subnets[@]}"
+}
+
+render_network_subnets() {
+  local index short_name
+  ((${#DEMO_NETWORKS[@]} == ${#DEMO_IPV4_SUBNETS[@]})) \
+    || fail 'demo network and IPv4 subnet lists are inconsistent'
+  printf '{'
+  for ((index = 0; index < ${#DEMO_NETWORKS[@]}; index++)); do
+    short_name=${DEMO_NETWORKS[$index]#teagram-demo_}
+    ((index == 0)) || printf ','
+    printf '"%s":"%s"' "$short_name" "${DEMO_IPV4_SUBNETS[$index]}"
+  done
+  printf '}\n'
+}
+
+render_network_gateways() {
+  local index short_name
+  ((${#DEMO_NETWORKS[@]} == ${#DEMO_IPV4_SUBNETS[@]} \
+    && ${#DEMO_NETWORKS[@]} == ${#DEMO_IPV4_GATEWAYS[@]})) \
+    || fail 'demo network and IPv4 gateway lists are inconsistent'
+  printf '{'
+  for ((index = 0; index < ${#DEMO_NETWORKS[@]}; index++)); do
+    short_name=${DEMO_NETWORKS[$index]#teagram-demo_}
+    ((index == 0)) || printf ','
+    printf '"%s":"%s"' "$short_name" "${DEMO_IPV4_GATEWAYS[$index]}"
+  done
+  printf '}\n'
 }
 
 load_ipv6_subnets() {
@@ -422,7 +464,8 @@ ensure_source_hooks() {
   mapfile -t parent_rules < <(sed -n "/^-A $parent_chain /p" <<<"$listing")
 
   for ((index = 0; index < ${#expected_hooks[@]}; index++)); do
-    if [[ "${parent_rules[$index]:-}" != "${expected_hooks[$index]}" ]]; then
+    if ! source_hook_rule_matches_order_independent \
+      "${parent_rules[$index]:-}" "${expected_hooks[$index]}"; then
       prefix_matches=0
       break
     fi
@@ -487,6 +530,57 @@ ensure_source_hooks() {
       delete_listed_rule "$binary" "$parent_chain" "$line"
     fi
   done
+}
+
+source_hook_rule_matches_order_independent() {
+  local listed_rule=$1 expected_rule=$2 index option value
+  local listed_interface listed_source listed_target
+  local expected_interface expected_source expected_target
+  local -a listed_fields=() expected_fields=()
+  local -A listed_options=() expected_options=()
+
+  read -r -a listed_fields <<<"$listed_rule"
+  read -r -a expected_fields <<<"$expected_rule"
+  ((${#listed_fields[@]} >= 2 && ${#listed_fields[@]} == ${#expected_fields[@]})) \
+    || return 1
+  [[ ${listed_fields[0]} == "${expected_fields[0]}" \
+    && ${listed_fields[1]} == "${expected_fields[1]}" ]] || return 1
+  (((${#listed_fields[@]} - 2) % 2 == 0)) || return 1
+
+  for ((index = 2; index < ${#listed_fields[@]}; index += 2)); do
+    option=${listed_fields[$index]}
+    value=${listed_fields[$((index + 1))]}
+    case $option in
+      -i) option=i ;;
+      -s) option=s ;;
+      -j) option=j ;;
+      *) return 1 ;;
+    esac
+    [[ -z ${listed_options[$option]+x} ]] || return 1
+    listed_options[$option]=$value
+  done
+  for ((index = 2; index < ${#expected_fields[@]}; index += 2)); do
+    option=${expected_fields[$index]}
+    value=${expected_fields[$((index + 1))]}
+    case $option in
+      -i) option=i ;;
+      -s) option=s ;;
+      -j) option=j ;;
+      *) return 1 ;;
+    esac
+    [[ -z ${expected_options[$option]+x} ]] || return 1
+    expected_options[$option]=$value
+  done
+  listed_interface=${listed_options[i]:-}
+  listed_source=${listed_options[s]:-}
+  listed_target=${listed_options[j]:-}
+  expected_interface=${expected_options[i]:-}
+  expected_source=${expected_options[s]:-}
+  expected_target=${expected_options[j]:-}
+  [[ $listed_interface == "$expected_interface" \
+    && $listed_source == "$expected_source" \
+    && $listed_target == "$expected_target" ]] || return 1
+  ((${#listed_options[@]} == ${#expected_options[@]}))
 }
 
 remove_family() {
@@ -571,7 +665,8 @@ check_source_hooks() {
   (( ${#parent_rules[@]} >= ${#expected_hooks[@]} )) \
     || fail "$family $parent_chain isolation hooks are missing or out of order"
   for ((index = 0; index < ${#expected_hooks[@]}; index++)); do
-    [[ "${parent_rules[$index]}" == "${expected_hooks[$index]}" ]] \
+    source_hook_rule_matches_order_independent \
+      "${parent_rules[$index]}" "${expected_hooks[$index]}" \
       || fail "$family $parent_chain isolation hooks are missing or out of order"
   done
   for line in "${parent_rules[@]}"; do
@@ -640,6 +735,7 @@ compose_stack() {
     -u TG_RSA_KEY_FINGERPRINT \
     "${image_override[@]}" \
     TEAGRAM_DEMO_SECRETS_DIR="$COMPOSE_SECRETS_DIR" \
+    TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256="$TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256" \
     docker compose --env-file "$COMPOSE_ENV_FILE" --project-directory "$REPO_ROOT" \
       -f "$COMPOSE_FILE" --project-name teagram-demo "$@"
 }
@@ -652,14 +748,99 @@ active_release_image_ref() {
     return 0
   fi
   script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-  # shellcheck disable=SC2034
-  DEMO_DEPLOY_TARGET=lima
-  # shellcheck source=../demo-common.sh
-  # shellcheck disable=SC1091
-  source "$script_dir/../demo-common.sh"
+  load_demo_common_lima "$script_dir"
   # shellcheck disable=SC2034
   DEMO_ACTIVE_RELEASE_FILE=$active_file
   demo_active_image_ref
+}
+
+load_demo_common_lima() {
+  local script_dir=${1:-}
+  (( DEMO_COMMON_LOADED == 1 )) && return 0
+  if [[ -z $script_dir ]]; then
+    script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  fi
+  DEMO_DEPLOY_TARGET=lima
+  export DEMO_DEPLOY_TARGET
+  # shellcheck source=../demo-common.sh
+  # shellcheck disable=SC1091
+  source "$script_dir/../demo-common.sh"
+  DEMO_COMMON_LOADED=1
+}
+
+prepare_lima_haproxy_runtime() {
+  local script_dir config_file
+  script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  load_demo_common_lima "$script_dir"
+  demo_prepare_haproxy_runtime || fail 'cannot render the Lima HAProxy configuration'
+  config_file="$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
+  [[ -f $config_file && ! -L $config_file ]] || fail 'rendered Lima HAProxy configuration is missing or unsafe'
+  TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256=$(sha256sum -- "$config_file" | awk '{print $1}') \
+    || fail 'cannot hash the rendered Lima HAProxy configuration'
+  [[ $TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256 =~ ^[0-9a-f]{64}$ ]] \
+    || fail 'rendered Lima HAProxy configuration hash is invalid'
+  export TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
+}
+
+activate_lima_haproxy_runtime() {
+  local active_image_ref=$1 container_ids rendered_hash config_file current_hash
+  local -a containers=()
+  if [[ -z $TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256 ]]; then
+    prepare_lima_haproxy_runtime
+  else
+    load_demo_common_lima
+    config_file="$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
+    [[ -f $config_file && ! -L $config_file ]] \
+      || fail 'rendered Lima HAProxy configuration is missing or unsafe'
+    current_hash=$(sha256sum -- "$config_file" | awk '{print $1}') \
+      || fail 'cannot hash the rendered Lima HAProxy configuration'
+    if [[ $current_hash != "$TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256" ]]; then
+      prepare_lima_haproxy_runtime
+    fi
+  fi
+  container_ids=$(docker ps --all --quiet \
+    --filter label=com.docker.compose.project=teagram-demo \
+    --filter label=com.docker.compose.service=haproxy) \
+    || fail 'cannot inspect the Lima HAProxy container'
+  if [[ -n $container_ids ]]; then
+    mapfile -t containers <<<"$container_ids"
+  fi
+  if ((${#containers[@]} > 1)); then
+    fail 'multiple Lima HAProxy containers are present'
+  fi
+  if ((${#containers[@]} == 1)); then
+    rendered_hash=$(docker inspect --format \
+      '{{index .Config.Labels "com.teagram.demo.haproxy-rendered-config-sha256"}}' \
+      "${containers[0]}") || fail 'cannot inspect the Lima HAProxy rendered configuration label'
+    if [[ $rendered_hash == "$TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256" ]]; then
+      compose_stack "$active_image_ref" up -d --no-build --no-deps \
+        --wait --wait-timeout 120 haproxy \
+        || fail 'Lima HAProxy did not become healthy with the rendered configuration'
+    else
+      demo_validate_lima_haproxy_config \
+        || fail 'rendered Lima HAProxy configuration failed validation'
+      compose_stack "$active_image_ref" up -d --no-build --no-deps --force-recreate \
+        --wait --wait-timeout 120 haproxy \
+        || fail 'Lima HAProxy did not activate the rendered configuration'
+    fi
+  else
+    demo_validate_lima_haproxy_config \
+      || fail 'rendered Lima HAProxy configuration failed validation'
+    compose_stack "$active_image_ref" up -d --no-build --no-deps --force-recreate \
+      --wait --wait-timeout 120 haproxy \
+      || fail 'Lima HAProxy did not activate the rendered configuration'
+  fi
+  container_ids=$(docker ps --quiet \
+    --filter label=com.docker.compose.project=teagram-demo \
+    --filter label=com.docker.compose.service=haproxy) \
+    || fail 'cannot verify the running Lima HAProxy container'
+  mapfile -t containers <<<"$container_ids"
+  ((${#containers[@]} == 1)) || fail 'expected one running Lima HAProxy container after activation'
+  rendered_hash=$(docker inspect --format \
+    '{{index .Config.Labels "com.teagram.demo.haproxy-rendered-config-sha256"}}' \
+    "${containers[0]}") || fail 'cannot verify the running Lima HAProxy configuration label'
+  [[ $rendered_hash == "$TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256" ]] \
+    || fail 'running Lima HAProxy did not load the current rendered configuration'
 }
 
 disable_existing_restart_policies() {
@@ -671,6 +852,27 @@ disable_existing_restart_policies() {
   mapfile -t containers <<<"$ids"
   docker update --restart=no "${containers[@]}" >/dev/null \
     || fail 'cannot disable Docker restart policies for existing teagram-demo containers'
+}
+
+remove_stopped_project_containers() {
+  local container_states container_id state extra
+  local -a containers=()
+  container_states=$(docker ps --all --format '{{.ID}} {{.State}}' \
+    --filter label=com.docker.compose.project=teagram-demo) \
+    || fail 'cannot inspect existing teagram-demo container states'
+  while IFS=' ' read -r container_id state extra; do
+    [[ -n $container_id ]] || continue
+    [[ -n $state && -z $extra ]] || fail 'Docker returned an invalid teagram-demo container state'
+    case $state in
+      exited|created|dead) containers+=("$container_id") ;;
+      running|paused|restarting) ;;
+      *) fail "Docker returned an unknown teagram-demo container state: $state" ;;
+    esac
+  done <<<"$container_states"
+  ((${#containers[@]} == 0)) && return 0
+  # Remove containers only; named volumes hold PostgreSQL data and server keys.
+  docker rm "${containers[@]}" >/dev/null \
+    || fail 'cannot remove stopped teagram-demo containers before Compose create'
 }
 
 stack_start() {
@@ -686,14 +888,20 @@ stack_start_locked() {
   active_image_ref=$(active_release_image_ref) \
     || fail 'cannot read the validated active Lima release'
   disable_existing_restart_policies
+  remove_stopped_project_containers
   compose_stack "$active_image_ref" create --no-build \
     || fail 'cannot create Lima demo containers before applying their egress rules'
   apply_rules
   if [[ -n $active_image_ref ]]; then
     stack_reconcile_locked
   else
+    prepare_lima_haproxy_runtime
     compose_stack "$active_image_ref" up -d --no-build \
       || fail 'cannot start the Lima demo stack after applying its egress rules'
+    activate_lima_haproxy_runtime "$active_image_ref"
+    remove_legacy_squid_containers
+    compose_stack "$active_image_ref" up -d --no-build --remove-orphans \
+      || fail 'cannot remove orphaned Lima demo containers after HAProxy activation'
   fi
   stack_lock_release
 }
@@ -738,15 +946,41 @@ stack_lock_release() {
   fi
 }
 
+remove_legacy_squid_containers() {
+  local container_ids
+  local -a containers=()
+  container_ids=$(docker ps --all --quiet \
+    --filter label=com.docker.compose.project=teagram-demo \
+    --filter label=com.docker.compose.service=turnstile-egress) \
+    || fail 'cannot inspect legacy Lima Squid containers'
+  [[ -n $container_ids ]] || return 0
+  mapfile -t containers <<<"$container_ids"
+  docker rm --force "${containers[@]}" >/dev/null \
+    || fail 'cannot remove legacy Lima Squid containers'
+}
+
+cleanup_legacy_squid() {
+  local active_image_ref
+  require_root
+  require_repo_path
+  apply_rules
+  active_image_ref=$(active_release_image_ref) \
+    || fail 'cannot read the validated active Lima release before Squid cleanup'
+  activate_lima_haproxy_runtime "$active_image_ref"
+  remove_legacy_squid_containers
+  printf '%s\n' 'Lima egress rules are current; legacy Squid containers are absent'
+}
+
 stack_reconcile_locked() {
   local active_image_ref running_services service
   local -a running_services_list=()
   local -a missing_services=()
   local -A running=()
-  local -a expected_services=(postgres turnstile-egress teagramd haproxy edge cloudflared)
+  local -a expected_services=(postgres teagramd haproxy edge cloudflared)
 
   active_image_ref=$(active_release_image_ref) \
     || fail 'cannot read the validated active Lima release'
+  prepare_lima_haproxy_runtime
   running_services=$(compose_stack "$active_image_ref" ps --status running --services) \
     || fail 'cannot inspect running Lima demo services'
   mapfile -t running_services_list <<<"$running_services"
@@ -767,6 +1001,8 @@ stack_reconcile_locked() {
     done
     printf 'restarted Lima demo services: %s\n' "${missing_services[*]}"
   fi
+  activate_lima_haproxy_runtime "$active_image_ref"
+  remove_legacy_squid_containers
   stack_lock_release
 }
 
@@ -1101,8 +1337,10 @@ usage() {
   cat <<'USAGE'
 Usage:
   install-egress-isolation.sh [install]
-  install-egress-isolation.sh apply-rules|check|remove|uninstall
+  install-egress-isolation.sh apply-rules|check|remove|uninstall|cleanup-legacy-squid
   install-egress-isolation.sh stack-start|stack-stop|stack-supervise
+  install-egress-isolation.sh --print-network-subnets
+  install-egress-isolation.sh --print-network-gateways
   install-egress-isolation.sh --render-v4 [source-subnet ...]
   install-egress-isolation.sh --render-v6 source-subnet [...]
 
@@ -1123,6 +1361,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       install_openrc_services
       printf '%s\n' 'OpenRC egress isolation and ordered stack services enabled'
       ;;
+    cleanup-legacy-squid) cleanup_legacy_squid ;;
     apply-rules) apply_rules ;;
     check) check_rules ;;
     remove) remove_rules ;;
@@ -1136,6 +1375,12 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     --render-v4)
       shift
       render_mode ipv4 "$@"
+      ;;
+    --print-network-subnets)
+      render_network_subnets
+      ;;
+    --print-network-gateways)
+      render_network_gateways
       ;;
     --render-v6)
       shift

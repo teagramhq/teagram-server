@@ -107,8 +107,7 @@ cleanup() {
   trap - EXIT
   if ((rc != 0)) && ((COMPOSE_READY)); then
     compose ps --all >&2 || true
-    compose logs --no-color --tail 80 postgres migrate teagramd turnstile-egress \
-      haproxy edge >&2 || true
+    compose logs --no-color --tail 80 postgres migrate teagramd haproxy edge >&2 || true
   fi
   if ! stop_event_monitor; then
     ((rc != 0)) || rc=1
@@ -179,7 +178,6 @@ sed -i "s#/srv/teagram-demo-blobs/data#$TMP_DIR/data#" \
 cp -a -- "$REPO_ROOT/migrations" "$FIXTURE_ROOT/migrations"
 install -d -o root -g root -m 0755 "$FIXTURE_ROOT/.state"
 install -d -o 65532 -g 65532 -m 0700 "$TMP_DIR/data"
-install -d -o 584792 -g 584792 -m 1777 "$RUNTIME_DIR/tmp/turnstile-egress"
 install -d -o root -g root -m 1777 "$RUNTIME_DIR/tmp/haproxy" "$RUNTIME_DIR/tmp/edge"
 install -d -o 99 -g 99 -m 0700 "$RUNTIME_DIR/haproxy-run"
 install -d -o root -g root -m 0700 "$SECRETS_DIR" "$SECRETS_DIR/demo-accounts"
@@ -229,7 +227,6 @@ demo_prepare_client_config_dir
 [[ $(stat -c '%u:%g:%a' "$SECRETS_DIR/turnstile-qa-bypass-token") == 0:65532:440 ]]
 [[ $(stat -c '%u:%g:%a' "$SECRETS_DIR/cloudflared.env") == 0:0:600 ]]
 [[ $(stat -c '%u:%g:%a' "$TMP_DIR/data") == 65532:65532:700 ]]
-[[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/tmp/turnstile-egress") == 584792:584792:1777 ]]
 [[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/tmp/haproxy") == 0:0:1777 ]]
 [[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/tmp/edge") == 0:0:1777 ]]
 [[ $(stat -c '%u:%g:%a' "$RUNTIME_DIR/haproxy-run") == 99:99:700 ]]
@@ -251,13 +248,6 @@ services:
       - type: bind
         source: $TMP_DIR/data
         target: /var/lib/teagramd-blobs
-        bind:
-          create_host_path: false
-  turnstile-egress:
-    volumes:
-      - type: bind
-        source: $RUNTIME_DIR/tmp/turnstile-egress
-        target: /tmp
         bind:
           create_host_path: false
   haproxy:
@@ -473,8 +463,6 @@ services:
       TG_UPLOADS_DISABLED: "false"
       TG_CLIENT_ADDR_TRUST: socket
       TG_CLIENT_ADDR_PROXY_CIDRS: ""
-      HTTP_PROXY: ""
-      HTTPS_PROXY: ""
       TG_TURNSTILE_SITE_KEY: ""
       TG_TURNSTILE_SECRET_KEY_FILE: ""
       TG_TURNSTILE_QA_BYPASS_TOKEN_FILE: ""

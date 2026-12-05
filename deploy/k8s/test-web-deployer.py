@@ -93,7 +93,7 @@ deployment = {
 }
 service = {
     "apiVersion": "v1", "kind": "Service", "metadata": {"name": "teagram-web"},
-    "spec": {"type": "ClusterIP", "selector": labels, "ports": [{"port": 80, "targetPort": 8080}]},
+    "spec": {"type": "ClusterIP", "selector": labels, "ports": [{"name": "http", "port": 80, "targetPort": 8080}]},
 }
 if os.environ.get("WEB_DEPLOYER_TEST_DISPOSABLE") != "1":
     raise SystemExit("WEB_DEPLOYER_TEST_DISPOSABLE=1 is required for this destructive cluster test")
@@ -114,7 +114,7 @@ expected_rules = [
     {"apiGroups": ["apps"], "resources": ["deployments"], "resourceNames": ["teagram-web"], "verbs": ["get", "list", "watch", "patch"]},
     {"apiGroups": ["apps"], "resources": ["deployments"], "resourceNames": ["cloudflared"], "verbs": ["get"]},
     {"apiGroups": [""], "resources": ["services"], "resourceNames": ["teagram-web"], "verbs": ["get", "patch"]},
-    {"apiGroups": [""], "resources": ["services/proxy"], "resourceNames": ["teagram-web"], "verbs": ["get"]},
+    {"apiGroups": [""], "resources": ["services/proxy"], "resourceNames": ["teagram-web:http"], "verbs": ["get"]},
     {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get", "list"]},
     {"apiGroups": [""], "resources": ["pods", "events"], "verbs": ["list"]},
 ]
@@ -173,7 +173,7 @@ web_ip = web_pod["status"]["podIP"]
 if not web_ip:
     raise AssertionError("web network probe pod has no IP")
 proxy_health = wait_for_web_proxy_backend(
-    f"/api/v1/namespaces/{NAMESPACE}/services/teagram-web/proxy/healthz",
+    f"/api/v1/namespaces/{NAMESPACE}/services/teagram-web:http/proxy/healthz",
 )
 if proxy_health.strip() != "web-ok":
     raise AssertionError(f"the web deployer service proxy returned an unexpected response: {proxy_health!r}")
@@ -204,7 +204,8 @@ for verb, resource, name in [("patch", "statefulsets.apps", "teagramd"),
                              ("get", "secrets", None), ("get", "pods/log", None),
                              ("create", "pods/exec", None), ("patch", "networkpolicies", "teagram-web")]:
     can_i("no", verb, resource, name)
-can_i("yes", "get", "services", "teagram-web", subresource="proxy")
+can_i("yes", "get", "services", "teagram-web:http", subresource="proxy")
+can_i("no", "get", "services", "teagram-web", subresource="proxy")
 can_i("no", "get", "services", "kubernetes", subresource="proxy")
 can_i("no", "get", "pods")
 can_i("no", "create", "pods", subresource="portforward")

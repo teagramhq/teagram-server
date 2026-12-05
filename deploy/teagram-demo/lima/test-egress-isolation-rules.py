@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import collections
+import fcntl
 import ipaddress
 import json
 import os
@@ -142,12 +143,20 @@ if operation == "-S":
     if chain not in firewall:
         missing_chain(chain)
     print(f"-N {chain}")
-    print(
-        "\n".join(
-            re.sub(r"(--comment )([^ ]+)", r'\1"\2"', rule)
-            for rule in firewall[chain]
-        )
-    )
+    listed_rules = [
+        re.sub(r"(--comment )([^ ]+)", r'\1"\2"', rule)
+        for rule in firewall[chain]
+    ]
+    if chain == "INPUT" and os.environ.get("TEAGRAM_TEST_CANONICALIZE_INPUT_HOOKS") == "1":
+        listed_rules = [
+            re.sub(
+                r"^(-A INPUT) -i (\S+) -s (\S+) (-j \S+)$",
+                r"\1 -s \3 -i \2 \4",
+                rule,
+            )
+            for rule in listed_rules
+        ]
+    print("\n".join(listed_rules))
 elif operation == "-C":
     chain = args[1]
     if chain not in firewall:
@@ -253,6 +262,16 @@ def render(family: str, *subnets: str) -> list[str]:
     return result.stdout.splitlines()
 
 
+def configured_gateways() -> dict[str, str]:
+    result = subprocess.run(
+        [str(SCRIPT), "--print-network-gateways"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(result.stdout)
+
+
 class EgressIsolationRuleTests(unittest.TestCase):
     @staticmethod
     def _initial_firewall_state() -> dict[str, dict[str, list[str]]]:
@@ -309,6 +328,7 @@ class EgressIsolationRuleTests(unittest.TestCase):
         listing_failure: str = "",
         docker_ready_after: int = 1,
         interleave_rule_change: bool = False,
+        canonicalize_input_hooks: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         path = os.pathsep.join((str(mock_bin), os.environ.get("PATH", "")))
         env = os.environ.copy()
@@ -320,6 +340,9 @@ class EgressIsolationRuleTests(unittest.TestCase):
                 "TEAGRAM_TEST_IPV6_NETWORKS": ",".join(ipv6_networks),
                 "TEAGRAM_TEST_LISTING_FAILURE": listing_failure,
                 "TEAGRAM_TEST_INTERLEAVE_RULE_CHANGE": "1" if interleave_rule_change else "0",
+                "TEAGRAM_TEST_CANONICALIZE_INPUT_HOOKS": (
+                    "1" if canonicalize_input_hooks else "0"
+                ),
                 "TEAGRAM_TEST_DOCKER_READY_AFTER": str(docker_ready_after),
                 "TEAGRAM_TEST_DOCKER_INFO_COUNT": str(
                     state_file.with_name("docker-info-count")
@@ -548,6 +571,36 @@ class EgressIsolationRuleTests(unittest.TestCase):
                         for rule in state[family][chain]
                     )
                 )
+
+    def test_input_hooks_accept_iptables_field_order_from_nf_tables_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            mock_bin, state_file = self._mock_firewall(directory)
+            initial_apply = self._run_firewall_mode(mock_bin, state_file, "apply-rules")
+            self.assertEqual(initial_apply.returncode, 0, initial_apply.stderr)
+            before = state_file.read_bytes()
+
+            canonicalized_apply = self._run_firewall_mode(
+                mock_bin,
+                state_file,
+                "apply-rules",
+                canonicalize_input_hooks=True,
+            )
+            self.assertEqual(canonicalized_apply.returncode, 0, canonicalized_apply.stderr)
+            self.assertEqual(
+                state_file.read_bytes(),
+                before,
+                "the installer should not rewrite correctly ordered INPUT hooks because "
+                "iptables listed -s before -i",
+            )
+
+            check = self._run_firewall_mode(
+                mock_bin,
+                state_file,
+                "check",
+                canonicalize_input_hooks=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr)
+            self.assertEqual(state_file.read_bytes(), before)
 
     def test_apply_waits_for_docker_api_before_inspecting_networks(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -829,11 +882,155 @@ stack_supervise
                 ["-A ts-forward -o tailscale0 -j ACCEPT"],
             )
 
+    def test_supervisor_waits_for_probe_firewall_lock_before_reconciling(self) -> None:
+        shell = r'''
+source "$1"
+require_root() { :; }
+require_repo_path() { :; }
+firewall_lock_path() { printf '%s\n' "$TEAGRAM_TEST_FIREWALL_LOCK_PATH"; }
+firewall_lock_timeout() { printf '%s\n' "$TEAGRAM_TEST_FIREWALL_LOCK_TIMEOUT"; }
+eval "$(declare -f firewall_lock_acquire | sed '1s/firewall_lock_acquire/firewall_lock_acquire_unwrapped/')"
+firewall_lock_acquire() {
+  printf 'lock-waiting\n' >> "$TEAGRAM_TEST_SUPERVISOR_LOG"
+  firewall_lock_acquire_unwrapped
+  printf 'lock-acquired\n' >> "$TEAGRAM_TEST_SUPERVISOR_LOG"
+}
+stack_lock_try() { STACK_LOCK_SKIPPED=0; STACK_LOCK_ACQUIRED=0; }
+stack_start_locked() { :; }
+stack_reconcile_locked() { :; }
+stack_stop() { :; }
+start_oom_event_monitor() { :; }
+stop_oom_event_monitor() { :; }
+sleep() { kill -TERM "$BASHPID"; }
+stack_supervise
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            mock_bin, state_file = self._mock_firewall(directory)
+            lock_path = state_file.with_name("firewall.lock")
+            apply = self._run_apply_rules_function(
+                mock_bin, state_file, docker_ready_after=1, lock_path=lock_path
+            )
+            self.assertEqual(apply.returncode, 0, apply.stderr)
+
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            input_rules = state["iptables"][INPUT_CHAIN]
+            drop_index = input_rules.index(
+                next(
+                    rule
+                    for rule in input_rules
+                    if rule.startswith(f"-A {INPUT_CHAIN} -d 224.0.0.0/4 -j DROP")
+                )
+            )
+            probe_rule = (
+                f"-A {INPUT_CHAIN} -s 198.18.132.8/32 -d 224.0.0.0/4 "
+                "-p udp --dport 45678 -m comment --comment teagram-probe-test "
+                "-j LOG --log-prefix probe-test"
+            )
+            input_rules.insert(drop_index, probe_rule)
+            state_file.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+            lock_path.touch(mode=0o600, exist_ok=True)
+            lock_descriptor = os.open(lock_path, os.O_RDWR)
+            fcntl.flock(lock_descriptor, fcntl.LOCK_EX)
+
+            supervisor_log = state_file.with_name("supervisor.log")
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": os.pathsep.join((str(mock_bin), env.get("PATH", ""))),
+                    "TEAGRAM_TEST_FIREWALL_STATE": str(state_file),
+                    "TEAGRAM_TEST_FIREWALL_LOCK_PATH": str(lock_path),
+                    "TEAGRAM_TEST_FIREWALL_LOCK_TIMEOUT": "5",
+                    "TEAGRAM_TEST_DOCKER_INFO_MODE": "ready",
+                    "TEAGRAM_TEST_DOCKER_READY_AFTER": "1",
+                    "TEAGRAM_TEST_DOCKER_INFO_COUNT": str(
+                        state_file.with_name("docker-info-count")
+                    ),
+                    "TEAGRAM_TEST_DOCKER_CALL_LOG": str(
+                        state_file.with_name("docker-calls.log")
+                    ),
+                    "TEAGRAM_TEST_SUPERVISOR_LOG": str(supervisor_log),
+                }
+            )
+            process = subprocess.Popen(
+                ["bash", "-c", shell, "test-firewall-supervisor", str(SCRIPT)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            try:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if supervisor_log.exists() and "lock-waiting\n" in supervisor_log.read_text(
+                        encoding="utf-8"
+                    ):
+                        break
+                    if process.poll() is not None:
+                        stdout, stderr = process.communicate()
+                        self.fail(
+                            f"supervisor exited before waiting for the firewall lock: "
+                            f"{stdout}\n{stderr}"
+                        )
+                    time.sleep(0.01)
+                else:
+                    self.fail("supervisor did not attempt firewall reconciliation")
+
+                self.assertIsNone(process.poll(), "supervisor must wait for the probe lock")
+                state_while_probe_active = json.loads(
+                    state_file.read_text(encoding="utf-8")
+                )
+                self.assertIn(
+                    probe_rule,
+                    state_while_probe_active["iptables"][INPUT_CHAIN],
+                    "supervisor must not rewrite the managed INPUT chain during the probe",
+                )
+                writes_path = state_file.with_name("firewall-writes.jsonl")
+                writes_while_probe_active = writes_path.read_bytes()
+
+                # This represents the probe reading its exact packet counter and
+                # removing its temporary LOG rule before releasing the lock.
+                state_while_probe_active["iptables"][INPUT_CHAIN].remove(probe_rule)
+                state_file.write_text(
+                    json.dumps(state_while_probe_active, sort_keys=True), encoding="utf-8"
+                )
+                with writes_path.open("a", encoding="utf-8") as writes:
+                    writes.write('{"probe":"counter-read-and-rule-removed"}\n')
+                fcntl.flock(lock_descriptor, fcntl.LOCK_UN)
+                os.close(lock_descriptor)
+                lock_descriptor = -1
+
+                stdout, stderr = process.communicate(timeout=20)
+                self.assertEqual(process.returncode, 0, f"{stdout}\n{stderr}")
+                self.assertEqual(
+                    writes_while_probe_active,
+                    writes_path.read_bytes().split(b'{"probe":"counter-read-and-rule-removed"}')[0],
+                    "firewall writes must not run while the probe owns the lock",
+                )
+                supervisor_events = supervisor_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(supervisor_events, ["lock-waiting", "lock-acquired"])
+                final_state = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertNotIn(
+                    probe_rule,
+                    final_state["iptables"][INPUT_CHAIN],
+                    "supervisor reconciliation must leave no probe rule behind",
+                )
+            finally:
+                if lock_descriptor >= 0:
+                    fcntl.flock(lock_descriptor, fcntl.LOCK_UN)
+                    os.close(lock_descriptor)
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate(timeout=5)
+
     @unittest.skipUnless(
         os.geteuid() == 0 or shutil.which("sudo"),
         "fake firewall integration requires root or passwordless sudo",
     )
-    def test_render_failure_aborts_apply_without_changing_input_chain(self) -> None:
+    def test_apply_uses_pinned_gateways_without_python_gateway_derivation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             mock_bin, state_file = self._mock_firewall(directory)
             python = mock_bin / "python3"
@@ -841,7 +1038,11 @@ stack_supervise
                 f"#!{sys.executable}\n"
                 "import os\n"
                 "import sys\n"
-                "if sys.argv[1:2] == ['-']:\n"
+                "if sys.argv[1:2] == ['-'] and sys.argv[2:] in (\n"
+                "    ['198.18.130.0/24'],\n"
+                "    ['198.18.132.0/24'],\n"
+                "    ['198.18.133.0/24'],\n"
+                "):\n"
                 "    raise SystemExit(1)\n"
                 f"real_python = {sys.executable!r}\n"
                 "os.execv(real_python, [real_python, *sys.argv[1:]])\n",
@@ -852,11 +1053,17 @@ stack_supervise
 
             result = self._run_firewall_mode(mock_bin, state_file, "apply-rules")
 
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("cannot derive the bridge gateway", result.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr)
             after = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertEqual(after["iptables"]["INPUT"], before["iptables"]["INPUT"])
-            self.assertEqual(after, before)
+            self.assertNotEqual(after, before)
+            self.assertIn(
+                f"-A {INPUT_CHAIN} -d 198.18.130.128/32 -j DROP",
+                after["iptables"][INPUT_CHAIN],
+            )
+            self.assertNotIn(
+                f"-A {INPUT_CHAIN} -d 198.18.130.1/32 -j DROP",
+                after["iptables"][INPUT_CHAIN],
+            )
 
     @unittest.skipUnless(
         os.geteuid() == 0 or shutil.which("sudo"),
@@ -1302,6 +1509,244 @@ stack_supervise
                                 f"{chain} lost its active staged hook for {subnet}",
                             )
 
+    def test_stack_reconciler_removes_legacy_squid_by_compose_labels(self) -> None:
+        shell = r'''
+source "$1"
+active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+docker() {
+  printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  if [[ "$1" == ps ]]; then
+    printf '%s\n' "$TEAGRAM_TEST_LEGACY_CONTAINER_IDS"
+  elif [[ "$1" == rm && "$2" == --force ]]; then
+    return 0
+  else
+    return 2
+  fi
+}
+compose_stack() {
+  local image_ref=$1
+  shift
+  [[ "$1" == ps ]] || return 2
+  printf 'postgres\nteagramd\nhaproxy\nedge\ncloudflared\n'
+  printf 'compose:%s:%s\n' "$image_ref" "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+}
+prepare_lima_haproxy_runtime() { printf 'render-haproxy\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
+activate_lima_haproxy_runtime() { printf 'activate-haproxy\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
+stack_lock_release() { :; }
+stack_reconcile_locked
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            log = pathlib.Path(directory) / "reconcile.log"
+            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+            env["TEAGRAM_TEST_LEGACY_CONTAINER_IDS"] = "legacy-squid-1\nlegacy-squid-2"
+
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-stack-reconcile", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [
+                    "render-haproxy",
+                    f"compose:{active_ref}:ps --status running --services",
+                    "activate-haproxy",
+                    "docker:ps --all --quiet --filter "
+                    "label=com.docker.compose.project=teagram-demo --filter "
+                    "label=com.docker.compose.service=turnstile-egress",
+                    "docker:rm --force legacy-squid-1 legacy-squid-2",
+                ],
+            )
+
+    def test_deploy_cleanup_applies_isolation_before_removing_legacy_squid(self) -> None:
+        shell = r'''
+source "$1"
+require_root() { :; }
+require_repo_path() { :; }
+apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
+docker() {
+  printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  if [[ "$1" == ps ]]; then
+    printf '%s\n' "$TEAGRAM_TEST_LEGACY_CONTAINER_IDS"
+  elif [[ "$1" == rm && "$2" == --force ]]; then
+    return 0
+  else
+    return 2
+  fi
+}
+active_release_image_ref() { printf 'active-image\n'; }
+activate_lima_haproxy_runtime() { printf 'activate-haproxy\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
+cleanup_legacy_squid
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            log = pathlib.Path(directory) / "deploy-cleanup.log"
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+            env["TEAGRAM_TEST_LEGACY_CONTAINER_IDS"] = "legacy-squid-1"
+
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-deploy-cleanup", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [
+                    "firewall",
+                    "activate-haproxy",
+                    "docker:ps --all --quiet --filter "
+                    "label=com.docker.compose.project=teagram-demo --filter "
+                    "label=com.docker.compose.service=turnstile-egress",
+                    "docker:rm --force legacy-squid-1",
+                ],
+            )
+
+    def test_stack_reconcile_repairs_old_haproxy_config_before_squid_cleanup(self) -> None:
+        shell = r'''
+source "$1"
+DEMO_STATE_DIR=$TEAGRAM_TEST_STATE
+load_demo_common_lima() { :; }
+active_release_image_ref() { printf '%s\n' active-image; }
+prepare_lima_haproxy_runtime() {
+  python3 "$TEAGRAM_TEST_RENDERER" teagramd "$TEAGRAM_TEST_TEMPLATE" \
+    "$TEAGRAM_TEST_CONFIG" lima
+  TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256=$(sha256sum "$TEAGRAM_TEST_CONFIG" | awk '{print $1}')
+  export TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
+  printf 'render-haproxy\n' >> "$TEAGRAM_TEST_STACK_LOG"
+}
+compose_stack() {
+  local image_ref=$1
+  shift
+  printf 'compose:%s:%s\n' "$image_ref" "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  if [[ "$1" == ps ]]; then
+    printf 'postgres\nteagramd\nhaproxy\nedge\ncloudflared\n'
+  elif [[ "$1" == up && " $* " == *" --force-recreate "* ]]; then
+    TEAGRAM_TEST_RUNNING_HASH=$TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
+  fi
+}
+demo_validate_lima_haproxy_config() {
+  printf 'docker:run --rm --network none haproxy-config-check\n' >> "$TEAGRAM_TEST_STACK_LOG"
+}
+docker() {
+  printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  if [[ "$1" == ps && "$*" == *"com.docker.compose.service=haproxy"* ]]; then
+    printf 'haproxy-container\n'
+  elif [[ "$1" == ps && "$*" == *"com.docker.compose.service=turnstile-egress"* ]]; then
+    printf 'legacy-squid\n'
+  elif [[ "$1" == inspect ]]; then
+    printf '%s\n' "$TEAGRAM_TEST_RUNNING_HASH"
+  elif [[ "$1" == rm && "$2" == --force ]]; then
+    return 0
+  else
+    return 2
+  fi
+}
+stack_lock_release() { :; }
+stack_reconcile_locked
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            log = root / "upgrade-reconcile.log"
+            state = root / "state"
+            config_dir = state / "haproxy-config"
+            config_dir.mkdir(parents=True)
+            config = config_dir / "haproxy.cfg"
+            template = SCRIPT.parent.parent / "haproxy.cfg"
+            config.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
+            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+            env["TEAGRAM_TEST_STATE"] = str(state)
+            env["TEAGRAM_TEST_RENDERER"] = str(SCRIPT.parent.parent / "render-haproxy-config.py")
+            env["TEAGRAM_TEST_TEMPLATE"] = str(template)
+            env["TEAGRAM_TEST_CONFIG"] = str(config)
+            env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
+            env["TEAGRAM_TEST_RUNNING_HASH"] = "old-rendered-hash"
+
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-old-haproxy-upgrade", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("turnstile_egress", config.read_text(encoding="utf-8"))
+            calls = log.read_text(encoding="utf-8").splitlines()
+            render_line = calls.index("render-haproxy")
+            validate_line = next(
+                index for index, line in enumerate(calls)
+                if line == "docker:run --rm --network none haproxy-config-check"
+            )
+            recreate_line = next(
+                index for index, line in enumerate(calls)
+                if "--force-recreate --wait --wait-timeout 120 haproxy" in line
+            )
+            remove_line = calls.index("docker:rm --force legacy-squid")
+            self.assertLess(render_line, validate_line)
+            self.assertLess(validate_line, recreate_line)
+            self.assertLess(recreate_line, remove_line)
+            self.assertEqual(calls[-1], "docker:rm --force legacy-squid")
+
+    def test_isolated_haproxy_validation_does_not_claim_live_service_ip(self) -> None:
+        common = SCRIPT.parent.parent / "demo-common.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            state = root / "state"
+            config_dir = state / "haproxy-config"
+            config_dir.mkdir(parents=True)
+            (config_dir / "haproxy.cfg").write_text("global\n", encoding="utf-8")
+            log = root / "validation.log"
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_COMMON"] = str(common)
+            env["TEAGRAM_TEST_STATE"] = str(state)
+            env["TEAGRAM_TEST_LOG"] = str(log)
+            env["TEAGRAM_TEST_LIVE_HAPROXY"] = "running-at-198.18.130.2"
+            shell = r'''
+source "$TEAGRAM_TEST_COMMON"
+DEMO_DEPLOY_TARGET=lima
+DEMO_STATE_DIR=$TEAGRAM_TEST_STATE
+DEMO_REPO_ROOT=/repo
+demo_compose() {
+  printf '%s\n' '{"services":{"haproxy":{"image":"haproxy:test","platform":"linux/amd64"}}}'
+}
+docker() {
+  printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_LOG"
+  [[ "$TEAGRAM_TEST_LIVE_HAPROXY" == running-at-198.18.130.2 &&
+    "$1" == run && "$*" == *'--platform linux/amd64'* &&
+    "$*" == *'--network none'* && "$*" == *'haproxy:test'* ]]
+}
+demo_validate_lima_haproxy_config
+'''
+            result = subprocess.run(
+                ["bash", "-c", shell],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            call = log.read_text(encoding="utf-8").strip()
+            self.assertIn("--platform linux/amd64", call)
+            self.assertIn("--network none", call)
+            self.assertIn("--mount type=bind,source=", call)
+            self.assertIn("target=/usr/local/etc/haproxy,readonly", call)
+            self.assertIn("haproxy:test haproxy -c", call)
+            self.assertNotIn("--ip", call)
+            self.assertNotIn("docker compose run", call)
+
     def test_stack_reconciler_recovers_missing_services_and_leaves_migrate_stopped(
         self,
     ) -> None:
@@ -1329,7 +1774,7 @@ compose_stack() {
       fi
     done
     if (( ${#services[@]} == 0 )); then
-      services=(postgres migrate teagramd turnstile-egress haproxy edge cloudflared)
+      services=(postgres migrate teagramd haproxy edge cloudflared)
     fi
     for service in "${services[@]}"; do
       if ! grep -Fqx "$service" "$TEAGRAM_TEST_RUNNING_SERVICES"; then
@@ -1342,6 +1787,9 @@ compose_stack() {
   fi
 }
 apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
+prepare_lima_haproxy_runtime() { :; }
+activate_lima_haproxy_runtime() { :; }
+remove_legacy_squid_containers() { :; }
 stack_lock_release() { :; }
 stack_reconcile_locked
 '''
@@ -1349,7 +1797,7 @@ stack_reconcile_locked
             log = pathlib.Path(directory) / "reconcile.log"
             running_services = pathlib.Path(directory) / "running-services"
             running_services.write_text(
-                "\n".join(("postgres", "teagramd", "turnstile-egress", "haproxy", "edge"))
+                "\n".join(("postgres", "teagramd", "haproxy", "edge"))
                 + "\n",
                 encoding="utf-8",
             )
@@ -1408,6 +1856,9 @@ compose_stack() {
   fi
 }
 apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
+prepare_lima_haproxy_runtime() { :; }
+activate_lima_haproxy_runtime() { :; }
+remove_legacy_squid_containers() { :; }
 stack_lock_release() { :; }
 stack_reconcile_locked
 '''
@@ -1437,8 +1888,6 @@ stack_reconcile_locked
                     f"compose:{active_ref}:up -d --no-build --no-deps "
                     "--wait --wait-timeout 120 postgres",
                     f"compose:{active_ref}:up -d --no-build --no-deps "
-                    "--wait --wait-timeout 120 turnstile-egress",
-                    f"compose:{active_ref}:up -d --no-build --no-deps "
                     "--wait --wait-timeout 120 teagramd",
                     f"compose:{active_ref}:up -d --no-build --no-deps "
                     "--wait --wait-timeout 120 haproxy",
@@ -1452,7 +1901,6 @@ stack_reconcile_locked
                 set(running_services.read_text(encoding="utf-8").splitlines()),
                 {
                     "postgres",
-                    "turnstile-egress",
                     "haproxy",
                     "teagramd",
                     "edge",
@@ -1490,7 +1938,7 @@ compose_stack() {
       fi
     done
     if (( ${#services[@]} == 0 )); then
-      services=(postgres migrate turnstile-egress teagramd haproxy edge cloudflared)
+      services=(postgres migrate teagramd haproxy edge cloudflared)
     fi
     for service in "${services[@]}"; do
       if [[ $service == "$TEAGRAM_TEST_FAIL_SERVICE" && ! -e $TEAGRAM_TEST_FAIL_ONCE_FILE ]]; then
@@ -1506,6 +1954,9 @@ compose_stack() {
   fi
 }
 apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
+prepare_lima_haproxy_runtime() { :; }
+activate_lima_haproxy_runtime() { :; }
+remove_legacy_squid_containers() { :; }
 stack_lock_release() { :; }
 stack_start_locked
 '''
@@ -1513,7 +1964,7 @@ stack_start_locked
             log = pathlib.Path(directory) / "supervisor-restart.log"
             running_services = pathlib.Path(directory) / "running-services"
             running_services.write_text(
-                "\n".join(("postgres", "turnstile-egress", "teagramd")) + "\n",
+                "\n".join(("postgres", "teagramd")) + "\n",
                 encoding="utf-8",
             )
             failed_once = pathlib.Path(directory) / "failed-once"
@@ -1550,7 +2001,6 @@ stack_start_locked
                 running,
                 {
                     "postgres",
-                    "turnstile-egress",
                     "teagramd",
                     "haproxy",
                     "edge",
@@ -1577,14 +2027,20 @@ active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
 disable_existing_restart_policies() {
   printf '%s\n' disable-restart-policies >> "$TEAGRAM_TEST_STACK_LOG"
 }
+remove_stopped_project_containers() {
+  printf '%s\n' remove-stopped-containers >> "$TEAGRAM_TEST_STACK_LOG"
+}
 compose_stack() {
   local image_ref=$1
   shift
   printf 'compose:%s:%s\n' "$image_ref" "$*" >> "$TEAGRAM_TEST_STACK_LOG"
   if [[ "$1" == ps ]]; then
-    printf '%s\n' postgres turnstile-egress haproxy edge cloudflared
+    printf '%s\n' postgres haproxy edge cloudflared
   fi
 }
+prepare_lima_haproxy_runtime() { :; }
+activate_lima_haproxy_runtime() { :; }
+remove_legacy_squid_containers() { :; }
 apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
 stack_lock_release() { :; }
 stack_start_locked
@@ -1608,6 +2064,7 @@ stack_start_locked
                 log.read_text(encoding="utf-8").splitlines(),
                 [
                     "disable-restart-policies",
+                    "remove-stopped-containers",
                     f"compose:{active_ref}:create --no-build",
                     "firewall",
                     f"compose:{active_ref}:ps --status running --services",
@@ -1622,9 +2079,13 @@ stack_start_locked
 source "$1"
 active_release_image_ref() { printf '\n'; }
 disable_existing_restart_policies() { :; }
+remove_stopped_project_containers() { printf 'remove-stopped-containers\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
 compose_stack() {
   printf 'compose:%s:%s\n' "${1:-}" "${*:2}" >> "$TEAGRAM_TEST_STACK_LOG"
 }
+prepare_lima_haproxy_runtime() { printf 'render-haproxy\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
+activate_lima_haproxy_runtime() { printf 'activate-haproxy\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
+remove_legacy_squid_containers() { printf 'remove-squid\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
 apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
 stack_lock_release() { :; }
 stack_start_locked
@@ -1645,9 +2106,60 @@ stack_start_locked
             self.assertEqual(
                 log.read_text(encoding="utf-8").splitlines(),
                 [
+                    "remove-stopped-containers",
+                    "compose::create --no-build",
+                    "firewall",
+                    "render-haproxy",
+                    "compose::up -d --no-build",
+                    "activate-haproxy",
+                    "remove-squid",
+                    "compose::up -d --no-build --remove-orphans",
+                ],
+            )
+
+    def test_stack_start_removes_stopped_project_containers_before_create(self) -> None:
+        shell = r'''
+source "$1"
+active_release_image_ref() { printf '\n'; }
+disable_existing_restart_policies() { printf 'disable-restart-policies\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
+docker() {
+  printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  if [[ $1 == ps ]]; then
+    printf 'old-postgres exited\nold-teagramd created\nrunning-edge running\n'
+  fi
+}
+compose_stack() { printf 'compose:%s:%s\n' "${1:-}" "${*:2}" >> "$TEAGRAM_TEST_STACK_LOG"; }
+apply_rules() { printf 'firewall\n' >> "$TEAGRAM_TEST_STACK_LOG"; }
+prepare_lima_haproxy_runtime() { :; }
+activate_lima_haproxy_runtime() { :; }
+remove_legacy_squid_containers() { :; }
+stack_lock_release() { :; }
+stack_start_locked
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            log = pathlib.Path(directory) / "stack-start-stale-containers.log"
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-stack-start-stale-containers", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [
+                    "disable-restart-policies",
+                    "docker:ps --all --format {{.ID}} {{.State}} --filter "
+                    "label=com.docker.compose.project=teagram-demo",
+                    "docker:rm old-postgres old-teagramd",
                     "compose::create --no-build",
                     "firewall",
                     "compose::up -d --no-build",
+                    "compose::up -d --no-build --remove-orphans",
                 ],
             )
 
@@ -1904,6 +2416,28 @@ compose_stack "$active_ref" config
             rules,
         )
         self.assertFalse(any("ACCEPT" in rule or "REJECT" in rule for rule in rules))
+
+    def test_input_chain_drops_the_pinned_non_first_backend_gateway(self) -> None:
+        rules = render("v4", "198.18.130.0/24")
+
+        self.assertIn(
+            f"-A {INPUT_CHAIN} -d 198.18.130.128/32 -j DROP",
+            rules,
+        )
+        self.assertNotIn(
+            f"-A {INPUT_CHAIN} -d 198.18.130.1/32 -j DROP",
+            rules,
+        )
+
+    def test_gateway_policy_matches_the_lima_compose_gateways(self) -> None:
+        self.assertEqual(
+            configured_gateways(),
+            {
+                "backend": "198.18.130.128",
+                "egress": "198.18.132.1",
+                "edge": "198.18.133.1",
+            },
+        )
 
     def test_ipv6_drops_ula_link_local_and_multicast_when_enabled(self) -> None:
         rules = render("v6", EXAMPLE_IPV6_SUBNET)
