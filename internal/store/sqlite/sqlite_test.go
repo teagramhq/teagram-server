@@ -2162,6 +2162,42 @@ func TestGroupedTxRollbackReturnsWhenCancellationFinishesCaller(t *testing.T) {
 	}
 }
 
+func TestQueuedRequestAfterSuccessfulRollbackReturnsErrTxDone(t *testing.T) {
+	group := &groupedWrite{done: make(chan struct{})}
+	defer close(group.done)
+	tx := &groupedTx{
+		group:    group,
+		commands: make(chan groupedCommand, 1),
+		done:     make(chan error, 1),
+		finished: make(chan struct{}),
+	}
+
+	statementDone := make(chan error, 1)
+	go func() {
+		_, err := tx.exec(context.Background(), "QUEUED_EXEC")
+		statementDone <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for len(tx.commands) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("statement was not queued")
+		}
+		runtime.Gosched()
+	}
+
+	// A successful rollback completes the transaction with nil while this
+	// caller's independent statement is still queued.
+	tx.complete(nil)
+	select {
+	case err := <-statementDone:
+		if !errors.Is(err, sql.ErrTxDone) {
+			t.Fatalf("queued statement error = %v, want sql.ErrTxDone", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued statement remained blocked after rollback")
+	}
+}
+
 func TestContextRollbackErrorSurvivesConcurrentFinish(t *testing.T) {
 	rollbackErr := errors.New("driver rollback failed")
 	rollbackStarted := make(chan struct{})

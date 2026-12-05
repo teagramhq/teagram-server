@@ -320,6 +320,9 @@ func (tx *groupedTx) request(command groupedCommand) (groupedResult, error) {
 	case <-tx.finished:
 		select {
 		case err := <-tx.done:
+			if err == nil {
+				return groupedResult{}, sql.ErrTxDone
+			}
 			return groupedResult{}, err
 		default:
 			return groupedResult{}, sql.ErrTxDone
