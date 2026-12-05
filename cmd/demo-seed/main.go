@@ -331,12 +331,18 @@ func endpointDialHost(endpoint string) (string, error) {
 func validateEndpointForMode(endpoint string, options seedOptions) error {
 	moderation := options.moderateDeleteMessageID != 0 || options.moderateBanUsername != "" ||
 		options.moderationSmokeVerify
-	if options.verifyTurnstile || moderation {
+	if options.verifyTurnstile {
 		if endpoint != trustedProxyEndpoint {
-			if options.verifyTurnstile {
-				return errors.New("turnstile verification must use the trusted internal haproxy:2443 service")
-			}
-			return errors.New("general moderation must use the trusted internal haproxy:2443 service")
+			return errors.New("turnstile verification must use the trusted internal haproxy:2443 service")
+		}
+		return nil
+	}
+	if moderation {
+		// Lima has no HAProxy service, so its root-managed seed helper opts into
+		// the single internal teagramd endpoint explicitly.
+		allowLimaDirectModeration := os.Getenv("TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION") == "true"
+		if endpoint != trustedProxyEndpoint && (!allowLimaDirectModeration || endpoint != defaultEndpoint) {
+			return errors.New("general moderation must use the trusted internal service")
 		}
 		return nil
 	}

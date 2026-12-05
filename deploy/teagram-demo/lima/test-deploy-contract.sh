@@ -47,6 +47,109 @@ else
   not_ok 'Lima preflight migrates a pre-upgrade env before checking it'
 fi
 
+LIMA_ACTIVE_HEALTH_FUNCTION="$TMP_DIR/lima-active-health-function.sh"
+sed -n '/^lima_check_active_health() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$LIMA_ACTIVE_HEALTH_FUNCTION"
+cat > "$TMP_DIR/run-lima-active-health.sh" <<'BASH'
+set -Eeuo pipefail
+HEALTH_URL=http://127.0.0.1:8080/healthz
+lima_wait_health() {
+  printf '%s\n' "$*" > "$TMP_DIR/health-wait-args"
+  return "${TEAGRAM_TEST_HEALTH_STATUS:-0}"
+}
+demo_fail() { printf 'lima health preflight: %s\n' "$1" >&2; return 1; }
+source "$LIMA_ACTIVE_HEALTH_FUNCTION"
+lima_check_active_health
+BASH
+if env TMP_DIR="$TMP_DIR" LIMA_ACTIVE_HEALTH_FUNCTION="$LIMA_ACTIVE_HEALTH_FUNCTION" \
+  bash "$TMP_DIR/run-lima-active-health.sh" &&
+  grep -Fqx '5' "$TMP_DIR/health-wait-args"; then
+  ok 'Lima deploy preflight uses the bounded edge health probe'
+else
+  not_ok 'Lima deploy preflight uses the bounded edge health probe'
+fi
+if env TMP_DIR="$TMP_DIR" LIMA_ACTIVE_HEALTH_FUNCTION="$LIMA_ACTIVE_HEALTH_FUNCTION" \
+  TEAGRAM_TEST_HEALTH_STATUS=1 bash "$TMP_DIR/run-lima-active-health.sh" \
+  > "$TMP_DIR/lima-health-failure.out" 2>&1; then
+  not_ok 'Lima deploy preflight rejects a failing edge /healthz probe'
+elif grep -Fq 'lima health preflight: running lima edge health check did not pass before deployment' \
+  "$TMP_DIR/lima-health-failure.out"; then
+  ok 'Lima deploy preflight rejects a failing edge /healthz probe'
+else
+  not_ok 'Lima deploy preflight rejects a failing edge /healthz probe'
+  cat "$TMP_DIR/lima-health-failure.out" >&2
+fi
+
+WIPE_TARGET_FUNCTION="$TMP_DIR/wipe-target-function.sh"
+sed -n '/^demo_weekly_wipe_select_target() {$/,/^}/p' "$REPO_ROOT/deploy/teagram-demo/wipe-weekly.sh" \
+  > "$WIPE_TARGET_FUNCTION"
+if env -u DEMO_DEPLOY_TARGET -u TEAGRAM_DEMO_VARIANT \
+  TEAGRAM_DEMO_LIMA_ENV_FILE="$TMP_DIR/pre-upgrade-lima.env" \
+  bash -c 'source "$1"; demo_weekly_wipe_select_target; [[ "$DEMO_DEPLOY_TARGET" == lima ]]' \
+  _ "$WIPE_TARGET_FUNCTION"; then
+  ok 'installed weekly wipe selects the Lima stack from lima.env'
+else
+  not_ok 'installed weekly wipe selects the Lima stack from lima.env'
+fi
+if env -u TEAGRAM_DEMO_VARIANT DEMO_DEPLOY_TARGET=charlie \
+  TEAGRAM_DEMO_LIMA_ENV_FILE="$TMP_DIR/pre-upgrade-lima.env" \
+  bash -c 'source "$1"; demo_weekly_wipe_select_target; [[ "$DEMO_DEPLOY_TARGET" == charlie ]]' \
+  _ "$WIPE_TARGET_FUNCTION"; then
+  ok 'weekly wipe preserves an explicit deployment target'
+else
+  not_ok 'weekly wipe preserves an explicit deployment target'
+fi
+
+SEED_ENDPOINT_FUNCTION="$TMP_DIR/seed-endpoint-function.sh"
+sed -n '/^demo_resolve_seed_endpoint() {$/,/^}/p' "$REPO_ROOT/deploy/teagram-demo/demo-common.sh" \
+  > "$SEED_ENDPOINT_FUNCTION"
+cat > "$TMP_DIR/run-seed-endpoint-contract.sh" <<'BASH'
+set -Eeuo pipefail
+demo_fail() { printf 'seed endpoint: %s\n' "$1" >&2; return 1; }
+source "$SEED_ENDPOINT_FUNCTION"
+DEMO_DEPLOY_TARGET=lima
+[[ "$(demo_resolve_seed_endpoint --moderate-delete-message 0 teagramd:2443)" == teagramd:2443 ]]
+[[ "$(demo_resolve_seed_endpoint --verify-general-moderation-smoke 1 teagramd:2443)" == teagramd:2443 ]]
+if demo_resolve_seed_endpoint --moderate-delete-message 1 haproxy:2443 >/dev/null 2>&1; then
+  exit 1
+fi
+DEMO_DEPLOY_TARGET=charlie
+[[ "$(demo_resolve_seed_endpoint --moderate-delete-message 0 teagramd:2443)" == haproxy:2443 ]]
+BASH
+if env SEED_ENDPOINT_FUNCTION="$SEED_ENDPOINT_FUNCTION" bash "$TMP_DIR/run-seed-endpoint-contract.sh"; then
+  ok 'weekly wipe seed and moderation helpers route Lima to teagramd:2443'
+else
+  not_ok 'weekly wipe seed and moderation helpers route Lima to teagramd:2443'
+fi
+
+LIMA_WIPE_SEED_FUNCTION="$TMP_DIR/lima-wipe-seed-function.sh"
+sed -n '/^demo_lima_wipe_prepare_seed_override() {$/,/^}/p' "$SCRIPT_DIR/wipe-weekly.sh" \
+  > "$LIMA_WIPE_SEED_FUNCTION"
+cat > "$TMP_DIR/run-lima-wipe-seed-contract.sh" <<'BASH'
+set -Eeuo pipefail
+DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE=
+TMP_DIR="$LIMA_WIPE_SEED_TMP_DIR"
+DEMO_CLIENT_CONFIG=/run/teagram-demo/client
+DEMO_SEED_PASSWORD_FILE=/run/secrets/seed-owner-password
+DEMO_SEED_OWNER_SESSION_FILE=/run/secrets/seed-owner.session
+DEMO_SEED_ACCOUNT_DIR=/run/secrets/demo-accounts
+demo_compose_image_ref() { printf '%s\n' 'ghcr.io/teagramhq/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; }
+demo_fail() { printf 'Lima seed override: %s\n' "$1" >&2; return 1; }
+demo_lima_wipe_compose_with_override() {
+  [[ "$1" == "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" && "$2" == config && "$3" == --quiet ]]
+  grep -Fqx '    image: ghcr.io/teagramhq/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$1"
+}
+source "$LIMA_WIPE_SEED_FUNCTION"
+demo_lima_wipe_prepare_seed_override
+[[ -f "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" && ! -L "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" ]]
+BASH
+if env LIMA_WIPE_SEED_FUNCTION="$LIMA_WIPE_SEED_FUNCTION" \
+  LIMA_WIPE_SEED_TMP_DIR="$TMP_DIR/lima-wipe-seed" bash -c 'mkdir -m 0700 "$LIMA_WIPE_SEED_TMP_DIR"; exec bash "$1"' \
+  _ "$TMP_DIR/run-lima-wipe-seed-contract.sh"; then
+  ok 'Lima weekly wipe renders its seed helper from the active release image'
+else
+  not_ok 'Lima weekly wipe renders its seed helper from the active release image'
+fi
+
 # The root forced command accepts the exact server, web, and QA command forms
 # used by charlie's forced command. Rejecting a command has no fallback.
 # shellcheck source=deploy/teagram-demo/lima/command-contract.sh
@@ -810,6 +913,9 @@ root = pathlib.Path(sys.argv[1])
 compose = (root / "deploy/teagram-demo/lima/compose.yaml").read_text()
 rollout = (root / "deploy/teagram-demo/lima/deploy-main.sh").read_text()
 preflight = rollout.split("lima_preflight() {", 1)[1].split("\n}", 1)[0]
+active_health = rollout.split("lima_check_active_health() {", 1)[1].split("\n}", 1)[0]
+weekly_wipe = (root / "deploy/teagram-demo/wipe-weekly.sh").read_text()
+lima_weekly_wipe = (root / "deploy/teagram-demo/lima/wipe-weekly.sh").read_text()
 cleanup = rollout.split("lima_cleanup() {", 1)[1].split("\n}", 1)[0]
 legacy_cleanup = (
     rollout.split("lima_cleanup_legacy_squid() {", 1)[1].split("\n}", 1)[0]
@@ -849,6 +955,35 @@ checks = {
     ),
     "verified database backup precedes the candidate rollout": (
         rollout.index("lima_backup_database\n") < rollout.index("lima_rollout_candidate\n")
+    ),
+    "active Lima server preflight uses the bounded edge health probe": (
+        "lima_wait_health 5" in active_health
+        and "lima_check_active_health\n" in rollout
+        and "State.Health.Status" not in active_health
+    ),
+    "weekly wipe selects and validates the Lima single-server stack": (
+        "demo_weekly_wipe_select_target" in weekly_wipe
+        and "demo_lima_wipe_render_config \"$TARGET_RENDER\"" in weekly_wipe
+        and '["cloudflared", "edge", "migrate", "postgres", "teagramd"]' in lima_weekly_wipe
+        and '.services["teagramd-next"] == null' in lima_weekly_wipe
+        and ".services.haproxy == null" in lima_weekly_wipe
+    ),
+    "weekly wipe reseeds and restores Lima through teagramd:2443": (
+        "ACTIVE_ENDPOINT=teagramd:2443" in weekly_wipe
+        and 'demo_seed_compose up -d --force-recreate --wait --wait-timeout 120 "$ACTIVE_SERVER"' in weekly_wipe
+        and 'demo_lima_wipe_prepare_seed_override' in weekly_wipe
+        and 'demo_lima_wipe_restore_server' in weekly_wipe
+        and 'image_ref=$(demo_compose_image_ref)' in lima_weekly_wipe
+        and 'image: $image_ref' in lima_weekly_wipe
+        and 'source: $DEMO_SEED_PASSWORD_FILE' in lima_weekly_wipe
+        and 'networks: [backend]' in lima_weekly_wipe
+        and 'TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION: "true"' in lima_weekly_wipe
+        and 'os.Getenv("TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION") == "true"' in
+        (root / "cmd/demo-seed/main.go").read_text()
+    ),
+    "Lima weekly-wipe contract test is included in the CI deploy workflow": (
+        '"$SCRIPT_DIR/lima/test-deploy-contract.sh"' in
+        (root / "deploy/teagram-demo/test-demo-compose.sh").read_text()
     ),
     "lima deploy uses the guarded isolation and legacy Squid cleanup mode": (
         '"$SCRIPT_DIR/install-egress-isolation.sh" cleanup-legacy-squid' in legacy_cleanup

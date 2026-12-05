@@ -1353,6 +1353,14 @@ demo_resolve_seed_endpoint() {
   local mode="$1" explicit="$2" endpoint="$3"
   if [[ "$mode" == --moderate-delete-message || "$mode" == --moderate-ban-user ||
     "$mode" == --verify-general-moderation-smoke ]]; then
+    if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+      if [[ "$explicit" == 1 && "$endpoint" != teagramd:2443 ]]; then
+        demo_fail 'Lima moderation commands must use the single teagramd:2443 listener'
+        return 1
+      fi
+      printf '%s\n' teagramd:2443
+      return 0
+    fi
     if [[ "$explicit" == 1 && "$endpoint" != haproxy:2443 ]]; then
       demo_fail 'moderation commands must use the internal haproxy:2443 listener'
       return 1
@@ -1362,6 +1370,10 @@ demo_resolve_seed_endpoint() {
   fi
   if [[ "$mode" == --cleanup-general-moderation-smoke ]]; then
     if [[ "$explicit" != 1 ]]; then
+      if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+        printf '%s\n' teagramd:2443
+        return 0
+      fi
       printf '%s\n' haproxy:2443
       return 0
     fi
@@ -1925,7 +1937,7 @@ demo_compose() {
       set -- "$@" edge-tailnet
     fi
   fi
-  if [[ -n "$server" ]]; then
+  if [[ -n "$server" && "$DEMO_DEPLOY_TARGET" != lima ]]; then
     demo_seed_compose stop "$server" || return 1
     demo_seed_compose rm -f "$server" || return 1
   fi
@@ -2018,6 +2030,31 @@ demo_bootstrap_compose() {
 demo_seed_compose() {
   local image_ref arg server=''
   local -a mapped_args=()
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    [[ -n "${DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE:-}" &&
+      -f "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" && ! -L "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" ]] || {
+      demo_fail 'Lima seed Compose override is missing or unsafe'
+      return 1
+    }
+    for arg in "$@"; do
+      case "$arg" in
+        teagramd) server=teagramd ;;
+        teagramd-next) server=teagramd-next ;;
+      esac
+    done
+    if [[ "${1:-}" == up && -n "$server" ]]; then
+      demo_compose stop "$server" || return 1
+      demo_compose rm -f "$server" || return 1
+    fi
+    demo_prepare_runtime_tmp_dirs_for_up "$@" || return 1
+    image_ref=$(demo_compose_image_ref) || return 1
+    env -i PATH="$PATH" HOME=/root \
+      TEAGRAM_DEMO_SECRETS_DIR="$DEMO_SEED_SECRET_DIR" \
+      TEAGRAM_DEMO_IMAGE_REF="$image_ref" \
+      docker compose "${DEMO_COMPOSE_ARGS[@]}" --file "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" \
+        --profile seed "$@" </dev/null
+    return $?
+  fi
   for arg in "$@"; do
     case "$arg" in
       teagramd) mapped_args+=(teagramd-seed); server="$arg" ;;
@@ -2097,6 +2134,21 @@ demo_remove_candidate_services() {
 demo_seed_compose_input() {
   local image_ref arg
   local -a mapped_args=()
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    [[ -n "${DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE:-}" &&
+      -f "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" && ! -L "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" ]] || {
+      demo_fail 'Lima seed Compose override is missing or unsafe'
+      return 1
+    }
+    demo_prepare_runtime_tmp_dirs_for_up "$@" || return 1
+    image_ref=$(demo_compose_image_ref) || return 1
+    env -i PATH="$PATH" HOME=/root \
+      TEAGRAM_DEMO_SECRETS_DIR="$DEMO_SEED_SECRET_DIR" \
+      TEAGRAM_DEMO_IMAGE_REF="$image_ref" \
+      docker compose "${DEMO_COMPOSE_ARGS[@]}" --file "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" \
+        --profile seed "$@"
+    return $?
+  fi
   for arg in "$@"; do
     case "$arg" in
       teagramd) mapped_args+=(teagramd-seed) ;;

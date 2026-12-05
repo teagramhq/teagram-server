@@ -276,6 +276,27 @@ else
   not_ok 'Lima public WebSocket settings honor the legacy origin and public browser-only overrides'
 fi
 
+LEGACY_BROWSER_ONLY_ENV=$TMP_DIR/lima-legacy-browser-only.env
+cp "$ENV_FILE" "$LEGACY_BROWSER_ONLY_ENV"
+printf '%s\n' 'TG_WEBSOCKET_BROWSER_ONLY=true' >> "$LEGACY_BROWSER_ONLY_ENV"
+chmod 0600 "$LEGACY_BROWSER_ONLY_ENV"
+LIMA_LEGACY_BROWSER_ONLY_JSON=$TMP_DIR/lima-legacy-browser-only.json
+env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
+  -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST -u TG_AUTHKEY_ENC_KEY \
+  -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_IMAGE_REF -u TEAGRAM_DEMO_BLOB_MOUNT \
+  -u TG_RSA_KEY_FINGERPRINT -u TG_WEBSOCKET_ALLOWED_ORIGINS -u TG_WEBSOCKET_BROWSER_ONLY \
+  -u TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS -u TG_PUBLIC_WEBSOCKET_BROWSER_ONLY \
+  TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
+  docker compose --env-file "$LEGACY_BROWSER_ONLY_ENV" --project-directory "$REPO_ROOT" \
+    -f "$LIMA_COMPOSE" --project-name teagram-demo config --format json > "$LIMA_LEGACY_BROWSER_ONLY_JSON"
+if jq -e '
+  .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_BROWSER_ONLY == "true"
+' "$LIMA_LEGACY_BROWSER_ONLY_JSON" >/dev/null; then
+  ok 'Lima public WebSocket browser-only setting falls back to the legacy key'
+else
+  not_ok 'Lima public WebSocket browser-only setting falls back to the legacy key'
+fi
+
 LIMA_OVERRIDE_JSON=$TMP_DIR/lima-blob-override.json
 env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
   -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST -u TG_AUTHKEY_ENC_KEY \
@@ -485,6 +506,8 @@ if grep -Fq 'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1' "$SCRIPT_DIR/test-startup-mem
   && grep -Fq 'http://teagramd:2446/apiws' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq "wget -q -O /dev/null -T 3 --header='CF-Connecting-IP: 127.0.0.1' http://edge:8080/healthz" "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'verify_client_ip_trust' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'CF-Connecting-IP: not-an-ip' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'invalid != 400' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'probe_public_websocket_listener' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'probe_lima_health' "$SCRIPT_DIR/test-startup-memory.sh" \
   && [[ ! -e "$SCRIPT_DIR/ci-tunnel-fixture.conf" ]] \
@@ -606,6 +629,8 @@ required_startup = [
     'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1',
     'http://edge:8080/',
     "CF-Connecting-IP: 127.0.0.1",
+    'CF-Connecting-IP: not-an-ip',
+    'invalid != 400',
     "http://edge:8080/healthz",
     'long_running_limit > 200 * 1024 * 1024',
     'CI long-running Compose limits exceed 200 MiB',

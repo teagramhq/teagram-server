@@ -13,7 +13,10 @@ if [[ "$#" -gt 1 || ( -n "$EXPECTED_PREVIOUS_GENERATION" && ! "$EXPECTED_PREVIOU
   demo_fail 'expected at most one previous wipe generation with 64 lowercase hexadecimal characters'
 fi
 
-if [[ -n "$(demo_compose ps --status running -q edge haproxy)" ]]; then
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  [[ -z "$(demo_compose ps --status running -q edge)" ]] ||
+    demo_fail 'Lima seed convergence test requires the public edge to be stopped'
+elif [[ -n "$(demo_compose ps --status running -q edge haproxy)" ]]; then
   demo_fail 'seed convergence test requires edge and HAProxy to be stopped'
 fi
 

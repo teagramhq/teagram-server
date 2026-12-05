@@ -225,6 +225,7 @@ run_check() {
       bash -n deploy/teagram-demo/image-retention.sh
       bash -n deploy/teagram-demo/lima/command-contract.sh
       bash -n deploy/teagram-demo/lima/deploy-main.sh
+      bash -n deploy/teagram-demo/lima/wipe-weekly.sh
       bash -n deploy/teagram-demo/lima/deploy-root-wrapper.sh
       bash -n deploy/teagram-demo/lima/install-deploy-entry.sh
       bash -n deploy/teagram-demo/lima/test-deploy-contract.sh
@@ -313,6 +314,7 @@ run_check() {
         deploy/teagram-demo/lima/check.sh \
         deploy/teagram-demo/lima/command-contract.sh \
         deploy/teagram-demo/lima/deploy-main.sh \
+        deploy/teagram-demo/lima/wipe-weekly.sh \
         deploy/teagram-demo/lima/deploy-root-wrapper.sh \
         deploy/teagram-demo/lima/install-deploy-entry.sh \
         deploy/teagram-demo/lima/teagram-demo-deploy-sshd.initd \

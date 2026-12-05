@@ -502,15 +502,16 @@ def status(headers):
 
 accepted = status(["CF-Connecting-IP: 203.0.113.7"])
 missing = status([])
+invalid = status(["CF-Connecting-IP: not-an-ip"])
 duplicate = status([
     "CF-Connecting-IP: 203.0.113.7",
     "CF-Connecting-IP: 203.0.113.8",
 ])
-if accepted != 101 or missing != 400 or duplicate != 400:
+if accepted != 101 or missing != 400 or invalid != 400 or duplicate != 400:
     raise SystemExit(
-        f"edge WebSocket status mismatch: trusted={accepted} missing={missing} duplicate={duplicate}"
+        f"edge WebSocket status mismatch: trusted={accepted} missing={missing} invalid={invalid} duplicate={duplicate}"
     )
-print("PASS edge WebSocket trusts one CF-Connecting-IP and rejects missing or duplicate values")
+print("PASS edge WebSocket trusts one CF-Connecting-IP and rejects missing, invalid, or duplicate values")
 PY
 
   if direct_response=$(docker run --rm --network "${PROJECT}_backend" "$BUSYBOX_IMAGE" \

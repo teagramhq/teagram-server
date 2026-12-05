@@ -79,6 +79,13 @@ lima_wait_health() {
   return 1
 }
 
+lima_check_active_health() {
+  lima_wait_health 5 || {
+    demo_fail 'running lima edge health check did not pass before deployment'
+    return 1
+  }
+}
+
 lima_backup_database() {
   local dump="$BACKUP_DIR/postgres.dump"
   lima_compose "$PREV_IMAGE_REF" exec -T postgres pg_dump -U postgres -Fc teagram > "$dump" || {
@@ -256,10 +263,7 @@ PREV_IMAGE_REVISION=$(docker image inspect --format '{{index .Config.Labels "org
 [[ "$PREV_IMAGE_REVISION" =~ ^[0-9a-f]{40}$ ]] || demo_fail 'running lima image revision label is invalid'
 [[ "$(docker image inspect --format '{{.Id}}' "$PREV_IMAGE_REF")" == "$PREV_IMAGE_ID" ]] ||
   demo_fail 'active lima image reference does not match the running server'
-[[ "$(docker inspect --format '{{.State.Health.Status}}' "$ACTIVE_SERVER_ID")" == healthy ]] ||
-  demo_fail 'running lima server is not healthy before deployment'
-wget -q -O /dev/null --header='CF-Connecting-IP: 127.0.0.1' "$HEALTH_URL" ||
-  demo_fail 'lima /healthz is not passing before deployment'
+lima_check_active_health
 mapfile -t postgres_ids < <(lima_compose "$PREV_IMAGE_REF" ps --status running -q postgres)
 ((${#postgres_ids[@]} == 1)) || demo_fail 'running lima postgres is missing or ambiguous'
 [[ "$(docker inspect --format '{{.State.Health.Status}}' "${postgres_ids[0]}")" == healthy ]] ||
