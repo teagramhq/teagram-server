@@ -27,7 +27,8 @@ const (
 	rpcReplayMaxBytes       = 512 << 10
 	rpcReplayMaxEntryBytes  = 64 << 10
 	rpcReplayDispatchWindow = msgIDMaxPast + msgIDMaxFuture
-	rpcReplayMaxEvictedIDs  = rpcReplayMaxEntries
+	// Real-client traffic can evict several windows of cached RPC results.
+	rpcReplayMaxEvictedIDs = 16 * rpcReplayMaxEntries
 	// Retaining an encoder pins its complete object graph, so keep that window
 	// small and drop changed-family resends after their source is released.
 	rpcReplayMaxSources = 32
