@@ -448,8 +448,10 @@ expect 'cloudflared metrics bind to loopback' \
 if grep -Fq 'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'compose up --detach --wait --wait-timeout 240 teagramd edge' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'wget -q -O /dev/null -T 3 http://edge:8080/' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'http://teagramd:2446/apiws' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq "wget -q -O /dev/null -T 3 --header='CF-Connecting-IP: 127.0.0.1' http://edge:8080/healthz" "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'verify_client_ip_trust' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'probe_public_websocket_listener' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'probe_lima_health' "$SCRIPT_DIR/test-startup-memory.sh" \
   && [[ ! -e "$SCRIPT_DIR/ci-tunnel-fixture.conf" ]] \
   && ! grep -Eqi 'trycloudflare|ci-tunnel|internal: true' "$SCRIPT_DIR/test-startup-memory.sh"; then
@@ -587,10 +589,11 @@ startup_flow = startup.split("compose up --detach --wait --wait-timeout 240 teag
 )[0]
 if not (
     startup_flow.index("probe_frontdoor")
+    < startup_flow.index("probe_public_websocket_listener")
     < startup_flow.index("verify_client_ip_trust")
     < startup_flow.index("probe_lima_health")
 ):
-    raise SystemExit("Lima health probing must not throttle the WebSocket client-IP trust log first")
+    raise SystemExit("Lima readiness must wait for the public WebSocket port without throttling the client-IP trust log")
 compose_body = startup.split("compose() {", 1)[1].split("\n}", 1)[0]
 if (
     'compose_args+=(--file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.hub-fallback.yml")'

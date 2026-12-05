@@ -424,6 +424,23 @@ probe_frontdoor() {
   return 1
 }
 
+probe_public_websocket_listener() {
+  local attempt max_attempts=30 response
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+    if response=$(docker run --rm --network "${PROJECT}_backend" "$BUSYBOX_IMAGE" \
+      wget -S -q -O /dev/null -T 3 http://teagramd:2446/apiws 2>&1); then
+      printf 'teagramd public WebSocket listener unexpectedly accepted a request without upgrade\n' >&2
+      return 1
+    fi
+    if grep -Fq '426 Upgrade Required' <<<"$response"; then
+      return 0
+    fi
+    sleep 2
+  done
+  printf 'teagramd public WebSocket listener was unreachable after 30 attempts\n' >&2
+  return 1
+}
+
 probe_lima_health() {
   local attempt max_attempts=30
   for ((attempt = 1; attempt <= max_attempts; attempt++)); do
@@ -737,6 +754,7 @@ printf 'Starting the Lima Compose stack, without cloudflared, with production li
 compose up --detach --wait --wait-timeout 240 teagramd edge
 verify_key_volume
 probe_frontdoor
+probe_public_websocket_listener
 verify_client_ip_trust
 probe_lima_health
 verify_scenario first-start
