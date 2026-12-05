@@ -381,14 +381,19 @@ func waitForConcurrentProfilePhotoActivity(
 				),
 				EXISTS (
 					SELECT 1
-					FROM pg_stat_activity
-					WHERE datname = current_database()
-					  AND pid <> pg_backend_pid()
-					  AND query LIKE '%pg_advisory_lock%'
-					  AND state = 'active'
-					  AND wait_event_type = 'Lock'
+					FROM pg_locks AS waiting_lock
+					JOIN pg_stat_activity AS activity ON activity.pid = waiting_lock.pid
+					WHERE activity.datname = current_database()
+					  AND activity.pid <> pg_backend_pid()
+					  AND activity.state = 'active'
+					  AND activity.wait_event_type = 'Lock'
+					  AND waiting_lock.locktype = 'advisory'
+					  AND waiting_lock.granted = false
+					  AND waiting_lock.classid = 1346777137::oid
+					  AND waiting_lock.objid::bigint = $1
+					  AND waiting_lock.objsubid = 2
 				)
-		`).Scan(&receiptBlocked, &replayWaiting)
+		`, f.owner).Scan(&receiptBlocked, &replayWaiting)
 		if err != nil {
 			t.Fatalf("read concurrent profile-photo mutation activity: %v", err)
 		}

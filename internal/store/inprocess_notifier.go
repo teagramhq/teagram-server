@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 )
@@ -56,7 +57,10 @@ func (n *InProcessNotifier) Notify(ctx context.Context, channel, payload string)
 		select {
 		case sub.queue <- notification:
 		default:
-			n.dropped.Add(1)
+			dropped := n.dropped.Add(1)
+			if dropped&(dropped-1) == 0 {
+				slog.Default().Warn("in-process notification queue full", "channel", channel, "dropped", dropped)
+			}
 		}
 	}
 	return nil

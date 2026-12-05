@@ -115,7 +115,9 @@ func TestInProcessLockerReleasesLocksForDiscardedSession(t *testing.T) {
 			t.Fatalf("take session lock %d: %v", key, err)
 		}
 	}
-	locker.ReleaseSessionLocks(firstSession)
+	if err := locker.ReleaseSessionLocks(firstSession); err != nil {
+		t.Fatalf("release discarded session locks: %v", err)
+	}
 	for _, key := range []int64{9, 10} {
 		if acquired, err := locker.TrySessionLock(context.Background(), secondSession, key); err != nil || !acquired {
 			t.Fatalf("take released session lock %d = %t, %v; want true", key, acquired, err)
@@ -249,5 +251,15 @@ func TestInProcessLockerXactPairTryLockContendsWithProfileSessionLockPair(t *tes
 	}
 	if released, err := locker.SessionUnlockPair(ctx, otherSession, class, object); err != nil || !released {
 		t.Fatalf("release profile gallery session lock pair = %t, %v; want true", released, err)
+	}
+}
+
+func TestInProcessLockerSurfacesInvalidReleaseOwner(t *testing.T) {
+	locker := NewInProcessLocker()
+	if err := locker.ReleaseSessionLocks(nil); err == nil {
+		t.Fatal("ReleaseSessionLocks(nil) returned nil")
+	}
+	if err := locker.releaseTransactionLocks(nil); err == nil {
+		t.Fatal("releaseTransactionLocks(nil) returned nil")
 	}
 }

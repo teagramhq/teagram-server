@@ -931,7 +931,7 @@ func (h *profileOwnerHold) acquire(ctx context.Context, conn PoolConn) error {
 
 // unlock releases the hold on the session that took it. It is the release path's
 // only use of the connection, so the lock cleanup stays in one place.
-func (h *profileOwnerHold) unlock(ctx context.Context, conn *pgx.Conn) (bool, error) {
+func (h *profileOwnerHold) unlock(ctx context.Context, conn DBTX) (bool, error) {
 	return h.lockerForUse().SessionUnlockPair(ctx, conn, h.class, h.obj)
 }
 
@@ -1001,12 +1001,12 @@ func (l *profileLocks) release() error {
 	unlockCtx, cancel := context.WithTimeout(context.Background(), assemblyClaimUnlockTimeout)
 	defer cancel()
 	outcome := make(chan profileUnlockOutcome, 1)
-	rawConn := conn.Conn()
+	lockedConn := conn
 	go func() {
 		res := profileUnlockOutcome{}
 		defer func() { outcome <- res }()
 		if claim.held {
-			res.claimReleased, res.err = claim.unlock(unlockCtx, rawConn)
+			res.claimReleased, res.err = claim.unlock(unlockCtx, lockedConn)
 			if res.err != nil {
 				return
 			}
@@ -1014,7 +1014,7 @@ func (l *profileLocks) release() error {
 			res.claimReleased = true
 		}
 		if hold.held {
-			res.holdReleased, res.err = hold.unlock(unlockCtx, rawConn)
+			res.holdReleased, res.err = hold.unlock(unlockCtx, lockedConn)
 		} else {
 			res.holdReleased = true
 		}
@@ -1026,7 +1026,7 @@ func (l *profileLocks) release() error {
 			if closeErr := discardFileAssemblyConnectionWithLockers(conn, claim.lockerForUse(), hold.lockerForUse()); closeErr != nil {
 				return fmt.Errorf("profile upload locks: unlock: %w; close: %w", res.err, closeErr)
 			}
-			return nil
+			return fmt.Errorf("profile upload locks: unlock: %w", res.err)
 		}
 		if !res.claimReleased || !res.holdReleased {
 			conn.Release()
@@ -1037,10 +1037,10 @@ func (l *profileLocks) release() error {
 	case <-unlockCtx.Done():
 		// Join the unlock before hijacking: pgx cancellation and this select race
 		// at the deadline, and Close must not run concurrently with a query.
-		<-outcome
+		unlockResult := <-outcome
 		if closeErr := discardFileAssemblyConnectionWithLockers(conn, claim.lockerForUse(), hold.lockerForUse()); closeErr != nil {
-			return fmt.Errorf("profile upload locks: unlock timed out: %w; close: %w", unlockCtx.Err(), closeErr)
+			return fmt.Errorf("profile upload locks: unlock timed out: %w; close: %w", errors.Join(unlockCtx.Err(), unlockResult.err), closeErr)
 		}
-		return nil
+		return fmt.Errorf("profile upload locks: unlock timed out: %w", errors.Join(unlockCtx.Err(), unlockResult.err))
 	}
 }

@@ -555,6 +555,138 @@ func TestSQLiteFailedMiddleSavepointKeepsNeighborRowsPtsAndNotifications(t *test
 	}
 }
 
+func TestSQLiteCancellationAfterSavepointReleaseDoesNotAbortBatch(t *testing.T) {
+	ctx := context.Background()
+	database, err := sqlite.Open(filepath.Join(t.TempDir(), "cancelled-released-savepoint.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open encrypted SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := database.ExecContext(ctx, `CREATE TABLE grouped_updates (id INTEGER PRIMARY KEY, pts INTEGER NOT NULL UNIQUE)`); err != nil {
+		t.Fatalf("create grouped update table: %v", err)
+	}
+	notifier := NewInProcessNotifier(4)
+	listener, err := notifier.Listen(ctx, "", []string{ChannelUpdates})
+	if err != nil {
+		t.Fatalf("listen for updates: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := listener.Close(ctx); err != nil {
+			t.Errorf("close listener: %v", err)
+		}
+	})
+	store := &Store{pool: &sqliteSmokePool{db: database}, notifier: notifier, locker: NewInProcessLocker(), log: slog.Default()}
+
+	first, err := store.begin(ctx)
+	if err != nil {
+		t.Fatalf("begin first caller: %v", err)
+	}
+	cleanupStoreTx(t, ctx, first)
+	if err := insertGroupedSmokeUpdate(ctx, first, 1, 1); err != nil {
+		t.Fatalf("insert first caller update: %v", err)
+	}
+	if err := store.notifyTx(ctx, first, ChannelUpdates, "first"); err != nil {
+		t.Fatalf("buffer first caller notification: %v", err)
+	}
+
+	type beginResult struct {
+		tx  NotifyingTx
+		err error
+	}
+	beginPending := func() <-chan beginResult {
+		result := make(chan beginResult, 1)
+		go func() {
+			tx, err := store.begin(ctx)
+			result <- beginResult{tx: tx, err: err}
+		}()
+		return result
+	}
+	secondResult := beginPending()
+	time.Sleep(10 * time.Millisecond)
+	firstCommit := make(chan error, 1)
+	go func() { firstCommit <- first.Commit(ctx) }()
+	second := <-secondResult
+	if second.err != nil {
+		t.Fatalf("begin middle caller: %v", second.err)
+	}
+	cleanupStoreTx(t, ctx, second.tx)
+	if err := insertGroupedSmokeUpdate(ctx, second.tx, 2, 2); err != nil {
+		t.Fatalf("insert middle caller update: %v", err)
+	}
+	if err := store.notifyTx(ctx, second.tx, ChannelUpdates, "middle"); err != nil {
+		t.Fatalf("buffer middle caller notification: %v", err)
+	}
+
+	thirdResult := beginPending()
+	commitCtx, cancelCommit := context.WithCancel(ctx)
+	defer cancelCommit()
+	secondCommit := make(chan error, 1)
+	go func() { secondCommit <- second.tx.Commit(commitCtx) }()
+	third := <-thirdResult
+	if third.err != nil {
+		t.Fatalf("begin third caller after middle savepoint release: %v", third.err)
+	}
+	cleanupStoreTx(t, ctx, third.tx)
+
+	// The third caller is activated only after the middle caller's savepoint
+	// has been released into the still-open group transaction.
+	cancelCommit()
+	select {
+	case err := <-secondCommit:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("middle caller commit after cancellation = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled middle caller remained blocked on the group commit")
+	}
+	if err := insertGroupedSmokeUpdate(ctx, third.tx, 3, 3); err != nil {
+		t.Fatalf("insert third caller update: %v", err)
+	}
+	if err := store.notifyTx(ctx, third.tx, ChannelUpdates, "third"); err != nil {
+		t.Fatalf("buffer third caller notification: %v", err)
+	}
+	thirdCommit := make(chan error, 1)
+	go func() { thirdCommit <- third.tx.Commit(ctx) }()
+	if err := <-firstCommit; err != nil {
+		t.Fatalf("first caller commit after middle cancellation: %v", err)
+	}
+	if err := <-thirdCommit; err != nil {
+		t.Fatalf("third caller commit after middle cancellation: %v", err)
+	}
+
+	rows, err := database.QueryContext(ctx, `SELECT id, pts FROM grouped_updates ORDER BY pts`)
+	if err != nil {
+		t.Fatalf("read committed grouped updates: %v", err)
+	}
+	var got [][2]int64
+	for rows.Next() {
+		var row [2]int64
+		if err := rows.Scan(&row[0], &row[1]); err != nil {
+			t.Fatalf("scan committed grouped update: %v", err)
+		}
+		got = append(got, row)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close grouped update rows: %v", err)
+	}
+	if !reflect.DeepEqual(got, [][2]int64{{1, 1}, {2, 2}, {3, 3}}) {
+		t.Fatalf("committed rows and pts = %v, want [[1 1] [2 2] [3 3]]", got)
+	}
+	for _, want := range []string{"first", "middle", "third"} {
+		notification, err := listener.WaitForNotification(ctx)
+		if err != nil {
+			t.Fatalf("wait for %q notification: %v", want, err)
+		}
+		if notification.Payload != want {
+			t.Fatalf("notification payload = %q, want %q", notification.Payload, want)
+		}
+	}
+}
+
 func TestSQLiteFailedGroupCommitPublishesNoCallerNotifications(t *testing.T) {
 	ctx := context.Background()
 	database, err := sqlite.Open(filepath.Join(t.TempDir(), "failed-commit-notifications.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
@@ -931,6 +1063,133 @@ func TestSQLiteProfileMutationWaitDoesNotBlockUploadFinalization(t *testing.T) {
 	}
 }
 
+func TestInProcessLocksReleaseOnPinnedSQLiteConnection(t *testing.T) {
+	ctx := context.Background()
+	database, err := sqlite.Open(filepath.Join(t.TempDir(), "pinned-session-locks.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open encrypted SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	pool := &sqlitePinnedSmokePool{sqliteSmokePool: &sqliteSmokePool{db: database}}
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire pinned SQLite connection: %v", err)
+	}
+	other, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire second pinned SQLite connection: %v", err)
+	}
+	locker := NewInProcessLocker()
+	claim := &fileAssemblyClaim{conn: conn, locker: locker}
+	if err := claim.acquire(ctx, 81); err != nil {
+		t.Fatalf("take file assembly claim: %v", err)
+	}
+	class, object, ok := profileOwnerLockKey(27)
+	if !ok {
+		t.Fatal("profile owner key was unavailable")
+	}
+	hold := &profileOwnerHold{class: class, obj: object, locker: locker}
+	if err := hold.acquire(ctx, conn); err != nil {
+		t.Fatalf("take profile owner hold: %v", err)
+	}
+	if acquired, err := locker.TrySessionLock(ctx, other, claim.key); err != nil || acquired {
+		t.Fatalf("file claim contention before release = %t, %v; want false", acquired, err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	if err := locker.SessionLockPair(waitCtx, other, class, object); !errors.Is(err, context.DeadlineExceeded) {
+		cancel()
+		t.Fatalf("profile hold contention before release = %v; want deadline exceeded", err)
+	}
+	cancel()
+
+	locks := &profileLocks{conn: conn, claim: claim, hold: hold}
+	if err := locks.release(); err != nil {
+		t.Fatalf("release file claim and profile hold on pinned SQLite connection: %v", err)
+	}
+	if acquired, err := locker.TrySessionLock(ctx, other, claim.key); err != nil || !acquired {
+		t.Fatalf("file claim after release = %t, %v; want free", acquired, err)
+	}
+	if released, err := locker.SessionUnlock(ctx, other, claim.key); err != nil || !released {
+		t.Fatalf("release verification file claim = %t, %v; want true", released, err)
+	}
+	if err := locker.SessionLockPair(ctx, other, class, object); err != nil {
+		t.Fatalf("profile hold after release: %v", err)
+	}
+	if released, err := locker.SessionUnlockPair(ctx, other, class, object); err != nil || !released {
+		t.Fatalf("release verification profile hold = %t, %v; want true", released, err)
+	}
+
+	discardConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire pinned connection for discard: %v", err)
+	}
+	discardedClaim := &fileAssemblyClaim{conn: discardConn, locker: locker}
+	if err := discardedClaim.acquire(ctx, 82); err != nil {
+		t.Fatalf("take claim before discard: %v", err)
+	}
+	discardedClaim.discard = true
+	if err := discardedClaim.release(); err == nil {
+		t.Fatal("discard without Hijack returned nil, want a surfaced cleanup error")
+	}
+	if acquired, err := locker.TrySessionLock(ctx, other, fileAssemblyLockKey(82)); err != nil || !acquired {
+		t.Fatalf("discarded file claim = %t, %v; want free", acquired, err)
+	}
+	if released, err := locker.SessionUnlock(ctx, other, fileAssemblyLockKey(82)); err != nil || !released {
+		t.Fatalf("release verification discarded claim = %t, %v; want true", released, err)
+	}
+
+	claimUnlockFailure := errors.New("test file claim unlock failure")
+	failedClaimConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire pinned connection for failed claim unlock: %v", err)
+	}
+	failedClaim := &fileAssemblyClaim{conn: failedClaimConn, locker: locker}
+	if err := failedClaim.acquire(ctx, 83); err != nil {
+		t.Fatalf("take claim before failed unlock: %v", err)
+	}
+	failedClaim.unlockHook = func(context.Context, DBTX, int64) (bool, error) {
+		return false, claimUnlockFailure
+	}
+	if err := failedClaim.release(); !errors.Is(err, claimUnlockFailure) {
+		t.Fatalf("fileAssemblyClaim.release() error = %v, want surfaced %v", err, claimUnlockFailure)
+	}
+	if acquired, err := locker.TrySessionLock(ctx, other, fileAssemblyLockKey(83)); err != nil || !acquired {
+		t.Fatalf("failed-unlock file claim = %t, %v; want free after release", acquired, err)
+	}
+	if released, err := locker.SessionUnlock(ctx, other, fileAssemblyLockKey(83)); err != nil || !released {
+		t.Fatalf("release verification failed-unlock claim = %t, %v; want true", released, err)
+	}
+
+	unlockFailure := errors.New("test profile owner unlock failure")
+	failedUnlockLocker := &sqliteFailingProfileUnlockLocker{InProcessLocker: locker, err: unlockFailure}
+	profileConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire pinned connection for failed profile unlock: %v", err)
+	}
+	failedHold := &profileOwnerHold{class: class, obj: object, locker: failedUnlockLocker}
+	if err := failedHold.acquire(ctx, profileConn); err != nil {
+		t.Fatalf("take profile hold before failed unlock: %v", err)
+	}
+	failedLocks := &profileLocks{
+		conn:  profileConn,
+		claim: &fileAssemblyClaim{conn: profileConn, locker: failedUnlockLocker},
+		hold:  failedHold,
+	}
+	if err := failedLocks.release(); !errors.Is(err, unlockFailure) {
+		t.Fatalf("profileLocks.release() error = %v, want surfaced %v", err, unlockFailure)
+	}
+	if err := locker.SessionLockPair(ctx, other, class, object); err != nil {
+		t.Fatalf("profile hold after failed unlock discard: %v", err)
+	}
+	if released, err := locker.SessionUnlockPair(ctx, other, class, object); err != nil || !released {
+		t.Fatalf("release verification after failed profile unlock = %t, %v; want true", released, err)
+	}
+}
+
 // The smoke pool exposes the existing Store transaction seam while the SQLite
 // backend owns query execution through its generated query adapter.
 type sqliteSmokePool struct {
@@ -994,6 +1253,16 @@ type sqliteProfileMutationOrderingLocker struct {
 	uploadConn          DBTX
 	mutationWaitStarted chan struct{}
 	waitStartedOnce     sync.Once
+}
+
+type sqliteFailingProfileUnlockLocker struct {
+	*InProcessLocker
+
+	err error
+}
+
+func (locker *sqliteFailingProfileUnlockLocker) SessionUnlockPair(context.Context, DBTX, int32, int32) (bool, error) {
+	return false, locker.err
 }
 
 func (locker *sqliteProfileMutationOrderingLocker) signalMutationWait() {

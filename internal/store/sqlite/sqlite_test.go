@@ -338,13 +338,18 @@ func TestWriteClosureRejectsNestedWritePromptly(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `CREATE TABLE nested_writes (id INTEGER PRIMARY KEY)`); err != nil {
 		t.Fatalf("create nested write table: %v", err)
 	}
-	err = db.WithWriteTx(ctx, func(writeCtx context.Context, tx *Tx) error {
+	closureCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	err = db.WithWriteTx(closureCtx, func(writeCtx context.Context, tx *Tx) error {
 		if _, err := tx.ExecContext(writeCtx, `INSERT INTO nested_writes (id) VALUES (1)`); err != nil {
 			return err
 		}
 		nestedErr := db.WithWriteTx(writeCtx, func(context.Context, *Tx) error { return nil })
 		if !errors.Is(nestedErr, ErrNestedWrite) {
 			return fmt.Errorf("nested write error = %w, want %w", nestedErr, ErrNestedWrite)
+		}
+		if _, err := db.ExecContext(closureCtx, `INSERT INTO nested_writes (id) VALUES (2)`); !errors.Is(err, ErrNestedWrite) {
+			return fmt.Errorf("nested DB exec error = %w, want %w", err, ErrNestedWrite)
 		}
 		return nil
 	})
@@ -1981,6 +1986,45 @@ func TestCanceledSeparateCommitContextReleasesWriter(t *testing.T) {
 	}
 }
 
+func TestGroupedCommitIgnoresConnectionCloseErrorAfterCommit(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "committed-close-error.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closeErr := errors.New("test connection close failed")
+	h.writer = sql.OpenDB(&connCloseErrorConnector{closeErr: closeErr})
+	h.writer.SetMaxOpenConns(1)
+	h.serverAdminGuard = false
+	closed := false
+	t.Cleanup(func() {
+		if closed {
+			return
+		}
+		if err := h.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+
+	tx, err := h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin grouped write: %v", err)
+	}
+	if _, err := tx.ExecContext(context.Background(), "NOOP"); err != nil {
+		t.Fatalf("execute grouped write: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("committed caller received a connection close error: %v", err)
+	}
+	err = h.Close()
+	closed = true
+	if !errors.Is(err, closeErr) {
+		t.Fatalf("database close error = %v, want recorded %v", err, closeErr)
+	}
+}
+
 func TestCloseKeepsProcessLockDuringCanceledCommit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	h, err := Open(path, testKey(), Options{})
@@ -2879,6 +2923,34 @@ type blockingExecConnector struct {
 	blockQuery  string
 	execStarted chan<- struct{}
 	releaseExec <-chan struct{}
+}
+
+type connCloseErrorConnector struct{ closeErr error }
+
+func (connector *connCloseErrorConnector) Connect(context.Context) (driver.Conn, error) {
+	return &connCloseErrorConn{connector: connector}, nil
+}
+
+func (connector *connCloseErrorConnector) Driver() driver.Driver { return connector }
+
+func (connector *connCloseErrorConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+type connCloseErrorConn struct{ connector *connCloseErrorConnector }
+
+func (*connCloseErrorConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (conn *connCloseErrorConn) Close() error { return conn.connector.closeErr }
+
+func (*connCloseErrorConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("transaction API is not supported")
+}
+
+func (*connCloseErrorConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	return driver.RowsAffected(1), nil
 }
 
 func (connector *blockingExecConnector) Connect(context.Context) (driver.Conn, error) {

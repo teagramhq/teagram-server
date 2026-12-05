@@ -150,13 +150,13 @@ func (locker *InProcessLocker) tryXactLock(ctx context.Context, tx Tx, key inPro
 	return true, nil
 }
 
-func (locker *InProcessLocker) releaseTransactionLocks(tx Tx) {
+func (locker *InProcessLocker) releaseTransactionLocks(tx Tx) error {
 	if locker == nil {
-		return
+		return nil
 	}
 	owner, err := inProcessSession(tx)
 	if err != nil {
-		return
+		return fmt.Errorf("store: release transaction locks: %w", err)
 	}
 	locker.mu.Lock()
 	defer locker.mu.Unlock()
@@ -176,6 +176,7 @@ func (locker *InProcessLocker) releaseTransactionLocks(tx Tx) {
 		}
 	}
 	delete(locker.xactOwners, owner)
+	return nil
 }
 
 func (locker *InProcessLocker) SessionUnlock(ctx context.Context, conn DBTX, key int64) (bool, error) {
@@ -193,13 +194,13 @@ func (locker *InProcessLocker) SessionUnlockPair(ctx context.Context, conn DBTX,
 
 // ReleaseSessionLocks clears locks when a held connection is discarded instead
 // of returned through the normal unlock path.
-func (locker *InProcessLocker) ReleaseSessionLocks(conn DBTX) {
+func (locker *InProcessLocker) ReleaseSessionLocks(conn DBTX) error {
 	if locker == nil {
-		return
+		return nil
 	}
 	owner, err := inProcessSession(conn)
 	if err != nil {
-		return
+		return fmt.Errorf("store: release session locks: %w", err)
 	}
 	locker.mu.Lock()
 	defer locker.mu.Unlock()
@@ -215,6 +216,7 @@ func (locker *InProcessLocker) ReleaseSessionLocks(conn DBTX) {
 			delete(locker.locks, key)
 		}
 	}
+	return nil
 }
 
 func (locker *InProcessLocker) acquire(ctx context.Context, conn DBTX, key inProcessLockKey, wait bool) (bool, error) {

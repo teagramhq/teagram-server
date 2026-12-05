@@ -146,8 +146,14 @@ func (tx *notifyingTx) Rollback(ctx context.Context) error {
 }
 
 func (tx *notifyingTx) finishTransactionLocks() {
-	if releaser, ok := tx.locker.(interface{ releaseTransactionLocks(Tx) }); ok {
-		releaser.releaseTransactionLocks(tx)
+	if releaser, ok := tx.locker.(interface{ releaseTransactionLocks(Tx) error }); ok {
+		if err := releaser.releaseTransactionLocks(tx); err != nil {
+			logger := tx.log
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Error("release in-process transaction locks failed", "err", err)
+		}
 	}
 }
 
