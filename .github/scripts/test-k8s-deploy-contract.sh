@@ -213,8 +213,11 @@ prod_teagramd_digest="$(yq -r '.images[] | select(.name == "ghcr.io/teagramhq/te
 bootstrap_teagramd_digest="$(yq -r '.images[] | select(.name == "ghcr.io/teagramhq/teagramd") | .digest' deploy/k8s/bootstrap/kustomization.yaml)"
 [[ -n "$prod_teagramd_digest" && "$prod_teagramd_digest" == "$bootstrap_teagramd_digest" ]] ||
   fail 'the production bootstrap Job must use the same pinned teagramd digest as the workload'
-grep --fixed-strings --quiet -- 'http://web:8080' deploy/k8s/base/linkselector-deployment.yaml ||
-  fail 'linkselector must route public web traffic to the in-cluster web Service'
+grep --fixed-strings --quiet -- 'http://teagram-web:80' deploy/k8s/base/linkselector-deployment.yaml ||
+  fail 'linkselector must route public web traffic to the managed teagram-web Service'
+if grep --fixed-strings --quiet -- 'http://web:8080' deploy/k8s/base/linkselector-deployment.yaml; then
+  fail 'linkselector must not depend on the unmanaged web Service'
+fi
 if grep --extended-regexp --quiet -- 'server-upstream|http://teagramd' deploy/k8s/base/linkselector-deployment.yaml; then
   fail 'linkselector must not forward any public or tailnet path to teagramd'
 fi
