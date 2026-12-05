@@ -60,9 +60,8 @@ func (*InProcessLocker) XactLockPair(ctx context.Context, _ Tx, _, _ int32) erro
 	return inProcessContextError(ctx)
 }
 
-func (*InProcessLocker) TryXactLockPair(ctx context.Context, _ Tx, _, _ int32) (bool, error) {
-	err := inProcessContextError(ctx)
-	return err == nil, err
+func (locker *InProcessLocker) TryXactLockPair(ctx context.Context, tx Tx, class, object int32) (bool, error) {
+	return locker.tryXactLock(ctx, tx, inProcessLockKey{kind: 2, first: int64(class), second: int64(object)})
 }
 
 func (*InProcessLocker) XactLockHashed(ctx context.Context, _ Tx, _ int32, _ string) error {

@@ -195,3 +195,59 @@ func TestInProcessLockerXactTryLockContendsWithFileAssemblySessionLock(t *testin
 		t.Fatalf("release other session lock = %t, %v; want true", released, err)
 	}
 }
+
+func TestInProcessLockerXactPairTryLockContendsWithProfileSessionLockPair(t *testing.T) {
+	ctx := context.Background()
+	database, err := sqlite.Open(t.TempDir()+"/cross-mode-profile-lock.db", bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	locker := NewInProcessLocker()
+	session := &lockerTestDBTX{id: 1}
+	otherSession := &lockerTestDBTX{id: 2}
+	class, object, ok := profileOwnerLockKey(27)
+	if !ok {
+		t.Fatal("profile owner lock key was unavailable")
+	}
+	if err := locker.SessionLockPair(ctx, session, class, object); err != nil {
+		t.Fatalf("take profile gallery session lock pair: %v", err)
+	}
+
+	pool := &sqliteSmokePool{db: database}
+	rawTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin SQLite write: %v", err)
+	}
+	tx := &notifyingTx{Tx: rawTx, locker: locker}
+	cleanupStoreTx(t, ctx, tx)
+	if acquired, err := locker.TryXactLockPair(ctx, tx, class, object); err != nil || acquired {
+		t.Fatalf("profile mutation try-lock while gallery session lock pair is held = %t, %v; want false", acquired, err)
+	}
+	if released, err := locker.SessionUnlockPair(ctx, session, class, object); err != nil || !released {
+		t.Fatalf("release profile gallery session lock pair = %t, %v; want true", released, err)
+	}
+	if acquired, err := locker.TryXactLockPair(ctx, tx, class, object); err != nil || !acquired {
+		t.Fatalf("profile mutation try-lock after gallery unlock = %t, %v; want true", acquired, err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	if err := locker.SessionLockPair(waitCtx, otherSession, class, object); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("gallery session lock pair while profile mutation holds it = %v, want deadline exceeded", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback SQLite profile mutation: %v", err)
+	}
+	if err := locker.SessionLockPair(ctx, otherSession, class, object); err != nil {
+		t.Fatalf("take profile gallery session lock pair after rollback: %v", err)
+	}
+	if released, err := locker.SessionUnlockPair(ctx, otherSession, class, object); err != nil || !released {
+		t.Fatalf("release profile gallery session lock pair = %t, %v; want true", released, err)
+	}
+}
