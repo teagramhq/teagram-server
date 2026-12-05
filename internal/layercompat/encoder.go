@@ -15,7 +15,10 @@ const firstLayerWithNewConstructors = 232
 var (
 	channelType            = reflect.TypeFor[*tg.Channel]()
 	channelFullType        = reflect.TypeFor[*tg.ChannelFull]()
+	messageType            = reflect.TypeFor[*tg.Message]()
 	messageReplyHeaderType = reflect.TypeFor[*tg.MessageReplyHeader]()
+	updateShortMessageType = reflect.TypeFor[*tg.UpdateShortMessage]()
+	updateShortChatType    = reflect.TypeFor[*tg.UpdateShortChatMessage]()
 	usersUserFullType      = reflect.TypeFor[*tg.UsersUserFull]()
 )
 
@@ -156,6 +159,65 @@ func isLeafKind(kind reflect.Kind) bool {
 	}
 }
 
+func adaptReplyHeader(reply tg.MessageReplyHeaderClass) (tg.MessageReplyHeaderClass, bool) {
+	if reply == nil {
+		return reply, false
+	}
+	adapted, changed := adapt(reflect.ValueOf(reply))
+	if !changed {
+		return reply, false
+	}
+	result, ok := reflect.TypeAssert[tg.MessageReplyHeaderClass](adapted)
+	if !ok {
+		return reply, false
+	}
+	return result, true
+}
+
+func adaptReplyBearingMessage(value reflect.Value) (reflect.Value, bool) {
+	// These message constructors have no other layer-specific fields at v0.166.1.
+	switch value.Type() {
+	case messageType:
+		message, ok := reflect.TypeAssert[*tg.Message](value)
+		if !ok || message == nil {
+			return value, false
+		}
+		reply, changed := adaptReplyHeader(message.ReplyTo)
+		if !changed {
+			return value, false
+		}
+		result := *message
+		result.ReplyTo = reply
+		return reflect.ValueOf(&result), true
+	case updateShortMessageType:
+		message, ok := reflect.TypeAssert[*tg.UpdateShortMessage](value)
+		if !ok || message == nil {
+			return value, false
+		}
+		reply, changed := adaptReplyHeader(message.ReplyTo)
+		if !changed {
+			return value, false
+		}
+		result := *message
+		result.ReplyTo = reply
+		return reflect.ValueOf(&result), true
+	case updateShortChatType:
+		message, ok := reflect.TypeAssert[*tg.UpdateShortChatMessage](value)
+		if !ok || message == nil {
+			return value, false
+		}
+		reply, changed := adaptReplyHeader(message.ReplyTo)
+		if !changed {
+			return value, false
+		}
+		result := *message
+		result.ReplyTo = reply
+		return reflect.ValueOf(&result), true
+	default:
+		return value, false
+	}
+}
+
 func adapt(value reflect.Value) (reflect.Value, bool) {
 	if !value.IsValid() {
 		return value, false
@@ -221,6 +283,8 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 			}
 			result := *resultPtr
 			return reflect.ValueOf(&legacyUsersUserFull{UsersUserFull: &result}), true
+		case messageType, updateShortMessageType, updateShortChatType:
+			return adaptReplyBearingMessage(value)
 		}
 		adapted, changed := adapt(value.Elem())
 		if !changed {

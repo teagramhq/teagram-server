@@ -174,6 +174,37 @@ func TestForLayerAdaptsNestedConstructorInterfaces(t *testing.T) {
 	if !bytes.Contains(messageBytes, oldHeader) || bytes.Contains(messageBytes, newHeader) {
 		t.Fatal("nested reply header did not use only the legacy constructor")
 	}
+	updateBytes := encodeForTest(t, &tg.UpdateNewMessage{Message: message}, 228, true)
+	if !bytes.Contains(updateBytes, oldHeader) || bytes.Contains(updateBytes, newHeader) {
+		t.Fatal("getDifference message reply did not use only the legacy constructor")
+	}
+}
+
+func TestForLayerAdaptsReplyHeadersInShortUpdates(t *testing.T) {
+	oldHeader := []byte{0x66, 0xdd, 0x97, 0x1b}
+	newHeader := []byte{0x75, 0xab, 0xb5, 0xdd}
+	tests := []struct {
+		name string
+		enc  bin.Encoder
+	}{
+		{
+			name: "short message",
+			enc:  &tg.UpdateShortMessage{ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 4}},
+		},
+		{
+			name: "short chat message",
+			enc:  &tg.UpdateShortChatMessage{ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 4}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encoded := encodeForTest(t, tt.enc, 228, true)
+			if !bytes.Contains(encoded, oldHeader) || bytes.Contains(encoded, newHeader) {
+				t.Fatal("short update reply did not use only the legacy constructor")
+			}
+		})
+	}
 }
 
 type observingEncoder struct {
