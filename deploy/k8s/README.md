@@ -650,9 +650,8 @@ If the production Deploy runner reports `rollback=failed` or
 the Steward. The Steward can use alpha's local K3s API; this path does not
 depend on Tailscale. Copy the block below once per `rollback=failed` marker and
 fill its values from that marker. Restore the other controllers first and
-`statefulset/tailscale-proxy` last so recovery keeps its deploy API route until
-the remaining controllers are restored. Do not guess a value when a marker says
-`unknown`.
+`statefulset/tailscale-proxy` last, matching the runner's rollback order. Do not
+guess a value when a marker says `unknown`.
 
 ```sh
 # Fill these from one rollback=failed marker before running this block.
