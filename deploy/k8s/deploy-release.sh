@@ -41,6 +41,7 @@ is_transient_kubectl_error() {
     *"connection reset"*|*"no route to host"*|*"i/o timeout"*|\
     *"context deadline exceeded"*|*"TLS handshake timeout"*|*"EOF"*|\
     *"timed out waiting for the condition"*|*"InternalError"*|\
+    *"Client.Timeout exceeded"*|\
     *"ServiceUnavailable"*|*"Service Unavailable"*|*"Bad Gateway"*|\
     *"Gateway Timeout"*|*"Too Many Requests"*|\
     *"server is currently unable to handle"*) return 0 ;;
@@ -49,11 +50,11 @@ is_transient_kubectl_error() {
 }
 
 kubectl() {
-  local output last_error=""
+  local output last_error="" request_timeout_seconds
   local -a retry_args=("$@")
   local index
   if ((kubectl_retry_deadline <= SECONDS)); then
-    command kubectl "$@"
+    command kubectl "$@" "--request-timeout=${kubectl_retry_attempt_timeout}s"
     return
   fi
   for index in "${!retry_args[@]}"; do
@@ -62,7 +63,12 @@ kubectl() {
     fi
   done
   while ((SECONDS < kubectl_retry_deadline)); do
-    if output="$(command kubectl "${retry_args[@]}" 2>&1)"; then
+    request_timeout_seconds=$((kubectl_retry_deadline - SECONDS))
+    if ((request_timeout_seconds > kubectl_retry_attempt_timeout)); then
+      request_timeout_seconds=$kubectl_retry_attempt_timeout
+    fi
+    if output="$(command kubectl "${retry_args[@]}" \
+      "--request-timeout=${request_timeout_seconds}s" 2>&1)"; then
       [[ -n "$output" ]] && printf '%s\n' "$output"
       return 0
     fi

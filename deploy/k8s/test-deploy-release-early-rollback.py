@@ -268,6 +268,37 @@ def mock_kubectl() -> int:
     if args[0] == "rollout" and len(args) >= 3:
         action, resource = args[1:3]
         if action == "undo":
+            request_timeout = next(
+                (
+                    arg.split("=", maxsplit=1)[1]
+                    for arg in args
+                    if arg.startswith("--request-timeout=")
+                ),
+                "missing",
+            )
+            record(
+                f"rollout-undo-request resource={resource} "
+                f"timeout={request_timeout}"
+            )
+            if (
+                os.environ["DEPLOY_RELEASE_TEST_CASE"] == "stalled-rollback-request"
+                and state["stalled_rollback_requests_remaining"] > 0
+            ):
+                state["stalled_rollback_requests_remaining"] -= 1
+                save()
+                if request_timeout != "10s":
+                    print(
+                        "mock kubectl: stalled API request had no bounded request timeout",
+                        file=sys.stderr,
+                    )
+                    return 42
+                time.sleep(0.02)
+                print(
+                    "net/http: request canceled "
+                    "(Client.Timeout exceeded while awaiting headers)",
+                    file=sys.stderr,
+                )
+                return 1
             if resource not in state["templates"] or "--to-revision=1" not in args:
                 print("mock kubectl: unexpected rollback target", file=sys.stderr)
                 return 2
@@ -410,6 +441,9 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         "proxy_api_unavailable": False,
         "proxy_api_failures_remaining": 0,
         "proxy_api_recoveries": 0,
+        "stalled_rollback_requests_remaining": (
+            1 if case == "stalled-rollback-request" else 0
+        ),
         "proxy_pod_revision": baseline_update_revisions["statefulset/tailscale-proxy"],
         "failure_phase": failure_phase,
         "previous_failed_jobs": [existing_failed_job] if existing_failed_job else [],
@@ -570,6 +604,23 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                     "rollback did not restore controllers in reverse order "
                     f"({rollback_order!r})"
                 )
+        if case == "stalled-rollback-request":
+            undo_requests = [
+                line
+                for line in log.splitlines()
+                if line.startswith(
+                    "rollout-undo-request resource=statefulset/tailscale-proxy "
+                )
+            ]
+            if undo_requests != [
+                "rollout-undo-request resource=statefulset/tailscale-proxy timeout=10s",
+                "rollout-undo-request resource=statefulset/tailscale-proxy timeout=10s",
+            ]:
+                failures.append(
+                    "rollback did not retry the stalled proxy request with a bounded timeout"
+                )
+            if final_state["stalled_rollback_requests_remaining"] != 0:
+                failures.append("the stalled rollback API request was not injected")
         if failure_phase not in {"unstable", "wait"}:
             waited_jobs = ["db-migrations-newfixture"]
             if fresh_failed_job != "db-migrations-newfixture":
@@ -612,6 +663,8 @@ def main() -> int:
          None, "db-migrations-newfixture"),
         ("proxy-api-recovery", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),
+        ("stalled-rollback-request", None, "job-failed", None, None,
+         None, "db-migrations-newfixture"),
         ("proxy-verification-skipped", None, "success", None, None),
     )
     failures: list[str] = []
@@ -619,7 +672,10 @@ def main() -> int:
         failures.extend(run_case(*case))
     if failures:
         return 1
-    print("Deploy release rollback tests passed (12 rollout, rollback, and Job retry cases)")
+    print(
+        "Deploy release rollback tests passed "
+        f"({len(cases)} rollout, rollback, and Job retry cases)"
+    )
     return 0
 
 
