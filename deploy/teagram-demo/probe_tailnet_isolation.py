@@ -124,20 +124,29 @@ def probe_multicast_target(
         fail(f"{name}-probe-short-send")
 
 
-def multicast_probe_packet_count_from_iptables_save(
+def multicast_probe_packet_count_from_iptables_rules(
     output: str, source: str, port: int, comment: str
 ) -> int:
     chain_rules: list[tuple[int, list[str]]] = []
     for line in output.splitlines():
-        counter = re.match(r"^\[(\d+):\d+\]\s+(.*)$", line)
-        if counter is None:
-            continue
         try:
-            rule = shlex.split(counter.group(2))
+            rule = shlex.split(line)
         except ValueError:
             continue
         if len(rule) >= 2 and rule[:2] == ["-A", MULTICAST_DROP_CHAIN]:
-            chain_rules.append((int(counter.group(1)), rule))
+            counter_positions = [index for index, field in enumerate(rule) if field == "-c"]
+            if len(counter_positions) != 1:
+                fail("multicast-probe-firewall-counter-is-missing-or-ambiguous")
+            counter_position = counter_positions[0]
+            if counter_position + 2 >= len(rule):
+                fail("multicast-probe-firewall-counter-is-missing-or-ambiguous")
+            try:
+                packet_count = int(rule[counter_position + 1])
+                int(rule[counter_position + 2])
+            except ValueError:
+                fail("multicast-probe-firewall-counter-is-missing-or-ambiguous")
+            rule = rule[:counter_position] + rule[counter_position + 3 :]
+            chain_rules.append((packet_count, rule))
 
     log_rules = [
         index
@@ -168,15 +177,14 @@ def multicast_probe_packet_count_from_iptables_save(
 
 
 def lima_multicast_drop_rule_position() -> int:
-    output = _one_line_command(["iptables-save", "-c", "-t", "filter"])
+    output = _one_line_command(
+        ["iptables", "-w", "10", "-t", "filter", "-S", MULTICAST_DROP_CHAIN]
+    )
     drop_positions = []
     position = 0
     for line in output.splitlines():
-        counter = re.match(r"^\[\d+:\d+\]\s+(.*)$", line)
-        if counter is None:
-            continue
         try:
-            rule = shlex.split(counter.group(1))
+            rule = shlex.split(line)
         except ValueError:
             continue
         if len(rule) >= 2 and rule[:2] == ["-A", MULTICAST_DROP_CHAIN]:
@@ -189,8 +197,10 @@ def lima_multicast_drop_rule_position() -> int:
 
 
 def lima_multicast_probe_packet_count(source: str, port: int, comment: str) -> int:
-    output = _one_line_command(["iptables-save", "-c", "-t", "filter"])
-    return multicast_probe_packet_count_from_iptables_save(output, source, port, comment)
+    output = _one_line_command(
+        ["iptables", "-w", "10", "-t", "filter", "-v", "-S", MULTICAST_DROP_CHAIN]
+    )
+    return multicast_probe_packet_count_from_iptables_rules(output, source, port, comment)
 
 
 def lima_firewall_lock_acquire() -> int:

@@ -391,22 +391,89 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
             b"teagram-demo-egress-probe", ("224.0.0.1", 9)
         )
 
+    def test_multicast_firewall_inspection_ignores_unreadable_foreign_nft_chain(self) -> None:
+        chain_rules = "\n".join(
+            (
+                "-A TEAGRAM_DEMO_INPUT -m conntrack --ctstate RELATED,ESTABLISHED "
+                "--ctdir REPLY -j RETURN",
+                "-A TEAGRAM_DEMO_INPUT -d 198.18.130.128/32 -j DROP",
+                "-A TEAGRAM_DEMO_INPUT -d 10.0.0.0/8 -j DROP",
+                "-A TEAGRAM_DEMO_INPUT -d 224.0.0.0/4 -j DROP",
+            )
+        )
+        counter_rules = "\n".join(
+            (
+                "-A TEAGRAM_DEMO_INPUT -m conntrack --ctstate RELATED,ESTABLISHED "
+                "--ctdir REPLY -j RETURN -c 0 0",
+                "-A TEAGRAM_DEMO_INPUT -d 198.18.130.128/32 -j DROP -c 0 0",
+                "-A TEAGRAM_DEMO_INPUT -d 10.0.0.0/8 -j DROP -c 0 0",
+                "-A TEAGRAM_DEMO_INPUT -s 198.18.132.8/32 -d 224.0.0.0/4 "
+                "-p udp -m udp --dport 45678 -m comment "
+                "--comment teagram-probe-abc123 -j LOG "
+                "--log-prefix probe-abc123 -c 1 60",
+                "-A TEAGRAM_DEMO_INPUT -d 224.0.0.0/4 -j DROP -c 0 0",
+            )
+        )
+        rule_command = [
+            "iptables",
+            "-w",
+            "10",
+            "-t",
+            "filter",
+            "-S",
+            "TEAGRAM_DEMO_INPUT",
+        ]
+        counter_command = [
+            "iptables",
+            "-w",
+            "10",
+            "-t",
+            "filter",
+            "-v",
+            "-S",
+            "TEAGRAM_DEMO_INPUT",
+        ]
+        commands = []
+
+        def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            commands.append(command)
+            if command[0] == "iptables-save":
+                raise subprocess.CalledProcessError(
+                    1,
+                    command,
+                    stderr="Error: meta sreg is not an immediate",
+                )
+            output = {tuple(rule_command): chain_rules, tuple(counter_command): counter_rules}
+            return subprocess.CompletedProcess(command, 0, output[tuple(command)], "")
+
+        with mock.patch.object(
+            probe_tailnet_isolation.subprocess, "run", side_effect=fake_run
+        ):
+            self.assertEqual(probe_tailnet_isolation.lima_multicast_drop_rule_position(), 4)
+            self.assertEqual(
+                probe_tailnet_isolation.lima_multicast_probe_packet_count(
+                    "198.18.132.8", 45678, "teagram-probe-abc123"
+                ),
+                1,
+            )
+
+        self.assertEqual(commands, [rule_command, counter_command])
+
     def test_multicast_probe_counter_matches_its_source_port_and_token(self) -> None:
         output = "\n".join(
             (
-                "*filter",
-                "[41:2460] -A TEAGRAM_DEMO_INPUT -s 198.18.132.9/32 "
+                "-A TEAGRAM_DEMO_INPUT -s 198.18.132.9/32 "
                 "-d 224.0.0.0/4 -p udp -m udp --dport 45678 "
-                "-m comment --comment another-probe -j LOG --log-prefix probe-other",
-                "[1:60] -A TEAGRAM_DEMO_INPUT -s 198.18.132.8/32 "
+                "-m comment --comment another-probe -j LOG --log-prefix probe-other -c 41 2460",
+                "-A TEAGRAM_DEMO_INPUT -s 198.18.132.8/32 "
                 "-d 224.0.0.0/4 -p udp -m udp --dport 45678 "
-                "-m comment --comment teagram-probe-abc123 -j LOG --log-prefix probe-abc123",
-                "[0:0] -A TEAGRAM_DEMO_INPUT -d 224.0.0.0/4 -j DROP",
-                "COMMIT",
+                "-m comment --comment teagram-probe-abc123 -j LOG "
+                "--log-prefix probe-abc123 -c 1 60",
+                "-A TEAGRAM_DEMO_INPUT -d 224.0.0.0/4 -j DROP -c 0 0",
             )
         )
         self.assertEqual(
-            probe_tailnet_isolation.multicast_probe_packet_count_from_iptables_save(
+            probe_tailnet_isolation.multicast_probe_packet_count_from_iptables_rules(
                 output, "198.18.132.8", 45678, "teagram-probe-abc123"
             ),
             1,
@@ -414,7 +481,7 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
         with mock.patch.object(
             probe_tailnet_isolation, "fail", side_effect=SystemExit
         ), self.assertRaises(SystemExit):
-            probe_tailnet_isolation.multicast_probe_packet_count_from_iptables_save(
+            probe_tailnet_isolation.multicast_probe_packet_count_from_iptables_rules(
                 output, "198.18.132.8", 45679, "teagram-probe-abc123"
             )
 
@@ -424,33 +491,30 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
         with mock.patch.object(
             probe_tailnet_isolation, "fail", side_effect=SystemExit
         ), self.assertRaises(SystemExit):
-            probe_tailnet_isolation.multicast_probe_packet_count_from_iptables_save(
+            probe_tailnet_isolation.multicast_probe_packet_count_from_iptables_rules(
                 tcp_only_drop, "198.18.132.8", 45678, "teagram-probe-abc123"
             )
 
     def test_multicast_drop_rule_position_counts_only_the_input_chain(self) -> None:
-        output = """*filter
-[0:0] -A TEAGRAM_DEMO_EGRESS -d 198.18.132.0/24 -j RETURN
-[0:0] -A TEAGRAM_DEMO_EGRESS -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -j RETURN
-[0:0] -A TEAGRAM_DEMO_EGRESS -d 224.0.0.0/4 -j DROP
-[0:0] -A TEAGRAM_DEMO_INPUT -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -j RETURN
-[0:0] -A TEAGRAM_DEMO_INPUT -d 198.18.130.1/32 -j DROP
-[0:0] -A TEAGRAM_DEMO_INPUT -d 198.18.132.1/32 -j DROP
-[0:0] -A TEAGRAM_DEMO_INPUT -d 198.18.133.1/32 -j DROP
-[0:0] -A TEAGRAM_DEMO_INPUT -d 10.0.0.0/8 -j DROP
-[0:0] -A TEAGRAM_DEMO_INPUT -d 172.16.0.0/12 -j DROP
-[0:0] -A TEAGRAM_DEMO_INPUT -d 192.168.0.0/16 -j DROP
-[0:0] -A TEAGRAM_DEMO_INPUT -d 100.64.0.0/10 -j DROP
-[0:0] -A TEAGRAM_DEMO_INPUT -d 169.254.0.0/16 -j DROP
-[0:0] -A TEAGRAM_DEMO_INPUT -d 224.0.0.0/4 -j DROP
-COMMIT
+        output = """-A TEAGRAM_DEMO_INPUT -m conntrack --ctstate RELATED,ESTABLISHED --ctdir REPLY -j RETURN
+-A TEAGRAM_DEMO_INPUT -d 198.18.130.1/32 -j DROP
+-A TEAGRAM_DEMO_INPUT -d 198.18.132.1/32 -j DROP
+-A TEAGRAM_DEMO_INPUT -d 198.18.133.1/32 -j DROP
+-A TEAGRAM_DEMO_INPUT -d 10.0.0.0/8 -j DROP
+-A TEAGRAM_DEMO_INPUT -d 172.16.0.0/12 -j DROP
+-A TEAGRAM_DEMO_INPUT -d 192.168.0.0/16 -j DROP
+-A TEAGRAM_DEMO_INPUT -d 100.64.0.0/10 -j DROP
+-A TEAGRAM_DEMO_INPUT -d 169.254.0.0/16 -j DROP
+-A TEAGRAM_DEMO_INPUT -d 224.0.0.0/4 -j DROP
 """
         with mock.patch.object(
             probe_tailnet_isolation, "_one_line_command", return_value=output
         ) as command:
             self.assertEqual(probe_tailnet_isolation.lima_multicast_drop_rule_position(), 10)
 
-        command.assert_called_once_with(["iptables-save", "-c", "-t", "filter"])
+        command.assert_called_once_with(
+            ["iptables", "-w", "10", "-t", "filter", "-S", "TEAGRAM_DEMO_INPUT"]
+        )
 
         tcp_only_drop = output.replace(
             "-d 224.0.0.0/4 -j DROP", "-p tcp -m tcp -d 224.0.0.0/4 -j DROP"
