@@ -274,7 +274,13 @@ jobs:
           DISCOVERY_URL: https://teagram.tailaa4918.ts.net/.well-known/teagramd/client
           LINK_SMOKE_URL: https://teagram.tailaa4918.ts.net/+k3s-smoke
           TAILSCALE_PROXY_IMAGE: ${{ steps.pins.outputs.tailscale_proxy }}
-        run: bash deploy/k8s/deploy-release.sh "$RUNNER_TEMP/k8s-prod.yaml" "$DEPLOY_SHA"
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAILSCALE_PROXY_IMAGE" || "$TAILSCALE_PROXY_IMAGE" == null ]]; then
+            echo '::error::validated Tailscale proxy image pin is required for production Deploy' >&2
+            exit 1
+          fi
+          bash deploy/k8s/deploy-release.sh "$RUNNER_TEMP/k8s-prod.yaml" "$DEPLOY_SHA"
 
       - name: Remove the restricted cluster kubeconfig
         if: ${{ always() }}

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 CONTROLLERS = (
@@ -47,6 +48,21 @@ def mock_kubectl() -> int:
         print("mock kubectl: missing command", file=sys.stderr)
         return 2
 
+    if state["proxy_api_unavailable"]:
+        if state["proxy_api_failures_remaining"] > 0:
+            state["proxy_api_failures_remaining"] -= 1
+            save()
+            record("proxy-api-call-failed")
+            print(
+                "Unable to connect to the server: connection reset by peer",
+                file=sys.stderr,
+            )
+            return 1
+        state["proxy_api_unavailable"] = False
+        state["proxy_api_recoveries"] += 1
+        record("proxy-api-ready")
+        save()
+
     if args[0] == "apply":
         if "--dry-run=server" in args:
             record("dry-run")
@@ -65,6 +81,11 @@ def mock_kubectl() -> int:
                 state["update_revisions"][resource] = f"candidate-{resource.split('/', maxsplit=1)[1]}"
         for resource, replicas in state["failed_replicas"].items():
             state["replicas"][resource] = replicas
+        if os.environ["DEPLOY_RELEASE_TEST_CASE"] == "proxy-api-recovery":
+            state["proxy_api_unavailable"] = True
+            state["proxy_api_failures_remaining"] = 2
+            state["proxy_pod_revision"] = state["update_revisions"]["statefulset/tailscale-proxy"]
+            record("proxy-api-swapping phase=apply")
         changed = sorted(
             set(state["failed_templates"]) | set(state["failed_replicas"])
         )
@@ -155,6 +176,31 @@ def mock_kubectl() -> int:
                     )
                 )
                 return 0
+            if os.environ["DEPLOY_RELEASE_TEST_CASE"] == "proxy-api-recovery":
+                print(
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {
+                                        "name": "tailscale-proxy-0",
+                                        "labels": {
+                                            "controller-revision-hash": state["proxy_pod_revision"]
+                                        },
+                                        "ownerReferences": [
+                                            {
+                                                "kind": "StatefulSet",
+                                                "name": "tailscale-proxy",
+                                                "controller": True,
+                                            }
+                                        ],
+                                    }
+                                }
+                            ]
+                        }
+                    )
+                )
+                return 0
             if "--selector=app.kubernetes.io/name=cloudflared" in args:
                 print(
                     json.dumps(
@@ -229,6 +275,11 @@ def mock_kubectl() -> int:
             if resource in state["baseline_update_revisions"]:
                 state["update_revisions"][resource] = state["baseline_update_revisions"][resource]
             record(f"undo resource={resource} revision=1")
+            if resource == "statefulset/tailscale-proxy" and \
+                os.environ["DEPLOY_RELEASE_TEST_CASE"] == "proxy-api-recovery":
+                state["proxy_api_unavailable"] = True
+                state["proxy_api_failures_remaining"] = 2
+                record("proxy-api-swapping phase=rollback")
             save()
             return 0
         if action == "status":
@@ -254,6 +305,13 @@ def mock_kubectl() -> int:
         return 0
 
     if args[0] == "delete" and len(args) >= 2 and args[1] == "pod":
+        pod = args[2]
+        record(f"delete pod={pod}")
+        if pod == "tailscale-proxy-0":
+            state["proxy_pod_revision"] = state["baseline_update_revisions"][
+                "statefulset/tailscale-proxy"
+            ]
+            save()
         return 0
 
     if args[0] == "logs" and len(args) >= 2 and args[1].startswith("job/"):
@@ -283,6 +341,10 @@ def mock_external_command() -> int:
         Path(destination).write_text(content, encoding="utf-8")
         return 0
     if command == "docker":
+        return 0
+    if command == "sleep":
+        duration = float(sys.argv[1]) if len(sys.argv) > 1 else 0
+        time.sleep(min(duration, 0.01))
         return 0
     print(f"unexpected external command: {command}", file=sys.stderr)
     return 2
@@ -323,6 +385,13 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
     proxy_template = copy.deepcopy(baseline_templates["statefulset/tailscale-proxy"])
     proxy_template["spec"]["containers"][0]["image"] = TAILSCALE_PROXY_IMAGE
     candidate_templates["statefulset/tailscale-proxy"] = proxy_template
+    if case == "proxy-api-recovery":
+        for resource in CONTROLLERS:
+            if resource == "statefulset/tailscale-proxy":
+                continue
+            changed = copy.deepcopy(baseline_templates[resource])
+            changed["spec"]["containers"][0]["image"] = "example/failed-release"
+            failed_templates[resource] = changed
     if failed_resource and replica_change is None:
         changed = copy.deepcopy(baseline_templates[failed_resource])
         changed["spec"]["containers"][0]["image"] = "example/failed-release"
@@ -338,6 +407,10 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
     state = {
         "applied": False,
         "failure_observed": False,
+        "proxy_api_unavailable": False,
+        "proxy_api_failures_remaining": 0,
+        "proxy_api_recoveries": 0,
+        "proxy_pod_revision": baseline_update_revisions["statefulset/tailscale-proxy"],
         "failure_phase": failure_phase,
         "previous_failed_jobs": [existing_failed_job] if existing_failed_job else [],
         "fresh_failed_jobs": [fresh_failed_job] if fresh_failed_job else [],
@@ -386,7 +459,7 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
             "exit 0\n",
             encoding="utf-8",
         )
-        for command in ("kubectl", "curl", "docker"):
+        for command in ("kubectl", "curl", "docker", "sleep"):
             mock_command = bin_path / command
             shutil.copyfile(Path(__file__).resolve(), mock_command)
             mock_command.chmod(0o755)
@@ -410,6 +483,8 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                 "LINK_SMOKE_URL": "https://fixture.example/+k3s-smoke",
             }
         )
+        if case == "proxy-verification-skipped":
+            env["TAILSCALE_PROXY_IMAGE"] = ""
         result = subprocess.run(
             ["bash", str(script_dir / "deploy-release.sh"), str(manifest_path), "a" * 40],
             cwd=repo_root,
@@ -440,6 +515,20 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
             failures.append("the smoke check did not fail on the bad discovery URL")
         if case == "maintenance" and "maintenance-failed" not in log:
             failures.append("the maintenance command failure was not injected")
+        if case == "proxy-api-recovery":
+            if "Job db-migrations-newfixture failed; logs follow" not in result.stdout:
+                failures.append("the release did not fail after the proxy API recovered")
+            if final_state["proxy_api_recoveries"] != 2:
+                failures.append("the proxy API did not recover after both template swaps")
+            if log.count("proxy-api-call-failed") != 4:
+                failures.append("the fake API did not fail every call during both proxy swaps")
+            if "delete pod=tailscale-proxy-0" not in log:
+                failures.append("rollback did not delete the stale proxy pod")
+        if case == "proxy-verification-skipped":
+            if "tailscale-proxy=skipped" not in result.stdout:
+                failures.append("an empty optional proxy image was not reported as skipped")
+            if "tailscale-proxy=verified" in result.stdout:
+                failures.append("proxy verification ran without an expected image pin")
         if existing_failed_job:
             resource = f"job/{existing_failed_job}"
             if f"patch failed-job-ttl=0 job={resource}" not in log:
@@ -469,6 +558,18 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
             failures.append("workload templates do not match the expected release state")
         if final_state["replicas"] != state["baseline_replicas"]:
             failures.append("post-failure replica counts do not match their baselines")
+        if case == "proxy-api-recovery":
+            rollback_order = [
+                line.split("undo resource=", maxsplit=1)[1].split()[0]
+                for line in log.splitlines()
+                if line.startswith("undo resource=")
+            ]
+            expected_order = list(reversed(CONTROLLERS))
+            if rollback_order != expected_order:
+                failures.append(
+                    "rollback did not restore controllers in reverse order "
+                    f"({rollback_order!r})"
+                )
         if failure_phase not in {"unstable", "wait"}:
             waited_jobs = ["db-migrations-newfixture"]
             if fresh_failed_job != "db-migrations-newfixture":
@@ -509,13 +610,16 @@ def main() -> int:
          "rustfs-init-newfixture", None),
         ("new-migration-failure", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),
+        ("proxy-api-recovery", None, "job-failed", None, None,
+         None, "db-migrations-newfixture"),
+        ("proxy-verification-skipped", None, "success", None, None),
     )
     failures: list[str] = []
     for case in cases:
         failures.extend(run_case(*case))
     if failures:
         return 1
-    print("Deploy release rollback tests passed (10 rollout, rollback, and Job retry cases)")
+    print("Deploy release rollback tests passed (12 rollout, rollback, and Job retry cases)")
     return 0
 
 

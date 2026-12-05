@@ -377,13 +377,16 @@ proxy rollout, checks that its sole Ready pod uses the rendered digest and
 current StatefulSet revision, then runs the tailnet route smoke checks. If
 apply, a Job, rollout, or smoke fails, its release runner issues
 `kubectl rollout undo` for each changed controller and waits for the previous
-revision to become ready. The proxy serves the deployer's only cluster API
-route, so that remote rollback can lose access while the proxy restarts. If
-the API route does not return, use alpha's local Incus/K3s access as described
-under Proxy verification and recovery. After a StatefulSet rollback, the runner
-deletes only Pods whose `controller-revision-hash` differs from the restored
-revision; Kubernetes can otherwise leave an unready Pod on the failed template
-and stall the rollback. If an Atlas migration already completed, use the
+revision to become ready in reverse order, restoring the proxy last. The
+deployer retries transient Kubernetes API failures during apply, Job polling,
+and rollback so a proxy restart does not interrupt the remaining recovery steps.
+Every `rollback=failed` marker includes the controller's baseline revision and
+replica count for alpha-local recovery. After a StatefulSet rollback, the
+runner deletes only Pods whose `controller-revision-hash` differs from the
+restored revision; Kubernetes can otherwise leave an unready Pod on the failed
+template and stall the rollback. If the route does not return within the retry
+deadline, use alpha's local Incus/K3s access as described under Proxy
+verification and recovery. If an Atlas migration already completed, use the
 matching pre-deploy dump on the `postgres-backups` PVC before resuming
 application traffic.
 
@@ -642,18 +645,48 @@ half-close while waiting for the server response. CI keeps the real Tailscale
 daemon scaled to zero, so it verifies the forwarder and half-close exchange
 without registering a tailnet device.
 
-If the production Deploy runner loses the API route during the proxy image
-rollout, use alpha's local K3s API to restore the previous StatefulSet revision;
-this path does not depend on Tailscale. Wait for the rollback to become Ready,
-then verify the API and application tailnet routes before dispatching Deploy.
-again:
+If the production Deploy runner reports `rollback=failed` or
+`rollback=unavailable`, do not redispatch. Stop and give the Deploy run link to
+the Steward. The Steward can use alpha's local K3s API; this path does not
+depend on Tailscale. For every `rollback=failed` marker, run the undo and scale
+commands with that marker's `resource`, numeric `revision`, and `replicas`. Do
+not guess a value when a marker says `unknown`.
 
 ```sh
-sudo incus exec teagram-k3s -- k3s kubectl rollout undo \
-  statefulset/tailscale-proxy --namespace teagram
+# Substitute each rollback=failed resource/revision/replicas and repeat both commands.
+RESOURCE='statefulset/tailscale-proxy'
+REVISION='1'
+REPLICAS='1'
+sudo incus exec teagram-k3s -- k3s kubectl rollout undo "$RESOURCE" \
+  --to-revision="$REVISION" --namespace teagram
+sudo incus exec teagram-k3s -- k3s kubectl scale "$RESOURCE" \
+  --replicas="$REPLICAS" --namespace teagram
+
+# Delete the proxy pod only if it still belongs to a different revision.
+proxy_update_revision="$(sudo incus exec teagram-k3s -- k3s kubectl \
+  get statefulset/tailscale-proxy --namespace teagram \
+  --output 'jsonpath={.status.updateRevision}')"
+if [ -z "$proxy_update_revision" ]; then
+  echo 'Tailscale proxy update revision is unavailable; stop recovery' >&2
+  exit 1
+fi
+proxy_pod_revision="$(sudo incus exec teagram-k3s -- k3s kubectl \
+  get pod tailscale-proxy-0 --namespace teagram --ignore-not-found=true \
+  --output 'jsonpath={.metadata.labels.controller-revision-hash}')"
+if [ -n "$proxy_pod_revision" ] && \
+   [ "$proxy_pod_revision" != "$proxy_update_revision" ]; then
+  sudo incus exec teagram-k3s -- k3s kubectl delete pod tailscale-proxy-0 \
+    --namespace teagram --wait=true --timeout=180s
+fi
+
+# Repeat this readiness check for every controller you restored.
+RESOURCE='statefulset/tailscale-proxy'
 sudo incus exec teagram-k3s -- k3s kubectl rollout status \
-  statefulset/tailscale-proxy --namespace teagram --timeout=180s
+  "$RESOURCE" --namespace teagram --timeout=180s
 ```
+
+After all undo commands and readiness checks succeed, verify the API and
+application tailnet routes before dispatching Deploy again.
 
 To remove proxy access entirely, run the reviewed access rollback on alpha. It
 stops the proxy and removes its API egress policy, state Role/RoleBinding, and

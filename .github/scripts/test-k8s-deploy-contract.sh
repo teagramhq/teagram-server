@@ -456,12 +456,30 @@ proxy_verify_call_line="$(grep -n -m 1 -F 'verify_tailscale_proxy "$tailscale_pr
    "$proxy_controller_line" -lt "$postgres_controller_line" &&
    "$proxy_verify_call_line" =~ ^[0-9]+$ ]] ||
   fail 'production releases must capture the Tailscale proxy rollback baseline before application controllers'
+grep --fixed-strings --quiet \
+  'for ((controller_index = ${#controllers[@]} - 1; controller_index >= 0; controller_index--)); do' \
+  deploy/k8s/deploy-release.sh ||
+  fail 'release rollback must restore the API proxy after application controllers'
+grep --fixed-strings --quiet \
+  'Kubernetes API unavailable while inspecting Job' deploy/k8s/deploy-release.sh ||
+  fail 'Job polling must retry while the proxy API route recovers'
+grep --fixed-strings --quiet \
+  'rollback=failed resource=%s revision=%s replicas=%s reason=%s' deploy/k8s/deploy-release.sh ||
+  fail 'rollback failures must include their baseline revision and replica count for alpha recovery'
 grep --fixed-strings --quiet 'controller-revision-hash"] == $revision' deploy/k8s/deploy-release.sh ||
   fail 'the Tailscale proxy verification must reject a pod on the old StatefulSet revision'
 grep --fixed-strings --quiet 'containerStatuses[]?; .name == "tailscale" and .ready == true' deploy/k8s/deploy-release.sh ||
   fail 'the Tailscale proxy verification must require a Ready container'
 grep --fixed-strings --quiet 'TAILSCALE_PROXY_IMAGE: ${{ steps.pins.outputs.tailscale_proxy }}' .github/workflows/deploy.yml ||
   fail 'production Deploy must pass its rendered Tailscale image pin to the release verifier'
+proxy_pin_step_id="$(yq -r '.jobs."deploy-server".steps[] | select(.name == "Resolve and validate production image pins") | .id' .github/workflows/deploy.yml)"
+[[ "$proxy_pin_step_id" == pins ]] ||
+  fail 'production Deploy must expose the validated image pin step as pins'
+production_deploy_step="$(yq -r '.jobs."deploy-server".steps[] | select(.name == "Deploy, wait for workloads, and smoke the tested release") | .run' .github/workflows/deploy.yml)"
+[[ "$production_deploy_step" == *'[[ -z "$TAILSCALE_PROXY_IMAGE" || "$TAILSCALE_PROXY_IMAGE" == null ]]'* ]] ||
+  fail 'production Deploy must fail before applying when the validated proxy image pin is empty'
+grep --fixed-strings --quiet "tailscale-proxy=skipped" deploy/k8s/deploy-release.sh ||
+  fail 'non-production releases must report when proxy verification is skipped'
 proxy_pin_step="$(yq -r '.jobs."deploy-server".steps[] | select(.name == "Resolve and validate production image pins") | .run' .github/workflows/deploy.yml)"
 [[ "$proxy_pin_step" == *'tailscale_proxy_image=$(yq -r'* &&
    "$proxy_pin_step" == *'echo "tailscale_proxy=$tailscale_proxy_image" >> "$GITHUB_OUTPUT"'* ]] ||
@@ -469,6 +487,14 @@ proxy_pin_step="$(yq -r '.jobs."deploy-server".steps[] | select(.name == "Resolv
 if ! grep --fixed-strings --quiet 'sudo incus exec teagram-k3s -- k3s kubectl rollout undo' deploy/k8s/README.md ||
    ! grep --fixed-strings --quiet 'statefulset/tailscale-proxy --namespace teagram' deploy/k8s/README.md; then
   fail 'the proxy API outage recovery must use alpha-local K3s access'
+fi
+if ! grep --fixed-strings --quiet 'proxy_pod_revision' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'proxy_update_revision' deploy/k8s/README.md; then
+  fail 'alpha-local recovery must delete the proxy Pod only when its revision is stale'
+fi
+if ! grep --fixed-strings --quiet 'For every `rollback=failed` marker' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'kubectl scale "$RESOURCE"' deploy/k8s/README.md; then
+  fail 'alpha-local recovery must restore every controller reported as failed'
 fi
 grep --fixed-strings --quiet 'Bot API clients must keep the write side open' deploy/k8s/README.md ||
   fail 'the tailnet Bot API limitation around TCP half-close must be documented'
