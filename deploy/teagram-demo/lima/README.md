@@ -395,10 +395,15 @@ and Lima's private addresses; it adds Lima's IPv6 tailnet address only when
 Docker reports IPv6 enabled on the `teagram-demo_egress` network. It then
 requires Docker embedded DNS and a verified HTTPS response from `example.com`.
 It also posts Cloudflare's published always-pass test credentials to Siteverify
-from teagramd's network namespace, without reading the production secret. Lima
-initialization and deploy continue to run
-`seed-demo.sh --verify-turnstile --endpoint haproxy:2443` to check the public
-Turnstile challenge behavior. The existing `--charlie` mode keeps teagram-dev's
+from teagramd's network namespace, without reading the production secret. Run
+this probe after first start, after firewall, DNS, or egress changes, and when
+diagnosing Siteverify connectivity. Lima deploy success checks only the
+loopback `/healthz` endpoint; it does not test the outbound Siteverify path or
+the public Turnstile challenge. The full `init-demo.sh` flow separately runs
+`seed-demo.sh --verify-turnstile --endpoint haproxy:2443`. Lima's
+`--prepare-lima-runtime` mode and `deploy-main.sh` do not run that challenge
+check, so run it manually after changes when public challenge behavior also
+needs verification. The existing `--charlie` mode keeps teagram-dev's
 host-network checks for its Turnstile rollout.
 
 To roll the firewall change back, run as root:

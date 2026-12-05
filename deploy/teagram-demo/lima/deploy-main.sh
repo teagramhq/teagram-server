@@ -39,6 +39,17 @@ lima_preflight() {
   "$SCRIPT_DIR/check.sh"
 }
 
+lima_apply_egress_isolation() {
+  if ! "$SCRIPT_DIR/install-egress-isolation.sh" apply-rules; then
+    demo_fail 'lima egress isolation could not be applied before deployment'
+    return 1
+  fi
+  if ! "$SCRIPT_DIR/install-egress-isolation.sh" check; then
+    demo_fail 'lima egress isolation check failed before deployment'
+    return 1
+  fi
+}
+
 lima_cleanup_legacy_squid() {
   LEGACY_SQUID_CLEANUP_ATTEMPTED=1
   if ! "$SCRIPT_DIR/install-egress-isolation.sh" cleanup-legacy-squid; then
@@ -179,6 +190,9 @@ lima_rollout_candidate() {
   CANDIDATE_IMAGE_REF=$(demo_pull_image_by_sha "$SHA" "$IMAGE_DIGEST")
   CANDIDATE_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CANDIDATE_IMAGE_REF")
   [[ "$CANDIDATE_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || demo_fail 'lima candidate image ID is invalid'
+
+  # Apply and verify firewall policy while the current server is still running.
+  lima_apply_egress_isolation
 
   OLD_SERVER_STOPPED=1
   lima_compose "$PREV_IMAGE_REF" stop teagramd

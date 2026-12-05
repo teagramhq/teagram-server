@@ -853,6 +853,11 @@ candidate_rollout = (
     if "lima_rollout_candidate() {" in rollout
     else ""
 )
+egress_isolation_apply = (
+    rollout.split("lima_apply_egress_isolation() {", 1)[1].split("\n}", 1)[0]
+    if "lima_apply_egress_isolation() {" in rollout
+    else ""
+)
 charlie = (root / "deploy/teagram-demo/deploy-main.sh").read_text()
 charlie_cleanup = charlie.split("demo_cleanup() {", 1)[1].split("\n}", 1)[0]
 forced = (root / "deploy/teagram-demo/forced-command.sh").read_text()
@@ -883,6 +888,15 @@ checks = {
     ),
     "lima deploy uses the guarded isolation and legacy Squid cleanup mode": (
         '"$SCRIPT_DIR/install-egress-isolation.sh" cleanup-legacy-squid' in legacy_cleanup
+    ),
+    "lima candidate applies and verifies isolation before stopping the old server": (
+        '"$SCRIPT_DIR/install-egress-isolation.sh" apply-rules' in egress_isolation_apply
+        and '"$SCRIPT_DIR/install-egress-isolation.sh" check' in egress_isolation_apply
+        and egress_isolation_apply.index('"$SCRIPT_DIR/install-egress-isolation.sh" apply-rules')
+        < egress_isolation_apply.index('"$SCRIPT_DIR/install-egress-isolation.sh" check')
+        and candidate_rollout.index("lima_apply_egress_isolation")
+        < candidate_rollout.index("OLD_SERVER_STOPPED=1")
+        < candidate_rollout.index('lima_compose "$PREV_IMAGE_REF" stop teagramd')
     ),
     "lima rollout renders, validates, and reloads HAProxy before Squid cleanup": (
         haproxy_reload.index("lima_prepare_haproxy_runtime")
@@ -1043,14 +1057,28 @@ sed -n '/^lima_cleanup() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$CLEANUP_FUN
 
 ROLLOUT_FUNCTION="$TMP_DIR/lima-rollout-function.sh"
 sed -n '/^lima_rollout_candidate() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$ROLLOUT_FUNCTION"
+EGRESS_ISOLATION_FUNCTION="$TMP_DIR/lima-egress-isolation-function.sh"
+sed -n '/^lima_apply_egress_isolation() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$EGRESS_ISOLATION_FUNCTION"
 HAPROXY_FUNCTION="$TMP_DIR/lima-haproxy-function.sh"
 sed -n '/^lima_reload_haproxy_config() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$HAPROXY_FUNCTION"
 HAPROXY_RESTORE_FUNCTION="$TMP_DIR/lima-haproxy-restore-function.sh"
 sed -n '/^lima_restore_haproxy_config() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$HAPROXY_RESTORE_FUNCTION"
 HAPROXY_VALIDATE_FUNCTION="$TMP_DIR/lima-haproxy-validate-function.sh"
 sed -n '/^demo_validate_lima_haproxy_config() {$/,/^}/p' "$SCRIPT_DIR/../demo-common.sh" > "$HAPROXY_VALIDATE_FUNCTION"
+LIMA_FAKE_SCRIPT_DIR="$TMP_DIR/lima-fake-script"
+mkdir -p "$LIMA_FAKE_SCRIPT_DIR"
+cat > "$LIMA_FAKE_SCRIPT_DIR/install-egress-isolation.sh" <<'BASH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+printf 'firewall-%s\n' "$1" >> "$LIMA_ROLLOUT_LOG"
+if [[ "$1" == apply-rules && ${TEAGRAM_TEST_FAIL_EGRESS_APPLY:-0} == 1 ]]; then
+  exit 1
+fi
+BASH
+chmod 0755 "$LIMA_FAKE_SCRIPT_DIR/install-egress-isolation.sh"
 cat > "$TMP_DIR/lima-success-regression.sh" <<'BASH'
 set -Eeuo pipefail
+source "$EGRESS_ISOLATION_FUNCTION"
 source "$ROLLOUT_FUNCTION"
 source "$HAPROXY_FUNCTION"
 source "$CLEANUP_FUNCTION"
@@ -1072,6 +1100,7 @@ POST_COMMIT_RETENTION_FAILED=0
 HISTORY_READY=1
 HAPROXY_CONFIG_BACKUP_READY=1
 LEGACY_SQUID_CLEANUP_ATTEMPTED=0
+SCRIPT_DIR=$LIMA_FAKE_SCRIPT_DIR
 
 demo_pull_image_by_sha() { printf '%s\n' "$LIMA_CANDIDATE_REF"; }
 lima_compose() {
@@ -1138,12 +1167,15 @@ ROLLOUT_LOG="$TMP_DIR/lima-success.log"
 ACTIVE_RELEASE_FILE="$TMP_DIR/active-release"
 LIMA_CANDIDATE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 LIMA_CANDIDATE_ID=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" HAPROXY_FUNCTION="$HAPROXY_FUNCTION" \
+if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLATION_FUNCTION" \
+  LIMA_FAKE_SCRIPT_DIR="$LIMA_FAKE_SCRIPT_DIR" HAPROXY_FUNCTION="$HAPROXY_FUNCTION" \
   CLEANUP_FUNCTION="$CLEANUP_FUNCTION" LIMA_ROLLOUT_LOG="$ROLLOUT_LOG" \
   LIMA_ACTIVE_RELEASE_FILE="$ACTIVE_RELEASE_FILE" LIMA_CANDIDATE_REF="$LIMA_CANDIDATE_REF" \
   LIMA_CANDIDATE_ID="$LIMA_CANDIDATE_ID" \
   bash "$TMP_DIR/lima-success-regression.sh" > "$TMP_DIR/lima-success.out" 2> "$TMP_DIR/lima-success.err"; then
   stop_line=$(grep -nF 'compose previous-image stop teagramd' "$ROLLOUT_LOG" | cut -d: -f1)
+  firewall_apply_line=$(grep -nFx 'firewall-apply-rules' "$ROLLOUT_LOG" | cut -d: -f1)
+  firewall_check_line=$(grep -nFx 'firewall-check' "$ROLLOUT_LOG" | cut -d: -f1)
   migrate_line=$(grep -nF 'compose '"$LIMA_CANDIDATE_REF"' run --rm -T --no-deps migrate' "$ROLLOUT_LOG" | cut -d: -f1)
   start_line=$(grep -nF 'compose '"$LIMA_CANDIDATE_REF"' up -d --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
     "$ROLLOUT_LOG" | cut -d: -f1)
@@ -1157,27 +1189,52 @@ if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" HAPROXY_FUNCTION="$HAPROXY_FUNCTION" \
   release_line=$(grep -nF 'active-release teagramd '"$LIMA_CANDIDATE_REF" "$ROLLOUT_LOG" | cut -d: -f1)
   record_line=$(grep -nFx 'record-success' "$ROLLOUT_LOG" | cut -d: -f1)
   prune_line=$(grep -nF 'prune '"$LIMA_CANDIDATE_ID" "$ROLLOUT_LOG" | cut -d: -f1)
-  if [[ -n "$stop_line" && -n "$migrate_line" && -n "$start_line" &&
+  if [[ -n "$firewall_apply_line" && -n "$firewall_check_line" && -n "$stop_line" &&
+    -n "$migrate_line" && -n "$start_line" &&
     -n "$health_line" && -n "$render_line" && -n "$validate_line" && -n "$haproxy_reload_line" &&
     -n "$cleanup_line" && -n "$release_line" && -n "$record_line" && -n "$prune_line" ]] &&
-    (( stop_line < migrate_line && migrate_line < start_line && start_line < health_line &&
+    (( firewall_apply_line < firewall_check_line && firewall_check_line < stop_line &&
+      stop_line < migrate_line && migrate_line < start_line && start_line < health_line &&
       health_line < render_line && render_line < validate_line && validate_line < haproxy_reload_line &&
       haproxy_reload_line < cleanup_line && cleanup_line < release_line && release_line < record_line &&
       record_line < prune_line )) &&
     grep -Fqx "teagramd $LIMA_CANDIDATE_REF" "$ACTIVE_RELEASE_FILE" &&
     grep -Fq 'lima demo deployed revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$TMP_DIR/lima-success.out"; then
-    ok 'healthy candidate rollout exits zero and records the active release after health'
+  ok 'healthy candidate rollout verifies firewall policy before stopping the old server'
   else
-    not_ok 'healthy candidate rollout exits zero and records the active release after health'
+    not_ok 'healthy candidate rollout verifies firewall policy before stopping the old server'
   fi
 else
-  not_ok 'healthy candidate rollout exits zero and records the active release after health'
+  not_ok 'healthy candidate rollout verifies firewall policy before stopping the old server'
+fi
+
+FIREWALL_FAILURE_LOG="$TMP_DIR/lima-firewall-failure.log"
+if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLATION_FUNCTION" \
+  LIMA_FAKE_SCRIPT_DIR="$LIMA_FAKE_SCRIPT_DIR" HAPROXY_FUNCTION="$HAPROXY_FUNCTION" \
+  CLEANUP_FUNCTION="$CLEANUP_FUNCTION" LIMA_ROLLOUT_LOG="$FIREWALL_FAILURE_LOG" \
+  LIMA_ACTIVE_RELEASE_FILE="$TMP_DIR/active-release-firewall-failure" \
+  LIMA_CANDIDATE_REF="$LIMA_CANDIDATE_REF" LIMA_CANDIDATE_ID="$LIMA_CANDIDATE_ID" \
+  TEAGRAM_TEST_FAIL_EGRESS_APPLY=1 bash "$TMP_DIR/lima-success-regression.sh" \
+    > "$TMP_DIR/lima-firewall-failure.out" 2> "$TMP_DIR/lima-firewall-failure.err"; then
+  not_ok 'firewall apply failure prevents the Lima cutover'
+else
+  if grep -Fqx 'firewall-apply-rules' "$FIREWALL_FAILURE_LOG" &&
+    ! grep -Fq 'firewall-check' "$FIREWALL_FAILURE_LOG" &&
+    ! grep -Fq 'compose previous-image stop teagramd' "$FIREWALL_FAILURE_LOG" &&
+    ! grep -Fq ' run --rm -T --no-deps migrate' "$FIREWALL_FAILURE_LOG" &&
+    ! grep -Fq ' up -d --no-deps --force-recreate' "$FIREWALL_FAILURE_LOG" &&
+    ! test -e "$TMP_DIR/active-release-firewall-failure"; then
+    ok 'firewall apply failure prevents the Lima cutover'
+  else
+    not_ok 'firewall apply failure prevents the Lima cutover'
+  fi
 fi
 
 RETENTION_LOG="$TMP_DIR/lima-retention-failure.log"
 ACTIVE_RELEASE_FILE="$TMP_DIR/active-release-retention-failure"
 OLD_IMAGE_ID=sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
-if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" HAPROXY_FUNCTION="$HAPROXY_FUNCTION" \
+if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLATION_FUNCTION" \
+  LIMA_FAKE_SCRIPT_DIR="$LIMA_FAKE_SCRIPT_DIR" HAPROXY_FUNCTION="$HAPROXY_FUNCTION" \
   CLEANUP_FUNCTION="$CLEANUP_FUNCTION" LIMA_ROLLOUT_LOG="$RETENTION_LOG" \
   LIMA_ACTIVE_RELEASE_FILE="$ACTIVE_RELEASE_FILE" LIMA_CANDIDATE_REF="$LIMA_CANDIDATE_REF" \
   LIMA_CANDIDATE_ID="$LIMA_CANDIDATE_ID" LIMA_OLD_IMAGE_ID="$OLD_IMAGE_ID" FAIL_PRUNE=1 \
@@ -1258,7 +1315,8 @@ POST_CLEANUP_LOG="$TMP_DIR/post-cleanup-rollback.log"
 POST_CLEANUP_CONFIG="$TMP_DIR/post-cleanup-haproxy.cfg"
 printf 'rendered-lima-haproxy-config\n' > "$POST_CLEANUP_CONFIG"
 POST_CLEANUP_ACTIVE_RELEASE="$TMP_DIR/post-cleanup-active-release"
-if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" HAPROXY_FUNCTION="$HAPROXY_FUNCTION" \
+if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLATION_FUNCTION" \
+  LIMA_FAKE_SCRIPT_DIR="$LIMA_FAKE_SCRIPT_DIR" HAPROXY_FUNCTION="$HAPROXY_FUNCTION" \
   CLEANUP_FUNCTION="$CLEANUP_FUNCTION" LIMA_ROLLOUT_LOG="$POST_CLEANUP_LOG" \
   LIMA_ACTIVE_RELEASE_FILE="$POST_CLEANUP_ACTIVE_RELEASE" LIMA_CANDIDATE_REF="$LIMA_CANDIDATE_REF" \
   LIMA_CANDIDATE_ID="$LIMA_CANDIDATE_ID" POST_CLEANUP_CONFIG="$POST_CLEANUP_CONFIG" \
@@ -1291,7 +1349,8 @@ fi
 PARTIAL_CLEANUP_LOG="$TMP_DIR/partial-cleanup-rollback.log"
 PARTIAL_CLEANUP_CONFIG="$TMP_DIR/partial-cleanup-haproxy.cfg"
 printf 'rendered-lima-haproxy-config\n' > "$PARTIAL_CLEANUP_CONFIG"
-if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" HAPROXY_FUNCTION="$HAPROXY_FUNCTION" \
+if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLATION_FUNCTION" \
+  LIMA_FAKE_SCRIPT_DIR="$LIMA_FAKE_SCRIPT_DIR" HAPROXY_FUNCTION="$HAPROXY_FUNCTION" \
   CLEANUP_FUNCTION="$CLEANUP_FUNCTION" LIMA_ROLLOUT_LOG="$PARTIAL_CLEANUP_LOG" \
   LIMA_ACTIVE_RELEASE_FILE="$TMP_DIR/partial-cleanup-active-release" \
   LIMA_CANDIDATE_REF="$LIMA_CANDIDATE_REF" LIMA_CANDIDATE_ID="$LIMA_CANDIDATE_ID" \

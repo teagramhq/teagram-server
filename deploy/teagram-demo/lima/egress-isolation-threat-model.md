@@ -68,9 +68,14 @@ targets answer before testing that private ranges, metadata, tailnet peers and
 the bridge gateways time out from teagramd's network namespace, while embedded
 DNS and public HTTPS still work. It also posts Cloudflare's published
 always-pass test credentials to Siteverify from teagramd's namespace, without
-reading the production secret. Lima initialization and deploy separately run
-`seed-demo.sh --verify-turnstile --endpoint haproxy:2443` to check public
-Turnstile challenge behavior.
+reading the production secret. Run this probe after first start, after firewall,
+DNS or egress changes, and when diagnosing Siteverify connectivity. Lima deploy
+success checks only loopback `/healthz`; it does not exercise Siteverify or the
+public Turnstile challenge. The full `init-demo.sh` flow separately runs
+`seed-demo.sh --verify-turnstile --endpoint haproxy:2443`. Lima's
+`--prepare-lima-runtime` mode and `deploy-main.sh` do not run that challenge
+check, so operators must run it separately when public challenge behavior also
+needs verification.
 
 This policy blocks the listed private and special-use ranges; it does not
 restrict access to public addresses. On compromise, teagramd can send data
