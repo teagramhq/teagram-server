@@ -408,8 +408,23 @@ verify_scenario() {
 
 # Cloudflared is left out of the CI start: it cannot hold a connected tunnel
 # offline, and the post-deploy check on lima gates the real connector. Probe the
-# origin from the edge network, and allow nginx a moment to listen.
+# edge's local landing route, and allow nginx a moment to listen. Keep this
+# separate from /healthz so it does not consume teagramd's throttled trust log
+# before verify_client_ip_trust checks the WebSocket request.
 probe_frontdoor() {
+  local attempt max_attempts=30
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+    if docker run --rm --network "${PROJECT}_edge" "$BUSYBOX_IMAGE" \
+      wget -q -O /dev/null -T 3 http://edge:8080/; then
+      return 0
+    fi
+    sleep 2
+  done
+  printf 'edge landing route was unreachable after %s attempts\n' "$max_attempts" >&2
+  return 1
+}
+
+probe_lima_health() {
   local attempt max_attempts=30
   for ((attempt = 1; attempt <= max_attempts; attempt++)); do
     if docker run --rm --network "${PROJECT}_edge" "$BUSYBOX_IMAGE" \
@@ -723,6 +738,7 @@ compose up --detach --wait --wait-timeout 240 teagramd edge
 verify_key_volume
 probe_frontdoor
 verify_client_ip_trust
+probe_lima_health
 verify_scenario first-start
 verify_migration_probe
 
@@ -739,6 +755,7 @@ case "$MODE" in
     verify_scenario after-reseed seed-server
     restore_production_server
     probe_frontdoor
+    probe_lima_health
     verify_scenario after-reseed restored-server
     printf 'Lima full-stack reseed, OOM, and memory checks passed\n' \
       | tee -a "$REPORT_FILE"
@@ -750,11 +767,13 @@ case "$MODE" in
     verify_scenario after-seed seed-server
     restore_production_server
     probe_frontdoor
+    probe_lima_health
     verify_scenario after-seed restored-server
     printf 'Starting Lima idle soak seconds=3600\n' | tee -a "$REPORT_FILE"
     sleep 3600
     printf 'Completed Lima idle soak seconds=3600\n' | tee -a "$REPORT_FILE"
     probe_frontdoor
+    probe_lima_health
     verify_scenario after-idle-3600s
     printf 'Lima full-stack one-hour idle soak, OOM, and memory checks passed\n' \
       | tee -a "$REPORT_FILE"

@@ -447,12 +447,15 @@ expect 'cloudflared metrics bind to loopback' \
   '.services.cloudflared.command[5] == "127.0.0.1:20241"'
 if grep -Fq 'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'compose up --detach --wait --wait-timeout 240 teagramd edge' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'wget -q -O /dev/null -T 3 http://edge:8080/' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq "wget -q -O /dev/null -T 3 --header='CF-Connecting-IP: 127.0.0.1' http://edge:8080/healthz" "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'verify_client_ip_trust' "$SCRIPT_DIR/test-startup-memory.sh" \
+  && grep -Fq 'probe_lima_health' "$SCRIPT_DIR/test-startup-memory.sh" \
   && [[ ! -e "$SCRIPT_DIR/ci-tunnel-fixture.conf" ]] \
   && ! grep -Eqi 'trycloudflare|ci-tunnel|internal: true' "$SCRIPT_DIR/test-startup-memory.sh"; then
-  ok 'CI starts the stack without cloudflared and probes edge directly'
+  ok 'CI probes the edge listener and then Lima health without hiding client-IP logs'
 else
-  not_ok 'CI starts the stack without cloudflared and probes edge directly'
+  not_ok 'CI probes the edge listener and then Lima health without hiding client-IP logs'
 fi
 
 if grep -Fq 'supervisor=supervise-daemon' "$SCRIPT_DIR/install-egress-isolation.sh" \
@@ -565,6 +568,7 @@ required_startup = [
     "verify_scenario first-start",
     'stop "$EVENT_MONITOR_PID" "$EVENT_MONITOR_TOKEN" 5',
     'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1',
+    'http://edge:8080/',
     "CF-Connecting-IP: 127.0.0.1",
     "http://edge:8080/healthz",
     'long_running_limit > 200 * 1024 * 1024',
@@ -572,6 +576,21 @@ required_startup = [
 ]
 if any(value not in startup for value in required_startup):
     raise SystemExit("Lima memory CI must prepare and measure a full production-shaped stack")
+frontdoor_probe = startup.split("probe_frontdoor() {", 1)[1].split("\n}", 1)[0]
+health_probe = startup.split("probe_lima_health() {", 1)[1].split("\n}", 1)[0]
+if "http://edge:8080/" not in frontdoor_probe or "/healthz" in frontdoor_probe:
+    raise SystemExit("frontdoor readiness must not consume teagramd's throttled client-IP trust log")
+if "CF-Connecting-IP: 127.0.0.1" not in health_probe or "http://edge:8080/healthz" not in health_probe:
+    raise SystemExit("Lima health probes must send the trusted client-address header")
+startup_flow = startup.split("compose up --detach --wait --wait-timeout 240 teagramd edge", 1)[1].split(
+    'case "$MODE"', 1
+)[0]
+if not (
+    startup_flow.index("probe_frontdoor")
+    < startup_flow.index("verify_client_ip_trust")
+    < startup_flow.index("probe_lima_health")
+):
+    raise SystemExit("Lima health probing must not throttle the WebSocket client-IP trust log first")
 compose_body = startup.split("compose() {", 1)[1].split("\n}", 1)[0]
 if (
     'compose_args+=(--file "$FIXTURE_ROOT/deploy/teagram-demo/lima/compose.hub-fallback.yml")'
