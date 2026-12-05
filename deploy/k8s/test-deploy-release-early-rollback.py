@@ -315,6 +315,54 @@ def mock_kubectl() -> int:
             return 0
         if action == "status":
             record(f"rollout-status resource={resource}")
+            if (
+                os.environ["DEPLOY_RELEASE_TEST_CASE"] == "slow-rollout"
+                and resource == "deployment/linklanding"
+            ):
+                request_timeout = next(
+                    (
+                        arg.split("=", maxsplit=1)[1]
+                        for arg in args
+                        if arg.startswith("--request-timeout=")
+                    ),
+                    "none",
+                )
+                operation_timeout = next(
+                    (
+                        arg.split("=", maxsplit=1)[1]
+                        for arg in args
+                        if arg.startswith("--timeout=")
+                    ),
+                    "missing",
+                )
+                started = time.monotonic()
+                time.sleep(10.1)
+                elapsed = time.monotonic() - started
+                state["slow_rollout_elapsed_seconds"] = elapsed
+                state["slow_rollout_operation_timeout"] = operation_timeout
+                state["slow_rollout_request_timeout"] = request_timeout
+                record(
+                    f"slow-rollout elapsed={elapsed:.2f}s "
+                    f"operation-timeout={operation_timeout} "
+                    f"request-timeout={request_timeout}"
+                )
+                save()
+                if operation_timeout != "300s":
+                    print("mock kubectl: rollout timeout was not preserved", file=sys.stderr)
+                    return 42
+                if request_timeout != "none":
+                    try:
+                        request_timeout_seconds = float(request_timeout.removesuffix("s"))
+                    except ValueError:
+                        print("mock kubectl: invalid request timeout", file=sys.stderr)
+                        return 42
+                    if request_timeout_seconds < elapsed:
+                        print(
+                            "net/http: request canceled "
+                            "(Client.Timeout exceeded while awaiting headers)",
+                            file=sys.stderr,
+                        )
+                        return 1
             return 0
 
     if args[0] == "patch" and len(args) >= 2:
@@ -444,6 +492,9 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         "stalled_rollback_requests_remaining": (
             1 if case == "stalled-rollback-request" else 0
         ),
+        "slow_rollout_elapsed_seconds": 0,
+        "slow_rollout_operation_timeout": "missing",
+        "slow_rollout_request_timeout": "missing",
         "proxy_pod_revision": baseline_update_revisions["statefulset/tailscale-proxy"],
         "failure_phase": failure_phase,
         "previous_failed_jobs": [existing_failed_job] if existing_failed_job else [],
@@ -506,6 +557,7 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                 "DEPLOY_RELEASE_TEST_LOG": str(log_path),
                 "DEPLOY_RELEASE_TEST_CASE": case,
                 "RUNNER_TEMP": str(runner_temp),
+                "ROLLOUT_TIMEOUT": "300s",
                 "TEAGRAMD_IMAGE": "ghcr.io/teagramhq/teagramd:ci",
                 "TAILSCALE_PROXY_IMAGE": TAILSCALE_PROXY_IMAGE,
                 "MT_PROTO_ENDPOINT": "127.0.0.1:2443",
@@ -563,6 +615,19 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                 failures.append("an empty optional proxy image was not reported as skipped")
             if "tailscale-proxy=verified" in result.stdout:
                 failures.append("proxy verification ran without an expected image pin")
+        if case == "slow-rollout":
+            if final_state["slow_rollout_elapsed_seconds"] <= 10:
+                failures.append("the rollout did not stay in progress for more than 10 seconds")
+            if final_state["slow_rollout_operation_timeout"] != "300s":
+                failures.append("the operation timeout was not preserved for the slow rollout")
+            request_timeout = final_state["slow_rollout_request_timeout"]
+            if request_timeout != "none":
+                try:
+                    request_timeout_seconds = float(request_timeout.removesuffix("s"))
+                except ValueError:
+                    request_timeout_seconds = 0
+                if request_timeout_seconds <= final_state["slow_rollout_elapsed_seconds"]:
+                    failures.append("the request timeout cut off the slow rollout")
         if existing_failed_job:
             resource = f"job/{existing_failed_job}"
             if f"patch failed-job-ttl=0 job={resource}" not in log:
@@ -665,6 +730,7 @@ def main() -> int:
          None, "db-migrations-newfixture"),
         ("stalled-rollback-request", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),
+        ("slow-rollout", None, "success", None, None),
         ("proxy-verification-skipped", None, "success", None, None),
     )
     failures: list[str] = []

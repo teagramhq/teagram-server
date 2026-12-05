@@ -54,7 +54,7 @@ kubectl() {
   local -a retry_args=("$@")
   local index
   if ((kubectl_retry_deadline <= SECONDS)); then
-    command kubectl "$@" "--request-timeout=${kubectl_retry_attempt_timeout}s"
+    command kubectl "$@"
     return
   fi
   for index in "${!retry_args[@]}"; do
