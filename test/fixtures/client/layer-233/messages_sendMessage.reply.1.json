@@ -1,0 +1,29 @@
+{
+  "layer": 233,
+  "client": "gotd v0.166.1",
+  "source": "source-derived/messages_sendMessage.reply.1.txt",
+  "method": "messages.sendMessage",
+  "request": {
+    "type": "messages.sendMessage",
+    "flags": 129,
+    "fields": {
+      "clear_draft": true,
+      "reply_to": {
+        "type": "inputReplyToMessage",
+        "flags": 0,
+        "fields": {
+          "reply_to_msg_id": "<N>"
+        }
+      },
+      "peer": {
+        "type": "inputPeerUser",
+        "fields": {
+          "user_id": "<N>",
+          "access_hash": "<N>"
+        }
+      },
+      "message": "Layer 233 fixture reply",
+      "random_id": "<N>"
+    }
+  }
+}

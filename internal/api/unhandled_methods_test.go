@@ -29,6 +29,29 @@ func bodyForConstructor(id uint32) *bin.Buffer {
 	return &body
 }
 
+func TestInlineWidgetMessageRemainsUnimplementedAtLayer233(t *testing.T) {
+	if tg.Layer != 233 {
+		t.Fatalf("gotd schema layer = %d, want layer 233", tg.Layer)
+	}
+	request := &tg.MessagesSetInlineBotResultsRequest{
+		QueryID: 1,
+		Results: []tg.InputBotInlineResultClass{&tg.InputBotInlineResult{
+			ID:   "widget-result",
+			Type: "article",
+			SendMessage: &tg.InputBotInlineMessageWidget{
+				Message: "must not be relayed",
+				HTML:    "<div>unsupported</div>",
+			},
+		}},
+	}
+	body := encodedUnhandledBody(t, request)
+	err := api.UnhandledForTest(slog.New(slog.DiscardHandler), unhandledConn(), body)
+	rpc := mustRPCError(t, err)
+	if rpc.Code != 400 || rpc.Message != "INPUT_METHOD_INVALID" {
+		t.Fatalf("inline widget method returned %d %s, want 400 INPUT_METHOD_INVALID", rpc.Code, rpc.Message)
+	}
+}
+
 func TestUnhandledLogsEachDistinctMethodDuringInterval(t *testing.T) {
 	t.Parallel()
 	h := &captureHandler{}

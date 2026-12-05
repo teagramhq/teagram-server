@@ -23,6 +23,8 @@ import (
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tgerr"
 	"github.com/gotd/td/transport"
+
+	"github.com/teagramhq/teagram-server/internal/layercompat"
 )
 
 // pushEncodeError marks an encoder failure so delivery telemetry can
@@ -1318,6 +1320,8 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
+	layer, known := c.DeclaredLayer()
+	enc = layercompat.ForLayer(enc, layer, known)
 	var b bin.Buffer
 	if err := enc.Encode(&b); err != nil {
 		return false, fmt.Errorf("push encode [%T]: %w", enc, MarkPushEncodeError(err))
@@ -1368,6 +1372,8 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
+	layer, known := c.DeclaredLayer()
+	enc = layercompat.ForLayer(enc, layer, known)
 	var b bin.Buffer
 	if err := enc.Encode(&b); err != nil {
 		return false, fmt.Errorf("push encode [%T]: %w", enc, MarkPushEncodeError(err))
@@ -1503,6 +1509,8 @@ func (c *Conn) PushToAtWatermark(ctx context.Context, owner int64, expectedPts i
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
+	layer, known := c.DeclaredLayer()
+	enc = layercompat.ForLayer(enc, layer, known)
 	var b bin.Buffer
 	if err := enc.Encode(&b); err != nil {
 		return false, false, fmt.Errorf("push encode [%T]: %w", enc, MarkPushEncodeError(err))
@@ -1551,6 +1559,9 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 	writeCtx, cancel := c.boundedWriteContext(context.WithoutCancel(req.Ctx))
 	defer cancel()
 
+	source := msg
+	layer, known := c.DeclaredLayer()
+	msg = layercompat.ForLayer(msg, layer, known)
 	var buf bin.Buffer
 	if err := msg.Encode(&buf); err != nil {
 		req.rpcResult = RPCResultInternal
@@ -1584,7 +1595,7 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 		if req.rpcResult == "" {
 			req.rpcResult = RPCResultSuccess
 		}
-		c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, replay)
+		c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, replay, source, layercompat.NeedsLegacyConstructors(layer, known))
 		c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)
 		if onSuccess != nil {
 			onSuccess()
@@ -1622,9 +1633,9 @@ func (c *Conn) SendErr(req *Request, e *tgerr.Error) error {
 }
 
 // sendSessionCreated sends the new_session_created notification.
-func (c *Conn) sendSessionCreated(ctx context.Context, serverSalt int64) error {
+func (c *Conn) sendSessionCreated(ctx context.Context, serverSalt, firstMsgID int64) error {
 	if err := c.send(ctx, proto.MessageFromServer, &mt.NewSessionCreated{
-		FirstMsgID: c.msgID.New(proto.MessageFromClient),
+		FirstMsgID: firstMsgID,
 		ServerSalt: serverSalt,
 	}); err != nil {
 		return fmt.Errorf("send session created: %w", err)

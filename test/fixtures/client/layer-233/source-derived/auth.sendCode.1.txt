@@ -1,0 +1,7 @@
+# source: github.com/gotd/td v0.166.1 generated TL schema, layer 233
+body: { auth.sendCode
+  phone_number: REDACTED,
+  api_id: <N>,
+  api_hash: REDACTED,
+  settings: { codeSettings flags: 0 },
+}
