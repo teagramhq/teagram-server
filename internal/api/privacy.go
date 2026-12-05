@@ -13,29 +13,83 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
+type privacyAnswer uint8
+
+const (
+	privacyAnswerAllowAll privacyAnswer = iota + 1
+	privacyAnswerDisallowAll
+)
+
+type privacyKeyDefinition struct {
+	answer   privacyAnswer
+	settable bool
+}
+
+var privacyKeyDefinitions = map[tg.InputPrivacyKeyClass]privacyKeyDefinition{
+	&tg.InputPrivacyKeyStatusTimestamp{}:   {settable: true},
+	&tg.InputPrivacyKeyPhoneNumber{}:       {answer: privacyAnswerDisallowAll},
+	&tg.InputPrivacyKeyAddedByPhone{}:      {answer: privacyAnswerAllowAll},
+	&tg.InputPrivacyKeyProfilePhoto{}:      {answer: privacyAnswerAllowAll},
+	&tg.InputPrivacyKeyForwards{}:          {answer: privacyAnswerAllowAll},
+	&tg.InputPrivacyKeyChatInvite{}:        {answer: privacyAnswerAllowAll},
+	&tg.InputPrivacyKeyPhoneCall{}:         {answer: privacyAnswerAllowAll},
+	&tg.InputPrivacyKeyPhoneP2P{}:          {answer: privacyAnswerAllowAll},
+	&tg.InputPrivacyKeyVoiceMessages{}:     {answer: privacyAnswerAllowAll},
+	&tg.InputPrivacyKeyAbout{}:             {answer: privacyAnswerAllowAll},
+	&tg.InputPrivacyKeyBirthday{}:          {answer: privacyAnswerAllowAll},
+	&tg.InputPrivacyKeyStarGiftsAutoSave{}: {answer: privacyAnswerAllowAll},
+	&tg.InputPrivacyKeyNoPaidMessages{}:    {answer: privacyAnswerAllowAll},
+	&tg.InputPrivacyKeySavedMusic{}:        {answer: privacyAnswerAllowAll},
+}
+
 func (h *handlers) handleGetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
 	var req tg.AccountGetPrivacyRequest
-	if err := req.Decode(r.BodyBuffer()); err != nil {
-		return nil, errMethodNotImpl
+	body := r.BodyBuffer()
+	if err := decodePrivacyRequest(body, tg.AccountGetPrivacyRequestTypeID, func() error {
+		return req.Decode(body)
+	}); err != nil {
+		return nil, err
 	}
 	if r.UserID == 0 {
 		return nil, errAuthKeyUnreg
 	}
-	if !isLastSeenPrivacyKey(req.Key) {
+	definition, ok := privacyKeyDefinitions[req.Key]
+	if !ok {
 		return nil, errPrivacyKeyInvalid
 	}
-	return h.lastSeenPrivacyRulesForOwner(r.Ctx, r.UserID)
+	if definition.settable {
+		return h.lastSeenPrivacyRulesForOwner(r.Ctx, r.UserID)
+	}
+	var rule tg.PrivacyRuleClass
+	switch definition.answer {
+	case privacyAnswerAllowAll:
+		rule = &tg.PrivacyValueAllowAll{}
+	case privacyAnswerDisallowAll:
+		rule = &tg.PrivacyValueDisallowAll{}
+	default:
+		h.log.Error("get privacy: invalid fixed answer", "key", req.Key)
+		return nil, errInternal
+	}
+	return &tg.AccountPrivacyRules{
+		Rules: []tg.PrivacyRuleClass{rule},
+		Chats: []tg.ChatClass{},
+		Users: []tg.UserClass{},
+	}, nil
 }
 
 func (h *handlers) handleSetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
 	var req tg.AccountSetPrivacyRequest
-	if err := req.Decode(r.BodyBuffer()); err != nil {
-		return nil, errMethodNotImpl
+	body := r.BodyBuffer()
+	if err := decodePrivacyRequest(body, tg.AccountSetPrivacyRequestTypeID, func() error {
+		return req.Decode(body)
+	}); err != nil {
+		return nil, err
 	}
 	if r.UserID == 0 {
 		return nil, errAuthKeyUnreg
 	}
-	if !isLastSeenPrivacyKey(req.Key) {
+	definition, ok := privacyKeyDefinitions[req.Key]
+	if !ok || !definition.settable {
 		return nil, errPrivacyKeyInvalid
 	}
 	if lastSeenPrivacyEntryCount(req.Rules) > store.MaxLastSeenPrivacyUsers {
@@ -71,9 +125,22 @@ func (h *handlers) handleSetPrivacy(r *mtproto.Request) (bin.Encoder, error) {
 	return h.lastSeenPrivacyRulesForOwner(r.Ctx, r.UserID)
 }
 
-func isLastSeenPrivacyKey(key tg.InputPrivacyKeyClass) bool {
-	_, ok := key.(*tg.InputPrivacyKeyStatusTimestamp)
-	return ok
+func decodePrivacyRequest(body *bin.Buffer, methodID uint32, decode func() error) error {
+	requestID, peekErr := body.PeekID()
+	bodyLength := body.Len()
+	if err := decode(); err != nil {
+		if peekErr == nil && requestID == methodID {
+			if bodyLength < 8 {
+				return errPrivacyKeyInvalid
+			}
+			unknownID, ok := errors.AsType[*bin.UnexpectedIDErr](err)
+			if ok && unknownID != nil {
+				return errPrivacyKeyInvalid
+			}
+		}
+		return errMethodNotImpl
+	}
+	return nil
 }
 
 func lastSeenPrivacyEntryCount(rules []tg.InputPrivacyRuleClass) int {
