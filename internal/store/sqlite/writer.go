@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	writeBatchDelay = 3 * time.Millisecond
+	writeBatchDelay = time.Millisecond
 	writeQueueLimit = 256
 )
 
