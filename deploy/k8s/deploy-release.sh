@@ -352,9 +352,9 @@ rollback() {
   local restored_template restored_replicas rollback_failed=0
   trap - EXIT
   if ((status != 0)) && [[ "$apply_started" == true ]]; then
-    kubectl_retry_deadline=$((SECONDS + kubectl_api_retry_timeout_seconds))
     printf 'deploy=failed sha=%s; restoring previous workload revisions\n' "$revision" >&2
     for ((controller_index = ${#controllers[@]} - 1; controller_index >= 0; controller_index--)); do
+      kubectl_retry_deadline=$((SECONDS + kubectl_api_retry_timeout_seconds))
       resource="${controllers[$controller_index]}"
       kind="${resource%%/*}"
       baseline="${baseline_revisions[$resource]:-}"

@@ -648,41 +648,103 @@ without registering a tailnet device.
 If the production Deploy runner reports `rollback=failed` or
 `rollback=unavailable`, do not redispatch. Stop and give the Deploy run link to
 the Steward. The Steward can use alpha's local K3s API; this path does not
-depend on Tailscale. For every `rollback=failed` marker, run the undo and scale
-commands with that marker's `resource`, numeric `revision`, and `replicas`. Do
-not guess a value when a marker says `unknown`.
+depend on Tailscale. Copy the block below once per `rollback=failed` marker and
+fill its values from that marker. Restore the other controllers first and
+`statefulset/tailscale-proxy` last so recovery keeps its deploy API route until
+the remaining controllers are restored. Do not guess a value when a marker says
+`unknown`.
 
 ```sh
-# Substitute each rollback=failed resource/revision/replicas and repeat both commands.
-RESOURCE='statefulset/tailscale-proxy'
-REVISION='1'
-REPLICAS='1'
+# Fill these from one rollback=failed marker before running this block.
+RESOURCE=''
+REVISION=''
+REPLICAS=''
+: "${RESOURCE:?set from the rollback=failed marker}" || exit 1
+: "${REVISION:?set from the rollback=failed marker}" || exit 1
+: "${REPLICAS:?set from the rollback=failed marker}" || exit 1
+case "$RESOURCE" in
+  statefulset/tailscale-proxy|statefulset/postgres|statefulset/rustfs|\
+  statefulset/teagramd|deployment/linklanding|deployment/linkselector|\
+  deployment/cloudflared) ;;
+  *) printf 'Unknown rollback resource: %s\n' "$RESOURCE" >&2; exit 1 ;;
+esac
+case "$REVISION:$REPLICAS" in
+  *[!0-9:]*|*:*:*)
+    printf 'Revision and replicas must be numeric marker values\n' >&2
+    exit 1
+    ;;
+esac
+
 sudo incus exec teagram-k3s -- k3s kubectl rollout undo "$RESOURCE" \
-  --to-revision="$REVISION" --namespace teagram
+  --to-revision="$REVISION" --namespace teagram || exit 1
 sudo incus exec teagram-k3s -- k3s kubectl scale "$RESOURCE" \
-  --replicas="$REPLICAS" --namespace teagram
+  --replicas="$REPLICAS" --namespace teagram || exit 1
 
-# Delete the proxy pod only if it still belongs to a different revision.
-proxy_update_revision="$(sudo incus exec teagram-k3s -- k3s kubectl \
-  get statefulset/tailscale-proxy --namespace teagram \
-  --output 'jsonpath={.status.updateRevision}')"
-if [ -z "$proxy_update_revision" ]; then
-  echo 'Tailscale proxy update revision is unavailable; stop recovery' >&2
-  exit 1
-fi
-proxy_pod_revision="$(sudo incus exec teagram-k3s -- k3s kubectl \
-  get pod tailscale-proxy-0 --namespace teagram --ignore-not-found=true \
-  --output 'jsonpath={.metadata.labels.controller-revision-hash}')"
-if [ -n "$proxy_pod_revision" ] && \
-   [ "$proxy_pod_revision" != "$proxy_update_revision" ]; then
-  sudo incus exec teagram-k3s -- k3s kubectl delete pod tailscale-proxy-0 \
-    --namespace teagram --wait=true --timeout=180s
-fi
+# StatefulSets need stale Pods removed only after the restored revision is active.
+case "$RESOURCE" in
+  statefulset/*)
+    STATEFULSET_NAME="${RESOURCE#statefulset/}"
+    if ! ROLLBACK_HASH="$(sudo incus exec teagram-k3s -- k3s kubectl \
+      get controllerrevision --namespace teagram --output json | \
+      jq -er --arg name "$STATEFULSET_NAME" --arg revision "$REVISION" '
+        [.items[]?
+         | select(any(.metadata.ownerReferences[]?;
+             .kind == "StatefulSet" and .name == $name))
+         | select(.revision == ($revision | tonumber))
+         | .metadata.name]
+        | if length == 1 then .[0] else error("expected one matching ControllerRevision") end
+      ')"; then
+      printf 'Could not find the ControllerRevision for %s revision %s; stop recovery\n' \
+        "$RESOURCE" "$REVISION" >&2
+      exit 1
+    fi
+    ATTEMPT=0
+    while [ "$ATTEMPT" -lt 60 ]; do
+      if ! UPDATE_REVISION="$(sudo incus exec teagram-k3s -- k3s kubectl \
+        get "$RESOURCE" --namespace teagram \
+        --output 'jsonpath={.status.updateRevision}')"; then
+        printf 'Could not read the restored revision for %s; stop recovery\n' \
+          "$RESOURCE" >&2
+        exit 1
+      fi
+      [ "$UPDATE_REVISION" = "$ROLLBACK_HASH" ] && break
+      sleep 1
+      ATTEMPT=$((ATTEMPT + 1))
+    done
+    if [ "$UPDATE_REVISION" != "$ROLLBACK_HASH" ]; then
+      printf 'Restored revision did not become active for %s; stop recovery\n' \
+        "$RESOURCE" >&2
+      exit 1
+    fi
+    if ! PODS_JSON="$(sudo incus exec teagram-k3s -- k3s kubectl \
+      get pods --namespace teagram --output json)"; then
+      printf 'Could not list Pods for %s; stop recovery\n' "$RESOURCE" >&2
+      exit 1
+    fi
+    if ! STALE_PODS="$(printf '%s\n' "$PODS_JSON" | jq -r \
+      --arg name "$STATEFULSET_NAME" --arg revision "$ROLLBACK_HASH" '
+        .items[]?
+        | select(any(.metadata.ownerReferences[]?;
+            .kind == "StatefulSet" and .name == $name))
+        | select(.metadata.labels["controller-revision-hash"] != $revision)
+        | .metadata.name
+      ')"; then
+      printf 'Could not identify stale Pods for %s; stop recovery\n' \
+        "$RESOURCE" >&2
+      exit 1
+    fi
+    while IFS= read -r POD; do
+      [ -n "$POD" ] || continue
+      sudo incus exec teagram-k3s -- k3s kubectl delete pod "$POD" \
+        --namespace teagram --ignore-not-found=true --wait=true --timeout=300s || exit 1
+    done <<EOF
+$STALE_PODS
+EOF
+    ;;
+esac
 
-# Repeat this readiness check for every controller you restored.
-RESOURCE='statefulset/tailscale-proxy'
-sudo incus exec teagram-k3s -- k3s kubectl rollout status \
-  "$RESOURCE" --namespace teagram --timeout=180s
+sudo incus exec teagram-k3s -- k3s kubectl rollout status "$RESOURCE" \
+  --namespace teagram --timeout=300s || exit 1
 ```
 
 After all undo commands and readiness checks succeed, verify the API and

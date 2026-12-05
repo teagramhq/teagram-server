@@ -49,7 +49,18 @@ def mock_kubectl() -> int:
         return 2
 
     if state.get("rollback_api_deadline_elapsed"):
-        record(f"kubectl-after-expired-deadline args={' '.join(args)}")
+        request_timeout = next(
+            (
+                arg.split("=", maxsplit=1)[1]
+                for arg in args
+                if arg.startswith("--request-timeout=")
+            ),
+            "missing",
+        )
+        record(
+            f"kubectl-after-expired-deadline request-timeout={request_timeout} "
+            f"args={' '.join(args)}"
+        )
         print("mock kubectl: API call made after rollback deadline", file=sys.stderr)
         return 42
 
@@ -338,6 +349,11 @@ def mock_kubectl() -> int:
             if resource not in state["templates"] or "--to-revision=1" not in args:
                 print("mock kubectl: unexpected rollback target", file=sys.stderr)
                 return 2
+            if os.environ["DEPLOY_RELEASE_TEST_CASE"] == "rollback-deadline-resets":
+                delay = 1.05
+                state["rollback_undo_elapsed_seconds"] += delay
+                save()
+                time.sleep(delay)
             state["templates"][resource] = state["baseline_templates"][resource]
             if resource in state["baseline_update_revisions"]:
                 state["update_revisions"][resource] = state["baseline_update_revisions"][resource]
@@ -500,7 +516,7 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
     proxy_template = copy.deepcopy(baseline_templates["statefulset/tailscale-proxy"])
     proxy_template["spec"]["containers"][0]["image"] = TAILSCALE_PROXY_IMAGE
     candidate_templates["statefulset/tailscale-proxy"] = proxy_template
-    if case == "proxy-api-recovery":
+    if case in {"proxy-api-recovery", "rollback-deadline-resets"}:
         for resource in CONTROLLERS:
             if resource == "statefulset/tailscale-proxy":
                 continue
@@ -532,6 +548,7 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
             1 if case == "expired-retry-window" else 0
         ),
         "rollback_api_deadline_elapsed": False,
+        "rollback_undo_elapsed_seconds": 0.0,
         "slow_rollout_elapsed_seconds": 0,
         "slow_rollout_operation_timeout": "missing",
         "slow_rollout_request_timeout": "missing",
@@ -569,14 +586,18 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
             "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: rollback-fixture\n",
             encoding="utf-8",
         )
-        if case == "expired-retry-window":
+        retry_deadlines = {
+            "expired-retry-window": 2,
+            "rollback-deadline-resets": 4,
+        }
+        if case in retry_deadlines:
             script_text = release_script.read_text(encoding="utf-8")
             retry_timeout = "readonly kubectl_api_retry_timeout_seconds=300"
             if retry_timeout not in script_text:
                 raise AssertionError("could not find the Kubernetes API retry timeout")
             script_text = script_text.replace(
                 retry_timeout,
-                "readonly kubectl_api_retry_timeout_seconds=2",
+                f"readonly kubectl_api_retry_timeout_seconds={retry_deadlines[case]}",
                 1,
             )
             (script_dir / "deploy-release.sh").write_text(
@@ -717,7 +738,7 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
             failures.append("workload templates do not match the expected release state")
         if final_state["replicas"] != state["baseline_replicas"]:
             failures.append("post-failure replica counts do not match their baselines")
-        if case == "proxy-api-recovery":
+        if case in {"proxy-api-recovery", "rollback-deadline-resets"}:
             rollback_order = [
                 line.split("undo resource=", maxsplit=1)[1].split()[0]
                 for line in log.splitlines()
@@ -729,6 +750,13 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                     "rollback did not restore controllers in reverse order "
                     f"({rollback_order!r})"
                 )
+        if case == "rollback-deadline-resets":
+            if final_state["rollback_undo_elapsed_seconds"] <= 4:
+                failures.append("earlier rollbacks did not exceed the per-controller deadline")
+            if len(
+                [line for line in log.splitlines() if line.startswith("undo resource=")]
+            ) != len(CONTROLLERS):
+                failures.append("not every controller was restored after repeated deadline resets")
         if case == "stalled-rollback-request":
             undo_requests = [
                 line
@@ -753,8 +781,22 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                 failures.append("the stalled rollback API request was not injected")
             if "rollback-api-stalled request-timeout=2s" not in log:
                 failures.append("the stalled rollback request was not bounded to its deadline")
-            if "kubectl-after-expired-deadline" in log:
-                failures.append("kubectl was called after the rollback retry deadline expired")
+            later_requests = [
+                line
+                for line in log.splitlines()
+                if line.startswith("kubectl-after-expired-deadline ")
+            ]
+            if not later_requests:
+                failures.append("later controllers were not attempted after a fresh deadline")
+            for line in later_requests:
+                timeout = line.split("request-timeout=", maxsplit=1)[1].split()[0]
+                try:
+                    timeout_seconds = float(timeout.removesuffix("s"))
+                except ValueError:
+                    timeout_seconds = 0
+                if timeout_seconds <= 0:
+                    failures.append("a later controller API call was unbounded")
+                    break
             if "automatic rollback did not restore every changed controller" not in result.stdout:
                 failures.append("the incomplete rollback was not reported")
         if failure_phase not in {"unstable", "wait"}:
@@ -802,6 +844,8 @@ def main() -> int:
         ("stalled-rollback-request", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),
         ("expired-retry-window", None, "job-failed", None, None,
+         None, "db-migrations-newfixture"),
+        ("rollback-deadline-resets", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),
         ("slow-rollout", None, "success", None, None),
         ("proxy-verification-skipped", None, "success", None, None),

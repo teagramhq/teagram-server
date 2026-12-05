@@ -485,14 +485,16 @@ proxy_pin_step="$(yq -r '.jobs."deploy-server".steps[] | select(.name == "Resolv
    "$proxy_pin_step" == *'echo "tailscale_proxy=$tailscale_proxy_image" >> "$GITHUB_OUTPUT"'* ]] ||
   fail 'production Deploy must derive the expected proxy image from its rendered manifest'
 if ! grep --fixed-strings --quiet 'sudo incus exec teagram-k3s -- k3s kubectl rollout undo' deploy/k8s/README.md ||
-   ! grep --fixed-strings --quiet 'statefulset/tailscale-proxy --namespace teagram' deploy/k8s/README.md; then
+   ! grep --fixed-strings --quiet 'statefulset/tailscale-proxy' deploy/k8s/README.md; then
   fail 'the proxy API outage recovery must use alpha-local K3s access'
 fi
-if ! grep --fixed-strings --quiet 'proxy_pod_revision' deploy/k8s/README.md ||
-   ! grep --fixed-strings --quiet 'proxy_update_revision' deploy/k8s/README.md; then
-  fail 'alpha-local recovery must delete the proxy Pod only when its revision is stale'
+if ! grep --fixed-strings --quiet 'select(.revision == ($revision | tonumber))' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'controller-revision-hash"] != $revision' deploy/k8s/README.md; then
+  fail 'alpha-local recovery must delete stale Pods for the restored StatefulSet revision'
 fi
-if ! grep --fixed-strings --quiet 'For every `rollback=failed` marker' deploy/k8s/README.md ||
+if ! grep --fixed-strings --quiet 'Copy the block below once per `rollback=failed` marker' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet ': "${REVISION:?set from the rollback=failed marker}" || exit 1' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet ': "${REPLICAS:?set from the rollback=failed marker}" || exit 1' deploy/k8s/README.md ||
    ! grep --fixed-strings --quiet 'kubectl scale "$RESOURCE"' deploy/k8s/README.md; then
   fail 'alpha-local recovery must restore every controller reported as failed'
 fi
