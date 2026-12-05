@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -104,16 +103,21 @@ func (s *msgIDWindowServer) invoke(ctx context.Context, offset time.Duration) (*
 		MessageID:  proto.NewMessageIDGen(func() time.Time { return time.Now().Add(offset) }),
 	})
 	var nearest tg.NearestDC
-	// Run serves until its callback fails, so a successful call ends it with
-	// errInvokeDone.
-	err := conn.Run(ctx, func(ctx context.Context) error {
+	var invokeErr error
+	// Capture Invoke's client-visible error; Run may concurrently observe that
+	// gotd failed the session and return the session-level error instead.
+	runErr := conn.Run(ctx, func(ctx context.Context) error {
 		if err := conn.Invoke(ctx, &tg.HelpGetNearestDCRequest{}, &nearest); err != nil {
+			invokeErr = err
 			return err
 		}
 		return errInvokeDone
 	})
-	if !errors.Is(err, errInvokeDone) {
-		return nil, err
+	if invokeErr != nil {
+		return nil, invokeErr
+	}
+	if !errors.Is(runErr, errInvokeDone) {
+		return nil, runErr
 	}
 	return &nearest, nil
 }
@@ -121,19 +125,19 @@ func (s *msgIDWindowServer) invoke(ctx context.Context, offset time.Duration) (*
 // TestSkewedClientMsgIDIsRefusedUnexecuted proves a client whose clock puts its
 // msg_ids outside the server's time window gets bad_msg_notification 16 or 17
 // and has nothing executed, while a client on the server's time is served.
-// gotd v0.166 answers "msg_id too high" by failing its session so the request
-// can be resent in a new one; Run then reports either the notification text or
-// the session failure, whichever the client observes first.
+// gotd v0.166.1 returns "msg_id too high, resend in a new session" from Invoke
+// while also failing the connection's session. Check the Invoke result so the
+// session goroutine cannot replace the client-visible error in this test.
 func TestSkewedClientMsgIDIsRefusedUnexecuted(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name   string
 		offset time.Duration
-		want   []string
+		want   string
 	}{
-		{name: "behind", offset: -10 * time.Minute, want: []string{"msg_id too low"}},
-		{name: "ahead", offset: 2 * time.Minute, want: []string{"msg_id too high", "server session failed"}},
+		{name: "behind", offset: -10 * time.Minute, want: "msg_id too low"},
+		{name: "ahead", offset: 2 * time.Minute, want: "msg_id too high, resend in a new session"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -142,8 +146,8 @@ func TestSkewedClientMsgIDIsRefusedUnexecuted(t *testing.T) {
 			s := startMsgIDWindowServer(t, ctx)
 
 			_, err := s.invoke(ctx, tc.offset)
-			if err == nil || !slices.ContainsFunc(tc.want, func(w string) bool { return strings.Contains(err.Error(), w) }) {
-				t.Fatalf("skewed client invoke = %v, want one of %q", err, tc.want)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("skewed client invoke = %v, want %q", err, tc.want)
 			}
 			if n := s.executed.Load(); n != 0 {
 				t.Fatalf("server executed %d requests from the skewed client, want none", n)

@@ -130,7 +130,7 @@ func TestNormalizeLegacyInputReplyToRequestVariants(t *testing.T) {
 	}
 }
 
-func TestLegacyInputReplyToStoresReply(t *testing.T) {
+func TestLegacyInputReplyToDispatcherStoresReplyAndPushesHeader(t *testing.T) {
 	ctx := context.Background()
 	blobs, err := blob.NewLocal(t.TempDir())
 	if err != nil {
@@ -157,6 +157,14 @@ func TestLegacyInputReplyToStoresReply(t *testing.T) {
 	if err != nil || duplicate {
 		t.Fatalf("store reply target: duplicate=%v err=%v", duplicate, err)
 	}
+	recipientState, err := s.State(ctx, recipient.ID)
+	if err != nil {
+		t.Fatalf("recipient state before reply: %v", err)
+	}
+	recipientTarget, ok, err := s.MessageByOwnerLocal(ctx, recipient.ID, target.PeerLocalID)
+	if err != nil || !ok {
+		t.Fatalf("recipient reply target: ok=%v err=%v", ok, err)
+	}
 	h := testHandlers(s)
 	request := &tg.MessagesSendMessageRequest{
 		Peer: &tg.InputPeerUser{
@@ -178,10 +186,35 @@ func TestLegacyInputReplyToStoresReply(t *testing.T) {
 	legacy := append([]byte(nil), encoded.Raw()...)
 	binary.LittleEndian.PutUint32(legacy[offset:offset+4], oldInputReplyToMessageTypeID)
 	body := &bin.Buffer{Buf: legacy}
-	normalizeLegacyInputReplyTo(body)
-	if _, err := h.handleSendMessage(&mtproto.Request{Ctx: ctx, UserID: sender.ID, Buf: body}); err != nil {
-		t.Fatalf("send legacy reply: %v", err)
+
+	key := retryTestKey(39)
+	transport := &recordingNotifyTransport{}
+	conn := mtproto.NewTestConn(transport, key)
+	conn.SetOwner(sender.ID)
+	dispatcher := mtproto.NewDispatcher()
+	registerReplyAfterSuccess(dispatcher, tg.MessagesSendMessageRequestTypeID, func(c *mtproto.Conn, req *mtproto.Request) (bin.Encoder, *replyUpdate, func(), error) {
+		return h.handleSendMessageAfterReplyOnConn(c, req)
+	})
+	if err := dispatcher.OnMessage(conn, &mtproto.Request{
+		AuthKeyID: key.ID, UserID: sender.ID, MsgID: 1 << 32, Buf: body, Ctx: ctx,
+	}); err != nil {
+		t.Fatalf("dispatch legacy reply: %v", err)
 	}
+	frames := decodeServerFrames(t, key, transport.framesFrom(0))
+	if len(frames) != 1 || frames[0].rpc == nil || frames[0].push != nil {
+		t.Fatalf("legacy reply frames = %+v, want one RPC result", frames)
+	}
+	assertLayerCompatReplyHeader(t, "legacy send RPC", frames[0].rpc.Updates, int(target.LocalID))
+
+	updates, err := h.buildUpdates(ctx, recipient.ID, recipientState.Pts, true)
+	if err != nil {
+		t.Fatalf("build recipient difference: %v", err)
+	}
+	if len(updates.ups) != 1 {
+		t.Fatalf("recipient difference updates = %d, want one reply", len(updates.ups))
+	}
+	assertLayerCompatReplyHeader(t, "legacy reply getDifference push", updates.ups, int(recipientTarget.LocalID))
+
 	messages, err := s.History(ctx, sender.ID, store.PeerTypeUser, recipient.ID, 0, 10)
 	if err != nil {
 		t.Fatalf("read sender history: %v", err)
@@ -195,6 +228,40 @@ func TestLegacyInputReplyToStoresReply(t *testing.T) {
 		}
 	}
 	t.Fatalf("sender history omitted legacy reply %d", request.RandomID)
+}
+
+func assertLayerCompatReplyHeader(t *testing.T, path string, updates []tg.UpdateClass, wantID int) {
+	t.Helper()
+	for _, update := range updates {
+		var message *tg.Message
+		switch update := update.(type) {
+		case *tg.UpdateNewMessage:
+			if candidate, ok := update.Message.(*tg.Message); ok {
+				message = candidate
+			}
+		case *tg.UpdateNewChannelMessage:
+			if candidate, ok := update.Message.(*tg.Message); ok {
+				message = candidate
+			}
+		}
+		if message == nil {
+			continue
+		}
+		reply, ok := message.GetReplyTo()
+		if !ok {
+			t.Fatalf("%s message has no reply header", path)
+		}
+		header, ok := reply.(*tg.MessageReplyHeader)
+		if !ok {
+			t.Fatalf("%s reply header = %T, want *tg.MessageReplyHeader", path, reply)
+		}
+		gotID, ok := header.GetReplyToMsgID()
+		if !ok || gotID != wantID {
+			t.Fatalf("%s reply id = %d present=%v, want %d", path, gotID, ok, wantID)
+		}
+		return
+	}
+	t.Fatalf("%s has no new-message update", path)
 }
 
 func TestCustomConstructorsDoNotCollideWithLayer233(t *testing.T) {

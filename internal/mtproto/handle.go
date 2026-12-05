@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"sync"
@@ -315,7 +316,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	}
 
 	if err := s.registry.sendSessionCreatedOnce(ctx, c.authKey.ID, msg.SessionID, s.clock.Now, func() error {
-		firstMsgID := firstClientMsgID(msg.MessageID, msg.Data())
+		firstMsgID := firstClientMsgID(s.log, msg.MessageID, msg.Data())
 		return c.sendSessionCreated(ctx, saltFromKeyID(c.authKey.ID), firstMsgID)
 	}); err != nil {
 		return markRequestFailureCause(requestFailureSessionCreated, err)
@@ -357,14 +358,18 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 // A container's inner messages carry the IDs of pending RPCs the client may
 // resend after new_session_created, so its threshold must be their minimum ID
 // rather than the later ID of the outer container.
-func firstClientMsgID(messageID int64, body []byte) int64 {
+func firstClientMsgID(log *slog.Logger, messageID int64, body []byte) int64 {
 	buffer := &bin.Buffer{Buf: body}
 	id, err := buffer.PeekID()
 	if err != nil || id != proto.MessageContainerTypeID {
 		return messageID
 	}
 	var container proto.MessageContainer
-	if err := container.Decode(buffer); err != nil || len(container.Messages) == 0 {
+	if err := container.Decode(buffer); err != nil {
+		log.Warn("failed to decode client message container for session threshold", "msg_id", messageID, "err", err)
+		return messageID
+	}
+	if len(container.Messages) == 0 {
 		return messageID
 	}
 	first := container.Messages[0].ID
