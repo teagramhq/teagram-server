@@ -13,12 +13,20 @@ import (
 func BenchmarkForLayerMessageVectors(b *testing.B) {
 	for _, count := range []int{1, 100} {
 		messages := make([]tg.MessageClass, count)
+		replyMessages := make([]tg.MessageClass, count)
 		for i := range count {
 			messages[i] = &tg.Message{
 				ID:      i + 1,
 				PeerID:  &tg.PeerUser{UserID: 7},
 				Date:    1_700_000_000,
 				Message: "representative history message body",
+			}
+			replyMessages[i] = &tg.Message{
+				ID:      i + 1,
+				PeerID:  &tg.PeerUser{UserID: 7},
+				Date:    1_700_000_000,
+				Message: "representative reply-bearing history message body",
+				ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 1},
 			}
 		}
 		updates := make([]tg.UpdateClass, count)
@@ -32,6 +40,7 @@ func BenchmarkForLayerMessageVectors(b *testing.B) {
 			{name: "history", enc: &tg.MessagesMessages{Messages: messages}},
 			{name: "difference-slice", enc: &tg.UpdatesDifferenceSlice{NewMessages: messages}},
 			{name: "difference-updates", enc: &tg.UpdatesDifferenceSlice{OtherUpdates: updates}},
+			{name: "history-with-replies", enc: &tg.MessagesMessages{Messages: replyMessages}},
 		}
 
 		for _, tc := range cases {
