@@ -493,22 +493,24 @@ PY
     return 1
   }
 
+  # teagramd writes slog text records, not JSON.
   server_logs=$(compose logs --no-color --no-log-prefix teagramd)
-  grep -F 'trusted forwarded client address' <<<"$server_logs" | jq -e '
-    select(.source == "CF-Connecting-IP" and .client_addr == "203.0.113.7" and .peer_addr == "198.18.130.2")
-  ' >/dev/null || {
+  if ! grep -F 'msg="trusted forwarded client address"' <<<"$server_logs" |
+    grep -F 'source=CF-Connecting-IP' |
+    grep -F 'client_addr=203.0.113.7' |
+    grep -F 'peer_addr=198.18.130.2' >/dev/null; then
     printf 'teagramd did not attribute the edge request to 203.0.113.7 from the fixed edge peer\n' >&2
     return 1
-  }
-  grep -F 'ignored forwarded client address from untrusted peer' <<<"$server_logs" | jq -e '
-    select(.source == "CF-Connecting-IP" and .peer_addr != "198.18.130.2")
-  ' >/dev/null || {
+  fi
+  if ! grep -F 'msg="ignored forwarded client address from untrusted peer"' <<<"$server_logs" |
+    grep -F 'source=CF-Connecting-IP' |
+    grep -F 'peer_addr=' |
+    grep -vF 'peer_addr=198.18.130.2' >/dev/null; then
     printf 'teagramd did not log that the direct backend peer was untrusted\n' >&2
     return 1
-  }
-  if grep -F 'trusted forwarded client address' <<<"$server_logs" | jq -e '
-    select(.client_addr == "203.0.113.9")
-  ' >/dev/null; then
+  fi
+  if grep -F 'msg="trusted forwarded client address"' <<<"$server_logs" |
+    grep -F 'client_addr=203.0.113.9' >/dev/null; then
     printf 'teagramd trusted the forged address sent by the direct backend peer\n' >&2
     return 1
   fi

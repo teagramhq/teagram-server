@@ -689,7 +689,8 @@ if ! env PATH="$MOCK_BIN:$PATH" TEAGRAM_DEMO_LIMA_ENV_FILE="$CASE_ENV" \
 fi
 [[ -d "$TEST_REPO/.state/teagram-demo" && ! -L "$TEST_REPO/.state/teagram-demo" ]]
 [[ "$(stat -c '%u:%a' "$TEST_REPO/.state/teagram-demo")" == '0:755' ]]
-[[ -s "$TEST_REPO/.state/teagram-demo/haproxy-config/haproxy.cfg" ]]
+[[ ! -e "$TEST_REPO/.state/teagram-demo/haproxy-config" &&
+  ! -L "$TEST_REPO/.state/teagram-demo/haproxy-config" ]]
 [[ ! -e "$TEST_REPO/.state/teagram-demo/haproxy-run" &&
   ! -L "$TEST_REPO/.state/teagram-demo/haproxy-run" ]]
 [[ ! -e "$CASE_VOLUME_ROOT/$VOLUME_NAME" ]]
