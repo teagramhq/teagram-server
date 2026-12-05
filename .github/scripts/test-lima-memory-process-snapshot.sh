@@ -1138,7 +1138,7 @@ touch "$runtime_ready"
 
 runtime_curl_calls=0
 curl() {
-  local output= sample_unix_nano=
+  local output='' sample_unix_nano=''
   while (($#)); do
     if [[ "$1" == --output ]]; then
       output="$2"
