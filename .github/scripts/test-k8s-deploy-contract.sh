@@ -457,7 +457,7 @@ grep --fixed-strings --quiet 'Bot API clients must keep the write side open' dep
 python3 .github/scripts/test-tailscale-serve-routes.py <<<"$serve_config" ||
   fail 'Tailscale Serve mount prefixes must resolve to the expected teagramd backend paths'
 [[ "$(yq -r '.spec.template.spec.containers[] | select(.name == "tailscale") | .image' deploy/k8s/base/tailscale-proxy.yaml)" == \
-     'ghcr.io/tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c' &&
+     'ghcr.io/tailscale/tailscale:v1.106.4@sha256:f35eb2bb8142b452a8f3bd04b163406200c3a28cb11437b539efdec9bad23a9c' &&
    "$(yq -r '.spec.template.spec.containers[] | select(.name == "tailscale") | .env[] | select(.name == "TS_KUBE_SECRET") | .value' deploy/k8s/base/tailscale-proxy.yaml)" == teagram-tailscale-state &&
    "$(yq -r '.spec.template.spec.containers[] | select(.name == "tailscale") | .env[] | select(.name == "TS_AUTHKEY") | .valueFrom.secretKeyRef.name' deploy/k8s/base/tailscale-proxy.yaml)" == tailscale-auth &&
    "$(yq -r '.spec.template.spec.containers[] | select(.name == "tailscale") | .env[] | select(.name == "TS_AUTHKEY") | .valueFrom.secretKeyRef.key' deploy/k8s/base/tailscale-proxy.yaml)" == authkey &&
