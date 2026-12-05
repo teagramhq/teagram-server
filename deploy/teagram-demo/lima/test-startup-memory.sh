@@ -487,8 +487,8 @@ PY
     printf 'direct backend peer unexpectedly received a successful response with a forged CF-Connecting-IP\n' >&2
     return 1
   fi
-  grep -Fq '400 Bad Request' <<<"$direct_response" || {
-    printf 'direct backend request did not receive the expected WebSocket 400 response: %s\n' \
+  grep -Fq '426 Upgrade Required' <<<"$direct_response" || {
+    printf 'direct backend request did not receive the expected WebSocket 426 response: %s\n' \
       "$direct_response" >&2
     return 1
   }
