@@ -133,7 +133,6 @@ The bootstrap deliberately leaves them untouched:
 | --- | --- |
 | `teagramd-runtime` ConfigMap | `TG_PUBLIC_LINK_PREFIX`, `TG_ADVERTISE_ADDR`, `TG_MEDIA_KEY_CURRENT`; optional `TG_PREVIOUS_PUBLIC_LINK_PREFIXES` |
 | `link-edge-runtime` ConfigMap | `TG_INVITE_WEB_SIGNUP_URL`; optional `TG_INVITE_DESKTOP_URL` |
-| `web` Service | ClusterIP endpoint on port 8080 for ordinary web traffic |
 | `postgres-credentials` Secret | `POSTGRES_PASSWORD`, `TG_POSTGRES_DSN` |
 | `rustfs-credentials` Secret | `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY` |
 | `teagramd-blob-credentials` Secret | `TG_BLOB_S3_ACCESS_KEY_ID`, `TG_BLOB_S3_SECRET_ACCESS_KEY` |
@@ -390,10 +389,10 @@ within the polling interval and their logs are included in the failed run.
 
 The Cloudflare Tunnel's remotely managed route for `web.teagram.io` targets
 `http://linkselector:8081`. The selector sends teagramd links to
-`http://linklanding:8082` and ordinary web traffic to the `web` Service on
-port 8080. Route `server.teagram.io` `/apiws` and discovery paths directly to
-`http://teagramd:2446`; it advertises `server.teagram.io:443` and allows the
-`https://web.teagram.io` origin. Add a Cloudflare Tunnel route for
+`http://linklanding:8082` and ordinary web traffic to the `teagram-web`
+Service on port 80. Route `server.teagram.io` `/apiws` and discovery paths
+directly to `http://teagramd:2446`; it advertises `server.teagram.io:443` and
+allows the `https://web.teagram.io` origin. Add a Cloudflare Tunnel route for
 `server.teagram.io` with path regex `^/bot[^/]+/` to
 `http://teagramd:2449`; the full path is forwarded unchanged. The public Bot
 API and WebSocket listeners accept `CF-Connecting-IP` only when the socket
@@ -407,7 +406,7 @@ MTProto port 2443.
 
 | Path | Route | Listener |
 | --- | --- | --- |
-| Public web, `web.teagram.io` | cloudflared to `linkselector:8081` | linkselector routes to `web:8080` and `linklanding:8082` |
+| Public web, `web.teagram.io` | cloudflared to `linkselector:8081` | linkselector routes to `teagram-web:80` and `linklanding:8082` |
 | Public desktop, `server.teagram.io` | cloudflared to `teagramd:2446` for `/apiws` and both discovery aliases | public WebSocket listener |
 | Public Bot API | cloudflared to `teagramd:2449` | public Bot API listener |
 | Tailnet web, `https://teagram.tailaa4918.ts.net/` | in-cluster Tailscale proxy to `linkselector:8081` | linkselector |
