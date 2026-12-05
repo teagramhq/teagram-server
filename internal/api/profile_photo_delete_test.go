@@ -384,8 +384,9 @@ func waitForConcurrentProfilePhotoActivity(
 					FROM pg_stat_activity
 					WHERE datname = current_database()
 					  AND pid <> pg_backend_pid()
-					  AND query LIKE '%pg_try_advisory_xact_lock%'
-					  AND state = 'idle in transaction'
+					  AND query LIKE '%pg_advisory_lock%'
+					  AND state = 'active'
+					  AND wait_event_type = 'Lock'
 				)
 		`).Scan(&receiptBlocked, &replayWaiting)
 		if err != nil {
