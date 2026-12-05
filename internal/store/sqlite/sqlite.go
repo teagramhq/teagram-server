@@ -993,6 +993,7 @@ func canonicalDatabasePath(path string) (string, error) {
 
 func rejectHardLinkedDatabase(path string) error {
 	// The path is an explicit caller-supplied database location.
+	// #nosec G703 -- The API intentionally inspects the caller's local database path.
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
