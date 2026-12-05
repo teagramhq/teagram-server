@@ -19,6 +19,10 @@ const (
 )
 
 var ErrNestedWrite = errors.New("sqlite: a write cannot be queued from inside a write closure")
+
+// ErrRowsOpen reports that a write transaction cannot continue while query rows
+// remain open. A refused Commit leaves the transaction open so its caller can
+// close the rows and retry or roll back.
 var ErrRowsOpen = errors.New("sqlite: close query rows before issuing another command")
 
 type writeContextKey struct{}

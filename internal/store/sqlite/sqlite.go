@@ -251,7 +251,7 @@ func (db *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.R
 		if err != nil {
 			return nil, errors.Join(err, tx.Rollback())
 		}
-		if err := tx.Commit(); err != nil {
+		if err := commitOrRollbackOnOpenRows(tx); err != nil {
 			return nil, err
 		}
 		return result, nil
@@ -265,7 +265,7 @@ func (db *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.R
 		if err != nil {
 			return nil, errors.Join(err, tx.Rollback())
 		}
-		if err := tx.Commit(); err != nil {
+		if err := commitOrRollbackOnOpenRows(tx); err != nil {
 			return nil, err
 		}
 		return result, nil
@@ -310,7 +310,7 @@ func (db *DB) WriteQueryContext(ctx context.Context, query string, args ...any) 
 				}
 				return errors.Join(queryErr, rollbackErr)
 			}
-			return tx.Commit()
+			return commitOrRollbackOnOpenRows(tx)
 		}
 		return rows, nil
 	}
@@ -331,7 +331,7 @@ func (db *DB) WriteQueryContext(ctx context.Context, query string, args ...any) 
 				}
 				return errors.Join(queryErr, rollbackErr)
 			}
-			return tx.Commit()
+			return commitOrRollbackOnOpenRows(tx)
 		}
 		return rows, nil
 	}
@@ -400,7 +400,15 @@ func (db *DB) WithWriteTx(ctx context.Context, fn func(context.Context, *Tx) err
 		rollbackErr := tx.Rollback()
 		return errors.Join(closureErr, rollbackErr)
 	}
-	return tx.Commit()
+	return commitOrRollbackOnOpenRows(tx)
+}
+
+func commitOrRollbackOnOpenRows(tx *Tx) error {
+	err := tx.Commit()
+	if !errors.Is(err, ErrRowsOpen) {
+		return err
+	}
+	return errors.Join(err, tx.Rollback())
 }
 
 // BeginReadTx starts a transaction on the read-only connection pool.

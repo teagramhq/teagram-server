@@ -402,6 +402,51 @@ func TestWriteClosureContextIsNoLongerNestedAfterClosureReturns(t *testing.T) {
 	}
 }
 
+func TestWithWriteTxRollsBackWhenClosureLeavesRowsOpen(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "write-closure-open-rows.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	err = db.WithWriteTx(ctx, func(writeCtx context.Context, tx *Tx) error {
+		cleanupWriteTx(t, tx)
+		rows, err := tx.QueryContext(writeCtx, `SELECT 1 UNION ALL SELECT 2`)
+		if err != nil {
+			return fmt.Errorf("query in write closure: %w", err)
+		}
+		if !rows.Next() {
+			return fmt.Errorf("first row missing: %w", rows.Err())
+		}
+		return nil
+	})
+	if !errors.Is(err, ErrRowsOpen) {
+		t.Fatalf("WithWriteTx with open rows = %v, want ErrRowsOpen", err)
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		tx, err := db.BeginWriteTx(context.Background())
+		if err == nil {
+			err = tx.Commit()
+		}
+		secondDone <- err
+	}()
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second write transaction: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second write transaction did not commit within one second")
+	}
+}
+
 func TestWriteCommandDuringOpenRowsReturnsErrorWithoutTruncatingRows(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "write-with-open-rows.db"), testKey(), Options{})
