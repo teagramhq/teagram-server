@@ -67,10 +67,12 @@ authority.
 On Lima, the accepted server command names a 40-character main commit and a
 SHA-256 image digest. The forced command rejects commits outside `origin/main`
 and the deploy preflight verifies the pinned image. A server rollout backs up
-the PostgreSQL database, runs migrations, replaces the server container, and
-checks `/healthz`; a failed candidate restores the previous image. The database
-dump is kept under `.state/teagram-demo/backups/`, but database restoration is
-manual and is not part of image rollback.
+the PostgreSQL database, stops the single running teagramd, runs migrations,
+starts the candidate image, and checks `/healthz` through edge on loopback. A
+failed candidate is stopped and the previous teagramd image is restarted and
+health-checked. The database is not restored during image rollback, so schema
+changes must remain compatible with the previous image. The verified dump is
+kept under `.state/teagram-demo/backups/` for manual recovery.
 
 The web command supplies the demo revision, web source revision, artifact
 digest, archive checksum, and optional rollback run ID. The host verifies the

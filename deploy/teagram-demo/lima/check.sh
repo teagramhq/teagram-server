@@ -154,25 +154,6 @@ check_tunnel_token() {
   fi
 }
 
-check_haproxy_config() {
-  local config_dir config_file
-  if ! config_dir=$(jq -er '
-    [.services.haproxy.volumes[]? |
-      select(.type == "bind" and .target == "/usr/local/etc/haproxy") | .source]
-    | if length == 1 and (.[0] | type == "string" and length > 0) then .[0] else empty end
-  ' <<<"$CONFIG_JSON" 2>/dev/null); then
-    fail haproxy-config "HAProxy config bind is missing or ambiguous"
-    return 0
-  fi
-  config_file=${config_dir%/}/haproxy.cfg
-  if [[ $config_dir != /* || -L $config_dir || ! -d $config_dir ||
-    -L $config_file || ! -f $config_file || ! -s $config_file ]]; then
-    fail haproxy-config "rendered config is missing or unsafe: $config_file"
-  else
-    pass haproxy-config
-  fi
-}
-
 # Each check below reads the rendered JSON from CONFIG_JSON.
 check_config_shape() {
   if ! jq -e '[.services[] | select(has("build"))] | length == 0' <<<"$CONFIG_JSON" >/dev/null; then
@@ -194,11 +175,47 @@ check_config_shape() {
     pass edge-health-bind
   fi
 
-  if ! jq -e '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)' \
+  if ! jq -e '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and
+    ([.services | keys[]] | sort == ["cloudflared", "edge", "migrate", "postgres", "teagramd"]) and
+    .services.teagramd.environment.TG_WEBSOCKET_LISTEN_ADDR == "" and
+    .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_LISTEN_ADDR == ":2446" and
+    .services.teagramd.environment.TG_CLIENT_ADDR_TRUST == "cf-connecting-ip" and
+    .services.teagramd.environment.TG_CLIENT_ADDR_CF_PROXY_CIDRS == "198.18.130.2/32" and
+    (.services.teagramd.environment | has("TG_CLIENT_ADDR_PROXY_CIDRS") | not) and
+    ((.services.teagramd.ports // []) | length == 0)' \
     <<<"$CONFIG_JSON" >/dev/null; then
-    fail postgres-pool "the single server must set TG_PG_MAX_CONNS=3 and there must be no candidate service"
+    fail server-network "Lima must run one private teagramd with the mandatory edge-only CF header trust policy"
   else
-    pass postgres-pool
+    pass server-network
+  fi
+
+  if ! jq -e '
+    .services.edge.networks.backend.ipv4_address == "198.18.130.2" and
+    ([.services | to_entries[] | select(.value.networks.backend.ipv4_address? == "198.18.130.2") | .key]
+      == ["edge"]) and
+    ([.services.edge.networks | keys[]] | sort == ["backend", "edge"]) and
+    ([.services.cloudflared.networks | keys[]] == ["edge"])
+  ' <<<"$CONFIG_JSON" >/dev/null; then
+    fail edge-address "edge must be the only backend service at 198.18.130.2 and cloudflared must reach only edge"
+  else
+    pass edge-address
+  fi
+
+  local nofile_services
+  nofile_services=$(jq -r '.services | to_entries[] | select(.value.ulimits.nofile.soft != 1048576 or .value.ulimits.nofile.hard != 1048576) | .key' <<<"$CONFIG_JSON")
+  if [[ -n $nofile_services ]]; then
+    fail nofile-limits "soft and hard nofile must be 1048576: $(tr '\n' ' ' <<<"$nofile_services")"
+  else
+    pass nofile-limits
+  fi
+
+  local cf_header_count
+  cf_header_count=$(grep -Ec '^[[:space:]]*proxy_set_header[[:space:]]+CF-Connecting-IP[[:space:]]' \
+    "$SCRIPT_DIR/nginx.conf" || true)
+  if [[ $cf_header_count != 1 ]] || ! grep -Fq "set \$teagramd http://teagramd:2446;" "$SCRIPT_DIR/nginx.conf"; then
+    fail edge-client-address "Lima edge must set one CF-Connecting-IP header and proxy /apiws directly to teagramd"
+  else
+    pass edge-client-address
   fi
 
   local unpinned
@@ -230,7 +247,11 @@ check_config_shape() {
       if (( sum > MEMORY_BUDGET_BYTES )); then
         fail mem-limits "all services except one-shot migrate total $((sum / 1048576)) MiB, budget is 200 MiB"
       else
-        pass "mem-limits ($((sum / 1048576)) MiB of 200 MiB)"
+        if (( sum != 149 * 1024 * 1024 )); then
+          fail mem-limits "all long-running services total $((sum / 1048576)) MiB, expected 149 MiB"
+        else
+          pass "mem-limits ($((sum / 1048576)) MiB of 200 MiB)"
+        fi
       fi
     fi
   fi
@@ -374,7 +395,6 @@ check_secrets
 CONFIG_JSON=""
 if CONFIG_JSON=$(render_config) && [[ -n $CONFIG_JSON ]]; then
   pass compose-config
-  check_haproxy_config
   check_config_shape
   check_blob_cap
 else

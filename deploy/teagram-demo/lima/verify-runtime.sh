@@ -15,7 +15,7 @@ EVENT_SINCE_FILE=${TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE:-/run/teagram-demo-stack-s
 EVENT_LOG_FILE=${TEAGRAM_DEMO_TEST_OOM_EVENT_LOG:-/var/lib/teagram-demo/lima/runtime/oom-events.log}
 EVENT_MONITOR_PID_FILE=${TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE:-/run/teagram-demo-stack-oom-monitor.pid}
 EVENT_MONITOR_CONTROL=${TEAGRAM_DEMO_TEST_EVENT_MONITOR_CONTROL:-$SCRIPT_DIR/oom-event-monitor-control.py}
-LONG_RUNNING_SERVICES=(postgres teagramd haproxy edge cloudflared)
+LONG_RUNNING_SERVICES=(postgres teagramd edge cloudflared)
 ONE_SHOT_SERVICES=(migrate)
 MIN_HEADROOM_BYTES=$((2 * 1024 * 1024))
 MIN_AVAILABLE_KIB=$((100 * 1024))
@@ -39,7 +39,7 @@ if [[ $OMIT_CLOUDFLARED != 0 && $OMIT_CLOUDFLARED != 1 ]] \
   exit 1
 fi
 if [[ $OMIT_CLOUDFLARED == 1 ]]; then
-  LONG_RUNNING_SERVICES=(postgres teagramd haproxy edge)
+  LONG_RUNNING_SERVICES=(postgres teagramd edge)
 fi
 
 compose() {
@@ -62,6 +62,20 @@ run_with_runtime_deadline() {
 fail() {
   printf 'FAIL %s: %s\n' "$1" "$2"
   failures=$((failures + 1))
+}
+
+check_nofile() {
+  local service=$1 id=$2 limits
+  if ! limits=$(run_with_runtime_deadline docker inspect --format '{{json .HostConfig.Ulimits}}' "$id"); then
+    fail "$service" 'could not inspect container file-descriptor limits'
+    return
+  fi
+  if ! jq -e 'any(.[]?; .Name == "nofile" and .Soft == 1048576 and .Hard == 1048576)' \
+    <<<"$limits" >/dev/null; then
+    fail "$service" "nofile soft and hard limits must both be 1048576, got $limits"
+  else
+    printf 'PASS %s nofile_soft=1048576 nofile_hard=1048576\n' "$service"
+  fi
 }
 
 wait_for_stack_ready() {
@@ -282,6 +296,7 @@ check_service() {
     return
   fi
   id=${ids[0]}
+  check_nofile "$service" "$id"
   if ! state=$(run_with_runtime_deadline docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.HostConfig.Memory}} {{.State.Pid}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id"); then
     fail "$service" 'docker inspect failed'
     return
@@ -341,8 +356,8 @@ check_service() {
 }
 
 if ! command -v docker >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1 \
-  || ! command -v timeout >/dev/null 2>&1; then
-  fail tools 'docker, awk, and timeout are required'
+  || ! command -v jq >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; then
+  fail tools 'docker, awk, jq, and timeout are required'
 else
   if ! wait_for_stack_ready; then
     fail runtime-readiness "$READINESS_FAILURE"

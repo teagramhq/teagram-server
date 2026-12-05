@@ -319,7 +319,7 @@ with open(sys.argv[2], encoding="utf-8") as fallback_file:
     fallback = json.load(fallback_file)
 source_services = source["services"]
 fallback_services = fallback["services"]
-expected_overrides = {"postgres", "migrate", "haproxy", "edge"}
+expected_overrides = {"postgres", "migrate", "edge"}
 
 
 def image_identity(image):
@@ -358,15 +358,8 @@ then
 else
   not_ok 'Lima fallback preserves service set and memory limits'
 fi
-HAPROXY_CONFIG_DIR=$TMP_DIR/haproxy-config
 LIMA_CHECK_CONFIG=$TMP_DIR/lima-check.json
-mkdir -p "$HAPROXY_CONFIG_DIR"
-printf 'global\n' > "$HAPROXY_CONFIG_DIR/haproxy.cfg"
-jq --arg src "$HAPROXY_CONFIG_DIR" '
-  .services.haproxy.volumes |= map(
-    if .type == "bind" and .target == "/usr/local/etc/haproxy" then .source = $src else . end
-  )
-' "$LIMA_JSON" > "$LIMA_CHECK_CONFIG"
+cp -- "$LIMA_JSON" "$LIMA_CHECK_CONFIG"
 
 TAMPERED_CONFIG_DIR=$TMP_DIR/tampered-config
 mkdir -p "$TAMPERED_CONFIG_DIR"
@@ -376,10 +369,16 @@ jq '.services["qa-invite"] = (.services.migrate | .mem_limit = "1")' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/qa-invite.json"
 jq '.services.teagramd.environment.TG_PG_MAX_CONNS = "8"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/postgres-pool.json"
+jq 'del(.services.teagramd.environment.TG_CLIENT_ADDR_CF_PROXY_CIDRS)' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/missing-cf-allowlist.json"
+jq '.services.edge.networks.backend.ipv4_address = "198.18.130.4"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/edge-address.json"
+jq '.services.edge.ulimits.nofile.hard = 65536' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/nofile.json"
 jq '.services["budget-probe"] = {
   image: ("fixture@sha256:" + ("a" * 64)),
-  mem_limit: "52428800",
-  memswap_limit: "52428800"
+  mem_limit: "62914560",
+  memswap_limit: "62914560"
 }' "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/memory.json"
 jq '.services.edge.mem_limit = "3145728"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
@@ -419,9 +418,22 @@ expect 'criterion 1: outbound services use public DNS upstreams' \
   '.services.teagramd.dns == ["1.1.1.1", "1.0.0.1"] and .services.edge.dns == ["1.1.1.1", "1.0.0.1"] and .services.cloudflared.dns == ["1.1.1.1", "1.0.0.1"]'
 expect 'criterion 1: Lima teagramd has no proxy environment' \
   '[.services.teagramd.environment | keys[] | select(. == "HTTP_PROXY" or . == "HTTPS_PROXY" or . == "NO_PROXY")] | length == 0'
-expect 'criterion 1: HAProxy does not depend on an egress backend' \
-  '(.services.haproxy.depends_on | keys == ["teagramd"]) and
-    .services.haproxy.depends_on.teagramd.condition == "service_started"'
+expect 'criterion 1: Lima has no HAProxy or second server service' \
+  '([.services | keys[]] | sort == ["cloudflared", "edge", "migrate", "postgres", "teagramd"])'
+expect 'criterion 1: Lima edge config routes public WebSocket directly to teagramd' \
+  '.services.edge.entrypoint[1] == "/etc/nginx/demo/lima-nginx.conf" and
+    any(.services.edge.volumes[]; (.source | endswith("deploy/teagram-demo/lima/nginx.conf")) and .target == "/etc/nginx/demo/lima-nginx.conf")'
+expect 'criterion 1: edge is the only service at the trusted fixed backend address' \
+  '.services.edge.networks.backend.ipv4_address == "198.18.130.2" and
+    ([.services | to_entries[] | select(.value.networks.backend.ipv4_address? == "198.18.130.2") | .key] == ["edge"])'
+expect 'criterion 1: direct public websocket listener trusts only the edge peer' \
+  '.services.teagramd.environment.TG_WEBSOCKET_LISTEN_ADDR == "" and
+    .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_LISTEN_ADDR == ":2446" and
+    .services.teagramd.environment.TG_CLIENT_ADDR_TRUST == "cf-connecting-ip" and
+    .services.teagramd.environment.TG_CLIENT_ADDR_CF_PROXY_CIDRS == "198.18.130.2/32" and
+    (.services.teagramd.environment | has("TG_CLIENT_ADDR_PROXY_CIDRS") | not)'
+expect 'criterion 1: every service pins both nofile limits to 1048576' \
+  '[.services[] | select(.ulimits.nofile.soft != 1048576 or .ulimits.nofile.hard != 1048576)] | length == 0'
 expect 'criterion 1: teagramd uses the existing filtered egress network' \
   '.services.teagramd.networks.backend.ipv4_address == "198.18.130.253" and .services.teagramd.networks.egress.gw_priority == 1 and .networks.backend.internal == true and .networks.egress.ipam.config[0].subnet == "198.18.132.0/24" and .networks.egress.enable_ipv6 == false'
 expect 'criterion 1: postgres remains backend-only and teagramd remains private' \
@@ -598,9 +610,7 @@ first_start_scenario = re.search(
 if first_start_scenario is None or "run_demo_seed" in first_start_scenario.group("body"):
     raise SystemExit("the first-start gate must not run demo-seed")
 for value in (
-    "compose --profile memory-test run --rm --no-deps --pull never demo-seed",
-    "TG_CLIENT_ADDR_TRUST: socket",
-    "TG_CLIENT_ADDR_PROXY_CIDRS: \"\"",
+    'compose --profile memory-test run --name "$SEED_CONTAINER_NAME" --no-deps --pull never demo-seed',
     "activate_seed_server",
     "restore_production_server",
     "run_demo_seed initial",
@@ -611,6 +621,8 @@ for value in (
 ):
     if value not in startup:
         raise SystemExit(f"Lima reseed and idle probes omit {value}")
+if "TG_CLIENT_ADDR_PROXY_CIDRS" in startup or "TG_CLIENT_ADDR_CF_PROXY_CIDRS:" in startup:
+    raise SystemExit("Lima seed probe must not drop or replace the mandatory edge proxy allowlist")
 seed_kill = re.search(r"(?ms)^kill_seed_container\(\) \{\n(?P<body>.*?)^\}", seed_watch_source)
 seed_wait = re.search(r"(?ms)^wait_seed_container_stopped\(\) \{\n(?P<body>.*?)^\}", seed_watch_source)
 seed_watch = re.search(r"(?ms)^watch_seed_postgres\(\) \{\n(?P<body>.*?)^\}", seed_watch_source)
@@ -702,9 +714,9 @@ for name, scenario, ordered_values in (
     positions = [] if scenario is None else [scenario.group("body").find(value) for value in ordered_values]
     if scenario is None or any(position < 0 for position in positions) or positions != sorted(positions):
         raise SystemExit(f"Lima {name} probe must measure the seed-serving and restored server in order")
-haproxy = re.search(r"(?ms)^  haproxy:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", lima_compose)
-if haproxy is None or "    depends_on:\n      teagramd:\n        condition: service_started" not in haproxy.group("body"):
-    raise SystemExit("Lima HAProxy must start after teagramd to keep its startup health gate valid")
+service_names = re.findall(r"(?m)^  ([A-Za-z0-9_-]+):$", lima_compose.split("services:\n", 1)[1].split("\nvolumes:", 1)[0])
+if sorted(service_names) != ["cloudflared", "edge", "migrate", "postgres", "teagramd"]:
+    raise SystemExit("Lima Compose must render exactly postgres, migrate, teagramd, edge, and cloudflared")
 key_volume_check = startup.split("verify_key_volume() {", 1)[1].split("\n}", 1)[0]
 if "--user 65532:65532" not in key_volume_check:
     raise SystemExit("Lima key-volume metadata must be checked as its owning runtime user")
@@ -744,13 +756,13 @@ if re.search(
 ):
     raise SystemExit("CI Compose test job must not rerun the recorded 49 MiB seed diagnostic on every PR")
 step = re.search(
-    r"(?ms)^      - name: Verify Lima startup and reseed memory headroom\n"
+    r"(?ms)^      - name: Verify Lima startup, reseed, and nofile 1048576\n"
     r"(?P<body>.*?)(?=^      - name: |\Z)",
     job_body,
 )
 if step is None or "bash deploy/teagram-demo/lima/test-startup-memory.sh --reseed" not in step.group("body"):
     raise SystemExit("CI Compose test job must run the full-stack Lima startup and reseed memory checks")
-if job_body.find("name: Build image") > job_body.find("name: Verify Lima startup and reseed memory headroom"):
+if job_body.find("name: Build image") > job_body.find("name: Verify Lima startup, reseed, and nofile 1048576"):
     raise SystemExit("Lima full-stack memory check must reuse the image built in test-compose")
 if "timeout-minutes: 45" not in step.group("body") or "timeout-minutes: 75" not in job_body:
     raise SystemExit("Lima startup and reseed need a 45-minute step and a 75-minute Compose job budget")
@@ -772,9 +784,13 @@ for value in (
 ):
     if value not in soak_workflow:
         raise SystemExit(f"Lima one-hour dispatch workflow omits {value}")
-for service in ("postgres", "teagramd", "haproxy", "edge", "cloudflared"):
+for service in ("postgres", "teagramd", "edge", "cloudflared"):
     if service not in runtime:
         raise SystemExit(f"Lima runtime memory verification omits {service}")
+if "nofile_soft=1048576" not in startup or "nofile_hard=1048576" not in startup:
+    raise SystemExit("Lima startup memory report must state both nofile limits")
+if "check_nofile" not in runtime or "nofile soft and hard limits must both be 1048576" not in runtime:
+    raise SystemExit("Lima runtime verification must inspect every container's nofile limits")
 if "ONE_SHOT_SERVICES=(migrate)" not in runtime:
     raise SystemExit("Lima runtime memory verification omits the migration one-shot service")
 if "TEAGRAM_DEMO_COMPOSE_PROJECT_NAME" not in runtime or "TEAGRAM_DEMO_MEMORY_SCENARIO" not in runtime:
@@ -1568,6 +1584,10 @@ if [[ ${1:-} == inspect ]]; then
   format=${3:-}
   id=${!#}
   service=${id#container-}
+  if [[ $format == *'.HostConfig.Ulimits'* ]]; then
+    printf '[{"Name":"nofile","Hard":1048576,"Soft":1048576}]\n'
+    exit 0
+  fi
   if [[ $format == *'.State.Pid'* ]]; then
     status=running
     exit_code=0
@@ -1576,7 +1596,6 @@ if [[ ${1:-} == inspect ]]; then
     case "$service" in
       postgres) limit=71303168; pid=41001 ;;
       teagramd) limit=49283072; pid=41002 ;;
-      haproxy) limit=20971520; pid=41004 ;;
       edge) limit=6291456; pid=41005 ;;
       cloudflared) limit=29360128; pid=41006 ;;
       migrate) status=exited; limit=134217728; pid=0; health=none ;;
@@ -1620,11 +1639,11 @@ if [[ ${1:-} == inspect ]]; then
   fi
 
   case "$service" in
-    haproxy) limit=20971520 ;;
+    edge) limit=6291456 ;;
     *) printf 'unexpected service: %s\n' "$service" >&2; exit 64 ;;
   esac
   oom_killed=false
-  if [[ $scenario == startup-oom-killed && $service == haproxy ]]; then
+  if [[ $scenario == startup-oom-killed && $service == edge ]]; then
     oom_killed=true
   fi
   printf 'running true %s %s\n' "$oom_killed" "$limit"
@@ -1635,13 +1654,13 @@ if [[ ${1:-} == exec ]]; then
   id=${2:-}
   service=${id#container-}
   case "$service" in
-    haproxy) limit=20971520; peak=5242880 ;;
+    edge) limit=6291456; peak=1572864 ;;
     *) printf 'unexpected service exec: %s\n' "$service" >&2; exit 64 ;;
   esac
   oom_kill=0
-  if [[ $scenario == startup-oom-kill && $service == haproxy ]]; then
+  if [[ $scenario == startup-oom-kill && $service == edge ]]; then
     oom_kill=1
-  elif [[ $scenario == startup-low-headroom && $service == haproxy ]]; then
+  elif [[ $scenario == startup-low-headroom && $service == edge ]]; then
     peak=$((limit - 2097151))
   fi
   printf '%s %s\n' "$peak" "$oom_kill"
@@ -1797,7 +1816,6 @@ runtime_pid() {
   case "$1" in
     postgres) printf '41001\n' ;;
     teagramd) printf '41002\n' ;;
-    haproxy) printf '41004\n' ;;
     edge) printf '41005\n' ;;
     cloudflared) printf '41006\n' ;;
     *) return 1 ;;
@@ -1806,12 +1824,11 @@ runtime_pid() {
 
 prepare_runtime_memory_fixture() {
   local scenario=$1 available_kib=$2 service pid limit cgroup_limit peak oom_kill anon kernel shmem
-  for service in postgres teagramd haproxy edge cloudflared; do
+  for service in postgres teagramd edge cloudflared; do
     pid=$(runtime_pid "$service")
     case "$service" in
       postgres) limit=71303168 ;;
       teagramd) limit=49283072 ;;
-      haproxy) limit=20971520 ;;
       edge) limit=6291456 ;;
       cloudflared) limit=29360128 ;;
     esac
@@ -1824,13 +1841,13 @@ prepare_runtime_memory_fixture() {
     kernel=$((limit / 8))
     shmem=$((limit / 16))
     oom_kill=0
-    if [[ $scenario == runtime-oom-kill && $service == haproxy ]]; then
+    if [[ $scenario == runtime-oom-kill && $service == edge ]]; then
       oom_kill=1
     elif [[ $scenario == runtime-transient-peak-overshoot && $service == postgres ]]; then
       peak=$((limit + 4096))
     elif [[ $scenario == runtime-low-headroom && $service == edge ]]; then
       anon=$((limit - 2097151 - kernel - shmem))
-    elif [[ $scenario == runtime-cache-filled-peak && ( $service == postgres || $service == haproxy ) ]]; then
+    elif [[ $scenario == runtime-cache-filled-peak && $service == postgres ]]; then
       peak=$limit
     fi
     mkdir -p "$RUNTIME_PROC_ROOT/$pid" "$RUNTIME_CGROUP_ROOT/lima-test/$service"
@@ -2191,7 +2208,7 @@ run_verify_runtime_case runtime-event-monitor-stale 'FAIL startup-oom-events: ev
 run_verify_runtime_case runtime-event-monitor-dead 'FAIL startup-oom-events: event monitor identity is not live'
 run_verify_runtime_case runtime-stalled-final-inspection 'FAIL teagramd: docker inspect failed' 200000 5
 run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
-run_verify_runtime_case runtime-oom-kill 'FAIL haproxy: memory cgroup reports oom_kill=1'
+run_verify_runtime_case runtime-oom-kill 'FAIL edge: memory cgroup reports oom_kill=1'
 run_verify_runtime_case runtime-cgroup-limit-mismatch 'FAIL edge: cgroup limit=6291455 bytes does not match Compose limit=6291456 bytes'
 run_verify_runtime_case runtime-transient-peak-overshoot ''
 run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
@@ -2231,10 +2248,10 @@ expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
   '[.services[] | select((.mem_limit | tonumber) < 6291456 or (.memswap_limit | tonumber) < 6291456)] | length == 0'
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
-expect 'criterion 2: service limits total 169 MiB within the 200 MiB budget' \
-  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 169 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "71303168" and .services.teagramd.mem_limit == "49283072" and .services.cloudflared.mem_limit == "29360128" and .services.haproxy.mem_limit == "20971520" and .services.edge.mem_limit == "6291456"'
+expect 'criterion 2: service limits total 149 MiB within the 200 MiB budget' \
+  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 149 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "71303168" and .services.teagramd.mem_limit == "49283072" and .services.cloudflared.mem_limit == "29360128" and .services.edge.mem_limit == "6291456"'
 expect 'criterion 2: only the single server pool is capped at three' \
-  '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and (.services | has("teagramd-next") | not)'
+  '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and ([.services | keys[]] | sort == ["cloudflared", "edge", "migrate", "postgres", "teagramd"])'
 expect 'criterion 2: server has a 47 MiB limit and 17 MiB Go memory limit' \
   '(.services.teagramd.mem_limit | tonumber) == 49283072 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
 PROBE_GOMEMLIMIT=$(sed -n 's/^LIMA_GOMEMLIMIT=//p' "$REPO_ROOT/.github/scripts/test-lima-server-memory.sh")
@@ -2258,13 +2275,13 @@ expect 'criterion 2: lima has no tailnet edge listener or origin' \
 expect 'criterion 2: lima does not mount a tailnet Nginx configuration' \
   '[.services[] | .volumes[]? | select(.source | endswith("nginx-tailnet.conf"))] | length == 0'
 
-python3 - "$SCRIPT_DIR/../nginx-config/nginx.conf" "$SCRIPT_DIR/../nginx-tailnet.conf" <<'PY'
+python3 - "$SCRIPT_DIR/nginx.conf" "$SCRIPT_DIR/../nginx-tailnet.conf" <<'PY'
 import re
 import sys
 from pathlib import Path
 
 public_nginx_path = Path(sys.argv[1]).resolve()
-config_root = public_nginx_path.parent
+config_roots = [public_nginx_path.parent, (public_nginx_path.parent / "../nginx-config").resolve()]
 tailnet_nginx = Path(sys.argv[2]).read_text(encoding="utf-8")
 
 
@@ -2280,7 +2297,11 @@ def expand_demo_includes(path: Path, active: tuple[Path, ...] = ()) -> str:
         if not include.startswith(prefix):
             return match.group(0)
         local_include = include[len(prefix):]
-        matches = sorted(config_root.glob(local_include))
+        matches = sorted(
+            path
+            for root in config_roots
+            for path in root.glob(local_include)
+        )
         if not matches:
             raise SystemExit(f"Lima Nginx include is missing: {include}")
         return "\n".join(expand_demo_includes(item, (*active, path)) for item in matches)
@@ -2303,6 +2324,10 @@ cf_sources = re.findall(
 )
 if cf_sources != ["$http_cf_connecting_ip"]:
     raise SystemExit("Lima Nginx must forward only Cloudflare's CF-Connecting-IP header")
+if "set $teagramd http://teagramd:2446;" not in public_nginx:
+    raise SystemExit("Lima Nginx must proxy the public WebSocket directly to teagramd")
+if "set $health_endpoint http://teagramd:2446/.well-known/teagramd/client;" not in public_nginx:
+    raise SystemExit("Lima edge health must verify the public teagramd listener")
 if re.search(r"^\s*(?:real_ip_header|set_real_ip_from)\b", public_nginx, flags=re.MULTILINE):
     raise SystemExit("Lima Nginx must not configure real-IP header trust")
 if "set_real_ip_from 198.18.134.1/32;" not in tailnet_nginx or "real_ip_header X-Forwarded-For;" not in tailnet_nginx:
@@ -2314,8 +2339,8 @@ PY
 expect 'criterion 3: teagramd binds the capped blob directory' \
   '.services.teagramd.volumes | any(.type == "bind" and .source == "/srv/teagram-demo-blobs/data" and .target == "/var/lib/teagramd-blobs" and .bind.create_host_path == false)'
 # shellcheck disable=SC2016 # jq variables are intentional literals.
-expect 'container-writable proxy runtime binds are outside the checkout' \
-  '. as $config | (all(["haproxy", "edge"][]; . as $service | [$config.services[$service].volumes[] | select(.target == "/tmp")] as $mounts | ($mounts | length) == 1 and $mounts[0].type == "bind" and ($mounts[0].read_only // false) == false and $mounts[0].bind.create_host_path == false and ($mounts[0].source | startswith("/var/lib/teagram-demo/lima/runtime/tmp/")))) and ([$config.services.haproxy.volumes[] | select(.target == "/run/haproxy" and .type == "bind" and .read_only != true and .bind.create_host_path == false and .source == "/var/lib/teagram-demo/lima/runtime/haproxy-run")] | length) == 1'
+expect 'container-writable edge runtime bind is outside the checkout' \
+  '([.services.edge.volumes[] | select(.target == "/tmp" and .type == "bind" and .read_only != true and .bind.create_host_path == false and .source == "/var/lib/teagram-demo/lima/runtime/tmp/edge")] | length) == 1'
 
 # Criterion 4: subnets and gateways match the firewall policy.
 expect 'criterion 4: fixed subnets and gateway addresses match the firewall policy' \
@@ -2330,11 +2355,11 @@ else
   not_ok 'postgres config: shared_buffers at most 8 MB, max_connections at most 32'
 fi
 
-# A second server is never rendered beside the running service on lima.
-if jq -e '(.services | has("teagramd-next") | not)' "$LIMA_JSON" >/dev/null; then
-  ok 'lima Compose contains no second teagramd service'
+# Lima's sole server has no candidate slot beside it.
+if jq -e '([.services | keys[]] | sort == ["cloudflared", "edge", "migrate", "postgres", "teagramd"])' "$LIMA_JSON" >/dev/null; then
+  ok 'lima Compose contains one teagramd service and no HAProxy'
 else
-  not_ok 'lima Compose contains no second teagramd service'
+  not_ok 'lima Compose contains one teagramd service and no HAProxy'
 fi
 
 # Every rendered-config guard must reject a deliberately tampered
@@ -2342,9 +2367,12 @@ fi
 assert_config_failure 'check.sh rejects a tag-only image' 'FAIL image-digests:' "$TAMPERED_CONFIG_DIR/digest.json"
 assert_config_failure 'check.sh rejects a build key' 'FAIL config-build:' "$TAMPERED_CONFIG_DIR/build.json"
 assert_config_failure 'check.sh rejects qa-invite' 'FAIL config-qa-invite:' "$TAMPERED_CONFIG_DIR/qa-invite.json"
-assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL postgres-pool:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
+assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL server-network:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
+assert_config_failure 'check.sh rejects a missing CF proxy allowlist' 'FAIL server-network:' "$TAMPERED_CONFIG_DIR/missing-cf-allowlist.json"
+assert_config_failure 'check.sh rejects a changed fixed edge address' 'FAIL edge-address:' "$TAMPERED_CONFIG_DIR/edge-address.json"
+assert_config_failure 'check.sh rejects a lowered nofile limit' 'FAIL nofile-limits:' "$TAMPERED_CONFIG_DIR/nofile.json"
 assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
-  'FAIL mem-limits: all services except one-shot migrate total 219 MiB, budget is 200 MiB' \
+  'FAIL mem-limits: all services except one-shot migrate total 209 MiB, budget is 200 MiB' \
   "$TAMPERED_CONFIG_DIR/memory.json"
 assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
@@ -2387,7 +2415,7 @@ done
 # single-server settings.
 ROOT_JSON=$TMP_DIR/root.json
 compose -f "$ROOT_COMPOSE" --project-name teagram-demo --profile demo config --format json > "$ROOT_JSON"
-for service in postgres migrate haproxy edge; do
+for service in postgres migrate edge; do
   if [[ "$(jq -r --arg s "$service" '.services[$s].image' "$ROOT_JSON")" \
     == "$(jq -r --arg s "$service" '.services[$s].image' "$LIMA_JSON")" ]]; then
     ok "image parity with charlie: $service"
@@ -2395,8 +2423,8 @@ for service in postgres migrate haproxy edge; do
     not_ok "image parity with charlie: $service"
   fi
 done
-if diff <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT)' "$ROOT_JSON") \
-  <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT)' "$LIMA_JSON") >/dev/null; then
+if diff <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT, .TG_WEBSOCKET_LISTEN_ADDR, .TG_WEBSOCKET_ALLOWED_ORIGINS, .TG_PUBLIC_WEBSOCKET_LISTEN_ADDR, .TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR, .TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS, .TG_CLIENT_ADDR_TRUST, .TG_CLIENT_ADDR_PROXY_CIDRS, .TG_CLIENT_ADDR_CF_PROXY_CIDRS)' "$ROOT_JSON") \
+  <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT, .TG_WEBSOCKET_LISTEN_ADDR, .TG_WEBSOCKET_ALLOWED_ORIGINS, .TG_PUBLIC_WEBSOCKET_LISTEN_ADDR, .TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR, .TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS, .TG_CLIENT_ADDR_TRUST, .TG_CLIENT_ADDR_PROXY_CIDRS, .TG_CLIENT_ADDR_CF_PROXY_CIDRS)' "$LIMA_JSON") >/dev/null; then
   ok 'teagramd environment matches the charlie file apart from lima-specific settings'
 else
   not_ok 'teagramd environment matches the charlie file apart from lima-specific settings'
@@ -2636,17 +2664,17 @@ else
   not_ok 'check.sh rejects an unmounted blob cap'
   cat "$CHECK_OUT" >&2
 fi
-for name in env-file secret-files tunnel-token compose-config haproxy-config config-build config-qa-invite edge-health-bind postgres-pool image-digests mem-limits subnets; do
+for name in env-file secret-files tunnel-token compose-config config-build config-qa-invite edge-health-bind server-network edge-address nofile-limits edge-client-address image-digests mem-limits subnets; do
   if grep -q "^PASS $name" "$CHECK_OUT"; then
     ok "check.sh passes $name on the fixture"
   else
     not_ok "check.sh passes $name on the fixture"
   fi
 done
-if grep -q '^PASS mem-limits (169 MiB of 200 MiB)$' "$CHECK_OUT"; then
-  ok 'check.sh reports the Lima memory total after removing Squid'
+if grep -q '^PASS mem-limits (149 MiB of 200 MiB)$' "$CHECK_OUT"; then
+  ok 'check.sh reports the Lima memory total after removing HAProxy'
 else
-  not_ok 'check.sh reports the Lima memory total after removing Squid'
+  not_ok 'check.sh reports the Lima memory total after removing HAProxy'
 fi
 if grep -qF -- "$PASSWORD_FIXTURE" "$CHECK_OUT" || grep -qF -- "fixture-tunnel-token" "$CHECK_OUT"; then
   not_ok 'check.sh prints no secret values'
@@ -2661,29 +2689,12 @@ BLOB_MOUNT_CONFIG=$TMP_DIR/blob-mount-config.json
 jq --arg src "$BLOB_MOUNT_FIXTURE/data" \
   '.services.teagramd.volumes |= map(if .type == "bind" and .target == "/var/lib/teagramd-blobs" then .source = $src else . end)' \
   "$LIMA_CHECK_CONFIG" > "$BLOB_MOUNT_CONFIG"
-rm -f -- "$HAPROXY_CONFIG_DIR/haproxy.cfg"
-: > "$STATFS_LOG"
-set +e
-run_check "" 0 "$BLOB_MOUNT_CONFIG" "" "" 0 "$ENV_FILE" "$BLOB_MOUNT_FIXTURE" 1 > "$CHECK_OUT" 2>&1
-check_status=$?
-set -e
-if ((check_status == 1)) \
-  && grep -qx "FAIL haproxy-config: rendered config is missing or unsafe: $HAPROXY_CONFIG_DIR/haproxy.cfg" "$CHECK_OUT" \
-  && grep -qx 'would_reject (1 failing)' "$CHECK_OUT"; then
-  ok 'check.sh rejects a missing rendered HAProxy config'
-else
-  not_ok 'check.sh rejects a missing rendered HAProxy config'
-  cat "$CHECK_OUT" >&2
-fi
-
-printf 'global\n' > "$HAPROXY_CONFIG_DIR/haproxy.cfg"
 : > "$STATFS_LOG"
 set +e
 run_check "" 0 "$BLOB_MOUNT_CONFIG" "" "" 0 "$ENV_FILE" "$BLOB_MOUNT_FIXTURE" 1 > "$CHECK_OUT" 2>&1
 check_status=$?
 set -e
 if ((check_status == 0)) \
-  && grep -qx 'PASS haproxy-config' "$CHECK_OUT" \
   && grep -qx 'PASS blob-cap' "$CHECK_OUT" \
   && grep -qx 'would_apply' "$CHECK_OUT" \
   && grep -qx "$BLOB_MOUNT_FIXTURE 983040 4096" "$STATFS_LOG"; then
