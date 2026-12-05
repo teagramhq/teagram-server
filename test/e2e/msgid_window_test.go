@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -120,16 +121,19 @@ func (s *msgIDWindowServer) invoke(ctx context.Context, offset time.Duration) (*
 // TestSkewedClientMsgIDIsRefusedUnexecuted proves a client whose clock puts its
 // msg_ids outside the server's time window gets bad_msg_notification 16 or 17
 // and has nothing executed, while a client on the server's time is served.
+// gotd v0.166 answers "msg_id too high" by failing its session so the request
+// can be resent in a new one; Run then reports either the notification text or
+// the session failure, whichever the client observes first.
 func TestSkewedClientMsgIDIsRefusedUnexecuted(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name   string
 		offset time.Duration
-		want   string
+		want   []string
 	}{
-		{name: "behind", offset: -10 * time.Minute, want: "msg_id too low"},
-		{name: "ahead", offset: 2 * time.Minute, want: "msg_id too high"},
+		{name: "behind", offset: -10 * time.Minute, want: []string{"msg_id too low"}},
+		{name: "ahead", offset: 2 * time.Minute, want: []string{"msg_id too high", "server session failed"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -137,8 +141,9 @@ func TestSkewedClientMsgIDIsRefusedUnexecuted(t *testing.T) {
 			defer cancel()
 			s := startMsgIDWindowServer(t, ctx)
 
-			if _, err := s.invoke(ctx, tc.offset); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("skewed client invoke = %v, want %q", err, tc.want)
+			_, err := s.invoke(ctx, tc.offset)
+			if err == nil || !slices.ContainsFunc(tc.want, func(w string) bool { return strings.Contains(err.Error(), w) }) {
+				t.Fatalf("skewed client invoke = %v, want one of %q", err, tc.want)
 			}
 			if n := s.executed.Load(); n != 0 {
 				t.Fatalf("server executed %d requests from the skewed client, want none", n)
