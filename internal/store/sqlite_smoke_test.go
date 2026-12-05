@@ -599,19 +599,21 @@ func TestSQLiteCancellationAfterSavepointReleaseDoesNotAbortBatch(t *testing.T) 
 		tx  NotifyingTx
 		err error
 	}
-	beginPending := func() <-chan beginResult {
+	beginPending := func(beginCtx context.Context) <-chan beginResult {
 		result := make(chan beginResult, 1)
 		go func() {
-			tx, err := store.begin(ctx)
+			tx, err := store.begin(beginCtx)
 			result <- beginResult{tx: tx, err: err}
 		}()
 		return result
 	}
-	secondResult := beginPending()
+	secondQueued := make(chan struct{})
+	secondCtx := sqlite.WithWriteQueueObserver(ctx, func() { close(secondQueued) })
+	secondResult := beginPending(secondCtx)
 	select {
-	case <-pool.begin:
+	case <-secondQueued:
 	case <-time.After(time.Second):
-		t.Fatal("middle caller did not reach the SQLite writer queue")
+		t.Fatal("middle caller was not admitted to the SQLite writer queue")
 	}
 	firstCommit := make(chan error, 1)
 	go func() { firstCommit <- first.Commit(ctx) }()
@@ -631,7 +633,14 @@ func TestSQLiteCancellationAfterSavepointReleaseDoesNotAbortBatch(t *testing.T) 
 		t.Fatalf("take middle caller transaction lock = %t, %v; want acquired", acquired, err)
 	}
 
-	thirdResult := beginPending()
+	thirdQueued := make(chan struct{})
+	thirdCtx := sqlite.WithWriteQueueObserver(ctx, func() { close(thirdQueued) })
+	thirdResult := beginPending(thirdCtx)
+	select {
+	case <-thirdQueued:
+	case <-time.After(time.Second):
+		t.Fatal("third caller was not admitted to the SQLite writer queue")
+	}
 	commitCtx, cancelCommit := context.WithCancel(ctx)
 	defer cancelCommit()
 	secondCommit := make(chan error, 1)

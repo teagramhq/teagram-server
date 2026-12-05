@@ -22,6 +22,17 @@ var ErrNestedWrite = errors.New("sqlite: a write cannot be queued from inside a 
 var ErrRowsOpen = errors.New("sqlite: close query rows before issuing another command")
 
 type writeContextKey struct{}
+type writeQueueObserverKey struct{}
+
+// WithWriteQueueObserver attaches a callback that runs after a write caller is
+// admitted to the grouped-writer queue. The callback runs in the enqueueing
+// goroutine and should be nonblocking. It is not called if enqueueing fails.
+func WithWriteQueueObserver(ctx context.Context, observer func()) context.Context {
+	if ctx == nil || observer == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, writeQueueObserverKey{}, observer)
+}
 
 type writeContextScope struct {
 	active atomic.Bool
@@ -145,6 +156,9 @@ func (group *groupedWrite) begin(ctx context.Context) (*groupedTx, error) {
 	})
 	select {
 	case group.queue <- tx:
+		if observer, ok := ctx.Value(writeQueueObserverKey{}).(func()); ok {
+			observer()
+		}
 	case <-ctx.Done():
 		tx.markFinished()
 		return nil, ctx.Err()
