@@ -810,10 +810,12 @@ Tracked so shortcuts don't rot into "later means never".
   key with `PRIVACY_KEY_INVALID`. Any change that adds a phone exposure path or
   a gate for an `allowAll` key must update the key table in the same PR.
 
-- **Status privacy settings.** Any account sharing a non-deleted 1:1 dialog can see any other
-  account's live status. The Telegram hide-online-status controls (hide-all,
-  hide-from-non-contacts) are deferred pending a contacts and block-list model; the fan-out target
-  set has no membership boundary to gate on until one exists. — M9
+- **Status privacy settings.** The stored `statusTimestamp` rule is enforced for live and last-seen
+  status, including status pushes: `everybody`, `contacts`, and `nobody` base rules, per-user
+  allow/disallow exceptions, and block state. Viewers without exact access receive coarse time
+  buckets; viewers blocked by the owner receive an empty status. Other Telegram rule variants for
+  chat participants, close friends, premium, and bots remain unsupported and return
+  `PRIVACY_VALUE_INVALID`. — M9
 - **Cross-replica status delivery in the E2E gate.** The M9 E2E status tests run single-process;
   cross-replica delivery is covered by the existing `LISTEN`/`NOTIFY` architecture but is not gated
   against a two-replica topology. — M9

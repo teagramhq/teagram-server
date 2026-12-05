@@ -121,8 +121,8 @@ func TestPrivacyMethodsRejectUnknownOrMissingKeys(t *testing.T) {
 	}{
 		{name: "get unknown", methodID: tg.AccountGetPrivacyRequestTypeID, get: true, unknown: true, wantErr: errPrivacyKeyInvalid},
 		{name: "set unknown", methodID: tg.AccountSetPrivacyRequestTypeID, unknown: true, wantErr: errPrivacyKeyInvalid},
-		{name: "get missing", methodID: tg.AccountGetPrivacyRequestTypeID, get: true, wantErr: errMethodNotImpl},
-		{name: "set missing", methodID: tg.AccountSetPrivacyRequestTypeID, wantErr: errMethodNotImpl},
+		{name: "get missing", methodID: tg.AccountGetPrivacyRequestTypeID, get: true, wantErr: errPrivacyKeyInvalid},
+		{name: "set missing", methodID: tg.AccountSetPrivacyRequestTypeID, wantErr: errPrivacyKeyInvalid},
 	}
 	h := testHandlers(nil)
 	for _, tt := range tests {
@@ -164,6 +164,24 @@ func TestSetPrivacyUnknownRuleConstructorReturnsMethodNotImplemented(t *testing.
 	}
 	if !errors.Is(err, errMethodNotImpl) {
 		t.Fatalf("account.setPrivacy error = %v, want %v", err, errMethodNotImpl)
+	}
+}
+
+func TestSetPrivacyRejectsReadOnlyKeyBeforeDecodingRules(t *testing.T) {
+	t.Parallel()
+	body := &bin.Buffer{}
+	body.PutID(tg.AccountSetPrivacyRequestTypeID)
+	body.PutID(tg.InputPrivacyKeyProfilePhotoTypeID)
+	body.PutVectorHeader(1)
+	body.PutID(0xdeadbeef)
+
+	_, err := testHandlers(nil).handleSetPrivacy(&mtproto.Request{
+		Ctx:    context.Background(),
+		UserID: 1,
+		Buf:    body,
+	})
+	if !errors.Is(err, errPrivacyKeyInvalid) {
+		t.Fatalf("account.setPrivacy with read-only key and unknown rule = %v, want %v", err, errPrivacyKeyInvalid)
 	}
 }
 
