@@ -29,7 +29,6 @@ DEPLOY_COMMITTED=0
 HISTORY_READY=0
 ACTIVE_RELEASE_UPDATED=0
 POST_COMMIT_RETENTION_FAILED=0
-LEGACY_SQUID_CLEANUP_ATTEMPTED=0
 
 lima_preflight() {
   python3 "$SCRIPT_DIR/../update-fragment-link-host.py" "$ENV_FILE" >/dev/null ||
@@ -49,7 +48,6 @@ lima_apply_egress_isolation() {
 }
 
 lima_cleanup_legacy_squid() {
-  LEGACY_SQUID_CLEANUP_ATTEMPTED=1
   if ! "$SCRIPT_DIR/install-egress-isolation.sh" cleanup-legacy-squid; then
     demo_fail 'lima egress isolation and legacy Squid cleanup failed'
     return 1

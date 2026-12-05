@@ -674,6 +674,7 @@ printf 'TG_RSA_KEY_FINGERPRINT=%s\n' "$EXPECTED_FINGERPRINT" >> "$CASE_ENV"
 mkdir -p "$CASE_ROOT/blob-mount/data"
 sed -i "s#/srv/teagram-demo-blobs/data#$CASE_ROOT/blob-mount/data#" \
   "$TEST_SCRIPT_DIR/lima/compose.yaml"
+[[ ! -e "$TEST_REPO/.state/teagram-demo" && ! -L "$TEST_REPO/.state/teagram-demo" ]]
 if ! env PATH="$MOCK_BIN:$PATH" TEAGRAM_DEMO_LIMA_ENV_FILE="$CASE_ENV" \
   TEAGRAM_DEMO_SECRETS_DIR="$CASE_ROOT/secrets" \
   DEMO_DEPLOY_TARGET=charlie \
@@ -686,6 +687,8 @@ if ! env PATH="$MOCK_BIN:$PATH" TEAGRAM_DEMO_LIMA_ENV_FILE="$CASE_ENV" \
   printf 'Lima runtime preparation failed\n' >&2
   exit 1
 fi
+[[ -d "$TEST_REPO/.state/teagram-demo" && ! -L "$TEST_REPO/.state/teagram-demo" ]]
+[[ "$(stat -c '%u:%a' "$TEST_REPO/.state/teagram-demo")" == '0:755' ]]
 [[ -s "$TEST_REPO/.state/teagram-demo/haproxy-config/haproxy.cfg" ]]
 [[ ! -e "$TEST_REPO/.state/teagram-demo/haproxy-run" &&
   ! -L "$TEST_REPO/.state/teagram-demo/haproxy-run" ]]

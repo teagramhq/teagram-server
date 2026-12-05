@@ -646,6 +646,9 @@ if (( PREPARE_RUNTIME_MODE == 1 )); then
   MODE_HELPER="$DEMO_SCRIPT_DIR/blob-mode/blob-mode-state.py"
   MODE_FILE="$DEMO_AUTHORITY_DIR/mode.json"
   JOURNAL_DIR="$DEMO_AUTHORITY_DIR/journal"
+  [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" ]] ||
+    demo_fail 'demo state path must not be a symlink'
+  install -d -o root -g root -m 0755 "$DEMO_STATE_DIR"
   if [[ ! -e "$MODE_FILE" && ! -L "$MODE_FILE" &&
     ( -e "$JOURNAL_DIR" || -L "$JOURNAL_DIR" ) ]]; then
     demo_fail 'blob-mode journal exists without mode.json; preserve state and reconcile it before retrying'

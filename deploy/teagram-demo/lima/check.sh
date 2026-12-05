@@ -212,7 +212,7 @@ check_config_shape() {
   local cf_header_count
   cf_header_count=$(grep -Ec '^[[:space:]]*proxy_set_header[[:space:]]+CF-Connecting-IP[[:space:]]' \
     "$SCRIPT_DIR/nginx.conf" || true)
-  if [[ $cf_header_count != 1 ]] || ! grep -Eq 'set \$teagramd http://teagramd:2446;' "$SCRIPT_DIR/nginx.conf"; then
+  if [[ $cf_header_count != 1 ]] || ! grep -Fq "set \$teagramd http://teagramd:2446;" "$SCRIPT_DIR/nginx.conf"; then
     fail edge-client-address "Lima edge must set one CF-Connecting-IP header and proxy /apiws directly to teagramd"
   else
     pass edge-client-address
