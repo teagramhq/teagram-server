@@ -120,6 +120,69 @@ func (q *Queries) ChannelPostSummaryUnavailableChannels(ctx context.Context) (in
 	return column_1, err
 }
 
+const channelPostUnreadSuffixCounts = `-- name: ChannelPostUnreadSuffixCounts :one
+WITH member AS (
+    SELECT user_id
+    FROM channel_participants
+    WHERE channel_id = ?1
+      AND user_id = ?2
+      AND (banned_until IS NULL OR banned_until <= sqlite_now_unix_micros())
+)
+SELECT EXISTS (SELECT 1 FROM member) AS entitled,
+       EXISTS (SELECT 1 FROM member) AS status_exists,
+       CASE WHEN EXISTS (SELECT 1 FROM member) THEN 1 ELSE 0 END AS summary_version,
+       EXISTS (SELECT 1 FROM member) AS summary_ready,
+       COALESCE((
+           SELECT count(*)
+           FROM channel_messages cm
+           WHERE cm.channel_id = ?1
+             AND cm.local_id > ?3
+             AND cm.deleted = false AND cm.action_type = 0
+             AND EXISTS (SELECT 1 FROM member)
+       ), 0) AS total_live,
+       COALESCE((
+           SELECT count(*)
+           FROM channel_messages cm
+           JOIN member ON member.user_id = cm.from_id
+           WHERE cm.channel_id = ?1
+             AND cm.local_id > ?3
+             AND cm.deleted = false AND cm.action_type = 0
+       ), 0) AS author_live;
+`
+
+type ChannelPostUnreadSuffixCountsParams struct {
+	ChannelID int64
+	ViewerID  int64
+	Marker    int64
+}
+
+type ChannelPostUnreadSuffixCountsRow struct {
+	Entitled     bool
+	StatusExists bool
+	Version      int16
+	Ready        bool
+	TotalLive    int64
+	AuthorLive   int64
+}
+
+// Membership and readiness share this statement snapshot with the two exact
+// suffix sums. Author scope comes only from the joined participant row.
+// Each suffix has at most 63 keys, so the two correlated PK lookups are bounded
+// at 126 equality probes and do not visit channel_messages.
+func (q *Queries) ChannelPostUnreadSuffixCounts(ctx context.Context, arg ChannelPostUnreadSuffixCountsParams) (ChannelPostUnreadSuffixCountsRow, error) {
+	row := q.db.QueryRowContext(ctx, channelPostUnreadSuffixCounts, arg.ChannelID, arg.ViewerID, arg.Marker)
+	var i ChannelPostUnreadSuffixCountsRow
+	err := row.Scan(
+		&i.Entitled,
+		&i.StatusExists,
+		&i.Version,
+		&i.Ready,
+		&i.TotalLive,
+		&i.AuthorLive,
+	)
+	return i, err
+}
+
 const channelReadMarkerForMember = `-- name: ChannelReadMarkerForMember :one
 SELECT CAST(COALESCE(read_state.read_max_id, 0) AS INTEGER) AS read_max_id
 FROM channel_participants AS participant

@@ -68,3 +68,35 @@ func (q *Queries) SweepExpiredSRPChallenges(ctx context.Context, lim int32) (int
 	}
 	return result.RowsAffected()
 }
+
+const upsertSRPChallenge = `-- name: UpsertSRPChallenge :exec
+INSERT INTO srp_challenges (srp_id, auth_key_id, user_id, b_secret, b_public, expires_at)
+VALUES (?1, ?2, ?3, ?4, ?5,
+        sqlite_now_unix_micros() + ?6)
+ON CONFLICT (auth_key_id, user_id) DO UPDATE
+SET srp_id = excluded.srp_id,
+    b_secret = excluded.b_secret,
+    b_public = excluded.b_public,
+    expires_at = excluded.expires_at;
+`
+
+type UpsertSRPChallengeParams struct {
+	SrpID     int64
+	AuthKeyID int64
+	UserID    int64
+	BSecret   []byte
+	BPublic   []byte
+	TtlUs     int64
+}
+
+func (q *Queries) UpsertSRPChallenge(ctx context.Context, arg UpsertSRPChallengeParams) error {
+	_, err := q.db.ExecContext(ctx, upsertSRPChallenge,
+		arg.SrpID,
+		arg.AuthKeyID,
+		arg.UserID,
+		arg.BSecret,
+		arg.BPublic,
+		arg.TtlUs,
+	)
+	return err
+}

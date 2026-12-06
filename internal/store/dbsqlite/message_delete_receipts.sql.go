@@ -246,3 +246,109 @@ func (q *Queries) MessageDeleteReceiptOwnerCount(ctx context.Context, ownerID in
 	err := row.Scan(&total)
 	return total, err
 }
+
+const messageDeleteReceiptRetentionEligible = `-- name: MessageDeleteReceiptRetentionEligible :one
+WITH receipt AS (
+    SELECT stored.state, stored.confirmed_at, stored.local_completed_at, stored.retain_until,
+           COALESCE(
+               ?3,
+               sqlite_now_unix_micros() * 1000
+           ) AS database_now_unix_nano
+    FROM message_delete_receipts AS stored
+    WHERE stored.owner_id = ?4
+      AND stored.auth_key_id = ?5
+      AND stored.session_id = ?6
+      AND stored.msg_id = ?7
+)
+SELECT CASE
+    WHEN receipt.state IN ('confirmed', 'local_no_change')
+         AND ?1 = 'known'
+    THEN receipt.database_now_unix_nano > receipt.retain_until * 1000
+         AND receipt.database_now_unix_nano > (
+             COALESCE(receipt.confirmed_at, receipt.local_completed_at)
+             + max(97, ?2) * 86400000000
+         ) * 1000
+    ELSE false
+END AS eligible
+FROM receipt;
+`
+
+type MessageDeleteReceiptRetentionEligibleParams struct {
+	InventoryOutcome  string
+	InventoryDays     int32
+	TestClockUnixNano *int64
+	OwnerID           int64
+	AuthKeyID         []byte
+	SessionID         int64
+	MsgID             int64
+}
+
+// Test-only inert policy probes. Inventory is explicit input because no
+// recovery-inventory reader or runtime caller exists in this slice. The
+// optional nanosecond test clock preserves unit-clock boundaries; NULL uses
+// the database transaction clock, whose timestamptz precision is microseconds.
+func (q *Queries) MessageDeleteReceiptRetentionEligible(ctx context.Context, arg MessageDeleteReceiptRetentionEligibleParams) (bool, error) {
+	row := q.db.QueryRowContext(ctx, messageDeleteReceiptRetentionEligible,
+		arg.InventoryOutcome,
+		arg.InventoryDays,
+		arg.TestClockUnixNano,
+		arg.OwnerID,
+		arg.AuthKeyID,
+		arg.SessionID,
+		arg.MsgID,
+	)
+	var eligible bool
+	err := row.Scan(&eligible)
+	return eligible, err
+}
+
+const removeEligibleMessageDeleteReceipt = `-- name: RemoveEligibleMessageDeleteReceipt :execrows
+DELETE FROM message_delete_receipts
+WHERE owner_id = ?1
+  AND auth_key_id = ?2
+  AND session_id = ?3
+  AND msg_id = ?4
+  AND CASE
+      WHEN state IN ('confirmed', 'local_no_change')
+           AND ?5 = 'known'
+      THEN COALESCE(
+               ?6,
+               sqlite_now_unix_micros() * 1000
+           ) > max(
+               retain_until * 1000,
+               (COALESCE(confirmed_at, local_completed_at)
+                   + max(97, ?7) * 86400000000) * 1000
+           )
+      ELSE false
+  END;
+`
+
+type RemoveEligibleMessageDeleteReceiptParams struct {
+	OwnerID           int64
+	AuthKeyID         []byte
+	SessionID         int64
+	MsgID             int64
+	InventoryOutcome  string
+	TestClockUnixNano *int64
+	InventoryDays     int32
+}
+
+// Test-only inert removal; no runtime caller. Every eligibility condition is
+// part of the DELETE predicate, so a concurrent extension committed before the
+// row lock is rechecked against the new row version and leaves it intact.
+// Takes no owner, poll or stream lock: an uncommitted removal stays counted.
+func (q *Queries) RemoveEligibleMessageDeleteReceipt(ctx context.Context, arg RemoveEligibleMessageDeleteReceiptParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, removeEligibleMessageDeleteReceipt,
+		arg.OwnerID,
+		arg.AuthKeyID,
+		arg.SessionID,
+		arg.MsgID,
+		arg.InventoryOutcome,
+		arg.TestClockUnixNano,
+		arg.InventoryDays,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}

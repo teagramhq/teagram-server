@@ -281,6 +281,13 @@ func (s *Store) PendingLoginByID(ctx context.Context, id int64, lifetime time.Du
 	}
 	active, ok := row.Active.(bool)
 	if !ok {
+		// sqlc infers this CASE expression as an untyped value. PostgreSQL
+		// returns bool; SQLite's dynamic result is the integer 0 or 1.
+		if value, integer := row.Active.(int64); integer {
+			active, ok = value != 0, true
+		}
+	}
+	if !ok {
 		return PendingLogin{}, false, fmt.Errorf("pending login by auth key: active has unexpected type %T", row.Active)
 	}
 	login := PendingLogin{UserID: *row.PendingUserID, Active: active}

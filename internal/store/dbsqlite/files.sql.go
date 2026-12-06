@@ -985,6 +985,148 @@ func (q *Queries) MaxFileID(ctx context.Context) (int64, error) {
 	return column_1, err
 }
 
+const mediaErasureScan = `-- name: MediaErasureScan :many
+SELECT f.id, f.size, f.stored,
+       (f.date < ?1) AS aged,
+       EXISTS (
+           SELECT 1 FROM messages m
+           WHERE m.file_id = f.id AND m.file_id <> 0 AND m.deleted = false
+       ) AS message_ref,
+       EXISTS (
+           SELECT 1 FROM channel_messages cm
+           WHERE cm.file_id = f.id AND cm.deleted = false
+       ) AS channel_ref,
+       EXISTS (
+           SELECT 1 FROM user_created_sticker_set_items i
+           WHERE i.file_id = f.id
+       ) OR EXISTS (
+           SELECT 1 FROM user_created_sticker_sets s WHERE s.thumb_file_id = f.id
+       ) AS sticker_set_ref,
+       EXISTS (
+           SELECT 1 FROM user_photos up
+           WHERE up.file_id = f.id
+           LIMIT 1
+       ) AS gallery_ref,
+       EXISTS (
+           SELECT 1 FROM chats c
+           WHERE c.current_photo_file_id = f.id
+           LIMIT 1
+       ) AS chat_ref,
+       EXISTS (
+           SELECT 1 FROM channels c
+           WHERE c.current_photo_file_id = f.id
+           LIMIT 1
+       ) AS channel_photo_ref
+FROM files f
+WHERE f.id > ?2 AND f.id <= ?3
+ORDER BY f.id
+LIMIT ?4;
+`
+
+type MediaErasureScanParams struct {
+	OlderThan pgtype.Timestamptz
+	AfterID   int64
+	ThroughID int64
+	Lim       int32
+}
+
+type MediaErasureScanRow struct {
+	ID              int64
+	Size            int64
+	Stored          bool
+	Aged            bool
+	MessageRef      bool
+	ChannelRef      bool
+	StickerSetRef   bool
+	GalleryRef      bool
+	ChatRef         bool
+	ChannelPhotoRef bool
+}
+
+// MediaErasureScan classifies one bounded window of files rows: for each row it
+// reports whether anything live references it, and whether it is past the age
+// cutoff. It names nothing for deletion; it deletes nothing.
+//
+// It takes no lock of any kind, and that is a requirement rather than an
+// omission. files is the terminal lock class — a reference insert takes that
+// row FOR SHARE and waits for nothing afterwards — so a scan holding one would
+// put a send, a forward or a download behind a background pass. Naming a
+// candidate does not require holding it; deciding what an eraser holds, and in
+// what order, is stage 3's design.
+//
+// The window is the whole table paged by id rather than a pre-filtered
+// candidate set, because the caller has to report why each file it did NOT name
+// was held back. Filtering those out here would make that count unobservable.
+//
+// The reference predicate covers non-deleted messages, non-deleted
+// channel_messages, live profile gallery entries, and current basic-group
+// photos. channel_messages is in
+// it even though no handler can currently post channel media — omitting it
+// passes every test that can be written today and starts destroying live
+// channel media the day channel posts carry a file id. user_photos' unique
+// file_id index is the reverse-reference path; profile_photo_state points only
+// at a gallery entry and therefore adds no separate file reference. The chat
+// pointer has its own indexed reverse lookup and is also backed by a RESTRICT
+// foreign key.
+// Keep that probe as a parameterized lateral lookup with LIMIT 1. A correlated
+// EXISTS was planned as one full user_photos scan at 200k entries, while this
+// shape gives the bounded files walk one user_photos_file_id_key probe per row.
+//
+// access_hash is deliberately not selected. It is the unguessable half of a
+// download credential, and a candidate report is exactly the kind of record
+// that ends up in log aggregation.
+//
+// m.file_id <> 0 in the messages arm is redundant against m.file_id = f.id and
+// must not be removed. The files_id_positive CHECK constraint holds files.id
+// above 0, so no files row can carry the sentinel and the conjunct selects no
+// row differently. The constraint is what makes that true — BIGSERIAL only
+// supplies a default and an explicit insert can still name a 0 — so the two
+// travel together and neither is removable on its own. The conjunct is here
+// because it is the only qual that makes messages_file_idx usable: that index
+// is partial on file_id <> 0, and Postgres uses a partial index only where it
+// can prove the index predicate from the query's own quals — a proof that needs
+// a Const on both sides. f.id is a runtime value from the outer scan, so
+// file_id = f.id proves nothing and the index is discarded in silence:
+// measured, the SubPlan degrades to a per-row Seq Scan of messages, 3.41M
+// buffers for one 1000-row batch against 5.4k. The channel_messages arm needs
+// no counterpart because its index is partial on file_id IS NOT NULL, which a
+// strict equality does prove.
+func (q *Queries) MediaErasureScan(ctx context.Context, arg MediaErasureScanParams) ([]MediaErasureScanRow, error) {
+	rows, err := q.db.QueryContext(ctx, mediaErasureScan,
+		arg.OlderThan,
+		arg.AfterID,
+		arg.ThroughID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MediaErasureScanRow
+	for rows.Next() {
+		var i MediaErasureScanRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Size,
+			&i.Stored,
+			&i.Aged,
+			&i.MessageRef,
+			&i.ChannelRef,
+			&i.StickerSetRef,
+			&i.GalleryRef,
+			&i.ChatRef,
+			&i.ChannelPhotoRef,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const photoDerivativeChunkForDownload = `-- name: PhotoDerivativeChunkForDownload :one
 SELECT CAST(substr(d.m_bytes, CAST(?1 AS INTEGER) + 1, CAST(?2 AS INTEGER)) AS BLOB) AS bytes
 FROM files f

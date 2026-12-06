@@ -367,6 +367,86 @@ func (q *Queries) HistoryPage(ctx context.Context, arg HistoryPageParams) ([]Mes
 	return items, nil
 }
 
+const historyPageByDate = `-- name: HistoryPageByDate :many
+SELECT * FROM messages
+WHERE owner_id = ?1
+  AND peer_type = ?2
+  AND peer_id = ?3
+  AND deleted = false
+  AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros())
+  AND date < ?4 * 1000000
+ORDER BY date DESC, local_id DESC
+LIMIT ?6
+OFFSET max(0, ?5);
+`
+
+type HistoryPageByDateParams struct {
+	OwnerID    int64
+	PeerType   int16
+	PeerID     int64
+	OffsetDate int64
+	AddOffset  int64
+	Lim        int32
+}
+
+// HistoryPageByDate keeps date jumps on an ordered peer/date index.
+func (q *Queries) HistoryPageByDate(ctx context.Context, arg HistoryPageByDateParams) ([]Message, error) {
+	rows, err := q.db.QueryContext(ctx, historyPageByDate,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.PeerID,
+		arg.OffsetDate,
+		arg.AddOffset,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Message
+	for rows.Next() {
+		var i Message
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.LocalID,
+			&i.PeerID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.Out,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.PeerLocalID,
+			&i.PeerType,
+			&i.FanoutID,
+			&i.ActionType,
+			&i.ActionUserID,
+			&i.FileID,
+			&i.ReplyToMsgID,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.MessageTsv,
+			&i.ReplyToTrusted,
+			&i.GroupedID,
+			&i.FwdPostAuthor,
+			&i.TtlPeriod,
+			&i.ExpiresAt,
+			&i.Entities,
+			&i.StickerDocumentID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const insertMessage = `-- name: InsertMessage :exec
 INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id,
                       fanout_id, action_type, action_user_id, file_id, sticker_document_id, reply_to_msg_id,

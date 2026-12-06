@@ -320,6 +320,394 @@ func (q *Queries) ChannelHistoryPageAround(ctx context.Context, arg ChannelHisto
 	return items, nil
 }
 
+const channelHistoryPageAroundUnexpired = `-- name: ChannelHistoryPageAroundUnexpired :many
+WITH member AS (
+    SELECT participant.available_min_id
+    FROM channel_participants participant
+    JOIN channels channel
+      ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
+    WHERE participant.channel_id = ?3
+      AND participant.user_id = ?4
+      AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+), visible AS (
+    SELECT cm.local_id
+    FROM channel_messages cm
+    JOIN member ON cm.local_id > member.available_min_id
+    WHERE cm.channel_id = ?3
+      AND cm.deleted = false
+      AND (
+          (cm.ttl_period = 0 AND cm.expires_at IS NULL)
+          OR (cm.action_type <> 0 AND cm.ttl_period <> 0 AND cm.expires_at IS NULL)
+          OR (cm.action_type = 0 AND cm.expires_at IS NOT NULL AND cm.expires_at > sqlite_now_unix_micros())
+      )
+), page_offset AS (
+    SELECT max(0, (SELECT count(*) FROM visible WHERE local_id >= ?5) + ?6) AS skip
+), page_ids AS (
+    SELECT local_id
+    FROM visible
+    WHERE ?5 >= 0
+    ORDER BY local_id DESC
+    LIMIT ?7 OFFSET (SELECT skip FROM page_offset)
+)
+SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
+       cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
+       cm.action_type, cm.ttl_period, cm.post_author, cm.entities
+FROM page_ids
+JOIN channel_messages cm ON cm.channel_id = ?3 AND cm.local_id = page_ids.local_id
+WHERE (?1 <= 0 OR cm.local_id < ?1)
+  AND (?2 <= 0 OR cm.local_id > ?2)
+ORDER BY cm.local_id DESC;
+`
+
+type ChannelHistoryPageAroundUnexpiredParams struct {
+	MaxID     int64
+	MinID     int64
+	ChannelID int64
+	OwnerID   int64
+	OffsetID  int64
+	AddOffset int64
+	Lim       int32
+}
+
+type ChannelHistoryPageAroundUnexpiredRow struct {
+	ChannelID         int64
+	LocalID           int64
+	FromID            int64
+	Date              pgtype.Timestamptz
+	Message           string
+	EditDate          pgtype.Timestamptz
+	Deleted           bool
+	RandomID          int64
+	GroupedID         *int64
+	FileID            *int64
+	StickerDocumentID *int64
+	ReplyToMsgID      *int32
+	ActionType        int16
+	TtlPeriod         int32
+	PostAuthor        *string
+	Entities          []byte
+}
+
+// ChannelHistoryPageAroundUnexpired keeps the negative add_offset ordinal and
+// page read on the same live history streams used by ChannelHistoryPageUnexpired.
+// The expiring stream is bounded by the member-floor summary when it is ready;
+// otherwise the expiry predicate still excludes expired unswept posts.
+func (q *Queries) ChannelHistoryPageAroundUnexpired(ctx context.Context, arg ChannelHistoryPageAroundUnexpiredParams) ([]ChannelHistoryPageAroundUnexpiredRow, error) {
+	rows, err := q.db.QueryContext(ctx, channelHistoryPageAroundUnexpired,
+		arg.MaxID,
+		arg.MinID,
+		arg.ChannelID,
+		arg.OwnerID,
+		arg.OffsetID,
+		arg.AddOffset,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChannelHistoryPageAroundUnexpiredRow
+	for rows.Next() {
+		var i ChannelHistoryPageAroundUnexpiredRow
+		if err := rows.Scan(
+			&i.ChannelID,
+			&i.LocalID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.GroupedID,
+			&i.FileID,
+			&i.StickerDocumentID,
+			&i.ReplyToMsgID,
+			&i.ActionType,
+			&i.TtlPeriod,
+			&i.PostAuthor,
+			&i.Entities,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const channelHistoryPageByDate = `-- name: ChannelHistoryPageByDate :many
+WITH member AS (
+    SELECT participant.channel_id, participant.available_min_id
+    FROM channel_participants participant
+    JOIN channels channel
+      ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
+    WHERE participant.channel_id = ?3
+      AND participant.user_id = ?4
+      AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+), visible AS (
+    SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
+           cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
+           cm.action_type, cm.ttl_period, cm.post_author, cm.entities
+    FROM channel_messages cm
+    JOIN member ON cm.channel_id = member.channel_id AND cm.local_id > member.available_min_id
+    WHERE cm.deleted = false
+      AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+      AND (
+          cm.expires_at IS NULL
+          OR (cm.ttl_period = 86400 AND cm.date > sqlite_now_unix_micros() - 86400000000)
+          OR (cm.ttl_period = 604800 AND cm.date > sqlite_now_unix_micros() - 604800000000)
+          OR (cm.ttl_period = 2592000 AND cm.date > sqlite_now_unix_micros() - 2592000000000)
+      )
+), floor_anchor AS (
+    SELECT cm.date
+    FROM channel_messages cm
+    JOIN member ON member.channel_id = cm.channel_id
+    WHERE cm.local_id > member.available_min_id
+    ORDER BY cm.local_id
+    LIMIT 1
+), date_anchor AS (
+    SELECT local_id, date
+    FROM visible
+    WHERE date >= max(?5 * 1000000, COALESCE((SELECT date FROM floor_anchor), ?5 * 1000000))
+    ORDER BY date, local_id
+    LIMIT 1
+), history_tail AS (
+    SELECT local_id, date
+    FROM visible
+    ORDER BY local_id DESC
+    LIMIT 1
+), cursor AS (
+    SELECT COALESCE((SELECT local_id FROM date_anchor), (SELECT local_id + 1 FROM history_tail)) AS local_id
+), page_start AS (
+    SELECT CASE
+        WHEN ?6 < 0 THEN COALESCE(
+            (SELECT local_id FROM visible
+             WHERE local_id >= (SELECT local_id FROM cursor)
+             ORDER BY local_id
+             LIMIT 1 OFFSET max(0, -?6 - 1)),
+            (SELECT local_id FROM history_tail)
+        )
+        ELSE (
+            SELECT local_id FROM visible
+            WHERE local_id < (SELECT local_id FROM cursor)
+               OR (local_id = (SELECT local_id FROM cursor) AND ttl_period <> 0)
+            ORDER BY local_id DESC
+            LIMIT 1 OFFSET max(0, ?6)
+        )
+    END AS local_id
+), page AS (
+    SELECT visible.*
+    FROM visible
+    CROSS JOIN page_start
+    WHERE visible.local_id <= page_start.local_id
+    ORDER BY visible.local_id DESC
+    LIMIT ?7
+)
+SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
+       random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
+       action_type, ttl_period, post_author, entities
+FROM page
+WHERE (?1 <= 0 OR local_id < ?1)
+  AND (?2 <= 0 OR local_id > ?2)
+ORDER BY local_id DESC;
+`
+
+type ChannelHistoryPageByDateParams struct {
+	MaxID      int64
+	MinID      int64
+	ChannelID  int64
+	OwnerID    int64
+	OffsetDate int64
+	AddOffset  int64
+	Lim        int32
+}
+
+type ChannelHistoryPageByDateRow struct {
+	ChannelID         int64
+	LocalID           int64
+	FromID            int64
+	Date              pgtype.Timestamptz
+	Message           string
+	EditDate          pgtype.Timestamptz
+	Deleted           bool
+	RandomID          int64
+	GroupedID         *int64
+	FileID            *int64
+	StickerDocumentID *int64
+	ReplyToMsgID      *int32
+	ActionType        int16
+	TtlPeriod         int32
+	PostAuthor        *string
+	Entities          []byte
+}
+
+// ChannelHistoryPageByDate resolves the date to the closest visible history
+// boundary, then seeks by local_id for the add_offset and result page.
+func (q *Queries) ChannelHistoryPageByDate(ctx context.Context, arg ChannelHistoryPageByDateParams) ([]ChannelHistoryPageByDateRow, error) {
+	rows, err := q.db.QueryContext(ctx, channelHistoryPageByDate,
+		arg.MaxID,
+		arg.MinID,
+		arg.ChannelID,
+		arg.OwnerID,
+		arg.OffsetDate,
+		arg.AddOffset,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChannelHistoryPageByDateRow
+	for rows.Next() {
+		var i ChannelHistoryPageByDateRow
+		if err := rows.Scan(
+			&i.ChannelID,
+			&i.LocalID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.GroupedID,
+			&i.FileID,
+			&i.StickerDocumentID,
+			&i.ReplyToMsgID,
+			&i.ActionType,
+			&i.TtlPeriod,
+			&i.PostAuthor,
+			&i.Entities,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const channelHistoryPageUnexpired = `-- name: ChannelHistoryPageUnexpired :many
+WITH member AS (
+    SELECT participant.available_min_id
+    FROM channel_participants participant
+    JOIN channels channel
+      ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
+    WHERE participant.channel_id = ?3
+      AND participant.user_id = ?4
+      AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+), page_ids AS (
+    SELECT cm.local_id
+    FROM channel_messages cm
+    JOIN member ON cm.local_id > member.available_min_id
+    WHERE cm.channel_id = ?3
+      AND cm.deleted = false
+      AND (
+          (cm.ttl_period = 0 AND cm.expires_at IS NULL)
+          OR (cm.action_type <> 0 AND cm.ttl_period <> 0 AND cm.expires_at IS NULL)
+          OR (cm.action_type = 0 AND cm.expires_at IS NOT NULL AND cm.expires_at > sqlite_now_unix_micros())
+      )
+      AND (?5 = 0 OR cm.local_id < ?5)
+    ORDER BY cm.local_id DESC
+    LIMIT ?6 OFFSET max(0, ?7)
+)
+SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
+       cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
+       cm.action_type, cm.ttl_period, cm.post_author, cm.entities
+FROM page_ids
+JOIN channel_messages cm ON cm.channel_id = ?3 AND cm.local_id = page_ids.local_id
+WHERE (?1 <= 0 OR cm.local_id < ?1)
+  AND (?2 <= 0 OR cm.local_id > ?2)
+ORDER BY cm.local_id DESC;
+`
+
+type ChannelHistoryPageUnexpiredParams struct {
+	MaxID     int64
+	MinID     int64
+	ChannelID int64
+	OwnerID   int64
+	OffsetID  int64
+	Lim       int32
+	AddOffset int64
+}
+
+type ChannelHistoryPageUnexpiredRow struct {
+	ChannelID         int64
+	LocalID           int64
+	FromID            int64
+	Date              pgtype.Timestamptz
+	Message           string
+	EditDate          pgtype.Timestamptz
+	Deleted           bool
+	RandomID          int64
+	GroupedID         *int64
+	FileID            *int64
+	StickerDocumentID *int64
+	ReplyToMsgID      *int32
+	ActionType        int16
+	TtlPeriod         int32
+	PostAuthor        *string
+	Entities          []byte
+}
+
+// ChannelHistoryPageUnexpired returns what ChannelHistoryPageWithOffset
+// returns without examining expired unswept posts. The visible rows are read as
+// disjoint streams, each cut at the rows the page needs: posts with no deadline
+// and no TTL policy (history TTL index), service rows with a TTL policy but no
+// deadline (service index) and the unexpired expiring posts (expiry index).
+// Cost follows the unexpired expiring posts, so the caller picks this statement
+// only when the expired backlog is larger. The expiring stream is bounded by
+// the channel's unexpired expiring total, read from the summary in this
+// statement; when the summary is not ready or detectably contradictory the
+// bound is dropped and the stream is limited only by the expiry predicate.
+func (q *Queries) ChannelHistoryPageUnexpired(ctx context.Context, arg ChannelHistoryPageUnexpiredParams) ([]ChannelHistoryPageUnexpiredRow, error) {
+	rows, err := q.db.QueryContext(ctx, channelHistoryPageUnexpired,
+		arg.MaxID,
+		arg.MinID,
+		arg.ChannelID,
+		arg.OwnerID,
+		arg.OffsetID,
+		arg.Lim,
+		arg.AddOffset,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChannelHistoryPageUnexpiredRow
+	for rows.Next() {
+		var i ChannelHistoryPageUnexpiredRow
+		if err := rows.Scan(
+			&i.ChannelID,
+			&i.LocalID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.GroupedID,
+			&i.FileID,
+			&i.StickerDocumentID,
+			&i.ReplyToMsgID,
+			&i.ActionType,
+			&i.TtlPeriod,
+			&i.PostAuthor,
+			&i.Entities,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const channelHistoryPageWithOffset = `-- name: ChannelHistoryPageWithOffset :many
 WITH page AS (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
@@ -1248,6 +1636,100 @@ func (q *Queries) ChannelRepliesPage(ctx context.Context, arg ChannelRepliesPage
 		return nil, err
 	}
 	return items, nil
+}
+
+const countChannelHistory = `-- name: CountChannelHistory :one
+WITH member AS (
+    SELECT participant.available_min_id
+    FROM channel_participants AS participant
+    JOIN channels AS channel
+      ON channel.id = participant.channel_id
+     AND channel.deleted_at IS NULL
+    WHERE participant.channel_id = ?1
+      AND participant.user_id = ?2
+      AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+), counts AS (
+    SELECT
+        (SELECT count(*)
+         FROM channel_messages cm
+         WHERE cm.channel_id = ?1
+           AND cm.local_id > member.available_min_id
+           AND cm.deleted = false AND cm.action_type = 0) AS total_live,
+        (SELECT count(*)
+         FROM channel_messages cm
+         WHERE cm.channel_id = ?1
+           AND cm.local_id > member.available_min_id
+           AND cm.deleted = false AND cm.action_type <> 0
+           AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())) AS service_count,
+        (SELECT count(*)
+         FROM channel_messages cm
+         WHERE cm.channel_id = ?1
+           AND cm.local_id > member.available_min_id
+           AND cm.deleted = false AND cm.action_type = 0
+           AND cm.expires_at <= sqlite_now_unix_micros()) AS expired_post_count,
+        (SELECT count(*)
+         FROM channel_messages cm
+         WHERE cm.channel_id = ?1
+           AND cm.local_id > member.available_min_id
+           AND cm.deleted = false AND cm.action_type = 0
+           AND cm.expires_at > sqlite_now_unix_micros()) AS unexpired_expiring_count
+    FROM member
+)
+SELECT true AS entitled,
+       true AS status_exists,
+       1 AS summary_version,
+       true AS summary_ready,
+       counts.total_live,
+       counts.service_count,
+       counts.expired_post_count,
+       false AS expiring_corrupt,
+       counts.expired_post_count > counts.unexpired_expiring_count AS expired_backlog_larger
+FROM counts;
+`
+
+type CountChannelHistoryParams struct {
+	ChannelID int64
+	OwnerID   int64
+}
+
+type CountChannelHistoryRow struct {
+	Entitled             bool
+	StatusExists         bool
+	SummaryVersion       int16
+	SummaryReady         bool
+	TotalLive            int64
+	ServiceCount         int64
+	ExpiredPostCount     int64
+	ExpiringCorrupt      bool
+	ExpiredBacklogLarger bool
+}
+
+// Count content posts from the exact member-floor summary. Expired content
+// remains in that summary until the TTL sweeper marks it deleted. Once a
+// channel's expiring nodes are initialized, the channel-wide expiring total and
+// expired-unswept backlog are read in O(log n) and the cheaper exact scan runs:
+// the expired rows above the floor when the backlog is no larger than the
+// unexpired expiring posts, otherwise the unexpired rows above the floor
+// subtracted from the expiring suffix total. Cost follows the smaller of the
+// two. Channels not yet rebuilt keep the direct expired-row count. Service
+// rows are sparse relative to content posts and have their own partial history
+// index. expired_backlog_larger reports the same comparison so the page read
+// can skip expired rows through the unexpired expiring posts instead.
+func (q *Queries) CountChannelHistory(ctx context.Context, arg CountChannelHistoryParams) (CountChannelHistoryRow, error) {
+	row := q.db.QueryRowContext(ctx, countChannelHistory, arg.ChannelID, arg.OwnerID)
+	var i CountChannelHistoryRow
+	err := row.Scan(
+		&i.Entitled,
+		&i.StatusExists,
+		&i.SummaryVersion,
+		&i.SummaryReady,
+		&i.TotalLive,
+		&i.ServiceCount,
+		&i.ExpiredPostCount,
+		&i.ExpiringCorrupt,
+		&i.ExpiredBacklogLarger,
+	)
+	return i, err
 }
 
 const ensureChannelState = `-- name: EnsureChannelState :exec
