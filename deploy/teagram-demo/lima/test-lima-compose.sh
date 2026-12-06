@@ -3028,8 +3028,11 @@ fi
 # Lima. Compose still renders the service so check.sh can enforce its budget.
 printf 'TUNNEL_TOKEN=""\n' > "$SECRETS_DIR/cloudflared.env"
 chmod 600 "$SECRETS_DIR/cloudflared.env"
+HELD_ASIDE_CONFIG=$TMP_DIR/held-aside-config.json
+jq '.services.cloudflared.environment.TUNNEL_TOKEN = ""' \
+  "$BLOB_MOUNT_CONFIG" > "$HELD_ASIDE_CONFIG"
 set +e
-run_check "" 0 "" "" "" 0 "$ENV_FILE" "/srv/teagram-demo-blobs" 1 > "$CHECK_OUT" 2>&1
+run_check "" 0 "$HELD_ASIDE_CONFIG" "" "" 0 "$ENV_FILE" "$BLOB_MOUNT_FIXTURE" 1 > "$CHECK_OUT" 2>&1
 check_status=$?
 set -e
 printf 'TUNNEL_TOKEN=fixture-tunnel-token\n' > "$SECRETS_DIR/cloudflared.env"
