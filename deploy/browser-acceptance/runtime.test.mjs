@@ -450,7 +450,7 @@ test("an early SharedWorker script-load signal before Network.enable is proven b
   assert.equal(value.diagnostic(), null);
 });
 
-test("the default early SharedWorker proof requires all four production slot sockets", async () => {
+test("the default early SharedWorker proof requires four sockets from its CDP session", async () => {
   const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" });
   for (const requestId of ["production-slot-1", "production-slot-2", "production-slot-3", "production-slot-4"]) {
     browser.workerMessage("observer-worker", {
@@ -468,6 +468,34 @@ test("the default early SharedWorker proof requires all four production slot soc
 
   assert.equal(value.isSettled(), true);
   assert.equal(value.diagnostic(), null);
+});
+
+test("page sockets cannot prove an early SharedWorker whose socket events were missed", async () => {
+  const { value } = await sharedWorkerObservation({ scriptLoaded: "before" });
+  for (const requestId of ["page-slot-1", "page-slot-2", "page-slot-3", "page-slot-4"]) {
+    createConnection(value, requestId);
+    handshake(value, requestId, 101);
+  }
+
+  assert.equal(value.isSettled(), false);
+  value.close();
+  assert.equal(value.diagnostic().wss_diagnostic, "worker-unobservable");
+});
+
+test("a page handshake cannot complete an early worker socket with the same request id", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
+    expectedWorkerConnectionCount: 1,
+  });
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketCreated",
+    params: { requestId: "same-request-id", url: expectedEndpoint },
+  });
+  createConnection(value, "same-request-id");
+  handshake(value, "same-request-id", 101);
+
+  assert.equal(value.isSettled(), false);
+  value.close();
+  assert.equal(value.diagnostic().wss_diagnostic, "socket-1-no-handshake");
 });
 
 test("an early SharedWorker load without its expected socket still fails closed", async () => {

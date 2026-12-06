@@ -141,13 +141,15 @@ export function createWebSocketObservation({
     expectedWorkerConnectionCount > WSS_ACCOUNT_SLOT_CEILING;
   let workerUnobservable = false;
   let earlyWorkerLoad = false;
+  const earlyWorkerTargets = new Set();
   let closed = false;
 
   function completeExpectedWorkerProof() {
-    const entries = [...connections.values()];
-    return earlyWorkerLoad && entries.length === expectedWorkerConnectionCount && pendingWorkers === 0 &&
+    if (!earlyWorkerLoad || earlyWorkerTargets.size !== 1) return false;
+    const [workerTargetId] = earlyWorkerTargets;
+    const entries = [...connections.values()].filter((connection) => connection.sourceTargetId === workerTargetId);
+    return entries.length === expectedWorkerConnectionCount && pendingWorkers === 0 &&
       pendingHandshakes.size === 0 &&
-      handshakeCount === entries.length &&
       entries.every((connection) => connection.match && connection.responses === 1 && connection.status === 101);
   }
 
@@ -211,7 +213,7 @@ export function createWebSocketObservation({
       }
       expectedEndpoint = value;
     },
-    created(params) {
+    created(params, sourceTargetId = null) {
       if (closed) return;
       if (!isPlainObject(params)) {
         malformed = true;
@@ -223,7 +225,10 @@ export function createWebSocketObservation({
         malformed = true;
         return;
       }
-      if (connections.has(requestId)) {
+      const observationId = sourceTargetId === null
+        ? `page\u0000${requestId}`
+        : `worker\u0000${sourceTargetId}\u0000${requestId}`;
+      if (connections.has(observationId)) {
         malformed = true;
         return;
       }
@@ -241,16 +246,16 @@ export function createWebSocketObservation({
           match = false;
         }
       }
-      const connection = { match, responses: 0, status: 0 };
-      connections.set(requestId, connection);
-      const pending = pendingHandshakes.get(requestId);
+      const connection = { sourceTargetId, match, responses: 0, status: 0 };
+      connections.set(observationId, connection);
+      const pending = pendingHandshakes.get(observationId);
       if (pending) {
         connection.responses = pending.responses;
         connection.status = pending.status;
-        pendingHandshakes.delete(requestId);
+        pendingHandshakes.delete(observationId);
       }
     },
-    handshakeResponse(params) {
+    handshakeResponse(params, sourceTargetId = null) {
       if (closed) return;
       if (!isPlainObject(params)) {
         malformed = true;
@@ -268,16 +273,19 @@ export function createWebSocketObservation({
         return;
       }
       handshakeCount = Math.min(MAX_OBSERVED_CONNECTIONS, handshakeCount + 1);
-      const connection = connections.get(requestId);
+      const observationId = sourceTargetId === null
+        ? `page\u0000${requestId}`
+        : `worker\u0000${sourceTargetId}\u0000${requestId}`;
+      const connection = connections.get(observationId);
       if (!connection) {
-        let pending = pendingHandshakes.get(requestId);
+        let pending = pendingHandshakes.get(observationId);
         if (!pending) {
           if (pendingHandshakes.size >= MAX_OBSERVED_CONNECTIONS) {
             malformed = true;
             return;
           }
-          pending = { responses: 0, status: 0 };
-          pendingHandshakes.set(requestId, pending);
+          pending = { sourceTargetId, responses: 0, status: 0 };
+          pendingHandshakes.set(observationId, pending);
         }
         pending.responses = Math.min(2, pending.responses + 1);
         if (pending.responses === 1) pending.status = status;
@@ -289,7 +297,7 @@ export function createWebSocketObservation({
     workerUnobservable() {
       if (!closed) workerUnobservable = true;
     },
-    workerAttached() {
+    workerAttached(targetId) {
       if (closed) return () => {};
       pendingWorkers += 1;
       let finished = false;
@@ -298,8 +306,10 @@ export function createWebSocketObservation({
         finished = true;
         pendingWorkers -= 1;
         if (observable !== true) {
-          if (earlyLoad) earlyWorkerLoad = true;
-          else workerUnobservable = true;
+          if (earlyLoad) {
+            earlyWorkerLoad = true;
+            earlyWorkerTargets.add(targetId);
+          } else workerUnobservable = true;
         }
       };
     },
@@ -366,9 +376,9 @@ export async function registerWorkerWebSocketObservation(browser, pageSession, o
     } else if (message.method === "Inspector.workerScriptLoaded") {
       target.scriptLoaded(target.networkEnabled);
     } else if (message.method === "Network.webSocketCreated") {
-      observation.created(message.params);
+      observation.created(message.params, target.targetId);
     } else if (message.method === "Network.webSocketHandshakeResponseReceived") {
-      observation.handshakeResponse(message.params);
+      observation.handshakeResponse(message.params, target.targetId);
     }
   }
 
@@ -389,7 +399,7 @@ export async function registerWorkerWebSocketObservation(browser, pageSession, o
   // for a worker's own workers, keeps a dedicated worker from starting until it is
   // detached here. Playwright resumes shared and service workers from its own
   // browser session, so Chrome may report their script loaded before Network.enable
-  // is acknowledged. Only an early SharedWorker load with an exact socket proof is
+  // is acknowledged. Only an early SharedWorker load with its exact socket proof is
   // observable. Other workers stay pending until their script loads after enable.
   async function attachHeldTarget(holder, event) {
     const targetId = event?.targetInfo?.targetId;
@@ -400,7 +410,7 @@ export async function registerWorkerWebSocketObservation(browser, pageSession, o
     // Attaching the non-flat session reports this target again; it is already handled.
     if (targets.has(targetId)) return;
     targets.add(targetId);
-    const finish = observation.workerAttached();
+    const finish = observation.workerAttached(targetId);
     let loadedAfterEnable;
     let ready = false;
     try {
@@ -419,7 +429,7 @@ export async function registerWorkerWebSocketObservation(browser, pageSession, o
       loadedAfterEnable = new Promise((resolve) => {
         scriptLoaded = resolve;
       });
-      const target = { sessionId, replies: new Map(), networkEnableId: 0, networkEnabled: false, scriptLoaded };
+      const target = { targetId, sessionId, replies: new Map(), networkEnableId: 0, networkEnabled: false, scriptLoaded };
       sessions.set(sessionId, target);
       if (typeof beforeNetworkEnable === "function") await beforeNetworkEnable(event.targetInfo);
       await command(target, "Network.enable");

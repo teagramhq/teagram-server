@@ -180,13 +180,14 @@ the page target, and the workers any worker starts, at any depth, before that
 worker runs. Dedicated workers are held at start until their Network domain is
 enabled. Playwright resumes shared and service workers itself, so a SharedWorker
 script-loaded signal can arrive before its `Network.enable` response. Readiness
-accepts that early load only after observing all four account-slot sockets, each
-matching the endpoint with exactly one 101 response and with no pending worker
-or handshake. If the observer misses a socket event, the proof remains
-incomplete and readiness fails closed. A worker's descendants are watched
-before its own session is attached, so its script only counts as loaded after
-both, and children it already started are reported when the watch begins. A
-worker stays pending until its hold is released and its script has loaded. A
+accepts that early load only after observing all four account-slot sockets from
+that worker's CDP session, each matching the endpoint with exactly one 101
+response and with no pending worker or handshake. If the observer misses a
+socket event, the proof remains incomplete and readiness fails closed. A
+worker's descendants are watched before its own session is attached, so its
+script only counts as loaded after both, and children it already started are
+reported when the watch begins. A worker stays pending until its hold is
+released and its script has loaded. A
 worker that cannot be attached and enabled, or is still attaching when the
 window closes, is reported as `worker-unobservable` or `worker-pending`. The QA
 runner's preflight proof uses the same four-slot count and requires each

@@ -315,8 +315,7 @@ async function runScenario(directory, scenario, certificate) {
   const workerSocketCount = ["shared-worker", "shared-worker-delayed-observer"].includes(scenario)
     ? PRIVATE_CLIENT_WORKER_SOCKET_COUNT
     : 1;
-  const gateSharedWorkerRequest = scenario !== "shared-worker";
-  const fixture = await createFixture(directory, scenario, certificate, { gateSharedWorkerRequest, workerSocketCount });
+  const fixture = await createFixture(directory, scenario, certificate, { workerSocketCount });
   let observationMs;
   let observationStartedAt;
   let workerNetworkEnableDelayMs = 0;
@@ -656,8 +655,10 @@ async function main() {
     const sharedWorker = await runScenario(directory, "shared-worker", certificate);
     assertReadyScenario(sharedWorker, "sharedWorker");
     assert.equal(JSON.stringify(sharedWorker.result), READY_LINE, "JSON.stringify(sharedWorker.result)");
-    assert.equal(sharedWorker.observerGateRequests, 0, "sharedWorker.observerGateRequests");
+    assert.equal(sharedWorker.observerGateRequests, 1, "sharedWorker.observerGateRequests");
     assert.equal(sharedWorker.upgrades, PRIVATE_CLIENT_WORKER_SOCKET_COUNT, "sharedWorker.upgrades");
+    assert.ok(sharedWorker.observerGateRequestedAt < sharedWorker.observerEnabledAt,
+      "sharedWorker.observerGateRequestedAt < sharedWorker.observerEnabledAt");
     assert.ok(sharedWorker.observerEnabledAt <= sharedWorker.firstUpgradeAt,
       "sharedWorker.observerEnabledAt <= sharedWorker.firstUpgradeAt");
 
