@@ -148,7 +148,13 @@ render_config() {
 check_tunnel_token() {
   if ! jq -e '.services.cloudflared.environment.TUNNEL_TOKEN | type == "string" and length > 0' \
     <<<"$CONFIG_JSON" >/dev/null; then
-    fail tunnel-token "cloudflared.env:TUNNEL_TOKEN is missing or empty"
+    if jq -e '.services.cloudflared.profiles == ["tunnel"] and
+      ((.services.cloudflared.environment.TUNNEL_TOKEN // "") == "")' \
+      <<<"$CONFIG_JSON" >/dev/null; then
+      pass 'tunnel-token (held aside; tunnel profile disabled)'
+    else
+      fail tunnel-token "cloudflared.env:TUNNEL_TOKEN is missing or empty"
+    fi
   else
     pass tunnel-token
   fi
@@ -194,11 +200,31 @@ check_config_shape() {
     ([.services | to_entries[] | select(.value.networks.backend.ipv4_address? == "198.18.130.2") | .key]
       == ["edge"]) and
     ([.services.edge.networks | keys[]] | sort == ["backend", "edge"]) and
-    ([.services.cloudflared.networks | keys[]] == ["edge"])
+    ([.services.cloudflared.networks | keys[]] == ["edge"]) and
+    .services.cloudflared.networks.edge.ipv4_address == "198.18.133.3"
   ' <<<"$CONFIG_JSON" >/dev/null; then
     fail edge-address "edge must be the only backend service at 198.18.130.2 and cloudflared must reach only edge"
   else
     pass edge-address
+  fi
+
+  if ! jq -e '
+    .services.cloudflared.profiles == ["tunnel"] and
+    (.services.cloudflared | has("healthcheck") | not) and
+    .services.cloudflared.command[5] == "198.18.133.3:20241" and
+    .services.cloudflared.mem_limit == "50331648" and
+    .services.cloudflared.memswap_limit == "50331648" and
+    .services.cloudflared.read_only == true and
+    .services.cloudflared.cap_drop == ["ALL"] and
+    (.services.cloudflared.security_opt | index("no-new-privileges:true") != null) and
+    .services.cloudflared.ulimits.nofile.soft == 1048576 and
+    .services.cloudflared.ulimits.nofile.hard == 1048576 and
+    .services.cloudflared.cpus == 0.25 and
+    .services.cloudflared.pids_limit == 64
+  ' <<<"$CONFIG_JSON" >/dev/null; then
+    fail cloudflared-contract "tunnel profile, single-process readiness, 48 MiB budget, and hardening must match the reviewed Lima contract"
+  else
+    pass cloudflared-contract
   fi
 
   local nofile_services
@@ -248,8 +274,8 @@ check_config_shape() {
       if (( sum > MEMORY_BUDGET_BYTES )); then
         fail mem-limits "all services except one-shot migrate total $((sum / 1048576)) MiB, budget is 200 MiB"
       else
-        if (( sum != 149 * 1024 * 1024 )); then
-          fail mem-limits "all long-running services total $((sum / 1048576)) MiB, expected 149 MiB"
+        if (( sum != 169 * 1024 * 1024 )); then
+          fail mem-limits "all long-running services total $((sum / 1048576)) MiB, expected 169 MiB"
         else
           pass "mem-limits ($((sum / 1048576)) MiB of 200 MiB)"
         fi

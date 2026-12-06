@@ -1606,12 +1606,56 @@ cleanup_legacy_squid
                 ],
             )
 
+    def test_stack_reconciler_reports_unready_cloudflared_without_restarting_it(self) -> None:
+        shell = r'''
+source "$1"
+active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+cloudflared_token_configured() { return 0; }
+cloudflared_tunnel_ready() {
+  printf 'probe\n' >> "$TEAGRAM_TEST_STACK_LOG"
+  return 1
+}
+compose_stack() {
+  local image_ref=$1
+  shift
+  [[ "$1" == ps ]] || return 2
+  printf '%s\n' postgres teagramd edge cloudflared
+  printf 'compose:%s:%s\n' "$image_ref" "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+}
+remove_legacy_squid_containers() { :; }
+stack_lock_release() { :; }
+stack_reconcile_locked
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            log = pathlib.Path(directory) / "unready.log"
+            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-stack-reconcile", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("cloudflared is running but its tunnel is not ready", result.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [f"compose:{active_ref}:ps --status running --services", "probe"],
+            )
+
     def test_stack_reconciler_recovers_missing_services_and_leaves_migrate_stopped(
         self,
     ) -> None:
         shell = r'''
 source "$1"
 active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+cloudflared_token_configured() { return 0; }
+cloudflared_tunnel_ready() { return 0; }
 compose_stack() {
   local image_ref=$1
   shift
@@ -1688,6 +1732,8 @@ stack_reconcile_locked
         shell = r'''
 source "$1"
 active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+cloudflared_token_configured() { return 0; }
+cloudflared_tunnel_ready() { return 0; }
 compose_stack() {
   local image_ref=$1
   shift
@@ -1765,6 +1811,8 @@ stack_reconcile_locked
         shell = r'''
 source "$1"
 active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+cloudflared_token_configured() { return 0; }
+cloudflared_tunnel_ready() { return 0; }
 disable_existing_restart_policies() { :; }
 compose_stack() {
   local image_ref=$1

@@ -423,6 +423,8 @@ jq '.services.edge.networks.backend.ipv4_address = "198.18.130.4"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/edge-address.json"
 jq '.services.edge.ulimits.nofile.hard = 65536' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/nofile.json"
+jq '.services.cloudflared.mem_limit = "29360128"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/cloudflared-memory.json"
 jq '.services["budget-probe"] = {
   image: ("fixture@sha256:" + ("a" * 64)),
   mem_limit: "62914560",
@@ -1680,19 +1682,12 @@ if [[ ${1:-} == inspect ]]; then
       postgres) limit=71303168; pid=41001 ;;
       teagramd) limit=49283072; pid=41002 ;;
       edge) limit=6291456; pid=41005 ;;
-      cloudflared) limit=29360128; pid=41006 ;;
+      cloudflared) limit=50331648; pid=41006; health=none ;;
       migrate) status=exited; limit=134217728; pid=0; health=none ;;
       *) printf 'unexpected runtime service: %s\n' "$service" >&2; exit 64 ;;
     esac
     if [[ $scenario == runtime-oom-killed && $service == teagramd ]]; then
       oom_killed=true
-    fi
-    if [[ $scenario == runtime-cloudflared-disconnected && $service == cloudflared ]] \
-      || [[ $scenario == runtime-cloudflared-omitted && $service == cloudflared ]]; then
-      health=unhealthy
-    fi
-    if [[ $scenario == runtime-cloudflared-no-healthcheck && $service == cloudflared ]]; then
-      health=none
     fi
     if [[ $scenario == runtime-delayed-start ]]; then
       count_file=${TEAGRAM_TEST_RUNTIME_FIXTURE:?}/inspect-count-$service
@@ -1907,13 +1902,19 @@ runtime_pid() {
 
 prepare_runtime_memory_fixture() {
   local scenario=$1 available_kib=$2 service pid limit cgroup_limit peak oom_kill anon kernel shmem
+  mkdir -p "$RUNTIME_FIXTURE/secrets"
+  if [[ $scenario == runtime-cloudflared-held-aside ]]; then
+    printf 'TUNNEL_TOKEN=\n' > "$RUNTIME_FIXTURE/secrets/cloudflared.env"
+  else
+    printf 'TUNNEL_TOKEN=fixture-live-token\n' > "$RUNTIME_FIXTURE/secrets/cloudflared.env"
+  fi
   for service in postgres teagramd edge cloudflared; do
     pid=$(runtime_pid "$service")
     case "$service" in
       postgres) limit=71303168 ;;
       teagramd) limit=49283072 ;;
       edge) limit=6291456 ;;
-      cloudflared) limit=29360128 ;;
+      cloudflared) limit=50331648 ;;
     esac
     cgroup_limit=$limit
     if [[ $scenario == runtime-cgroup-limit-mismatch && $service == edge ]]; then
@@ -2063,13 +2064,17 @@ run_migration_memory_gate_cases() {
 run_verify_runtime_case() {
   local scenario=$1 expected=$2 available_kib=${3:-200000} timeout_seconds=${4:-180}
   local memory_scenario=${5:-runtime-test} memory_sample=${6:-end-of-start}
+  local tunnel_ready=ready
   local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS omit_cloudflared=0
   prepare_runtime_memory_fixture "$scenario" "$available_kib"
   [[ $scenario != runtime-cloudflared-omitted ]] || omit_cloudflared=1
+  [[ $scenario != runtime-cloudflared-disconnected ]] || tunnel_ready=not-ready
   if PATH="$MEMORY_TEST_BIN:$PATH" \
     TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
     TEAGRAM_TEST_RUNTIME_FIXTURE="$RUNTIME_FIXTURE" \
     TEAGRAM_DEMO_TEST_RUNTIME_FIXTURE="$RUNTIME_FIXTURE" \
+    TEAGRAM_DEMO_TEST_CLOUDFLARED_READY_RESULT="$tunnel_ready" \
+    TEAGRAM_DEMO_SECRETS_DIR="$RUNTIME_FIXTURE/secrets" \
     TEAGRAM_DEMO_TEST_PROC_ROOT="$RUNTIME_PROC_ROOT" \
     TEAGRAM_DEMO_TEST_CGROUP_ROOT="$RUNTIME_CGROUP_ROOT" \
     TEAGRAM_DEMO_TEST_MEMINFO_FILE="$RUNTIME_MEMINFO" \
@@ -2112,6 +2117,15 @@ run_verify_runtime_case() {
       ok "verify-runtime records the $memory_scenario checkpoint without cloudflared"
     else
       not_ok "verify-runtime records the $memory_scenario checkpoint without cloudflared"
+      cat "$output" >&2
+    fi
+  elif [[ $scenario == runtime-cloudflared-held-aside ]]; then
+    if ((status == 0)) && ! grep -Fq 'service=cloudflared ' "$output" \
+      && grep -Fq 'PASS cloudflared tunnel held aside; tunnel profile disabled' "$output" \
+      && grep -Fq "Lima runtime memory check passed scenario=$memory_scenario" "$output"; then
+      ok 'verify-runtime accepts the stack before the held-aside tunnel is enabled'
+    else
+      not_ok 'verify-runtime accepts the stack before the held-aside tunnel is enabled'
       cat "$output" >&2
     fi
   elif [[ $scenario == runtime-cache-filled-peak ]]; then
@@ -2270,6 +2284,56 @@ run_oom_event_monitor_real_daemon_case() {
   fi
 }
 
+if python3 - "$SCRIPT_DIR/cloudflared-probe.py" <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import importlib.util
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+
+
+spec = importlib.util.spec_from_file_location("cloudflared_probe", sys.argv[1])
+probe = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(probe)
+
+
+class ReadyHandler(BaseHTTPRequestHandler):
+    status = 200
+
+    def do_GET(self):
+        self.send_response(self.status)
+        self.end_headers()
+
+    def log_message(self, _format, *_args):
+        pass
+
+
+server = HTTPServer(("127.0.0.1", 0), ReadyHandler)
+thread = Thread(target=server.serve_forever, daemon=True)
+thread.start()
+try:
+    assert probe.tunnel_ready("127.0.0.1", server.server_port, timeout=1)
+    ReadyHandler.status = 503
+    assert not probe.tunnel_ready("127.0.0.1", server.server_port, timeout=1)
+finally:
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+with TemporaryDirectory() as directory:
+    token_file = Path(directory) / "cloudflared.env"
+    token_file.write_text('TUNNEL_TOKEN=""\n', encoding="utf-8")
+    assert not probe.tunnel_token_configured(str(token_file))
+    token_file.write_text("TUNNEL_TOKEN=fixture-token\n", encoding="utf-8")
+    assert probe.tunnel_token_configured(str(token_file))
+PY
+then
+  ok 'cloudflared host probe checks /ready without starting another cloudflared process'
+else
+  not_ok 'cloudflared host probe checks /ready without starting another cloudflared process'
+fi
+
 run_migration_probe_case 0
 run_migration_probe_case 7
 run_migration_memory_gate_cases
@@ -2279,8 +2343,9 @@ run_verify_runtime_case runtime-cloudflared-omitted ''
 run_verify_runtime_case runtime-cloudflared-omitted '' 200000 180 after-seed after-seed
 run_verify_runtime_case runtime-cloudflared-omitted '' 200000 180 after-reseed after-reseed
 run_verify_runtime_case runtime-cloudflared-omitted '' 200000 180 after-idle-3600s after-idle-3600s
-run_verify_runtime_case runtime-cloudflared-disconnected 'FAIL cloudflared: expected healthy, got unhealthy'
-run_verify_runtime_case runtime-cloudflared-no-healthcheck 'FAIL cloudflared: tunnel readiness healthcheck is unavailable'
+run_verify_runtime_case runtime-cloudflared-disconnected \
+  'FAIL runtime-readiness: services not ready within 5 seconds' 200000 5
+run_verify_runtime_case runtime-cloudflared-held-aside ''
 run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'
 run_verify_runtime_case runtime-event-gap 'FAIL startup-oom-events: event monitor continuity was interrupted'
 run_verify_runtime_case runtime-event-no-monitor 'FAIL startup-oom-events: no monitor startup record'
@@ -2320,6 +2385,18 @@ for heading in ("## Egress isolation", "## Cutover notes"):
     positions = [code.find(command) for command in commands]
     if any(position < 0 for position in positions) or positions != sorted(positions):
         raise SystemExit(f"{heading}: Lima first-start steps must be chained in safe order")
+
+cutover = readme.split("## Cutover notes", 1)[1]
+cutover_steps = [
+    "leave `TUNNEL_TOKEN=` empty",
+    "Set the `demo` environment's `DEMO_DEPLOY_HOST`",
+    "Dispatch `Deploy demo.`",
+    "After that deploy succeeds, move the existing tunnel token to Lima",
+    "stop and disable Charlie's connector",
+]
+positions = [cutover.find(step) for step in cutover_steps]
+if any(position < 0 for position in positions) or positions != sorted(positions):
+    raise SystemExit("Cutover notes: the web release must land before the tunnel moves from Charlie")
 PY
 
 # Criterion 2: every service has a memory limit, and the long-running ones fit
@@ -2331,8 +2408,12 @@ expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
   '[.services[] | select((.mem_limit | tonumber) < 6291456 or (.memswap_limit | tonumber) < 6291456)] | length == 0'
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
-expect 'criterion 2: service limits total 149 MiB within the 200 MiB budget' \
-  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 149 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "71303168" and .services.teagramd.mem_limit == "49283072" and .services.cloudflared.mem_limit == "29360128" and .services.edge.mem_limit == "6291456"'
+expect 'criterion 2: service limits total 169 MiB within the 200 MiB budget' \
+  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 169 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "71303168" and .services.teagramd.mem_limit == "49283072" and .services.cloudflared.mem_limit == "50331648" and .services.edge.mem_limit == "6291456"'
+expect 'criterion 2: cloudflared uses a host-probed ready signal without a second process' \
+  '.services.cloudflared.profiles == ["tunnel"] and (.services.cloudflared | has("healthcheck") | not) and .services.cloudflared.command[5] == "198.18.133.3:20241" and .services.cloudflared.networks.edge.ipv4_address == "198.18.133.3"'
+expect 'criterion 2: cloudflared keeps its 48 MiB budget and container hardening' \
+  '.services.cloudflared.mem_limit == "50331648" and .services.cloudflared.memswap_limit == "50331648" and .services.cloudflared.read_only == true and .services.cloudflared.cap_drop == ["ALL"] and (.services.cloudflared.security_opt | index("no-new-privileges:true") != null) and .services.cloudflared.ulimits.nofile.soft == 1048576 and .services.cloudflared.ulimits.nofile.hard == 1048576 and .services.cloudflared.cpus == 0.25 and .services.cloudflared.pids_limit == 64'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and ([.services | keys[]] | sort == ["cloudflared", "edge", "migrate", "postgres", "teagramd"])'
 expect 'criterion 2: server has a 47 MiB limit and 17 MiB Go memory limit' \
@@ -2456,6 +2537,7 @@ assert_config_failure 'check.sh rejects qa-invite' 'FAIL config-qa-invite:' "$TA
 assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL server-network:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
 assert_config_failure 'check.sh rejects a missing CF proxy allowlist' 'FAIL server-network:' "$TAMPERED_CONFIG_DIR/missing-cf-allowlist.json"
 assert_config_failure 'check.sh rejects a changed fixed edge address' 'FAIL edge-address:' "$TAMPERED_CONFIG_DIR/edge-address.json"
+assert_config_failure 'check.sh rejects a changed cloudflared memory budget' 'FAIL cloudflared-contract:' "$TAMPERED_CONFIG_DIR/cloudflared-memory.json"
 assert_config_failure 'check.sh rejects a lowered nofile limit' 'FAIL nofile-limits:' "$TAMPERED_CONFIG_DIR/nofile.json"
 assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
   'FAIL mem-limits: all services except one-shot migrate total 209 MiB, budget is 200 MiB' \
@@ -2757,7 +2839,7 @@ for name in env-file secret-files tunnel-token compose-config config-build confi
     not_ok "check.sh passes $name on the fixture"
   fi
 done
-if grep -q '^PASS mem-limits (149 MiB of 200 MiB)$' "$CHECK_OUT"; then
+if grep -q '^PASS mem-limits (169 MiB of 200 MiB)$' "$CHECK_OUT"; then
   ok 'check.sh reports the Lima memory total after removing HAProxy'
 else
   not_ok 'check.sh reports the Lima memory total after removing HAProxy'
@@ -2941,8 +3023,8 @@ else
   cat "$CHECK_OUT" >&2
 fi
 
-# The effective env_file value can be empty even when the file contains a
-# TUNNEL_TOKEN assignment, so inspect Compose's resolved environment.
+# An empty token keeps the profile disabled until after Deploy demo lands on
+# Lima. Compose still renders the service so check.sh can enforce its budget.
 printf 'TUNNEL_TOKEN=""\n' > "$SECRETS_DIR/cloudflared.env"
 chmod 600 "$SECRETS_DIR/cloudflared.env"
 set +e
@@ -2951,12 +3033,12 @@ check_status=$?
 set -e
 printf 'TUNNEL_TOKEN=fixture-tunnel-token\n' > "$SECRETS_DIR/cloudflared.env"
 chmod 600 "$SECRETS_DIR/cloudflared.env"
-if ((check_status == 1)) \
-  && grep -q '^FAIL tunnel-token: cloudflared.env:TUNNEL_TOKEN is missing or empty$' "$CHECK_OUT" \
-  && grep -q '^would_reject' "$CHECK_OUT"; then
-  ok 'check.sh rejects an empty effective tunnel token'
+if ((check_status == 0)) \
+  && grep -q '^PASS tunnel-token (held aside; tunnel profile disabled)$' "$CHECK_OUT" \
+  && grep -q '^would_apply' "$CHECK_OUT"; then
+  ok 'check.sh accepts a held-aside tunnel token while the tunnel profile is disabled'
 else
-  not_ok 'check.sh rejects an empty effective tunnel token'
+  not_ok 'check.sh accepts a held-aside tunnel token while the tunnel profile is disabled'
   cat "$CHECK_OUT" >&2
 fi
 

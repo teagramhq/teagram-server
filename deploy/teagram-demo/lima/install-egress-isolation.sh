@@ -718,11 +718,15 @@ compose_stack() {
   local script_dir
   shift
   local -a image_override=()
+  local -a profile_args=()
   if (( FRAGMENT_LINK_HOST_MIGRATED == 0 )); then
     script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
     python3 "$script_dir/../update-fragment-link-host.py" "$COMPOSE_ENV_FILE" >/dev/null ||
       fail 'cannot migrate the lima fragment-link host before rendering Compose'
     FRAGMENT_LINK_HOST_MIGRATED=1
+  fi
+  if cloudflared_token_configured; then
+    profile_args=(--profile tunnel)
   fi
   if [[ -n $active_image_ref ]]; then
     image_override=("TEAGRAM_DEMO_IMAGE_REF=$active_image_ref")
@@ -735,7 +739,29 @@ compose_stack() {
     "${image_override[@]}" \
     TEAGRAM_DEMO_SECRETS_DIR="$COMPOSE_SECRETS_DIR" \
     docker compose --env-file "$COMPOSE_ENV_FILE" --project-directory "$REPO_ROOT" \
-      -f "$COMPOSE_FILE" --project-name teagram-demo "$@"
+      -f "$COMPOSE_FILE" --project-name teagram-demo "${profile_args[@]}" "$@"
+}
+
+cloudflared_token_configured() {
+  local script_dir
+  script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  python3 "$script_dir/cloudflared-probe.py" token-configured \
+    "$COMPOSE_SECRETS_DIR/cloudflared.env"
+}
+
+cloudflared_tunnel_ready() {
+  local script_dir
+  script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  python3 "$script_dir/cloudflared-probe.py" ready 198.18.133.3
+}
+
+wait_for_cloudflared_ready() {
+  local deadline=$((SECONDS + DOCKER_READY_TIMEOUT_SECONDS))
+  while (( SECONDS < deadline )); do
+    cloudflared_tunnel_ready && return 0
+    sleep 2
+  done
+  return 1
 }
 
 active_release_image_ref() {
@@ -893,7 +919,11 @@ stack_reconcile_locked() {
   local -a running_services_list=()
   local -a missing_services=()
   local -A running=()
-  local -a expected_services=(postgres teagramd edge cloudflared)
+  local -a expected_services=(postgres teagramd edge)
+
+  if cloudflared_token_configured; then
+    expected_services+=(cloudflared)
+  fi
 
   active_image_ref=$(active_release_image_ref) \
     || fail 'cannot read the validated active Lima release'
@@ -914,8 +944,15 @@ stack_reconcile_locked() {
       compose_stack "$active_image_ref" up -d --no-build --no-deps \
         --wait --wait-timeout 120 "$service" \
         || fail "cannot recover stopped Lima demo service: $service"
+      if [[ $service == cloudflared ]] && ! wait_for_cloudflared_ready; then
+        printf '%s\n' 'cloudflared started but its tunnel is not ready; leaving reconnection to cloudflared' >&2
+      fi
     done
     printf 'restarted Lima demo services: %s\n' "${missing_services[*]}"
+  fi
+  if [[ -n ${running[cloudflared]:-} ]] && cloudflared_token_configured \
+    && ! cloudflared_tunnel_ready; then
+    printf '%s\n' 'cloudflared is running but its tunnel is not ready; leaving reconnection to cloudflared' >&2
   fi
   remove_legacy_squid_containers
   stack_lock_release

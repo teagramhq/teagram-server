@@ -12,7 +12,7 @@
 # password and the tunnel token. Never print it into a log or a comment.
 #
 # Images are pinned by digest and never built here. Memory limits (mem_limit,
-# MiB) of all long-running services add up to 149 MiB; migrate is one-shot.
+# MiB) of all long-running services add up to 169 MiB; migrate is one-shot.
 # Fixed subnets: backend 198.18.130.0/24, egress 198.18.132.0/24, edge
 # 198.18.133.0/24. The source-scoped FORWARD and DOCKER-USER isolation hooks
 # name these.
@@ -223,11 +223,14 @@ services:
   # on the edge network, not 127.0.0.1, because a container's loopback is its
   # own. The tunnel's origin in the Cloudflare dashboard must be
   # http://edge:8080 at cutover. The token comes from the root-only
-  # cloudflared.env file, which carries nothing else.
+  # cloudflared.env file, which carries nothing else. The tunnel profile stays
+  # off until that file has a token; the host probes /ready on the edge address
+  # so Docker does not start a second cloudflared process for health checks.
   cloudflared:
+    profiles: [tunnel]
     image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
     dns: *public-dns
-    command: ["tunnel", "--no-autoupdate", "--loglevel", "info", "--metrics", "127.0.0.1:20241", "run"]
+    command: ["tunnel", "--no-autoupdate", "--loglevel", "info", "--metrics", "198.18.133.3:20241", "run"]
     env_file:
       - ${TEAGRAM_DEMO_SECRETS_DIR:-/var/lib/teagram-demo/secrets}/cloudflared.env
     read_only: true
@@ -235,20 +238,17 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=4m
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 28m
-    memswap_limit: 28m
+    mem_limit: 48m
+    memswap_limit: 48m
     ulimits: *nofile
     cpus: "0.25"
     pids_limit: 64
     depends_on:
       edge:
         condition: service_started
-    healthcheck:
-      test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]
-      interval: 2s
-      timeout: 5s
-      retries: 20
-    networks: [edge]
+    networks:
+      edge:
+        ipv4_address: 198.18.133.3
     restart: "no"
     logging: *logging
 
