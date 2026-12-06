@@ -6,6 +6,7 @@ import * as smoke from "./readiness-integration-smoke.mjs";
 const {
   assertMixedStatusError,
   assertQaWssProof,
+  assertReadyScenario,
   assertSilentSharedWorkerError,
   assertSocketTargetMismatch,
   captureQaWssProof,
@@ -117,6 +118,38 @@ test("smoke failures identify the scenario, expectation and both values", () => 
   assert.match(line, /expected='websocket-not-ready'/u);
   assert.match(line, /observed=undefined/u);
   assert.equal(line.includes("\n"), false);
+});
+
+test("a failed readiness scenario reports its status and WebSocket diagnostic", () => {
+  const scenario = {
+    error: {
+      status: "error",
+      code: "websocket-not-ready",
+      diagnostic: {
+        wss_diagnostic: "worker-pending",
+        wss_targets: 0,
+        wss_handshakes: 0,
+        wss_target_match: false,
+        wss_status: 0,
+      },
+    },
+  };
+
+  let failure;
+  try {
+    assertReadyScenario(scenario, "sharedWorker");
+  } catch (error) {
+    failure = error;
+  }
+
+  const line = formatSmokeFailure(failure, "shared-worker");
+  assert.match(line, /scenario=shared-worker error=sharedWorker readiness failed: status=error code=websocket-not-ready/u);
+  assert.match(line, /worker-pending/u);
+  assert.doesNotMatch(line, /observed=undefined/u);
+});
+
+test("a ready readiness scenario is accepted", () => {
+  assertReadyScenario({ result: { status: "ready" } }, "sharedWorker");
 });
 
 test("a failed QA WSS proof reports its original message and failed connection", async () => {

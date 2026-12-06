@@ -302,7 +302,11 @@ async function runScenario(directory, scenario, certificate) {
     };
   } catch (error) {
     return {
-      error: { code: error?.code ?? "unexpected-failure", diagnostic: error?.wssDiagnostic },
+      error: {
+        status: "error",
+        code: error?.code ?? "unexpected-failure",
+        diagnostic: error?.wssDiagnostic,
+      },
       snapshot: fixture.observer.snapshot(),
       observationMs,
       appRequests: fixture.appRequests(),
@@ -401,6 +405,16 @@ function errorLine(result) {
 function assertNoDiagnosticLeaks(line) {
   assert.equal(line.includes("/"), false, "line.includes(\"/\")");
   assert.doesNotMatch(line, /canary|ts\.net|header|set-cookie|raw error|payload|credential/iu, "line");
+}
+
+export function assertReadyScenario(scenario, label) {
+  if (scenario.error) {
+    const { status, code, diagnostic } = scenario.error;
+    const details = [`status=${status}`, `code=${code}`];
+    if (diagnostic) details.push(`diagnostic=${JSON.stringify(diagnostic)}`);
+    throw new Error(`${label} readiness failed: ${details.join(" ")}`);
+  }
+  assert.equal(scenario.result?.status, "ready", `${label}.result?.status`);
 }
 
 function assertWssError(result, expected) {
@@ -576,7 +590,7 @@ async function main() {
     const mixedTargetDiagnostic = assertSocketTargetMismatch(mixedTarget, 2, 2);
 
     const sharedWorker = await runScenario(directory, "shared-worker", certificate);
-    assert.equal(sharedWorker.result?.status, "ready", "sharedWorker.result?.status");
+    assertReadyScenario(sharedWorker, "sharedWorker");
     assert.equal(JSON.stringify(sharedWorker.result), READY_LINE, "JSON.stringify(sharedWorker.result)");
     assert.equal(sharedWorker.upgrades, 1, "sharedWorker.upgrades");
 
