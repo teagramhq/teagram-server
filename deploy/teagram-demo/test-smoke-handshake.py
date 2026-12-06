@@ -144,6 +144,39 @@ class SmokeHandshakeTests(unittest.TestCase):
         self.assertTrue(expected(8080))
         self.assertTrue(expected(443, public=True))
 
+    def test_lima_smoke_samples_a_matching_origin_from_a_negated_character_class(self) -> None:
+        pattern = "https://[^a]*.example"
+        origin = smoke.sample_origin(pattern)
+        calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+        def capture(*args: object, **kwargs: object) -> None:
+            calls.append((args, kwargs))
+
+        with mock.patch.object(smoke, "websocket_handshake", side_effect=capture):
+            smoke.check_lima_websocket_policy(8080, [pattern], True)
+
+        def matching_probe(port: int, *, public: bool = False) -> bool:
+            return any(
+                args[0][0] == port
+                and args[0][1] == origin
+                and args[0][2] == 101
+                and args[1].get("public", False) == public
+                for args in calls
+            )
+
+        self.assertTrue(smoke.origin_pattern_matches(pattern, origin))
+        self.assertTrue(matching_probe(8080))
+        self.assertTrue(matching_probe(443, public=True))
+
+    def test_lima_smoke_requires_a_matching_allowed_origin_probe(self) -> None:
+        with (
+            mock.patch.object(smoke, "websocket_handshake"),
+            mock.patch.object(smoke, "origin_pattern_matches", return_value=False),
+            mock.patch("sys.stderr", new_callable=io.StringIO),
+            self.assertRaises(SystemExit),
+        ):
+            smoke.check_lima_websocket_policy(8080, ["https://web.teagram.io"], True)
+
     def test_lima_compose_policy_requires_the_cloudflare_trust_pair(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             path = pathlib.Path(temporary_directory) / "compose.json"

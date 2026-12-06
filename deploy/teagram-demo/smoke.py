@@ -146,10 +146,20 @@ def sample_origin(pattern: str) -> str:
             end = pattern.find("]", index + 1)
             if end == -1:
                 fail("Lima WebSocket origin pattern has an invalid character class")
-            members = pattern[index + 1 : end].lstrip("!^")
-            if not members:
+            character_class = pattern[index : end + 1].lower().replace("[^", "[!")
+            if not pattern[index + 1 : end]:
                 fail("Lima WebSocket origin pattern has an empty character class")
-            parts.append(members[0])
+            sample = next(
+                (
+                    candidate
+                    for candidate in "0123456789abcdefghijklmnopqrstuvwxyz-._"
+                    if fnmatch.fnmatchcase(candidate, character_class)
+                ),
+                None,
+            )
+            if sample is None:
+                fail("Lima WebSocket origin pattern has no simple character-class sample")
+            parts.append(sample)
             index = end
         else:
             parts.append(char)
@@ -193,8 +203,15 @@ def check_lima_websocket_policy(port: int, origins: list[str], browser_only: boo
     )
     if not candidates:
         fail("resolved Lima Compose WebSocket origin policy has no probe candidates")
+    allowed_origins = {
+        origin
+        for origin in candidates
+        if any(origin_pattern_matches(pattern, origin) for pattern in origins)
+    }
+    if not allowed_origins:
+        fail("resolved Lima Compose WebSocket origin policy has no matching probe candidate")
     for origin in sorted(candidates):
-        allowed = any(origin_pattern_matches(pattern, origin) for pattern in origins)
+        allowed = origin in allowed_origins
         websocket_handshake(port, origin, 101 if allowed else 403)
         websocket_handshake(443, origin, 101 if allowed else 403, public=True)
 
@@ -202,23 +219,16 @@ def check_lima_websocket_policy(port: int, origins: list[str], browser_only: boo
     no_origin_policy = "browser-only" if browser_only else None
     websocket_handshake(port, None, no_origin_status, no_origin_policy)
     websocket_handshake(443, None, no_origin_status, no_origin_policy, public=True)
-    allowed_origin = next(
-        (
-            origin for origin in sorted(candidates)
-            if any(origin_pattern_matches(pattern, origin) for pattern in origins)
-        ),
-        None,
+    allowed_origin = sorted(allowed_origins)[0]
+    websocket_handshake(port, allowed_origin, 400, cf_connecting_ip=None)
+    websocket_handshake(port, allowed_origin, 400, cf_connecting_ip="not-an-ip")
+    websocket_handshake(
+        port,
+        allowed_origin,
+        400,
+        cf_connecting_ip="192.0.2.44",
+        duplicate_cf_connecting_ip="192.0.2.45",
     )
-    if allowed_origin is not None:
-        websocket_handshake(port, allowed_origin, 400, cf_connecting_ip=None)
-        websocket_handshake(port, allowed_origin, 400, cf_connecting_ip="not-an-ip")
-        websocket_handshake(
-            port,
-            allowed_origin,
-            400,
-            cf_connecting_ip="192.0.2.44",
-            duplicate_cf_connecting_ip="192.0.2.45",
-        )
 
 
 def main() -> None:
