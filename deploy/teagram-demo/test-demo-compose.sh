@@ -1462,6 +1462,9 @@ for name, text, fragments in [
         'demo_wipe_lock_prepare "$LEGACY_ACTIVITY_LOCK" 0',
     ]),
     ("weekly wipe installer", weekly_installer, [
+        'source "$SCRIPT_DIR/deploy-target.sh"',
+        "demo_select_deploy_target",
+        'source "$SCRIPT_DIR/demo-common.sh"',
         "demo_cron_require_daemon",
         "demo_cron_require_utc",
         'demo_wipe_lock_prepare "$WIPE_LOCK" 0',
