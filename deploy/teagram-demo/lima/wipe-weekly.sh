@@ -8,7 +8,7 @@ demo_lima_wipe_render_config() {
       demo_fail 'Lima weekly-wipe preflight rejected the current stack'
       return 1
     }
-  demo_compose config --format json > "$destination" || {
+  demo_compose --profile tunnel config --format json > "$destination" || {
     demo_fail 'resolved Lima Compose configuration could not be rendered'
     return 1
   }

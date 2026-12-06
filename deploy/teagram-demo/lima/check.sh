@@ -18,7 +18,7 @@ BLOB_MIN_BYTES=$((3 * 1024 * 1024 * 1024))
 BLOB_MAX_BYTES=$((4 * 1024 * 1024 * 1024))
 MEMORY_BUDGET_BYTES=$((200 * 1024 * 1024))
 MIN_SERVICE_MEMORY_BYTES=$((6 * 1024 * 1024))
-COMPOSE_RENDER_COMMAND='docker compose --env-file <lima.env> --project-directory <checkout> -f deploy/teagram-demo/lima/compose.yaml --project-name teagram-demo config --format json'
+COMPOSE_RENDER_COMMAND='docker compose --env-file <lima.env> --project-directory <checkout> -f deploy/teagram-demo/lima/compose.yaml --project-name teagram-demo --profile tunnel config --format json'
 DEMO_SUBNETS=()
 REQUIRED_ENV_KEYS=(POSTGRES_PASSWORD TG_PUBLIC_LINK_PREFIX TG_FRAGMENT_LINK_HOST TG_AUTHKEY_ENC_KEY TEAGRAM_DEMO_TURNSTILE_SITE_KEY TEAGRAM_DEMO_IMAGE_REF TG_RSA_KEY_FINGERPRINT)
 SECRET_FILES=(turnstile-secret-key turnstile-qa-bypass-token)
@@ -134,7 +134,7 @@ render_config() {
     -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_IMAGE_REF \
     TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
     docker compose --env-file "$ENV_FILE" --project-directory "$REPO_ROOT" \
-    -f "$COMPOSE_FILE" --project-name teagram-demo \
+    -f "$COMPOSE_FILE" --project-name teagram-demo --profile tunnel \
     config --format json 2>&1 1>&"$stdout_fd") || status=$?
   exec {stdout_fd}>&-
   if ((status != 0)); then
@@ -148,7 +148,13 @@ render_config() {
 check_tunnel_token() {
   if ! jq -e '.services.cloudflared.environment.TUNNEL_TOKEN | type == "string" and length > 0' \
     <<<"$CONFIG_JSON" >/dev/null; then
-    fail tunnel-token "cloudflared.env:TUNNEL_TOKEN is missing or empty"
+    if jq -e '.services.cloudflared.profiles == ["tunnel"] and
+      ((.services.cloudflared.environment.TUNNEL_TOKEN // "") == "")' \
+      <<<"$CONFIG_JSON" >/dev/null; then
+      pass 'tunnel-token (held aside; tunnel profile disabled)'
+    else
+      fail tunnel-token "cloudflared.env:TUNNEL_TOKEN is missing or empty"
+    fi
   else
     pass tunnel-token
   fi
@@ -194,11 +200,31 @@ check_config_shape() {
     ([.services | to_entries[] | select(.value.networks.backend.ipv4_address? == "198.18.130.2") | .key]
       == ["edge"]) and
     ([.services.edge.networks | keys[]] | sort == ["backend", "edge"]) and
-    ([.services.cloudflared.networks | keys[]] == ["edge"])
+    ([.services.cloudflared.networks | keys[]] == ["edge"]) and
+    .services.cloudflared.networks.edge.ipv4_address == "198.18.133.3"
   ' <<<"$CONFIG_JSON" >/dev/null; then
     fail edge-address "edge must be the only backend service at 198.18.130.2 and cloudflared must reach only edge"
   else
     pass edge-address
+  fi
+
+  if ! jq -e '
+    .services.cloudflared.profiles == ["tunnel"] and
+    (.services.cloudflared | has("healthcheck") | not) and
+    .services.cloudflared.command[5] == "198.18.133.3:20241" and
+    .services.cloudflared.mem_limit == "50331648" and
+    .services.cloudflared.memswap_limit == "50331648" and
+    .services.cloudflared.read_only == true and
+    .services.cloudflared.cap_drop == ["ALL"] and
+    (.services.cloudflared.security_opt | index("no-new-privileges:true") != null) and
+    .services.cloudflared.ulimits.nofile.soft == 1048576 and
+    .services.cloudflared.ulimits.nofile.hard == 1048576 and
+    .services.cloudflared.cpus == 0.25 and
+    .services.cloudflared.pids_limit == 64
+  ' <<<"$CONFIG_JSON" >/dev/null; then
+    fail cloudflared-contract "tunnel profile, single-process readiness, 48 MiB budget, and hardening must match the reviewed Lima contract"
+  else
+    pass cloudflared-contract
   fi
 
   local nofile_services
@@ -248,8 +274,8 @@ check_config_shape() {
       if (( sum > MEMORY_BUDGET_BYTES )); then
         fail mem-limits "all services except one-shot migrate total $((sum / 1048576)) MiB, budget is 200 MiB"
       else
-        if (( sum != 149 * 1024 * 1024 )); then
-          fail mem-limits "all long-running services total $((sum / 1048576)) MiB, expected 149 MiB"
+        if (( sum != 169 * 1024 * 1024 )); then
+          fail mem-limits "all long-running services total $((sum / 1048576)) MiB, expected 169 MiB"
         else
           pass "mem-limits ($((sum / 1048576)) MiB of 200 MiB)"
         fi

@@ -984,6 +984,7 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 compose = (root / "deploy/teagram-demo/lima/compose.yaml").read_text()
+compose_header = compose.split("\nname:", 1)[0]
 rollout = (root / "deploy/teagram-demo/lima/deploy-main.sh").read_text()
 preflight = rollout.split("lima_preflight() {", 1)[1].split("\n}", 1)[0]
 active_health = rollout.split("lima_check_active_health() {", 1)[1].split("\n}", 1)[0]
@@ -1010,6 +1011,10 @@ charlie_cleanup = charlie.split("demo_cleanup() {", 1)[1].split("\n}", 1)[0]
 forced = (root / "deploy/teagram-demo/forced-command.sh").read_text()
 checks = {
     "lima Compose has no candidate server": "teagramd-next:" not in compose,
+    "Lima Compose post-cutover start enables the tunnel profile": (
+        "manual post-cutover start" in compose_header
+        and "--profile tunnel up -d" in compose_header
+    ),
     "lima rollout selects its deployment target": (
         rollout.index("DEMO_DEPLOY_TARGET=lima")
         < rollout.index('source "$SCRIPT_DIR/../demo-common.sh"')
