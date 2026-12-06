@@ -1,12 +1,13 @@
 # Public demo on lima: the demo stack from the root compose file without
 # qa-invite, sized for a 972 MiB host that also runs other stacks.
 #
-# Run `prepare-blobs.sh` once as root before starting the stack. It also creates
-# the writable edge runtime path outside the root-owned checkout. Then run
-# with the checkout as the project directory so the relative paths resolve as
-# they do in the root file:
+# For a manual post-cutover start, after setting TUNNEL_TOKEN in
+# cloudflared.env, run with the checkout as the project directory so relative
+# paths resolve as they do in the root file. Run `prepare-blobs.sh` once as root
+# first; it also creates the writable edge runtime path outside the checkout:
 #   docker compose --env-file <lima env file> --project-directory <checkout> \
-#     -f deploy/teagram-demo/lima/compose.yaml --project-name teagram-demo up -d
+#     -f deploy/teagram-demo/lima/compose.yaml --project-name teagram-demo \
+#     --profile tunnel up -d
 #
 # `docker compose config` prints environment values, including the database
 # password and the tunnel token. Never print it into a log or a comment.
