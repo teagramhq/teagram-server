@@ -2852,15 +2852,6 @@ func TestCanceledSeparateCommitContextReleasesWriter(t *testing.T) {
 }
 
 func TestCanceledActiveStatementOnlyRollsBackItsCaller(t *testing.T) {
-	h, err := Open(filepath.Join(t.TempDir(), "canceled-active-statement.db"), testKey(), Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { closeTestDB(t, h) })
-	if err := h.writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-
 	firstBlockStarted := make(chan struct{})
 	firstRelease := make(chan struct{})
 	secondBlockStarted := make(chan struct{})
@@ -2876,9 +2867,18 @@ func TestCanceledActiveStatementOnlyRollsBackItsCaller(t *testing.T) {
 			"BLOCK_SECOND": {started: secondBlockStarted, release: secondRelease, cancelErr: sqlite3.INTERRUPT},
 		},
 	}
-	h.writer = sql.OpenDB(connector)
+	h := &DB{
+		writer:          sql.OpenDB(connector),
+		reader:          sql.OpenDB(connector),
+		writeBatchDelay: writeBatchDelay,
+	}
 	h.writer.SetMaxOpenConns(1)
-	h.serverAdminGuard = false
+	h.writerGroup = newGroupedWrite(h)
+	t.Cleanup(func() { closeTestDB(t, h) })
+	batchDeadline := make(chan time.Time, 1)
+	h.writerGroup.newBatchTimer = func(time.Duration) groupedWriteTimer {
+		return manualGroupedWriteTimer{channel: batchDeadline}
+	}
 
 	first, err := h.BeginWriteTx(context.Background())
 	if err != nil {
@@ -3004,6 +3004,7 @@ func TestCanceledActiveStatementOnlyRollsBackItsCaller(t *testing.T) {
 	}
 	thirdCommit := make(chan error, 1)
 	go func() { thirdCommit <- third.tx.Commit() }()
+	batchDeadline <- time.Now()
 	if err := <-firstCommit; err != nil {
 		t.Fatalf("first caller after sibling cancellation: %v", err)
 	}
@@ -3014,17 +3015,22 @@ func TestCanceledActiveStatementOnlyRollsBackItsCaller(t *testing.T) {
 	connector.mu.Lock()
 	queries := append([]string(nil), connector.queries...)
 	connector.mu.Unlock()
-	commits, rollbacks := 0, 0
+	commits, batchRollbacks := 0, 0
+	var callerRollbacks []string
 	for _, query := range queries {
-		if strings.EqualFold(strings.TrimSpace(query), "COMMIT") {
+		normalized := strings.ToUpper(strings.TrimSpace(query))
+		if normalized == "COMMIT" {
 			commits++
 		}
-		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "ROLLBACK TO ") {
-			rollbacks++
+		if normalized == "ROLLBACK" {
+			batchRollbacks++
+		}
+		if strings.HasPrefix(normalized, "ROLLBACK TO ") {
+			callerRollbacks = append(callerRollbacks, normalized)
 		}
 	}
-	if commits != 1 || rollbacks != 1 {
-		t.Fatalf("writer commands have COMMIT=%d, ROLLBACK TO=%d; want one batch commit and one caller rollback: %v", commits, rollbacks, queries)
+	if commits != 1 || batchRollbacks != 0 || len(callerRollbacks) != 1 || callerRollbacks[0] != "ROLLBACK TO STORE_WRITE_2" {
+		t.Fatalf("writer commands have COMMIT=%d, ROLLBACK=%d, caller rollbacks=%v; want one batch commit and only the canceled caller's rollback: %v", commits, batchRollbacks, callerRollbacks, queries)
 	}
 }
 
@@ -3953,6 +3959,16 @@ type blockingExecConnector struct {
 	mu          sync.Mutex
 	queries     []string
 }
+
+type manualGroupedWriteTimer struct {
+	channel <-chan time.Time
+}
+
+func (timer manualGroupedWriteTimer) C() <-chan time.Time { return timer.channel }
+
+func (manualGroupedWriteTimer) Stop() bool { return true }
+
+func (manualGroupedWriteTimer) Reset(time.Duration) bool { return true }
 
 type blockingExec struct {
 	started   chan<- struct{}
