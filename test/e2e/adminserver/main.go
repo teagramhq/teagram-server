@@ -52,7 +52,7 @@ func main() {
 	}
 }
 
-func run(log *slog.Logger) error {
+func run(log *slog.Logger) (resultErr error) {
 	token := os.Getenv("TG_ADMIN_E2E_TOKEN")
 	if token == "" {
 		return os.ErrInvalid
@@ -61,7 +61,7 @@ func run(log *slog.Logger) error {
 	tokenHash := hex.EncodeToString(sum[:])
 
 	dsn := os.Getenv("TG_ADMIN_E2E_SHARED_DSN")
-	dropDB := func() {}
+	dropDB := func() error { return nil }
 	if dsn == "" {
 		var err error
 		dsn, dropDB, err = pgtest.DSNFor(os.Stderr)
@@ -69,7 +69,11 @@ func run(log *slog.Logger) error {
 			return err
 		}
 	}
-	defer dropDB()
+	defer func() {
+		if err := dropDB(); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("drop test database: %w", err))
+		}
+	}()
 	listenAddr := os.Getenv("TG_ADMIN_E2E_LISTEN_ADDR")
 	if listenAddr == "" {
 		listenAddr = adminListenAddr

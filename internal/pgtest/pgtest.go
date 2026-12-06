@@ -518,9 +518,9 @@ func PhotoDeriver() *photohash.Deriver {
 // DSNFor clones a fresh database from the template and returns its connection
 // string, for non-testing entry points such as the Playwright e2e server
 // (test/e2e/admin_server.go). The database is dropped when the returned
-// cleanup function runs; the caller owns its lifetime. out receives setup
-// diagnostics.
-func DSNFor(out io.Writer) (string, func(), error) {
+// cleanup function runs; the caller owns its lifetime. out receives setup and
+// cleanup diagnostics.
+func DSNFor(out io.Writer) (string, func() error, error) {
 	dialect, err := testDialect()
 	if err != nil {
 		return "", nil, err
@@ -533,10 +533,9 @@ func DSNFor(out io.Writer) (string, func(), error) {
 		if err := cloneSQLiteTemplate(path); err != nil {
 			return "", nil, err
 		}
-		return "sqlite:" + path, func() {
-			if err := removeSQLiteDatabase(path); err != nil {
-				_, _ = fmt.Fprintf(out, "pgtest cleanup SQLite database %s: %v\n", path, err) //nolint:errcheck // diagnostics only
-			}
+		return "sqlite:" + path, func() error {
+			err := removeSQLiteDatabase(path)
+			return reportCleanupError(out, err, "pgtest cleanup SQLite database %s: %v\n", path, err)
 		}, nil
 	}
 	if err := Prewarm(); err != nil {
@@ -560,11 +559,23 @@ func DSNFor(out io.Writer) (string, func(), error) {
 		return "", nil, fmt.Errorf("clone db: %w", err)
 	}
 
-	return replaceDBName(adminDSN, name), func() {
-		if err := dropDatabase(name); err != nil {
-			_, _ = fmt.Fprintf(out, "pgtest cleanup database %s: %v\n", name, err) //nolint:errcheck // diagnostics only
-		}
+	return replaceDBName(adminDSN, name), func() error {
+		err := dropDatabase(name)
+		return reportCleanupError(out, err, "pgtest cleanup database %s: %v\n", name, err)
 	}, nil
+}
+
+func reportCleanupError(out io.Writer, cleanupErr error, format string, args ...any) error {
+	if cleanupErr == nil {
+		return nil
+	}
+	if out == nil {
+		return cleanupErr
+	}
+	if _, err := fmt.Fprintf(out, format, args...); err != nil {
+		return errors.Join(cleanupErr, fmt.Errorf("pgtest write cleanup diagnostic: %w", err))
+	}
+	return cleanupErr
 }
 
 // randNameNoT generates a random hex name without a testing.TB, for entry

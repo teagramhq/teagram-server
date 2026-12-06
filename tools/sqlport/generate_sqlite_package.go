@@ -29,6 +29,7 @@ type DBTX interface {
 	ExecContext(context.Context, string, ...interface{}) (sql.Result, error)
 	QueryContext(context.Context, string, ...interface{}) (*sqlite.Rows, error)
 	QueryRowContext(context.Context, string, ...interface{}) *sqlite.Row
+	WriteQueryRowContext(context.Context, string, ...interface{}) *sqlite.Row
 }
 
 type Queries struct {
@@ -53,12 +54,7 @@ func (q *Queries) ReadQueryRowContext(ctx context.Context, query string, args ..
 }
 
 func (q *Queries) WriteQueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row {
-	if writer, ok := q.db.(interface {
-		WriteQueryRowContext(context.Context, string, ...interface{}) *sqlite.Row
-	}); ok {
-		return writer.WriteQueryRowContext(ctx, query, args...)
-	}
-	return q.db.QueryRowContext(ctx, query, args...)
+	return q.db.WriteQueryRowContext(ctx, query, args...)
 }
 `
 

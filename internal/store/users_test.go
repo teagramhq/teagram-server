@@ -601,6 +601,7 @@ func TestCreateUsernameUserNoPhoneConflict(t *testing.T) {
 }
 
 func TestCreateUsernameUserProvisionsUpdateState(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to verify update_state provisioning")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -609,9 +610,13 @@ func TestCreateUsernameUserProvisionsUpdateState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create username user: %v", err)
 	}
-	// A state read proves update_state was provisioned during account creation.
-	if _, err := s.StateWithoutUnread(ctx, u.ID); err != nil {
-		t.Fatalf("read update_state: %v", err)
+	var exists bool
+	if err := store.StorePool(s).QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM update_state WHERE user_id = $1)", u.ID).Scan(&exists); err != nil {
+		t.Fatalf("check update_state provisioning: %v", err)
+	}
+	if !exists {
+		t.Fatal("create username user did not provision update_state")
 	}
 }
 

@@ -44,12 +44,13 @@ type writeContextScope struct {
 }
 
 type groupedWrite struct {
-	db       *DB
-	queue    chan *groupedTx
-	cancel   chan groupedCancellation
-	stop     chan struct{}
-	done     chan struct{}
-	stopOnce sync.Once
+	db         *DB
+	batchDelay time.Duration
+	queue      chan *groupedTx
+	cancel     chan groupedCancellation
+	stop       chan struct{}
+	done       chan struct{}
+	stopOnce   sync.Once
 }
 
 type groupedCancellation struct {
@@ -127,11 +128,12 @@ type completedWrite struct {
 
 func newGroupedWrite(db *DB) *groupedWrite {
 	group := &groupedWrite{
-		db:     db,
-		queue:  make(chan *groupedTx, writeQueueLimit),
-		cancel: make(chan groupedCancellation, writeQueueLimit),
-		stop:   make(chan struct{}),
-		done:   make(chan struct{}),
+		db:         db,
+		batchDelay: db.writeBatchDelay,
+		queue:      make(chan *groupedTx, writeQueueLimit),
+		cancel:     make(chan groupedCancellation, writeQueueLimit),
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 	go group.run()
 	return group
@@ -489,7 +491,7 @@ func (group *groupedWrite) run() {
 			return
 		}
 		if timer == nil {
-			timer = time.NewTimer(writeBatchDelay)
+			timer = time.NewTimer(group.batchDelay)
 			timerC = timer.C
 			return
 		}
@@ -499,7 +501,7 @@ func (group *groupedWrite) run() {
 			default:
 			}
 		}
-		timer.Reset(writeBatchDelay)
+		timer.Reset(group.batchDelay)
 		timerC = timer.C
 	}
 

@@ -2,6 +2,7 @@ package pgtest
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -11,6 +12,24 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/testcontainers/testcontainers-go"
 )
+
+type failingDiagnosticWriter struct{ err error }
+
+func (w failingDiagnosticWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestCleanupDiagnosticReturnsWriterFailure(t *testing.T) {
+	cleanupErr := errors.New("database cleanup failed")
+	writeErr := errors.New("diagnostic output failed")
+
+	err := reportCleanupError(failingDiagnosticWriter{err: writeErr}, cleanupErr,
+		"pgtest cleanup database %s: %v\n", "test_db", cleanupErr)
+	if !errors.Is(err, cleanupErr) {
+		t.Fatalf("cleanup diagnostic error = %v, want cleanup failure", err)
+	}
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("cleanup diagnostic error = %v, want output failure", err)
+	}
+}
 
 func TestSQLiteOptOutLookupAllowsParentEntryForSubtests(t *testing.T) {
 	reasons := map[string]string{

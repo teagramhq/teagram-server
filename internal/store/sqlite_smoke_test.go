@@ -633,7 +633,7 @@ func TestSQLiteFailedMiddleSavepointKeepsNeighborRowsPtsAndNotifications(t *test
 
 func TestSQLiteCancellationAfterSavepointReleaseDoesNotAbortBatch(t *testing.T) {
 	ctx := context.Background()
-	database, err := sqlite.Open(filepath.Join(t.TempDir(), "cancelled-released-savepoint.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	database, err := sqlite.Open(filepath.Join(t.TempDir(), "cancelled-released-savepoint.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{WriteBatchDelay: 5 * time.Second})
 	if err != nil {
 		t.Fatalf("open encrypted SQLite database: %v", err)
 	}
@@ -727,33 +727,20 @@ func TestSQLiteCancellationAfterSavepointReleaseDoesNotAbortBatch(t *testing.T) 
 	}
 	cleanupStoreTx(t, ctx, third.tx)
 
-	// The third caller is activated only after the middle caller's savepoint
-	// has been released into the still-open group transaction.
+	// Keep the group batch window open while the third caller is activated, then
+	// cancel the middle commit while it waits for the outer group commit.
 	cancelCommit()
-	middleBatchOpen := false
 	select {
 	case err := <-secondCommit:
-		switch {
-		case errors.Is(err, context.Canceled):
-			middleBatchOpen = true
-		case err != nil:
-			t.Fatalf("middle caller commit after cancellation = %v, want context.Canceled or an already completed commit", err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("middle caller commit after cancellation = %v, want context.Canceled", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("canceled middle caller remained blocked on the group commit")
 	}
 	otherSession := &lockerTestDBTX{id: 92}
-	if middleBatchOpen {
-		if acquired, err := locker.TrySessionLock(ctx, otherSession, heldKey); err != nil || acquired {
-			t.Fatalf("session try-lock after canceled savepoint wait = %t, %v; want still held until batch closes", acquired, err)
-		}
-	} else {
-		if acquired, err := locker.TrySessionLock(ctx, otherSession, heldKey); err != nil || !acquired {
-			t.Fatalf("session try-lock after completed middle batch = %t, %v; want released lock", acquired, err)
-		}
-		if released, err := locker.SessionUnlock(ctx, otherSession, heldKey); err != nil || !released {
-			t.Fatalf("release lock probe = %t, %v; want true", released, err)
-		}
+	if acquired, err := locker.TrySessionLock(ctx, otherSession, heldKey); err != nil || acquired {
+		t.Fatalf("session try-lock after canceled savepoint wait = %t, %v; want still held until batch closes", acquired, err)
 	}
 	if err := insertGroupedSmokeUpdate(ctx, third.tx, 3, 3); err != nil {
 		t.Fatalf("insert third caller update: %v", err)
@@ -1528,6 +1515,10 @@ func (queries sqliteSmokeDBQueries) QueryRowContext(ctx context.Context, query s
 	return queries.db.WriteQueryRowContext(ctx, query, args...)
 }
 
+func (queries sqliteSmokeDBQueries) WriteQueryRowContext(ctx context.Context, query string, args ...any) *sqlite.Row {
+	return queries.db.WriteQueryRowContext(ctx, query, args...)
+}
+
 func (queries sqliteSmokeDBQueries) ReadQueryRowContext(ctx context.Context, query string, args ...any) *sqlite.Row {
 	return queries.db.QueryRowContext(ctx, query, args...)
 }
@@ -1544,6 +1535,10 @@ func (queries sqliteSmokeTxQueries) QueryContext(ctx context.Context, query stri
 
 func (queries sqliteSmokeTxQueries) QueryRowContext(ctx context.Context, query string, args ...any) *sqlite.Row {
 	return queries.tx.QueryRowContext(ctx, query, args...)
+}
+
+func (queries sqliteSmokeTxQueries) WriteQueryRowContext(ctx context.Context, query string, args ...any) *sqlite.Row {
+	return queries.tx.WriteQueryRowContext(ctx, query, args...)
 }
 
 type sqliteSmokeLocker struct{ Locker }
