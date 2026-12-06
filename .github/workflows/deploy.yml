@@ -147,6 +147,14 @@ jobs:
           kubectl kustomize deploy/k8s/prod > "$RUNNER_TEMP/k8s-prod.yaml"
           bash .github/scripts/check-k8s-prod-image-pins.sh \
             "$RUNNER_TEMP/k8s-prod.yaml"
+          tailscale_proxy_image=$(yq -r \
+            'select(.kind == "StatefulSet" and .metadata.name == "tailscale-proxy") | .spec.template.spec.containers[] | select(.name == "tailscale") | .image' \
+            "$RUNNER_TEMP/k8s-prod.yaml")
+          [[ "$tailscale_proxy_image" =~ ^ghcr\.io/tailscale/tailscale:[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]] || {
+            echo 'the rendered Tailscale proxy image is not pinned by digest' >&2
+            exit 1
+          }
+          echo "tailscale_proxy=$tailscale_proxy_image" >> "$GITHUB_OUTPUT"
 
       - name: Verify build provenance for every production image
         env:
@@ -265,7 +273,14 @@ jobs:
           MT_PROTO_ENDPOINT: teagram.tailaa4918.ts.net:2443
           DISCOVERY_URL: https://teagram.tailaa4918.ts.net/.well-known/teagramd/client
           LINK_SMOKE_URL: https://teagram.tailaa4918.ts.net/+k3s-smoke
-        run: bash deploy/k8s/deploy-release.sh "$RUNNER_TEMP/k8s-prod.yaml" "$DEPLOY_SHA"
+          TAILSCALE_PROXY_IMAGE: ${{ steps.pins.outputs.tailscale_proxy }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAILSCALE_PROXY_IMAGE" || "$TAILSCALE_PROXY_IMAGE" == null ]]; then
+            echo '::error::validated Tailscale proxy image pin is required for production Deploy' >&2
+            exit 1
+          fi
+          bash deploy/k8s/deploy-release.sh "$RUNNER_TEMP/k8s-prod.yaml" "$DEPLOY_SHA"
 
       - name: Remove the restricted cluster kubeconfig
         if: ${{ always() }}

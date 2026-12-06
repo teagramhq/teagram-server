@@ -254,7 +254,7 @@ services:
   # http://edge:8080 at cutover. The token comes from the root-only
   # cloudflared.env file, which carries nothing else.
   cloudflared:
-    image: cloudflare/cloudflared:2026.10.5@sha256:85b1ec2fdc5b311d309abd268f70eef071a595f011a38bf878938af25d084d17
+    image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
     dns: *public-dns
     command: ["tunnel", "--no-autoupdate", "--loglevel", "info", "--metrics", "127.0.0.1:20241", "run"]
     env_file:
