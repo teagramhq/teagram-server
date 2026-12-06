@@ -155,6 +155,7 @@ def demo_contract(compose: dict, tailnet: bool) -> None:
             require(seed_environment["TG_CLIENT_ADDR_CF_PROXY_CIDRS"] == "", "seed server has a public edge allowlist")
             require(seed_environment["TG_PUBLIC_WEBSOCKET_LISTEN_ADDR"] == "", "seed server enables the public listener")
             require(seed_environment["TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR"] == "", "seed server advertises a public listener")
+            require(seed_environment["TG_PUBLIC_WEBSOCKET_BROWSER_ONLY"] == "false", "seed server requires a public WebSocket listener")
 
     ingress = services["edge"]
     require(ingress["depends_on"]["teagramd"]["condition"] == "service_started", "public edge does not target the server")
