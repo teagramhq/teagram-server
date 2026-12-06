@@ -249,9 +249,15 @@ fi
    "$(yq -r '.spec.egress[1].ports[0].port' deploy/k8s/base/tailscale-proxy-egress.yaml)" == 8081 &&
    "$(yq -r '.spec.egress[1].to[0].podSelector.matchLabels."app.kubernetes.io/name"' deploy/k8s/base/tailscale-proxy-egress.yaml)" == linkselector &&
    "$(yq -r '[.spec.egress[2].ports[].port] | join(",")' deploy/k8s/base/tailscale-proxy-egress.yaml)" == '53,53' &&
-   "$(yq -r '[.spec.egress[3].ports[].port] | join(",")' deploy/k8s/base/tailscale-proxy-egress.yaml)" == '443,3478,41641' &&
+   "$(yq -r '.spec.egress[3].to[0].ipBlock.cidr' deploy/k8s/base/tailscale-proxy-egress.yaml)" == 0.0.0.0/0 &&
+   "$(yq -r '.spec.egress[3].ports | map(if has("port") then .port else "any" end) | join(",")' deploy/k8s/base/tailscale-proxy-egress.yaml)" == '443,any' &&
+   "$(yq -r '.spec.egress[3].ports[1].protocol' deploy/k8s/base/tailscale-proxy-egress.yaml)" == UDP &&
    "$(yq -r '.spec.egress[3].to[0].ipBlock.except | join(",")' deploy/k8s/base/tailscale-proxy-egress.yaml)" == '10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,169.254.0.0/16,127.0.0.0/8' &&
-   "$(yq -r '.spec.egress | length' deploy/k8s/base/tailscale-proxy-egress.yaml)" == 4 &&
+   "$(yq -r '.spec.egress[4].to[0].ipBlock.cidr' deploy/k8s/base/tailscale-proxy-egress.yaml)" == 192.168.64.0/24 &&
+   "$(yq -r '.spec.egress[4].ports | length' deploy/k8s/base/tailscale-proxy-egress.yaml)" == 1 &&
+   "$(yq -r '.spec.egress[4].ports[0].protocol' deploy/k8s/base/tailscale-proxy-egress.yaml)" == UDP &&
+   "$(yq -r '.spec.egress[4].ports[0].port' deploy/k8s/base/tailscale-proxy-egress.yaml)" == 41641 &&
+   "$(yq -r '.spec.egress | length' deploy/k8s/base/tailscale-proxy-egress.yaml)" == 5 &&
    "$(yq -r '[.spec.egress[].ports[].port] | map(select(. == 6443)) | length' deploy/k8s/base/tailscale-proxy-egress.yaml)" == 0 ]] ||
   fail 'the Tailscale proxy egress policy must limit cluster destinations and keep private and tailnet ranges blocked'
 python3 -B .github/scripts/test_k8s_bot_api_rollback.py >/dev/null ||
@@ -765,6 +771,11 @@ done
 [[ "$(yq eval-all -r '[.metadata.labels."app.kubernetes.io/name"] | join(",")' deploy/k8s/ci/tailnet-policy-probes.yaml)" == 'tailscale-proxy,linkselector,network-policy-probe' ]] ||
   fail 'the in-cluster probes must model tailnet, linkselector, and untrusted source identities'
 ci_linkselector_overlay="$(kubectl kustomize deploy/k8s/ci)"
+ci_proxy_egress="$(yq eval-all -r 'select(.kind == "NetworkPolicy" and .metadata.name == "tailscale-proxy-egress") | .spec.egress | to_json' <<<"$ci_linkselector_overlay")"
+base_overlay="$(kubectl kustomize deploy/k8s/base)"
+base_proxy_egress="$(yq eval-all -r 'select(.kind == "NetworkPolicy" and .metadata.name == "tailscale-proxy-egress") | .spec.egress | to_json' <<<"$base_overlay")"
+[[ -n "$ci_proxy_egress" && "$ci_proxy_egress" == "$base_proxy_egress" ]] ||
+  fail 'the CI overlay must preserve the base Tailscale proxy egress policy'
 ci_forwarded_header_rule="$(yq eval-all -r 'select(.kind == "NetworkPolicy" and .metadata.name == "teagramd-ingress") | .spec.ingress[2] | [.from[0].podSelector.matchLabels."app.kubernetes.io/name", .ports[0].port] | join(":")' <<<"$ci_linkselector_overlay")"
 [[ "$ci_forwarded_header_rule" == 'public-header-probe:2446' &&
    "$(yq eval-all -r 'select(.kind == "Pod" and .metadata.name == "public-header-probe") | .metadata.labels."app.kubernetes.io/component"' <<<"$ci_linkselector_overlay")" == ci-probe &&

@@ -57,6 +57,9 @@ spec:
         - protocol: TCP
           port: 443
         - protocol: UDP
-          port: 3478
+    - to:
+        - ipBlock:
+            cidr: 192.168.64.0/24
+      ports:
         - protocol: UDP
           port: 41641
