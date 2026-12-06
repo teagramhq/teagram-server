@@ -245,7 +245,8 @@ compose() {
     -u TG_RSA_KEY_FINGERPRINT -u TG_WEBSOCKET_ALLOWED_ORIGINS -u TG_WEBSOCKET_BROWSER_ONLY \
     -u TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS -u TG_PUBLIC_WEBSOCKET_BROWSER_ONLY \
     TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
-    docker compose --env-file "$ENV_FILE" --project-directory "$REPO_ROOT" "$@"
+    docker compose --env-file "$ENV_FILE" --project-directory "$REPO_ROOT" \
+      --profile tunnel "$@"
 }
 
 LIMA_JSON=$TMP_DIR/lima.json
@@ -3015,7 +3016,7 @@ if ((check_status == 1)) \
   && grep -q '^FAIL env-file: missing keys: POSTGRES_PASSWORD$' "$CHECK_OUT" \
   && grep -q '^FAIL compose-config: render failed;' "$CHECK_OUT" \
   && grep -q '^compose-config diagnostic: Docker Compose config failed; details withheld' "$CHECK_OUT" \
-  && grep -q 'command: docker compose --env-file <lima.env> --project-directory <checkout>' "$CHECK_OUT" \
+  && grep -q 'command: docker compose --env-file <lima.env> --project-directory <checkout> -f deploy/teagram-demo/lima/compose.yaml --project-name teagram-demo --profile tunnel config --format json' "$CHECK_OUT" \
   && grep -q '^would_reject' "$CHECK_OUT"; then
   ok 'check.sh reports a missing env key and Compose diagnostic'
 else
