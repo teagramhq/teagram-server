@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"sync"
@@ -90,9 +91,7 @@ var checkMsgIDTimeByDefault = true
 // msgIDTimeError returns the bad_msg_notification code for a client msg_id
 // outside the time window around now, or 0 when it is inside.
 func msgIDTimeError(msgID int64, now time.Time) int {
-	// The upper 32 bits are Unix seconds and the lower 32 a binary fraction.
-	frac := time.Duration((uint64(uint32(msgID)) * uint64(time.Second)) >> 32) //nolint:gosec // bounded by one second
-	sent := time.Unix(msgID>>32, int64(frac))
+	sent := msgIDTime(msgID)
 	switch {
 	case sent.Before(now.Add(-msgIDMaxPast)):
 		return badMsgIDTooLow
@@ -101,6 +100,12 @@ func msgIDTimeError(msgID int64, now time.Time) int {
 	default:
 		return 0
 	}
+}
+
+func msgIDTime(msgID int64) time.Time {
+	// The upper 32 bits are Unix seconds and the lower 32 a binary fraction.
+	frac := time.Duration((uint64(uint32(msgID)) * uint64(time.Second)) >> 32) //nolint:gosec // bounded by one second
+	return time.Unix(msgID>>32, int64(frac))
 }
 
 type rpcRequestError struct {
@@ -315,7 +320,8 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	}
 
 	if err := s.registry.sendSessionCreatedOnce(ctx, c.authKey.ID, msg.SessionID, s.clock.Now, func() error {
-		return c.sendSessionCreated(ctx, saltFromKeyID(c.authKey.ID))
+		firstMsgID := firstClientMsgID(s.log, msg.MessageID, msg.Data())
+		return c.sendSessionCreated(ctx, saltFromKeyID(c.authKey.ID), firstMsgID)
 	}); err != nil {
 		return markRequestFailureCause(requestFailureSessionCreated, err)
 	}
@@ -350,6 +356,33 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		return err
 	}
 	return s.handleWithHandler(c, req, handler)
+}
+
+// firstClientMsgID reports the earliest client message represented by a frame.
+// A container's inner messages carry the IDs of pending RPCs the client may
+// resend after new_session_created, so its threshold must be their minimum ID
+// rather than the later ID of the outer container.
+func firstClientMsgID(log *slog.Logger, messageID int64, body []byte) int64 {
+	buffer := &bin.Buffer{Buf: body}
+	id, err := buffer.PeekID()
+	if err != nil || id != proto.MessageContainerTypeID {
+		return messageID
+	}
+	var container proto.MessageContainer
+	if err := container.Decode(buffer); err != nil {
+		log.Warn("failed to decode client message container for session threshold", "msg_id", messageID, "err", err)
+		return messageID
+	}
+	if len(container.Messages) == 0 {
+		return messageID
+	}
+	first := container.Messages[0].ID
+	for _, message := range container.Messages[1:] {
+		if message.ID < first {
+			first = message.ID
+		}
+	}
+	return first
 }
 
 func pingDelayDisconnectReadTimeout(disconnectDelay int, fallback time.Duration) time.Duration {

@@ -854,6 +854,36 @@ func TestSendMediaUploadedPhotoRejectsInvalidJPEGWithoutChecksum(t *testing.T) {
 	rpcError(t, err, "MEDIA_INVALID")
 }
 
+func TestSendMediaWidgetIsRejectedAtLayer233(t *testing.T) {
+	if tg.Layer != 233 {
+		t.Fatalf("gotd schema layer = %d, want layer 233", tg.Layer)
+	}
+	ctx := context.Background()
+	s := openStore(t)
+	sender, err := s.CreateUser(ctx, "+15551296035")
+	if err != nil {
+		t.Fatalf("sender: %v", err)
+	}
+	recipient, err := s.CreateUser(ctx, "+15551296036")
+	if err != nil {
+		t.Fatalf("recipient: %v", err)
+	}
+	_, err = api.SendMediaForTest(s, sender.ID, newBlobs(t), api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
+		Peer:     api.InputPeerUser(sender.ID, recipient.ID),
+		Media:    &tg.InputMediaWidget{HTML: "<div>not enabled</div>"},
+		Message:  "widget must not be relayed",
+		RandomID: 45,
+	})
+	rpcError(t, err, "MEDIA_INVALID")
+	messages, err := s.History(ctx, sender.ID, store.PeerTypeUser, recipient.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("history after rejected widget: %v", err)
+	}
+	if len(messages) != 0 {
+		t.Fatalf("rejected widget stored %d messages", len(messages))
+	}
+}
+
 func TestSendMediaUploadedPhotoToPrivateUser(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

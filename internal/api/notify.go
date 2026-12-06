@@ -11,6 +11,7 @@ import (
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
 
+	"github.com/teagramhq/teagram-server/internal/layercompat"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/peerhash"
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -909,6 +910,10 @@ func (e synchronizedEncoder) Encode(b *bin.Buffer) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.enc.Encode(b)
+}
+
+func (e synchronizedEncoder) ForLayer(layer int64, known bool) bin.Encoder {
+	return synchronizedEncoder{mu: e.mu, enc: layercompat.ForLayer(e.enc, layer, known)}
 }
 
 // Transient fan-out uses a fixed worker set so one callback cannot create a

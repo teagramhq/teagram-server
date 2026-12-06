@@ -1,0 +1,6 @@
+# source: github.com/gotd/td v0.166.1 generated TL schema, layer 233
+body: { auth.signIn flags: 1
+  phone_number: REDACTED,
+  phone_code_hash: REDACTED,
+  phone_code: REDACTED,
+}
