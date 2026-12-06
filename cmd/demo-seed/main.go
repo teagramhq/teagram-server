@@ -524,14 +524,6 @@ func randomPassword() (string, error) {
 	return hex.EncodeToString(value), nil
 }
 
-func newTelegramClientAt(cfg apiConfig, host string) *telegram.Client {
-	return newTelegramClientWithStorageAt(cfg, host, &session.StorageMemory{})
-}
-
-func newTelegramClientWithStorageAt(cfg apiConfig, host string, storage session.Storage) *telegram.Client {
-	return telegram.NewClient(appID, appHash, telegramOptionsAt(cfg, host, storage))
-}
-
 func telegramOptionsAt(cfg apiConfig, host string, storage session.Storage) telegram.Options {
 	return telegram.Options{
 		DC:             cfg.dcID,
