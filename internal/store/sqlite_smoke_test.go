@@ -1181,9 +1181,9 @@ func TestSQLiteArrayAdapterPreservesEmptyAnd64BitIntegerJSON(t *testing.T) {
 
 func TestSQLiteAdapterPendingQueryReturnsTypedError(t *testing.T) {
 	adapter := newSQLiteQuerier(nil)
-	_, err := adapter.LockMessageSearchPostingDialogBuckets(context.Background(), db.LockMessageSearchPostingDialogBucketsParams{})
+	_, err := adapter.SearchResultsCalendarCount(context.Background(), db.SearchResultsCalendarCountParams{})
 	var notPorted *QueryNotPortedError
-	if !errors.As(err, &notPorted) || notPorted.Query != "LockMessageSearchPostingDialogBuckets" || !errors.Is(err, ErrQueryNotPorted) {
+	if !errors.As(err, &notPorted) || notPorted.Query != "SearchResultsCalendarCount" || !errors.Is(err, ErrQueryNotPorted) {
 		t.Fatalf("pending query error = %#v, want typed SQLite not-ported error", err)
 	}
 }

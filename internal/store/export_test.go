@@ -613,6 +613,11 @@ func StorePool(s *Store) *pgxpool.Pool {
 	return postgres.pool
 }
 
+func ExecStoreSQLForTest(ctx context.Context, s *Store, query string, args ...any) error {
+	_, err := s.pool.Exec(ctx, query, args...)
+	return err
+}
+
 // RegistrationInviteTableAccesses reports table/index scans recorded for the
 // invite table. Tests use the per-database counter to prove that validation
 // paths perform the same database work for present and absent handles.

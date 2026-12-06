@@ -19,11 +19,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	sqlite3 "github.com/ncruces/go-sqlite3"
@@ -82,6 +84,8 @@ type DB struct {
 }
 
 var errDBClosing = errors.New("sqlite: database is closed or closing")
+
+var sqliteURLPattern = regexp.MustCompile(`(?i)(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www\.)[^\s]+|[[:alnum:]-]+\.[[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)`)
 var errServerAdministrationElectionOpen = errors.New("server administrator election is open")
 
 // Rows wraps sql.Rows so Close can keep the process lock until the connection returns to its pool.
@@ -1224,6 +1228,8 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		{"sqlite_greatest", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteGreatest},
 		{"sqlite_least", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteLeast},
 		{"sqlite_unicode_lower", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnicodeLower},
+		{"sqlite_fts5_query", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteFTS5Query},
+		{"sqlite_message_has_url", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteMessageHasURL},
 		{"sqlite_unescape_like", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnescapeLike},
 		{"sqlite_blob_byte", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobByte},
 		{"sqlite_now_unix_micros", 0, sqlite3.INNOCUOUS, sqliteNowUnixMicros},
@@ -1234,6 +1240,43 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		}
 	}
 	return nil
+}
+
+func sqliteMessageHasURL(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if len(args) == 0 || args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	ctx.ResultBool(sqliteURLPattern.MatchString(args[0].Text()))
+}
+
+func sqliteFTS5Query(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if len(args) == 0 {
+		ctx.ResultText(`"__teagram_no_search_terms_5a6f9e__"`)
+		return
+	}
+	var terms []string
+	var term strings.Builder
+	flush := func() {
+		if term.Len() == 0 {
+			return
+		}
+		terms = append(terms, `"`+strings.ToLower(term.String())+`"`)
+		term.Reset()
+	}
+	for _, r := range args[0].Text() {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) || (unicode.IsMark(r) && term.Len() > 0) {
+			term.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	if len(terms) == 0 {
+		ctx.ResultText(`"__teagram_no_search_terms_5a6f9e__"`)
+		return
+	}
+	ctx.ResultText(strings.Join(terms, " AND "))
 }
 
 func sqliteGreatest(ctx sqlite3.Context, args ...sqlite3.Value) {

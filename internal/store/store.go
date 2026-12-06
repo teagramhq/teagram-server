@@ -442,6 +442,11 @@ func (s *Store) rawDB() DBTX {
 	return s.pool
 }
 
+func (s *Store) isSQLite() bool {
+	_, ok := s.pool.(*sqlitePool)
+	return ok
+}
+
 func (s *Store) begin(ctx context.Context) (NotifyingTx, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

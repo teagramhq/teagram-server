@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	sqlite3 "github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/ext/fts5"
 )
 
 type sqliteQueryValidator struct {
@@ -22,6 +23,9 @@ func newSQLiteQueryValidator(root string) (*sqliteQueryValidator, error) {
 	validator := &sqliteQueryValidator{conn: conn}
 	closeOnError := func(err error) (*sqliteQueryValidator, error) {
 		return nil, errors.Join(err, conn.Close())
+	}
+	if err := fts5.Register(conn); err != nil {
+		return closeOnError(fmt.Errorf("register FTS5 validator module: %w", err))
 	}
 	if err := registerSQLiteValidationFunctions(conn); err != nil {
 		return closeOnError(err)
@@ -58,6 +62,8 @@ func registerSQLiteValidationFunctions(conn *sqlite3.Conn) error {
 		"sqlite_unicode_lower":                          1,
 		"sqlite_unescape_like":                          1,
 		"sqlite_blob_byte":                              2,
+		"sqlite_fts5_query":                             1,
+		"sqlite_message_has_url":                        1,
 	}
 	for name := range sqliteFunctions {
 		if strings.HasPrefix(name, "sqlite_") {

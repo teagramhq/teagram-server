@@ -14,24 +14,22 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
-var errSQLiteRawQueryUnsupported = errors.New("store: raw PostgreSQL query is unavailable in SQLite mode")
-
 type sqlitePool struct {
 	db        *sqlite.DB
 	closeOnce sync.Once
 	closeErr  error
 }
 
-func (pool *sqlitePool) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
-	return pgconn.CommandTag{}, errSQLiteRawQueryUnsupported
+func (pool *sqlitePool) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
+	return sqliteRawExec(ctx, pool.db, query, args...)
 }
 
-func (pool *sqlitePool) Query(context.Context, string, ...any) (pgx.Rows, error) {
-	return nil, errSQLiteRawQueryUnsupported
+func (pool *sqlitePool) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
+	return sqliteRawQuery(ctx, pool.db, query, args...)
 }
 
-func (pool *sqlitePool) QueryRow(context.Context, string, ...any) pgx.Row {
-	return sqliteErrorRow{err: errSQLiteRawQueryUnsupported}
+func (pool *sqlitePool) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	return sqliteRawQueryRow(ctx, pool.db, query, args...)
 }
 
 func (pool *sqlitePool) Begin(ctx context.Context) (Tx, error) {
@@ -73,16 +71,16 @@ func (pool *sqlitePool) sqliteQueries() *dbsqlite.Queries { return dbsqlite.New(
 
 type sqlitePoolTx struct{ tx *sqlite.Tx }
 
-func (*sqlitePoolTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
-	return pgconn.CommandTag{}, errSQLiteRawQueryUnsupported
+func (tx *sqlitePoolTx) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
+	return sqliteRawExec(ctx, tx.tx, query, args...)
 }
 
-func (*sqlitePoolTx) Query(context.Context, string, ...any) (pgx.Rows, error) {
-	return nil, errSQLiteRawQueryUnsupported
+func (tx *sqlitePoolTx) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
+	return sqliteRawQuery(ctx, tx.tx, query, args...)
 }
 
-func (*sqlitePoolTx) QueryRow(context.Context, string, ...any) pgx.Row {
-	return sqliteErrorRow{err: errSQLiteRawQueryUnsupported}
+func (tx *sqlitePoolTx) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	return sqliteRawQueryRow(ctx, tx.tx, query, args...)
 }
 
 func (tx *sqlitePoolTx) Commit(ctx context.Context) error {
@@ -103,16 +101,16 @@ func (tx *sqlitePoolTx) IsSQLiteWriteTransaction() bool { return tx.tx.IsSQLiteW
 
 type sqlitePoolConn struct{ pool *sqlitePool }
 
-func (*sqlitePoolConn) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
-	return pgconn.CommandTag{}, errSQLiteRawQueryUnsupported
+func (conn *sqlitePoolConn) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
+	return conn.pool.Exec(ctx, query, args...)
 }
 
-func (*sqlitePoolConn) Query(context.Context, string, ...any) (pgx.Rows, error) {
-	return nil, errSQLiteRawQueryUnsupported
+func (conn *sqlitePoolConn) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
+	return conn.pool.Query(ctx, query, args...)
 }
 
-func (*sqlitePoolConn) QueryRow(context.Context, string, ...any) pgx.Row {
-	return sqliteErrorRow{err: errSQLiteRawQueryUnsupported}
+func (conn *sqlitePoolConn) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	return conn.pool.QueryRow(ctx, query, args...)
 }
 
 func (conn *sqlitePoolConn) Begin(ctx context.Context) (Tx, error) { return conn.pool.Begin(ctx) }
@@ -126,10 +124,6 @@ func (*sqlitePoolConn) Hijack() *pgx.Conn { return nil }
 func (*sqlitePoolConn) Release()          {}
 
 func (conn *sqlitePoolConn) sqliteQueries() *dbsqlite.Queries { return conn.pool.sqliteQueries() }
-
-type sqliteErrorRow struct{ err error }
-
-func (row sqliteErrorRow) Scan(...any) error { return row.err }
 
 func sqliteQueriesForDBTX(db *sqlite.DB, dbtx DBTX) *dbsqlite.Queries {
 	if notifying, ok := dbtx.(*notifyingTx); ok {

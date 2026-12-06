@@ -1690,6 +1690,9 @@ func parseTypingPayload(payload string) (peerID, fromID int64, event TypingEvent
 // confirm the listener is actually reading first; otherwise the notification
 // races the initial WaitForNotification call and is lost.
 func WaitForNotificationListener(ctx context.Context, s *Store, n int) error {
+	if s.isSQLite() {
+		return errors.New("notification listener inspection requires PostgreSQL")
+	}
 	const timeout = 30 * time.Second
 	deadline := time.Now().Add(timeout)
 	for {

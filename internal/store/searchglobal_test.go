@@ -56,6 +56,30 @@ func searchGlobal(t *testing.T, s *store.Store, userID int64, q string, cursor *
 	return hits
 }
 
+func TestSearchGlobalFTS5FindsOwnedMessagesInOrder(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	alice := mustUser(t, s, "+15551329991")
+	bob := mustUser(t, s, "+15551329992")
+
+	first := send(t, s, bob, alice, "red fox crossing", 9991)
+	second := send(t, s, bob, alice, "red fox sleeping", 9992)
+
+	hits := searchGlobal(t, s, alice.ID, "red fox", nil, 10)
+	if len(hits) != 2 {
+		t.Fatalf("hits = %d, want 2", len(hits))
+	}
+	if got := hitText(t, hits[0]); got != second.Text {
+		t.Errorf("newest hit = %q, want %q", got, second.Text)
+	}
+	if got := hitText(t, hits[1]); got != first.Text {
+		t.Errorf("older hit = %q, want %q", got, first.Text)
+	}
+	if misses := searchGlobal(t, s, alice.ID, "zzzz-no-such-message", nil, 10); len(misses) != 0 {
+		t.Fatalf("no-match hits = %d, want 0", len(misses))
+	}
+}
+
 // dateOwned pins an owned row's date so a test can assert an order that does not
 // depend on how fast the seed ran. Both search arms sort on whole seconds, so a
 // seed that lands every row in one second only ever exercises the tie-breakers.
@@ -186,7 +210,6 @@ func TestSearchGlobalGatesChannelPostsOnUnbannedMembership(t *testing.T) {
 // client's page sequence, so answering one here would silently drop every match
 // older than the page that lost its rows.
 func TestSearchGlobalRefillsAPageEmptiedBetweenReads(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -211,7 +234,7 @@ func TestSearchGlobalRefillsAPageEmptiedBetweenReads(t *testing.T) {
 	var once sync.Once
 	store.SetSearchPageHook(s, func() {
 		once.Do(func() {
-			if _, err := store.StorePool(s).Exec(ctx,
+			if err := store.ExecStoreSQLForTest(ctx, s,
 				`UPDATE messages SET deleted = true WHERE owner_id = $1 AND local_id = $2`,
 				alice.ID, newestID); err != nil {
 				t.Errorf("delete newest: %v", err)
@@ -234,7 +257,6 @@ func TestSearchGlobalRefillsAPageEmptiedBetweenReads(t *testing.T) {
 // matches still behind the cursor; the condition is transient, so it has to
 // surface as a retryable failure.
 func TestSearchGlobalRefillCapReportsContentionNotExhaustion(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -248,7 +270,7 @@ func TestSearchGlobalRefillCapReportsContentionNotExhaustion(t *testing.T) {
 		send(t, s, bob, alice, "deadline", int64(9401+i))
 	}
 	store.SetSearchPageHook(s, func() {
-		if _, err := store.StorePool(s).Exec(ctx,
+		if err := store.ExecStoreSQLForTest(ctx, s,
 			`UPDATE messages SET deleted = true
 			   WHERE owner_id = $1 AND deleted = false
 			     AND local_id = (SELECT max(local_id) FROM messages
