@@ -861,9 +861,9 @@ func verifyTurnstileWithAPI(ctx context.Context, api turnstileProbeAPI, username
 		return errors.New("sign-up probe returned an empty code hash")
 	}
 
-	// Use a separate identifier and unbound code hash so this check reaches the
-	// signup challenge without consuming the sendCode challenge or charging the
-	// signup IP limit.
+	// Use a separate identifier, unbound code hash, and valid name so this check
+	// reaches the signup challenge without consuming the sendCode challenge or
+	// charging the signup IP limit.
 	signupUsername, err := newProbeUsername()
 	if err != nil {
 		return err
@@ -871,7 +871,7 @@ func verifyTurnstileWithAPI(ctx context.Context, api turnstileProbeAPI, username
 	_, err = api.AuthSignUp(ctx, &tg.AuthSignUpRequest{
 		PhoneNumber:   signupUsername,
 		PhoneCodeHash: strings.Repeat("0", 32),
-		FirstName:     strings.Repeat("x", 65),
+		FirstName:     "Probe",
 		LastName:      "Probe",
 	})
 	if !isSignupCaptchaRequired(err) {

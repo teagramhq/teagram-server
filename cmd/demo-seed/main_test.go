@@ -276,8 +276,8 @@ func TestVerifyTurnstileProbePassesWithSigninGateDisabled(t *testing.T) {
 	if api.sendCodeRequest == nil || api.sendCodeRequest.PhoneNumber != username {
 		t.Fatalf("probe send-code request = %+v, want username %q", api.sendCodeRequest, username)
 	}
-	if api.signUpRequest == nil || api.signUpRequest.PhoneNumber == username || api.signUpRequest.PhoneCodeHash != strings.Repeat("0", 32) || len(api.signUpRequest.FirstName) != 65 {
-		t.Fatalf("probe sign-up request = %+v, want separate unbound challenge probe", api.signUpRequest)
+	if api.signUpRequest == nil || api.signUpRequest.PhoneNumber == username || api.signUpRequest.PhoneCodeHash != strings.Repeat("0", 32) || api.signUpRequest.FirstName != "Probe" {
+		t.Fatalf("probe sign-up request = %+v, want separate identifier, unbound challenge hash, and valid name", api.signUpRequest)
 	}
 }
 
@@ -300,8 +300,8 @@ func TestVerifyTurnstileProbeUsesSignupActionWhenSigninGateIsEnabled(t *testing.
 	if api.wrappedToken != token || api.wrappedSendCodeRequest == nil || api.wrappedSendCodeRequest.PhoneNumber != username {
 		t.Fatalf("signup-wrapped request = %+v, token present=%t; want the QA token and username %q", api.wrappedSendCodeRequest, api.wrappedToken != "", username)
 	}
-	if api.signUpRequest == nil || api.signUpRequest.PhoneNumber == username || api.signUpRequest.PhoneCodeHash != strings.Repeat("0", 32) {
-		t.Fatalf("signup gate request = %+v, want a separate unbound username and invalid 32-byte code hash", api.signUpRequest)
+	if api.signUpRequest == nil || api.signUpRequest.PhoneNumber == username || api.signUpRequest.PhoneCodeHash != strings.Repeat("0", 32) || api.signUpRequest.FirstName != "Probe" {
+		t.Fatalf("signup gate request = %+v, want separate identifier, unbound challenge hash, and valid name", api.signUpRequest)
 	}
 }
 
