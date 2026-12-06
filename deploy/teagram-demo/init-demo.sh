@@ -468,7 +468,8 @@ run_lima_identity_import() {
     return 1
   fi
 
-  if ! lima_compose config --format json \
+  # Compose omits inactive-profile services from config unless selected.
+  if ! lima_compose --profile tunnel config --format json \
     >"$TMP_DIR/lima-compose.json" 2>"$TMP_DIR/lima-compose.stderr"; then
     demo_fail 'Lima Compose configuration is invalid'
     return 1

@@ -15,8 +15,9 @@ EVENT_SINCE_FILE=${TEAGRAM_DEMO_TEST_EVENT_SINCE_FILE:-/run/teagram-demo-stack-s
 EVENT_LOG_FILE=${TEAGRAM_DEMO_TEST_OOM_EVENT_LOG:-/var/lib/teagram-demo/lima/runtime/oom-events.log}
 EVENT_MONITOR_PID_FILE=${TEAGRAM_DEMO_TEST_EVENT_MONITOR_PID_FILE:-/run/teagram-demo-stack-oom-monitor.pid}
 EVENT_MONITOR_CONTROL=${TEAGRAM_DEMO_TEST_EVENT_MONITOR_CONTROL:-$SCRIPT_DIR/oom-event-monitor-control.py}
-LONG_RUNNING_SERVICES=(postgres teagramd edge cloudflared)
+LONG_RUNNING_SERVICES=(postgres teagramd edge)
 ONE_SHOT_SERVICES=(migrate)
+readonly CLOUDFLARED_METRICS_ADDRESS=198.18.133.3
 MIN_HEADROOM_BYTES=$((2 * 1024 * 1024))
 MIN_AVAILABLE_KIB=$((100 * 1024))
 READY_TIMEOUT_SECONDS=${TEAGRAM_DEMO_TEST_READY_TIMEOUT_SECONDS:-180}
@@ -26,9 +27,26 @@ RUNTIME_DEADLINE_SECONDS=$((SECONDS + READY_TIMEOUT_SECONDS))
 READY_POLL_SECONDS=2
 failures=0
 READINESS_FAILURE=''
+ALLOW_HELD_ASIDE=0
 
-# CI cannot hold a connected tunnel, so its isolated start omits cloudflared.
-# The post-deploy check on lima, which never sets this, still requires it healthy.
+case "$#" in
+  0) ;;
+  1)
+    if [[ $1 == --allow-held-aside ]]; then
+      ALLOW_HELD_ASIDE=1
+    else
+      printf 'usage: %s [--allow-held-aside]\n' "$0" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    printf 'usage: %s [--allow-held-aside]\n' "$0" >&2
+    exit 2
+    ;;
+esac
+
+# CI fixtures may omit cloudflared. On Lima, only an explicit pre-cutover
+# invocation may accept the empty token while the tunnel is held aside.
 if [[ $OMIT_CLOUDFLARED != 0 && $OMIT_CLOUDFLARED != 1 ]] \
   || [[ $OMIT_CLOUDFLARED == 1 \
     && ( $SCENARIO != first-start && $SCENARIO != after-seed \
@@ -39,10 +57,38 @@ if [[ $OMIT_CLOUDFLARED != 0 && $OMIT_CLOUDFLARED != 1 ]] \
   exit 1
 fi
 if [[ $OMIT_CLOUDFLARED == 1 ]]; then
-  LONG_RUNNING_SERVICES=(postgres teagramd edge)
+  :
+elif python3 "$SCRIPT_DIR/cloudflared-probe.py" token-configured \
+  "$SECRETS_DIR/cloudflared.env"; then
+  LONG_RUNNING_SERVICES+=(cloudflared)
+  CLOUDFLARED_ENABLED=1
+else
+  token_probe_status=$?
+  case $token_probe_status in
+    1)
+      if ((ALLOW_HELD_ASIDE)); then
+        CLOUDFLARED_ENABLED=0
+        printf '%s\n' 'PASS cloudflared tunnel held aside; tunnel profile disabled'
+      else
+        printf '%s\n' \
+          'FAIL runtime-readiness: cloudflared token is empty; use --allow-held-aside only before cutover'
+        exit 1
+      fi
+      ;;
+    *)
+      printf '%s\n' \
+        'FAIL runtime-readiness: cloudflared token file is unreadable or lacks a valid TUNNEL_TOKEN assignment'
+      exit 1
+      ;;
+  esac
 fi
+CLOUDFLARED_ENABLED=${CLOUDFLARED_ENABLED:-0}
 
 compose() {
+  local -a profile_args=()
+  if ((CLOUDFLARED_ENABLED)); then
+    profile_args=(--profile tunnel)
+  fi
   run_with_runtime_deadline env \
     -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
     -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST \
@@ -50,7 +96,8 @@ compose() {
     -u TEAGRAM_DEMO_IMAGE_REF \
     TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
     docker compose --env-file "$ENV_FILE" --project-directory "$REPO_ROOT" \
-      --file "$COMPOSE_FILE" --project-name "$PROJECT_NAME" "$@"
+      --file "$COMPOSE_FILE" --project-name "$PROJECT_NAME" \
+      "${profile_args[@]}" "$@"
 }
 
 run_with_runtime_deadline() {
@@ -62,6 +109,14 @@ run_with_runtime_deadline() {
 fail() {
   printf 'FAIL %s: %s\n' "$1" "$2"
   failures=$((failures + 1))
+}
+
+cloudflared_is_ready() {
+  if [[ -n ${TEAGRAM_DEMO_TEST_RUNTIME_FIXTURE:-} ]]; then
+    [[ ${TEAGRAM_DEMO_TEST_CLOUDFLARED_READY_RESULT:-ready} == ready ]]
+    return
+  fi
+  python3 "$SCRIPT_DIR/cloudflared-probe.py" ready "$CLOUDFLARED_METRICS_ADDRESS"
 }
 
 check_nofile() {
@@ -104,15 +159,16 @@ wait_for_stack_ready() {
         continue
       fi
       read -r status exit_code oom_killed limit_bytes pid health <<<"$state"
-      if [[ $service == cloudflared && $health == none ]]; then
-        READINESS_FAILURE='cloudflared tunnel readiness healthcheck is unavailable'
-        return 1
+      if [[ $service == cloudflared ]] && ! cloudflared_is_ready; then
+        pending+=("$service tunnel=not-ready")
+        continue
       fi
-      if [[ $health == unhealthy ]]; then
+      if [[ $service != cloudflared && $health == unhealthy ]]; then
         READINESS_FAILURE="$service health=unhealthy"
         return 1
       fi
-      if [[ $status != "$expected" || ( $health != none && $health != healthy ) ]]; then
+      if [[ $status != "$expected" || ( $service != cloudflared \
+          && $health != none && $health != healthy ) ]]; then
         pending+=("$service status=$status health=$health")
       fi
     done
@@ -310,12 +366,9 @@ check_service() {
     return
   fi
   if [[ $service == cloudflared ]]; then
-    if [[ $health == none ]]; then
-      fail "$service" 'tunnel readiness healthcheck is unavailable'
+    if ! cloudflared_is_ready; then
+      fail "$service" 'tunnel readiness endpoint is not ready'
       return
-    fi
-    if [[ $health != healthy ]]; then
-      fail "$service" "expected healthy, got $health"
     fi
   elif [[ $expected == running && $health != none && $health != healthy ]]; then
     fail "$service" "expected healthy, got $health"
@@ -356,8 +409,9 @@ check_service() {
 }
 
 if ! command -v docker >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1 \
-  || ! command -v jq >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; then
-  fail tools 'docker, awk, jq, and timeout are required'
+  || ! command -v jq >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1 \
+  || ! command -v python3 >/dev/null 2>&1; then
+  fail tools 'docker, awk, jq, python3, and timeout are required'
 else
   if ! wait_for_stack_ready; then
     fail runtime-readiness "$READINESS_FAILURE"
