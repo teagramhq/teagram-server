@@ -224,8 +224,8 @@ def mock_kubectl() -> int:
                 os.environ["DEPLOY_RELEASE_TEST_CASE"] == "stalled-job-request"
                 and state["applied"]
                 and name == "db-migrations-newfixture"
-                and state["stalled_job_requests_remaining"] > 0
             ):
+                # A finite retry count could turn this into success.
                 request_timeout = next(
                     (
                         arg.split("=", maxsplit=1)[1]
@@ -240,9 +240,7 @@ def mock_kubectl() -> int:
                         file=sys.stderr,
                     )
                     return 42
-                state["stalled_job_requests_remaining"] -= 1
                 record(f"job-api-stalled request-timeout={request_timeout}")
-                save()
                 print(
                     "net/http: request canceled "
                     "(Client.Timeout exceeded while awaiting headers)",
@@ -737,9 +735,6 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         "lost_delete_responses_remaining": (
             1 if case == "lost-proxy-delete-response" else 0
         ),
-        "stalled_job_requests_remaining": (
-            20 if case == "stalled-job-request" else 0
-        ),
         "failure_phase": failure_phase,
         "previous_failed_jobs": [existing_failed_job] if existing_failed_job else [],
         "fresh_failed_jobs": [fresh_failed_job] if fresh_failed_job else [],
@@ -915,6 +910,8 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                     break
             if "logs job/db-migrations-newfixture request-timeout=10s" not in log:
                 failures.append("the final Job log fetch was not bounded to 10 seconds")
+            if "retry deadline expired for kubectl get" not in result.stdout:
+                failures.append("the stalled Job API did not exhaust its bounded retry deadline")
             if "deploy=failed sha=" not in result.stdout:
                 failures.append("the stalled Job request prevented the rollback handler")
         if case == "proxy-verification-skipped":
