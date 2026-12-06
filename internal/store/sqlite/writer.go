@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -518,12 +519,24 @@ func (group *groupedWrite) run() {
 		stopTimer()
 		committedOK := false
 		var cleanupErr error
+		discardAfterRollbackFailure := func() error {
+			discardErr := conn.Raw(func(any) error { return sqldriver.ErrBadConn })
+			if discardErr != nil && !errors.Is(discardErr, sqldriver.ErrBadConn) {
+				return fmt.Errorf("sqlite: discard writer connection after failed rollback: %w", discardErr)
+			}
+			return nil
+		}
 		if batchErr == nil {
 			if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
 				batchErr = fmt.Errorf("sqlite: commit write group: %w", err)
 				_, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK")
 				cleanupErr = errors.Join(cleanupErr, rollbackErr)
 				batchErr = errors.Join(batchErr, rollbackErr)
+				if rollbackErr != nil {
+					discardErr := discardAfterRollbackFailure()
+					cleanupErr = errors.Join(cleanupErr, discardErr)
+					batchErr = errors.Join(batchErr, discardErr)
+				}
 			} else {
 				committedOK = true
 			}
@@ -531,6 +544,11 @@ func (group *groupedWrite) run() {
 			_, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK")
 			cleanupErr = errors.Join(cleanupErr, rollbackErr)
 			batchErr = errors.Join(batchErr, rollbackErr)
+			if rollbackErr != nil {
+				discardErr := discardAfterRollbackFailure()
+				cleanupErr = errors.Join(cleanupErr, discardErr)
+				batchErr = errors.Join(batchErr, discardErr)
+			}
 		}
 		if committedOK {
 			for _, item := range committed {

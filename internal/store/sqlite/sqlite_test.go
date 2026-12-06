@@ -300,6 +300,104 @@ func TestWriteGroupFailedStatementCommitReturnsFailureAndRollsBackCaller(t *test
 	}
 }
 
+func TestOuterRollbackFailureDiscardsWriterConnection(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "rollback-failure-discards-connection.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() { closeTestDB(t, db) })
+	if err := db.writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rollbackErr := errors.New("outer rollback failed")
+	connector := &rollbackFailureConnector{rollbackErr: rollbackErr}
+	db.writer = sql.OpenDB(connector)
+	db.writer.SetMaxOpenConns(1)
+	db.serverAdminGuard = false
+
+	ctx := context.Background()
+	first, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin first caller: %v", err)
+	}
+	cleanupWriteTx(t, first)
+	if _, err := first.ExecContext(ctx, "FIRST"); err != nil {
+		t.Fatalf("write first caller: %v", err)
+	}
+
+	secondQueued := make(chan struct{})
+	secondBeginDone := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	secondCtx := WithWriteQueueObserver(ctx, func() { close(secondQueued) })
+	go func() {
+		tx, err := db.BeginWriteTx(secondCtx)
+		secondBeginDone <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	select {
+	case <-secondQueued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second caller was not admitted to the writer queue")
+	}
+
+	var abortedNotifications atomic.Int64
+	firstCommitDone := make(chan error, 1)
+	go func() {
+		firstCommitDone <- first.CommitWithPostCommitHook(ctx, func() {
+			abortedNotifications.Add(1)
+		})
+	}()
+	var second *Tx
+	select {
+	case result := <-secondBeginDone:
+		if result.err != nil {
+			t.Fatalf("begin second caller: %v", result.err)
+		}
+		second = result.tx
+	case <-time.After(5 * time.Second):
+		t.Fatal("second caller did not start after the first savepoint released")
+	}
+	cleanupWriteTx(t, second)
+	if _, err := second.ExecContext(ctx, "FATAL"); !errors.Is(err, sqlite3.IOERR) {
+		t.Fatalf("fatal second statement error = %v, want sqlite IOERR", err)
+	}
+	select {
+	case err := <-firstCommitDone:
+		if !errors.Is(err, sqlite3.IOERR) || !errors.Is(err, rollbackErr) {
+			t.Fatalf("first caller commit error = %v, want IOERR and outer rollback failure", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first caller did not receive the failed group result")
+	}
+	if got := abortedNotifications.Load(); got != 0 {
+		t.Fatalf("aborted group published %d notifications, want 0", got)
+	}
+
+	next, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin write after failed outer rollback: %v", err)
+	}
+	cleanupWriteTx(t, next)
+	if _, err := next.ExecContext(ctx, "NEXT"); err != nil {
+		t.Fatalf("write after failed outer rollback: %v", err)
+	}
+	var recoveredNotifications atomic.Int64
+	if err := next.CommitWithPostCommitHook(ctx, func() { recoveredNotifications.Add(1) }); err != nil {
+		t.Fatalf("commit write after failed outer rollback: %v", err)
+	}
+	if got := recoveredNotifications.Load(); got != 1 {
+		t.Fatalf("next write published %d notifications, want 1", got)
+	}
+	if got := connector.connectionCount(); got < 2 {
+		t.Fatalf("physical writer connections = %d, want a fresh connection after rollback failure", got)
+	}
+}
+
 func TestGroupedRowsCloseReturnsWhenCallerFinishesAfterCloseQueued(t *testing.T) {
 	pool := sql.OpenDB(&rowsCloseErrorConnector{})
 	t.Cleanup(func() {
@@ -3905,6 +4003,95 @@ func (conn *blockingExecConn) ExecContext(ctx context.Context, query string, _ [
 				return nil, conn.connector.cancelErr
 			}
 			return nil, ctx.Err()
+		}
+	}
+	return driver.RowsAffected(1), nil
+}
+
+type rollbackFailureConnector struct {
+	mu             sync.Mutex
+	conns          []*rollbackFailureConn
+	rollbackErr    error
+	rollbackFailed bool
+}
+
+func (connector *rollbackFailureConnector) Connect(context.Context) (driver.Conn, error) {
+	connector.mu.Lock()
+	conn := &rollbackFailureConn{connector: connector, id: len(connector.conns) + 1}
+	connector.conns = append(connector.conns, conn)
+	connector.mu.Unlock()
+	return conn, nil
+}
+
+func (connector *rollbackFailureConnector) Driver() driver.Driver { return connector }
+
+func (connector *rollbackFailureConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+func (connector *rollbackFailureConnector) connectionCount() int {
+	connector.mu.Lock()
+	defer connector.mu.Unlock()
+	return len(connector.conns)
+}
+
+type rollbackFailureConn struct {
+	connector *rollbackFailureConnector
+	id        int
+	mu        sync.Mutex
+	txOpen    bool
+	closed    bool
+}
+
+func (*rollbackFailureConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (conn *rollbackFailureConn) Close() error {
+	conn.mu.Lock()
+	conn.closed = true
+	conn.txOpen = false
+	conn.mu.Unlock()
+	return nil
+}
+
+func (*rollbackFailureConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("transaction API is not supported")
+}
+
+func (conn *rollbackFailureConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if conn.closed {
+		return nil, driver.ErrBadConn
+	}
+	switch normalized := strings.ToUpper(strings.TrimSpace(query)); {
+	case normalized == "BEGIN IMMEDIATE":
+		if conn.txOpen {
+			return nil, errors.New("transaction is already open")
+		}
+		conn.txOpen = true
+	case normalized == "COMMIT":
+		if !conn.txOpen {
+			return nil, errors.New("no transaction is open")
+		}
+		conn.txOpen = false
+	case normalized == "ROLLBACK":
+		if conn.id == 1 {
+			conn.connector.mu.Lock()
+			failRollback := !conn.connector.rollbackFailed
+			conn.connector.rollbackFailed = true
+			conn.connector.mu.Unlock()
+			if failRollback {
+				return nil, conn.connector.rollbackErr
+			}
+		}
+		conn.txOpen = false
+	case normalized == "FATAL":
+		return nil, sqlite3.IOERR
+	case strings.HasPrefix(normalized, "SAVEPOINT "), strings.HasPrefix(normalized, "RELEASE "), strings.HasPrefix(normalized, "ROLLBACK TO "):
+		if !conn.txOpen {
+			return nil, errors.New("savepoint command has no open transaction")
 		}
 	}
 	return driver.RowsAffected(1), nil
