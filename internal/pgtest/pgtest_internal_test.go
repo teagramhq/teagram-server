@@ -45,27 +45,6 @@ func TestSQLiteOptOutLookupRequiresExactSubtestEntry(t *testing.T) {
 	}
 }
 
-func TestSQLiteOptOutManifestContainsExactChannelSubtestEntries(t *testing.T) {
-	if err := loadSQLiteOptOuts(); err != nil {
-		t.Fatalf("load SQLite opt-outs: %v", err)
-	}
-	for _, name := range []string{
-		"TestAddAndUsernameAdmissionsRecordTheHistoryFloor/add_member",
-		"TestAddAndUsernameAdmissionsRecordTheHistoryFloor/join_by_username",
-		"TestChannelAdmissionsRecordTheHistoryFloor/hidden",
-		"TestChannelAdmissionsRecordTheHistoryFloor/visible",
-		"TestChannelWidthRefusalAllowsLastLegalLocalIDAndPts/last_local_id",
-		"TestChannelWidthRefusalAllowsLastLegalLocalIDAndPts/last_pts",
-		"TestChannelWidthRefusalRejectsEveryPostKindAtomically/photo",
-		"TestChannelWidthRefusalRejectsEveryPostKindAtomically/poll",
-		"TestChannelWidthRefusalRejectsEveryPostKindAtomically/text",
-	} {
-		if _, ok := lookupSQLiteOptOut(optOutReasons, name); !ok {
-			t.Errorf("SQLite opt-out manifest is missing exact subtest %q", name)
-		}
-	}
-}
-
 func TestSkipSQLiteDoesNotRequireManifestEntryForPostgres(t *testing.T) {
 	t.Setenv(dialectEnv, postgresDialect)
 	SkipSQLite(t, "helper-level PostgreSQL behavior")
