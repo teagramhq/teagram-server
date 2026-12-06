@@ -241,7 +241,15 @@ def mock_kubectl() -> int:
                         file=sys.stderr,
                     )
                     return 42
+                state["stalled_job_request_count"] += 1
                 record(f"job-api-stalled request-timeout={request_timeout}")
+                if state["stalled_job_request_count"] > 1:
+                    save()
+                    print(
+                        "mock kubectl: unexpected extra stalled Job poll after fixture deadline",
+                        file=sys.stderr,
+                    )
+                    return 42
                 state["fixture_clock_seconds"] = STALLED_JOB_DEADLINE_SECONDS
                 save()
                 print(
@@ -732,6 +740,7 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         "slow_rollout_elapsed_seconds": 0,
         "slow_rollout_operation_timeout": "missing",
         "slow_rollout_request_timeout": "missing",
+        "stalled_job_request_count": 0,
         "fixture_clock_seconds": 0,
         "proxy_pod_revision": baseline_update_revisions["statefulset/tailscale-proxy"],
         "proxy_pod_uid": "proxy-stale-uid",
@@ -929,6 +938,10 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
             if job_requests != [expected_request]:
                 failures.append(
                     "the stalled Job poll did not use its bounded two-second deadline"
+                )
+            if final_state["stalled_job_request_count"] != 1:
+                failures.append(
+                    "the stalled Job retry loop issued an extra poll at its deadline"
                 )
             if final_state["fixture_clock_seconds"] != STALLED_JOB_DEADLINE_SECONDS:
                 failures.append("the stalled Job timeout did not advance the fixture clock")
