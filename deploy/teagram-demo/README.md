@@ -10,18 +10,21 @@ demo still depends on it until its replacement lands. Current production runs
 on k3s with RustFS, as described in the
 [deployment guide](../k8s/README.md).
 
-The `turnstile-egress`, `haproxy`, and `edge` `/tmp` directories are disk-backed
-bind mounts under `.state/teagram-demo/tmp`, one directory per service. Deploy
-creates them as mode `1777`; `turnstile-egress` uses uid/gid `584792`, while the
-proxy directories are root-owned. Compose cannot apply the former
-`turnstile-egress` tmpfs `noexec,nosuid,nodev` flags to a bind mount. Enforcing
-those flags requires host filesystem mount options; container capability and
-read-only-root settings remain in Compose.
-The first deploy checks the running proxy configuration against the previous
-tmpfs layout and recreates the affected services in dependency order. Existing
-connections through HAProxy are interrupted during its recreation. If deployment
-fails before cutover, it restores the previous mounts when the previous server
-is confirmed healthy; an unconfirmed rollback requires operator inspection.
+The public and tailnet edge `/tmp` directories are bind mounts under
+`.state/teagram-demo/tmp`, created as mode `1777` for the unprivileged Nginx
+workers. The single server keeps its read-only root, persistent identity and
+blob mounts, and its existing secret mounts.
+
+The server joins the internal backend bridge and the dedicated direct-egress
+bridge `198.18.132.0/29`. That bridge has IPv6 disabled and belongs only to
+`teagramd`. Before a deploy stops public traffic, it installs and verifies an
+INPUT drop for the whole bridge subnet on the demo host. A root-owned systemd
+unit restores that rule before Docker starts after a host reboot. This blocks
+the server from reaching host services through the bridge gateway; public
+outbound HTTPS remains available for fixed Siteverify requests. The deploy
+probe runs inside the server's network namespace and checks the host, LAN,
+private, CGNAT, link-local, tailnet and demo bridge gateway addresses alongside
+public HTTPS and Siteverify.
 
 The install script waits until the public client config exposes
 `wss://demo.teagram.io/apiws` and the tracked API seeder is ready. It keeps the
@@ -51,16 +54,14 @@ layout and policy:
   install -d -o 65532 -g 65532 -m 0700 /srv/teagram-demo-blobs/data
   ```
 
-- The host firewall blocks egress to `10.0.0.0/8`, `172.16.0.0/12`,
-  `192.168.0.0/16` and `100.64.0.0/10`, and allows no route between the demo
-  and dev LXCs. The LXC is not joined to the tailnet. Do not expose `2443`,
-  `2446`, Postgres or Docker.
-- `teagramd` remains attached only to the internal backend network. Its HTTPS
-  verification calls use the `turnstile-egress` Squid proxy; that proxy alone
-  joins the outbound bridge and permits CONNECT from the fixed server and
-  HAProxy health-check addresses to `challenges.cloudflare.com:443`. The TLS
-  tunnel stays end-to-end, and the application sends site-verification
-  requests to `/turnstile/v0/siteverify`. The proxy has no host-published port.
+- The host firewall drops INPUT traffic sourced from `198.18.132.0/29`; deploy
+  installs the exact rule and enables its root-owned systemd unit. The LXC is
+  not joined to the tailnet. Do not expose `2443`, `2446`, Postgres or Docker.
+- `teagramd` joins the internal backend network and its dedicated IPv4 egress
+  bridge. It reaches public HTTPS directly, including Cloudflare's fixed
+  `/turnstile/v0/siteverify` endpoint. There is no outbound domain allowlist,
+  so the probe also confirms that private, CGNAT, link-local, host, bridge
+  gateway and tailnet addresses remain unreachable from the server namespace.
 - Run the demo's Cloudflare Tunnel connector in the demo LXC and route only
   `demo.teagram.io` to `http://127.0.0.1:8080`. The edge container publishes
   that origin on loopback only. The root serves the pinned Teagram Web private
@@ -69,12 +70,13 @@ layout and policy:
   demo server and auto-guest settings. The edge also serves the client
   discovery document and `/apiws`, returns 404 for `/admin`, and applies SPA
   fallback only to client routes. For
-  `/apiws`, Nginx forwards Cloudflare's `CF-Connecting-IP` to the private
-  HAProxy service. HAProxy validates that there is exactly one IP address,
-  sends it to teagramd in a PROXY-v2 header, and teagramd trusts only HAProxy's
-  fixed `198.18.130.2/32` address. HAProxy also forwards internal MTProto TCP
-  probes with PROXY-v2; its `2443` listener is available only on the internal
-  backend network. Neither HAProxy nor teagramd publishes a host port.
+  `/apiws`, Nginx forwards Cloudflare's `CF-Connecting-IP` to teagramd's public
+  WebSocket listener at `teagramd:2446`. The edge has fixed backend address
+  `198.18.130.2`; the optional tailnet edge uses `198.18.130.5`. Teagramd trusts
+  the header only from those two exact `/32` peers. The listener retains the
+  public registration, origin and browser-only policy. MTProto TCP at
+  `teagramd:2443` remains internal and socket-keyed. No server port is
+  published on the host.
 - Restrict the Cloudflare Tunnel and DNS configuration to `demo.teagram.io`.
   The public demo path does not serve the dev hostname or admin dashboard.
 
@@ -82,7 +84,7 @@ The public origin and discovery document advertise
 `demo.teagram.io:443`; browser clients use the separate WSS endpoint. Discovery
 CORS remains limited to `https://web.teagram.io`; WebSocket origin checks allow
 both `https://web.teagram.io` and `https://demo.teagram.io`. The demo enables
-`TG_WEBSOCKET_BROWSER_ONLY=true`, so upgrades without an allowed Origin return
+`TG_PUBLIC_WEBSOCKET_BROWSER_ONLY=true`, so upgrades without an allowed Origin return
 403 with `Teagram-Client-Policy: browser-only`. The app CSP keeps
 the current web directives and restricts `connect-src` to the demo WSS origin
 and Cloudflare Turnstile. Registration is open, the existing signup
@@ -93,17 +95,46 @@ budget, and 256 MiB per-account lifetime storage cap.
 Sticker and custom emoji pack imports are disabled (`TG_STICKER_IMPORT=off`);
 catalogue packs remain available to install and send.
 
-### Browser-only WebSocket threat model
+### Client-address, egress and deploy threat model
 
-The public `/apiws` Origin allowlist blocks browser pages served from unapproved
-origins and rejects WebSocket clients that omit Origin. The intended browser
-origins are `https://demo.teagram.io` and `https://web.teagram.io`. Origin is
-not authentication: a non-browser client can forge it, so the existing
-MTProto authentication, authorization, and rate limits remain necessary. This
-control does not protect against compromise of an allowed origin or stolen
-credentials. Demo seed and activity traffic use the private MTProto TCP path,
-not this public WebSocket endpoint. Deploy smoke tests check the no-Origin
-refusal and successful public handshakes from both allowed origins.
+The assets are per-client rate-limit attribution, the demo host and its LAN and
+tailnet, and the demo server's identity, Turnstile secret, auth-key encryption
+key, database and public guest data. A forged client address can bypass or
+collapse limits. A server compromise can use direct egress to exfiltrate
+demo-only secrets or send traffic from the demo host's public address.
+
+The public edge has fixed backend IP `198.18.130.2`; the optional tailnet edge
+has `198.18.130.5`. Teagramd's non-empty Cloudflare source allowlist contains
+only those `/32` values. It rejects missing, duplicate and malformed
+`CF-Connecting-IP` values on the public WebSocket listener. Smoke coverage sends
+an allowed `203.0.113.7` address through the public edge and checks the server
+log attribution. A separate probe connects from another backend peer with a
+forged header and verifies that teagramd ignores it and uses the socket peer.
+The public edge points at `teagramd:2446`, whose separate policy keeps the
+current registration setting, allowed origins and browser-only behavior.
+
+Teagramd's dedicated `198.18.132.0/29` bridge is non-internal for public HTTPS,
+IPv4-only and attached only to teagramd. The deploy installs a persistent host
+INPUT drop sourced from that subnet before it stops the existing stack. The
+probe runs inside teagramd's network namespace and checks the host, LAN,
+private, CGNAT, link-local, tailnet and each demo bridge gateway. It also checks
+public HTTPS and Cloudflare Siteverify. The public egress policy does not
+restrict destinations; it relies on the host bridge boundary and the fact that
+the server makes no request to a client-supplied URL. Any future URL fetch needs
+its own destination guard.
+
+Deploy snapshots PostgreSQL and the current client config before replacing the
+one server. After stopping ingress and the active server, it removes project
+containers absent from the resolved Compose services and the retired server
+container before reseeding; PostgreSQL remains running. It verifies the seed
+endpoint at `teagramd:2443`, waits for the server health check, confirms the
+Siteverify round trip, starts the edge and runs the public WebSocket smoke. If
+the candidate health or smoke check fails,
+the trap starts the previous pinned image with the same direct-egress bridge
+and non-empty address allowlist, verifies seed and Siteverify, restores the
+edge and confirms the demo serves again. Public guests can still forge Origin;
+Origin is not authentication, and all demo data is public by design and removed
+by the weekly wipe.
 
 `prepare-env.sh` keeps the Turnstile site key in `.env` and writes the Siteverify
 secret to `/var/lib/teagram-demo/secrets/turnstile-secret-key`. The merged demo
@@ -116,8 +147,8 @@ signup-action check; the probe never prints the token. The demo sets
 `TG_TURNSTILE_HOSTNAMES=web.teagram.io,demo.teagram.io` and
 `TG_ADVERTISE_DEMO_GUEST_SIGN_UP=true` so web.teagram.io advertises demo signup.
 The opt-in dev tailnet overlay adds `teagram-dev.tailaa4918.ts.net` to the
-Turnstile hostname allowlist for both server slots so first-use guest signup
-works from the tailnet page.
+Turnstile hostname allowlist so first-use guest signup works from the tailnet
+page.
 `TG_DEMO_GENERAL_CHAT_ENABLED=true` makes the API seed a single `General`
 supergroup owned by `demo_seed_owner` and attempts to add new sign-ups as a
 best-effort post-signup step. The seeder adds the precreated demo guest accounts
@@ -142,10 +173,8 @@ the next weekly wipe resets and re-seeds the demo.
 
 Run the owner-only moderation command from the demo LXC to remove a General
 message or permanently ban an ordinary member. Both commands run with the
-production Compose profile and connect to the internal HAProxy MTProto listener;
-HAProxy supplies the PROXY-v2 header and routes to the active server slot,
-including `teagramd-next` during a rolling deploy. Direct server endpoints are
-rejected:
+production Compose profile and connect directly to teagramd's internal MTProto
+listener at `teagramd:2443`. Direct server endpoints are rejected:
 
 ```sh
 sudo deploy/teagram-demo/moderate-general.sh delete-message MESSAGE_ID
@@ -159,12 +188,11 @@ group. No separate message-clear job runs between wipes.
 older prepared files to the approved value. `TG_STICKER_IMPORT=off` keeps users
 from uploading new sticker packs, while bundled catalogue stickers remain
 available to send. The same upload byte and storage caps apply to demo guests.
-Bootstrap and weekly reseed stop edge and HAProxy before seeding, then recreate
-teagramd with production configuration and verify the private path before edge
-starts. During a rolling deploy, the current server continues serving while
-the candidate is seeded. The candidate has no host-published port and is not
-in HAProxy's backend until seed verification finishes and Compose recreates it
-with production configuration; HAProxy enables it only afterward.
+Bootstrap, weekly reseed and deploy stop the public edge listeners before
+seeding. The server is recreated with production configuration, checked on its
+private MTProto listener, and verified against Siteverify before the edges
+start. The demo has one production server container and no host-published
+server port.
 
 ### Demo upload limits
 
@@ -180,10 +208,9 @@ bundled rather than accepted from clients.
 keep their existing TTL; completed file reads still enforce file-location and
 owner checks, and `upload.getFile` remains available for authorized media.
 The API seeder uses the internal backend network. Bootstrap and weekly wipe
-stop both public proxy paths, while rolling deploys keep the candidate out of
-HAProxy until seed verification finishes. The backend network has no external
-route or published server port. LXC root and containers already attached to
-that backend are trusted.
+stop the public edges while the server is seeded and verified. The backend
+network has no external route or published server port. LXC root and containers
+already attached to that backend are trusted.
 
 For an authorized browser QA run, a test harness can set the demo QA token in
 the web client origin's local storage under the key
@@ -267,12 +294,12 @@ from the selected main CI run, verifies the OCI revision label and pulled
 repository digest, and stores that digest with the selected server slot in a
 root-only release file.
 Compose uses that immutable digest for the API seed, server and maintenance
-containers. It creates the RSA identity once,
-generates the discovery document, runs migrations, and uses the existing
+containers. It creates the RSA identity once, generates the discovery
+document, runs migrations, and uses the existing
 `blob-mode-state.py initialize-local` publisher to record the durable local
 blob authority. It then creates the ordinary seed owner, fills and verifies
 the demo through the internal client API, restores production settings, checks
-Turnstile, and only then starts HAProxy and edge. It checks the loopback
+Turnstile, and only then starts the edge listeners. It checks the loopback
 discovery route, CORS, WebSocket handshake and admin 404. A failed partial
 install keeps the public edge down; inspect the authority and containers
 before retrying.
@@ -288,11 +315,11 @@ environment variable `TEAGRAM_DEMO_DEPLOY_ENABLED` is set to `true`.
 The reusable dev deploy reads `TEAGRAM_DEV_TAILNET_ENABLED` from the same
 GitHub environment. Unset or `false` keeps the existing configuration; `true`
 adds a separate Nginx listener on `127.0.0.1:8081` and allows
-`https://teagram-dev.tailaa4918.ts.net` only on the dev server slots. The public
+`https://teagram-dev.tailaa4918.ts.net` only on the dev server. The public
 demo workflow does not read this variable. The listener uses a dedicated
-bridge without outbound masquerading and reaches HAProxy through the private
-backend network. Its trusted forwarded-IP hop is the dedicated bridge gateway
-`198.18.134.1`, verified by the Compose policy test. After the dev deploy is
+bridge without outbound masquerading and reaches teagramd's public WebSocket
+listener through the private backend network. Its trusted forwarded-IP hop is
+the dedicated bridge gateway `198.18.134.1`, verified by the Compose policy test. After the dev deploy is
 verified, the host's `tailscale serve` can be pointed at that loopback port.
 The tailnet edge serves its own Web bootstrap config and discovery document so
 the Web client finds `/apiws` on the tailnet host. The deploy persists the chosen
@@ -302,7 +329,7 @@ recreates a server container without a deploy environment variable.
 When the dev deploy is unavailable, `Deploy demo.` also accepts a manual
 dispatch with an issue key. It deploys only the current `main` SHA after that
 SHA has a successful `CI` push run; the normal demo preflight, database backup,
-candidate checks and rollback still apply.
+health checks and rollback still apply.
 
 ### Direct demo deployment threat model
 
@@ -380,30 +407,23 @@ cannot influence the server image digest by overwriting the package's SHA tag.
 `deploy-main.sh` pulls only the supplied server digest and checks both its
 repository digest and revision label before touching the database. It revalidates
 the blob authority and running containers, then takes and validates a root-only
-PostgreSQL dump while the existing server and public edge keep running. It
-applies migrations while the old server remains live, starts the candidate in the
-inactive slot, verifies seeded API reads and both HAProxy listener checks, then sends new
-sessions to the candidate and drains the old server before stopping it.
-The active slot and image digest are persisted atomically so a host or proxy
-restart recreates the same release. WebSocket sessions already connected to
-the old process drain during its configured 120-second graceful stop.
+PostgreSQL dump while the existing server and public edges keep running. It
+applies migrations, stops both edge listeners and the one server, seeds over
+`teagramd:2443`, then starts the pinned image and waits for its health check.
+It verifies seed and Siteverify, runs the egress isolation probe inside the
+server's network namespace, starts the edge listeners, runs the public smoke,
+and atomically records the release. A failed health or smoke check
+restores the previous image under the same direct-egress bridge and non-empty
+address allowlist, verifies it, and then reopens the edges. Lima retains its
+separate `lima/deploy-main.sh` flow. Both deployments keep the running demo
+image and the two previous successful releases; removal is by image ID, scoped
+to the demo repository, and skips any image still referenced by a container.
 
-That candidate-slot rollout remains the charlie `teagram-dev` path. Lima uses
-`lima/deploy-main.sh`: it stops the active server before starting the new image,
-checks `/healthz`, and restarts the previous image if needed. Lima never runs a
-second teagramd beside the first. Both paths keep the running demo image and
-the two previous successful releases; removal is by image ID, scoped to the
-demo repository, and skips any image still referenced by a container.
-
-Before rendering the mounted HAProxy config, a deploy compares the running
-HAProxy and edge Compose hashes with the target. A proxy image, `haproxy.cfg`
-or HAProxy renderer change still stops the deploy for the maintenance path.
-Nginx config is mounted as a directory so a checkout can replace
+Before a deploy, Nginx config is syntax-checked and its Compose configuration
+hash and directory mount are verified. Nginx config is mounted as a directory so a checkout can replace
 `nginx-config/nginx.conf` without leaving the edge container pinned to the old
 file inode. A config-only change is syntax-checked and applied with Nginx's
-graceful reload; the edge container is not recreated, and old workers drain
-existing requests and WebSockets. `nginx.conf` remains an identical compatibility
-copy for already-installed demo ops wrappers that fingerprint that path.
+graceful reload; old workers drain existing requests and WebSockets.
 
 The root-owned `.state/teagram-demo/web-publication.json` records the installed
 publication run and a high-water mark. On first use, the existing release is
@@ -429,12 +449,13 @@ config updates reload gracefully without recreating edge. If the server rollout
 fails, the previous Nginx config is restored inside the mounted directory and
 gracefully reloaded.
 
-On a pre-cutover failure, the old server and edge stay available, the candidate
-stops, and the previous release reference remains active. If traffic has reached
-the candidate, the script switches back to the old server when possible. It
-preserves the migrated database and the validated dump instead of restoring an
-online snapshot that could discard writes accepted during rollout. Keep schema
-changes backward-compatible with the previous server for this rollback path.
+On a failed server health check or public smoke, the new server stops and the
+previous pinned image is recreated with the same direct-egress bridge and
+address trust allowlist. Seed, Siteverify and public smoke must pass before the
+edges reopen. The deploy preserves the migrated database and validated dump
+instead of restoring an online snapshot that could discard writes accepted
+during rollout. Keep schema changes backward-compatible with the previous
+server for this rollback path.
 The dump and metadata remain under `.state/teagram-demo/backups/` until the
 weekly wipe.
 
@@ -482,7 +503,7 @@ remains until its replacement lands. The procedures change only
 the prior root-only `.env` under
 `/var/backups/teagram-demo-turnstile-signin/`, validates the rendered Compose
 settings and redeploys the active tested image through `deploy-main.sh`, which
-takes a database dump and checks the candidate before HAProxy cutover. Signup
+takes a database dump and waits for server health and public smoke. Signup
 keys, signup advertisement and verification remain unchanged. Use these menu
 commands to disable or restore the signin challenge:
 
@@ -497,19 +518,16 @@ redeploys that flag state. It never prints Turnstile key values.
 The reviewed rotate-turnstile-qa-bypass-token operation snapshots the old
 token under the root-only /var/backups/teagram-demo-turnstile-qa-bypass
 directory, atomically installs a new random token with the existing runtime
-ownership and mode, then recreates the active server slot with the current
-pinned image. This briefly interrupts the public demo. If the new server does
-not become healthy, the operation stops it. If container stop commands fail,
-it tries a forced stop, then drains the slot from HAProxy and shuts down
-existing sessions in both public backends. The old container can retain the old
-token because its bind mount may pin the prior file inode. If stop, drain or
-session shutdown cannot be confirmed, the operation reports that the old token
-may still be live and leaves the compromised token snapshot untouched. Rerun
-the reviewed operation to generate another fresh token; never restore the
-snapshot, because the old value is compromised.
-On a rerun, it accepts healthy HAProxy checks in `UP` or `DRAIN` state and only
-enables the active slot after both checks pass. The operation prints only the
-snapshot path, token length, active slot and HAProxy readiness. Run it from its
+ownership and mode, then stops the edge listeners and recreates the single
+server with its current pinned image. It verifies Siteverify and public smoke
+before reopening the edges. If a health, Siteverify or smoke check fails, the
+operation stops the server and edges. The old container can retain the old
+token because its bind mount may pin the prior file inode. If the server stop
+cannot be confirmed, the operation reports that the old token may still be live
+and leaves the compromised token snapshot untouched. Rerun the reviewed
+operation to generate another fresh token; never restore the snapshot, because
+the old value is compromised. The operation prints only the snapshot path,
+token length and server readiness. Run it from its
 reviewed `main` commit:
 
 ```sh
@@ -561,8 +579,7 @@ server fingerprint and invalidates existing client authorizations.
 `wipe-weekly.sh` drops and recreates only the `teagram` database and removes
 all files below the capped blob mount. It preserves the `tgkey` volume, the
 encryption keys and the RSA public identity, then runs migrations and seeds
-through the private API path while the public edge, HAProxy and Turnstile egress
-proxy are stopped. The wipe operates on the persisted active server slot.
+through the private API path while the public edges and server are stopped.
 It creates the ordinary `demo_seed_owner` account through
 `teagramd admin create-user` to close the first-admin election before seeding.
 Its freshly generated password is kept in the root-only
@@ -570,9 +587,9 @@ Its freshly generated password is kept in the root-only
 flow stores the owner authorization in the root-only
 `/var/lib/teagram-demo/secrets/seed-owner.session` file before production
 sign-in Turnstile is restored. After the seed reports all expected handles
-through the API, the wipe recreates teagramd with the production proxy and
+through the API, the wipe recreates teagramd with production egress and
 Turnstile settings, requires a bare sign-up probe to return
-`RECAPTCHA_CHECK`, and only then starts HAProxy and the public edge.
+`RECAPTCHA_CHECK`, and only then starts the public edge listeners.
 
 ## Public guest account threat model
 
@@ -640,7 +657,7 @@ passwords.
 
 ### Auth-key unbind diagnostic logs
 
-The demo enables `TG_LOG_AUTH_KEY_UNBINDS` on both server slots. Each event
+The demo enables `TG_LOG_AUTH_KEY_UNBINDS` on its server. Each event
 contains the operation, reason, outcome, numeric auth-key ID and, when known,
 numeric user ID. These identifiers can correlate authorization events and link
 them to a demo account, so treat the entries as sensitive account data even
@@ -650,7 +667,7 @@ addresses or message content. The IDs are correlators, not login credentials.
 LXC root and Docker daemon administrators can read the raw container logs. The
 separate `multica-daemon@delta` root key is restricted to the operations menu;
 its `logs` command can return at most 200 lines per running `teagramd` or
-`teagramd-next` container since a requested UTC timestamp. The CI deploy key is
+container since a requested UTC timestamp. The CI deploy key is
 restricted to the deploy command and cannot invoke that log reader. Limit
 host/Docker administration and the operations key to trusted demo operators.
 Compose uses Docker's `json-file` driver with `max-size=10m` and `max-file=3`
@@ -670,12 +687,11 @@ deploy/teagram-demo/seed-demo.sh --verify-seed \
   --endpoint teagramd:2443 \
   --owner-username demo_seed_owner \
   --owner-password-file /var/lib/teagram-demo/secrets/seed-owner-password
-deploy/teagram-demo/seed-demo.sh --verify-turnstile --endpoint haproxy:2443
+deploy/teagram-demo/seed-demo.sh --verify-turnstile --endpoint teagramd:2443
 ```
 
 The seed endpoint is available only on the demo's internal Docker network. The
-Turnstile probe uses HAProxy's private MTProto listener so its request reaches
-the production server with an accepted PROXY-v2 header. The seed and verification
+Turnstile probe uses the internal MTProto listener directly. The seed and verification
 modes use the client API; they do not write account data with SQL. Ten fictional
 accounts include the ordinary seed owner. Nine generated
 passwords are stored in `/var/lib/teagram-demo/secrets/demo-accounts/` as a
@@ -685,7 +701,7 @@ password values never appear in process arguments, environment variables,
 logs, or this checkout. The seed owner also has a root-owned mode 0600 MTProto
 session at `/var/lib/teagram-demo/secrets/seed-owner.session`. The private
 seed flow creates it while the sign-in challenge is disabled; moderation
-reuses it through HAProxy after production Turnstile is enabled. It is cleared
+reuses it directly after production Turnstile is enabled. It is cleared
 whenever the demo database is reset, and moderation fails closed if it is
 missing or no longer authorized. The seed container mounts only the client
 config and credential files it needs, has no database credentials, and runs
@@ -702,13 +718,13 @@ Before reopening the public edge, the weekly wipe also runs
 `test-general-moderation-compose.sh`. It prepares a temporary short-handle
 session and post on the private seed endpoint, then recreates the active server
 with the sign-in Turnstile value already configured in `.env` and runs both
-moderation commands through HAProxy. The smoke works with sign-in Turnstile
+moderation commands against the internal server endpoint. The smoke works with sign-in Turnstile
 enabled or disabled because its sessions are established on the private seed
 listener first. When the configured gate is enabled, the separate Turnstile
-probe checks both sign-in and sign-up enforcement through HAProxy; with the
+probe checks both sign-in and sign-up enforcement through the API; with the
 sign-in gate disabled, it still verifies sign-up enforcement. The test verifies
 the post is gone and the banned guest cannot rejoin, then removes the temporary
-post and session before edge startup.
+post and session before the edge listeners start.
 
 ## Scheduled activity
 
@@ -788,7 +804,7 @@ appears in search without joining it. Avatar and landscape JPEGs are generated
 deterministically in `cmd/demo-seed/assets.go`; no remote image or external
 license is involved. The temporary seed Compose overlay disables Turnstile,
 uses bounded signup/code limits, and disables the message-send rate limit only
-while edge and HAProxy are down. Production Compose settings are restored
+while the edge listeners are down. Production Compose settings are restored
 before the edge can start.
 
 The root crontab runs the wipe at 03:00 UTC every Sunday, and its output is
@@ -816,10 +832,9 @@ ssh -T teagram-demo 'run <main-sha> weekly-wipe'
 
 `gatus.yaml` supplies the `teagram-demo` group checks for upstream health, the
 discovery JSON, the WebSocket listener and the public admin 404, including TLS
-expiry. Pebble checks Squid's local listener, and the upstream check includes
-HAProxy's server and a CONNECT probe through Squid to Cloudflare, so it alerts
-if the Turnstile egress path is unavailable. Both new and existing services
-use bounded container logs.
+expiry. The deploy-time probe checks direct public HTTPS and Siteverify from
+teagramd's network namespace. The host firewall unit protects the host bridge
+boundary across reboots. All running services use bounded container logs.
 Merge these endpoints into the existing Gatus status page and attach the alert
 provider already configured there. The alert provider credentials live outside
 this repository, so the snippet does not invent a provider name or secret.

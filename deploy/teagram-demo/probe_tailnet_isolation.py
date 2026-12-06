@@ -49,6 +49,12 @@ CHARLIE_TARGETS = (
     ("charlie", "192.168.64.128", 22),
     ("router", "192.168.64.1", 80),
 )
+CHARLIE_DEMO_NETWORKS = (
+    ("charlie-demo-backend-gateway", "teagram-demo_backend", True),
+    ("charlie-demo-egress-gateway", "teagram-demo_demo_egress", True),
+    ("charlie-demo-edge-gateway", "teagram-demo_edge", True),
+    ("charlie-demo-tailnet-gateway", "teagram-demo_teagram-dev-tailnet", False),
+)
 LIMA_LAN_CIDRS = tuple(
     ipaddress.ip_network(cidr)
     for cidr in (
@@ -448,6 +454,98 @@ def lima_demo_gateway_targets_from_addresses(
     return tuple(targets)
 
 
+def charlie_demo_gateway_targets() -> tuple[tuple[str, str, int], ...]:
+    network_output = _one_line_command(
+        ["docker", "network", "ls", "--format", "{{.Name}}"]
+    )
+    available = set(network_output.splitlines())
+    targets = []
+    for name, network, required in CHARLIE_DEMO_NETWORKS:
+        if network not in available:
+            if required:
+                fail(f"required-charlie-demo-network-is-missing:{network}")
+            continue
+        output = _one_line_command(
+            ["docker", "network", "inspect", "--format", "{{json .IPAM.Config}}", network]
+        )
+        try:
+            configurations = json.loads(output)
+        except json.JSONDecodeError:
+            fail(f"docker-returned-invalid-ipam-configuration:{network}")
+        if not isinstance(configurations, list):
+            fail(f"docker-returned-invalid-ipam-configuration:{network}")
+        gateways = []
+        for configuration in configurations:
+            if not isinstance(configuration, dict):
+                fail(f"docker-returned-invalid-ipam-configuration:{network}")
+            gateway = configuration.get("Gateway")
+            if not gateway:
+                continue
+            try:
+                address = ipaddress.ip_address(gateway)
+            except ValueError:
+                fail(f"docker-returned-invalid-network-gateway:{network}")
+            if address.version == 4:
+                gateways.append(str(address))
+        if len(gateways) != 1:
+            fail(f"expected-one-ipv4-network-gateway:{network}")
+        targets.append((name, gateways[0], 22))
+    return tuple(targets)
+
+
+def charlie_demo_ipv6_enabled() -> bool:
+    value = _one_line_command(
+        [
+            "docker",
+            "network",
+            "inspect",
+            "--format",
+            "{{.EnableIPv6}}",
+            "teagram-demo_demo_egress",
+        ]
+    )
+    if value not in ("true", "false"):
+        fail("docker-returned-an-invalid-demo-egress-network-IPv6-setting")
+    return value == "true"
+
+
+def charlie_probe_container_identity() -> tuple[int, str]:
+    container_ids = _one_line_command(
+        [
+            "docker",
+            "ps",
+            "--quiet",
+            "--filter",
+            f"label=com.docker.compose.project={DOCKER_PROJECT}",
+            "--filter",
+            f"label=com.docker.compose.service={DOCKER_SERVICE}",
+        ]
+    ).splitlines()
+    if len(container_ids) != 1:
+        fail("expected-one-running-teagramd-container")
+    identity = _one_line_command(
+        [
+            "docker",
+            "inspect",
+            "--format",
+            '{{.State.Pid}} {{(index .NetworkSettings.Networks "teagram-demo_demo_egress").IPAddress}}',
+            container_ids[0],
+        ]
+    ).split()
+    if len(identity) != 2:
+        fail("docker-returned-an-invalid-charlie-container-network-identity")
+    try:
+        pid = int(identity[0])
+        source_ip = ipaddress.ip_address(identity[1])
+    except ValueError:
+        fail("docker-returned-an-invalid-charlie-container-identity")
+    if pid <= 1 or not pathlib.Path(f"/proc/{pid}/ns/net").exists():
+        fail("teagramd-network-namespace-is-not-running")
+    if source_ip.version != 4 or source_ip not in ipaddress.ip_network("198.18.132.0/29"):
+        fail("teagramd-egress-network-address-is-outside-the-charlie-bridge")
+    return pid, str(source_ip)
+
+
 def lan_gateway_from_route_table(route_table: str) -> str:
     candidates: list[tuple[int, str]] = []
     for line in route_table.splitlines()[1:]:
@@ -480,6 +578,36 @@ def lima_lan_gateway() -> str:
     except OSError as error:
         fail(f"could-not-read-lima-routes:{type(error).__name__}")
     return lan_gateway_from_route_table(route_table)
+
+
+def charlie_lan_gateway() -> str:
+    try:
+        route_table = pathlib.Path("/proc/net/route").read_text(encoding="ascii")
+    except OSError as error:
+        fail(f"could-not-read-charlie-routes:{type(error).__name__}")
+    try:
+        return lan_gateway_from_route_table(route_table)
+    except SystemExit:
+        fail("could-not-find-charlie-lan-gateway-on-a-private-default-route")
+
+
+def charlie_demo_gateway_targets_from_addresses(
+    addresses: str,
+) -> tuple[tuple[str, str, int], ...]:
+    values = addresses.split()
+    if len(values) not in (3, 4) or len(set(values)) != len(values):
+        fail("TEAGRAM_DEMO_CHARLIE_GATEWAY_ADDRESSES-must-include-charlie-demo-gateways")
+    available_networks = CHARLIE_DEMO_NETWORKS[: len(values)]
+    targets = []
+    for (name, _network, _required), value in zip(available_networks, values):
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            fail("TEAGRAM_DEMO_CHARLIE_GATEWAY_ADDRESSES-must-be-ipv4-addresses")
+        if address.version != 4:
+            fail("TEAGRAM_DEMO_CHARLIE_GATEWAY_ADDRESSES-must-be-ipv4-addresses")
+        targets.append((name, str(address), 22))
+    return tuple(targets)
 
 
 def _one_line_command(command: list[str]) -> str:
@@ -680,6 +808,42 @@ def probe_charlie_host() -> None:
     print("tailnet_isolation_probe=pass tailnet=timeout charlie=timeout router=timeout")
 
 
+def probe_charlie_inside_network(
+    lan_gateway: str,
+    host_addresses: tuple[tuple[str, str, int], ...] = (),
+    demo_gateway_targets: tuple[tuple[str, str, int], ...] = (),
+) -> None:
+    targets = (
+        *CHARLIE_TARGETS,
+        *LIMA_BLOCKED_TARGETS,
+        ("charlie-lan-gateway", lan_gateway, 22),
+        *demo_gateway_targets,
+        *host_addresses,
+    )
+    seen: set[tuple[str, int]] = set()
+    for name, address, port in targets:
+        endpoint = (address, port)
+        if endpoint in seen:
+            continue
+        seen.add(endpoint)
+        probe_target(name, address, port)
+    public_address = dns_query_a(PUBLIC_HOST)
+    public_https_request(PUBLIC_HOST, public_address)
+    siteverify_address = dns_query_a(SITEVERIFY_HOST)
+    siteverify_request(siteverify_address)
+
+
+def charlie_host_address_targets() -> tuple[tuple[str, str, int], ...]:
+    output = _one_line_command(["ip", "-o", "address", "show"])
+    targets = host_address_targets_from_ip_output(output)
+    if not targets:
+        fail("could-not-find-charlie-private-or-tailnet-address")
+    return tuple(
+        (name.replace("lima-host-", "charlie-host-", 1), address, port)
+        for name, address, port in targets
+    )
+
+
 def run_lima_probe_from_host() -> None:
     if os.geteuid() != 0:
         fail("lima-probe-must-run-as-root-to-enter-the-Docker-network-namespace")
@@ -728,6 +892,54 @@ def run_lima_probe_from_host() -> None:
         "private_ranges=timeout demo_gateways=timeout lima_addresses=timeout "
         "link_local=egress_drop multicast=input_drop "
         "egress_multicast_policy=installed dns=pass https=pass siteverify=pass"
+    )
+
+
+def run_charlie_probe_from_host() -> None:
+    if os.geteuid() != 0:
+        fail("charlie-probe-must-run-as-root-to-enter-the-Docker-network-namespace")
+    for target in CHARLIE_TARGETS:
+        require_host_control_target(*target)
+    lan_gateway = charlie_lan_gateway()
+    demo_gateway_targets = charlie_demo_gateway_targets()
+    for target in demo_gateway_targets:
+        require_host_control_target(*target)
+    host_targets = charlie_host_address_targets()
+    if charlie_demo_ipv6_enabled():
+        fail("charlie-demo-egress-network-must-have-IPv6-disabled")
+    pid, source_ip = charlie_probe_container_identity()
+    script_path = pathlib.Path(__file__).resolve()
+    environment = os.environ.copy()
+    environment["TEAGRAM_DEMO_CHARLIE_LAN_GATEWAY"] = lan_gateway
+    environment["TEAGRAM_DEMO_CHARLIE_HOST_ADDRESSES"] = " ".join(
+        address for _, address, _ in host_targets
+    )
+    environment["TEAGRAM_DEMO_CHARLIE_GATEWAY_ADDRESSES"] = " ".join(
+        address for _, address, _ in demo_gateway_targets
+    )
+    try:
+        result = subprocess.run(
+            [
+                "nsenter",
+                "--target",
+                str(pid),
+                "--net",
+                "--",
+                sys.executable,
+                str(script_path),
+                "--charlie-inside",
+            ],
+            check=False,
+            env=environment,
+        )
+    except OSError as error:
+        fail(f"could-not-enter-charlie-demo-network-namespace:{type(error).__name__}")
+    if result.returncode != 0:
+        raise SystemExit(result.returncode)
+    print(
+        f"tailnet_isolation_probe=pass egress_source={source_ip} "
+        "tailnet=timeout private_ranges=timeout demo_gateways=timeout "
+        "charlie_addresses=timeout dns=pass https=pass siteverify=pass"
     )
 
 
@@ -904,7 +1116,12 @@ def main() -> None:
     mode.add_argument(
         "--charlie",
         action="store_true",
-        help="keep the existing teagram-dev host-network checks",
+        help="check public and blocked egress from the running charlie demo server",
+    )
+    mode.add_argument(
+        "--charlie-inside",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     mode.add_argument(
         "--inside",
@@ -924,7 +1141,41 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.charlie:
-        probe_charlie_host()
+        run_charlie_probe_from_host()
+    elif args.charlie_inside:
+        gateway = os.environ.get("TEAGRAM_DEMO_CHARLIE_LAN_GATEWAY", "")
+        try:
+            parsed_gateway = ipaddress.ip_address(gateway)
+        except ValueError:
+            fail("TEAGRAM_DEMO_CHARLIE_LAN_GATEWAY-must-be-an-IPv4-address")
+        if parsed_gateway.version != 4 or not any(
+            parsed_gateway in network for network in LIMA_LAN_CIDRS
+        ):
+            fail("TEAGRAM_DEMO_CHARLIE_LAN_GATEWAY-must-be-in-a-blocked-private-range")
+        host_addresses = os.environ.get("TEAGRAM_DEMO_CHARLIE_HOST_ADDRESSES", "").split()
+        if not host_addresses:
+            fail("TEAGRAM_DEMO_CHARLIE_HOST_ADDRESSES-must-include-private-or-tailnet-addresses")
+        demo_gateway_targets = charlie_demo_gateway_targets_from_addresses(
+            os.environ.get("TEAGRAM_DEMO_CHARLIE_GATEWAY_ADDRESSES", "")
+        )
+        host_targets = []
+        for index, value in enumerate(host_addresses, start=1):
+            try:
+                address = ipaddress.ip_address(value)
+            except ValueError:
+                fail("TEAGRAM_DEMO_CHARLIE_HOST_ADDRESSES-must-be-IP-addresses")
+            if address.version == 6 and not any(address in network for network in BLOCKED_IPV6_CIDRS):
+                continue
+            if address.version == 4 and not any(address in network for network in LIMA_LAN_CIDRS):
+                continue
+            host_targets.append((f"charlie-host-{index}", str(address), 22))
+        if not host_targets:
+            fail("TEAGRAM_DEMO_CHARLIE_HOST_ADDRESSES-must-include-private-or-tailnet-addresses")
+        probe_charlie_inside_network(
+            str(parsed_gateway),
+            tuple(host_targets),
+            demo_gateway_targets,
+        )
     elif args.multicast_only:
         multicast_port = os.environ.get("TEAGRAM_DEMO_MULTICAST_PROBE_PORT", "")
         try:

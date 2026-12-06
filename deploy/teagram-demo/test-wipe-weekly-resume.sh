@@ -7,17 +7,16 @@ REPO="$TEST_DIR/repo"
 DEMO_DIR="$REPO/deploy/teagram-demo"
 ACTIVITY_DIR="$TEST_DIR/activity"
 BLOB_DIR="$TEST_DIR/blobs"
-mkdir -p "$DEMO_DIR/blob-mode" "$DEMO_DIR/nginx-config" "$ACTIVITY_DIR" \
+mkdir -p "$DEMO_DIR/blob-mode" "$DEMO_DIR/nginx-config" "$DEMO_DIR/ops" "$ACTIVITY_DIR" \
   "$BLOB_DIR" "$TEST_DIR/secrets"
 
 cp "$SCRIPT_DIR/demo-common.sh" "$DEMO_DIR/demo-common.sh"
 cp "$SCRIPT_DIR/deploy-target.sh" "$DEMO_DIR/deploy-target.sh"
 cp "$SCRIPT_DIR/activity-guards.sh" "$DEMO_DIR/activity-guards.sh"
-cp "$SCRIPT_DIR/haproxy.cfg" "$DEMO_DIR/haproxy.cfg"
-cp "$SCRIPT_DIR/render-haproxy-config.py" "$DEMO_DIR/render-haproxy-config.py"
 cp "$SCRIPT_DIR/postgresql.conf" "$DEMO_DIR/postgresql.conf"
 cp "$SCRIPT_DIR/nginx-config/nginx.conf" "$DEMO_DIR/nginx-config/nginx.conf"
 cp "$SCRIPT_DIR/nginx-config/common-locations.conf" "$DEMO_DIR/nginx-config/common-locations.conf"
+cp "$SCRIPT_DIR/nginx-config/demo-common-locations.conf" "$DEMO_DIR/nginx-config/demo-common-locations.conf"
 sed "s|^ACTIVITY_STATE_DIR=/var/lib/teagram-demo-activity$|ACTIVITY_STATE_DIR=\"$ACTIVITY_DIR\"|" \
   "$SCRIPT_DIR/wipe-weekly.sh" > "$DEMO_DIR/wipe-weekly.sh"
 chmod 0755 "$DEMO_DIR/wipe-weekly.sh"
@@ -61,6 +60,12 @@ exit 0
 SH
 chmod 0755 "$DEMO_DIR/seed-demo.sh" "$DEMO_DIR/test-seed-compose.sh" \
   "$DEMO_DIR/test-general-moderation-compose.sh"
+cat > "$DEMO_DIR/ops/install-demo-egress-input-firewall.sh" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+[[ "${1:-}" == check ]]
+SH
+chmod 0755 "$DEMO_DIR/ops/install-demo-egress-input-firewall.sh"
 
 cat > "$DEMO_DIR/blob-mode/blob-mode-state.py" <<'PY'
 #!/usr/bin/env python3
@@ -136,11 +141,12 @@ demo_compose_with_file() {
 demo_compose() {
   printf '%s\n' "$*" >> "$WIPE_RETRY_COMPOSE_CALLS"
   case "$*" in
-    'ps -q') printf '%s\n' postgres-id server-id haproxy-id edge-id ;;
-    'ps --status running -q teagramd-next') return 0 ;;
+    'ps -q') printf '%s\n' postgres-id server-id edge-id ;;
     'ps -a -q postgres'|'ps --status running -q postgres') printf '%s\n' postgres-id ;;
+    'ps --status running -q teagramd') printf '%s\n' server-id ;;
+    'ps --status running -q edge') printf '%s\n' edge-id ;;
     'config --hash postgres') printf 'postgres %s\n' "$WIPE_RETRY_POSTGRES_HASH" ;;
-    'stop edge haproxy teagramd turnstile-egress') : > "$WIPE_RETRY_EDGE_STOPPED" ;;
+    'stop edge teagramd') : > "$WIPE_RETRY_EDGE_STOPPED" ;;
     'up -d --wait --wait-timeout 120 postgres') : ;;
     'exec -T postgres dropdb -U postgres --if-exists teagram')
       rm -f -- "$WIPE_RETRY_GUEST_DATABASE_WRITE"
@@ -265,7 +271,7 @@ grep -Fq 'simulated public smoke failure' "$TEST_DIR/first-run.log"
 }
 [[ "$(grep -Fc 'exec -T postgres dropdb -U postgres --if-exists teagram' "$COMPOSE_CALLS")" == 1 &&
   "$(grep -Fc 'up -d --wait --wait-timeout 120 postgres' "$COMPOSE_CALLS")" == 1 &&
-  "$(grep -Fc 'stop edge haproxy teagramd turnstile-egress' "$COMPOSE_CALLS")" == 1 &&
+  "$(grep -Fc 'stop edge teagramd' "$COMPOSE_CALLS")" == 1 &&
   "$(grep -Fc 'blob-wipe' "$TEST_DIR/reset-calls")" == 1 ]] || {
   printf 'fresh weekly wipe did not perform exactly one database and blob reset before smoke verification\n' >&2
   exit 1
@@ -317,7 +323,7 @@ grep -Fxq 'guest blob created after edge reopen' "$GUEST_BLOB_WRITE" || {
 }
 [[ "$(grep -Fc 'exec -T postgres dropdb -U postgres --if-exists teagram' "$COMPOSE_CALLS")" == 1 &&
   "$(grep -Fc 'up -d --wait --wait-timeout 120 postgres' "$COMPOSE_CALLS")" == 1 &&
-  "$(grep -Fc 'stop edge haproxy teagramd turnstile-egress' "$COMPOSE_CALLS")" == 1 &&
+  "$(grep -Fc 'stop edge teagramd' "$COMPOSE_CALLS")" == 1 &&
   "$(grep -Fc 'blob-wipe' "$TEST_DIR/reset-calls")" == 1 ]] || {
   printf 'weekly wipe retry repeated the database or blob reset after public smoke failed\n' >&2
   exit 1

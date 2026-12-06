@@ -584,8 +584,12 @@ cleanup() {
   local import_volume_token=${IMPORT_VOLUME_TOKEN:-}
   trap - EXIT
   if (( rc != 0 && PUBLIC_SERVICES_MAY_BE_RUNNING == 1 )); then
-    if ! demo_compose stop edge haproxy; then
+    if ! demo_compose stop edge; then
       printf 'teagram-demo: failed to stop public ingress during install cleanup\n' >&2
+    fi
+    if [[ "$DEMO_DEPLOY_TARGET" != lima ]] &&
+      ! TEAGRAM_DEV_TAILNET_ENABLED=true demo_tailnet_compose stop edge-tailnet; then
+      printf 'teagram-demo: failed to stop tailnet ingress during install cleanup\n' >&2
     fi
   fi
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
@@ -701,6 +705,9 @@ INITIAL_INVENTORY="$TMP_DIR/initial-inventory.json"
 MODE_HELPER="$DEMO_SCRIPT_DIR/blob-mode/blob-mode-state.py"
 
 demo_render_config "$TARGET_RENDER"
+if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then
+  "$SCRIPT_DIR/ops/install-demo-egress-input-firewall.sh" apply
+fi
 demo_compose --profile maintenance --profile bootstrap config --format json \
   > "$TMP_DIR/charlie-identity-render.json"
 jq -e '
@@ -729,7 +736,10 @@ JOURNAL_DIR="$DEMO_AUTHORITY_DIR/journal"
 if [[ -e "$MODE_FILE" || -L "$MODE_FILE" ]]; then
   # Resume a valid, already-published first-install authority after an
   # interrupted switch from the unguarded bootstrap container.
-  demo_compose stop edge haproxy turnstile-egress
+  demo_compose stop edge teagramd
+  if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then
+    TEAGRAM_DEV_TAILNET_ENABLED=true demo_tailnet_compose stop edge-tailnet
+  fi
   mapfile -t CONTAINER_IDS < <(demo_bootstrap_compose ps -q)
   if ((${#CONTAINER_IDS[@]})); then
     docker inspect "${CONTAINER_IDS[@]}" > "$TMP_DIR/containers.raw.json"
@@ -787,8 +797,8 @@ if [[ -e "$MODE_FILE" || -L "$MODE_FILE" ]]; then
     -c 'DELETE FROM rate_limits; DELETE FROM send_code_ip_calls; DELETE FROM send_code_ip_phones; DELETE FROM public_send_code_ip_calls; DELETE FROM public_send_code_ip_phones;'
 
   PUBLIC_SERVICES_MAY_BE_RUNNING=1
-  demo_compose up -d --wait --wait-timeout 120 "$ACTIVE_SERVER" haproxy
-  "$SEED_SCRIPT" --verify-turnstile --endpoint haproxy:2443
+  demo_compose up -d --wait --wait-timeout 120 "$ACTIVE_SERVER"
+  "$SEED_SCRIPT" --verify-turnstile --endpoint teagramd:2443
   demo_compose up -d edge
   TAILNET_SMOKE_ARGS=()
   TAILNET_ENABLED=$(demo_tailnet_enabled)
@@ -892,8 +902,8 @@ demo_compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d teagram \
   -c 'DELETE FROM rate_limits; DELETE FROM send_code_ip_calls; DELETE FROM send_code_ip_phones; DELETE FROM public_send_code_ip_calls; DELETE FROM public_send_code_ip_phones;'
 
 PUBLIC_SERVICES_MAY_BE_RUNNING=1
-demo_compose up -d --wait --wait-timeout 120 "$ACTIVE_SERVER" haproxy
-"$SEED_SCRIPT" --verify-turnstile --endpoint haproxy:2443
+demo_compose up -d --wait --wait-timeout 120 "$ACTIVE_SERVER"
+"$SEED_SCRIPT" --verify-turnstile --endpoint teagramd:2443
 demo_compose up -d edge
 TAILNET_SMOKE_ARGS=()
 TAILNET_ENABLED=$(demo_tailnet_enabled)

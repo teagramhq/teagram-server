@@ -12,10 +12,7 @@ readonly SHA=${DEPLOY_SHA:-}
 readonly IMAGE_DIGEST=${DEPLOY_IMAGE_DIGEST:-}
 readonly PREV_SHA=${PREVIOUS_SHA:-}
 readonly MODE_HELPER="$DEMO_SCRIPT_DIR/blob-mode/blob-mode-state.py"
-ACTIVE_SERVER=$(demo_active_server)
-CANDIDATE_SERVER=$(demo_inactive_server)
-readonly ACTIVE_SERVER CANDIDATE_SERVER
-readonly CANDIDATE_ENDPOINT="$CANDIDATE_SERVER:2443"
+readonly ACTIVE_SERVER=teagramd
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 readonly TS
 TMP_DIR=
@@ -23,6 +20,7 @@ BACKUP_DIR=
 PREV_IMAGE_ID=
 PREV_IMAGE_REVISION=
 PREV_IMAGE_REF=
+PREV_RUNTIME_SERVER=teagramd
 CANDIDATE_IMAGE_REF=
 CANDIDATE_IMAGE_ID=
 POSTGRES_ID_BEFORE_ROLLOUT=
@@ -31,21 +29,15 @@ RESTORE_DB=
 RESTORE_DB_CREATED=0
 BACKUP_GENERATION=
 BACKUP_READY=0
-CANDIDATE_STARTED=0
-PUBLIC_ACTIVATION_STARTED=0
+ROLLOUT_STARTED=0
 CUTOVER_COMMITTED=0
+ROLLBACK_CONFIRMED=0
 POST_CUTOVER_RETENTION_FAILED=0
 CLIENT_CONFIG_UPDATED=0
-EDGE_CONFIG_RELOAD_ATTEMPTED=0
-TAILNET_STATE_CAPTURED=0
-PREV_TAILNET_ENABLED=
-EDGE_CONTAINER_ID=
+PREV_TAILNET_ENABLED=false
 PREV_WEB_RELEASE=
-PREV_WEB_LINK=
-DEMO_PROXY_TMPFS_LEGACY_COMPOSE=
-DEMO_PROXY_TMPFS_ATTEMPTED=()
 DEMO_ENV_BACKUP=
-
+UNTRUSTED_PROBE_CONTAINER=
 demo_capture_env_for_rollback() {
   [[ -f "$DEMO_ENV_FILE" && ! -L "$DEMO_ENV_FILE" ]] || {
     demo_fail 'demo environment is unavailable for rollback snapshot'
@@ -141,289 +133,152 @@ demo_require_postgres_container_unchanged() {
   fi
 }
 
-demo_require_candidate_image_current() {
-  local server="$1" expected_sha="$2" expected_image_id="$3"
-  local candidate_id image_id revision
-  local -a candidate_ids=()
+demo_remove_retired_runtime_containers() {
+  local compose_render="$1" container_id service running timeout
+  local -a container_ids=()
 
-  case "$server" in
-    teagramd|teagramd-next) ;;
-    *) demo_fail 'candidate server is not a known demo slot'; return 1 ;;
-  esac
-  mapfile -t candidate_ids < <(demo_compose ps --status running -q "$server")
-  (("${#candidate_ids[@]}" == 1)) || {
-    demo_fail 'running demo candidate is missing or ambiguous'
+  [[ -s "$compose_render" ]] || {
+    demo_fail 'resolved demo Compose configuration is missing before runtime cleanup'
     return 1
   }
-  candidate_id=${candidate_ids[0]}
-  if ! image_id=$(docker inspect --format '{{.Image}}' "$candidate_id"); then
-    demo_fail 'running demo candidate image could not be inspected'
-    return 1
-  fi
-  [[ "$image_id" == "$expected_image_id" ]] || {
-    demo_fail 'running demo candidate image differs from the pulled candidate image'
-    return 1
-  }
-  if ! revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_id"); then
-    demo_fail 'running demo candidate revision could not be inspected'
-    return 1
-  fi
-  [[ "$revision" == "$expected_sha" ]] || {
-    demo_fail 'running demo candidate revision does not match the requested SHA'
-    return 1
-  }
-}
-
-demo_restore_legacy_edge_after_rollback() {
-  local legacy_compose="$TMP_DIR/legacy-edge-compose.yaml"
-  local legacy_nginx="$TMP_DIR/legacy-edge-nginx.conf"
-  local legacy_haproxy="$TMP_DIR/legacy-edge-haproxy.cfg"
-  local legacy_haproxy_renderer="$TMP_DIR/legacy-edge-render-haproxy-config.py"
-  local legacy_edge_hash legacy_haproxy_hash legacy_image_ref mounts legacy_nginx_changed=0
-  local -a edge_ids=()
-
-  if git -C "$DEMO_REPO_ROOT" cat-file -e \
-    "$PREV_SHA:deploy/teagram-demo/nginx-config/nginx.conf" 2>/dev/null; then
-    return 0
-  fi
-  [[ -d "$TMP_DIR" ]] || {
-    demo_fail 'temporary directory is unavailable for legacy edge rollback'
-    return 1
-  }
-  if ! git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:deploy/teagram-demo/compose.yaml" > "$legacy_compose" ||
-    ! git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:deploy/teagram-demo/nginx.conf" > "$legacy_nginx" ||
-    ! git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:deploy/teagram-demo/haproxy.cfg" > "$legacy_haproxy" ||
-    ! git -C "$DEMO_REPO_ROOT" show "$PREV_SHA:deploy/teagram-demo/render-haproxy-config.py" > "$legacy_haproxy_renderer"; then
-    demo_fail 'previous demo proxy configuration could not be restored'
-    return 1
-  fi
-  if ! grep -Fq 'source: ./deploy/teagram-demo/nginx.conf' "$legacy_compose" ||
-    ! grep -Fq 'target: /etc/nginx/nginx.conf' "$legacy_compose"; then
-    demo_fail 'previous demo Compose file does not define the supported legacy edge mount'
-    return 1
-  fi
-
-  if cmp -s "$legacy_nginx" "$SCRIPT_DIR/nginx.conf"; then
-    rm -f -- "$legacy_nginx"
-  else
-    if ! chown root:root "$legacy_nginx" || ! chmod 0644 "$legacy_nginx" ||
-      ! mv -f -- "$legacy_nginx" "$SCRIPT_DIR/nginx.conf"; then
-      demo_fail 'previous Nginx config could not be restored at its stable file path'
+  mapfile -t container_ids < <(docker ps -aq --filter label=com.docker.compose.project=teagram-demo)
+  for container_id in "${container_ids[@]}"; do
+    service=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' "$container_id") || {
+      demo_fail 'demo container service label could not be inspected before runtime cleanup'
       return 1
+    }
+    if [[ "$service" != teagramd ]] && jq -e --arg service "$service" '.services | has($service)' \
+      "$compose_render" >/dev/null; then
+      continue
     fi
-    legacy_nginx_changed=1
-  fi
-  legacy_edge_hash=$(sha256sum -- "$SCRIPT_DIR/nginx.conf" | awk '{print $1}') || return 1
-  legacy_haproxy_hash=$(
-    sha256sum -- "$legacy_haproxy" "$legacy_haproxy_renderer" |
-      awk '{print $1}' | sha256sum | awk '{print $1}'
-  ) || return 1
-  [[ "$legacy_edge_hash" =~ ^[0-9a-f]{64}$ && "$legacy_haproxy_hash" =~ ^[0-9a-f]{64}$ ]] || {
-    demo_fail 'previous proxy configuration hash is invalid'
-    return 1
-  }
-  if ! legacy_image_ref=$(demo_active_image_ref); then
-    return 1
-  fi
-  mapfile -t edge_ids < <(demo_compose ps -a -q edge)
-  ((${#edge_ids[@]} <= 1)) || {
-    demo_fail 'demo edge is ambiguous during legacy mount rollback'
-    return 1
-  }
-  if ((${#edge_ids[@]} == 1)); then
-    if ! mounts=$(docker inspect --format \
-      '{{range .Mounts}}{{printf "%s|%s|%s\n" .Type .Source .Destination}}{{end}}' "${edge_ids[0]}"); then
-      demo_fail 'demo edge mounts could not be read during legacy mount rollback'
+    running=$(docker inspect --format '{{.State.Running}}' "$container_id") || {
+      demo_fail 'demo container state could not be inspected before runtime cleanup'
       return 1
-    fi
-    if grep -Fqx -- "bind|$SCRIPT_DIR/nginx.conf|/etc/nginx/nginx.conf" <<< "$mounts"; then
-      if (( legacy_nginx_changed == 0 )); then
-        EDGE_CONTAINER_ID=${edge_ids[0]}
-        docker exec "$EDGE_CONTAINER_ID" nginx -t >/dev/null || {
-          demo_fail 'restored legacy edge configuration failed its syntax check'
-          return 1
-        }
-        return 0
-      fi
-    elif ! grep -Fqx -- "bind|$SCRIPT_DIR/nginx-config|/etc/nginx/demo" <<< "$mounts"; then
-      demo_fail 'demo edge has an unsupported mount during legacy rollback'
-      return 1
-    fi
-  fi
-  env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
-    -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_TURNSTILE_SECRET_KEY_FILE \
-    -u TEAGRAM_DEMO_EDGE_BIND \
-    "TEAGRAM_DEMO_IMAGE_REF=$legacy_image_ref" \
-    "TEAGRAM_DEMO_EDGE_CONFIG_SHA256=$legacy_edge_hash" \
-    "TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256=$legacy_haproxy_hash" \
-    docker compose --env-file "$DEMO_ENV_FILE" --project-directory "$DEMO_REPO_ROOT" \
-      --project-name teagram-demo --file "$legacy_compose" \
-      up -d --no-deps --force-recreate edge </dev/null || {
-        demo_fail 'edge could not be restored from the previous file-mount Compose config'
+    }
+    if [[ "$running" == true ]]; then
+      timeout=30
+      [[ "$service" != teagramd ]] || timeout=120
+      docker stop --time "$timeout" "$container_id" >/dev/null || {
+        demo_fail 'retired demo container could not be stopped before server replacement'
         return 1
       }
-  mapfile -t edge_ids < <(docker ps -q \
-    --filter label=com.docker.compose.project=teagram-demo \
-    --filter label=com.docker.compose.service=edge)
-  ((${#edge_ids[@]} == 1)) || {
-    demo_fail 'restored legacy demo edge is missing or ambiguous'
-    return 1
-  }
-  EDGE_CONTAINER_ID=${edge_ids[0]}
-  demo_edge_uses_legacy_file_mount "$EDGE_CONTAINER_ID" || {
-    demo_fail 'restored demo edge does not use the previous single-file config mount'
-    return 1
-  }
-  docker exec "$EDGE_CONTAINER_ID" nginx -t >/dev/null || {
-    demo_fail 'restored legacy edge configuration failed its syntax check'
-    return 1
-  }
-  printf 'demo edge restored to the legacy file mount for checkout %s\n' "$PREV_SHA" >&2
+    fi
+    docker rm "$container_id" >/dev/null || {
+      demo_fail 'retired demo container could not be removed before server replacement'
+      return 1
+    }
+  done
 }
 
 demo_cleanup() {
-  local rc=$?
-  local rollback_rc=0 rollback_confirmed=1 edge_rollback_rc tailnet_rollback_rc nginx_rollback_file
+  local rc=$? rollback_rc=0
+  local -a ingress_ids=() server_ids=()
   trap - EXIT
+  if [[ -n "$UNTRUSTED_PROBE_CONTAINER" ]]; then
+    docker rm -f "$UNTRUSTED_PROBE_CONTAINER" >/dev/null 2>&1 || true
+    UNTRUSTED_PROBE_CONTAINER=
+  fi
   if (( rc != 0 && CUTOVER_COMMITTED == 0 )); then
     demo_restore_env_after_rollback || rc=1
   fi
-  if (( rc != 0 && BACKUP_READY == 1 )); then
-    if (( CUTOVER_COMMITTED == 1 )); then
-      if (( POST_CUTOVER_RETENTION_FAILED == 0 )); then
-        printf 'demo rollout failed after cutover; active server=%s and database preserved sha=%s backup=%s\n' \
-          "$CANDIDATE_SERVER" "$SHA" "$BACKUP_DIR" >&2
-      fi
+  if (( rc != 0 && ROLLOUT_STARTED == 1 && BACKUP_READY == 1 )); then
+    if [[ -z "$PREV_IMAGE_REF" || -z "$PREV_IMAGE_ID" ]]; then
+      rollback_rc=1
     else
-      if (( PUBLIC_ACTIVATION_STARTED == 1 )); then
-        rollback_confirmed=0
-        if demo_haproxy_control enable "$ACTIVE_SERVER" &&
-          demo_haproxy_control wait-healthy "$ACTIVE_SERVER" --timeout 60 &&
-          demo_haproxy_control drain "$CANDIDATE_SERVER"; then
-          if (( CLIENT_CONFIG_UPDATED == 1 )); then
-            cp -- "$BACKUP_DIR/client.json" "$DEMO_CLIENT_CONFIG.next" || rollback_rc=1
-            chown root:root "$DEMO_CLIENT_CONFIG.next" || rollback_rc=1
-            chmod 0644 "$DEMO_CLIENT_CONFIG.next" || rollback_rc=1
-            mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG" || rollback_rc=1
-            demo_prepare_tailnet_client_config || rollback_rc=1
-          fi
-          export TEAGRAM_DEMO_IMAGE_REF="$PREV_IMAGE_REF"
-          if [[ -n "${PREV_WEB_RELEASE:-}" ]]; then
-            demo_write_active_release "$ACTIVE_SERVER" "$PREV_IMAGE_REF" \
-              "${PREV_WEB_RELEASE%% *}" "sha256:${PREV_WEB_RELEASE#* }" || rollback_rc=1
+      printf 'demo rollout failed; restoring previous image=%s with direct egress and Cloudflare address trust\n' \
+        "$PREV_IMAGE_REF" >&2
+      export TEAGRAM_DEMO_IMAGE_REF="$PREV_IMAGE_REF"
+      mapfile -t ingress_ids < <(docker ps -q \
+        --filter label=com.docker.compose.project=teagram-demo \
+        --filter label=com.docker.compose.service=edge)
+      for container_id in "${ingress_ids[@]}"; do
+        docker stop --time 30 "$container_id" >/dev/null || rollback_rc=1
+      done
+      mapfile -t ingress_ids < <(docker ps -q \
+        --filter label=com.docker.compose.project=teagram-demo \
+        --filter label=com.docker.compose.service=edge-tailnet)
+      for container_id in "${ingress_ids[@]}"; do
+        docker stop --time 30 "$container_id" >/dev/null || rollback_rc=1
+      done
+      mapfile -t server_ids < <(docker ps -q \
+        --filter label=com.docker.compose.project=teagram-demo \
+        --filter label=com.docker.compose.service=teagramd)
+      for container_id in "${server_ids[@]}"; do
+        docker stop --time 120 "$container_id" >/dev/null || rollback_rc=1
+      done
+      if (( CLIENT_CONFIG_UPDATED == 1 )); then
+        cp -- "$BACKUP_DIR/client.json" "$DEMO_CLIENT_CONFIG.next" || rollback_rc=1
+        chown root:root "$DEMO_CLIENT_CONFIG.next" || rollback_rc=1
+        chmod 0644 "$DEMO_CLIENT_CONFIG.next" || rollback_rc=1
+        mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG" || rollback_rc=1
+        demo_prepare_tailnet_client_config || rollback_rc=1
+      fi
+      if (( rollback_rc == 0 )); then
+        TEAGRAM_DEV_TAILNET_ENABLED="$PREV_TAILNET_ENABLED" \
+          demo_compose up -d --remove-orphans --force-recreate --wait --wait-timeout 120 teagramd || rollback_rc=1
+        "$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint teagramd:2443 || rollback_rc=1
+        "$SCRIPT_DIR/seed-demo.sh" --verify-turnstile --endpoint teagramd:2443 || rollback_rc=1
+        TAILNET_SMOKE_ARGS=()
+        if [[ "$PREV_TAILNET_ENABLED" == true ]]; then TAILNET_SMOKE_ARGS+=(--tailnet-port 8081); fi
+        if (( rollback_rc == 0 )); then
+          TEAGRAM_DEV_TAILNET_ENABLED="$PREV_TAILNET_ENABLED" \
+            demo_compose up -d --no-deps --remove-orphans --force-recreate --wait --wait-timeout 120 edge || rollback_rc=1
+        fi
+        if (( rollback_rc == 0 )); then
+          if [[ -n "$PREV_WEB_RELEASE" ]]; then
+            python3 "$SCRIPT_DIR/smoke.py" \
+              --web-source-commit "${PREV_WEB_RELEASE%% *}" \
+              --web-artifact-digest "sha256:${PREV_WEB_RELEASE#* }" \
+              "${TAILNET_SMOKE_ARGS[@]}" "$DEMO_CLIENT_CONFIG" || rollback_rc=1
           else
-            demo_write_active_release "$ACTIVE_SERVER" "$PREV_IMAGE_REF" || rollback_rc=1
+            python3 "$SCRIPT_DIR/smoke.py" --bootstrap "${TAILNET_SMOKE_ARGS[@]}" "$DEMO_CLIENT_CONFIG" || rollback_rc=1
           fi
-          demo_prepare_haproxy_runtime || rollback_rc=1
-          if (( rollback_rc == 0 )); then
-            rollback_confirmed=1
-            printf 'demo rollout reverted to server=%s; migrated database preserved backup=%s\n' \
-              "$ACTIVE_SERVER" "$BACKUP_DIR" >&2
-          else
-            printf 'demo rollout could not persist rollback to server=%s; candidate remains running; backup=%s\n' \
-              "$ACTIVE_SERVER" "$BACKUP_DIR" >&2
-            rc=1
-          fi
-        else
-          printf 'demo rollout could not confirm server=%s healthy and restored; candidate remains running and backup=%s\n' \
-            "$ACTIVE_SERVER" "$BACKUP_DIR" >&2
-          rc=1
         fi
       fi
-      if (( CANDIDATE_STARTED == 1 )); then
-        if (( rollback_confirmed == 1 )); then
-          demo_remove_candidate_services "$CANDIDATE_SERVER" || rc=1
+      if (( rollback_rc == 0 )); then
+        if [[ -n "$PREV_WEB_RELEASE" ]]; then
+          demo_write_active_release "$ACTIVE_SERVER" "$PREV_IMAGE_REF" \
+            "${PREV_WEB_RELEASE%% *}" "sha256:${PREV_WEB_RELEASE#* }" || rollback_rc=1
         else
-          printf 'demo rollout left candidate server=%s running because rollback was not confirmed\n' \
-            "$CANDIDATE_SERVER" >&2
+          demo_write_active_release "$ACTIVE_SERVER" "$PREV_IMAGE_REF" || rollback_rc=1
         fi
       fi
-      printf 'demo rollout retained previous server=%s database state and backup=%s\n' \
-        "$ACTIVE_SERVER" "$BACKUP_DIR" >&2
+      if (( rollback_rc == 0 )); then
+        ROLLBACK_CONFIRMED=1
+        printf 'demo rollback=verified image=%s serving=true database_backup=%s\n' \
+          "$PREV_IMAGE_REF" "$BACKUP_DIR" >&2
+      else
+        printf 'demo rollback=failed previous_image=%s backup=%s; inspect the stopped demo before retrying\n' \
+          "$PREV_IMAGE_REF" "$BACKUP_DIR" >&2
+        rc=1
+      fi
     fi
   fi
   if (( rc != 0 && POST_CUTOVER_RETENTION_FAILED == 0 )) && [[ -n "${DEMO_IMAGE_HISTORY_FILE:-}" &&
     -f "$DEMO_IMAGE_HISTORY_FILE" && ! -L "$DEMO_IMAGE_HISTORY_FILE" ]]; then
     local -a retained_ids=()
     [[ -n "${PREV_IMAGE_ID:-}" ]] && retained_ids+=("$PREV_IMAGE_ID")
-    if (( rollback_confirmed == 0 )) && [[ -n "${CANDIDATE_IMAGE_ID:-}" ]]; then
+    if (( ROLLBACK_CONFIRMED == 0 )) && [[ -n "${CANDIDATE_IMAGE_ID:-}" ]]; then
       retained_ids+=("$CANDIDATE_IMAGE_ID")
     fi
-    if ((${#retained_ids[@]} > 0)); then
-      demo_prune_images "${retained_ids[@]}" || rc=1
-    fi
-  fi
-  if (( rc != 0 && ${CUTOVER_COMMITTED:-0} == 0 && ${EDGE_CONFIG_RELOAD_ATTEMPTED:-0} == 1 )); then
-    edge_rollback_rc=0
-    if git -C "$DEMO_REPO_ROOT" cat-file -e \
-      "$PREV_SHA:deploy/teagram-demo/nginx-config/nginx.conf" 2>/dev/null; then
-      nginx_rollback_file="$SCRIPT_DIR/nginx-config/.nginx.conf.rollback.$$"
-      if ! git -C "$DEMO_REPO_ROOT" show \
-        "$PREV_SHA:deploy/teagram-demo/nginx-config/nginx.conf" > "$nginx_rollback_file" ||
-        ! chown root:root "$nginx_rollback_file" || ! chmod 0644 "$nginx_rollback_file" ||
-        ! mv -f -- "$nginx_rollback_file" "$SCRIPT_DIR/nginx-config/nginx.conf" ||
-        ! demo_reload_edge; then
-        rm -f -- "$nginx_rollback_file"
-        edge_rollback_rc=1
-      fi
-    else
-      demo_restore_legacy_edge_after_rollback || edge_rollback_rc=1
-    fi
-    if (( edge_rollback_rc == 0 )); then
-      printf 'demo edge configuration rolled back to %s\n' "$PREV_SHA" >&2
-    else
-      printf 'demo edge configuration rollback could not be confirmed; inspect the public edge\n' >&2
-      rc=1
-    fi
-  fi
-  if (( rc != 0 && ${CUTOVER_COMMITTED:-0} == 0 && ${TAILNET_STATE_CAPTURED:-0} == 1 )); then
-    tailnet_rollback_rc=0
-    demo_restore_tailnet_listener_state "$PREV_TAILNET_ENABLED" || tailnet_rollback_rc=1
-    if (( tailnet_rollback_rc == 0 )); then
-      printf 'demo tailnet listener restored to its pre-deploy state (%s)\n' "$PREV_TAILNET_ENABLED" >&2
-    else
-      printf 'demo tailnet listener rollback could not be confirmed; inspect the dev edge\n' >&2
-      rc=1
-    fi
-  fi
-  if (( rc != 0 && ${CUTOVER_COMMITTED:-0} == 0 && ${#DEMO_PROXY_TMPFS_ATTEMPTED[@]} > 0 )); then
-    if (( PUBLIC_ACTIVATION_STARTED == 1 && rollback_confirmed == 0 )); then
-      printf 'demo proxy /tmp rollback skipped because the previous server was not confirmed healthy\n' >&2
-    else
-      demo_restore_proxy_tmpfs || {
-        printf 'demo proxy /tmp rollback could not be confirmed; inspect the public edge\n' >&2
-        rc=1
-      }
-    fi
+    if ((${#retained_ids[@]} > 0)); then demo_prune_images "${retained_ids[@]}" || rc=1; fi
   fi
   if [[ -n "$RESTORE_DB" && "$RESTORE_DB_CREATED" == 1 ]]; then
     demo_compose exec -T postgres dropdb -U postgres --if-exists "$RESTORE_DB" </dev/null ||
       printf 'could not remove isolated restore database %s\n' "$RESTORE_DB" >&2
   fi
-  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
-    rm -rf -- "$TMP_DIR"
-  fi
+  [[ -z "$TMP_DIR" || ! -d "$TMP_DIR" ]] || rm -rf -- "$TMP_DIR"
   if [[ -n "$DEMO_ENV_BACKUP" ]]; then
-    if (( rc == 0 || CUTOVER_COMMITTED == 1 )); then
+    if (( rc == 0 || CUTOVER_COMMITTED == 1 || ROLLBACK_CONFIRMED == 1 )); then
       rm -f -- "$DEMO_ENV_BACKUP"
     else
       printf 'demo environment rollback snapshot retained at %s\n' "$DEMO_ENV_BACKUP" >&2
     fi
   fi
   if (( rc == 0 && CUTOVER_COMMITTED == 1 && POST_CUTOVER_RETENTION_FAILED == 1 )); then
-    printf 'demo cutover remains committed at revision=%s; image retention failed, continuing with the verified release\n' \
-      "$SHA" >&2
+    printf 'demo deployment remains verified at revision=%s; image retention failed\n' "$SHA" >&2
   elif (( rc != 0 && CUTOVER_COMMITTED == 1 )); then
-    if (( POST_CUTOVER_RETENTION_FAILED == 1 )); then
-      printf 'demo cutover remains committed at revision=%s; image retention failed and checkout must stay on this revision\n' \
-        "$SHA" >&2
-    else
-      printf 'demo cutover remains committed at revision=%s; post-cutover operation failed and checkout must stay on this revision\n' \
-        "$SHA" >&2
-    fi
     rc=75
-  elif (( rc == 75 )); then
-    rc=1
   fi
   exit "$rc"
 }
@@ -462,33 +317,6 @@ demo_backup_database() {
   BACKUP_READY=1
 }
 
-demo_interrupted_install_matches() {
-  local -a container_ids=() postgres_ids=() active_ids=() inactive_ids=()
-  local -a haproxy_ids=() edge_ids=() egress_ids=()
-
-  [[ -f "$DEMO_AUTHORITY_DIR/mode.json" && ! -L "$DEMO_AUTHORITY_DIR/mode.json" ]] || return 1
-  [[ -f "$DEMO_ACTIVE_RELEASE_FILE" && ! -L "$DEMO_ACTIVE_RELEASE_FILE" ]] || return 1
-
-  mapfile -t container_ids < <(demo_compose ps -q)
-  ((${#container_ids[@]} == 2)) || return 1
-  mapfile -t postgres_ids < <(demo_compose ps -q postgres)
-  mapfile -t active_ids < <(demo_compose ps -q "$ACTIVE_SERVER")
-  mapfile -t inactive_ids < <(demo_compose ps -q "$CANDIDATE_SERVER")
-  mapfile -t haproxy_ids < <(demo_compose ps -q haproxy)
-  mapfile -t edge_ids < <(demo_compose ps -q edge)
-  mapfile -t egress_ids < <(demo_compose ps -q turnstile-egress)
-  ((${#postgres_ids[@]} == 1 && ${#active_ids[@]} == 1)) || return 1
-  ((${#inactive_ids[@]} == 0 && ${#haproxy_ids[@]} == 0 &&
-    ${#edge_ids[@]} == 0 && ${#egress_ids[@]} == 0)) || return 1
-}
-
-demo_resume_interrupted_install() {
-  demo_backup_database
-  DEMO_DEPLOY_LOCK_HELD=1 "$SCRIPT_DIR/init-demo.sh" "$IMAGE_DIGEST"
-  BACKUP_READY=0
-  printf 'demo install resumed sha=%s backup=%s\n' "$SHA" "$BACKUP_DIR"
-}
-
 demo_require_root
 [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || demo_fail 'DEPLOY_SHA must be a full 40-hex commit SHA'
 [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || demo_fail 'DEPLOY_IMAGE_DIGEST must be a trusted sha256 digest'
@@ -520,56 +348,39 @@ chown root:root "$BACKUP_DIR"
 
 TARGET_RENDER="$TMP_DIR/target-render.json"
 TARGET_INVENTORY="$TMP_DIR/target-inventory.json"
-mapfile -t CONTAINER_IDS < <(demo_compose ps -q)
-if ((${#CONTAINER_IDS[@]} < 4)); then
-  if ! demo_interrupted_install_matches; then
-    demo_fail 'demo services are incomplete and do not match a resumable interrupted install'
-    exit 1
-  fi
-  demo_resume_interrupted_install
-  exit 0
-fi
-(("${#CONTAINER_IDS[@]}" >= 4)) || demo_fail 'demo database, server, HAProxy, or edge container is not running'
-[[ -z "$(demo_compose ps --status running -q "$CANDIDATE_SERVER")" ]] ||
-  demo_fail 'candidate server slot is already running; reconcile the rollout before deploying'
-demo_migrate_proxy_tmpfs "$PREV_SHA" "$ACTIVE_SERVER"
-demo_require_proxy_configuration_current haproxy "$TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256"
-demo_require_proxy_configuration_current edge "" 1 "$PREV_SHA"
-mapfile -t EDGE_IDS < <(demo_compose ps -q edge)
-((${#EDGE_IDS[@]} == 1)) || demo_fail 'running edge proxy is missing or ambiguous'
-EDGE_CONTAINER_ID=${EDGE_IDS[0]}
-PREV_TAILNET_ENABLED=$(demo_capture_tailnet_listener_state) || demo_fail 'tailnet listener state could not be captured before deployment'
-TAILNET_STATE_CAPTURED=1
-EDGE_CONFIG_RELOAD_ATTEMPTED=1
-demo_reload_edge
-mapfile -t CONTAINER_IDS < <(demo_compose ps -q)
-((${#CONTAINER_IDS[@]} >= 4)) || demo_fail 'demo database, server, HAProxy, or refreshed edge container is not running'
-demo_prepare_client_config_dir
-PREV_WEB_RELEASE=$(demo_reconcile_web_release)
-PREV_WEB_LINK=$PREV_WEB_RELEASE
 demo_render_config "$TARGET_RENDER"
 demo_check_blob_mount "$TARGET_RENDER"
-docker inspect "${CONTAINER_IDS[@]}" > "$TMP_DIR/containers.raw.json"
-mapfile -t POSTGRES_IDS < <(demo_compose ps -q postgres)
-(("${#POSTGRES_IDS[@]}" == 1)) || demo_fail 'running demo database is missing or ambiguous'
-TARGET_POSTGRES_HASH=$(demo_compose config --hash postgres | awk '$1 == "postgres" {print $2}')
-LIVE_POSTGRES_HASH=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "${POSTGRES_IDS[0]}")
-demo_require_postgres_configuration_current \
-  "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH" "$PREV_SHA"
-python3 "$MODE_HELPER" containers --checkout "$DEMO_REPO_ROOT" \
-  < "$TMP_DIR/containers.raw.json" > "$TMP_DIR/containers.json"
-python3 "$MODE_HELPER" compose --checkout "$DEMO_REPO_ROOT" \
-  < "$TARGET_RENDER" > "$TARGET_INVENTORY"
-python3 "$MODE_HELPER" validate \
-  --state-dir "$DEMO_AUTHORITY_DIR" \
-  --report-root "$DEMO_STATE_DIR/reports" \
-  --containers "$TMP_DIR/containers.json" \
-  --compose "$TARGET_INVENTORY" \
-  --override /dev/null \
-  --checkout "$DEMO_REPO_ROOT"
+demo_compose run --rm --no-deps --entrypoint nginx edge -c /etc/nginx/demo/nginx.conf -t >/dev/null ||
+  demo_fail 'public edge configuration failed its syntax check'
+if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then
+  "$SCRIPT_DIR/ops/install-demo-egress-input-firewall.sh" apply
+fi
 
-mapfile -t SERVER_IDS < <(demo_compose ps -q "$ACTIVE_SERVER")
-(("${#SERVER_IDS[@]}" == 1)) || demo_fail 'active demo server is missing or ambiguous'
+PREV_TAILNET_ENABLED=$(demo_capture_tailnet_listener_state) ||
+  demo_fail 'tailnet listener state could not be captured before deployment'
+PREV_WEB_RELEASE=$(demo_reconcile_web_release)
+mapfile -t POSTGRES_IDS < <(demo_compose ps --status running -q postgres)
+((${#POSTGRES_IDS[@]} == 1)) || demo_fail 'running demo database is missing or ambiguous'
+POSTGRES_ID_BEFORE_ROLLOUT=${POSTGRES_IDS[0]}
+POSTGRES_RUNNING=$(docker inspect --format '{{.State.Running}}' "$POSTGRES_ID_BEFORE_ROLLOUT")
+POSTGRES_HEALTH=$(docker inspect --format '{{.State.Health.Status}}' "$POSTGRES_ID_BEFORE_ROLLOUT")
+[[ "$POSTGRES_RUNNING" == true && "$POSTGRES_HEALTH" == healthy ]] ||
+  demo_fail 'demo database is not healthy before deployment'
+
+if [[ -f "$DEMO_ACTIVE_RELEASE_FILE" && ! -L "$DEMO_ACTIVE_RELEASE_FILE" ]]; then
+  PREV_RUNTIME_SERVER=$(jq -er '.server | select(type == "string")' "$DEMO_ACTIVE_RELEASE_FILE") ||
+    demo_fail 'active release server record is invalid'
+  [[ "$PREV_RUNTIME_SERVER" =~ ^teagramd([a-z-]+)?$ ]] ||
+    demo_fail 'active release points to an unsupported demo service'
+fi
+mapfile -t SERVER_IDS < <(docker ps -q \
+  --filter label=com.docker.compose.project=teagram-demo \
+  --filter label=com.docker.compose.service="$PREV_RUNTIME_SERVER")
+((${#SERVER_IDS[@]} == 1)) || demo_fail 'previous demo server is missing or ambiguous'
+mapfile -t EDGE_IDS < <(docker ps -q \
+  --filter label=com.docker.compose.project=teagram-demo \
+  --filter label=com.docker.compose.service=edge)
+((${#EDGE_IDS[@]} == 1)) || demo_fail 'public edge is missing or ambiguous'
 PREV_IMAGE_ID=$(docker inspect --format '{{.Image}}' "${SERVER_IDS[0]}")
 [[ "$PREV_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || demo_fail 'running demo image ID is invalid'
 PREV_IMAGE_REVISION=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$PREV_IMAGE_ID")
@@ -582,25 +393,28 @@ demo_initialize_image_history "$PREV_IMAGE_REVISION" "$PREV_IMAGE_ID" "$PREV_IMA
 CANDIDATE_IMAGE_REF=$(demo_pull_image_by_sha "$SHA" "$IMAGE_DIGEST")
 CANDIDATE_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CANDIDATE_IMAGE_REF")
 [[ "$CANDIDATE_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || demo_fail 'pulled candidate image ID is invalid'
+
+TARGET_POSTGRES_HASH=$(demo_compose config --hash postgres | awk '$1 == "postgres" {print $2}')
+LIVE_POSTGRES_HASH=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$POSTGRES_ID_BEFORE_ROLLOUT")
+demo_require_postgres_configuration_current \
+  "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH" "$PREV_SHA"
+demo_compose config --format json | python3 "$MODE_HELPER" compose --checkout "$DEMO_REPO_ROOT" > "$TARGET_INVENTORY"
+
 printf '%s\n' "$PREV_IMAGE_ID" > "$BACKUP_DIR/previous-image-id.txt"
-printf '%s\n' "$ACTIVE_SERVER" > "$BACKUP_DIR/active-server.txt"
+printf '%s\n' "$PREV_RUNTIME_SERVER" > "$BACKUP_DIR/previous-service.txt"
 printf '%s\n' "$PREV_IMAGE_REF" > "$BACKUP_DIR/previous-image-ref.txt"
 cp -- "$DEMO_CLIENT_CONFIG" "$BACKUP_DIR/client.json"
-printf '%s\n' "${PREV_WEB_LINK:-none}" > "$BACKUP_DIR/previous-web-release.txt"
-chown root:root "$BACKUP_DIR/previous-image-id.txt" "$BACKUP_DIR/active-server.txt" \
+printf '%s\n' "${PREV_WEB_RELEASE:-none}" > "$BACKUP_DIR/previous-web-release.txt"
+chown root:root "$BACKUP_DIR/previous-image-id.txt" "$BACKUP_DIR/previous-service.txt" \
   "$BACKUP_DIR/previous-image-ref.txt" "$BACKUP_DIR/client.json" "$BACKUP_DIR/previous-web-release.txt"
-chmod 0600 "$BACKUP_DIR/previous-image-id.txt" "$BACKUP_DIR/active-server.txt" \
+chmod 0600 "$BACKUP_DIR/previous-image-id.txt" "$BACKUP_DIR/previous-service.txt" \
   "$BACKUP_DIR/previous-image-ref.txt" "$BACKUP_DIR/client.json" "$BACKUP_DIR/previous-web-release.txt"
 
-# The snapshot is taken online. Existing clients keep using the old server while
-# the tested image is pulled, migrations apply, and the candidate is checked.
+# Take and verify the database snapshot before applying migrations or stopping ingress.
 demo_backup_database
-
 export TEAGRAM_DEMO_IMAGE_REF="$CANDIDATE_IMAGE_REF"
-# Check candidate RSA identity before applying migrations. The candidate's
-# discovery generation is intentionally disabled for this probe because the
-# pre-migration database may not have the generation table yet.
-demo_compose run --rm --no-deps -e TG_ADVERTISE_DEMO_GUEST_SIGN_UP=false teagramd-maintenance client-config > "$TMP_DIR/client-before-migration.json"
+demo_compose run --rm --no-deps -e TG_ADVERTISE_DEMO_GUEST_SIGN_UP=false \
+  teagramd-maintenance client-config > "$TMP_DIR/client-before-migration.json"
 jq -e '
   .version == 1
   and .mtproto.endpoint == "demo.teagram.io:443"
@@ -621,73 +435,135 @@ jq -e '
   and .websocket.endpoint == "wss://demo.teagram.io/apiws"
   and .demo.guest_sign_up == true
   and (.demo.wipe_generation | type == "string" and test("^[0-9a-f]{64}$"))
-' "$TMP_DIR/client.json" >/dev/null || demo_fail 'client-config lacks the approved demo WebSocket, guest signup, or wipe generation binding'
-OLD_SPKI=$(jq -er '.mtproto.rsa_spki' "$BACKUP_DIR/client.json")
+' "$TMP_DIR/client.json" >/dev/null || demo_fail 'client-config lacks the approved demo WebSocket or wipe generation binding'
 NEW_SPKI=$(jq -er '.mtproto.rsa_spki' "$TMP_DIR/client.json")
 [[ "$NEW_SPKI" == "$OLD_SPKI" ]] || demo_fail 'deployment changed the persistent RSA identity'
 NEW_GENERATION=$(jq -er '.demo.wipe_generation' "$TMP_DIR/client.json")
 if jq -e '(.demo | type == "object") and (.demo | has("wipe_generation"))' "$BACKUP_DIR/client.json" >/dev/null; then
   OLD_GENERATION=$(jq -er '.demo.wipe_generation | select(type == "string" and test("^[0-9a-f]{64}$"))' "$BACKUP_DIR/client.json")
   [[ "$OLD_GENERATION" == "$BACKUP_GENERATION" ]] || demo_fail 'published client generation differs from the database backup'
-else
-  jq -e '(.demo == null) or ((.demo | type == "object") and (.demo | has("wipe_generation") | not))' \
-    "$BACKUP_DIR/client.json" >/dev/null || demo_fail 'backup client config has an invalid wipe generation field'
 fi
 if [[ -n "$BACKUP_GENERATION" ]]; then
   [[ "$NEW_GENERATION" == "$BACKUP_GENERATION" ]] || demo_fail 'deployment changed the stored wipe generation'
 fi
-CANDIDATE_STARTED=1
-demo_seed_compose up -d --no-deps "$CANDIDATE_SERVER"
-CANDIDATE_IMAGE_ID=$(demo_seed_candidate_image_id "$CANDIDATE_SERVER" "$SHA")
-"$SCRIPT_DIR/seed-demo.sh" --seed --endpoint "$CANDIDATE_ENDPOINT"
-"$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint "$CANDIDATE_ENDPOINT"
-demo_compose up -d --no-deps --wait --wait-timeout 120 "$CANDIDATE_SERVER"
-demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate
-demo_require_candidate_image_current "$CANDIDATE_SERVER" "$SHA" "$CANDIDATE_IMAGE_ID"
 
-# HAProxy checks both candidate listeners before routing to them. The previous
-# server remains enabled until both candidate checks pass.
-PUBLIC_ACTIVATION_STARTED=1
-demo_haproxy_control enable "$CANDIDATE_SERVER"
-demo_haproxy_control wait-healthy "$CANDIDATE_SERVER" --timeout 60
-demo_haproxy_control drain "$ACTIVE_SERVER"
+# The single public server is stopped before replacing its image. A failed
+# direct MTProto or public-edge health check restores the recorded image.
+ROLLOUT_STARTED=1
+for service in edge edge-tailnet; do
+  mapfile -t service_ids < <(docker ps -q \
+    --filter label=com.docker.compose.project=teagram-demo \
+    --filter label=com.docker.compose.service="$service")
+  for container_id in "${service_ids[@]}"; do docker stop --time 30 "$container_id" >/dev/null; done
+done
+docker stop --time 120 "${SERVER_IDS[0]}" >/dev/null || demo_fail 'previous demo server could not be stopped'
+docker rm "${SERVER_IDS[0]}" >/dev/null || demo_fail 'previous demo server container could not be removed'
+demo_remove_retired_runtime_containers "$TARGET_RENDER"
+
+demo_seed_compose up -d --no-deps teagramd
+mapfile -t SEED_SERVER_IDS < <(docker ps -q \
+  --filter label=com.docker.compose.project=teagram-demo \
+  --filter label=com.docker.compose.service=teagramd-seed)
+((${#SEED_SERVER_IDS[@]} == 1)) || demo_fail 'candidate seed server is missing or ambiguous'
+SEED_IMAGE_ID=$(docker inspect --format '{{.Image}}' "${SEED_SERVER_IDS[0]}")
+[[ "$SEED_IMAGE_ID" == "$CANDIDATE_IMAGE_ID" ]] || demo_fail 'seed server did not start the candidate image'
+"$SCRIPT_DIR/seed-demo.sh" --seed --endpoint teagramd:2443
+"$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint teagramd:2443
+demo_seed_compose stop teagramd
+demo_seed_compose rm -f teagramd
+
+demo_compose up -d --remove-orphans --force-recreate --wait --wait-timeout 120 teagramd
+demo_require_postgres_container_unchanged "$POSTGRES_ID_BEFORE_ROLLOUT" candidate
+mapfile -t CANDIDATE_SERVER_IDS < <(demo_compose ps --status running -q teagramd)
+((${#CANDIDATE_SERVER_IDS[@]} == 1)) || demo_fail 'candidate public server is missing or ambiguous'
+LIVE_CANDIDATE_IMAGE_ID=$(docker inspect --format '{{.Image}}' "${CANDIDATE_SERVER_IDS[0]}")
+[[ "$LIVE_CANDIDATE_IMAGE_ID" == "$CANDIDATE_IMAGE_ID" ]] || demo_fail 'public server did not start the candidate image'
+LIVE_CANDIDATE_REVISION=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$LIVE_CANDIDATE_IMAGE_ID")
+[[ "$LIVE_CANDIDATE_REVISION" == "$SHA" ]] || demo_fail 'public server revision does not match the requested SHA'
+"$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint teagramd:2443
+"$SCRIPT_DIR/seed-demo.sh" --verify-turnstile --endpoint teagramd:2443
+
+if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then
+  BACKEND_NETWORK=$(jq -er '.networks.backend.name' "$TARGET_RENDER") ||
+    demo_fail 'resolved demo backend network name is unavailable'
+  EDGE_IMAGE=$(jq -er '.services.edge.image' "$TARGET_RENDER") ||
+    demo_fail 'resolved edge image is unavailable for the untrusted-peer probe'
+  UNTRUSTED_PROBE_CONTAINER="teagram-untrusted-peer-${SHA:0:12}-${BASHPID}"
+  docker run --rm --detach --name "$UNTRUSTED_PROBE_CONTAINER" \
+    --network "$BACKEND_NETWORK" --ip 198.18.130.4 \
+    --read-only --user 65532:65532 --cap-drop ALL \
+    --security-opt no-new-privileges --entrypoint /bin/sh "$EDGE_IMAGE" \
+    -c 'sleep 3600' >/dev/null || demo_fail 'untrusted backend probe container could not start'
+  UNTRUSTED_PROBE_PID=$(docker inspect --format '{{.State.Pid}}' "$UNTRUSTED_PROBE_CONTAINER") ||
+    demo_fail 'untrusted backend probe namespace could not be inspected'
+  [[ "$UNTRUSTED_PROBE_PID" =~ ^[1-9][0-9]*$ ]] ||
+    demo_fail 'untrusted backend probe namespace PID is invalid'
+  nsenter --target "$UNTRUSTED_PROBE_PID" --net -- \
+    python3 "$SCRIPT_DIR/probe_untrusted_client_address.py" ||
+    demo_fail 'untrusted backend address-spoof probe failed'
+  UNTRUSTED_PROBE_LOGS=$(docker logs --since 2m "${CANDIDATE_SERVER_IDS[0]}" 2>&1) ||
+    demo_fail 'untrusted backend probe logs could not be read'
+  grep -Fq 'ignored forwarded client address from untrusted peer' <<< "$UNTRUSTED_PROBE_LOGS" ||
+    demo_fail 'server did not log its rejection of the untrusted forwarded address'
+  grep -Fq 'peer_addr=198.18.130.4' <<< "$UNTRUSTED_PROBE_LOGS" ||
+    demo_fail 'untrusted forwarded-address log did not identify the backend socket peer'
+  if grep -F 'trusted forwarded client address' <<< "$UNTRUSTED_PROBE_LOGS" |
+    grep -Fq 'peer_addr=198.18.130.4'; then
+    demo_fail 'server trusted a forwarded address from the untrusted backend peer'
+  fi
+  docker rm -f "$UNTRUSTED_PROBE_CONTAINER" >/dev/null ||
+    demo_fail 'untrusted backend probe container could not be removed'
+  UNTRUSTED_PROBE_CONTAINER=
+
+  python3 "$SCRIPT_DIR/probe_tailnet_isolation.py" --charlie ||
+    demo_fail 'direct egress isolation probe failed'
+fi
+
 install -o root -g root -m 0644 "$TMP_DIR/client.json" "$DEMO_CLIENT_CONFIG.next"
 mv -f -- "$DEMO_CLIENT_CONFIG.next" "$DEMO_CLIENT_CONFIG"
 CLIENT_CONFIG_UPDATED=1
 demo_prepare_tailnet_client_config
-TAILNET_SMOKE_ARGS=()
 TAILNET_ENABLED=$(demo_tailnet_enabled)
-if [[ "$TAILNET_ENABLED" == true ]]; then
-  TAILNET_SMOKE_ARGS+=(--tailnet-port 8081)
-fi
+TAILNET_SMOKE_ARGS=()
+if [[ "$TAILNET_ENABLED" == true ]]; then TAILNET_SMOKE_ARGS+=(--tailnet-port 8081); fi
+demo_compose up -d --no-deps --remove-orphans --force-recreate --wait --wait-timeout 120 edge
 if [[ -n "$PREV_WEB_RELEASE" ]]; then
   python3 "$SCRIPT_DIR/smoke.py" \
     --web-source-commit "${PREV_WEB_RELEASE%% *}" \
     --web-artifact-digest "sha256:${PREV_WEB_RELEASE#* }" \
-    "${TAILNET_SMOKE_ARGS[@]}" \
-    "$DEMO_CLIENT_CONFIG"
+    "${TAILNET_SMOKE_ARGS[@]}" "$DEMO_CLIENT_CONFIG"
 else
   python3 "$SCRIPT_DIR/smoke.py" --bootstrap "${TAILNET_SMOKE_ARGS[@]}" "$DEMO_CLIENT_CONFIG"
 fi
-"$SCRIPT_DIR/seed-demo.sh" --verify-turnstile --endpoint haproxy:2443
+TEAGRAMD_LOGS=$(docker logs --since 2m "${CANDIDATE_SERVER_IDS[0]}" 2>&1) || demo_fail 'candidate server logs could not be read'
+grep -Fq 'source=CF-Connecting-IP' <<< "$TEAGRAMD_LOGS" || demo_fail 'edge WebSocket probe was not logged as Cloudflare-address trusted'
+grep -Fq 'client_addr=203.0.113.7' <<< "$TEAGRAMD_LOGS" || demo_fail 'edge WebSocket probe did not credit the forwarded test address'
+
+# Recheck blob authority against the now-running single server before publishing it.
+mapfile -t RUNNING_IDS < <(docker ps -q --filter label=com.docker.compose.project=teagram-demo)
+((${#RUNNING_IDS[@]} > 0)) || demo_fail 'demo containers disappeared during deployment'
+docker inspect "${RUNNING_IDS[@]}" > "$TMP_DIR/containers.raw.json"
+python3 "$MODE_HELPER" containers --checkout "$DEMO_REPO_ROOT" \
+  < "$TMP_DIR/containers.raw.json" > "$TMP_DIR/containers.json"
+python3 "$MODE_HELPER" validate \
+  --state-dir "$DEMO_AUTHORITY_DIR" \
+  --report-root "$DEMO_STATE_DIR/reports" \
+  --containers "$TMP_DIR/containers.json" \
+  --compose "$TARGET_INVENTORY" \
+  --override /dev/null \
+  --checkout "$DEMO_REPO_ROOT"
+
 if [[ -n "$PREV_WEB_RELEASE" ]]; then
-  demo_write_active_release "$CANDIDATE_SERVER" "$CANDIDATE_IMAGE_REF" \
+  demo_write_active_release "$ACTIVE_SERVER" "$CANDIDATE_IMAGE_REF" \
     "${PREV_WEB_RELEASE%% *}" "sha256:${PREV_WEB_RELEASE#* }"
 else
-  demo_write_active_release "$CANDIDATE_SERVER" "$CANDIDATE_IMAGE_REF"
+  demo_write_active_release "$ACTIVE_SERVER" "$CANDIDATE_IMAGE_REF"
 fi
-demo_prepare_haproxy_runtime
-
-# New sessions route to the candidate while HAProxy drains the old server's
-# existing connections before its graceful stop signal.
-demo_compose stop "$ACTIVE_SERVER"
+demo_persist_tailnet_enabled "$TAILNET_ENABLED"
 CUTOVER_COMMITTED=1
-docker rm "${SERVER_IDS[0]}" >/dev/null || demo_fail 'stopped previous demo server container could not be removed'
 demo_record_successful_image "$SHA" "$CANDIDATE_IMAGE_ID" "$CANDIDATE_IMAGE_REF" \
   "$PREV_IMAGE_REVISION" "$PREV_IMAGE_ID" "$PREV_IMAGE_REF"
-if ! demo_prune_images "$CANDIDATE_IMAGE_ID"; then
-  POST_CUTOVER_RETENTION_FAILED=1
-fi
+if ! demo_prune_images "$CANDIDATE_IMAGE_ID"; then POST_CUTOVER_RETENTION_FAILED=1; fi
 BACKUP_READY=0
-printf 'demo deployed sha=%s previous_sha=%s active_server=%s backup=%s\n' \
-  "$SHA" "$PREV_SHA" "$CANDIDATE_SERVER" "$BACKUP_DIR"
+printf 'demo deployed sha=%s previous_sha=%s active_server=%s image=%s backup=%s firewall=verified\n' \
+  "$SHA" "$PREV_SHA" "$ACTIVE_SERVER" "$CANDIDATE_IMAGE_REF" "$BACKUP_DIR"

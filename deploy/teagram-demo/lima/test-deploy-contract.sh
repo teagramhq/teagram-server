@@ -122,11 +122,11 @@ source "$SEED_ENDPOINT_FUNCTION"
 DEMO_DEPLOY_TARGET=lima
 [[ "$(demo_resolve_seed_endpoint --moderate-delete-message 0 teagramd:2443)" == teagramd:2443 ]]
 [[ "$(demo_resolve_seed_endpoint --verify-general-moderation-smoke 1 teagramd:2443)" == teagramd:2443 ]]
-if demo_resolve_seed_endpoint --moderate-delete-message 1 haproxy:2443 >/dev/null 2>&1; then
+if demo_resolve_seed_endpoint --moderate-delete-message 1 127.0.0.1:2443 >/dev/null 2>&1; then
   exit 1
 fi
 DEMO_DEPLOY_TARGET=charlie
-[[ "$(demo_resolve_seed_endpoint --moderate-delete-message 0 teagramd:2443)" == haproxy:2443 ]]
+[[ "$(demo_resolve_seed_endpoint --moderate-delete-message 0 teagramd:2443)" == teagramd:2443 ]]
 BASH
 if env SEED_ENDPOINT_FUNCTION="$SEED_ENDPOINT_FUNCTION" bash "$TMP_DIR/run-seed-endpoint-contract.sh"; then
   ok 'weekly wipe seed and moderation helpers route Lima to teagramd:2443'
@@ -1051,10 +1051,9 @@ checks = {
         and 'image: $image_ref' in lima_weekly_wipe
         and 'source: $DEMO_SEED_PASSWORD_FILE' in lima_weekly_wipe
         and 'networks: [backend]' in lima_weekly_wipe
-        and 'TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION: "true"' in lima_weekly_wipe
         and 'if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then' in weekly_wipe
         and 'python3 "$SCRIPT_DIR/smoke.py" --lima-compose-config "$TARGET_RENDER" "$CLIENT_CONFIG"' in weekly_wipe
-        and 'os.Getenv("TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION") == "true"' in
+        and 'defaultEndpointHost      = "teagramd"' in
         (root / "cmd/demo-seed/main.go").read_text()
     ),
     "Lima weekly-wipe contract test is included in the CI deploy workflow": (
@@ -1087,9 +1086,13 @@ checks = {
     and 'POST_COMMIT_RETENTION_FAILED == 1' in cleanup and 'rc=0' in cleanup
     and 'image retention failed' in cleanup
     and 'rc == 75 && DEPLOY_COMMITTED == 0' in cleanup,
-    "charlie reports post-cutover retention failures without rewinding the checkout": 'POST_CUTOVER_RETENTION_FAILED=1' in charlie
-    and 'rc=75' in charlie_cleanup and 'checkout must stay on this revision' in charlie_cleanup
-    and 'elif (( rc == 75 ))' in charlie_cleanup,
+    "charlie reports post-cutover retention failures without rewinding the checkout": (
+        'if ! demo_prune_images "$CANDIDATE_IMAGE_ID"; then POST_CUTOVER_RETENTION_FAILED=1; fi' in charlie
+        and 'rc == 0 && CUTOVER_COMMITTED == 1 && POST_CUTOVER_RETENTION_FAILED == 1' in charlie_cleanup
+        and 'demo deployment remains verified at revision=%s; image retention failed' in charlie_cleanup
+        and 'elif (( rc != 0 && CUTOVER_COMMITTED == 1 ))' in charlie_cleanup
+        and 'rc=75' in charlie_cleanup
+    ),
     "forced command skips checkout restore for committed deploy status": 'deploy_rc == 75' in forced
     and 'restore_checkout_after_deploy "$deploy_rc" "$previous"' in forced,
     "all writable Lima runtime paths are outside the privileged checkout": all(

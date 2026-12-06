@@ -319,7 +319,7 @@ class PullBaseImagesTests(unittest.TestCase):
         self.assertIn('COMPOSE_FILE=%s:%s\\n', body)
         self.assertIn("TG_PUBLIC_LINK_PREFIX=https://invalid.example/", body)
         self.assertIn(
-            "postgres migrate haproxy turnstile-egress edge",
+            "postgres migrate edge",
             body,
         )
         self.assertLess(
@@ -361,8 +361,6 @@ class PullBaseImagesTests(unittest.TestCase):
         for service in (
             "postgres",
             "migrate",
-            "haproxy",
-            "turnstile-egress",
             "edge",
         ):
             with self.subTest(service=service):

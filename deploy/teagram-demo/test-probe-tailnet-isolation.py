@@ -1086,15 +1086,120 @@ tailscale0 00000000 01006464 0003 0 0 00000000 00000000 0 0 0
 
     def test_charlie_mode_keeps_its_existing_private_targets(self) -> None:
         with (
-            mock.patch.object(probe_tailnet_isolation, "probe_target") as probe,
+            mock.patch.object(probe_tailnet_isolation, "run_charlie_probe_from_host") as run,
             mock.patch.object(sys, "argv", ["probe_tailnet_isolation.py", "--charlie"]),
         ):
             probe_tailnet_isolation.main()
 
-        self.assertEqual(
-            [call.args[:3] for call in probe.call_args_list],
-            list(probe_tailnet_isolation.CHARLIE_TARGETS),
+        run.assert_called_once_with()
+
+    def test_charlie_inside_probe_blocks_private_and_bridge_targets_but_allows_public(self) -> None:
+        charlie_gateways = (
+            ("charlie-demo-backend-gateway", "198.18.130.1", 22),
+            ("charlie-demo-egress-gateway", "198.18.132.1", 22),
+            ("charlie-demo-edge-gateway", "198.18.133.1", 22),
         )
+        host_targets = (("charlie-host-eth0", "192.168.64.128", 22),)
+        with (
+            mock.patch.object(
+                probe_tailnet_isolation.socket,
+                "create_connection",
+                side_effect=TimeoutError,
+            ) as connect,
+            mock.patch.object(
+                probe_tailnet_isolation,
+                "dns_query_a",
+                side_effect=("93.184.216.34", "104.16.132.229"),
+            ) as dns,
+            mock.patch.object(probe_tailnet_isolation, "public_https_request") as https,
+            mock.patch.object(probe_tailnet_isolation, "siteverify_request") as siteverify,
+        ):
+            probe_tailnet_isolation.probe_charlie_inside_network(
+                "192.168.64.1", host_targets, charlie_gateways
+            )
+
+        endpoints = [call.args[0] for call in connect.call_args_list]
+        self.assertIn(("100.80.148.123", 22), endpoints)
+        self.assertIn(("192.168.64.128", 22), endpoints)
+        self.assertIn(("192.168.64.1", 22), endpoints)
+        self.assertIn(("198.18.130.1", 22), endpoints)
+        self.assertIn(("198.18.132.1", 22), endpoints)
+        self.assertIn(("198.18.133.1", 22), endpoints)
+        self.assertEqual(len(endpoints), len(set(endpoints)))
+        dns.assert_has_calls(
+            [mock.call("example.com"), mock.call("challenges.cloudflare.com")]
+        )
+        https.assert_called_once_with("example.com", "93.184.216.34")
+        siteverify.assert_called_once_with("104.16.132.229")
+
+    def test_charlie_probe_enters_teagramd_network_namespace(self) -> None:
+        gateways = (
+            ("charlie-demo-backend-gateway", "198.18.130.1", 22),
+            ("charlie-demo-egress-gateway", "198.18.132.1", 22),
+            ("charlie-demo-edge-gateway", "198.18.133.1", 22),
+        )
+        completed = subprocess.CompletedProcess(args=[], returncode=0)
+        with (
+            mock.patch.object(probe_tailnet_isolation.os, "geteuid", return_value=0),
+            mock.patch.object(
+                probe_tailnet_isolation, "charlie_lan_gateway", return_value="192.168.64.1"
+            ),
+            mock.patch.object(probe_tailnet_isolation, "require_host_control_target") as control,
+            mock.patch.object(
+                probe_tailnet_isolation,
+                "charlie_demo_gateway_targets",
+                return_value=gateways,
+            ),
+            mock.patch.object(
+                probe_tailnet_isolation,
+                "charlie_host_address_targets",
+                return_value=(("charlie-host-eth0", "192.168.64.128", 22),),
+            ),
+            mock.patch.object(
+                probe_tailnet_isolation, "charlie_demo_ipv6_enabled", return_value=False
+            ),
+            mock.patch.object(
+                probe_tailnet_isolation,
+                "charlie_probe_container_identity",
+                return_value=(2468, "198.18.132.2"),
+            ),
+            mock.patch.object(probe_tailnet_isolation.subprocess, "run", return_value=completed) as run,
+        ):
+            probe_tailnet_isolation.run_charlie_probe_from_host()
+
+        self.assertEqual(control.call_args_list[0].args, probe_tailnet_isolation.CHARLIE_TARGETS[0])
+        self.assertEqual(len(control.call_args_list), len(probe_tailnet_isolation.CHARLIE_TARGETS) + len(gateways))
+        command = run.call_args.args[0]
+        self.assertIn("--target", command)
+        self.assertIn("2468", command)
+        self.assertEqual(command[-1], "--charlie-inside")
+        self.assertEqual(run.call_args.kwargs["env"]["TEAGRAM_DEMO_CHARLIE_LAN_GATEWAY"], "192.168.64.1")
+
+    def test_charlie_egress_network_gateway_targets_are_discovered(self) -> None:
+        networks = [network for _, network, _ in probe_tailnet_isolation.CHARLIE_DEMO_NETWORKS]
+        output = "\n".join(networks)
+        ipam = [
+            '[{"Subnet":"198.18.130.0/24","Gateway":"198.18.130.1"}]',
+            '[{"Subnet":"198.18.132.0/29","Gateway":"198.18.132.1"}]',
+            '[{"Subnet":"198.18.133.0/24","Gateway":"198.18.133.1"}]',
+            '[{"Subnet":"198.18.134.0/24","Gateway":"198.18.134.1"}]',
+        ]
+        with mock.patch.object(
+            probe_tailnet_isolation,
+            "_one_line_command",
+            side_effect=(output, *ipam),
+        ) as command:
+            targets = probe_tailnet_isolation.charlie_demo_gateway_targets()
+        self.assertEqual(
+            targets,
+            (
+                ("charlie-demo-backend-gateway", "198.18.130.1", 22),
+                ("charlie-demo-egress-gateway", "198.18.132.1", 22),
+                ("charlie-demo-edge-gateway", "198.18.133.1", 22),
+                ("charlie-demo-tailnet-gateway", "198.18.134.1", 22),
+            ),
+        )
+        self.assertEqual(command.call_count, 5)
 
     def test_turnstile_rollout_keeps_using_charlie_mode(self) -> None:
         rollout = (SCRIPT_DIR / "ops" / "turnstile-signin-rollout.sh").read_text(

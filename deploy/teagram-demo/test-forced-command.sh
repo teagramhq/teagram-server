@@ -22,8 +22,12 @@ GIT_RESET_LOG="$TEST_DIR/git-resets.log"
 TARGET_SHA=$(git -C "$REPO_ROOT" rev-parse HEAD)
 if PREVIOUS_SHA=$(git -C "$REPO_ROOT" rev-parse --verify "${TARGET_SHA}^2" 2>/dev/null); then
   :
+elif PREVIOUS_SHA=$(git -C "$REPO_ROOT" rev-parse --verify "${TARGET_SHA}^1" 2>/dev/null); then
+  :
 else
-  PREVIOUS_SHA=$(git -C "$REPO_ROOT" rev-parse --verify "${TARGET_SHA}^1")
+  # This contract rejects pending maintenance before it resets the checkout,
+  # so a shallow CI checkout can use the target itself as the prior revision.
+  PREVIOUS_SHA=$TARGET_SHA
 fi
 ZERO_HASH=$(printf '%064d' 0)
 REAL_GIT=$(command -v git)
@@ -40,11 +44,9 @@ git -C "$TEST_REPO" checkout --quiet --detach "$PREVIOUS_SHA"
 mkdir -p "$TEST_DIR/deploy/teagram-demo/nginx-config" "$TEST_DIR/.state/teagram-demo"
 cp -- "$REPO_ROOT/deploy/teagram-demo/demo-common.sh" \
   "$TEST_DIR/deploy/teagram-demo/demo-common.sh"
-cp -- "$REPO_ROOT/deploy/teagram-demo/haproxy.cfg" \
-  "$REPO_ROOT/deploy/teagram-demo/render-haproxy-config.py" \
-  "$TEST_DIR/deploy/teagram-demo/"
 cp -- "$REPO_ROOT/deploy/teagram-demo/nginx-config/nginx.conf" \
   "$REPO_ROOT/deploy/teagram-demo/nginx-config/common-locations.conf" \
+  "$REPO_ROOT/deploy/teagram-demo/nginx-config/demo-common-locations.conf" \
   "$TEST_DIR/deploy/teagram-demo/nginx-config/"
 if [[ "$ROOTLESS_FIXTURE" == true ]]; then
   printf '%s\n' "$PREVIOUS_SHA" "$TARGET_SHA" "$ZERO_HASH" "$ZERO_HASH" - "$ZERO_HASH" resetting \

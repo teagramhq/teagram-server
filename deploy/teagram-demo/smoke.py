@@ -72,7 +72,7 @@ def websocket_handshake(
     *,
     public: bool = False,
     host: str | None = None,
-    cf_connecting_ip: str | None = "192.0.2.1",
+    cf_connecting_ip: str | None = "203.0.113.7",
     duplicate_cf_connecting_ip: str | None = None,
     x_forwarded_for: str | None = None,
 ) -> None:
