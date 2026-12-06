@@ -438,8 +438,14 @@ grep --ignore-case --word-regexp --quiet delta deploy/k8s/README.md || agent_hos
 require_no_match_status "$agent_host_status" 'the obsolete agent host name'
 
 cutover_commands="$(awk '/^```/ { in_code = !in_code; next } in_code { print }' <<< "$cutover")"
-unsafe_kubectl="$(awk '/kubectl/ && !/incus exec teagram-k3s -- k3s kubectl/ { print }' <<< "$cutover_commands")"
+unsafe_kubectl="$(awk '/kubectl/ &&
+  !/incus exec( --disable-stdin)? teagram-k3s -- k3s kubectl/ &&
+  !/k3s kubectl delete --raw=/ { print }' <<< "$cutover_commands")"
 [[ -z "$unsafe_kubectl" ]] || fail 'the cutover must not run kubectl on the agent host'
+if [[ "$cutover_commands" == *'k3s kubectl delete --raw='* &&
+   "$cutover_commands" != *'sudo incus exec --disable-stdin teagram-k3s -- sh -c'* ]]; then
+  fail 'the raw Kubernetes delete must run inside teagram-k3s'
+fi
 case "$cutover_commands" in
   *'--tcp=2222'*|*'ops-ssh'*|*'authorized_keys'*|*'teagram-ops'*|*'teagram-logs'*|*'.ssh/config'*|\
   *'deploy-target-teagram-server'*|*'tailscale serve --tcp=6443 off'*|*'incus config device remove teagram-k3s api'*)
@@ -449,15 +455,89 @@ sshd_change_status=0
 grep --extended-regexp --quiet '(systemctl|service|rc-service).*(stop|disable).*(ssh|sshd)' \
   <<< "$cutover_commands" || sshd_change_status=$?
 require_no_match_status "$sshd_change_status" 'sshd shutdown in the cutover'
-if grep --extended-regexp --quiet 'statefulset/tailscale-proxy|deployment/tailscale-proxy' deploy/k8s/deploy-release.sh; then
-  fail 'application releases must not restart the Tailscale proxy'
+proxy_controller_line="$(grep -n -m 1 -F '  statefulset/tailscale-proxy' deploy/k8s/deploy-release.sh | cut -d: -f1)"
+postgres_controller_line="$(grep -n -m 1 -F '  statefulset/postgres' deploy/k8s/deploy-release.sh | cut -d: -f1)"
+proxy_verify_call_line="$(grep -n -m 1 -F 'verify_tailscale_proxy "$tailscale_proxy_image"' deploy/k8s/deploy-release.sh | cut -d: -f1)"
+[[ "$proxy_controller_line" =~ ^[0-9]+$ && "$postgres_controller_line" =~ ^[0-9]+$ &&
+   "$proxy_controller_line" -lt "$postgres_controller_line" &&
+   "$proxy_verify_call_line" =~ ^[0-9]+$ ]] ||
+  fail 'production releases must capture the Tailscale proxy rollback baseline before application controllers'
+grep --fixed-strings --quiet \
+  'for ((controller_index = ${#controllers[@]} - 1; controller_index >= 0; controller_index--)); do' \
+  deploy/k8s/deploy-release.sh ||
+  fail 'release rollback must restore the API proxy after application controllers'
+grep --fixed-strings --quiet \
+  'Kubernetes API unavailable while inspecting Job' deploy/k8s/deploy-release.sh ||
+  fail 'Job polling must retry while the proxy API route recovers'
+grep --fixed-strings --quiet 'exec 3>&2' deploy/k8s/deploy-release.sh ||
+  fail 'retry diagnostics must have a separate descriptor from captured kubectl output'
+grep --fixed-strings --quiet '"$1" >&3' deploy/k8s/deploy-release.sh ||
+  fail 'transient Kubernetes API retries must be logged without contaminating captured JSON'
+grep --fixed-strings --quiet \
+  'rollback=failed resource=%s revision=%s replicas=%s' deploy/k8s/deploy-release.sh ||
+  fail 'rollback failures must include their baseline revision and replica count for alpha recovery'
+grep --fixed-strings --quiet \
+  'rollback=baseline resource=%s revision=%s revision_name=%s replicas=%s' deploy/k8s/deploy-release.sh ||
+  fail 'rollback must log every controller baseline before recovery can time out'
+grep --fixed-strings --quiet 'revision_name=%s' deploy/k8s/deploy-release.sh ||
+  fail 'rollback markers must include a stable StatefulSet or ReplicaSet name'
+grep --fixed-strings --quiet 'deployment_revision_for_hash' deploy/k8s/deploy-release.sh ||
+  fail 'Deployment rollback must resolve the current revision from its stable ReplicaSet hash'
+grep --fixed-strings --quiet 'controller-revision-hash"] == $revision' deploy/k8s/deploy-release.sh ||
+  fail 'the Tailscale proxy verification must reject a pod on the old StatefulSet revision'
+grep --fixed-strings --quiet 'containerStatuses[]?; .name == "tailscale" and .ready == true' deploy/k8s/deploy-release.sh ||
+  fail 'the Tailscale proxy verification must require a Ready container'
+grep --fixed-strings --quiet 'TAILSCALE_PROXY_IMAGE: ${{ steps.pins.outputs.tailscale_proxy }}' .github/workflows/deploy.yml ||
+  fail 'production Deploy must pass its rendered Tailscale image pin to the release verifier'
+proxy_pin_step_id="$(yq -r '.jobs."deploy-server".steps[] | select(.name == "Resolve and validate production image pins") | .id' .github/workflows/deploy.yml)"
+[[ "$proxy_pin_step_id" == pins ]] ||
+  fail 'production Deploy must expose the validated image pin step as pins'
+production_deploy_step="$(yq -r '.jobs."deploy-server".steps[] | select(.name == "Deploy, wait for workloads, and smoke the tested release") | .run' .github/workflows/deploy.yml)"
+[[ "$production_deploy_step" == *'[[ -z "$TAILSCALE_PROXY_IMAGE" || "$TAILSCALE_PROXY_IMAGE" == null ]]'* ]] ||
+  fail 'production Deploy must fail before applying when the validated proxy image pin is empty'
+grep --fixed-strings --quiet "tailscale-proxy=skipped" deploy/k8s/deploy-release.sh ||
+  fail 'non-production releases must report when proxy verification is skipped'
+proxy_pin_step="$(yq -r '.jobs."deploy-server".steps[] | select(.name == "Resolve and validate production image pins") | .run' .github/workflows/deploy.yml)"
+[[ "$proxy_pin_step" == *'tailscale_proxy_image=$(yq -r'* &&
+   "$proxy_pin_step" == *'echo "tailscale_proxy=$tailscale_proxy_image" >> "$GITHUB_OUTPUT"'* ]] ||
+  fail 'production Deploy must derive the expected proxy image from its rendered manifest'
+if ! grep --fixed-strings --quiet 'sudo incus exec teagram-k3s -- k3s kubectl rollout undo' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'statefulset/tailscale-proxy' deploy/k8s/README.md; then
+  fail 'the proxy API outage recovery must use alpha-local K3s access'
+fi
+if ! grep --fixed-strings --quiet 'get controllerrevision "$REVISION_NAME"' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'ROLLBACK_HASH="$REVISION_NAME"' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'controller-revision-hash"] != $revision' deploy/k8s/README.md; then
+  fail 'alpha-local recovery must resume from the stable ControllerRevision and delete stale Pods'
+fi
+if ! grep --fixed-strings --quiet 'kubectl delete --raw="$2" --filename "$options_file"' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'preconditions":{"uid":"%s"}' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'CURRENT_POD_UID" = "$POD_UID' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'controller-revision-hash"] == $revision' deploy/k8s/README.md; then
+  fail 'alpha-local stale Pod deletion must use a UID precondition and keep a restored replacement'
+fi
+if ! grep --fixed-strings --quiet 'sudo incus exec --disable-stdin teagram-k3s -- sh -c' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'sudo incus exec --disable-stdin teagram-k3s -- k3s kubectl' deploy/k8s/README.md; then
+  fail 'alpha-local recovery must keep both per-Pod Incus commands from consuming the loop input'
+fi
+grep --fixed-strings --quiet 'Pod delete failed; Pod %s is unchanged; stop recovery' deploy/k8s/README.md ||
+  fail 'alpha-local recovery must distinguish a failed delete of the unchanged Pod'
+if ! grep --fixed-strings --quiet 'Copy the block below' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'rollback=baseline' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet ': "${REVISION_NAME:?set from the rollback=baseline marker}" || exit 1' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet ': "${REPLICAS:?set from the rollback=baseline marker}" || exit 1' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'kubectl scale "$RESOURCE"' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'deployment.kubernetes.io/revision' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'pod-template-hash"] == $hash' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'del(.["pod-template-hash"])' deploy/k8s/README.md; then
+  fail 'alpha-local recovery must restore every controller reported as failed'
 fi
 grep --fixed-strings --quiet 'Bot API clients must keep the write side open' deploy/k8s/README.md ||
   fail 'the tailnet Bot API limitation around TCP half-close must be documented'
 python3 .github/scripts/test-tailscale-serve-routes.py <<<"$serve_config" ||
   fail 'Tailscale Serve mount prefixes must resolve to the expected teagramd backend paths'
 [[ "$(yq -r '.spec.template.spec.containers[] | select(.name == "tailscale") | .image' deploy/k8s/base/tailscale-proxy.yaml)" == \
-     'ghcr.io/tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c' &&
+     'ghcr.io/tailscale/tailscale:v1.106.4@sha256:f35eb2bb8142b452a8f3bd04b163406200c3a28cb11437b539efdec9bad23a9c' &&
    "$(yq -r '.spec.template.spec.containers[] | select(.name == "tailscale") | .env[] | select(.name == "TS_KUBE_SECRET") | .value' deploy/k8s/base/tailscale-proxy.yaml)" == teagram-tailscale-state &&
    "$(yq -r '.spec.template.spec.containers[] | select(.name == "tailscale") | .env[] | select(.name == "TS_AUTHKEY") | .valueFrom.secretKeyRef.name' deploy/k8s/base/tailscale-proxy.yaml)" == tailscale-auth &&
    "$(yq -r '.spec.template.spec.containers[] | select(.name == "tailscale") | .env[] | select(.name == "TS_AUTHKEY") | .valueFrom.secretKeyRef.key' deploy/k8s/base/tailscale-proxy.yaml)" == authkey &&
@@ -1231,17 +1311,20 @@ release_script=deploy/k8s/deploy-release.sh
 release_dry_run_line="$(grep -n -m 1 -F 'kubectl apply --dry-run=server --filename "$manifest"' "$release_script" | cut -d: -f1)"
 release_apply_line="$(grep -n -m 1 -F 'kubectl apply --filename "$manifest"' "$release_script" | cut -d: -f1)"
 release_cloudflared_ready_line="$(grep -n -m 1 -F 'cloudflared_ready="$(kubectl get deployment cloudflared' "$release_script" | cut -d: -f1)"
+release_proxy_verify_line="$(grep -n -m 1 -F 'verify_tailscale_proxy "$tailscale_proxy_image"' "$release_script" | cut -d: -f1)"
 release_trust_check_line="$(grep -n -m 1 -F 'verify-cloudflared-client-address-trust.py' "$release_script" | cut -d: -f1)"
 release_marker_line="$(grep -n -m 1 -F 'rollout=verified sha=%s' "$release_script" | cut -d: -f1)"
 release_smoke_line="$(grep -n -m 1 -F 'smoke-production.sh' "$release_script" | cut -d: -f1)"
 release_maintenance_line="$(grep -n -m 1 -F 'initialize-channel-post-expiring-summaries.sh' "$release_script" | cut -d: -f1)"
 [[ "$release_dry_run_line" =~ ^[0-9]+$ && "$release_apply_line" =~ ^[0-9]+$ &&
+   "$release_proxy_verify_line" =~ ^[0-9]+$ &&
    "$release_cloudflared_ready_line" =~ ^[0-9]+$ &&
    "$release_trust_check_line" =~ ^[0-9]+$ &&
    "$release_smoke_line" =~ ^[0-9]+$ && "$release_maintenance_line" =~ ^[0-9]+$ &&
    "$release_marker_line" =~ ^[0-9]+$ &&
    "$release_dry_run_line" -lt "$release_apply_line" &&
    "$release_apply_line" -lt "$release_cloudflared_ready_line" &&
+   "$release_proxy_verify_line" -lt "$release_cloudflared_ready_line" &&
    "$release_cloudflared_ready_line" -lt "$release_trust_check_line" &&
    "$release_trust_check_line" -lt "$release_smoke_line" &&
    "$release_apply_line" -lt "$release_smoke_line" &&
@@ -1266,8 +1349,10 @@ grep --fixed-strings --quiet 'kubectl logs "job/$job"' "$release_script" ||
   fail 'the release runner must include failed migration and initializer logs in the Deploy. run'
 grep --fixed-strings --quiet 'kubectl rollout status "$resource"' "$release_script" ||
   fail 'the release runner must wait for every production workload rollout'
-grep --fixed-strings --quiet 'kubectl delete pod "$pod"' "$release_script" ||
+grep --fixed-strings --quiet 'kubectl delete --raw=' "$release_script" ||
   fail 'the release runner must replace failed StatefulSet Pods after reverting their template'
+grep --fixed-strings --quiet 'preconditions":{"uid":"%s"}' "$release_script" ||
+  fail 'stale StatefulSet Pod deletion must be guarded by the captured Pod UID'
 grep --fixed-strings --quiet 'controller-revision-hash' "$release_script" ||
   fail 'the release runner must preserve Pods already on the restored StatefulSet revision'
 grep --fixed-strings --quiet 'expected exactly one ready k3s tunnel connector' "$release_script" ||
