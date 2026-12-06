@@ -8,23 +8,23 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 
 | File | Purpose |
 | --- | --- |
-| `compose.yaml` | The stack: postgres, migrate, one teagramd, haproxy, edge, cloudflared. teagramd uses the existing filtered egress network directly for public requests. |
+| `compose.yaml` | The stack: postgres, migrate, one teagramd, edge, cloudflared. Edge proxies the public WebSocket directly to teagramd, which accepts `CF-Connecting-IP` only from edge's fixed backend address. |
 | `postgresql.conf` | Postgres settings sized for its 68 MiB limit. |
-| `prepare-blobs.sh` | Root, idempotent: fully allocated 4 GiB ext4 filesystem at `/srv/teagram-demo-blobs`, preserving 100 MiB free on the host filesystem, and edge and HAProxy runtime directories outside the privileged checkout. Run once before starting the stack. |
+| `prepare-blobs.sh` | Root, idempotent: fully allocated 4 GiB ext4 filesystem at `/srv/teagram-demo-blobs`, preserving 100 MiB free on the host filesystem, and the edge runtime directory outside the privileged checkout. Run once before starting the stack. |
 | `install-egress-isolation.sh` | Root, idempotent: installs source-scoped `FORWARD`, `DOCKER-USER`, and host `INPUT` rules and enables ordered OpenRC firewall and stack services. |
 | `egress-isolation-threat-model.md` | Scope, trust boundaries, controls, and residual risks for the Lima demo firewall policy. |
 | `ci-startup-threat-model.md` | Trust boundary, assets, and residual risk of the full-stack CI probe. |
 | `deploy-access-threat-model.md` | Key custody and revocation, forced-command effects, listener isolation, and recovery for root SSH deployment access. |
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
-| `test-startup-memory.sh` | By default, starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, checks the edge `/healthz` from the Compose network, and records each service's cgroup peak and end-of-start unreclaimable memory, limit, headroom, and OOM state. `--reseed` measures a repeated demo seed; `--idle-soak` seeds once and waits exactly one hour before the final sample. CI omits cloudflared because its tunnel cannot be connected with test credentials. |
+| `test-startup-memory.sh` | By default, starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, verifies client-address trust through edge and directly against teagramd, checks every container's `nofile` limit, and records cgroup memory and OOM state. `--reseed` measures a repeated demo seed; `--idle-soak` seeds once and waits exactly one hour before the final sample. CI omits cloudflared because its tunnel cannot be connected with test credentials. |
 | `seed-memory-watch.sh` | Samples PostgreSQL cgroup counters during demo-seed and stops the seed immediately on a backend OOM kill or PostgreSQL exit. |
-| `verify-runtime.sh` | Read-only checkpoint check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks container OOM state, any `oom_kill`, headroom against unreclaimable memory (anon, shmem and kernel from `memory.stat`) with the raw cgroup peak printed beside it, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
+| `verify-runtime.sh` | Read-only checkpoint check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks each container's `nofile` limit, OOM state, any `oom_kill`, memory headroom, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
 | `record-oom-events.sh` | Starts the Docker event recorder before Compose and waits for its unique internal-network sentinel event before allowing startup. |
 | `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
 | `oom-event-monitor-control.py` | Uses Linux pidfds and a per-recorder token to inspect or stop the OOM event monitor without signaling a recycled PID. |
 | `deploy-main.sh` | Stops the old server, migrates, starts one new server, checks `/healthz`, and restores the previous image if the new release fails. |
-| `install-deploy-entry.sh` | Idempotent root installer for the root forced-command key and port 2223 SSH listener. It moves legacy runtime temp paths and the HAProxy socket path into the external runtime directory before scanning checkout ownership. Run by Steward at cutover. |
+| `install-deploy-entry.sh` | Idempotent root installer for the root forced-command key and port 2223 SSH listener. It moves legacy runtime temp paths outside the privileged checkout before scanning checkout ownership. Run by Steward at cutover. |
 
 ## Root-only inputs on the host
 
@@ -65,39 +65,44 @@ the tunnel token. Never print it to a log, a comment or a PR.
 ## Memory budget
 
 Limits of the long-running services and the one-shot migration, in MiB. The
-long-running sum stays at or below 200; migrate is excluded from that sum.
+long-running sum stays at or below 200; migrate is excluded from that sum. Every
+Compose service, including migrate and the reseed helper, pins both soft and
+hard `nofile` to 1048576. CI checks the rendered limits and inspects running
+containers; its job summary records the limit used.
 
-PR-head reseed evidence from [test: compose run 47163164866, job 144456334591](https://github.com/teagramhq/teagram-server/actions/runs/47163164866/job/144456334591) at head `fcea355e`. Both `seed-server` and `restored-server` checkpoints passed with `oom_kill=0` and at least 2 MiB headroom.
+Historical reseed evidence from [test: compose run 47163164866, job
+144456334591](https://github.com/teagramhq/teagram-server/actions/runs/47163164866/job/144456334591)
+at head `fcea355e` measured the earlier Lima service set. It does not verify the
+current nofile policy or client-address trust; the pull request's `test: compose`
+run exercises those checks.
 
 | Service | Limit | Reseed peaks and headroom |
 | --- | --- | --- |
 | postgres | 68 | `seed-server`: `peak=71,303,168 bytes`, `unreclaimable=62,513,152 bytes`, `limit=71,303,168 bytes`, `headroom=8,790,016 bytes`, `oom_kill=0`; `restored-server`: `peak=71,303,168 bytes`, `unreclaimable=22,458,368 bytes`, `limit=71,303,168 bytes`, `headroom=48,844,800 bytes`, `oom_kill=0` |
 | teagramd | 47 | `seed-server`: `peak=40,304,640 bytes`, `unreclaimable=26,603,520 bytes`, `limit=49,283,072 bytes`, `headroom=22,679,552 bytes`, `oom_kill=0`; `restored-server`: `peak=16,019,456 bytes`, `unreclaimable=15,515,648 bytes`, `limit=49,283,072 bytes`, `headroom=33,767,424 bytes`, `oom_kill=0`. An isolated upload probe peaked at `46,682,112 bytes` (44.52 MiB) under a 46 MiB cap, leaving only `1,552,384 bytes`; the 47 MiB cap leaves `2,600,960 bytes` to that measured peak ([CI job 144100767706](https://github.com/teagramhq/teagram-server/actions/runs/47062306458/job/144100767706)). |
 | cloudflared | 28 | AC1's offline reseed report excludes it because CI cannot keep a connected tunnel; the earlier 25 MiB sample leaves 3 MiB, and Lima's runtime check requires a connected healthy tunnel |
-| haproxy | 20 | `seed-server`: `peak=20,922,368 bytes`, `unreclaimable=15,880,192 bytes`, `limit=20,971,520 bytes`, `headroom=5,091,328 bytes`, `oom_kill=0`; `restored-server`: `peak=20,922,368 bytes`, `unreclaimable=15,880,192 bytes`, `limit=20,971,520 bytes`, `headroom=5,091,328 bytes`, `oom_kill=0` |
 | edge (nginx) | 6 | `seed-server`: `peak=4,616,192 bytes`, `unreclaimable=3,223,552 bytes`, `limit=6,291,456 bytes`, `headroom=3,067,904 bytes`, `oom_kill=0`; `restored-server`: `peak=4,616,192 bytes`, `unreclaimable=3,223,552 bytes`, `limit=6,291,456 bytes`, `headroom=3,067,904 bytes`, `oom_kill=0` |
 | migrate (one-shot) | 128 | First-start sample in run 47163164866: `peak=106,217,472 bytes`, `unreclaimable=105,287,680 bytes`, `limit=134,217,728 bytes`, `headroom=28,930,048 bytes`, `oom_kill=0`, exit 0 ([test: compose job](https://github.com/teagramhq/teagram-server/actions/runs/47163164866/job/144456334591)) |
-| **Long-running total** | **169** | **31 MiB below the 200 MiB budget after removing Squid's 31 MiB limit** |
+| **Long-running total** | **149** | **51 MiB below the 200 MiB budget after removing HAProxy** |
 
 ### One-hour idle soak
 
-The [Lima memory soak run 47193791519](https://github.com/teagramhq/teagram-server/actions/runs/47193791519) passed on `main` at `d0b5aeefc7a6e4b9b9e40f370e19b9b2760b8779`. These are the final `after-idle-3600s` readings. `unreclaimable` sums `anon`, `shmem`, and `kernel` from `memory.stat`; `headroom` is the limit minus that value, while raw `memory.peak` is shown for context. Every measured service had `oom_kill=0` and at least 2 MiB of headroom, so no limits needed to change. CI omits `cloudflared` because its tunnel cannot stay connected with test credentials; `migrate` exits before the idle sample.
+The [Lima memory soak run 47193791519](https://github.com/teagramhq/teagram-server/actions/runs/47193791519) passed on `main` at `d0b5aeefc7a6e4b9b9e40f370e19b9b2760b8779`. These are the final `after-idle-3600s` readings from the earlier Lima service set; the table keeps only services that remain. `unreclaimable` sums `anon`, `shmem`, and `kernel` from `memory.stat`; `headroom` is the limit minus that value, while raw `memory.peak` is shown for context. Each retained service had `oom_kill=0` and at least 2 MiB of headroom. CI omits `cloudflared` because its tunnel cannot stay connected with test credentials; `migrate` exits before the idle sample.
 
 | Service | Peak (bytes) | Unreclaimable (bytes) | Limit (bytes) | Headroom (bytes) | `oom_kill` |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | postgres | 71,303,168 | 33,681,408 | 71,303,168 | 37,621,760 | 0 |
 | teagramd | 28,270,592 | 25,337,856 | 49,283,072 | 23,945,216 | 0 |
-| turnstile-egress (squid) | 31,895,552 | 25,800,704 | 32,505,856 | 6,705,152 | 0 |
-| haproxy | 20,971,520 | 15,527,936 | 20,971,520 | 5,443,584 | 0 |
 | edge (nginx) | 4,812,800 | 3,297,280 | 6,291,456 | 2,994,176 | 0 |
 
 The Lima Compose environment caps the server pool at `TG_PG_MAX_CONNS=3`.
-The rollout uses a short maintenance window: it stops the old teagramd before
-starting the new one, checks `/healthz`, and restarts the previous image if the
-new image fails. The two revisions never run together, so deploys do not need
-headroom for a second server. The 128 MiB `migrate` container runs while the
-server is stopped. A 20-second, 9-client pgbench run sampled 43.82 MiB under
-the 56 MiB test container limit; the configured Lima cap is 68 MiB, leaving
+The rollout uses one server and a short maintenance window: it stops the old
+teagramd, runs migrations, starts the new image, and checks `/healthz`. If that
+health check fails, it restarts the previous image without restoring or
+otherwise changing the database. The two revisions never run together, so
+deploys do not need headroom for a second server. The 128 MiB `migrate` container
+runs while the server is stopped. A 20-second, 9-client pgbench run sampled
+43.82 MiB under the 56 MiB test container limit; the configured Lima cap is 68 MiB, leaving
 24.18 MiB above that sample. The local host is ARM64,
 so this measurement used its local PostgreSQL 18.7 ARM64 image; the Lima
 Compose image remains pinned to linux/amd64.
@@ -288,7 +293,9 @@ the active image is locally available for rollback, checks the live `/healthz`,
 and writes a verified PostgreSQL dump under `.state/teagram-demo/backups/`.
 It pulls the digest-pinned image, stops and removes the old server container,
 runs migrations, starts the new image, and waits up to 60 seconds for `/healthz`
-on loopback port 8080. If the new image fails, it removes the candidate,
+on loopback port 8080. The loopback probe supplies
+`CF-Connecting-IP: 127.0.0.1` so the edge can pass the required single client
+address header to teagramd. If the new image fails, it removes the candidate,
 restores the previous image and checks it. The database is not restored during
 rollback; schema changes must remain compatible with the previous image, and
 the verified dump remains available for recovery. If rollback health fails,
@@ -299,6 +306,27 @@ After a successful deploy or rollback, Docker images for this server are kept
 by image ID: the running release and the two previous successful releases.
 Other repositories and images referenced by any container are left alone.
 This retention policy also applies to charlie's `teagram-dev` deployments.
+
+## Public WebSocket client address
+
+The Lima edge proxies `/apiws` directly to teagramd's public WebSocket listener
+on `teagramd:2446`; it forwards one `CF-Connecting-IP` header for WebSocket and
+health requests. Public WebSocket requests keep Cloudflare's client address;
+loopback health probes use `127.0.0.1`. The edge preserves the existing origin,
+CSP, and tailnet-origin refusal rules. teagramd uses
+`TG_CLIENT_ADDR_TRUST=cf-connecting-ip` with the mandatory
+`TG_CLIENT_ADDR_CF_PROXY_CIDRS=198.18.130.2/32`. Edge owns that fixed address on
+the backend network, and no other service may claim it. Requests from any
+other peer cannot choose a rate-limit address with this header; teagramd uses
+their socket peer address instead. Missing, duplicate, malformed, or
+comma-joined header values from edge receive HTTP 400. The health-check
+identity is only used for readiness probes, not user attribution. The server
+has no host-published port, and cloudflared reaches only edge.
+
+Host root and users able to connect to the host-loopback binding can still send
+a chosen header through `127.0.0.1:8080`; the server sees that request as coming
+from edge. This accepted residual risk is limited to host-side access, which is
+part of Lima's trusted computing base.
 
 ## Egress isolation
 
@@ -315,15 +343,14 @@ deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
 ```
 
 The first-start sequence assumes the imported identity, Lima environment and
-secrets, and blob mount are already prepared. `--prepare-lima-runtime` renders
-the HAProxy config and records the local blob-mode authority from the resolved
-Lima Compose config before the stack starts. When `mode.json` already exists, it
-validates it without changing the authority or journal. A journal without
-`mode.json` still refuses preparation. The command does not re-import the
-identity or change Docker volumes. The Lima HAProxy socket directory remains
-under the external runtime path. Run the read-only check before enabling the stack;
-it rejects if the file bound at
-`/usr/local/etc/haproxy/haproxy.cfg` is missing or unsafe.
+secrets, and blob mount are already prepared. `--prepare-lima-runtime` records
+the local blob-mode authority from the resolved Lima Compose config before the
+stack starts. When `mode.json` already exists, it validates it without changing
+the authority or journal. A journal without `mode.json` still refuses
+preparation. The command does not re-import the identity or change Docker
+volumes. Run the read-only check before enabling the stack; it rejects a
+misconfigured Compose service set, client-address trust boundary, or runtime
+limit.
 
 The installer manages the `TEAGRAM_DEMO_EGRESS` chain and one source hook per
 demo subnet at the start of `FORWARD` and in `DOCKER-USER`, plus a separate
@@ -359,11 +386,11 @@ containers, the supervisor removes stopped containers with the `teagram-demo`
 project label without removing named volumes, so a failed start cannot leave
 old network attachments blocking a later create. On each Docker-ready cycle,
 it checks firewall hook order and reapplies rules if they drift. Every
-ten seconds it checks the five long-running services and restarts only missing
+  ten seconds it checks the four long-running services and restarts only missing
 services one at a time in dependency order, waiting up to 120 seconds for each
-service to become healthy or start. Recovery starts `teagramd` before waiting
-for HAProxy's health check, and disables dependency startup so the one-shot
-`migrate` service stays stopped. A first boot without an active release uses
+  service to become healthy or start. Recovery starts `teagramd` before starting
+  edge, and disables dependency startup so the one-shot `migrate` service stays
+  stopped. A first boot without an active release uses
 project Compose startup to run the bootstrap migration; respawns with an active
 release use migration-free recovery. It reapplies the rules before recovery. It
 retries while dockerd is unavailable and shares the deploy lock, so it does not

@@ -75,6 +75,23 @@ if 'if [[ "$PRODUCTION_TURNSTILE_SIGNIN_ENABLED" == true ]]' in smoke:
     raise SystemExit("test-general-moderation-compose.sh: signup Turnstile probe must not depend on sign-in state")
 PY
 
+python3 - "$SCRIPT_DIR/test-seed-compose.sh" "$SCRIPT_DIR/test-general-moderation-compose.sh" <<'PY'
+from pathlib import Path
+import sys
+
+for path_arg in sys.argv[1:]:
+    path = Path(path_arg)
+    source = path.read_text(encoding="utf-8")
+    for required in (
+        'if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then',
+        'TG_CLIENT_ADDR_TRUST=cf-connecting-ip',
+        'TG_CLIENT_ADDR_CF_PROXY_CIDRS=198.18.130.2/32',
+        'TG_CLIENT_ADDR_TRUST=socket',
+    ):
+        if required not in source:
+            raise SystemExit(f"{path.name}: missing Lima and Charlie client-trust contract {required}")
+PY
+
 python3 - "$SCRIPT_DIR/seed-demo.sh" "$SCRIPT_DIR/README.md" \
   "$SCRIPT_DIR/test-seed-compose.sh" "$SCRIPT_DIR/test-general-moderation-isolated-compose.sh" <<'PY'
 import sys
@@ -1445,11 +1462,18 @@ for name, text, fragments in [
         'demo_wipe_lock_prepare "$LEGACY_ACTIVITY_LOCK" 0',
     ]),
     ("weekly wipe installer", weekly_installer, [
+        'source "$SCRIPT_DIR/deploy-target.sh"',
+        "demo_select_deploy_target",
+        'source "$SCRIPT_DIR/demo-common.sh"',
         "demo_cron_require_daemon",
         "demo_cron_require_utc",
         'demo_wipe_lock_prepare "$WIPE_LOCK" 0',
         'demo_wipe_lock_prepare "$LEGACY_ACTIVITY_LOCK" 0',
+        'WIPE_CRON_ENV=("DEMO_DEPLOY_TARGET=$DEMO_DEPLOY_TARGET")',
+        'LIMA_ENV_FILE=$(realpath -e -- "$DEMO_ENV_FILE")',
+        'WIPE_CRON_ENV+=("TEAGRAM_DEMO_LIMA_ENV_FILE=$LIMA_ENV_FILE")',
         "demo_cron_install_entry weekly-wipe '0 3 * * 0'",
+        '"${WIPE_CRON_ENV[@]}"',
     ]),
     ("activity runner", runner, [
         'ACTIVITY_SETTINGS=/etc/default/teagram-demo-activity',
@@ -1546,6 +1570,7 @@ assert_text_order(wipe, "wipe-weekly.sh post-reset recovery", [
     'AFTER_CLIENT_CONFIG_SHA256=$(sha256sum',
     'POSTGRES_TRANSITION_PHASE=verifying',
     'demo_compose up -d edge',
+    'python3 "$SCRIPT_DIR/smoke.py" --lima-compose-config "$TARGET_RENDER" "$CLIENT_CONFIG"',
     'python3 "$SCRIPT_DIR/smoke.py" "$CLIENT_CONFIG"',
     'demo_clear_postgres_config_transition',
 ])
@@ -1672,6 +1697,9 @@ grep -Fq 'TAILNET_WEBSOCKET_ENDPOINT = "wss://teagram-dev.tailaa4918.ts.net/apiw
 grep -Fq 'TAILNET_CSP = DEMO_CSP.replace(' "$SCRIPT_DIR/smoke.py"
 grep -Fq 'check_security_headers(tailnet_headers, expected_csp=TAILNET_CSP)' "$SCRIPT_DIR/smoke.py"
 grep -Fq 'args.bootstrap' "$SCRIPT_DIR/smoke.py"
+grep -Fq 'args.lima_compose_config' "$SCRIPT_DIR/smoke.py"
+grep -Fq 'health_headers = {"CF-Connecting-IP": "127.0.0.1"} if args.lima_compose_config else None' "$SCRIPT_DIR/smoke.py"
+grep -Fq 'read_lima_websocket_policy(args.lima_compose_config)' "$SCRIPT_DIR/smoke.py"
 grep -Fq 'websocket_handshake(port, None, 403, "browser-only")' "$SCRIPT_DIR/smoke.py"
 grep -Fq 'websocket_handshake(port, "https://web.teagram.io", 101)' "$SCRIPT_DIR/smoke.py"
 grep -Fq 'websocket_handshake(443, None, 403, "browser-only", public=True)' "$SCRIPT_DIR/smoke.py"
@@ -2763,6 +2791,7 @@ env POSTGRES_GUARD_FUNCTION="$POSTGRES_GUARD_FUNCTION" \
   POSTGRES_GUARD_FIXTURES="$POSTGRES_GUARD_FIXTURES" \
   bash "$POSTGRES_GUARD_TEST"
 "$SCRIPT_DIR/test-wipe-weekly-resume.sh" "$TMP_DIR/wipe-weekly-resume"
+"$SCRIPT_DIR/test-wipe-weekly-lima.sh" "$TMP_DIR/wipe-weekly-lima"
 
 SEED_SLOT_BIN="$TMP_DIR/seed-slot-bin"
 SEED_SLOT_STATE="$TMP_DIR/seed-slot-state"

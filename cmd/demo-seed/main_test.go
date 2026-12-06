@@ -89,6 +89,7 @@ func TestActivityClientOptionsUseSelectedEndpoint(t *testing.T) {
 }
 
 func TestValidateEndpointAllowsOnlyInternalDemoService(t *testing.T) {
+	t.Setenv("TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION", "")
 	for _, endpoint := range []string{defaultEndpoint, candidateEndpoint} {
 		if err := validateEndpoint(endpoint); err != nil {
 			t.Fatalf("internal endpoint %q: %v", endpoint, err)
@@ -103,11 +104,14 @@ func TestValidateEndpointAllowsOnlyInternalDemoService(t *testing.T) {
 	}{
 		{endpoint: trustedProxyEndpoint},
 		{endpoint: defaultEndpoint, options: seedOptions{verifyTurnstile: true}},
-		{endpoint: defaultEndpoint, options: seedOptions{moderateDeleteMessageID: 81}},
+		{endpoint: candidateEndpoint, options: seedOptions{moderateDeleteMessageID: 81}},
 	} {
 		if err := validateEndpointForMode(test.endpoint, test.options); err == nil {
 			t.Fatalf("validateEndpointForMode(%q, %+v) succeeded", test.endpoint, test.options)
 		}
+	}
+	if err := validateEndpointForMode(defaultEndpoint, seedOptions{moderateDeleteMessageID: 81}); err == nil {
+		t.Fatal("direct moderation endpoint was accepted without the Lima-only setting")
 	}
 	for _, endpoint := range []string{
 		"demo.teagram.io:443",
@@ -164,6 +168,7 @@ func TestModerationDefaultsToTrustedProxyEndpoint(t *testing.T) {
 
 func TestGeneralModerationSmokeModeEndpointsAndArguments(t *testing.T) {
 	t.Setenv("TG_DEMO_GENERAL_CHAT_ENABLED", "true")
+	t.Setenv("TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION", "true")
 	const marker = "0123456789abcdef0123456789abcdef"
 
 	prepare, err := parseOptions([]string{"--prepare-general-moderation-smoke", "--moderation-smoke-marker", marker})
@@ -184,8 +189,11 @@ func TestGeneralModerationSmokeModeEndpointsAndArguments(t *testing.T) {
 	if verify.endpoint != trustedProxyEndpoint || validateEndpointForMode(verify.endpoint, verify) != nil {
 		t.Fatalf("smoke verification endpoint = %q, want HAProxy %q", verify.endpoint, trustedProxyEndpoint)
 	}
-	if err := validateEndpointForMode(defaultEndpoint, verify); err == nil {
-		t.Fatal("smoke verification accepted a direct backend endpoint")
+	if err := validateEndpointForMode(candidateEndpoint, verify); err == nil {
+		t.Fatal("smoke verification accepted a candidate backend endpoint")
+	}
+	if err := validateEndpointForMode(defaultEndpoint, verify); err != nil {
+		t.Fatalf("single-server moderation verification endpoint: %v", err)
 	}
 
 	cleanup, err := parseOptions([]string{"--cleanup-general-moderation-smoke", "--moderation-smoke-marker", marker})

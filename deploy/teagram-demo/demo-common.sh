@@ -759,9 +759,19 @@ demo_prepare_runtime_tmp_dirs() {
   }
 }
 
+demo_prepare_lima_runtime_tmp_dirs() {
+  # shellcheck source=deploy/teagram-demo/lima/prepare-blobs.sh
+  source "$DEMO_SCRIPT_DIR/lima/prepare-blobs.sh"
+  prepare_runtime_dirs
+}
+
 demo_prepare_runtime_tmp_dirs_for_up() {
   [[ "${1:-}" == up ]] || return 0
-  demo_prepare_runtime_tmp_dirs
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    demo_prepare_lima_runtime_tmp_dirs
+  else
+    demo_prepare_runtime_tmp_dirs
+  fi
 }
 
 demo_server_client_config() {
@@ -783,12 +793,18 @@ demo_server_client_config() {
   "$compose_fn" exec -T "$service" /usr/local/bin/teagramd client-config
 }
 
-[[ -f "$DEMO_SCRIPT_DIR/haproxy.cfg" && -f "$DEMO_SCRIPT_DIR/render-haproxy-config.py" &&
-  -f "$DEMO_SCRIPT_DIR/nginx-config/nginx.conf" &&
-  -f "$DEMO_SCRIPT_DIR/nginx-config/common-locations.conf" ]] || {
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  [[ -f "$DEMO_SCRIPT_DIR/nginx-config/lima-nginx.conf" &&
+    -f "$DEMO_SCRIPT_DIR/nginx-config/common-locations.conf" ]] || {
+    demo_fail 'Lima edge configuration source is missing'
+    return 1
+  }
+elif [[ ! -f "$DEMO_SCRIPT_DIR/haproxy.cfg" || ! -f "$DEMO_SCRIPT_DIR/render-haproxy-config.py" ||
+  ! -f "$DEMO_SCRIPT_DIR/nginx-config/nginx.conf" ||
+  ! -f "$DEMO_SCRIPT_DIR/nginx-config/common-locations.conf" ]]; then
   demo_fail 'proxy configuration source is missing'
   return 1
-}
+fi
 
 # shellcheck disable=SC2120 # Tests pass alternate paths; normal callers use defaults.
 demo_prepare_edge_config_permissions() {
@@ -850,10 +866,13 @@ demo_prepare_tailnet_edge_config_permissions() {
   }
 }
 
-TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256=$(
-  sha256sum -- "$DEMO_SCRIPT_DIR/haproxy.cfg" "$DEMO_SCRIPT_DIR/render-haproxy-config.py" |
-    awk '{print $1}' | sha256sum | awk '{print $1}'
-)
+TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256=
+if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then
+  TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256=$(
+    sha256sum -- "$DEMO_SCRIPT_DIR/haproxy.cfg" "$DEMO_SCRIPT_DIR/render-haproxy-config.py" |
+      awk '{print $1}' | sha256sum | awk '{print $1}'
+  )
+fi
 export TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256
 
 demo_migrate_proxy_tmpfs() {
@@ -1353,6 +1372,14 @@ demo_resolve_seed_endpoint() {
   local mode="$1" explicit="$2" endpoint="$3"
   if [[ "$mode" == --moderate-delete-message || "$mode" == --moderate-ban-user ||
     "$mode" == --verify-general-moderation-smoke ]]; then
+    if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+      if [[ "$explicit" == 1 && "$endpoint" != teagramd:2443 ]]; then
+        demo_fail 'Lima moderation commands must use the single teagramd:2443 listener'
+        return 1
+      fi
+      printf '%s\n' teagramd:2443
+      return 0
+    fi
     if [[ "$explicit" == 1 && "$endpoint" != haproxy:2443 ]]; then
       demo_fail 'moderation commands must use the internal haproxy:2443 listener'
       return 1
@@ -1362,6 +1389,10 @@ demo_resolve_seed_endpoint() {
   fi
   if [[ "$mode" == --cleanup-general-moderation-smoke ]]; then
     if [[ "$explicit" != 1 ]]; then
+      if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+        printf '%s\n' teagramd:2443
+        return 0
+      fi
       printf '%s\n' haproxy:2443
       return 0
     fi
@@ -1385,6 +1416,7 @@ demo_resolve_seed_endpoint() {
 
 demo_active_image_ref() {
   local active_file="$DEMO_ACTIVE_RELEASE_FILE" image_ref
+  local -a lima_image_refs=()
   if [[ -e "$active_file" || -L "$active_file" ]]; then
     if [[ ! -f "$active_file" || -L "$active_file" || "$(stat -c '%u:%a' "$active_file")" != '0:600' ]]; then
       demo_fail 'active release file must be a root-owned mode 0600 file'
@@ -1395,7 +1427,16 @@ demo_active_image_ref() {
       return 1
     fi
   else
-    image_ref=teagramd:local
+    if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+      mapfile -t lima_image_refs < <(sed -n 's/^TEAGRAM_DEMO_IMAGE_REF=//p' "$DEMO_ENV_FILE")
+      ((${#lima_image_refs[@]} == 1)) || {
+        demo_fail 'Lima bootstrap image reference is missing or ambiguous'
+        return 1
+      }
+      image_ref=${lima_image_refs[0]}
+    else
+      image_ref=teagramd:local
+    fi
   fi
   if ! demo_valid_image_ref "$image_ref"; then
     demo_fail 'active release image reference is invalid'
@@ -1925,7 +1966,7 @@ demo_compose() {
       set -- "$@" edge-tailnet
     fi
   fi
-  if [[ -n "$server" ]]; then
+  if [[ -n "$server" && "$DEMO_DEPLOY_TARGET" != lima ]]; then
     demo_seed_compose stop "$server" || return 1
     demo_seed_compose rm -f "$server" || return 1
   fi
@@ -2018,6 +2059,31 @@ demo_bootstrap_compose() {
 demo_seed_compose() {
   local image_ref arg server=''
   local -a mapped_args=()
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    [[ -n "${DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE:-}" &&
+      -f "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" && ! -L "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" ]] || {
+      demo_fail 'Lima seed Compose override is missing or unsafe'
+      return 1
+    }
+    for arg in "$@"; do
+      case "$arg" in
+        teagramd) server=teagramd ;;
+        teagramd-next) server=teagramd-next ;;
+      esac
+    done
+    if [[ "${1:-}" == up && -n "$server" ]]; then
+      demo_compose stop "$server" || return 1
+      demo_compose rm -f "$server" || return 1
+    fi
+    demo_prepare_runtime_tmp_dirs_for_up "$@" || return 1
+    image_ref=$(demo_compose_image_ref) || return 1
+    env -i PATH="$PATH" HOME=/root \
+      TEAGRAM_DEMO_SECRETS_DIR="$DEMO_SEED_SECRET_DIR" \
+      TEAGRAM_DEMO_IMAGE_REF="$image_ref" \
+      docker compose "${DEMO_COMPOSE_ARGS[@]}" --file "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" \
+        --profile seed "$@" </dev/null
+    return $?
+  fi
   for arg in "$@"; do
     case "$arg" in
       teagramd) mapped_args+=(teagramd-seed); server="$arg" ;;
@@ -2097,6 +2163,21 @@ demo_remove_candidate_services() {
 demo_seed_compose_input() {
   local image_ref arg
   local -a mapped_args=()
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    [[ -n "${DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE:-}" &&
+      -f "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" && ! -L "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" ]] || {
+      demo_fail 'Lima seed Compose override is missing or unsafe'
+      return 1
+    }
+    demo_prepare_runtime_tmp_dirs_for_up "$@" || return 1
+    image_ref=$(demo_compose_image_ref) || return 1
+    env -i PATH="$PATH" HOME=/root \
+      TEAGRAM_DEMO_SECRETS_DIR="$DEMO_SEED_SECRET_DIR" \
+      TEAGRAM_DEMO_IMAGE_REF="$image_ref" \
+      docker compose "${DEMO_COMPOSE_ARGS[@]}" --file "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" \
+        --profile seed "$@"
+    return $?
+  fi
   for arg in "$@"; do
     case "$arg" in
       teagramd) mapped_args+=(teagramd-seed) ;;

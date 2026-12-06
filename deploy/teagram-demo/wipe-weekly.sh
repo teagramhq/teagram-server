@@ -3,8 +3,16 @@ set -Eeuo pipefail
 umask 077
 
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# shellcheck source=deploy/teagram-demo/deploy-target.sh
+source "$SCRIPT_DIR/deploy-target.sh"
+demo_select_deploy_target
 # shellcheck source=deploy/teagram-demo/demo-common.sh
 source "$SCRIPT_DIR/demo-common.sh"
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  # shellcheck source=deploy/teagram-demo/lima/wipe-weekly.sh
+  source "$SCRIPT_DIR/lima/wipe-weekly.sh"
+fi
 # shellcheck source=deploy/teagram-demo/activity-guards.sh
 source "$SCRIPT_DIR/activity-guards.sh"
 
@@ -62,12 +70,25 @@ demo_prune_deploy_backups() {
 
 TARGET_RENDER="$TMP_DIR/target-render.json"
 TARGET_INVENTORY="$TMP_DIR/target-inventory.json"
-ACTIVE_SERVER=$(demo_active_server)
-INACTIVE_SERVER=$(demo_inactive_server)
-ACTIVE_ENDPOINT="$ACTIVE_SERVER:2443"
-demo_render_config "$TARGET_RENDER"
-demo_check_blob_mount "$TARGET_RENDER"
-BLOB_PATH=$(jq -er '.volumes.tgblobs.driver_opts.device' "$TARGET_RENDER")
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  ACTIVE_SERVER=$(demo_active_server)
+  [[ "$ACTIVE_SERVER" == teagramd ]] || demo_fail 'Lima weekly wipe requires the single teagramd server'
+  INACTIVE_SERVER=
+  ACTIVE_ENDPOINT=teagramd:2443
+  demo_lima_wipe_render_config "$TARGET_RENDER"
+else
+  ACTIVE_SERVER=$(demo_active_server)
+  INACTIVE_SERVER=$(demo_inactive_server)
+  ACTIVE_ENDPOINT="$ACTIVE_SERVER:2443"
+  demo_render_config "$TARGET_RENDER"
+fi
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  BLOB_PATH=$(demo_lima_wipe_blob_source "$TARGET_RENDER")
+  python3 "$DEMO_SCRIPT_DIR/check-blob-mount.py" "$BLOB_PATH"
+else
+  demo_check_blob_mount "$TARGET_RENDER"
+  BLOB_PATH=$(jq -er '.volumes.tgblobs.driver_opts.device' "$TARGET_RENDER")
+fi
 POSTGRES_TRANSITION_RESUMED=0
 if [[ -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
   POSTGRES_TRANSITION_RESUMED=1
@@ -98,9 +119,17 @@ CLIENT_CONFIG_SHA256=$(sha256sum -- "$CLIENT_CONFIG" | awk '{print $1}') ||
   demo_fail 'current public client config digest could not be read'
 if (( POSTGRES_TRANSITION_RESUMED == 0 )); then
   mapfile -t CONTAINER_IDS < <(demo_compose ps -q)
-  ((${#CONTAINER_IDS[@]} >= 4)) || demo_fail 'demo database, server, HAProxy, or edge container is not running'
-  [[ -z "$(demo_compose ps --status running -q "$INACTIVE_SERVER")" ]] ||
-    demo_fail 'inactive server slot is running; reconcile the rollout before wiping demo data'
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    ((${#CONTAINER_IDS[@]} >= 4)) || demo_fail 'Lima database, server, or edge containers are not running'
+    [[ -n "$(demo_compose ps --status running -q teagramd)" ]] ||
+      demo_fail 'Lima teagramd is not running before weekly wipe'
+    [[ -n "$(demo_compose ps --status running -q edge)" ]] ||
+      demo_fail 'Lima public edge is not running before weekly wipe'
+  else
+    ((${#CONTAINER_IDS[@]} >= 4)) || demo_fail 'demo database, server, HAProxy, or edge container is not running'
+    [[ -z "$(demo_compose ps --status running -q "$INACTIVE_SERVER")" ]] ||
+      demo_fail 'inactive server slot is running; reconcile the rollout before wiping demo data'
+  fi
 else
   mapfile -t CONTAINER_IDS < <(demo_compose ps -q)
 fi
@@ -164,7 +193,7 @@ if [[ "$WIPE_LOCK" != "$LEGACY_ACTIVITY_LOCK" ]]; then
   demo_wipe_take_exclusive_lock "$LEGACY_ACTIVITY_LOCK" 1200 7 ||
     demo_fail 'timed out waiting for legacy activity to stop'
 fi
-if (( POSTGRES_TRANSITION_RESUMED == 1 )); then
+if (( POSTGRES_TRANSITION_RESUMED == 1 )) && [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then
   demo_recover_stopped_postgres_config_transition "$POSTGRES_TRANSITION_TARGET_HASH" "$TARGET_RENDER"
 fi
 mapfile -t POSTGRES_IDS < <(demo_compose ps --status running -q postgres)
@@ -180,9 +209,16 @@ LIVE_POSTGRES_HASH=$(docker inspect --format '{{index .Config.Labels "com.docker
 if (( POSTGRES_TRANSITION_RESUMED == 1 )); then
   RECONCILE_POSTGRES_HEALTH=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
     "${POSTGRES_IDS[0]}") || demo_fail 'PostgreSQL health could not be read during maintenance recovery'
-  demo_reconcile_postgres_config_transition "$LIVE_POSTGRES_HASH" "$RECONCILE_POSTGRES_HEALTH"
+  if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then
+    demo_reconcile_postgres_config_transition "$LIVE_POSTGRES_HASH" "$RECONCILE_POSTGRES_HEALTH"
+  fi
 fi
-demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH"
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  demo_lima_require_postgres_configuration_current \
+    "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH" "$POSTGRES_CONFIG_BASELINE_SHA"
+else
+  demo_require_postgres_configuration_current "$TARGET_RENDER" "$TARGET_POSTGRES_HASH" "$LIVE_POSTGRES_HASH"
+fi
 if (( POSTGRES_TRANSITION_RESUMED == 0 )); then
   POSTGRES_TRANSITION_FROM_SHA=$(demo_read_postgres_config_baseline) ||
     demo_fail 'applied PostgreSQL configuration baseline could not be read before weekly wipe'
@@ -196,7 +232,11 @@ fi
 if [[ "$POSTGRES_WIPE_MODE" == reset ]]; then
   # Reset-phase retries stop public traffic again before repeating destructive
   # steps. Later phases never drop the database or delete blobs.
-  demo_compose stop edge haproxy "$ACTIVE_SERVER" turnstile-egress
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    demo_compose stop edge teagramd
+  else
+    demo_compose stop edge haproxy "$ACTIVE_SERVER" turnstile-egress
+  fi
   # Compose healthcheck metadata changes require a new PostgreSQL container.
   # Apply them only in this database maintenance window, after public traffic is stopped.
   demo_compose up -d --wait --wait-timeout 120 postgres
@@ -210,7 +250,12 @@ if [[ "$POSTGRES_WIPE_MODE" == reset ]]; then
   demo_compose up -d migrate
   demo_wait_migration demo_compose 'post-reset migrations'
 
-  demo_seed_compose up -d "$ACTIVE_SERVER"
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    demo_lima_wipe_prepare_seed_override
+    demo_seed_compose up -d --force-recreate --wait --wait-timeout 120 "$ACTIVE_SERVER"
+  else
+    demo_seed_compose up -d "$ACTIVE_SERVER"
+  fi
   demo_prepare_seed_owner "$TMP_DIR"
   "$SEED_SCRIPT" --seed \
     --endpoint "$ACTIVE_ENDPOINT" \
@@ -230,6 +275,10 @@ if [[ "$POSTGRES_WIPE_MODE" == reset ]]; then
   # Exercise operator moderation while the public edge is stopped.
   MODERATION_SMOKE_MARKER=$(openssl rand -hex 16)
   "$SCRIPT_DIR/test-general-moderation-compose.sh" "$ACTIVE_ENDPOINT" "$MODERATION_SMOKE_MARKER"
+
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    demo_lima_wipe_restore_server
+  fi
 
   # Record completion before publishing the new client config. From this point,
   # retries resume publication or verification and preserve any guest writes.
@@ -282,7 +331,12 @@ if [[ "$POSTGRES_TRANSITION_PHASE" != verifying ]]; then
 fi
 demo_prepare_tailnet_client_config
 demo_compose up -d edge
-python3 "$SCRIPT_DIR/smoke.py" "$CLIENT_CONFIG"
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  demo_lima_wipe_wait_edge_health 60 || demo_fail 'Lima edge did not pass /healthz within 60 seconds after weekly wipe'
+  python3 "$SCRIPT_DIR/smoke.py" --lima-compose-config "$TARGET_RENDER" "$CLIENT_CONFIG"
+else
+  python3 "$SCRIPT_DIR/smoke.py" "$CLIENT_CONFIG"
+fi
 demo_compose exec -T "$ACTIVE_SERVER" /usr/local/bin/teagramd client-config > "$TMP_DIR/client-active-after-wipe.json"
 ACTIVE_SPKI=$(jq -er '.mtproto.rsa_spki' "$TMP_DIR/client-active-after-wipe.json")
 [[ "$ACTIVE_SPKI" == "$AFTER_SPKI" ]] || demo_fail 'active server advertises a different RSA identity'

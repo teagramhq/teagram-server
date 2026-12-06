@@ -101,10 +101,18 @@ if [[ "$MODE" != --verify-turnstile && -n "$EXPECT_SIGNIN_ENABLED" ]]; then
 fi
 ENDPOINT=$(demo_resolve_seed_endpoint "$MODE" "$ENDPOINT_EXPLICIT" "$ENDPOINT") ||
   demo_fail 'resolve endpoint for demo seed operation'
-if [[ "$MODE" == --verify-turnstile || "$MODE" == --moderate-delete-message || "$MODE" == --moderate-ban-user ||
-  "$MODE" == --verify-general-moderation-smoke ]]; then
+if [[ "$MODE" == --verify-turnstile ]]; then
   [[ "$ENDPOINT" == haproxy:2443 ]] ||
-    demo_fail "endpoint for $MODE must be the internal haproxy:2443 listener"
+    demo_fail 'Turnstile verification must use the internal haproxy:2443 listener'
+elif [[ "$MODE" == --moderate-delete-message || "$MODE" == --moderate-ban-user ||
+  "$MODE" == --verify-general-moderation-smoke ]]; then
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    [[ "$ENDPOINT" == teagramd:2443 ]] ||
+      demo_fail "endpoint for $MODE must be the Lima teagramd:2443 listener"
+  else
+    [[ "$ENDPOINT" == haproxy:2443 ]] ||
+      demo_fail "endpoint for $MODE must be the internal haproxy:2443 listener"
+  fi
 elif [[ "$MODE" == --prepare-general-moderation-smoke ]]; then
   [[ "$ENDPOINT" == teagramd:2443 || "$ENDPOINT" == teagramd-next:2443 ]] ||
     demo_fail 'General moderation smoke preparation must use a private teagramd endpoint'
@@ -223,6 +231,10 @@ run_seed_helper() {
 }
 
 run_moderation_helper() {
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    demo_seed_compose run --rm --no-deps --pull never demo-seed "$@"
+    return $?
+  fi
   demo_compose --profile seed run --rm --no-deps --pull never demo-seed "$@"
 }
 

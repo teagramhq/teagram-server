@@ -189,6 +189,7 @@ run_check() {
       bash -n deploy/teagram/test-start-server.sh
       bash -n deploy/teagram-demo/prepare-env.sh
       bash -n deploy/teagram-demo/demo-common.sh
+      bash -n deploy/teagram-demo/deploy-target.sh
       bash -n deploy/teagram-demo/init-demo.sh
       bash -n deploy/teagram-demo/forced-command.sh
       bash -n deploy/qa-invite/remote.sh
@@ -221,10 +222,12 @@ run_check() {
       bash -n deploy/teagram-demo/activity-guards.sh
       bash -n deploy/teagram-demo/test-demo-scheduling.sh
       bash -n deploy/teagram-demo/test-demo-compose.sh
+      bash -n deploy/teagram-demo/test-wipe-weekly-lima.sh
       bash -n deploy/teagram-demo/test-tailnet-source-address.sh
       bash -n deploy/teagram-demo/image-retention.sh
       bash -n deploy/teagram-demo/lima/command-contract.sh
       bash -n deploy/teagram-demo/lima/deploy-main.sh
+      bash -n deploy/teagram-demo/lima/wipe-weekly.sh
       bash -n deploy/teagram-demo/lima/deploy-root-wrapper.sh
       bash -n deploy/teagram-demo/lima/install-deploy-entry.sh
       bash -n deploy/teagram-demo/lima/test-deploy-contract.sh
@@ -276,6 +279,7 @@ run_check() {
         deploy/teagram/test-start-server.sh \
         deploy/teagram-demo/prepare-env.sh \
         deploy/teagram-demo/demo-common.sh \
+        deploy/teagram-demo/deploy-target.sh \
         deploy/teagram-demo/init-demo.sh \
         deploy/teagram-demo/forced-command.sh \
         deploy/qa-invite/remote.sh \
@@ -308,11 +312,13 @@ run_check() {
         deploy/teagram-demo/image-retention.sh \
         deploy/teagram-demo/test-demo-scheduling.sh \
         deploy/teagram-demo/test-demo-compose.sh \
+        deploy/teagram-demo/test-wipe-weekly-lima.sh \
         deploy/teagram-demo/test-tailnet-source-address.sh \
         deploy/teagram-demo/test-identity-import.sh \
         deploy/teagram-demo/lima/check.sh \
         deploy/teagram-demo/lima/command-contract.sh \
         deploy/teagram-demo/lima/deploy-main.sh \
+        deploy/teagram-demo/lima/wipe-weekly.sh \
         deploy/teagram-demo/lima/deploy-root-wrapper.sh \
         deploy/teagram-demo/lima/install-deploy-entry.sh \
         deploy/teagram-demo/lima/teagram-demo-deploy-sshd.initd \

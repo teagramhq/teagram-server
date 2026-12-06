@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepares lima's blob store as a fully allocated 4 GiB ext4 filesystem,
-# loop-mounted at /srv/teagram-demo-blobs, and creates writable proxy runtime
+# loop-mounted at /srv/teagram-demo-blobs, and creates the writable edge runtime
 # paths outside the privileged checkout.
 # A blob write past the cap fails with ENOSPC inside the demo and cannot
 # consume the rest of lima's root disk.
@@ -185,12 +185,11 @@ prepare_blob_filesystem() {
 prepare_runtime_dirs() {
   local runtime_dir=$RUNTIME_DIR
   local runtime_tmp_dir="$runtime_dir/tmp"
-  local haproxy_tmp_dir="$runtime_tmp_dir/haproxy"
   local edge_tmp_dir="$runtime_tmp_dir/edge"
-  local haproxy_run_dir="$runtime_dir/haproxy-run" path
+  local path
 
   for path in /var/lib/teagram-demo /var/lib/teagram-demo/lima "$runtime_dir" \
-    "$runtime_tmp_dir" "$haproxy_tmp_dir" "$edge_tmp_dir" "$haproxy_run_dir"; do
+    "$runtime_tmp_dir" "$edge_tmp_dir"; do
     [[ ! -L $path ]] || {
       printf 'prepare-blobs: runtime path must not be a symlink: %s\n' "$path" >&2
       return 1
@@ -198,12 +197,9 @@ prepare_runtime_dirs() {
   done
   install -d -o root -g root -m 0755 /var/lib/teagram-demo /var/lib/teagram-demo/lima \
     "$runtime_dir" "$runtime_tmp_dir" || return 1
-  install -d -o root -g root -m 1777 "$haproxy_tmp_dir" "$edge_tmp_dir" || return 1
-  install -d -o 99 -g 99 -m 0700 "$haproxy_run_dir" || return 1
+  install -d -o root -g root -m 1777 "$edge_tmp_dir" || return 1
   [[ $(stat -c '%u:%g:%a' "$runtime_dir") == '0:0:755' &&
-    $(stat -c '%u:%g:%a' "$haproxy_tmp_dir") == '0:0:1777' &&
-    $(stat -c '%u:%g:%a' "$edge_tmp_dir") == '0:0:1777' &&
-    $(stat -c '%u:%g:%a' "$haproxy_run_dir") == '99:99:700' ]] || {
+    $(stat -c '%u:%g:%a' "$edge_tmp_dir") == '0:0:1777' ]] || {
     printf 'prepare-blobs: runtime directory ownership or mode could not be verified\n' >&2
     return 1
   }
@@ -276,5 +272,5 @@ read -r blocks block_size < <(stat -f -c '%b %S' -- "$BLOB_MOUNT")
 
 install -d -o 65532 -g 65532 -m 0700 "$BLOB_DATA"
 prepare_runtime_dirs || exit 1
-log "ready: $BLOB_DATA owned by 65532:65532, mode 0700; proxy runtime paths are outside the checkout"
+log "ready: $BLOB_DATA owned by 65532:65532, mode 0700; edge runtime path is outside the checkout"
 log 'run lima/check.sh to confirm'

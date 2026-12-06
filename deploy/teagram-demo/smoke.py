@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import hashlib
 import http.client
 import json
@@ -123,12 +124,132 @@ def websocket_handshake(
         connection.close()
 
 
+def origin_pattern_matches(pattern: str, origin: str) -> bool:
+    parsed_origin = urllib.parse.urlsplit(origin)
+    if not parsed_origin.netloc:
+        return False
+    target = parsed_origin.netloc
+    if "://" in pattern:
+        target = f"{parsed_origin.scheme}://{parsed_origin.netloc}"
+    pattern_parts = pattern.split("/")
+    target_parts = target.split("/")
+    return len(pattern_parts) == len(target_parts) and all(
+        fnmatch.fnmatchcase(target_part.lower(), pattern_part.lower().replace("[^", "[!"))
+        for pattern_part, target_part in zip(pattern_parts, target_parts, strict=True)
+    )
+
+
+def sample_origin(pattern: str) -> str:
+    parts = []
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "*":
+            parts.append("smoke")
+        elif char == "?":
+            parts.append("x")
+        elif char == "[":
+            end = pattern.find("]", index + 1)
+            if end == -1:
+                fail("Lima WebSocket origin pattern has an invalid character class")
+            character_class = pattern[index : end + 1].lower().replace("[^", "[!")
+            if not pattern[index + 1 : end]:
+                fail("Lima WebSocket origin pattern has an empty character class")
+            sample = next(
+                (
+                    candidate
+                    for candidate in "0123456789abcdefghijklmnopqrstuvwxyz-._"
+                    if fnmatch.fnmatchcase(candidate, character_class)
+                ),
+                None,
+            )
+            if sample is None:
+                fail("Lima WebSocket origin pattern has no simple character-class sample")
+            parts.append(sample)
+            index = end
+        else:
+            parts.append(char)
+        index += 1
+    sampled = "".join(parts)
+    return sampled if "://" in pattern else f"https://{sampled}"
+
+
+def read_lima_websocket_policy(path: pathlib.Path) -> tuple[list[str], bool]:
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+        environment = config["services"]["teagramd"]["environment"]
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as error:
+        fail(f"resolved Lima Compose config is invalid: {error}")
+    if not isinstance(environment, dict):
+        fail("resolved Lima Compose server environment is invalid")
+    if (
+        environment.get("TG_CLIENT_ADDR_TRUST") != "cf-connecting-ip"
+        or environment.get("TG_CLIENT_ADDR_CF_PROXY_CIDRS") != "198.18.130.2/32"
+    ):
+        fail("resolved Lima Compose config has an invalid Cloudflare client trust pair")
+    origins_value = environment.get("TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS", "")
+    browser_only_value = environment.get("TG_PUBLIC_WEBSOCKET_BROWSER_ONLY", "false")
+    if not isinstance(origins_value, str) or not isinstance(browser_only_value, str):
+        fail("resolved Lima Compose WebSocket policy has invalid value types")
+    true_values = {"1", "t", "T", "TRUE", "true", "True"}
+    false_values = {"", "0", "f", "F", "FALSE", "false", "False"}
+    if browser_only_value not in true_values | false_values:
+        fail("resolved Lima Compose public WebSocket browser-only setting is invalid")
+    origins = [origin.strip() for origin in origins_value.split(",") if origin.strip()]
+    return origins, browser_only_value in true_values
+
+
+def check_lima_websocket_policy(port: int, origins: list[str], browser_only: bool) -> None:
+    tailnet_origin = "https://teagram-dev.tailaa4918.ts.net"
+    candidates = {sample_origin(pattern) for pattern in origins}
+    candidates.update(
+        {
+            "https://demo.teagram.io",
+            "https://web.teagram.io",
+            "https://foreign.example",
+            tailnet_origin,
+        }
+    )
+    if not candidates:
+        fail("resolved Lima Compose WebSocket origin policy has no probe candidates")
+    matching_origins = {
+        origin
+        for origin in candidates
+        if any(origin_pattern_matches(pattern, origin) for pattern in origins)
+    }
+    if not matching_origins:
+        fail("resolved Lima Compose WebSocket origin policy has no matching probe candidate")
+    allowed_origins = matching_origins - {tailnet_origin}
+    if not allowed_origins:
+        fail("resolved Lima Compose WebSocket origin policy has no matching public probe candidate")
+    for origin in sorted(candidates):
+        allowed = origin in allowed_origins
+        websocket_handshake(port, origin, 101 if allowed else 403)
+        websocket_handshake(443, origin, 101 if allowed else 403, public=True)
+
+    no_origin_status = 403 if browser_only else 101
+    no_origin_policy = "browser-only" if browser_only else None
+    websocket_handshake(port, None, no_origin_status, no_origin_policy)
+    websocket_handshake(443, None, no_origin_status, no_origin_policy, public=True)
+    allowed_origin = sorted(allowed_origins)[0]
+    websocket_handshake(port, allowed_origin, 400, cf_connecting_ip=None)
+    websocket_handshake(port, allowed_origin, 400, cf_connecting_ip="not-an-ip")
+    websocket_handshake(
+        port,
+        allowed_origin,
+        400,
+        cf_connecting_ip="192.0.2.44",
+        duplicate_cf_connecting_ip="192.0.2.45",
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bootstrap", action="store_true")
     parser.add_argument("--web-source-commit")
     parser.add_argument("--web-artifact-digest")
     parser.add_argument("--tailnet-port", type=int)
+    parser.add_argument("--lima-compose-config", type=pathlib.Path)
     parser.add_argument("client_config")
     parser.add_argument("loopback_port", nargs="?", type=int, default=8080)
     args = parser.parse_args()
@@ -229,7 +350,8 @@ def main() -> None:
     if actual.get("websocket", {}).get("endpoint") != "wss://demo.teagram.io/apiws":
         fail("discovery WebSocket endpoint is incorrect")
 
-    health_status, _, _ = read_response(base_url + "/healthz")
+    health_headers = {"CF-Connecting-IP": "127.0.0.1"} if args.lima_compose_config else None
+    health_status, _, _ = read_response(base_url + "/healthz", headers=health_headers)
     if health_status != 200:
         fail(f"upstream health HTTP status is {health_status}")
 
@@ -237,24 +359,28 @@ def main() -> None:
     if admin_status != 404:
         fail(f"/admin/ returned HTTP {admin_status}, want 404")
 
-    websocket_handshake(port, None, 403, "browser-only")
-    websocket_handshake(port, "https://demo.teagram.io", 101)
-    websocket_handshake(port, "https://web.teagram.io", 101)
-    websocket_handshake(port, "https://foreign.example", 403)
-    websocket_handshake(port, "https://teagram-dev.tailaa4918.ts.net", 403)
-    websocket_handshake(port, "https://demo.teagram.io", 400, cf_connecting_ip=None, x_forwarded_for="192.0.2.44")
-    websocket_handshake(port, "https://demo.teagram.io", 400, cf_connecting_ip="not-an-ip")
-    websocket_handshake(
-        port,
-        "https://demo.teagram.io",
-        400,
-        cf_connecting_ip="192.0.2.44",
-        duplicate_cf_connecting_ip="192.0.2.45",
-    )
-    websocket_handshake(443, None, 403, "browser-only", public=True)
-    websocket_handshake(443, "https://demo.teagram.io", 101, public=True)
-    websocket_handshake(443, "https://web.teagram.io", 101, public=True)
-    websocket_handshake(443, "https://teagram-dev.tailaa4918.ts.net", 403, public=True)
+    if args.lima_compose_config:
+        lima_origins, lima_browser_only = read_lima_websocket_policy(args.lima_compose_config)
+        check_lima_websocket_policy(port, lima_origins, lima_browser_only)
+    else:
+        websocket_handshake(port, None, 403, "browser-only")
+        websocket_handshake(port, "https://demo.teagram.io", 101)
+        websocket_handshake(port, "https://web.teagram.io", 101)
+        websocket_handshake(port, "https://foreign.example", 403)
+        websocket_handshake(port, "https://teagram-dev.tailaa4918.ts.net", 403)
+        websocket_handshake(port, "https://demo.teagram.io", 400, cf_connecting_ip=None, x_forwarded_for="192.0.2.44")
+        websocket_handshake(port, "https://demo.teagram.io", 400, cf_connecting_ip="not-an-ip")
+        websocket_handshake(
+            port,
+            "https://demo.teagram.io",
+            400,
+            cf_connecting_ip="192.0.2.44",
+            duplicate_cf_connecting_ip="192.0.2.45",
+        )
+        websocket_handshake(443, None, 403, "browser-only", public=True)
+        websocket_handshake(443, "https://demo.teagram.io", 101, public=True)
+        websocket_handshake(443, "https://web.teagram.io", 101, public=True)
+        websocket_handshake(443, "https://teagram-dev.tailaa4918.ts.net", 403, public=True)
 
     if args.tailnet_port is not None:
         tailnet_url = f"http://127.0.0.1:{args.tailnet_port}"
@@ -330,13 +456,20 @@ def main() -> None:
             host=tailnet_bootstrap["server"],
             x_forwarded_for="not-an-ip",
         )
-    print(
-        "demo smoke=passed app=html config=valid discovery=cors health=200 "
-        "local_websocket=101 public_websocket=101 no_origin=403 "
-        "browser_only=present public_demo_origin=101 public_web_origin=101 "
-        "foreign_origin=403 public_tailnet_origin=403 missing_cf_ip=400 "
-        "invalid_cf_ip=400 duplicate_cf_ip=400 admin=404"
-    )
+    if args.lima_compose_config:
+        print(
+            "demo smoke=passed app=html config=valid discovery=cors health=200 "
+            f"lima_websocket_policy=verified browser_only={str(lima_browser_only).lower()} "
+            "missing_cf_ip=400 invalid_cf_ip=400 duplicate_cf_ip=400 admin=404"
+        )
+    else:
+        print(
+            "demo smoke=passed app=html config=valid discovery=cors health=200 "
+            "local_websocket=101 public_websocket=101 no_origin=403 "
+            "browser_only=present public_demo_origin=101 public_web_origin=101 "
+            "foreign_origin=403 public_tailnet_origin=403 missing_cf_ip=400 "
+            "invalid_cf_ip=400 duplicate_cf_ip=400 admin=404"
+        )
     if args.tailnet_port is not None:
         print("tailnet_websocket=101 tailnet_foreign_origin=403 tailnet_missing_xff=400 tailnet_invalid_xff=400")
 

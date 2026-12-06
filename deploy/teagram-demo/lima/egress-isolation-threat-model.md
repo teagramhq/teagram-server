@@ -37,6 +37,15 @@ these rules and is outside this policy's protection.
   and host-input controls drop ULA, link-local and multicast destinations.
   Missing demo networks defer IPv6 changes without removing existing rules;
   read-only `check` rejects until all configured networks can be inspected.
+- The public WebSocket listener is not host-published. Edge is the only service
+  with backend address `198.18.130.2`, and teagramd's
+  `TG_CLIENT_ADDR_CF_PROXY_CIDRS=198.18.130.2/32` trust list is mandatory.
+  `/apiws` proxies directly from edge to that listener, which uses the single
+  `CF-Connecting-IP` value for per-client limits. Missing, duplicate, malformed
+  or comma-joined values are refused with HTTP 400. Other backend peers cannot
+  assert a client address; teagramd ignores their header and keys limits on
+  their socket address. cloudflared is attached only to edge, and edge retains
+  the tailnet-origin refusal.
 - OpenRC installs the firewall before the stack. Compose restart policies stay
   disabled so dockerd cannot start containers ahead of the firewall. A
   supervised OpenRC process reapplies the rules before recovering stopped
@@ -76,6 +85,14 @@ public Turnstile challenge. The full `init-demo.sh` flow separately runs
 `--prepare-lima-runtime` mode and `deploy-main.sh` do not run that challenge
 check, so operators must run it separately when public challenge behavior also
 needs verification.
+
+The host-loopback publication of edge at `127.0.0.1:8080` is trusted. Host root
+or another process able to connect to that port can submit a chosen
+`CF-Connecting-IP`; teagramd sees the request from edge's trusted address and
+uses the chosen value. The backend listener itself has no host-published port,
+and the server's peer allowlist prevents other container addresses from
+spoofing that header. This host-loopback residual risk is accepted because the
+Lima host and its local users are inside the trusted computing base.
 
 This policy blocks the listed private and special-use ranges; it does not
 restrict access to public addresses. On compromise, teagramd can send data
