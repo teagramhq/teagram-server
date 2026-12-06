@@ -73,8 +73,12 @@ type rpcReplayCache struct {
 	// recentlyEvictedIDs distinguishes an executed request evicted from results
 	// from an unseen low-water msg_id. IDs are stored as compact int64 values;
 	// expiry batches let the FIFO discard them without a per-ID time.Time.
-	recentlyEvictedIDs       []int64
-	recentlyEvictedHead      int
+	recentlyEvictedIDs  []int64
+	recentlyEvictedHead int
+	// recentlyEvictedSet gives bounded-time membership checks for low-water IDs.
+	recentlyEvictedSet map[int64]struct{}
+	// recentlyEvictedSetPeak triggers a rebuild after the live set halves.
+	recentlyEvictedSetPeak   int
 	recentlyEvictedBatches   []rpcReplayExpiryBatch
 	recentlyEvictedBatchHead int
 	recentlyEvictedEpoch     time.Time
@@ -124,7 +128,7 @@ func (r *rpcReplayCache) begin(authKey, session, msgID int64, legacyLayer bool) 
 		return rpcReplayAnswer, result
 	}
 	if msgID <= r.lowWater {
-		if slices.Contains(r.recentlyEvictedIDs[r.recentlyEvictedHead:], msgID) {
+		if _, ok := r.recentlyEvictedSet[msgID]; ok {
 			return rpcReplayDrop, nil
 		}
 		return rpcReplayTooLow, nil
@@ -198,6 +202,13 @@ func (r *rpcReplayCache) rememberEvicted(msgID int64) {
 	if r.recentlyEvictedEpoch.IsZero() {
 		r.recentlyEvictedEpoch = now
 	}
+	if r.recentlyEvictedSet == nil {
+		r.recentlyEvictedSet = make(map[int64]struct{})
+	}
+	r.recentlyEvictedSet[msgID] = struct{}{}
+	if len(r.recentlyEvictedSet) > r.recentlyEvictedSetPeak {
+		r.recentlyEvictedSetPeak = len(r.recentlyEvictedSet)
+	}
 	bucket := int64(now.Sub(r.recentlyEvictedEpoch) / time.Second)
 	expiresAfter := time.Duration((bucket+1)*int64(time.Second)) + rpcReplayDispatchWindow
 	last := len(r.recentlyEvictedBatches) - 1
@@ -220,6 +231,10 @@ func (r *rpcReplayCache) pruneRecentlyEvicted(now time.Time) {
 	for r.recentlyEvictedBatchHead < len(r.recentlyEvictedBatches) &&
 		r.recentlyEvictedBatches[r.recentlyEvictedBatchHead].expiresAfter <= elapsed {
 		batch := &r.recentlyEvictedBatches[r.recentlyEvictedBatchHead]
+		end := r.recentlyEvictedHead + batch.count
+		for _, msgID := range r.recentlyEvictedIDs[r.recentlyEvictedHead:end] {
+			delete(r.recentlyEvictedSet, msgID)
+		}
 		r.recentlyEvictedHead += batch.count
 		*batch = rpcReplayExpiryBatch{}
 		r.recentlyEvictedBatchHead++
@@ -227,10 +242,20 @@ func (r *rpcReplayCache) pruneRecentlyEvicted(now time.Time) {
 	if r.recentlyEvictedHead == len(r.recentlyEvictedIDs) {
 		r.recentlyEvictedIDs = nil
 		r.recentlyEvictedHead = 0
+		r.recentlyEvictedSet = nil
+		r.recentlyEvictedSetPeak = 0
 		r.recentlyEvictedBatches = nil
 		r.recentlyEvictedBatchHead = 0
 		r.recentlyEvictedEpoch = time.Time{}
 		return
+	}
+	if len(r.recentlyEvictedSet)*2 < r.recentlyEvictedSetPeak {
+		compacted := make(map[int64]struct{}, len(r.recentlyEvictedSet))
+		for msgID := range r.recentlyEvictedSet {
+			compacted[msgID] = struct{}{}
+		}
+		r.recentlyEvictedSet = compacted
+		r.recentlyEvictedSetPeak = len(compacted)
 	}
 	if r.recentlyEvictedHead*2 >= len(r.recentlyEvictedIDs) {
 		live := r.recentlyEvictedIDs[r.recentlyEvictedHead:]

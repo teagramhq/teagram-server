@@ -452,6 +452,45 @@ func TestUnseenRequestBelowLowWaterGetsTooLow(t *testing.T) {
 	}
 }
 
+type rateLimitSeedHandler struct {
+	calls []int64
+}
+
+func (h *rateLimitSeedHandler) OnMessage(c *mtproto.Conn, req *mtproto.Request) error {
+	h.calls = append(h.calls, req.MsgID)
+	if len(h.calls) == 1 {
+		mtproto.SeedRPCReplayRateLimitForTest(c, req, time.Minute)
+	}
+	return nil
+}
+
+func TestRPCReplayRateLimitIsReturnedOnWire(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	h := &rateLimitSeedHandler{}
+	const first int64 = 1 << 32
+	const limited = first + 4
+	bodies := serveReplayFrames(t, &bindingKeyStore{key: key, users: []int64{7}}, h, key,
+		clientFrame(t, key, 42, first, &tg.HelpGetConfigRequest{}),
+		clientFrame(t, key, 42, limited, &tg.HelpGetConfigRequest{}),
+	)
+
+	if len(h.calls) != 1 || h.calls[0] != first {
+		t.Fatalf("handler calls = %v, want only priming request %d", h.calls, first)
+	}
+	results := resultsFor(bodies, limited)
+	if len(results) != 1 {
+		t.Fatalf("rate-limited request got %d rpc_results, want one", len(results))
+	}
+	var rpcErr mt.RPCError
+	if err := rpcErr.Decode(&bin.Buffer{Buf: results[0]}); err != nil {
+		t.Fatalf("decode rate-limit result: %v", err)
+	}
+	if rpcErr.ErrorCode != 420 || rpcErr.ErrorMessage != "FLOOD_WAIT_60" {
+		t.Fatalf("rate-limit error = (%d, %q), want (420, FLOOD_WAIT_60)", rpcErr.ErrorCode, rpcErr.ErrorMessage)
+	}
+}
+
 // TestOversizedResultIsNotReplayed covers a result over the per-entry cap: it
 // is remembered as answered without a body, so its duplicate is dropped.
 func TestOversizedResultIsNotReplayed(t *testing.T) {

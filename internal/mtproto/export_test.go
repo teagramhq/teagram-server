@@ -3,6 +3,7 @@ package mtproto
 import (
 	"os"
 	"testing"
+	"time"
 )
 
 // LockSessionRegistryForTest holds the registry lock until the returned
@@ -23,6 +24,32 @@ func TestMain(m *testing.M) {
 // EnableMsgIDTimeCheck turns the msg_id time window on for s, as in production.
 func EnableMsgIDTimeCheck(s *Server) {
 	s.checkMsgIDTime = true
+}
+
+// SeedRPCReplayRateLimitForTest fills c's replay tombstone window while
+// preserving a deterministic expiry for a subsequent wire-level request.
+func SeedRPCReplayRateLimitForTest(c *Conn, req *Request, retryAfter time.Duration) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	ids := make([]int64, rpcReplayAdmissionTombstones)
+	set := make(map[int64]struct{}, len(ids))
+	firstID := req.MsgID - int64(len(ids)-1)*4
+	for i := range ids {
+		msgID := firstID + int64(i)*4
+		ids[i] = msgID
+		set[msgID] = struct{}{}
+	}
+	c.rpcReplay = rpcReplayCache{
+		authKey:                requestAuthKeyID(req),
+		session:                req.SessionID,
+		lowWater:               req.MsgID,
+		recentlyEvictedIDs:     ids,
+		recentlyEvictedSet:     set,
+		recentlyEvictedSetPeak: len(set),
+		recentlyEvictedBatches: []rpcReplayExpiryBatch{{expiresAfter: retryAfter, count: len(ids)}},
+		recentlyEvictedEpoch:   time.Now(),
+	}
 }
 
 // Bounds on the per-connection memory of answered requests.
