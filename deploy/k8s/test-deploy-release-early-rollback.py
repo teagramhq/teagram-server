@@ -27,6 +27,7 @@ TAILSCALE_PROXY_IMAGE = (
     "ghcr.io/tailscale/tailscale:v1.106.4@sha256:"
     "f35eb2bb8142b452a8f3bd04b163406200c3a28cb11437b539efdec9bad23a9c"
 )
+STALLED_JOB_DEADLINE_SECONDS = 2
 
 
 def record(message: str) -> None:
@@ -241,6 +242,8 @@ def mock_kubectl() -> int:
                     )
                     return 42
                 record(f"job-api-stalled request-timeout={request_timeout}")
+                state["fixture_clock_seconds"] = STALLED_JOB_DEADLINE_SECONDS
+                save()
                 print(
                     "net/http: request canceled "
                     "(Client.Timeout exceeded while awaiting headers)",
@@ -729,6 +732,7 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         "slow_rollout_elapsed_seconds": 0,
         "slow_rollout_operation_timeout": "missing",
         "slow_rollout_request_timeout": "missing",
+        "fixture_clock_seconds": 0,
         "proxy_pod_revision": baseline_update_revisions["statefulset/tailscale-proxy"],
         "proxy_pod_uid": "proxy-stale-uid",
         "proxy_pod_exists": True,
@@ -786,7 +790,29 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
             job_wait = 'wait_for_job "$migration_job" 900'
             if job_wait not in script_text:
                 raise AssertionError("could not find the migration Job deadline")
-            script_text = script_text.replace(job_wait, 'wait_for_job "$migration_job" 2', 1)
+            script_text = script_text.replace(
+                job_wait,
+                f'wait_for_job "$migration_job" {STALLED_JOB_DEADLINE_SECONDS}',
+                1,
+            )
+            if "SECONDS" not in script_text:
+                raise AssertionError("could not find the deploy clock")
+            # Keep runner pauses from consuming the fixture's Job retry deadline.
+            script_text = script_text.replace("SECONDS", "$(fixture_clock_seconds)")
+            if "SECONDS" in script_text:
+                raise AssertionError("the fixture still uses the real deploy clock")
+            clock_function = (
+                "set -Eeuo pipefail\n"
+                "fixture_clock_seconds() {\n"
+                "  jq --raw-output '.fixture_clock_seconds' "
+                "\"$DEPLOY_RELEASE_TEST_STATE\"\n"
+                "}\n"
+            )
+            script_text = script_text.replace(
+                "set -Eeuo pipefail\n",
+                clock_function,
+                1,
+            )
         (script_dir / "deploy-release.sh").write_text(script_text, encoding="utf-8")
         shutil.copyfile(
             repo_root / "deploy/k8s/verify-cloudflared-client-address-trust.py",
@@ -897,17 +923,15 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                 for line in log.splitlines()
                 if line.startswith("job-api-stalled request-timeout=")
             ]
-            if not job_requests:
-                failures.append("the stalled Job API request was not injected")
-            for line in job_requests:
-                timeout = line.split("=", maxsplit=1)[1]
-                try:
-                    timeout_seconds = float(timeout.removesuffix("s"))
-                except ValueError:
-                    timeout_seconds = 0
-                if timeout_seconds <= 0 or timeout_seconds > 10:
-                    failures.append("a stalled Job poll had no bounded request timeout")
-                    break
+            expected_request = (
+                f"job-api-stalled request-timeout={STALLED_JOB_DEADLINE_SECONDS}s"
+            )
+            if job_requests != [expected_request]:
+                failures.append(
+                    "the stalled Job poll did not use its bounded two-second deadline"
+                )
+            if final_state["fixture_clock_seconds"] != STALLED_JOB_DEADLINE_SECONDS:
+                failures.append("the stalled Job timeout did not advance the fixture clock")
             if "logs job/db-migrations-newfixture request-timeout=10s" not in log:
                 failures.append("the final Job log fetch was not bounded to 10 seconds")
             if "retry deadline expired for kubectl get" not in result.stdout:
