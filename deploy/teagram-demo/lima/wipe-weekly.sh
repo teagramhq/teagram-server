@@ -207,3 +207,20 @@ demo_lima_wipe_restore_server() {
     return 1
   }
 }
+
+demo_lima_wipe_wait_edge_health() {
+  local probe_timeout=$1 deadline remaining
+  (( probe_timeout > 0 )) || return 1
+  deadline=$((SECONDS + probe_timeout))
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    if timeout "$remaining" wget -q -O /dev/null -T "$remaining" \
+      --header='CF-Connecting-IP: 127.0.0.1' http://127.0.0.1:8080/healthz; then
+      return 0
+    fi
+    remaining=$((deadline - SECONDS))
+    if (( remaining > 0 )); then
+      sleep 1
+    fi
+  done
+  return 1
+}

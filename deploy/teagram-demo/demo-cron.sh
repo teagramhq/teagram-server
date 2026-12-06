@@ -133,6 +133,10 @@ demo_cron_install_entry_locked() {
       demo_cron_fail 'cron environment entries must be NAME=value assignments'
       return 1
     }
+    [[ "$assignment" != *'%'* && "$assignment" != *$'\n'* && "$assignment" != *$'\r'* ]] || {
+      demo_cron_fail 'cron environment entries cannot contain percent or line-break characters'
+      return 1
+    }
     runtime_env+=" $(demo_cron_shell_quote "$assignment")"
     shift
   done

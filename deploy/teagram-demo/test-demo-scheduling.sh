@@ -166,6 +166,18 @@ fi
 [[ "$(cat "$CRON_STORE")" == "$before_store" ]] || fail 'read error replaced the existing crontab'
 [[ "$(wc -l < "$CRON_WRITES")" == "$before_writes" ]] || fail 'read error attempted to write the crontab'
 
+for invalid_env in 'TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima%env' \
+  $'TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima\nenv' \
+  $'TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima\renv'; do
+  if demo_cron_install_entry weekly-wipe '0 3 * * 0' \
+    /opt/teagram-demo/deploy/teagram-demo/wipe-weekly.sh /var/log/teagram-demo/weekly-wipe.log \
+    "$invalid_env" >/dev/null 2>&1; then
+    fail 'cron installer accepted a percent or line break in an environment assignment'
+  fi
+  [[ "$(cat "$CRON_STORE")" == "$before_store" ]] || fail 'invalid cron environment replaced the existing crontab'
+  [[ "$(wc -l < "$CRON_WRITES")" == "$before_writes" ]] || fail 'invalid cron environment attempted to write the crontab'
+done
+
 for _ in 1 2; do
   demo_cron_install_entry activity '*/10 * * * *' \
     /opt/teagram-demo/deploy/teagram-demo/run-activity.sh /var/log/teagram-demo/activity.log

@@ -332,6 +332,7 @@ fi
 demo_prepare_tailnet_client_config
 demo_compose up -d edge
 if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  demo_lima_wipe_wait_edge_health 60 || demo_fail 'Lima edge did not pass /healthz within 60 seconds after weekly wipe'
   python3 "$SCRIPT_DIR/smoke.py" --lima-compose-config "$TARGET_RENDER" "$CLIENT_CONFIG"
 else
   python3 "$SCRIPT_DIR/smoke.py" "$CLIENT_CONFIG"

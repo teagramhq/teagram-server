@@ -71,6 +71,9 @@ if len(args) != 3 or args[0] != "--lima-compose-config":
     raise SystemExit("Lima wipe smoke did not receive its rendered Compose config")
 if not pathlib.Path(args[1]).is_file():
     raise SystemExit("Lima wipe smoke Compose config is missing")
+health_calls = pathlib.Path(os.environ["LIMA_WIPE_EDGE_HEALTH_CALLS"]).read_text(encoding="utf-8").splitlines()
+if len(health_calls) < 3 or not pathlib.Path(os.environ["LIMA_WIPE_EDGE_HEALTH_READY"]).is_file():
+    raise SystemExit("Lima wipe smoke started before the delayed edge health probe passed")
 pathlib.Path(os.environ["LIMA_WIPE_SMOKE_CALLS"]).write_text(" ".join(args), encoding="utf-8")
 PY
 cat > "$DEMO_DIR/blob-mode/blob-mode-state.py" <<'PY'
@@ -192,6 +195,21 @@ demo_prepare_runtime_tmp_dirs() {
 }
 demo_prepare_seed_owner() { :; }
 demo_prepare_tailnet_client_config() { :; }
+LIMA_WIPE_HEALTH_ATTEMPTS=0
+timeout() {
+  local remaining=$1
+  shift
+  [[ "$remaining" =~ ^[1-9][0-9]*$ && "$1" == wget ]] || return 2
+  shift
+  wget "$@"
+}
+wget() {
+  LIMA_WIPE_HEALTH_ATTEMPTS=$((LIMA_WIPE_HEALTH_ATTEMPTS + 1))
+  printf '%s\n' "$*" >> "$LIMA_WIPE_EDGE_HEALTH_CALLS"
+  if (( LIMA_WIPE_HEALTH_ATTEMPTS < 3 )); then return 1; fi
+  : > "$LIMA_WIPE_EDGE_HEALTH_READY"
+}
+sleep() { SECONDS=$((SECONDS + ${1:-1})); }
 demo_reset_seed_owner_marker() { :; }
 demo_wait_migration() { :; }
 demo_server_client_config() { cat "$LIMA_WIPE_CLIENT_AFTER"; }
@@ -243,6 +261,8 @@ export LIMA_WIPE_DOCKER_CALLS="$TEST_DIR/docker-calls" LIMA_WIPE_RUNTIME_CALLS="
 export LIMA_WIPE_SEED_CALLS="$TEST_DIR/seed-calls" LIMA_WIPE_SEED_TEST_CALLS="$TEST_DIR/seed-test-calls"
 export LIMA_WIPE_MODERATION_TEST_CALLS="$TEST_DIR/moderation-test-calls"
 export LIMA_WIPE_SMOKE_CALLS="$TEST_DIR/smoke-calls"
+export LIMA_WIPE_EDGE_HEALTH_CALLS="$TEST_DIR/edge-health-calls"
+export LIMA_WIPE_EDGE_HEALTH_READY="$TEST_DIR/edge-health-ready"
 export LIMA_WIPE_VALIDATION_RESULT='blob_mode=valid outcome=fixture generation=1 transition_id=00000000-0000-0000-0000-000000000001'
 export TEAGRAM_DEMO_LIMA_ENV_FILE="$LIMA_ENV"
 unset DEMO_DEPLOY_TARGET TEAGRAM_DEMO_VARIANT
