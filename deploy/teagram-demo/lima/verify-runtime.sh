@@ -27,9 +27,26 @@ RUNTIME_DEADLINE_SECONDS=$((SECONDS + READY_TIMEOUT_SECONDS))
 READY_POLL_SECONDS=2
 failures=0
 READINESS_FAILURE=''
+ALLOW_HELD_ASIDE=0
 
-# CI cannot hold a connected tunnel, so its isolated start omits cloudflared.
-# A blank token also keeps the tunnel profile off until the Lima cutover.
+case "$#" in
+  0) ;;
+  1)
+    if [[ $1 == --allow-held-aside ]]; then
+      ALLOW_HELD_ASIDE=1
+    else
+      printf 'usage: %s [--allow-held-aside]\n' "$0" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    printf 'usage: %s [--allow-held-aside]\n' "$0" >&2
+    exit 2
+    ;;
+esac
+
+# CI fixtures may omit cloudflared. On Lima, only an explicit pre-cutover
+# invocation may accept the empty token while the tunnel is held aside.
 if [[ $OMIT_CLOUDFLARED != 0 && $OMIT_CLOUDFLARED != 1 ]] \
   || [[ $OMIT_CLOUDFLARED == 1 \
     && ( $SCENARIO != first-start && $SCENARIO != after-seed \
@@ -47,13 +64,23 @@ elif python3 "$SCRIPT_DIR/cloudflared-probe.py" token-configured \
   CLOUDFLARED_ENABLED=1
 else
   token_probe_status=$?
-  if ((token_probe_status == 1)); then
-    CLOUDFLARED_ENABLED=0
-    printf '%s\n' 'PASS cloudflared tunnel held aside; tunnel profile disabled'
-  else
-    printf '%s\n' 'FAIL runtime-readiness: cloudflared token file cannot be read'
-    exit 1
-  fi
+  case $token_probe_status in
+    1)
+      if ((ALLOW_HELD_ASIDE)); then
+        CLOUDFLARED_ENABLED=0
+        printf '%s\n' 'PASS cloudflared tunnel held aside; tunnel profile disabled'
+      else
+        printf '%s\n' \
+          'FAIL runtime-readiness: cloudflared token is empty; use --allow-held-aside only before cutover'
+        exit 1
+      fi
+      ;;
+    *)
+      printf '%s\n' \
+        'FAIL runtime-readiness: cloudflared token file is unreadable or lacks a valid TUNNEL_TOKEN assignment'
+      exit 1
+      ;;
+  esac
 fi
 CLOUDFLARED_ENABLED=${CLOUDFLARED_ENABLED:-0}
 

@@ -19,7 +19,7 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
 | `test-startup-memory.sh` | By default, starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, verifies client-address trust through edge and directly against teagramd, checks every container's `nofile` limit, and records cgroup memory and OOM state. `--reseed` measures a repeated demo seed; `--idle-soak` seeds once and waits exactly one hour before the final sample. CI omits cloudflared because its tunnel cannot be connected with test credentials. |
 | `seed-memory-watch.sh` | Samples PostgreSQL cgroup counters during demo-seed and stops the seed immediately on a backend OOM kill or PostgreSQL exit. |
-| `verify-runtime.sh` | Read-only checkpoint check that applies one 180-second deadline to migration readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks each container's `nofile` limit, OOM state, any `oom_kill`, memory headroom, and host `MemAvailable`; scenario and Compose project names can be supplied for CI. |
+| `verify-runtime.sh` | Read-only checkpoint check that requires the configured tunnel connector to pass `/ready` by default, applies one 180-second deadline to readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks each container's `nofile` limit, OOM state, any `oom_kill`, memory headroom, and host `MemAvailable`. Scenario and Compose project names can be supplied for CI. Use `--allow-held-aside` only for a pre-cutover checkpoint with an explicit empty token. |
 | `record-oom-events.sh` | Starts the Docker event recorder before Compose and waits for its unique internal-network sentinel event before allowing startup. |
 | `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
 | `oom-event-monitor-control.py` | Uses Linux pidfds and a per-recorder token to inspect or stop the OOM event monitor without signaling a recycled PID. |
@@ -177,9 +177,10 @@ with `oom_kill=0`.
 The Lima host had 365 MiB available with the stack stopped, leaving at least
 165 MiB after reserving the full 200 MiB budget. The read-only
 `verify-runtime.sh` check requires at least 100 MiB available after startup and
-confirms every running demo container reports `OOMKilled=false`. When the
-tunnel token is held aside, its profile is disabled; after the token is set,
-the check also requires the connector's `/ready` endpoint to return HTTP 200.
+confirms every running demo container reports `OOMKilled=false`. It requires
+`TUNNEL_TOKEN` and a successful connector `/ready` probe by default. Only the
+pre-cutover checkpoint may pass `--allow-held-aside` with an explicitly empty
+`TUNNEL_TOKEN`; a missing token assignment remains an error.
 The verifier's unreclaimable memory and headroom fields are end-of-start
 samples, not startup-window maxima.
 OpenRC records the stack supervisor start time and
@@ -341,7 +342,7 @@ deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
   deploy/teagram-demo/lima/check.sh && \
   deploy/teagram-demo/lima/install-egress-isolation.sh && \
   rc-service teagram-demo-stack start && \
-  deploy/teagram-demo/lima/verify-runtime.sh && \
+  deploy/teagram-demo/lima/verify-runtime.sh --allow-held-aside && \
   deploy/teagram-demo/lima/install-egress-isolation.sh check
 ```
 
@@ -459,7 +460,7 @@ deploy/teagram-demo/lima/install-egress-isolation.sh remove
     deploy/teagram-demo/lima/check.sh && \
     deploy/teagram-demo/lima/install-egress-isolation.sh && \
     rc-service teagram-demo-stack start && \
-    deploy/teagram-demo/lima/verify-runtime.sh
+    deploy/teagram-demo/lima/verify-runtime.sh --allow-held-aside
   ```
 
   The runtime preparation records the initial local blob-mode authority from
@@ -474,11 +475,23 @@ deploy/teagram-demo/lima/install-egress-isolation.sh remove
   `QA_INVITE_DEPLOY_*` and the Charlie dev deploy variables pinned to Charlie.
   Dispatch `Deploy demo.` and wait for the Lima deployment to install the web
   release and bootstrap config while Charlie still serves the public demo.
-- After that deploy succeeds, move the existing tunnel token to Lima and set
-  the Cloudflare origin for `demo.teagram.io` to `http://edge:8080`. The
-  supervisor enables the `tunnel` profile when `TUNNEL_TOKEN` is present and
-  checks `/ready` from Lima without starting another `cloudflared` process.
-  Verify the Lima connector is ready, then stop and disable Charlie's connector.
-  Keep the token out of logs and comments.
+- After that deploy succeeds, stop and disable Charlie's connector before
+  changing the shared tunnel origin. Keep Charlie's root-only token available
+  for rollback. Cloudflare sends traffic to all connected replicas, and
+  remotely-managed replicas use the same routes and configuration, so the
+  origin change affects every live connector
+  ([Cloudflare replica configuration](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-availability/deploy-replicas/)).
+  Set the `demo.teagram.io` origin to `http://edge:8080`, then install the
+  token in Lima's root-only `cloudflared.env`. The supervisor enables the
+  `tunnel` profile and checks `/ready` from Lima without starting another
+  `cloudflared` process.
+- Run `verify-runtime.sh` without options to require the nonempty token and a
+  ready connector, then verify the public route from Lima:
+  `curl --fail --show-error --silent --max-time 15 https://demo.teagram.io/healthz >/dev/null`.
+- If verification fails, clear `TUNNEL_TOKEN` in Lima's `cloudflared.env` and
+  stop Lima's running `cloudflared` container. Restore the Cloudflare origin
+  to Charlie's `http://127.0.0.1:8080`, then start and enable Charlie's
+  connector with the retained token. Verify the public `/healthz` route
+  before ending the rollback. Keep the token out of logs and comments.
 - The deploy image runs only after `check.sh` succeeds. No second teagramd is
   started beside the active server.

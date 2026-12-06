@@ -1904,8 +1904,11 @@ runtime_pid() {
 prepare_runtime_memory_fixture() {
   local scenario=$1 available_kib=$2 service pid limit cgroup_limit peak oom_kill anon kernel shmem
   mkdir -p "$RUNTIME_FIXTURE/secrets"
-  if [[ $scenario == runtime-cloudflared-held-aside ]]; then
+  if [[ $scenario == runtime-cloudflared-held-aside \
+    || $scenario == runtime-cloudflared-blank-default ]]; then
     printf 'TUNNEL_TOKEN=\n' > "$RUNTIME_FIXTURE/secrets/cloudflared.env"
+  elif [[ $scenario == runtime-cloudflared-token-key-missing ]]; then
+    printf 'TUNNEL_TOKN=fixture-live-token\n' > "$RUNTIME_FIXTURE/secrets/cloudflared.env"
   elif [[ $scenario == runtime-cloudflared-token-missing ]]; then
     rm -f -- "$RUNTIME_FIXTURE/secrets/cloudflared.env"
   else
@@ -2069,9 +2072,12 @@ run_verify_runtime_case() {
   local memory_scenario=${5:-runtime-test} memory_sample=${6:-end-of-start}
   local tunnel_ready=ready
   local output=$TMP_DIR/verify-runtime-$1.out status started=$SECONDS omit_cloudflared=0
+  local -a verify_runtime_args=()
   prepare_runtime_memory_fixture "$scenario" "$available_kib"
   [[ $scenario != runtime-cloudflared-omitted ]] || omit_cloudflared=1
   [[ $scenario != runtime-cloudflared-disconnected ]] || tunnel_ready=not-ready
+  [[ $scenario != runtime-cloudflared-held-aside ]] \
+    || verify_runtime_args=(--allow-held-aside)
   if PATH="$MEMORY_TEST_BIN:$PATH" \
     TEAGRAM_TEST_MEMORY_CHECK="$scenario" \
     TEAGRAM_TEST_RUNTIME_FIXTURE="$RUNTIME_FIXTURE" \
@@ -2090,7 +2096,7 @@ run_verify_runtime_case() {
     TEAGRAM_DEMO_MEMORY_SCENARIO="$memory_scenario" \
     TEAGRAM_DEMO_MEMORY_SAMPLE="$memory_sample" \
     TEAGRAM_DEMO_COMPOSE_PROJECT_NAME=runtime-test \
-    "$SCRIPT_DIR/verify-runtime.sh" > "$output" 2>&1; then
+    "$SCRIPT_DIR/verify-runtime.sh" "${verify_runtime_args[@]}" > "$output" 2>&1; then
     status=0
   else
     status=$?
@@ -2126,14 +2132,40 @@ run_verify_runtime_case() {
     if ((status == 0)) && ! grep -Fq 'service=cloudflared ' "$output" \
       && grep -Fq 'PASS cloudflared tunnel held aside; tunnel profile disabled' "$output" \
       && grep -Fq "Lima runtime memory check passed scenario=$memory_scenario" "$output"; then
-      ok 'verify-runtime accepts the stack before the held-aside tunnel is enabled'
+      ok 'verify-runtime accepts a held-aside tunnel only with its explicit option'
     else
-      not_ok 'verify-runtime accepts the stack before the held-aside tunnel is enabled'
+      not_ok 'verify-runtime accepts a held-aside tunnel only with its explicit option'
+      cat "$output" >&2
+    fi
+  elif [[ $scenario == runtime-cloudflared-blank-default ]]; then
+    if ((status != 0)) \
+      && grep -Fq \
+        'FAIL runtime-readiness: cloudflared token is empty; use --allow-held-aside only before cutover' \
+        "$output" \
+      && ! grep -Fq 'PASS cloudflared tunnel held aside' "$output"; then
+      ok 'verify-runtime rejects a blank cloudflared token by default'
+    else
+      not_ok 'verify-runtime rejects a blank cloudflared token by default'
+      cat "$output" >&2
+    fi
+  elif [[ $scenario == runtime-cloudflared-token-key-missing ]]; then
+    if ((status != 0)) \
+      && grep -Fq \
+        'invalid cloudflared token configuration: TUNNEL_TOKEN assignment is missing' \
+        "$output" \
+      && grep -Fq \
+        'FAIL runtime-readiness: cloudflared token file is unreadable or lacks a valid TUNNEL_TOKEN assignment' \
+        "$output"; then
+      ok 'verify-runtime rejects a misspelled cloudflared token key'
+    else
+      not_ok 'verify-runtime rejects a misspelled cloudflared token key'
       cat "$output" >&2
     fi
   elif [[ $scenario == runtime-cloudflared-token-missing ]]; then
     if ((status != 0)) \
-      && grep -Fq 'FAIL runtime-readiness: cloudflared token file cannot be read' "$output" \
+      && grep -Fq \
+        'FAIL runtime-readiness: cloudflared token file is unreadable or lacks a valid TUNNEL_TOKEN assignment' \
+        "$output" \
       && ! grep -Fq 'PASS cloudflared tunnel held aside' "$output"; then
       ok 'verify-runtime rejects a missing cloudflared token file'
     else
@@ -2342,8 +2374,13 @@ with TemporaryDirectory() as directory:
         assert probe.main(["cloudflared-probe.py", "token-configured", str(missing_token_file)]) == 2
     token_file.write_text('TUNNEL_TOKEN=""\n', encoding="utf-8")
     assert not probe.tunnel_token_configured(str(token_file))
+    with redirect_stderr(StringIO()):
+        assert probe.main(["cloudflared-probe.py", "token-configured", str(token_file)]) == 1
     token_file.write_text("TUNNEL_TOKEN=fixture-token\n", encoding="utf-8")
     assert probe.tunnel_token_configured(str(token_file))
+    token_file.write_text("TUNNEL_TOKN=fixture-token\n", encoding="utf-8")
+    with redirect_stderr(StringIO()):
+        assert probe.main(["cloudflared-probe.py", "token-configured", str(token_file)]) == 2
 PY
 then
   ok 'cloudflared host probe checks /ready without starting another cloudflared process'
@@ -2363,6 +2400,8 @@ run_verify_runtime_case runtime-cloudflared-omitted '' 200000 180 after-idle-360
 run_verify_runtime_case runtime-cloudflared-disconnected \
   'FAIL runtime-readiness: services not ready within 5 seconds' 200000 5
 run_verify_runtime_case runtime-cloudflared-held-aside ''
+run_verify_runtime_case runtime-cloudflared-blank-default ''
+run_verify_runtime_case runtime-cloudflared-token-key-missing ''
 run_verify_runtime_case runtime-cloudflared-token-missing ''
 run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'
 run_verify_runtime_case runtime-event-gap 'FAIL startup-oom-events: event monitor continuity was interrupted'
@@ -2395,7 +2434,7 @@ commands = [
     "deploy/teagram-demo/lima/check.sh && \\",
     "deploy/teagram-demo/lima/install-egress-isolation.sh && \\",
     "rc-service teagram-demo-stack start",
-    "deploy/teagram-demo/lima/verify-runtime.sh",
+    "deploy/teagram-demo/lima/verify-runtime.sh --allow-held-aside",
 ]
 for heading in ("## Egress isolation", "## Cutover notes"):
     section = readme.split(heading, 1)[1]
@@ -2409,12 +2448,20 @@ cutover_steps = [
     "leave `TUNNEL_TOKEN=` empty",
     "Set the `demo` environment's `DEMO_DEPLOY_HOST`",
     "Dispatch `Deploy demo.`",
-    "After that deploy succeeds, move the existing tunnel token to Lima",
-    "stop and disable Charlie's connector",
+    "stop and disable Charlie's connector before",
+    "Keep Charlie's root-only token available",
+    "Set the `demo.teagram.io` origin to `http://edge:8080`",
+    "token in Lima's root-only `cloudflared.env`",
+    "Run `verify-runtime.sh` without options",
+    "verify the public route from Lima",
+    "`curl --fail --show-error --silent --max-time 15 https://demo.teagram.io/healthz >/dev/null`",
+    "Restore the Cloudflare origin",
+    "to Charlie's `http://127.0.0.1:8080`",
+    "start and enable Charlie's",
 ]
 positions = [cutover.find(step) for step in cutover_steps]
 if any(position < 0 for position in positions) or positions != sorted(positions):
-    raise SystemExit("Cutover notes: the web release must land before the tunnel moves from Charlie")
+    raise SystemExit("Cutover notes: stop Charlie before changing the shared origin and document public verification and rollback")
 PY
 
 # Criterion 2: every service has a memory limit, and the long-running ones fit
