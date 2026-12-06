@@ -634,7 +634,7 @@ func SetAssemblyClaimScanHook(s *Store, fn func(fileID int64, try func() (bool, 
 // SetAssemblyClaimUnlockHook replaces one assembly claim unlock for tests. It
 // is used to hold cleanup past its deadline and prove that the assembly slot is
 // released before the cleanup path finishes.
-func SetAssemblyClaimUnlockHook(s *Store, fn func(context.Context, *pgx.Conn, int64) (bool, error)) {
+func SetAssemblyClaimUnlockHook(s *Store, fn func(context.Context, DBTX, int64) (bool, error)) {
 	s.assemblyClaimUnlockHook = fn
 }
 

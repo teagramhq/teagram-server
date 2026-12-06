@@ -356,7 +356,7 @@ func TestUpdateProfilePhotoEmptyReplayDoesNotSpendRateLimit(t *testing.T) {
 	}
 }
 
-func waitForConcurrentProfilePhotoActivity(
+func waitForProfilePhotoReceiptBlockWithOwnerLock(
 	t *testing.T,
 	f *galleryFixture,
 	firstDone, replayDone <-chan []byte,
@@ -367,43 +367,40 @@ func waitForConcurrentProfilePhotoActivity(
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		var receiptBlocked, replayWaiting bool
+		var receiptBlockedWithProfileLock bool
 		err := f.observer().QueryRow(ctx, `
-			SELECT
-				EXISTS (
-					SELECT 1
-					FROM pg_stat_activity
-					WHERE datname = current_database()
-					  AND pid <> pg_backend_pid()
-					  AND query LIKE '%LockProfileUploadReceiptsForDeletion%'
-					  AND state = 'active'
-					  AND wait_event_type = 'Lock'
-				),
-				EXISTS (
-					SELECT 1
-					FROM pg_stat_activity
-					WHERE datname = current_database()
-					  AND pid <> pg_backend_pid()
-					  AND query LIKE '%pg_try_advisory_xact_lock%'
-					  AND state = 'idle in transaction'
-				)
-		`).Scan(&receiptBlocked, &replayWaiting)
+			SELECT EXISTS (
+				SELECT 1
+				FROM pg_stat_activity AS receipt_waiter
+				JOIN pg_locks AS profile_lock ON profile_lock.pid = receipt_waiter.pid
+				WHERE receipt_waiter.datname = current_database()
+				  AND receipt_waiter.pid <> pg_backend_pid()
+				  AND receipt_waiter.query LIKE '%LockProfileUploadReceiptsForDeletion%'
+				  AND receipt_waiter.state = 'active'
+				  AND receipt_waiter.wait_event_type = 'Lock'
+				  AND profile_lock.locktype = 'advisory'
+				  AND profile_lock.granted = true
+				  AND profile_lock.classid = 1346777137::oid
+				  AND profile_lock.objid::bigint = $1
+				  AND profile_lock.objsubid = 2
+			)
+		`, f.owner).Scan(&receiptBlockedWithProfileLock)
 		if err != nil {
 			t.Fatalf("read concurrent profile-photo mutation activity: %v", err)
 		}
-		if receiptBlocked && replayWaiting {
+		if receiptBlockedWithProfileLock {
 			return
 		}
 		select {
 		case <-firstDone:
-			t.Fatal("first clear returned before both requests reached their lock waits")
+			t.Fatal("first clear returned before holding the receipt and profile locks")
 		case <-replayDone:
-			t.Fatal("replay returned before both requests reached their lock waits")
+			t.Fatal("replay returned while the first clear held the profile lock")
 		default:
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatal("timed out waiting for the first clear and replay to reach their lock waits")
+			t.Fatal("timed out waiting for the first clear to hold the exact profile lock while blocked on its receipt")
 		case <-ticker.C:
 		}
 	}
@@ -525,10 +522,11 @@ func TestUpdateProfilePhotoEmptyConcurrentReplayDoesNotSpendRateLimit(t *testing
 	go func() {
 		replayDone <- dispatchProfilePhotoMutation(t, h, f.owner, key, sessionID, clearMsgID, clearRequest)
 	}()
-	// Let the first clear reach the held receipt lock before starting the replay,
-	// so only the replay uses the production one-second bound. Keep both lock
-	// waits blocked beyond the shorter selection deadline before releasing them.
-	waitForConcurrentProfilePhotoActivity(t, f, firstDone, replayDone)
+	// Start the replay after the first clear is blocked on its receipt. PostgreSQL
+	// polls a transaction try-lock, so pg_locks has no ungranted row for the replay;
+	// check that the first request holds the exact owner key while the replay stays
+	// pending beyond the shorter selection deadline.
+	waitForProfilePhotoReceiptBlockWithOwnerLock(t, f, firstDone, replayDone)
 	keepConcurrentProfilePhotoActivityBlocked(t, firstDone, replayDone)
 	if err := blocker.Commit(context.Background()); err != nil {
 		t.Fatalf("release upload-receipt lock: %v", err)

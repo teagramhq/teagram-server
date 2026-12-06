@@ -225,6 +225,11 @@ func (s *Store) AllocateFile(ctx context.Context, uploaderID, size int64, mimeTy
 	if size <= 0 {
 		return File{}, fmt.Errorf("allocate file: size %d is not positive", size)
 	}
+	unlockFileIDReservation, err := s.lockFileIDReservation(ctx)
+	if err != nil {
+		return File{}, err
+	}
+	defer unlockFileIDReservation()
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return File{}, fmt.Errorf("begin: %w", err)
@@ -238,16 +243,18 @@ func (s *Store) AllocateFile(ctx context.Context, uploaderID, size int64, mimeTy
 	if err = tx.Commit(ctx); err != nil {
 		return File{}, fmt.Errorf("commit: %w", err)
 	}
+	unlockFileIDReservation()
 	return file, nil
 }
 
 // AllocateAndCompleteFile allocates a not-stored row and assembles it under a
 // claim that the eraser cannot mistake for an abandoned row. The claim is a
-// session advisory lock on the same connection as both transactions: it is
-// acquired after the sequence assigns the file id but before allocation
-// commits, then held through Put and MarkFileStored's commit. A crashed process
-// loses the connection and therefore the claim, leaving the row reclaimable
-// without an expiry policy.
+// session advisory lock on the same connection as both transactions and stays
+// held through Put and MarkFileStored's commit. SQLite reserves the next
+// AUTOINCREMENT id and takes its claim before admitting the allocation write;
+// Postgres takes the sequence-assigned id's claim before allocation commits. A
+// crashed process loses the connection and therefore the claim, leaving the row
+// reclaimable without an expiry policy.
 //
 // subtypeRights is persisted with the inserted row. Nil means unknown, and a
 // non-nil empty slice means known generic; the classification is never updated
@@ -453,8 +460,8 @@ func (s *Store) allocateAndCompleteFile(
 		}
 		if releaseErr := claim.release(); releaseErr != nil {
 			if err == nil {
-				file = File{}
-				err = releaseErr
+				s.log.Warn("file assembly claim release failed after successful upload",
+					"lock_key", fileAssemblyLockKey(file.ID), "owner_id", uploaderID, "file_id", file.ID, "err", releaseErr)
 				return
 			}
 			err = fmt.Errorf("%w; %w", err, releaseErr)
@@ -462,23 +469,30 @@ func (s *Store) allocateAndCompleteFile(
 	}()
 
 	if err = func() error {
-		tx, err := beginWith(ctx, conn)
+		tx, reservedFileID, unlockFileIDReservation, err := s.beginAssemblyFileAllocation(ctx, conn, &claim)
 		if err != nil {
 			return fmt.Errorf("allocate file: begin: %w", err)
 		}
+		defer unlockFileIDReservation()
 		defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
 		file, err = allocateFileTx(ctx, s.lockerForUse(), tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, photo, grantTTL)
 		if err != nil {
 			return err
 		}
+		if reservedFileID != 0 && file.ID != reservedFileID {
+			return fmt.Errorf("allocate file: reserved id %d but inserted id %d", reservedFileID, file.ID)
+		}
 		allocatedFileID = file.ID
-		if err := claim.acquire(ctx, file.ID); err != nil {
-			return err
+		if reservedFileID == 0 {
+			if err := claim.acquire(ctx, file.ID); err != nil {
+				return err
+			}
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("allocate file: commit: %w", err)
 		}
+		unlockFileIDReservation()
 		return nil
 	}(); err != nil {
 		return File{}, err
@@ -593,6 +607,53 @@ func (s *Store) allocateAndCompleteFile(
 		}
 	}
 	return file, nil
+}
+
+func (s *Store) beginAssemblyFileAllocation(
+	ctx context.Context,
+	conn PoolConn,
+	claim *fileAssemblyClaim,
+) (Tx, int64, func(), error) {
+	if !s.lockerForUse().SessionLocksBeforeWrite() {
+		tx, err := beginWith(ctx, conn)
+		return tx, 0, func() {}, err
+	}
+
+	unlockReservation, err := s.lockFileIDReservation(ctx)
+	if err != nil {
+		return nil, 0, func() {}, err
+	}
+	fail := func(err error) (Tx, int64, func(), error) {
+		unlockReservation()
+		return nil, 0, func() {}, err
+	}
+	ceilingReader, ok := s.queriesForDBTX(conn).(interface {
+		SQLiteFileIDCeiling(context.Context) (int64, error)
+	})
+	if !ok {
+		return fail(errors.New("allocate file: SQLite adapter cannot read the file id ceiling"))
+	}
+	ceiling, err := ceilingReader.SQLiteFileIDCeiling(ctx)
+	if err != nil {
+		return fail(fmt.Errorf("allocate file: read SQLite file id ceiling: %w", err))
+	}
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if ceiling < 0 || ceiling == maxInt64 {
+		return fail(fmt.Errorf("allocate file: SQLite file id ceiling %d cannot be advanced", ceiling))
+	}
+	reservedFileID := ceiling + 1
+	acquired, err := claim.tryAcquire(ctx, reservedFileID)
+	if err != nil {
+		return fail(err)
+	}
+	if !acquired {
+		return fail(fmt.Errorf("allocate file: reserved claim key %d is already held", reservedFileID))
+	}
+	tx, err := beginWith(ctx, conn)
+	if err != nil {
+		return fail(err)
+	}
+	return tx, reservedFileID, unlockReservation, nil
 }
 
 func validPhotoDerivativeInput(derivative *PhotoDerivativeInput) bool {
@@ -736,12 +797,13 @@ func (s *Store) cleanupUploadGrantCandidate(ctx context.Context, conn PoolConn, 
 // checked out until the blob Put and MarkFileStored commit finish.
 type fileAssemblyClaim struct {
 	conn        PoolConn
+	lockConn    PoolConn
 	locker      Locker
 	key         int64
 	held        bool
 	discard     bool
 	scan        func(fileID int64, try func() (bool, error)) (bool, error)
-	unlockHook  func(context.Context, *pgx.Conn, int64) (bool, error)
+	unlockHook  func(context.Context, DBTX, int64) (bool, error)
 	discardHook func()
 }
 
@@ -790,6 +852,7 @@ func (c *fileAssemblyClaim) tryAcquire(ctx context.Context, fileID int64) (bool,
 	if !acquired {
 		return false, nil
 	}
+	c.lockConn = c.conn
 	c.held = true
 	return true, nil
 }
@@ -810,7 +873,7 @@ func (c *fileAssemblyClaim) unlockCurrent(ctx context.Context) error {
 		return nil
 	}
 	key := c.key
-	released, err := c.lockerForUse().SessionUnlock(ctx, c.conn, key)
+	released, err := c.unlock(ctx)
 	if err != nil {
 		// A session advisory lock survives the failed query, so the session
 		// may still hold the claim and cannot go back to the pool.
@@ -830,25 +893,36 @@ type fileAssemblyUnlockResult struct {
 	err      error
 }
 
-func (c *fileAssemblyClaim) unlock(ctx context.Context, conn *pgx.Conn) (bool, error) {
-	if c.unlockHook != nil {
-		return c.unlockHook(ctx, conn, c.key)
+func (c *fileAssemblyClaim) unlock(ctx context.Context) (bool, error) {
+	if c.lockConn == nil {
+		return false, errors.New("file assembly claim: acquiring connection is nil")
 	}
-	return c.lockerForUse().SessionUnlock(ctx, conn, c.key)
+	if c.unlockHook != nil {
+		return c.unlockHook(ctx, c.lockConn, c.key)
+	}
+	return c.lockerForUse().SessionUnlock(ctx, c.lockConn, c.key)
 }
 
-func discardFileAssemblyConnection(conn PoolConn) error {
+func discardFileAssemblyConnectionWithLockers(conn PoolConn, lockers ...Locker) error {
+	var releaseErr error
+	for _, locker := range lockers {
+		releaseErr = errors.Join(releaseErr, locker.ReleaseSessionLocks(conn))
+	}
 	raw := conn.Hijack()
+	if raw == nil {
+		conn.Release()
+		return errors.Join(releaseErr, errors.New("file assembly claim: pinned connection cannot be hijacked"))
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), assemblyClaimUnlockTimeout)
 	defer cancel()
-	return raw.Close(ctx)
+	return errors.Join(releaseErr, raw.Close(ctx))
 }
 
 func (c *fileAssemblyClaim) discardConnection(conn PoolConn) error {
 	if c.discardHook != nil {
 		c.discardHook()
 	}
-	return discardFileAssemblyConnection(conn)
+	return discardFileAssemblyConnectionWithLockers(conn, c.lockerForUse())
 }
 
 // release unlocks the session claim before returning the connection to the
@@ -861,6 +935,7 @@ func (c *fileAssemblyClaim) release() error {
 		return nil
 	}
 	c.conn = nil
+	defer func() { c.lockConn = nil }()
 	if !c.held && !c.discard {
 		conn.Release()
 		return nil
@@ -875,9 +950,8 @@ func (c *fileAssemblyClaim) release() error {
 	unlockCtx, cancel := context.WithTimeout(context.Background(), assemblyClaimUnlockTimeout)
 	defer cancel()
 	result := make(chan fileAssemblyUnlockResult, 1)
-	rawConn := conn.Conn()
 	go func() {
-		released, err := c.unlock(unlockCtx, rawConn)
+		released, err := c.unlock(unlockCtx)
 		result <- fileAssemblyUnlockResult{released: released, err: err}
 	}()
 
@@ -887,7 +961,7 @@ func (c *fileAssemblyClaim) release() error {
 			if closeErr := c.discardConnection(conn); closeErr != nil {
 				return fmt.Errorf("file assembly claim: unlock: %w; close: %w", result.err, closeErr)
 			}
-			return nil
+			return fmt.Errorf("file assembly claim: unlock: %w", result.err)
 		}
 		if !result.released {
 			conn.Release()
@@ -899,11 +973,11 @@ func (c *fileAssemblyClaim) release() error {
 		// pgx cancellation and this select race at the deadline. Join the
 		// operation before hijacking its connection; otherwise Close can run
 		// concurrently with the query on the same *pgx.Conn.
-		<-result
+		unlockResult := <-result
 		if closeErr := c.discardConnection(conn); closeErr != nil {
-			return fmt.Errorf("file assembly claim: unlock: %w; close: %w", unlockCtx.Err(), closeErr)
+			return fmt.Errorf("file assembly claim: unlock: %w; close: %w", errors.Join(unlockCtx.Err(), unlockResult.err), closeErr)
 		}
-		return nil
+		return fmt.Errorf("file assembly claim: unlock: %w", errors.Join(unlockCtx.Err(), unlockResult.err))
 	}
 }
 

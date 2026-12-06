@@ -1138,7 +1138,7 @@ touch "$runtime_ready"
 
 runtime_curl_calls=0
 curl() {
-  local output=
+  local output='' sample_unix_nano=''
   while (($#)); do
     if [[ "$1" == --output ]]; then
       output="$2"
@@ -1154,6 +1154,7 @@ curl() {
       sleep 0.01
     done
   elif (( runtime_curl_calls == 2 )); then
+    local peak_row peak_timestamp lower_sample_row lower_sample_timestamp
     : >"$runtime_final_request_started"
     for _ in {1..200}; do
       if grep -Eq '^([0-9]+)[|]2800000[|]' "$runtime_prefix-history"; then
@@ -1168,9 +1169,28 @@ curl() {
       printf 'final runtime request did not observe the lower-current cgroup row\n' >"$runtime_error"
       return 1
     fi
+    peak_row=$(lima_memory_best_cgroup_sample "$runtime_prefix-history") || return 1
+    IFS='|' read -r peak_timestamp _ <<<"$peak_row"
+    if [[ ! "$peak_timestamp" =~ ^[0-9]+$ ]]; then
+      printf 'final runtime request found no timestamped high-water row\n' >"$runtime_error"
+      return 1
+    fi
+    # Keep the lower row nearest while its timestamp remains within the
+    # high-water pairing window, regardless of runner scheduling delay.
+    sample_unix_nano=$((peak_timestamp + 50000000))
+    lower_sample_row=$(awk -F'|' '$2 == 2800000 { row = $0 } END { print row }' \
+      "$runtime_prefix-history")
+    if [[ -z "$lower_sample_row" ]]; then
+      printf 'final runtime request found no lower-current cgroup row\n' >"$runtime_error"
+      return 1
+    fi
+    lower_sample_timestamp=$((sample_unix_nano - 10000000))
+    lower_sample_row="${lower_sample_timestamp}|${lower_sample_row#*|}"
+    printf '%s\n' "$lower_sample_row" >>"$runtime_prefix-history"
   fi
-  local sample_unix_nano
-  sample_unix_nano=$(date +%s%N)
+  if [[ -z "$sample_unix_nano" ]]; then
+    sample_unix_nano=$(date +%s%N)
+  fi
   printf '{"sample_unix_nano":%s,"heap_live_bytes":%s}\n' "$sample_unix_nano" "$runtime_curl_calls" >"$output"
   printf '%s|%s\n' "$runtime_curl_calls" "$sample_unix_nano" >>"$runtime_request_samples"
 }
@@ -1280,9 +1300,11 @@ fi
 expected_peak_process_sample=$(<"$runtime_prefix-processes")
 # The bundle advances only on a higher high-water reading; this lower current
 # must be sampled without replacing the persisted maximum.
+printf '2800000\n' >"$runtime_cgroup/memory.current"
+# Lower memory before removing the worker so the sampler cannot pair the old
+# high-water value with the post-exit process list.
 printf '101\n102\n103\n' >"$runtime_cgroup/cgroup.procs"
 rm -f -- "$proc_root/105/status"
-printf '2800000\n' >"$runtime_cgroup/memory.current"
 for _ in $(seq 200); do
   if grep -Eq '^([0-9]+)[|]2800000[|]' "$runtime_prefix-history"; then
     break
