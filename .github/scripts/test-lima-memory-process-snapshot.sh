@@ -1148,7 +1148,7 @@ date() {
   local sampled_current=${current_bytes:-}
   if [[ "$sampled_current" == 3150000 && -e "$runtime_clock_race" ]]; then
     rm -f -- "$runtime_clock_race" || return 1
-    printf '2800000\n' >"$runtime_cgroup/memory.current" || return 1
+    replace_fixture_file "$runtime_cgroup/memory.current" $'2800000\n' || return 1
   fi
   case "$sampled_current" in
     3100000) printf '1100000000\n' ;;
@@ -1253,7 +1253,7 @@ VmRSS:  95 kB
 RssAnon: 90 kB
 EOF
 printf '101\n102\n103\n105\n' >"$runtime_cgroup/cgroup.procs"
-printf '3100000\n' >"$runtime_cgroup/memory.current"
+replace_fixture_file "$runtime_cgroup/memory.current" $'3100000\n'
 printf 'anon 2500000\nfile 100000\nkernel 500000\n' >"$runtime_cgroup/memory.stat"
 sampled_current=
 sampled_worker_count=
@@ -1315,7 +1315,7 @@ runtime_request_count_before_new_peak=$(awk 'END { print NR + 0 }' "$runtime_req
 # Force memory.current to fall after the sampler reads 3.15 MB but before it
 # timestamps the row. The row must keep the timestamp for its captured value.
 : >"$runtime_clock_race"
-printf '3150000\n' >"$runtime_cgroup/memory.current"
+replace_fixture_file "$runtime_cgroup/memory.current" $'3150000\n'
 printf 'anon 2550000\nfile 100000\nkernel 400000\n' >"$runtime_cgroup/memory.stat"
 for _ in $(seq 200); do
   if [[ $(<"$runtime_prefix-stat-peak") == 3150000 && -e "$runtime_final_request_started" ]]; then
@@ -1329,8 +1329,8 @@ if [[ $(<"$runtime_prefix-stat-peak") != 3150000 || ! -e "$runtime_final_request
 fi
 expected_peak_process_sample=$(<"$runtime_prefix-processes")
 # The bundle advances only on a higher high-water reading; this lower current
-# must be sampled without replacing the persisted maximum.
-printf '2800000\n' >"$runtime_cgroup/memory.current"
+# must be sampled without replacing the persisted maximum. The clock shim has
+# already made this atomic transition after the sampler captured 3.15 MB.
 # Lower memory before removing the worker so the sampler cannot pair the old
 # high-water value with the post-exit process list.
 printf '101\n102\n103\n' >"$runtime_cgroup/cgroup.procs"
