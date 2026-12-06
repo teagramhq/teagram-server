@@ -30,8 +30,8 @@ const sourceCommit = "a".repeat(40);
 const digest = `sha256:${"b".repeat(64)}`;
 const expectedEndpoint = "wss://teagram.tailaa4918.ts.net/apiws";
 
-function observation() {
-  const value = createWebSocketObservation();
+function observation(options = {}) {
+  const value = createWebSocketObservation(options);
   value.setExpectedEndpoint(expectedEndpoint);
   return value;
 }
@@ -298,8 +298,8 @@ async function settle() {
   for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
-async function sharedWorkerObservation(options = {}) {
-  const value = observation();
+async function sharedWorkerObservation(options = {}, observationOptions = {}) {
+  const value = observation(observationOptions);
   const log = [];
   const browser = fakeCdpSession({ ...options, log });
   const related = fakeCdpSession({ log });
@@ -409,6 +409,33 @@ test("a worker is not released before its Network domain is enabled", async () =
   const held = await sharedWorkerObservation({ replies: false });
   assert.equal(held.browser.sent.some((entry) => entry.method === "Target.detachFromTarget"), false);
   assert.equal(held.browser.sent.some((entry) => entry.method === "Runtime.runIfWaitingForDebugger"), false);
+});
+
+test("an early SharedWorker script-load signal before Network.enable is proven by its socket", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
+    expectedWorkerConnectionCount: 1,
+  });
+  assert.equal(value.isSettled(), false);
+
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketCreated",
+    params: { requestId: "early-worker-1", url: expectedEndpoint },
+  });
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketHandshakeResponseReceived",
+    params: { requestId: "early-worker-1", response: { status: 101 } },
+  });
+
+  assert.equal(value.isSettled(), true);
+  assert.equal(value.diagnostic(), null);
+});
+
+test("an early SharedWorker load without its expected socket still fails closed", async () => {
+  const { value } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
+    expectedWorkerConnectionCount: 1,
+  });
+  value.close();
+  assert.equal(value.diagnostic().wss_diagnostic, "worker-unobservable");
 });
 
 test("worker sockets to another endpoint fail closed", async () => {

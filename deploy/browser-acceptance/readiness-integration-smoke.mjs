@@ -286,6 +286,7 @@ async function runScenario(directory, scenario, certificate) {
           observationMs = elapsed;
           observationStartedAt = performance.now() - elapsed;
         },
+        expectedWorkerConnectionCount: scenario === "shared-worker" ? 1 : undefined,
         observerSnapshot: async () => fixture.observer.snapshot(),
         proxyServer: fixture.proxyServer,
       },

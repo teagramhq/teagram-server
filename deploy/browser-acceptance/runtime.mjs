@@ -127,15 +127,26 @@ function diagnosticResult(diagnostic, targets, handshakes, targetMatch, status) 
   };
 }
 
-export function createWebSocketObservation() {
+export function createWebSocketObservation({ expectedWorkerConnectionCount } = {}) {
   const connections = new Map();
   const pendingHandshakes = new Map();
   let expectedEndpoint = null;
   let handshakeCount = 0;
   let pendingWorkers = 0;
-  let malformed = false;
+  let malformed = expectedWorkerConnectionCount !== undefined &&
+    (!Number.isSafeInteger(expectedWorkerConnectionCount) || expectedWorkerConnectionCount < 1 ||
+      expectedWorkerConnectionCount > 2);
   let workerUnobservable = false;
+  let earlyWorkerLoad = false;
   let closed = false;
+
+  function completeExpectedWorkerProof() {
+    const entries = [...connections.values()];
+    return earlyWorkerLoad && expectedWorkerConnectionCount !== undefined &&
+      entries.length === expectedWorkerConnectionCount && pendingWorkers === 0 && pendingHandshakes.size === 0 &&
+      handshakeCount === entries.length &&
+      entries.every((connection) => connection.match && connection.responses === 1 && connection.status === 101);
+  }
 
   function hasObservedFailure() {
     if (malformed || workerUnobservable || (closed && pendingWorkers > 0)) return true;
@@ -150,7 +161,9 @@ export function createWebSocketObservation() {
     const targetMatch = entries.every((connection) => connection.match);
     if (malformed) return diagnosticResult("observation-malformed", targets, handshakes, false, 0);
     if (pendingHandshakes.size > 0) return diagnosticResult("untracked-handshake", targets, handshakes, false, 0);
-    if (workerUnobservable) return diagnosticResult("worker-unobservable", targets, handshakes, false, 0);
+    if (workerUnobservable || (earlyWorkerLoad && !completeExpectedWorkerProof())) {
+      return diagnosticResult("worker-unobservable", targets, handshakes, false, 0);
+    }
     if (closed && pendingWorkers > 0) return diagnosticResult("worker-pending", targets, handshakes, false, 0);
     if (targets === 0) return diagnosticResult("no-target", targets, handshakes, false, 0);
 
@@ -273,11 +286,14 @@ export function createWebSocketObservation() {
       if (closed) return () => {};
       pendingWorkers += 1;
       let finished = false;
-      return (observable) => {
+      return (observable, earlyLoad = false) => {
         if (closed || finished) return;
         finished = true;
         pendingWorkers -= 1;
-        if (observable !== true) workerUnobservable = true;
+        if (observable !== true) {
+          if (earlyLoad && expectedWorkerConnectionCount !== undefined) earlyWorkerLoad = true;
+          else workerUnobservable = true;
+        }
       };
     },
     isSettled() {
@@ -361,10 +377,9 @@ export async function registerWorkerWebSocketObservation(browser, pageSession, o
   // A flat auto-attach hold through the page target, or through autoAttachRelated
   // for a worker's own workers, keeps a dedicated worker from starting until it is
   // detached here. Playwright resumes shared and service workers from its own
-  // browser session, so those cannot be held: Chrome reports a worker's script as
-  // loaded on attach when it has already run, and such a worker is unobservable.
-  // Every worker stays pending until its hold is released and its script has
-  // loaded after its Network domain was enabled.
+  // browser session, so Chrome may report their script loaded before Network.enable
+  // is acknowledged. Only an early SharedWorker load with an exact socket proof is
+  // observable. Other workers stay pending until their script loads after enable.
   async function attachHeldTarget(holder, event) {
     const targetId = event?.targetInfo?.targetId;
     if (typeof targetId !== "string" || typeof event.sessionId !== "string") {
@@ -408,8 +423,16 @@ export async function registerWorkerWebSocketObservation(browser, pageSession, o
     } catch {
       // An unreleased hold leaves the worker unobservable.
     }
-    // A held worker only loads its script once released.
-    finish(ready && released && await loadedAfterEnable);
+    // A held worker only loads its script once released. A SharedWorker may
+    // already be running when Playwright attaches; readiness can prove that
+    // early signal only with its exact expected set of successful sockets.
+    if (!ready || !released) {
+      finish(false);
+    } else {
+      const scriptLoadedAfterEnable = await loadedAfterEnable;
+      const earlySharedWorkerLoad = !scriptLoadedAfterEnable && event.targetInfo.type === "shared_worker";
+      finish(scriptLoadedAfterEnable, earlySharedWorkerLoad);
+    }
   }
 
   browserSession.on("Target.attachedToTarget", (event) => { attachHeldTarget(browserSession, event); });
@@ -554,7 +577,9 @@ export async function readiness(releasePath, { testOnly = {} } = {}) {
   let context;
   let responseStatus = 0;
   let asset502Count = 0;
-  const websocket = createWebSocketObservation();
+  const websocket = createWebSocketObservation({
+    expectedWorkerConnectionCount: testOnly.expectedWorkerConnectionCount,
+  });
   try {
     const contextOptions = {
       chromiumSandbox: true,
