@@ -3,14 +3,24 @@ package mtproto
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/exchange"
+	"github.com/gotd/td/mt"
+	"github.com/gotd/td/proto"
+	"github.com/gotd/td/proto/codec"
+	"github.com/gotd/td/transport"
 
 	"github.com/teagramhq/teagram-server/internal/store"
 )
@@ -34,6 +44,201 @@ type exchangeScriptConn struct {
 	sent      [][]byte
 	sendErrAt int
 	sendErr   error
+}
+
+type exchangeTestClientConn struct {
+	transport.Conn
+
+	rsaKey              *rsa.PrivateKey
+	fault               string
+	fakeReqPQ           *mt.ReqPqMultiRequest
+	fakeReqPQSent       bool
+	fakeResponseSkipped bool
+	fakeSendDone        chan error
+	pendingRealReqPQ    []byte
+	initialNonce        bin.Int128
+	resPQs              []mt.ResPQ
+	aesKey              []byte
+	aesIV               []byte
+}
+
+func (c *exchangeTestClientConn) Recv(ctx context.Context, b *bin.Buffer) error {
+	if err := c.Conn.Recv(ctx, b); err != nil {
+		if c.fakeSendDone != nil && !c.fakeResponseSkipped {
+			<-c.fakeSendDone
+		}
+		return err
+	}
+	if res, ok := exchangeTestDecodeResPQ(b.Copy()); ok {
+		c.resPQs = append(c.resPQs, res)
+	}
+	if c.fakeReqPQ != nil && c.fakeReqPQSent && !c.fakeResponseSkipped {
+		c.fakeResponseSkipped = true
+		if err := <-c.fakeSendDone; err != nil {
+			return err
+		}
+		var realRequest bin.Buffer
+		realRequest.ResetTo(c.pendingRealReqPQ)
+		if err := c.Conn.Send(ctx, &realRequest); err != nil {
+			return err
+		}
+		var realResponse bin.Buffer
+		if err := c.Conn.Recv(ctx, &realResponse); err != nil {
+			return err
+		}
+		res, ok := exchangeTestDecodeResPQ(realResponse.Copy())
+		if !ok {
+			return errors.New("real req_pq did not receive ResPQ")
+		}
+		c.resPQs = append(c.resPQs, res)
+		b.ResetTo(realResponse.Copy())
+	}
+	return nil
+}
+
+func (c *exchangeTestClientConn) Send(ctx context.Context, b *bin.Buffer) error {
+	wire := b.Copy()
+	var message proto.UnencryptedMessage
+	var frame bin.Buffer
+	frame.ResetTo(wire)
+	if err := message.Decode(&frame); err != nil {
+		return c.Conn.Send(ctx, b)
+	}
+
+	var payload bin.Buffer
+	payload.ResetTo(message.MessageData)
+	id, err := payload.PeekID()
+	if err != nil {
+		return c.Conn.Send(ctx, b)
+	}
+	modified := false
+	switch id {
+	case mt.ReqPqMultiRequestTypeID:
+		var request mt.ReqPqMultiRequest
+		if err := request.Decode(&payload); err != nil {
+			return err
+		}
+		c.initialNonce = request.Nonce
+		if c.fakeReqPQ != nil && !c.fakeReqPQSent {
+			fakeRequest := *c.fakeReqPQ
+			if fakeRequest.Nonce == c.initialNonce {
+				return errors.New("fake req_pq nonce must differ from the real nonce")
+			}
+			fakeFrame, err := exchangeTestEncodePlainFrame(
+				int64(proto.NewMessageID(time.Now(), proto.MessageFromClient)), &fakeRequest,
+			)
+			if err != nil {
+				return err
+			}
+			c.pendingRealReqPQ = wire
+			c.fakeSendDone = make(chan error, 1)
+			c.fakeReqPQSent = true
+			go func() {
+				var fakeBuffer bin.Buffer
+				fakeBuffer.ResetTo(fakeFrame)
+				c.fakeSendDone <- c.Conn.Send(ctx, &fakeBuffer)
+			}()
+			return nil
+		}
+		frame.ResetTo(wire)
+		return c.Conn.Send(ctx, &frame)
+	case mt.ReqDHParamsRequestTypeID:
+		var request mt.ReqDHParamsRequest
+		if err := request.Decode(&payload); err != nil {
+			return err
+		}
+		switch c.fault {
+		case "req-dh-decrypt":
+			request.EncryptedData = []byte{1}
+			modified = true
+		case "set-client-decrypt", "set-client-decode":
+			decrypted, err := crypto.DecodeRSAPad(request.EncryptedData, c.rsaKey)
+			if err != nil {
+				return err
+			}
+			var innerBuffer bin.Buffer
+			innerBuffer.ResetTo(decrypted)
+			inner, err := mt.DecodePQInnerData(&innerBuffer)
+			if err != nil {
+				return err
+			}
+			c.aesKey, c.aesIV = crypto.TempAESKeys(inner.GetNewNonce().BigInt(), inner.GetServerNonce().BigInt())
+		}
+		if modified {
+			payload.Reset()
+			if err := request.Encode(&payload); err != nil {
+				return err
+			}
+		}
+	case mt.SetClientDHParamsRequestTypeID:
+		var request mt.SetClientDHParamsRequest
+		if err := request.Decode(&payload); err != nil {
+			return err
+		}
+		switch c.fault {
+		case "set-client-decrypt":
+			request.EncryptedData = []byte{1}
+			modified = true
+		case "set-client-decode":
+			request.EncryptedData, err = crypto.EncryptExchangeAnswer(rand.Reader, []byte{0, 0, 0, 0}, c.aesKey, c.aesIV)
+			if err != nil {
+				return err
+			}
+			modified = true
+		}
+		if modified {
+			payload.Reset()
+			if err := request.Encode(&payload); err != nil {
+				return err
+			}
+		}
+	}
+	if !modified {
+		frame.ResetTo(wire)
+		return c.Conn.Send(ctx, &frame)
+	}
+
+	message.MessageData = payload.Copy()
+	frame.Reset()
+	if err := message.Encode(&frame); err != nil {
+		return err
+	}
+	return c.Conn.Send(ctx, &frame)
+}
+
+func exchangeTestDecodeResPQ(wire []byte) (mt.ResPQ, bool) {
+	var message proto.UnencryptedMessage
+	var frame bin.Buffer
+	frame.ResetTo(wire)
+	if err := message.Decode(&frame); err != nil {
+		return mt.ResPQ{}, false
+	}
+	frame.ResetTo(message.MessageData)
+	var res mt.ResPQ
+	if err := res.Decode(&frame); err != nil {
+		return mt.ResPQ{}, false
+	}
+	return res, true
+}
+
+func exchangeTestEncodePlainFrame(messageID int64, request bin.Encoder) ([]byte, error) {
+	var data bin.Buffer
+	if err := request.Encode(&data); err != nil {
+		return nil, err
+	}
+	var frame bin.Buffer
+	if err := (proto.UnencryptedMessage{MessageID: messageID, MessageData: data.Copy()}).Encode(&frame); err != nil {
+		return nil, err
+	}
+	return frame.Copy(), nil
+}
+
+type exchangeRSADecryptRunner interface {
+	exchangeWithRSADecrypt(
+		context.Context,
+		transport.Conn,
+		func([]byte, *rsa.PrivateKey) ([]byte, error),
+	) (authKeyExchangeResult, error)
 }
 
 func (c *exchangeScriptConn) Recv(_ context.Context, b *bin.Buffer) error {
@@ -147,5 +352,388 @@ func TestExchangeConnReturns404ForLookupMiss(t *testing.T) {
 	}
 	if got := received.Copy(); string(got) != string(handshake) {
 		t.Fatalf("received frame = %x, want following handshake %x", got, handshake)
+	}
+}
+
+func TestExchangeReportsInnerDataKindAndLifetime(t *testing.T) {
+	tests := []struct {
+		name       string
+		temporary  bool
+		expiresIn  int32
+		wantExpiry int32
+	}{
+		{name: "permanent"},
+		{name: "temporary", temporary: true, expiresIn: 86400, wantExpiry: 86400},
+		{name: "temporary max expiry", temporary: true, expiresIn: 1<<31 - 1, wantExpiry: 1<<31 - 1},
+		{name: "temporary min expiry", temporary: true, expiresIn: -1 << 31, wantExpiry: -1 << 31},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+			if err != nil {
+				t.Fatalf("generate RSA key: %v", err)
+			}
+			privateKey := exchange.PrivateKey{RSA: rsaKey}
+			server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
+			runner, ok := any(server).(exchangeRSADecryptRunner)
+			if !ok {
+				t.Fatal("server exchange does not expose its RSA decrypt operation")
+			}
+			client, serverConn := transport.Intermediate.Pipe()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			t.Cleanup(func() {
+				if err := client.Close(); err != nil {
+					t.Errorf("close client transport: %v", err)
+				}
+			})
+			t.Cleanup(func() {
+				if err := serverConn.Close(); err != nil {
+					t.Errorf("close server transport: %v", err)
+				}
+			})
+
+			type serverOutcome struct {
+				result any
+				err    error
+			}
+			serverDone := make(chan serverOutcome, 1)
+			decryptCalls := 0
+			go func() {
+				result, err := runner.exchangeWithRSADecrypt(ctx, serverConn, func(data []byte, key *rsa.PrivateKey) ([]byte, error) {
+					decryptCalls++
+					return crypto.DecodeRSAPad(data, key)
+				})
+				serverDone <- serverOutcome{result: result, err: err}
+			}()
+
+			exchanger := exchange.NewExchanger(client, 2)
+			if tt.temporary {
+				exchanger = exchanger.WithTempMode(int(tt.expiresIn))
+			}
+			clientResult, err := exchanger.Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx)
+			if err != nil {
+				t.Fatalf("client key exchange: %v", err)
+			}
+			outcome := <-serverDone
+			if outcome.err != nil {
+				t.Fatalf("server key exchange: %v", outcome.err)
+			}
+			if decryptCalls != 1 {
+				t.Fatalf("RSA decrypt calls = %d, want one", decryptCalls)
+			}
+			serverResult, ok := outcome.result.(authKeyExchangeResult)
+			if !ok {
+				t.Fatal("server exchange result does not report key kind and expiry")
+			}
+			if clientResult.AuthKey != serverResult.key {
+				t.Fatal("client and server derived different auth keys")
+			}
+			if got, want := serverResult.IsTemporary(), tt.temporary; got != want {
+				t.Fatalf("temporary = %t, want %t", got, want)
+			}
+			if got, want := serverResult.ExpiresIn(), tt.wantExpiry; got != want {
+				t.Fatalf("expires_in = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestExchangeGeneratesRandomPQForEachHandshake(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	privateKey := exchange.PrivateKey{RSA: rsaKey}
+	server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
+	values := make([]*big.Int, 0, 2)
+	for i := range 2 {
+		conn := &exchangeTestClientConn{Conn: nil, rsaKey: rsaKey}
+		clientResult, serverResult, clientErr, serverErr := exchangeTestRunHandshake(t, server, privateKey, conn)
+		if clientErr != nil {
+			t.Fatalf("client key exchange %d: %v", i, clientErr)
+		}
+		if serverErr != nil {
+			t.Fatalf("server key exchange %d: %v", i, serverErr)
+		}
+		if clientResult.AuthKey != serverResult.key {
+			t.Fatalf("exchange %d derived different client and server auth keys", i)
+		}
+		if len(conn.resPQs) != 1 {
+			t.Fatalf("exchange %d received %d ResPQ messages, want one", i, len(conn.resPQs))
+		}
+		values = append(values, new(big.Int).SetBytes(conn.resPQs[0].Pq))
+	}
+	if values[0].Cmp(values[1]) == 0 {
+		t.Fatalf("successive handshakes advertised the same pq: %x", values[0])
+	}
+	for i, pq := range values {
+		p, q, err := crypto.DecomposePQ(pq, rand.Reader)
+		if err != nil {
+			t.Fatalf("decompose pq %d: %v", i, err)
+		}
+		if p.Cmp(q) == 0 {
+			t.Fatalf("pq %d has repeated prime factors: %s", i, pq)
+		}
+		if !crypto.Prime(p) || !crypto.Prime(q) {
+			t.Fatalf("pq %d factors are not both prime: %s, %s", i, p, q)
+		}
+		if new(big.Int).Mul(p, q).Cmp(pq) != 0 {
+			t.Fatalf("pq %d factors %s and %s do not multiply to %s", i, p, q, pq)
+		}
+	}
+}
+
+func TestExchangeIgnoresLeadingFakeReqPQAndUsesRealNonce(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	privateKey := exchange.PrivateKey{RSA: rsaKey}
+	server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
+	fakeNonce := bin.Int128{1, 2, 3, 4}
+	conn := &exchangeTestClientConn{
+		rsaKey:    rsaKey,
+		fakeReqPQ: &mt.ReqPqMultiRequest{Nonce: fakeNonce},
+	}
+	clientResult, serverResult, clientErr, serverErr := exchangeTestRunHandshake(t, server, privateKey, conn)
+	if clientErr != nil {
+		t.Fatalf("client key exchange: %v", clientErr)
+	}
+	if serverErr != nil {
+		t.Fatalf("server key exchange: %v", serverErr)
+	}
+	if !conn.fakeReqPQSent {
+		t.Fatal("fake req_pq_multi was not sent")
+	}
+	if len(conn.resPQs) != 2 {
+		t.Fatalf("received %d ResPQ messages, want fake and real request responses", len(conn.resPQs))
+	}
+	if conn.resPQs[0].Nonce != fakeNonce {
+		t.Fatalf("first ResPQ nonce = %v, want fake request nonce %v", conn.resPQs[0].Nonce, fakeNonce)
+	}
+	if conn.resPQs[0].Nonce == conn.initialNonce {
+		t.Fatal("fake and real req_pq requests used the same nonce")
+	}
+	if conn.resPQs[1].Nonce != conn.initialNonce {
+		t.Fatalf("second ResPQ nonce = %v, want real request nonce %v", conn.resPQs[1].Nonce, conn.initialNonce)
+	}
+	if conn.resPQs[0].ServerNonce != conn.resPQs[1].ServerNonce {
+		t.Fatalf("server nonce changed across fake req_pq: %v then %v", conn.resPQs[0].ServerNonce, conn.resPQs[1].ServerNonce)
+	}
+	if clientResult.AuthKey != serverResult.key {
+		t.Fatal("client and server derived different auth keys after fake req_pq")
+	}
+}
+
+func TestExchangeMalformedEncryptedDataReturnsAuthKeyNotFound(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	privateKey := exchange.PrivateKey{RSA: rsaKey}
+	for _, fault := range []struct {
+		name string
+		kind string
+	}{
+		{name: "req_DH_params RSA decrypt", kind: "req-dh-decrypt"},
+		{name: "set_client_DH_params decrypt", kind: "set-client-decrypt"},
+		{name: "set_client_DH_params decode", kind: "set-client-decode"},
+	} {
+		t.Run(fault.name, func(t *testing.T) {
+			server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
+			conn := &exchangeTestClientConn{rsaKey: rsaKey, fault: fault.kind}
+			_, _, clientErr, serverErr := exchangeTestRunHandshake(t, server, privateKey, conn)
+			if clientErr == nil {
+				t.Fatal("client exchange succeeded after malformed encrypted data")
+			}
+			var exchangeErr *exchange.ServerExchangeError
+			if !errors.As(serverErr, &exchangeErr) {
+				t.Fatalf("server error = %v, want ServerExchangeError", serverErr)
+			}
+			if exchangeErr.Code != codec.CodeAuthKeyNotFound {
+				t.Fatalf("server error code = %d, want %d", exchangeErr.Code, codec.CodeAuthKeyNotFound)
+			}
+		})
+	}
+}
+
+func TestExchangeAuthKeyTooBigReturnsAuthKeyNotFound(t *testing.T) {
+	var key crypto.Key
+	keyBits := uint(len(key) * 8)
+	gB := new(big.Int).Lsh(big.NewInt(1), keyBits)
+	dhPrime := new(big.Int).Lsh(big.NewInt(1), keyBits+1)
+	_, err := serverExchangeAuthKey(gB, big.NewInt(1), dhPrime)
+	var exchangeErr *exchange.ServerExchangeError
+	if !errors.As(err, &exchangeErr) {
+		t.Fatalf("auth key derivation error = %v, want ServerExchangeError", err)
+	}
+	if exchangeErr.Code != codec.CodeAuthKeyNotFound {
+		t.Fatalf("auth key derivation error code = %d, want %d", exchangeErr.Code, codec.CodeAuthKeyNotFound)
+	}
+}
+
+func exchangeTestRunHandshake(
+	t *testing.T,
+	server *Server,
+	privateKey exchange.PrivateKey,
+	conn *exchangeTestClientConn,
+) (exchange.ClientExchangeResult, authKeyExchangeResult, error, error) {
+	t.Helper()
+	client, serverConn := transport.Intermediate.Pipe()
+	conn.Conn = client
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	t.Cleanup(cancel)
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close client transport: %v", err)
+		}
+	})
+	t.Cleanup(func() {
+		if err := serverConn.Close(); err != nil {
+			t.Errorf("close server transport: %v", err)
+		}
+	})
+	type outcome struct {
+		result authKeyExchangeResult
+		err    error
+	}
+	serverDone := make(chan outcome, 1)
+	go func() {
+		result, err := server.exchange(ctx, serverConn)
+		if closeErr := serverConn.Close(); closeErr != nil {
+			t.Errorf("close server transport after exchange: %v", closeErr)
+		}
+		serverDone <- outcome{result: result, err: err}
+	}()
+	clientResult, clientErr := exchange.NewExchanger(conn, 2).Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx)
+	serverOutcome := <-serverDone
+	return clientResult, serverOutcome.result, clientErr, serverOutcome.err
+}
+
+func TestExchangeValidatesStageAndMessageIDBeforeRSAPad(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	tests := []struct {
+		name       string
+		requests   []bin.Encoder
+		directions []proto.MessageType
+		wantError  string
+	}{
+		{
+			name:       "wrong stage",
+			requests:   []bin.Encoder{&mt.ReqDHParamsRequest{EncryptedData: []byte{1}}},
+			directions: []proto.MessageType{proto.MessageFromClient},
+			wantError:  "unexpected id",
+		},
+		{
+			name: "wrong message ID",
+			requests: []bin.Encoder{
+				&mt.ReqPqMultiRequest{Nonce: bin.Int128{1}},
+				&mt.ReqDHParamsRequest{EncryptedData: []byte{1}},
+			},
+			directions: []proto.MessageType{proto.MessageFromClient, proto.MessageServerResponse},
+			wantError:  "bad msg type",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := New(exchange.PrivateKey{RSA: rsaKey}, 2, NewMemoryAuthKeyStore(), nil, nil)
+			runner, ok := any(server).(exchangeRSADecryptRunner)
+			if !ok {
+				t.Fatal("server exchange does not expose its RSA decrypt operation")
+			}
+			frames := make([][]byte, len(tt.requests))
+			for i, request := range tt.requests {
+				messageID := int64(proto.NewMessageID(time.Now(), tt.directions[i]))
+				frames[i] = exchangeTestPlainFrame(t, messageID, request)
+			}
+			conn := &exchangeScriptConn{recv: frames}
+			decryptCalls := 0
+			_, err := runner.exchangeWithRSADecrypt(context.Background(), conn, func([]byte, *rsa.PrivateKey) ([]byte, error) {
+				decryptCalls++
+				return nil, errors.New("RSA decrypt should not run")
+			})
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("exchange error = %v, want %q", err, tt.wantError)
+			}
+			if decryptCalls != 0 {
+				t.Fatalf("RSA decrypt calls = %d, want none", decryptCalls)
+			}
+		})
+	}
+}
+
+func exchangeTestPlainFrame(t *testing.T, messageID int64, request bin.Encoder) []byte {
+	t.Helper()
+	var data bin.Buffer
+	if err := request.Encode(&data); err != nil {
+		t.Fatalf("encode exchange request: %v", err)
+	}
+	var frame bin.Buffer
+	if err := (proto.UnencryptedMessage{MessageID: messageID, MessageData: data.Copy()}).Encode(&frame); err != nil {
+		t.Fatalf("encode plaintext exchange frame: %v", err)
+	}
+	return frame.Copy()
+}
+
+func TestExchangeWrongDCUsesSameErrorForPermanentAndTemporaryInnerData(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		temporary bool
+	}{
+		{name: "permanent"},
+		{name: "temporary", temporary: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+			if err != nil {
+				t.Fatalf("generate RSA key: %v", err)
+			}
+			privateKey := exchange.PrivateKey{RSA: rsaKey}
+			server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
+			client, serverConn := transport.Intermediate.Pipe()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			t.Cleanup(func() {
+				if err := client.Close(); err != nil {
+					t.Errorf("close client transport: %v", err)
+				}
+			})
+			t.Cleanup(func() {
+				if err := serverConn.Close(); err != nil {
+					t.Errorf("close server transport: %v", err)
+				}
+			})
+
+			serverDone := make(chan error, 1)
+			go func() {
+				_, err := server.exchange(ctx, serverConn)
+				if err != nil {
+					if closeErr := serverConn.Close(); closeErr != nil {
+						t.Errorf("close server transport: %v", closeErr)
+					}
+				}
+				serverDone <- err
+			}()
+
+			exchanger := exchange.NewExchanger(client, 3)
+			if tt.temporary {
+				exchanger = exchanger.WithTempMode(86400)
+			}
+			if _, err := exchanger.Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx); err == nil {
+				t.Fatal("client key exchange succeeded with a wrong DC")
+			}
+			serverErr := <-serverDone
+			var exchangeErr *exchange.ServerExchangeError
+			if !errors.As(serverErr, &exchangeErr) {
+				t.Fatalf("server error = %v, want ServerExchangeError", serverErr)
+			}
+			if exchangeErr.Code != codec.CodeWrongDC {
+				t.Fatalf("server error code = %d, want %d", exchangeErr.Code, codec.CodeWrongDC)
+			}
+		})
 	}
 }

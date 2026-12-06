@@ -7,8 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gotd/log/logslog"
-
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/exchange"
@@ -16,19 +14,21 @@ import (
 	"github.com/gotd/td/transport"
 )
 
+type authKeyExchangeResult struct {
+	key       crypto.AuthKey
+	temporary bool
+	expiresIn int32
+}
+
+func (r authKeyExchangeResult) IsTemporary() bool { return r.temporary }
+
+func (r authKeyExchangeResult) ExpiresIn() int32 { return r.expiresIn }
+
 // exchange runs the server side of the MTProto key exchange over conn and
-// returns the negotiated auth key.
-func (s *Server) exchange(ctx context.Context, conn transport.Conn) (crypto.AuthKey, error) {
-	r, err := exchange.NewExchanger(conn, s.dcID).
-		WithClock(s.clock).
-		WithLogger(logslog.New(s.log.With("subsystem", "exchange"))).
-		WithRand(s.cipher.Rand()).
-		Server(s.key).
-		Run(ctx)
-	if err != nil {
-		return crypto.AuthKey{}, err
-	}
-	return r.Key, nil
+// returns the negotiated auth key and the kind and lifetime from its decrypted
+// inner data.
+func (s *Server) exchange(ctx context.Context, conn transport.Conn) (authKeyExchangeResult, error) {
+	return s.exchangeWithRSADecrypt(ctx, conn, crypto.DecodeRSAPad)
 }
 
 // exchangeConn wraps a transport.Conn for the key-exchange flow, returning a
