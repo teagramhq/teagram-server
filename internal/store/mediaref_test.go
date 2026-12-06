@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -36,6 +37,7 @@ func historyLen(t *testing.T, s *store.Store, ownerID int64, peerType store.Peer
 // gone by the time the send runs fails the send instead of writing a message
 // row that points at nothing.
 func TestSendMediaFailsClosedOnAbsentFileRow(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to remove a file row")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -63,6 +65,7 @@ func TestSendMediaFailsClosedOnAbsentFileRow(t *testing.T) {
 // written — not the sender's, and not the copy of a member the loop would have
 // reached before it noticed.
 func TestSendChatMediaFanOutIsAllOrNothing(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to erase a file row")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -99,6 +102,7 @@ func TestSendChatMediaFanOutIsAllOrNothing(t *testing.T) {
 // destinations fail closed on it: a user destination writes two rows and a chat
 // destination one per member, and neither is written.
 func TestForwardFailsClosedOnAbsentFileRow(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to erase a file row")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -141,6 +145,7 @@ func TestForwardFailsClosedOnAbsentFileRow(t *testing.T) {
 // row is gone. Before the interlock the forward read no lock at all, so it
 // committed two rows naming a file the other transaction had just deleted.
 func TestForwardSerializesAgainstFileRowRemoval(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL row lock contention for file references")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -198,6 +203,7 @@ func TestForwardSerializesAgainstFileRowRemoval(t *testing.T) {
 // the row FOR UPDATE instead would serialize every media send that names the
 // same file behind every other, and this send would park until the release.
 func TestConcurrentMediaReferencesDoNotBlockEachOther(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to hold PostgreSQL file locks")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -231,6 +237,7 @@ func TestConcurrentMediaReferencesDoNotBlockEachOther(t *testing.T) {
 // not. The pair is what rules out a lock taken unconditionally, which would
 // pass a media-only assertion and put every text message behind the eraser.
 func TestTextSendTakesNoFileLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL row lock contention for file references")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -287,6 +294,7 @@ func TestTextSendTakesNoFileLock(t *testing.T) {
 // reference insert and it has to show up, so a counter that cannot see a query
 // fails here rather than silently passing the text assertion above it.
 func TestTextPathIssuesNoFilesQuery(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool query statistics for PostgreSQL access assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

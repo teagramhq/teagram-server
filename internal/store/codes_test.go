@@ -20,6 +20,7 @@ func wrongCode(code string) string {
 }
 
 func TestVerifyCodeSingleUse(t *testing.T) {
+	pgtest.SkipSQLite(t, "depends on PostgreSQL phone code sequence defaults")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -39,6 +40,7 @@ func TestVerifyCodeSingleUse(t *testing.T) {
 }
 
 func TestVerifyCodeAttemptCap(t *testing.T) {
+	pgtest.SkipSQLite(t, "depends on PostgreSQL phone code sequence defaults")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -62,6 +64,7 @@ func TestVerifyCodeAttemptCap(t *testing.T) {
 }
 
 func TestIssueCodeResendCooldown(t *testing.T) {
+	pgtest.SkipSQLite(t, "depends on PostgreSQL phone code sequence defaults")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -85,6 +88,7 @@ func TestIssueCodeResendCooldown(t *testing.T) {
 }
 
 func TestIssueCodeCooldownSurvivesExhaustion(t *testing.T) {
+	pgtest.SkipSQLite(t, "depends on PostgreSQL phone code sequence defaults")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -109,6 +113,7 @@ func TestIssueCodeCooldownSurvivesExhaustion(t *testing.T) {
 }
 
 func TestVerifyCodeExpired(t *testing.T) {
+	pgtest.SkipSQLite(t, "depends on PostgreSQL phone code sequence defaults")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -145,6 +150,7 @@ func TestVerifyCodeExpired(t *testing.T) {
 }
 
 func TestIssueCodeNormalization(t *testing.T) {
+	pgtest.SkipSQLite(t, "depends on PostgreSQL phone code sequence defaults")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -161,6 +167,7 @@ func TestIssueCodeNormalization(t *testing.T) {
 }
 
 func TestDeleteExpiredCodes(t *testing.T) {
+	pgtest.SkipSQLite(t, "depends on PostgreSQL phone code sequence defaults")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -231,6 +238,7 @@ func TestDeleteExpiredCodes(t *testing.T) {
 // exhausting one's attempt counter via wrong codes does not affect the other.
 // The two issuances fire behind a sync barrier so they are genuinely concurrent.
 func TestIssueCodeForUsernameIndependentRows(t *testing.T) {
+	pgtest.SkipSQLite(t, "depends on PostgreSQL phone code sequence defaults")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -293,6 +301,7 @@ func TestIssueCodeForUsernameIndependentRows(t *testing.T) {
 // an attacker who obtains a valid code for their own number can use it to
 // impersonate any victim (two RPCs, no race).
 func TestVerifyCodeIdentifierBinding(t *testing.T) {
+	pgtest.SkipSQLite(t, "depends on PostgreSQL phone code sequence defaults")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -318,6 +327,7 @@ func TestVerifyCodeIdentifierBinding(t *testing.T) {
 // for the same phone are serialized by the advisory lock: exactly one succeeds
 // and every other caller gets ErrResendTooSoon.
 func TestIssueCodeConcurrentCooldown(t *testing.T) {
+	pgtest.SkipSQLite(t, "depends on PostgreSQL phone code sequence defaults")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

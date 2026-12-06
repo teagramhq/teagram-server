@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -55,6 +56,7 @@ func assertNoEncryptedEvents(t *testing.T, s *store.Store, ownerID int64, wantQt
 // a resend after the unblock returns the original date and still delivers
 // nothing, while a new message after the unblock is delivered.
 func TestSendEncryptedMessageToBlockerIsWithheld(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -111,6 +113,7 @@ func TestSendEncryptedMessageToBlockerIsWithheld(t *testing.T) {
 // recipient gets ErrYouBlockedUser, including under a mutual block, and
 // nothing is recorded, so the same random_id is delivered after the unblock.
 func TestSendEncryptedMessageToBlockedUserRefused(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -156,6 +159,7 @@ func TestSendEncryptedMessageToBlockedUserRefused(t *testing.T) {
 // which BlockUser takes, commits a block under it, and only then lets a send
 // through: the send must wait on that lock and see the block.
 func TestSendEncryptedMessageOrderedAgainstBlock(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -216,6 +220,7 @@ func TestSendEncryptedMessageOrderedAgainstBlock(t *testing.T) {
 // the original date and nothing delivered again, so the answer cannot tell
 // the sender whether the recipient received it or blocked them.
 func TestSendEncryptedMessageResendAfterAckKeepsAnswer(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

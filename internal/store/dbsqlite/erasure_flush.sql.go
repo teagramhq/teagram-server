@@ -169,7 +169,7 @@ type GrantErasureFlushClaimParams struct {
 // GrantErasureFlushClaim creates the stream's claim at generation 1. It returns
 // no row when the claim exists or the position is not flushable.
 func (q *Queries) GrantErasureFlushClaim(ctx context.Context, arg GrantErasureFlushClaimParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, grantErasureFlushClaim,
+	row := q.WriteQueryRowContext(ctx, grantErasureFlushClaim,
 		arg.Holder,
 		arg.Epoch,
 		arg.StreamID,
@@ -220,7 +220,7 @@ type TakeOverErasureFlushClaimRow struct {
 // TakeOverErasureFlushClaim hands the claim to a new holder at the same position
 // and raises its generation, so the previous holder's confirmation refuses.
 func (q *Queries) TakeOverErasureFlushClaim(ctx context.Context, arg TakeOverErasureFlushClaimParams) (TakeOverErasureFlushClaimRow, error) {
-	row := q.db.QueryRowContext(ctx, takeOverErasureFlushClaim,
+	row := q.WriteQueryRowContext(ctx, takeOverErasureFlushClaim,
 		arg.Holder,
 		arg.Epoch,
 		arg.StreamID,

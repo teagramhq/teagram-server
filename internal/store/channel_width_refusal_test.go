@@ -263,6 +263,7 @@ func TestChannelWidthRefusalPtsOnlyPollCloseIsAtomic(t *testing.T) {
 }
 
 func TestChannelWidthRefusalCreationServicePostIsAtomic(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses Postgres triggers to force channel state overflow")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

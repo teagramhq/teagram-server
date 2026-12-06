@@ -18,7 +18,7 @@ RETURNING pts;
 
 // BumpPtsOnly advances pts without consuming a local_id (edit/delete/read).
 func (q *Queries) BumpPtsOnly(ctx context.Context, userID int64) (int64, error) {
-	row := q.db.QueryRowContext(ctx, bumpPtsOnly, userID)
+	row := q.WriteQueryRowContext(ctx, bumpPtsOnly, userID)
 	var pts int64
 	err := row.Scan(&pts)
 	return pts, err
@@ -44,7 +44,7 @@ type BumpStateRow struct {
 // cursor to 2147483648. Refuse only when the ID or resulting pts would exceed
 // Telegram's signed int32 wire range.
 func (q *Queries) BumpState(ctx context.Context, userID int64) (BumpStateRow, error) {
-	row := q.db.QueryRowContext(ctx, bumpState, userID)
+	row := q.WriteQueryRowContext(ctx, bumpState, userID)
 	var i BumpStateRow
 	err := row.Scan(&i.Pts, &i.LocalID)
 	return i, err

@@ -3,9 +3,12 @@ package store_test
 import (
 	"context"
 	"testing"
+
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 )
 
 func TestDeletedChannelPostSweepResumesAcrossCalls(t *testing.T) {
+	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel fixture")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

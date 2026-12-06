@@ -12,7 +12,25 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 )
 
+func TestSQLiteOptOutLookupAllowsParentEntryForSubtests(t *testing.T) {
+	reasons := map[string]string{
+		"TestParent":       "parent reason",
+		"TestParent/child": "child reason",
+	}
+
+	if got, ok := lookupSQLiteOptOut(reasons, "TestParent/other"); !ok || got != "parent reason" {
+		t.Fatalf("parent opt-out lookup = %q, %v; want parent reason, true", got, ok)
+	}
+	if got, ok := lookupSQLiteOptOut(reasons, "TestParent/child"); !ok || got != "child reason" {
+		t.Fatalf("exact opt-out lookup = %q, %v; want child reason, true", got, ok)
+	}
+	if _, ok := lookupSQLiteOptOut(reasons, "TestMissing/child"); ok {
+		t.Fatal("missing parent opt-out was found")
+	}
+}
+
 func TestContainerOptionsUseConfiguredContainerName(t *testing.T) {
+	SkipSQLite(t, "inspects the reusable Postgres container configuration")
 	const configuredName = "tg-test-pg-e2e"
 	t.Setenv("TG_PGTEST_CONTAINER_NAME", configuredName)
 	if got := ContainerName(); got != configuredName {
@@ -35,6 +53,7 @@ func TestContainerOptionsUseConfiguredContainerName(t *testing.T) {
 }
 
 func TestDSNCleansDatabaseAfterPassAndFail(t *testing.T) {
+	SkipSQLite(t, "creates and drops disposable Postgres databases")
 	const failingSubtestDatabase = "PGTEST_FAILING_SUBTEST_DATABASE"
 	if name := os.Getenv(failingSubtestDatabase); name != "" {
 		t.Run("failing subtest", func(t *testing.T) {
@@ -102,6 +121,7 @@ func assertTestDatabaseCount(t *testing.T, name string, want int, subtest string
 }
 
 func TestEnsureTemplateDropsBuildingDatabaseAfterMigrationFailure(t *testing.T) {
+	SkipSQLite(t, "verifies Postgres template recovery after migration failure")
 	if err := Prewarm(); err != nil {
 		t.Fatalf("prewarm: %v", err)
 	}

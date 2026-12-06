@@ -15,6 +15,7 @@ import (
 )
 
 func TestNotifierBuffersTransactionNotificationsUntilCommit(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL LISTEN/NOTIFY listener transport")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -140,6 +141,7 @@ func TestNotifierBuffersTransactionNotificationsUntilCommit(t *testing.T) {
 }
 
 func TestPostCommitNotifyFailureDoesNotFailCommittedTransaction(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to seed PostgreSQL notification fixtures")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

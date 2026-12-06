@@ -64,6 +64,7 @@ func sendMedia(t *testing.T, s *store.Store, from, to store.User, fileID int64, 
 // sides, past the cutoff. It is named as a reference candidate, and it carries
 // the byte size an operator needs to know what a reclaim would free.
 func TestMediaErasureScanNamesFileDeletedOnBothSides(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -99,6 +100,7 @@ func TestMediaErasureScanNamesFileDeletedOnBothSides(t *testing.T) {
 // holds it. The file is not named, and it is counted as skipped so an operator
 // can tell "nothing to reclaim" from "reclaim held back by live references".
 func TestMediaErasureScanSkipsLiveMessageReference(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -127,6 +129,7 @@ func TestMediaErasureScanSkipsLiveMessageReference(t *testing.T) {
 // be written against the shipped RPC surface and start destroying live channel
 // media the day channel posts carry files.
 func TestMediaErasureScanSkipsLiveChannelReference(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -163,6 +166,7 @@ func TestMediaErasureScanSkipsLiveChannelReference(t *testing.T) {
 }
 
 func TestMediaErasureScanSkipsGalleryReferences(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -266,6 +270,7 @@ func mediaErasureScanSQL(tb testing.TB) string {
 }
 
 func TestMediaErasureScanUsesIndexedGalleryProbesAtScale(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -316,6 +321,7 @@ func TestMediaErasureScanUsesIndexedGalleryProbesAtScale(t *testing.T) {
 // server is stored with zero live references for the length of one send, so a
 // scan run with the cutoff behind these files must name none of them.
 func TestMediaErasureScanSkipsFilesNewerThanCutoff(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	s := open(t)
 	a := mustUser(t, s, "+15559140031")
@@ -346,6 +352,7 @@ func TestMediaErasureScanSkipsFilesNewerThanCutoff(t *testing.T) {
 // running right now are the same state on disk, and they are reclaimed by a
 // different mechanism than an unreferenced stored file.
 func TestMediaErasureScanReportsUnstoredAsItsOwnClass(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	s := open(t)
 	a := mustUser(t, s, "+15559140041")
@@ -377,6 +384,7 @@ func TestMediaErasureScanReportsUnstoredAsItsOwnClass(t *testing.T) {
 // were never stored — the reference interlock locks the row, not the flag — and
 // such a file is not reclaimable as a crashed assembly.
 func TestMediaErasureScanSkipsReferencedUnstoredFile(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	s := open(t)
 	a := mustUser(t, s, "+15559140051")
@@ -402,6 +410,7 @@ func TestMediaErasureScanSkipsReferencedUnstoredFile(t *testing.T) {
 // record that reaches log aggregation, so the value must not be in the returned
 // value at all — not in a field a caller might log by rendering the struct.
 func TestMediaErasureScanNeverReportsAccessHash(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -432,6 +441,7 @@ func TestMediaErasureScanNeverReportsAccessHash(t *testing.T) {
 // that reached for the row would park in Postgres's lock queue until its
 // context expired. This one returns the row.
 func TestMediaErasureScanTakesNoRowLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -461,6 +471,7 @@ func TestMediaErasureScanTakesNoRowLock(t *testing.T) {
 // a table larger than one batch is walked in bounded statements rather than one
 // growing scan.
 func TestMediaErasureScanIsBounded(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -511,6 +522,7 @@ func TestMediaErasureScanIsBounded(t *testing.T) {
 // scanned, whatever its state. It is what makes the paging walk terminate on a
 // server that is still accepting uploads.
 func TestMediaErasureScanStopsAtThroughID(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -540,6 +552,7 @@ func TestMediaErasureScanStopsAtThroughID(t *testing.T) {
 // classes one cutoff can produce; the channel-reference and
 // too-new classes are structurally 0 under it and are pinned by their own tests.
 func TestMediaErasureSummaryWalksEveryClass(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	ctx := context.Background()
 	// The DSN is taken once, so the direct gallery insert below writes to the
@@ -640,6 +653,7 @@ func TestMediaErasureSummaryWalksEveryClass(t *testing.T) {
 
 // A batch that is not positive is a caller bug, not a full-table scan.
 func TestMediaErasureScanRejectsNonPositiveBatch(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure fixtures, row locks, or index plans")
 	t.Parallel()
 	s := open(t)
 

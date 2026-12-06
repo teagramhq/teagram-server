@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -16,6 +18,7 @@ const maxFile = 600 * 1024
 func part(b byte, n int) []byte { return bytes.Repeat([]byte{b}, n) }
 
 func TestSaveAndReadUploadPart(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -42,6 +45,7 @@ func TestSaveAndReadUploadPart(t *testing.T) {
 }
 
 func TestSaveUploadPartRetryReplacesPayload(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -101,6 +105,7 @@ func TestSaveUploadPartRejectsBadSizes(t *testing.T) {
 }
 
 func TestSaveUploadPartFileCap(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -127,6 +132,7 @@ func TestSaveUploadPartFileCap(t *testing.T) {
 }
 
 func TestSaveUploadPartUserQuota(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -165,6 +171,7 @@ const (
 )
 
 func TestSaveUploadPartRowCap(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -209,6 +216,7 @@ const (
 )
 
 func TestSaveUploadPartRowCapNoFalsePositive(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -233,6 +241,7 @@ func TestSaveUploadPartRowCapNoFalsePositive(t *testing.T) {
 }
 
 func TestUploadRowCapIsPerUser(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -261,6 +270,7 @@ func TestUploadRowCapIsPerUser(t *testing.T) {
 // Two accounts naming the same client-chosen file_id must not see each other's
 // bytes: user_id is part of the primary key and of every lookup.
 func TestUploadPartsIsolatedPerUser(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -304,6 +314,7 @@ func TestUploadPartsIsolatedPerUser(t *testing.T) {
 }
 
 func TestUploadPartsSummary(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -335,6 +346,7 @@ func TestUploadPartsSummary(t *testing.T) {
 }
 
 func TestDeleteUploadParts(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -368,6 +380,7 @@ func TestDeleteUploadParts(t *testing.T) {
 }
 
 func TestDeleteExpiredUploadParts(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -412,6 +425,7 @@ const sweepBatch = 1000
 // the sweep compares against that column, and reading it back is the only way
 // to tell "the re-save did not move it" from "the test was fast enough".
 func TestUploadPartExpiresFromFirstStore(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -480,6 +494,7 @@ func seedExpiredParts(t *testing.T, s *store.Store, phone string, n int) (userID
 // DELETE across every account's expired rows, holding locks and writing WAL in
 // proportion to whatever accumulated.
 func TestDeleteExpiredUploadPartsPassBounded(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -503,6 +518,7 @@ func TestDeleteExpiredUploadPartsPassBounded(t *testing.T) {
 // This is the termination condition the server runs on a ticker — if it stopped
 // after the first pass, retention would silently become one batch per tick.
 func TestSweepExpiredUploadPartsDrains(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -525,6 +541,7 @@ func TestSweepExpiredUploadPartsDrains(t *testing.T) {
 // row count equals the batch exactly, the drain must take the empty pass that
 // proves there is nothing left rather than stopping on a full one.
 func TestSweepExpiredUploadPartsExactMultiple(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -546,6 +563,7 @@ func TestSweepExpiredUploadPartsExactMultiple(t *testing.T) {
 // TestSweepExpiredUploadPartsSparesUnexpired pins what a drain must not take: a
 // part stored after the cutoff survives however many passes run around it.
 func TestSweepExpiredUploadPartsSparesUnexpired(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -570,6 +588,7 @@ func TestSweepExpiredUploadPartsSparesUnexpired(t *testing.T) {
 // sweep context, and a drain that swallowed it would report a retention pass
 // that never ran.
 func TestSweepExpiredUploadPartsCanceledContext(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	userID, cutoff := seedExpiredParts(t, s, "+15559000035", 3)
@@ -606,6 +625,7 @@ func TestSweepExpiredUploadPartsRejectsUnboundedBatch(t *testing.T) {
 // instead of rejecting it would alias onto part 0 and silently overwrite it, so
 // the assertion is on part 0's bytes, not only on the error.
 func TestSaveUploadPartRejectsOutOfRangeIndex(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

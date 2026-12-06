@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
@@ -78,6 +79,7 @@ func messageDeleteRetentionExtensionIdentity(f messageDeleteReceiptFixture, inve
 }
 
 func TestMessageDeleteReceiptRetentionEligibilityUsesDatabaseClock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and database clock semantics")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -231,6 +233,7 @@ func TestMessageDeleteReceiptRetentionEligibilityUsesDatabaseClock(t *testing.T)
 }
 
 func TestMessageDeleteReceiptRetentionExtensionIsMonotonicAndInert(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and database clock semantics")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -350,6 +353,7 @@ func TestMessageDeleteReceiptRetentionExtensionIsMonotonicAndInert(t *testing.T)
 }
 
 func TestMessageDeleteReceiptRetentionDoesNotChangeCompositionOutcome(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and database clock semantics")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

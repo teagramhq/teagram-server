@@ -17,6 +17,7 @@ import (
 )
 
 func TestBrowserAcceptanceProbeRoleCanOnlyReadBoundedAuthKeyData(t *testing.T) {
+	pgtest.SkipSQLite(t, "creates a Postgres role to test database privileges")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -220,6 +221,7 @@ func TestBrowserAcceptanceProbeRoleCanOnlyReadBoundedAuthKeyData(t *testing.T) {
 }
 
 func TestBrowserAcceptanceProbeMigrationRejectsOwnedObjects(t *testing.T) {
+	pgtest.SkipSQLite(t, "creates Postgres roles and replays a security migration")
 	// Migration 79 changes a cluster-wide role, so keep its replays serial with
 	// the other tests that apply migrations to disposable databases.
 	migration, err := os.ReadFile(filepath.Join("..", "..", "migrations", "20261013000079_browser_acceptance_probe.sql"))
@@ -294,6 +296,7 @@ func TestBrowserAcceptanceProbeMigrationRejectsOwnedObjects(t *testing.T) {
 }
 
 func TestBrowserAcceptanceProbeMigrationWorksWithExistingRole(t *testing.T) {
+	pgtest.SkipSQLite(t, "creates a Postgres role and replays a security migration")
 	ctx := context.Background()
 	admin, err := pgx.Connect(ctx, pgtest.AdminDSN())
 	if err != nil {

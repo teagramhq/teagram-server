@@ -28,6 +28,7 @@ func openDialogFilterStore(t *testing.T, dsn string) *store.Store {
 }
 
 func TestDialogFilterQuotaSerializesConcurrentCreates(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL array-valued dialog-filter state unsupported by SQLite")
 	t.Parallel()
 	ctx := context.Background()
 	s := openDialogFilterStore(t, pgtest.DSN(t))
@@ -71,6 +72,7 @@ func TestDialogFilterQuotaSerializesConcurrentCreates(t *testing.T) {
 }
 
 func TestDialogFiltersSeedDefaultsOnceAndKeepDeletion(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL array-valued dialog-filter state unsupported by SQLite")
 	t.Parallel()
 	ctx := context.Background()
 	s := openDialogFilterStore(t, pgtest.DSN(t))
@@ -133,6 +135,7 @@ func TestDialogFiltersSeedDefaultsOnceAndKeepDeletion(t *testing.T) {
 }
 
 func TestDialogFilterSeedPreservesAlreadySeededLegacyOrder(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL array-valued dialog-filter state unsupported by SQLite")
 	t.Parallel()
 	ctx := context.Background()
 	legacyDefaults := []store.DialogFilter{
@@ -206,6 +209,7 @@ func TestDialogFilterSeedPreservesAlreadySeededLegacyOrder(t *testing.T) {
 }
 
 func TestConcurrentFirstDialogFilterReadsSeedDefaultsOnceAndNotifyOwner(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL array-valued dialog-filter state unsupported by SQLite")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -273,6 +277,7 @@ func TestConcurrentFirstDialogFilterReadsSeedDefaultsOnceAndNotifyOwner(t *testi
 }
 
 func TestDialogFilterSeedPreservesExistingFoldersAndCapacity(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL array-valued dialog-filter state unsupported by SQLite")
 	t.Parallel()
 	ctx := context.Background()
 	s := openDialogFilterStore(t, pgtest.DSN(t))
@@ -357,6 +362,7 @@ func TestDialogFilterSeedPreservesExistingFoldersAndCapacity(t *testing.T) {
 }
 
 func TestDialogFilterSeedRollbackLeavesNoState(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL array-valued dialog-filter state unsupported by SQLite")
 	t.Parallel()
 	for _, failure := range []struct {
 		name       string
@@ -447,6 +453,7 @@ END $$;`)
 }
 
 func TestDialogFilterMarkerSurvivesLastDeleteAndRestart(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL array-valued dialog-filter state unsupported by SQLite")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -496,6 +503,7 @@ func TestDialogFilterMarkerSurvivesLastDeleteAndRestart(t *testing.T) {
 }
 
 func TestDialogFilterDefinitionSurvivesStoreRestart(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL array-valued dialog-filter state unsupported by SQLite")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -546,6 +554,7 @@ func TestDialogFilterDefinitionSurvivesStoreRestart(t *testing.T) {
 }
 
 func TestDialogFilterInvalidChildRollsBackDefinitionAndMarker(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL array-valued dialog-filter state unsupported by SQLite")
 	t.Parallel()
 	ctx := context.Background()
 	s := openDialogFilterStore(t, pgtest.DSN(t))

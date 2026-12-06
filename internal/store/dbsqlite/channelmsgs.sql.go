@@ -24,7 +24,7 @@ RETURNING pts;
 // BumpChannelPtsOnly appends a durable edit/delete event without allocating a
 // new message id.
 func (q *Queries) BumpChannelPtsOnly(ctx context.Context, channelID int64) (int64, error) {
-	row := q.db.QueryRowContext(ctx, bumpChannelPtsOnly, channelID)
+	row := q.WriteQueryRowContext(ctx, bumpChannelPtsOnly, channelID)
 	var pts int64
 	err := row.Scan(&pts)
 	return pts, err
@@ -50,7 +50,7 @@ type BumpChannelStateRow struct {
 // Like update_state, the final legal allocation may leave next_local_id at
 // 2147483648; only the current ID and resulting pts must fit the wire width.
 func (q *Queries) BumpChannelState(ctx context.Context, channelID int64) (BumpChannelStateRow, error) {
-	row := q.db.QueryRowContext(ctx, bumpChannelState, channelID)
+	row := q.WriteQueryRowContext(ctx, bumpChannelState, channelID)
 	var i BumpChannelStateRow
 	err := row.Scan(&i.Pts, &i.LocalID)
 	return i, err

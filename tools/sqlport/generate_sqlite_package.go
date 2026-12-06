@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -47,6 +48,15 @@ func (q *Queries) ReadQueryRowContext(ctx context.Context, query string, args ..
 		ReadQueryRowContext(context.Context, string, ...interface{}) *sqlite.Row
 	}); ok {
 		return reader.ReadQueryRowContext(ctx, query, args...)
+	}
+	return q.db.QueryRowContext(ctx, query, args...)
+}
+
+func (q *Queries) WriteQueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row {
+	if writer, ok := q.db.(interface {
+		WriteQueryRowContext(context.Context, string, ...interface{}) *sqlite.Row
+	}); ok {
+		return writer.WriteQueryRowContext(ctx, query, args...)
 	}
 	return q.db.QueryRowContext(ctx, query, args...)
 }
@@ -221,10 +231,11 @@ func adaptPostgresQueryFile(path string, source []byte, queries map[string]named
 					}
 					continue
 				}
-				if _, exists := queries[declaration.Name.Name]; !exists {
+				query, exists := queries[declaration.Name.Name]
+				if !exists {
 					return nil, nil, false, fmt.Errorf("PostgreSQL generated method %s is absent from SQLite source", declaration.Name.Name)
 				}
-				rewriteSQLiteDBCalls(declaration.Body)
+				rewriteSQLiteDBCalls(declaration.Body, query.text)
 			}
 			declarations = append(declarations, declaration)
 		default:
@@ -271,7 +282,8 @@ func rawSQLLiteral(query string) string {
 	return strconv.Quote(query)
 }
 
-func rewriteSQLiteDBCalls(body *ast.BlockStmt) {
+func rewriteSQLiteDBCalls(body *ast.BlockStmt, query string) {
+	writeReturning := sqliteWriteReturningQuery(query)
 	ast.Inspect(body, func(node ast.Node) bool {
 		if statement, ok := node.(*ast.ReturnStmt); ok && len(statement.Results) == 2 {
 			second, isNil := statement.Results[1].(*ast.Ident)
@@ -297,10 +309,32 @@ func rewriteSQLiteDBCalls(body *ast.BlockStmt) {
 		case "Query":
 			selector.Sel.Name = "QueryContext"
 		case "QueryRow":
+			if writeReturning {
+				if database, ok := selector.X.(*ast.SelectorExpr); ok && database.Sel.Name == "db" {
+					selector.X = database.X
+					selector.Sel.Name = "WriteQueryRowContext"
+					break
+				}
+			}
 			selector.Sel.Name = "QueryRowContext"
 		}
 		return true
 	})
+}
+
+func sqliteWriteReturningQuery(query string) bool {
+	code := strings.ToUpper(strings.TrimSpace(sqlCodeOnly(query)))
+	fields := strings.Fields(code)
+	if len(fields) < 2 || fields[len(fields)-1] == "" {
+		return false
+	}
+	switch fields[0] {
+	case "INSERT", "UPDATE", "DELETE", "REPLACE":
+		if slices.Contains(fields[1:], "RETURNING") {
+			return true
+		}
+	}
+	return false
 }
 
 func pruneUnusedImports(file *ast.File) {

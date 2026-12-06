@@ -18,6 +18,7 @@ import (
 )
 
 func TestCatalogHistoryLoadIsBoundedByCurrentKeys(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL catalog schema and raw publication fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -90,6 +91,7 @@ func TestCatalogHistoryLoadIsBoundedByCurrentKeys(t *testing.T) {
 }
 
 func TestCatalogHistoryQueriesSeekPastRetainedVersions(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL catalog schema and raw publication fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	conn, err := pgx.Connect(ctx, pgtest.DSN(t))

@@ -63,6 +63,7 @@ func bindingEvidenceAwait(t *testing.T, ctx context.Context, done <-chan error) 
 }
 
 func TestBindingEvidenceEnrollmentWaitsForEarlierWriter(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row-lock ordering and binding evidence fixtures")
 	t.Parallel()
 	for _, reinitialize := range []bool{false, true} {
 		name := "initial enrollment"
@@ -96,6 +97,7 @@ func TestBindingEvidenceEnrollmentWaitsForEarlierWriter(t *testing.T) {
 }
 
 func TestBindingEvidenceRefusesConcurrentSecondEnrollment(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row-lock ordering and binding evidence fixtures")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, false)
 	second := bindingEvidenceConn(t, f.ctx, f.dsn)
@@ -110,6 +112,7 @@ func TestBindingEvidenceRefusesConcurrentSecondEnrollment(t *testing.T) {
 }
 
 func TestBindingEvidenceLocksAllAuthRowsBeforeEvidence(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row-lock ordering and binding evidence fixtures")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	writer := bindingEvidenceConn(t, f.ctx, f.dsn)
@@ -131,6 +134,7 @@ func TestBindingEvidenceLocksAllAuthRowsBeforeEvidence(t *testing.T) {
 }
 
 func TestBindingEvidenceLocksEvidenceBeforeSRPCascade(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row-lock ordering and binding evidence fixtures")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	srp := bindingEvidenceConn(t, f.ctx, f.dsn)
@@ -159,6 +163,7 @@ func TestBindingEvidenceLocksEvidenceBeforeSRPCascade(t *testing.T) {
 }
 
 func TestBindingEvidenceConcurrentCutsAreAtomic(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row-lock ordering and binding evidence fixtures")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	writer := bindingEvidenceConn(t, f.ctx, f.dsn)
@@ -198,6 +203,7 @@ func TestBindingEvidenceConcurrentCutsAreAtomic(t *testing.T) {
 }
 
 func TestBindingEvidenceConcurrentAuthFlowsKeepWriterOrder(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row-lock ordering and binding evidence fixtures")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	for id := int64(3); id <= 25; id++ {
@@ -268,6 +274,7 @@ func TestBindingEvidenceConcurrentAuthFlowsKeepWriterOrder(t *testing.T) {
 }
 
 func TestBindingEvidenceMigrationPreservesExistingBindings(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row-lock ordering and binding evidence fixtures")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, false)
 	// Reapply only this additive expansion in the harness's disposable clone.

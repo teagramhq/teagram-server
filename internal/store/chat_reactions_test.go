@@ -4,10 +4,12 @@ import (
 	"context"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestSetChatAvailableReactionsPersistsForMemberSnapshot(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query SetChatAvailableReactions")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

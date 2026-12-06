@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
@@ -92,6 +93,7 @@ func messageDeleteReceiptWantSQLState(t *testing.T, err error, code string) {
 }
 
 func TestMessageDeleteReceiptIdentityIsUniqueWithinOwner(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -124,6 +126,7 @@ func TestMessageDeleteReceiptIdentityIsUniqueWithinOwner(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptEnvelopeConstraints(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -172,6 +175,7 @@ func TestMessageDeleteReceiptEnvelopeConstraints(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptStateConstraints(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -215,6 +219,7 @@ func TestMessageDeleteReceiptStateConstraints(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptTerminalRetentionConstraints(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -262,6 +267,7 @@ func TestMessageDeleteReceiptTerminalRetentionConstraints(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptTerminalRetentionNeverDecreases(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	for _, state := range []string{"confirmed", "local_no_change"} {
 		t.Run(state, func(t *testing.T) {
@@ -336,6 +342,7 @@ func TestMessageDeleteReceiptTerminalRetentionNeverDecreases(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptNoChangeStateAndAnchorAreImmutable(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	for _, tc := range []struct {
 		name        string
@@ -412,6 +419,7 @@ func TestMessageDeleteReceiptNoChangeStateAndAnchorAreImmutable(t *testing.T) {
 }
 
 func TestMessageDeleteCapacityRefusalStorageConstraints(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -434,6 +442,7 @@ func TestMessageDeleteCapacityRefusalStorageConstraints(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptMigrationReplaysOnDisposableSchema(t *testing.T) {
+	pgtest.SkipSQLite(t, "replays migrations against a disposable Postgres schema")
 	// The migrations before this boundary include migration 79, which changes a
 	// cluster-wide role and cannot run alongside another disposable-schema replay.
 	ctx := context.Background()
@@ -471,6 +480,7 @@ func TestMessageDeleteReceiptMigrationReplaysOnDisposableSchema(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptTerminalGuardMigrationsPreserveRetainedRows(t *testing.T) {
+	pgtest.SkipSQLite(t, "replays migrations against a disposable Postgres schema")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -564,6 +574,7 @@ func assertMessageDeletePersistenceEmpty(t *testing.T, ctx context.Context, conn
 }
 
 func TestMessageDeleteReceiptQueriesPreserveResultAndOwnerIsolation(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -633,6 +644,7 @@ func TestMessageDeleteReceiptQueriesPreserveResultAndOwnerIsolation(t *testing.T
 }
 
 func TestMessageDeleteReceiptNoChangeUsesDatabaseAnchorAndOriginalCount(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -690,6 +702,7 @@ func TestMessageDeleteReceiptNoChangeUsesDatabaseAnchorAndOriginalCount(t *testi
 }
 
 func TestMessageDeleteReceiptCountsAllRetainedStates(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -741,6 +754,7 @@ func TestMessageDeleteReceiptCountsAllRetainedStates(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptPersistenceRollsBack(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -779,6 +793,7 @@ func TestMessageDeleteReceiptPersistenceRollsBack(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptSurvivesAuthKeyRebindingAndDeletion(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -822,6 +837,7 @@ func TestMessageDeleteReceiptSurvivesAuthKeyRebindingAndDeletion(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptOwnerForeignKeysDoNotBlockAccountDeletion(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -859,6 +875,7 @@ func TestMessageDeleteReceiptOwnerForeignKeysDoNotBlockAccountDeletion(t *testin
 }
 
 func TestMessageDeleteReceiptFreshSchemaExposesOnlyAcceptedLocalFields(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := erasureLedgerConn(t, ctx)

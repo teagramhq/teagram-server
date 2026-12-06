@@ -3,12 +3,15 @@ package store_test
 import (
 	"context"
 	"testing"
+
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 )
 
 const channelParticipantCountsMigration = "20261025000001_channel_participant_counts.sql"
 const channelParticipantCountsBackfillMigration = "20261025000002_channel_participant_counts_backfill.sql"
 
 func TestChannelParticipantCountsMigrationBackfillsOlderSnapshot(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses a historical Postgres schema and migration replay")
 	t.Parallel()
 	ctx := context.Background()
 	conn, _ := profilePhotoDatabaseBefore(t, ctx, channelParticipantCountsMigration)

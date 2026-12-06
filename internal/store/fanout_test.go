@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -26,6 +27,7 @@ func chatWith(t *testing.T, s *store.Store, creator store.User, members ...store
 
 func sendChat(t *testing.T, s *store.Store, f store.FanOut) (store.Message, map[int64]int) {
 	t.Helper()
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
 	m, perOwner, dup, err := s.SendChatMessage(context.Background(), f)
 	if err != nil {
 		t.Fatalf("send chat message: %v", err)
@@ -182,6 +184,7 @@ func TestSendChatMessageCarriesFileIDToEveryCopy(t *testing.T) {
 }
 
 func TestSendChatMessageRandomIDDedup(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -220,6 +223,7 @@ func TestSendChatMessageRandomIDDedup(t *testing.T) {
 }
 
 func TestSendChatMessageRetryRefusesErasedFile(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -364,6 +368,7 @@ func TestSendChatMessageRetryKeepsReplyAfterTargetDeletion(t *testing.T) {
 }
 
 func TestSendChatMessageRejectsAbsentAndServiceReplyTargetsWithoutWrites(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -756,6 +761,7 @@ func TestChatWriteSkipsMemberRemovedAfterSend(t *testing.T) {
 // sentinel every 1:1 row carries, so a chat-peer row holding it must be rejected
 // rather than walked as a fan-out — walking it would reach the whole 1:1 table.
 func TestChatWriteNeverTouchesOneToOneRows(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -813,6 +819,7 @@ func TestChatWriteNeverTouchesOneToOneRows(t *testing.T) {
 // form: a removal that has committed must leave the removed user out of every
 // later fan-out — no row, no event, no pts bump.
 func TestSendChatMessageSkipsMemberRemovedBeforeSend(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL advisory locks to order chat removal with send")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -845,6 +852,7 @@ func TestSendChatMessageSkipsMemberRemovedBeforeSend(t *testing.T) {
 // message row but no event, an event with no row, or a pts that disagrees with
 // either.
 func TestConcurrentChatSendAndRemoval(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL advisory locks to order chat sends and removals")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -891,6 +899,7 @@ func TestConcurrentChatSendAndRemoval(t *testing.T) {
 // TestSendChatMessageRejectsNonMemberSender is the text half of F4: the handler's
 // membership check runs in a different transaction, so the write re-checks.
 func TestSendChatMessageRejectsNonMemberSender(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL advisory locks for chat membership updates")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -937,6 +946,7 @@ func TestSendChatMessageRejectsNonMemberSender(t *testing.T) {
 // another transaction for the length of the call, so a path that reaches for it
 // fails on the context instead of returning ErrNotMember.
 func TestSendChatMessageRejectsNonMemberBeforeTheRowLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL row lock contention for chat membership checks")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -964,6 +974,7 @@ func TestSendChatMessageRejectsNonMemberBeforeTheRowLock(t *testing.T) {
 // removal announcement is written by a sender who is already out, and it must
 // reach the removed user through Extra without letting Extra hand anyone two rows.
 func TestServiceMessageReachesRemovedSubject(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL advisory locks for chat membership updates")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1296,6 +1307,7 @@ func TestDeleteMessagesSelfOnlyAcrossPeerTypes(t *testing.T) {
 // types: the chat target takes its whole fan-out with it, the 1:1 target takes
 // only its mirror, and a missing id still fails the whole batch.
 func TestDeleteMessagesAcrossChatAndOneToOne(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

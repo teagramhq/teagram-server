@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
@@ -34,6 +35,7 @@ func erasureFlushReceiptFixture(t *testing.T, owner int64, s erasureFlushStream)
 }
 
 func TestErasureFlushConfirmsOnlyMatchingPendingReceipt(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -120,6 +122,7 @@ func TestErasureFlushConfirmsOnlyMatchingPendingReceipt(t *testing.T) {
 }
 
 func TestErasureFlushRefusedAndRepeatedConfirmationLeaveReceiptsUnchanged(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)

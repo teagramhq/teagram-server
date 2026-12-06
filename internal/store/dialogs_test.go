@@ -28,6 +28,7 @@ func dialogWith(t *testing.T, s *store.Store, ownerID, peerID int64) store.Dialo
 }
 
 func TestDialogsAndReadState(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw query pools and unread aggregation")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -92,6 +93,7 @@ func TestDialogsAndReadState(t *testing.T) {
 }
 
 func TestReadHistoryWithStaleMaxPreservesUnreadCount(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw query pools and unread aggregation")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -120,6 +122,7 @@ func TestReadHistoryWithStaleMaxPreservesUnreadCount(t *testing.T) {
 // and runs off the end as a short page then an empty one. CountDialogs stays the
 // whole-list total throughout, since that is what a truncated reply advertises.
 func TestDialogsPaging(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw query pools and unread aggregation")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -206,6 +209,7 @@ func TestDialogsPaging(t *testing.T) {
 }
 
 func TestMaintainedDialogCount(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw query pools and unread aggregation")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -330,6 +334,7 @@ func TestMaintainedDialogCount(t *testing.T) {
 }
 
 func TestMaintainedDialogUnreadTotal(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw query pools and unread aggregation")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -431,6 +436,7 @@ func TestMaintainedDialogUnreadTotal(t *testing.T) {
 }
 
 func TestMaintainedDialogCountBatchWritesDuringInitialization(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw query pools and unread aggregation")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

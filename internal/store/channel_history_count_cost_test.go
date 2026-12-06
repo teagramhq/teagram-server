@@ -50,6 +50,7 @@ func (t *historyCountTrace) historyCountQuery() (historyCountQuery, bool) {
 }
 
 func TestChannelHistoryCountDoesNotReadEveryChannelMessage(t *testing.T) {
+	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel fixture")
 	t.Parallel()
 	ctx := context.Background()
 	trace := &historyCountTrace{}

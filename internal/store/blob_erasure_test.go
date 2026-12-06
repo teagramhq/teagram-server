@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/teagramhq/teagram-server/internal/blob"
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -105,6 +106,7 @@ func (w *blobErasureWalkHook) WalkPrefix(ctx context.Context, prefix string, fn 
 // orphan, an aged temporary, a fresh temporary and an unexplained path, but
 // it does not remove any of them.
 func TestBlobErasureSummaryIsReadOnlyAndReportsEachClass(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw SQL to seed and inspect blob erasure decisions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -155,6 +157,7 @@ func TestBlobErasureSummaryIsReadOnlyAndReportsEachClass(t *testing.T) {
 // separate keyspace, and a malformed temporary remains unexplained rather than
 // becoming an id-based deletion candidate.
 func TestBlobErasureSweepReclaimsOwnedClassesAndLeavesParts(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw SQL to seed and inspect blob erasure decisions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -241,6 +244,7 @@ func TestBlobErasureSweepReclaimsOwnedClassesAndLeavesParts(t *testing.T) {
 // TestBlobErasureSweepReclaimsEncryptedPrefixedObjects covers both shard
 // containment walks and removals in the migrated encrypted namespace.
 func TestBlobErasureSweepReclaimsEncryptedPrefixedObjects(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw SQL to seed and inspect blob erasure decisions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -325,6 +329,7 @@ func TestBlobErasureSweepReclaimsEncryptedPrefixedObjects(t *testing.T) {
 // that snapshot, even when its row is immediately gone, is above this pass's
 // authority and survives for the next one.
 func TestBlobErasureSweepLeavesBlobWrittenAfterSnapshot(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw SQL to seed and inspect blob erasure decisions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -373,6 +378,7 @@ func TestBlobErasureSweepLeavesBlobWrittenAfterSnapshot(t *testing.T) {
 // A crash after MAIN-336 commits the row delete but before its unlink leaves
 // exactly the no-row object this pass owns. The follow-up pass reclaims it.
 func TestBlobErasureSweepReclaimsInterruptedMediaUnlink(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw SQL to seed and inspect blob erasure decisions")
 	t.Parallel()
 	s := open(t)
 	a := mustUser(t, s, "+15559201004")
@@ -419,6 +425,7 @@ func TestBlobErasureSweepReclaimsInterruptedMediaUnlink(t *testing.T) {
 // successful remove makes the next candidate fail at transaction begin; only
 // the first object was handed to the blob backend.
 func TestBlobErasureSweepDoesNotCountDatabaseFailureAsUnlinkFailure(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw SQL to seed and inspect blob erasure decisions")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -465,6 +472,7 @@ func TestBlobErasureSweepDoesNotCountDatabaseFailureAsUnlinkFailure(t *testing.T
 // removes the bytes first, then loses the commit and misreports that as an
 // unlink failure.
 func TestBlobErasureSweepCommitsNoRowDecisionBeforeRemove(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw SQL to seed and inspect blob erasure decisions")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -502,6 +510,7 @@ func TestBlobErasureSweepCommitsNoRowDecisionBeforeRemove(t *testing.T) {
 // Remove is idempotent, so the serialized backend models the one physical
 // deletion while each worker reports only its own successful Remove attempt.
 func TestBlobErasureSweepConcurrentPassesRemoveEachBlobOnce(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw SQL to seed and inspect blob erasure decisions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

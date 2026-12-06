@@ -140,7 +140,7 @@ type SetChannelHistoryTTLParams struct {
 }
 
 func (q *Queries) SetChannelHistoryTTL(ctx context.Context, arg SetChannelHistoryTTLParams) (Channel, error) {
-	row := q.db.QueryRowContext(ctx, setChannelHistoryTTL, arg.TtlPeriod, arg.ChannelID)
+	row := q.WriteQueryRowContext(ctx, setChannelHistoryTTL, arg.TtlPeriod, arg.ChannelID)
 	var i Channel
 	err := row.Scan(
 		&i.ID,
@@ -179,7 +179,7 @@ type SetChatHistoryTTLParams struct {
 }
 
 func (q *Queries) SetChatHistoryTTL(ctx context.Context, arg SetChatHistoryTTLParams) (Chat, error) {
-	row := q.db.QueryRowContext(ctx, setChatHistoryTTL, arg.TtlPeriod, arg.ChatID)
+	row := q.WriteQueryRowContext(ctx, setChatHistoryTTL, arg.TtlPeriod, arg.ChatID)
 	var i Chat
 	err := row.Scan(
 		&i.ID,

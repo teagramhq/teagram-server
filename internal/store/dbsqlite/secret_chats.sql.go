@@ -34,7 +34,7 @@ type AcceptSecretChatParams struct {
 // already keyed. A withheld request was never shown to the participant, so it
 // can never be accepted.
 func (q *Queries) AcceptSecretChat(ctx context.Context, arg AcceptSecretChatParams) (SecretChat, error) {
-	row := q.db.QueryRowContext(ctx, acceptSecretChat,
+	row := q.WriteQueryRowContext(ctx, acceptSecretChat,
 		arg.GAOrB,
 		arg.KeyFingerprint,
 		arg.ID,
@@ -68,7 +68,7 @@ UPDATE update_state SET qts = qts + 1, date = sqlite_now_unix_micros() WHERE use
 // transaction as InsertEncryptedEvent after the insert confirms this is not a
 // dedup. The new qts matches the value InsertEncryptedEvent stored.
 func (q *Queries) BumpQts(ctx context.Context, userID int64) (int64, error) {
-	row := q.db.QueryRowContext(ctx, bumpQts, userID)
+	row := q.WriteQueryRowContext(ctx, bumpQts, userID)
 	var qts int64
 	err := row.Scan(&qts)
 	return qts, err
@@ -144,7 +144,7 @@ RETURNING *;
 // DiscardSecretChat is idempotent by predicate: a chat already discarded matches
 // zero rows, and 'discarded' is terminal.
 func (q *Queries) DiscardSecretChat(ctx context.Context, id int32) (SecretChat, error) {
-	row := q.db.QueryRowContext(ctx, discardSecretChat, id)
+	row := q.WriteQueryRowContext(ctx, discardSecretChat, id)
 	var i SecretChat
 	err := row.Scan(
 		&i.ID,
@@ -352,7 +352,7 @@ type InsertEncryptedEventParams struct {
 // never contended. ON CONFLICT on (owner_id, random_id) is the dedup guard:
 // a repeated random_id returns no rows (pgx.ErrNoRows).
 func (q *Queries) InsertEncryptedEvent(ctx context.Context, arg InsertEncryptedEventParams) (EncryptedEvent, error) {
-	row := q.db.QueryRowContext(ctx, insertEncryptedEvent,
+	row := q.WriteQueryRowContext(ctx, insertEncryptedEvent,
 		arg.OwnerID,
 		arg.ChatID,
 		arg.RandomID,
@@ -390,7 +390,7 @@ type InsertEncryptedSendAnswerParams struct {
 // A delivered send passes its event's date; a withheld one passes none and is
 // answered now().
 func (q *Queries) InsertEncryptedSendAnswer(ctx context.Context, arg InsertEncryptedSendAnswerParams) (EncryptedSendAnswer, error) {
-	row := q.db.QueryRowContext(ctx, insertEncryptedSendAnswer, arg.RecipientID, arg.RandomID, arg.Date)
+	row := q.WriteQueryRowContext(ctx, insertEncryptedSendAnswer, arg.RecipientID, arg.RandomID, arg.Date)
 	var i EncryptedSendAnswer
 	err := row.Scan(&i.RecipientID, &i.RandomID, &i.Date)
 	return i, err
@@ -414,7 +414,7 @@ type InsertSecretChatParams struct {
 }
 
 func (q *Queries) InsertSecretChat(ctx context.Context, arg InsertSecretChatParams) (SecretChat, error) {
-	row := q.db.QueryRowContext(ctx, insertSecretChat,
+	row := q.WriteQueryRowContext(ctx, insertSecretChat,
 		arg.ID,
 		arg.AdminID,
 		arg.ParticipantID,

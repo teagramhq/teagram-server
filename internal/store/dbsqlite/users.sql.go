@@ -44,7 +44,7 @@ type CreateUsernameUserRow struct {
 }
 
 func (q *Queries) CreateUsernameUser(ctx context.Context, arg CreateUsernameUserParams) (CreateUsernameUserRow, error) {
-	row := q.db.QueryRowContext(ctx, createUsernameUser, arg.FirstName, arg.LastName)
+	row := q.WriteQueryRowContext(ctx, createUsernameUser, arg.FirstName, arg.LastName)
 	var i CreateUsernameUserRow
 	err := row.Scan(
 		&i.ID,
@@ -80,7 +80,7 @@ RETURNING id;
 `
 
 func (q *Queries) InsertUser(ctx context.Context, phone *string) (int64, error) {
-	row := q.db.QueryRowContext(ctx, insertUser, phone)
+	row := q.WriteQueryRowContext(ctx, insertUser, phone)
 	var id int64
 	err := row.Scan(&id)
 	return id, err

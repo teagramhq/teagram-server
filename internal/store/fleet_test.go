@@ -773,6 +773,7 @@ func TestFleetSnapshotReaderReturnsErrorWhenTelemetryIsLocked(t *testing.T) {
 }
 
 func TestFleetSnapshotCountsExactlyAtCapAndDisablesDistinctAboveIt(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests the Postgres fleet-cap writer")
 	// pgtest shares one reusable Postgres container across test binaries. The
 	// full suite runs packages concurrently, so Makefile runs this deadline probe
 	// separately after the package suite; not calling t.Parallel only isolates it
@@ -876,6 +877,7 @@ func TestFleetSnapshotFailsClosedBeyondReplicaReadLimit(t *testing.T) {
 
 func openFleetStore(t *testing.T, ctx context.Context, dsn string) *store.Store {
 	t.Helper()
+	pgtest.SkipSQLite(t, "uses PostgreSQL fleet snapshot transactions and lock semantics")
 	st, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithoutBlobStore())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -1042,6 +1044,7 @@ func waitForFleetAdvisoryWaiters(ctx context.Context, conn *pgx.Conn, queryFragm
 }
 
 func TestFleetSnapshotReplicaOrderIsStable(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for fleet snapshot assertions")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

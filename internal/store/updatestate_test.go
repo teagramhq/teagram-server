@@ -23,7 +23,7 @@ func TestUpdateStateEventsSince(t *testing.T) {
 		t.Fatalf("ensure state: %v", err)
 	}
 
-	st, err := s.State(ctx, u.ID)
+	st, err := s.StateWithoutUnread(ctx, u.ID)
 	if err != nil {
 		t.Fatalf("state: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestUpdateStateEventsSince(t *testing.T) {
 		t.Fatalf("events since 1 = %+v, want single pts 2", tail)
 	}
 
-	st, err = s.State(ctx, u.ID)
+	st, err = s.StateWithoutUnread(ctx, u.ID)
 	if err != nil {
 		t.Fatalf("state after events: %v", err)
 	}

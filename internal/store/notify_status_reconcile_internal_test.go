@@ -12,6 +12,7 @@ import (
 )
 
 func TestStatusReconciliationIsNotCoalescedWithTransitions(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL LISTEN/NOTIFY listener transport")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

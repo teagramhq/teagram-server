@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+
 	"github.com/teagramhq/teagram-server/internal/store"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
@@ -16,6 +18,7 @@ import (
 // without a backlog plus min(backlog, live), whether the expired posts are
 // newer or older than the visible window, and the page is the clean channel's.
 func TestChannelHistoryPageCostIgnoresExpiredUnsweptPosts(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel savepoints and raw fixtures")
 	t.Parallel()
 	f := newExpiredCountFixture(t, "+15551290021")
 	for _, expiredOldest := range []bool{false, true} {
@@ -58,6 +61,7 @@ func TestChannelHistoryPageCostIgnoresExpiredUnsweptPosts(t *testing.T) {
 // scroll back through history sends, wherever the expired posts sit relative to
 // it, and the page equals the clean channel's page below the same post.
 func TestChannelHistoryPageCostIgnoresExpiredUnsweptPostsBelowOffset(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel savepoints and raw fixtures")
 	t.Parallel()
 	f := newExpiredCountFixture(t, "+15551290051")
 	for _, expiredOldest := range []bool{false, true} {
@@ -107,6 +111,7 @@ func TestChannelHistoryPageCostIgnoresExpiredUnsweptPostsBelowOffset(t *testing.
 // with and without a TTL policy and deleted rows of each, for members with
 // every floor, non-members, banned members and deleted channels.
 func TestChannelHistoryPageUnexpiredMatchesWalk(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel savepoints and raw fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	f := newExpiredCountFixture(t, "+15551290031")
@@ -314,6 +319,7 @@ func TestChannelHistoryPageUnexpiredMatchesWalk(t *testing.T) {
 // never takes the unexpired-post read: its backlog is not larger than zero
 // unexpired expiring posts, so the page comes from the primary-key walk.
 func TestChannelHistoryPageUsesWalkWithoutBacklog(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel savepoints and raw fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	f := newExpiredCountFixture(t, "+15551290041")
@@ -346,6 +352,7 @@ func TestChannelHistoryPageUsesWalkWithoutBacklog(t *testing.T) {
 // posts. The page and statement count are unchanged whether the expired posts
 // are newer or older than the target.
 func TestChannelHistoryAroundCostIgnoresExpiredUnsweptPosts(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel savepoints and raw fixtures")
 	t.Parallel()
 	f := newExpiredCountFixture(t, "+15551290061")
 	assertAroundQuery := func(want string) {

@@ -677,7 +677,7 @@ type InsertFileParams struct {
 }
 
 func (q *Queries) InsertFile(ctx context.Context, arg InsertFileParams) (File, error) {
-	row := q.db.QueryRowContext(ctx, insertFile,
+	row := q.WriteQueryRowContext(ctx, insertFile,
 		arg.UploaderID,
 		arg.AccessHash,
 		arg.Size,

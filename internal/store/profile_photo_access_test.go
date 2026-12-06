@@ -156,6 +156,7 @@ func (f *galleryGateFixture) unblock(t *testing.T, blockerID, blockedID int64) {
 // uploaded, read by a viewer the owner has not blocked. The owner reading their
 // own photo is the same statement, so it is asserted here too.
 func TestProfilePhotoGateAdmitsLiveOwnedStoredPhoto(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL profile-photo lock holders and raw fixtures")
 	t.Parallel()
 	f := newGalleryGateFixture(t)
 	photo := f.storedPhoto(t, f.owner)
@@ -193,6 +194,7 @@ func TestProfilePhotoGateAdmitsLiveOwnedStoredPhoto(t *testing.T) {
 // TestProfilePhotoGateBlockIsDirected, where it is the only fact in the database
 // that can answer.
 func TestProfilePhotoGateRejectionsAreOneError(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL profile-photo lock holders and raw fixtures")
 	t.Parallel()
 	f := newGalleryGateFixture(t)
 
@@ -259,6 +261,7 @@ func TestProfilePhotoGateRejectionsAreOneError(t *testing.T) {
 // reverse edge, the viewer refusing the owner, is that viewer's own choice about
 // their own inbox and says nothing about whose avatar they may read.
 func TestProfilePhotoGateBlockIsDirected(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL profile-photo lock holders and raw fixtures")
 	t.Parallel()
 	f := newGalleryGateFixture(t)
 	photo := f.storedPhoto(t, f.owner)
@@ -286,6 +289,7 @@ func TestProfilePhotoGateBlockIsDirected(t *testing.T) {
 // what lets the lane drop its authorization on the floor — there is no
 // transaction to keep the answer open, and no lock to hold it.
 func TestProfilePhotoGateAnswersCommittedStateOnly(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL profile-photo lock holders and raw fixtures")
 	t.Parallel()
 	f := newGalleryGateFixture(t)
 	ctx := context.Background()
@@ -341,6 +345,7 @@ func TestProfilePhotoGateAnswersCommittedStateOnly(t *testing.T) {
 // is held open by another session while the gate runs: the gate must answer
 // at once, and must leave no advisory lock of its own behind.
 func TestProfilePhotoGateDoesNotWaitOnOwnerMessagingLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL profile-photo lock holders and raw fixtures")
 	t.Parallel()
 	f := newGalleryGateFixture(t)
 	ctx := context.Background()

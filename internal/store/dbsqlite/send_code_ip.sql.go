@@ -252,7 +252,7 @@ type TryConsumePublicSendCodeIPCallRow struct {
 // Public-listener counters are stored separately so their usage cannot spend
 // the tailnet listener's budget for the same observed client network.
 func (q *Queries) TryConsumePublicSendCodeIPCall(ctx context.Context, arg TryConsumePublicSendCodeIPCallParams) (TryConsumePublicSendCodeIPCallRow, error) {
-	row := q.db.QueryRowContext(ctx, tryConsumePublicSendCodeIPCall, arg.IpKey, arg.Column2, arg.TokenCount)
+	row := q.WriteQueryRowContext(ctx, tryConsumePublicSendCodeIPCall, arg.IpKey, arg.Column2, arg.TokenCount)
 	var i TryConsumePublicSendCodeIPCallRow
 	err := row.Scan(&i.TokenCount, &i.ExpiresAt)
 	return i, err
@@ -330,7 +330,7 @@ type TryConsumeSendCodeIPCallRow struct {
 // One row per key per window, never one per call: this is an unauthenticated
 // path and the table must not grow with request count.
 func (q *Queries) TryConsumeSendCodeIPCall(ctx context.Context, arg TryConsumeSendCodeIPCallParams) (TryConsumeSendCodeIPCallRow, error) {
-	row := q.db.QueryRowContext(ctx, tryConsumeSendCodeIPCall, arg.IpKey, arg.Column2, arg.TokenCount)
+	row := q.WriteQueryRowContext(ctx, tryConsumeSendCodeIPCall, arg.IpKey, arg.Column2, arg.TokenCount)
 	var i TryConsumeSendCodeIPCallRow
 	err := row.Scan(&i.TokenCount, &i.ExpiresAt)
 	return i, err

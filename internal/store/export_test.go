@@ -206,11 +206,11 @@ func NotificationMetricsPushBucketSnapshot(m *NotificationMetrics, second int64)
 // wait is computed from, and the one a test has to know to name a remainder
 // relative to it.
 func RateLimitExpiresAt(ctx context.Context, s *Store, subjectID int64, surface string) (time.Time, error) {
-	var at time.Time
-	err := s.pool.QueryRow(ctx,
-		"SELECT expires_at FROM rate_limits WHERE subject_id = $1 AND surface = $2",
-		subjectID, surface).Scan(&at)
-	return at, err
+	at, err := s.q.GetRateLimitExpiresAt(ctx, db.GetRateLimitExpiresAtParams{
+		SubjectID: subjectID,
+		Surface:   surface,
+	})
+	return at.Time, err
 }
 
 // AgeRateLimitWindow rewinds one rate-limit row's window by d, leaving the row
@@ -221,6 +221,23 @@ func RateLimitExpiresAt(ctx context.Context, s *Store, subjectID int64, surface 
 // happening. Rewinding lets the window be long enough that only this call can
 // close it.
 func AgeRateLimitWindow(ctx context.Context, s *Store, subjectID int64, surface string, d time.Duration) error {
+	if pool, ok := s.pool.(*sqlitePool); ok {
+		result, err := pool.db.ExecContext(ctx,
+			`UPDATE rate_limits
+			    SET window_start = window_start - ?1,
+			        expires_at = expires_at - ?1
+			  WHERE subject_id = ?2 AND surface = ?3`,
+			d.Microseconds(), subjectID, surface)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("age rate limit window: %d rows for subject %d surface %q, want 1", n, subjectID, surface)
+		}
+		return nil
+	}
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE rate_limits
 		    SET window_start = window_start - $3::INTERVAL,
@@ -895,6 +912,10 @@ func InsertUploadPartWithKey(ctx context.Context, s *Store, userID, fileID int64
 // for tests that need to assert the rate_limits table state.
 func CountRateLimits(ctx context.Context, s *Store, subjectID int64) (int, error) {
 	var count int
+	if pool, ok := s.pool.(*sqlitePool); ok {
+		err := pool.db.QueryRowContext(ctx, "SELECT count(*) FROM rate_limits WHERE subject_id = ?1", subjectID).Scan(&count)
+		return count, err
+	}
 	err := s.pool.QueryRow(ctx, "SELECT count(*) FROM rate_limits WHERE subject_id = $1", subjectID).Scan(&count)
 	return count, err
 }

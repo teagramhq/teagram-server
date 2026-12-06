@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
@@ -109,6 +110,7 @@ func seedMessageDeleteCompositionFanout(t *testing.T, ctx context.Context, s *st
 }
 
 func TestMessageDeleteCompositionStoresChangedResultAndCaptureForRetry(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for receipt and capacity assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -163,6 +165,7 @@ func TestMessageDeleteCompositionStoresChangedResultAndCaptureForRetry(t *testin
 }
 
 func TestMessageDeleteCompositionSavesNoChangeAndEmptyResults(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for receipt and capacity assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -224,6 +227,7 @@ func TestMessageDeleteCompositionSavesNoChangeAndEmptyResults(t *testing.T) {
 }
 
 func TestMessageDeleteCompositionFreshAdmissionRejectsMoreThanOneHundredRawIDs(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for receipt and capacity assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -260,6 +264,7 @@ func TestMessageDeleteCompositionFreshAdmissionRejectsMoreThanOneHundredRawIDs(t
 }
 
 func TestMessageDeleteCompositionMatchingWinnerTakesFinalCapacitySlot(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for receipt and capacity assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -337,6 +342,7 @@ func TestMessageDeleteCompositionMatchingWinnerTakesFinalCapacitySlot(t *testing
 }
 
 func TestMessageDeleteCompositionConflictingLockedLoserReturnsMismatch(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for receipt and capacity assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -406,6 +412,7 @@ func TestMessageDeleteCompositionConflictingLockedLoserReturnsMismatch(t *testin
 }
 
 func TestMessageDeleteCompositionPostRollbackLookupOverridesPrelockRefusal(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
 	for _, conflicting := range []bool{false, true} {
 		name := "matching winner"
 		if conflicting {
@@ -518,6 +525,7 @@ func TestMessageDeleteCompositionPostRollbackLookupOverridesPrelockRefusal(t *te
 }
 
 func TestMessageDeleteCompositionStillMissingKeepsPrelockRefusal(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for receipt and capacity assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -548,6 +556,7 @@ func TestMessageDeleteCompositionStillMissingKeepsPrelockRefusal(t *testing.T) {
 }
 
 func TestMessageDeleteCompositionUniqueIdentityLoserRollsBackCaptureAndMutations(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for receipt and capacity assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -599,6 +608,7 @@ func TestMessageDeleteCompositionUniqueIdentityLoserRollsBackCaptureAndMutations
 }
 
 func TestMessageDeleteCompositionStaleTargetKeepsInvalidErrorBeforeCapacity(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for receipt and capacity assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -664,6 +674,7 @@ func TestMessageDeleteCompositionStaleTargetKeepsInvalidErrorBeforeCapacity(t *t
 }
 
 func TestMessageDeleteCompositionCaptureAndReceiptFailuresRollBackAllState(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
 	for _, failureMode := range []string{"capture", "allocator", "receipt insert"} {
 		t.Run(failureMode, func(t *testing.T) {
 			t.Parallel()
@@ -731,6 +742,7 @@ func TestMessageDeleteCompositionCaptureAndReceiptFailuresRollBackAllState(t *te
 }
 
 func TestMessageDeleteCompositionCodecOverflowsRollBackAllState(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL sequences to force allocator overflow")
 	for _, tc := range []struct {
 		name      string
 		copyCount int
@@ -789,6 +801,7 @@ func TestMessageDeleteCompositionCodecOverflowsRollBackAllState(t *testing.T) {
 }
 
 func TestMessageDeleteCompositionFailedCapacityCommitLeavesNoRefusal(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL deferred triggers and raw pool queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -826,6 +839,7 @@ func TestMessageDeleteCompositionFailedCapacityCommitLeavesNoRefusal(t *testing.
 }
 
 func TestMessageDeleteCompositionFreshIdentitiesShareOnlyOneFinalSlot(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for receipt and capacity assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -910,6 +924,7 @@ func TestMessageDeleteCompositionFreshIdentitiesShareOnlyOneFinalSlot(t *testing
 }
 
 func TestMessageDeleteCompositionCapacityRefusalSaturatesAndIsOwnerScoped(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for receipt and capacity assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

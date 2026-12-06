@@ -34,7 +34,7 @@ type BumpChannelStateByRow struct {
 
 // BumpChannelStateBy is BumpStateBy for a channel's shared log.
 func (q *Queries) BumpChannelStateBy(ctx context.Context, arg BumpChannelStateByParams) (BumpChannelStateByRow, error) {
-	row := q.db.QueryRowContext(ctx, bumpChannelStateBy, arg.N, arg.ChannelID)
+	row := q.WriteQueryRowContext(ctx, bumpChannelStateBy, arg.N, arg.ChannelID)
 	var i BumpChannelStateByRow
 	err := row.Scan(&i.Pts, &i.LocalID)
 	return i, err
@@ -66,7 +66,7 @@ type BumpStateByRow struct {
 // for one owner. It refuses, like BumpState, any allocation that would leave
 // the 32-bit wire range.
 func (q *Queries) BumpStateBy(ctx context.Context, arg BumpStateByParams) (BumpStateByRow, error) {
-	row := q.db.QueryRowContext(ctx, bumpStateBy, arg.N, arg.UserID)
+	row := q.WriteQueryRowContext(ctx, bumpStateBy, arg.N, arg.UserID)
 	var i BumpStateByRow
 	err := row.Scan(&i.Pts, &i.LocalID)
 	return i, err

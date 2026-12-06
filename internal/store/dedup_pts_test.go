@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -21,6 +23,7 @@ import (
 // to name the right one.
 
 func TestSendMessageDedupReportsTheStoredPts(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for message locking or unread state")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -54,6 +57,7 @@ func TestSendMessageDedupReportsTheStoredPts(t *testing.T) {
 }
 
 func TestSendChatMessageDedupReportsTheStoredPts(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for message locking or unread state")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -87,6 +91,7 @@ func TestSendChatMessageDedupReportsTheStoredPts(t *testing.T) {
 }
 
 func TestPostChannelMessageDedupReportsTheStoredPts(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for message locking or unread state")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -116,6 +121,7 @@ func TestPostChannelMessageDedupReportsTheStoredPts(t *testing.T) {
 }
 
 func TestForwardMessagesDedupReportsTheStoredPts(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for message locking or unread state")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -154,6 +160,7 @@ func TestForwardMessagesDedupReportsTheStoredPts(t *testing.T) {
 // getDifference replays. A message that reports one pts to a retry and sits at
 // another in the log is a message a client can apply twice or not at all.
 func TestMessagePtsMatchesTheEventLog(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for message locking or unread state")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -189,6 +196,7 @@ func TestMessagePtsMatchesTheEventLog(t *testing.T) {
 // operation — a send writes the row and the event in one transaction — so the
 // unknown message here is one that was never written at all.
 func TestMessagePtsRefusesAnUnknownMessage(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for message locking or unread state")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

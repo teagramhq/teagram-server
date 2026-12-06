@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -116,6 +117,7 @@ func TestSendMessageCarriesFileIDOnBothSides(t *testing.T) {
 }
 
 func TestSendMessageRandomIDDedup(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -150,6 +152,7 @@ func TestSendMessageRandomIDDedup(t *testing.T) {
 }
 
 func TestSendMessageRejectsReplyOutsideDestinationDialogBeforeWrites(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -213,6 +216,7 @@ func TestSendMessageRejectsReplyOutsideDestinationDialogBeforeWrites(t *testing.
 }
 
 func TestSendMessageDoesNotReplyToDeletedRecipientTargetCopy(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -284,6 +288,7 @@ func TestSendSelfMessageCanReplyWithinSavedDialog(t *testing.T) {
 }
 
 func TestSendMessageRetryKeepsValidatedReplyAfterTargetDeletion(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -378,6 +383,7 @@ func TestHistoryPaging(t *testing.T) {
 }
 
 func TestHistoryWithOffsetKeepsOwnerAndDeletedFilters(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to seed deleted history rows")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -432,6 +438,7 @@ func TestHistoryWithOffsetKeepsOwnerAndDeletedFilters(t *testing.T) {
 }
 
 func TestHistoryWithDateNegativeAddOffsetShiftsAcrossDateAnchor(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for message history fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -471,6 +478,7 @@ func TestHistoryWithDateNegativeAddOffsetShiftsAcrossDateAnchor(t *testing.T) {
 }
 
 func TestEditMessageBothSides(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -520,6 +528,7 @@ func TestEditMessageBothSides(t *testing.T) {
 }
 
 func TestDeleteMessagesBothSides(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -563,6 +572,7 @@ func TestDeleteMessagesBothSides(t *testing.T) {
 // is soft-deleted and the caller's pts bumped, and nothing touches the peer's
 // row, pts or event log.
 func TestDeleteMessagesOneSided(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

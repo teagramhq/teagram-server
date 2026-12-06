@@ -9,10 +9,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestChannelPostSummarySchemaIsInstalled(t *testing.T) {
+	pgtest.SkipSQLite(t, "checks Postgres-only channel summary schema metadata")
 	t.Parallel()
 	s := open(t)
 
@@ -26,6 +28,7 @@ func TestChannelPostSummarySchemaIsInstalled(t *testing.T) {
 }
 
 func TestChannelPostSummaryInitializationCountsExactSuffixes(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -124,6 +127,7 @@ func TestChannelPostSummaryInitializationCountsExactSuffixes(t *testing.T) {
 }
 
 func TestChannelPostSummaryTriggersMaintainMutationsAndFailClosed(t *testing.T) {
+	pgtest.SkipSQLite(t, "installs PostgreSQL triggers and checks trigger rollback behavior")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -299,6 +303,7 @@ func TestChannelPostSummaryTriggersMaintainMutationsAndFailClosed(t *testing.T) 
 }
 
 func TestChannelPostSummaryInitializationAndSourceMutationsSerialize(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row-lock serialization for summary initialization")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

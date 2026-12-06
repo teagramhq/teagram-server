@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/teagramhq/teagram-server/internal/demo"
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -154,6 +155,7 @@ func TestPostChannelStickerRetryRequiresSameDocumentID(t *testing.T) {
 }
 
 func TestPostChannelStickerRespectsSendDocsBanOutsideDemoGeneral(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -179,6 +181,7 @@ func TestPostChannelStickerRespectsSendDocsBanOutsideDemoGeneral(t *testing.T) {
 }
 
 func TestPostDemoGeneralStickerAllowedWhenDefaultBansDocuments(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -584,6 +587,7 @@ func TestPostChannelMessageAsBroadcastNeedsAdmin(t *testing.T) {
 }
 
 func TestPostChannelMessageAsMegagroupAdmitsMembers(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	creator := mustUser(t, s, "+15551260711")
@@ -623,6 +627,7 @@ func TestPostChannelMessageAsRejectsBanned(t *testing.T) {
 }
 
 func TestPostChannelMessageAsAllowsLapsedBan(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -640,6 +645,7 @@ func TestPostChannelMessageAsAllowsLapsedBan(t *testing.T) {
 }
 
 func TestPostChannelMessageAsRejectsPermanentBan(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

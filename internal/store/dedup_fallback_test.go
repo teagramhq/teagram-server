@@ -122,6 +122,7 @@ func hasAttrs(t *testing.T, rec map[string]any, want map[string]any) {
 // none. It stays the outcome on purpose (the reused id can carry a real send),
 // and the record is what makes it findable.
 func TestChatDedupFallbackToCurrentPtsIsLogged(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for message locking or unread state")
 	t.Parallel()
 	ctx := context.Background()
 	s, sink := openLogged(t)
@@ -174,6 +175,7 @@ func TestChatDedupFallbackToCurrentPtsIsLogged(t *testing.T) {
 // that value today and only a comment says so, which is exactly why the branch
 // has to announce itself rather than rely on the value staying unread.
 func TestOneToOneDedupMirrorFallbackToCurrentPtsIsLogged(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for message locking or unread state")
 	t.Parallel()
 	ctx := context.Background()
 	s, sink := openLogged(t)
@@ -222,6 +224,7 @@ func TestOneToOneDedupMirrorFallbackToCurrentPtsIsLogged(t *testing.T) {
 // empty. Without this, a record that fired on every resend would still pass the
 // two tests above.
 func TestNoFallbackLoggedOnAnOrdinaryResend(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for message locking or unread state")
 	t.Parallel()
 	ctx := context.Background()
 	s, sink := openLogged(t)
@@ -254,6 +257,7 @@ func TestNoFallbackLoggedOnAnOrdinaryResend(t *testing.T) {
 // entry, and one who has since left still holds theirs. The API turns this map
 // into the retry reply's Users, so it decides membership of that reply too.
 func TestChatDedupPtsFollowTheSendTimeRecipients(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for message locking or unread state")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

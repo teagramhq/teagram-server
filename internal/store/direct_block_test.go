@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -38,6 +40,7 @@ func assertWithheld(t *testing.T, s *store.Store, m store.Message) {
 }
 
 func TestDirectSendsWithheldFromRecipientWhoBlockedSender(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	s := f.s
@@ -119,6 +122,7 @@ func TestDirectSendsWithheldFromRecipientWhoBlockedSender(t *testing.T) {
 }
 
 func TestDirectSendsRefusedWhenSenderBlockedRecipient(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
 	t.Parallel()
 	for _, mutual := range []bool{false, true} {
 		t.Run(map[bool]string{false: "sender block", true: "mutual block"}[mutual], func(t *testing.T) {
@@ -169,6 +173,7 @@ func TestDirectSendsRefusedWhenSenderBlockedRecipient(t *testing.T) {
 }
 
 func TestSendSelfUnaffectedByBlocks(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
 	t.Parallel()
 	s := open(t)
 	a, b := mustUser(t, s, "+15551862301"), mustUser(t, s, "+15551862302")
@@ -180,6 +185,7 @@ func TestSendSelfUnaffectedByBlocks(t *testing.T) {
 }
 
 func TestWithheldSendStaysWithheldAcrossUnblock(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -217,6 +223,7 @@ func TestWithheldSendStaysWithheldAcrossUnblock(t *testing.T) {
 }
 
 func TestResendKeepsAnswerAfterSenderBlocksRecipient(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -249,6 +256,7 @@ func TestResendKeepsAnswerAfterSenderBlocksRecipient(t *testing.T) {
 }
 
 func TestWithheldMessageFollowUpsReachOnlySender(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -293,6 +301,7 @@ func TestWithheldMessageFollowUpsReachOnlySender(t *testing.T) {
 }
 
 func TestWithheldPollVoteAndCloseReachOnlySender(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

@@ -40,7 +40,7 @@ type AdvanceChatReadInboxRow struct {
 // AdvanceChatReadInbox leaves the chat's outbox marker alone even when its id
 // numerically equals the reader's user id.
 func (q *Queries) AdvanceChatReadInbox(ctx context.Context, arg AdvanceChatReadInboxParams) (AdvanceChatReadInboxRow, error) {
-	row := q.db.QueryRowContext(ctx, advanceChatReadInbox,
+	row := q.WriteQueryRowContext(ctx, advanceChatReadInbox,
 		arg.MaxID,
 		arg.OwnerID,
 		arg.PeerType,
@@ -93,7 +93,7 @@ type AdvanceReadInboxRow struct {
 // only when the marker advances. A stale/equal read is a no-op for unread
 // state and should not scan the conversation.
 func (q *Queries) AdvanceReadInbox(ctx context.Context, arg AdvanceReadInboxParams) (AdvanceReadInboxRow, error) {
-	row := q.db.QueryRowContext(ctx, advanceReadInbox,
+	row := q.WriteQueryRowContext(ctx, advanceReadInbox,
 		arg.MaxID,
 		arg.OwnerID,
 		arg.PeerType,

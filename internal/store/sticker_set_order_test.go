@@ -63,6 +63,7 @@ func reorderedStickerSetIDs(sets []store.ReorderedStickerSet) []int64 {
 }
 
 func TestReorderInstalledStickerSetsPlacesListedSetsFirst(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query SetInstalledStickerSetPositions")
 	t.Parallel()
 	ctx := context.Background()
 	s := openStickerOrderStore(t)
@@ -90,6 +91,7 @@ func TestReorderInstalledStickerSetsPlacesListedSetsFirst(t *testing.T) {
 }
 
 func TestReorderInstalledStickerSetsIsPerOwner(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query SetInstalledStickerSetPositions")
 	t.Parallel()
 	ctx := context.Background()
 	s := openStickerOrderStore(t)
@@ -113,6 +115,7 @@ func TestReorderInstalledStickerSetsIsPerOwner(t *testing.T) {
 }
 
 func TestInstallAndUninstallAfterReorderKeepRelativeOrder(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query SetInstalledStickerSetPositions")
 	t.Parallel()
 	ctx := context.Background()
 	s := openStickerOrderStore(t)
@@ -139,6 +142,7 @@ func TestInstallAndUninstallAfterReorderKeepRelativeOrder(t *testing.T) {
 }
 
 func TestReorderInstalledStickerSetsWithoutInstalledSetsIsEmpty(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query SetInstalledStickerSetPositions")
 	t.Parallel()
 	ctx := context.Background()
 	s := openStickerOrderStore(t)
@@ -156,6 +160,7 @@ func TestReorderInstalledStickerSetsWithoutInstalledSetsIsEmpty(t *testing.T) {
 }
 
 func TestStickerSetOrderNotificationUsesLatestOrderWhenCallbacksReverse(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query SetInstalledStickerSetPositions")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -51,6 +53,7 @@ func assertService(t *testing.T, s *store.Store, ownerID, localID int64, fanoutI
 }
 
 func TestAddChatUserAnnouncesToEveryMemberIncludingTheNewOne(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -91,6 +94,7 @@ func TestAddChatUserAnnouncesToEveryMemberIncludingTheNewOne(t *testing.T) {
 }
 
 func TestAddChatUserAlreadyMemberChangesNothing(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -122,6 +126,7 @@ func TestAddChatUserAlreadyMemberChangesNothing(t *testing.T) {
 }
 
 func TestAddChatUserAtCapRejectsAndWritesNothing(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -151,6 +156,7 @@ func TestAddChatUserAtCapRejectsAndWritesNothing(t *testing.T) {
 }
 
 func TestRemoveChatUserAnnouncesToTheRemovedUser(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -195,6 +201,7 @@ func TestRemoveChatUserAnnouncesToTheRemovedUser(t *testing.T) {
 }
 
 func TestRemoveChatUserNotAMemberChangesNothing(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -224,6 +231,7 @@ func TestRemoveChatUserNotAMemberChangesNothing(t *testing.T) {
 }
 
 func TestRemoveChatUserRequiresCreatorForOtherMembers(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -256,6 +264,7 @@ func TestRemoveChatUserRequiresCreatorForOtherMembers(t *testing.T) {
 }
 
 func TestRemoveChatUserCannotRemoveCreator(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -289,6 +298,7 @@ func TestRemoveChatUserCannotRemoveCreator(t *testing.T) {
 }
 
 func TestRemoveChatUserAllowsMemberSelfLeaveButNotCreatorSelfLeave(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -316,6 +326,7 @@ func TestRemoveChatUserAllowsMemberSelfLeaveButNotCreatorSelfLeave(t *testing.T)
 // TestRemoveChatUserSelfLeave is the F4 exception: the announcement's sender is
 // no longer a member by the time the fan-out runs, and it must still be written.
 func TestRemoveChatUserSelfLeave(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -342,6 +353,7 @@ func TestRemoveChatUserSelfLeave(t *testing.T) {
 }
 
 func TestSetChatTitleAnnouncesToEveryMember(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -372,6 +384,7 @@ func TestSetChatTitleAnnouncesToEveryMember(t *testing.T) {
 }
 
 func TestSetChatAboutStoresAndClearsWithoutPTS(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -419,6 +432,7 @@ func TestSetChatAboutStoresAndClearsWithoutPTS(t *testing.T) {
 }
 
 func TestSetChatTitleRejectsRestrictedMember(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -455,6 +469,7 @@ func TestSetChatTitleRejectsRestrictedMember(t *testing.T) {
 }
 
 func TestSetChatAboutRejectsRestrictedMember(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -485,6 +500,7 @@ func TestSetChatAboutRejectsRestrictedMember(t *testing.T) {
 // under the chats row lock. It is the only membership check these three get,
 // because fanOut skips the sender check for a non-zero Action.
 func TestChatMutationsRejectNonMemberCaller(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -543,6 +559,7 @@ func TestChatMutationsRejectNonMemberCaller(t *testing.T) {
 // ErrNotMember. The three run concurrently because they must not serialise on
 // one another either.
 func TestChatMutationsRejectNonMemberBeforeTheRowLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -578,6 +595,7 @@ func TestChatMutationsRejectNonMemberBeforeTheRowLock(t *testing.T) {
 }
 
 func TestDeleteChatRejectsOutsiderBeforeTheRowLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -600,6 +618,7 @@ func TestDeleteChatRejectsOutsiderBeforeTheRowLock(t *testing.T) {
 }
 
 func TestChatMutationAuthorityRefusalDoesNotTakeOwnerLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -668,6 +687,7 @@ func TestChatMutationAuthorityRefusalDoesNotTakeOwnerLock(t *testing.T) {
 // after a rejected one neither is — and structurally, by there being no commit
 // between the mutation and the fan-out in either method.
 func TestChatMutationsCommitMembershipWithTheirAnnouncement(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -707,6 +727,7 @@ func TestChatMutationsCommitMembershipWithTheirAnnouncement(t *testing.T) {
 }
 
 func TestCreateChatDedupesMembers(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -747,6 +768,7 @@ func TestCreateChatDedupesMembers(t *testing.T) {
 }
 
 func TestChatByID(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -769,6 +791,7 @@ func TestChatByID(t *testing.T) {
 }
 
 func TestIsMember(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -807,6 +830,7 @@ func TestIsMember(t *testing.T) {
 }
 
 func TestParticipantsAscending(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -837,6 +861,7 @@ func TestParticipantsAscending(t *testing.T) {
 }
 
 func TestChatsForUser(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -880,6 +905,7 @@ func TestChatsForUser(t *testing.T) {
 }
 
 func TestCreateChatRejectsOversizeAndWritesNothing(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -927,6 +953,7 @@ func TestCreateChatRejectsOversizeAndWritesNothing(t *testing.T) {
 }
 
 func TestSetChatPinnedMessageRejectsDeletedMessage(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -960,6 +987,7 @@ func TestSetChatPinnedMessageRejectsDeletedMessage(t *testing.T) {
 }
 
 func TestSetChatPinnedMessageRejectsWrongPeerMessage(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

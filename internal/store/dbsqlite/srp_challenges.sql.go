@@ -30,7 +30,7 @@ type ConsumeSRPChallengeRow struct {
 }
 
 func (q *Queries) ConsumeSRPChallenge(ctx context.Context, arg ConsumeSRPChallengeParams) (ConsumeSRPChallengeRow, error) {
-	row := q.db.QueryRowContext(ctx, consumeSRPChallenge, arg.SrpID, arg.AuthKeyID)
+	row := q.WriteQueryRowContext(ctx, consumeSRPChallenge, arg.SrpID, arg.AuthKeyID)
 	var i ConsumeSRPChallengeRow
 	err := row.Scan(&i.UserID, &i.BSecret, &i.BPublic)
 	return i, err
