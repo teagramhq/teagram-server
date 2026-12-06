@@ -24,6 +24,7 @@ kubectl_retry_deadline=0
 apply_started=false
 declare -A baseline_revisions=()
 declare -A baseline_statefulset_hashes=()
+declare -A baseline_revision_names=()
 declare -A baseline_templates=()
 declare -A baseline_replicas=()
 readonly controllers=(
@@ -104,6 +105,38 @@ controller_revision() {
     kubectl get "$resource" --namespace "$namespace" \
       --output 'jsonpath={.metadata.annotations.deployment\.kubernetes\.io/revision}'
   fi
+}
+
+deployment_revision_name() {
+  local resource="$1" revision="$2" name replicasets_json
+  name="${resource#deployment/}"
+  replicasets_json="$(kubectl get replicasets --namespace "$namespace" --output json)" || return 1
+  jq --raw-output --exit-status --arg name "$name" --arg revision "$revision" '
+    [.items[]?
+      | select(any(.metadata.ownerReferences[]?;
+          .kind == "Deployment" and .name == $name and .controller == true))
+      | select(.metadata.annotations["deployment.kubernetes.io/revision"] == $revision)
+      | .metadata.labels["pod-template-hash"]
+      | select(strings | length > 0)]
+    | unique
+    | if length == 1 then .[0] else error("expected one baseline ReplicaSet hash") end
+  ' <<< "$replicasets_json"
+}
+
+deployment_revision_for_hash() {
+  local resource="$1" revision_name="$2" name replicasets_json
+  name="${resource#deployment/}"
+  replicasets_json="$(kubectl get replicasets --namespace "$namespace" --output json)" || return 1
+  jq --raw-output --exit-status --arg name "$name" --arg hash "$revision_name" '
+    [.items[]?
+      | select(any(.metadata.ownerReferences[]?;
+          .kind == "Deployment" and .name == $name and .controller == true))
+      | select(.metadata.labels["pod-template-hash"] == $hash)
+      | .metadata.annotations["deployment.kubernetes.io/revision"]
+      | select(strings | test("^[1-9][0-9]*$"))]
+    | unique
+    | if length == 1 then .[0] else error("expected one ReplicaSet revision for baseline hash") end
+  ' <<< "$replicasets_json"
 }
 
 controller_template() {
@@ -402,10 +435,10 @@ delete_stale_statefulset_pods() {
 
 log_rollback_failure() {
   local resource="$1" revision="${2:-unknown}" replicas="${3:-unknown}"
-  local reason="$4" detail="${5:-}" revision_name="${baseline_statefulset_hashes[$1]:-}"
+  local reason="$4" detail="${5:-}" revision_name="${baseline_revision_names[$1]:-unknown}"
   printf 'rollback=failed resource=%s revision=%s replicas=%s' \
     "$resource" "$revision" "$replicas" >&2
-  [[ -n "$revision_name" ]] && printf ' revision_name=%s' "$revision_name" >&2
+  printf ' revision_name=%s' "$revision_name" >&2
   printf ' reason=%s' "$reason" >&2
   [[ -n "$detail" ]] && printf ' %s' "$detail" >&2
   printf '\n' >&2
@@ -414,10 +447,16 @@ log_rollback_failure() {
 rollback() {
   local status=$? resource kind baseline baseline_template current_template
   local baseline_count current_count controller_index
-  local restored_template restored_replicas rollback_failed=0
+  local restored_template restored_replicas rollback_revision rollback_failed=0
   trap - EXIT
   if ((status != 0)) && [[ "$apply_started" == true ]]; then
     printf 'deploy=failed sha=%s; restoring previous workload revisions\n' "$revision" >&2
+    for resource in "${controllers[@]}"; do
+      printf 'rollback=baseline resource=%s revision=%s revision_name=%s replicas=%s\n' \
+        "$resource" "${baseline_revisions[$resource]:-unknown}" \
+        "${baseline_revision_names[$resource]:-unknown}" \
+        "${baseline_replicas[$resource]:-unknown}" >&2
+    done
     for ((controller_index = ${#controllers[@]} - 1; controller_index >= 0; controller_index--)); do
       kubectl_retry_deadline=$((SECONDS + kubectl_api_retry_timeout_seconds))
       resource="${controllers[$controller_index]}"
@@ -458,11 +497,27 @@ rollback() {
         continue
       fi
       if [[ "$current_template" != "$baseline_template" ]]; then
+        if [[ "$kind" == deployment ]]; then
+          if ! rollback_revision="$(deployment_revision_for_hash \
+            "$resource" "${baseline_revision_names[$resource]:-}")"; then
+            log_rollback_failure "$resource" "$baseline" "$baseline_count" \
+              baseline-replicaset-unreadable
+            rollback_failed=1
+            continue
+          fi
+        else
+          rollback_revision="$baseline"
+        fi
         if ! kubectl rollout undo "$resource" --namespace "$namespace" \
-          --to-revision="$baseline"; then
-          log_rollback_failure "$resource" "$baseline" "$baseline_count" undo-failed
-          rollback_failed=1
-          continue
+          --to-revision="$rollback_revision"; then
+          if ! restored_template="$(controller_template "$resource" 2>/dev/null)" ||
+            [[ "$restored_template" != "$baseline_template" ]]; then
+            log_rollback_failure "$resource" "$baseline" "$baseline_count" undo-failed
+            rollback_failed=1
+            continue
+          fi
+          printf 'rollback=undo-confirmed resource=%s revision=%s revision_name=%s\n' \
+            "$resource" "$baseline" "${baseline_revision_names[$resource]:-unknown}" >&2
         fi
       fi
       if [[ "$current_count" != "$baseline_count" ]] &&
@@ -509,7 +564,7 @@ rollback() {
     if ((rollback_failed != 0)); then
       printf '::error::automatic rollback did not restore every changed controller\n' >&2
       printf '%s\n' \
-        'manual-recovery=use alpha-local instructions in deploy/k8s/README.md for every rollback=failed resource and revision' >&2
+        'manual-recovery=use alpha-local instructions in deploy/k8s/README.md with rollback=baseline lines for controllers needing repair' >&2
     fi
   fi
   exit "$status"
@@ -540,6 +595,7 @@ for resource in "${controllers[@]}"; do
       exit 1
     }
     baseline_statefulset_hashes["$resource"]="$baseline_hash"
+    baseline_revision_names["$resource"]="$baseline_hash"
   fi
   if ! baseline_template="$(controller_template "$resource")"; then
     printf 'deploy-release: no stable prior template for %s\n' "$resource" >&2
@@ -552,6 +608,14 @@ for resource in "${controllers[@]}"; do
     exit 1
   }
   baseline_revisions["$resource"]="$baseline"
+  if [[ "$kind" == deployment ]]; then
+    if ! baseline_revision_name="$(deployment_revision_name "$resource" "$baseline")"; then
+      printf 'deploy-release: no stable prior ReplicaSet for %s revision %s\n' \
+        "$resource" "$baseline" >&2
+      exit 1
+    fi
+    baseline_revision_names["$resource"]="$baseline_revision_name"
+  fi
 done
 
 prepare_failed_job_retry "$migration_job"

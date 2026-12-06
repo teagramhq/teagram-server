@@ -648,35 +648,34 @@ without registering a tailnet device.
 If the production Deploy runner reports `rollback=failed` or
 `rollback=unavailable`, do not redispatch. Stop and give the Deploy run link to
 the Steward. The Steward can use alpha's local K3s API; this path does not
-depend on Tailscale. Copy the block below once per `rollback=failed` marker and
-fill its values from that marker. For a StatefulSet, also set `REVISION_NAME`
-from its `revision_name` field. Restore the other controllers first and
-`statefulset/tailscale-proxy` last, matching the runner's rollback order. Do not
-guess a value when a marker says `unknown`.
+depend on Tailscale. At the start of rollback the runner prints one
+`rollback=baseline` line for every controller, with its numeric `revision`,
+stable `revision_name`, and `replicas`. Use those lines even if the runner is
+terminated before it can print a `rollback=failed` line. Copy the block below
+once per baseline line, using its `resource`, `revision_name`, and `replicas`;
+the numeric revision is informational because Kubernetes can renumber history
+after an undo. Restore the other controllers first and
+`statefulset/tailscale-proxy` last, matching the runner's rollback order. Do
+not guess a value when a marker says `unknown`.
 
 ```sh
-# Fill these from one rollback=failed marker before running this block.
+set -euo pipefail
+# Fill these from one rollback=baseline marker before running this block.
 RESOURCE=''
-REVISION=''
 REVISION_NAME=''
 REPLICAS=''
-: "${RESOURCE:?set from the rollback=failed marker}" || exit 1
-: "${REVISION:?set from the rollback=failed marker}" || exit 1
-: "${REPLICAS:?set from the rollback=failed marker}" || exit 1
+: "${RESOURCE:?set from the rollback=baseline marker}" || exit 1
+: "${REVISION_NAME:?set from the rollback=baseline marker}" || exit 1
+: "${REPLICAS:?set from the rollback=baseline marker}" || exit 1
 case "$RESOURCE" in
   statefulset/tailscale-proxy|statefulset/postgres|statefulset/rustfs|\
   statefulset/teagramd|deployment/linklanding|deployment/linkselector|\
   deployment/cloudflared) ;;
   *) printf 'Unknown rollback resource: %s\n' "$RESOURCE" >&2; exit 1 ;;
 esac
-case "$RESOURCE" in
-  statefulset/*)
-    : "${REVISION_NAME:?set from the revision_name marker field}" || exit 1
-    ;;
-esac
-case "$REVISION:$REPLICAS" in
-  *[!0-9:]*|*:*:*)
-    printf 'Revision and replicas must be numeric marker values\n' >&2
+case "$REPLICAS" in
+  ''|*[!0-9]*)
+    printf 'Replicas must be a numeric marker value\n' >&2
     exit 1
     ;;
 esac
@@ -710,8 +709,54 @@ case "$RESOURCE" in
     fi
     ;;
   deployment/*)
-    sudo incus exec teagram-k3s -- k3s kubectl rollout undo "$RESOURCE" \
-      --to-revision="$REVISION" --namespace teagram || exit 1
+    DEPLOYMENT_NAME="${RESOURCE#deployment/}"
+    if ! BASELINE_REPLICASET_JSON="$(sudo incus exec teagram-k3s -- k3s kubectl \
+      get replicasets --namespace teagram --output json | \
+      jq -ce --arg name "$DEPLOYMENT_NAME" --arg hash "$REVISION_NAME" '
+        [.items[]?
+          | select(any(.metadata.ownerReferences[]?;
+              .kind == "Deployment" and .name == $name and .controller == true))
+          | select(.metadata.labels["pod-template-hash"] == $hash)]
+        | if length == 1 then .[0] else error("expected one baseline ReplicaSet") end
+      ')"; then
+      printf 'Could not find baseline ReplicaSet %s for %s; stop recovery\n' \
+        "$REVISION_NAME" "$RESOURCE" >&2
+      exit 1
+    fi
+    if ! BASELINE_TEMPLATE="$(printf '%s\n' "$BASELINE_REPLICASET_JSON" | \
+      jq --compact-output --sort-keys --exit-status '
+        .spec.template | select(type == "object")
+        | if (.metadata.labels | type) == "object"
+          then .metadata.labels |= del(.["pod-template-hash"])
+          else .
+          end
+      ')" ||
+      ! CURRENT_TEMPLATE="$(sudo incus exec teagram-k3s -- k3s kubectl \
+        get "$RESOURCE" --namespace teagram --output json | \
+        jq --compact-output --sort-keys --exit-status '
+          .spec.template | select(type == "object")
+          | if (.metadata.labels | type) == "object"
+            then .metadata.labels |= del(.["pod-template-hash"])
+            else .
+            end
+        ')"; then
+      printf 'Could not compare the baseline template for %s; stop recovery\n' \
+        "$RESOURCE" >&2
+      exit 1
+    fi
+    if [ "$CURRENT_TEMPLATE" != "$BASELINE_TEMPLATE" ]; then
+      if ! CURRENT_REVISION="$(printf '%s\n' "$BASELINE_REPLICASET_JSON" | \
+        jq -er '
+          .metadata.annotations["deployment.kubernetes.io/revision"]
+          | select(strings | test("^[1-9][0-9]*$"))
+        ')"; then
+        printf 'Could not read the current revision for baseline ReplicaSet %s; stop recovery\n' \
+          "$REVISION_NAME" >&2
+        exit 1
+      fi
+      sudo incus exec teagram-k3s -- k3s kubectl rollout undo "$RESOURCE" \
+        --to-revision="$CURRENT_REVISION" --namespace teagram || exit 1
+    fi
     ;;
 esac
 sudo incus exec teagram-k3s -- k3s kubectl scale "$RESOURCE" \

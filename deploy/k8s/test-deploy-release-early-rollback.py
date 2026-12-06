@@ -139,6 +139,40 @@ def mock_kubectl() -> int:
         if resource == "pod" and len(args) >= 3:
             resource = f"pod/{args[2]}"
         output = args[args.index("--output") + 1] if "--output" in args else ""
+        if resource == "replicasets" and output == "json":
+            items = []
+            for deployment_resource in CONTROLLERS:
+                if not deployment_resource.startswith("deployment/"):
+                    continue
+                name = deployment_resource.removeprefix("deployment/")
+                revision = "1"
+                if (
+                    os.environ["DEPLOY_RELEASE_TEST_CASE"] == "lost-deployment-undo-response"
+                    and state["applied"]
+                    and deployment_resource == "deployment/linklanding"
+                ):
+                    revision = "7"
+                items.append(
+                    {
+                        "metadata": {
+                            "name": f"{name}-{name}-baseline-hash",
+                            "labels": {"pod-template-hash": f"{name}-baseline-hash"},
+                            "annotations": {
+                                "deployment.kubernetes.io/revision": revision
+                            },
+                            "ownerReferences": [
+                                {
+                                    "kind": "Deployment",
+                                    "name": name,
+                                    "controller": True,
+                                }
+                            ],
+                        },
+                        "spec": {"template": state["baseline_templates"][deployment_resource]},
+                    }
+                )
+            print(json.dumps({"items": items}))
+            return 0
         if (
             os.environ["DEPLOY_RELEASE_TEST_CASE"] == "expired-retry-window"
             and state["applied"]
@@ -423,9 +457,24 @@ def mock_kubectl() -> int:
                     file=sys.stderr,
                 )
                 return 1
-            if resource not in state["templates"] or "--to-revision=1" not in args:
+            expected_revision = (
+                "7"
+                if os.environ["DEPLOY_RELEASE_TEST_CASE"] == "lost-deployment-undo-response"
+                and resource == "deployment/linklanding"
+                else "1"
+            )
+            if resource not in state["templates"] or f"--to-revision={expected_revision}" not in args:
                 print("mock kubectl: unexpected rollback target", file=sys.stderr)
                 return 2
+            if resource.startswith("deployment/"):
+                record(f"rollout-undo-target resource={resource} revision={expected_revision}")
+            if (
+                os.environ["DEPLOY_RELEASE_TEST_CASE"] == "lost-deployment-undo-response"
+                and resource == "deployment/linklanding"
+                and state["deployment_undo_applied"]
+            ):
+                print("error: unable to find specified revision", file=sys.stderr)
+                return 1
             if os.environ["DEPLOY_RELEASE_TEST_CASE"] == "rollback-deadline-resets":
                 delay = 1.05
                 state["rollback_undo_elapsed_seconds"] += delay
@@ -434,7 +483,15 @@ def mock_kubectl() -> int:
             state["templates"][resource] = state["baseline_templates"][resource]
             if resource in state["baseline_update_revisions"]:
                 state["update_revisions"][resource] = state["baseline_update_revisions"][resource]
-            record(f"undo resource={resource} revision=1")
+            record(f"undo resource={resource} revision={expected_revision}")
+            if (
+                os.environ["DEPLOY_RELEASE_TEST_CASE"] == "lost-deployment-undo-response"
+                and resource == "deployment/linklanding"
+            ):
+                state["deployment_undo_applied"] = True
+                save()
+                print("Unable to connect to the server: connection reset by peer", file=sys.stderr)
+                return 1
             if resource == "statefulset/tailscale-proxy" and \
                 os.environ["DEPLOY_RELEASE_TEST_CASE"] == "proxy-api-recovery":
                 state["proxy_api_unavailable"] = True
@@ -670,6 +727,7 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         ),
         "rollback_api_deadline_elapsed": False,
         "rollback_undo_elapsed_seconds": 0.0,
+        "deployment_undo_applied": False,
         "slow_rollout_elapsed_seconds": 0,
         "slow_rollout_operation_timeout": "missing",
         "slow_rollout_request_timeout": "missing",
@@ -831,6 +889,13 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
                 failures.append("the retry did not retain the stale Pod UID precondition")
             if final_state["proxy_pod_uid"] != "proxy-replacement-uid":
                 failures.append("the healthy replacement proxy Pod was deleted")
+        if case == "lost-deployment-undo-response":
+            if not final_state["deployment_undo_applied"]:
+                failures.append("the Deployment undo did not apply before its response was lost")
+            if "rollout-undo-target resource=deployment/linklanding revision=7" not in log:
+                failures.append("rollback did not resolve the Deployment baseline by ReplicaSet hash")
+            if "rollback=undo-confirmed resource=deployment/linklanding revision=1 revision_name=linklanding-baseline-hash" not in result.stdout:
+                failures.append("rollback did not recognize the already-restored Deployment template")
         if case == "stalled-job-request":
             job_requests = [
                 line
@@ -888,6 +953,19 @@ def run_case(case: str, failed_resource: str | None, failure_phase: str,
         expected_rollbacks = set(failed_templates) | set(failed_replicas)
         if not expected_success and failure_phase != "unstable":
             expected_rollbacks.add("statefulset/tailscale-proxy")
+            for resource in CONTROLLERS:
+                name = resource.split("/", maxsplit=1)[1]
+                revision_name = (
+                    state["baseline_update_revisions"][resource]
+                    if resource.startswith("statefulset/")
+                    else f"{name}-baseline-hash"
+                )
+                marker = (
+                    f"rollback=baseline resource={resource} revision=1 "
+                    f"revision_name={revision_name} replicas=1"
+                )
+                if marker not in result.stdout:
+                    failures.append(f"the early rollback baseline was not logged for {resource}")
         if case == "expired-retry-window":
             for resource in CONTROLLERS:
                 marker = f"rollback=failed resource={resource} revision="
@@ -1012,6 +1090,7 @@ def main() -> int:
          None, "db-migrations-newfixture"),
         ("lost-proxy-delete-response", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),
+        ("lost-deployment-undo-response", "deployment/linklanding", "wait", None, None),
         ("stalled-job-request", None, "stalled-job-request", None, None),
         ("stalled-rollback-request", None, "job-failed", None, None,
          None, "db-migrations-newfixture"),

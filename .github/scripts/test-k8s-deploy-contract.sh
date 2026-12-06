@@ -476,8 +476,13 @@ grep --fixed-strings --quiet '"$1" >&3' deploy/k8s/deploy-release.sh ||
 grep --fixed-strings --quiet \
   'rollback=failed resource=%s revision=%s replicas=%s' deploy/k8s/deploy-release.sh ||
   fail 'rollback failures must include their baseline revision and replica count for alpha recovery'
+grep --fixed-strings --quiet \
+  'rollback=baseline resource=%s revision=%s revision_name=%s replicas=%s' deploy/k8s/deploy-release.sh ||
+  fail 'rollback must log every controller baseline before recovery can time out'
 grep --fixed-strings --quiet 'revision_name=%s' deploy/k8s/deploy-release.sh ||
-  fail 'StatefulSet rollback failures must include their stable ControllerRevision name'
+  fail 'rollback markers must include a stable StatefulSet or ReplicaSet name'
+grep --fixed-strings --quiet 'deployment_revision_for_hash' deploy/k8s/deploy-release.sh ||
+  fail 'Deployment rollback must resolve the current revision from its stable ReplicaSet hash'
 grep --fixed-strings --quiet 'controller-revision-hash"] == $revision' deploy/k8s/deploy-release.sh ||
   fail 'the Tailscale proxy verification must reject a pod on the old StatefulSet revision'
 grep --fixed-strings --quiet 'containerStatuses[]?; .name == "tailscale" and .ready == true' deploy/k8s/deploy-release.sh ||
@@ -517,10 +522,14 @@ if ! grep --fixed-strings --quiet 'sudo incus exec --disable-stdin teagram-k3s -
 fi
 grep --fixed-strings --quiet 'Pod delete failed; Pod %s is unchanged; stop recovery' deploy/k8s/README.md ||
   fail 'alpha-local recovery must distinguish a failed delete of the unchanged Pod'
-if ! grep --fixed-strings --quiet 'Copy the block below once per `rollback=failed` marker' deploy/k8s/README.md ||
-   ! grep --fixed-strings --quiet ': "${REVISION:?set from the rollback=failed marker}" || exit 1' deploy/k8s/README.md ||
-   ! grep --fixed-strings --quiet ': "${REPLICAS:?set from the rollback=failed marker}" || exit 1' deploy/k8s/README.md ||
-   ! grep --fixed-strings --quiet 'kubectl scale "$RESOURCE"' deploy/k8s/README.md; then
+if ! grep --fixed-strings --quiet 'Copy the block below' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'rollback=baseline' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet ': "${REVISION_NAME:?set from the rollback=baseline marker}" || exit 1' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet ': "${REPLICAS:?set from the rollback=baseline marker}" || exit 1' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'kubectl scale "$RESOURCE"' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'deployment.kubernetes.io/revision' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'pod-template-hash"] == $hash' deploy/k8s/README.md ||
+   ! grep --fixed-strings --quiet 'del(.["pod-template-hash"])' deploy/k8s/README.md; then
   fail 'alpha-local recovery must restore every controller reported as failed'
 fi
 grep --fixed-strings --quiet 'Bot API clients must keep the write side open' deploy/k8s/README.md ||
