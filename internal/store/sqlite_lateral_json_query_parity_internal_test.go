@@ -14,7 +14,7 @@ import (
 )
 
 func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
-	pgtest.SkipSQLite(t, "compares SQLite LATERAL and JSON queries against Postgres")
+	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
 	ctx := context.Background()
 

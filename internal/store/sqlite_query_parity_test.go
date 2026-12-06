@@ -12,7 +12,7 @@ import (
 )
 
 func TestMediaErasureScanMatchesPostgres(t *testing.T) {
-	pgtest.SkipSQLite(t, "compares SQLite query results against Postgres")
+	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
 	ctx := context.Background()
 
@@ -83,7 +83,7 @@ func TestMediaErasureScanMatchesPostgres(t *testing.T) {
 }
 
 func TestHistoryWithDateMatchesPostgres(t *testing.T) {
-	pgtest.SkipSQLite(t, "compares SQLite query results against Postgres")
+	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
 	ctx := context.Background()
 
@@ -145,7 +145,7 @@ func TestHistoryWithDateMatchesPostgres(t *testing.T) {
 }
 
 func TestDialogsPaginationAndTopMessagesMatchPostgres(t *testing.T) {
-	pgtest.SkipSQLite(t, "compares SQLite dialog pages against Postgres")
+	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
 	ctx := context.Background()
 
@@ -241,7 +241,7 @@ func TestDialogsPaginationAndTopMessagesMatchPostgres(t *testing.T) {
 }
 
 func TestPendingAuthKeyQueriesMatchPostgres(t *testing.T) {
-	pgtest.SkipSQLite(t, "compares SQLite auth-key lease queries against Postgres")
+	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
 	ctx := context.Background()
 

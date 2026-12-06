@@ -11,7 +11,7 @@ import (
 )
 
 func TestDateFunctionQueriesMatchPostgres(t *testing.T) {
-	pgtest.SkipSQLite(t, "compares SQLite date queries against Postgres")
+	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
 	ctx := context.Background()
 

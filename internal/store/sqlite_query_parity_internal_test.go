@@ -12,7 +12,7 @@ import (
 )
 
 func TestChannelDialogQueriesMatchPostgres(t *testing.T) {
-	pgtest.SkipSQLite(t, "compares SQLite channel dialog queries against Postgres")
+	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
 	ctx := context.Background()
 
@@ -186,7 +186,7 @@ func TestChannelDialogQueriesMatchPostgres(t *testing.T) {
 }
 
 func TestChatReadReceiptQueriesMatchPostgres(t *testing.T) {
-	pgtest.SkipSQLite(t, "compares SQLite chat read receipt queries against Postgres")
+	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
 	ctx := context.Background()
 
