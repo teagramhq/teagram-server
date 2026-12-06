@@ -1,7 +1,10 @@
 package api_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"sort"
 	"strings"
@@ -9,9 +12,16 @@ import (
 	"time"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/exchange"
+	"github.com/gotd/td/mt"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/api"
+	"github.com/teagramhq/teagram-server/internal/blob"
+	"github.com/teagramhq/teagram-server/internal/config"
+	"github.com/teagramhq/teagram-server/internal/mtproto"
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 )
 
 func encodedUnhandledBody(t *testing.T, request bin.Encoder) *bin.Buffer {
@@ -27,6 +37,48 @@ func bodyForConstructor(id uint32) *bin.Buffer {
 	var body bin.Buffer
 	body.PutID(id)
 	return &body
+}
+
+func TestInlineWidgetMessageRemainsUnimplementedAtLayer233(t *testing.T) {
+	if tg.Layer != 233 {
+		t.Fatalf("gotd schema layer = %d, want layer 233", tg.Layer)
+	}
+	request := &tg.MessagesSetInlineBotResultsRequest{
+		QueryID: 1,
+		Results: []tg.InputBotInlineResultClass{&tg.InputBotInlineResult{
+			ID:   "widget-result",
+			Type: "article",
+			SendMessage: &tg.InputBotInlineMessageWidget{
+				Message: "must not be relayed",
+				HTML:    "<div>unsupported</div>",
+			},
+		}},
+	}
+	blobs, err := blob.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("blob store: %v", err)
+	}
+	key := unhandledGatedServeTestKey()
+	handler := api.New(nil, 2, api.DefaultConfig(2, "127.0.0.1", 0), slog.New(slog.DiscardHandler), false, 100<<20, blobs, 2<<30, pgtest.PeerDeriver(), pgtest.PhotoDeriver(), config.RateLimitsConfig{}, config.RegistrationClosed)
+	server := mtproto.New(exchange.PrivateKey{}, 2, &unhandledGatedServeKeyStore{key: key, userID: 1}, handler, nil)
+	requestID := int64(proto.NewMessageID(time.Now(), proto.MessageFromClient)) &^ 3
+	frame := unhandledGatedServeClientFrame(t, key, requestID, &tg.InvokeWithLayerRequest{Layer: 233, Query: request})
+	conn := &unhandledGatedServeFrameConn{frames: [][]byte{frame}}
+	if err := server.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
+		t.Fatalf("ServeConn = %v, want end of input", err)
+	}
+	replies := unhandledGatedServeReplies(t, conn.sent, key)
+	result := unhandledGatedServeResult(replies, requestID)
+	if result == nil {
+		t.Fatal("inline widget call received no RPC result")
+	}
+	var rpcError mt.RPCError
+	if err := rpcError.Decode(&bin.Buffer{Buf: result.Result}); err != nil {
+		t.Fatalf("decode inline widget RPC error: %v", err)
+	}
+	if rpcError.ErrorCode != 400 || rpcError.ErrorMessage != "INPUT_METHOD_INVALID" {
+		t.Fatalf("inline widget method returned %d %s, want 400 INPUT_METHOD_INVALID", rpcError.ErrorCode, rpcError.ErrorMessage)
+	}
 }
 
 func TestUnhandledLogsEachDistinctMethodDuringInterval(t *testing.T) {

@@ -83,8 +83,18 @@ func TestSessionCreatedIsOncePerAuthKeyAndSessionAcrossReconnects(t *testing.T) 
 	}
 
 	const sessionID = 42
-	if got := countCreated(servePing(key, sessionID)); got != 1 {
+	firstReplies := servePing(key, sessionID)
+	if got := countCreated(firstReplies); got != 1 {
 		t.Fatalf("first connection sent %d new_session_created frames, want 1", got)
+	}
+	var created mt.NewSessionCreated
+	for _, reply := range firstReplies {
+		if err := created.Decode(&bin.Buffer{Buf: reply}); err == nil {
+			break
+		}
+	}
+	if created.FirstMsgID != 1<<32 {
+		t.Fatalf("new_session_created.first_msg_id = %d, want first client msg_id %d", created.FirstMsgID, 1<<32)
 	}
 	if got := countCreated(servePing(key, sessionID)); got != 0 {
 		t.Fatalf("reconnect sent %d new_session_created frames for the known session, want 0", got)
@@ -102,6 +112,33 @@ func TestSessionCreatedIsOncePerAuthKeyAndSessionAcrossReconnects(t *testing.T) 
 	}
 	if got := countCreated(servePing(otherKey, sessionID)); got != 1 {
 		t.Fatalf("different auth key sent %d new_session_created frames, want 1", got)
+	}
+}
+
+func TestSessionCreatedUsesFirstMessageIDFromContainer(t *testing.T) {
+	t.Parallel()
+
+	key := rebindTestKey()
+	const sessionID = 43
+	const firstMessageID = int64(1 << 32)
+	const containerID = firstMessageID + 8
+	body := mtprotoMessageContainer(t, firstMessageID, containerID,
+		&mt.PingRequest{PingID: 1},
+		&mt.PingRequest{PingID: 2},
+	)
+	conn := &recordingFrameConn{frames: [][]byte{clientFrame(t, key, sessionID, containerID, body)}}
+	if err := serveServiceMessageFrame(t, key, conn); !errors.Is(err, io.EOF) {
+		t.Fatalf("ServeConn = %v, want io.EOF", err)
+	}
+
+	var created mt.NewSessionCreated
+	for _, reply := range conn.replies(t, key) {
+		if err := created.Decode(&bin.Buffer{Buf: reply}); err == nil {
+			break
+		}
+	}
+	if created.FirstMsgID != firstMessageID {
+		t.Fatalf("new_session_created.first_msg_id = %d, want first contained client msg_id %d", created.FirstMsgID, firstMessageID)
 	}
 }
 

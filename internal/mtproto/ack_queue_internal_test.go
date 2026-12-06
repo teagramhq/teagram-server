@@ -86,7 +86,7 @@ func TestQueuedRPCsAreAcknowledgedBeforeClientResends(t *testing.T) {
 	}
 	<-served
 	if len(ids) != 4 {
-		t.Fatalf("handled %d calls, want 4", len(ids))
+		t.Fatalf("handled %d calls (%v), want 4", len(ids), ids)
 	}
 	counted.mu.Lock()
 	defer counted.mu.Unlock()

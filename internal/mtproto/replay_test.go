@@ -1,9 +1,12 @@
 package mtproto_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -143,6 +146,124 @@ func TestResentRequestIsAnsweredFromFirstExecution(t *testing.T) {
 	}
 }
 
+func TestResentRequestUsesCurrentDeclaredLayer(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	const (
+		sessionID = 42
+		firstID   = 1 << 32
+	)
+	keys := &bindingKeyStore{key: key, users: []int64{7}}
+	h := &countingHandler{reply: sendLayeredReplayReply}
+	srv := mtproto.New(exchange.PrivateKey{}, 2, keys, mtproto.UnpackInvoke(h), nil)
+	conn := &recordingFrameConn{frames: [][]byte{
+		clientFrame(t, key, sessionID, firstID, &tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.HelpGetConfigRequest{}}),
+		clientFrame(t, key, sessionID, firstID+4, &tg.InvokeWithLayerRequest{Layer: 233, Query: &tg.HelpGetConfigRequest{}}),
+		clientFrame(t, key, sessionID, firstID, &tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.HelpGetConfigRequest{}}),
+	}}
+	if err := srv.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
+		t.Fatalf("ServeConn = %v, want io.EOF once the script is exhausted", err)
+	}
+	bodies := conn.replies(t, key)
+	if got := h.calls[firstID]; got != 1 {
+		t.Fatalf("handler ran %d times for one msg_id, want 1", got)
+	}
+	results := resultsFor(bodies, firstID)
+	if len(results) != 2 {
+		t.Fatalf("got %d results for the msg_id, want original and replay", len(results))
+	}
+	assertReplyHeaderResultLayer(t, results[0], 0x1b97dd66)
+	assertReplyHeaderResultLayer(t, results[1], tg.MessageReplyHeaderTypeID)
+}
+
+func TestChangedLayerReplayOutsideSourceWindowIsDropped(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	const (
+		sessionID = 42
+		firstID   = 1 << 32
+	)
+	h := &countingHandler{reply: sendLayeredReplayReply}
+	frames := [][]byte{
+		clientFrame(t, key, sessionID, firstID, &tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.HelpGetConfigRequest{}}),
+	}
+	// More than the bounded source-encoder window passes between the original
+	// answer and the layer switch. Its cached wire response remains available
+	// for same-layer retries, but a cross-layer retry must not use that schema.
+	for i := 1; i <= 33; i++ {
+		frames = append(frames, clientFrame(t, key, sessionID, firstID+int64(i)*4, &tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.HelpGetConfigRequest{}}))
+	}
+	frames = append(frames,
+		clientFrame(t, key, sessionID, firstID, &tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.HelpGetConfigRequest{}}),
+		clientFrame(t, key, sessionID, firstID+34*4, &tg.InvokeWithLayerRequest{Layer: 233, Query: &tg.HelpGetConfigRequest{}}),
+		clientFrame(t, key, sessionID, firstID, &tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.HelpGetConfigRequest{}}),
+	)
+	srv := mtproto.New(exchange.PrivateKey{}, 2, &bindingKeyStore{key: key, users: []int64{7}}, mtproto.UnpackInvoke(h), nil)
+	conn := &recordingFrameConn{frames: frames}
+	if err := srv.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
+		t.Fatalf("ServeConn = %v, want io.EOF once the script is exhausted", err)
+	}
+	bodies := conn.replies(t, key)
+	if got := h.calls[firstID]; got != 1 {
+		t.Fatalf("handler ran %d times for one msg_id, want 1", got)
+	}
+	results := resultsFor(bodies, firstID)
+	if len(results) != 2 {
+		t.Fatalf("got %d results for the original and same-layer replay, want 2", len(results))
+	}
+	assertReplyHeaderResultLayer(t, results[0], 0x1b97dd66)
+	assertReplyHeaderResultLayer(t, results[1], 0x1b97dd66)
+	if codes := badMsgCodes(bodies, firstID); len(codes) != 0 {
+		t.Fatalf("bad_msg codes for cross-layer replay = %v, want none", codes)
+	}
+}
+
+func sendLayeredReplayReply(c *mtproto.Conn, req *mtproto.Request, _ int) error {
+	return c.SendResult(req, &tg.Updates{
+		Updates: []tg.UpdateClass{&tg.UpdateNewMessage{
+			Message: &tg.Message{
+				PeerID:  &tg.PeerUser{UserID: 7},
+				Date:    1_700_000_000,
+				Message: "replay test",
+				ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 55},
+			},
+		}},
+	})
+}
+
+func assertReplyHeaderResultLayer(t *testing.T, result []byte, wantConstructor uint32) {
+	t.Helper()
+	constructor := make([]byte, 4)
+	binary.LittleEndian.PutUint32(constructor, wantConstructor)
+	if !bytes.Contains(result, constructor) {
+		t.Fatalf("reply header constructor %#08x is absent from %x", wantConstructor, result)
+	}
+	decoded := slices.Clone(result)
+	for offset := 0; offset+4 <= len(decoded); offset++ {
+		if binary.LittleEndian.Uint32(decoded[offset:offset+4]) == 0x1b97dd66 {
+			binary.LittleEndian.PutUint32(decoded[offset:offset+4], tg.MessageReplyHeaderTypeID)
+		}
+	}
+	var updates tg.Updates
+	if err := updates.Decode(&bin.Buffer{Buf: decoded}); err != nil {
+		t.Fatalf("decode replay result with normalized reply header: %v", err)
+	}
+	for _, update := range updates.Updates {
+		if messageUpdate, ok := update.(*tg.UpdateNewMessage); ok {
+			message, ok := messageUpdate.Message.(*tg.Message)
+			if !ok {
+				t.Fatalf("message = %T, want *tg.Message", messageUpdate.Message)
+			}
+			header, ok := message.ReplyTo.(*tg.MessageReplyHeader)
+			if !ok || header.ReplyToMsgID != 55 {
+				t.Fatalf("reply header = %#v, want reply id 55", message.ReplyTo)
+			}
+			return
+		}
+	}
+	t.Fatal("result has no new-message update")
+}
+
 // TestResentRequestScopedToKeyAndSession pins that a remembered result never
 // answers a request from another session or another auth key.
 func TestResentRequestScopedToKeyAndSession(t *testing.T) {
@@ -252,10 +373,10 @@ func TestServiceMessagesAreNotDeduplicated(t *testing.T) {
 	}
 }
 
-// TestEvictedRequestIsRejectedTooLow covers the bound on remembered requests:
-// once the oldest entry is evicted, its resend is refused with
-// bad_msg_notification 16 rather than executed again.
-func TestEvictedRequestIsRejectedTooLow(t *testing.T) {
+// TestEvictedRequestIsDropped covers the bound on remembered requests: once
+// the oldest entry is evicted, its resend is silently dropped rather than
+// executed again or told to retry with a new msg_id.
+func TestEvictedRequestIsDropped(t *testing.T) {
 	t.Parallel()
 	request := &tg.HelpGetConfigRequest{}
 
@@ -274,8 +395,8 @@ func TestEvictedRequestIsRejectedTooLow(t *testing.T) {
 		if got := h.calls[first]; got != 1 {
 			t.Fatalf("evicted request ran %d times, want 1", got)
 		}
-		if codes := badMsgCodes(bodies, first); len(codes) != 1 || codes[0] != 16 {
-			t.Fatalf("bad_msg codes for evicted resend = %v, want [16]", codes)
+		if codes := badMsgCodes(bodies, first); len(codes) != 0 {
+			t.Fatalf("bad_msg codes for evicted resend = %v, want none", codes)
 		}
 		if results := resultsFor(bodies, first); len(results) != 1 {
 			t.Fatalf("evicted request got %d results, want 1", len(results))
@@ -301,10 +422,73 @@ func TestEvictedRequestIsRejectedTooLow(t *testing.T) {
 		if got := h.calls[first]; got != 1 {
 			t.Fatalf("evicted request ran %d times, want 1", got)
 		}
-		if codes := badMsgCodes(bodies, first); len(codes) != 1 || codes[0] != 16 {
-			t.Fatalf("bad_msg codes for evicted resend = %v, want [16]", codes)
+		if codes := badMsgCodes(bodies, first); len(codes) != 0 {
+			t.Fatalf("bad_msg codes for evicted resend = %v, want none", codes)
 		}
 	})
+}
+
+func TestUnseenRequestBelowLowWaterGetsTooLow(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	h := &countingHandler{reply: revokingReply}
+	const first int64 = 1 << 32
+	unseen := first - 4
+	frames := make([][]byte, 0, mtproto.RPCReplayMaxEntries+2)
+	for i := range mtproto.RPCReplayMaxEntries + 1 {
+		frames = append(frames, clientFrame(t, key, 42, first+int64(i)*4, &tg.HelpGetConfigRequest{}))
+	}
+	frames = append(frames, clientFrame(t, key, 42, unseen, &tg.HelpGetConfigRequest{}))
+	bodies := serveReplayFrames(t, &bindingKeyStore{key: key, users: []int64{7}}, h, key, frames...)
+
+	if got := h.calls[unseen]; got != 0 {
+		t.Fatalf("unseen low-water request ran %d times, want 0", got)
+	}
+	if codes := badMsgCodes(bodies, unseen); len(codes) != 1 || codes[0] != 16 {
+		t.Fatalf("bad_msg codes for unseen low-water request = %v, want [16]", codes)
+	}
+	if results := resultsFor(bodies, unseen); len(results) != 0 {
+		t.Fatalf("unseen low-water request got %d rpc_results, want none", len(results))
+	}
+}
+
+type rateLimitSeedHandler struct {
+	calls []int64
+}
+
+func (h *rateLimitSeedHandler) OnMessage(c *mtproto.Conn, req *mtproto.Request) error {
+	h.calls = append(h.calls, req.MsgID)
+	if len(h.calls) == 1 {
+		mtproto.SeedRPCReplayRateLimitForTest(c, req, time.Minute)
+	}
+	return nil
+}
+
+func TestRPCReplayRateLimitIsReturnedOnWire(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	h := &rateLimitSeedHandler{}
+	const first int64 = 1 << 32
+	const limited = first + 4
+	bodies := serveReplayFrames(t, &bindingKeyStore{key: key, users: []int64{7}}, h, key,
+		clientFrame(t, key, 42, first, &tg.HelpGetConfigRequest{}),
+		clientFrame(t, key, 42, limited, &tg.HelpGetConfigRequest{}),
+	)
+
+	if len(h.calls) != 1 || h.calls[0] != first {
+		t.Fatalf("handler calls = %v, want only priming request %d", h.calls, first)
+	}
+	results := resultsFor(bodies, limited)
+	if len(results) != 1 {
+		t.Fatalf("rate-limited request got %d rpc_results, want one", len(results))
+	}
+	var rpcErr mt.RPCError
+	if err := rpcErr.Decode(&bin.Buffer{Buf: results[0]}); err != nil {
+		t.Fatalf("decode rate-limit result: %v", err)
+	}
+	if rpcErr.ErrorCode != 420 || rpcErr.ErrorMessage != "FLOOD_WAIT_60" {
+		t.Fatalf("rate-limit error = (%d, %q), want (420, FLOOD_WAIT_60)", rpcErr.ErrorCode, rpcErr.ErrorMessage)
+	}
 }
 
 // TestOversizedResultIsNotReplayed covers a result over the per-entry cap: it

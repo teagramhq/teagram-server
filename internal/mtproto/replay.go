@@ -5,24 +5,41 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/proto"
+	"github.com/gotd/td/tgerr"
+
+	"github.com/teagramhq/teagram-server/internal/layercompat"
 )
 
-// Bounds on what one connection remembers about requests it has answered.
-// Evicting an entry raises the cache's low-water mark, so the bound costs a
-// late resend a bad_msg_notification, never a second execution.
+// Wire results are byte-bounded, source encoders for cross-layer replays are
+// retained only for the most recent rpcReplayMaxSources entries, and evicted
+// request IDs use a compact, time-bounded window sized for the stated peak
+// content-RPC rate. An in-window resend is dropped rather than executed twice.
+// Once that window expires, normal msg_id validation can request a new ID and
+// a fresh execution.
 const (
-	rpcReplayMaxEntries    = 512
-	rpcReplayMaxBytes      = 512 << 10
-	rpcReplayMaxEntryBytes = 64 << 10
+	rpcReplayMaxEntries     = 512
+	rpcReplayMaxBytes       = 512 << 10
+	rpcReplayMaxEntryBytes  = 64 << 10
+	rpcReplayDispatchWindow = msgIDMaxPast + msgIDMaxFuture
+	// Retain a full dispatch window at 256 content RPCs/s, plus batch slack and
+	// one result-cache window for RPCs admitted before their result size is known.
+	rpcReplayPeakContentRPCsPerSecond = 256
+	rpcReplayEvictionReserve          = rpcReplayMaxEntries
+	rpcReplayMaxEvictedIDs            = rpcReplayPeakContentRPCsPerSecond*int((rpcReplayDispatchWindow+time.Second)/time.Second) + rpcReplayEvictionReserve
+	rpcReplayAdmissionTombstones      = rpcReplayMaxEvictedIDs - rpcReplayEvictionReserve
+	// Retaining an encoder pins its complete object graph, so keep that window
+	// small and drop changed-family resends after their source is released.
+	rpcReplayMaxSources = 32
 )
 
-// badMsgIDTooLow is the bad_msg_notification code for a msg_id the server can
-// no longer tell apart from a resend.
+// badMsgIDTooLow is the bad_msg_notification code for an old msg_id or an
+// unseen msg_id below the replay cache's low-water mark.
 const badMsgIDTooLow = 16
 
 type rpcReplayVerdict int
@@ -32,11 +49,13 @@ const (
 	rpcReplayAnswer
 	rpcReplayDrop
 	rpcReplayTooLow
+	rpcReplayRateLimited
 )
 
-// rpcReplayCache remembers the content requests dispatched on one auth key and
-// session, with the rpc_result each produced, so a retransmit under the same
-// msg_id is answered instead of executed twice. It is guarded by writeMu.
+// rpcReplayCache remembers content requests dispatched on one auth key and
+// session, with the rpc_result each produced. It answers or drops a retransmit
+// within the msg_id acceptance window instead of executing it twice. It is
+// guarded by writeMu.
 //
 // A key or session change clears it; an owner change deliberately does not. A
 // self-revocation unbinds the key between a request and its resend, and every
@@ -44,39 +63,81 @@ const (
 type rpcReplayCache struct {
 	authKey int64
 	session int64
-	// results maps a dispatched msg_id to its encoded rpc_result. A nil result
+	// results maps a dispatched msg_id to its encoded rpc_result and, for the
+	// most recent rpcReplayMaxSources entries, its source encoder. A nil result
 	// means the request is still running, or its result was over
 	// rpcReplayMaxEntryBytes: either way a duplicate is dropped.
-	results map[int64][]byte
+	results map[int64]*rpcReplayResult
 	// order holds the msg_ids in results, oldest first.
 	order []int64
-	bytes int
+	// recentlyEvictedIDs distinguishes an executed request evicted from results
+	// from an unseen low-water msg_id. IDs are stored as compact int64 values;
+	// expiry batches let the FIFO discard them without a per-ID time.Time.
+	recentlyEvictedIDs  []int64
+	recentlyEvictedHead int
+	// recentlyEvictedSet gives bounded-time membership checks for low-water IDs.
+	recentlyEvictedSet map[int64]struct{}
+	// recentlyEvictedSetPeak triggers a rebuild after the live set halves.
+	recentlyEvictedSetPeak   int
+	recentlyEvictedBatches   []rpcReplayExpiryBatch
+	recentlyEvictedBatchHead int
+	recentlyEvictedEpoch     time.Time
+	// sourceOrder contains IDs whose result still holds its encoder.
+	sourceOrder []int64
+	bytes       int
 	// lowWater is the highest evicted msg_id. A msg_id at or below it may be a
-	// resend of a forgotten request, so it is refused rather than run.
+	// resend of a forgotten request; recentlyEvicted distinguishes it from an
+	// unseen msg_id that should receive bad_msg_notification 16.
 	lowWater int64
+}
+
+type rpcReplayExpiryBatch struct {
+	expiresAfter time.Duration
+	count        int
+}
+
+type rpcReplayResult struct {
+	wire        []byte
+	message     bin.Encoder
+	legacyLayer bool
 }
 
 func (r *rpcReplayCache) reset(authKey, session int64) {
 	*r = rpcReplayCache{authKey: authKey, session: session}
 }
 
-// begin records msgID as dispatched unless it was seen before, in which case
-// it reports how to treat the duplicate and any result to answer it with.
-func (r *rpcReplayCache) begin(authKey, session, msgID int64) (rpcReplayVerdict, []byte) {
+// begin records msgID as dispatched unless it was seen before or the bounded
+// tombstone budget is full. It reports how to treat a duplicate and any result
+// to answer it with. A changed-family duplicate whose source encoder aged out
+// is silently dropped instead of being answered with a result from the wrong
+// constructor set. An evicted request is also dropped while its msg_id remains
+// within the accepted time window; an unseen low-water msg_id gets the usual
+// too-low response.
+func (r *rpcReplayCache) begin(authKey, session, msgID int64, legacyLayer bool) (rpcReplayVerdict, *rpcReplayResult) {
 	if r.authKey != authKey || r.session != session {
 		r.reset(authKey, session)
 	}
+	r.pruneRecentlyEvicted(time.Now())
 	if result, ok := r.results[msgID]; ok {
 		if result == nil {
+			return rpcReplayDrop, nil
+		}
+		if legacyLayer != result.legacyLayer && result.message == nil {
 			return rpcReplayDrop, nil
 		}
 		return rpcReplayAnswer, result
 	}
 	if msgID <= r.lowWater {
+		if _, ok := r.recentlyEvictedSet[msgID]; ok {
+			return rpcReplayDrop, nil
+		}
 		return rpcReplayTooLow, nil
 	}
+	if len(r.recentlyEvictedIDs)-r.recentlyEvictedHead >= rpcReplayAdmissionTombstones {
+		return rpcReplayRateLimited, nil
+	}
 	if r.results == nil {
-		r.results = make(map[int64][]byte)
+		r.results = make(map[int64]*rpcReplayResult)
 	}
 	r.results[msgID] = nil
 	r.order = append(r.order, msgID)
@@ -96,23 +157,131 @@ func (r *rpcReplayCache) awaiting(authKey, session, msgID int64) bool {
 
 // record stores the encoded rpc_result sent for msgID. A result over the
 // per-entry cap stays unrecorded, leaving the request answered without a body.
-func (r *rpcReplayCache) record(authKey, session, msgID int64, result []byte) {
+func (r *rpcReplayCache) record(authKey, session, msgID int64, result []byte, message bin.Encoder, legacyLayer bool) {
 	if !r.awaiting(authKey, session, msgID) || len(result) > rpcReplayMaxEntryBytes {
 		return
 	}
-	r.results[msgID] = result
+	if len(result) == 0 {
+		return
+	}
+	r.results[msgID] = &rpcReplayResult{wire: result, message: message, legacyLayer: legacyLayer}
 	r.bytes += len(result)
+	if message != nil {
+		r.sourceOrder = append(r.sourceOrder, msgID)
+		r.evictSources()
+	}
 	r.evict()
+}
+
+func (r *rpcReplayCache) evictSources() {
+	for len(r.sourceOrder) > rpcReplayMaxSources {
+		oldest := r.sourceOrder[0]
+		r.sourceOrder[0] = 0
+		r.sourceOrder = r.sourceOrder[1:]
+		if result := r.results[oldest]; result != nil {
+			result.message = nil
+		}
+	}
 }
 
 func (r *rpcReplayCache) evict() {
 	for len(r.order) > rpcReplayMaxEntries || r.bytes > rpcReplayMaxBytes {
 		oldest := r.order[0]
 		r.order = r.order[1:]
-		r.bytes -= len(r.results[oldest])
+		if result := r.results[oldest]; result != nil {
+			r.bytes -= len(result.wire)
+		}
 		delete(r.results, oldest)
 		r.lowWater = max(r.lowWater, oldest)
+		r.rememberEvicted(oldest)
 	}
+}
+
+func (r *rpcReplayCache) rememberEvicted(msgID int64) {
+	now := time.Now()
+	if r.recentlyEvictedEpoch.IsZero() {
+		r.recentlyEvictedEpoch = now
+	}
+	if r.recentlyEvictedSet == nil {
+		r.recentlyEvictedSet = make(map[int64]struct{})
+	}
+	r.recentlyEvictedSet[msgID] = struct{}{}
+	if len(r.recentlyEvictedSet) > r.recentlyEvictedSetPeak {
+		r.recentlyEvictedSetPeak = len(r.recentlyEvictedSet)
+	}
+	bucket := int64(now.Sub(r.recentlyEvictedEpoch) / time.Second)
+	expiresAfter := time.Duration((bucket+1)*int64(time.Second)) + rpcReplayDispatchWindow
+	last := len(r.recentlyEvictedBatches) - 1
+	if last >= r.recentlyEvictedBatchHead && r.recentlyEvictedBatches[last].expiresAfter == expiresAfter {
+		r.recentlyEvictedBatches[last].count++
+	} else {
+		r.recentlyEvictedBatches = append(r.recentlyEvictedBatches, rpcReplayExpiryBatch{
+			expiresAfter: expiresAfter,
+			count:        1,
+		})
+	}
+	r.recentlyEvictedIDs = append(r.recentlyEvictedIDs, msgID)
+}
+
+func (r *rpcReplayCache) pruneRecentlyEvicted(now time.Time) {
+	if r.recentlyEvictedEpoch.IsZero() {
+		return
+	}
+	elapsed := now.Sub(r.recentlyEvictedEpoch)
+	for r.recentlyEvictedBatchHead < len(r.recentlyEvictedBatches) &&
+		r.recentlyEvictedBatches[r.recentlyEvictedBatchHead].expiresAfter <= elapsed {
+		batch := &r.recentlyEvictedBatches[r.recentlyEvictedBatchHead]
+		end := r.recentlyEvictedHead + batch.count
+		for _, msgID := range r.recentlyEvictedIDs[r.recentlyEvictedHead:end] {
+			delete(r.recentlyEvictedSet, msgID)
+		}
+		r.recentlyEvictedHead += batch.count
+		*batch = rpcReplayExpiryBatch{}
+		r.recentlyEvictedBatchHead++
+	}
+	if r.recentlyEvictedHead == len(r.recentlyEvictedIDs) {
+		r.recentlyEvictedIDs = nil
+		r.recentlyEvictedHead = 0
+		r.recentlyEvictedSet = nil
+		r.recentlyEvictedSetPeak = 0
+		r.recentlyEvictedBatches = nil
+		r.recentlyEvictedBatchHead = 0
+		r.recentlyEvictedEpoch = time.Time{}
+		return
+	}
+	if len(r.recentlyEvictedSet)*2 < r.recentlyEvictedSetPeak {
+		compacted := make(map[int64]struct{}, len(r.recentlyEvictedSet))
+		for msgID := range r.recentlyEvictedSet {
+			compacted[msgID] = struct{}{}
+		}
+		r.recentlyEvictedSet = compacted
+		r.recentlyEvictedSetPeak = len(compacted)
+	}
+	if r.recentlyEvictedHead*2 >= len(r.recentlyEvictedIDs) {
+		live := r.recentlyEvictedIDs[r.recentlyEvictedHead:]
+		compacted := make([]int64, len(live))
+		copy(compacted, live)
+		r.recentlyEvictedIDs = compacted
+		r.recentlyEvictedHead = 0
+	}
+	if r.recentlyEvictedBatchHead*2 >= len(r.recentlyEvictedBatches) {
+		live := r.recentlyEvictedBatches[r.recentlyEvictedBatchHead:]
+		compacted := make([]rpcReplayExpiryBatch, len(live))
+		copy(compacted, live)
+		r.recentlyEvictedBatches = compacted
+		r.recentlyEvictedBatchHead = 0
+	}
+}
+
+func (r *rpcReplayCache) retryAfter(now time.Time) time.Duration {
+	if r.recentlyEvictedBatchHead >= len(r.recentlyEvictedBatches) || r.recentlyEvictedEpoch.IsZero() {
+		return time.Second
+	}
+	elapsed := now.Sub(r.recentlyEvictedEpoch)
+	if wait := r.recentlyEvictedBatches[r.recentlyEvictedBatchHead].expiresAfter - elapsed; wait > time.Second {
+		return wait
+	}
+	return time.Second
 }
 
 func requestAuthKeyID(req *Request) int64 {
@@ -122,15 +291,19 @@ func requestAuthKeyID(req *Request) int64 {
 // admitContentRPC reports whether req, a content request, should be executed.
 // A duplicate of an answered request is answered again with the stored
 // rpc_result under a fresh server msg_id; a duplicate of a running request, or
-// of one whose result was too large to keep, is dropped; a msg_id at or below
-// the low-water mark is refused with bad_msg_notification 16.
+// of one whose result was too large to keep, is dropped. An evicted request is
+// dropped while its msg_id remains acceptable, while an unseen request below
+// the low-water mark gets bad_msg_notification 16 so the client can correct it.
+// New requests are rate-limited when the per-connection tombstone budget is full.
 func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	writeCtx, cancel := c.boundedWriteContext(context.WithoutCancel(req.Ctx))
 	defer cancel()
 
 	var sendErr error
 	c.writeMu.Lock()
-	verdict, result := c.rpcReplay.begin(requestAuthKeyID(req), req.SessionID, req.MsgID)
+	layer, known := c.DeclaredLayer()
+	legacyLayer := layercompat.NeedsLegacyConstructors(layer, known)
+	verdict, result := c.rpcReplay.begin(requestAuthKeyID(req), req.SessionID, req.MsgID, legacyLayer)
 	switch verdict {
 	case rpcReplayExecute:
 		c.writeMu.Unlock()
@@ -140,20 +313,39 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		return false, nil
 	case rpcReplayAnswer:
 		c.answeredLocked(req.MsgID)
-		// sendLocked encrypts in place, so the stored result is copied.
-		sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &bin.Buffer{Buf: slices.Clone(result)})
+		// sendLocked encrypts in place, so the stored result is copied. A
+		// connection may have declared another layer since the original
+		// execution; re-encode its source result when that changes the
+		// constructor family while keeping the original request deduplicated.
+		wire := result.wire
+		layer, known = c.DeclaredLayer()
+		if layercompat.NeedsLegacyConstructors(layer, known) != result.legacyLayer {
+			if result.message == nil {
+				c.writeMu.Unlock()
+				return false, nil
+			}
+			wire, sendErr = encodeReplayResult(req.MsgID, result.message, layer, known)
+			if sendErr != nil {
+				c.writeMu.Unlock()
+				return false, fmt.Errorf("re-encode duplicate result for declared layer %d: %w", layer, sendErr)
+			}
+		}
+		sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &bin.Buffer{Buf: slices.Clone(wire)})
 	case rpcReplayTooLow:
-		var b bin.Buffer
-		if err := (&mt.BadMsgNotification{
-			BadMsgID:    req.MsgID,
-			BadMsgSeqno: req.seqNo,
-			ErrorCode:   badMsgIDTooLow,
-		}).Encode(&b); err != nil {
+		b, err := encodeBadMsgTooLow(req)
+		if err != nil {
 			c.writeMu.Unlock()
-			return false, fmt.Errorf("encode bad_msg_notification: %w", err)
+			return false, err
 		}
 		c.answeredLocked(req.MsgID)
 		sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &b)
+	case rpcReplayRateLimited:
+		wait := c.rpcReplay.retryAfter(time.Now())
+		seconds := int((wait + time.Second - 1) / time.Second)
+		c.writeMu.Unlock()
+		// This request was not dispatched, so don't reserve its msg_id. Tell
+		// the client when enough expired replay IDs will free bounded capacity.
+		return false, c.SendErr(req, tgerr.New(420, fmt.Sprintf("FLOOD_WAIT_%d", seconds)))
 	}
 	c.writeMu.Unlock()
 	if sendErr != nil {
@@ -163,4 +355,28 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		return false, fmt.Errorf("answer duplicate request: %w", sendErr)
 	}
 	return false, nil
+}
+
+func encodeBadMsgTooLow(req *Request) (bin.Buffer, error) {
+	var b bin.Buffer
+	if err := (&mt.BadMsgNotification{
+		BadMsgID:    req.MsgID,
+		BadMsgSeqno: req.seqNo,
+		ErrorCode:   badMsgIDTooLow,
+	}).Encode(&b); err != nil {
+		return bin.Buffer{}, fmt.Errorf("encode bad_msg_notification: %w", err)
+	}
+	return b, nil
+}
+
+func encodeReplayResult(msgID int64, message bin.Encoder, layer int64, known bool) ([]byte, error) {
+	var result bin.Buffer
+	if err := layercompat.ForLayer(message, layer, known).Encode(&result); err != nil {
+		return nil, fmt.Errorf("encode layer-compatible result: %w", err)
+	}
+	var wire bin.Buffer
+	if err := (&proto.Result{RequestMessageID: msgID, Result: result.Raw()}).Encode(&wire); err != nil {
+		return nil, fmt.Errorf("encode result envelope: %w", err)
+	}
+	return wire.Copy(), nil
 }

@@ -6,12 +6,16 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/exchange"
+	"github.com/gotd/td/mt"
 	gotdmtproto "github.com/gotd/td/mtproto"
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/telegram/dcs"
@@ -31,6 +35,47 @@ type msgIDWindowServer struct {
 	port     int
 	key      *rsa.PrivateKey
 	executed atomic.Int64
+}
+
+type msgIDWireRecorder struct {
+	mu            sync.Mutex
+	outgoing      []int64
+	notifications []mt.BadMsgNotification
+}
+
+func (r *msgIDWireRecorder) OnMessage(message gotdmtproto.WireMessage, body []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if message.Direction == gotdmtproto.WireOut {
+		r.outgoing = append(r.outgoing, message.MessageID)
+		return
+	}
+	var notification mt.BadMsgNotification
+	if err := notification.Decode(&bin.Buffer{Buf: body}); err == nil {
+		r.notifications = append(r.notifications, notification)
+	}
+}
+
+func (*msgIDWireRecorder) OnEvent(gotdmtproto.WireEvent) {}
+
+func (r *msgIDWireRecorder) snapshot() ([]int64, []mt.BadMsgNotification) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]int64(nil), r.outgoing...), append([]mt.BadMsgNotification(nil), r.notifications...)
+}
+
+func assertBadMsgNotification(t *testing.T, wire *msgIDWireRecorder, wantCode int) {
+	t.Helper()
+	outgoing, notifications := wire.snapshot()
+	for _, notification := range notifications {
+		if notification.ErrorCode != wantCode {
+			continue
+		}
+		if slices.Contains(outgoing, notification.BadMsgID) {
+			return
+		}
+	}
+	t.Fatalf("client received bad_msg_notifications %v for outgoing msg_ids %v, want error_code %d for one of its messages", notifications, outgoing, wantCode)
 }
 
 func startMsgIDWindowServer(t *testing.T, ctx context.Context) *msgIDWindowServer {
@@ -91,45 +136,56 @@ var errInvokeDone = errors.New("invoke done")
 // slow would also discard the bad_msg_notification it is sent. It drives
 // gotd's MTProto layer directly because the full client retries a failed
 // connection setup until its context ends.
-func (s *msgIDWindowServer) invoke(ctx context.Context, offset time.Duration) (*tg.NearestDC, error) {
+func (s *msgIDWindowServer) invoke(ctx context.Context, offset time.Duration) (*tg.NearestDC, *msgIDWireRecorder, error) {
 	const dcID = 2
 	list := dcs.List{Options: []tg.DCOption{{ID: dcID, IPAddress: "127.0.0.1", Port: s.port}}}
 	resolver := dcs.Plain(dcs.PlainOptions{})
+	wire := &msgIDWireRecorder{}
 	conn := gotdmtproto.New(func(ctx context.Context) (transport.Conn, error) {
 		return resolver.Primary(ctx, dcID, list)
 	}, gotdmtproto.Options{
 		DC:         dcID,
 		PublicKeys: []exchange.PublicKey{{RSA: &s.key.PublicKey}},
 		MessageID:  proto.NewMessageIDGen(func() time.Time { return time.Now().Add(offset) }),
+		WireTracer: wire,
 	})
 	var nearest tg.NearestDC
-	// Run serves until its callback fails, so a successful call ends it with
-	// errInvokeDone.
-	err := conn.Run(ctx, func(ctx context.Context) error {
+	var invokeErr error
+	// Capture Invoke's client-visible error; Run may concurrently observe that
+	// gotd failed the session and return the session-level error instead.
+	runErr := conn.Run(ctx, func(ctx context.Context) error {
 		if err := conn.Invoke(ctx, &tg.HelpGetNearestDCRequest{}, &nearest); err != nil {
+			invokeErr = err
 			return err
 		}
 		return errInvokeDone
 	})
-	if !errors.Is(err, errInvokeDone) {
-		return nil, err
+	if invokeErr != nil {
+		return nil, wire, invokeErr
 	}
-	return &nearest, nil
+	if !errors.Is(runErr, errInvokeDone) {
+		return nil, wire, runErr
+	}
+	return &nearest, wire, nil
 }
 
 // TestSkewedClientMsgIDIsRefusedUnexecuted proves a client whose clock puts its
 // msg_ids outside the server's time window gets bad_msg_notification 16 or 17
 // and has nothing executed, while a client on the server's time is served.
+// For msg_id too high, gotd v0.166.1 fails the session as it handles the
+// notification, so its Invoke error can race with session cancellation. Pin
+// the notification observed on the client's decrypted wire instead.
 func TestSkewedClientMsgIDIsRefusedUnexecuted(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name   string
-		offset time.Duration
-		want   string
+		name      string
+		offset    time.Duration
+		wantError string
+		wantCode  int
 	}{
-		{name: "behind", offset: -10 * time.Minute, want: "msg_id too low"},
-		{name: "ahead", offset: 2 * time.Minute, want: "msg_id too high"},
+		{name: "behind", offset: -10 * time.Minute, wantError: "msg_id too low", wantCode: 16},
+		{name: "ahead", offset: 2 * time.Minute, wantCode: 17},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -137,14 +193,19 @@ func TestSkewedClientMsgIDIsRefusedUnexecuted(t *testing.T) {
 			defer cancel()
 			s := startMsgIDWindowServer(t, ctx)
 
-			if _, err := s.invoke(ctx, tc.offset); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("skewed client invoke = %v, want %q", err, tc.want)
+			_, wire, err := s.invoke(ctx, tc.offset)
+			if tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("skewed client invoke = %v, want %q", err, tc.wantError)
 			}
+			if tc.wantError == "" && err == nil {
+				t.Fatal("skewed client invoke succeeded")
+			}
+			assertBadMsgNotification(t, wire, tc.wantCode)
 			if n := s.executed.Load(); n != 0 {
 				t.Fatalf("server executed %d requests from the skewed client, want none", n)
 			}
 
-			nearest, err := s.invoke(ctx, 0)
+			nearest, _, err := s.invoke(ctx, 0)
 			if err != nil {
 				t.Fatalf("client on server time: %v", err)
 			}
