@@ -16,10 +16,7 @@ class NoRedirectHandler(HTTPRedirectHandler):
 
 
 def tunnel_token_configured(path: str) -> bool:
-    try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return False
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
 
     for line in lines:
         line = line.strip()
@@ -53,7 +50,11 @@ def tunnel_ready(address: str, port: int = 20241, timeout: float = 2.0) -> bool:
 
 def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[1] == "token-configured":
-        return 0 if tunnel_token_configured(argv[2]) else 1
+        try:
+            return 0 if tunnel_token_configured(argv[2]) else 1
+        except (OSError, UnicodeError):
+            print("cloudflared token file cannot be read", file=sys.stderr)
+            return 2
     if len(argv) in (3, 4) and argv[1] == "ready":
         try:
             port = int(argv[3]) if len(argv) == 4 else 20241

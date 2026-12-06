@@ -743,10 +743,14 @@ compose_stack() {
 }
 
 cloudflared_token_configured() {
-  local script_dir
+  local script_dir probe_status=0
   script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
   python3 "$script_dir/cloudflared-probe.py" token-configured \
-    "$COMPOSE_SECRETS_DIR/cloudflared.env"
+    "$COMPOSE_SECRETS_DIR/cloudflared.env" || probe_status=$?
+  case $probe_status in
+    0|1) return "$probe_status" ;;
+    *) fail 'cannot read cloudflared token configuration' ;;
+  esac
 }
 
 cloudflared_tunnel_ready() {
@@ -945,14 +949,14 @@ stack_reconcile_locked() {
         --wait --wait-timeout 120 "$service" \
         || fail "cannot recover stopped Lima demo service: $service"
       if [[ $service == cloudflared ]] && ! wait_for_cloudflared_ready; then
-        printf '%s\n' 'cloudflared started but its tunnel is not ready; leaving reconnection to cloudflared' >&2
+        fail 'cloudflared started but its tunnel is not ready'
       fi
     done
     printf 'restarted Lima demo services: %s\n' "${missing_services[*]}"
   fi
   if [[ -n ${running[cloudflared]:-} ]] && cloudflared_token_configured \
-    && ! cloudflared_tunnel_ready; then
-    printf '%s\n' 'cloudflared is running but its tunnel is not ready; leaving reconnection to cloudflared' >&2
+    && ! wait_for_cloudflared_ready; then
+    fail 'cloudflared is running but its tunnel is not ready'
   fi
   remove_legacy_squid_containers
   stack_lock_release

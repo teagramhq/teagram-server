@@ -1906,6 +1906,8 @@ prepare_runtime_memory_fixture() {
   mkdir -p "$RUNTIME_FIXTURE/secrets"
   if [[ $scenario == runtime-cloudflared-held-aside ]]; then
     printf 'TUNNEL_TOKEN=\n' > "$RUNTIME_FIXTURE/secrets/cloudflared.env"
+  elif [[ $scenario == runtime-cloudflared-token-missing ]]; then
+    rm -f -- "$RUNTIME_FIXTURE/secrets/cloudflared.env"
   else
     printf 'TUNNEL_TOKEN=fixture-live-token\n' > "$RUNTIME_FIXTURE/secrets/cloudflared.env"
   fi
@@ -2129,6 +2131,15 @@ run_verify_runtime_case() {
       not_ok 'verify-runtime accepts the stack before the held-aside tunnel is enabled'
       cat "$output" >&2
     fi
+  elif [[ $scenario == runtime-cloudflared-token-missing ]]; then
+    if ((status != 0)) \
+      && grep -Fq 'FAIL runtime-readiness: cloudflared token file cannot be read' "$output" \
+      && ! grep -Fq 'PASS cloudflared tunnel held aside' "$output"; then
+      ok 'verify-runtime rejects a missing cloudflared token file'
+    else
+      not_ok 'verify-runtime rejects a missing cloudflared token file'
+      cat "$output" >&2
+    fi
   elif [[ $scenario == runtime-cache-filled-peak ]]; then
     if ((status == 0)) && grep -Fq 'service=postgres ' "$output" \
       && grep -Fq 'peak=71303168 bytes unreclaimable=31195136 bytes limit=71303168 bytes headroom=40108032 bytes' "$output" \
@@ -2288,6 +2299,8 @@ run_oom_event_monitor_real_daemon_case() {
 if python3 - "$SCRIPT_DIR/cloudflared-probe.py" <<'PY'
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -2324,6 +2337,9 @@ finally:
 
 with TemporaryDirectory() as directory:
     token_file = Path(directory) / "cloudflared.env"
+    missing_token_file = Path(directory) / "missing-cloudflared.env"
+    with redirect_stderr(StringIO()):
+        assert probe.main(["cloudflared-probe.py", "token-configured", str(missing_token_file)]) == 2
     token_file.write_text('TUNNEL_TOKEN=""\n', encoding="utf-8")
     assert not probe.tunnel_token_configured(str(token_file))
     token_file.write_text("TUNNEL_TOKEN=fixture-token\n", encoding="utf-8")
@@ -2347,6 +2363,7 @@ run_verify_runtime_case runtime-cloudflared-omitted '' 200000 180 after-idle-360
 run_verify_runtime_case runtime-cloudflared-disconnected \
   'FAIL runtime-readiness: services not ready within 5 seconds' 200000 5
 run_verify_runtime_case runtime-cloudflared-held-aside ''
+run_verify_runtime_case runtime-cloudflared-token-missing ''
 run_verify_runtime_case runtime-oom-event-recovered 'FAIL startup-oom-events: OOM event for container-teagramd'
 run_verify_runtime_case runtime-event-gap 'FAIL startup-oom-events: event monitor continuity was interrupted'
 run_verify_runtime_case runtime-event-no-monitor 'FAIL startup-oom-events: no monitor startup record'

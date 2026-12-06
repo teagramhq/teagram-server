@@ -46,8 +46,14 @@ elif python3 "$SCRIPT_DIR/cloudflared-probe.py" token-configured \
   LONG_RUNNING_SERVICES+=(cloudflared)
   CLOUDFLARED_ENABLED=1
 else
-  CLOUDFLARED_ENABLED=0
-  printf '%s\n' 'PASS cloudflared tunnel held aside; tunnel profile disabled'
+  token_probe_status=$?
+  if ((token_probe_status == 1)); then
+    CLOUDFLARED_ENABLED=0
+    printf '%s\n' 'PASS cloudflared tunnel held aside; tunnel profile disabled'
+  else
+    printf '%s\n' 'FAIL runtime-readiness: cloudflared token file cannot be read'
+    exit 1
+  fi
 fi
 CLOUDFLARED_ENABLED=${CLOUDFLARED_ENABLED:-0}
 
