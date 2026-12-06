@@ -1043,6 +1043,44 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  test-go-sqlite:
+    name: 'test: go (sqlite)'
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Cache Go modules
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: go-mod-${{ runner.os }}-
+
+      - name: Download Go modules
+        run: go mod download
+
+      # Restore the main Go test build snapshot so the SQLite lane reuses
+      # packages already compiled by test: go.
+      - name: Restore Go build cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
+
+      - name: Run SQLite store suite
+        run: make test-sqlite
+
   test-go-e2e:
     name: 'test: go-e2e'
     outputs:
@@ -2747,6 +2785,7 @@ jobs:
     needs:
       - check-security
       - test-go
+      - test-go-sqlite
       - check-sticker-license
       - test-photo-worker
       - test-real-server-fixtures
@@ -2786,6 +2825,7 @@ jobs:
         env:
           CHECK_SECURITY_RESULT: ${{ needs.check-security.result }}
           TEST_GO_RESULT: ${{ needs.test-go.result }}
+          TEST_GO_SQLITE_RESULT: ${{ needs.test-go-sqlite.result }}
           CHECK_STICKER_LICENSE_RESULT: ${{ needs.check-sticker-license.result }}
           LINT_GO_RESULT: ${{ needs.lint-go.result }}
           CHECK_SQLC_DRIFT_RESULT: ${{ needs.check-sqlc-drift.result }}
@@ -2829,6 +2869,7 @@ jobs:
           lane_results=(
             "check-security=$CHECK_SECURITY_RESULT"
             "test-go=$TEST_GO_RESULT"
+            "test-go-sqlite=$TEST_GO_SQLITE_RESULT"
             "check-sticker-license=$CHECK_STICKER_LICENSE_RESULT"
             "test-photo-worker=$TEST_PHOTO_WORKER_RESULT"
             "test-real-server-fixtures=$TEST_REAL_SERVER_FIXTURES_RESULT"
@@ -2863,6 +2904,7 @@ jobs:
           )
           if [[ "$CHECK_SECURITY_RESULT" != "success" ||
                 "$TEST_GO_RESULT" != "success" ||
+                "$TEST_GO_SQLITE_RESULT" != "success" ||
                 "$CHECK_STICKER_LICENSE_RESULT" != "success" ||
                 "$TEST_PHOTO_WORKER_RESULT" != "success" ||
                 "$TEST_REAL_SERVER_FIXTURES_RESULT" != "success" ||
