@@ -29,7 +29,7 @@ fail() {
 }
 
 check() {
-  local rules expected_rule rule_count
+  local rules expected_rule rule_count first_rule
   expected_rule="-A INPUT -s $SOURCE_CIDR -j DROP"
   [[ -f "$RULE_SCRIPT" && ! -L "$RULE_SCRIPT" ]] || fail 'persistent firewall rule script is missing or unsafe'
   [[ "$(stat -c '%u:%a' "$RULE_SCRIPT")" == '0:700' ]] || fail 'firewall rule script must be root-owned mode 0700'
@@ -42,7 +42,8 @@ check() {
   rules=$(/usr/sbin/iptables -w 10 -S INPUT) || fail 'host INPUT rules could not be inspected'
   rule_count=$(awk -v expected="$expected_rule" '$0 == expected { count++ } END { print count + 0 }' <<< "$rules")
   [[ "$rule_count" == 1 ]] || fail 'host INPUT drop rule is missing or duplicated'
-  [[ "${rules%%$'\n'*}" == "$expected_rule" ]] || fail 'host INPUT drop rule is not first'
+  first_rule=$(awk '$1 == "-A" { print; exit }' <<< "$rules")
+  [[ "$first_rule" == "$expected_rule" ]] || fail 'host INPUT drop rule is not first'
 }
 
 [[ "$EUID" -eq 0 ]] || fail 'operation must run as root'

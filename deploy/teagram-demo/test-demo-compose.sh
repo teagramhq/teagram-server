@@ -47,6 +47,7 @@ python3 - "$TMP_DIR/demo-compose.json" "$TMP_DIR/demo-compose-fallback.json" \
   "$TMP_DIR/tailnet-compose.json" "$SCRIPT_DIR" <<'PY'
 import json
 import pathlib
+import subprocess
 import sys
 
 
@@ -229,6 +230,17 @@ require(rollout.index('probe_tailnet_isolation.py" --charlie') < rollout.index("
 firewall = (script_dir / "ops/install-demo-egress-input-firewall.sh").read_text(encoding="utf-8")
 require("SOURCE_CIDR=198.18.132.0/29" in firewall, "host INPUT policy is not scoped to the direct egress subnet")
 require("-I INPUT 1 -s 198.18.132.0/29 -j DROP" in firewall, "host INPUT policy does not block the direct egress bridge")
+rule_selector = '$1 == "-A" { print; exit }'
+require(
+    "first_rule=$(awk '$1 == \"-A\" { print; exit }' <<< \"$rules\")" in firewall,
+    "host INPUT policy check does not skip the built-in policy line",
+)
+expected_rule = "-A INPUT -s 198.18.132.0/29 -j DROP"
+rules = f"-P INPUT ACCEPT\n{expected_rule}\n-A INPUT -j ACCEPT\n"
+first_rule = subprocess.run(
+    ["awk", rule_selector], input=rules, text=True, capture_output=True, check=True
+).stdout.rstrip("\n")
+require(first_rule == expected_rule, "host INPUT policy check does not inspect the first appended rule")
 require("Before=docker.service" in firewall, "host INPUT policy is not restored before Docker starts")
 init = (script_dir / "init-demo.sh").read_text(encoding="utf-8")
 require('if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then' in init and "install-demo-egress-input-firewall.sh\" apply" in init, "initial install does not limit the host firewall to charlie")
