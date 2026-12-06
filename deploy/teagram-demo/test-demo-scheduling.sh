@@ -288,7 +288,8 @@ mkdir -m 0700 "$RUNNER_STATE" "$RUNNER_BIN" "$RUNNER_RUN_DIR"
 mkdir -m 0700 "$RUNNER_RUNTIME_DIR"
 chmod 0555 "$RUNNER_RUN_DIR"
 [[ "$(stat -c '%a' "$RUNNER_RUN_DIR")" == 555 ]] || fail 'test /run root is not read-only'
-if ( : > "$RUNNER_RUN_DIR/outside-runtime-directory" ) 2>/dev/null; then
+if setpriv --bounding-set=-dac_override -- bash -c \
+  ': > "$1/outside-runtime-directory"' _ "$RUNNER_RUN_DIR" 2>/dev/null; then
   fail 'test /run root allowed writes outside the runtime directory'
 fi
 go build -o "$ACTIVITY_LEGACY_READER" "$SCRIPT_DIR/testdata/legacy-activity-credential-reader.go"
