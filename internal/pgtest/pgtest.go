@@ -632,6 +632,13 @@ func SkipSQLite(tb testing.TB, reason string) {
 	if strings.TrimSpace(reason) == "" || strings.ContainsAny(reason, "\r\n\t") {
 		tb.Fatalf("pgtest: SQLite opt-out for %q needs a single-line reason", tb.Name())
 	}
+	dialect, err := testDialect()
+	if err != nil {
+		tb.Fatalf("pgtest dialect: %v", err)
+	}
+	if dialect != sqliteDialect {
+		return
+	}
 	if err := loadSQLiteOptOuts(); err != nil {
 		tb.Fatalf("pgtest: read SQLite opt-outs: %v", err)
 	}
@@ -642,13 +649,7 @@ func SkipSQLite(tb testing.TB, reason string) {
 	if listedReason != reason {
 		tb.Fatalf("pgtest: SQLite opt-out for %q says %q, list says %q", tb.Name(), reason, listedReason)
 	}
-	dialect, err := testDialect()
-	if err != nil {
-		tb.Fatalf("pgtest dialect: %v", err)
-	}
-	if dialect == sqliteDialect {
-		tb.Skipf("SQLite opt-out: %s", reason)
-	}
+	tb.Skipf("SQLite opt-out: %s", reason)
 }
 
 func lookupSQLiteOptOut(reasons map[string]string, name string) (string, bool) {

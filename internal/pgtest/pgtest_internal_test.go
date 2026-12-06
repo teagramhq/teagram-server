@@ -29,6 +29,11 @@ func TestSQLiteOptOutLookupAllowsParentEntryForSubtests(t *testing.T) {
 	}
 }
 
+func TestSkipSQLiteDoesNotRequireManifestEntryForPostgres(t *testing.T) {
+	t.Setenv(dialectEnv, postgresDialect)
+	SkipSQLite(t, "helper-level PostgreSQL behavior")
+}
+
 func TestContainerOptionsUseConfiguredContainerName(t *testing.T) {
 	SkipSQLite(t, "inspects the reusable Postgres container configuration")
 	const configuredName = "tg-test-pg-e2e"
