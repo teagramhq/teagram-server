@@ -161,9 +161,10 @@ export function createWebSocketObservation({ expectedWorkerConnectionCount } = {
     const targetMatch = entries.every((connection) => connection.match);
     if (malformed) return diagnosticResult("observation-malformed", targets, handshakes, false, 0);
     if (pendingHandshakes.size > 0) return diagnosticResult("untracked-handshake", targets, handshakes, false, 0);
-    if (workerUnobservable || (earlyWorkerLoad && !completeExpectedWorkerProof())) {
+    if (workerUnobservable) {
       return diagnosticResult("worker-unobservable", targets, handshakes, false, 0);
     }
+    if (earlyWorkerLoad && targets === 0) return diagnosticResult("worker-unobservable", targets, handshakes, false, 0);
     if (closed && pendingWorkers > 0) return diagnosticResult("worker-pending", targets, handshakes, false, 0);
     if (targets === 0) return diagnosticResult("no-target", targets, handshakes, false, 0);
 
@@ -192,6 +193,9 @@ export function createWebSocketObservation({ expectedWorkerConnectionCount } = {
       if (connection.responses === 0) {
         return diagnosticResult(`socket-${index + 1}-no-handshake`, targets, handshakes, targetMatch, 0);
       }
+    }
+    if (earlyWorkerLoad && !completeExpectedWorkerProof()) {
+      return diagnosticResult("worker-unobservable", targets, handshakes, false, 0);
     }
     return null;
   }

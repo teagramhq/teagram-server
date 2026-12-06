@@ -438,6 +438,74 @@ test("an early SharedWorker load without its expected socket still fails closed"
   assert.equal(value.diagnostic().wss_diagnostic, "worker-unobservable");
 });
 
+test("an early SharedWorker socket to the wrong endpoint reports its mismatch", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
+    expectedWorkerConnectionCount: 1,
+  });
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketCreated",
+    params: { requestId: "early-worker-wrong-endpoint", url: "wss://other.example/apiws" },
+  });
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketHandshakeResponseReceived",
+    params: { requestId: "early-worker-wrong-endpoint", response: { status: 101 } },
+  });
+
+  assert.deepEqual(value.diagnostic(), {
+    wss_diagnostic: "socket-1-target-mismatch",
+    wss_targets: 1,
+    wss_handshakes: 1,
+    wss_target_match: false,
+    wss_status: 101,
+  });
+});
+
+test("an early SharedWorker socket with a rejected handshake reports its status", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
+    expectedWorkerConnectionCount: 1,
+  });
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketCreated",
+    params: { requestId: "early-worker-rejected", url: expectedEndpoint },
+  });
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketHandshakeResponseReceived",
+    params: { requestId: "early-worker-rejected", response: { status: 503 } },
+  });
+
+  assert.deepEqual(value.diagnostic(), {
+    wss_diagnostic: "socket-1-handshake-not-101",
+    wss_targets: 1,
+    wss_handshakes: 1,
+    wss_target_match: true,
+    wss_status: 503,
+  });
+});
+
+test("an early SharedWorker opening an extra socket fails the exact count proof", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
+    expectedWorkerConnectionCount: 1,
+  });
+  for (const requestId of ["early-worker-1", "early-worker-2"]) {
+    browser.workerMessage("observer-worker", {
+      method: "Network.webSocketCreated",
+      params: { requestId, url: expectedEndpoint },
+    });
+    browser.workerMessage("observer-worker", {
+      method: "Network.webSocketHandshakeResponseReceived",
+      params: { requestId, response: { status: 101 } },
+    });
+  }
+
+  assert.deepEqual(value.diagnostic(), {
+    wss_diagnostic: "worker-unobservable",
+    wss_targets: 2,
+    wss_handshakes: 2,
+    wss_target_match: false,
+    wss_status: 0,
+  });
+});
+
 test("worker sockets to another endpoint fail closed", async () => {
   const { value, browser } = await sharedWorkerObservation();
   browser.workerMessage("observer-worker", {
