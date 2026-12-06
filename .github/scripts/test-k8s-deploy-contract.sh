@@ -250,6 +250,7 @@ fi
    "$(yq -r '.spec.egress[1].to[0].podSelector.matchLabels."app.kubernetes.io/name"' deploy/k8s/base/tailscale-proxy-egress.yaml)" == linkselector &&
    "$(yq -r '[.spec.egress[2].ports[].port] | join(",")' deploy/k8s/base/tailscale-proxy-egress.yaml)" == '53,53' &&
    "$(yq -r '.spec.egress[3].to[0].ipBlock.cidr' deploy/k8s/base/tailscale-proxy-egress.yaml)" == 0.0.0.0/0 &&
+   "$(yq -r '.spec.egress[3].ports[0].protocol // "TCP"' deploy/k8s/base/tailscale-proxy-egress.yaml)" == TCP &&
    "$(yq -r '.spec.egress[3].ports | map(if has("port") then .port else "any" end) | join(",")' deploy/k8s/base/tailscale-proxy-egress.yaml)" == '443,any' &&
    "$(yq -r '.spec.egress[3].ports[1].protocol' deploy/k8s/base/tailscale-proxy-egress.yaml)" == UDP &&
    "$(yq -r '.spec.egress[3].to[0].ipBlock.except | join(",")' deploy/k8s/base/tailscale-proxy-egress.yaml)" == '10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,169.254.0.0/16,127.0.0.0/8' &&
