@@ -54,7 +54,7 @@ TG_PUBLIC_LINK_PREFIX=https://demo.teagram.io/
 TG_FRAGMENT_LINK_HOST=demo.teagram.io
 TG_AUTHKEY_ENC_KEY=$DIGEST
 TEAGRAM_DEMO_TURNSTILE_SITE_KEY=fixture-site-key
-TEAGRAM_DEMO_IMAGE_REF=teagramd@sha256:$DIGEST
+TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:$DIGEST
 TG_RSA_KEY_FINGERPRINT=42
 EOF
 chmod 600 "$ENV_FILE"
