@@ -49,22 +49,49 @@ type exchangeScriptConn struct {
 type exchangeTestClientConn struct {
 	transport.Conn
 
-	rsaKey        *rsa.PrivateKey
-	fault         string
-	fakeReqPQ     *mt.ReqPqMultiRequest
-	fakeReqPQSent bool
-	initialNonce  bin.Int128
-	resPQs        []mt.ResPQ
-	aesKey        []byte
-	aesIV         []byte
+	rsaKey              *rsa.PrivateKey
+	fault               string
+	fakeReqPQ           *mt.ReqPqMultiRequest
+	fakeReqPQSent       bool
+	fakeResponseSkipped bool
+	fakeSendDone        chan error
+	pendingRealReqPQ    []byte
+	initialNonce        bin.Int128
+	resPQs              []mt.ResPQ
+	aesKey              []byte
+	aesIV               []byte
 }
 
 func (c *exchangeTestClientConn) Recv(ctx context.Context, b *bin.Buffer) error {
 	if err := c.Conn.Recv(ctx, b); err != nil {
+		if c.fakeSendDone != nil && !c.fakeResponseSkipped {
+			<-c.fakeSendDone
+		}
 		return err
 	}
 	if res, ok := exchangeTestDecodeResPQ(b.Copy()); ok {
 		c.resPQs = append(c.resPQs, res)
+	}
+	if c.fakeReqPQ != nil && c.fakeReqPQSent && !c.fakeResponseSkipped {
+		c.fakeResponseSkipped = true
+		if err := <-c.fakeSendDone; err != nil {
+			return err
+		}
+		var realRequest bin.Buffer
+		realRequest.ResetTo(c.pendingRealReqPQ)
+		if err := c.Conn.Send(ctx, &realRequest); err != nil {
+			return err
+		}
+		var realResponse bin.Buffer
+		if err := c.Conn.Recv(ctx, &realResponse); err != nil {
+			return err
+		}
+		res, ok := exchangeTestDecodeResPQ(realResponse.Copy())
+		if !ok {
+			return errors.New("real req_pq did not receive ResPQ")
+		}
+		c.resPQs = append(c.resPQs, res)
+		b.ResetTo(realResponse.Copy())
 	}
 	return nil
 }
@@ -88,38 +115,37 @@ func (c *exchangeTestClientConn) Send(ctx context.Context, b *bin.Buffer) error 
 	switch id {
 	case mt.ReqPqMultiRequestTypeID:
 		var request mt.ReqPqMultiRequest
-		if err := request.Decode(&payload); err == nil {
-			c.initialNonce = request.Nonce
-		}
-	case mt.ReqDHParamsRequestTypeID:
-		var request mt.ReqDHParamsRequest
 		if err := request.Decode(&payload); err != nil {
 			return err
 		}
+		c.initialNonce = request.Nonce
 		if c.fakeReqPQ != nil && !c.fakeReqPQSent {
 			fakeRequest := *c.fakeReqPQ
-			fakeRequest.Nonce = c.initialNonce
+			if fakeRequest.Nonce == c.initialNonce {
+				return errors.New("fake req_pq nonce must differ from the real nonce")
+			}
 			fakeFrame, err := exchangeTestEncodePlainFrame(
 				int64(proto.NewMessageID(time.Now(), proto.MessageFromClient)), &fakeRequest,
 			)
 			if err != nil {
 				return err
 			}
-			var fakeBuffer bin.Buffer
-			fakeBuffer.ResetTo(fakeFrame)
-			if err := c.Conn.Send(ctx, &fakeBuffer); err != nil {
-				return err
-			}
-			var fakeResponse bin.Buffer
-			if err := c.Conn.Recv(ctx, &fakeResponse); err != nil {
-				return err
-			}
-			res, ok := exchangeTestDecodeResPQ(fakeResponse.Copy())
-			if !ok {
-				return errors.New("fake req_pq did not receive ResPQ")
-			}
-			c.resPQs = append(c.resPQs, res)
+			c.pendingRealReqPQ = wire
+			c.fakeSendDone = make(chan error, 1)
 			c.fakeReqPQSent = true
+			go func() {
+				var fakeBuffer bin.Buffer
+				fakeBuffer.ResetTo(fakeFrame)
+				c.fakeSendDone <- c.Conn.Send(ctx, &fakeBuffer)
+			}()
+			return nil
+		}
+		frame.ResetTo(wire)
+		return c.Conn.Send(ctx, &frame)
+	case mt.ReqDHParamsRequestTypeID:
+		var request mt.ReqDHParamsRequest
+		if err := request.Decode(&payload); err != nil {
+			return err
 		}
 		switch c.fault {
 		case "req-dh-decrypt":
@@ -458,7 +484,7 @@ func TestExchangeGeneratesRandomPQForEachHandshake(t *testing.T) {
 	}
 }
 
-func TestExchangeIgnoresFakeReqPQAndReusesServerNonce(t *testing.T) {
+func TestExchangeIgnoresLeadingFakeReqPQAndUsesRealNonce(t *testing.T) {
 	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)
@@ -481,10 +507,16 @@ func TestExchangeIgnoresFakeReqPQAndReusesServerNonce(t *testing.T) {
 		t.Fatal("fake req_pq_multi was not sent")
 	}
 	if len(conn.resPQs) != 2 {
-		t.Fatalf("received %d ResPQ messages, want initial and fake-request responses", len(conn.resPQs))
+		t.Fatalf("received %d ResPQ messages, want fake and real request responses", len(conn.resPQs))
 	}
-	if conn.resPQs[1].Nonce != conn.resPQs[0].Nonce {
-		t.Fatalf("fake req_pq response nonce = %v, want initial nonce %v", conn.resPQs[1].Nonce, conn.resPQs[0].Nonce)
+	if conn.resPQs[0].Nonce != fakeNonce {
+		t.Fatalf("first ResPQ nonce = %v, want fake request nonce %v", conn.resPQs[0].Nonce, fakeNonce)
+	}
+	if conn.resPQs[0].Nonce == conn.initialNonce {
+		t.Fatal("fake and real req_pq requests used the same nonce")
+	}
+	if conn.resPQs[1].Nonce != conn.initialNonce {
+		t.Fatalf("second ResPQ nonce = %v, want real request nonce %v", conn.resPQs[1].Nonce, conn.initialNonce)
 	}
 	if conn.resPQs[0].ServerNonce != conn.resPQs[1].ServerNonce {
 		t.Fatalf("server nonce changed across fake req_pq: %v then %v", conn.resPQs[0].ServerNonce, conn.resPQs[1].ServerNonce)
