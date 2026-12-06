@@ -260,11 +260,15 @@ unset CRONTAB_READ_DELAY CRONTAB_WRITE_DELAY
 
 # Activity inventory: must be a regular, non-symlink, mode 0600 file owned by the expected uid.
 OWNER=$(id -u)
+OTHER_UID=0
+if [[ "$OWNER" == 0 ]]; then
+  OTHER_UID=65534
+fi
 INVENTORY="$WORK_DIR/inventory.json"
 printf '{}\n' > "$INVENTORY"
 chmod 0600 "$INVENTORY"
 demo_activity_inventory_check "$INVENTORY" "$OWNER" || fail 'valid inventory was rejected'
-demo_activity_inventory_check "$INVENTORY" 0 && fail 'inventory owned by another uid was accepted'
+demo_activity_inventory_check "$INVENTORY" "$OTHER_UID" && fail 'inventory owned by another uid was accepted'
 chmod 0644 "$INVENTORY"
 demo_activity_inventory_check "$INVENTORY" "$OWNER" && fail 'inventory with mode 0644 was accepted'
 chmod 0600 "$INVENTORY"
@@ -598,7 +602,7 @@ demo_wipe_lock_prepare "$LOCK" "$OWNER" || fail 'wipe lock could not be created'
 ln -s "$WORK_DIR/elsewhere" "$WORK_DIR/activity-state/link.lock"
 demo_wipe_lock_prepare "$WORK_DIR/activity-state/link.lock" "$OWNER" && fail 'dangling symlink lock was accepted'
 [[ ! -e "$WORK_DIR/elsewhere" ]] || fail 'lock preparation followed a symlink'
-demo_wipe_lock_prepare "$LOCK" 0 && fail 'wipe lock owned by another uid was accepted'
+demo_wipe_lock_prepare "$LOCK" "$OTHER_UID" && fail 'wipe lock owned by another uid was accepted'
 
 # Lock behaviour with real flock: activity skips while the wipe holds the lock,
 # the wipe waits only a bounded time for activity, and both proceed when free.
