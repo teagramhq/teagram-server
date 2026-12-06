@@ -355,6 +355,9 @@ git() { printf '%s\n' "$*" >> "$GIT_LOG"; }
 restore_checkout_after_deploy 75 previous-revision 2> "$TMP_DIR/post-cutover.err"
 [[ ! -s "$GIT_LOG" ]]
 grep -Fq 'preserving the checkout after post-cutover maintenance failed' "$TMP_DIR/post-cutover.err"
+restore_checkout_after_deploy 76 previous-revision 2> "$TMP_DIR/rollback-preserved.err"
+[[ ! -s "$GIT_LOG" ]]
+grep -Fq 'preserving the checkout after a verified rollback' "$TMP_DIR/rollback-preserved.err"
 restore_checkout_after_deploy 1 previous-revision
 grep -Fqx -- '-C /opt/teagram-demo reset --hard previous-revision' "$GIT_LOG"
 BASH
@@ -1093,7 +1096,9 @@ checks = {
         and 'elif (( rc != 0 && CUTOVER_COMMITTED == 1 ))' in charlie_cleanup
         and 'rc=75' in charlie_cleanup
     ),
-    "forced command skips checkout restore for committed deploy status": 'deploy_rc == 75' in forced
+    "forced command preserves the checkout for committed deploys and verified rollbacks": (
+        'deploy_rc == 75' in forced and 'deploy_rc == 76' in forced
+    )
     and 'restore_checkout_after_deploy "$deploy_rc" "$previous"' in forced,
     "all writable Lima runtime paths are outside the privileged checkout": all(
         f"/var/lib/teagram-demo/lima/runtime/{suffix}" in compose

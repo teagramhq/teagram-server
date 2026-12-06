@@ -14,7 +14,13 @@ sed -n '/^demo_cleanup() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$ROLLBACK_FU
 cat > "$TMP_DIR/seed-demo.sh" <<'SH'
 #!/usr/bin/env bash
 set -Eeuo pipefail
-printf 'seed %s\n' "$*" >> "$CALLS"
+printf 'seed image=%s %s\n' "${TEAGRAM_DEMO_IMAGE_REF:-unset}" "$*" >> "$CALLS"
+if [[ "$*" == *--verify-seed* || "$*" == *--verify-turnstile* ]] &&
+  [[ "${TEAGRAM_DEMO_IMAGE_REF:-}" != "${CANDIDATE_IMAGE_REF:-}" ]]; then
+  printf 'rollback used an incompatible seed probe image=%s\n' \
+    "${TEAGRAM_DEMO_IMAGE_REF:-unset}" >&2
+  exit 1
+fi
 if [[ "${FAIL_VERIFY_SEED_ONCE:-false}" == true && "$*" == *--verify-seed* &&
   -n "${VERIFY_SEED_MARKER:-}" && ! -e "$VERIFY_SEED_MARKER" ]]; then
   : > "$VERIFY_SEED_MARKER"
@@ -123,6 +129,7 @@ PREV_IMAGE_REF=$FIXTURE_PREVIOUS_IMAGE
 PREV_IMAGE_REVISION=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 PREV_TAILNET_ENABLED=false
 PREV_WEB_RELEASE=
+SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 UNTRUSTED_PROBE_CONTAINER=
 CLIENT_CONFIG_UPDATED=0
 DEMO_CLIENT_CONFIG=$FIXTURE_CLIENT_CONFIG
@@ -137,13 +144,15 @@ CUTOVER_COMMITTED=0
 TAILNET_STATE_CAPTURED=0
 ACTIVE_SERVER=teagramd
 CANDIDATE_IMAGE=$FIXTURE_CANDIDATE_IMAGE
+CANDIDATE_IMAGE_REF=$FIXTURE_CANDIDATE_IMAGE
 export CANDIDATE_IMAGE
+export CANDIDATE_IMAGE_REF
 trap demo_cleanup EXIT
 case "${FAILURE_POINT:-health}" in
   verify-seed)
     printf '%s\n' stopped > "$SERVER_IMAGE_STATE"
     TEAGRAM_DEMO_IMAGE_REF=$CANDIDATE_IMAGE demo_seed_compose up -d --no-deps teagramd
-    "$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint teagramd:2443
+    TEAGRAM_DEMO_IMAGE_REF=$CANDIDATE_IMAGE "$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint teagramd:2443
     ;;
   health)
     TEAGRAM_DEMO_IMAGE_REF=$CANDIDATE_IMAGE demo_compose up -d --wait --wait-timeout 120 teagramd
@@ -160,6 +169,7 @@ printf '%s\n' stopped > "$TMP_DIR/edge-state"
 printf '%s\n' false > "$TMP_DIR/serving-state"
 rm -f -- "$TMP_DIR/seed-state" "$TMP_DIR/verify-seed-failed"
 : > "$TMP_DIR/calls"
+rollback_status=0
 if ROLLBACK_FUNCTION="$ROLLBACK_FUNCTION" FIXTURE_DIR="$TMP_DIR" \
   FIXTURE_CALLS="$TMP_DIR/calls" \
   FIXTURE_SERVER_IMAGE_STATE="$TMP_DIR/server-image" \
@@ -177,7 +187,13 @@ if ROLLBACK_FUNCTION="$ROLLBACK_FUNCTION" FIXTURE_DIR="$TMP_DIR" \
   bash "$TMP_DIR/failed-health-deploy.sh"; then
   printf '%s\n' 'deployment contract accepted an unhealthy candidate' >&2
   exit 1
+else
+  rollback_status=$?
 fi
+[[ "$rollback_status" == 76 ]] || {
+  printf 'verified health-check rollback returned %s instead of status 76\n' "$rollback_status" >&2
+  exit 1
+}
 
 [[ "$(<"$TMP_DIR/server-image")" == previous ]] || {
   printf '%s\n' 'rollback did not restore the previous pinned image' >&2
@@ -191,11 +207,11 @@ grep -Fq "image=$PREVIOUS_IMAGE service=teagramd" "$TMP_DIR/calls" || {
   printf '%s\n' 'rollback did not start the previous server image' >&2
   exit 1
 }
-grep -Fq 'seed --verify-seed --endpoint teagramd:2443' "$TMP_DIR/calls" || {
+grep -Fq "seed image=$CANDIDATE_IMAGE --verify-seed --endpoint teagramd:2443" "$TMP_DIR/calls" || {
   printf '%s\n' 'rollback did not verify the previous seed endpoint' >&2
   exit 1
 }
-grep -Fq 'seed --verify-turnstile --endpoint teagramd:2443' "$TMP_DIR/calls" || {
+grep -Fq "seed image=$CANDIDATE_IMAGE --verify-turnstile --endpoint teagramd:2443" "$TMP_DIR/calls" || {
   printf '%s\n' 'rollback did not verify Siteverify on the previous image' >&2
   exit 1
 }
@@ -211,6 +227,7 @@ printf '%s\n' stopped > "$TMP_DIR/edge-state"
 printf '%s\n' false > "$TMP_DIR/serving-state"
 rm -f -- "$TMP_DIR/seed-state" "$TMP_DIR/verify-seed-failed"
 : > "$TMP_DIR/calls"
+rollback_status=0
 if ROLLBACK_FUNCTION="$ROLLBACK_FUNCTION" FIXTURE_DIR="$TMP_DIR" \
   FIXTURE_CALLS="$TMP_DIR/calls" \
   FIXTURE_SERVER_IMAGE_STATE="$TMP_DIR/server-image" \
@@ -230,7 +247,13 @@ if ROLLBACK_FUNCTION="$ROLLBACK_FUNCTION" FIXTURE_DIR="$TMP_DIR" \
   bash "$TMP_DIR/failed-health-deploy.sh"; then
   printf '%s\n' 'deployment contract accepted a failed seed verification' >&2
   exit 1
+else
+  rollback_status=$?
 fi
+[[ "$rollback_status" == 76 ]] || {
+  printf 'verified seed-failure rollback returned %s instead of status 76\n' "$rollback_status" >&2
+  exit 1
+}
 
 [[ "$(<"$TMP_DIR/server-image")" == previous ]] || {
   printf '%s\n' 'seed verification failure did not restore the previous image' >&2

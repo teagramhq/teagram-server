@@ -38,6 +38,18 @@ PREV_TAILNET_ENABLED=false
 PREV_WEB_RELEASE=
 DEMO_ENV_BACKUP=
 UNTRUSTED_PROBE_CONTAINER=
+
+demo_check_edge_config() {
+  local target_render=$1 edge_image edge_platform
+  edge_image=$(jq -er '.services.edge.image | select(type == "string" and length > 0)' "$target_render") || return 1
+  edge_platform=$(jq -er '.services.edge.platform | select(type == "string" and length > 0)' "$target_render") || return 1
+  docker run --rm --network none --platform "$edge_platform" \
+    --read-only --user 101:101 --cap-drop ALL --security-opt no-new-privileges \
+    --tmpfs /tmp:rw,noexec,nosuid,size=16m,mode=1777 \
+    --mount "type=bind,source=$DEMO_SCRIPT_DIR/nginx-config,target=/etc/nginx/demo,readonly" \
+    --entrypoint nginx "$edge_image" -c /etc/nginx/demo/nginx.conf -t
+}
+
 demo_capture_env_for_rollback() {
   [[ -f "$DEMO_ENV_FILE" && ! -L "$DEMO_ENV_FILE" ]] || {
     demo_fail 'demo environment is unavailable for rollback snapshot'
@@ -223,8 +235,10 @@ demo_cleanup() {
       if (( rollback_rc == 0 )); then
         TEAGRAM_DEV_TAILNET_ENABLED="$PREV_TAILNET_ENABLED" \
           demo_compose up -d --remove-orphans --force-recreate --wait --wait-timeout 120 teagramd || rollback_rc=1
-        "$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint teagramd:2443 || rollback_rc=1
-        "$SCRIPT_DIR/seed-demo.sh" --verify-turnstile --endpoint teagramd:2443 || rollback_rc=1
+        TEAGRAM_DEMO_IMAGE_REF="$CANDIDATE_IMAGE_REF" \
+          "$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint teagramd:2443 || rollback_rc=1
+        TEAGRAM_DEMO_IMAGE_REF="$CANDIDATE_IMAGE_REF" \
+          "$SCRIPT_DIR/seed-demo.sh" --verify-turnstile --endpoint teagramd:2443 || rollback_rc=1
         TAILNET_SMOKE_ARGS=()
         if [[ "$PREV_TAILNET_ENABLED" == true ]]; then TAILNET_SMOKE_ARGS+=(--tailnet-port 8081); fi
         if (( rollback_rc == 0 )); then
@@ -284,6 +298,9 @@ demo_cleanup() {
   fi
   if (( rc == 0 && CUTOVER_COMMITTED == 1 && POST_CUTOVER_RETENTION_FAILED == 1 )); then
     printf 'demo deployment remains verified at revision=%s; image retention failed\n' "$SHA" >&2
+  elif (( rc != 0 && ROLLBACK_CONFIRMED == 1 )); then
+    printf 'demo rollback verified; preserving checkout revision=%s for the active edge config\n' "$SHA" >&2
+    rc=76
   elif (( rc != 0 && CUTOVER_COMMITTED == 1 )); then
     rc=75
   fi
@@ -357,7 +374,7 @@ TARGET_RENDER="$TMP_DIR/target-render.json"
 TARGET_INVENTORY="$TMP_DIR/target-inventory.json"
 demo_render_config "$TARGET_RENDER"
 demo_check_blob_mount "$TARGET_RENDER"
-demo_compose run --rm --no-deps --entrypoint nginx edge -c /etc/nginx/demo/nginx.conf -t >/dev/null ||
+demo_check_edge_config "$TARGET_RENDER" ||
   demo_fail 'public edge configuration failed its syntax check'
 if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then
   "$SCRIPT_DIR/ops/install-demo-egress-input-firewall.sh" apply

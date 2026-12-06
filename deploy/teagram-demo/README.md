@@ -17,14 +17,14 @@ blob mounts, and its existing secret mounts.
 
 The server joins the internal backend bridge and the dedicated direct-egress
 bridge `198.18.132.0/29`. That bridge has IPv6 disabled and belongs only to
-`teagramd`. Before a deploy stops public traffic, it installs and verifies an
-INPUT drop for the whole bridge subnet on the demo host. A root-owned systemd
-unit restores that rule before Docker starts after a host reboot. This blocks
-the server from reaching host services through the bridge gateway; public
-outbound HTTPS remains available for fixed Siteverify requests. The deploy
-probe runs inside the server's network namespace and checks the host, LAN,
-private, CGNAT, link-local, tailnet and demo bridge gateway addresses alongside
-public HTTPS and Siteverify.
+`teagramd`. Before a deploy stops public traffic, it installs and verifies host
+INPUT drops for that whole egress subnet and the server's backend address
+`198.18.130.253/32`. A root-owned systemd unit restores both rules before
+Docker starts after a host reboot. This blocks the server from reaching host
+services through either bridge; public outbound HTTPS remains available for
+fixed Siteverify requests. The deploy probe runs inside the server's network
+namespace and checks the host, LAN, private, CGNAT, link-local, tailnet and demo
+bridge gateway addresses alongside public HTTPS and Siteverify.
 
 The install script waits until the public client config exposes
 `wss://demo.teagram.io/apiws` and the tracked API seeder is ready. It keeps the
@@ -54,9 +54,10 @@ layout and policy:
   install -d -o 65532 -g 65532 -m 0700 /srv/teagram-demo-blobs/data
   ```
 
-- The host firewall drops INPUT traffic sourced from `198.18.132.0/29`; deploy
-  installs the exact rule and enables its root-owned systemd unit. The LXC is
-  not joined to the tailnet. Do not expose `2443`, `2446`, Postgres or Docker.
+- The host firewall drops INPUT traffic sourced from `198.18.132.0/29` and
+  `198.18.130.253/32`; deploy installs both exact rules and enables their
+  root-owned systemd unit. The LXC is not joined to the tailnet. Do not expose
+  `2443`, `2446`, Postgres or Docker.
 - `teagramd` joins the internal backend network and its dedicated IPv4 egress
   bridge. It reaches public HTTPS directly, including Cloudflare's fixed
   `/turnstile/v0/siteverify` endpoint. There is no outbound domain allowlist,
@@ -114,9 +115,10 @@ The public edge points at `teagramd:2446`, whose separate policy keeps the
 current registration setting, allowed origins and browser-only behavior.
 
 Teagramd's dedicated `198.18.132.0/29` bridge is non-internal for public HTTPS,
-IPv4-only and attached only to teagramd. The deploy installs a persistent host
-INPUT drop sourced from that subnet before it stops the existing stack. The
-probe runs inside teagramd's network namespace and checks the host, LAN,
+IPv4-only and attached only to teagramd. The deploy installs persistent host
+INPUT drops for that subnet and teagramd's backend address
+`198.18.130.253/32` before it stops the existing stack. The probe runs inside
+teagramd's network namespace and checks the host, LAN,
 private, CGNAT, link-local, tailnet and each demo bridge gateway. It also checks
 public HTTPS and Cloudflare Siteverify. The public egress policy does not
 restrict destinations; it relies on the host bridge boundary and the fact that
@@ -419,8 +421,10 @@ separate `lima/deploy-main.sh` flow. Both deployments keep the running demo
 image and the two previous successful releases; removal is by image ID, scoped
 to the demo repository, and skips any image still referenced by a container.
 
-Before a deploy, Nginx config is syntax-checked and its Compose configuration
-hash and directory mount are verified. Nginx config is mounted as a directory so a checkout can replace
+Before a deploy, the public Nginx config is syntax-checked in a disposable
+networkless container, so its fixed backend address is not allocated during
+preflight. Its Compose configuration hash and directory mount are also verified.
+Nginx config is mounted as a directory so a checkout can replace
 `nginx-config/nginx.conf` without leaving the edge container pinned to the old
 file inode. A config-only change is syntax-checked and applied with Nginx's
 graceful reload; old workers drain existing requests and WebSockets.
@@ -451,8 +455,12 @@ gracefully reloaded.
 
 On a failed server health check or public smoke, the new server stops and the
 previous pinned image is recreated with the same direct-egress bridge and
-address trust allowlist. Seed, Siteverify and public smoke must pass before the
-edges reopen. The deploy preserves the migrated database and validated dump
+address trust allowlist. Candidate-compatible seed and Siteverify probes check
+the restored legacy image, and public smoke must pass before the edges reopen.
+After a verified rollback, the forced-command wrapper preserves the requested
+checkout so the mounted direct-proxy Nginx config remains available on reload
+and restart, while the deployment still reports failure. The deploy preserves
+the migrated database and validated dump
 instead of restoring an online snapshot that could discard writes accepted
 during rollout. Keep schema changes backward-compatible with the previous
 server for this rollback path.
@@ -833,8 +841,8 @@ ssh -T teagram-demo 'run <main-sha> weekly-wipe'
 `gatus.yaml` supplies the `teagram-demo` group checks for upstream health, the
 discovery JSON, the WebSocket listener and the public admin 404, including TLS
 expiry. The deploy-time probe checks direct public HTTPS and Siteverify from
-teagramd's network namespace. The host firewall unit protects the host bridge
-boundary across reboots. All running services use bounded container logs.
+teagramd's network namespace. The host firewall unit protects both demo bridge
+paths across reboots. All running services use bounded container logs.
 Merge these endpoints into the existing Gatus status page and attach the alert
 provider already configured there. The alert provider credentials live outside
 this repository, so the snippet does not invent a provider name or secret.

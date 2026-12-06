@@ -13,6 +13,10 @@ restore_checkout_after_deploy() {
     printf 'deployment cutover committed at revision=%s; preserving the checkout after post-cutover maintenance failed\n' \
       "$SHA" >&2
     return 0
+  elif (( deploy_rc == 76 )); then
+    printf 'deployment rolled back successfully; preserving the checkout after a verified rollback at revision=%s\n' \
+      "$SHA" >&2
+    return 0
   fi
   if (( deploy_rc == 0 )); then
     return 0

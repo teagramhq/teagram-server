@@ -43,6 +43,19 @@ docker compose \
   --profile demo --profile seed \
   config --format json > "$TMP_DIR/tailnet-compose.json"
 
+test_edge_image=$(printenv TEAGRAM_TEST_NGINX_IMAGE 2>/dev/null || true)
+[[ -n "$test_edge_image" ]] ||
+  test_edge_image=$(jq -er '.services.edge.image' "$TMP_DIR/demo-compose.json")
+docker_arch=$(docker info --format '{{.Architecture}}')
+case "$docker_arch" in
+  amd64|x86_64) test_edge_platform=linux/amd64 ;;
+  arm64|aarch64) test_edge_platform=linux/arm64 ;;
+  *) printf 'unsupported Docker architecture for edge contract: %s\n' "$docker_arch" >&2; exit 1 ;;
+esac
+jq --arg image "$test_edge_image" --arg platform "$test_edge_platform" \
+  '.services.edge.image = $image | .services.edge.platform = $platform' \
+  "$TMP_DIR/demo-compose.json" > "$TMP_DIR/demo-compose-test.json"
+
 python3 - "$TMP_DIR/demo-compose.json" "$TMP_DIR/demo-compose-fallback.json" \
   "$TMP_DIR/tailnet-compose.json" "$SCRIPT_DIR" <<'PY'
 import json
@@ -241,6 +254,9 @@ main = (script_dir / "deploy-main.sh").read_text(encoding="utf-8")
 require("ops/install-demo-egress-input-firewall.sh\" apply" in main, "deploy does not install the host INPUT policy")
 require("probe_untrusted_client_address.py" in main, "deploy omits the untrusted backend peer probe")
 require('probe_tailnet_isolation.py" --charlie' in main, "deploy omits the charlie egress isolation probe")
+preflight = main.split("demo_check_edge_config() {", 1)[1].split("\n}", 1)[0]
+require("--network none" in preflight, "Nginx syntax preflight attaches to the live demo networks")
+require("docker run --rm" in preflight, "Nginx syntax preflight does not use a disposable container")
 require(main.index('"$SCRIPT_DIR/ops/install-demo-egress-input-firewall.sh" apply') < main.index("ROLLOUT_STARTED=1"), "host INPUT policy is not installed before server replacement")
 require(main.index("\ndemo_backup_database\n") < main.index("ROLLOUT_STARTED=1"), "database backup is not completed before server replacement")
 rollout = main.split("# The single public server is stopped before replacing its image.", 1)[1]
@@ -250,19 +266,30 @@ require(rollout.index('"$SCRIPT_DIR/seed-demo.sh" --verify-turnstile --endpoint 
 require(rollout.index('probe_tailnet_isolation.py" --charlie') < rollout.index("demo_compose up -d --no-deps --remove-orphans --force-recreate --wait --wait-timeout 120 edge"), "edge starts before the charlie egress probe")
 
 firewall = (script_dir / "ops/install-demo-egress-input-firewall.sh").read_text(encoding="utf-8")
-require("SOURCE_CIDR=198.18.132.0/29" in firewall, "host INPUT policy is not scoped to the direct egress subnet")
-require("-I INPUT 1 -s 198.18.132.0/29 -j DROP" in firewall, "host INPUT policy does not block the direct egress bridge")
-rule_selector = '$1 == "-A" { print; exit }'
 require(
-    "first_rule=$(awk '$1 == \"-A\" { print; exit }' <<< \"$rules\")" in firewall,
-    "host INPUT policy check does not skip the built-in policy line",
+    "EGRESS_SOURCE_CIDR=198.18.132.0/29" in firewall
+    and "BACKEND_SOURCE_CIDR=198.18.130.253/32" in firewall,
+    "host INPUT policy does not cover both teagramd bridge addresses",
 )
-expected_rule = "-A INPUT -s 198.18.132.0/29 -j DROP"
-rules = f"-P INPUT ACCEPT\n{expected_rule}\n-A INPUT -j ACCEPT\n"
-first_rule = subprocess.run(
+require(
+    "-I INPUT 1 -s 198.18.132.0/29 -j DROP" in firewall
+    and "-I INPUT 1 -s 198.18.130.253/32 -j DROP" in firewall,
+    "host INPUT policy does not block both teagramd bridge paths",
+)
+rule_selector = '$1 == "-A" { print; count++; if (count == 2) exit }'
+require(
+    'first_rules=$(awk \'$1 == "-A" { print; count++; if (count == 2) exit }\' <<< "$rules")' in firewall,
+    "host INPUT policy check does not inspect both rules after the built-in policy",
+)
+expected_rules = [
+    "-A INPUT -s 198.18.130.253/32 -j DROP",
+    "-A INPUT -s 198.18.132.0/29 -j DROP",
+]
+rules = "-P INPUT ACCEPT\n" + "\n".join(expected_rules) + "\n-A INPUT -j ACCEPT\n"
+first_rules = subprocess.run(
     ["awk", rule_selector], input=rules, text=True, capture_output=True, check=True
-).stdout.rstrip("\n")
-require(first_rule == expected_rule, "host INPUT policy check does not inspect the first appended rule")
+).stdout.rstrip("\n").splitlines()
+require(first_rules == expected_rules, "host INPUT policy check misses a teagramd bridge path")
 require("Before=docker.service" in firewall, "host INPUT policy is not restored before Docker starts")
 init = (script_dir / "init-demo.sh").read_text(encoding="utf-8")
 require('if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then' in init and "install-demo-egress-input-firewall.sh\" apply" in init, "initial install does not limit the host firewall to charlie")
@@ -283,7 +310,8 @@ bash "$SCRIPT_DIR/test-postgres-config-transition.sh"
 python3 "$SCRIPT_DIR/blob-mode/test-blob-mode-state.py"
 python3 "$SCRIPT_DIR/test-validate-env.py"
 python3 "$SCRIPT_DIR/test-fragment-link-host.py"
-"$SCRIPT_DIR/test-forced-command.sh"
+bash "$SCRIPT_DIR/test-forced-command.sh" "$TMP_DIR/demo-compose-test.json"
+bash "$SCRIPT_DIR/test-forced-command-rollback.sh" "$TMP_DIR/demo-compose-test.json"
 if [[ "$EUID" == 0 ]] || sudo -n true >/dev/null 2>&1; then
   "$SCRIPT_DIR/test-identity-import.sh"
 else
