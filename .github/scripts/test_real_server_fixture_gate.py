@@ -222,7 +222,7 @@ class RealServerFixtureGateTests(unittest.TestCase):
                 workflow,
             )
             self.assertIsNotNone(gate, f"CI workflow has no {gate_name} gate")
-            for job_name in ("test-go-e2e", "test-go-fleet-cap"):
+            for job_name in ("test-go-e2e", "test-go-fleet-cap", "test-go-sqlite"):
                 self.assertRegex(
                     gate.group("body"),
                     rf"(?m)^      - {re.escape(job_name)}$",
@@ -512,6 +512,7 @@ class RealServerFixtureGateTests(unittest.TestCase):
             "build-linux-mipsle": "build: linux (mipsle)",
             "build-browser-acceptance-image": "build: browser-acceptance-image (${{ matrix.arch }})",
             "test-photo-worker": "test: photo-worker (${{ matrix.arch }})",
+            "test-go-sqlite": "test: go (sqlite)",
         }
         retired_jobs = {
             "mirror-rustfs-qualification-images",
