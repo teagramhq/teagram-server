@@ -44,13 +44,33 @@ type writeContextScope struct {
 }
 
 type groupedWrite struct {
-	db         *DB
-	batchDelay time.Duration
-	queue      chan *groupedTx
-	cancel     chan groupedCancellation
-	stop       chan struct{}
-	done       chan struct{}
-	stopOnce   sync.Once
+	db            *DB
+	batchDelay    time.Duration
+	newBatchTimer func(time.Duration) groupedWriteTimer
+	queue         chan *groupedTx
+	cancel        chan groupedCancellation
+	stop          chan struct{}
+	done          chan struct{}
+	stopOnce      sync.Once
+}
+
+// groupedWriteTimer lets writer tests advance batch deadlines without wall-clock timing.
+type groupedWriteTimer interface {
+	C() <-chan time.Time
+	Stop() bool
+	Reset(time.Duration) bool
+}
+
+type realGroupedWriteTimer struct {
+	timer *time.Timer
+}
+
+func (timer realGroupedWriteTimer) C() <-chan time.Time { return timer.timer.C }
+
+func (timer realGroupedWriteTimer) Stop() bool { return timer.timer.Stop() }
+
+func (timer realGroupedWriteTimer) Reset(delay time.Duration) bool {
+	return timer.timer.Reset(delay)
 }
 
 type groupedCancellation struct {
@@ -130,10 +150,13 @@ func newGroupedWrite(db *DB) *groupedWrite {
 	group := &groupedWrite{
 		db:         db,
 		batchDelay: db.writeBatchDelay,
-		queue:      make(chan *groupedTx, writeQueueLimit),
-		cancel:     make(chan groupedCancellation, writeQueueLimit),
-		stop:       make(chan struct{}),
-		done:       make(chan struct{}),
+		newBatchTimer: func(delay time.Duration) groupedWriteTimer {
+			return realGroupedWriteTimer{timer: time.NewTimer(delay)}
+		},
+		queue:  make(chan *groupedTx, writeQueueLimit),
+		cancel: make(chan groupedCancellation, writeQueueLimit),
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
 	}
 	go group.run()
 	return group
@@ -461,7 +484,7 @@ func (group *groupedWrite) run() {
 	var scopeName string
 	var scopeErr error
 	var scopeSequence uint64
-	var timer *time.Timer
+	var timer groupedWriteTimer
 	var timerC <-chan time.Time
 	var batchExpired bool
 
@@ -479,7 +502,7 @@ func (group *groupedWrite) run() {
 		}
 		if !timer.Stop() {
 			select {
-			case <-timer.C:
+			case <-timer.C():
 			default:
 			}
 		}
@@ -491,18 +514,18 @@ func (group *groupedWrite) run() {
 			return
 		}
 		if timer == nil {
-			timer = time.NewTimer(group.batchDelay)
-			timerC = timer.C
+			timer = group.newBatchTimer(group.batchDelay)
+			timerC = timer.C()
 			return
 		}
 		if !timer.Stop() {
 			select {
-			case <-timer.C:
+			case <-timer.C():
 			default:
 			}
 		}
 		timer.Reset(group.batchDelay)
-		timerC = timer.C
+		timerC = timer.C()
 	}
 
 	consumeExpiredBatchTimer := func() {
