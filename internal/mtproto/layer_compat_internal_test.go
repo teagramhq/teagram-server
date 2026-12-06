@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
@@ -243,6 +244,76 @@ func TestPushRetriesAfterLayerChangesDuringEncode(t *testing.T) {
 	}
 	if got := conn.lastPushedPts.Load(); got != 1 {
 		t.Fatalf("lastPushedPts = %d, want 1 after successful current-layer write", got)
+	}
+}
+
+func TestOtherPushPathsRetryAfterLayerChangesDuringEncode(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		prepare func(*testing.T, *Conn) func(bin.Encoder) (bool, error)
+	}{
+		{
+			name: "PushTo",
+			prepare: func(_ *testing.T, conn *Conn) func(bin.Encoder) (bool, error) {
+				return func(enc bin.Encoder) (bool, error) {
+					return conn.PushTo(context.Background(), 7, enc, 0)
+				}
+			},
+		},
+		{
+			name: "PushDialogFilterRecovery",
+			prepare: func(t *testing.T, conn *Conn) func(bin.Encoder) (bool, error) {
+				t.Helper()
+				conn.setSession(123)
+				conn.EnsureDialogFilterRecoveryBinding(7, 123, 0)
+				if !conn.MarkDialogFilterRecovery(7, 123, 1, 0) || !conn.AcknowledgeDialogFilterDifference(7, 123, true) {
+					t.Fatal("could not prepare a pending recovery push")
+				}
+				claimID, claimed := conn.ClaimDialogFilterRecoveryAttempt(7, 123, 0, time.Unix(1000, 0))
+				if !claimed {
+					t.Fatal("could not claim recovery push")
+				}
+				return func(enc bin.Encoder) (bool, error) {
+					return conn.PushDialogFilterRecovery(context.Background(), 7, 123, claimID, enc)
+				}
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			key := layerCompatTestKey()
+			transport := &layerCompatTransport{}
+			conn := NewTestConn(transport, key)
+			conn.SetOwner(7)
+			conn.setDeclaredLayer(233)
+			push := test.prepare(t, conn)
+
+			encoder := &layerChangeBlockingEncoder{entered: make(chan struct{}), release: make(chan struct{}), once: new(sync.Once)}
+			result := make(chan struct {
+				pushed bool
+				err    error
+			}, 1)
+			go func() {
+				pushed, err := push(encoder)
+				result <- struct {
+					pushed bool
+					err    error
+				}{pushed: pushed, err: err}
+			}()
+			<-encoder.entered
+			conn.setDeclaredLayer(228)
+			close(encoder.release)
+			got := <-result
+			if got.err != nil || !got.pushed {
+				t.Fatalf("push = (%t, %v), want successful write", got.pushed, got.err)
+			}
+			if len(transport.frames) != 1 {
+				t.Fatalf("captured %d frames, want one", len(transport.frames))
+			}
+			body := pushedBody(t, transport.frames[0], key)
+			if !bytes.Contains(body, []byte{0x66, 0xdd, 0x97, 0x1b}) || bytes.Contains(body, []byte{0x75, 0xab, 0xb5, 0xdd}) {
+				t.Fatalf("push used stale constructor family: %x", body)
+			}
+		})
 	}
 }
 

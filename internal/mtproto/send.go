@@ -292,6 +292,18 @@ func (c *Conn) declaredLayerMatches(layer int64, known bool) bool {
 	return !known || c.declaredLayer.Load() == layer
 }
 
+// withDeclaredLayerWrite keeps the layer snapshot current through the write
+// decision. The callback runs under writeMu and must not acquire it again.
+func (c *Conn) withDeclaredLayerWrite(layer int64, known bool, write func()) (retry bool) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if !c.declaredLayerMatches(layer, known) {
+		return true
+	}
+	write()
+	return false
+}
+
 type dialogFilterRecovery struct {
 	owner           int64
 	session         int64
@@ -1342,33 +1354,34 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 		layered := layercompat.ForLayer(enc, layer, known)
 		var b bin.Buffer
 		encodeErr := layered.Encode(&b)
-		c.writeMu.Lock()
-		if !c.declaredLayerMatches(layer, known) {
-			c.writeMu.Unlock()
+		var encodeFailure error
+		retry := c.withDeclaredLayerWrite(layer, known, func() {
+			if encodeErr != nil {
+				encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
+				return
+			}
+			if err := c.writeContextError(ctx); err != nil {
+				sendErr = c.notAttemptedPushError(layered, err)
+				return
+			}
+			if c.owner != owner || (checkBinding && (c.authKey.IntID() != authKeyID || c.sessionID != sessionID)) {
+				return
+			}
+			attempted = true
+			sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
+			if sendErr == nil {
+				if pts > 0 {
+					c.lastPushedPts.Store(int64(pts))
+				}
+				pushed = true
+			}
+		})
+		if retry {
 			continue
 		}
-		if encodeErr != nil {
-			c.writeMu.Unlock()
-			return false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
+		if encodeFailure != nil {
+			return false, encodeFailure
 		}
-		if err := c.writeContextError(ctx); err != nil {
-			sendErr = c.notAttemptedPushError(layered, err)
-			c.writeMu.Unlock()
-			break
-		}
-		if c.owner != owner || (checkBinding && (c.authKey.IntID() != authKeyID || c.sessionID != sessionID)) {
-			c.writeMu.Unlock()
-			break
-		}
-		attempted = true
-		sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
-		if sendErr == nil {
-			if pts > 0 {
-				c.lastPushedPts.Store(int64(pts))
-			}
-			pushed = true
-		}
-		c.writeMu.Unlock()
 		break
 	}
 	if sendErr != nil {
@@ -1402,29 +1415,30 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 		layered := layercompat.ForLayer(enc, layer, known)
 		var b bin.Buffer
 		encodeErr := layered.Encode(&b)
-		c.writeMu.Lock()
-		if !c.declaredLayerMatches(layer, known) {
-			c.writeMu.Unlock()
+		var encodeFailure error
+		retry := c.withDeclaredLayerWrite(layer, known, func() {
+			if encodeErr != nil {
+				encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
+				return
+			}
+			if err := c.writeContextError(ctx); err != nil {
+				sendErr = c.notAttemptedPushError(layered, err)
+				return
+			}
+			state := c.dialogFilterRecovery.Load()
+			if c.owner != owner || c.sessionID != session || state == nil || state.owner != owner || state.session != session || !state.initialized || !state.inFlight || state.claimID != claimID {
+				return
+			}
+			attempted = true
+			sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
+			pushed = sendErr == nil
+		})
+		if retry {
 			continue
 		}
-		if encodeErr != nil {
-			c.writeMu.Unlock()
-			return false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
+		if encodeFailure != nil {
+			return false, encodeFailure
 		}
-		if err := c.writeContextError(ctx); err != nil {
-			sendErr = c.notAttemptedPushError(layered, err)
-			c.writeMu.Unlock()
-			break
-		}
-		state := c.dialogFilterRecovery.Load()
-		if c.owner != owner || c.sessionID != session || state == nil || state.owner != owner || state.session != session || !state.initialized || !state.inFlight || state.claimID != claimID {
-			c.writeMu.Unlock()
-			break
-		}
-		attempted = true
-		sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
-		pushed = sendErr == nil
-		c.writeMu.Unlock()
 		break
 	}
 	if sendErr != nil {
@@ -1547,38 +1561,38 @@ func (c *Conn) PushToAtWatermark(ctx context.Context, owner int64, expectedPts i
 		layered := layercompat.ForLayer(enc, layer, known)
 		var b bin.Buffer
 		encodeErr := layered.Encode(&b)
-		c.writeMu.Lock()
-		if !c.declaredLayerMatches(layer, known) {
-			c.writeMu.Unlock()
+		var encodeFailure error
+		retry := c.withDeclaredLayerWrite(layer, known, func() {
+			if encodeErr != nil {
+				encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
+				return
+			}
+			if err := c.writeContextError(ctx); err != nil {
+				sendErr = c.notAttemptedPushError(layered, err)
+				return
+			}
+			if c.owner != owner {
+				return
+			}
+			if int(c.lastPushedPts.Load()) != expectedPts {
+				stale = true
+				return
+			}
+			attempted = true
+			sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
+			if sendErr == nil {
+				if pts > 0 && int64(pts) > c.lastPushedPts.Load() {
+					c.lastPushedPts.Store(int64(pts))
+				}
+				pushed = true
+			}
+		})
+		if retry {
 			continue
 		}
-		if encodeErr != nil {
-			c.writeMu.Unlock()
-			return false, false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
+		if encodeFailure != nil {
+			return false, false, encodeFailure
 		}
-		if err := c.writeContextError(ctx); err != nil {
-			sendErr = c.notAttemptedPushError(layered, err)
-			c.writeMu.Unlock()
-			break
-		}
-		if c.owner != owner {
-			c.writeMu.Unlock()
-			break
-		}
-		if int(c.lastPushedPts.Load()) != expectedPts {
-			stale = true
-			c.writeMu.Unlock()
-			break
-		}
-		attempted = true
-		sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
-		if sendErr == nil {
-			if pts > 0 && int64(pts) > c.lastPushedPts.Load() {
-				c.lastPushedPts.Store(int64(pts))
-			}
-			pushed = true
-		}
-		c.writeMu.Unlock()
 		break
 	}
 	if sendErr != nil {
@@ -1617,44 +1631,46 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				Result:           buf.Raw(),
 			}).Encode(&wire)
 		}
-		c.writeMu.Lock()
-		if !c.declaredLayerMatches(layer, known) {
-			c.writeMu.Unlock()
+		var encodeFailure error
+		retry := c.withDeclaredLayerWrite(layer, known, func() {
+			if encodeErr != nil {
+				req.rpcResult = RPCResultInternal
+				encodeFailure = markRequestFailureCause(requestFailureResponseEncoding, fmt.Errorf("encode result: %w", encodeErr))
+				return
+			}
+			if envelopeErr != nil {
+				req.rpcResult = RPCResultInternal
+				encodeFailure = markRequestFailureCause(requestFailureResponseEncoding, fmt.Errorf("encode result envelope: %w", envelopeErr))
+				return
+			}
+			c.answeredLocked(req.MsgID)
+			// sendLocked encrypts wire in place, so the copy kept for answering a
+			// resend is taken first.
+			var replay []byte
+			authKeyID := requestAuthKeyID(req)
+			if wire.Len() <= rpcReplayMaxEntryBytes && c.rpcReplay.awaiting(authKeyID, req.SessionID, req.MsgID) {
+				replay = slices.Clone(wire.Buf)
+			}
+			sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &wire)
+			if sendErr != nil {
+				req.rpcResult = RPCResultTransportFailure
+				return
+			}
+			if req.rpcResult == "" {
+				req.rpcResult = RPCResultSuccess
+			}
+			c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, replay, source, layercompat.NeedsLegacyConstructors(layer, known))
+			c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)
+			if onSuccess != nil {
+				onSuccess()
+			}
+		})
+		if retry {
 			continue
 		}
-		if encodeErr != nil {
-			c.writeMu.Unlock()
-			req.rpcResult = RPCResultInternal
-			return markRequestFailureCause(requestFailureResponseEncoding, fmt.Errorf("encode result: %w", encodeErr))
+		if encodeFailure != nil {
+			return encodeFailure
 		}
-		if envelopeErr != nil {
-			c.writeMu.Unlock()
-			req.rpcResult = RPCResultInternal
-			return markRequestFailureCause(requestFailureResponseEncoding, fmt.Errorf("encode result envelope: %w", envelopeErr))
-		}
-		c.answeredLocked(req.MsgID)
-		// sendLocked encrypts wire in place, so the copy kept for answering a
-		// resend is taken first.
-		var replay []byte
-		authKeyID := requestAuthKeyID(req)
-		if wire.Len() <= rpcReplayMaxEntryBytes && c.rpcReplay.awaiting(authKeyID, req.SessionID, req.MsgID) {
-			replay = slices.Clone(wire.Buf)
-		}
-		sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &wire)
-		if sendErr != nil {
-			req.rpcResult = RPCResultTransportFailure
-			c.writeMu.Unlock()
-			break
-		}
-		if req.rpcResult == "" {
-			req.rpcResult = RPCResultSuccess
-		}
-		c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, replay, source, layercompat.NeedsLegacyConstructors(layer, known))
-		c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)
-		if onSuccess != nil {
-			onSuccess()
-		}
-		c.writeMu.Unlock()
 		break
 	}
 	if sendErr != nil {
