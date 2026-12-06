@@ -36,6 +36,7 @@ cp "$SCRIPT_DIR/render-haproxy-config.py" "$TEST_SCRIPT_DIR/render-haproxy-confi
 mkdir -p "$TEST_SCRIPT_DIR/nginx-config"
 mkdir -p "$TEST_SCRIPT_DIR/blob-mode"
 cp "$SCRIPT_DIR/nginx-config/nginx.conf" "$TEST_SCRIPT_DIR/nginx-config/nginx.conf"
+cp "$SCRIPT_DIR/nginx-config/lima-nginx.conf" "$TEST_SCRIPT_DIR/nginx-config/lima-nginx.conf"
 cp "$SCRIPT_DIR/nginx-config/common-locations.conf" "$TEST_SCRIPT_DIR/nginx-config/common-locations.conf"
 cp "$SCRIPT_DIR/blob-mode/blob-mode-state.py" "$TEST_SCRIPT_DIR/blob-mode/blob-mode-state.py"
 cp "$SCRIPT_DIR/lima/compose.yaml" "$TEST_SCRIPT_DIR/lima/compose.yaml"
