@@ -41,6 +41,7 @@ func allocate(t *testing.T, s *store.Store, uploaderID, size int64) store.File {
 // naming id is the way in. AllocateFile never names id, which is why this goes
 // through raw SQL rather than the store API.
 func TestFilesRejectsNonPositiveID(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -148,6 +149,7 @@ func TestMarkFileStoredIsOnce(t *testing.T) {
 // the row; assembly then completes normally. This drives the real blob sweep,
 // including its commit path, rather than a test-only row lock that rolls back.
 func TestAllocateAndCompleteFileSurvivesEraserRowLockFirst(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query AllocatedFileIDCeiling")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -220,6 +222,7 @@ func TestAllocateAndCompleteFileSurvivesEraserRowLockFirst(t *testing.T) {
 // The session claim still makes that ordering safe: the eraser's try-lock must
 // commit a no-op and let the assembly complete.
 func TestMediaErasureSkipsClaimedAssembly(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query MediaErasureScan")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -398,6 +401,7 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 // The direct unlock below observes the session state from the next pooled
 // connection and fails if the claimed connection was returned for reuse.
 func TestAmbiguousAssemblyClaimDiscardsConnection(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to force an ambiguous assembly claim")
 	t.Parallel()
 	s := openAssemblyStore(t, 2)
 	ctx := context.Background()
@@ -442,6 +446,7 @@ func TestAmbiguousAssemblyClaimDiscardsConnection(t *testing.T) {
 // The gate: every rejection is the identical ErrFileNotFound, so a caller
 // cannot tell an absent id from a wrong hash from a file that is not theirs.
 func TestFileForDownloadGate(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query FileForDownload")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -492,6 +497,7 @@ func TestFileForDownloadGate(t *testing.T) {
 }
 
 func TestLegacyCustomEmojiEntityDoesNotGrantPlainFileDownload(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query FileForDownload")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -541,6 +547,7 @@ func TestLegacyCustomEmojiEntityDoesNotGrantPlainFileDownload(t *testing.T) {
 }
 
 func TestLegacyChannelCustomEmojiEntityDoesNotGrantPlainFileDownload(t *testing.T) {
+	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel post fixture")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -596,6 +603,7 @@ func TestLegacyChannelCustomEmojiEntityDoesNotGrantPlainFileDownload(t *testing.
 }
 
 func TestFileForDownloadRejectsUnstoredFile(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query FileForDownload")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -647,6 +655,7 @@ func TestFilesByIDsReturnsOnlyStored(t *testing.T) {
 // non-membership and a soft-deleted post all revoke — as the same
 // ErrFileNotFound the 1:1 branch returns.
 func TestFileForDownloadChannelMember(t *testing.T) {
+	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel post fixture")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

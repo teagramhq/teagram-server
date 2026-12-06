@@ -12,6 +12,7 @@ import (
 )
 
 func TestAssemblyConcurrencyLeavesPoolHeadroom(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL pool headroom configuration")
 	t.Parallel()
 	ctx := context.Background()
 	s := openAssemblyStore(t, 4)
@@ -155,6 +156,7 @@ func TestAssemblyConcurrencyLeavesPoolHeadroom(t *testing.T) {
 }
 
 func TestAssemblyConcurrencyScalesWithPool(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL pool headroom configuration")
 	t.Parallel()
 	small := openAssemblyStore(t, 4)
 	large := openAssemblyStore(t, 100)
@@ -177,6 +179,7 @@ func TestAssemblyConcurrencyScalesWithPool(t *testing.T) {
 }
 
 func TestOpenRefusesPoolWithoutAssemblyHeadroom(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL pool headroom configuration")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t) + "&pool_max_conns=1"

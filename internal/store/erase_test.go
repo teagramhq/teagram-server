@@ -87,6 +87,7 @@ func deletedBothSides(t *testing.T, s *store.Store, a, b store.User, fileID, ran
 // and which is past the cutoff loses its row and its bytes, with no operator
 // action, in one sweep.
 func TestErasureSweepErasesUnreferencedFile(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	a := mustUser(t, s, "+15559200001")
@@ -108,6 +109,7 @@ func TestErasureSweepErasesUnreferencedFile(t *testing.T) {
 }
 
 func TestErasureRetainsStickerSetFileAfterSetIsNotLive(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -162,6 +164,7 @@ func TestErasureRetainsStickerSetFileAfterSetIsNotLive(t *testing.T) {
 }
 
 func TestErasureSweepErasesUnsentUploadGrant(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -201,6 +204,7 @@ func TestErasureSweepErasesUnsentUploadGrant(t *testing.T) {
 // theirs, which is the state that makes an eraser that only reads one side
 // destroy the recipient's media.
 func TestErasureSweepRetainsFileWithOneLiveCopy(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -234,6 +238,7 @@ func TestErasureSweepRetainsFileWithOneLiveCopy(t *testing.T) {
 // caller to bytes that are gone — a fourth download outcome, and permanent if
 // the process dies in that window.
 func TestErasureSweepUnlinksOnlyAfterTheRowCommits(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	a := mustUser(t, s, "+15559200021")
@@ -299,6 +304,7 @@ func (p *probeBlobs) Remove(ctx context.Context, key string) error {
 // The state this leaves is exactly the state a crash between the commit and the
 // unlink leaves: bytes with no row, which the disk reclamation pass collects.
 func TestErasureSweepCountsAnUnlinkFailureAndKeepsGoing(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	a := mustUser(t, s, "+15559200181")
@@ -373,6 +379,7 @@ func TestErasureSweepCountsAnUnlinkFailureAndKeepsGoing(t *testing.T) {
 // eraser takes the row — is what the interlock itself covers, and is pinned by
 // TestForwardSerializesAgainstFileRowRemoval.
 func TestErasureSweepLosesToForwardOfLastLiveCopy(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -445,6 +452,7 @@ func deleteBoth(t *testing.T, s *store.Store, aID, aLocal, bID, bLocal int64) {
 // not an edge case — it is what the reference predicate matches on every file
 // currently being sent, and only the row lock keeps it safe.
 func TestErasureSweepLosesToFreshSendOfJustStoredFile(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -491,6 +499,7 @@ func TestErasureSweepLosesToFreshSendOfJustStoredFile(t *testing.T) {
 // reference is still in place, because the whole transaction rolled back rather
 // than committing the half that had already cleared it.
 func TestErasureSweepAbortsOnChannelReferenceCreatedInTheWindow(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -542,6 +551,7 @@ func TestErasureSweepAbortsOnChannelReferenceCreatedInTheWindow(t *testing.T) {
 // A gallery entry committed after the candidate scan must be seen by the
 // erase transaction's fresh snapshot for both stored and unassembled files.
 func TestErasureSweepRetainsGalleryReferenceAddedAfterScan(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -603,6 +613,7 @@ func TestErasureSweepRetainsGalleryReferenceAddedAfterScan(t *testing.T) {
 // refuses the row delete — it counts soft-deleted rows — so any file ever
 // posted to a channel would be unerasable forever.
 func TestErasureSweepClearsDeletedChannelReference(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -640,6 +651,7 @@ func TestErasureSweepClearsDeletedChannelReference(t *testing.T) {
 // case rather than the window one, and it is the assertion that fails first if
 // the channel branch is ever dropped from the predicate.
 func TestErasureSweepRetainsFileWithLiveChannelPost(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -672,6 +684,7 @@ func TestErasureSweepRetainsFileWithLiveChannelPost(t *testing.T) {
 // blocking. Left to wait, it would park until the holder released, and a test
 // that merely asserted the file survived would pass on that eraser too.
 func TestErasureSweepSkipsRowHeldByAReferenceWriter(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -713,6 +726,7 @@ func TestErasureSweepSkipsRowHeldByAReferenceWriter(t *testing.T) {
 // counter — the quota is summed off the files table, so removing the row is the
 // whole mechanism. An account that had hit its cap can upload again afterwards.
 func TestErasureSweepFreesQuota(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -751,6 +765,7 @@ func TestErasureSweepFreesQuota(t *testing.T) {
 // with the scan and the delete agreeing, a delete that had dropped its own copy
 // of the gate would pass every other test in this file.
 func TestErasureSweepRefusesAFileThatStopsBeingOldEnough(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -787,6 +802,7 @@ func TestErasureSweepRefusesAFileThatStopsBeingOldEnough(t *testing.T) {
 // A not-stored row has no bytes at this key and belongs to the crashed-upload
 // reclaim, not to this pass.
 func TestErasureSweepRefusesAFileThatStopsBeingStored(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -823,6 +839,7 @@ func TestErasureSweepRefusesAFileThatStopsBeingStored(t *testing.T) {
 // is past the same generous cutoff as the ordinary eraser, the row and any
 // bytes the assembly did manage to write are reclaimed together.
 func TestErasureSweepReclaimsAnOldUnassembledFile(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -857,6 +874,7 @@ func TestErasureSweepReclaimsAnOldUnassembledFile(t *testing.T) {
 // counters. The ordinary fields describe stored media and must remain a
 // partition of that class rather than silently absorbing this one.
 func TestErasureSweepCountsUnassembledUnlinkFailureSeparately(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -911,6 +929,7 @@ func TestErasureSweepCountsUnassembledUnlinkFailureSeparately(t *testing.T) {
 // file is named while not-stored, then assembly completes before the erase
 // transaction takes the row.
 func TestErasureSweepRetainsUnassembledFileThatBecomesStored(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -951,6 +970,7 @@ func TestErasureSweepRetainsUnassembledFileThatBecomesStored(t *testing.T) {
 // checking it only for stored rows would destroy an assembly that a live post
 // began naming in the same gap.
 func TestErasureSweepAbortsUnassembledOnReferenceCreatedInTheWindow(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -995,6 +1015,7 @@ func TestErasureSweepAbortsUnassembledOnReferenceCreatedInTheWindow(t *testing.T
 // The sweep's own age gate: a cutoff no file has reached erases nothing, which
 // is the gate the operator actually sets.
 func TestErasureSweepErasesNothingBeforeTheCutoff(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	a := mustUser(t, s, "+15559200121")
@@ -1018,6 +1039,7 @@ func TestErasureSweepErasesNothingBeforeTheCutoff(t *testing.T) {
 // The duplicate path must retain the file-reference interlock: an erased
 // upload cannot be replayed even when random_id finds the original message.
 func TestResendOfAnErasedFileIsRefused(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1044,6 +1066,7 @@ func TestResendOfAnErasedFileIsRefused(t *testing.T) {
 // The forward-resend half of the same ruling: a forward carrying a random id
 // whose file has been erased is refused too, and writes nothing.
 func TestForwardResendOfAnErasedFileIsRefused(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1087,6 +1110,7 @@ func TestForwardResendOfAnErasedFileIsRefused(t *testing.T) {
 // the errors have to be equal, not merely both non-nil, or the difference is an
 // oracle over every file on the server.
 func TestErasedFileIsIndistinguishableFromOneThatNeverExisted(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1113,6 +1137,7 @@ func TestErasedFileIsIndistinguishableFromOneThatNeverExisted(t *testing.T) {
 // file's access hash. It is the unguessable half of a download credential, and
 // a sweep summary is exactly the kind of record that is logged whole.
 func TestEraseCountsNeverCarryAnAccessHash(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	a := mustUser(t, s, "+15559200161")
@@ -1134,6 +1159,7 @@ func TestEraseCountsNeverCarryAnAccessHash(t *testing.T) {
 // Criterion 7: the sweep drains a backlog larger than one scan window, in
 // windows of at most batch rows, and takes each file in its own transaction.
 func TestErasureSweepDrainsInBoundedWindows(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	a := mustUser(t, s, "+15559200171")
@@ -1166,6 +1192,7 @@ func TestErasureSweepDrainsInBoundedWindows(t *testing.T) {
 // The batch bound is refused rather than read as "no bound", the rule the scan
 // and the upload-part sweep both follow.
 func TestErasureSweepRejectsNonPositiveBatch(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	s := open(t)
 	if _, err := s.SweepMediaErasure(context.Background(), future(), 0); err == nil {

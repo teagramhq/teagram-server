@@ -12,6 +12,7 @@ import (
 )
 
 func TestMetrics_Empty(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for metrics state")
 	t.Parallel()
 
 	dsn := pgtest.DSN(t)
@@ -54,6 +55,7 @@ func TestMetrics_Empty(t *testing.T) {
 }
 
 func TestMetricsOptionalEstimateFailureUsesUnavailableSentinel(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to corrupt or inspect metrics state")
 	t.Parallel()
 
 	s := open(t)
@@ -79,6 +81,7 @@ func TestMetricsOptionalEstimateFailureUsesUnavailableSentinel(t *testing.T) {
 }
 
 func TestMetrics_WithUsers(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for metrics state")
 	t.Parallel()
 
 	dsn := pgtest.DSN(t)
@@ -112,6 +115,7 @@ func TestMetrics_WithUsers(t *testing.T) {
 }
 
 func TestMetrics_WithChats(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for metrics state")
 	t.Parallel()
 
 	dsn := pgtest.DSN(t)
@@ -146,6 +150,7 @@ func TestMetrics_WithChats(t *testing.T) {
 }
 
 func TestMetrics_WithChannel(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL and savepoints for metrics state")
 	t.Parallel()
 
 	dsn := pgtest.DSN(t)
@@ -180,6 +185,7 @@ func TestMetrics_WithChannel(t *testing.T) {
 }
 
 func TestMaxPtsGap_Empty(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for metrics state")
 	t.Parallel()
 
 	dsn := pgtest.DSN(t)
@@ -200,6 +206,7 @@ func TestMaxPtsGap_Empty(t *testing.T) {
 }
 
 func TestAccountHeadMissingStateIsError(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to corrupt or inspect metrics state")
 	t.Parallel()
 
 	s := open(t)
@@ -218,6 +225,7 @@ func TestAccountHeadMissingStateIsError(t *testing.T) {
 }
 
 func TestMaxPtsGap_UsesLiveAccounts(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to seed account metrics state")
 	t.Parallel()
 
 	s := open(t)
@@ -247,6 +255,7 @@ func TestMaxPtsGap_UsesLiveAccounts(t *testing.T) {
 }
 
 func TestMaxPtsGap_NoLiveAccounts(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to corrupt or inspect metrics state")
 	t.Parallel()
 
 	s := open(t)

@@ -17,6 +17,7 @@ import (
 const channelReadStateMigration = "20261003000051_channel_post_summaries.sql"
 
 func TestChannelReadStateMigrationInitializesFreshSchema(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -48,6 +49,7 @@ func TestChannelReadStateMigrationInitializesFreshSchema(t *testing.T) {
 }
 
 func TestChannelReadStateMigrationUpgradesPopulatedDatabaseAtomically(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	conn := openPreReadStateDatabase(t, ctx)

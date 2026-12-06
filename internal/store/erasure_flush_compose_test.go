@@ -18,6 +18,7 @@ import (
 
 	"github.com/teagramhq/teagram-server/internal/erasureledger"
 	"github.com/teagramhq/teagram-server/internal/erasureledger/synthledger"
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
@@ -409,6 +410,7 @@ func erasureFlushHeldAcrossIO(ctx context.Context, oracle *pgxpool.Conn) ([]stri
 // at the provider after its claim committed holds nothing that a DM send or a
 // captured delete on the same stream waits for.
 func TestErasureFlushStalledProviderLeavesSendAndDeleteCommitting(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL StorePool queries and transaction interleaving")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), erasureFlushComposeTimeout)
@@ -487,6 +489,7 @@ func TestErasureFlushStalledProviderLeavesSendAndDeleteCommitting(t *testing.T) 
 // provider call, every other backend of the cloned database: none is idle in a
 // transaction, and none holds a ledger relation lock or an advisory lock.
 func TestErasureFlushHoldsNoTransactionOrLockAcrossProviderIO(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL StorePool queries and transaction interleaving")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), erasureFlushComposeTimeout)
@@ -575,6 +578,7 @@ func TestErasureFlushHoldsNoTransactionOrLockAcrossProviderIO(t *testing.T) {
 // 1 stalls in create, an explicit takeover hands worker 2 the claim, worker 2
 // confirms, and worker 1's resumed create and confirm change nothing.
 func TestErasureFlushTakeoverRepeatsIdenticalBytesAndKeepsOneConfirmation(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL StorePool queries and transaction interleaving")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), erasureFlushComposeTimeout)
@@ -660,6 +664,7 @@ func TestErasureFlushTakeoverRepeatsIdenticalBytesAndKeepsOneConfirmation(t *tes
 // only a verifier read whose SHA-256 matches the stored bytes confirms. Without
 // proof, or with conflicting proof, n stays pending and n+1 is never attempted.
 func TestErasureFlushLostResponseConfirmsOnlyOnVerifierProof(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL StorePool queries and transaction interleaving")
 	t.Parallel()
 
 	setup := func(t *testing.T, seed byte, phone string, rid int64) (context.Context, *pgxpool.Pool, int64, erasureledger.StreamID, erasureFlushCaptured, *synthledger.Provider, *erasureFlushWorker, *erasureFlushRecorder) {
@@ -771,6 +776,7 @@ func TestErasureFlushLostResponseConfirmsOnlyOnVerifierProof(t *testing.T) {
 // confirm still produce a strictly ordered provider log, and the claim CAS
 // refuses n+1 while n is pending.
 func TestErasureFlushBarrierHoldsWithoutTheProviderGate(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL StorePool queries and transaction interleaving")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), erasureFlushComposeTimeout)
@@ -943,6 +949,7 @@ func TestErasureFlushBarrierHoldsWithoutTheProviderGate(t *testing.T) {
 // the same epoch, with provider state kept, leaves the position pending again;
 // the retry sends the original key, seq and bytes and confirms.
 func TestErasureFlushRestoreRetriesUnderOriginalIdentity(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL StorePool queries and transaction interleaving")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), erasureFlushComposeTimeout)
@@ -1025,6 +1032,7 @@ func TestErasureFlushRestoreRetriesUnderOriginalIdentity(t *testing.T) {
 // claims refuse and other streams progress. A rewind past the closure and a
 // retry close it again and still overwrite nothing.
 func TestErasureFlushLostLineageClosesTheStreamWithoutOverwrite(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL StorePool queries and transaction interleaving")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), erasureFlushComposeTimeout)
@@ -1125,6 +1133,7 @@ func TestErasureFlushLostLineageClosesTheStreamWithoutOverwrite(t *testing.T) {
 // create alone while the verifier is unavailable, both leave the stream open and
 // the position pending.
 func TestErasureFlushConflictingProofAndUnverifiedLostLineageStayOpen(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL StorePool queries and transaction interleaving")
 	t.Parallel()
 
 	setup := func(t *testing.T, seed byte, phone string, rid int64) (context.Context, int64, erasureledger.StreamID, erasureFlushCaptured, *synthledger.Provider, *erasureFlushWorker, *erasureFlushRecorder) {

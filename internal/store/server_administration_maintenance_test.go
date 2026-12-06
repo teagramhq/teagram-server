@@ -8,10 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestAssignOperatorServerAdministrator(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL table locks and raw singleton fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -36,6 +39,7 @@ func TestAssignOperatorServerAdministrator(t *testing.T) {
 }
 
 func TestAssignOperatorServerAdministratorIsIdempotent(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL table locks and raw singleton fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -57,6 +61,7 @@ func TestAssignOperatorServerAdministratorIsIdempotent(t *testing.T) {
 }
 
 func TestAssignOperatorServerAdministratorRejectsInvalidAccountState(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL table locks and raw singleton fixtures")
 	t.Parallel()
 	cases := []struct {
 		name   string
@@ -137,6 +142,7 @@ func TestAssignOperatorServerAdministratorRejectsInvalidAccountState(t *testing.
 }
 
 func TestAssignOperatorServerAdministratorRejectsUsernameAmbiguity(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL table locks and raw singleton fixtures")
 	t.Parallel()
 	cases := []struct {
 		name   string
@@ -212,6 +218,7 @@ func TestAssignOperatorServerAdministratorRejectsUsernameAmbiguity(t *testing.T)
 }
 
 func TestAssignOperatorServerAdministratorRejectsVerifierAmbiguity(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL table locks and raw singleton fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -244,6 +251,7 @@ func TestAssignOperatorServerAdministratorRejectsVerifierAmbiguity(t *testing.T)
 }
 
 func TestAssignOperatorServerAdministratorRejectsElectionState(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL table locks and raw singleton fixtures")
 	t.Parallel()
 	cases := []struct {
 		name   string
@@ -326,6 +334,7 @@ func TestAssignOperatorServerAdministratorRejectsElectionState(t *testing.T) {
 }
 
 func TestConcurrentAssignOperatorServerAdministrator(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL table locks and raw singleton fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -368,6 +377,7 @@ func TestConcurrentAssignOperatorServerAdministrator(t *testing.T) {
 }
 
 func TestAssignOperatorServerAdministratorSerializesConcurrentUserCreation(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL table locks and raw singleton fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

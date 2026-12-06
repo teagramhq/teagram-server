@@ -16,6 +16,7 @@ import (
 )
 
 func TestConcurrentUploadGrantLimitCleansLosingAssembly(t *testing.T) {
+	pgtest.SkipSQLite(t, "opens the same encrypted SQLite file twice for concurrent writers")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

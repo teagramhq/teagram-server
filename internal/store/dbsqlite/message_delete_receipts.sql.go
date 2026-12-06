@@ -28,7 +28,7 @@ RETURNING total;
 
 // Count only committed authorized capacity refusals; saturate without overflow.
 func (q *Queries) IncrementMessageDeleteCapacityRefusal(ctx context.Context, ownerID int64) (int64, error) {
-	row := q.db.QueryRowContext(ctx, incrementMessageDeleteCapacityRefusal, ownerID)
+	row := q.WriteQueryRowContext(ctx, incrementMessageDeleteCapacityRefusal, ownerID)
 	var total int64
 	err := row.Scan(&total)
 	return total, err
@@ -74,7 +74,7 @@ type InsertMessageDeletePendingReceiptParams struct {
 // A receipt result is locally committed state, never a durable acknowledgement.
 // Identity collisions fail rather than overwrite the first result.
 func (q *Queries) InsertMessageDeletePendingReceipt(ctx context.Context, arg InsertMessageDeletePendingReceiptParams) (MessageDeleteReceipt, error) {
-	row := q.db.QueryRowContext(ctx, insertMessageDeletePendingReceipt,
+	row := q.WriteQueryRowContext(ctx, insertMessageDeletePendingReceipt,
 		arg.OwnerID,
 		arg.AuthKeyID,
 		arg.SessionID,

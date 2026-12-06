@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -62,6 +63,7 @@ func assertMessageSearchLexemeCount(t *testing.T, s *store.Store, ownerID int64,
 }
 
 func TestMessageSearchPostingsTrackMessageLifecycle(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL full-text search and raw posting-table assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -99,6 +101,7 @@ func TestMessageSearchPostingsTrackMessageLifecycle(t *testing.T) {
 }
 
 func TestMessageSearchPostingDialogLocksStayBoundedForBulkWrites(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL full-text search and raw posting-table assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -165,6 +168,7 @@ func legacySearchMessages(t *testing.T, s *store.Store, ownerID int64, peerType 
 }
 
 func TestSearchMessagesMatchesLegacyForReadyDialogs(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL full-text search and raw posting-table assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -264,6 +268,7 @@ func TestSearchMessagesMatchesLegacyForReadyDialogs(t *testing.T) {
 }
 
 func TestSearchMessagesFallsBackForNotReadyDialog(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL full-text search and raw posting-table assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -344,6 +349,7 @@ func TestSearchMessagesFallsBackForNotReadyDialog(t *testing.T) {
 }
 
 func TestUnreadyDisjointSendsWithReversedPostingBucketCollisions(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL full-text search and raw posting-table assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -539,10 +545,12 @@ func TestUnreadyDisjointSendsWithReversedPostingBucketCollisions(t *testing.T) {
 }
 
 func TestReadyDisjointChatFanoutsOverlapWithReversedPostingBucketCollisions(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL full-text search and raw posting-table assertions")
 	testDisjointChatFanoutsWithReversedPostingBucketCollisions(t, false)
 }
 
 func TestUnreadyDisjointChatFanoutsWithReversedPostingBucketCollisions(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL full-text search and raw posting-table assertions")
 	testDisjointChatFanoutsWithReversedPostingBucketCollisions(t, true)
 }
 
@@ -778,6 +786,7 @@ func testDisjointChatFanoutsWithReversedPostingBucketCollisions(t *testing.T, un
 }
 
 func TestUnreadyDisjointRevokesWithReversedPostingBucketCollisions(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL full-text search and raw posting-table assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -982,6 +991,7 @@ func TestUnreadyDisjointRevokesWithReversedPostingBucketCollisions(t *testing.T)
 }
 
 func TestBatchDeleteLocksAllRowsBeforePostingBuckets(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL full-text search and raw posting-table assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1121,6 +1131,7 @@ func TestBatchDeleteLocksAllRowsBeforePostingBuckets(t *testing.T) {
 }
 
 func TestDeleteChatLocksAllMessageRowsBeforePostingBuckets(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL full-text search and raw posting-table assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

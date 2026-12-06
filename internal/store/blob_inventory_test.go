@@ -27,6 +27,7 @@ import (
 var uploadsQueries string
 
 func TestBlobInventoryReferencesMatchesCanonicalSQL(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw connections to compare canonical inventory SQL")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

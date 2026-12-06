@@ -14,6 +14,7 @@ import (
 )
 
 func TestSaveAndGetAuthKey(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -39,6 +40,7 @@ func TestSaveAndGetAuthKey(t *testing.T) {
 }
 
 func TestAuthKeyByIDMissing(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -53,6 +55,7 @@ func TestAuthKeyByIDMissing(t *testing.T) {
 }
 
 func TestAuthKeyEncryptionReadiness(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -127,6 +130,7 @@ func TestAuthKeyEncryptionReadiness(t *testing.T) {
 }
 
 func TestSaveAuthKeyIsIdempotentUpsert(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -148,6 +152,7 @@ func TestSaveAuthKeyIsIdempotentUpsert(t *testing.T) {
 }
 
 func TestBindAuthKeyUser(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -173,6 +178,7 @@ func TestBindAuthKeyUser(t *testing.T) {
 }
 
 func TestBindAuthKeyUserMissingKeyFailsClosed(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -190,6 +196,7 @@ func TestBindAuthKeyUserMissingKeyFailsClosed(t *testing.T) {
 }
 
 func TestAuthKeysByUser(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -222,6 +229,7 @@ func TestAuthKeysByUser(t *testing.T) {
 }
 
 func TestDeleteAuthKey(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -245,6 +253,7 @@ func TestDeleteAuthKey(t *testing.T) {
 // --- Provisional state tests ---
 
 func TestAuthKeyProvisionalUnbound(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -263,6 +272,7 @@ func TestAuthKeyProvisionalUnbound(t *testing.T) {
 }
 
 func TestAuthKeyProvisionalPhoneMode(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -288,6 +298,7 @@ func TestAuthKeyProvisionalPhoneMode(t *testing.T) {
 }
 
 func TestAuthKeyProvisionalUsernameModeNoVerifier(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -313,6 +324,7 @@ func TestAuthKeyProvisionalUsernameModeNoVerifier(t *testing.T) {
 }
 
 func TestAuthKeyProvisionalClearedAfterVerifier(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -358,6 +370,7 @@ func TestAuthKeyProvisionalClearedAfterVerifier(t *testing.T) {
 }
 
 func TestAuthKeyProvisionalPendingUser(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -386,6 +399,7 @@ func TestAuthKeyProvisionalPendingUser(t *testing.T) {
 }
 
 func TestAuthKeyEverBoundMarker(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

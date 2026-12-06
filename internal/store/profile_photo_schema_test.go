@@ -28,6 +28,7 @@ const (
 )
 
 func TestProfilePhotoDatabaseBeforeSerializesMigrationReplayWithTemplateBuild(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests concurrent Postgres migration replay and template build")
 	ctx := context.Background()
 
 	const migrationLockKey = int64(0x7467)
@@ -98,6 +99,7 @@ var profilePhotoTables = []string{
 }
 
 func TestProfilePhotoSchemaLandsInertOnFreshSchema(t *testing.T) {
+	pgtest.SkipSQLite(t, "checks PostgreSQL profile-photo constraints, indexes, or migration replay")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -147,6 +149,7 @@ func TestProfilePhotoSchemaLandsInertOnFreshSchema(t *testing.T) {
 }
 
 func TestProfilePhotoGalleryOwnershipBackstop(t *testing.T) {
+	pgtest.SkipSQLite(t, "checks PostgreSQL profile-photo constraints, indexes, or migration replay")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -202,6 +205,7 @@ func TestProfilePhotoGalleryOwnershipBackstop(t *testing.T) {
 }
 
 func TestProfilePhotoGalleryReferenceRestrictsFileDeletion(t *testing.T) {
+	pgtest.SkipSQLite(t, "checks PostgreSQL profile-photo constraints, indexes, or migration replay")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -231,6 +235,7 @@ func TestProfilePhotoGalleryReferenceRestrictsFileDeletion(t *testing.T) {
 }
 
 func TestProfilePhotoCurrentSelectionNamesOnlyOwnGalleryEntry(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests Postgres foreign key behavior on profile photo selection")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -307,6 +312,7 @@ func TestProfilePhotoCurrentSelectionNamesOnlyOwnGalleryEntry(t *testing.T) {
 }
 
 func TestProfilePhotoUploadReceiptDoesNotPinItsFile(t *testing.T) {
+	pgtest.SkipSQLite(t, "checks PostgreSQL profile-photo constraints, indexes, or migration replay")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -363,6 +369,7 @@ func TestProfilePhotoUploadReceiptDoesNotPinItsFile(t *testing.T) {
 }
 
 func TestProfilePhotoUploadReceiptCannotReferenceAnotherOwnersFile(t *testing.T) {
+	pgtest.SkipSQLite(t, "checks PostgreSQL profile-photo constraints, indexes, or migration replay")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -381,6 +388,7 @@ func TestProfilePhotoUploadReceiptCannotReferenceAnotherOwnersFile(t *testing.T)
 }
 
 func TestProfilePhotoStateRevisionSurvivesEveryGalleryMutation(t *testing.T) {
+	pgtest.SkipSQLite(t, "checks PostgreSQL profile-photo constraints, indexes, or migration replay")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -456,6 +464,7 @@ func TestProfilePhotoStateRevisionSurvivesEveryGalleryMutation(t *testing.T) {
 }
 
 func TestProfilePhotoGalleryIndexesServePagingAndReverseProbe(t *testing.T) {
+	pgtest.SkipSQLite(t, "checks PostgreSQL profile-photo constraints, indexes, or migration replay")
 	t.Parallel()
 	ctx := context.Background()
 	conn := profilePhotoConn(t, ctx)
@@ -535,6 +544,7 @@ func TestProfilePhotoGalleryIndexesServePagingAndReverseProbe(t *testing.T) {
 }
 
 func TestProfileFilesOwnershipBackstopBuildsBehindAnOpenWrite(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests concurrent Postgres migration replay and template build")
 	t.Parallel()
 	ctx := context.Background()
 	conn, dbName := profilePhotoDatabaseBefore(t, ctx, profileOwnershipIndexMigration)
@@ -671,6 +681,7 @@ func TestProfileFilesOwnershipBackstopBuildsBehindAnOpenWrite(t *testing.T) {
 }
 
 func TestProfileFilesOwnershipBackstopMigrationKeepsBothRunners(t *testing.T) {
+	pgtest.SkipSQLite(t, "replays a migration against a disposable Postgres schema")
 	t.Parallel()
 	body := profilePhotoReadMigration(t, profileOwnershipIndexMigration)
 

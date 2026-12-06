@@ -10,6 +10,7 @@ import (
 )
 
 func TestSweepExpiredMessageCopiesDeletesEachOwnerCopyAndPreservesUnstamped(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to control and inspect expired message state")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -74,6 +75,7 @@ func TestSweepExpiredMessageCopiesDeletesEachOwnerCopyAndPreservesUnstamped(t *t
 }
 
 func TestConcurrentExpiredMessageSweepsDeleteCopiesOnce(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to control and inspect expired message state")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -134,6 +136,7 @@ func TestConcurrentExpiredMessageSweepsDeleteCopiesOnce(t *testing.T) {
 }
 
 func TestExpiredMessageSweepResumesAfterStoreRestart(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to control and inspect expired message state")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
@@ -187,6 +190,7 @@ func TestExpiredMessageSweepResumesAfterStoreRestart(t *testing.T) {
 }
 
 func TestSweepExpiredChannelPostsEmitsDeleteEvent(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to control and inspect expired message state")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

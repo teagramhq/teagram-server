@@ -112,6 +112,7 @@ func TestSendCodeIPCallLimitSharesTheIPv6Bucket(t *testing.T) {
 // slot on stays free to repeat. This is the counter that bounds a spray, which
 // the call counter alone would only slow down.
 func TestSendCodeIPPhoneQuota(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query GetSendCodeIPPhoneUsage")
 	t.Parallel()
 	s := openSendCodeStore(t)
 	cfg := store.SendCodeIPLimits{Phones: store.RateLimitConfig{Limit: 2, Window: 24 * time.Hour}}
@@ -139,6 +140,7 @@ func TestSendCodeIPPhoneQuota(t *testing.T) {
 // one number are one slot. Counting them separately would double every
 // attacker's quota for free.
 func TestSendCodeIPPhoneQuotaCountsNormalizedNumbers(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query GetSendCodeIPPhoneUsage")
 	t.Parallel()
 	s := openSendCodeStore(t)
 	cfg := store.SendCodeIPLimits{Phones: store.RateLimitConfig{Limit: 1, Window: 24 * time.Hour}}
@@ -158,6 +160,7 @@ func TestSendCodeIPPhoneQuotaCountsNormalizedNumbers(t *testing.T) {
 // budget the caller can still spend afterwards, because that is the only way
 // the difference is observable.
 func TestSendCodeIPDeniedCallConsumesNothing(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query GetSendCodeIPPhoneUsage")
 	t.Parallel()
 	s := openSendCodeStore(t)
 	cfg := store.SendCodeIPLimits{
@@ -279,6 +282,7 @@ func TestSendCodeIPRefusesAnUnkeyableRequest(t *testing.T) {
 // deadline are deleted, and rows still inside their window are not. These rows
 // join a network to a phone number, so nothing may outlive its window.
 func TestSweepExpiredSendCodeIPLimits(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query GetSendCodeIPPhoneUsage")
 	t.Parallel()
 	ctx := context.Background()
 	s := openSendCodeStore(t)
@@ -315,6 +319,7 @@ func TestSweepExpiredSendCodeIPLimits(t *testing.T) {
 }
 
 func TestSweepExpiredSendCodeIPLimitsWithoutPublicBudgetTables(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses direct pgx connection and PostgreSQL DDL")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

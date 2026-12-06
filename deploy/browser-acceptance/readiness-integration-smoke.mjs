@@ -24,6 +24,7 @@ const PRIVATE_CLIENT_WORKER_SOCKET_COUNT = 4;
 // scenario is timed from the app request the timer follows, not from when
 // Playwright's navigation resolves.
 const DELAYED_WSS_TIMER_MS = 5_000;
+const DELAYED_WORKER_OBSERVER_SETUP_MS = 500;
 const MINIMUM_OBSERVATION_MS = 1_000;
 const READY_LINE = "{\"status\":\"ready\",\"http_status\":200,\"asset_502_count\":0,\"browser_wss_status\":101,\"browser_wss_unique_targets\":1,\"observer_success_hosts\":1,\"observer_target_host\":\"teagram.tailaa4918.ts.net\",\"telegram_org_attempts\":0,\"payloads_retained\":0}";
 
@@ -72,7 +73,10 @@ function rejectUpgrade(socket, status = 503) {
   ].join("\r\n"));
 }
 
-async function createFixture(directory, scenario, certificate) {
+async function createFixture(directory, scenario, certificate, {
+  gateSharedWorkerRequest = true,
+  workerSocketCount = 1,
+} = {}) {
   const endpoint = `wss://${ALLOWED_HOST}/apiws`;
   const manifest = {
     mode: "private",
@@ -94,6 +98,13 @@ async function createFixture(directory, scenario, certificate) {
   let appRequestedAt;
   let upgrades = 0;
   let firstUpgradeAt;
+  let observerGateRequests = 0;
+  let observerGateRequestedAt;
+  let observerEnabledAt;
+  let resolveObserverGateRequest;
+  let resolveObserverEnabled;
+  const observerGateRequested = new Promise((resolve) => { resolveObserverGateRequest = resolve; });
+  const observerEnabled = new Promise((resolve) => { resolveObserverEnabled = resolve; });
   const origin = https.createServer(certificate, (request, response) => {
     const pathname = new URL(request.url, `https://${ALLOWED_HOST}`).pathname;
     if (pathname === "/client/" || pathname === "/client") {
@@ -117,9 +128,12 @@ async function createFixture(directory, scenario, certificate) {
           ].join("");
           return `<script>const source=${JSON.stringify(bootstrap)};const url=URL.createObjectURL(new Blob([source],{type:"application/javascript"}));new SharedWorker(url,{type:"module"}).port.postMessage("request");</script>`;
         }
-        if (scenario === "shared-worker") {
+        if (scenario === "shared-worker" || scenario === "shared-worker-delayed-observer") {
           // The private web client starts its MTProto SharedWorker from a blob URL.
-          return "<script>fetch(\"/client/worker.js\").then((response) => response.blob()).then((blob) => { new SharedWorker(URL.createObjectURL(blob), { type: \"module\" }).port.postMessage(\"request\"); });</script>";
+          const request = gateSharedWorkerRequest
+            ? `fetch("/client/observer-enabled").then(() => worker.port.postMessage("request"));`
+            : `worker.port.postMessage("request");`;
+          return `<script>fetch("/client/worker.js").then((response) => response.blob()).then((blob) => { const worker = new SharedWorker(URL.createObjectURL(blob), { type: "module" }); ${request} });</script>`;
         }
         if (scenario === "dedicated-worker") {
           // The web client falls back to a dedicated worker where SharedWorker is unavailable.
@@ -130,7 +144,10 @@ async function createFixture(directory, scenario, certificate) {
           return `<script>const socket = new WebSocket(${JSON.stringify(endpoint)}); socket.onerror = () => {}; ${scenario.endsWith("-delayed") ? 'setTimeout(() => new Worker("/client/outer.js"), 250);' : 'new Worker("/client/outer.js");'}</script>`;
         }
         if (scenario.startsWith("shared-worker-")) {
-          return "<script>new SharedWorker(\"/client/worker.js\", { type: \"module\" }).port.postMessage(\"request\");</script>";
+          const request = gateSharedWorkerRequest
+            ? `fetch("/client/observer-enabled").then(() => worker.port.postMessage("request"));`
+            : `worker.port.postMessage("request");`;
+          return `<script>const worker = new SharedWorker("/client/worker.js", { type: "module" }); ${request}</script>`;
         }
         if (scenario === "delayed-wss") {
           return `<script>setTimeout(() => { const socket = new WebSocket(${JSON.stringify(endpoint)}); socket.onerror = () => {}; }, ${DELAYED_WSS_TIMER_MS});</script>`;
@@ -158,6 +175,17 @@ async function createFixture(directory, scenario, certificate) {
       response.end(html);
       return;
     }
+    if (pathname === "/client/observer-enabled") {
+      observerGateRequests += 1;
+      observerGateRequestedAt ??= performance.now();
+      resolveObserverGateRequest();
+      observerEnabled.then(() => {
+        if (response.destroyed) return;
+        response.writeHead(204, { "cache-control": "no-store", "content-length": "0" });
+        response.end();
+      });
+      return;
+    }
     if (pathname === "/client/outer.js") {
       const body = "new Worker(\"/client/worker.js\");";
       response.writeHead(200, {
@@ -174,7 +202,8 @@ async function createFixture(directory, scenario, certificate) {
         : endpoint;
       const socket = scenario === "shared-worker-silent"
         ? ""
-        : `const socket = new WebSocket(${JSON.stringify(target)}); socket.onerror = () => {};`;
+        : Array.from({ length: workerSocketCount }, (_, index) =>
+          `const socket${index} = new WebSocket(${JSON.stringify(target)}); socket${index}.onerror = () => {};`).join("");
       // Like the client, a SharedWorker's entry imports its code by absolute URL and
       // opens its socket for the page's first request. Playwright resumes shared
       // workers itself, so only dedicated workers are held from their first statement.
@@ -270,14 +299,26 @@ async function createFixture(directory, scenario, certificate) {
     upgrades: () => upgrades,
     appRequestedAt: () => appRequestedAt,
     firstUpgradeAt: () => firstUpgradeAt,
+    observerGateRequests: () => observerGateRequests,
+    waitForObserverGateRequest: () => observerGateRequested,
+    observerGateRequestedAt: () => observerGateRequestedAt,
+    observerEnabledAt: () => observerEnabledAt,
+    enableWorkerObserver: () => {
+      observerEnabledAt ??= performance.now();
+      resolveObserverEnabled();
+    },
   };
 }
 
 async function runScenario(directory, scenario, certificate) {
   currentScenario = scenario;
-  const fixture = await createFixture(directory, scenario, certificate);
+  const workerSocketCount = ["shared-worker", "shared-worker-delayed-observer"].includes(scenario)
+    ? PRIVATE_CLIENT_WORKER_SOCKET_COUNT
+    : 1;
+  const fixture = await createFixture(directory, scenario, certificate, { workerSocketCount });
   let observationMs;
   let observationStartedAt;
+  let workerNetworkEnableDelayMs = 0;
   try {
     const result = await readiness(fixture.releasePath, {
       testOnly: {
@@ -286,6 +327,20 @@ async function runScenario(directory, scenario, certificate) {
           observationMs = elapsed;
           observationStartedAt = performance.now() - elapsed;
         },
+        beforeWorkerNetworkEnable: scenario === "shared-worker-delayed-observer"
+          ? async (targetInfo) => {
+            if (targetInfo.type !== "shared_worker") return;
+            await fixture.waitForObserverGateRequest();
+            const startedAt = performance.now();
+            await new Promise((resolve) => setTimeout(resolve, DELAYED_WORKER_OBSERVER_SETUP_MS));
+            workerNetworkEnableDelayMs = performance.now() - startedAt;
+          }
+          : undefined,
+        onWorkerNetworkEnabled: scenario.startsWith("shared-worker")
+          ? (targetInfo) => {
+            if (targetInfo.type === "shared_worker") fixture.enableWorkerObserver();
+          }
+          : undefined,
         observerSnapshot: async () => fixture.observer.snapshot(),
         proxyServer: fixture.proxyServer,
       },
@@ -297,14 +352,26 @@ async function runScenario(directory, scenario, certificate) {
       observationStartedAt,
       appRequestedAt: fixture.appRequestedAt(),
       firstUpgradeAt: fixture.firstUpgradeAt(),
+      observerGateRequests: fixture.observerGateRequests(),
+      observerGateRequestedAt: fixture.observerGateRequestedAt(),
+      observerEnabledAt: fixture.observerEnabledAt(),
+      workerNetworkEnableDelayMs,
       appRequests: fixture.appRequests(),
       upgrades: fixture.upgrades(),
     };
   } catch (error) {
     return {
-      error: { code: error?.code ?? "unexpected-failure", diagnostic: error?.wssDiagnostic },
+      error: {
+        status: "error",
+        code: error?.code ?? "unexpected-failure",
+        diagnostic: error?.wssDiagnostic,
+      },
       snapshot: fixture.observer.snapshot(),
       observationMs,
+      observerGateRequests: fixture.observerGateRequests(),
+      observerGateRequestedAt: fixture.observerGateRequestedAt(),
+      observerEnabledAt: fixture.observerEnabledAt(),
+      workerNetworkEnableDelayMs,
       appRequests: fixture.appRequests(),
       upgrades: fixture.upgrades(),
     };
@@ -353,7 +420,7 @@ export function assertQaWssProof(proof, expected, label) {
 
 async function runQaScenario(directory, scenario, certificate, qa) {
   currentScenario = `qa-${scenario}`;
-  const fixture = await createFixture(directory, scenario, certificate);
+  const fixture = await createFixture(directory, scenario, certificate, { gateSharedWorkerRequest: false });
   const { chromium } = await import("playwright");
   const profileDir = await mkdtemp(`${directory}/qa-profile-`);
   let context;
@@ -401,6 +468,16 @@ function errorLine(result) {
 function assertNoDiagnosticLeaks(line) {
   assert.equal(line.includes("/"), false, "line.includes(\"/\")");
   assert.doesNotMatch(line, /canary|ts\.net|header|set-cookie|raw error|payload|credential/iu, "line");
+}
+
+export function assertReadyScenario(scenario, label) {
+  if (scenario.error) {
+    const { status, code, diagnostic } = scenario.error;
+    const details = [`status=${status}`, `code=${code}`];
+    if (diagnostic) details.push(`diagnostic=${JSON.stringify(diagnostic)}`);
+    throw new Error(`${label} readiness failed: ${details.join(" ")}`);
+  }
+  assert.equal(scenario.result?.status, "ready", `${label}.result?.status`);
 }
 
 function assertWssError(result, expected) {
@@ -576,9 +653,26 @@ async function main() {
     const mixedTargetDiagnostic = assertSocketTargetMismatch(mixedTarget, 2, 2);
 
     const sharedWorker = await runScenario(directory, "shared-worker", certificate);
-    assert.equal(sharedWorker.result?.status, "ready", "sharedWorker.result?.status");
+    assertReadyScenario(sharedWorker, "sharedWorker");
     assert.equal(JSON.stringify(sharedWorker.result), READY_LINE, "JSON.stringify(sharedWorker.result)");
-    assert.equal(sharedWorker.upgrades, 1, "sharedWorker.upgrades");
+    assert.equal(sharedWorker.observerGateRequests, 1, "sharedWorker.observerGateRequests");
+    assert.equal(sharedWorker.upgrades, PRIVATE_CLIENT_WORKER_SOCKET_COUNT, "sharedWorker.upgrades");
+    assert.ok(sharedWorker.observerEnabledAt <= sharedWorker.firstUpgradeAt,
+      "sharedWorker.observerEnabledAt <= sharedWorker.firstUpgradeAt");
+
+    const sharedWorkerDelayedObserver = await runScenario(directory, "shared-worker-delayed-observer", certificate);
+    assertReadyScenario(sharedWorkerDelayedObserver, "sharedWorkerDelayedObserver");
+    assert.equal(JSON.stringify(sharedWorkerDelayedObserver.result), READY_LINE, "JSON.stringify(sharedWorkerDelayedObserver.result)");
+    assert.equal(sharedWorkerDelayedObserver.upgrades, PRIVATE_CLIENT_WORKER_SOCKET_COUNT, "sharedWorkerDelayedObserver.upgrades");
+    assert.equal(sharedWorkerDelayedObserver.observerGateRequests, 1, "sharedWorkerDelayedObserver.observerGateRequests");
+    assert.ok(sharedWorkerDelayedObserver.workerNetworkEnableDelayMs >= DELAYED_WORKER_OBSERVER_SETUP_MS - 50,
+      `sharedWorkerDelayedObserver.workerNetworkEnableDelayMs >= ${DELAYED_WORKER_OBSERVER_SETUP_MS - 50} (observed ${sharedWorkerDelayedObserver.workerNetworkEnableDelayMs} ms)`);
+    assert.ok(sharedWorkerDelayedObserver.observerGateRequestedAt < sharedWorkerDelayedObserver.observerEnabledAt,
+      "sharedWorkerDelayedObserver.observerGateRequestedAt < sharedWorkerDelayedObserver.observerEnabledAt");
+    assert.ok(sharedWorkerDelayedObserver.observerEnabledAt <= sharedWorkerDelayedObserver.firstUpgradeAt,
+      "sharedWorkerDelayedObserver.observerEnabledAt <= sharedWorkerDelayedObserver.firstUpgradeAt");
+    assert.ok(sharedWorkerDelayedObserver.observationMs < 10_000,
+      `sharedWorkerDelayedObserver.observationMs < 10_000 (observed ${sharedWorkerDelayedObserver.observationMs} ms)`);
 
     const dedicatedWorker = await runScenario(directory, "dedicated-worker", certificate);
     assert.equal(dedicatedWorker.result?.status, "ready", "dedicatedWorker.result?.status");
@@ -655,6 +749,7 @@ async function main() {
       mixed_status: mixedStatusDiagnostic,
       mixed_target: mixedTargetDiagnostic,
       shared_worker: sharedWorker.result.status,
+      shared_worker_delayed_observer: sharedWorkerDelayedObserver.result.status,
       dedicated_worker: dedicatedWorker.result.status,
       nested_worker: nestedWorker.result.status,
       nested_worker_mismatch: nestedWorkerMismatchDiagnostic,

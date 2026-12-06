@@ -28,7 +28,7 @@ type AllocateErasureStreamPositionParams struct {
 // current transaction. The row lock serializes writers for one stream only;
 // rollback restores the old value, preserving contiguous committed positions.
 func (q *Queries) AllocateErasureStreamPosition(ctx context.Context, arg AllocateErasureStreamPositionParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, allocateErasureStreamPosition, arg.Epoch, arg.StreamID)
+	row := q.WriteQueryRowContext(ctx, allocateErasureStreamPosition, arg.Epoch, arg.StreamID)
 	var last_position int64
 	err := row.Scan(&last_position)
 	return last_position, err

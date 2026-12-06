@@ -7,12 +7,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestReactionEntrypointsRejectCustomEmojiValuesWithoutLivenessLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL delete locks or SQLite PENDING poll queries")
 	t.Parallel()
 	var s *store.Store
 	for _, call := range []struct {
@@ -47,6 +50,7 @@ func TestReactionEntrypointsRejectCustomEmojiValuesWithoutLivenessLock(t *testin
 // goroutine. SendReaction blocks at lockOwners until the holding tx commits,
 // then reloads the message and returns ErrMessageInvalid.
 func TestSendReactionBlockedByDeleteLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL delete locks or SQLite PENDING poll queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -125,6 +129,7 @@ func TestSendReactionBlockedByDeleteLock(t *testing.T) {
 // ClearReaction: hold the delete lock, soft-delete, then ClearReaction blocks
 // and returns ErrMessageInvalid when it unblocks.
 func TestClearReactionBlockedByDeleteLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL delete locks or SQLite PENDING poll queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -195,6 +200,7 @@ func TestClearReactionBlockedByDeleteLock(t *testing.T) {
 // is already soft-deleted. This is the non-concurrent baseline the locks
 // protect.
 func TestReactionOnDeletedMessage(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL delete locks or SQLite PENDING poll queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -219,6 +225,7 @@ func TestReactionOnDeletedMessage(t *testing.T) {
 }
 
 func TestReactionBatchOmitsDeletedOwnerCopy(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL delete locks or SQLite PENDING poll queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

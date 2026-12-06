@@ -4,10 +4,12 @@ import (
 	"context"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestSendMessageToSelfStoresOneMessageAndDeduplicates(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -90,6 +92,7 @@ func TestSendMessageToSelfStoresOneMessageAndDeduplicates(t *testing.T) {
 }
 
 func TestSelfMessageOperationsDoNotMirrorWithinOwner(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

@@ -24,6 +24,7 @@ type storedSessionMetadata struct {
 }
 
 func TestDefaultSessionCollectionPolicyAppliesToEveryBindPath(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses direct pgx connections to inspect session metadata")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -73,6 +74,7 @@ func TestDefaultSessionCollectionPolicyAppliesToEveryBindPath(t *testing.T) {
 }
 
 func TestSessionIPDisabledClearsOldIPOnBothTouchPaths(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses direct pgx connections to inspect session metadata")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -131,6 +133,7 @@ func TestSessionIPDisabledClearsOldIPOnBothTouchPaths(t *testing.T) {
 }
 
 func TestDisabledSessionDeviceLabelsStopFutureWrites(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses direct pgx connections to inspect session metadata")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -202,6 +205,7 @@ func TestDisabledSessionDeviceLabelsStopFutureWrites(t *testing.T) {
 }
 
 func TestStaleSessionTouchCannotRestoreMetadataAfterUnbindOrRebind(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses direct pgx connections to inspect session metadata")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

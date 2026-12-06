@@ -8,10 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestUserStickerSetReportQuotaSerializesConcurrentReports(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -60,6 +62,7 @@ func TestUserStickerSetReportQuotaSerializesConcurrentReports(t *testing.T) {
 }
 
 func TestUserStickerSetReportsDeduplicateOnlyIdenticalOpenReports(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -125,6 +128,7 @@ func TestUserStickerSetReportsDeduplicateOnlyIdenticalOpenReports(t *testing.T) 
 }
 
 func TestSweepExpiredUserStickerSetReportsUsesClosedAtAnd180DayRetention(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses Postgres raw SQL fixtures for report retention")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -171,6 +175,7 @@ func TestSweepExpiredUserStickerSetReportsUsesClosedAtAnd180DayRetention(t *test
 }
 
 func TestTakedownActionsOpenStickerSetReports(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -201,6 +206,7 @@ func TestTakedownActionsOpenStickerSetReports(t *testing.T) {
 // the reporter with a completed flow and no stored report. That is intended:
 // the set is already unavailable, so there is nothing left to action.
 func TestCreateUserStickerSetReportsSkipsSetTakenDownBeforeInsert(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -234,6 +240,7 @@ func TestCreateUserStickerSetReportsSkipsSetTakenDownBeforeInsert(t *testing.T) 
 }
 
 func TestCreateUserStickerSetReportsIgnoresMessagesOutsideReporterSpace(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -268,6 +275,7 @@ func TestCreateUserStickerSetReportsIgnoresMessagesOutsideReporterSpace(t *testi
 // write. A report that starts while one is in flight must wait for it and then
 // see the revoked membership, so no report is filed after access ended.
 func TestCreateUserStickerSetReportsWaitsForConcurrentMembershipRevocation(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL advisory lock contention for report membership revocation")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

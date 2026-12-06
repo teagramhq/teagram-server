@@ -18,7 +18,7 @@ UPDATE chats SET version = version + 1 WHERE id = ?1 RETURNING *;
 `
 
 func (q *Queries) BumpChatVersion(ctx context.Context, id int64) (Chat, error) {
-	row := q.db.QueryRowContext(ctx, bumpChatVersion, id)
+	row := q.WriteQueryRowContext(ctx, bumpChatVersion, id)
 	var i Chat
 	err := row.Scan(
 		&i.ID,
@@ -885,7 +885,7 @@ type InsertChatParams struct {
 }
 
 func (q *Queries) InsertChat(ctx context.Context, arg InsertChatParams) (Chat, error) {
-	row := q.db.QueryRowContext(ctx, insertChat, arg.Title, arg.CreatorID)
+	row := q.WriteQueryRowContext(ctx, insertChat, arg.Title, arg.CreatorID)
 	var i Chat
 	err := row.Scan(
 		&i.ID,
@@ -919,7 +919,7 @@ type InsertChatAdminEventParams struct {
 }
 
 func (q *Queries) InsertChatAdminEvent(ctx context.Context, arg InsertChatAdminEventParams) (ChatAdminEvent, error) {
-	row := q.db.QueryRowContext(ctx, insertChatAdminEvent,
+	row := q.WriteQueryRowContext(ctx, insertChatAdminEvent,
 		arg.ChatID,
 		arg.UserID,
 		arg.IsAdmin,
@@ -996,7 +996,7 @@ type InsertChatRemovalEventParams struct {
 // a delayed pub/sub notification can still reach every live session after one
 // connection consumes the marker through getDifference.
 func (q *Queries) InsertChatRemovalEvent(ctx context.Context, arg InsertChatRemovalEventParams) (ChatRemovalEvent, error) {
-	row := q.db.QueryRowContext(ctx, insertChatRemovalEvent, arg.OwnerID, arg.ChatID, arg.Version)
+	row := q.WriteQueryRowContext(ctx, insertChatRemovalEvent, arg.OwnerID, arg.ChatID, arg.Version)
 	var i ChatRemovalEvent
 	err := row.Scan(&i.OwnerID, &i.ChatID, &i.Version)
 	return i, err
@@ -1057,7 +1057,7 @@ type SetChatCurrentPhotoParams struct {
 // same statement. A NULL pair clears the pointer; authorization and no-op
 // checks are made by the caller under ChatByIDForUpdate first.
 func (q *Queries) SetChatCurrentPhoto(ctx context.Context, arg SetChatCurrentPhotoParams) (Chat, error) {
-	row := q.db.QueryRowContext(ctx, setChatCurrentPhoto, arg.ID, arg.CurrentPhotoFileID, arg.CurrentPhotoUploaderID)
+	row := q.WriteQueryRowContext(ctx, setChatCurrentPhoto, arg.ID, arg.CurrentPhotoFileID, arg.CurrentPhotoUploaderID)
 	var i Chat
 	err := row.Scan(
 		&i.ID,
@@ -1088,7 +1088,7 @@ type SetChatDefaultBannedRightsParams struct {
 }
 
 func (q *Queries) SetChatDefaultBannedRights(ctx context.Context, arg SetChatDefaultBannedRightsParams) (Chat, error) {
-	row := q.db.QueryRowContext(ctx, setChatDefaultBannedRights, arg.ID, arg.DefaultBannedRights)
+	row := q.WriteQueryRowContext(ctx, setChatDefaultBannedRights, arg.ID, arg.DefaultBannedRights)
 	var i Chat
 	err := row.Scan(
 		&i.ID,
@@ -1139,7 +1139,7 @@ type SetChatPinnedMessageParams struct {
 // The pinned_message_id stores the creator-owned copy's local_id; fanout_id
 // resolves that logical message to each member's local copy. NULL clears the pin.
 func (q *Queries) SetChatPinnedMessage(ctx context.Context, arg SetChatPinnedMessageParams) (Chat, error) {
-	row := q.db.QueryRowContext(ctx, setChatPinnedMessage, arg.ID, arg.PinnedMessageID)
+	row := q.WriteQueryRowContext(ctx, setChatPinnedMessage, arg.ID, arg.PinnedMessageID)
 	var i Chat
 	err := row.Scan(
 		&i.ID,
@@ -1170,7 +1170,7 @@ type SetChatTitleParams struct {
 }
 
 func (q *Queries) SetChatTitle(ctx context.Context, arg SetChatTitleParams) (Chat, error) {
-	row := q.db.QueryRowContext(ctx, setChatTitle, arg.ID, arg.Title)
+	row := q.WriteQueryRowContext(ctx, setChatTitle, arg.ID, arg.Title)
 	var i Chat
 	err := row.Scan(
 		&i.ID,

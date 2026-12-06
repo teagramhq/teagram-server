@@ -223,6 +223,7 @@ func assertCostWithin1_5x(t *testing.T, label string, gotStatements int, gotRows
 // The history page statement has its own bound in
 // TestChannelHistoryPageCostIgnoresExpiredUnsweptPosts.
 func TestChannelHistoryCountCostIgnoresExpiredUnsweptPosts(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures")
 	t.Parallel()
 	f := newExpiredCountFixture(t, "+15551290001")
 	for _, live := range []int{50, 1_000, 10_000} {
@@ -272,6 +273,7 @@ func TestChannelHistoryCountCostIgnoresExpiredUnsweptPosts(t *testing.T) {
 
 // A healthy TTL group (no backlog) does not pay per open for its live posts.
 func TestChannelHistoryCountCostIgnoresLiveTTLPostsWithoutBacklog(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures")
 	t.Parallel()
 	f := newExpiredCountFixture(t, "+15551290011")
 	small := f.seedHealthyTTLChannel("TTL channel with 1,000 live posts", 1_000)
@@ -297,6 +299,7 @@ func TestChannelHistoryCountCostIgnoresLiveTTLPostsWithoutBacklog(t *testing.T) 
 // expired-row scan (backlog no larger than live posts) and the unexpired-row
 // scan (backlog larger).
 func TestChannelHistoryCountIsExactOnBothScanDirections(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures")
 	t.Parallel()
 	f := newExpiredCountFixture(t, "+15551290012")
 	for _, tc := range []struct {
@@ -337,6 +340,7 @@ func TestChannelHistoryCountIsExactOnBothScanDirections(t *testing.T) {
 // Maintained expiring nodes (ignoring emptied ones) must equal a from-scratch rebuild after TTL posts
 // are written, retimed, expired, swept and retained.
 func TestChannelPostExpiringNodesMatchRebuildAfterMutations(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	f := newExpiredCountFixture(t, "+15551290013")
@@ -405,6 +409,7 @@ func TestChannelPostExpiringNodesMatchRebuildAfterMutations(t *testing.T) {
 }
 
 func TestChannelHistoryCountStaysExactAcrossFloorAndSweep(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	f := newExpiredCountFixture(t, "+15551290002")
@@ -468,6 +473,7 @@ func TestChannelHistoryCountStaysExactAcrossFloorAndSweep(t *testing.T) {
 }
 
 func TestChannelHistoryCountFallsBackUntilExpiringNodesAreBuilt(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures")
 	t.Parallel()
 	f := newExpiredCountFixture(t, "+15551290003")
 	channelID := f.seedTTLChannel("TTL fallback channel", 10, 20)
@@ -486,6 +492,7 @@ func TestChannelHistoryCountFallsBackUntilExpiringNodesAreBuilt(t *testing.T) {
 }
 
 func TestChannelPostExpiringSummaryBackfillIsBoundedAndComplete(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	f := newExpiredCountFixture(t, "+15551290004")
@@ -544,6 +551,7 @@ func TestChannelPostExpiringSummaryBackfillIsBoundedAndComplete(t *testing.T) {
 }
 
 func TestChannelHistoryCountTracksTTLPostsWrittenThroughNormalPath(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	f := newExpiredCountFixture(t, "+15551290005")
@@ -597,6 +605,7 @@ func TestChannelHistoryCountTracksTTLPostsWrittenThroughNormalPath(t *testing.T)
 }
 
 func TestChannelHistoryCountFailsClosedWhenExpiringNodesAreMissing(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	f := newExpiredCountFixture(t, "+15551290006")
@@ -630,6 +639,7 @@ func (f *expiredCountFixture) pendingExpiringChannel(title string) int64 {
 }
 
 func TestChannelPostExpiringSummaryRebuildIsAtomicAndRetries(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	f := newExpiredCountFixture(t, "+15551290007")
@@ -669,6 +679,7 @@ func TestChannelPostExpiringSummaryRebuildIsAtomicAndRetries(t *testing.T) {
 }
 
 func TestChannelPostExpiringSummaryRebuildSerializesWithTTLPosts(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures")
 	t.Parallel()
 	for _, rebuildFirst := range []bool{true, false} {
 		name := "writer queued first"
@@ -755,6 +766,7 @@ func TestChannelPostExpiringSummaryRebuildSerializesWithTTLPosts(t *testing.T) {
 }
 
 func TestChannelPostExpiringSummaryPendingReportsUnrebuiltChannels(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	f := newExpiredCountFixture(t, "+15551290010")

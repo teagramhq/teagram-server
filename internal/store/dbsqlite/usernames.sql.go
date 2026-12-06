@@ -79,7 +79,7 @@ type ClaimUsernameRow struct {
 }
 
 func (q *Queries) ClaimUsername(ctx context.Context, arg ClaimUsernameParams) (ClaimUsernameRow, error) {
-	row := q.db.QueryRowContext(ctx, claimUsername, arg.Handle, arg.OwnerType, arg.OwnerID)
+	row := q.WriteQueryRowContext(ctx, claimUsername, arg.Handle, arg.OwnerType, arg.OwnerID)
 	var i ClaimUsernameRow
 	err := row.Scan(&i.Handle, &i.OwnerType, &i.OwnerID)
 	return i, err

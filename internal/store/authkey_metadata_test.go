@@ -11,6 +11,7 @@ import (
 )
 
 func TestAuthorizationMetadataClearsOnEveryUnbind(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL session metadata fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

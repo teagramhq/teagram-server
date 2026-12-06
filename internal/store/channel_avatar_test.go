@@ -24,6 +24,7 @@ func channelAvatarStoreHistoryCount(t *testing.T, s *store.Store, channelID int6
 }
 
 func TestChannelPhotoAttachmentInterlocksMediaErasure(t *testing.T) {
+	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints and PostgreSQL media locks")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -128,6 +129,7 @@ func TestChannelPhotoAttachmentInterlocksMediaErasure(t *testing.T) {
 }
 
 func TestChannelPhotoEventFailureRollsBackSelectionVersionAndPTS(t *testing.T) {
+	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel fixture")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -177,6 +179,7 @@ func TestChannelPhotoEventFailureRollsBackSelectionVersionAndPTS(t *testing.T) {
 }
 
 func TestChannelPhotoFreshAttachmentSerializesAgainstReuse(t *testing.T) {
+	pgtest.SkipSQLite(t, "requires PostgreSQL row lock contention for channel photo reuse")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

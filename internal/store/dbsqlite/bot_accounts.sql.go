@@ -74,7 +74,7 @@ RETURNING id;
 `
 
 func (q *Queries) CreateBotUser(ctx context.Context, firstName string) (int64, error) {
-	row := q.db.QueryRowContext(ctx, createBotUser, firstName)
+	row := q.WriteQueryRowContext(ctx, createBotUser, firstName)
 	var id int64
 	err := row.Scan(&id)
 	return id, err
@@ -101,7 +101,7 @@ type FinishBotUpdatePollParams struct {
 }
 
 func (q *Queries) FinishBotUpdatePoll(ctx context.Context, arg FinishBotUpdatePollParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, finishBotUpdatePoll,
+	row := q.WriteQueryRowContext(ctx, finishBotUpdatePoll,
 		arg.NextOffset,
 		arg.UserID,
 		arg.TokenHash,
@@ -190,7 +190,7 @@ type StartBotUpdatePollRow struct {
 // StartBotUpdatePoll atomically claims a new generation and wakes existing
 // polls on every replica through the same update notification channel.
 func (q *Queries) StartBotUpdatePoll(ctx context.Context, arg StartBotUpdatePollParams) (StartBotUpdatePollRow, error) {
-	row := q.db.QueryRowContext(ctx, startBotUpdatePoll, arg.UserID, arg.TokenHash)
+	row := q.WriteQueryRowContext(ctx, startBotUpdatePoll, arg.UserID, arg.TokenHash)
 	var i StartBotUpdatePollRow
 	err := row.Scan(&i.UpdateOffset, &i.PollGeneration)
 	return i, err

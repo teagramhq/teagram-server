@@ -96,6 +96,7 @@ func (b sortedBlobWalk) WalkPrefix(ctx context.Context, prefix string, fn func(b
 // sweep) but the bytes were never uploaded. The object is old enough and no
 // row names it, so the pass reclaims it.
 func TestPartOrphanPassReclaimsCrashWindowObject(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -122,6 +123,7 @@ func TestPartOrphanPassReclaimsCrashWindowObject(t *testing.T) {
 // counterpart of TestPartOrphanPassReclaimsCrashWindowObject: WalkPrefix must
 // recurse into parts/xx/ and reclaim an orphan there.
 func TestPartOrphanPassReclaimsShardedCrashWindowObject(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -149,6 +151,7 @@ func TestPartOrphanPassReclaimsShardedCrashWindowObject(t *testing.T) {
 // key. An unrecognized object under it must remain while the valid orphan is
 // reclaimed.
 func TestPartOrphanPassHandlesPrefixedPartsNamespace(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	ctx := context.Background()
 	local, err := blob.NewLocal(t.TempDir())
@@ -205,6 +208,7 @@ func TestPartOrphanPassHandlesPrefixedPartsNamespace(t *testing.T) {
 // TestPartOrphanPassKeepsLiveRowObject asserts the live-key gate: an object
 // whose key a row still names is never removed, whatever its age.
 func TestPartOrphanPassKeepsLiveRowObject(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -236,6 +240,7 @@ func TestPartOrphanPassKeepsLiveRowObject(t *testing.T) {
 // TestPartOrphanPassKeepsPrefixedLiveRowObject exercises the live-key gate
 // through the encrypted namespace used by migrated blob storage.
 func TestPartOrphanPassKeepsPrefixedLiveRowObject(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, local := openOrphanStore(t)
 	ctx := context.Background()
@@ -276,6 +281,7 @@ func TestPartOrphanPassKeepsPrefixedLiveRowObject(t *testing.T) {
 // TestPartOrphanPassKeepsShardedLiveRowObject is the sharded-layout counterpart
 // of TestPartOrphanPassKeepsLiveRowObject.
 func TestPartOrphanPassKeepsShardedLiveRowObject(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -308,6 +314,7 @@ func TestPartOrphanPassKeepsShardedLiveRowObject(t *testing.T) {
 // than TTL+margin is clamped to the floor, so a misconfigured small cutoff
 // cannot reach a live part.
 func TestPartOrphanPassFloorClampsCutoff(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -336,6 +343,7 @@ func TestPartOrphanPassFloorClampsCutoff(t *testing.T) {
 // parts prefix: an assembled object that is old and unaccounted is not
 // touched.
 func TestPartOrphanPassIgnoresAssembledKeys(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -364,6 +372,7 @@ func TestPartOrphanPassIgnoresAssembledKeys(t *testing.T) {
 // budget-bound reach violated: reach was coupled to the delete budget, so an
 // orphan behind a wall of ineligible objects was never examined.
 func TestPartOrphanPassReachesWholePrefixInOneRun(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -409,6 +418,7 @@ func TestPartOrphanPassReachesWholePrefixInOneRun(t *testing.T) {
 // the live-row object lands in the batch after that flush. A gate that only
 // ever ran once, or one that dropped what the flush left behind, fails here.
 func TestPartOrphanPassGateSpansBatchBoundary(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -478,6 +488,7 @@ func writeTemp(t *testing.T, l *blob.Local, key string, at time.Time) string {
 // and no row ever names it: the cutoff is the only thing between it and a
 // delete, which is why it is a test and not a comment.
 func TestPartOrphanPassKeepsWriteInProgress(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -502,6 +513,7 @@ func TestPartOrphanPassKeepsWriteInProgress(t *testing.T) {
 // nothing else reclaims it. Skipping it would leave exactly the leak this pass
 // exists to close.
 func TestPartOrphanPassReclaimsAbandonedTemporary(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -526,6 +538,7 @@ func TestPartOrphanPassReclaimsAbandonedTemporary(t *testing.T) {
 // stripped key keeps AC 3 true for them — an object a row still names is never
 // removed, and the writer's file for that object is part of it.
 func TestPartOrphanPassKeepsTemporaryOfLiveRow(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -558,6 +571,7 @@ func TestPartOrphanPassKeepsTemporaryOfLiveRow(t *testing.T) {
 // what gets deleted. A path NewPartKey could not have produced is not part
 // bytes, is not this pass's to reclaim, and is left for blobscan to report.
 func TestPartOrphanPassLeavesUnexplainedPaths(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -610,6 +624,7 @@ func TestPartOrphanPassLeavesUnexplainedPaths(t *testing.T) {
 // parts/xx/, including a temporary whose stripped key is not one NewPartKey
 // could have produced, must survive the pass.
 func TestPartOrphanPassLeavesShardedUnexplainedPaths(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()
@@ -656,6 +671,7 @@ func TestPartOrphanPassLeavesShardedUnexplainedPaths(t *testing.T) {
 // configured TTL: a larger TTL yields a larger margin, so the age gate
 // stays independent of the sweep cadence.
 func TestPartOrphanMarginScalesWithTTL(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	small := store.PartOrphanMargin(time.Hour)
 	large := store.PartOrphanMargin(24 * time.Hour)
@@ -674,6 +690,7 @@ func TestPartOrphanMarginScalesWithTTL(t *testing.T) {
 // This is the fail-closed containment invariant: the pass must never widen
 // to the store root.
 func TestPartOrphanPassSeparatorFreePrefixContainment(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for upload-part orphan sweeps")
 	t.Parallel()
 	s, l := openOrphanStore(t)
 	ctx := context.Background()

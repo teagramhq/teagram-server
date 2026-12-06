@@ -85,7 +85,7 @@ type DeleteUserPhotosByIDsParams struct {
 // DeleteUserPhotosByIDs is reference removal only. Files, bytes and unrelated
 // message/chat/channel references are outside this statement by design.
 func (q *Queries) DeleteUserPhotosByIDs(ctx context.Context, arg DeleteUserPhotosByIDsParams) ([]int64, error) {
-	rows, err := q.db.QueryContext(ctx, deleteUserPhotosByIDs, arg.UserID, arg.FileIds)
+	rows, err := q.WriteQueryContext(ctx, deleteUserPhotosByIDs, arg.UserID, arg.FileIds)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +229,7 @@ type InsertProfileUploadReceiptParams struct {
 // reaches this statement, so a receipt can only ever name the mode its owner
 // can re-present.
 func (q *Queries) InsertProfileUploadReceipt(ctx context.Context, arg InsertProfileUploadReceiptParams) (ProfileUploadReceipt, error) {
-	row := q.db.QueryRowContext(ctx, insertProfileUploadReceipt,
+	row := q.WriteQueryRowContext(ctx, insertProfileUploadReceipt,
 		arg.UserID,
 		arg.ClientFileID,
 		arg.FileID,
@@ -276,7 +276,7 @@ type InsertUserPhotoParams struct {
 // client_file_id carries the dedup key the UNIQUE (user_id, client_file_id)
 // constraint enforces, one client id to one entry per owner.
 func (q *Queries) InsertUserPhoto(ctx context.Context, arg InsertUserPhotoParams) (UserPhoto, error) {
-	row := q.db.QueryRowContext(ctx, insertUserPhoto, arg.UserID, arg.FileID, arg.ClientFileID)
+	row := q.WriteQueryRowContext(ctx, insertUserPhoto, arg.UserID, arg.FileID, arg.ClientFileID)
 	var i UserPhoto
 	err := row.Scan(
 		&i.UserID,
@@ -537,7 +537,7 @@ type SelectProfilePhotoParams struct {
 // transaction, and the composite foreign key is what proves the pointer names
 // a live entry in this owner's own gallery.
 func (q *Queries) SelectProfilePhoto(ctx context.Context, arg SelectProfilePhotoParams) (ProfilePhotoState, error) {
-	row := q.db.QueryRowContext(ctx, selectProfilePhoto, arg.UserID, arg.CurrentFileID)
+	row := q.WriteQueryRowContext(ctx, selectProfilePhoto, arg.UserID, arg.CurrentFileID)
 	var i ProfilePhotoState
 	err := row.Scan(&i.UserID, &i.CurrentFileID, &i.MutationRevision)
 	return i, err

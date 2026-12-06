@@ -292,6 +292,7 @@ func profileUploadSession(t *testing.T, ctx context.Context, conn *pgx.Conn, own
 }
 
 func TestProfileUploadSessionScopesLocksToObserverDatabase(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	ctx := context.Background()
 	observerDSN := pgtest.DSN(t)
@@ -455,6 +456,7 @@ func (f *profileFixture) upload(clientFileID int64, parts, galleryCap int, quota
 }
 
 func TestProfileUploadUnlockWarningPreservesSuccessfulReceipt(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL advisory unlock and the unported UpsertUploadPart query")
 	var logOutput bytes.Buffer
 	ctx := context.Background()
 	blobs := newProfileBlobs(t)
@@ -515,6 +517,7 @@ func (f *profileFixture) blobHas(fileID int64) bool {
 // upload at the same time, and the answer is one stored file, one gallery entry,
 // one lifetime charge, and the same identity in both responses.
 func TestProfileUploadConcurrentIdenticalUploadsOneCharge(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -602,6 +605,7 @@ func TestProfileUploadConcurrentIdenticalUploadsOneCharge(t *testing.T) {
 // If the receipt lookup did not precede the part reads, this request would die on
 // the vanished parts exactly as the pre-receipt path does.
 func TestProfileUploadCompletedRetryAfterPartsCleanupMakesNoChange(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -669,6 +673,7 @@ func TestProfileUploadCompletedRetryAfterPartsCleanupMakesNoChange(t *testing.T)
 // request under that key with one error, whether the change is the declared part
 // count, the measured size, or the payload digest.
 func TestProfileUploadRejectsChangedContentUnderSameKey(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -728,6 +733,7 @@ func TestProfileUploadRejectsChangedContentUnderSameKey(t *testing.T) {
 // no bare messaging owner key. The gallery lane bounds itself in-process, so it
 // claims no slot from the shared assembly budget
 func TestProfileUploadPausedPutDoesNotHoldMessagingOwnerLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -871,6 +877,7 @@ func TestProfileUploadPausedPutDoesNotHoldMessagingOwnerLock(t *testing.T) {
 // it, and no lock is taken after the file hold that a receipt/state/file
 // writer would conflict with.
 func TestProfileUploadCompletionLockOrderIsReceiptStateThenFile(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1083,6 +1090,7 @@ func TestProfileUploadCompletionLockOrderIsReceiptStateThenFile(t *testing.T) {
 // full, and a new key over the cap is refused before any allocation, charge or
 // Put.
 func TestProfileUploadReceiptPrecedesPartsAllocationAndCap(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1127,6 +1135,7 @@ func TestProfileUploadReceiptPrecedesPartsAllocationAndCap(t *testing.T) {
 }
 
 func TestDeletingCurrentProfilePhotoFreesGalleryCapacity(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1179,6 +1188,7 @@ func TestDeletingCurrentProfilePhotoFreesGalleryCapacity(t *testing.T) {
 // blob write fails and nothing about the upload is visible. No gallery entry, no
 // selection change, no stored row, no object in the blob store.
 func TestProfileUploadFailedPutLeavesNoLiveGallery(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1224,6 +1234,7 @@ func TestProfileUploadFailedPutLeavesNoLiveGallery(t *testing.T) {
 // the other completion failure: the bytes were written, the validation said no,
 // and the published state is unchanged.
 func TestProfileUploadInvalidDimensionsLeavesNoLiveGallery(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1253,6 +1264,7 @@ func TestProfileUploadInvalidDimensionsLeavesNoLiveGallery(t *testing.T) {
 // carries the charge and the assembly claim, so the lifetime charge stays at one
 // photo.
 func TestProfileUploadPendingRestartReusesChargedRow(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1307,6 +1319,7 @@ func TestProfileUploadPendingRestartReusesChargedRow(t *testing.T) {
 // half of the restart rule: the row was aged out, so its charge is already gone,
 // and only then may a new row be allocated.
 func TestProfileUploadPendingRestartAllocatesOnlyWhenChargedRowAbsent(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1364,6 +1377,7 @@ func TestProfileUploadPendingRestartAllocatesOnlyWhenChargedRowAbsent(t *testing
 // same answer a deleted key always gets, keeps its identifiers, and does not pin
 // the photo's bytes against reclamation.
 func TestProfileUploadTerminalReceiptRejectsRetryUniformly(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1460,6 +1474,7 @@ func TestProfileUploadTerminalReceiptRejectsRetryUniformly(t *testing.T) {
 // media erasure all leave the row in place, so the retry identity survives as
 // long as the schema says it must.
 func TestProfileUploadIntroducesNoReceiptCompaction(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1496,6 +1511,7 @@ func TestProfileUploadIntroducesNoReceiptCompaction(t *testing.T) {
 // when the call returns. The aged-out restart is in the sequence because that is
 // the path that moves a per-file claim onto a new row.
 func TestProfileUploadLeavesNoAdvisoryLockBehind(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1591,6 +1607,7 @@ func profileAssembledObjects(tb testing.TB, dir string) int {
 // for the rest of the key's life. The quota here is not the subject, so it is
 // roomy; the one-photo quota is the two-process test's job.
 func TestProfileUploadPartReplacementDuringMeasurement(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1935,6 +1952,7 @@ func profileAdvisoryByApp(t *testing.T, ctx context.Context, conn *pgx.Conn, own
 }
 
 func TestProfileUploadTwoProcessRetryObservedOverlap(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	if testing.Short() {
 		t.Skip("two OS processes: skipped under -short")
 	}
@@ -2122,6 +2140,7 @@ func TestProfileUploadTwoProcessRetryObservedOverlap(t *testing.T) {
 // slot, so another owner's media assembly can still use the shared assembly budget
 // and complete while the gallery Put is paused.
 func TestProfileUploadPausedPutLeavesAssemblySlotsForMessaging(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	ctx := context.Background()
 
@@ -2278,6 +2297,7 @@ func TestProfileUploadPausedPutLeavesAssemblySlotsForMessaging(t *testing.T) {
 // original parts are restored. In particular, a changed pending size must not
 // grow the charged row concurrently with a messaging allocation.
 func TestProfileUploadPendingChangeRejectedBeforeQuotaRace(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -2396,6 +2416,7 @@ func TestProfileUploadPendingChangeRejectedBeforeQuotaRace(t *testing.T) {
 // needs: there is nothing left to reserve, so the gallery lane
 // declines its uploads and the messaging assembly keeps completing.
 func TestProfileUploadRefusesWhenBudgetHasNoSpareSlot(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL pool options and raw upload fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	blobs := newProfileBlobs(t)

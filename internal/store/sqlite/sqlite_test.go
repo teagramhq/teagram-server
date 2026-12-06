@@ -121,6 +121,38 @@ func TestWriteGroupWaitsForBatchCommit(t *testing.T) {
 	}
 }
 
+func TestWriteQueryRowContextOnWriteTransaction(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "write-query-row-tx.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE write_query_row_tx (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create write query row table: %v", err)
+	}
+
+	tx, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin write transaction: %v", err)
+	}
+	cleanupWriteTx(t, tx)
+	var id int64
+	if err := tx.WriteQueryRowContext(ctx, `INSERT INTO write_query_row_tx DEFAULT VALUES RETURNING id`).Scan(&id); err != nil {
+		t.Fatalf("insert through write query row: %v", err)
+	}
+	if id != 1 {
+		t.Fatalf("returned id = %d, want 1", id)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit write transaction: %v", err)
+	}
+}
+
 func TestWriteRowsCloseAfterTransactionCommitIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "rows-close-after-commit.db"), testKey(), Options{})

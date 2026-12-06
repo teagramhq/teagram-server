@@ -138,6 +138,7 @@ func bindingEvidenceSQLState(t *testing.T, err error, code string) {
 }
 
 func TestBindingEvidenceTransientFixtures(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL replication-role fixtures and catalog queries")
 	t.Parallel()
 	for _, test := range []struct {
 		name    string
@@ -188,6 +189,7 @@ func TestBindingEvidenceTransientFixtures(t *testing.T) {
 }
 
 func TestBindingEvidenceCountsTupleChangesAndIgnoresMetadata(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL replication-role fixtures and catalog queries")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	bindingEvidenceExec(t, f.ctx, f.owner, `UPDATE auth_keys SET user_id = $1, last_seen_at = now(), device_model = 'fixture', ip = '127.0.0.1' WHERE id = 1`, f.user)
@@ -224,6 +226,7 @@ func TestBindingEvidenceCountsTupleChangesAndIgnoresMetadata(t *testing.T) {
 }
 
 func TestBindingEvidenceReplicationRoleAndTruncate(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses Postgres session replication role and TRUNCATE guard semantics")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	bindingEvidenceExec(t, f.ctx, f.owner, `SET session_replication_role = replica`)
@@ -242,6 +245,7 @@ func TestBindingEvidenceReplicationRoleAndTruncate(t *testing.T) {
 }
 
 func TestBindingEvidenceIncompleteCoverage(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL replication-role fixtures and catalog queries")
 	t.Parallel()
 	for _, change := range []string{
 		`ALTER TABLE auth_keys DISABLE TRIGGER "AA_browser_acceptance_binding_evidence"`,
@@ -263,6 +267,7 @@ func TestBindingEvidenceIncompleteCoverage(t *testing.T) {
 }
 
 func TestBindingEvidenceEnrollmentLifecycle(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL replication-role fixtures and catalog queries")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, false)
 	for _, userID := range []int64{f.user, f.other, math.MaxInt64} {
@@ -295,6 +300,7 @@ func TestBindingEvidenceEnrollmentLifecycle(t *testing.T) {
 }
 
 func TestBindingEvidenceRollbackAndWriteFailure(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL replication-role fixtures and catalog queries")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	bindingEvidenceExec(t, f.ctx, f.owner, `BEGIN`)
@@ -326,6 +332,7 @@ func TestBindingEvidenceRollbackAndWriteFailure(t *testing.T) {
 }
 
 func TestBindingEvidenceOverflowAbortsBinding(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL replication-role fixtures and catalog queries")
 	t.Parallel()
 	for _, test := range []struct {
 		name   string
@@ -358,6 +365,7 @@ func TestBindingEvidenceOverflowAbortsBinding(t *testing.T) {
 }
 
 func TestBindingEvidencePendingPromotion(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL replication-role fixtures and catalog queries")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	if err := f.s.SaveAuthKey(f.ctx, 3, make([]byte, 256)); err != nil {
@@ -387,6 +395,7 @@ func TestBindingEvidencePendingPromotion(t *testing.T) {
 }
 
 func TestBindingEvidenceEpochRollbackAndExhaustion(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL replication-role fixtures and catalog queries")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	before := bindingEvidenceRead(t, f.ctx, f.probe, f.user)
@@ -413,6 +422,7 @@ func TestBindingEvidenceEpochRollbackAndExhaustion(t *testing.T) {
 }
 
 func TestBindingEvidenceProbeAndPublicPrivileges(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL replication-role fixtures and catalog queries")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	bindingEvidenceTotals(t, bindingEvidenceRead(t, f.ctx, f.probe, f.user), 0, 0)
@@ -464,6 +474,7 @@ func TestBindingEvidenceProbeAndPublicPrivileges(t *testing.T) {
 }
 
 func TestBindingEvidenceReadIgnoresTemporaryTypeShadowing(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL replication-role fixtures and catalog queries")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	bindingEvidenceExec(t, f.ctx, f.probe, `
@@ -496,6 +507,7 @@ func accountHighWaterRead(t *testing.T, ctx context.Context, conn *pgx.Conn) int
 }
 
 func TestBrowserAcceptanceAccountHighWaterTracksCommittedAndRolledBackAccounts(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL replication-role fixtures and catalog queries")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	before := accountHighWaterRead(t, f.ctx, f.probe)
@@ -517,6 +529,7 @@ func TestBrowserAcceptanceAccountHighWaterTracksCommittedAndRolledBackAccounts(t
 }
 
 func TestBrowserAcceptanceAccountHighWaterProbeAndPublicPrivileges(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL replication-role fixtures and catalog queries")
 	t.Parallel()
 	f := newBindingEvidenceFixture(t, true)
 	_ = accountHighWaterRead(t, f.ctx, f.probe)

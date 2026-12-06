@@ -15,6 +15,7 @@ import (
 )
 
 func TestStoredDocumentsDefaultToDocumentMetadata(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING photo and media-erasure queries")
 	t.Parallel()
 	s := open(t)
 	uploader := mustUser(t, s, "+15559101001")
@@ -38,6 +39,7 @@ func TestStoredDocumentsDefaultToDocumentMetadata(t *testing.T) {
 }
 
 func TestPhotoQuotaRequiresDerivativeHeadroom(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING photo and media-erasure queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -56,6 +58,7 @@ func TestPhotoQuotaRequiresDerivativeHeadroom(t *testing.T) {
 }
 
 func TestPhotoMetadataPersistsAcrossStoreRecreation(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING photo and media-erasure queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -109,6 +112,7 @@ func TestPhotoMetadataPersistsAcrossStoreRecreation(t *testing.T) {
 }
 
 func TestPhotoAssemblyRejectsInvalidDimensionsWithoutStoring(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING photo and media-erasure queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -153,6 +157,7 @@ func TestPhotoAssemblyRejectsInvalidDimensionsWithoutStoring(t *testing.T) {
 }
 
 func TestFailedPhotoAssemblyRemainsUnstoredAndReclaimable(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING photo and media-erasure queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -192,6 +197,7 @@ func TestFailedPhotoAssemblyRemainsUnstoredAndReclaimable(t *testing.T) {
 }
 
 func TestMediaErasureSkipsClaimedPhotoAssembly(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING photo and media-erasure queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

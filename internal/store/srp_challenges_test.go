@@ -11,6 +11,7 @@ import (
 )
 
 func TestSRPChallengeSharedSingleUseAndSealed(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses two Postgres-backed stores and raw SQL")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -93,6 +94,7 @@ func TestSRPChallengeSharedSingleUseAndSealed(t *testing.T) {
 }
 
 func TestSRPChallengeReplacementExpiryAndSweep(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses two Postgres-backed stores and raw SQL")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

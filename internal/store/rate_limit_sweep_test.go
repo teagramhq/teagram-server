@@ -121,6 +121,7 @@ func TestSweepCannotChangeTheAnswer(t *testing.T) {
 // rate_limits.go:71 and this test fails: the GET returning ErrNoRows
 // becomes an error instead of an allow.
 func TestSweepVsCheckRace(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to control the rate-limit sweep race")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

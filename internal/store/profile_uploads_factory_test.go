@@ -65,6 +65,7 @@ func (q *profileUploadQueryRecorder) ProfileFileForOwner(ctx context.Context, ar
 }
 
 func TestProfileUploadReadsUseStoreQuerierFactory(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	ctx := context.Background()
 	blobs, err := blob.NewLocal(t.TempDir())

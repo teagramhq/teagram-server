@@ -89,6 +89,7 @@ func (n explainNode) walk(visit func(explainNode)) {
 // observed cost, so it fails on a plan that stops being index-driven rather than
 // on noise.
 func TestSecretChatsAfterPositionUsesDateIndexes(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts PostgreSQL date-index query plans")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -256,6 +257,7 @@ func mustCreateUser(tb testing.TB, s *store.Store, phone string) int64 {
 // build would fail the other way, leaving an INVALID index the planner ignores
 // silently and a migration recorded as applied.
 func TestSecretChatPartyDateIdxMigrationRollsBackAndRetries(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests migration rollback against an active Postgres lock")
 	t.Parallel()
 	ctx := context.Background()
 

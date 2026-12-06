@@ -2,6 +2,7 @@ package pgtest
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -12,7 +13,45 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 )
 
+type failingDiagnosticWriter struct{ err error }
+
+func (w failingDiagnosticWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestCleanupDiagnosticReturnsWriterFailure(t *testing.T) {
+	cleanupErr := errors.New("database cleanup failed")
+	writeErr := errors.New("diagnostic output failed")
+
+	err := reportCleanupError(failingDiagnosticWriter{err: writeErr}, cleanupErr,
+		"pgtest cleanup database %s: %v\n", "test_db", cleanupErr)
+	if !errors.Is(err, cleanupErr) {
+		t.Fatalf("cleanup diagnostic error = %v, want cleanup failure", err)
+	}
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("cleanup diagnostic error = %v, want output failure", err)
+	}
+}
+
+func TestSQLiteOptOutLookupRequiresExactSubtestEntry(t *testing.T) {
+	reasons := map[string]string{"TestParent": "parent reason"}
+	if _, ok := lookupSQLiteOptOut(reasons, "TestParent/child"); ok {
+		t.Fatal("parent entry satisfied a subtest opt-out")
+	}
+	reasons["TestParent/child"] = "child reason"
+	if got, ok := lookupSQLiteOptOut(reasons, "TestParent/child"); !ok || got != "child reason" {
+		t.Fatalf("exact subtest lookup = %q, %v; want child reason, true", got, ok)
+	}
+	if _, ok := lookupSQLiteOptOut(reasons, "TestMissing/child"); ok {
+		t.Fatal("missing exact opt-out was found")
+	}
+}
+
+func TestSkipSQLiteDoesNotRequireManifestEntryForPostgres(t *testing.T) {
+	t.Setenv(dialectEnv, postgresDialect)
+	SkipSQLite(t, "helper-level PostgreSQL behavior")
+}
+
 func TestContainerOptionsUseConfiguredContainerName(t *testing.T) {
+	SkipSQLite(t, "inspects the reusable Postgres container configuration")
 	const configuredName = "tg-test-pg-e2e"
 	t.Setenv("TG_PGTEST_CONTAINER_NAME", configuredName)
 	if got := ContainerName(); got != configuredName {
@@ -35,6 +74,7 @@ func TestContainerOptionsUseConfiguredContainerName(t *testing.T) {
 }
 
 func TestDSNCleansDatabaseAfterPassAndFail(t *testing.T) {
+	SkipSQLite(t, "creates and drops disposable Postgres databases")
 	const failingSubtestDatabase = "PGTEST_FAILING_SUBTEST_DATABASE"
 	if name := os.Getenv(failingSubtestDatabase); name != "" {
 		t.Run("failing subtest", func(t *testing.T) {
@@ -102,6 +142,7 @@ func assertTestDatabaseCount(t *testing.T, name string, want int, subtest string
 }
 
 func TestEnsureTemplateDropsBuildingDatabaseAfterMigrationFailure(t *testing.T) {
+	SkipSQLite(t, "verifies Postgres template recovery after migration failure")
 	if err := Prewarm(); err != nil {
 		t.Fatalf("prewarm: %v", err)
 	}

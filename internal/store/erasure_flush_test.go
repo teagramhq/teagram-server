@@ -212,6 +212,7 @@ func erasureFlushAwaitLockWait(t *testing.T, ctx context.Context, observer *pgx.
 }
 
 func TestErasureFlushSchemaIsInsertOnlyEvidenceWithoutOutboxKey(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := erasureLedgerConn(t, ctx)
@@ -282,6 +283,7 @@ func TestErasureFlushSchemaIsInsertOnlyEvidenceWithoutOutboxKey(t *testing.T) {
 }
 
 func TestErasureFlushMigrationReplaysOnDisposableSchema(t *testing.T) {
+	pgtest.SkipSQLite(t, "replays a migration against a disposable Postgres schema")
 	// The migrations before this boundary include migration 79, which changes a
 	// cluster-wide role and cannot run alongside another disposable-schema replay.
 	ctx := context.Background()
@@ -347,6 +349,7 @@ func TestErasureFlushQueriesNeverRewriteEvidence(t *testing.T) {
 // TestErasureFlushSerialOrderAndImmutableConfirmation is the ticket's example:
 // n+1 is never claimed before n confirms, and a confirmed row never changes.
 func TestErasureFlushSerialOrderAndImmutableConfirmation(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	q := db.New(erasureLedgerConn(t, ctx))
@@ -396,6 +399,7 @@ func TestErasureFlushSerialOrderAndImmutableConfirmation(t *testing.T) {
 // holder's confirmation, carrying different arrival evidence, with the takeover
 // CAS through a row-lock barrier, in both orders.
 func TestErasureFlushStaleGenerationConfirmRacesTakeover(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL concurrency semantics and raw database connections")
 	t.Parallel()
 
 	t.Run("takeover first", func(t *testing.T) {
@@ -505,6 +509,7 @@ func erasureFlushConnect(t *testing.T, ctx context.Context, dsn string) *pgx.Con
 // TestErasureFlushPredecessorSurvivesOutboxRemoval: a confirmed predecessor is
 // proven by its confirmation row, never by its outbox row, and "first" is seq 1.
 func TestErasureFlushPredecessorSurvivesOutboxRemoval(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := erasureLedgerConn(t, ctx)
@@ -548,6 +553,7 @@ func TestErasureFlushPredecessorSurvivesOutboxRemoval(t *testing.T) {
 // TestErasureFlushChecksumIsComputedOverCurrentRecord: bytes altered between
 // claim and confirm refuse the checksum of the bytes originally read.
 func TestErasureFlushChecksumIsComputedOverCurrentRecord(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := erasureLedgerConn(t, ctx)
@@ -577,6 +583,7 @@ func TestErasureFlushChecksumIsComputedOverCurrentRecord(t *testing.T) {
 // refuses grant, advance, takeover and confirmation; a repeated close keeps the
 // first marker; another stream progresses.
 func TestErasureFlushClosedStreamRefusesWhileOthersProgress(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL concurrency semantics and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	q := db.New(erasureLedgerConn(t, ctx))

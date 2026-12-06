@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -503,6 +504,9 @@ func Open(ctx context.Context, dsn string, encKey []byte, opts ...Option) (*Stor
 	for _, opt := range opts {
 		opt(s)
 	}
+	if path, ok := strings.CutPrefix(dsn, "sqlite:"); ok {
+		return openSQLiteStore(ctx, path, encKey, s)
+	}
 	poolCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
@@ -762,5 +766,8 @@ func (s *Store) checkSchema(ctx context.Context, q queryRower) error {
 // Close releases the connection pool.
 func (s *Store) Close() error {
 	s.pool.Close()
+	if closer, ok := s.pool.(interface{ closeError() error }); ok {
+		return closer.closeError()
+	}
 	return nil
 }

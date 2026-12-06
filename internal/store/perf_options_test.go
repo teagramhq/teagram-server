@@ -28,6 +28,7 @@ func (r *recordingTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data
 func (*recordingTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 func TestQueryTracerSeesStoreQueries(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL query tracing, channel savepoints, or SQLite PENDING privacy queries")
 	t.Parallel()
 	ctx := context.Background()
 	tracer := &recordingTracer{}
@@ -54,6 +55,7 @@ func TestQueryTracerSeesStoreQueries(t *testing.T) {
 }
 
 func TestMaxChannelParticipantsOptionBoundsAdmission(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL query tracing, channel savepoints, or SQLite PENDING privacy queries")
 	t.Parallel()
 	ctx := context.Background()
 	s, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore(), store.WithMaxChannelParticipants(2))
@@ -91,6 +93,7 @@ func TestMaxChannelParticipantsOptionBoundsAdmission(t *testing.T) {
 }
 
 func TestMaxContactsPerUserOptionBoundsAdmission(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL query tracing, channel savepoints, or SQLite PENDING privacy queries")
 	t.Parallel()
 	ctx := context.Background()
 	s, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore(), store.WithMaxContactsPerUser(2))

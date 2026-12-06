@@ -72,6 +72,7 @@ func TestOpenAllowsExplicitDatabaseOnlyStore(t *testing.T) {
 }
 
 func TestDemoWipeGenerationMigrationSeedsOneOpaqueValue(t *testing.T) {
+	pgtest.SkipSQLite(t, "inspects Postgres migration constraints and direct pool state")
 	t.Parallel()
 	st := open(t)
 	ctx := context.Background()
@@ -176,6 +177,7 @@ func TestCreateUserIsIdempotent(t *testing.T) {
 }
 
 func TestCodeLifecycle(t *testing.T) {
+	pgtest.SkipSQLite(t, "depends on PostgreSQL phone code sequence defaults")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
@@ -98,6 +99,7 @@ func messageDeleteOutboxTotal(t *testing.T, ctx context.Context, s *store.Store)
 }
 
 func TestMessageDeleteReceiptRemovalDeletesOnlyEligibleTerminalReceipts(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses Postgres raw SQL fixtures and locks for receipt removal")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -233,6 +235,7 @@ func TestMessageDeleteReceiptRemovalDeletesOnlyEligibleTerminalReceipts(t *testi
 }
 
 func TestMessageDeleteReceiptRemovalLeavesReceiptProtectedSinceCheck(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses Postgres raw SQL fixtures and locks for receipt removal")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), messageDeleteRemovalTimeout)
@@ -328,6 +331,7 @@ func TestMessageDeleteReceiptRemovalLeavesReceiptProtectedSinceCheck(t *testing.
 }
 
 func TestMessageDeleteReceiptRemovalTakesNoOwnerPollOrStreamLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses Postgres raw SQL fixtures and locks for receipt removal")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), messageDeleteRemovalTimeout)
@@ -386,6 +390,7 @@ func TestMessageDeleteReceiptRemovalTakesNoOwnerPollOrStreamLock(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptRemovalReleasesCapacityOnlyAfterCommit(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses Postgres raw SQL fixtures and locks for receipt removal")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), messageDeleteRemovalTimeout)
@@ -455,6 +460,7 @@ func TestMessageDeleteReceiptRemovalReleasesCapacityOnlyAfterCommit(t *testing.T
 }
 
 func TestMessageDeleteReceiptRemovalSerialOutcomesForOneToOneRetry(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses Postgres raw SQL fixtures and locks for receipt removal")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), messageDeleteRemovalTimeout)
@@ -557,6 +563,7 @@ func messageDeleteAllDeletedGroupRetry(t *testing.T, ctx context.Context, s *sto
 }
 
 func TestMessageDeleteReceiptRemovalSerialOutcomesForAllDeletedGroupRetry(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses Postgres raw SQL fixtures and locks for receipt removal")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), messageDeleteRemovalTimeout)
@@ -603,6 +610,7 @@ func TestMessageDeleteReceiptRemovalSerialOutcomesForAllDeletedGroupRetry(t *tes
 }
 
 func TestMessageDeleteReceiptRemovalOverlappingAdmissionEndsInOneOutcome(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses Postgres raw SQL fixtures and locks for receipt removal")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), messageDeleteRemovalTimeout)
@@ -684,6 +692,7 @@ func TestMessageDeleteReceiptRemovalOverlappingAdmissionEndsInOneOutcome(t *test
 // same-identity receipt exists; removal commits or rolls back before the lock
 // is released, so the locked recheck alone decides fresh versus stored.
 func TestMessageDeleteReceiptRemovalDecidesAdmissionWaitingOnOwnerLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses Postgres raw SQL fixtures and locks for receipt removal")
 	t.Parallel()
 	for i, tc := range []struct {
 		name   string

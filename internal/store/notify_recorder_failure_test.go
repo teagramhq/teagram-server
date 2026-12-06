@@ -38,6 +38,7 @@ func (h *listenerRecorderFailureLogHandler) WithAttrs([]slog.Attr) slog.Handler 
 func (h *listenerRecorderFailureLogHandler) WithGroup(string) slog.Handler { return h }
 
 func TestStartListenerRecorderFailuresAreContainedAndObservable(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests LISTEN/NOTIFY listener delivery and recorder failures")
 	for _, test := range []struct {
 		name  string
 		panic bool
@@ -125,6 +126,7 @@ func TestStartListenerRecorderFailuresAreContainedAndObservable(t *testing.T) {
 }
 
 func TestStartListenerInvalidRecorderFailureIsContainedAndObservable(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY listener delivery")
 	t.Parallel()
 
 	ctx := context.Background()

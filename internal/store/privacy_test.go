@@ -5,10 +5,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestEvaluateLastSeenPrivacyPrecedence(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -55,6 +57,7 @@ func TestEvaluateLastSeenPrivacyPrecedence(t *testing.T) {
 }
 
 func TestEvaluateLastSeenPrivacyContactsUseOwnerDirectedEdge(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -98,6 +101,7 @@ func TestEvaluateLastSeenPrivacyContactsUseOwnerDirectedEdge(t *testing.T) {
 }
 
 func TestEvaluateLastSeenPrivacyReciprocity(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -130,6 +134,7 @@ func TestEvaluateLastSeenPrivacyReciprocity(t *testing.T) {
 }
 
 func TestEvaluateLastSeenPrivacyReverseBlockWithoutRules(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -159,6 +164,7 @@ func TestEvaluateLastSeenPrivacyReverseBlockWithoutRules(t *testing.T) {
 }
 
 func TestEvaluateLastSeenPrivacyBuckets(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -213,6 +219,7 @@ func TestEvaluateLastSeenPrivacyBuckets(t *testing.T) {
 }
 
 func TestEvaluateLastSeenPrivacyDefaultsToEverybodyAndFailsClosed(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

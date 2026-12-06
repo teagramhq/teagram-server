@@ -38,6 +38,7 @@ func prepareSavedGIFFile(t *testing.T, s *store.Store, uploader, recipient int64
 }
 
 func TestSaveGIFRequiresCurrentAnimatedDocumentEntitlement(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to seed GIF file metadata")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -98,6 +99,7 @@ func TestSaveGIFRequiresCurrentAnimatedDocumentEntitlement(t *testing.T) {
 }
 
 func TestSavedGIFsTrackCurrentFileEntitlement(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to seed GIF file metadata")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -184,6 +186,7 @@ func TestSavedGIFsTrackCurrentFileEntitlement(t *testing.T) {
 }
 
 func TestSaveGIFMovesToFrontCapsAt200AndUnsaveIsIdempotent(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect saved GIF ordering")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -269,6 +272,7 @@ func TestSaveGIFMovesToFrontCapsAt200AndUnsaveIsIdempotent(t *testing.T) {
 }
 
 func TestSavedGIFInBasicChatRemainsReadableAfterLeaving(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to seed GIF file metadata")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -300,6 +304,7 @@ func TestSavedGIFInBasicChatRemainsReadableAfterLeaving(t *testing.T) {
 }
 
 func TestSavedGIFBookmarkDoesNotBlockMediaErasure(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect saved GIF retention during erasure")
 	t.Parallel()
 	ctx := context.Background()
 	blobs := testBlobs(t)

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -36,6 +38,7 @@ func getOwnerAllocatorState(t *testing.T, s *store.Store, ownerID int64) ownerAl
 }
 
 func TestOwnerWidthRefusalTwoOwnerSendRollsBackLateExhaustedCopy(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -81,6 +84,7 @@ func TestOwnerWidthRefusalTwoOwnerSendRollsBackLateExhaustedCopy(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalExhaustedLocalIDLeavesOwnerUnchanged(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -115,6 +119,7 @@ func TestOwnerWidthRefusalExhaustedLocalIDLeavesOwnerUnchanged(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalPtsOnlyRollsBackLateReadCopy(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -161,6 +166,7 @@ func TestOwnerWidthRefusalPtsOnlyRollsBackLateReadCopy(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalAllowsLastLegalIDAndPts(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -318,6 +324,7 @@ func assertPollViewsUnchanged(t *testing.T, s *store.Store, refs map[int64]store
 }
 
 func TestOwnerWidthRefusalGroupFanoutRollsBackEarlierCopies(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -344,6 +351,7 @@ func TestOwnerWidthRefusalGroupFanoutRollsBackEarlierCopies(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalServiceFanoutRollsBackTitleAndCopies(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -375,6 +383,7 @@ func TestOwnerWidthRefusalServiceFanoutRollsBackTitleAndCopies(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalForwardRollsBackSenderCopy(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -401,6 +410,7 @@ func TestOwnerWidthRefusalForwardRollsBackSenderCopy(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalChatForwardRollsBackCopies(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -429,6 +439,7 @@ func TestOwnerWidthRefusalChatForwardRollsBackCopies(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalChatEditRollsBackEarlierCopies(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -454,6 +465,7 @@ func TestOwnerWidthRefusalChatEditRollsBackEarlierCopies(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalChatDeleteRollsBackEarlierCopies(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -479,6 +491,7 @@ func TestOwnerWidthRefusalChatDeleteRollsBackEarlierCopies(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalChatReadReceiptRollsBackEarlierOwners(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -509,6 +522,7 @@ func TestOwnerWidthRefusalChatReadReceiptRollsBackEarlierOwners(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalPollVoteRollsBackSharedVote(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -547,6 +561,7 @@ func TestOwnerWidthRefusalPollVoteRollsBackSharedVote(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalPollCloseRollsBackClosedStateAndCopies(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -585,6 +600,7 @@ func TestOwnerWidthRefusalPollCloseRollsBackClosedStateAndCopies(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalPrivatePollRollsBackLateRecipient(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -611,6 +627,7 @@ func TestOwnerWidthRefusalPrivatePollRollsBackLateRecipient(t *testing.T) {
 }
 
 func TestOwnerWidthRefusalSavedPollRollsBackExhaustedLocalID(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL SQL to force owner allocator overflow")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

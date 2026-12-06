@@ -260,6 +260,7 @@ func erasureLedgerRawInsert(ctx context.Context, conn *pgx.Conn, operationKey, s
 // their validation trigger, which preserves no-change state/anchors and keeps
 // terminal retention deadlines monotonic.
 func TestErasureLedgerSchemaLandsInertOnFreshSchema(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -389,6 +390,7 @@ func TestErasureLedgerSchemaLandsInertOnFreshSchema(t *testing.T) {
 // file must not be re-runnable: Atlas applies each file exactly once, so a guarded
 // file is a file that silently does nothing when it is replayed by hand.
 func TestErasureLedgerMigrationReplaysOnDisposableSchema(t *testing.T) {
+	pgtest.SkipSQLite(t, "replays a migration against a disposable Postgres schema")
 	t.Parallel()
 	ctx := context.Background()
 	conn, _ := profilePhotoDatabaseBefore(t, ctx, erasureLedgerMigration)
@@ -464,6 +466,7 @@ func TestErasureLedgerMigrationReplaysOnDisposableSchema(t *testing.T) {
 }
 
 func TestErasureStreamCounterMigrationReplaysWithoutASequence(t *testing.T) {
+	pgtest.SkipSQLite(t, "replays a migration against a disposable Postgres schema")
 	t.Parallel()
 	ctx := context.Background()
 	conn, _ := profilePhotoDatabaseBefore(t, ctx, erasureStreamCounterMigration)
@@ -521,6 +524,7 @@ func TestErasureStreamCounterMigrationReplaysWithoutASequence(t *testing.T) {
 // not write here in this slice, and what is under test is that the pair CAN commit
 // atomically, on the live delete statement, against the real schema.
 func TestErasureOutboxCommitsWithMessageDeletion(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for erasure outbox assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -623,6 +627,7 @@ func TestErasureOutboxCommitsWithMessageDeletion(t *testing.T) {
 // and the ledger record both absent, so a ledger row can never describe an erasure
 // that did not happen.
 func TestErasureOutboxRollbackLeavesNoDeletionAndNoRecord(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for erasure outbox assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -689,6 +694,7 @@ func TestErasureOutboxRollbackLeavesNoDeletionAndNoRecord(t *testing.T) {
 // sequence and copy set from the committed record, so the refusal can only come
 // from the operation key, and a silent replace would be visible as a changed row.
 func TestErasureOutboxDuplicateOperationKeyIsRefusedNotApplied(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for erasure outbox assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -781,6 +787,7 @@ func TestErasureOutboxDuplicateOperationKeyIsRefusedNotApplied(t *testing.T) {
 // 1, fixed-length opaque identities, a kind inside the accepted vocabulary, a
 // record within the codec's bound, and one record per (epoch, stream, seq).
 func TestErasureOutboxEnvelopeFailsClosed(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := erasureLedgerConn(t, ctx)
@@ -854,6 +861,7 @@ func TestErasureOutboxEnvelopeFailsClosed(t *testing.T) {
 // gap, and no schema object fills it in. There is no sequence, no column default
 // and no trigger on this table, which is what keeps the gap observable at all.
 func TestErasureOutboxStreamWalkRevealsSeqGap(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := erasureLedgerConn(t, ctx)
@@ -900,6 +908,7 @@ func TestErasureOutboxStreamWalkRevealsSeqGap(t *testing.T) {
 // must answer for the lineage asked about, and a shared number must not lend the
 // other lineage's completion to it.
 func TestErasureEpochMarkersSeparateCompletedLineageFromRestoredLineage(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := erasureLedgerConn(t, ctx)
@@ -985,6 +994,7 @@ func TestErasureEpochMarkersSeparateCompletedLineageFromRestoredLineage(t *testi
 // pair (epoch at least 1, a fixed-length opaque lineage) and the single
 // completion per pair are asserted with it.
 func TestErasureEpochCompletionRestrictsItsMarker(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	conn := erasureLedgerConn(t, ctx)
@@ -1043,6 +1053,7 @@ func TestErasureEpochCompletionRestrictsItsMarker(t *testing.T) {
 // other tests here write are test-only, and this is what distinguishes them from
 // capture: no live path produces one.
 func TestErasureLedgerTablesStayEmptyThroughLivePaths(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect PostgreSQL erasure ledger tables")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
