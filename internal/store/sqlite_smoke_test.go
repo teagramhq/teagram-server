@@ -124,6 +124,77 @@ func TestSQLiteStoreSendsMessageAndReadsBothHistories(t *testing.T) {
 	}
 }
 
+func TestSQLiteAcknowledgeEncryptedEventsReturnsAndDeletes(t *testing.T) {
+	ctx := context.Background()
+	database, err := sqlite.Open(filepath.Join(t.TempDir(), "acknowledge-encrypted-events.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open encrypted SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	const chatID int64 = 91012
+	pool := &sqliteSmokePool{db: database}
+	store := &Store{
+		pool: pool,
+		q:    newSQLiteQuerier(dbsqlite.New(sqliteSmokeDBQueries{db: database})),
+		queryForDBTX: func(dbtx DBTX) Querier {
+			if notifying, ok := dbtx.(*notifyingTx); ok {
+				if tx, ok := notifying.Tx.(*sqliteSmokeTx); ok {
+					return newSQLiteQuerier(dbsqlite.New(sqliteSmokeTxQueries{tx: tx.tx}))
+				}
+			}
+			return newSQLiteQuerier(dbsqlite.New(sqliteSmokeDBQueries{db: database}))
+		},
+		locker:   sqliteSmokeLocker{},
+		notifier: sqliteSmokeNotifier{},
+		log:      slog.Default(),
+	}
+	owner, err := store.CreateUser(ctx, "+15551240110")
+	if err != nil {
+		t.Fatalf("create event owner: %v", err)
+	}
+	otherOwner, err := store.CreateUser(ctx, "+15551240111")
+	if err != nil {
+		t.Fatalf("create other event owner: %v", err)
+	}
+	if _, err := database.ExecContext(ctx,
+		`INSERT INTO secret_chats (id, admin_id, participant_id, state) VALUES (?1, ?2, ?3, 'active')`,
+		chatID, owner.ID, otherOwner.ID); err != nil {
+		t.Fatalf("insert event chat: %v", err)
+	}
+	if _, err := database.ExecContext(ctx, `
+		INSERT INTO encrypted_events (owner_id, qts, chat_id, random_id, bytes)
+		VALUES (?1, 1, ?3, 101, X'01'), (?1, 2, ?3, 102, X'02'), (?2, 1, ?3, 201, X'03')
+	`, owner.ID, otherOwner.ID, chatID); err != nil {
+		t.Fatalf("insert encrypted events: %v", err)
+	}
+
+	ids, err := store.AcknowledgeEncryptedEvents(ctx, owner.ID, 2)
+	if err != nil {
+		t.Fatalf("acknowledge encrypted events: %v", err)
+	}
+	gotIDs := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		gotIDs[id] = true
+	}
+	if len(ids) != 2 || !gotIDs[101] || !gotIDs[102] {
+		t.Fatalf("acknowledged IDs = %v, want [101 102]", ids)
+	}
+	var ownerRemaining, otherOwnerRemaining int
+	if err := database.QueryRowContext(ctx, `SELECT count(*) FROM encrypted_events WHERE owner_id = ?1`, owner.ID).Scan(&ownerRemaining); err != nil {
+		t.Fatalf("count acknowledged owner events: %v", err)
+	}
+	if err := database.QueryRowContext(ctx, `SELECT count(*) FROM encrypted_events WHERE owner_id = ?1`, otherOwner.ID).Scan(&otherOwnerRemaining); err != nil {
+		t.Fatalf("count other owner events: %v", err)
+	}
+	if ownerRemaining != 0 || otherOwnerRemaining != 1 {
+		t.Fatalf("remaining events = owner:%d other:%d, want owner:0 other:1", ownerRemaining, otherOwnerRemaining)
+	}
+}
+
 func TestSQLiteConcurrentSendsKeepOwnerPtsGapless(t *testing.T) {
 	ctx := context.Background()
 	database, err := sqlite.Open(filepath.Join(t.TempDir(), "concurrent-sends.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
@@ -1511,6 +1582,10 @@ func (queries sqliteSmokeDBQueries) QueryContext(ctx context.Context, query stri
 	return queries.db.WriteQueryContext(ctx, query, args...)
 }
 
+func (queries sqliteSmokeDBQueries) WriteQueryContext(ctx context.Context, query string, args ...any) (*sqlite.Rows, error) {
+	return queries.db.WriteQueryContext(ctx, query, args...)
+}
+
 func (queries sqliteSmokeDBQueries) QueryRowContext(ctx context.Context, query string, args ...any) *sqlite.Row {
 	return queries.db.WriteQueryRowContext(ctx, query, args...)
 }
@@ -1531,6 +1606,10 @@ func (queries sqliteSmokeTxQueries) ExecContext(ctx context.Context, query strin
 
 func (queries sqliteSmokeTxQueries) QueryContext(ctx context.Context, query string, args ...any) (*sqlite.Rows, error) {
 	return queries.tx.QueryContext(ctx, query, args...)
+}
+
+func (queries sqliteSmokeTxQueries) WriteQueryContext(ctx context.Context, query string, args ...any) (*sqlite.Rows, error) {
+	return queries.tx.WriteQueryContext(ctx, query, args...)
 }
 
 func (queries sqliteSmokeTxQueries) QueryRowContext(ctx context.Context, query string, args ...any) *sqlite.Row {

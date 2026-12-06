@@ -29,6 +29,7 @@ type DBTX interface {
 	ExecContext(context.Context, string, ...interface{}) (sql.Result, error)
 	QueryContext(context.Context, string, ...interface{}) (*sqlite.Rows, error)
 	QueryRowContext(context.Context, string, ...interface{}) *sqlite.Row
+	WriteQueryContext(context.Context, string, ...interface{}) (*sqlite.Rows, error)
 	WriteQueryRowContext(context.Context, string, ...interface{}) *sqlite.Row
 }
 
@@ -51,6 +52,10 @@ func (q *Queries) ReadQueryRowContext(ctx context.Context, query string, args ..
 		return reader.ReadQueryRowContext(ctx, query, args...)
 	}
 	return q.db.QueryRowContext(ctx, query, args...)
+}
+
+func (q *Queries) WriteQueryContext(ctx context.Context, query string, args ...interface{}) (*sqlite.Rows, error) {
+	return q.db.WriteQueryContext(ctx, query, args...)
 }
 
 func (q *Queries) WriteQueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row {
@@ -303,7 +308,12 @@ func rewriteSQLiteDBCalls(body *ast.BlockStmt, query string) {
 		case "Exec":
 			selector.Sel.Name = "ExecContext"
 		case "Query":
-			selector.Sel.Name = "QueryContext"
+			if writeReturning {
+				selector.X = database.X
+				selector.Sel.Name = "WriteQueryContext"
+			} else {
+				selector.Sel.Name = "QueryContext"
+			}
 		case "QueryRow":
 			if writeReturning {
 				if database, ok := selector.X.(*ast.SelectorExpr); ok && database.Sel.Name == "db" {

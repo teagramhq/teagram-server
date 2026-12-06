@@ -226,6 +226,19 @@ func (q *Queries) TryConsume(ctx context.Context, arg TryConsumeParams) (int64, 
 	return id, err
 }
 
+const deleteEvents = ` + "`" + `-- name: DeleteEvents :many
+DELETE FROM rate_limits WHERE subject_id = $1 RETURNING subject_id
+` + "`" + `
+
+type DeleteEventsParams struct { SubjectID int64 }
+
+func (q *Queries) DeleteEvents(ctx context.Context, arg DeleteEventsParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, deleteEvents, arg.SubjectID)
+	if err != nil { return nil, err }
+	defer rows.Close()
+	return nil, rows.Err()
+}
+
 const notPorted = ` + "`" + `-- name: NotPorted :many
 SELECT id FROM users
 ` + "`" + `
@@ -259,15 +272,17 @@ func (q *Queries) SetUser(ctx context.Context, arg SetUserParams) (int64, error)
 		queries: []namedQuery{
 			{name: "GetUser", text: "-- name: GetUser :one\nSELECT id FROM users WHERE owner_id = sqlc.arg(owner_id)::bigint"},
 			{name: "TryConsume", text: "-- name: TryConsume :one\nINSERT INTO rate_limits (subject_id) VALUES (sqlc.arg(subject_id)) RETURNING subject_id"},
+			{name: "DeleteEvents", text: "-- name: DeleteEvents :many\nDELETE FROM rate_limits WHERE subject_id = sqlc.arg(subject_id) RETURNING subject_id"},
 			{name: "SetUser", text: "-- name: SetUser :execrows\nUPDATE users SET id = sqlc.arg(new_id) WHERE id = sqlc.arg(id)"},
 		},
 		pending: map[string]string{"NotPorted": "LATERAL"},
 	}
 	positions := map[string]map[int]string{
-		"GetUser":    {1: "owner_id"},
-		"TryConsume": {1: "subject_id"},
-		"SetUser":    {1: "new_id", 2: "id"},
-		"NotPorted":  {},
+		"GetUser":      {1: "owner_id"},
+		"TryConsume":   {1: "subject_id"},
+		"DeleteEvents": {1: "subject_id"},
+		"SetUser":      {1: "new_id", 2: "id"},
+		"NotPorted":    {},
 	}
 	if err := writeSQLitePackageFromPostgres(postgresDir, sqliteDir, prepared, positions); err != nil {
 		t.Fatalf("generate SQLite package: %v", err)
@@ -276,12 +291,12 @@ func (q *Queries) SetUser(ctx context.Context, arg SetUserParams) (int64, error)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"package dbsqlite", "WHERE owner_id = ?1", "q.db.QueryRowContext(ctx, getUser", "q.WriteQueryRowContext(ctx, tryConsume", "arg.OwnerID", "return result.RowsAffected()"} {
+	for _, want := range []string{"package dbsqlite", "WHERE owner_id = ?1", "q.db.QueryRowContext(ctx, getUser", "q.WriteQueryRowContext(ctx, tryConsume", "q.WriteQueryContext(ctx, deleteEvents", "arg.OwnerID", "return result.RowsAffected()"} {
 		if !strings.Contains(string(generated), want) {
 			t.Errorf("generated SQLite query file does not contain %q:\n%s", want, generated)
 		}
 	}
-	for _, unwanted := range []string{"NotPorted(ctx", "const notPorted", "NotPortedParams", "NotPorted must stay unavailable", "RowsAffected(), nil"} {
+	for _, unwanted := range []string{"NotPorted(ctx", "const notPorted", "NotPortedParams", "NotPorted must stay unavailable", "q.db.QueryContext(ctx, deleteEvents", "RowsAffected(), nil"} {
 		if strings.Contains(string(generated), unwanted) {
 			t.Errorf("generated SQLite package retained %q:\n%s", unwanted, generated)
 		}
@@ -299,9 +314,12 @@ func (q *Queries) SetUser(ctx context.Context, arg SetUserParams) (int64, error)
 	}
 	for _, want := range []string{
 		"QueryContext(context.Context, string, ...interface{}) (*sqlite.Rows, error)",
+		"WriteQueryContext(context.Context, string, ...interface{}) (*sqlite.Rows, error)",
 		"WriteQueryRowContext(context.Context, string, ...interface{}) *sqlite.Row",
 		"func (q *Queries) ReadQueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row",
+		"func (q *Queries) WriteQueryContext(ctx context.Context, query string, args ...interface{}) (*sqlite.Rows, error)",
 		"func (q *Queries) WriteQueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row",
+		"return q.db.WriteQueryContext(ctx, query, args...)",
 		"return q.db.WriteQueryRowContext(ctx, query, args...)",
 	} {
 		if !strings.Contains(string(generatedDB), want) {

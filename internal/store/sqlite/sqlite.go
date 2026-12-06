@@ -813,6 +813,11 @@ func (tx *Tx) QueryContext(ctx context.Context, query string, args ...any) (*Row
 	return tx.backend.QueryContext(ctx, query, converted...)
 }
 
+// WriteQueryContext executes a writer query that returns rows within the transaction.
+func (tx *Tx) WriteQueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
+	return tx.QueryContext(ctx, query, args...)
+}
+
 // QueryRowContext executes a single-row query within the transaction.
 func (tx *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *Row {
 	return queryRow(tx.QueryContext(ctx, query, args...))

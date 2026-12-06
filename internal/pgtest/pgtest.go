@@ -637,7 +637,7 @@ func testDialect() (string, error) {
 }
 
 // SkipSQLite keeps a PostgreSQL test in the default suite and skips it under
-// SQLite with a reason that is also recorded in sqlite-opt-outs.tsv.
+// SQLite with an exact test-name entry and reason in sqlite-opt-outs.tsv.
 func SkipSQLite(tb testing.TB, reason string) {
 	tb.Helper()
 	if strings.TrimSpace(reason) == "" || strings.ContainsAny(reason, "\r\n\t") {
@@ -664,15 +664,8 @@ func SkipSQLite(tb testing.TB, reason string) {
 }
 
 func lookupSQLiteOptOut(reasons map[string]string, name string) (string, bool) {
-	if reason, ok := reasons[name]; ok {
-		return reason, true
-	}
-	parent, _, nested := strings.Cut(name, "/")
-	if nested {
-		reason, ok := reasons[parent]
-		return reason, ok
-	}
-	return "", false
+	reason, ok := reasons[name]
+	return reason, ok
 }
 
 func loadSQLiteOptOuts() error {

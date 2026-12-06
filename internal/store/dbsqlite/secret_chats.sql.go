@@ -108,7 +108,7 @@ type DeleteEncryptedEventsByQtsParams struct {
 // DeleteEncryptedEventsByQts deletes events up to the given qts watermark and
 // returns their random_id values for the receivedQueue response.
 func (q *Queries) DeleteEncryptedEventsByQts(ctx context.Context, arg DeleteEncryptedEventsByQtsParams) ([]int64, error) {
-	rows, err := q.db.QueryContext(ctx, deleteEncryptedEventsByQts, arg.OwnerID, arg.Qts)
+	rows, err := q.WriteQueryContext(ctx, deleteEncryptedEventsByQts, arg.OwnerID, arg.Qts)
 	if err != nil {
 		return nil, err
 	}

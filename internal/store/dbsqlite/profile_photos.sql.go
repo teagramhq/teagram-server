@@ -85,7 +85,7 @@ type DeleteUserPhotosByIDsParams struct {
 // DeleteUserPhotosByIDs is reference removal only. Files, bytes and unrelated
 // message/chat/channel references are outside this statement by design.
 func (q *Queries) DeleteUserPhotosByIDs(ctx context.Context, arg DeleteUserPhotosByIDsParams) ([]int64, error) {
-	rows, err := q.db.QueryContext(ctx, deleteUserPhotosByIDs, arg.UserID, arg.FileIds)
+	rows, err := q.WriteQueryContext(ctx, deleteUserPhotosByIDs, arg.UserID, arg.FileIds)
 	if err != nil {
 		return nil, err
 	}

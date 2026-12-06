@@ -31,20 +31,38 @@ func TestCleanupDiagnosticReturnsWriterFailure(t *testing.T) {
 	}
 }
 
-func TestSQLiteOptOutLookupAllowsParentEntryForSubtests(t *testing.T) {
-	reasons := map[string]string{
-		"TestParent":       "parent reason",
-		"TestParent/child": "child reason",
+func TestSQLiteOptOutLookupRequiresExactSubtestEntry(t *testing.T) {
+	reasons := map[string]string{"TestParent": "parent reason"}
+	if _, ok := lookupSQLiteOptOut(reasons, "TestParent/child"); ok {
+		t.Fatal("parent entry satisfied a subtest opt-out")
 	}
-
-	if got, ok := lookupSQLiteOptOut(reasons, "TestParent/other"); !ok || got != "parent reason" {
-		t.Fatalf("parent opt-out lookup = %q, %v; want parent reason, true", got, ok)
-	}
+	reasons["TestParent/child"] = "child reason"
 	if got, ok := lookupSQLiteOptOut(reasons, "TestParent/child"); !ok || got != "child reason" {
-		t.Fatalf("exact opt-out lookup = %q, %v; want child reason, true", got, ok)
+		t.Fatalf("exact subtest lookup = %q, %v; want child reason, true", got, ok)
 	}
 	if _, ok := lookupSQLiteOptOut(reasons, "TestMissing/child"); ok {
-		t.Fatal("missing parent opt-out was found")
+		t.Fatal("missing exact opt-out was found")
+	}
+}
+
+func TestSQLiteOptOutManifestContainsExactChannelSubtestEntries(t *testing.T) {
+	if err := loadSQLiteOptOuts(); err != nil {
+		t.Fatalf("load SQLite opt-outs: %v", err)
+	}
+	for _, name := range []string{
+		"TestAddAndUsernameAdmissionsRecordTheHistoryFloor/add_member",
+		"TestAddAndUsernameAdmissionsRecordTheHistoryFloor/join_by_username",
+		"TestChannelAdmissionsRecordTheHistoryFloor/hidden",
+		"TestChannelAdmissionsRecordTheHistoryFloor/visible",
+		"TestChannelWidthRefusalAllowsLastLegalLocalIDAndPts/last_local_id",
+		"TestChannelWidthRefusalAllowsLastLegalLocalIDAndPts/last_pts",
+		"TestChannelWidthRefusalRejectsEveryPostKindAtomically/photo",
+		"TestChannelWidthRefusalRejectsEveryPostKindAtomically/poll",
+		"TestChannelWidthRefusalRejectsEveryPostKindAtomically/text",
+	} {
+		if _, ok := lookupSQLiteOptOut(optOutReasons, name); !ok {
+			t.Errorf("SQLite opt-out manifest is missing exact subtest %q", name)
+		}
 	}
 }
 

@@ -118,6 +118,7 @@ test-sqlite:
 
 check-sqlite-opt-outs:
 	./tools/check-sqlite-opt-outs.sh $${SQLITE_OPT_OUTS_BASE:-origin/main}
+	./tools/test-check-sqlite-opt-outs.sh
 
 # Inside a container the host is shared with other test runs, and tg-test-pg is
 # shared with them too — it is keyed only by name. Ryuk, testcontainers' reaper,
