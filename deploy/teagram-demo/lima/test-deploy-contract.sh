@@ -151,6 +151,32 @@ else
   not_ok 'Lima weekly wipe renders its seed helper from the active release image'
 fi
 
+LIMA_WIPE_BLOB_FUNCTION="$TMP_DIR/lima-wipe-blob-function.sh"
+sed -n '/^demo_lima_wipe_blob_source() {$/,/^}/p' "$SCRIPT_DIR/wipe-weekly.sh" \
+  > "$LIMA_WIPE_BLOB_FUNCTION"
+cat > "$TMP_DIR/lima-wipe-blob-valid.json" <<'JSON'
+{"services":{"teagramd":{"volumes":[{"type":"bind","source":"/srv/teagram-demo-blobs/data","target":"/var/lib/teagramd-blobs","bind":{"create_host_path":false}}]}}}
+JSON
+jq '.services.teagramd.volumes[0].source = "/tmp/redirected-blobs"' \
+  "$TMP_DIR/lima-wipe-blob-valid.json" > "$TMP_DIR/lima-wipe-blob-invalid.json"
+cat > "$TMP_DIR/run-lima-wipe-blob-contract.sh" <<'BASH'
+set -Eeuo pipefail
+demo_fail() { printf 'Lima blob bind: %s\n' "$1" >&2; return 1; }
+source "$LIMA_WIPE_BLOB_FUNCTION"
+[[ "$(demo_lima_wipe_blob_source "$LIMA_WIPE_BLOB_VALID_JSON")" == /srv/teagram-demo-blobs/data ]]
+if demo_lima_wipe_blob_source "$LIMA_WIPE_BLOB_INVALID_JSON" >/dev/null 2>&1; then
+  exit 1
+fi
+BASH
+if env LIMA_WIPE_BLOB_FUNCTION="$LIMA_WIPE_BLOB_FUNCTION" \
+  LIMA_WIPE_BLOB_VALID_JSON="$TMP_DIR/lima-wipe-blob-valid.json" \
+  LIMA_WIPE_BLOB_INVALID_JSON="$TMP_DIR/lima-wipe-blob-invalid.json" \
+  bash "$TMP_DIR/run-lima-wipe-blob-contract.sh"; then
+  ok 'Lima weekly wipe validates and uses its capped blob bind source'
+else
+  not_ok 'Lima weekly wipe validates and uses its capped blob bind source'
+fi
+
 # The root forced command accepts the exact server, web, and QA command forms
 # used by charlie's forced command. Rejecting a command has no fallback.
 # shellcheck source=deploy/teagram-demo/lima/command-contract.sh
@@ -965,7 +991,10 @@ checks = {
     "weekly wipe selects and validates the Lima single-server stack": (
         "demo_weekly_wipe_select_target" in weekly_wipe
         and "demo_lima_wipe_render_config \"$TARGET_RENDER\"" in weekly_wipe
+        and 'BLOB_PATH=$(demo_lima_wipe_blob_source "$TARGET_RENDER")' in weekly_wipe
+        and 'check-blob-mount.py" "$BLOB_PATH"' in weekly_wipe
         and '["cloudflared", "edge", "migrate", "postgres", "teagramd"]' in lima_weekly_wipe
+        and '.source == "/srv/teagram-demo-blobs/data"' in lima_weekly_wipe
         and '.services["teagramd-next"] == null' in lima_weekly_wipe
         and ".services.haproxy == null" in lima_weekly_wipe
     ),

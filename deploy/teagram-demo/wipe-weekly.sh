@@ -91,8 +91,13 @@ else
   ACTIVE_ENDPOINT="$ACTIVE_SERVER:2443"
   demo_render_config "$TARGET_RENDER"
 fi
-demo_check_blob_mount "$TARGET_RENDER"
-BLOB_PATH=$(jq -er '.volumes.tgblobs.driver_opts.device' "$TARGET_RENDER")
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  BLOB_PATH=$(demo_lima_wipe_blob_source "$TARGET_RENDER")
+  python3 "$DEMO_SCRIPT_DIR/check-blob-mount.py" "$BLOB_PATH"
+else
+  demo_check_blob_mount "$TARGET_RENDER"
+  BLOB_PATH=$(jq -er '.volumes.tgblobs.driver_opts.device' "$TARGET_RENDER")
+fi
 POSTGRES_TRANSITION_RESUMED=0
 if [[ -e "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" || -L "$DEMO_POSTGRES_CONFIG_TRANSITION_FILE" ]]; then
   POSTGRES_TRANSITION_RESUMED=1

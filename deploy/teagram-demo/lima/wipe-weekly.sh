@@ -21,6 +21,25 @@ demo_lima_wipe_render_config() {
   ' "$destination" >/dev/null || demo_fail 'resolved Lima Compose configuration is not the single-server stack'
 }
 
+demo_lima_wipe_blob_source() {
+  local rendered_json="$1" blob_path
+  blob_path=$(jq -er '
+    [ .services.teagramd.volumes[]?
+      | select(.target == "/var/lib/teagramd-blobs") ] as $mounts
+    | select(($mounts | length) == 1)
+    | $mounts[0]
+    | select(.type == "bind"
+        and .source == "/srv/teagram-demo-blobs/data"
+        and .bind.create_host_path == false
+        and (.read_only // false) == false)
+    | .source
+  ' "$rendered_json") || {
+    demo_fail 'resolved Lima Compose config must contain its single writable capped blob bind'
+    return 1
+  }
+  printf '%s\n' "$blob_path"
+}
+
 demo_lima_compose_from_file() {
   local compose_file="$1"
   shift
