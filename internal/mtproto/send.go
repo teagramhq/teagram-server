@@ -27,6 +27,10 @@ import (
 	"github.com/teagramhq/teagram-server/internal/layercompat"
 )
 
+const maxDeclaredLayerEncodeAttempts = 2
+
+var errDeclaredLayerChangedDuringEncode = errors.New("declared layer kept changing during response encoding")
+
 // pushEncodeError marks an encoder failure so delivery telemetry can
 // distinguish it from a failure after encoding. It carries no additional
 // message, preserving the existing error text and unwrap chain.
@@ -1349,7 +1353,11 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 
 	var sendErr error
 	var attempted, pushed bool
-	for {
+	for attempt := range maxDeclaredLayerEncodeAttempts {
+		if err := c.writeContextError(ctx); err != nil {
+			sendErr = c.notAttemptedPushError(enc, err)
+			break
+		}
 		layer, known := c.DeclaredLayer()
 		layered := layercompat.ForLayer(enc, layer, known)
 		var b bin.Buffer
@@ -1377,6 +1385,9 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 			}
 		})
 		if retry {
+			if attempt == maxDeclaredLayerEncodeAttempts-1 {
+				return false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(errDeclaredLayerChangedDuringEncode))
+			}
 			continue
 		}
 		if encodeFailure != nil {
@@ -1410,7 +1421,11 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 
 	var sendErr error
 	var attempted, pushed bool
-	for {
+	for attempt := range maxDeclaredLayerEncodeAttempts {
+		if err := c.writeContextError(ctx); err != nil {
+			sendErr = c.notAttemptedPushError(enc, err)
+			break
+		}
 		layer, known := c.DeclaredLayer()
 		layered := layercompat.ForLayer(enc, layer, known)
 		var b bin.Buffer
@@ -1434,6 +1449,9 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 			pushed = sendErr == nil
 		})
 		if retry {
+			if attempt == maxDeclaredLayerEncodeAttempts-1 {
+				return false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(errDeclaredLayerChangedDuringEncode))
+			}
 			continue
 		}
 		if encodeFailure != nil {
@@ -1556,7 +1574,11 @@ func (c *Conn) PushToAtWatermark(ctx context.Context, owner int64, expectedPts i
 
 	var sendErr error
 	var attempted, pushed, stale bool
-	for {
+	for attempt := range maxDeclaredLayerEncodeAttempts {
+		if err := c.writeContextError(ctx); err != nil {
+			sendErr = c.notAttemptedPushError(enc, err)
+			break
+		}
 		layer, known := c.DeclaredLayer()
 		layered := layercompat.ForLayer(enc, layer, known)
 		var b bin.Buffer
@@ -1588,6 +1610,9 @@ func (c *Conn) PushToAtWatermark(ctx context.Context, owner int64, expectedPts i
 			}
 		})
 		if retry {
+			if attempt == maxDeclaredLayerEncodeAttempts-1 {
+				return false, false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(errDeclaredLayerChangedDuringEncode))
+			}
 			continue
 		}
 		if encodeFailure != nil {
@@ -1618,7 +1643,12 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 	var resultEncoder bin.Encoder
 	var layer int64
 	var known bool
-	for {
+	for attempt := range maxDeclaredLayerEncodeAttempts {
+		if err := c.writeContextError(writeCtx); err != nil {
+			req.rpcResult = RPCResultTransportFailure
+			sendErr = err
+			break
+		}
 		layer, known = c.DeclaredLayer()
 		resultEncoder = layercompat.ForLayer(source, layer, known)
 		var buf bin.Buffer
@@ -1666,6 +1696,10 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			}
 		})
 		if retry {
+			if attempt == maxDeclaredLayerEncodeAttempts-1 {
+				req.rpcResult = RPCResultInternal
+				return markRequestFailureCause(requestFailureResponseEncoding, fmt.Errorf("encode result: %w", errDeclaredLayerChangedDuringEncode))
+			}
 			continue
 		}
 		if encodeFailure != nil {
