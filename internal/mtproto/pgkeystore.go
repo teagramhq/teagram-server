@@ -19,6 +19,8 @@ type pgAuthKeyStore struct {
 }
 
 var _ AuthKeyStore = (*pgAuthKeyStore)(nil)
+var _ AuthKeyResolver = (*pgAuthKeyStore)(nil)
+var _ TemporaryAuthKeyStore = (*pgAuthKeyStore)(nil)
 var _ AuthKeyMetadataToucher = (*pgAuthKeyStore)(nil)
 var _ keyExchangeRateLimitStore = (*pgAuthKeyStore)(nil)
 
@@ -32,26 +34,48 @@ func (p *pgAuthKeyStore) Save(ctx context.Context, key crypto.AuthKey) error {
 	return p.s.SaveAuthKey(ctx, key.IntID(), key.Value[:])
 }
 
+func (p *pgAuthKeyStore) SaveTemporary(ctx context.Context, key crypto.AuthKey, expiresIn int32) error {
+	return p.s.SaveTemporaryAuthKey(ctx, key.IntID(), key.Value[:], expiresIn)
+}
+
 // Get loads the stored key value and the bound user in one lookup and
 // reconstructs the AuthKey. The id is recomputed from the key bytes
 // (crypto.Key.WithID), so it round-trips exactly: identical value bytes yield an
 // identical fingerprint and int64 id. userID is 0 when the key is unbound.
 // provisional is true when the bound user is username-mode with no verifier.
 func (p *pgAuthKeyStore) Get(ctx context.Context, id [8]byte, pendingLifetime time.Duration) (crypto.AuthKey, int64, bool, PendingLogin, bool, error) {
-	row, ok, err := p.s.AuthKeyByIDWithPendingLease(ctx, AuthKeyIDInt64(id), pendingLifetime)
+	resolved, ok, err := p.Resolve(ctx, id, pendingLifetime)
 	if err != nil {
 		return crypto.AuthKey{}, 0, false, PendingLogin{}, false, err
 	}
 	if !ok {
 		return crypto.AuthKey{}, 0, false, PendingLogin{}, false, nil
 	}
+	return resolved.Key, resolved.UserID, resolved.Provisional, resolved.Pending, true, nil
+}
+
+func (p *pgAuthKeyStore) Resolve(ctx context.Context, id [8]byte, pendingLifetime time.Duration) (AuthKeyResolution, bool, error) {
+	row, ok, err := p.s.FrameAuthKeyByID(ctx, AuthKeyIDInt64(id), pendingLifetime)
+	if err != nil {
+		return AuthKeyResolution{}, false, err
+	}
+	if !ok {
+		return AuthKeyResolution{}, false, nil
+	}
 	if len(row.Value) != len(crypto.Key{}) {
-		return crypto.AuthKey{}, 0, false, PendingLogin{}, false, fmt.Errorf("auth key %d: stored value is %d bytes, want %d", row.ID, len(row.Value), len(crypto.Key{}))
+		return AuthKeyResolution{}, false, fmt.Errorf("frame auth key %d: stored value is %d bytes, want %d", row.ID, len(row.Value), len(crypto.Key{}))
 	}
 	var value crypto.Key
 	copy(value[:], row.Value)
-	pending := PendingLogin{UserID: row.PendingUserID, StartedAt: row.PendingStartedAt, Remaining: row.PendingRemaining}
-	return value.WithID(), row.UserID, row.Provisional, pending, true, nil
+	pending := PendingLogin{
+		UserID: row.PendingUserID, StartedAt: row.PendingStartedAt,
+		Remaining: row.PendingRemaining,
+	}
+	return AuthKeyResolution{
+		Key: value.WithID(), AuthorizationKeyID: authKeyIDFromInt64(row.AuthorizationID),
+		UserID: row.UserID, Provisional: row.Provisional, Pending: pending,
+		Temporary: row.Temporary,
+	}, true, nil
 }
 
 // Touch advances the key's last-seen time via the store.

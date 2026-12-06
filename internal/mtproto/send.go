@@ -199,12 +199,14 @@ type Conn struct {
 	// transportClosed lets retirement skip staggering after a push closes it.
 	transportClosed atomic.Bool
 
-	// authKeyID mirrors authKey.IntID() for readers that must not take writeMu.
-	// Eviction runs on the single LISTEN goroutine and matches conns by key id,
+	// authKeyID is the permanent authorization id for readers that must not take
+	// writeMu. Eviction runs on the single LISTEN goroutine and matches conns by key id,
 	// so reading it under writeMu would let one blackholed socket — a push
 	// parked in the write timeout — stall every user's delivery.
-	authKeyID  atomic.Int64
-	ackBinding atomic.Pointer[readAheadAckBinding]
+	authKeyID       atomic.Int64
+	cipherAuthKeyID atomic.Int64
+	temporaryKey    atomic.Bool
+	ackBinding      atomic.Pointer[readAheadAckBinding]
 
 	// pendingLogin is set when auth.signIn stages a user for the password
 	// challenge. It belongs to this connection rather than the shared auth-key
@@ -385,6 +387,13 @@ func (c *Conn) BeginPushDeliveryBarrier() func() {
 // on purpose: it is read while matching an eviction against live conns.
 func (c *Conn) AuthKeyID() int64 {
 	return c.authKeyID.Load()
+}
+
+// CipherAuthKeyID returns the key id currently used to encrypt this
+// connection's frames. A temporary key can differ from its permanent
+// authorization id.
+func (c *Conn) CipherAuthKeyID() int64 {
+	return c.cipherAuthKeyID.Load()
 }
 
 // SessionIdentity returns a consistent lock-free snapshot of the connection's
@@ -814,7 +823,7 @@ func (c *Conn) setOwner(userID int64) {
 		return
 	}
 	c.owner = userID
-	c.recoveryBinding.Store(&recoveryBinding{Owner: userID, AuthKeyID: c.authKey.IntID(), Session: c.sessionID})
+	c.recoveryBinding.Store(&recoveryBinding{Owner: userID, AuthKeyID: c.authKeyID.Load(), Session: c.sessionID})
 	c.lastPushedPts.Store(0)
 	c.pendingRPCOwner = 0
 	c.pendingRPCAuthKey = 0
@@ -851,12 +860,17 @@ func newConn(
 
 // setKey binds the connection to the auth key for the frame being handled.
 func (c *Conn) setKey(key crypto.AuthKey) {
-	keyID := key.IntID()
+	c.setKeyWithIdentity(key, key.ID, false)
+}
+
+func (c *Conn) setKeyWithIdentity(key crypto.AuthKey, authorizationKeyID [8]byte, temporary bool) {
+	cipherKeyID := key.IntID()
+	authorizationID := AuthKeyIDInt64(authorizationKeyID)
 	c.writeMu.Lock()
-	keyChanged := c.authKey.IntID() != keyID
+	keyChanged := c.authKey.IntID() != cipherKeyID || c.authKeyID.Load() != authorizationID
 	c.authKey = key
 	c.ackBinding.Store(&readAheadAckBinding{key: key, session: c.sessionID})
-	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: keyID, Session: c.sessionID})
+	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: authorizationID, Session: c.sessionID})
 	if keyChanged {
 		c.pendingRPCOwner = 0
 		c.pendingRPCAuthKey = 0
@@ -868,10 +882,12 @@ func (c *Conn) setKey(key crypto.AuthKey) {
 		c.resetDialogFilterRecoveryLocked(c.owner, c.sessionID)
 		c.resetRPCOutcomesLocked()
 		c.pendingAcks = nil
-		c.rpcReplay.reset(keyID, c.sessionID)
+		c.rpcReplay.reset(cipherKeyID, c.sessionID)
 	}
 	c.writeMu.Unlock()
-	c.authKeyID.Store(keyID)
+	c.authKeyID.Store(authorizationID)
+	c.cipherAuthKeyID.Store(cipherKeyID)
+	c.temporaryKey.Store(temporary)
 }
 
 // setSession records the client session id for subsequent server writes.
@@ -880,7 +896,7 @@ func (c *Conn) setSession(id int64) {
 	changed := c.sessionID != id
 	c.sessionID = id
 	c.ackBinding.Store(&readAheadAckBinding{key: c.authKey, session: id})
-	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: c.authKey.IntID(), Session: id})
+	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: c.authKeyID.Load(), Session: id})
 	if changed {
 		c.resetDialogFilterRecoveryLocked(c.owner, id)
 		c.resetRPCOutcomesLocked()
@@ -1372,7 +1388,7 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 				sendErr = c.notAttemptedPushError(layered, err)
 				return
 			}
-			if c.owner != owner || (checkBinding && (c.authKey.IntID() != authKeyID || c.sessionID != sessionID)) {
+			if c.owner != owner || (checkBinding && (c.authKeyID.Load() != authKeyID || c.sessionID != sessionID)) {
 				return
 			}
 			attempted = true

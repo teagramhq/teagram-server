@@ -895,6 +895,14 @@ type SrpChallenge struct {
 	ExpiresAt pgtype.Timestamptz
 }
 
+type TemporaryAuthKey struct {
+	ID                 int64
+	KeyValue           []byte
+	PermanentAuthKeyID *int64
+	CreatedAt          pgtype.Timestamptz
+	ExpiresAt          pgtype.Timestamptz
+}
+
 type UpdateState struct {
 	UserID      int64
 	Pts         int64

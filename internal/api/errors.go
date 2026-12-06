@@ -49,6 +49,7 @@ var (
 	// past the budget, never inside it.
 	errMethodNotImplFlood      = rpcErr(420, "FLOOD_WAIT_30")
 	errAuthKeyUnreg            = rpcErr(401, "AUTH_KEY_UNREGISTERED")
+	errAuthKeyPermEmpty        = rpcErr(401, "AUTH_KEY_PERM_EMPTY")
 	errAuthorizationTTLInvalid = rpcErr(400, "TTL_DAYS_INVALID")
 	// errInputPeersEmpty rejects messages.getPeerDialogs without any peers.
 	errInputPeersEmpty = rpcErr(400, "INPUT_PEERS_EMPTY")

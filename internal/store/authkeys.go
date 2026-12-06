@@ -49,6 +49,21 @@ type AuthKey struct {
 	IP            string
 }
 
+// FrameAuthKey is the auth-key material and authorization identity resolved for
+// one encrypted frame. ID identifies the key used by the cipher; AuthorizationID
+// is the permanent key whose session state and revocation govern the frame.
+type FrameAuthKey struct {
+	ID               int64
+	Value            []byte
+	AuthorizationID  int64
+	UserID           int64
+	PendingUserID    int64
+	PendingStartedAt time.Time
+	PendingRemaining time.Duration
+	Provisional      bool
+	Temporary        bool
+}
+
 // AuthorizationMetadata is the client-supplied device description and socket
 // address stored when an auth key is bound or refreshed on a connection.
 type AuthorizationMetadata struct {
@@ -138,12 +153,39 @@ func (s *Store) SaveAuthKey(ctx context.Context, id int64, value []byte) error {
 	return nil
 }
 
+// SaveTemporaryAuthKey stores an unbound temporary key apart from auth_keys.
+// PostgreSQL computes its expiry from its own clock and caps the lifetime at a
+// day. The key value is sealed with the same at-rest cipher as permanent keys.
+func (s *Store) SaveTemporaryAuthKey(ctx context.Context, id int64, value []byte, expiresIn int32) error {
+	if expiresIn <= 0 {
+		return fmt.Errorf("save temporary auth key: expires_in must be positive, got %d", expiresIn)
+	}
+	enc, err := s.cipher.Seal(value)
+	if err != nil {
+		return fmt.Errorf("save temporary auth key: %w", err)
+	}
+	if err := s.q.SaveTemporaryAuthKey(ctx, db.SaveTemporaryAuthKeyParams{
+		ID: id, KeyValue: enc, ExpiresInSeconds: int64(expiresIn),
+	}); err != nil {
+		return fmt.Errorf("save temporary auth key: %w", err)
+	}
+	return nil
+}
+
 // ValidateAuthKeyEncryption checks whether the configured encryption key can
 // open one stored auth key. It reports hasKeys=false for an empty database,
 // which is the explicit first-bootstrap case.
 func (s *Store) ValidateAuthKeyEncryption(ctx context.Context) (bool, error) {
 	var encrypted []byte
-	err := s.rawDB().QueryRow(ctx, `SELECT key_value FROM auth_keys ORDER BY id LIMIT 1`).Scan(&encrypted)
+	err := s.rawDB().QueryRow(ctx, `
+		SELECT key_value
+		FROM (
+			SELECT key_value FROM auth_keys
+			UNION ALL
+			SELECT key_value FROM temporary_auth_keys
+		) AS stored_keys
+		LIMIT 1
+	`).Scan(&encrypted)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return false, nil
@@ -156,6 +198,53 @@ func (s *Store) ValidateAuthKeyEncryption(ctx context.Context) (bool, error) {
 	}
 	clear(plaintext)
 	return true, nil
+}
+
+// FrameAuthKeyByID resolves either key kind in one database round trip. A
+// temporary key is visible only while its expiry is live and, when linked, only
+// while its permanent authorization row exists.
+func (s *Store) FrameAuthKeyByID(ctx context.Context, id int64, pendingLifetime time.Duration) (FrameAuthKey, bool, error) {
+	row, err := s.q.FrameAuthKeyByID(ctx, db.FrameAuthKeyByIDParams{
+		ID:                    id,
+		PendingLifetimeMicros: int64(pendingLifetime / time.Microsecond),
+	})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return FrameAuthKey{}, false, nil
+	case err != nil:
+		return FrameAuthKey{}, false, fmt.Errorf("frame auth key by id: %w", err)
+	}
+	value, err := s.cipher.Open(row.KeyValue)
+	if err != nil {
+		return FrameAuthKey{}, false, fmt.Errorf("decrypt frame auth key %d: %w", row.KeyID, err)
+	}
+	var userID, pendingUserID int64
+	if row.UserID != nil {
+		userID = *row.UserID
+	}
+	if row.PendingUserID != nil {
+		pendingUserID = *row.PendingUserID
+	}
+	var pendingStartedAt time.Time
+	if row.PendingStartedAt.Valid {
+		pendingStartedAt = row.PendingStartedAt.Time
+	}
+	hasPassword, ok := row.HasPassword.(bool)
+	if !ok {
+		if integer, intOK := row.HasPassword.(int64); intOK {
+			hasPassword, ok = integer != 0, true
+		}
+	}
+	if !ok {
+		return FrameAuthKey{}, false, fmt.Errorf("frame auth key %d: has_password has unexpected type %T", row.KeyID, row.HasPassword)
+	}
+	provisional := userID != 0 && row.LoginMode != nil && *row.LoginMode == "username" && !hasPassword
+	return FrameAuthKey{
+		ID: row.KeyID, Value: value, AuthorizationID: row.AuthorizationID,
+		UserID: userID, PendingUserID: pendingUserID, PendingStartedAt: pendingStartedAt,
+		PendingRemaining: time.Duration(row.PendingRemainingMicros) * time.Microsecond,
+		Provisional:      provisional, Temporary: row.Temporary,
+	}, true, nil
 }
 
 // AuthKeyByID returns the auth key for id, ok=false when absent.
