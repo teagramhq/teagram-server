@@ -858,12 +858,15 @@ stack_start_locked() {
 }
 
 stack_stop() {
-  local active_image_ref
+  local container_ids
+  local -a containers=()
   require_root
   require_repo_path
-  active_image_ref=$(active_release_image_ref) \
-    || fail 'cannot read the validated active Lima release'
-  compose_stack "$active_image_ref" --profile candidate stop \
+  container_ids=$(docker ps --quiet --filter label=com.docker.compose.project=teagram-demo) \
+    || fail 'cannot inspect running teagram-demo containers'
+  [[ -n $container_ids ]] || return 0
+  mapfile -t containers <<<"$container_ids"
+  docker stop "${containers[@]}" >/dev/null \
     || fail 'cannot stop the Lima demo stack'
 }
 

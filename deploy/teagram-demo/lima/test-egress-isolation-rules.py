@@ -2075,6 +2075,49 @@ stack_start_locked
                 ],
             )
 
+    def test_stack_stop_stops_project_containers_without_reading_token_file(self) -> None:
+        shell = r'''
+source "$1"
+require_root() { :; }
+require_repo_path() { :; }
+docker() {
+  printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  if [[ $1 == ps ]]; then
+    printf '%s\n' postgres-1 edge-1 cloudflared-1
+  elif [[ $1 != stop ]]; then
+    return 2
+  fi
+}
+compose_stack() {
+  printf 'compose-called\n' >> "$TEAGRAM_TEST_STACK_LOG"
+  return 2
+}
+stack_stop
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            log = pathlib.Path(directory) / "stack-stop.log"
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+            secrets_dir = pathlib.Path(directory) / "missing-secrets"
+            env["TEAGRAM_DEMO_SECRETS_DIR"] = str(secrets_dir)
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-stack-stop", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((secrets_dir / "cloudflared.env").exists())
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [
+                    "docker:ps --quiet --filter label=com.docker.compose.project=teagram-demo",
+                    "docker:stop postgres-1 edge-1 cloudflared-1",
+                ],
+            )
+
     def test_stack_start_runs_project_up_for_bootstrap_without_active_release(self) -> None:
         shell = r'''
 source "$1"
