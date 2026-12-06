@@ -1466,7 +1466,11 @@ for name, text, fragments in [
         "demo_cron_require_utc",
         'demo_wipe_lock_prepare "$WIPE_LOCK" 0',
         'demo_wipe_lock_prepare "$LEGACY_ACTIVITY_LOCK" 0',
+        'WIPE_CRON_ENV=("DEMO_DEPLOY_TARGET=$DEMO_DEPLOY_TARGET")',
+        'LIMA_ENV_FILE=$(realpath -e -- "$DEMO_ENV_FILE")',
+        'WIPE_CRON_ENV+=("TEAGRAM_DEMO_LIMA_ENV_FILE=$LIMA_ENV_FILE")',
         "demo_cron_install_entry weekly-wipe '0 3 * * 0'",
+        '"${WIPE_CRON_ENV[@]}"',
     ]),
     ("activity runner", runner, [
         'ACTIVITY_SETTINGS=/etc/default/teagram-demo-activity',

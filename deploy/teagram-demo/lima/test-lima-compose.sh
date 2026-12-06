@@ -278,7 +278,7 @@ fi
 
 LEGACY_BROWSER_ONLY_ENV=$TMP_DIR/lima-legacy-browser-only.env
 cp "$ENV_FILE" "$LEGACY_BROWSER_ONLY_ENV"
-printf '%s\n' 'TG_WEBSOCKET_BROWSER_ONLY=true' >> "$LEGACY_BROWSER_ONLY_ENV"
+printf '%s\n' 'TG_WEBSOCKET_BROWSER_ONLY=TRUE' >> "$LEGACY_BROWSER_ONLY_ENV"
 chmod 0600 "$LEGACY_BROWSER_ONLY_ENV"
 LIMA_LEGACY_BROWSER_ONLY_JSON=$TMP_DIR/lima-legacy-browser-only.json
 env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
@@ -290,7 +290,7 @@ env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES \
   docker compose --env-file "$LEGACY_BROWSER_ONLY_ENV" --project-directory "$REPO_ROOT" \
     -f "$LIMA_COMPOSE" --project-name teagram-demo config --format json > "$LIMA_LEGACY_BROWSER_ONLY_JSON"
 if jq -e '
-  .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_BROWSER_ONLY == "true"
+  .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_BROWSER_ONLY == "TRUE"
 ' "$LIMA_LEGACY_BROWSER_ONLY_JSON" >/dev/null; then
   ok 'Lima public WebSocket browser-only setting falls back to the legacy key'
 else

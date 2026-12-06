@@ -118,10 +118,26 @@ demo_cron_lock_installers() {
   fi
 }
 
+demo_cron_shell_quote() {
+  local value=$1
+  value=${value//\'/\'\\\'\'}
+  printf "'%s'" "$value"
+}
+
 demo_cron_install_entry_locked() {
-  local tag=$1 schedule=$2 script=$3 log=$4
+  local tag=$1 schedule=$2 script=$3 log=$4 assignment runtime_env=''
+  shift 4
+  while (($#)); do
+    assignment=$1
+    [[ "$assignment" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || {
+      demo_cron_fail 'cron environment entries must be NAME=value assignments'
+      return 1
+    }
+    runtime_env+=" $(demo_cron_shell_quote "$assignment")"
+    shift
+  done
   local marker="# teagram-demo:$tag"
-  local job="cd $DEMO_CRON_REPO && env PATH=$DEMO_CRON_PATH $script >>$log 2>&1 $marker"
+  local job="cd $DEMO_CRON_REPO && env PATH=$DEMO_CRON_PATH$runtime_env $script >>$log 2>&1 $marker"
   local existing kept verified marker_count
 
   existing=$(demo_cron_read_current true) || return 1

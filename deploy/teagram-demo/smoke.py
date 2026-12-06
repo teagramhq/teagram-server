@@ -125,11 +125,17 @@ def websocket_handshake(
 
 
 def origin_pattern_matches(pattern: str, origin: str) -> bool:
+    parsed_origin = urllib.parse.urlsplit(origin)
+    if not parsed_origin.netloc:
+        return False
+    target = parsed_origin.netloc
+    if "://" in pattern:
+        target = f"{parsed_origin.scheme}://{parsed_origin.netloc}"
     pattern_parts = pattern.split("/")
-    origin_parts = origin.split("/")
-    return len(pattern_parts) == len(origin_parts) and all(
-        fnmatch.fnmatchcase(origin_part.lower(), pattern_part.lower().replace("[^", "[!"))
-        for pattern_part, origin_part in zip(pattern_parts, origin_parts, strict=True)
+    target_parts = target.split("/")
+    return len(pattern_parts) == len(target_parts) and all(
+        fnmatch.fnmatchcase(target_part.lower(), pattern_part.lower().replace("[^", "[!"))
+        for pattern_part, target_part in zip(pattern_parts, target_parts, strict=True)
     )
 
 
@@ -164,7 +170,8 @@ def sample_origin(pattern: str) -> str:
         else:
             parts.append(char)
         index += 1
-    return "".join(parts)
+    sampled = "".join(parts)
+    return sampled if "://" in pattern else f"https://{sampled}"
 
 
 def read_lima_websocket_policy(path: pathlib.Path) -> tuple[list[str], bool]:
@@ -184,10 +191,12 @@ def read_lima_websocket_policy(path: pathlib.Path) -> tuple[list[str], bool]:
     browser_only_value = environment.get("TG_PUBLIC_WEBSOCKET_BROWSER_ONLY", "false")
     if not isinstance(origins_value, str) or not isinstance(browser_only_value, str):
         fail("resolved Lima Compose WebSocket policy has invalid value types")
-    if browser_only_value not in {"true", "false"}:
+    true_values = {"1", "t", "T", "TRUE", "true", "True"}
+    false_values = {"", "0", "f", "F", "FALSE", "false", "False"}
+    if browser_only_value not in true_values | false_values:
         fail("resolved Lima Compose public WebSocket browser-only setting is invalid")
     origins = [origin.strip() for origin in origins_value.split(",") if origin.strip()]
-    return origins, browser_only_value == "true"
+    return origins, browser_only_value in true_values
 
 
 def check_lima_websocket_policy(port: int, origins: list[str], browser_only: bool) -> None:
@@ -203,13 +212,16 @@ def check_lima_websocket_policy(port: int, origins: list[str], browser_only: boo
     )
     if not candidates:
         fail("resolved Lima Compose WebSocket origin policy has no probe candidates")
-    allowed_origins = {
+    matching_origins = {
         origin
         for origin in candidates
         if any(origin_pattern_matches(pattern, origin) for pattern in origins)
     }
-    if not allowed_origins:
+    if not matching_origins:
         fail("resolved Lima Compose WebSocket origin policy has no matching probe candidate")
+    allowed_origins = matching_origins - {tailnet_origin}
+    if not allowed_origins:
+        fail("resolved Lima Compose WebSocket origin policy has no matching public probe candidate")
     for origin in sorted(candidates):
         allowed = origin in allowed_origins
         websocket_handshake(port, origin, 101 if allowed else 403)

@@ -51,6 +51,15 @@ demo_wipe_lock_prepare "$LEGACY_ACTIVITY_LOCK" 0 || {
 mkdir -p "$WIPE_LOG_DIR"
 chown root:root "$WIPE_LOG_DIR"
 chmod 0750 "$WIPE_LOG_DIR"
+WIPE_CRON_ENV=("DEMO_DEPLOY_TARGET=$DEMO_DEPLOY_TARGET")
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  LIMA_ENV_FILE=$(realpath -e -- "$DEMO_ENV_FILE") || {
+    echo 'validated Lima environment path could not be resolved' >&2
+    exit 1
+  }
+  WIPE_CRON_ENV+=("TEAGRAM_DEMO_LIMA_ENV_FILE=$LIMA_ENV_FILE")
+fi
 demo_cron_install_entry weekly-wipe '0 3 * * 0' \
-  "$REPO_ROOT/deploy/teagram-demo/wipe-weekly.sh" "$WIPE_LOG_DIR/weekly-wipe.log"
+  "$REPO_ROOT/deploy/teagram-demo/wipe-weekly.sh" "$WIPE_LOG_DIR/weekly-wipe.log" \
+  "${WIPE_CRON_ENV[@]}"
 printf '%s\n' 'weekly wipe scheduled in root crontab: 0 3 * * 0 (UTC)'
