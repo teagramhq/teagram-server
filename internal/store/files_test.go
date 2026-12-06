@@ -222,7 +222,6 @@ func TestAllocateAndCompleteFileSurvivesEraserRowLockFirst(t *testing.T) {
 // The session claim still makes that ordering safe: the eraser's try-lock must
 // commit a no-op and let the assembly complete.
 func TestMediaErasureSkipsClaimedAssembly(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query MediaErasureScan")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

@@ -969,9 +969,7 @@ func SetEraseHook(s *Store, fn func(fileID int64)) { s.eraseHook = fn }
 // "erased" means on the row side and what a caller of the download gate can
 // never distinguish from an id that never existed.
 func FileRowExists(ctx context.Context, s *Store, fileID int64) (bool, error) {
-	var n int
-	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM files WHERE id = $1`, fileID).Scan(&n)
-	return n == 1, err
+	return s.q.FileExistsForBlob(ctx, fileID)
 }
 
 // ChannelPostFileID reads one channel post's file reference. The eraser clears
