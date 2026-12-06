@@ -6,11 +6,14 @@ import (
 	"encoding/binary"
 	"io"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/tg"
+
+	"github.com/teagramhq/teagram-server/internal/layercompat"
 )
 
 type layerCompatTransport struct {
@@ -179,5 +182,92 @@ func TestSendResultUsesDeclaredLayerReplyHeaderForm(t *testing.T) {
 				t.Fatalf("RPC result has new reply header = %v, want %v", gotNew, !test.wantOld)
 			}
 		})
+	}
+}
+
+type layerChangeBlockingEncoder struct {
+	entered chan struct{}
+	release chan struct{}
+	once    *sync.Once
+	layer   int64
+	known   bool
+}
+
+func (e *layerChangeBlockingEncoder) ForLayer(layer int64, known bool) bin.Encoder {
+	return &layerChangeBlockingEncoder{
+		entered: e.entered,
+		release: e.release,
+		once:    e.once,
+		layer:   layer,
+		known:   known,
+	}
+}
+
+func (e *layerChangeBlockingEncoder) Encode(b *bin.Buffer) error {
+	e.once.Do(func() { close(e.entered) })
+	<-e.release
+	return layercompat.ForLayer(&tg.MessageReplyHeader{ReplyToMsgID: 55}, e.layer, e.known).Encode(b)
+}
+
+func TestPushRetriesAfterLayerChangesDuringEncode(t *testing.T) {
+	key := layerCompatTestKey()
+	transport := &layerCompatTransport{}
+	conn := NewTestConn(transport, key)
+	conn.SetOwner(7)
+	conn.setDeclaredLayer(233)
+
+	encoder := &layerChangeBlockingEncoder{entered: make(chan struct{}), release: make(chan struct{}), once: new(sync.Once)}
+	type pushResult struct {
+		pushed bool
+		stale  bool
+		err    error
+	}
+	result := make(chan pushResult, 1)
+	go func() {
+		pushed, stale, err := conn.PushToAtWatermark(context.Background(), 7, 0, encoder, 1)
+		result <- pushResult{pushed: pushed, stale: stale, err: err}
+	}()
+	<-encoder.entered
+	conn.setDeclaredLayer(228)
+	close(encoder.release)
+	got := <-result
+	if got.err != nil || !got.pushed || got.stale {
+		t.Fatalf("PushToAtWatermark = (%t, %t, %v), want successful non-stale write", got.pushed, got.stale, got.err)
+	}
+	if len(transport.frames) != 1 {
+		t.Fatalf("captured %d frames, want one", len(transport.frames))
+	}
+	body := pushedBody(t, transport.frames[0], key)
+	if !bytes.Contains(body, []byte{0x66, 0xdd, 0x97, 0x1b}) || bytes.Contains(body, []byte{0x75, 0xab, 0xb5, 0xdd}) {
+		t.Fatalf("push used stale constructor family: %x", body)
+	}
+	if got := conn.lastPushedPts.Load(); got != 1 {
+		t.Fatalf("lastPushedPts = %d, want 1 after successful current-layer write", got)
+	}
+}
+
+func TestSendResultRetriesAfterLayerChangesDuringEncode(t *testing.T) {
+	key := layerCompatTestKey()
+	transport := &layerCompatTransport{}
+	conn := NewTestConn(transport, key)
+	conn.setDeclaredLayer(233)
+
+	encoder := &layerChangeBlockingEncoder{entered: make(chan struct{}), release: make(chan struct{}), once: new(sync.Once)}
+	result := make(chan error, 1)
+	go func() {
+		result <- conn.SendResult(&Request{Ctx: context.Background(), MsgID: 1, SessionID: 123}, encoder)
+	}()
+	<-encoder.entered
+	conn.setDeclaredLayer(228)
+	close(encoder.release)
+	if err := <-result; err != nil {
+		t.Fatalf("SendResult: %v", err)
+	}
+	if len(transport.frames) != 1 {
+		t.Fatalf("captured %d frames, want one", len(transport.frames))
+	}
+	body := pushedBody(t, transport.frames[0], key)
+	if !bytes.Contains(body, []byte{0x66, 0xdd, 0x97, 0x1b}) || bytes.Contains(body, []byte{0x75, 0xab, 0xb5, 0xdd}) {
+		t.Fatalf("RPC result used stale constructor family: %x", body)
 	}
 }

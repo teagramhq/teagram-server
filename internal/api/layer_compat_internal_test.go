@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"log/slog"
 	"testing"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/blob"
+	"github.com/teagramhq/teagram-server/internal/config"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/peerhash"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
@@ -210,20 +213,18 @@ func TestLegacyInputReplyToDispatcherStoresReplyAndPushesHeader(t *testing.T) {
 	transport := &recordingNotifyTransport{}
 	conn := mtproto.NewTestConn(transport, key)
 	conn.SetOwner(sender.ID)
-	dispatcher := mtproto.NewDispatcher()
-	registerReplyAfterSuccess(dispatcher, tg.MessagesSendMessageRequestTypeID, func(c *mtproto.Conn, req *mtproto.Request) (bin.Encoder, *replyUpdate, func(), error) {
-		return h.handleSendMessageAfterReplyOnConn(c, req)
-	})
+	dispatcher := New(s, 2, &tg.Config{}, slog.New(slog.DiscardHandler), false, TestMaxFileBytes, blobs, TestMaxUserStorageBytes, h.peers, h.photos, config.RateLimitsConfig{}, config.RegistrationClosed)
+	declareLayerForTest(t, conn, 228)
 	if err := dispatcher.OnMessage(conn, &mtproto.Request{
-		AuthKeyID: key.ID, UserID: sender.ID, MsgID: 1 << 32, Buf: body, Ctx: ctx,
+		AuthKeyID: key.ID, UserID: sender.ID, SessionID: 1, MsgID: 1 << 32, Buf: body, Ctx: ctx,
 	}); err != nil {
 		t.Fatalf("dispatch legacy reply: %v", err)
 	}
-	frames := decodeServerFrames(t, key, transport.framesFrom(0))
-	if len(frames) != 1 || frames[0].rpc == nil || frames[0].push != nil {
-		t.Fatalf("legacy reply frames = %+v, want one RPC result", frames)
+	sendFrames := transport.framesFrom(0)
+	if len(sendFrames) != 1 {
+		t.Fatalf("legacy reply wrote %d frames, want one RPC result", len(sendFrames))
 	}
-	assertLayerCompatReplyHeader(t, "legacy send RPC", frames[0].rpc.Updates, int(target.LocalID))
+	assertLayerCompatRPCReplyHeader(t, "legacy send RPC", key, sendFrames, 1<<32, int(target.LocalID))
 
 	if target.LocalID == recipientTarget.LocalID {
 		t.Fatalf("test requires distinct sender and recipient local IDs, both are %d", target.LocalID)
@@ -231,6 +232,27 @@ func TestLegacyInputReplyToDispatcherStoresReplyAndPushesHeader(t *testing.T) {
 	updater.Deliver(ctx, recipient.ID)
 	assertLayerCompatReplyPush(t, "layer 228 live reply fan-out", keys[0], transports[0].framesFrom(pushStarts[0]), 0x1b97dd66, int(recipientTarget.LocalID))
 	assertLayerCompatReplyPush(t, "layer 233 live reply fan-out", keys[1], transports[1].framesFrom(pushStarts[1]), tg.MessageReplyHeaderTypeID, int(recipientTarget.LocalID))
+
+	historyStart := transport.count()
+	historyReq := &tg.MessagesGetHistoryRequest{
+		Peer:  &tg.InputPeerUser{UserID: recipient.ID, AccessHash: h.peers.Derive(sender.ID, peerhash.KindUser, recipient.ID)},
+		Limit: 10,
+	}
+	var historyBody bin.Buffer
+	if err := historyReq.Encode(&historyBody); err != nil {
+		t.Fatalf("encode messages.getHistory: %v", err)
+	}
+	const historyRequestID = 1<<32 + 4
+	if err := dispatcher.OnMessage(conn, &mtproto.Request{
+		AuthKeyID: key.ID, UserID: sender.ID, SessionID: 1, MsgID: historyRequestID, Buf: &historyBody, Ctx: ctx,
+	}); err != nil {
+		t.Fatalf("dispatch messages.getHistory: %v", err)
+	}
+	historyFrames := transport.framesFrom(historyStart)
+	if len(historyFrames) != 1 {
+		t.Fatalf("messages.getHistory wrote %d frames, want one RPC result", len(historyFrames))
+	}
+	assertLayerCompatHistoryReplyHeader(t, key, historyFrames, historyRequestID, int(target.LocalID), "legacy reply")
 
 	messages, err := s.History(ctx, sender.ID, store.PeerTypeUser, recipient.ID, 0, 10)
 	if err != nil {
@@ -245,6 +267,78 @@ func TestLegacyInputReplyToDispatcherStoresReplyAndPushesHeader(t *testing.T) {
 		}
 	}
 	t.Fatalf("sender history omitted legacy reply %d", request.RandomID)
+}
+
+func rpcResultPayload(t *testing.T, key crypto.AuthKey, frames [][]byte, requestID int64) []byte {
+	t.Helper()
+	cipher := crypto.NewClientCipher(crypto.DefaultRand())
+	for _, frame := range frames {
+		data, err := cipher.DecryptFromBuffer(key, &bin.Buffer{Buf: frame})
+		if err != nil {
+			t.Fatalf("decrypt RPC frame: %v", err)
+		}
+		var result proto.Result
+		if err := result.Decode(&bin.Buffer{Buf: data.Data()}); err == nil && result.RequestMessageID == requestID {
+			return append([]byte(nil), result.Result...)
+		}
+	}
+	t.Fatalf("no RPC result for request %d", requestID)
+	return nil
+}
+
+func normalizeLegacyReplyHeaderForTest(body []byte) []byte {
+	normalized := append([]byte(nil), body...)
+	for offset := 0; offset+4 <= len(normalized); offset++ {
+		if binary.LittleEndian.Uint32(normalized[offset:offset+4]) == 0x1b97dd66 {
+			binary.LittleEndian.PutUint32(normalized[offset:offset+4], tg.MessageReplyHeaderTypeID)
+		}
+	}
+	return normalized
+}
+
+func assertLayerCompatRPCReplyHeader(t *testing.T, path string, key crypto.AuthKey, frames [][]byte, requestID int64, wantID int) {
+	t.Helper()
+	body := rpcResultPayload(t, key, frames, requestID)
+	if !bytes.Contains(body, []byte{0x66, 0xdd, 0x97, 0x1b}) || bytes.Contains(body, []byte{0x75, 0xab, 0xb5, 0xdd}) {
+		t.Fatalf("%s wire result has the wrong reply header family", path)
+	}
+	updates := &tg.Updates{}
+	if err := updates.Decode(&bin.Buffer{Buf: normalizeLegacyReplyHeaderForTest(body)}); err != nil {
+		t.Fatalf("%s decode updates: %v", path, err)
+	}
+	assertLayerCompatReplyHeader(t, path, updates.Updates, wantID)
+}
+
+func assertLayerCompatHistoryReplyHeader(t *testing.T, key crypto.AuthKey, frames [][]byte, requestID int64, wantID int, wantText string) {
+	t.Helper()
+	body := rpcResultPayload(t, key, frames, requestID)
+	if !bytes.Contains(body, []byte{0x66, 0xdd, 0x97, 0x1b}) || bytes.Contains(body, []byte{0x75, 0xab, 0xb5, 0xdd}) {
+		t.Fatal("messages.getHistory wire result has the wrong reply header family")
+	}
+	var history tg.MessagesMessages
+	if err := history.Decode(&bin.Buffer{Buf: normalizeLegacyReplyHeaderForTest(body)}); err != nil {
+		t.Fatalf("decode messages.getHistory: %v", err)
+	}
+	for _, candidate := range history.Messages {
+		message, ok := candidate.(*tg.Message)
+		if !ok || message.Message != wantText {
+			continue
+		}
+		reply, ok := message.GetReplyTo()
+		if !ok {
+			t.Fatal("messages.getHistory message has no reply header")
+		}
+		header, ok := reply.(*tg.MessageReplyHeader)
+		if !ok {
+			t.Fatalf("messages.getHistory reply header = %T, want *tg.MessageReplyHeader", reply)
+		}
+		gotID, ok := header.GetReplyToMsgID()
+		if !ok || gotID != wantID {
+			t.Fatalf("messages.getHistory reply id = %d present=%v, want %d", gotID, ok, wantID)
+		}
+		return
+	}
+	t.Fatalf("messages.getHistory omitted reply message %q", wantText)
 }
 
 func declareLayerForTest(t *testing.T, conn *mtproto.Conn, layer int) {
