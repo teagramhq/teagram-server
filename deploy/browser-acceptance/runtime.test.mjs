@@ -30,8 +30,8 @@ const sourceCommit = "a".repeat(40);
 const digest = `sha256:${"b".repeat(64)}`;
 const expectedEndpoint = "wss://teagram.tailaa4918.ts.net/apiws";
 
-function observation() {
-  const value = createWebSocketObservation();
+function observation(options = {}) {
+  const value = createWebSocketObservation(options);
   value.setExpectedEndpoint(expectedEndpoint);
   return value;
 }
@@ -298,13 +298,13 @@ async function settle() {
   for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
-async function sharedWorkerObservation(options = {}) {
-  const value = observation();
+async function sharedWorkerObservation(options = {}, observationOptions = {}, workerObserverOptions = {}) {
+  const value = observation(observationOptions);
   const log = [];
   const browser = fakeCdpSession({ ...options, log });
   const related = fakeCdpSession({ log });
   const page = fakeCdpSession(options);
-  await registerWorkerWebSocketObservation(fakeBrowser(browser, related), page, value);
+  await registerWorkerWebSocketObservation(fakeBrowser(browser, related), page, value, workerObserverOptions);
   browser.emit("Target.attachedToTarget", {
     sessionId: "paused-worker",
     targetInfo: { targetId: "worker", type: "shared_worker" },
@@ -409,6 +409,189 @@ test("a worker is not released before its Network domain is enabled", async () =
   const held = await sharedWorkerObservation({ replies: false });
   assert.equal(held.browser.sent.some((entry) => entry.method === "Target.detachFromTarget"), false);
   assert.equal(held.browser.sent.some((entry) => entry.method === "Runtime.runIfWaitingForDebugger"), false);
+});
+
+test("worker Network.enable setup can be delayed before the observer-ready callback", async () => {
+  let releaseSetup;
+  const setupGate = new Promise((resolve) => { releaseSetup = resolve; });
+  const callbacks = [];
+  const held = await sharedWorkerObservation({ scriptLoaded: "before" }, { expectedWorkerConnectionCount: 1 }, {
+    beforeNetworkEnable: async (targetInfo) => {
+      callbacks.push(`before:${targetInfo.type}`);
+      await setupGate;
+    },
+    onNetworkEnabled: (targetInfo) => callbacks.push(`enabled:${targetInfo.type}`),
+  });
+
+  assert.deepEqual(callbacks, ["before:shared_worker"]);
+  assert.equal(held.browser.sent.some((entry) => entry.method === "Network.enable"), false);
+  releaseSetup();
+  await settle();
+  assert.deepEqual(callbacks, ["before:shared_worker", "enabled:shared_worker"]);
+  assert.equal(held.browser.sent.some((entry) => entry.method === "Network.enable"), true);
+});
+
+test("an early SharedWorker script-load signal before Network.enable is proven by its socket", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
+    expectedWorkerConnectionCount: 1,
+  });
+  assert.equal(value.isSettled(), false);
+
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketCreated",
+    params: { requestId: "early-worker-1", url: expectedEndpoint },
+  });
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketHandshakeResponseReceived",
+    params: { requestId: "early-worker-1", response: { status: 101 } },
+  });
+
+  assert.equal(value.isSettled(), true);
+  assert.equal(value.diagnostic(), null);
+});
+
+test("the default early SharedWorker proof requires four sockets from its CDP session", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" });
+  for (const requestId of ["production-slot-1", "production-slot-2", "production-slot-3", "production-slot-4"]) {
+    browser.workerMessage("observer-worker", {
+      method: "Network.webSocketCreated",
+      params: { requestId, url: expectedEndpoint },
+    });
+    browser.workerMessage("observer-worker", {
+      method: "Network.webSocketHandshakeResponseReceived",
+      params: { requestId, response: { status: 101 } },
+    });
+    if (requestId === "production-slot-1") {
+      assert.equal(value.isSettled(), false);
+    }
+  }
+
+  assert.equal(value.isSettled(), true);
+  assert.equal(value.diagnostic(), null);
+});
+
+test("an early worker proof waits for an observed page socket handshake", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" });
+  createConnection(value, "page-in-flight");
+  for (const requestId of ["worker-slot-1", "worker-slot-2", "worker-slot-3", "worker-slot-4"]) {
+    browser.workerMessage("observer-worker", {
+      method: "Network.webSocketCreated",
+      params: { requestId, url: expectedEndpoint },
+    });
+    browser.workerMessage("observer-worker", {
+      method: "Network.webSocketHandshakeResponseReceived",
+      params: { requestId, response: { status: 101 } },
+    });
+  }
+
+  assert.equal(value.isSettled(), false);
+  handshake(value, "page-in-flight", 101);
+  assert.equal(value.isSettled(), true);
+  assert.equal(value.diagnostic(), null);
+});
+
+test("page sockets cannot prove an early SharedWorker whose socket events were missed", async () => {
+  const { value } = await sharedWorkerObservation({ scriptLoaded: "before" });
+  for (const requestId of ["page-slot-1", "page-slot-2", "page-slot-3", "page-slot-4"]) {
+    createConnection(value, requestId);
+    handshake(value, requestId, 101);
+  }
+
+  assert.equal(value.isSettled(), false);
+  value.close();
+  assert.equal(value.diagnostic().wss_diagnostic, "worker-unobservable");
+});
+
+test("a page handshake cannot complete an early worker socket with the same request id", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
+    expectedWorkerConnectionCount: 1,
+  });
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketCreated",
+    params: { requestId: "same-request-id", url: expectedEndpoint },
+  });
+  createConnection(value, "same-request-id");
+  handshake(value, "same-request-id", 101);
+
+  assert.equal(value.isSettled(), false);
+  value.close();
+  assert.equal(value.diagnostic().wss_diagnostic, "socket-1-no-handshake");
+});
+
+test("an early SharedWorker load without its expected socket still fails closed", async () => {
+  const { value } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
+    expectedWorkerConnectionCount: 1,
+  });
+  value.close();
+  assert.equal(value.diagnostic().wss_diagnostic, "worker-unobservable");
+});
+
+test("an early SharedWorker socket to the wrong endpoint reports its mismatch", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
+    expectedWorkerConnectionCount: 1,
+  });
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketCreated",
+    params: { requestId: "early-worker-wrong-endpoint", url: "wss://other.example/apiws" },
+  });
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketHandshakeResponseReceived",
+    params: { requestId: "early-worker-wrong-endpoint", response: { status: 101 } },
+  });
+
+  assert.deepEqual(value.diagnostic(), {
+    wss_diagnostic: "socket-1-target-mismatch",
+    wss_targets: 1,
+    wss_handshakes: 1,
+    wss_target_match: false,
+    wss_status: 101,
+  });
+});
+
+test("an early SharedWorker socket with a rejected handshake reports its status", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
+    expectedWorkerConnectionCount: 1,
+  });
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketCreated",
+    params: { requestId: "early-worker-rejected", url: expectedEndpoint },
+  });
+  browser.workerMessage("observer-worker", {
+    method: "Network.webSocketHandshakeResponseReceived",
+    params: { requestId: "early-worker-rejected", response: { status: 503 } },
+  });
+
+  assert.deepEqual(value.diagnostic(), {
+    wss_diagnostic: "socket-1-handshake-not-101",
+    wss_targets: 1,
+    wss_handshakes: 1,
+    wss_target_match: true,
+    wss_status: 503,
+  });
+});
+
+test("an early SharedWorker opening an extra socket fails the exact count proof", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
+    expectedWorkerConnectionCount: 1,
+  });
+  for (const requestId of ["early-worker-1", "early-worker-2"]) {
+    browser.workerMessage("observer-worker", {
+      method: "Network.webSocketCreated",
+      params: { requestId, url: expectedEndpoint },
+    });
+    browser.workerMessage("observer-worker", {
+      method: "Network.webSocketHandshakeResponseReceived",
+      params: { requestId, response: { status: 101 } },
+    });
+  }
+
+  assert.deepEqual(value.diagnostic(), {
+    wss_diagnostic: "worker-unobservable",
+    wss_targets: 2,
+    wss_handshakes: 2,
+    wss_target_match: false,
+    wss_status: 0,
+  });
 });
 
 test("worker sockets to another endpoint fail closed", async () => {

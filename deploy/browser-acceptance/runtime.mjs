@@ -12,8 +12,10 @@ import {
   runBlockedHostControl,
   verifySandbox,
 } from "./qa-runtime-adapter.mjs";
+import { WSS_ACCOUNT_SLOT_CEILING } from "./acceptance-result.mjs";
 
 const PROXY_SERVER = "http://browser-observer:3128";
+const MAX_OBSERVED_CONNECTIONS = 8;
 const FAILURES = new Set([
   "arguments-invalid",
   "asset-server-error",
@@ -127,15 +129,31 @@ function diagnosticResult(diagnostic, targets, handshakes, targetMatch, status) 
   };
 }
 
-export function createWebSocketObservation() {
+export function createWebSocketObservation({
+  expectedWorkerConnectionCount = WSS_ACCOUNT_SLOT_CEILING,
+} = {}) {
   const connections = new Map();
   const pendingHandshakes = new Map();
   let expectedEndpoint = null;
   let handshakeCount = 0;
   let pendingWorkers = 0;
-  let malformed = false;
+  let malformed = !Number.isSafeInteger(expectedWorkerConnectionCount) || expectedWorkerConnectionCount < 1 ||
+    expectedWorkerConnectionCount > WSS_ACCOUNT_SLOT_CEILING;
   let workerUnobservable = false;
+  let earlyWorkerLoad = false;
+  const earlyWorkerTargets = new Set();
   let closed = false;
+
+  function completeExpectedWorkerProof() {
+    if (!earlyWorkerLoad || earlyWorkerTargets.size !== 1) return false;
+    const [workerTargetId] = earlyWorkerTargets;
+    const observedConnections = [...connections.values()];
+    const entries = observedConnections.filter((connection) => connection.sourceTargetId === workerTargetId);
+    return entries.length === expectedWorkerConnectionCount && pendingWorkers === 0 &&
+      pendingHandshakes.size === 0 &&
+      observedConnections.every((connection) => connection.responses === 1) &&
+      entries.every((connection) => connection.match && connection.responses === 1 && connection.status === 101);
+  }
 
   function hasObservedFailure() {
     if (malformed || workerUnobservable || (closed && pendingWorkers > 0)) return true;
@@ -150,7 +168,10 @@ export function createWebSocketObservation() {
     const targetMatch = entries.every((connection) => connection.match);
     if (malformed) return diagnosticResult("observation-malformed", targets, handshakes, false, 0);
     if (pendingHandshakes.size > 0) return diagnosticResult("untracked-handshake", targets, handshakes, false, 0);
-    if (workerUnobservable) return diagnosticResult("worker-unobservable", targets, handshakes, false, 0);
+    if (workerUnobservable) {
+      return diagnosticResult("worker-unobservable", targets, handshakes, false, 0);
+    }
+    if (earlyWorkerLoad && targets === 0) return diagnosticResult("worker-unobservable", targets, handshakes, false, 0);
     if (closed && pendingWorkers > 0) return diagnosticResult("worker-pending", targets, handshakes, false, 0);
     if (targets === 0) return diagnosticResult("no-target", targets, handshakes, false, 0);
 
@@ -180,6 +201,9 @@ export function createWebSocketObservation() {
         return diagnosticResult(`socket-${index + 1}-no-handshake`, targets, handshakes, targetMatch, 0);
       }
     }
+    if (earlyWorkerLoad && !completeExpectedWorkerProof()) {
+      return diagnosticResult("worker-unobservable", targets, handshakes, false, 0);
+    }
     return null;
   }
 
@@ -191,7 +215,7 @@ export function createWebSocketObservation() {
       }
       expectedEndpoint = value;
     },
-    created(params) {
+    created(params, sourceTargetId = null) {
       if (closed) return;
       if (!isPlainObject(params)) {
         malformed = true;
@@ -203,11 +227,14 @@ export function createWebSocketObservation() {
         malformed = true;
         return;
       }
-      if (connections.has(requestId)) {
+      const observationId = sourceTargetId === null
+        ? `page\u0000${requestId}`
+        : `worker\u0000${sourceTargetId}\u0000${requestId}`;
+      if (connections.has(observationId)) {
         malformed = true;
         return;
       }
-      if (connections.size >= 8) {
+      if (connections.size >= MAX_OBSERVED_CONNECTIONS) {
         malformed = true;
         return;
       }
@@ -221,16 +248,16 @@ export function createWebSocketObservation() {
           match = false;
         }
       }
-      const connection = { match, responses: 0, status: 0 };
-      connections.set(requestId, connection);
-      const pending = pendingHandshakes.get(requestId);
+      const connection = { sourceTargetId, match, responses: 0, status: 0 };
+      connections.set(observationId, connection);
+      const pending = pendingHandshakes.get(observationId);
       if (pending) {
         connection.responses = pending.responses;
         connection.status = pending.status;
-        pendingHandshakes.delete(requestId);
+        pendingHandshakes.delete(observationId);
       }
     },
-    handshakeResponse(params) {
+    handshakeResponse(params, sourceTargetId = null) {
       if (closed) return;
       if (!isPlainObject(params)) {
         malformed = true;
@@ -247,17 +274,20 @@ export function createWebSocketObservation() {
         malformed = true;
         return;
       }
-      handshakeCount = Math.min(2, handshakeCount + 1);
-      const connection = connections.get(requestId);
+      handshakeCount = Math.min(MAX_OBSERVED_CONNECTIONS, handshakeCount + 1);
+      const observationId = sourceTargetId === null
+        ? `page\u0000${requestId}`
+        : `worker\u0000${sourceTargetId}\u0000${requestId}`;
+      const connection = connections.get(observationId);
       if (!connection) {
-        let pending = pendingHandshakes.get(requestId);
+        let pending = pendingHandshakes.get(observationId);
         if (!pending) {
-          if (pendingHandshakes.size >= 8) {
+          if (pendingHandshakes.size >= MAX_OBSERVED_CONNECTIONS) {
             malformed = true;
             return;
           }
-          pending = { responses: 0, status: 0 };
-          pendingHandshakes.set(requestId, pending);
+          pending = { sourceTargetId, responses: 0, status: 0 };
+          pendingHandshakes.set(observationId, pending);
         }
         pending.responses = Math.min(2, pending.responses + 1);
         if (pending.responses === 1) pending.status = status;
@@ -269,19 +299,25 @@ export function createWebSocketObservation() {
     workerUnobservable() {
       if (!closed) workerUnobservable = true;
     },
-    workerAttached() {
+    workerAttached(targetId) {
       if (closed) return () => {};
       pendingWorkers += 1;
       let finished = false;
-      return (observable) => {
+      return (observable, earlyLoad = false) => {
         if (closed || finished) return;
         finished = true;
         pendingWorkers -= 1;
-        if (observable !== true) workerUnobservable = true;
+        if (observable !== true) {
+          if (earlyLoad) {
+            earlyWorkerLoad = true;
+            earlyWorkerTargets.add(targetId);
+          } else workerUnobservable = true;
+        }
       };
     },
     isSettled() {
       if (closed || hasObservedFailure()) return true;
+      if (earlyWorkerLoad) return completeExpectedWorkerProof();
       return pendingWorkers === 0 && pendingHandshakes.size === 0 && connections.size > 0 &&
         [...connections.values()].every((connection) => connection.responses === 1);
     },
@@ -303,7 +339,10 @@ export function registerWebSocketObservation(session, observation) {
 // page target, and every worker's own workers through autoAttachRelated.
 // Playwright's CDP sessions cannot address flat child sessions, so worker
 // traffic is read through non-flat sessions.
-export async function registerWorkerWebSocketObservation(browser, pageSession, observation) {
+export async function registerWorkerWebSocketObservation(browser, pageSession, observation, {
+  beforeNetworkEnable,
+  onNetworkEnabled,
+} = {}) {
   const browserSession = await browser.newBrowserCDPSession();
   // Auto-attach for descendants needs its own session: autoAttachRelated replaces
   // a session's setAutoAttach.
@@ -339,9 +378,9 @@ export async function registerWorkerWebSocketObservation(browser, pageSession, o
     } else if (message.method === "Inspector.workerScriptLoaded") {
       target.scriptLoaded(target.networkEnabled);
     } else if (message.method === "Network.webSocketCreated") {
-      observation.created(message.params);
+      observation.created(message.params, target.targetId);
     } else if (message.method === "Network.webSocketHandshakeResponseReceived") {
-      observation.handshakeResponse(message.params);
+      observation.handshakeResponse(message.params, target.targetId);
     }
   }
 
@@ -361,10 +400,9 @@ export async function registerWorkerWebSocketObservation(browser, pageSession, o
   // A flat auto-attach hold through the page target, or through autoAttachRelated
   // for a worker's own workers, keeps a dedicated worker from starting until it is
   // detached here. Playwright resumes shared and service workers from its own
-  // browser session, so those cannot be held: Chrome reports a worker's script as
-  // loaded on attach when it has already run, and such a worker is unobservable.
-  // Every worker stays pending until its hold is released and its script has
-  // loaded after its Network domain was enabled.
+  // browser session, so Chrome may report their script loaded before Network.enable
+  // is acknowledged. Only an early SharedWorker load with its exact socket proof is
+  // observable. Other workers stay pending until their script loads after enable.
   async function attachHeldTarget(holder, event) {
     const targetId = event?.targetInfo?.targetId;
     if (typeof targetId !== "string" || typeof event.sessionId !== "string") {
@@ -374,7 +412,7 @@ export async function registerWorkerWebSocketObservation(browser, pageSession, o
     // Attaching the non-flat session reports this target again; it is already handled.
     if (targets.has(targetId)) return;
     targets.add(targetId);
-    const finish = observation.workerAttached();
+    const finish = observation.workerAttached(targetId);
     let loadedAfterEnable;
     let ready = false;
     try {
@@ -393,9 +431,11 @@ export async function registerWorkerWebSocketObservation(browser, pageSession, o
       loadedAfterEnable = new Promise((resolve) => {
         scriptLoaded = resolve;
       });
-      const target = { sessionId, replies: new Map(), networkEnableId: 0, networkEnabled: false, scriptLoaded };
+      const target = { targetId, sessionId, replies: new Map(), networkEnableId: 0, networkEnabled: false, scriptLoaded };
       sessions.set(sessionId, target);
+      if (typeof beforeNetworkEnable === "function") await beforeNetworkEnable(event.targetInfo);
       await command(target, "Network.enable");
+      if (typeof onNetworkEnabled === "function") onNetworkEnabled(event.targetInfo);
       await command(target, "Runtime.runIfWaitingForDebugger");
       ready = true;
     } catch {
@@ -408,8 +448,16 @@ export async function registerWorkerWebSocketObservation(browser, pageSession, o
     } catch {
       // An unreleased hold leaves the worker unobservable.
     }
-    // A held worker only loads its script once released.
-    finish(ready && released && await loadedAfterEnable);
+    // A held worker only loads its script once released. A SharedWorker may
+    // already be running when Playwright attaches; readiness can prove that
+    // early signal only with its exact expected set of successful sockets.
+    if (!ready || !released) {
+      finish(false);
+    } else {
+      const scriptLoadedAfterEnable = await loadedAfterEnable;
+      const earlySharedWorkerLoad = !scriptLoadedAfterEnable && event.targetInfo.type === "shared_worker";
+      finish(scriptLoadedAfterEnable, earlySharedWorkerLoad);
+    }
   }
 
   browserSession.on("Target.attachedToTarget", (event) => { attachHeldTarget(browserSession, event); });
@@ -580,7 +628,10 @@ export async function readiness(releasePath, { testOnly = {} } = {}) {
     const session = await context.newCDPSession(page);
     await session.send("Network.enable");
     registerWebSocketObservation(session, websocket);
-    await registerWorkerWebSocketObservation(browser, session, websocket);
+    await registerWorkerWebSocketObservation(browser, session, websocket, {
+      beforeNetworkEnable: testOnly.beforeWorkerNetworkEnable,
+      onNetworkEnabled: testOnly.onWorkerNetworkEnabled,
+    });
     page.on("response", (response) => {
       if (response.status() === 502) asset502Count += 1;
     });
