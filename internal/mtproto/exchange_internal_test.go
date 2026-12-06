@@ -3,6 +3,9 @@ package mtproto
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"errors"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -10,7 +13,10 @@ import (
 	"time"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/exchange"
+	"github.com/gotd/td/proto/codec"
+	"github.com/gotd/td/transport"
 
 	"github.com/teagramhq/teagram-server/internal/store"
 )
@@ -147,5 +153,137 @@ func TestExchangeConnReturns404ForLookupMiss(t *testing.T) {
 	}
 	if got := received.Copy(); string(got) != string(handshake) {
 		t.Fatalf("received frame = %x, want following handshake %x", got, handshake)
+	}
+}
+
+func TestExchangeReportsInnerDataKindAndLifetime(t *testing.T) {
+	tests := []struct {
+		name       string
+		temporary  bool
+		expiresIn  int32
+		wantExpiry int32
+	}{
+		{name: "permanent"},
+		{name: "temporary", temporary: true, expiresIn: 86400, wantExpiry: 86400},
+		{name: "temporary max expiry", temporary: true, expiresIn: 1<<31 - 1, wantExpiry: 1<<31 - 1},
+		{name: "temporary min expiry", temporary: true, expiresIn: -1 << 31, wantExpiry: -1 << 31},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+			if err != nil {
+				t.Fatalf("generate RSA key: %v", err)
+			}
+			privateKey := exchange.PrivateKey{RSA: rsaKey}
+			server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
+			client, serverConn := transport.Intermediate.Pipe()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			t.Cleanup(func() {
+				if err := client.Close(); err != nil {
+					t.Errorf("close client transport: %v", err)
+				}
+			})
+			t.Cleanup(func() {
+				if err := serverConn.Close(); err != nil {
+					t.Errorf("close server transport: %v", err)
+				}
+			})
+
+			type serverOutcome struct {
+				result any
+				err    error
+			}
+			serverDone := make(chan serverOutcome, 1)
+			go func() {
+				result, err := server.exchange(ctx, serverConn)
+				serverDone <- serverOutcome{result: result, err: err}
+			}()
+
+			exchanger := exchange.NewExchanger(client, 2)
+			if tt.temporary {
+				exchanger = exchanger.WithTempMode(int(tt.expiresIn))
+			}
+			_, err = exchanger.Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx)
+			if err != nil {
+				t.Fatalf("client key exchange: %v", err)
+			}
+			outcome := <-serverDone
+			if outcome.err != nil {
+				t.Fatalf("server key exchange: %v", outcome.err)
+			}
+			metadata, ok := outcome.result.(interface {
+				IsTemporary() bool
+				ExpiresIn() int32
+			})
+			if !ok {
+				t.Fatal("server exchange result does not report key kind and expiry")
+			}
+			if got, want := metadata.IsTemporary(), tt.temporary; got != want {
+				t.Fatalf("temporary = %t, want %t", got, want)
+			}
+			if got, want := metadata.ExpiresIn(), tt.wantExpiry; got != want {
+				t.Fatalf("expires_in = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestExchangeWrongDCUsesSameErrorForPermanentAndTemporaryInnerData(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		temporary bool
+	}{
+		{name: "permanent"},
+		{name: "temporary", temporary: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+			if err != nil {
+				t.Fatalf("generate RSA key: %v", err)
+			}
+			privateKey := exchange.PrivateKey{RSA: rsaKey}
+			server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
+			client, serverConn := transport.Intermediate.Pipe()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			t.Cleanup(func() {
+				if err := client.Close(); err != nil {
+					t.Errorf("close client transport: %v", err)
+				}
+			})
+			t.Cleanup(func() {
+				if err := serverConn.Close(); err != nil {
+					t.Errorf("close server transport: %v", err)
+				}
+			})
+
+			serverDone := make(chan error, 1)
+			go func() {
+				_, err := server.exchange(ctx, serverConn)
+				if err != nil {
+					if closeErr := serverConn.Close(); closeErr != nil {
+						t.Errorf("close server transport: %v", closeErr)
+					}
+				}
+				serverDone <- err
+			}()
+
+			exchanger := exchange.NewExchanger(client, 3)
+			if tt.temporary {
+				exchanger = exchanger.WithTempMode(86400)
+			}
+			if _, err := exchanger.Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx); err == nil {
+				t.Fatal("client key exchange succeeded with a wrong DC")
+			}
+			serverErr := <-serverDone
+			var exchangeErr *exchange.ServerExchangeError
+			if !errors.As(serverErr, &exchangeErr) {
+				t.Fatalf("server error = %v, want ServerExchangeError", serverErr)
+			}
+			if exchangeErr.Code != codec.CodeWrongDC {
+				t.Fatalf("server error code = %d, want %d", exchangeErr.Code, codec.CodeWrongDC)
+			}
+		})
 	}
 }
