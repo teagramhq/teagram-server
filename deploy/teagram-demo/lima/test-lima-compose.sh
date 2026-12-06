@@ -499,10 +499,10 @@ expect 'criterion 1: postgres remains backend-only and teagramd remains private'
   '([.services.postgres.networks | keys[]] == ["backend"]) and
     ((.services.teagramd.ports // []) | length == 0) and
     .services.teagramd.read_only == true'
-expect 'cloudflared health requires an active tunnel connection' \
-  '.services.cloudflared.healthcheck.test == ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]'
-expect 'cloudflared metrics bind to loopback' \
-  '.services.cloudflared.command[5] == "127.0.0.1:20241"'
+expect 'cloudflared readiness is host-probed without a container healthcheck' \
+  '.services.cloudflared.profiles == ["tunnel"] and (.services.cloudflared | has("healthcheck") | not)'
+expect 'cloudflared metrics bind to its fixed edge address' \
+  '.services.cloudflared.command[5] == "198.18.133.3:20241" and .services.cloudflared.networks.edge.ipv4_address == "198.18.133.3"'
 if grep -Fq 'TEAGRAM_DEMO_TEST_OMIT_CLOUDFLARED=1' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'compose up --detach --wait --wait-timeout 240 teagramd edge' "$SCRIPT_DIR/test-startup-memory.sh" \
   && grep -Fq 'wget -q -O /dev/null -T 3 http://edge:8080/' "$SCRIPT_DIR/test-startup-memory.sh" \
@@ -2541,7 +2541,7 @@ assert_config_failure 'check.sh rejects a changed fixed edge address' 'FAIL edge
 assert_config_failure 'check.sh rejects a changed cloudflared memory budget' 'FAIL cloudflared-contract:' "$TAMPERED_CONFIG_DIR/cloudflared-memory.json"
 assert_config_failure 'check.sh rejects a lowered nofile limit' 'FAIL nofile-limits:' "$TAMPERED_CONFIG_DIR/nofile.json"
 assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
-  'FAIL mem-limits: all services except one-shot migrate total 209 MiB, budget is 200 MiB' \
+  'FAIL mem-limits: all services except one-shot migrate total 229 MiB, budget is 200 MiB' \
   "$TAMPERED_CONFIG_DIR/memory.json"
 assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
@@ -3029,7 +3029,7 @@ fi
 printf 'TUNNEL_TOKEN=""\n' > "$SECRETS_DIR/cloudflared.env"
 chmod 600 "$SECRETS_DIR/cloudflared.env"
 set +e
-run_check > "$CHECK_OUT" 2>&1
+run_check "" 0 "" "" "" 0 "$ENV_FILE" "/srv/teagram-demo-blobs" 1 > "$CHECK_OUT" 2>&1
 check_status=$?
 set -e
 printf 'TUNNEL_TOKEN=fixture-tunnel-token\n' > "$SECRETS_DIR/cloudflared.env"
