@@ -139,7 +139,7 @@ func TestSQLiteAcknowledgeEncryptedEventsReturnsAndDeletes(t *testing.T) {
 	pool := &sqliteSmokePool{db: database}
 	store := &Store{
 		pool: pool,
-		q:    newSQLiteQuerier(dbsqlite.New(sqliteSmokeDBQueries{db: database})),
+		q:    newSQLiteQuerier(dbsqlite.New(database)),
 		queryForDBTX: func(dbtx DBTX) Querier {
 			if notifying, ok := dbtx.(*notifyingTx); ok {
 				if tx, ok := notifying.Tx.(*sqliteSmokeTx); ok {
@@ -192,6 +192,74 @@ func TestSQLiteAcknowledgeEncryptedEventsReturnsAndDeletes(t *testing.T) {
 	}
 	if ownerRemaining != 0 || otherOwnerRemaining != 1 {
 		t.Fatalf("remaining events = owner:%d other:%d, want owner:0 other:1", ownerRemaining, otherOwnerRemaining)
+	}
+}
+
+func TestSQLiteDeleteUserPhotosByIDsReturnsAndDeletes(t *testing.T) {
+	ctx := context.Background()
+	database, err := sqlite.Open(filepath.Join(t.TempDir(), "delete-user-photos.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open encrypted SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	pool := &sqliteSmokePool{db: database}
+	store := &Store{
+		pool: pool,
+		queryForDBTX: func(dbtx DBTX) Querier {
+			if notifying, ok := dbtx.(*notifyingTx); ok {
+				if tx, ok := notifying.Tx.(*sqliteSmokeTx); ok {
+					return newSQLiteQuerier(dbsqlite.New(sqliteSmokeTxQueries{tx: tx.tx}))
+				}
+			}
+			return newSQLiteQuerier(dbsqlite.New(database))
+		},
+		locker:   sqliteSmokeLocker{},
+		notifier: sqliteSmokeNotifier{},
+		log:      slog.Default(),
+	}
+	owner, err := store.CreateUser(ctx, "+15551240112")
+	if err != nil {
+		t.Fatalf("create photo owner: %v", err)
+	}
+	const firstFileID, secondFileID int64 = 91021, 91022
+	if _, err := database.ExecContext(ctx, `
+		INSERT INTO files (id, uploader_id, access_hash, size, mime_type, file_name)
+		VALUES (?1, ?2, 92021, 1, 'image/jpeg', 'first.jpg'),
+		       (?3, ?2, 92022, 1, 'image/jpeg', 'second.jpg')
+	`, firstFileID, owner.ID, secondFileID); err != nil {
+		t.Fatalf("insert owner files: %v", err)
+	}
+	if _, err := database.ExecContext(ctx, `
+		INSERT INTO user_photos (user_id, file_id, client_file_id)
+		VALUES (?1, ?2, 1), (?1, ?3, 2)
+	`, owner.ID, firstFileID, secondFileID); err != nil {
+		t.Fatalf("insert owner photos: %v", err)
+	}
+
+	deletedIDs, err := dbsqlite.New(database).DeleteUserPhotosByIDs(ctx, dbsqlite.DeleteUserPhotosByIDsParams{
+		UserID:  owner.ID,
+		FileIds: []int64{firstFileID, secondFileID},
+	})
+	if err != nil {
+		t.Fatalf("delete user photos: %v", err)
+	}
+	gotIDs := make(map[int64]bool, len(deletedIDs))
+	for _, id := range deletedIDs {
+		gotIDs[id] = true
+	}
+	if len(deletedIDs) != 2 || !gotIDs[firstFileID] || !gotIDs[secondFileID] {
+		t.Fatalf("deleted photo IDs = %v, want [%d %d]", deletedIDs, firstFileID, secondFileID)
+	}
+	var remaining int
+	if err := database.QueryRowContext(ctx, `SELECT count(*) FROM user_photos WHERE user_id = ?1`, owner.ID).Scan(&remaining); err != nil {
+		t.Fatalf("count remaining owner photos: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("remaining owner photos = %d, want 0", remaining)
 	}
 }
 
