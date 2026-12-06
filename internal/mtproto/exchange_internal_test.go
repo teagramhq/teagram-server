@@ -9,12 +9,15 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/exchange"
+	"github.com/gotd/td/mt"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/proto/codec"
 	"github.com/gotd/td/transport"
 
@@ -40,6 +43,14 @@ type exchangeScriptConn struct {
 	sent      [][]byte
 	sendErrAt int
 	sendErr   error
+}
+
+type exchangeRSADecryptRunner interface {
+	exchangeWithRSADecrypt(
+		context.Context,
+		transport.Conn,
+		func([]byte, *rsa.PrivateKey) ([]byte, error),
+	) (authKeyExchangeResult, error)
 }
 
 func (c *exchangeScriptConn) Recv(_ context.Context, b *bin.Buffer) error {
@@ -176,6 +187,10 @@ func TestExchangeReportsInnerDataKindAndLifetime(t *testing.T) {
 			}
 			privateKey := exchange.PrivateKey{RSA: rsaKey}
 			server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
+			runner, ok := any(server).(exchangeRSADecryptRunner)
+			if !ok {
+				t.Fatal("server exchange does not expose its RSA decrypt operation")
+			}
 			client, serverConn := transport.Intermediate.Pipe()
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
@@ -195,8 +210,12 @@ func TestExchangeReportsInnerDataKindAndLifetime(t *testing.T) {
 				err    error
 			}
 			serverDone := make(chan serverOutcome, 1)
+			decryptCalls := 0
 			go func() {
-				result, err := server.exchange(ctx, serverConn)
+				result, err := runner.exchangeWithRSADecrypt(ctx, serverConn, func(data []byte, key *rsa.PrivateKey) ([]byte, error) {
+					decryptCalls++
+					return crypto.DecodeRSAPad(data, key)
+				})
 				serverDone <- serverOutcome{result: result, err: err}
 			}()
 
@@ -211,6 +230,9 @@ func TestExchangeReportsInnerDataKindAndLifetime(t *testing.T) {
 			outcome := <-serverDone
 			if outcome.err != nil {
 				t.Fatalf("server key exchange: %v", outcome.err)
+			}
+			if decryptCalls != 1 {
+				t.Fatalf("RSA decrypt calls = %d, want one", decryptCalls)
 			}
 			metadata, ok := outcome.result.(interface {
 				IsTemporary() bool
@@ -227,6 +249,74 @@ func TestExchangeReportsInnerDataKindAndLifetime(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExchangeValidatesStageAndMessageIDBeforeRSAPad(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	tests := []struct {
+		name       string
+		requests   []bin.Encoder
+		directions []proto.MessageType
+		wantError  string
+	}{
+		{
+			name:       "wrong stage",
+			requests:   []bin.Encoder{&mt.ReqDHParamsRequest{EncryptedData: []byte{1}}},
+			directions: []proto.MessageType{proto.MessageFromClient},
+			wantError:  "unexpected id",
+		},
+		{
+			name: "wrong message ID",
+			requests: []bin.Encoder{
+				&mt.ReqPqMultiRequest{Nonce: bin.Int128{1}},
+				&mt.ReqDHParamsRequest{EncryptedData: []byte{1}},
+			},
+			directions: []proto.MessageType{proto.MessageFromClient, proto.MessageServerResponse},
+			wantError:  "bad msg type",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := New(exchange.PrivateKey{RSA: rsaKey}, 2, NewMemoryAuthKeyStore(), nil, nil)
+			runner, ok := any(server).(exchangeRSADecryptRunner)
+			if !ok {
+				t.Fatal("server exchange does not expose its RSA decrypt operation")
+			}
+			frames := make([][]byte, len(tt.requests))
+			for i, request := range tt.requests {
+				messageID := int64(proto.NewMessageID(time.Now(), tt.directions[i]))
+				frames[i] = exchangeTestPlainFrame(t, messageID, request)
+			}
+			conn := &exchangeScriptConn{recv: frames}
+			decryptCalls := 0
+			_, err := runner.exchangeWithRSADecrypt(context.Background(), conn, func([]byte, *rsa.PrivateKey) ([]byte, error) {
+				decryptCalls++
+				return nil, errors.New("RSA decrypt should not run")
+			})
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("exchange error = %v, want %q", err, tt.wantError)
+			}
+			if decryptCalls != 0 {
+				t.Fatalf("RSA decrypt calls = %d, want none", decryptCalls)
+			}
+		})
+	}
+}
+
+func exchangeTestPlainFrame(t *testing.T, messageID int64, request bin.Encoder) []byte {
+	t.Helper()
+	var data bin.Buffer
+	if err := request.Encode(&data); err != nil {
+		t.Fatalf("encode exchange request: %v", err)
+	}
+	var frame bin.Buffer
+	if err := (proto.UnencryptedMessage{MessageID: messageID, MessageData: data.Copy()}).Encode(&frame); err != nil {
+		t.Fatalf("encode plaintext exchange frame: %v", err)
+	}
+	return frame.Copy()
 }
 
 func TestExchangeWrongDCUsesSameErrorForPermanentAndTemporaryInnerData(t *testing.T) {
