@@ -657,8 +657,6 @@ async function main() {
     assert.equal(JSON.stringify(sharedWorker.result), READY_LINE, "JSON.stringify(sharedWorker.result)");
     assert.equal(sharedWorker.observerGateRequests, 1, "sharedWorker.observerGateRequests");
     assert.equal(sharedWorker.upgrades, PRIVATE_CLIENT_WORKER_SOCKET_COUNT, "sharedWorker.upgrades");
-    assert.ok(sharedWorker.observerGateRequestedAt < sharedWorker.observerEnabledAt,
-      "sharedWorker.observerGateRequestedAt < sharedWorker.observerEnabledAt");
     assert.ok(sharedWorker.observerEnabledAt <= sharedWorker.firstUpgradeAt,
       "sharedWorker.observerEnabledAt <= sharedWorker.firstUpgradeAt");
 

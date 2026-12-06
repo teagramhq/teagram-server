@@ -470,6 +470,26 @@ test("the default early SharedWorker proof requires four sockets from its CDP se
   assert.equal(value.diagnostic(), null);
 });
 
+test("an early worker proof waits for an observed page socket handshake", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" });
+  createConnection(value, "page-in-flight");
+  for (const requestId of ["worker-slot-1", "worker-slot-2", "worker-slot-3", "worker-slot-4"]) {
+    browser.workerMessage("observer-worker", {
+      method: "Network.webSocketCreated",
+      params: { requestId, url: expectedEndpoint },
+    });
+    browser.workerMessage("observer-worker", {
+      method: "Network.webSocketHandshakeResponseReceived",
+      params: { requestId, response: { status: 101 } },
+    });
+  }
+
+  assert.equal(value.isSettled(), false);
+  handshake(value, "page-in-flight", 101);
+  assert.equal(value.isSettled(), true);
+  assert.equal(value.diagnostic(), null);
+});
+
 test("page sockets cannot prove an early SharedWorker whose socket events were missed", async () => {
   const { value } = await sharedWorkerObservation({ scriptLoaded: "before" });
   for (const requestId of ["page-slot-1", "page-slot-2", "page-slot-3", "page-slot-4"]) {

@@ -147,9 +147,11 @@ export function createWebSocketObservation({
   function completeExpectedWorkerProof() {
     if (!earlyWorkerLoad || earlyWorkerTargets.size !== 1) return false;
     const [workerTargetId] = earlyWorkerTargets;
-    const entries = [...connections.values()].filter((connection) => connection.sourceTargetId === workerTargetId);
+    const observedConnections = [...connections.values()];
+    const entries = observedConnections.filter((connection) => connection.sourceTargetId === workerTargetId);
     return entries.length === expectedWorkerConnectionCount && pendingWorkers === 0 &&
       pendingHandshakes.size === 0 &&
+      observedConnections.every((connection) => connection.responses === 1) &&
       entries.every((connection) => connection.match && connection.responses === 1 && connection.status === 101);
   }
 
