@@ -304,6 +304,7 @@ while IFS= read -r -d '' script; do
 done < <(find "$SCRIPT_DIR" -maxdepth 2 -type f -name '*.sh' ! -path "$SCRIPT_DIR/lima/*" -print0)
 
 bash "$SCRIPT_DIR/test-deploy-charlie-rollback.sh"
+bash "$SCRIPT_DIR/test-client-address-log.sh"
 bash "$SCRIPT_DIR/test-postgres-config-transition.sh"
 "$SCRIPT_DIR/test-wipe-weekly-resume.sh" "$TMP_DIR/wipe-weekly-resume"
 "$SCRIPT_DIR/test-wipe-weekly-lima.sh" "$TMP_DIR/wipe-weekly-lima"

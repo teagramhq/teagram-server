@@ -72,6 +72,31 @@ demo_fail() {
   return 1
 }
 
+demo_verify_client_address_log() {
+  local server_id="$1" attempt logs
+  local expected='msg="trusted forwarded client address" peer_addr=198.18.130.2 source=CF-Connecting-IP client_addr=203.0.113.7'
+  for attempt in 1 2 3; do
+    logs=$(docker logs --since 2m "$server_id" 2>&1) || {
+      demo_fail 'candidate server logs could not be read'
+      return 1
+    }
+    if grep -Fq "$expected" <<< "$logs"; then
+      return 0
+    fi
+    if ((attempt < 3)); then
+      sleep 11 || {
+        demo_fail 'client-address probe retry delay failed'
+        return 1
+      }
+      python3 "$DEMO_SCRIPT_DIR/smoke.py" --client-address-probe || {
+        demo_fail 'edge client-address probe handshake failed'
+        return 1
+      }
+    fi
+  done
+  demo_fail 'edge WebSocket probe did not log the expected trusted client address'
+}
+
 demo_tailnet_enabled() {
   local enabled
   if [[ "${TEAGRAM_DEV_TAILNET_ENABLED+x}" == x ]]; then

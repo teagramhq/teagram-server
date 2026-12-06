@@ -250,7 +250,8 @@ def main() -> None:
     parser.add_argument("--web-artifact-digest")
     parser.add_argument("--tailnet-port", type=int)
     parser.add_argument("--lima-compose-config", type=pathlib.Path)
-    parser.add_argument("client_config")
+    parser.add_argument("--client-address-probe", action="store_true")
+    parser.add_argument("client_config", nargs="?")
     parser.add_argument("loopback_port", nargs="?", type=int, default=8080)
     args = parser.parse_args()
     if bool(args.web_source_commit) != bool(args.web_artifact_digest):
@@ -266,6 +267,20 @@ def main() -> None:
         fail("loopback-port must be between 1 and 65535")
     if args.tailnet_port is not None and not 1 <= args.tailnet_port <= 65535:
         fail("tailnet-port must be between 1 and 65535")
+    if args.client_address_probe:
+        if (
+            args.bootstrap
+            or args.web_source_commit
+            or args.web_artifact_digest
+            or args.tailnet_port is not None
+            or args.lima_compose_config is not None
+            or args.client_config is not None
+        ):
+            fail("client-address probe cannot be combined with full smoke options")
+        websocket_handshake(port, "https://demo.teagram.io", 101)
+        return
+    if args.client_config is None:
+        fail("client config is required outside client-address probe mode")
 
     base_url = f"http://127.0.0.1:{port}"
     try:

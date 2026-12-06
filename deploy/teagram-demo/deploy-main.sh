@@ -559,9 +559,7 @@ if [[ -n "$PREV_WEB_RELEASE" ]]; then
 else
   python3 "$SCRIPT_DIR/smoke.py" --bootstrap "${TAILNET_SMOKE_ARGS[@]}" "$DEMO_CLIENT_CONFIG"
 fi
-TEAGRAMD_LOGS=$(docker logs --since 2m "${CANDIDATE_SERVER_IDS[0]}" 2>&1) || demo_fail 'candidate server logs could not be read'
-grep -Fq 'source=CF-Connecting-IP' <<< "$TEAGRAMD_LOGS" || demo_fail 'edge WebSocket probe was not logged as Cloudflare-address trusted'
-grep -Fq 'client_addr=203.0.113.7' <<< "$TEAGRAMD_LOGS" || demo_fail 'edge WebSocket probe did not credit the forwarded test address'
+demo_verify_client_address_log "${CANDIDATE_SERVER_IDS[0]}"
 
 # Recheck blob authority against the now-running single server before publishing it.
 mapfile -t RUNNING_IDS < <(docker ps -q --filter label=com.docker.compose.project=teagram-demo)
