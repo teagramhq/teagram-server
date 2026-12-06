@@ -1255,11 +1255,6 @@ jobs:
       - name: Run SQLite store suite
         run: make test-sqlite
 
-      - name: Inject failure for aggregate acceptance probe
-        run: |
-          echo "Intentional SQLite lane failure injection for aggregate verification"
-          exit 1
-
   ops-go-build-cache:
     name: 'ops: go-build-cache'
     if: ${{ always() }}
