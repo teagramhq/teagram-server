@@ -255,6 +255,67 @@ func AgeRateLimitWindow(ctx context.Context, s *Store, subjectID int64, surface 
 	return nil
 }
 
+// AgePendingLogin moves a pending login's start time into the past on either
+// backend. Tests use it to cross the lease deadline without waiting for a real
+// authentication window.
+func AgePendingLogin(ctx context.Context, s *Store, keyID int64, age time.Duration) error {
+	if pool, ok := s.pool.(*sqlitePool); ok {
+		result, err := pool.db.ExecContext(ctx,
+			`UPDATE auth_keys
+			    SET pending_started_at = sqlite_now_unix_micros() - ?1
+			  WHERE id = ?2`,
+			age.Microseconds(), keyID)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("age pending login: %d rows for key %d, want 1", n, keyID)
+		}
+		return nil
+	}
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE auth_keys
+		    SET pending_started_at = clock_timestamp() - ($2 * interval '1 microsecond')
+		  WHERE id = $1`,
+		keyID, age.Microseconds())
+	if err != nil {
+		return err
+	}
+	if n := tag.RowsAffected(); n != 1 {
+		return fmt.Errorf("age pending login: %d rows for key %d, want 1", n, keyID)
+	}
+	return nil
+}
+
+// ClearPendingLoginStartedAt creates the legacy NULL-start row used to prove
+// pending-login cleanup fails closed on either backend.
+func ClearPendingLoginStartedAt(ctx context.Context, s *Store, keyID int64) error {
+	if pool, ok := s.pool.(*sqlitePool); ok {
+		result, err := pool.db.ExecContext(ctx,
+			`UPDATE auth_keys SET pending_started_at = NULL WHERE id = ?1`, keyID)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("clear pending login start: %d rows for key %d, want 1", n, keyID)
+		}
+		return nil
+	}
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE auth_keys SET pending_started_at = NULL WHERE id = $1`, keyID)
+	if err != nil {
+		return err
+	}
+	if n := tag.RowsAffected(); n != 1 {
+		return fmt.Errorf("clear pending login start: %d rows for key %d, want 1", n, keyID)
+	}
+	return nil
+}
+
 // SetSearchPageHook installs a callback that fires in SearchGlobal between the
 // key read and the body read. Tests use it to delete the rows the page named and
 // exercise the refill branch. Scoped to the Store so parallel tests each own

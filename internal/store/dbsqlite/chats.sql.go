@@ -612,7 +612,8 @@ LEFT JOIN chat_read_receipts AS receipt
      SELECT 1 FROM chat_participants AS current_member
      WHERE current_member.chat_id = receipt.chat_id
        AND current_member.user_id = receipt.reader_id
- );
+ )
+ORDER BY receipt.reader_id;
 `
 
 type ChatReadParticipantsForMessageParams struct {

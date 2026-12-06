@@ -226,7 +226,11 @@ func TestChatReadReceiptQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create chat reader: %v", err)
 		}
-		chat, err := s.CreateChat(ctx, owner.ID, "read receipts", []int64{reader.ID})
+		secondReader, err := s.CreateUser(ctx, "+15559996003")
+		if err != nil {
+			t.Fatalf("create second chat reader: %v", err)
+		}
+		chat, err := s.CreateChat(ctx, owner.ID, "read receipts", []int64{reader.ID, secondReader.ID})
 		if err != nil {
 			t.Fatalf("create chat: %v", err)
 		}
@@ -234,17 +238,22 @@ func TestChatReadReceiptQueriesMatchPostgres(t *testing.T) {
 		for _, copy := range []db.InsertMessageParams{
 			{OwnerID: owner.ID, LocalID: 1, PeerType: int16(PeerTypeChat), PeerID: chat.ID, FromID: owner.ID, Message: "receipt source", Out: true, PeerLocalID: 1, FanoutID: fanoutID},
 			{OwnerID: reader.ID, LocalID: 1, PeerType: int16(PeerTypeChat), PeerID: chat.ID, FromID: owner.ID, Message: "receipt source", PeerLocalID: 1, FanoutID: fanoutID},
+			{OwnerID: secondReader.ID, LocalID: 1, PeerType: int16(PeerTypeChat), PeerID: chat.ID, FromID: owner.ID, Message: "receipt source", PeerLocalID: 1, FanoutID: fanoutID},
 		} {
 			if err := s.q.InsertMessage(ctx, copy); err != nil {
 				t.Fatalf("insert chat message copy: %v", err)
 			}
 		}
-		inserted, err := s.q.CaptureChatReadReceipts(ctx, db.CaptureChatReadReceiptsParams{
-			OwnerID: reader.ID, PeerType: int16(PeerTypeChat), PeerID: chat.ID,
-			AfterID: 0, MaxID: 1, MemberIds: []int64{owner.ID, reader.ID},
-		})
-		if err != nil {
-			t.Fatalf("capture chat read receipt: %v", err)
+		var inserted int64
+		for _, readerID := range []int64{secondReader.ID, reader.ID} {
+			count, err := s.q.CaptureChatReadReceipts(ctx, db.CaptureChatReadReceiptsParams{
+				OwnerID: readerID, PeerType: int16(PeerTypeChat), PeerID: chat.ID,
+				AfterID: 0, MaxID: 1, MemberIds: []int64{owner.ID, reader.ID, secondReader.ID},
+			})
+			if err != nil {
+				t.Fatalf("capture chat read receipt for reader %d: %v", readerID, err)
+			}
+			inserted += count
 		}
 		readers, err := s.q.ChatReadParticipantsForMessage(ctx, db.ChatReadParticipantsForMessageParams{
 			OwnerID: owner.ID, LocalID: 1, PeerType: int16(PeerTypeChat),
@@ -274,8 +283,11 @@ func TestChatReadReceiptQueriesMatchPostgres(t *testing.T) {
 
 	postgresResult := seed(postgres)
 	sqliteResult := seed(sqliteStore)
-	if postgresResult.Inserted != 1 || postgresResult.Deleted != 0 || !postgresResult.Authorized || !postgresResult.Eligible || len(postgresResult.ReaderIDs) != 1 {
-		t.Fatalf("Postgres receipt result = %+v, want one eligible reader", postgresResult)
+	if postgresResult.Inserted != 2 || postgresResult.Deleted != 0 || !postgresResult.Authorized || !postgresResult.Eligible || len(postgresResult.ReaderIDs) != 2 {
+		t.Fatalf("Postgres receipt result = %+v, want two eligible readers", postgresResult)
+	}
+	if postgresResult.ReaderIDs[0] >= postgresResult.ReaderIDs[1] {
+		t.Fatalf("Postgres reader IDs = %v, want readers ordered by reader_id", postgresResult.ReaderIDs)
 	}
 	if !reflect.DeepEqual(sqliteResult, postgresResult) {
 		t.Fatalf("SQLite receipt result = %+v, Postgres = %+v", sqliteResult, postgresResult)

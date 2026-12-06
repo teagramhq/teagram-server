@@ -641,7 +641,6 @@ TestPartOrphanPassSeparatorFreePrefixContainment	uses raw PostgreSQL fixtures fo
 TestParticipantsAscending	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestPasswordVerifierEncryptedAtRest	uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures
 TestPeerSettingsBarDismissalsCascadeOnEitherUserDelete	uses pgx raw SQL to inspect Postgres cascade behavior
-TestPendingLoginExpiryAndLegacyRowsFailClosed	calls SQLite PENDING query SetPendingUser
 TestPhoneCodesRejectInvalidTurnstileAction	asserts PostgreSQL constraint error codes through raw SQL
 TestPhotoAssemblyAcceptsDimensionBoundaries	calls SQLite PENDING query MarkPhotoFileStored
 TestPhotoAssemblyFallsBackWhenDerivativeInsertRejected	uses PostgreSQL photo derivative fixtures and raw database connections
@@ -735,8 +734,6 @@ TestProfileUploadSessionScopesLocksToObserverDatabase	uses PostgreSQL upload loc
 TestProfileUploadTerminalReceiptRejectsRetryUniformly	uses PostgreSQL upload locking and the unported UpsertUploadPart query
 TestProfileUploadTwoProcessRetryObservedOverlap	uses PostgreSQL upload locking and the unported UpsertUploadPart query
 TestProfileUploadUnlockWarningPreservesSuccessfulReceipt	uses PostgreSQL advisory unlock and the unported UpsertUploadPart query
-TestPromotePendingUserRechecksExpiryAfterLockWait	uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures
-TestPromotePendingUserRequiresCurrentUnexpiredGeneration	calls SQLite PENDING query SetPendingUser
 TestQueryTracerSeesStoreQueries	uses PostgreSQL query tracing, channel savepoints, or SQLite PENDING privacy queries
 TestReactionBatchOmitsDeletedOwnerCopy	uses PostgreSQL delete locks or SQLite PENDING poll queries
 TestReactionEntrypointsRejectCustomEmojiValuesWithoutLivenessLock	uses PostgreSQL delete locks or SQLite PENDING poll queries

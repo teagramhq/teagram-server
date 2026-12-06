@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -316,6 +317,66 @@ func TestPendingAuthKeyQueriesMatchPostgres(t *testing.T) {
 		promoted, ok, err := s.AuthKeyByID(ctx, 91002)
 		if err != nil || !ok || promoted.UserID != owner.ID || promoted.PendingUserID != 0 {
 			t.Fatalf("promoted auth key = %+v, ok=%v err=%v", promoted, ok, err)
+		}
+
+		if err := s.SaveAuthKey(ctx, 91003, []byte("stale-generation-key")); err != nil {
+			t.Fatalf("save stale-generation key: %v", err)
+		}
+		staleStartedAt, _, err := s.StagePendingUser(ctx, 91003, owner.ID, time.Hour)
+		if err != nil {
+			t.Fatalf("stage stale-generation pending user: %v", err)
+		}
+		time.Sleep(2 * time.Millisecond)
+		currentStartedAt, _, err := s.StagePendingUser(ctx, 91003, owner.ID, time.Hour)
+		if err != nil {
+			t.Fatalf("stage current-generation pending user: %v", err)
+		}
+		beforeStalePromotion, _, err := s.AuthKeyByID(ctx, 91003)
+		if err != nil {
+			t.Fatalf("read key before stale promotion: %v", err)
+		}
+		if err := s.PromotePendingUser(ctx, 91003, owner.ID, staleStartedAt, time.Hour); !errors.Is(err, store.ErrAuthKeyNotFound) {
+			t.Fatalf("promote stale generation: got %v, want ErrAuthKeyNotFound", err)
+		}
+		afterStalePromotion, _, err := s.AuthKeyByID(ctx, 91003)
+		if err != nil {
+			t.Fatalf("read key after stale promotion: %v", err)
+		}
+		if afterStalePromotion.UserID != beforeStalePromotion.UserID ||
+			afterStalePromotion.PendingUserID != beforeStalePromotion.PendingUserID ||
+			!afterStalePromotion.PendingStartedAt.Equal(currentStartedAt) {
+			t.Fatalf("stale promotion changed key: before=%+v after=%+v", beforeStalePromotion, afterStalePromotion)
+		}
+
+		if err := s.SaveAuthKey(ctx, 91004, []byte("expired-pending-key")); err != nil {
+			t.Fatalf("save expired pending key: %v", err)
+		}
+		_, _, err = s.StagePendingUser(ctx, 91004, owner.ID, time.Hour)
+		if err != nil {
+			t.Fatalf("stage expiring pending user: %v", err)
+		}
+		if err := store.AgePendingLogin(ctx, s, 91004, time.Hour); err != nil {
+			t.Fatalf("expire pending login: %v", err)
+		}
+		expired, ok, err := s.PendingLoginByID(ctx, 91004, time.Hour)
+		if err != nil || !ok || expired.Active {
+			t.Fatalf("read expired pending login: login=%+v ok=%v err=%v", expired, ok, err)
+		}
+		beforeExpiredPromotion, _, err := s.AuthKeyByID(ctx, 91004)
+		if err != nil {
+			t.Fatalf("read key before expired promotion: %v", err)
+		}
+		if err := s.PromotePendingUser(ctx, 91004, owner.ID, expired.StartedAt, time.Hour); !errors.Is(err, store.ErrAuthKeyNotFound) {
+			t.Fatalf("promote expired lease: got %v, want ErrAuthKeyNotFound", err)
+		}
+		afterExpiredPromotion, _, err := s.AuthKeyByID(ctx, 91004)
+		if err != nil {
+			t.Fatalf("read key after expired promotion: %v", err)
+		}
+		if afterExpiredPromotion.UserID != beforeExpiredPromotion.UserID ||
+			afterExpiredPromotion.PendingUserID != beforeExpiredPromotion.PendingUserID ||
+			!afterExpiredPromotion.PendingStartedAt.Equal(beforeExpiredPromotion.PendingStartedAt) {
+			t.Fatalf("expired promotion changed key: before=%+v after=%+v", beforeExpiredPromotion, afterExpiredPromotion)
 		}
 		return key, login
 	}

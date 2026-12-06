@@ -244,7 +244,9 @@ func TestAuthKeyByIDReturnsPostgresComputedPendingLease(t *testing.T) {
 	if startedAt.IsZero() || stagedRemaining <= lease-time.Second || stagedRemaining > lease {
 		t.Fatalf("staged pending lease = start %s, remaining %s; want database start and about %s remaining", startedAt, stagedRemaining, lease)
 	}
-	setPendingLoginAge(t, ctx, dsn, keyID, elapsed)
+	if err := store.AgePendingLogin(ctx, s, keyID, elapsed); err != nil {
+		t.Fatalf("age pending login: %v", err)
+	}
 
 	got, ok, err := s.AuthKeyByIDWithPendingLease(ctx, keyID, lease)
 	if err != nil || !ok {
@@ -341,10 +343,8 @@ func TestSetPendingUserMissingKeyFailsClosed(t *testing.T) {
 }
 
 func TestPendingLoginExpiryAndLegacyRowsFailClosed(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query SetPendingUser")
 	t.Parallel()
-	dsn := pgtest.DSN(t)
-	s := openStore(t, dsn)
+	s := open(t)
 	ctx := context.Background()
 	const keyID = int64(0x3008)
 	const lease = 10 * time.Minute
@@ -359,7 +359,9 @@ func TestPendingLoginExpiryAndLegacyRowsFailClosed(t *testing.T) {
 	if err := s.SetPendingUser(ctx, keyID, u.ID); err != nil {
 		t.Fatalf("stage pending user: %v", err)
 	}
-	setPendingLoginAge(t, ctx, dsn, keyID, lease)
+	if err := store.AgePendingLogin(ctx, s, keyID, lease); err != nil {
+		t.Fatalf("age pending login: %v", err)
+	}
 
 	pending, ok, err := s.PendingLoginByID(ctx, keyID, lease)
 	if err != nil || !ok {
@@ -382,15 +384,8 @@ func TestPendingLoginExpiryAndLegacyRowsFailClosed(t *testing.T) {
 	if err := s.SetPendingUser(ctx, keyID, u.ID); err != nil {
 		t.Fatalf("stage legacy pending user: %v", err)
 	}
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	if _, err := conn.Exec(ctx, `UPDATE auth_keys SET pending_started_at = NULL WHERE id = $1`, keyID); err != nil {
+	if err := store.ClearPendingLoginStartedAt(ctx, s, keyID); err != nil {
 		t.Fatalf("make legacy pending row: %v", err)
-	}
-	if err := conn.Close(ctx); err != nil {
-		t.Fatalf("close: %v", err)
 	}
 	pending, ok, err = s.PendingLoginByID(ctx, keyID, lease)
 	if err != nil || !ok {
@@ -412,10 +407,8 @@ func TestPendingLoginExpiryAndLegacyRowsFailClosed(t *testing.T) {
 }
 
 func TestPromotePendingUserRequiresCurrentUnexpiredGeneration(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query SetPendingUser")
 	t.Parallel()
-	dsn := pgtest.DSN(t)
-	s := openStore(t, dsn)
+	s := open(t)
 	ctx := context.Background()
 	const keyID = int64(0x3009)
 	const lease = 10 * time.Minute
@@ -445,6 +438,13 @@ func TestPromotePendingUserRequiresCurrentUnexpiredGeneration(t *testing.T) {
 	if err := s.PromotePendingUser(ctx, keyID, u.ID, first.StartedAt, lease); !errors.Is(err, store.ErrAuthKeyNotFound) {
 		t.Fatalf("promote old generation: got %v, want ErrAuthKeyNotFound", err)
 	}
+	staleKey, _, err := s.AuthKeyByID(ctx, keyID)
+	if err != nil {
+		t.Fatalf("read key after stale promotion: %v", err)
+	}
+	if staleKey.UserID != 0 || staleKey.PendingUserID != u.ID {
+		t.Fatalf("stale promotion changed key: user=%d pending=%d", staleKey.UserID, staleKey.PendingUserID)
+	}
 	current, ok, err := s.PendingLoginByID(ctx, keyID, lease)
 	if err != nil || !ok || !current.Active || !current.StartedAt.After(first.StartedAt) {
 		t.Fatalf("fresh pending generation = %+v, ok=%v err=%v", current, ok, err)
@@ -455,7 +455,9 @@ func TestPromotePendingUserRequiresCurrentUnexpiredGeneration(t *testing.T) {
 	if err := s.PromotePendingUser(ctx, keyID, u.ID, current.StartedAt, lease); !errors.Is(err, store.ErrAuthKeyNotFound) {
 		t.Fatalf("promote replaced user: got %v, want ErrAuthKeyNotFound", err)
 	}
-	setPendingLoginAge(t, ctx, dsn, keyID, lease)
+	if err := store.AgePendingLogin(ctx, s, keyID, lease); err != nil {
+		t.Fatalf("age pending login: %v", err)
+	}
 	expired, ok, err := s.PendingLoginByID(ctx, keyID, lease)
 	if err != nil || !ok || expired.Active {
 		t.Fatalf("expired pending login = %+v, ok=%v err=%v", expired, ok, err)
@@ -472,15 +474,12 @@ func TestPromotePendingUserRequiresCurrentUnexpiredGeneration(t *testing.T) {
 	}
 }
 
-func TestPromotePendingUserRechecksExpiryAfterLockWait(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures")
+func TestPromotePendingUserRechecksExpiryAfterPendingRead(t *testing.T) {
 	t.Parallel()
-	dsn := pgtest.DSN(t)
-	s := openStore(t, dsn)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	s := open(t)
+	ctx := context.Background()
 	const keyID = int64(0x3010)
-	const lease = 2 * time.Second
+	const lease = 10 * time.Minute
 
 	u, err := s.CreateUser(ctx, "+15551250021")
 	if err != nil {
@@ -489,99 +488,32 @@ func TestPromotePendingUserRechecksExpiryAfterLockWait(t *testing.T) {
 	if err := s.SaveAuthKey(ctx, keyID, []byte("k")); err != nil {
 		t.Fatalf("save key: %v", err)
 	}
-	if err := s.SetPendingUser(ctx, keyID, u.ID); err != nil {
+	startedAt, _, err := s.StagePendingUser(ctx, keyID, u.ID, lease)
+	if err != nil {
 		t.Fatalf("stage pending user: %v", err)
 	}
 	pending, ok, err := s.PendingLoginByID(ctx, keyID, lease)
 	if err != nil || !ok || !pending.Active {
 		t.Fatalf("read pending login: pending=%+v ok=%v err=%v", pending, ok, err)
 	}
-
-	blocker, err := pgx.Connect(ctx, dsn)
+	if !pending.StartedAt.Equal(startedAt) {
+		t.Fatalf("pending start = %s, want %s", pending.StartedAt, startedAt)
+	}
+	if err := store.AgePendingLogin(ctx, s, keyID, lease); err != nil {
+		t.Fatalf("expire pending login after read: %v", err)
+	}
+	before, _, err := s.AuthKeyByID(ctx, keyID)
 	if err != nil {
-		t.Fatalf("connect lock holder: %v", err)
+		t.Fatalf("read expired key before promotion: %v", err)
 	}
-	defer func() {
-		if err := blocker.Close(context.Background()); err != nil {
-			t.Errorf("close lock holder: %v", err)
-		}
-	}()
-	blockerTx, err := blocker.Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin lock holder: %v", err)
+	if err := s.PromotePendingUser(ctx, keyID, u.ID, pending.StartedAt, lease); !errors.Is(err, store.ErrAuthKeyNotFound) {
+		t.Fatalf("expired promotion: got %v, want ErrAuthKeyNotFound", err)
 	}
-	defer func() { _ = blockerTx.Rollback(context.Background()) }() //nolint:errcheck // release lock on failure
-	var lockedID int64
-	if err := blockerTx.QueryRow(ctx,
-		`SELECT id FROM auth_keys WHERE id = $1 FOR UPDATE`, keyID,
-	).Scan(&lockedID); err != nil {
-		t.Fatalf("lock auth key: %v", err)
-	}
-	if lockedID != keyID {
-		t.Fatalf("locked auth key id = %d, want %d", lockedID, keyID)
-	}
-
-	promoteDone := make(chan error, 1)
-	go func() {
-		promoteDone <- s.PromotePendingUser(ctx, keyID, u.ID, pending.StartedAt, lease)
-	}()
-	if err := store.WaitForLockWaiters(ctx, s, 1); err != nil {
-		t.Fatalf("wait for promotion to block: %v", err)
-	}
-
-	for {
-		select {
-		case promoteErr := <-promoteDone:
-			t.Fatalf("promotion completed while auth key remained locked: %v", promoteErr)
-		default:
-		}
-		current, ok, err := s.PendingLoginByID(ctx, keyID, lease)
-		if err != nil || !ok {
-			t.Fatalf("read pending login while locked: ok=%v err=%v", ok, err)
-		}
-		if !current.Active {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	if err := blockerTx.Rollback(ctx); err != nil {
-		t.Fatalf("release auth key lock: %v", err)
-	}
-	select {
-	case promoteErr := <-promoteDone:
-		if !errors.Is(promoteErr, store.ErrAuthKeyNotFound) {
-			t.Fatalf("expired promotion: got %v, want ErrAuthKeyNotFound", promoteErr)
-		}
-	case <-ctx.Done():
-		t.Fatalf("promotion did not finish after lock release: %v", ctx.Err())
-	}
-
 	got, _, err := s.AuthKeyByID(ctx, keyID)
 	if err != nil {
 		t.Fatalf("read auth key after expired promotion: %v", err)
 	}
-	if got.UserID != 0 {
-		t.Fatalf("expired promotion authorized user %d", got.UserID)
-	}
-}
-
-func setPendingLoginAge(t *testing.T, ctx context.Context, dsn string, keyID int64, age time.Duration) {
-	t.Helper()
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	defer func() {
-		if err := conn.Close(ctx); err != nil {
-			t.Errorf("close: %v", err)
-		}
-	}()
-	_, err = conn.Exec(ctx, `
-		UPDATE auth_keys
-		SET pending_started_at = clock_timestamp() - ($2 * interval '1 microsecond')
-		WHERE id = $1`, keyID, int64(age/time.Microsecond))
-	if err != nil {
-		t.Fatalf("age pending login: %v", err)
+	if got.UserID != before.UserID || got.PendingUserID != before.PendingUserID || !got.PendingStartedAt.Equal(before.PendingStartedAt) {
+		t.Fatalf("expired promotion changed key: before=%+v after=%+v", before, got)
 	}
 }

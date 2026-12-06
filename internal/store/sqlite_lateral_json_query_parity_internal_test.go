@@ -8,10 +8,83 @@ import (
 	"sort"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
+
+type channelHistoryParityRow struct {
+	LocalID   int64
+	Date      time.Time
+	TTLPeriod int32
+	ExpiresAt *time.Time
+	Deleted   bool
+}
+
+func setChannelHistoryParityRows(
+	ctx context.Context, s *Store, channelID, ownerID, floor int64, rows []channelHistoryParityRow,
+) error {
+	switch pool := s.pool.(type) {
+	case *sqlitePool:
+		result, err := pool.db.ExecContext(ctx,
+			`UPDATE channel_participants SET available_min_id = ?1 WHERE channel_id = ?2 AND user_id = ?3`,
+			floor, channelID, ownerID)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("set channel history floor: %d rows, want 1", n)
+		}
+		for _, row := range rows {
+			var expiresAt any
+			if row.ExpiresAt != nil {
+				expiresAt = row.ExpiresAt.UTC().UnixMicro()
+			}
+			result, err := pool.db.ExecContext(ctx,
+				`UPDATE channel_messages
+				    SET date = ?1, ttl_period = ?2, expires_at = ?3, deleted = ?4
+				  WHERE channel_id = ?5 AND local_id = ?6`,
+				row.Date.UTC().UnixMicro(), row.TTLPeriod, expiresAt, row.Deleted, channelID, row.LocalID)
+			if err != nil {
+				return err
+			}
+			if n, err := result.RowsAffected(); err != nil {
+				return err
+			} else if n != 1 {
+				return fmt.Errorf("set channel history row %d: %d rows, want 1", row.LocalID, n)
+			}
+		}
+	case postgresPool:
+		tag, err := pool.Exec(ctx,
+			`UPDATE channel_participants SET available_min_id = $1 WHERE channel_id = $2 AND user_id = $3`,
+			floor, channelID, ownerID)
+		if err != nil {
+			return err
+		}
+		if n := tag.RowsAffected(); n != 1 {
+			return fmt.Errorf("set channel history floor: %d rows, want 1", n)
+		}
+		for _, row := range rows {
+			tag, err := pool.Exec(ctx,
+				`UPDATE channel_messages
+				    SET date = $1, ttl_period = $2, expires_at = $3, deleted = $4
+				  WHERE channel_id = $5 AND local_id = $6`,
+				row.Date.UTC(), row.TTLPeriod, row.ExpiresAt, row.Deleted, channelID, row.LocalID)
+			if err != nil {
+				return err
+			}
+			if n := tag.RowsAffected(); n != 1 {
+				return fmt.Errorf("set channel history row %d: %d rows, want 1", row.LocalID, n)
+			}
+		}
+	default:
+		return fmt.Errorf("unsupported channel history fixture pool %T", s.pool)
+	}
+	return nil
+}
 
 func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 	pgtest.SkipSQLiteParity(t)
@@ -38,11 +111,15 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 	})
 
 	type result struct {
-		Privacy   []db.EvaluateLastSeenPrivacyForViewerRow
-		Own       []string
-		Channel   []string
-		Files     []int64
-		AdminPage []int64
+		Privacy             []db.EvaluateLastSeenPrivacyForViewerRow
+		Own                 []string
+		Channel             []string
+		ChannelHistory      []int64
+		ChannelUnexpired    []int64
+		ChannelAround       []int64
+		ChannelHistoryCount db.CountChannelHistoryRow
+		Files               []int64
+		AdminPage           []int64
 	}
 	seedAndRead := func(s *Store, phone string) result {
 		t.Helper()
@@ -133,6 +210,52 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("find sticker sets in channel message: %v", err)
 		}
+		for _, localID := range []int64{2, 4, 5, 6} {
+			if err := s.q.InsertChannelMessage(ctx, db.InsertChannelMessageParams{
+				ChannelID: channelID, LocalID: localID, FromID: owner.ID,
+				Message: fmt.Sprintf("history row %d", localID),
+			}); err != nil {
+				t.Fatalf("insert channel history row %d: %v", localID, err)
+			}
+		}
+		if err := s.q.InsertChannelHistoryTTLChangeMessage(ctx, db.InsertChannelHistoryTTLChangeMessageParams{
+			ChannelID: channelID, LocalID: 3, FromID: owner.ID, TtlPeriod: 86400,
+		}); err != nil {
+			t.Fatalf("insert TTL service row: %v", err)
+		}
+		now := time.Now().UTC().Truncate(time.Second)
+		if err := setChannelHistoryParityRows(ctx, s, channelID, owner.ID, 1, []channelHistoryParityRow{
+			{LocalID: 2, Date: now.Add(-48 * time.Hour), TTLPeriod: 86400, ExpiresAt: new(now.Add(-24 * time.Hour))},
+			{LocalID: 4, Date: now, TTLPeriod: 86400, ExpiresAt: new(now.Add(24 * time.Hour))},
+			{LocalID: 5, Date: now, Deleted: true},
+			{LocalID: 6, Date: now},
+		}); err != nil {
+			t.Fatalf("seed channel history branches: %v", err)
+		}
+		byDateRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
+			ChannelID: channelID, OwnerID: owner.ID, OffsetDate: now.Add(48 * time.Hour).Unix(), Lim: 10,
+		})
+		if err != nil {
+			t.Fatalf("read channel history by date: %v", err)
+		}
+		unexpiredRows, err := s.q.ChannelHistoryPageUnexpired(ctx, db.ChannelHistoryPageUnexpiredParams{
+			ChannelID: channelID, OwnerID: owner.ID, Lim: 10,
+		})
+		if err != nil {
+			t.Fatalf("read unexpired channel history: %v", err)
+		}
+		aroundRows, err := s.q.ChannelHistoryPageAroundUnexpired(ctx, db.ChannelHistoryPageAroundUnexpiredParams{
+			ChannelID: channelID, OwnerID: owner.ID, OffsetID: 4, AddOffset: -1, Lim: 10,
+		})
+		if err != nil {
+			t.Fatalf("read channel history around offset: %v", err)
+		}
+		historyCount, err := s.q.CountChannelHistory(ctx, db.CountChannelHistoryParams{
+			ChannelID: channelID, OwnerID: owner.ID,
+		})
+		if err != nil {
+			t.Fatalf("count channel history: %v", err)
+		}
 		files, err := s.q.UserStickerSetMessageReferencedFileIDs(ctx, db.UserStickerSetMessageReferencedFileIDsParams{
 			FileIds: []string{strconv.FormatInt(file.ID, 10)}, OwnerID: owner.ID, EntityType: 18,
 		})
@@ -145,12 +268,21 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read paged admin reports: %v", err)
 		}
-		result := result{Privacy: privacy, Files: files}
+		result := result{Privacy: privacy, Files: files, ChannelHistoryCount: historyCount}
 		for _, row := range own {
 			result.Own = append(result.Own, fmt.Sprintf("%d:%d", row.LocalID, *row.SetID))
 		}
 		for _, row := range channel {
 			result.Channel = append(result.Channel, fmt.Sprintf("%d:%d", row.LocalID, *row.SetID))
+		}
+		for _, row := range byDateRows {
+			result.ChannelHistory = append(result.ChannelHistory, row.LocalID)
+		}
+		for _, row := range unexpiredRows {
+			result.ChannelUnexpired = append(result.ChannelUnexpired, row.LocalID)
+		}
+		for _, row := range aroundRows {
+			result.ChannelAround = append(result.ChannelAround, row.LocalID)
 		}
 		for _, row := range admin {
 			result.AdminPage = append(result.AdminPage, row.ReportID)
@@ -168,7 +300,13 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 			{OwnerID: 1, OwnerBaseRule: "everybody"},
 			{OwnerID: 3, OwnerBaseRule: "everybody"},
 		},
-		Own: []string{"1:1"}, Channel: []string{"1:1"}, Files: []int64{1}, AdminPage: []int64{2},
+		Own: []string{"1:1"}, Channel: []string{"1:1"},
+		ChannelHistory: []int64{6, 4, 3}, ChannelUnexpired: []int64{6, 4, 3}, ChannelAround: []int64{4, 3},
+		ChannelHistoryCount: db.CountChannelHistoryRow{
+			Entitled: true, StatusExists: true, SummaryVersion: 1, SummaryReady: true,
+			TotalLive: 3, ServiceCount: 1, ExpiredPostCount: 1,
+		},
+		Files: []int64{1}, AdminPage: []int64{2},
 	}
 	if !reflect.DeepEqual(postgresResult, want) {
 		t.Fatalf("Postgres LATERAL/JSON results = %+v, want %+v", postgresResult, want)
