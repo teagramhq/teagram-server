@@ -73,7 +73,10 @@ function rejectUpgrade(socket, status = 503) {
   ].join("\r\n"));
 }
 
-async function createFixture(directory, scenario, certificate, { gateSharedWorkerRequest = true } = {}) {
+async function createFixture(directory, scenario, certificate, {
+  gateSharedWorkerRequest = true,
+  workerSocketCount = 1,
+} = {}) {
   const endpoint = `wss://${ALLOWED_HOST}/apiws`;
   const manifest = {
     mode: "private",
@@ -199,7 +202,8 @@ async function createFixture(directory, scenario, certificate, { gateSharedWorke
         : endpoint;
       const socket = scenario === "shared-worker-silent"
         ? ""
-        : `const socket = new WebSocket(${JSON.stringify(target)}); socket.onerror = () => {};`;
+        : Array.from({ length: workerSocketCount }, (_, index) =>
+          `const socket${index} = new WebSocket(${JSON.stringify(target)}); socket${index}.onerror = () => {};`).join("");
       // Like the client, a SharedWorker's entry imports its code by absolute URL and
       // opens its socket for the page's first request. Playwright resumes shared
       // workers itself, so only dedicated workers are held from their first statement.
@@ -308,7 +312,10 @@ async function createFixture(directory, scenario, certificate, { gateSharedWorke
 
 async function runScenario(directory, scenario, certificate) {
   currentScenario = scenario;
-  const fixture = await createFixture(directory, scenario, certificate);
+  const workerSocketCount = ["shared-worker", "shared-worker-delayed-observer"].includes(scenario)
+    ? PRIVATE_CLIENT_WORKER_SOCKET_COUNT
+    : 1;
+  const fixture = await createFixture(directory, scenario, certificate, { workerSocketCount });
   let observationMs;
   let observationStartedAt;
   let workerNetworkEnableDelayMs = 0;
@@ -320,7 +327,6 @@ async function runScenario(directory, scenario, certificate) {
           observationMs = elapsed;
           observationStartedAt = performance.now() - elapsed;
         },
-        expectedWorkerConnectionCount: scenario.startsWith("shared-worker") ? 1 : undefined,
         beforeWorkerNetworkEnable: scenario === "shared-worker-delayed-observer"
           ? async (targetInfo) => {
             if (targetInfo.type !== "shared_worker") return;
@@ -649,12 +655,12 @@ async function main() {
     const sharedWorker = await runScenario(directory, "shared-worker", certificate);
     assertReadyScenario(sharedWorker, "sharedWorker");
     assert.equal(JSON.stringify(sharedWorker.result), READY_LINE, "JSON.stringify(sharedWorker.result)");
-    assert.equal(sharedWorker.upgrades, 1, "sharedWorker.upgrades");
+    assert.equal(sharedWorker.upgrades, PRIVATE_CLIENT_WORKER_SOCKET_COUNT, "sharedWorker.upgrades");
 
     const sharedWorkerDelayedObserver = await runScenario(directory, "shared-worker-delayed-observer", certificate);
     assertReadyScenario(sharedWorkerDelayedObserver, "sharedWorkerDelayedObserver");
     assert.equal(JSON.stringify(sharedWorkerDelayedObserver.result), READY_LINE, "JSON.stringify(sharedWorkerDelayedObserver.result)");
-    assert.equal(sharedWorkerDelayedObserver.upgrades, 1, "sharedWorkerDelayedObserver.upgrades");
+    assert.equal(sharedWorkerDelayedObserver.upgrades, PRIVATE_CLIENT_WORKER_SOCKET_COUNT, "sharedWorkerDelayedObserver.upgrades");
     assert.equal(sharedWorkerDelayedObserver.observerGateRequests, 1, "sharedWorkerDelayedObserver.observerGateRequests");
     assert.ok(sharedWorkerDelayedObserver.workerNetworkEnableDelayMs >= DELAYED_WORKER_OBSERVER_SETUP_MS - 50,
       `sharedWorkerDelayedObserver.workerNetworkEnableDelayMs >= ${DELAYED_WORKER_OBSERVER_SETUP_MS - 50} (observed ${sharedWorkerDelayedObserver.workerNetworkEnableDelayMs} ms)`);

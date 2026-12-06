@@ -12,8 +12,10 @@ import {
   runBlockedHostControl,
   verifySandbox,
 } from "./qa-runtime-adapter.mjs";
+import { WSS_ACCOUNT_SLOT_CEILING } from "./acceptance-result.mjs";
 
 const PROXY_SERVER = "http://browser-observer:3128";
+const MAX_OBSERVED_CONNECTIONS = 8;
 const FAILURES = new Set([
   "arguments-invalid",
   "asset-server-error",
@@ -127,23 +129,24 @@ function diagnosticResult(diagnostic, targets, handshakes, targetMatch, status) 
   };
 }
 
-export function createWebSocketObservation({ expectedWorkerConnectionCount } = {}) {
+export function createWebSocketObservation({
+  expectedWorkerConnectionCount = WSS_ACCOUNT_SLOT_CEILING,
+} = {}) {
   const connections = new Map();
   const pendingHandshakes = new Map();
   let expectedEndpoint = null;
   let handshakeCount = 0;
   let pendingWorkers = 0;
-  let malformed = expectedWorkerConnectionCount !== undefined &&
-    (!Number.isSafeInteger(expectedWorkerConnectionCount) || expectedWorkerConnectionCount < 1 ||
-      expectedWorkerConnectionCount > 2);
+  let malformed = !Number.isSafeInteger(expectedWorkerConnectionCount) || expectedWorkerConnectionCount < 1 ||
+    expectedWorkerConnectionCount > WSS_ACCOUNT_SLOT_CEILING;
   let workerUnobservable = false;
   let earlyWorkerLoad = false;
   let closed = false;
 
   function completeExpectedWorkerProof() {
     const entries = [...connections.values()];
-    return earlyWorkerLoad && expectedWorkerConnectionCount !== undefined &&
-      entries.length === expectedWorkerConnectionCount && pendingWorkers === 0 && pendingHandshakes.size === 0 &&
+    return earlyWorkerLoad && entries.length === expectedWorkerConnectionCount && pendingWorkers === 0 &&
+      pendingHandshakes.size === 0 &&
       handshakeCount === entries.length &&
       entries.every((connection) => connection.match && connection.responses === 1 && connection.status === 101);
   }
@@ -224,7 +227,7 @@ export function createWebSocketObservation({ expectedWorkerConnectionCount } = {
         malformed = true;
         return;
       }
-      if (connections.size >= 8) {
+      if (connections.size >= MAX_OBSERVED_CONNECTIONS) {
         malformed = true;
         return;
       }
@@ -264,12 +267,12 @@ export function createWebSocketObservation({ expectedWorkerConnectionCount } = {
         malformed = true;
         return;
       }
-      handshakeCount = Math.min(2, handshakeCount + 1);
+      handshakeCount = Math.min(MAX_OBSERVED_CONNECTIONS, handshakeCount + 1);
       const connection = connections.get(requestId);
       if (!connection) {
         let pending = pendingHandshakes.get(requestId);
         if (!pending) {
-          if (pendingHandshakes.size >= 8) {
+          if (pendingHandshakes.size >= MAX_OBSERVED_CONNECTIONS) {
             malformed = true;
             return;
           }
@@ -295,13 +298,14 @@ export function createWebSocketObservation({ expectedWorkerConnectionCount } = {
         finished = true;
         pendingWorkers -= 1;
         if (observable !== true) {
-          if (earlyLoad && expectedWorkerConnectionCount !== undefined) earlyWorkerLoad = true;
+          if (earlyLoad) earlyWorkerLoad = true;
           else workerUnobservable = true;
         }
       };
     },
     isSettled() {
       if (closed || hasObservedFailure()) return true;
+      if (earlyWorkerLoad) return completeExpectedWorkerProof();
       return pendingWorkers === 0 && pendingHandshakes.size === 0 && connections.size > 0 &&
         [...connections.values()].every((connection) => connection.responses === 1);
     },
@@ -586,9 +590,7 @@ export async function readiness(releasePath, { testOnly = {} } = {}) {
   let context;
   let responseStatus = 0;
   let asset502Count = 0;
-  const websocket = createWebSocketObservation({
-    expectedWorkerConnectionCount: testOnly.expectedWorkerConnectionCount,
-  });
+  const websocket = createWebSocketObservation();
   try {
     const contextOptions = {
       chromiumSandbox: true,

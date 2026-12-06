@@ -450,6 +450,26 @@ test("an early SharedWorker script-load signal before Network.enable is proven b
   assert.equal(value.diagnostic(), null);
 });
 
+test("the default early SharedWorker proof requires all four production slot sockets", async () => {
+  const { value, browser } = await sharedWorkerObservation({ scriptLoaded: "before" });
+  for (const requestId of ["production-slot-1", "production-slot-2", "production-slot-3", "production-slot-4"]) {
+    browser.workerMessage("observer-worker", {
+      method: "Network.webSocketCreated",
+      params: { requestId, url: expectedEndpoint },
+    });
+    browser.workerMessage("observer-worker", {
+      method: "Network.webSocketHandshakeResponseReceived",
+      params: { requestId, response: { status: 101 } },
+    });
+    if (requestId === "production-slot-1") {
+      assert.equal(value.isSettled(), false);
+    }
+  }
+
+  assert.equal(value.isSettled(), true);
+  assert.equal(value.diagnostic(), null);
+});
+
 test("an early SharedWorker load without its expected socket still fails closed", async () => {
   const { value } = await sharedWorkerObservation({ scriptLoaded: "before" }, {
     expectedWorkerConnectionCount: 1,

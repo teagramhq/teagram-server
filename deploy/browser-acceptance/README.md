@@ -178,20 +178,22 @@ Those events come from the page and from every worker it starts: shared and
 service workers are auto-attached at the browser target, dedicated workers at
 the page target, and the workers any worker starts, at any depth, before that
 worker runs. Dedicated workers are held at start until their Network domain is
-enabled. Playwright resumes shared and service workers itself, so a worker
-whose script finished loading before its Network domain was enabled is
-unobservable. A worker's descendants are watched before its own session is
-attached, so its script only counts as loaded after both, and children it
-already started are reported when the watch begins. A worker stays pending
-until its hold is released and its script has loaded. A worker that cannot be
-attached and enabled, or is still attaching when the window closes, is
-reported as `worker-unobservable` or `worker-pending`. The QA runner's preflight
-proof accepts up to four active connections, each matching the endpoint with
-exactly one 101 response. The web client's SharedWorker keeps four account
-slots, and an unauthenticated page load opens one base-DC socket for each slot.
-For an early-loaded worker, preflight accepts the observation only after all
-four expected sockets have one matching 101 handshake. An extra socket opened
-before observation can go undetected; that residual risk is accepted.
+enabled. Playwright resumes shared and service workers itself, so a SharedWorker
+script-loaded signal can arrive before its `Network.enable` response. Readiness
+accepts that early load only after observing all four account-slot sockets, each
+matching the endpoint with exactly one 101 response and with no pending worker
+or handshake. If the observer misses a socket event, the proof remains
+incomplete and readiness fails closed. A worker's descendants are watched
+before its own session is attached, so its script only counts as loaded after
+both, and children it already started are reported when the watch begins. A
+worker stays pending until its hold is released and its script has loaded. A
+worker that cannot be attached and enabled, or is still attaching when the
+window closes, is reported as `worker-unobservable` or `worker-pending`. The QA
+runner's preflight proof uses the same four-slot count and requires each
+connection to match the endpoint with exactly one 101 response. The web client's
+SharedWorker keeps four account slots, and an unauthenticated page load opens
+one base-DC socket for each slot. An extra socket opened before observation can
+go undetected; that residual risk is accepted.
 Sign-in and chat-list rendering normally reuse those transports. If one closes
 during sign-in, the client may replace that slot once; the replacement must use
 the validated endpoint and complete with one 101, leaving the same four active
