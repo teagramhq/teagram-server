@@ -1608,7 +1608,7 @@ cleanup_legacy_squid
                 ],
             )
 
-    def test_stack_reconciler_fails_when_running_cloudflared_never_becomes_ready(
+    def test_stack_reconciler_warns_when_running_cloudflared_never_becomes_ready(
         self,
     ) -> None:
         shell = r'''
@@ -1645,9 +1645,10 @@ stack_reconcile_locked
                 env=env,
             )
 
-            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(
-                "demo egress isolation: cloudflared is running but its tunnel is not ready",
+                "demo egress isolation: warning: cloudflared is running but its tunnel "
+                "is not ready; will retry",
                 result.stderr,
             )
             self.assertEqual(

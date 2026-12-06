@@ -959,7 +959,9 @@ stack_reconcile_locked() {
   fi
   if [[ -n ${running[cloudflared]:-} ]] && cloudflared_token_configured \
     && ! wait_for_cloudflared_ready; then
-    fail 'cloudflared is running but its tunnel is not ready'
+    printf '%s\n' \
+      'demo egress isolation: warning: cloudflared is running but its tunnel is not ready; will retry' \
+      >&2
   fi
   remove_legacy_squid_containers
   stack_lock_release
