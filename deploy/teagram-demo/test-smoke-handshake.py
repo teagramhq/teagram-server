@@ -7,8 +7,11 @@ import base64
 import hashlib
 import http.client
 import http.server
+import io
+import json
 import pathlib
 import sys
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -88,6 +91,156 @@ class SmokeHandshakeTests(unittest.TestCase):
 
         self.assertEqual(self.targets, [("demo.teagram.io", 443)])
         self.assertEqual(self.server.seen_hosts, ["demo.teagram.io"])
+
+    def test_lima_smoke_probes_the_configured_origin_policy(self) -> None:
+        calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+        def capture(*args: object, **kwargs: object) -> None:
+            calls.append((args, kwargs))
+
+        with mock.patch.object(smoke, "websocket_handshake", side_effect=capture):
+            smoke.check_lima_websocket_policy(8080, ["web.teagram.io"], True)
+
+        def expected(port: int, origin: str | None, status: int, *, public: bool = False) -> bool:
+            return any(
+                args[0][0] == port
+                and args[0][1] == origin
+                and args[0][2] == status
+                and args[1].get("public", False) == public
+                for args in calls
+            )
+
+        self.assertTrue(expected(8080, "https://web.teagram.io", 101))
+        self.assertTrue(expected(8080, "https://demo.teagram.io", 403))
+        self.assertTrue(expected(8080, None, 403))
+        self.assertTrue(expected(443, "https://web.teagram.io", 101, public=True))
+        self.assertTrue(expected(443, "https://teagram-dev.tailaa4918.ts.net", 403, public=True))
+        self.assertEqual(
+            sum(args[0][2] == 400 for args in calls),
+            3,
+            "Lima smoke should retain missing, invalid, and duplicate CF header checks",
+        )
+
+    def test_lima_smoke_keeps_tailnet_origin_denied_when_allowlisted(self) -> None:
+        calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+        def capture(*args: object, **kwargs: object) -> None:
+            calls.append((args, kwargs))
+
+        with mock.patch.object(smoke, "websocket_handshake", side_effect=capture):
+            smoke.check_lima_websocket_policy(
+                8080,
+                ["https://demo.teagram.io", "https://teagram-dev.tailaa4918.ts.net"],
+                True,
+            )
+
+        def expected(port: int, origin: str, status: int, *, public: bool = False) -> bool:
+            return any(
+                args[0][0] == port
+                and args[0][1] == origin
+                and args[0][2] == status
+                and args[1].get("public", False) == public
+                for args in calls
+            )
+
+        self.assertTrue(expected(8080, "https://demo.teagram.io", 101))
+        self.assertTrue(expected(443, "https://demo.teagram.io", 101, public=True))
+        self.assertTrue(expected(8080, "https://teagram-dev.tailaa4918.ts.net", 403))
+        self.assertTrue(
+            expected(443, "https://teagram-dev.tailaa4918.ts.net", 403, public=True)
+        )
+
+    def test_lima_smoke_samples_a_full_origin_for_a_host_only_pattern(self) -> None:
+        pattern = "web.teagram.io"
+        origin = smoke.sample_origin(pattern)
+        self.assertEqual(origin, "https://web.teagram.io")
+        self.assertTrue(smoke.origin_pattern_matches(pattern, origin))
+
+    def test_lima_smoke_parses_go_browser_only_boolean_spellings(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = pathlib.Path(temporary_directory) / "compose.json"
+            environment = {
+                "TG_CLIENT_ADDR_TRUST": "cf-connecting-ip",
+                "TG_CLIENT_ADDR_CF_PROXY_CIDRS": "198.18.130.2/32",
+                "TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS": "web.teagram.io",
+                "TG_PUBLIC_WEBSOCKET_BROWSER_ONLY": "TRUE",
+                "TG_WEBSOCKET_BROWSER_ONLY": "TRUE",
+            }
+            for value in ("1", "t", "T", "TRUE", "true", "True"):
+                with self.subTest(value=value):
+                    environment["TG_PUBLIC_WEBSOCKET_BROWSER_ONLY"] = value
+                    path.write_text(
+                        json.dumps({"services": {"teagramd": {"environment": environment}}}),
+                        encoding="utf-8",
+                    )
+                    self.assertTrue(smoke.read_lima_websocket_policy(path)[1])
+            for value in ("0", "f", "F", "FALSE", "false", "False", ""):
+                with self.subTest(value=value):
+                    environment["TG_PUBLIC_WEBSOCKET_BROWSER_ONLY"] = value
+                    path.write_text(
+                        json.dumps({"services": {"teagramd": {"environment": environment}}}),
+                        encoding="utf-8",
+                    )
+                    self.assertFalse(smoke.read_lima_websocket_policy(path)[1])
+
+    def test_lima_smoke_samples_a_matching_origin_from_a_negated_character_class(self) -> None:
+        pattern = "https://[^a]*.example"
+        origin = smoke.sample_origin(pattern)
+        calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+        def capture(*args: object, **kwargs: object) -> None:
+            calls.append((args, kwargs))
+
+        with mock.patch.object(smoke, "websocket_handshake", side_effect=capture):
+            smoke.check_lima_websocket_policy(8080, [pattern], True)
+
+        def matching_probe(port: int, *, public: bool = False) -> bool:
+            return any(
+                args[0][0] == port
+                and args[0][1] == origin
+                and args[0][2] == 101
+                and args[1].get("public", False) == public
+                for args in calls
+            )
+
+        self.assertTrue(smoke.origin_pattern_matches(pattern, origin))
+        self.assertTrue(matching_probe(8080))
+        self.assertTrue(matching_probe(443, public=True))
+
+    def test_lima_smoke_requires_a_matching_allowed_origin_probe(self) -> None:
+        with (
+            mock.patch.object(smoke, "websocket_handshake"),
+            mock.patch.object(smoke, "origin_pattern_matches", return_value=False),
+            mock.patch("sys.stderr", new_callable=io.StringIO),
+            self.assertRaises(SystemExit),
+        ):
+            smoke.check_lima_websocket_policy(8080, ["https://web.teagram.io"], True)
+
+    def test_lima_compose_policy_requires_the_cloudflare_trust_pair(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = pathlib.Path(temporary_directory) / "compose.json"
+            environment = {
+                "TG_CLIENT_ADDR_TRUST": "cf-connecting-ip",
+                "TG_CLIENT_ADDR_CF_PROXY_CIDRS": "198.18.130.2/32",
+                "TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS": "web.teagram.io",
+                "TG_PUBLIC_WEBSOCKET_BROWSER_ONLY": "true",
+            }
+            path.write_text(
+                json.dumps({"services": {"teagramd": {"environment": environment}}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                smoke.read_lima_websocket_policy(path),
+                (["web.teagram.io"], True),
+            )
+            environment["TG_CLIENT_ADDR_CF_PROXY_CIDRS"] = ""
+            path.write_text(
+                json.dumps({"services": {"teagramd": {"environment": environment}}}),
+                encoding="utf-8",
+            )
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit):
+                    smoke.read_lima_websocket_policy(path)
 
 
 if __name__ == "__main__":

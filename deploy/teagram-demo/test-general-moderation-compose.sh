@@ -48,16 +48,31 @@ cleanup_moderation_smoke() {
 }
 trap cleanup_moderation_smoke EXIT
 
-[[ -z "$(demo_compose ps --status running -q edge haproxy)" ]] ||
-  demo_fail 'moderation smoke requires the public edge and HAProxy to be stopped before preparation'
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  [[ -z "$(demo_compose ps --status running -q edge)" ]] ||
+    demo_fail 'Lima moderation smoke requires the public edge to be stopped before preparation'
+else
+  [[ -z "$(demo_compose ps --status running -q edge haproxy)" ]] ||
+    demo_fail 'moderation smoke requires the public edge and HAProxy to be stopped before preparation'
+fi
 mapfile -t private_ids < <(demo_seed_compose ps --status running -q "$ACTIVE_SERVER")
 ((${#private_ids[@]} == 1)) || demo_fail 'moderation smoke requires one running private seed server'
-docker inspect "${private_ids[0]}" | jq -e '
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  docker inspect "${private_ids[0]}" | jq -e '
+  .[0].Config.Env as $env
+  | ($env | any(. == "TG_CLIENT_ADDR_TRUST=cf-connecting-ip"))
+    and ($env | any(. == "TG_CLIENT_ADDR_CF_PROXY_CIDRS=198.18.130.2/32"))
+    and ($env | any(. == "TG_TURNSTILE_SIGNIN_ENABLED=false"))
+    and ($env | any(. == "TG_DEMO_GENERAL_CHAT_ENABLED=true"))
+' >/dev/null || demo_fail 'Lima moderation smoke requires the private seed server and Cloudflare trust configuration'
+else
+  docker inspect "${private_ids[0]}" | jq -e '
   .[0].Config.Env as $env
   | ($env | any(. == "TG_CLIENT_ADDR_TRUST=socket"))
     and ($env | any(. == "TG_TURNSTILE_SIGNIN_ENABLED=false"))
     and ($env | any(. == "TG_DEMO_GENERAL_CHAT_ENABLED=true"))
 ' >/dev/null || demo_fail 'moderation smoke preparation requires the private, sign-in-disabled seed server'
+fi
 
 MODERATION_SMOKE_CLEANUP_NEEDED=1
 prepare_output=$("$SEED_SCRIPT" --prepare-general-moderation-smoke \
@@ -74,7 +89,11 @@ MODERATION_SMOKE_MESSAGE_ID=${message_ids[0]}
 # Recreate the active server from the production Compose profile before either
 # moderation command. Both sessions were established by the private seed pass;
 # the moderation flow must keep working with the configured sign-in gate value.
-demo_compose up -d --wait --wait-timeout 120 "$ACTIVE_SERVER" haproxy
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  demo_compose up -d --wait --wait-timeout 120 "$ACTIVE_SERVER"
+else
+  demo_compose up -d --wait --wait-timeout 120 "$ACTIVE_SERVER" haproxy
+fi
 mapfile -t production_ids < <(demo_compose ps --status running -q "$ACTIVE_SERVER")
 ((${#production_ids[@]} == 1)) || demo_fail 'production moderation smoke requires one active server'
 if ! PRODUCTION_TURNSTILE_SIGNIN_ENABLED=$(docker inspect "${production_ids[0]}" | jq -er '
@@ -84,23 +103,41 @@ if ! PRODUCTION_TURNSTILE_SIGNIN_ENABLED=$(docker inspect "${production_ids[0]}"
 '); then
   demo_fail 'production sign-in Turnstile setting is missing or invalid'
 fi
-docker inspect "${production_ids[0]}" | jq -e --arg signinEnabled "$PRODUCTION_TURNSTILE_SIGNIN_ENABLED" '
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  docker inspect "${production_ids[0]}" | jq -e --arg signinEnabled "$PRODUCTION_TURNSTILE_SIGNIN_ENABLED" '
+    .[0].Config.Env as $env
+    | ($env | any(. == "TG_CLIENT_ADDR_TRUST=cf-connecting-ip"))
+      and ($env | any(. == "TG_CLIENT_ADDR_CF_PROXY_CIDRS=198.18.130.2/32"))
+      and ($env | any(. == ("TG_TURNSTILE_SIGNIN_ENABLED=" + $signinEnabled)))
+      and ($env | any(. == "TG_DEMO_GENERAL_CHAT_ENABLED=true"))
+  ' >/dev/null || demo_fail 'Lima production moderation smoke requires the configured sign-in gate and Cloudflare client-address trust'
+else
+  docker inspect "${production_ids[0]}" | jq -e --arg signinEnabled "$PRODUCTION_TURNSTILE_SIGNIN_ENABLED" '
   .[0].Config.Env as $env
   | ($env | any(. == "TG_CLIENT_ADDR_TRUST=proxy-v2"))
     and ($env | any(. == ("TG_TURNSTILE_SIGNIN_ENABLED=" + $signinEnabled)))
     and ($env | any(. == "TG_DEMO_GENERAL_CHAT_ENABLED=true"))
 ' >/dev/null || demo_fail 'production moderation smoke requires the configured sign-in gate and PROXY-v2'
-[[ -n "$(demo_compose ps --status running -q haproxy)" ]] || demo_fail 'production HAProxy is not running'
-"$SEED_SCRIPT" --verify-turnstile --expect-signin-enabled "$PRODUCTION_TURNSTILE_SIGNIN_ENABLED" \
-  --endpoint haproxy:2443
+  [[ -n "$(demo_compose ps --status running -q haproxy)" ]] || demo_fail 'production HAProxy is not running'
+  "$SEED_SCRIPT" --verify-turnstile --expect-signin-enabled "$PRODUCTION_TURNSTILE_SIGNIN_ENABLED" \
+    --endpoint haproxy:2443
+fi
 
 "$SCRIPT_DIR/moderate-general.sh" delete-message "$MODERATION_SMOKE_MESSAGE_ID"
 "$SCRIPT_DIR/moderate-general.sh" ban-user ab
-"$SEED_SCRIPT" --verify-general-moderation-smoke \
-  --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" \
-  --moderation-smoke-message-id "$MODERATION_SMOKE_MESSAGE_ID" --endpoint haproxy:2443
-"$SEED_SCRIPT" --cleanup-general-moderation-smoke \
-  --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" --endpoint haproxy:2443
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  "$SEED_SCRIPT" --verify-general-moderation-smoke \
+    --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" \
+    --moderation-smoke-message-id "$MODERATION_SMOKE_MESSAGE_ID" --endpoint teagramd:2443
+  "$SEED_SCRIPT" --cleanup-general-moderation-smoke \
+    --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" --endpoint teagramd:2443
+else
+  "$SEED_SCRIPT" --verify-general-moderation-smoke \
+    --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" \
+    --moderation-smoke-message-id "$MODERATION_SMOKE_MESSAGE_ID" --endpoint haproxy:2443
+  "$SEED_SCRIPT" --cleanup-general-moderation-smoke \
+    --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" --endpoint haproxy:2443
+fi
 MODERATION_SMOKE_CLEANUP_NEEDED=0
 
 printf 'production moderation Compose smoke=verified message_deleted=true short_handle_ban=true\n'

@@ -29,9 +29,6 @@ DEPLOY_COMMITTED=0
 HISTORY_READY=0
 ACTIVE_RELEASE_UPDATED=0
 POST_COMMIT_RETENTION_FAILED=0
-HAPROXY_CONFIG_BACKUP_READY=0
-HAPROXY_RELOAD_ATTEMPTED=0
-LEGACY_SQUID_CLEANUP_ATTEMPTED=0
 
 lima_preflight() {
   python3 "$SCRIPT_DIR/../update-fragment-link-host.py" "$ENV_FILE" >/dev/null ||
@@ -51,96 +48,16 @@ lima_apply_egress_isolation() {
 }
 
 lima_cleanup_legacy_squid() {
-  LEGACY_SQUID_CLEANUP_ATTEMPTED=1
   if ! "$SCRIPT_DIR/install-egress-isolation.sh" cleanup-legacy-squid; then
     demo_fail 'lima egress isolation and legacy Squid cleanup failed'
     return 1
   fi
 }
 
-lima_prepare_haproxy_runtime() {
-  local config_file="$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
-  demo_prepare_haproxy_runtime ||
-    demo_fail 'lima HAProxy configuration could not be rendered'
-  [[ -f $config_file && ! -L $config_file ]] ||
-    demo_fail 'rendered Lima HAProxy configuration is missing or unsafe'
-  TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256=$(sha256sum -- "$config_file" | awk '{print $1}') ||
-    demo_fail 'rendered Lima HAProxy configuration could not be hashed'
-  [[ $TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256 =~ ^[0-9a-f]{64}$ ]] ||
-    demo_fail 'rendered Lima HAProxy configuration hash is invalid'
-  export TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
-}
-
-lima_reload_haproxy_config() {
-  HAPROXY_RELOAD_ATTEMPTED=1
-  lima_prepare_haproxy_runtime
-  lima_compose "$CANDIDATE_IMAGE_REF" exec -T haproxy haproxy -c \
-    -f /usr/local/etc/haproxy/haproxy.cfg ||
-    demo_fail 'rendered Lima HAProxy configuration failed validation'
-  lima_compose "$CANDIDATE_IMAGE_REF" up -d --no-deps --force-recreate \
-    --wait --wait-timeout 120 haproxy ||
-    demo_fail 'Lima HAProxy did not reload the rendered configuration'
-}
-
-lima_backup_haproxy_config() {
-  local config_file="$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
-  local backup_file="$BACKUP_DIR/haproxy.cfg"
-  [[ -d "$DEMO_STATE_DIR/haproxy-config" && ! -L "$DEMO_STATE_DIR/haproxy-config" &&
-    -f "$config_file" && ! -L "$config_file" ]] ||
-    demo_fail 'current Lima HAProxy configuration is missing or unsafe for rollback'
-  install -o root -g root -m 0600 -- "$config_file" "$backup_file" ||
-    demo_fail 'current Lima HAProxy configuration could not be backed up'
-  cmp -s -- "$config_file" "$backup_file" ||
-    demo_fail 'Lima HAProxy configuration backup does not match the current file'
-  sha256sum -- "$backup_file" > "$BACKUP_DIR/haproxy.cfg.sha256" ||
-    demo_fail 'Lima HAProxy configuration backup checksum could not be written'
-  chmod 0600 "$BACKUP_DIR/haproxy.cfg.sha256" ||
-    demo_fail 'Lima HAProxy configuration backup checksum permissions could not be set'
-  HAPROXY_CONFIG_BACKUP_READY=1
-}
-
-lima_restore_haproxy_config() {
-  local config_file="$DEMO_STATE_DIR/haproxy-config/haproxy.cfg"
-  local backup_file="$BACKUP_DIR/haproxy.cfg"
-  local temporary="$DEMO_STATE_DIR/haproxy-config/.haproxy.cfg.restore.$$"
-  [[ $HAPROXY_CONFIG_BACKUP_READY == 1 && -f $backup_file && ! -L $backup_file &&
-    -d "$DEMO_STATE_DIR/haproxy-config" && ! -L "$DEMO_STATE_DIR/haproxy-config" &&
-    ! -e $temporary && ! -L $temporary ]] || {
-    demo_fail 'previous Lima HAProxy configuration backup is missing or unsafe'
-    return 1
-  }
-  (cd -- "$BACKUP_DIR" && sha256sum --check --status haproxy.cfg.sha256) || {
-    demo_fail 'previous Lima HAProxy configuration backup checksum is invalid'
-    return 1
-  }
-  if ! install -o root -g root -m 0644 -- "$backup_file" "$temporary" ||
-    ! mv -f -- "$temporary" "$config_file"; then
-    rm -f -- "$temporary"
-    demo_fail 'previous Lima HAProxy configuration could not be restored'
-    return 1
-  fi
-  TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256=$(sha256sum -- "$backup_file" | awk '{print $1}') || {
-    demo_fail 'previous Lima HAProxy configuration hash could not be computed'
-    return 1
-  }
-  export TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256
-  demo_validate_lima_haproxy_config || {
-    demo_fail 'previous Lima HAProxy configuration failed validation during rollback'
-    return 1
-  }
-  lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate \
-    --wait --wait-timeout 120 haproxy || {
-    demo_fail 'previous Lima HAProxy service could not be restored during rollback'
-    return 1
-  }
-}
-
 lima_compose() {
   local image_ref=$1
   shift
   env -i PATH="$PATH" HOME=/root TEAGRAM_DEMO_IMAGE_REF="$image_ref" \
-    TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256="$TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256" \
-    TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256="${TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256:-}" \
     docker compose --env-file "$ENV_FILE" --project-directory "$REPO_ROOT" \
       --file "$SCRIPT_DIR/compose.yaml" --project-name teagram-demo "$@" </dev/null
 }
@@ -150,7 +67,8 @@ lima_wait_health() {
   (( probe_timeout > 0 )) || return 1
   deadline=$((SECONDS + probe_timeout))
   while (( (remaining = deadline - SECONDS) > 0 )); do
-    if timeout "$remaining" wget -q -O /dev/null -T "$remaining" "$HEALTH_URL"; then
+    if timeout "$remaining" wget -q -O /dev/null -T "$remaining" \
+      --header='CF-Connecting-IP: 127.0.0.1' "$HEALTH_URL"; then
       return 0
     fi
     remaining=$((deadline - SECONDS))
@@ -159,6 +77,13 @@ lima_wait_health() {
     fi
   done
   return 1
+}
+
+lima_check_active_health() {
+  lima_wait_health 5 || {
+    demo_fail 'running lima edge health check did not pass before deployment'
+    return 1
+  }
 }
 
 lima_backup_database() {
@@ -212,7 +137,6 @@ lima_rollout_candidate() {
   [[ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$CANDIDATE_RUNNING_IMAGE_ID")" == "$SHA" ]] ||
     demo_fail 'running lima server revision does not match the requested SHA'
 
-  lima_reload_haproxy_config
   lima_cleanup_legacy_squid
 
   if [[ -n "$PREV_WEB_RELEASE" ]]; then
@@ -273,31 +197,7 @@ lima_cleanup() {
       previous_server_started=1
     fi
     if (( previous_server_started == 1 )); then
-      local haproxy_restore_failed=0
-      if (( HAPROXY_RELOAD_ATTEMPTED == 1 )); then
-        if (( LEGACY_SQUID_CLEANUP_ATTEMPTED == 1 )); then
-          if [[ ! ${TEAGRAM_DEMO_HAPROXY_RENDERED_CONFIG_SHA256:-} =~ ^[0-9a-f]{64}$ ]]; then
-            printf 'lima rollback cannot retain the rendered HAProxy config after Squid cleanup attempt requested_revision=%s previous_revision=%s\n' \
-              "$SHA" "$PREV_IMAGE_REVISION" >&2
-            haproxy_restore_failed=1
-            cleanup_failed=1
-          elif ! lima_compose "$PREV_IMAGE_REF" up -d --no-deps \
-            --wait --wait-timeout 120 haproxy; then
-            printf 'lima rollback could not restore HAProxy with the rendered Lima config requested_revision=%s previous_revision=%s\n' \
-              "$SHA" "$PREV_IMAGE_REVISION" >&2
-            haproxy_restore_failed=1
-            cleanup_failed=1
-          fi
-        elif ! lima_restore_haproxy_config; then
-          haproxy_restore_failed=1
-          cleanup_failed=1
-        fi
-      fi
-      if (( haproxy_restore_failed == 1 )); then
-        rollback_failed=1
-        printf 'lima rollback HAProxy restoration failed requested_revision=%s previous_revision=%s; edge health was not checked\n' \
-          "$SHA" "$PREV_IMAGE_REVISION" >&2
-      elif ! lima_wait_health 60; then
+      if ! lima_wait_health 60; then
         rollback_failed=1
         printf 'lima rollback health failed requested_revision=%s previous_revision=%s; database was not restored or changed during rollback\n' \
           "$SHA" "$PREV_IMAGE_REVISION" >&2
@@ -363,9 +263,7 @@ PREV_IMAGE_REVISION=$(docker image inspect --format '{{index .Config.Labels "org
 [[ "$PREV_IMAGE_REVISION" =~ ^[0-9a-f]{40}$ ]] || demo_fail 'running lima image revision label is invalid'
 [[ "$(docker image inspect --format '{{.Id}}' "$PREV_IMAGE_REF")" == "$PREV_IMAGE_ID" ]] ||
   demo_fail 'active lima image reference does not match the running server'
-[[ "$(docker inspect --format '{{.State.Health.Status}}' "$ACTIVE_SERVER_ID")" == healthy ]] ||
-  demo_fail 'running lima server is not healthy before deployment'
-wget -q -O /dev/null "$HEALTH_URL" || demo_fail 'lima /healthz is not passing before deployment'
+lima_check_active_health
 mapfile -t postgres_ids < <(lima_compose "$PREV_IMAGE_REF" ps --status running -q postgres)
 ((${#postgres_ids[@]} == 1)) || demo_fail 'running lima postgres is missing or ambiguous'
 [[ "$(docker inspect --format '{{.State.Health.Status}}' "${postgres_ids[0]}")" == healthy ]] ||
@@ -378,6 +276,5 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 BACKUP_DIR="$DEMO_STATE_DIR/backups/lima-deploy-${SHA:0:12}-$TS"
 install -d -o root -g root -m 0700 "$DEMO_STATE_DIR/backups" "$BACKUP_DIR"
 [[ "$(stat -c '%u:%a' "$BACKUP_DIR")" == '0:700' ]] || demo_fail 'lima backup directory must be root-owned mode 0700'
-lima_backup_haproxy_config
 lima_backup_database
 lima_rollout_candidate

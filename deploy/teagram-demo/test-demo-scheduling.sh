@@ -166,6 +166,18 @@ fi
 [[ "$(cat "$CRON_STORE")" == "$before_store" ]] || fail 'read error replaced the existing crontab'
 [[ "$(wc -l < "$CRON_WRITES")" == "$before_writes" ]] || fail 'read error attempted to write the crontab'
 
+for invalid_env in 'TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima%env' \
+  $'TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima\nenv' \
+  $'TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima\renv'; do
+  if demo_cron_install_entry weekly-wipe '0 3 * * 0' \
+    /opt/teagram-demo/deploy/teagram-demo/wipe-weekly.sh /var/log/teagram-demo/weekly-wipe.log \
+    "$invalid_env" >/dev/null 2>&1; then
+    fail 'cron installer accepted a percent or line break in an environment assignment'
+  fi
+  [[ "$(cat "$CRON_STORE")" == "$before_store" ]] || fail 'invalid cron environment replaced the existing crontab'
+  [[ "$(wc -l < "$CRON_WRITES")" == "$before_writes" ]] || fail 'invalid cron environment attempted to write the crontab'
+done
+
 for _ in 1 2; do
   demo_cron_install_entry activity '*/10 * * * *' \
     /opt/teagram-demo/deploy/teagram-demo/run-activity.sh /var/log/teagram-demo/activity.log
@@ -179,6 +191,48 @@ grep -Eq '^\*/10 \* \* \* \* cd /opt/teagram-demo && env PATH=[^ ]+ /opt/teagram
   fail 'activity cron line does not match the expected schedule and command'
 grep -Eq '^0 3 \* \* 0 cd /opt/teagram-demo && env PATH=[^ ]+ /opt/teagram-demo/deploy/teagram-demo/wipe-weekly.sh >>/var/log/teagram-demo/weekly-wipe.log 2>&1 # teagram-demo:weekly-wipe$' "$CRON_STORE" ||
   fail 'weekly wipe cron line does not match the expected schedule and command'
+
+# The weekly wipe carries the installer-selected target into a clean cron
+# environment, including a custom Lima env path and an explicit Charlie choice.
+CRON_REPO="$WORK_DIR/cron-repo"
+CRON_WIPE="$CRON_REPO/deploy/teagram-demo/wipe-weekly.sh"
+mkdir -p "$(dirname "$CRON_WIPE")"
+cp "$SCRIPT_DIR/deploy-target.sh" "$CRON_REPO/deploy/teagram-demo/deploy-target.sh"
+cat > "$CRON_WIPE" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$SCRIPT_DIR/deploy-target.sh"
+demo_select_deploy_target
+printf '%s|%s\n' "$DEMO_DEPLOY_TARGET" "${TEAGRAM_DEMO_LIMA_ENV_FILE:-}" > "$CRON_ENV_CAPTURE"
+SH
+chmod 0755 "$CRON_WIPE"
+DEMO_CRON_REPO=$CRON_REPO
+LIMA_ENV_FILE="$WORK_DIR/lima settings/O'Brien.env"
+mkdir -p "$(dirname "$LIMA_ENV_FILE")"
+: > "$LIMA_ENV_FILE"
+demo_cron_install_entry weekly-wipe '0 3 * * 0' \
+  "$CRON_WIPE" "$WORK_DIR/weekly-wipe.log" \
+  'DEMO_DEPLOY_TARGET=lima' "TEAGRAM_DEMO_LIMA_ENV_FILE=$LIMA_ENV_FILE"
+WEEKLY_LINE=$(grep -F '# teagram-demo:weekly-wipe' "$CRON_STORE")
+WEEKLY_COMMAND=${WEEKLY_LINE#0 3 * * 0 }
+WEEKLY_COMMAND=${WEEKLY_COMMAND% # teagram-demo:weekly-wipe}
+CRON_ENV_CAPTURE="$WORK_DIR/lima-cron-selection"
+env -i CRON_ENV_CAPTURE="$CRON_ENV_CAPTURE" /bin/sh -c "$WEEKLY_COMMAND"
+[[ "$(<"$CRON_ENV_CAPTURE")" == "lima|$LIMA_ENV_FILE" ]] ||
+  fail 'weekly wipe cron entry did not preserve the custom Lima target and env path'
+
+demo_cron_install_entry weekly-wipe '0 3 * * 0' \
+  "$CRON_WIPE" "$WORK_DIR/weekly-wipe.log" 'DEMO_DEPLOY_TARGET=charlie'
+WEEKLY_LINE=$(grep -F '# teagram-demo:weekly-wipe' "$CRON_STORE")
+WEEKLY_COMMAND=${WEEKLY_LINE#0 3 * * 0 }
+WEEKLY_COMMAND=${WEEKLY_COMMAND% # teagram-demo:weekly-wipe}
+CRON_ENV_CAPTURE="$WORK_DIR/charlie-cron-selection"
+env -i CRON_ENV_CAPTURE="$CRON_ENV_CAPTURE" TEAGRAM_DEMO_LIMA_ENV_FILE="$LIMA_ENV_FILE" \
+  /bin/sh -c "$WEEKLY_COMMAND"
+[[ "$(<"$CRON_ENV_CAPTURE")" == "charlie|$LIMA_ENV_FILE" ]] ||
+  fail 'weekly wipe cron entry did not preserve the explicit Charlie target'
+DEMO_CRON_REPO=/opt/teagram-demo
 
 # Concurrent installers must serialize their complete read/replace/verify
 # cycle, preserving both jobs and unrelated root crontab lines.

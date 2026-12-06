@@ -3957,7 +3957,7 @@ jobs:
           test "$revision" = "$TEAGRAMD_SOURCE_REVISION" \
             || { echo "Compose image revision label is '$revision'"; exit 1; }
 
-      - name: Verify Lima startup and reseed memory headroom
+      - name: Verify Lima startup, reseed, and nofile 1048576
         timeout-minutes: 45
         env:
           LIMA_STARTUP_MEMORY_REPORT: ${{ runner.temp }}/lima-reseed-memory.txt
