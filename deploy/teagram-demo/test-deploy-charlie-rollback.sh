@@ -15,6 +15,11 @@ cat > "$TMP_DIR/seed-demo.sh" <<'SH'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 printf 'seed %s\n' "$*" >> "$CALLS"
+if [[ "${FAIL_VERIFY_SEED_ONCE:-false}" == true && "$*" == *--verify-seed* &&
+  -n "${VERIFY_SEED_MARKER:-}" && ! -e "$VERIFY_SEED_MARKER" ]]; then
+  : > "$VERIFY_SEED_MARKER"
+  exit 1
+fi
 SH
 cat > "$TMP_DIR/smoke.py" <<'PY'
 #!/usr/bin/env python3
@@ -59,6 +64,27 @@ docker() {
     *) printf 'unexpected docker call: %s\n' "$*" >&2; return 2 ;;
   esac
 }
+demo_seed_compose() {
+  printf 'seed-compose %s\n' "$*" >> "$CALLS"
+  case "$1" in
+    ps)
+      [[ ! -e "$SEED_STATE" ]] || printf '%s\n' seed-id
+      ;;
+    up)
+      printf '%s\n' running > "$SEED_STATE"
+      ;;
+    stop)
+      if [[ -e "$SEED_STATE" ]]; then printf '%s\n' stopped > "$SEED_STATE"; fi
+      ;;
+    rm)
+      if [[ -e "$SEED_STATE" ]]; then
+        [[ "$(<"$SEED_STATE")" != running ]] || return 1
+        rm -f -- "$SEED_STATE"
+      fi
+      ;;
+    *) return 2 ;;
+  esac
+}
 demo_compose() {
   case "$1" in
     up)
@@ -71,6 +97,7 @@ demo_compose() {
           return 1
         fi
         [[ "${TEAGRAM_DEMO_IMAGE_REF:-}" == "$PREV_IMAGE_REF" ]] || return 1
+        [[ ! -e "$SEED_STATE" ]] || return 1
         printf '%s\n' previous > "$SERVER_IMAGE_STATE"
       elif [[ "$service" == edge ]]; then
         [[ "$(<"$SERVER_IMAGE_STATE")" == previous ]] || return 1
@@ -87,6 +114,7 @@ CALLS=$FIXTURE_CALLS
 SERVER_IMAGE_STATE=$FIXTURE_SERVER_IMAGE_STATE
 EDGE_STATE=$FIXTURE_EDGE_STATE
 SERVING_STATE=$FIXTURE_SERVING_STATE
+SEED_STATE=$FIXTURE_SEED_STATE
 DEMO_ENV_BACKUP=
 TMP_DIR=
 BACKUP_DIR=$FIXTURE_BACKUP_DIR
@@ -111,7 +139,17 @@ ACTIVE_SERVER=teagramd
 CANDIDATE_IMAGE=$FIXTURE_CANDIDATE_IMAGE
 export CANDIDATE_IMAGE
 trap demo_cleanup EXIT
-TEAGRAM_DEMO_IMAGE_REF=$CANDIDATE_IMAGE demo_compose up -d --wait --wait-timeout 120 teagramd
+case "${FAILURE_POINT:-health}" in
+  verify-seed)
+    printf '%s\n' stopped > "$SERVER_IMAGE_STATE"
+    TEAGRAM_DEMO_IMAGE_REF=$CANDIDATE_IMAGE demo_seed_compose up -d --no-deps teagramd
+    "$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint teagramd:2443
+    ;;
+  health)
+    TEAGRAM_DEMO_IMAGE_REF=$CANDIDATE_IMAGE demo_compose up -d --wait --wait-timeout 120 teagramd
+    ;;
+  *) exit 2 ;;
+esac
 BASH
 chmod 0700 "$TMP_DIR/failed-health-deploy.sh"
 
@@ -120,12 +158,14 @@ CANDIDATE_IMAGE="registry.example.invalid/demo@sha256:$(printf 'b%.0s' {1..64})"
 printf '%s\n' initial > "$TMP_DIR/server-image"
 printf '%s\n' stopped > "$TMP_DIR/edge-state"
 printf '%s\n' false > "$TMP_DIR/serving-state"
+rm -f -- "$TMP_DIR/seed-state" "$TMP_DIR/verify-seed-failed"
 : > "$TMP_DIR/calls"
 if ROLLBACK_FUNCTION="$ROLLBACK_FUNCTION" FIXTURE_DIR="$TMP_DIR" \
   FIXTURE_CALLS="$TMP_DIR/calls" \
   FIXTURE_SERVER_IMAGE_STATE="$TMP_DIR/server-image" \
   FIXTURE_EDGE_STATE="$TMP_DIR/edge-state" \
   FIXTURE_SERVING_STATE="$TMP_DIR/serving-state" \
+  FIXTURE_SEED_STATE="$TMP_DIR/seed-state" \
   FIXTURE_BACKUP_DIR="$TMP_DIR/backup" \
   FIXTURE_CLIENT_CONFIG="$TMP_DIR/client.json" \
   FIXTURE_PREVIOUS_IMAGE="$PREVIOUS_IMAGE" \
@@ -165,3 +205,51 @@ grep -Fq 'smoke --bootstrap' "$TMP_DIR/calls" || {
 }
 grep -Fq 'demo rollback=verified' "$TMP_DIR/calls" 2>/dev/null || true
 printf 'failed candidate health check restored previous image and public service\n'
+
+printf '%s\n' stopped > "$TMP_DIR/server-image"
+printf '%s\n' stopped > "$TMP_DIR/edge-state"
+printf '%s\n' false > "$TMP_DIR/serving-state"
+rm -f -- "$TMP_DIR/seed-state" "$TMP_DIR/verify-seed-failed"
+: > "$TMP_DIR/calls"
+if ROLLBACK_FUNCTION="$ROLLBACK_FUNCTION" FIXTURE_DIR="$TMP_DIR" \
+  FIXTURE_CALLS="$TMP_DIR/calls" \
+  FIXTURE_SERVER_IMAGE_STATE="$TMP_DIR/server-image" \
+  FIXTURE_EDGE_STATE="$TMP_DIR/edge-state" \
+  FIXTURE_SERVING_STATE="$TMP_DIR/serving-state" \
+  FIXTURE_SEED_STATE="$TMP_DIR/seed-state" \
+  FIXTURE_BACKUP_DIR="$TMP_DIR/backup" \
+  FIXTURE_CLIENT_CONFIG="$TMP_DIR/client.json" \
+  FIXTURE_PREVIOUS_IMAGE="$PREVIOUS_IMAGE" \
+  FIXTURE_CANDIDATE_IMAGE="$CANDIDATE_IMAGE" \
+  FAILURE_POINT=verify-seed FAIL_VERIFY_SEED_ONCE=true \
+  VERIFY_SEED_MARKER="$TMP_DIR/verify-seed-failed" \
+  CALLS="$TMP_DIR/calls" \
+  SERVER_IMAGE_STATE="$TMP_DIR/server-image" \
+  EDGE_STATE="$TMP_DIR/edge-state" \
+  SERVING_STATE="$TMP_DIR/serving-state" \
+  bash "$TMP_DIR/failed-health-deploy.sh"; then
+  printf '%s\n' 'deployment contract accepted a failed seed verification' >&2
+  exit 1
+fi
+
+[[ "$(<"$TMP_DIR/server-image")" == previous ]] || {
+  printf '%s\n' 'seed verification failure did not restore the previous image' >&2
+  exit 1
+}
+[[ "$(<"$TMP_DIR/edge-state")" == running && "$(<"$TMP_DIR/serving-state")" == true ]] || {
+  printf '%s\n' 'seed verification failure did not reopen the edge and serve the previous image' >&2
+  exit 1
+}
+[[ ! -e "$TMP_DIR/seed-state" ]] || {
+  printf '%s\n' 'rollback left the failed seed container running' >&2
+  exit 1
+}
+seed_stop_line=$(grep -nFx 'seed-compose stop teagramd' "$TMP_DIR/calls" | cut -d: -f1)
+seed_remove_line=$(grep -nFx 'seed-compose rm -f teagramd' "$TMP_DIR/calls" | cut -d: -f1)
+rollback_start_line=$(grep -nF "compose-up image=$PREVIOUS_IMAGE service=teagramd" "$TMP_DIR/calls" | cut -d: -f1)
+[[ -n "$seed_stop_line" && -n "$seed_remove_line" && -n "$rollback_start_line" ]] &&
+  (( seed_stop_line < seed_remove_line && seed_remove_line < rollback_start_line )) || {
+    printf '%s\n' 'rollback did not remove the seed container before restoring the previous image' >&2
+    exit 1
+  }
+printf 'failed seed verification removed the seed container and restored the previous image\n'

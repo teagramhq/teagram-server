@@ -1720,6 +1720,7 @@ demo_render_config() {
     --arg tailnetOrigin "$DEMO_TAILNET_ORIGIN" '
     (.services.teagramd.ports // [] | length) == 0
     and (.services.teagramd.build == null)
+    and ([.services | keys[] | select(. == "haproxy" or . == "turnstile-egress" or startswith("teagramd-next"))] | length) == 0
     and (.services.edge.ports | length) == 1
     and .services.edge.ports[0].host_ip == "127.0.0.1"
     and ((.services.edge.ports[0].target | tostring) == "8080")

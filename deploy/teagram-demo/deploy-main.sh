@@ -171,7 +171,7 @@ demo_remove_retired_runtime_containers() {
 }
 
 demo_cleanup() {
-  local rc=$? rollback_rc=0
+  local rc=$? rollback_rc=0 seed_ids_output
   local -a ingress_ids=() server_ids=()
   trap - EXIT
   if [[ -n "$UNTRUSTED_PROBE_CONTAINER" ]]; then
@@ -188,6 +188,13 @@ demo_cleanup() {
       printf 'demo rollout failed; restoring previous image=%s with direct egress and Cloudflare address trust\n' \
         "$PREV_IMAGE_REF" >&2
       export TEAGRAM_DEMO_IMAGE_REF="$PREV_IMAGE_REF"
+      seed_ids_output=$(demo_seed_compose ps --all -q teagramd) || rollback_rc=1
+      if [[ -n "$seed_ids_output" ]]; then
+        demo_seed_compose stop teagramd || rollback_rc=1
+        demo_seed_compose rm -f teagramd || rollback_rc=1
+        seed_ids_output=$(demo_seed_compose ps --all -q teagramd) || rollback_rc=1
+        [[ -z "$seed_ids_output" ]] || rollback_rc=1
+      fi
       mapfile -t ingress_ids < <(docker ps -q \
         --filter label=com.docker.compose.project=teagram-demo \
         --filter label=com.docker.compose.service=edge)

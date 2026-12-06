@@ -207,6 +207,28 @@ demo_contract(normal, tailnet=False)
 demo_contract(fallback, tailnet=False)
 demo_contract(tailnet, tailnet=True)
 
+demo_common = (script_dir / "demo-common.sh").read_text(encoding="utf-8")
+removed_services_guard = '([.services | keys[] | select(. == "haproxy" or . == "turnstile-egress" or startswith("teagramd-next"))] | length) == 0'
+require(
+    f"and {removed_services_guard}" in demo_common,
+    "demo render guard allows removed services",
+)
+for service_name in ("haproxy", "turnstile-egress", "teagramd-next", "teagramd-next-seed"):
+    guard_result = subprocess.run(
+        ["jq", "-e", removed_services_guard],
+        input=json.dumps({"services": {service_name: {}}}),
+        text=True,
+        capture_output=True,
+    )
+    require(guard_result.returncode != 0, f"demo render guard permits removed service {service_name}")
+allowed_services_result = subprocess.run(
+    ["jq", "-e", removed_services_guard],
+    input=json.dumps({"services": {"teagramd": {}, "edge": {}}}),
+    text=True,
+    capture_output=True,
+)
+require(allowed_services_result.returncode == 0, "demo render guard rejects the current service set")
+
 for path, required in (
     ("nginx-config/nginx.conf", "proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;"),
     ("nginx-tailnet.conf", "proxy_set_header CF-Connecting-IP $remote_addr;"),
