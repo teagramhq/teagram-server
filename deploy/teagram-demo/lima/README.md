@@ -36,7 +36,7 @@ Nothing secret is in the repository.
 | `/var/lib/teagram-demo/secrets/` | root:root 0700 | Directory. |
 | `.../secrets/turnstile-secret-key` | root:65532 0440 | Siteverify secret, readable by the server uid through its group. |
 | `.../secrets/turnstile-qa-bypass-token` | root:65532 0440 | QA bypass token, readable by the server uid through its group. |
-| `.../secrets/cloudflared.env` | root:root 0600 | `TUNNEL_TOKEN=...` and nothing else. |
+| `.../secrets/cloudflared.env` | root:root 0600 | `TUNNEL_TOKEN=...` and nothing else. Keep it empty while the tunnel is held aside; the supervisor enables the `tunnel` profile when a token is present. |
 
 `TEAGRAM_DEMO_LIMA_ENV_FILE` and `TEAGRAM_DEMO_SECRETS_DIR` override the
 default paths, for tests only. The production Compose bind stays fixed at
@@ -80,10 +80,10 @@ run exercises those checks.
 | --- | --- | --- |
 | postgres | 68 | `seed-server`: `peak=71,303,168 bytes`, `unreclaimable=62,513,152 bytes`, `limit=71,303,168 bytes`, `headroom=8,790,016 bytes`, `oom_kill=0`; `restored-server`: `peak=71,303,168 bytes`, `unreclaimable=22,458,368 bytes`, `limit=71,303,168 bytes`, `headroom=48,844,800 bytes`, `oom_kill=0` |
 | teagramd | 47 | `seed-server`: `peak=40,304,640 bytes`, `unreclaimable=26,603,520 bytes`, `limit=49,283,072 bytes`, `headroom=22,679,552 bytes`, `oom_kill=0`; `restored-server`: `peak=16,019,456 bytes`, `unreclaimable=15,515,648 bytes`, `limit=49,283,072 bytes`, `headroom=33,767,424 bytes`, `oom_kill=0`. An isolated upload probe peaked at `46,682,112 bytes` (44.52 MiB) under a 46 MiB cap, leaving only `1,552,384 bytes`; the 47 MiB cap leaves `2,600,960 bytes` to that measured peak ([CI job 144100767706](https://github.com/teagramhq/teagram-server/actions/runs/47062306458/job/144100767706)). |
-| cloudflared | 28 | AC1's offline reseed report excludes it because CI cannot keep a connected tunnel; the earlier 25 MiB sample leaves 3 MiB, and Lima's runtime check requires a connected healthy tunnel |
+| cloudflared | 48 | Attempt 5 registered four live connections and then OOM-killed the connector at 28 MiB while its 2-second `ready` healthcheck started a second `cloudflared`. The old long-running limits totaled 149 MiB (68 + 47 + 28 + 6), including cloudflared; the other services total 121 MiB (68 + 47 + 6). The provisional 48 MiB cap adds 20 MiB over the old cap and brings configured long-running limits to 169 MiB, leaving 31 MiB of the 200 MiB budget. Actual usage with the single-process tunnel is not yet measured; the next Lima run records it with `verify-runtime.sh`. |
 | edge (nginx) | 6 | `seed-server`: `peak=4,616,192 bytes`, `unreclaimable=3,223,552 bytes`, `limit=6,291,456 bytes`, `headroom=3,067,904 bytes`, `oom_kill=0`; `restored-server`: `peak=4,616,192 bytes`, `unreclaimable=3,223,552 bytes`, `limit=6,291,456 bytes`, `headroom=3,067,904 bytes`, `oom_kill=0` |
 | migrate (one-shot) | 128 | First-start sample in run 47163164866: `peak=106,217,472 bytes`, `unreclaimable=105,287,680 bytes`, `limit=134,217,728 bytes`, `headroom=28,930,048 bytes`, `oom_kill=0`, exit 0 ([test: compose job](https://github.com/teagramhq/teagram-server/actions/runs/47163164866/job/144456334591)) |
-| **Long-running total** | **149** | **51 MiB below the 200 MiB budget after removing HAProxy** |
+| **Long-running total** | **169** | **31 MiB below the 200 MiB budget** |
 
 ### One-hour idle soak
 
@@ -177,8 +177,11 @@ with `oom_kill=0`.
 The Lima host had 365 MiB available with the stack stopped, leaving at least
 165 MiB after reserving the full 200 MiB budget. The read-only
 `verify-runtime.sh` check requires at least 100 MiB available after startup and
-confirms every demo container reports `OOMKilled=false`. Its unreclaimable
-memory and headroom fields are end-of-start samples, not startup-window maxima.
+confirms every running demo container reports `OOMKilled=false`. When the
+tunnel token is held aside, its profile is disabled; after the token is set,
+the check also requires the connector's `/ready` endpoint to return HTTP 200.
+The verifier's unreclaimable memory and headroom fields are end-of-start
+samples, not startup-window maxima.
 OpenRC records the stack supervisor start time and
 resets `/var/lib/teagram-demo/lima/runtime/oom-events.log` before launch. The
 supervisor starts `record-oom-events.sh` before Compose. The recorder converts
@@ -197,7 +200,7 @@ and final inspection. This avoids dependence on Docker's bounded event history
 and still catches a recovered OOM-killed container after Docker clears its
 current `OOMKilled` state.
 
-The `test: compose` job starts the pinned full stack with digest-pinned Lima images and records each service's first-start cgroup peak, unreclaimable memory, limit and headroom, plus the migration values. It leaves cloudflared out: that container exits when it cannot reach Cloudflare, so CI cannot hold it connected. Its memory evidence is the production sample above, and `verify-runtime.sh` on lima requires the connected connector to be healthy after deploy. The job fails on any OOM kill or less than 2 MiB of headroom for a long-running service or migration, and uploads the raw report.
+The `test: compose` job starts the pinned full stack with digest-pinned Lima images and records each service's first-start cgroup peak, unreclaimable memory, limit and headroom, plus the migration values. It leaves cloudflared out: that container exits when it cannot reach Cloudflare, so CI cannot hold it connected. Its memory evidence is the Lima sample above, and `verify-runtime.sh` on Lima checks the connector's `/ready` endpoint from the host after deploy. The check does not launch a second `cloudflared` process in the connector's cgroup. The job fails on any OOM kill or less than 2 MiB of headroom for a long-running service or migration, and uploads the raw report.
 
 The `test: compose` job checks first start and migration, then seeds and
 reseeds the running stack. Each reseed run records and gates two checkpoints:
@@ -445,8 +448,10 @@ deploy/teagram-demo/lima/install-egress-isolation.sh remove
 ## Cutover notes
 
 - After importing the existing Charlie identity and preparing the Lima
-  environment, secrets, and blob mount, run this first-start sequence before
-  starting the stack:
+  environment, secrets, and blob mount, leave `TUNNEL_TOKEN=` empty in
+  `cloudflared.env` and run this first-start sequence. The tunnel profile stays
+  disabled, so Lima can receive its web release while Charlie continues serving
+  the public demo:
 
   ```sh
   deploy/teagram-demo/init-demo.sh --prepare-lima-runtime && \
@@ -463,8 +468,17 @@ deploy/teagram-demo/lima/install-egress-isolation.sh remove
   It reads the active server selection and does not touch the imported identity
   or persistent volumes.
 
-- The Cloudflare tunnel's origin for `demo.teagram.io` must be `http://edge:8080`
-  once the stack runs on lima. The connector runs in a container, so
-  `127.0.0.1` would be its own loopback.
+- Set the `demo` environment's `DEMO_DEPLOY_HOST` to `100.117.107.78`,
+  `DEMO_DEPLOY_PORT` to `2223`, `DEMO_DEPLOY_USER` to `root`, and
+  `DEMO_DEPLOY_KNOWN_HOSTS` to Lima's verified pinned host-key entry. Keep
+  `QA_INVITE_DEPLOY_*` and the Charlie dev deploy variables pinned to Charlie.
+  Dispatch `Deploy demo.` and wait for the Lima deployment to install the web
+  release and bootstrap config while Charlie still serves the public demo.
+- After that deploy succeeds, move the existing tunnel token to Lima and set
+  the Cloudflare origin for `demo.teagram.io` to `http://edge:8080`. The
+  supervisor enables the `tunnel` profile when `TUNNEL_TOKEN` is present and
+  checks `/ready` from Lima without starting another `cloudflared` process.
+  Verify the Lima connector is ready, then stop and disable Charlie's connector.
+  Keep the token out of logs and comments.
 - The deploy image runs only after `check.sh` succeeds. No second teagramd is
   started beside the active server.

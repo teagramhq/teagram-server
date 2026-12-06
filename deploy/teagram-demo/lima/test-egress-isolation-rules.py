@@ -1513,6 +1513,8 @@ stack_supervise
         shell = r'''
 source "$1"
 active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+cloudflared_token_configured() { return 0; }
+wait_for_cloudflared_ready() { return 0; }
 docker() {
   printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_STACK_LOG"
   if [[ "$1" == ps ]]; then
@@ -1606,12 +1608,158 @@ cleanup_legacy_squid
                 ],
             )
 
+    def test_stack_reconciler_fails_when_running_cloudflared_never_becomes_ready(
+        self,
+    ) -> None:
+        shell = r'''
+source "$1"
+active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+cloudflared_token_configured() { return 0; }
+wait_for_cloudflared_ready() {
+  printf 'probe\n' >> "$TEAGRAM_TEST_STACK_LOG"
+  return 1
+}
+compose_stack() {
+  local image_ref=$1
+  shift
+  [[ "$1" == ps ]] || return 2
+  printf '%s\n' postgres teagramd edge cloudflared
+  printf 'compose:%s:%s\n' "$image_ref" "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+}
+remove_legacy_squid_containers() { :; }
+stack_lock_release() { :; }
+stack_reconcile_locked
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            log = pathlib.Path(directory) / "unready.log"
+            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-stack-reconcile", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(
+                "demo egress isolation: cloudflared is running but its tunnel is not ready",
+                result.stderr,
+            )
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [f"compose:{active_ref}:ps --status running --services", "probe"],
+            )
+
+    def test_stack_reconciler_rejects_a_missing_cloudflared_token_file(self) -> None:
+        shell = r'''
+source "$1"
+active_release_image_ref() { printf 'active-image\n'; }
+compose_stack() {
+  local image_ref=$1
+  shift
+  printf 'compose:%s:%s\n' "$image_ref" "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  [[ "$1" == ps ]] || return 2
+  printf '%s\n' postgres teagramd edge
+}
+remove_legacy_squid_containers() { :; }
+stack_lock_release() { :; }
+stack_reconcile_locked
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            secrets_dir = pathlib.Path(directory) / "secrets"
+            secrets_dir.mkdir()
+            log = pathlib.Path(directory) / "missing-token.log"
+            env = os.environ.copy()
+            env["TEAGRAM_DEMO_SECRETS_DIR"] = str(secrets_dir)
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-stack-reconcile", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(
+                "demo egress isolation: cannot read cloudflared token configuration",
+                result.stderr,
+            )
+            self.assertFalse(log.exists())
+
+    def test_stack_reconciler_fails_when_restarted_cloudflared_never_becomes_ready(
+        self,
+    ) -> None:
+        shell = r'''
+source "$1"
+active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+cloudflared_token_configured() { return 0; }
+wait_for_cloudflared_ready() {
+  printf 'probe\n' >> "$TEAGRAM_TEST_STACK_LOG"
+  return 1
+}
+compose_stack() {
+  local image_ref=$1
+  shift
+  if [[ "$1" == ps ]]; then
+    printf 'compose:%s:%s\n' "$image_ref" "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+    printf '%s\n' postgres teagramd edge
+  elif [[ "$1" == up ]]; then
+    printf 'compose:%s:%s\n' "$image_ref" "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  else
+    return 2
+  fi
+}
+apply_rules() { printf '%s\n' firewall >> "$TEAGRAM_TEST_STACK_LOG"; }
+remove_legacy_squid_containers() { :; }
+stack_lock_release() { :; }
+stack_reconcile_locked
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            log = pathlib.Path(directory) / "restart-unready.log"
+            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-stack-reconcile", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(
+                "demo egress isolation: cloudflared started but its tunnel is not ready",
+                result.stderr,
+            )
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [
+                    f"compose:{active_ref}:ps --status running --services",
+                    "firewall",
+                    f"compose:{active_ref}:up -d --no-build --no-deps "
+                    "--wait --wait-timeout 120 cloudflared",
+                    "probe",
+                ],
+            )
+
     def test_stack_reconciler_recovers_missing_services_and_leaves_migrate_stopped(
         self,
     ) -> None:
         shell = r'''
 source "$1"
 active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+cloudflared_token_configured() { return 0; }
+cloudflared_tunnel_ready() { return 0; }
 compose_stack() {
   local image_ref=$1
   shift
@@ -1688,6 +1836,8 @@ stack_reconcile_locked
         shell = r'''
 source "$1"
 active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+cloudflared_token_configured() { return 0; }
+cloudflared_tunnel_ready() { return 0; }
 compose_stack() {
   local image_ref=$1
   shift
@@ -1765,6 +1915,8 @@ stack_reconcile_locked
         shell = r'''
 source "$1"
 active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+cloudflared_token_configured() { return 0; }
+cloudflared_tunnel_ready() { return 0; }
 disable_existing_restart_policies() { :; }
 compose_stack() {
   local image_ref=$1
@@ -1873,6 +2025,8 @@ stack_start_locked
         shell = r'''
 source "$1"
 active_release_image_ref() { printf '%s\n' "$TEAGRAM_TEST_ACTIVE_IMAGE_REF"; }
+cloudflared_token_configured() { return 0; }
+wait_for_cloudflared_ready() { return 0; }
 disable_existing_restart_policies() {
   printf '%s\n' disable-restart-policies >> "$TEAGRAM_TEST_STACK_LOG"
 }
@@ -1918,6 +2072,49 @@ stack_start_locked
                     "firewall",
                     f"compose:{active_ref}:up -d --no-build --no-deps "
                     "--wait --wait-timeout 120 teagramd",
+                ],
+            )
+
+    def test_stack_stop_stops_project_containers_without_reading_token_file(self) -> None:
+        shell = r'''
+source "$1"
+require_root() { :; }
+require_repo_path() { :; }
+docker() {
+  printf 'docker:%s\n' "$*" >> "$TEAGRAM_TEST_STACK_LOG"
+  if [[ $1 == ps ]]; then
+    printf '%s\n' postgres-1 edge-1 cloudflared-1
+  elif [[ $1 != stop ]]; then
+    return 2
+  fi
+}
+compose_stack() {
+  printf 'compose-called\n' >> "$TEAGRAM_TEST_STACK_LOG"
+  return 2
+}
+stack_stop
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            log = pathlib.Path(directory) / "stack-stop.log"
+            env = os.environ.copy()
+            env["TEAGRAM_TEST_STACK_LOG"] = str(log)
+            secrets_dir = pathlib.Path(directory) / "missing-secrets"
+            env["TEAGRAM_DEMO_SECRETS_DIR"] = str(secrets_dir)
+            result = subprocess.run(
+                ["bash", "-c", shell, "test-stack-stop", str(SCRIPT)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((secrets_dir / "cloudflared.env").exists())
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines(),
+                [
+                    "docker:ps --quiet --filter label=com.docker.compose.project=teagram-demo",
+                    "docker:stop postgres-1 edge-1 cloudflared-1",
                 ],
             )
 
@@ -2009,6 +2206,7 @@ stack_start_locked
         bootstrap_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "b" * 64
         shell = r'''
 source "$1"
+cloudflared_token_configured() { return 1; }
 active_ref=$(active_release_image_ref "$2")
 compose_stack "$active_ref" config
 '''
