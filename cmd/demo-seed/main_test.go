@@ -56,6 +56,28 @@ func TestVerificationClientOptionsUseSelectedEndpoint(t *testing.T) {
 	}
 }
 
+func TestTurnstileClientOptionsUsePublicWebsocket(t *testing.T) {
+	options := turnstileTelegramOptions(apiConfig{dcID: 2})
+	if options.DC != 2 {
+		t.Fatalf("Turnstile client DC = %d, want 2", options.DC)
+	}
+	if len(options.DCList.Options) != 1 {
+		t.Fatalf("Turnstile client DC options = %d, want 1", len(options.DCList.Options))
+	}
+	if got, want := options.DCList.Options[0].IPAddress, defaultEndpointHost; got != want {
+		t.Fatalf("Turnstile client host = %q, want %q", got, want)
+	}
+	if got, want := options.DCList.Options[0].Port, 2446; got != want {
+		t.Fatalf("Turnstile client port = %d, want %d", got, want)
+	}
+	if got, want := options.DCList.Domains[2], turnstileWebsocketURL; got != want {
+		t.Fatalf("Turnstile client WebSocket URL = %q, want %q", got, want)
+	}
+	if options.Resolver == nil {
+		t.Fatal("Turnstile client resolver is nil")
+	}
+}
+
 func TestActivityClientOptionsUseSelectedEndpoint(t *testing.T) {
 	var gotHost string
 	err := runActivitySessionUsingRunner(

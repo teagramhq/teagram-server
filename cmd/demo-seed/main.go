@@ -15,12 +15,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
@@ -32,6 +34,8 @@ import (
 const (
 	defaultEndpointHost      = "teagramd"
 	defaultEndpoint          = defaultEndpointHost + ":2443"
+	turnstileWebsocketURL    = "ws://teagramd:2446/apiws"
+	turnstileWebsocketOrigin = "https://web.teagram.io"
 	defaultClientConfig      = "/run/teagram-demo/client.json"
 	defaultOwnerPasswordFile = "/run/secrets/seed-owner-password"
 	defaultAccountInventory  = "/run/secrets/demo-accounts/inventory.json"
@@ -827,10 +831,25 @@ func verifyTurnstile(ctx context.Context, cfg apiConfig, expectedSigninEnabled b
 	if err != nil {
 		return err
 	}
-	client := newTelegramClientAt(cfg, defaultEndpointHost)
+	client := telegram.NewClient(appID, appHash, turnstileTelegramOptions(cfg))
 	return client.Run(ctx, func(runCtx context.Context) error {
 		return verifyTurnstileWithAPI(runCtx, client.API(), username, qaToken, expectedSigninEnabled)
 	})
+}
+
+func turnstileTelegramOptions(cfg apiConfig) telegram.Options {
+	return telegram.Options{
+		DC: cfg.dcID,
+		DCList: dcs.List{
+			Options: []tg.DCOption{{ID: cfg.dcID, IPAddress: defaultEndpointHost, Port: 2446}},
+			Domains: map[int]string{cfg.dcID: turnstileWebsocketURL},
+		},
+		PublicKeys: []telegram.PublicKey{{RSA: cfg.key}},
+		Resolver: dcs.Websocket(dcs.WebsocketOptions{DialOptions: &websocket.DialOptions{
+			HTTPHeader: http.Header{"Origin": []string{turnstileWebsocketOrigin}},
+		}}),
+		SessionStorage: &session.StorageMemory{},
+	}
 }
 
 func verifyTurnstileWithAPI(ctx context.Context, api turnstileProbeAPI, username, signupQAToken string, expectedSigninEnabled bool) error {
