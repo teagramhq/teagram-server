@@ -124,6 +124,22 @@ fi
 LIMA_WIPE_SEED_FUNCTION="$TMP_DIR/lima-wipe-seed-function.sh"
 sed -n '/^demo_lima_wipe_prepare_seed_override() {$/,/^}/p' "$SCRIPT_DIR/wipe-weekly.sh" \
   > "$LIMA_WIPE_SEED_FUNCTION"
+LIMA_WIPE_SEED_ENV_FILE="$TMP_DIR/lima-wipe-seed.env"
+LIMA_WIPE_SEED_SECRETS_DIR="$TMP_DIR/lima-wipe-secrets"
+LIMA_WIPE_SEED_IMAGE_DIGEST=$(printf 'a%.0s' {1..64})
+mkdir -m 0700 "$LIMA_WIPE_SEED_SECRETS_DIR"
+cat > "$LIMA_WIPE_SEED_ENV_FILE" <<EOF
+POSTGRES_PASSWORD=fixture
+TG_PUBLIC_LINK_PREFIX=https://demo.teagram.io/
+TG_FRAGMENT_LINK_HOST=demo.teagram.io
+TG_AUTHKEY_ENC_KEY=$LIMA_WIPE_SEED_IMAGE_DIGEST
+TEAGRAM_DEMO_TURNSTILE_SITE_KEY=fixture-site-key
+TEAGRAM_DEMO_IMAGE_REF=teagramd@sha256:$LIMA_WIPE_SEED_IMAGE_DIGEST
+TG_RSA_KEY_FINGERPRINT=42
+EOF
+printf 'fixture\n' > "$LIMA_WIPE_SEED_SECRETS_DIR/cloudflared.env"
+printf 'fixture\n' > "$LIMA_WIPE_SEED_SECRETS_DIR/turnstile-secret-key"
+printf 'fixture\n' > "$LIMA_WIPE_SEED_SECRETS_DIR/turnstile-qa-bypass-token"
 cat > "$TMP_DIR/run-lima-wipe-seed-contract.sh" <<'BASH'
 set -Eeuo pipefail
 DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE=
@@ -135,20 +151,34 @@ DEMO_SEED_ACCOUNT_DIR=/run/secrets/demo-accounts
 demo_compose_image_ref() { printf '%s\n' 'ghcr.io/teagramhq/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; }
 demo_fail() { printf 'Lima seed override: %s\n' "$1" >&2; return 1; }
 demo_lima_wipe_compose_with_override() {
-  [[ "$1" == "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" && "$2" == config && "$3" == --quiet ]]
-  grep -Fqx '    image: ghcr.io/teagramhq/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$1"
+  local override="$1"
+  shift
+  env -i PATH="$PATH" HOME="${HOME:-/root}" TEAGRAM_DEMO_SECRETS_DIR="$LIMA_WIPE_SEED_SECRETS_DIR" \
+    docker compose --env-file "$LIMA_WIPE_SEED_ENV_FILE" \
+      --project-directory "$LIMA_WIPE_SEED_PROJECT_DIR" --project-name teagram-demo \
+      --file "$LIMA_WIPE_SEED_COMPOSE_FILE" --file "$override" "$@" </dev/null
 }
 source "$LIMA_WIPE_SEED_FUNCTION"
 demo_lima_wipe_prepare_seed_override
 [[ -f "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" && ! -L "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" ]]
+rendered="$TMP_DIR/lima-wipe-seed-rendered.json"
+demo_lima_wipe_compose_with_override "$DEMO_LIMA_WIPE_SEED_OVERRIDE_FILE" config --format json > "$rendered"
+jq -e '
+  .services.teagramd.environment.TG_CLIENT_ADDR_TRUST == "cf-connecting-ip"
+  and .services.teagramd.environment.TG_CLIENT_ADDR_CF_PROXY_CIDRS == "198.18.130.2/32"
+' "$rendered" >/dev/null
 BASH
 if env LIMA_WIPE_SEED_FUNCTION="$LIMA_WIPE_SEED_FUNCTION" \
   LIMA_WIPE_SEED_TMP_DIR="$TMP_DIR/lima-wipe-seed" \
+  LIMA_WIPE_SEED_ENV_FILE="$LIMA_WIPE_SEED_ENV_FILE" \
+  LIMA_WIPE_SEED_SECRETS_DIR="$LIMA_WIPE_SEED_SECRETS_DIR" \
+  LIMA_WIPE_SEED_PROJECT_DIR="$REPO_ROOT" \
+  LIMA_WIPE_SEED_COMPOSE_FILE="$SCRIPT_DIR/compose.yaml" \
   bash -c "mkdir -m 0700 \"\$LIMA_WIPE_SEED_TMP_DIR\"; exec bash \"\$1\"" \
   _ "$TMP_DIR/run-lima-wipe-seed-contract.sh"; then
-  ok 'Lima weekly wipe renders its seed helper from the active release image'
+  ok 'Lima weekly wipe merges its seed override with valid client trust settings'
 else
-  not_ok 'Lima weekly wipe renders its seed helper from the active release image'
+  not_ok 'Lima weekly wipe merges its seed override with valid client trust settings'
 fi
 
 LIMA_WIPE_BLOB_FUNCTION="$TMP_DIR/lima-wipe-blob-function.sh"
