@@ -3,6 +3,9 @@ set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -P "$SCRIPT_DIR/../.." && pwd)
+# shellcheck source=deploy/teagram-demo/deploy-target.sh
+source "$SCRIPT_DIR/deploy-target.sh"
+demo_select_deploy_target
 # shellcheck source=deploy/teagram-demo/demo-cron.sh
 source "$SCRIPT_DIR/demo-cron.sh"
 # shellcheck source=deploy/teagram-demo/activity-guards.sh

@@ -57,12 +57,22 @@ else
 fi
 mapfile -t private_ids < <(demo_seed_compose ps --status running -q "$ACTIVE_SERVER")
 ((${#private_ids[@]} == 1)) || demo_fail 'moderation smoke requires one running private seed server'
-docker inspect "${private_ids[0]}" | jq -e '
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  docker inspect "${private_ids[0]}" | jq -e '
+  .[0].Config.Env as $env
+  | ($env | any(. == "TG_CLIENT_ADDR_TRUST=cf-connecting-ip"))
+    and ($env | any(. == "TG_CLIENT_ADDR_CF_PROXY_CIDRS=198.18.130.2/32"))
+    and ($env | any(. == "TG_TURNSTILE_SIGNIN_ENABLED=false"))
+    and ($env | any(. == "TG_DEMO_GENERAL_CHAT_ENABLED=true"))
+' >/dev/null || demo_fail 'Lima moderation smoke requires the private seed server and Cloudflare trust configuration'
+else
+  docker inspect "${private_ids[0]}" | jq -e '
   .[0].Config.Env as $env
   | ($env | any(. == "TG_CLIENT_ADDR_TRUST=socket"))
     and ($env | any(. == "TG_TURNSTILE_SIGNIN_ENABLED=false"))
     and ($env | any(. == "TG_DEMO_GENERAL_CHAT_ENABLED=true"))
 ' >/dev/null || demo_fail 'moderation smoke preparation requires the private, sign-in-disabled seed server'
+fi
 
 MODERATION_SMOKE_CLEANUP_NEEDED=1
 prepare_output=$("$SEED_SCRIPT" --prepare-general-moderation-smoke \
@@ -97,6 +107,7 @@ if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
   docker inspect "${production_ids[0]}" | jq -e --arg signinEnabled "$PRODUCTION_TURNSTILE_SIGNIN_ENABLED" '
     .[0].Config.Env as $env
     | ($env | any(. == "TG_CLIENT_ADDR_TRUST=cf-connecting-ip"))
+      and ($env | any(. == "TG_CLIENT_ADDR_CF_PROXY_CIDRS=198.18.130.2/32"))
       and ($env | any(. == ("TG_TURNSTILE_SIGNIN_ENABLED=" + $signinEnabled)))
       and ($env | any(. == "TG_DEMO_GENERAL_CHAT_ENABLED=true"))
   ' >/dev/null || demo_fail 'Lima production moderation smoke requires the configured sign-in gate and Cloudflare client-address trust'

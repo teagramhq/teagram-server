@@ -80,23 +80,36 @@ else
 fi
 
 WIPE_TARGET_FUNCTION="$TMP_DIR/wipe-target-function.sh"
-sed -n '/^demo_weekly_wipe_select_target() {$/,/^}/p' "$REPO_ROOT/deploy/teagram-demo/wipe-weekly.sh" \
+sed -n '/^demo_select_deploy_target() {$/,/^}/p' "$REPO_ROOT/deploy/teagram-demo/deploy-target.sh" \
   > "$WIPE_TARGET_FUNCTION"
 if env -u DEMO_DEPLOY_TARGET -u TEAGRAM_DEMO_VARIANT \
   TEAGRAM_DEMO_LIMA_ENV_FILE="$TMP_DIR/pre-upgrade-lima.env" \
-  bash -c "source \"\$1\"; demo_weekly_wipe_select_target; [[ \"\$DEMO_DEPLOY_TARGET\" == lima ]]" \
+  bash -c "source \"\$1\"; demo_select_deploy_target; [[ \"\$DEMO_DEPLOY_TARGET\" == lima ]]" \
   _ "$WIPE_TARGET_FUNCTION"; then
-  ok 'installed weekly wipe selects the Lima stack from lima.env'
+  ok 'weekly wipe and installer select the Lima stack from lima.env'
 else
-  not_ok 'installed weekly wipe selects the Lima stack from lima.env'
+  not_ok 'weekly wipe and installer select the Lima stack from lima.env'
 fi
 if env -u TEAGRAM_DEMO_VARIANT DEMO_DEPLOY_TARGET=charlie \
   TEAGRAM_DEMO_LIMA_ENV_FILE="$TMP_DIR/pre-upgrade-lima.env" \
-  bash -c "source \"\$1\"; demo_weekly_wipe_select_target; [[ \"\$DEMO_DEPLOY_TARGET\" == charlie ]]" \
+  bash -c "source \"\$1\"; demo_select_deploy_target; [[ \"\$DEMO_DEPLOY_TARGET\" == charlie ]]" \
   _ "$WIPE_TARGET_FUNCTION"; then
   ok 'weekly wipe preserves an explicit deployment target'
 else
   not_ok 'weekly wipe preserves an explicit deployment target'
+fi
+if python3 - "$REPO_ROOT/deploy/teagram-demo/install-weekly-wipe.sh" <<'PY'
+import pathlib
+import sys
+
+installer = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+if installer.index("demo_select_deploy_target") > installer.index('"$SCRIPT_DIR/seed-demo.sh" --check'):
+    raise SystemExit("weekly wipe installer selects the environment after its Lima-sensitive seed preflight")
+PY
+then
+  ok 'weekly wipe installer selects Lima before the seed preflight'
+else
+  not_ok 'weekly wipe installer selects Lima before the seed preflight'
 fi
 
 SEED_ENDPOINT_FUNCTION="$TMP_DIR/seed-endpoint-function.sh"
@@ -1019,7 +1032,8 @@ checks = {
         and "State.Health.Status" not in active_health
     ),
     "weekly wipe selects and validates the Lima single-server stack": (
-        "demo_weekly_wipe_select_target" in weekly_wipe
+        'source "$SCRIPT_DIR/deploy-target.sh"' in weekly_wipe
+        and "demo_select_deploy_target" in weekly_wipe
         and "demo_lima_wipe_render_config \"$TARGET_RENDER\"" in weekly_wipe
         and 'BLOB_PATH=$(demo_lima_wipe_blob_source "$TARGET_RENDER")' in weekly_wipe
         and 'check-blob-mount.py" "$BLOB_PATH"' in weekly_wipe
@@ -1038,6 +1052,8 @@ checks = {
         and 'source: $DEMO_SEED_PASSWORD_FILE' in lima_weekly_wipe
         and 'networks: [backend]' in lima_weekly_wipe
         and 'TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION: "true"' in lima_weekly_wipe
+        and 'if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then' in weekly_wipe
+        and 'python3 "$SCRIPT_DIR/smoke.py" --lima-compose-config "$TARGET_RENDER" "$CLIENT_CONFIG"' in weekly_wipe
         and 'os.Getenv("TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION") == "true"' in
         (root / "cmd/demo-seed/main.go").read_text()
     ),

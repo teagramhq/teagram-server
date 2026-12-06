@@ -24,7 +24,19 @@ ACTIVE_SERVER=$(demo_active_server)
 ACTIVE_ENDPOINT="$ACTIVE_SERVER:2443"
 mapfile -t SERVER_IDS < <(demo_seed_compose ps --status running -q "$ACTIVE_SERVER")
 ((${#SERVER_IDS[@]} == 1)) || demo_fail 'seed convergence test requires one running teagramd service'
-docker inspect "${SERVER_IDS[0]}" | jq -e '
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  docker inspect "${SERVER_IDS[0]}" | jq -e '
+  .[0].Config.Env as $env
+  | ($env | any(. == "TG_CLIENT_ADDR_TRUST=cf-connecting-ip"))
+    and ($env | any(. == "TG_CLIENT_ADDR_CF_PROXY_CIDRS=198.18.130.2/32"))
+    and ($env | any(. == "TG_UPLOADS_DISABLED=false"))
+    and ($env | any(. == "TG_TURNSTILE_SITE_KEY="))
+    and ($env | any(. == "TG_TURNSTILE_SECRET_KEY_FILE="))
+    and ($env | any(. == "TG_WELCOME_CHANNEL=teagramdemowelcome"))
+    and ($env | any(. == "TG_DEMO_GENERAL_CHAT_ENABLED=true"))
+' >/dev/null || demo_fail 'Lima seed convergence test requires the private seed-only server and Cloudflare trust configuration'
+else
+  docker inspect "${SERVER_IDS[0]}" | jq -e '
   .[0].Config.Env as $env
   | ($env | any(. == "TG_CLIENT_ADDR_TRUST=socket"))
     and ($env | any(. == "TG_UPLOADS_DISABLED=false"))
@@ -33,6 +45,7 @@ docker inspect "${SERVER_IDS[0]}" | jq -e '
     and ($env | any(. == "TG_WELCOME_CHANNEL=teagramdemowelcome"))
     and ($env | any(. == "TG_DEMO_GENERAL_CHAT_ENABLED=true"))
 ' >/dev/null || demo_fail 'seed convergence test requires the private seed-only server configuration'
+fi
 
 SEED_SCRIPT="$SCRIPT_DIR/seed-demo.sh"
 OWNER_USERNAME="$DEMO_SEED_OWNER_USERNAME"
@@ -88,9 +101,18 @@ after_generation=$(capture_wipe_generation)
 demo_seed_compose up -d --force-recreate --wait --wait-timeout 120 "$ACTIVE_SERVER"
 mapfile -t RECREATED_SERVER_IDS < <(demo_seed_compose ps --status running -q "$ACTIVE_SERVER")
 ((${#RECREATED_SERVER_IDS[@]} == 1)) || demo_fail 'seed convergence restart requires one running teagramd service'
-docker inspect "${RECREATED_SERVER_IDS[0]}" | jq -e '
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  docker inspect "${RECREATED_SERVER_IDS[0]}" | jq -e '
+  .[0].Config.Env as $env
+  | ($env | any(. == "TG_CLIENT_ADDR_TRUST=cf-connecting-ip"))
+    and ($env | any(. == "TG_CLIENT_ADDR_CF_PROXY_CIDRS=198.18.130.2/32"))
+    and ($env | any(. == "TG_WELCOME_CHANNEL=teagramdemowelcome"))
+' >/dev/null || demo_fail 'seed restart lost the Lima Cloudflare client trust configuration'
+else
+  docker inspect "${RECREATED_SERVER_IDS[0]}" | jq -e '
   .[0].Config.Env | any(. == "TG_WELCOME_CHANNEL=teagramdemowelcome")
 ' >/dev/null || demo_fail 'server restart lost the seeded Welcome channel configuration'
+fi
 after_restart_generation=$(capture_wipe_generation)
 [[ "$after_restart_generation" == "$before_generation" ]] || demo_fail 'server restart changed the stored wipe generation'
 after_restart=$(capture_seed_report)

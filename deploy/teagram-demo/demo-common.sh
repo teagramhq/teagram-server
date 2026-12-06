@@ -759,9 +759,19 @@ demo_prepare_runtime_tmp_dirs() {
   }
 }
 
+demo_prepare_lima_runtime_tmp_dirs() {
+  # shellcheck source=deploy/teagram-demo/lima/prepare-blobs.sh
+  source "$DEMO_SCRIPT_DIR/lima/prepare-blobs.sh"
+  prepare_runtime_dirs
+}
+
 demo_prepare_runtime_tmp_dirs_for_up() {
   [[ "${1:-}" == up ]] || return 0
-  demo_prepare_runtime_tmp_dirs
+  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+    demo_prepare_lima_runtime_tmp_dirs
+  else
+    demo_prepare_runtime_tmp_dirs
+  fi
 }
 
 demo_server_client_config() {
@@ -783,12 +793,18 @@ demo_server_client_config() {
   "$compose_fn" exec -T "$service" /usr/local/bin/teagramd client-config
 }
 
-[[ -f "$DEMO_SCRIPT_DIR/haproxy.cfg" && -f "$DEMO_SCRIPT_DIR/render-haproxy-config.py" &&
-  -f "$DEMO_SCRIPT_DIR/nginx-config/nginx.conf" &&
-  -f "$DEMO_SCRIPT_DIR/nginx-config/common-locations.conf" ]] || {
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  [[ -f "$DEMO_SCRIPT_DIR/nginx-config/lima-nginx.conf" &&
+    -f "$DEMO_SCRIPT_DIR/nginx-config/common-locations.conf" ]] || {
+    demo_fail 'Lima edge configuration source is missing'
+    return 1
+  }
+elif [[ ! -f "$DEMO_SCRIPT_DIR/haproxy.cfg" || ! -f "$DEMO_SCRIPT_DIR/render-haproxy-config.py" ||
+  ! -f "$DEMO_SCRIPT_DIR/nginx-config/nginx.conf" ||
+  ! -f "$DEMO_SCRIPT_DIR/nginx-config/common-locations.conf" ]]; then
   demo_fail 'proxy configuration source is missing'
   return 1
-}
+fi
 
 # shellcheck disable=SC2120 # Tests pass alternate paths; normal callers use defaults.
 demo_prepare_edge_config_permissions() {
@@ -850,10 +866,13 @@ demo_prepare_tailnet_edge_config_permissions() {
   }
 }
 
-TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256=$(
-  sha256sum -- "$DEMO_SCRIPT_DIR/haproxy.cfg" "$DEMO_SCRIPT_DIR/render-haproxy-config.py" |
-    awk '{print $1}' | sha256sum | awk '{print $1}'
-)
+TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256=
+if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then
+  TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256=$(
+    sha256sum -- "$DEMO_SCRIPT_DIR/haproxy.cfg" "$DEMO_SCRIPT_DIR/render-haproxy-config.py" |
+      awk '{print $1}' | sha256sum | awk '{print $1}'
+  )
+fi
 export TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256
 
 demo_migrate_proxy_tmpfs() {
@@ -1397,6 +1416,7 @@ demo_resolve_seed_endpoint() {
 
 demo_active_image_ref() {
   local active_file="$DEMO_ACTIVE_RELEASE_FILE" image_ref
+  local -a lima_image_refs=()
   if [[ -e "$active_file" || -L "$active_file" ]]; then
     if [[ ! -f "$active_file" || -L "$active_file" || "$(stat -c '%u:%a' "$active_file")" != '0:600' ]]; then
       demo_fail 'active release file must be a root-owned mode 0600 file'
@@ -1407,7 +1427,16 @@ demo_active_image_ref() {
       return 1
     fi
   else
-    image_ref=teagramd:local
+    if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+      mapfile -t lima_image_refs < <(sed -n 's/^TEAGRAM_DEMO_IMAGE_REF=//p' "$DEMO_ENV_FILE")
+      ((${#lima_image_refs[@]} == 1)) || {
+        demo_fail 'Lima bootstrap image reference is missing or ambiguous'
+        return 1
+      }
+      image_ref=${lima_image_refs[0]}
+    else
+      image_ref=teagramd:local
+    fi
   fi
   if ! demo_valid_image_ref "$image_ref"; then
     demo_fail 'active release image reference is invalid'

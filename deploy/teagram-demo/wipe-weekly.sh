@@ -4,18 +4,9 @@ umask 077
 
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-demo_weekly_wipe_select_target() {
-  if [[ -n "${DEMO_DEPLOY_TARGET:-}" || -n "${TEAGRAM_DEMO_VARIANT:-}" ]]; then
-    return 0
-  fi
-  local lima_env=${TEAGRAM_DEMO_LIMA_ENV_FILE:-/var/lib/teagram-demo/lima.env}
-  if [[ -e "$lima_env" || -L "$lima_env" ]]; then
-    DEMO_DEPLOY_TARGET=lima
-    export DEMO_DEPLOY_TARGET
-  fi
-}
-
-demo_weekly_wipe_select_target
+# shellcheck source=deploy/teagram-demo/deploy-target.sh
+source "$SCRIPT_DIR/deploy-target.sh"
+demo_select_deploy_target
 # shellcheck source=deploy/teagram-demo/demo-common.sh
 source "$SCRIPT_DIR/demo-common.sh"
 if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
@@ -340,7 +331,11 @@ if [[ "$POSTGRES_TRANSITION_PHASE" != verifying ]]; then
 fi
 demo_prepare_tailnet_client_config
 demo_compose up -d edge
-python3 "$SCRIPT_DIR/smoke.py" "$CLIENT_CONFIG"
+if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  python3 "$SCRIPT_DIR/smoke.py" --lima-compose-config "$TARGET_RENDER" "$CLIENT_CONFIG"
+else
+  python3 "$SCRIPT_DIR/smoke.py" "$CLIENT_CONFIG"
+fi
 demo_compose exec -T "$ACTIVE_SERVER" /usr/local/bin/teagramd client-config > "$TMP_DIR/client-active-after-wipe.json"
 ACTIVE_SPKI=$(jq -er '.mtproto.rsa_spki' "$TMP_DIR/client-active-after-wipe.json")
 [[ "$ACTIVE_SPKI" == "$AFTER_SPKI" ]] || demo_fail 'active server advertises a different RSA identity'

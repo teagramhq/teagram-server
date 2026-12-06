@@ -11,6 +11,7 @@ mkdir -p "$DEMO_DIR/blob-mode" "$DEMO_DIR/nginx-config" "$ACTIVITY_DIR" \
   "$BLOB_DIR" "$TEST_DIR/secrets"
 
 cp "$SCRIPT_DIR/demo-common.sh" "$DEMO_DIR/demo-common.sh"
+cp "$SCRIPT_DIR/deploy-target.sh" "$DEMO_DIR/deploy-target.sh"
 cp "$SCRIPT_DIR/activity-guards.sh" "$DEMO_DIR/activity-guards.sh"
 cp "$SCRIPT_DIR/haproxy.cfg" "$DEMO_DIR/haproxy.cfg"
 cp "$SCRIPT_DIR/render-haproxy-config.py" "$DEMO_DIR/render-haproxy-config.py"
