@@ -290,8 +290,11 @@ func (s *Store) ProfileUpload(ctx context.Context, req ProfileUploadRequest) (re
 	defer func() {
 		if releaseErr := locks.release(); releaseErr != nil {
 			if err == nil {
-				res = ProfileUploadResult{}
-				err = releaseErr
+				class, object, _ := profileOwnerLockKey(req.OwnerID)
+				s.log.Warn("profile upload locks release failed after successful upload",
+					"lock_class", class, "lock_object", object, "owner_id", req.OwnerID,
+					"claim_key", fileAssemblyLockKey(res.File.ID), "client_file_id", req.ClientFileID,
+					"file_id", res.File.ID, "err", releaseErr)
 				return
 			}
 			err = fmt.Errorf("%w; %w", err, releaseErr)
@@ -663,10 +666,11 @@ func (s *Store) profileAllocate(
 	ctx context.Context, conn PoolConn, req ProfileUploadRequest,
 	parts profileParts, claim *fileAssemblyClaim, repoint bool,
 ) (File, error) {
-	tx, err := beginWith(ctx, conn)
+	tx, reservedFileID, unlockFileIDReservation, err := s.beginAssemblyFileAllocation(ctx, conn, claim)
 	if err != nil {
 		return File{}, fmt.Errorf("profile upload: begin allocation: %w", err)
 	}
+	defer unlockFileIDReservation()
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
 	qtx := s.queriesForTx(tx)
@@ -674,12 +678,17 @@ func (s *Store) profileAllocate(
 	if err != nil {
 		return File{}, err
 	}
-	acquired, err := claim.tryAcquire(ctx, file.ID)
-	if err != nil {
-		return File{}, err
+	if reservedFileID != 0 && file.ID != reservedFileID {
+		return File{}, fmt.Errorf("profile upload: reserved id %d but inserted id %d", reservedFileID, file.ID)
 	}
-	if !acquired {
-		return File{}, ErrProfileAssemblyClaimed
+	if reservedFileID == 0 {
+		acquired, err := claim.tryAcquire(ctx, file.ID)
+		if err != nil {
+			return File{}, err
+		}
+		if !acquired {
+			return File{}, ErrProfileAssemblyClaimed
+		}
 	}
 	if repoint {
 		// The receipt exists and its charge is being moved onto a row that
@@ -710,6 +719,7 @@ func (s *Store) profileAllocate(
 	if err = tx.Commit(ctx); err != nil {
 		return File{}, fmt.Errorf("profile upload: commit allocation: %w", err)
 	}
+	unlockFileIDReservation()
 	return file, nil
 }
 
@@ -909,6 +919,7 @@ func profileFileFromRow(r db.ProfileFileForOwnerRow) File {
 // crashed process loses the connection and with it the hold, and a waiting
 // duplicate then finds the receipt its predecessor left.
 type profileOwnerHold struct {
+	conn   PoolConn
 	class  int32
 	obj    int32
 	locker Locker
@@ -921,6 +932,7 @@ type profileOwnerHold struct {
 
 // acquire takes the hold, waiting for a duplicate's in-flight upload.
 func (h *profileOwnerHold) acquire(ctx context.Context, conn PoolConn) error {
+	h.conn = conn
 	if err := h.lockerForUse().SessionLockPair(ctx, conn, h.class, h.obj); err != nil {
 		h.discard = true
 		return fmt.Errorf("profile serialization hold: acquire %d/%d: %w", h.class, h.obj, err)
@@ -931,8 +943,11 @@ func (h *profileOwnerHold) acquire(ctx context.Context, conn PoolConn) error {
 
 // unlock releases the hold on the session that took it. It is the release path's
 // only use of the connection, so the lock cleanup stays in one place.
-func (h *profileOwnerHold) unlock(ctx context.Context, conn *pgx.Conn) (bool, error) {
-	return h.lockerForUse().SessionUnlockPair(ctx, conn, h.class, h.obj)
+func (h *profileOwnerHold) unlock(ctx context.Context) (bool, error) {
+	if h.conn == nil {
+		return false, errors.New("profile serialization hold: pinned connection is nil")
+	}
+	return h.lockerForUse().SessionUnlockPair(ctx, h.conn, h.class, h.obj)
 }
 
 func (h *profileOwnerHold) lockerForUse() Locker {
@@ -988,7 +1003,7 @@ func (l *profileLocks) release() error {
 	claim, hold := l.claim, l.hold
 
 	if claim.discard || hold.discard {
-		if err := discardFileAssemblyConnection(conn); err != nil {
+		if err := discardFileAssemblyConnectionWithLockers(conn, claim.lockerForUse(), hold.lockerForUse()); err != nil {
 			return fmt.Errorf("profile upload locks: discard: %w", err)
 		}
 		return nil
@@ -1001,12 +1016,11 @@ func (l *profileLocks) release() error {
 	unlockCtx, cancel := context.WithTimeout(context.Background(), assemblyClaimUnlockTimeout)
 	defer cancel()
 	outcome := make(chan profileUnlockOutcome, 1)
-	rawConn := conn.Conn()
 	go func() {
 		res := profileUnlockOutcome{}
 		defer func() { outcome <- res }()
 		if claim.held {
-			res.claimReleased, res.err = claim.unlock(unlockCtx, rawConn)
+			res.claimReleased, res.err = claim.unlock(unlockCtx)
 			if res.err != nil {
 				return
 			}
@@ -1014,7 +1028,7 @@ func (l *profileLocks) release() error {
 			res.claimReleased = true
 		}
 		if hold.held {
-			res.holdReleased, res.err = hold.unlock(unlockCtx, rawConn)
+			res.holdReleased, res.err = hold.unlock(unlockCtx)
 		} else {
 			res.holdReleased = true
 		}
@@ -1023,10 +1037,10 @@ func (l *profileLocks) release() error {
 	select {
 	case res := <-outcome:
 		if res.err != nil {
-			if closeErr := discardFileAssemblyConnection(conn); closeErr != nil {
+			if closeErr := discardFileAssemblyConnectionWithLockers(conn, claim.lockerForUse(), hold.lockerForUse()); closeErr != nil {
 				return fmt.Errorf("profile upload locks: unlock: %w; close: %w", res.err, closeErr)
 			}
-			return nil
+			return fmt.Errorf("profile upload locks: unlock: %w", res.err)
 		}
 		if !res.claimReleased || !res.holdReleased {
 			conn.Release()
@@ -1037,10 +1051,10 @@ func (l *profileLocks) release() error {
 	case <-unlockCtx.Done():
 		// Join the unlock before hijacking: pgx cancellation and this select race
 		// at the deadline, and Close must not run concurrently with a query.
-		<-outcome
-		if closeErr := discardFileAssemblyConnection(conn); closeErr != nil {
-			return fmt.Errorf("profile upload locks: unlock timed out: %w; close: %w", unlockCtx.Err(), closeErr)
+		unlockResult := <-outcome
+		if closeErr := discardFileAssemblyConnectionWithLockers(conn, claim.lockerForUse(), hold.lockerForUse()); closeErr != nil {
+			return fmt.Errorf("profile upload locks: unlock timed out: %w; close: %w", errors.Join(unlockCtx.Err(), unlockResult.err), closeErr)
 		}
-		return nil
+		return fmt.Errorf("profile upload locks: unlock timed out: %w", errors.Join(unlockCtx.Err(), unlockResult.err))
 	}
 }

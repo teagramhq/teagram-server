@@ -11,19 +11,23 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	sqlite3 "github.com/ncruces/go-sqlite3"
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
 
@@ -33,6 +37,905 @@ func testKey() []byte {
 		key[i] = byte(i + 1)
 	}
 	return key
+}
+
+func cleanupWriteTx(t *testing.T, tx *Tx) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("rollback write transaction during cleanup: %v", err)
+		}
+	})
+}
+
+func TestWriteGroupWaitsForBatchCommit(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "write-group.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE grouped_writes (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create grouped write table: %v", err)
+	}
+
+	first, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin first write: %v", err)
+	}
+	cleanupWriteTx(t, first)
+	if _, err := first.ExecContext(ctx, `INSERT INTO grouped_writes (id) VALUES (1)`); err != nil {
+		t.Fatalf("write first row: %v", err)
+	}
+
+	secondStarted := make(chan struct{})
+	secondResult := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	go func() {
+		close(secondStarted)
+		tx, err := db.BeginWriteTx(ctx)
+		secondResult <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	<-secondStarted
+	time.Sleep(10 * time.Millisecond)
+
+	firstCommit := make(chan error, 1)
+	go func() { firstCommit <- first.Commit() }()
+	second := <-secondResult
+	if second.err != nil {
+		t.Fatalf("begin second write: %v", second.err)
+	}
+	cleanupWriteTx(t, second.tx)
+	if _, err := second.tx.ExecContext(ctx, `INSERT INTO grouped_writes (id) VALUES (2)`); err != nil {
+		t.Fatalf("write second row: %v", err)
+	}
+
+	var visible int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM grouped_writes`).Scan(&visible); err != nil {
+		t.Fatalf("read before batch commit: %v", err)
+	}
+	if visible != 0 {
+		t.Fatalf("visible rows before the second caller commits = %d, want 0 until the batch COMMIT", visible)
+	}
+
+	if err := second.tx.Commit(); err != nil {
+		t.Fatalf("commit second write: %v", err)
+	}
+	if err := <-firstCommit; err != nil {
+		t.Fatalf("commit first write: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM grouped_writes`).Scan(&visible); err != nil {
+		t.Fatalf("read after batch commit: %v", err)
+	}
+	if visible != 2 {
+		t.Fatalf("visible rows after batch commit = %d, want 2", visible)
+	}
+}
+
+func TestWriteRowsCloseAfterTransactionCommitIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "rows-close-after-commit.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	tx, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin write transaction: %v", err)
+	}
+	cleanupWriteTx(t, tx)
+	rows, err := tx.QueryContext(ctx, `SELECT 1`)
+	if err != nil {
+		t.Fatalf("query from write transaction: %v", err)
+	}
+	if !rows.Next() {
+		t.Fatalf("write transaction query had no row: %v", rows.Err())
+	}
+	if err := tx.Commit(); !errors.Is(err, ErrRowsOpen) {
+		t.Fatalf("commit write transaction with open rows = %v, want ErrRowsOpen", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close rows before transaction commit: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit write transaction after closing rows: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close rows again after transaction commit: %v", err)
+	}
+}
+
+func TestWriteGroupRollsBackOnlyTheFailedCallerSavepoint(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "caller-savepoints.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE grouped_writes (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create grouped write table: %v", err)
+	}
+
+	first, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin first caller: %v", err)
+	}
+	cleanupWriteTx(t, first)
+	if _, err := first.ExecContext(ctx, `INSERT INTO grouped_writes (id) VALUES (1)`); err != nil {
+		t.Fatalf("write first caller: %v", err)
+	}
+
+	beginPending := func() <-chan struct {
+		tx  *Tx
+		err error
+	} {
+		result := make(chan struct {
+			tx  *Tx
+			err error
+		}, 1)
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			tx, err := db.BeginWriteTx(ctx)
+			result <- struct {
+				tx  *Tx
+				err error
+			}{tx: tx, err: err}
+		}()
+		<-started
+		return result
+	}
+	secondResult := beginPending()
+	thirdResult := beginPending()
+	time.Sleep(10 * time.Millisecond)
+	firstCommit := make(chan error, 1)
+	go func() { firstCommit <- first.Commit() }()
+
+	second := <-secondResult
+	if second.err != nil {
+		t.Fatalf("begin second caller: %v", second.err)
+	}
+	cleanupWriteTx(t, second.tx)
+	if _, err := second.tx.ExecContext(ctx, `INSERT INTO grouped_writes (id) VALUES (1)`); err == nil {
+		t.Fatal("second caller's duplicate insert succeeded")
+	}
+	if err := second.tx.Rollback(); err != nil {
+		t.Fatalf("rollback failed caller savepoint: %v", err)
+	}
+
+	third := <-thirdResult
+	if third.err != nil {
+		t.Fatalf("begin third caller: %v", third.err)
+	}
+	cleanupWriteTx(t, third.tx)
+	if _, err := third.tx.ExecContext(ctx, `INSERT INTO grouped_writes (id) VALUES (3)`); err != nil {
+		t.Fatalf("write third caller: %v", err)
+	}
+	thirdCommit := make(chan error, 1)
+	go func() { thirdCommit <- third.tx.Commit() }()
+	if err := <-firstCommit; err != nil {
+		t.Fatalf("commit first caller: %v", err)
+	}
+	if err := <-thirdCommit; err != nil {
+		t.Fatalf("commit third caller: %v", err)
+	}
+
+	rows, err := db.QueryContext(ctx, `SELECT id FROM grouped_writes ORDER BY id`)
+	if err != nil {
+		t.Fatalf("read committed callers: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := rows.Close(); err != nil {
+			t.Errorf("close committed caller rows during cleanup: %v", err)
+		}
+	})
+	var got []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan committed id: %v", err)
+		}
+		got = append(got, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate committed ids: %v", err)
+	}
+	if !reflect.DeepEqual(got, []int64{1, 3}) {
+		t.Fatalf("committed caller rows = %v, want [1 3]", got)
+	}
+}
+
+func TestWriteGroupFailedStatementCommitReturnsFailureAndRollsBackCaller(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "failed-statement-commit.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE failed_statement (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create failed statement table: %v", err)
+	}
+	tx, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin caller: %v", err)
+	}
+	cleanupWriteTx(t, tx)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO failed_statement (id) VALUES (1)`); err != nil {
+		t.Fatalf("insert caller's first row: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO failed_statement (id) VALUES (1)`); err == nil {
+		t.Fatal("duplicate statement unexpectedly succeeded")
+	}
+	if err := tx.Commit(); err == nil {
+		t.Fatal("Commit after a failed statement returned nil")
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM failed_statement`).Scan(&count); err != nil {
+		t.Fatalf("count failed statement rows: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("rows after failed caller commit = %d, want 0", count)
+	}
+}
+
+func TestOuterRollbackFailureDiscardsWriterConnection(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "rollback-failure-discards-connection.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() { closeTestDB(t, db) })
+	if err := db.writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rollbackErr := errors.New("outer rollback failed")
+	connector := &rollbackFailureConnector{rollbackErr: rollbackErr}
+	db.writer = sql.OpenDB(connector)
+	db.writer.SetMaxOpenConns(1)
+	db.serverAdminGuard = false
+
+	ctx := context.Background()
+	first, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin first caller: %v", err)
+	}
+	cleanupWriteTx(t, first)
+	if _, err := first.ExecContext(ctx, "FIRST"); err != nil {
+		t.Fatalf("write first caller: %v", err)
+	}
+
+	secondQueued := make(chan struct{})
+	secondBeginDone := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	secondCtx := WithWriteQueueObserver(ctx, func() { close(secondQueued) })
+	go func() {
+		tx, err := db.BeginWriteTx(secondCtx)
+		secondBeginDone <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	select {
+	case <-secondQueued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second caller was not admitted to the writer queue")
+	}
+
+	var abortedNotifications atomic.Int64
+	firstCommitDone := make(chan error, 1)
+	go func() {
+		firstCommitDone <- first.CommitWithPostCommitHook(ctx, func() {
+			abortedNotifications.Add(1)
+		})
+	}()
+	var second *Tx
+	select {
+	case result := <-secondBeginDone:
+		if result.err != nil {
+			t.Fatalf("begin second caller: %v", result.err)
+		}
+		second = result.tx
+	case <-time.After(5 * time.Second):
+		t.Fatal("second caller did not start after the first savepoint released")
+	}
+	cleanupWriteTx(t, second)
+	if _, err := second.ExecContext(ctx, "FATAL"); !errors.Is(err, sqlite3.IOERR) {
+		t.Fatalf("fatal second statement error = %v, want sqlite IOERR", err)
+	}
+	select {
+	case err := <-firstCommitDone:
+		if !errors.Is(err, sqlite3.IOERR) || !errors.Is(err, rollbackErr) {
+			t.Fatalf("first caller commit error = %v, want IOERR and outer rollback failure", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first caller did not receive the failed group result")
+	}
+	if got := abortedNotifications.Load(); got != 0 {
+		t.Fatalf("aborted group published %d notifications, want 0", got)
+	}
+
+	next, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin write after failed outer rollback: %v", err)
+	}
+	cleanupWriteTx(t, next)
+	if _, err := next.ExecContext(ctx, "NEXT"); err != nil {
+		t.Fatalf("write after failed outer rollback: %v", err)
+	}
+	var recoveredNotifications atomic.Int64
+	if err := next.CommitWithPostCommitHook(ctx, func() { recoveredNotifications.Add(1) }); err != nil {
+		t.Fatalf("commit write after failed outer rollback: %v", err)
+	}
+	if got := recoveredNotifications.Load(); got != 1 {
+		t.Fatalf("next write published %d notifications, want 1", got)
+	}
+	if got := connector.connectionCount(); got < 2 {
+		t.Fatalf("physical writer connections = %d, want a fresh connection after rollback failure", got)
+	}
+}
+
+func TestGroupedRowsCloseReturnsWhenCallerFinishesAfterCloseQueued(t *testing.T) {
+	pool := sql.OpenDB(&rowsCloseErrorConnector{})
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close test pool: %v", err)
+		}
+	})
+	sqlRows, err := pool.QueryContext(context.Background(), `SELECT 1`)
+	if err != nil {
+		t.Fatalf("open test rows: %v", err)
+	}
+	if err := sqlRows.Err(); err != nil {
+		t.Fatalf("read test rows error: %v", err)
+	}
+	group := &groupedWrite{done: make(chan struct{})}
+	tx := &groupedTx{
+		group:    group,
+		commands: make(chan groupedCommand, 1),
+		finished: make(chan struct{}),
+	}
+	rows := &Rows{rows: sqlRows, closeProxy: func(rowsErr error) error { return tx.rowsClosed(sqlRows, rowsErr) }}
+	closeResult := make(chan error, 1)
+	go func() { closeResult <- rows.Close() }()
+	select {
+	case command := <-tx.commands:
+		if command.kind != groupedRowsClosed {
+			t.Fatalf("queued command kind = %d, want groupedRowsClosed", command.kind)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Rows.Close did not queue its writer command")
+	}
+	if err := sqlRows.Close(); err != nil {
+		t.Fatalf("simulate writer closing rows during cancellation: %v", err)
+	}
+	tx.complete(context.Canceled)
+	select {
+	case err := <-closeResult:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Rows.Close after caller completion = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Rows.Close remained blocked after caller completion")
+	}
+}
+
+func TestWriteGroupFatalRowsIterationAbortsReleasedNeighbors(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "fatal-row-iteration.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	if err := db.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	connector := &fatalIterationConnector{}
+	db.writer = sql.OpenDB(connector)
+	db.writer.SetMaxOpenConns(1)
+	db.serverAdminGuard = false
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	first, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin neighbor caller: %v", err)
+	}
+	cleanupWriteTx(t, first)
+	firstHook := make(chan struct{}, 1)
+	firstCommit := make(chan error, 1)
+	secondQueued := make(chan struct{})
+	secondCtx := WithWriteQueueObserver(ctx, func() { close(secondQueued) })
+	secondResult := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	go func() {
+		tx, err := db.BeginWriteTx(secondCtx)
+		secondResult <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	select {
+	case <-secondQueued:
+	case <-time.After(time.Second):
+		t.Fatal("second caller was not admitted to the writer queue")
+	}
+	go func() { firstCommit <- first.CommitWithPostCommitHook(ctx, func() { firstHook <- struct{}{} }) }()
+	second := <-secondResult
+	if second.err != nil {
+		t.Fatalf("begin rows caller: %v", second.err)
+	}
+	cleanupWriteTx(t, second.tx)
+	rows, err := second.tx.QueryContext(ctx, `SELECT fatal_iteration`)
+	if err != nil {
+		t.Fatalf("query fatal iteration rows: %v", err)
+	}
+	if !rows.Next() {
+		t.Fatalf("first row missing: %v", rows.Err())
+	}
+	if rows.Next() {
+		t.Fatal("fatal rows unexpectedly returned a second row")
+	}
+	if !errors.Is(rows.Err(), sqlite3.IOERR) {
+		t.Fatalf("Rows.Err() = %v, want SQLITE_IOERR", rows.Err())
+	}
+	if err := rows.Close(); !errors.Is(err, sqlite3.IOERR) {
+		t.Fatalf("close rows after fatal iteration = %v, want SQLITE_IOERR", err)
+	}
+	select {
+	case err := <-firstCommit:
+		if !errors.Is(err, sqlite3.IOERR) {
+			t.Fatalf("released neighbor commit = %v, want SQLITE_IOERR", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("released neighbor did not finish after fatal row iteration")
+	}
+	select {
+	case <-firstHook:
+		t.Fatal("released neighbor published its post-commit hook after fatal row iteration")
+	default:
+	}
+	if got := connector.commitCount.Load(); got != 0 {
+		t.Fatalf("writer COMMIT count = %d, want 0 after fatal row iteration", got)
+	}
+}
+
+func TestWriteGroupBatchDeadlineBoundsAdmissionWithPendingCallers(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "bounded-batch-admission.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bounded_batch (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create bounded batch table: %v", err)
+	}
+	first, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin first caller: %v", err)
+	}
+	cleanupWriteTx(t, first)
+	if _, err := first.ExecContext(ctx, `INSERT INTO bounded_batch (id) VALUES (1)`); err != nil {
+		t.Fatalf("insert first row: %v", err)
+	}
+	type beginResult struct {
+		tx  *Tx
+		err error
+	}
+	beginQueued := func() (<-chan beginResult, <-chan struct{}) {
+		queued := make(chan struct{})
+		result := make(chan beginResult, 1)
+		queuedCtx := WithWriteQueueObserver(ctx, func() { close(queued) })
+		go func() {
+			tx, err := db.BeginWriteTx(queuedCtx)
+			result <- beginResult{tx: tx, err: err}
+		}()
+		select {
+		case <-queued:
+		case <-time.After(time.Second):
+			t.Fatal("caller was not admitted to the writer queue")
+		}
+		return result, queued
+	}
+	secondResult, _ := beginQueued()
+	firstCommit := make(chan error, 1)
+	go func() { firstCommit <- first.Commit() }()
+	second := <-secondResult
+	if second.err != nil {
+		t.Fatalf("begin second caller: %v", second.err)
+	}
+	cleanupWriteTx(t, second.tx)
+	if _, err := second.tx.ExecContext(ctx, `INSERT INTO bounded_batch (id) VALUES (2)`); err != nil {
+		t.Fatalf("insert second row: %v", err)
+	}
+	thirdResult, _ := beginQueued()
+	// The timer starts at the first RELEASE while the second caller is still
+	// active. Keep later callers queued beyond that deadline before finishing it.
+	time.Sleep(20 * writeBatchDelay)
+	fourthResult, _ := beginQueued()
+	secondCommit := make(chan error, 1)
+	go func() { secondCommit <- second.tx.Commit() }()
+	for _, item := range []struct {
+		name   string
+		result <-chan error
+	}{{name: "first", result: firstCommit}, {name: "second", result: secondCommit}} {
+		select {
+		case err := <-item.result:
+			if err != nil {
+				t.Errorf("commit %s caller: %v", item.name, err)
+			}
+		case <-time.After(time.Second):
+			t.Errorf("%s batch caller did not commit while later callers remained queued", item.name)
+		}
+	}
+	for _, item := range []struct {
+		name   string
+		result <-chan beginResult
+	}{{name: "third", result: thirdResult}, {name: "fourth", result: fourthResult}} {
+		select {
+		case got := <-item.result:
+			if got.err != nil {
+				t.Errorf("begin %s caller after batch deadline: %v", item.name, got.err)
+				continue
+			}
+			cleanupWriteTx(t, got.tx)
+			if err := got.tx.Rollback(); err != nil {
+				t.Errorf("rollback %s caller: %v", item.name, err)
+			}
+		case <-time.After(time.Second):
+			t.Errorf("%s caller did not enter the next batch", item.name)
+		}
+	}
+}
+
+func TestWriteGroupFailedCommitFailsEveryCallerAndPublishesNoCommit(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "failed-group-commit.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	for _, query := range []string{
+		`CREATE TABLE parent (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE child (parent_id INTEGER NOT NULL REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)`,
+		`INSERT INTO parent (id) VALUES (1)`,
+	} {
+		if _, err := db.ExecContext(ctx, query); err != nil {
+			t.Fatalf("prepare deferred constraint fixture: %v", err)
+		}
+	}
+
+	first, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin first caller: %v", err)
+	}
+	cleanupWriteTx(t, first)
+	if _, err := first.ExecContext(ctx, `INSERT INTO child (parent_id) VALUES (99)`); err != nil {
+		t.Fatalf("write deferred invalid row: %v", err)
+	}
+	secondResult := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	secondStarted := make(chan struct{})
+	go func() {
+		close(secondStarted)
+		tx, err := db.BeginWriteTx(ctx)
+		secondResult <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	<-secondStarted
+	time.Sleep(10 * time.Millisecond)
+	firstCommit := make(chan error, 1)
+	go func() { firstCommit <- first.Commit() }()
+	second := <-secondResult
+	if second.err != nil {
+		t.Fatalf("begin second caller: %v", second.err)
+	}
+	cleanupWriteTx(t, second.tx)
+	if _, err := second.tx.ExecContext(ctx, `INSERT INTO child (parent_id) VALUES (1)`); err != nil {
+		t.Fatalf("write second caller row: %v", err)
+	}
+	secondCommit := make(chan error, 1)
+	go func() { secondCommit <- second.tx.Commit() }()
+	if err := <-firstCommit; err == nil {
+		t.Fatal("first caller reported success after the group's COMMIT failed")
+	}
+	if err := <-secondCommit; err == nil {
+		t.Fatal("second caller reported success after the group's COMMIT failed")
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM child`).Scan(&count); err != nil {
+		t.Fatalf("read after failed group: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("rows after failed group = %d, want 0", count)
+	}
+}
+
+func TestWriteClosureRejectsNestedWritePromptly(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "nested-write.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nested_writes (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create nested write table: %v", err)
+	}
+	closureCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	err = db.WithWriteTx(closureCtx, func(writeCtx context.Context, tx *Tx) error {
+		if _, err := tx.ExecContext(writeCtx, `INSERT INTO nested_writes (id) VALUES (1)`); err != nil {
+			return err
+		}
+		nestedErr := db.WithWriteTx(writeCtx, func(context.Context, *Tx) error { return nil })
+		if !errors.Is(nestedErr, ErrNestedWrite) {
+			return fmt.Errorf("nested write error = %w, want %w", nestedErr, ErrNestedWrite)
+		}
+		if _, err := db.ExecContext(writeCtx, `INSERT INTO nested_writes (id) VALUES (2)`); !errors.Is(err, ErrNestedWrite) {
+			return fmt.Errorf("nested DB exec error = %w, want %w", err, ErrNestedWrite)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("complete outer write: %v", err)
+	}
+}
+
+func TestWriteClosureContextIsNoLongerNestedAfterClosureReturns(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "nested-write-context-scope.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nested_write_context_scope (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create nested-write table: %v", err)
+	}
+
+	var closureCtx context.Context
+	if err := db.WithWriteTx(ctx, func(writeCtx context.Context, tx *Tx) error {
+		//nolint:fatcontext // Retaining the closure context verifies its scope closes after return.
+		closureCtx = writeCtx
+		_, err := tx.ExecContext(writeCtx, `INSERT INTO nested_write_context_scope (id) VALUES (1)`)
+		return err
+	}); err != nil {
+		t.Fatalf("complete write closure: %v", err)
+	}
+	if _, err := db.ExecContext(closureCtx, `INSERT INTO nested_write_context_scope (id) VALUES (2)`); err != nil {
+		t.Fatalf("write with the returned closure context: %v", err)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM nested_write_context_scope`).Scan(&count); err != nil {
+		t.Fatalf("count nested-write rows: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("nested-write rows = %d, want 2", count)
+	}
+}
+
+func TestWithWriteTxRollsBackWhenClosureLeavesRowsOpen(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "write-closure-open-rows.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	err = db.WithWriteTx(ctx, func(writeCtx context.Context, tx *Tx) error {
+		cleanupWriteTx(t, tx)
+		rows, err := tx.QueryContext(writeCtx, `SELECT 1 UNION ALL SELECT 2`)
+		if err != nil {
+			return fmt.Errorf("query in write closure: %w", err)
+		}
+		if !rows.Next() {
+			return fmt.Errorf("first row missing: %w", rows.Err())
+		}
+		return nil
+	})
+	if !errors.Is(err, ErrRowsOpen) {
+		t.Fatalf("WithWriteTx with open rows = %v, want ErrRowsOpen", err)
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		tx, err := db.BeginWriteTx(context.Background())
+		if err == nil {
+			err = tx.Commit()
+		}
+		secondDone <- err
+	}()
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second write transaction: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second write transaction did not commit within one second")
+	}
+}
+
+func TestWriteCommandDuringOpenRowsReturnsErrorWithoutTruncatingRows(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "write-with-open-rows.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	tx, err := db.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin write transaction: %v", err)
+	}
+	cleanupWriteTx(t, tx)
+	rows, err := tx.QueryContext(ctx, `SELECT 1 UNION ALL SELECT 2`)
+	if err != nil {
+		t.Fatalf("query rows: %v", err)
+	}
+	if !rows.Next() {
+		t.Fatalf("first row missing: %v", rows.Err())
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE should_not_run (id INTEGER)`); err == nil {
+		t.Fatal("ExecContext during open rows succeeded")
+	}
+	if err := tx.Commit(); !errors.Is(err, ErrRowsOpen) {
+		t.Fatalf("Commit during open rows = %v, want ErrRowsOpen", err)
+	}
+	if !rows.Next() {
+		t.Fatalf("second row was truncated by rejected write command: %v", rows.Err())
+	}
+	if rows.Next() {
+		t.Fatal("query returned more than two rows")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read query rows: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close query rows: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit after rows closed: %v", err)
+	}
+}
+
+func TestWriteClosuresAllowConcurrentWritesWithSharedBackgroundContext(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "concurrent-shared-context-writes.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE shared_context_writes (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create shared context table: %v", err)
+	}
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(release)
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- db.WithWriteTx(ctx, func(writeCtx context.Context, tx *Tx) error {
+			if _, err := tx.ExecContext(writeCtx, `INSERT INTO shared_context_writes (id) VALUES (1)`); err != nil {
+				return err
+			}
+			close(firstStarted)
+			<-releaseFirst
+			return nil
+		})
+	}()
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first write closure did not start")
+	}
+
+	secondAttempted := make(chan struct{})
+	secondDone := make(chan error, 1)
+	go func() {
+		close(secondAttempted)
+		secondDone <- db.WithWriteTx(ctx, func(writeCtx context.Context, tx *Tx) error {
+			_, err := tx.ExecContext(writeCtx, `INSERT INTO shared_context_writes (id) VALUES (2)`)
+			return err
+		})
+	}()
+	<-secondAttempted
+	var secondErr error
+	completedEarly := false
+	select {
+	case secondErr = <-secondDone:
+		completedEarly = true
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-firstDone:
+		if err != nil {
+			t.Fatalf("complete first write closure: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first write closure did not finish")
+	}
+	if completedEarly {
+		if errors.Is(secondErr, ErrNestedWrite) {
+			t.Fatalf("independent write sharing context.Background() was rejected as nested: %v", secondErr)
+		}
+		t.Fatalf("second write returned before the first closure finished: %v", secondErr)
+	}
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("complete second write closure: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second write closure did not commit")
+	}
+
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM shared_context_writes`).Scan(&count); err != nil {
+		t.Fatalf("count shared context writes: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("shared context write count = %d, want 2", count)
+	}
 }
 
 func TestOpenRejectsMissingOrWrongLengthKey(t *testing.T) {
@@ -95,6 +998,7 @@ func TestSQLiteArgsEncodeArrayJSONAndPostgresTimestamps(t *testing.T) {
 		[]int64{},
 		[]int16{1, 2},
 		[]string{"first", "second"},
+		[]string(nil),
 		[]bool{true, false},
 		[][]byte{{0x01, 0x02}, {0xff}},
 		pgtype.Timestamptz{Time: when, Valid: true},
@@ -110,6 +1014,7 @@ func TestSQLiteArgsEncodeArrayJSONAndPostgresTimestamps(t *testing.T) {
 		`[]`,
 		`[1,2]`,
 		`["first","second"]`,
+		nil,
 		`[true,false]`,
 		`["AQI=","/w=="]`,
 		when.UnixMicro(),
@@ -1320,6 +2225,287 @@ func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
 	}
 }
 
+func TestGroupedTxRollbackReturnsWhenCancellationFinishesCaller(t *testing.T) {
+	group := &groupedWrite{done: make(chan struct{})}
+	defer close(group.done)
+	tx := &groupedTx{
+		group:    group,
+		commands: make(chan groupedCommand, 1),
+		finished: make(chan struct{}),
+	}
+
+	rollbackResult := make(chan error, 1)
+	go func() { rollbackResult <- tx.rollback() }()
+	select {
+	case command := <-tx.commands:
+		if command.kind != groupedRollback {
+			t.Fatalf("rollback command kind = %d, want groupedRollback", command.kind)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rollback command was not enqueued")
+	}
+
+	// The writer's cancellation handler completes the active caller before it
+	// can consume the already-enqueued rollback command.
+	tx.complete(context.Canceled)
+	select {
+	case err := <-rollbackResult:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("rollback after cancellation = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rollback did not return after cancellation finished the caller")
+	}
+}
+
+func TestQueuedRequestAfterSuccessfulRollbackReturnsErrTxDone(t *testing.T) {
+	group := &groupedWrite{done: make(chan struct{})}
+	defer close(group.done)
+	tx := &groupedTx{
+		group:    group,
+		commands: make(chan groupedCommand, 1),
+		finished: make(chan struct{}),
+	}
+
+	statementDone := make(chan error, 1)
+	go func() {
+		_, err := tx.exec(context.Background(), "QUEUED_EXEC")
+		statementDone <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for len(tx.commands) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("statement was not queued")
+		}
+		runtime.Gosched()
+	}
+
+	// A successful rollback completes the transaction with nil while this
+	// caller's independent statement is still queued.
+	tx.complete(nil)
+	select {
+	case err := <-statementDone:
+		if !errors.Is(err, sql.ErrTxDone) {
+			t.Fatalf("queued statement error = %v, want sql.ErrTxDone", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued statement remained blocked after rollback")
+	}
+}
+
+func TestStatementAndCommitWaitersShareTerminalError(t *testing.T) {
+	terminalErr := errors.New("injected group failure")
+	group := &groupedWrite{done: make(chan struct{})}
+	defer close(group.done)
+	tx := &groupedTx{
+		group:    group,
+		commands: make(chan groupedCommand, 2),
+		finished: make(chan struct{}),
+	}
+
+	statementDone := make(chan error, 1)
+	go func() {
+		_, err := tx.exec(context.Background(), "QUEUED_EXEC")
+		statementDone <- err
+	}()
+	waitForGroupedCommandCount(t, tx, 1)
+
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- tx.commit(context.Background(), nil) }()
+	waitForGroupedCommandCount(t, tx, 2)
+
+	// A batch abort completes the tx once, but both queued callers need the
+	// same saved terminal failure rather than competing for a one-shot value.
+	tx.complete(terminalErr)
+	for name, result := range map[string]<-chan error{
+		"statement": statementDone,
+		"commit":    commitDone,
+	} {
+		select {
+		case err := <-result:
+			if !errors.Is(err, terminalErr) {
+				t.Errorf("%s error = %v, want injected terminal failure %v", name, err, terminalErr)
+			}
+		case <-time.After(time.Second):
+			t.Errorf("%s waiter did not return after transaction completion", name)
+		}
+	}
+}
+
+func TestCanceledBeginWriteTxLogsSavepointRollbackFailure(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "canceled-begin-rollback-error.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() { closeTestDB(t, h) })
+	if err := h.writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rollbackErr := errors.New("savepoint rollback failed")
+	savepointStarted := make(chan struct{})
+	releaseSavepoint := make(chan struct{})
+	var releaseSavepointOnce sync.Once
+	releaseSavepointDriver := func() { releaseSavepointOnce.Do(func() { close(releaseSavepoint) }) }
+	defer releaseSavepointDriver()
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	close(releaseRollback)
+	h.writer = sql.OpenDB(&blockingExecConnector{
+		blocks: map[string]blockingExec{
+			"SAVEPOINT STORE_WRITE_1":   {started: savepointStarted, release: releaseSavepoint},
+			"ROLLBACK TO STORE_WRITE_1": {started: rollbackStarted, release: releaseRollback, execErr: rollbackErr},
+		},
+	})
+	h.writer.SetMaxOpenConns(1)
+	h.serverAdminGuard = false
+
+	originalLogger := slog.Default()
+	logRecords := make(chan slog.Record, 16)
+	slog.SetDefault(slog.New(recordChannelHandler{records: logRecords}))
+	defer slog.SetDefault(originalLogger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	beginDone := make(chan error, 1)
+	go func() {
+		_, err := h.BeginWriteTx(ctx)
+		beginDone <- err
+	}()
+	select {
+	case <-savepointStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("begin did not reach the blocked savepoint")
+	}
+
+	cancel()
+	select {
+	case err := <-beginDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("BeginWriteTx error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("BeginWriteTx did not return after cancellation")
+	}
+	releaseSavepointDriver()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellation cleanup did not reach savepoint rollback")
+	}
+
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case record := <-logRecords:
+			if record.Message != "sqlite: write group cancellation cleanup failed" {
+				continue
+			}
+			var loggedErr error
+			var hasErrorAttr bool
+			record.Attrs(func(attr slog.Attr) bool {
+				if attr.Key == "err" {
+					loggedErr, hasErrorAttr = attr.Value.Any().(error)
+				}
+				return true
+			})
+			if !hasErrorAttr {
+				t.Fatal("cleanup log has no error attribute")
+			}
+			if !errors.Is(loggedErr, rollbackErr) {
+				t.Fatalf("logged cleanup error = %v, want %v", loggedErr, rollbackErr)
+			}
+			return
+		case <-deadline:
+			t.Fatal("savepoint rollback failure after BeginWriteTx returned was not logged")
+		}
+	}
+}
+
+func TestWriterShutdownLogsRollbackFailure(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "shutdown-rollback-error.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() { closeTestDB(t, h) })
+	if err := h.writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rollbackErr := errors.New("outer rollback failed")
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	var releaseRollbackOnce sync.Once
+	releaseRollbackDriver := func() { releaseRollbackOnce.Do(func() { close(releaseRollback) }) }
+	defer releaseRollbackDriver()
+	h.writer = sql.OpenDB(&blockingExecConnector{
+		blocks: map[string]blockingExec{
+			"ROLLBACK": {started: rollbackStarted, release: releaseRollback, execErr: rollbackErr},
+		},
+	})
+	h.writer.SetMaxOpenConns(1)
+	h.serverAdminGuard = false
+
+	tx, err := h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin caller: %v", err)
+	}
+	cleanupWriteTx(t, tx)
+
+	originalLogger := slog.Default()
+	logRecords := make(chan slog.Record, 16)
+	slog.SetDefault(slog.New(recordChannelHandler{records: logRecords}))
+	defer slog.SetDefault(originalLogger)
+
+	groupCloseDone := make(chan struct{})
+	go func() {
+		h.writerGroup.close()
+		close(groupCloseDone)
+	}()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer shutdown did not reach outer rollback")
+	}
+	releaseRollbackDriver()
+	select {
+	case <-groupCloseDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer shutdown remained blocked after rollback failure")
+	}
+
+	var shutdownCleanupLogged bool
+	deadline := time.After(time.Second)
+	for !shutdownCleanupLogged {
+		select {
+		case record := <-logRecords:
+			if record.Message != "sqlite: write group shutdown cleanup failed" {
+				continue
+			}
+			var loggedErr error
+			var hasErrorAttr bool
+			record.Attrs(func(attr slog.Attr) bool {
+				if attr.Key == "err" {
+					loggedErr, hasErrorAttr = attr.Value.Any().(error)
+				}
+				return true
+			})
+			if !hasErrorAttr {
+				t.Fatal("shutdown log has no error attribute")
+			}
+			if !errors.Is(loggedErr, rollbackErr) {
+				t.Fatalf("logged shutdown cleanup error = %v, want %v", loggedErr, rollbackErr)
+			}
+			shutdownCleanupLogged = true
+		case <-deadline:
+			t.Fatal("outer rollback failure during shutdown was not logged")
+		}
+	}
+	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		t.Fatalf("rollback after writer shutdown: %v", err)
+	}
+}
+
 func TestContextRollbackErrorSurvivesConcurrentFinish(t *testing.T) {
 	rollbackErr := errors.New("driver rollback failed")
 	rollbackStarted := make(chan struct{})
@@ -1341,7 +2527,7 @@ func TestContextRollbackErrorSurvivesConcurrentFinish(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := &DB{writer: pool, reader: pool}
-	tx := &Tx{tx: sqlTx, ctx: ctx, recordError: db.recordResourceError}
+	tx := &Tx{backend: &sqlTxBackend{tx: sqlTx}, ctx: ctx, recordError: db.recordResourceError}
 
 	cancel()
 	rollbackDone := make(chan struct{})
@@ -1407,8 +2593,8 @@ func TestCanceledCommitRecordsOwnedRollbackErrorBeforeUnlock(t *testing.T) {
 	var tx *Tx
 	rollbackRecordedWhileLocked := make(chan bool, 1)
 	tx = &Tx{
-		tx:  sqlTx,
-		ctx: ctx,
+		backend: &sqlTxBackend{tx: sqlTx},
+		ctx:     ctx,
 		recordError: func(err error) {
 			if errors.Is(err, rollbackErr) {
 				if tx.contextMu.TryLock() {
@@ -1462,7 +2648,6 @@ func TestCanceledBeginWriteTxDoesNotWaitForOccupiedWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitCount := h.writer.Stats().WaitCount
 	ctx, cancel := context.WithCancel(context.Background())
 	type beginResult struct {
 		tx  *Tx
@@ -1491,7 +2676,15 @@ func TestCanceledBeginWriteTxDoesNotWaitForOccupiedWriter(t *testing.T) {
 		}
 	}()
 
-	waitForPoolWaitCount(t, h.writer, waitCount+1)
+	select {
+	case result := <-beginDone:
+		beginResultRead = true
+		if result.tx != nil {
+			rollbackTestTx(t, result.tx)
+		}
+		t.Fatalf("second BeginWriteTx returned while the active writer was occupied: %v", result.err)
+	case <-time.After(100 * time.Millisecond):
+	}
 	cancel()
 	var result beginResult
 	select {
@@ -1525,6 +2718,303 @@ func TestCanceledBeginWriteTxDoesNotWaitForOccupiedWriter(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close() remained blocked after the original transaction was released")
+	}
+}
+
+func TestCanceledSeparateCommitContextReleasesWriter(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "canceled-commit-context.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestDB(t, h)
+	if err := h.writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	blockStarted := make(chan struct{})
+	releaseBlock := make(chan struct{})
+	connector := &blockingExecConnector{blockQuery: "BLOCK", execStarted: blockStarted, releaseExec: releaseBlock}
+	h.writer = sql.OpenDB(connector)
+	h.writer.SetMaxOpenConns(1)
+	h.serverAdminGuard = false
+
+	var releaseOnce sync.Once
+	releaseDriverBlock := func() {
+		releaseOnce.Do(func() { close(releaseBlock) })
+	}
+	var tx *Tx
+	defer func() {
+		releaseDriverBlock()
+		if tx != nil {
+			if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+				t.Errorf("rollback transaction after test failure: %v", err)
+			}
+		}
+	}()
+
+	tx, err = h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockDone := make(chan error, 1)
+	go func() {
+		_, err := tx.ExecContext(context.Background(), "BLOCK")
+		blockDone <- err
+	}()
+	select {
+	case <-blockStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocking writer command did not start")
+	}
+	backend, ok := tx.backend.(groupedTxBackend)
+	if !ok {
+		t.Fatal("write transaction is not using the grouped backend")
+	}
+	group := backend.tx
+	for range cap(group.commands) {
+		group.commands <- groupedCommand{
+			kind: groupedExec, ctx: context.Background(), query: "NOOP", result: make(chan groupedResult, 1),
+		}
+	}
+
+	commitCtx, cancelCommit := context.WithCancel(context.Background())
+	cancelCommit()
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- tx.CommitWithPostCommitHook(commitCtx, nil) }()
+	select {
+	case err := <-commitDone:
+		t.Fatalf("CommitWithPostCommitHook returned before the blocked writer could cancel the caller: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	releaseDriverBlock()
+	select {
+	case err := <-blockDone:
+		if err != nil {
+			t.Fatalf("blocked writer command after release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked writer command remained blocked after release")
+	}
+	select {
+	case err := <-commitDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("CommitWithPostCommitHook error = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled commit remained blocked after writer release")
+	}
+
+	nextCtx, cancelNext := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelNext()
+	next, err := h.BeginWriteTx(nextCtx)
+	if err != nil {
+		t.Fatalf("begin later write after canceled commit: %v", err)
+	}
+	if _, err := next.ExecContext(nextCtx, "NOOP"); err != nil {
+		t.Fatalf("execute later write after canceled commit: %v", err)
+	}
+	if err := next.Commit(); err != nil {
+		t.Fatalf("commit later write after canceled commit: %v", err)
+	}
+}
+
+func TestCanceledActiveStatementOnlyRollsBackItsCaller(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "canceled-active-statement.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeTestDB(t, h) })
+	if err := h.writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	firstBlockStarted := make(chan struct{})
+	firstRelease := make(chan struct{})
+	secondBlockStarted := make(chan struct{})
+	secondRelease := make(chan struct{})
+	var releaseFirstOnce, releaseSecondOnce sync.Once
+	releaseFirst := func() { releaseFirstOnce.Do(func() { close(firstRelease) }) }
+	releaseSecond := func() { releaseSecondOnce.Do(func() { close(secondRelease) }) }
+	defer releaseFirst()
+	defer releaseSecond()
+	connector := &blockingExecConnector{
+		blocks: map[string]blockingExec{
+			"BLOCK_FIRST":  {started: firstBlockStarted, release: firstRelease},
+			"BLOCK_SECOND": {started: secondBlockStarted, release: secondRelease, cancelErr: sqlite3.INTERRUPT},
+		},
+	}
+	h.writer = sql.OpenDB(connector)
+	h.writer.SetMaxOpenConns(1)
+	h.serverAdminGuard = false
+
+	first, err := h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin first caller: %v", err)
+	}
+	cleanupWriteTx(t, first)
+	firstExecDone := make(chan error, 1)
+	go func() {
+		_, err := first.ExecContext(context.Background(), "BLOCK_FIRST")
+		firstExecDone <- err
+	}()
+	select {
+	case <-firstBlockStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first caller did not reach the blocking driver")
+	}
+
+	secondStarted := make(chan struct{})
+	secondResult := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	secondResultRead := false
+	t.Cleanup(func() {
+		releaseFirst()
+		releaseSecond()
+		if err := first.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("rollback first caller during cleanup: %v", err)
+		}
+		h.writerGroup.close()
+		if !secondResultRead {
+			select {
+			case result := <-secondResult:
+				if result.tx != nil {
+					if err := result.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+						t.Errorf("rollback second caller during cleanup: %v", err)
+					}
+				}
+			case <-time.After(time.Second):
+				t.Error("second begin did not finish during cleanup")
+			}
+		}
+	})
+	go func() {
+		tx, err := h.BeginWriteTx(context.Background())
+		secondStarted <- struct{}{}
+		secondResult <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	waitForQueuedWriteCount(t, h.writerGroup, 1)
+	thirdResult := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	thirdResultRead := false
+	t.Cleanup(func() {
+		if !thirdResultRead {
+			select {
+			case result := <-thirdResult:
+				if result.tx != nil {
+					if err := result.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+						t.Errorf("rollback third caller during cleanup: %v", err)
+					}
+				}
+			case <-time.After(time.Second):
+				t.Error("third begin did not finish during cleanup")
+			}
+		}
+	})
+	go func() {
+		tx, err := h.BeginWriteTx(context.Background())
+		thirdResult <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	waitForQueuedWriteCount(t, h.writerGroup, 2)
+	releaseFirst()
+	if err := <-firstExecDone; err != nil {
+		t.Fatalf("first caller blocking statement: %v", err)
+	}
+	firstCommit := make(chan error, 1)
+	go func() { firstCommit <- first.Commit() }()
+	<-secondStarted
+	second := <-secondResult
+	secondResultRead = true
+	if second.err != nil {
+		t.Fatalf("begin second caller: %v", second.err)
+	}
+	cleanupWriteTx(t, second.tx)
+
+	statementCtx, cancelStatement := context.WithCancel(context.Background())
+	statementDone := make(chan error, 1)
+	go func() {
+		_, err := second.tx.ExecContext(statementCtx, "BLOCK_SECOND")
+		statementDone <- err
+	}()
+	select {
+	case <-secondBlockStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("active statement did not reach the blocking driver")
+	}
+	cancelStatement()
+	select {
+	case err := <-statementDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("active statement error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled active statement did not return promptly")
+	}
+	releaseSecond()
+	third := <-thirdResult
+	thirdResultRead = true
+	if third.err != nil {
+		t.Fatalf("begin third caller after active cancellation: %v", third.err)
+	}
+	cleanupWriteTx(t, third.tx)
+	if _, err := third.tx.ExecContext(context.Background(), "THIRD"); err != nil {
+		t.Fatalf("write third caller: %v", err)
+	}
+	thirdCommit := make(chan error, 1)
+	go func() { thirdCommit <- third.tx.Commit() }()
+	if err := <-firstCommit; err != nil {
+		t.Fatalf("first caller after sibling cancellation: %v", err)
+	}
+	if err := <-thirdCommit; err != nil {
+		t.Fatalf("third caller after sibling cancellation: %v", err)
+	}
+
+	connector.mu.Lock()
+	queries := append([]string(nil), connector.queries...)
+	connector.mu.Unlock()
+	commits, rollbacks := 0, 0
+	for _, query := range queries {
+		if strings.EqualFold(strings.TrimSpace(query), "COMMIT") {
+			commits++
+		}
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "ROLLBACK TO ") {
+			rollbacks++
+		}
+	}
+	if commits != 1 || rollbacks != 1 {
+		t.Fatalf("writer commands have COMMIT=%d, ROLLBACK TO=%d; want one batch commit and one caller rollback: %v", commits, rollbacks, queries)
+	}
+}
+
+func waitForQueuedWriteCount(t *testing.T, group *groupedWrite, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(group.queue) < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("queued writes = %d, want at least %d", len(group.queue), want)
+		}
+		runtime.Gosched()
+	}
+}
+
+func waitForGroupedCommandCount(t *testing.T, tx *groupedTx, want int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for len(tx.commands) < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("queued transaction commands = %d, want at least %d", len(tx.commands), want)
+		}
+		runtime.Gosched()
 	}
 }
 
@@ -1601,7 +3091,7 @@ func TestCloseKeepsProcessLockDuringCanceledCommit(t *testing.T) {
 	releaseDriverCommit()
 	select {
 	case err := <-commitDone:
-		if err != nil {
+		if err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatalf("Commit() after releasing driver: %v", err)
 		}
 	case <-time.After(5 * time.Second):
@@ -2397,21 +3887,6 @@ func closeTestDB(t *testing.T, h *DB) {
 	}
 }
 
-func waitForPoolWaitCount(t *testing.T, pool *sql.DB, waitCount int64) {
-	t.Helper()
-	timer := time.NewTimer(5 * time.Second)
-	ticker := time.NewTicker(time.Millisecond)
-	defer timer.Stop()
-	defer ticker.Stop()
-	for pool.Stats().WaitCount < waitCount {
-		select {
-		case <-ticker.C:
-		case <-timer.C:
-			t.Fatalf("SQL pool WaitCount remained below %d", waitCount)
-		}
-	}
-}
-
 func assertSecondProcessOpenFails(t *testing.T, path string) {
 	t.Helper()
 	command := os.Args[0]
@@ -2435,6 +3910,191 @@ func assertSecondProcessOpenFails(t *testing.T, path string) {
 type blockingCommitConnector struct {
 	commitStarted chan<- struct{}
 	releaseCommit <-chan struct{}
+}
+
+type blockingExecConnector struct {
+	blockQuery  string
+	execStarted chan<- struct{}
+	releaseExec <-chan struct{}
+	cancelErr   error
+	blocks      map[string]blockingExec
+	mu          sync.Mutex
+	queries     []string
+}
+
+type blockingExec struct {
+	started   chan<- struct{}
+	release   <-chan struct{}
+	cancelErr error
+	execErr   error
+}
+
+type recordChannelHandler struct {
+	records chan<- slog.Record
+}
+
+func (handler recordChannelHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (handler recordChannelHandler) Handle(_ context.Context, record slog.Record) error {
+	select {
+	case handler.records <- record.Clone():
+	default:
+	}
+	return nil
+}
+
+func (handler recordChannelHandler) WithAttrs([]slog.Attr) slog.Handler { return handler }
+
+func (handler recordChannelHandler) WithGroup(string) slog.Handler { return handler }
+
+func (connector *blockingExecConnector) Connect(context.Context) (driver.Conn, error) {
+	return &blockingExecConn{connector: connector}, nil
+}
+
+func (connector *blockingExecConnector) Driver() driver.Driver {
+	return connector
+}
+
+func (connector *blockingExecConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+type blockingExecConn struct {
+	connector *blockingExecConnector
+}
+
+func (conn *blockingExecConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (conn *blockingExecConn) Close() error {
+	return nil
+}
+
+func (conn *blockingExecConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("transaction API is not supported")
+}
+
+func (conn *blockingExecConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	queryKey := strings.ToUpper(strings.TrimSpace(query))
+	conn.connector.mu.Lock()
+	conn.connector.queries = append(conn.connector.queries, query)
+	block, hasBlock := conn.connector.blocks[queryKey]
+	conn.connector.mu.Unlock()
+	if hasBlock {
+		close(block.started)
+		select {
+		case <-block.release:
+			if block.execErr != nil {
+				return nil, block.execErr
+			}
+		case <-ctx.Done():
+			if block.cancelErr != nil {
+				return nil, block.cancelErr
+			}
+			return nil, ctx.Err()
+		}
+	} else if strings.EqualFold(strings.TrimSpace(query), conn.connector.blockQuery) {
+		close(conn.connector.execStarted)
+		select {
+		case <-conn.connector.releaseExec:
+		case <-ctx.Done():
+			if conn.connector.cancelErr != nil {
+				return nil, conn.connector.cancelErr
+			}
+			return nil, ctx.Err()
+		}
+	}
+	return driver.RowsAffected(1), nil
+}
+
+type rollbackFailureConnector struct {
+	mu             sync.Mutex
+	conns          []*rollbackFailureConn
+	rollbackErr    error
+	rollbackFailed bool
+}
+
+func (connector *rollbackFailureConnector) Connect(context.Context) (driver.Conn, error) {
+	connector.mu.Lock()
+	conn := &rollbackFailureConn{connector: connector, id: len(connector.conns) + 1}
+	connector.conns = append(connector.conns, conn)
+	connector.mu.Unlock()
+	return conn, nil
+}
+
+func (connector *rollbackFailureConnector) Driver() driver.Driver { return connector }
+
+func (connector *rollbackFailureConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+func (connector *rollbackFailureConnector) connectionCount() int {
+	connector.mu.Lock()
+	defer connector.mu.Unlock()
+	return len(connector.conns)
+}
+
+type rollbackFailureConn struct {
+	connector *rollbackFailureConnector
+	id        int
+	mu        sync.Mutex
+	txOpen    bool
+	closed    bool
+}
+
+func (*rollbackFailureConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (conn *rollbackFailureConn) Close() error {
+	conn.mu.Lock()
+	conn.closed = true
+	conn.txOpen = false
+	conn.mu.Unlock()
+	return nil
+}
+
+func (*rollbackFailureConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("transaction API is not supported")
+}
+
+func (conn *rollbackFailureConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if conn.closed {
+		return nil, driver.ErrBadConn
+	}
+	switch normalized := strings.ToUpper(strings.TrimSpace(query)); {
+	case normalized == "BEGIN IMMEDIATE":
+		if conn.txOpen {
+			return nil, errors.New("transaction is already open")
+		}
+		conn.txOpen = true
+	case normalized == "COMMIT":
+		if !conn.txOpen {
+			return nil, errors.New("no transaction is open")
+		}
+		conn.txOpen = false
+	case normalized == "ROLLBACK":
+		if conn.id == 1 {
+			conn.connector.mu.Lock()
+			failRollback := !conn.connector.rollbackFailed
+			conn.connector.rollbackFailed = true
+			conn.connector.mu.Unlock()
+			if failRollback {
+				return nil, conn.connector.rollbackErr
+			}
+		}
+		conn.txOpen = false
+	case normalized == "FATAL":
+		return nil, sqlite3.IOERR
+	case strings.HasPrefix(normalized, "SAVEPOINT "), strings.HasPrefix(normalized, "RELEASE "), strings.HasPrefix(normalized, "ROLLBACK TO "):
+		if !conn.txOpen {
+			return nil, errors.New("savepoint command has no open transaction")
+		}
+	}
+	return driver.RowsAffected(1), nil
 }
 
 type rowsCloseErrorConnector struct {
@@ -2492,6 +4152,66 @@ type rowsCloseErrorRows struct {
 	yielded  bool
 }
 
+type fatalIterationConnector struct {
+	commitCount atomic.Int64
+}
+
+func (connector *fatalIterationConnector) Connect(context.Context) (driver.Conn, error) {
+	return &fatalIterationConn{connector: connector}, nil
+}
+
+func (connector *fatalIterationConnector) Driver() driver.Driver { return connector }
+
+func (connector *fatalIterationConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+type fatalIterationConn struct {
+	connector *fatalIterationConnector
+}
+
+func (*fatalIterationConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (*fatalIterationConn) Close() error { return nil }
+
+func (conn *fatalIterationConn) Begin() (driver.Tx, error) {
+	return rowsCloseErrorTx{}, nil
+}
+
+func (conn *fatalIterationConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return rowsCloseErrorTx{}, nil
+}
+
+func (conn *fatalIterationConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.EqualFold(strings.TrimSpace(query), "COMMIT") {
+		conn.connector.commitCount.Add(1)
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (*fatalIterationConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return &fatalIterationRows{}, nil
+}
+
+type fatalIterationRows struct {
+	yielded bool
+}
+
+func (*fatalIterationRows) Columns() []string { return []string{"id"} }
+
+func (*fatalIterationRows) Close() error { return nil }
+
+func (rows *fatalIterationRows) Next(dest []driver.Value) error {
+	if rows.yielded {
+		return sqlite3.IOERR
+	}
+	dest[0] = int64(1)
+	rows.yielded = true
+	return nil
+}
+
 func (rows *rowsCloseErrorRows) Columns() []string {
 	return []string{"id"}
 }
@@ -2534,25 +4254,19 @@ func (conn *blockingCommitConn) Close() error {
 }
 
 func (conn *blockingCommitConn) Begin() (driver.Tx, error) {
-	return conn.BeginTx(context.Background(), driver.TxOptions{})
+	return nil, errors.New("transaction API is not supported")
 }
 
-func (conn *blockingCommitConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	return &blockingCommitTx{connector: conn.connector}, nil
-}
-
-type blockingCommitTx struct {
-	connector *blockingCommitConnector
-}
-
-func (tx *blockingCommitTx) Commit() error {
-	close(tx.connector.commitStarted)
-	<-tx.connector.releaseCommit
-	return nil
-}
-
-func (tx *blockingCommitTx) Rollback() error {
-	return nil
+func (conn *blockingCommitConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.EqualFold(strings.TrimSpace(query), "COMMIT") {
+		close(conn.connector.commitStarted)
+		select {
+		case <-conn.connector.releaseCommit:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return driver.RowsAffected(0), nil
 }
 
 type failingRollbackConnector struct {

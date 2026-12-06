@@ -5,9 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+
+	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
 // Locker is the store-owned boundary for transaction and session advisory locks.
+// Implementations without a database transaction lock primitive serialize
+// transaction locks through their single writer; their try-lock methods still
+// report keyed contention.
 type Locker interface {
 	XactLock(context.Context, Tx, int64) error
 	TryXactLock(context.Context, Tx, int64) (bool, error)
@@ -22,6 +27,9 @@ type Locker interface {
 	SessionUnlock(context.Context, DBTX, int64) (bool, error)
 	SessionLockPair(context.Context, DBTX, int32, int32) error
 	SessionUnlockPair(context.Context, DBTX, int32, int32) (bool, error)
+	ReleaseSessionLocks(DBTX) error
+	ReleaseTransactionLocks(Tx) error
+	SessionLocksBeforeWrite() bool
 }
 
 // Notification is the channel and payload delivered by a Notifier transport.
@@ -96,26 +104,42 @@ func (tx *notifyingTx) bufferNotification(channel, payload string) error {
 }
 
 func (tx *notifyingTx) Commit(ctx context.Context) error {
-	if err := tx.Tx.Commit(ctx); err != nil {
-		tx.pending = nil
-		tx.seen = nil
-		return err
-	}
 	pending := tx.pending
-	tx.pending = nil
-	tx.seen = nil
-	if len(pending) == 0 {
-		return nil
-	}
+	var err error
 	if tx.parent != nil {
-		for _, notification := range pending {
-			if err := tx.parent.bufferNotification(notification.channel, notification.payload); err != nil {
-				return fmt.Errorf("merge notification from savepoint: %w", err)
+		err = tx.Tx.Commit(ctx)
+		if err == nil {
+			for _, notification := range pending {
+				if mergeErr := tx.parent.bufferNotification(notification.channel, notification.payload); mergeErr != nil {
+					err = fmt.Errorf("merge notification from savepoint: %w", mergeErr)
+					break
+				}
 			}
 		}
-		return nil
+	} else if len(pending) == 0 {
+		err = tx.Tx.Commit(ctx)
+	} else if committer, ok := tx.Tx.(interface {
+		CommitWithPostCommitHook(context.Context, func()) error
+	}); ok {
+		err = committer.CommitWithPostCommitHook(ctx, func() {
+			tx.publishNotifications(ctx, pending)
+		})
+	} else {
+		err = tx.Tx.Commit(ctx)
+		if err == nil {
+			tx.publishNotifications(ctx, pending)
+		}
 	}
+	if errors.Is(err, sqlite.ErrRowsOpen) {
+		return err
+	}
+	tx.pending = nil
+	tx.seen = nil
+	tx.finishTransactionLocks()
+	return err
+}
 
+func (tx *notifyingTx) publishNotifications(ctx context.Context, pending []transactionNotification) {
 	notifyCtx, cancel := NotificationContext(ctx)
 	defer cancel()
 	for _, notification := range pending {
@@ -123,13 +147,29 @@ func (tx *notifyingTx) Commit(ctx context.Context) error {
 			tx.log.Error("post-commit notification failed", "channel", notification.channel, "err", err)
 		}
 	}
-	return nil
 }
 
 func (tx *notifyingTx) Rollback(ctx context.Context) error {
+	defer tx.finishTransactionLocks()
 	tx.pending = nil
 	tx.seen = nil
 	return tx.Tx.Rollback(ctx)
+}
+
+func (tx *notifyingTx) finishTransactionLocks() {
+	release := func() {
+		if err := tx.locker.ReleaseTransactionLocks(tx); err != nil {
+			logger := tx.log
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Error("release in-process transaction locks failed", "err", err)
+		}
+	}
+	if finisher, ok := tx.Tx.(interface{ OnFinish(func()) bool }); ok && finisher.OnFinish(release) {
+		return
+	}
+	release()
 }
 
 func (s *Store) lockerForUse() Locker {

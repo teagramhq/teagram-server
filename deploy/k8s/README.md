@@ -371,13 +371,22 @@ version has been applied. Before a production change, snapshot PostgreSQL and
 the persistent volumes. An application rollback restores the prior image
 digests and reapplies the overlay; schema rollback requires restoring the
 matching database snapshot because the Job does not run down migrations.
-`Deploy.` records the prior revisions of PostgreSQL, RustFS, teagramd, the link
-edge Deployments, and cloudflared. If apply, a Job, rollout, or smoke fails, its
-release runner issues `kubectl rollout undo` for each changed controller and
-waits for the previous revision to become ready. After a StatefulSet rollback,
-it deletes only Pods whose `controller-revision-hash` differs from the restored
-revision; Kubernetes can otherwise leave an unready Pod on the failed template
-and stall the rollback. If an Atlas migration already completed, use the
+`Deploy.` records the prior revisions of `tailscale-proxy`, PostgreSQL,
+RustFS, teagramd, the link edge Deployments, and cloudflared. It waits for the
+proxy rollout, checks that its sole Ready pod uses the rendered digest and
+current StatefulSet revision, then runs the tailnet route smoke checks. If
+apply, a Job, rollout, or smoke fails, its release runner issues
+`kubectl rollout undo` for each changed controller and waits for the previous
+revision to become ready in reverse order, restoring the proxy last. The
+deployer retries transient Kubernetes API failures during apply, Job polling,
+and rollback so a proxy restart does not interrupt the remaining recovery steps.
+Every `rollback=failed` marker includes the controller's baseline revision and
+replica count for alpha-local recovery. After a StatefulSet rollback, the
+runner deletes only Pods whose `controller-revision-hash` differs from the
+restored revision; Kubernetes can otherwise leave an unready Pod on the failed
+template and stall the rollback. If the route does not return within the retry
+deadline, use alpha's local Incus/K3s access as described under Proxy
+verification and recovery. If an Atlas migration already completed, use the
 matching pre-deploy dump on the `postgres-backups` PVC before resuming
 application traffic.
 
@@ -469,7 +478,7 @@ Alert on a non-Ready Tailscale proxy or an increase in its restart count.
 ## Tailscale identity and one-time installation
 
 The single-replica `tailscale-proxy` StatefulSet uses the pinned
-`ghcr.io/tailscale/tailscale:v1.104.4` image. It runs userspace networking
+`ghcr.io/tailscale/tailscale:v1.106.4` image. It runs userspace networking
 without host networking, added capabilities, subnet routes, exit-node
 advertising, Tailscale SSH, or Funnel. `TS_HOSTNAME=teagram` and the
 pre-created `teagram-tailscale-state` Secret preserve the node identity across
@@ -636,10 +645,233 @@ half-close while waiting for the server response. CI keeps the real Tailscale
 daemon scaled to zero, so it verifies the forwarder and half-close exchange
 without registering a tailnet device.
 
-During a proxy incident, run the reviewed access rollback on alpha. It stops
-the proxy and removes its API egress policy, state Role/RoleBinding, and
-ServiceAccount. It preserves both Tailscale Secrets and the deployer's
-NetworkPolicy Role/RoleBinding for recovery and future deployments:
+If the production Deploy runner reports `rollback=failed` or
+`rollback=unavailable`, do not redispatch. Stop and give the Deploy run link to
+the Steward. The Steward can use alpha's local K3s API; this path does not
+depend on Tailscale. At the start of rollback the runner prints one
+`rollback=baseline` line for every controller, with its numeric `revision`,
+stable `revision_name`, and `replicas`. Use those lines even if the runner is
+terminated before it can print a `rollback=failed` line. Copy the block below
+once per baseline line, using its `resource`, `revision_name`, and `replicas`;
+the numeric revision is informational because Kubernetes can renumber history
+after an undo. Restore the other controllers first and
+`statefulset/tailscale-proxy` last, matching the runner's rollback order. Do
+not guess a value when a marker says `unknown`.
+
+```sh
+set -euo pipefail
+# Fill these from one rollback=baseline marker before running this block.
+RESOURCE=''
+REVISION_NAME=''
+REPLICAS=''
+: "${RESOURCE:?set from the rollback=baseline marker}" || exit 1
+: "${REVISION_NAME:?set from the rollback=baseline marker}" || exit 1
+: "${REPLICAS:?set from the rollback=baseline marker}" || exit 1
+case "$RESOURCE" in
+  statefulset/tailscale-proxy|statefulset/postgres|statefulset/rustfs|\
+  statefulset/teagramd|deployment/linklanding|deployment/linkselector|\
+  deployment/cloudflared) ;;
+  *) printf 'Unknown rollback resource: %s\n' "$RESOURCE" >&2; exit 1 ;;
+esac
+case "$REPLICAS" in
+  ''|*[!0-9]*)
+    printf 'Replicas must be a numeric marker value\n' >&2
+    exit 1
+    ;;
+esac
+
+case "$RESOURCE" in
+  statefulset/*)
+    STATEFULSET_NAME="${RESOURCE#statefulset/}"
+    ROLLBACK_HASH="$REVISION_NAME"
+    if ! UPDATE_REVISION="$(sudo incus exec teagram-k3s -- k3s kubectl \
+      get "$RESOURCE" --namespace teagram \
+      --output 'jsonpath={.status.updateRevision}')"; then
+      printf 'Could not read the current revision for %s; stop recovery\n' \
+        "$RESOURCE" >&2
+      exit 1
+    fi
+    if [ "$UPDATE_REVISION" != "$ROLLBACK_HASH" ]; then
+      if ! CURRENT_REVISION="$(sudo incus exec teagram-k3s -- k3s kubectl \
+        get controllerrevision "$REVISION_NAME" --namespace teagram --output json | \
+        jq -er --arg name "$STATEFULSET_NAME" --arg revision "$REVISION_NAME" '
+          select(.metadata.name == $revision)
+          | select(any(.metadata.ownerReferences[]?;
+              .kind == "StatefulSet" and .name == $name))
+          | .revision | select(type == "number" and . > 0) | tostring
+        ')"; then
+        printf 'Could not find ControllerRevision %s for %s; stop recovery\n' \
+          "$REVISION_NAME" "$RESOURCE" >&2
+        exit 1
+      fi
+      sudo incus exec teagram-k3s -- k3s kubectl rollout undo "$RESOURCE" \
+        --to-revision="$CURRENT_REVISION" --namespace teagram || exit 1
+    fi
+    ;;
+  deployment/*)
+    DEPLOYMENT_NAME="${RESOURCE#deployment/}"
+    if ! BASELINE_REPLICASET_JSON="$(sudo incus exec teagram-k3s -- k3s kubectl \
+      get replicasets --namespace teagram --output json | \
+      jq -ce --arg name "$DEPLOYMENT_NAME" --arg hash "$REVISION_NAME" '
+        [.items[]?
+          | select(any(.metadata.ownerReferences[]?;
+              .kind == "Deployment" and .name == $name and .controller == true))
+          | select(.metadata.labels["pod-template-hash"] == $hash)]
+        | if length == 1 then .[0] else error("expected one baseline ReplicaSet") end
+      ')"; then
+      printf 'Could not find baseline ReplicaSet %s for %s; stop recovery\n' \
+        "$REVISION_NAME" "$RESOURCE" >&2
+      exit 1
+    fi
+    if ! BASELINE_TEMPLATE="$(printf '%s\n' "$BASELINE_REPLICASET_JSON" | \
+      jq --compact-output --sort-keys --exit-status '
+        .spec.template | select(type == "object")
+        | if (.metadata.labels | type) == "object"
+          then .metadata.labels |= del(.["pod-template-hash"])
+          else .
+          end
+      ')" ||
+      ! CURRENT_TEMPLATE="$(sudo incus exec teagram-k3s -- k3s kubectl \
+        get "$RESOURCE" --namespace teagram --output json | \
+        jq --compact-output --sort-keys --exit-status '
+          .spec.template | select(type == "object")
+          | if (.metadata.labels | type) == "object"
+            then .metadata.labels |= del(.["pod-template-hash"])
+            else .
+            end
+        ')"; then
+      printf 'Could not compare the baseline template for %s; stop recovery\n' \
+        "$RESOURCE" >&2
+      exit 1
+    fi
+    if [ "$CURRENT_TEMPLATE" != "$BASELINE_TEMPLATE" ]; then
+      if ! CURRENT_REVISION="$(printf '%s\n' "$BASELINE_REPLICASET_JSON" | \
+        jq -er '
+          .metadata.annotations["deployment.kubernetes.io/revision"]
+          | select(strings | test("^[1-9][0-9]*$"))
+        ')"; then
+        printf 'Could not read the current revision for baseline ReplicaSet %s; stop recovery\n' \
+          "$REVISION_NAME" >&2
+        exit 1
+      fi
+      sudo incus exec teagram-k3s -- k3s kubectl rollout undo "$RESOURCE" \
+        --to-revision="$CURRENT_REVISION" --namespace teagram || exit 1
+    fi
+    ;;
+esac
+sudo incus exec teagram-k3s -- k3s kubectl scale "$RESOURCE" \
+  --replicas="$REPLICAS" --namespace teagram || exit 1
+
+# StatefulSets need stale Pods removed only after the restored revision is active.
+case "$RESOURCE" in
+  statefulset/*)
+    ATTEMPT=0
+    while [ "$ATTEMPT" -lt 60 ]; do
+      if ! UPDATE_REVISION="$(sudo incus exec teagram-k3s -- k3s kubectl \
+        get "$RESOURCE" --namespace teagram \
+        --output 'jsonpath={.status.updateRevision}')"; then
+        printf 'Could not read the restored revision for %s; stop recovery\n' \
+          "$RESOURCE" >&2
+        exit 1
+      fi
+      [ "$UPDATE_REVISION" = "$ROLLBACK_HASH" ] && break
+      sleep 1
+      ATTEMPT=$((ATTEMPT + 1))
+    done
+    if [ "$UPDATE_REVISION" != "$ROLLBACK_HASH" ]; then
+      printf 'Restored revision did not become active for %s; stop recovery\n' \
+        "$RESOURCE" >&2
+      exit 1
+    fi
+    if ! PODS_JSON="$(sudo incus exec teagram-k3s -- k3s kubectl \
+      get pods --namespace teagram --output json)"; then
+      printf 'Could not list Pods for %s; stop recovery\n' "$RESOURCE" >&2
+      exit 1
+    fi
+    if ! STALE_PODS="$(printf '%s\n' "$PODS_JSON" | jq -r \
+      --arg name "$STATEFULSET_NAME" --arg revision "$ROLLBACK_HASH" '
+        .items[]?
+        | select(any(.metadata.ownerReferences[]?;
+            .kind == "StatefulSet" and .name == $name))
+        | select(.metadata.labels["controller-revision-hash"] != $revision)
+        | [.metadata.name // "", .metadata.uid // ""] | @tsv
+      ')"; then
+      printf 'Could not identify stale Pods for %s; stop recovery\n' \
+        "$RESOURCE" >&2
+      exit 1
+    fi
+    while IFS=$'\t' read -r POD POD_UID; do
+      [ -n "$POD" ] || continue
+      if [ -z "$POD_UID" ]; then
+        printf 'Pod %s has no UID in the snapshot; stop recovery\n' "$POD" >&2
+        exit 1
+      fi
+      DELETE_OPTIONS="$(printf \
+        '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"%s"}}' \
+        "$POD_UID")"
+      DELETE_PATH="/api/v1/namespaces/teagram/pods/$POD"
+      if ! sudo incus exec --disable-stdin teagram-k3s -- sh -c '
+        options_file=$(mktemp) || exit 1
+        if ! printf "%s" "$1" > "$options_file"; then
+          rm -f -- "$options_file"
+          exit 1
+        fi
+        if k3s kubectl delete --raw="$2" --filename "$options_file"; then
+          status=0
+        else
+          status=$?
+        fi
+        rm -f -- "$options_file"
+        exit "$status"
+      ' sh "$DELETE_OPTIONS" "$DELETE_PATH"; then
+        if ! CURRENT_POD_JSON="$(sudo incus exec --disable-stdin teagram-k3s -- k3s kubectl \
+          get pod "$POD" --namespace teagram --ignore-not-found=true --output json)"; then
+          printf 'Could not confirm the stale Pod delete for %s; stop recovery\n' \
+            "$POD" >&2
+          exit 1
+        fi
+        if [ -n "$CURRENT_POD_JSON" ]; then
+          if ! CURRENT_POD_UID="$(printf '%s\n' "$CURRENT_POD_JSON" | \
+            jq -er '.metadata.uid | strings')"; then
+            printf 'Could not read the current UID for Pod %s; stop recovery\n' \
+              "$POD" >&2
+            exit 1
+          fi
+          if [ "$CURRENT_POD_UID" = "$POD_UID" ]; then
+            printf 'Pod delete failed; Pod %s is unchanged; stop recovery\n' "$POD" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$CURRENT_POD_JSON" | jq --exit-status \
+            --arg name "$STATEFULSET_NAME" --arg revision "$ROLLBACK_HASH" '
+              type == "object"
+              and .metadata.labels["controller-revision-hash"] == $revision
+              and any(.metadata.ownerReferences[]?;
+                .kind == "StatefulSet" and .name == $name)
+            ' >/dev/null; then
+            printf 'Pod %s changed after the snapshot and is not on the restored revision; stop recovery\n' \
+              "$POD" >&2
+            exit 1
+          fi
+        fi
+      fi
+    done <<EOF
+$STALE_PODS
+EOF
+    ;;
+esac
+
+sudo incus exec teagram-k3s -- k3s kubectl rollout status "$RESOURCE" \
+  --namespace teagram --timeout=300s || exit 1
+```
+
+After all undo commands and readiness checks succeed, verify the API and
+application tailnet routes before dispatching Deploy again.
+
+To remove proxy access entirely, run the reviewed access rollback on alpha. It
+stops the proxy and removes its API egress policy, state Role/RoleBinding, and
+ServiceAccount. It is not the image rollback above. It preserves both Tailscale
+Secrets and the deployer's NetworkPolicy Role/RoleBinding for recovery and
+future deployments:
 
 ```sh
 sudo deploy/k8s/install-tailnet-proxy-access.sh --rollback
