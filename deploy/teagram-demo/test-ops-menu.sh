@@ -155,7 +155,7 @@ fi
 [ ! -e "$INJECT_MARKER" ] || { printf '%s\n' 'shell syntax executed through the ops menu' >&2; exit 1; }
 case "$output" in *'usage: teagram-demo-ops'*) ;; *) printf '%s\n' "$output" >&2; exit 1 ;; esac
 
-for slot in teagramd teagramd-next; do
+for slot in teagramd; do
   LOG_OUTPUT=$(DEMO_TEST_RUNNING_SLOT=$slot SSH_ORIGINAL_COMMAND='logs 2026-10-26T00:00:00Z' \
     "$WORK_DIR/teagram-demo-ops")
   printf '%s\n' "$LOG_OUTPUT" | grep -Fq -- "--- id-$slot ---" || {

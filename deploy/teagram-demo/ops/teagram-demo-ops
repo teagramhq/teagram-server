@@ -94,8 +94,10 @@ show_fingerprints() {
   for path in \
     "$REPO/deploy/teagram-demo/.env" \
     "$REPO/docker-compose.yml" \
-    "$REPO/deploy/teagram-demo/haproxy.cfg" \
-    "$REPO/deploy/teagram-demo/nginx.conf" \
+    "$REPO/deploy/teagram-demo/nginx-config/nginx.conf" \
+    "$REPO/deploy/teagram-demo/nginx-config/demo-common-locations.conf" \
+    "$REPO/deploy/teagram-demo/nginx-tailnet.conf" \
+    "$REPO/deploy/teagram-demo/ops/install-demo-egress-input-firewall.sh" \
     /root/.ssh/authorized_keys \
     /usr/local/sbin/teagram-demo-ops; do
     [ -f "$path" ] && [ ! -L "$path" ] || fail "fingerprint source is missing: $path"
@@ -107,7 +109,7 @@ show_logs() {
   since=$1
   valid_since "$since" || fail 'logs requires a UTC timestamp in RFC3339 seconds format'
   found=0
-  for service in teagramd teagramd-next; do
+  for service in teagramd; do
     ids=$(docker ps -q --filter label=com.docker.compose.project=teagram-demo \
       --filter label=com.docker.compose.service="$service")
     [ -n "$ids" ] || continue

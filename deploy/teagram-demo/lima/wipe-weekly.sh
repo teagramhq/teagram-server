@@ -173,7 +173,6 @@ services:
       GOMAXPROCS: "1"
       GOMEMLIMIT: 192MiB
       TG_DEMO_GENERAL_CHAT_ENABLED: "true"
-      TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION: "true"
     volumes:
       - type: bind
         source: $DEMO_CLIENT_CONFIG

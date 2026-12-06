@@ -62,7 +62,7 @@ docker network create \
   "$TAILNET_NETWORK_NAME" >/dev/null
 
 docker create --name "$ECHO_CONTAINER_NAME" --platform "$PLATFORM" \
-  --network "$NETWORK_NAME" --network-alias haproxy \
+  --network "$NETWORK_NAME" --network-alias teagramd \
   --entrypoint sh "$ALPINE_IMAGE" -c 'sleep 3600' >/dev/null
 docker cp "$TMP_DIR/echo" "$ECHO_CONTAINER_NAME:/echo" >/dev/null
 docker start "$ECHO_CONTAINER_NAME" >/dev/null

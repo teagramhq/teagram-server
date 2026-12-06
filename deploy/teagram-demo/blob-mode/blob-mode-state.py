@@ -80,7 +80,6 @@ RUNTIME_LAYOUTS = {
 RUNTIME_SERVICE_ALIASES = {
     "teagramd-bootstrap": "teagramd",
     "teagramd-seed": "teagramd",
-    "teagramd-next-seed": "teagramd-next",
 }
 MODE_TARGETS = {layout["mode"] for layout in RUNTIME_LAYOUTS.values()}
 BLOB_TARGETS = {layout["blobs"] for layout in RUNTIME_LAYOUTS.values()}

@@ -726,14 +726,11 @@ demo_turnstile_signin_enabled() {
 
 demo_prepare_runtime_tmp_dirs() {
   local runtime_tmp_dir="$DEMO_STATE_DIR/tmp"
-  local turnstile_tmp_dir="$runtime_tmp_dir/turnstile-egress"
-  local haproxy_tmp_dir="$runtime_tmp_dir/haproxy"
   local edge_tmp_dir="$runtime_tmp_dir/edge"
   local edge_tailnet_tmp_dir="$runtime_tmp_dir/edge-tailnet"
 
   [[ ! -L "$DEMO_REPO_ROOT/.state" && ! -L "$DEMO_STATE_DIR" &&
-    ! -L "$runtime_tmp_dir" && ! -L "$turnstile_tmp_dir" &&
-    ! -L "$haproxy_tmp_dir" && ! -L "$edge_tmp_dir" &&
+    ! -L "$runtime_tmp_dir" && ! -L "$edge_tmp_dir" &&
     ! -L "$edge_tailnet_tmp_dir" ]] || {
     demo_fail 'demo /tmp state path must not contain symlinks'
     return 1
@@ -742,19 +739,13 @@ demo_prepare_runtime_tmp_dirs() {
     demo_fail 'demo /tmp state directory could not be created'
     return 1
   }
-  install -d -o 584792 -g 584792 -m 1777 "$turnstile_tmp_dir" || {
-    demo_fail 'Turnstile egress /tmp directory could not be created'
+  install -d -o root -g root -m 1777 "$edge_tmp_dir" "$edge_tailnet_tmp_dir" || {
+    demo_fail 'edge /tmp directories could not be created'
     return 1
   }
-  install -d -o root -g root -m 1777 "$haproxy_tmp_dir" "$edge_tmp_dir" "$edge_tailnet_tmp_dir" || {
-    demo_fail 'proxy /tmp directories could not be created'
-    return 1
-  }
-  [[ "$(stat -c '%u:%g:%a' "$turnstile_tmp_dir")" == '584792:584792:1777' &&
-    "$(stat -c '%u:%g:%a' "$haproxy_tmp_dir")" == '0:0:1777' &&
-    "$(stat -c '%u:%g:%a' "$edge_tmp_dir")" == '0:0:1777' &&
+  [[ "$(stat -c '%u:%g:%a' "$edge_tmp_dir")" == '0:0:1777' &&
     "$(stat -c '%u:%g:%a' "$edge_tailnet_tmp_dir")" == '0:0:1777' ]] || {
-    demo_fail 'demo /tmp directory ownership or mode could not be verified'
+    demo_fail 'edge /tmp directory ownership or mode could not be verified'
     return 1
   }
 }
@@ -799,10 +790,10 @@ if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
     demo_fail 'Lima edge configuration source is missing'
     return 1
   }
-elif [[ ! -f "$DEMO_SCRIPT_DIR/haproxy.cfg" || ! -f "$DEMO_SCRIPT_DIR/render-haproxy-config.py" ||
-  ! -f "$DEMO_SCRIPT_DIR/nginx-config/nginx.conf" ||
-  ! -f "$DEMO_SCRIPT_DIR/nginx-config/common-locations.conf" ]]; then
-  demo_fail 'proxy configuration source is missing'
+elif [[ ! -f "$DEMO_SCRIPT_DIR/nginx-config/nginx.conf" ||
+  ! -f "$DEMO_SCRIPT_DIR/nginx-config/common-locations.conf" ||
+  ! -f "$DEMO_SCRIPT_DIR/nginx-config/demo-common-locations.conf" ]]; then
+  demo_fail 'edge configuration source is missing'
   return 1
 fi
 
@@ -811,40 +802,24 @@ demo_prepare_edge_config_permissions() {
   local config_dir="${1:-$DEMO_SCRIPT_DIR/nginx-config}"
   local config_file="${2:-$config_dir/nginx.conf}"
   local locations_file="$config_dir/common-locations.conf"
+  local demo_locations_file="$config_dir/demo-common-locations.conf"
   [[ -d "$config_dir" && ! -L "$config_dir" ]] || {
     demo_fail 'edge configuration directory is missing or unsafe'
     return 1
   }
-  [[ -f "$config_file" && ! -L "$config_file" ]] || {
-    demo_fail 'edge configuration file is missing or unsafe'
-    return 1
-  }
-  [[ -f "$locations_file" && ! -L "$locations_file" ]] || {
-    demo_fail 'shared edge locations file is missing or unsafe'
-    return 1
-  }
-  chmod 0755 -- "$config_dir" || {
-    demo_fail 'edge configuration directory permissions could not be prepared'
-    return 1
-  }
-  [[ "$(stat -c '%a' "$config_dir")" == 755 ]] || {
-    demo_fail 'edge configuration directory permissions could not be verified'
-    return 1
-  }
-  chmod 0644 -- "$config_file" || {
-    demo_fail 'edge configuration file permissions could not be prepared'
-    return 1
-  }
-  chmod 0644 -- "$locations_file" || {
-    demo_fail 'shared edge locations permissions could not be prepared'
-    return 1
-  }
-  [[ "$(stat -c '%a' "$config_file")" == 644 ]] || {
-    demo_fail 'edge configuration file permissions could not be verified'
-    return 1
-  }
-  [[ "$(stat -c '%a' "$locations_file")" == 644 ]] || {
-    demo_fail 'shared edge locations permissions could not be verified'
+  for file in "$config_file" "$locations_file" "$demo_locations_file"; do
+    [[ -f "$file" && ! -L "$file" ]] || {
+      demo_fail 'edge configuration source file is missing or unsafe'
+      return 1
+    }
+  done
+  chmod 0755 -- "$config_dir" || return 1
+  chmod 0644 -- "$config_file" "$locations_file" "$demo_locations_file" || return 1
+  [[ "$(stat -c '%a' "$config_dir")" == 755 &&
+    "$(stat -c '%a' "$config_file")" == 644 &&
+    "$(stat -c '%a' "$locations_file")" == 644 &&
+    "$(stat -c '%a' "$demo_locations_file")" == 644 ]] || {
+    demo_fail 'edge configuration permissions could not be verified'
     return 1
   }
 }
@@ -866,339 +841,27 @@ demo_prepare_tailnet_edge_config_permissions() {
   }
 }
 
-TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256=
-if [[ "$DEMO_DEPLOY_TARGET" != lima ]]; then
-  TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256=$(
-    sha256sum -- "$DEMO_SCRIPT_DIR/haproxy.cfg" "$DEMO_SCRIPT_DIR/render-haproxy-config.py" |
-      awk '{print $1}' | sha256sum | awk '{print $1}'
-  )
-fi
-export TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256
-
-demo_migrate_proxy_tmpfs() {
-  local previous_sha="$1" active_server="$2" service target_hash legacy_hash live_hash
-  local mounts tmpfs previous_file edge_source_hash live_source_hash legacy_edge_bind_hash=
-  local -a proxy_ids=() migrate_services=()
-
-  [[ "$previous_sha" =~ ^[0-9a-f]{40}$ && -d "$TMP_DIR" ]] || {
-    demo_fail 'proxy /tmp migration requires a previous revision and temporary directory'
-    return 1
-  }
-  DEMO_PROXY_TMPFS_LEGACY_COMPOSE="$TMP_DIR/proxy-tmpfs-legacy.json"
-  if ! demo_compose config --format json | jq -e --arg tmp_root "$DEMO_STATE_DIR/tmp" '
-    . as $config
-    | if all(["turnstile-egress", "haproxy", "edge"][]; . as $service |
-        [$config.services[$service].volumes[]? | select(.target == "/tmp")] as $mounts
-        | ($mounts | length == 1)
-          and $mounts[0].type == "bind"
-          and $mounts[0].source == ($tmp_root + "/" + $service)
-          and ($mounts[0].read_only // false) == false
-          and $mounts[0].bind.create_host_path == false
-          and ([$config.services[$service].tmpfs[]? | select(startswith("/tmp"))] | length == 0)
-      ) then
-        .services["turnstile-egress"].volumes |= map(select(.target != "/tmp"))
-        | .services["turnstile-egress"].tmpfs |=
-            (.[0:1] + ["/tmp:rw,noexec,nosuid,nodev,size=16m,uid=584792,gid=584792,mode=1777"] + .[1:])
-        | .services.haproxy.volumes |= map(select(.target != "/tmp"))
-        | .services.haproxy.tmpfs = ["/tmp:size=16m,mode=1777"]
-        | .services.edge.volumes |= map(select(.target != "/tmp"))
-        | .services.edge.tmpfs = ["/tmp:size=16m,mode=1777"]
-      else error("unsupported desired proxy /tmp mounts") end
-  ' > "$DEMO_PROXY_TMPFS_LEGACY_COMPOSE"; then
-    demo_fail 'previous proxy /tmp configuration could not be reconstructed'
-    return 1
-  fi
-  chmod 0600 "$DEMO_PROXY_TMPFS_LEGACY_COMPOSE" || return 1
-
-  mapfile -t proxy_ids < <(demo_compose ps -q edge)
-  ((${#proxy_ids[@]} == 1)) || { demo_fail 'running edge proxy is missing or ambiguous'; return 1; }
-  if demo_edge_uses_legacy_file_mount "${proxy_ids[0]}"; then
-    previous_file="$TMP_DIR/previous-edge-nginx.conf"
-    git -C "$DEMO_REPO_ROOT" show "$previous_sha:deploy/teagram-demo/nginx.conf" > "$previous_file" || {
-      demo_fail 'previous legacy edge configuration could not be read'
-      return 1
-    }
-    edge_source_hash=$(sha256sum "$previous_file" | awk '{print $1}') || return 1
-    live_source_hash=$(docker inspect --format '{{index .Config.Labels "com.teagram.demo.edge-config-sha256"}}' "${proxy_ids[0]}") || return 1
-    [[ "$live_source_hash" == "$edge_source_hash" ]] || {
-      demo_fail 'legacy edge source configuration differs from the previous release'
-      return 1
-    }
-    legacy_edge_bind_hash=$(demo_edge_legacy_compose_hash "$edge_source_hash") || return 1
-    jq -e --arg config_dir "$DEMO_SCRIPT_DIR/nginx-config" --arg legacy_file "$DEMO_SCRIPT_DIR/nginx.conf" \
-      --arg source_hash "$edge_source_hash" '
-      if .services.edge.entrypoint == ["nginx", "-c", "/etc/nginx/demo/nginx.conf", "-g", "daemon off;"]
-        and ([.services.edge.volumes[] | select(.source == $config_dir and .target == "/etc/nginx/demo" and .read_only)] | length == 1)
-      then
-        .services.edge.entrypoint = ["nginx", "-g", "daemon off;"]
-        | .services.edge.labels = ((.services.edge.labels // {}) + {"com.teagram.demo.edge-config-sha256": $source_hash})
-        | .services.edge.volumes |= map(if .source == $config_dir and .target == "/etc/nginx/demo"
-            then .source = $legacy_file | .target = "/etc/nginx/nginx.conf" else . end)
-      else error("unsupported legacy edge configuration") end
-    ' "$DEMO_PROXY_TMPFS_LEGACY_COMPOSE" > "$TMP_DIR/proxy-tmpfs-legacy-edge.json" || return 1
-    mv -f -- "$TMP_DIR/proxy-tmpfs-legacy-edge.json" "$DEMO_PROXY_TMPFS_LEGACY_COMPOSE" || return 1
-  elif ! demo_edge_uses_directory_mount "${proxy_ids[0]}"; then
-    demo_fail 'edge proxy config mount is unsupported during /tmp migration'
-    return 1
-  fi
-
-  for service in turnstile-egress haproxy edge; do
-    mapfile -t proxy_ids < <(demo_compose ps -q "$service")
-    ((${#proxy_ids[@]} == 1)) || { demo_fail "running $service proxy is missing or ambiguous"; return 1; }
-    target_hash=$(demo_compose config --hash "$service" | awk -v s="$service" '$1 == s {print $2}') || return 1
-    legacy_hash=$(demo_compose_with_file "$DEMO_PROXY_TMPFS_LEGACY_COMPOSE" config --hash "$service" |
-      awk -v s="$service" '$1 == s {print $2}') || return 1
-    live_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "${proxy_ids[0]}") || return 1
-    [[ "$target_hash" =~ ^[0-9a-f]{64}$ && "$legacy_hash" =~ ^[0-9a-f]{64}$ &&
-      "$target_hash" != "$legacy_hash" ]] || { demo_fail "$service proxy hashes are invalid"; return 1; }
-    if [[ "$service" == haproxy ]]; then
-      live_source_hash=$(docker inspect --format '{{index .Config.Labels "com.teagram.demo.haproxy-config-sha256"}}' "${proxy_ids[0]}") || return 1
-      [[ "$live_source_hash" == "$TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256" ]] || {
-        demo_fail 'haproxy source configuration changed before /tmp migration'
-        return 1
-      }
-    fi
-    tmpfs=$(docker inspect --format '{{json .HostConfig.Tmpfs}}' "${proxy_ids[0]}") || return 1
-    mounts=$(docker inspect --format '{{json .Mounts}}' "${proxy_ids[0]}") || return 1
-    if [[ "$live_hash" == "$legacy_hash" ]]; then
-      if ! jq -e '(. // {}) | has("/tmp")' <<< "$tmpfs" >/dev/null ||
-        ! jq -e 'all(.[]; .Destination != "/tmp" or .Type == "tmpfs")' <<< "$mounts" >/dev/null; then
-        demo_fail "$service does not have the expected previous /tmp tmpfs"
-        return 1
-      fi
-      migrate_services+=("$service")
-    elif [[ "$live_hash" == "$target_hash" || ( "$service" == edge && -n "$legacy_edge_bind_hash" && "$live_hash" == "$legacy_edge_bind_hash" ) ]]; then
-      if ! jq -e '(. // {}) | has("/tmp") | not' <<< "$tmpfs" >/dev/null ||
-        ! jq -e --arg source "$DEMO_STATE_DIR/tmp/$service" \
-          '[.[] | select(.Destination == "/tmp")] | length == 1 and .[0].Type == "bind" and .[0].Source == $source and .[0].RW == true' <<< "$mounts" >/dev/null; then
-        demo_fail "$service does not have the expected /tmp bind mount"
-        return 1
-      fi
-    else
-      demo_fail "$service has unrelated configuration drift; refusing /tmp migration"
-      return 1
-    fi
-  done
-
-  ((${#migrate_services[@]} > 0)) || return 0
-  for service in "${migrate_services[@]}"; do
-    if [[ "$service" == turnstile-egress ]]; then
-      for previous_file in turnstile-egress.conf pebble-health.yaml; do
-        if ! git -C "$DEMO_REPO_ROOT" show "$previous_sha:deploy/teagram-demo/$previous_file" > "$TMP_DIR/previous-$previous_file" ||
-          ! cmp -s -- "$TMP_DIR/previous-$previous_file" "$DEMO_SCRIPT_DIR/$previous_file"; then
-          demo_fail 'turnstile egress configuration changed before /tmp migration'
-          return 1
-        fi
-      done
-    fi
-  done
-  demo_prepare_runtime_tmp_dirs || return 1
-  if [[ " ${migrate_services[*]} " == *' haproxy '* ]]; then
-    demo_haproxy_control wait-healthy "$active_server" --timeout 60 || return 1
-    demo_prepare_haproxy_runtime || return 1
-    mapfile -t proxy_ids < <(demo_compose ps -q haproxy)
-    ((${#proxy_ids[@]} == 1)) || return 1
-    docker exec "${proxy_ids[0]}" haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg >/dev/null || {
-      demo_fail 'HAProxy configuration failed its pre-migration syntax check'
-      return 1
-    }
-  fi
-  if [[ " ${migrate_services[*]} " == *' edge '* ]]; then
-    demo_compose run --rm -T --no-deps --entrypoint nginx edge -c /etc/nginx/demo/nginx.conf -t >/dev/null || {
-      demo_fail 'edge configuration failed its pre-migration syntax check'
-      return 1
-    }
-  fi
-  for service in "${migrate_services[@]}"; do
-    if [[ "$service" == edge ]]; then
-      # The deploy cleanup uses this when a recreated edge must be rolled back.
-      # shellcheck disable=SC2034
-      EDGE_CONFIG_RELOAD_ATTEMPTED=1
-    fi
-    DEMO_PROXY_TMPFS_ATTEMPTED+=("$service")
-    demo_compose up -d --no-deps --force-recreate --wait --wait-timeout 120 "$service" || {
-      demo_fail "$service could not be recreated with its /tmp bind mount"
-      return 1
-    }
-    mapfile -t proxy_ids < <(demo_compose ps -q "$service")
-    ((${#proxy_ids[@]} == 1)) || { demo_fail "recreated $service proxy is missing or ambiguous"; return 1; }
-    target_hash=$(demo_compose config --hash "$service" | awk -v s="$service" '$1 == s {print $2}') || return 1
-    live_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "${proxy_ids[0]}") || return 1
-    tmpfs=$(docker inspect --format '{{json .HostConfig.Tmpfs}}' "${proxy_ids[0]}") || return 1
-    mounts=$(docker inspect --format '{{json .Mounts}}' "${proxy_ids[0]}") || return 1
-    if [[ ! "$target_hash" =~ ^[0-9a-f]{64}$ || "$live_hash" != "$target_hash" ]] ||
-      ! jq -e '(. // {}) | has("/tmp") | not' <<< "$tmpfs" >/dev/null ||
-      ! jq -e --arg source "$DEMO_STATE_DIR/tmp/$service" \
-        '[.[] | select(.Destination == "/tmp")] | length == 1 and .[0].Type == "bind" and .[0].Source == $source and .[0].RW == true' <<< "$mounts" >/dev/null; then
-      demo_fail "recreated $service proxy does not have the expected /tmp bind mount"
-      return 1
-    fi
-    if [[ "$service" == haproxy ]]; then
-      demo_haproxy_control wait-healthy "$active_server" --timeout 60 || return 1
-    elif [[ "$service" == edge ]]; then
-      docker exec "${proxy_ids[0]}" nginx -c /etc/nginx/demo/nginx.conf -t >/dev/null || return 1
-    fi
-  done
-}
-
-demo_restore_proxy_tmpfs() {
-  local service
-  for service in "${DEMO_PROXY_TMPFS_ATTEMPTED[@]}"; do
-    demo_compose_with_file "$DEMO_PROXY_TMPFS_LEGACY_COMPOSE" \
-      up -d --no-deps --force-recreate --wait --wait-timeout 120 "$service" || {
-      demo_fail "$service could not be restored to its previous /tmp configuration"
-      return 1
-    }
-  done
-  DEMO_PROXY_TMPFS_ATTEMPTED=()
-}
-
-demo_require_proxy_configuration_current() {
-  local service="$1" expected_source_hash="${2:-}" allow_legacy_edge_migration="${3:-0}"
-  local legacy_source_revision="${4:-}" source_label target_hash live_hash live_source_hash legacy_source_hash expected_legacy_hash
-  local -a proxy_ids=()
-
-  case "$service" in
-    haproxy) source_label='com.teagram.demo.haproxy-config-sha256' ;;
-    edge) source_label='' ;;
-    *) demo_fail "unsupported proxy service: $service"; return 1 ;;
-  esac
-
-  if [[ "$service" == haproxy && ! "$expected_source_hash" =~ ^[0-9a-f]{64}$ ]]; then
-    demo_fail 'haproxy source configuration hash is invalid'
-    return 1
-  fi
-  mapfile -t proxy_ids < <(demo_compose ps -q "$service")
-  ((${#proxy_ids[@]} == 1)) || {
-    demo_fail "running $service proxy is missing or ambiguous"
-    return 1
-  }
-  target_hash=$(demo_compose config --hash "$service" | awk -v service="$service" '$1 == service {print $2}') || {
-    demo_fail "$service target Compose hash could not be read"
-    return 1
-  }
-  live_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "${proxy_ids[0]}") || {
-    demo_fail "$service live Compose hash could not be read"
-    return 1
-  }
-  [[ "$target_hash" =~ ^[0-9a-f]{64}$ ]] || {
-    demo_fail "$service target Compose hash is invalid"
-    return 1
-  }
-  if [[ "$service" == edge ]]; then
-    if [[ "$live_hash" == "$target_hash" ]] && demo_edge_uses_directory_mount "${proxy_ids[0]}"; then
-      return 0
-    fi
-    if [[ "$allow_legacy_edge_migration" == 1 ]] &&
-      demo_edge_uses_legacy_file_mount "${proxy_ids[0]}"; then
-      [[ "$legacy_source_revision" =~ ^[0-9a-f]{40}$ ]] || {
-        demo_fail 'legacy edge source revision is invalid'
-        return 1
-      }
-      if ! legacy_source_hash=$(git -C "$DEMO_REPO_ROOT" show \
-        "$legacy_source_revision:deploy/teagram-demo/nginx.conf" | sha256sum | awk '{print $1}'); then
-        demo_fail 'legacy edge source configuration hash could not be derived'
-        return 1
-      fi
-      [[ "$legacy_source_hash" =~ ^[0-9a-f]{64}$ ]] || {
-        demo_fail 'legacy edge source configuration hash is invalid'
-        return 1
-      }
-      live_source_hash=$(docker inspect --format \
-        '{{index .Config.Labels "com.teagram.demo.edge-config-sha256"}}' "${proxy_ids[0]}") || {
-        demo_fail 'legacy edge source configuration hash could not be read'
-        return 1
-      }
-      [[ "$live_source_hash" == "$legacy_source_hash" ]] || {
-        demo_fail 'legacy edge source configuration differs from the previous release'
-        return 1
-      }
-      expected_legacy_hash=$(demo_edge_legacy_compose_hash "$legacy_source_hash") || return 1
-      [[ "$live_hash" == "$expected_legacy_hash" ]] && return 0
-      demo_fail 'legacy edge proxy has unrelated image, Compose settings, or config drift; refusing the one-time mount migration'
-      return 1
-    fi
-    demo_fail 'edge proxy image, Compose settings, or config mount changed; only the single-file to directory mount migration is automatic'
-    return 1
-  fi
-
-  live_source_hash=$(docker inspect --format "{{index .Config.Labels \"$source_label\"}}" "${proxy_ids[0]}") || {
-    demo_fail "$service live source configuration hash could not be read"
-    return 1
-  }
-  [[ "$live_hash" == "$target_hash" && "$live_source_hash" == "$expected_source_hash" ]] && return 0
-  demo_fail "$service proxy image or configuration changed; apply proxy changes during maintenance before deploying"
-  return 1
-}
-
 demo_edge_uses_directory_mount() {
   local edge_id="$1" mounts
   mounts=$(docker inspect --format '{{range .Mounts}}{{printf "%s|%s|%s\n" .Type .Source .Destination}}{{end}}' "$edge_id") || return 1
   grep -Fqx -- "bind|$DEMO_SCRIPT_DIR/nginx-config|/etc/nginx/demo" <<< "$mounts"
 }
 
-demo_edge_uses_legacy_file_mount() {
-  local edge_id="$1" mounts
-  mounts=$(docker inspect --format '{{range .Mounts}}{{printf "%s|%s|%s\n" .Type .Source .Destination}}{{end}}' "$edge_id") || return 1
-  grep -Fqx -- "bind|$DEMO_SCRIPT_DIR/nginx.conf|/etc/nginx/nginx.conf" <<< "$mounts"
-}
-
-demo_edge_legacy_compose_hash() {
-  local legacy_source_hash="$1" normalized_file hash_output expected_hash
-  [[ "$legacy_source_hash" =~ ^[0-9a-f]{64}$ ]] || {
-    demo_fail 'legacy edge source configuration hash is invalid'
+demo_require_edge_configuration_current() {
+  local target_hash live_hash
+  local -a edge_ids=()
+  mapfile -t edge_ids < <(demo_compose ps -q edge)
+  ((${#edge_ids[@]} == 1)) || {
+    demo_fail 'running edge is missing or ambiguous'
     return 1
   }
-  [[ -n "${TMP_DIR:-}" && -d "$TMP_DIR" ]] || {
-    demo_fail 'temporary directory is unavailable for legacy edge validation'
+  target_hash=$(demo_compose config --hash edge | awk '$1 == "edge" {print $2}') || return 1
+  live_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "${edge_ids[0]}") || return 1
+  [[ "$target_hash" =~ ^[0-9a-f]{64}$ && "$live_hash" == "$target_hash" ]] &&
+    demo_edge_uses_directory_mount "${edge_ids[0]}" || {
+    demo_fail 'edge configuration has drifted from the current Compose contract'
     return 1
   }
-  normalized_file=$(mktemp "$TMP_DIR/edge-legacy-compose.XXXXXXXX.json") || {
-    demo_fail 'legacy edge Compose config could not be created'
-    return 1
-  }
-  if ! demo_compose config --format json | jq -e \
-    --arg config_dir "$DEMO_SCRIPT_DIR/nginx-config" \
-    --arg legacy_file "$DEMO_SCRIPT_DIR/nginx.conf" \
-    --arg legacy_source_hash "$legacy_source_hash" '
-      if
-        .services.edge.entrypoint == ["nginx", "-c", "/etc/nginx/demo/nginx.conf", "-g", "daemon off;"]
-        and (((.services.edge.labels // {}) | has("com.teagram.demo.edge-config-sha256")) | not)
-        and ([((.services.edge.volumes // [])[]) | select(
-          .type == "bind" and .source == $config_dir and .target == "/etc/nginx/demo" and .read_only == true
-        )] | length == 1)
-        and ([((.services.edge.volumes // [])[]) | select(.target == "/etc/nginx/nginx.conf")] | length == 0)
-        and ($legacy_source_hash | test("^[0-9a-f]{64}$"))
-      then
-        .services.edge.entrypoint = ["nginx", "-g", "daemon off;"]
-        | .services.edge.labels = ((.services.edge.labels // {}) + {
-            "com.teagram.demo.edge-config-sha256": $legacy_source_hash
-          })
-        | .services.edge.volumes |= map(
-            if .type == "bind" and .source == $config_dir and .target == "/etc/nginx/demo" then
-              .source = $legacy_file | .target = "/etc/nginx/nginx.conf"
-            else . end
-          )
-      else
-        error("current edge Compose config does not match the supported mount migration")
-      end
-    ' > "$normalized_file"; then
-    rm -f -- "$normalized_file"
-    demo_fail 'current edge Compose config could not be normalized for the legacy mount migration'
-    return 1
-  fi
-  if ! hash_output=$(demo_compose_with_file "$normalized_file" config --hash edge); then
-    rm -f -- "$normalized_file"
-    demo_fail 'normalized legacy edge Compose hash could not be read'
-    return 1
-  fi
-  rm -f -- "$normalized_file"
-  expected_hash=$(awk '$1 == "edge" {print $2}' <<< "$hash_output")
-  [[ "$expected_hash" =~ ^[0-9a-f]{64}$ ]] || {
-    demo_fail 'normalized legacy edge Compose hash is invalid'
-    return 1
-  }
-  printf '%s\n' "$expected_hash"
 }
 
 demo_wait_migration() {
@@ -1342,76 +1005,35 @@ demo_valid_image_ref() {
 }
 
 demo_active_server() {
-  local active_file="$DEMO_STATE_DIR/active-server" release_file="$DEMO_ACTIVE_RELEASE_FILE" active
-  if [[ -e "$release_file" || -L "$release_file" ]]; then
-    if [[ ! -f "$release_file" || -L "$release_file" || "$(stat -c '%u:%a' "$release_file")" != '0:600' ]]; then
-      demo_fail 'active release file must be a root-owned mode 0600 file'
-      return 1
-    fi
-    if ! active=$(jq -er '.server | select(type == "string")' "$release_file"); then
-      demo_fail 'active release file is invalid'
-      return 1
-    fi
-  elif [[ ! -e "$active_file" && ! -L "$active_file" ]]; then
-    active=teagramd
-  else
-    if [[ ! -f "$active_file" || -L "$active_file" || "$(stat -c '%u:%a' "$active_file")" != '0:600' ]]; then
-      demo_fail 'active server marker must be a root-owned mode 0600 file'
-      return 1
-    fi
-    active=$(<"$active_file")
-  fi
-  if [[ "$active" != teagramd && "$active" != teagramd-next ]]; then
-    demo_fail 'active server selection is invalid'
-    return 1
-  fi
-  printf '%s\n' "$active"
+  printf '%s\n' teagramd
 }
 
 demo_resolve_seed_endpoint() {
   local mode="$1" explicit="$2" endpoint="$3"
-  if [[ "$mode" == --moderate-delete-message || "$mode" == --moderate-ban-user ||
-    "$mode" == --verify-general-moderation-smoke ]]; then
-    if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
+  case "$mode" in
+    --moderate-delete-message|--moderate-ban-user|--verify-general-moderation-smoke)
       if [[ "$explicit" == 1 && "$endpoint" != teagramd:2443 ]]; then
-        demo_fail 'Lima moderation commands must use the single teagramd:2443 listener'
+        demo_fail 'moderation commands must use teagramd:2443'
         return 1
       fi
       printf '%s\n' teagramd:2443
-      return 0
-    fi
-    if [[ "$explicit" == 1 && "$endpoint" != haproxy:2443 ]]; then
-      demo_fail 'moderation commands must use the internal haproxy:2443 listener'
-      return 1
-    fi
-    printf '%s\n' haproxy:2443
-    return 0
-  fi
-  if [[ "$mode" == --cleanup-general-moderation-smoke ]]; then
-    if [[ "$explicit" != 1 ]]; then
-      if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
-        printf '%s\n' teagramd:2443
-        return 0
-      fi
-      printf '%s\n' haproxy:2443
-      return 0
-    fi
-    case "$endpoint" in
-      haproxy:2443|teagramd:2443|teagramd-next:2443)
-        printf '%s\n' "$endpoint"
-        return 0
-        ;;
-      *)
-        demo_fail 'General moderation smoke cleanup requires an internal endpoint'
+      ;;
+    --cleanup-general-moderation-smoke)
+      if [[ "$explicit" == 1 && "$endpoint" != teagramd:2443 ]]; then
+        demo_fail 'moderation cleanup must use teagramd:2443'
         return 1
-        ;;
-    esac
-  fi
-  if [[ "$mode" == --prepare-general-moderation-smoke && "$endpoint" == haproxy:2443 ]]; then
-    demo_fail 'General moderation smoke preparation must use a private teagramd endpoint'
-    return 1
-  fi
-  printf '%s\n' "$endpoint"
+      fi
+      printf '%s\n' teagramd:2443
+      ;;
+    --prepare-general-moderation-smoke)
+      [[ "$endpoint" == teagramd:2443 ]] || {
+        demo_fail 'moderation smoke preparation must use teagramd:2443'
+        return 1
+      }
+      printf '%s\n' "$endpoint"
+      ;;
+    *) printf '%s\n' "$endpoint" ;;
+  esac
 }
 
 demo_active_image_ref() {
@@ -1459,21 +1081,9 @@ demo_compose_image_ref() {
   printf '%s\n' "$image_ref"
 }
 
-demo_inactive_server() {
-  local active
-  if ! active=$(demo_active_server); then
-    return 1
-  fi
-  if [[ "$active" == teagramd ]]; then
-    printf 'teagramd-next\n'
-  else
-    printf 'teagramd\n'
-  fi
-}
-
 demo_write_active_release() {
   local active="$1" image_ref="$2" web_sha="${3:-}" web_digest="${4:-}" temporary
-  if [[ "$active" != teagramd && "$active" != teagramd-next ]]; then
+  if [[ "$active" != teagramd ]]; then
     demo_fail 'invalid active server selection'
     return 1
   fi
@@ -1845,58 +1455,6 @@ demo_reconcile_web_release() {
   printf '\n'
 }
 
-demo_prepare_haproxy_runtime() {
-  local active
-  active=$(demo_active_server)
-  [[ ! -L "$DEMO_STATE_DIR" ]] || demo_fail 'demo state directory must not be a symlink'
-  [[ ! -L "$DEMO_STATE_DIR/haproxy-config" ]] || demo_fail 'HAProxy config directory must not be a symlink'
-  install -d -o root -g root -m 0755 "$DEMO_STATE_DIR/haproxy-config"
-  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
-    [[ ! -e "$DEMO_STATE_DIR/haproxy-run" && ! -L "$DEMO_STATE_DIR/haproxy-run" ]] ||
-      demo_fail 'Lima HAProxy runtime directory must remain outside the checkout'
-  else
-    [[ ! -L "$DEMO_STATE_DIR/haproxy-run" ]] || demo_fail 'HAProxy runtime directory must not be a symlink'
-    install -d -o 99 -g 99 -m 0700 "$DEMO_STATE_DIR/haproxy-run"
-  fi
-  python3 "$DEMO_SCRIPT_DIR/render-haproxy-config.py" "$active" \
-    "$DEMO_SCRIPT_DIR/haproxy.cfg" "$DEMO_STATE_DIR/haproxy-config/haproxy.cfg" \
-    "$DEMO_DEPLOY_TARGET"
-}
-
-demo_validate_lima_haproxy_config() {
-  local compose_config image_ref platform config_dir="$DEMO_STATE_DIR/haproxy-config"
-  [[ "$DEMO_DEPLOY_TARGET" == lima ]] || {
-    demo_fail 'isolated HAProxy validation is only supported for the Lima deployment'
-    return 1
-  }
-  [[ -d "$config_dir" && ! -L "$config_dir" &&
-    -f "$config_dir/haproxy.cfg" && ! -L "$config_dir/haproxy.cfg" ]] || {
-    demo_fail 'rendered Lima HAProxy configuration is missing or unsafe'
-    return 1
-  }
-  if ! compose_config=$(demo_compose config --format json); then
-    demo_fail 'Lima HAProxy image could not be resolved from Compose'
-    return 1
-  fi
-  if ! image_ref=$(jq -er '.services.haproxy.image | select(type == "string" and length > 0)' <<<"$compose_config"); then
-    demo_fail 'Lima HAProxy image is missing from Compose configuration'
-    return 1
-  fi
-  if ! platform=$(jq -er '.services.haproxy.platform | select(type == "string" and length > 0)' <<<"$compose_config"); then
-    demo_fail 'Lima HAProxy platform is missing from Compose configuration'
-    return 1
-  fi
-  docker run --rm --platform "$platform" --network none --read-only --cap-drop ALL \
-    --security-opt no-new-privileges:true \
-    --mount "type=bind,source=$config_dir,target=/usr/local/etc/haproxy,readonly" \
-    "$image_ref" haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg
-}
-
-demo_haproxy_control() {
-  python3 "$DEMO_SCRIPT_DIR/haproxy-control.py" \
-    --socket "$DEMO_STATE_DIR/haproxy-run/admin.sock" "$@"
-}
-
 demo_compose_with_file() {
   local compose_file="$1" image_ref enabled=false
   local -a compose_args=(
@@ -1956,7 +1514,7 @@ demo_compose() {
   if [[ "${1:-}" == up ]]; then
     for arg in "$@"; do
       case "$arg" in
-        teagramd|teagramd-next) server="$arg" ;;
+        teagramd) server="$arg" ;;
         edge) start_edge=true ;;
         edge-tailnet) has_tailnet=true ;;
       esac
@@ -2068,7 +1626,6 @@ demo_seed_compose() {
     for arg in "$@"; do
       case "$arg" in
         teagramd) server=teagramd ;;
-        teagramd-next) server=teagramd-next ;;
       esac
     done
     if [[ "${1:-}" == up && -n "$server" ]]; then
@@ -2087,7 +1644,6 @@ demo_seed_compose() {
   for arg in "$@"; do
     case "$arg" in
       teagramd) mapped_args+=(teagramd-seed); server="$arg" ;;
-      teagramd-next) mapped_args+=(teagramd-next-seed); server="$arg" ;;
       *) mapped_args+=("$arg") ;;
     esac
   done
@@ -2106,58 +1662,6 @@ demo_seed_compose() {
     "TEAGRAM_DEMO_IMAGE_REF=$image_ref" \
     docker compose "${DEMO_COMPOSE_ARGS[@]}" --profile seed \
       "${mapped_args[@]}" </dev/null
-}
-
-demo_seed_candidate_image_id() {
-  local server="$1" expected_sha="$2" candidate_ids_output image_id revision
-  local -a candidate_ids=()
-
-  case "$server" in
-    teagramd|teagramd-next) ;;
-    *) demo_fail 'candidate server is not a known demo slot'; return 1 ;;
-  esac
-  candidate_ids_output=$(demo_seed_compose ps --status running -q "$server") || return 1
-  if [[ -n "$candidate_ids_output" ]]; then
-    mapfile -t candidate_ids <<< "$candidate_ids_output"
-  fi
-  ((${#candidate_ids[@]} == 1)) || {
-    demo_fail 'running seed candidate is missing or ambiguous'
-    return 1
-  }
-  image_id=$(docker inspect --format '{{.Image}}' "${candidate_ids[0]}") || {
-    demo_fail 'running seed candidate image could not be inspected'
-    return 1
-  }
-  revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_id") || {
-    demo_fail 'running seed candidate revision could not be inspected'
-    return 1
-  }
-  [[ "$revision" == "$expected_sha" ]] || {
-    demo_fail 'running seed candidate image does not match the requested SHA'
-    return 1
-  }
-  printf '%s\n' "$image_id"
-}
-
-demo_remove_candidate_services() {
-  local server="$1" rc=0 production_running seed_running
-
-  demo_compose stop "$server" || rc=1
-  demo_seed_compose stop "$server" || rc=1
-  demo_seed_compose rm -f "$server" || rc=1
-  if ! production_running=$(demo_compose ps --status running -q "$server"); then
-    rc=1
-  elif [[ -n "$production_running" ]]; then
-    demo_fail 'production candidate is still running after rollback'
-    rc=1
-  fi
-  if ! seed_running=$(demo_seed_compose ps --status running -q "$server"); then
-    rc=1
-  elif [[ -n "$seed_running" ]]; then
-    demo_fail 'seed candidate is still running after rollback'
-    rc=1
-  fi
-  return "$rc"
 }
 
 demo_seed_compose_input() {
@@ -2181,7 +1685,6 @@ demo_seed_compose_input() {
   for arg in "$@"; do
     case "$arg" in
       teagramd) mapped_args+=(teagramd-seed) ;;
-      teagramd-next) mapped_args+=(teagramd-next-seed) ;;
       *) mapped_args+=("$arg") ;;
     esac
   done
@@ -2209,70 +1712,61 @@ demo_render_config() {
   local destination="$1" tailnet_enabled
   tailnet_enabled=$(demo_tailnet_enabled) || return 1
   demo_prepare_client_config_dir
-  demo_prepare_haproxy_runtime
   demo_compose config --format json > "$destination"
   chmod 0600 "$destination"
   jq -e \
-    --arg haproxyConfigHash "$TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256" \
     --arg tailnetEnabled "$tailnet_enabled" \
     --arg tailnetOrigin "$DEMO_TAILNET_ORIGIN" '
     (.services.teagramd.ports // [] | length) == 0
-    and (.services["teagramd-next"].ports // [] | length) == 0
     and (.services.teagramd.build == null)
-    and (.services["teagramd-next"].build == null)
-    and .services.teagramd.image == .services["teagramd-next"].image
     and (.services.edge.ports | length) == 1
     and .services.edge.ports[0].host_ip == "127.0.0.1"
     and ((.services.edge.ports[0].target | tostring) == "8080")
     and ((.services | to_entries | map(.value.ports // []) | add | map(.target | tostring) | index("2443")) == null)
     and .services.teagramd.environment.TG_REGISTRATION == "open"
+    and .services.teagramd.environment.TG_PUBLIC_REGISTRATION == "open"
     and .services.teagramd.environment.TG_ADVERTISE_DEMO_GUEST_SIGN_UP == "true"
-    and .services["teagramd-next"].environment.TG_ADVERTISE_DEMO_GUEST_SIGN_UP == "true"
     and .services.teagramd.environment.TG_DEMO_GENERAL_CHAT_ENABLED == "true"
-    and .services["teagramd-next"].environment.TG_DEMO_GENERAL_CHAT_ENABLED == "true"
     and (.services.teagramd.environment.TG_TURNSTILE_SIGNIN_ENABLED == "false" or .services.teagramd.environment.TG_TURNSTILE_SIGNIN_ENABLED == "true")
-    and .services.teagramd.environment.TG_TURNSTILE_SIGNIN_ENABLED == .services["teagramd-next"].environment.TG_TURNSTILE_SIGNIN_ENABLED
     and .services.teagramd.environment.TG_LOG_LOGIN_CODES == "false"
     and .services.teagramd.environment.TG_LOG_AUTH_KEY_UNBINDS == "true"
-    and .services["teagramd-next"].environment.TG_LOG_AUTH_KEY_UNBINDS == "true"
     and .services.teagramd.environment.TG_MAX_FILE_BYTES == "16777216"
     and .services.teagramd.environment.TG_MAX_USER_STORAGE_BYTES == "268435456"
-    and .services.teagramd.environment.TG_WEBSOCKET_LISTEN_ADDR == ":2446"
-    and .services.teagramd.environment.TG_WEBSOCKET_ALLOWED_ORIGINS == ("https://web.teagram.io,https://demo.teagram.io" + (if $tailnetEnabled == "true" then "," + $tailnetOrigin else "" end))
-    and .services["teagramd-next"].environment.TG_WEBSOCKET_ALLOWED_ORIGINS == ("https://web.teagram.io,https://demo.teagram.io" + (if $tailnetEnabled == "true" then "," + $tailnetOrigin else "" end))
-    and .services.teagramd.environment.TG_WEBSOCKET_BROWSER_ONLY == "true"
-    and .services["teagramd-next"].environment.TG_WEBSOCKET_BROWSER_ONLY == "true"
+    and .services.teagramd.environment.TG_WEBSOCKET_LISTEN_ADDR == ""
+    and .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_LISTEN_ADDR == ":2446"
+    and .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR == "demo.teagram.io:443"
+    and .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS == ("https://web.teagram.io,https://demo.teagram.io" + (if $tailnetEnabled == "true" then "," + $tailnetOrigin else "" end))
+    and .services.teagramd.environment.TG_PUBLIC_WEBSOCKET_BROWSER_ONLY == "true"
     and .services.teagramd.environment.GOMAXPROCS == "1"
     and .services.teagramd.environment.GOMEMLIMIT == "320MiB"
     and (.services.teagramd.mem_limit | tostring) == "469762048"
-    and (.services["teagramd-next"].mem_limit | tostring) == "469762048"
     and (.services.postgres.mem_limit | tostring) == "335544320"
-    and .services.teagramd.environment.TG_CLIENT_ADDR_TRUST == "proxy-v2"
-    and .services.teagramd.environment.TG_CLIENT_ADDR_PROXY_CIDRS == "198.18.130.2/32"
-    and .services.teagramd.environment.HTTP_PROXY == "http://turnstile-egress:3128"
-    and .services.teagramd.environment.HTTPS_PROXY == "http://turnstile-egress:3128"
-    and .services.teagramd.environment.NO_PROXY == "localhost,127.0.0.1,postgres,teagramd,teagramd-next"
+    and .services.teagramd.environment.TG_CLIENT_ADDR_TRUST == "cf-connecting-ip"
+    and .services.teagramd.environment.TG_CLIENT_ADDR_PROXY_CIDRS == ""
+    and .services.teagramd.environment.TG_CLIENT_ADDR_CF_PROXY_CIDRS == "198.18.130.2/32,198.18.130.5/32"
+    and .services.teagramd.environment.HTTP_PROXY == ""
+    and .services.teagramd.environment.HTTPS_PROXY == ""
+    and .services.teagramd.environment.NO_PROXY == ""
     and .services.teagramd.environment.TG_TURNSTILE_SITE_KEY != ""
     and .services.teagramd.environment.TG_TURNSTILE_SECRET_KEY_FILE == "/run/secrets/teagram_demo_turnstile"
     and .services.teagramd.environment.TG_TURNSTILE_TEST_MODE == "false"
     and .services.teagramd.environment.TG_TURNSTILE_HOSTNAMES == ("web.teagram.io,demo.teagram.io" + (if $tailnetEnabled == "true" then ",teagram-dev.tailaa4918.ts.net" else "" end))
-    and .services["teagramd-next"].environment.TG_TURNSTILE_HOSTNAMES == ("web.teagram.io,demo.teagram.io" + (if $tailnetEnabled == "true" then ",teagram-dev.tailaa4918.ts.net" else "" end))
     and .services.teagramd.environment.TG_TURNSTILE_QA_BYPASS_TOKEN_FILE == "/run/secrets/teagram_demo_turnstile_qa_bypass"
-    and (.services.teagramd.networks | keys) == ["backend"]
+    and (.services.teagramd.networks | keys | sort) == ["backend", "demo_egress"]
     and .services.teagramd.networks.backend.ipv4_address == "198.18.130.253"
-    and .services["teagramd-next"].networks.backend.ipv4_address == "198.18.130.251"
+    and .services.teagramd.networks.demo_egress.ipv4_address == "198.18.132.2"
     and .networks.backend.internal == true
+    and .networks.backend.name == "teagram-demo_backend"
     and .networks.backend.ipam.config[0].subnet == "198.18.130.0/24"
-    and .services["turnstile-egress"].networks.backend.ipv4_address == "198.18.130.252"
-    and .services["turnstile-egress"].networks.egress.gw_priority == 1
-    and (.services["turnstile-egress"].ports // [] | length) == 0
-    and .services.teagramd.depends_on["turnstile-egress"].condition == "service_healthy"
-    and .services.haproxy.networks.backend.ipv4_address == "198.18.130.2"
-    and (.services.haproxy.ports // [] | length) == 0
-    and .services.haproxy.image == "mirror.gcr.io/library/haproxy:3.2-alpine@sha256:51f173c6825753d9e3a888b1004a1c2cb730936cc9178730a5c555246bd161a2"
-    and .services.haproxy.labels["com.teagram.demo.haproxy-config-sha256"] == $haproxyConfigHash
-    and .services.edge.depends_on.haproxy.condition == "service_healthy"
+    and .networks.demo_egress.internal == false
+    and .networks.demo_egress.enable_ipv6 == false
+    and .networks.demo_egress.ipam.config[0].subnet == "198.18.132.0/29"
+    and .networks.demo_egress.ipam.config[0].gateway == "198.18.132.1"
+    and ([.services | to_entries[] | select(.value.networks.demo_egress != null) | .key] == ["teagramd"])
+    and (.services.edge.depends_on.teagramd.condition == "service_started")
+    and .services.edge.networks.backend.ipv4_address == "198.18.130.2"
     and any(.services.edge.volumes[]; (.source | endswith("/deploy/teagram-demo/nginx-config")) and .target == "/etc/nginx/demo" and .read_only)
+    and any(.services.edge.volumes[]; (.source | endswith("/.state/teagram-demo/tmp/edge")) and .target == "/tmp" and (.read_only // false) == false)
     and (.services.edge.networks | keys | sort) == ["backend", "edge"]
     and (if $tailnetEnabled == "true" then
       .services["edge-tailnet"] != null
@@ -2280,13 +1774,13 @@ demo_render_config() {
       and .services["edge-tailnet"].ports[0].host_ip == "127.0.0.1"
       and ((.services["edge-tailnet"].ports[0].target | tostring) == "8081")
       and ((.services["edge-tailnet"].ports[0].published | tostring) == "8081")
+      and .services["edge-tailnet"].networks.backend.ipv4_address == "198.18.130.5"
       and (.services["edge-tailnet"].networks | keys | sort) == ["backend", "teagram-dev-tailnet"]
       and (.networks["teagram-dev-tailnet"].internal // false) == false
       and .networks["teagram-dev-tailnet"].ipam.config[0].gateway == "198.18.134.1"
       and .networks["teagram-dev-tailnet"].ipam.config[0].subnet == "198.18.134.0/24"
       and .networks["teagram-dev-tailnet"].driver_opts["com.docker.network.bridge.enable_ip_masquerade"] == "false"
       and any(.services["edge-tailnet"].volumes[]; (.source | endswith("/deploy/teagram-demo/nginx-tailnet.conf")) and .target == "/etc/nginx/tailnet/nginx.conf" and .read_only)
-      and any(.services["edge-tailnet"].volumes[]; (.source | endswith("/.state/teagram-demo/tmp/edge-tailnet")) and .target == "/tmp" and (.read_only // false) == false)
       else .services["edge-tailnet"] == null end)
     and .secrets.teagram_demo_turnstile.file == "/var/lib/teagram-demo/secrets/turnstile-secret-key"
     and .secrets.teagram_demo_turnstile_qa_bypass.file == "/var/lib/teagram-demo/secrets/turnstile-qa-bypass-token"

@@ -131,15 +131,10 @@ demo_render_config "$TARGET_RENDER" || {
 }
 jq -e --arg flag "$FLAG" --arg target "$TARGET" '
   .services.teagramd.environment[$flag] == $target
-  and .services["teagramd-next"].environment[$flag] == $target
   and .services.teagramd.environment.TG_ADVERTISE_DEMO_GUEST_SIGN_UP == "true"
-  and .services["teagramd-next"].environment.TG_ADVERTISE_DEMO_GUEST_SIGN_UP == "true"
   and .services.teagramd.environment.TG_DEMO_GENERAL_CHAT_ENABLED == "true"
-  and .services["teagramd-next"].environment.TG_DEMO_GENERAL_CHAT_ENABLED == "true"
   and .services.teagramd.environment.TG_TURNSTILE_SITE_KEY != ""
   and .services.teagramd.environment.TG_TURNSTILE_SECRET_KEY_FILE == "/run/secrets/teagram_demo_turnstile"
-  and .services["teagramd-next"].environment.TG_TURNSTILE_SITE_KEY != ""
-  and .services["teagramd-next"].environment.TG_TURNSTILE_SECRET_KEY_FILE == "/run/secrets/teagram_demo_turnstile"
   and .services.edge.ports[0].host_ip == "127.0.0.1"
   and (.services.edge.ports[0].published | tostring) == "8080"
   and ([.services[] | (.ports // [])[]? | .published | tostring] | index("2443")) == null

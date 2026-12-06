@@ -20,29 +20,24 @@ import (
 	"github.com/gotd/td/tgerr"
 )
 
-func TestEndpointDialHostUsesSelectedInternalService(t *testing.T) {
-	for _, test := range []struct {
-		endpoint string
-		wantHost string
-	}{
-		{endpoint: defaultEndpoint, wantHost: "teagramd"},
-		{endpoint: candidateEndpoint, wantHost: "teagramd-next"},
-	} {
-		t.Run(test.endpoint, func(t *testing.T) {
-			got, err := endpointDialHost(test.endpoint)
-			if err != nil {
-				t.Fatalf("resolve dial host for %q: %v", test.endpoint, err)
-			}
-			if got != test.wantHost {
-				t.Fatalf("dial host for %q = %q, want %q", test.endpoint, got, test.wantHost)
-			}
-		})
+func TestEndpointDialHostUsesOnlySingleInternalService(t *testing.T) {
+	got, err := endpointDialHost(defaultEndpoint)
+	if err != nil {
+		t.Fatalf("resolve dial host for %q: %v", defaultEndpoint, err)
+	}
+	if got != defaultEndpointHost {
+		t.Fatalf("dial host for %q = %q, want %q", defaultEndpoint, got, defaultEndpointHost)
+	}
+	for _, endpoint := range []string{"other:2443", "teagramd:2444"} {
+		if _, err := endpointDialHost(endpoint); err == nil {
+			t.Errorf("endpointDialHost(%q) succeeded, want unsupported endpoint", endpoint)
+		}
 	}
 }
 
 func TestVerificationClientOptionsUseSelectedEndpoint(t *testing.T) {
 	var gotHost string
-	err := withAccountUsingRunner(context.Background(), apiConfig{dcID: 2}, candidateEndpoint, accountSpec{}, "", nil, nil,
+	err := withAccountUsingRunner(context.Background(), apiConfig{dcID: 2}, defaultEndpoint, accountSpec{}, "", nil, nil,
 		func(_ context.Context, options telegram.Options, _ telegramClientAction) error {
 			if len(options.DCList.Options) != 1 {
 				t.Fatalf("verification client DC options = %d, want 1", len(options.DCList.Options))
@@ -56,7 +51,7 @@ func TestVerificationClientOptionsUseSelectedEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run verification client setup: %v", err)
 	}
-	if got, want := gotHost, candidateEndpointHost; got != want {
+	if got, want := gotHost, defaultEndpointHost; got != want {
 		t.Fatalf("verification client dial host = %q, want %q", got, want)
 	}
 }
@@ -66,7 +61,7 @@ func TestActivityClientOptionsUseSelectedEndpoint(t *testing.T) {
 	err := runActivitySessionUsingRunner(
 		context.Background(),
 		apiConfig{dcID: 2},
-		seedOptions{endpoint: candidateEndpoint},
+		seedOptions{endpoint: defaultEndpoint},
 		accountSpec{},
 		"",
 		"unused-session.json",
@@ -83,35 +78,32 @@ func TestActivityClientOptionsUseSelectedEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run activity client setup: %v", err)
 	}
-	if got, want := gotHost, candidateEndpointHost; got != want {
+	if got, want := gotHost, defaultEndpointHost; got != want {
 		t.Fatalf("activity client dial host = %q, want %q", got, want)
 	}
 }
 
 func TestValidateEndpointAllowsOnlyInternalDemoService(t *testing.T) {
-	t.Setenv("TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION", "")
-	for _, endpoint := range []string{defaultEndpoint, candidateEndpoint} {
-		if err := validateEndpoint(endpoint); err != nil {
-			t.Fatalf("internal endpoint %q: %v", endpoint, err)
-		}
+	if err := validateEndpoint(defaultEndpoint); err != nil {
+		t.Fatalf("internal endpoint %q: %v", defaultEndpoint, err)
 	}
-	if err := validateEndpointForMode(trustedProxyEndpoint, seedOptions{verifyTurnstile: true}); err != nil {
-		t.Fatalf("trusted proxy endpoint for Turnstile probe: %v", err)
+	if err := validateEndpointForMode(defaultEndpoint, seedOptions{verifyTurnstile: true}); err != nil {
+		t.Fatalf("direct endpoint for Turnstile probe: %v", err)
 	}
 	for _, test := range []struct {
 		endpoint string
 		options  seedOptions
 	}{
-		{endpoint: trustedProxyEndpoint},
-		{endpoint: defaultEndpoint, options: seedOptions{verifyTurnstile: true}},
-		{endpoint: candidateEndpoint, options: seedOptions{moderateDeleteMessageID: 81}},
+		{endpoint: "other:2443"},
+		{endpoint: "other:2443", options: seedOptions{verifyTurnstile: true}},
+		{endpoint: "other:2443", options: seedOptions{moderateDeleteMessageID: 81}},
 	} {
 		if err := validateEndpointForMode(test.endpoint, test.options); err == nil {
 			t.Fatalf("validateEndpointForMode(%q, %+v) succeeded", test.endpoint, test.options)
 		}
 	}
-	if err := validateEndpointForMode(defaultEndpoint, seedOptions{moderateDeleteMessageID: 81}); err == nil {
-		t.Fatal("direct moderation endpoint was accepted without the Lima-only setting")
+	if err := validateEndpointForMode(defaultEndpoint, seedOptions{moderateDeleteMessageID: 81}); err != nil {
+		t.Fatalf("direct moderation endpoint was rejected: %v", err)
 	}
 	for _, endpoint := range []string{
 		"demo.teagram.io:443",
@@ -120,7 +112,7 @@ func TestValidateEndpointAllowsOnlyInternalDemoService(t *testing.T) {
 		"postgres:5432",
 		"https://teagramd:2443",
 		"teagramd:2444",
-		"teagramd-next:2444",
+		"other:2443",
 	} {
 		t.Run(endpoint, func(t *testing.T) {
 			if err := validateEndpoint(endpoint); err == nil {
@@ -131,14 +123,14 @@ func TestValidateEndpointAllowsOnlyInternalDemoService(t *testing.T) {
 }
 
 func TestParseVerifyTurnstileRequiresExpectedSigninMode(t *testing.T) {
-	options, err := parseOptions([]string{"--verify-turnstile", "--expect-signin-enabled=false", "--endpoint", trustedProxyEndpoint})
+	options, err := parseOptions([]string{"--verify-turnstile", "--expect-signin-enabled=false", "--endpoint", defaultEndpoint})
 	if err != nil {
 		t.Fatalf("parse explicit disabled sign-in mode: %v", err)
 	}
 	if !options.verifyTurnstile || !options.expectedSigninModeSet || options.expectedSigninEnabled {
 		t.Fatalf("parsed Turnstile options = %+v, want explicit disabled sign-in mode", options)
 	}
-	if _, err := parseOptions([]string{"--verify-turnstile", "--endpoint", trustedProxyEndpoint}); err == nil {
+	if _, err := parseOptions([]string{"--verify-turnstile", "--endpoint", defaultEndpoint}); err == nil {
 		t.Fatal("Turnstile verification accepted an unspecified sign-in mode")
 	}
 	if _, err := parseOptions([]string{"--check", "--expect-signin-enabled=false"}); err == nil {
@@ -146,7 +138,7 @@ func TestParseVerifyTurnstileRequiresExpectedSigninMode(t *testing.T) {
 	}
 }
 
-func TestModerationDefaultsToTrustedProxyEndpoint(t *testing.T) {
+func TestModerationDefaultsToDirectInternalEndpoint(t *testing.T) {
 	t.Setenv("TG_DEMO_GENERAL_CHAT_ENABLED", "true")
 	for _, args := range [][]string{
 		{"--moderate-delete-message", "81"},
@@ -157,8 +149,8 @@ func TestModerationDefaultsToTrustedProxyEndpoint(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse moderation options %v: %v", args, err)
 		}
-		if options.endpoint != trustedProxyEndpoint {
-			t.Fatalf("moderation options %v endpoint = %q, want trusted production proxy %q", args, options.endpoint, trustedProxyEndpoint)
+		if options.endpoint != defaultEndpoint || !options.requireExistingOwnerSession {
+			t.Fatalf("moderation options %v = %+v, want the direct endpoint and an existing owner session", args, options)
 		}
 		if err := validateEndpointForMode(options.endpoint, options); err != nil {
 			t.Fatalf("validate moderation endpoint for %v: %v", args, err)
@@ -168,7 +160,6 @@ func TestModerationDefaultsToTrustedProxyEndpoint(t *testing.T) {
 
 func TestGeneralModerationSmokeModeEndpointsAndArguments(t *testing.T) {
 	t.Setenv("TG_DEMO_GENERAL_CHAT_ENABLED", "true")
-	t.Setenv("TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION", "true")
 	const marker = "0123456789abcdef0123456789abcdef"
 
 	prepare, err := parseOptions([]string{"--prepare-general-moderation-smoke", "--moderation-smoke-marker", marker})
@@ -178,19 +169,19 @@ func TestGeneralModerationSmokeModeEndpointsAndArguments(t *testing.T) {
 	if prepare.endpoint != defaultEndpoint || validateEndpointForMode(prepare.endpoint, prepare) != nil {
 		t.Fatalf("smoke preparation endpoint = %q, want private endpoint %q", prepare.endpoint, defaultEndpoint)
 	}
-	if err := validateEndpointForMode(trustedProxyEndpoint, prepare); err == nil {
-		t.Fatal("smoke preparation accepted the production proxy endpoint")
+	if err := validateEndpointForMode("other:2443", prepare); err == nil {
+		t.Fatal("smoke preparation accepted an unsupported endpoint")
 	}
 
 	verify, err := parseOptions([]string{"--verify-general-moderation-smoke", "--moderation-smoke-marker", marker, "--moderation-smoke-message-id", "81"})
 	if err != nil {
 		t.Fatalf("parse smoke verification options: %v", err)
 	}
-	if verify.endpoint != trustedProxyEndpoint || validateEndpointForMode(verify.endpoint, verify) != nil {
-		t.Fatalf("smoke verification endpoint = %q, want HAProxy %q", verify.endpoint, trustedProxyEndpoint)
+	if verify.endpoint != defaultEndpoint || !verify.requireExistingOwnerSession || validateEndpointForMode(verify.endpoint, verify) != nil {
+		t.Fatalf("smoke verification options = %+v, want the direct endpoint and an existing owner session", verify)
 	}
-	if err := validateEndpointForMode(candidateEndpoint, verify); err == nil {
-		t.Fatal("smoke verification accepted a candidate backend endpoint")
+	if err := validateEndpointForMode("other:2443", verify); err == nil {
+		t.Fatal("smoke verification accepted an unsupported endpoint")
 	}
 	if err := validateEndpointForMode(defaultEndpoint, verify); err != nil {
 		t.Fatalf("single-server moderation verification endpoint: %v", err)
@@ -200,8 +191,8 @@ func TestGeneralModerationSmokeModeEndpointsAndArguments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse smoke cleanup options: %v", err)
 	}
-	if cleanup.endpoint != trustedProxyEndpoint || validateEndpointForMode(cleanup.endpoint, cleanup) != nil {
-		t.Fatalf("smoke cleanup endpoint = %q, want HAProxy %q", cleanup.endpoint, trustedProxyEndpoint)
+	if cleanup.endpoint != defaultEndpoint || !cleanup.requireExistingOwnerSession || validateEndpointForMode(cleanup.endpoint, cleanup) != nil {
+		t.Fatalf("smoke cleanup options = %+v, want the direct endpoint and an existing owner session", cleanup)
 	}
 	if err := validateEndpointForMode(defaultEndpoint, cleanup); err != nil {
 		t.Fatalf("private smoke cleanup endpoint: %v", err)
@@ -228,18 +219,18 @@ func TestValidGeneralChatUsernameMatchesSignupRules(t *testing.T) {
 	}
 }
 
-func TestSeedOwnerSessionCanBeReusedThroughProductionProxy(t *testing.T) {
+func TestSeedOwnerSessionRequirementIsIndependentOfEndpoint(t *testing.T) {
 	validOwner := &tg.User{Username: "demo_seed_owner"}
-	if usable, err := seedOwnerSessionUsable(true, validOwner, "demo_seed_owner", trustedProxyEndpoint); err != nil || !usable {
+	if usable, err := seedOwnerSessionUsable(true, validOwner, "demo_seed_owner", true); err != nil || !usable {
 		t.Fatalf("valid seed-owner session usable=%t err=%v, want reusable", usable, err)
 	}
-	if usable, err := seedOwnerSessionUsable(true, &tg.User{Username: "other"}, "demo_seed_owner", trustedProxyEndpoint); err == nil || usable {
+	if usable, err := seedOwnerSessionUsable(true, &tg.User{Username: "other"}, "demo_seed_owner", true); err == nil || usable {
 		t.Fatalf("other-account session usable=%t err=%v, want rejected", usable, err)
 	}
-	if usable, err := seedOwnerSessionUsable(false, nil, "demo_seed_owner", trustedProxyEndpoint); err == nil || usable {
+	if usable, err := seedOwnerSessionUsable(false, nil, "demo_seed_owner", true); err == nil || usable {
 		t.Fatalf("missing production session usable=%t err=%v, want rejected without sign-in", usable, err)
 	}
-	if usable, err := seedOwnerSessionUsable(false, nil, "demo_seed_owner", defaultEndpoint); err != nil || usable {
+	if usable, err := seedOwnerSessionUsable(false, nil, "demo_seed_owner", false); err != nil || usable {
 		t.Fatalf("missing private seed session usable=%t err=%v, want private re-authentication", usable, err)
 	}
 }
@@ -461,7 +452,7 @@ func TestSeedOwnerUsesPersistentSessionFile(t *testing.T) {
 	err := withSeedOwnerUsingRunner(
 		context.Background(),
 		apiConfig{dcID: 2},
-		seedOptions{endpoint: trustedProxyEndpoint, ownerUsername: "demo_seed_owner"},
+		seedOptions{endpoint: defaultEndpoint, ownerUsername: "demo_seed_owner", requireExistingOwnerSession: true},
 		"unused-password",
 		nil,
 		func(_ context.Context, options telegram.Options, _ telegramClientAction) error {

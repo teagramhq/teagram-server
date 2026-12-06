@@ -40,11 +40,9 @@ git -C "$TEST_REPO" checkout --quiet --detach "$PREVIOUS_SHA"
 mkdir -p "$TEST_DIR/deploy/teagram-demo/nginx-config" "$TEST_DIR/.state/teagram-demo"
 cp -- "$REPO_ROOT/deploy/teagram-demo/demo-common.sh" \
   "$TEST_DIR/deploy/teagram-demo/demo-common.sh"
-cp -- "$REPO_ROOT/deploy/teagram-demo/haproxy.cfg" \
-  "$REPO_ROOT/deploy/teagram-demo/render-haproxy-config.py" \
-  "$TEST_DIR/deploy/teagram-demo/"
 cp -- "$REPO_ROOT/deploy/teagram-demo/nginx-config/nginx.conf" \
   "$REPO_ROOT/deploy/teagram-demo/nginx-config/common-locations.conf" \
+  "$REPO_ROOT/deploy/teagram-demo/nginx-config/demo-common-locations.conf" \
   "$TEST_DIR/deploy/teagram-demo/nginx-config/"
 if [[ "$ROOTLESS_FIXTURE" == true ]]; then
   printf '%s\n' "$PREVIOUS_SHA" "$TARGET_SHA" "$ZERO_HASH" "$ZERO_HASH" - "$ZERO_HASH" resetting \
