@@ -34,7 +34,6 @@ CUTOVER_COMMITTED=0
 ROLLBACK_CONFIRMED=0
 POST_CUTOVER_RETENTION_FAILED=0
 CLIENT_CONFIG_UPDATED=0
-TAILNET_STATE_CAPTURED=0
 PREV_TAILNET_ENABLED=false
 PREV_WEB_RELEASE=
 DEMO_ENV_BACKUP=
@@ -359,7 +358,6 @@ fi
 
 PREV_TAILNET_ENABLED=$(demo_capture_tailnet_listener_state) ||
   demo_fail 'tailnet listener state could not be captured before deployment'
-TAILNET_STATE_CAPTURED=1
 PREV_WEB_RELEASE=$(demo_reconcile_web_release)
 mapfile -t POSTGRES_IDS < <(demo_compose ps --status running -q postgres)
 ((${#POSTGRES_IDS[@]} == 1)) || demo_fail 'running demo database is missing or ambiguous'

@@ -22,8 +22,12 @@ GIT_RESET_LOG="$TEST_DIR/git-resets.log"
 TARGET_SHA=$(git -C "$REPO_ROOT" rev-parse HEAD)
 if PREVIOUS_SHA=$(git -C "$REPO_ROOT" rev-parse --verify "${TARGET_SHA}^2" 2>/dev/null); then
   :
+elif PREVIOUS_SHA=$(git -C "$REPO_ROOT" rev-parse --verify "${TARGET_SHA}^1" 2>/dev/null); then
+  :
 else
-  PREVIOUS_SHA=$(git -C "$REPO_ROOT" rev-parse --verify "${TARGET_SHA}^1")
+  # This contract rejects pending maintenance before it resets the checkout,
+  # so a shallow CI checkout can use the target itself as the prior revision.
+  PREVIOUS_SHA=$TARGET_SHA
 fi
 ZERO_HASH=$(printf '%064d' 0)
 REAL_GIT=$(command -v git)

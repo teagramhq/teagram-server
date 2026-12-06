@@ -857,11 +857,12 @@ demo_require_edge_configuration_current() {
   }
   target_hash=$(demo_compose config --hash edge | awk '$1 == "edge" {print $2}') || return 1
   live_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "${edge_ids[0]}") || return 1
-  [[ "$target_hash" =~ ^[0-9a-f]{64}$ && "$live_hash" == "$target_hash" ]] &&
-    demo_edge_uses_directory_mount "${edge_ids[0]}" || {
-    demo_fail 'edge configuration has drifted from the current Compose contract'
-    return 1
-  }
+  if [[ "$target_hash" =~ ^[0-9a-f]{64}$ && "$live_hash" == "$target_hash" ]] &&
+    demo_edge_uses_directory_mount "${edge_ids[0]}"; then
+    return 0
+  fi
+  demo_fail 'edge configuration has drifted from the current Compose contract'
+  return 1
 }
 
 demo_wait_migration() {
