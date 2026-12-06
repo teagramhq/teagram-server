@@ -323,7 +323,10 @@ export function registerWebSocketObservation(session, observation) {
 // page target, and every worker's own workers through autoAttachRelated.
 // Playwright's CDP sessions cannot address flat child sessions, so worker
 // traffic is read through non-flat sessions.
-export async function registerWorkerWebSocketObservation(browser, pageSession, observation) {
+export async function registerWorkerWebSocketObservation(browser, pageSession, observation, {
+  beforeNetworkEnable,
+  onNetworkEnabled,
+} = {}) {
   const browserSession = await browser.newBrowserCDPSession();
   // Auto-attach for descendants needs its own session: autoAttachRelated replaces
   // a session's setAutoAttach.
@@ -414,7 +417,9 @@ export async function registerWorkerWebSocketObservation(browser, pageSession, o
       });
       const target = { sessionId, replies: new Map(), networkEnableId: 0, networkEnabled: false, scriptLoaded };
       sessions.set(sessionId, target);
+      if (typeof beforeNetworkEnable === "function") await beforeNetworkEnable(event.targetInfo);
       await command(target, "Network.enable");
+      if (typeof onNetworkEnabled === "function") onNetworkEnabled(event.targetInfo);
       await command(target, "Runtime.runIfWaitingForDebugger");
       ready = true;
     } catch {
@@ -609,7 +614,10 @@ export async function readiness(releasePath, { testOnly = {} } = {}) {
     const session = await context.newCDPSession(page);
     await session.send("Network.enable");
     registerWebSocketObservation(session, websocket);
-    await registerWorkerWebSocketObservation(browser, session, websocket);
+    await registerWorkerWebSocketObservation(browser, session, websocket, {
+      beforeNetworkEnable: testOnly.beforeWorkerNetworkEnable,
+      onNetworkEnabled: testOnly.onWorkerNetworkEnabled,
+    });
     page.on("response", (response) => {
       if (response.status() === 502) asset502Count += 1;
     });

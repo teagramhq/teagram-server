@@ -298,13 +298,13 @@ async function settle() {
   for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
-async function sharedWorkerObservation(options = {}, observationOptions = {}) {
+async function sharedWorkerObservation(options = {}, observationOptions = {}, workerObserverOptions = {}) {
   const value = observation(observationOptions);
   const log = [];
   const browser = fakeCdpSession({ ...options, log });
   const related = fakeCdpSession({ log });
   const page = fakeCdpSession(options);
-  await registerWorkerWebSocketObservation(fakeBrowser(browser, related), page, value);
+  await registerWorkerWebSocketObservation(fakeBrowser(browser, related), page, value, workerObserverOptions);
   browser.emit("Target.attachedToTarget", {
     sessionId: "paused-worker",
     targetInfo: { targetId: "worker", type: "shared_worker" },
@@ -409,6 +409,26 @@ test("a worker is not released before its Network domain is enabled", async () =
   const held = await sharedWorkerObservation({ replies: false });
   assert.equal(held.browser.sent.some((entry) => entry.method === "Target.detachFromTarget"), false);
   assert.equal(held.browser.sent.some((entry) => entry.method === "Runtime.runIfWaitingForDebugger"), false);
+});
+
+test("worker Network.enable setup can be delayed before the observer-ready callback", async () => {
+  let releaseSetup;
+  const setupGate = new Promise((resolve) => { releaseSetup = resolve; });
+  const callbacks = [];
+  const held = await sharedWorkerObservation({ scriptLoaded: "before" }, { expectedWorkerConnectionCount: 1 }, {
+    beforeNetworkEnable: async (targetInfo) => {
+      callbacks.push(`before:${targetInfo.type}`);
+      await setupGate;
+    },
+    onNetworkEnabled: (targetInfo) => callbacks.push(`enabled:${targetInfo.type}`),
+  });
+
+  assert.deepEqual(callbacks, ["before:shared_worker"]);
+  assert.equal(held.browser.sent.some((entry) => entry.method === "Network.enable"), false);
+  releaseSetup();
+  await settle();
+  assert.deepEqual(callbacks, ["before:shared_worker", "enabled:shared_worker"]);
+  assert.equal(held.browser.sent.some((entry) => entry.method === "Network.enable"), true);
 });
 
 test("an early SharedWorker script-load signal before Network.enable is proven by its socket", async () => {
