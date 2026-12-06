@@ -300,7 +300,7 @@ demo_cleanup() {
     printf 'demo deployment remains verified at revision=%s; image retention failed\n' "$SHA" >&2
   elif (( rc != 0 && ROLLBACK_CONFIRMED == 1 )); then
     printf 'demo rollback verified; preserving checkout revision=%s for the active edge config\n' "$SHA" >&2
-    rc=76
+    rc=75
   elif (( rc != 0 && CUTOVER_COMMITTED == 1 )); then
     rc=75
   fi

@@ -8,13 +8,9 @@ unset DEMO_DEPLOY_LOCK_HELD
 
 restore_checkout_after_deploy() {
   local deploy_rc=$1 previous=$2
-  # The deploy scripts reserve status 75 for a committed cutover with failed post-cutover maintenance.
+  # Status 75 preserves the requested checkout for a verified deployment state.
   if (( deploy_rc == 75 )); then
-    printf 'deployment cutover committed at revision=%s; preserving the checkout after post-cutover maintenance failed\n' \
-      "$SHA" >&2
-    return 0
-  elif (( deploy_rc == 76 )); then
-    printf 'deployment rolled back successfully; preserving the checkout after a verified rollback at revision=%s\n' \
+    printf 'deployment ended with checkout-preserving status at revision=%s\n' \
       "$SHA" >&2
     return 0
   fi

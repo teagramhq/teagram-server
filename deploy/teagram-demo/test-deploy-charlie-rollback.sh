@@ -190,8 +190,8 @@ if ROLLBACK_FUNCTION="$ROLLBACK_FUNCTION" FIXTURE_DIR="$TMP_DIR" \
 else
   rollback_status=$?
 fi
-[[ "$rollback_status" == 76 ]] || {
-  printf 'verified health-check rollback returned %s instead of status 76\n' "$rollback_status" >&2
+[[ "$rollback_status" == 75 ]] || {
+  printf 'verified health-check rollback returned %s instead of status 75\n' "$rollback_status" >&2
   exit 1
 }
 
@@ -250,8 +250,8 @@ if ROLLBACK_FUNCTION="$ROLLBACK_FUNCTION" FIXTURE_DIR="$TMP_DIR" \
 else
   rollback_status=$?
 fi
-[[ "$rollback_status" == 76 ]] || {
-  printf 'verified seed-failure rollback returned %s instead of status 76\n' "$rollback_status" >&2
+[[ "$rollback_status" == 75 ]] || {
+  printf 'verified seed-failure rollback returned %s instead of status 75\n' "$rollback_status" >&2
   exit 1
 }
 

@@ -98,7 +98,7 @@ grep -Fq 'set $teagramd http://teagramd:2446;' \
   "$FORCED_REPO/deploy/teagram-demo/nginx-config/nginx.conf"
 ! grep -Fq 'haproxy' "$FORCED_REPO/deploy/teagram-demo/nginx-config/nginx.conf"
 printf 'previous\n' > "$SERVER_STATE"
-exit 76
+exit 75
 SH
 chmod 0755 "$MOCK_DEPLOY"
 printf '%s\n' previous-revision > "$HEAD_STATE"
@@ -149,6 +149,25 @@ source = Path(sys.argv[1]).read_text(encoding="utf-8")
 destination = Path(sys.argv[2])
 repo = shlex.quote(sys.argv[3])
 rootless = sys.argv[4] == "true"
+# The first Charlie rollout enters through the installed pre-cutover wrapper.
+pre_cutover_restore = r'''restore_checkout_after_deploy() {
+  local deploy_rc=$1 previous=$2
+  if (( deploy_rc == 75 )); then
+    return 0
+  fi
+  if (( deploy_rc == 0 )); then
+    return 0
+  fi
+  git -C "$REPO" reset --hard "$previous" || {
+    echo "deploy failed and checkout restore failed; requested=$SHA previous=$previous" >&2
+    return 1
+  }
+}'''
+restore_start = source.index("restore_checkout_after_deploy() {")
+restore_end = source.index("\n}\n", restore_start) + 2
+source = source[:restore_start] + pre_cutover_restore + source[restore_end:]
+if "deploy_rc == 76" in source:
+    raise SystemExit("rollback fixture unexpectedly uses the post-cutover wrapper")
 source = source.replace("readonly REPO=/opt/teagram-demo", f"readonly REPO={repo}")
 source = source.replace(
     'source "$REPO/deploy/teagram-demo/demo-common.sh"',
@@ -179,8 +198,8 @@ if output=$(PATH="$FORCED_GIT_SHIM:$PATH" \
 else
   status=$?
 fi
-[[ "$status" == 76 ]] || {
-  printf 'forced command returned %s instead of verified-rollback status 76: %s\n' "$status" "$output" >&2
+[[ "$status" == 75 ]] || {
+  printf 'forced command returned %s instead of verified-rollback status 75: %s\n' "$status" "$output" >&2
   exit 1
 }
 [[ "$(<"$HEAD_STATE")" == "$TARGET_SHA" && "$(<"$SERVER_STATE")" == previous ]] || {

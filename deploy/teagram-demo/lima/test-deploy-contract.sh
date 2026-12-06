@@ -354,18 +354,17 @@ git() { printf '%s\n' "$*" >> "$GIT_LOG"; }
 : > "$GIT_LOG"
 restore_checkout_after_deploy 75 previous-revision 2> "$TMP_DIR/post-cutover.err"
 [[ ! -s "$GIT_LOG" ]]
-grep -Fq 'preserving the checkout after post-cutover maintenance failed' "$TMP_DIR/post-cutover.err"
-restore_checkout_after_deploy 76 previous-revision 2> "$TMP_DIR/rollback-preserved.err"
-[[ ! -s "$GIT_LOG" ]]
-grep -Fq 'preserving the checkout after a verified rollback' "$TMP_DIR/rollback-preserved.err"
+grep -Fq 'checkout-preserving status' "$TMP_DIR/post-cutover.err"
+restore_checkout_after_deploy 76 previous-revision 2> "$TMP_DIR/unrecognized-status.err"
+grep -Fqx -- '-C /opt/teagram-demo reset --hard previous-revision' "$GIT_LOG"
 restore_checkout_after_deploy 1 previous-revision
 grep -Fqx -- '-C /opt/teagram-demo reset --hard previous-revision' "$GIT_LOG"
 BASH
 if env FORCED_CHECKOUT_FUNCTION="$FORCED_CHECKOUT_FUNCTION" TMP_DIR="$TMP_DIR" \
   bash "$TMP_DIR/forced-checkout-regression.sh"; then
-  ok 'post-cutover failures preserve the committed checkout while pre-cutover failures restore it'
+  ok 'status 75 preserves the checkout while unrecognized failures restore it'
 else
-  not_ok 'post-cutover failures preserve the committed checkout while pre-cutover failures restore it'
+  not_ok 'status 75 preserves the checkout while unrecognized failures restore it'
 fi
 
 ALPINE_FUNCTIONS="$TMP_DIR/alpine-functions.sh"
@@ -1101,8 +1100,8 @@ checks = {
         and 'elif (( rc != 0 && CUTOVER_COMMITTED == 1 ))' in charlie_cleanup
         and 'rc=75' in charlie_cleanup
     ),
-    "forced command preserves the checkout for committed deploys and verified rollbacks": (
-        'deploy_rc == 75' in forced and 'deploy_rc == 76' in forced
+    "forced command uses status 75 for checkout-preserving deployment states": (
+        'deploy_rc == 75' in forced and 'deploy_rc == 76' not in forced
     )
     and 'restore_checkout_after_deploy "$deploy_rc" "$previous"' in forced,
     "all writable Lima runtime paths are outside the privileged checkout": all(
