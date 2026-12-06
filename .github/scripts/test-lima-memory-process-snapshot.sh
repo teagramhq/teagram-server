@@ -1139,12 +1139,18 @@ touch "$runtime_ready"
 # Fix cgroup and first runtime timestamps so pairing assertions do not depend
 # on sampler scheduling. The final response is positioned relative to the peak.
 runtime_fixture_clock=
+runtime_clock_race="$fixture/runtime-clock-race"
 date() {
   if [[ ${runtime_fixture_clock:-} =~ ^[0-9]+$ ]]; then
     printf '%s\n' "$runtime_fixture_clock"
     return 0
   fi
-  case "$(<"$runtime_cgroup/memory.current")" in
+  local sampled_current=${current_bytes:-}
+  if [[ "$sampled_current" == 3150000 && -e "$runtime_clock_race" ]]; then
+    rm -f -- "$runtime_clock_race" || return 1
+    printf '2800000\n' >"$runtime_cgroup/memory.current" || return 1
+  fi
+  case "$sampled_current" in
     3100000) printf '1100000000\n' ;;
     3150000) printf '2000000000\n' ;;
     2800000) printf '2080000000\n' ;;
@@ -1306,6 +1312,9 @@ fi
 runtime_request_count_before_new_peak=$(awk 'END { print NR + 0 }' "$runtime_request_samples")
 # A new high-water row less than 512 KiB above the prior pair still needs its
 # own Go reading; the final gate cannot reuse the earlier current sample.
+# Force memory.current to fall after the sampler reads 3.15 MB but before it
+# timestamps the row. The row must keep the timestamp for its captured value.
+: >"$runtime_clock_race"
 printf '3150000\n' >"$runtime_cgroup/memory.current"
 printf 'anon 2550000\nfile 100000\nkernel 400000\n' >"$runtime_cgroup/memory.stat"
 for _ in $(seq 200); do
@@ -1356,9 +1365,11 @@ if [[ -e "$runtime_error" ]]; then
 fi
 expected_peak_cgroup_sample=$(lima_memory_best_cgroup_sample "$runtime_prefix-history")
 if [[ -z "$expected_peak_cgroup_sample" ]] ||
-  ! IFS='|' read -r _ expected_peak_current _ <<<"$expected_peak_cgroup_sample" ||
-  [[ "$expected_peak_current" != 3150000 ]]; then
-  printf 'cgroup history did not retain the 3150000 high-water row\n' >&2
+  ! IFS='|' read -r expected_peak_timestamp expected_peak_current _ <<<"$expected_peak_cgroup_sample" ||
+  [[ "$expected_peak_current" != 3150000 || "$expected_peak_timestamp" != 2000000000 ||
+    -e "$runtime_clock_race" ]]; then
+  printf 'cgroup history did not retain the 3150000 row with its captured-current timestamp: %s\n' \
+    "$expected_peak_cgroup_sample" >&2
   exit 1
 fi
 # Flush after the lower row is nearest while the recorded peak remains inside
