@@ -1136,6 +1136,22 @@ printf '2600000\n' >"$runtime_cgroup/memory.current"
 printf 'anon 2100000\nfile 100000\nkernel 400000\n' >"$runtime_cgroup/memory.stat"
 touch "$runtime_ready"
 
+# Fix cgroup and first runtime timestamps so pairing assertions do not depend
+# on sampler scheduling. The final response is positioned relative to the peak.
+runtime_fixture_clock=
+date() {
+  if [[ ${runtime_fixture_clock:-} =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$runtime_fixture_clock"
+    return 0
+  fi
+  case "$(<"$runtime_cgroup/memory.current")" in
+    3100000) printf '1100000000\n' ;;
+    3150000) printf '2000000000\n' ;;
+    2800000) printf '2080000000\n' ;;
+    *) printf '1000000000\n' ;;
+  esac
+}
+
 runtime_curl_calls=0
 curl() {
   local output='' sample_unix_nano=''
@@ -1189,6 +1205,11 @@ curl() {
     printf '%s\n' "$lower_sample_row" >>"$runtime_prefix-history"
   fi
   if [[ -z "$sample_unix_nano" ]]; then
+    local runtime_fixture_clock
+    case "$runtime_curl_calls" in
+      1) runtime_fixture_clock=1150000000 ;;
+      *) runtime_fixture_clock=2075000000 ;;
+    esac
     sample_unix_nano=$(date +%s%N)
   fi
   printf '{"sample_unix_nano":%s,"heap_live_bytes":%s}\n' "$sample_unix_nano" "$runtime_curl_calls" >"$output"
