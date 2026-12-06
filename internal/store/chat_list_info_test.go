@@ -10,6 +10,7 @@ import (
 )
 
 func TestChatListInfoSnapshotReturnsCountsFor100Chats(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL generate_series and raw SQL fixtures for chat counts")
 	t.Parallel()
 	ctx := context.Background()
 	s, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore())

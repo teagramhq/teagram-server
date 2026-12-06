@@ -15,6 +15,7 @@ import (
 // same database.
 func TestDSNIsolatesDatabases(t *testing.T) {
 	t.Parallel()
+	pgtest.SkipSQLite(t, "uses pgx metadata and Postgres database cloning")
 	ctx := t.Context()
 
 	connA, err := pgx.Connect(ctx, pgtest.DSN(t))

@@ -46,6 +46,7 @@ func TestUsernameLookupBurstCap(t *testing.T) {
 // handles). It seeds the lookup table with timestamps spread across 24 hours
 // so the burst cap does not interfere.
 func TestUsernameLookupQuota(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to seed username lookup history")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s, err := store.Open(context.Background(), dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
@@ -85,6 +86,7 @@ func TestUsernameLookupQuota(t *testing.T) {
 // increment the distinct count. It seeds the table with 100 distinct handles
 // spread across 24 hours, then retries one of them.
 func TestUsernameLookupRetrySame(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to seed username lookup history")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s, err := store.Open(context.Background(), dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))

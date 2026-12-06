@@ -70,6 +70,7 @@ func photoDerivativeConn(t *testing.T, ctx context.Context, dsn string) *pgx.Con
 }
 
 func TestPhotoDerivativesEnforceBoundsAndPresence(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL photo derivative fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -182,6 +183,7 @@ func TestPhotoDerivativesEnforceBoundsAndPresence(t *testing.T) {
 }
 
 func TestPhotoDerivativesFinalizeOnPublishAndKeepLegacyPhotosOriginalOnly(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL photo derivative fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -245,6 +247,7 @@ func TestPhotoDerivativesFinalizeOnPublishAndKeepLegacyPhotosOriginalOnly(t *tes
 }
 
 func TestPhotoQuotaCountsPersistedDerivativeBytes(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL photo derivative fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -269,6 +272,7 @@ func TestPhotoQuotaCountsPersistedDerivativeBytes(t *testing.T) {
 }
 
 func TestPhotoAssemblyPublishesDerivativesWithStoredFlag(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL photo derivative fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -309,6 +313,7 @@ func TestPhotoAssemblyPublishesDerivativesWithStoredFlag(t *testing.T) {
 }
 
 func TestPhotoAssemblyFallsBackWhenDerivativeInsertRejected(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL photo derivative fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -367,6 +372,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_test_photo_derivative_insert();`); err != n
 }
 
 func TestFailedPhotoPublicationRollsBackCandidateDerivatives(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw connections and triggers to reject publication")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -407,6 +413,7 @@ func TestFailedPhotoPublicationRollsBackCandidateDerivatives(t *testing.T) {
 }
 
 func TestPhotoDerivativeMetadataHydratesAcrossStoreRecreation(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw connections to seed and publish derivative metadata")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -459,6 +466,7 @@ func assertHydratedPhotoDerivative(t *testing.T, file store.File, stripped []byt
 }
 
 func TestPhotoDerivativeMigrationPreservesExistingPhotoMetadata(t *testing.T) {
+	pgtest.SkipSQLite(t, "replays a migration against a disposable Postgres schema")
 	t.Parallel()
 	ctx := context.Background()
 	conn, _ := profilePhotoDatabaseBefore(t, ctx, photoDerivativesMigration)
@@ -496,6 +504,7 @@ func TestPhotoDerivativeMigrationPreservesExistingPhotoMetadata(t *testing.T) {
 }
 
 func TestPhotoDerivativeRowsCascadeThroughBothMediaErasurePaths(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

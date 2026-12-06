@@ -60,7 +60,6 @@ InsertNewMessageEvents	unnest
 InsertRegistrationInvite	CTE INSERT
 InsertSavedGIF	cast to text[]
 InsertUserRegistrationInvite	CTE INSERT
-IsServerAdministrator	PostgreSQL boolean aggregate
 LiveProfilePhotosForDeletion	cast to bigint[]
 LockMessageSearchPostingDialogBuckets	cast to bigint[]
 MarkChatRemovalEventsDeliveredForAuthKey	unnest

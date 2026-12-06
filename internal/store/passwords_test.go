@@ -82,6 +82,7 @@ func TestPasswordCRUD(t *testing.T) {
 }
 
 func TestPasswordVerifierEncryptedAtRest(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -123,6 +124,7 @@ func TestPasswordVerifierEncryptedAtRest(t *testing.T) {
 }
 
 func TestPendingUserSetPromoteClear(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query SetPendingUser")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -167,6 +169,7 @@ func TestPendingUserSetPromoteClear(t *testing.T) {
 }
 
 func TestSetPendingUserPersistsAndRefreshesDatabaseStart(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
@@ -219,6 +222,7 @@ func TestSetPendingUserPersistsAndRefreshesDatabaseStart(t *testing.T) {
 }
 
 func TestAuthKeyByIDReturnsPostgresComputedPendingLease(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
@@ -254,6 +258,7 @@ func TestAuthKeyByIDReturnsPostgresComputedPendingLease(t *testing.T) {
 }
 
 func TestPromotePendingUserMismatchFailsClosed(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -291,6 +296,7 @@ func TestPromotePendingUserMismatchFailsClosed(t *testing.T) {
 }
 
 func TestSetPendingUserClearsExistingBinding(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -324,6 +330,7 @@ func TestSetPendingUserClearsExistingBinding(t *testing.T) {
 }
 
 func TestSetPendingUserMissingKeyFailsClosed(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query SetPendingUser")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -338,6 +345,7 @@ func TestSetPendingUserMissingKeyFailsClosed(t *testing.T) {
 }
 
 func TestPendingLoginExpiryAndLegacyRowsFailClosed(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query SetPendingUser")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
@@ -408,6 +416,7 @@ func TestPendingLoginExpiryAndLegacyRowsFailClosed(t *testing.T) {
 }
 
 func TestPromotePendingUserRequiresCurrentUnexpiredGeneration(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query SetPendingUser")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
@@ -468,6 +477,7 @@ func TestPromotePendingUserRequiresCurrentUnexpiredGeneration(t *testing.T) {
 }
 
 func TestPromotePendingUserRechecksExpiryAfterLockWait(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)

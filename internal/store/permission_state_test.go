@@ -10,6 +10,7 @@ import (
 )
 
 func TestNewGroupChannelPermissionStateDefaults(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

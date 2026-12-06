@@ -238,7 +238,7 @@ func (s *Store) CloudDraftStateForPeer(ctx context.Context, ownerID int64, peer 
 	if err != nil {
 		return CloudDraftChange{}, false, fmt.Errorf("read cloud draft state: %w", err)
 	}
-	hasDraft, ok := row.HasDraft.(bool)
+	hasDraft, ok := sqliteBoolean(row.HasDraft)
 	if !ok {
 		return CloudDraftChange{}, false, fmt.Errorf("read cloud draft state: unexpected has_draft value %T", row.HasDraft)
 	}
@@ -260,7 +260,7 @@ func (s *Store) CloudDraftChangesForOwnerSince(ctx context.Context, ownerID int6
 	}
 	changes := make([]CloudDraftChange, 0, len(rows))
 	for _, row := range rows {
-		hasDraft, ok := row.HasDraft.(bool)
+		hasDraft, ok := sqliteBoolean(row.HasDraft)
 		if !ok {
 			return nil, fmt.Errorf("read cloud draft changes: unexpected has_draft value %T", row.HasDraft)
 		}
@@ -271,4 +271,20 @@ func (s *Store) CloudDraftChangesForOwnerSince(ctx context.Context, ownerID int6
 		})
 	}
 	return changes, nil
+}
+
+func sqliteBoolean(value any) (bool, bool) {
+	switch v := value.(type) {
+	case bool:
+		return v, true
+	case int64:
+		if v == 0 || v == 1 {
+			return v == 1, true
+		}
+	case int:
+		if v == 0 || v == 1 {
+			return v == 1, true
+		}
+	}
+	return false, false
 }

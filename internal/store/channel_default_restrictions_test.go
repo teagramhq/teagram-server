@@ -14,6 +14,7 @@ import (
 )
 
 func TestPostChannelMessageAsClassifiesEveryStoredDefaultRight(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -95,6 +96,7 @@ func TestPostChannelMessageAsClassifiesEveryStoredDefaultRight(t *testing.T) {
 }
 
 func TestPostChannelMessageAsChecksMediaRestrictionsForFilePosts(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -147,6 +149,7 @@ func TestPostChannelMessageAsChecksMediaRestrictionsForFilePosts(t *testing.T) {
 }
 
 func TestSendDocsBanRejectsGenericDocumentPost(t *testing.T) {
+	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel fixture")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -169,6 +172,7 @@ func TestSendDocsBanRejectsGenericDocumentPost(t *testing.T) {
 }
 
 func TestPostChannelMessageDedupPrecedesDefaultRestriction(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL channel schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -238,6 +242,7 @@ func waitForBlockedChannelPost(t *testing.T, ctx context.Context, conn *pgx.Conn
 }
 
 func TestPostChannelMessageKeepsThePermissionReadWindow(t *testing.T) {
+	pgtest.SkipSQLite(t, "requires PostgreSQL channel row lock contention")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

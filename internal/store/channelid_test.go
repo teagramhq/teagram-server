@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -14,6 +15,7 @@ import (
 // sequential one from channels_id_seq — exactly the disclosure MAIN-246 exists
 // to stop.
 func TestChannelsIDRequiresExplicitValue(t *testing.T) {
+	pgtest.SkipSQLite(t, "checks Postgres channel ID defaults through information_schema")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -52,6 +54,7 @@ func TestChannelsIDRequiresExplicitValue(t *testing.T) {
 // far under any realistic flake budget (20 draws land in increasing order with
 // probability 1/20!, and two draws land adjacent with probability 2/10^12).
 func TestCreateChannelDrawsSparseIDs(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

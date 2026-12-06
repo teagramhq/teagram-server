@@ -19,6 +19,7 @@ import (
 )
 
 func TestBotAccountSchemaProtectsKindsAndAuthKeyBindings(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -90,6 +91,7 @@ func TestBotAccountSchemaProtectsKindsAndAuthKeyBindings(t *testing.T) {
 }
 
 func TestBotUpdatesReadIncomingTextAndKeepConfirmedOffsetMonotonic(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
 	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore())
@@ -211,6 +213,7 @@ func TestBotUpdatesReadIncomingTextAndKeepConfirmedOffsetMonotonic(t *testing.T)
 }
 
 func TestBotMessageEventsSkipsExpiredAndPollCopyText(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -282,6 +285,7 @@ func TestBotMessageEventsSkipsExpiredAndPollCopyText(t *testing.T) {
 }
 
 func TestBotUpdatePhotoHistoryAdvancesScanOffset(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -350,6 +354,7 @@ func TestBotUpdatePhotoHistoryAdvancesScanOffset(t *testing.T) {
 }
 
 func TestBotUpdatePollGenerationFencesOffsetWrites(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
 	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore())
@@ -405,6 +410,7 @@ func isForeignKeyViolation(err error) bool {
 }
 
 func TestBotTokenLifecycleStoresOnlyHashAndNormalizesFailures(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -493,6 +499,7 @@ func TestBotTokenLifecycleStoresOnlyHashAndNormalizesFailures(t *testing.T) {
 }
 
 func TestBotTokenActiveTracksRevocation(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
 	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore())

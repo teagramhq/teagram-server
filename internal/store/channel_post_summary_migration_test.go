@@ -14,6 +14,7 @@ import (
 )
 
 func TestChannelPostSummaryMigrationIsAdditiveAndTransactional(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	ctx := context.Background()
 	const migrationName = "20261003000051_channel_post_summaries.sql"
 	migrationsDir := filepath.Join("..", "..", "migrations")

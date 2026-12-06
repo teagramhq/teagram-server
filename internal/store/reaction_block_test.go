@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -36,6 +37,7 @@ func mustUnblock(t *testing.T, s *store.Store, blockerID, blockedID int64) {
 // split except that the blocker may always clear, and unblocking delivers only
 // later reactions.
 func TestDirectReactionsFromBlockedReactor(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -135,6 +137,7 @@ func TestDirectReactionsFromBlockedReactor(t *testing.T) {
 // pair lock a reaction takes, and proves the reaction waiting on that lock
 // decides on the committed block rather than on a read taken before it.
 func TestDirectReactionBlockOrderedByPairLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL advisory locks and raw SQL to order reaction with block")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

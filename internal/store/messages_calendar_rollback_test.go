@@ -14,6 +14,7 @@ import (
 )
 
 func TestSearchResultsCalendarPropagatesRollbackFailure(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL table locks to test cancellation rollback")
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
 	s := openDSN(t, dsn)

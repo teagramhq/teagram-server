@@ -12,6 +12,7 @@ import (
 )
 
 func TestRepeatedOutOfOrderPositionalParametersMatchPostgres(t *testing.T) {
+	pgtest.SkipSQLite(t, "compares positional query behavior against Postgres")
 	ctx := context.Background()
 	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
 	if err != nil {

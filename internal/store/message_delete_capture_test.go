@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/erasureledger"
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -150,6 +151,7 @@ func assertMessageDeleteStateUnchanged(t *testing.T, before, after map[int64]mes
 }
 
 func TestDeleteMessageCaptureUsesOnlyChangedCurrentChatCopies(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts PostgreSQL erasure ledger through StorePool raw SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -203,6 +205,7 @@ func TestDeleteMessageCaptureUsesOnlyChangedCurrentChatCopies(t *testing.T) {
 }
 
 func TestDeleteMessageCaptureNoChangeConsumesNoPosition(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts PostgreSQL erasure ledger through StorePool raw SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -243,6 +246,7 @@ func TestDeleteMessageCaptureNoChangeConsumesNoPosition(t *testing.T) {
 }
 
 func TestDeleteMessageCaptureSelfAndPeerRevokeCopies(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts PostgreSQL erasure ledger through StorePool raw SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -289,6 +293,7 @@ func TestDeleteMessageCaptureSelfAndPeerRevokeCopies(t *testing.T) {
 }
 
 func TestDeleteMessageCaptureRejectsUnauthorizedCallersWithoutMutation(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts PostgreSQL erasure ledger through StorePool raw SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -338,6 +343,7 @@ func TestDeleteMessageCaptureRejectsUnauthorizedCallersWithoutMutation(t *testin
 }
 
 func TestDeleteMessageCaptureForcedRollbackRestoresAllState(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts PostgreSQL erasure ledger through StorePool raw SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -366,6 +372,7 @@ func TestDeleteMessageCaptureForcedRollbackRestoresAllState(t *testing.T) {
 }
 
 func TestDeleteMessageCaptureAllocatorExhaustionRollsBack(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts PostgreSQL erasure ledger through StorePool raw SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -398,6 +405,7 @@ func TestDeleteMessageCaptureAllocatorExhaustionRollsBack(t *testing.T) {
 }
 
 func TestDeleteMessageCaptureConcurrentWritersKeepContiguousPositionsAcrossRollback(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts PostgreSQL erasure ledger through StorePool raw SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -486,6 +494,7 @@ func TestDeleteMessageCaptureConcurrentWritersKeepContiguousPositionsAcrossRollb
 }
 
 func TestDeleteMessageCaptureIndependentStreamsProgressIndependently(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts PostgreSQL erasure ledger through StorePool raw SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -541,6 +550,7 @@ func TestDeleteMessageCaptureIndependentStreamsProgressIndependently(t *testing.
 }
 
 func TestDeleteMessageCaptureOperationBodiesContainIdentifiersOnly(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts PostgreSQL erasure ledger through StorePool raw SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

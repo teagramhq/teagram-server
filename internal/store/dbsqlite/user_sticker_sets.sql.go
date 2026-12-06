@@ -358,7 +358,7 @@ type CreateUserCreatedStickerSetParams struct {
 }
 
 func (q *Queries) CreateUserCreatedStickerSet(ctx context.Context, arg CreateUserCreatedStickerSetParams) (UserCreatedStickerSet, error) {
-	row := q.db.QueryRowContext(ctx, createUserCreatedStickerSet,
+	row := q.WriteQueryRowContext(ctx, createUserCreatedStickerSet,
 		arg.AccessHash,
 		arg.CreatorID,
 		arg.Title,

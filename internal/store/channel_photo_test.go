@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+
 	"github.com/teagramhq/teagram-server/internal/blob"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
@@ -71,6 +73,7 @@ func channelLocalIDForRandom(t *testing.T, s *store.Store, channelID, randomID i
 // closed rather than write a row pointing at nothing: the RESTRICT foreign
 // key would abort the insert with an error no caller can act on.
 func TestChannelPhotoPostFailsClosedOnAbsentFileRow(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -99,6 +102,7 @@ func TestChannelPhotoPostFailsClosedOnAbsentFileRow(t *testing.T) {
 // see that the row is gone. Without the share lock the post would commit
 // alongside the eraser's delete and leave a dangling reference.
 func TestChannelPhotoPostSerializesAgainstFileRowRemoval(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -148,6 +152,7 @@ func TestChannelPhotoPostSerializesAgainstFileRowRemoval(t *testing.T) {
 // different sends, and replaying one of them would hand the client a post this
 // request never authorized.
 func TestChannelPhotoRetryRequiresPersistedPhotoKind(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -218,6 +223,7 @@ func TestChannelPhotoRetryRequiresPersistedPhotoKind(t *testing.T) {
 // still a refusal: the retry re-checks current rights, not the ones the original
 // send had.
 func TestChannelPhotoRetrySurvivesLaterRestrictionButNotABan(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -264,6 +270,7 @@ func TestChannelPhotoRetrySurvivesLaterRestrictionButNotABan(t *testing.T) {
 // not on what a request claims: a send_videos ban does not reach a photo, and a
 // send_photos ban does, while admins stay exempt.
 func TestChannelPhotoPostRightsComeFromStoredSubtype(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	for i, tc := range []struct {
 		right string

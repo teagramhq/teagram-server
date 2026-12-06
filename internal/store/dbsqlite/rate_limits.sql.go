@@ -235,7 +235,7 @@ type TryConsumeRateLimitRow struct {
 // Exactness under concurrency comes from the row-level lock taken by
 // INSERT ... ON CONFLICT — different subjects never block each other.
 func (q *Queries) TryConsumeRateLimit(ctx context.Context, arg TryConsumeRateLimitParams) (TryConsumeRateLimitRow, error) {
-	row := q.db.QueryRowContext(ctx, tryConsumeRateLimit,
+	row := q.WriteQueryRowContext(ctx, tryConsumeRateLimit,
 		arg.SubjectID,
 		arg.Surface,
 		arg.Column3,
@@ -294,7 +294,7 @@ type TryConsumeRateLimitCostRow struct {
 // A request whose cost exceeds the configured limit is deliberately not
 // inserted, so it cannot create an over-budget row on a fresh window.
 func (q *Queries) TryConsumeRateLimitCost(ctx context.Context, arg TryConsumeRateLimitCostParams) (TryConsumeRateLimitCostRow, error) {
-	row := q.db.QueryRowContext(ctx, tryConsumeRateLimitCost,
+	row := q.WriteQueryRowContext(ctx, tryConsumeRateLimitCost,
 		arg.SubjectID,
 		arg.Surface,
 		arg.Cost,

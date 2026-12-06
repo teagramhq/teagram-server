@@ -66,6 +66,7 @@ func (tracer *dialogPinsQueryModeTracer) snapshot() [][]any {
 }
 
 func TestDialogsWithPinsUsesCustomPlans(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for PostgreSQL dialog page plans")
 	t.Parallel()
 	tracer := &dialogPinsQueryModeTracer{}
 	s := openDialogPinsStore(t, WithQueryTracer(tracer))
@@ -150,6 +151,7 @@ func TestDialogPinPositionMustBePresent(t *testing.T) {
 }
 
 func TestChannelRemovalSerializesWithDialogPinMutation(t *testing.T) {
+	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel fixture")
 	t.Parallel()
 	ctx := context.Background()
 	s := openDialogPinsStore(t)
@@ -235,6 +237,7 @@ func TestChannelRemovalSerializesWithDialogPinMutation(t *testing.T) {
 }
 
 func TestChannelBanSerializesWithDialogPinMutation(t *testing.T) {
+	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel fixture")
 	t.Parallel()
 	for _, tc := range []struct {
 		name    string

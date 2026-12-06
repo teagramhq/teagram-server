@@ -30,6 +30,7 @@ func TestTurnstileActionValid(t *testing.T) {
 }
 
 func TestPhoneCodesRejectInvalidTurnstileAction(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts PostgreSQL constraint error codes through raw SQL")
 	ctx := context.Background()
 	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
 	if err != nil {

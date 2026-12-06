@@ -10,6 +10,7 @@ import (
 )
 
 func TestPeerSettingsBarDismissalsCascadeOnEitherUserDelete(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses pgx raw SQL to inspect Postgres cascade behavior")
 	t.Parallel()
 	ctx := context.Background()
 	conn, err := pgx.Connect(ctx, pgtest.DSN(t))

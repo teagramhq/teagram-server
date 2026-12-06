@@ -33,6 +33,7 @@ func lockMigrationReplays(tb testing.TB, ctx context.Context) func() {
 }
 
 func TestMigrationReplayLockUsesAdminDatabase(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	ctx := context.Background()
 	const migrationLockKey = int64(0x7467)
 	admin, err := pgx.Connect(ctx, pgtest.AdminDSN())
@@ -125,6 +126,7 @@ func TestMigrationReplayLockUsesAdminDatabase(t *testing.T) {
 // dropping a table the latest migration created makes Open error at startup
 // instead of failing later with a confusing "relation does not exist".
 func TestOpenRejectsUnmigratedSchema(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -142,6 +144,7 @@ func TestOpenRejectsUnmigratedSchema(t *testing.T) {
 }
 
 func TestOpenRejectsMissingChannelReadStateSchema(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -159,6 +162,7 @@ func TestOpenRejectsMissingChannelReadStateSchema(t *testing.T) {
 }
 
 func TestOpenRejectsMissingNotifySettingsTable(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -176,6 +180,7 @@ func TestOpenRejectsMissingNotifySettingsTable(t *testing.T) {
 }
 
 func TestOpenRejectsMissingOwnerDialogCounts(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -192,6 +197,7 @@ func TestOpenRejectsMissingOwnerDialogCounts(t *testing.T) {
 }
 
 func TestOpenRejectsMissingAuthorizationTTLColumn(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -209,6 +215,7 @@ func TestOpenRejectsMissingAuthorizationTTLColumn(t *testing.T) {
 }
 
 func TestOpenRejectsMissingAuthKeysEverBoundColumn(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -231,6 +238,7 @@ func TestOpenRejectsMissingAuthKeysEverBoundColumn(t *testing.T) {
 }
 
 func TestOpenRejectsUnvalidatedAuthKeysEverBoundConstraint(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -253,6 +261,7 @@ func TestOpenRejectsUnvalidatedAuthKeysEverBoundConstraint(t *testing.T) {
 }
 
 func TestAuthKeysEverBoundMigrationBackfillsExistingRows(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -371,6 +380,7 @@ func TestAuthKeysEverBoundMigrationBackfillsExistingRows(t *testing.T) {
 }
 
 func TestOpenRejectsMissingFileSubtypeRightsConstraint(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -388,6 +398,7 @@ func TestOpenRejectsMissingFileSubtypeRightsConstraint(t *testing.T) {
 }
 
 func TestChatAdminMarkerIndexesSupportParticipantCascades(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	conn, err := pgx.Connect(ctx, pgtest.DSN(t))
@@ -418,6 +429,7 @@ func TestChatAdminMarkerIndexesSupportParticipantCascades(t *testing.T) {
 }
 
 func TestOwnerDialogCountsBackfillExistingDialogs(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -499,6 +511,7 @@ func TestOwnerDialogCountsBackfillExistingDialogs(t *testing.T) {
 }
 
 func TestOwnerDialogUnreadTotalsBackfillExistingUsers(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -592,6 +605,7 @@ func TestOwnerDialogUnreadTotalsBackfillExistingUsers(t *testing.T) {
 }
 
 func TestDialogCountBackfillsReleaseLocksPerOwner(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	for _, filename := range []string{
 		"20261026000004_backfill_owner_dialog_counts.sql",
 		"20261026000006_backfill_zero_dialog_counts.sql",
@@ -775,6 +789,7 @@ func testDialogCountBackfillReleasesLocksPerOwner(t *testing.T, filename string)
 }
 
 func TestOpenRejectsMissingCurrentChatPhotoIndex(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -791,6 +806,7 @@ func TestOpenRejectsMissingCurrentChatPhotoIndex(t *testing.T) {
 }
 
 func TestOpenRejectsMissingChatPhotoReceiptIndex(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -807,6 +823,7 @@ func TestOpenRejectsMissingChatPhotoReceiptIndex(t *testing.T) {
 }
 
 func TestServerAdministrationMigrationClosesNonEmptyDatabase(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	const administrationMigration = "20260913000039_server_administration.sql"
@@ -874,6 +891,7 @@ func TestServerAdministrationMigrationClosesNonEmptyDatabase(t *testing.T) {
 // still in flight. The migration must wait for the writer, then observe the
 // committed user and close the election without assigning an administrator.
 func TestServerAdministrationMigrationSerializesLegacyInsert(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	const administrationMigration = "20260913000039_server_administration.sql"
@@ -1015,6 +1033,7 @@ func TestServerAdministrationMigrationSerializesLegacyInsert(t *testing.T) {
 // open election. The database must reject that insert at commit rather than
 // leave a nonempty database with an open election.
 func TestServerAdministrationMigrationRejectsQueuedLegacyInsert(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	const administrationMigration = "20260913000039_server_administration.sql"
@@ -1170,6 +1189,7 @@ func TestServerAdministrationMigrationRejectsQueuedLegacyInsert(t *testing.T) {
 // (re-add payload, drop size and blob_key) and Open must fail at startup rather
 // than later, on the first upload query that names a missing column.
 func TestOpenRejectsPrePartBlobSchema(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -1187,6 +1207,7 @@ func TestOpenRejectsPrePartBlobSchema(t *testing.T) {
 }
 
 func TestOpenRejectsMissingUploadPartSize(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -1217,6 +1238,7 @@ func TestOpenRejectsMissingUploadPartSize(t *testing.T) {
 // sentinel would see a migrated schema where the part bytes are still in
 // Postgres.
 func TestOpenRejectsPartBlobPayloadNotDropped(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -1242,6 +1264,7 @@ func TestOpenRejectsPartBlobPayloadNotDropped(t *testing.T) {
 // without this clause a database that stopped at the part-blob migration opens
 // clean and then plans the per-row Seq Scan the index exists to remove.
 func TestOpenRejectsMissingMessageFileIdx(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -1261,6 +1284,7 @@ func TestOpenRejectsMissingMessageFileIdx(t *testing.T) {
 // TestOpenRejectsInvalidMessageFileIdx proves the sentinel rejects an index
 // that exists by name but is invalid and therefore invisible to the planner.
 func TestOpenRejectsInvalidMessageFileIdx(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -1284,6 +1308,7 @@ func TestOpenRejectsInvalidMessageFileIdx(t *testing.T) {
 }
 
 func TestOpenRejectsInvalidDialogsOwnerPageIdx(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -1308,6 +1333,7 @@ func TestOpenRejectsInvalidDialogsOwnerPageIdx(t *testing.T) {
 // TestOpenRejectsInvalidPartBlobKeyIdx covers the other index sentinel with
 // the same planner-invisible failure mode.
 func TestOpenRejectsInvalidPartBlobKeyIdx(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -1333,6 +1359,7 @@ func TestOpenRejectsInvalidPartBlobKeyIdx(t *testing.T) {
 // TestOpenRejectsInvalidRegistrationInviteLiveIdx covers the live-invite
 // uniqueness index, which has the same invalid-index failure mode.
 func TestOpenRejectsInvalidRegistrationInviteLiveIdx(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -1361,6 +1388,7 @@ func TestOpenRejectsInvalidRegistrationInviteLiveIdx(t *testing.T) {
 // of that gate becomes a Seq Scan of upload_parts — the pass keeps working and
 // only its cost changes, which is precisely the failure nothing else reports.
 func TestOpenRejectsMissingPartBlobKeyIdx(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -1382,6 +1410,7 @@ func TestOpenRejectsMissingPartBlobKeyIdx(t *testing.T) {
 // database built from every migration file except that one must fail Open, not
 // pass it and die on the first upload.
 func TestOpenRejectsPartBlobMigrationMissing(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 
@@ -1470,6 +1499,7 @@ func TestOpenRejectsPartBlobMigrationMissing(t *testing.T) {
 // budgets, while a public-listener charge fails instead of falling back to
 // the tailnet rows.
 func TestOpenAcceptsSchemaWithoutPublicListenerBudgets(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

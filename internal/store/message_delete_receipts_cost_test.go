@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
@@ -104,6 +105,7 @@ func messageDeleteReceiptExplain(t *testing.T, ctx context.Context, conn *pgx.Co
 }
 
 func TestMessageDeleteReceiptStorageCostAtOwnerCap(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL query plans and raw database connections")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()

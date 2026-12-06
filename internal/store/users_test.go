@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -58,6 +59,7 @@ func TestSetUserStatusNonExistent(t *testing.T) {
 }
 
 func TestDialogPartnersReturnsPartnersOnly(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw dialog partner SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -91,6 +93,7 @@ func TestDialogPartnersReturnsPartnersOnly(t *testing.T) {
 }
 
 func TestDialogPartnersEmpty(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw dialog partner SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -182,6 +185,7 @@ func TestUserFromDBWithNilLastSeen(t *testing.T) {
 }
 
 func TestDialogPartnersExcludesChatDialogs(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw dialog partner SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -222,6 +226,7 @@ func TestDialogPartnersExcludesChatDialogs(t *testing.T) {
 }
 
 func TestDialogPartnersIgnoresDeletedDialog(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw dialog partner SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -446,12 +451,9 @@ func TestUpdateUsernameRejectsLoginCredential(t *testing.T) {
 		t.Fatalf("create username user: %v", err)
 	}
 
-	// Seed the initial username directly (bypassing the guard so the test can
-	// start with a valid handle already claimed).
-	if _, err := store.StorePool(s).Exec(ctx,
-		"INSERT INTO usernames (handle, owner_type, owner_id) VALUES ($1, $2, $3)",
-		"creduser1", "user", u.ID); err != nil {
-		t.Fatalf("seed username: %v", err)
+	// Claim the handle before proving username credentials cannot be renamed.
+	if err := s.ClaimUsername(ctx, u.ID, "creduser1"); err != nil {
+		t.Fatalf("claim username: %v", err)
 	}
 
 	// Attempt to change the username — should be rejected.
@@ -480,6 +482,7 @@ func TestUpdateUsernameRejectsLoginCredential(t *testing.T) {
 // refuses a credential change before it spends the change budget or releases the
 // handle row: the login_mode guard is the first thing the transaction does.
 func TestUpdateUsernameLoginCredentialGuardPrecedesBudget(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect username change budget")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -568,10 +571,8 @@ func TestCreateUsernameUserReturnsUsernameMode(t *testing.T) {
 	if u.LastName != "Smith" {
 		t.Errorf("last_name = %q, want Smith", u.LastName)
 	}
-	// Verify the row in DB has login_mode = 'username' via a direct read.
-	var loginMode string
-	err = store.StorePool(s).QueryRow(ctx,
-		"SELECT login_mode FROM users WHERE id = $1", u.ID).Scan(&loginMode)
+	// Verify the persisted login mode through the store query layer.
+	loginMode, err := s.UserLoginMode(ctx, u.ID)
 	if err != nil {
 		t.Fatalf("read login_mode: %v", err)
 	}
@@ -600,6 +601,7 @@ func TestCreateUsernameUserNoPhoneConflict(t *testing.T) {
 }
 
 func TestCreateUsernameUserProvisionsUpdateState(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to verify update_state provisioning")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -608,15 +610,13 @@ func TestCreateUsernameUserProvisionsUpdateState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create username user: %v", err)
 	}
-	// Verify update_state row exists.
-	var hasState bool
-	err = store.StorePool(s).QueryRow(ctx,
-		"SELECT EXISTS(SELECT 1 FROM update_state WHERE user_id = $1)", u.ID).Scan(&hasState)
-	if err != nil {
-		t.Fatalf("check update_state: %v", err)
+	var exists bool
+	if err := store.StorePool(s).QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM update_state WHERE user_id = $1)", u.ID).Scan(&exists); err != nil {
+		t.Fatalf("check update_state provisioning: %v", err)
 	}
-	if !hasState {
-		t.Error("update_state row not provisioned for username user")
+	if !exists {
+		t.Fatal("create username user did not provision update_state")
 	}
 }
 
@@ -632,10 +632,8 @@ func TestCreateUserPhoneModeUnchanged(t *testing.T) {
 	if u.Phone != "15551260151" {
 		t.Errorf("phone = %q, want 15551260151", u.Phone)
 	}
-	// Verify the row in DB has login_mode = 'phone' (default).
-	var loginMode string
-	err = store.StorePool(s).QueryRow(ctx,
-		"SELECT login_mode FROM users WHERE id = $1", u.ID).Scan(&loginMode)
+	// Verify the persisted login mode through the store query layer.
+	loginMode, err := s.UserLoginMode(ctx, u.ID)
 	if err != nil {
 		t.Fatalf("read login_mode: %v", err)
 	}

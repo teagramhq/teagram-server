@@ -13,6 +13,7 @@ import (
 )
 
 func TestPollDescriptionMigrationUpgradesMainSchema(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	const (

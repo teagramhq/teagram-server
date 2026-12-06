@@ -6,9 +6,12 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 )
 
 func TestNotifySettingsCapAllowsUpdatesAndPrunesRemovedPeers(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to seed dialog visibility rows")
 	t.Parallel()
 	ctx := context.Background()
 	s := openDialogPinsStore(t)
@@ -77,6 +80,7 @@ func TestNotifySettingsCapAllowsUpdatesAndPrunesRemovedPeers(t *testing.T) {
 }
 
 func TestGetNotifySettingsDoesNotWaitOnPeerWriteLocks(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL and PostgreSQL peer row locks")
 	t.Parallel()
 	ctx := context.Background()
 	s := openDialogPinsStore(t)

@@ -65,6 +65,7 @@ func TestChatAboutPayloadCarriesOwnerAndChatIDs(t *testing.T) {
 }
 
 func TestNotifyReachesRawListener(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY transport")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -95,6 +96,7 @@ func TestNotifyReachesRawListener(t *testing.T) {
 }
 
 func TestStickerSetOrderNotificationsSerializeByOwnerAndKind(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY transport")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -177,6 +179,7 @@ func TestStickerSetOrderNotificationsSerializeByOwnerAndKind(t *testing.T) {
 }
 
 func TestChatRecipientNotificationsSurviveCallerCancellationAfterCommit(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY transport")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -263,6 +266,7 @@ func TestChatRecipientNotificationsSurviveCallerCancellationAfterCommit(t *testi
 }
 
 func TestStartListenerDispatches(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY listener delivery")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -390,6 +394,7 @@ func TestStartListenerDispatches(t *testing.T) {
 }
 
 func TestStartListenerPreservesDistinctTransientPayloads(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY listener delivery")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -501,6 +506,7 @@ func TestStartListenerPreservesDistinctTransientPayloads(t *testing.T) {
 }
 
 func TestStartListenerEvictBypassesSaturatedPushWorkers(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY listener delivery")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -573,6 +579,7 @@ func TestStartListenerEvictBypassesSaturatedPushWorkers(t *testing.T) {
 }
 
 func TestStartListenerContainsMetricsPanicAndPreservesCallback(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY listener delivery")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -626,6 +633,7 @@ func TestStartListenerContainsMetricsPanicAndPreservesCallback(t *testing.T) {
 }
 
 func TestStartListenerRecordsBeforeCallback(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY listener delivery")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -669,6 +677,7 @@ func TestStartListenerRecordsBeforeCallback(t *testing.T) {
 }
 
 func TestStartListenerRepeatedStartStopDoesNotRetainRecorderWorker(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY listener delivery")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -698,6 +707,7 @@ func TestStartListenerRepeatedStartStopDoesNotRetainRecorderWorker(t *testing.T)
 }
 
 func TestStartListenerSnapshotSaturationPreservesDeliveryAndShutdown(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests LISTEN/NOTIFY listener delivery under snapshot saturation")
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
 	s := openDSN(t, dsn)
@@ -834,6 +844,7 @@ func TestNextBackoff(t *testing.T) {
 // Postgres backend server-side and proves delivery resumes on the same process:
 // a dropped connection must not end real-time push until a restart.
 func TestStartListenerReconnectsAfterBackendTermination(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY listener delivery")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -918,6 +929,7 @@ func TestStartListenerReconnectsAfterBackendTermination(t *testing.T) {
 // backoff rather than in a tight loop, and stop still returns promptly while
 // the loop is waiting out that backoff.
 func TestStartListenerBacksOffWhileDatabaseIsDown(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY listener delivery")
 	t.Parallel()
 	ctx := context.Background()
 	proxy, proxyDSN := startPGProxy(t, pgtest.DSN(t))
@@ -962,6 +974,7 @@ func TestStartListenerBacksOffWhileDatabaseIsDown(t *testing.T) {
 // with the right channelID and that a malformed payload is dropped without
 // disturbing delivery on another channel.
 func TestStartListenerDeliversChannelPost(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY listener delivery")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -1058,6 +1071,7 @@ func TestStartListenerDeliversChannelPost(t *testing.T) {
 // TestStartListenerDeliversStatus proves the status callback fires with the
 // right userID and online value, and that a malformed payload is dropped.
 func TestStartListenerDeliversStatus(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY listener delivery")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

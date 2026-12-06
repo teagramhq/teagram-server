@@ -7673,8 +7673,25 @@ func (q *sqliteQuerier) IsChatMember(ctx context.Context, arg db.IsChatMemberPar
 }
 
 func (q *sqliteQuerier) IsServerAdministrator(ctx context.Context, userID *int64) (bool, error) {
-	var zero0 bool
-	return zero0, &QueryNotPortedError{Query: "IsServerAdministrator"}
+	sqliteArg0, err := sqliteConvert[*int64](userID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero bool
+		return zero, err
+	}
+	sqliteResult, err := q.queries.IsServerAdministrator(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero bool
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[bool](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero bool
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) ListContacts(ctx context.Context, ownerID int64) ([]db.ListContactsRow, error) {

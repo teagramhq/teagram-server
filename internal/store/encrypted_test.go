@@ -4,10 +4,12 @@ import (
 	"context"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestEncryptedReceivedQueue(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -90,6 +92,7 @@ func TestEncryptedReceivedQueue(t *testing.T) {
 }
 
 func TestEncryptedQtsClamp(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -158,6 +161,7 @@ func TestEncryptedQtsClamp(t *testing.T) {
 }
 
 func TestEncryptedEventsMonotonic(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

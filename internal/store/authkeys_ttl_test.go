@@ -22,6 +22,7 @@ type authorizationTTLSweeper interface {
 }
 
 func TestAuthorizationTTLSweepUsesOrderedBoundKeyIndex(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key sweep plans, locks, or raw fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -118,6 +119,7 @@ func requireAuthorizationTTLSettings(t *testing.T, s *store.Store) authorization
 }
 
 func TestAuthorizationTTLSettingsAreOwnerScopedAndRefreshCaller(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key sweep plans, locks, or raw fixtures")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
@@ -193,6 +195,7 @@ func TestAuthorizationTTLSettingsAreOwnerScopedAndRefreshCaller(t *testing.T) {
 }
 
 func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key sweep plans, locks, or raw fixtures")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
@@ -295,6 +298,7 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 }
 
 func TestSweepExpiredAuthorizationsRetainsExpiredKeyAndClearsChallenge(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key sweep plans, locks, or raw fixtures")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
@@ -344,6 +348,7 @@ func TestSweepExpiredAuthorizationsRetainsExpiredKeyAndClearsChallenge(t *testin
 }
 
 func TestConcurrentAuthorizationSweepsUnbindEachKeyOnce(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key sweep plans, locks, or raw fixtures")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -417,6 +422,7 @@ func TestConcurrentAuthorizationSweepsUnbindEachKeyOnce(t *testing.T) {
 }
 
 func TestAuthorizationTouchWinsOverConcurrentSweep(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key sweep plans, locks, or raw fixtures")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

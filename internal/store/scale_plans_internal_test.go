@@ -222,6 +222,7 @@ func TestScalePlanCountsGiSTIndexScanCandidates(t *testing.T) {
 }
 
 func TestUserStickerSetMessageReferencedFileIDsScopesPrivateAndChannelHistoryAtScale(t *testing.T) {
+	pgtest.SkipSQLite(t, "runs PostgreSQL query plans and large fixture queries")
 	// Sample the entire 40k-row fixture so estimate variance cannot change the plan.
 	const statsTarget = 1_000
 	const channelEmojiIndex = "channel_messages_visible_channels_custom_emoji_gist_idx"
@@ -571,6 +572,7 @@ func TestUserStickerSetMessageReferencedFileIDsScopesPrivateAndChannelHistoryAtS
 }
 
 func TestPollCustomEmojiLookupsStartFromRequestedIDsAtScale(t *testing.T) {
+	pgtest.SkipSQLite(t, "runs PostgreSQL query plans and large fixture queries")
 	t.Parallel()
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
@@ -785,6 +787,7 @@ func TestPollCustomEmojiLookupsStartFromRequestedIDsAtScale(t *testing.T) {
 }
 
 func TestUserCreatedStickerSetActiveItemsStayBoundedWithArchivedHistory(t *testing.T) {
+	pgtest.SkipSQLite(t, "runs PostgreSQL query plans and large fixture queries")
 	t.Parallel()
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
@@ -935,6 +938,7 @@ func TestScalePlanRowsReadIncludesRemovedRowsAndLoops(t *testing.T) {
 }
 
 func TestContactsWithUsersAvoidsWindowAggAndBoundsReverseEdgeReads(t *testing.T) {
+	pgtest.SkipSQLite(t, "runs PostgreSQL query plans and large fixture queries")
 	t.Parallel()
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
@@ -1035,6 +1039,7 @@ func (p scalePlan) recordRelations(seen map[string]bool) {
 }
 
 func TestHotQueryPlansAtScale(t *testing.T) {
+	pgtest.SkipSQLite(t, "runs PostgreSQL query plans and large fixture queries")
 	t.Parallel()
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
@@ -1250,6 +1255,7 @@ func TestHotQueryPlansAtScale(t *testing.T) {
 }
 
 func TestEntitledUserIDsUsesDialogIndexForLargeOwner(t *testing.T) {
+	pgtest.SkipSQLite(t, "runs PostgreSQL query plans and large fixture queries")
 	t.Parallel()
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
@@ -1373,6 +1379,7 @@ func TestEntitledUserIDsUsesDialogIndexForLargeOwner(t *testing.T) {
 // A pooled connection switches a prepared statement to its generic plan after
 // five executions, so the dialog page queries must stay bounded there too.
 func TestDialogPagesWithPinsGenericPlansReadOnlyThePage(t *testing.T) {
+	pgtest.SkipSQLite(t, "runs PostgreSQL query plans and large fixture queries")
 	t.Parallel()
 	ctx := t.Context()
 	pool, err := pgxpool.New(ctx, pgtest.DSN(t))
@@ -1456,6 +1463,7 @@ func TestDialogPagesWithPinsGenericPlansReadOnlyThePage(t *testing.T) {
 }
 
 func TestContactStatesBoundsReverseLookupForLargeOwner(t *testing.T) {
+	pgtest.SkipSQLite(t, "runs PostgreSQL query plans and large fixture queries")
 	t.Parallel()
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
@@ -1530,6 +1538,7 @@ func TestContactStatesBoundsReverseLookupForLargeOwner(t *testing.T) {
 }
 
 func TestLastSeenPrivacyForViewerUsesContactIDsAtLargeUserScale(t *testing.T) {
+	pgtest.SkipSQLite(t, "runs PostgreSQL query plans and large fixture queries")
 	t.Parallel()
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
@@ -1615,6 +1624,7 @@ func TestLastSeenPrivacyForViewerUsesContactIDsAtLargeUserScale(t *testing.T) {
 }
 
 func TestHistoryPageAroundReadsOnlyItsWindow(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts a PostgreSQL EXPLAIN plan at scale")
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
 	pool, err := pgxpool.New(ctx, dsn)
@@ -1682,6 +1692,7 @@ func TestHistoryPageAroundReadsOnlyItsWindow(t *testing.T) {
 }
 
 func TestHistoryPageByDateAroundReadsOnlyItsWindow(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts a PostgreSQL EXPLAIN plan at scale")
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
 	pool, err := pgxpool.New(ctx, dsn)
@@ -1757,6 +1768,7 @@ func TestHistoryPageByDateAroundReadsOnlyItsWindow(t *testing.T) {
 }
 
 func TestHistoryPageByDateAroundReadsHistoryWithoutDateIndex(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts a PostgreSQL EXPLAIN plan at scale")
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
 	pool, err := pgxpool.New(ctx, dsn)
@@ -1823,6 +1835,7 @@ func TestHistoryPageByDateAroundReadsHistoryWithoutDateIndex(t *testing.T) {
 }
 
 func TestHistoryPageByDateAroundReadsMiddleWindow(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts a PostgreSQL EXPLAIN plan at scale")
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
 	pool, err := pgxpool.New(ctx, dsn)
@@ -1890,6 +1903,7 @@ func TestHistoryPageByDateAroundReadsMiddleWindow(t *testing.T) {
 }
 
 func TestChannelHistoryPageByDateReadsOnlyItsWindow(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts a PostgreSQL EXPLAIN plan at scale")
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
 	pool, err := pgxpool.New(ctx, dsn)
@@ -1992,6 +2006,7 @@ func TestChannelHistoryPageByDateReadsOnlyItsWindow(t *testing.T) {
 }
 
 func TestChannelHistoryPageByDateReadsOnlyItsWindowWithExpiredBacklog(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts a PostgreSQL EXPLAIN plan at scale")
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
 	pool, err := pgxpool.New(ctx, dsn)
@@ -2077,6 +2092,7 @@ func TestChannelHistoryPageByDateReadsOnlyItsWindowWithExpiredBacklog(t *testing
 }
 
 func TestChannelHistoryPageByDateShiftSkipsExpiredRows(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts a PostgreSQL EXPLAIN plan at scale")
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
 	pool, err := pgxpool.New(ctx, dsn)
@@ -2160,6 +2176,7 @@ func TestChannelHistoryPageByDateShiftSkipsExpiredRows(t *testing.T) {
 }
 
 func TestChannelHistoryPageByDateBoundsOlderOffsetsAndExpiredTail(t *testing.T) {
+	pgtest.SkipSQLite(t, "asserts a PostgreSQL EXPLAIN plan at scale")
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
 	pool, err := pgxpool.New(ctx, dsn)

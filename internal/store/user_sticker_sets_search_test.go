@@ -13,6 +13,7 @@ import (
 )
 
 func TestUserStickerSetSearchCandidatesCapsBroadMatches(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw SQL to seed sticker search fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
@@ -48,6 +49,7 @@ func TestUserStickerSetSearchCandidatesCapsBroadMatches(t *testing.T) {
 }
 
 func TestUserStickerSetSearchTreatsLikeWildcardsLiterally(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw SQL to seed sticker search fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
@@ -83,6 +85,7 @@ func TestUserStickerSetSearchTreatsLikeWildcardsLiterally(t *testing.T) {
 }
 
 func TestUserStickerSetSearchUsesSubstringIndexes(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw SQL and indexes for sticker search plans")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

@@ -739,6 +739,7 @@ func TestRateLimitDenialNotError(t *testing.T) {
 // TestReserveAndRefund proves the reserve-then-refund pattern: a token is
 // consumed before verification and refunded on success.
 func TestReserveAndRefund(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s, err := store.Open(context.Background(), dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))

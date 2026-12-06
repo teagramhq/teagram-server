@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/teagramhq/teagram-server/internal/erasureledger"
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -685,6 +686,7 @@ func inventoryProblems(state inventoryState, inventory []allocatorFact) []string
 // TestAllocatorInventoryClassifiesEverySequence enumerates the schema's
 // sequences and classifies every sequence this base ships.
 func TestAllocatorInventoryClassifiesEverySequence(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL sequence catalog queries through StorePool")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -715,6 +717,7 @@ func TestAllocatorInventoryClassifiesEverySequence(t *testing.T) {
 // TestAllocatorInventoryRejectsUnclassifiedSequence is the mutation case: a
 // test-only sequence in the disposable schema must fail validation and be named.
 func TestAllocatorInventoryRejectsUnclassifiedSequence(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL sequence catalog queries through StorePool")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -756,6 +759,7 @@ func TestAllocatorInventoryRejectsUnclassifiedSequence(t *testing.T) {
 // simplifiable: channels.id keeps an owned sequence it no longer draws from,
 // and message_fanout_seq has no owning column at all.
 func TestAllocatorInventoryOwnershipAndDefaults(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL sequence catalog queries through StorePool")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -821,6 +825,7 @@ func TestAllocatorInventoryOwnershipAndDefaults(t *testing.T) {
 // rest. Client-visible widths are measured at the gotd wire field, and the wire
 // word sizes are measured against gotd's own encoder.
 func TestAllocatorInventoryServedWidths(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL sequence catalog queries through StorePool")
 	t.Parallel()
 
 	// The word sizes TL integer types occupy, from the encoder that writes them.
@@ -921,6 +926,7 @@ func TestAllocatorInventoryServedWidths(t *testing.T) {
 // TestAllocatorInventoryExposureClasses separates the three travel classes and
 // keeps message_fanout and chat_admin_events named in cross-replica coverage.
 func TestAllocatorInventoryExposureClasses(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL sequence catalog queries through StorePool")
 	t.Parallel()
 	inventory := allocatorInventory()
 	classes := map[allocatorClass][]string{
@@ -1077,6 +1083,7 @@ func TestAllocatorInventoryRecordsUnguardedClasses(t *testing.T) {
 // lifetime exclusion pending acceptance. This test records that limit; it does
 // not close it.
 func TestAllocatorInventoryDurableNoReuse(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL sequence catalog queries through StorePool")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

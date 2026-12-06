@@ -79,6 +79,7 @@ var postgresOnlyIndexes = map[string]string{
 
 func TestEmbeddedSQLiteSchemaMatchesPostgres(t *testing.T) {
 	t.Parallel()
+	pgtest.SkipSQLite(t, "compares SQLite schema against Postgres metadata")
 	ctx := context.Background()
 	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
 	if err != nil {
@@ -539,6 +540,7 @@ func TestSQLiteFileIDsAreNotReusedAfterCommittedDelete(t *testing.T) {
 }
 
 func TestSQLiteServerAdministrationSeedAndTransactionScopeMatchPostgres(t *testing.T) {
+	pgtest.SkipSQLite(t, "compares SQLite election behavior against Postgres")
 	t.Parallel()
 	ctx := context.Background()
 	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
@@ -736,6 +738,7 @@ func TestSQLiteServerAdministrationSeedAndTransactionScopeMatchPostgres(t *testi
 }
 
 func TestSQLitePollMessageCleanupMatchesPostgres(t *testing.T) {
+	pgtest.SkipSQLite(t, "compares SQLite cleanup behavior against Postgres")
 	t.Parallel()
 	ctx := context.Background()
 	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
@@ -1319,6 +1322,7 @@ func TestSQLiteRejectedWriteQueryRowDoesNotPoisonClose(t *testing.T) {
 }
 
 func TestSQLiteOpenEnforcesMessageSearchPostingCascade(t *testing.T) {
+	pgtest.SkipSQLite(t, "compares SQLite cascade behavior against Postgres")
 	t.Parallel()
 	ctx := context.Background()
 	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
@@ -2348,6 +2352,7 @@ func TestIndexKeyIncludesNormalizedPredicatesAndExpressions(t *testing.T) {
 }
 
 func TestSchemaIndexParityChecksCollationAndSortOrder(t *testing.T) {
+	pgtest.SkipSQLite(t, "compares SQLite index metadata against Postgres")
 	t.Parallel()
 	ctx := context.Background()
 	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))
@@ -2411,6 +2416,7 @@ func TestSchemaIndexParityChecksCollationAndSortOrder(t *testing.T) {
 }
 
 func TestSchemaIndexParityChecksNullTreatment(t *testing.T) {
+	pgtest.SkipSQLite(t, "compares SQLite index metadata against Postgres")
 	t.Parallel()
 	ctx := context.Background()
 	postgres, err := pgx.Connect(ctx, pgtest.DSN(t))

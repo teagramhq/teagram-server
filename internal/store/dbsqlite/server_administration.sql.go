@@ -24,7 +24,7 @@ RETURNING singleton_id, election_closed, administrator_user_id;
 // A locally provisioned ordinary account must close an open election without
 // assigning administrator authority to itself.
 func (q *Queries) CloseServerAdministratorElection(ctx context.Context) (ServerAdministration, error) {
-	row := q.db.QueryRowContext(ctx, closeServerAdministratorElection)
+	row := q.WriteQueryRowContext(ctx, closeServerAdministratorElection)
 	var i ServerAdministration
 	err := row.Scan(&i.SingletonID, &i.ElectionClosed, &i.AdministratorUserID)
 	return i, err
@@ -46,10 +46,27 @@ RETURNING singleton_id, election_closed, administrator_user_id;
 // The conditional update is the durable concurrency arbiter for the first
 // user. It must never be replaced by an application-side count or mutex.
 func (q *Queries) ElectServerAdministrator(ctx context.Context, userID *int64) (ServerAdministration, error) {
-	row := q.db.QueryRowContext(ctx, electServerAdministrator, userID)
+	row := q.WriteQueryRowContext(ctx, electServerAdministrator, userID)
 	var i ServerAdministration
 	err := row.Scan(&i.SingletonID, &i.ElectionClosed, &i.AdministratorUserID)
 	return i, err
+}
+
+const isServerAdministrator = `-- name: IsServerAdministrator :one
+SELECT CASE WHEN
+    count(*) = 1
+    AND sum(CASE WHEN singleton_id = 1 THEN 1 ELSE 0 END) = 1
+    AND sum(CASE WHEN election_closed THEN 1 ELSE 0 END) = 1
+    AND sum(CASE WHEN administrator_user_id = ?1 THEN 1 ELSE 0 END) = 1
+    THEN TRUE ELSE FALSE END
+FROM server_administration;
+`
+
+func (q *Queries) IsServerAdministrator(ctx context.Context, userID *int64) (bool, error) {
+	row := q.db.QueryRowContext(ctx, isServerAdministrator, userID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const lockServerAdministration = `-- name: LockServerAdministration :many

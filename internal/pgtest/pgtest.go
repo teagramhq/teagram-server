@@ -4,6 +4,7 @@
 package pgtest
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -43,6 +44,9 @@ type migration struct {
 var migrations []migration
 
 const (
+	dialectEnv           = "TG_DIALECT"
+	postgresDialect      = "postgres"
+	sqliteDialect        = "sqlite"
 	containerNameEnv     = "TG_PGTEST_CONTAINER_NAME"
 	defaultContainerName = "tg-test-pg"
 	templatePrefix       = "tg_template_"
@@ -71,6 +75,17 @@ var (
 	adminDSN     string // connection string to the admin ("postgres") database
 	templateName string // content-addressed template DB, resolved at setup
 	errSetup     error
+
+	sqliteOnce       sync.Once
+	errSQLiteSetup   error
+	sqliteTemplateMu sync.Mutex
+	sqliteTemplate   string
+	sqliteTempDir    string
+	optOutOnce       sync.Once
+	optOutReasons    map[string]string
+	errSQLiteOptOut  error
+	sqliteBuilderMu  sync.RWMutex
+	sqliteBuilder    func(string, []byte) error
 )
 
 // schemaHash returns a short hex digest of all migration bytes so the template
@@ -394,6 +409,11 @@ func loadMigrations() ([]migration, error) {
 // reusable container's "postgres" admin database. A setup failure panics: the
 // callers are tests, and a broken container is not a recoverable state.
 func AdminDSN() string {
+	if dialect, err := testDialect(); err != nil {
+		panic("pgtest setup: " + err.Error())
+	} else if dialect == sqliteDialect {
+		panic("pgtest: AdminDSN is PostgreSQL-only; opt out with SkipSQLite")
+	}
 	once.Do(setup)
 	if errSetup != nil {
 		panic("pgtest setup: " + errSetup.Error())
@@ -405,6 +425,11 @@ func AdminDSN() string {
 // The caller owns the database's lifetime; use for building databases from a
 // subset of migrations that the template does not carry.
 func DSNFrom(dbName string) string {
+	if dialect, err := testDialect(); err != nil {
+		panic("pgtest setup: " + err.Error())
+	} else if dialect == sqliteDialect {
+		panic("pgtest: DSNFrom is PostgreSQL-only; opt out with SkipSQLite")
+	}
 	return replaceDBName(AdminDSN(), dbName)
 }
 
@@ -412,6 +437,11 @@ func DSNFrom(dbName string) string {
 // the test fails. Cleanup uses a bounded context and reports errors on tb.
 func RegisterDatabaseCleanup(tb testing.TB, name string) {
 	tb.Helper()
+	if dialect, err := testDialect(); err != nil {
+		tb.Fatalf("pgtest dialect: %v", err)
+	} else if dialect == sqliteDialect {
+		tb.Fatalf("pgtest: database-name cleanup is PostgreSQL-only; opt out with SkipSQLite")
+	}
 	tb.Cleanup(func() {
 		if err := dropDatabase(name); err != nil {
 			tb.Errorf("pgtest cleanup database %s: %v", name, err)
@@ -488,9 +518,26 @@ func PhotoDeriver() *photohash.Deriver {
 // DSNFor clones a fresh database from the template and returns its connection
 // string, for non-testing entry points such as the Playwright e2e server
 // (test/e2e/admin_server.go). The database is dropped when the returned
-// cleanup function runs; the caller owns its lifetime. out receives setup
-// diagnostics.
-func DSNFor(out io.Writer) (string, func(), error) {
+// cleanup function runs; the caller owns its lifetime. out receives setup and
+// cleanup diagnostics.
+func DSNFor(out io.Writer) (string, func() error, error) {
+	dialect, err := testDialect()
+	if err != nil {
+		return "", nil, err
+	}
+	if dialect == sqliteDialect {
+		if err := prewarmSQLite(); err != nil {
+			return "", nil, err
+		}
+		path := filepath.Join(os.TempDir(), "tg_test_"+randNameNoT()+".db")
+		if err := cloneSQLiteTemplate(path); err != nil {
+			return "", nil, err
+		}
+		return "sqlite:" + path, func() error {
+			err := removeSQLiteDatabase(path)
+			return reportCleanupError(out, err, "pgtest cleanup SQLite database %s: %v\n", path, err)
+		}, nil
+	}
 	if err := Prewarm(); err != nil {
 		return "", nil, err
 	}
@@ -512,11 +559,23 @@ func DSNFor(out io.Writer) (string, func(), error) {
 		return "", nil, fmt.Errorf("clone db: %w", err)
 	}
 
-	return replaceDBName(adminDSN, name), func() {
-		if err := dropDatabase(name); err != nil {
-			_, _ = fmt.Fprintf(out, "pgtest cleanup database %s: %v\n", name, err) //nolint:errcheck // diagnostics only
-		}
+	return replaceDBName(adminDSN, name), func() error {
+		err := dropDatabase(name)
+		return reportCleanupError(out, err, "pgtest cleanup database %s: %v\n", name, err)
 	}, nil
+}
+
+func reportCleanupError(out io.Writer, cleanupErr error, format string, args ...any) error {
+	if cleanupErr == nil {
+		return nil
+	}
+	if out == nil {
+		return cleanupErr
+	}
+	if _, err := fmt.Fprintf(out, format, args...); err != nil {
+		return errors.Join(cleanupErr, fmt.Errorf("pgtest write cleanup diagnostic: %w", err))
+	}
+	return cleanupErr
 }
 
 // randNameNoT generates a random hex name without a testing.TB, for entry
@@ -534,6 +593,13 @@ func randNameNoT() string {
 // charged against a test's context timeout, which otherwise flakes the first run
 // on a fresh machine. Returns the setup error, if any.
 func Prewarm() error {
+	dialect, err := testDialect()
+	if err != nil {
+		return err
+	}
+	if dialect == sqliteDialect {
+		return prewarmSQLite()
+	}
 	once.Do(setup)
 	return errSetup
 }
@@ -542,7 +608,220 @@ func Prewarm() error {
 // string. The database is dropped on test cleanup. Safe for t.Parallel().
 func DSN(tb testing.TB) string {
 	tb.Helper()
+	dialect, err := testDialect()
+	if err != nil {
+		tb.Fatalf("pgtest dialect: %v", err)
+	}
+	if dialect == sqliteDialect {
+		path := filepath.Join(tb.TempDir(), "t_"+randName(tb)+".db")
+		if err := prewarmSQLite(); err != nil {
+			tb.Fatalf("SQLite test setup: %v", err)
+		}
+		if err := cloneSQLiteTemplate(path); err != nil {
+			tb.Fatalf("clone SQLite test database: %v", err)
+		}
+		return "sqlite:" + path
+	}
 	return cloneDatabase(tb, "t_"+randName(tb))
+}
+
+func testDialect() (string, error) {
+	switch dialect := os.Getenv(dialectEnv); dialect {
+	case "", postgresDialect:
+		return postgresDialect, nil
+	case sqliteDialect:
+		return sqliteDialect, nil
+	default:
+		return "", fmt.Errorf("%s must be %q or %q, got %q", dialectEnv, postgresDialect, sqliteDialect, dialect)
+	}
+}
+
+// SkipSQLite keeps a PostgreSQL test in the default suite and skips it under
+// SQLite with an exact test-name entry and reason in sqlite-opt-outs.tsv.
+func SkipSQLite(tb testing.TB, reason string) {
+	tb.Helper()
+	if strings.TrimSpace(reason) == "" || strings.ContainsAny(reason, "\r\n\t") {
+		tb.Fatalf("pgtest: SQLite opt-out for %q needs a single-line reason", tb.Name())
+	}
+	dialect, err := testDialect()
+	if err != nil {
+		tb.Fatalf("pgtest dialect: %v", err)
+	}
+	if dialect != sqliteDialect {
+		return
+	}
+	if err := loadSQLiteOptOuts(); err != nil {
+		tb.Fatalf("pgtest: read SQLite opt-outs: %v", err)
+	}
+	listedReason, ok := lookupSQLiteOptOut(optOutReasons, tb.Name())
+	if !ok {
+		tb.Fatalf("pgtest: SQLite opt-out for %q is missing from internal/pgtest/sqlite-opt-outs.tsv", tb.Name())
+	}
+	if listedReason != reason {
+		tb.Fatalf("pgtest: SQLite opt-out for %q says %q, list says %q", tb.Name(), reason, listedReason)
+	}
+	tb.Skipf("SQLite opt-out: %s", reason)
+}
+
+func lookupSQLiteOptOut(reasons map[string]string, name string) (string, bool) {
+	reason, ok := reasons[name]
+	return reason, ok
+}
+
+func loadSQLiteOptOuts() error {
+	optOutOnce.Do(func() {
+		_, thisFile, _, ok := runtime.Caller(0)
+		if !ok {
+			errSQLiteOptOut = errors.New("locate pgtest source file")
+			return
+		}
+		path := filepath.Join(filepath.Dir(thisFile), "sqlite-opt-outs.tsv")
+		file, err := os.Open(path) // #nosec G304 -- path is resolved beside this package's source file.
+		if err != nil {
+			errSQLiteOptOut = fmt.Errorf("open %s: %w", path, err)
+			return
+		}
+		defer func() {
+			if err := file.Close(); err != nil {
+				errSQLiteOptOut = errors.Join(errSQLiteOptOut, fmt.Errorf("close %s: %w", path, err))
+			}
+		}()
+		optOutReasons = make(map[string]string)
+		scanner := bufio.NewScanner(file)
+		lineNumber := 0
+		for scanner.Scan() {
+			lineNumber++
+			line := scanner.Text()
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			name, reason, found := strings.Cut(line, "\t")
+			if !found || name == "" || strings.TrimSpace(reason) == "" || strings.ContainsAny(reason, "\r\n\t") {
+				errSQLiteOptOut = fmt.Errorf("%s:%d: expected test name, tab, and single-line reason", path, lineNumber)
+				return
+			}
+			if _, exists := optOutReasons[name]; exists {
+				errSQLiteOptOut = fmt.Errorf("%s:%d: duplicate SQLite opt-out for %s", path, lineNumber, name)
+				return
+			}
+			optOutReasons[name] = reason
+		}
+		if err := scanner.Err(); err != nil {
+			errSQLiteOptOut = fmt.Errorf("read %s: %w", path, err)
+		}
+	})
+	return errSQLiteOptOut
+}
+
+func prewarmSQLite() error {
+	sqliteOnce.Do(setupSQLiteTemplate)
+	return errSQLiteSetup
+}
+
+func setupSQLiteTemplate() {
+	sqliteBuilderMu.RLock()
+	build := sqliteBuilder
+	sqliteBuilderMu.RUnlock()
+	if build == nil {
+		errSQLiteSetup = errors.New("SQLite test template builder is not registered")
+		return
+	}
+	dir, err := os.MkdirTemp("", "tg-pgtest-sqlite-")
+	if err != nil {
+		errSQLiteSetup = fmt.Errorf("create SQLite test template directory: %w", err)
+		return
+	}
+	path := filepath.Join(dir, "template.db")
+	if err := build(path, EncKey()); err != nil {
+		errSQLiteSetup = fmt.Errorf("create migrated SQLite test template: %w", err)
+		if removeErr := os.RemoveAll(dir); removeErr != nil {
+			errSQLiteSetup = errors.Join(errSQLiteSetup, fmt.Errorf("remove failed SQLite test template: %w", removeErr))
+		}
+		return
+	}
+	sqliteTemplateMu.Lock()
+	sqliteTemplate = path
+	sqliteTempDir = dir
+	sqliteTemplateMu.Unlock()
+}
+
+// RegisterSQLiteTemplateBuilder supplies the encrypted migration step from a
+// test package that owns the SQLite driver. It must run during package init.
+func RegisterSQLiteTemplateBuilder(build func(path string, key []byte) error) {
+	if build == nil {
+		panic("pgtest: SQLite template builder is nil")
+	}
+	sqliteBuilderMu.Lock()
+	defer sqliteBuilderMu.Unlock()
+	if sqliteBuilder != nil {
+		panic("pgtest: SQLite template builder is already registered")
+	}
+	sqliteBuilder = build
+}
+
+func cloneSQLiteTemplate(path string) error {
+	if err := prewarmSQLite(); err != nil {
+		return err
+	}
+	sqliteTemplateMu.Lock()
+	template := sqliteTemplate
+	sqliteTemplateMu.Unlock()
+	if template == "" {
+		return errors.New("SQLite test template path is empty")
+	}
+	if err := copySQLiteFile(template, path); err != nil {
+		return fmt.Errorf("copy SQLite test template: %w", err)
+	}
+	return nil
+}
+
+func copySQLiteFile(source, target string) (retErr error) {
+	input, err := os.Open(source) // #nosec G304 -- source is the process-local SQLite template built by pgtest.
+	if err != nil {
+		return fmt.Errorf("open template: %w", err)
+	}
+	defer func() {
+		if err := input.Close(); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close template: %w", err))
+		}
+	}()
+	output, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- target is a fresh path under testing.T.TempDir.
+	if err != nil {
+		return fmt.Errorf("create clone: %w", err)
+	}
+	if _, err := io.Copy(output, input); err != nil {
+		return errors.Join(fmt.Errorf("copy template bytes: %w", err), output.Close())
+	}
+	if err := output.Close(); err != nil {
+		return fmt.Errorf("close clone: %w", err)
+	}
+	return nil
+}
+
+func removeSQLiteDatabase(path string) error {
+	var result error
+	for _, candidate := range []string{path, path + "-wal", path + "-shm", path + ".lock"} {
+		if err := os.Remove(candidate); err != nil && !errors.Is(err, os.ErrNotExist) {
+			result = errors.Join(result, fmt.Errorf("remove %s: %w", candidate, err))
+		}
+	}
+	return result
+}
+
+// Cleanup removes the per-process SQLite template after a test binary exits.
+func Cleanup() error {
+	sqliteTemplateMu.Lock()
+	dir := sqliteTempDir
+	sqliteTempDir = ""
+	sqliteTemplate = ""
+	sqliteTemplateMu.Unlock()
+	if dir == "" {
+		return nil
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("remove SQLite test template: %w", err)
+	}
+	return nil
 }
 
 func cloneDatabase(tb testing.TB, name string) string {

@@ -5,10 +5,13 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestSendBotMessageRequiresStartedHumanAndUsesTwoSidedPath(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for bot eligibility and message delivery")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -73,6 +76,7 @@ func TestSendBotMessageRequiresStartedHumanAndUsesTwoSidedPath(t *testing.T) {
 }
 
 func TestSendBotMessageRefusesAUserWhoBlockedTheBotWithoutWriting(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for bot eligibility and message delivery")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

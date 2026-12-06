@@ -46,6 +46,7 @@ func messageDeleteReceiptLookupFound(t *testing.T, got store.MessageDeleteReceip
 }
 
 func TestMessageDeleteReceiptLookupMatchesNormalizedRequestAndReturnsOriginalResult(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for message deletion receipt lookup")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -79,6 +80,7 @@ func TestMessageDeleteReceiptLookupMatchesNormalizedRequestAndReturnsOriginalRes
 }
 
 func TestMessageDeleteReceiptLookupUniformlyMismatchesRequestChanges(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for message deletion receipt lookup")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -111,6 +113,7 @@ func TestMessageDeleteReceiptLookupUniformlyMismatchesRequestChanges(t *testing.
 }
 
 func TestMessageDeleteReceiptLookupIsOwnerAndTupleIsolated(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for message deletion receipt lookup")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -161,6 +164,7 @@ func TestMessageDeleteReceiptLookupIsOwnerAndTupleIsolated(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptLookupReturnsEveryRetainedStateAndOriginalCount(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for message deletion receipt lookup")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -236,6 +240,7 @@ func TestMessageDeleteReceiptLookupReturnsEveryRetainedStateAndOriginalCount(t *
 }
 
 func TestMessageDeleteReceiptLookupAcceptsMoreThanOneHundredDuplicateTargets(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for message deletion receipt lookup")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -264,6 +269,7 @@ func TestMessageDeleteReceiptLookupAcceptsMoreThanOneHundredDuplicateTargets(t *
 }
 
 func TestMessageDeleteReceiptLookupSurvivesMembershipAndAuthKeyChangesAndReconnect(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for message deletion receipt lookup")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -329,6 +335,7 @@ func TestMessageDeleteReceiptLookupSurvivesMembershipAndAuthKeyChangesAndReconne
 }
 
 func TestMessageDeleteReceiptLookupOutcomesAreReadOnly(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for message deletion receipt lookup")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -430,6 +437,7 @@ func messageDeleteReceiptLookupSnapshot(
 }
 
 func TestMessageDeleteReceiptLookupReadErrorsAreNotAbsence(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for message deletion receipt lookup")
 	t.Parallel()
 	s := open(t)
 	owner := mustUser(t, s, "+15551795111")
@@ -449,6 +457,7 @@ func TestMessageDeleteReceiptLookupReadErrorsAreNotAbsence(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptLookupResultExposesOnlyLocalResultAndOpaqueReference(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL fixtures for message deletion receipt lookup")
 	resultFields := []string{"Pts", "PtsCount", "ReceiptKey", "State", "CaptureReference"}
 	resultType := reflect.TypeFor[store.MessageDeleteLocalCommittedResult]()
 	if got := reflect.VisibleFields(resultType); len(got) != len(resultFields) {

@@ -7,10 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestServerAdministrationStartsOpenOnEmptyDatabase(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect or alter the administration singleton")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -82,6 +85,7 @@ func TestCreateUserElectsOnlyTheFirstNewUser(t *testing.T) {
 }
 
 func TestBotCreatedBeforeFirstHumanDoesNotConsumeAdministratorElection(t *testing.T) {
+	pgtest.SkipSQLite(t, "depends on PostgreSQL phone code sequence defaults")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -116,6 +120,7 @@ func TestBotCreatedBeforeFirstHumanDoesNotConsumeAdministratorElection(t *testin
 }
 
 func TestConcurrentCreateUserElectsExactlyOneAdministrator(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect or alter the administration singleton")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -169,6 +174,7 @@ func TestConcurrentCreateUserElectsExactlyOneAdministrator(t *testing.T) {
 }
 
 func TestCreateUserFailsClosedWhenAdministrationSingletonIsMissing(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect or alter the administration singleton")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -192,6 +198,7 @@ func TestCreateUserFailsClosedWhenAdministrationSingletonIsMissing(t *testing.T)
 }
 
 func TestCreateUserFailsClosedWhenAdministrationSingletonIsDuplicated(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect or alter the administration singleton")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -223,6 +230,7 @@ func TestCreateUserFailsClosedWhenAdministrationSingletonIsDuplicated(t *testing
 }
 
 func TestCreateUserFailsClosedWhenAdministrationStateIsInvalid(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect or alter the administration singleton")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

@@ -17,6 +17,7 @@ import (
 // cancelled by Postgres itself — query_canceled, not a context error — and the
 // session it ran on survives, ready for the next statement.
 func TestStatementTimeoutCancelsStatementKeepsSession(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL statement timeout and session recovery")
 	t.Parallel()
 	ctx := context.Background()
 	// One second rather than something tighter: Open's schema check runs on

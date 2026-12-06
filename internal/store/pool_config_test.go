@@ -10,6 +10,7 @@ import (
 )
 
 func TestConfiguredPoolPreservesStatementTimeoutAndAssemblyReserve(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect PostgreSQL pool configuration")
 	t.Parallel()
 	ctx := context.Background()
 	s, err := store.Open(ctx, pgtest.DSN(t)+"&pool_max_conns=20", pgtest.EncKey(),

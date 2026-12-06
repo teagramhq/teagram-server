@@ -4,10 +4,12 @@ import (
 	"context"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestPhotoAssemblyAcceptsDimensionBoundaries(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query MarkPhotoFileStored")
 	t.Parallel()
 	s := open(t)
 	uploader := mustUser(t, s, "+15559101005")

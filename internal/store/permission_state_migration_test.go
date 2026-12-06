@@ -17,6 +17,7 @@ import (
 )
 
 func TestGroupChannelPermissionStateMigrationPreservesDataAndChecksValues(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	ctx := context.Background()
 	const (
 		administrationMigration       = "20260913000039_server_administration.sql"

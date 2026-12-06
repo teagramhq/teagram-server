@@ -35,6 +35,7 @@ func saveNeverBoundSweepKey(t *testing.T, ctx context.Context, s *store.Store, i
 }
 
 func TestSweepNeverBoundAuthKeysUsesIdleAndMaximumAgeWithoutDeletingBoundOrPendingKeys(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks, plans, or SQLite PENDING auth-key queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -131,6 +132,7 @@ func TestSweepNeverBoundAuthKeysUsesIdleAndMaximumAgeWithoutDeletingBoundOrPendi
 }
 
 func TestSweepNeverBoundAuthKeysSkipsLockedRows(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks, plans, or SQLite PENDING auth-key queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -179,6 +181,7 @@ func TestSweepNeverBoundAuthKeysSkipsLockedRows(t *testing.T) {
 }
 
 func TestSweepNeverBoundAuthKeysLeavesConcurrentTouchBindAndPendingStartAlone(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks, plans, or SQLite PENDING auth-key queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -266,6 +269,7 @@ func TestSweepNeverBoundAuthKeysLeavesConcurrentTouchBindAndPendingStartAlone(t 
 }
 
 func TestSweepNeverBoundAuthKeysRunsAcrossReplicas(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks, plans, or SQLite PENDING auth-key queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -330,6 +334,7 @@ func TestSweepNeverBoundAuthKeysRunsAcrossReplicas(t *testing.T) {
 }
 
 func TestNeverBoundAuthKeySweepUsesPartialIndex(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks, plans, or SQLite PENDING auth-key queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

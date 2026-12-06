@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -77,6 +78,7 @@ func datePost(t *testing.T, s *store.Store, channelID, localID int64, at time.Ti
 // A caller in a 1:1, a chat and a channel gets hits from all three in one page,
 // newest-first, each carrying the peer it belongs to.
 func TestSearchGlobalUnionsEveryPeerKind(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -141,6 +143,7 @@ func TestSearchGlobalUnionsEveryPeerKind(t *testing.T) {
 // a banned member get the same empty channel result, and a caller in no dialogs
 // at all gets an empty page rather than an error.
 func TestSearchGlobalGatesChannelPostsOnUnbannedMembership(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -183,6 +186,7 @@ func TestSearchGlobalGatesChannelPostsOnUnbannedMembership(t *testing.T) {
 // client's page sequence, so answering one here would silently drop every match
 // older than the page that lost its rows.
 func TestSearchGlobalRefillsAPageEmptiedBetweenReads(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -230,6 +234,7 @@ func TestSearchGlobalRefillsAPageEmptiedBetweenReads(t *testing.T) {
 // matches still behind the cursor; the condition is transient, so it has to
 // surface as a retryable failure.
 func TestSearchGlobalRefillCapReportsContentionNotExhaustion(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -278,6 +283,7 @@ func TestSearchGlobalRefillCapReportsContentionNotExhaustion(t *testing.T) {
 // nothing: every row committed at sequence start is still served exactly once,
 // in order.
 func TestSearchGlobalLateCommitPerturbsNoSnapshotRow(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -375,6 +381,7 @@ func TestSearchGlobalLateCommitPerturbsNoSnapshotRow(t *testing.T) {
 // page yields, in the same order: no duplicate, no skip, across three peer kinds
 // whose id spaces are not comparable and whose dates collide.
 func TestSearchGlobalCursorPagesEachHitExactlyOnce(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

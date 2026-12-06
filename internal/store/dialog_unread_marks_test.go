@@ -5,10 +5,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestMarkDialogUnreadTimestampFollowsOwnerLockWait(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL advisory locks and raw SQL")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

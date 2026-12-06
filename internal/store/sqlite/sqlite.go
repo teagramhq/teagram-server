@@ -59,6 +59,8 @@ const (
 // Options contains SQLite settings that may vary by deployment.
 type Options struct {
 	Synchronous SyncMode
+	// WriteBatchDelay sets how long SQLite waits to coalesce writer commits. Zero uses the default.
+	WriteBatchDelay time.Duration
 }
 
 // DB owns the single writer and read-only connection pools for one database file.
@@ -67,6 +69,7 @@ type DB struct {
 	reader           *sql.DB
 	writerGroup      *groupedWrite
 	serverAdminGuard bool
+	writeBatchDelay  time.Duration
 
 	lockFile       *os.File
 	closeOnce      sync.Once
@@ -810,8 +813,18 @@ func (tx *Tx) QueryContext(ctx context.Context, query string, args ...any) (*Row
 	return tx.backend.QueryContext(ctx, query, converted...)
 }
 
+// WriteQueryContext executes a writer query that returns rows within the transaction.
+func (tx *Tx) WriteQueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
+	return tx.QueryContext(ctx, query, args...)
+}
+
 // QueryRowContext executes a single-row query within the transaction.
 func (tx *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *Row {
+	return queryRow(tx.QueryContext(ctx, query, args...))
+}
+
+// WriteQueryRowContext executes a writer query that returns one row within the transaction.
+func (tx *Tx) WriteQueryRowContext(ctx context.Context, query string, args ...any) *Row {
 	return queryRow(tx.QueryContext(ctx, query, args...))
 }
 
@@ -941,6 +954,13 @@ func openWithMigrations(ctx context.Context, path string, key []byte, opts Optio
 }
 
 func openWithMigrationsAndWriterGroup(ctx context.Context, path string, key []byte, opts Options, migrations fs.FS, useWriterGroup bool) (result *DB, resultErr error) {
+	if opts.WriteBatchDelay < 0 {
+		return nil, errors.New("sqlite: write batch delay cannot be negative")
+	}
+	writeDelay := opts.WriteBatchDelay
+	if writeDelay == 0 {
+		writeDelay = writeBatchDelay
+	}
 	if len(key) == 0 {
 		return nil, errors.New("sqlite: encryption key is required")
 	}
@@ -1020,7 +1040,7 @@ func openWithMigrationsAndWriterGroup(ctx context.Context, path string, key []by
 	}
 
 	keepLock = true
-	result = &DB{writer: writer, reader: reader, lockFile: lockFile, serverAdminGuard: serverAdminGuard}
+	result = &DB{writer: writer, reader: reader, lockFile: lockFile, serverAdminGuard: serverAdminGuard, writeBatchDelay: writeDelay}
 	result.lifecycleCond = sync.NewCond(&result.lifecycleMu)
 	if useWriterGroup {
 		result.writerGroup = newGroupedWrite(result)

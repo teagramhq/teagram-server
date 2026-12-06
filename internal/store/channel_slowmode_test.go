@@ -69,6 +69,7 @@ func channelLastPostTestState(t *testing.T, ctx context.Context, conn *pgx.Conn,
 }
 
 func TestPostChannelMessageAsSlowModeWaitsAfterCommittedPostAndDedupsRetry(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row locking and connection behavior for slow mode")
 	t.Parallel()
 	ctx := context.Background()
 	s, conn := openSlowModeTestDB(t, ctx)
@@ -128,6 +129,7 @@ func TestPostChannelMessageAsSlowModeWaitsAfterCommittedPostAndDedupsRetry(t *te
 }
 
 func TestPostChannelMessageAsSlowModeSurvivesLeaveAndRejoin(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row locking and connection behavior for slow mode")
 	t.Parallel()
 	ctx := context.Background()
 	s, conn := openSlowModeTestDB(t, ctx)
@@ -168,6 +170,7 @@ func TestPostChannelMessageAsSlowModeSurvivesLeaveAndRejoin(t *testing.T) {
 }
 
 func TestPostChannelMessageAsSlowModeSerializesDistinctConcurrentPosts(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row locking and connection behavior for slow mode")
 	t.Parallel()
 	ctx := context.Background()
 	s, conn := openSlowModeTestDB(t, ctx)
@@ -217,6 +220,7 @@ func TestPostChannelMessageAsSlowModeSerializesDistinctConcurrentPosts(t *testin
 }
 
 func TestPostChannelMessageAsSlowModeExemptsAdminsAndBroadcasts(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row locking and connection behavior for slow mode")
 	t.Parallel()
 	ctx := context.Background()
 	s, conn := openSlowModeTestDB(t, ctx)
@@ -261,6 +265,7 @@ func TestPostChannelMessageAsSlowModeExemptsAdminsAndBroadcasts(t *testing.T) {
 }
 
 func TestPostChannelMessageAsAuthorizationPrecedesSlowModeWait(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row locking and connection behavior for slow mode")
 	t.Parallel()
 	ctx := context.Background()
 	s, conn := openSlowModeTestDB(t, ctx)

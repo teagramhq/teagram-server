@@ -10,6 +10,7 @@ import (
 )
 
 func TestMigrationsInstallPgStatStatements(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()
 	ctx := context.Background()
 	conn, err := pgx.Connect(ctx, pgtest.DSN(t))

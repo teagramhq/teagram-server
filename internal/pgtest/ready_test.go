@@ -1,7 +1,9 @@
 package pgtest_test
 
 import (
+	"fmt"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +15,15 @@ import (
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 )
 
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if err := pgtest.Cleanup(); err != nil {
+		fmt.Fprintf(os.Stderr, "pgtest cleanup: %v\n", err)
+		code = 1
+	}
+	os.Exit(code)
+}
+
 // TestContainerOptionsHaveNoLogWaitStrategy pins the reason readiness moved off
 // the container log: the shared container is reused for days, and Docker's
 // json-file log rotation eventually discards the Postgres startup lines a log
@@ -20,6 +31,7 @@ import (
 // setup once its log rotates, while Postgres itself is perfectly healthy.
 func TestContainerOptionsHaveNoLogWaitStrategy(t *testing.T) {
 	t.Parallel()
+	pgtest.SkipSQLite(t, "inspects the reusable Postgres container configuration")
 
 	req := &testcontainers.GenericContainerRequest{}
 	for _, opt := range pgtest.ContainerOptions() {
@@ -81,6 +93,7 @@ func TestWaitAcceptingRejectsClosedEndpoint(t *testing.T) {
 // shared container, whatever its uptime or log state.
 func TestWaitAcceptingPassesForSharedContainer(t *testing.T) {
 	t.Parallel()
+	pgtest.SkipSQLite(t, "requires the shared Postgres test container")
 
 	if err := pgtest.Prewarm(); err != nil {
 		t.Fatalf("prewarm: %v", err)

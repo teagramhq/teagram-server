@@ -86,7 +86,7 @@ type InsertPollParams struct {
 }
 
 func (q *Queries) InsertPoll(ctx context.Context, arg InsertPollParams) (Poll, error) {
-	row := q.db.QueryRowContext(ctx, insertPoll,
+	row := q.WriteQueryRowContext(ctx, insertPoll,
 		arg.ID,
 		arg.CreatorID,
 		arg.RandomID,

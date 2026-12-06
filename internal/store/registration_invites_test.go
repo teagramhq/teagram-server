@@ -18,6 +18,7 @@ import (
 )
 
 func TestRegistrationInviteHistoryLookupIndexes(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -46,6 +47,7 @@ func TestRegistrationInviteHistoryLookupIndexes(t *testing.T) {
 }
 
 func TestIssueInviteStoresOnlyDigestAndCanonicalizesHandle(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -108,6 +110,7 @@ func TestIssueInviteStoresOnlyDigestAndCanonicalizesHandle(t *testing.T) {
 }
 
 func TestIssueInviteRejectsLiveDuplicateAndAllowsExpiredReplacement(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -170,6 +173,7 @@ func TestIssueInviteRejectsLiveDuplicateAndAllowsExpiredReplacement(t *testing.T
 }
 
 func TestConcurrentIssueInviteHasOneLiveRow(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -222,6 +226,7 @@ func TestConcurrentIssueInviteHasOneLiveRow(t *testing.T) {
 }
 
 func TestVerifyInviteReturnsOneNegativeForEveryUnusableState(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -325,6 +330,7 @@ func TestVerifyInviteReturnsOneNegativeForEveryUnusableState(t *testing.T) {
 }
 
 func TestConsumeInviteRollbackLeavesInviteLive(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -369,6 +375,7 @@ func TestConsumeInviteRollbackLeavesInviteLive(t *testing.T) {
 }
 
 func TestConcurrentConsumeInviteHasExactlyOneWinner(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -429,6 +436,7 @@ func TestConcurrentConsumeInviteHasExactlyOneWinner(t *testing.T) {
 }
 
 func TestRevokeAndConsumeInviteRowOrderChoosesOneWinner(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -495,6 +503,7 @@ func TestRevokeAndConsumeInviteRowOrderChoosesOneWinner(t *testing.T) {
 }
 
 func TestVerifyInviteUsesUniformDatabaseOperations(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -558,6 +567,7 @@ func TestVerifyInviteUsesUniformDatabaseOperations(t *testing.T) {
 }
 
 func TestConsumeInviteUsesUniformDatabaseOperations(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query InsertRegistrationInvite")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -632,6 +642,7 @@ func TestConsumeInviteUsesUniformDatabaseOperations(t *testing.T) {
 }
 
 func TestInviteExpiryIsCheckedAfterRowLockAcquisition(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -715,6 +726,7 @@ func TestInviteExpiryIsCheckedAfterRowLockAcquisition(t *testing.T) {
 }
 
 func TestUserInviteIsResolvedBySecretAndOperatorInviteStillBindsHandle(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -748,6 +760,7 @@ func TestUserInviteIsResolvedBySecretAndOperatorInviteStillBindsHandle(t *testin
 }
 
 func TestIssueUserInviteStoresOnlyDigestAndInviter(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -806,6 +819,7 @@ func TestIssueUserInviteStoresOnlyDigestAndInviter(t *testing.T) {
 }
 
 func TestConsumeUserInviteRequiresQuotaAndInviteListenerAndRecordsRedeemer(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -915,6 +929,7 @@ type quotaUserInviteCreator interface {
 }
 
 func TestConcurrentCreateUserInviteEnforcesWeeklyQuotaAcrossStates(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1000,6 +1015,7 @@ func TestConcurrentCreateUserInviteEnforcesWeeklyQuotaAcrossStates(t *testing.T)
 }
 
 func TestCreateUserInviteEnforcesMinimumAccountAgeAndReturnsWait(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1036,6 +1052,7 @@ type userInviteLister interface {
 }
 
 func TestListUserInvitesIsScopedSafeAndReportsWeeklyUsage(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1196,6 +1213,7 @@ type userInviteRevoker interface {
 }
 
 func TestRevokeUserInviteHidesForeignIDsAndIsIdempotent(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1248,6 +1266,7 @@ func TestRevokeUserInviteHidesForeignIDsAndIsIdempotent(t *testing.T) {
 }
 
 func TestRevokeUserInviteAndRedemptionChooseOneTerminalState(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1320,6 +1339,7 @@ func TestRevokeUserInviteAndRedemptionChooseOneTerminalState(t *testing.T) {
 }
 
 func TestListUserInvitesIsBoundedNewestFirst(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1359,6 +1379,7 @@ func TestListUserInvitesIsBoundedNewestFirst(t *testing.T) {
 }
 
 func TestUserInviteHistoryIndexSupportsOwnerQueries(t *testing.T) {
+	pgtest.SkipSQLite(t, "checks PostgreSQL index usage for invite history queries")
 	t.Parallel()
 	s := open(t)
 

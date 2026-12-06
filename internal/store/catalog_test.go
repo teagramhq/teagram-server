@@ -17,6 +17,7 @@ import (
 )
 
 func TestCatalogCachedStringsSurviveDatabaseClose(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL catalog schema and migration fixtures")
 	t.Parallel()
 	ctx := t.Context()
 	dsn := pgtest.DSN(t)
@@ -46,6 +47,7 @@ func TestCatalogCachedStringsSurviveDatabaseClose(t *testing.T) {
 }
 
 func TestCatalogSnapshotLoadsMetadataCurrentStringsAndHistoryAtomically(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL catalog schema and migration fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -81,6 +83,7 @@ func TestCatalogSnapshotLoadsMetadataCurrentStringsAndHistoryAtomically(t *testi
 }
 
 func TestCatalogSnapshotSkipsInvalidNonEnglishPackAndKeepsEnglish(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL catalog schema and migration fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -123,6 +126,7 @@ func TestCatalogSnapshotSkipsInvalidNonEnglishPackAndKeepsEnglish(t *testing.T) 
 }
 
 func TestCatalogRefreshFailureKeepsPreviousSnapshot(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL catalog schema and migration fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -159,6 +163,7 @@ func TestCatalogRefreshFailureKeepsPreviousSnapshot(t *testing.T) {
 }
 
 func TestCatalogRefreshChecksumFailureKeepsPreviousSnapshot(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL catalog schema and migration fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -199,6 +204,7 @@ func TestCatalogRefreshChecksumFailureKeepsPreviousSnapshot(t *testing.T) {
 }
 
 func TestCatalogRefreshLatestChangeMismatchKeepsPreviousSnapshot(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL catalog schema and migration fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -246,6 +252,7 @@ func TestCatalogRefreshLatestChangeMismatchKeepsPreviousSnapshot(t *testing.T) {
 }
 
 func TestCatalogRefreshLatestTombstoneMismatchKeepsPreviousSnapshot(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL catalog schema and migration fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -289,6 +296,7 @@ func TestCatalogRefreshLatestTombstoneMismatchKeepsPreviousSnapshot(t *testing.T
 }
 
 func TestCatalogSnapshotRejectsCurrentRowsWithFutureChangeVersion(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL catalog schema and migration fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -322,6 +330,7 @@ func TestCatalogSnapshotRejectsCurrentRowsWithFutureChangeVersion(t *testing.T) 
 }
 
 func TestCatalogRefreshOrphanHistoryKeepsPreviousSnapshot(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL catalog schema and migration fixtures")
 	t.Parallel()
 	for _, tc := range []struct {
 		name   string

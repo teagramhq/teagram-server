@@ -19,6 +19,7 @@ const maxSchemaCheckPlanningKiB = 4096
 var planningMemoryUsed = regexp.MustCompile(`Memory: used=(\d+)kB`)
 
 func TestSchemaCheckQueryPlansInBoundedMemory(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL query plans and raw schema fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	conn, err := pgx.Connect(ctx, pgtest.DSN(t))

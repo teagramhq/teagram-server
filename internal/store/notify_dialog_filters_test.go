@@ -12,6 +12,7 @@ import (
 )
 
 func TestListenerRoutesOnlyOwnerFromDialogFilterNotification(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL LISTEN/NOTIFY listener delivery")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

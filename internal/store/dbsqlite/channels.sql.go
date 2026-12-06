@@ -1193,7 +1193,7 @@ type InsertChannelParams struct {
 // arrives here as a channels_pkey unique violation, which the caller answers by
 // redrawing — never by letting the sequence supply the id.
 func (q *Queries) InsertChannel(ctx context.Context, arg InsertChannelParams) (Channel, error) {
-	row := q.db.QueryRowContext(ctx, insertChannel,
+	row := q.WriteQueryRowContext(ctx, insertChannel,
 		arg.ID,
 		arg.Title,
 		arg.About,
@@ -1526,7 +1526,7 @@ type SetChannelAboutParams struct {
 }
 
 func (q *Queries) SetChannelAbout(ctx context.Context, arg SetChannelAboutParams) (Channel, error) {
-	row := q.db.QueryRowContext(ctx, setChannelAbout, arg.ID, arg.About)
+	row := q.WriteQueryRowContext(ctx, setChannelAbout, arg.ID, arg.About)
 	var i Channel
 	err := row.Scan(
 		&i.ID,
@@ -1572,7 +1572,7 @@ type SetChannelCurrentPhotoParams struct {
 // caller holds channels then channel_state, and has checked the upload under
 // the terminal files-row lock before allocating the service-message identity.
 func (q *Queries) SetChannelCurrentPhoto(ctx context.Context, arg SetChannelCurrentPhotoParams) (Channel, error) {
-	row := q.db.QueryRowContext(ctx, setChannelCurrentPhoto, arg.ID, arg.CurrentPhotoFileID, arg.CurrentPhotoUploaderID)
+	row := q.WriteQueryRowContext(ctx, setChannelCurrentPhoto, arg.ID, arg.CurrentPhotoFileID, arg.CurrentPhotoUploaderID)
 	var i Channel
 	err := row.Scan(
 		&i.ID,
@@ -1616,7 +1616,7 @@ type SetChannelDefaultBannedRightsParams struct {
 // SetChannelDefaultBannedRights writes defaults after the caller's current
 // membership, role, channel kind and equality have been checked under LockChannel.
 func (q *Queries) SetChannelDefaultBannedRights(ctx context.Context, arg SetChannelDefaultBannedRightsParams) (Channel, error) {
-	row := q.db.QueryRowContext(ctx, setChannelDefaultBannedRights, arg.ID, arg.DefaultBannedRights)
+	row := q.WriteQueryRowContext(ctx, setChannelDefaultBannedRights, arg.ID, arg.DefaultBannedRights)
 	var i Channel
 	err := row.Scan(
 		&i.ID,
@@ -1657,7 +1657,7 @@ type SetChannelPinnedMessageParams struct {
 // The pinned_message_id is the local_id of the pinned channel post. NULL clears
 // the pin.
 func (q *Queries) SetChannelPinnedMessage(ctx context.Context, arg SetChannelPinnedMessageParams) (Channel, error) {
-	row := q.db.QueryRowContext(ctx, setChannelPinnedMessage, arg.ID, arg.PinnedMessageID)
+	row := q.WriteQueryRowContext(ctx, setChannelPinnedMessage, arg.ID, arg.PinnedMessageID)
 	var i Channel
 	err := row.Scan(
 		&i.ID,
@@ -1703,7 +1703,7 @@ type SetChannelPreHistoryHiddenParams struct {
 // caller's current membership, role, channel kind and username have been
 // checked under LockChannel and channel_state.
 func (q *Queries) SetChannelPreHistoryHidden(ctx context.Context, arg SetChannelPreHistoryHiddenParams) (Channel, error) {
-	row := q.db.QueryRowContext(ctx, setChannelPreHistoryHidden, arg.ID, arg.PreHistoryHidden)
+	row := q.WriteQueryRowContext(ctx, setChannelPreHistoryHidden, arg.ID, arg.PreHistoryHidden)
 	var i Channel
 	err := row.Scan(
 		&i.ID,
@@ -1748,7 +1748,7 @@ type SetChannelSignaturesParams struct {
 // SetChannelSignatures writes the broadcast setting after the caller's current
 // membership, role, channel kind and equality have been checked under LockChannel.
 func (q *Queries) SetChannelSignatures(ctx context.Context, arg SetChannelSignaturesParams) (Channel, error) {
-	row := q.db.QueryRowContext(ctx, setChannelSignatures, arg.ID, arg.Signatures)
+	row := q.WriteQueryRowContext(ctx, setChannelSignatures, arg.ID, arg.Signatures)
 	var i Channel
 	err := row.Scan(
 		&i.ID,
@@ -1808,7 +1808,7 @@ type SetChannelSlowModeParams struct {
 // SetChannelSlowMode writes the megagroup interval after current admin authority
 // and equality have been checked under LockChannel.
 func (q *Queries) SetChannelSlowMode(ctx context.Context, arg SetChannelSlowModeParams) (Channel, error) {
-	row := q.db.QueryRowContext(ctx, setChannelSlowMode, arg.ID, arg.SlowmodeSeconds)
+	row := q.WriteQueryRowContext(ctx, setChannelSlowMode, arg.ID, arg.SlowmodeSeconds)
 	var i Channel
 	err := row.Scan(
 		&i.ID,
@@ -1849,7 +1849,7 @@ type SetChannelTitleParams struct {
 }
 
 func (q *Queries) SetChannelTitle(ctx context.Context, arg SetChannelTitleParams) (Channel, error) {
-	row := q.db.QueryRowContext(ctx, setChannelTitle, arg.ID, arg.Title)
+	row := q.WriteQueryRowContext(ctx, setChannelTitle, arg.ID, arg.Title)
 	var i Channel
 	err := row.Scan(
 		&i.ID,

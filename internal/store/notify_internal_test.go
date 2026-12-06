@@ -11,6 +11,7 @@ import (
 )
 
 func TestNotifyHasFiniteBudgetWhenPoolIsSaturated(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL pool saturation and notification deadlines")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	separator := "?"
@@ -55,6 +56,7 @@ func TestNotifyHasFiniteBudgetWhenPoolIsSaturated(t *testing.T) {
 }
 
 func TestNotifyFanoutSharesOneBudgetWhenPoolIsSaturated(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL pool saturation and notification deadlines")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	separator := "?"

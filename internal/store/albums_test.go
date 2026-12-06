@@ -22,6 +22,7 @@ type albumFixture struct {
 
 func newAlbumFixture(t *testing.T) albumFixture {
 	t.Helper()
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw fixtures for album grants and rows")
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
 	conn, err := pgx.Connect(context.Background(), dsn)

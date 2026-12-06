@@ -10,6 +10,7 @@ import (
 )
 
 func TestLimitLeaseConcurrentAdmissionAcrossStores(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests cross-store concurrent admission on PostgreSQL")
 	t.Parallel()
 
 	dsn := pgtest.DSN(t)

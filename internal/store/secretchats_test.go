@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -30,6 +31,7 @@ func gaFor(tag int) []byte {
 // pre-insert count and commits past the cap, which is precisely the durable-row
 // amplification the cap exists to stop.
 func TestCreateSecretChatRequestCapIsAtomic(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -83,6 +85,7 @@ func TestCreateSecretChatRequestCapIsAtomic(t *testing.T) {
 // read, is what makes a replayed accept fail: under concurrency exactly one
 // caller may write a fingerprint, and the row keeps that one.
 func TestAcceptSecretChatIsSingleWinner(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -140,6 +143,7 @@ func TestAcceptSecretChatIsSingleWinner(t *testing.T) {
 // TestDiscardSecretChatIsTerminal pins that discard works from both live states
 // and that a repeat reports the stale guard rather than moving the row again.
 func TestDiscardSecretChatIsTerminal(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -184,6 +188,7 @@ func TestDiscardSecretChatIsTerminal(t *testing.T) {
 
 // Ids come from a sequence and are never reused, including across a discard.
 func TestSecretChatIDsAreNeverReused(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -220,6 +225,7 @@ func TestSecretChatIDsAreNeverReused(t *testing.T) {
 // original row instead of creating a second one. No cap consumed, no second
 // row allocated.
 func TestCreateSecretChatRequestDedupSameRandomID(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -275,6 +281,7 @@ func TestCreateSecretChatRequestDedupSameRandomID(t *testing.T) {
 // get the same id back. The first batch starts against an empty key so the
 // initial-miss/insert race is exercised, not just the dedup path.
 func TestCreateSecretChatRequestDedupConcurrent(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -342,6 +349,7 @@ func TestCreateSecretChatRequestDedupConcurrent(t *testing.T) {
 // sendEncryptedMessage path: create → accept → send, assert qts + bytes, then
 // assert dedup suppresses a second insert and qts bump.
 func TestSendEncryptedMessage(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextSecretChatID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

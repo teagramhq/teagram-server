@@ -20,6 +20,7 @@ type chatReadReceipt struct {
 }
 
 func TestChatReadReceiptsDoNotBackfillLegacyInboxMarker(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL chat read-receipt locks, raw fixtures, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -60,6 +61,7 @@ func TestChatReadReceiptsDoNotBackfillLegacyInboxMarker(t *testing.T) {
 }
 
 func TestChatReadReceiptInsertDoesNotDeadlockWithChatSend(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL chat read-receipt locks, raw fixtures, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -130,6 +132,7 @@ func TestChatReadReceiptInsertDoesNotDeadlockWithChatSend(t *testing.T) {
 }
 
 func TestChatReadReceiptsCaptureFirstReadTimeAndPersist(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL chat read-receipt locks, raw fixtures, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -197,6 +200,7 @@ func TestChatReadReceiptsCaptureFirstReadTimeAndPersist(t *testing.T) {
 }
 
 func TestChatReadReceiptsBindChatAndSharedFanout(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL chat read-receipt locks, raw fixtures, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -246,6 +250,7 @@ func TestChatReadReceiptsBindChatAndSharedFanout(t *testing.T) {
 }
 
 func TestChatReadReceiptsRequireCurrentReaderAndSender(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL chat read-receipt locks, raw fixtures, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -280,6 +285,7 @@ func TestChatReadReceiptsRequireCurrentReaderAndSender(t *testing.T) {
 }
 
 func TestChatReadReceiptsConcurrentReadCapturesOnce(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL chat read-receipt locks, raw fixtures, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -336,6 +342,7 @@ func TestChatReadReceiptsConcurrentReadCapturesOnce(t *testing.T) {
 }
 
 func TestChatReadReceiptRetentionUsesMessageSendTime(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL chat read-receipt locks, raw fixtures, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -393,6 +400,7 @@ FROM generate_series(1, $3::bigint) AS n`, chat.ID, reader.ID, int64(store.ChatR
 }
 
 func TestChatReadHistoryDoesNotRecordReceiptForExpiredMessage(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL chat read-receipt locks, raw fixtures, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -429,6 +437,7 @@ func TestChatReadHistoryDoesNotRecordReceiptForExpiredMessage(t *testing.T) {
 }
 
 func TestChatReadReceiptAndReadAdvanceRollBackTogether(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL chat read-receipt locks, raw fixtures, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
