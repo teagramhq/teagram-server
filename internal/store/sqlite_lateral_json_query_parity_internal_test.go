@@ -250,7 +250,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read channel history by date at anchor: %v", err)
 		}
-		byDateMinusOneRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
+		byDateMinusOneRows, err := s.q.ChannelHistoryPageByDateNegative(ctx, db.ChannelHistoryPageByDateNegativeParams{
 			ChannelID: channelID, OwnerID: owner.ID, OffsetDate: dateOffset, AddOffset: -1, Lim: 10,
 		})
 		if err != nil {
@@ -292,7 +292,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("seed negative-offset channel history: %v", err)
 		}
-		negativeOffsetRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
+		negativeOffsetRows, err := s.q.ChannelHistoryPageByDateNegative(ctx, db.ChannelHistoryPageByDateNegativeParams{
 			ChannelID: negativeOffsetChannelID, OwnerID: owner.ID, OffsetDate: now.Add(-6 * time.Hour).Unix(),
 			AddOffset: -2, Lim: 2,
 		})

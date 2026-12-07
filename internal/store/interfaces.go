@@ -126,6 +126,7 @@ type Querier interface {
 	ChannelHistoryPageAround(ctx context.Context, arg db.ChannelHistoryPageAroundParams) ([]db.ChannelHistoryPageAroundRow, error)
 	ChannelHistoryPageAroundUnexpired(ctx context.Context, arg db.ChannelHistoryPageAroundUnexpiredParams) ([]db.ChannelHistoryPageAroundUnexpiredRow, error)
 	ChannelHistoryPageByDate(ctx context.Context, arg db.ChannelHistoryPageByDateParams) ([]db.ChannelHistoryPageByDateRow, error)
+	ChannelHistoryPageByDateNegative(ctx context.Context, arg db.ChannelHistoryPageByDateNegativeParams) ([]db.ChannelHistoryPageByDateNegativeRow, error)
 	ChannelHistoryPageUnexpired(ctx context.Context, arg db.ChannelHistoryPageUnexpiredParams) ([]db.ChannelHistoryPageUnexpiredRow, error)
 	ChannelHistoryPageWithOffset(ctx context.Context, arg db.ChannelHistoryPageWithOffsetParams) ([]db.ChannelHistoryPageWithOffsetRow, error)
 	ChannelHistoryUsersForViewer(ctx context.Context, arg db.ChannelHistoryUsersForViewerParams) ([]db.ChannelHistoryUsersForViewerRow, error)
