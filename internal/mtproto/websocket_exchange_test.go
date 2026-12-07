@@ -1,11 +1,11 @@
 package mtproto_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/binary"
+	"math/big"
 	"net"
 	"sync"
 	"testing"
@@ -95,17 +95,11 @@ func TestServeWebSocketEmitsPlainExchangeRepliesOverObfuscatedAbridged(t *testin
 	if err := decodePlainExchangeReply(resPQEnvelope, &resPQ); err != nil {
 		t.Fatalf("decode resPQ: %v", err)
 	}
-	const serverPQ = "17ed48941a08f981"
-	wantPQ := []byte{0x17, 0xed, 0x48, 0x94, 0x1a, 0x08, 0xf9, 0x81}
-	if !bytes.Equal(resPQ.Pq, wantPQ) {
-		t.Fatalf("server test pq = %x, want %s", resPQ.Pq, serverPQ)
+	pValue, qValue, err := crypto.DecomposePQ(new(big.Int).SetBytes(resPQ.Pq), rand.Reader)
+	if err != nil {
+		t.Fatalf("decompose server pq: %v", err)
 	}
-
-	// gotd's test server always uses this documented pq fixture. Supplying its
-	// factors directly keeps this transport framing test out of the randomized
-	// factorization proof-of-work performed by exchange.Client.
-	p := []byte{0x49, 0x4c, 0x55, 0x3b}
-	q := []byte{0x53, 0x91, 0x10, 0x73}
+	p, q := pValue.Bytes(), qValue.Bytes()
 	newNonce, err := crypto.RandInt256(rand.Reader)
 	if err != nil {
 		t.Fatal("generate new nonce")

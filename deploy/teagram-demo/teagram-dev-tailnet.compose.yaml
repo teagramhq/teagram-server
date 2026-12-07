@@ -1,12 +1,7 @@
 services:
   teagramd:
     environment:
-      TG_WEBSOCKET_ALLOWED_ORIGINS: https://web.teagram.io,https://demo.teagram.io,https://teagram-dev.tailaa4918.ts.net
-      TG_TURNSTILE_HOSTNAMES: web.teagram.io,demo.teagram.io,teagram-dev.tailaa4918.ts.net
-
-  teagramd-next:
-    environment:
-      TG_WEBSOCKET_ALLOWED_ORIGINS: https://web.teagram.io,https://demo.teagram.io,https://teagram-dev.tailaa4918.ts.net
+      TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS: https://web.teagram.io,https://demo.teagram.io,https://teagram-dev.tailaa4918.ts.net
       TG_TURNSTILE_HOSTNAMES: web.teagram.io,demo.teagram.io,teagram-dev.tailaa4918.ts.net
 
   edge-tailnet:
@@ -50,10 +45,12 @@ services:
       retries: 3
       start_period: 10s
     depends_on:
-      haproxy:
-        condition: service_healthy
+      teagramd:
+        condition: service_started
     networks:
-      backend: {}
+      backend:
+        # 198.18.130.3 belongs to Postgres on the shared backend bridge.
+        ipv4_address: 198.18.130.5
       teagram-dev-tailnet: {}
     restart: unless-stopped
     logging:

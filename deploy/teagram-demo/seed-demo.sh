@@ -21,15 +21,15 @@ usage() {
   cat <<'EOF'
 Usage:
   seed-demo.sh --check
-  seed-demo.sh --seed [--endpoint teagramd:2443|teagramd-next:2443] [--owner-username demo_seed_owner] [--owner-password-file PATH]
-  seed-demo.sh --verify-seed [--endpoint teagramd:2443|teagramd-next:2443]
-  seed-demo.sh --verify-turnstile [--expect-signin-enabled true|false] --endpoint haproxy:2443
-  seed-demo.sh --moderate-delete-message --message-id ID [--endpoint haproxy:2443]
-  seed-demo.sh --moderate-ban-user --username USERNAME [--endpoint haproxy:2443]
-  seed-demo.sh --prepare-general-moderation-smoke --moderation-smoke-marker HEX [--endpoint teagramd:2443|teagramd-next:2443]
-  seed-demo.sh --verify-general-moderation-smoke --moderation-smoke-marker HEX --moderation-smoke-message-id ID [--endpoint haproxy:2443]
-  seed-demo.sh --cleanup-general-moderation-smoke --moderation-smoke-marker HEX [--endpoint haproxy:2443|teagramd:2443|teagramd-next:2443]
-  Moderation commands route through the internal HAProxy listener.
+  seed-demo.sh --seed [--endpoint teagramd:2443] [--owner-username demo_seed_owner] [--owner-password-file PATH]
+  seed-demo.sh --verify-seed [--endpoint teagramd:2443]
+  seed-demo.sh --verify-turnstile [--expect-signin-enabled true|false] --endpoint teagramd:2443
+  seed-demo.sh --moderate-delete-message --message-id ID [--endpoint teagramd:2443]
+  seed-demo.sh --moderate-ban-user --username USERNAME [--endpoint teagramd:2443]
+  seed-demo.sh --prepare-general-moderation-smoke --moderation-smoke-marker HEX [--endpoint teagramd:2443]
+  seed-demo.sh --verify-general-moderation-smoke --moderation-smoke-marker HEX --moderation-smoke-message-id ID [--endpoint teagramd:2443]
+  seed-demo.sh --cleanup-general-moderation-smoke --moderation-smoke-marker HEX [--endpoint teagramd:2443]
+  Seed and QA commands use the internal MTProto listener.
 EOF
 }
 
@@ -101,27 +101,11 @@ if [[ "$MODE" != --verify-turnstile && -n "$EXPECT_SIGNIN_ENABLED" ]]; then
 fi
 ENDPOINT=$(demo_resolve_seed_endpoint "$MODE" "$ENDPOINT_EXPLICIT" "$ENDPOINT") ||
   demo_fail 'resolve endpoint for demo seed operation'
-if [[ "$MODE" == --verify-turnstile ]]; then
-  [[ "$ENDPOINT" == haproxy:2443 ]] ||
-    demo_fail 'Turnstile verification must use the internal haproxy:2443 listener'
-elif [[ "$MODE" == --moderate-delete-message || "$MODE" == --moderate-ban-user ||
-  "$MODE" == --verify-general-moderation-smoke ]]; then
-  if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
-    [[ "$ENDPOINT" == teagramd:2443 ]] ||
-      demo_fail "endpoint for $MODE must be the Lima teagramd:2443 listener"
-  else
-    [[ "$ENDPOINT" == haproxy:2443 ]] ||
-      demo_fail "endpoint for $MODE must be the internal haproxy:2443 listener"
-  fi
-elif [[ "$MODE" == --prepare-general-moderation-smoke ]]; then
-  [[ "$ENDPOINT" == teagramd:2443 || "$ENDPOINT" == teagramd-next:2443 ]] ||
-    demo_fail 'General moderation smoke preparation must use a private teagramd endpoint'
-elif [[ "$MODE" == --cleanup-general-moderation-smoke ]]; then
-  [[ "$ENDPOINT" == haproxy:2443 || "$ENDPOINT" == teagramd:2443 || "$ENDPOINT" == teagramd-next:2443 ]] ||
-    demo_fail 'General moderation smoke cleanup requires an internal endpoint'
-else
-  [[ "$ENDPOINT" == teagramd:2443 || "$ENDPOINT" == teagramd-next:2443 ]] ||
-    demo_fail "endpoint for $MODE must be an internal teagramd service"
+if [[ "$MODE" == --verify-turnstile || "$MODE" == --moderate-delete-message ||
+  "$MODE" == --moderate-ban-user || "$MODE" == --prepare-general-moderation-smoke ||
+  "$MODE" == --verify-general-moderation-smoke || "$MODE" == --cleanup-general-moderation-smoke ||
+  "$MODE" == --seed || "$MODE" == --verify-seed ]]; then
+  [[ "$ENDPOINT" == teagramd:2443 ]] || demo_fail "endpoint for $MODE must be teagramd:2443"
 fi
 if [[ "$MODE" == --moderate-delete-message ]]; then
   [[ "$MESSAGE_ID" =~ ^[1-9][0-9]*$ ]] || demo_fail '--message-id must be a positive integer'
@@ -291,15 +275,9 @@ case "$MODE" in
   --cleanup-general-moderation-smoke)
     demo_require_env
     check_seed_secret_files
-    if [[ "$ENDPOINT" == haproxy:2443 ]]; then
-      run_moderation_helper \
-        --cleanup-general-moderation-smoke --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" \
-        --endpoint "$ENDPOINT" --owner-username "$OWNER_USERNAME"
-    else
-      run_seed_helper demo-seed \
-        --cleanup-general-moderation-smoke --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" \
-        --endpoint "$ENDPOINT" --owner-username "$OWNER_USERNAME"
-    fi
+    run_moderation_helper \
+      --cleanup-general-moderation-smoke --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" \
+      --endpoint "$ENDPOINT" --owner-username "$OWNER_USERNAME"
     ;;
   --verify-turnstile)
     demo_require_env

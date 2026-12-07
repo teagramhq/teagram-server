@@ -3972,7 +3972,7 @@ jobs:
               --project-name teagram-demo \
               --file "$GITHUB_WORKSPACE/docker-compose.yml" \
               --profile demo -- \
-              postgres migrate haproxy turnstile-egress edge
+              postgres migrate edge
           if [[ "$(<"$registry_source_file")" == docker-hub ]]; then
             printf 'TEAGRAM_COMPOSE_HUB_FALLBACK_FILE=%s\n' "$fallback_file" >> "$GITHUB_ENV"
             printf 'COMPOSE_FILE=%s:%s\n' "$GITHUB_WORKSPACE/docker-compose.yml" "$fallback_file" >> "$GITHUB_ENV"
@@ -4038,8 +4038,18 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Check identity import against the built server image
-        run: sudo -n env "PATH=$PATH" TEAGRAM_TEST_SERVER_IMAGE=teagramd:local bash deploy/teagram-demo/test-identity-import.sh
+      - name: Verify the demo Compose and deployment contract
+        timeout-minutes: 10
+        run: |
+          nginx_image=mirror.gcr.io/library/nginx:1.28.0-alpine@sha256:09ab424a8c788f8d0fe3a64429f6d19dfa526885c8609b748d0943a75dcb9f8c
+          if [[ -n "${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" ]]; then
+            nginx_image=docker.io/library/nginx@sha256:09ab424a8c788f8d0fe3a64429f6d19dfa526885c8609b748d0943a75dcb9f8c
+          fi
+          sudo -n env -u COMPOSE_PROFILES "PATH=$PATH" \
+            "TEAGRAM_COMPOSE_HUB_FALLBACK_FILE=${TEAGRAM_COMPOSE_HUB_FALLBACK_FILE:-}" \
+            "TEAGRAM_TEST_NGINX_IMAGE=$nginx_image" \
+            TEAGRAM_TEST_SERVER_IMAGE=teagramd:local \
+            bash deploy/teagram-demo/test-demo-compose.sh
 
       - name: Exercise demo General moderation through isolated Compose
         timeout-minutes: 20

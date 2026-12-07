@@ -2098,7 +2098,7 @@ func (s *Server) runExchangeWithCloseDiagnosticsForPath(
 		diagnostics.stageStartedAt = closeDiagnostics.exchangeStageStartedAt
 	}
 
-	key, err := s.exchange(ctx, exchangeConn{
+	result, err := s.exchange(ctx, exchangeConn{
 		Conn: exchangeDiagnosticConn{
 			Conn:        bc,
 			diagnostics: diagnostics,
@@ -2144,7 +2144,7 @@ func (s *Server) runExchangeWithCloseDiagnosticsForPath(
 		closeDiagnostics.markDHComplete()
 	}
 
-	if err := s.persistAuthKey(ctx, key); err != nil {
+	if err := s.persistAuthKey(ctx, result.key); err != nil {
 		return errors.Join(errAuthKeyPersistenceFailure, errors.Join(errors.New("save auth key"), err))
 	}
 	return nil

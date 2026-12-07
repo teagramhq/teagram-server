@@ -791,21 +791,19 @@ class BlobModeStateTests(unittest.TestCase):
             "teagramd", blob_mode.MODE_TARGET, blob_mode.BLOB_TARGET, blob_mode.KEY_TARGET,
         )
 
-    def test_initial_local_inventory_accepts_bootstrap_alias_and_unstarted_next_slot(self) -> None:
+    def test_initial_local_inventory_accepts_the_bootstrap_alias(self) -> None:
         self.assert_initial_local_inventory(
             "teagramd",
             blob_mode.MODE_TARGET,
             blob_mode.BLOB_TARGET,
             blob_mode.KEY_TARGET,
             container_service="teagramd-bootstrap",
-            include_next_slot=True,
         )
 
     def test_compose_inventory_selects_and_canonicalizes_profile_services(self) -> None:
         self.assertEqual(
             blob_mode.compose_runtime_services({
                 "teagramd": {},
-                "teagramd-next": {},
                 "teagramd-bootstrap": {},
             }),
             {"teagramd-bootstrap"},
@@ -813,15 +811,12 @@ class BlobModeStateTests(unittest.TestCase):
         self.assertEqual(
             blob_mode.compose_runtime_services({
                 "teagramd": {},
-                "teagramd-next": {},
                 "teagramd-seed": {},
-                "teagramd-next-seed": {},
             }),
-            {"teagramd-seed", "teagramd-next-seed"},
+            {"teagramd-seed"},
         )
         self.assertEqual(blob_mode.canonical_runtime_service("teagramd-bootstrap"), "teagramd")
         self.assertEqual(blob_mode.canonical_runtime_service("teagramd-seed"), "teagramd")
-        self.assertEqual(blob_mode.canonical_runtime_service("teagramd-next-seed"), "teagramd-next")
         with self.assertRaises(blob_mode.Reject):
             blob_mode.compose_runtime_services({"teagramd-bootstrap": {}, "teagramd-seed": {}})
 
@@ -942,7 +937,6 @@ class BlobModeStateTests(unittest.TestCase):
         blob_target: str,
         key_target: str,
         container_service: str | None = None,
-        include_next_slot: bool = False,
     ) -> None:
         mode_mount = {
             "type": "bind", "source": self.mode_source,
@@ -983,11 +977,7 @@ class BlobModeStateTests(unittest.TestCase):
             },
             "networks": {"default": {"name": "teagram-server_default"}},
         }
-        if include_next_slot:
-            compose["services"]["teagramd-next"] = dict(compose["services"][service])
         rendered = blob_mode.compose_inventory(compose, pathlib.Path("/srv/teagram-server"))
-        if include_next_slot:
-            self.assertEqual([item["name"] for item in rendered["services"]], ["teagramd", "teagramd-next"])
         self.assertEqual(rendered["services"][0]["tg_environment_sha256"], blob_mode.teagramd_environment_sha256(desired_environment))
         inspected = [{
             "Id": "a" * 64,

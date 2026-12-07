@@ -15,12 +15,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
@@ -32,16 +34,14 @@ import (
 const (
 	defaultEndpointHost      = "teagramd"
 	defaultEndpoint          = defaultEndpointHost + ":2443"
-	candidateEndpointHost    = "teagramd-next"
-	candidateEndpoint        = candidateEndpointHost + ":2443"
+	turnstileWebsocketURL    = "ws://teagramd:2446/apiws"
+	turnstileWebsocketOrigin = "https://web.teagram.io"
 	defaultClientConfig      = "/run/teagram-demo/client.json"
 	defaultOwnerPasswordFile = "/run/secrets/seed-owner-password"
 	defaultAccountInventory  = "/run/secrets/demo-accounts/inventory.json"
 	defaultActivityInventory = "/run/secrets/demo-activity-inventory.json"
 	defaultOwnerSessionFile  = "/run/secrets/seed-owner.session"
 	defaultTurnstileQAToken  = "/run/secrets/teagram_demo_turnstile_qa_bypass"
-	trustedProxyHost         = "haproxy"
-	trustedProxyEndpoint     = trustedProxyHost + ":2443"
 	appID                    = 1
 	appHash                  = "hash"
 )
@@ -55,27 +55,28 @@ type clientDocument struct {
 }
 
 type seedOptions struct {
-	check                    bool
-	seed                     bool
-	verifySeed               bool
-	verifyTurnstile          bool
-	expectedSigninEnabled    bool
-	expectedSigninModeSet    bool
-	activity                 bool
-	generalChatEnabled       bool
-	moderateDeleteMessageID  int64
-	moderateBanUsername      string
-	moderationSmokePrepare   bool
-	moderationSmokeVerify    bool
-	moderationSmokeCleanup   bool
-	moderationSmokeMarker    string
-	moderationSmokeMessageID int64
-	endpoint                 string
-	endpointExplicit         bool
-	ownerUsername            string
-	activityTarget           string
-	maxActionsHour           int
-	minActivityGap           time.Duration
+	check                       bool
+	seed                        bool
+	verifySeed                  bool
+	verifyTurnstile             bool
+	expectedSigninEnabled       bool
+	expectedSigninModeSet       bool
+	activity                    bool
+	generalChatEnabled          bool
+	moderateDeleteMessageID     int64
+	moderateBanUsername         string
+	moderationSmokePrepare      bool
+	moderationSmokeVerify       bool
+	moderationSmokeCleanup      bool
+	moderationSmokeMarker       string
+	moderationSmokeMessageID    int64
+	requireExistingOwnerSession bool
+	endpoint                    string
+	endpointExplicit            bool
+	ownerUsername               string
+	activityTarget              string
+	maxActionsHour              int
+	minActivityGap              time.Duration
 }
 
 type apiConfig struct {
@@ -274,10 +275,8 @@ func parseOptions(args []string) (seedOptions, error) {
 	if (options.moderateDeleteMessageID != 0 || options.moderateBanUsername != "" || smokeMode) && !options.generalChatEnabled {
 		return seedOptions{}, errors.New("general moderation requires TG_DEMO_GENERAL_CHAT_ENABLED=true")
 	}
-	if (options.moderateDeleteMessageID != 0 || options.moderateBanUsername != "" ||
-		options.moderationSmokeVerify || options.moderationSmokeCleanup) && !options.endpointExplicit {
-		options.endpoint = trustedProxyEndpoint
-	}
+	options.requireExistingOwnerSession = options.verifySeed || options.moderateDeleteMessageID != 0 ||
+		options.moderateBanUsername != "" || options.moderationSmokeVerify || options.moderationSmokeCleanup
 	if options.activity {
 		switch options.activityTarget {
 		case "river", "garden", "workshop":
@@ -316,47 +315,32 @@ func validateEndpoint(endpoint string) error {
 }
 
 func endpointDialHost(endpoint string) (string, error) {
-	switch endpoint {
-	case defaultEndpoint:
-		return defaultEndpointHost, nil
-	case candidateEndpoint:
-		return candidateEndpointHost, nil
-	case trustedProxyEndpoint:
-		return trustedProxyHost, nil
-	default:
-		return "", errors.New("endpoint must be an internal teagramd service or trusted haproxy listener")
+	if endpoint != defaultEndpoint {
+		return "", errors.New("endpoint must be the internal teagramd service")
 	}
+	return defaultEndpointHost, nil
 }
 
 func validateEndpointForMode(endpoint string, options seedOptions) error {
 	moderation := options.moderateDeleteMessageID != 0 || options.moderateBanUsername != "" ||
 		options.moderationSmokeVerify
 	if options.verifyTurnstile {
-		if endpoint != trustedProxyEndpoint {
-			return errors.New("turnstile verification must use the trusted internal haproxy:2443 service")
+		if endpoint != defaultEndpoint {
+			return errors.New("turnstile verification must use the internal teagramd:2443 service")
 		}
 		return nil
 	}
 	if moderation {
-		// Lima has no HAProxy service, so its root-managed seed helper opts into
-		// the single internal teagramd endpoint explicitly.
-		allowLimaDirectModeration := os.Getenv("TEAGRAM_DEMO_ALLOW_DIRECT_MODERATION") == "true"
-		if endpoint != trustedProxyEndpoint && (!allowLimaDirectModeration || endpoint != defaultEndpoint) {
+		if endpoint != defaultEndpoint {
 			return errors.New("general moderation must use the trusted internal service")
 		}
 		return nil
 	}
 	if options.moderationSmokeCleanup {
-		if endpoint == trustedProxyEndpoint {
-			return nil
-		}
 		return validateEndpoint(endpoint)
 	}
-	if options.moderationSmokePrepare && endpoint == trustedProxyEndpoint {
+	if options.moderationSmokePrepare && endpoint != defaultEndpoint {
 		return errors.New("demo General moderation smoke preparation must use a private teagramd endpoint")
-	}
-	if endpoint == trustedProxyEndpoint {
-		return errors.New("haproxy:2443 is only supported for Turnstile probes and General moderation")
 	}
 	return validateEndpoint(endpoint)
 }
@@ -540,14 +524,6 @@ func randomPassword() (string, error) {
 	return hex.EncodeToString(value), nil
 }
 
-func newTelegramClientAt(cfg apiConfig, host string) *telegram.Client {
-	return newTelegramClientWithStorageAt(cfg, host, &session.StorageMemory{})
-}
-
-func newTelegramClientWithStorageAt(cfg apiConfig, host string, storage session.Storage) *telegram.Client {
-	return telegram.NewClient(appID, appHash, telegramOptionsAt(cfg, host, storage))
-}
-
 func telegramOptionsAt(cfg apiConfig, host string, storage session.Storage) telegram.Options {
 	return telegram.Options{
 		DC:             cfg.dcID,
@@ -605,7 +581,7 @@ func withSeedOwnerUsingRunner(
 		if err != nil {
 			return fmt.Errorf("check seed-owner authorization session: %w", err)
 		}
-		usable, err := seedOwnerSessionUsable(status.Authorized, status.User, account.username, options.endpoint)
+		usable, err := seedOwnerSessionUsable(status.Authorized, status.User, account.username, options.requireExistingOwnerSession)
 		if err != nil {
 			return err
 		}
@@ -617,7 +593,7 @@ func withSeedOwnerUsingRunner(
 			if err != nil {
 				return fmt.Errorf("verify seed-owner authorization session: %w", err)
 			}
-			usable, err = seedOwnerSessionUsable(status.Authorized, status.User, account.username, options.endpoint)
+			usable, err = seedOwnerSessionUsable(status.Authorized, status.User, account.username, options.requireExistingOwnerSession)
 			if err != nil {
 				return err
 			}
@@ -629,15 +605,15 @@ func withSeedOwnerUsingRunner(
 	})
 }
 
-func seedOwnerSessionUsable(authorized bool, user *tg.User, ownerUsername, endpoint string) (bool, error) {
+func seedOwnerSessionUsable(authorized bool, user *tg.User, ownerUsername string, requireExisting bool) (bool, error) {
 	if authorized {
 		if user == nil || !strings.EqualFold(user.Username, ownerUsername) {
 			return false, errors.New("seed-owner session is authorized for a different account")
 		}
 		return true, nil
 	}
-	if endpoint == trustedProxyEndpoint {
-		return false, errors.New("seed-owner session is not authorized; run the private seed before production moderation")
+	if requireExisting {
+		return false, errors.New("seed-owner session is not authorized; run the private seed before production verification or moderation")
 	}
 	return false, nil
 }
@@ -847,10 +823,25 @@ func verifyTurnstile(ctx context.Context, cfg apiConfig, expectedSigninEnabled b
 	if err != nil {
 		return err
 	}
-	client := newTelegramClientAt(cfg, trustedProxyHost)
+	client := telegram.NewClient(appID, appHash, turnstileTelegramOptions(cfg))
 	return client.Run(ctx, func(runCtx context.Context) error {
 		return verifyTurnstileWithAPI(runCtx, client.API(), username, qaToken, expectedSigninEnabled)
 	})
+}
+
+func turnstileTelegramOptions(cfg apiConfig) telegram.Options {
+	return telegram.Options{
+		DC: cfg.dcID,
+		DCList: dcs.List{
+			Options: []tg.DCOption{{ID: cfg.dcID, IPAddress: defaultEndpointHost, Port: 2446}},
+			Domains: map[int]string{cfg.dcID: turnstileWebsocketURL},
+		},
+		PublicKeys: []telegram.PublicKey{{RSA: cfg.key}},
+		Resolver: dcs.Websocket(dcs.WebsocketOptions{DialOptions: &websocket.DialOptions{
+			HTTPHeader: http.Header{"Origin": []string{turnstileWebsocketOrigin}},
+		}}),
+		SessionStorage: &session.StorageMemory{},
+	}
 }
 
 func verifyTurnstileWithAPI(ctx context.Context, api turnstileProbeAPI, username, signupQAToken string, expectedSigninEnabled bool) error {
@@ -881,9 +872,9 @@ func verifyTurnstileWithAPI(ctx context.Context, api turnstileProbeAPI, username
 		return errors.New("sign-up probe returned an empty code hash")
 	}
 
-	// Use a separate identifier and unbound code hash so this check reaches the
-	// signup challenge without consuming the sendCode challenge or charging the
-	// signup IP limit.
+	// Use a separate identifier, unbound code hash, and valid name so this check
+	// reaches the signup challenge without consuming the sendCode challenge or
+	// charging the signup IP limit.
 	signupUsername, err := newProbeUsername()
 	if err != nil {
 		return err
@@ -891,7 +882,7 @@ func verifyTurnstileWithAPI(ctx context.Context, api turnstileProbeAPI, username
 	_, err = api.AuthSignUp(ctx, &tg.AuthSignUpRequest{
 		PhoneNumber:   signupUsername,
 		PhoneCodeHash: strings.Repeat("0", 32),
-		FirstName:     strings.Repeat("x", 65),
+		FirstName:     "Probe",
 		LastName:      "Probe",
 	})
 	if !isSignupCaptchaRequired(err) {

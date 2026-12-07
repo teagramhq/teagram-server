@@ -69,7 +69,7 @@ demo_reconcile_web_release() {
     printf '%s %s\\n' "${name:0:40}" "${name:41}"
   else printf '\\n'; fi
 }
-demo_require_proxy_configuration_current() { :; }
+demo_require_edge_configuration_current() { :; }
 demo_write_active_release() { printf '%s\\n' "$*" >> "$TEST_ROOT/active-writes"; }
 ''', encoding="utf-8")
         (scripts / "resolve_web_artifact_pin.py").write_text(
@@ -86,18 +86,30 @@ demo_write_active_release() { printf '%s\\n' "$*" >> "$TEST_ROOT/active-writes";
         newer = archive(root, "b")
         stale = archive(root, "d")
         state_dir = root / "state"
+        web_root = root / "web"
         releases = root / "web/releases"
         state_dir.mkdir(mode=0o755)
-        releases.mkdir(parents=True, mode=0o755)
+        state_dir.chmod(0o755)
+        web_root.mkdir(mode=0o755)
+        web_root.chmod(0o755)
+        releases.mkdir(mode=0o755)
+        releases.chmod(0o755)
         old_name = f"{old[0]}-{old[1][7:]}"
         old_release = releases / old_name
-        old_release.mkdir()
-        (old_release / "index.html").write_bytes(b'<title>Teagram Web</title><script type="module"></script>')
-        (old_release / "app.js").write_bytes(b"console.log('a')")
-        (old_release / "mtproto-target.json").write_text(json.dumps({
+        old_release.mkdir(mode=0o755)
+        old_release.chmod(0o755)
+        index = old_release / "index.html"
+        index.write_bytes(b'<title>Teagram Web</title><script type="module"></script>')
+        index.chmod(0o644)
+        app = old_release / "app.js"
+        app.write_bytes(b"console.log('a')")
+        app.chmod(0o644)
+        manifest = old_release / "mtproto-target.json"
+        manifest.write_text(json.dumps({
             "mode": "private", "endpoint": ENDPOINT, "fingerprint": FINGERPRINT,
             "sourceCommit": old[0], "artifactDigest": old[1],
         }))
+        manifest.chmod(0o644)
         current = root / "web/current"
         current.symlink_to("releases/" + old_name)
 
