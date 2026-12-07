@@ -79,10 +79,12 @@ cat ./demo-image/demo-image-digest.txt
 ```
 
 In `/var/lib/teagram-demo/lima.env`, set its single bootstrap entry to the
-complete image reference, using the exact artifact value:
+complete image reference. The artifact value already starts with `sha256:`;
+keep that prefix in the image reference and copy only the 64 hexadecimal digits
+after it into the placeholder:
 
 ```sh
-TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:<digest-from-demo-image-digest.txt>
+TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:<64-hex-digits-after-sha256-prefix>
 ```
 
 Do this before `init-demo.sh --prepare-lima-runtime`, `check.sh`, and the first

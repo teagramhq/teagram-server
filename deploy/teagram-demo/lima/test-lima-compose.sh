@@ -908,12 +908,16 @@ required_bootstrap = [
     "demo-image-digest-<SHA>",
     "demo-image-digest.txt",
     "gh run download",
-    "TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:",
     "older bootstrap image",
     "first `Deploy demo.` fails",
 ]
 if any(value not in bootstrap for value in required_bootstrap):
     raise SystemExit("Lima first-start README must pin the current main image digest and explain the strict preflight")
+bootstrap_reference = (
+    "TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:<64-hex-digits-after-sha256-prefix>"
+)
+if bootstrap_reference not in bootstrap.splitlines():
+    raise SystemExit("Lima bootstrap example must contain one sha256 prefix and a 64-hex placeholder")
 if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
     raise SystemExit("Lima memory report must stay readable by the summary and upload steps")
 if "test: compose` job starts the pinned full stack" not in readme:
