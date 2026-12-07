@@ -223,6 +223,12 @@ sendResPQ:
 		if inner.ExpiresIn < -1<<31 || inner.ExpiresIn > 1<<31-1 {
 			return authKeyExchangeResult{}, fmt.Errorf("p_q_inner_data_temp_dc expires_in is outside int32 range: %d", inner.ExpiresIn)
 		}
+		if inner.ExpiresIn <= 0 {
+			return authKeyExchangeResult{}, &exchange.ServerExchangeError{
+				Code: codec.CodeAuthKeyNotFound,
+				Err:  fmt.Errorf("p_q_inner_data_temp_dc expires_in must be positive, got %d", inner.ExpiresIn),
+			}
+		}
 		temporary = true
 		expiresIn = int32(inner.ExpiresIn)
 	}

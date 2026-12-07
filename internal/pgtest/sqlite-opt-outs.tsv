@@ -796,6 +796,7 @@ TestSaveAuthKeyIsIdempotentUpsert	calls SQLite PENDING auth-key queries or raw P
 TestSaveCloudDraftWaitsForConcurrentChannelRemoval	requires SQLite transaction savepoints for a channel fixture
 TestSaveGIFMovesToFrontCapsAt200AndUnsaveIsIdempotent	uses StorePool raw SQL to inspect saved GIF ordering
 TestSaveGIFRequiresCurrentAnimatedDocumentEntitlement	uses StorePool raw SQL to seed GIF file metadata
+TestSaveTemporaryAuthKeyRejectsNonPositiveLifetimeWithoutWriting	uses PostgreSQL store queries
 TestSaveUploadPartFileCap	calls SQLite PENDING query UpsertUploadPart
 TestSaveUploadPartRefusedWritesNothing	calls SQLite PENDING query UpsertUploadPart
 TestSaveUploadPartRejectsOutOfRangeIndex	calls SQLite PENDING query UpsertUploadPart
@@ -938,6 +939,7 @@ TestSweepRacesResaveIsConditionalOnKey	calls SQLite PENDING query UpsertUploadPa
 TestSweepRetiresRowsLeftWithoutAKey	calls SQLite PENDING query UpsertUploadPart
 TestSweepVsCheckRace	uses StorePool raw SQL to control the rate-limit sweep race
 TestTakedownActionsOpenStickerSetReports	calls SQLite PENDING query StickerFilesForOwner
+TestTemporaryAuthKeyFrameLookupAndExpiry	uses PostgreSQL clock timestamps and raw PostgreSQL store queries
 TestTextPathIssuesNoFilesQuery	uses StorePool query statistics for PostgreSQL access assertions
 TestTextSendTakesNoFileLock	uses PostgreSQL row lock contention for file references
 TestTimedPollRetrySurvivesNearAndPastDeadline	calls SQLite PENDING query NextFanoutID

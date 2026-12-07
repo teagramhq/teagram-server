@@ -441,17 +441,23 @@ separate source identity and are refused by both listener groups; CI probes
 check the tailnet-labelled, linkselector-labelled, and untrusted sources.
 Public traffic cannot assert tailnet identity because cloudflared has no access
 to tailnet-only ports and caller input cannot change the in-cluster source pod
-identity. The proxy also has default-deny egress with
-only the teagramd and linkselector Service ports, cluster DNS, the k3s API,
-and Tailscale control/relay UDP and HTTPS destinations allowed. The API
-Service at `kubernetes.default.svc:443` is translated to the node endpoint at
-port `6443`. The one-time access installer reads the ready addresses from the
-`kubernetes` Endpoints object and creates a separate `/32` egress rule for each
-API endpoint on TCP 6443. Its dry-run shows the exact policy, and rerunning it
-refreshes the allowlist if an endpoint address changes. Rollback removes this
-policy after confirming the proxy is stopped. CI builds the same policy from
-its disposable cluster's API endpoints and verifies access from the
-proxy-labelled probe pod.
+identity. The proxy also has default-deny egress with only the teagramd and
+linkselector Service ports, cluster DNS, the k3s API, TCP 443 to public IPv4
+addresses, and UDP to public IPv4 addresses. UDP has no port restriction so
+peers can use their advertised WireGuard port or a NAT-mapped port.
+That rule excludes `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16` to keep
+other private networks closed, `100.64.0.0/10` to keep tailnet addresses
+closed, `169.254.0.0/16` to keep link-local destinations closed, and
+`127.0.0.0/8` to keep loopback closed. A separate rule permits only UDP 41641
+to `192.168.64.0/24` for LAN peers; it does not open other LAN or private
+destinations. The API Service at `kubernetes.default.svc:443` is translated to
+the node endpoint at port `6443`. The one-time access installer reads ready
+addresses from the `kubernetes` Endpoints object and creates a separate `/32`
+egress rule for each API endpoint on TCP 6443. Its dry-run shows the exact
+policy, and rerunning it refreshes the allowlist if an endpoint address
+changes. Rollback removes this policy after confirming the proxy is stopped.
+CI builds the same policy from its disposable cluster's API endpoints and
+verifies access from the proxy-labelled probe pod.
 The external egress rule still excludes private, tailnet, and link-local IPv4
 ranges, so the proxy cannot open connections to PostgreSQL, RustFS, or other
 application pods. MAIN-3598 exempts tailnet

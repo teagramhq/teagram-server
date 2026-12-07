@@ -1837,32 +1837,47 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		}
 
 		failureStage = "auth_key_lookup"
-		key, userID, provisional, pendingLogin, ok, err := s.keys.Get(requestCtx, authKeyID, s.pendingLoginLifetime)
+		resolved, ok, err := resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)
 		if err != nil {
 			return errors.Join(errAuthKeyLookupFailure, errors.Join(errors.New("get auth key"), err))
 		}
 		if !ok {
+			activeTemporaryKey := conn.temporaryKey.Load() && conn.CipherAuthKeyID() == AuthKeyIDInt64(authKeyID)
+			closeAfterNotFound := registeredUser != 0
 			// A key row that disappeared after a socket was registered means the
 			// session was removed outside the normal unbind revocation paths. Drop
 			// it from the registry and close the socket so it cannot keep receiving
-			// pushes under its cached key. A missing row is the only -404 case.
+			// pushes under its cached key. A missing row is the only -404 case;
+			// registered active temporary keys receive that re-key signal before
+			// they close, after the conn is disowned so queued pushes cannot race it.
 			//
 			// This stays the guarantee. The tg_evict NOTIFY closes a revoked
 			// socket that sends nothing, but it is best-effort — not persisted,
 			// and lost while a replica's listener is down — so a socket that
 			// missed the signal is still caught here on its next frame, and
 			// failing that by the read timeout.
-			if registeredUser != 0 {
+			if closeAfterNotFound && !activeTemporaryKey {
 				// The deferred cleanup deregisters and disowns the conn.
 				return nil
+			}
+			if closeAfterNotFound {
+				bind(0)
 			}
 			failureStage = "write_auth_key_not_found"
 			if err := s.sendProtoError(requestCtx, tconn, codec.CodeAuthKeyNotFound); err != nil {
 				return err
 			}
 			s.logAuthKeyNotFound(authKeyLookupMiss, authKeyID, clientAddr)
+			if closeAfterNotFound {
+				return nil
+			}
 			continue
 		}
+		key := resolved.key
+		authorizationKeyID := resolved.authorizationKeyID
+		userID := resolved.userID
+		provisional := resolved.provisional
+		pendingLogin := resolved.pending
 		failureStage = "validate_auth_key_id"
 		if key.ID != authKeyID {
 			return errors.New("auth key ID mismatch")
@@ -1871,13 +1886,13 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			return nil
 		}
 
-		if conn.AuthKeyID() != key.IntID() {
+		if conn.CipherAuthKeyID() != key.IntID() || conn.AuthKeyID() != AuthKeyIDInt64(authorizationKeyID) {
 			failureStage = "wait_concurrent_rpcs_for_auth_key_change"
 			if err := conn.concurrentRPCs.wait(); err != nil {
 				return err
 			}
 		}
-		conn.setKey(key)
+		conn.setKeyWithIdentity(resolved)
 		conn.observeAuthorizationOwner(userID)
 		// Stop delivering updates under the old identity before dispatching a
 		// frame whose key now resolves to a different user (including no user).
@@ -1916,10 +1931,10 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			if userID != 0 {
 				closeDiagnostics.markAuthorized()
 			}
-			if hold.signedIn || userID != 0 || (hold.charged && hold.key == authKeyID) {
+			if hold.signedIn || userID != 0 || (hold.charged && hold.key == authorizationKeyID) {
 				return nil
 			}
-			if hold.charge(authKeyID, userID) {
+			if hold.charge(authorizationKeyID, userID) {
 				return nil
 			}
 			return errUnboundKeyCap
@@ -1970,7 +1985,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			var ok bool
 			var err error
 			failureStage = "refresh_auth_key"
-			_, chargeUser, _, _, ok, err = s.keys.Get(requestCtx, authKeyID, s.pendingLoginLifetime)
+			updated, ok, err := resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)
 			if err != nil {
 				return errors.Join(errAuthKeyLookupFailure, errors.Join(errors.New("get auth key"), err))
 			}
@@ -1979,9 +1994,11 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				// pre-dispatch binding for the charge. The frame already decrypted
 				// under this key, so the connection is valid for this frame.
 				chargeUser = userID
+			} else {
+				chargeUser = updated.userID
 			}
 		}
-		if !hold.charge(authKeyID, chargeUser) {
+		if !hold.charge(authorizationKeyID, chargeUser) {
 			// This cap log intentionally omits the auth key ID: the cap and
 			// suppressed count show the pressure without identifying a client's
 			// session. Sampled -404 diagnostics are a separate exception and
@@ -2023,7 +2040,10 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			current := conn.AuthorizationMetadata()
 			metadata = &current
 		}
-		s.touch(requestCtx, authKeyID, clientAddr, userID, metadata, conn.canRefreshAuthorizationDetails(userID), &lastTouch)
+		// Unlinked temporary keys have no permanent auth_keys row to touch.
+		if !resolved.temporary || authorizationKeyID != key.ID {
+			s.touch(requestCtx, authorizationKeyID, clientAddr, userID, metadata, conn.canRefreshAuthorizationDetails(userID), &lastTouch)
+		}
 	}
 }
 
@@ -2144,8 +2164,25 @@ func (s *Server) runExchangeWithCloseDiagnosticsForPath(
 		closeDiagnostics.markDHComplete()
 	}
 
-	if err := s.persistAuthKey(ctx, result.key); err != nil {
+	if err := s.persistExchangeKey(ctx, result); err != nil {
 		return errors.Join(errAuthKeyPersistenceFailure, errors.Join(errors.New("save auth key"), err))
+	}
+	return nil
+}
+
+func (s *Server) persistExchangeKey(ctx context.Context, result authKeyExchangeResult) error {
+	if !result.temporary {
+		return s.persistAuthKey(ctx, result.key)
+	}
+	store, ok := s.keys.(TemporaryAuthKeyStore)
+	if !ok {
+		return errors.New("temporary auth-key store is unavailable")
+	}
+	if err := store.SaveTemporary(ctx, result.key, result.expiresIn); err != nil {
+		return err
+	}
+	if s.rpcTracer != nil {
+		s.rpcTracer.recordAuthKeyCreated()
 	}
 	return nil
 }

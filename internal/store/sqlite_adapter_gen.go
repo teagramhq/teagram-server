@@ -574,6 +574,28 @@ func (q *sqliteQuerier) AuthKeyByID(ctx context.Context, arg db.AuthKeyByIDParam
 	return zero0, &QueryNotPortedError{Query: "AuthKeyByID"}
 }
 
+func (q *sqliteQuerier) FrameAuthKeyByID(ctx context.Context, arg db.FrameAuthKeyByIDParams) (db.FrameAuthKeyByIDRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.FrameAuthKeyByIDParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.FrameAuthKeyByIDRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.FrameAuthKeyByID(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.FrameAuthKeyByIDRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.FrameAuthKeyByIDRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.FrameAuthKeyByIDRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) AuthKeysByUser(ctx context.Context, userID *int64) ([]db.AuthKey, error) {
 	sqliteArg0, err := sqliteConvert[*int64](userID)
 	if err != nil {
@@ -10419,6 +10441,16 @@ func (q *sqliteQuerier) SaveAuthKey(ctx context.Context, arg db.SaveAuthKeyParam
 		return err
 	}
 	err = q.queries.SaveAuthKey(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) SaveTemporaryAuthKey(ctx context.Context, arg db.SaveTemporaryAuthKeyParams) error {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SaveTemporaryAuthKeyParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.SaveTemporaryAuthKey(ctx, sqliteArg0)
 	return normalizeSQLiteQueryError(err)
 }
 

@@ -2,6 +2,8 @@ package mtproto
 
 import (
 	"context"
+	"encoding/binary"
+	"fmt"
 	"net/netip"
 	"sync"
 	"time"
@@ -15,6 +17,66 @@ type PendingLogin struct {
 	UserID    int64
 	StartedAt time.Time
 	Remaining time.Duration
+}
+
+// AuthKeyResolution keeps cipher material separate from the permanent key
+// whose authorization governs the frame.
+type AuthKeyResolution struct {
+	key                crypto.AuthKey
+	authorizationKeyID [8]byte
+	userID             int64
+	provisional        bool
+	pending            PendingLogin
+	temporary          bool
+}
+
+// NewPermanentAuthKeyResolution builds a resolution whose cipher and
+// authorization identities are the same permanent key.
+func NewPermanentAuthKeyResolution(key crypto.AuthKey, userID int64, provisional bool, pending PendingLogin) AuthKeyResolution {
+	return AuthKeyResolution{
+		key: key, authorizationKeyID: key.ID, userID: userID,
+		provisional: provisional, pending: pending,
+	}
+}
+
+// NewTemporaryAuthKeyResolution builds a resolution whose authorization
+// identity is supplied by the temporary-key lookup that resolved its parent.
+func NewTemporaryAuthKeyResolution(key crypto.AuthKey, authorizationKeyID int64, userID int64, provisional bool, pending PendingLogin) AuthKeyResolution {
+	return AuthKeyResolution{
+		key: key, authorizationKeyID: authKeyIDFromInt64(authorizationKeyID), userID: userID,
+		provisional: provisional, pending: pending, temporary: true,
+	}
+}
+
+// Key returns the key material used to decrypt the frame.
+func (r AuthKeyResolution) Key() crypto.AuthKey { return r.key }
+
+// AuthorizationKeyID returns the permanent key identity that owns the frame.
+func (r AuthKeyResolution) AuthorizationKeyID() [8]byte { return r.authorizationKeyID }
+
+// UserID returns the user bound to the permanent authorization key.
+func (r AuthKeyResolution) UserID() int64 { return r.userID }
+
+// Provisional reports whether the authorization is in a provisional state.
+func (r AuthKeyResolution) Provisional() bool { return r.provisional }
+
+// Pending returns the pending two-factor login lease for the authorization.
+func (r AuthKeyResolution) Pending() PendingLogin { return r.pending }
+
+// Temporary reports whether the frame was decrypted with a temporary key.
+func (r AuthKeyResolution) Temporary() bool { return r.temporary }
+
+// AuthKeyResolver optionally resolves temporary keys and their permanent
+// authorization in the same lookup. Stores without temporary keys keep using
+// AuthKeyStore.Get.
+type AuthKeyResolver interface {
+	Resolve(context.Context, [8]byte, time.Duration) (AuthKeyResolution, bool, error)
+}
+
+// TemporaryAuthKeyStore persists temporary keys separately from permanent
+// authorization rows.
+type TemporaryAuthKeyStore interface {
+	SaveTemporary(context.Context, crypto.AuthKey, int32) error
 }
 
 // AuthKeyStore persists MTProto auth keys established during key exchange.
@@ -44,21 +106,51 @@ func AuthKeyIDInt64(id [8]byte) int64 {
 	return crypto.AuthKey{ID: id}.IntID()
 }
 
+func authKeyIDFromInt64(id int64) [8]byte {
+	var keyID [8]byte
+	binary.LittleEndian.PutUint64(keyID[:], uint64(id)) //nolint:gosec // auth key IDs are opaque 64-bit patterns; preserve their bits.
+	return keyID
+}
+
+func resolveAuthKey(ctx context.Context, keys AuthKeyStore, id [8]byte, pendingLifetime time.Duration) (AuthKeyResolution, bool, error) {
+	if resolver, ok := keys.(AuthKeyResolver); ok {
+		return resolver.Resolve(ctx, id, pendingLifetime)
+	}
+	key, userID, provisional, pending, found, err := keys.Get(ctx, id, pendingLifetime)
+	if err != nil || !found {
+		return AuthKeyResolution{}, found, err
+	}
+	return NewPermanentAuthKeyResolution(key, userID, provisional, pending), true, nil
+}
+
 // memoryAuthKeyStore is an in-memory AuthKeyStore for tests and single-process
 // use. A Postgres-backed store replaces it in a later task.
 type memoryAuthKeyStore struct {
-	mu   sync.Mutex
-	keys map[[8]byte]crypto.AuthKey
+	mu            sync.Mutex
+	keys          map[[8]byte]crypto.AuthKey
+	temporaryKeys map[[8]byte]memoryTemporaryAuthKey
 
 	limitMu        sync.Mutex
 	exchangeLimits map[memoryExchangeLimitKey]memoryExchangeLimitCounter
+}
+
+type memoryTemporaryAuthKey struct {
+	key             crypto.AuthKey
+	authorizationID [8]byte
+	userID          int64
+	provisional     bool
+	pending         PendingLogin
+	expiresAt       time.Time
 }
 
 var _ AuthKeyStore = (*memoryAuthKeyStore)(nil)
 
 // NewMemoryAuthKeyStore creates an empty in-memory AuthKeyStore.
 func NewMemoryAuthKeyStore() AuthKeyStore {
-	return &memoryAuthKeyStore{keys: map[[8]byte]crypto.AuthKey{}}
+	return &memoryAuthKeyStore{
+		keys:          map[[8]byte]crypto.AuthKey{},
+		temporaryKeys: map[[8]byte]memoryTemporaryAuthKey{},
+	}
 }
 
 // Save stores the auth key by its ID.
@@ -71,11 +163,52 @@ func (s *memoryAuthKeyStore) Save(_ context.Context, key crypto.AuthKey) error {
 
 // Get returns the auth key for the given ID. The in-memory store does not track
 // user bindings, so userID is always 0 and provisional is always false.
-func (s *memoryAuthKeyStore) Get(_ context.Context, id [8]byte, _ time.Duration) (crypto.AuthKey, int64, bool, PendingLogin, bool, error) {
+func (s *memoryAuthKeyStore) Get(ctx context.Context, id [8]byte, pendingLifetime time.Duration) (crypto.AuthKey, int64, bool, PendingLogin, bool, error) {
+	resolved, ok, err := s.Resolve(ctx, id, pendingLifetime)
+	return resolved.key, resolved.userID, resolved.provisional, resolved.pending, ok, err
+}
+
+func (s *memoryAuthKeyStore) SaveTemporary(ctx context.Context, key crypto.AuthKey, expiresIn int32) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("save in-memory temporary auth key: %w", err)
+	}
+	if expiresIn <= 0 {
+		return fmt.Errorf("save in-memory temporary auth key: expires_in must be positive, got %d", expiresIn)
+	}
+	lifetime := time.Duration(min(expiresIn, 86400)) * time.Second
 	s.mu.Lock()
-	key, ok := s.keys[id]
+	if s.temporaryKeys == nil {
+		s.temporaryKeys = make(map[[8]byte]memoryTemporaryAuthKey)
+	}
+	s.temporaryKeys[key.ID] = memoryTemporaryAuthKey{
+		key: key, authorizationID: key.ID, expiresAt: time.Now().Add(lifetime),
+	}
 	s.mu.Unlock()
-	return key, 0, false, PendingLogin{}, ok, nil
+	return nil
+}
+
+func (s *memoryAuthKeyStore) Resolve(_ context.Context, id [8]byte, _ time.Duration) (AuthKeyResolution, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if temporary, ok := s.temporaryKeys[id]; ok {
+		if !temporary.expiresAt.After(time.Now()) {
+			return AuthKeyResolution{}, false, nil
+		}
+		if temporary.authorizationID != id {
+			if _, ok := s.keys[temporary.authorizationID]; !ok {
+				return AuthKeyResolution{}, false, nil
+			}
+		}
+		return NewTemporaryAuthKeyResolution(
+			temporary.key, AuthKeyIDInt64(temporary.authorizationID), temporary.userID,
+			temporary.provisional, temporary.pending,
+		), true, nil
+	}
+	key, ok := s.keys[id]
+	if !ok {
+		return AuthKeyResolution{}, false, nil
+	}
+	return NewPermanentAuthKeyResolution(key, 0, false, PendingLogin{}), true, nil
 }
 
 // Touch is a no-op: the in-memory store does not track last-seen times.

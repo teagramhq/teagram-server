@@ -19,7 +19,8 @@ import (
 
 // Request represents a decrypted MTProto RPC request handed to a Handler.
 type Request struct {
-	// AuthKeyID is the 8-byte auth key ID of the session that sent the request.
+	// AuthKeyID is the permanent authorization key ID for the session. For an
+	// unbound temporary key it is the temporary key's own ID.
 	AuthKeyID [8]byte
 	// UserID is the user bound to the auth key, or 0 when unbound.
 	// Auth-key/user binding is wired in a later task; it stays 0 here.
@@ -28,6 +29,9 @@ type Request struct {
 	// yet completed sign-in (no verifier stored). It is derived from the
 	// AuthKeyByID lookup that already runs per frame, never an extra query.
 	Provisional bool
+	// TemporaryAuthKey reports that the frame was encrypted with a temporary
+	// key, independently of the resolved authorization identity.
+	TemporaryAuthKey bool
 	// ClientAddr is the peer address of the connection this request arrived on,
 	// read off the socket at accept. It is the only address the server has, and
 	// it is never derived from anything the client sends: MTProto carries no

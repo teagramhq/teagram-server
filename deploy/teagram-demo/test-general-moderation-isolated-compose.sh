@@ -57,7 +57,7 @@ cleanup() {
         printf 'isolated moderation Compose failed during %s (exit %s)\n' \
           "${ACTIVE_STAGE:-unknown stage}" "$rc" >&2
         demo_compose ps -a >&2 || true
-        demo_compose logs --no-color --tail 80 postgres teagramd migrate haproxy >&2 || true
+        demo_compose logs --no-color --tail 80 postgres teagramd migrate edge >&2 || true
       fi
       if ! demo_test_compose_down; then
         rc=1
@@ -254,7 +254,6 @@ ENV
   # Isolate this username-based moderation smoke from lookup budget spent by seeding.
   demo_compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d teagram \
     -c "DELETE FROM rate_limits; DELETE FROM send_code_ip_calls; DELETE FROM send_code_ip_phones; DELETE FROM public_send_code_ip_calls; DELETE FROM public_send_code_ip_phones; DELETE FROM username_lookups WHERE caller_id = (SELECT id FROM users WHERE username = 'demo_seed_owner');"
-  demo_prepare_haproxy_runtime
   ACTIVE_STAGE="moderation smoke with sign-in mode $signin_enabled"
   smoke_output=$("$seed_dir/test-general-moderation-compose.sh" \
     teagramd:2443 "$(openssl rand -hex 16)")

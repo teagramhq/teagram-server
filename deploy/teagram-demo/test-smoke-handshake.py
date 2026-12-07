@@ -27,6 +27,7 @@ class HandshakeHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self.server.seen_hosts.append(self.headers.get("Host"))
+        self.server.seen_client_addresses.append(self.headers.get("CF-Connecting-IP"))
         key = self.headers.get("Sec-WebSocket-Key", "")
         accept = base64.b64encode(
             hashlib.sha1((key + smoke.WS_GUID).encode("ascii")).digest()
@@ -45,6 +46,7 @@ class SmokeHandshakeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HandshakeHandler)
         self.server.seen_hosts = []
+        self.server.seen_client_addresses = []
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.targets: list[tuple[str, int]] = []
@@ -85,6 +87,14 @@ class SmokeHandshakeTests(unittest.TestCase):
 
         self.assertEqual(self.targets, [("127.0.0.1", self.server.server_port)])
         self.assertEqual(self.server.seen_hosts, ["demo.teagram.io"])
+
+    def test_client_address_probe_mode_sends_a_single_forwarded_address_handshake(self) -> None:
+        with mock.patch.object(sys, "argv", ["smoke.py", "--client-address-probe"]):
+            smoke.main()
+
+        self.assertEqual(self.targets, [("127.0.0.1", 8080)])
+        self.assertEqual(self.server.seen_hosts, ["demo.teagram.io"])
+        self.assertEqual(self.server.seen_client_addresses, ["203.0.113.7"])
 
     def test_public_handshake_connects_to_public_host(self) -> None:
         smoke.websocket_handshake(443, "https://demo.teagram.io", 101, public=True)

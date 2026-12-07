@@ -80,7 +80,7 @@ if [[ -n "$PREVIOUS_WEB_RELEASE" ]]; then
   PREVIOUS_LINK_TARGET="releases/${PREVIOUS_WEB_RELEASE// /-}"
 fi
 
-demo_require_proxy_configuration_current edge
+demo_require_edge_configuration_current edge
 STAGED_WEB_RELEASE=$(DEPLOY_WEB_ARCHIVE_SHA256="$WEB_ARCHIVE_SHA256" \
   DEPLOY_WEB_EXPECTED_ENDPOINT="$WEB_EXPECTED_ENDPOINT" \
   DEPLOY_WEB_EXPECTED_FINGERPRINT="$WEB_EXPECTED_FINGERPRINT" \

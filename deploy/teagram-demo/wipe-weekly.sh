@@ -73,14 +73,14 @@ TARGET_INVENTORY="$TMP_DIR/target-inventory.json"
 if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
   ACTIVE_SERVER=$(demo_active_server)
   [[ "$ACTIVE_SERVER" == teagramd ]] || demo_fail 'Lima weekly wipe requires the single teagramd server'
-  INACTIVE_SERVER=
   ACTIVE_ENDPOINT=teagramd:2443
   demo_lima_wipe_render_config "$TARGET_RENDER"
 else
   ACTIVE_SERVER=$(demo_active_server)
-  INACTIVE_SERVER=$(demo_inactive_server)
   ACTIVE_ENDPOINT="$ACTIVE_SERVER:2443"
+  TAILNET_ENABLED=$(demo_tailnet_enabled)
   demo_render_config "$TARGET_RENDER"
+  "$DEMO_SCRIPT_DIR/ops/install-demo-egress-input-firewall.sh" check
 fi
 if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
   BLOB_PATH=$(demo_lima_wipe_blob_source "$TARGET_RENDER")
@@ -120,16 +120,18 @@ CLIENT_CONFIG_SHA256=$(sha256sum -- "$CLIENT_CONFIG" | awk '{print $1}') ||
 if (( POSTGRES_TRANSITION_RESUMED == 0 )); then
   mapfile -t CONTAINER_IDS < <(demo_compose ps -q)
   if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
-    ((${#CONTAINER_IDS[@]} >= 4)) || demo_fail 'Lima database, server, or edge containers are not running'
     [[ -n "$(demo_compose ps --status running -q teagramd)" ]] ||
       demo_fail 'Lima teagramd is not running before weekly wipe'
     [[ -n "$(demo_compose ps --status running -q edge)" ]] ||
       demo_fail 'Lima public edge is not running before weekly wipe'
   else
-    ((${#CONTAINER_IDS[@]} >= 4)) || demo_fail 'demo database, server, HAProxy, or edge container is not running'
-    [[ -z "$(demo_compose ps --status running -q "$INACTIVE_SERVER")" ]] ||
-      demo_fail 'inactive server slot is running; reconcile the rollout before wiping demo data'
+    [[ -n "$(demo_compose ps --status running -q "$ACTIVE_SERVER")" ]] ||
+      demo_fail 'demo server is not running before weekly wipe'
+    [[ -n "$(demo_compose ps --status running -q edge)" ]] ||
+      demo_fail 'public edge is not running before weekly wipe'
   fi
+  [[ -n "$(demo_compose ps --status running -q postgres)" ]] ||
+    demo_fail 'demo database is not running before weekly wipe'
 else
   mapfile -t CONTAINER_IDS < <(demo_compose ps -q)
 fi
@@ -235,7 +237,10 @@ if [[ "$POSTGRES_WIPE_MODE" == reset ]]; then
   if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
     demo_compose stop edge teagramd
   else
-    demo_compose stop edge haproxy "$ACTIVE_SERVER" turnstile-egress
+    demo_compose stop edge "$ACTIVE_SERVER"
+    if [[ "$TAILNET_ENABLED" == true ]]; then
+      TEAGRAM_DEV_TAILNET_ENABLED=true demo_tailnet_compose stop edge-tailnet
+    fi
   fi
   # Compose healthcheck metadata changes require a new PostgreSQL container.
   # Apply them only in this database maintenance window, after public traffic is stopped.

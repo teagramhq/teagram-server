@@ -8,15 +8,15 @@ readonly OPS_NAME=${OPS_NAME:-}
 readonly OP_NAME=rotate-turnstile-qa-bypass-token
 readonly SOURCE_FILES="deploy/teagram-demo/demo-common.sh
 docker-compose.yml
-deploy/teagram-demo/haproxy.cfg
-deploy/teagram-demo/render-haproxy-config.py
 deploy/teagram-demo/nginx-config/nginx.conf
-deploy/teagram-demo/validate-env.py
-deploy/teagram-demo/haproxy-control.py"
+deploy/teagram-demo/nginx-config/demo-common-locations.conf
+deploy/teagram-demo/nginx-tailnet.conf
+deploy/teagram-demo/ops/install-demo-egress-input-firewall.sh
+deploy/teagram-demo/validate-env.py"
 TMP_DIR=
 ACTIVE_SERVER=
-INACTIVE_SERVER=
 ACTIVE_CONTAINER_ID=
+TAILNET_ENABLED=false
 ROTATION_INSTALLED=0
 ROTATION_VERIFIED=0
 ROTATION_MARKER=
@@ -53,51 +53,48 @@ flock -x 9
 
 # shellcheck disable=SC1091 # Loaded from the pinned demo checkout at runtime.
 source "$REPO/deploy/teagram-demo/demo-common.sh"
-ACTIVE_SERVER=$(demo_active_server) || fail 'active server slot is unavailable'
-INACTIVE_SERVER=$(demo_inactive_server) || fail 'inactive server slot is unavailable'
+ACTIVE_SERVER=$(demo_active_server) || fail 'active server is unavailable'
+[[ "$ACTIVE_SERVER" == teagramd ]] || fail 'active release does not name the production server'
+TAILNET_ENABLED=$(demo_capture_tailnet_listener_state) || fail 'tailnet listener state is unavailable'
+"$REPO/deploy/teagram-demo/ops/install-demo-egress-input-firewall.sh" check ||
+  fail 'demo host INPUT firewall policy is unavailable'
+
+stop_active_server() {
+  local container_id running_ids
+  local stopped=1
+  if demo_compose stop --timeout 10 "$ACTIVE_SERVER" >/dev/null; then
+    return 0
+  fi
+  if ! running_ids=$(docker ps -q \
+      --filter label=com.docker.compose.project=teagram-demo \
+      --filter label=com.docker.compose.service="$ACTIVE_SERVER"); then
+    return 1
+  fi
+  while IFS= read -r container_id; do
+    [[ -n "$container_id" ]] || continue
+    if ! docker stop "$container_id" >/dev/null 2>&1 &&
+      ! docker kill "$container_id" >/dev/null 2>&1; then
+      stopped=0
+    fi
+  done <<<"$running_ids"
+  (( stopped == 1 ))
+}
 
 fail_closed_and_cleanup() {
   local status=$?
-  local container_id
-  local running_ids
-  local server_stopped=0
   trap - EXIT HUP INT TERM
   if [[ -n "$ROTATION_MARKER" && -f "$ROTATION_MARKER" && ! -L "$ROTATION_MARKER" ]]; then
     ROTATION_INSTALLED=1
   fi
   if (( ROTATION_INSTALLED == 1 && ROTATION_VERIFIED == 0 )); then
-    if demo_compose stop --timeout 10 "$ACTIVE_SERVER" >/dev/null; then
-      server_stopped=1
-    elif running_ids=$(docker ps -q \
-        --filter label=com.docker.compose.project=teagram-demo \
-        --filter label=com.docker.compose.service="$ACTIVE_SERVER"); then
-      server_stopped=1
-      while IFS= read -r container_id; do
-        [[ -n "$container_id" ]] || continue
-        if ! docker stop "$container_id" >/dev/null 2>&1; then
-          if ! docker kill "$container_id" >/dev/null 2>&1; then
-            printf 'demo QA bypass rotation: failed to stop or kill server container %s\n' \
-              "$container_id" >&2
-            server_stopped=0
-            status=1
-          fi
-        fi
-      done <<<"$running_ids"
-    else
-      printf '%s\n' 'demo QA bypass rotation: could not inspect server containers during fail-closed cleanup' >&2
-      status=1
-    fi
-    if (( server_stopped == 1 )); then
-      printf '%s\n' 'demo QA bypass rotation: server stopped; rerun the reviewed operation to install a fresh token' >&2
-    elif demo_haproxy_control drain "$ACTIVE_SERVER" >/dev/null; then
-      if demo_haproxy_control shutdown-sessions "$ACTIVE_SERVER" >/dev/null; then
-        printf '%s\n' 'demo QA bypass rotation: server drained and existing sessions shut down; old token may still be live; rerun the reviewed operation to install a fresh token' >&2
-      else
-        printf '%s\n' 'demo QA bypass rotation: server drained but existing sessions could not be shut down; old token may still be live; do not restore the old token' >&2
-        status=1
+    if stop_active_server; then
+      demo_compose stop edge >/dev/null || status=1
+      if [[ "$TAILNET_ENABLED" == true ]]; then
+        TEAGRAM_DEV_TAILNET_ENABLED=true demo_tailnet_compose stop edge-tailnet >/dev/null || status=1
       fi
+      printf '%s\n' 'demo QA bypass rotation: server and public edges stopped; rerun the reviewed operation to install and verify a fresh token' >&2
     else
-      printf '%s\n' 'demo QA bypass rotation: server stop and HAProxy drain could not be confirmed; old token may still be live; do not restore the old token' >&2
+      printf '%s\n' 'demo QA bypass rotation: server stop could not be confirmed; the old token may still be live; do not restore the old token' >&2
       status=1
     fi
   fi
@@ -125,14 +122,14 @@ expected_rotator=$(git -C "$REPO" rev-parse "$OPS_SHA:deploy/teagram-demo/rotate
   fail 'reviewed token rotation helper identity is unavailable'
 actual_rotator=$(git -C "$REPO" hash-object "$ROTATOR") ||
   fail 'extracted token rotation helper identity is unavailable'
-[[ "$actual_rotator" == "$expected_rotator" ]] || fail 'extracted token rotation helper differs from the reviewed SHA'
+[[ "$actual_rotator" == "$expected_rotator" ]] ||
+  fail 'extracted token rotation helper differs from the reviewed SHA'
 
 python3 "$REPO/deploy/teagram-demo/validate-env.py" "$DEMO_ENV_FILE" ||
   fail 'current demo environment is invalid'
 demo_render_config "$TMP_DIR/compose.json" || fail 'current demo Compose configuration is invalid'
 jq -e '
   .services.teagramd.environment.TG_TURNSTILE_QA_BYPASS_TOKEN_FILE == "/run/secrets/teagram_demo_turnstile_qa_bypass"
-  and .services["teagramd-next"].environment.TG_TURNSTILE_QA_BYPASS_TOKEN_FILE == "/run/secrets/teagram_demo_turnstile_qa_bypass"
   and .secrets.teagram_demo_turnstile_qa_bypass.file == "/var/lib/teagram-demo/secrets/turnstile-qa-bypass-token"
 ' "$TMP_DIR/compose.json" >/dev/null || fail 'demo bypass secret mount differs from the reviewed contract'
 
@@ -152,8 +149,6 @@ if [[ -n "$active_ids" ]]; then
   jq -e 'index("TG_TURNSTILE_QA_BYPASS_TOKEN_FILE=/run/secrets/teagram_demo_turnstile_qa_bypass") != null' \
     <<<"$container_env" >/dev/null || fail 'active server is not using the reviewed bypass mount'
 fi
-inactive_ids=$(demo_compose ps -q "$INACTIVE_SERVER")
-[[ -z "$inactive_ids" ]] || fail 'inactive server slot is unexpectedly serving'
 
 if rotation_result=$(python3 "$ROTATOR" "$ROTATION_MARKER"); then
   ROTATION_INSTALLED=1
@@ -165,6 +160,11 @@ fi
   fail 'rotation helper returned an invalid result'
 ROTATION_INSTALLED=1
 
+demo_compose stop edge >/dev/null || fail 'public edge could not be stopped before rotation'
+if [[ "$TAILNET_ENABLED" == true ]]; then
+  TEAGRAM_DEV_TAILNET_ENABLED=true demo_tailnet_compose stop edge-tailnet >/dev/null ||
+    fail 'tailnet edge could not be stopped before rotation'
+fi
 demo_compose up -d --no-deps --force-recreate --wait --wait-timeout 120 "$ACTIVE_SERVER" ||
   fail 'server did not become healthy with the rotated token'
 active_after_ids=$(demo_compose ps --status running -q "$ACTIVE_SERVER")
@@ -173,14 +173,14 @@ active_after_ids=$(demo_compose ps --status running -q "$ACTIVE_SERVER")
 new_container_id=$active_after_ids
 [[ -z "$ACTIVE_CONTAINER_ID" || "$new_container_id" != "$ACTIVE_CONTAINER_ID" ]] ||
   fail 'server container was not recreated after token rotation'
-demo_haproxy_control wait-healthy "$ACTIVE_SERVER" --timeout 60 --allow-drained ||
-  fail 'rotated server did not pass the HAProxy readiness check'
-demo_haproxy_control enable "$ACTIVE_SERVER" ||
-  fail 'rotated server could not be enabled in HAProxy'
-inactive_after_ids=$(demo_compose ps -q "$INACTIVE_SERVER")
-[[ -z "$inactive_after_ids" ]] || fail 'inactive server slot became active during rotation'
+"$REPO/deploy/teagram-demo/seed-demo.sh" --verify-turnstile --endpoint teagramd:2443 ||
+  fail 'rotated server failed the Siteverify check'
+demo_compose up -d --no-deps --remove-orphans --force-recreate --wait --wait-timeout 120 edge ||
+  fail 'public edge did not become healthy after token rotation'
+python3 "$REPO/deploy/teagram-demo/smoke.py" "$DEMO_CLIENT_CONFIG" ||
+  fail 'public demo smoke failed after token rotation'
 
 ROTATION_VERIFIED=1
 printf '%s\n' "$rotation_result"
-printf 'rotation=pass active_server=%s readiness=haproxy-healthy old_container_replaced=true\n' \
+printf 'rotation=pass active_server=%s readiness=healthy siteverify=pass old_container_replaced=true\n' \
   "$ACTIVE_SERVER"
