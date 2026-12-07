@@ -203,10 +203,18 @@ message-token and channel-scoped post-token indexes for `SearchGlobalPage`.
 Database open builds them from existing rows in resumable batches of 500
 messages or posts per transaction before the store becomes available. Triggers
 maintain tokens for later inserts, text edits, and hard deletes. An application
-rollback leaves these additive tables and triggers in place; the older code
-ignores them while writes continue to maintain them. The lexemes are plaintext
-message-derived data in the encrypted SQLite database, with the same retention
-and access boundaries described in the
+rollback to a binary that still contains this migration and registers
+`sqlite_search_terms_json` can keep using the migrated database. A binary from
+before this migration cannot open it: its migrator rejects the recorded
+version, and its SQLite connections lack the function used by the write
+triggers. To run a pre-migration binary, restore a complete database backup
+created before this migration first: stop the server, replace the migrated
+database with that complete backup, then start the older binary. This discards
+writes made after the backup. If no pre-migration backup is available, keep
+using a binary that contains this migration and registers the trigger function;
+there is no supported in-place downgrade.
+The lexemes are plaintext message-derived data in the encrypted SQLite
+database, with the same retention and access boundaries described in the
 [SQLite FTS5 threat model](security.md#sqlite-fts5-indexes).
 
 Browser acceptance binding evidence is an additive, unenrolled expansion.

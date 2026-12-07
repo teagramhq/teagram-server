@@ -1275,9 +1275,6 @@ func sqliteFTS5Query(ctx sqlite3.Context, args ...sqlite3.Value) {
 	}
 	var terms []string
 	for _, token := range tokenizeSQLiteSearchText(args[0].Text()) {
-		if token.kind == sqliteSearchCompoundToken {
-			continue
-		}
 		terms = append(terms, `"`+token.text+`"`)
 	}
 	if len(terms) == 0 {
@@ -1295,9 +1292,6 @@ func sqliteSearchTermsJSON(ctx sqlite3.Context, args ...sqlite3.Value) {
 	terms := make([]string, 0)
 	seen := make(map[string]struct{})
 	for _, token := range tokenizeSQLiteSearchText(text) {
-		if token.kind == sqliteSearchCompoundToken {
-			continue
-		}
 		if _, ok := seen[token.text]; ok {
 			continue
 		}

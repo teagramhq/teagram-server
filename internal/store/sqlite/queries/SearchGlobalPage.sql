@@ -2,23 +2,61 @@
 WITH query_terms AS (
     SELECT CAST(value AS TEXT) AS lexeme
     FROM json_each(sqlite_search_terms_json(sqlc.arg(query)))
+), owned_anchor AS (
+    SELECT q.lexeme
+    FROM query_terms AS q
+    ORDER BY EXISTS (
+        SELECT 1 FROM _sqlite_message_search_postings AS probe INDEXED BY _sqlite_message_search_postings_owner_lexeme_idx
+        WHERE probe.owner_id = sqlc.arg(owner_id)
+          AND probe.lexeme = q.lexeme
+    ), q.lexeme
+    LIMIT 1
 ), owned_candidates AS (
     SELECT p.owner_id, p.local_id
-    FROM query_terms q
+    FROM owned_anchor AS anchor
     CROSS JOIN _sqlite_message_search_postings AS p INDEXED BY _sqlite_message_search_postings_owner_lexeme_idx
     WHERE p.owner_id = sqlc.arg(owner_id)
-      AND p.lexeme = q.lexeme
-    GROUP BY p.owner_id, p.local_id
-    HAVING COUNT(*) = (SELECT COUNT(*) FROM query_terms)
+      AND p.lexeme = anchor.lexeme
+      AND (
+          SELECT COUNT(*)
+          FROM query_terms AS q
+          WHERE EXISTS (
+              SELECT 1 FROM _sqlite_message_search_postings AS matched
+              WHERE matched.owner_id = p.owner_id
+                AND matched.local_id = p.local_id
+                AND matched.lexeme = q.lexeme
+          )
+      ) = (SELECT COUNT(*) FROM query_terms)
+), channel_anchors AS (
+    SELECT DISTINCT CAST(scope.value AS INTEGER) AS channel_id,
+           (
+               SELECT q.lexeme
+               FROM query_terms AS q
+               ORDER BY EXISTS (
+                   SELECT 1 FROM _sqlite_channel_message_search_postings AS probe INDEXED BY _sqlite_channel_message_search_postings_channel_lexeme_idx
+                   WHERE probe.channel_id = CAST(scope.value AS INTEGER)
+                     AND probe.lexeme = q.lexeme
+               ), q.lexeme
+               LIMIT 1
+           ) AS lexeme
+    FROM json_each(sqlc.arg(channel_ids)) AS scope
+    WHERE EXISTS (SELECT 1 FROM query_terms)
 ), channel_candidates AS (
     SELECT p.channel_id, p.local_id
-    FROM json_each(sqlc.arg(channel_ids)) AS scope
-    CROSS JOIN query_terms AS q
+    FROM channel_anchors AS anchor
     CROSS JOIN _sqlite_channel_message_search_postings AS p INDEXED BY _sqlite_channel_message_search_postings_channel_lexeme_idx
-    WHERE p.channel_id = CAST(scope.value AS INTEGER)
-      AND p.lexeme = q.lexeme
-    GROUP BY p.channel_id, p.local_id
-    HAVING COUNT(*) = (SELECT COUNT(*) FROM query_terms)
+    WHERE p.channel_id = anchor.channel_id
+      AND p.lexeme = anchor.lexeme
+      AND (
+          SELECT COUNT(*)
+          FROM query_terms AS q
+          WHERE EXISTS (
+              SELECT 1 FROM _sqlite_channel_message_search_postings AS matched
+              WHERE matched.channel_id = p.channel_id
+                AND matched.local_id = p.local_id
+                AND matched.lexeme = q.lexeme
+          )
+      ) = (SELECT COUNT(*) FROM query_terms)
 ), owned AS (
     SELECT m.date AS date,
            m.peer_type AS peer_type,

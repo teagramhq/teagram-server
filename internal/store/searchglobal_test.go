@@ -126,6 +126,49 @@ func TestSearchEmailTokensMatchAcrossSearchEntryPoints(t *testing.T) {
 	}
 }
 
+func TestHyphenatedTokensMatchAcrossDialects(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	owner := mustUser(t, s, "+15551329961")
+	peer := mustUser(t, s, "+15551329962")
+	hyphenated := send(t, s, peer, owner, "red-fox crossing", 9961)
+	separated := send(t, s, peer, owner, "red fox sleeping", 9962)
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	dateOwned(t, s, owner.ID, hyphenated.LocalID, base.Add(time.Second))
+	dateOwned(t, s, owner.ID, separated.LocalID, base.Add(2*time.Second))
+
+	for _, test := range []struct {
+		query string
+		ids   []int64
+	}{
+		{query: "red-fox", ids: []int64{hyphenated.LocalID}},
+		{query: "red fox", ids: []int64{separated.LocalID, hyphenated.LocalID}},
+	} {
+		messages, err := s.SearchMessages(ctx, owner.ID, store.PeerTypeUser, peer.ID, test.query, 0, 10)
+		if err != nil {
+			t.Fatalf("search messages for %q: %v", test.query, err)
+		}
+		messageIDs := make([]int64, len(messages))
+		for i, message := range messages {
+			messageIDs[i] = message.LocalID
+		}
+		if !slices.Equal(messageIDs, test.ids) {
+			t.Fatalf("message search %q returned ids %v, want %v", test.query, messageIDs, test.ids)
+		}
+
+		hits := searchGlobal(t, s, owner.ID, test.query, nil, 10)
+		globalIDs := keysOf(hits)
+		wantGlobalIDs := make([]globalKey, len(test.ids))
+		for i, id := range test.ids {
+			wantGlobalIDs[i] = globalKey{peerType: store.PeerTypeUser, peerID: peer.ID, msgID: id}
+		}
+		if !slices.Equal(globalIDs, wantGlobalIDs) {
+			t.Fatalf("global search %q returned ids %v, want %v", test.query, globalIDs, wantGlobalIDs)
+		}
+	}
+}
+
 func TestSearchGlobalPageStartsWithOwnerScopedPostingCandidates(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("TG_DIALECT") != "sqlite" {
@@ -136,10 +179,22 @@ func TestSearchGlobalPageStartsWithOwnerScopedPostingCandidates(t *testing.T) {
 	owner := mustUser(t, s, "+15551329971")
 	peer := mustUser(t, s, "+15551329972")
 	commonMessage := send(t, s, peer, owner, "common global search token", 9971)
+	ownerCommonIDs := make([]int64, 0, 65)
+	ownerCommonIDs = append(ownerCommonIDs, commonMessage.LocalID)
+	for i := range 64 {
+		message := send(t, s, peer, owner, "common owner history token", int64(20000+i))
+		ownerCommonIDs = append(ownerCommonIDs, message.LocalID)
+	}
 	for i := range 32 {
 		foreignOwner := mustUser(t, s, "+1555133"+fmt.Sprintf("%04d", i))
 		foreignPeer := mustUser(t, s, "+1555134"+fmt.Sprintf("%04d", i))
 		send(t, s, foreignPeer, foreignOwner, "common global search token", int64(10000+i))
+	}
+	const channelID = int64(9984)
+	seedGlobalSearchChannel(t, s, channelID, owner.ID, "Common term results", owner.ID)
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for i := range 64 {
+		seedGlobalSearchPost(t, s, channelID, int64(i+1), owner.ID, "common channel history token", base.Add(time.Duration(i)*time.Second))
 	}
 	rareMessage := send(t, s, peer, owner, "rare global search token", 9972)
 	querySource, err := os.ReadFile("sqlite/queries/SearchGlobalPage.sql")
@@ -153,25 +208,31 @@ func TestSearchGlobalPageStartsWithOwnerScopedPostingCandidates(t *testing.T) {
 		"owner_id": owner.ID, "query": "common", "has_cursor": false,
 		"tie_lo": time.Unix(0, 0), "tie_hi": time.Unix(0, 0),
 		"offset_peer_type": int16(0), "offset_peer_id": int64(0), "offset_id": int64(0),
-		"channel_ids": []int64{}, "lim": int32(10),
+		"channel_ids": []int64{channelID}, "lim": int32(10),
 	}
-	for _, term := range []string{"common", "rare", "absent"} {
+	for _, term := range []string{"common", "rare", "absent", "common absentterm"} {
 		values["query"] = term
 		hits := searchGlobal(t, s, owner.ID, term, nil, 10)
-		wantHits := 0
-		if term == "common" || term == "rare" {
-			wantHits = 1
-		}
-		if len(hits) != wantHits {
-			t.Fatalf("global search %q returned %d hits, want %d", term, len(hits), wantHits)
-		}
-		if wantHits == 1 {
-			wantID := commonMessage.LocalID
-			if term == "rare" {
-				wantID = rareMessage.LocalID
+		switch term {
+		case "common":
+			if len(hits) != 10 {
+				t.Fatalf("global search %q returned %d hits, want 10", term, len(hits))
 			}
-			if hitID(hits[0]) != wantID {
-				t.Fatalf("global search %q returned message %d, want owner's message %d", term, hitID(hits[0]), wantID)
+			for _, hit := range hits {
+				if hit.PeerID != peer.ID || !slices.Contains(ownerCommonIDs, hitID(hit)) {
+					t.Fatalf("common search escaped owner's history: hit=%+v", hit)
+				}
+			}
+		case "rare":
+			if len(hits) != 1 {
+				t.Fatalf("global search %q returned %d hits, want 1", term, len(hits))
+			}
+			if hitID(hits[0]) != rareMessage.LocalID {
+				t.Fatalf("global search %q returned message %d, want owner's message %d", term, hitID(hits[0]), rareMessage.LocalID)
+			}
+		default:
+			if len(hits) != 0 {
+				t.Fatalf("global search %q returned %d hits, want 0", term, len(hits))
 			}
 		}
 		args := make([]any, len(argumentNames))
@@ -204,6 +265,19 @@ func TestSearchGlobalPageStartsWithOwnerScopedPostingCandidates(t *testing.T) {
 		} {
 			if !strings.Contains(plan, access) {
 				t.Fatalf("global search %q does not use scoped posting lookup %q:\n%s", term, access, plan)
+			}
+		}
+		if term == "common absentterm" {
+			for _, access := range []string{
+				"SEARCH probe USING COVERING INDEX _sqlite_message_search_postings_owner_lexeme_idx (owner_id=? AND lexeme=?)",
+				"SEARCH probe USING COVERING INDEX _sqlite_channel_message_search_postings_channel_lexeme_idx (channel_id=? AND lexeme=?)",
+			} {
+				if !strings.Contains(plan, access) {
+					t.Fatalf("mixed common-and-absent search %q does not preflight with %q:\n%s", term, access, plan)
+				}
+			}
+			if strings.Contains(plan, "USE TEMP B-TREE FOR GROUP BY") {
+				t.Fatalf("mixed common-and-absent search %q groups the common posting list:\n%s", term, plan)
 			}
 		}
 	}
