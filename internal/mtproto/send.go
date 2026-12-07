@@ -870,6 +870,9 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 	c.writeMu.Lock()
 	keyChanged := c.authKey.IntID() != cipherKeyID || c.authKeyID.Load() != authorizationID
 	c.authKey = key
+	c.authKeyID.Store(authorizationID)
+	c.cipherAuthKeyID.Store(cipherKeyID)
+	c.temporaryKey.Store(resolution.temporary)
 	c.ackBinding.Store(&readAheadAckBinding{key: key, session: c.sessionID})
 	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: authorizationID, Session: c.sessionID})
 	if keyChanged {
@@ -886,9 +889,6 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 		c.rpcReplay.reset(cipherKeyID, c.sessionID)
 	}
 	c.writeMu.Unlock()
-	c.authKeyID.Store(authorizationID)
-	c.cipherAuthKeyID.Store(cipherKeyID)
-	c.temporaryKey.Store(resolution.temporary)
 }
 
 // setSession records the client session id for subsequent server writes.

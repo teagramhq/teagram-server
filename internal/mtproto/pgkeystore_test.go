@@ -6,6 +6,7 @@ import (
 	crand "crypto/rand"
 	"crypto/rsa"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -306,6 +307,58 @@ func TestTemporaryKeyExchangeDoesNotCreatePermanentAuthKey(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("linked temporary RPC did not reach the handler")
 	}
+	waitForRegistryConnections(t, server, 1)
+	if _, err := dbConn.Exec(ctx,
+		`UPDATE temporary_auth_keys SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`,
+		result.AuthKey.IntID(),
+	); err != nil {
+		t.Fatalf("expire linked temporary auth key: %v", err)
+	}
+	sendTemporaryAuthKeyFrameExpect404AndClose(t, ctx, client, result.AuthKey, 3<<32, "expired linked temporary key")
+	waitForRegistryConnections(t, server, 0)
+
+	_, secondClient := dialAuthKeyTestClient(t, ctx, listener.Addr().String())
+	secondResult, err := exchange.NewExchanger(secondClient, 2).
+		WithTempMode(3600).
+		Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx)
+	if err != nil {
+		t.Fatalf("second temporary key exchange: %v", err)
+	}
+	sendInitConnectionExpectResponse(t, ctx, secondClient, secondResult.AuthKey, 1<<32, &tg.InitConnectionRequest{
+		APIID: 1, DeviceModel: "temporary client", SystemVersion: "test", AppVersion: "1",
+		SystemLangCode: "en", LangPack: "android", Query: &tg.HelpGetConfigRequest{},
+	})
+	select {
+	case req := <-requests:
+		if req.AuthKeyID != secondResult.AuthKey.ID || req.UserID != 0 || !req.TemporaryAuthKey {
+			t.Fatalf("second unbound temporary RPC identity = key %x user %d temporary %t, want temporary key %x with no user", req.AuthKeyID, req.UserID, req.TemporaryAuthKey, secondResult.AuthKey.ID)
+		}
+	case <-ctx.Done():
+		t.Fatal("second unbound temporary RPC did not reach the handler")
+	}
+	if _, err := dbConn.Exec(ctx,
+		`UPDATE temporary_auth_keys SET permanent_auth_key_id = $1 WHERE id = $2`,
+		permanentKey.IntID(), secondResult.AuthKey.IntID(),
+	); err != nil {
+		t.Fatalf("link second temporary auth key: %v", err)
+	}
+	sendInitConnectionExpectResponse(t, ctx, secondClient, secondResult.AuthKey, 2<<32, &tg.InitConnectionRequest{
+		APIID: 1, DeviceModel: "temporary client", SystemVersion: "test", AppVersion: "1",
+		SystemLangCode: "en", LangPack: "android", Query: &tg.HelpGetConfigRequest{},
+	})
+	select {
+	case req := <-requests:
+		if req.AuthKeyID != permanentKey.ID || req.UserID != user.ID || !req.TemporaryAuthKey {
+			t.Fatalf("second linked temporary RPC identity = key %x user %d temporary %t, want parent key %x user %d temporary", req.AuthKeyID, req.UserID, req.TemporaryAuthKey, permanentKey.ID, user.ID)
+		}
+	case <-ctx.Done():
+		t.Fatal("second linked temporary RPC did not reach the handler")
+	}
+	waitForRegistryConnections(t, server, 1)
+	if err := st.DeleteAuthKey(ctx, permanentKey.IntID()); err != nil {
+		t.Fatalf("delete parent authorization: %v", err)
+	}
+	sendTemporaryAuthKeyFrameExpect404AndClose(t, ctx, secondClient, secondResult.AuthKey, 3<<32, "temporary key with deleted parent")
 }
 
 func startPGAuthKeyServer(t *testing.T, ctx context.Context, keys mtproto.AuthKeyStore) (*mtproto.Server, string, func()) {
@@ -483,4 +536,32 @@ func sendAuthKeyIDAndExpect404(ctx context.Context, addr string, id [8]byte) err
 		return errors.New("server did not return -404 for absent auth key")
 	}
 	return nil
+}
+
+func sendTemporaryAuthKeyFrameExpect404AndClose(
+	t *testing.T,
+	ctx context.Context,
+	conn transport.Conn,
+	key crypto.AuthKey,
+	msgID int64,
+	name string,
+) {
+	t.Helper()
+	frame := clientFrame(t, key, 42, msgID, &mt.PingRequest{PingID: 1})
+	if err := conn.Send(ctx, &bin.Buffer{Buf: frame}); err != nil {
+		t.Fatalf("send %s frame: %v", name, err)
+	}
+	var response bin.Buffer
+	err := conn.Recv(ctx, &response)
+	var protocolErr *codec.ProtocolErr
+	if !errors.As(err, &protocolErr) || protocolErr.Code != codec.CodeAuthKeyNotFound {
+		t.Fatalf("receive %s response = %v, want -404", name, err)
+	}
+
+	closeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	err = conn.Recv(closeCtx, &response)
+	if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("connection after %s -404 = %v, want closed", name, err)
+	}
 }

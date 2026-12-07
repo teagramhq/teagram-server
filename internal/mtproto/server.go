@@ -1842,17 +1842,19 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			return errors.Join(errAuthKeyLookupFailure, errors.Join(errors.New("get auth key"), err))
 		}
 		if !ok {
+			activeTemporaryKey := conn.temporaryKey.Load() && conn.CipherAuthKeyID() == AuthKeyIDInt64(authKeyID)
 			// A key row that disappeared after a socket was registered means the
 			// session was removed outside the normal unbind revocation paths. Drop
 			// it from the registry and close the socket so it cannot keep receiving
-			// pushes under its cached key. A missing row is the only -404 case.
+			// pushes under its cached key. A missing row is the only -404 case;
+			// active temporary keys receive that re-key signal before they close.
 			//
 			// This stays the guarantee. The tg_evict NOTIFY closes a revoked
 			// socket that sends nothing, but it is best-effort — not persisted,
 			// and lost while a replica's listener is down — so a socket that
 			// missed the signal is still caught here on its next frame, and
 			// failing that by the read timeout.
-			if registeredUser != 0 {
+			if registeredUser != 0 && !activeTemporaryKey {
 				// The deferred cleanup deregisters and disowns the conn.
 				return nil
 			}
@@ -1861,6 +1863,9 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				return err
 			}
 			s.logAuthKeyNotFound(authKeyLookupMiss, authKeyID, clientAddr)
+			if activeTemporaryKey {
+				return nil
+			}
 			continue
 		}
 		key := resolved.key
@@ -2030,7 +2035,10 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			current := conn.AuthorizationMetadata()
 			metadata = &current
 		}
-		s.touch(requestCtx, authorizationKeyID, clientAddr, userID, metadata, conn.canRefreshAuthorizationDetails(userID), &lastTouch)
+		// Unlinked temporary keys have no permanent auth_keys row to touch.
+		if !resolved.temporary || authorizationKeyID != key.ID {
+			s.touch(requestCtx, authorizationKeyID, clientAddr, userID, metadata, conn.canRefreshAuthorizationDetails(userID), &lastTouch)
+		}
 	}
 }
 
