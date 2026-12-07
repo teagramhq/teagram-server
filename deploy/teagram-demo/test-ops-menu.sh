@@ -155,17 +155,15 @@ fi
 [ ! -e "$INJECT_MARKER" ] || { printf '%s\n' 'shell syntax executed through the ops menu' >&2; exit 1; }
 case "$output" in *'usage: teagram-demo-ops'*) ;; *) printf '%s\n' "$output" >&2; exit 1 ;; esac
 
-for slot in teagramd teagramd-next; do
-  LOG_OUTPUT=$(DEMO_TEST_RUNNING_SLOT=$slot SSH_ORIGINAL_COMMAND='logs 2026-10-26T00:00:00Z' \
-    "$WORK_DIR/teagram-demo-ops")
-  printf '%s\n' "$LOG_OUTPUT" | grep -Fq -- "--- id-$slot ---" || {
-    printf 'logs did not include the running %s slot: %s\n' "$slot" "$LOG_OUTPUT" >&2
-    exit 1
-  }
-  printf '%s\n' "$LOG_OUTPUT" | grep -Fq -- "logs-id-$slot" || {
-    printf 'logs did not fetch output from the running %s slot: %s\n' "$slot" "$LOG_OUTPUT" >&2
-    exit 1
-  }
-done
+LOG_OUTPUT=$(DEMO_TEST_RUNNING_SLOT=teagramd SSH_ORIGINAL_COMMAND='logs 2026-10-26T00:00:00Z' \
+  "$WORK_DIR/teagram-demo-ops")
+printf '%s\n' "$LOG_OUTPUT" | grep -Fq -- '--- id-teagramd ---' || {
+  printf 'logs did not include the running server: %s\n' "$LOG_OUTPUT" >&2
+  exit 1
+}
+printf '%s\n' "$LOG_OUTPUT" | grep -Fq -- 'logs-id-teagramd' || {
+  printf 'logs did not fetch output from the running server: %s\n' "$LOG_OUTPUT" >&2
+  exit 1
+}
 
 printf '%s\n' 'demo ops menu limits SSH commands and runs only executable scripts from main'

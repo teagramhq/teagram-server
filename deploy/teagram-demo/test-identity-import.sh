@@ -31,13 +31,12 @@ cp "$SCRIPT_DIR/init-demo.sh" "$TEST_INIT"
 cp "$SCRIPT_DIR/demo-common.sh" "$TEST_SCRIPT_DIR/demo-common.sh"
 cp "$SCRIPT_DIR/update-fragment-link-host.py" "$TEST_SCRIPT_DIR/update-fragment-link-host.py"
 cp "$SCRIPT_DIR/validate-env.py" "$TEST_SCRIPT_DIR/validate-env.py"
-cp "$SCRIPT_DIR/haproxy.cfg" "$TEST_SCRIPT_DIR/haproxy.cfg"
-cp "$SCRIPT_DIR/render-haproxy-config.py" "$TEST_SCRIPT_DIR/render-haproxy-config.py"
 mkdir -p "$TEST_SCRIPT_DIR/nginx-config"
 mkdir -p "$TEST_SCRIPT_DIR/blob-mode"
 cp "$SCRIPT_DIR/nginx-config/nginx.conf" "$TEST_SCRIPT_DIR/nginx-config/nginx.conf"
 cp "$SCRIPT_DIR/nginx-config/lima-nginx.conf" "$TEST_SCRIPT_DIR/nginx-config/lima-nginx.conf"
 cp "$SCRIPT_DIR/nginx-config/common-locations.conf" "$TEST_SCRIPT_DIR/nginx-config/common-locations.conf"
+cp "$SCRIPT_DIR/nginx-config/demo-common-locations.conf" "$TEST_SCRIPT_DIR/nginx-config/demo-common-locations.conf"
 cp "$SCRIPT_DIR/blob-mode/blob-mode-state.py" "$TEST_SCRIPT_DIR/blob-mode/blob-mode-state.py"
 cp "$SCRIPT_DIR/lima/compose.yaml" "$TEST_SCRIPT_DIR/lima/compose.yaml"
 chmod 0755 "$TEST_INIT"
@@ -690,10 +689,6 @@ if ! env PATH="$MOCK_BIN:$PATH" TEAGRAM_DEMO_LIMA_ENV_FILE="$CASE_ENV" \
 fi
 [[ -d "$TEST_REPO/.state/teagram-demo" && ! -L "$TEST_REPO/.state/teagram-demo" ]]
 [[ "$(stat -c '%u:%a' "$TEST_REPO/.state/teagram-demo")" == '0:755' ]]
-[[ ! -e "$TEST_REPO/.state/teagram-demo/haproxy-config" &&
-  ! -L "$TEST_REPO/.state/teagram-demo/haproxy-config" ]]
-[[ ! -e "$TEST_REPO/.state/teagram-demo/haproxy-run" &&
-  ! -L "$TEST_REPO/.state/teagram-demo/haproxy-run" ]]
 [[ ! -e "$CASE_VOLUME_ROOT/$VOLUME_NAME" ]]
 [[ -f "$TEST_REPO/.state/blob-mode/mode.json" ]]
 python3 "$TEST_SCRIPT_DIR/blob-mode/blob-mode-state.py" authority \

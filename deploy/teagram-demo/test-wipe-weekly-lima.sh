@@ -151,7 +151,6 @@ case "$*" in
   *'config --quiet'*) verify_seed_override "$@" ;;
   *'ps -q'*) printf '%s\n' postgres-id server-id edge-id cloudflared-id ;;
   *'ps --status running -q postgres'*) printf '%s\n' postgres-id ;;
-  *'ps --status running -q teagramd-next'*) : ;;
   *'ps --status running -q teagramd'*) printf '%s\n' server-id ;;
   *'ps --status running -q edge'*) printf '%s\n' edge-id ;;
   *'stop edge teagramd'*) : ;;
@@ -190,7 +189,6 @@ demo_require_env() {
 demo_check_blob_mount() { :; }
 demo_prepare_lima_runtime_tmp_dirs() { printf '%s\n' lima-edge >> "$LIMA_WIPE_RUNTIME_CALLS"; }
 demo_prepare_runtime_tmp_dirs() {
-  printf '%s\n' charlie-proxy >> "$LIMA_WIPE_RUNTIME_CALLS"
   return 1
 }
 demo_prepare_seed_owner() { :; }
@@ -278,17 +276,13 @@ grep -Fqx "target=lima env=$LIMA_ENV args=--check" "$LIMA_WIPE_SEED_CALLS"
 grep -Fq 'teagramd:2443' "$LIMA_WIPE_MODERATION_TEST_CALLS"
 grep -Fq -- '--lima-compose-config' "$LIMA_WIPE_SMOKE_CALLS"
 grep -Fq 'lima-edge' "$LIMA_WIPE_RUNTIME_CALLS"
-if grep -Fq 'charlie-proxy' "$LIMA_WIPE_RUNTIME_CALLS" || grep -Fq 'haproxy' "$LIMA_WIPE_DOCKER_CALLS"; then
-  printf 'installed Lima wipe entered the Charlie HAProxy runtime path\n' >&2
-  exit 1
-fi
 grep -F "image=$BOOTSTRAP_REF args=compose --env-file $LIMA_ENV --project-directory $REPO --project-name teagram-demo --file $DEMO_DIR/lima/compose.yaml --file " \
   "$LIMA_WIPE_DOCKER_CALLS" | \
   grep -Fq -- '--profile seed up -d --force-recreate --wait --wait-timeout 120 teagramd'
 grep -Fq "image=$BOOTSTRAP_REF args=compose --env-file $LIMA_ENV --project-directory $REPO --project-name teagram-demo --file $DEMO_DIR/lima/compose.yaml up -d --no-deps --wait --wait-timeout 120 teagramd" \
   "$LIMA_WIPE_DOCKER_CALLS"
-[[ ! -e "$DEMO_DIR/.env" && ! -e "$DEMO_DIR/haproxy.cfg" && ! -e "$DEMO_DIR/render-haproxy-config.py" ]] || {
-  printf 'Lima wipe fixture unexpectedly contains Charlie environment or proxy files\n' >&2
+[[ ! -e "$DEMO_DIR/.env" ]] || {
+  printf 'Lima wipe fixture unexpectedly contains the Charlie environment file\n' >&2
   exit 1
 }
 printf '%s\n' 'wipe-weekly-lima=passed installed_target=selected seed_and_server=bootstrap_digest runtime=edge_only'

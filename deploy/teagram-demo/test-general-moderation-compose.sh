@@ -22,21 +22,9 @@ SMOKE_SESSION_FILE="$DEMO_SEED_ACCOUNT_DIR/moderation-smoke.session"
 MODERATION_SMOKE_CLEANUP_NEEDED=0
 
 cleanup_moderation_smoke() {
-  local rc=$? cleanup_endpoint="$ACTIVE_ENDPOINT" server_id trust
+  local rc=$? cleanup_endpoint="$ACTIVE_ENDPOINT"
   trap - EXIT
   if ((MODERATION_SMOKE_CLEANUP_NEEDED)); then
-    mapfile -t server_ids < <(demo_compose ps --status running -q "$ACTIVE_SERVER")
-    if ((${#server_ids[@]} == 1)) && [[ -n "$(demo_compose ps --status running -q haproxy)" ]]; then
-      server_id=${server_ids[0]}
-      cleanup_endpoint=haproxy:2443
-      if trust=$(docker inspect "$server_id" | jq -er '
-        .[0].Config.Env[] | select(startswith("TG_CLIENT_ADDR_TRUST=")) | split("=")[1]
-      '); then
-        if [[ "$trust" == socket ]]; then
-          cleanup_endpoint="$ACTIVE_ENDPOINT"
-        fi
-      fi
-    fi
     if ! "$SEED_SCRIPT" --cleanup-general-moderation-smoke \
       --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" --endpoint "$cleanup_endpoint"; then
       printf 'General moderation smoke cleanup failed; fixture credentials remain at %s\n' \
@@ -52,8 +40,8 @@ if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
   [[ -z "$(demo_compose ps --status running -q edge)" ]] ||
     demo_fail 'Lima moderation smoke requires the public edge to be stopped before preparation'
 else
-  [[ -z "$(demo_compose ps --status running -q edge haproxy)" ]] ||
-    demo_fail 'moderation smoke requires the public edge and HAProxy to be stopped before preparation'
+  [[ -z "$(demo_compose ps --status running -q edge)" ]] ||
+    demo_fail 'moderation smoke requires the public edge to be stopped before preparation'
 fi
 mapfile -t private_ids < <(demo_seed_compose ps --status running -q "$ACTIVE_SERVER")
 ((${#private_ids[@]} == 1)) || demo_fail 'moderation smoke requires one running private seed server'
@@ -92,7 +80,7 @@ MODERATION_SMOKE_MESSAGE_ID=${message_ids[0]}
 if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
   demo_compose up -d --wait --wait-timeout 120 "$ACTIVE_SERVER"
 else
-  demo_compose up -d --wait --wait-timeout 120 "$ACTIVE_SERVER" haproxy
+  demo_compose up -d --wait --wait-timeout 120 "$ACTIVE_SERVER"
 fi
 mapfile -t production_ids < <(demo_compose ps --status running -q "$ACTIVE_SERVER")
 ((${#production_ids[@]} == 1)) || demo_fail 'production moderation smoke requires one active server'
@@ -114,13 +102,12 @@ if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
 else
   docker inspect "${production_ids[0]}" | jq -e --arg signinEnabled "$PRODUCTION_TURNSTILE_SIGNIN_ENABLED" '
   .[0].Config.Env as $env
-  | ($env | any(. == "TG_CLIENT_ADDR_TRUST=proxy-v2"))
+  | ($env | any(. == "TG_CLIENT_ADDR_TRUST=cf-connecting-ip"))
     and ($env | any(. == ("TG_TURNSTILE_SIGNIN_ENABLED=" + $signinEnabled)))
     and ($env | any(. == "TG_DEMO_GENERAL_CHAT_ENABLED=true"))
-' >/dev/null || demo_fail 'production moderation smoke requires the configured sign-in gate and PROXY-v2'
-  [[ -n "$(demo_compose ps --status running -q haproxy)" ]] || demo_fail 'production HAProxy is not running'
+' >/dev/null || demo_fail 'production moderation smoke requires the configured sign-in gate and Cloudflare client-address trust'
   "$SEED_SCRIPT" --verify-turnstile --expect-signin-enabled "$PRODUCTION_TURNSTILE_SIGNIN_ENABLED" \
-    --endpoint haproxy:2443
+    --endpoint teagramd:2443
 fi
 
 "$SCRIPT_DIR/moderate-general.sh" delete-message "$MODERATION_SMOKE_MESSAGE_ID"
@@ -134,9 +121,9 @@ if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
 else
   "$SEED_SCRIPT" --verify-general-moderation-smoke \
     --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" \
-    --moderation-smoke-message-id "$MODERATION_SMOKE_MESSAGE_ID" --endpoint haproxy:2443
+    --moderation-smoke-message-id "$MODERATION_SMOKE_MESSAGE_ID" --endpoint teagramd:2443
   "$SEED_SCRIPT" --cleanup-general-moderation-smoke \
-    --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" --endpoint haproxy:2443
+    --moderation-smoke-marker "$MODERATION_SMOKE_MARKER" --endpoint teagramd:2443
 fi
 MODERATION_SMOKE_CLEANUP_NEEDED=0
 
