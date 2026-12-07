@@ -97,29 +97,59 @@ func TestChannelHistoryPageByDateUsesBoundedStreamSeeksAtHistorySizes(t *testing
 
 	const smallHistory, largeHistory = int64(1000), int64(100000)
 	paths := []struct {
-		name, query string
-		offset      int64
-		index, seek string
+		name, query               string
+		offset                    int64
+		index, seek, serviceIndex string
+		dateSeek                  string
+		dateSeekMin               int
+		streamRows                string
 	}{
-		{"positive", channelHistoryPageByDateSQL, 0, "channel_messages_history_ttl_local_idx", "local_id<?"},
-		{"negative", channelHistoryPageByDateNegativeSQL, -2, "channel_messages_history_ttl_local_idx", "local_id>?"},
+		{"positive", channelHistoryPageByDateSQL, 0, "channel_messages_history_ttl_local_idx", "local_id<?", "channel_messages_history_ttl_service_date_idx", "(date,local_id)<", 3, ""},
+		{"negative", channelHistoryPageByDateNegativeSQL, -2, "channel_messages_history_ttl_local_idx", "local_id>?", "channel_messages_history_ttl_service_local_idx", "date>?", 1, "SCAN 3 CONSTANT ROWS"},
+	}
+	assertBoundedPlan := func(historySize int64, path struct {
+		name, query               string
+		offset                    int64
+		index, seek, serviceIndex string
+		dateSeek                  string
+		dateSeekMin               int
+		streamRows                string
+	}, plan string) {
+		t.Helper()
+		if strings.Contains(strings.ToLower(path.query), "row_number") ||
+			strings.Contains(plan, "MATERIALIZE visible_streams") || strings.Contains(plan, "SCAN visible_streams") {
+			t.Fatalf("%d-row %s query ranks or scans visible history instead of seeking bounded streams:\n%s", historySize, path.name, plan)
+		}
+		if strings.Count(plan, "SEARCH cm USING INDEX "+path.index) < 4 ||
+			!strings.Contains(plan, "SEARCH cm USING INDEX "+path.serviceIndex) ||
+			!strings.Contains(plan, path.seek) ||
+			strings.Count(plan, "SEARCH cm USING INDEX channel_messages_history_date_idx") < 1 ||
+			strings.Count(plan, path.dateSeek) < path.dateSeekMin ||
+			(path.streamRows != "" && !strings.Contains(plan, path.streamRows)) {
+			t.Fatalf("%d-row %s plan has no bounded per-TTL index seek:\n%s", historySize, path.name, plan)
+		}
+		planLines := strings.Split(plan, "\n")
+		for i, line := range planLines {
+			boundedDateSeek := strings.Contains(line, "SEARCH cm USING INDEX channel_messages_history_date_idx") && strings.Contains(line, path.dateSeek)
+			boundedServiceSeek := strings.Contains(line, "SEARCH cm USING INDEX "+path.serviceIndex)
+			if !boundedDateSeek && !boundedServiceSeek {
+				continue
+			}
+			for j := i + 1; j < len(planLines) && !strings.Contains(planLines[j], "SEARCH cm USING INDEX channel_messages_history_"); j++ {
+				if strings.Contains(planLines[j], "USE TEMP B-TREE FOR ORDER BY") {
+					t.Fatalf("%d-row %s date-stream seek sorts its candidates after reading the range:\n%s", historySize, path.name, plan)
+				}
+			}
+		}
 	}
 	seedRange(1, smallHistory)
 	for _, path := range paths {
 		plan := runExplain(path.query, smallHistory, path.offset)
-		if strings.Count(plan, "SEARCH cm USING INDEX "+path.index) < 4 ||
-			!strings.Contains(plan, "SEARCH cm USING INDEX channel_messages_history_ttl_service_local_idx") ||
-			!strings.Contains(plan, path.seek) {
-			t.Fatalf("1x history %s plan has no bounded per-TTL index seek:\n%s", path.name, plan)
-		}
+		assertBoundedPlan(smallHistory, path, plan)
 	}
 	seedRange(smallHistory+1, largeHistory)
 	for _, path := range paths {
 		plan := runExplain(path.query, largeHistory, path.offset)
-		if strings.Count(plan, "SEARCH cm USING INDEX "+path.index) < 4 ||
-			!strings.Contains(plan, "SEARCH cm USING INDEX channel_messages_history_ttl_service_local_idx") ||
-			!strings.Contains(plan, path.seek) {
-			t.Fatalf("100x history %s plan has no bounded per-TTL index seek:\n%s", path.name, plan)
-		}
+		assertBoundedPlan(largeHistory, path, plan)
 	}
 }

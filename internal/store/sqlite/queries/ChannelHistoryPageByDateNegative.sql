@@ -42,47 +42,40 @@ WITH member AS MATERIALIZED (
 ), cursor AS MATERIALIZED (
     SELECT COALESCE((SELECT local_id FROM date_anchor), (SELECT local_id + 1 FROM history_tail)) AS local_id,
            COALESCE((SELECT date FROM date_anchor), (SELECT date FROM history_tail)) AS date
-), visible_streams AS MATERIALIZED (
-    SELECT visible.*,
-           CASE
-               WHEN visible.ttl_period <> 0 AND visible.expires_at IS NULL THEN -1
-               ELSE visible.ttl_period
-           END AS ttl_stream
-    FROM visible
 ), visible_starts AS MATERIALIZED (
     SELECT 0 AS ttl_stream, cursor.local_id, cursor.date
     FROM cursor
     UNION ALL
-    SELECT ttl_stream, local_id, date
+    SELECT -1 AS ttl_stream, local_id, date
     FROM (
-        SELECT visible_streams.ttl_stream,
-               visible_streams.local_id,
-               visible_streams.date,
-               row_number() OVER (
-                   PARTITION BY visible_streams.ttl_stream
-                   ORDER BY visible_streams.local_id
-               ) AS start_rank
-        FROM visible_streams
-        JOIN cursor ON visible_streams.local_id >= cursor.local_id
-        WHERE visible_streams.ttl_stream = -1
+        SELECT cm.local_id, cm.date
+        FROM channel_messages cm INDEXED BY channel_messages_history_ttl_service_local_idx
+        WHERE cm.channel_id = sqlc.arg(channel_id)
+          AND cm.deleted = 0
+          AND cm.ttl_period <> 0
+          AND cm.expires_at IS NULL
+          AND cm.local_id > (SELECT available_min_id FROM member)
+          AND cm.local_id >= (SELECT local_id FROM cursor)
+        ORDER BY cm.local_id
+        LIMIT 1
     )
-    WHERE start_rank = 1
     UNION ALL
-    SELECT ttl_stream, local_id, date
-    FROM (
-        SELECT visible_streams.ttl_stream,
-               visible_streams.local_id,
-               visible_streams.date,
-               row_number() OVER (
-                   PARTITION BY visible_streams.ttl_stream
-                   ORDER BY visible_streams.date, visible_streams.local_id
-               ) AS start_rank
-        FROM visible_streams
-        JOIN cursor ON visible_streams.local_id >= cursor.local_id
-                   AND visible_streams.date >= cursor.date
-        WHERE visible_streams.ttl_stream IN (86400, 604800, 2592000)
-    )
-    WHERE start_rank = 1
+    SELECT ttl_streams.column1 AS ttl_stream,
+           (
+               SELECT cm.local_id
+               FROM channel_messages cm INDEXED BY channel_messages_history_date_idx
+               WHERE cm.channel_id = sqlc.arg(channel_id)
+                 AND cm.deleted = 0
+                 AND cm.ttl_period = ttl_streams.column1
+                 AND cm.expires_at > sqlite_now_unix_micros()
+                 AND cm.local_id > (SELECT available_min_id FROM member)
+                 AND cm.local_id >= (SELECT local_id FROM cursor)
+                 AND cm.date >= max((SELECT date FROM cursor), sqlite_now_unix_micros() - ttl_streams.column1 * 1000000)
+               ORDER BY cm.date, cm.local_id
+               LIMIT 1
+           ) AS local_id,
+           NULL AS date
+    FROM (VALUES (86400), (604800), (2592000)) AS ttl_streams
 ), negative_ttl_0_candidates AS MATERIALIZED (
     SELECT cm.local_id
     FROM channel_messages cm INDEXED BY channel_messages_history_ttl_local_idx
