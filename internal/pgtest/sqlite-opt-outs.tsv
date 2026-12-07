@@ -734,6 +734,7 @@ TestProfileUploadSessionScopesLocksToObserverDatabase	uses PostgreSQL upload loc
 TestProfileUploadTerminalReceiptRejectsRetryUniformly	uses PostgreSQL upload locking and the unported UpsertUploadPart query
 TestProfileUploadTwoProcessRetryObservedOverlap	uses PostgreSQL upload locking and the unported UpsertUploadPart query
 TestProfileUploadUnlockWarningPreservesSuccessfulReceipt	uses PostgreSQL advisory unlock and the unported UpsertUploadPart query
+TestPromotePendingUserRechecksExpiryAfterLockWait	uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures
 TestQueryTracerSeesStoreQueries	uses PostgreSQL query tracing, channel savepoints, or SQLite PENDING privacy queries
 TestReactionBatchOmitsDeletedOwnerCopy	uses PostgreSQL delete locks or SQLite PENDING poll queries
 TestReactionEntrypointsRejectCustomEmojiValuesWithoutLivenessLock	uses PostgreSQL delete locks or SQLite PENDING poll queries
