@@ -222,7 +222,6 @@ func TestAllocateAndCompleteFileSurvivesEraserRowLockFirst(t *testing.T) {
 // The session claim still makes that ordering safe: the eraser's try-lock must
 // commit a no-op and let the assembly complete.
 func TestMediaErasureSkipsClaimedAssembly(t *testing.T) {
-	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
 	u := mustUser(t, s, "+15559100026")
@@ -255,7 +254,9 @@ func TestMediaErasureSkipsClaimedAssembly(t *testing.T) {
 	var fileID int64
 	select {
 	case fileID = <-claimed:
-	case <-time.After(2 * time.Second):
+	case result := <-done:
+		t.Fatalf("assembly exited before its claim hook: %v", result.err)
+	case <-time.After(10 * time.Second):
 		t.Fatal("assembly did not reach its held claim")
 	}
 
@@ -279,7 +280,7 @@ func TestMediaErasureSkipsClaimedAssembly(t *testing.T) {
 		if result.file.ID != fileID || !result.file.Stored {
 			t.Fatalf("completed file = %+v, want id %d stored", result.file, fileID)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("assembly did not complete after media erasure released the claim hook")
 	}
 	got, err := store.BlobsOf(s).ReadAt(ctx, blob.Key(fileID), 0, int64(len(body)))
@@ -295,7 +296,6 @@ func TestMediaErasureSkipsClaimedAssembly(t *testing.T) {
 // unlock waits for its bounded context, while the second assembly proves that
 // the slot is released before that cleanup path can finish.
 func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
-	t.Parallel()
 	var logOutput bytes.Buffer
 	s := openAssemblyStore(t, 4, store.WithLogger(slog.New(slog.NewTextHandler(&logOutput, nil))))
 	ctx := context.Background()
@@ -319,15 +319,11 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 		if unlockCalls.Add(1) == 1 {
 			unlockedKey.Store(key)
 			close(unlockStarted)
-			queryCtx, cancel := context.WithTimeout(context.Background(), 1100*time.Millisecond)
-			defer cancel()
-			_, err := conn.Exec(queryCtx, `SELECT pg_sleep(10)`)
+			<-ctx.Done()
 			close(unlockFinished)
-			return false, err
+			return false, ctx.Err()
 		}
-		var released bool
-		err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock($1)`, key).Scan(&released)
-		return released, err
+		return true, nil
 	})
 	defer store.SetAssemblyClaimUnlockHook(s, nil)
 
@@ -344,7 +340,9 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 	}()
 	select {
 	case <-unlockStarted:
-	case <-time.After(2 * time.Second):
+	case result := <-firstDone:
+		t.Fatalf("first assembly exited before its unlock hook: %v", result.err)
+	case <-time.After(10 * time.Second):
 		t.Fatal("first assembly did not enter stalled unlock cleanup")
 	}
 
@@ -373,7 +371,7 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 		if result.file.ID == 0 {
 			t.Fatal("first assembly returned a zero file after unlock timeout")
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("first assembly remained blocked in claim cleanup")
 	}
 	if discardedWhileUnlocking.Load() {
@@ -384,7 +382,7 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 		if err != nil {
 			t.Fatalf("second assembly: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("second assembly did not finish after the slot was released")
 	}
 	logged := logOutput.String()

@@ -19,6 +19,10 @@ func newSQLiteDateHistoryQuerier(base Querier, queries *dbsqlite.Queries) Querie
 	return &sqliteDateHistoryQuerier{Querier: base, queries: queries}
 }
 
+func (q *sqliteDateHistoryQuerier) SQLiteFileIDCeiling(ctx context.Context) (int64, error) {
+	return (&sqliteQuerier{queries: q.queries}).SQLiteFileIDCeiling(ctx)
+}
+
 func (q *sqliteDateHistoryQuerier) ChannelHistoryPageByDate(
 	ctx context.Context,
 	arg db.ChannelHistoryPageByDateParams,
