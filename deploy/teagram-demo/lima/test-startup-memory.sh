@@ -318,9 +318,10 @@ verify_key_volume() {
 }
 verify_key_volume
 compose config --quiet
-compose config --format json > "$TMP_DIR/rendered-compose.json"
+compose --profile tunnel config --format json > "$TMP_DIR/rendered-compose.json"
 python3 - "$TMP_DIR/rendered-compose.json" <<'PY'
 import json
+import os
 import sys
 
 
@@ -333,6 +334,24 @@ long_running_limit = sum(
 )
 if long_running_limit > 200 * 1024 * 1024:
     raise SystemExit(f"CI long-running Compose limits exceed 200 MiB, got {long_running_limit}")
+expected_limits = {
+    "postgres": 68 * 1024 * 1024,
+    "migrate": 128 * 1024 * 1024,
+    "teagramd": 64 * 1024 * 1024,
+    "edge": 16 * 1024 * 1024,
+    "cloudflared": 48 * 1024 * 1024,
+}
+if os.environ.get("LIMA_POSTGRES_CAP_MIB"):
+    expected_limits["postgres"] = int(os.environ["LIMA_POSTGRES_CAP_MIB"]) * 1024 * 1024
+for name, expected in expected_limits.items():
+    service = config["services"][name]
+    for limit in ("mem_limit", "memswap_limit"):
+        if int(service[limit]) != expected:
+            raise SystemExit(
+                f"Lima Compose {name}.{limit} is {service[limit]} bytes, expected {expected}"
+            )
+if not os.environ.get("LIMA_POSTGRES_CAP_MIB") and long_running_limit != 196 * 1024 * 1024:
+    raise SystemExit(f"CI long-running Compose limits should total 196 MiB, got {long_running_limit}")
 for name, service in config["services"].items():
     nofile = service.get("ulimits", {}).get("nofile", {})
     if nofile.get("soft") != 1048576 or nofile.get("hard") != 1048576:

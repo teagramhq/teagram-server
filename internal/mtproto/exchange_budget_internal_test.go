@@ -4,6 +4,7 @@ import (
 	"context"
 	crand "crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"net/netip"
 	"sync"
 	"testing"
@@ -28,6 +29,7 @@ type exchangeBudgetTestStore struct {
 	rateAddrs    []netip.Addr
 	rateSurfaces []string
 	rateConfigs  []store.RateLimitConfig
+	rejectAfter  int
 	saves        int
 }
 
@@ -63,7 +65,83 @@ func (s *exchangeBudgetTestStore) CheckIPRateLimit(
 	s.rateAddrs = append(s.rateAddrs, addr)
 	s.rateSurfaces = append(s.rateSurfaces, surface)
 	s.rateConfigs = append(s.rateConfigs, cfg)
-	return s.rateResult, s.rateErr
+	if s.rateResult != nil || s.rateErr != nil {
+		return s.rateResult, s.rateErr
+	}
+	if s.rejectAfter > 0 && s.rateCalls > s.rejectAfter {
+		return &store.RateLimitResult{Wait: time.Minute}, nil
+	}
+	return nil, nil //nolint:nilnil // no rate-limit result means the budget admitted the exchange.
+}
+
+func TestTemporaryExchangeConsumesNetworkBudget(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(crand.Reader, crypto.RSAKeyBits)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	privateKey := exchange.PrivateKey{RSA: rsaKey}
+	keys := &exchangeBudgetTestStore{rejectAfter: 1}
+	server := New(privateKey, 2, keys, nil, nil)
+	limits := DefaultExchangeLimits()
+	limits.TailnetPerNetwork = store.RateLimitConfig{Limit: 1, Window: time.Minute}
+	if err := server.SetExchangeLimits(limits); err != nil {
+		t.Fatalf("set exchange limits: %v", err)
+	}
+	addr := netip.MustParseAddr("192.0.2.1")
+
+	runExchange := func(t *testing.T, temporary bool) error {
+		t.Helper()
+		clientConn, serverConn := transport.Intermediate.Pipe()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		t.Cleanup(func() {
+			if err := clientConn.Close(); err != nil {
+				t.Errorf("close client transport: %v", err)
+			}
+		})
+		t.Cleanup(func() {
+			if err := serverConn.Close(); err != nil {
+				t.Errorf("close server transport: %v", err)
+			}
+		})
+		type clientOutcome struct {
+			err error
+		}
+		clientDone := make(chan clientOutcome, 1)
+		go func() {
+			exchanger := exchange.NewExchanger(clientConn, 2)
+			if temporary {
+				exchanger = exchanger.WithTempMode(3600)
+			}
+			_, err := exchanger.Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx)
+			clientDone <- clientOutcome{err: err}
+		}()
+		var first bin.Buffer
+		if err := serverConn.Recv(ctx, &first); err != nil {
+			t.Fatalf("receive first exchange frame: %v", err)
+		}
+		serverErr := server.runExchange(ctx, serverConn, &first, addr)
+		clientErr := (<-clientDone).err
+		if temporary && clientErr == nil {
+			t.Fatal("temporary exchange succeeded after network budget was consumed")
+		}
+		if !temporary && clientErr != nil {
+			t.Fatalf("permanent exchange failed before network budget was consumed: %v", clientErr)
+		}
+		return serverErr
+	}
+
+	if err := runExchange(t, false); err != nil {
+		t.Fatalf("first permanent exchange: %v", err)
+	}
+	if err := runExchange(t, true); !errors.Is(err, errKeyExchangeRateLimited) {
+		t.Fatalf("second temporary exchange = %v, want shared network-budget refusal", err)
+	}
+	keys.mu.Lock()
+	defer keys.mu.Unlock()
+	if keys.rateCalls != 2 || keys.saves != 1 {
+		t.Fatalf("network budget exchanges=%d permanent saves=%d, want two checks and only the permanent key saved", keys.rateCalls, keys.saves)
+	}
 }
 
 func TestExchangeBudgetRefusesBeforeExchange(t *testing.T) {

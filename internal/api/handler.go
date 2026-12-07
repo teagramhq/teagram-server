@@ -716,10 +716,11 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 	register(d, tg.CommunitiesGetJoinedCommunitiesRequestTypeID, h.handleGetJoinedCommunities)
 	d.Fallback(mtproto.HandlerFunc(h.handleUnknownGated))
 	var handler mtproto.Handler
+	dispatcher := temporaryAuthKeyGate(d)
 	if h.turnstileVerifier != nil {
-		handler = mtproto.UnpackInvokeWithAfterMsgAndReCaptcha(d, h.handleInvokeAfterMsgRefusal)
+		handler = mtproto.UnpackInvokeWithAfterMsgAndReCaptcha(dispatcher, h.handleInvokeAfterMsgRefusal)
 	} else {
-		handler = mtproto.UnpackInvokeWithAfterMsg(d, h.handleInvokeAfterMsgRefusal)
+		handler = mtproto.UnpackInvokeWithAfterMsg(dispatcher, h.handleInvokeAfterMsgRefusal)
 	}
 	handler = mtproto.ConcurrentRPCs(handler, tg.MessagesGetSearchCountersRequestTypeID)
 	// Do not let a session revocation overtake earlier concurrent reads on its connection.

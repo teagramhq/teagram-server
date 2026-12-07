@@ -335,9 +335,10 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	b.ResetTo(msg.Data())
 	c.prefetchPeerFrame()
 	req := &Request{
-		AuthKeyID:             c.authKey.ID,
+		AuthKeyID:             authKeyIDFromInt64(c.AuthKeyID()),
 		UserID:                userID,
 		Provisional:           provisional,
+		TemporaryAuthKey:      c.temporaryKey.Load(),
 		ClientAddr:            clientAddr,
 		RateLimitListener:     slot.rateLimitListener(),
 		conn:                  c,

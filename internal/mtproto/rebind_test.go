@@ -208,6 +208,49 @@ func (s *mismatchedAuthKeyStore) Touch(context.Context, [8]byte) error {
 	return nil
 }
 
+type unboundTemporaryTouchStore struct {
+	key     crypto.AuthKey
+	lookups int
+	touches int
+}
+
+func (s *unboundTemporaryTouchStore) Save(context.Context, crypto.AuthKey) error { return nil }
+func (s *unboundTemporaryTouchStore) Get(context.Context, [8]byte, time.Duration) (crypto.AuthKey, int64, bool, mtproto.PendingLogin, bool, error) {
+	return crypto.AuthKey{}, 0, false, mtproto.PendingLogin{}, false, nil
+}
+func (s *unboundTemporaryTouchStore) Resolve(_ context.Context, id [8]byte, _ time.Duration) (mtproto.AuthKeyResolution, bool, error) {
+	s.lookups++
+	if id != s.key.ID {
+		return mtproto.AuthKeyResolution{}, false, nil
+	}
+	return mtproto.NewTemporaryAuthKeyResolution(s.key, s.key.IntID(), 0, false, mtproto.PendingLogin{}), true, nil
+}
+func (s *unboundTemporaryTouchStore) Touch(context.Context, [8]byte) error {
+	s.touches++
+	return nil
+}
+
+func TestFirstUnboundTemporaryFrameDoesNotTouchPermanentAuthKeys(t *testing.T) {
+	t.Parallel()
+
+	key := rebindTestKey()
+	keys := &unboundTemporaryTouchStore{key: key}
+	srv := mtproto.New(exchange.PrivateKey{}, 2, keys, mtproto.HandlerFunc(func(*mtproto.Conn, *mtproto.Request) error {
+		return nil
+	}), nil)
+	frame := clientFrame(t, key, 42, 1<<32, &mt.PingRequest{PingID: 1})
+	err := srv.ServeConn(context.Background(), &frameConn{frames: [][]byte{frame}, before: func(int) {}})
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("ServeConn = %v, want io.EOF after one frame", err)
+	}
+	if keys.lookups != 1 {
+		t.Fatalf("temporary-key lookups = %d, want 1", keys.lookups)
+	}
+	if keys.touches != 0 {
+		t.Fatalf("permanent auth-key touches = %d, want 0 for an unbound temporary key", keys.touches)
+	}
+}
+
 func TestServeConnRejectsAuthKeyIDMismatch(t *testing.T) {
 	t.Parallel()
 

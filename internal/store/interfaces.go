@@ -94,6 +94,7 @@ type Querier interface {
 	AllocatedFileIDCeiling(ctx context.Context) (int64, error)
 	ArchiveUserCreatedStickerSetItem(ctx context.Context, arg db.ArchiveUserCreatedStickerSetItemParams) (int64, error)
 	AuthKeyByID(ctx context.Context, arg db.AuthKeyByIDParams) (db.AuthKeyByIDRow, error)
+	FrameAuthKeyByID(ctx context.Context, arg db.FrameAuthKeyByIDParams) (db.FrameAuthKeyByIDRow, error)
 	AuthKeysByUser(ctx context.Context, userID *int64) ([]db.AuthKey, error)
 	AuthorizationTTLDaysByUser(ctx context.Context, userID int64) (int32, error)
 	BackfillMessageSearchDialogPostings(ctx context.Context, arg db.BackfillMessageSearchDialogPostingsParams) (db.BackfillMessageSearchDialogPostingsRow, error)
@@ -643,6 +644,7 @@ type Querier interface {
 	RevokeUserRegistrationInvites(ctx context.Context, inviterUserID int64) (int64, error)
 	RotateBotToken(ctx context.Context, arg db.RotateBotTokenParams) (int64, error)
 	SaveAuthKey(ctx context.Context, arg db.SaveAuthKeyParams) error
+	SaveTemporaryAuthKey(ctx context.Context, arg db.SaveTemporaryAuthKeyParams) error
 	SavedGIFs(ctx context.Context, arg db.SavedGIFsParams) ([]db.File, error)
 	SearchChannelPostsPage(ctx context.Context, arg db.SearchChannelPostsPageParams) ([]db.SearchChannelPostsPageRow, error)
 	SearchContactsByName(ctx context.Context, arg db.SearchContactsByNameParams) ([]db.SearchContactsByNameRow, error)
