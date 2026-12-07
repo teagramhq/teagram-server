@@ -563,9 +563,6 @@ WITH member AS MATERIALIZED (
       AND cm.expires_at IS NULL
       AND cm.local_id > (SELECT available_min_id FROM member)
       AND cm.local_id <= (SELECT local_id FROM visible_ends WHERE ttl_stream = -1)
-      AND ((cm.ttl_period = 86400 AND cm.date > sqlite_now_unix_micros() - 86400000000)
-        OR (cm.ttl_period = 604800 AND cm.date > sqlite_now_unix_micros() - 604800000000)
-        OR (cm.ttl_period = 2592000 AND cm.date > sqlite_now_unix_micros() - 2592000000000))
     ORDER BY cm.local_id DESC
     LIMIT max(1, ?6 + 1)
 ), positive_day_candidates AS MATERIALIZED (
@@ -807,9 +804,6 @@ WITH member AS MATERIALIZED (
       AND cm.expires_at IS NULL
       AND cm.local_id > (SELECT available_min_id FROM member)
       AND cm.local_id >= (SELECT local_id FROM visible_starts WHERE ttl_stream = -1)
-      AND ((cm.ttl_period = 86400 AND cm.date > sqlite_now_unix_micros() - 86400000000)
-        OR (cm.ttl_period = 604800 AND cm.date > sqlite_now_unix_micros() - 604800000000)
-        OR (cm.ttl_period = 2592000 AND cm.date > sqlite_now_unix_micros() - 2592000000000))
     ORDER BY cm.local_id
     LIMIT max(1, 0 - ?6)
 ), negative_day_candidates AS MATERIALIZED (
