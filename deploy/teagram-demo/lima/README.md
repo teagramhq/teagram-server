@@ -75,6 +75,10 @@ artifact:
 set -euo pipefail
 MAIN_SHA=$(git ls-remote https://github.com/teagramhq/teagram-server.git refs/heads/main | cut -f1)
 CI_RUN_ID=$(gh run list -R teagramhq/teagram-server --workflow ci.yml --branch main --commit "$MAIN_SHA" --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+if [[ ! $CI_RUN_ID =~ ^[0-9]+$ ]]; then
+  printf 'No successful main CI run found for %s; wait for CI on that commit to complete successfully before downloading its artifact.\n' "$MAIN_SHA" >&2
+  exit 1
+fi
 DIGEST_DIR=$(mktemp -d)
 gh run download "$CI_RUN_ID" -R teagramhq/teagram-server --name "demo-image-digest-$MAIN_SHA" \
   --dir "$DIGEST_DIR" &&

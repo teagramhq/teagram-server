@@ -908,12 +908,20 @@ required_bootstrap = [
     "demo-image-digest-<SHA>",
     "demo-image-digest.txt",
     "gh run download",
+    "wait for CI on that commit to complete successfully before downloading its artifact",
     "older bootstrap image",
     "first `Deploy demo.` fails",
 ]
 if any(value not in bootstrap for value in required_bootstrap):
     raise SystemExit("Lima first-start README must pin the current main image digest and explain the strict preflight")
 bootstrap_lines = bootstrap.splitlines()
+run_id_line = next((i for i, line in enumerate(bootstrap_lines) if line.startswith("CI_RUN_ID=")), -1)
+run_id_guard_line = "if [[ ! $CI_RUN_ID =~ ^[0-9]+$ ]]; then"
+run_id_guard_index = bootstrap_lines.index(run_id_guard_line) if run_id_guard_line in bootstrap_lines else -1
+wait_message_line = next(
+    (i for i, line in enumerate(bootstrap_lines) if "wait for CI on that commit" in line),
+    -1,
+)
 download_dir_line = "DIGEST_DIR=$(mktemp -d)"
 download_line = next(
     (i for i, line in enumerate(bootstrap_lines) if line.startswith("gh run download ")),
@@ -926,10 +934,19 @@ download_gate_index = bootstrap_lines.index(download_gate_line) if download_gate
 digest_print_index = bootstrap_lines.index(digest_print_line) if digest_print_line in bootstrap_lines else -1
 if (
     "set -euo pipefail" not in bootstrap_lines
-    or min(download_dir_index, download_line, download_gate_index, digest_print_index) < 0
+    or min(
+        run_id_line,
+        run_id_guard_index,
+        wait_message_line,
+        download_dir_index,
+        download_line,
+        download_gate_index,
+        digest_print_index,
+    ) < 0
+    or not (run_id_line < run_id_guard_index < wait_message_line < download_line)
     or not (download_dir_index < download_line < download_gate_index < digest_print_index)
 ):
-    raise SystemExit("Lima bootstrap download must use a fresh directory and print only after success")
+    raise SystemExit("Lima bootstrap must require a successful run ID and print only after a fresh download succeeds")
 bootstrap_reference = (
     "TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:<64-hex-digits-after-sha256-prefix>"
 )
