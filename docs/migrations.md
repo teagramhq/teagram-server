@@ -196,6 +196,19 @@ The lexemes are sensitive message-derived data. Their access, retention,
 erasure, and rollback boundaries are documented in the
 [message-search postings threat model](security.md#threat-model-private-message-search-postings).
 
+### SQLite global-search postings
+
+SQLite migration `20261207000003_search_global_postings.sql` adds owner-scoped
+message-token and channel-scoped post-token indexes for `SearchGlobalPage`.
+Database open builds them from existing rows in resumable batches of 500
+messages or posts per transaction before the store becomes available. Triggers
+maintain tokens for later inserts, text edits, and hard deletes. An application
+rollback leaves these additive tables and triggers in place; the older code
+ignores them while writes continue to maintain them. The lexemes are plaintext
+message-derived data in the encrypted SQLite database, with the same retention
+and access boundaries described in the
+[SQLite FTS5 threat model](security.md#sqlite-fts5-indexes).
+
 Browser acceptance binding evidence is an additive, unenrolled expansion.
 Its versioned read API, owner-only enrollment transaction, retention and rollback
 contract are documented in [browser-acceptance-binding-evidence.md](browser-acceptance-binding-evidence.md).

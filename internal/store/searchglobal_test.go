@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"slices"
@@ -125,7 +126,7 @@ func TestSearchEmailTokensMatchAcrossSearchEntryPoints(t *testing.T) {
 	}
 }
 
-func TestSearchGlobalPageStartsWithFTSMatchCandidates(t *testing.T) {
+func TestSearchGlobalPageStartsWithOwnerScopedPostingCandidates(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("TG_DIALECT") != "sqlite" {
 		t.Skip("requires TG_DIALECT=sqlite query plans")
@@ -134,7 +135,13 @@ func TestSearchGlobalPageStartsWithFTSMatchCandidates(t *testing.T) {
 	ctx := context.Background()
 	owner := mustUser(t, s, "+15551329971")
 	peer := mustUser(t, s, "+15551329972")
-	send(t, s, owner, peer, "rare global search token", 9971)
+	commonMessage := send(t, s, peer, owner, "common global search token", 9971)
+	for i := range 32 {
+		foreignOwner := mustUser(t, s, "+1555133"+fmt.Sprintf("%04d", i))
+		foreignPeer := mustUser(t, s, "+1555134"+fmt.Sprintf("%04d", i))
+		send(t, s, foreignPeer, foreignOwner, "common global search token", int64(10000+i))
+	}
+	rareMessage := send(t, s, peer, owner, "rare global search token", 9972)
 	querySource, err := os.ReadFile("sqlite/queries/SearchGlobalPage.sql")
 	if err != nil {
 		t.Fatalf("read SQLite global search query: %v", err)
@@ -143,20 +150,29 @@ func TestSearchGlobalPageStartsWithFTSMatchCandidates(t *testing.T) {
 	argumentNames := argument.FindAllStringSubmatch(string(querySource), -1)
 	query := argument.ReplaceAllString(string(querySource), "?")
 	values := map[string]any{
-		"owner_id": owner.ID, "query": "rare", "has_cursor": false,
+		"owner_id": owner.ID, "query": "common", "has_cursor": false,
 		"tie_lo": time.Unix(0, 0), "tie_hi": time.Unix(0, 0),
 		"offset_peer_type": int16(0), "offset_peer_id": int64(0), "offset_id": int64(0),
 		"channel_ids": []int64{}, "lim": int32(10),
 	}
-	for _, term := range []string{"rare", "absent"} {
+	for _, term := range []string{"common", "rare", "absent"} {
 		values["query"] = term
 		hits := searchGlobal(t, s, owner.ID, term, nil, 10)
 		wantHits := 0
-		if term == "rare" {
+		if term == "common" || term == "rare" {
 			wantHits = 1
 		}
 		if len(hits) != wantHits {
 			t.Fatalf("global search %q returned %d hits, want %d", term, len(hits), wantHits)
+		}
+		if wantHits == 1 {
+			wantID := commonMessage.LocalID
+			if term == "rare" {
+				wantID = rareMessage.LocalID
+			}
+			if hitID(hits[0]) != wantID {
+				t.Fatalf("global search %q returned message %d, want owner's message %d", term, hitID(hits[0]), wantID)
+			}
 		}
 		args := make([]any, len(argumentNames))
 		for i, match := range argumentNames {
@@ -182,18 +198,12 @@ func TestSearchGlobalPageStartsWithFTSMatchCandidates(t *testing.T) {
 		}
 		rows.Close()
 		plan := strings.Join(details, "\n")
-		for _, table := range []string{"messages_search_fts", "channel_messages_search_fts"} {
-			if !strings.Contains(plan, "SCAN "+table+" VIRTUAL TABLE INDEX") {
-				t.Fatalf("global search %q does not drive candidates from %s:\n%s", term, table, plan)
-			}
-		}
-		if !strings.Contains(plan, "SEARCH m USING INTEGER PRIMARY KEY (rowid=?)") ||
-			!strings.Contains(plan, "SEARCH cm USING INTEGER PRIMARY KEY (rowid=?)") {
-			t.Fatalf("global search %q does not join FTS candidates by rowid:\n%s", term, plan)
-		}
-		for _, detail := range details {
-			if strings.HasPrefix(detail, "SCAN m ") || strings.HasPrefix(detail, "SCAN cm ") {
-				t.Fatalf("global search %q scans message history before applying FTS:\n%s", term, plan)
+		for _, access := range []string{
+			"SEARCH p USING COVERING INDEX _sqlite_message_search_postings_owner_lexeme_idx (owner_id=? AND lexeme=?)",
+			"SEARCH p USING COVERING INDEX _sqlite_channel_message_search_postings_channel_lexeme_idx (channel_id=? AND lexeme=?)",
+		} {
+			if !strings.Contains(plan, access) {
+				t.Fatalf("global search %q does not use scoped posting lookup %q:\n%s", term, access, plan)
 			}
 		}
 	}

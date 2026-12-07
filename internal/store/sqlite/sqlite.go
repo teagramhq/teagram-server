@@ -1024,6 +1024,9 @@ func openWithMigrationsAndWriterGroup(ctx context.Context, path string, key []by
 	if err := backfillCustomEmojiMessageReferences(ctx, writer); err != nil {
 		return nil, closeWriterOnError(writer, err)
 	}
+	if err := backfillGlobalSearchPostings(ctx, writer); err != nil {
+		return nil, closeWriterOnError(writer, fmt.Errorf("sqlite: backfill global search postings: %w", err))
+	}
 	var serverAdminGuard bool
 	if err := writer.QueryRowContext(ctx, `
 		SELECT EXISTS (
@@ -1243,6 +1246,7 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		{"sqlite_least", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteLeast},
 		{"sqlite_unicode_lower", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnicodeLower},
 		{"sqlite_fts5_query", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteFTS5Query},
+		{"sqlite_search_terms_json", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteSearchTermsJSON},
 		{"sqlite_message_has_url", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteMessageHasURL},
 		{"sqlite_unescape_like", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnescapeLike},
 		{"sqlite_blob_byte", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobByte},
@@ -1281,6 +1285,31 @@ func sqliteFTS5Query(ctx sqlite3.Context, args ...sqlite3.Value) {
 		return
 	}
 	ctx.ResultText(strings.Join(terms, " AND "))
+}
+
+func sqliteSearchTermsJSON(ctx sqlite3.Context, args ...sqlite3.Value) {
+	var text string
+	if len(args) > 0 && args[0].Type() != sqlite3.NULL {
+		text = args[0].Text()
+	}
+	terms := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, token := range tokenizeSQLiteSearchText(text) {
+		if token.kind == sqliteSearchCompoundToken {
+			continue
+		}
+		if _, ok := seen[token.text]; ok {
+			continue
+		}
+		seen[token.text] = struct{}{}
+		terms = append(terms, token.text)
+	}
+	encoded, err := json.Marshal(terms)
+	if err != nil {
+		ctx.ResultError(fmt.Errorf("encode SQLite search terms: %w", err))
+		return
+	}
+	ctx.ResultText(string(encoded))
 }
 
 func sqliteGreatest(ctx sqlite3.Context, args ...sqlite3.Value) {

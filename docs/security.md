@@ -373,15 +373,24 @@ database only while the key remains unavailable. A process or operator with
 database access and the key can read the index and source rows, including data
 across owners; SQLite has no per-owner database grants for these tables.
 
+Global search also keeps one row per distinct normalized plaintext token for
+each message in `_sqlite_message_search_postings` and each channel post in
+`_sqlite_channel_message_search_postings`. Their B-tree indexes scope candidate
+lookups by owner or channel before matching query terms. These tables are in the
+same encrypted database and carry the same confidentiality and access risks as
+the FTS5 shadow tables. Text edits replace their tokens transactionally and
+hard deletes cascade to them; soft deletion and expiry hide rows from search
+but leave their tokens stored, as with FTS5.
+
 Search queries join FTS candidates back to source rows and apply the relevant
 owner, contact, channel-visibility, membership, history-floor, deletion, and
 expiry filters. The index is not an authorization boundary: a query or store
 defect could expose a term or source row across those scopes. Changes to source
-text, names, or titles and physical source deletes update the corresponding FTS
-terms transactionally. Soft deletion and expiry hide messages from search but
-do not remove their terms from the FTS index; those terms remain until the
-source row is physically deleted or its indexed text is replaced. Database and
-backup retention still apply after deletion.
+text, names, or titles and physical source deletes update the corresponding
+FTS terms transactionally. Soft deletion and expiry hide messages from search
+but do not remove their terms from the FTS index; those terms remain until the
+source row is physically deleted or its indexed text is replaced. Database
+and backup retention still apply after deletion.
 
 # Threat model: WebSocket failure diagnostics
 
