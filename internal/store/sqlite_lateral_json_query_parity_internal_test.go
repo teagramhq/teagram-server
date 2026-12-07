@@ -115,6 +115,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		Own                            []string
 		Channel                        []string
 		ChannelHistory                 []int64
+		ChannelByDateInvertedTTL       []int64
 		ChannelByDateAnchor            []int64
 		ChannelByDateAddOffsetMinusOne []int64
 		ChannelByDateAddOffsetPlusOne  []int64
@@ -245,6 +246,40 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read channel history by date: %v", err)
 		}
+		const invertedTTLChannelID = int64(900104)
+		if _, err := s.q.InsertChannel(ctx, db.InsertChannelParams{
+			ID: invertedTTLChannelID, Title: "inverted TTL date order parity", CreatorID: owner.ID, Megagroup: true,
+		}); err != nil {
+			t.Fatalf("insert inverted-TTL channel: %v", err)
+		}
+		if err := s.q.InsertChannelState(ctx, invertedTTLChannelID); err != nil {
+			t.Fatalf("insert inverted-TTL channel state: %v", err)
+		}
+		if err := s.q.InsertChannelParticipant(ctx, db.InsertChannelParticipantParams{
+			ChannelID: invertedTTLChannelID, UserID: owner.ID, Role: 2, JoinPts: 0, AvailableMinID: 0,
+		}); err != nil {
+			t.Fatalf("insert inverted-TTL channel participant: %v", err)
+		}
+		for _, localID := range []int64{1, 2} {
+			if err := s.q.InsertChannelMessage(ctx, db.InsertChannelMessageParams{
+				ChannelID: invertedTTLChannelID, LocalID: localID, FromID: owner.ID,
+				Message: fmt.Sprintf("inverted-TTL history row %d", localID),
+			}); err != nil {
+				t.Fatalf("insert inverted-TTL history row %d: %v", localID, err)
+			}
+		}
+		if err := setChannelHistoryParityRows(ctx, s, invertedTTLChannelID, owner.ID, 0, []channelHistoryParityRow{
+			{LocalID: 1, Date: now.Add(-30 * time.Minute), TTLPeriod: 86400, ExpiresAt: new(now.Add(23*time.Hour + 30*time.Minute))},
+			{LocalID: 2, Date: now.Add(-time.Hour), TTLPeriod: 86400, ExpiresAt: new(now.Add(23 * time.Hour))},
+		}); err != nil {
+			t.Fatalf("seed inverted-TTL date order: %v", err)
+		}
+		invertedTTLRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
+			ChannelID: invertedTTLChannelID, OwnerID: owner.ID, OffsetDate: now.Add(48 * time.Hour).Unix(), Lim: 10,
+		})
+		if err != nil {
+			t.Fatalf("read inverted-TTL channel history by date: %v", err)
+		}
 		dateOffset := now.Add(-36 * time.Hour).Unix()
 		byDateAnchorRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
 			ChannelID: channelID, OwnerID: owner.ID, OffsetDate: dateOffset, Lim: 10,
@@ -252,7 +287,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read channel history by date at anchor: %v", err)
 		}
-		byDateMinusOneRows, err := s.q.ChannelHistoryPageByDateNegative(ctx, db.ChannelHistoryPageByDateNegativeParams{
+		byDateMinusOneRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
 			ChannelID: channelID, OwnerID: owner.ID, OffsetDate: dateOffset, AddOffset: -1, Lim: 10,
 		})
 		if err != nil {
@@ -294,7 +329,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("seed negative-offset channel history: %v", err)
 		}
-		negativeOffsetRows, err := s.q.ChannelHistoryPageByDateNegative(ctx, db.ChannelHistoryPageByDateNegativeParams{
+		negativeOffsetRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
 			ChannelID: negativeOffsetChannelID, OwnerID: owner.ID, OffsetDate: now.Add(-6 * time.Hour).Unix(),
 			AddOffset: -2, Lim: 2,
 		})
@@ -349,7 +384,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read aged service history with positive offset: %v", err)
 		}
-		agedServiceNegativeRows, err := s.q.ChannelHistoryPageByDateNegative(ctx, db.ChannelHistoryPageByDateNegativeParams{
+		agedServiceNegativeRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
 			ChannelID: agedServiceChannelID, OwnerID: owner.ID, OffsetDate: agedServiceOffsetDate, AddOffset: -2, Lim: 10,
 		})
 		if err != nil {
@@ -395,6 +430,9 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		for _, row := range byDateRows {
 			result.ChannelHistory = append(result.ChannelHistory, row.LocalID)
 		}
+		for _, row := range invertedTTLRows {
+			result.ChannelByDateInvertedTTL = append(result.ChannelByDateInvertedTTL, row.LocalID)
+		}
 		for _, row := range byDateAnchorRows {
 			result.ChannelByDateAnchor = append(result.ChannelByDateAnchor, row.LocalID)
 		}
@@ -437,6 +475,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		},
 		Own: []string{"1:1"}, Channel: []string{"1:1"},
 		ChannelHistory:                 []int64{6, 4, 3},
+		ChannelByDateInvertedTTL:       []int64{1},
 		ChannelByDateAddOffsetMinusOne: []int64{4, 3},
 		ChannelByDateNegativeOffset:    []int64{5, 4},
 		AgedServicePositiveOffset:      []int64{1},

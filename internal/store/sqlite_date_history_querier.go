@@ -3,11 +3,21 @@ package store
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"errors"
 
 	"github.com/teagramhq/teagram-server/internal/store/db"
 	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
 )
+
+//go:embed sqlite/queries_only/ChannelHistoryPageByDateCursor.sql
+var channelHistoryPageByDateCursorSQL string
+
+//go:embed sqlite/queries_only/ChannelHistoryPageByDatePositive.sql
+var channelHistoryPageByDatePositiveSQL string
+
+//go:embed sqlite/queries_only/ChannelHistoryPageByDateNegative.sql
+var channelHistoryPageByDateNegativeSQL string
 
 type sqliteDateHistoryQuerier struct {
 	Querier
@@ -26,94 +36,74 @@ func (q *sqliteDateHistoryQuerier) SQLiteFileIDCeiling(ctx context.Context) (int
 func (q *sqliteDateHistoryQuerier) ChannelHistoryPageByDate(
 	ctx context.Context,
 	arg db.ChannelHistoryPageByDateParams,
-) ([]db.ChannelHistoryPageByDateRow, error) {
-	cursor, err := q.queries.ChannelHistoryPageByDateCursor(ctx, dbsqlite.ChannelHistoryPageByDateCursorParams{
-		ChannelID:  arg.ChannelID,
-		OwnerID:    arg.OwnerID,
-		OffsetDate: arg.OffsetDate,
-	})
-	if errors.Is(err, sql.ErrNoRows) {
-		return []db.ChannelHistoryPageByDateRow{}, nil
+) (result []db.ChannelHistoryPageByDateRow, err error) {
+	var cursorLocalID, cursorDate, tailLocalID, cursorNow int64
+	if err := q.queries.QueryRowContext(ctx, channelHistoryPageByDateCursorSQL,
+		arg.ChannelID, arg.OwnerID, arg.OffsetDate,
+	).Scan(&cursorLocalID, &cursorDate, &tailLocalID, &cursorNow); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return []db.ChannelHistoryPageByDateRow{}, nil
+		}
+		return nil, normalizeSQLiteQueryError(err)
 	}
+	querySQL := channelHistoryPageByDatePositiveSQL
+	queryArgs := []any{
+		arg.MaxID, arg.MinID, arg.ChannelID, arg.OwnerID, arg.OffsetDate,
+		arg.AddOffset, arg.Lim, cursorLocalID, cursorDate, cursorNow,
+	}
+	if arg.AddOffset < 0 {
+		querySQL = channelHistoryPageByDateNegativeSQL
+		queryArgs = []any{
+			arg.MaxID, arg.MinID, cursorLocalID, cursorDate, cursorNow, tailLocalID,
+			arg.ChannelID, arg.OwnerID, arg.OffsetDate, arg.AddOffset, arg.Lim,
+		}
+	}
+	rows, err := q.queries.QueryContext(ctx, querySQL, queryArgs...)
 	if err != nil {
 		return nil, normalizeSQLiteQueryError(err)
 	}
-	cursorDate, err := sqliteConvert[int64](cursor.CursorDate)
-	if err != nil {
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			normalizedCloseErr := normalizeSQLiteQueryError(closeErr)
+			if err != nil {
+				err = errors.Join(err, normalizedCloseErr)
+				return
+			}
+			result = nil
+			err = normalizedCloseErr
+		}
+	}()
+	var pageRows []dbsqlite.ChannelHistoryPageByDateRow
+	for rows.Next() {
+		var row dbsqlite.ChannelHistoryPageByDateRow
+		if err := rows.Scan(
+			&row.ChannelID,
+			&row.LocalID,
+			&row.FromID,
+			&row.Date,
+			&row.Message,
+			&row.EditDate,
+			&row.Deleted,
+			&row.RandomID,
+			&row.GroupedID,
+			&row.FileID,
+			&row.StickerDocumentID,
+			&row.ReplyToMsgID,
+			&row.ActionType,
+			&row.TtlPeriod,
+			&row.PostAuthor,
+			&row.Entities,
+		); err != nil {
+			return nil, normalizeSQLiteQueryError(err)
+		}
+		pageRows = append(pageRows, row)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, normalizeSQLiteQueryError(err)
 	}
-	cursorNow, err := sqliteConvert[int64](cursor.CursorNow)
-	if err != nil {
-		return nil, normalizeSQLiteQueryError(err)
+	converted, convertErr := sqliteConvert[[]db.ChannelHistoryPageByDateRow](pageRows)
+	if convertErr != nil {
+		return nil, normalizeSQLiteQueryError(convertErr)
 	}
-	sqliteArg := dbsqlite.ChannelHistoryPageByDateParams{
-		MaxID:         arg.MaxID,
-		MinID:         arg.MinID,
-		CursorLocalID: cursor.CursorLocalID,
-		CursorDate:    cursorDate,
-		CursorNow:     cursorNow,
-		ChannelID:     arg.ChannelID,
-		OwnerID:       arg.OwnerID,
-		OffsetDate:    arg.OffsetDate,
-		AddOffset:     arg.AddOffset,
-		Lim:           arg.Lim,
-	}
-
-	rows, err := q.queries.ChannelHistoryPageByDate(ctx, sqliteArg)
-	if err != nil {
-		return nil, normalizeSQLiteQueryError(err)
-	}
-	result, err := sqliteConvert[[]db.ChannelHistoryPageByDateRow](rows)
-	if err != nil {
-		return nil, normalizeSQLiteQueryError(err)
-	}
-	return result, nil
-}
-
-func (q *sqliteDateHistoryQuerier) ChannelHistoryPageByDateNegative(
-	ctx context.Context,
-	arg db.ChannelHistoryPageByDateNegativeParams,
-) ([]db.ChannelHistoryPageByDateNegativeRow, error) {
-	cursor, err := q.queries.ChannelHistoryPageByDateCursor(ctx, dbsqlite.ChannelHistoryPageByDateCursorParams{
-		ChannelID:  arg.ChannelID,
-		OwnerID:    arg.OwnerID,
-		OffsetDate: arg.OffsetDate,
-	})
-	if errors.Is(err, sql.ErrNoRows) {
-		return []db.ChannelHistoryPageByDateNegativeRow{}, nil
-	}
-	if err != nil {
-		return nil, normalizeSQLiteQueryError(err)
-	}
-	cursorDate, err := sqliteConvert[int64](cursor.CursorDate)
-	if err != nil {
-		return nil, normalizeSQLiteQueryError(err)
-	}
-	cursorNow, err := sqliteConvert[int64](cursor.CursorNow)
-	if err != nil {
-		return nil, normalizeSQLiteQueryError(err)
-	}
-	sqliteArg := dbsqlite.ChannelHistoryPageByDateNegativeParams{
-		MaxID:         arg.MaxID,
-		MinID:         arg.MinID,
-		CursorLocalID: cursor.CursorLocalID,
-		CursorDate:    cursorDate,
-		TailLocalID:   cursor.TailLocalID,
-		CursorNow:     cursorNow,
-		ChannelID:     arg.ChannelID,
-		OwnerID:       arg.OwnerID,
-		OffsetDate:    arg.OffsetDate,
-		AddOffset:     arg.AddOffset,
-		Lim:           arg.Lim,
-	}
-
-	rows, err := q.queries.ChannelHistoryPageByDateNegative(ctx, sqliteArg)
-	if err != nil {
-		return nil, normalizeSQLiteQueryError(err)
-	}
-	result, err := sqliteConvert[[]db.ChannelHistoryPageByDateNegativeRow](rows)
-	if err != nil {
-		return nil, normalizeSQLiteQueryError(err)
-	}
-	return result, nil
+	return converted, nil
 }

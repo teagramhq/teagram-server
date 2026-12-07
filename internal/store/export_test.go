@@ -716,6 +716,13 @@ func SetAssemblyClaimUnlockHook(s *Store, fn func(context.Context, DBTX, int64) 
 	s.assemblyClaimUnlockHook = fn
 }
 
+// UnlockAssemblyClaimForTest releases an assembly claim with the store's
+// configured locker so unlock-hook tests can delegate after their injected
+// behavior has run.
+func UnlockAssemblyClaimForTest(ctx context.Context, s *Store, conn DBTX, key int64) (bool, error) {
+	return s.lockerForUse().SessionUnlock(ctx, conn, key)
+}
+
 // SetAssemblyClaimDiscardHook installs a test seam that runs immediately
 // before an assembly claim connection is hijacked and closed.
 func SetAssemblyClaimDiscardHook(s *Store, fn func()) { s.assemblyClaimDiscardHook = fn }

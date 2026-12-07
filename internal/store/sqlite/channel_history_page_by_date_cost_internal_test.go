@@ -8,13 +8,13 @@ import (
 	"testing"
 )
 
-//go:embed queries/ChannelHistoryPageByDate.sql
+//go:embed queries_only/ChannelHistoryPageByDatePositive.sql
 var channelHistoryPageByDateSQL string
 
-//go:embed queries/ChannelHistoryPageByDateNegative.sql
+//go:embed queries_only/ChannelHistoryPageByDateNegative.sql
 var channelHistoryPageByDateNegativeSQL string
 
-//go:embed queries/ChannelHistoryPageByDateCursor.sql
+//go:embed queries_only/ChannelHistoryPageByDateCursor.sql
 var channelHistoryPageByDateCursorSQL string
 
 var sqlcArgPattern = regexp.MustCompile(`sqlc\.arg\(([a-z_]+)\)`)
@@ -62,6 +62,36 @@ func TestChannelHistoryPageByDateUsesBoundedStreamSeeksAtHistorySizes(t *testing
 			t.Fatalf("analyze channel history after %d rows: %v", lastID, err)
 		}
 	}
+	seedLiveTTLWindow := func(firstID int64) {
+		t.Helper()
+		var now int64
+		if err := store.QueryRowContext(ctx, `SELECT sqlite_now_unix_micros()`).Scan(&now); err != nil {
+			t.Fatalf("read SQLite clock for live TTL fixture: %v", err)
+		}
+		localID := firstID
+		for _, ttl := range []int64{86400, 604800, 2592000} {
+			for _, ageFraction := range []int64{4, 2} {
+				date := now - ttl*1000000/ageFraction
+				if _, err := store.ExecContext(ctx, `
+					INSERT INTO channel_messages (channel_id, local_id, from_id, date, message)
+					VALUES (1, ?1, 1, ?2, 'live TTL page cost fixture')
+				`, localID, date); err != nil {
+					t.Fatalf("seed live TTL row %d: %v", localID, err)
+				}
+				if _, err := store.ExecContext(ctx, `
+					UPDATE channel_messages
+				SET ttl_period = ?1, expires_at = date + ?1 * 1000000
+				WHERE channel_id = 1 AND local_id = ?2
+				`, ttl, localID); err != nil {
+					t.Fatalf("set live TTL window for row %d: %v", localID, err)
+				}
+				localID++
+			}
+		}
+		if _, err := store.ExecContext(ctx, `ANALYZE channel_messages`); err != nil {
+			t.Fatalf("analyze channel history after live TTL rows: %v", err)
+		}
+	}
 
 	runExplain := func(querySQL string, historySize, addOffset int64) string {
 		t.Helper()
@@ -72,11 +102,33 @@ func TestChannelHistoryPageByDateUsesBoundedStreamSeeksAtHistorySizes(t *testing
 			"tail_local_id": historySize,
 		}
 		var args []any
-		query := sqlcArgPattern.ReplaceAllStringFunc(querySQL, func(arg string) string {
-			name := sqlcArgPattern.FindStringSubmatch(arg)[1]
-			args = append(args, argsByName[name])
-			return "?"
-		})
+		query := querySQL
+		switch querySQL {
+		case channelHistoryPageByDateCursorSQL:
+			args = []any{int64(1), int64(1), baseDate + historySize/2}
+		case channelHistoryPageByDateSQL:
+			args = []any{
+				int64(0), int64(0), int64(1), int64(1), baseDate + historySize/2,
+				addOffset, int64(10), historySize / 2,
+				(baseDate + historySize/2) * 1000000, int64(0),
+			}
+		case channelHistoryPageByDateNegativeSQL:
+			var cursorNow int64
+			if err := store.QueryRowContext(ctx, `SELECT sqlite_now_unix_micros()`).Scan(&cursorNow); err != nil {
+				t.Fatalf("read SQLite clock for negative page plan: %v", err)
+			}
+			args = []any{
+				int64(0), int64(0), historySize / 2,
+				(baseDate + historySize/2) * 1000000, historySize, cursorNow,
+				int64(1), int64(1), baseDate + historySize/2, addOffset, int64(10),
+			}
+		default:
+			query = sqlcArgPattern.ReplaceAllStringFunc(querySQL, func(arg string) string {
+				name := sqlcArgPattern.FindStringSubmatch(arg)[1]
+				args = append(args, argsByName[name])
+				return "?"
+			})
+		}
 		rows, err := store.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
 		if err != nil {
 			t.Fatalf("explain %d-row channel page with add_offset %d: %v", historySize, addOffset, err)
@@ -175,18 +227,22 @@ func TestChannelHistoryPageByDateUsesBoundedStreamSeeksAtHistorySizes(t *testing
 	}
 	assertBoundedCursorPlan := func(historySize int64, plan string) {
 		t.Helper()
+		if strings.Count(channelHistoryPageByDateCursorSQL, "ORDER BY cm.date DESC, cm.local_id DESC") != 3 ||
+			strings.Contains(channelHistoryPageByDateCursorSQL, "max(candidate.local_id)") {
+			t.Fatalf("date cursor must use one date-ordered LIMIT seek per expiring stream")
+		}
 		for line := range strings.SplitSeq(plan, "\n") {
 			line = strings.TrimSpace(line)
 			if strings.HasPrefix(line, "SCAN cm") || strings.HasPrefix(line, "SCAN candidate") {
 				t.Fatalf("%d-row date cursor scans channel history instead of bounded stream seeks:\n%s", historySize, plan)
 			}
 		}
-		if strings.Count(plan, "SEARCH cm USING INDEX channel_messages_history_date_idx (channel_id=? AND ttl_period=? AND date>?") < 4 ||
-			strings.Count(plan, "SEARCH candidate USING INDEX channel_messages_history_date_idx (channel_id=? AND ttl_period=? AND date>?") < 3 ||
+		if strings.Count(plan, "SEARCH cm USING INDEX channel_messages_history_date_idx (channel_id=? AND ttl_period=? AND date>?") < 7 ||
+			strings.Contains(plan, "SEARCH candidate USING INDEX channel_messages_history_date_idx") ||
 			!strings.Contains(plan, "SEARCH cm USING INDEX channel_messages_history_ttl_service_date_idx") ||
 			strings.Count(plan, "SEARCH cm USING INDEX channel_messages_history_ttl_local_idx (channel_id=? AND ttl_period=? AND local_id>?)") > 1 ||
 			!strings.Contains(plan, "SEARCH cm USING INDEX channel_messages_history_ttl_service_local_idx") {
-			t.Fatalf("%d-row date cursor plan does not bound TTL tail seeks by their visibility windows (anchor date seeks=%d, tail date seeks=%d, local seeks=%d, service local=%t):\n%s", historySize, strings.Count(plan, "SEARCH cm USING INDEX channel_messages_history_date_idx (channel_id=? AND ttl_period=? AND date>"), strings.Count(plan, "SEARCH candidate USING INDEX channel_messages_history_date_idx (channel_id=? AND ttl_period=? AND date>?"), strings.Count(plan, "SEARCH cm USING INDEX channel_messages_history_ttl_local_idx (channel_id=? AND ttl_period=? AND local_id>?)"), strings.Contains(plan, "SEARCH cm USING INDEX channel_messages_history_ttl_service_local_idx"), plan)
+			t.Fatalf("%d-row date cursor plan does not bound TTL tail seeks by their visibility windows (date-index seeks=%d, candidate date seek=%t, local seeks=%d, service local=%t):\n%s", historySize, strings.Count(plan, "SEARCH cm USING INDEX channel_messages_history_date_idx (channel_id=? AND ttl_period=? AND date>"), strings.Contains(plan, "SEARCH candidate USING INDEX channel_messages_history_date_idx"), strings.Count(plan, "SEARCH cm USING INDEX channel_messages_history_ttl_local_idx (channel_id=? AND ttl_period=? AND local_id>?)"), strings.Contains(plan, "SEARCH cm USING INDEX channel_messages_history_ttl_service_local_idx"), plan)
 		}
 		primaryKeyTailRangeSeeks := 0
 		planLines := strings.Split(plan, "\n")
@@ -203,13 +259,14 @@ func TestChannelHistoryPageByDateUsesBoundedStreamSeeksAtHistorySizes(t *testing
 		}
 	}
 	seedRange(1, smallHistory)
+	seedLiveTTLWindow(smallHistory + 1)
 	cursorPlan := runExplain(channelHistoryPageByDateCursorSQL, smallHistory, 0)
 	assertBoundedCursorPlan(smallHistory, cursorPlan)
 	for _, path := range paths {
 		plan := runExplain(path.query, smallHistory, path.offset)
 		assertBoundedPlan(smallHistory, path, plan)
 	}
-	seedRange(smallHistory+1, largeHistory)
+	seedRange(smallHistory+7, largeHistory)
 	cursorPlan = runExplain(channelHistoryPageByDateCursorSQL, largeHistory, 0)
 	assertBoundedCursorPlan(largeHistory, cursorPlan)
 	for _, path := range paths {

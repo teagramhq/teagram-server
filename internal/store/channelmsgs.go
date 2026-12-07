@@ -1495,40 +1495,21 @@ func (s *Store) ChannelHistoryWithOffset(
 	var msgs []ChannelMessage
 	switch {
 	case offsetID == 0 && offsetDate != 0:
-		if addOffset < 0 {
-			rows, e := qtx.ChannelHistoryPageByDateNegative(ctx, db.ChannelHistoryPageByDateNegativeParams{
-				ChannelID:  channelID,
-				OwnerID:    ownerID,
-				OffsetDate: offsetDate,
-				AddOffset:  addOffset,
-				MaxID:      maxID,
-				MinID:      minID,
-				Lim:        int32(limit), //nolint:gosec // limit is validated and capped by the API
-			})
-			if e != nil {
-				return nil, 0, fmt.Errorf("channel history page: %w", e)
-			}
-			msgs = make([]ChannelMessage, len(rows))
-			for i, row := range rows {
-				msgs[i] = channelMessageFromFields(channelMsgFields(row))
-			}
-		} else {
-			rows, e := qtx.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
-				ChannelID:  channelID,
-				OwnerID:    ownerID,
-				OffsetDate: offsetDate,
-				AddOffset:  addOffset,
-				MaxID:      maxID,
-				MinID:      minID,
-				Lim:        int32(limit), //nolint:gosec // limit is validated and capped by the API
-			})
-			if e != nil {
-				return nil, 0, fmt.Errorf("channel history page: %w", e)
-			}
-			msgs = make([]ChannelMessage, len(rows))
-			for i, row := range rows {
-				msgs[i] = channelMessageFromFields(channelMsgFields(row))
-			}
+		rows, e := qtx.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
+			ChannelID:  channelID,
+			OwnerID:    ownerID,
+			OffsetDate: offsetDate,
+			AddOffset:  addOffset,
+			MaxID:      maxID,
+			MinID:      minID,
+			Lim:        int32(limit), //nolint:gosec // limit is validated and capped by the API
+		})
+		if e != nil {
+			return nil, 0, fmt.Errorf("channel history page: %w", e)
+		}
+		msgs = make([]ChannelMessage, len(rows))
+		for i, row := range rows {
+			msgs[i] = channelMessageFromFields(channelMsgFields(row))
 		}
 	case offsetID > 0 && addOffset < 0 && countRow.ExpiredBacklogLarger:
 		rows, e := qtx.ChannelHistoryPageAroundUnexpired(ctx, db.ChannelHistoryPageAroundUnexpiredParams{

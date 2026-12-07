@@ -1294,28 +1294,6 @@ func (q *sqliteQuerier) ChannelHistoryPageByDate(ctx context.Context, arg db.Cha
 	return convertedResult, nil
 }
 
-func (q *sqliteQuerier) ChannelHistoryPageByDateNegative(ctx context.Context, arg db.ChannelHistoryPageByDateNegativeParams) ([]db.ChannelHistoryPageByDateNegativeRow, error) {
-	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelHistoryPageByDateNegativeParams](arg)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero []db.ChannelHistoryPageByDateNegativeRow
-		return zero, err
-	}
-	sqliteResult, err := q.queries.ChannelHistoryPageByDateNegative(ctx, sqliteArg0)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero []db.ChannelHistoryPageByDateNegativeRow
-		return zero, err
-	}
-	convertedResult, err := sqliteConvert[[]db.ChannelHistoryPageByDateNegativeRow](sqliteResult)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero []db.ChannelHistoryPageByDateNegativeRow
-		return zero, err
-	}
-	return convertedResult, nil
-}
-
 func (q *sqliteQuerier) ChannelHistoryPageUnexpired(ctx context.Context, arg db.ChannelHistoryPageUnexpiredParams) ([]db.ChannelHistoryPageUnexpiredRow, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelHistoryPageUnexpiredParams](arg)
 	if err != nil {
