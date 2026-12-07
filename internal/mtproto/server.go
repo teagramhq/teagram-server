@@ -1863,11 +1863,11 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			s.logAuthKeyNotFound(authKeyLookupMiss, authKeyID, clientAddr)
 			continue
 		}
-		key := resolved.Key
-		authorizationKeyID := resolved.AuthorizationKeyID
-		userID := resolved.UserID
-		provisional := resolved.Provisional
-		pendingLogin := resolved.Pending
+		key := resolved.key
+		authorizationKeyID := resolved.authorizationKeyID
+		userID := resolved.userID
+		provisional := resolved.provisional
+		pendingLogin := resolved.pending
 		failureStage = "validate_auth_key_id"
 		if key.ID != authKeyID {
 			return errors.New("auth key ID mismatch")
@@ -1882,7 +1882,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				return err
 			}
 		}
-		conn.setKeyWithIdentity(key, authorizationKeyID, resolved.Temporary)
+		conn.setKeyWithIdentity(resolved)
 		conn.observeAuthorizationOwner(userID)
 		// Stop delivering updates under the old identity before dispatching a
 		// frame whose key now resolves to a different user (including no user).
@@ -1985,7 +1985,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				// under this key, so the connection is valid for this frame.
 				chargeUser = userID
 			} else {
-				chargeUser = updated.UserID
+				chargeUser = updated.userID
 			}
 		}
 		if !hold.charge(authorizationKeyID, chargeUser) {

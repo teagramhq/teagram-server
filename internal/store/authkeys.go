@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gotd/td/crypto"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
@@ -217,6 +218,12 @@ func (s *Store) FrameAuthKeyByID(ctx context.Context, id int64, pendingLifetime 
 	value, err := s.cipher.Open(row.KeyValue)
 	if err != nil {
 		return FrameAuthKey{}, false, fmt.Errorf("decrypt frame auth key %d: %w", row.KeyID, err)
+	}
+	if len(value) != len(crypto.Key{}) {
+		return FrameAuthKey{}, false, fmt.Errorf("frame auth key %d: stored value is %d bytes, want %d", row.KeyID, len(value), len(crypto.Key{}))
+	}
+	if !row.Temporary && row.AuthorizationID != row.KeyID {
+		return FrameAuthKey{}, false, fmt.Errorf("frame auth key %d: permanent authorization id %d does not match key id", row.KeyID, row.AuthorizationID)
 	}
 	var userID, pendingUserID int64
 	if row.UserID != nil {

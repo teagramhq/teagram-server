@@ -117,6 +117,120 @@ func TestTemporaryAuthKeyFrameLookupAndExpiry(t *testing.T) {
 	}
 }
 
+func TestSQLiteTemporaryAuthKeyFrameLookupAndLifetime(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+t.TempDir()+"/temporary-auth-keys.db", pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+	sqliteStore, ok := s.pool.(*sqlitePool)
+	if !ok {
+		t.Fatal("opened SQLite store has an unexpected pool type")
+	}
+	db := sqliteStore.db
+
+	user, err := s.CreateUser(ctx, "+15551234568")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	const permanentID int64 = 0x112233445566778
+	const unlinkedID int64 = 0x223344556677889
+	const expiredID int64 = 0x334455667788990
+	const cappedID int64 = 0x445566778899001
+	const malformedID int64 = 0x667788990011223
+	permanentValue := bytes.Repeat([]byte{0x5a}, 256)
+	temporaryValue := bytes.Repeat([]byte{0xa5}, 256)
+	if err := s.SaveAuthKey(ctx, permanentID, permanentValue); err != nil {
+		t.Fatalf("save permanent key: %v", err)
+	}
+	if err := s.BindAuthKeyUser(ctx, permanentID, user.ID); err != nil {
+		t.Fatalf("bind permanent key: %v", err)
+	}
+	if err := s.SaveTemporaryAuthKey(ctx, unlinkedID, temporaryValue, 3600); err != nil {
+		t.Fatalf("save unlinked temporary key: %v", err)
+	}
+	unlinked, ok, err := s.FrameAuthKeyByID(ctx, unlinkedID, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("resolve unlinked temporary key: ok=%v err=%v", ok, err)
+	}
+	if unlinked.ID != unlinkedID || unlinked.AuthorizationID != unlinkedID || unlinked.UserID != 0 || !unlinked.Temporary {
+		t.Fatalf("unlinked temporary identity = %+v, want its own unbound temporary identity", unlinked)
+	}
+	if !bytes.Equal(unlinked.Value, temporaryValue) {
+		t.Fatal("unlinked temporary lookup returned different key material")
+	}
+	var shortLifetimeMicros int64
+	if err := db.QueryRowContext(ctx,
+		`SELECT expires_at - created_at FROM temporary_auth_keys WHERE id = ?1`, unlinkedID,
+	).Scan(&shortLifetimeMicros); err != nil {
+		t.Fatalf("read short temporary lifetime: %v", err)
+	}
+	wantShortLifetimeMicros := time.Hour.Microseconds()
+	if shortLifetimeMicros < wantShortLifetimeMicros-time.Second.Microseconds() || shortLifetimeMicros > wantShortLifetimeMicros+time.Second.Microseconds() {
+		t.Fatalf("short temporary lifetime = %dµs, want approximately %dµs", shortLifetimeMicros, wantShortLifetimeMicros)
+	}
+
+	if err := s.SaveTemporaryAuthKey(ctx, expiredID, temporaryValue, 1); err != nil {
+		t.Fatalf("save expiring key: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE temporary_auth_keys SET expires_at = 0 WHERE id = ?1`, expiredID); err != nil {
+		t.Fatalf("expire temporary key: %v", err)
+	}
+	if _, ok, err := s.FrameAuthKeyByID(ctx, expiredID, time.Minute); err != nil || ok {
+		t.Fatalf("expired temporary lookup: ok=%v err=%v, want miss", ok, err)
+	}
+
+	const linkedID int64 = 0x556677889900112
+	if err := s.SaveTemporaryAuthKey(ctx, linkedID, temporaryValue, 3600); err != nil {
+		t.Fatalf("save linked temporary key: %v", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE temporary_auth_keys SET permanent_auth_key_id = ?1 WHERE id = ?2`, permanentID, linkedID,
+	); err != nil {
+		t.Fatalf("link temporary key: %v", err)
+	}
+	linked, ok, err := s.FrameAuthKeyByID(ctx, linkedID, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("resolve linked temporary key: ok=%v err=%v", ok, err)
+	}
+	if linked.ID != linkedID || linked.AuthorizationID != permanentID || linked.UserID != user.ID || !linked.Temporary {
+		t.Fatalf("linked temporary identity = %+v, want cipher id %d, permanent id %d, user %d, temporary", linked, linkedID, permanentID, user.ID)
+	}
+	if err := s.SaveTemporaryAuthKey(ctx, malformedID, temporaryValue, 3600); err != nil {
+		t.Fatalf("save malformed-value key: %v", err)
+	}
+	malformedValue, err := s.cipher.Seal([]byte("short"))
+	if err != nil {
+		t.Fatalf("encrypt malformed key value: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE temporary_auth_keys SET key_value = ?1 WHERE id = ?2`, malformedValue, malformedID); err != nil {
+		t.Fatalf("store malformed key value: %v", err)
+	}
+	if _, ok, err := s.FrameAuthKeyByID(ctx, malformedID, time.Minute); err == nil || ok {
+		t.Fatalf("malformed frame key lookup: ok=%v err=%v, want validation error", ok, err)
+	}
+
+	if err := s.SaveTemporaryAuthKey(ctx, cappedID, temporaryValue, 100000); err != nil {
+		t.Fatalf("save capped-lifetime key: %v", err)
+	}
+	var cappedLifetimeMicros int64
+	if err := db.QueryRowContext(ctx,
+		`SELECT expires_at - created_at FROM temporary_auth_keys WHERE id = ?1`, cappedID,
+	).Scan(&cappedLifetimeMicros); err != nil {
+		t.Fatalf("read capped temporary lifetime: %v", err)
+	}
+	wantCappedLifetimeMicros := (24 * time.Hour).Microseconds()
+	if cappedLifetimeMicros < wantCappedLifetimeMicros-time.Second.Microseconds() || cappedLifetimeMicros > wantCappedLifetimeMicros+time.Second.Microseconds() {
+		t.Fatalf("capped temporary lifetime = %dµs, want approximately %dµs", cappedLifetimeMicros, wantCappedLifetimeMicros)
+	}
+}
+
 func TestSaveTemporaryAuthKeyRejectsNonPositiveLifetimeWithoutWriting(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses PostgreSQL store queries")
 	t.Parallel()

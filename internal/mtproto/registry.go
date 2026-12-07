@@ -22,13 +22,49 @@ type PendingLogin struct {
 // AuthKeyResolution keeps cipher material separate from the permanent key
 // whose authorization governs the frame.
 type AuthKeyResolution struct {
-	Key                crypto.AuthKey
-	AuthorizationKeyID [8]byte
-	UserID             int64
-	Provisional        bool
-	Pending            PendingLogin
-	Temporary          bool
+	key                crypto.AuthKey
+	authorizationKeyID [8]byte
+	userID             int64
+	provisional        bool
+	pending            PendingLogin
+	temporary          bool
 }
+
+// NewPermanentAuthKeyResolution builds a resolution whose cipher and
+// authorization identities are the same permanent key.
+func NewPermanentAuthKeyResolution(key crypto.AuthKey, userID int64, provisional bool, pending PendingLogin) AuthKeyResolution {
+	return AuthKeyResolution{
+		key: key, authorizationKeyID: key.ID, userID: userID,
+		provisional: provisional, pending: pending,
+	}
+}
+
+// NewTemporaryAuthKeyResolution builds a resolution whose authorization
+// identity is supplied by the temporary-key lookup that resolved its parent.
+func NewTemporaryAuthKeyResolution(key crypto.AuthKey, authorizationKeyID int64, userID int64, provisional bool, pending PendingLogin) AuthKeyResolution {
+	return AuthKeyResolution{
+		key: key, authorizationKeyID: authKeyIDFromInt64(authorizationKeyID), userID: userID,
+		provisional: provisional, pending: pending, temporary: true,
+	}
+}
+
+// Key returns the key material used to decrypt the frame.
+func (r AuthKeyResolution) Key() crypto.AuthKey { return r.key }
+
+// AuthorizationKeyID returns the permanent key identity that owns the frame.
+func (r AuthKeyResolution) AuthorizationKeyID() [8]byte { return r.authorizationKeyID }
+
+// UserID returns the user bound to the permanent authorization key.
+func (r AuthKeyResolution) UserID() int64 { return r.userID }
+
+// Provisional reports whether the authorization is in a provisional state.
+func (r AuthKeyResolution) Provisional() bool { return r.provisional }
+
+// Pending returns the pending two-factor login lease for the authorization.
+func (r AuthKeyResolution) Pending() PendingLogin { return r.pending }
+
+// Temporary reports whether the frame was decrypted with a temporary key.
+func (r AuthKeyResolution) Temporary() bool { return r.temporary }
 
 // AuthKeyResolver optionally resolves temporary keys and their permanent
 // authorization in the same lookup. Stores without temporary keys keep using
@@ -84,10 +120,7 @@ func resolveAuthKey(ctx context.Context, keys AuthKeyStore, id [8]byte, pendingL
 	if err != nil || !found {
 		return AuthKeyResolution{}, found, err
 	}
-	return AuthKeyResolution{
-		Key: key, AuthorizationKeyID: key.ID, UserID: userID,
-		Provisional: provisional, Pending: pending,
-	}, true, nil
+	return NewPermanentAuthKeyResolution(key, userID, provisional, pending), true, nil
 }
 
 // memoryAuthKeyStore is an in-memory AuthKeyStore for tests and single-process
@@ -132,7 +165,7 @@ func (s *memoryAuthKeyStore) Save(_ context.Context, key crypto.AuthKey) error {
 // user bindings, so userID is always 0 and provisional is always false.
 func (s *memoryAuthKeyStore) Get(ctx context.Context, id [8]byte, pendingLifetime time.Duration) (crypto.AuthKey, int64, bool, PendingLogin, bool, error) {
 	resolved, ok, err := s.Resolve(ctx, id, pendingLifetime)
-	return resolved.Key, resolved.UserID, resolved.Provisional, resolved.Pending, ok, err
+	return resolved.key, resolved.userID, resolved.provisional, resolved.pending, ok, err
 }
 
 func (s *memoryAuthKeyStore) SaveTemporary(ctx context.Context, key crypto.AuthKey, expiresIn int32) error {
@@ -166,17 +199,16 @@ func (s *memoryAuthKeyStore) Resolve(_ context.Context, id [8]byte, _ time.Durat
 				return AuthKeyResolution{}, false, nil
 			}
 		}
-		return AuthKeyResolution{
-			Key: temporary.key, AuthorizationKeyID: temporary.authorizationID,
-			UserID: temporary.userID, Provisional: temporary.provisional,
-			Pending: temporary.pending, Temporary: true,
-		}, true, nil
+		return NewTemporaryAuthKeyResolution(
+			temporary.key, AuthKeyIDInt64(temporary.authorizationID), temporary.userID,
+			temporary.provisional, temporary.pending,
+		), true, nil
 	}
 	key, ok := s.keys[id]
 	if !ok {
 		return AuthKeyResolution{}, false, nil
 	}
-	return AuthKeyResolution{Key: key, AuthorizationKeyID: key.ID}, true, nil
+	return NewPermanentAuthKeyResolution(key, 0, false, PendingLogin{}), true, nil
 }
 
 // Touch is a no-op: the in-memory store does not track last-seen times.

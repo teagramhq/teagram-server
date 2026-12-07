@@ -34,8 +34,15 @@ func temporaryAuthKeyBlocked(id uint32, req *mtproto.Request) bool {
 func temporaryAuthKeyGate(next mtproto.Handler) mtproto.Handler {
 	return mtproto.HandlerFunc(func(c *mtproto.Conn, req *mtproto.Request) error {
 		if req != nil && req.TemporaryAuthKey && req.UserID == 0 {
-			id, err := req.BodyBuffer().PeekID()
-			if err == nil && temporaryAuthKeyBlocked(id, req) {
+			body := req.BodyBuffer()
+			if body == nil {
+				if c == nil {
+					return errAuthKeyPermEmpty
+				}
+				return c.SendErr(req, errAuthKeyPermEmpty)
+			}
+			id, err := body.PeekID()
+			if err != nil || temporaryAuthKeyBlocked(id, req) {
 				if c == nil {
 					return errAuthKeyPermEmpty
 				}

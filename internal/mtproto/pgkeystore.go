@@ -2,7 +2,6 @@ package mtproto
 
 import (
 	"context"
-	"fmt"
 	"net/netip"
 	"time"
 
@@ -51,7 +50,7 @@ func (p *pgAuthKeyStore) Get(ctx context.Context, id [8]byte, pendingLifetime ti
 	if !ok {
 		return crypto.AuthKey{}, 0, false, PendingLogin{}, false, nil
 	}
-	return resolved.Key, resolved.UserID, resolved.Provisional, resolved.Pending, true, nil
+	return resolved.Key(), resolved.UserID(), resolved.Provisional(), resolved.Pending(), true, nil
 }
 
 func (p *pgAuthKeyStore) Resolve(ctx context.Context, id [8]byte, pendingLifetime time.Duration) (AuthKeyResolution, bool, error) {
@@ -62,20 +61,19 @@ func (p *pgAuthKeyStore) Resolve(ctx context.Context, id [8]byte, pendingLifetim
 	if !ok {
 		return AuthKeyResolution{}, false, nil
 	}
-	if len(row.Value) != len(crypto.Key{}) {
-		return AuthKeyResolution{}, false, fmt.Errorf("frame auth key %d: stored value is %d bytes, want %d", row.ID, len(row.Value), len(crypto.Key{}))
-	}
 	var value crypto.Key
 	copy(value[:], row.Value)
 	pending := PendingLogin{
 		UserID: row.PendingUserID, StartedAt: row.PendingStartedAt,
 		Remaining: row.PendingRemaining,
 	}
-	return AuthKeyResolution{
-		Key: value.WithID(), AuthorizationKeyID: authKeyIDFromInt64(row.AuthorizationID),
-		UserID: row.UserID, Provisional: row.Provisional, Pending: pending,
-		Temporary: row.Temporary,
-	}, true, nil
+	key := value.WithID()
+	if row.Temporary {
+		return NewTemporaryAuthKeyResolution(
+			key, row.AuthorizationID, row.UserID, row.Provisional, pending,
+		), true, nil
+	}
+	return NewPermanentAuthKeyResolution(key, row.UserID, row.Provisional, pending), true, nil
 }
 
 // Touch advances the key's last-seen time via the store.

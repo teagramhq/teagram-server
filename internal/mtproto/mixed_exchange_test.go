@@ -59,7 +59,7 @@ func (s *mixedExchangeKeyStore) Save(_ context.Context, key crypto.AuthKey) erro
 
 func (s *mixedExchangeKeyStore) Get(_ context.Context, id [8]byte, _ time.Duration) (crypto.AuthKey, int64, bool, mtproto.PendingLogin, bool, error) {
 	resolved, ok, err := s.Resolve(context.Background(), id, 0)
-	return resolved.Key, resolved.UserID, resolved.Provisional, resolved.Pending, ok, err
+	return resolved.Key(), resolved.UserID(), resolved.Provisional(), resolved.Pending(), ok, err
 }
 
 func (s *mixedExchangeKeyStore) Resolve(_ context.Context, id [8]byte, _ time.Duration) (mtproto.AuthKeyResolution, bool, error) {
@@ -70,14 +70,10 @@ func (s *mixedExchangeKeyStore) Resolve(_ context.Context, id [8]byte, _ time.Du
 		return mtproto.AuthKeyResolution{}, false, s.lookupErr
 	}
 	if key, ok := s.temporaryKeys[id]; ok {
-		return mtproto.AuthKeyResolution{
-			Key: key, AuthorizationKeyID: key.ID, Temporary: true,
-		}, true, nil
+		return mtproto.NewTemporaryAuthKeyResolution(key, mtproto.AuthKeyIDInt64(key.ID), 0, false, mtproto.PendingLogin{}), true, nil
 	}
 	if s.present && id == s.key.ID {
-		return mtproto.AuthKeyResolution{
-			Key: s.key, AuthorizationKeyID: s.key.ID, UserID: s.userID,
-		}, true, nil
+		return mtproto.NewPermanentAuthKeyResolution(s.key, s.userID, false, mtproto.PendingLogin{}), true, nil
 	}
 	return mtproto.AuthKeyResolution{}, false, nil
 }

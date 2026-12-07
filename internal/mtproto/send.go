@@ -860,12 +860,13 @@ func newConn(
 
 // setKey binds the connection to the auth key for the frame being handled.
 func (c *Conn) setKey(key crypto.AuthKey) {
-	c.setKeyWithIdentity(key, key.ID, false)
+	c.setKeyWithIdentity(NewPermanentAuthKeyResolution(key, 0, false, PendingLogin{}))
 }
 
-func (c *Conn) setKeyWithIdentity(key crypto.AuthKey, authorizationKeyID [8]byte, temporary bool) {
+func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
+	key := resolution.key
 	cipherKeyID := key.IntID()
-	authorizationID := AuthKeyIDInt64(authorizationKeyID)
+	authorizationID := AuthKeyIDInt64(resolution.authorizationKeyID)
 	c.writeMu.Lock()
 	keyChanged := c.authKey.IntID() != cipherKeyID || c.authKeyID.Load() != authorizationID
 	c.authKey = key
@@ -887,7 +888,7 @@ func (c *Conn) setKeyWithIdentity(key crypto.AuthKey, authorizationKeyID [8]byte
 	c.writeMu.Unlock()
 	c.authKeyID.Store(authorizationID)
 	c.cipherAuthKeyID.Store(cipherKeyID)
-	c.temporaryKey.Store(temporary)
+	c.temporaryKey.Store(resolution.temporary)
 }
 
 // setSession records the client session id for subsequent server writes.

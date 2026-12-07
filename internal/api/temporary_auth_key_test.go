@@ -43,6 +43,10 @@ func TestUnboundTemporaryAuthKeyAllowsPreAuthAndBlocksSignIn(t *testing.T) {
 	calls := []bin.Encoder{
 		&tg.HelpGetConfigRequest{},
 		&tg.AuthSignInRequest{},
+		&tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.InitConnectionRequest{
+			APIID: 1, DeviceModel: "test", SystemVersion: "1.0", AppVersion: "1.0",
+			SystemLangCode: "en", LangCode: "en", Query: &tg.AuthSignInRequest{},
+		}},
 		&tg.AuthSignUpRequest{},
 		&tg.AuthCheckPasswordRequest{Password: &tg.InputCheckPasswordEmpty{}},
 		&tg.AuthImportAuthorizationRequest{},
@@ -82,5 +86,16 @@ func TestUnboundTemporaryAuthKeyAllowsPreAuthAndBlocksSignIn(t *testing.T) {
 		if rpcError.ErrorCode != 401 || rpcError.ErrorMessage != "AUTH_KEY_PERM_EMPTY" {
 			t.Fatalf("%T error = %d %q, want 401 AUTH_KEY_PERM_EMPTY", call, rpcError.ErrorCode, rpcError.ErrorMessage)
 		}
+	}
+	resolver, ok := keys.(mtproto.AuthKeyResolver)
+	if !ok {
+		t.Fatal("memory auth-key store does not support frame resolution")
+	}
+	resolved, ok, err := resolver.Resolve(ctx, key.ID, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("resolve temporary key after blocked calls: ok=%v err=%v", ok, err)
+	}
+	if resolved.UserID() != 0 || !resolved.Temporary() || resolved.AuthorizationKeyID() != key.ID {
+		t.Fatalf("blocked sign-in changed temporary authorization: %+v", resolved)
 	}
 }

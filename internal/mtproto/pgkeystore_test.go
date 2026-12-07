@@ -279,7 +279,7 @@ func TestTemporaryKeyExchangeDoesNotCreatePermanentAuthKey(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("resolve linked temporary key: found=%v err=%v", found, err)
 	}
-	if linked.Key != result.AuthKey || linked.AuthorizationKeyID != permanentKey.ID || linked.UserID != user.ID || !linked.Temporary {
+	if linked.Key() != result.AuthKey || linked.AuthorizationKeyID() != permanentKey.ID || linked.UserID() != user.ID || !linked.Temporary() {
 		t.Fatalf("linked temporary resolution = %+v, want temporary cipher key and parent authorization %x for user %d", linked, permanentKey.ID, user.ID)
 	}
 	sendInitConnectionExpectResponse(t, ctx, client, result.AuthKey, 1<<32, &tg.InitConnectionRequest{
