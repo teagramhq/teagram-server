@@ -535,7 +535,7 @@ func TestTemporaryExchangeRejectsNonPositiveLifetimeWithoutPersistence(t *testin
 			}
 			server := New(privateKey, 2, keys, nil, nil)
 			clientConn, serverConn := transport.Intermediate.Pipe()
-			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), exchange.DefaultTimeout)
 			defer cancel()
 			t.Cleanup(func() {
 				if err := clientConn.Close(); err != nil {
