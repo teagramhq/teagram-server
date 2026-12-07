@@ -1843,28 +1843,32 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		}
 		if !ok {
 			activeTemporaryKey := conn.temporaryKey.Load() && conn.CipherAuthKeyID() == AuthKeyIDInt64(authKeyID)
+			closeAfterNotFound := registeredUser != 0
 			// A key row that disappeared after a socket was registered means the
 			// session was removed outside the normal unbind revocation paths. Drop
 			// it from the registry and close the socket so it cannot keep receiving
 			// pushes under its cached key. A missing row is the only -404 case;
 			// registered active temporary keys receive that re-key signal before
-			// they close.
+			// they close, after the conn is disowned so queued pushes cannot race it.
 			//
 			// This stays the guarantee. The tg_evict NOTIFY closes a revoked
 			// socket that sends nothing, but it is best-effort — not persisted,
 			// and lost while a replica's listener is down — so a socket that
 			// missed the signal is still caught here on its next frame, and
 			// failing that by the read timeout.
-			if registeredUser != 0 && !activeTemporaryKey {
+			if closeAfterNotFound && !activeTemporaryKey {
 				// The deferred cleanup deregisters and disowns the conn.
 				return nil
+			}
+			if closeAfterNotFound {
+				bind(0)
 			}
 			failureStage = "write_auth_key_not_found"
 			if err := s.sendProtoError(requestCtx, tconn, codec.CodeAuthKeyNotFound); err != nil {
 				return err
 			}
 			s.logAuthKeyNotFound(authKeyLookupMiss, authKeyID, clientAddr)
-			if registeredUser != 0 {
+			if closeAfterNotFound {
 				return nil
 			}
 			continue
