@@ -16,8 +16,8 @@ fi
 if [[ "$DEMO_DEPLOY_TARGET" == lima ]]; then
   [[ -z "$(demo_compose ps --status running -q edge)" ]] ||
     demo_fail 'Lima seed convergence test requires the public edge to be stopped'
-elif [[ -n "$(demo_compose ps --status running -q edge haproxy)" ]]; then
-  demo_fail 'seed convergence test requires edge and HAProxy to be stopped'
+elif [[ -n "$(demo_compose ps --status running -q edge)" ]]; then
+  demo_fail 'seed convergence test requires the public edge to be stopped'
 fi
 
 ACTIVE_SERVER=$(demo_active_server)

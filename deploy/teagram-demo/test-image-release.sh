@@ -71,14 +71,16 @@ stat() {
 demo_write_active_release teagramd "$image_ref"
 [[ "$(demo_active_server)" == teagramd ]]
 [[ "$(demo_active_image_ref)" == "$image_ref" ]]
-demo_write_active_release teagramd-next "$DEMO_IMAGE_REPOSITORY@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-[[ "$(demo_active_server)" == teagramd-next ]]
 [[ "$(command stat -c '%a' "$DEMO_ACTIVE_RELEASE_FILE")" == 600 ]]
+if demo_write_active_release teagramd-staging "$DEMO_IMAGE_REPOSITORY@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" 2>/dev/null; then
+  printf '%s\n' 'active release accepted a non-production server service' >&2
+  exit 1
+fi
 if demo_write_active_release teagramd "$DEMO_IMAGE_REPOSITORY:latest" 2>/dev/null; then
   printf '%s\n' 'active release accepted a mutable registry tag' >&2
   exit 1
 fi
-[[ "$(demo_active_server)" == teagramd-next ]]
+[[ "$(demo_active_server)" == teagramd ]]
 
 if demo_pull_image_by_sha short "$DIGEST" 2>/dev/null; then
   printf '%s\n' 'image pull accepted a non-full commit SHA' >&2

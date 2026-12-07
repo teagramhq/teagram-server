@@ -45,9 +45,14 @@ x-demo-server-environment: &demo-server-environment
   TG_ADVERTISE_ADDR: ${TG_ADVERTISE_ADDR:-demo.teagram.io:443}
   TG_ADVERTISE_DEMO_GUEST_SIGN_UP: ${TG_ADVERTISE_DEMO_GUEST_SIGN_UP:-true}
   TG_DEMO_GENERAL_CHAT_ENABLED: ${TG_DEMO_GENERAL_CHAT_ENABLED:-true}
-  TG_WEBSOCKET_LISTEN_ADDR: ${TG_WEBSOCKET_LISTEN_ADDR:-:2446}
-  TG_WEBSOCKET_ALLOWED_ORIGINS: ${TG_WEBSOCKET_ALLOWED_ORIGINS:-https://web.teagram.io}
-  TG_WEBSOCKET_BROWSER_ONLY: ${TG_WEBSOCKET_BROWSER_ONLY:-false}
+  TG_WEBSOCKET_LISTEN_ADDR: ""
+  TG_WEBSOCKET_ALLOWED_ORIGINS: ""
+  TG_WEBSOCKET_BROWSER_ONLY: "false"
+  TG_PUBLIC_WEBSOCKET_LISTEN_ADDR: :2446
+  TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR: ${TG_ADVERTISE_ADDR:-demo.teagram.io:443}
+  TG_PUBLIC_REGISTRATION: ${TG_REGISTRATION:-open}
+  TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS: ${TG_WEBSOCKET_ALLOWED_ORIGINS:-https://web.teagram.io,https://demo.teagram.io}
+  TG_PUBLIC_WEBSOCKET_BROWSER_ONLY: "true"
   TG_RATE_LIMIT_KEY_EXCHANGE_IP_TAILNET: "20"
   TG_LOG_LOGIN_CODES: ${TG_LOG_LOGIN_CODES:-false}
   TG_LOG_AUTH_KEY_UNBINDS: "true"
@@ -64,12 +69,13 @@ x-demo-server-environment: &demo-server-environment
   TG_RSA_KEY_PATH: /var/lib/teagramd/server_key.pem
   TG_AUTHKEY_ENC_KEY: ${TG_AUTHKEY_ENC_KEY:-}
   TG_AUTHKEY_ENC_KEY_FILE: ${TG_AUTHKEY_ENC_KEY_FILE:-/var/lib/teagramd/enc_key.hex}
-  HTTP_PROXY: http://turnstile-egress:3128
-  HTTPS_PROXY: http://turnstile-egress:3128
-  NO_PROXY: localhost,127.0.0.1,postgres,teagramd,teagramd-next
+  HTTP_PROXY: ""
+  HTTPS_PROXY: ""
+  NO_PROXY: ""
   TG_REPLICA_COUNT: "1"
-  TG_CLIENT_ADDR_TRUST: proxy-v2
-  TG_CLIENT_ADDR_PROXY_CIDRS: 198.18.130.2/32
+  TG_CLIENT_ADDR_TRUST: cf-connecting-ip
+  TG_CLIENT_ADDR_PROXY_CIDRS: ""
+  TG_CLIENT_ADDR_CF_PROXY_CIDRS: 198.18.130.2/32,198.18.130.5/32
   TG_TURNSTILE_SITE_KEY: ${TEAGRAM_DEMO_TURNSTILE_SITE_KEY:-}
   TG_TURNSTILE_SECRET_KEY_FILE: /run/secrets/teagram_demo_turnstile
   TG_TURNSTILE_TEST_MODE: "false"
@@ -82,6 +88,10 @@ x-demo-seed-environment: &demo-seed-environment
   TG_UPLOADS_DISABLED: "false"
   TG_CLIENT_ADDR_TRUST: socket
   TG_CLIENT_ADDR_PROXY_CIDRS: ""
+  TG_CLIENT_ADDR_CF_PROXY_CIDRS: ""
+  TG_PUBLIC_WEBSOCKET_LISTEN_ADDR: ""
+  TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR: ""
+  TG_PUBLIC_WEBSOCKET_BROWSER_ONLY: "false"
   HTTP_PROXY: ""
   HTTPS_PROXY: ""
   TG_TURNSTILE_SITE_KEY: ""
@@ -118,8 +128,6 @@ x-demo-server: &demo-server
   depends_on:
     migrate:
       condition: service_completed_successfully
-    turnstile-egress:
-      condition: service_healthy
   restart: unless-stopped
   logging: *demo-logging
 
@@ -629,13 +637,9 @@ services:
     networks:
       backend:
         ipv4_address: 198.18.130.253
-
-  teagramd-next:
-    <<: *demo-server
-    profiles: [demo]
-    networks:
-      backend:
-        ipv4_address: 198.18.130.251
+      demo_egress:
+        ipv4_address: 198.18.132.2
+        gw_priority: 1
 
   teagramd-maintenance:
     <<: *demo-server
@@ -649,8 +653,10 @@ services:
       <<: [*demo-seed-environment, *demo-server-environment]
       TG_CLIENT_ADDR_TRUST: socket
       TG_CLIENT_ADDR_PROXY_CIDRS: ""
+      TG_CLIENT_ADDR_CF_PROXY_CIDRS: ""
       HTTP_PROXY: ""
       HTTPS_PROXY: ""
+      TG_PUBLIC_WEBSOCKET_LISTEN_ADDR: ""
     volumes:
       - tgkey:/var/lib/teagramd
       - tgblobs:/var/lib/teagramd-blobs
@@ -674,19 +680,6 @@ services:
       backend:
         ipv4_address: 198.18.130.253
         aliases: [teagramd]
-
-  teagramd-next-seed:
-    <<: *demo-server
-    profiles: [seed]
-    environment:
-      <<: [*demo-seed-environment, *demo-server-environment]
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-    networks:
-      backend:
-        ipv4_address: 198.18.130.251
-        aliases: [teagramd-next]
 
   demo-seed:
     image: ${TEAGRAM_DEMO_IMAGE_REF:-teagramd:local}
@@ -776,92 +769,6 @@ services:
     networks: [backend]
     logging: *demo-logging
 
-  turnstile-egress:
-    profiles: [demo]
-    image: mirror.gcr.io/ubuntu/squid:7.2-26.04_edge@sha256:f6843088c0eab9e63ecb8a1c215d939cd97d0370611bb2bdb65c4a8e48b3c3eb
-    platform: linux/amd64
-    user: "584792:584792"
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    mem_limit: 96m
-    memswap_limit: 96m
-    cpus: "0.25"
-    pids_limit: 64
-    tmpfs:
-      - /run:rw,noexec,nosuid,nodev,size=16m,uid=584792,gid=584792,mode=0755
-      - /var/log/squid:rw,noexec,nosuid,nodev,size=16m,uid=584792,gid=584792,mode=0750
-      - /var/spool/squid:rw,noexec,nosuid,nodev,size=32m,uid=584792,gid=584792,mode=0750
-    volumes:
-      - type: bind
-        source: ./.state/teagram-demo/tmp/turnstile-egress
-        target: /tmp
-        read_only: false
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./deploy/teagram-demo/turnstile-egress.conf
-        target: /etc/squid/squid.conf
-        read_only: true
-      - type: bind
-        source: ./deploy/teagram-demo/pebble-health.yaml
-        target: /var/lib/pebble/default/layers/002-demo-health.yaml
-        read_only: true
-    healthcheck:
-      test: ["CMD", "/usr/bin/pebble", "health"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 10s
-    networks:
-      egress:
-        gw_priority: 1
-      backend:
-        ipv4_address: 198.18.130.252
-    restart: unless-stopped
-    logging: *demo-logging
-
-  haproxy:
-    profiles: [demo]
-    image: mirror.gcr.io/library/haproxy:3.2-alpine@sha256:51f173c6825753d9e3a888b1004a1c2cb730936cc9178730a5c555246bd161a2
-    platform: linux/amd64
-    labels:
-      com.teagram.demo.haproxy-config-sha256: ${TEAGRAM_DEMO_HAPROXY_CONFIG_SHA256:-}
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    mem_limit: 96m
-    memswap_limit: 96m
-    cpus: "0.25"
-    pids_limit: 64
-    volumes:
-      - type: bind
-        source: ./.state/teagram-demo/tmp/haproxy
-        target: /tmp
-        read_only: false
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./.state/teagram-demo/haproxy-config
-        target: /usr/local/etc/haproxy
-        read_only: true
-      - type: bind
-        source: ./.state/teagram-demo/haproxy-run
-        target: /run/haproxy
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8404/healthz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 10s
-    depends_on:
-      turnstile-egress:
-        condition: service_healthy
-    networks:
-      backend:
-        ipv4_address: 198.18.130.2
-    restart: unless-stopped
-    logging: *demo-logging
-
   edge:
     profiles: [demo]
     image: mirror.gcr.io/library/nginx:1.28.0-alpine@sha256:09ab424a8c788f8d0fe3a64429f6d19dfa526885c8609b748d0943a75dcb9f8c
@@ -893,9 +800,12 @@ services:
         target: /usr/share/nginx/html/.well-known/teagramd
         read_only: true
     depends_on:
-      haproxy:
-        condition: service_healthy
-    networks: [backend, edge]
+      teagramd:
+        condition: service_started
+    networks:
+      backend:
+        ipv4_address: 198.18.130.2
+      edge: {}
     restart: unless-stopped
     logging: *demo-logging
 
@@ -1379,6 +1289,7 @@ networks:
       com.docker.network.bridge.gateway_mode_ipv4: isolated
 
   backend:
+    name: teagram-demo_backend
     internal: true
     ipam:
       config:
@@ -1388,6 +1299,17 @@ networks:
     driver: bridge
   egress:
     driver: bridge
+  demo_egress:
+    name: teagram-demo_demo_egress
+    driver: bridge
+    internal: false
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 198.18.132.0/29
+          gateway: 198.18.132.1
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "true"
   browser-internal:
     name: teagram-browser-acceptance-internal
     internal: true
