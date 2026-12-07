@@ -128,7 +128,7 @@ test_project_dir=$test_state_dir/releases/$test_sha
 cat > "$CONTRACT_TMP/qa-invite.env" <<ENV
 POSTGRES_PASSWORD=0000000000000000000000000000000000000000000000000000000000000000
 TG_AUTHKEY_ENC_KEY=1111111111111111111111111111111111111111111111111111111111111111
-TEAGRAM_QA_INVITE_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+TEAGRAM_QA_INVITE_IMAGE_REF=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 TEAGRAM_QA_INVITE_BIND_ADDRESS=10.96.46.70
 TEAGRAM_QA_INVITE_STATE_DIR=$test_state_dir
 ENV

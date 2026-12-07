@@ -60,7 +60,8 @@ DEMO_SEED_OWNER_MARKER="$DEMO_SEED_SECRET_DIR/seed-owner-created"
 # shellcheck disable=SC2034
 DEMO_SEED_OWNER_USERNAME="demo_seed_owner"
 # shellcheck disable=SC2034
-DEMO_IMAGE_REPOSITORY="ghcr.io/teagramhq/teagram-server-demo"
+DEMO_IMAGE_REPOSITORY="registry.tailaa4918.ts.net/teagram-server/teagram-server-demo"
+DEMO_LEGACY_IMAGE_REPOSITORY="ghcr.io/teagramhq/teagram-server-demo"
 DEMO_ACTIVE_RELEASE_FILE="$DEMO_STATE_DIR/active-release.json"
 DEMO_TAILNET_ENABLED_FILE="$DEMO_STATE_DIR/tailnet-enabled"
 DEMO_POSTGRES_CONFIG_BASELINE_FILE="$DEMO_STATE_DIR/postgres-config-baseline.sha"
@@ -1030,6 +1031,16 @@ demo_valid_image_ref() {
   [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
 }
 
+demo_valid_rollback_image_ref() {
+  local image_ref="$1" digest
+  if demo_valid_image_ref "$image_ref"; then
+    return 0
+  fi
+  [[ "$image_ref" == "$DEMO_LEGACY_IMAGE_REPOSITORY@"* ]] || return 1
+  digest=${image_ref#"$DEMO_LEGACY_IMAGE_REPOSITORY@"}
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+}
+
 demo_active_server() {
   printf '%s\n' teagramd
 }
@@ -1086,7 +1097,7 @@ demo_active_image_ref() {
       image_ref=teagramd:local
     fi
   fi
-  if ! demo_valid_image_ref "$image_ref"; then
+  if ! demo_valid_rollback_image_ref "$image_ref"; then
     demo_fail 'active release image reference is invalid'
     return 1
   fi
@@ -1100,7 +1111,7 @@ demo_compose_image_ref() {
       return 1
     fi
   fi
-  if ! demo_valid_image_ref "$image_ref"; then
+  if ! demo_valid_rollback_image_ref "$image_ref"; then
     demo_fail 'Compose image reference is invalid'
     return 1
   fi
@@ -1113,7 +1124,7 @@ demo_write_active_release() {
     demo_fail 'invalid active server selection'
     return 1
   fi
-  if ! demo_valid_image_ref "$image_ref"; then
+  if ! demo_valid_rollback_image_ref "$image_ref"; then
     demo_fail 'invalid active release image reference'
     return 1
   fi

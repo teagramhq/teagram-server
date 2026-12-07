@@ -161,7 +161,7 @@ DEMO_CLIENT_CONFIG=/run/teagram-demo/client
 DEMO_SEED_PASSWORD_FILE=/run/secrets/seed-owner-password
 DEMO_SEED_OWNER_SESSION_FILE=/run/secrets/seed-owner.session
 DEMO_SEED_ACCOUNT_DIR=/run/secrets/demo-accounts
-demo_compose_image_ref() { printf '%s\n' 'ghcr.io/teagramhq/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; }
+demo_compose_image_ref() { printf '%s\n' 'registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; }
 demo_fail() { printf 'Lima seed override: %s\n' "$1" >&2; return 1; }
 demo_lima_wipe_compose_with_override() {
   local override="$1"
@@ -869,6 +869,14 @@ ALPINE_CONTAINER=
 # unreferenced images owned exclusively by the demo repository may be removed.
 # shellcheck source=deploy/teagram-demo/demo-common.sh
 source "$REPO_ROOT/deploy/teagram-demo/demo-common.sh"
+LEGACY_IMAGE_REF="$DEMO_LEGACY_IMAGE_REPOSITORY@sha256:$(printf 'a%.0s' {1..64})"
+CURRENT_IMAGE_REF="$DEMO_IMAGE_REPOSITORY@sha256:$(printf 'b%.0s' {1..64})"
+if demo_valid_image_ref "$CURRENT_IMAGE_REF" && ! demo_valid_image_ref "$LEGACY_IMAGE_REF" &&
+  demo_valid_rollback_image_ref "$LEGACY_IMAGE_REF"; then
+  ok 'legacy GHCR images remain valid rollback targets only'
+else
+  not_ok 'legacy GHCR images remain valid rollback targets only'
+fi
 # shellcheck source=deploy/teagram-demo/image-retention.sh
 source "$REPO_ROOT/deploy/teagram-demo/image-retention.sh"
 DEMO_STATE_DIR="$TMP_DIR/state"
@@ -891,7 +899,8 @@ chmod 0755 "$MOCK_BIN/stat"
 cat > "$MOCK_BIN/docker" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
-repo=ghcr.io/teagramhq/teagram-server-demo
+repo=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo
+legacy_repo=ghcr.io/teagramhq/teagram-server-demo
 foreign=ghcr.io/other/stack
 id1="sha256:$(printf '1%.0s' {1..64})"
 id2="sha256:$(printf '2%.0s' {1..64})"
@@ -901,13 +910,15 @@ id5="sha256:$(printf '5%.0s' {1..64})"
 id6="sha256:$(printf '6%.0s' {1..64})"
 case "$*" in
   'image ls --digests --no-trunc --format {{.ID}} {{.Repository}}')
-    printf '%s %s\n' "$id1" "$repo" "$id2" "$repo" "$id3" "$repo" \
+    printf '%s %s\n' "$id1" "$repo" "$id2" "$legacy_repo" "$id3" "$repo" \
       "$id4" "$repo" "$id5" "$repo" "$id5" "$foreign" "$id6" "$foreign"
     ;;
   'ps -a -q --no-trunc --filter ancestor='*) ;;
   'image inspect --format {{json .RepoDigests}} '*)
     image_id=${!#}
-    if [[ $image_id == "$id5" ]]; then
+    if [[ $image_id == "$id2" ]]; then
+      printf '["%s@sha256:%s"]\n' "$legacy_repo" "$(printf '2%.0s' {1..64})"
+    elif [[ $image_id == "$id5" ]]; then
       printf '["%s@sha256:%s","%s@sha256:%s"]\n' "$repo" "$(printf '5%.0s' {1..64})" "$foreign" "$(printf '5%.0s' {1..64})"
     else
       printf '["%s@sha256:%s"]\n' "$repo" "${image_id#sha256:}"
@@ -931,7 +942,7 @@ ID4="sha256:$(printf '4%.0s' {1..64})"
 ID5="sha256:$(printf '5%.0s' {1..64})"
 printf '[{"revision":"%s","image_id":"%s","image_ref":"%s@sha256:%s"},{"revision":"%s","image_id":"%s","image_ref":"%s@sha256:%s"},{"revision":"%s","image_id":"%s","image_ref":"%s@sha256:%s"}]\n' \
   "$SHA" "$ID1" "$DEMO_IMAGE_REPOSITORY" "$(printf '1%.0s' {1..64})" \
-  "$SHA2" "$ID2" "$DEMO_IMAGE_REPOSITORY" "$(printf '2%.0s' {1..64})" \
+  "$SHA2" "$ID2" "$DEMO_LEGACY_IMAGE_REPOSITORY" "$(printf '2%.0s' {1..64})" \
   "$SHA" "$ID3" "$DEMO_IMAGE_REPOSITORY" "$(printf '3%.0s' {1..64})" > "$DEMO_IMAGE_HISTORY_FILE"
 chmod 0600 "$DEMO_IMAGE_HISTORY_FILE"
 export PATH="$MOCK_BIN:$PATH"
@@ -969,9 +980,12 @@ DEMO_IMAGE_HISTORY_FILE="$ROTATION_FILE"
 export TEAGRAM_TEST_HISTORY_FILE="$ROTATION_FILE"
 demo_record_successful_image "$SHA2" "$ID4" \
   "$DEMO_IMAGE_REPOSITORY@sha256:$(printf '4%.0s' {1..64})" \
-  "$SHA" "$ID1" "$DEMO_IMAGE_REPOSITORY@sha256:$(printf '1%.0s' {1..64})"
-if jq -e --arg current "$ID4" --arg previous "$ID1" --arg older "$ID2" \
-  '[.[].image_id] == [$current, $previous, $older]' "$ROTATION_FILE" >/dev/null; then
+  "$SHA2" "$ID2" "$DEMO_LEGACY_IMAGE_REPOSITORY@sha256:$(printf '2%.0s' {1..64})"
+if jq -e --arg current "$ID4" --arg previous "$ID2" --arg older "$ID1" \
+  --arg legacy_ref "$DEMO_LEGACY_IMAGE_REPOSITORY@sha256:$(printf '2%.0s' {1..64})" \
+  '[.[].image_id] == [$current, $previous, $older] and
+    ([.[] | select(.image_id == $previous) | .image_ref] == [$legacy_ref])' \
+  "$ROTATION_FILE" >/dev/null; then
   ok 'successful image history keeps the running release and two previous releases'
 else
   not_ok 'successful image history keeps the running release and two previous releases'
@@ -1331,7 +1345,7 @@ lima_rollout_candidate
 BASH
 ROLLOUT_LOG="$TMP_DIR/lima-success.log"
 ACTIVE_RELEASE_FILE="$TMP_DIR/active-release"
-LIMA_CANDIDATE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+LIMA_CANDIDATE_REF=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 LIMA_CANDIDATE_ID=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLATION_FUNCTION" \
   LIMA_FAKE_SCRIPT_DIR="$LIMA_FAKE_SCRIPT_DIR" \

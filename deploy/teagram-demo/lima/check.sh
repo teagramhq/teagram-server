@@ -177,6 +177,13 @@ check_config_shape() {
     pass config-qa-invite
   fi
 
+  if ! jq -e '.services.teagramd.image | test("^registry\\.tailaa4918\\.ts\\.net/teagram-server/teagram-server-demo@sha256:[0-9a-f]{64}$")' \
+    <<<"$CONFIG_JSON" >/dev/null; then
+    fail demo-image-registry "teagramd must use the digest-pinned tailnet demo image"
+  else
+    pass demo-image-registry
+  fi
+
   if ! jq -e '.services.edge.ports | any(.host_ip == "127.0.0.1" and (.published | tostring) == "8080" and (.target | tostring) == "8080")' \
     <<<"$CONFIG_JSON" >/dev/null; then
     fail edge-health-bind "edge must publish loopback port 8080 for the local /healthz rollout check"

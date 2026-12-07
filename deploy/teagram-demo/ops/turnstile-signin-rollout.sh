@@ -148,7 +148,11 @@ image_ref=$(demo_active_image_ref) || {
   fail 'active image reference is unavailable'
 }
 digest=${image_ref##*@}
-[[ "$image_ref" == "$DEMO_IMAGE_REPOSITORY@$digest" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+demo_valid_rollback_image_ref "$image_ref" || {
+  restore_env || fail 'active image validation failed and the previous environment could not be restored'
+  fail 'active image is not a pinned demo artifact'
+}
+[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
   restore_env || fail 'active image validation failed and the previous environment could not be restored'
   fail 'active image is not a pinned demo artifact'
 }

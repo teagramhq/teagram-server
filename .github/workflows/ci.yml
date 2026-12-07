@@ -3110,7 +3110,6 @@ jobs:
     permissions:
       actions: write
       contents: read
-      packages: write
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -3122,11 +3121,16 @@ jobs:
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v4.4.1
+        with:
+          driver-opts: network=host
 
-      - name: Log in to GHCR
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Join the tailnet for image publishing
+        uses: tailscale/github-action@d1b6cd204f8dceda5b3eaad7f1f767be390056cd # v4.2.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci-deploy
+          ping: registry.tailaa4918.ts.net
 
       - name: Build and publish the tested demo image
         id: publish_image
@@ -3135,7 +3139,7 @@ jobs:
           context: .
           build-contexts: sticker-bundle=build
           push: true
-          tags: ghcr.io/teagramhq/teagram-server-demo:sha-${{ github.sha }}
+          tags: registry.tailaa4918.ts.net/teagram-server/teagram-server-demo:sha-${{ github.sha }}
           build-args: |
             STICKER_BUNDLE_SOURCE=sticker-bundle
             TEAGRAMD_SOURCE_REVISION=${{ github.sha }}

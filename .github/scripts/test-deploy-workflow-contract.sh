@@ -324,17 +324,25 @@ check_ci_contract() {
     ci_fail 'the verified web artifact must use the pinned upload action'
   [[ "$(ci_query '.jobs."check-demo-web-pin".steps[] | select(.name == "Upload the verified demo web artifact") | .with.name')" == 'demo-web-release-${{ steps.publication.outputs.source_commit }}' ]] ||
     ci_fail 'the verified web artifact name must include its live source commit'
-  [[ "$(ci_query '.jobs."publish-demo-image".permissions | to_entries | sort_by(.key) | map(.key + "=" + .value) | join(",")')" == 'actions=write,contents=read,packages=write' ]] ||
-    ci_fail 'the demo image publisher must use only the required package and cache permissions'
+  [[ "$(ci_query '.jobs."publish-demo-image".permissions | to_entries | sort_by(.key) | map(.key + "=" + .value) | join(",")')" == 'actions=write,contents=read' ]] ||
+    ci_fail 'the demo image publisher must use only the required cache permissions'
+  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Set up Buildx") | .with["driver-opts"]')" == 'network=host' ]] ||
+    ci_fail 'BuildKit must use the runner tailnet route when it pushes the demo image'
+  ci_query '.jobs."publish-demo-image".steps[].uses' |
+    grep -Fxq 'tailscale/github-action@d1b6cd204f8dceda5b3eaad7f1f767be390056cd' ||
+    ci_fail 'the demo image publisher must join the tailnet with the pinned Tailscale action'
+  ci_query '.jobs."publish-demo-image".steps[].with.tags' | grep -Fxq 'tag:ci-deploy' ||
+    ci_fail 'the demo image publisher must use the CI deploy tailnet identity'
+  ci_query '.jobs."publish-demo-image".steps[].with.ping' | grep -Fxq 'registry.tailaa4918.ts.net' ||
+    ci_fail 'the demo image publisher must verify the tailnet registry is reachable'
+  if ci_query '.jobs."publish-demo-image".steps[].name' | grep -Fxq 'Log in to GHCR'; then
+    ci_fail 'the demo image publisher must not authenticate to GHCR'
+  fi
   [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build and publish the tested demo image") | .id')" == 'publish_image' ]] ||
     ci_fail 'the demo image build step must expose its digest output'
-  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Log in to GHCR") | .env.GITHUB_TOKEN')" == '${{ secrets.GITHUB_TOKEN }}' ]] ||
-    ci_fail 'the demo image publisher must authenticate with the workflow token'
-  ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Log in to GHCR") | .run' |
-    grep -Fq -- '--password-stdin' || ci_fail 'the demo publisher must send its token through stdin'
   [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build and publish the tested demo image") | .with.push')" == 'true' ]] ||
     ci_fail 'the demo image publisher must push its build output'
-  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build and publish the tested demo image") | .with.tags')" == 'ghcr.io/teagramhq/teagram-server-demo:sha-${{ github.sha }}' ]] ||
+  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build and publish the tested demo image") | .with.tags')" == 'registry.tailaa4918.ts.net/teagram-server/teagram-server-demo:sha-${{ github.sha }}' ]] ||
     ci_fail 'the demo image tag must contain the full tested SHA'
   [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build and publish the tested demo image") | .with."build-args"')" == *'TEAGRAMD_SOURCE_REVISION=${{ github.sha }}'* ]] ||
     ci_fail 'the demo image revision label must identify the tested SHA'

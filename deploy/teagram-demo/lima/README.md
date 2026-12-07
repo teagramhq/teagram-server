@@ -91,7 +91,7 @@ keep that prefix in the image reference and copy only the 64 hexadecimal digits
 after it into the placeholder:
 
 ```sh
-TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:<64-hex-digits-after-sha256-prefix>
+TEAGRAM_DEMO_IMAGE_REF=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:<64-hex-digits-after-sha256-prefix>
 ```
 
 Do this before `init-demo.sh --prepare-lima-runtime`, `check.sh`, and the first
@@ -101,6 +101,12 @@ a pre-auth WebSocket, so the first `Deploy demo.` fails its strict edge health
 preflight. Keep that preflight enabled and bootstrap from the current main
 digest. See [the demo first-install digest procedure](../README.md#first-install)
 for the artifact selection and download details.
+
+For the first registry cutover on an existing Lima host, update its bootstrap
+reference to the digest from the new tailnet registry before running `check.sh`.
+The active GHCR image remains the rollback target during that deploy. The
+rollout verifies and keeps its local Docker image ID, then restores it from the
+local cache if the candidate fails; it does not pull the old image from GHCR.
 
 ## Memory budget
 
@@ -158,6 +164,7 @@ peaked at 37.72 MiB (39,555,072 bytes); run
 peaked at 43.25 MiB (45,346,816 bytes), 0.75 MiB below the cap. Both had
 `memory.max=46,137,344`, `max=0`, `oom=0`, and `oom_kill=0`; both uploads passed.
 These pinned release runs did not enable the WebSocket listener. The image was
+published before the registry cutover as
 `ghcr.io/teagramhq/teagram-server-demo@sha256:65c6c2445df3a1e9e4a11160d78c9cc45dbaf927d309262e255165e2d4ad41e6`, revision
 `609ae698dbacbb94d1028d6d6e45327a82078080`. At `df13493`, the built-image
 probe enabled Lima's WebSocket listener at `:2446` with the Compose origin and

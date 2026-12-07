@@ -30,11 +30,16 @@ for signal in HUP INT TERM; do
     ROLLBACK_CONFIRMED=0
     TMP_DIR=
     DEMO_IMAGE_REPOSITORY=fixture/demo
+    DEMO_LEGACY_IMAGE_REPOSITORY=legacy/demo
     OPS_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     ACTIVE_FILE=$4
     ROLLBACK_LOG=$5
+    demo_valid_rollback_image_ref() {
+      [[ "$1" == "$DEMO_IMAGE_REPOSITORY@sha256:"* ||
+        "$1" == "$DEMO_LEGACY_IMAGE_REPOSITORY@sha256:"* ]]
+    }
     active_flag() { cat "$ACTIVE_FILE"; }
-    demo_active_image_ref() { printf "%s@sha256:%064d\n" "$DEMO_IMAGE_REPOSITORY" 0; }
+    demo_active_image_ref() { printf "%s@sha256:%064d\n" "$DEMO_LEGACY_IMAGE_REPOSITORY" 0; }
     run_rollout() {
       local digest=$1
       sed -n "s/^TG_TURNSTILE_SIGNIN_ENABLED=//p" "$ENV_FILE" > "$ACTIVE_FILE"

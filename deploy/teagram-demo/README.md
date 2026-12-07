@@ -231,11 +231,19 @@ The seed and probe containers are capped at 256 MiB. If a host-side image pull
 or the API seed cannot complete within the LXC limit, report it here rather
 than increasing the host allocation. The demo LXC never builds the server
 image.
-Successful main CI publishes `ghcr.io/teagramhq/teagram-server-demo` from a
-hosted runner, tagged with the tested commit SHA. The package must be public so
-the isolated LXC can pull it without registry credentials. The SHA tag is only
-for registry organization: deploys use the image digest recorded as an artifact
-on the successful main CI run, never a tag lookup.
+Successful main CI publishes
+`registry.tailaa4918.ts.net/teagram-server/teagram-server-demo` from a hosted
+runner joined to the tailnet, tagged with the tested commit SHA. The registry
+requires no login. The SHA tag is only for registry organization: deploys use
+the image digest recorded as an artifact on the successful main CI run, never a
+tag lookup.
+
+For the first cutover from GHCR, set Lima's bootstrap reference to the new
+tailnet registry digest before running its preflight. A failed rollout can
+restore the GHCR-only image that was active before cutover because the rollout
+records its local Docker image ID before pulling the candidate and restarts the
+cached image by its legacy digest. Keep that image on the host until the
+rollout commits; rollback does not fetch it from GHCR.
 
 ## First install
 

@@ -324,7 +324,7 @@ TG_PUBLIC_LINK_PREFIX=https://demo.teagram.io/
 TG_FRAGMENT_LINK_HOST=demo.teagram.io
 TG_AUTHKEY_ENC_KEY=$AUTHKEY_FIXTURE
 TEAGRAM_DEMO_TURNSTILE_SITE_KEY=fixture-site-key
-TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:$IMAGE_DIGEST
+TEAGRAM_DEMO_IMAGE_REF=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:$IMAGE_DIGEST
 EOF
   chmod 0600 "$CASE_ENV"
   printf '%s\n' 'TUNNEL_TOKEN=fixture-tunnel-token' > "$CASE_ROOT/secrets/cloudflared.env"

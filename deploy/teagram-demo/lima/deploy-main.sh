@@ -252,7 +252,7 @@ else
   ((${#image_refs[@]} == 1)) || demo_fail 'lima env file must have one image reference'
   PREV_IMAGE_REF=${image_refs[0]}
 fi
-demo_valid_image_ref "$PREV_IMAGE_REF" || demo_fail 'active lima image reference is invalid'
+demo_valid_rollback_image_ref "$PREV_IMAGE_REF" || demo_fail 'active lima image reference is invalid'
 
 mapfile -t server_ids < <(lima_compose "$PREV_IMAGE_REF" ps --status running -q teagramd)
 ((${#server_ids[@]} == 1)) || demo_fail 'running lima teagramd is missing or ambiguous'

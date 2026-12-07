@@ -55,7 +55,7 @@ TG_PUBLIC_LINK_PREFIX=https://demo.teagram.io/
 TG_FRAGMENT_LINK_HOST=demo.teagram.io
 TG_AUTHKEY_ENC_KEY=$DIGEST
 TEAGRAM_DEMO_TURNSTILE_SITE_KEY=fixture-site-key
-TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:$DIGEST
+TEAGRAM_DEMO_IMAGE_REF=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:$DIGEST
 TG_RSA_KEY_FINGERPRINT=42
 EOF
 chmod 600 "$ENV_FILE"
@@ -414,6 +414,8 @@ cp -- "$LIMA_JSON" "$LIMA_CHECK_CONFIG"
 TAMPERED_CONFIG_DIR=$TMP_DIR/tampered-config
 mkdir -p "$TAMPERED_CONFIG_DIR"
 jq '.services.postgres.image = "postgres:18-alpine"' "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/digest.json"
+jq '.services.teagramd.image = "ghcr.io/teagramhq/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/legacy-demo-image.json"
 jq '.services.postgres.build = "."' "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/build.json"
 jq '.services["qa-invite"] = (.services.migrate | .mem_limit = "1")' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/qa-invite.json"
@@ -963,7 +965,7 @@ if (
 ):
     raise SystemExit("Lima bootstrap must require a successful run ID and print only after a fresh download succeeds")
 bootstrap_reference = (
-    "TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:<64-hex-digits-after-sha256-prefix>"
+    "TEAGRAM_DEMO_IMAGE_REF=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:<64-hex-digits-after-sha256-prefix>"
 )
 if bootstrap_reference not in bootstrap.splitlines():
     raise SystemExit("Lima bootstrap example must contain one sha256 prefix and a 64-hex placeholder")
@@ -2676,6 +2678,7 @@ fi
 # Every rendered-config guard must reject a deliberately tampered
 # config instead of ending with would_apply.
 assert_config_failure 'check.sh rejects a tag-only image' 'FAIL image-digests:' "$TAMPERED_CONFIG_DIR/digest.json"
+assert_config_failure 'check.sh rejects a GHCR demo image reference' 'FAIL demo-image-registry:' "$TAMPERED_CONFIG_DIR/legacy-demo-image.json"
 assert_config_failure 'check.sh rejects a build key' 'FAIL config-build:' "$TAMPERED_CONFIG_DIR/build.json"
 assert_config_failure 'check.sh rejects qa-invite' 'FAIL config-qa-invite:' "$TAMPERED_CONFIG_DIR/qa-invite.json"
 assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL server-network:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
@@ -2980,7 +2983,7 @@ else
   not_ok 'check.sh rejects an unmounted blob cap'
   cat "$CHECK_OUT" >&2
 fi
-for name in env-file secret-files tunnel-token compose-config config-build config-qa-invite edge-health-bind server-network edge-address nofile-limits edge-client-address image-digests mem-limits subnets; do
+for name in env-file secret-files tunnel-token compose-config config-build config-qa-invite demo-image-registry edge-health-bind server-network edge-address nofile-limits edge-client-address image-digests mem-limits subnets; do
   if grep -q "^PASS $name" "$CHECK_OUT"; then
     ok "check.sh passes $name on the fixture"
   else
