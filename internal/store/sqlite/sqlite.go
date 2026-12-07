@@ -25,7 +25,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unicode"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	sqlite3 "github.com/ncruces/go-sqlite3"
@@ -1201,7 +1200,7 @@ func openPool(path string, key []byte, mode string, synchronous string) (*sql.DB
 		if err := conn.Exec(fmt.Sprintf("PRAGMA synchronous=%s; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-%d; PRAGMA mmap_size=0;", synchronous, cacheSizeKiB)); err != nil {
 			return fmt.Errorf("configure SQLite connection: %w", err)
 		}
-		if err := fts5.Register(conn); err != nil {
+		if err := RegisterSearchTokenizer(conn); err != nil {
 			return fmt.Errorf("register FTS5: %w", err)
 		}
 		if err := registerSchemaFunctions(conn); err != nil {
@@ -1213,6 +1212,18 @@ func openPool(path string, key []byte, mode string, synchronous string) (*sql.DB
 		return nil, err
 	}
 	return db, nil
+}
+
+// RegisterSearchTokenizer installs the FTS5 tokenizer used by SQLite search indexes.
+func RegisterSearchTokenizer(conn *sqlite3.Conn) error {
+	return fts5.RegisterCustom(conn, func(api *fts5.API) error {
+		return api.CreateTokenizer("teagram_search", func(args []string) (fts5.Tokenizer, error) {
+			if len(args) != 0 {
+				return nil, fmt.Errorf("unexpected tokenizer arguments: %v", args)
+			}
+			return sqliteSearchTokenizer{}, nil
+		})
+	})
 }
 
 func registerSchemaFunctions(conn *sqlite3.Conn) error {
@@ -1259,22 +1270,12 @@ func sqliteFTS5Query(ctx sqlite3.Context, args ...sqlite3.Value) {
 		return
 	}
 	var terms []string
-	var term strings.Builder
-	flush := func() {
-		if term.Len() == 0 {
-			return
+	for _, token := range tokenizeSQLiteSearchText(args[0].Text()) {
+		if token.kind == sqliteSearchCompoundToken {
+			continue
 		}
-		terms = append(terms, `"`+strings.ToLower(term.String())+`"`)
-		term.Reset()
+		terms = append(terms, `"`+token.text+`"`)
 	}
-	for _, r := range args[0].Text() {
-		if unicode.IsLetter(r) || unicode.IsNumber(r) || (unicode.IsMark(r) && term.Len() > 0) {
-			term.WriteRune(r)
-		} else {
-			flush()
-		}
-	}
-	flush()
 	if len(terms) == 0 {
 		ctx.ResultText(`"__teagram_no_search_terms_5a6f9e__"`)
 		return

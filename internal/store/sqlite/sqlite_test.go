@@ -4034,6 +4034,74 @@ CREATE TABLE channel_poll_messages (
 	}
 }
 
+func TestSearchTokenizerMigrationRebuildsExistingIndexes(t *testing.T) {
+	ctx := context.Background()
+	const previousMigrationName = "20261206000001_search_fts5.sql"
+	const migrationName = "20261207000002_search_postgres_email_tokens.sql"
+	previousSQL, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+previousMigrationName)
+	if err != nil {
+		t.Fatalf("read previous search migration: %v", err)
+	}
+	migrationSQL, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+migrationName)
+	if err != nil {
+		t.Fatalf("read search tokenizer migration: %v", err)
+	}
+	schema := migration("20261206000000_search_sources.sql", `
+CREATE TABLE messages (message TEXT);
+CREATE TABLE channel_messages (message TEXT);
+CREATE TABLE users (first_name TEXT, last_name TEXT);
+CREATE TABLE channels (title TEXT);
+`)
+	previousMigration := migration(previousMigrationName, string(previousSQL))
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(schema, previousMigration))
+	if err != nil {
+		t.Fatalf("open prior search schema: %v", err)
+	}
+	for _, statement := range []string{
+		`INSERT INTO messages(message) VALUES ('contact foo@example.com')`,
+		`INSERT INTO channel_messages(message) VALUES ('contact foo@example.com')`,
+		`INSERT INTO users(first_name, last_name) VALUES ('foo@example.com', '')`,
+		`INSERT INTO channels(title) VALUES ('foo@example.com')`,
+	} {
+		if _, err := h.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("seed prior search row: %v", err)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close prior search schema: %v", err)
+	}
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(
+		schema,
+		previousMigration,
+		migration(migrationName, string(migrationSQL)),
+	))
+	if err != nil {
+		t.Fatalf("apply search tokenizer migration: %v", err)
+	}
+	defer closeTestDB(t, h)
+	for _, table := range []string{
+		"messages_search_fts", "channel_messages_search_fts", "users_search_fts", "channels_search_fts",
+	} {
+		query := `SELECT count(*) FROM ` + table + ` WHERE ` + table + ` MATCH ?`
+		var matches int
+		if err := h.QueryRowContext(ctx, query, `"foo@example.com"`).Scan(&matches); err != nil {
+			t.Fatalf("search rebuilt %s email token: %v", table, err)
+		}
+		if matches != 1 {
+			t.Errorf("rebuilt %s email matches = %d, want 1", table, matches)
+		}
+	}
+	var separatedMatches int
+	if err := h.QueryRowContext(ctx, `SELECT count(*) FROM messages_search_fts
+		WHERE messages_search_fts MATCH ?`, `"foo" AND "example" AND "com"`).Scan(&separatedMatches); err != nil {
+		t.Fatalf("search separated email components: %v", err)
+	}
+	if separatedMatches != 0 {
+		t.Fatalf("separated email component matches = %d, want 0", separatedMatches)
+	}
+}
+
 type migrationFile struct {
 	name string
 	body string

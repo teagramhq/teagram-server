@@ -3,6 +3,10 @@ package store_test
 import (
 	"context"
 	"errors"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -76,6 +80,122 @@ func TestSearchGlobalFTS5FindsOwnedMessagesInOrder(t *testing.T) {
 	}
 	if misses := searchGlobal(t, s, alice.ID, "zzzz-no-such-message", nil, 10); len(misses) != 0 {
 		t.Fatalf("no-match hits = %d, want 0", len(misses))
+	}
+}
+
+func TestSearchEmailTokensMatchAcrossSearchEntryPoints(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	owner := mustUser(t, s, "+15551329981")
+	peer := mustUser(t, s, "+15551329982")
+	matched := send(t, s, owner, peer, "contact foo@example.com.", 9981)
+	send(t, s, owner, peer, "contact foo example com", 9982)
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	dateOwned(t, s, owner.ID, matched.LocalID, base.Add(2*time.Second))
+
+	const channelID = int64(9983)
+	seedGlobalSearchChannel(t, s, channelID, owner.ID, "Email results", owner.ID)
+	seedGlobalSearchPost(t, s, channelID, 1, owner.ID, "contact foo@example.com.", base.Add(time.Second))
+	seedGlobalSearchPost(t, s, channelID, 2, owner.ID, "contact foo example com", base.Add(3*time.Second))
+
+	messages, err := s.SearchMessages(ctx, owner.ID, store.PeerTypeUser, peer.ID, "foo@example.com", 0, 10)
+	if err != nil {
+		t.Fatalf("search messages by email: %v", err)
+	}
+	if len(messages) != 1 || messages[0].LocalID != matched.LocalID {
+		t.Fatalf("message email matches = %v, want only message %d", messages, matched.LocalID)
+	}
+
+	posts, err := s.SearchChannelPosts(ctx, owner.ID, channelID, "foo@example.com", 0, 10)
+	if err != nil {
+		t.Fatalf("search channel posts by email: %v", err)
+	}
+	if len(posts) != 1 || posts[0].LocalID != 1 {
+		t.Fatalf("channel email matches = %v, want only post 1", posts)
+	}
+
+	hits := searchGlobal(t, s, owner.ID, "foo@example.com", nil, 10)
+	want := []globalKey{
+		{peerType: store.PeerTypeUser, peerID: peer.ID, msgID: matched.LocalID},
+		{peerType: store.PeerTypeChannel, peerID: channelID, msgID: 1},
+	}
+	if got := keysOf(hits); !slices.Equal(got, want) {
+		t.Fatalf("global email matches = %v, want ordered ids %v", got, want)
+	}
+}
+
+func TestSearchGlobalPageStartsWithFTSMatchCandidates(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TG_DIALECT") != "sqlite" {
+		t.Skip("requires TG_DIALECT=sqlite query plans")
+	}
+	s := open(t)
+	ctx := context.Background()
+	owner := mustUser(t, s, "+15551329971")
+	peer := mustUser(t, s, "+15551329972")
+	send(t, s, owner, peer, "rare global search token", 9971)
+	querySource, err := os.ReadFile("sqlite/queries/SearchGlobalPage.sql")
+	if err != nil {
+		t.Fatalf("read SQLite global search query: %v", err)
+	}
+	argument := regexp.MustCompile(`sqlc\.arg\(([a-z_]+)\)`)
+	argumentNames := argument.FindAllStringSubmatch(string(querySource), -1)
+	query := argument.ReplaceAllString(string(querySource), "?")
+	values := map[string]any{
+		"owner_id": owner.ID, "query": "rare", "has_cursor": false,
+		"tie_lo": time.Unix(0, 0), "tie_hi": time.Unix(0, 0),
+		"offset_peer_type": int16(0), "offset_peer_id": int64(0), "offset_id": int64(0),
+		"channel_ids": []int64{}, "lim": int32(10),
+	}
+	for _, term := range []string{"rare", "absent"} {
+		values["query"] = term
+		hits := searchGlobal(t, s, owner.ID, term, nil, 10)
+		wantHits := 0
+		if term == "rare" {
+			wantHits = 1
+		}
+		if len(hits) != wantHits {
+			t.Fatalf("global search %q returned %d hits, want %d", term, len(hits), wantHits)
+		}
+		args := make([]any, len(argumentNames))
+		for i, match := range argumentNames {
+			args[i] = values[match[1]]
+		}
+		rows, err := store.QueryStoreSQLForTest(ctx, s, "EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatalf("explain global search page for %q: %v", term, err)
+		}
+		var details []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatalf("scan global search query plan for %q: %v", term, err)
+			}
+			details = append(details, detail)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("read global search query plan for %q: %v", term, err)
+		}
+		rows.Close()
+		plan := strings.Join(details, "\n")
+		for _, table := range []string{"messages_search_fts", "channel_messages_search_fts"} {
+			if !strings.Contains(plan, "SCAN "+table+" VIRTUAL TABLE INDEX") {
+				t.Fatalf("global search %q does not drive candidates from %s:\n%s", term, table, plan)
+			}
+		}
+		if !strings.Contains(plan, "SEARCH m USING INTEGER PRIMARY KEY (rowid=?)") ||
+			!strings.Contains(plan, "SEARCH cm USING INTEGER PRIMARY KEY (rowid=?)") {
+			t.Fatalf("global search %q does not join FTS candidates by rowid:\n%s", term, plan)
+		}
+		for _, detail := range details {
+			if strings.HasPrefix(detail, "SCAN m ") || strings.HasPrefix(detail, "SCAN cm ") {
+				t.Fatalf("global search %q scans message history before applying FTS:\n%s", term, plan)
+			}
+		}
 	}
 }
 

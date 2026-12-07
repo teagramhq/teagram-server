@@ -63,6 +63,22 @@ func TestSQLitePoolRawSQLSupportsPoolAndTransactionCalls(t *testing.T) {
 	if about != "pool raw SQL" {
 		t.Fatalf("pool raw SQL returned about %q, want %q", about, "pool raw SQL")
 	}
+	if _, err := store.rawDB().Exec(ctx,
+		`UPDATE users SET about = $2 WHERE id = $1`, user.ID, "reordered raw SQL write"); err != nil {
+		t.Fatalf("execute reordered raw SQL through pool: %v", err)
+	}
+	var first, second, repeated string
+	if err := store.rawDB().QueryRow(ctx,
+		`SELECT $2, $1, $2`, "first", "second").Scan(&first, &second, &repeated); err != nil {
+		t.Fatalf("query reordered and repeated raw SQL arguments: %v", err)
+	}
+	if first != "second" || second != "first" || repeated != "second" {
+		t.Fatalf("reordered raw SQL values = %q, %q, %q, want %q, %q, %q", first, second, repeated,
+			"second", "first", "second")
+	}
+	if got := rewriteSQLiteRawSQL(`SELECT $2, '$1', $1 -- $2`); got != `SELECT ?2, '$1', ?1 -- $2` {
+		t.Fatalf("SQLite raw placeholder rewrite changed protected text: %q", got)
+	}
 	arrayRows, err := store.rawDB().Query(ctx,
 		`SELECT id FROM users WHERE id = ANY($1::bigint[]) FOR SHARE`, []int64{user.ID})
 	if err != nil {

@@ -182,16 +182,13 @@ WITH owned AS (
            m.peer_type AS peer_type,
            m.peer_id AS peer_id,
            m.local_id AS msg_id
-    FROM messages m
-    WHERE m.owner_id = ?2
+    FROM messages_search_fts
+    JOIN messages m ON m.rowid = messages_search_fts.rowid
+    WHERE messages_search_fts MATCH sqlite_fts5_query(?3)
+      AND m.owner_id = ?2
       AND m.peer_type IN (1, 2)
       AND m.deleted = false
       AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-      AND EXISTS (
-          SELECT 1 FROM messages_search_fts
-          WHERE messages_search_fts.rowid = m.rowid
-            AND messages_search_fts MATCH sqlite_fts5_query(?3)
-      )
       AND (?4 = false
            OR m.date < ?5
            OR (m.date <= ?6
@@ -204,16 +201,13 @@ WITH owned AS (
            3 AS peer_type,
            cm.channel_id AS peer_id,
            cm.local_id AS msg_id
-    FROM channel_messages cm
-    WHERE cm.channel_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?10))
+    FROM channel_messages_search_fts
+    JOIN channel_messages cm ON cm.rowid = channel_messages_search_fts.rowid
+    WHERE channel_messages_search_fts MATCH sqlite_fts5_query(?3)
+      AND cm.channel_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?10))
       AND cm.deleted = false
       AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
       AND cm.action_type = 0
-      AND EXISTS (
-          SELECT 1 FROM channel_messages_search_fts
-          WHERE channel_messages_search_fts.rowid = cm.rowid
-            AND channel_messages_search_fts MATCH sqlite_fts5_query(?3)
-      )
       AND EXISTS (
           SELECT 1 FROM channel_participants cp
           WHERE cp.channel_id = cm.channel_id

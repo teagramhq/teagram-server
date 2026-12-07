@@ -24,7 +24,14 @@ func newSQLiteQueryValidator(root string) (*sqliteQueryValidator, error) {
 	closeOnError := func(err error) (*sqliteQueryValidator, error) {
 		return nil, errors.Join(err, conn.Close())
 	}
-	if err := fts5.Register(conn); err != nil {
+	if err := fts5.RegisterCustom(conn, func(api *fts5.API) error {
+		return api.CreateTokenizer("teagram_search", func(args []string) (fts5.Tokenizer, error) {
+			if len(args) != 0 {
+				return nil, fmt.Errorf("unexpected tokenizer arguments: %v", args)
+			}
+			return sqliteValidationTokenizer{}, nil
+		})
+	}); err != nil {
 		return closeOnError(fmt.Errorf("register FTS5 validator module: %w", err))
 	}
 	if err := registerSQLiteValidationFunctions(conn); err != nil {
@@ -49,6 +56,12 @@ func newSQLiteQueryValidator(root string) (*sqliteQueryValidator, error) {
 		}
 	}
 	return validator, nil
+}
+
+type sqliteValidationTokenizer struct{}
+
+func (sqliteValidationTokenizer) Tokenize(_ fts5.TokenizeFlag, _ string, _ string, _ fts5.TokenCallback) error {
+	return nil
 }
 
 func registerSQLiteValidationFunctions(conn *sqlite3.Conn) error {

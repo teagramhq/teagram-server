@@ -109,7 +109,33 @@ func rewriteSQLiteRawCode(code string) string {
 	code = sqliteRawClock.ReplaceAllString(code, "sqlite_now_unix_micros()")
 	code = sqliteRawGreatest.ReplaceAllString(code, "sqlite_greatest(")
 	code = sqliteRawLeast.ReplaceAllString(code, "sqlite_least(")
-	return sqliteRawLocks.ReplaceAllString(code, "")
+	code = sqliteRawLocks.ReplaceAllString(code, "")
+	return rewriteSQLiteNumberedParameters(code)
+}
+
+func rewriteSQLiteNumberedParameters(code string) string {
+	var output strings.Builder
+	for offset := 0; offset < len(code); {
+		if code[offset] != '$' || offset+1 == len(code) || code[offset+1] < '1' || code[offset+1] > '9' {
+			output.WriteByte(code[offset])
+			offset++
+			continue
+		}
+		end := offset + 2
+		for end < len(code) && code[end] >= '0' && code[end] <= '9' {
+			end++
+		}
+		if end < len(code) && (code[end] == '_' || code[end] == '$' ||
+			(code[end] >= 'a' && code[end] <= 'z') || (code[end] >= 'A' && code[end] <= 'Z')) {
+			output.WriteString(code[offset:end])
+			offset = end
+			continue
+		}
+		output.WriteByte('?')
+		output.WriteString(code[offset+1 : end])
+		offset = end
+	}
+	return output.String()
 }
 
 type sqliteRawDBTX interface {

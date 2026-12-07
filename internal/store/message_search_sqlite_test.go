@@ -18,13 +18,15 @@ func TestSearchMessagesDialectParityCases(t *testing.T) {
 	first := send(t, s, owner, peer, "red fox crossing", 6101)
 	second := send(t, s, owner, peer, "red fox sleeping", 6102)
 	third := send(t, s, owner, peer, "red bird crossing", 6103)
+	hyphenated := send(t, s, owner, peer, "red-fox landing", 6104)
 
 	for _, tc := range []struct {
 		name    string
 		query   string
 		wantIDs []int64
 	}{
-		{name: "multiple words", query: "red fox", wantIDs: []int64{second.LocalID, first.LocalID}},
+		{name: "multiple words", query: "red fox", wantIDs: []int64{hyphenated.LocalID, second.LocalID, first.LocalID}},
+		{name: "hyphenated word component", query: "fox", wantIDs: []int64{hyphenated.LocalID, second.LocalID, first.LocalID}},
 		{name: "single word", query: "crossing", wantIDs: []int64{third.LocalID, first.LocalID}},
 		{name: "prefix term", query: "cross", wantIDs: nil},
 		{name: "no match", query: "zzzz-no-such-message", wantIDs: nil},
