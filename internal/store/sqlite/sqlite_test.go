@@ -3870,6 +3870,170 @@ END;
 	}
 }
 
+func TestCustomEmojiReferenceMigrationBackfillsAndMaintainsIndexedReferences(t *testing.T) {
+	ctx := context.Background()
+	const migrationName = "20261207000001_custom_emoji_message_references.sql"
+	migrationSQL, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+migrationName)
+	if err != nil {
+		t.Fatalf("read custom emoji reference migration: %v", err)
+	}
+	schema := migration("20261206000001_schema.sql", `
+CREATE TABLE messages (
+	owner_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	deleted INTEGER NOT NULL DEFAULT 0,
+	expires_at INTEGER,
+	entities TEXT,
+	PRIMARY KEY (owner_id, local_id)
+);
+CREATE TABLE channel_messages (
+	channel_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	deleted INTEGER NOT NULL DEFAULT 0,
+	expires_at INTEGER,
+	entities TEXT,
+	PRIMARY KEY (channel_id, local_id)
+);
+CREATE TABLE polls (
+	id INTEGER PRIMARY KEY,
+	description_entities TEXT NOT NULL
+);
+CREATE TABLE poll_message_copies (
+	owner_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	poll_id INTEGER NOT NULL,
+	PRIMARY KEY (owner_id, local_id)
+);
+CREATE TABLE channel_poll_messages (
+	channel_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	poll_id INTEGER NOT NULL,
+	PRIMARY KEY (channel_id, local_id)
+);
+`)
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(schema))
+	if err != nil {
+		t.Fatalf("open pre-reference SQLite schema: %v", err)
+	}
+	seed := []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO messages(owner_id, local_id, entities) VALUES (1, 1, ?)`, []any{`{"version":1,"entities":[{"type":18,"argument":101}]}`}},
+		{`INSERT INTO channel_messages(channel_id, local_id, entities) VALUES (9, 1, ?)`, []any{`{"version":1,"entities":[{"type":18,"argument":201}]}`}},
+		{`INSERT INTO polls(id, description_entities) VALUES (1, ?)`, []any{`{"version":1,"entities":[{"type":18,"argument":301}]}`}},
+		{`INSERT INTO polls(id, description_entities) VALUES (2, ?)`, []any{`{"version":1,"entities":[{"type":18,"argument":401}]}`}},
+		{`INSERT INTO poll_message_copies(owner_id, local_id, poll_id) VALUES (1, 2, 1)`, nil},
+		{`INSERT INTO channel_poll_messages(channel_id, local_id, poll_id) VALUES (9, 2, 2)`, nil},
+		{`WITH RECURSIVE ids(id) AS (
+			SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 502
+		) INSERT INTO messages(owner_id, local_id, entities)
+		  SELECT 2, id, ? FROM ids`, []any{`{"version":1,"entities":[{"type":18,"argument":501}]}`}},
+	}
+	for _, statement := range seed {
+		if _, err := h.ExecContext(ctx, statement.query, statement.args...); err != nil {
+			t.Fatalf("seed pre-reference SQLite row: %v", err)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close pre-reference SQLite schema: %v", err)
+	}
+
+	allMigrations := migrationFS(schema, migration(migrationName, string(migrationSQL)))
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, allMigrations)
+	if err != nil {
+		t.Fatalf("apply custom emoji reference migration: %v", err)
+	}
+	defer closeTestDB(t, h)
+	for _, want := range []struct {
+		kind, scope, local, file int64
+	}{
+		{0, 1, 1, 101},
+		{1, 9, 1, 201},
+		{2, 1, 2, 301},
+		{3, 9, 2, 401},
+	} {
+		var count int
+		if err := h.QueryRowContext(ctx, `
+			SELECT count(*) FROM _sqlite_custom_emoji_message_references
+			WHERE source_kind = ? AND scope_id = ? AND local_id = ? AND file_id = ?`,
+			want.kind, want.scope, want.local, want.file).Scan(&count); err != nil {
+			t.Fatalf("read backfilled custom emoji reference %+v: %v", want, err)
+		}
+		if count != 1 {
+			t.Errorf("backfilled custom emoji reference %+v appears %d times, want once", want, count)
+		}
+	}
+	var pagedCount int
+	if err := h.QueryRowContext(ctx, `
+		SELECT count(*) FROM _sqlite_custom_emoji_message_references
+		WHERE source_kind = 0 AND scope_id = 2 AND file_id = 501
+	`).Scan(&pagedCount); err != nil {
+		t.Fatalf("count references across backfill batches: %v", err)
+	}
+	if pagedCount != 502 {
+		t.Fatalf("backfilled message references = %d, want all 502 rows across batches", pagedCount)
+	}
+
+	var plan strings.Builder
+	rows, err := h.QueryContext(ctx, `EXPLAIN QUERY PLAN
+		SELECT file_id FROM _sqlite_custom_emoji_message_references
+		INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
+		WHERE source_kind = 0 AND scope_id = 1 AND entity_type = 18 AND file_id = 101`)
+	if err != nil {
+		t.Fatalf("explain indexed custom emoji lookup: %v", err)
+	}
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			if closeErr := rows.Close(); closeErr != nil {
+				t.Errorf("close custom emoji lookup plan: %v", closeErr)
+			}
+			t.Fatalf("scan custom emoji lookup plan: %v", err)
+		}
+		fmt.Fprintln(&plan, detail)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close custom emoji lookup plan: %v", err)
+	}
+	if !strings.Contains(plan.String(), "_sqlite_custom_emoji_message_references_lookup_idx") {
+		t.Fatalf("custom emoji lookup plan = %q, want scoped reference index", plan.String())
+	}
+
+	for _, update := range []struct {
+		query string
+		args  []any
+	}{
+		{`UPDATE messages SET entities = ? WHERE owner_id = 1 AND local_id = 1`, []any{`{"version":1,"entities":[{"type":18,"argument":102}]}`}},
+		{`UPDATE channel_messages SET entities = ? WHERE channel_id = 9 AND local_id = 1`, []any{`{"version":1,"entities":[{"type":18,"argument":202}]}`}},
+		{`UPDATE polls SET description_entities = ? WHERE id = 1`, []any{`{"version":1,"entities":[{"type":18,"argument":302}]}`}},
+	} {
+		if _, err := h.ExecContext(ctx, update.query, update.args...); err != nil {
+			t.Fatalf("update custom emoji reference source: %v", err)
+		}
+	}
+	for _, want := range []struct {
+		kind, scope, local, file int64
+	}{
+		{0, 1, 1, 102},
+		{1, 9, 1, 202},
+		{2, 1, 2, 302},
+	} {
+		var count int
+		if err := h.QueryRowContext(ctx, `
+			SELECT count(*) FROM _sqlite_custom_emoji_message_references
+			WHERE source_kind = ? AND scope_id = ? AND local_id = ? AND file_id = ?`,
+			want.kind, want.scope, want.local, want.file).Scan(&count); err != nil {
+			t.Fatalf("read refreshed custom emoji reference %+v: %v", want, err)
+		}
+		if count != 1 {
+			t.Errorf("refreshed custom emoji reference %+v appears %d times, want once", want, count)
+		}
+	}
+}
+
 type migrationFile struct {
 	name string
 	body string

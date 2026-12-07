@@ -1022,6 +1022,9 @@ func openWithMigrationsAndWriterGroup(ctx context.Context, path string, key []by
 	if err := migrate(ctx, writer, migrations); err != nil {
 		return nil, closeWriterOnError(writer, err)
 	}
+	if err := backfillCustomEmojiMessageReferences(ctx, writer); err != nil {
+		return nil, closeWriterOnError(writer, err)
+	}
 	var serverAdminGuard bool
 	if err := writer.QueryRowContext(ctx, `
 		SELECT EXISTS (

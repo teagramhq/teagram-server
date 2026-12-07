@@ -1803,90 +1803,66 @@ WITH requested AS (
       AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
       AND c.deleted_at IS NULL
 ), referenced AS (
-    SELECT CAST(json_extract(entity.value, '$.argument') AS TEXT) AS file_id
-    FROM messages m
-    JOIN json_each(
-        CASE
-            WHEN json_valid(m.entities) THEN
-                CASE WHEN json_type(m.entities, '$.entities') = 'array'
-                     THEN json_extract(m.entities, '$.entities') ELSE '[]' END
-            ELSE '[]'
-        END
-    ) AS entity
-    WHERE m.owner_id = ?2
+    SELECT CAST(ref.file_id AS TEXT) AS file_id
+    FROM requested
+    JOIN _sqlite_custom_emoji_message_references AS ref
+      INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
+      ON ref.file_id = CAST(requested.file_id AS INTEGER)
+    JOIN messages m ON m.owner_id = ref.scope_id AND m.local_id = ref.local_id
+    WHERE ref.source_kind = 0
+      AND ref.scope_id = ?2
+      AND ref.entity_type = ?3
       AND m.deleted = false
       AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-      AND json_type(entity.value, '$.type') = 'integer'
-      AND json_extract(entity.value, '$.type') = ?3
-      AND json_type(entity.value, '$.argument') = 'integer'
-      AND CAST(json_extract(entity.value, '$.argument') AS TEXT) IN (SELECT file_id FROM requested)
 
     UNION ALL
 
-    SELECT CAST(json_extract(entity.value, '$.argument') AS TEXT) AS file_id
-    FROM channel_messages cm
-    JOIN visible_channels vc ON vc.channel_id = cm.channel_id
-    JOIN json_each(
-        CASE
-            WHEN json_valid(cm.entities) THEN
-                CASE WHEN json_type(cm.entities, '$.entities') = 'array'
-                     THEN json_extract(cm.entities, '$.entities') ELSE '[]' END
-            ELSE '[]'
-        END
-    ) AS entity
-    WHERE cm.local_id > vc.available_min_id
+    SELECT CAST(ref.file_id AS TEXT) AS file_id
+    FROM requested
+    JOIN _sqlite_custom_emoji_message_references AS ref
+      INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
+      ON ref.file_id = CAST(requested.file_id AS INTEGER)
+    JOIN visible_channels vc ON vc.channel_id = ref.scope_id
+    JOIN channel_messages cm ON cm.channel_id = ref.scope_id AND cm.local_id = ref.local_id
+    WHERE ref.source_kind = 1
+      AND ref.entity_type = ?3
+      AND cm.local_id > vc.available_min_id
       AND cm.deleted = false
       AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-      AND json_type(entity.value, '$.type') = 'integer'
-      AND json_extract(entity.value, '$.type') = ?3
-      AND json_type(entity.value, '$.argument') = 'integer'
-      AND CAST(json_extract(entity.value, '$.argument') AS TEXT) IN (SELECT file_id FROM requested)
 
     UNION ALL
 
-    SELECT CAST(json_extract(document.value, '$.argument') AS TEXT) AS file_id
-    FROM poll_message_copies copy
+    SELECT CAST(ref.file_id AS TEXT) AS file_id
+    FROM requested
+    JOIN _sqlite_custom_emoji_message_references AS ref
+      INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
+      ON ref.file_id = CAST(requested.file_id AS INTEGER)
+    JOIN poll_message_copies copy
+      ON copy.owner_id = ref.scope_id AND copy.local_id = ref.local_id
     JOIN messages m ON m.owner_id = copy.owner_id AND m.local_id = copy.local_id
-    JOIN polls p ON p.id = copy.poll_id
-    JOIN json_each(
-        CASE
-            WHEN json_valid(p.description_entities) THEN
-                CASE WHEN json_type(p.description_entities, '$.entities') = 'array'
-                     THEN json_extract(p.description_entities, '$.entities') ELSE '[]' END
-            ELSE '[]'
-        END
-    ) AS document
-    WHERE copy.owner_id = ?2
+    WHERE ref.source_kind = 2
+      AND ref.scope_id = ?2
+      AND ref.entity_type = ?3
       AND m.deleted = false
       AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-      AND json_type(document.value, '$.type') = 'integer'
-      AND json_extract(document.value, '$.type') = ?3
-      AND json_type(document.value, '$.argument') = 'integer'
-      AND CAST(json_extract(document.value, '$.argument') AS TEXT) IN (SELECT file_id FROM requested)
 
     UNION ALL
 
-    SELECT CAST(json_extract(document.value, '$.argument') AS TEXT) AS file_id
-    FROM visible_channels vc
-    JOIN channel_poll_messages copy ON copy.channel_id = vc.channel_id
+    SELECT CAST(ref.file_id AS TEXT) AS file_id
+    FROM requested
+    JOIN _sqlite_custom_emoji_message_references AS ref
+      INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
+      ON ref.file_id = CAST(requested.file_id AS INTEGER)
+    JOIN visible_channels vc ON vc.channel_id = ref.scope_id
+    JOIN channel_poll_messages copy
+      ON copy.channel_id = ref.scope_id AND copy.local_id = ref.local_id
     JOIN channel_messages cm
       ON cm.channel_id = copy.channel_id AND cm.local_id = copy.local_id
-    JOIN polls p ON p.id = copy.poll_id
-    JOIN json_each(
-        CASE
-            WHEN json_valid(p.description_entities) THEN
-                CASE WHEN json_type(p.description_entities, '$.entities') = 'array'
-                     THEN json_extract(p.description_entities, '$.entities') ELSE '[]' END
-            ELSE '[]'
-        END
-    ) AS document
-    WHERE cm.local_id > vc.available_min_id
+    WHERE ref.source_kind = 3
+      AND ref.entity_type = ?3
+      AND cm.local_id > vc.available_min_id
       AND cm.deleted = false
       AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-      AND json_type(document.value, '$.type') = 'integer'
-      AND json_extract(document.value, '$.type') = ?3
-      AND json_type(document.value, '$.argument') = 'integer'
-      AND CAST(json_extract(document.value, '$.argument') AS TEXT) IN (SELECT file_id FROM requested)
 )
 SELECT DISTINCT CAST(requested.file_id AS INTEGER)
 FROM requested
