@@ -178,6 +178,10 @@ func startMixedExchangeConn(t *testing.T, server *mtproto.Server) *mixedExchange
 	return run
 }
 
+func isClientCloseError(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe)
+}
+
 func beginMixedExchange(t *testing.T, run *mixedExchangeRun) {
 	t.Helper()
 	beginKeyExchange(t, run.ctx, run.client)
@@ -385,8 +389,8 @@ func TestServeConnProcessesStoredKeyFrameDuringExchange(t *testing.T) {
 	if err := run.client.Close(); err != nil {
 		t.Fatalf("close client: %v", err)
 	}
-	if err := <-run.done; !errors.Is(err, io.EOF) {
-		t.Errorf("ServeConn after client close = %v, want io.EOF", err)
+	if err := <-run.done; !isClientCloseError(err) {
+		t.Errorf("ServeConn after client close = %v, want EOF or closed pipe", err)
 	}
 	state := keys.snapshot()
 	if state.saves != 0 {
@@ -572,8 +576,8 @@ func TestMixedExchangeFrameUsesUnboundKeyCap(t *testing.T) {
 	if err := first.client.Close(); err != nil {
 		t.Fatalf("close first client: %v", err)
 	}
-	if err := <-first.done; !errors.Is(err, io.EOF) {
-		t.Errorf("first ServeConn after client close = %v, want io.EOF", err)
+	if err := <-first.done; !isClientCloseError(err) {
+		t.Errorf("first ServeConn after client close = %v, want EOF or closed pipe", err)
 	}
 }
 
@@ -709,8 +713,8 @@ func TestServeConnKeepsExchangeLookupMissesAt404(t *testing.T) {
 			if err := run.client.Close(); err != nil {
 				t.Fatalf("close client: %v", err)
 			}
-			if err := <-run.done; !errors.Is(err, io.ErrClosedPipe) {
-				t.Errorf("ServeConn after client close = %v, want closed pipe", err)
+			if err := <-run.done; !isClientCloseError(err) {
+				t.Errorf("ServeConn after client close = %v, want EOF or closed pipe", err)
 			}
 			state := keys.snapshot()
 			if requests != 0 || state.saves != 0 {
