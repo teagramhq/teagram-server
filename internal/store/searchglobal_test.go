@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -85,24 +84,49 @@ func TestSearchGlobalFTS5FindsOwnedMessagesInOrder(t *testing.T) {
 // seed that lands every row in one second only ever exercises the tie-breakers.
 func dateOwned(t *testing.T, s *store.Store, ownerID, localID int64, at time.Time) {
 	t.Helper()
-	if _, err := store.StorePool(s).Exec(context.Background(),
+	if err := store.ExecStoreSQLForTest(context.Background(), s,
 		`UPDATE messages SET date = $1 WHERE owner_id = $2 AND local_id = $3`, at, ownerID, localID); err != nil {
 		t.Fatalf("set owned date: %v", err)
 	}
 }
 
-func datePost(t *testing.T, s *store.Store, channelID, localID int64, at time.Time) {
+func seedGlobalSearchChannel(t *testing.T, s *store.Store, channelID, creatorID int64, title string, members ...int64) {
 	t.Helper()
-	if _, err := store.StorePool(s).Exec(context.Background(),
-		`UPDATE channel_messages SET date = $1 WHERE channel_id = $2 AND local_id = $3`, at, channelID, localID); err != nil {
-		t.Fatalf("set post date: %v", err)
+	ctx := context.Background()
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`INSERT INTO channels (id, title, creator_id, megagroup, publicly_discoverable)
+		 VALUES ($1, $2, $3, false, false)`, channelID, title, creatorID); err != nil {
+		t.Fatalf("insert search channel: %v", err)
+	}
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`INSERT INTO channel_state (channel_id, pts, next_local_id) VALUES ($1, 1, 2)`, channelID); err != nil {
+		t.Fatalf("insert search channel state: %v", err)
+	}
+	for _, userID := range members {
+		role := int32(0)
+		if userID == creatorID {
+			role = 2
+		}
+		if err := store.ExecStoreSQLForTest(ctx, s,
+			`INSERT INTO channel_participants (channel_id, user_id, role, join_pts, available_min_id)
+			 VALUES ($1, $2, $3, 1, 0)`, channelID, userID, role); err != nil {
+			t.Fatalf("insert search channel member %d: %v", userID, err)
+		}
+	}
+}
+
+func seedGlobalSearchPost(t *testing.T, s *store.Store, channelID, localID, authorID int64, text string, at time.Time) {
+	t.Helper()
+	if err := store.ExecStoreSQLForTest(context.Background(), s,
+		`INSERT INTO channel_messages (channel_id, local_id, from_id, date, message)
+		 VALUES ($1, $2, $3, $4, $5)`, channelID, localID, authorID, at, text); err != nil {
+		t.Fatalf("insert search channel post: %v", err)
 	}
 }
 
 // A caller in a 1:1, a chat and a channel gets hits from all three in one page,
 // newest-first, each carrying the peer it belongs to.
 func TestSearchGlobalUnionsEveryPeerKind(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -114,29 +138,21 @@ func TestSearchGlobalUnionsEveryPeerKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create chat: %v", err)
 	}
-	chatMsg, _, _, err := s.SendChatMessage(ctx, store.FanOut{
-		ChatID: chat.ID, FromID: bob.ID, Text: "chat deadline moved", RandomID: 9002,
-	})
-	if err != nil {
-		t.Fatalf("send chat message: %v", err)
-	}
-	ch := mustChannel(t, s, alice.ID, "News")
-	notice, _ := post(t, s, ch.ID, alice.ID, "channel deadline notice", 9003)
-	// A post nobody searched for, so a match is never just "everything".
-	post(t, s, ch.ID, alice.ID, "unrelated chatter", 9004)
-
-	// alice's own copy of the fan-out carries her local_id, not the sender's.
-	aliceChatCopy, err := s.SearchMessages(ctx, alice.ID, store.PeerTypeChat, chat.ID, "deadline", 0, 10)
-	if err != nil || len(aliceChatCopy) != 1 {
-		t.Fatalf("locate alice's chat copy: %d rows, err %v", len(aliceChatCopy), err)
-	}
-	if aliceChatCopy[0].Text != chatMsg.Text {
-		t.Fatalf("chat copy = %q, want %q", aliceChatCopy[0].Text, chatMsg.Text)
-	}
-
+	chatText := "chat deadline moved"
+	chatLocalID := int64(9002)
 	base := time.Now().Add(-time.Hour).Truncate(time.Second)
-	datePost(t, s, ch.ID, notice.LocalID, base)
-	dateOwned(t, s, alice.ID, aliceChatCopy[0].LocalID, base.Add(time.Second))
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`INSERT INTO messages (owner_id, local_id, peer_id, from_id, date, message, "out", peer_type)
+		 VALUES ($1, $2, $3, $4, $5, $6, false, $7)`,
+		alice.ID, chatLocalID, chat.ID, bob.ID, base.Add(time.Second), chatText, store.PeerTypeChat,
+	); err != nil {
+		t.Fatalf("insert chat copy: %v", err)
+	}
+	const channelID = int64(9003)
+	seedGlobalSearchChannel(t, s, channelID, alice.ID, "News", alice.ID)
+	seedGlobalSearchPost(t, s, channelID, 1, alice.ID, "channel deadline notice", base)
+	// A post nobody searched for, so a match is never just "everything".
+	seedGlobalSearchPost(t, s, channelID, 2, alice.ID, "unrelated chatter", base.Add(3*time.Second))
 	dateOwned(t, s, alice.ID, dm.PeerLocalID, base.Add(2*time.Second))
 
 	hits := searchGlobal(t, s, alice.ID, "deadline", nil, 20)
@@ -150,7 +166,7 @@ func TestSearchGlobalUnionsEveryPeerKind(t *testing.T) {
 	}{
 		{store.PeerTypeUser, bob.ID, "the deadline is monday"},
 		{store.PeerTypeChat, chat.ID, "chat deadline moved"},
-		{store.PeerTypeChannel, ch.ID, "channel deadline notice"},
+		{store.PeerTypeChannel, channelID, "channel deadline notice"},
 	}
 	for i, w := range want {
 		if hits[i].PeerType != w.peerType || hits[i].PeerID != w.peerID || hitText(t, hits[i]) != w.text {
@@ -167,7 +183,6 @@ func TestSearchGlobalUnionsEveryPeerKind(t *testing.T) {
 // a banned member get the same empty channel result, and a caller in no dialogs
 // at all gets an empty page rather than an error.
 func TestSearchGlobalGatesChannelPostsOnUnbannedMembership(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -175,15 +190,9 @@ func TestSearchGlobalGatesChannelPostsOnUnbannedMembership(t *testing.T) {
 	member := mustUser(t, s, "+15551320012")
 	outsider := mustUser(t, s, "+15551320013")
 
-	ch := mustChannel(t, s, owner.ID, "Ops")
-	hash, err := s.CreateChannelInvite(ctx, ch.ID, owner.ID)
-	if err != nil {
-		t.Fatalf("create invite: %v", err)
-	}
-	if _, _, err = s.JoinChannelByInvite(ctx, hash, member.ID); err != nil {
-		t.Fatalf("join: %v", err)
-	}
-	post(t, s, ch.ID, owner.ID, "deadline for the migration", 9101)
+	const channelID = int64(9101)
+	seedGlobalSearchChannel(t, s, channelID, owner.ID, "Ops", owner.ID, member.ID)
+	seedGlobalSearchPost(t, s, channelID, 1, owner.ID, "deadline for the migration", time.Now())
 	// The member also has a 1:1 hit, so a lost channel arm is visible as the
 	// channel row disappearing rather than as an empty response.
 	send(t, s, member, owner, "deadline in dm", 9102)
@@ -196,7 +205,10 @@ func TestSearchGlobalGatesChannelPostsOnUnbannedMembership(t *testing.T) {
 	}
 
 	until := time.Now().Add(time.Hour)
-	if err = store.SetChannelBan(ctx, s, ch.ID, member.ID, &until); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`UPDATE channel_participants SET banned_until = $1 WHERE channel_id = $2 AND user_id = $3`,
+		until, channelID, member.ID,
+	); err != nil {
 		t.Fatalf("ban: %v", err)
 	}
 	hits := searchGlobal(t, s, member.ID, "deadline", nil, 20)
@@ -298,14 +310,10 @@ func TestSearchGlobalRefillCapReportsContentionNotExhaustion(t *testing.T) {
 	}
 }
 
-// A row whose transaction opened before a page sequence started and committed
-// during it becomes visible with a date behind the cursor, because `date`
-// defaults to now() and Postgres evaluates that at transaction start. The
-// accepted contract is that it may be served at most once and must perturb
-// nothing: every row committed at sequence start is still served exactly once,
-// in order.
+// A row committed after the first page's keys are read becomes visible to later
+// cursor pages. It may be served at most once and must not perturb the rows
+// that existed when the sequence started.
 func TestSearchGlobalLateCommitPerturbsNoSnapshotRow(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -319,31 +327,29 @@ func TestSearchGlobalLateCommitPerturbsNoSnapshotRow(t *testing.T) {
 	if len(snapshot) != 3 {
 		t.Fatalf("snapshot = %d hits, want 3", len(snapshot))
 	}
-	// Behind the newest row, so the keyset admits it once it is visible.
-	behind := snapshot[1].Rate
+	lateDate := time.Unix(snapshot[len(snapshot)-1].Rate-1, 0).UTC()
+	var once sync.Once
+	store.SetSearchPageHook(s, func() {
+		once.Do(func() {
+			if err := store.ExecStoreSQLForTest(ctx, s,
+				`INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, "out", date)
+				 VALUES ($1, $2, 1, $3, $3, 'deadline late commit', false, $4)`,
+				alice.ID, int64(9000), bob.ID, lateDate,
+			); err != nil {
+				t.Errorf("insert late row: %v", err)
+			}
+		})
+	})
+	defer store.SetSearchPageHook(s, nil)
 
-	tx, err := store.StorePool(s).Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin: %v", err)
-	}
-	if _, err = tx.Exec(ctx,
-		`INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, date)
-		 VALUES ($1, $2, 1, $3, $3, 'deadline late commit', false, to_timestamp($4))`,
-		alice.ID, int64(9000), bob.ID, behind); err != nil {
-		t.Fatalf("insert late row: %v", err)
-	}
-
-	// Page 1 runs while that row is still uncommitted, so it is not in the
-	// sequence's snapshot.
+	// The hook commits the row after page 1's key query, so page 1 cannot
+	// include it but subsequent pages can.
 	page := searchGlobal(t, s, alice.ID, "deadline", nil, 1)
 	if len(page) != 1 {
 		t.Fatalf("page 1 = %d hits, want 1", len(page))
 	}
 	cursor := &store.GlobalSearchCursor{
 		Rate: page[0].Rate, PeerType: page[0].PeerType, PeerID: page[0].PeerID, MsgID: hitID(page[0]),
-	}
-	if err = tx.Commit(ctx); err != nil {
-		t.Fatalf("commit late row: %v", err)
 	}
 
 	seen := map[globalKey]int{}
@@ -403,7 +409,6 @@ func TestSearchGlobalLateCommitPerturbsNoSnapshotRow(t *testing.T) {
 // page yields, in the same order: no duplicate, no skip, across three peer kinds
 // whose id spaces are not comparable and whose dates collide.
 func TestSearchGlobalCursorPagesEachHitExactlyOnce(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -418,27 +423,31 @@ func TestSearchGlobalCursorPagesEachHitExactlyOnce(t *testing.T) {
 		t.Fatalf("create chat: %v", err)
 	}
 	for i := range 3 {
-		if _, _, _, err = s.SendChatMessage(ctx, store.FanOut{
-			ChatID: chat.ID, FromID: bob.ID, Text: "deadline chat", RandomID: int64(9210 + i),
-		}); err != nil {
-			t.Fatalf("send chat message: %v", err)
+		if err := store.ExecStoreSQLForTest(ctx, s,
+			`INSERT INTO messages (owner_id, local_id, peer_id, from_id, message, "out", peer_type)
+			 VALUES ($1, $2, $3, $4, 'deadline chat', false, $5)`,
+			alice.ID, int64(9300+i), chat.ID, bob.ID, store.PeerTypeChat,
+		); err != nil {
+			t.Fatalf("insert chat copy %d: %v", i, err)
 		}
 	}
-	first := mustChannel(t, s, alice.ID, "First")
-	second := mustChannel(t, s, alice.ID, "Second")
+	const firstChannelID = int64(9201)
+	const secondChannelID = int64(9202)
+	seedGlobalSearchChannel(t, s, firstChannelID, alice.ID, "First", alice.ID)
+	seedGlobalSearchChannel(t, s, secondChannelID, alice.ID, "Second", alice.ID)
 	for i := range 3 {
-		post(t, s, first.ID, alice.ID, "deadline post", int64(9220+i))
-		post(t, s, second.ID, alice.ID, "deadline post", int64(9230+i))
+		seedGlobalSearchPost(t, s, firstChannelID, int64(i+1), alice.ID, "deadline post", time.Now())
+		seedGlobalSearchPost(t, s, secondChannelID, int64(i+1), alice.ID, "deadline post", time.Now())
 	}
 	// Half the rows share one second, so the tie-breakers carry the ordering for
 	// them; the other half are spread out so date ordering carries it.
 	tie := time.Now().Add(-time.Hour).Truncate(time.Second)
-	if _, err = store.StorePool(s).Exec(ctx,
+	if err := store.ExecStoreSQLForTest(ctx, s,
 		`UPDATE messages SET date = $1 WHERE owner_id = $2 AND local_id % 2 = 0`, tie, alice.ID); err != nil {
 		t.Fatalf("collide owned dates: %v", err)
 	}
-	if _, err = store.StorePool(s).Exec(ctx,
-		`UPDATE channel_messages SET date = $1 WHERE channel_id = $2`, tie, first.ID); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`UPDATE channel_messages SET date = $1 WHERE channel_id = $2`, tie, firstChannelID); err != nil {
 		t.Fatalf("collide post dates: %v", err)
 	}
 

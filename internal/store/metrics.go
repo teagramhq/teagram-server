@@ -122,16 +122,17 @@ func (s *Store) Metrics(ctx context.Context) (MetricsSnapshot, error) {
 	return snap, nil
 }
 
-// estimatedRows reads the planner estimate in PostgreSQL and an exact count in SQLite.
+// estimatedRows reads the PostgreSQL planner estimate. SQLite has no bounded
+// row-count catalog, so it reports unavailable rather than scanning a table.
 func estimatedRows(ctx context.Context, db DBTX, tableName string) int64 {
-	var rows int64
-	query := `SELECT reltuples::int8 FROM pg_class WHERE relname = $1`
-	args := []any{tableName}
 	if _, ok := db.(*sqlitePool); ok {
-		query = `SELECT count(*) FROM ` + tableName
-		args = nil
+		return -1
 	}
-	if err := db.QueryRow(ctx, query, args...).Scan(&rows); err != nil {
+
+	var rows int64
+	if err := db.QueryRow(ctx,
+		`SELECT reltuples::int8 FROM pg_class WHERE relname = $1`, tableName,
+	).Scan(&rows); err != nil {
 		return -1
 	}
 	return rows
