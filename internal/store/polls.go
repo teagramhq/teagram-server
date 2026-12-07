@@ -272,13 +272,13 @@ func createPollForMessageTx(
 			return Poll{}, false, fmt.Errorf("insert poll option %d: %w", position, err)
 		}
 	}
-	for _, copy := range copies {
-		if copy.Deleted {
+	for _, messageCopy := range copies {
+		if messageCopy.Deleted {
 			continue
 		}
-		n, err := q.InsertPollMessageCopy(ctx, db.InsertPollMessageCopyParams{OwnerID: copy.OwnerID, LocalID: copy.LocalID, PollID: row.ID})
+		n, err := q.InsertPollMessageCopy(ctx, db.InsertPollMessageCopyParams{OwnerID: messageCopy.OwnerID, LocalID: messageCopy.LocalID, PollID: row.ID})
 		if err != nil {
-			return Poll{}, false, fmt.Errorf("link poll to message copy %d/%d: %w", copy.OwnerID, copy.LocalID, err)
+			return Poll{}, false, fmt.Errorf("link poll to message copy %d/%d: %w", messageCopy.OwnerID, messageCopy.LocalID, err)
 		}
 		if n != 1 {
 			return Poll{}, false, ErrPollInvalid
@@ -626,28 +626,28 @@ func (s *Store) CastPollVoteWithUpdates(ctx context.Context, viewerID int64, ref
 			return Poll{}, nil, false, err
 		}
 	} else if ref.PeerType == PeerTypeUser && ref.PeerID != viewerID {
-		for _, copy := range copies {
-			active[copy.OwnerID] = true
+		for _, messageCopy := range copies {
+			active[messageCopy.OwnerID] = true
 		}
 	}
 	ownerPts := make(map[int64]int)
-	for _, copy := range copies {
-		if copy.Deleted || !active[copy.OwnerID] {
+	for _, messageCopy := range copies {
+		if messageCopy.Deleted || !active[messageCopy.OwnerID] {
 			continue
 		}
-		pts, bumpErr := bumpPtsOnly(ctx, qtx, copy.OwnerID)
+		pts, bumpErr := bumpPtsOnly(ctx, qtx, messageCopy.OwnerID)
 		if bumpErr != nil {
-			return Poll{}, nil, false, fmt.Errorf("bump poll vote pts for %d: %w", copy.OwnerID, bumpErr)
+			return Poll{}, nil, false, fmt.Errorf("bump poll vote pts for %d: %w", messageCopy.OwnerID, bumpErr)
 		}
 		if err = qtx.InsertEvent(ctx, db.InsertEventParams{
-			OwnerID: copy.OwnerID,
+			OwnerID: messageCopy.OwnerID,
 			Pts:     pts,
 			Type:    int16(EventEdit),
-			LocalID: copy.LocalID,
+			LocalID: messageCopy.LocalID,
 		}); err != nil {
-			return Poll{}, nil, false, fmt.Errorf("record poll vote edit for %d/%d: %w", copy.OwnerID, copy.LocalID, err)
+			return Poll{}, nil, false, fmt.Errorf("record poll vote edit for %d/%d: %w", messageCopy.OwnerID, messageCopy.LocalID, err)
 		}
-		ownerPts[copy.OwnerID] = int(pts)
+		ownerPts[messageCopy.OwnerID] = int(pts)
 	}
 
 	poll, err := pollView(ctx, qtx, pollRow, viewerID)
@@ -884,43 +884,43 @@ func (s *Store) ClosePollWithUpdates(ctx context.Context, callerID int64, ref Po
 					return false, nil, err
 				}
 			} else if ref.PeerType == PeerTypeUser && ref.PeerID != callerID {
-				for _, copy := range copies {
-					active[copy.OwnerID] = true
+				for _, messageCopy := range copies {
+					active[messageCopy.OwnerID] = true
 				}
 			}
 			postingRefs := make([]messageCopyRef, 0, len(copies))
-			for _, copy := range copies {
-				if !copy.Deleted && active[copy.OwnerID] {
-					postingRefs = append(postingRefs, messageCopyRef{ownerID: copy.OwnerID, localID: copy.LocalID})
+			for _, messageCopy := range copies {
+				if !messageCopy.Deleted && active[messageCopy.OwnerID] {
+					postingRefs = append(postingRefs, messageCopyRef{ownerID: messageCopy.OwnerID, localID: messageCopy.LocalID})
 				}
 			}
 			if err = lockMessageCopiesForSearchPostings(ctx, qtx, postingRefs); err != nil {
 				return false, nil, err
 			}
-			for _, copy := range copies {
-				if copy.Deleted || !active[copy.OwnerID] {
+			for _, messageCopy := range copies {
+				if messageCopy.Deleted || !active[messageCopy.OwnerID] {
 					continue
 				}
 				if err = qtx.SetEditedText(ctx, db.SetEditedTextParams{
-					OwnerID: copy.OwnerID,
-					LocalID: copy.LocalID,
-					Message: copy.Message,
+					OwnerID: messageCopy.OwnerID,
+					LocalID: messageCopy.LocalID,
+					Message: messageCopy.Message,
 				}); err != nil {
-					return false, nil, fmt.Errorf("edit poll message copy %d/%d: %w", copy.OwnerID, copy.LocalID, err)
+					return false, nil, fmt.Errorf("edit poll message copy %d/%d: %w", messageCopy.OwnerID, messageCopy.LocalID, err)
 				}
-				pts, e := bumpPtsOnly(ctx, qtx, copy.OwnerID)
+				pts, e := bumpPtsOnly(ctx, qtx, messageCopy.OwnerID)
 				if e != nil {
-					return false, nil, fmt.Errorf("bump poll close pts for %d: %w", copy.OwnerID, e)
+					return false, nil, fmt.Errorf("bump poll close pts for %d: %w", messageCopy.OwnerID, e)
 				}
 				if e = qtx.InsertEvent(ctx, db.InsertEventParams{
-					OwnerID: copy.OwnerID,
+					OwnerID: messageCopy.OwnerID,
 					Pts:     pts,
 					Type:    int16(EventEdit),
-					LocalID: copy.LocalID,
+					LocalID: messageCopy.LocalID,
 				}); e != nil {
-					return false, nil, fmt.Errorf("record poll close edit for %d/%d: %w", copy.OwnerID, copy.LocalID, e)
+					return false, nil, fmt.Errorf("record poll close edit for %d/%d: %w", messageCopy.OwnerID, messageCopy.LocalID, e)
 				}
-				ownerPts[copy.OwnerID] = int(pts)
+				ownerPts[messageCopy.OwnerID] = int(pts)
 			}
 		}
 	}

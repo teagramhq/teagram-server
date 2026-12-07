@@ -72,7 +72,9 @@ func TestWorkerProcessSerializesCleanupAndWait(t *testing.T) {
 	case <-time.After(time.Second):
 		release()
 		<-cleanupDone
-		<-cancelDone
+		if err := <-cancelDone; err != nil {
+			t.Errorf("cancel after stalled reap: %v", err)
+		}
 		t.Fatal("cancel blocked while the worker was being reaped")
 	}
 	release()

@@ -126,7 +126,9 @@ func TestServeAcceptErrorClassification(t *testing.T) {
 				if cerr := fl.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
 					t.Errorf("listener close: %v", cerr)
 				}
-				<-done
+				if err := <-done; err != nil {
+					t.Errorf("Serve after listener close: %v", err)
+				}
 			})
 
 			if tt.fatal {
@@ -175,7 +177,9 @@ func TestServeEscalatesWhenAcceptStaysBroken(t *testing.T) {
 		if cerr := fl.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
 			t.Errorf("listener close: %v", cerr)
 		}
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("Serve after listener close: %v", err)
+		}
 	})
 
 	select {
@@ -334,7 +338,10 @@ func TestServeShutdownClosesStalledKeyExchange(t *testing.T) {
 				closeClient()
 				if !serveReturned {
 					select {
-					case <-serveDone:
+					case err := <-serveDone:
+						if err != nil {
+							t.Errorf("Serve after test cleanup: %v", err)
+						}
 					case <-time.After(2 * time.Second):
 						t.Error("Serve remained blocked after the test closed the client")
 					}

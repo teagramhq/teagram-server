@@ -24,6 +24,10 @@ import (
 	"github.com/gotd/td/transport"
 )
 
+func isClientCloseError(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe)
+}
+
 func ackTestKey() tdcrypto.AuthKey {
 	var raw tdcrypto.Key
 	for i := range raw {
@@ -243,7 +247,9 @@ func TestReadAheadFrameIsAcknowledgedDuringSlowRPC(t *testing.T) {
 	}
 	for range bodies {
 	}
-	<-served
+	if err := <-served; !isClientCloseError(err) {
+		t.Errorf("serve after client close = %v, want EOF or closed pipe", err)
+	}
 }
 
 // lockedLogSink records slog records from any goroutine.

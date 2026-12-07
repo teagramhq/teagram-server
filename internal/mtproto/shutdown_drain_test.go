@@ -198,7 +198,10 @@ func TestServeShutdownDrainsActiveRPC(t *testing.T) {
 				}
 				stopOther()
 				select {
-				case <-otherDone:
+				case err := <-otherDone:
+					if err != nil {
+						t.Errorf("healthy replica after cancellation: %v", err)
+					}
 				case <-time.After(5 * time.Second):
 					t.Error("healthy replica did not stop")
 				}
@@ -492,7 +495,10 @@ func TestServeShutdownStillEvictsRevokedClient(t *testing.T) {
 				}
 				stopOther()
 				select {
-				case <-otherDone:
+				case err := <-otherDone:
+					if err != nil {
+						t.Errorf("healthy replica after cancellation: %v", err)
+					}
 				case <-time.After(5 * time.Second):
 					t.Error("healthy replica did not stop")
 				}

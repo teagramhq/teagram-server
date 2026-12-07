@@ -51,7 +51,10 @@ func TestExpiredTemporaryKeyDisownsBeforeNotFoundWrite(t *testing.T) {
 		transport.unblockNotFoundWrite()
 		if !finished {
 			select {
-			case <-served:
+			case err := <-served:
+				if err != nil {
+					t.Errorf("serve loop during test cleanup: %v", err)
+				}
 			case <-time.After(time.Second):
 				t.Error("serve loop did not finish during cleanup")
 			}

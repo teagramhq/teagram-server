@@ -336,15 +336,21 @@ func runManagedCommands(ctx context.Context, cmds <-chan command, managerResult 
 			case <-managerResult.done:
 				phase.set("update manager")
 				cancelCommand()
-				<-commandResult
-				if err := managerResult.error(); err != nil {
-					return err
+				commandErr := <-commandResult
+				if errors.Is(commandErr, context.Canceled) {
+					commandErr = nil
 				}
-				return errUnexpectedNilExit
+				if err := managerResult.error(); err != nil {
+					return errors.Join(err, commandErr)
+				}
+				return errors.Join(errUnexpectedNilExit, commandErr)
 			case <-ctx.Done():
 				cancelCommand()
-				<-commandResult
-				return stopManager()
+				commandErr := <-commandResult
+				if errors.Is(commandErr, context.Canceled) {
+					commandErr = nil
+				}
+				return errors.Join(stopManager(), commandErr)
 			case err := <-commandResult:
 				cancelCommand()
 				select {
