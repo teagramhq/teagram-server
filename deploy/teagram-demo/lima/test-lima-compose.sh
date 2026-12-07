@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Resolves the lima Compose stack against fixture values and asserts the lima
 # acceptance criteria: no qa-invite and no build keys, digest-pinned images,
-# memory limits of at least 6 MiB within the 200 MiB budget, direct filtered
+# memory limits including edge at 16 MiB and teagramd at 64 MiB within the
+# 200 MiB budget, direct filtered
 # server egress, a compatible flock, the blob bind, fixed network addresses,
 # and secrets
 # named by check.sh. It also
@@ -435,6 +436,14 @@ jq '.services.edge.mem_limit = "3145728"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 jq '.services.edge.memswap_limit = "3145728"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
+jq '.services.edge.mem_limit = "15728640"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/edge-memory.json"
+jq '.services.teagramd.mem_limit = "66060288"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/server-memory.json"
+jq '.services.edge.memswap_limit = "17825792"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/edge-memswap-limit.json"
+jq '.services.teagramd.memswap_limit = "68157440"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/server-memswap-limit.json"
 jq '.networks.egress.ipam.config[0].subnet = "198.18.134.0/24"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/subnet.json"
 jq '.networks.backend.ipam.config[0].gateway = "198.18.130.1"' \
@@ -616,6 +625,10 @@ required_startup = [
     'mem_limit: ${LIMA_POSTGRES_CAP_MIB}m',
     'memswap_limit: ${LIMA_POSTGRES_CAP_MIB}m',
     'postgres_cap_override_mib=${LIMA_POSTGRES_CAP_MIB:-compose}',
+    '"teagramd": 64 * 1024 * 1024',
+    '"edge": 16 * 1024 * 1024',
+    'long_running_limit != 196 * 1024 * 1024',
+    'compose --profile tunnel config --format json > "$TMP_DIR/rendered-compose.json"',
     "--prepare-lima-runtime",
     "demo_prepare_runtime_secret_access",
     'blob-mode-state.py" authority',
@@ -635,6 +648,8 @@ required_startup = [
     'CF-Connecting-IP: not-an-ip',
     'invalid != 400',
     "http://edge:8080/healthz",
+    "docker image inspect teagramd:local",
+    "TEAGRAM_DEMO_IMAGE_REF=teagramd:local",
     'long_running_limit > 200 * 1024 * 1024',
     'CI long-running Compose limits exceed 200 MiB',
 ]
@@ -888,6 +903,70 @@ if "historical full-stack first start with a" not in readme or not re.search(
     readme,
 ):
     raise SystemExit("Lima memory README must label the 56 MiB first-start evidence as historical")
+bootstrap = readme.split("## Bootstrap image before first start", 1)[1].split("## Memory budget", 1)[0]
+required_bootstrap = [
+    "demo-image-digest-<SHA>",
+    "demo-image-digest.txt",
+    "gh run download",
+    "wait for CI on that commit to complete successfully before downloading its artifact",
+    "older bootstrap image",
+    "first `Deploy demo.` fails",
+]
+if any(value not in bootstrap for value in required_bootstrap):
+    raise SystemExit("Lima first-start README must pin the current main image digest and explain the strict preflight")
+bootstrap_lines = bootstrap.splitlines()
+run_id_line = next((i for i, line in enumerate(bootstrap_lines) if line.startswith("CI_RUN_ID=")), -1)
+run_id_guard_line = "if [[ ! $CI_RUN_ID =~ ^[0-9]+$ ]]; then"
+run_id_guard_index = bootstrap_lines.index(run_id_guard_line) if run_id_guard_line in bootstrap_lines else -1
+wait_message_line = next(
+    (i for i, line in enumerate(bootstrap_lines) if "wait for CI on that commit" in line),
+    -1,
+)
+run_id_exit_line = "  exit 1"
+run_id_exit_index = bootstrap_lines.index(run_id_exit_line) if run_id_exit_line in bootstrap_lines else -1
+run_id_guard_end_index = next(
+    (i for i in range(run_id_guard_index + 1, len(bootstrap_lines)) if bootstrap_lines[i] == "fi"),
+    -1,
+)
+download_dir_line = "DIGEST_DIR=$(mktemp -d)"
+download_line = next(
+    (i for i, line in enumerate(bootstrap_lines) if line.startswith("gh run download ")),
+    -1,
+)
+download_gate_line = '  --dir "$DIGEST_DIR" &&'
+digest_print_line = '  cat "$DIGEST_DIR/demo-image-digest.txt"'
+download_dir_index = bootstrap_lines.index(download_dir_line) if download_dir_line in bootstrap_lines else -1
+download_gate_index = bootstrap_lines.index(download_gate_line) if download_gate_line in bootstrap_lines else -1
+digest_print_index = bootstrap_lines.index(digest_print_line) if digest_print_line in bootstrap_lines else -1
+if (
+    "set -euo pipefail" not in bootstrap_lines
+    or min(
+        run_id_line,
+        run_id_guard_index,
+        wait_message_line,
+        run_id_exit_index,
+        run_id_guard_end_index,
+        download_dir_index,
+        download_line,
+        download_gate_index,
+        digest_print_index,
+    ) < 0
+    or not (
+        run_id_line
+        < run_id_guard_index
+        < wait_message_line
+        < run_id_exit_index
+        < run_id_guard_end_index
+        < download_line
+    )
+    or not (download_dir_index < download_line < download_gate_index < digest_print_index)
+):
+    raise SystemExit("Lima bootstrap must require a successful run ID and print only after a fresh download succeeds")
+bootstrap_reference = (
+    "TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:<64-hex-digits-after-sha256-prefix>"
+)
+if bootstrap_reference not in bootstrap.splitlines():
+    raise SystemExit("Lima bootstrap example must contain one sha256 prefix and a 64-hex placeholder")
 if "chmod 0600 \"$REPORT_FILE\"" in startup or startup.count("chmod 0644 \"$REPORT_FILE\"") < 2:
     raise SystemExit("Lima memory report must stay readable by the summary and upload steps")
 if "test: compose` job starts the pinned full stack" not in readme:
@@ -1681,8 +1760,8 @@ if [[ ${1:-} == inspect ]]; then
     health=healthy
     case "$service" in
       postgres) limit=71303168; pid=41001 ;;
-      teagramd) limit=49283072; pid=41002 ;;
-      edge) limit=6291456; pid=41005 ;;
+      teagramd) limit=67108864; pid=41002 ;;
+      edge) limit=16777216; pid=41005 ;;
       cloudflared) limit=50331648; pid=41006; health=none ;;
       migrate) status=exited; limit=134217728; pid=0; health=none ;;
       *) printf 'unexpected runtime service: %s\n' "$service" >&2; exit 64 ;;
@@ -1718,7 +1797,7 @@ if [[ ${1:-} == inspect ]]; then
   fi
 
   case "$service" in
-    edge) limit=6291456 ;;
+    edge) limit=16777216 ;;
     *) printf 'unexpected service: %s\n' "$service" >&2; exit 64 ;;
   esac
   oom_killed=false
@@ -1733,7 +1812,7 @@ if [[ ${1:-} == exec ]]; then
   id=${2:-}
   service=${id#container-}
   case "$service" in
-    edge) limit=6291456; peak=1572864 ;;
+    edge) limit=16777216; peak=1572864 ;;
     *) printf 'unexpected service exec: %s\n' "$service" >&2; exit 64 ;;
   esac
   oom_kill=0
@@ -1918,8 +1997,8 @@ prepare_runtime_memory_fixture() {
     pid=$(runtime_pid "$service")
     case "$service" in
       postgres) limit=71303168 ;;
-      teagramd) limit=49283072 ;;
-      edge) limit=6291456 ;;
+      teagramd) limit=67108864 ;;
+      edge) limit=16777216 ;;
       cloudflared) limit=50331648 ;;
     esac
     cgroup_limit=$limit
@@ -2414,7 +2493,7 @@ run_verify_runtime_case runtime-event-monitor-dead 'FAIL startup-oom-events: eve
 run_verify_runtime_case runtime-stalled-final-inspection 'FAIL teagramd: docker inspect failed' 200000 5
 run_verify_runtime_case runtime-oom-killed 'FAIL teagramd: docker inspect reports OOMKilled=true'
 run_verify_runtime_case runtime-oom-kill 'FAIL edge: memory cgroup reports oom_kill=1'
-run_verify_runtime_case runtime-cgroup-limit-mismatch 'FAIL edge: cgroup limit=6291455 bytes does not match Compose limit=6291456 bytes'
+run_verify_runtime_case runtime-cgroup-limit-mismatch 'FAIL edge: cgroup limit=16777215 bytes does not match Compose limit=16777216 bytes'
 run_verify_runtime_case runtime-transient-peak-overshoot ''
 run_verify_runtime_case runtime-low-headroom 'FAIL edge: peak='
 run_verify_runtime_case runtime-cache-filled-peak ''
@@ -2473,16 +2552,16 @@ expect 'criterion 2: every service has at least 6 MiB memory and swap limits' \
   '[.services[] | select((.mem_limit | tonumber) < 6291456 or (.memswap_limit | tonumber) < 6291456)] | length == 0'
 expect 'criterion 2: long-running limits total at most 200 MiB' \
   '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add <= 209715200'
-expect 'criterion 2: service limits total 169 MiB within the 200 MiB budget' \
-  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 169 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "71303168" and .services.teagramd.mem_limit == "49283072" and .services.cloudflared.mem_limit == "50331648" and .services.edge.mem_limit == "6291456"'
+expect 'criterion 2: service limits total 196 MiB within the 200 MiB budget' \
+  '([.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add) == 196 * 1048576 and .services.migrate.mem_limit == "134217728" and .services.migrate.memswap_limit == "134217728" and .services.postgres.mem_limit == "71303168" and .services.teagramd.mem_limit == "67108864" and .services.teagramd.memswap_limit == "67108864" and .services.cloudflared.mem_limit == "50331648" and .services.edge.mem_limit == "16777216" and .services.edge.memswap_limit == "16777216"'
 expect 'criterion 2: cloudflared uses a host-probed ready signal without a second process' \
   '.services.cloudflared.profiles == ["tunnel"] and (.services.cloudflared | has("healthcheck") | not) and .services.cloudflared.command[5] == "198.18.133.3:20241" and .services.cloudflared.networks.edge.ipv4_address == "198.18.133.3"'
 expect 'criterion 2: cloudflared keeps its 48 MiB budget and container hardening' \
   '.services.cloudflared.mem_limit == "50331648" and .services.cloudflared.memswap_limit == "50331648" and .services.cloudflared.read_only == true and .services.cloudflared.cap_drop == ["ALL"] and (.services.cloudflared.security_opt | index("no-new-privileges:true") != null) and .services.cloudflared.ulimits.nofile.soft == 1048576 and .services.cloudflared.ulimits.nofile.hard == 1048576 and .services.cloudflared.cpus == 0.25 and .services.cloudflared.pids_limit == 64'
 expect 'criterion 2: only the single server pool is capped at three' \
   '.services.teagramd.environment.TG_PG_MAX_CONNS == "3" and ([.services | keys[]] | sort == ["cloudflared", "edge", "migrate", "postgres", "teagramd"])'
-expect 'criterion 2: server has a 47 MiB limit and 17 MiB Go memory limit' \
-  '(.services.teagramd.mem_limit | tonumber) == 49283072 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
+expect 'criterion 2: server has a 64 MiB limit and 17 MiB Go memory limit' \
+  '(.services.teagramd.mem_limit | tonumber) == 67108864 and .services.teagramd.environment.GOMEMLIMIT == "17MiB"'
 PROBE_GOMEMLIMIT=$(sed -n 's/^LIMA_GOMEMLIMIT=//p' "$REPO_ROOT/.github/scripts/test-lima-server-memory.sh")
 if [[ $PROBE_GOMEMLIMIT == 20MiB ]]; then
   ok 'criterion 2: memory probe keeps its 20 MiB diagnostic Go memory limit'
@@ -2605,10 +2684,14 @@ assert_config_failure 'check.sh rejects a changed fixed edge address' 'FAIL edge
 assert_config_failure 'check.sh rejects a changed cloudflared memory budget' 'FAIL cloudflared-contract:' "$TAMPERED_CONFIG_DIR/cloudflared-memory.json"
 assert_config_failure 'check.sh rejects a lowered nofile limit' 'FAIL nofile-limits:' "$TAMPERED_CONFIG_DIR/nofile.json"
 assert_config_failure 'check.sh rejects a memory sum over 200 MiB' \
-  'FAIL mem-limits: all services except one-shot migrate total 229 MiB, budget is 200 MiB' \
+  'FAIL mem-limits: all services except one-shot migrate total 256 MiB, budget is 200 MiB' \
   "$TAMPERED_CONFIG_DIR/memory.json"
 assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-mem-limit.json"
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
+assert_config_failure 'check.sh rejects an edge cap below its 16 MiB contract' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/edge-memory.json"
+assert_config_failure 'check.sh rejects a server cap below its 64 MiB contract' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/server-memory.json"
+assert_config_failure 'check.sh rejects edge swap above its 16 MiB cap' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/edge-memswap-limit.json"
+assert_config_failure 'check.sh rejects server swap above its 64 MiB cap' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/server-memswap-limit.json"
 assert_config_failure 'check.sh rejects an unexpected subnet' 'FAIL subnets:' "$TAMPERED_CONFIG_DIR/subnet.json"
 assert_config_failure 'check.sh rejects a mismatched firewall gateway' 'FAIL subnets:' "$TAMPERED_CONFIG_DIR/gateway.json"
 assert_config_failure 'check.sh rejects a non-internal network outside the installer firewall list' \
@@ -2904,7 +2987,7 @@ for name in env-file secret-files tunnel-token compose-config config-build confi
     not_ok "check.sh passes $name on the fixture"
   fi
 done
-if grep -q '^PASS mem-limits (169 MiB of 200 MiB)$' "$CHECK_OUT"; then
+if grep -q '^PASS mem-limits (196 MiB of 200 MiB)$' "$CHECK_OUT"; then
   ok 'check.sh reports the Lima memory total after removing HAProxy'
 else
   not_ok 'check.sh reports the Lima memory total after removing HAProxy'

@@ -13,7 +13,7 @@
 # password and the tunnel token. Never print it into a log or a comment.
 #
 # Images are pinned by digest and never built here. Memory limits (mem_limit,
-# MiB) of all long-running services add up to 169 MiB; migrate is one-shot.
+# MiB) of all long-running services add up to 196 MiB; migrate is one-shot.
 # Fixed subnets: backend 198.18.130.0/24, egress 198.18.132.0/24, edge
 # 198.18.133.0/24. The source-scoped FORWARD and DOCKER-USER isolation hooks
 # name these.
@@ -77,15 +77,15 @@ x-server-environment: &server-environment
   TG_TURNSTILE_QA_BYPASS_TOKEN_FILE: /run/secrets/teagram_demo_turnstile_qa_bypass
   TG_BLOB_DIR: /var/lib/teagramd-blobs
   GOMAXPROCS: "1"
-  # Soft limit leaves extra room below the 47 MiB container limit for
+  # Soft limit leaves extra room below the 64 MiB container limit for
   # non-heap memory and concurrent uploads.
   GOMEMLIMIT: 17MiB
 
 x-server: &server
   image: ${TEAGRAM_DEMO_IMAGE_REF:?set TEAGRAM_DEMO_IMAGE_REF to the digest-pinned teagramd image in the lima env file}
   stop_grace_period: 120s
-  mem_limit: 47m
-  memswap_limit: 47m
+  mem_limit: 64m
+  memswap_limit: 64m
   cpus: "0.5"
   pids_limit: 128
   environment: *server-environment
@@ -190,8 +190,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 6m
-    memswap_limit: 6m
+    mem_limit: 16m
+    memswap_limit: 16m
     ulimits: *nofile
     cpus: "0.25"
     pids_limit: 64
