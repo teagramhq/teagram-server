@@ -43,6 +43,25 @@ func tokenizeSQLiteSearchText(text string) []sqliteSearchToken {
 			offset = end
 			continue
 		}
+		if end := sqliteSearchNumberEnd(text, offset); end > offset {
+			tokens = append(tokens, sqliteSearchToken{
+				text: strings.ToLower(text[offset:end]), start: offset, end: end, kind: sqliteSearchWordToken,
+			})
+			offset = end
+			continue
+		}
+		if urlTokens, end := sqliteSearchURLTokens(text, offset); end > offset {
+			tokens = append(tokens, urlTokens...)
+			offset = end
+			continue
+		}
+		if end := sqliteSearchURLPathEnd(text, offset); end > offset {
+			tokens = append(tokens, sqliteSearchToken{
+				text: strings.ToLower(text[offset:end]), start: offset, end: end, kind: sqliteSearchWordToken,
+			})
+			offset = end
+			continue
+		}
 		r, size := utf8.DecodeRuneInString(text[offset:])
 		if !sqliteSearchWordRune(r) {
 			offset += size
@@ -145,4 +164,193 @@ func sqliteSearchEmailPunctuation(r rune) bool {
 
 func sqliteSearchASCIIAlnum(char byte) bool {
 	return (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || (char >= '0' && char <= '9')
+}
+
+func sqliteSearchNumberEnd(text string, start int) int {
+	if start >= len(text) {
+		return 0
+	}
+	offset := start
+	signed := text[offset] == '-' || text[offset] == '+'
+	if signed {
+		if offset+1 >= len(text) || !sqliteSearchASCIIDigit(text[offset+1]) {
+			return 0
+		}
+		if start > 0 {
+			previous, _ := utf8.DecodeLastRuneInString(text[:start])
+			if sqliteSearchWordRune(previous) {
+				return 0
+			}
+		}
+		offset++
+	} else if !sqliteSearchASCIIDigit(text[offset]) {
+		return 0
+	}
+
+	for offset < len(text) && sqliteSearchASCIIDigit(text[offset]) {
+		offset++
+	}
+	dotCount := 0
+	for offset+1 < len(text) && text[offset] == '.' && sqliteSearchASCIIDigit(text[offset+1]) {
+		dotCount++
+		offset++
+		for offset < len(text) && sqliteSearchASCIIDigit(text[offset]) {
+			offset++
+		}
+	}
+	exponent := false
+	if offset < len(text) && (text[offset] == 'e' || text[offset] == 'E') {
+		exponentOffset := offset + 1
+		if exponentOffset < len(text) && (text[exponentOffset] == '-' || text[exponentOffset] == '+') {
+			exponentOffset++
+		}
+		digitStart := exponentOffset
+		for exponentOffset < len(text) && sqliteSearchASCIIDigit(text[exponentOffset]) {
+			exponentOffset++
+		}
+		if exponentOffset > digitStart {
+			offset = exponentOffset
+			exponent = true
+		}
+	}
+	if !signed && dotCount == 0 && !exponent {
+		return 0
+	}
+	if offset < len(text) {
+		next, _ := utf8.DecodeRuneInString(text[offset:])
+		if sqliteSearchWordRune(next) {
+			return 0
+		}
+	}
+	return offset
+}
+
+func sqliteSearchURLTokens(text string, start int) ([]sqliteSearchToken, int) {
+	protocolEnd := sqliteSearchProtocolEnd(text, start)
+	hostStart := start
+	var tokens []sqliteSearchToken
+	if protocolEnd > start {
+		tokens = append(tokens, sqliteSearchToken{
+			text: strings.ToLower(text[start:protocolEnd]), start: start, end: protocolEnd, kind: sqliteSearchWordToken,
+		})
+		hostStart = protocolEnd
+	} else if start > 0 {
+		previous, _ := utf8.DecodeLastRuneInString(text[:start])
+		if sqliteSearchWordRune(previous) {
+			return nil, 0
+		}
+	}
+	hostEnd := sqliteSearchHostEnd(text, hostStart)
+	if hostEnd == hostStart || !strings.Contains(text[hostStart:hostEnd], ".") {
+		if protocolEnd > start {
+			return tokens, protocolEnd
+		}
+		return nil, 0
+	}
+	urlEnd := sqliteSearchURLTailEnd(text, hostStart, hostEnd)
+	if urlEnd < hostEnd {
+		return nil, 0
+	}
+	if urlEnd > hostEnd {
+		tokens = append(tokens, sqliteSearchToken{
+			text: strings.ToLower(text[hostStart:urlEnd]), start: hostStart, end: urlEnd, kind: sqliteSearchWordToken,
+		})
+	}
+	tokens = append(tokens, sqliteSearchToken{
+		text: strings.ToLower(text[hostStart:hostEnd]), start: hostStart, end: hostEnd, kind: sqliteSearchWordToken,
+	})
+	if pathStart := hostEnd; pathStart < urlEnd && text[pathStart] == '/' {
+		pathEnd := pathStart
+		for pathEnd < urlEnd && text[pathEnd] != '?' && text[pathEnd] != '#' {
+			pathEnd++
+		}
+		if pathEnd > pathStart+1 {
+			tokens = append(tokens, sqliteSearchToken{
+				text: strings.ToLower(text[pathStart:pathEnd]), start: pathStart, end: pathEnd, kind: sqliteSearchWordToken,
+			})
+		}
+	}
+	return tokens, urlEnd
+}
+
+func sqliteSearchProtocolEnd(text string, start int) int {
+	if start >= len(text) || !sqliteSearchASCIILetter(text[start]) {
+		return 0
+	}
+	offset := start + 1
+	for offset < len(text) {
+		char := text[offset]
+		if sqliteSearchASCIIAlnum(char) || strings.ContainsRune("+.-", rune(char)) {
+			offset++
+			continue
+		}
+		break
+	}
+	if offset+3 <= len(text) && text[offset:offset+3] == "://" {
+		return offset + 3
+	}
+	return 0
+}
+
+func sqliteSearchHostEnd(text string, start int) int {
+	end := start
+	for end < len(text) && (sqliteSearchASCIIAlnum(text[end]) || text[end] == '.' || text[end] == '-') {
+		end++
+	}
+	for end > start && text[end-1] == '.' {
+		end--
+	}
+	return end
+}
+
+func sqliteSearchURLTailEnd(text string, start, hostEnd int) int {
+	end := start
+	for end < len(text) {
+		r, size := utf8.DecodeRuneInString(text[end:])
+		if unicode.IsSpace(r) || strings.ContainsRune("<>\"'`", r) {
+			break
+		}
+		end += size
+	}
+	for end > hostEnd {
+		r, size := utf8.DecodeLastRuneInString(text[start:end])
+		if !strings.ContainsRune(".,;:!?)]}", r) {
+			break
+		}
+		end -= size
+	}
+	return end
+}
+
+func sqliteSearchURLPathEnd(text string, start int) int {
+	if start >= len(text) || text[start] != '/' {
+		return 0
+	}
+	end := start
+	for end < len(text) {
+		r, size := utf8.DecodeRuneInString(text[end:])
+		if unicode.IsSpace(r) || strings.ContainsRune("<>\"'`", r) {
+			break
+		}
+		end += size
+	}
+	for end > start+1 {
+		r, size := utf8.DecodeLastRuneInString(text[start:end])
+		if !strings.ContainsRune(".,;:!?)]}", r) {
+			break
+		}
+		end -= size
+	}
+	if end <= start+1 {
+		return 0
+	}
+	return end
+}
+
+func sqliteSearchASCIIDigit(char byte) bool {
+	return char >= '0' && char <= '9'
+}
+
+func sqliteSearchASCIILetter(char byte) bool {
+	return (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z')
 }

@@ -169,6 +169,114 @@ func TestHyphenatedTokensMatchAcrossDialects(t *testing.T) {
 	}
 }
 
+func TestStructuredNumericAndURLTokensMatchAcrossSearchEntryPoints(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	owner := mustUser(t, s, "+15551329951")
+	peer := mustUser(t, s, "+15551329952")
+	const channelID = int64(9953)
+	seedGlobalSearchChannel(t, s, channelID, owner.ID, "Structured token results", owner.ID)
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`UPDATE channel_state SET next_local_id = $1 WHERE channel_id = $2`, 9, channelID); err != nil {
+		t.Fatalf("advance search channel local id: %v", err)
+	}
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	cases := []struct {
+		name         string
+		query        string
+		message      string
+		messageDecoy string
+		channelPost  string
+		channelDecoy string
+	}{
+		{
+			name:    "decimal",
+			query:   "12.34",
+			message: "price 12.34 units", messageDecoy: "12 widgets and 34 bolts",
+			channelPost: "price 12.34 units", channelDecoy: "12 widgets and 34 bolts",
+		},
+		{
+			name:    "signed integer",
+			query:   "-12",
+			message: "temperature -12 degrees", messageDecoy: "temperature 12 degrees",
+			channelPost: "temperature -12 degrees", channelDecoy: "temperature 12 degrees",
+		},
+		{
+			name:    "positive signed integer",
+			query:   "+12",
+			message: "balance +12 units", messageDecoy: "balance 12 units",
+			channelPost: "balance +12 units", channelDecoy: "balance 12 units",
+		},
+		{
+			name:    "version",
+			query:   "8.3.0",
+			message: "release 8.3.0", messageDecoy: "release 8 3 0",
+			channelPost: "release 8.3.0", channelDecoy: "release 8 3 0",
+		},
+		{
+			name:    "url",
+			query:   "https://example.com/path/index.html",
+			message: "visit https://example.com/path/index.html now", messageDecoy: "visit https example com path index html now",
+			channelPost: "visit https://example.com/path/index.html now", channelDecoy: "visit https example com path index html now",
+		},
+		{
+			name:    "url host",
+			query:   "example.net",
+			message: "visit https://example.net/path/index.html now", messageDecoy: "visit example net path index html now",
+			channelPost: "visit https://example.net/path/index.html now", channelDecoy: "visit example net path index html now",
+		},
+		{
+			name:    "url path",
+			query:   "/route/details.html",
+			message: "visit https://other.example.com/route/details.html now", messageDecoy: "visit route details html now",
+			channelPost: "visit https://other.example.com/route/details.html now", channelDecoy: "visit route details html now",
+		},
+	}
+	for i, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			messageDecoy := send(t, s, peer, owner, test.messageDecoy, int64(9954+i*4))
+			message := send(t, s, peer, owner, test.message, int64(9955+i*4))
+			messageDate := base.Add(time.Duration(i*5+2) * time.Second)
+			dateOwned(t, s, owner.ID, messageDecoy.LocalID, messageDate.Add(time.Second))
+			dateOwned(t, s, owner.ID, message.LocalID, messageDate)
+
+			channelDecoyID := int64(i*2 + 1)
+			channelPostID := channelDecoyID + 1
+			seedGlobalSearchPost(t, s, channelID, channelDecoyID, owner.ID, test.channelDecoy, messageDate.Add(2*time.Second))
+			seedGlobalSearchPost(t, s, channelID, channelPostID, owner.ID, test.channelPost, messageDate.Add(-time.Second))
+
+			messages, err := s.SearchMessages(ctx, owner.ID, store.PeerTypeUser, peer.ID, test.query, 0, 10)
+			if err != nil {
+				t.Fatalf("search messages for %q: %v", test.query, err)
+			}
+			if len(messages) != 1 {
+				t.Fatalf("message search %q returned %v, want only %d", test.query, messages, message.LocalID)
+			}
+			if messages[0].LocalID != message.LocalID {
+				t.Fatalf("message search %q returned %d, want only %d", test.query, messages[0].LocalID, message.LocalID)
+			}
+
+			posts, err := s.SearchChannelPosts(ctx, owner.ID, channelID, test.query, 0, 10)
+			if err != nil {
+				t.Fatalf("search channel posts for %q: %v", test.query, err)
+			}
+			if len(posts) != 1 || posts[0].LocalID != channelPostID {
+				t.Fatalf("channel search %q returned %v, want only post %d", test.query, posts, channelPostID)
+			}
+
+			hits := searchGlobal(t, s, owner.ID, test.query, nil, 10)
+			want := []globalKey{
+				{peerType: store.PeerTypeUser, peerID: peer.ID, msgID: message.LocalID},
+				{peerType: store.PeerTypeChannel, peerID: channelID, msgID: channelPostID},
+			}
+			if got := keysOf(hits); !slices.Equal(got, want) {
+				t.Fatalf("global search %q returned ids %v, want ordered ids %v", test.query, got, want)
+			}
+		})
+	}
+}
+
 func TestSearchGlobalPageStartsWithOwnerScopedPostingCandidates(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("TG_DIALECT") != "sqlite" {

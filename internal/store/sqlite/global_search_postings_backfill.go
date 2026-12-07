@@ -14,6 +14,7 @@ type globalSearchPostingsBackfillSource struct {
 	table            string
 	highWaterSQL     string
 	batchBoundarySQL string
+	deleteSQL        string
 	insertSQL        string
 }
 
@@ -25,6 +26,13 @@ var globalSearchPostingsBackfillSources = []globalSearchPostingsBackfillSource{
 		batchBoundarySQL: `
 			SELECT rowid FROM messages
 			WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT 1 OFFSET ?
+		`,
+		deleteSQL: `
+			DELETE FROM _sqlite_message_search_postings
+			WHERE (owner_id, local_id) IN (
+				SELECT owner_id, local_id FROM messages
+				WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?
+			)
 		`,
 		insertSQL: `
 			INSERT OR IGNORE INTO _sqlite_message_search_postings (owner_id, local_id, lexeme)
@@ -43,6 +51,13 @@ var globalSearchPostingsBackfillSources = []globalSearchPostingsBackfillSource{
 		batchBoundarySQL: `
 			SELECT rowid FROM channel_messages
 			WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT 1 OFFSET ?
+		`,
+		deleteSQL: `
+			DELETE FROM _sqlite_channel_message_search_postings
+			WHERE (channel_id, local_id) IN (
+				SELECT channel_id, local_id FROM channel_messages
+				WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?
+			)
 		`,
 		insertSQL: `
 			INSERT OR IGNORE INTO _sqlite_channel_message_search_postings (channel_id, local_id, lexeme)
@@ -134,7 +149,10 @@ func backfillGlobalSearchPostingsSource(ctx context.Context, db *sql.DB, source 
 			completeBatch = endRowID == highRowID.Int64
 		}
 
-		if _, err := tx.ExecContext(ctx, source.insertSQL, lastRowID, highRowID.Int64, globalSearchPostingsBackfillBatchSize); err != nil {
+		if _, err := tx.ExecContext(ctx, source.deleteSQL, lastRowID, endRowID, globalSearchPostingsBackfillBatchSize); err != nil {
+			return rollbackGlobalSearchPostingsBatch(tx, fmt.Errorf("clear batch postings: %w", err))
+		}
+		if _, err := tx.ExecContext(ctx, source.insertSQL, lastRowID, endRowID, globalSearchPostingsBackfillBatchSize); err != nil {
 			return rollbackGlobalSearchPostingsBatch(tx, fmt.Errorf("insert batch postings: %w", err))
 		}
 		completeFlag := 0

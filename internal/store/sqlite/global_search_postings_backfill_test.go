@@ -161,13 +161,13 @@ CREATE TABLE channel_messages (
 	}
 	const sourceRows = globalSearchPostingsBackfillBatchSize + 1
 	for localID := 1; localID <= sourceRows; localID++ {
-		if _, err := seedTx.ExecContext(ctx, `INSERT INTO messages(owner_id, local_id, peer_type, peer_id, message) VALUES (1, ?, 1, 2, 'red-fox body')`, localID); err != nil {
+		if _, err := seedTx.ExecContext(ctx, `INSERT INTO messages(owner_id, local_id, peer_type, peer_id, message) VALUES (1, ?, 1, 2, 'red-fox 12.34 body')`, localID); err != nil {
 			if rollbackErr := seedTx.Rollback(); rollbackErr != nil {
 				t.Errorf("rollback pre-postings seed: %v", rollbackErr)
 			}
 			t.Fatalf("seed pre-postings message %d: %v", localID, err)
 		}
-		if _, err := seedTx.ExecContext(ctx, `INSERT INTO channel_messages(channel_id, local_id, message) VALUES (9, ?, 'red-fox post')`, localID); err != nil {
+		if _, err := seedTx.ExecContext(ctx, `INSERT INTO channel_messages(channel_id, local_id, message) VALUES (9, ?, 'red-fox 12.34 post')`, localID); err != nil {
 			if rollbackErr := seedTx.Rollback(); rollbackErr != nil {
 				t.Errorf("rollback pre-postings seed: %v", rollbackErr)
 			}
@@ -190,6 +190,12 @@ CREATE TABLE channel_messages (
 	for _, statement := range []string{
 		`DELETE FROM _sqlite_message_search_postings WHERE lexeme = 'red-fox'`,
 		`DELETE FROM _sqlite_channel_message_search_postings WHERE lexeme = 'red-fox'`,
+		`DELETE FROM _sqlite_message_search_postings WHERE lexeme = '12.34'`,
+		`DELETE FROM _sqlite_channel_message_search_postings WHERE lexeme = '12.34'`,
+		`INSERT INTO _sqlite_message_search_postings(owner_id, local_id, lexeme) SELECT owner_id, local_id, '12' FROM messages`,
+		`INSERT INTO _sqlite_message_search_postings(owner_id, local_id, lexeme) SELECT owner_id, local_id, '34' FROM messages`,
+		`INSERT INTO _sqlite_channel_message_search_postings(channel_id, local_id, lexeme) SELECT channel_id, local_id, '12' FROM channel_messages`,
+		`INSERT INTO _sqlite_channel_message_search_postings(channel_id, local_id, lexeme) SELECT channel_id, local_id, '34' FROM channel_messages`,
 	} {
 		if _, err := h.ExecContext(ctx, statement); err != nil {
 			t.Fatalf("simulate postings from the prior tokenizer: %v", err)
@@ -226,6 +232,18 @@ CREATE TABLE channel_messages (
 		}
 		if got != sourceRows {
 			t.Errorf("refreshed compound tokens in %s = %d, want %d", table, got, sourceRows)
+		}
+	}
+	for _, table := range []string{"_sqlite_message_search_postings", "_sqlite_channel_message_search_postings"} {
+		var decimalTokens, staleTokens int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE lexeme = '12.34'`).Scan(&decimalTokens); err != nil {
+			t.Fatalf("count refreshed decimal tokens in %s: %v", table, err)
+		}
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE lexeme IN ('12', '34')`).Scan(&staleTokens); err != nil {
+			t.Fatalf("count stale split-number tokens in %s: %v", table, err)
+		}
+		if decimalTokens != sourceRows || staleTokens != 0 {
+			t.Errorf("refreshed numeric tokens in %s: decimal=%d stale=%d, want decimal=%d stale=0", table, decimalTokens, staleTokens, sourceRows)
 		}
 	}
 	if err := h.QueryRowContext(ctx, `SELECT count(*) FROM _sqlite_global_search_postings_backfill WHERE complete = 0`).Scan(&incompleteSources); err != nil {
