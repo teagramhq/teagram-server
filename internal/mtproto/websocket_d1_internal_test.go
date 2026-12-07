@@ -122,7 +122,7 @@ func TestWebClientD1(t *testing.T) {
 		writeFailed = ws.Write(ctx, websocket.MessageBinary, requestMessage) != nil
 	}
 	framingAccepted := webClientD1FramingAccepted(initMessage)
-	codecAccepted := webClientD1CodecAccepted(server, initMessage, requestMessage)
+	codecAccepted := webClientD1CodecAccepted(t, server, initMessage, requestMessage)
 	stage := "exchange"
 	switch {
 	case !framingAccepted:
@@ -386,7 +386,8 @@ func webClientD1FramingAccepted(initMessage []byte) bool {
 	return err == nil && obfuscated && streamCloseErr == nil && clientCloseErr == nil && writeErr == nil
 }
 
-func webClientD1CodecAccepted(server *Server, initMessage, requestMessage []byte) bool {
+func webClientD1CodecAccepted(t *testing.T, server *Server, initMessage, requestMessage []byte) bool {
+	t.Helper()
 	client, serverSide := net.Pipe()
 	deadline := time.Now().Add(3 * time.Second)
 	if err := client.SetDeadline(deadline); err != nil {
@@ -415,8 +416,8 @@ func webClientD1CodecAccepted(server *Server, initMessage, requestMessage []byte
 		if closeErr := closeWebClientD1Pipe(client, serverSide); closeErr != nil {
 			return false
 		}
-		if err := <-writeDone; err != nil {
-			return false
+		if writeErr := <-writeDone; writeErr != nil {
+			t.Errorf("write client messages for codec detection: %v", writeErr)
 		}
 		return false
 	}
@@ -427,7 +428,10 @@ func webClientD1CodecAccepted(server *Server, initMessage, requestMessage []byte
 	connCloseErr := conn.Close()
 	clientCloseErr := client.Close()
 	writeErr := <-writeDone
-	return recvErr == nil && len(packet.Buf) > 0 && connCloseErr == nil && clientCloseErr == nil && writeErr == nil
+	if writeErr != nil {
+		t.Errorf("write client messages for codec detection: %v", writeErr)
+	}
+	return recvErr == nil && len(packet.Buf) > 0 && connCloseErr == nil && clientCloseErr == nil
 }
 
 func closeWebClientD1Pipe(client, server net.Conn) error {
