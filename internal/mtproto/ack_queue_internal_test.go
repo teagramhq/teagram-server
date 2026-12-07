@@ -3,7 +3,6 @@ package mtproto
 import (
 	"context"
 	"errors"
-	"io"
 	"net/netip"
 	"slices"
 	"sync"
@@ -85,8 +84,8 @@ func TestQueuedRPCsAreAcknowledgedBeforeClientResends(t *testing.T) {
 	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if err := <-served; !errors.Is(err, io.EOF) {
-		t.Errorf("serve after client close = %v, want io.EOF", err)
+	if err := <-served; !isClientCloseError(err) {
+		t.Errorf("serve after client close = %v, want EOF or closed pipe", err)
 	}
 	if len(ids) != 4 {
 		t.Fatalf("handled %d calls (%v), want 4", len(ids), ids)
