@@ -111,15 +111,17 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 	})
 
 	type result struct {
-		Privacy             []db.EvaluateLastSeenPrivacyForViewerRow
-		Own                 []string
-		Channel             []string
-		ChannelHistory      []int64
-		ChannelUnexpired    []int64
-		ChannelAround       []int64
-		ChannelHistoryCount db.CountChannelHistoryRow
-		Files               []int64
-		AdminPage           []int64
+		Privacy                        []db.EvaluateLastSeenPrivacyForViewerRow
+		Own                            []string
+		Channel                        []string
+		ChannelHistory                 []int64
+		ChannelByDateAddOffsetMinusOne []int64
+		ChannelByDateAddOffsetPlusOne  []int64
+		ChannelUnexpired               []int64
+		ChannelAround                  []int64
+		ChannelHistoryCount            db.CountChannelHistoryRow
+		Files                          []int64
+		AdminPage                      []int64
 	}
 	seedAndRead := func(s *Store, phone string) result {
 		t.Helper()
@@ -227,6 +229,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		if err := setChannelHistoryParityRows(ctx, s, channelID, owner.ID, 1, []channelHistoryParityRow{
 			{LocalID: 2, Date: now.Add(-48 * time.Hour), TTLPeriod: 86400, ExpiresAt: new(now.Add(-24 * time.Hour))},
 			{LocalID: 4, Date: now, TTLPeriod: 86400, ExpiresAt: new(now.Add(24 * time.Hour))},
+			{LocalID: 3, Date: now.Add(-20 * time.Hour), TTLPeriod: 86400},
 			{LocalID: 5, Date: now, Deleted: true},
 			{LocalID: 6, Date: now},
 		}); err != nil {
@@ -237,6 +240,19 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("read channel history by date: %v", err)
+		}
+		dateOffset := now.Add(-18 * time.Hour).Unix()
+		byDateMinusOneRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
+			ChannelID: channelID, OwnerID: owner.ID, OffsetDate: dateOffset, AddOffset: -1, Lim: 10,
+		})
+		if err != nil {
+			t.Fatalf("read channel history by date with add_offset -1: %v", err)
+		}
+		byDatePlusOneRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
+			ChannelID: channelID, OwnerID: owner.ID, OffsetDate: dateOffset, AddOffset: 1, Lim: 10,
+		})
+		if err != nil {
+			t.Fatalf("read channel history by date with add_offset +1: %v", err)
 		}
 		unexpiredRows, err := s.q.ChannelHistoryPageUnexpired(ctx, db.ChannelHistoryPageUnexpiredParams{
 			ChannelID: channelID, OwnerID: owner.ID, Lim: 10,
@@ -278,6 +294,12 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		for _, row := range byDateRows {
 			result.ChannelHistory = append(result.ChannelHistory, row.LocalID)
 		}
+		for _, row := range byDateMinusOneRows {
+			result.ChannelByDateAddOffsetMinusOne = append(result.ChannelByDateAddOffsetMinusOne, row.LocalID)
+		}
+		for _, row := range byDatePlusOneRows {
+			result.ChannelByDateAddOffsetPlusOne = append(result.ChannelByDateAddOffsetPlusOne, row.LocalID)
+		}
 		for _, row := range unexpiredRows {
 			result.ChannelUnexpired = append(result.ChannelUnexpired, row.LocalID)
 		}
@@ -301,7 +323,9 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 			{OwnerID: 3, OwnerBaseRule: "everybody"},
 		},
 		Own: []string{"1:1"}, Channel: []string{"1:1"},
-		ChannelHistory: []int64{6, 4, 3}, ChannelUnexpired: []int64{6, 4, 3}, ChannelAround: []int64{4, 3},
+		ChannelHistory:                 []int64{6, 4, 3},
+		ChannelByDateAddOffsetMinusOne: []int64{4, 3},
+		ChannelUnexpired:               []int64{6, 4, 3}, ChannelAround: []int64{4, 3},
 		ChannelHistoryCount: db.CountChannelHistoryRow{
 			Entitled: true, StatusExists: true, SummaryVersion: 1, SummaryReady: true,
 			TotalLive: 3, ServiceCount: 1, ExpiredPostCount: 1,

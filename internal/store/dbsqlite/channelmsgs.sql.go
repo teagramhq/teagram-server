@@ -492,7 +492,6 @@ WITH member AS (
         ELSE (
             SELECT local_id FROM visible
             WHERE local_id < (SELECT local_id FROM cursor)
-               OR (local_id = (SELECT local_id FROM cursor) AND ttl_period <> 0)
             ORDER BY local_id DESC
             LIMIT 1 OFFSET max(0, ?6)
         )
