@@ -440,6 +440,10 @@ jq '.services.edge.mem_limit = "15728640"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/edge-memory.json"
 jq '.services.teagramd.mem_limit = "66060288"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/server-memory.json"
+jq '.services.edge.memswap_limit = "17825792"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/edge-memswap-limit.json"
+jq '.services.teagramd.memswap_limit = "68157440"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/server-memswap-limit.json"
 jq '.networks.egress.ipam.config[0].subnet = "198.18.134.0/24"' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/subnet.json"
 jq '.networks.backend.ipam.config[0].gateway = "198.18.130.1"' \
@@ -2633,6 +2637,8 @@ assert_config_failure 'check.sh rejects a mem_limit below 6 MiB' 'FAIL mem-limit
 assert_config_failure 'check.sh rejects a memswap_limit below 6 MiB' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/min-memswap-limit.json"
 assert_config_failure 'check.sh rejects an edge cap below its 16 MiB contract' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/edge-memory.json"
 assert_config_failure 'check.sh rejects a server cap below its 64 MiB contract' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/server-memory.json"
+assert_config_failure 'check.sh rejects edge swap above its 16 MiB cap' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/edge-memswap-limit.json"
+assert_config_failure 'check.sh rejects server swap above its 64 MiB cap' 'FAIL mem-limits:' "$TAMPERED_CONFIG_DIR/server-memswap-limit.json"
 assert_config_failure 'check.sh rejects an unexpected subnet' 'FAIL subnets:' "$TAMPERED_CONFIG_DIR/subnet.json"
 assert_config_failure 'check.sh rejects a mismatched firewall gateway' 'FAIL subnets:' "$TAMPERED_CONFIG_DIR/gateway.json"
 assert_config_failure 'check.sh rejects a non-internal network outside the installer firewall list' \
