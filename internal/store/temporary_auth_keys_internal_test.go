@@ -42,6 +42,16 @@ func TestTemporaryAuthKeyFrameLookupAndExpiry(t *testing.T) {
 	if err := s.SaveTemporaryAuthKey(ctx, temporaryID, temporaryValue, 3600); err != nil {
 		t.Fatalf("save temporary key: %v", err)
 	}
+	var shortLifetimeMicros int64
+	if err := s.rawDB().QueryRow(ctx,
+		`SELECT (EXTRACT(EPOCH FROM (expires_at - created_at)) * 1000000)::bigint FROM temporary_auth_keys WHERE id = $1`, temporaryID,
+	).Scan(&shortLifetimeMicros); err != nil {
+		t.Fatalf("read short temporary lifetime: %v", err)
+	}
+	wantShortLifetimeMicros := time.Hour.Microseconds()
+	if shortLifetimeMicros < wantShortLifetimeMicros-time.Second.Microseconds() || shortLifetimeMicros > wantShortLifetimeMicros {
+		t.Fatalf("short temporary lifetime = %dµs, want approximately %dµs", shortLifetimeMicros, wantShortLifetimeMicros)
+	}
 	if _, ok, err := s.AuthKeyByID(ctx, temporaryID); err != nil || ok {
 		t.Fatalf("permanent lookup for temporary key: ok=%v err=%v, want miss", ok, err)
 	}
