@@ -4036,7 +4036,7 @@ CREATE TABLE channel_poll_messages (
 
 func TestSearchTokenizerMigrationRebuildsExistingIndexes(t *testing.T) {
 	ctx := context.Background()
-	const previousMigrationName = "20261206000001_search_fts5.sql"
+	const previousMigrationName = "20261207000000_search_fts5.sql"
 	const migrationName = "20261207000002_search_postgres_email_tokens.sql"
 	previousSQL, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+previousMigrationName)
 	if err != nil {
