@@ -55,6 +55,13 @@ func tokenizeSQLiteSearchText(text string) []sqliteSearchToken {
 			offset = end
 			continue
 		}
+		if end := sqliteSearchSlashCompoundEnd(text, offset); end > offset {
+			tokens = append(tokens, sqliteSearchToken{
+				text: strings.ToLower(text[offset:end]), start: offset, end: end, kind: sqliteSearchCompoundToken,
+			})
+			offset = end
+			continue
+		}
 		if end := sqliteSearchURLPathEnd(text, offset); end > offset {
 			tokens = append(tokens, sqliteSearchToken{
 				text: strings.ToLower(text[offset:end]), start: offset, end: end, kind: sqliteSearchWordToken,
@@ -310,6 +317,9 @@ func sqliteSearchURLTailEnd(text string, start, hostEnd int) int {
 		if unicode.IsSpace(r) || strings.ContainsRune("<>\"'`", r) {
 			break
 		}
+		if end == hostEnd && !strings.ContainsRune(":/?#", r) {
+			break
+		}
 		end += size
 	}
 	for end > hostEnd {
@@ -325,6 +335,12 @@ func sqliteSearchURLTailEnd(text string, start, hostEnd int) int {
 func sqliteSearchURLPathEnd(text string, start int) int {
 	if start >= len(text) || text[start] != '/' {
 		return 0
+	}
+	if start > 0 {
+		previous, _ := utf8.DecodeLastRuneInString(text[:start])
+		if sqliteSearchWordRune(previous) {
+			return 0
+		}
 	}
 	end := start
 	for end < len(text) {
@@ -345,6 +361,38 @@ func sqliteSearchURLPathEnd(text string, start int) int {
 		return 0
 	}
 	return end
+}
+
+func sqliteSearchSlashCompoundEnd(text string, start int) int {
+	if start >= len(text) {
+		return 0
+	}
+	r, _ := utf8.DecodeRuneInString(text[start:])
+	if !sqliteSearchWordRune(r) {
+		return 0
+	}
+	offset := start
+	hasSlash := false
+	for offset < len(text) {
+		r, size := utf8.DecodeRuneInString(text[offset:])
+		if sqliteSearchWordRune(r) {
+			offset += size
+			continue
+		}
+		if r == '/' && offset+size < len(text) {
+			next, _ := utf8.DecodeRuneInString(text[offset+size:])
+			if sqliteSearchWordRune(next) {
+				hasSlash = true
+				offset += size
+				continue
+			}
+		}
+		break
+	}
+	if !hasSlash {
+		return 0
+	}
+	return offset
 }
 
 func sqliteSearchASCIIDigit(char byte) bool {

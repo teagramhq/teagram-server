@@ -232,6 +232,30 @@ func TestStructuredNumericAndURLTokensMatchAcrossSearchEntryPoints(t *testing.T)
 			message: "visit https://other.example.com/route/details.html now", messageDecoy: "visit route details html now",
 			channelPost: "visit https://other.example.com/route/details.html now", channelDecoy: "visit route details html now",
 		},
+		{
+			name:    "slash compound yes no",
+			query:   "yes/no",
+			message: "answer yes/no", messageDecoy: "answer yes and /no",
+			channelPost: "answer yes/no", channelDecoy: "answer yes and /no",
+		},
+		{
+			name:    "slash compound fraction",
+			query:   "3/4",
+			message: "ratio 3/4", messageDecoy: "ratio 3 over /4",
+			channelPost: "ratio 3/4", channelDecoy: "ratio 3 over /4",
+		},
+		{
+			name:    "slash compound and or",
+			query:   "and/or",
+			message: "choose and/or", messageDecoy: "choose and with /or",
+			channelPost: "choose and/or", channelDecoy: "choose and with /or",
+		},
+		{
+			name:    "url followed by comma",
+			query:   "then",
+			message: "visit example.com,then continue", messageDecoy: "visit example.com later",
+			channelPost: "visit example.com,then continue", channelDecoy: "visit example.com later",
+		},
 	}
 	for i, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

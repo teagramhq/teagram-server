@@ -4157,12 +4157,16 @@ CREATE TABLE channels (title TEXT NOT NULL);
 	for _, statement := range []string{
 		`INSERT INTO messages(owner_id, local_id, peer_type, peer_id, message) VALUES (1, 1, 1, 2, 'price 12.34 units')`,
 		`INSERT INTO messages(owner_id, local_id, peer_type, peer_id, message) VALUES (1, 2, 1, 2, 'visit https://example.com/path/index.html now')`,
+		`INSERT INTO messages(owner_id, local_id, peer_type, peer_id, message) VALUES (1, 3, 1, 2, 'answer yes/no')`,
 		`INSERT INTO channel_messages(channel_id, local_id, message) VALUES (9, 1, 'price 12.34 units')`,
 		`INSERT INTO channel_messages(channel_id, local_id, message) VALUES (9, 2, 'visit https://example.com/path/index.html now')`,
+		`INSERT INTO channel_messages(channel_id, local_id, message) VALUES (9, 3, 'answer yes/no')`,
 		`INSERT INTO users(first_name, last_name) VALUES ('price 12.34', '')`,
 		`INSERT INTO users(first_name, last_name) VALUES ('visit https://example.com/path/index.html', '')`,
+		`INSERT INTO users(first_name, last_name) VALUES ('answer yes/no', '')`,
 		`INSERT INTO channels(title) VALUES ('release 8.3.0')`,
 		`INSERT INTO channels(title) VALUES ('visit https://example.com/path/index.html')`,
+		`INSERT INTO channels(title) VALUES ('answer yes/no')`,
 	} {
 		if _, err := h.ExecContext(ctx, statement); err != nil {
 			t.Fatalf("seed prior search index: %v", err)
@@ -4170,13 +4174,17 @@ CREATE TABLE channels (title TEXT NOT NULL);
 	}
 	for _, statement := range []string{
 		`INSERT INTO messages_search_fts(messages_search_fts) VALUES ('delete-all')`,
-		`INSERT INTO messages_search_fts(rowid, message) SELECT rowid, replace(replace(replace(message, '.', ' '), '://', ' '), '/', ' ') FROM messages`,
+		`INSERT INTO messages_search_fts(rowid, message) SELECT rowid, replace(replace(replace(message, '.', ' '), '://', ' '), '/', ' ') FROM messages WHERE rowid <> 3`,
+		`INSERT INTO messages_search_fts(rowid, message) SELECT rowid, 'answer yes /no' FROM messages WHERE rowid = 3`,
 		`INSERT INTO channel_messages_search_fts(channel_messages_search_fts) VALUES ('delete-all')`,
-		`INSERT INTO channel_messages_search_fts(rowid, message) SELECT rowid, replace(replace(replace(message, '.', ' '), '://', ' '), '/', ' ') FROM channel_messages`,
+		`INSERT INTO channel_messages_search_fts(rowid, message) SELECT rowid, replace(replace(replace(message, '.', ' '), '://', ' '), '/', ' ') FROM channel_messages WHERE rowid <> 3`,
+		`INSERT INTO channel_messages_search_fts(rowid, message) SELECT rowid, 'answer yes /no' FROM channel_messages WHERE rowid = 3`,
 		`INSERT INTO users_search_fts(users_search_fts) VALUES ('delete-all')`,
-		`INSERT INTO users_search_fts(rowid, first_name, last_name) SELECT rowid, replace(replace(replace(first_name, '.', ' '), '://', ' '), '/', ' '), last_name FROM users`,
+		`INSERT INTO users_search_fts(rowid, first_name, last_name) SELECT rowid, replace(replace(replace(first_name, '.', ' '), '://', ' '), '/', ' '), last_name FROM users WHERE rowid <> 3`,
+		`INSERT INTO users_search_fts(rowid, first_name, last_name) SELECT rowid, 'answer yes /no', last_name FROM users WHERE rowid = 3`,
 		`INSERT INTO channels_search_fts(channels_search_fts) VALUES ('delete-all')`,
-		`INSERT INTO channels_search_fts(rowid, title) SELECT rowid, replace(replace(replace(title, '.', ' '), '://', ' '), '/', ' ') FROM channels`,
+		`INSERT INTO channels_search_fts(rowid, title) SELECT rowid, replace(replace(replace(title, '.', ' '), '://', ' '), '/', ' ') FROM channels WHERE rowid <> 3`,
+		`INSERT INTO channels_search_fts(rowid, title) SELECT rowid, 'answer yes /no' FROM channels WHERE rowid = 3`,
 		`DELETE FROM _sqlite_message_search_postings WHERE owner_id = 1 AND local_id = 1 AND lexeme = '12.34'`,
 		`INSERT INTO _sqlite_message_search_postings(owner_id, local_id, lexeme) VALUES (1, 1, '12'), (1, 1, '34')`,
 		`DELETE FROM _sqlite_channel_message_search_postings WHERE channel_id = 9 AND local_id = 1 AND lexeme = '12.34'`,
@@ -4185,6 +4193,10 @@ CREATE TABLE channels (title TEXT NOT NULL);
 		`INSERT INTO _sqlite_message_search_postings(owner_id, local_id, lexeme) VALUES (1, 2, 'visit'), (1, 2, 'https'), (1, 2, 'example'), (1, 2, 'com'), (1, 2, 'path'), (1, 2, 'index'), (1, 2, 'html'), (1, 2, 'now')`,
 		`DELETE FROM _sqlite_channel_message_search_postings WHERE channel_id = 9 AND local_id = 2`,
 		`INSERT INTO _sqlite_channel_message_search_postings(channel_id, local_id, lexeme) VALUES (9, 2, 'visit'), (9, 2, 'https'), (9, 2, 'example'), (9, 2, 'com'), (9, 2, 'path'), (9, 2, 'index'), (9, 2, 'html'), (9, 2, 'now')`,
+		`DELETE FROM _sqlite_message_search_postings WHERE owner_id = 1 AND local_id = 3`,
+		`INSERT INTO _sqlite_message_search_postings(owner_id, local_id, lexeme) VALUES (1, 3, 'answer'), (1, 3, 'yes'), (1, 3, '/no')`,
+		`DELETE FROM _sqlite_channel_message_search_postings WHERE channel_id = 9 AND local_id = 3`,
+		`INSERT INTO _sqlite_channel_message_search_postings(channel_id, local_id, lexeme) VALUES (9, 3, 'answer'), (9, 3, 'yes'), (9, 3, '/no')`,
 	} {
 		if _, err := h.ExecContext(ctx, statement); err != nil {
 			t.Fatalf("simulate prior tokenizer indexes: %v", err)
@@ -4202,6 +4214,10 @@ CREATE TABLE channels (title TEXT NOT NULL);
 		{table: "channel_messages_search_fts", query: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
 		{table: "users_search_fts", query: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
 		{table: "channels_search_fts", query: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "messages_search_fts", query: `"yes" AND "/no"`},
+		{table: "channel_messages_search_fts", query: `"yes" AND "/no"`},
+		{table: "users_search_fts", query: `"yes" AND "/no"`},
+		{table: "channels_search_fts", query: `"yes" AND "/no"`},
 	} {
 		var matches int
 		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+test.table+` WHERE `+test.table+` MATCH ?`, test.query).Scan(&matches); err != nil {
@@ -4235,6 +4251,10 @@ CREATE TABLE channels (title TEXT NOT NULL);
 		{table: "channel_messages_search_fts", matching: `"https://" AND "example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
 		{table: "users_search_fts", matching: `"https://" AND "example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
 		{table: "channels_search_fts", matching: `"https://" AND "example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "messages_search_fts", matching: `"yes/no"`, nonMatching: `"yes" AND "/no"`},
+		{table: "channel_messages_search_fts", matching: `"yes/no"`, nonMatching: `"yes" AND "/no"`},
+		{table: "users_search_fts", matching: `"yes/no"`, nonMatching: `"yes" AND "/no"`},
+		{table: "channels_search_fts", matching: `"yes/no"`, nonMatching: `"yes" AND "/no"`},
 	} {
 		for _, query := range []struct {
 			text string
@@ -4283,6 +4303,24 @@ CREATE TABLE channels (title TEXT NOT NULL);
 		}
 		if urlTokens != 4 || staleTokens != 0 {
 			t.Errorf("refreshed %s postings: URL=%d stale=%d, want URL=4 stale=0", table.name, urlTokens, staleTokens)
+		}
+	}
+	for _, table := range []struct {
+		name  string
+		where string
+	}{
+		{name: "_sqlite_message_search_postings", where: "owner_id = 1 AND local_id = 3"},
+		{name: "_sqlite_channel_message_search_postings", where: "channel_id = 9 AND local_id = 3"},
+	} {
+		var compoundTokens, staleTokens int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme = 'yes/no'`).Scan(&compoundTokens); err != nil {
+			t.Fatalf("count refreshed slash compound postings in %s: %v", table.name, err)
+		}
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme IN ('yes', '/no')`).Scan(&staleTokens); err != nil {
+			t.Fatalf("count stale split slash postings in %s: %v", table.name, err)
+		}
+		if compoundTokens != 1 || staleTokens != 0 {
+			t.Errorf("refreshed %s postings: compound=%d stale=%d, want compound=1 stale=0", table.name, compoundTokens, staleTokens)
 		}
 	}
 }

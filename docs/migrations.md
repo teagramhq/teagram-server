@@ -205,12 +205,12 @@ messages or posts per transaction before the store becomes available. Migration
 `20261207000004_search_global_compound_terms.sql` resets that progress so
 existing databases are rescanned with compound-aware tokenization. Migration
 `20261207000005_search_numeric_url_tokens.sql` rebuilds the FTS5 indexes with
-PostgreSQL-compatible numeric and URL tokens, then resets posting progress so old
-split-number lexemes are replaced in the same bounded batches. This repeats one
-full-history pass at startup; its duration grows with indexed message and post
-counts. The FTS5 rebuild scans indexed messages, posts, users, and channels in
-the migration transaction. Triggers maintain tokens for later inserts, text
-edits, and hard deletes.
+PostgreSQL-compatible numeric, URL, and slash-compound tokens, then resets
+posting progress so old split lexemes are replaced in the same bounded batches.
+This repeats one full-history pass at startup; its duration grows with indexed
+message and post counts. The FTS5 rebuild scans indexed messages, posts, users,
+and channels in the migration transaction. Triggers maintain tokens for later
+inserts, text edits, and hard deletes.
 
 An application rollback to a binary containing migrations through
 `20261207000005` and registering `sqlite_search_terms_json` can use the migrated
