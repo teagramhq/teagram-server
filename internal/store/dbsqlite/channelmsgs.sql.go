@@ -481,29 +481,30 @@ WITH member AS (
 ), cursor AS (
     SELECT COALESCE((SELECT local_id FROM date_anchor), (SELECT local_id + 1 FROM history_tail)) AS local_id,
            COALESCE((SELECT date FROM date_anchor), (SELECT date FROM history_tail)) AS date
+), visible_streams AS (
+    SELECT visible.*,
+           CASE
+               WHEN visible.ttl_period <> 0 AND visible.expires_at IS NULL THEN -1
+               ELSE visible.ttl_period
+           END AS ttl_stream
+    FROM visible
 ), visible_ends AS (
     SELECT 0 AS ttl_stream, cursor.local_id, cursor.date
     FROM cursor
     UNION ALL
     SELECT ttl_stream, local_id, date
     FROM (
-        SELECT CASE
-                   WHEN visible.ttl_period <> 0 AND visible.expires_at IS NULL THEN -1
-                   ELSE visible.ttl_period
-               END AS ttl_stream,
-               visible.local_id,
-               visible.date,
+        SELECT visible_streams.ttl_stream,
+               visible_streams.local_id,
+               visible_streams.date,
                row_number() OVER (
-                   PARTITION BY CASE
-                                    WHEN visible.ttl_period <> 0 AND visible.expires_at IS NULL THEN -1
-                                    ELSE visible.ttl_period
-                                END
-                   ORDER BY visible.date DESC, visible.local_id DESC
+                   PARTITION BY visible_streams.ttl_stream
+                   ORDER BY visible_streams.date DESC, visible_streams.local_id DESC
                ) AS predecessor_rank
-        FROM visible
-        JOIN cursor ON visible.date < cursor.date
-                   OR (visible.date = cursor.date AND visible.local_id < cursor.local_id)
-        WHERE visible.ttl_period <> 0
+        FROM visible_streams
+        JOIN cursor ON visible_streams.date < cursor.date
+                   OR (visible_streams.date = cursor.date AND visible_streams.local_id < cursor.local_id)
+        WHERE visible_streams.ttl_stream <> 0
     )
     WHERE predecessor_rank = 1
 ), positive_candidates AS (
@@ -512,20 +513,17 @@ WITH member AS (
         SELECT local_id,
                row_number() OVER (PARTITION BY ttl_stream ORDER BY local_id DESC) AS stream_rank
         FROM (
-            SELECT 0 AS ttl_stream, visible.local_id
-            FROM visible
-            JOIN cursor ON visible.local_id < cursor.local_id
-            WHERE visible.ttl_period = 0
+            SELECT 0 AS ttl_stream, visible_streams.local_id
+            FROM visible_streams
+            JOIN cursor ON visible_streams.local_id < cursor.local_id
+            WHERE visible_streams.ttl_stream = 0
             UNION ALL
-            SELECT visible_ends.ttl_stream, visible.local_id
-            FROM visible
+            SELECT visible_ends.ttl_stream, visible_streams.local_id
+            FROM visible_streams
             JOIN visible_ends
-              ON visible_ends.ttl_stream = CASE
-                                                WHEN visible.ttl_period <> 0 AND visible.expires_at IS NULL THEN -1
-                                                ELSE visible.ttl_period
-                                            END
-             AND visible.local_id <= visible_ends.local_id
-            WHERE visible.ttl_period <> 0
+              ON visible_ends.ttl_stream = visible_streams.ttl_stream
+             AND visible_streams.local_id <= visible_ends.local_id
+            WHERE visible_streams.ttl_stream <> 0
         )
     )
     WHERE stream_rank <= max(1, ?6 + 1)
@@ -536,13 +534,66 @@ WITH member AS (
         FROM positive_candidates
     )
     WHERE page_rank = ?6 + 1
+), visible_starts AS (
+    SELECT 0 AS ttl_stream, cursor.local_id, cursor.date
+    FROM cursor
+    UNION ALL
+    SELECT ttl_stream, local_id, date
+    FROM (
+        SELECT visible_streams.ttl_stream,
+               visible_streams.local_id,
+               visible_streams.date,
+               row_number() OVER (
+                   PARTITION BY visible_streams.ttl_stream
+                   ORDER BY visible_streams.local_id
+               ) AS start_rank
+        FROM visible_streams
+        JOIN cursor ON visible_streams.local_id >= cursor.local_id
+        WHERE visible_streams.ttl_stream = -1
+    )
+    WHERE start_rank = 1
+    UNION ALL
+    SELECT ttl_stream, local_id, date
+    FROM (
+        SELECT visible_streams.ttl_stream,
+               visible_streams.local_id,
+               visible_streams.date,
+               row_number() OVER (
+                   PARTITION BY visible_streams.ttl_stream
+                   ORDER BY visible_streams.date, visible_streams.local_id
+               ) AS start_rank
+        FROM visible_streams
+        JOIN cursor ON visible_streams.local_id >= cursor.local_id
+                   AND visible_streams.date >= cursor.date
+        WHERE visible_streams.ttl_stream IN (86400, 604800, 2592000)
+    )
+    WHERE start_rank = 1
+), negative_candidates AS (
+    SELECT ttl_stream, local_id
+    FROM (
+        SELECT visible_streams.ttl_stream,
+               visible_streams.local_id,
+               row_number() OVER (
+                   PARTITION BY visible_streams.ttl_stream
+                   ORDER BY visible_streams.local_id
+               ) AS stream_rank
+        FROM visible_streams
+        JOIN visible_starts
+          ON visible_starts.ttl_stream = visible_streams.ttl_stream
+         AND visible_streams.local_id >= visible_starts.local_id
+    )
+    WHERE stream_rank <= max(1, 0 - ?6)
+), negative_page_start AS (
+    SELECT local_id
+    FROM (
+        SELECT local_id, row_number() OVER (ORDER BY local_id) AS page_rank
+        FROM negative_candidates
+    )
+    WHERE page_rank = 0 - ?6
 ), page_start AS (
     SELECT CASE
         WHEN ?6 < 0 THEN COALESCE(
-            (SELECT local_id FROM visible
-             WHERE local_id >= (SELECT local_id FROM cursor)
-             ORDER BY local_id
-             LIMIT 1 OFFSET max(0, -?6 - 1)),
+            (SELECT local_id FROM negative_page_start),
             (SELECT local_id FROM history_tail)
         )
         ELSE (SELECT local_id FROM positive_page_start)

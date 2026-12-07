@@ -118,6 +118,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		ChannelByDateAnchor            []int64
 		ChannelByDateAddOffsetMinusOne []int64
 		ChannelByDateAddOffsetPlusOne  []int64
+		ChannelByDateNegativeOffset    []int64
 		ChannelUnexpired               []int64
 		ChannelAround                  []int64
 		ChannelHistoryCount            db.CountChannelHistoryRow
@@ -261,6 +262,43 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read channel history by date with add_offset +1: %v", err)
 		}
+		const negativeOffsetChannelID = int64(900102)
+		if _, err := s.q.InsertChannel(ctx, db.InsertChannelParams{
+			ID: negativeOffsetChannelID, Title: "negative date offset parity", CreatorID: owner.ID, Megagroup: true,
+		}); err != nil {
+			t.Fatalf("insert negative-offset channel: %v", err)
+		}
+		if err := s.q.InsertChannelState(ctx, negativeOffsetChannelID); err != nil {
+			t.Fatalf("insert negative-offset channel state: %v", err)
+		}
+		if err := s.q.InsertChannelParticipant(ctx, db.InsertChannelParticipantParams{
+			ChannelID: negativeOffsetChannelID, UserID: owner.ID, Role: 2, JoinPts: 0, AvailableMinID: 0,
+		}); err != nil {
+			t.Fatalf("insert negative-offset channel participant: %v", err)
+		}
+		for _, localID := range []int64{1, 3, 4, 5} {
+			if err := s.q.InsertChannelMessage(ctx, db.InsertChannelMessageParams{
+				ChannelID: negativeOffsetChannelID, LocalID: localID, FromID: owner.ID,
+				Message: fmt.Sprintf("negative-offset history row %d", localID),
+			}); err != nil {
+				t.Fatalf("insert negative-offset history row %d: %v", localID, err)
+			}
+		}
+		if err := setChannelHistoryParityRows(ctx, s, negativeOffsetChannelID, owner.ID, 0, []channelHistoryParityRow{
+			{LocalID: 1, Date: now.Add(-48 * time.Hour), TTLPeriod: 86400, ExpiresAt: new(now.Add(-24 * time.Hour))},
+			{LocalID: 3, Date: now},
+			{LocalID: 4, Date: now.Add(-20 * time.Hour), TTLPeriod: 86400, ExpiresAt: new(now.Add(4 * time.Hour))},
+			{LocalID: 5, Date: now.Add(2 * time.Second), TTLPeriod: 86400, ExpiresAt: new(now.Add(24*time.Hour + 2*time.Second))},
+		}); err != nil {
+			t.Fatalf("seed negative-offset channel history: %v", err)
+		}
+		negativeOffsetRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
+			ChannelID: negativeOffsetChannelID, OwnerID: owner.ID, OffsetDate: now.Add(-6 * time.Hour).Unix(),
+			AddOffset: -2, Lim: 2,
+		})
+		if err != nil {
+			t.Fatalf("read channel history by date with add_offset -2: %v", err)
+		}
 		unexpiredRows, err := s.q.ChannelHistoryPageUnexpired(ctx, db.ChannelHistoryPageUnexpiredParams{
 			ChannelID: channelID, OwnerID: owner.ID, Lim: 10,
 		})
@@ -310,6 +348,9 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		for _, row := range byDatePlusOneRows {
 			result.ChannelByDateAddOffsetPlusOne = append(result.ChannelByDateAddOffsetPlusOne, row.LocalID)
 		}
+		for _, row := range negativeOffsetRows {
+			result.ChannelByDateNegativeOffset = append(result.ChannelByDateNegativeOffset, row.LocalID)
+		}
 		for _, row := range unexpiredRows {
 			result.ChannelUnexpired = append(result.ChannelUnexpired, row.LocalID)
 		}
@@ -335,6 +376,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		Own: []string{"1:1"}, Channel: []string{"1:1"},
 		ChannelHistory:                 []int64{6, 4, 3},
 		ChannelByDateAddOffsetMinusOne: []int64{4, 3},
+		ChannelByDateNegativeOffset:    []int64{5, 4},
 		ChannelUnexpired:               []int64{6, 4, 3}, ChannelAround: []int64{4, 3},
 		ChannelHistoryCount: db.CountChannelHistoryRow{
 			Entitled: true, StatusExists: true, SummaryVersion: 1, SummaryReady: true,
