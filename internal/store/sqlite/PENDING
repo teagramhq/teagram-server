@@ -99,7 +99,6 @@ UpsertSRPChallenge	PostgreSQL date or interval function
 UpsertUploadPart	PostgreSQL data-modifying CTE
 UserCreatedStickerSetsBySearchCandidates	unnest
 UserInviteUsage	PostgreSQL date or interval function
-UserStickerSetMessageReferencedFileIDs	unnest
 UserStickerSetOccupiedShortNames	cast to text[]
 UserStickerSetsInOwnMessagesForReport	unnest
 UserStickerSetsInReadableChannelMessagesForReport	unnest

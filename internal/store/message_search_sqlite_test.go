@@ -157,6 +157,29 @@ func TestSearchContactsUsesFTS5Names(t *testing.T) {
 	}
 }
 
+func TestSearchContactsIncludesDialogsWithoutMessages(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	owner := mustUser(t, s, "+15551260149")
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`UPDATE users SET first_name = $1, last_name = $2 WHERE id = $3`, "Mina", "Fox", owner.ID); err != nil {
+		t.Fatalf("set contact name: %v", err)
+	}
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`INSERT INTO dialogs (owner_id, peer_type, peer_id, top_message) VALUES ($1, 1, $1, 0)`, owner.ID); err != nil {
+		t.Fatalf("seed empty self dialog: %v", err)
+	}
+
+	hits, err := s.SearchContacts(ctx, owner.ID, "mina fox", 10)
+	if err != nil {
+		t.Fatalf("search contacts: %v", err)
+	}
+	if len(hits) != 1 || hits[0].ID != owner.ID {
+		t.Fatalf("contact hits = %v, want dialog peer %d without a message", hits, owner.ID)
+	}
+}
+
 func TestSearchPinnedChatMessageUsesFTS5ForViewerCopy(t *testing.T) {
 	t.Parallel()
 	s := open(t)

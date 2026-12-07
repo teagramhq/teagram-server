@@ -1,7 +1,7 @@
 -- name: SearchContactsByName :many
 WITH candidates AS (
     SELECT DISTINCT peer_id AS id
-    FROM messages
+    FROM dialogs
     WHERE owner_id = sqlc.arg(owner_id)
       AND peer_type = 1
 )

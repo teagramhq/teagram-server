@@ -89,7 +89,7 @@ func (q *Queries) InsertUser(ctx context.Context, phone *string) (int64, error) 
 const searchContactsByName = `-- name: SearchContactsByName :many
 WITH candidates AS (
     SELECT DISTINCT peer_id AS id
-    FROM messages
+    FROM dialogs
     WHERE owner_id = ?3
       AND peer_type = 1
 )

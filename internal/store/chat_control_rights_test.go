@@ -12,7 +12,7 @@ import (
 )
 
 func TestChatControlsReadRightsAfterConcurrentRestriction(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	t.Parallel()
 	for _, operation := range []string{"rename", "pin", "unpin"} {
 		t.Run(operation, func(t *testing.T) {

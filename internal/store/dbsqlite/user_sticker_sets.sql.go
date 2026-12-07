@@ -1791,6 +1791,136 @@ func (q *Queries) UserStickerSetAlreadyInstalled(ctx context.Context, arg UserSt
 	return exists, err
 }
 
+const userStickerSetMessageReferencedFileIDs = `-- name: UserStickerSetMessageReferencedFileIDs :many
+WITH requested AS (
+    SELECT DISTINCT CAST(value AS TEXT) AS file_id
+    FROM json_each(?1)
+), visible_channels AS (
+    SELECT cp.channel_id, cp.available_min_id
+    FROM channel_participants cp
+    JOIN channels c ON c.id = cp.channel_id
+    WHERE cp.user_id = ?2
+      AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+      AND c.deleted_at IS NULL
+), referenced AS (
+    SELECT CAST(json_extract(entity.value, '$.argument') AS TEXT) AS file_id
+    FROM messages m
+    JOIN json_each(
+        CASE
+            WHEN json_valid(m.entities) THEN
+                CASE WHEN json_type(m.entities, '$.entities') = 'array'
+                     THEN json_extract(m.entities, '$.entities') ELSE '[]' END
+            ELSE '[]'
+        END
+    ) AS entity
+    WHERE m.owner_id = ?2
+      AND m.deleted = false
+      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+      AND json_type(entity.value, '$.type') = 'integer'
+      AND json_extract(entity.value, '$.type') = ?3
+      AND json_type(entity.value, '$.argument') = 'integer'
+      AND CAST(json_extract(entity.value, '$.argument') AS TEXT) IN (SELECT file_id FROM requested)
+
+    UNION ALL
+
+    SELECT CAST(json_extract(entity.value, '$.argument') AS TEXT) AS file_id
+    FROM channel_messages cm
+    JOIN visible_channels vc ON vc.channel_id = cm.channel_id
+    JOIN json_each(
+        CASE
+            WHEN json_valid(cm.entities) THEN
+                CASE WHEN json_type(cm.entities, '$.entities') = 'array'
+                     THEN json_extract(cm.entities, '$.entities') ELSE '[]' END
+            ELSE '[]'
+        END
+    ) AS entity
+    WHERE cm.local_id > vc.available_min_id
+      AND cm.deleted = false
+      AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+      AND json_type(entity.value, '$.type') = 'integer'
+      AND json_extract(entity.value, '$.type') = ?3
+      AND json_type(entity.value, '$.argument') = 'integer'
+      AND CAST(json_extract(entity.value, '$.argument') AS TEXT) IN (SELECT file_id FROM requested)
+
+    UNION ALL
+
+    SELECT CAST(json_extract(document.value, '$.argument') AS TEXT) AS file_id
+    FROM poll_message_copies copy
+    JOIN messages m ON m.owner_id = copy.owner_id AND m.local_id = copy.local_id
+    JOIN polls p ON p.id = copy.poll_id
+    JOIN json_each(
+        CASE
+            WHEN json_valid(p.description_entities) THEN
+                CASE WHEN json_type(p.description_entities, '$.entities') = 'array'
+                     THEN json_extract(p.description_entities, '$.entities') ELSE '[]' END
+            ELSE '[]'
+        END
+    ) AS document
+    WHERE copy.owner_id = ?2
+      AND m.deleted = false
+      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+      AND json_type(document.value, '$.type') = 'integer'
+      AND json_extract(document.value, '$.type') = ?3
+      AND json_type(document.value, '$.argument') = 'integer'
+      AND CAST(json_extract(document.value, '$.argument') AS TEXT) IN (SELECT file_id FROM requested)
+
+    UNION ALL
+
+    SELECT CAST(json_extract(document.value, '$.argument') AS TEXT) AS file_id
+    FROM visible_channels vc
+    JOIN channel_poll_messages copy ON copy.channel_id = vc.channel_id
+    JOIN channel_messages cm
+      ON cm.channel_id = copy.channel_id AND cm.local_id = copy.local_id
+    JOIN polls p ON p.id = copy.poll_id
+    JOIN json_each(
+        CASE
+            WHEN json_valid(p.description_entities) THEN
+                CASE WHEN json_type(p.description_entities, '$.entities') = 'array'
+                     THEN json_extract(p.description_entities, '$.entities') ELSE '[]' END
+            ELSE '[]'
+        END
+    ) AS document
+    WHERE cm.local_id > vc.available_min_id
+      AND cm.deleted = false
+      AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+      AND json_type(document.value, '$.type') = 'integer'
+      AND json_extract(document.value, '$.type') = ?3
+      AND json_type(document.value, '$.argument') = 'integer'
+      AND CAST(json_extract(document.value, '$.argument') AS TEXT) IN (SELECT file_id FROM requested)
+)
+SELECT DISTINCT CAST(requested.file_id AS INTEGER)
+FROM requested
+JOIN referenced USING (file_id);
+`
+
+type UserStickerSetMessageReferencedFileIDsParams struct {
+	FileIds    []string
+	OwnerID    int64
+	EntityType int32
+}
+
+// Only a caller-visible stored message or poll copy keeps a removed or deleted
+// custom emoji document resolvable. Current set members are served from set state.
+func (q *Queries) UserStickerSetMessageReferencedFileIDs(ctx context.Context, arg UserStickerSetMessageReferencedFileIDsParams) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, userStickerSetMessageReferencedFileIDs, arg.FileIds, arg.OwnerID, arg.EntityType)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var requested_file_id int64
+		if err := rows.Scan(&requested_file_id); err != nil {
+			return nil, err
+		}
+		items = append(items, requested_file_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const userStickerSetShortNameExists = `-- name: UserStickerSetShortNameExists :one
 SELECT EXISTS (
     SELECT 1 FROM user_created_sticker_sets WHERE lower(short_name) = lower(?1)

@@ -13029,8 +13029,25 @@ func (q *sqliteQuerier) UserStickerSetAlreadyInstalled(ctx context.Context, arg 
 }
 
 func (q *sqliteQuerier) UserStickerSetMessageReferencedFileIDs(ctx context.Context, arg db.UserStickerSetMessageReferencedFileIDsParams) ([]int64, error) {
-	var zero0 []int64
-	return zero0, &QueryNotPortedError{Query: "UserStickerSetMessageReferencedFileIDs"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.UserStickerSetMessageReferencedFileIDsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UserStickerSetMessageReferencedFileIDs(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) UserStickerSetOccupiedShortNames(ctx context.Context, dollar_1 []string) ([]string, error) {

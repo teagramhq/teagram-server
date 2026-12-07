@@ -297,7 +297,7 @@ func TestBlockedAddRefusesAfterConcurrentBlockCommits(t *testing.T) {
 }
 
 func TestBlockedAddCoversAbsentAndFormerMemberWithoutRemovingExistingMembership(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
