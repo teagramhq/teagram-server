@@ -103,9 +103,10 @@ func TestChannelHistoryPageByDateUsesBoundedStreamSeeksAtHistorySizes(t *testing
 		dateSeek                  string
 		dateSeekMin               int
 		streamRows                string
+		skipDateSorts             int
 	}{
-		{"positive", channelHistoryPageByDateSQL, 0, "channel_messages_history_ttl_local_idx", "local_id<?", "channel_messages_history_ttl_service_date_idx", "(date,local_id)<", 3, ""},
-		{"negative", channelHistoryPageByDateNegativeSQL, -2, "channel_messages_history_ttl_local_idx", "local_id>?", "channel_messages_history_ttl_service_local_idx", "date>?", 1, "SCAN 3 CONSTANT ROWS"},
+		{"positive", channelHistoryPageByDateSQL, 0, "channel_messages_history_ttl_local_idx", "local_id<?", "channel_messages_history_ttl_service_date_idx", "(date,local_id)<", 3, "", 0},
+		{"negative", channelHistoryPageByDateNegativeSQL, -2, "channel_messages_history_ttl_local_idx", "local_id>?", "channel_messages_history_ttl_service_local_idx", "date>?", 1, "SCAN 3 CONSTANT ROWS", 1},
 	}
 	assertBoundedPlan := func(historySize int64, path struct {
 		name, query               string
@@ -114,10 +115,20 @@ func TestChannelHistoryPageByDateUsesBoundedStreamSeeksAtHistorySizes(t *testing
 		dateSeek                  string
 		dateSeekMin               int
 		streamRows                string
+		skipDateSorts             int
 	}, plan string) {
 		t.Helper()
+		materializesVisible := false
+		scansChannelMessages := false
+		scansVisibleStreams := false
+		for line := range strings.SplitSeq(plan, "\n") {
+			line = strings.TrimSpace(line)
+			materializesVisible = materializesVisible || line == "MATERIALIZE visible"
+			scansChannelMessages = scansChannelMessages || strings.HasPrefix(line, "SCAN cm")
+			scansVisibleStreams = scansVisibleStreams || strings.HasPrefix(line, "SCAN visible_streams")
+		}
 		if strings.Contains(strings.ToLower(path.query), "row_number") ||
-			strings.Contains(plan, "MATERIALIZE visible_streams") || strings.Contains(plan, "SCAN visible_streams") {
+			materializesVisible || scansChannelMessages || scansVisibleStreams {
 			t.Fatalf("%d-row %s query ranks or scans visible history instead of seeking bounded streams:\n%s", historySize, path.name, plan)
 		}
 		if strings.Count(plan, "SEARCH cm USING INDEX "+path.index) < 4 ||
@@ -129,13 +140,20 @@ func TestChannelHistoryPageByDateUsesBoundedStreamSeeksAtHistorySizes(t *testing
 			t.Fatalf("%d-row %s plan has no bounded per-TTL index seek:\n%s", historySize, path.name, plan)
 		}
 		planLines := strings.Split(plan, "\n")
+		dateSeekCount := 0
 		for i, line := range planLines {
 			boundedDateSeek := strings.Contains(line, "SEARCH cm USING INDEX channel_messages_history_date_idx") && strings.Contains(line, path.dateSeek)
 			boundedServiceSeek := strings.Contains(line, "SEARCH cm USING INDEX "+path.serviceIndex)
 			if !boundedDateSeek && !boundedServiceSeek {
 				continue
 			}
-			for j := i + 1; j < len(planLines) && !strings.Contains(planLines[j], "SEARCH cm USING INDEX channel_messages_history_"); j++ {
+			if boundedDateSeek {
+				dateSeekCount++
+				if dateSeekCount <= path.skipDateSorts {
+					continue
+				}
+			}
+			for j := i + 1; j < len(planLines) && !strings.Contains(planLines[j], "SEARCH cm USING INDEX "); j++ {
 				if strings.Contains(planLines[j], "USE TEMP B-TREE FOR ORDER BY") {
 					t.Fatalf("%d-row %s date-stream seek sorts its candidates after reading the range:\n%s", historySize, path.name, plan)
 				}

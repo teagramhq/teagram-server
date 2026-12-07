@@ -7,7 +7,7 @@ WITH member AS MATERIALIZED (
     WHERE participant.channel_id = sqlc.arg(channel_id)
       AND participant.user_id = sqlc.arg(owner_id)
       AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
-), visible AS (
+), visible AS NOT MATERIALIZED (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
            cm.action_type, cm.ttl_period, cm.expires_at, cm.post_author, cm.entities
@@ -29,15 +29,39 @@ WITH member AS MATERIALIZED (
     ORDER BY cm.local_id
     LIMIT 1
 ), date_anchor AS MATERIALIZED (
-    SELECT local_id, date
-    FROM visible
-    WHERE date >= max(sqlc.arg(offset_date) * 1000000, COALESCE((SELECT date FROM floor_anchor), sqlc.arg(offset_date) * 1000000))
-    ORDER BY date, local_id
+    SELECT cm.local_id, cm.date
+    FROM member
+    CROSS JOIN channel_messages cm INDEXED BY channel_messages_history_date_idx
+    WHERE cm.channel_id = member.channel_id
+      AND cm.deleted = 0
+      AND cm.ttl_period IN (0, 86400, 604800, 2592000)
+      AND cm.local_id > member.available_min_id
+      AND cm.date >= max(sqlc.arg(offset_date) * 1000000, COALESCE((SELECT date FROM floor_anchor), sqlc.arg(offset_date) * 1000000))
+      AND (
+          (cm.ttl_period = 0 AND cm.expires_at IS NULL)
+          OR (cm.ttl_period <> 0 AND (
+              cm.expires_at IS NULL
+              OR (cm.expires_at > sqlite_now_unix_micros()
+                  AND cm.date > sqlite_now_unix_micros() - cm.ttl_period * 1000000)
+          ))
+      )
+    ORDER BY cm.date, cm.local_id
     LIMIT 1
 ), history_tail AS MATERIALIZED (
-    SELECT local_id, date
-    FROM visible
-    ORDER BY local_id DESC
+    SELECT cm.local_id, cm.date
+    FROM member
+    CROSS JOIN channel_messages cm INDEXED BY sqlite_autoindex_channel_messages_1
+    WHERE cm.channel_id = member.channel_id
+      AND cm.local_id > member.available_min_id
+      AND cm.deleted = 0
+      AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+      AND (
+          cm.expires_at IS NULL
+          OR (cm.ttl_period = 86400 AND cm.date > sqlite_now_unix_micros() - 86400000000)
+          OR (cm.ttl_period = 604800 AND cm.date > sqlite_now_unix_micros() - 604800000000)
+          OR (cm.ttl_period = 2592000 AND cm.date > sqlite_now_unix_micros() - 2592000000000)
+      )
+    ORDER BY cm.local_id DESC
     LIMIT 1
 ), cursor AS MATERIALIZED (
     SELECT COALESCE((SELECT local_id FROM date_anchor), (SELECT local_id + 1 FROM history_tail)) AS local_id,
