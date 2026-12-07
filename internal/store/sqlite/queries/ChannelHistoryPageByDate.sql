@@ -10,7 +10,7 @@ WITH member AS (
 ), visible AS (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
-           cm.action_type, cm.ttl_period, cm.post_author, cm.entities
+           cm.action_type, cm.ttl_period, cm.expires_at, cm.post_author, cm.entities
     FROM channel_messages cm
     JOIN member ON cm.channel_id = member.channel_id AND cm.local_id > member.available_min_id
     WHERE cm.deleted = false
@@ -40,7 +40,63 @@ WITH member AS (
     ORDER BY local_id DESC
     LIMIT 1
 ), cursor AS (
-    SELECT COALESCE((SELECT local_id FROM date_anchor), (SELECT local_id + 1 FROM history_tail)) AS local_id
+    SELECT COALESCE((SELECT local_id FROM date_anchor), (SELECT local_id + 1 FROM history_tail)) AS local_id,
+           COALESCE((SELECT date FROM date_anchor), (SELECT date FROM history_tail)) AS date
+), visible_ends AS (
+    SELECT 0 AS ttl_stream, cursor.local_id, cursor.date
+    FROM cursor
+    UNION ALL
+    SELECT ttl_stream, local_id, date
+    FROM (
+        SELECT CASE
+                   WHEN visible.ttl_period <> 0 AND visible.expires_at IS NULL THEN -1
+                   ELSE visible.ttl_period
+               END AS ttl_stream,
+               visible.local_id,
+               visible.date,
+               row_number() OVER (
+                   PARTITION BY CASE
+                                    WHEN visible.ttl_period <> 0 AND visible.expires_at IS NULL THEN -1
+                                    ELSE visible.ttl_period
+                                END
+                   ORDER BY visible.date DESC, visible.local_id DESC
+               ) AS predecessor_rank
+        FROM visible
+        JOIN cursor ON visible.date < cursor.date
+                   OR (visible.date = cursor.date AND visible.local_id < cursor.local_id)
+        WHERE visible.ttl_period <> 0
+    )
+    WHERE predecessor_rank = 1
+), positive_candidates AS (
+    SELECT local_id
+    FROM (
+        SELECT local_id,
+               row_number() OVER (PARTITION BY ttl_stream ORDER BY local_id DESC) AS stream_rank
+        FROM (
+            SELECT 0 AS ttl_stream, visible.local_id
+            FROM visible
+            JOIN cursor ON visible.local_id < cursor.local_id
+            WHERE visible.ttl_period = 0
+            UNION ALL
+            SELECT visible_ends.ttl_stream, visible.local_id
+            FROM visible
+            JOIN visible_ends
+              ON visible_ends.ttl_stream = CASE
+                                                WHEN visible.ttl_period <> 0 AND visible.expires_at IS NULL THEN -1
+                                                ELSE visible.ttl_period
+                                            END
+             AND visible.local_id <= visible_ends.local_id
+            WHERE visible.ttl_period <> 0
+        )
+    )
+    WHERE stream_rank <= max(1, sqlc.arg(add_offset) + 1)
+), positive_page_start AS (
+    SELECT local_id
+    FROM (
+        SELECT local_id, row_number() OVER (ORDER BY local_id DESC) AS page_rank
+        FROM positive_candidates
+    )
+    WHERE page_rank = sqlc.arg(add_offset) + 1
 ), page_start AS (
     SELECT CASE
         WHEN sqlc.arg(add_offset) < 0 THEN COALESCE(
@@ -50,12 +106,7 @@ WITH member AS (
              LIMIT 1 OFFSET max(0, -sqlc.arg(add_offset) - 1)),
             (SELECT local_id FROM history_tail)
         )
-        ELSE (
-            SELECT local_id FROM visible
-            WHERE local_id < (SELECT local_id FROM cursor)
-            ORDER BY local_id DESC
-            LIMIT 1 OFFSET max(0, sqlc.arg(add_offset))
-        )
+        ELSE (SELECT local_id FROM positive_page_start)
     END AS local_id
 ), page AS (
     SELECT visible.*

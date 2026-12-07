@@ -4673,8 +4673,25 @@ func (q *sqliteQuerier) DeleteExpiredServerLimitLeasesForSubject(ctx context.Con
 }
 
 func (q *sqliteQuerier) DeleteExpiredUserStickerSetReports(ctx context.Context, batchSize int32) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "DeleteExpiredUserStickerSetReports"}
+	sqliteArg0, err := sqliteConvert[int32](batchSize)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.DeleteExpiredUserStickerSetReports(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) DeleteExpiredUsernameChanges(ctx context.Context, arg db.DeleteExpiredUsernameChangesParams) error {
@@ -6881,8 +6898,25 @@ func (q *sqliteQuerier) HistoryPageByDate(ctx context.Context, arg db.HistoryPag
 }
 
 func (q *sqliteQuerier) HistoryPageByDateAround(ctx context.Context, arg db.HistoryPageByDateAroundParams) ([]db.HistoryPageByDateAroundRow, error) {
-	var zero0 []db.HistoryPageByDateAroundRow
-	return zero0, &QueryNotPortedError{Query: "HistoryPageByDateAround"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.HistoryPageByDateAroundParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.HistoryPageByDateAroundRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.HistoryPageByDateAround(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.HistoryPageByDateAroundRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.HistoryPageByDateAroundRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.HistoryPageByDateAroundRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) HoldChannelUsername(ctx context.Context, arg db.HoldChannelUsernameParams) (string, error) {

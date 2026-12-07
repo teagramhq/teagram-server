@@ -163,6 +163,26 @@ func (q *Queries) CountRecentUserStickerSetReports(ctx context.Context, reporter
 	return count, err
 }
 
+const deleteExpiredUserStickerSetReports = `-- name: DeleteExpiredUserStickerSetReports :execrows
+DELETE FROM user_sticker_set_reports
+WHERE id IN (
+    SELECT id
+    FROM user_sticker_set_reports
+    WHERE status <> 'open'
+      AND closed_at < sqlite_now_unix_micros() - 15552000000000
+    ORDER BY closed_at, id
+    LIMIT ?1
+);
+`
+
+func (q *Queries) DeleteExpiredUserStickerSetReports(ctx context.Context, batchSize int32) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteExpiredUserStickerSetReports, batchSize)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const dismissUserStickerSetReport = `-- name: DismissUserStickerSetReport :execrows
 UPDATE user_sticker_set_reports
 SET status = 'dismissed', closed_at = sqlite_now_unix_micros()

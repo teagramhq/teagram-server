@@ -115,6 +115,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		Own                            []string
 		Channel                        []string
 		ChannelHistory                 []int64
+		ChannelByDateAnchor            []int64
 		ChannelByDateAddOffsetMinusOne []int64
 		ChannelByDateAddOffsetPlusOne  []int64
 		ChannelUnexpired               []int64
@@ -229,7 +230,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		if err := setChannelHistoryParityRows(ctx, s, channelID, owner.ID, 1, []channelHistoryParityRow{
 			{LocalID: 2, Date: now.Add(-48 * time.Hour), TTLPeriod: 86400, ExpiresAt: new(now.Add(-24 * time.Hour))},
 			{LocalID: 4, Date: now, TTLPeriod: 86400, ExpiresAt: new(now.Add(24 * time.Hour))},
-			{LocalID: 3, Date: now.Add(-20 * time.Hour), TTLPeriod: 86400},
+			{LocalID: 3, Date: now.Add(time.Second), TTLPeriod: 86400},
 			{LocalID: 5, Date: now, Deleted: true},
 			{LocalID: 6, Date: now},
 		}); err != nil {
@@ -241,7 +242,13 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read channel history by date: %v", err)
 		}
-		dateOffset := now.Add(-18 * time.Hour).Unix()
+		dateOffset := now.Add(-36 * time.Hour).Unix()
+		byDateAnchorRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
+			ChannelID: channelID, OwnerID: owner.ID, OffsetDate: dateOffset, Lim: 10,
+		})
+		if err != nil {
+			t.Fatalf("read channel history by date at anchor: %v", err)
+		}
 		byDateMinusOneRows, err := s.q.ChannelHistoryPageByDate(ctx, db.ChannelHistoryPageByDateParams{
 			ChannelID: channelID, OwnerID: owner.ID, OffsetDate: dateOffset, AddOffset: -1, Lim: 10,
 		})
@@ -293,6 +300,9 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		}
 		for _, row := range byDateRows {
 			result.ChannelHistory = append(result.ChannelHistory, row.LocalID)
+		}
+		for _, row := range byDateAnchorRows {
+			result.ChannelByDateAnchor = append(result.ChannelByDateAnchor, row.LocalID)
 		}
 		for _, row := range byDateMinusOneRows {
 			result.ChannelByDateAddOffsetMinusOne = append(result.ChannelByDateAddOffsetMinusOne, row.LocalID)

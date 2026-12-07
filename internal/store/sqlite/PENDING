@@ -19,7 +19,6 @@ CountAllFilteredChannelPosts	cast to text[]
 CountAllFilteredMessages	cast to text[]
 CountFilteredChannelPosts	cast to text[]
 CountFilteredMessages	cast to text[]
-DeleteExpiredUserStickerSetReports	PostgreSQL DELETE USING
 DialogUnreadMarksForPeers	unnest
 EntitledUserIDs	unnest
 EvaluateLastSeenPrivacy	unnest
@@ -29,7 +28,6 @@ FileForDownload	PostgreSQL function message_custom_emoji_document_ids
 GetPublicSendCodeIPPhoneUsage	PostgreSQL boolean aggregate
 GetSendCodeIPPhoneUsage	PostgreSQL boolean aggregate
 HistoryPageAround	MATERIALIZED CTE
-HistoryPageByDateAround	MATERIALIZED CTE
 InitializeChannelPostExpiringSummaries	PostgreSQL function initialize_channel_post_expiring_summaries
 InitializeChannelPostSummaries	PostgreSQL function initialize_channel_post_summaries
 InsertAlbumMessages	unnest

@@ -2,13 +2,129 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
+
+func setProfilePhotoDeleteOperationCreatedAt(ctx context.Context, s *Store, userID, authKeyID, sessionID, msgID int64, createdAt time.Time) error {
+	switch pool := s.pool.(type) {
+	case *sqlitePool:
+		result, err := pool.db.ExecContext(ctx,
+			`UPDATE profile_delete_operation SET created_at = ?1
+			  WHERE user_id = ?2 AND auth_key_id = ?3 AND session_id = ?4 AND msg_id = ?5`,
+			createdAt.UTC().UnixMicro(), userID, authKeyID, sessionID, msgID)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("set profile deletion operation time: %d rows, want 1", n)
+		}
+	case postgresPool:
+		tag, err := pool.Exec(ctx,
+			`UPDATE profile_delete_operation SET created_at = $1
+			  WHERE user_id = $2 AND auth_key_id = $3 AND session_id = $4 AND msg_id = $5`,
+			createdAt.UTC(), userID, authKeyID, sessionID, msgID)
+		if err != nil {
+			return err
+		}
+		if n := tag.RowsAffected(); n != 1 {
+			return fmt.Errorf("set profile deletion operation time: %d rows, want 1", n)
+		}
+	default:
+		return fmt.Errorf("unsupported profile deletion operation pool %T", s.pool)
+	}
+	return nil
+}
+
+func setMessageDate(ctx context.Context, s *Store, ownerID, localID int64, date time.Time) error {
+	switch pool := s.pool.(type) {
+	case *sqlitePool:
+		result, err := pool.db.ExecContext(ctx,
+			`UPDATE messages SET date = ?1 WHERE owner_id = ?2 AND local_id = ?3`,
+			date.UTC().UnixMicro(), ownerID, localID)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("set message date: %d rows, want 1", n)
+		}
+	case postgresPool:
+		tag, err := pool.Exec(ctx,
+			`UPDATE messages SET date = $1 WHERE owner_id = $2 AND local_id = $3`,
+			date.UTC(), ownerID, localID)
+		if err != nil {
+			return err
+		}
+		if n := tag.RowsAffected(); n != 1 {
+			return fmt.Errorf("set message date: %d rows, want 1", n)
+		}
+	default:
+		return fmt.Errorf("unsupported message date pool %T", s.pool)
+	}
+	return nil
+}
+
+func setUserStickerSetReportClosedAt(ctx context.Context, s *Store, reporterID, setID, messageID int64, closedAt time.Time) error {
+	switch pool := s.pool.(type) {
+	case *sqlitePool:
+		result, err := pool.db.ExecContext(ctx,
+			`UPDATE user_sticker_set_reports SET closed_at = ?1
+			  WHERE reporter_id = ?2 AND set_id = ?3 AND message_id = ?4 AND status <> 'open'`,
+			closedAt.UTC().UnixMicro(), reporterID, setID, messageID)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("set sticker report close time: %d rows, want 1", n)
+		}
+	case postgresPool:
+		tag, err := pool.Exec(ctx,
+			`UPDATE user_sticker_set_reports SET closed_at = $1
+			  WHERE reporter_id = $2 AND set_id = $3 AND message_id = $4 AND status <> 'open'`,
+			closedAt.UTC(), reporterID, setID, messageID)
+		if err != nil {
+			return err
+		}
+		if n := tag.RowsAffected(); n != 1 {
+			return fmt.Errorf("set sticker report close time: %d rows, want 1", n)
+		}
+	default:
+		return fmt.Errorf("unsupported sticker report pool %T", s.pool)
+	}
+	return nil
+}
+
+func countUserStickerSetReports(ctx context.Context, s *Store, reporterID, setID, messageID int64) (int64, error) {
+	var count int64
+	switch pool := s.pool.(type) {
+	case *sqlitePool:
+		err := pool.db.QueryRowContext(ctx,
+			`SELECT count(*) FROM user_sticker_set_reports
+			  WHERE reporter_id = ?1 AND set_id = ?2 AND message_id = ?3`,
+			reporterID, setID, messageID).Scan(&count)
+		return count, err
+	case postgresPool:
+		err := pool.QueryRow(ctx,
+			`SELECT count(*) FROM user_sticker_set_reports
+			  WHERE reporter_id = $1 AND set_id = $2 AND message_id = $3`,
+			reporterID, setID, messageID).Scan(&count)
+		return count, err
+	default:
+		return 0, fmt.Errorf("unsupported sticker report pool %T", s.pool)
+	}
+}
 
 func TestDateFunctionQueriesMatchPostgres(t *testing.T) {
 	pgtest.SkipSQLiteParity(t)
@@ -35,20 +151,51 @@ func TestDateFunctionQueriesMatchPostgres(t *testing.T) {
 	})
 
 	type result struct {
-		RecentReports    int64
-		ExpiredPhotoRows int64
-		PhotoOperation   int64
-		HeldHandle       string
-		ReceiptEligible  bool
-		RemovedReceipts  int64
-		SRPUserID        int64
-		SRPSecret        string
+		RecentReports                int64
+		ExpiredPhotoRows             int64
+		PhotoOperation               int64
+		ExpiredStickerReports        int64
+		OldestStickerReportRemaining int64
+		OldStickerReportsRemaining   int64
+		FreshStickerReportsRemaining int64
+		HistoryByDateAround          []int64
+		HeldHandle                   string
+		ReceiptEligible              bool
+		RemovedReceipts              int64
+		SRPUserID                    int64
+		SRPSecret                    string
 	}
 	seedAndRead := func(s *Store, phone string) result {
 		t.Helper()
 		owner, err := s.CreateUser(ctx, phone)
 		if err != nil {
 			t.Fatalf("create owner: %v", err)
+		}
+		peer, err := s.CreateUser(ctx, phone+"1")
+		if err != nil {
+			t.Fatalf("create message peer: %v", err)
+		}
+		for i := int64(1); i <= 5; i++ {
+			if err := s.q.InsertMessage(ctx, db.InsertMessageParams{
+				OwnerID: owner.ID, LocalID: i, PeerType: int16(PeerTypeUser), PeerID: peer.ID,
+				FromID: owner.ID, Message: fmt.Sprintf("date parity message %d", i), Out: true, RandomID: i + 100,
+			}); err != nil {
+				t.Fatalf("insert date parity message %d: %v", i, err)
+			}
+			if err := setMessageDate(ctx, s, owner.ID, i, time.Unix(i*100, 0)); err != nil {
+				t.Fatalf("set date parity message %d time: %v", i, err)
+			}
+		}
+		dateAround, err := s.q.HistoryPageByDateAround(ctx, db.HistoryPageByDateAroundParams{
+			OwnerID: owner.ID, PeerType: int16(PeerTypeUser), PeerID: peer.ID,
+			OffsetDate: 300, AddOffset: -2, Lim: 3,
+		})
+		if err != nil {
+			t.Fatalf("read message history around date: %v", err)
+		}
+		dateAroundIDs := make([]int64, 0, len(dateAround))
+		for _, row := range dateAround {
+			dateAroundIDs = append(dateAroundIDs, row.LocalID)
 		}
 		set, err := s.q.CreateUserCreatedStickerSet(ctx, db.CreateUserCreatedStickerSetParams{
 			AccessHash: 901, CreatorID: owner.ID, Title: "report parity", ShortName: "report_parity",
@@ -67,6 +214,42 @@ func TestDateFunctionQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("count recent reports: %v", err)
 		}
+		for _, report := range []struct {
+			messageID int64
+			comment   string
+		}{{2, "oldest"}, {3, "old"}, {4, "fresh"}} {
+			if err := s.q.InsertUserStickerSetReport(ctx, db.InsertUserStickerSetReportParams{
+				ReporterID: owner.ID, SetID: set.ID, MessagePeerType: 1, MessagePeerID: owner.ID,
+				MessageID: report.messageID, Reason: "other", Comment: report.comment,
+			}); err != nil {
+				t.Fatalf("insert %s sticker report: %v", report.comment, err)
+			}
+		}
+		if closed, err := s.q.ActionOpenUserStickerSetReports(ctx, set.ID); err != nil || closed != 4 {
+			t.Fatalf("close sticker reports: rows=%d err=%v, want 4 rows", closed, err)
+		}
+		if err := setUserStickerSetReportClosedAt(ctx, s, owner.ID, set.ID, 2, time.Now().Add(-182*24*time.Hour)); err != nil {
+			t.Fatalf("expire oldest sticker report: %v", err)
+		}
+		if err := setUserStickerSetReportClosedAt(ctx, s, owner.ID, set.ID, 3, time.Now().Add(-181*24*time.Hour)); err != nil {
+			t.Fatalf("expire sticker report: %v", err)
+		}
+		expiredStickerReports, err := s.q.DeleteExpiredUserStickerSetReports(ctx, 1)
+		if err != nil {
+			t.Fatalf("delete expired sticker reports: %v", err)
+		}
+		oldestStickerReportRemaining, err := countUserStickerSetReports(ctx, s, owner.ID, set.ID, 2)
+		if err != nil {
+			t.Fatalf("count oldest sticker report remaining: %v", err)
+		}
+		oldStickerReportsRemaining, err := countUserStickerSetReports(ctx, s, owner.ID, set.ID, 3)
+		if err != nil {
+			t.Fatalf("count older sticker reports remaining: %v", err)
+		}
+		freshStickerReportsRemaining, err := countUserStickerSetReports(ctx, s, owner.ID, set.ID, 4)
+		if err != nil {
+			t.Fatalf("count fresh sticker reports remaining: %v", err)
+		}
 
 		if _, err := s.q.InsertProfilePhotoDeleteOperation(ctx, db.InsertProfilePhotoDeleteOperationParams{
 			UserID: owner.ID, AuthKeyID: 81, SessionID: 82, MsgID: 83,
@@ -74,15 +257,24 @@ func TestDateFunctionQueriesMatchPostgres(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("insert profile deletion operation: %v", err)
 		}
-		photoOperation, err := s.q.ProfilePhotoDeleteOperation(ctx, db.ProfilePhotoDeleteOperationParams{
-			UserID: owner.ID, AuthKeyID: 81, SessionID: 82, MsgID: 83,
-		})
-		if err != nil {
-			t.Fatalf("read profile deletion operation: %v", err)
+		if _, err := s.q.InsertProfilePhotoDeleteOperation(ctx, db.InsertProfilePhotoDeleteOperationParams{
+			UserID: owner.ID, AuthKeyID: 84, SessionID: 85, MsgID: 86,
+			OperationKey: []byte("fedcba9876543210"),
+		}); err != nil {
+			t.Fatalf("insert expired profile deletion operation: %v", err)
+		}
+		if err := setProfilePhotoDeleteOperationCreatedAt(ctx, s, owner.ID, 84, 85, 86, time.Now().Add(-91*24*time.Hour)); err != nil {
+			t.Fatalf("expire profile deletion operation: %v", err)
 		}
 		expiredPhotos, err := s.q.DeleteExpiredProfilePhotoDeleteOperations(ctx, owner.ID)
 		if err != nil {
 			t.Fatalf("delete expired profile operations: %v", err)
+		}
+		photoOperation, err := s.q.ProfilePhotoDeleteOperation(ctx, db.ProfilePhotoDeleteOperationParams{
+			UserID: owner.ID, AuthKeyID: 81, SessionID: 82, MsgID: 83,
+		})
+		if err != nil {
+			t.Fatalf("read fresh profile deletion operation after cleanup: %v", err)
 		}
 
 		if _, err := s.q.ClaimUsername(ctx, db.ClaimUsernameParams{
@@ -140,7 +332,11 @@ func TestDateFunctionQueriesMatchPostgres(t *testing.T) {
 
 		return result{
 			RecentReports: recentReports, ExpiredPhotoRows: expiredPhotos, PhotoOperation: photoOperation,
-			HeldHandle: heldHandle, ReceiptEligible: eligible, RemovedReceipts: removed,
+			ExpiredStickerReports: expiredStickerReports, OldestStickerReportRemaining: oldestStickerReportRemaining,
+			OldStickerReportsRemaining:   oldStickerReportsRemaining,
+			FreshStickerReportsRemaining: freshStickerReportsRemaining,
+			HistoryByDateAround:          dateAroundIDs,
+			HeldHandle:                   heldHandle, ReceiptEligible: eligible, RemovedReceipts: removed,
 			SRPUserID: challenge.UserID, SRPSecret: string(challenge.BSecret),
 		}
 	}
@@ -151,7 +347,10 @@ func TestDateFunctionQueriesMatchPostgres(t *testing.T) {
 		t.Fatalf("SQLite date-query results = %+v, Postgres = %+v", sqliteResult, postgresResult)
 	}
 	want := result{
-		RecentReports: 1, PhotoOperation: 1, HeldHandle: "parity_channel",
+		RecentReports: 1, ExpiredPhotoRows: 1, PhotoOperation: 1,
+		ExpiredStickerReports: 1, OldestStickerReportRemaining: 0,
+		OldStickerReportsRemaining: 1, FreshStickerReportsRemaining: 1,
+		HistoryByDateAround: []int64{4, 3, 2}, HeldHandle: "parity_channel",
 		SRPUserID: 1, SRPSecret: "secret",
 	}
 	if !reflect.DeepEqual(postgresResult, want) {

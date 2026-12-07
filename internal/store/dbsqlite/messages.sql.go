@@ -447,6 +447,175 @@ func (q *Queries) HistoryPageByDate(ctx context.Context, arg HistoryPageByDatePa
 	return items, nil
 }
 
+const historyPageByDateAround = `-- name: HistoryPageByDateAround :many
+WITH shifted_window AS MATERIALIZED (
+    SELECT *
+    FROM messages
+    WHERE owner_id = ?2
+      AND peer_type = ?3
+      AND peer_id = ?4
+      AND deleted = false
+      AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros())
+      AND date >= ?5 * 1000000
+    ORDER BY date ASC, local_id ASC
+    LIMIT min(-?6, ?1)
+    OFFSET max(0, -?6 - ?1)
+),
+window_state AS MATERIALIZED (
+    SELECT count(*) AS row_count
+    FROM shifted_window
+),
+shifted_page AS (
+    SELECT window_message.*
+    FROM shifted_window AS window_message
+    WHERE (SELECT row_count FROM window_state) = min(-?6, ?1)
+    ORDER BY window_message.date DESC, window_message.local_id DESC
+    LIMIT ?1
+),
+older_page AS (
+    SELECT page_message.*
+    FROM messages AS page_message
+    WHERE page_message.owner_id = ?2
+      AND page_message.peer_type = ?3
+      AND page_message.peer_id = ?4
+      AND page_message.deleted = false
+      AND (page_message.expires_at IS NULL OR page_message.expires_at > sqlite_now_unix_micros())
+      AND (page_message.date, page_message.local_id) < (
+          SELECT window_message.date, window_message.local_id
+          FROM shifted_window AS window_message
+          ORDER BY window_message.date ASC, window_message.local_id ASC
+          LIMIT 1
+      )
+      AND (SELECT row_count FROM window_state) = min(-?6, ?1)
+    ORDER BY page_message.date DESC, page_message.local_id DESC
+    LIMIT max(0, ?1 + ?6)
+),
+latest_page AS (
+    SELECT page_message.*
+    FROM messages AS page_message
+    WHERE page_message.owner_id = ?2
+      AND page_message.peer_type = ?3
+      AND page_message.peer_id = ?4
+      AND page_message.deleted = false
+      AND (page_message.expires_at IS NULL OR page_message.expires_at > sqlite_now_unix_micros())
+      AND (SELECT row_count FROM window_state) < min(-?6, ?1)
+    ORDER BY page_message.date DESC, page_message.local_id DESC
+    LIMIT ?1
+)
+SELECT page_message.*
+FROM (
+    SELECT * FROM shifted_page
+    UNION ALL
+    SELECT * FROM older_page
+    UNION ALL
+    SELECT * FROM latest_page
+) AS page_message
+ORDER BY page_message.date DESC, page_message.local_id DESC
+LIMIT ?1;
+`
+
+type HistoryPageByDateAroundParams struct {
+	Lim        int32
+	OwnerID    int64
+	PeerType   int16
+	PeerID     int64
+	OffsetDate int64
+	AddOffset  int64
+}
+
+type HistoryPageByDateAroundRow struct {
+	OwnerID           int64
+	LocalID           int64
+	PeerID            int64
+	FromID            int64
+	Date              pgtype.Timestamptz
+	Message           string
+	Out               bool
+	EditDate          pgtype.Timestamptz
+	Deleted           bool
+	RandomID          int64
+	PeerLocalID       int64
+	PeerType          int16
+	FanoutID          int64
+	ActionType        int16
+	ActionUserID      int64
+	FileID            int64
+	ReplyToMsgID      *int32
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	MessageTsv        interface{}
+	ReplyToTrusted    bool
+	GroupedID         *int64
+	FwdPostAuthor     *string
+	TtlPeriod         int32
+	ExpiresAt         pgtype.Timestamptz
+	Entities          []byte
+	StickerDocumentID *int64
+}
+
+// HistoryPageByDateAround shifts negative add_offset across the date anchor
+// using bounded reads from messages_owner_peer_date_idx without rereading
+// the shifted messages for the returned page. The materialized window is
+// capped at the page size even when add_offset is larger.
+func (q *Queries) HistoryPageByDateAround(ctx context.Context, arg HistoryPageByDateAroundParams) ([]HistoryPageByDateAroundRow, error) {
+	rows, err := q.db.QueryContext(ctx, historyPageByDateAround,
+		arg.Lim,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.PeerID,
+		arg.OffsetDate,
+		arg.AddOffset,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []HistoryPageByDateAroundRow
+	for rows.Next() {
+		var i HistoryPageByDateAroundRow
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.LocalID,
+			&i.PeerID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.Out,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.PeerLocalID,
+			&i.PeerType,
+			&i.FanoutID,
+			&i.ActionType,
+			&i.ActionUserID,
+			&i.FileID,
+			&i.ReplyToMsgID,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.MessageTsv,
+			&i.ReplyToTrusted,
+			&i.GroupedID,
+			&i.FwdPostAuthor,
+			&i.TtlPeriod,
+			&i.ExpiresAt,
+			&i.Entities,
+			&i.StickerDocumentID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const insertMessage = `-- name: InsertMessage :exec
 INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id,
                       fanout_id, action_type, action_user_id, file_id, sticker_document_id, reply_to_msg_id,
