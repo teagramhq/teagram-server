@@ -27,22 +27,25 @@ import (
 )
 
 type mixedExchangeKeyStore struct {
-	mu        sync.Mutex
-	key       crypto.AuthKey
-	userID    int64
-	present   bool
-	lookupErr error
+	mu            sync.Mutex
+	key           crypto.AuthKey
+	temporaryKeys map[[8]byte]crypto.AuthKey
+	userID        int64
+	present       bool
+	lookupErr     error
 
-	gets    int
-	saves   []crypto.AuthKey
-	touches int
+	gets           int
+	saves          []crypto.AuthKey
+	temporarySaves int
+	touches        int
 }
 
 type mixedExchangeKeyStoreState struct {
-	userID  int64
-	present bool
-	saves   int
-	touches int
+	userID         int64
+	present        bool
+	saves          int
+	temporarySaves int
+	touches        int
 }
 
 func (s *mixedExchangeKeyStore) Save(_ context.Context, key crypto.AuthKey) error {
@@ -55,16 +58,35 @@ func (s *mixedExchangeKeyStore) Save(_ context.Context, key crypto.AuthKey) erro
 }
 
 func (s *mixedExchangeKeyStore) Get(_ context.Context, id [8]byte, _ time.Duration) (crypto.AuthKey, int64, bool, mtproto.PendingLogin, bool, error) {
+	resolved, ok, err := s.Resolve(context.Background(), id, 0)
+	return resolved.Key(), resolved.UserID(), resolved.Provisional(), resolved.Pending(), ok, err
+}
+
+func (s *mixedExchangeKeyStore) Resolve(_ context.Context, id [8]byte, _ time.Duration) (mtproto.AuthKeyResolution, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.gets++
 	if s.lookupErr != nil {
-		return crypto.AuthKey{}, 0, false, mtproto.PendingLogin{}, false, s.lookupErr
+		return mtproto.AuthKeyResolution{}, false, s.lookupErr
+	}
+	if key, ok := s.temporaryKeys[id]; ok {
+		return mtproto.NewTemporaryAuthKeyResolution(key, mtproto.AuthKeyIDInt64(key.ID), 0, false, mtproto.PendingLogin{}), true, nil
 	}
 	if s.present && id == s.key.ID {
-		return s.key, s.userID, false, mtproto.PendingLogin{}, true, nil
+		return mtproto.NewPermanentAuthKeyResolution(s.key, s.userID, false, mtproto.PendingLogin{}), true, nil
 	}
-	return crypto.AuthKey{}, 0, false, mtproto.PendingLogin{}, false, nil
+	return mtproto.AuthKeyResolution{}, false, nil
+}
+
+func (s *mixedExchangeKeyStore) SaveTemporary(_ context.Context, key crypto.AuthKey, expiresIn int32) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.temporaryKeys == nil {
+		s.temporaryKeys = make(map[[8]byte]crypto.AuthKey)
+	}
+	s.temporaryKeys[key.ID] = key
+	s.temporarySaves++
+	return nil
 }
 
 func (s *mixedExchangeKeyStore) Touch(context.Context, [8]byte) error {
@@ -82,10 +104,11 @@ func (s *mixedExchangeKeyStore) snapshot() mixedExchangeKeyStoreState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return mixedExchangeKeyStoreState{
-		userID:  s.userID,
-		present: s.present,
-		saves:   len(s.saves),
-		touches: s.touches,
+		userID:         s.userID,
+		present:        s.present,
+		saves:          len(s.saves),
+		temporarySaves: s.temporarySaves,
+		touches:        s.touches,
 	}
 }
 
@@ -175,7 +198,9 @@ func TestKeyExchangeCountSurvivesPreAuthSlotClear(t *testing.T) {
 	}()
 	privateKey := exchange.PrivateKey{RSA: rsaKey}
 	keys := &mixedExchangeKeyStore{}
+	requests := make(chan *mtproto.Request, 2)
 	handler := mtproto.HandlerFunc(func(c *mtproto.Conn, req *mtproto.Request) error {
+		requests <- req
 		return c.SendResult(req, &tg.BoolTrue{})
 	})
 	server := mtproto.New(privateKey, 2, keys, handler, nil)
@@ -211,8 +236,11 @@ func TestKeyExchangeCountSurvivesPreAuthSlotClear(t *testing.T) {
 
 	for exchangeNumber := 1; exchangeNumber <= 2; exchangeNumber++ {
 		negotiationStarted := time.Now()
-		result, err := exchange.NewExchanger(client, 2).
-			Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx)
+		exchanger := exchange.NewExchanger(client, 2)
+		if exchangeNumber == 2 {
+			exchanger = exchanger.WithTempMode(3600)
+		}
+		result, err := exchanger.Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx)
 		if err != nil {
 			t.Fatalf("complete exchange %d: %v", exchangeNumber, err)
 		}
@@ -223,6 +251,14 @@ func TestKeyExchangeCountSurvivesPreAuthSlotClear(t *testing.T) {
 			t.Fatalf("send MAC-valid frame after exchange %d: %v", exchangeNumber, err)
 		}
 		waitForMixedExchangeRPCResult(t, ctx, client, result.AuthKey, requestID)
+		select {
+		case req := <-requests:
+			if req.TemporaryAuthKey != (exchangeNumber == 2) {
+				t.Fatalf("exchange %d request temporary = %t, want %t", exchangeNumber, req.TemporaryAuthKey, exchangeNumber == 2)
+			}
+		case <-ctx.Done():
+			t.Fatalf("request after exchange %d did not reach handler", exchangeNumber)
+		}
 	}
 
 	request := mt.ReqPqMultiRequest{Nonce: bin.Int128{1}}
@@ -250,8 +286,8 @@ func TestKeyExchangeCountSurvivesPreAuthSlotClear(t *testing.T) {
 		t.Fatal("connection remained open after the third exchange refusal")
 	}
 	state := keys.snapshot()
-	if state.saves != 2 {
-		t.Fatalf("saved auth keys = %d, want two successful exchanges", state.saves)
+	if state.saves != 1 || state.temporarySaves != 1 {
+		t.Fatalf("saved exchange keys: permanent=%d temporary=%d, want one of each", state.saves, state.temporarySaves)
 	}
 }
 

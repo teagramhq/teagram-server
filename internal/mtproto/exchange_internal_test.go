@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -361,11 +362,13 @@ func TestExchangeReportsInnerDataKindAndLifetime(t *testing.T) {
 		temporary  bool
 		expiresIn  int32
 		wantExpiry int32
+		wantError  bool
 	}{
 		{name: "permanent"},
 		{name: "temporary", temporary: true, expiresIn: 86400, wantExpiry: 86400},
 		{name: "temporary max expiry", temporary: true, expiresIn: 1<<31 - 1, wantExpiry: 1<<31 - 1},
-		{name: "temporary min expiry", temporary: true, expiresIn: -1 << 31, wantExpiry: -1 << 31},
+		{name: "temporary zero expiry", temporary: true, wantError: true},
+		{name: "temporary negative expiry", temporary: true, expiresIn: -5, wantError: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -404,6 +407,11 @@ func TestExchangeReportsInnerDataKindAndLifetime(t *testing.T) {
 					decryptCalls++
 					return crypto.DecodeRSAPad(data, key)
 				})
+				if err != nil {
+					if closeErr := serverConn.Close(); closeErr != nil {
+						t.Errorf("close server transport after rejected exchange: %v", closeErr)
+					}
+				}
 				serverDone <- serverOutcome{result: result, err: err}
 			}()
 
@@ -412,10 +420,23 @@ func TestExchangeReportsInnerDataKindAndLifetime(t *testing.T) {
 				exchanger = exchanger.WithTempMode(int(tt.expiresIn))
 			}
 			clientResult, err := exchanger.Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx)
+			outcome := <-serverDone
+			if tt.wantError {
+				if err == nil {
+					t.Fatal("client key exchange succeeded with a non-positive temporary lifetime")
+				}
+				var exchangeErr *exchange.ServerExchangeError
+				if !errors.As(outcome.err, &exchangeErr) || exchangeErr.Code != codec.CodeAuthKeyNotFound {
+					t.Fatalf("server key exchange error = %v, want auth-key-not-found ServerExchangeError", outcome.err)
+				}
+				if !tt.temporary || clientResult.AuthKey != (crypto.AuthKey{}) {
+					t.Fatal("rejected temporary exchange produced a client auth key")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("client key exchange: %v", err)
 			}
-			outcome := <-serverDone
 			if outcome.err != nil {
 				t.Fatalf("server key exchange: %v", outcome.err)
 			}
@@ -434,6 +455,130 @@ func TestExchangeReportsInnerDataKindAndLifetime(t *testing.T) {
 			}
 			if got, want := serverResult.ExpiresIn(), tt.wantExpiry; got != want {
 				t.Fatalf("expires_in = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestTemporaryExchangePersistsApartFromPermanentKeys(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	privateKey := exchange.PrivateKey{RSA: rsaKey}
+	keys := NewMemoryAuthKeyStore()
+	server := New(privateKey, 2, keys, nil, nil)
+	clientConn, serverConn := transport.Intermediate.Pipe()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	t.Cleanup(func() {
+		if err := clientConn.Close(); err != nil {
+			t.Errorf("close client transport: %v", err)
+		}
+	})
+	t.Cleanup(func() {
+		if err := serverConn.Close(); err != nil {
+			t.Errorf("close server transport: %v", err)
+		}
+	})
+	type clientOutcome struct {
+		result exchange.ClientExchangeResult
+		err    error
+	}
+	clientDone := make(chan clientOutcome, 1)
+	go func() {
+		result, err := exchange.NewExchanger(clientConn, 2).
+			WithTempMode(3600).
+			Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx)
+		clientDone <- clientOutcome{result: result, err: err}
+	}()
+
+	var first bin.Buffer
+	if err := serverConn.Recv(ctx, &first); err != nil {
+		t.Fatalf("receive first exchange frame: %v", err)
+	}
+	serverDone := make(chan error, 1)
+	go func() {
+		serverDone <- server.runExchange(ctx, serverConn, &first, netip.MustParseAddr("192.0.2.1"))
+	}()
+	clientResult := <-clientDone
+	if clientResult.err != nil {
+		t.Fatalf("client key exchange: %v", clientResult.err)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatalf("server key exchange: %v", err)
+	}
+
+	memory, ok := keys.(*memoryAuthKeyStore)
+	if !ok {
+		t.Fatal("memory auth-key store has unexpected type")
+	}
+	memory.mu.Lock()
+	_, permanent := memory.keys[clientResult.result.AuthKey.ID]
+	memory.mu.Unlock()
+	if permanent {
+		t.Fatal("temporary exchange key was stored as a permanent auth key")
+	}
+}
+
+func TestTemporaryExchangeRejectsNonPositiveLifetimeWithoutPersistence(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	privateKey := exchange.PrivateKey{RSA: rsaKey}
+	for _, expiresIn := range []int{0, -5} {
+		t.Run(fmt.Sprintf("expires_in_%d", expiresIn), func(t *testing.T) {
+			keys, ok := NewMemoryAuthKeyStore().(*memoryAuthKeyStore)
+			if !ok {
+				t.Fatal("memory auth-key store has unexpected type")
+			}
+			server := New(privateKey, 2, keys, nil, nil)
+			clientConn, serverConn := transport.Intermediate.Pipe()
+			ctx, cancel := context.WithTimeout(t.Context(), exchange.DefaultTimeout)
+			defer cancel()
+			t.Cleanup(func() {
+				if err := clientConn.Close(); err != nil {
+					t.Errorf("close client transport: %v", err)
+				}
+			})
+			t.Cleanup(func() {
+				if err := serverConn.Close(); err != nil {
+					t.Errorf("close server transport: %v", err)
+				}
+			})
+
+			type clientOutcome struct {
+				result exchange.ClientExchangeResult
+				err    error
+			}
+			clientDone := make(chan clientOutcome, 1)
+			go func() {
+				result, err := exchange.NewExchanger(clientConn, 2).
+					WithTempMode(expiresIn).
+					Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx)
+				clientDone <- clientOutcome{result: result, err: err}
+			}()
+
+			var first bin.Buffer
+			if err := serverConn.Recv(ctx, &first); err != nil {
+				t.Fatalf("receive first exchange frame: %v", err)
+			}
+			serverDone := make(chan error, 1)
+			go func() {
+				serverDone <- server.runExchange(ctx, serverConn, &first, netip.MustParseAddr("192.0.2.1"))
+			}()
+			clientResult := <-clientDone
+			if clientResult.err == nil {
+				t.Fatal("temporary key exchange succeeded with a non-positive lifetime")
+			}
+			if err := <-serverDone; err != nil {
+				t.Fatalf("server exchange: %v", err)
+			}
+			keys.mu.Lock()
+			defer keys.mu.Unlock()
+			if len(keys.keys) != 0 || len(keys.temporaryKeys) != 0 {
+				t.Fatalf("rejected exchange persisted keys: permanent=%d temporary=%d", len(keys.keys), len(keys.temporaryKeys))
 			}
 		})
 	}

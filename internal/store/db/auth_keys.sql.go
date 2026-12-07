@@ -227,6 +227,110 @@ func (q *Queries) DeleteAuthKey(ctx context.Context, id int64) error {
 	return err
 }
 
+const frameAuthKeyByID = `-- name: FrameAuthKeyByID :one
+WITH permanent AS (
+    SELECT ak.id AS key_id,
+           ak.key_value,
+           ak.id AS authorization_id,
+           ak.user_id,
+           ak.pending_user_id,
+           ak.pending_started_at,
+           GREATEST(
+               0::bigint,
+               COALESCE(
+                   FLOOR(EXTRACT(EPOCH FROM (
+                       ak.pending_started_at
+                       + ($1::bigint * interval '1 microsecond')
+                       - clock_timestamp()
+                   )) * 1000000)::bigint,
+                   0::bigint
+               )
+           )::bigint AS pending_remaining_micros,
+           u.login_mode,
+           (up.user_id IS NOT NULL) AS has_password,
+           FALSE AS temporary
+    FROM auth_keys ak
+    LEFT JOIN users u ON u.id = ak.user_id
+    LEFT JOIN user_passwords up ON up.user_id = ak.user_id
+    WHERE ak.id = $2
+), temporary AS (
+    SELECT temp.id AS key_id,
+           temp.key_value,
+           COALESCE(temp.permanent_auth_key_id, temp.id) AS authorization_id,
+           perm.user_id,
+           perm.pending_user_id,
+           perm.pending_started_at,
+           GREATEST(
+               0::bigint,
+               COALESCE(
+                   FLOOR(EXTRACT(EPOCH FROM (
+                       perm.pending_started_at
+                       + ($1::bigint * interval '1 microsecond')
+                       - clock_timestamp()
+                   )) * 1000000)::bigint,
+                   0::bigint
+               )
+           )::bigint AS pending_remaining_micros,
+           u.login_mode,
+           (up.user_id IS NOT NULL) AS has_password,
+           TRUE AS temporary
+    FROM temporary_auth_keys temp
+    LEFT JOIN auth_keys perm ON perm.id = temp.permanent_auth_key_id
+    LEFT JOIN users u ON u.id = perm.user_id
+    LEFT JOIN user_passwords up ON up.user_id = perm.user_id
+    WHERE temp.id = $2
+      AND temp.expires_at > clock_timestamp()
+      AND (temp.permanent_auth_key_id IS NULL OR perm.id IS NOT NULL)
+)
+SELECT resolved.key_id, resolved.key_value, resolved.authorization_id,
+       resolved.user_id, resolved.pending_user_id, resolved.pending_started_at,
+       resolved.pending_remaining_micros, resolved.login_mode,
+       resolved.has_password, resolved.temporary
+FROM (
+    SELECT key_id, key_value, authorization_id, user_id, pending_user_id, pending_started_at, pending_remaining_micros, login_mode, has_password, temporary FROM temporary
+    UNION ALL
+    SELECT key_id, key_value, authorization_id, user_id, pending_user_id, pending_started_at, pending_remaining_micros, login_mode, has_password, temporary FROM permanent
+) AS resolved
+ORDER BY resolved.temporary DESC
+LIMIT 1
+`
+
+type FrameAuthKeyByIDParams struct {
+	PendingLifetimeMicros int64
+	ID                    int64
+}
+
+type FrameAuthKeyByIDRow struct {
+	KeyID                  int64
+	KeyValue               []byte
+	AuthorizationID        int64
+	UserID                 *int64
+	PendingUserID          *int64
+	PendingStartedAt       pgtype.Timestamptz
+	PendingRemainingMicros int64
+	LoginMode              *string
+	HasPassword            interface{}
+	Temporary              bool
+}
+
+func (q *Queries) FrameAuthKeyByID(ctx context.Context, arg FrameAuthKeyByIDParams) (FrameAuthKeyByIDRow, error) {
+	row := q.db.QueryRow(ctx, frameAuthKeyByID, arg.PendingLifetimeMicros, arg.ID)
+	var i FrameAuthKeyByIDRow
+	err := row.Scan(
+		&i.KeyID,
+		&i.KeyValue,
+		&i.AuthorizationID,
+		&i.UserID,
+		&i.PendingUserID,
+		&i.PendingStartedAt,
+		&i.PendingRemainingMicros,
+		&i.LoginMode,
+		&i.HasPassword,
+		&i.Temporary,
+	)
+	return i, err
+}
+
 const lockAuthKeyForPromotion = `-- name: LockAuthKeyForPromotion :one
 SELECT id
 FROM auth_keys
@@ -386,6 +490,31 @@ type SaveAuthKeyParams struct {
 
 func (q *Queries) SaveAuthKey(ctx context.Context, arg SaveAuthKeyParams) error {
 	_, err := q.db.Exec(ctx, saveAuthKey, arg.ID, arg.KeyValue)
+	return err
+}
+
+const saveTemporaryAuthKey = `-- name: SaveTemporaryAuthKey :exec
+WITH db_clock AS MATERIALIZED (
+    SELECT clock_timestamp() AS created_at
+)
+INSERT INTO temporary_auth_keys (id, key_value, created_at, expires_at)
+SELECT $1, $2, db_clock.created_at,
+       db_clock.created_at + LEAST($3::bigint, 86400) * interval '1 second'
+FROM db_clock
+ON CONFLICT (id) DO UPDATE
+SET key_value = EXCLUDED.key_value,
+    created_at = EXCLUDED.created_at,
+    expires_at = EXCLUDED.expires_at
+`
+
+type SaveTemporaryAuthKeyParams struct {
+	ID               int64
+	KeyValue         []byte
+	ExpiresInSeconds int64
+}
+
+func (q *Queries) SaveTemporaryAuthKey(ctx context.Context, arg SaveTemporaryAuthKeyParams) error {
+	_, err := q.db.Exec(ctx, saveTemporaryAuthKey, arg.ID, arg.KeyValue, arg.ExpiresInSeconds)
 	return err
 }
 
