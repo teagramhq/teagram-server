@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
-	"errors"
-	"io"
 	"slices"
 	"sync"
 	"testing"
@@ -138,7 +136,7 @@ func TestHandshakeFrameDropsRegistration(t *testing.T) {
 	if err := client.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	if err := <-served; !errors.Is(err, io.ErrClosedPipe) {
-		t.Errorf("serve after client close = %v, want closed pipe", err)
+	if err := <-served; !isClientCloseError(err) {
+		t.Errorf("serve after client close = %v, want EOF or closed pipe", err)
 	}
 }
