@@ -1261,7 +1261,6 @@ func TestConcurrentRPCFailureReleasesQueuedContainerAdmissions(t *testing.T) {
 		}
 	}
 	handler.releaseCounters()
-	conn.end()
 	select {
 	case err := <-served:
 		serveDone = true
