@@ -922,6 +922,12 @@ wait_message_line = next(
     (i for i, line in enumerate(bootstrap_lines) if "wait for CI on that commit" in line),
     -1,
 )
+run_id_exit_line = "  exit 1"
+run_id_exit_index = bootstrap_lines.index(run_id_exit_line) if run_id_exit_line in bootstrap_lines else -1
+run_id_guard_end_index = next(
+    (i for i in range(run_id_guard_index + 1, len(bootstrap_lines)) if bootstrap_lines[i] == "fi"),
+    -1,
+)
 download_dir_line = "DIGEST_DIR=$(mktemp -d)"
 download_line = next(
     (i for i, line in enumerate(bootstrap_lines) if line.startswith("gh run download ")),
@@ -938,12 +944,21 @@ if (
         run_id_line,
         run_id_guard_index,
         wait_message_line,
+        run_id_exit_index,
+        run_id_guard_end_index,
         download_dir_index,
         download_line,
         download_gate_index,
         digest_print_index,
     ) < 0
-    or not (run_id_line < run_id_guard_index < wait_message_line < download_line)
+    or not (
+        run_id_line
+        < run_id_guard_index
+        < wait_message_line
+        < run_id_exit_index
+        < run_id_guard_end_index
+        < download_line
+    )
     or not (download_dir_index < download_line < download_gate_index < digest_print_index)
 ):
     raise SystemExit("Lima bootstrap must require a successful run ID and print only after a fresh download succeeds")
