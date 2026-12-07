@@ -241,6 +241,18 @@ func TestTemporaryKeyExchangeDoesNotCreatePermanentAuthKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("temporary key exchange: %v", err)
 	}
+	sendInitConnectionExpectResponse(t, ctx, client, result.AuthKey, 1<<32, &tg.InitConnectionRequest{
+		APIID: 1, DeviceModel: "temporary client", SystemVersion: "test", AppVersion: "1",
+		SystemLangCode: "en", LangPack: "android", Query: &tg.HelpGetConfigRequest{},
+	})
+	select {
+	case req := <-requests:
+		if req.AuthKeyID != result.AuthKey.ID || req.UserID != 0 || !req.TemporaryAuthKey {
+			t.Fatalf("unbound temporary RPC identity = key %x user %d temporary %t, want temporary key %x with no user", req.AuthKeyID, req.UserID, req.TemporaryAuthKey, result.AuthKey.ID)
+		}
+	case <-ctx.Done():
+		t.Fatal("unbound temporary RPC did not reach the handler")
+	}
 	if _, ok, err := st.AuthKeyByID(ctx, result.AuthKey.IntID()); err != nil {
 		t.Fatalf("permanent auth-key lookup: %v", err)
 	} else if ok {
@@ -282,7 +294,7 @@ func TestTemporaryKeyExchangeDoesNotCreatePermanentAuthKey(t *testing.T) {
 	if linked.Key() != result.AuthKey || linked.AuthorizationKeyID() != permanentKey.ID || linked.UserID() != user.ID || !linked.Temporary() {
 		t.Fatalf("linked temporary resolution = %+v, want temporary cipher key and parent authorization %x for user %d", linked, permanentKey.ID, user.ID)
 	}
-	sendInitConnectionExpectResponse(t, ctx, client, result.AuthKey, 1<<32, &tg.InitConnectionRequest{
+	sendInitConnectionExpectResponse(t, ctx, client, result.AuthKey, 2<<32, &tg.InitConnectionRequest{
 		APIID: 1, DeviceModel: "temporary client", SystemVersion: "test", AppVersion: "1",
 		SystemLangCode: "en", LangPack: "android", Query: &tg.HelpGetConfigRequest{},
 	})
