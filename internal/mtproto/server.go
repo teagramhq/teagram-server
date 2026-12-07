@@ -1847,7 +1847,8 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			// session was removed outside the normal unbind revocation paths. Drop
 			// it from the registry and close the socket so it cannot keep receiving
 			// pushes under its cached key. A missing row is the only -404 case;
-			// active temporary keys receive that re-key signal before they close.
+			// registered active temporary keys receive that re-key signal before
+			// they close.
 			//
 			// This stays the guarantee. The tg_evict NOTIFY closes a revoked
 			// socket that sends nothing, but it is best-effort — not persisted,
@@ -1863,7 +1864,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				return err
 			}
 			s.logAuthKeyNotFound(authKeyLookupMiss, authKeyID, clientAddr)
-			if activeTemporaryKey {
+			if registeredUser != 0 {
 				return nil
 			}
 			continue

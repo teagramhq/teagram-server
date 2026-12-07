@@ -278,6 +278,34 @@ func TestTemporaryKeyExchangeDoesNotCreatePermanentAuthKey(t *testing.T) {
 			t.Errorf("close temporary-key link connection: %v", err)
 		}
 	})
+	_, expiredUnboundClient := dialAuthKeyTestClient(t, ctx, listener.Addr().String())
+	expiredUnboundResult, err := exchange.NewExchanger(expiredUnboundClient, 2).
+		WithTempMode(3600).
+		Client([]exchange.PublicKey{privateKey.Public()}).Run(ctx)
+	if err != nil {
+		t.Fatalf("unbound temporary key exchange for expiration test: %v", err)
+	}
+	sendInitConnectionExpectResponse(t, ctx, expiredUnboundClient, expiredUnboundResult.AuthKey, 1<<32, &tg.InitConnectionRequest{
+		APIID: 1, DeviceModel: "temporary client", SystemVersion: "test", AppVersion: "1",
+		SystemLangCode: "en", LangPack: "android", Query: &tg.HelpGetConfigRequest{},
+	})
+	select {
+	case req := <-requests:
+		if req.AuthKeyID != expiredUnboundResult.AuthKey.ID || req.UserID != 0 || !req.TemporaryAuthKey {
+			t.Fatalf("expiration-test unbound RPC identity = key %x user %d temporary %t, want temporary key %x with no user", req.AuthKeyID, req.UserID, req.TemporaryAuthKey, expiredUnboundResult.AuthKey.ID)
+		}
+	case <-ctx.Done():
+		t.Fatal("expiration-test unbound temporary RPC did not reach the handler")
+	}
+	if _, err := dbConn.Exec(ctx,
+		`UPDATE temporary_auth_keys SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`,
+		expiredUnboundResult.AuthKey.IntID(),
+	); err != nil {
+		t.Fatalf("expire unbound temporary auth key: %v", err)
+	}
+	sendTemporaryAuthKeyFrameExpect404(t, ctx, expiredUnboundClient, expiredUnboundResult.AuthKey, 2<<32, "expired unbound temporary key")
+	// A second -404 proves the socket stayed open and continued reading frames.
+	sendTemporaryAuthKeyFrameExpect404(t, ctx, expiredUnboundClient, expiredUnboundResult.AuthKey, 3<<32, "expired unbound temporary key after first -404")
 	if _, err := dbConn.Exec(ctx,
 		`UPDATE temporary_auth_keys SET permanent_auth_key_id = $1 WHERE id = $2`,
 		permanentKey.IntID(), result.AuthKey.IntID(),
@@ -563,5 +591,26 @@ func sendTemporaryAuthKeyFrameExpect404AndClose(
 	err = conn.Recv(closeCtx, &response)
 	if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("connection after %s -404 = %v, want closed", name, err)
+	}
+}
+
+func sendTemporaryAuthKeyFrameExpect404(
+	t *testing.T,
+	ctx context.Context,
+	conn transport.Conn,
+	key crypto.AuthKey,
+	msgID int64,
+	name string,
+) {
+	t.Helper()
+	frame := clientFrame(t, key, 42, msgID, &mt.PingRequest{PingID: 1})
+	if err := conn.Send(ctx, &bin.Buffer{Buf: frame}); err != nil {
+		t.Fatalf("send %s frame: %v", name, err)
+	}
+	var response bin.Buffer
+	err := conn.Recv(ctx, &response)
+	var protocolErr *codec.ProtocolErr
+	if !errors.As(err, &protocolErr) || protocolErr.Code != codec.CodeAuthKeyNotFound {
+		t.Fatalf("receive %s response = %v, want -404", name, err)
 	}
 }
