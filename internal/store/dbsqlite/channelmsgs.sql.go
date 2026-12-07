@@ -443,68 +443,11 @@ WITH member AS MATERIALIZED (
     FROM channel_participants participant
     JOIN channels channel
       ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
-    WHERE participant.channel_id = ?3
-      AND participant.user_id = ?4
-      AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
-), visible AS NOT MATERIALIZED (
-    SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
-           cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
-           cm.action_type, cm.ttl_period, cm.expires_at, cm.post_author, cm.entities
-    FROM channel_messages cm
-    JOIN member ON cm.channel_id = member.channel_id AND cm.local_id > member.available_min_id
-    WHERE cm.deleted = false
-      AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-      AND (
-          cm.expires_at IS NULL
-          OR (cm.ttl_period = 86400 AND cm.date > sqlite_now_unix_micros() - 86400000000)
-          OR (cm.ttl_period = 604800 AND cm.date > sqlite_now_unix_micros() - 604800000000)
-          OR (cm.ttl_period = 2592000 AND cm.date > sqlite_now_unix_micros() - 2592000000000)
-      )
-), floor_anchor AS MATERIALIZED (
-    SELECT cm.date
-    FROM channel_messages cm
-    JOIN member ON member.channel_id = cm.channel_id
-    WHERE cm.local_id > member.available_min_id
-    ORDER BY cm.local_id
-    LIMIT 1
-), date_anchor AS MATERIALIZED (
-    SELECT cm.local_id, cm.date
-    FROM member
-    CROSS JOIN channel_messages cm INDEXED BY channel_messages_history_date_idx
-    WHERE cm.channel_id = member.channel_id
-      AND cm.deleted = 0
-      AND cm.ttl_period IN (0, 86400, 604800, 2592000)
-      AND cm.local_id > member.available_min_id
-      AND cm.date >= max(?5 * 1000000, COALESCE((SELECT date FROM floor_anchor), ?5 * 1000000))
-      AND (
-          (cm.ttl_period = 0 AND cm.expires_at IS NULL)
-          OR (cm.ttl_period <> 0 AND (
-              cm.expires_at IS NULL
-              OR (cm.expires_at > sqlite_now_unix_micros()
-                  AND cm.date > sqlite_now_unix_micros() - cm.ttl_period * 1000000)
-          ))
-      )
-    ORDER BY cm.date, cm.local_id
-    LIMIT 1
-), history_tail AS MATERIALIZED (
-    SELECT cm.local_id, cm.date
-    FROM member
-    CROSS JOIN channel_messages cm INDEXED BY sqlite_autoindex_channel_messages_1
-    WHERE cm.channel_id = member.channel_id
-      AND cm.local_id > member.available_min_id
-      AND cm.deleted = 0
-      AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-      AND (
-          cm.expires_at IS NULL
-          OR (cm.ttl_period = 86400 AND cm.date > sqlite_now_unix_micros() - 86400000000)
-          OR (cm.ttl_period = 604800 AND cm.date > sqlite_now_unix_micros() - 604800000000)
-          OR (cm.ttl_period = 2592000 AND cm.date > sqlite_now_unix_micros() - 2592000000000)
-      )
-    ORDER BY cm.local_id DESC
-    LIMIT 1
+    WHERE participant.channel_id = ?6
+      AND participant.user_id = ?7
+      AND (participant.banned_until IS NULL OR participant.banned_until <= ?5)
 ), cursor AS MATERIALIZED (
-    SELECT COALESCE((SELECT local_id FROM date_anchor), (SELECT local_id + 1 FROM history_tail)) AS local_id,
-           COALESCE((SELECT date FROM date_anchor), (SELECT date FROM history_tail)) AS date
+    SELECT ?3 AS local_id, ?4 AS date
 ), visible_ends AS MATERIALIZED (
     SELECT 0 AS ttl_stream, cursor.local_id, cursor.date
     FROM cursor
@@ -513,7 +456,7 @@ WITH member AS MATERIALIZED (
     FROM (
         SELECT cm.local_id, cm.date
         FROM channel_messages cm INDEXED BY channel_messages_history_ttl_service_date_idx
-        WHERE cm.channel_id = ?3
+        WHERE cm.channel_id = ?6
           AND cm.deleted = 0
           AND cm.ttl_period <> 0
           AND cm.expires_at IS NULL
@@ -527,13 +470,13 @@ WITH member AS MATERIALIZED (
     FROM (
         SELECT cm.local_id, cm.date
         FROM channel_messages cm INDEXED BY channel_messages_history_date_idx
-        WHERE cm.channel_id = ?3
+        WHERE cm.channel_id = ?6
           AND cm.deleted = 0
           AND cm.ttl_period = 86400
-          AND cm.expires_at > sqlite_now_unix_micros()
+          AND cm.expires_at > ?5
           AND cm.local_id > (SELECT available_min_id FROM member)
           AND (cm.date, cm.local_id) < (SELECT date, local_id FROM cursor)
-          AND cm.date > sqlite_now_unix_micros() - 86400000000
+          AND cm.date > ?5 - 86400000000
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT 1
     )
@@ -542,13 +485,13 @@ WITH member AS MATERIALIZED (
     FROM (
         SELECT cm.local_id, cm.date
         FROM channel_messages cm INDEXED BY channel_messages_history_date_idx
-        WHERE cm.channel_id = ?3
+        WHERE cm.channel_id = ?6
           AND cm.deleted = 0
           AND cm.ttl_period = 604800
-          AND cm.expires_at > sqlite_now_unix_micros()
+          AND cm.expires_at > ?5
           AND cm.local_id > (SELECT available_min_id FROM member)
           AND (cm.date, cm.local_id) < (SELECT date, local_id FROM cursor)
-          AND cm.date > sqlite_now_unix_micros() - 604800000000
+          AND cm.date > ?5 - 604800000000
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT 1
     )
@@ -557,74 +500,74 @@ WITH member AS MATERIALIZED (
     FROM (
         SELECT cm.local_id, cm.date
         FROM channel_messages cm INDEXED BY channel_messages_history_date_idx
-        WHERE cm.channel_id = ?3
+        WHERE cm.channel_id = ?6
           AND cm.deleted = 0
           AND cm.ttl_period = 2592000
-          AND cm.expires_at > sqlite_now_unix_micros()
+          AND cm.expires_at > ?5
           AND cm.local_id > (SELECT available_min_id FROM member)
           AND (cm.date, cm.local_id) < (SELECT date, local_id FROM cursor)
-          AND cm.date > sqlite_now_unix_micros() - 2592000000000
+          AND cm.date > ?5 - 2592000000000
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT 1
     )
 ), positive_ttl_0_candidates AS MATERIALIZED (
     SELECT cm.local_id
     FROM channel_messages cm INDEXED BY channel_messages_history_ttl_local_idx
-    WHERE cm.channel_id = ?3
+    WHERE cm.channel_id = ?6
       AND cm.deleted = 0
       AND cm.ttl_period = 0
       AND cm.expires_at IS NULL
       AND cm.local_id > (SELECT available_min_id FROM member)
       AND cm.local_id < (SELECT local_id FROM cursor)
     ORDER BY cm.local_id DESC
-    LIMIT max(1, ?6 + 1)
+    LIMIT max(1, ?9 + 1)
 ), positive_service_candidates AS MATERIALIZED (
     SELECT cm.local_id
     FROM channel_messages cm INDEXED BY channel_messages_history_ttl_service_local_idx
-    WHERE cm.channel_id = ?3
+    WHERE cm.channel_id = ?6
       AND cm.deleted = 0
       AND cm.ttl_period <> 0
       AND cm.expires_at IS NULL
       AND cm.local_id > (SELECT available_min_id FROM member)
       AND cm.local_id <= (SELECT local_id FROM visible_ends WHERE ttl_stream = -1)
     ORDER BY cm.local_id DESC
-    LIMIT max(1, ?6 + 1)
+    LIMIT max(1, ?9 + 1)
 ), positive_day_candidates AS MATERIALIZED (
     SELECT cm.local_id
     FROM channel_messages cm INDEXED BY channel_messages_history_ttl_local_idx
-    WHERE cm.channel_id = ?3
+    WHERE cm.channel_id = ?6
       AND cm.deleted = 0
       AND cm.ttl_period = 86400
-      AND cm.expires_at > sqlite_now_unix_micros()
+      AND cm.expires_at > ?5
       AND cm.local_id > (SELECT available_min_id FROM member)
       AND cm.local_id <= (SELECT local_id FROM visible_ends WHERE ttl_stream = 86400)
-      AND cm.date > sqlite_now_unix_micros() - 86400000000
+      AND cm.date > ?5 - 86400000000
     ORDER BY cm.local_id DESC
-    LIMIT max(1, ?6 + 1)
+    LIMIT max(1, ?9 + 1)
 ), positive_week_candidates AS MATERIALIZED (
     SELECT cm.local_id
     FROM channel_messages cm INDEXED BY channel_messages_history_ttl_local_idx
-    WHERE cm.channel_id = ?3
+    WHERE cm.channel_id = ?6
       AND cm.deleted = 0
       AND cm.ttl_period = 604800
-      AND cm.expires_at > sqlite_now_unix_micros()
+      AND cm.expires_at > ?5
       AND cm.local_id > (SELECT available_min_id FROM member)
       AND cm.local_id <= (SELECT local_id FROM visible_ends WHERE ttl_stream = 604800)
-      AND cm.date > sqlite_now_unix_micros() - 604800000000
+      AND cm.date > ?5 - 604800000000
     ORDER BY cm.local_id DESC
-    LIMIT max(1, ?6 + 1)
+    LIMIT max(1, ?9 + 1)
 ), positive_month_candidates AS MATERIALIZED (
     SELECT cm.local_id
     FROM channel_messages cm INDEXED BY channel_messages_history_ttl_local_idx
-    WHERE cm.channel_id = ?3
+    WHERE cm.channel_id = ?6
       AND cm.deleted = 0
       AND cm.ttl_period = 2592000
-      AND cm.expires_at > sqlite_now_unix_micros()
+      AND cm.expires_at > ?5
       AND cm.local_id > (SELECT available_min_id FROM member)
       AND cm.local_id <= (SELECT local_id FROM visible_ends WHERE ttl_stream = 2592000)
-      AND cm.date > sqlite_now_unix_micros() - 2592000000000
+      AND cm.date > ?5 - 2592000000000
     ORDER BY cm.local_id DESC
-    LIMIT max(1, ?6 + 1)
+    LIMIT max(1, ?9 + 1)
 ), positive_candidates AS MATERIALIZED (
     SELECT local_id FROM positive_ttl_0_candidates
     UNION ALL SELECT local_id FROM positive_service_candidates
@@ -634,16 +577,27 @@ WITH member AS MATERIALIZED (
 ), positive_page_start AS (
     SELECT local_id FROM positive_candidates
     ORDER BY local_id DESC
-    LIMIT 1 OFFSET ?6
+    LIMIT 1 OFFSET ?9
 ), page_start AS (
     SELECT local_id FROM positive_page_start
 ), page AS (
-    SELECT visible.*
-    FROM visible
+    SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
+           cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
+           cm.action_type, cm.ttl_period, cm.expires_at, cm.post_author, cm.entities
+    FROM channel_messages cm
+    JOIN member ON cm.channel_id = member.channel_id AND cm.local_id > member.available_min_id
     CROSS JOIN page_start
-    WHERE visible.local_id <= page_start.local_id
-    ORDER BY visible.local_id DESC
-    LIMIT ?7
+    WHERE cm.deleted = 0
+      AND (cm.expires_at IS NULL OR cm.expires_at > ?5)
+      AND (
+          cm.expires_at IS NULL
+          OR (cm.ttl_period = 86400 AND cm.date > ?5 - 86400000000)
+          OR (cm.ttl_period = 604800 AND cm.date > ?5 - 604800000000)
+          OR (cm.ttl_period = 2592000 AND cm.date > ?5 - 2592000000000)
+      )
+      AND cm.local_id <= page_start.local_id
+    ORDER BY cm.local_id DESC
+    LIMIT ?10
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
@@ -655,13 +609,16 @@ ORDER BY local_id DESC;
 `
 
 type ChannelHistoryPageByDateParams struct {
-	MaxID      int64
-	MinID      int64
-	ChannelID  int64
-	OwnerID    int64
-	OffsetDate int64
-	AddOffset  int64
-	Lim        int32
+	MaxID         int64
+	MinID         int64
+	CursorLocalID int64
+	CursorDate    int64
+	CursorNow     int64
+	ChannelID     int64
+	OwnerID       int64
+	OffsetDate    int64
+	AddOffset     int64
+	Lim           int32
 }
 
 type ChannelHistoryPageByDateRow struct {
@@ -683,12 +640,13 @@ type ChannelHistoryPageByDateRow struct {
 	Entities          []byte
 }
 
-// ChannelHistoryPageByDate resolves the date to the closest visible history
-// boundary, then seeks by local_id for the add_offset and result page.
 func (q *Queries) ChannelHistoryPageByDate(ctx context.Context, arg ChannelHistoryPageByDateParams) ([]ChannelHistoryPageByDateRow, error) {
 	rows, err := q.db.QueryContext(ctx, channelHistoryPageByDate,
 		arg.MaxID,
 		arg.MinID,
+		arg.CursorLocalID,
+		arg.CursorDate,
+		arg.CursorNow,
 		arg.ChannelID,
 		arg.OwnerID,
 		arg.OffsetDate,
@@ -730,74 +688,230 @@ func (q *Queries) ChannelHistoryPageByDate(ctx context.Context, arg ChannelHisto
 	return items, nil
 }
 
+const channelHistoryPageByDateCursor = `-- name: ChannelHistoryPageByDateCursor :one
+WITH clock AS MATERIALIZED (SELECT sqlite_now_unix_micros() AS now), member AS MATERIALIZED (
+    SELECT participant.channel_id, participant.available_min_id
+    FROM channel_participants participant
+    JOIN channels channel
+      ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
+    WHERE participant.channel_id = ?1
+      AND participant.user_id = ?2
+      AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT now FROM clock))
+), floor_anchor AS MATERIALIZED (
+    SELECT floor_id.channel_id, floor_id.local_id, cm.date, floor_id.available_min_id
+    FROM (
+        SELECT member.channel_id, member.available_min_id,
+               (
+                   SELECT min(candidate.local_id)
+                   FROM channel_messages candidate INDEXED BY sqlite_autoindex_channel_messages_1
+                   WHERE candidate.channel_id = member.channel_id
+                     AND candidate.local_id > member.available_min_id
+               ) AS local_id
+        FROM member
+    ) AS floor_id
+    LEFT JOIN channel_messages cm INDEXED BY sqlite_autoindex_channel_messages_1
+      ON cm.channel_id = floor_id.channel_id AND cm.local_id = floor_id.local_id
+), date_anchor AS MATERIALIZED (
+    SELECT local_id, date
+    FROM (
+        SELECT cm.local_id, cm.date
+        FROM floor_anchor fa
+        CROSS JOIN channel_messages cm INDEXED BY channel_messages_history_date_idx
+        WHERE cm.channel_id = fa.channel_id
+          AND cm.deleted = 0
+          AND cm.ttl_period = 0 AND cm.expires_at IS NULL
+          AND cm.local_id > fa.available_min_id
+          AND cm.date >= max(?3 * 1000000, fa.date)
+        ORDER BY cm.date, cm.local_id
+        LIMIT 1
+    )
+    UNION ALL
+    SELECT local_id, date
+    FROM (
+        SELECT cm.local_id, cm.date
+        FROM floor_anchor fa
+        CROSS JOIN channel_messages cm INDEXED BY channel_messages_history_ttl_service_date_idx
+        WHERE cm.channel_id = fa.channel_id
+          AND cm.deleted = 0
+          AND cm.ttl_period <> 0 AND cm.expires_at IS NULL
+          AND cm.local_id > fa.available_min_id
+          AND cm.date >= max(?3 * 1000000, fa.date)
+        ORDER BY cm.date, cm.local_id
+        LIMIT 1
+    )
+    UNION ALL
+    SELECT local_id, date
+    FROM (
+        SELECT cm.local_id, cm.date
+        FROM floor_anchor fa
+        CROSS JOIN channel_messages cm INDEXED BY channel_messages_history_date_idx
+        WHERE cm.channel_id = fa.channel_id
+          AND cm.deleted = 0
+          AND cm.ttl_period = 86400 AND cm.expires_at > (SELECT now FROM clock)
+          AND cm.local_id > fa.available_min_id
+          AND cm.date > max((SELECT now FROM clock) - 86400000000, ?3 * 1000000 - 1, fa.date - 1)
+        ORDER BY cm.date, cm.local_id
+        LIMIT 1
+    )
+    UNION ALL
+    SELECT local_id, date
+    FROM (
+        SELECT cm.local_id, cm.date
+        FROM floor_anchor fa
+        CROSS JOIN channel_messages cm INDEXED BY channel_messages_history_date_idx
+        WHERE cm.channel_id = fa.channel_id
+          AND cm.deleted = 0
+          AND cm.ttl_period = 604800 AND cm.expires_at > (SELECT now FROM clock)
+          AND cm.local_id > fa.available_min_id
+          AND cm.date > max((SELECT now FROM clock) - 604800000000, ?3 * 1000000 - 1, fa.date - 1)
+        ORDER BY cm.date, cm.local_id
+        LIMIT 1
+    )
+    UNION ALL
+    SELECT local_id, date
+    FROM (
+        SELECT cm.local_id, cm.date
+        FROM floor_anchor fa
+        CROSS JOIN channel_messages cm INDEXED BY channel_messages_history_date_idx
+        WHERE cm.channel_id = fa.channel_id
+          AND cm.deleted = 0
+          AND cm.ttl_period = 2592000 AND cm.expires_at > (SELECT now FROM clock)
+          AND cm.local_id > fa.available_min_id
+          AND cm.date > max((SELECT now FROM clock) - 2592000000000, ?3 * 1000000 - 1, fa.date - 1)
+        ORDER BY cm.date, cm.local_id
+        LIMIT 1
+    )
+    ORDER BY date, local_id
+    LIMIT 1
+), history_tail AS MATERIALIZED (
+    SELECT local_id, date
+    FROM (
+        SELECT cm.local_id, cm.date
+        FROM member
+        CROSS JOIN channel_messages cm INDEXED BY channel_messages_history_ttl_local_idx
+        WHERE cm.channel_id = member.channel_id
+          AND cm.deleted = 0
+          AND cm.ttl_period = 0 AND cm.expires_at IS NULL
+          AND cm.local_id > member.available_min_id
+        ORDER BY cm.local_id DESC
+        LIMIT 1
+    )
+    UNION ALL
+    SELECT local_id, date
+    FROM (
+        SELECT cm.local_id, cm.date
+        FROM member
+        CROSS JOIN channel_messages cm INDEXED BY channel_messages_history_ttl_service_local_idx
+        WHERE cm.channel_id = member.channel_id
+          AND cm.deleted = 0
+          AND cm.ttl_period <> 0 AND cm.expires_at IS NULL
+          AND cm.local_id > member.available_min_id
+        ORDER BY cm.local_id DESC
+        LIMIT 1
+    )
+    UNION ALL
+    SELECT local_id, date
+    FROM (
+        SELECT cm.local_id, cm.date
+        FROM member
+        JOIN channel_messages cm ON cm.channel_id = member.channel_id
+          AND cm.local_id = (
+              SELECT max(candidate.local_id)
+              FROM channel_messages candidate INDEXED BY channel_messages_history_date_idx
+              WHERE candidate.channel_id = member.channel_id
+                AND candidate.deleted = 0
+                AND candidate.ttl_period = 86400
+                AND candidate.expires_at > (SELECT now FROM clock)
+                AND candidate.date > (SELECT now FROM clock) - 86400000000
+                AND candidate.local_id > member.available_min_id
+          )
+    )
+    UNION ALL
+    SELECT local_id, date
+    FROM (
+        SELECT cm.local_id, cm.date
+        FROM member
+        JOIN channel_messages cm ON cm.channel_id = member.channel_id
+          AND cm.local_id = (
+              SELECT max(candidate.local_id)
+              FROM channel_messages candidate INDEXED BY channel_messages_history_date_idx
+              WHERE candidate.channel_id = member.channel_id
+                AND candidate.deleted = 0
+                AND candidate.ttl_period = 604800
+                AND candidate.expires_at > (SELECT now FROM clock)
+                AND candidate.date > (SELECT now FROM clock) - 604800000000
+                AND candidate.local_id > member.available_min_id
+          )
+    )
+    UNION ALL
+    SELECT local_id, date
+    FROM (
+        SELECT cm.local_id, cm.date
+        FROM member
+        JOIN channel_messages cm ON cm.channel_id = member.channel_id
+          AND cm.local_id = (
+              SELECT max(candidate.local_id)
+              FROM channel_messages candidate INDEXED BY channel_messages_history_date_idx
+              WHERE candidate.channel_id = member.channel_id
+                AND candidate.deleted = 0
+                AND candidate.ttl_period = 2592000
+                AND candidate.expires_at > (SELECT now FROM clock)
+                AND candidate.date > (SELECT now FROM clock) - 2592000000000
+                AND candidate.local_id > member.available_min_id
+          )
+    )
+    ORDER BY local_id DESC
+    LIMIT 1
+)
+SELECT COALESCE(date_anchor.local_id, history_tail.local_id + 1, 0) AS cursor_local_id,
+       COALESCE(date_anchor.date, history_tail.date, 0) AS cursor_date,
+       COALESCE(history_tail.local_id, 0) AS tail_local_id,
+       (SELECT now FROM clock) AS cursor_now
+FROM member
+LEFT JOIN date_anchor ON true
+LEFT JOIN history_tail ON true
+`
+
+type ChannelHistoryPageByDateCursorParams struct {
+	ChannelID  int64
+	OwnerID    int64
+	OffsetDate int64
+}
+
+type ChannelHistoryPageByDateCursorRow struct {
+	CursorLocalID int64
+	CursorDate    interface{}
+	TailLocalID   int64
+	CursorNow     int64
+}
+
+// ChannelHistoryPageByDate resolves the date to the closest visible history
+// boundary, then seeks by local_id for the add_offset and result page.
+// The SQLite port runs cursor resolution separately; PostgreSQL resolves the
+// same cursor inline in its page statement below.
+func (q *Queries) ChannelHistoryPageByDateCursor(ctx context.Context, arg ChannelHistoryPageByDateCursorParams) (ChannelHistoryPageByDateCursorRow, error) {
+	row := q.db.QueryRowContext(ctx, channelHistoryPageByDateCursor, arg.ChannelID, arg.OwnerID, arg.OffsetDate)
+	var i ChannelHistoryPageByDateCursorRow
+	err := row.Scan(
+		&i.CursorLocalID,
+		&i.CursorDate,
+		&i.TailLocalID,
+		&i.CursorNow,
+	)
+	return i, err
+}
+
 const channelHistoryPageByDateNegative = `-- name: ChannelHistoryPageByDateNegative :many
 WITH member AS MATERIALIZED (
     SELECT participant.channel_id, participant.available_min_id
     FROM channel_participants participant
     JOIN channels channel
       ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
-    WHERE participant.channel_id = ?3
-      AND participant.user_id = ?4
-      AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
-), visible AS NOT MATERIALIZED (
-    SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
-           cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
-           cm.action_type, cm.ttl_period, cm.expires_at, cm.post_author, cm.entities
-    FROM channel_messages cm
-    JOIN member ON cm.channel_id = member.channel_id AND cm.local_id > member.available_min_id
-    WHERE cm.deleted = false
-      AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-      AND (
-          cm.expires_at IS NULL
-          OR (cm.ttl_period = 86400 AND cm.date > sqlite_now_unix_micros() - 86400000000)
-          OR (cm.ttl_period = 604800 AND cm.date > sqlite_now_unix_micros() - 604800000000)
-          OR (cm.ttl_period = 2592000 AND cm.date > sqlite_now_unix_micros() - 2592000000000)
-      )
-), floor_anchor AS MATERIALIZED (
-    SELECT cm.date
-    FROM channel_messages cm
-    JOIN member ON member.channel_id = cm.channel_id
-    WHERE cm.local_id > member.available_min_id
-    ORDER BY cm.local_id
-    LIMIT 1
-), date_anchor AS MATERIALIZED (
-    SELECT cm.local_id, cm.date
-    FROM member
-    CROSS JOIN channel_messages cm INDEXED BY channel_messages_history_date_idx
-    WHERE cm.channel_id = member.channel_id
-      AND cm.deleted = 0
-      AND cm.ttl_period IN (0, 86400, 604800, 2592000)
-      AND cm.local_id > member.available_min_id
-      AND cm.date >= max(?5 * 1000000, COALESCE((SELECT date FROM floor_anchor), ?5 * 1000000))
-      AND (
-          (cm.ttl_period = 0 AND cm.expires_at IS NULL)
-          OR (cm.ttl_period <> 0 AND (
-              cm.expires_at IS NULL
-              OR (cm.expires_at > sqlite_now_unix_micros()
-                  AND cm.date > sqlite_now_unix_micros() - cm.ttl_period * 1000000)
-          ))
-      )
-    ORDER BY cm.date, cm.local_id
-    LIMIT 1
-), history_tail AS MATERIALIZED (
-    SELECT cm.local_id, cm.date
-    FROM member
-    CROSS JOIN channel_messages cm INDEXED BY sqlite_autoindex_channel_messages_1
-    WHERE cm.channel_id = member.channel_id
-      AND cm.local_id > member.available_min_id
-      AND cm.deleted = 0
-      AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-      AND (
-          cm.expires_at IS NULL
-          OR (cm.ttl_period = 86400 AND cm.date > sqlite_now_unix_micros() - 86400000000)
-          OR (cm.ttl_period = 604800 AND cm.date > sqlite_now_unix_micros() - 604800000000)
-          OR (cm.ttl_period = 2592000 AND cm.date > sqlite_now_unix_micros() - 2592000000000)
-      )
-    ORDER BY cm.local_id DESC
-    LIMIT 1
+    WHERE participant.channel_id = ?7
+      AND participant.user_id = ?8
+      AND (participant.banned_until IS NULL OR participant.banned_until <= ?5)
 ), cursor AS MATERIALIZED (
-    SELECT COALESCE((SELECT local_id FROM date_anchor), (SELECT local_id + 1 FROM history_tail)) AS local_id,
-           COALESCE((SELECT date FROM date_anchor), (SELECT date FROM history_tail)) AS date
+    SELECT ?3 AS local_id, ?4 AS date
 ), visible_starts AS MATERIALIZED (
     SELECT 0 AS ttl_stream, cursor.local_id, cursor.date
     FROM cursor
@@ -806,7 +920,7 @@ WITH member AS MATERIALIZED (
     FROM (
         SELECT cm.local_id, cm.date
         FROM channel_messages cm INDEXED BY channel_messages_history_ttl_service_local_idx
-        WHERE cm.channel_id = ?3
+        WHERE cm.channel_id = ?7
           AND cm.deleted = 0
           AND cm.ttl_period <> 0
           AND cm.expires_at IS NULL
@@ -820,13 +934,13 @@ WITH member AS MATERIALIZED (
            (
                SELECT cm.local_id
                FROM channel_messages cm INDEXED BY channel_messages_history_date_idx
-               WHERE cm.channel_id = ?3
+               WHERE cm.channel_id = ?7
                  AND cm.deleted = 0
                  AND cm.ttl_period = ttl_streams.column1
-                 AND cm.expires_at > sqlite_now_unix_micros()
+                 AND cm.expires_at > ?5
                  AND cm.local_id > (SELECT available_min_id FROM member)
                  AND cm.local_id >= (SELECT local_id FROM cursor)
-                 AND cm.date >= max((SELECT date FROM cursor), sqlite_now_unix_micros() - ttl_streams.column1 * 1000000)
+                 AND cm.date >= max((SELECT date FROM cursor), ?5 - ttl_streams.column1 * 1000000)
                ORDER BY cm.date, cm.local_id
                LIMIT 1
            ) AS local_id,
@@ -835,58 +949,58 @@ WITH member AS MATERIALIZED (
 ), negative_ttl_0_candidates AS MATERIALIZED (
     SELECT cm.local_id
     FROM channel_messages cm INDEXED BY channel_messages_history_ttl_local_idx
-    WHERE cm.channel_id = ?3
+    WHERE cm.channel_id = ?7
       AND cm.deleted = 0
       AND cm.ttl_period = 0
       AND cm.expires_at IS NULL
       AND cm.local_id > (SELECT available_min_id FROM member)
       AND cm.local_id >= (SELECT local_id FROM visible_starts WHERE ttl_stream = 0)
     ORDER BY cm.local_id
-    LIMIT max(1, 0 - ?6)
+    LIMIT max(1, 0 - ?10)
 ), negative_service_candidates AS MATERIALIZED (
     SELECT cm.local_id
     FROM channel_messages cm INDEXED BY channel_messages_history_ttl_service_local_idx
-    WHERE cm.channel_id = ?3
+    WHERE cm.channel_id = ?7
       AND cm.deleted = 0
       AND cm.ttl_period <> 0
       AND cm.expires_at IS NULL
       AND cm.local_id > (SELECT available_min_id FROM member)
       AND cm.local_id >= (SELECT local_id FROM visible_starts WHERE ttl_stream = -1)
     ORDER BY cm.local_id
-    LIMIT max(1, 0 - ?6)
+    LIMIT max(1, 0 - ?10)
 ), negative_day_candidates AS MATERIALIZED (
     SELECT cm.local_id
     FROM channel_messages cm INDEXED BY channel_messages_history_ttl_local_idx
-    WHERE cm.channel_id = ?3
+    WHERE cm.channel_id = ?7
       AND cm.deleted = 0
       AND cm.ttl_period = 86400
-      AND cm.expires_at > sqlite_now_unix_micros()
+      AND cm.expires_at > ?5
       AND cm.local_id > (SELECT available_min_id FROM member)
       AND cm.local_id >= (SELECT local_id FROM visible_starts WHERE ttl_stream = 86400)
     ORDER BY cm.local_id
-    LIMIT max(1, 0 - ?6)
+    LIMIT max(1, 0 - ?10)
 ), negative_week_candidates AS MATERIALIZED (
     SELECT cm.local_id
     FROM channel_messages cm INDEXED BY channel_messages_history_ttl_local_idx
-    WHERE cm.channel_id = ?3
+    WHERE cm.channel_id = ?7
       AND cm.deleted = 0
       AND cm.ttl_period = 604800
-      AND cm.expires_at > sqlite_now_unix_micros()
+      AND cm.expires_at > ?5
       AND cm.local_id > (SELECT available_min_id FROM member)
       AND cm.local_id >= (SELECT local_id FROM visible_starts WHERE ttl_stream = 604800)
     ORDER BY cm.local_id
-    LIMIT max(1, 0 - ?6)
+    LIMIT max(1, 0 - ?10)
 ), negative_month_candidates AS MATERIALIZED (
     SELECT cm.local_id
     FROM channel_messages cm INDEXED BY channel_messages_history_ttl_local_idx
-    WHERE cm.channel_id = ?3
+    WHERE cm.channel_id = ?7
       AND cm.deleted = 0
       AND cm.ttl_period = 2592000
-      AND cm.expires_at > sqlite_now_unix_micros()
+      AND cm.expires_at > ?5
       AND cm.local_id > (SELECT available_min_id FROM member)
       AND cm.local_id >= (SELECT local_id FROM visible_starts WHERE ttl_stream = 2592000)
     ORDER BY cm.local_id
-    LIMIT max(1, 0 - ?6)
+    LIMIT max(1, 0 - ?10)
 ), negative_candidates AS MATERIALIZED (
     SELECT local_id FROM negative_ttl_0_candidates
     UNION ALL SELECT local_id FROM negative_service_candidates
@@ -896,16 +1010,27 @@ WITH member AS MATERIALIZED (
 ), negative_page_start AS (
     SELECT local_id FROM negative_candidates
     ORDER BY local_id
-    LIMIT 1 OFFSET 0 - ?6 - 1
+    LIMIT 1 OFFSET 0 - ?10 - 1
 ), page_start AS (
-    SELECT COALESCE((SELECT local_id FROM negative_page_start), (SELECT local_id FROM history_tail)) AS local_id
+    SELECT COALESCE((SELECT local_id FROM negative_page_start), ?6) AS local_id
 ), page AS (
-    SELECT visible.*
-    FROM visible
+    SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
+           cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
+           cm.action_type, cm.ttl_period, cm.expires_at, cm.post_author, cm.entities
+    FROM channel_messages cm
+    JOIN member ON cm.channel_id = member.channel_id AND cm.local_id > member.available_min_id
     CROSS JOIN page_start
-    WHERE visible.local_id <= page_start.local_id
-    ORDER BY visible.local_id DESC
-    LIMIT ?7
+    WHERE cm.deleted = 0
+      AND (cm.expires_at IS NULL OR cm.expires_at > ?5)
+      AND (
+          cm.expires_at IS NULL
+          OR (cm.ttl_period = 86400 AND cm.date > ?5 - 86400000000)
+          OR (cm.ttl_period = 604800 AND cm.date > ?5 - 604800000000)
+          OR (cm.ttl_period = 2592000 AND cm.date > ?5 - 2592000000000)
+      )
+      AND cm.local_id <= page_start.local_id
+    ORDER BY cm.local_id DESC
+    LIMIT ?11
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
@@ -917,13 +1042,17 @@ ORDER BY local_id DESC;
 `
 
 type ChannelHistoryPageByDateNegativeParams struct {
-	MaxID      int64
-	MinID      int64
-	ChannelID  int64
-	OwnerID    int64
-	OffsetDate int64
-	AddOffset  int64
-	Lim        int32
+	MaxID         int64
+	MinID         int64
+	CursorLocalID int64
+	CursorDate    int64
+	CursorNow     int64
+	TailLocalID   int64
+	ChannelID     int64
+	OwnerID       int64
+	OffsetDate    int64
+	AddOffset     int64
+	Lim           int32
 }
 
 type ChannelHistoryPageByDateNegativeRow struct {
@@ -952,6 +1081,10 @@ func (q *Queries) ChannelHistoryPageByDateNegative(ctx context.Context, arg Chan
 	rows, err := q.db.QueryContext(ctx, channelHistoryPageByDateNegative,
 		arg.MaxID,
 		arg.MinID,
+		arg.CursorLocalID,
+		arg.CursorDate,
+		arg.CursorNow,
+		arg.TailLocalID,
 		arg.ChannelID,
 		arg.OwnerID,
 		arg.OffsetDate,

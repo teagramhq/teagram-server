@@ -607,6 +607,73 @@ ORDER BY local_id DESC;
 
 -- ChannelHistoryPageByDate resolves the date to the closest visible history
 -- boundary, then seeks by local_id for the add_offset and result page.
+-- The SQLite port runs cursor resolution separately; PostgreSQL resolves the
+-- same cursor inline in its page statement below.
+-- name: ChannelHistoryPageByDateCursor :one
+WITH member AS MATERIALIZED (
+    SELECT cp.channel_id, cp.available_min_id
+    FROM channel_participants cp
+    WHERE cp.channel_id = sqlc.arg(channel_id)::bigint
+      AND cp.user_id = sqlc.arg(owner_id)::bigint
+      AND (cp.banned_until IS NULL OR cp.banned_until <= statement_timestamp())
+      AND EXISTS (
+          SELECT 1 FROM channels c
+          WHERE c.id = sqlc.arg(channel_id)::bigint AND c.deleted_at IS NULL
+      )
+), floor_anchor AS MATERIALIZED (
+    SELECT cm.local_id, cm.date
+    FROM member
+    CROSS JOIN LATERAL (
+        SELECT candidate.local_id, candidate.date
+        FROM channel_messages candidate
+        WHERE candidate.channel_id = member.channel_id
+          AND candidate.local_id > member.available_min_id
+        ORDER BY candidate.local_id
+        LIMIT 1
+    ) AS cm
+), visible AS MATERIALIZED (
+    SELECT cm.local_id, cm.date
+    FROM channel_messages cm
+    JOIN member ON member.channel_id = cm.channel_id
+    WHERE cm.local_id > member.available_min_id
+      AND cm.deleted = false
+      AND (
+          (cm.ttl_period = 0 AND cm.expires_at IS NULL)
+          OR (cm.ttl_period <> 0 AND cm.expires_at IS NULL)
+          OR (
+              cm.ttl_period IN (86400, 604800, 2592000)
+              AND cm.expires_at > statement_timestamp()
+              AND cm.date > statement_timestamp() - make_interval(secs => cm.ttl_period)
+          )
+      )
+), date_anchor AS MATERIALIZED (
+    SELECT visible.local_id, visible.date
+    FROM visible
+    CROSS JOIN floor_anchor
+    WHERE visible.date >= GREATEST(
+        to_timestamp(sqlc.arg(offset_date)::bigint::double precision),
+        floor_anchor.date
+    )
+    ORDER BY visible.date, visible.local_id
+    LIMIT 1
+), history_tail AS MATERIALIZED (
+    SELECT visible.local_id, visible.date
+    FROM visible
+    ORDER BY visible.local_id DESC
+    LIMIT 1
+)
+SELECT COALESCE(date_anchor.local_id, history_tail.local_id + 1, 0) AS cursor_local_id,
+       COALESCE(
+           (EXTRACT(EPOCH FROM date_anchor.date) * 1000000)::bigint,
+           (EXTRACT(EPOCH FROM history_tail.date) * 1000000)::bigint,
+           0
+       ) AS cursor_date,
+       COALESCE(history_tail.local_id, 0) AS tail_local_id,
+       (EXTRACT(EPOCH FROM statement_timestamp()) * 1000000)::bigint AS cursor_now
+FROM member
+LEFT JOIN date_anchor ON true
+LEFT JOIN history_tail ON true;
+
 -- name: ChannelHistoryPageByDate :many
 WITH member AS MATERIALIZED (
     SELECT cp.channel_id, cp.available_min_id
@@ -1234,6 +1301,9 @@ SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
 FROM page
 WHERE (sqlc.arg(max_id)::bigint <= 0 OR local_id < sqlc.arg(max_id)::bigint)
   AND (sqlc.arg(min_id)::bigint <= 0 OR local_id > sqlc.arg(min_id)::bigint)
+  AND sqlc.arg(cursor_local_id)::bigint IS NOT NULL
+  AND sqlc.arg(cursor_date)::bigint IS NOT NULL
+  AND sqlc.arg(cursor_now)::bigint IS NOT NULL
 ORDER BY local_id DESC;
 
 -- name: CountChannelHistory :one
@@ -2429,4 +2499,8 @@ SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
 FROM page
 WHERE (sqlc.arg(max_id)::bigint <= 0 OR local_id < sqlc.arg(max_id)::bigint)
   AND (sqlc.arg(min_id)::bigint <= 0 OR local_id > sqlc.arg(min_id)::bigint)
+  AND sqlc.arg(cursor_local_id)::bigint IS NOT NULL
+  AND sqlc.arg(cursor_date)::bigint IS NOT NULL
+  AND sqlc.arg(cursor_now)::bigint IS NOT NULL
+  AND sqlc.arg(tail_local_id)::bigint IS NOT NULL
 ORDER BY local_id DESC;

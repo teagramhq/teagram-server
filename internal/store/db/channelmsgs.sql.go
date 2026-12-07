@@ -517,12 +517,12 @@ const channelHistoryPageByDate = `-- name: ChannelHistoryPageByDate :many
 WITH member AS MATERIALIZED (
     SELECT cp.channel_id, cp.available_min_id
     FROM channel_participants cp
-    WHERE cp.channel_id = $3::bigint
-      AND cp.user_id = $4::bigint
+    WHERE cp.channel_id = $6::bigint
+      AND cp.user_id = $7::bigint
       AND (cp.banned_until IS NULL OR cp.banned_until <= now())
       AND EXISTS (
           SELECT 1 FROM channels c
-          WHERE c.id = $3::bigint AND c.deleted_at IS NULL
+          WHERE c.id = $6::bigint AND c.deleted_at IS NULL
       )
 ), history_tail AS MATERIALIZED (
     -- Seek the latest row in each live stream; service rows with a TTL policy
@@ -644,7 +644,7 @@ WITH member AS MATERIALIZED (
                   AND cm.expires_at IS NULL
                   AND cm.local_id > fa.available_min_id
                   AND cm.date >= GREATEST(
-                      to_timestamp($5::bigint::double precision),
+                      to_timestamp($8::bigint::double precision),
                       fa.date
                   )
                 ORDER BY cm.date, cm.local_id
@@ -664,7 +664,7 @@ WITH member AS MATERIALIZED (
                   AND cm.expires_at IS NULL
                   AND cm.local_id > fa.available_min_id
                   AND cm.date >= GREATEST(
-                      to_timestamp($5::bigint::double precision),
+                      to_timestamp($8::bigint::double precision),
                       fa.date
                   )
                 ORDER BY cm.date, cm.local_id
@@ -684,7 +684,7 @@ WITH member AS MATERIALIZED (
                   AND cm.expires_at > statement_timestamp()
                   AND cm.local_id > fa.available_min_id
                   AND cm.date >= GREATEST(
-                      to_timestamp($5::bigint::double precision),
+                      to_timestamp($8::bigint::double precision),
                       fa.date
                   )
                   AND cm.date > statement_timestamp() - make_interval(secs => 86400)
@@ -705,7 +705,7 @@ WITH member AS MATERIALIZED (
                   AND cm.expires_at > statement_timestamp()
                   AND cm.local_id > fa.available_min_id
                   AND cm.date >= GREATEST(
-                      to_timestamp($5::bigint::double precision),
+                      to_timestamp($8::bigint::double precision),
                       fa.date
                   )
                   AND cm.date > statement_timestamp() - make_interval(secs => 604800)
@@ -726,7 +726,7 @@ WITH member AS MATERIALIZED (
                   AND cm.expires_at > statement_timestamp()
                   AND cm.local_id > fa.available_min_id
                   AND cm.date >= GREATEST(
-                      to_timestamp($5::bigint::double precision),
+                      to_timestamp($8::bigint::double precision),
                       fa.date
                   )
                   AND cm.date > statement_timestamp() - make_interval(secs => 2592000)
@@ -845,7 +845,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id >= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id
-                LIMIT GREATEST(1::bigint, 0::bigint - $6::bigint)
+                LIMIT GREATEST(1::bigint, 0::bigint - $9::bigint)
             ) AS candidate
             WHERE starts.ttl_period = 0
             ORDER BY candidate.local_id
@@ -864,7 +864,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id >= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id
-                LIMIT GREATEST(1::bigint, 0::bigint - $6::bigint)
+                LIMIT GREATEST(1::bigint, 0::bigint - $9::bigint)
             ) AS candidate
             WHERE starts.ttl_period = -1
             ORDER BY candidate.local_id
@@ -883,7 +883,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id >= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id
-                LIMIT GREATEST(1::bigint, 0::bigint - $6::bigint)
+                LIMIT GREATEST(1::bigint, 0::bigint - $9::bigint)
             ) AS candidate
             WHERE starts.ttl_period = 86400
             ORDER BY candidate.local_id
@@ -902,7 +902,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id >= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id
-                LIMIT GREATEST(1::bigint, 0::bigint - $6::bigint)
+                LIMIT GREATEST(1::bigint, 0::bigint - $9::bigint)
             ) AS candidate
             WHERE starts.ttl_period = 604800
             ORDER BY candidate.local_id
@@ -921,7 +921,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id >= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id
-                LIMIT GREATEST(1::bigint, 0::bigint - $6::bigint)
+                LIMIT GREATEST(1::bigint, 0::bigint - $9::bigint)
             ) AS candidate
             WHERE starts.ttl_period = 2592000
             ORDER BY candidate.local_id
@@ -929,7 +929,7 @@ WITH member AS MATERIALIZED (
     ) AS candidates
     ORDER BY candidates.local_id
     LIMIT 1
-    OFFSET GREATEST(0::bigint, 0::bigint - $6::bigint - 1)
+    OFFSET GREATEST(0::bigint, 0::bigint - $9::bigint - 1)
 ), visible_ends AS MATERIALIZED (
     -- For positive offsets, seek each TTL period's nearest live older post
     -- by date before walking local IDs toward the requested page.
@@ -1019,7 +1019,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id < starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id DESC
-                LIMIT GREATEST(1::bigint, $6::bigint + 1)
+                LIMIT GREATEST(1::bigint, $9::bigint + 1)
             ) AS candidate
             WHERE starts.ttl_period = 0
             ORDER BY candidate.local_id DESC
@@ -1038,7 +1038,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id <= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id DESC
-                LIMIT GREATEST(1::bigint, $6::bigint + 1)
+                LIMIT GREATEST(1::bigint, $9::bigint + 1)
             ) AS candidate
             WHERE starts.ttl_period = -1
             ORDER BY candidate.local_id DESC
@@ -1057,7 +1057,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id <= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id DESC
-                LIMIT GREATEST(1::bigint, $6::bigint + 1)
+                LIMIT GREATEST(1::bigint, $9::bigint + 1)
             ) AS candidate
             WHERE starts.ttl_period = 86400
             ORDER BY candidate.local_id DESC
@@ -1076,7 +1076,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id <= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id DESC
-                LIMIT GREATEST(1::bigint, $6::bigint + 1)
+                LIMIT GREATEST(1::bigint, $9::bigint + 1)
             ) AS candidate
             WHERE starts.ttl_period = 604800
             ORDER BY candidate.local_id DESC
@@ -1095,7 +1095,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id <= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id DESC
-                LIMIT GREATEST(1::bigint, $6::bigint + 1)
+                LIMIT GREATEST(1::bigint, $9::bigint + 1)
             ) AS candidate
             WHERE starts.ttl_period = 2592000
             ORDER BY candidate.local_id DESC
@@ -1103,10 +1103,10 @@ WITH member AS MATERIALIZED (
     ) AS candidates
     ORDER BY candidates.local_id DESC
     LIMIT 1
-    OFFSET $6::bigint
+    OFFSET $9::bigint
 ), page_start AS (
     SELECT CASE
-        WHEN $6::bigint < 0 THEN COALESCE(
+        WHEN $9::bigint < 0 THEN COALESCE(
             (SELECT local_id FROM negative_page_start),
             (SELECT local_id FROM history_tail)
         )
@@ -1119,9 +1119,9 @@ WITH member AS MATERIALIZED (
     FROM channel_messages cm
     JOIN channel_participants cp
       ON cp.channel_id = cm.channel_id
-     AND cp.user_id = $4::bigint
+     AND cp.user_id = $7::bigint
     CROSS JOIN page_start
-    WHERE cm.channel_id = $3::bigint
+    WHERE cm.channel_id = $6::bigint
       AND cm.deleted = false
       AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
       AND cm.local_id > cp.available_min_id
@@ -1129,10 +1129,10 @@ WITH member AS MATERIALIZED (
       AND cm.local_id <= page_start.local_id
       AND EXISTS (
           SELECT 1 FROM channels c
-          WHERE c.id = $3::bigint AND c.deleted_at IS NULL
+          WHERE c.id = $6::bigint AND c.deleted_at IS NULL
       )
     ORDER BY cm.local_id DESC
-    LIMIT $7::int
+    LIMIT $10::int
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
@@ -1140,17 +1140,23 @@ SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
 FROM page
 WHERE ($1::bigint <= 0 OR local_id < $1::bigint)
   AND ($2::bigint <= 0 OR local_id > $2::bigint)
+  AND $3::bigint IS NOT NULL
+  AND $4::bigint IS NOT NULL
+  AND $5::bigint IS NOT NULL
 ORDER BY local_id DESC
 `
 
 type ChannelHistoryPageByDateParams struct {
-	MaxID      int64
-	MinID      int64
-	ChannelID  int64
-	OwnerID    int64
-	OffsetDate int64
-	AddOffset  int64
-	Lim        int32
+	MaxID         int64
+	MinID         int64
+	CursorLocalID int64
+	CursorDate    int64
+	CursorNow     int64
+	ChannelID     int64
+	OwnerID       int64
+	OffsetDate    int64
+	AddOffset     int64
+	Lim           int32
 }
 
 type ChannelHistoryPageByDateRow struct {
@@ -1172,12 +1178,13 @@ type ChannelHistoryPageByDateRow struct {
 	Entities          []byte
 }
 
-// ChannelHistoryPageByDate resolves the date to the closest visible history
-// boundary, then seeks by local_id for the add_offset and result page.
 func (q *Queries) ChannelHistoryPageByDate(ctx context.Context, arg ChannelHistoryPageByDateParams) ([]ChannelHistoryPageByDateRow, error) {
 	rows, err := q.db.Query(ctx, channelHistoryPageByDate,
 		arg.MaxID,
 		arg.MinID,
+		arg.CursorLocalID,
+		arg.CursorDate,
+		arg.CursorNow,
 		arg.ChannelID,
 		arg.OwnerID,
 		arg.OffsetDate,
@@ -1219,16 +1226,111 @@ func (q *Queries) ChannelHistoryPageByDate(ctx context.Context, arg ChannelHisto
 	return items, nil
 }
 
+const channelHistoryPageByDateCursor = `-- name: ChannelHistoryPageByDateCursor :one
+WITH member AS MATERIALIZED (
+    SELECT cp.channel_id, cp.available_min_id
+    FROM channel_participants cp
+    WHERE cp.channel_id = $1::bigint
+      AND cp.user_id = $2::bigint
+      AND (cp.banned_until IS NULL OR cp.banned_until <= statement_timestamp())
+      AND EXISTS (
+          SELECT 1 FROM channels c
+          WHERE c.id = $1::bigint AND c.deleted_at IS NULL
+      )
+), floor_anchor AS MATERIALIZED (
+    SELECT cm.local_id, cm.date
+    FROM member
+    CROSS JOIN LATERAL (
+        SELECT candidate.local_id, candidate.date
+        FROM channel_messages candidate
+        WHERE candidate.channel_id = member.channel_id
+          AND candidate.local_id > member.available_min_id
+        ORDER BY candidate.local_id
+        LIMIT 1
+    ) AS cm
+), visible AS MATERIALIZED (
+    SELECT cm.local_id, cm.date
+    FROM channel_messages cm
+    JOIN member ON member.channel_id = cm.channel_id
+    WHERE cm.local_id > member.available_min_id
+      AND cm.deleted = false
+      AND (
+          (cm.ttl_period = 0 AND cm.expires_at IS NULL)
+          OR (cm.ttl_period <> 0 AND cm.expires_at IS NULL)
+          OR (
+              cm.ttl_period IN (86400, 604800, 2592000)
+              AND cm.expires_at > statement_timestamp()
+              AND cm.date > statement_timestamp() - make_interval(secs => cm.ttl_period)
+          )
+      )
+), date_anchor AS MATERIALIZED (
+    SELECT visible.local_id, visible.date
+    FROM visible
+    CROSS JOIN floor_anchor
+    WHERE visible.date >= GREATEST(
+        to_timestamp($3::bigint::double precision),
+        floor_anchor.date
+    )
+    ORDER BY visible.date, visible.local_id
+    LIMIT 1
+), history_tail AS MATERIALIZED (
+    SELECT visible.local_id, visible.date
+    FROM visible
+    ORDER BY visible.local_id DESC
+    LIMIT 1
+)
+SELECT COALESCE(date_anchor.local_id, history_tail.local_id + 1, 0) AS cursor_local_id,
+       COALESCE(
+           (EXTRACT(EPOCH FROM date_anchor.date) * 1000000)::bigint,
+           (EXTRACT(EPOCH FROM history_tail.date) * 1000000)::bigint,
+           0
+       ) AS cursor_date,
+       COALESCE(history_tail.local_id, 0) AS tail_local_id,
+       (EXTRACT(EPOCH FROM statement_timestamp()) * 1000000)::bigint AS cursor_now
+FROM member
+LEFT JOIN date_anchor ON true
+LEFT JOIN history_tail ON true
+`
+
+type ChannelHistoryPageByDateCursorParams struct {
+	ChannelID  int64
+	OwnerID    int64
+	OffsetDate int64
+}
+
+type ChannelHistoryPageByDateCursorRow struct {
+	CursorLocalID int64
+	CursorDate    interface{}
+	TailLocalID   int64
+	CursorNow     int64
+}
+
+// ChannelHistoryPageByDate resolves the date to the closest visible history
+// boundary, then seeks by local_id for the add_offset and result page.
+// The SQLite port runs cursor resolution separately; PostgreSQL resolves the
+// same cursor inline in its page statement below.
+func (q *Queries) ChannelHistoryPageByDateCursor(ctx context.Context, arg ChannelHistoryPageByDateCursorParams) (ChannelHistoryPageByDateCursorRow, error) {
+	row := q.db.QueryRow(ctx, channelHistoryPageByDateCursor, arg.ChannelID, arg.OwnerID, arg.OffsetDate)
+	var i ChannelHistoryPageByDateCursorRow
+	err := row.Scan(
+		&i.CursorLocalID,
+		&i.CursorDate,
+		&i.TailLocalID,
+		&i.CursorNow,
+	)
+	return i, err
+}
+
 const channelHistoryPageByDateNegative = `-- name: ChannelHistoryPageByDateNegative :many
 WITH member AS MATERIALIZED (
     SELECT cp.channel_id, cp.available_min_id
     FROM channel_participants cp
-    WHERE cp.channel_id = $3::bigint
-      AND cp.user_id = $4::bigint
+    WHERE cp.channel_id = $7::bigint
+      AND cp.user_id = $8::bigint
       AND (cp.banned_until IS NULL OR cp.banned_until <= now())
       AND EXISTS (
           SELECT 1 FROM channels c
-          WHERE c.id = $3::bigint AND c.deleted_at IS NULL
+          WHERE c.id = $7::bigint AND c.deleted_at IS NULL
       )
 ), history_tail AS MATERIALIZED (
     -- Seek the latest row in each live stream; service rows with a TTL policy
@@ -1350,7 +1452,7 @@ WITH member AS MATERIALIZED (
                   AND cm.expires_at IS NULL
                   AND cm.local_id > fa.available_min_id
                   AND cm.date >= GREATEST(
-                      to_timestamp($5::bigint::double precision),
+                      to_timestamp($9::bigint::double precision),
                       fa.date
                   )
                 ORDER BY cm.date, cm.local_id
@@ -1370,7 +1472,7 @@ WITH member AS MATERIALIZED (
                   AND cm.expires_at IS NULL
                   AND cm.local_id > fa.available_min_id
                   AND cm.date >= GREATEST(
-                      to_timestamp($5::bigint::double precision),
+                      to_timestamp($9::bigint::double precision),
                       fa.date
                   )
                 ORDER BY cm.date, cm.local_id
@@ -1390,7 +1492,7 @@ WITH member AS MATERIALIZED (
                   AND cm.expires_at > statement_timestamp()
                   AND cm.local_id > fa.available_min_id
                   AND cm.date >= GREATEST(
-                      to_timestamp($5::bigint::double precision),
+                      to_timestamp($9::bigint::double precision),
                       fa.date
                   )
                   AND cm.date > statement_timestamp() - make_interval(secs => 86400)
@@ -1411,7 +1513,7 @@ WITH member AS MATERIALIZED (
                   AND cm.expires_at > statement_timestamp()
                   AND cm.local_id > fa.available_min_id
                   AND cm.date >= GREATEST(
-                      to_timestamp($5::bigint::double precision),
+                      to_timestamp($9::bigint::double precision),
                       fa.date
                   )
                   AND cm.date > statement_timestamp() - make_interval(secs => 604800)
@@ -1432,7 +1534,7 @@ WITH member AS MATERIALIZED (
                   AND cm.expires_at > statement_timestamp()
                   AND cm.local_id > fa.available_min_id
                   AND cm.date >= GREATEST(
-                      to_timestamp($5::bigint::double precision),
+                      to_timestamp($9::bigint::double precision),
                       fa.date
                   )
                   AND cm.date > statement_timestamp() - make_interval(secs => 2592000)
@@ -1551,7 +1653,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id >= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id
-                LIMIT GREATEST(1::bigint, 0::bigint - $6::bigint)
+                LIMIT GREATEST(1::bigint, 0::bigint - $10::bigint)
             ) AS candidate
             WHERE starts.ttl_period = 0
             ORDER BY candidate.local_id
@@ -1570,7 +1672,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id >= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id
-                LIMIT GREATEST(1::bigint, 0::bigint - $6::bigint)
+                LIMIT GREATEST(1::bigint, 0::bigint - $10::bigint)
             ) AS candidate
             WHERE starts.ttl_period = -1
             ORDER BY candidate.local_id
@@ -1589,7 +1691,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id >= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id
-                LIMIT GREATEST(1::bigint, 0::bigint - $6::bigint)
+                LIMIT GREATEST(1::bigint, 0::bigint - $10::bigint)
             ) AS candidate
             WHERE starts.ttl_period = 86400
             ORDER BY candidate.local_id
@@ -1608,7 +1710,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id >= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id
-                LIMIT GREATEST(1::bigint, 0::bigint - $6::bigint)
+                LIMIT GREATEST(1::bigint, 0::bigint - $10::bigint)
             ) AS candidate
             WHERE starts.ttl_period = 604800
             ORDER BY candidate.local_id
@@ -1627,7 +1729,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id >= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id
-                LIMIT GREATEST(1::bigint, 0::bigint - $6::bigint)
+                LIMIT GREATEST(1::bigint, 0::bigint - $10::bigint)
             ) AS candidate
             WHERE starts.ttl_period = 2592000
             ORDER BY candidate.local_id
@@ -1635,7 +1737,7 @@ WITH member AS MATERIALIZED (
     ) AS candidates
     ORDER BY candidates.local_id
     LIMIT 1
-    OFFSET GREATEST(0::bigint, 0::bigint - $6::bigint - 1)
+    OFFSET GREATEST(0::bigint, 0::bigint - $10::bigint - 1)
 ), visible_ends AS MATERIALIZED (
     -- For positive offsets, seek each TTL period's nearest live older post
     -- by date before walking local IDs toward the requested page.
@@ -1725,7 +1827,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id < starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id DESC
-                LIMIT GREATEST(1::bigint, $6::bigint + 1)
+                LIMIT GREATEST(1::bigint, $10::bigint + 1)
             ) AS candidate
             WHERE starts.ttl_period = 0
             ORDER BY candidate.local_id DESC
@@ -1744,7 +1846,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id <= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id DESC
-                LIMIT GREATEST(1::bigint, $6::bigint + 1)
+                LIMIT GREATEST(1::bigint, $10::bigint + 1)
             ) AS candidate
             WHERE starts.ttl_period = -1
             ORDER BY candidate.local_id DESC
@@ -1763,7 +1865,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id <= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id DESC
-                LIMIT GREATEST(1::bigint, $6::bigint + 1)
+                LIMIT GREATEST(1::bigint, $10::bigint + 1)
             ) AS candidate
             WHERE starts.ttl_period = 86400
             ORDER BY candidate.local_id DESC
@@ -1782,7 +1884,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id <= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id DESC
-                LIMIT GREATEST(1::bigint, $6::bigint + 1)
+                LIMIT GREATEST(1::bigint, $10::bigint + 1)
             ) AS candidate
             WHERE starts.ttl_period = 604800
             ORDER BY candidate.local_id DESC
@@ -1801,7 +1903,7 @@ WITH member AS MATERIALIZED (
                   AND cm.local_id <= starts.local_id
                   AND cm.local_id > starts.available_min_id
                 ORDER BY cm.local_id DESC
-                LIMIT GREATEST(1::bigint, $6::bigint + 1)
+                LIMIT GREATEST(1::bigint, $10::bigint + 1)
             ) AS candidate
             WHERE starts.ttl_period = 2592000
             ORDER BY candidate.local_id DESC
@@ -1809,10 +1911,10 @@ WITH member AS MATERIALIZED (
     ) AS candidates
     ORDER BY candidates.local_id DESC
     LIMIT 1
-    OFFSET $6::bigint
+    OFFSET $10::bigint
 ), page_start AS (
     SELECT CASE
-        WHEN $6::bigint < 0 THEN COALESCE(
+        WHEN $10::bigint < 0 THEN COALESCE(
             (SELECT local_id FROM negative_page_start),
             (SELECT local_id FROM history_tail)
         )
@@ -1825,9 +1927,9 @@ WITH member AS MATERIALIZED (
     FROM channel_messages cm
     JOIN channel_participants cp
       ON cp.channel_id = cm.channel_id
-     AND cp.user_id = $4::bigint
+     AND cp.user_id = $8::bigint
     CROSS JOIN page_start
-    WHERE cm.channel_id = $3::bigint
+    WHERE cm.channel_id = $7::bigint
       AND cm.deleted = false
       AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
       AND cm.local_id > cp.available_min_id
@@ -1835,10 +1937,10 @@ WITH member AS MATERIALIZED (
       AND cm.local_id <= page_start.local_id
       AND EXISTS (
           SELECT 1 FROM channels c
-          WHERE c.id = $3::bigint AND c.deleted_at IS NULL
+          WHERE c.id = $7::bigint AND c.deleted_at IS NULL
       )
     ORDER BY cm.local_id DESC
-    LIMIT $7::int
+    LIMIT $11::int
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
@@ -1846,17 +1948,25 @@ SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
 FROM page
 WHERE ($1::bigint <= 0 OR local_id < $1::bigint)
   AND ($2::bigint <= 0 OR local_id > $2::bigint)
+  AND $3::bigint IS NOT NULL
+  AND $4::bigint IS NOT NULL
+  AND $5::bigint IS NOT NULL
+  AND $6::bigint IS NOT NULL
 ORDER BY local_id DESC
 `
 
 type ChannelHistoryPageByDateNegativeParams struct {
-	MaxID      int64
-	MinID      int64
-	ChannelID  int64
-	OwnerID    int64
-	OffsetDate int64
-	AddOffset  int64
-	Lim        int32
+	MaxID         int64
+	MinID         int64
+	CursorLocalID int64
+	CursorDate    int64
+	CursorNow     int64
+	TailLocalID   int64
+	ChannelID     int64
+	OwnerID       int64
+	OffsetDate    int64
+	AddOffset     int64
+	Lim           int32
 }
 
 type ChannelHistoryPageByDateNegativeRow struct {
@@ -1885,6 +1995,10 @@ func (q *Queries) ChannelHistoryPageByDateNegative(ctx context.Context, arg Chan
 	rows, err := q.db.Query(ctx, channelHistoryPageByDateNegative,
 		arg.MaxID,
 		arg.MinID,
+		arg.CursorLocalID,
+		arg.CursorDate,
+		arg.CursorNow,
+		arg.TailLocalID,
 		arg.ChannelID,
 		arg.OwnerID,
 		arg.OffsetDate,
