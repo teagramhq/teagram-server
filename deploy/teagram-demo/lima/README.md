@@ -32,7 +32,7 @@ Nothing secret is in the repository.
 
 | Path | Mode | Contents |
 | --- | --- | --- |
-| `/var/lib/teagram-demo/lima.env` | root:root 0600 | `POSTGRES_PASSWORD`, `TG_PUBLIC_LINK_PREFIX`, `TG_FRAGMENT_LINK_HOST`, `TG_AUTHKEY_ENC_KEY`, `TEAGRAM_DEMO_TURNSTILE_SITE_KEY`, the bootstrap `TEAGRAM_DEMO_IMAGE_REF` (`name@sha256:`), and the `TG_RSA_KEY_FINGERPRINT` written by identity import. Once present, `.state/teagram-demo/active-release.json` selects the validated active image on boot. |
+| `/var/lib/teagram-demo/lima.env` | root:root 0600 | `POSTGRES_PASSWORD`, `TG_PUBLIC_LINK_PREFIX`, `TG_FRAGMENT_LINK_HOST`, `TG_AUTHKEY_ENC_KEY`, `TEAGRAM_DEMO_TURNSTILE_SITE_KEY`, the current-main bootstrap `TEAGRAM_DEMO_IMAGE_REF` (`name@sha256:`), and the `TG_RSA_KEY_FINGERPRINT` written by identity import. Once present, `.state/teagram-demo/active-release.json` selects the validated active image on boot. |
 | `/var/lib/teagram-demo/secrets/` | root:root 0700 | Directory. |
 | `.../secrets/turnstile-secret-key` | root:65532 0440 | Siteverify secret, readable by the server uid through its group. |
 | `.../secrets/turnstile-qa-bypass-token` | root:65532 0440 | QA bypass token, readable by the server uid through its group. |
@@ -62,6 +62,37 @@ fingerprint into `lima.env`. Lima server starts require that fingerprint.
 `docker compose config` prints environment values, including the password and
 the tunnel token. Never print it to a log, a comment or a PR.
 
+## Bootstrap image before first start
+
+Before starting the Lima stack for the first time, set `TEAGRAM_DEMO_IMAGE_REF`
+to the digest from the successful `main` CI run for the current `main` SHA. The
+`publish: demo-image` job uploads it as `demo-image-digest-<SHA>`; its
+`demo-image-digest.txt` contains the `sha256:...` value. On a trusted workstation,
+select the current main SHA and its successful push run, then download that
+artifact:
+
+```sh
+MAIN_SHA=$(git ls-remote https://github.com/teagramhq/teagram-server.git refs/heads/main | cut -f1)
+CI_RUN_ID=$(gh run list -R teagramhq/teagram-server --workflow ci.yml --branch main --commit "$MAIN_SHA" --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+gh run download "$CI_RUN_ID" -R teagramhq/teagram-server --name "demo-image-digest-$MAIN_SHA" --dir ./demo-image
+cat ./demo-image/demo-image-digest.txt
+```
+
+In `/var/lib/teagram-demo/lima.env`, set its single bootstrap entry to the
+complete image reference, using the exact artifact value:
+
+```sh
+TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:<digest-from-demo-image-digest.txt>
+```
+
+Do this before `init-demo.sh --prepare-lima-runtime`, `check.sh`, and the first
+stack start. The current image includes the public discovery route on `:2446`
+that edge `/healthz` proxies to. An older bootstrap image holds that request as
+a pre-auth WebSocket, so the first `Deploy demo.` fails its strict edge health
+preflight. Keep that preflight enabled and bootstrap from the current main
+digest. See [the demo first-install digest procedure](../README.md#first-install)
+for the artifact selection and download details.
+
 ## Memory budget
 
 Limits of the long-running services and the one-shot migration, in MiB. The
@@ -76,14 +107,14 @@ at head `fcea355e` measured the earlier Lima service set. It does not verify the
 current nofile policy or client-address trust; the pull request's `test: compose`
 run exercises those checks.
 
-| Service | Limit | Reseed peaks and headroom |
+| Service | Limit | Basis and memory evidence |
 | --- | --- | --- |
 | postgres | 68 | `seed-server`: `peak=71,303,168 bytes`, `unreclaimable=62,513,152 bytes`, `limit=71,303,168 bytes`, `headroom=8,790,016 bytes`, `oom_kill=0`; `restored-server`: `peak=71,303,168 bytes`, `unreclaimable=22,458,368 bytes`, `limit=71,303,168 bytes`, `headroom=48,844,800 bytes`, `oom_kill=0` |
-| teagramd | 47 | `seed-server`: `peak=40,304,640 bytes`, `unreclaimable=26,603,520 bytes`, `limit=49,283,072 bytes`, `headroom=22,679,552 bytes`, `oom_kill=0`; `restored-server`: `peak=16,019,456 bytes`, `unreclaimable=15,515,648 bytes`, `limit=49,283,072 bytes`, `headroom=33,767,424 bytes`, `oom_kill=0`. An isolated upload probe peaked at `46,682,112 bytes` (44.52 MiB) under a 46 MiB cap, leaving only `1,552,384 bytes`; the 47 MiB cap leaves `2,600,960 bytes` to that measured peak ([CI job 144100767706](https://github.com/teagramhq/teagram-server/actions/runs/47062306458/job/144100767706)). |
-| cloudflared | 48 | Attempt 5 registered four live connections and then OOM-killed the connector at 28 MiB while its 2-second `ready` healthcheck started a second `cloudflared`. The old long-running limits totaled 149 MiB (68 + 47 + 28 + 6), including cloudflared; the other services total 121 MiB (68 + 47 + 6). The provisional 48 MiB cap adds 20 MiB over the old cap and brings configured long-running limits to 169 MiB, leaving 31 MiB of the 200 MiB budget. Actual usage with the single-process tunnel is not yet measured; the next Lima run records it with `verify-runtime.sh`. |
-| edge (nginx) | 6 | `seed-server`: `peak=4,616,192 bytes`, `unreclaimable=3,223,552 bytes`, `limit=6,291,456 bytes`, `headroom=3,067,904 bytes`, `oom_kill=0`; `restored-server`: `peak=4,616,192 bytes`, `unreclaimable=3,223,552 bytes`, `limit=6,291,456 bytes`, `headroom=3,067,904 bytes`, `oom_kill=0` |
+| teagramd | 64 | On cutover attempt 6, the prior 47 MiB cgroup recorded about 21 MiB anon, 19.7 MiB file and 7.2 MiB kernel memory, with 153,570 `memory.max` events and 7.5% full `avg60` pressure in about 11 minutes. A 64 MiB cap adds 17 MiB above that limit and about 16 MiB over the measured footprint. |
+| cloudflared | 48 | Attempt 5 registered four live connections and then OOM-killed the connector at 28 MiB while its 2-second `ready` healthcheck started a second `cloudflared`. At the then-current 47 MiB server and 6 MiB edge caps, the 48 MiB connector cap brought the long-running total to 169 MiB. The updated server and edge caps bring the current total to 196 MiB. Actual usage with the single-process tunnel is not yet measured; the next Lima run records it with `verify-runtime.sh`. |
+| edge (nginx) | 16 | On cutover attempt 6, `runc:[2:INIT]` was OOM-killed at the prior 6 MiB cgroup limit (`memory.usage=6,144 kB`, anon RSS about 6.5 MiB). A 16 MiB cap leaves about 9.5 MiB above that observed RSS for container start and `docker exec`. |
 | migrate (one-shot) | 128 | First-start sample in run 47163164866: `peak=106,217,472 bytes`, `unreclaimable=105,287,680 bytes`, `limit=134,217,728 bytes`, `headroom=28,930,048 bytes`, `oom_kill=0`, exit 0 ([test: compose job](https://github.com/teagramhq/teagram-server/actions/runs/47163164866/job/144456334591)) |
-| **Long-running total** | **169** | **31 MiB below the 200 MiB budget** |
+| **Long-running total** | **196** | **4 MiB below the 200 MiB budget** |
 
 ### One-hour idle soak
 
@@ -124,18 +155,20 @@ probe enabled Lima's WebSocket listener at `:2446` with the Compose origin and
 browser-only settings. It peaked at 39.13 MiB (41,029,632 bytes), with
 `memory.max=46,137,344`, `max=0`, `oom=0`, and `oom_kill=0`; both uploads passed
 ([CI job](https://github.com/teagramhq/teagram-server/actions/runs/45721450279/job/139580703653)).
-The production teagramd Compose service runs in a 47 MiB cgroup with
-`GOMEMLIMIT=17MiB`; the Lima memory-test override and isolated CI upload probe
-use an effective Go memory limit of 14 MiB in a 47 MiB cgroup. Raising the
-probe cgroup cap from 46 to 47 MiB moved its 2 MiB-headroom peak gate from at
-or below 44 MiB to at or below 45 MiB. CI defaults to three attempts and allows ten
-for diagnostics through the `LIMA_MEMORY_PROBE_ATTEMPTS` Actions variable. The
+The production teagramd Compose service now runs in a 64 MiB cgroup with
+`GOMEMLIMIT=17MiB`. The separate isolated CI upload probe remains in a 47 MiB
+cgroup with `GOMEMLIMIT=20MiB`; it measures uploads, not full-stack startup.
+Raising the probe cgroup cap from 46 to 47 MiB moved its 2 MiB-headroom peak
+gate from at or below 44 MiB to at or below 45 MiB. CI defaults to three
+attempts and allows ten for diagnostics through the `LIMA_MEMORY_PROBE_ATTEMPTS`
+Actions variable. The
 Compose service's previous 20 MiB soft limit reached 44.31 MiB and 44.04 MiB on PR head
 `fab6469765ac507753abbba443ee2e42559e9b00`, leaving less than the required
 two-MiB margin. An 18 MiB limit narrowly missed that margin in one of ten runs
 on PR head `3c5e6a984006efc2e409115ccb73e276128f14df` (44.05 MiB, with no cgroup
 pressure or OOM events), so the soft limit is lowered another MiB. The Lima
-Compose server limit is now 47 MiB; the isolated CI probe uses the same cap.
+Compose server limit is now 64 MiB; the isolated CI upload probe remains at
+47 MiB.
 Earlier 44 MiB-capped runs
 completed the same synchronized uploads successfully. The run on PR head
 `e1b212ae3457194d5500219bbfc76c6593f4e58e` peaked at 43.00,
@@ -201,7 +234,7 @@ and final inspection. This avoids dependence on Docker's bounded event history
 and still catches a recovered OOM-killed container after Docker clears its
 current `OOMKilled` state.
 
-The `test: compose` job starts the pinned full stack with digest-pinned Lima images and records each service's first-start cgroup peak, unreclaimable memory, limit and headroom, plus the migration values. It leaves cloudflared out: that container exits when it cannot reach Cloudflare, so CI cannot hold it connected. Its memory evidence is the Lima sample above, and `verify-runtime.sh` on Lima checks the connector's `/ready` endpoint from the host after deploy. The check does not launch a second `cloudflared` process in the connector's cgroup. The job fails on any OOM kill or less than 2 MiB of headroom for a long-running service or migration, and uploads the raw report.
+The `test: compose` job starts the pinned full stack with digest-pinned Lima images and records each service's first-start cgroup peak, unreclaimable memory, limit and headroom, plus the migration values. It uses the current CI-built `teagramd:local` image and probes `http://edge:8080/healthz` through the Lima edge config, covering the discovery route needed by a first deploy. It leaves cloudflared out: that container exits when it cannot reach Cloudflare, so CI cannot hold it connected. Its memory evidence is the Lima sample above, and `verify-runtime.sh` on Lima checks the connector's `/ready` endpoint from the host after deploy. The check does not launch a second `cloudflared` process in the connector's cgroup. The job fails on any OOM kill or less than 2 MiB of headroom for a long-running service or migration, and uploads the raw report.
 
 The `test: compose` job checks first start and migration, then seeds and
 reseeds the running stack. Each reseed run records and gates two checkpoints:

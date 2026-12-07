@@ -18,6 +18,9 @@ BLOB_MIN_BYTES=$((3 * 1024 * 1024 * 1024))
 BLOB_MAX_BYTES=$((4 * 1024 * 1024 * 1024))
 MEMORY_BUDGET_BYTES=$((200 * 1024 * 1024))
 MIN_SERVICE_MEMORY_BYTES=$((6 * 1024 * 1024))
+EDGE_MEMORY_BYTES=$((16 * 1024 * 1024))
+SERVER_MEMORY_BYTES=$((64 * 1024 * 1024))
+EXPECTED_LONG_RUNNING_MEMORY_BYTES=$((196 * 1024 * 1024))
 COMPOSE_RENDER_COMMAND='docker compose --env-file <lima.env> --project-directory <checkout> -f deploy/teagram-demo/lima/compose.yaml --project-name teagram-demo --profile tunnel config --format json'
 DEMO_SUBNETS=()
 REQUIRED_ENV_KEYS=(POSTGRES_PASSWORD TG_PUBLIC_LINK_PREFIX TG_FRAGMENT_LINK_HOST TG_AUTHKEY_ENC_KEY TEAGRAM_DEMO_TURNSTILE_SITE_KEY TEAGRAM_DEMO_IMAGE_REF TG_RSA_KEY_FINGERPRINT)
@@ -268,14 +271,21 @@ check_config_shape() {
     ' <<<"$CONFIG_JSON")
     if [[ -n $below_minimum ]]; then
       fail mem-limits "below 6 MiB: $(tr '\n' ' ' <<<"$below_minimum")"
+    elif ! jq -e --argjson edge "$EDGE_MEMORY_BYTES" --argjson server "$SERVER_MEMORY_BYTES" '
+      (.services.edge.mem_limit | tonumber) == $edge and
+      (.services.edge.memswap_limit | tonumber) == $edge and
+      (.services.teagramd.mem_limit | tonumber) == $server and
+      (.services.teagramd.memswap_limit | tonumber) == $server
+    ' <<<"$CONFIG_JSON" >/dev/null; then
+      fail mem-limits "edge must have matching 16 MiB memory and swap limits; teagramd must have matching 64 MiB limits"
     else
       local sum
       sum=$(jq '[.services | to_entries[] | select(.key != "migrate") | .value.mem_limit | tonumber] | add' <<<"$CONFIG_JSON")
       if (( sum > MEMORY_BUDGET_BYTES )); then
         fail mem-limits "all services except one-shot migrate total $((sum / 1048576)) MiB, budget is 200 MiB"
       else
-        if (( sum != 169 * 1024 * 1024 )); then
-          fail mem-limits "all long-running services total $((sum / 1048576)) MiB, expected 169 MiB"
+        if (( sum != EXPECTED_LONG_RUNNING_MEMORY_BYTES )); then
+          fail mem-limits "all long-running services total $((sum / 1048576)) MiB, expected 196 MiB"
         else
           pass "mem-limits ($((sum / 1048576)) MiB of 200 MiB)"
         fi
