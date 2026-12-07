@@ -252,7 +252,10 @@ func TestPendingLoginCeilingCancelsDeniedPeerRPC(t *testing.T) {
 			t.Errorf("close pending-login test transport: %v", err)
 		}
 		select {
-		case <-done:
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("ServeConn after transport close = %v, want context.Canceled", err)
+			}
 		case <-time.After(2 * time.Second):
 			t.Error("ServeConn did not exit after cleanup")
 		}
@@ -527,7 +530,10 @@ func TestServerHardCutoffCancelsActiveRPCWithoutPeerAllowance(t *testing.T) {
 				t.Fatal("hard cutoff did not cancel the active RPC")
 			}
 			select {
-			case <-serveDone:
+			case err := <-serveDone:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("serve loop after hard cutoff = %v, want context.Canceled", err)
+				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("serve loop did not return after hard cutoff")
 			}

@@ -98,7 +98,9 @@ func TestSlowRPCIsAcknowledgedBeforeClientResends(t *testing.T) {
 	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("client run: %v", err)
 	}
-	<-served
+	if err := <-served; !errors.Is(err, io.EOF) {
+		t.Errorf("serve after client close = %v, want io.EOF", err)
+	}
 
 	mu.Lock()
 	id := rpcMsgID

@@ -175,6 +175,9 @@ func TestServeUntilBotAPIErrorCancelsMTProtoServer(t *testing.T) {
 	if !errors.Is(got, apiErr) {
 		t.Fatalf("serveUntilBotAPIError() = %v, want %v", got, apiErr)
 	}
+	if !errors.Is(got, context.Canceled) {
+		t.Fatalf("serveUntilBotAPIError() = %v, want to retain the server shutdown error", got)
+	}
 	select {
 	case <-cancelled:
 	default:

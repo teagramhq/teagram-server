@@ -243,7 +243,9 @@ func TestReadAheadFrameIsAcknowledgedDuringSlowRPC(t *testing.T) {
 	}
 	for range bodies {
 	}
-	<-served
+	if err := <-served; !errors.Is(err, io.EOF) {
+		t.Errorf("serve after client close = %v, want io.EOF", err)
+	}
 }
 
 // lockedLogSink records slog records from any goroutine.

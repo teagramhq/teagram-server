@@ -66,7 +66,7 @@ type exchangeTestClientConn struct {
 func (c *exchangeTestClientConn) Recv(ctx context.Context, b *bin.Buffer) error {
 	if err := c.Conn.Recv(ctx, b); err != nil {
 		if c.fakeSendDone != nil && !c.fakeResponseSkipped {
-			<-c.fakeSendDone
+			return errors.Join(err, <-c.fakeSendDone)
 		}
 		return err
 	}

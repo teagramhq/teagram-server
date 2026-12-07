@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -252,7 +253,9 @@ func TestUpdateProfilePhotoRateAdmissionBoundsPoolWait(t *testing.T) {
 			t.Errorf("release rate-limit row lock: %v", err)
 		}
 		for range 2 {
-			<-blockersDone
+			if err := <-blockersDone; err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("cancel rate-limit waiter: %v", err)
+			}
 		}
 		t.Fatalf("wait for both store-pool connections to block on the rate row (observed %d): %v", blocked, waitErr)
 	}

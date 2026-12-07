@@ -264,7 +264,9 @@ func TestAssembleMissingUploadPayloadWhenPutReturnsBeforeReadFinishes(t *testing
 	select {
 	case err := <-assembled:
 		h.partBlob.releaseRead <- struct{}{}
-		<-blobs.readerDone
+		if readErr := <-blobs.readerDone; !errors.Is(readErr, store.ErrUploadPartMissing) {
+			t.Errorf("stream read error = %v, want ErrUploadPartMissing", readErr)
+		}
 		t.Fatalf("assembly returned %s before the active part read finished", mediaAssemblyRPCCode(err))
 	case <-timer.C:
 	}

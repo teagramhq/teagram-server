@@ -133,7 +133,10 @@ func TestInitializerLocksChunkRowsBeforePostingBucket(t *testing.T) {
 			t.Errorf("roll back row-lock holder after bucket lock error: %v", rollbackErr)
 		}
 		select {
-		case <-initDone:
+		case initErr := <-initDone:
+			if initErr != nil {
+				t.Errorf("initializer after row-lock rollback: %v", initErr)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("initializer did not finish after the row-lock holder rolled back")
 		}

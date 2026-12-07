@@ -415,7 +415,9 @@ func webClientD1CodecAccepted(server *Server, initMessage, requestMessage []byte
 		if closeErr := closeWebClientD1Pipe(client, serverSide); closeErr != nil {
 			return false
 		}
-		<-writeDone
+		if err := <-writeDone; err != nil {
+			return false
+		}
 		return false
 	}
 	var packet bin.Buffer
