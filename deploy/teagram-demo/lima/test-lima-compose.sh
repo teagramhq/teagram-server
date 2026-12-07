@@ -624,6 +624,7 @@ required_startup = [
     '"teagramd": 64 * 1024 * 1024',
     '"edge": 16 * 1024 * 1024',
     'long_running_limit != 196 * 1024 * 1024',
+    'compose --profile tunnel config --format json > "$TMP_DIR/rendered-compose.json"',
     "--prepare-lima-runtime",
     "demo_prepare_runtime_secret_access",
     'blob-mode-state.py" authority',

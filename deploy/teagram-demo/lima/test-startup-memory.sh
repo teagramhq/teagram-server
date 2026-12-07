@@ -318,7 +318,7 @@ verify_key_volume() {
 }
 verify_key_volume
 compose config --quiet
-compose config --format json > "$TMP_DIR/rendered-compose.json"
+compose --profile tunnel config --format json > "$TMP_DIR/rendered-compose.json"
 python3 - "$TMP_DIR/rendered-compose.json" <<'PY'
 import json
 import os
