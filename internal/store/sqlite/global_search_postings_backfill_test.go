@@ -118,3 +118,120 @@ CREATE TABLE channel_messages (
 		t.Fatalf("tokens after source deletes: messages=%d channel posts=%d, want both zero", messageTokens, postTokens)
 	}
 }
+
+func TestGlobalSearchPostingsTokenizerUpgradeRebuildsCompletedBackfill(t *testing.T) {
+	ctx := context.Background()
+	const (
+		postingsMigrationName = "20261207000003_search_global_postings.sql"
+		refreshMigrationName  = "20261207000004_search_global_compound_terms.sql"
+	)
+	postingsMigrationSQL, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+postingsMigrationName)
+	if err != nil {
+		t.Fatalf("read global search postings migration: %v", err)
+	}
+	schema := migration("20261206000000_search_sources.sql", `
+CREATE TABLE messages (
+	owner_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	peer_type INTEGER NOT NULL,
+	peer_id INTEGER NOT NULL,
+	message TEXT NOT NULL,
+	PRIMARY KEY (owner_id, local_id)
+);
+CREATE TABLE channel_messages (
+	channel_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	message TEXT NOT NULL,
+	PRIMARY KEY (channel_id, local_id)
+);
+`)
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(schema))
+	if err != nil {
+		t.Fatalf("open source schema before postings: %v", err)
+	}
+	defer func() {
+		if h != nil {
+			closeTestDB(t, h)
+		}
+	}()
+	seedTx, err := h.writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin pre-postings seed: %v", err)
+	}
+	const sourceRows = globalSearchPostingsBackfillBatchSize + 1
+	for localID := 1; localID <= sourceRows; localID++ {
+		if _, err := seedTx.ExecContext(ctx, `INSERT INTO messages(owner_id, local_id, peer_type, peer_id, message) VALUES (1, ?, 1, 2, 'red-fox body')`, localID); err != nil {
+			if rollbackErr := seedTx.Rollback(); rollbackErr != nil {
+				t.Errorf("rollback pre-postings seed: %v", rollbackErr)
+			}
+			t.Fatalf("seed pre-postings message %d: %v", localID, err)
+		}
+		if _, err := seedTx.ExecContext(ctx, `INSERT INTO channel_messages(channel_id, local_id, message) VALUES (9, ?, 'red-fox post')`, localID); err != nil {
+			if rollbackErr := seedTx.Rollback(); rollbackErr != nil {
+				t.Errorf("rollback pre-postings seed: %v", rollbackErr)
+			}
+			t.Fatalf("seed pre-postings channel post %d: %v", localID, err)
+		}
+	}
+	if err := seedTx.Commit(); err != nil {
+		t.Fatalf("commit pre-postings seed: %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close source schema before postings: %v", err)
+	}
+	h = nil
+
+	postingsMigration := migration(postingsMigrationName, string(postingsMigrationSQL))
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(schema, postingsMigration))
+	if err != nil {
+		t.Fatalf("open completed postings backfill: %v", err)
+	}
+	for _, statement := range []string{
+		`DELETE FROM _sqlite_message_search_postings WHERE lexeme = 'red-fox'`,
+		`DELETE FROM _sqlite_channel_message_search_postings WHERE lexeme = 'red-fox'`,
+	} {
+		if _, err := h.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("simulate postings from the prior tokenizer: %v", err)
+		}
+	}
+	var incompleteSources int
+	if err := h.QueryRowContext(ctx, `SELECT count(*) FROM _sqlite_global_search_postings_backfill WHERE complete = 0`).Scan(&incompleteSources); err != nil {
+		t.Fatalf("read completed backfill state: %v", err)
+	}
+	if incompleteSources != 0 {
+		t.Fatalf("incomplete source count = %d, want 0 before upgrade", incompleteSources)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close legacy postings database: %v", err)
+	}
+	h = nil
+
+	refreshMigrationSQL, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+refreshMigrationName)
+	if err != nil {
+		t.Fatalf("read compound-token refresh migration: %v", err)
+	}
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(
+		schema,
+		postingsMigration,
+		migration(refreshMigrationName, string(refreshMigrationSQL)),
+	))
+	if err != nil {
+		t.Fatalf("reopen after compound-token migration: %v", err)
+	}
+	for _, table := range []string{"_sqlite_message_search_postings", "_sqlite_channel_message_search_postings"} {
+		var got int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE lexeme = 'red-fox'`).Scan(&got); err != nil {
+			t.Fatalf("count refreshed compound tokens in %s: %v", table, err)
+		}
+		if got != sourceRows {
+			t.Errorf("refreshed compound tokens in %s = %d, want %d", table, got, sourceRows)
+		}
+	}
+	if err := h.QueryRowContext(ctx, `SELECT count(*) FROM _sqlite_global_search_postings_backfill WHERE complete = 0`).Scan(&incompleteSources); err != nil {
+		t.Fatalf("read refreshed backfill state: %v", err)
+	}
+	if incompleteSources != 0 {
+		t.Fatalf("incomplete source count = %d after upgrade, want 0", incompleteSources)
+	}
+}

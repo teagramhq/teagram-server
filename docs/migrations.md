@@ -201,18 +201,23 @@ erasure, and rollback boundaries are documented in the
 SQLite migration `20261207000003_search_global_postings.sql` adds owner-scoped
 message-token and channel-scoped post-token indexes for `SearchGlobalPage`.
 Database open builds them from existing rows in resumable batches of 500
-messages or posts per transaction before the store becomes available. Triggers
-maintain tokens for later inserts, text edits, and hard deletes. An application
-rollback to a binary that still contains this migration and registers
-`sqlite_search_terms_json` can keep using the migrated database. A binary from
-before this migration cannot open it: its migrator rejects the recorded
-version, and its SQLite connections lack the function used by the write
-triggers. To run a pre-migration binary, restore a complete database backup
-created before this migration first: stop the server, replace the migrated
-database with that complete backup, then start the older binary. This discards
-writes made after the backup. If no pre-migration backup is available, keep
-using a binary that contains this migration and registers the trigger function;
-there is no supported in-place downgrade.
+messages or posts per transaction before the store becomes available. Migration
+`20261207000004_search_global_compound_terms.sql` resets that progress so
+existing databases are rescanned with compound-aware tokenization. This repeats
+one bounded full-history pass at startup; its duration grows with indexed
+message and post counts. Triggers maintain tokens for later inserts, text edits,
+and hard deletes.
+
+An application rollback to a binary containing migrations through
+`20261207000004` and registering `sqlite_search_terms_json` can use the migrated
+database. A binary predating an applied SQLite migration cannot open it because
+the migrator rejects the recorded version. To use an older binary, stop the
+server and restore a complete database backup from before the first migration
+that binary does not contain; this discards writes made after the backup. A
+binary predating `20261207000003` also requires a backup from before that
+migration because it lacks the trigger function. If no compatible backup is
+available, use a binary that contains the applied migrations and registers the
+trigger function. There is no supported in-place downgrade.
 The lexemes are plaintext message-derived data in the encrypted SQLite
 database, with the same retention and access boundaries described in the
 [SQLite FTS5 threat model](security.md#sqlite-fts5-indexes).
