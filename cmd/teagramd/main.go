@@ -1046,8 +1046,7 @@ func serveUntilBotAPIError(ctx context.Context, failures <-chan error, serve fun
 	select {
 	case err := <-failures:
 		cancel()
-		<-served
-		return err
+		return errors.Join(err, <-served)
 	case err := <-served:
 		return err
 	case <-ctx.Done():

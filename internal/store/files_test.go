@@ -366,7 +366,9 @@ func TestStalledAssemblyClaimUnlockDoesNotStrandSlot(t *testing.T) {
 	case <-secondReady:
 	case <-time.After(750 * time.Millisecond):
 		<-firstDone
-		<-secondDone
+		if err := <-secondDone; err != nil {
+			t.Errorf("second assembly after timeout: %v", err)
+		}
 		t.Fatal("second assembly did not reach Put while first unlock was stalled")
 	}
 

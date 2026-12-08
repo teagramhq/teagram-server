@@ -1275,7 +1275,10 @@ func TestSQLiteProfileMutationWaitDoesNotBlockUploadFinalization(t *testing.T) {
 			profileLockHeld = false
 		}
 		select {
-		case <-uploadDone:
+		case err := <-uploadDone:
+			if err != nil {
+				t.Errorf("profile upload finalization after cancellation: %v", err)
+			}
 		case <-time.After(time.Second):
 			t.Fatal("profile upload finalization remained blocked after mutation cancellation")
 		}

@@ -289,7 +289,10 @@ func TestPartialPreflightNeverProducesDiscoveryResponse(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-serveDone:
+		case err := <-serveDone:
+			if err != nil {
+				t.Errorf("server after cancellation: %v", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("server did not stop")
 		}
@@ -336,7 +339,10 @@ func TestOverlongPreflightNeverProducesDiscoveryResponse(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-serveDone:
+		case err := <-serveDone:
+			if err != nil {
+				t.Errorf("server after cancellation: %v", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("server did not stop")
 		}
@@ -391,7 +397,10 @@ func TestDelayedTrailingPreflightByteNeverProducesDiscoveryResponse(t *testing.T
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-serveDone:
+		case err := <-serveDone:
+			if err != nil {
+				t.Errorf("server after cancellation: %v", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("server did not stop")
 		}
@@ -506,7 +515,10 @@ func TestPreflightRunsAfterProxyHeaderAndChargesReportedNetwork(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-serveDone:
+		case err := <-serveDone:
+			if err != nil {
+				t.Errorf("server after cancellation: %v", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("server did not stop")
 		}

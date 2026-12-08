@@ -347,9 +347,9 @@ func fanOut(ctx context.Context, tx Tx, qtx Querier, log *slog.Logger, f FanOut)
 			if copyErr != nil {
 				return Message{}, nil, false, fmt.Errorf("reply target copies: %w", copyErr)
 			}
-			for _, copy := range copies {
-				if PeerType(copy.PeerType) == PeerTypeChat && copy.PeerID == f.ChatID && !copy.Deleted && copy.ActionType == int16(ChatActionNone) {
-					targetCopies[copy.OwnerID] = copy
+			for _, messageCopy := range copies {
+				if PeerType(messageCopy.PeerType) == PeerTypeChat && messageCopy.PeerID == f.ChatID && !messageCopy.Deleted && messageCopy.ActionType == int16(ChatActionNone) {
+					targetCopies[messageCopy.OwnerID] = messageCopy
 				}
 			}
 		}

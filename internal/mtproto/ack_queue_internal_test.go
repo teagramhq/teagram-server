@@ -84,7 +84,9 @@ func TestQueuedRPCsAreAcknowledgedBeforeClientResends(t *testing.T) {
 	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	<-served
+	if err := <-served; !isClientCloseError(err) {
+		t.Errorf("serve after client close = %v, want EOF or closed pipe", err)
+	}
 	if len(ids) != 4 {
 		t.Fatalf("handled %d calls (%v), want 4", len(ids), ids)
 	}

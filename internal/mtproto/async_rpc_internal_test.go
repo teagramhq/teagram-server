@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1200,7 +1201,10 @@ func TestConcurrentRPCFailureReleasesQueuedContainerAdmissions(t *testing.T) {
 		stopShutdownTimers(server.shutdown)
 		if !serveDone {
 			select {
-			case <-served:
+			case err := <-served:
+				if err != nil && !errors.Is(err, io.EOF) {
+					t.Errorf("serve loop during test cleanup: %v", err)
+				}
 			case <-time.After(2 * time.Second):
 				t.Error("serve loop did not finish during test cleanup")
 			}
@@ -1257,10 +1261,12 @@ func TestConcurrentRPCFailureReleasesQueuedContainerAdmissions(t *testing.T) {
 		}
 	}
 	handler.releaseCounters()
-	conn.end()
 	select {
-	case <-served:
+	case err := <-served:
 		serveDone = true
+		if !errors.Is(err, net.ErrClosed) || !strings.Contains(err.Error(), "injected counter failure") {
+			t.Errorf("serve loop after counter failure = %v, want closed connection and injected counter failure", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("serve loop did not finish after counter failure")
 	}
@@ -1608,7 +1614,10 @@ func TestConcurrentRPCDoesNotRunQueuedCounterAfterPeerDisconnect(t *testing.T) {
 		}
 	}
 	select {
-	case <-served:
+	case err := <-served:
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Errorf("serve loop after peer disconnect: %v", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("serve loop did not drain after peer disconnect")
 	}
@@ -1824,7 +1833,9 @@ func TestConcurrentRPCDisconnectLikeHandlerErrorClosesConnection(t *testing.T) {
 	case <-conn.closed:
 	case <-time.After(time.Second):
 		conn.end()
-		<-served
+		if err := <-served; err != nil && !errors.Is(err, io.EOF) {
+			t.Errorf("serve loop during test cleanup: %v", err)
+		}
 		t.Fatal("disconnect-shaped handler error left the connection open")
 	}
 	select {

@@ -762,8 +762,8 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 		return ChatDeletion{}, fmt.Errorf("load current members' message copies: %w", err)
 	}
 	refs := make([]messageCopyRef, len(copies))
-	for i, copy := range copies {
-		refs[i] = messageCopyRef{ownerID: copy.OwnerID, localID: copy.LocalID}
+	for i, messageCopy := range copies {
+		refs[i] = messageCopyRef{ownerID: messageCopy.OwnerID, localID: messageCopy.LocalID}
 	}
 	if err := lockPollsForDeletedMessageCopies(ctx, qtx, refs); err != nil {
 		return ChatDeletion{}, err
@@ -790,13 +790,13 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 	}
 
 	deletion := ChatDeletion{OwnerPts: make(map[int64]int, len(ownerIDs)), RemovalEvents: make([]ChatRemovalEvent, 0, len(ownerIDs))}
-	for _, copy := range copies {
-		pts, changed, err := markMessageCopyDeleted(ctx, qtx, copy.OwnerID, copy.LocalID)
+	for _, messageCopy := range copies {
+		pts, changed, err := markMessageCopyDeleted(ctx, qtx, messageCopy.OwnerID, messageCopy.LocalID)
 		if err != nil {
-			return ChatDeletion{}, fmt.Errorf("delete chat message copy %d:%d: %w", copy.OwnerID, copy.LocalID, err)
+			return ChatDeletion{}, fmt.Errorf("delete chat message copy %d:%d: %w", messageCopy.OwnerID, messageCopy.LocalID, err)
 		}
 		if changed {
-			deletion.OwnerPts[copy.OwnerID] = pts
+			deletion.OwnerPts[messageCopy.OwnerID] = pts
 		}
 	}
 
@@ -1091,9 +1091,9 @@ func (s *Store) SetChatPinnedMessage(ctx context.Context, chatID, callerID int64
 			return Chat{}, ChatPinChange{}, fmt.Errorf("resolve creator pin copy: %w", err)
 		}
 		var creatorLocalID int32
-		for _, copy := range copies {
-			if copy.OwnerID == m.creatorID && !copy.Deleted && PeerType(copy.PeerType) == PeerTypeChat && copy.PeerID == chatID {
-				creatorLocalID = int32(copy.LocalID) //nolint:gosec // local_id fits int32 wire space
+		for _, messageCopy := range copies {
+			if messageCopy.OwnerID == m.creatorID && !messageCopy.Deleted && PeerType(messageCopy.PeerType) == PeerTypeChat && messageCopy.PeerID == chatID {
+				creatorLocalID = int32(messageCopy.LocalID) //nolint:gosec // local_id fits int32 wire space
 				break
 			}
 		}

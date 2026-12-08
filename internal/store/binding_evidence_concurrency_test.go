@@ -26,7 +26,9 @@ func bindingEvidenceAsync(t *testing.T, ctx context.Context, conn *pgx.Conn, que
 	}()
 	t.Cleanup(func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("finish evidence query during cleanup: %v", err)
+		}
 	})
 	return done
 }
@@ -185,7 +187,9 @@ func TestBindingEvidenceConcurrentCutsAreAtomic(t *testing.T) {
 	}()
 	t.Cleanup(func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("finish concurrent binding writer during cleanup: %v", err)
+		}
 	})
 	for range 100 {
 		cut := bindingEvidenceRead(t, f.ctx, f.probe, f.user)
