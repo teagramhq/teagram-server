@@ -112,6 +112,30 @@ on the cached GHCR image. The rollout keeps the local Docker image ID for
 rollback and does not pull the old image from GHCR. After a successful
 rollback, it keeps that reference active so a reboot uses the restored image.
 
+After a successful tailnet cutover, `active-release.json` names the verified
+tailnet digest, but `lima.env` still holds the GHCR bootstrap reference. Copy
+the active reference into `lima.env` so a standalone `check.sh` accepts the
+file and a boot without the active release file selects the same image. Run
+this from the checkout as root. It stops unless the active reference is a
+tailnet digest:
+
+```sh
+ACTIVE_REF=$(jq -er '.image_ref' .state/teagram-demo/active-release.json)
+case $ACTIVE_REF in
+  registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:*) ;;
+  *) printf 'active release is not the tailnet demo image\n' >&2; exit 1 ;;
+esac
+sed -i "s#^TEAGRAM_DEMO_IMAGE_REF=.*#TEAGRAM_DEMO_IMAGE_REF=$ACTIVE_REF#" \
+  /var/lib/teagram-demo/lima.env
+test "$(grep -c '^TEAGRAM_DEMO_IMAGE_REF=' /var/lib/teagram-demo/lima.env)" = 1
+TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
+  deploy/teagram-demo/lima/check.sh
+```
+
+`check.sh` must end with `would_apply`. Do not pass `--image-ref` to get past a
+`would_reject`: it means `lima.env` and the active release still disagree.
+Stop and investigate instead.
+
 ## Memory budget
 
 Limits of the long-running services and the one-shot migration, in MiB. The
