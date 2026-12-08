@@ -213,7 +213,7 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 	}
 	if rl != nil {
 		h.recordRateLimitDenial("check_password")
-		h.logCheckPasswordRateLimited(r, pendingUserID, "account", rl.Wait)
+		h.logCheckPasswordRateLimited(r, pendingUserID, "account", rl.Deadline, rl.Wait)
 		return nil, FloodWaitError(int(rl.Wait / time.Second))
 	}
 
@@ -226,7 +226,7 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 		// An unbucketable client address is refused here as FLOOD_WAIT, not as a
 		// denial, so it is logged on this branch.
 		if wait, ok := tgerr.AsFloodWait(err); ok {
-			h.logCheckPasswordRateLimited(r, pendingUserID, "ip", wait)
+			h.logCheckPasswordRateLimited(r, pendingUserID, "ip", time.Now().Add(wait), wait)
 		}
 		return nil, err
 	}
@@ -236,7 +236,7 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 			h.log.Error("check password: refund account reserve", "err", err)
 		}
 		h.recordRateLimitDenial("check_password_ip")
-		h.logCheckPasswordRateLimited(r, pendingUserID, "ip", rl.Wait)
+		h.logCheckPasswordRateLimited(r, pendingUserID, "ip", rl.Deadline, rl.Wait)
 		return nil, FloodWaitError(int(rl.Wait / time.Second))
 	}
 

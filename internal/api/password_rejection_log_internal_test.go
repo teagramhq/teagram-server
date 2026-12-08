@@ -33,7 +33,7 @@ type rejectLogFixture struct {
 	user      store.User
 	authKeyID [8]byte
 	store     *store.Store
-	// secrets are the password-derived values no log line may carry, raw, hex or base64.
+	// secrets are the stored password-derived values no log line may carry.
 	secrets map[string][]byte
 }
 
@@ -188,6 +188,8 @@ func rejectLines(logs string) []string {
 }
 
 // assertNoSecretMaterial fails when logs carry any secret in raw, hex or base64.
+// It names the secret that leaked and never prints the captured log, so a
+// failure does not copy the leaked bytes into CI output.
 func assertNoSecretMaterial(t *testing.T, logs string, secrets map[string][]byte) {
 	t.Helper()
 	for name, b := range secrets {
@@ -196,8 +198,28 @@ func assertNoSecretMaterial(t *testing.T, logs string, secrets map[string][]byte
 		}
 		for _, form := range []string{string(b), hex.EncodeToString(b), base64.StdEncoding.EncodeToString(b)} {
 			if strings.Contains(logs, form) {
-				t.Fatalf("log holds %s material:\n%s", name, logs)
+				t.Fatalf("captured log holds %s material", name)
 			}
+		}
+	}
+}
+
+// requireLineCount fails unless exactly want rejection lines were written. It
+// reports counts, not the lines, for the same reason assertNoSecretMaterial
+// does.
+func requireLineCount(t *testing.T, lines []string, want int) {
+	t.Helper()
+	if len(lines) != want {
+		t.Fatalf("got %d rejection lines, want %d", len(lines), want)
+	}
+}
+
+// requireContains fails unless line carries every fragment in want.
+func requireContains(t *testing.T, line string, want ...string) {
+	t.Helper()
+	for _, w := range want {
+		if !strings.Contains(line, w) {
+			t.Fatalf("rejection line lacks %q", w)
 		}
 	}
 }
@@ -214,18 +236,41 @@ func TestRejectLogAdmitWritesOncePerWindowAndCarriesCount(t *testing.T) {
 	var l rejectLog
 	key := rejectLogKey{userID: 7, limiter: "account"}
 	t0 := time.Unix(1000, 0)
+	until := t0.Add(10 * time.Second)
 
-	if n, ok := l.admit(key, t0, 10*time.Second); !ok || n != 0 {
+	if n, ok := l.admit(key, t0, until); !ok || n != 0 {
 		t.Fatalf("first denial = (%d, %v), want (0, true)", n, ok)
 	}
 	for i := range 4 {
-		if _, ok := l.admit(key, t0.Add(time.Duration(i+1)*time.Second), 10*time.Second); ok {
+		if _, ok := l.admit(key, t0.Add(time.Duration(i+1)*time.Second), until); ok {
 			t.Fatalf("denial %d inside the window wrote a line", i+1)
 		}
 	}
-	n, ok := l.admit(key, t0.Add(10*time.Second), 10*time.Second)
+	n, ok := l.admit(key, until, until.Add(10*time.Second))
 	if !ok || n != 4 {
 		t.Fatalf("first denial of the next window = (%d, %v), want (4, true)", n, ok)
+	}
+}
+
+// TestRejectLogWindowBoundaryIsExact pins the rounding fix: a denial one
+// nanosecond before the window's exact end is suppressed, and the one at the end
+// writes, so the first denial of the next window is never swallowed.
+func TestRejectLogWindowBoundaryIsExact(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	key := rejectLogKey{userID: 9, limiter: "ip"}
+	t0 := time.Unix(2000, 0)
+	until := t0.Add(9300 * time.Millisecond)
+
+	if _, ok := l.admit(key, t0, until); !ok {
+		t.Fatal("first denial did not write")
+	}
+	if _, ok := l.admit(key, until.Add(-time.Nanosecond), until); ok {
+		t.Fatal("denial one nanosecond before the window end wrote a line")
+	}
+	n, ok := l.admit(key, until, until.Add(time.Second))
+	if !ok || n != 1 {
+		t.Fatalf("denial at the window end = (%d, %v), want (1, true)", n, ok)
 	}
 }
 
@@ -233,46 +278,51 @@ func TestRejectLogKeysAreIndependent(t *testing.T) {
 	t.Parallel()
 	var l rejectLog
 	t0 := time.Unix(1000, 0)
-	if _, ok := l.admit(rejectLogKey{userID: 7, limiter: "account"}, t0, time.Minute); !ok {
+	until := t0.Add(time.Minute)
+	if _, ok := l.admit(rejectLogKey{userID: 7, limiter: "account"}, t0, until); !ok {
 		t.Fatal("account denial for user 7 did not write")
 	}
-	if _, ok := l.admit(rejectLogKey{userID: 7, limiter: "ip"}, t0, time.Minute); !ok {
+	if _, ok := l.admit(rejectLogKey{userID: 7, limiter: "ip"}, t0, until); !ok {
 		t.Fatal("ip denial for user 7 was suppressed by its account line")
 	}
-	if _, ok := l.admit(rejectLogKey{userID: 8, limiter: "account"}, t0, time.Minute); !ok {
+	if _, ok := l.admit(rejectLogKey{userID: 8, limiter: "account"}, t0, until); !ok {
 		t.Fatal("account denial for user 8 was suppressed by user 7's line")
 	}
 }
 
-func TestRejectLogPrunesExpiredBucketsButKeepsPendingCounts(t *testing.T) {
+// TestRejectLogSweepsOnTimerAndKeepsPendingCounts checks that expired buckets
+// go on the sweep timer, and that a bucket still owing a count survives the sweep
+// so its next line can carry that count.
+func TestRejectLogSweepsOnTimerAndKeepsPendingCounts(t *testing.T) {
 	t.Parallel()
 	var l rejectLog
 	t0 := time.Unix(1000, 0)
 	quiet := rejectLogKey{userID: 1, limiter: "account"}
 	counted := rejectLogKey{userID: 2, limiter: "account"}
 
-	if _, ok := l.admit(quiet, t0, time.Second); !ok {
+	if _, ok := l.admit(quiet, t0, t0.Add(time.Second)); !ok {
 		t.Fatal("quiet key did not write")
 	}
-	if _, ok := l.admit(counted, t0, time.Second); !ok {
+	if _, ok := l.admit(counted, t0, t0.Add(time.Second)); !ok {
 		t.Fatal("counted key did not write")
 	}
-	if _, ok := l.admit(counted, t0.Add(500*time.Millisecond), time.Second); ok {
+	if _, ok := l.admit(counted, t0.Add(500*time.Millisecond), t0.Add(time.Second)); ok {
 		t.Fatal("suppressed denial wrote a line")
 	}
 
-	// A later denial for another key sweeps the expired buckets: the quiet one
-	// goes, the one still owing a count stays.
-	if _, ok := l.admit(rejectLogKey{userID: 3, limiter: "account"}, t0.Add(5*time.Second), time.Minute); !ok {
+	// The first admit armed the sweep timer, so this one, a sweep interval
+	// later, prunes: the quiet bucket goes, the one still owing a count stays.
+	later := t0.Add(rejectLogSweepEvery)
+	if _, ok := l.admit(rejectLogKey{userID: 3, limiter: "account"}, later, later.Add(time.Minute)); !ok {
 		t.Fatal("third key did not write")
 	}
 	if _, ok := l.windows[quiet]; ok {
-		t.Fatal("expired bucket with no pending count was not pruned")
+		t.Fatal("expired bucket with no pending count was not pruned on the sweep timer")
 	}
 	if _, ok := l.windows[counted]; !ok {
 		t.Fatal("expired bucket with a pending count was pruned; its count would be lost")
 	}
-	n, ok := l.admit(counted, t0.Add(6*time.Second), time.Second)
+	n, ok := l.admit(counted, later, later.Add(time.Second))
 	if !ok || n != 1 {
 		t.Fatalf("counted key after its window = (%d, %v), want (1, true)", n, ok)
 	}
@@ -292,15 +342,8 @@ func TestCheckPasswordLogsFalseProofWithoutSecrets(t *testing.T) {
 	}
 
 	lines := rejectLines(logs.String())
-	if len(lines) != 1 {
-		t.Fatalf("got %d rejection lines, want 1:\n%s", len(lines), logs.String())
-	}
-	want := []string{"outcome=false_proof", "user_id=" + strconv.FormatInt(fx.user.ID, 10), "listener=tailnet"}
-	for _, w := range want {
-		if !strings.Contains(lines[0], w) {
-			t.Fatalf("line %q lacks %q", lines[0], w)
-		}
-	}
+	requireLineCount(t, lines, 1)
+	requireContains(t, lines[0], "outcome=false_proof", "user_id="+strconv.FormatInt(fx.user.ID, 10), "listener=tailnet")
 	assertNoSecretMaterial(t, logs.String(), withProofSecrets(fx.secrets, proof))
 }
 
@@ -321,9 +364,8 @@ func TestCheckPasswordLogsNoPasswordRowWithoutSecrets(t *testing.T) {
 	}
 
 	lines := rejectLines(logs.String())
-	if len(lines) != 1 || !strings.Contains(lines[0], "outcome=no_password") {
-		t.Fatalf("rejection lines = %q, want one no_password line", lines)
-	}
+	requireLineCount(t, lines, 1)
+	requireContains(t, lines[0], "outcome=no_password")
 	assertNoSecretMaterial(t, logs.String(), withProofSecrets(fx.secrets, proof))
 }
 
@@ -340,9 +382,8 @@ func TestCheckPasswordLogsInvalidSRPIDWithoutSecrets(t *testing.T) {
 	}
 
 	lines := rejectLines(logs.String())
-	if len(lines) != 1 || !strings.Contains(lines[0], "outcome=srp_id_invalid") {
-		t.Fatalf("rejection lines = %q, want one srp_id_invalid line", lines)
-	}
+	requireLineCount(t, lines, 1)
+	requireContains(t, lines[0], "outcome=srp_id_invalid")
 	assertNoSecretMaterial(t, logs.String(), withProofSecrets(fx.secrets, proof))
 }
 
@@ -352,36 +393,72 @@ func TestCheckPasswordLogsAccountRateLimitOncePerWindow(t *testing.T) {
 	var logs strings.Builder
 	h := rejectLogHandler(fx.store, &logs)
 	h.rateLimitCheckPassword = store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
+	proof := srpIDZeroProof()
 
 	// The first attempt spends the only token on SRP_ID_INVALID. The next two
 	// are denied by the account limiter; only the first denial writes a line.
-	first := checkPasswordCall(t, h, &mtproto.Request{Ctx: context.Background(), AuthKeyID: fx.authKeyID}, srpIDZeroProof())
+	first := checkPasswordCall(t, h, &mtproto.Request{Ctx: context.Background(), AuthKeyID: fx.authKeyID}, proof)
 	if !tgerr.Is(first, "SRP_ID_INVALID") {
 		t.Fatalf("first attempt = %v, want SRP_ID_INVALID", first)
 	}
-	if _, ok := tgerr.AsFloodWait(checkPasswordCall(t, h, &mtproto.Request{Ctx: context.Background(), AuthKeyID: fx.authKeyID}, srpIDZeroProof())); !ok {
-		t.Fatal("second attempt was not denied with FLOOD_WAIT")
+	second := checkPasswordCall(t, h, &mtproto.Request{Ctx: context.Background(), AuthKeyID: fx.authKeyID}, proof)
+	if _, ok := tgerr.AsFloodWait(second); !ok {
+		t.Fatalf("second attempt = %v, want FLOOD_WAIT", second)
 	}
-	err := checkPasswordCall(t, h, &mtproto.Request{Ctx: context.Background(), AuthKeyID: fx.authKeyID}, srpIDZeroProof())
-	if _, ok := tgerr.AsFloodWait(err); !ok {
-		t.Fatalf("third attempt = %v, want FLOOD_WAIT", err)
+	third := checkPasswordCall(t, h, &mtproto.Request{Ctx: context.Background(), AuthKeyID: fx.authKeyID}, proof)
+	if _, ok := tgerr.AsFloodWait(third); !ok {
+		t.Fatalf("third attempt = %v, want FLOOD_WAIT", third)
 	}
 
 	lines := rejectLines(logs.String())
-	if len(lines) != 2 {
-		t.Fatalf("got %d rejection lines, want 2 (srp_id_invalid, then one rate_limited):\n%s", len(lines), logs.String())
-	}
-	rl := lines[1]
-	for _, w := range []string{"outcome=rate_limited", "limiter=account", "suppressed=0", "listener=tailnet"} {
-		if !strings.Contains(rl, w) {
-			t.Fatalf("rate_limited line %q lacks %q", rl, w)
-		}
-	}
-	secs := waitSecondsOf(t, rl)
-	if secs < 1 || secs > 10 {
+	requireLineCount(t, lines, 2)
+	requireContains(t, lines[1], "outcome=rate_limited", "limiter=account", "suppressed=0", "listener=tailnet")
+	if secs := waitSecondsOf(t, lines[1]); secs < 1 || secs > 10 {
 		t.Fatalf("wait_seconds=%d, want within the 10s window", secs)
 	}
-	assertNoSecretMaterial(t, logs.String(), fx.secrets)
+	assertNoSecretMaterial(t, logs.String(), withProofSecrets(fx.secrets, proof))
+}
+
+// TestCheckPasswordRateLimitedLineCarriesSuppressedCount drives a real fixed
+// window through the handler. It checks the first rate_limited line of a burst,
+// the count carried by the first line of the next window, and that the next
+// window's first denial is not swallowed.
+func TestCheckPasswordRateLimitedLineCarriesSuppressedCount(t *testing.T) {
+	t.Parallel()
+	fx := newRejectLogFixture(t, "+15551298108", 8)
+	var logs strings.Builder
+	h := rejectLogHandler(fx.store, &logs)
+	window := 2 * time.Second
+	h.rateLimitCheckPassword = store.RateLimitConfig{Limit: 1, Window: window}
+	proof := srpIDZeroProof()
+	call := func() error {
+		return checkPasswordCall(t, h, &mtproto.Request{Ctx: context.Background(), AuthKeyID: fx.authKeyID}, proof)
+	}
+
+	// Window one: the token is spent, then a burst of three denials.
+	if err := call(); !tgerr.Is(err, "SRP_ID_INVALID") {
+		t.Fatalf("window one spend = %v, want SRP_ID_INVALID", err)
+	}
+	for i := range 3 {
+		if _, ok := tgerr.AsFloodWait(call()); !ok {
+			t.Fatalf("burst denial %d was not FLOOD_WAIT", i+1)
+		}
+	}
+
+	// Wait past the window's exact end, then spend the next window's token.
+	time.Sleep(window + 100*time.Millisecond)
+	if err := call(); !tgerr.Is(err, "SRP_ID_INVALID") {
+		t.Fatalf("window two spend = %v, want SRP_ID_INVALID", err)
+	}
+	if _, ok := tgerr.AsFloodWait(call()); !ok {
+		t.Fatal("window two denial was not FLOOD_WAIT")
+	}
+
+	lines := rejectLines(logs.String())
+	requireLineCount(t, lines, 4)
+	requireContains(t, lines[1], "outcome=rate_limited", "suppressed=0")
+	requireContains(t, lines[3], "outcome=rate_limited", "suppressed=2")
+	assertNoSecretMaterial(t, logs.String(), withProofSecrets(fx.secrets, proof))
 }
 
 func TestCheckPasswordLogsIPRateLimitOnPublicListener(t *testing.T) {
@@ -390,6 +467,7 @@ func TestCheckPasswordLogsIPRateLimitOnPublicListener(t *testing.T) {
 	var logs strings.Builder
 	h := rejectLogHandler(fx.store, &logs)
 	h.rateLimitCheckPasswordIP = store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
+	proof := srpIDZeroProof()
 
 	addr := netip.MustParseAddr("192.0.2.55")
 	public := func() *mtproto.Request {
@@ -398,23 +476,17 @@ func TestCheckPasswordLogsIPRateLimitOnPublicListener(t *testing.T) {
 			RateLimitListener: store.RateLimitListenerPublic,
 		}
 	}
-	if err := checkPasswordCall(t, h, public(), srpIDZeroProof()); !tgerr.Is(err, "SRP_ID_INVALID") {
+	if err := checkPasswordCall(t, h, public(), proof); !tgerr.Is(err, "SRP_ID_INVALID") {
 		t.Fatalf("first public attempt = %v, want SRP_ID_INVALID", err)
 	}
-	err := checkPasswordCall(t, h, public(), srpIDZeroProof())
-	if _, ok := tgerr.AsFloodWait(err); !ok {
-		t.Fatalf("second public attempt = %v, want FLOOD_WAIT", err)
+	if _, ok := tgerr.AsFloodWait(checkPasswordCall(t, h, public(), proof)); !ok {
+		t.Fatal("second public attempt was not FLOOD_WAIT")
 	}
 
 	lines := rejectLines(logs.String())
-	if len(lines) != 2 {
-		t.Fatalf("got %d rejection lines, want 2:\n%s", len(lines), logs.String())
-	}
-	for _, w := range []string{"outcome=rate_limited", "limiter=ip", "listener=public"} {
-		if !strings.Contains(lines[1], w) {
-			t.Fatalf("ip rate_limited line %q lacks %q", lines[1], w)
-		}
-	}
+	requireLineCount(t, lines, 2)
+	requireContains(t, lines[1], "outcome=rate_limited", "limiter=ip", "listener=public")
+	assertNoSecretMaterial(t, logs.String(), withProofSecrets(fx.secrets, proof))
 }
 
 // TestCheckPasswordLogsUnparseableAddressFloodWait covers the third FLOOD_WAIT
@@ -426,23 +498,19 @@ func TestCheckPasswordLogsUnparseableAddressFloodWait(t *testing.T) {
 	var logs strings.Builder
 	h := rejectLogHandler(fx.store, &logs)
 	h.rateLimitCheckPasswordIP = store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
+	proof := srpIDZeroProof()
 
 	err := checkPasswordCall(t, h, &mtproto.Request{
 		Ctx: context.Background(), AuthKeyID: fx.authKeyID, RateLimitListener: store.RateLimitListenerPublic,
-	}, srpIDZeroProof())
+	}, proof)
 	if d, ok := tgerr.AsFloodWait(err); !ok || d != 10*time.Second {
 		t.Fatalf("unparseable address = (%v, %v), want FLOOD_WAIT_10", d, err)
 	}
 
 	lines := rejectLines(logs.String())
-	if len(lines) != 1 {
-		t.Fatalf("got %d rejection lines, want 1:\n%s", len(lines), logs.String())
-	}
-	for _, w := range []string{"outcome=rate_limited", "limiter=ip", "wait_seconds=10", "listener=public"} {
-		if !strings.Contains(lines[0], w) {
-			t.Fatalf("line %q lacks %q", lines[0], w)
-		}
-	}
+	requireLineCount(t, lines, 1)
+	requireContains(t, lines[0], "outcome=rate_limited", "limiter=ip", "wait_seconds=10", "listener=public")
+	assertNoSecretMaterial(t, logs.String(), withProofSecrets(fx.secrets, proof))
 }
 
 // TestUpdatePasswordSettingsRejectedProofLogsNothing keeps the shared proof path
@@ -453,9 +521,10 @@ func TestUpdatePasswordSettingsRejectedProofLogsNothing(t *testing.T) {
 	fx := newRejectLogFixture(t, "+15551298107", 7)
 	var logs strings.Builder
 	h := rejectLogHandler(fx.store, &logs)
+	proof := srpIDZeroProof()
 
 	var body bin.Buffer
-	req := &tg.AccountUpdatePasswordSettingsRequest{Password: srpIDZeroProof()}
+	req := &tg.AccountUpdatePasswordSettingsRequest{Password: proof}
 	if err := req.Encode(&body); err != nil {
 		t.Fatalf("encode updatePasswordSettings: %v", err)
 	}
@@ -465,9 +534,8 @@ func TestUpdatePasswordSettingsRejectedProofLogsNothing(t *testing.T) {
 	if !tgerr.Is(err, "SRP_ID_INVALID") {
 		t.Fatalf("updatePasswordSettings = %v, want SRP_ID_INVALID", err)
 	}
-	if lines := rejectLines(logs.String()); len(lines) != 0 {
-		t.Fatalf("updatePasswordSettings wrote %d rejection lines:\n%s", len(lines), logs.String())
-	}
+	requireLineCount(t, rejectLines(logs.String()), 0)
+	assertNoSecretMaterial(t, logs.String(), withProofSecrets(fx.secrets, proof))
 }
 
 // waitSecondsOf parses wait_seconds from a rejection line.
@@ -475,12 +543,12 @@ func waitSecondsOf(t *testing.T, line string) int {
 	t.Helper()
 	_, after, ok := strings.Cut(line, "wait_seconds=")
 	if !ok {
-		t.Fatalf("line %q has no wait_seconds", line)
+		t.Fatal("rejection line has no wait_seconds")
 	}
 	field, _, _ := strings.Cut(after, " ")
 	n, err := strconv.Atoi(field)
 	if err != nil {
-		t.Fatalf("wait_seconds %q: %v", field, err)
+		t.Fatalf("wait_seconds field is not a number: %v", err)
 	}
 	return n
 }

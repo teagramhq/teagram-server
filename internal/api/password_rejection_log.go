@@ -33,19 +33,26 @@ type rejectLogWindow struct {
 	suppressed int64
 }
 
+// rejectLogSweepEvery is how often admission sweeps expired buckets. The sweep
+// walks the whole map under the lock, so it runs on a timer rather than on every
+// written line; the map is bounded by accounts with a password either way.
+const rejectLogSweepEvery = time.Minute
+
 // rejectLog decides which rate-limited auth.checkPassword denials write a line.
 // Its mutex is a leaf: it is taken alone and never held across a store call or
 // a log write, so it has no lock order against any other lock. The zero value is
 // ready to use.
 type rejectLog struct {
-	mu      sync.Mutex
-	windows map[rejectLogKey]rejectLogWindow
+	mu        sync.Mutex
+	windows   map[rejectLogKey]rejectLogWindow
+	nextSweep time.Time
 }
 
-// admit reports whether a denial that lasts wait writes a line now. When it
-// does, it also returns how many denials for the key were suppressed since the
-// last line, which this line carries.
-func (l *rejectLog) admit(key rejectLogKey, now time.Time, wait time.Duration) (int64, bool) {
+// admit reports whether a denial at now writes a line. A denial inside the
+// window that the last line for key reported (now before until) is suppressed.
+// Otherwise it writes, returns how many denials were suppressed since the last
+// line, which this line carries, and starts a window ending at until.
+func (l *rejectLog) admit(key rejectLogKey, now, until time.Time) (int64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	w, seen := l.windows[key]
@@ -61,8 +68,11 @@ func (l *rejectLog) admit(key rejectLogKey, now time.Time, wait time.Duration) (
 	if l.windows == nil {
 		l.windows = make(map[rejectLogKey]rejectLogWindow)
 	}
-	l.pruneLocked(now)
-	l.windows[key] = rejectLogWindow{until: now.Add(wait)}
+	if !now.Before(l.nextSweep) {
+		l.pruneLocked(now)
+		l.nextSweep = now.Add(rejectLogSweepEvery)
+	}
+	l.windows[key] = rejectLogWindow{until: until}
 	return suppressed, true
 }
 
@@ -92,10 +102,11 @@ func (h *handlers) logCheckPasswordRejected(r *mtproto.Request, userID int64, ou
 }
 
 // logCheckPasswordRateLimited writes the rate-limited line unless the same user
-// and limiter already have a line in this window. The suppressed count rides on
-// the next line written for that key.
-func (h *handlers) logCheckPasswordRateLimited(r *mtproto.Request, userID int64, limiter string, wait time.Duration) {
-	suppressed, ok := h.checkPasswordRejects.admit(rejectLogKey{userID: userID, limiter: limiter}, time.Now(), wait)
+// and limiter already have a line in this denial window. until is the exact end
+// of that window, so the first denial of the next window is never suppressed.
+// The suppressed count rides on the next line written for that key.
+func (h *handlers) logCheckPasswordRateLimited(r *mtproto.Request, userID int64, limiter string, until time.Time, wait time.Duration) {
+	suppressed, ok := h.checkPasswordRejects.admit(rejectLogKey{userID: userID, limiter: limiter}, time.Now(), until)
 	if !ok {
 		return
 	}
