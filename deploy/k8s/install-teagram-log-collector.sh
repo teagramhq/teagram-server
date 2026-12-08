@@ -61,7 +61,10 @@ command -v python3 >/dev/null 2>&1 || fail 'python3 is required'
 [[ -f "$CONFIG_RENDERER" ]] || fail "missing reviewed renderer: $CONFIG_RENDERER"
 incus info "$INSTANCE" >/dev/null || fail "Incus instance $INSTANCE is unavailable"
 
-render_configmap() {
+# One manifest: namespace, identity, network rules, then the ConfigMap, then the
+# DaemonSet. The DaemonSet carries a checksum of the config, so a config-only
+# change rolls the pods; kubectl applies the documents in that order.
+render_manifest() {
   python3 "$CONFIG_RENDERER"
 }
 
@@ -73,10 +76,9 @@ case "$mode" in
   --dry-run)
     loki_route_check
     printf 'Loki route from %s to %s:%s is open.\n' "$INSTANCE" "$LOKI_ADDRESS" "$LOKI_PORT"
-    render_configmap >/dev/null || fail 'the reviewed Fluent Bit config does not render'
+    render_manifest >/dev/null || fail 'the reviewed collector manifest does not render'
     if namespace_exists; then
-      k apply --dry-run=server --filename=- < "$COLLECTOR_MANIFEST"
-      render_configmap | k apply --dry-run=server --filename=-
+      render_manifest | k apply --dry-run=server --filename=-
     else
       k create --dry-run=server --filename=- --output=name <<'YAML'
 apiVersion: v1
@@ -93,9 +95,8 @@ YAML
     ;;
   --apply)
     loki_route_check
-    render_configmap >/dev/null || fail 'the reviewed Fluent Bit config does not render'
-    k apply --filename=- < "$COLLECTOR_MANIFEST"
-    render_configmap | k apply --filename=-
+    render_manifest >/dev/null || fail 'the reviewed collector manifest does not render'
+    render_manifest | k apply --filename=-
     k rollout status daemonset/teagram-log-collector --namespace "$NAMESPACE" --timeout=180s
     ;;
   --rollback)

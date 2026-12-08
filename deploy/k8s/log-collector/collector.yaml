@@ -65,6 +65,10 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: teagram-log-collector
+      annotations:
+        # render-config.py replaces this with the SHA-256 of the reviewed config, so
+        # a config change alters the pod template and rolls every collector pod.
+        checksum/config: "__CONFIG_SHA256__"
     spec:
       serviceAccountName: teagram-log-collector
       automountServiceAccountToken: false

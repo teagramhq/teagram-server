@@ -600,7 +600,9 @@ sudo deploy/k8s/install-teagram-log-collector.sh --apply
 The dry-run fails if the k3s node cannot reach `100.95.160.70:3100`. The fix is
 a tailnet grant from `teagram-k3s` to `100.95.160.70` on TCP 3100, requested from
 the Steward. `--apply` creates the namespace, the configuration ConfigMap and the
-DaemonSet, then waits for the rollout. `Deploy.` never applies these manifests.
+DaemonSet, then waits for the rollout. The DaemonSet carries a checksum of the
+reviewed config, so a config change rolls every collector pod. `Deploy.` never
+applies these manifests.
 
 Rollback, on alpha:
 

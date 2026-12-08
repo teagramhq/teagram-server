@@ -2,9 +2,13 @@
 """Checks the teagramd log collector against its security criteria.
 
 Static checks read the reviewed manifests. Runtime checks run the rendered
-Fluent Bit config in a container over sample pod logs, with the Loki output
-replaced by stdout. The control run removes only the login-code filter, so it
-proves the filter is what drops the record.
+Fluent Bit config in a locked-down container, twice:
+
+- stdout run: the Loki output is replaced by stdout, and a control run without
+  the login-code filter proves that the filter is what drops the record.
+- Loki run: the real Loki output pushes to a local stand-in on a private Docker
+  network. The test checks the push path, the four stream labels, delivery of
+  the ordinary line, and the absence of the login-code line.
 """
 
 import json
@@ -22,12 +26,49 @@ IMAGE = (
     "cr.fluentbit.io/fluent/fluent-bit:5.2.1@sha256:"
     "8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d"
 )
-LOKI_CIDR = "100.95.160.70/32"
+# Stand-in for Loki's push endpoint; pinned by digest like the other pinned images.
+STANDIN_IMAGE = (
+    "mirror.gcr.io/library/python:3.13-alpine@sha256:"
+    "758d04216452bb905dc25d2c34792b88c111eb4306b754a4cabb655293fca8a5"
+)
+LOKI_ADDRESS = "100.95.160.70"
+LOKI_PUSH_PATH = "/loki/api/v1/push"
+EXPECTED_STREAM = {
+    "cluster": "teagram-k3s",
+    "namespace": "teagram",
+    "pod": "teagramd-0",
+    "container": "teagramd",
+}
 LOGIN_LINE = 'time=2026-12-08T10:00:00.000Z level=INFO msg="login code issued" phone=+15551234567 code=123456'
 ORDINARY_LINE = 'time=2026-12-08T10:00:01.000Z level=INFO msg="request served" path=/apiws'
 FILTERED_LINE = "PGPASSWORD=hunter2 migration"
 OTHER_POD_LINE = "other pod line"
 RESTORE_POD_LINE = "restore pod line"
+
+# Accepts each POST on any path, prints it as "PUSH <path> <json-body>", and
+# answers 204 like Loki. Chunked bodies are read by their size lines.
+LOKI_STANDIN_CODE = r'''
+import http.server
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            body = b""
+            while True:
+                size = int(self.rfile.readline().strip(), 16)
+                if size == 0:
+                    self.rfile.readline()
+                    break
+                body += self.rfile.read(size)
+                self.rfile.readline()
+        else:
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+        print("PUSH " + self.path + " " + body.decode("utf-8", "replace").replace("\n", " "), flush=True)
+        self.send_response(204)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+http.server.ThreadingHTTPServer(("0.0.0.0", 3100), Handler).serve_forever()
+'''
 
 failures = []
 
@@ -75,7 +116,7 @@ def static_checks():
         and "kind: Namespace" in manifest,
         "collector namespace takes the lowest level that admits hostPath",
     )
-    check("ingress: []" in manifest and LOKI_CIDR in manifest
+    check("ingress: []" in manifest and f"{LOKI_ADDRESS}/32" in manifest
           and "port: 3100" in manifest and "port: 53" not in manifest,
           "NetworkPolicy denies ingress and allows only the Loki egress, no DNS")
     check("HTTP_Server               off" in conf, "Fluent Bit HTTP server is off")
@@ -94,6 +135,17 @@ def static_checks():
           "throttle, memory buffer and disk buffer limits are set")
     check("(?<namespace>teagram)_(?<pod>teagramd-[0-9]+)_[^/]+/(?<container>teagramd)/" in parsers,
           "path parser accepts only teagram/teagramd-<ordinal>/teagramd")
+    check(f"Host                     {LOKI_ADDRESS}" in conf and "Uri                      "
+          + LOKI_PUSH_PATH in conf, "Loki output pushes to the reviewed host and path")
+
+
+def manifest_order_checks():
+    rendered = subprocess.run([sys.executable, str(DIR / "render-config.py")],
+                              capture_output=True, text=True, check=True).stdout
+    check("__CONFIG_SHA256__" not in rendered and "checksum/config: " in rendered,
+          "rendered DaemonSet carries a config checksum")
+    check(rendered.index("kind: ConfigMap") < rendered.index("kind: DaemonSet"),
+          "ConfigMap is rendered before the DaemonSet, so it is applied first")
 
 
 def render_stdout_config(conf_text, drop_login_filter):
@@ -133,16 +185,9 @@ def docker(*args):
     return result.stdout
 
 
-def run_fluent_bit(conf_text, pods_dir, expected_marker):
-    """Run the config in a locked-down container and return stdout once the marker is shipped.
-
-    The config and the sample logs are baked into a derived image, because docker
-    cp cannot write into a read-only root. The container then runs with the
-    shipped securityContext: read-only root, all capabilities dropped except
-    DAC_READ_SEARCH, and tmpfs only for /tmp and the buffer directory. A missing
-    capability or a write to / fails here, not on alpha.
-    """
-    name = f"teagram-log-collector-test-{time.time_ns()}"
+def build_image(conf_text, pods_dir, tag):
+    """Bake the config and sample logs into an image, because docker cp cannot
+    write into a read-only root. The config is copied verbatim."""
     with tempfile.TemporaryDirectory() as ctx:
         ctx_path = pathlib.Path(ctx)
         (ctx_path / "fluent-bit.conf").write_text(conf_text, encoding="utf-8")
@@ -154,27 +199,78 @@ def run_fluent_bit(conf_text, pods_dir, expected_marker):
             "COPY pods /var/log/pods\n",
             encoding="utf-8",
         )
-        tag = name
-        try:
-            docker("build", "--quiet", "--tag", tag, ctx)
-            docker("create", "--name", name,
-                   "--read-only", "--cap-drop=ALL", "--cap-add=DAC_READ_SEARCH",
-                   "--tmpfs", "/tmp", "--tmpfs", "/var/lib/teagram-log-collector",
-                   "--entrypoint", "/fluent-bit/bin/fluent-bit", tag,
-                   "-c", "/fluent-bit/etc/fluent-bit.conf")
-            docker("start", name)
-            deadline = time.time() + 90
-            while time.time() < deadline:
-                # Match the decoded record, not the raw stdout: JSON escapes quotes.
-                if any(expected_marker in r.get("log", "") for r in records(docker("logs", name))):
-                    break
-                time.sleep(2)
-            # Let the flush finish so that dropped records really are absent.
-            time.sleep(6)
-            return docker("logs", name)
-        finally:
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-            subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
+        docker("build", "--quiet", "--tag", tag, ctx)
+
+
+def create_collector(name, tag, network=None):
+    """Create the collector with the shipped securityContext: read-only root,
+    all capabilities dropped except DAC_READ_SEARCH, tmpfs for /tmp and the buffer."""
+    args = ["create", "--name", name,
+            "--read-only", "--cap-drop=ALL", "--cap-add=DAC_READ_SEARCH",
+            "--tmpfs", "/tmp", "--tmpfs", "/var/lib/teagram-log-collector",
+            "--entrypoint", "/fluent-bit/bin/fluent-bit", tag,
+            "-c", "/fluent-bit/etc/fluent-bit.conf"]
+    if network:
+        args[1:1] = ["--network", network]
+    docker(*args)
+
+
+def run_fluent_bit(conf_text, pods_dir, expected_marker):
+    """Run the stdout config and return stdout once the marker is shipped."""
+    name = f"teagram-log-collector-test-{time.time_ns()}"
+    tag = name
+    try:
+        build_image(conf_text, pods_dir, tag)
+        create_collector(name, tag)
+        docker("start", name)
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            # Match the decoded record, not the raw stdout: JSON escapes quotes.
+            if any(expected_marker in r.get("log", "") for r in records(docker("logs", name))):
+                break
+            time.sleep(2)
+        time.sleep(6)
+        return docker("logs", name)
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
+
+
+def run_against_loki(conf_text, pods_dir):
+    """Run the real Loki output against a local stand-in on a private network.
+
+    Returns the stand-in's log of pushes, one "PUSH <path> <json>" line each.
+    """
+    stamp = time.time_ns()
+    net = f"teagram-log-collector-net-{stamp}"
+    standin = f"teagram-log-collector-loki-{stamp}"
+    name = f"teagram-log-collector-loki-test-{stamp}"
+    tag = name
+    loki_conf, replaced = re.subn(
+        rf"(\n\s+Host\s+){re.escape(LOKI_ADDRESS)}", rf"\g<1>{standin}", conf_text)
+    if replaced != 1:
+        raise RuntimeError("expected exactly one Loki Host line to redirect to the stand-in")
+    try:
+        docker("network", "create", net)
+        docker("run", "--detach", "--name", standin, "--network", net,
+               STANDIN_IMAGE, "python3", "-u", "-c", LOKI_STANDIN_CODE)
+        build_image(loki_conf, pods_dir, tag)
+        create_collector(name, tag, network=net)
+        docker("start", name)
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            if "PUSH " in docker("logs", standin) and ORDINARY_LINE_TEXT in docker("logs", standin):
+                break
+            time.sleep(2)
+        time.sleep(6)
+        return docker("logs", standin)
+    finally:
+        for cmd in (["rm", "-f", name], ["rm", "-f", standin], ["network", "rm", net],
+                    ["rmi", "-f", tag]):
+            subprocess.run(["docker", *cmd], capture_output=True)
+
+
+ORDINARY_LINE_TEXT = "request served"
 
 
 def records(output):
@@ -193,9 +289,11 @@ def runtime_checks():
     with tempfile.TemporaryDirectory() as tmp:
         pods = build_pod_tree(pathlib.Path(tmp))
         real = run_fluent_bit(render_stdout_config(conf_text, drop_login_filter=False),
-                              pods, ORDINARY_LINE)
+                              pods, ORDINARY_LINE_TEXT)
         control = run_fluent_bit(render_stdout_config(conf_text, drop_login_filter=True),
-                                 pods, LOGIN_LINE)
+                                 pods, "login code issued")
+        loki_log = run_against_loki(conf_text, pods)
+
     real_records = records(real)
     control_records = records(control)
     real_text = "\n".join(json.dumps(r) for r in real_records)
@@ -219,9 +317,33 @@ def runtime_checks():
     check(RESTORE_POD_LINE not in real_text,
           "a restore pod named teagramd-<n>-restore is never read")
 
+    pushes = []
+    for line in loki_log.splitlines():
+        if line.startswith("PUSH "):
+            path, _, body = line[5:].partition(" ")
+            try:
+                pushes.append((path, json.loads(body)))
+            except json.JSONDecodeError:
+                pushes.append((path, None))
+    check(bool(pushes), "the Loki output pushed to the stand-in")
+    check(all(path == LOKI_PUSH_PATH for path, _ in pushes),
+          f"every push uses the Loki push path {LOKI_PUSH_PATH}")
+    streams = [s for _, body in pushes if body for s in body.get("streams", [])]
+    check(any(s.get("stream") == EXPECTED_STREAM for s in streams),
+          "the stream carries exactly the four labels cluster, namespace, pod and container")
+    values = [v[1] for s in streams for v in s.get("values", [])]
+    check(any(ORDINARY_LINE_TEXT in v for v in values),
+          "the ordinary line is delivered to Loki")
+    check(not any("login code issued" in v or "123456" in v or "+15551234567" in v
+                  for v in values),
+          "the login-code line never reaches Loki")
+    check(not any(OTHER_POD_LINE in v or RESTORE_POD_LINE in v or "hunter2" in v for v in values),
+          "no other pod's line reaches Loki")
+
 
 def main():
     static_checks()
+    manifest_order_checks()
     if shutil.which("docker") is None:
         check(False, "docker is available for the runtime checks")
     else:
