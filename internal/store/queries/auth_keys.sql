@@ -18,6 +18,29 @@ SET key_value = EXCLUDED.key_value,
     created_at = EXCLUDED.created_at,
     expires_at = EXCLUDED.expires_at;
 
+-- name: PermanentAuthKeyValue :one
+-- Loads only permanent rows: a temporary key ID never verifies a bind as its
+-- own permanent key.
+SELECT key_value
+FROM auth_keys
+WHERE id = sqlc.arg(id);
+
+-- name: TemporaryAuthKeyPermanentLink :one
+SELECT permanent_auth_key_id
+FROM temporary_auth_keys
+WHERE id = sqlc.arg(id);
+
+-- name: BindTemporaryAuthKey :execrows
+-- One conditional write: an unbound, unexpired temporary key takes the permanent
+-- key and never outlives its stored expiry.
+UPDATE temporary_auth_keys
+SET permanent_auth_key_id = sqlc.arg(permanent_auth_key_id),
+    expires_at = LEAST(expires_at, to_timestamp(sqlc.arg(expires_at_unix)::bigint))
+WHERE id = sqlc.arg(id)
+  AND permanent_auth_key_id IS NULL
+  AND expires_at > clock_timestamp()
+  AND to_timestamp(sqlc.arg(expires_at_unix)::bigint) > clock_timestamp();
+
 -- name: FrameAuthKeyByID :one
 WITH permanent AS (
     SELECT ak.id AS key_id,

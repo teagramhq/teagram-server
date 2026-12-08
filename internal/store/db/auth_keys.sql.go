@@ -186,6 +186,32 @@ func (q *Queries) BindAuthKeyUserWithMetadata(ctx context.Context, arg BindAuthK
 	return result.RowsAffected(), nil
 }
 
+const bindTemporaryAuthKey = `-- name: BindTemporaryAuthKey :execrows
+UPDATE temporary_auth_keys
+SET permanent_auth_key_id = $1,
+    expires_at = LEAST(expires_at, to_timestamp($2::bigint))
+WHERE id = $3
+  AND permanent_auth_key_id IS NULL
+  AND expires_at > clock_timestamp()
+  AND to_timestamp($2::bigint) > clock_timestamp()
+`
+
+type BindTemporaryAuthKeyParams struct {
+	PermanentAuthKeyID *int64
+	ExpiresAtUnix      int64
+	ID                 int64
+}
+
+// One conditional write: an unbound, unexpired temporary key takes the permanent
+// key and never outlives its stored expiry.
+func (q *Queries) BindTemporaryAuthKey(ctx context.Context, arg BindTemporaryAuthKeyParams) (int64, error) {
+	result, err := q.db.Exec(ctx, bindTemporaryAuthKey, arg.PermanentAuthKeyID, arg.ExpiresAtUnix, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const clearExpiredPendingUser = `-- name: ClearExpiredPendingUser :execrows
 UPDATE auth_keys
 SET pending_user_id = NULL, pending_started_at = NULL
@@ -406,6 +432,21 @@ func (q *Queries) PendingLoginByID(ctx context.Context, arg PendingLoginByIDPara
 	var i PendingLoginByIDRow
 	err := row.Scan(&i.PendingUserID, &i.PendingStartedAt, &i.Active)
 	return i, err
+}
+
+const permanentAuthKeyValue = `-- name: PermanentAuthKeyValue :one
+SELECT key_value
+FROM auth_keys
+WHERE id = $1
+`
+
+// Loads only permanent rows: a temporary key ID never verifies a bind as its
+// own permanent key.
+func (q *Queries) PermanentAuthKeyValue(ctx context.Context, id int64) ([]byte, error) {
+	row := q.db.QueryRow(ctx, permanentAuthKeyValue, id)
+	var key_value []byte
+	err := row.Scan(&key_value)
+	return key_value, err
 }
 
 const promotePendingUser = `-- name: PromotePendingUser :execrows
@@ -687,6 +728,19 @@ func (q *Queries) SweepNeverBoundAuthKeyBatch(ctx context.Context, arg SweepNeve
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const temporaryAuthKeyPermanentLink = `-- name: TemporaryAuthKeyPermanentLink :one
+SELECT permanent_auth_key_id
+FROM temporary_auth_keys
+WHERE id = $1
+`
+
+func (q *Queries) TemporaryAuthKeyPermanentLink(ctx context.Context, id int64) (*int64, error) {
+	row := q.db.QueryRow(ctx, temporaryAuthKeyPermanentLink, id)
+	var permanent_auth_key_id *int64
+	err := row.Scan(&permanent_auth_key_id)
+	return permanent_auth_key_id, err
 }
 
 const touchAuthKey = `-- name: TouchAuthKey :exec

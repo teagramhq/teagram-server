@@ -1,0 +1,111 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"testing"
+	"time"
+
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+)
+
+func TestBindTemporaryAuthKeyIsOneConditionalWrite(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	user, err := s.CreateUser(ctx, "+15551234570")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	const permanentID int64 = 0x0a0b0c0d0e0f1011
+	const temporaryID int64 = 0x0b0c0d0e0f101112
+	const otherTemporaryID int64 = 0x0c0d0e0f10111213
+	const shortLivedID int64 = 0x0d0e0f1011121314
+	const unknownID int64 = 0x0e0f101112131415
+	permanentValue := bytes.Repeat([]byte{0x3c}, 256)
+	temporaryValue := bytes.Repeat([]byte{0xc3}, 256)
+	if err := s.SaveAuthKey(ctx, permanentID, permanentValue); err != nil {
+		t.Fatalf("save permanent key: %v", err)
+	}
+	if err := s.BindAuthKeyUser(ctx, permanentID, user.ID); err != nil {
+		t.Fatalf("bind permanent key: %v", err)
+	}
+	for _, id := range []int64{temporaryID, otherTemporaryID} {
+		if err := s.SaveTemporaryAuthKey(ctx, id, temporaryValue, 3600); err != nil {
+			t.Fatalf("save temporary key %d: %v", id, err)
+		}
+	}
+	// A one-second lifetime lets the test observe the expiry cap with a bind
+	// that asks for a much later expiry.
+	if err := s.SaveTemporaryAuthKey(ctx, shortLivedID, temporaryValue, 1); err != nil {
+		t.Fatalf("save short-lived temporary key: %v", err)
+	}
+
+	value, ok, err := s.PermanentAuthKey(ctx, permanentID)
+	if err != nil || !ok {
+		t.Fatalf("permanent auth key: ok=%v err=%v", ok, err)
+	}
+	if !bytes.Equal(value, permanentValue) {
+		t.Fatal("permanent auth key material changed")
+	}
+	if _, ok, err := s.PermanentAuthKey(ctx, temporaryID); err != nil || ok {
+		t.Fatalf("permanent lookup of a temporary key: ok=%v err=%v, want miss", ok, err)
+	}
+	if exists, _, err := s.TemporaryAuthKeyBound(ctx, unknownID); err != nil || exists {
+		t.Fatalf("link of an unknown key: exists=%v err=%v, want absent", exists, err)
+	}
+
+	now := time.Now()
+	later := now.Add(2 * time.Hour).Unix()
+	soon := now.Add(2 * time.Second).Unix()
+
+	if bound, err := s.BindTemporaryAuthKey(ctx, temporaryID, permanentID, later); err != nil || !bound {
+		t.Fatalf("bind with later expiry: bound=%v err=%v", bound, err)
+	}
+	resolved, ok, err := s.FrameAuthKeyByID(ctx, temporaryID, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("resolve bound temporary key: ok=%v err=%v", ok, err)
+	}
+	if resolved.AuthorizationID != permanentID || resolved.UserID != user.ID || !resolved.Temporary {
+		t.Fatalf("bound temporary identity = %+v, want permanent %d for user %d", resolved, permanentID, user.ID)
+	}
+	if bound, err := s.BindTemporaryAuthKey(ctx, temporaryID, permanentID, soon); err != nil || bound {
+		t.Fatalf("second bind of a bound key: bound=%v err=%v, want no write", bound, err)
+	}
+	if exists, bound, err := s.TemporaryAuthKeyBound(ctx, temporaryID); err != nil || !exists || !bound {
+		t.Fatalf("link after bind: exists=%v bound=%v err=%v", exists, bound, err)
+	}
+
+	if bound, err := s.BindTemporaryAuthKey(ctx, shortLivedID, permanentID, later); err != nil || !bound {
+		t.Fatalf("bind of a one-second key with a later expiry: bound=%v err=%v", bound, err)
+	}
+	if bound, err := s.BindTemporaryAuthKey(ctx, otherTemporaryID, permanentID, soon); err != nil || !bound {
+		t.Fatalf("bind with an earlier expiry: bound=%v err=%v", bound, err)
+	}
+
+	past := now.Add(-time.Minute).Unix()
+	if bound, err := s.BindTemporaryAuthKey(ctx, otherTemporaryID+1, permanentID, later); err != nil || bound {
+		t.Fatalf("bind of an unknown key: bound=%v err=%v, want no write", bound, err)
+	}
+	if bound, err := s.BindTemporaryAuthKey(ctx, unknownID, permanentID, past); err != nil || bound {
+		t.Fatalf("bind with expires_at in the past: bound=%v err=%v, want no write", bound, err)
+	}
+
+	// Both bounds were capped at or before soon, and the one-second key was
+	// capped at its own lifetime. After the wait, each lookup misses.
+	time.Sleep(time.Until(time.Unix(soon, 0)) + 2*time.Second)
+	for _, id := range []int64{otherTemporaryID, shortLivedID} {
+		if _, ok, err := s.FrameAuthKeyByID(ctx, id, time.Minute); err != nil || ok {
+			t.Fatalf("temporary key %d after its capped expiry: ok=%v err=%v, want expired", id, ok, err)
+		}
+	}
+}

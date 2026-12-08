@@ -1,6 +1,8 @@
 package api
 
 import (
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/mtproto"
@@ -9,7 +11,10 @@ import (
 // temporaryPreAuthAllowList contains methods that do not establish or use an
 // account authorization. Temporary keys can use configuration and language
 // discovery, begin a sign-in code request, and check username availability.
+// auth.bindTempAuthKey is allowed on an unbound temporary key because binding
+// is what gives that key an authorization; its handler verifies the bind.
 var temporaryPreAuthAllowList = map[uint32]bool{
+	tg.AuthBindTempAuthKeyRequestTypeID:      true,
 	tg.HelpGetConfigRequestTypeID:            true,
 	tg.HelpGetAppConfigRequestTypeID:         true,
 	tg.HelpGetTimezonesListRequestTypeID:     true,
@@ -24,8 +29,15 @@ var temporaryPreAuthAllowList = map[uint32]bool{
 	tg.AccountCheckUsernameRequestTypeID:     true,
 }
 
+// temporaryKeyUnbound reports a frame on a temporary key that no permanent key
+// has bound yet. Such a key has no authorization, so only pre-auth methods run.
+// A bound temporary key is its permanent key and follows that key's rules.
+func temporaryKeyUnbound(req *mtproto.Request) bool {
+	return req != nil && req.TemporaryAuthKey && !req.TemporaryAuthKeyBound
+}
+
 func temporaryAuthKeyBlocked(id uint32, req *mtproto.Request) bool {
-	return req != nil && req.TemporaryAuthKey && req.UserID == 0 && !temporaryPreAuthAllowList[id]
+	return temporaryKeyUnbound(req) && !temporaryPreAuthAllowList[id]
 }
 
 // temporaryAuthKeyGate runs after invoke wrappers are peeled, so its decision
@@ -33,7 +45,7 @@ func temporaryAuthKeyBlocked(id uint32, req *mtproto.Request) bool {
 // invokeWithLayer or initConnection.
 func temporaryAuthKeyGate(next mtproto.Handler) mtproto.Handler {
 	return mtproto.HandlerFunc(func(c *mtproto.Conn, req *mtproto.Request) error {
-		if req != nil && req.TemporaryAuthKey && req.UserID == 0 {
+		if temporaryKeyUnbound(req) {
 			body := req.BodyBuffer()
 			if body == nil {
 				if c == nil {
@@ -51,4 +63,57 @@ func temporaryAuthKeyGate(next mtproto.Handler) mtproto.Handler {
 		}
 		return next.OnMessage(c, req)
 	})
+}
+
+// handleBindTempAuthKey binds the temporary key this frame arrived on to the
+// permanent key named in the request. The encrypted message is verified with
+// that permanent key, and the bind is one conditional write that succeeds only
+// for an unbound, unexpired temporary key.
+func (h *handlers) handleBindTempAuthKey(c *mtproto.Conn, r *mtproto.Request) (bin.Encoder, error) {
+	if !r.TemporaryAuthKey {
+		return nil, errEncryptedMessageInvalid
+	}
+	var req tg.AuthBindTempAuthKeyRequest
+	if err := req.Decode(r.BodyBuffer()); err != nil {
+		return nil, errEncryptedMessageInvalid
+	}
+	tempID := c.CipherAuthKeyID()
+	permValue, found, err := h.store.PermanentAuthKey(r.Ctx, req.PermAuthKeyID)
+	if err != nil {
+		h.log.Error("bind temporary auth key: load permanent key", "err", err)
+		return nil, errInternal
+	}
+	if !found {
+		return nil, errEncryptedMessageInvalid
+	}
+	var permKey crypto.Key
+	copy(permKey[:], permValue)
+	want := mtproto.TempAuthKeyBind{
+		MsgID:         r.MsgID,
+		Nonce:         req.Nonce,
+		TempAuthKeyID: tempID,
+		PermAuthKeyID: req.PermAuthKeyID,
+		TempSessionID: r.SessionID,
+		ExpiresAt:     req.ExpiresAt,
+	}
+	if err := mtproto.VerifyTempAuthKeyBind(permKey.WithID(), req.EncryptedMessage, want); err != nil {
+		return nil, errEncryptedMessageInvalid
+	}
+	bound, err := h.store.BindTemporaryAuthKey(r.Ctx, tempID, req.PermAuthKeyID, int64(req.ExpiresAt))
+	if err != nil {
+		h.log.Error("bind temporary auth key: write binding", "err", err)
+		return nil, errInternal
+	}
+	if bound {
+		return &tg.BoolTrue{}, nil
+	}
+	exists, alreadyBound, err := h.store.TemporaryAuthKeyBound(r.Ctx, tempID)
+	if err != nil {
+		h.log.Error("bind temporary auth key: read binding", "err", err)
+		return nil, errInternal
+	}
+	if exists && alreadyBound {
+		return nil, errTempAuthKeyAlreadyBound
+	}
+	return nil, errEncryptedMessageInvalid
 }

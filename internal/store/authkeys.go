@@ -173,6 +173,54 @@ func (s *Store) SaveTemporaryAuthKey(ctx context.Context, id int64, value []byte
 	return nil
 }
 
+// PermanentAuthKey returns the stored key value of permanent key id. Temporary
+// key IDs never match, so a temporary key cannot stand in for its permanent key
+// in a bind. ok is false when no permanent row exists.
+func (s *Store) PermanentAuthKey(ctx context.Context, id int64) (value []byte, ok bool, err error) {
+	sealed, err := s.q.PermanentAuthKeyValue(ctx, id)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, false, nil
+	case err != nil:
+		return nil, false, fmt.Errorf("load permanent auth key: %w", err)
+	}
+	value, err = s.cipher.Open(sealed)
+	if err != nil {
+		return nil, false, fmt.Errorf("decrypt permanent auth key %d: %w", id, err)
+	}
+	if len(value) != len(crypto.Key{}) {
+		return nil, false, fmt.Errorf("permanent auth key %d: stored value is %d bytes, want %d", id, len(value), len(crypto.Key{}))
+	}
+	return value, true, nil
+}
+
+// BindTemporaryAuthKey binds temporary key id to permanent key permanentID. The
+// stored expiry becomes the earlier of itself and expiresAtUnix, so a bind never
+// extends a key's life. The write succeeds only for an unbound temporary key
+// that has not expired, and reports false otherwise without writing.
+func (s *Store) BindTemporaryAuthKey(ctx context.Context, id, permanentID, expiresAtUnix int64) (bool, error) {
+	rows, err := s.q.BindTemporaryAuthKey(ctx, db.BindTemporaryAuthKeyParams{
+		ID: id, PermanentAuthKeyID: &permanentID, ExpiresAtUnix: expiresAtUnix,
+	})
+	if err != nil {
+		return false, fmt.Errorf("bind temporary auth key: %w", err)
+	}
+	return rows == 1, nil
+}
+
+// TemporaryAuthKeyBound reports whether temporary key id exists and, when it
+// does, whether a permanent key is already bound to it.
+func (s *Store) TemporaryAuthKeyBound(ctx context.Context, id int64) (exists, bound bool, err error) {
+	link, err := s.q.TemporaryAuthKeyPermanentLink(ctx, id)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return false, false, nil
+	case err != nil:
+		return false, false, fmt.Errorf("load temporary auth key link: %w", err)
+	}
+	return true, link != nil, nil
+}
+
 // ValidateAuthKeyEncryption checks whether the configured encryption key can
 // open one stored auth key. It reports hasKeys=false for an empty database,
 // which is the explicit first-bootstrap case.

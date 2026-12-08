@@ -32,6 +32,10 @@ type Request struct {
 	// TemporaryAuthKey reports that the frame was encrypted with a temporary
 	// key, independently of the resolved authorization identity.
 	TemporaryAuthKey bool
+	// TemporaryAuthKeyBound reports that the frame's temporary key is bound to a
+	// permanent key, so its authorization is that permanent key's. An unbound
+	// temporary key has no authorization of its own.
+	TemporaryAuthKeyBound bool
 	// ClientAddr is the peer address of the connection this request arrived on,
 	// read off the socket at accept. It is the only address the server has, and
 	// it is never derived from anything the client sends: MTProto carries no

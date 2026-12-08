@@ -487,6 +487,7 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 	register(d, tg.AccountUpdateUsernameRequestTypeID, h.handleUpdateUsername)
 	register(d, tg.AccountUpdateProfileRequestTypeID, h.handleUpdateProfile)
 	registerWithConn(d, tg.AuthCheckPasswordRequestTypeID, h.handleCheckPasswordWithConn)
+	registerWithConn(d, tg.AuthBindTempAuthKeyRequestTypeID, h.handleBindTempAuthKey)
 	register(d, tg.AuthRequestPasswordRecoveryRequestTypeID, h.handleRequestPasswordRecovery)
 	register(d, tg.AuthCheckRecoveryPasswordRequestTypeID, h.handleRecoveryCodeInvalid)
 	register(d, tg.AuthRecoverPasswordRequestTypeID, h.handleRecoveryCodeInvalid)

@@ -339,6 +339,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		UserID:                userID,
 		Provisional:           provisional,
 		TemporaryAuthKey:      c.temporaryKey.Load(),
+		TemporaryAuthKeyBound: c.temporaryKey.Load() && c.AuthKeyID() != c.CipherAuthKeyID(),
 		ClientAddr:            clientAddr,
 		RateLimitListener:     slot.rateLimitListener(),
 		conn:                  c,

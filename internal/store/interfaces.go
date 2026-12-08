@@ -101,6 +101,7 @@ type Querier interface {
 	BasicUnreadCountForOwner(ctx context.Context, ownerID int64) (int64, error)
 	BindAuthKeyUser(ctx context.Context, arg db.BindAuthKeyUserParams) (int64, error)
 	BindAuthKeyUserWithMetadata(ctx context.Context, arg db.BindAuthKeyUserWithMetadataParams) (int64, error)
+	BindTemporaryAuthKey(ctx context.Context, arg db.BindTemporaryAuthKeyParams) (int64, error)
 	BlobInventoryReferences(ctx context.Context) ([]db.BlobInventoryReferencesRow, error)
 	BlockedUsers(ctx context.Context, arg db.BlockedUsersParams) ([]db.BlockedUsersRow, error)
 	BotHasStartedPrivateChat(ctx context.Context, arg db.BotHasStartedPrivateChatParams) (bool, error)
@@ -590,6 +591,7 @@ type Querier interface {
 	PeerDialogsForOwner(ctx context.Context, arg db.PeerDialogsForOwnerParams) ([]db.Dialog, error)
 	PeerSettingsBarDismissed(ctx context.Context, arg db.PeerSettingsBarDismissedParams) (bool, error)
 	PendingLoginByID(ctx context.Context, arg db.PendingLoginByIDParams) (db.PendingLoginByIDRow, error)
+	PermanentAuthKeyValue(ctx context.Context, id int64) ([]byte, error)
 	PhotoDerivativeChunkForDownload(ctx context.Context, arg db.PhotoDerivativeChunkForDownloadParams) ([]byte, error)
 	PhotoDerivativeForDownload(ctx context.Context, arg db.PhotoDerivativeForDownloadParams) (db.PhotoDerivativeForDownloadRow, error)
 	PhotoDerivativesByFileIDs(ctx context.Context, ids []int64) ([]db.PhotoDerivativesByFileIDsRow, error)
@@ -722,6 +724,7 @@ type Querier interface {
 	TouchAuthKey(ctx context.Context, arg db.TouchAuthKeyParams) error
 	TouchAuthKeyWithIP(ctx context.Context, arg db.TouchAuthKeyWithIPParams) error
 	TouchBoundAuthKey(ctx context.Context, arg db.TouchBoundAuthKeyParams) (int64, error)
+	TemporaryAuthKeyPermanentLink(ctx context.Context, id int64) (*int64, error)
 	TrimSavedGIFs(ctx context.Context, arg db.TrimSavedGIFsParams) (int64, error)
 	TryConsumePublicSendCodeIPCall(ctx context.Context, arg db.TryConsumePublicSendCodeIPCallParams) (db.TryConsumePublicSendCodeIPCallRow, error)
 	TryConsumeRateLimit(ctx context.Context, arg db.TryConsumeRateLimitParams) (db.TryConsumeRateLimitRow, error)
