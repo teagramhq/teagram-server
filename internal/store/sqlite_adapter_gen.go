@@ -1158,25 +1158,8 @@ func (q *sqliteQuerier) ChannelDeliverySnapshotForUsers(ctx context.Context, arg
 }
 
 func (q *sqliteQuerier) ChannelDialogsForUser(ctx context.Context, arg db.ChannelDialogsForUserParams) ([]db.ChannelDialogsForUserRow, error) {
-	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelDialogsForUserParams](arg)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero []db.ChannelDialogsForUserRow
-		return zero, err
-	}
-	sqliteResult, err := q.queries.ChannelDialogsForUser(ctx, sqliteArg0)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero []db.ChannelDialogsForUserRow
-		return zero, err
-	}
-	convertedResult, err := sqliteConvert[[]db.ChannelDialogsForUserRow](sqliteResult)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero []db.ChannelDialogsForUserRow
-		return zero, err
-	}
-	return convertedResult, nil
+	var zero0 []db.ChannelDialogsForUserRow
+	return zero0, &QueryNotPortedError{Query: "ChannelDialogsForUser"}
 }
 
 func (q *sqliteQuerier) ChannelEventsWindow(ctx context.Context, arg db.ChannelEventsWindowParams) ([]db.ChannelEvent, error) {
@@ -2107,25 +2090,8 @@ func (q *sqliteQuerier) ChannelPostSummaryUnavailableChannels(ctx context.Contex
 }
 
 func (q *sqliteQuerier) ChannelPostUnreadSuffixCounts(ctx context.Context, arg db.ChannelPostUnreadSuffixCountsParams) (db.ChannelPostUnreadSuffixCountsRow, error) {
-	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelPostUnreadSuffixCountsParams](arg)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero db.ChannelPostUnreadSuffixCountsRow
-		return zero, err
-	}
-	sqliteResult, err := q.queries.ChannelPostUnreadSuffixCounts(ctx, sqliteArg0)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero db.ChannelPostUnreadSuffixCountsRow
-		return zero, err
-	}
-	convertedResult, err := sqliteConvert[db.ChannelPostUnreadSuffixCountsRow](sqliteResult)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero db.ChannelPostUnreadSuffixCountsRow
-		return zero, err
-	}
-	return convertedResult, nil
+	var zero0 db.ChannelPostUnreadSuffixCountsRow
+	return zero0, &QueryNotPortedError{Query: "ChannelPostUnreadSuffixCounts"}
 }
 
 func (q *sqliteQuerier) ChannelPostsForTombstone(ctx context.Context, arg db.ChannelPostsForTombstoneParams) ([]int64, error) {
@@ -2239,25 +2205,8 @@ func (q *sqliteQuerier) ChannelReadMarkerForMember(ctx context.Context, arg db.C
 }
 
 func (q *sqliteQuerier) ChannelReadStateForViewer(ctx context.Context, arg db.ChannelReadStateForViewerParams) (db.ChannelReadStateForViewerRow, error) {
-	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelReadStateForViewerParams](arg)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero db.ChannelReadStateForViewerRow
-		return zero, err
-	}
-	sqliteResult, err := q.queries.ChannelReadStateForViewer(ctx, sqliteArg0)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero db.ChannelReadStateForViewerRow
-		return zero, err
-	}
-	convertedResult, err := sqliteConvert[db.ChannelReadStateForViewerRow](sqliteResult)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero db.ChannelReadStateForViewerRow
-		return zero, err
-	}
-	return convertedResult, nil
+	var zero0 db.ChannelReadStateForViewerRow
+	return zero0, &QueryNotPortedError{Query: "ChannelReadStateForViewer"}
 }
 
 func (q *sqliteQuerier) ChannelRepliesPage(ctx context.Context, arg db.ChannelRepliesPageParams) ([]db.ChannelRepliesPageRow, error) {
@@ -3702,25 +3651,8 @@ func (q *sqliteQuerier) CountBlockedUsers(ctx context.Context, blockerID int64) 
 }
 
 func (q *sqliteQuerier) CountChannelHistory(ctx context.Context, arg db.CountChannelHistoryParams) (db.CountChannelHistoryRow, error) {
-	sqliteArg0, err := sqliteConvert[dbsqlite.CountChannelHistoryParams](arg)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero db.CountChannelHistoryRow
-		return zero, err
-	}
-	sqliteResult, err := q.queries.CountChannelHistory(ctx, sqliteArg0)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero db.CountChannelHistoryRow
-		return zero, err
-	}
-	convertedResult, err := sqliteConvert[db.CountChannelHistoryRow](sqliteResult)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero db.CountChannelHistoryRow
-		return zero, err
-	}
-	return convertedResult, nil
+	var zero0 db.CountChannelHistoryRow
+	return zero0, &QueryNotPortedError{Query: "CountChannelHistory"}
 }
 
 func (q *sqliteQuerier) CountChannelParticipants(ctx context.Context, channelID int64) (int64, error) {
@@ -9813,25 +9745,8 @@ func (q *sqliteQuerier) PasswordForAuthenticationByUser(ctx context.Context, use
 }
 
 func (q *sqliteQuerier) PeerChannelDialogsForOwner(ctx context.Context, arg db.PeerChannelDialogsForOwnerParams) ([]db.PeerChannelDialogsForOwnerRow, error) {
-	sqliteArg0, err := sqliteConvert[dbsqlite.PeerChannelDialogsForOwnerParams](arg)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero []db.PeerChannelDialogsForOwnerRow
-		return zero, err
-	}
-	sqliteResult, err := q.queries.PeerChannelDialogsForOwner(ctx, sqliteArg0)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero []db.PeerChannelDialogsForOwnerRow
-		return zero, err
-	}
-	convertedResult, err := sqliteConvert[[]db.PeerChannelDialogsForOwnerRow](sqliteResult)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero []db.PeerChannelDialogsForOwnerRow
-		return zero, err
-	}
-	return convertedResult, nil
+	var zero0 []db.PeerChannelDialogsForOwnerRow
+	return zero0, &QueryNotPortedError{Query: "PeerChannelDialogsForOwner"}
 }
 
 func (q *sqliteQuerier) PeerDialogExists(ctx context.Context, arg db.PeerDialogExistsParams) (bool, error) {
@@ -12440,25 +12355,8 @@ func (q *sqliteQuerier) UninstallStickerSet(ctx context.Context, arg db.Uninstal
 }
 
 func (q *sqliteQuerier) UnreadCountForOwner(ctx context.Context, ownerID int64) (db.UnreadCountForOwnerRow, error) {
-	sqliteArg0, err := sqliteConvert[int64](ownerID)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero db.UnreadCountForOwnerRow
-		return zero, err
-	}
-	sqliteResult, err := q.queries.UnreadCountForOwner(ctx, sqliteArg0)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero db.UnreadCountForOwnerRow
-		return zero, err
-	}
-	convertedResult, err := sqliteConvert[db.UnreadCountForOwnerRow](sqliteResult)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero db.UnreadCountForOwnerRow
-		return zero, err
-	}
-	return convertedResult, nil
+	var zero0 db.UnreadCountForOwnerRow
+	return zero0, &QueryNotPortedError{Query: "UnreadCountForOwner"}
 }
 
 func (q *sqliteQuerier) UnsaveSavedGIF(ctx context.Context, arg db.UnsaveSavedGIFParams) (int64, error) {

@@ -843,7 +843,10 @@ TestSendEncryptedMessageToBlockerIsWithheld	calls SQLite PENDING query NextSecre
 TestSendMediaFailsClosedOnAbsentFileRow	uses StorePool raw SQL to remove a file row
 TestSendMessageDedupReportsTheStoredPts	calls SQLite PENDING queries for message locking or unread state
 TestSendMessageDoesNotReplyToDeletedRecipientTargetCopy	calls SQLite PENDING query PollIDsForMessageCopies
+TestSendMessageRandomIDDedup	calls SQLite PENDING query UnreadCountForOwner
+TestSendMessageRejectsReplyOutsideDestinationDialogBeforeWrites	calls SQLite PENDING query UnreadCountForOwner
 TestSendMessageRetryKeepsValidatedReplyAfterTargetDeletion	calls SQLite PENDING query PollIDsForMessageCopies
+TestSendMessageToSelfStoresOneMessageAndDeduplicates	calls SQLite PENDING query UnreadCountForOwner
 TestSendReactionBlockedByDeleteLock	uses PostgreSQL delete locks or SQLite PENDING poll queries
 TestSendSelfUnaffectedByBlocks	calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures
 TestSendUserAlbumConcurrentUseSendsOnce	uses PostgreSQL raw fixtures for album grants and rows

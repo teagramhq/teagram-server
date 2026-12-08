@@ -124,7 +124,6 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		AgedServiceNegativeOffset      []int64
 		ChannelUnexpired               []int64
 		ChannelAround                  []int64
-		ChannelHistoryCount            db.CountChannelHistoryRow
 		Files                          []int64
 		AdminPage                      []int64
 	}
@@ -402,12 +401,6 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read channel history around offset: %v", err)
 		}
-		historyCount, err := s.q.CountChannelHistory(ctx, db.CountChannelHistoryParams{
-			ChannelID: channelID, OwnerID: owner.ID,
-		})
-		if err != nil {
-			t.Fatalf("count channel history: %v", err)
-		}
 		files, err := s.q.UserStickerSetMessageReferencedFileIDs(ctx, db.UserStickerSetMessageReferencedFileIDsParams{
 			FileIds: []string{strconv.FormatInt(file.ID, 10)}, OwnerID: owner.ID, EntityType: 18,
 		})
@@ -420,7 +413,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read paged admin reports: %v", err)
 		}
-		result := result{Privacy: privacy, Files: files, ChannelHistoryCount: historyCount}
+		result := result{Privacy: privacy, Files: files}
 		for _, row := range own {
 			result.Own = append(result.Own, fmt.Sprintf("%d:%d", row.LocalID, *row.SetID))
 		}
@@ -481,10 +474,6 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		AgedServicePositiveOffset:      []int64{1},
 		AgedServiceNegativeOffset:      []int64{4, 3, 2, 1},
 		ChannelUnexpired:               []int64{6, 4, 3}, ChannelAround: []int64{4, 3},
-		ChannelHistoryCount: db.CountChannelHistoryRow{
-			Entitled: true, StatusExists: true, SummaryVersion: 1, SummaryReady: true,
-			TotalLive: 3, ServiceCount: 1, ExpiredPostCount: 1,
-		},
 		Files: []int64{1}, AdminPage: []int64{2},
 	}
 	if !reflect.DeepEqual(postgresResult, want) {

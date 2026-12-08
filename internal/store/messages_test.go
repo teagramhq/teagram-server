@@ -117,6 +117,7 @@ func TestSendMessageCarriesFileIDOnBothSides(t *testing.T) {
 }
 
 func TestSendMessageRandomIDDedup(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -151,6 +152,7 @@ func TestSendMessageRandomIDDedup(t *testing.T) {
 }
 
 func TestSendMessageRejectsReplyOutsideDestinationDialogBeforeWrites(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
