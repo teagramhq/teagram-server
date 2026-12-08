@@ -236,7 +236,9 @@ Successful main CI publishes
 runner joined to the tailnet, tagged with the tested commit SHA. The registry
 requires no login. The SHA tag is only for registry organization: deploys use
 the image digest recorded as an artifact on the successful main CI run, never a
-tag lookup.
+tag lookup. The CI publisher's OAuth credentials, `ci-deploy` tailnet access,
+registry write authority, and residual risks are documented in the
+[demo image publishing threat model](image-publishing-threat-model.md).
 
 For the first cutover from GHCR, set Lima's bootstrap reference to the new
 tailnet registry digest before running its preflight. A failed rollout can
