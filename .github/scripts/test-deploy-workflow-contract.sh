@@ -147,7 +147,7 @@ check_ci_contract() {
     ci_fail 'the deploy workflow contracts must use the bounded check runner'
   grep -Fq 'readonly WORKER_COUNT=5' .github/scripts/run-deploy-workflow-checks.sh ||
     ci_fail 'the deploy workflow contract worker count must remain fixed at five'
-  [[ "$(.github/scripts/run-deploy-workflow-checks.sh --check-groups)" == '5 workers cover all 37 deploy workflow checks exactly once' ]] ||
+  [[ "$(.github/scripts/run-deploy-workflow-checks.sh --check-groups)" == '5 workers cover all 38 deploy workflow checks exactly once' ]] ||
     ci_fail 'every deploy workflow check must be assigned to exactly one fixed worker'
   [[ "$(ci_query '.jobs.ci.needs | to_entries[] | select(.value == "check-deploy-workflow") | .key')" == '19' ]] ||
     ci_fail 'the deploy workflow check must remain in its existing position in ci.needs'
