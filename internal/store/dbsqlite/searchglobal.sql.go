@@ -175,3 +175,218 @@ func (q *Queries) OwnedMessagesByLocalIDs(ctx context.Context, arg OwnedMessages
 	}
 	return items, nil
 }
+
+const searchGlobalPage = `-- name: SearchGlobalPage :many
+WITH query_terms AS (
+    SELECT CAST(value AS TEXT) AS lexeme
+    FROM json_each(sqlite_search_terms_json(?3))
+), owned_anchor AS (
+    SELECT q.lexeme
+    FROM query_terms AS q
+    ORDER BY EXISTS (
+        SELECT 1 FROM _sqlite_message_search_postings AS probe INDEXED BY _sqlite_message_search_postings_owner_lexeme_idx
+        WHERE probe.owner_id = ?2
+          AND probe.lexeme = q.lexeme
+    ), q.lexeme
+    LIMIT 1
+), owned_candidates AS (
+    SELECT p.owner_id, p.local_id
+    FROM owned_anchor AS anchor
+    CROSS JOIN _sqlite_message_search_postings AS p INDEXED BY _sqlite_message_search_postings_owner_lexeme_idx
+    WHERE p.owner_id = ?2
+      AND p.lexeme = anchor.lexeme
+      AND (
+          SELECT COUNT(*)
+          FROM query_terms AS q
+          WHERE EXISTS (
+              SELECT 1 FROM _sqlite_message_search_postings AS matched
+              WHERE matched.owner_id = p.owner_id
+                AND matched.local_id = p.local_id
+                AND matched.lexeme = q.lexeme
+          )
+      ) = (SELECT COUNT(*) FROM query_terms)
+), channel_anchors AS (
+    SELECT DISTINCT CAST(scope.value AS INTEGER) AS channel_id,
+           (
+               SELECT q.lexeme
+               FROM query_terms AS q
+               ORDER BY EXISTS (
+                   SELECT 1 FROM _sqlite_channel_message_search_postings AS probe INDEXED BY _sqlite_channel_message_search_postings_channel_lexeme_idx
+                   WHERE probe.channel_id = CAST(scope.value AS INTEGER)
+                     AND probe.lexeme = q.lexeme
+               ), q.lexeme
+               LIMIT 1
+           ) AS lexeme
+    FROM json_each(?10) AS scope
+    WHERE EXISTS (SELECT 1 FROM query_terms)
+), channel_candidates AS (
+    SELECT p.channel_id, p.local_id
+    FROM channel_anchors AS anchor
+    CROSS JOIN _sqlite_channel_message_search_postings AS p INDEXED BY _sqlite_channel_message_search_postings_channel_lexeme_idx
+    WHERE p.channel_id = anchor.channel_id
+      AND p.lexeme = anchor.lexeme
+      AND (
+          SELECT COUNT(*)
+          FROM query_terms AS q
+          WHERE EXISTS (
+              SELECT 1 FROM _sqlite_channel_message_search_postings AS matched
+              WHERE matched.channel_id = p.channel_id
+                AND matched.local_id = p.local_id
+                AND matched.lexeme = q.lexeme
+          )
+      ) = (SELECT COUNT(*) FROM query_terms)
+), owned AS (
+    SELECT m.date AS date,
+           m.peer_type AS peer_type,
+           m.peer_id AS peer_id,
+           m.local_id AS msg_id
+    FROM owned_candidates AS candidate
+    JOIN messages AS m
+      ON m.owner_id = candidate.owner_id
+     AND m.local_id = candidate.local_id
+    WHERE m.owner_id = ?2
+      AND m.peer_type IN (1, 2)
+      AND m.deleted = false
+      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+      AND (?4 = false
+           OR m.date < ?5
+           OR (m.date <= ?6
+               AND (m.peer_type, m.peer_id, m.local_id)
+                   < (?7, ?8, ?9)))
+    ORDER BY m.date DESC, m.peer_type DESC, m.peer_id DESC, m.local_id DESC
+    LIMIT ?1
+), posts AS (
+    SELECT cm.date AS date,
+           3 AS peer_type,
+           cm.channel_id AS peer_id,
+           cm.local_id AS msg_id
+    FROM channel_candidates AS candidate
+    JOIN channel_messages AS cm
+      ON cm.channel_id = candidate.channel_id
+     AND cm.local_id = candidate.local_id
+    WHERE cm.channel_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?10))
+      AND cm.deleted = false
+      AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+      AND cm.action_type = 0
+      AND EXISTS (
+          SELECT 1 FROM channel_participants cp
+          WHERE cp.channel_id = cm.channel_id
+            AND cp.user_id = ?2
+            AND cm.local_id > cp.available_min_id
+            AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+      )
+      AND (?4 = false
+           OR cm.date < ?5
+           OR (cm.date <= ?6
+               AND (3, cm.channel_id, cm.local_id)
+                   < (?7, ?8, ?9)))
+    ORDER BY cm.date DESC, peer_type DESC, cm.channel_id DESC, cm.local_id DESC
+    LIMIT ?1
+)
+SELECT date, peer_type, peer_id, msg_id
+FROM (SELECT * FROM owned UNION ALL SELECT * FROM posts) hits
+ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
+LIMIT ?1;
+`
+
+type SearchGlobalPageParams struct {
+	Lim            int32
+	OwnerID        int64
+	Query          string
+	HasCursor      bool
+	TieLo          pgtype.Timestamptz
+	TieHi          pgtype.Timestamptz
+	OffsetPeerType int16
+	OffsetPeerID   int64
+	OffsetID       int64
+	ChannelIds     []int64
+}
+
+type SearchGlobalPageRow struct {
+	Date     pgtype.Timestamptz
+	PeerType int16
+	PeerID   int64
+	MsgID    int64
+}
+
+// SearchGlobalPage returns one ordered page of cross-dialog search keys: which
+// peer each hit belongs to, its id in that peer's id space, and its date. It
+// names rows rather than returning them because the two arms read tables with
+// different shapes; the callers hydrate each arm through its own query.
+//
+// The two arms are the two authorization predicates, and neither may be relaxed
+// to make the composition uniform. Owned rows (peer_type 1 = user, 2 = chat) are
+// filtered by owner_id: a chat keeps one copy per member, so ownership already
+// is the membership check. Channel posts keep one shared row per post, so they
+// carry the membership, ban and floor predicates explicitly in an EXISTS over
+// channel_participants — a plain join on membership would keep serving posts to
+// a banned or floored member.
+//
+// channel_ids is a scope, never the authorization. It carries the caller's own
+// unbanned channel ids, read separately off the index on channel_participants
+// (user_id), and exists so the planner cannot choose a plan that reads the whole
+// channel_messages table: with only the EXISTS to go on it may satisfy the
+// semi-join after the fact, and at a frequent term — plainto_tsquery('simple')
+// strips no stopwords, so the caller picks the frequency — that plan is a
+// parallel sequential scan of every post on the server. The EXISTS stays and
+// stays authoritative: a stale or wrong id list can only narrow this arm, never
+// widen it past the membership and floor the EXISTS re-checks in the same
+// statement.
+//
+// Ordering is newest-first by (date, peer, id), on the full stored timestamp
+// rather than on the whole second offset_rate carries. That is what keeps a page
+// sequence stable: a message arriving after the sequence started always has a
+// date past the cursor row's, so it can only surface at the newest end of a
+// fresh search, never slip in mid-sequence with a lower peer tuple in the same
+// second. peer_type and peer_id break ties across peers, whose local_id spaces
+// are not comparable, and local_id breaks the rest.
+//
+// The keyset arrives as a tie window rather than a single value: rows older than
+// tie_lo are strictly behind the cursor, rows within [tie_lo, tie_hi] are ties
+// broken by the peer tuple, rows past tie_hi are ahead of it. The caller sets
+// both ends to the cursor row's own timestamp when it can read that row, which
+// is the exact keyset; when the cursor names a row that does not exist it widens
+// the window to the whole second offset_rate names, which is all a made-up
+// cursor can be resolved to.
+//
+// Each arm carries a limit of its own, so at most 2 * lim rows reach the merge
+// and the hydration behind it. That bounds the reply and everything downstream
+// of this query. It does not bound the match: each arm still top-N sorts every
+// row its predicate matches, so the worst case is the caller's own corpus —
+// their messages, and the posts of the channels they belong to — and never the
+// whole server's.
+func (q *Queries) SearchGlobalPage(ctx context.Context, arg SearchGlobalPageParams) ([]SearchGlobalPageRow, error) {
+	rows, err := q.db.QueryContext(ctx, searchGlobalPage,
+		arg.Lim,
+		arg.OwnerID,
+		arg.Query,
+		arg.HasCursor,
+		arg.TieLo,
+		arg.TieHi,
+		arg.OffsetPeerType,
+		arg.OffsetPeerID,
+		arg.OffsetID,
+		arg.ChannelIds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SearchGlobalPageRow
+	for rows.Next() {
+		var i SearchGlobalPageRow
+		if err := rows.Scan(
+			&i.Date,
+			&i.PeerType,
+			&i.PeerID,
+			&i.MsgID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

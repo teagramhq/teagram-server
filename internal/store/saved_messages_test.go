@@ -91,7 +91,7 @@ func TestSendMessageToSelfStoresOneMessageAndDeduplicates(t *testing.T) {
 }
 
 func TestSelfMessageOperationsDoNotMirrorWithinOwner(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

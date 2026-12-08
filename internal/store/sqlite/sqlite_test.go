@@ -3870,6 +3870,776 @@ END;
 	}
 }
 
+func TestCustomEmojiReferenceMigrationBackfillsAndMaintainsIndexedReferences(t *testing.T) {
+	ctx := context.Background()
+	const migrationName = "20261207000001_custom_emoji_message_references.sql"
+	migrationSQL, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+migrationName)
+	if err != nil {
+		t.Fatalf("read custom emoji reference migration: %v", err)
+	}
+	schema := migration("20261206000001_schema.sql", `
+CREATE TABLE messages (
+	owner_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	deleted INTEGER NOT NULL DEFAULT 0,
+	expires_at INTEGER,
+	entities TEXT,
+	PRIMARY KEY (owner_id, local_id)
+);
+CREATE TABLE channel_messages (
+	channel_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	deleted INTEGER NOT NULL DEFAULT 0,
+	expires_at INTEGER,
+	entities TEXT,
+	PRIMARY KEY (channel_id, local_id)
+);
+CREATE TABLE polls (
+	id INTEGER PRIMARY KEY,
+	description_entities TEXT NOT NULL
+);
+CREATE TABLE poll_message_copies (
+	owner_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	poll_id INTEGER NOT NULL,
+	PRIMARY KEY (owner_id, local_id)
+);
+CREATE TABLE channel_poll_messages (
+	channel_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	poll_id INTEGER NOT NULL,
+	PRIMARY KEY (channel_id, local_id)
+);
+`)
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(schema))
+	if err != nil {
+		t.Fatalf("open pre-reference SQLite schema: %v", err)
+	}
+	seed := []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO messages(owner_id, local_id, entities) VALUES (1, 1, ?)`, []any{`{"version":1,"entities":[{"type":18,"argument":101}]}`}},
+		{`INSERT INTO channel_messages(channel_id, local_id, entities) VALUES (9, 1, ?)`, []any{`{"version":1,"entities":[{"type":18,"argument":201}]}`}},
+		{`INSERT INTO polls(id, description_entities) VALUES (1, ?)`, []any{`{"version":1,"entities":[{"type":18,"argument":301}]}`}},
+		{`INSERT INTO polls(id, description_entities) VALUES (2, ?)`, []any{`{"version":1,"entities":[{"type":18,"argument":401}]}`}},
+		{`INSERT INTO poll_message_copies(owner_id, local_id, poll_id) VALUES (1, 2, 1)`, nil},
+		{`INSERT INTO channel_poll_messages(channel_id, local_id, poll_id) VALUES (9, 2, 2)`, nil},
+		{`WITH RECURSIVE ids(id) AS (
+			SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 502
+		) INSERT INTO messages(owner_id, local_id, entities)
+		  SELECT 2, id, ? FROM ids`, []any{`{"version":1,"entities":[{"type":18,"argument":501}]}`}},
+	}
+	for _, statement := range seed {
+		if _, err := h.ExecContext(ctx, statement.query, statement.args...); err != nil {
+			t.Fatalf("seed pre-reference SQLite row: %v", err)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close pre-reference SQLite schema: %v", err)
+	}
+
+	allMigrations := migrationFS(schema, migration(migrationName, string(migrationSQL)))
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, allMigrations)
+	if err != nil {
+		t.Fatalf("apply custom emoji reference migration: %v", err)
+	}
+	defer closeTestDB(t, h)
+	for _, want := range []struct {
+		kind, scope, local, file int64
+	}{
+		{0, 1, 1, 101},
+		{1, 9, 1, 201},
+		{2, 1, 2, 301},
+		{3, 9, 2, 401},
+	} {
+		var count int
+		if err := h.QueryRowContext(ctx, `
+			SELECT count(*) FROM _sqlite_custom_emoji_message_references
+			WHERE source_kind = ? AND scope_id = ? AND local_id = ? AND file_id = ?`,
+			want.kind, want.scope, want.local, want.file).Scan(&count); err != nil {
+			t.Fatalf("read backfilled custom emoji reference %+v: %v", want, err)
+		}
+		if count != 1 {
+			t.Errorf("backfilled custom emoji reference %+v appears %d times, want once", want, count)
+		}
+	}
+	var pagedCount int
+	if err := h.QueryRowContext(ctx, `
+		SELECT count(*) FROM _sqlite_custom_emoji_message_references
+		WHERE source_kind = 0 AND scope_id = 2 AND file_id = 501
+	`).Scan(&pagedCount); err != nil {
+		t.Fatalf("count references across backfill batches: %v", err)
+	}
+	if pagedCount != 502 {
+		t.Fatalf("backfilled message references = %d, want all 502 rows across batches", pagedCount)
+	}
+
+	var plan strings.Builder
+	rows, err := h.QueryContext(ctx, `EXPLAIN QUERY PLAN
+		SELECT file_id FROM _sqlite_custom_emoji_message_references
+		INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
+		WHERE source_kind = 0 AND scope_id = 1 AND entity_type = 18 AND file_id = 101`)
+	if err != nil {
+		t.Fatalf("explain indexed custom emoji lookup: %v", err)
+	}
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			if closeErr := rows.Close(); closeErr != nil {
+				t.Errorf("close custom emoji lookup plan: %v", closeErr)
+			}
+			t.Fatalf("scan custom emoji lookup plan: %v", err)
+		}
+		fmt.Fprintln(&plan, detail)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close custom emoji lookup plan: %v", err)
+	}
+	if !strings.Contains(plan.String(), "_sqlite_custom_emoji_message_references_lookup_idx") {
+		t.Fatalf("custom emoji lookup plan = %q, want scoped reference index", plan.String())
+	}
+
+	for _, update := range []struct {
+		query string
+		args  []any
+	}{
+		{`UPDATE messages SET entities = ? WHERE owner_id = 1 AND local_id = 1`, []any{`{"version":1,"entities":[{"type":18,"argument":102}]}`}},
+		{`UPDATE channel_messages SET entities = ? WHERE channel_id = 9 AND local_id = 1`, []any{`{"version":1,"entities":[{"type":18,"argument":202}]}`}},
+		{`UPDATE polls SET description_entities = ? WHERE id = 1`, []any{`{"version":1,"entities":[{"type":18,"argument":302}]}`}},
+	} {
+		if _, err := h.ExecContext(ctx, update.query, update.args...); err != nil {
+			t.Fatalf("update custom emoji reference source: %v", err)
+		}
+	}
+	for _, want := range []struct {
+		kind, scope, local, file int64
+	}{
+		{0, 1, 1, 102},
+		{1, 9, 1, 202},
+		{2, 1, 2, 302},
+	} {
+		var count int
+		if err := h.QueryRowContext(ctx, `
+			SELECT count(*) FROM _sqlite_custom_emoji_message_references
+			WHERE source_kind = ? AND scope_id = ? AND local_id = ? AND file_id = ?`,
+			want.kind, want.scope, want.local, want.file).Scan(&count); err != nil {
+			t.Fatalf("read refreshed custom emoji reference %+v: %v", want, err)
+		}
+		if count != 1 {
+			t.Errorf("refreshed custom emoji reference %+v appears %d times, want once", want, count)
+		}
+	}
+}
+
+func TestSearchTokenizerMigrationRebuildsExistingIndexes(t *testing.T) {
+	ctx := context.Background()
+	const previousMigrationName = "20261207000000_search_fts5.sql"
+	const migrationName = "20261207000002_search_postgres_email_tokens.sql"
+	previousSQL, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+previousMigrationName)
+	if err != nil {
+		t.Fatalf("read previous search migration: %v", err)
+	}
+	migrationSQL, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+migrationName)
+	if err != nil {
+		t.Fatalf("read search tokenizer migration: %v", err)
+	}
+	schema := migration("20261206000000_search_sources.sql", `
+CREATE TABLE messages (message TEXT);
+CREATE TABLE channel_messages (message TEXT);
+CREATE TABLE users (first_name TEXT, last_name TEXT);
+CREATE TABLE channels (title TEXT);
+`)
+	previousMigration := migration(previousMigrationName, string(previousSQL))
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(schema, previousMigration))
+	if err != nil {
+		t.Fatalf("open prior search schema: %v", err)
+	}
+	for _, statement := range []string{
+		`INSERT INTO messages(message) VALUES ('contact foo@example.com')`,
+		`INSERT INTO channel_messages(message) VALUES ('contact foo@example.com')`,
+		`INSERT INTO users(first_name, last_name) VALUES ('foo@example.com', '')`,
+		`INSERT INTO channels(title) VALUES ('foo@example.com')`,
+	} {
+		if _, err := h.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("seed prior search row: %v", err)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close prior search schema: %v", err)
+	}
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(
+		schema,
+		previousMigration,
+		migration(migrationName, string(migrationSQL)),
+	))
+	if err != nil {
+		t.Fatalf("apply search tokenizer migration: %v", err)
+	}
+	defer closeTestDB(t, h)
+	for _, table := range []string{
+		"messages_search_fts", "channel_messages_search_fts", "users_search_fts", "channels_search_fts",
+	} {
+		query := `SELECT count(*) FROM ` + table + ` WHERE ` + table + ` MATCH ?`
+		var matches int
+		if err := h.QueryRowContext(ctx, query, `"foo@example.com"`).Scan(&matches); err != nil {
+			t.Fatalf("search rebuilt %s email token: %v", table, err)
+		}
+		if matches != 1 {
+			t.Errorf("rebuilt %s email matches = %d, want 1", table, matches)
+		}
+	}
+	var separatedMatches int
+	if err := h.QueryRowContext(ctx, `SELECT count(*) FROM messages_search_fts
+		WHERE messages_search_fts MATCH ?`, `"foo" AND "example" AND "com"`).Scan(&separatedMatches); err != nil {
+		t.Fatalf("search separated email components: %v", err)
+	}
+	if separatedMatches != 0 {
+		t.Fatalf("separated email component matches = %d, want 0", separatedMatches)
+	}
+}
+
+func TestSearchNumericURLTokenizerMigrationRebuildsExistingIndexes(t *testing.T) {
+	ctx := context.Background()
+	const (
+		ftsMigrationName       = "20261207000000_search_fts5.sql"
+		tokenizerMigrationName = "20261207000002_search_postgres_email_tokens.sql"
+		postingsMigrationName  = "20261207000003_search_global_postings.sql"
+		compoundMigrationName  = "20261207000004_search_global_compound_terms.sql"
+		migrationName          = "20261207000005_search_numeric_url_tokens.sql"
+	)
+	readMigration := func(name string) migrationFile {
+		t.Helper()
+		body, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+name)
+		if err != nil {
+			t.Fatalf("read migration %s: %v", name, err)
+		}
+		return migration(name, string(body))
+	}
+	ftsMigration := readMigration(ftsMigrationName)
+	tokenizerMigration := readMigration(tokenizerMigrationName)
+	postingsMigration := readMigration(postingsMigrationName)
+	compoundMigration := readMigration(compoundMigrationName)
+	parserMigration := readMigration(migrationName)
+	schema := migration("20261206000000_search_sources.sql", `
+CREATE TABLE messages (
+	owner_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	peer_type INTEGER NOT NULL,
+	peer_id INTEGER NOT NULL,
+	message TEXT NOT NULL,
+	PRIMARY KEY (owner_id, local_id)
+);
+CREATE TABLE channel_messages (
+	channel_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	message TEXT NOT NULL,
+	PRIMARY KEY (channel_id, local_id)
+);
+CREATE TABLE users (first_name TEXT NOT NULL, last_name TEXT NOT NULL);
+CREATE TABLE channels (title TEXT NOT NULL);
+`)
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(
+		schema, ftsMigration, tokenizerMigration, postingsMigration, compoundMigration,
+	))
+	if err != nil {
+		t.Fatalf("open database before numeric and URL tokenizer migration: %v", err)
+	}
+	defer func() {
+		if h != nil {
+			closeTestDB(t, h)
+		}
+	}()
+	for _, statement := range []string{
+		`INSERT INTO messages(owner_id, local_id, peer_type, peer_id, message) VALUES (1, 1, 1, 2, 'price 12.34 units')`,
+		`INSERT INTO messages(owner_id, local_id, peer_type, peer_id, message) VALUES (1, 2, 1, 2, 'visit https://example.com/path/index.html now')`,
+		`INSERT INTO messages(owner_id, local_id, peer_type, peer_id, message) VALUES (1, 3, 1, 2, 'answer yes/no')`,
+		`INSERT INTO channel_messages(channel_id, local_id, message) VALUES (9, 1, 'price 12.34 units')`,
+		`INSERT INTO channel_messages(channel_id, local_id, message) VALUES (9, 2, 'visit https://example.com/path/index.html now')`,
+		`INSERT INTO channel_messages(channel_id, local_id, message) VALUES (9, 3, 'answer yes/no')`,
+		`INSERT INTO users(first_name, last_name) VALUES ('price 12.34', '')`,
+		`INSERT INTO users(first_name, last_name) VALUES ('visit https://example.com/path/index.html', '')`,
+		`INSERT INTO users(first_name, last_name) VALUES ('answer yes/no', '')`,
+		`INSERT INTO channels(title) VALUES ('release 8.3.0')`,
+		`INSERT INTO channels(title) VALUES ('visit https://example.com/path/index.html')`,
+		`INSERT INTO channels(title) VALUES ('answer yes/no')`,
+	} {
+		if _, err := h.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("seed prior search index: %v", err)
+		}
+	}
+	for _, statement := range []string{
+		`INSERT INTO messages_search_fts(messages_search_fts) VALUES ('delete-all')`,
+		`INSERT INTO messages_search_fts(rowid, message) SELECT rowid, replace(replace(replace(message, '.', ' '), '://', ' '), '/', ' ') FROM messages WHERE rowid <> 3`,
+		`INSERT INTO messages_search_fts(rowid, message) SELECT rowid, 'answer yes /no' FROM messages WHERE rowid = 3`,
+		`INSERT INTO channel_messages_search_fts(channel_messages_search_fts) VALUES ('delete-all')`,
+		`INSERT INTO channel_messages_search_fts(rowid, message) SELECT rowid, replace(replace(replace(message, '.', ' '), '://', ' '), '/', ' ') FROM channel_messages WHERE rowid <> 3`,
+		`INSERT INTO channel_messages_search_fts(rowid, message) SELECT rowid, 'answer yes /no' FROM channel_messages WHERE rowid = 3`,
+		`INSERT INTO users_search_fts(users_search_fts) VALUES ('delete-all')`,
+		`INSERT INTO users_search_fts(rowid, first_name, last_name) SELECT rowid, replace(replace(replace(first_name, '.', ' '), '://', ' '), '/', ' '), last_name FROM users WHERE rowid <> 3`,
+		`INSERT INTO users_search_fts(rowid, first_name, last_name) SELECT rowid, 'answer yes /no', last_name FROM users WHERE rowid = 3`,
+		`INSERT INTO channels_search_fts(channels_search_fts) VALUES ('delete-all')`,
+		`INSERT INTO channels_search_fts(rowid, title) SELECT rowid, replace(replace(replace(title, '.', ' '), '://', ' '), '/', ' ') FROM channels WHERE rowid <> 3`,
+		`INSERT INTO channels_search_fts(rowid, title) SELECT rowid, 'answer yes /no' FROM channels WHERE rowid = 3`,
+		`DELETE FROM _sqlite_message_search_postings WHERE owner_id = 1 AND local_id = 1 AND lexeme = '12.34'`,
+		`INSERT INTO _sqlite_message_search_postings(owner_id, local_id, lexeme) VALUES (1, 1, '12'), (1, 1, '34')`,
+		`DELETE FROM _sqlite_channel_message_search_postings WHERE channel_id = 9 AND local_id = 1 AND lexeme = '12.34'`,
+		`INSERT INTO _sqlite_channel_message_search_postings(channel_id, local_id, lexeme) VALUES (9, 1, '12'), (9, 1, '34')`,
+		`DELETE FROM _sqlite_message_search_postings WHERE owner_id = 1 AND local_id = 2`,
+		`INSERT INTO _sqlite_message_search_postings(owner_id, local_id, lexeme) VALUES (1, 2, 'visit'), (1, 2, 'https'), (1, 2, 'example'), (1, 2, 'com'), (1, 2, 'path'), (1, 2, 'index'), (1, 2, 'html'), (1, 2, 'now')`,
+		`DELETE FROM _sqlite_channel_message_search_postings WHERE channel_id = 9 AND local_id = 2`,
+		`INSERT INTO _sqlite_channel_message_search_postings(channel_id, local_id, lexeme) VALUES (9, 2, 'visit'), (9, 2, 'https'), (9, 2, 'example'), (9, 2, 'com'), (9, 2, 'path'), (9, 2, 'index'), (9, 2, 'html'), (9, 2, 'now')`,
+		`DELETE FROM _sqlite_message_search_postings WHERE owner_id = 1 AND local_id = 3`,
+		`INSERT INTO _sqlite_message_search_postings(owner_id, local_id, lexeme) VALUES (1, 3, 'answer'), (1, 3, 'yes'), (1, 3, '/no')`,
+		`DELETE FROM _sqlite_channel_message_search_postings WHERE channel_id = 9 AND local_id = 3`,
+		`INSERT INTO _sqlite_channel_message_search_postings(channel_id, local_id, lexeme) VALUES (9, 3, 'answer'), (9, 3, 'yes'), (9, 3, '/no')`,
+	} {
+		if _, err := h.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("simulate prior tokenizer indexes: %v", err)
+		}
+	}
+	for _, test := range []struct {
+		table string
+		query string
+	}{
+		{table: "messages_search_fts", query: `"12" AND "34"`},
+		{table: "channel_messages_search_fts", query: `"12" AND "34"`},
+		{table: "users_search_fts", query: `"12" AND "34"`},
+		{table: "channels_search_fts", query: `"8" AND "3" AND "0"`},
+		{table: "messages_search_fts", query: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "channel_messages_search_fts", query: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "users_search_fts", query: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "channels_search_fts", query: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "messages_search_fts", query: `"yes" AND "/no"`},
+		{table: "channel_messages_search_fts", query: `"yes" AND "/no"`},
+		{table: "users_search_fts", query: `"yes" AND "/no"`},
+		{table: "channels_search_fts", query: `"yes" AND "/no"`},
+	} {
+		var matches int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+test.table+` WHERE `+test.table+` MATCH ?`, test.query).Scan(&matches); err != nil {
+			t.Fatalf("verify prior split-token index in %s: %v", test.table, err)
+		}
+		if matches != 1 {
+			t.Fatalf("prior split-token matches in %s = %d, want 1", test.table, matches)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close prior tokenizer database: %v", err)
+	}
+	h = nil
+
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(
+		schema, ftsMigration, tokenizerMigration, postingsMigration, compoundMigration, parserMigration,
+	))
+	if err != nil {
+		t.Fatalf("apply numeric and URL tokenizer migration: %v", err)
+	}
+	for _, test := range []struct {
+		table       string
+		matching    string
+		nonMatching string
+	}{
+		{table: "messages_search_fts", matching: `"12.34"`, nonMatching: `"12" AND "34"`},
+		{table: "channel_messages_search_fts", matching: `"12.34"`, nonMatching: `"12" AND "34"`},
+		{table: "users_search_fts", matching: `"12.34"`, nonMatching: `"12" AND "34"`},
+		{table: "channels_search_fts", matching: `"8.3.0"`, nonMatching: `"8" AND "3" AND "0"`},
+		{table: "messages_search_fts", matching: `"example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "channel_messages_search_fts", matching: `"example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "users_search_fts", matching: `"example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "channels_search_fts", matching: `"example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "messages_search_fts", matching: `"yes/no"`, nonMatching: `"yes" AND "/no"`},
+		{table: "channel_messages_search_fts", matching: `"yes/no"`, nonMatching: `"yes" AND "/no"`},
+		{table: "users_search_fts", matching: `"yes/no"`, nonMatching: `"yes" AND "/no"`},
+		{table: "channels_search_fts", matching: `"yes/no"`, nonMatching: `"yes" AND "/no"`},
+	} {
+		for _, query := range []struct {
+			text string
+			want int
+		}{{text: test.matching, want: 1}, {text: test.nonMatching, want: 0}} {
+			var matches int
+			if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+test.table+` WHERE `+test.table+` MATCH ?`, query.text).Scan(&matches); err != nil {
+				t.Fatalf("search rebuilt %s for %q: %v", test.table, query.text, err)
+			}
+			if matches != query.want {
+				t.Errorf("rebuilt %s matches for %q = %d, want %d", test.table, query.text, matches, query.want)
+			}
+		}
+	}
+	for _, table := range []struct {
+		name  string
+		where string
+	}{
+		{name: "_sqlite_message_search_postings", where: "owner_id = 1 AND local_id = 1"},
+		{name: "_sqlite_channel_message_search_postings", where: "channel_id = 9 AND local_id = 1"},
+	} {
+		var decimalTokens, staleTokens int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme = '12.34'`).Scan(&decimalTokens); err != nil {
+			t.Fatalf("count refreshed decimal postings in %s: %v", table.name, err)
+		}
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme IN ('12', '34')`).Scan(&staleTokens); err != nil {
+			t.Fatalf("count stale split-number postings in %s: %v", table.name, err)
+		}
+		if decimalTokens != 1 || staleTokens != 0 {
+			t.Errorf("refreshed %s postings: decimal=%d stale=%d, want decimal=1 stale=0", table.name, decimalTokens, staleTokens)
+		}
+	}
+	for _, table := range []struct {
+		name  string
+		where string
+	}{
+		{name: "_sqlite_message_search_postings", where: "owner_id = 1 AND local_id = 2"},
+		{name: "_sqlite_channel_message_search_postings", where: "channel_id = 9 AND local_id = 2"},
+	} {
+		var urlTokens, staleTokens int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme IN ('example.com/path/index.html', 'example.com', '/path/index.html')`).Scan(&urlTokens); err != nil {
+			t.Fatalf("count refreshed URL postings in %s: %v", table.name, err)
+		}
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme IN ('https', 'example', 'com', 'path', 'index', 'html')`).Scan(&staleTokens); err != nil {
+			t.Fatalf("count stale split URL postings in %s: %v", table.name, err)
+		}
+		if urlTokens != 3 || staleTokens != 0 {
+			t.Errorf("refreshed %s postings: URL=%d stale=%d, want URL=3 stale=0", table.name, urlTokens, staleTokens)
+		}
+	}
+	for _, table := range []struct {
+		name  string
+		where string
+	}{
+		{name: "_sqlite_message_search_postings", where: "owner_id = 1 AND local_id = 3"},
+		{name: "_sqlite_channel_message_search_postings", where: "channel_id = 9 AND local_id = 3"},
+	} {
+		var compoundTokens, staleTokens int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme = 'yes/no'`).Scan(&compoundTokens); err != nil {
+			t.Fatalf("count refreshed slash compound postings in %s: %v", table.name, err)
+		}
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme IN ('yes', '/no')`).Scan(&staleTokens); err != nil {
+			t.Fatalf("count stale split slash postings in %s: %v", table.name, err)
+		}
+		if compoundTokens != 1 || staleTokens != 0 {
+			t.Errorf("refreshed %s postings: compound=%d stale=%d, want compound=1 stale=0", table.name, compoundTokens, staleTokens)
+		}
+	}
+}
+
+func TestSearchSlashCompoundTokenizerMigrationRebuildsCompletedIndexes(t *testing.T) {
+	ctx := context.Background()
+	const (
+		ftsMigrationName        = "20261207000000_search_fts5.sql"
+		tokenizerMigrationName  = "20261207000002_search_postgres_email_tokens.sql"
+		postingsMigrationName   = "20261207000003_search_global_postings.sql"
+		compoundMigrationName   = "20261207000004_search_global_compound_terms.sql"
+		numericURLMigrationName = "20261207000005_search_numeric_url_tokens.sql"
+		migrationName           = "20261208000001_search_slash_compound_tokens.sql"
+	)
+	readMigration := func(name string) migrationFile {
+		t.Helper()
+		body, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+name)
+		if err != nil {
+			t.Fatalf("read migration %s: %v", name, err)
+		}
+		return migration(name, string(body))
+	}
+	ftsMigration := readMigration(ftsMigrationName)
+	tokenizerMigration := readMigration(tokenizerMigrationName)
+	postingsMigration := readMigration(postingsMigrationName)
+	compoundMigration := readMigration(compoundMigrationName)
+	numericURLMigration := readMigration(numericURLMigrationName)
+	slashCompoundMigration := readMigration(migrationName)
+	schema := migration("20261206000000_search_sources.sql", `
+CREATE TABLE messages (
+	owner_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	peer_type INTEGER NOT NULL,
+	peer_id INTEGER NOT NULL,
+	message TEXT NOT NULL,
+	PRIMARY KEY (owner_id, local_id)
+);
+CREATE TABLE channel_messages (
+	channel_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	message TEXT NOT NULL,
+	PRIMARY KEY (channel_id, local_id)
+);
+CREATE TABLE users (first_name TEXT NOT NULL, last_name TEXT NOT NULL);
+CREATE TABLE channels (title TEXT NOT NULL);
+`)
+	path := filepath.Join(t.TempDir(), "store.db")
+	h, err := openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(
+		schema, ftsMigration, tokenizerMigration, postingsMigration, compoundMigration,
+	))
+	if err != nil {
+		t.Fatalf("open database before numeric and URL tokenizer migration: %v", err)
+	}
+	defer func() {
+		if h != nil {
+			closeTestDB(t, h)
+		}
+	}()
+	for _, statement := range []string{
+		`INSERT INTO messages(owner_id, local_id, peer_type, peer_id, message) VALUES (1, 1, 1, 2, 'answer yes/no')`,
+		`INSERT INTO channel_messages(channel_id, local_id, message) VALUES (9, 1, 'answer yes/no')`,
+		`INSERT INTO users(first_name, last_name) VALUES ('answer yes/no', '')`,
+		`INSERT INTO channels(title) VALUES ('answer yes/no')`,
+	} {
+		if _, err := h.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("seed slash compound source: %v", err)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close pre-05 tokenizer database: %v", err)
+	}
+	h = nil
+
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(
+		schema, ftsMigration, tokenizerMigration, postingsMigration, compoundMigration, numericURLMigration,
+	))
+	if err != nil {
+		t.Fatalf("apply numeric and URL tokenizer migration: %v", err)
+	}
+	var incompleteSources int
+	if err := h.QueryRowContext(ctx, `SELECT count(*) FROM _sqlite_global_search_postings_backfill WHERE complete = 0`).Scan(&incompleteSources); err != nil {
+		t.Fatalf("read completed postings state after migration 05: %v", err)
+	}
+	if incompleteSources != 0 {
+		t.Fatalf("incomplete source count after migration 05 = %d, want 0", incompleteSources)
+	}
+
+	for _, statement := range []string{
+		`INSERT INTO messages_search_fts(messages_search_fts) VALUES ('delete-all')`,
+		`INSERT INTO messages_search_fts(rowid, message) VALUES (1, 'answer yes /no')`,
+		`INSERT INTO channel_messages_search_fts(channel_messages_search_fts) VALUES ('delete-all')`,
+		`INSERT INTO channel_messages_search_fts(rowid, message) VALUES (1, 'answer yes /no')`,
+		`INSERT INTO users_search_fts(users_search_fts) VALUES ('delete-all')`,
+		`INSERT INTO users_search_fts(rowid, first_name, last_name) VALUES (1, 'answer yes /no', '')`,
+		`INSERT INTO channels_search_fts(channels_search_fts) VALUES ('delete-all')`,
+		`INSERT INTO channels_search_fts(rowid, title) VALUES (1, 'answer yes /no')`,
+		`DELETE FROM _sqlite_message_search_postings WHERE owner_id = 1 AND local_id = 1`,
+		`INSERT INTO _sqlite_message_search_postings(owner_id, local_id, lexeme) VALUES (1, 1, 'answer'), (1, 1, 'yes'), (1, 1, '/no')`,
+		`DELETE FROM _sqlite_channel_message_search_postings WHERE channel_id = 9 AND local_id = 1`,
+		`INSERT INTO _sqlite_channel_message_search_postings(channel_id, local_id, lexeme) VALUES (9, 1, 'answer'), (9, 1, 'yes'), (9, 1, '/no')`,
+	} {
+		if _, err := h.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("simulate completed indexes from migration 05: %v", err)
+		}
+	}
+	for _, table := range []string{
+		"messages_search_fts",
+		"channel_messages_search_fts",
+		"users_search_fts",
+		"channels_search_fts",
+	} {
+		var priorMatches int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE `+table+` MATCH ?`, `"yes" AND "/no"`).Scan(&priorMatches); err != nil {
+			t.Fatalf("search prior slash-split index in %s: %v", table, err)
+		}
+		if priorMatches != 1 {
+			t.Fatalf("prior slash-split matches in %s = %d, want 1", table, priorMatches)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close database with completed migration 05 indexes: %v", err)
+	}
+	h = nil
+
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(
+		schema, ftsMigration, tokenizerMigration, postingsMigration, compoundMigration,
+		numericURLMigration, slashCompoundMigration,
+	))
+	if err != nil {
+		t.Fatalf("apply slash compound tokenizer migration: %v", err)
+	}
+	for _, table := range []string{
+		"messages_search_fts",
+		"channel_messages_search_fts",
+		"users_search_fts",
+		"channels_search_fts",
+	} {
+		for _, query := range []struct {
+			text string
+			want int
+		}{{text: `"yes/no"`, want: 1}, {text: `"yes" AND "/no"`, want: 0}} {
+			var matches int
+			if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE `+table+` MATCH ?`, query.text).Scan(&matches); err != nil {
+				t.Fatalf("search rebuilt slash compound index in %s for %q: %v", table, query.text, err)
+			}
+			if matches != query.want {
+				t.Errorf("rebuilt slash compound matches in %s for %q = %d, want %d", table, query.text, matches, query.want)
+			}
+		}
+	}
+	for _, table := range []struct {
+		name  string
+		where string
+	}{
+		{name: "_sqlite_message_search_postings", where: "owner_id = 1 AND local_id = 1"},
+		{name: "_sqlite_channel_message_search_postings", where: "channel_id = 9 AND local_id = 1"},
+	} {
+		var compoundTokens, staleTokens int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme = 'yes/no'`).Scan(&compoundTokens); err != nil {
+			t.Fatalf("count refreshed slash compound postings in %s: %v", table.name, err)
+		}
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme IN ('yes', '/no')`).Scan(&staleTokens); err != nil {
+			t.Fatalf("count stale split slash postings in %s: %v", table.name, err)
+		}
+		if compoundTokens != 1 || staleTokens != 0 {
+			t.Errorf("refreshed %s postings: compound=%d stale=%d, want compound=1 stale=0", table.name, compoundTokens, staleTokens)
+		}
+	}
+	if err := h.QueryRowContext(ctx, `SELECT count(*) FROM _sqlite_global_search_postings_backfill WHERE complete = 0`).Scan(&incompleteSources); err != nil {
+		t.Fatalf("read completed postings state after migration 06: %v", err)
+	}
+	if incompleteSources != 0 {
+		t.Fatalf("incomplete source count after migration 06 = %d, want 0", incompleteSources)
+	}
+}
+
+func TestSearchURLSchemeTokenizerMigrationRebuildsCompletedIndexes(t *testing.T) {
+	ctx := context.Background()
+	const (
+		ftsMigrationName           = "20261207000000_search_fts5.sql"
+		tokenizerMigrationName     = "20261207000002_search_postgres_email_tokens.sql"
+		postingsMigrationName      = "20261207000003_search_global_postings.sql"
+		compoundMigrationName      = "20261207000004_search_global_compound_terms.sql"
+		numericURLMigrationName    = "20261207000005_search_numeric_url_tokens.sql"
+		slashCompoundMigrationName = "20261208000001_search_slash_compound_tokens.sql"
+		migrationName              = "20261208000002_search_url_scheme_tokens.sql"
+	)
+	readMigration := func(name string) migrationFile {
+		t.Helper()
+		body, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+name)
+		if err != nil {
+			t.Fatalf("read migration %s: %v", name, err)
+		}
+		return migration(name, string(body))
+	}
+	ftsMigration := readMigration(ftsMigrationName)
+	tokenizerMigration := readMigration(tokenizerMigrationName)
+	postingsMigration := readMigration(postingsMigrationName)
+	compoundMigration := readMigration(compoundMigrationName)
+	numericURLMigration := readMigration(numericURLMigrationName)
+	slashCompoundMigration := readMigration(slashCompoundMigrationName)
+	urlSchemeMigration := readMigration(migrationName)
+	schema := migration("20261206000000_search_sources.sql", `
+CREATE TABLE messages (
+	owner_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	peer_type INTEGER NOT NULL,
+	peer_id INTEGER NOT NULL,
+	message TEXT NOT NULL,
+	PRIMARY KEY (owner_id, local_id)
+);
+CREATE TABLE channel_messages (
+	channel_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	message TEXT NOT NULL,
+	PRIMARY KEY (channel_id, local_id)
+);
+CREATE TABLE users (first_name TEXT NOT NULL, last_name TEXT NOT NULL);
+CREATE TABLE channels (title TEXT NOT NULL);
+`)
+	path := filepath.Join(t.TempDir(), "store.db")
+	previousMigrations := migrationFS(schema, ftsMigration, tokenizerMigration, postingsMigration,
+		compoundMigration, numericURLMigration, slashCompoundMigration)
+	h, err := openWithMigrations(ctx, path, testKey(), Options{}, previousMigrations)
+	if err != nil {
+		t.Fatalf("open database through completed URL tokenizer migration: %v", err)
+	}
+	defer func() {
+		if h != nil {
+			closeTestDB(t, h)
+		}
+	}()
+	for _, statement := range []string{
+		`INSERT INTO messages(owner_id, local_id, peer_type, peer_id, message) VALUES (1, 1, 1, 2, 'visit http://example.com/path/index.html now')`,
+		`INSERT INTO channel_messages(channel_id, local_id, message) VALUES (9, 1, 'visit http://example.com/path/index.html now')`,
+		`INSERT INTO users(first_name, last_name) VALUES ('visit http://example.com/path/index.html', '')`,
+		`INSERT INTO channels(title) VALUES ('visit http://example.com/path/index.html')`,
+		`INSERT OR IGNORE INTO _sqlite_message_search_postings(owner_id, local_id, lexeme) VALUES (1, 1, 'http://')`,
+		`INSERT OR IGNORE INTO _sqlite_channel_message_search_postings(channel_id, local_id, lexeme) VALUES (9, 1, 'http://')`,
+	} {
+		if _, err := h.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("seed completed URL-token indexes: %v", err)
+		}
+	}
+	for _, table := range []struct {
+		name  string
+		where string
+	}{
+		{name: "_sqlite_message_search_postings", where: "owner_id = 1 AND local_id = 1"},
+		{name: "_sqlite_channel_message_search_postings", where: "channel_id = 9 AND local_id = 1"},
+	} {
+		var staleTokens int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme = 'http://'`).Scan(&staleTokens); err != nil {
+			t.Fatalf("count prior scheme postings in %s: %v", table.name, err)
+		}
+		if staleTokens != 1 {
+			t.Fatalf("prior scheme postings in %s = %d, want 1", table.name, staleTokens)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close database with completed URL-token indexes: %v", err)
+	}
+	h = nil
+
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(schema, ftsMigration,
+		tokenizerMigration, postingsMigration, compoundMigration, numericURLMigration,
+		slashCompoundMigration, urlSchemeMigration))
+	if err != nil {
+		t.Fatalf("apply URL scheme tokenizer migration: %v", err)
+	}
+	for i, table := range []string{
+		"messages_search_fts", "channel_messages_search_fts", "users_search_fts", "channels_search_fts",
+	} {
+		vocab := fmt.Sprintf("search_scheme_vocab_%d", i)
+		if _, err := h.ExecContext(ctx, `CREATE VIRTUAL TABLE `+vocab+` USING fts5vocab(`+table+`, 'row')`); err != nil {
+			t.Fatalf("create %s vocabulary: %v", table, err)
+		}
+		var staleTerms int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+vocab+` WHERE term IN ('http://', 'https://')`).Scan(&staleTerms); err != nil {
+			t.Fatalf("count stale URL scheme terms in %s: %v", table, err)
+		}
+		if staleTerms != 0 {
+			t.Errorf("rebuilt %s still contains %d URL scheme terms, want 0", table, staleTerms)
+		}
+		var matches int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE `+table+` MATCH ?`, `"example.com/path/index.html"`).Scan(&matches); err != nil {
+			t.Fatalf("search rebuilt %s URL: %v", table, err)
+		}
+		if matches != 1 {
+			t.Errorf("rebuilt %s URL matches = %d, want 1", table, matches)
+		}
+	}
+	for _, table := range []struct {
+		name  string
+		where string
+	}{
+		{name: "_sqlite_message_search_postings", where: "owner_id = 1 AND local_id = 1"},
+		{name: "_sqlite_channel_message_search_postings", where: "channel_id = 9 AND local_id = 1"},
+	} {
+		var schemeTokens, urlTokens int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme IN ('http://', 'https://')`).Scan(&schemeTokens); err != nil {
+			t.Fatalf("count refreshed scheme postings in %s: %v", table.name, err)
+		}
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme = 'example.com/path/index.html'`).Scan(&urlTokens); err != nil {
+			t.Fatalf("count refreshed URL postings in %s: %v", table.name, err)
+		}
+		if schemeTokens != 0 || urlTokens != 1 {
+			t.Errorf("refreshed %s postings: schemes=%d URL=%d, want schemes=0 URL=1", table.name, schemeTokens, urlTokens)
+		}
+	}
+	var incompleteSources int
+	if err := h.QueryRowContext(ctx, `SELECT count(*) FROM _sqlite_global_search_postings_backfill WHERE complete = 0`).Scan(&incompleteSources); err != nil {
+		t.Fatalf("read completed postings state after URL scheme migration: %v", err)
+	}
+	if incompleteSources != 0 {
+		t.Fatalf("incomplete source count after URL scheme migration = %d, want 0", incompleteSources)
+	}
+}
+
 type migrationFile struct {
 	name string
 	body string

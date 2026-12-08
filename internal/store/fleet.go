@@ -85,6 +85,9 @@ type FleetSnapshot struct {
 // set and refreshes its database-timestamped snapshot. A failed or incomplete
 // write leaves the prior complete set and heartbeat unchanged.
 func (s *Store) PublishFleetSnapshot(ctx context.Context, sample FleetProcessSample) error {
+	if s.isSQLite() {
+		return errors.New("fleet snapshots require PostgreSQL")
+	}
 	if err := validateFleetProcessSample(sample); err != nil {
 		return err
 	}
@@ -281,6 +284,9 @@ func (s *fleetAccountCopySource) Err() error { return nil }
 // snapshot. Expired and superseded generations are excluded before totals and
 // distinct-account counts are computed.
 func (s *Store) FleetSnapshot(ctx context.Context) (FleetSnapshot, error) {
+	if s.isSQLite() {
+		return FleetSnapshot{}, errors.New("fleet snapshots require PostgreSQL")
+	}
 	ctx, cancel := context.WithTimeout(ctx, FleetReaderDeadline)
 	defer cancel()
 
@@ -424,6 +430,9 @@ func (s *Store) FleetSnapshot(ctx context.Context) (FleetSnapshot, error) {
 // DeleteFleetSnapshot removes one process generation's ephemeral telemetry on
 // graceful shutdown. Expiry remains the crash and database-loss fallback.
 func (s *Store) DeleteFleetSnapshot(ctx context.Context, generation string) error {
+	if s.isSQLite() {
+		return errors.New("fleet snapshots require PostgreSQL")
+	}
 	if !fleetGenerationPattern.MatchString(generation) {
 		return errors.New("fleet generation has invalid format")
 	}

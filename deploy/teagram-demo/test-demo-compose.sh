@@ -17,6 +17,7 @@ POSTGRES_PASSWORD=compose-contract-fixture
 TG_PUBLIC_LINK_PREFIX=https://demo.teagram.io/
 TEAGRAM_DEMO_TURNSTILE_SITE_KEY=compose-contract-site-key
 TEAGRAM_DEMO_BLOB_PATH=/srv/teagram-demo-blobs/data
+TEAGRAM_DEMO_IMAGE_REF=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ENV
 
 docker compose \
@@ -88,6 +89,15 @@ def demo_contract(compose: dict, tailnet: bool) -> None:
     server = services["teagramd"]
     environment = server["environment"]
     server_networks = server["networks"]
+    expected_demo_image = (
+        "registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:"
+        + "a" * 64
+    )
+    for service_name in ("teagramd", "teagramd-seed", "demo-seed", "demo-probe"):
+        require(
+            services[service_name]["image"] == expected_demo_image,
+            f"{service_name} does not use the digest-pinned tailnet demo image",
+        )
 
     require(server.get("read_only") is True, "server root filesystem is writable")
     require(server.get("ports", []) == [], "server publishes a host port")

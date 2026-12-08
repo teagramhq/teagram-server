@@ -10,6 +10,7 @@ source "$SCRIPT_DIR/image-retention.sh"
 
 readonly SHA=${DEPLOY_SHA:-}
 readonly IMAGE_DIGEST=${DEPLOY_IMAGE_DIGEST:-}
+readonly REQUESTED_IMAGE_REF=${DEPLOY_IMAGE_REF:-}
 readonly PREV_SHA=${PREVIOUS_SHA:-}
 readonly MODE_HELPER="$DEMO_SCRIPT_DIR/blob-mode/blob-mode-state.py"
 readonly ACTIVE_SERVER=teagramd
@@ -23,6 +24,7 @@ PREV_IMAGE_REF=
 PREV_RUNTIME_SERVER=teagramd
 CANDIDATE_IMAGE_REF=
 CANDIDATE_IMAGE_ID=
+CANDIDATE_IMAGE_REVISION=
 POSTGRES_ID_BEFORE_ROLLOUT=
 DB_DUMP=
 RESTORE_DB=
@@ -48,6 +50,55 @@ demo_check_edge_config() {
     --tmpfs /tmp:rw,noexec,nosuid,size=16m,mode=1777 \
     --mount "type=bind,source=$DEMO_SCRIPT_DIR/nginx-config,target=/etc/nginx/demo,readonly" \
     --entrypoint nginx "$edge_image" -c /etc/nginx/demo/nginx.conf -t
+}
+
+demo_resolve_candidate_image() {
+  if [[ -n "$REQUESTED_IMAGE_REF" ]]; then
+    [[ "$PREV_SHA" == "$SHA" ]] || {
+      demo_fail 'DEPLOY_IMAGE_REF is only allowed for a same-revision configuration rollout'
+      return 1
+    }
+    demo_valid_rollback_image_ref "$REQUESTED_IMAGE_REF" || {
+      demo_fail 'DEPLOY_IMAGE_REF is not a pinned demo image reference'
+      return 1
+    }
+    [[ "$REQUESTED_IMAGE_REF" == "$PREV_IMAGE_REF" ]] || {
+      demo_fail 'DEPLOY_IMAGE_REF does not match the active release reference'
+      return 1
+    }
+    [[ "${REQUESTED_IMAGE_REF##*@}" == "$IMAGE_DIGEST" ]] || {
+      demo_fail 'DEPLOY_IMAGE_REF digest does not match DEPLOY_IMAGE_DIGEST'
+      return 1
+    }
+    CANDIDATE_IMAGE_REF=$REQUESTED_IMAGE_REF
+  else
+    CANDIDATE_IMAGE_REF=$(demo_pull_image_by_sha "$SHA" "$IMAGE_DIGEST") || return 1
+  fi
+
+  CANDIDATE_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CANDIDATE_IMAGE_REF") || {
+    demo_fail 'candidate demo image ID could not be inspected'
+    return 1
+  }
+  [[ "$CANDIDATE_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+    demo_fail 'candidate demo image ID is invalid'
+    return 1
+  }
+
+  if [[ -n "$REQUESTED_IMAGE_REF" ]]; then
+    [[ "$CANDIDATE_IMAGE_ID" == "$PREV_IMAGE_ID" ]] || {
+      demo_fail 'cached configuration rollout image does not match the running image ID'
+      return 1
+    }
+    CANDIDATE_IMAGE_REVISION=$(docker image inspect \
+      --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$CANDIDATE_IMAGE_ID") || {
+      demo_fail 'cached configuration rollout image revision could not be inspected'
+      return 1
+    }
+    [[ "$CANDIDATE_IMAGE_REVISION" == "$SHA" ]] || {
+      demo_fail 'cached configuration rollout image revision differs from the requested SHA'
+      return 1
+    }
+  fi
 }
 
 demo_capture_env_for_rollback() {
@@ -234,7 +285,7 @@ demo_cleanup() {
       fi
       if (( rollback_rc == 0 )); then
         TEAGRAM_DEV_TAILNET_ENABLED="$PREV_TAILNET_ENABLED" \
-          demo_compose up -d --remove-orphans --force-recreate --wait --wait-timeout 120 teagramd || rollback_rc=1
+          demo_compose up -d --pull never --remove-orphans --force-recreate --wait --wait-timeout 120 teagramd || rollback_rc=1
         TEAGRAM_DEMO_IMAGE_REF="$CANDIDATE_IMAGE_REF" \
           "$SCRIPT_DIR/seed-demo.sh" --verify-seed --endpoint teagramd:2443 || rollback_rc=1
         TEAGRAM_DEMO_IMAGE_REF="$CANDIDATE_IMAGE_REF" \
@@ -414,9 +465,7 @@ PREV_IMAGE_REF_ID=$(docker image inspect --format '{{.Id}}' "$PREV_IMAGE_REF")
 [[ "$PREV_IMAGE_REF_ID" == "$PREV_IMAGE_ID" ]] ||
   demo_fail 'active release image does not match the running server container'
 demo_initialize_image_history "$PREV_IMAGE_REVISION" "$PREV_IMAGE_ID" "$PREV_IMAGE_REF"
-CANDIDATE_IMAGE_REF=$(demo_pull_image_by_sha "$SHA" "$IMAGE_DIGEST")
-CANDIDATE_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CANDIDATE_IMAGE_REF")
-[[ "$CANDIDATE_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || demo_fail 'pulled candidate image ID is invalid'
+demo_resolve_candidate_image
 
 TARGET_POSTGRES_HASH=$(demo_compose config --hash postgres | awk '$1 == "postgres" {print $2}')
 LIVE_POSTGRES_HASH=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$POSTGRES_ID_BEFORE_ROLLOUT")

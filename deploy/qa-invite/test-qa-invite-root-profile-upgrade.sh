@@ -8,6 +8,8 @@ trap 'rm -rf -- "$TMP"' EXIT
 EVENTS=$TMP/events
 COMPOSE_UP_FUNCTION=$TMP/compose-up.sh
 DO_UP_FUNCTION=$TMP/do-up.sh
+VALID_IMAGE_REF_FUNCTION=$TMP/valid-image-ref.sh
+VALID_DIGEST_FUNCTION=$TMP/valid-digest.sh
 STATE_DIR=$TMP/state
 mkdir -p "$STATE_DIR"
 printf '%s\n' 'ghcr.io/teagramhq/teagram-server-demo@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' > "$STATE_DIR/active-image"
@@ -20,7 +22,10 @@ fail() {
 
 sed -n '/^compose_up() {/,/^}/p' "$REMOTE" > "$COMPOSE_UP_FUNCTION"
 sed -n '/^do_up() {/,/^}/p' "$REMOTE" > "$DO_UP_FUNCTION"
-[[ -s "$COMPOSE_UP_FUNCTION" && -s "$DO_UP_FUNCTION" ]] || fail 'could not extract Compose helpers'
+sed -n '/^valid_image_ref() {/,/^}/p' "$REMOTE" > "$VALID_IMAGE_REF_FUNCTION"
+sed -n '/^valid_digest() {/,/^}/p' "$REMOTE" > "$VALID_DIGEST_FUNCTION"
+[[ -s "$COMPOSE_UP_FUNCTION" && -s "$DO_UP_FUNCTION" && -s "$VALID_IMAGE_REF_FUNCTION" &&
+  -s "$VALID_DIGEST_FUNCTION" ]] || fail 'could not extract Compose helpers'
 
 do_up=$(<"$DO_UP_FUNCTION")
 stage_line=$(awk '/compose up -d --wait qa-invite-postgres/ { print NR; exit }' <<< "$do_up")
@@ -31,9 +36,14 @@ final_line=$(awk '/if ! compose_up -d --wait/ { print NR; exit }' <<< "$do_up")
 grep -Fq 'com.docker.compose.service=postgres' <<< "$do_up" || fail 'root-profile upgrade fixture no longer follows the qa-invite-postgres fallback path'
 ! grep -Fq 'compose_up -d --wait qa-invite-postgres' <<< "$do_up" || fail 'Postgres-only startup must preserve the existing root-profile listener'
 
-if EVENTS=$EVENTS STATE_DIR=$STATE_DIR DO_UP_FUNCTION=$DO_UP_FUNCTION bash -Eeuo pipefail -c '
+if EVENTS=$EVENTS STATE_DIR=$STATE_DIR DO_UP_FUNCTION=$DO_UP_FUNCTION \
+  VALID_IMAGE_REF_FUNCTION=$VALID_IMAGE_REF_FUNCTION VALID_DIGEST_FUNCTION=$VALID_DIGEST_FUNCTION \
+  bash -Eeuo pipefail -c '
   TEMP_FILES=()
-  IMAGE_REPOSITORY=ghcr.io/teagramhq/teagram-server-demo
+  IMAGE_REPOSITORY=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo
+  LEGACY_IMAGE_REPOSITORY=ghcr.io/teagramhq/teagram-server-demo
+  source "$VALID_DIGEST_FUNCTION"
+  source "$VALID_IMAGE_REF_FUNCTION"
   listener_active=true
   fail() { printf "qa-invite: %s\n" "$1" >&2; exit 1; }
   stat() {

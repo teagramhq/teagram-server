@@ -850,6 +850,143 @@ func (q *Queries) ChannelParticipantsForViewer(ctx context.Context, arg ChannelP
 	return items, nil
 }
 
+const channelParticipantsPage = `-- name: ChannelParticipantsPage :many
+SELECT cp.*
+FROM channel_participants cp
+JOIN users u ON u.id = cp.user_id
+LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = cp.user_id
+WHERE cp.channel_id = ?1
+  AND (
+      (?2 = 0 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+      OR (?2 = 1 AND cp.role >= 1 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+      OR (?2 IN (2, 3) AND cp.banned_until > sqlite_now_unix_micros())
+      OR (?2 = 4 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+          AND (EXISTS (
+                   SELECT 1 FROM users_search_fts
+                   WHERE users_search_fts.rowid = u.rowid
+                     AND users_search_fts MATCH sqlite_fts5_query(?3)
+               )
+               OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(?3)) > 0))
+      OR (?2 = 5 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+          AND EXISTS (
+              SELECT 1 FROM user_contacts uc
+              WHERE uc.owner_id = ?4
+                AND uc.contact_id = cp.user_id
+          ))
+  )
+  AND (?2 NOT IN (2, 3) OR ?3 = ''
+       OR EXISTS (
+           SELECT 1 FROM users_search_fts
+           WHERE users_search_fts.rowid = u.rowid
+             AND users_search_fts MATCH sqlite_fts5_query(?3)
+       )
+       OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(?3)) > 0)
+ORDER BY cp.user_id
+LIMIT ?6 OFFSET ?5;
+`
+
+type ChannelParticipantsPageParams struct {
+	ChannelID  int64
+	Filter     int32
+	Query      string
+	ViewerID   int64
+	PageOffset int32
+	PageLimit  int32
+}
+
+func (q *Queries) ChannelParticipantsPage(ctx context.Context, arg ChannelParticipantsPageParams) ([]ChannelParticipant, error) {
+	rows, err := q.db.QueryContext(ctx, channelParticipantsPage,
+		arg.ChannelID,
+		arg.Filter,
+		arg.Query,
+		arg.ViewerID,
+		arg.PageOffset,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChannelParticipant
+	for rows.Next() {
+		var i ChannelParticipant
+		if err := rows.Scan(
+			&i.ChannelID,
+			&i.UserID,
+			&i.Role,
+			&i.BannedUntil,
+			&i.JoinPts,
+			&i.Date,
+			&i.LastPostAt,
+			&i.AdminChangeInfo,
+			&i.AvailableMinID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const channelParticipantsPageCount = `-- name: ChannelParticipantsPageCount :one
+SELECT count(*)
+FROM channel_participants cp
+JOIN users u ON u.id = cp.user_id
+LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = cp.user_id
+WHERE cp.channel_id = ?1
+  AND (
+      (?2 = 0 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+      OR (?2 = 1 AND cp.role >= 1 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+      OR (?2 IN (2, 3) AND cp.banned_until > sqlite_now_unix_micros())
+      OR (?2 = 4 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+          AND (EXISTS (
+                   SELECT 1 FROM users_search_fts
+                   WHERE users_search_fts.rowid = u.rowid
+                     AND users_search_fts MATCH sqlite_fts5_query(?3)
+               )
+               OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(?3)) > 0))
+      OR (?2 = 5 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+          AND EXISTS (
+              SELECT 1 FROM user_contacts uc
+              WHERE uc.owner_id = ?4
+                AND uc.contact_id = cp.user_id
+          ))
+  )
+  AND (?2 NOT IN (2, 3) OR ?3 = ''
+       OR EXISTS (
+           SELECT 1 FROM users_search_fts
+           WHERE users_search_fts.rowid = u.rowid
+             AND users_search_fts MATCH sqlite_fts5_query(?3)
+       )
+       OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(?3)) > 0);
+`
+
+type ChannelParticipantsPageCountParams struct {
+	ChannelID int64
+	Filter    int32
+	Query     string
+	ViewerID  int64
+}
+
+// Participant list reads run in one repeatable-read transaction with the
+// viewer's membership check. The handler chooses only filters it can serve;
+// both the count and page use the same filter so offsets cannot disclose rows
+// outside the selected set.
+func (q *Queries) ChannelParticipantsPageCount(ctx context.Context, arg ChannelParticipantsPageCountParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, channelParticipantsPageCount,
+		arg.ChannelID,
+		arg.Filter,
+		arg.Query,
+		arg.ViewerID,
+	)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const channelParticipantsRecentPage = `-- name: ChannelParticipantsRecentPage :many
 SELECT * FROM channel_participants
 WHERE channel_id = CAST(?1 AS INTEGER)
@@ -1805,6 +1942,253 @@ func (q *Queries) RevokeChannelInvite(ctx context.Context, arg RevokeChannelInvi
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const searchMemberChannels = `-- name: SearchMemberChannels :many
+SELECT c.id, c.title, c.about, c.creator_id, c.megagroup, c.version, c.date,
+       c.pinned_message_id, c.signatures, un.handle, p.role
+FROM channels c
+JOIN channel_participants p ON p.channel_id = c.id AND p.user_id = ?1
+LEFT JOIN usernames un ON un.owner_type = 'channel' AND un.owner_id = c.id
+WHERE c.id IN (
+    SELECT tc.id FROM channels tc
+    WHERE tc.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))
+      AND tc.deleted_at IS NULL
+      AND EXISTS (
+          SELECT 1 FROM channels_search_fts
+          WHERE channels_search_fts.rowid = tc.rowid
+            AND channels_search_fts MATCH sqlite_fts5_query(?3)
+      )
+    UNION
+    SELECT hu.owner_id FROM usernames hu WHERE hu.owner_type = 'channel' AND hu.handle = ?4
+)
+  AND c.deleted_at IS NULL
+  AND (p.banned_until IS NULL OR p.banned_until <= sqlite_now_unix_micros())
+ORDER BY c.id
+LIMIT ?5;
+`
+
+type SearchMemberChannelsParams struct {
+	ViewerID   int64
+	ChannelIds []int64
+	Query      string
+	Handle     string
+	Lim        int32
+}
+
+type SearchMemberChannelsRow struct {
+	ID              int64
+	Title           string
+	About           string
+	CreatorID       int64
+	Megagroup       bool
+	Version         int32
+	Date            pgtype.Timestamptz
+	PinnedMessageID *int32
+	Signatures      bool
+	Handle          *string
+	Role            int16
+}
+
+// SearchMemberChannels finds the channels the caller belongs to by title or by
+// handle, public and private alike. Membership is the join, so a channel the
+// caller never joined can never appear here whatever its title.
+//
+// The ban predicate is written here rather than left to ChannelMember.Banned
+// for the reason FileForDownload records: it decides the row set that LIMIT
+// then cuts, so a retained participant row of a banned member would otherwise
+// displace a channel the caller may actually see. It must stay spelled the same
+// way as Banned — NULL is not banned, "may act" is banned_until IS NULL OR
+// banned_until <= now().
+//
+// The match is the same union of single-relation subqueries SearchPublicChannels
+// uses, for the same planner reason, but the title disjunct here is scoped by
+// channel_ids instead of by publicness. This arm cannot take the publicness
+// marker — a member has to be able to find their own private channel by title,
+// which is the whole point of the arm — so the bound it gets instead is the
+// caller's own membership, spelled inside the statement.
+//
+// channel_ids is a scope, never the authorization, exactly as in
+// SearchGlobalPage: it carries the caller's own unbanned channel ids, read
+// separately off the index on channel_participants (user_id), and the join to
+// channel_participants above is what decides who may see what. A stale or wrong
+// id list can only narrow this arm, never widen it past the membership the join
+// re-checks in the same statement.
+//
+// It is written as an explicit id set rather than left to the planner because
+// the bound has to be structural. Without it the candidate set is every channel
+// whose title matches, private ones included, filtered down to the caller's
+// afterwards — so the cost of an empty answer counts the private channels
+// sharing the token, which is the oracle M16 closed. A plan that avoids that by
+// preference rather than by construction is one statistics change away from
+// returning to it, and "index-driven" does not rule it out: a bitmap scan of a
+// whole-table title index followed by a membership filter is index-driven and
+// is precisely the leaking shape. With the id set in the predicate, and no
+// index over every title left to scan, the plan is a primary-key scan over at
+// most the per-account channel cap (channels.go, defaultMaxChannelsPerUser),
+// whatever the corpus behind it looks like.
+//
+// The handle disjunct stays unscoped, and needs no scope: it is a primary-key
+// lookup on usernames yielding at most one row, so it costs the same whatever
+// the corpus holds, and a private channel has no row there to find. A channel
+// it names that the caller does not belong to is dropped by the join above.
+//
+// No participant count here, unlike the public arm: a member is rendered by
+// channelToTL, which carries no participants_count field, so counting would be
+// a per-row aggregate over channel_participants whose result is discarded.
+func (q *Queries) SearchMemberChannels(ctx context.Context, arg SearchMemberChannelsParams) ([]SearchMemberChannelsRow, error) {
+	rows, err := q.db.QueryContext(ctx, searchMemberChannels,
+		arg.ViewerID,
+		arg.ChannelIds,
+		arg.Query,
+		arg.Handle,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SearchMemberChannelsRow
+	for rows.Next() {
+		var i SearchMemberChannelsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.About,
+			&i.CreatorID,
+			&i.Megagroup,
+			&i.Version,
+			&i.Date,
+			&i.PinnedMessageID,
+			&i.Signatures,
+			&i.Handle,
+			&i.Role,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchPublicChannels = `-- name: SearchPublicChannels :many
+SELECT c.id, c.title, c.about, c.creator_id, c.megagroup, c.version, c.date,
+       c.pinned_message_id, c.signatures, un.handle,
+       (SELECT count(*) FROM channel_participants cp WHERE cp.channel_id = c.id) AS participants_count
+FROM channels c
+JOIN usernames un ON un.owner_type = 'channel' AND un.owner_id = c.id
+WHERE c.deleted_at IS NULL
+  AND c.id IN (
+    SELECT tc.id FROM channels tc
+    WHERE tc.deleted_at IS NULL
+      AND tc.publicly_discoverable
+      AND EXISTS (
+          SELECT 1 FROM channels_search_fts
+          WHERE channels_search_fts.rowid = tc.rowid
+            AND channels_search_fts MATCH sqlite_fts5_query(?1)
+      )
+    UNION
+    SELECT hu.owner_id FROM usernames hu WHERE hu.owner_type = 'channel' AND hu.handle = ?2
+  )
+ORDER BY c.id
+LIMIT ?3;
+`
+
+type SearchPublicChannelsParams struct {
+	Query  string
+	Handle string
+	Lim    int32
+}
+
+type SearchPublicChannelsRow struct {
+	ID                int64
+	Title             string
+	About             string
+	CreatorID         int64
+	Megagroup         bool
+	Version           int32
+	Date              pgtype.Timestamptz
+	PinnedMessageID   *int32
+	Signatures        bool
+	Handle            string
+	ParticipantsCount int64
+}
+
+// SearchPublicChannels finds the channels any account may discover by title or
+// by handle: exactly those owning a row in usernames.
+//
+// The publicness predicate lives in the WHERE and therefore runs before LIMIT.
+// That position is the whole security property. A private channel matching the
+// tsquery must never occupy a row inside LIMIT that is then dropped in Go: the
+// caller reads the shortfall in the returned row count as "a private channel
+// matching my query exists", and probing LIMIT positions turns titles into an
+// enumeration oracle over channels that are supposed to be invisible.
+//
+// The query takes no viewer, deliberately. Results is public discovery and is
+// identical for every caller, so nothing in it can vary with the caller's own
+// membership or ban state and be read back as information.
+//
+// Publicness is decided by the usernames row rather than the denormalized
+// channels.username column. The two are written in one transaction today
+// (ClaimChannelUsername), but only the usernames row is authoritative, and a
+// future writer that releases a handle without clearing the copy must not leave
+// the channel discoverable. The handle returned to the caller comes from the
+// same row for the same reason: the username shown is the one that admitted the
+// channel to this result, never the copy.
+//
+// publicly_discoverable in the title disjunct is not a second publicness test
+// and must never be read as one. The join above stays the only thing deciding
+// what this query returns; the marker decides what it costs. It is there so the
+// candidate set holds public channels only: a private title matching the token
+// was previously scanned, probed against usernames and discarded, so the time
+// an empty answer took counted the private channels sharing a guessed word.
+// With the marker in the predicate the partial index over public titles is the
+// only index that can answer it, so the cost of this arm tracks the public
+// matches — which the response discloses anyway — and nothing else.
+//
+// The match is a union of two single-relation subqueries rather than one OR
+// spanning channels and usernames, and that shape is load-bearing rather than
+// stylistic. An OR across two relations cannot be answered from either index:
+// the planner scans every channel, joins every channel handle, and evaluates
+// the disjunction as a join filter, so a query matching nothing costs the whole
+// table (162.8 ms at 200k channels, against 1.99 ms here) and an authenticated
+// account picks that worst case for free by sending a nonsense token. Each
+// disjunct here restricts on its own relation, so the title arm is a bitmap
+// scan of channels_public_title_tsv_idx and the handle arm a lookup on the
+// usernames primary key.
+func (q *Queries) SearchPublicChannels(ctx context.Context, arg SearchPublicChannelsParams) ([]SearchPublicChannelsRow, error) {
+	rows, err := q.db.QueryContext(ctx, searchPublicChannels, arg.Query, arg.Handle, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SearchPublicChannelsRow
+	for rows.Next() {
+		var i SearchPublicChannelsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.About,
+			&i.CreatorID,
+			&i.Megagroup,
+			&i.Version,
+			&i.Date,
+			&i.PinnedMessageID,
+			&i.Signatures,
+			&i.Handle,
+			&i.ParticipantsCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const setChannelAbout = `-- name: SetChannelAbout :one

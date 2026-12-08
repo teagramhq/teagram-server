@@ -1114,6 +1114,108 @@ func (q *Queries) IsChatMember(ctx context.Context, arg IsChatMemberParams) (boo
 	return exists, err
 }
 
+const searchPinnedChatMessageForOwner = `-- name: SearchPinnedChatMessageForOwner :many
+SELECT viewer_copy.*
+FROM chats c
+JOIN chat_participants p
+  ON p.chat_id = c.id AND p.user_id = ?1
+JOIN messages creator_copy
+  ON creator_copy.owner_id = c.creator_id
+ AND creator_copy.local_id = c.pinned_message_id
+ AND creator_copy.peer_type = ?2
+ AND creator_copy.peer_id = c.id
+ AND creator_copy.fanout_id <> 0
+ AND creator_copy.deleted = false
+ AND (creator_copy.expires_at IS NULL OR creator_copy.expires_at > sqlite_now_unix_micros())
+JOIN messages viewer_copy
+  ON viewer_copy.owner_id = p.user_id
+ AND viewer_copy.fanout_id = creator_copy.fanout_id
+ AND viewer_copy.peer_type = ?2
+ AND viewer_copy.peer_id = c.id
+ AND viewer_copy.deleted = false
+ AND (viewer_copy.expires_at IS NULL OR viewer_copy.expires_at > sqlite_now_unix_micros())
+WHERE c.id = ?3
+  AND c.pinned_message_id IS NOT NULL
+  AND (?4 = '' OR EXISTS (
+      SELECT 1 FROM messages_search_fts
+      WHERE messages_search_fts.rowid = viewer_copy.rowid
+        AND messages_search_fts MATCH sqlite_fts5_query(?4)
+  ))
+  AND (?5 = 0 OR viewer_copy.local_id < ?5)
+ORDER BY viewer_copy.local_id DESC
+LIMIT ?6;
+`
+
+type SearchPinnedChatMessageForOwnerParams struct {
+	OwnerID  int64
+	PeerType int16
+	ChatID   int64
+	Query    string
+	OffsetID int64
+	Lim      int32
+}
+
+// SearchPinnedChatMessageForOwner returns the active viewer-owned copy of the
+// chat's current pin. The creator row identifies the logical fan-out, while
+// the participant join and viewer copy keep the result scoped to this member's
+// local id space. Search text and pagination narrow that single pinned row.
+func (q *Queries) SearchPinnedChatMessageForOwner(ctx context.Context, arg SearchPinnedChatMessageForOwnerParams) ([]Message, error) {
+	rows, err := q.db.QueryContext(ctx, searchPinnedChatMessageForOwner,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.ChatID,
+		arg.Query,
+		arg.OffsetID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Message
+	for rows.Next() {
+		var i Message
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.LocalID,
+			&i.PeerID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.Out,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.PeerLocalID,
+			&i.PeerType,
+			&i.FanoutID,
+			&i.ActionType,
+			&i.ActionUserID,
+			&i.FileID,
+			&i.ReplyToMsgID,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.MessageTsv,
+			&i.ReplyToTrusted,
+			&i.GroupedID,
+			&i.FwdPostAuthor,
+			&i.TtlPeriod,
+			&i.ExpiresAt,
+			&i.Entities,
+			&i.StickerDocumentID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const setChatAbout = `-- name: SetChatAbout :exec
 INSERT INTO chat_about (chat_id, about) VALUES (?1, ?2)
 ON CONFLICT (chat_id) DO UPDATE SET about = EXCLUDED.about;

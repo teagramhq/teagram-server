@@ -103,6 +103,7 @@ demo_compose() {
           return 1
         fi
         [[ "${TEAGRAM_DEMO_IMAGE_REF:-}" == "$PREV_IMAGE_REF" ]] || return 1
+        [[ " $* " == *' --pull never '* ]] || return 1
         [[ ! -e "$SEED_STATE" ]] || return 1
         printf '%s\n' previous > "$SERVER_IMAGE_STATE"
       elif [[ "$service" == edge ]]; then

@@ -13,7 +13,7 @@ if ! base_commit=$(git rev-parse --verify --quiet "${base_ref}^{commit}"); then
 	exit 1
 fi
 
-awk 'NF && $0 !~ /^#/' "$manifest" | sort -u > "$current"
+awk -F '\t' 'NF >= 2 && $0 !~ /^#/ { print $1 }' "$manifest" | sort -u > "$current"
 
 if ! base_manifest=$(git ls-tree -r --name-only "$base_commit" -- "$manifest"); then
 	echo "Cannot inspect SQLite opt-out manifest at $base_ref ($base_commit)." >&2
@@ -23,10 +23,10 @@ if [[ -z "$base_manifest" ]]; then
 	echo "SQLite opt-out manifest is new at $base_commit; no prior entries can grow."
 	exit 0
 fi
-git show "$base_commit:$manifest" | awk 'NF && $0 !~ /^#/' | sort -u > "$base"
+git show "$base_commit:$manifest" | awk -F '\t' 'NF >= 2 && $0 !~ /^#/ { print $1 }' | sort -u > "$base"
 comm -13 "$base" "$current" > "$added"
 if [ -s "$added" ]; then
-	echo "SQLite test opt-outs may only shrink from $base_commit; added entries:" >&2
+	echo "SQLite test opt-outs may only shrink from $base_commit; added test names:" >&2
 	cat "$added" >&2
 	exit 1
 fi

@@ -96,6 +96,9 @@ and drop-in hashes are unchanged. This key is not installed in
 `/root/.ssh/authorized_keys`; the regular sshd uses its separate configuration.
 The CI workflows join Tailscale with `tag:ci-deploy` and use the configured
 host key with strict checking.
+The main CI image publisher uses the same tag to reach the registry and does
+not use this SSH key; its wider tailnet and registry access are covered by the
+[image-publishing threat model](../image-publishing-threat-model.md).
 
 Tailnet reachability depends on Tailscale ACLs, which are not managed in this
 repository. Keep the `ci-deploy` tag limited to the intended hosts and deploy

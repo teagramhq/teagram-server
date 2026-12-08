@@ -122,9 +122,13 @@ func (s *Store) Metrics(ctx context.Context) (MetricsSnapshot, error) {
 	return snap, nil
 }
 
-// estimatedRows returns pg_class.reltuples for relation name as an int64.
-// It is an estimate maintained by autovacuum and avoids a sequential scan.
+// estimatedRows reads the PostgreSQL planner estimate. SQLite has no bounded
+// row-count catalog, so it reports unavailable rather than scanning a table.
 func estimatedRows(ctx context.Context, db DBTX, tableName string) int64 {
+	if _, ok := db.(*sqlitePool); ok {
+		return -1
+	}
+
 	var rows int64
 	if err := db.QueryRow(ctx,
 		`SELECT reltuples::int8 FROM pg_class WHERE relname = $1`, tableName,

@@ -1537,7 +1537,7 @@ stack_reconcile_locked
 '''
         with tempfile.TemporaryDirectory() as directory:
             log = pathlib.Path(directory) / "reconcile.log"
-            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
+            active_ref = "registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:" + "c" * 64
             env = os.environ.copy()
             env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
             env["TEAGRAM_TEST_STACK_LOG"] = str(log)
@@ -1632,7 +1632,7 @@ stack_reconcile_locked
 '''
         with tempfile.TemporaryDirectory() as directory:
             log = pathlib.Path(directory) / "unready.log"
-            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
+            active_ref = "registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:" + "c" * 64
             env = os.environ.copy()
             env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
             env["TEAGRAM_TEST_STACK_LOG"] = str(log)
@@ -1724,7 +1724,7 @@ stack_reconcile_locked
 '''
         with tempfile.TemporaryDirectory() as directory:
             log = pathlib.Path(directory) / "restart-unready.log"
-            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
+            active_ref = "registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:" + "c" * 64
             env = os.environ.copy()
             env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
             env["TEAGRAM_TEST_STACK_LOG"] = str(log)
@@ -1807,7 +1807,7 @@ stack_reconcile_locked
                 + "\n",
                 encoding="utf-8",
             )
-            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
+            active_ref = "registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:" + "c" * 64
             env = os.environ.copy()
             env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
             env["TEAGRAM_TEST_STACK_LOG"] = str(log)
@@ -1872,7 +1872,7 @@ stack_reconcile_locked
             log = pathlib.Path(directory) / "reconcile.log"
             running_services = pathlib.Path(directory) / "running-services"
             running_services.write_text("", encoding="utf-8")
-            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
+            active_ref = "registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:" + "c" * 64
             env = os.environ.copy()
             env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
             env["TEAGRAM_TEST_STACK_LOG"] = str(log)
@@ -1971,7 +1971,7 @@ stack_start_locked
                 encoding="utf-8",
             )
             failed_once = pathlib.Path(directory) / "failed-once"
-            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "e" * 64
+            active_ref = "registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:" + "e" * 64
             env = os.environ.copy()
             env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
             env["TEAGRAM_TEST_FAIL_SERVICE"] = "edge"
@@ -2049,7 +2049,7 @@ stack_start_locked
 '''
         with tempfile.TemporaryDirectory() as directory:
             log = pathlib.Path(directory) / "stack-start.log"
-            active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "d" * 64
+            active_ref = "registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:" + "d" * 64
             env = os.environ.copy()
             env["TEAGRAM_TEST_ACTIVE_IMAGE_REF"] = active_ref
             env["TEAGRAM_TEST_STACK_LOG"] = str(log)
@@ -2203,8 +2203,8 @@ stack_start_locked
             )
 
     def test_active_release_digest_overrides_bootstrap_image_for_compose(self) -> None:
-        active_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "c" * 64
-        bootstrap_ref = "ghcr.io/teagramhq/teagram-server-demo@sha256:" + "b" * 64
+        active_ref = "registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:" + "c" * 64
+        bootstrap_ref = "registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:" + "b" * 64
         shell = r'''
 source "$1"
 cloudflared_token_configured() { return 1; }

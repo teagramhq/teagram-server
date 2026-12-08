@@ -63,18 +63,18 @@ type schemaShape struct {
 // The reason for each omission is part of the schema parity contract.
 var postgresOnlyIndexes = map[string]string{
 	"channel_messages_channel_custom_emoji_document_ids_gin_idx":      "GIN custom-emoji array search; search query port is deferred",
-	"channel_messages_message_tsv_idx":                                "GIN tsvector search; FTS5/query port is deferred",
+	"channel_messages_message_tsv_idx":                                "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
 	"channel_messages_visible_channels_custom_emoji_gist_idx":         "GiST trigram search; search query port is deferred",
 	"channel_poll_messages_channel_custom_emoji_document_ids_gin_idx": "GIN custom-emoji array search; search query port is deferred",
-	"channels_public_title_tsv_idx":                                   "GIN tsvector search; FTS5/query port is deferred",
-	"messages_message_tsv_idx":                                        "GIN tsvector search; FTS5/query port is deferred",
+	"channels_public_title_tsv_idx":                                   "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
+	"messages_message_tsv_idx":                                        "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
 	"messages_owner_custom_emoji_document_ids_gin_idx":                "GIN custom-emoji array search; search query port is deferred",
 	"poll_message_copies_owner_custom_emoji_document_ids_gin_idx":     "GIN custom-emoji array search; search query port is deferred",
 	"user_created_sticker_sets_live_short_name_literal_trgm_idx":      "GIN trigram search; search query port is deferred",
 	"user_created_sticker_sets_live_short_name_trgm_idx":              "GIN trigram search; search query port is deferred",
 	"user_created_sticker_sets_live_title_literal_trgm_idx":           "GIN trigram search; search query port is deferred",
 	"user_created_sticker_sets_live_title_trgm_idx":                   "GIN trigram search; search query port is deferred",
-	"users_name_tsv_idx":                                              "GIN tsvector search; FTS5/query port is deferred",
+	"users_name_tsv_idx":                                              "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
 }
 
 func TestEmbeddedSQLiteSchemaMatchesPostgres(t *testing.T) {
@@ -1577,7 +1577,7 @@ func compareTimestampStorage(ctx context.Context, postgres schemaShape, sqliteDB
 func readSQLiteSchema(t *testing.T, ctx context.Context, db *sql.DB) schemaShape {
 	t.Helper()
 	schema := schemaShape{tables: make(map[string]map[string]columnShape), primaryKeys: make(map[string][]string)}
-	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT GLOB '_sqlite_*' AND name NOT IN (?,?) ORDER BY name`, storeMetadataTable, migrationMetadataTable)
+	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT GLOB '_sqlite_*' AND name NOT GLOB '*_search_fts*' AND name NOT IN (?,?) ORDER BY name`, storeMetadataTable, migrationMetadataTable)
 	if err != nil {
 		t.Fatalf("list SQLite tables: %v", err)
 	}

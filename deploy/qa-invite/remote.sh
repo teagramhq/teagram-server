@@ -15,7 +15,8 @@ readonly ACCOUNT_DIR=$STATE_DIR/accounts
 readonly BACKUP_DIR=$STATE_DIR/backups
 readonly RUNTIME_TMP_DIR=$STATE_DIR/tmp
 readonly COMPOSE_FILE=$REPO_ROOT/docker-compose.yml
-readonly IMAGE_REPOSITORY=ghcr.io/teagramhq/teagram-server-demo
+readonly IMAGE_REPOSITORY=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo
+readonly LEGACY_IMAGE_REPOSITORY=ghcr.io/teagramhq/teagram-server-demo
 readonly HOST_ADDRESS=10.96.46.70
 readonly HOST_NAME=teagram-demo.incus
 readonly WEB_CLIENT_DIR=/opt/teagram-demo/.state/teagram-demo/public-client
@@ -41,6 +42,18 @@ trap cleanup EXIT
 valid_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
 valid_digest() { [[ "$1" =~ ^sha256:[0-9a-f]{64}$ ]]; }
 valid_name() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_]{1,31}$ ]]; }
+valid_image_ref() {
+  local image_ref=$1 repository digest
+  if [[ "$image_ref" == "$IMAGE_REPOSITORY@"* ]]; then
+    repository=$IMAGE_REPOSITORY
+  elif [[ "$image_ref" == "$LEGACY_IMAGE_REPOSITORY@"* ]]; then
+    repository=$LEGACY_IMAGE_REPOSITORY
+  else
+    return 1
+  fi
+  digest=${image_ref#"$repository@"}
+  valid_digest "$digest"
+}
 
 [[ -n "$REPO_ROOT" && -f "$COMPOSE_FILE" && ! -L "$COMPOSE_FILE" ]] || fail 'reviewed Compose files are unavailable'
 [[ "$(id -u)" -eq 0 ]] || fail 'must run through the restricted demo deploy command'
@@ -74,8 +87,9 @@ validate_env() {
   image_ref=$(env_value TEAGRAM_QA_INVITE_IMAGE_REF) || fail 'private env file is malformed'
   bind=$(env_value TEAGRAM_QA_INVITE_BIND_ADDRESS) || fail 'private env file is malformed'
   state_dir=$(env_value TEAGRAM_QA_INVITE_STATE_DIR) || fail 'private env file is malformed'
-  [[ "$image_ref" =~ ^$IMAGE_REPOSITORY@sha256:[0-9a-f]{64}$ && "$bind" == "$HOST_ADDRESS" &&
-    "$state_dir" == "$STATE_DIR" ]] || fail 'private env file contains an invalid endpoint or image reference'
+  [[ "$bind" == "$HOST_ADDRESS" && "$state_dir" == "$STATE_DIR" ]] ||
+    fail 'private env file contains an invalid endpoint or image reference'
+  valid_image_ref "$image_ref" || fail 'private env file contains an invalid endpoint or image reference'
   local postgres_password authkey_enc_key
   postgres_password=$(env_value POSTGRES_PASSWORD) || fail 'private env file is malformed'
   authkey_enc_key=$(env_value TG_AUTHKEY_ENC_KEY) || fail 'private env file is malformed'
@@ -96,7 +110,7 @@ write_env() {
     authkey_enc_key=$(openssl rand -hex 32) || fail 'could not generate auth-key secret'
     [[ "$postgres_password" != "$authkey_enc_key" ]] || fail 'generated secrets collided'
   fi
-  [[ "$image_ref" =~ ^$IMAGE_REPOSITORY@sha256:[0-9a-f]{64}$ ]] || fail 'image reference is invalid'
+  valid_image_ref "$image_ref" || fail 'image reference is invalid'
   temp=$(mktemp "$STATE_DIR/.env.XXXXXXXX")
   TEMP_FILES+=("$temp")
   chmod 0600 "$temp"
@@ -300,7 +314,7 @@ do_up() {
     [[ -f "$active_file" && ! -L "$active_file" && "$(stat -c '%u:%a' "$active_file")" == '0:600' ]] ||
       fail 'active image record has unsafe type or mode'
     previous_ref=$(<"$active_file")
-    [[ "$previous_ref" =~ ^$IMAGE_REPOSITORY@sha256:[0-9a-f]{64}$ ]] || fail 'active image record is invalid'
+    valid_image_ref "$previous_ref" || fail 'active image record is invalid'
   fi
   ensure_tls
   ensure_client_assets
