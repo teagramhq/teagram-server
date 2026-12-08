@@ -235,12 +235,12 @@ func TestChatReadReceiptQueriesMatchPostgres(t *testing.T) {
 			t.Fatalf("create chat: %v", err)
 		}
 		const fanoutID = int64(91003)
-		for _, copy := range []db.InsertMessageParams{
+		for _, messageCopy := range []db.InsertMessageParams{
 			{OwnerID: owner.ID, LocalID: 1, PeerType: int16(PeerTypeChat), PeerID: chat.ID, FromID: owner.ID, Message: "receipt source", Out: true, PeerLocalID: 1, FanoutID: fanoutID},
 			{OwnerID: reader.ID, LocalID: 1, PeerType: int16(PeerTypeChat), PeerID: chat.ID, FromID: owner.ID, Message: "receipt source", PeerLocalID: 1, FanoutID: fanoutID},
 			{OwnerID: secondReader.ID, LocalID: 1, PeerType: int16(PeerTypeChat), PeerID: chat.ID, FromID: owner.ID, Message: "receipt source", PeerLocalID: 1, FanoutID: fanoutID},
 		} {
-			if err := s.q.InsertMessage(ctx, copy); err != nil {
+			if err := s.q.InsertMessage(ctx, messageCopy); err != nil {
 				t.Fatalf("insert chat message copy: %v", err)
 			}
 		}
