@@ -26,9 +26,10 @@ IMAGE = (
     "cr.fluentbit.io/fluent/fluent-bit:5.2.1@sha256:"
     "8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d"
 )
-# Stand-in for Loki's push endpoint; pinned by digest like the other pinned images.
+# Stand-in for Loki's push endpoint, pulled from its upstream registry and pinned by
+# upstream digest.
 STANDIN_IMAGE = (
-    "mirror.gcr.io/library/python:3.13-alpine@sha256:"
+    "docker.io/library/python:3.13-alpine@sha256:"
     "758d04216452bb905dc25d2c34792b88c111eb4306b754a4cabb655293fca8a5"
 )
 LOKI_ADDRESS = "100.95.160.70"
