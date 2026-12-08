@@ -143,5 +143,78 @@ else
   exit 1
 fi
 
+CANDIDATE_ID_MISMATCH_ERR="$TMP_DIR/candidate-id-mismatch.err"
+DIFFERENT_IMAGE_ID=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+if bash -c '
+  set -Eeuo pipefail
+  source "$1"
+  SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  IMAGE_DIGEST=${2##*@}
+  PREV_SHA=$SHA
+  REQUESTED_IMAGE_REF=$2
+  PREV_IMAGE_REF=$2
+  PREV_IMAGE_ID=$3
+  DIFFERENT_IMAGE_ID=$4
+  CANDIDATE_IMAGE_REF=
+  CANDIDATE_IMAGE_ID=
+  CANDIDATE_IMAGE_REVISION=
+  demo_fail() { printf "%s\n" "$1" >&2; return 1; }
+  demo_valid_rollback_image_ref() { [[ "$1" == "$REQUESTED_IMAGE_REF" ]]; }
+  demo_pull_image_by_sha() { return 90; }
+  docker() {
+    case "$*" in
+      *"--format {{.Id}}"*) printf "%s\n" "$DIFFERENT_IMAGE_ID" ;;
+      *"org.opencontainers.image.revision"*) printf "%s\n" "$SHA" ;;
+      *) return 2 ;;
+    esac
+  }
+  demo_resolve_candidate_image
+' _ "$CANDIDATE_RESOLVER" "$LEGACY_IMAGE_REF" "$CACHED_IMAGE_ID" \
+  "$DIFFERENT_IMAGE_ID" > /dev/null 2> "$CANDIDATE_ID_MISMATCH_ERR"; then
+  printf '%s\n' 'not ok: cached candidate ID must match the running image ID' >&2
+  exit 1
+elif grep -Fq 'cached configuration rollout image does not match the running image ID' \
+  "$CANDIDATE_ID_MISMATCH_ERR"; then
+  printf '%s\n' 'ok: cached candidate ID must match the running image ID'
+else
+  printf '%s\n' 'not ok: cached candidate ID mismatch reports the expected guard' >&2
+  cat "$CANDIDATE_ID_MISMATCH_ERR" >&2
+  exit 1
+fi
+
+if bash -c '
+  set -Eeuo pipefail
+  source "$1/demo-common.sh"
+  DEMO_STATE_DIR=$2
+  DEMO_IMAGE_HISTORY_FILE=$DEMO_STATE_DIR/successful-images.json
+  mkdir -p "$DEMO_STATE_DIR"
+  printf "[]\n" > "$DEMO_IMAGE_HISTORY_FILE"
+  chmod 0600 "$DEMO_IMAGE_HISTORY_FILE"
+  source "$1/image-retention.sh"
+  stat() {
+    if [[ "$1" == -c && "$2" == "%u:%a" ]]; then
+      printf "0:600\n"
+    else
+      command stat "$@"
+    fi
+  }
+  demo_record_successful_image \
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
+    ghcr.io/teagramhq/teagram-server-demo@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
+    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+    sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee \
+    registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+  jq -e --arg candidate ghcr.io/teagramhq/teagram-server-demo@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd \
+    --arg previous registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff \
+    "length == 2 and .[0].image_ref == \$candidate and .[1].image_ref == \$previous" \
+    "$DEMO_IMAGE_HISTORY_FILE" >/dev/null
+' _ "$SCRIPT_DIR" "$TMP_DIR/legacy-image-history"; then
+  printf '%s\n' 'ok: successful image history accepts and records a cached legacy candidate'
+else
+  printf '%s\n' 'not ok: successful image history accepts and records a cached legacy candidate' >&2
+  exit 1
+fi
+
 trap - EXIT
 rm -rf -- "$TMP_DIR"

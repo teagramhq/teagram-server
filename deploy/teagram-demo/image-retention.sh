@@ -56,12 +56,11 @@ demo_initialize_image_history() {
 demo_record_successful_image() {
   local revision=$1 image_id=$2 image_ref=$3 previous_revision=$4 previous_image_id=$5 previous_image_ref=$6
   local history temporary
-  [[ "$revision" =~ ^[0-9a-f]{40}$ && "$image_id" =~ ^sha256:[0-9a-f]{64}$ &&
-    "$image_ref" == "$DEMO_IMAGE_REPOSITORY@sha256:"* &&
-    "${image_ref#"$DEMO_IMAGE_REPOSITORY@sha256:"}" =~ ^[0-9a-f]{64}$ ]] || {
+  if ! [[ "$revision" =~ ^[0-9a-f]{40}$ && "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+    ! demo_valid_rollback_image_ref "$image_ref"; then
     demo_fail 'new successful image identity is invalid'
     return 1
-  }
+  fi
   demo_image_history_valid || return 1
   history=$(<"$DEMO_IMAGE_HISTORY_FILE") || return 1
   temporary=$(mktemp "$DEMO_STATE_DIR/successful-images.XXXXXXXX") || return 1
