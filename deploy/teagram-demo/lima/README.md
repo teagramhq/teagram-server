@@ -120,10 +120,11 @@ this from the checkout as root. It stops unless the active reference is a
 tailnet digest:
 
 ```sh
-ACTIVE_REF=$(jq -er '.image_ref' .state/teagram-demo/active-release.json) &&
-printf '%s\n' "$ACTIVE_REF" |
-  grep -Eq '^registry\.tailaa4918\.ts\.net/teagram-server/teagram-server-demo@sha256:[0-9a-f]{64}$' ||
-  { printf 'active release is not a tailnet demo digest\n' >&2; false; } &&
+ACTIVE_REF=$(jq -rse '
+  select(length == 1) | .[0].image_ref
+  | select(type == "string" and (test("\n") | not)
+    and test("^registry\\.tailaa4918\\.ts\\.net/teagram-server/teagram-server-demo@sha256:[0-9a-f]{64}$"))
+' .state/teagram-demo/active-release.json) &&
 test "$(grep -c '^TEAGRAM_DEMO_IMAGE_REF=' /var/lib/teagram-demo/lima.env)" = 1 &&
 sed -i "s#^TEAGRAM_DEMO_IMAGE_REF=.*#TEAGRAM_DEMO_IMAGE_REF=$ACTIVE_REF#" \
   /var/lib/teagram-demo/lima.env &&
