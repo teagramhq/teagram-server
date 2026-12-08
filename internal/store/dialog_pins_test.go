@@ -134,6 +134,31 @@ func TestDialogsWithPinsUsesCustomPlans(t *testing.T) {
 	}
 }
 
+func TestDialogsWithPinsRunsThroughSQLiteRawPool(t *testing.T) {
+	t.Parallel()
+	s := openDialogPinsStore(t)
+	ctx := context.Background()
+	owner, err := s.CreateUser(ctx, "+15551369981")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	peer, err := s.CreateUser(ctx, "+15551369982")
+	if err != nil {
+		t.Fatalf("create peer: %v", err)
+	}
+	if _, _, _, _, err := s.SendMessage(ctx, owner.ID, peer.ID, "dialog with custom-plan wrapper", 6981, 0, 0); err != nil {
+		t.Fatalf("send message: %v", err)
+	}
+
+	dialogs, err := s.DialogsWithPins(ctx, owner.ID, 0, 0, 0, 10, false)
+	if err != nil {
+		t.Fatalf("read dialogs with pins: %v", err)
+	}
+	if len(dialogs) != 1 || dialogs[0].PeerID != peer.ID {
+		t.Fatalf("dialogs with pins = %v, want peer %d", dialogs, peer.ID)
+	}
+}
+
 func TestDialogPinPositionMustBePresent(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

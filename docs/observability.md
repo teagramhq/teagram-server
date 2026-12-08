@@ -152,8 +152,9 @@ These values are not rolling process counters:
 `storage_rows` is a fixed object with `users`, `messages`, `events`,
 `channels`, `channel_messages`, `chats`, `files`, and `auth_keys`. `users`,
 `channels`, and `chats` are exact counts. The other rows use PostgreSQL's
-`pg_class.reltuples` estimate to avoid a full-table scan. A negative estimate
-means unavailable and must not be shown as zero.
+`pg_class.reltuples` estimate to avoid a full-table scan. In SQLite mode, those
+five estimates are unavailable because SQLite has no bounded row-count
+catalog. A negative estimate means unavailable and must not be shown as zero.
 
 ### Delivery lag
 

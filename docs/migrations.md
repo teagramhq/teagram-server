@@ -196,6 +196,46 @@ The lexemes are sensitive message-derived data. Their access, retention,
 erasure, and rollback boundaries are documented in the
 [message-search postings threat model](security.md#threat-model-private-message-search-postings).
 
+### SQLite global-search postings
+
+SQLite migration `20261207000003_search_global_postings.sql` adds owner-scoped
+message-token and channel-scoped post-token indexes for `SearchGlobalPage`.
+Database open builds them from existing rows in resumable batches of 500
+messages or posts per transaction before the store becomes available. Migration
+`20261207000004_search_global_compound_terms.sql` resets that progress so
+existing databases are rescanned with compound-aware tokenization. Migration
+`20261207000005_search_numeric_url_tokens.sql` rebuilds the FTS5 indexes with
+PostgreSQL-compatible numeric, URL, and slash-compound tokens, then resets
+posting progress so old split lexemes are replaced in the same bounded batches.
+`20261208000001_search_slash_compound_tokens.sql` rebuilds all FTS5 indexes and
+resets posting progress for databases that already applied migration 05 with
+split slash tokens. Existing message and post postings are rescanned in batches
+of 500 before the store becomes available; the duration grows with indexed row
+counts. Migration `20261208000002_search_url_scheme_tokens.sql` rebuilds all
+FTS5 indexes and resets posting progress so URL protocol schemes are omitted
+from persisted terms, matching PostgreSQL's `simple` configuration. Existing
+message and post postings are rescanned in batches of 500 before the store
+becomes available; the duration grows with indexed row counts. A database
+applying multiple pending tokenization migrations rebuilds FTS5 once per
+migration, then performs one postings backfill after all pending migrations
+complete. Each FTS5 rebuild scans indexed messages, posts, users, and channels
+in its migration transaction. Triggers maintain tokens for later inserts, text
+edits, and hard deletes.
+
+An application rollback to a binary containing migrations through
+`20261208000002` and registering `sqlite_search_terms_json` can use the migrated
+database. A binary predating an applied SQLite migration cannot open it because
+the migrator rejects the recorded version. To use an older binary, stop the
+server and restore a complete database backup from before the first migration
+that binary does not contain; this discards writes made after the backup. A
+binary predating `20261207000003` also requires a backup from before that
+migration because it lacks the trigger function. If no compatible backup is
+available, use a binary that contains the applied migrations and registers the
+trigger function. There is no supported in-place downgrade.
+The lexemes are plaintext message-derived data in the encrypted SQLite
+database, with the same retention and access boundaries described in the
+[SQLite FTS5 threat model](security.md#sqlite-fts5-indexes).
+
 Browser acceptance binding evidence is an additive, unenrolled expansion.
 Its versioned read API, owner-only enrollment transaction, retention and rollback
 contract are documented in [browser-acceptance-binding-evidence.md](browser-acceptance-binding-evidence.md).

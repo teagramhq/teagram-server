@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -10,6 +11,30 @@ import (
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
+
+func TestMetricsSQLiteStorageCountsStayUnknown(t *testing.T) {
+	if os.Getenv("TG_DIALECT") != "sqlite" {
+		t.Skip("requires TG_DIALECT=sqlite")
+	}
+	t.Parallel()
+
+	s := open(t)
+	snap, err := s.Metrics(context.Background())
+	if err != nil {
+		t.Fatalf("metrics: %v", err)
+	}
+	for name, got := range map[string]int64{
+		"messages":         snap.StorageRows.Messages,
+		"message_events":   snap.StorageRows.Events,
+		"channel_messages": snap.StorageRows.ChannelMessages,
+		"files":            snap.StorageRows.Files,
+		"auth_keys":        snap.StorageRows.AuthKeys,
+	} {
+		if got != -1 {
+			t.Errorf("storage row estimate for %s = %d, want unavailable sentinel -1", name, got)
+		}
+	}
+}
 
 func TestMetrics_Empty(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses StorePool raw SQL for metrics state")

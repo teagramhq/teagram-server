@@ -1791,6 +1791,112 @@ func (q *Queries) UserStickerSetAlreadyInstalled(ctx context.Context, arg UserSt
 	return exists, err
 }
 
+const userStickerSetMessageReferencedFileIDs = `-- name: UserStickerSetMessageReferencedFileIDs :many
+WITH requested AS (
+    SELECT DISTINCT CAST(value AS TEXT) AS file_id
+    FROM json_each(?1)
+), visible_channels AS (
+    SELECT cp.channel_id, cp.available_min_id
+    FROM channel_participants cp
+    JOIN channels c ON c.id = cp.channel_id
+    WHERE cp.user_id = ?2
+      AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+      AND c.deleted_at IS NULL
+), referenced AS (
+    SELECT CAST(ref.file_id AS TEXT) AS file_id
+    FROM requested
+    JOIN _sqlite_custom_emoji_message_references AS ref
+      INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
+      ON ref.file_id = CAST(requested.file_id AS INTEGER)
+    JOIN messages m ON m.owner_id = ref.scope_id AND m.local_id = ref.local_id
+    WHERE ref.source_kind = 0
+      AND ref.scope_id = ?2
+      AND ref.entity_type = ?3
+      AND m.deleted = false
+      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+
+    UNION ALL
+
+    SELECT CAST(ref.file_id AS TEXT) AS file_id
+    FROM requested
+    JOIN _sqlite_custom_emoji_message_references AS ref
+      INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
+      ON ref.file_id = CAST(requested.file_id AS INTEGER)
+    JOIN visible_channels vc ON vc.channel_id = ref.scope_id
+    JOIN channel_messages cm ON cm.channel_id = ref.scope_id AND cm.local_id = ref.local_id
+    WHERE ref.source_kind = 1
+      AND ref.entity_type = ?3
+      AND cm.local_id > vc.available_min_id
+      AND cm.deleted = false
+      AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+
+    UNION ALL
+
+    SELECT CAST(ref.file_id AS TEXT) AS file_id
+    FROM requested
+    JOIN _sqlite_custom_emoji_message_references AS ref
+      INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
+      ON ref.file_id = CAST(requested.file_id AS INTEGER)
+    JOIN poll_message_copies copy
+      ON copy.owner_id = ref.scope_id AND copy.local_id = ref.local_id
+    JOIN messages m ON m.owner_id = copy.owner_id AND m.local_id = copy.local_id
+    WHERE ref.source_kind = 2
+      AND ref.scope_id = ?2
+      AND ref.entity_type = ?3
+      AND m.deleted = false
+      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+
+    UNION ALL
+
+    SELECT CAST(ref.file_id AS TEXT) AS file_id
+    FROM requested
+    JOIN _sqlite_custom_emoji_message_references AS ref
+      INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
+      ON ref.file_id = CAST(requested.file_id AS INTEGER)
+    JOIN visible_channels vc ON vc.channel_id = ref.scope_id
+    JOIN channel_poll_messages copy
+      ON copy.channel_id = ref.scope_id AND copy.local_id = ref.local_id
+    JOIN channel_messages cm
+      ON cm.channel_id = copy.channel_id AND cm.local_id = copy.local_id
+    WHERE ref.source_kind = 3
+      AND ref.entity_type = ?3
+      AND cm.local_id > vc.available_min_id
+      AND cm.deleted = false
+      AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+)
+SELECT DISTINCT CAST(requested.file_id AS INTEGER)
+FROM requested
+JOIN referenced USING (file_id);
+`
+
+type UserStickerSetMessageReferencedFileIDsParams struct {
+	FileIds    []string
+	OwnerID    int64
+	EntityType int32
+}
+
+// Only a caller-visible stored message or poll copy keeps a removed or deleted
+// custom emoji document resolvable. Current set members are served from set state.
+func (q *Queries) UserStickerSetMessageReferencedFileIDs(ctx context.Context, arg UserStickerSetMessageReferencedFileIDsParams) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, userStickerSetMessageReferencedFileIDs, arg.FileIds, arg.OwnerID, arg.EntityType)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var requested_file_id int64
+		if err := rows.Scan(&requested_file_id); err != nil {
+			return nil, err
+		}
+		items = append(items, requested_file_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const userStickerSetShortNameExists = `-- name: UserStickerSetShortNameExists :one
 SELECT EXISTS (
     SELECT 1 FROM user_created_sticker_sets WHERE lower(short_name) = lower(?1)

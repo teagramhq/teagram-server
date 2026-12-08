@@ -75,6 +75,53 @@ func (q *Queries) ActiveOrdinaryMessageInDialog(ctx context.Context, arg ActiveO
 	return i, err
 }
 
+const backfillMessageSearchDialogPostings = `-- name: BackfillMessageSearchDialogPostings :one
+WITH source_messages AS (
+    SELECT local_id
+    FROM messages
+    WHERE owner_id = ?2
+      AND peer_type = ?3
+      AND peer_id = ?4
+      AND local_id > ?1
+    ORDER BY local_id
+    LIMIT ?5
+)
+SELECT COALESCE(MAX(local_id), ?1) AS next_local_id,
+       COUNT(local_id) AS processed_count
+FROM source_messages;
+`
+
+type BackfillMessageSearchDialogPostingsParams struct {
+	LastLocalID int64
+	OwnerID     int64
+	PeerType    int16
+	PeerID      int64
+	BatchSize   int32
+}
+
+type BackfillMessageSearchDialogPostingsRow struct {
+	NextLocalID    int64
+	ProcessedCount int64
+}
+
+// Rebuild one bounded range of a marked dialog. The source CTE locks at most
+// batch_size message rows in local_id order before clearing their postings.
+// Deletes and inserts update posting counts in this transaction; the source
+// snapshot, row locks, and dialog lock bucket keep writers from deadlocking
+// with this chunk or restoring stale terms.
+func (q *Queries) BackfillMessageSearchDialogPostings(ctx context.Context, arg BackfillMessageSearchDialogPostingsParams) (BackfillMessageSearchDialogPostingsRow, error) {
+	row := q.db.QueryRowContext(ctx, backfillMessageSearchDialogPostings,
+		arg.LastLocalID,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.PeerID,
+		arg.BatchSize,
+	)
+	var i BackfillMessageSearchDialogPostingsRow
+	err := row.Scan(&i.NextLocalID, &i.ProcessedCount)
+	return i, err
+}
+
 const botHasStartedPrivateChat = `-- name: BotHasStartedPrivateChat :one
 SELECT EXISTS (
     SELECT 1 FROM messages
@@ -171,6 +218,274 @@ func (q *Queries) ChatMessageCopiesForDeletion(ctx context.Context, arg ChatMess
 		return nil, err
 	}
 	return items, nil
+}
+
+const countAllFilteredMessages = `-- name: CountAllFilteredMessages :many
+SELECT 1 AS filter, count(*) AS count
+FROM messages m
+WHERE (?1 & 1) <> 0
+  AND m.owner_id = ?2
+  AND m.peer_type = ?3
+  AND m.peer_id = ?4
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND (m.peer_type <> 2 OR EXISTS (SELECT 1 FROM chat_participants cp WHERE cp.chat_id = m.peer_id
+  AND cp.user_id = m.owner_id))
+  AND m.file_id <> 0
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = m.file_id
+  AND f.stored = true
+  AND f.media_kind = 'document')
+UNION ALL
+SELECT 2 AS filter, count(*) AS count
+FROM messages m
+WHERE (?1 & 2) <> 0
+  AND m.owner_id = ?2
+  AND m.peer_type = ?3
+  AND m.peer_id = ?4
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND (m.peer_type <> 2 OR EXISTS (SELECT 1 FROM chat_participants cp WHERE cp.chat_id = m.peer_id
+  AND cp.user_id = m.owner_id))
+  AND m.file_id <> 0
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = m.file_id
+  AND f.stored = true
+  AND f.media_kind = 'photo')
+UNION ALL
+SELECT 3 AS filter, count(*) AS count
+FROM messages m
+WHERE (?1 & 4) <> 0
+  AND m.owner_id = ?2
+  AND m.peer_type = ?3
+  AND m.peer_id = ?4
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND (m.peer_type <> 2 OR EXISTS (SELECT 1 FROM chat_participants cp WHERE cp.chat_id = m.peer_id
+  AND cp.user_id = m.owner_id))
+  AND CASE WHEN instr(m.message, '.') > 0 OR instr(m.message, '://') > 0
+    THEN sqlite_message_has_url(m.message)
+    ELSE false END
+UNION ALL
+SELECT 4 AS filter, count(*) AS count
+FROM messages m
+WHERE (?1 & 8) <> 0
+  AND m.owner_id = ?2
+  AND m.peer_type = ?3
+  AND m.peer_id = ?4
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND (m.peer_type <> 2 OR EXISTS (SELECT 1 FROM chat_participants cp WHERE cp.chat_id = m.peer_id
+  AND cp.user_id = m.owner_id))
+  AND m.file_id <> 0
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = m.file_id
+  AND f.stored = true
+  AND sqlite_text_array_contains(f.subtype_rights, 'send_videos') )
+UNION ALL
+SELECT 5 AS filter, count(*) AS count
+FROM messages m
+WHERE (?1 & 16) <> 0
+  AND m.owner_id = ?2
+  AND m.peer_type = ?3
+  AND m.peer_id = ?4
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND (m.peer_type <> 2 OR EXISTS (SELECT 1 FROM chat_participants cp WHERE cp.chat_id = m.peer_id
+  AND cp.user_id = m.owner_id))
+  AND m.file_id <> 0
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = m.file_id
+  AND f.stored = true
+  AND sqlite_text_array_contains(f.subtype_rights, 'send_gifs') )
+UNION ALL
+SELECT 6 AS filter, count(*) AS count
+FROM messages m
+WHERE (?1 & 32) <> 0
+  AND m.owner_id = ?2
+  AND m.peer_type = ?3
+  AND m.peer_id = ?4
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND (m.peer_type <> 2 OR EXISTS (SELECT 1 FROM chat_participants cp WHERE cp.chat_id = m.peer_id
+  AND cp.user_id = m.owner_id))
+  AND EXISTS (SELECT 1 FROM poll_message_copies pmc WHERE pmc.owner_id = m.owner_id
+  AND pmc.local_id = m.local_id)
+UNION ALL
+SELECT 7 AS filter, count(*) AS count
+FROM messages m
+WHERE (?1 & 64) <> 0
+  AND m.owner_id = ?2
+  AND m.peer_type = ?3
+  AND m.peer_id = ?4
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND (m.peer_type <> 2 OR EXISTS (SELECT 1 FROM chat_participants cp WHERE cp.chat_id = m.peer_id
+  AND cp.user_id = m.owner_id))
+  AND m.file_id <> 0
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = m.file_id
+  AND f.stored = true
+  AND (sqlite_text_array_contains(f.subtype_rights, 'send_roundvideos') OR sqlite_text_array_contains(f.subtype_rights, 'send_voices')) )
+UNION ALL
+SELECT 8 AS filter, count(*) AS count
+FROM messages m
+WHERE (?1 & 128) <> 0
+  AND m.owner_id = ?2
+  AND m.peer_type = ?3
+  AND m.peer_id = ?4
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND (m.peer_type <> 2 OR EXISTS (SELECT 1 FROM chat_participants cp WHERE cp.chat_id = m.peer_id
+  AND cp.user_id = m.owner_id))
+  AND m.file_id <> 0
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = m.file_id
+  AND f.stored = true
+  AND sqlite_text_array_contains(f.subtype_rights, 'send_audios') )
+UNION ALL
+SELECT 9 AS filter, count(*) AS count
+FROM messages m
+WHERE (?1 & 256) <> 0
+  AND m.owner_id = ?2
+  AND m.peer_type = ?3
+  AND m.peer_id = ?4
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND (m.peer_type <> 2 OR EXISTS (SELECT 1 FROM chat_participants cp WHERE cp.chat_id = m.peer_id
+  AND cp.user_id = m.owner_id))
+  AND m.file_id <> 0
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = m.file_id
+  AND f.stored = true
+  AND (f.media_kind = 'photo' OR sqlite_text_array_contains(f.subtype_rights, 'send_videos')));
+`
+
+type CountAllFilteredMessagesParams struct {
+	FilterMask int32
+	OwnerID    int64
+	PeerType   int16
+	PeerID     int64
+}
+
+type CountAllFilteredMessagesRow struct {
+	Filter int16
+	Count  int64
+}
+
+// One bit per MediaSearchFilter, in enum order. Keep each predicate aligned
+// with CountFilteredMessages so batched counters match individual searches.
+// Each requested filter runs its original count predicate in one statement,
+// preserving its index plan while sharing the transaction and round trip.
+func (q *Queries) CountAllFilteredMessages(ctx context.Context, arg CountAllFilteredMessagesParams) ([]CountAllFilteredMessagesRow, error) {
+	rows, err := q.db.QueryContext(ctx, countAllFilteredMessages,
+		arg.FilterMask,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.PeerID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CountAllFilteredMessagesRow
+	for rows.Next() {
+		var i CountAllFilteredMessagesRow
+		if err := rows.Scan(&i.Filter, &i.Count); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const countFilteredMessages = `-- name: CountFilteredMessages :one
+SELECT count(*)
+FROM messages m
+WHERE m.owner_id = ?1
+  AND m.peer_type = ?2
+  AND m.peer_id = ?3
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND (m.peer_type <> 2 OR EXISTS (
+      SELECT 1 FROM chat_participants cp
+      WHERE cp.chat_id = m.peer_id AND cp.user_id = m.owner_id
+  ))
+  AND CASE ?4
+      WHEN 1 THEN m.file_id <> 0 AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+            AND f.media_kind = 'document'
+      )
+      WHEN 2 THEN m.file_id <> 0 AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+            AND f.media_kind = 'photo'
+      )
+      WHEN 3 THEN sqlite_message_has_url(m.message)
+      WHEN 4 THEN m.file_id <> 0 AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+            AND sqlite_text_array_contains(f.subtype_rights, 'send_videos')
+      )
+      WHEN 5 THEN m.file_id <> 0 AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+            AND sqlite_text_array_contains(f.subtype_rights, 'send_gifs')
+      )
+      WHEN 6 THEN EXISTS (
+          SELECT 1 FROM poll_message_copies pmc
+          WHERE pmc.owner_id = m.owner_id AND pmc.local_id = m.local_id
+      )
+      WHEN 7 THEN m.file_id <> 0 AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+            AND (sqlite_text_array_contains(f.subtype_rights, 'send_roundvideos') OR sqlite_text_array_contains(f.subtype_rights, 'send_voices'))
+      )
+      WHEN 8 THEN m.file_id <> 0 AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+            AND sqlite_text_array_contains(f.subtype_rights, 'send_audios')
+      )
+      WHEN 9 THEN m.file_id <> 0 AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+            AND (f.media_kind = 'photo' OR sqlite_text_array_contains(f.subtype_rights, 'send_videos'))
+      )
+      ELSE false
+  END
+  AND (?5 = '' OR EXISTS (SELECT 1 FROM messages_search_fts WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?5)));
+`
+
+type CountFilteredMessagesParams struct {
+	OwnerID  int64
+	PeerType int16
+	PeerID   int64
+	Filter   int16
+	Query    string
+}
+
+// Filtered shared-media searches count and page only the caller's owned rows.
+// Chat membership is repeated in the predicate so a removal between the
+// handler's admission check and this read cannot expose retained chat copies.
+// Filter values are 1=document, 2=photo, 3=URL, 4=video, 5=GIF, 6=poll,
+// 7=round video or voice, 8=audio, and 9=photo or video. The two file-backed
+// tabs are split on files.media_kind, so a photo is counted and listed under
+// Photos only and a document under Files only.
+// Polls are matched only through the caller's own local message copy. File
+// subtypes are matched only while the stored body can be rendered. URL
+// detection runs in Postgres over one authorized peer's rows; the app does not
+// load a dialog history to classify links.
+func (q *Queries) CountFilteredMessages(ctx context.Context, arg CountFilteredMessagesParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countFilteredMessages,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.PeerID,
+		arg.Filter,
+		arg.Query,
+	)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const deleteHistoryBatch = `-- name: DeleteHistoryBatch :many
@@ -488,6 +803,28 @@ func (q *Queries) LockMessageCopiesForSearchPostings(ctx context.Context, arg Lo
 	return items, nil
 }
 
+const lockMessageSearchPostingDialogBuckets = `-- name: LockMessageSearchPostingDialogBuckets :one
+SELECT true AS locked
+WHERE COALESCE(json_array_length(?1), 0) >= 0
+  AND COALESCE(json_array_length(?2), 0) >= 0
+  AND COALESCE(json_array_length(?3), 0) >= 0;
+`
+
+type LockMessageSearchPostingDialogBucketsParams struct {
+	OwnerIds  []int64
+	PeerTypes []int16
+	PeerIds   []int64
+}
+
+// Lock the complete affected dialog-bucket set in one sorted helper call,
+// after all message rows have been locked.
+func (q *Queries) LockMessageSearchPostingDialogBuckets(ctx context.Context, arg LockMessageSearchPostingDialogBucketsParams) (bool, error) {
+	row := q.db.QueryRowContext(ctx, lockMessageSearchPostingDialogBuckets, arg.OwnerIds, arg.PeerTypes, arg.PeerIds)
+	var lock_message_search_posting_dialogs bool
+	err := row.Scan(&lock_message_search_posting_dialogs)
+	return lock_message_search_posting_dialogs, err
+}
+
 const lockMessageSearchUnreadyDialog = `-- name: LockMessageSearchUnreadyDialog :one
 SELECT last_local_id
 FROM message_search_unready_dialogs
@@ -746,6 +1083,472 @@ ORDER BY owner_id;
 // the entire table instead of nothing.
 func (q *Queries) MessagesByFanout(ctx context.Context, fanoutID int64) ([]Message, error) {
 	rows, err := q.db.QueryContext(ctx, messagesByFanout, fanoutID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Message
+	for rows.Next() {
+		var i Message
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.LocalID,
+			&i.PeerID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.Out,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.PeerLocalID,
+			&i.PeerType,
+			&i.FanoutID,
+			&i.ActionType,
+			&i.ActionUserID,
+			&i.FileID,
+			&i.ReplyToMsgID,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.MessageTsv,
+			&i.ReplyToTrusted,
+			&i.GroupedID,
+			&i.FwdPostAuthor,
+			&i.TtlPeriod,
+			&i.ExpiresAt,
+			&i.Entities,
+			&i.StickerDocumentID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchFilteredMessagesPage = `-- name: SearchFilteredMessagesPage :many
+WITH page AS (
+    SELECT m.local_id
+    FROM messages m
+    WHERE m.owner_id = ?1
+      AND m.peer_type = ?2
+      AND m.peer_id = ?3
+      AND m.peer_type IN (1, 2)
+      AND m.deleted = false
+      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+      AND (m.peer_type <> 2 OR EXISTS (
+          SELECT 1 FROM chat_participants cp
+          WHERE cp.chat_id = m.peer_id AND cp.user_id = m.owner_id
+      ))
+      AND CASE ?4
+          WHEN 1 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND f.media_kind = 'document'
+          )
+          WHEN 2 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND f.media_kind = 'photo'
+          )
+          WHEN 3 THEN sqlite_message_has_url(m.message)
+          WHEN 4 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND sqlite_text_array_contains(f.subtype_rights, 'send_videos')
+          )
+          WHEN 5 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND sqlite_text_array_contains(f.subtype_rights, 'send_gifs')
+          )
+          WHEN 6 THEN EXISTS (
+              SELECT 1 FROM poll_message_copies pmc
+              WHERE pmc.owner_id = m.owner_id AND pmc.local_id = m.local_id
+          )
+          WHEN 7 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND (sqlite_text_array_contains(f.subtype_rights, 'send_roundvideos') OR sqlite_text_array_contains(f.subtype_rights, 'send_voices'))
+          )
+          WHEN 8 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND sqlite_text_array_contains(f.subtype_rights, 'send_audios')
+          )
+          WHEN 9 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND (f.media_kind = 'photo' OR sqlite_text_array_contains(f.subtype_rights, 'send_videos'))
+          )
+          ELSE false
+      END
+      AND (?5 = '' OR EXISTS (SELECT 1 FROM messages_search_fts WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?5)))
+      AND (?6 = 0 OR m.local_id < ?6)
+      AND (?7 <= 0 OR m.local_id < ?7)
+      AND (?8 <= 0 OR m.local_id > ?8)
+    ORDER BY m.local_id DESC
+    LIMIT ?10
+    OFFSET sqlite_greatest(0, ?9)
+)
+SELECT m.*
+FROM messages m
+JOIN page ON page.local_id = m.local_id
+WHERE m.owner_id = ?1
+  AND m.peer_type = ?2
+  AND m.peer_id = ?3
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+ORDER BY m.local_id DESC;
+
+
+
+`
+
+type SearchFilteredMessagesPageParams struct {
+	OwnerID   int64
+	PeerType  int16
+	PeerID    int64
+	Filter    int16
+	Query     string
+	OffsetID  int64
+	MaxID     int64
+	MinID     int64
+	AddOffset int64
+	Lim       int32
+}
+
+func (q *Queries) SearchFilteredMessagesPage(ctx context.Context, arg SearchFilteredMessagesPageParams) ([]Message, error) {
+	rows, err := q.db.QueryContext(ctx, searchFilteredMessagesPage,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.PeerID,
+		arg.Filter,
+		arg.Query,
+		arg.OffsetID,
+		arg.MaxID,
+		arg.MinID,
+		arg.AddOffset,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Message
+	for rows.Next() {
+		var i Message
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.LocalID,
+			&i.PeerID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.Out,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.PeerLocalID,
+			&i.PeerType,
+			&i.FanoutID,
+			&i.ActionType,
+			&i.ActionUserID,
+			&i.FileID,
+			&i.ReplyToMsgID,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.MessageTsv,
+			&i.ReplyToTrusted,
+			&i.GroupedID,
+			&i.FwdPostAuthor,
+			&i.TtlPeriod,
+			&i.ExpiresAt,
+			&i.Entities,
+			&i.StickerDocumentID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchFilteredMessagesPageAround = `-- name: SearchFilteredMessagesPageAround :many
+WITH matching AS MATERIALIZED (
+    SELECT m.local_id
+    FROM messages m
+    WHERE m.owner_id = ?1
+      AND m.peer_type = ?2
+      AND m.peer_id = ?3
+      AND m.peer_type IN (1, 2)
+      AND m.deleted = false
+      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+      AND (m.peer_type <> 2 OR EXISTS (
+          SELECT 1 FROM chat_participants cp
+          WHERE cp.chat_id = m.peer_id AND cp.user_id = m.owner_id
+      ))
+      AND CASE ?4
+          WHEN 1 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND f.media_kind = 'document'
+          )
+          WHEN 2 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND f.media_kind = 'photo'
+          )
+          WHEN 3 THEN sqlite_message_has_url(m.message)
+          WHEN 4 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND sqlite_text_array_contains(f.subtype_rights, 'send_videos')
+          )
+          WHEN 5 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND sqlite_text_array_contains(f.subtype_rights, 'send_gifs')
+          )
+          WHEN 6 THEN EXISTS (
+              SELECT 1 FROM poll_message_copies pmc
+              WHERE pmc.owner_id = m.owner_id AND pmc.local_id = m.local_id
+          )
+          WHEN 7 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND (sqlite_text_array_contains(f.subtype_rights, 'send_roundvideos') OR sqlite_text_array_contains(f.subtype_rights, 'send_voices'))
+          )
+          WHEN 8 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND sqlite_text_array_contains(f.subtype_rights, 'send_audios')
+          )
+          WHEN 9 THEN m.file_id <> 0 AND EXISTS (
+              SELECT 1 FROM files f WHERE f.id = m.file_id AND f.stored = true
+                AND (f.media_kind = 'photo' OR sqlite_text_array_contains(f.subtype_rights, 'send_videos'))
+          )
+          ELSE false
+      END
+      AND (?5 = '' OR EXISTS (SELECT 1 FROM messages_search_fts WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?5)))
+      AND (?6 <= 0 OR m.local_id < ?6)
+      AND (?7 <= 0 OR m.local_id > ?7)
+), page_offset AS (
+    SELECT sqlite_greatest(
+        COUNT(*) FILTER (WHERE local_id >= ?8) + ?9,
+        0
+    ) AS skip
+    FROM matching
+), page AS (
+    SELECT local_id FROM matching
+    ORDER BY local_id DESC
+    LIMIT ?10
+    OFFSET (SELECT skip FROM page_offset)
+)
+SELECT m.*
+FROM messages m
+JOIN page ON page.local_id = m.local_id
+WHERE m.owner_id = ?1
+  AND m.peer_type = ?2
+  AND m.peer_id = ?3
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+ORDER BY m.local_id DESC;
+
+
+
+
+
+`
+
+type SearchFilteredMessagesPageAroundParams struct {
+	OwnerID   int64
+	PeerType  int16
+	PeerID    int64
+	Filter    int16
+	Query     string
+	MaxID     int64
+	MinID     int64
+	OffsetID  int64
+	AddOffset int64
+	Lim       int32
+}
+
+// SearchFilteredMessagesPageAround counts the filter-matched rows before the
+// anchor so negative add_offset can select a page around offset_id.
+func (q *Queries) SearchFilteredMessagesPageAround(ctx context.Context, arg SearchFilteredMessagesPageAroundParams) ([]Message, error) {
+	rows, err := q.db.QueryContext(ctx, searchFilteredMessagesPageAround,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.PeerID,
+		arg.Filter,
+		arg.Query,
+		arg.MaxID,
+		arg.MinID,
+		arg.OffsetID,
+		arg.AddOffset,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Message
+	for rows.Next() {
+		var i Message
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.LocalID,
+			&i.PeerID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.Out,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.PeerLocalID,
+			&i.PeerType,
+			&i.FanoutID,
+			&i.ActionType,
+			&i.ActionUserID,
+			&i.FileID,
+			&i.ReplyToMsgID,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.MessageTsv,
+			&i.ReplyToTrusted,
+			&i.GroupedID,
+			&i.FwdPostAuthor,
+			&i.TtlPeriod,
+			&i.ExpiresAt,
+			&i.Entities,
+			&i.StickerDocumentID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchMessages = `-- name: SearchMessages :many
+SELECT m.*
+FROM messages_search_fts
+JOIN messages AS m ON m.rowid = messages_search_fts.rowid
+WHERE m.owner_id = ?1
+  AND m.peer_type = ?2
+  AND m.peer_id = ?3
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND messages_search_fts MATCH sqlite_fts5_query(?4)
+  AND (?5 = 0 OR m.local_id < ?5)
+ORDER BY m.local_id DESC
+LIMIT ?6;
+`
+
+type SearchMessagesParams struct {
+	OwnerID  int64
+	PeerType int16
+	PeerID   int64
+	Query    string
+	OffsetID int64
+	Lim      int32
+}
+
+func (q *Queries) SearchMessages(ctx context.Context, arg SearchMessagesParams) ([]Message, error) {
+	rows, err := q.db.QueryContext(ctx, searchMessages,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.PeerID,
+		arg.Query,
+		arg.OffsetID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Message
+	for rows.Next() {
+		var i Message
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.LocalID,
+			&i.PeerID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.Out,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.PeerLocalID,
+			&i.PeerType,
+			&i.FanoutID,
+			&i.ActionType,
+			&i.ActionUserID,
+			&i.FileID,
+			&i.ReplyToMsgID,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.MessageTsv,
+			&i.ReplyToTrusted,
+			&i.GroupedID,
+			&i.FwdPostAuthor,
+			&i.TtlPeriod,
+			&i.ExpiresAt,
+			&i.Entities,
+			&i.StickerDocumentID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchMessagesByPostings = `-- name: SearchMessagesByPostings :many
+SELECT m.*
+FROM messages_search_fts
+JOIN messages AS m ON m.rowid = messages_search_fts.rowid
+WHERE m.owner_id = ?1
+  AND m.peer_type = ?2
+  AND m.peer_id = ?3
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND messages_search_fts MATCH sqlite_fts5_query(?6)
+  AND (?4 = 0 OR m.local_id < ?4)
+ORDER BY m.local_id DESC
+LIMIT ?5;
+`
+
+type SearchMessagesByPostingsParams struct {
+	OwnerID  int64
+	PeerType int16
+	PeerID   int64
+	OffsetID int64
+	Lim      int32
+	Query    string
+}
+
+// SearchMessagesByPostings reads only the ordered lexeme postings for one
+// ready dialog. The per-dialog posting counts choose the rarest query lexeme
+// before the ordered walk; the tsquery check preserves full-query semantics.
+func (q *Queries) SearchMessagesByPostings(ctx context.Context, arg SearchMessagesByPostingsParams) ([]Message, error) {
+	rows, err := q.db.QueryContext(ctx, searchMessagesByPostings,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.PeerID,
+		arg.OffsetID,
+		arg.Lim,
+		arg.Query,
+	)
 	if err != nil {
 		return nil, err
 	}

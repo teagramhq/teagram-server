@@ -65,11 +65,11 @@ func (s *Store) LoadCatalogSnapshot(ctx context.Context) (*catalog.Snapshot, err
 	if err != nil {
 		return nil, err
 	}
-	changes, err := loadCatalogChanges(ctx, tx)
+	changes, err := loadCatalogChangesForDialect(ctx, tx, s.isSQLite())
 	if err != nil {
 		return nil, err
 	}
-	tombstones, err := loadCatalogTombstones(ctx, tx)
+	tombstones, err := loadCatalogTombstonesForDialect(ctx, tx, s.isSQLite())
 	if err != nil {
 		return nil, err
 	}
@@ -359,8 +359,66 @@ const catalogLatestTombstonesSQL = `
 	SELECT lang_pack, lang_code, version, key FROM latest
 `
 
+const sqliteCatalogLatestChangesSQL = `
+	WITH RECURSIVE latest AS (
+		SELECT c.lang_pack, c.lang_code, c.version, c.key, c.kind, c.value,
+		       c.plural_zero, c.plural_one, c.plural_two, c.plural_few,
+		       c.plural_many, c.plural_other, c.deleted
+		FROM language_catalog_changes c
+		WHERE c.rowid = (
+			SELECT rowid FROM language_catalog_changes
+			WHERE lang_code = $1
+			ORDER BY lang_pack, lang_code, key, version DESC LIMIT 1
+		)
+		UNION ALL
+		SELECT next.lang_pack, next.lang_code, next.version, next.key, next.kind, next.value,
+		       next.plural_zero, next.plural_one, next.plural_two, next.plural_few,
+		       next.plural_many, next.plural_other, next.deleted
+		FROM latest prior
+		JOIN language_catalog_changes next ON next.rowid = (
+			SELECT rowid FROM language_catalog_changes
+			WHERE lang_code = $1
+			  AND (lang_pack, lang_code, key) > (prior.lang_pack, prior.lang_code, prior.key)
+			ORDER BY lang_pack, lang_code, key, version DESC LIMIT 1
+		)
+	)
+	SELECT lang_pack, lang_code, version, key, kind, value, plural_zero,
+	       plural_one, plural_two, plural_few, plural_many, plural_other, deleted
+	FROM latest
+`
+
+const sqliteCatalogLatestTombstonesSQL = `
+	WITH RECURSIVE latest AS (
+		SELECT c.lang_pack, c.lang_code, c.version, c.key
+		FROM language_catalog_tombstones c
+		WHERE c.rowid = (
+			SELECT rowid FROM language_catalog_tombstones
+			WHERE lang_code = $1
+			ORDER BY lang_pack, lang_code, key, version DESC LIMIT 1
+		)
+		UNION ALL
+		SELECT next.lang_pack, next.lang_code, next.version, next.key
+		FROM latest prior
+		JOIN language_catalog_tombstones next ON next.rowid = (
+			SELECT rowid FROM language_catalog_tombstones
+			WHERE lang_code = $1
+			  AND (lang_pack, lang_code, key) > (prior.lang_pack, prior.lang_code, prior.key)
+			ORDER BY lang_pack, lang_code, key, version DESC LIMIT 1
+		)
+	)
+	SELECT lang_pack, lang_code, version, key FROM latest
+`
+
 func loadCatalogChanges(ctx context.Context, tx Tx) (map[catalogPackID][]catalog.Change, error) {
-	rows, err := tx.Query(ctx, catalogLatestChangesSQL, catalog.LanguageEnglish)
+	return loadCatalogChangesForDialect(ctx, tx, false)
+}
+
+func loadCatalogChangesForDialect(ctx context.Context, tx Tx, sqliteDialect bool) (map[catalogPackID][]catalog.Change, error) {
+	query := catalogLatestChangesSQL
+	if sqliteDialect {
+		query = sqliteCatalogLatestChangesSQL
+	}
+	rows, err := tx.Query(ctx, query, catalog.LanguageEnglish)
 	if err != nil {
 		return nil, fmt.Errorf("catalog snapshot changes: %w", err)
 	}
@@ -383,7 +441,15 @@ func loadCatalogChanges(ctx context.Context, tx Tx) (map[catalogPackID][]catalog
 }
 
 func loadCatalogTombstones(ctx context.Context, tx Tx) (map[catalogPackID][]catalog.Change, error) {
-	rows, err := tx.Query(ctx, catalogLatestTombstonesSQL, catalog.LanguageEnglish)
+	return loadCatalogTombstonesForDialect(ctx, tx, false)
+}
+
+func loadCatalogTombstonesForDialect(ctx context.Context, tx Tx, sqliteDialect bool) (map[catalogPackID][]catalog.Change, error) {
+	query := catalogLatestTombstonesSQL
+	if sqliteDialect {
+		query = sqliteCatalogLatestTombstonesSQL
+	}
+	rows, err := tx.Query(ctx, query, catalog.LanguageEnglish)
 	if err != nil {
 		return nil, fmt.Errorf("catalog snapshot tombstones: %w", err)
 	}

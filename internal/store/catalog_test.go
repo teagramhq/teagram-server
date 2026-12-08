@@ -46,6 +46,89 @@ func TestCatalogCachedStringsSurviveDatabaseClose(t *testing.T) {
 	}
 }
 
+func TestCatalogSnapshotLoadsStoredSQLiteCatalogHistory(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := open(t)
+	artifact := catalogFixture(t, map[string]string{"hello": "stored value"})
+	contentSHA, err := artifact.ContentSHA256()
+	if err != nil {
+		t.Fatalf("catalog content checksum: %v", err)
+	}
+	manifestSHA, err := artifact.ManifestSHA256()
+	if err != nil {
+		t.Fatalf("catalog manifest checksum: %v", err)
+	}
+	sourceSHA, err := hex.DecodeString(artifact.Source.SHA256)
+	if err != nil {
+		t.Fatalf("catalog source checksum: %v", err)
+	}
+	contentBytes, err := hex.DecodeString(contentSHA)
+	if err != nil {
+		t.Fatalf("decode catalog content checksum: %v", err)
+	}
+	manifestBytes, err := hex.DecodeString(manifestSHA)
+	if err != nil {
+		t.Fatalf("decode catalog manifest checksum: %v", err)
+	}
+	if err := store.ExecStoreSQLForTest(ctx, s, `
+		INSERT INTO language_catalog_packs (
+			lang_pack, lang_code, current_version, name, native_name, plural_code,
+			current_content_sha256, current_manifest_sha256, source_url, source_revision,
+			source_sha256, source_notice, attribution
+		) VALUES ($1, $2, 2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+		artifact.Pack, artifact.LanguageCode, artifact.Name, artifact.NativeName, artifact.PluralCode,
+		contentBytes, manifestBytes, artifact.Source.URL, artifact.Source.Revision, sourceSHA,
+		artifact.Source.Notice, artifact.Attribution); err != nil {
+		t.Fatalf("insert catalog pack: %v", err)
+	}
+	for _, version := range []int{1, 2} {
+		if err := store.ExecStoreSQLForTest(ctx, s, `
+			INSERT INTO language_catalog_versions (
+				lang_pack, lang_code, version, name, native_name, plural_code,
+				content_sha256, manifest_sha256, source_url, source_revision,
+				source_sha256, source_notice, attribution
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+			artifact.Pack, artifact.LanguageCode, version, artifact.Name, artifact.NativeName, artifact.PluralCode,
+			contentBytes, manifestBytes, artifact.Source.URL, artifact.Source.Revision, sourceSHA,
+			artifact.Source.Notice, artifact.Attribution); err != nil {
+			t.Fatalf("insert catalog version %d: %v", version, err)
+		}
+	}
+	entry := artifact.Entries[0]
+	if err := store.ExecStoreSQLForTest(ctx, s, `
+		INSERT INTO language_catalog_current_strings (
+			lang_pack, lang_code, key, kind, value, deleted, last_changed_version
+		) VALUES ($1, $2, $3, 0, $4, false, 1), ($1, $2, 'removed', 0, '', true, 2)`,
+		artifact.Pack, artifact.LanguageCode, entry.Key, entry.Value); err != nil {
+		t.Fatalf("insert catalog current strings: %v", err)
+	}
+	if err := store.ExecStoreSQLForTest(ctx, s, `
+		INSERT INTO language_catalog_changes (lang_pack, lang_code, version, key, kind, value, deleted)
+		VALUES ($1, $2, 1, $3, 0, $4, false), ($1, $2, 2, 'removed', 0, '', true)`,
+		artifact.Pack, artifact.LanguageCode, entry.Key, entry.Value); err != nil {
+		t.Fatalf("insert catalog changes: %v", err)
+	}
+	if err := store.ExecStoreSQLForTest(ctx, s, `
+		INSERT INTO language_catalog_tombstones (lang_pack, lang_code, version, key)
+		VALUES ($1, $2, 2, 'removed')`, artifact.Pack, artifact.LanguageCode); err != nil {
+		t.Fatalf("insert catalog tombstone: %v", err)
+	}
+
+	snapshot, err := s.LoadCatalogSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("load catalog snapshot: %v", err)
+	}
+	pack := snapshot.Pack(artifact.Pack, artifact.LanguageCode)
+	if pack == nil || pack.Version != 2 || pack.OldestVersion != 1 || len(pack.Entries) != 1 || pack.Entries[0] != entry {
+		t.Fatalf("loaded catalog pack = %+v, want stored version 2 and its current entry", pack)
+	}
+	difference := pack.Difference(1)
+	if len(difference.Entries) != 1 || difference.Entries[0].Key != "removed" || !difference.Entries[0].Deleted {
+		t.Fatalf("catalog difference = %+v, want removed tombstone", difference)
+	}
+}
+
 func TestCatalogSnapshotLoadsMetadataCurrentStringsAndHistoryAtomically(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses PostgreSQL catalog schema and migration fixtures")
 	t.Parallel()

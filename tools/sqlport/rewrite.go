@@ -49,7 +49,7 @@ var (
 		"max": {}, "min": {}, "nullif": {}, "now": {}, "octet_length": {}, "printf": {}, "quote": {}, "random": {},
 		"randomblob": {}, "replace": {}, "round": {}, "rtrim": {}, "sqlite_compileoption_get": {},
 		"sqlite_compileoption_used": {}, "sqlite_greatest": {}, "sqlite_least": {}, "sqlite_now_unix_micros": {},
-		"sqlite_source_id": {}, "sqlite_version": {}, "strftime": {}, "statement_timestamp": {}, "substr": {}, "substring": {},
+		"sqlite_search_terms_json": {}, "sqlite_source_id": {}, "sqlite_version": {}, "strftime": {}, "statement_timestamp": {}, "substr": {}, "substring": {},
 		"sum": {}, "time": {}, "total": {}, "total_changes": {}, "trim": {}, "typeof": {}, "unicode": {},
 		"transaction_timestamp": {}, "clock_timestamp": {}, "unixepoch": {}, "upper": {}, "zeroblob": {},
 		"greatest": {}, "least": {},
