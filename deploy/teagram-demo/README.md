@@ -240,12 +240,12 @@ tag lookup. The CI publisher's OAuth credentials, `ci-deploy` tailnet access,
 registry write authority, and residual risks are documented in the
 [demo image publishing threat model](image-publishing-threat-model.md).
 
-For the first cutover from GHCR, set Lima's bootstrap reference to the new
-tailnet registry digest before running its preflight. A failed rollout can
-restore the GHCR-only image that was active before cutover because the rollout
-records its local Docker image ID before pulling the candidate and restarts the
-cached image by its legacy digest. Keep that image on the host until the
-rollout commits; rollback does not fetch it from GHCR.
+For the first cutover from GHCR, leave Lima's bootstrap reference unchanged.
+The deployment preflight validates the trusted tailnet candidate digest
+without editing `lima.env`. Before pulling it, the rollout records the verified
+running GHCR digest as Lima's active release, so a failed candidate pull leaves
+reboot selection on the cached GHCR image. Keep that image on the host until
+the rollout commits; rollback does not fetch it from GHCR.
 
 ## First install
 

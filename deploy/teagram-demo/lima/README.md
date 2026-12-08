@@ -33,7 +33,7 @@ Nothing secret is in the repository.
 
 | Path | Mode | Contents |
 | --- | --- | --- |
-| `/var/lib/teagram-demo/lima.env` | root:root 0600 | `POSTGRES_PASSWORD`, `TG_PUBLIC_LINK_PREFIX`, `TG_FRAGMENT_LINK_HOST`, `TG_AUTHKEY_ENC_KEY`, `TEAGRAM_DEMO_TURNSTILE_SITE_KEY`, the current-main bootstrap `TEAGRAM_DEMO_IMAGE_REF` (`name@sha256:`), and the `TG_RSA_KEY_FINGERPRINT` written by identity import. Once present, `.state/teagram-demo/active-release.json` selects the validated active image on boot. |
+| `/var/lib/teagram-demo/lima.env` | root:root 0600 | `POSTGRES_PASSWORD`, `TG_PUBLIC_LINK_PREFIX`, `TG_FRAGMENT_LINK_HOST`, `TG_AUTHKEY_ENC_KEY`, `TEAGRAM_DEMO_TURNSTILE_SITE_KEY`, the digest-pinned bootstrap `TEAGRAM_DEMO_IMAGE_REF` (`name@sha256:`), and the `TG_RSA_KEY_FINGERPRINT` written by identity import. Once present, `.state/teagram-demo/active-release.json` selects the validated active image on boot. |
 | `/var/lib/teagram-demo/secrets/` | root:root 0700 | Directory. |
 | `.../secrets/turnstile-secret-key` | root:65532 0440 | Siteverify secret, readable by the server uid through its group. |
 | `.../secrets/turnstile-qa-bypass-token` | root:65532 0440 | QA bypass token, readable by the server uid through its group. |
@@ -103,13 +103,14 @@ preflight. Keep that preflight enabled and bootstrap from the current main
 digest. See [the demo first-install digest procedure](../README.md#first-install)
 for the artifact selection and download details.
 
-For the first registry cutover on an existing Lima host, update its bootstrap
-reference to the digest from the new tailnet registry before running `check.sh`.
-The active GHCR image remains the rollback target during that deploy. The
-rollout verifies and keeps its local Docker image ID, then restores it from the
-local cache if the candidate fails. After a successful rollback, it records
-that reference as active so a reboot keeps using the restored image; it does
-not pull the old image from GHCR.
+For the first registry cutover on an existing Lima host, leave the bootstrap
+reference unchanged. The deployment preflight renders the trusted tailnet
+candidate digest without editing `lima.env`. Before pulling it, the rollout
+resolves the running GHCR image by its pinned digest and records that verified
+reference as active. A failed candidate pull therefore leaves reboot selection
+on the cached GHCR image. The rollout keeps the local Docker image ID for
+rollback and does not pull the old image from GHCR. After a successful
+rollback, it keeps that reference active so a reboot uses the restored image.
 
 ## Memory budget
 

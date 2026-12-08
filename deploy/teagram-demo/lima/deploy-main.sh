@@ -33,7 +33,7 @@ POST_COMMIT_RETENTION_FAILED=0
 lima_preflight() {
   python3 "$SCRIPT_DIR/../update-fragment-link-host.py" "$ENV_FILE" >/dev/null ||
     demo_fail 'lima fragment-link host migration failed'
-  "$SCRIPT_DIR/check.sh"
+  "$SCRIPT_DIR/check.sh" --image-ref "$1"
 }
 
 lima_apply_egress_isolation() {
@@ -132,9 +132,25 @@ lima_backup_database() {
   chmod 0600 "$BACKUP_DIR/postgres.dump.sha256"
 }
 
+lima_persist_previous_release() {
+  if [[ -e "$DEMO_ACTIVE_RELEASE_FILE" || -L "$DEMO_ACTIVE_RELEASE_FILE" ]]; then
+    return 0
+  fi
+  if [[ -n "$PREV_WEB_RELEASE" ]]; then
+    demo_write_active_release teagramd "$PREV_IMAGE_REF" \
+      "${PREV_WEB_RELEASE%% *}" "sha256:${PREV_WEB_RELEASE#* }"
+  else
+    demo_write_active_release teagramd "$PREV_IMAGE_REF"
+  fi
+  ACTIVE_RELEASE_UPDATED=1
+}
+
 lima_rollout_candidate() {
   # Pull and verify the new image only after the read-only preflight, old-image
   # rollback check, health checks, and verified database backup have succeeded.
+  # On a first registry cutover, persist the verified GHCR ref before the
+  # candidate pull so a failed pull cannot change the image selected on reboot.
+  lima_persist_previous_release
   CANDIDATE_IMAGE_REF=$(demo_pull_image_by_sha "$SHA" "$IMAGE_DIGEST")
   CANDIDATE_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CANDIDATE_IMAGE_REF")
   [[ "$CANDIDATE_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || demo_fail 'lima candidate image ID is invalid'
@@ -273,7 +289,8 @@ if [[ "${DEMO_DEPLOY_LOCK_HELD:-0}" != 1 ]]; then
   flock -x 9
 fi
 
-lima_preflight
+CANDIDATE_IMAGE_REF="$DEMO_IMAGE_REPOSITORY@$IMAGE_DIGEST"
+lima_preflight "$CANDIDATE_IMAGE_REF"
 if [[ -e "$DEMO_ACTIVE_RELEASE_FILE" || -L "$DEMO_ACTIVE_RELEASE_FILE" ]]; then
   [[ "$(jq -er '.server' "$DEMO_ACTIVE_RELEASE_FILE")" == teagramd ]] ||
     demo_fail 'lima active release must name the single teagramd service'

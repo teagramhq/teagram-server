@@ -7,6 +7,16 @@
 # and so contains the database password and the tunnel token.
 set -Eeuo pipefail
 
+CHECK_IMAGE_REF=
+if (($# > 0)); then
+  if [[ $# != 2 || $1 != --image-ref ||
+    ! $2 =~ ^registry\.tailaa4918\.ts\.net/teagram-server/teagram-server-demo@sha256:[0-9a-f]{64}$ ]]; then
+    printf 'usage: %s [--image-ref <pinned-tailnet-demo-image>]\n' "${0##*/}" >&2
+    exit 2
+  fi
+  CHECK_IMAGE_REF=$2
+fi
+
 SCRIPT_DIR=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -P "$SCRIPT_DIR/../../.." && pwd)
 COMPOSE_FILE="$SCRIPT_DIR/compose.yaml"
@@ -128,6 +138,10 @@ check_secrets() {
 # never printed.
 render_config() {
   local stdout_fd compose_stderr status=0
+  local -a image_override=()
+  if [[ -n "$CHECK_IMAGE_REF" ]]; then
+    image_override=("TEAGRAM_DEMO_IMAGE_REF=$CHECK_IMAGE_REF")
+  fi
   # Compose lets shell variables override --env-file, so an exported value
   # would silently replace the one the operator wrote to the env file.
   exec {stdout_fd}>&1
@@ -135,6 +149,7 @@ render_config() {
     -u POSTGRES_PASSWORD -u TG_PUBLIC_LINK_PREFIX -u TG_FRAGMENT_LINK_HOST \
     -u TG_AUTHKEY_ENC_KEY \
     -u TEAGRAM_DEMO_TURNSTILE_SITE_KEY -u TEAGRAM_DEMO_IMAGE_REF \
+    "${image_override[@]}" \
     TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
     docker compose --env-file "$ENV_FILE" --project-directory "$REPO_ROOT" \
     -f "$COMPOSE_FILE" --project-name teagram-demo --profile tunnel \
