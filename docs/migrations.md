@@ -207,13 +207,18 @@ existing databases are rescanned with compound-aware tokenization. Migration
 `20261207000005_search_numeric_url_tokens.sql` rebuilds the FTS5 indexes with
 PostgreSQL-compatible numeric, URL, and slash-compound tokens, then resets
 posting progress so old split lexemes are replaced in the same bounded batches.
-This repeats one full-history pass at startup; its duration grows with indexed
-message and post counts. The FTS5 rebuild scans indexed messages, posts, users,
-and channels in the migration transaction. Triggers maintain tokens for later
-inserts, text edits, and hard deletes.
+`20261208000001_search_slash_compound_tokens.sql` rebuilds all FTS5 indexes and
+resets posting progress for databases that already applied migration 05 with
+split slash tokens. Existing message and post postings are rescanned in batches
+of 500 before the store becomes available; the duration grows with indexed row
+counts. A database applying both migrations rebuilds FTS5 once per migration,
+then performs one postings backfill after all pending migrations complete. Each
+FTS5 rebuild scans indexed messages, posts, users, and channels in its migration
+transaction. Triggers maintain tokens for later inserts, text edits, and hard
+deletes.
 
 An application rollback to a binary containing migrations through
-`20261207000005` and registering `sqlite_search_terms_json` can use the migrated
+`20261208000001` and registering `sqlite_search_terms_json` can use the migrated
 database. A binary predating an applied SQLite migration cannot open it because
 the migrator rejects the recorded version. To use an older binary, stop the
 server and restore a complete database backup from before the first migration
