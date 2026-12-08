@@ -15,6 +15,7 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `egress-isolation-threat-model.md` | Scope, trust boundaries, controls, and residual risks for the Lima demo firewall policy. |
 | `ci-startup-threat-model.md` | Trust boundary, assets, and residual risk of the full-stack CI probe. |
 | `deploy-access-threat-model.md` | Key custody and revocation, forced-command effects, listener isolation, and recovery for root SSH deployment access. |
+| `../image-publishing-threat-model.md` | CI publisher credentials, `ci-deploy` tailnet reach, registry push authority, and residual risk. |
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
 | `test-startup-memory.sh` | By default, starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, verifies client-address trust through edge and directly against teagramd, checks every container's `nofile` limit, and records cgroup memory and OOM state. `--reseed` measures a repeated demo seed; `--idle-soak` seeds once and waits exactly one hour before the final sample. CI omits cloudflared because its tunnel cannot be connected with test credentials. |
@@ -32,7 +33,7 @@ Nothing secret is in the repository.
 
 | Path | Mode | Contents |
 | --- | --- | --- |
-| `/var/lib/teagram-demo/lima.env` | root:root 0600 | `POSTGRES_PASSWORD`, `TG_PUBLIC_LINK_PREFIX`, `TG_FRAGMENT_LINK_HOST`, `TG_AUTHKEY_ENC_KEY`, `TEAGRAM_DEMO_TURNSTILE_SITE_KEY`, the current-main bootstrap `TEAGRAM_DEMO_IMAGE_REF` (`name@sha256:`), and the `TG_RSA_KEY_FINGERPRINT` written by identity import. Once present, `.state/teagram-demo/active-release.json` selects the validated active image on boot. |
+| `/var/lib/teagram-demo/lima.env` | root:root 0600 | `POSTGRES_PASSWORD`, `TG_PUBLIC_LINK_PREFIX`, `TG_FRAGMENT_LINK_HOST`, `TG_AUTHKEY_ENC_KEY`, `TEAGRAM_DEMO_TURNSTILE_SITE_KEY`, the digest-pinned bootstrap `TEAGRAM_DEMO_IMAGE_REF` (`name@sha256:`), and the `TG_RSA_KEY_FINGERPRINT` written by identity import. Once present, `.state/teagram-demo/active-release.json` selects the validated active image on boot. |
 | `/var/lib/teagram-demo/secrets/` | root:root 0700 | Directory. |
 | `.../secrets/turnstile-secret-key` | root:65532 0440 | Siteverify secret, readable by the server uid through its group. |
 | `.../secrets/turnstile-qa-bypass-token` | root:65532 0440 | QA bypass token, readable by the server uid through its group. |
@@ -91,7 +92,7 @@ keep that prefix in the image reference and copy only the 64 hexadecimal digits
 after it into the placeholder:
 
 ```sh
-TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:<64-hex-digits-after-sha256-prefix>
+TEAGRAM_DEMO_IMAGE_REF=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:<64-hex-digits-after-sha256-prefix>
 ```
 
 Do this before `init-demo.sh --prepare-lima-runtime`, `check.sh`, and the first
@@ -101,6 +102,43 @@ a pre-auth WebSocket, so the first `Deploy demo.` fails its strict edge health
 preflight. Keep that preflight enabled and bootstrap from the current main
 digest. See [the demo first-install digest procedure](../README.md#first-install)
 for the artifact selection and download details.
+
+For the first registry cutover on an existing Lima host, leave the bootstrap
+reference unchanged. The deployment preflight renders the trusted tailnet
+candidate digest without editing `lima.env`. Before pulling it, the rollout
+resolves the running GHCR image by its pinned digest and records that verified
+reference as active. A failed candidate pull therefore leaves reboot selection
+on the cached GHCR image. The rollout keeps the local Docker image ID for
+rollback and does not pull the old image from GHCR. After a successful
+rollback, it keeps that reference active so a reboot uses the restored image.
+
+After a successful tailnet cutover, `active-release.json` names the verified
+tailnet digest, but `lima.env` still holds the GHCR bootstrap reference. Copy
+the active reference into `lima.env` so a standalone `check.sh` accepts the
+file and a boot without the active release file selects the same image. Run
+this from the checkout as root. It stops unless the active reference is a
+tailnet digest:
+
+```sh
+ACTIVE_REF=$(jq --raw-output --slurp --exit-status '
+  select(length == 1) | .[0].image_ref
+  | select(type == "string" and (test("\n") | not)
+    and test("^registry\\.tailaa4918\\.ts\\.net/teagram-server/teagram-server-demo@sha256:[0-9a-f]{64}$"))
+' .state/teagram-demo/active-release.json) &&
+test "$(grep -c '^TEAGRAM_DEMO_IMAGE_REF=' /var/lib/teagram-demo/lima.env)" = 1 &&
+sed -i "s#^TEAGRAM_DEMO_IMAGE_REF=.*#TEAGRAM_DEMO_IMAGE_REF=$ACTIVE_REF#" \
+  /var/lib/teagram-demo/lima.env &&
+TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
+  deploy/teagram-demo/lima/check.sh
+```
+
+Each line runs only if the one before it succeeded. A duplicate or missing
+`TEAGRAM_DEMO_IMAGE_REF` line stops the block before `sed` edits the file.
+
+`check.sh` must end with `would_apply`. On `would_reject`, read the `FAIL` lines
+it printed; each names the failing check, such as `FAIL blob-cap` for an
+unmounted blob volume. Fix that check and rerun it. Do not pass `--image-ref`
+to get past a reject.
 
 ## Memory budget
 
@@ -158,6 +196,7 @@ peaked at 37.72 MiB (39,555,072 bytes); run
 peaked at 43.25 MiB (45,346,816 bytes), 0.75 MiB below the cap. Both had
 `memory.max=46,137,344`, `max=0`, `oom=0`, and `oom_kill=0`; both uploads passed.
 These pinned release runs did not enable the WebSocket listener. The image was
+published before the registry cutover as
 `ghcr.io/teagramhq/teagram-server-demo@sha256:65c6c2445df3a1e9e4a11160d78c9cc45dbaf927d309262e255165e2d4ad41e6`, revision
 `609ae698dbacbb94d1028d6d6e45327a82078080`. At `df13493`, the built-image
 probe enabled Lima's WebSocket listener at `:2446` with the Compose origin and

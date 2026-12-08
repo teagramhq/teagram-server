@@ -81,8 +81,11 @@ container_flag=$(docker inspect --format '{{json .Config.Env}}' "${active_ids[0]
 [[ "$container_flag" == "$expected_flag" ]] || fail 'active server flag differs from Compose'
 
 run_rollout() {
-  local image_digest=${1:?image digest is required}
-  DEMO_DEPLOY_LOCK_HELD=1 DEPLOY_SHA="$OPS_SHA" DEPLOY_IMAGE_DIGEST="$image_digest" \
+  local image_ref=${1:?image reference is required}
+  local image_digest=${image_ref##*@}
+  demo_valid_rollback_image_ref "$image_ref" || return 1
+  [[ "$image_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  DEMO_DEPLOY_LOCK_HELD=1 DEPLOY_SHA="$OPS_SHA" DEPLOY_IMAGE_REF="$image_ref" DEPLOY_IMAGE_DIGEST="$image_digest" \
     PREVIOUS_SHA="$OPS_SHA" bash "$REPO/deploy/teagram-demo/deploy-main.sh"
 }
 
@@ -148,7 +151,11 @@ image_ref=$(demo_active_image_ref) || {
   fail 'active image reference is unavailable'
 }
 digest=${image_ref##*@}
-[[ "$image_ref" == "$DEMO_IMAGE_REPOSITORY@$digest" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+demo_valid_rollback_image_ref "$image_ref" || {
+  restore_env || fail 'active image validation failed and the previous environment could not be restored'
+  fail 'active image is not a pinned demo artifact'
+}
+[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
   restore_env || fail 'active image validation failed and the previous environment could not be restored'
   fail 'active image is not a pinned demo artifact'
 }
@@ -165,7 +172,7 @@ image_revision=$(docker image inspect --format '{{index .Config.Labels "org.open
   fail 'active image revision differs from the reviewed checkout'
 }
 
-if run_rollout "$digest"; then
+if run_rollout "$image_ref"; then
   :
 else
   rollout_status=$?

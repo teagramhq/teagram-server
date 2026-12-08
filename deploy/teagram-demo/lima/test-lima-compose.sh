@@ -55,7 +55,7 @@ TG_PUBLIC_LINK_PREFIX=https://demo.teagram.io/
 TG_FRAGMENT_LINK_HOST=demo.teagram.io
 TG_AUTHKEY_ENC_KEY=$DIGEST
 TEAGRAM_DEMO_TURNSTILE_SITE_KEY=fixture-site-key
-TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:$DIGEST
+TEAGRAM_DEMO_IMAGE_REF=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:$DIGEST
 TG_RSA_KEY_FINGERPRINT=42
 EOF
 chmod 600 "$ENV_FILE"
@@ -157,7 +157,12 @@ if [[ ${1:-} == network && ${2:-} == inspect ]]; then
   fi
 fi
 if [[ ${1:-} == compose && -n ${TEAGRAM_TEST_CONFIG_FILE:-} ]]; then
-  cat "$TEAGRAM_TEST_CONFIG_FILE"
+  if [[ -n ${TEAGRAM_DEMO_IMAGE_REF:-} ]]; then
+    jq --arg image_ref "$TEAGRAM_DEMO_IMAGE_REF" \
+      '.services.teagramd.image = $image_ref' "$TEAGRAM_TEST_CONFIG_FILE"
+  else
+    cat "$TEAGRAM_TEST_CONFIG_FILE"
+  fi
   exit 0
 fi
 exec "$TEAGRAM_TEST_REAL_DOCKER" "$@"
@@ -198,6 +203,11 @@ run_check() {
   local env_file=${7:-$ENV_FILE}
   local blob_mount=${8:-/srv/teagram-demo-blobs} mounted=${9:-0}
   local read_only=${10:-0}
+  local check_image_ref=${11:-}
+  local -a check_args=()
+  if [[ -n $check_image_ref ]]; then
+    check_args=(--image-ref "$check_image_ref")
+  fi
   PATH="$MOCK_BIN:$PATH" \
     TEAGRAM_TEST_REAL_STAT="$REAL_STAT" \
     TEAGRAM_TEST_REAL_DOCKER="$REAL_DOCKER" \
@@ -217,7 +227,7 @@ run_check() {
     TEAGRAM_DEMO_LIMA_ENV_FILE="$env_file" \
     TEAGRAM_DEMO_SECRETS_DIR="$SECRETS_DIR" \
     TEAGRAM_DEMO_BLOB_MOUNT="$blob_mount" \
-    "$SCRIPT_DIR/check.sh"
+    "$SCRIPT_DIR/check.sh" "${check_args[@]}"
 }
 
 CHECK_OUT=$TMP_DIR/check.out
@@ -414,6 +424,8 @@ cp -- "$LIMA_JSON" "$LIMA_CHECK_CONFIG"
 TAMPERED_CONFIG_DIR=$TMP_DIR/tampered-config
 mkdir -p "$TAMPERED_CONFIG_DIR"
 jq '.services.postgres.image = "postgres:18-alpine"' "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/digest.json"
+jq '.services.teagramd.image = "ghcr.io/teagramhq/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' \
+  "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/legacy-demo-image.json"
 jq '.services.postgres.build = "."' "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/build.json"
 jq '.services["qa-invite"] = (.services.migrate | .mem_limit = "1")' \
   "$LIMA_JSON" > "$TAMPERED_CONFIG_DIR/qa-invite.json"
@@ -963,7 +975,7 @@ if (
 ):
     raise SystemExit("Lima bootstrap must require a successful run ID and print only after a fresh download succeeds")
 bootstrap_reference = (
-    "TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:<64-hex-digits-after-sha256-prefix>"
+    "TEAGRAM_DEMO_IMAGE_REF=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:<64-hex-digits-after-sha256-prefix>"
 )
 if bootstrap_reference not in bootstrap.splitlines():
     raise SystemExit("Lima bootstrap example must contain one sha256 prefix and a 64-hex placeholder")
@@ -2676,6 +2688,31 @@ fi
 # Every rendered-config guard must reject a deliberately tampered
 # config instead of ending with would_apply.
 assert_config_failure 'check.sh rejects a tag-only image' 'FAIL image-digests:' "$TAMPERED_CONFIG_DIR/digest.json"
+assert_config_failure 'check.sh rejects a GHCR demo image reference' 'FAIL demo-image-registry:' "$TAMPERED_CONFIG_DIR/legacy-demo-image.json"
+LEGACY_BOOT_ENV=$TMP_DIR/lima-legacy-bootstrap.env
+cp -- "$ENV_FILE" "$LEGACY_BOOT_ENV"
+sed -i 's#^TEAGRAM_DEMO_IMAGE_REF=.*#TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#' \
+  "$LEGACY_BOOT_ENV"
+chmod 0600 "$LEGACY_BOOT_ENV"
+CANDIDATE_IMAGE_REF="registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:$DIGEST"
+BLOB_MOUNT_FIXTURE=$TMP_DIR/blob-mount
+mkdir -p "$BLOB_MOUNT_FIXTURE/data"
+chmod 700 "$BLOB_MOUNT_FIXTURE/data"
+LEGACY_BLOB_MOUNT_CONFIG=$TMP_DIR/legacy-blob-mount-config.json
+jq --arg src "$BLOB_MOUNT_FIXTURE/data" \
+  '.services.teagramd.volumes |= map(if .type == "bind" and .target == "/var/lib/teagramd-blobs" then .source = $src else . end)' \
+  "$TAMPERED_CONFIG_DIR/legacy-demo-image.json" > "$LEGACY_BLOB_MOUNT_CONFIG"
+if run_check "" 0 "$LEGACY_BLOB_MOUNT_CONFIG" "" "" 0 \
+  "$LEGACY_BOOT_ENV" "$BLOB_MOUNT_FIXTURE" 1 0 "$CANDIDATE_IMAGE_REF" > "$CHECK_OUT" 2>&1 &&
+  grep -q '^PASS demo-image-registry$' "$CHECK_OUT" &&
+  grep -q '^would_apply$' "$CHECK_OUT" &&
+  grep -Fqx 'TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' \
+    <(grep '^TEAGRAM_DEMO_IMAGE_REF=' "$LEGACY_BOOT_ENV"); then
+  ok 'check.sh validates a tailnet candidate without changing the GHCR bootstrap ref'
+else
+  not_ok 'check.sh validates a tailnet candidate without changing the GHCR bootstrap ref'
+  cat "$CHECK_OUT" >&2
+fi
 assert_config_failure 'check.sh rejects a build key' 'FAIL config-build:' "$TAMPERED_CONFIG_DIR/build.json"
 assert_config_failure 'check.sh rejects qa-invite' 'FAIL config-qa-invite:' "$TAMPERED_CONFIG_DIR/qa-invite.json"
 assert_config_failure 'check.sh rejects an uncapped Postgres pool' 'FAIL server-network:' "$TAMPERED_CONFIG_DIR/postgres-pool.json"
@@ -2980,7 +3017,7 @@ else
   not_ok 'check.sh rejects an unmounted blob cap'
   cat "$CHECK_OUT" >&2
 fi
-for name in env-file secret-files tunnel-token compose-config config-build config-qa-invite edge-health-bind server-network edge-address nofile-limits edge-client-address image-digests mem-limits subnets; do
+for name in env-file secret-files tunnel-token compose-config config-build config-qa-invite demo-image-registry edge-health-bind server-network edge-address nofile-limits edge-client-address image-digests mem-limits subnets; do
   if grep -q "^PASS $name" "$CHECK_OUT"; then
     ok "check.sh passes $name on the fixture"
   else
@@ -2998,9 +3035,6 @@ else
   ok 'check.sh prints no secret values'
 fi
 
-BLOB_MOUNT_FIXTURE=$TMP_DIR/blob-mount
-mkdir -p "$BLOB_MOUNT_FIXTURE/data"
-chmod 700 "$BLOB_MOUNT_FIXTURE/data"
 BLOB_MOUNT_CONFIG=$TMP_DIR/blob-mount-config.json
 jq --arg src "$BLOB_MOUNT_FIXTURE/data" \
   '.services.teagramd.volumes |= map(if .type == "bind" and .target == "/var/lib/teagramd-blobs" then .source = $src else . end)' \

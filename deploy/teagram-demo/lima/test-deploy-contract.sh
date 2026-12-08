@@ -26,6 +26,7 @@ cp "$REPO_ROOT/deploy/teagram-demo/update-fragment-link-host.py" \
 cat > "$TMP_DIR/preflight/deploy/teagram-demo/lima/check.sh" <<'BASH'
 #!/usr/bin/env bash
 set -Eeuo pipefail
+[[ $# == 2 && $1 == --image-ref && $2 == "$LIMA_CANDIDATE_REF" ]]
 grep -Fqx 'TG_FRAGMENT_LINK_HOST=demo.teagram.io' "$TEAGRAM_DEMO_LIMA_ENV_FILE"
 BASH
 chmod 0755 "$TMP_DIR/preflight/deploy/teagram-demo/lima/check.sh"
@@ -37,18 +38,22 @@ SCRIPT_DIR="$TMP_DIR/preflight/deploy/teagram-demo/lima"
 ENV_FILE="$TEAGRAM_DEMO_LIMA_ENV_FILE"
 demo_fail() { printf 'lima preflight: %s\n' "$1" >&2; return 1; }
 source "$LIMA_PREFLIGHT_FUNCTION"
-lima_preflight
+lima_preflight "$LIMA_CANDIDATE_REF"
 BASH
 if env TMP_DIR="$TMP_DIR" LIMA_PREFLIGHT_FUNCTION="$LIMA_PREFLIGHT_FUNCTION" \
   TEAGRAM_DEMO_LIMA_ENV_FILE="$TMP_DIR/pre-upgrade-lima.env" \
+  LIMA_CANDIDATE_REF="registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:$(printf 'a%.0s' {1..64})" \
   bash "$TMP_DIR/run-lima-preflight.sh"; then
-  ok 'Lima preflight migrates a pre-upgrade env before checking it'
+  ok 'Lima preflight renders the trusted candidate without changing the bootstrap ref'
 else
-  not_ok 'Lima preflight migrates a pre-upgrade env before checking it'
+  not_ok 'Lima preflight renders the trusted candidate without changing the bootstrap ref'
 fi
 
 LIMA_ACTIVE_HEALTH_FUNCTION="$TMP_DIR/lima-active-health-function.sh"
 sed -n '/^lima_check_active_health() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$LIMA_ACTIVE_HEALTH_FUNCTION"
+LIMA_PREVIOUS_IMAGE_REF_FUNCTION="$TMP_DIR/lima-previous-image-ref-function.sh"
+sed -n '/^lima_resolve_previous_image_ref() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" \
+  > "$LIMA_PREVIOUS_IMAGE_REF_FUNCTION"
 cat > "$TMP_DIR/run-lima-active-health.sh" <<'BASH'
 set -Eeuo pipefail
 HEALTH_URL=http://127.0.0.1:8080/healthz
@@ -161,7 +166,7 @@ DEMO_CLIENT_CONFIG=/run/teagram-demo/client
 DEMO_SEED_PASSWORD_FILE=/run/secrets/seed-owner-password
 DEMO_SEED_OWNER_SESSION_FILE=/run/secrets/seed-owner.session
 DEMO_SEED_ACCOUNT_DIR=/run/secrets/demo-accounts
-demo_compose_image_ref() { printf '%s\n' 'ghcr.io/teagramhq/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; }
+demo_compose_image_ref() { printf '%s\n' 'registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; }
 demo_fail() { printf 'Lima seed override: %s\n' "$1" >&2; return 1; }
 demo_lima_wipe_compose_with_override() {
   local override="$1"
@@ -869,6 +874,49 @@ ALPINE_CONTAINER=
 # unreferenced images owned exclusively by the demo repository may be removed.
 # shellcheck source=deploy/teagram-demo/demo-common.sh
 source "$REPO_ROOT/deploy/teagram-demo/demo-common.sh"
+LEGACY_IMAGE_REF="$DEMO_LEGACY_IMAGE_REPOSITORY@sha256:$(printf 'a%.0s' {1..64})"
+CURRENT_IMAGE_REF="$DEMO_IMAGE_REPOSITORY@sha256:$(printf 'b%.0s' {1..64})"
+if demo_valid_image_ref "$CURRENT_IMAGE_REF" && ! demo_valid_image_ref "$LEGACY_IMAGE_REF" &&
+  demo_valid_rollback_image_ref "$LEGACY_IMAGE_REF"; then
+  ok 'legacy GHCR images remain valid rollback targets only'
+else
+  not_ok 'legacy GHCR images remain valid rollback targets only'
+fi
+
+cat > "$TMP_DIR/lima-first-cutover-regression.sh" <<'BASH'
+set -Eeuo pipefail
+DEMO_DEPLOY_TARGET=lima
+source "$REPO_ROOT/deploy/teagram-demo/demo-common.sh"
+source "$LIMA_PREVIOUS_IMAGE_REF_FUNCTION"
+DEMO_ACTIVE_RELEASE_FILE="$TMP_DIR/active-release-missing"
+RUNNING_IMAGE_ID=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+BOOTSTRAP_REF="$DEMO_IMAGE_REPOSITORY@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+LEGACY_REF="$DEMO_LEGACY_IMAGE_REPOSITORY@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+FOREIGN_REF=ghcr.io/other/demo@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+DOCKER_LOG="$TMP_DIR/lima-first-cutover-docker.log"
+docker() {
+  printf 'docker %s\n' "$*" >> "$DOCKER_LOG"
+  case "$*" in
+    *'RepoDigests'*"$RUNNING_IMAGE_ID") printf '%s\n' "$FOREIGN_REF" "$LEGACY_REF" ;;
+    *'{{.Id}}'*"$LEGACY_REF") printf '%s\n' "$RUNNING_IMAGE_ID" ;;
+    *) printf 'unexpected docker invocation: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+resolved_ref=$(lima_resolve_previous_image_ref "$RUNNING_IMAGE_ID" "$BOOTSTRAP_REF")
+[[ "$resolved_ref" == "$LEGACY_REF" && ! -e "$DEMO_ACTIVE_RELEASE_FILE" ]]
+grep -Fqx "docker image inspect --format {{range .RepoDigests}}{{println .}}{{end}} $RUNNING_IMAGE_ID" "$DOCKER_LOG"
+grep -Fqx "docker image inspect --format {{.Id}} $LEGACY_REF" "$DOCKER_LOG"
+! grep -Fq "$BOOTSTRAP_REF" "$DOCKER_LOG"
+BASH
+if (
+  export REPO_ROOT TMP_DIR LIMA_PREVIOUS_IMAGE_REF_FUNCTION
+  bash "$TMP_DIR/lima-first-cutover-regression.sh"
+); then
+  ok 'first Lima cutover resolves its rollback ref from the running GHCR image'
+else
+  not_ok 'first Lima cutover resolves its rollback ref from the running GHCR image'
+fi
+
 # shellcheck source=deploy/teagram-demo/image-retention.sh
 source "$REPO_ROOT/deploy/teagram-demo/image-retention.sh"
 DEMO_STATE_DIR="$TMP_DIR/state"
@@ -891,7 +939,8 @@ chmod 0755 "$MOCK_BIN/stat"
 cat > "$MOCK_BIN/docker" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
-repo=ghcr.io/teagramhq/teagram-server-demo
+repo=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo
+legacy_repo=ghcr.io/teagramhq/teagram-server-demo
 foreign=ghcr.io/other/stack
 id1="sha256:$(printf '1%.0s' {1..64})"
 id2="sha256:$(printf '2%.0s' {1..64})"
@@ -901,13 +950,15 @@ id5="sha256:$(printf '5%.0s' {1..64})"
 id6="sha256:$(printf '6%.0s' {1..64})"
 case "$*" in
   'image ls --digests --no-trunc --format {{.ID}} {{.Repository}}')
-    printf '%s %s\n' "$id1" "$repo" "$id2" "$repo" "$id3" "$repo" \
+    printf '%s %s\n' "$id1" "$repo" "$id2" "$legacy_repo" "$id3" "$repo" \
       "$id4" "$repo" "$id5" "$repo" "$id5" "$foreign" "$id6" "$foreign"
     ;;
   'ps -a -q --no-trunc --filter ancestor='*) ;;
   'image inspect --format {{json .RepoDigests}} '*)
     image_id=${!#}
-    if [[ $image_id == "$id5" ]]; then
+    if [[ $image_id == "$id2" ]]; then
+      printf '["%s@sha256:%s"]\n' "$legacy_repo" "$(printf '2%.0s' {1..64})"
+    elif [[ $image_id == "$id5" ]]; then
       printf '["%s@sha256:%s","%s@sha256:%s"]\n' "$repo" "$(printf '5%.0s' {1..64})" "$foreign" "$(printf '5%.0s' {1..64})"
     else
       printf '["%s@sha256:%s"]\n' "$repo" "${image_id#sha256:}"
@@ -931,7 +982,7 @@ ID4="sha256:$(printf '4%.0s' {1..64})"
 ID5="sha256:$(printf '5%.0s' {1..64})"
 printf '[{"revision":"%s","image_id":"%s","image_ref":"%s@sha256:%s"},{"revision":"%s","image_id":"%s","image_ref":"%s@sha256:%s"},{"revision":"%s","image_id":"%s","image_ref":"%s@sha256:%s"}]\n' \
   "$SHA" "$ID1" "$DEMO_IMAGE_REPOSITORY" "$(printf '1%.0s' {1..64})" \
-  "$SHA2" "$ID2" "$DEMO_IMAGE_REPOSITORY" "$(printf '2%.0s' {1..64})" \
+  "$SHA2" "$ID2" "$DEMO_LEGACY_IMAGE_REPOSITORY" "$(printf '2%.0s' {1..64})" \
   "$SHA" "$ID3" "$DEMO_IMAGE_REPOSITORY" "$(printf '3%.0s' {1..64})" > "$DEMO_IMAGE_HISTORY_FILE"
 chmod 0600 "$DEMO_IMAGE_HISTORY_FILE"
 export PATH="$MOCK_BIN:$PATH"
@@ -969,9 +1020,12 @@ DEMO_IMAGE_HISTORY_FILE="$ROTATION_FILE"
 export TEAGRAM_TEST_HISTORY_FILE="$ROTATION_FILE"
 demo_record_successful_image "$SHA2" "$ID4" \
   "$DEMO_IMAGE_REPOSITORY@sha256:$(printf '4%.0s' {1..64})" \
-  "$SHA" "$ID1" "$DEMO_IMAGE_REPOSITORY@sha256:$(printf '1%.0s' {1..64})"
-if jq -e --arg current "$ID4" --arg previous "$ID1" --arg older "$ID2" \
-  '[.[].image_id] == [$current, $previous, $older]' "$ROTATION_FILE" >/dev/null; then
+  "$SHA2" "$ID2" "$DEMO_LEGACY_IMAGE_REPOSITORY@sha256:$(printf '2%.0s' {1..64})"
+if jq -e --arg current "$ID4" --arg previous "$ID2" --arg older "$ID1" \
+  --arg legacy_ref "$DEMO_LEGACY_IMAGE_REPOSITORY@sha256:$(printf '2%.0s' {1..64})" \
+  '[.[].image_id] == [$current, $previous, $older] and
+    ([.[] | select(.image_id == $previous) | .image_ref] == [$legacy_ref])' \
+  "$ROTATION_FILE" >/dev/null; then
   ok 'successful image history keeps the running release and two previous releases'
 else
   not_ok 'successful image history keeps the running release and two previous releases'
@@ -1021,9 +1075,17 @@ checks = {
     "lima preflight migrates existing env before check.sh": (
         'python3 "$SCRIPT_DIR/../update-fragment-link-host.py" "$ENV_FILE"' in preflight
         and preflight.index('python3 "$SCRIPT_DIR/../update-fragment-link-host.py" "$ENV_FILE"')
-        < preflight.index('"$SCRIPT_DIR/check.sh"')
-        and rollout.index("\nlima_preflight\n")
-        < rollout.index('if [[ -e "$DEMO_ACTIVE_RELEASE_FILE"')
+        < preflight.index('"$SCRIPT_DIR/check.sh" --image-ref "$1"')
+        and "CANDIDATE_IMAGE_REF=\"$DEMO_IMAGE_REPOSITORY@$IMAGE_DIGEST\"" in rollout
+        and 'lima_preflight "$CANDIDATE_IMAGE_REF"' in rollout
+    ),
+    "first cutover preflight leaves the GHCR bootstrap unchanged until release commit": (
+        "check.sh" in preflight
+        and "--image-ref \"$1\"" in preflight
+        and "lima_persist_previous_release" in candidate_rollout
+        and candidate_rollout.index("lima_persist_previous_release")
+        < candidate_rollout.index('CANDIDATE_IMAGE_REF=$(demo_pull_image_by_sha')
+        and 'demo_write_active_release teagramd "$PREV_IMAGE_REF"' in rollout
     ),
     "maintenance window stops before migration and start": (
         candidate_rollout.index('lima_compose "$PREV_IMAGE_REF" stop teagramd')
@@ -1037,6 +1099,12 @@ checks = {
         "lima_wait_health 5" in active_health
         and "lima_check_active_health\n" in rollout
         and "State.Health.Status" not in active_health
+    ),
+    "first Lima cutover resolves rollback ref from the running image before checking the pinned ref": (
+        "PREV_IMAGE_REF=$(lima_resolve_previous_image_ref \"$PREV_IMAGE_ID\" \"$PREV_IMAGE_REF\")" in rollout
+        and rollout.index('PREV_IMAGE_ID=$(docker inspect --format \'{{.Image}}\' "$ACTIVE_SERVER_ID")')
+        < rollout.index('lima_resolve_previous_image_ref "$PREV_IMAGE_ID" "$PREV_IMAGE_REF"')
+        < rollout.index('docker image inspect --format \'{{.Id}}\' "$PREV_IMAGE_REF"')
     ),
     "weekly wipe selects and validates the Lima single-server stack": (
         'source "$SCRIPT_DIR/deploy-target.sh"' in weekly_wipe
@@ -1121,9 +1189,9 @@ checks = {
         )
     ),
     "rollback removes the candidate and restarts the previous image": 'rm -f teagramd' in cleanup
-    and 'lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate' in cleanup,
+    and 'lima_compose "$PREV_IMAGE_REF" up -d --pull never --no-deps --force-recreate' in cleanup,
     "rollback restarts the previous server before checking edge health": (
-        cleanup.index('lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate')
+        cleanup.index('lima_compose "$PREV_IMAGE_REF" up -d --pull never --no-deps --force-recreate')
         < cleanup.index("lima_wait_health 60")
     ),
     "rollback failure names both revisions and does not restore the database": 'requested_revision=%s previous_revision=%s' in cleanup
@@ -1232,7 +1300,10 @@ CLEANUP_FUNCTION="$TMP_DIR/lima-cleanup-function.sh"
 sed -n '/^lima_cleanup() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$CLEANUP_FUNCTION"
 
 ROLLOUT_FUNCTION="$TMP_DIR/lima-rollout-function.sh"
-sed -n '/^lima_rollout_candidate() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$ROLLOUT_FUNCTION"
+{
+  sed -n '/^lima_persist_previous_release() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh"
+  sed -n '/^lima_rollout_candidate() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh"
+} > "$ROLLOUT_FUNCTION"
 EGRESS_ISOLATION_FUNCTION="$TMP_DIR/lima-egress-isolation-function.sh"
 sed -n '/^lima_apply_egress_isolation() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$EGRESS_ISOLATION_FUNCTION"
 LIMA_FAKE_SCRIPT_DIR="$TMP_DIR/lima-fake-script"
@@ -1251,12 +1322,13 @@ set -Eeuo pipefail
 source "$EGRESS_ISOLATION_FUNCTION"
 source "$ROLLOUT_FUNCTION"
 source "$CLEANUP_FUNCTION"
+DEMO_ACTIVE_RELEASE_FILE=$LIMA_ACTIVE_RELEASE_FILE
 SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 IMAGE_DIGEST=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 PREV_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 PREV_IMAGE_REVISION=$PREV_SHA
-PREV_IMAGE_REF=previous-image
-PREV_IMAGE_ID=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+PREV_IMAGE_REF=${LIMA_PREVIOUS_REF:-previous-image}
+PREV_IMAGE_ID=${LIMA_PREVIOUS_ID:-sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}
 PREV_WEB_RELEASE=
 BACKUP_DIR=verified-backup
 CANDIDATE_IMAGE_REF=
@@ -1270,7 +1342,11 @@ HISTORY_READY=1
 LEGACY_SQUID_CLEANUP_ATTEMPTED=0
 SCRIPT_DIR=$LIMA_FAKE_SCRIPT_DIR
 
-demo_pull_image_by_sha() { printf '%s\n' "$LIMA_CANDIDATE_REF"; }
+demo_pull_image_by_sha() {
+  printf 'candidate-pull %s %s\n' "$1" "$2" >> "$LIMA_ROLLOUT_LOG"
+  [[ ${FAIL_CANDIDATE_PULL:-0} != 1 ]] || return 1
+  printf '%s\n' "$LIMA_CANDIDATE_REF"
+}
 lima_compose() {
   printf 'compose %s %s\n' "$1" "${*:2}" >> "$LIMA_ROLLOUT_LOG"
   if [[ "${*:2}" == 'ps --status running -q teagramd' ]]; then
@@ -1300,7 +1376,9 @@ docker() {
   esac
 }
 demo_write_active_release() {
-  printf '%s %s\n' "$1" "$2" > "$LIMA_ACTIVE_RELEASE_FILE"
+  jq -n --arg server "$1" --arg image_ref "$2" \
+    '{server: $server, image_ref: $image_ref}' > "$LIMA_ACTIVE_RELEASE_FILE"
+  chmod 0600 "$LIMA_ACTIVE_RELEASE_FILE"
   printf 'active-release %s %s\n' "$1" "$2" >> "$LIMA_ROLLOUT_LOG"
 }
 demo_record_successful_image() {
@@ -1331,7 +1409,7 @@ lima_rollout_candidate
 BASH
 ROLLOUT_LOG="$TMP_DIR/lima-success.log"
 ACTIVE_RELEASE_FILE="$TMP_DIR/active-release"
-LIMA_CANDIDATE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+LIMA_CANDIDATE_REF=registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 LIMA_CANDIDATE_ID=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLATION_FUNCTION" \
   LIMA_FAKE_SCRIPT_DIR="$LIMA_FAKE_SCRIPT_DIR" \
@@ -1358,7 +1436,8 @@ if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLA
       stop_line < migrate_line && migrate_line < start_line && start_line < health_line &&
       health_line < cleanup_line && cleanup_line < release_line && release_line < record_line &&
       record_line < prune_line )) &&
-    grep -Fqx "teagramd $LIMA_CANDIDATE_REF" "$ACTIVE_RELEASE_FILE" &&
+    jq -e --arg ref "$LIMA_CANDIDATE_REF" \
+      '.server == "teagramd" and .image_ref == $ref' "$ACTIVE_RELEASE_FILE" >/dev/null &&
     grep -Fq 'lima demo deployed revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$TMP_DIR/lima-success.out"; then
   ok 'healthy candidate rollout verifies firewall policy before stopping the old server'
   else
@@ -1383,7 +1462,7 @@ else
     ! grep -Fq 'compose previous-image stop teagramd' "$FIREWALL_FAILURE_LOG" &&
     ! grep -Fq ' run --rm -T --no-deps migrate' "$FIREWALL_FAILURE_LOG" &&
     ! grep -Fq ' up -d --no-deps --force-recreate' "$FIREWALL_FAILURE_LOG" &&
-    ! test -e "$TMP_DIR/active-release-firewall-failure"; then
+    jq -e '.image_ref == "previous-image"' "$TMP_DIR/active-release-firewall-failure" >/dev/null; then
     ok 'firewall apply failure prevents the Lima cutover'
   else
     not_ok 'firewall apply failure prevents the Lima cutover'
@@ -1403,7 +1482,8 @@ if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLA
   if grep -Fq "could not remove demo image $OLD_IMAGE_ID" "$TMP_DIR/lima-retention-failure.err" &&
     grep -Fq 'lima cutover remains committed at revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; image retention failed, continuing with the verified release' \
       "$TMP_DIR/lima-retention-failure.err" &&
-    grep -Fqx "teagramd $LIMA_CANDIDATE_REF" "$ACTIVE_RELEASE_FILE" &&
+    jq -e --arg ref "$LIMA_CANDIDATE_REF" \
+      '.server == "teagramd" and .image_ref == $ref' "$ACTIVE_RELEASE_FILE" >/dev/null &&
     grep -Fq 'lima demo deployed revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' "$TMP_DIR/lima-retention-failure.out" &&
     ! grep -Fq 'compose previous-image up' "$RETENTION_LOG"; then
     ok 'post-cutover retention failure reports the removal error and returns success for the committed deploy'
@@ -1417,11 +1497,18 @@ else
 fi
 
 CANDIDATE_HEALTH_LOG="$TMP_DIR/candidate-health-rollback.log"
+LEGACY_PREVIOUS_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+LEGACY_PREVIOUS_ID=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+LEGACY_ACTIVE_RELEASE="$TMP_DIR/active-release-candidate-health"
+jq -n --arg ref "$LEGACY_PREVIOUS_REF" \
+  '{server: "teagramd", image_ref: $ref}' > "$LEGACY_ACTIVE_RELEASE"
+chmod 0600 "$LEGACY_ACTIVE_RELEASE"
 if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLATION_FUNCTION" \
   LIMA_FAKE_SCRIPT_DIR="$LIMA_FAKE_SCRIPT_DIR" CLEANUP_FUNCTION="$CLEANUP_FUNCTION" \
   LIMA_ROLLOUT_LOG="$CANDIDATE_HEALTH_LOG" \
-  LIMA_ACTIVE_RELEASE_FILE="$TMP_DIR/active-release-candidate-health" \
+  LIMA_ACTIVE_RELEASE_FILE="$LEGACY_ACTIVE_RELEASE" \
   LIMA_CANDIDATE_REF="$LIMA_CANDIDATE_REF" LIMA_CANDIDATE_ID="$LIMA_CANDIDATE_ID" \
+  LIMA_PREVIOUS_REF="$LEGACY_PREVIOUS_REF" LIMA_PREVIOUS_ID="$LEGACY_PREVIOUS_ID" \
   FAIL_CANDIDATE_HEALTH=1 bash "$TMP_DIR/lima-success-regression.sh" \
     > "$TMP_DIR/candidate-health-rollback.out" 2> "$TMP_DIR/candidate-health-rollback.err"; then
   not_ok 'candidate health failure remains a failed deploy after rollback'
@@ -1432,7 +1519,7 @@ candidate_start_line=$(grep -nF 'compose '"$LIMA_CANDIDATE_REF"' up -d --no-deps
   "$CANDIDATE_HEALTH_LOG" | cut -d: -f1)
 candidate_remove_line=$(grep -nF 'compose '"$LIMA_CANDIDATE_REF"' rm -f teagramd' \
   "$CANDIDATE_HEALTH_LOG" | cut -d: -f1)
-previous_start_line=$(grep -nF 'compose previous-image up -d --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
+previous_start_line=$(grep -nF "compose $LEGACY_PREVIOUS_REF up -d --pull never --no-deps --force-recreate --wait --wait-timeout 120 teagramd" \
   "$CANDIDATE_HEALTH_LOG" | cut -d: -f1)
 mapfile -t health_lines < <(grep -nFx 'health-check' "$CANDIDATE_HEALTH_LOG" | cut -d: -f1)
 if [[ -n "$candidate_start_line" && -n "$candidate_remove_line" && -n "$previous_start_line" && ${#health_lines[@]} == 2 ]] &&
@@ -1441,11 +1528,103 @@ if [[ -n "$candidate_start_line" && -n "$candidate_remove_line" && -n "$previous
   grep -Fq 'new lima server did not pass /healthz within 60 seconds' "$TMP_DIR/candidate-health-rollback.err" &&
   grep -Fq 'lima rollout rolled back to revision=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' \
     "$TMP_DIR/candidate-health-rollback.err" &&
-  ! grep -Fq "teagramd $LIMA_CANDIDATE_REF" "$TMP_DIR/active-release-candidate-health" 2>/dev/null &&
+  jq -e --arg ref "$LEGACY_PREVIOUS_REF" \
+    '.server == "teagramd" and .image_ref == $ref' "$LEGACY_ACTIVE_RELEASE" >/dev/null &&
+  grep -Fq "prune $LEGACY_PREVIOUS_ID" "$CANDIDATE_HEALTH_LOG" &&
+  ! grep -Fq 'docker pull' "$CANDIDATE_HEALTH_LOG" &&
   ! grep -Fq 'pg_restore' "$CANDIDATE_HEALTH_LOG"; then
-  ok 'failed candidate health restores the previous image and verifies edge health'
+  ok 'failed candidate health restores the cached GHCR image without pulling it and verifies edge health'
 else
-  not_ok 'failed candidate health restores the previous image and verifies edge health'
+  not_ok 'failed candidate health restores the cached GHCR image without pulling it and verifies edge health'
+fi
+
+FIRST_CUTOVER_ROLLBACK_LOG="$TMP_DIR/first-cutover-rollback.log"
+FIRST_CUTOVER_ACTIVE_RELEASE="$TMP_DIR/active-release-first-cutover-rollback"
+FIRST_CUTOVER_BOOT_ENV="$TMP_DIR/lima-first-cutover.env"
+printf 'TEAGRAM_DEMO_IMAGE_REF=%s\n' "$LIMA_CANDIDATE_REF" > "$FIRST_CUTOVER_BOOT_ENV"
+chmod 0600 "$FIRST_CUTOVER_BOOT_ENV"
+if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLATION_FUNCTION" \
+  LIMA_FAKE_SCRIPT_DIR="$LIMA_FAKE_SCRIPT_DIR" CLEANUP_FUNCTION="$CLEANUP_FUNCTION" \
+  LIMA_ROLLOUT_LOG="$FIRST_CUTOVER_ROLLBACK_LOG" \
+  LIMA_ACTIVE_RELEASE_FILE="$FIRST_CUTOVER_ACTIVE_RELEASE" \
+  LIMA_CANDIDATE_REF="$LIMA_CANDIDATE_REF" LIMA_CANDIDATE_ID="$LIMA_CANDIDATE_ID" \
+  LIMA_PREVIOUS_REF="$LEGACY_PREVIOUS_REF" LIMA_PREVIOUS_ID="$LEGACY_PREVIOUS_ID" \
+  FAIL_CANDIDATE_HEALTH=1 bash "$TMP_DIR/lima-success-regression.sh" \
+    > "$TMP_DIR/first-cutover-rollback.out" 2> "$TMP_DIR/first-cutover-rollback.err"; then
+  not_ok 'first-cutover rollback persists the GHCR ref for the next boot'
+else
+  if grep -Fq 'new lima server did not pass /healthz within 60 seconds' \
+      "$TMP_DIR/first-cutover-rollback.err" &&
+    jq -e --arg ref "$LEGACY_PREVIOUS_REF" \
+      '.server == "teagramd" and .image_ref == $ref' "$FIRST_CUTOVER_ACTIVE_RELEASE" >/dev/null &&
+    grep -Fq "compose $LEGACY_PREVIOUS_REF up -d --pull never --no-deps --force-recreate" \
+      "$FIRST_CUTOVER_ROLLBACK_LOG" &&
+    (
+      export DEMO_DEPLOY_TARGET=lima
+      export DEMO_ENV_FILE="$FIRST_CUTOVER_BOOT_ENV"
+      export DEMO_ACTIVE_RELEASE_FILE="$TMP_DIR/missing-active-release"
+      stat() {
+        if [[ ${1:-} == -c && ${2:-} == '%u:%a' && ${3:-} == "$FIRST_CUTOVER_ACTIVE_RELEASE" ]]; then
+          printf '0:600\n'
+        else
+          command stat "$@"
+        fi
+      }
+      bootstrap_ref=$(demo_active_image_ref)
+      export DEMO_ACTIVE_RELEASE_FILE="$FIRST_CUTOVER_ACTIVE_RELEASE"
+      reboot_ref=$(demo_active_image_ref)
+      [[ "$bootstrap_ref" == "$LIMA_CANDIDATE_REF" && "$reboot_ref" == "$LEGACY_PREVIOUS_REF" ]]
+    ); then
+    ok 'first-cutover rollback persists the GHCR ref for the next boot'
+  else
+    not_ok 'first-cutover rollback persists the GHCR ref for the next boot'
+  fi
+fi
+
+CANDIDATE_PULL_FAILURE_LOG="$TMP_DIR/candidate-pull-failure.log"
+PULL_FAILURE_ACTIVE_RELEASE="$TMP_DIR/active-release-candidate-pull-failure"
+PULL_FAILURE_BOOT_ENV="$TMP_DIR/lima-candidate-pull-failure.env"
+printf 'TEAGRAM_DEMO_IMAGE_REF=%s\n' "$LIMA_CANDIDATE_REF" > "$PULL_FAILURE_BOOT_ENV"
+chmod 0600 "$PULL_FAILURE_BOOT_ENV"
+if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLATION_FUNCTION" \
+  LIMA_FAKE_SCRIPT_DIR="$LIMA_FAKE_SCRIPT_DIR" CLEANUP_FUNCTION="$CLEANUP_FUNCTION" \
+  LIMA_ROLLOUT_LOG="$CANDIDATE_PULL_FAILURE_LOG" \
+  LIMA_ACTIVE_RELEASE_FILE="$PULL_FAILURE_ACTIVE_RELEASE" \
+  LIMA_CANDIDATE_REF="$LIMA_CANDIDATE_REF" LIMA_CANDIDATE_ID="$LIMA_CANDIDATE_ID" \
+  LIMA_PREVIOUS_REF="$LEGACY_PREVIOUS_REF" LIMA_PREVIOUS_ID="$LEGACY_PREVIOUS_ID" \
+  FAIL_CANDIDATE_PULL=1 bash "$TMP_DIR/lima-success-regression.sh" \
+    > "$TMP_DIR/candidate-pull-failure.out" 2> "$TMP_DIR/candidate-pull-failure.err"; then
+  not_ok 'failed candidate pull leaves the cached GHCR release active without pulling it'
+else
+  release_line=$(grep -nF "active-release teagramd $LEGACY_PREVIOUS_REF" \
+    "$CANDIDATE_PULL_FAILURE_LOG" | cut -d: -f1)
+  pull_line=$(grep -nF 'candidate-pull ' "$CANDIDATE_PULL_FAILURE_LOG" | cut -d: -f1)
+  boot_ref=$(
+    stat() {
+      if [[ ${1:-} == -c && ${2:-} == '%u:%a' && ${3:-} == "$PULL_FAILURE_ACTIVE_RELEASE" ]]; then
+        printf '0:600\n'
+      else
+        command stat "$@"
+      fi
+    }
+    DEMO_DEPLOY_TARGET=lima \
+      DEMO_ENV_FILE="$PULL_FAILURE_BOOT_ENV" \
+      DEMO_ACTIVE_RELEASE_FILE="$PULL_FAILURE_ACTIVE_RELEASE" \
+      demo_active_image_ref
+  )
+  if grep -Fqx 'candidate-pull aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' \
+      "$CANDIDATE_PULL_FAILURE_LOG" &&
+    [[ -n "$release_line" && -n "$pull_line" ]] && (( release_line < pull_line )) &&
+    jq -e --arg ref "$LEGACY_PREVIOUS_REF" \
+      '.server == "teagramd" and .image_ref == $ref' "$PULL_FAILURE_ACTIVE_RELEASE" >/dev/null &&
+    [[ "$boot_ref" == "$LEGACY_PREVIOUS_REF" ]] &&
+    ! grep -Fq "compose $LEGACY_PREVIOUS_REF stop teagramd" "$CANDIDATE_PULL_FAILURE_LOG" &&
+    ! grep -Fq "compose $LEGACY_PREVIOUS_REF up" "$CANDIDATE_PULL_FAILURE_LOG" &&
+    ! grep -Fq 'docker pull' "$CANDIDATE_PULL_FAILURE_LOG"; then
+    ok 'failed first-cutover pull persists and boots the cached GHCR release'
+  else
+    not_ok 'failed first-cutover pull persists and boots the cached GHCR release'
+  fi
 fi
 
 ROLLBACK_FAILURE_LOG="$TMP_DIR/rollback-health-failure.log"
@@ -1484,14 +1663,15 @@ else
 fi
 post_cleanup_squid_line=$(grep -nFx 'cleanup-legacy-squid' "$POST_CLEANUP_LOG" | cut -d: -f1)
 post_cleanup_record_line=$(grep -nFx 'record-success' "$POST_CLEANUP_LOG" | cut -d: -f1)
-post_cleanup_server_line=$(grep -nF 'compose previous-image up -d --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
+post_cleanup_server_line=$(grep -nF 'compose previous-image up -d --pull never --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
   "$POST_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
 post_cleanup_health_line=$(grep -nFx 'health-check' "$POST_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
 if [[ -n "$post_cleanup_squid_line" && -n "$post_cleanup_record_line" && -n "$post_cleanup_server_line" &&
   -n "$post_cleanup_health_line" ]] &&
   (( post_cleanup_squid_line < post_cleanup_record_line && post_cleanup_record_line < post_cleanup_server_line &&
     post_cleanup_server_line < post_cleanup_health_line )) &&
-  grep -Fqx 'teagramd previous-image' "$POST_CLEANUP_ACTIVE_RELEASE" &&
+  jq -e '.server == "teagramd" and .image_ref == "previous-image"' \
+    "$POST_CLEANUP_ACTIVE_RELEASE" >/dev/null &&
   grep -Fq 'lima rollout rolled back to revision=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' \
     "$TMP_DIR/post-cleanup-rollback.err"; then
   ok 'failure after Squid cleanup restores the previous server and checks edge health'
@@ -1513,7 +1693,7 @@ else
 fi
 partial_cleanup_attempt_line=$(grep -nFx 'cleanup-legacy-squid' "$PARTIAL_CLEANUP_LOG" | cut -d: -f1)
 partial_squid_removed_line=$(grep -nFx 'legacy-squid-partially-removed' "$PARTIAL_CLEANUP_LOG" | cut -d: -f1)
-partial_server_line=$(grep -nF 'compose previous-image up -d --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
+partial_server_line=$(grep -nF 'compose previous-image up -d --pull never --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
   "$PARTIAL_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
 partial_health_line=$(grep -nFx 'health-check' "$PARTIAL_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
 if [[ -n "$partial_cleanup_attempt_line" && -n "$partial_squid_removed_line" && -n "$partial_server_line" &&
