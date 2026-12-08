@@ -49,6 +49,9 @@ fi
 
 LIMA_ACTIVE_HEALTH_FUNCTION="$TMP_DIR/lima-active-health-function.sh"
 sed -n '/^lima_check_active_health() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$LIMA_ACTIVE_HEALTH_FUNCTION"
+LIMA_PREVIOUS_IMAGE_REF_FUNCTION="$TMP_DIR/lima-previous-image-ref-function.sh"
+sed -n '/^lima_resolve_previous_image_ref() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" \
+  > "$LIMA_PREVIOUS_IMAGE_REF_FUNCTION"
 cat > "$TMP_DIR/run-lima-active-health.sh" <<'BASH'
 set -Eeuo pipefail
 HEALTH_URL=http://127.0.0.1:8080/healthz
@@ -877,6 +880,40 @@ if demo_valid_image_ref "$CURRENT_IMAGE_REF" && ! demo_valid_image_ref "$LEGACY_
 else
   not_ok 'legacy GHCR images remain valid rollback targets only'
 fi
+
+cat > "$TMP_DIR/lima-first-cutover-regression.sh" <<'BASH'
+set -Eeuo pipefail
+DEMO_DEPLOY_TARGET=lima
+source "$REPO_ROOT/deploy/teagram-demo/demo-common.sh"
+source "$LIMA_PREVIOUS_IMAGE_REF_FUNCTION"
+DEMO_ACTIVE_RELEASE_FILE="$TMP_DIR/active-release-missing"
+RUNNING_IMAGE_ID=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+BOOTSTRAP_REF="$DEMO_IMAGE_REPOSITORY@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+LEGACY_REF="$DEMO_LEGACY_IMAGE_REPOSITORY@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+FOREIGN_REF=ghcr.io/other/demo@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+DOCKER_LOG="$TMP_DIR/lima-first-cutover-docker.log"
+docker() {
+  printf 'docker %s\n' "$*" >> "$DOCKER_LOG"
+  case "$*" in
+    *'RepoDigests'*"$RUNNING_IMAGE_ID") printf '%s\n' "$FOREIGN_REF" "$LEGACY_REF" ;;
+    *'{{.Id}}'*"$LEGACY_REF") printf '%s\n' "$RUNNING_IMAGE_ID" ;;
+    *) printf 'unexpected docker invocation: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+resolved_ref=$(lima_resolve_previous_image_ref "$RUNNING_IMAGE_ID" "$BOOTSTRAP_REF")
+[[ "$resolved_ref" == "$LEGACY_REF" && ! -e "$DEMO_ACTIVE_RELEASE_FILE" ]]
+grep -Fqx "docker image inspect --format {{range .RepoDigests}}{{println .}}{{end}} $RUNNING_IMAGE_ID" "$DOCKER_LOG"
+grep -Fqx "docker image inspect --format {{.Id}} $LEGACY_REF" "$DOCKER_LOG"
+! grep -Fq "$BOOTSTRAP_REF" "$DOCKER_LOG"
+BASH
+if REPO_ROOT="$REPO_ROOT" TMP_DIR="$TMP_DIR" \
+  LIMA_PREVIOUS_IMAGE_REF_FUNCTION="$LIMA_PREVIOUS_IMAGE_REF_FUNCTION" \
+  bash "$TMP_DIR/lima-first-cutover-regression.sh"; then
+  ok 'first Lima cutover resolves its rollback ref from the running GHCR image'
+else
+  not_ok 'first Lima cutover resolves its rollback ref from the running GHCR image'
+fi
+
 # shellcheck source=deploy/teagram-demo/image-retention.sh
 source "$REPO_ROOT/deploy/teagram-demo/image-retention.sh"
 DEMO_STATE_DIR="$TMP_DIR/state"
@@ -1037,7 +1074,9 @@ checks = {
         and preflight.index('python3 "$SCRIPT_DIR/../update-fragment-link-host.py" "$ENV_FILE"')
         < preflight.index('"$SCRIPT_DIR/check.sh"')
         and rollout.index("\nlima_preflight\n")
-        < rollout.index('if [[ -e "$DEMO_ACTIVE_RELEASE_FILE"')
+        < rollout.index(
+            'if [[ -e "$DEMO_ACTIVE_RELEASE_FILE"', rollout.index("\nlima_preflight\n")
+        )
     ),
     "maintenance window stops before migration and start": (
         candidate_rollout.index('lima_compose "$PREV_IMAGE_REF" stop teagramd')
@@ -1051,6 +1090,12 @@ checks = {
         "lima_wait_health 5" in active_health
         and "lima_check_active_health\n" in rollout
         and "State.Health.Status" not in active_health
+    ),
+    "first Lima cutover resolves rollback ref from the running image before checking the pinned ref": (
+        "PREV_IMAGE_REF=$(lima_resolve_previous_image_ref \"$PREV_IMAGE_ID\" \"$PREV_IMAGE_REF\")" in rollout
+        and rollout.index('PREV_IMAGE_ID=$(docker inspect --format \'{{.Image}}\' "$ACTIVE_SERVER_ID")')
+        < rollout.index('lima_resolve_previous_image_ref "$PREV_IMAGE_ID" "$PREV_IMAGE_REF"')
+        < rollout.index('docker image inspect --format \'{{.Id}}\' "$PREV_IMAGE_REF"')
     ),
     "weekly wipe selects and validates the Lima single-server stack": (
         'source "$SCRIPT_DIR/deploy-target.sh"' in weekly_wipe

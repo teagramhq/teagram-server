@@ -3105,6 +3105,7 @@ jobs:
       - check-sqlc-drift
       - test-websocket-d1
       - test-websocket-permanent-exchange
+    environment: demo
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:

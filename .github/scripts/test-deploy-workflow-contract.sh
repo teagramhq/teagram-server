@@ -196,6 +196,8 @@ check_ci_contract() {
     ci_fail 'the demo image may publish only from main pushes'
   [[ "$(ci_query '.jobs."publish-demo-image".needs | sort | join(",")')" == 'build-browser-acceptance-image,build-server-image,check-demo-web-pin,check-deploy-workflow,check-sqlc-drift,check-sticker-license,ci,lint-css,lint-go,lint-sql,test-browser-acceptance,test-compose,test-e2e-admin,test-git-hooks,test-go,test-go-e2e,test-go-fleet-cap,test-go-sqlite,test-migrations,test-photo-worker,test-real-server-fixtures,test-smoke,test-websocket-d1,test-websocket-permanent-exchange' ]] ||
     ci_fail 'the demo image publish must wait for every CI lane'
+  [[ "$(ci_query '.jobs."publish-demo-image".environment')" == 'demo' ]] ||
+    ci_fail 'the demo image publisher must use the environment that scopes its Tailscale OAuth credentials'
   for removed_job in restore-readiness rustfs-transition-qualification mirror-rustfs-qualification-images; do
     [[ "$(ci_query ".jobs | has(\"$removed_job\")")" == 'false' ]] ||
       ci_fail "$removed_job must stay out of CI"
@@ -1855,6 +1857,7 @@ self_test() {
     'del(.jobs."check-k8s-manifests".steps[] | select(.name == "Test QA bot rollout guard with pinned kubectl"))'
     '.jobs."publish-demo-image".if = "${{ success() }}"'
     '.jobs."publish-demo-image".needs = ["lint-go"]'
+    'del(.jobs."publish-demo-image".environment)'
     '.jobs."publish-demo-image".permissions.packages = "read"'
     '(.jobs."test-alpha-bootstrap".steps[] | select(.name == "Run alpha bootstrap apply fixture in a private root namespace") | .run) |= sub("exit"; "echo")'
     '(.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with.tags) = "ghcr.io/teagramhq/teagram-server-demo:latest"'

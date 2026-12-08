@@ -86,6 +86,29 @@ lima_check_active_health() {
   }
 }
 
+lima_resolve_previous_image_ref() {
+  local running_image_id=$1 bootstrap_image_ref=$2 repository_digests image_ref reference_image_id
+  if [[ -e "$DEMO_ACTIVE_RELEASE_FILE" || -L "$DEMO_ACTIVE_RELEASE_FILE" ]]; then
+    printf '%s\n' "$bootstrap_image_ref"
+    return 0
+  fi
+  if ! repository_digests=$(docker image inspect \
+    --format '{{range .RepoDigests}}{{println .}}{{end}}' "$running_image_id"); then
+    demo_fail 'could not inspect running lima image repository digests'
+    return 1
+  fi
+  while IFS= read -r image_ref; do
+    if demo_valid_rollback_image_ref "$image_ref" &&
+      reference_image_id=$(docker image inspect --format '{{.Id}}' "$image_ref") &&
+      [[ "$reference_image_id" == "$running_image_id" ]]; then
+      printf '%s\n' "$image_ref"
+      return 0
+    fi
+  done <<< "$repository_digests"
+  demo_fail 'running lima image has no valid pinned repository digest matching its image ID'
+  return 1
+}
+
 lima_backup_database() {
   local dump="$BACKUP_DIR/postgres.dump"
   lima_compose "$PREV_IMAGE_REF" exec -T postgres pg_dump -U postgres -Fc teagram > "$dump" || {
@@ -261,6 +284,7 @@ PREV_IMAGE_ID=$(docker inspect --format '{{.Image}}' "$ACTIVE_SERVER_ID")
 [[ "$PREV_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || demo_fail 'running lima image ID is invalid'
 PREV_IMAGE_REVISION=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$PREV_IMAGE_ID")
 [[ "$PREV_IMAGE_REVISION" =~ ^[0-9a-f]{40}$ ]] || demo_fail 'running lima image revision label is invalid'
+PREV_IMAGE_REF=$(lima_resolve_previous_image_ref "$PREV_IMAGE_ID" "$PREV_IMAGE_REF")
 [[ "$(docker image inspect --format '{{.Id}}' "$PREV_IMAGE_REF")" == "$PREV_IMAGE_ID" ]] ||
   demo_fail 'active lima image reference does not match the running server'
 lima_check_active_health

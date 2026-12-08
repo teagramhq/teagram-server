@@ -13,7 +13,8 @@ administration, the registry host, or a malicious change accepted on `main`.
 ## Trust boundaries and controls
 
 The publisher runs only on a push to `main` after its required CI jobs succeed;
-it does not run for pull requests. It uses a GitHub-hosted runner and the
+it does not run for pull requests. It uses the `demo` GitHub environment, which
+provides its Tailscale OAuth credentials, on a GitHub-hosted runner and the
 pinned Tailscale action. The action creates an ephemeral node and removes it
 after the run. The job has `contents: read` and `actions: write` for checkout,
 cache, and artifact handling; it does not have `packages: write`, a deploy SSH
