@@ -121,10 +121,9 @@ tailnet digest:
 
 ```sh
 ACTIVE_REF=$(jq -er '.image_ref' .state/teagram-demo/active-release.json) &&
-case $ACTIVE_REF in
-  registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:*) ;;
-  *) printf 'active release is not the tailnet demo image\n' >&2; false ;;
-esac &&
+printf '%s\n' "$ACTIVE_REF" |
+  grep -Eq '^registry\.tailaa4918\.ts\.net/teagram-server/teagram-server-demo@sha256:[0-9a-f]{64}$' ||
+  { printf 'active release is not a tailnet demo digest\n' >&2; false; } &&
 test "$(grep -c '^TEAGRAM_DEMO_IMAGE_REF=' /var/lib/teagram-demo/lima.env)" = 1 &&
 sed -i "s#^TEAGRAM_DEMO_IMAGE_REF=.*#TEAGRAM_DEMO_IMAGE_REF=$ACTIVE_REF#" \
   /var/lib/teagram-demo/lima.env &&
@@ -135,9 +134,10 @@ TEAGRAM_DEMO_LIMA_ENV_FILE=/var/lib/teagram-demo/lima.env \
 Each line runs only if the one before it succeeded. A duplicate or missing
 `TEAGRAM_DEMO_IMAGE_REF` line stops the block before `sed` edits the file.
 
-`check.sh` must end with `would_apply`. Do not pass `--image-ref` to get past a
-`would_reject`: it means `lima.env` and the active release still disagree.
-Stop and investigate instead.
+`check.sh` must end with `would_apply`. On `would_reject`, read the `FAIL` lines
+it printed; each names the failing check, such as `FAIL blob-cap` for an
+unmounted blob volume. Fix that check and rerun it. Do not pass `--image-ref`
+to get past a reject.
 
 ## Memory budget
 
