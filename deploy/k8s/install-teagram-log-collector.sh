@@ -99,12 +99,9 @@ YAML
     k rollout status daemonset/teagram-log-collector --namespace "$NAMESPACE" --timeout=180s
     ;;
   --rollback)
+    # --wait=true returns only after the namespace and its pods are gone. A failed
+    # or timed-out delete stops the script under set -e, before the buffer is removed.
     k delete namespace "$NAMESPACE" --ignore-not-found=true --wait=true --timeout=180s
-    # Capture first so a listing error stops the script under set -e. Only an
-    # empty result proves the pods are gone before the buffer is removed.
-    remaining=$(k get pods --namespace "$NAMESPACE" --output=name) ||
-      fail "could not list collector pods in $NAMESPACE"
-    [[ -z "$remaining" ]] || fail "collector pods remain in $NAMESPACE"
     incus exec --mode=non-interactive "$INSTANCE" -- rm -rf --one-file-system -- "$BUFFER_DIR"
     printf 'Collector namespace and its buffer directory %s are removed. No other object was changed.\n' "$BUFFER_DIR"
     ;;
