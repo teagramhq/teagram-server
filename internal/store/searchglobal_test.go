@@ -221,6 +221,18 @@ func TestStructuredNumericAndURLTokensMatchAcrossSearchEntryPoints(t *testing.T)
 			channelPost: "visit https://example.com/path/index.html now", channelDecoy: "visit https example com path index html now",
 		},
 		{
+			name:    "url scheme ignored when query is https",
+			query:   "https://one.example.org/path/index.html",
+			message: "visit http://one.example.org/path/index.html now", messageDecoy: "visit http one example org path index html now",
+			channelPost: "visit http://one.example.org/path/index.html now", channelDecoy: "visit http one example org path index html now",
+		},
+		{
+			name:    "url scheme ignored when query is http",
+			query:   "http://two.example.org/path/index.html",
+			message: "visit https://two.example.org/path/index.html now", messageDecoy: "visit https two example org path index html now",
+			channelPost: "visit https://two.example.org/path/index.html now", channelDecoy: "visit https two example org path index html now",
+		},
+		{
 			name:    "url host",
 			query:   "example.net",
 			message: "visit https://example.net/path/index.html now", messageDecoy: "visit example net path index html now",

@@ -211,14 +211,19 @@ posting progress so old split lexemes are replaced in the same bounded batches.
 resets posting progress for databases that already applied migration 05 with
 split slash tokens. Existing message and post postings are rescanned in batches
 of 500 before the store becomes available; the duration grows with indexed row
-counts. A database applying both migrations rebuilds FTS5 once per migration,
-then performs one postings backfill after all pending migrations complete. Each
-FTS5 rebuild scans indexed messages, posts, users, and channels in its migration
-transaction. Triggers maintain tokens for later inserts, text edits, and hard
-deletes.
+counts. Migration `20261208000002_search_url_scheme_tokens.sql` rebuilds all
+FTS5 indexes and resets posting progress so URL protocol schemes are omitted
+from persisted terms, matching PostgreSQL's `simple` configuration. Existing
+message and post postings are rescanned in batches of 500 before the store
+becomes available; the duration grows with indexed row counts. A database
+applying multiple pending tokenization migrations rebuilds FTS5 once per
+migration, then performs one postings backfill after all pending migrations
+complete. Each FTS5 rebuild scans indexed messages, posts, users, and channels
+in its migration transaction. Triggers maintain tokens for later inserts, text
+edits, and hard deletes.
 
 An application rollback to a binary containing migrations through
-`20261208000001` and registering `sqlite_search_terms_json` can use the migrated
+`20261208000002` and registering `sqlite_search_terms_json` can use the migrated
 database. A binary predating an applied SQLite migration cannot open it because
 the migrator rejects the recorded version. To use an older binary, stop the
 server and restore a complete database backup from before the first migration

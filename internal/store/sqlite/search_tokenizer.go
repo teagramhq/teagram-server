@@ -237,9 +237,6 @@ func sqliteSearchURLTokens(text string, start int) ([]sqliteSearchToken, int) {
 	hostStart := start
 	var tokens []sqliteSearchToken
 	if protocolEnd > start {
-		tokens = append(tokens, sqliteSearchToken{
-			text: strings.ToLower(text[start:protocolEnd]), start: start, end: protocolEnd, kind: sqliteSearchWordToken,
-		})
 		hostStart = protocolEnd
 	} else if start > 0 {
 		previous, _ := utf8.DecodeLastRuneInString(text[:start])

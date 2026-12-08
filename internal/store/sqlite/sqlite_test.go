@@ -4247,10 +4247,10 @@ CREATE TABLE channels (title TEXT NOT NULL);
 		{table: "channel_messages_search_fts", matching: `"12.34"`, nonMatching: `"12" AND "34"`},
 		{table: "users_search_fts", matching: `"12.34"`, nonMatching: `"12" AND "34"`},
 		{table: "channels_search_fts", matching: `"8.3.0"`, nonMatching: `"8" AND "3" AND "0"`},
-		{table: "messages_search_fts", matching: `"https://" AND "example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
-		{table: "channel_messages_search_fts", matching: `"https://" AND "example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
-		{table: "users_search_fts", matching: `"https://" AND "example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
-		{table: "channels_search_fts", matching: `"https://" AND "example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "messages_search_fts", matching: `"example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "channel_messages_search_fts", matching: `"example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "users_search_fts", matching: `"example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
+		{table: "channels_search_fts", matching: `"example.com/path/index.html" AND "example.com" AND "/path/index.html"`, nonMatching: `"https" AND "example" AND "com" AND "path" AND "index" AND "html"`},
 		{table: "messages_search_fts", matching: `"yes/no"`, nonMatching: `"yes" AND "/no"`},
 		{table: "channel_messages_search_fts", matching: `"yes/no"`, nonMatching: `"yes" AND "/no"`},
 		{table: "users_search_fts", matching: `"yes/no"`, nonMatching: `"yes" AND "/no"`},
@@ -4295,14 +4295,14 @@ CREATE TABLE channels (title TEXT NOT NULL);
 		{name: "_sqlite_channel_message_search_postings", where: "channel_id = 9 AND local_id = 2"},
 	} {
 		var urlTokens, staleTokens int
-		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme IN ('https://', 'example.com/path/index.html', 'example.com', '/path/index.html')`).Scan(&urlTokens); err != nil {
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme IN ('example.com/path/index.html', 'example.com', '/path/index.html')`).Scan(&urlTokens); err != nil {
 			t.Fatalf("count refreshed URL postings in %s: %v", table.name, err)
 		}
 		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme IN ('https', 'example', 'com', 'path', 'index', 'html')`).Scan(&staleTokens); err != nil {
 			t.Fatalf("count stale split URL postings in %s: %v", table.name, err)
 		}
-		if urlTokens != 4 || staleTokens != 0 {
-			t.Errorf("refreshed %s postings: URL=%d stale=%d, want URL=4 stale=0", table.name, urlTokens, staleTokens)
+		if urlTokens != 3 || staleTokens != 0 {
+			t.Errorf("refreshed %s postings: URL=%d stale=%d, want URL=3 stale=0", table.name, urlTokens, staleTokens)
 		}
 	}
 	for _, table := range []struct {
@@ -4494,6 +4494,149 @@ CREATE TABLE channels (title TEXT NOT NULL);
 	}
 	if incompleteSources != 0 {
 		t.Fatalf("incomplete source count after migration 06 = %d, want 0", incompleteSources)
+	}
+}
+
+func TestSearchURLSchemeTokenizerMigrationRebuildsCompletedIndexes(t *testing.T) {
+	ctx := context.Background()
+	const (
+		ftsMigrationName           = "20261207000000_search_fts5.sql"
+		tokenizerMigrationName     = "20261207000002_search_postgres_email_tokens.sql"
+		postingsMigrationName      = "20261207000003_search_global_postings.sql"
+		compoundMigrationName      = "20261207000004_search_global_compound_terms.sql"
+		numericURLMigrationName    = "20261207000005_search_numeric_url_tokens.sql"
+		slashCompoundMigrationName = "20261208000001_search_slash_compound_tokens.sql"
+		migrationName              = "20261208000002_search_url_scheme_tokens.sql"
+	)
+	readMigration := func(name string) migrationFile {
+		t.Helper()
+		body, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+name)
+		if err != nil {
+			t.Fatalf("read migration %s: %v", name, err)
+		}
+		return migration(name, string(body))
+	}
+	ftsMigration := readMigration(ftsMigrationName)
+	tokenizerMigration := readMigration(tokenizerMigrationName)
+	postingsMigration := readMigration(postingsMigrationName)
+	compoundMigration := readMigration(compoundMigrationName)
+	numericURLMigration := readMigration(numericURLMigrationName)
+	slashCompoundMigration := readMigration(slashCompoundMigrationName)
+	urlSchemeMigration := readMigration(migrationName)
+	schema := migration("20261206000000_search_sources.sql", `
+CREATE TABLE messages (
+	owner_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	peer_type INTEGER NOT NULL,
+	peer_id INTEGER NOT NULL,
+	message TEXT NOT NULL,
+	PRIMARY KEY (owner_id, local_id)
+);
+CREATE TABLE channel_messages (
+	channel_id INTEGER NOT NULL,
+	local_id INTEGER NOT NULL,
+	message TEXT NOT NULL,
+	PRIMARY KEY (channel_id, local_id)
+);
+CREATE TABLE users (first_name TEXT NOT NULL, last_name TEXT NOT NULL);
+CREATE TABLE channels (title TEXT NOT NULL);
+`)
+	path := filepath.Join(t.TempDir(), "store.db")
+	previousMigrations := migrationFS(schema, ftsMigration, tokenizerMigration, postingsMigration,
+		compoundMigration, numericURLMigration, slashCompoundMigration)
+	h, err := openWithMigrations(ctx, path, testKey(), Options{}, previousMigrations)
+	if err != nil {
+		t.Fatalf("open database through completed URL tokenizer migration: %v", err)
+	}
+	defer func() {
+		if h != nil {
+			closeTestDB(t, h)
+		}
+	}()
+	for _, statement := range []string{
+		`INSERT INTO messages(owner_id, local_id, peer_type, peer_id, message) VALUES (1, 1, 1, 2, 'visit http://example.com/path/index.html now')`,
+		`INSERT INTO channel_messages(channel_id, local_id, message) VALUES (9, 1, 'visit http://example.com/path/index.html now')`,
+		`INSERT INTO users(first_name, last_name) VALUES ('visit http://example.com/path/index.html', '')`,
+		`INSERT INTO channels(title) VALUES ('visit http://example.com/path/index.html')`,
+		`INSERT OR IGNORE INTO _sqlite_message_search_postings(owner_id, local_id, lexeme) VALUES (1, 1, 'http://')`,
+		`INSERT OR IGNORE INTO _sqlite_channel_message_search_postings(channel_id, local_id, lexeme) VALUES (9, 1, 'http://')`,
+	} {
+		if _, err := h.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("seed completed URL-token indexes: %v", err)
+		}
+	}
+	for _, table := range []struct {
+		name  string
+		where string
+	}{
+		{name: "_sqlite_message_search_postings", where: "owner_id = 1 AND local_id = 1"},
+		{name: "_sqlite_channel_message_search_postings", where: "channel_id = 9 AND local_id = 1"},
+	} {
+		var staleTokens int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme = 'http://'`).Scan(&staleTokens); err != nil {
+			t.Fatalf("count prior scheme postings in %s: %v", table.name, err)
+		}
+		if staleTokens != 1 {
+			t.Fatalf("prior scheme postings in %s = %d, want 1", table.name, staleTokens)
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close database with completed URL-token indexes: %v", err)
+	}
+	h = nil
+
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(schema, ftsMigration,
+		tokenizerMigration, postingsMigration, compoundMigration, numericURLMigration,
+		slashCompoundMigration, urlSchemeMigration))
+	if err != nil {
+		t.Fatalf("apply URL scheme tokenizer migration: %v", err)
+	}
+	for i, table := range []string{
+		"messages_search_fts", "channel_messages_search_fts", "users_search_fts", "channels_search_fts",
+	} {
+		vocab := fmt.Sprintf("search_scheme_vocab_%d", i)
+		if _, err := h.ExecContext(ctx, `CREATE VIRTUAL TABLE `+vocab+` USING fts5vocab(`+table+`, 'row')`); err != nil {
+			t.Fatalf("create %s vocabulary: %v", table, err)
+		}
+		var staleTerms int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+vocab+` WHERE term IN ('http://', 'https://')`).Scan(&staleTerms); err != nil {
+			t.Fatalf("count stale URL scheme terms in %s: %v", table, err)
+		}
+		if staleTerms != 0 {
+			t.Errorf("rebuilt %s still contains %d URL scheme terms, want 0", table, staleTerms)
+		}
+		var matches int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE `+table+` MATCH ?`, `"example.com/path/index.html"`).Scan(&matches); err != nil {
+			t.Fatalf("search rebuilt %s URL: %v", table, err)
+		}
+		if matches != 1 {
+			t.Errorf("rebuilt %s URL matches = %d, want 1", table, matches)
+		}
+	}
+	for _, table := range []struct {
+		name  string
+		where string
+	}{
+		{name: "_sqlite_message_search_postings", where: "owner_id = 1 AND local_id = 1"},
+		{name: "_sqlite_channel_message_search_postings", where: "channel_id = 9 AND local_id = 1"},
+	} {
+		var schemeTokens, urlTokens int
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme IN ('http://', 'https://')`).Scan(&schemeTokens); err != nil {
+			t.Fatalf("count refreshed scheme postings in %s: %v", table.name, err)
+		}
+		if err := h.QueryRowContext(ctx, `SELECT count(*) FROM `+table.name+` WHERE `+table.where+` AND lexeme = 'example.com/path/index.html'`).Scan(&urlTokens); err != nil {
+			t.Fatalf("count refreshed URL postings in %s: %v", table.name, err)
+		}
+		if schemeTokens != 0 || urlTokens != 1 {
+			t.Errorf("refreshed %s postings: schemes=%d URL=%d, want schemes=0 URL=1", table.name, schemeTokens, urlTokens)
+		}
+	}
+	var incompleteSources int
+	if err := h.QueryRowContext(ctx, `SELECT count(*) FROM _sqlite_global_search_postings_backfill WHERE complete = 0`).Scan(&incompleteSources); err != nil {
+		t.Fatalf("read completed postings state after URL scheme migration: %v", err)
+	}
+	if incompleteSources != 0 {
+		t.Fatalf("incomplete source count after URL scheme migration = %d, want 0", incompleteSources)
 	}
 }
 
