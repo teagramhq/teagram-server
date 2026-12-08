@@ -2695,8 +2695,15 @@ sed -i 's#^TEAGRAM_DEMO_IMAGE_REF=.*#TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/te
   "$LEGACY_BOOT_ENV"
 chmod 0600 "$LEGACY_BOOT_ENV"
 CANDIDATE_IMAGE_REF="registry.tailaa4918.ts.net/teagram-server/teagram-server-demo@sha256:$DIGEST"
-if run_check "" 0 "$TAMPERED_CONFIG_DIR/legacy-demo-image.json" "" "" 0 \
-  "$LEGACY_BOOT_ENV" "/srv/teagram-demo-blobs" 0 0 "$CANDIDATE_IMAGE_REF" > "$CHECK_OUT" 2>&1 &&
+BLOB_MOUNT_FIXTURE=$TMP_DIR/blob-mount
+mkdir -p "$BLOB_MOUNT_FIXTURE/data"
+chmod 700 "$BLOB_MOUNT_FIXTURE/data"
+LEGACY_BLOB_MOUNT_CONFIG=$TMP_DIR/legacy-blob-mount-config.json
+jq --arg src "$BLOB_MOUNT_FIXTURE/data" \
+  '.services.teagramd.volumes |= map(if .type == "bind" and .target == "/var/lib/teagramd-blobs" then .source = $src else . end)' \
+  "$TAMPERED_CONFIG_DIR/legacy-demo-image.json" > "$LEGACY_BLOB_MOUNT_CONFIG"
+if run_check "" 0 "$LEGACY_BLOB_MOUNT_CONFIG" "" "" 0 \
+  "$LEGACY_BOOT_ENV" "$BLOB_MOUNT_FIXTURE" 1 0 "$CANDIDATE_IMAGE_REF" > "$CHECK_OUT" 2>&1 &&
   grep -q '^PASS demo-image-registry$' "$CHECK_OUT" &&
   grep -q '^would_apply$' "$CHECK_OUT" &&
   grep -Fqx 'TEAGRAM_DEMO_IMAGE_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' \
@@ -3028,9 +3035,6 @@ else
   ok 'check.sh prints no secret values'
 fi
 
-BLOB_MOUNT_FIXTURE=$TMP_DIR/blob-mount
-mkdir -p "$BLOB_MOUNT_FIXTURE/data"
-chmod 700 "$BLOB_MOUNT_FIXTURE/data"
 BLOB_MOUNT_CONFIG=$TMP_DIR/blob-mount-config.json
 jq --arg src "$BLOB_MOUNT_FIXTURE/data" \
   '.services.teagramd.volumes |= map(if .type == "bind" and .target == "/var/lib/teagramd-blobs" then .source = $src else . end)' \
