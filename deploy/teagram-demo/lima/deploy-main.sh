@@ -227,6 +227,14 @@ lima_cleanup() {
       else
         printf 'lima rollout rolled back to revision=%s after requested_revision=%s failed; database backup=%s\n' \
           "$PREV_IMAGE_REVISION" "$SHA" "$BACKUP_DIR" >&2
+        if [[ ! -e "$DEMO_ACTIVE_RELEASE_FILE" && ! -L "$DEMO_ACTIVE_RELEASE_FILE" ]]; then
+          if [[ -n "$PREV_WEB_RELEASE" ]]; then
+            demo_write_active_release teagramd "$PREV_IMAGE_REF" \
+              "${PREV_WEB_RELEASE%% *}" "sha256:${PREV_WEB_RELEASE#* }" || cleanup_failed=1
+          else
+            demo_write_active_release teagramd "$PREV_IMAGE_REF" || cleanup_failed=1
+          fi
+        fi
       fi
     fi
     if (( rollback_failed == 0 && HISTORY_READY == 1 )); then

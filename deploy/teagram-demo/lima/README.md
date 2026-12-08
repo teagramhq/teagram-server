@@ -107,7 +107,9 @@ For the first registry cutover on an existing Lima host, update its bootstrap
 reference to the digest from the new tailnet registry before running `check.sh`.
 The active GHCR image remains the rollback target during that deploy. The
 rollout verifies and keeps its local Docker image ID, then restores it from the
-local cache if the candidate fails; it does not pull the old image from GHCR.
+local cache if the candidate fails. After a successful rollback, it records
+that reference as active so a reboot keeps using the restored image; it does
+not pull the old image from GHCR.
 
 ## Memory budget
 
