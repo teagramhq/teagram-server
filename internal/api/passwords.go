@@ -226,7 +226,12 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 		// An unbucketable client address is refused here as FLOOD_WAIT, not as a
 		// denial, so it is logged on this branch.
 		if wait, ok := tgerr.AsFloodWait(err); ok {
-			h.logCheckPasswordRateLimited(r, pendingUserID, "ip", time.Now().Add(wait), wait)
+			// No store window backs this exit, so its window end is the next
+			// boundary of the configured window. Every denial in the same window
+			// then shares one deadline, as store-backed denials do.
+			window := h.rateLimitCheckPasswordIP.Window
+			until := time.Now().Truncate(window).Add(window)
+			h.logCheckPasswordRateLimited(r, pendingUserID, "ip", until, wait)
 		}
 		return nil, err
 	}

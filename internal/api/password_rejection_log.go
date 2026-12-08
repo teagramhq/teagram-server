@@ -18,6 +18,16 @@ const (
 	outcomeRateLimited  = "rate_limited"
 )
 
+const (
+	// rejectLogRetain is how long a bucket outlives its window's deadline. A
+	// denial from that window can reach admission after the deadline, and it must
+	// still be recognised as a repeat of the window's line, not as a new window.
+	rejectLogRetain = 2 * time.Minute
+	// rejectLogExpirePerCall bounds the expiry work one admission does, so no
+	// admission walks the whole map under the lock.
+	rejectLogExpirePerCall = 4
+)
+
 // rejectLogKey names one suppression bucket: a server-resolved user id and the
 // limiter that answered. The user id comes from the pending login, so the key
 // space is bounded by accounts that have a password, not by client input.
@@ -26,37 +36,42 @@ type rejectLogKey struct {
 	limiter string
 }
 
-// rejectLogWindow is the state of one bucket: the end of the denial window that
-// the last written line reported, and the denials seen since that line.
+// rejectLogWindow is the state of one bucket: the exact deadline of the denial
+// window that the last written line reported, and the denials counted since.
 type rejectLogWindow struct {
 	until      time.Time
 	suppressed int64
 }
 
-// rejectLogSweepEvery is how often admission sweeps expired buckets. The sweep
-// walks the whole map under the lock, so it runs on a timer rather than on every
-// written line; the map is bounded by accounts with a password either way.
-const rejectLogSweepEvery = time.Minute
-
-// rejectLog decides which rate-limited auth.checkPassword denials write a line.
-// Its mutex is a leaf: it is taken alone and never held across a store call or
-// a log write, so it has no lock order against any other lock. The zero value is
-// ready to use.
-type rejectLog struct {
-	mu        sync.Mutex
-	windows   map[rejectLogKey]rejectLogWindow
-	nextSweep time.Time
+// rejectLogExpiry is one entry in the expiry queue, in the order buckets were
+// written. An entry is stale when its bucket has since moved to a later window.
+type rejectLogExpiry struct {
+	key   rejectLogKey
+	until time.Time
 }
 
-// admit reports whether a denial at now writes a line. A denial inside the
-// window that the last line for key reported (now before until) is suppressed.
-// Otherwise it writes, returns how many denials were suppressed since the last
-// line, which this line carries, and starts a window ending at until.
+// rejectLog decides which rate-limited auth.checkPassword denials write a line.
+// A window is identified by its exact deadline, so every denial of one limiter
+// window shares one decision, however late it reaches admission. Its mutex is a
+// leaf: it is taken alone and never held across a store call or a log write, so
+// it has no lock order against any other lock. The zero value is ready to use.
+type rejectLog struct {
+	mu      sync.Mutex
+	windows map[rejectLogKey]rejectLogWindow
+	expiry  []rejectLogExpiry
+}
+
+// admit reports whether a denial for the window ending at until writes a line.
+// A denial for the window the key's last line reported, or for an earlier one,
+// is counted and not written. A denial for a later window writes, returns how
+// many denials were counted since the last line, which this line carries, and
+// makes until the key's window. now only drives expiry, never the decision.
 func (l *rejectLog) admit(key rejectLogKey, now, until time.Time) (int64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.expireLocked(now)
 	w, seen := l.windows[key]
-	if seen && now.Before(w.until) {
+	if seen && !until.After(w.until) {
 		w.suppressed++
 		l.windows[key] = w
 		return 0, false
@@ -68,20 +83,25 @@ func (l *rejectLog) admit(key rejectLogKey, now, until time.Time) (int64, bool) 
 	if l.windows == nil {
 		l.windows = make(map[rejectLogKey]rejectLogWindow)
 	}
-	if !now.Before(l.nextSweep) {
-		l.pruneLocked(now)
-		l.nextSweep = now.Add(rejectLogSweepEvery)
-	}
 	l.windows[key] = rejectLogWindow{until: until}
+	l.expiry = append(l.expiry, rejectLogExpiry{key: key, until: until})
 	return suppressed, true
 }
 
-// pruneLocked drops buckets whose window has ended and that owe no count. A
-// bucket still holding a count stays until its next line carries that count.
-func (l *rejectLog) pruneLocked(now time.Time) {
-	for key, w := range l.windows {
-		if !now.Before(w.until) && w.suppressed == 0 {
-			delete(l.windows, key)
+// expireLocked retires at most rejectLogExpirePerCall buckets from the head of
+// the expiry queue. A bucket is dropped once its window has been over for
+// rejectLogRetain and it owes no count. A stale queue entry, one whose bucket
+// has moved on, is skipped. A bucket still holding a count stays, so its next
+// line can carry the count.
+func (l *rejectLog) expireLocked(now time.Time) {
+	for range rejectLogExpirePerCall {
+		if len(l.expiry) == 0 || now.Before(l.expiry[0].until.Add(rejectLogRetain)) {
+			return
+		}
+		e := l.expiry[0]
+		l.expiry = l.expiry[1:]
+		if w, ok := l.windows[e.key]; ok && w.until.Equal(e.until) && w.suppressed == 0 {
+			delete(l.windows, e.key)
 		}
 	}
 }
@@ -102,9 +122,9 @@ func (h *handlers) logCheckPasswordRejected(r *mtproto.Request, userID int64, ou
 }
 
 // logCheckPasswordRateLimited writes the rate-limited line unless the same user
-// and limiter already have a line in this denial window. until is the exact end
-// of that window, so the first denial of the next window is never suppressed.
-// The suppressed count rides on the next line written for that key.
+// and limiter already have a line for this denial window. until is the exact end
+// of the window that denied the request. The suppressed count rides on the next
+// line written for that key.
 func (h *handlers) logCheckPasswordRateLimited(r *mtproto.Request, userID int64, limiter string, until time.Time, wait time.Duration) {
 	suppressed, ok := h.checkPasswordRejects.admit(rejectLogKey{userID: userID, limiter: limiter}, time.Now(), until)
 	if !ok {
