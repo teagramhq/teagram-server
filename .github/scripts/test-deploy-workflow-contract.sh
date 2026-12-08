@@ -147,7 +147,7 @@ check_ci_contract() {
     ci_fail 'the deploy workflow contracts must use the bounded check runner'
   grep -Fq 'readonly WORKER_COUNT=5' .github/scripts/run-deploy-workflow-checks.sh ||
     ci_fail 'the deploy workflow contract worker count must remain fixed at five'
-  [[ "$(.github/scripts/run-deploy-workflow-checks.sh --check-groups)" == '5 workers cover all 37 deploy workflow checks exactly once' ]] ||
+  [[ "$(.github/scripts/run-deploy-workflow-checks.sh --check-groups)" == '5 workers cover all 38 deploy workflow checks exactly once' ]] ||
     ci_fail 'every deploy workflow check must be assigned to exactly one fixed worker'
   [[ "$(ci_query '.jobs.ci.needs | to_entries[] | select(.value == "check-deploy-workflow") | .key')" == '19' ]] ||
     ci_fail 'the deploy workflow check must remain in its existing position in ci.needs'
@@ -247,15 +247,12 @@ check_ci_contract() {
     ci_fail 'the required CI gate must receive the migrations result'
   [[ "$(ci_query '.jobs.ci.steps[] | select(.name == "Require all CI lanes to pass") | .env.TEST_GIT_HOOKS_RESULT')" == '${{ needs.test-git-hooks.result }}' ]] ||
     ci_fail 'the required CI gate must receive the git-hooks result'
-  if ci_query '.jobs.ci.steps[] | select(.name == "Require all CI lanes to pass") | .run' |
-    grep -Fq 'CHECK_DEMO_WEB_PIN_RESULT'; then
+  if grep -Fq 'CHECK_DEMO_WEB_PIN_RESULT' <<< "$(ci_query '.jobs.ci.steps[] | select(.name == "Require all CI lanes to pass") | .run')"; then
     ci_fail 'the required CI gate must not inspect the demo web pin result'
   fi
-  ci_query '.jobs.ci.steps[] | select(.name == "Require all CI lanes to pass") | .run' |
-    grep -Fq '"$TEST_MIGRATIONS_RESULT" != "success"' ||
+  grep -Fq '"$TEST_MIGRATIONS_RESULT" != "success"' <<< "$(ci_query '.jobs.ci.steps[] | select(.name == "Require all CI lanes to pass") | .run')" ||
     ci_fail 'the required CI gate must reject a failed migrations lane'
-  ci_query '.jobs.ci.steps[] | select(.name == "Require all CI lanes to pass") | .run' |
-    grep -Fq '"$TEST_GIT_HOOKS_RESULT" != "success"' ||
+  grep -Fq '"$TEST_GIT_HOOKS_RESULT" != "success"' <<< "$(ci_query '.jobs.ci.steps[] | select(.name == "Require all CI lanes to pass") | .run')" ||
     ci_fail 'the required CI gate must reject a failed git-hooks lane'
   [[ "$(ci_query '.jobs."test-git-hooks".name')" == 'test: git-hooks' ]] ||
     ci_fail 'the git-hooks lane must follow the CI job naming convention'
@@ -263,7 +260,7 @@ check_ci_contract() {
     ci_fail 'the git-hooks lane must run the commit-message regression fixture'
   [[ "$(ci_query '.jobs."test-git-hooks".steps[] | select(.name == "Test selective pre-push checks") | .run')" == 'python3 -B .github/scripts/test_git_hooks.py' ]] ||
     ci_fail 'the git-hooks lane must run the pre-push regression fixture'
-  if ci_query '.jobs."check-deploy-workflow".steps[] | select((.run // "") | contains("pull-base-images.sh")) | .name' | grep -q .; then
+  if grep -q . <<< "$(ci_query '.jobs."check-deploy-workflow".steps[] | select((.run // "") | contains("pull-base-images.sh")) | .name')"; then
     ci_fail 'PostgreSQL images must be pulled by their worker fixtures, not as standalone job steps'
   fi
   local qa_password_task qa_password_pull_line qa_password_fixture_line
@@ -304,7 +301,7 @@ check_ci_contract() {
     ci_fail 'the demo web artifact build must not have action or package write access'
   [[ "$(ci_query '.jobs."check-demo-web-pin".environment // ""')" == '' ]] ||
     ci_fail 'the demo web artifact build must not use an environment with secrets'
-  if ci_query '.jobs."check-demo-web-pin" | to_json' | grep -Fq 'secrets.'; then
+  if grep -Fq 'secrets.' <<< "$(ci_query '.jobs."check-demo-web-pin" | to_json')"; then
     ci_fail 'the demo web artifact build must not reference secrets'
   fi
   [[ "$(ci_query '.jobs."check-demo-web-pin".steps[] | select(.name == "Rebuild and verify the current live web artifact") | .env.WEB_SOURCE_SHA')" == '${{ steps.publication.outputs.source_commit }}' ]] ||
@@ -316,11 +313,9 @@ check_ci_contract() {
   if [[ -e deploy/teagram-demo/web-artifact-pin.json ]]; then
     ci_fail 'the live publication flow must not depend on a checked-in web pin'
   fi
-  ci_query '.jobs."check-demo-web-pin".steps[] | select(.name == "Package the verified demo web artifact") | .run' |
-    grep -Fq 'tar -czf "$archive" -C teagram-web/dist-private .' ||
+  grep -Fq 'tar -czf "$archive" -C teagram-web/dist-private .' <<< "$(ci_query '.jobs."check-demo-web-pin".steps[] | select(.name == "Package the verified demo web artifact") | .run')" ||
     ci_fail 'the secret-free CI job must package the verified web build'
-  ci_query '.jobs."check-demo-web-pin".steps[] | select(.name == "Package the verified demo web artifact") | .run' |
-    grep -Fq 'archive.sha256' ||
+  grep -Fq 'archive.sha256' <<< "$(ci_query '.jobs."check-demo-web-pin".steps[] | select(.name == "Package the verified demo web artifact") | .run')" ||
     ci_fail 'the secret-free CI job must package the archive checksum with the web artifact'
   [[ "$(ci_query '.jobs."check-demo-web-pin".steps[] | select(.name == "Upload the verified demo web artifact") | .uses')" == 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' ]] ||
     ci_fail 'the verified web artifact must use the pinned upload action'
@@ -344,14 +339,13 @@ check_ci_contract() {
       demo_tailnet_index >= demo_push_index )); then
     ci_fail 'the image must build and BuildKit must be removed before the runner joins the tailnet'
   fi
-  ci_query '.jobs."publish-demo-image".steps[].uses' |
-    grep -Fxq 'tailscale/github-action@d1b6cd204f8dceda5b3eaad7f1f767be390056cd' ||
+  grep -Fxq 'tailscale/github-action@d1b6cd204f8dceda5b3eaad7f1f767be390056cd' <<< "$(ci_query '.jobs."publish-demo-image".steps[].uses')" ||
     ci_fail 'the demo image publisher must join the tailnet with the pinned Tailscale action'
-  ci_query '.jobs."publish-demo-image".steps[].with.tags' | grep -Fxq 'tag:ci-deploy' ||
+  grep -Fxq 'tag:ci-deploy' <<< "$(ci_query '.jobs."publish-demo-image".steps[].with.tags')" ||
     ci_fail 'the demo image publisher must use the CI deploy tailnet identity'
-  ci_query '.jobs."publish-demo-image".steps[].with.ping' | grep -Fxq 'registry.tailaa4918.ts.net' ||
+  grep -Fxq 'registry.tailaa4918.ts.net' <<< "$(ci_query '.jobs."publish-demo-image".steps[].with.ping')" ||
     ci_fail 'the demo image publisher must verify the tailnet registry is reachable'
-  if ci_query '.jobs."publish-demo-image".steps[].name' | grep -Fxq 'Log in to GHCR'; then
+  if grep -Fxq 'Log in to GHCR' <<< "$(ci_query '.jobs."publish-demo-image".steps[].name')"; then
     ci_fail 'the demo image publisher must not authenticate to GHCR'
   fi
   [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with.push')" == 'false' &&
@@ -1263,7 +1257,7 @@ check_demo_contract() {
     fail 'the web build must not access the demo environment'
   [[ "$(demo_query '.jobs."build-demo-web"."continue-on-error"')" == 'true' && "$(demo_query '.jobs."build-demo-web".outputs.result')" == '${{ steps.build_result.outputs.result }}' && "$(demo_query '.jobs."build-demo-web".steps[] | select(.id == "build_result") | .env.WEB_BUILD_STATUS')" == '${{ job.status }}' && "$(demo_query '.jobs."build-demo-web".steps[] | select(.id == "build_result") | .if')" == '${{ always() }}' ]] ||
     fail 'the raw web build result must remain available when the build fails'
-  if demo_query '.jobs."build-demo-web" | to_json' | grep -Fq 'secrets.'; then
+  if grep -Fq 'secrets.' <<< "$(demo_query '.jobs."build-demo-web" | to_json')"; then
     fail 'the web build must not reference secrets'
   fi
   [[ "$(demo_query '.jobs."build-demo-web".outputs.source_commit')" == '${{ steps.publication.outputs.source_commit }}' && "$(demo_query '.jobs."build-demo-web".outputs.artifact_digest')" == '${{ steps.publication.outputs.artifact_digest }}' ]] ||
@@ -1385,8 +1379,7 @@ check_demo_contract() {
     fail 'the target step must take the CI run head_sha'
   [[ "$(query '.jobs[].steps[] | select(.id == "target") | .env.RUN_ID')" == '${{ github.event.workflow_run.id }}' ]] ||
     fail 'the target step must retain the triggering CI run id'
-  query '.jobs[].steps[] | select(.id == "target") | .run' |
-    grep -Fq 'actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1' ||
+  grep -Fq 'actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1' <<< "$(query '.jobs[].steps[] | select(.id == "target") | .run')" ||
     fail 'a manual run must resolve the newest successful CI push run on main'
   local ssh_steps demo_ssh_steps demo_port_run
   ssh_steps="$(query '[.jobs."deploy-server".steps[] | select(.run // "" | test("(^|\\s)ssh\\s"))] | length')"
@@ -1421,8 +1414,7 @@ check_demo_contract() {
   [[ "$demo_ssh_steps" == 2 ]] || fail "expected server and web demo ssh steps, found $demo_ssh_steps"
   [[ "$(query '.jobs.deploy-demo.steps[] | select(.name == "Deploy the tested server commit to demo") | .env.DEPLOY_SHA')" == '${{ needs.check-demo-deploy-target.outputs.sha }}' ]] ||
     fail 'the demo ssh step must deploy the exact SHA from the Deploy. run'
-  query '.jobs.deploy-demo.steps[] | select(.name == "Deploy the tested server commit to demo") | .run' |
-    grep -Fq '"$DEMO_DEPLOY_USER@$DEMO_DEPLOY_HOST" "$DEPLOY_SHA $DEPLOY_IMAGE_DIGEST"' ||
+  grep -Fq '"$DEMO_DEPLOY_USER@$DEMO_DEPLOY_HOST" "$DEPLOY_SHA $DEPLOY_IMAGE_DIGEST"' <<< "$(query '.jobs.deploy-demo.steps[] | select(.name == "Deploy the tested server commit to demo") | .run')" ||
     fail 'the demo ssh step must send the tested SHA and trusted image digest using the configured login'
   [[ "$(query '.jobs.deploy-demo.steps[] | select(.name == "Deploy the tested server commit to demo") | .env.DEPLOY_IMAGE_DIGEST')" == '${{ needs.check-demo-deploy-target.outputs.digest }}' ]] ||
     fail 'the demo ssh step must use the shared tested image digest'
@@ -1459,15 +1451,13 @@ check_demo_contract() {
     fail 'the demo web publication lookup must use the read-only workflow token'
   grep -Fq 'resolve_web_artifact_pin.py' <<< "$pin_resolver_run" ||
     fail 'the deploy preflight must resolve the current live manifest and publication run'
-  query '.jobs.deploy-demo.steps[] | select(.name == "Publish the verified web artifact on the demo origin") | .run' |
-    grep -Fq '"web $DEPLOY_SHA $WEB_SOURCE_SHA $WEB_ARTIFACT_DIGEST $WEB_ARCHIVE_SHA256 $rollback_dispatch_run_id" < "$WEB_ARCHIVE"' ||
+  grep -Fq '"web $DEPLOY_SHA $WEB_SOURCE_SHA $WEB_ARTIFACT_DIGEST $WEB_ARCHIVE_SHA256 $rollback_dispatch_run_id" < "$WEB_ARCHIVE"' <<< "$(query '.jobs.deploy-demo.steps[] | select(.name == "Publish the verified web artifact on the demo origin") | .run')" ||
     fail 'the verified web archive must be streamed to the forced demo command'
   [[ "$(query '.jobs.deploy-demo.steps[] | select(.name == "Publish the verified web artifact on the demo origin") | .env.WEB_ROLLBACK_REQUESTED')" == '${{ github.event_name == '"'"'workflow_dispatch'"'"' && inputs.web_rollback_run_id || '"'"''"'"' }}' ]] ||
     fail 'the rollback flag must come only from explicit workflow dispatch'
   [[ "$(query '.jobs.deploy-demo.steps[] | select(.name == "Publish the verified web artifact on the demo origin") | .env.WEB_PUBLICATION_RUN_ID')" == '${{ needs.build-demo-web.outputs.publication_run_id }}' ]] ||
     fail 'rollback must be bound to the live publication selected by the build'
-  query '.jobs.deploy-demo.steps[] | select(.name == "Publish the verified web artifact on the demo origin") | .run' |
-    grep -Fq '[[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]' ||
+  grep -Fq '[[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]' <<< "$(query '.jobs.deploy-demo.steps[] | select(.name == "Publish the verified web artifact on the demo origin") | .run')" ||
     fail 'the workflow must bind rollback to its own manual dispatch run'
   [[ "$(query '.jobs.deploy-demo.steps[] | select(.name == "Publish the verified web artifact on the demo origin") | .env.WEB_SOURCE_SHA')" == '${{ needs.build-demo-web.outputs.source_commit }}' && "$(query '.jobs.deploy-demo.steps[] | select(.name == "Publish the verified web artifact on the demo origin") | .env.WEB_ARTIFACT_DIGEST')" == '${{ needs.build-demo-web.outputs.artifact_digest }}' ]] ||
     fail 'the published web identity must come from the deploy-time build'
