@@ -70,11 +70,32 @@ const adminOpenUserStickerSetReportsForSets = `-- name: AdminOpenUserStickerSetR
 WITH requested AS (
     SELECT CAST(key AS INTEGER) AS request_position, CAST(value AS INTEGER) AS set_id
     FROM json_each(?1)
-), ranked AS (
-    SELECT report.id AS report_id, report.set_id, s.title AS set_title, s.short_name AS set_short_name,
-           s.is_live AS set_is_live, report.reporter_id, report.message_peer_type, report.message_peer_id,
-           report.message_id, report.reason, report.comment, report.created_at,
-           ROW_NUMBER() OVER (PARTITION BY requested.request_position ORDER BY report.created_at, report.id) AS row_number
+), bounded_reports AS (
+    
+    
+    SELECT requested.request_position, report.id AS report_id, report.set_id, s.title AS set_title,
+           s.short_name AS set_short_name, s.is_live AS set_is_live, report.reporter_id,
+           report.message_peer_type, report.message_peer_id, report.message_id, report.reason,
+           report.comment, report.created_at
+    FROM requested
+    JOIN user_created_sticker_sets s ON s.id = requested.set_id
+    JOIN user_sticker_set_reports report
+      ON report.id IN (
+          SELECT open_report.id
+          FROM user_sticker_set_reports open_report
+          WHERE open_report.set_id = requested.set_id
+            AND open_report.status = 'open'
+          ORDER BY open_report.created_at, open_report.id
+          LIMIT ?4
+      )
+    WHERE requested.set_id <> ?2
+
+    UNION ALL
+
+    SELECT requested.request_position, report.id AS report_id, report.set_id, s.title AS set_title,
+           s.short_name AS set_short_name, s.is_live AS set_is_live, report.reporter_id,
+           report.message_peer_type, report.message_peer_id, report.message_id, report.reason,
+           report.comment, report.created_at
     FROM requested
     JOIN user_created_sticker_sets s ON s.id = requested.set_id
     JOIN user_sticker_set_reports report
@@ -86,6 +107,12 @@ WITH requested AS (
           ORDER BY open_report.created_at, open_report.id
           LIMIT ?3 + ?4
       )
+    WHERE requested.set_id = ?2
+), ranked AS (
+    SELECT report_id, set_id, set_title, set_short_name, set_is_live, reporter_id,
+           message_peer_type, message_peer_id, message_id, reason, comment, created_at,
+           ROW_NUMBER() OVER (PARTITION BY request_position ORDER BY created_at, report_id) AS row_number
+    FROM bounded_reports
 )
 SELECT report_id, set_id, set_title, set_short_name, set_is_live, reporter_id,
        message_peer_type, message_peer_id, message_id, reason, comment, created_at
