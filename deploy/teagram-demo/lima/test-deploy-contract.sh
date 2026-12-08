@@ -906,9 +906,10 @@ grep -Fqx "docker image inspect --format {{range .RepoDigests}}{{println .}}{{en
 grep -Fqx "docker image inspect --format {{.Id}} $LEGACY_REF" "$DOCKER_LOG"
 ! grep -Fq "$BOOTSTRAP_REF" "$DOCKER_LOG"
 BASH
-if REPO_ROOT="$REPO_ROOT" TMP_DIR="$TMP_DIR" \
-  LIMA_PREVIOUS_IMAGE_REF_FUNCTION="$LIMA_PREVIOUS_IMAGE_REF_FUNCTION" \
-  bash "$TMP_DIR/lima-first-cutover-regression.sh"; then
+if (
+  export REPO_ROOT TMP_DIR LIMA_PREVIOUS_IMAGE_REF_FUNCTION
+  bash "$TMP_DIR/lima-first-cutover-regression.sh"
+); then
   ok 'first Lima cutover resolves its rollback ref from the running GHCR image'
 else
   not_ok 'first Lima cutover resolves its rollback ref from the running GHCR image'
