@@ -66,6 +66,9 @@ func adminOpenStepCount(t *testing.T, store *DB, values map[string]any) int {
 		}
 		for stmt.Step() {
 		}
+		if err := stmt.Err(); err != nil {
+			return fmt.Errorf("step admin report page: %w", err)
+		}
 		steps = stmt.Status(sqlite3.STMTSTATUS_VM_STEP, false)
 		return nil
 	})
