@@ -69,7 +69,7 @@ render_manifest() {
 }
 
 namespace_exists() {
-  k get namespace "$NAMESPACE" --ignore-not-found --output=name | grep --quiet .
+  grep --quiet . <<< "$(k get namespace "$NAMESPACE" --ignore-not-found --output=name)"
 }
 
 case "$mode" in
