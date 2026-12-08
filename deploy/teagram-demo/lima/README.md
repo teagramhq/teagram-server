@@ -120,7 +120,7 @@ this from the checkout as root. It stops unless the active reference is a
 tailnet digest:
 
 ```sh
-ACTIVE_REF=$(jq -rse '
+ACTIVE_REF=$(jq --raw-output --slurp --exit-status '
   select(length == 1) | .[0].image_ref
   | select(type == "string" and (test("\n") | not)
     and test("^registry\\.tailaa4918\\.ts\\.net/teagram-server/teagram-server-demo@sha256:[0-9a-f]{64}$"))
