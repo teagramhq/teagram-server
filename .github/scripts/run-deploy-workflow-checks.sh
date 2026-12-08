@@ -17,6 +17,7 @@ CHECKS=(
   'Test production image pin resolution'
   'Test bounded K8s workload checks'
   'Test early post-apply release rollback'
+  'Test teagram log collector'
   'Check RPC performance workflow contract'
   'Check PR CI cancellation policy'
   'Check workflow contract script syntax'
@@ -103,6 +104,9 @@ run_check() {
     'Test early post-apply release rollback')
       python3 -B deploy/k8s/test-deploy-release-early-rollback.py
       ;;
+    'Test teagram log collector')
+      python3 -B .github/scripts/test-teagram-log-collector.py
+      ;;
     'Check RPC performance workflow contract')
       GOPROXY='https://proxy.golang.org|direct' .github/scripts/test-perf-workflow-contract.sh
       ;;
@@ -134,6 +138,8 @@ run_check() {
       shellcheck --shell=sh deploy/k8s/base/postgres-backup/backup.sh
       bash -n .github/scripts/test-k8s-deploy-contract.sh
       shellcheck .github/scripts/test-k8s-deploy-contract.sh
+      bash -n deploy/k8s/install-teagram-log-collector.sh
+      shellcheck deploy/k8s/install-teagram-log-collector.sh
       bash -n .github/scripts/test-deploy-runtime-preflight.sh
       shellcheck .github/scripts/test-deploy-runtime-preflight.sh
       bash -n .github/scripts/test-k8s-agent-access.sh deploy/k8s/check-agent-rbac.sh
