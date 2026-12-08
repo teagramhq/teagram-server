@@ -27,10 +27,13 @@ WITH requested_messages AS (
              THEN json_extract(m.entities, '$.entities') ELSE '[]' END
     ) AS entity
     JOIN user_created_sticker_set_items item
-      ON item.file_id = CAST(json_extract(entity.value, '$.argument') AS INTEGER)
-    WHERE json_type(entity.value, '$.type') = 'integer'
-      AND json_extract(entity.value, '$.type') = 18
-      AND json_type(entity.value, '$.argument') = 'integer'
+      ON item.file_id = CASE WHEN entity.type = 'object'
+                             THEN CAST(json_extract(entity.value, '$.argument') AS INTEGER) END
+    WHERE CASE WHEN entity.type = 'object' THEN
+               json_type(entity.value, '$.type') = 'integer'
+               AND json_extract(entity.value, '$.type') = 18
+               AND json_type(entity.value, '$.argument') = 'integer'
+          END
 )
 SELECT DISTINCT m.local_id, s.id AS set_id
 FROM visible_messages m

@@ -162,7 +162,7 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("insert sticker set item: %v", err)
 		}
-		entities := fmt.Sprintf(`{"entities":[{"type":18,"offset":0,"length":1,"argument":%d}]}`, file.ID)
+		entities := fmt.Sprintf(`{"entities":["plain string entry",{"type":18,"offset":0,"length":1,"argument":%d}]}`, file.ID)
 		if err := s.q.InsertMessage(ctx, db.InsertMessageParams{
 			OwnerID: owner.ID, LocalID: 1, PeerType: int16(PeerTypeUser), PeerID: peer.ID,
 			FromID: owner.ID, Message: "emoji", Out: true, RandomID: 101, Entities: entities,

@@ -2,11 +2,14 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
@@ -151,19 +154,23 @@ func TestDateFunctionQueriesMatchPostgres(t *testing.T) {
 	})
 
 	type result struct {
-		RecentReports                int64
-		ExpiredPhotoRows             int64
-		PhotoOperation               int64
-		ExpiredStickerReports        int64
-		OldestStickerReportRemaining int64
-		OldStickerReportsRemaining   int64
-		FreshStickerReportsRemaining int64
-		HistoryByDateAround          []int64
-		HeldHandle                   string
-		ReceiptEligible              bool
-		RemovedReceipts              int64
-		SRPUserID                    int64
-		SRPSecret                    string
+		RecentReports                 int64
+		ExpiredPhotoRows              int64
+		PhotoOperation                int64
+		ExpiredStickerReports         int64
+		OldestStickerReportRemaining  int64
+		OldStickerReportsRemaining    int64
+		FreshStickerReportsRemaining  int64
+		HistoryByDateAround           []int64
+		HeldHandle                    string
+		ReceiptEligible               bool
+		RemovedReceipts               int64
+		TerminalEligibleAtDeadline    bool
+		TerminalRemovedAtDeadline     int64
+		TerminalEligibleAfterDeadline bool
+		TerminalRemovedAfterDeadline  int64
+		SRPUserID                     int64
+		SRPSecret                     string
 	}
 	seedAndRead := func(s *Store, phone string) result {
 		t.Helper()
@@ -330,6 +337,54 @@ func TestDateFunctionQueriesMatchPostgres(t *testing.T) {
 			t.Fatalf("remove eligible receipt: %v", err)
 		}
 
+		terminalIdentity := db.MessageDeleteReceiptRetentionEligibleParams{
+			OwnerID: owner.ID, AuthKeyID: []byte{1, 2, 3, 4, 5, 6, 7, 8}, SessionID: 95, MsgID: 96,
+			InventoryOutcome: "known", InventoryDays: 97,
+		}
+		if _, err := s.q.InsertMessageDeletePendingReceipt(ctx, db.InsertMessageDeletePendingReceiptParams{
+			OwnerID: owner.ID, AuthKeyID: terminalIdentity.AuthKeyID, SessionID: terminalIdentity.SessionID, MsgID: terminalIdentity.MsgID,
+			Method: "messages.deleteMessages", IDSpace: "owner_message", Revoke: true,
+			TargetIds: []int32{2}, Pts: 2, PtsCount: 1, ReceiptKey: []byte("fedcba0987654321"),
+			OperationKey: []byte("0011223344556677"), Epoch: &epoch, StreamID: []byte("8899aabbccddeeff"), Position: &position,
+		}); err != nil {
+			t.Fatalf("insert terminal-candidate receipt: %v", err)
+		}
+		deadline := time.Now().Add(time.Hour).Truncate(time.Microsecond)
+		if err := setMessageDeleteReceiptTerminal(ctx, s, terminalIdentity, time.Now().Add(-200*24*time.Hour), deadline); err != nil {
+			t.Fatalf("mark receipt terminal: %v", err)
+		}
+		atDeadline := deadline.UnixNano()
+		afterDeadline := atDeadline + 1
+		terminalAt := terminalIdentity
+		eligibleAtDeadline, err := s.q.MessageDeleteReceiptRetentionEligible(ctx, withClock(terminalAt, &atDeadline))
+		if err != nil {
+			t.Fatalf("check terminal receipt at deadline: %v", err)
+		}
+		removedAtDeadline, err := s.q.RemoveEligibleMessageDeleteReceipt(ctx, removalFor(terminalAt, &atDeadline))
+		if err != nil {
+			t.Fatalf("remove terminal receipt at deadline: %v", err)
+		}
+		_, lookupErr := s.q.MessageDeleteReceiptByOwnerIdentity(ctx, db.MessageDeleteReceiptByOwnerIdentityParams{
+			OwnerID: terminalAt.OwnerID, AuthKeyID: terminalAt.AuthKeyID, SessionID: terminalAt.SessionID, MsgID: terminalAt.MsgID,
+		})
+		if lookupErr != nil {
+			t.Fatalf("read terminal receipt at deadline: %v", lookupErr)
+		}
+		eligibleAfterDeadline, err := s.q.MessageDeleteReceiptRetentionEligible(ctx, withClock(terminalAt, &afterDeadline))
+		if err != nil {
+			t.Fatalf("check terminal receipt after deadline: %v", err)
+		}
+		removedAfterDeadline, err := s.q.RemoveEligibleMessageDeleteReceipt(ctx, removalFor(terminalAt, &afterDeadline))
+		if err != nil {
+			t.Fatalf("remove terminal receipt after deadline: %v", err)
+		}
+		_, goneErr := s.q.MessageDeleteReceiptByOwnerIdentity(ctx, db.MessageDeleteReceiptByOwnerIdentityParams{
+			OwnerID: terminalAt.OwnerID, AuthKeyID: terminalAt.AuthKeyID, SessionID: terminalAt.SessionID, MsgID: terminalAt.MsgID,
+		})
+		if !errors.Is(goneErr, pgx.ErrNoRows) {
+			t.Fatalf("terminal receipt after deadline lookup error = %v, want no rows", goneErr)
+		}
+
 		return result{
 			RecentReports: recentReports, ExpiredPhotoRows: expiredPhotos, PhotoOperation: photoOperation,
 			ExpiredStickerReports: expiredStickerReports, OldestStickerReportRemaining: oldestStickerReportRemaining,
@@ -337,6 +392,8 @@ func TestDateFunctionQueriesMatchPostgres(t *testing.T) {
 			FreshStickerReportsRemaining: freshStickerReportsRemaining,
 			HistoryByDateAround:          dateAroundIDs,
 			HeldHandle:                   heldHandle, ReceiptEligible: eligible, RemovedReceipts: removed,
+			TerminalEligibleAtDeadline: eligibleAtDeadline, TerminalRemovedAtDeadline: removedAtDeadline,
+			TerminalEligibleAfterDeadline: eligibleAfterDeadline, TerminalRemovedAfterDeadline: removedAfterDeadline,
 			SRPUserID: challenge.UserID, SRPSecret: string(challenge.BSecret),
 		}
 	}
@@ -352,8 +409,56 @@ func TestDateFunctionQueriesMatchPostgres(t *testing.T) {
 		OldStickerReportsRemaining: 1, FreshStickerReportsRemaining: 1,
 		HistoryByDateAround: []int64{4, 3, 2}, HeldHandle: "parity_channel",
 		SRPUserID: 1, SRPSecret: "secret",
+		TerminalEligibleAtDeadline: false, TerminalRemovedAtDeadline: 0,
+		TerminalEligibleAfterDeadline: true, TerminalRemovedAfterDeadline: 1,
 	}
 	if !reflect.DeepEqual(postgresResult, want) {
 		t.Fatalf("Postgres date-query results = %+v, want %+v", postgresResult, want)
 	}
+}
+
+func withClock(id db.MessageDeleteReceiptRetentionEligibleParams, clock *int64) db.MessageDeleteReceiptRetentionEligibleParams {
+	id.TestClockUnixNano = clock
+	return id
+}
+
+func removalFor(id db.MessageDeleteReceiptRetentionEligibleParams, clock *int64) db.RemoveEligibleMessageDeleteReceiptParams {
+	return db.RemoveEligibleMessageDeleteReceiptParams{
+		OwnerID: id.OwnerID, AuthKeyID: id.AuthKeyID, SessionID: id.SessionID, MsgID: id.MsgID,
+		InventoryOutcome: id.InventoryOutcome, InventoryDays: id.InventoryDays, TestClockUnixNano: clock,
+	}
+}
+
+func setMessageDeleteReceiptTerminal(ctx context.Context, s *Store, id db.MessageDeleteReceiptRetentionEligibleParams, confirmedAt, retainUntil time.Time) error {
+	switch pool := s.pool.(type) {
+	case *sqlitePool:
+		result, err := pool.db.ExecContext(ctx,
+			`UPDATE message_delete_receipts
+			    SET state = 'confirmed', confirmed_at = ?1, retain_until = ?2
+			  WHERE owner_id = ?3 AND auth_key_id = ?4 AND session_id = ?5 AND msg_id = ?6`,
+			confirmedAt.UTC().UnixMicro(), retainUntil.UTC().UnixMicro(), id.OwnerID, id.AuthKeyID, id.SessionID, id.MsgID)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("mark message delete receipt terminal: %d rows, want 1", n)
+		}
+	case postgresPool:
+		tag, err := pool.Exec(ctx,
+			`UPDATE message_delete_receipts
+			    SET state = 'confirmed', confirmed_at = $1, retain_until = $2
+			  WHERE owner_id = $3 AND auth_key_id = $4 AND session_id = $5 AND msg_id = $6`,
+			confirmedAt.UTC(), retainUntil.UTC(), id.OwnerID, id.AuthKeyID, id.SessionID, id.MsgID)
+		if err != nil {
+			return err
+		}
+		if n := tag.RowsAffected(); n != 1 {
+			return fmt.Errorf("mark message delete receipt terminal: %d rows, want 1", n)
+		}
+	default:
+		return fmt.Errorf("unsupported message delete receipt pool %T", s.pool)
+	}
+	return nil
 }

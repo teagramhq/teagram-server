@@ -10,7 +10,14 @@ WITH requested AS (
     FROM requested
     JOIN user_created_sticker_sets s ON s.id = requested.set_id
     JOIN user_sticker_set_reports report
-      ON report.set_id = requested.set_id AND report.status = 'open'
+      ON report.id IN (
+          SELECT open_report.id
+          FROM user_sticker_set_reports open_report
+          WHERE open_report.set_id = requested.set_id
+            AND open_report.status = 'open'
+          ORDER BY open_report.created_at, open_report.id
+          LIMIT sqlc.arg(offset_count) + sqlc.arg(limit_count)
+      )
 )
 SELECT report_id, set_id, set_title, set_short_name, set_is_live, reporter_id,
        message_peer_type, message_peer_id, message_id, reason, comment, created_at
