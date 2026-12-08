@@ -478,7 +478,6 @@ func TestHistoryWithDateNegativeAddOffsetShiftsAcrossDateAnchor(t *testing.T) {
 }
 
 func TestEditMessageBothSides(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

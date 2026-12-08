@@ -3,11 +3,15 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -56,29 +60,421 @@ func searchGlobal(t *testing.T, s *store.Store, userID int64, q string, cursor *
 	return hits
 }
 
+func TestSearchGlobalFTS5FindsOwnedMessagesInOrder(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	alice := mustUser(t, s, "+15551329991")
+	bob := mustUser(t, s, "+15551329992")
+
+	first := send(t, s, bob, alice, "red fox crossing", 9991)
+	second := send(t, s, bob, alice, "red fox sleeping", 9992)
+
+	hits := searchGlobal(t, s, alice.ID, "red fox", nil, 10)
+	if len(hits) != 2 {
+		t.Fatalf("hits = %d, want 2", len(hits))
+	}
+	if got := hitText(t, hits[0]); got != second.Text {
+		t.Errorf("newest hit = %q, want %q", got, second.Text)
+	}
+	if got := hitText(t, hits[1]); got != first.Text {
+		t.Errorf("older hit = %q, want %q", got, first.Text)
+	}
+	if misses := searchGlobal(t, s, alice.ID, "zzzz-no-such-message", nil, 10); len(misses) != 0 {
+		t.Fatalf("no-match hits = %d, want 0", len(misses))
+	}
+}
+
+func TestSearchEmailTokensMatchAcrossSearchEntryPoints(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	owner := mustUser(t, s, "+15551329981")
+	peer := mustUser(t, s, "+15551329982")
+	matched := send(t, s, owner, peer, "contact foo@example.com.", 9981)
+	send(t, s, owner, peer, "contact foo example com", 9982)
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	dateOwned(t, s, owner.ID, matched.LocalID, base.Add(2*time.Second))
+
+	const channelID = int64(9983)
+	seedGlobalSearchChannel(t, s, channelID, owner.ID, "Email results", owner.ID)
+	seedGlobalSearchPost(t, s, channelID, 1, owner.ID, "contact foo@example.com.", base.Add(time.Second))
+	seedGlobalSearchPost(t, s, channelID, 2, owner.ID, "contact foo example com", base.Add(3*time.Second))
+
+	messages, err := s.SearchMessages(ctx, owner.ID, store.PeerTypeUser, peer.ID, "foo@example.com", 0, 10)
+	if err != nil {
+		t.Fatalf("search messages by email: %v", err)
+	}
+	if len(messages) != 1 || messages[0].LocalID != matched.LocalID {
+		t.Fatalf("message email matches = %v, want only message %d", messages, matched.LocalID)
+	}
+
+	posts, err := s.SearchChannelPosts(ctx, owner.ID, channelID, "foo@example.com", 0, 10)
+	if err != nil {
+		t.Fatalf("search channel posts by email: %v", err)
+	}
+	if len(posts) != 1 || posts[0].LocalID != 1 {
+		t.Fatalf("channel email matches = %v, want only post 1", posts)
+	}
+
+	hits := searchGlobal(t, s, owner.ID, "foo@example.com", nil, 10)
+	want := []globalKey{
+		{peerType: store.PeerTypeUser, peerID: peer.ID, msgID: matched.LocalID},
+		{peerType: store.PeerTypeChannel, peerID: channelID, msgID: 1},
+	}
+	if got := keysOf(hits); !slices.Equal(got, want) {
+		t.Fatalf("global email matches = %v, want ordered ids %v", got, want)
+	}
+}
+
+func TestHyphenatedTokensMatchAcrossDialects(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	owner := mustUser(t, s, "+15551329961")
+	peer := mustUser(t, s, "+15551329962")
+	hyphenated := send(t, s, peer, owner, "red-fox crossing", 9961)
+	separated := send(t, s, peer, owner, "red fox sleeping", 9962)
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	dateOwned(t, s, owner.ID, hyphenated.LocalID, base.Add(time.Second))
+	dateOwned(t, s, owner.ID, separated.LocalID, base.Add(2*time.Second))
+
+	for _, test := range []struct {
+		query string
+		ids   []int64
+	}{
+		{query: "red-fox", ids: []int64{hyphenated.LocalID}},
+		{query: "red fox", ids: []int64{separated.LocalID, hyphenated.LocalID}},
+	} {
+		messages, err := s.SearchMessages(ctx, owner.ID, store.PeerTypeUser, peer.ID, test.query, 0, 10)
+		if err != nil {
+			t.Fatalf("search messages for %q: %v", test.query, err)
+		}
+		messageIDs := make([]int64, len(messages))
+		for i, message := range messages {
+			messageIDs[i] = message.LocalID
+		}
+		if !slices.Equal(messageIDs, test.ids) {
+			t.Fatalf("message search %q returned ids %v, want %v", test.query, messageIDs, test.ids)
+		}
+
+		hits := searchGlobal(t, s, owner.ID, test.query, nil, 10)
+		globalIDs := keysOf(hits)
+		wantGlobalIDs := make([]globalKey, len(test.ids))
+		for i, id := range test.ids {
+			wantGlobalIDs[i] = globalKey{peerType: store.PeerTypeUser, peerID: peer.ID, msgID: id}
+		}
+		if !slices.Equal(globalIDs, wantGlobalIDs) {
+			t.Fatalf("global search %q returned ids %v, want %v", test.query, globalIDs, wantGlobalIDs)
+		}
+	}
+}
+
+func TestStructuredNumericAndURLTokensMatchAcrossSearchEntryPoints(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	owner := mustUser(t, s, "+15551329951")
+	peer := mustUser(t, s, "+15551329952")
+	const channelID = int64(9953)
+	seedGlobalSearchChannel(t, s, channelID, owner.ID, "Structured token results", owner.ID)
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`UPDATE channel_state SET next_local_id = $1 WHERE channel_id = $2`, 9, channelID); err != nil {
+		t.Fatalf("advance search channel local id: %v", err)
+	}
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	cases := []struct {
+		name         string
+		query        string
+		message      string
+		messageDecoy string
+		channelPost  string
+		channelDecoy string
+	}{
+		{
+			name:    "decimal",
+			query:   "12.34",
+			message: "price 12.34 units", messageDecoy: "12 widgets and 34 bolts",
+			channelPost: "price 12.34 units", channelDecoy: "12 widgets and 34 bolts",
+		},
+		{
+			name:    "signed integer",
+			query:   "-12",
+			message: "temperature -12 degrees", messageDecoy: "temperature 12 degrees",
+			channelPost: "temperature -12 degrees", channelDecoy: "temperature 12 degrees",
+		},
+		{
+			name:    "positive signed integer",
+			query:   "+12",
+			message: "balance +12 units", messageDecoy: "balance 12 units",
+			channelPost: "balance +12 units", channelDecoy: "balance 12 units",
+		},
+		{
+			name:    "version",
+			query:   "8.3.0",
+			message: "release 8.3.0", messageDecoy: "release 8 3 0",
+			channelPost: "release 8.3.0", channelDecoy: "release 8 3 0",
+		},
+		{
+			name:    "url",
+			query:   "https://example.com/path/index.html",
+			message: "visit https://example.com/path/index.html now", messageDecoy: "visit https example com path index html now",
+			channelPost: "visit https://example.com/path/index.html now", channelDecoy: "visit https example com path index html now",
+		},
+		{
+			name:    "url scheme ignored when query is https",
+			query:   "https://one.example.org/path/index.html",
+			message: "visit http://one.example.org/path/index.html now", messageDecoy: "visit http one example org path index html now",
+			channelPost: "visit http://one.example.org/path/index.html now", channelDecoy: "visit http one example org path index html now",
+		},
+		{
+			name:    "url scheme ignored when query is http",
+			query:   "http://two.example.org/path/index.html",
+			message: "visit https://two.example.org/path/index.html now", messageDecoy: "visit https two example org path index html now",
+			channelPost: "visit https://two.example.org/path/index.html now", channelDecoy: "visit https two example org path index html now",
+		},
+		{
+			name:    "url host",
+			query:   "example.net",
+			message: "visit https://example.net/path/index.html now", messageDecoy: "visit example net path index html now",
+			channelPost: "visit https://example.net/path/index.html now", channelDecoy: "visit example net path index html now",
+		},
+		{
+			name:    "url path",
+			query:   "/route/details.html",
+			message: "visit https://other.example.com/route/details.html now", messageDecoy: "visit route details html now",
+			channelPost: "visit https://other.example.com/route/details.html now", channelDecoy: "visit route details html now",
+		},
+		{
+			name:    "slash compound yes no",
+			query:   "yes/no",
+			message: "answer yes/no", messageDecoy: "answer yes and /no",
+			channelPost: "answer yes/no", channelDecoy: "answer yes and /no",
+		},
+		{
+			name:    "slash compound fraction",
+			query:   "3/4",
+			message: "ratio 3/4", messageDecoy: "ratio 3 over /4",
+			channelPost: "ratio 3/4", channelDecoy: "ratio 3 over /4",
+		},
+		{
+			name:    "slash compound and or",
+			query:   "and/or",
+			message: "choose and/or", messageDecoy: "choose and with /or",
+			channelPost: "choose and/or", channelDecoy: "choose and with /or",
+		},
+		{
+			name:    "url followed by comma",
+			query:   "then",
+			message: "visit example.com,then continue", messageDecoy: "visit example.com later",
+			channelPost: "visit example.com,then continue", channelDecoy: "visit example.com later",
+		},
+	}
+	for i, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			messageDecoy := send(t, s, peer, owner, test.messageDecoy, int64(9954+i*4))
+			message := send(t, s, peer, owner, test.message, int64(9955+i*4))
+			messageDate := base.Add(time.Duration(i*5+2) * time.Second)
+			dateOwned(t, s, owner.ID, messageDecoy.LocalID, messageDate.Add(time.Second))
+			dateOwned(t, s, owner.ID, message.LocalID, messageDate)
+
+			channelDecoyID := int64(i*2 + 1)
+			channelPostID := channelDecoyID + 1
+			seedGlobalSearchPost(t, s, channelID, channelDecoyID, owner.ID, test.channelDecoy, messageDate.Add(2*time.Second))
+			seedGlobalSearchPost(t, s, channelID, channelPostID, owner.ID, test.channelPost, messageDate.Add(-time.Second))
+
+			messages, err := s.SearchMessages(ctx, owner.ID, store.PeerTypeUser, peer.ID, test.query, 0, 10)
+			if err != nil {
+				t.Fatalf("search messages for %q: %v", test.query, err)
+			}
+			if len(messages) != 1 {
+				t.Fatalf("message search %q returned %v, want only %d", test.query, messages, message.LocalID)
+			}
+			if messages[0].LocalID != message.LocalID {
+				t.Fatalf("message search %q returned %d, want only %d", test.query, messages[0].LocalID, message.LocalID)
+			}
+
+			posts, err := s.SearchChannelPosts(ctx, owner.ID, channelID, test.query, 0, 10)
+			if err != nil {
+				t.Fatalf("search channel posts for %q: %v", test.query, err)
+			}
+			if len(posts) != 1 || posts[0].LocalID != channelPostID {
+				t.Fatalf("channel search %q returned %v, want only post %d", test.query, posts, channelPostID)
+			}
+
+			hits := searchGlobal(t, s, owner.ID, test.query, nil, 10)
+			want := []globalKey{
+				{peerType: store.PeerTypeUser, peerID: peer.ID, msgID: message.LocalID},
+				{peerType: store.PeerTypeChannel, peerID: channelID, msgID: channelPostID},
+			}
+			if got := keysOf(hits); !slices.Equal(got, want) {
+				t.Fatalf("global search %q returned ids %v, want ordered ids %v", test.query, got, want)
+			}
+		})
+	}
+}
+
+func TestSearchGlobalPageStartsWithOwnerScopedPostingCandidates(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TG_DIALECT") != "sqlite" {
+		t.Skip("requires TG_DIALECT=sqlite query plans")
+	}
+	s := open(t)
+	ctx := context.Background()
+	owner := mustUser(t, s, "+15551329971")
+	peer := mustUser(t, s, "+15551329972")
+	commonMessage := send(t, s, peer, owner, "common global search token", 9971)
+	ownerCommonIDs := make([]int64, 0, 65)
+	ownerCommonIDs = append(ownerCommonIDs, commonMessage.LocalID)
+	for i := range 64 {
+		message := send(t, s, peer, owner, "common owner history token", int64(20000+i))
+		ownerCommonIDs = append(ownerCommonIDs, message.LocalID)
+	}
+	for i := range 32 {
+		foreignOwner := mustUser(t, s, "+1555133"+fmt.Sprintf("%04d", i))
+		foreignPeer := mustUser(t, s, "+1555134"+fmt.Sprintf("%04d", i))
+		send(t, s, foreignPeer, foreignOwner, "common global search token", int64(10000+i))
+	}
+	const channelID = int64(9984)
+	seedGlobalSearchChannel(t, s, channelID, owner.ID, "Common term results", owner.ID)
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for i := range 64 {
+		seedGlobalSearchPost(t, s, channelID, int64(i+1), owner.ID, "common channel history token", base.Add(time.Duration(i)*time.Second))
+	}
+	rareMessage := send(t, s, peer, owner, "rare global search token", 9972)
+	querySource, err := os.ReadFile("sqlite/queries/SearchGlobalPage.sql")
+	if err != nil {
+		t.Fatalf("read SQLite global search query: %v", err)
+	}
+	argument := regexp.MustCompile(`sqlc\.arg\(([a-z_]+)\)`)
+	argumentNames := argument.FindAllStringSubmatch(string(querySource), -1)
+	query := argument.ReplaceAllString(string(querySource), "?")
+	values := map[string]any{
+		"owner_id": owner.ID, "query": "common", "has_cursor": false,
+		"tie_lo": time.Unix(0, 0), "tie_hi": time.Unix(0, 0),
+		"offset_peer_type": int16(0), "offset_peer_id": int64(0), "offset_id": int64(0),
+		"channel_ids": []int64{channelID}, "lim": int32(10),
+	}
+	for _, term := range []string{"common", "rare", "absent", "common absentterm"} {
+		values["query"] = term
+		hits := searchGlobal(t, s, owner.ID, term, nil, 10)
+		switch term {
+		case "common":
+			if len(hits) != 10 {
+				t.Fatalf("global search %q returned %d hits, want 10", term, len(hits))
+			}
+			for _, hit := range hits {
+				if hit.PeerID != peer.ID || !slices.Contains(ownerCommonIDs, hitID(hit)) {
+					t.Fatalf("common search escaped owner's history: hit=%+v", hit)
+				}
+			}
+		case "rare":
+			if len(hits) != 1 {
+				t.Fatalf("global search %q returned %d hits, want 1", term, len(hits))
+			}
+			if hitID(hits[0]) != rareMessage.LocalID {
+				t.Fatalf("global search %q returned message %d, want owner's message %d", term, hitID(hits[0]), rareMessage.LocalID)
+			}
+		default:
+			if len(hits) != 0 {
+				t.Fatalf("global search %q returned %d hits, want 0", term, len(hits))
+			}
+		}
+		args := make([]any, len(argumentNames))
+		for i, match := range argumentNames {
+			args[i] = values[match[1]]
+		}
+		rows, err := store.QueryStoreSQLForTest(ctx, s, "EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatalf("explain global search page for %q: %v", term, err)
+		}
+		var details []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatalf("scan global search query plan for %q: %v", term, err)
+			}
+			details = append(details, detail)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("read global search query plan for %q: %v", term, err)
+		}
+		rows.Close()
+		plan := strings.Join(details, "\n")
+		for _, access := range []string{
+			"SEARCH p USING COVERING INDEX _sqlite_message_search_postings_owner_lexeme_idx (owner_id=? AND lexeme=?)",
+			"SEARCH p USING COVERING INDEX _sqlite_channel_message_search_postings_channel_lexeme_idx (channel_id=? AND lexeme=?)",
+		} {
+			if !strings.Contains(plan, access) {
+				t.Fatalf("global search %q does not use scoped posting lookup %q:\n%s", term, access, plan)
+			}
+		}
+		if term == "common absentterm" {
+			for _, access := range []string{
+				"SEARCH probe USING COVERING INDEX _sqlite_message_search_postings_owner_lexeme_idx (owner_id=? AND lexeme=?)",
+				"SEARCH probe USING COVERING INDEX _sqlite_channel_message_search_postings_channel_lexeme_idx (channel_id=? AND lexeme=?)",
+			} {
+				if !strings.Contains(plan, access) {
+					t.Fatalf("mixed common-and-absent search %q does not preflight with %q:\n%s", term, access, plan)
+				}
+			}
+			if strings.Contains(plan, "USE TEMP B-TREE FOR GROUP BY") {
+				t.Fatalf("mixed common-and-absent search %q groups the common posting list:\n%s", term, plan)
+			}
+		}
+	}
+}
+
 // dateOwned pins an owned row's date so a test can assert an order that does not
 // depend on how fast the seed ran. Both search arms sort on whole seconds, so a
 // seed that lands every row in one second only ever exercises the tie-breakers.
 func dateOwned(t *testing.T, s *store.Store, ownerID, localID int64, at time.Time) {
 	t.Helper()
-	if _, err := store.StorePool(s).Exec(context.Background(),
+	if err := store.ExecStoreSQLForTest(context.Background(), s,
 		`UPDATE messages SET date = $1 WHERE owner_id = $2 AND local_id = $3`, at, ownerID, localID); err != nil {
 		t.Fatalf("set owned date: %v", err)
 	}
 }
 
-func datePost(t *testing.T, s *store.Store, channelID, localID int64, at time.Time) {
+func seedGlobalSearchChannel(t *testing.T, s *store.Store, channelID, creatorID int64, title string, members ...int64) {
 	t.Helper()
-	if _, err := store.StorePool(s).Exec(context.Background(),
-		`UPDATE channel_messages SET date = $1 WHERE channel_id = $2 AND local_id = $3`, at, channelID, localID); err != nil {
-		t.Fatalf("set post date: %v", err)
+	ctx := context.Background()
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`INSERT INTO channels (id, title, creator_id, megagroup, publicly_discoverable)
+		 VALUES ($1, $2, $3, false, false)`, channelID, title, creatorID); err != nil {
+		t.Fatalf("insert search channel: %v", err)
+	}
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`INSERT INTO channel_state (channel_id, pts, next_local_id) VALUES ($1, 1, 2)`, channelID); err != nil {
+		t.Fatalf("insert search channel state: %v", err)
+	}
+	for _, userID := range members {
+		role := int32(0)
+		if userID == creatorID {
+			role = 2
+		}
+		if err := store.ExecStoreSQLForTest(ctx, s,
+			`INSERT INTO channel_participants (channel_id, user_id, role, join_pts, available_min_id)
+			 VALUES ($1, $2, $3, 1, 0)`, channelID, userID, role); err != nil {
+			t.Fatalf("insert search channel member %d: %v", userID, err)
+		}
+	}
+}
+
+func seedGlobalSearchPost(t *testing.T, s *store.Store, channelID, localID, authorID int64, text string, at time.Time) {
+	t.Helper()
+	if err := store.ExecStoreSQLForTest(context.Background(), s,
+		`INSERT INTO channel_messages (channel_id, local_id, from_id, date, message)
+		 VALUES ($1, $2, $3, $4, $5)`, channelID, localID, authorID, at, text); err != nil {
+		t.Fatalf("insert search channel post: %v", err)
 	}
 }
 
 // A caller in a 1:1, a chat and a channel gets hits from all three in one page,
 // newest-first, each carrying the peer it belongs to.
 func TestSearchGlobalUnionsEveryPeerKind(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -90,29 +486,21 @@ func TestSearchGlobalUnionsEveryPeerKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create chat: %v", err)
 	}
-	chatMsg, _, _, err := s.SendChatMessage(ctx, store.FanOut{
-		ChatID: chat.ID, FromID: bob.ID, Text: "chat deadline moved", RandomID: 9002,
-	})
-	if err != nil {
-		t.Fatalf("send chat message: %v", err)
-	}
-	ch := mustChannel(t, s, alice.ID, "News")
-	notice, _ := post(t, s, ch.ID, alice.ID, "channel deadline notice", 9003)
-	// A post nobody searched for, so a match is never just "everything".
-	post(t, s, ch.ID, alice.ID, "unrelated chatter", 9004)
-
-	// alice's own copy of the fan-out carries her local_id, not the sender's.
-	aliceChatCopy, err := s.SearchMessages(ctx, alice.ID, store.PeerTypeChat, chat.ID, "deadline", 0, 10)
-	if err != nil || len(aliceChatCopy) != 1 {
-		t.Fatalf("locate alice's chat copy: %d rows, err %v", len(aliceChatCopy), err)
-	}
-	if aliceChatCopy[0].Text != chatMsg.Text {
-		t.Fatalf("chat copy = %q, want %q", aliceChatCopy[0].Text, chatMsg.Text)
-	}
-
+	chatText := "chat deadline moved"
+	chatLocalID := int64(9002)
 	base := time.Now().Add(-time.Hour).Truncate(time.Second)
-	datePost(t, s, ch.ID, notice.LocalID, base)
-	dateOwned(t, s, alice.ID, aliceChatCopy[0].LocalID, base.Add(time.Second))
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`INSERT INTO messages (owner_id, local_id, peer_id, from_id, date, message, "out", peer_type)
+		 VALUES ($1, $2, $3, $4, $5, $6, false, $7)`,
+		alice.ID, chatLocalID, chat.ID, bob.ID, base.Add(time.Second), chatText, store.PeerTypeChat,
+	); err != nil {
+		t.Fatalf("insert chat copy: %v", err)
+	}
+	const channelID = int64(9003)
+	seedGlobalSearchChannel(t, s, channelID, alice.ID, "News", alice.ID)
+	seedGlobalSearchPost(t, s, channelID, 1, alice.ID, "channel deadline notice", base)
+	// A post nobody searched for, so a match is never just "everything".
+	seedGlobalSearchPost(t, s, channelID, 2, alice.ID, "unrelated chatter", base.Add(3*time.Second))
 	dateOwned(t, s, alice.ID, dm.PeerLocalID, base.Add(2*time.Second))
 
 	hits := searchGlobal(t, s, alice.ID, "deadline", nil, 20)
@@ -126,7 +514,7 @@ func TestSearchGlobalUnionsEveryPeerKind(t *testing.T) {
 	}{
 		{store.PeerTypeUser, bob.ID, "the deadline is monday"},
 		{store.PeerTypeChat, chat.ID, "chat deadline moved"},
-		{store.PeerTypeChannel, ch.ID, "channel deadline notice"},
+		{store.PeerTypeChannel, channelID, "channel deadline notice"},
 	}
 	for i, w := range want {
 		if hits[i].PeerType != w.peerType || hits[i].PeerID != w.peerID || hitText(t, hits[i]) != w.text {
@@ -143,7 +531,6 @@ func TestSearchGlobalUnionsEveryPeerKind(t *testing.T) {
 // a banned member get the same empty channel result, and a caller in no dialogs
 // at all gets an empty page rather than an error.
 func TestSearchGlobalGatesChannelPostsOnUnbannedMembership(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -151,15 +538,9 @@ func TestSearchGlobalGatesChannelPostsOnUnbannedMembership(t *testing.T) {
 	member := mustUser(t, s, "+15551320012")
 	outsider := mustUser(t, s, "+15551320013")
 
-	ch := mustChannel(t, s, owner.ID, "Ops")
-	hash, err := s.CreateChannelInvite(ctx, ch.ID, owner.ID)
-	if err != nil {
-		t.Fatalf("create invite: %v", err)
-	}
-	if _, _, err = s.JoinChannelByInvite(ctx, hash, member.ID); err != nil {
-		t.Fatalf("join: %v", err)
-	}
-	post(t, s, ch.ID, owner.ID, "deadline for the migration", 9101)
+	const channelID = int64(9101)
+	seedGlobalSearchChannel(t, s, channelID, owner.ID, "Ops", owner.ID, member.ID)
+	seedGlobalSearchPost(t, s, channelID, 1, owner.ID, "deadline for the migration", time.Now())
 	// The member also has a 1:1 hit, so a lost channel arm is visible as the
 	// channel row disappearing rather than as an empty response.
 	send(t, s, member, owner, "deadline in dm", 9102)
@@ -172,7 +553,10 @@ func TestSearchGlobalGatesChannelPostsOnUnbannedMembership(t *testing.T) {
 	}
 
 	until := time.Now().Add(time.Hour)
-	if err = store.SetChannelBan(ctx, s, ch.ID, member.ID, &until); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`UPDATE channel_participants SET banned_until = $1 WHERE channel_id = $2 AND user_id = $3`,
+		until, channelID, member.ID,
+	); err != nil {
 		t.Fatalf("ban: %v", err)
 	}
 	hits := searchGlobal(t, s, member.ID, "deadline", nil, 20)
@@ -186,7 +570,6 @@ func TestSearchGlobalGatesChannelPostsOnUnbannedMembership(t *testing.T) {
 // client's page sequence, so answering one here would silently drop every match
 // older than the page that lost its rows.
 func TestSearchGlobalRefillsAPageEmptiedBetweenReads(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -211,7 +594,7 @@ func TestSearchGlobalRefillsAPageEmptiedBetweenReads(t *testing.T) {
 	var once sync.Once
 	store.SetSearchPageHook(s, func() {
 		once.Do(func() {
-			if _, err := store.StorePool(s).Exec(ctx,
+			if err := store.ExecStoreSQLForTest(ctx, s,
 				`UPDATE messages SET deleted = true WHERE owner_id = $1 AND local_id = $2`,
 				alice.ID, newestID); err != nil {
 				t.Errorf("delete newest: %v", err)
@@ -234,7 +617,6 @@ func TestSearchGlobalRefillsAPageEmptiedBetweenReads(t *testing.T) {
 // matches still behind the cursor; the condition is transient, so it has to
 // surface as a retryable failure.
 func TestSearchGlobalRefillCapReportsContentionNotExhaustion(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -248,7 +630,7 @@ func TestSearchGlobalRefillCapReportsContentionNotExhaustion(t *testing.T) {
 		send(t, s, bob, alice, "deadline", int64(9401+i))
 	}
 	store.SetSearchPageHook(s, func() {
-		if _, err := store.StorePool(s).Exec(ctx,
+		if err := store.ExecStoreSQLForTest(ctx, s,
 			`UPDATE messages SET deleted = true
 			   WHERE owner_id = $1 AND deleted = false
 			     AND local_id = (SELECT max(local_id) FROM messages
@@ -276,14 +658,10 @@ func TestSearchGlobalRefillCapReportsContentionNotExhaustion(t *testing.T) {
 	}
 }
 
-// A row whose transaction opened before a page sequence started and committed
-// during it becomes visible with a date behind the cursor, because `date`
-// defaults to now() and Postgres evaluates that at transaction start. The
-// accepted contract is that it may be served at most once and must perturb
-// nothing: every row committed at sequence start is still served exactly once,
-// in order.
+// A row committed after the first page's keys are read becomes visible to later
+// cursor pages. It may be served at most once and must not perturb the rows
+// that existed when the sequence started.
 func TestSearchGlobalLateCommitPerturbsNoSnapshotRow(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -297,31 +675,29 @@ func TestSearchGlobalLateCommitPerturbsNoSnapshotRow(t *testing.T) {
 	if len(snapshot) != 3 {
 		t.Fatalf("snapshot = %d hits, want 3", len(snapshot))
 	}
-	// Behind the newest row, so the keyset admits it once it is visible.
-	behind := snapshot[1].Rate
+	lateDate := time.Unix(snapshot[len(snapshot)-1].Rate-1, 0).UTC()
+	var once sync.Once
+	store.SetSearchPageHook(s, func() {
+		once.Do(func() {
+			if err := store.ExecStoreSQLForTest(ctx, s,
+				`INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, "out", date)
+				 VALUES ($1, $2, 1, $3, $3, 'deadline late commit', false, $4)`,
+				alice.ID, int64(9000), bob.ID, lateDate,
+			); err != nil {
+				t.Errorf("insert late row: %v", err)
+			}
+		})
+	})
+	defer store.SetSearchPageHook(s, nil)
 
-	tx, err := store.StorePool(s).Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin: %v", err)
-	}
-	if _, err = tx.Exec(ctx,
-		`INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, date)
-		 VALUES ($1, $2, 1, $3, $3, 'deadline late commit', false, to_timestamp($4))`,
-		alice.ID, int64(9000), bob.ID, behind); err != nil {
-		t.Fatalf("insert late row: %v", err)
-	}
-
-	// Page 1 runs while that row is still uncommitted, so it is not in the
-	// sequence's snapshot.
+	// The hook commits the row after page 1's key query, so page 1 cannot
+	// include it but subsequent pages can.
 	page := searchGlobal(t, s, alice.ID, "deadline", nil, 1)
 	if len(page) != 1 {
 		t.Fatalf("page 1 = %d hits, want 1", len(page))
 	}
 	cursor := &store.GlobalSearchCursor{
 		Rate: page[0].Rate, PeerType: page[0].PeerType, PeerID: page[0].PeerID, MsgID: hitID(page[0]),
-	}
-	if err = tx.Commit(ctx); err != nil {
-		t.Fatalf("commit late row: %v", err)
 	}
 
 	seen := map[globalKey]int{}
@@ -381,7 +757,6 @@ func TestSearchGlobalLateCommitPerturbsNoSnapshotRow(t *testing.T) {
 // page yields, in the same order: no duplicate, no skip, across three peer kinds
 // whose id spaces are not comparable and whose dates collide.
 func TestSearchGlobalCursorPagesEachHitExactlyOnce(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries LockMessageSearchPostingDialogBuckets and SearchGlobalPage")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -396,27 +771,31 @@ func TestSearchGlobalCursorPagesEachHitExactlyOnce(t *testing.T) {
 		t.Fatalf("create chat: %v", err)
 	}
 	for i := range 3 {
-		if _, _, _, err = s.SendChatMessage(ctx, store.FanOut{
-			ChatID: chat.ID, FromID: bob.ID, Text: "deadline chat", RandomID: int64(9210 + i),
-		}); err != nil {
-			t.Fatalf("send chat message: %v", err)
+		if err := store.ExecStoreSQLForTest(ctx, s,
+			`INSERT INTO messages (owner_id, local_id, peer_id, from_id, message, "out", peer_type)
+			 VALUES ($1, $2, $3, $4, 'deadline chat', false, $5)`,
+			alice.ID, int64(9300+i), chat.ID, bob.ID, store.PeerTypeChat,
+		); err != nil {
+			t.Fatalf("insert chat copy %d: %v", i, err)
 		}
 	}
-	first := mustChannel(t, s, alice.ID, "First")
-	second := mustChannel(t, s, alice.ID, "Second")
+	const firstChannelID = int64(9201)
+	const secondChannelID = int64(9202)
+	seedGlobalSearchChannel(t, s, firstChannelID, alice.ID, "First", alice.ID)
+	seedGlobalSearchChannel(t, s, secondChannelID, alice.ID, "Second", alice.ID)
 	for i := range 3 {
-		post(t, s, first.ID, alice.ID, "deadline post", int64(9220+i))
-		post(t, s, second.ID, alice.ID, "deadline post", int64(9230+i))
+		seedGlobalSearchPost(t, s, firstChannelID, int64(i+1), alice.ID, "deadline post", time.Now())
+		seedGlobalSearchPost(t, s, secondChannelID, int64(i+1), alice.ID, "deadline post", time.Now())
 	}
 	// Half the rows share one second, so the tie-breakers carry the ordering for
 	// them; the other half are spread out so date ordering carries it.
 	tie := time.Now().Add(-time.Hour).Truncate(time.Second)
-	if _, err = store.StorePool(s).Exec(ctx,
+	if err := store.ExecStoreSQLForTest(ctx, s,
 		`UPDATE messages SET date = $1 WHERE owner_id = $2 AND local_id % 2 = 0`, tie, alice.ID); err != nil {
 		t.Fatalf("collide owned dates: %v", err)
 	}
-	if _, err = store.StorePool(s).Exec(ctx,
-		`UPDATE channel_messages SET date = $1 WHERE channel_id = $2`, tie, first.ID); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`UPDATE channel_messages SET date = $1 WHERE channel_id = $2`, tie, firstChannelID); err != nil {
 		t.Fatalf("collide post dates: %v", err)
 	}
 

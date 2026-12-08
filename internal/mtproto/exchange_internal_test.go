@@ -727,7 +727,7 @@ func exchangeTestRunHandshake(
 	t.Helper()
 	client, serverConn := transport.Intermediate.Pipe()
 	conn.Conn = client
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), exchange.DefaultTimeout)
 	t.Cleanup(cancel)
 	t.Cleanup(func() {
 		if err := client.Close(); err != nil {

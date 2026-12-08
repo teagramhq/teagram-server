@@ -1250,6 +1250,262 @@ func (q *Queries) ChannelRepliesPage(ctx context.Context, arg ChannelRepliesPage
 	return items, nil
 }
 
+const countAllFilteredChannelPosts = `-- name: CountAllFilteredChannelPosts :many
+SELECT 1 AS filter, count(*) AS count
+FROM channel_messages post
+WHERE (?1 & 1) <> 0
+  AND post.channel_id = ?2
+  AND post.deleted = false
+  AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+  AND post.action_type = 0
+  AND EXISTS (SELECT 1 FROM channel_participants cp WHERE cp.channel_id = post.channel_id
+  AND cp.user_id = ?3
+  AND post.local_id > cp.available_min_id
+  AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+  AND post.file_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = post.file_id
+  AND f.stored = true
+  AND f.media_kind = 'document')
+UNION ALL
+SELECT 2 AS filter, count(*) AS count
+FROM channel_messages post
+WHERE (?1 & 2) <> 0
+  AND post.channel_id = ?2
+  AND post.deleted = false
+  AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+  AND post.action_type = 0
+  AND EXISTS (SELECT 1 FROM channel_participants cp WHERE cp.channel_id = post.channel_id
+  AND cp.user_id = ?3
+  AND post.local_id > cp.available_min_id
+  AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+  AND post.file_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = post.file_id
+  AND f.stored = true
+  AND f.media_kind = 'photo')
+UNION ALL
+SELECT 3 AS filter, count(*) AS count
+FROM channel_messages post
+WHERE (?1 & 4) <> 0
+  AND post.channel_id = ?2
+  AND post.deleted = false
+  AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+  AND post.action_type = 0
+  AND EXISTS (SELECT 1 FROM channel_participants cp WHERE cp.channel_id = post.channel_id
+  AND cp.user_id = ?3
+  AND post.local_id > cp.available_min_id
+  AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+  AND CASE WHEN instr(post.message, '.') > 0 OR instr(post.message, '://') > 0
+    THEN sqlite_message_has_url(post.message)
+    ELSE false END
+UNION ALL
+SELECT 4 AS filter, count(*) AS count
+FROM channel_messages post
+WHERE (?1 & 8) <> 0
+  AND post.channel_id = ?2
+  AND post.deleted = false
+  AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+  AND post.action_type = 0
+  AND EXISTS (SELECT 1 FROM channel_participants cp WHERE cp.channel_id = post.channel_id
+  AND cp.user_id = ?3
+  AND post.local_id > cp.available_min_id
+  AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+  AND post.file_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = post.file_id
+  AND f.stored = true
+  AND sqlite_text_array_contains(f.subtype_rights, 'send_videos') )
+UNION ALL
+SELECT 5 AS filter, count(*) AS count
+FROM channel_messages post
+WHERE (?1 & 16) <> 0
+  AND post.channel_id = ?2
+  AND post.deleted = false
+  AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+  AND post.action_type = 0
+  AND EXISTS (SELECT 1 FROM channel_participants cp WHERE cp.channel_id = post.channel_id
+  AND cp.user_id = ?3
+  AND post.local_id > cp.available_min_id
+  AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+  AND post.file_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = post.file_id
+  AND f.stored = true
+  AND sqlite_text_array_contains(f.subtype_rights, 'send_gifs') )
+UNION ALL
+SELECT 6 AS filter, count(*) AS count
+FROM channel_messages post
+WHERE (?1 & 32) <> 0
+  AND post.channel_id = ?2
+  AND post.deleted = false
+  AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+  AND post.action_type = 0
+  AND EXISTS (SELECT 1 FROM channel_participants cp WHERE cp.channel_id = post.channel_id
+  AND cp.user_id = ?3
+  AND post.local_id > cp.available_min_id
+  AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+  AND false
+UNION ALL
+SELECT 7 AS filter, count(*) AS count
+FROM channel_messages post
+WHERE (?1 & 64) <> 0
+  AND post.channel_id = ?2
+  AND post.deleted = false
+  AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+  AND post.action_type = 0
+  AND EXISTS (SELECT 1 FROM channel_participants cp WHERE cp.channel_id = post.channel_id
+  AND cp.user_id = ?3
+  AND post.local_id > cp.available_min_id
+  AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+  AND post.file_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = post.file_id
+  AND f.stored = true
+  AND (sqlite_text_array_contains(f.subtype_rights, 'send_roundvideos') OR sqlite_text_array_contains(f.subtype_rights, 'send_voices')) )
+UNION ALL
+SELECT 8 AS filter, count(*) AS count
+FROM channel_messages post
+WHERE (?1 & 128) <> 0
+  AND post.channel_id = ?2
+  AND post.deleted = false
+  AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+  AND post.action_type = 0
+  AND EXISTS (SELECT 1 FROM channel_participants cp WHERE cp.channel_id = post.channel_id
+  AND cp.user_id = ?3
+  AND post.local_id > cp.available_min_id
+  AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+  AND post.file_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = post.file_id
+  AND f.stored = true
+  AND sqlite_text_array_contains(f.subtype_rights, 'send_audios') )
+UNION ALL
+SELECT 9 AS filter, count(*) AS count
+FROM channel_messages post
+WHERE (?1 & 256) <> 0
+  AND post.channel_id = ?2
+  AND post.deleted = false
+  AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+  AND post.action_type = 0
+  AND EXISTS (SELECT 1 FROM channel_participants cp WHERE cp.channel_id = post.channel_id
+  AND cp.user_id = ?3
+  AND post.local_id > cp.available_min_id
+  AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+  AND post.file_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM files f WHERE f.id = post.file_id
+  AND f.stored = true
+  AND (f.media_kind = 'photo' OR sqlite_text_array_contains(f.subtype_rights, 'send_videos')));
+`
+
+type CountAllFilteredChannelPostsParams struct {
+	FilterMask int32
+	ChannelID  int64
+	OwnerID    int64
+}
+
+type CountAllFilteredChannelPostsRow struct {
+	Filter int16
+	Count  int64
+}
+
+// One bit per MediaSearchFilter, in enum order. Keep each predicate aligned
+// with CountFilteredChannelPosts so batched counters match individual searches.
+// Each requested filter runs its original count predicate in one statement,
+// preserving its index plan while sharing the transaction and round trip.
+func (q *Queries) CountAllFilteredChannelPosts(ctx context.Context, arg CountAllFilteredChannelPostsParams) ([]CountAllFilteredChannelPostsRow, error) {
+	rows, err := q.db.QueryContext(ctx, countAllFilteredChannelPosts, arg.FilterMask, arg.ChannelID, arg.OwnerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CountAllFilteredChannelPostsRow
+	for rows.Next() {
+		var i CountAllFilteredChannelPostsRow
+		if err := rows.Scan(&i.Filter, &i.Count); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const countFilteredChannelPosts = `-- name: CountFilteredChannelPosts :one
+SELECT count(*)
+FROM channel_messages post
+WHERE post.channel_id = ?1
+  AND post.deleted = false
+  AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+  AND post.action_type = 0
+  AND EXISTS (
+      SELECT 1 FROM channel_participants cp
+      WHERE cp.channel_id = post.channel_id
+        AND cp.user_id = ?2
+        AND post.local_id > cp.available_min_id
+        AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+  )
+  AND CASE ?3
+      WHEN 1 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND f.media_kind = 'document'
+      )
+      WHEN 2 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND f.media_kind = 'photo'
+      )
+      WHEN 3 THEN sqlite_message_has_url(post.message)
+      WHEN 4 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND sqlite_text_array_contains(f.subtype_rights, 'send_videos')
+      )
+      WHEN 5 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND sqlite_text_array_contains(f.subtype_rights, 'send_gifs')
+      )
+      WHEN 6 THEN false
+      WHEN 7 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND (sqlite_text_array_contains(f.subtype_rights, 'send_roundvideos') OR sqlite_text_array_contains(f.subtype_rights, 'send_voices'))
+      )
+      WHEN 8 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND sqlite_text_array_contains(f.subtype_rights, 'send_audios')
+      )
+      WHEN 9 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND (f.media_kind = 'photo' OR sqlite_text_array_contains(f.subtype_rights, 'send_videos'))
+      )
+      ELSE false
+  END
+  AND (?4 = '' OR EXISTS (SELECT 1 FROM channel_messages_search_fts WHERE channel_messages_search_fts.rowid = post.rowid AND channel_messages_search_fts MATCH sqlite_fts5_query(?4)));
+`
+
+type CountFilteredChannelPostsParams struct {
+	ChannelID int64
+	OwnerID   int64
+	Filter    int16
+	Query     string
+}
+
+// Filtered shared-media channel searches keep membership, ban and floor in both
+// the count and page query. Channel posts are shared rows, so membership is the
+// authorized scope; an access hash alone never widens it. subtype_rights is the sender's
+// declared classification, not an authorization signal. Unknown (NULL),
+// generic and unstored files never match a subtype filter. The two file-backed
+// tabs are split on files.media_kind, exactly as the private-chat search does,
+// so a channel photo is counted and listed under Photos only and any other
+// stored file under Files only. Polls stay unmatched here: a channel poll has
+// no per-viewer poll copy, and the store answers that filter without
+// reading posts.
+func (q *Queries) CountFilteredChannelPosts(ctx context.Context, arg CountFilteredChannelPostsParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countFilteredChannelPosts,
+		arg.ChannelID,
+		arg.OwnerID,
+		arg.Filter,
+		arg.Query,
+	)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const ensureChannelState = `-- name: EnsureChannelState :exec
 INSERT INTO channel_state (channel_id) VALUES (?1) ON CONFLICT (channel_id) DO NOTHING;
 
@@ -1545,6 +1801,344 @@ func (q *Queries) NewChannelPostPts(ctx context.Context, arg NewChannelPostPtsPa
 	var pts int64
 	err := row.Scan(&pts)
 	return pts, err
+}
+
+const searchChannelPostsPage = `-- name: SearchChannelPostsPage :many
+SELECT post.channel_id, post.local_id, post.from_id, post.date, post.message,
+       post.edit_date, post.deleted, post.random_id, post.grouped_id, post.file_id,
+       post.sticker_document_id, post.reply_to_msg_id, post.action_type,
+       post.ttl_period, post.post_author, post.entities
+FROM channel_messages post
+JOIN channel_participants cp
+  ON cp.channel_id = post.channel_id
+ AND cp.user_id = ?1
+WHERE post.channel_id = ?2
+  AND post.deleted = false
+  AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+  AND post.local_id > cp.available_min_id
+  AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+  AND EXISTS (
+      SELECT 1 FROM channels c
+      WHERE c.id = ?2 AND c.deleted_at IS NULL
+  )
+  AND post.action_type = 0
+  AND EXISTS (
+      SELECT 1 FROM channel_messages_search_fts
+      WHERE channel_messages_search_fts.rowid = post.rowid
+        AND channel_messages_search_fts MATCH sqlite_fts5_query(?3)
+  )
+  AND (?4 = 0 OR post.local_id < ?4)
+ORDER BY post.local_id DESC
+LIMIT ?5;
+`
+
+type SearchChannelPostsPageParams struct {
+	OwnerID   int64
+	ChannelID int64
+	Query     string
+	OffsetID  int64
+	Lim       int32
+}
+
+type SearchChannelPostsPageRow struct {
+	ChannelID         int64
+	LocalID           int64
+	FromID            int64
+	Date              pgtype.Timestamptz
+	Message           string
+	EditDate          pgtype.Timestamptz
+	Deleted           bool
+	RandomID          int64
+	GroupedID         *int64
+	FileID            *int64
+	StickerDocumentID *int64
+	ReplyToMsgID      *int32
+	ActionType        int16
+	TtlPeriod         int32
+	PostAuthor        *string
+	Entities          []byte
+}
+
+// SearchChannelPostsPage is ChannelHistoryPage narrowed by a full-text match.
+// The caller's membership, ban state and history floor are read from one
+// participant row in the same statement as the shared post content.
+// message_tsv is index-backed (GIN), so the match is not a sequential scan.
+func (q *Queries) SearchChannelPostsPage(ctx context.Context, arg SearchChannelPostsPageParams) ([]SearchChannelPostsPageRow, error) {
+	rows, err := q.db.QueryContext(ctx, searchChannelPostsPage,
+		arg.OwnerID,
+		arg.ChannelID,
+		arg.Query,
+		arg.OffsetID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SearchChannelPostsPageRow
+	for rows.Next() {
+		var i SearchChannelPostsPageRow
+		if err := rows.Scan(
+			&i.ChannelID,
+			&i.LocalID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.GroupedID,
+			&i.FileID,
+			&i.StickerDocumentID,
+			&i.ReplyToMsgID,
+			&i.ActionType,
+			&i.TtlPeriod,
+			&i.PostAuthor,
+			&i.Entities,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchFilteredChannelPostsPage = `-- name: SearchFilteredChannelPostsPage :many
+SELECT post.channel_id, post.local_id, post.from_id, post.date, post.message,
+       post.edit_date, post.deleted, post.random_id, post.grouped_id,
+       post.file_id, post.sticker_document_id, post.reply_to_msg_id,
+       post.action_type, post.ttl_period, post.post_author, post.entities
+FROM channel_messages post
+WHERE post.channel_id = ?1
+  AND post.deleted = false
+  AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+  AND post.action_type = 0
+  AND EXISTS (
+      SELECT 1 FROM channel_participants cp
+      WHERE cp.channel_id = post.channel_id
+        AND cp.user_id = ?2
+        AND post.local_id > cp.available_min_id
+        AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+  )
+  AND CASE ?3
+      WHEN 1 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND f.media_kind = 'document'
+      )
+      WHEN 2 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND f.media_kind = 'photo'
+      )
+      WHEN 3 THEN sqlite_message_has_url(post.message)
+      WHEN 4 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND sqlite_text_array_contains(f.subtype_rights, 'send_videos')
+      )
+      WHEN 5 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND sqlite_text_array_contains(f.subtype_rights, 'send_gifs')
+      )
+      WHEN 6 THEN false
+      WHEN 7 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND (sqlite_text_array_contains(f.subtype_rights, 'send_roundvideos') OR sqlite_text_array_contains(f.subtype_rights, 'send_voices'))
+      )
+      WHEN 8 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND sqlite_text_array_contains(f.subtype_rights, 'send_audios')
+      )
+      WHEN 9 THEN post.file_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM files f WHERE f.id = post.file_id AND f.stored = true
+            AND (f.media_kind = 'photo' OR sqlite_text_array_contains(f.subtype_rights, 'send_videos'))
+      )
+      ELSE false
+  END
+  AND (?4 = '' OR EXISTS (SELECT 1 FROM channel_messages_search_fts WHERE channel_messages_search_fts.rowid = post.rowid AND channel_messages_search_fts MATCH sqlite_fts5_query(?4)))
+  AND (?5 = 0 OR post.local_id < ?5)
+ORDER BY post.local_id DESC
+LIMIT ?6;
+
+
+
+
+`
+
+type SearchFilteredChannelPostsPageParams struct {
+	ChannelID int64
+	OwnerID   int64
+	Filter    int16
+	Query     string
+	OffsetID  int64
+	Lim       int32
+}
+
+type SearchFilteredChannelPostsPageRow struct {
+	ChannelID         int64
+	LocalID           int64
+	FromID            int64
+	Date              pgtype.Timestamptz
+	Message           string
+	EditDate          pgtype.Timestamptz
+	Deleted           bool
+	RandomID          int64
+	GroupedID         *int64
+	FileID            *int64
+	StickerDocumentID *int64
+	ReplyToMsgID      *int32
+	ActionType        int16
+	TtlPeriod         int32
+	PostAuthor        *string
+	Entities          []byte
+}
+
+func (q *Queries) SearchFilteredChannelPostsPage(ctx context.Context, arg SearchFilteredChannelPostsPageParams) ([]SearchFilteredChannelPostsPageRow, error) {
+	rows, err := q.db.QueryContext(ctx, searchFilteredChannelPostsPage,
+		arg.ChannelID,
+		arg.OwnerID,
+		arg.Filter,
+		arg.Query,
+		arg.OffsetID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SearchFilteredChannelPostsPageRow
+	for rows.Next() {
+		var i SearchFilteredChannelPostsPageRow
+		if err := rows.Scan(
+			&i.ChannelID,
+			&i.LocalID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.GroupedID,
+			&i.FileID,
+			&i.StickerDocumentID,
+			&i.ReplyToMsgID,
+			&i.ActionType,
+			&i.TtlPeriod,
+			&i.PostAuthor,
+			&i.Entities,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchPinnedChannelPostForMember = `-- name: SearchPinnedChannelPostForMember :many
+SELECT post.channel_id, post.local_id, post.from_id, post.date, post.message,
+       post.edit_date, post.deleted, post.random_id, post.grouped_id,
+       post.file_id, post.sticker_document_id, post.reply_to_msg_id,
+       post.action_type, post.ttl_period, post.post_author, post.entities
+FROM channels c
+JOIN channel_participants participant
+  ON participant.channel_id = c.id
+ AND participant.user_id = ?1
+ AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+JOIN channel_messages post
+  ON post.channel_id = c.id
+ AND post.local_id = c.pinned_message_id
+ AND post.deleted = false
+ AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+ AND post.action_type = 0
+ AND post.local_id > participant.available_min_id
+WHERE c.id = ?2
+  AND c.deleted_at IS NULL
+  AND c.pinned_message_id IS NOT NULL
+  AND (?3 = '' OR EXISTS (
+      SELECT 1 FROM channel_messages_search_fts
+      WHERE channel_messages_search_fts.rowid = post.rowid
+        AND channel_messages_search_fts MATCH sqlite_fts5_query(?3)
+  ))
+  AND (?4 = 0 OR post.local_id < ?4)
+ORDER BY post.local_id DESC
+LIMIT ?5;
+`
+
+type SearchPinnedChannelPostForMemberParams struct {
+	OwnerID   int64
+	ChannelID int64
+	Query     string
+	OffsetID  int64
+	Lim       int32
+}
+
+type SearchPinnedChannelPostForMemberRow struct {
+	ChannelID         int64
+	LocalID           int64
+	FromID            int64
+	Date              pgtype.Timestamptz
+	Message           string
+	EditDate          pgtype.Timestamptz
+	Deleted           bool
+	RandomID          int64
+	GroupedID         *int64
+	FileID            *int64
+	StickerDocumentID *int64
+	ReplyToMsgID      *int32
+	ActionType        int16
+	TtlPeriod         int32
+	PostAuthor        *string
+	Entities          []byte
+}
+
+// SearchPinnedChannelPostForMember returns the active pinned post only while
+// the viewer has an unbanned participant row and the pin is above its history
+// floor. Posts are shared, so unlike chat pins the channel local_id is the wire id.
+func (q *Queries) SearchPinnedChannelPostForMember(ctx context.Context, arg SearchPinnedChannelPostForMemberParams) ([]SearchPinnedChannelPostForMemberRow, error) {
+	rows, err := q.db.QueryContext(ctx, searchPinnedChannelPostForMember,
+		arg.OwnerID,
+		arg.ChannelID,
+		arg.Query,
+		arg.OffsetID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SearchPinnedChannelPostForMemberRow
+	for rows.Next() {
+		var i SearchPinnedChannelPostForMemberRow
+		if err := rows.Scan(
+			&i.ChannelID,
+			&i.LocalID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.GroupedID,
+			&i.FileID,
+			&i.StickerDocumentID,
+			&i.ReplyToMsgID,
+			&i.ActionType,
+			&i.TtlPeriod,
+			&i.PostAuthor,
+			&i.Entities,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const setChannelMessageEditDate = `-- name: SetChannelMessageEditDate :execrows

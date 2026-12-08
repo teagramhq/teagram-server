@@ -649,3 +649,120 @@ func TestMessageEditsRejectOnlyNewRemovedCustomEmojiReferences(t *testing.T) {
 		t.Errorf("add a second occurrence of removed emoji to chat edit = %v, want ErrMediaInvalid", err)
 	}
 }
+
+func TestUserStickerSetMessageReferencedFileIDsUsesVisibleMessageEntities(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := open(t)
+	owner := mustUser(t, s, "+15559202021")
+	stranger := mustUser(t, s, "+15559202022")
+	const visibleID int64 = 990021
+	const deletedID int64 = 990022
+	const strangerID int64 = 990023
+	const privatePollID int64 = 990024
+	const channelMessageID int64 = 990025
+	const channelPollID int64 = 990026
+
+	insertMessage := func(userID, localID, documentID int64, deleted bool) {
+		t.Helper()
+		entities, err := store.EncodeMessageEntities([]store.PollDescriptionEntity{{
+			Type: store.PollDescriptionEntityCustomEmoji, Offset: 0, Length: 1, Argument: documentID,
+		}})
+		if err != nil {
+			t.Fatalf("encode message entities: %v", err)
+		}
+		if err := store.ExecStoreSQLForTest(ctx, s, `
+			INSERT INTO messages (owner_id, local_id, peer_id, from_id, message, "out", deleted, peer_type, entities)
+			VALUES ($1, $2, $1, $1, '⭐', true, $3, 1, $4)
+		`, userID, localID, deleted, entities); err != nil {
+			t.Fatalf("insert message entity for %d: %v", documentID, err)
+		}
+	}
+	insertMessage(owner.ID, 1, visibleID, false)
+	insertMessage(owner.ID, 2, deletedID, true)
+	insertMessage(stranger.ID, 1, strangerID, false)
+	if err := store.ExecStoreSQLForTest(ctx, s, `
+		INSERT INTO messages (owner_id, local_id, peer_id, from_id, message, "out", peer_type)
+		VALUES ($1, 3, $1, $1, 'poll copy', true, 1)
+	`, owner.ID); err != nil {
+		t.Fatalf("insert poll-copy message: %v", err)
+	}
+	insertPoll := func(pollID, localID, documentID int64) {
+		t.Helper()
+		descriptionEntities, err := store.EncodeMessageEntities([]store.PollDescriptionEntity{{
+			Type: store.PollDescriptionEntityCustomEmoji, Offset: 0, Length: 1, Argument: documentID,
+		}})
+		if err != nil {
+			t.Fatalf("encode poll description entities: %v", err)
+		}
+		if err := store.ExecStoreSQLForTest(ctx, s,
+			`INSERT INTO polls (id, creator_id, source_local_id, question, description_entities) VALUES ($1, $2, $3, $4, $5)`,
+			pollID, owner.ID, localID, []byte("q"), descriptionEntities); err != nil {
+			t.Fatalf("insert poll %d: %v", pollID, err)
+		}
+	}
+	insertPoll(990027, 3, privatePollID)
+	if err := store.ExecStoreSQLForTest(ctx, s, `
+		INSERT INTO poll_message_copies (owner_id, local_id, poll_id)
+		VALUES ($1, 3, $2)
+	`, owner.ID, int64(990027)); err != nil {
+		t.Fatalf("insert private poll copy: %v", err)
+	}
+
+	const channelID int64 = 990030
+	const channelLocalID int64 = 1
+	channelEntities, err := store.EncodeMessageEntities([]store.PollDescriptionEntity{{
+		Type: store.PollDescriptionEntityCustomEmoji, Offset: 0, Length: 1, Argument: channelMessageID,
+	}})
+	if err != nil {
+		t.Fatalf("encode channel message entities: %v", err)
+	}
+	for _, statement := range []struct {
+		query string
+		args  []any
+	}{
+		{query: `INSERT INTO channels (id, title, creator_id) VALUES ($1, 'emoji references', $2)`, args: []any{channelID, owner.ID}},
+		{query: `INSERT INTO channel_state (channel_id) VALUES ($1)`, args: []any{channelID}},
+		{query: `INSERT INTO channel_participants (channel_id, user_id) VALUES ($1, $2), ($1, $3)`, args: []any{channelID, owner.ID, stranger.ID}},
+		{query: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, entities) VALUES ($1, $2, $3, '⭐', $4)`, args: []any{channelID, channelLocalID, owner.ID, channelEntities}},
+	} {
+		if err := store.ExecStoreSQLForTest(ctx, s, statement.query, statement.args...); err != nil {
+			t.Fatalf("seed channel emoji reference: %v", err)
+		}
+	}
+	insertPoll(990029, channelLocalID, channelPollID)
+	if err := store.ExecStoreSQLForTest(ctx, s, `
+		INSERT INTO channel_poll_messages (channel_id, local_id, poll_id)
+		VALUES ($1, $2, $3)
+	`, channelID, channelLocalID, int64(990029)); err != nil {
+		t.Fatalf("insert channel poll copy: %v", err)
+	}
+
+	got, err := s.UserStickerSetMessageReferencedFileIDs(ctx, owner.ID, []int64{
+		visibleID, deletedID, strangerID, privatePollID, channelMessageID, channelPollID,
+	})
+	if err != nil {
+		t.Fatalf("find visible message entities: %v", err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("referenced document IDs = %v, want the two message entities and two poll copies", got)
+	}
+	for _, fileID := range []int64{visibleID, privatePollID, channelMessageID, channelPollID} {
+		if _, ok := got[fileID]; !ok {
+			t.Errorf("visible document %d was not retained", fileID)
+		}
+	}
+	channelRefs, err := s.UserStickerSetMessageReferencedFileIDs(ctx, stranger.ID, []int64{channelMessageID, channelPollID})
+	if err != nil || len(channelRefs) != 2 {
+		t.Fatalf("member channel references = %v, err %v; want both visible IDs", channelRefs, err)
+	}
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`UPDATE channel_participants SET available_min_id = $1 WHERE channel_id = $2 AND user_id = $3`,
+		channelLocalID, channelID, stranger.ID); err != nil {
+		t.Fatalf("raise member history floor: %v", err)
+	}
+	channelRefs, err = s.UserStickerSetMessageReferencedFileIDs(ctx, stranger.ID, []int64{channelMessageID, channelPollID})
+	if err != nil || len(channelRefs) != 0 {
+		t.Fatalf("member references at history floor = %v, err %v; want none", channelRefs, err)
+	}
+}

@@ -412,7 +412,7 @@ func TestMessageDeleteCompositionConflictingLockedLoserReturnsMismatch(t *testin
 }
 
 func TestMessageDeleteCompositionPostRollbackLookupOverridesPrelockRefusal(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	for _, conflicting := range []bool{false, true} {
 		name := "matching winner"
 		if conflicting {
@@ -674,7 +674,7 @@ func TestMessageDeleteCompositionStaleTargetKeepsInvalidErrorBeforeCapacity(t *t
 }
 
 func TestMessageDeleteCompositionCaptureAndReceiptFailuresRollBackAllState(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
+	pgtest.SkipSQLite(t, "uses PostgreSQL StorePool to inject allocator failure")
 	for _, failureMode := range []string{"capture", "allocator", "receipt insert"} {
 		t.Run(failureMode, func(t *testing.T) {
 			t.Parallel()

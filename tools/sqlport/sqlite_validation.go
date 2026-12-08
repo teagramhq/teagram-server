@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	sqlite3 "github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/ext/fts5"
 )
 
 type sqliteQueryValidator struct {
@@ -22,6 +23,16 @@ func newSQLiteQueryValidator(root string) (*sqliteQueryValidator, error) {
 	validator := &sqliteQueryValidator{conn: conn}
 	closeOnError := func(err error) (*sqliteQueryValidator, error) {
 		return nil, errors.Join(err, conn.Close())
+	}
+	if err := fts5.RegisterCustom(conn, func(api *fts5.API) error {
+		return api.CreateTokenizer("teagram_search", func(args []string) (fts5.Tokenizer, error) {
+			if len(args) != 0 {
+				return nil, fmt.Errorf("unexpected tokenizer arguments: %v", args)
+			}
+			return sqliteValidationTokenizer{}, nil
+		})
+	}); err != nil {
+		return closeOnError(fmt.Errorf("register FTS5 validator module: %w", err))
 	}
 	if err := registerSQLiteValidationFunctions(conn); err != nil {
 		return closeOnError(err)
@@ -47,6 +58,12 @@ func newSQLiteQueryValidator(root string) (*sqliteQueryValidator, error) {
 	return validator, nil
 }
 
+type sqliteValidationTokenizer struct{}
+
+func (sqliteValidationTokenizer) Tokenize(_ fts5.TokenizeFlag, _ string, _ string, _ fts5.TokenCallback) error {
+	return nil
+}
+
 func registerSQLiteValidationFunctions(conn *sqlite3.Conn) error {
 	functions := map[string]int{
 		"message_delete_receipt_targets_are_normalized": 1,
@@ -58,6 +75,8 @@ func registerSQLiteValidationFunctions(conn *sqlite3.Conn) error {
 		"sqlite_unicode_lower":                          1,
 		"sqlite_unescape_like":                          1,
 		"sqlite_blob_byte":                              2,
+		"sqlite_fts5_query":                             1,
+		"sqlite_message_has_url":                        1,
 	}
 	for name := range sqliteFunctions {
 		if strings.HasPrefix(name, "sqlite_") {

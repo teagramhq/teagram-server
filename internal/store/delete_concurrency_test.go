@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
-
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -18,7 +17,7 @@ import (
 // walk must skip C rather than bump C's pts a second time or emit a second
 // event for a row that is already gone from C's view.
 func TestDeleteMessagesConcurrentSelfAndRevoke(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -107,7 +106,7 @@ func TestDeleteMessagesConcurrentSelfAndRevoke(t *testing.T) {
 // deleted check would have missed this (the snapshot says live); only the write
 // can decide it.
 func TestDeleteMessagesConcurrentSelfDeleteFailsClosed(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query LockMessageSearchPostingDialogBuckets")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

@@ -54,8 +54,10 @@ func (s *Store) AssignOperatorServerAdministrator(ctx context.Context) (err erro
 	// Account insertion takes ROW EXCLUSIVE before it locks the election row.
 	// Take the compatible users-first lock so this transaction and the existing
 	// insert-then-singleton order cannot deadlock or cross the transition.
-	if _, err := tx.Exec(ctx, "LOCK TABLE users IN SHARE MODE"); err != nil {
-		return fmt.Errorf("lock users relation: %w", err)
+	if !s.isSQLite() {
+		if _, err := tx.Exec(ctx, "LOCK TABLE users IN SHARE MODE"); err != nil {
+			return fmt.Errorf("lock users relation: %w", err)
+		}
 	}
 
 	qtx := s.queriesForTx(tx)
