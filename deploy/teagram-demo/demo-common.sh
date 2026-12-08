@@ -1191,7 +1191,7 @@ demo_pull_image_by_sha() {
   fi
   image_ref="$DEMO_IMAGE_REPOSITORY@$digest"
   if ! docker pull "$image_ref" >&2; then
-    demo_fail "could not pull demo image for $sha"
+    demo_fail "could not pull demo image for $sha from $image_ref"
     return 1
   fi
   if ! revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_ref"); then

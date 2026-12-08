@@ -28,7 +28,7 @@ restore_previous_runtime() {
     rollback_digest=${rollback_image_ref##*@}
     demo_valid_rollback_image_ref "$rollback_image_ref" || return 1
     [[ "$rollback_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-    run_rollout "$rollback_digest" || return 1
+    run_rollout "$rollback_image_ref" || return 1
     rollback_flag=$(active_flag) || return 1
   fi
   [[ "$rollback_flag" == "$expected_flag" ]] || return 1

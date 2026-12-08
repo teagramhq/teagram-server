@@ -17,10 +17,16 @@ it does not run for pull requests. It uses a GitHub-hosted runner and the
 pinned Tailscale action. The action creates an ephemeral node and removes it
 after the run. The job has `contents: read` and `actions: write` for checkout,
 cache, and artifact handling; it does not have `packages: write`, a deploy SSH
-key, or a Kubernetes credential. BuildKit uses the runner's host network so it
-can use the tailnet route. That gives the builder the same network reach as
-the runner while it is connected. The workflow's `ping` input verifies that
-the registry responds; it does not limit the node's ACL.
+key, or a Kubernetes credential. The image is built and loaded locally before
+the Tailscale action runs. Dockerfile `RUN` instructions use BuildKit's default
+network; the build does not request the `network.host` entitlement, and the
+workflow removes the BuildKit builder before joining the tailnet. Only then
+does the Docker Engine push the already-built image. A local probe confirmed
+that a `RUN` instruction can reach the registry's tailnet IP when the host is
+joined and BuildKit uses host networking, so this ordering is part of the
+control: no build step executes while the `ci-deploy` node exists.
+The workflow's `ping` input verifies registry reachability; it does not limit
+the node's ACL.
 
 The registry is reachable only from the tailnet and requires no registry login.
 Tailnet reachability is therefore the push authorization boundary. The
@@ -32,11 +38,11 @@ registry and the intended destinations and ports used by those workflows; the
 Kubernetes deployment threat model also records a legacy API route associated
 with this tag during migration.
 
-The publisher records the digest from the same Buildx step that pushes the
-image. Deployments use that digest artifact rather than resolving the SHA tag,
-so changing a mutable tag cannot silently change an already selected release.
-This does not protect against a compromised publisher producing a malicious
-image and a matching digest artifact.
+The publisher records the digest printed by the Docker Engine push that sends
+the image. Deployments use that digest artifact rather than resolving the SHA
+tag, so changing a mutable tag cannot silently change an already selected
+release. This does not protect against a compromised publisher producing a
+malicious image and a matching digest artifact.
 
 ## Threats and residual risk
 

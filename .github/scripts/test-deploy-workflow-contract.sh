@@ -326,8 +326,22 @@ check_ci_contract() {
     ci_fail 'the verified web artifact name must include its live source commit'
   [[ "$(ci_query '.jobs."publish-demo-image".permissions | to_entries | sort_by(.key) | map(.key + "=" + .value) | join(",")')" == 'actions=write,contents=read' ]] ||
     ci_fail 'the demo image publisher must use only the required cache permissions'
-  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Set up Buildx") | .with["driver-opts"]')" == 'network=host' ]] ||
-    ci_fail 'BuildKit must use the runner tailnet route when it pushes the demo image'
+  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Set up Buildx") | .id')" == 'buildx' &&
+    "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Set up Buildx") | .with.cleanup')" == 'false' ]] ||
+    ci_fail 'the demo BuildKit builder must be named and explicitly removed before tailnet access'
+  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Set up Buildx") | .with["driver-opts"]')" == 'null' ]] ||
+    ci_fail 'the demo BuildKit builder must not share the runner host network'
+  local demo_build_index demo_remove_builder_index demo_tailnet_index demo_push_index
+  demo_build_index=$(ci_query '.jobs."publish-demo-image".steps | map(.name) | index("Build the tested demo image before joining the tailnet")')
+  demo_remove_builder_index=$(ci_query '.jobs."publish-demo-image".steps | map(.name) | index("Remove BuildKit before joining the tailnet")')
+  demo_tailnet_index=$(ci_query '.jobs."publish-demo-image".steps | map(.name) | index("Join the tailnet for image publishing")')
+  demo_push_index=$(ci_query '.jobs."publish-demo-image".steps | map(.name) | index("Push the tested demo image")')
+  if [[ ! "$demo_build_index" =~ ^[0-9]+$ || ! "$demo_remove_builder_index" =~ ^[0-9]+$ ||
+    ! "$demo_tailnet_index" =~ ^[0-9]+$ || ! "$demo_push_index" =~ ^[0-9]+$ ]] ||
+    (( demo_build_index >= demo_remove_builder_index || demo_remove_builder_index >= demo_tailnet_index ||
+      demo_tailnet_index >= demo_push_index )); then
+    ci_fail 'the image must build and BuildKit must be removed before the runner joins the tailnet'
+  fi
   ci_query '.jobs."publish-demo-image".steps[].uses' |
     grep -Fxq 'tailscale/github-action@d1b6cd204f8dceda5b3eaad7f1f767be390056cd' ||
     ci_fail 'the demo image publisher must join the tailnet with the pinned Tailscale action'
@@ -338,16 +352,24 @@ check_ci_contract() {
   if ci_query '.jobs."publish-demo-image".steps[].name' | grep -Fxq 'Log in to GHCR'; then
     ci_fail 'the demo image publisher must not authenticate to GHCR'
   fi
-  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build and publish the tested demo image") | .id')" == 'publish_image' ]] ||
-    ci_fail 'the demo image build step must expose its digest output'
-  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build and publish the tested demo image") | .with.push')" == 'true' ]] ||
-    ci_fail 'the demo image publisher must push its build output'
-  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build and publish the tested demo image") | .with.tags')" == 'registry.tailaa4918.ts.net/teagram-server/teagram-server-demo:sha-${{ github.sha }}' ]] ||
+  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with.push')" == 'false' &&
+    "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with.load')" == 'true' &&
+    "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with.network')" == 'default' &&
+    "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with.allow')" == 'null' ]] ||
+    ci_fail 'the demo image build must load locally with the default RUN network before tailnet access'
+  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with.tags')" == 'registry.tailaa4918.ts.net/teagram-server/teagram-server-demo:sha-${{ github.sha }}' ]] ||
     ci_fail 'the demo image tag must contain the full tested SHA'
-  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build and publish the tested demo image") | .with."build-args"')" == *'TEAGRAMD_SOURCE_REVISION=${{ github.sha }}'* ]] ||
+  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with."build-args"')" == *'TEAGRAMD_SOURCE_REVISION=${{ github.sha }}'* ]] ||
     ci_fail 'the demo image revision label must identify the tested SHA'
-  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build and publish the tested demo image") | .with.labels')" == *'org.opencontainers.image.source=https://github.com/teagramhq/teagram-server'* ]] ||
+  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with.labels')" == *'org.opencontainers.image.source=https://github.com/teagramhq/teagram-server'* ]] ||
     ci_fail 'the published demo image must link to the public source repository'
+  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Remove BuildKit before joining the tailnet") | .env.BUILDER_NAME')" == '${{ steps.buildx.outputs.name }}' &&
+    "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Remove BuildKit before joining the tailnet") | .run')" == 'docker buildx rm "$BUILDER_NAME"' ]] ||
+    ci_fail 'the BuildKit builder must be removed before the tailnet identity is enabled'
+  [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Push the tested demo image") | .id')" == 'publish_image' &&
+    "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Push the tested demo image") | .run')" == *'docker push "$IMAGE_TAG"'* &&
+    "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Push the tested demo image") | .run')" == *'digest=%s'* ]] ||
+    ci_fail 'the digest must come from the host push that follows tailnet join'
   [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Save tested demo image digest") | .env.IMAGE_DIGEST')" == '${{ steps.publish_image.outputs.digest }}' ]] ||
     ci_fail 'the digest artifact must come from the publisher output'
   [[ "$(ci_query '.jobs."publish-demo-image".steps[] | select(.name == "Upload tested demo image digest") | .uses')" == 'actions/upload-artifact@v7.0.1' ]] ||
@@ -1835,8 +1857,11 @@ self_test() {
     '.jobs."publish-demo-image".needs = ["lint-go"]'
     '.jobs."publish-demo-image".permissions.packages = "read"'
     '(.jobs."test-alpha-bootstrap".steps[] | select(.name == "Run alpha bootstrap apply fixture in a private root namespace") | .run) |= sub("exit"; "echo")'
-    '(.jobs."publish-demo-image".steps[] | select(.name == "Build and publish the tested demo image") | .with.tags) = "ghcr.io/teagramhq/teagram-server-demo:latest"'
-    '(.jobs."publish-demo-image".steps[] | select(.name == "Build and publish the tested demo image") | .with.push) = false'
+    '(.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with.tags) = "ghcr.io/teagramhq/teagram-server-demo:latest"'
+    '(.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with.push) = true'
+    '(.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with.network) = "host"'
+    '(.jobs."publish-demo-image".steps[] | select(.name == "Build the tested demo image before joining the tailnet") | .with.allow) = ["network.host"]'
+    '(.jobs."publish-demo-image".steps[] | select(.name == "Push the tested demo image") | .run) = "echo skipped"'
   )
   for mutation in "${ci_mutations[@]}"; do
     yq "$mutation" "$ci_workflow" > "$tmp/ci.yml"

@@ -188,7 +188,7 @@ lima_cleanup() {
         cleanup_failed=1
       }
     fi
-    if ! lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate \
+    if ! lima_compose "$PREV_IMAGE_REF" up -d --pull never --no-deps --force-recreate \
       --wait --wait-timeout 120 teagramd; then
       rollback_failed=1
       printf 'lima rollback could not restart the previous server requested_revision=%s previous_revision=%s; database was not restored or changed during rollback\n' \

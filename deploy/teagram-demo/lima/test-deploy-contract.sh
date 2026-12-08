@@ -1135,9 +1135,9 @@ checks = {
         )
     ),
     "rollback removes the candidate and restarts the previous image": 'rm -f teagramd' in cleanup
-    and 'lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate' in cleanup,
+    and 'lima_compose "$PREV_IMAGE_REF" up -d --pull never --no-deps --force-recreate' in cleanup,
     "rollback restarts the previous server before checking edge health": (
-        cleanup.index('lima_compose "$PREV_IMAGE_REF" up -d --no-deps --force-recreate')
+        cleanup.index('lima_compose "$PREV_IMAGE_REF" up -d --pull never --no-deps --force-recreate')
         < cleanup.index("lima_wait_health 60")
     ),
     "rollback failure names both revisions and does not restore the database": 'requested_revision=%s previous_revision=%s' in cleanup
@@ -1269,8 +1269,8 @@ SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 IMAGE_DIGEST=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 PREV_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 PREV_IMAGE_REVISION=$PREV_SHA
-PREV_IMAGE_REF=previous-image
-PREV_IMAGE_ID=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+PREV_IMAGE_REF=${LIMA_PREVIOUS_REF:-previous-image}
+PREV_IMAGE_ID=${LIMA_PREVIOUS_ID:-sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}
 PREV_WEB_RELEASE=
 BACKUP_DIR=verified-backup
 CANDIDATE_IMAGE_REF=
@@ -1284,7 +1284,11 @@ HISTORY_READY=1
 LEGACY_SQUID_CLEANUP_ATTEMPTED=0
 SCRIPT_DIR=$LIMA_FAKE_SCRIPT_DIR
 
-demo_pull_image_by_sha() { printf '%s\n' "$LIMA_CANDIDATE_REF"; }
+demo_pull_image_by_sha() {
+  printf 'candidate-pull %s %s\n' "$1" "$2" >> "$LIMA_ROLLOUT_LOG"
+  [[ ${FAIL_CANDIDATE_PULL:-0} != 1 ]] || return 1
+  printf '%s\n' "$LIMA_CANDIDATE_REF"
+}
 lima_compose() {
   printf 'compose %s %s\n' "$1" "${*:2}" >> "$LIMA_ROLLOUT_LOG"
   if [[ "${*:2}" == 'ps --status running -q teagramd' ]]; then
@@ -1431,11 +1435,16 @@ else
 fi
 
 CANDIDATE_HEALTH_LOG="$TMP_DIR/candidate-health-rollback.log"
+LEGACY_PREVIOUS_REF=ghcr.io/teagramhq/teagram-server-demo@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+LEGACY_PREVIOUS_ID=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+LEGACY_ACTIVE_RELEASE="$TMP_DIR/active-release-candidate-health"
+printf 'teagramd %s\n' "$LEGACY_PREVIOUS_REF" > "$LEGACY_ACTIVE_RELEASE"
 if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLATION_FUNCTION" \
   LIMA_FAKE_SCRIPT_DIR="$LIMA_FAKE_SCRIPT_DIR" CLEANUP_FUNCTION="$CLEANUP_FUNCTION" \
   LIMA_ROLLOUT_LOG="$CANDIDATE_HEALTH_LOG" \
-  LIMA_ACTIVE_RELEASE_FILE="$TMP_DIR/active-release-candidate-health" \
+  LIMA_ACTIVE_RELEASE_FILE="$LEGACY_ACTIVE_RELEASE" \
   LIMA_CANDIDATE_REF="$LIMA_CANDIDATE_REF" LIMA_CANDIDATE_ID="$LIMA_CANDIDATE_ID" \
+  LIMA_PREVIOUS_REF="$LEGACY_PREVIOUS_REF" LIMA_PREVIOUS_ID="$LEGACY_PREVIOUS_ID" \
   FAIL_CANDIDATE_HEALTH=1 bash "$TMP_DIR/lima-success-regression.sh" \
     > "$TMP_DIR/candidate-health-rollback.out" 2> "$TMP_DIR/candidate-health-rollback.err"; then
   not_ok 'candidate health failure remains a failed deploy after rollback'
@@ -1446,7 +1455,7 @@ candidate_start_line=$(grep -nF 'compose '"$LIMA_CANDIDATE_REF"' up -d --no-deps
   "$CANDIDATE_HEALTH_LOG" | cut -d: -f1)
 candidate_remove_line=$(grep -nF 'compose '"$LIMA_CANDIDATE_REF"' rm -f teagramd' \
   "$CANDIDATE_HEALTH_LOG" | cut -d: -f1)
-previous_start_line=$(grep -nF 'compose previous-image up -d --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
+previous_start_line=$(grep -nF "compose $LEGACY_PREVIOUS_REF up -d --pull never --no-deps --force-recreate --wait --wait-timeout 120 teagramd" \
   "$CANDIDATE_HEALTH_LOG" | cut -d: -f1)
 mapfile -t health_lines < <(grep -nFx 'health-check' "$CANDIDATE_HEALTH_LOG" | cut -d: -f1)
 if [[ -n "$candidate_start_line" && -n "$candidate_remove_line" && -n "$previous_start_line" && ${#health_lines[@]} == 2 ]] &&
@@ -1455,11 +1464,38 @@ if [[ -n "$candidate_start_line" && -n "$candidate_remove_line" && -n "$previous
   grep -Fq 'new lima server did not pass /healthz within 60 seconds' "$TMP_DIR/candidate-health-rollback.err" &&
   grep -Fq 'lima rollout rolled back to revision=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' \
     "$TMP_DIR/candidate-health-rollback.err" &&
-  ! grep -Fq "teagramd $LIMA_CANDIDATE_REF" "$TMP_DIR/active-release-candidate-health" 2>/dev/null &&
+  grep -Fqx "teagramd $LEGACY_PREVIOUS_REF" "$LEGACY_ACTIVE_RELEASE" &&
+  grep -Fq "prune $LEGACY_PREVIOUS_ID" "$CANDIDATE_HEALTH_LOG" &&
+  ! grep -Fq 'docker pull' "$CANDIDATE_HEALTH_LOG" &&
   ! grep -Fq 'pg_restore' "$CANDIDATE_HEALTH_LOG"; then
-  ok 'failed candidate health restores the previous image and verifies edge health'
+  ok 'failed candidate health restores the cached GHCR image without pulling it and verifies edge health'
 else
-  not_ok 'failed candidate health restores the previous image and verifies edge health'
+  not_ok 'failed candidate health restores the cached GHCR image without pulling it and verifies edge health'
+fi
+
+CANDIDATE_PULL_FAILURE_LOG="$TMP_DIR/candidate-pull-failure.log"
+PULL_FAILURE_ACTIVE_RELEASE="$TMP_DIR/active-release-candidate-pull-failure"
+printf 'teagramd %s\n' "$LEGACY_PREVIOUS_REF" > "$PULL_FAILURE_ACTIVE_RELEASE"
+if ROLLOUT_FUNCTION="$ROLLOUT_FUNCTION" EGRESS_ISOLATION_FUNCTION="$EGRESS_ISOLATION_FUNCTION" \
+  LIMA_FAKE_SCRIPT_DIR="$LIMA_FAKE_SCRIPT_DIR" CLEANUP_FUNCTION="$CLEANUP_FUNCTION" \
+  LIMA_ROLLOUT_LOG="$CANDIDATE_PULL_FAILURE_LOG" \
+  LIMA_ACTIVE_RELEASE_FILE="$PULL_FAILURE_ACTIVE_RELEASE" \
+  LIMA_CANDIDATE_REF="$LIMA_CANDIDATE_REF" LIMA_CANDIDATE_ID="$LIMA_CANDIDATE_ID" \
+  LIMA_PREVIOUS_REF="$LEGACY_PREVIOUS_REF" LIMA_PREVIOUS_ID="$LEGACY_PREVIOUS_ID" \
+  FAIL_CANDIDATE_PULL=1 bash "$TMP_DIR/lima-success-regression.sh" \
+    > "$TMP_DIR/candidate-pull-failure.out" 2> "$TMP_DIR/candidate-pull-failure.err"; then
+  not_ok 'failed candidate pull leaves the cached GHCR release active without pulling it'
+else
+  if grep -Fqx 'candidate-pull aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' \
+      "$CANDIDATE_PULL_FAILURE_LOG" &&
+    grep -Fqx "teagramd $LEGACY_PREVIOUS_REF" "$PULL_FAILURE_ACTIVE_RELEASE" &&
+    ! grep -Fq "compose $LEGACY_PREVIOUS_REF stop teagramd" "$CANDIDATE_PULL_FAILURE_LOG" &&
+    ! grep -Fq "compose $LEGACY_PREVIOUS_REF up" "$CANDIDATE_PULL_FAILURE_LOG" &&
+    ! grep -Fq 'docker pull' "$CANDIDATE_PULL_FAILURE_LOG"; then
+    ok 'failed candidate pull leaves the cached GHCR release active without pulling it'
+  else
+    not_ok 'failed candidate pull leaves the cached GHCR release active without pulling it'
+  fi
 fi
 
 ROLLBACK_FAILURE_LOG="$TMP_DIR/rollback-health-failure.log"
@@ -1498,7 +1534,7 @@ else
 fi
 post_cleanup_squid_line=$(grep -nFx 'cleanup-legacy-squid' "$POST_CLEANUP_LOG" | cut -d: -f1)
 post_cleanup_record_line=$(grep -nFx 'record-success' "$POST_CLEANUP_LOG" | cut -d: -f1)
-post_cleanup_server_line=$(grep -nF 'compose previous-image up -d --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
+post_cleanup_server_line=$(grep -nF 'compose previous-image up -d --pull never --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
   "$POST_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
 post_cleanup_health_line=$(grep -nFx 'health-check' "$POST_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
 if [[ -n "$post_cleanup_squid_line" && -n "$post_cleanup_record_line" && -n "$post_cleanup_server_line" &&
@@ -1527,7 +1563,7 @@ else
 fi
 partial_cleanup_attempt_line=$(grep -nFx 'cleanup-legacy-squid' "$PARTIAL_CLEANUP_LOG" | cut -d: -f1)
 partial_squid_removed_line=$(grep -nFx 'legacy-squid-partially-removed' "$PARTIAL_CLEANUP_LOG" | cut -d: -f1)
-partial_server_line=$(grep -nF 'compose previous-image up -d --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
+partial_server_line=$(grep -nF 'compose previous-image up -d --pull never --no-deps --force-recreate --wait --wait-timeout 120 teagramd' \
   "$PARTIAL_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
 partial_health_line=$(grep -nFx 'health-check' "$PARTIAL_CLEANUP_LOG" | cut -d: -f1 | tail -n1)
 if [[ -n "$partial_cleanup_attempt_line" && -n "$partial_squid_removed_line" && -n "$partial_server_line" &&

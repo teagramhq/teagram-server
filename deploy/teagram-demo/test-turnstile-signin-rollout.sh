@@ -41,9 +41,9 @@ for signal in HUP INT TERM; do
     active_flag() { cat "$ACTIVE_FILE"; }
     demo_active_image_ref() { printf "%s@sha256:%064d\n" "$DEMO_LEGACY_IMAGE_REPOSITORY" 0; }
     run_rollout() {
-      local digest=$1
+      local image_ref=$1
       sed -n "s/^TG_TURNSTILE_SIGNIN_ENABLED=//p" "$ENV_FILE" > "$ACTIVE_FILE"
-      printf "%s\n" "$digest" >> "$ROLLBACK_LOG"
+      printf "%s\n" "$image_ref" >> "$ROLLBACK_LOG"
     }
     install_turnstile_traps
     kill -s "$6" "$BASHPID"
@@ -68,9 +68,9 @@ for signal in HUP INT TERM; do
     printf 'runtime rollback was not executed once after %s\n' "$signal" >&2
     exit 1
   }
-  expected_rollback_digest=$(printf 'sha256:%064d' 0)
-  [[ "$(cat "$rollback_log")" == "$expected_rollback_digest" ]] || {
-    printf 'runtime rollback used the wrong image digest after %s\n' "$signal" >&2
+  expected_rollback_ref=$(printf 'legacy/demo@sha256:%064d' 0)
+  [[ "$(cat "$rollback_log")" == "$expected_rollback_ref" ]] || {
+    printf 'runtime rollback used the wrong image reference after %s\n' "$signal" >&2
     exit 1
   }
   grep -Fq 'rollback=confirmed effective_flag=false' "$case_dir/stderr" || {
@@ -78,6 +78,70 @@ for signal in HUP INT TERM; do
     exit 1
   }
 done
+
+RUN_ROLLOUT_FUNCTION="$TMP_DIR/run-rollout-function.sh"
+sed -n '/^run_rollout() {$/,/^}/p' "$SCRIPT_DIR/ops/turnstile-signin-rollout.sh" > "$RUN_ROLLOUT_FUNCTION"
+LEGACY_IMAGE_REF=$(printf 'legacy/demo@sha256:%064d' 0)
+if bash -c '
+  set -Eeuo pipefail
+  source "$1"
+  REPO=/fixture
+  OPS_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  EXPECTED_REF=$2
+  EXPECTED_SHA=$OPS_SHA
+  bash() {
+    [[ "$DEPLOY_IMAGE_REF" == "$EXPECTED_REF" ]] || return 1
+    [[ "$DEPLOY_IMAGE_DIGEST" == "${EXPECTED_REF##*@}" ]] || return 1
+    [[ "$DEPLOY_SHA" == "$EXPECTED_SHA" && "$PREVIOUS_SHA" == "$EXPECTED_SHA" ]] || return 1
+    [[ "$DEMO_DEPLOY_LOCK_HELD" == 1 ]] || return 1
+    [[ "$1" == /fixture/deploy/teagram-demo/deploy-main.sh ]] || return 1
+  }
+  demo_valid_rollback_image_ref() { [[ "$1" == "$EXPECTED_REF" ]]; }
+  run_rollout "$EXPECTED_REF"
+' _ "$RUN_ROLLOUT_FUNCTION" "$LEGACY_IMAGE_REF"; then
+  printf '%s\n' 'ok: rollout forwards the pinned legacy image reference and digest'
+else
+  printf '%s\n' 'not ok: rollout forwards the pinned legacy image reference and digest' >&2
+  exit 1
+fi
+
+CANDIDATE_RESOLVER="$TMP_DIR/candidate-resolver.sh"
+sed -n '/^demo_resolve_candidate_image() {$/,/^}/p' "$SCRIPT_DIR/deploy-main.sh" > "$CANDIDATE_RESOLVER"
+CACHED_IMAGE_ID=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+if bash -c '
+  set -Eeuo pipefail
+  source "$1"
+  SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  IMAGE_DIGEST=${2##*@}
+  PREV_SHA=$SHA
+  REQUESTED_IMAGE_REF=$2
+  PREV_IMAGE_REF=$2
+  PREV_IMAGE_ID=$3
+  EXPECTED_REVISION=$4
+  CANDIDATE_IMAGE_REF=
+  CANDIDATE_IMAGE_ID=
+  CANDIDATE_IMAGE_REVISION=
+  demo_fail() { printf "%s\n" "$1" >&2; return 1; }
+  demo_valid_rollback_image_ref() { [[ "$1" == "$REQUESTED_IMAGE_REF" ]]; }
+  demo_pull_image_by_sha() { printf "%s\n" unexpected-pull >&2; return 90; }
+  docker() {
+    case "$*" in
+      *"--format {{.Id}}"*) printf "%s\n" "$PREV_IMAGE_ID" ;;
+      *"org.opencontainers.image.revision"*) printf "%s\n" "$EXPECTED_REVISION" ;;
+      *) return 2 ;;
+    esac
+  }
+  demo_resolve_candidate_image
+  [[ "$CANDIDATE_IMAGE_REF" == "$REQUESTED_IMAGE_REF" ]]
+  [[ "$CANDIDATE_IMAGE_ID" == "$PREV_IMAGE_ID" ]]
+  [[ "$CANDIDATE_IMAGE_REVISION" == "$SHA" ]]
+' _ "$CANDIDATE_RESOLVER" "$LEGACY_IMAGE_REF" "$CACHED_IMAGE_ID" \
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; then
+  printf '%s\n' 'ok: cached legacy image is reused only for a matching same-revision rollout'
+else
+  printf '%s\n' 'not ok: cached legacy image is reused only for a matching same-revision rollout' >&2
+  exit 1
+fi
 
 trap - EXIT
 rm -rf -- "$TMP_DIR"

@@ -13,11 +13,13 @@ DIGEST=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 PULLS="$TMP_DIR/pulls"
 MOCK_REVISION="$SHA"
 MOCK_REPO_DIGESTS="[\"$DEMO_IMAGE_REPOSITORY@$DIGEST\"]"
+MOCK_PULL_FAIL=0
 
 docker() {
   case "$1" in
     pull)
       printf '%s\n' "$2" >> "$PULLS"
+      [[ "$MOCK_PULL_FAIL" != 1 ]]
       ;;
     image)
       case "$4" in
@@ -93,6 +95,15 @@ if demo_pull_image_by_sha "$SHA" "$DIGEST" 2>/dev/null; then
   exit 1
 fi
 MOCK_REVISION="$SHA"
+
+MOCK_PULL_FAIL=1
+if demo_pull_image_by_sha "$SHA" "$DIGEST" 2> "$TMP_DIR/pull-failure.log"; then
+  printf '%s\n' 'image pull failure was accepted' >&2
+  exit 1
+fi
+grep -Fq "could not pull demo image for $SHA from $DEMO_IMAGE_REPOSITORY@$DIGEST" \
+  "$TMP_DIR/pull-failure.log"
+MOCK_PULL_FAIL=0
 
 MOCK_REPO_DIGESTS="[\"$DEMO_IMAGE_REPOSITORY@$DIGEST\",\"$DEMO_IMAGE_REPOSITORY@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]"
 if demo_pull_image_by_sha "$SHA" "$DIGEST" 2>/dev/null; then
