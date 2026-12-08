@@ -1981,6 +1981,8 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// This also handles containers whose later entries may return the key to
 		// an unbound pending-user state before the frame finishes.
 		var chargeUser = userID
+		// bindUser is the user the socket is registered under after this frame.
+		var bindUser = userID
 		if userID == 0 && !hold.signedIn && conn.authorizationBindingRecorded {
 			var ok bool
 			var err error
@@ -1996,6 +1998,20 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				chargeUser = userID
 			} else {
 				chargeUser = updated.userID
+				if updated.temporary && updated.userID != 0 && updated.AuthorizationKeyID() != updated.key.ID {
+					// A temporary key bound in this frame now answers for its
+					// permanent key. Adopt that identity in this frame, so the
+					// socket is registered under the permanent user, and evictable
+					// by the permanent key's logout, before its next frame.
+					failureStage = "adopt_temporary_binding"
+					if err := conn.concurrentRPCs.wait(); err != nil {
+						return err
+					}
+					conn.setKeyWithIdentity(updated)
+					conn.observeAuthorizationOwner(updated.userID)
+					authorizationKeyID = updated.AuthorizationKeyID()
+					bindUser = updated.userID
+				}
 			}
 		}
 		if !hold.charge(authorizationKeyID, chargeUser) {
@@ -2020,7 +2036,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// ponytail: resyncs on the conn's next frame, since the rebind lands
 		// inside the rpcHandle above, so a socket keeps the previous user until
 		// its next frame of any kind or the read timeout, whichever comes first.
-		if !bind(userID) {
+		if !bind(bindUser) {
 			// Past the per-user connection cap. The frame just handled was
 			// answered normally; the socket then closes on the way out, so a
 			// client that keeps opening sockets is refused the new one instead
