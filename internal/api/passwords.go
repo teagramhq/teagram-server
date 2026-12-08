@@ -213,6 +213,7 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 	}
 	if rl != nil {
 		h.recordRateLimitDenial("check_password")
+		h.logCheckPasswordRateLimited(r, pendingUserID, "account", rl.Wait)
 		return nil, FloodWaitError(int(rl.Wait / time.Second))
 	}
 
@@ -222,6 +223,11 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 		if err := h.store.RefundRateLimit(r.Ctx, pendingUserID, "check_password", accountReserve); err != nil {
 			h.log.Error("check password: refund account reserve", "err", err)
 		}
+		// An unbucketable client address is refused here as FLOOD_WAIT, not as a
+		// denial, so it is logged on this branch.
+		if wait, ok := tgerr.AsFloodWait(err); ok {
+			h.logCheckPasswordRateLimited(r, pendingUserID, "ip", wait)
+		}
 		return nil, err
 	}
 	if rl != nil {
@@ -230,12 +236,16 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 			h.log.Error("check password: refund account reserve", "err", err)
 		}
 		h.recordRateLimitDenial("check_password_ip")
+		h.logCheckPasswordRateLimited(r, pendingUserID, "ip", rl.Wait)
 		return nil, FloodWaitError(int(rl.Wait / time.Second))
 	}
 
-	userID, rpc := h.consumeAndVerify(r.Ctx, mtproto.AuthKeyIDInt64(r.AuthKeyID), proof)
+	userID, outcome, rpc := h.consumeProof(r.Ctx, mtproto.AuthKeyIDInt64(r.AuthKeyID), proof)
 	if rpc != nil {
 		// Failed proof: tokens remain consumed (no refund).
+		if outcome != "" {
+			h.logCheckPasswordRejected(r, pendingUserID, outcome)
+		}
 		return nil, rpc
 	}
 
@@ -352,26 +362,36 @@ func (h *handlers) consumeAndVerifyWithRateLimit(ctx context.Context, authKeyID 
 // fail-closed: a missing/expired challenge is SRP_ID_INVALID, a bad proof or
 // absent password is PASSWORD_HASH_INVALID.
 func (h *handlers) consumeAndVerify(ctx context.Context, authKeyID int64, proof *tg.InputCheckPasswordSRP) (int64, *tgerr.Error) {
+	userID, _, rpc := h.consumeProof(ctx, authKeyID, proof)
+	return userID, rpc
+}
+
+// consumeProof is consumeAndVerify that also names why a proof was refused. The
+// outcome is one of the rejection outcomes for a proof the client got wrong, and
+// empty for an internal storage failure or a success, so the checkPassword
+// caller logs only the refusals that are the client's own. It logs nothing
+// itself: the update-password path shares it and must not write these lines.
+func (h *handlers) consumeProof(ctx context.Context, authKeyID int64, proof *tg.InputCheckPasswordSRP) (int64, string, *tgerr.Error) {
 	pending, ok, err := h.store.ConsumeSRPChallenge(ctx, proof.SRPID, authKeyID)
 	if err != nil {
 		h.log.Error("srp verify: consume challenge", "err", err)
-		return 0, errInternal
+		return 0, "", errInternal
 	}
 	if !ok {
-		return 0, errSRPIDInvalid
+		return 0, outcomeSRPIDInvalid, errSRPIDInvalid
 	}
 	pw, ok, err := h.store.PasswordForAuthenticationByUser(ctx, pending.UserID)
 	if err != nil {
 		h.log.Error("srp verify: load password", "user_id", pending.UserID, "err", err)
-		return 0, errInternal
+		return 0, "", errInternal
 	}
 	if !ok {
-		return 0, errPasswordHashInvalid
+		return 0, outcomeNoPassword, errPasswordHashInvalid
 	}
 	if !srp.Verify(pw.Verifier, pw.Salt1, pw.Salt2, proof.A, proof.M1, pending.BPublic, pending.BSecret) {
-		return 0, errPasswordHashInvalid
+		return 0, outcomeFalseProof, errPasswordHashInvalid
 	}
-	return pending.UserID, nil
+	return pending.UserID, "", nil
 }
 
 // handleUpdatePasswordSettings serves account.updatePasswordSettings: set,
