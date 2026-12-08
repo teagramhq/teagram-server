@@ -39,10 +39,12 @@ k() {
 loki_route_check() {
   # The Loki push endpoint is reached from the k3s node. A failure needs a tailnet
   # grant from teagram-k3s to 100.95.160.70 on TCP 3100, requested from the Steward.
+  # stderr stays visible: a failed incus exec or a missing bash is not a network fault.
   if ! incus exec --mode=non-interactive "$INSTANCE" -- \
-    timeout 5 bash -c "exec 3<>/dev/tcp/$LOKI_ADDRESS/$LOKI_PORT" 2>/dev/null; then
-    fail "node $INSTANCE cannot reach $LOKI_ADDRESS:$LOKI_PORT; the tailnet grant \
-(source teagram-k3s, destination $LOKI_ADDRESS, TCP $LOKI_PORT) is required first"
+    timeout 5 bash -c "exec 3<>/dev/tcp/$LOKI_ADDRESS/$LOKI_PORT"; then
+    fail "node $INSTANCE could not open $LOKI_ADDRESS:$LOKI_PORT (error above). If the error is a \
+network failure, the tailnet grant (source teagram-k3s, destination $LOKI_ADDRESS, TCP $LOKI_PORT) \
+is required first; otherwise fix the reported error and rerun"
   fi
 }
 
@@ -98,9 +100,11 @@ YAML
     ;;
   --rollback)
     k delete namespace "$NAMESPACE" --ignore-not-found=true --wait=true --timeout=180s
-    if k get pods --namespace "$NAMESPACE" --output=name 2>/dev/null | grep --quiet .; then
-      fail "collector pods remain in $NAMESPACE"
-    fi
+    # Capture first so a listing error stops the script under set -e. Only an
+    # empty result proves the pods are gone before the buffer is removed.
+    remaining=$(k get pods --namespace "$NAMESPACE" --output=name) ||
+      fail "could not list collector pods in $NAMESPACE"
+    [[ -z "$remaining" ]] || fail "collector pods remain in $NAMESPACE"
     incus exec --mode=non-interactive "$INSTANCE" -- rm -rf --one-file-system -- "$BUFFER_DIR"
     printf 'Collector namespace and its buffer directory %s are removed. No other object was changed.\n' "$BUFFER_DIR"
     ;;

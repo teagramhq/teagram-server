@@ -579,6 +579,12 @@ other pods and namespaces are not read. It drops records whose message is
 per second, and the disk buffer is capped at 512 MiB. Overload drops teagram
 lines and never fills the node disk or uses up other projects' ingestion.
 
+Two more losses are accepted. `Skip_Long_Lines On` drops any single teagramd
+record over 32 KiB rather than splitting it. `Retry_Limit 10` discards a buffered
+chunk once a Loki outage outlasts its retries, so a long outage loses those lines.
+Neither is visible in Loki, so an empty window does not prove that nothing was
+logged. The collector reads only the single-replica pod `teagramd-<ordinal>`.
+
 The Loki is shared, so anyone with tailnet reach to `100.95.160.70:3100`, or
 access to the `grafana-finwire` Grafana, can read teagramd's phone numbers and
 client IPs for 30 days. Anyone on that network can also push forged lines with

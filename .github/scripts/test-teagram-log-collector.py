@@ -27,6 +27,7 @@ LOGIN_LINE = 'time=2026-12-08T10:00:00.000Z level=INFO msg="login code issued" p
 ORDINARY_LINE = 'time=2026-12-08T10:00:01.000Z level=INFO msg="request served" path=/apiws'
 FILTERED_LINE = "PGPASSWORD=hunter2 migration"
 OTHER_POD_LINE = "other pod line"
+RESTORE_POD_LINE = "restore pod line"
 
 failures = []
 
@@ -78,7 +79,7 @@ def static_checks():
           and "port: 3100" in manifest and "port: 53" not in manifest,
           "NetworkPolicy denies ingress and allows only the Loki egress, no DNS")
     check("HTTP_Server               off" in conf, "Fluent Bit HTTP server is off")
-    check("Path             /var/log/pods/teagram_teagramd-[0-9]*_*/teagramd/*.log" in conf,
+    check("Path             /var/log/pods/teagram_teagramd-[0-9]_*/teagramd/*.log" in conf,
           "tail reads only the teagramd main container files")
     check("Name    grep" in conf, "a grep filter is present")
     check('Exclude log msg="login code issued"' in conf, "login-code exclusion is present")
@@ -111,6 +112,7 @@ def build_pod_tree(root):
     (pods / "teagram_teagramd-0_1234abcd/teagramd").mkdir(parents=True)
     (pods / "teagram_teagramd-0_1234abcd/wait-for-database-migrations").mkdir(parents=True)
     (pods / "teagram_teagramd-identity-bootstrap-x_5678/teagramd").mkdir(parents=True)
+    (pods / "teagram_teagramd-1-restore_9999/teagramd").mkdir(parents=True)
     cri = "2026-12-08T10:00:00.000000000Z stdout F "
     (pods / "teagram_teagramd-0_1234abcd/teagramd/0.log").write_text(
         cri + LOGIN_LINE + "\n" + cri + ORDINARY_LINE + "\n", encoding="utf-8")
@@ -118,40 +120,61 @@ def build_pod_tree(root):
         cri + FILTERED_LINE + "\n", encoding="utf-8")
     (pods / "teagram_teagramd-identity-bootstrap-x_5678/teagramd/0.log").write_text(
         cri + OTHER_POD_LINE + "\n", encoding="utf-8")
+    (pods / "teagram_teagramd-1-restore_9999/teagramd/0.log").write_text(
+        cri + RESTORE_POD_LINE + "\n", encoding="utf-8")
     return pods
 
 
+def docker(*args):
+    """Run docker and raise with its stderr, so a CI failure shows the cause."""
+    result = subprocess.run(["docker", *args], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"docker {args[0]} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
 def run_fluent_bit(conf_text, pods_dir, expected_marker):
-    """Run the config in a container and return its stdout once the marker appears."""
+    """Run the config in a locked-down container and return stdout once the marker is shipped.
+
+    The config and the sample logs are baked into a derived image, because docker
+    cp cannot write into a read-only root. The container then runs with the
+    shipped securityContext: read-only root, all capabilities dropped except
+    DAC_READ_SEARCH, and tmpfs only for /tmp and the buffer directory. A missing
+    capability or a write to / fails here, not on alpha.
+    """
     name = f"teagram-log-collector-test-{time.time_ns()}"
-    with tempfile.TemporaryDirectory() as conf_dir:
-        conf_path = pathlib.Path(conf_dir)
-        (conf_path / "fluent-bit.conf").write_text(conf_text, encoding="utf-8")
-        shutil.copy(DIR / "parsers.conf", conf_path / "parsers.conf")
+    with tempfile.TemporaryDirectory() as ctx:
+        ctx_path = pathlib.Path(ctx)
+        (ctx_path / "fluent-bit.conf").write_text(conf_text, encoding="utf-8")
+        shutil.copy(DIR / "parsers.conf", ctx_path / "parsers.conf")
+        shutil.copytree(pods_dir, ctx_path / "pods")
+        (ctx_path / "Dockerfile").write_text(
+            f"FROM {IMAGE}\n"
+            "COPY fluent-bit.conf parsers.conf /fluent-bit/etc/\n"
+            "COPY pods /var/log/pods\n",
+            encoding="utf-8",
+        )
+        tag = name
         try:
-            subprocess.run(["docker", "create", "--name", name, "--entrypoint",
-                            "/fluent-bit/bin/fluent-bit", IMAGE,
-                            "-c", "/fluent-bit/etc/fluent-bit.conf"],
-                           check=True, capture_output=True)
-            subprocess.run(["docker", "cp", f"{conf_dir}/.", f"{name}:/fluent-bit/etc/"],
-                           check=True, capture_output=True)
-            subprocess.run(["docker", "cp", str(pods_dir), f"{name}:/var/log/"],
-                           check=True, capture_output=True)
-            subprocess.run(["docker", "start", name], check=True, capture_output=True)
+            docker("build", "--quiet", "--tag", tag, ctx)
+            docker("create", "--name", name,
+                   "--read-only", "--cap-drop=ALL", "--cap-add=DAC_READ_SEARCH",
+                   "--tmpfs", "/tmp", "--tmpfs", "/var/lib/teagram-log-collector",
+                   "--entrypoint", "/fluent-bit/bin/fluent-bit", tag,
+                   "-c", "/fluent-bit/etc/fluent-bit.conf")
+            docker("start", name)
             deadline = time.time() + 90
-            output = ""
             while time.time() < deadline:
-                output = subprocess.run(["docker", "logs", name], capture_output=True,
-                                        text=True).stdout
-                if expected_marker in output:
+                # Match the decoded record, not the raw stdout: JSON escapes quotes.
+                if any(expected_marker in r.get("log", "") for r in records(docker("logs", name))):
                     break
                 time.sleep(2)
             # Let the flush finish so that dropped records really are absent.
             time.sleep(6)
-            output = subprocess.run(["docker", "logs", name], capture_output=True, text=True).stdout
-            return output
+            return docker("logs", name)
         finally:
             subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+            subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
 
 
 def records(output):
@@ -193,6 +216,8 @@ def runtime_checks():
           "init container log (wait-for-database-migrations) is never read")
     check(OTHER_POD_LINE not in real_text,
           "other pods and namespaces are never read")
+    check(RESTORE_POD_LINE not in real_text,
+          "a restore pod named teagramd-<n>-restore is never read")
 
 
 def main():
