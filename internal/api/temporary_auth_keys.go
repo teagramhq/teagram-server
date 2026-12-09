@@ -105,6 +105,15 @@ func (h *handlers) handleBindTempAuthKey(c *mtproto.Conn, r *mtproto.Request) (b
 		return nil, errInternal
 	}
 	if bound {
+		// The write is committed. Record it on the connection so the frame's
+		// refresh re-reads the binding and moves the socket under the owner.
+		// The owner comes from the permanent key; if that read fails, the
+		// refresh still runs and reads the committed binding itself.
+		owner, _, err := h.store.AuthKeyByID(r.Ctx, req.PermAuthKeyID)
+		if err != nil {
+			h.log.Error("bind temporary auth key: read owner", "err", err)
+		}
+		c.RecordAuthorizationBinding(owner.UserID)
 		return &tg.BoolTrue{}, nil
 	}
 	exists, alreadyBound, err := h.store.TemporaryAuthKeyBound(r.Ctx, tempID)
