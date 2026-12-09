@@ -511,7 +511,11 @@ func TestReserveRateLimitDenialDeadlineIsRowExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = s.Close() }() //nolint:errcheck // best-effort close
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
 
 	cfg := store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
 	ctx := context.Background()
