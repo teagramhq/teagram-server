@@ -19,6 +19,7 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
+	"github.com/teagramhq/teagram-server/internal/config"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	tsrp "github.com/teagramhq/teagram-server/internal/srp"
@@ -443,6 +444,56 @@ func TestCheckPasswordLogsFalseProofWithoutSecrets(t *testing.T) {
 	requireLineCount(t, lines, 1)
 	requireContains(t, lines[0], "outcome=false_proof", "user_id="+strconv.FormatInt(fx.user.ID, 10), "listener=tailnet")
 	assertNoSecretMaterial(t, logs.String(), withProofSecrets(fx.secrets, proof))
+}
+
+// TestCheckPasswordProductionLimitLogsFiveFalseProofsThenRateLimited runs the
+// threat model's example at the production limits: five wrong proofs, each
+// against a fresh challenge, then a sixth attempt the account limiter denies.
+// Every outcome is logged, and no proof or stored secret reaches the log.
+func TestCheckPasswordProductionLimitLogsFiveFalseProofsThenRateLimited(t *testing.T) {
+	t.Parallel()
+	fx := newRejectLogFixture(t, "+15551298110", 10)
+	var logs strings.Builder
+	h := rejectLogHandler(fx.store, &logs)
+	limits := config.DefaultRateLimits()
+	h.rateLimitCheckPassword = limits.CheckPassword
+	h.rateLimitCheckPasswordIP = limits.CheckPasswordIP
+
+	secrets := maps.Clone(fx.secrets)
+	addr := netip.MustParseAddr("192.0.2.110")
+	const attempts = 6
+	for i := range attempts {
+		challenge := issueRejectLogChallenge(t, h, fx)
+		proof := wrongPasswordProof(t, challenge)
+		n := strconv.Itoa(i + 1)
+		secrets["A"+n] = proof.A
+		secrets["M1-"+n] = proof.M1
+
+		err := checkPasswordCall(t, h, &mtproto.Request{
+			Ctx: context.Background(), AuthKeyID: fx.authKeyID, ClientAddr: addr,
+			RateLimitListener: store.RateLimitListenerPublic,
+		}, proof)
+		if i < attempts-1 {
+			if !tgerr.Is(err, "PASSWORD_HASH_INVALID") {
+				t.Fatalf("attempt %d = %v, want PASSWORD_HASH_INVALID", i+1, err)
+			}
+			continue
+		}
+		if _, ok := tgerr.AsFloodWait(err); !ok {
+			t.Fatalf("attempt %d = %v, want FLOOD_WAIT", i+1, err)
+		}
+	}
+
+	lines := rejectLines(logs.String())
+	requireLineCount(t, lines, attempts)
+	for _, line := range lines[:attempts-1] {
+		requireContains(t, line, "outcome=false_proof", "listener=public")
+	}
+	requireContains(t, lines[attempts-1], "outcome=rate_limited", "limiter=account", "suppressed=0")
+	if secs := waitSecondsOf(t, lines[attempts-1]); secs < 1 || secs > int(limits.CheckPassword.Window/time.Second) {
+		t.Fatalf("wait_seconds=%d, want within the production window", secs)
+	}
+	assertNoSecretMaterial(t, logs.String(), secrets)
 }
 
 func TestCheckPasswordLogsNoPasswordRowWithoutSecrets(t *testing.T) {
