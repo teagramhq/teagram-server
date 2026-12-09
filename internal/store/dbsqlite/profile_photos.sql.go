@@ -67,6 +67,23 @@ func (q *Queries) CountUserPhotos(ctx context.Context, userID int64) (int64, err
 	return entries, err
 }
 
+const deleteExpiredProfilePhotoDeleteOperations = `-- name: DeleteExpiredProfilePhotoDeleteOperations :execrows
+DELETE FROM profile_delete_operation
+WHERE user_id = ?1
+  AND created_at < sqlite_now_unix_micros() - 7776000000000;
+`
+
+// ExpiredProfilePhotoDeleteOperations bounds the dedup table by the accepted
+// 90-day request-replay retention. Older retries are fresh self-only clears.
+// The per-owner primary-key prefix scopes this cleanup to one owner's rows.
+func (q *Queries) DeleteExpiredProfilePhotoDeleteOperations(ctx context.Context, userID int64) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteExpiredProfilePhotoDeleteOperations, userID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteUserPhotosByIDs = `-- name: DeleteUserPhotosByIDs :many
 DELETE FROM user_photos
 WHERE user_id = ?1 AND file_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
@@ -447,6 +464,38 @@ func (q *Queries) ProfileFileForOwner(ctx context.Context, arg ProfileFileForOwn
 		&i.Date,
 	)
 	return i, err
+}
+
+const profilePhotoDeleteOperation = `-- name: ProfilePhotoDeleteOperation :one
+SELECT 1
+FROM profile_delete_operation
+WHERE user_id = ?1
+  AND auth_key_id = ?2
+  AND session_id = ?3
+  AND msg_id = ?4
+  AND created_at >= sqlite_now_unix_micros() - 7776000000000;
+`
+
+type ProfilePhotoDeleteOperationParams struct {
+	UserID    int64
+	AuthKeyID int64
+	SessionID int64
+	MsgID     int64
+}
+
+// ProfilePhotoDeleteOperation is the durable idempotency lookup for clearing the
+// current avatar. The tuple is copied only from the authenticated MTProto
+// request. A found row means the resolved target must not be looked up again.
+func (q *Queries) ProfilePhotoDeleteOperation(ctx context.Context, arg ProfilePhotoDeleteOperationParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, profilePhotoDeleteOperation,
+		arg.UserID,
+		arg.AuthKeyID,
+		arg.SessionID,
+		arg.MsgID,
+	)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const profileUploadReceipt = `

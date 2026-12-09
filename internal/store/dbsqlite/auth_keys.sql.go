@@ -11,6 +11,61 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const authKeyByID = `-- name: AuthKeyByID :one
+SELECT ak.id, ak.key_value, ak.user_id, ak.created_at, ak.last_seen_at, ak.ever_bound_at,
+       ak.pending_user_id,
+       ak.pending_started_at,
+       max(0, COALESCE(
+           ak.pending_started_at + ?1
+               - sqlite_now_unix_micros(),
+           0
+       )) AS pending_remaining_micros,
+       u.login_mode,
+       (up.user_id IS NOT NULL) AS has_password
+FROM auth_keys ak
+LEFT JOIN users u ON u.id = ak.user_id
+LEFT JOIN user_passwords up ON up.user_id = ak.user_id
+WHERE ak.id = ?2;
+`
+
+type AuthKeyByIDParams struct {
+	PendingLifetimeMicros int64
+	ID                    int64
+}
+
+type AuthKeyByIDRow struct {
+	ID                     int64
+	KeyValue               []byte
+	UserID                 *int64
+	CreatedAt              pgtype.Timestamptz
+	LastSeenAt             pgtype.Timestamptz
+	EverBoundAt            pgtype.Timestamptz
+	PendingUserID          *int64
+	PendingStartedAt       pgtype.Timestamptz
+	PendingRemainingMicros int64
+	LoginMode              *string
+	HasPassword            interface{}
+}
+
+func (q *Queries) AuthKeyByID(ctx context.Context, arg AuthKeyByIDParams) (AuthKeyByIDRow, error) {
+	row := q.db.QueryRowContext(ctx, authKeyByID, arg.PendingLifetimeMicros, arg.ID)
+	var i AuthKeyByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.KeyValue,
+		&i.UserID,
+		&i.CreatedAt,
+		&i.LastSeenAt,
+		&i.EverBoundAt,
+		&i.PendingUserID,
+		&i.PendingStartedAt,
+		&i.PendingRemainingMicros,
+		&i.LoginMode,
+		&i.HasPassword,
+	)
+	return i, err
+}
+
 const authKeysByUser = `-- name: AuthKeysByUser :many
 SELECT * FROM auth_keys WHERE user_id = ?1;
 
@@ -122,6 +177,38 @@ func (q *Queries) BindAuthKeyUserWithMetadata(ctx context.Context, arg BindAuthK
 		arg.AppVersion,
 		arg.Ip,
 		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const clearExpiredPendingUser = `-- name: ClearExpiredPendingUser :execrows
+UPDATE auth_keys
+SET pending_user_id = NULL, pending_started_at = NULL
+WHERE id = ?1
+  AND pending_user_id = ?2
+  AND pending_started_at IS ?3
+  AND (
+      pending_started_at IS NULL
+      OR pending_started_at + ?4 <= sqlite_now_unix_micros()
+  );
+`
+
+type ClearExpiredPendingUserParams struct {
+	ID             int64
+	UserID         *int64
+	StartedAt      pgtype.Timestamptz
+	LifetimeMicros int64
+}
+
+func (q *Queries) ClearExpiredPendingUser(ctx context.Context, arg ClearExpiredPendingUserParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, clearExpiredPendingUser,
+		arg.ID,
+		arg.UserID,
+		arg.StartedAt,
+		arg.LifetimeMicros,
 	)
 	if err != nil {
 		return 0, err
@@ -284,6 +371,80 @@ func (q *Queries) LockUnboundAuthKey(ctx context.Context, id int64) (int64, erro
 	return id_2, err
 }
 
+const pendingLoginByID = `-- name: PendingLoginByID :one
+SELECT pending_user_id, pending_started_at,
+       COALESCE(
+           pending_started_at + ?1 > sqlite_now_unix_micros(),
+           false
+       ) AS active
+FROM auth_keys
+WHERE id = ?2 AND pending_user_id IS NOT NULL;
+`
+
+type PendingLoginByIDParams struct {
+	LifetimeMicros int64
+	ID             int64
+}
+
+type PendingLoginByIDRow struct {
+	PendingUserID    *int64
+	PendingStartedAt pgtype.Timestamptz
+	Active           interface{}
+}
+
+func (q *Queries) PendingLoginByID(ctx context.Context, arg PendingLoginByIDParams) (PendingLoginByIDRow, error) {
+	row := q.db.QueryRowContext(ctx, pendingLoginByID, arg.LifetimeMicros, arg.ID)
+	var i PendingLoginByIDRow
+	err := row.Scan(&i.PendingUserID, &i.PendingStartedAt, &i.Active)
+	return i, err
+}
+
+const promotePendingUser = `-- name: PromotePendingUser :execrows
+UPDATE auth_keys
+SET user_id = ?1, ever_bound_at = COALESCE(ever_bound_at, sqlite_now_unix_micros()),
+    pending_user_id = NULL, pending_started_at = NULL,
+    device_model = ?2, platform = ?3,
+    system_version = ?4, api_id = ?5,
+    app_version = ?6, ip = ?7
+WHERE id = ?8
+  AND pending_user_id = ?1
+  AND pending_started_at = ?9
+  AND pending_started_at IS NOT NULL
+  AND pending_started_at + ?10 > sqlite_now_unix_micros();
+`
+
+type PromotePendingUserParams struct {
+	UserID         *int64
+	DeviceModel    *string
+	Platform       *string
+	SystemVersion  *string
+	ApiID          *int32
+	AppVersion     *string
+	Ip             *string
+	ID             int64
+	StartedAt      pgtype.Timestamptz
+	LifetimeMicros int64
+}
+
+func (q *Queries) PromotePendingUser(ctx context.Context, arg PromotePendingUserParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, promotePendingUser,
+		arg.UserID,
+		arg.DeviceModel,
+		arg.Platform,
+		arg.SystemVersion,
+		arg.ApiID,
+		arg.AppVersion,
+		arg.Ip,
+		arg.ID,
+		arg.StartedAt,
+		arg.LifetimeMicros,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const resetAuthorization = `-- name: ResetAuthorization :execrows
 UPDATE auth_keys
 SET user_id = NULL, pending_user_id = NULL, pending_started_at = NULL,
@@ -371,6 +532,35 @@ func (q *Queries) SetAuthorizationTTLDays(ctx context.Context, arg SetAuthorizat
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const setPendingUser = `-- name: SetPendingUser :one
+UPDATE auth_keys
+SET user_id = NULL, pending_user_id = ?1, pending_started_at = sqlite_now_unix_micros(),
+    device_model = NULL, platform = NULL, system_version = NULL,
+    api_id = NULL, app_version = NULL, ip = NULL
+WHERE id = ?2
+RETURNING pending_started_at,
+       max(0, pending_started_at + ?3
+           - sqlite_now_unix_micros()) AS pending_remaining_micros;
+`
+
+type SetPendingUserParams struct {
+	UserID         *int64
+	ID             int64
+	LifetimeMicros int64
+}
+
+type SetPendingUserRow struct {
+	PendingStartedAt       pgtype.Timestamptz
+	PendingRemainingMicros int64
+}
+
+func (q *Queries) SetPendingUser(ctx context.Context, arg SetPendingUserParams) (SetPendingUserRow, error) {
+	row := q.WriteQueryRowContext(ctx, setPendingUser, arg.UserID, arg.ID, arg.LifetimeMicros)
+	var i SetPendingUserRow
+	err := row.Scan(&i.PendingStartedAt, &i.PendingRemainingMicros)
+	return i, err
 }
 
 const touchAuthKey = `-- name: TouchAuthKey :exec

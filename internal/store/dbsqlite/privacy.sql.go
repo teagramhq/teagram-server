@@ -20,6 +20,132 @@ func (q *Queries) DeleteLastSeenPrivacyRuleUsers(ctx context.Context, ownerID in
 	return err
 }
 
+const evaluateLastSeenPrivacyForViewer = `-- name: EvaluateLastSeenPrivacyForViewer :many
+WITH requested AS (
+    SELECT CAST(value AS INTEGER) AS owner_id
+    FROM json_each(?2)
+)
+SELECT requested.owner_id AS owner_id,
+       COALESCE(owner_rule.base_rule, 'everybody') AS owner_base_rule,
+       EXISTS (
+           SELECT 1 FROM blocked_users bu
+           WHERE bu.blocker_id = requested.owner_id
+             AND bu.blocked_id = ?1
+       ) AS owner_blocked,
+       EXISTS (
+           SELECT 1 FROM user_privacy_rule_users pru
+           WHERE pru.owner_id = requested.owner_id
+             AND pru.privacy_key = 'status_timestamp'
+             AND pru.user_id = ?1
+             AND pru.entry_type = 'disallow'
+       ) AS owner_disallowed,
+       EXISTS (
+           SELECT 1 FROM user_privacy_rule_users pru
+           WHERE pru.owner_id = requested.owner_id
+             AND pru.privacy_key = 'status_timestamp'
+             AND pru.user_id = ?1
+             AND pru.entry_type = 'allow'
+       ) AS owner_allowed,
+       EXISTS (
+           SELECT 1 FROM user_contacts uc
+           WHERE uc.owner_id = requested.owner_id
+             AND uc.contact_id = ?1
+       ) AS owner_contact,
+       COALESCE((
+           EXISTS (
+               SELECT 1 FROM blocked_users bu
+               WHERE bu.blocker_id = ?1
+                 AND bu.blocked_id = requested.owner_id
+           )
+           OR EXISTS (
+               SELECT 1 FROM user_privacy_rules viewer_rule
+               WHERE viewer_rule.owner_id = ?1
+                 AND viewer_rule.privacy_key = 'status_timestamp'
+                 AND (
+                     EXISTS (
+                         SELECT 1 FROM user_privacy_rule_users pru
+                         WHERE pru.owner_id = ?1
+                           AND pru.privacy_key = 'status_timestamp'
+                           AND pru.user_id = requested.owner_id
+                           AND pru.entry_type = 'disallow'
+                     )
+                     OR (
+                         NOT EXISTS (
+                             SELECT 1 FROM user_privacy_rule_users pru
+                             WHERE pru.owner_id = ?1
+                               AND pru.privacy_key = 'status_timestamp'
+                               AND pru.user_id = requested.owner_id
+                               AND pru.entry_type = 'allow'
+                         )
+                         AND (
+                             viewer_rule.base_rule = 'nobody'
+                             OR (
+                                 viewer_rule.base_rule = 'contacts'
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM user_contacts uc
+                                     WHERE uc.owner_id = ?1
+                                       AND uc.contact_id = requested.owner_id
+                                 )
+                             )
+                         )
+                     )
+                 )
+           )
+       ), false) AS viewer_hides_from_owner
+FROM requested
+JOIN users owner_user ON owner_user.id = requested.owner_id
+JOIN users viewer_user ON viewer_user.id = ?1
+LEFT JOIN user_privacy_rules owner_rule
+  ON owner_rule.owner_id = owner_user.id
+ AND owner_rule.privacy_key = 'status_timestamp';
+`
+
+type EvaluateLastSeenPrivacyForViewerParams struct {
+	ViewerID int64
+	OwnerIds []int64
+}
+
+type EvaluateLastSeenPrivacyForViewerRow struct {
+	OwnerID              int64
+	OwnerBaseRule        string
+	OwnerBlocked         bool
+	OwnerDisallowed      bool
+	OwnerAllowed         bool
+	OwnerContact         bool
+	ViewerHidesFromOwner bool
+}
+
+// Resolve every owner's status visibility to one viewer in a single query.
+// A direct join can scan all users for large batches; make each selected owner
+// drive its primary-key lookup while preserving the missing-owner check.
+func (q *Queries) EvaluateLastSeenPrivacyForViewer(ctx context.Context, arg EvaluateLastSeenPrivacyForViewerParams) ([]EvaluateLastSeenPrivacyForViewerRow, error) {
+	rows, err := q.db.QueryContext(ctx, evaluateLastSeenPrivacyForViewer, arg.ViewerID, arg.OwnerIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EvaluateLastSeenPrivacyForViewerRow
+	for rows.Next() {
+		var i EvaluateLastSeenPrivacyForViewerRow
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.OwnerBaseRule,
+			&i.OwnerBlocked,
+			&i.OwnerDisallowed,
+			&i.OwnerAllowed,
+			&i.OwnerContact,
+			&i.ViewerHidesFromOwner,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getLastSeenPrivacyRule = `-- name: GetLastSeenPrivacyRule :one
 SELECT base_rule
 FROM user_privacy_rules

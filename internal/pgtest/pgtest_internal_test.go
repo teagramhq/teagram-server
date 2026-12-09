@@ -50,6 +50,33 @@ func TestSkipSQLiteDoesNotRequireManifestEntryForPostgres(t *testing.T) {
 	SkipSQLite(t, "helper-level PostgreSQL behavior")
 }
 
+func TestSkipSQLiteParitySkipsOnlySQLiteMode(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		t.Setenv(dialectEnv, sqliteDialect)
+		var skipped, continued bool
+		t.Run("comparison", func(t *testing.T) {
+			defer func() { skipped = t.Skipped() }()
+			SkipSQLiteParity(t)
+			continued = true
+		})
+		if !skipped || continued {
+			t.Fatalf("SQLite parity comparison skipped=%v continued=%v, want skipped and not continued", skipped, continued)
+		}
+	})
+
+	t.Run("postgres", func(t *testing.T) {
+		t.Setenv(dialectEnv, postgresDialect)
+		var continued bool
+		t.Run("comparison", func(t *testing.T) {
+			SkipSQLiteParity(t)
+			continued = true
+		})
+		if !continued {
+			t.Fatal("Postgres parity comparison was skipped")
+		}
+	})
+}
+
 func TestContainerOptionsUseConfiguredContainerName(t *testing.T) {
 	SkipSQLite(t, "inspects the reusable Postgres container configuration")
 	const configuredName = "tg-test-pg-e2e"

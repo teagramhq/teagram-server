@@ -317,6 +317,8 @@ func (q *Queries) SetUser(ctx context.Context, arg SetUserParams) (int64, error)
 		"WriteQueryContext(context.Context, string, ...interface{}) (*sqlite.Rows, error)",
 		"WriteQueryRowContext(context.Context, string, ...interface{}) *sqlite.Row",
 		"func (q *Queries) ReadQueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row",
+		"func (q *Queries) QueryContext(ctx context.Context, query string, args ...interface{}) (*sqlite.Rows, error)",
+		"func (q *Queries) QueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row",
 		"func (q *Queries) WriteQueryContext(ctx context.Context, query string, args ...interface{}) (*sqlite.Rows, error)",
 		"func (q *Queries) WriteQueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row",
 		"return q.db.WriteQueryContext(ctx, query, args...)",
