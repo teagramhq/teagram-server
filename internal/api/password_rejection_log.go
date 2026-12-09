@@ -60,22 +60,46 @@ type rejectLogExpiry struct {
 }
 
 // rejectLog decides which rate-limited auth.checkPassword denials write a line.
-// A window is identified by its exact deadline, so every denial of one limiter
-// window shares one decision, however late it reaches admission. Its mutex is a
-// leaf: it is taken alone and never held across a store call or a log write, so
-// it has no lock order against any other lock. The zero value is ready to use.
+// Decisions use only database-issued deadlines and the configured window, never
+// this process's clock, so a clock offset between replicas and the database
+// cannot hide a line. Its mutex is a leaf: it is taken alone and never held
+// across a store call or a log write, so it has no lock order against any other
+// lock. The zero value is ready to use.
 type rejectLog struct {
 	mu      sync.Mutex
 	windows map[rejectLogKey]rejectLogWindow
 	expiry  []rejectLogExpiry
 }
 
-// admit reports whether a denial for the window ending at until writes a line.
-// A denial for the window the key's last line reported, or for an earlier one,
-// is counted and not written. A denial for a later window writes, returns how
-// many denials were counted since the last line, which this line carries, and
-// makes until the key's window. now only drives expiry, never the decision.
-func (l *rejectLog) admit(key rejectLogKey, now, until time.Time) (int64, bool) {
+// rejectLogs holds one rejectLog per store. Every listener's handler shares the
+// one store, so a denial of an account window reaches the same line and the same
+// count on whichever listener it arrived on. Keying by store keeps separate
+// stores, as in tests, from sharing a log. The registry mutex is a leaf: it is
+// taken alone, only to look up or add an entry.
+var (
+	rejectLogsMu sync.Mutex
+	rejectLogs   = map[*store.Store]*rejectLog{}
+)
+
+func rejectLogFor(s *store.Store) *rejectLog {
+	rejectLogsMu.Lock()
+	defer rejectLogsMu.Unlock()
+	l, ok := rejectLogs[s]
+	if !ok {
+		l = &rejectLog{}
+		rejectLogs[s] = l
+	}
+	return l
+}
+
+// admit reports whether a denial writes a line. The denial belongs to the window
+// ending at until, which opened at until - window. It is counted and not written
+// when that window is the one the key's last line reported, or an earlier one,
+// or when it opened before the reported window ended, which is an overlapping
+// bucket of the same user and limiter. Otherwise it writes, returns how many
+// denials were counted since the last line, which this line carries, and makes
+// until the key's window. now only drives expiry, never the decision.
+func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Duration) (int64, bool) {
 	if until.IsZero() {
 		// A denial with no deadline names no window, so there is nothing to
 		// suppress it against. It is written every time and keeps no bucket.
@@ -85,7 +109,7 @@ func (l *rejectLog) admit(key rejectLogKey, now, until time.Time) (int64, bool) 
 	defer l.mu.Unlock()
 	l.expireLocked(now)
 	w, seen := l.windows[key]
-	if seen && !until.After(w.until) {
+	if seen && (!until.After(w.until) || until.Add(-window).Before(w.until)) {
 		w.suppressed++
 		l.windows[key] = w
 		return 0, false
@@ -136,11 +160,12 @@ func (h *handlers) logCheckPasswordRejected(r *mtproto.Request, userID int64, ou
 }
 
 // logCheckPasswordRateLimited writes the rate-limited line unless the same user
-// and limiter already have a line for this denial window. until is the exact end
-// of the window that denied the request. The suppressed count rides on the next
-// line written for that key.
-func (h *handlers) logCheckPasswordRateLimited(r *mtproto.Request, userID int64, limiter rejectLimiter, until time.Time, wait time.Duration) {
-	suppressed, ok := h.checkPasswordRejects.admit(rejectLogKey{userID: userID, limiter: limiter}, time.Now(), until)
+// and limiter already have a line for this denial window or an overlapping one.
+// until is the exact end of the window that denied the request, and window is
+// that limiter's configured length. The suppressed count rides on the next line
+// written for that key.
+func (h *handlers) logCheckPasswordRateLimited(r *mtproto.Request, userID int64, limiter rejectLimiter, until time.Time, window, wait time.Duration) {
+	suppressed, ok := rejectLogFor(h.store).admit(rejectLogKey{userID: userID, limiter: limiter}, time.Now(), until, window)
 	if !ok {
 		return
 	}

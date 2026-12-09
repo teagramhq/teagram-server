@@ -213,7 +213,7 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 	}
 	if rl != nil {
 		h.recordRateLimitDenial("check_password")
-		h.logCheckPasswordRateLimited(r, pendingUserID, rejectLimiterAccount, rl.Deadline, rl.Wait)
+		h.logCheckPasswordRateLimited(r, pendingUserID, rejectLimiterAccount, rl.Deadline, h.rateLimitCheckPassword.Window, rl.Wait)
 		return nil, FloodWaitError(int(rl.Wait / time.Second))
 	}
 
@@ -231,7 +231,7 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 			// then shares one deadline, as store-backed denials do.
 			window := h.rateLimitCheckPasswordIP.Window
 			until := time.Now().Truncate(window).Add(window)
-			h.logCheckPasswordRateLimited(r, pendingUserID, rejectLimiterIP, until, wait)
+			h.logCheckPasswordRateLimited(r, pendingUserID, rejectLimiterIP, until, window, wait)
 		}
 		return nil, err
 	}
@@ -241,7 +241,7 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 			h.log.Error("check password: refund account reserve", "err", err)
 		}
 		h.recordRateLimitDenial("check_password_ip")
-		h.logCheckPasswordRateLimited(r, pendingUserID, rejectLimiterIP, rl.Deadline, rl.Wait)
+		h.logCheckPasswordRateLimited(r, pendingUserID, rejectLimiterIP, rl.Deadline, h.rateLimitCheckPasswordIP.Window, rl.Wait)
 		return nil, FloodWaitError(int(rl.Wait / time.Second))
 	}
 

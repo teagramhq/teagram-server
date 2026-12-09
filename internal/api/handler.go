@@ -64,9 +64,6 @@ type handlers struct {
 	getDialogsBeforeLoadChatsHook func()
 	// logLoginCodes gates the one log call that carries credential material.
 	logLoginCodes bool
-	// checkPasswordRejects decides which rate-limited auth.checkPassword denials
-	// write a line. Its zero value is ready to use.
-	checkPasswordRejects rejectLog
 	// maxFileBytes is the per-file upload cap the save handlers enforce.
 	maxFileBytes int64
 	// uploadGrantTTL bounds how long an unconsumed uploadMedia grant is valid.

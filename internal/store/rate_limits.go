@@ -357,14 +357,45 @@ func (s *Store) ReserveRateLimit(ctx context.Context, subjectID int64, surface s
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, fmt.Errorf("reserve rate limit: %w", err)
 	}
+	return s.reserveDeniedTx(ctx, subjectID, surface, cfg)
+}
 
-	// Test hook: fires after INSERT denial, before GET.
+// reserveDeniedTx decides a reservation that the attempt outside a transaction
+// denied, and reads the denying window's deadline in the same transaction. The
+// denied INSERT ... ON CONFLICT keeps the counter row locked until commit, so the
+// expiry read sees the row version the denial was decided on, not a window that
+// reopened between the two statements. A window that closed in the meantime is
+// admitted here, with its own reservation.
+func (s *Store) reserveDeniedTx(ctx context.Context, subjectID int64, surface string, cfg RateLimitConfig) (*RateLimitReservation, *RateLimitResult, error) {
+	tx, err := s.beginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin reserve rate limit: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
+	q := s.queriesForTx(tx)
+
+	row, err := q.TryConsumeRateLimit(ctx, db.TryConsumeRateLimitParams{
+		SubjectID:  subjectID,
+		Surface:    surface,
+		Column3:    pgtype.Interval{Microseconds: cfg.Window.Microseconds(), Valid: true},
+		TokenCount: int32(cfg.Limit), //nolint:gosec // rate limits are small positive ints
+	})
+	if err == nil {
+		if err := tx.Commit(ctx); err != nil {
+			return nil, nil, fmt.Errorf("commit reserve rate limit: %w", err)
+		}
+		return &RateLimitReservation{WindowStart: row.WindowStart.Time}, nil, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, fmt.Errorf("reserve rate limit: %w", err)
+	}
+
+	// Test hook: fires after the denied INSERT, before the expiry read.
 	if s.deniedHook != nil {
 		s.deniedHook()
 	}
 
-	// Denied — read expires_at in a fresh snapshot.
-	expiresAt, err := s.q.GetRateLimitExpiresAt(ctx, db.GetRateLimitExpiresAtParams{
+	expiresAt, err := q.GetRateLimitExpiresAt(ctx, db.GetRateLimitExpiresAtParams{
 		SubjectID: subjectID,
 		Surface:   surface,
 	})
@@ -375,7 +406,9 @@ func (s *Store) ReserveRateLimit(ctx context.Context, subjectID int64, surface s
 		}
 		return nil, nil, fmt.Errorf("get rate limit: %w", err)
 	}
-
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, fmt.Errorf("commit reserve rate limit denial: %w", err)
+	}
 	return nil, &RateLimitResult{Wait: waitUntil(s.now(), expiresAt.Time), Deadline: expiresAt.Time}, nil
 }
 

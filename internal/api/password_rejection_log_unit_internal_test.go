@@ -1,0 +1,260 @@
+package api
+
+import (
+	"testing"
+	"time"
+)
+
+func TestRejectLogAdmitWritesOncePerWindowAndCarriesCount(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	key := rejectLogKey{userID: 7, limiter: rejectLimiterAccount}
+	t0 := time.Unix(1000, 0)
+	const window = 10 * time.Second
+	until := t0.Add(window)
+
+	if n, ok := l.admit(key, t0, until, window); !ok || n != 0 {
+		t.Fatalf("first denial = (%d, %v), want (0, true)", n, ok)
+	}
+	for i := range 4 {
+		if _, ok := l.admit(key, t0.Add(time.Duration(i+1)*time.Second), until, window); ok {
+			t.Fatalf("denial %d of the window wrote a line", i+1)
+		}
+	}
+	// A denial of the same window that reaches admission after its deadline is
+	// still a repeat of that window.
+	if _, ok := l.admit(key, until.Add(time.Second), until, window); ok {
+		t.Fatal("late denial of the same window wrote a line")
+	}
+	n, ok := l.admit(key, until.Add(time.Second), until.Add(window), window)
+	if !ok || n != 5 {
+		t.Fatalf("first denial of the next window = (%d, %v), want (5, true)", n, ok)
+	}
+}
+
+// TestRejectLogLateDenialsOfOneWindowShareOneLine covers denials of one limiter
+// window that were issued before its deadline but reach admission after it.
+// Each one used to compare the local clock with the deadline and write its own
+// line.
+func TestRejectLogLateDenialsOfOneWindowShareOneLine(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	key := rejectLogKey{userID: 7, limiter: rejectLimiterAccount}
+	t0 := time.Unix(1000, 0)
+	const window = 10 * time.Second
+	deadline := t0.Add(window)
+
+	if _, ok := l.admit(key, t0, deadline, window); !ok {
+		t.Fatal("first denial did not write")
+	}
+	late := deadline.Add(300 * time.Millisecond)
+	for i := range 3 {
+		if _, ok := l.admit(key, late, deadline, window); ok {
+			t.Fatalf("late denial %d of the window wrote its own line", i+1)
+		}
+	}
+}
+
+// TestRejectLogEarlierWindowDenialIsCountedNotWritten checks that a denial for an
+// earlier window arriving after a later window's line is counted into that line,
+// and does not reopen the earlier window.
+func TestRejectLogEarlierWindowDenialIsCountedNotWritten(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	key := rejectLogKey{userID: 7, limiter: rejectLimiterAccount}
+	t0 := time.Unix(1000, 0)
+	const window = 10 * time.Second
+	d1 := t0.Add(window)
+	d2 := d1.Add(window)
+
+	if _, ok := l.admit(key, t0, d2, window); !ok {
+		t.Fatal("later window's first denial did not write")
+	}
+	if _, ok := l.admit(key, t0, d1, window); ok {
+		t.Fatal("earlier window's late denial wrote a line")
+	}
+	if _, ok := l.admit(key, t0, d2, window); ok {
+		t.Fatal("repeat of the later window wrote a line")
+	}
+	n, ok := l.admit(key, d2, d2.Add(window), window)
+	if !ok || n != 2 {
+		t.Fatalf("next window after the counted denials = (%d, %v), want (2, true)", n, ok)
+	}
+}
+
+// TestRejectLogWindowBoundaryIsExact pins the boundary at the window's start. A
+// denial whose window opened one nanosecond before the reported window ended is
+// an overlapping bucket and is counted. A window that opens exactly when the
+// reported one ends is the next window, and its first denial must write.
+func TestRejectLogWindowBoundaryIsExact(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	key := rejectLogKey{userID: 9, limiter: rejectLimiterIP}
+	t0 := time.Unix(2000, 0)
+	const window = 9300 * time.Millisecond
+	deadline := t0.Add(window)
+
+	if _, ok := l.admit(key, t0, deadline, window); !ok {
+		t.Fatal("first denial did not write")
+	}
+	if _, ok := l.admit(key, t0, deadline, window); ok {
+		t.Fatal("denial with the same deadline wrote a line")
+	}
+	if _, ok := l.admit(key, t0, deadline.Add(window-time.Nanosecond), window); ok {
+		t.Fatal("overlapping bucket one nanosecond before the window end wrote a line")
+	}
+	n, ok := l.admit(key, deadline, deadline.Add(window), window)
+	if !ok || n != 2 {
+		t.Fatalf("window opening at the reported end = (%d, %v), want (2, true)", n, ok)
+	}
+}
+
+// TestRejectLogOverlappingBucketsShareOneLine covers one user's IP denials from
+// several client-address buckets. Each bucket has its own deadline, so the
+// buckets overlap and each would have written its own line. One line per
+// overlapping stretch is written, and the counts from the others ride on it.
+func TestRejectLogOverlappingBucketsShareOneLine(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	key := rejectLogKey{userID: 7, limiter: rejectLimiterIP}
+	t0 := time.Unix(1000, 0)
+	const window = 10 * time.Second
+
+	if n, ok := l.admit(key, t0, t0.Add(window), window); !ok || n != 0 {
+		t.Fatalf("first bucket = (%d, %v), want (0, true)", n, ok)
+	}
+	// Two more buckets opened inside the first one's window.
+	for i := range 2 {
+		start := t0.Add(time.Duration(i+1) * time.Second)
+		if _, ok := l.admit(key, start, start.Add(window), window); ok {
+			t.Fatalf("overlapping bucket %d wrote its own line", i+1)
+		}
+	}
+	// The window that opens when the first one ends is the next line, and it
+	// carries the two counted denials.
+	n, ok := l.admit(key, t0.Add(window), t0.Add(2*window), window)
+	if !ok || n != 2 {
+		t.Fatalf("window after the overlap = (%d, %v), want (2, true)", n, ok)
+	}
+}
+
+func TestRejectLogKeysAreIndependent(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	t0 := time.Unix(1000, 0)
+	const window = time.Minute
+	until := t0.Add(window)
+	if _, ok := l.admit(rejectLogKey{userID: 7, limiter: rejectLimiterAccount}, t0, until, window); !ok {
+		t.Fatal("account denial for user 7 did not write")
+	}
+	if _, ok := l.admit(rejectLogKey{userID: 7, limiter: rejectLimiterIP}, t0, until, window); !ok {
+		t.Fatal("ip denial for user 7 was suppressed by its account line")
+	}
+	if _, ok := l.admit(rejectLogKey{userID: 8, limiter: rejectLimiterAccount}, t0, until, window); !ok {
+		t.Fatal("account denial for user 8 was suppressed by user 7's line")
+	}
+}
+
+// TestRejectLogZeroDeadlineIsWrittenAndKeepsNoBucket checks the guard for a
+// denial that names no window. Such a denial cannot be suppressed against any
+// window, so each one is written, and none leaves a bucket behind.
+func TestRejectLogZeroDeadlineIsWrittenAndKeepsNoBucket(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	key := rejectLogKey{userID: 3, limiter: rejectLimiterAccount}
+	t0 := time.Unix(1000, 0)
+
+	for i := range 3 {
+		if n, ok := l.admit(key, t0, time.Time{}, 10*time.Second); !ok || n != 0 {
+			t.Fatalf("zero-deadline denial %d = (%d, %v), want (0, true)", i+1, n, ok)
+		}
+	}
+	if len(l.windows) != 0 {
+		t.Fatalf("zero-deadline denials left %d buckets, want none", len(l.windows))
+	}
+}
+
+// TestRejectLogExpiresAFewBucketsPerAdmission checks that expiry is bounded: one
+// admission retires at most rejectLogExpirePerCall buckets, the rest follow on
+// later admissions, and a bucket still owing a count survives until its next
+// line carries that count.
+func TestRejectLogExpiresAFewBucketsPerAdmission(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	t0 := time.Unix(1000, 0)
+	const window = time.Second
+	until := t0.Add(window)
+	counted := rejectLogKey{userID: 100, limiter: rejectLimiterAccount}
+	const quietKeys = 10
+
+	for id := range quietKeys {
+		if _, ok := l.admit(rejectLogKey{userID: int64(id), limiter: rejectLimiterAccount}, t0, until, window); !ok {
+			t.Fatalf("quiet key %d did not write", id)
+		}
+	}
+	if _, ok := l.admit(counted, t0, until, window); !ok {
+		t.Fatal("counted key did not write")
+	}
+	if _, ok := l.admit(counted, t0, until, window); ok {
+		t.Fatal("suppressed denial wrote a line")
+	}
+
+	late := until.Add(rejectLogRetain)
+	before := len(l.windows)
+	if _, ok := l.admit(rejectLogKey{userID: 200, limiter: rejectLimiterAccount}, late, late.Add(time.Minute), time.Minute); !ok {
+		t.Fatal("fresh key did not write")
+	}
+	if dropped := before + 1 - len(l.windows); dropped > rejectLogExpirePerCall {
+		t.Fatalf("one admission dropped %d buckets, want at most %d", dropped, rejectLogExpirePerCall)
+	}
+	if len(l.windows) == before+1 {
+		t.Fatal("expired buckets were not retired at all")
+	}
+
+	for id := range 10 {
+		if _, ok := l.admit(rejectLogKey{userID: int64(300 + id), limiter: rejectLimiterAccount}, late, late.Add(time.Minute), time.Minute); !ok {
+			t.Fatalf("fresh key %d did not write", id)
+		}
+	}
+	for id := range quietKeys {
+		if _, ok := l.windows[rejectLogKey{userID: int64(id), limiter: rejectLimiterAccount}]; ok {
+			t.Fatalf("expired quiet key %d was never retired", id)
+		}
+	}
+	if _, ok := l.windows[counted]; !ok {
+		t.Fatal("expired bucket with a pending count was dropped; its count would be lost")
+	}
+	n, ok := l.admit(counted, late, late.Add(window), window)
+	if !ok || n != 1 {
+		t.Fatalf("counted key after its window = (%d, %v), want (1, true)", n, ok)
+	}
+}
+
+// TestRejectLogRekeyedBucketSurvivesStaleExpiry checks that a bucket which moved
+// to a later window is not dropped when the queue entry of its earlier window
+// expires.
+func TestRejectLogRekeyedBucketSurvivesStaleExpiry(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	t0 := time.Unix(1000, 0)
+	const window = time.Second
+	key := rejectLogKey{userID: 1, limiter: rejectLimiterAccount}
+	other := rejectLogKey{userID: 2, limiter: rejectLimiterAccount}
+	d1 := t0.Add(window)
+	d2 := t0.Add(time.Hour)
+
+	if _, ok := l.admit(key, t0, d1, window); !ok {
+		t.Fatal("first window did not write")
+	}
+	if _, ok := l.admit(key, t0.Add(2*time.Second), d2, window); !ok {
+		t.Fatal("later window did not write")
+	}
+	// Past d1's retention, before d2's: the stale d1 entry is popped here.
+	late := t0.Add(3 * time.Minute)
+	if _, ok := l.admit(other, late, late.Add(time.Minute), time.Minute); !ok {
+		t.Fatal("other key did not write")
+	}
+	if _, ok := l.windows[key]; !ok {
+		t.Fatal("live bucket was dropped by its stale earlier queue entry")
+	}
+}

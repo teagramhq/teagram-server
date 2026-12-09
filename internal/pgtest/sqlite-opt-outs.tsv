@@ -762,6 +762,7 @@ TestResendKeepsAnswerAfterSenderBlocksRecipient	calls SQLite PENDING privacy or 
 TestResendOfAnErasedFileIsRefused	uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries
 TestReserveAndRefund	uses PostgreSQL schema fixtures and raw database connections
 TestReserveRateLimitDenialDeadlineIsRowExpiry	uses PostgreSQL schema fixtures and raw database connections
+TestReserveRateLimitDeniedDeadlineSurvivesRollover	uses PostgreSQL schema fixtures and raw database connections
 TestResetAuthorizationWritesClientResetDiagnostic	calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL
 TestResetAuthorizationsAcceptsNegativeCallerKeyID	uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries
 TestResetAuthorizationsAndPendingPromotionRace	uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries

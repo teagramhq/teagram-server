@@ -549,6 +549,80 @@ func TestReserveRateLimitDenialDeadlineIsRowExpiry(t *testing.T) {
 	}
 }
 
+// TestReserveRateLimitDeniedDeadlineSurvivesRollover pins a denial to the window
+// it was decided on. A rollover that lands between the denied INSERT and the
+// expiry read must not move the deadline the denial reports: the counter row
+// stays locked until the denial's transaction commits, so the rollover waits.
+func TestReserveRateLimitDeniedDeadlineSurvivesRollover(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
+	t.Parallel()
+	dsn := pgtest.DSN(t)
+	s, err := store.Open(context.Background(), dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	cfg := store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
+	ctx := context.Background()
+	const subject = 1800
+	const surface = "reserve_rollover"
+
+	if _, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg); err != nil || rl != nil {
+		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
+	}
+	denyingDeadline, err := store.RateLimitExpiresAt(ctx, s, subject, surface)
+	if err != nil {
+		t.Fatalf("read expires_at: %v", err)
+	}
+
+	// Once the denial has been decided, another session ages the window past
+	// its end and reserves into the reopened one. That session can only finish
+	// after the denial's transaction commits, so the hook gives it a moment to
+	// start and then lets the denial read its deadline.
+	var fired atomic.Bool
+	rolled := make(chan error, 1)
+	store.SetDeniedHook(s, func() {
+		if fired.Swap(true) {
+			return
+		}
+		go func() {
+			if err := store.AgeRateLimitWindow(ctx, s, subject, surface, cfg.Window+time.Second); err != nil {
+				rolled <- err
+				return
+			}
+			_, _, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
+			rolled <- err
+		}()
+		time.Sleep(200 * time.Millisecond)
+	})
+	defer store.SetDeniedHook(s, nil)
+
+	_, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
+	if err != nil {
+		t.Fatalf("denied reserve: %v", err)
+	}
+	if rl == nil {
+		t.Fatal("expected denial, got allowed")
+	}
+	if !rl.Deadline.Equal(denyingDeadline) {
+		t.Errorf("Deadline = %v, want the denying window's %v: a rollover moved it", rl.Deadline, denyingDeadline)
+	}
+
+	select {
+	case err := <-rolled:
+		if err != nil {
+			t.Fatalf("rollover reserve: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("rollover did not finish after the denial committed")
+	}
+}
+
 // TestCheckRateLimitBudgetNoRow proves that a budget check on a surface with
 // no row returns nil (allowed) without creating one. This is the invariant that
 // prevents a read-only check from silently seeding a counter.
