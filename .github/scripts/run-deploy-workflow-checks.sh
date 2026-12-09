@@ -45,6 +45,7 @@ CHECKS=(
   'Check demo image release pinning'
   'Lint deployment, performance, and real-client workflows'
   'Test deploy workflow worker preserves command failures'
+  'Test teagram log collector'
 )
 
 # Assign all checks once across a fixed pool, balanced using measured CI task times.
@@ -52,7 +53,7 @@ readonly -a WORKER_1_TASKS=(26)
 readonly -a WORKER_2_TASKS=(1 2 5 10 12 14 15 22 27 28 31 35)
 readonly -a WORKER_3_TASKS=(3 4 6 7 16 20 21 30 32 34 36)
 readonly -a WORKER_4_TASKS=(0 8 9 11 17 18 23 24 25 29 33)
-readonly -a WORKER_5_TASKS=(13 19)
+readonly -a WORKER_5_TASKS=(13 19 37)
 
 run_with_loopback_port_lock() (
   # These fixtures select a free port, release it, then bind it; keep their assignments distinct.
@@ -103,6 +104,9 @@ run_check() {
     'Test early post-apply release rollback')
       python3 -B deploy/k8s/test-deploy-release-early-rollback.py
       ;;
+    'Test teagram log collector')
+      python3 -B .github/scripts/test-teagram-log-collector.py
+      ;;
     'Check RPC performance workflow contract')
       GOPROXY='https://proxy.golang.org|direct' .github/scripts/test-perf-workflow-contract.sh
       ;;
@@ -134,6 +138,8 @@ run_check() {
       shellcheck --shell=sh deploy/k8s/base/postgres-backup/backup.sh
       bash -n .github/scripts/test-k8s-deploy-contract.sh
       shellcheck .github/scripts/test-k8s-deploy-contract.sh
+      bash -n deploy/k8s/install-teagram-log-collector.sh
+      shellcheck deploy/k8s/install-teagram-log-collector.sh
       bash -n .github/scripts/test-deploy-runtime-preflight.sh
       shellcheck .github/scripts/test-deploy-runtime-preflight.sh
       bash -n .github/scripts/test-k8s-agent-access.sh deploy/k8s/check-agent-rbac.sh
