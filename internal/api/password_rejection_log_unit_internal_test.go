@@ -313,3 +313,27 @@ func TestRejectLogRekeyedBucketSurvivesStaleExpiry(t *testing.T) {
 		t.Fatal("live bucket was dropped by its stale earlier queue entry")
 	}
 }
+
+// TestRejectLogContinuousChainKeepsOneExpiryPerKey runs a continuous attack for
+// many windows on one key. Its expiry queue must stay bounded by the retention
+// span, not grow with the number of lines the attack has written.
+func TestRejectLogContinuousChainKeepsOneExpiryPerKey(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	key := rejectLogKey{userID: 7, limiter: rejectLimiterIP}
+	t0 := time.Unix(1000, 0)
+	const window = 10 * time.Second
+	const step = 9 * time.Second
+	const buckets = 2000
+
+	for i := range buckets {
+		start := time.Duration(i) * step
+		l.admit(key, t0.Add(start), t0.Add(start+window), window)
+	}
+	// Only entries whose windows are still inside the retention span can be
+	// queued. At one line per 18s with a 2 minute retention, that is a handful.
+	const bound = 16
+	if n := len(l.expiry); n > bound {
+		t.Fatalf("expiry queue holds %d entries after %d denials, want at most %d", n, buckets, bound)
+	}
+}

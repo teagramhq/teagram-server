@@ -55,6 +55,9 @@ type rejectLogWindow struct {
 	until      time.Time
 	reach      time.Time
 	suppressed int64
+	// queued is the end of the one expiry entry that is live for this key. Any
+	// other entry for the key is stale and is discarded when it reaches the head.
+	queued time.Time
 }
 
 // rejectLogExpiry is one entry in the expiry queue, in the order buckets were
@@ -141,16 +144,19 @@ func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Du
 	if l.windows == nil {
 		l.windows = make(map[rejectLogKey]rejectLogWindow)
 	}
-	l.windows[key] = rejectLogWindow{until: until, reach: until.Add(window)}
+	l.windows[key] = rejectLogWindow{until: until, reach: until.Add(window), queued: until}
 	l.expiry = append(l.expiry, rejectLogExpiry{key: key, until: until})
 	return suppressed, true
 }
 
 // expireLocked retires at most rejectLogExpirePerCall buckets from the head of
 // the expiry queue. A bucket is dropped once its window has been over for
-// rejectLogRetain and it owes no count. A stale queue entry, one whose bucket
-// has moved on, is skipped. A bucket still holding a count stays, so its next
-// line can carry the count.
+// rejectLogRetain and it owes no count. Each key has one live entry, the one
+// its bucket queued. An entry that is not live is stale and is discarded. A
+// live entry whose horizon moved on through overlap is requeued once, at the
+// new end, so the queue holds at most one entry per key plus the stale ones not
+// yet reached. A bucket still holding a count stays, so its next line can carry
+// the count.
 func (l *rejectLog) expireLocked(now time.Time) {
 	for range rejectLogExpirePerCall {
 		if len(l.expiry) == 0 || now.Before(l.expiry[0].until.Add(rejectLogRetain)) {
@@ -161,8 +167,13 @@ func (l *rejectLog) expireLocked(now time.Time) {
 		w, ok := l.windows[e.key]
 		switch {
 		case !ok:
+		case !w.queued.Equal(e.until):
+			// A stale entry: the key's live entry is a later one.
 		case w.until.After(e.until):
-			// The horizon moved on through overlapping buckets. Wait for its new end.
+			// The horizon moved on through overlapping buckets. The live entry waits
+			// for the new end.
+			w.queued = w.until
+			l.windows[e.key] = w
 			l.expiry = append(l.expiry, rejectLogExpiry{key: e.key, until: w.until})
 		case w.until.Equal(e.until) && w.suppressed == 0:
 			delete(l.windows, e.key)
