@@ -45,10 +45,15 @@ type rejectLogKey struct {
 	limiter rejectLimiter
 }
 
-// rejectLogWindow is the state of one bucket: the exact deadline of the denial
-// window that the last written line reported, and the denials counted since.
+// rejectLogWindow is the state of one bucket: the horizon the denials are
+// counted against, the furthest end an overlap may move that horizon to, and the
+// denials counted since the last written line. The horizon starts at the exact
+// deadline of the denial window that the last written line reported. The reach
+// is one window past that deadline, so a continuous chain of overlapping buckets
+// writes a line about once per window rather than never.
 type rejectLogWindow struct {
 	until      time.Time
+	reach      time.Time
 	suppressed int64
 }
 
@@ -62,9 +67,12 @@ type rejectLogExpiry struct {
 // rejectLog decides which rate-limited auth.checkPassword denials write a line.
 // Decisions use only database-issued deadlines and the configured window, never
 // this process's clock, so a clock offset between replicas and the database
-// cannot hide a line. Its mutex is a leaf: it is taken alone and never held
-// across a store call or a log write, so it has no lock order against any other
-// lock. The zero value is ready to use.
+// cannot hide a line. The one exit that has no store window is the
+// unparseable-client-address FLOOD_WAIT in checkPassword (passwords.go): it takes
+// its boundary from this process's clock, truncated to the configured IP window,
+// so every denial in that window shares one deadline. Its mutex is a leaf: it is
+// taken alone and never held across a store call or a log write, so it has no
+// lock order against any other lock. The zero value is ready to use.
 type rejectLog struct {
 	mu      sync.Mutex
 	windows map[rejectLogKey]rejectLogWindow
@@ -95,11 +103,14 @@ func rejectLogFor(s *store.Store) *rejectLog {
 // admit reports whether a denial writes a line. The denial belongs to the window
 // ending at until, which opened at until - window. It is counted and not written
 // when that window is the one the key's last line reported, or an earlier one.
-// It is also counted, not written, when it opened before the reported window
-// ended: an overlapping bucket of the same user and limiter, which moves the
-// reported horizon to its own end. Otherwise it writes, returns how many denials
-// were counted since the last line, which this line carries, and makes until the
-// key's window. now only drives expiry, never the decision.
+// It is also counted, not written, when it opened before the reported horizon
+// ended and ends no later than the reach: an overlapping bucket of the same user
+// and limiter, which moves the horizon to its own end. A denial that would
+// extend past the reach writes, so overlap alone cannot silence a continuous
+// attack for longer than one window. Otherwise it writes, returns how many
+// denials were counted since the last line, which this line carries, and makes
+// until the key's horizon and until+window its reach. now only drives expiry,
+// never the decision.
 func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Duration) (int64, bool) {
 	if until.IsZero() {
 		// A denial with no deadline names no window, so there is nothing to
@@ -115,10 +126,9 @@ func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Du
 		l.windows[key] = w
 		return 0, false
 	}
-	if seen && until.Add(-window).Before(w.until) {
-		// An overlapping bucket is counted, and the horizon moves to its end. A
-		// chain of overlapping buckets is then one line until a window opens after
-		// the chain's last end.
+	if seen && until.Add(-window).Before(w.until) && !until.After(w.reach) {
+		// An overlapping bucket is counted, and the horizon moves to its end, but
+		// never past the reach.
 		w.suppressed++
 		w.until = until
 		l.windows[key] = w
@@ -131,7 +141,7 @@ func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Du
 	if l.windows == nil {
 		l.windows = make(map[rejectLogKey]rejectLogWindow)
 	}
-	l.windows[key] = rejectLogWindow{until: until}
+	l.windows[key] = rejectLogWindow{until: until, reach: until.Add(window)}
 	l.expiry = append(l.expiry, rejectLogExpiry{key: key, until: until})
 	return suppressed, true
 }

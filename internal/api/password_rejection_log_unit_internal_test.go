@@ -1,6 +1,7 @@
 package api
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -82,10 +83,11 @@ func TestRejectLogEarlierWindowDenialIsCountedNotWritten(t *testing.T) {
 	}
 }
 
-// TestRejectLogWindowBoundaryIsExact pins the boundary at the window's start. A
-// denial whose window opened one nanosecond before the reported window ended is
-// an overlapping bucket and is counted. A window that opens exactly when the
-// reported one ends is the next window, and its first denial must write.
+// TestRejectLogWindowBoundaryIsExact pins the boundaries of an overlap. A denial
+// whose window opened one nanosecond before the reported horizon is an
+// overlapping bucket and is counted. A bucket ending exactly at the reach, one
+// window past the reported deadline, is still counted. A bucket ending one
+// nanosecond past the reach writes.
 func TestRejectLogWindowBoundaryIsExact(t *testing.T) {
 	t.Parallel()
 	var l rejectLog
@@ -93,6 +95,7 @@ func TestRejectLogWindowBoundaryIsExact(t *testing.T) {
 	t0 := time.Unix(2000, 0)
 	const window = 9300 * time.Millisecond
 	deadline := t0.Add(window)
+	reach := deadline.Add(window)
 
 	if _, ok := l.admit(key, t0, deadline, window); !ok {
 		t.Fatal("first denial did not write")
@@ -106,16 +109,17 @@ func TestRejectLogWindowBoundaryIsExact(t *testing.T) {
 	if _, ok := l.admit(key, t0, horizon, window); ok {
 		t.Fatal("overlapping bucket one nanosecond before the window end wrote a line")
 	}
-	// A bucket that opens one nanosecond before the moved horizon still overlaps,
-	// and moves the horizon again.
-	horizon2 := horizon.Add(window - time.Nanosecond)
-	if _, ok := l.admit(key, t0, horizon2, window); ok {
-		t.Fatal("bucket one nanosecond before the moved horizon wrote a line")
+	// A bucket opening exactly at the reported deadline overlaps the moved horizon
+	// and ends exactly at the reach, so it is still counted and moves the horizon
+	// to the reach.
+	if _, ok := l.admit(key, deadline, reach, window); ok {
+		t.Fatal("bucket ending exactly at the reach wrote a line")
 	}
-	// A bucket that opens exactly at the latest horizon is the next window.
-	n, ok := l.admit(key, horizon2, horizon2.Add(window), window)
+	// One nanosecond further, the overlap would pass the reach, so the bucket
+	// writes and carries the three counted denials.
+	n, ok := l.admit(key, deadline.Add(time.Nanosecond), reach.Add(time.Nanosecond), window)
 	if !ok || n != 3 {
-		t.Fatalf("window opening at the latest horizon = (%d, %v), want (3, true)", n, ok)
+		t.Fatalf("bucket ending one nanosecond past the reach = (%d, %v), want (3, true)", n, ok)
 	}
 }
 
@@ -152,31 +156,40 @@ func TestRejectLogOverlappingBucketsShareOneLine(t *testing.T) {
 	}
 }
 
-// TestRejectLogOverlappingChainIsOneLine checks a chain of buckets that each
-// overlap the one before. The overlap never breaks, so only one line is written,
-// and the line that follows the chain's last end carries every counted denial.
-func TestRejectLogOverlappingChainIsOneLine(t *testing.T) {
+// TestRejectLogOverlappingChainWritesAgainPastBound runs a continuous chain of
+// buckets, each opening one second before the one before ends. Overlap is counted
+// only up to the reach, one window past the last line's deadline, so the chain
+// writes again each time it outruns that reach. No denial is lost on the way.
+func TestRejectLogOverlappingChainWritesAgainPastBound(t *testing.T) {
 	t.Parallel()
 	var l rejectLog
 	key := rejectLogKey{userID: 7, limiter: rejectLimiterIP}
 	t0 := time.Unix(1000, 0)
 	const window = 10 * time.Second
+	const step = 9 * time.Second
+	const buckets = 14 // openings at 0s, 9s, ..., 117s
 
-	if n, ok := l.admit(key, t0, t0.Add(window), window); !ok || n != 0 {
-		t.Fatalf("first bucket = (%d, %v), want (0, true)", n, ok)
-	}
-	// Each bucket opens one second before the previous one ends.
-	for i := 1; i <= 3; i++ {
-		start := t0.Add(time.Duration(9*i) * time.Second)
-		if _, ok := l.admit(key, start, start.Add(window), window); ok {
-			t.Fatalf("chain bucket %d (opens at %ds) wrote a line", i, 9*i)
+	var written []time.Duration
+	var carried int64
+	for i := range buckets {
+		start := time.Duration(i) * step
+		n, ok := l.admit(key, t0.Add(start), t0.Add(start+window), window)
+		if ok {
+			written = append(written, start)
+			carried += n
 		}
 	}
-	// The chain's last end is 37s. A bucket that opens exactly there is the next
-	// window, and it carries the three counted denials.
-	n, ok := l.admit(key, t0.Add(37*time.Second), t0.Add(47*time.Second), window)
-	if !ok || n != 3 {
-		t.Fatalf("bucket after the chain = (%d, %v), want (3, true)", n, ok)
+	// The bucket at 0s writes and reaches 20s. The one at 9s ends at 19s, inside
+	// the reach, so it is counted. The one at 18s ends at 28s, past the reach, so
+	// it writes and carries that count. The pattern repeats, a line every 18s.
+	want := []time.Duration{0, 18 * time.Second, 36 * time.Second, 54 * time.Second, 72 * time.Second, 90 * time.Second, 108 * time.Second}
+	if !slices.Equal(written, want) {
+		t.Fatalf("lines written at %v, want %v", written, want)
+	}
+	// Every denial is a written line, carried by one, or still counted.
+	pending := l.windows[key].suppressed
+	if got := int64(len(written)) + carried + pending; got != buckets {
+		t.Fatalf("accounted for %d of %d denials (lines %d, carried %d, pending %d)", got, buckets, len(written), carried, pending)
 	}
 }
 
