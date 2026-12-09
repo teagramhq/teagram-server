@@ -132,6 +132,57 @@ func (q *Queries) AdvanceReadOutbox(ctx context.Context, arg AdvanceReadOutboxPa
 	return result.RowsAffected()
 }
 
+const captureChatReadReceipts = `-- name: CaptureChatReadReceipts :execrows
+INSERT INTO chat_read_receipts (chat_id, fanout_id, reader_id, sent_at)
+SELECT ?1, m.fanout_id, ?2, m.date
+FROM messages AS m
+WHERE m.owner_id = ?2
+  AND m.peer_type = ?3
+  AND m.peer_id = ?1
+  AND m.out = false AND m.deleted = false AND m.fanout_id <> 0
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND m.local_id > ?4
+  AND m.local_id <= ?5
+  AND m.from_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?6))
+  AND m.date > sqlite_now_unix_micros() - 604800000000
+  AND EXISTS (
+      SELECT 1 FROM messages AS sender
+      WHERE sender.owner_id = m.from_id
+        AND sender.fanout_id = m.fanout_id
+        AND sender.out = true
+        AND sender.peer_type = m.peer_type
+        AND sender.peer_id = m.peer_id
+  )
+ON CONFLICT (chat_id, fanout_id, reader_id) DO NOTHING;
+`
+
+type CaptureChatReadReceiptsParams struct {
+	PeerID    int64
+	OwnerID   int64
+	PeerType  int16
+	AfterID   int64
+	MaxID     int64
+	MemberIds []int64
+}
+
+// CaptureChatReadReceipts records one immutable first-read date for each live
+// inbound copy newly covered by this authorized read advance. The message date
+// is retained separately for the seven-day send-age window and cleanup.
+func (q *Queries) CaptureChatReadReceipts(ctx context.Context, arg CaptureChatReadReceiptsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, captureChatReadReceipts,
+		arg.PeerID,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.AfterID,
+		arg.MaxID,
+		arg.MemberIds,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const chatReadReceiptTargets = `-- name: ChatReadReceiptTargets :many
 WITH covered AS (
     SELECT DISTINCT m.from_id, m.fanout_id
@@ -276,6 +327,34 @@ type DeleteDialogForPeerParams struct {
 func (q *Queries) DeleteDialogForPeer(ctx context.Context, arg DeleteDialogForPeerParams) error {
 	_, err := q.db.ExecContext(ctx, deleteDialogForPeer, arg.OwnerID, arg.PeerType, arg.PeerID)
 	return err
+}
+
+const deleteExpiredChatReadReceipts = `-- name: DeleteExpiredChatReadReceipts :execrows
+WITH expired AS (
+    SELECT chat_id, fanout_id, reader_id
+    FROM chat_read_receipts
+    WHERE sent_at <= sqlite_now_unix_micros() - 604800000000
+    ORDER BY sent_at, chat_id, fanout_id, reader_id
+    LIMIT ?1
+)
+DELETE FROM chat_read_receipts AS receipt
+WHERE EXISTS (
+    SELECT 1 FROM expired
+    WHERE receipt.chat_id = expired.chat_id
+      AND receipt.fanout_id = expired.fanout_id
+      AND receipt.reader_id = expired.reader_id
+);
+`
+
+// DeleteExpiredChatReadReceipts retires one bounded batch. The caller repeats
+// passes until the expired backlog is drained; every pass uses the database
+// clock and measures retention from the original message send date.
+func (q *Queries) DeleteExpiredChatReadReceipts(ctx context.Context, lim int32) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteExpiredChatReadReceipts, lim)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const dialogsCursorPageWithPins = `-- name: DialogsCursorPageWithPins :many

@@ -40,7 +40,6 @@ func TestSaveAndGetAuthKey(t *testing.T) {
 }
 
 func TestAuthKeyByIDMissing(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

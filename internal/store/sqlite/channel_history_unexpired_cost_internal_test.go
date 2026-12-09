@@ -1,0 +1,181 @@
+package sqlite
+
+import (
+	_ "embed"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+//go:embed queries/ChannelHistoryPageUnexpired.sql
+var channelHistoryPageUnexpiredSQL string
+
+//go:embed queries/ChannelHistoryPageAroundUnexpired.sql
+var channelHistoryPageAroundUnexpiredSQL string
+
+// seedExpiredBacklogChannel stores an expired TTL backlog of the given size
+// below three live posts, so a page over the live posts must not depend on the
+// backlog size.
+func seedExpiredBacklogChannel(t *testing.T, expiredRows int64) *DB {
+	t.Helper()
+	ctx := t.Context()
+	store, err := Open(filepath.Join(t.TempDir(), "unexpired-backlog.db"), make([]byte, 32), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	for _, statement := range []string{
+		`INSERT INTO users (id, kind) VALUES (1, 'bot')`,
+		`INSERT INTO channels (id, title, creator_id, ttl_period) VALUES (1, 'unexpired backlog', 1, 86400)`,
+		`INSERT INTO channel_state (channel_id) VALUES (1)`,
+		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1)`,
+	} {
+		if _, err := store.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("seed unexpired backlog fixture: %v", err)
+		}
+	}
+	const baseDate = int64(1700000000)
+	if _, err := store.ExecContext(ctx, `
+		WITH RECURSIVE ids(local_id) AS (
+			SELECT 1
+			UNION ALL
+			SELECT local_id + 1 FROM ids WHERE local_id < ?1
+		)
+		INSERT INTO channel_messages (channel_id, local_id, from_id, date, message)
+		SELECT 1, local_id, 1, (?2 + local_id) * 1000000, 'expired backlog'
+		FROM ids
+	`, expiredRows, baseDate); err != nil {
+		t.Fatalf("seed expired backlog rows: %v", err)
+	}
+	var now int64
+	if err := store.QueryRowContext(ctx, `SELECT sqlite_now_unix_micros()`).Scan(&now); err != nil {
+		t.Fatalf("read SQLite clock: %v", err)
+	}
+	for i := int64(1); i <= 4; i++ {
+		localID := expiredRows + i
+		date := now - (5-i)*1000000
+		if i == 4 {
+			// Stored expiry is still live, but the date is outside the TTL window.
+			// It is unexpired and must be paged.
+			date = now - 3*86400*1000000
+		}
+		if _, err := store.ExecContext(ctx, `
+			INSERT INTO channel_messages (channel_id, local_id, from_id, date, message)
+			VALUES (1, ?1, 1, ?2, 'live unexpired post')
+		`, localID, date); err != nil {
+			t.Fatalf("seed live post %d: %v", localID, err)
+		}
+		if _, err := store.ExecContext(ctx, `
+			UPDATE channel_messages
+			SET ttl_period = 86400, expires_at = ?2
+			WHERE channel_id = 1 AND local_id = ?1
+		`, localID, date+86400*1000000); err != nil {
+			t.Fatalf("set live TTL window for post %d: %v", localID, err)
+		}
+	}
+	if _, err := store.ExecContext(ctx, `
+		UPDATE channel_messages SET expires_at = ?2 WHERE channel_id = 1 AND local_id = ?1
+	`, expiredRows+4, now+3600*1000000); err != nil {
+		t.Fatalf("extend stored expiry of out-of-window post: %v", err)
+	}
+	if _, err := store.ExecContext(ctx, `ANALYZE channel_messages`); err != nil {
+		t.Fatalf("analyze unexpired backlog: %v", err)
+	}
+	return store
+}
+
+func TestChannelHistoryUnexpiredPagesSkipExpiredBacklog(t *testing.T) {
+	const smallBacklog, largeBacklog = int64(1000), int64(100000)
+	for _, query := range []struct {
+		name, sql string
+		values    func(newest int64) map[string]any
+	}{
+		{"page", channelHistoryPageUnexpiredSQL, func(newest int64) map[string]any {
+			return map[string]any{"channel_id": int64(1), "owner_id": int64(1), "offset_id": int64(0),
+				"lim": int64(10), "add_offset": int64(0), "max_id": int64(0), "min_id": int64(0)}
+		}},
+		{"around", channelHistoryPageAroundUnexpiredSQL, func(newest int64) map[string]any {
+			return map[string]any{"channel_id": int64(1), "owner_id": int64(1), "offset_id": newest + 1,
+				"lim": int64(10), "add_offset": int64(0), "max_id": int64(0), "min_id": int64(0)}
+		}},
+	} {
+		plans := make([]string, 0, 2)
+		for _, backlog := range []int64{smallBacklog, largeBacklog} {
+			store := seedExpiredBacklogChannel(t, backlog)
+			ctx := t.Context()
+			newest := backlog + 4
+			values := query.values(newest)
+			var args []any
+			sqlText := sqlcArgPattern.ReplaceAllStringFunc(query.sql, func(arg string) string {
+				name := sqlcArgPattern.FindStringSubmatch(arg)[1]
+				args = append(args, values[name])
+				return "?"
+			})
+			rows, err := store.QueryContext(ctx, "EXPLAIN QUERY PLAN "+sqlText, args...)
+			if err != nil {
+				t.Fatalf("explain %s with %d expired rows: %v", query.name, backlog, err)
+			}
+			var plan strings.Builder
+			for rows.Next() {
+				var id, parent, notUsed int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+					t.Fatalf("scan %s plan: %v", query.name, err)
+				}
+				plan.WriteString(detail)
+				plan.WriteByte('\n')
+			}
+			if err := rows.Close(); err != nil {
+				t.Fatalf("close %s plan: %v", query.name, err)
+			}
+			planText := plan.String()
+			for line := range strings.SplitSeq(planText, "\n") {
+				if strings.HasPrefix(strings.TrimSpace(line), "SCAN cm") ||
+					strings.Contains(line, "sqlite_autoindex_channel_messages_1 (channel_id=? AND local_id>?") ||
+					strings.Contains(line, "sqlite_autoindex_channel_messages_1 (channel_id=? AND local_id<?") {
+					t.Fatalf("%s with %d expired rows walks the primary key across the expired backlog:\n%s", query.name, backlog, planText)
+				}
+			}
+			if !strings.Contains(planText, "SEARCH cm USING INDEX channel_messages_expiring_post_idx (channel_id=? AND expires_at>?)") {
+				t.Fatalf("%s with %d expired rows does not seek the expiring posts by stored expiry:\n%s", query.name, backlog, planText)
+			}
+			plans = append(plans, planText)
+
+			resultRows, err := store.QueryContext(ctx, sqlText, args...)
+			if err != nil {
+				t.Fatalf("run %s with %d expired rows: %v", query.name, backlog, err)
+			}
+			var got []int64
+			for resultRows.Next() {
+				cols := make([]any, 16)
+				ptrs := make([]any, 16)
+				for i := range cols {
+					ptrs[i] = &cols[i]
+				}
+				if err := resultRows.Scan(ptrs...); err != nil {
+					t.Fatalf("scan %s row: %v", query.name, err)
+				}
+				localID, ok := cols[1].(int64)
+				if !ok {
+					t.Fatalf("%s local ID has type %T, want int64", query.name, cols[1])
+				}
+				got = append(got, localID)
+			}
+			if err := resultRows.Close(); err != nil {
+				t.Fatalf("close %s rows: %v", query.name, err)
+			}
+			want := []int64{newest, newest - 1, newest - 2, newest - 3}
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s with %d expired rows returned %v, want %v", query.name, backlog, got, want)
+			}
+		}
+		if plans[0] != plans[1] {
+			t.Fatalf("%s plan changed with the expired backlog size:\nsmall:\n%s\nlarge:\n%s", query.name, plans[0], plans[1])
+		}
+	}
+}
