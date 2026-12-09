@@ -100,12 +100,22 @@ func TestRejectLogWindowBoundaryIsExact(t *testing.T) {
 	if _, ok := l.admit(key, t0, deadline, window); ok {
 		t.Fatal("denial with the same deadline wrote a line")
 	}
-	if _, ok := l.admit(key, t0, deadline.Add(window-time.Nanosecond), window); ok {
+	// The overlapping bucket opens one nanosecond before the reported end, so it
+	// is counted, and the horizon moves to its own end.
+	horizon := deadline.Add(window - time.Nanosecond)
+	if _, ok := l.admit(key, t0, horizon, window); ok {
 		t.Fatal("overlapping bucket one nanosecond before the window end wrote a line")
 	}
-	n, ok := l.admit(key, deadline, deadline.Add(window), window)
-	if !ok || n != 2 {
-		t.Fatalf("window opening at the reported end = (%d, %v), want (2, true)", n, ok)
+	// A bucket that opens one nanosecond before the moved horizon still overlaps,
+	// and moves the horizon again.
+	horizon2 := horizon.Add(window - time.Nanosecond)
+	if _, ok := l.admit(key, t0, horizon2, window); ok {
+		t.Fatal("bucket one nanosecond before the moved horizon wrote a line")
+	}
+	// A bucket that opens exactly at the latest horizon is the next window.
+	n, ok := l.admit(key, horizon2, horizon2.Add(window), window)
+	if !ok || n != 3 {
+		t.Fatalf("window opening at the latest horizon = (%d, %v), want (3, true)", n, ok)
 	}
 }
 
@@ -130,11 +140,43 @@ func TestRejectLogOverlappingBucketsShareOneLine(t *testing.T) {
 			t.Fatalf("overlapping bucket %d wrote its own line", i+1)
 		}
 	}
-	// The window that opens when the first one ends is the next line, and it
-	// carries the two counted denials.
-	n, ok := l.admit(key, t0.Add(window), t0.Add(2*window), window)
-	if !ok || n != 2 {
-		t.Fatalf("window after the overlap = (%d, %v), want (2, true)", n, ok)
+	// The bucket opening at 10s overlaps the extended overlap, so it is counted
+	// too and moves the horizon to 20s. The next line waits for a window that
+	// opens at 20s.
+	if _, ok := l.admit(key, t0.Add(10*time.Second), t0.Add(20*time.Second), window); ok {
+		t.Fatal("bucket opening inside the extended overlap wrote a line")
+	}
+	n, ok := l.admit(key, t0.Add(20*time.Second), t0.Add(30*time.Second), window)
+	if !ok || n != 3 {
+		t.Fatalf("window after the overlap = (%d, %v), want (3, true)", n, ok)
+	}
+}
+
+// TestRejectLogOverlappingChainIsOneLine checks a chain of buckets that each
+// overlap the one before. The overlap never breaks, so only one line is written,
+// and the line that follows the chain's last end carries every counted denial.
+func TestRejectLogOverlappingChainIsOneLine(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	key := rejectLogKey{userID: 7, limiter: rejectLimiterIP}
+	t0 := time.Unix(1000, 0)
+	const window = 10 * time.Second
+
+	if n, ok := l.admit(key, t0, t0.Add(window), window); !ok || n != 0 {
+		t.Fatalf("first bucket = (%d, %v), want (0, true)", n, ok)
+	}
+	// Each bucket opens one second before the previous one ends.
+	for i := 1; i <= 3; i++ {
+		start := t0.Add(time.Duration(9*i) * time.Second)
+		if _, ok := l.admit(key, start, start.Add(window), window); ok {
+			t.Fatalf("chain bucket %d (opens at %ds) wrote a line", i, 9*i)
+		}
+	}
+	// The chain's last end is 37s. A bucket that opens exactly there is the next
+	// window, and it carries the three counted denials.
+	n, ok := l.admit(key, t0.Add(37*time.Second), t0.Add(47*time.Second), window)
+	if !ok || n != 3 {
+		t.Fatalf("bucket after the chain = (%d, %v), want (3, true)", n, ok)
 	}
 }
 

@@ -94,11 +94,12 @@ func rejectLogFor(s *store.Store) *rejectLog {
 
 // admit reports whether a denial writes a line. The denial belongs to the window
 // ending at until, which opened at until - window. It is counted and not written
-// when that window is the one the key's last line reported, or an earlier one,
-// or when it opened before the reported window ended, which is an overlapping
-// bucket of the same user and limiter. Otherwise it writes, returns how many
-// denials were counted since the last line, which this line carries, and makes
-// until the key's window. now only drives expiry, never the decision.
+// when that window is the one the key's last line reported, or an earlier one.
+// It is also counted, not written, when it opened before the reported window
+// ended: an overlapping bucket of the same user and limiter, which moves the
+// reported horizon to its own end. Otherwise it writes, returns how many denials
+// were counted since the last line, which this line carries, and makes until the
+// key's window. now only drives expiry, never the decision.
 func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Duration) (int64, bool) {
 	if until.IsZero() {
 		// A denial with no deadline names no window, so there is nothing to
@@ -109,8 +110,17 @@ func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Du
 	defer l.mu.Unlock()
 	l.expireLocked(now)
 	w, seen := l.windows[key]
-	if seen && (!until.After(w.until) || until.Add(-window).Before(w.until)) {
+	if seen && !until.After(w.until) {
 		w.suppressed++
+		l.windows[key] = w
+		return 0, false
+	}
+	if seen && until.Add(-window).Before(w.until) {
+		// An overlapping bucket is counted, and the horizon moves to its end. A
+		// chain of overlapping buckets is then one line until a window opens after
+		// the chain's last end.
+		w.suppressed++
+		w.until = until
 		l.windows[key] = w
 		return 0, false
 	}
@@ -138,7 +148,13 @@ func (l *rejectLog) expireLocked(now time.Time) {
 		}
 		e := l.expiry[0]
 		l.expiry = l.expiry[1:]
-		if w, ok := l.windows[e.key]; ok && w.until.Equal(e.until) && w.suppressed == 0 {
+		w, ok := l.windows[e.key]
+		switch {
+		case !ok:
+		case w.until.After(e.until):
+			// The horizon moved on through overlapping buckets. Wait for its new end.
+			l.expiry = append(l.expiry, rejectLogExpiry{key: e.key, until: w.until})
+		case w.until.Equal(e.until) && w.suppressed == 0:
 			delete(l.windows, e.key)
 		}
 	}
