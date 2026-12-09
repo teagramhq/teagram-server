@@ -38,6 +38,14 @@ func (q *Queries) ReadQueryRowContext(ctx context.Context, query string, args ..
 	return q.db.QueryRowContext(ctx, query, args...)
 }
 
+func (q *Queries) QueryContext(ctx context.Context, query string, args ...interface{}) (*sqlite.Rows, error) {
+	return q.db.QueryContext(ctx, query, args...)
+}
+
+func (q *Queries) QueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row {
+	return q.db.QueryRowContext(ctx, query, args...)
+}
+
 func (q *Queries) WriteQueryContext(ctx context.Context, query string, args ...interface{}) (*sqlite.Rows, error) {
 	return q.db.WriteQueryContext(ctx, query, args...)
 }

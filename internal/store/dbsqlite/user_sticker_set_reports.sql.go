@@ -7,6 +7,8 @@ package dbsqlite
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const actionOpenUserStickerSetReports = `-- name: ActionOpenUserStickerSetReports :execrows
@@ -62,6 +64,148 @@ func (q *Queries) AdminOpenUserStickerSetReportSetIDsPage(ctx context.Context, a
 		return nil, err
 	}
 	return items, nil
+}
+
+const adminOpenUserStickerSetReportsForSets = `-- name: AdminOpenUserStickerSetReportsForSets :many
+WITH requested AS (
+    SELECT CAST(key AS INTEGER) AS request_position, CAST(value AS INTEGER) AS set_id
+    FROM json_each(?1)
+), page_reports AS (
+    
+    
+    SELECT report.id AS report_id, report.set_id, s.title AS set_title, s.short_name AS set_short_name,
+           s.is_live AS set_is_live, report.reporter_id, report.message_peer_type, report.message_peer_id,
+           report.message_id, report.reason, report.comment, report.created_at
+    FROM requested
+    JOIN user_created_sticker_sets s ON s.id = requested.set_id
+    JOIN user_sticker_set_reports report
+      ON report.id IN (
+          SELECT open_report.id
+          FROM user_sticker_set_reports open_report
+          WHERE open_report.set_id = requested.set_id
+            AND open_report.status = 'open'
+          ORDER BY open_report.created_at, open_report.id
+          LIMIT ?4 OFFSET ?3
+      )
+    WHERE requested.set_id = ?2
+
+    UNION ALL
+
+    
+    SELECT report.id AS report_id, report.set_id, s.title AS set_title, s.short_name AS set_short_name,
+           s.is_live AS set_is_live, report.reporter_id, report.message_peer_type, report.message_peer_id,
+           report.message_id, report.reason, report.comment, report.created_at
+    FROM requested
+    JOIN user_created_sticker_sets s ON s.id = requested.set_id
+    JOIN user_sticker_set_reports report
+      ON report.id IN (
+          SELECT open_report.id
+          FROM user_sticker_set_reports open_report
+          WHERE open_report.set_id = requested.set_id
+            AND open_report.status = 'open'
+          ORDER BY open_report.created_at, open_report.id
+          LIMIT ?4
+      )
+    WHERE requested.set_id <> ?2
+)
+SELECT report_id, set_id, set_title, set_short_name, set_is_live, reporter_id,
+       message_peer_type, message_peer_id, message_id, reason, comment, created_at
+FROM page_reports
+ORDER BY set_id, created_at, report_id;
+`
+
+type AdminOpenUserStickerSetReportsForSetsParams struct {
+	SetIds      []int64
+	PageSetID   int64
+	OffsetCount int32
+	LimitCount  int32
+}
+
+type AdminOpenUserStickerSetReportsForSetsRow struct {
+	ReportID        int64
+	SetID           int64
+	SetTitle        string
+	SetShortName    string
+	SetIsLive       bool
+	ReporterID      int64
+	MessagePeerType int16
+	MessagePeerID   int64
+	MessageID       int64
+	Reason          string
+	Comment         string
+	CreatedAt       pgtype.Timestamptz
+}
+
+func (q *Queries) AdminOpenUserStickerSetReportsForSets(ctx context.Context, arg AdminOpenUserStickerSetReportsForSetsParams) ([]AdminOpenUserStickerSetReportsForSetsRow, error) {
+	rows, err := q.db.QueryContext(ctx, adminOpenUserStickerSetReportsForSets,
+		arg.SetIds,
+		arg.PageSetID,
+		arg.OffsetCount,
+		arg.LimitCount,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AdminOpenUserStickerSetReportsForSetsRow
+	for rows.Next() {
+		var i AdminOpenUserStickerSetReportsForSetsRow
+		if err := rows.Scan(
+			&i.ReportID,
+			&i.SetID,
+			&i.SetTitle,
+			&i.SetShortName,
+			&i.SetIsLive,
+			&i.ReporterID,
+			&i.MessagePeerType,
+			&i.MessagePeerID,
+			&i.MessageID,
+			&i.Reason,
+			&i.Comment,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const countRecentUserStickerSetReports = `-- name: CountRecentUserStickerSetReports :one
+SELECT count(*) FROM user_sticker_set_reports
+WHERE reporter_id = ?1
+  AND created_at > sqlite_now_unix_micros() - 3600000000;
+`
+
+// Closed reports still count during the rolling hour.
+func (q *Queries) CountRecentUserStickerSetReports(ctx context.Context, reporterID int64) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countRecentUserStickerSetReports, reporterID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const deleteExpiredUserStickerSetReports = `-- name: DeleteExpiredUserStickerSetReports :execrows
+DELETE FROM user_sticker_set_reports
+WHERE id IN (
+    SELECT id
+    FROM user_sticker_set_reports
+    WHERE status <> 'open'
+      AND closed_at < sqlite_now_unix_micros() - 15552000000000
+    ORDER BY closed_at, id
+    LIMIT ?1
+);
+`
+
+func (q *Queries) DeleteExpiredUserStickerSetReports(ctx context.Context, batchSize int32) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteExpiredUserStickerSetReports, batchSize)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const dismissUserStickerSetReport = `-- name: DismissUserStickerSetReport :execrows
@@ -143,6 +287,170 @@ func (q *Queries) LockLiveUserStickerSetReportTargets(ctx context.Context, setId
 			return nil, err
 		}
 		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const userStickerSetsInOwnMessagesForReport = `-- name: UserStickerSetsInOwnMessagesForReport :many
+WITH requested_messages AS (
+    SELECT CAST(value AS INTEGER) AS local_id
+    FROM json_each(?2)
+), visible_messages AS (
+    SELECT m.*
+    FROM messages m
+    JOIN requested_messages requested ON requested.local_id = m.local_id
+    WHERE m.owner_id = ?1
+      AND m.peer_type = ?3
+      AND m.peer_id = ?4
+      AND m.deleted = false
+      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+      AND (
+          m.peer_type <> 2
+          OR EXISTS (
+              SELECT 1 FROM chat_participants cp
+              WHERE cp.chat_id = m.peer_id AND cp.user_id = m.owner_id
+          )
+      )
+), referenced_sets AS (
+    SELECT m.local_id, item.set_id
+    FROM visible_messages m
+    JOIN user_created_sticker_set_items item ON item.file_id = m.sticker_document_id
+    UNION
+    SELECT m.local_id, item.set_id
+    FROM visible_messages m
+    JOIN json_each(
+        CASE WHEN json_type(m.entities, '$.entities') = 'array'
+             THEN json_extract(m.entities, '$.entities') ELSE '[]' END
+    ) AS entity
+    JOIN user_created_sticker_set_items item
+      ON item.file_id = CASE WHEN entity.type = 'object'
+                             THEN CAST(json_extract(entity.value, '$.argument') AS INTEGER) END
+    WHERE CASE WHEN entity.type = 'object' THEN
+               json_type(entity.value, '$.type') = 'integer'
+               AND json_extract(entity.value, '$.type') = 18
+               AND json_type(entity.value, '$.argument') = 'integer'
+          END
+)
+SELECT DISTINCT m.local_id, s.id AS set_id
+FROM visible_messages m
+LEFT JOIN referenced_sets referenced ON referenced.local_id = m.local_id
+LEFT JOIN user_created_sticker_sets s ON s.id = referenced.set_id AND s.is_live = true
+ORDER BY s.id IS NULL, s.id;
+`
+
+type UserStickerSetsInOwnMessagesForReportParams struct {
+	ReporterID int64
+	MessageIds []int64
+	PeerType   int16
+	PeerID     int64
+}
+
+type UserStickerSetsInOwnMessagesForReportRow struct {
+	LocalID int64
+	SetID   *int64
+}
+
+// Resolve the report target in the reporter's own message space. Chat copies
+// remain stored after a member leaves, so require current membership as well.
+func (q *Queries) UserStickerSetsInOwnMessagesForReport(ctx context.Context, arg UserStickerSetsInOwnMessagesForReportParams) ([]UserStickerSetsInOwnMessagesForReportRow, error) {
+	rows, err := q.db.QueryContext(ctx, userStickerSetsInOwnMessagesForReport,
+		arg.ReporterID,
+		arg.MessageIds,
+		arg.PeerType,
+		arg.PeerID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UserStickerSetsInOwnMessagesForReportRow
+	for rows.Next() {
+		var i UserStickerSetsInOwnMessagesForReportRow
+		if err := rows.Scan(&i.LocalID, &i.SetID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const userStickerSetsInReadableChannelMessagesForReport = `-- name: UserStickerSetsInReadableChannelMessagesForReport :many
+WITH requested_messages AS (
+    SELECT CAST(value AS INTEGER) AS local_id
+    FROM json_each(?3)
+), visible_messages AS (
+    SELECT post.*
+    FROM channel_messages post
+    JOIN requested_messages requested ON requested.local_id = post.local_id
+    JOIN channel_participants participant
+      ON participant.channel_id = post.channel_id
+     AND participant.user_id = ?1
+    JOIN channels channel ON channel.id = post.channel_id AND channel.deleted_at IS NULL
+    WHERE post.channel_id = ?2
+      AND post.deleted = false
+      AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+      AND post.local_id > participant.available_min_id
+      AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+), referenced_sets AS (
+    SELECT m.local_id, item.set_id
+    FROM visible_messages m
+    JOIN user_created_sticker_set_items item ON item.file_id = m.sticker_document_id
+    UNION
+    SELECT m.local_id, item.set_id
+    FROM visible_messages m
+    JOIN json_each(
+        CASE WHEN json_type(m.entities, '$.entities') = 'array'
+             THEN json_extract(m.entities, '$.entities') ELSE '[]' END
+    ) AS entity
+    JOIN user_created_sticker_set_items item
+      ON item.file_id = CASE WHEN entity.type = 'object'
+                             THEN CAST(json_extract(entity.value, '$.argument') AS INTEGER) END
+    WHERE CASE WHEN entity.type = 'object' THEN
+               json_type(entity.value, '$.type') = 'integer'
+               AND json_extract(entity.value, '$.type') = 18
+               AND json_type(entity.value, '$.argument') = 'integer'
+          END
+)
+SELECT DISTINCT m.local_id, s.id AS set_id
+FROM visible_messages m
+LEFT JOIN referenced_sets referenced ON referenced.local_id = m.local_id
+LEFT JOIN user_created_sticker_sets s ON s.id = referenced.set_id AND s.is_live = true
+ORDER BY s.id IS NULL, s.id;
+`
+
+type UserStickerSetsInReadableChannelMessagesForReportParams struct {
+	ReporterID int64
+	PeerID     int64
+	MessageIds []int64
+}
+
+type UserStickerSetsInReadableChannelMessagesForReportRow struct {
+	LocalID int64
+	SetID   *int64
+}
+
+// Channel posts are visible only while the reporter is an unbanned member and
+// the post is above their history floor. The visibility check and set lookup
+// share one statement snapshot.
+func (q *Queries) UserStickerSetsInReadableChannelMessagesForReport(ctx context.Context, arg UserStickerSetsInReadableChannelMessagesForReportParams) ([]UserStickerSetsInReadableChannelMessagesForReportRow, error) {
+	rows, err := q.db.QueryContext(ctx, userStickerSetsInReadableChannelMessagesForReport, arg.ReporterID, arg.PeerID, arg.MessageIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UserStickerSetsInReadableChannelMessagesForReportRow
+	for rows.Next() {
+		var i UserStickerSetsInReadableChannelMessagesForReportRow
+		if err := rows.Scan(&i.LocalID, &i.SetID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

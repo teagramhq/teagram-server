@@ -563,6 +563,82 @@ proxy is not Ready or either the `tailscale` or `mtproto-forwarder` container's
 restart count increases. Do not add a liveness probe: transient tailnet
 connectivity must not force re-registration.
 
+## Teagramd logs
+
+teagramd's container logs are shipped to the shared `grafana-finwire` Loki at
+`http://100.95.160.70:3100`. That Loki is reachable only on the tailnet, has no
+tenant header and no token, and keeps logs for 30 days. It also serves other
+projects. A Fluent Bit DaemonSet in namespace `teagram-log-collector` ships the
+logs. It is not part of `Deploy.` and holds no Kubernetes API token or RBAC.
+
+The collector reads only `/var/log/pods/teagram_teagramd-<ordinal>_*/teagramd/*.log`,
+which is the main container of the teagramd StatefulSet pod. Init containers and
+other pods and namespaces are not read. It drops records whose message is
+`login code issued`, and it labels streams only with `cluster`, `namespace`,
+`pod` and `container`, taken from the file path. Logs are throttled to 200 lines
+per second, and the disk buffer is capped at 512 MiB. Overload drops teagram
+lines and never fills the node disk or uses up other projects' ingestion.
+
+Two more losses are accepted. `Skip_Long_Lines On` drops any single teagramd
+record over 32 KiB rather than splitting it. `Retry_Limit 10` discards a buffered
+chunk once a Loki outage outlasts its retries, so a long outage loses those lines.
+Neither is visible in Loki, so an empty window does not prove that nothing was
+logged. The collector reads only the single-replica pod `teagramd-<ordinal>`.
+
+The Loki is shared, so anyone with tailnet reach to `100.95.160.70:3100`, or
+access to the `grafana-finwire` Grafana, can read teagramd's phone numbers and
+client IPs for 30 days. Anyone on that network can also push forged lines with
+these labels. Treat the Loki as diagnostic evidence, not an audit log.
+
+Install, dry-run first, on alpha through the Steward:
+
+```sh
+sudo deploy/k8s/install-teagram-log-collector.sh --dry-run
+sudo deploy/k8s/install-teagram-log-collector.sh --apply
+```
+
+The dry-run fails if the k3s node cannot reach `100.95.160.70:3100`. The fix is
+a tailnet grant from `teagram-k3s` to `100.95.160.70` on TCP 3100, requested from
+the Steward. `--apply` creates the namespace, the configuration ConfigMap and the
+DaemonSet, then waits for the rollout. The DaemonSet carries a checksum of the
+reviewed config, so a config change rolls every collector pod. `Deploy.` never
+applies these manifests.
+
+Rollback, on alpha:
+
+```sh
+sudo deploy/k8s/install-teagram-log-collector.sh --rollback
+```
+
+It deletes the namespace and the buffer directory `/var/lib/teagram-log-collector`
+on the node. Lines already in the Loki stay there until their 30-day retention
+ends. Nothing else is changed.
+
+Query a time window, for example around a `Deploy.` rollout, in the
+`grafana-finwire` Grafana Loki datasource:
+
+```logql
+{cluster="teagram-k3s", namespace="teagram", pod="teagramd-0", container="teagramd"} |= "text to find"
+```
+
+Agents without Grafana access can query the Loki API from a tailnet host. Its
+`start` and `end` take nanosecond Unix timestamps, and `limit` must cover the window:
+
+```sh
+curl --get --silent "http://100.95.160.70:3100/loki/api/v1/query_range" \
+  --data-urlencode 'query={cluster="teagram-k3s",namespace="teagram",pod="teagramd-0",container="teagramd"}' \
+  --data-urlencode "start=$(date -u -d '2 hours ago' +%s)000000000" \
+  --data-urlencode "end=$(date -u +%s)000000000" \
+  --data-urlencode "limit=5000"
+```
+
+Verification after `--apply`: a teagramd line written now appears in the Loki
+within one minute, and a line written before a `Deploy.` rollout is still found
+by its time window and the `teagramd` labels after the rollout. The daemonset
+status, `kubectl get daemonset teagram-log-collector --namespace teagram-log-collector`,
+is the only health signal here. The collector serves no HTTP metrics, so
+alerting on silence is not yet in place.
+
 ## One-time API cutover and cleanup
 
 Agents on the `multica-daemon` tailnet node reach the cluster only through

@@ -663,6 +663,20 @@ func SkipSQLite(tb testing.TB, reason string) {
 	tb.Skipf("SQLite opt-out: %s", reason)
 }
 
+// SkipSQLiteParity skips cross-dialect comparisons in the SQLite-only test job.
+// Those tests open both PostgreSQL and SQLite stores, so they run in the default
+// PostgreSQL suite instead.
+func SkipSQLiteParity(tb testing.TB) {
+	tb.Helper()
+	dialect, err := testDialect()
+	if err != nil {
+		tb.Fatalf("pgtest dialect: %v", err)
+	}
+	if dialect == sqliteDialect {
+		tb.Skip("cross-dialect parity comparison runs in the PostgreSQL suite")
+	}
+}
+
 func lookupSQLiteOptOut(reasons map[string]string, name string) (string, bool) {
 	reason, ok := reasons[name]
 	return reason, ok
