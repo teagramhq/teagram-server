@@ -2,11 +2,13 @@ package store_test
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -581,10 +583,18 @@ func TestReserveRateLimitDeniedDeadlineSurvivesRollover(t *testing.T) {
 	}
 
 	// Once the denial has been decided, another session ages the window past
-	// its end and reserves into the reopened one. That session can only finish
-	// after the denial's transaction commits, so the hook gives it a moment to
-	// start and then lets the denial read its deadline.
+	// its end and reserves into the reopened one. That session queues on the
+	// counter row behind the denial's transaction, so the hook returns only once
+	// a backend is observed waiting on that row. The denial then reads its
+	// deadline before it commits.
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect for activity: %v", err)
+	}
+	defer func() { _ = conn.Close(ctx) }() //nolint:errcheck // best-effort close
+
 	var fired atomic.Bool
+	var waitErr error
 	rolled := make(chan error, 1)
 	store.SetDeniedHook(s, func() {
 		if fired.Swap(true) {
@@ -598,13 +608,16 @@ func TestReserveRateLimitDeniedDeadlineSurvivesRollover(t *testing.T) {
 			_, _, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
 			rolled <- err
 		}()
-		time.Sleep(200 * time.Millisecond)
+		waitErr = waitForRateLimitRowLock(ctx, conn)
 	})
 	defer store.SetDeniedHook(s, nil)
 
 	_, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
 	if err != nil {
 		t.Fatalf("denied reserve: %v", err)
+	}
+	if waitErr != nil {
+		t.Fatalf("rollover did not queue on the counter row: %v", waitErr)
 	}
 	if rl == nil {
 		t.Fatal("expected denial, got allowed")
@@ -620,6 +633,37 @@ func TestReserveRateLimitDeniedDeadlineSurvivesRollover(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("rollover did not finish after the denial committed")
+	}
+}
+
+// waitForRateLimitRowLock polls PostgreSQL until another backend is waiting on
+// a lock for a statement that touches rate_limits, which is the rollover queued
+// behind the denied row.
+func waitForRateLimitRowLock(ctx context.Context, conn *pgx.Conn) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting bool
+		if err := conn.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_stat_activity
+				WHERE datname = current_database()
+				  AND pid <> pg_backend_pid()
+				  AND wait_event_type = 'Lock'
+				  AND query ILIKE '%rate_limits%'
+			)`).Scan(&waiting); err != nil {
+			return fmt.Errorf("inspect PostgreSQL activity: %w", err)
+		}
+		if waiting {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("no backend waited on rate_limits: %w", ctx.Err())
+		case <-ticker.C:
+		}
 	}
 }
 
