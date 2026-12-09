@@ -148,10 +148,12 @@ func backfillCustomEmojiReferenceSource(ctx context.Context, db *sql.DB, source 
 					ELSE '[]'
 				END
 			) AS entity
-			WHERE json_type(entity.value, '$.type') = 'integer'
-			  AND json_extract(entity.value, '$.type') = 18
-			  AND json_type(entity.value, '$.argument') = 'integer'
-			  AND CAST(json_extract(entity.value, '$.argument') AS INTEGER) > 0
+			WHERE CASE WHEN entity.type = 'object' THEN
+			    json_type(entity.value, '$.type') = 'integer'
+			    AND json_extract(entity.value, '$.type') = 18
+			    AND json_type(entity.value, '$.argument') = 'integer'
+			    AND CAST(json_extract(entity.value, '$.argument') AS INTEGER) > 0
+			END
 		`, source.rowsSQL, customEmojiReferenceRangePredicate(lastScopeID.Valid))
 		insertArgs := make([]any, 0, 6)
 		insertArgs = append(insertArgs, source.kind)

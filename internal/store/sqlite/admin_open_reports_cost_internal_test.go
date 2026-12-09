@@ -118,14 +118,22 @@ func TestAdminOpenReportsUnrelatedSetDoesNotReadPageOffset(t *testing.T) {
 		t.Fatalf("analyze reports: %v", err)
 	}
 
-	// Request only the unrelated set. The page set is another set, so a deep
-	// page offset must not make the unrelated set read offset+limit rows.
-	page := func(offset int64) map[string]any {
-		return map[string]any{"set_ids": "[2]", "page_set_id": int64(1), "offset_count": offset, "limit_count": int64(10)}
+	// The store requests the page set with every other set. Compare a page-set
+	// request at offset 0 and at a deep offset with the same request plus an
+	// unrelated set. The unrelated set may add only its limit rows, and the
+	// skipped prefix is walked through the open-set index, never ranked, so each
+	// skipped row costs a few VM steps.
+	const deepOffset = int64(2000)
+	page := func(setIDs string, offset int64) map[string]any {
+		return map[string]any{"set_ids": setIDs, "page_set_id": int64(1), "offset_count": offset, "limit_count": int64(10)}
 	}
-	shallow := adminOpenStepCount(t, store, page(0))
-	deep := adminOpenStepCount(t, store, page(2000))
-	if deep > 2*shallow {
-		t.Fatalf("unrelated set's page read grows with the page offset: %d VM steps at offset 0, %d at offset 2000", shallow, deep)
+	pageShallow := adminOpenStepCount(t, store, page("[1]", 0))
+	pageDeep := adminOpenStepCount(t, store, page("[1]", deepOffset))
+	withUnrelated := adminOpenStepCount(t, store, page("[1,2]", deepOffset))
+	pageCost := pageDeep - pageShallow
+	unrelatedCost := withUnrelated - pageDeep
+	if pageCost <= 0 || int64(pageCost) > 10*deepOffset || unrelatedCost*4 >= pageCost {
+		t.Fatalf("page set adds %d VM steps for %d skipped rows (offset 0 %d, offset %d %d, with unrelated set %d)",
+			pageCost, deepOffset, pageShallow, deepOffset, pageDeep, withUnrelated)
 	}
 }

@@ -56,21 +56,32 @@ func seedExpiredBacklogChannel(t *testing.T, expiredRows int64) *DB {
 	if err := store.QueryRowContext(ctx, `SELECT sqlite_now_unix_micros()`).Scan(&now); err != nil {
 		t.Fatalf("read SQLite clock: %v", err)
 	}
-	for i := int64(1); i <= 3; i++ {
+	for i := int64(1); i <= 4; i++ {
 		localID := expiredRows + i
+		date := now - (5-i)*1000000
+		if i == 4 {
+			// Stored expiry is still live, but the date is outside the TTL window.
+			// It is unexpired and must be paged.
+			date = now - 3*86400*1000000
+		}
 		if _, err := store.ExecContext(ctx, `
 			INSERT INTO channel_messages (channel_id, local_id, from_id, date, message)
 			VALUES (1, ?1, 1, ?2, 'live unexpired post')
-		`, localID, now-(4-i)*1000000); err != nil {
+		`, localID, date); err != nil {
 			t.Fatalf("seed live post %d: %v", localID, err)
 		}
 		if _, err := store.ExecContext(ctx, `
 			UPDATE channel_messages
-			SET ttl_period = 86400, expires_at = date + 86400 * 1000000
+			SET ttl_period = 86400, expires_at = ?2
 			WHERE channel_id = 1 AND local_id = ?1
-		`, localID); err != nil {
+		`, localID, date+86400*1000000); err != nil {
 			t.Fatalf("set live TTL window for post %d: %v", localID, err)
 		}
+	}
+	if _, err := store.ExecContext(ctx, `
+		UPDATE channel_messages SET expires_at = ?2 WHERE channel_id = 1 AND local_id = ?1
+	`, expiredRows+4, now+3600*1000000); err != nil {
+		t.Fatalf("extend stored expiry of out-of-window post: %v", err)
 	}
 	if _, err := store.ExecContext(ctx, `ANALYZE channel_messages`); err != nil {
 		t.Fatalf("analyze unexpired backlog: %v", err)
@@ -97,7 +108,7 @@ func TestChannelHistoryUnexpiredPagesSkipExpiredBacklog(t *testing.T) {
 		for _, backlog := range []int64{smallBacklog, largeBacklog} {
 			store := seedExpiredBacklogChannel(t, backlog)
 			ctx := t.Context()
-			newest := backlog + 3
+			newest := backlog + 4
 			values := query.values(newest)
 			var args []any
 			sqlText := sqlcArgPattern.ReplaceAllStringFunc(query.sql, func(arg string) string {
@@ -130,8 +141,8 @@ func TestChannelHistoryUnexpiredPagesSkipExpiredBacklog(t *testing.T) {
 					t.Fatalf("%s with %d expired rows walks the primary key across the expired backlog:\n%s", query.name, backlog, planText)
 				}
 			}
-			if !strings.Contains(planText, "SEARCH cm USING INDEX channel_messages_history_date_idx (channel_id=? AND ttl_period=? AND date>?") {
-				t.Fatalf("%s with %d expired rows does not seek the live expiring window by date:\n%s", query.name, backlog, planText)
+			if !strings.Contains(planText, "SEARCH cm USING INDEX channel_messages_expiring_post_idx (channel_id=? AND expires_at>?)") {
+				t.Fatalf("%s with %d expired rows does not seek the expiring posts by stored expiry:\n%s", query.name, backlog, planText)
 			}
 			plans = append(plans, planText)
 
@@ -158,7 +169,7 @@ func TestChannelHistoryUnexpiredPagesSkipExpiredBacklog(t *testing.T) {
 			if err := resultRows.Close(); err != nil {
 				t.Fatalf("close %s rows: %v", query.name, err)
 			}
-			want := []int64{newest, newest - 1, newest - 2}
+			want := []int64{newest, newest - 1, newest - 2, newest - 3}
 			if !slices.Equal(got, want) {
 				t.Fatalf("%s with %d expired rows returned %v, want %v", query.name, backlog, got, want)
 			}
