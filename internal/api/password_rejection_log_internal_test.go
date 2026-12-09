@@ -157,7 +157,7 @@ func issueRejectLogChallenge(t *testing.T, h *handlers, fx rejectLogFixture) *tg
 	}
 	challenge, ok := result.(*tg.AccountPassword)
 	if !ok || challenge.SRPID == 0 {
-		t.Fatalf("getPassword = %#v, want an issued challenge", result)
+		t.Fatalf("getPassword returned %T, want an issued challenge", result)
 	}
 	return challenge
 }
@@ -341,6 +341,25 @@ func TestRejectLogKeysAreIndependent(t *testing.T) {
 	}
 	if _, ok := l.admit(rejectLogKey{userID: 8, limiter: "account"}, t0, until); !ok {
 		t.Fatal("account denial for user 8 was suppressed by user 7's line")
+	}
+}
+
+// TestRejectLogZeroDeadlineIsWrittenAndKeepsNoBucket checks the guard for a
+// denial that names no window. Such a denial cannot be suppressed against any
+// window, so each one is written, and none leaves a bucket behind.
+func TestRejectLogZeroDeadlineIsWrittenAndKeepsNoBucket(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	key := rejectLogKey{userID: 3, limiter: rejectLimiterAccount}
+	t0 := time.Unix(1000, 0)
+
+	for i := range 3 {
+		if n, ok := l.admit(key, t0, time.Time{}); !ok || n != 0 {
+			t.Fatalf("zero-deadline denial %d = (%d, %v), want (0, true)", i+1, n, ok)
+		}
+	}
+	if len(l.windows) != 0 {
+		t.Fatalf("zero-deadline denials left %d buckets, want none", len(l.windows))
 	}
 }
 

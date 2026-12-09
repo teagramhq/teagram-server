@@ -28,12 +28,21 @@ const (
 	rejectLogExpirePerCall = 4
 )
 
+// rejectLimiter names the limiter that answered a denied checkPassword. Only the
+// constants below are valid, so a typo cannot open a second suppression bucket.
+type rejectLimiter string
+
+const (
+	rejectLimiterAccount rejectLimiter = "account"
+	rejectLimiterIP      rejectLimiter = "ip"
+)
+
 // rejectLogKey names one suppression bucket: a server-resolved user id and the
 // limiter that answered. The user id comes from the pending login, so the key
 // space is bounded by accounts that have a password, not by client input.
 type rejectLogKey struct {
 	userID  int64
-	limiter string
+	limiter rejectLimiter
 }
 
 // rejectLogWindow is the state of one bucket: the exact deadline of the denial
@@ -67,6 +76,11 @@ type rejectLog struct {
 // many denials were counted since the last line, which this line carries, and
 // makes until the key's window. now only drives expiry, never the decision.
 func (l *rejectLog) admit(key rejectLogKey, now, until time.Time) (int64, bool) {
+	if until.IsZero() {
+		// A denial with no deadline names no window, so there is nothing to
+		// suppress it against. It is written every time and keeps no bucket.
+		return 0, true
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.expireLocked(now)
@@ -125,12 +139,12 @@ func (h *handlers) logCheckPasswordRejected(r *mtproto.Request, userID int64, ou
 // and limiter already have a line for this denial window. until is the exact end
 // of the window that denied the request. The suppressed count rides on the next
 // line written for that key.
-func (h *handlers) logCheckPasswordRateLimited(r *mtproto.Request, userID int64, limiter string, until time.Time, wait time.Duration) {
+func (h *handlers) logCheckPasswordRateLimited(r *mtproto.Request, userID int64, limiter rejectLimiter, until time.Time, wait time.Duration) {
 	suppressed, ok := h.checkPasswordRejects.admit(rejectLogKey{userID: userID, limiter: limiter}, time.Now(), until)
 	if !ok {
 		return
 	}
 	h.log.Info("check password rejected", "outcome", outcomeRateLimited, "user_id", userID,
-		"listener", listenerName(r.RateLimitListener), "limiter", limiter,
+		"listener", listenerName(r.RateLimitListener), "limiter", string(limiter),
 		"wait_seconds", int64(wait/time.Second), "suppressed", suppressed)
 }

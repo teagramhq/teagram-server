@@ -499,6 +499,52 @@ func TestRateLimitWaitRoundsUp(t *testing.T) {
 	}
 }
 
+// TestReserveRateLimitDenialDeadlineIsRowExpiry pins the exact window end the
+// checkPassword log keys its suppression on: a ReserveRateLimit denial carries
+// the denied row's own expires_at as Deadline, and Wait is that remainder
+// rounded up to whole seconds.
+func TestReserveRateLimitDenialDeadlineIsRowExpiry(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
+	t.Parallel()
+	dsn := pgtest.DSN(t)
+	s, err := store.Open(context.Background(), dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }() //nolint:errcheck // best-effort close
+
+	cfg := store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
+	ctx := context.Background()
+	const subject = 1700
+	const surface = "reserve_deadline"
+
+	if _, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg); err != nil || rl != nil {
+		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
+	}
+
+	// Pin the clock 9.99s short of the row's own expiry, as the wait-rounding
+	// test does, so the rounding is the only thing the Wait can show.
+	expiresAt, err := store.RateLimitExpiresAt(ctx, s, subject, surface)
+	if err != nil {
+		t.Fatalf("read expires_at: %v", err)
+	}
+	store.SetNowFunc(s, func() time.Time { return expiresAt.Add(-9990 * time.Millisecond) })
+
+	_, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
+	if err != nil {
+		t.Fatalf("denied reserve: %v", err)
+	}
+	if rl == nil {
+		t.Fatal("second reserve: expected denial, got allowed")
+	}
+	if !rl.Deadline.Equal(expiresAt) {
+		t.Errorf("Deadline = %v, want the denied row's expires_at %v", rl.Deadline, expiresAt)
+	}
+	if rl.Wait != 10*time.Second {
+		t.Errorf("Wait = %v, want 10s: the 9.99s remainder rounded up", rl.Wait)
+	}
+}
+
 // TestCheckRateLimitBudgetNoRow proves that a budget check on a surface with
 // no row returns nil (allowed) without creating one. This is the invariant that
 // prevents a read-only check from silently seeding a counter.
