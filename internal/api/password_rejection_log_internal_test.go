@@ -482,6 +482,40 @@ func TestCheckPasswordLogsIPRateLimitOnPublicListener(t *testing.T) {
 	assertNoSecretMaterial(t, logs.String(), withProofSecrets(fx.secrets, proof))
 }
 
+// TestCheckPasswordTailnetSkipsIPLimiter checks that a tailnet request is never
+// held by the IP limiter, even with that limiter configured. Each attempt reaches
+// the proof check, and no line names the ip limiter.
+func TestCheckPasswordTailnetSkipsIPLimiter(t *testing.T) {
+	t.Parallel()
+	fx := newRejectLogFixture(t, "+15551298112", 12)
+	var logs strings.Builder
+	h := rejectLogHandler(fx.store, &logs)
+	h.rateLimitCheckPassword = store.RateLimitConfig{Limit: 100, Window: time.Minute}
+	h.rateLimitCheckPasswordIP = store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
+	proof := srpIDZeroProof()
+
+	tailnet := func() *mtproto.Request {
+		r := &mtproto.Request{Ctx: context.Background(), AuthKeyID: fx.authKeyID, ClientAddr: netip.MustParseAddr("192.0.2.77")}
+		mtproto.MarkRequestTailnetForTesting(r)
+		return r
+	}
+	for i := range 2 {
+		if err := checkPasswordCall(t, h, tailnet(), proof); !tgerr.Is(err, "SRP_ID_INVALID") {
+			t.Fatalf("tailnet attempt %d = %v, want SRP_ID_INVALID", i+1, err)
+		}
+	}
+
+	if strings.Contains(logs.String(), "limiter=ip") {
+		t.Fatalf("tailnet request was limited by the ip limiter:\n%s", logs.String())
+	}
+	lines := rejectLines(logs.String())
+	requireLineCount(t, lines, 2)
+	for _, line := range lines {
+		requireContains(t, line, "outcome=srp_id_invalid", "listener=tailnet")
+	}
+	assertNoSecretMaterial(t, logs.String(), withProofSecrets(fx.secrets, proof))
+}
+
 // TestCheckPasswordLogsUnparseableAddressFloodWait covers the third FLOOD_WAIT
 // exit: a public request whose client address cannot be bucketed is refused by
 // reserveRateLimitIP as an error, not a denial, and must still be logged.

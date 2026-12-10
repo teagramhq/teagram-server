@@ -2,6 +2,8 @@ package api
 
 import (
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -210,29 +212,59 @@ func TestRejectLogKeysAreIndependent(t *testing.T) {
 	}
 }
 
-// TestRejectLogZeroDeadlineIsWrittenAndKeepsNoBucket checks the guard for a
-// denial that names no window. Such a denial cannot be suppressed against any
-// window, so each one is written, and none leaves a bucket behind.
-func TestRejectLogZeroDeadlineIsWrittenAndKeepsNoBucket(t *testing.T) {
+// TestRejectLogZeroDeadlineUsesTheConfiguredWindow checks a denial that names no
+// store window. It takes the configured window containing now, so the first one
+// writes and the rest of that window are counted, never written line by line.
+func TestRejectLogZeroDeadlineUsesTheConfiguredWindow(t *testing.T) {
 	t.Parallel()
 	var l rejectLog
-	key := rejectLogKey{userID: 3, limiter: rejectLimiterAccount}
+	key := rejectLogKey{userID: 3, limiter: rejectLimiterIP}
 	t0 := time.Unix(1000, 0)
+	const window = 10 * time.Second
 
-	for i := range 3 {
-		if n, ok := l.admit(key, t0, time.Time{}, 10*time.Second); !ok || n != 0 {
-			t.Fatalf("zero-deadline denial %d = (%d, %v), want (0, true)", i+1, n, ok)
+	if n, ok := l.admit(key, t0, time.Time{}, window); !ok || n != 0 {
+		t.Fatalf("first zero-deadline denial = (%d, %v), want (0, true)", n, ok)
+	}
+	for i := range 2 {
+		if _, ok := l.admit(key, t0.Add(time.Duration(i+1)*time.Second), time.Time{}, window); ok {
+			t.Fatalf("zero-deadline denial %d of the window wrote a line", i+1)
 		}
 	}
-	if len(l.windows) != 0 {
-		t.Fatalf("zero-deadline denials left %d buckets, want none", len(l.windows))
+	if _, ok := l.windows[key]; !ok {
+		t.Fatal("zero-deadline denials kept no bucket, so they cannot be suppressed")
+	}
+}
+
+// TestRejectLogConcurrentAdmitWritesOneLinePerWindow runs many denials of one key
+// and window at once. The mutex is what bounds the flood, so exactly one of them
+// may write.
+func TestRejectLogConcurrentAdmitWritesOneLinePerWindow(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	key := rejectLogKey{userID: 9, limiter: rejectLimiterAccount}
+	t0 := time.Unix(1000, 0)
+	const window = time.Minute
+	until := t0.Add(window)
+	const denials = 64
+
+	var wrote atomic.Int64
+	var wg sync.WaitGroup
+	for range denials {
+		wg.Go(func() {
+			if _, ok := l.admit(key, t0, until, window); ok {
+				wrote.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if got := wrote.Load(); got != 1 {
+		t.Fatalf("%d concurrent denials of one window wrote %d lines, want 1", denials, got)
 	}
 }
 
 // TestRejectLogExpiresAFewBucketsPerAdmission checks that expiry is bounded: one
-// admission retires at most rejectLogExpirePerCall buckets, the rest follow on
-// later admissions, and a bucket still owing a count survives until its next
-// line carries that count.
+// admission retires at most rejectLogExpirePerCall buckets, and the rest follow
+// on later admissions. A bucket owing a count is retired with it.
 func TestRejectLogExpiresAFewBucketsPerAdmission(t *testing.T) {
 	t.Parallel()
 	var l rejectLog
@@ -276,12 +308,12 @@ func TestRejectLogExpiresAFewBucketsPerAdmission(t *testing.T) {
 			t.Fatalf("expired quiet key %d was never retired", id)
 		}
 	}
-	if _, ok := l.windows[counted]; !ok {
-		t.Fatal("expired bucket with a pending count was dropped; its count would be lost")
+	if _, ok := l.windows[counted]; ok {
+		t.Fatal("expired bucket with a pending count was kept; the threat model prunes expired windows")
 	}
 	n, ok := l.admit(counted, late, late.Add(window), window)
-	if !ok || n != 1 {
-		t.Fatalf("counted key after its window = (%d, %v), want (1, true)", n, ok)
+	if !ok || n != 0 {
+		t.Fatalf("counted key after its window = (%d, %v), want (0, true): the lost count is not carried", n, ok)
 	}
 }
 
@@ -350,7 +382,10 @@ func TestRejectLogExpiriesPopsEarliestDeadlineFirst(t *testing.T) {
 	}
 	var prev time.Time
 	for i := range offsets {
-		e := q.pop()
+		e, ok := q.pop()
+		if !ok {
+			t.Fatalf("pop %d reported an empty heap with %d entries left", i, len(offsets)-i)
+		}
 		if i > 0 && e.until.Before(prev) {
 			t.Fatalf("pop %d returned %s after %s, want non-decreasing deadlines", i, e.until, prev)
 		}

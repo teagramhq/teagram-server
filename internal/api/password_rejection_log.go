@@ -32,8 +32,9 @@ const (
 	rejectLogExpirePerCall = 4
 )
 
-// rejectLimiter names the limiter that answered a denied checkPassword. Only the
-// constants below are valid, so a typo cannot open a second suppression bucket.
+// rejectLimiter names the limiter that answered a denied checkPassword. Callers
+// pass only the constants below. The type does not stop a string literal from
+// converting to it, so a new value needs a new constant here, not a literal.
 type rejectLimiter string
 
 const (
@@ -90,9 +91,13 @@ func (q *rejectLogExpiries) push(e rejectLogExpiry) {
 	}
 }
 
-// pop removes and returns the earliest deadline. The heap must not be empty.
-func (q *rejectLogExpiries) pop() rejectLogExpiry {
+// pop removes and returns the earliest deadline. It reports false on an empty
+// heap.
+func (q *rejectLogExpiries) pop() (rejectLogExpiry, bool) {
 	h := *q
+	if len(h) == 0 {
+		return rejectLogExpiry{}, false
+	}
 	top := h[0]
 	last := len(h) - 1
 	h[0] = h[last]
@@ -107,7 +112,7 @@ func (q *rejectLogExpiries) pop() rejectLogExpiry {
 			least = c
 		}
 		if least == i {
-			return top
+			return top, true
 		}
 		h[i], h[least] = h[least], h[i]
 		i = least
@@ -159,13 +164,12 @@ func rejectLogFor(s *store.Store) *rejectLog {
 // extend past the reach writes, so overlap alone cannot silence a continuous
 // attack for longer than one window. Otherwise it writes, returns how many
 // denials were counted since the last line, which this line carries, and makes
-// until the key's horizon and until+window its reach. now only drives expiry,
-// never the decision.
+// until the key's horizon and until+window its reach. A zero until names no
+// store window, so it takes the configured window containing now. now otherwise
+// only drives expiry.
 func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Duration) (int64, bool) {
 	if until.IsZero() {
-		// A denial with no deadline names no window, so there is nothing to
-		// suppress it against. It is written every time and keeps no bucket.
-		return 0, true
+		until = now.Truncate(window).Add(window)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -188,36 +192,37 @@ func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Du
 	if seen {
 		suppressed = w.suppressed
 	}
-	l.arm(key, rejectLogWindow{until: until, reach: until.Add(window), queued: until})
+	l.arm(key, rejectLogWindow{until: until, reach: until.Add(window)})
 	return suppressed, true
 }
 
-// arm stores the bucket for key and queues its one live expiry entry at
-// w.queued. It is the only writer of queued and the only place an expiry entry
-// is pushed, so the heap holds the live entry for each key plus stale ones, and
-// the two cannot drift apart. The caller holds l.mu.
+// arm stores the bucket for key with its horizon at w.until and queues its one
+// live expiry entry there. It is the only writer of queued and the only place an
+// expiry entry is pushed, so the heap holds the live entry for each key plus
+// stale ones, and the two cannot drift apart. The caller holds l.mu.
 func (l *rejectLog) arm(key rejectLogKey, w rejectLogWindow) {
 	if l.windows == nil {
 		l.windows = make(map[rejectLogKey]rejectLogWindow)
 	}
+	w.queued = w.until
 	l.windows[key] = w
 	l.expiry.push(rejectLogExpiry{key: key, until: w.queued})
 }
 
 // expireLocked retires at most rejectLogExpirePerCall buckets from the head of
 // the expiry heap, which is the earliest deadline. A bucket is dropped once its
-// window has been over for rejectLogRetain and it owes no count. Each key has
-// one live entry, the one its bucket queued. An entry that is not live is stale
-// and is discarded. A live entry whose horizon moved on through overlap is
-// requeued once, at the new end, so the heap holds at most one entry per key
-// plus the stale ones not yet reached. A bucket still holding a count stays, so
-// its next line can carry the count.
+// window has been over for rejectLogRetain, even if it still owes a count: the
+// threat model prunes expired windows, and the count it owed is lost with it.
+// Each key has one live entry, the one its bucket queued. An entry that is not
+// live is stale and is discarded. A live entry whose horizon moved on through
+// overlap is requeued once, at the new end, so the heap holds at most one entry
+// per key plus the stale ones not yet reached.
 func (l *rejectLog) expireLocked(now time.Time) {
 	for range rejectLogExpirePerCall {
 		if len(l.expiry) == 0 || now.Before(l.expiry[0].until.Add(rejectLogRetain)) {
 			return
 		}
-		e := l.expiry.pop()
+		e, _ := l.expiry.pop()
 		w, ok := l.windows[e.key]
 		switch {
 		case !ok:
@@ -226,9 +231,8 @@ func (l *rejectLog) expireLocked(now time.Time) {
 		case w.until.After(e.until):
 			// The horizon moved on through overlapping buckets. The live entry waits
 			// for the new end.
-			w.queued = w.until
 			l.arm(e.key, w)
-		case w.until.Equal(e.until) && w.suppressed == 0:
+		default:
 			delete(l.windows, e.key)
 		}
 	}
