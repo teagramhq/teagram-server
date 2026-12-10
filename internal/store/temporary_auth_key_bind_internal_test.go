@@ -101,17 +101,22 @@ func TestBindTemporaryAuthKeyIsOneConditionalWrite(t *testing.T) {
 		t.Fatalf("bind with expires_at in the past: bound=%v err=%v, want no write", bound, err)
 	}
 
-	// Each bind is capped at the stored expiry, never the requested one: the
-	// earlier-expiry key ends at soon, and the one-second key keeps its own
-	// lifetime. The rows are read back, so no wait is needed.
-	var otherExpiresAt time.Time
+	// The row checks read expires_at with PostgreSQL interval arithmetic. SQLite
+	// stores integer seconds, so they run on PostgreSQL only, and the bind
+	// behaviour above runs on both dialects.
+	if s.isSQLite() {
+		return
+	}
+	// Each bind is capped at the stored expiry, never the requested one. The
+	// rows are read back, so no wait is needed.
+	var earlyExpiresAt time.Time
 	if err := s.rawDB().QueryRow(ctx,
 		`SELECT expires_at FROM temporary_auth_keys WHERE id = $1`, otherTemporaryID,
-	).Scan(&otherExpiresAt); err != nil {
+	).Scan(&earlyExpiresAt); err != nil {
 		t.Fatalf("read capped expiry: %v", err)
 	}
-	if otherExpiresAt.Unix() != soon {
-		t.Fatalf("bound expiry = %d, want the earlier requested expiry %d", otherExpiresAt.Unix(), soon)
+	if earlyExpiresAt.Unix() != soon {
+		t.Fatalf("bound expiry = %d, want the earlier requested expiry %d", earlyExpiresAt.Unix(), soon)
 	}
 	var shortLifetimeMicros int64
 	if err := s.rawDB().QueryRow(ctx,
