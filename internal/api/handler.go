@@ -59,8 +59,8 @@ type handlers struct {
 	// chatRemovalIssueHook pauses getDifference after it builds the response
 	// cursor and before it atomically reserves the removal token.
 	chatRemovalIssueHook func()
-	// getDialogsBeforeLoadChatsHook is a test-only pause after dialog/create-row
-	// hydration and before current chat metadata is loaded.
+	// getDialogsBeforeLoadChatsHook is a test-only pause after dialog assembly and
+	// before the page's chat snapshot is read.
 	getDialogsBeforeLoadChatsHook func()
 	// logLoginCodes gates the one log call that carries credential material.
 	logLoginCodes bool

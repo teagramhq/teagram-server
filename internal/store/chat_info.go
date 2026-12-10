@@ -21,10 +21,15 @@ type ChatInfoSnapshot struct {
 	EntitledUsers      map[int64]bool
 }
 
-// ChatListInfoSnapshot is the bounded read set for messages.getChats.
+// ChatListInfoSnapshot is the bounded read set for messages.getChats and for
+// any reply that renders a basic chat for a viewer. Membership, metadata, counts
+// and the requested member lists all come from one repeatable-read snapshot.
 type ChatListInfoSnapshot struct {
 	Chats             map[int64]Chat
 	ParticipantCounts map[int64]int64
+	// Participants holds the member list of each requested chat the viewer is a
+	// member of. A chat the viewer is not in has no entry.
+	Participants map[int64][]Participant
 }
 
 // SetChatInfoSnapshotHook installs the test-only pause between the membership
@@ -37,17 +42,38 @@ func SetChatListInfoSnapshotHook(s *Store, fn func([]int64)) {
 	s.chatListInfoSnapshotHook = fn
 }
 
+// SetChatListInfoBeforeSnapshotHook installs the test-only pause before the
+// member-chat snapshot opens. Production callers leave it nil.
+func SetChatListInfoBeforeSnapshotHook(s *Store, fn func()) {
+	s.chatListInfoBeforeSnapshotHook = fn
+}
+
 // ChatListInfoForMemberSnapshot returns metadata and participant counts only
 // for requested chats where viewerID has a participant row. Membership,
 // metadata and counts share one read-only snapshot; the count query receives
 // only chat IDs selected by that membership check.
 func (s *Store) ChatListInfoForMemberSnapshot(ctx context.Context, viewerID int64, chatIDs []int64) (ChatListInfoSnapshot, error) {
+	return s.ChatListInfoWithParticipantsForMemberSnapshot(ctx, viewerID, chatIDs, nil)
+}
+
+// ChatListInfoWithParticipantsForMemberSnapshot is ChatListInfoForMemberSnapshot
+// that also returns the member list of each participantChatIDs entry the viewer
+// is a member of. Membership, metadata, counts and member lists come from one
+// repeatable-read snapshot, so a reply built from it never pairs a member list
+// from one moment with a membership decision from another. participantChatIDs
+// is read only for chats selected by the membership check; with none requested
+// the member-list query does not run.
+func (s *Store) ChatListInfoWithParticipantsForMemberSnapshot(ctx context.Context, viewerID int64, chatIDs, participantChatIDs []int64) (ChatListInfoSnapshot, error) {
 	snapshot := ChatListInfoSnapshot{
 		Chats:             map[int64]Chat{},
 		ParticipantCounts: map[int64]int64{},
+		Participants:      map[int64][]Participant{},
 	}
 	if len(chatIDs) == 0 {
 		return snapshot, nil
+	}
+	if hook := s.chatListInfoBeforeSnapshotHook; hook != nil {
+		hook()
 	}
 
 	tx, err := s.beginTx(ctx, pgx.TxOptions{
@@ -89,6 +115,24 @@ func (s *Store) ChatListInfoForMemberSnapshot(ctx context.Context, viewerID int6
 	}
 	for _, row := range countRows {
 		snapshot.ParticipantCounts[row.ChatID] = row.ParticipantCount
+	}
+
+	memberListIDs := make([]int64, 0, len(participantChatIDs))
+	for _, id := range selectedIDs {
+		if slices.Contains(participantChatIDs, id) {
+			memberListIDs = append(memberListIDs, id)
+		}
+	}
+	if len(memberListIDs) > 0 {
+		participantRows, err := qtx.ChatParticipantsByChatIDs(ctx, memberListIDs)
+		if err != nil {
+			return ChatListInfoSnapshot{}, fmt.Errorf("select member chat participants: %w", err)
+		}
+		for _, row := range participantRows {
+			snapshot.Participants[row.ChatID] = append(snapshot.Participants[row.ChatID], Participant{
+				UserID: row.UserID, InviterID: row.InviterID, Date: row.Date.Time, Admin: row.IsAdmin,
+			})
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {

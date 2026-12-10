@@ -775,11 +775,20 @@ func (h *handlers) buildUpdateBatch(ctx context.Context, userID int64, fromPts i
 		return updateBatch{}, err
 	}
 
+	// Every basic chat this batch renders, and every create row's chat, is read in
+	// one snapshot. A removed viewer's batch then never pairs a member list with a
+	// ChatForbidden for the same chat.
+	snapshotChatIDs, createChatIDs := batchChatSnapshotIDs(events, msgs)
+	chatSnapshot, err := h.store.ChatListInfoWithParticipantsForMemberSnapshot(ctx, userID, snapshotChatIDs, createChatIDs)
+	if err != nil {
+		return updateBatch{}, err
+	}
+
 	peers := map[int64]bool{}
 	basicChats := map[int64]bool{}
 	channels := map[int64]bool{}
 	for _, ev := range events {
-		up, refs, chatRefs, channelRefs, uerr := h.eventToUpdate(ctx, userID, ev, msgs, files, pollViews)
+		up, refs, chatRefs, channelRefs, uerr := h.eventToUpdate(ctx, userID, ev, msgs, files, pollViews, chatSnapshot)
 		if uerr != nil {
 			return updateBatch{}, uerr
 		}
@@ -807,7 +816,7 @@ func (h *handlers) buildUpdateBatch(ctx context.Context, userID int64, fromPts i
 	if err != nil {
 		return updateBatch{}, err
 	}
-	b.chats, err = h.loadChats(ctx, basicChats, userID)
+	b.chats, err = h.loadChatsFromSnapshot(ctx, chatIDList(basicChats), userID, chatSnapshot)
 	if err != nil {
 		return updateBatch{}, err
 	}
@@ -846,12 +855,37 @@ func (h *handlers) batchMessages(ctx context.Context, userID int64, events []sto
 	return h.store.MessagesByOwnerLocalIDs(ctx, userID, localIDs)
 }
 
+// batchChatSnapshotIDs names the basic chats an update batch renders and the
+// subset whose create row needs a member list. It is a superset of what
+// eventToUpdate returns, so every chat the batch renders is in the batch's
+// snapshot: message chat peers, and the chat a participant-delete event names.
+func batchChatSnapshotIDs(events []store.Event, msgs map[int64]store.Message) (chatIDs, createChatIDs []int64) {
+	chats := map[int64]bool{}
+	creates := map[int64]bool{}
+	for _, m := range msgs {
+		if m.PeerType != store.PeerTypeChat {
+			continue
+		}
+		chats[m.PeerID] = true
+		if m.Action == store.ChatActionCreate && !m.Deleted {
+			creates[m.PeerID] = true
+		}
+	}
+	for _, ev := range events {
+		if ev.Type == store.EventChatParticipantDelete {
+			chats[ev.LocalID] = true
+		}
+	}
+	return chatIDList(chats), chatIDList(creates)
+}
+
 // eventToUpdate builds the wire update for one event owned by userID, returning
 // the update, the user ids it references, the chat ids (basic chats only) and
 // the channel ids it references. A nil update (message vanished, or an empty
 // read marker) is skipped by the caller.
-// msgs and files are the batch's pre-loaded rows and their media.
-func (h *handlers) eventToUpdate(ctx context.Context, userID int64, ev store.Event, msgs map[int64]store.Message, files *messageMedia, pollViews map[int64]store.Poll) (tg.UpdateClass, []int64, []int64, []int64, error) {
+// msgs and files are the batch's pre-loaded rows and their media. chats is the
+// batch's snapshot, which supplies the member list of a create row.
+func (h *handlers) eventToUpdate(ctx context.Context, userID int64, ev store.Event, msgs map[int64]store.Message, files *messageMedia, pollViews map[int64]store.Poll, chats store.ChatListInfoSnapshot) (tg.UpdateClass, []int64, []int64, []int64, error) {
 	switch ev.Type {
 	case store.EventNewMessage, store.EventEdit:
 		m, ok := msgs[ev.LocalID]
@@ -874,20 +908,7 @@ func (h *handlers) eventToUpdate(ctx context.Context, userID int64, ev store.Eve
 		// An empty list is what a non-member gets.
 		var createUsers []int64
 		if m.Action == store.ChatActionCreate {
-			member, merr := h.store.IsMember(ctx, m.PeerID, userID)
-			if merr != nil {
-				return nil, nil, nil, nil, merr
-			}
-			if member {
-				parts, perr := h.store.Participants(ctx, m.PeerID)
-				if perr != nil {
-					return nil, nil, nil, nil, perr
-				}
-				createUsers = make([]int64, len(parts))
-				for i, p := range parts {
-					createUsers[i] = p.UserID
-				}
-			}
+			createUsers = createRowUsers(chats, m.PeerID)
 		}
 		tlMsg := h.messageToTL(m, createUsers, files, nil, nil, h.dcID)
 		if poll, ok := pollViews[m.LocalID]; ok {
@@ -1118,16 +1139,32 @@ func (h *handlers) entitledUserIDs(ctx context.Context, viewerID int64, ids []in
 // repeatable-read snapshot. A cache populated while rendering a create action
 // cannot authorize metadata read after that member has been removed.
 func (h *handlers) loadChats(ctx context.Context, ids map[int64]bool, viewerID int64) ([]tg.ChatClass, error) {
-	chatIDs := make([]int64, 0, len(ids))
-	for id := range ids {
-		chatIDs = append(chatIDs, id)
-	}
+	chatIDs := chatIDList(ids)
 	snapshot, err := h.store.ChatListInfoForMemberSnapshot(ctx, viewerID, chatIDs)
 	if err != nil {
 		return nil, err
 	}
+	return h.loadChatsFromSnapshot(ctx, chatIDs, viewerID, snapshot)
+}
 
-	chats := make([]tg.ChatClass, 0, len(ids))
+// chatIDList returns the keys of ids as a slice, for the snapshot reads that take
+// one.
+func chatIDList(ids map[int64]bool) []int64 {
+	out := make([]int64, 0, len(ids))
+	for id := range ids {
+		out = append(out, id)
+	}
+	return out
+}
+
+// loadChatsFromSnapshot renders the basic chats in chatIDs from a snapshot the
+// caller already holds. Use it when the same reply also renders create-row member
+// lists or other chat state, so every chat in the reply comes from one snapshot.
+// A chat absent from the snapshot is either gone or one the viewer is not in; the
+// existence check below tells those apart, and only a non-member gets
+// ChatForbidden.
+func (h *handlers) loadChatsFromSnapshot(ctx context.Context, chatIDs []int64, viewerID int64, snapshot store.ChatListInfoSnapshot) ([]tg.ChatClass, error) {
+	chats := make([]tg.ChatClass, 0, len(chatIDs))
 	for _, id := range chatIDs {
 		chat, ok := snapshot.Chats[id]
 		if !ok {
