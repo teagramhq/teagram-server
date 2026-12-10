@@ -51,8 +51,8 @@ type RateLimitResult struct {
 	// from one. It is telemetry metadata only and is not persisted.
 	Surface RateLimitResultSurface
 	// Deadline is the exact end of the denying fixed window. Wait is rounded up
-	// to whole seconds, so it can run past this point. ReserveRateLimit sets it;
-	// other denials leave it zero.
+	// to whole seconds, so it can run past this point. ReserveRateLimitWithDeadline
+	// sets it; every other denial leaves it zero.
 	Deadline time.Time
 }
 
@@ -334,12 +334,26 @@ func (s *Store) ChargeRateLimit(ctx context.Context, subjectID int64, surface st
 // ReserveRateLimit atomically reserves a token for the given subject/surface.
 // Returns a RateLimitReservation on success (carrying the window start for
 // potential refunds), a RateLimitResult on denial, or an error on storage
-// failure.
+// failure. A denial carries the wait but no Deadline; a caller that logs the
+// window end uses ReserveRateLimitWithDeadline.
 //
 // This is the admission step for the reserve-then-refund pattern used by
 // auth.checkPassword: a token is consumed before SRP verification, and
 // refunded on a valid proof.
 func (s *Store) ReserveRateLimit(ctx context.Context, subjectID int64, surface string, cfg RateLimitConfig) (*RateLimitReservation, *RateLimitResult, error) {
+	return s.reserveRateLimit(ctx, subjectID, surface, cfg, false)
+}
+
+// ReserveRateLimitWithDeadline is ReserveRateLimit, and on denial it also reports
+// the denying window's exact end as Deadline. That read takes the counter row
+// lock until its transaction commits, so it is for callers that key a log line
+// on the window end and nothing else: a denial flood then queues on the row for
+// the length of that transaction.
+func (s *Store) ReserveRateLimitWithDeadline(ctx context.Context, subjectID int64, surface string, cfg RateLimitConfig) (*RateLimitReservation, *RateLimitResult, error) {
+	return s.reserveRateLimit(ctx, subjectID, surface, cfg, true)
+}
+
+func (s *Store) reserveRateLimit(ctx context.Context, subjectID int64, surface string, cfg RateLimitConfig, withDeadline bool) (*RateLimitReservation, *RateLimitResult, error) {
 	if !cfg.enabled() {
 		return nil, nil, nil
 	}
@@ -357,10 +371,26 @@ func (s *Store) ReserveRateLimit(ctx context.Context, subjectID int64, surface s
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, fmt.Errorf("reserve rate limit: %w", err)
 	}
-	if s.reserveGapHook != nil {
-		s.reserveGapHook()
+	if withDeadline {
+		if s.reserveGapHook != nil {
+			s.reserveGapHook()
+		}
+		return s.reserveDeniedTx(ctx, subjectID, surface, cfg)
 	}
-	return s.reserveDeniedTx(ctx, subjectID, surface, cfg)
+
+	// Denied — read expires_at in a fresh snapshot, without a lock.
+	expiresAt, err := s.q.GetRateLimitExpiresAt(ctx, db.GetRateLimitExpiresAtParams{
+		SubjectID: subjectID,
+		Surface:   surface,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Row swept between INSERT and GET — window has expired, allow.
+			return nil, nil, nil
+		}
+		return nil, nil, fmt.Errorf("get rate limit: %w", err)
+	}
+	return nil, &RateLimitResult{Wait: waitUntil(s.now(), expiresAt.Time)}, nil
 }
 
 // reserveDeniedTx reads the denying window's deadline under the counter row lock,
@@ -368,7 +398,8 @@ func (s *Store) ReserveRateLimit(ctx context.Context, subjectID int64, surface s
 // outside the transaction and stands: a window that closed in the gap reports the
 // one-second floor, as the unlocked read did before. The lock keeps a rollover
 // from reopening the window until this deadline is read, so the deadline is the
-// one the denial was decided on.
+// one the denial was decided on. The transaction takes no other lock and no
+// in-process lock, so it has no order against any other lock.
 func (s *Store) reserveDeniedTx(ctx context.Context, subjectID int64, surface string, cfg RateLimitConfig) (*RateLimitReservation, *RateLimitResult, error) {
 	tx, err := s.beginTx(ctx, pgx.TxOptions{})
 	if err != nil {

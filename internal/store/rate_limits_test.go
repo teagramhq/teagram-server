@@ -524,7 +524,7 @@ func TestReserveRateLimitDenialDeadlineIsRowExpiry(t *testing.T) {
 	const subject = 1700
 	const surface = "reserve_deadline"
 
-	if _, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg); err != nil || rl != nil {
+	if _, rl, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg); err != nil || rl != nil {
 		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
 	}
 
@@ -536,7 +536,7 @@ func TestReserveRateLimitDenialDeadlineIsRowExpiry(t *testing.T) {
 	}
 	store.SetNowFunc(s, func() time.Time { return expiresAt.Add(-9990 * time.Millisecond) })
 
-	_, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
+	_, rl, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg)
 	if err != nil {
 		t.Fatalf("denied reserve: %v", err)
 	}
@@ -574,7 +574,7 @@ func TestReserveRateLimitDeniedDeadlineSurvivesRollover(t *testing.T) {
 	const subject = 1800
 	const surface = "reserve_rollover"
 
-	if _, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg); err != nil || rl != nil {
+	if _, rl, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg); err != nil || rl != nil {
 		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
 	}
 	denyingDeadline, err := store.RateLimitExpiresAt(ctx, s, subject, surface)
@@ -605,14 +605,14 @@ func TestReserveRateLimitDeniedDeadlineSurvivesRollover(t *testing.T) {
 				rolled <- err
 				return
 			}
-			_, _, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
+			_, _, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg)
 			rolled <- err
 		}()
 		waitErr = waitForRateLimitRowLock(ctx, conn)
 	})
 	defer store.SetDeniedHook(s, nil)
 
-	_, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
+	_, rl, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg)
 	if err != nil {
 		t.Fatalf("denied reserve: %v", err)
 	}
@@ -657,7 +657,7 @@ func TestReserveRateLimitGapClosureStaysDenied(t *testing.T) {
 	const subject = 1801
 	const surface = "reserve_gap_closure"
 
-	if _, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg); err != nil || rl != nil {
+	if _, rl, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg); err != nil || rl != nil {
 		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
 	}
 
@@ -668,7 +668,7 @@ func TestReserveRateLimitGapClosureStaysDenied(t *testing.T) {
 	})
 	defer store.SetReserveGapHook(s, nil)
 
-	res, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
+	res, rl, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg)
 	if err != nil {
 		t.Fatalf("denied reserve: %v", err)
 	}
@@ -680,6 +680,45 @@ func TestReserveRateLimitGapClosureStaysDenied(t *testing.T) {
 	}
 	if rl.Wait != time.Second {
 		t.Errorf("Wait = %v, want the 1s floor for a window already past its end", rl.Wait)
+	}
+}
+
+// TestReserveRateLimitDenialCarriesNoDeadline pins the plain reserve the download
+// lanes use: a denial carries its wait and no Deadline, because only the
+// checkPassword log reads the window end and only ReserveRateLimitWithDeadline
+// takes the counter row lock to read it.
+func TestReserveRateLimitDenialCarriesNoDeadline(t *testing.T) {
+	t.Parallel()
+	s, err := store.Open(context.Background(), pgtest.DSN(t), pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	cfg := store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
+	ctx := context.Background()
+	const subject = 1802
+	const surface = "reserve_no_deadline"
+
+	if _, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg); err != nil || rl != nil {
+		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
+	}
+	res, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
+	if err != nil {
+		t.Fatalf("denied reserve: %v", err)
+	}
+	if res != nil || rl == nil {
+		t.Fatalf("second reserve = (%v, %v), want denial", res, rl)
+	}
+	if !rl.Deadline.IsZero() {
+		t.Errorf("Deadline = %v, want zero for an unlocked denial", rl.Deadline)
+	}
+	if rl.Wait <= 0 {
+		t.Errorf("Wait = %v, want the remaining window", rl.Wait)
 	}
 }
 

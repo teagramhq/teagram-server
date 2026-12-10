@@ -84,7 +84,7 @@ type Store struct {
 	// each own their own hook without racing.
 	deniedHook func()
 
-	// reserveGapHook is a test-only callback fired in ReserveRateLimit after the
+	// reserveGapHook is a test-only callback fired in ReserveRateLimitWithDeadline after the
 	// attempt denies and before the denial's locked read. Scoped to the Store for
 	// the reason deniedHook is.
 	reserveGapHook func()
