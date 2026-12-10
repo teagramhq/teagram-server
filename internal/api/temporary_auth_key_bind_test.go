@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"crypto/aes"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gotd/ige"
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/exchange"
@@ -259,6 +261,45 @@ func TestBindTempAuthKeyRejectsEveryUnverifiedField(t *testing.T) {
 			requireBindRejected(t, f, f.temp, parts.request(t, f.perm), msgID, "ENCRYPTED_MESSAGE_INVALID")
 		})
 	}
+}
+
+// encryptBindWithSeqNo builds the bind envelope with an explicit seq_no. gotd's
+// helper always writes 0, so the non-zero case is encrypted here.
+func encryptBindWithSeqNo(t *testing.T, perm crypto.AuthKey, msgID int64, seqNo int32, inner crypto.BindAuthKeyInner) []byte {
+	t.Helper()
+	payload := &bin.Buffer{}
+	if err := payload.Encode(&inner); err != nil {
+		t.Fatalf("encode inner: %v", err)
+	}
+	plaintext := &bin.Buffer{}
+	plaintext.Put(make([]byte, 16))
+	plaintext.PutLong(msgID)
+	plaintext.PutInt32(seqNo)
+	plaintext.PutInt(len(payload.Buf))
+	plaintext.Put(payload.Buf)
+	msgKey := crypto.MessageKeyV1(plaintext.Buf)
+	if rem := len(plaintext.Buf) % aes.BlockSize; rem != 0 {
+		plaintext.Buf = append(plaintext.Buf, make([]byte, aes.BlockSize-rem)...)
+	}
+	key, iv := crypto.KeysV1(perm.Value, msgKey)
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		t.Fatalf("aes cipher: %v", err)
+	}
+	data := make([]byte, len(plaintext.Buf))
+	ige.EncryptBlocks(block, iv[:], data, plaintext.Buf)
+	out := append([]byte{}, perm.ID[:]...)
+	out = append(out, msgKey[:]...)
+	return append(out, data...)
+}
+
+func TestBindTempAuthKeyRejectsNonZeroSeqNoWithoutBinding(t *testing.T) {
+	f := newBindFixture(t)
+	msgID := newMsgID()
+	parts := f.validParts(msgID)
+	bind := parts.request(t, f.perm)
+	bind.EncryptedMessage = encryptBindWithSeqNo(t, f.perm, msgID, 3, parts.inner)
+	requireBindRejected(t, f, f.temp, bind, msgID, "ENCRYPTED_MESSAGE_INVALID")
 }
 
 func TestBindTempAuthKeyRejectsBadMsgKey(t *testing.T) {
