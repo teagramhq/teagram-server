@@ -18,6 +18,7 @@ import (
 	gotdauth "github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/config"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
@@ -34,14 +35,51 @@ type rejectLogFixture struct {
 	user      store.User
 	authKeyID [8]byte
 	store     *store.Store
+	dsn       string
 	// secrets are the stored password-derived values no log line may carry.
 	secrets map[string][]byte
 }
 
-func openRejectLogStore(t *testing.T) *store.Store {
+// waitForRejectLogWindowEnd blocks until the database clock is past the latest
+// fixed-window deadline, so the next attempt opens a fresh window. It waits on
+// the deadline the database issued, not on a fixed offset from the test's start,
+// and it runs after the burst that the window must cover. Aging the row instead
+// would start the next window before the logged deadline, which the log reads
+// as an overlap, not as a new window.
+func waitForRejectLogWindowEnd(t *testing.T, dsn string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect to wait for window end: %v", err)
+	}
+	defer func() {
+		if err := conn.Close(ctx); err != nil {
+			t.Errorf("close window-end connection: %v", err)
+		}
+	}()
+	for {
+		var ended bool
+		if err := conn.QueryRow(ctx, `SELECT now() > COALESCE(max(expires_at), now()) FROM rate_limits`).Scan(&ended); err != nil {
+			t.Fatalf("read window deadline: %v", err)
+		}
+		if ended {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("window did not end: %v", ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func openRejectLogStore(t *testing.T) (*store.Store, string) {
 	t.Helper()
 	ctx := context.Background()
-	s, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore())
+	dsn := pgtest.DSN(t)
+	s, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithoutBlobStore())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -50,13 +88,13 @@ func openRejectLogStore(t *testing.T) *store.Store {
 			t.Errorf("close store: %v", err)
 		}
 	})
-	return s
+	return s, dsn
 }
 
 func newRejectLogFixture(t *testing.T, phone string, keyByte byte) rejectLogFixture {
 	t.Helper()
 	ctx := context.Background()
-	s := openRejectLogStore(t)
+	s, dsn := openRejectLogStore(t)
 
 	user, err := s.CreateUser(ctx, phone)
 	if err != nil {
@@ -98,6 +136,7 @@ func newRejectLogFixture(t *testing.T, phone string, keyByte byte) rejectLogFixt
 		user:      user,
 		authKeyID: authKeyID,
 		store:     s,
+		dsn:       dsn,
 		secrets: map[string][]byte{
 			"verifier":  verifier,
 			"augmented": augmentedSalt1,
@@ -399,8 +438,8 @@ func TestCheckPasswordRateLimitedLineCarriesSuppressedCount(t *testing.T) {
 		}
 	}
 
-	// Wait past the window's exact end, then spend the next window's token.
-	time.Sleep(window + 100*time.Millisecond)
+	// Wait out the window, then spend the next window's token.
+	waitForRejectLogWindowEnd(t, fx.dsn)
 	if err := call(); !tgerr.Is(err, "SRP_ID_INVALID") {
 		t.Fatalf("window two spend = %v, want SRP_ID_INVALID", err)
 	}
@@ -563,7 +602,7 @@ func TestCheckPasswordListenersShareOneSuppressedLine(t *testing.T) {
 	requireLineCount(t, lines, 2)
 	requireContains(t, lines[1], "outcome=rate_limited", "limiter=account", "listener=public", "suppressed=0")
 
-	time.Sleep(window + 100*time.Millisecond)
+	waitForRejectLogWindowEnd(t, fx.dsn)
 	if err := checkPasswordCall(t, tailnet, onTailnet(), proof); !tgerr.Is(err, "SRP_ID_INVALID") {
 		t.Fatalf("tailnet spend in the next window = %v, want SRP_ID_INVALID", err)
 	}
@@ -614,7 +653,7 @@ func TestCheckPasswordOverlappingIPBucketsShareOneLine(t *testing.T) {
 	requireLineCount(t, lines, 3)
 	requireContains(t, lines[2], "outcome=rate_limited", "limiter=ip", "suppressed=0")
 
-	time.Sleep(window + 100*time.Millisecond)
+	waitForRejectLogWindowEnd(t, fx.dsn)
 	if err := checkPasswordCall(t, h, fromAddr("192.0.2.221"), proof); !tgerr.Is(err, "SRP_ID_INVALID") {
 		t.Fatalf("spend in the next window = %v, want SRP_ID_INVALID", err)
 	}

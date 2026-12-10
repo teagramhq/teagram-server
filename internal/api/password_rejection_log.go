@@ -8,14 +8,18 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
-// Outcomes of an auth.checkPassword that ends without a session. Each names its
-// own log line, so an investigation can tell a wrong password from a rate limit
-// from a stale challenge.
+// rejectOutcome names why an auth.checkPassword ended without a session. Each
+// outcome names its own log line, so an investigation can tell a wrong password
+// from a rate limit from a stale challenge. The zero value is no rejection: an
+// internal failure or a success, which logs nothing.
+type rejectOutcome string
+
+// Outcomes of an auth.checkPassword that ends without a session.
 const (
-	outcomeFalseProof   = "false_proof"
-	outcomeNoPassword   = "no_password"
-	outcomeSRPIDInvalid = "srp_id_invalid"
-	outcomeRateLimited  = "rate_limited"
+	outcomeFalseProof   rejectOutcome = "false_proof"
+	outcomeNoPassword   rejectOutcome = "no_password"
+	outcomeSRPIDInvalid rejectOutcome = "srp_id_invalid"
+	outcomeRateLimited  rejectOutcome = "rate_limited"
 )
 
 const (
@@ -184,12 +188,20 @@ func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Du
 	if seen {
 		suppressed = w.suppressed
 	}
+	l.arm(key, rejectLogWindow{until: until, reach: until.Add(window), queued: until})
+	return suppressed, true
+}
+
+// arm stores the bucket for key and queues its one live expiry entry at
+// w.queued. It is the only writer of queued and the only place an expiry entry
+// is pushed, so the heap holds the live entry for each key plus stale ones, and
+// the two cannot drift apart. The caller holds l.mu.
+func (l *rejectLog) arm(key rejectLogKey, w rejectLogWindow) {
 	if l.windows == nil {
 		l.windows = make(map[rejectLogKey]rejectLogWindow)
 	}
-	l.windows[key] = rejectLogWindow{until: until, reach: until.Add(window), queued: until}
-	l.expiry.push(rejectLogExpiry{key: key, until: until})
-	return suppressed, true
+	l.windows[key] = w
+	l.expiry.push(rejectLogExpiry{key: key, until: w.queued})
 }
 
 // expireLocked retires at most rejectLogExpirePerCall buckets from the head of
@@ -215,8 +227,7 @@ func (l *rejectLog) expireLocked(now time.Time) {
 			// The horizon moved on through overlapping buckets. The live entry waits
 			// for the new end.
 			w.queued = w.until
-			l.windows[e.key] = w
-			l.expiry.push(rejectLogExpiry{key: e.key, until: w.until})
+			l.arm(e.key, w)
 		case w.until.Equal(e.until) && w.suppressed == 0:
 			delete(l.windows, e.key)
 		}
@@ -234,8 +245,8 @@ func listenerName(l store.RateLimitListener) string {
 // logCheckPasswordRejected writes the line for a proof that ended without a
 // session. It carries only the outcome, the server-resolved user id and the
 // listener: never the proof, the challenge, or the stored password material.
-func (h *handlers) logCheckPasswordRejected(r *mtproto.Request, userID int64, outcome string) {
-	h.log.Info("check password rejected", "outcome", outcome, "user_id", userID, "listener", listenerName(r.RateLimitListener))
+func (h *handlers) logCheckPasswordRejected(r *mtproto.Request, userID int64, outcome rejectOutcome) {
+	h.log.Info("check password rejected", "outcome", string(outcome), "user_id", userID, "listener", listenerName(r.RateLimitListener))
 }
 
 // logCheckPasswordRateLimited writes the rate-limited line unless the same user
@@ -248,7 +259,7 @@ func (h *handlers) logCheckPasswordRateLimited(r *mtproto.Request, userID int64,
 	if !ok {
 		return
 	}
-	h.log.Info("check password rejected", "outcome", outcomeRateLimited, "user_id", userID,
+	h.log.Info("check password rejected", "outcome", string(outcomeRateLimited), "user_id", userID,
 		"listener", listenerName(r.RateLimitListener), "limiter", string(limiter),
 		"wait_seconds", int64(wait/time.Second), "suppressed", suppressed)
 }

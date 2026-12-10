@@ -552,9 +552,9 @@ func TestReserveRateLimitDenialDeadlineIsRowExpiry(t *testing.T) {
 }
 
 // TestReserveRateLimitDeniedDeadlineSurvivesRollover pins a denial to the window
-// it was decided on. A rollover that lands between the denied INSERT and the
-// expiry read must not move the deadline the denial reports: the counter row
-// stays locked until the denial's transaction commits, so the rollover waits.
+// it was decided on. A rollover that starts while the denial's locked read is
+// open must not move the deadline the denial reports: the counter row stays
+// locked until the denial's transaction commits, so the rollover waits.
 func TestReserveRateLimitDeniedDeadlineSurvivesRollover(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
@@ -633,6 +633,53 @@ func TestReserveRateLimitDeniedDeadlineSurvivesRollover(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("rollover did not finish after the denial committed")
+	}
+}
+
+// TestReserveRateLimitGapClosureStaysDenied covers a window that closes between
+// the denied attempt and the denial's locked read. The reserve must stay a
+// denial, as it was before the locked read: it reports the one-second floor for
+// a window already past its end and admits no reservation.
+func TestReserveRateLimitGapClosureStaysDenied(t *testing.T) {
+	t.Parallel()
+	s, err := store.Open(context.Background(), pgtest.DSN(t), pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	cfg := store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
+	ctx := context.Background()
+	const subject = 1801
+	const surface = "reserve_gap_closure"
+
+	if _, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg); err != nil || rl != nil {
+		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
+	}
+
+	store.SetReserveGapHook(s, func() {
+		if err := store.AgeRateLimitWindow(ctx, s, subject, surface, cfg.Window+time.Second); err != nil {
+			t.Errorf("close window in gap: %v", err)
+		}
+	})
+	defer store.SetReserveGapHook(s, nil)
+
+	res, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
+	if err != nil {
+		t.Fatalf("denied reserve: %v", err)
+	}
+	if res != nil {
+		t.Fatalf("reserve admitted with reservation %+v after its window closed in the gap, want denial", res)
+	}
+	if rl == nil {
+		t.Fatal("expected denial, got allowed")
+	}
+	if rl.Wait != time.Second {
+		t.Errorf("Wait = %v, want the 1s floor for a window already past its end", rl.Wait)
 	}
 }
 

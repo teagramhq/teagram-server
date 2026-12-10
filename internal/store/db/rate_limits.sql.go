@@ -94,6 +94,30 @@ func (q *Queries) GetRateLimitExpiresAt(ctx context.Context, arg GetRateLimitExp
 	return expires_at, err
 }
 
+const lockRateLimitExpiresAt = `-- name: LockRateLimitExpiresAt :one
+SELECT expires_at
+FROM rate_limits
+WHERE subject_id = $1
+  AND surface = $2
+FOR UPDATE
+`
+
+type LockRateLimitExpiresAtParams struct {
+	SubjectID int64
+	Surface   string
+}
+
+// Read the expiry deadline of a denied rate-limit check under the counter row
+// lock. The caller runs it in a transaction that holds the lock until commit, so
+// a rollover that reopens the window waits behind the denial and cannot move the
+// deadline it reports. The read returns the latest committed row version.
+func (q *Queries) LockRateLimitExpiresAt(ctx context.Context, arg LockRateLimitExpiresAtParams) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, lockRateLimitExpiresAt, arg.SubjectID, arg.Surface)
+	var expires_at pgtype.Timestamptz
+	err := row.Scan(&expires_at)
+	return expires_at, err
+}
+
 const refundRateLimit = `-- name: RefundRateLimit :exec
 UPDATE rate_limits
 SET token_count = GREATEST(token_count - 1, 0)

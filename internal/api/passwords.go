@@ -376,7 +376,7 @@ func (h *handlers) consumeAndVerify(ctx context.Context, authKeyID int64, proof 
 // empty for an internal storage failure or a success, so the checkPassword
 // caller logs only the refusals that are the client's own. It logs nothing
 // itself: the update-password path shares it and must not write these lines.
-func (h *handlers) consumeProof(ctx context.Context, authKeyID int64, proof *tg.InputCheckPasswordSRP) (int64, string, *tgerr.Error) {
+func (h *handlers) consumeProof(ctx context.Context, authKeyID int64, proof *tg.InputCheckPasswordSRP) (int64, rejectOutcome, *tgerr.Error) {
 	pending, ok, err := h.store.ConsumeSRPChallenge(ctx, proof.SRPID, authKeyID)
 	if err != nil {
 		h.log.Error("srp verify: consume challenge", "err", err)

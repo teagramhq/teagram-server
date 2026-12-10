@@ -357,15 +357,18 @@ func (s *Store) ReserveRateLimit(ctx context.Context, subjectID int64, surface s
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, fmt.Errorf("reserve rate limit: %w", err)
 	}
+	if s.reserveGapHook != nil {
+		s.reserveGapHook()
+	}
 	return s.reserveDeniedTx(ctx, subjectID, surface, cfg)
 }
 
-// reserveDeniedTx decides a reservation that the attempt outside a transaction
-// denied, and reads the denying window's deadline in the same transaction. The
-// denied INSERT ... ON CONFLICT keeps the counter row locked until commit, so the
-// expiry read sees the row version the denial was decided on, not a window that
-// reopened between the two statements. A window that closed in the meantime is
-// admitted here, with its own reservation.
+// reserveDeniedTx reads the denying window's deadline under the counter row lock,
+// in a transaction that holds the lock until commit. The denial was decided
+// outside the transaction and stands: a window that closed in the gap reports the
+// one-second floor, as the unlocked read did before. The lock keeps a rollover
+// from reopening the window until this deadline is read, so the deadline is the
+// one the denial was decided on.
 func (s *Store) reserveDeniedTx(ctx context.Context, subjectID int64, surface string, cfg RateLimitConfig) (*RateLimitReservation, *RateLimitResult, error) {
 	tx, err := s.beginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -374,38 +377,23 @@ func (s *Store) reserveDeniedTx(ctx context.Context, subjectID int64, surface st
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	q := s.queriesForTx(tx)
 
-	row, err := q.TryConsumeRateLimit(ctx, db.TryConsumeRateLimitParams{
-		SubjectID:  subjectID,
-		Surface:    surface,
-		Column3:    pgtype.Interval{Microseconds: cfg.Window.Microseconds(), Valid: true},
-		TokenCount: int32(cfg.Limit), //nolint:gosec // rate limits are small positive ints
-	})
-	if err == nil {
-		if err := tx.Commit(ctx); err != nil {
-			return nil, nil, fmt.Errorf("commit reserve rate limit: %w", err)
-		}
-		return &RateLimitReservation{WindowStart: row.WindowStart.Time}, nil, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil, fmt.Errorf("reserve rate limit: %w", err)
-	}
-
-	// Test hook: fires after the denied INSERT, before the expiry read.
-	if s.deniedHook != nil {
-		s.deniedHook()
-	}
-
-	expiresAt, err := q.GetRateLimitExpiresAt(ctx, db.GetRateLimitExpiresAtParams{
+	expiresAt, err := q.LockRateLimitExpiresAt(ctx, db.LockRateLimitExpiresAtParams{
 		SubjectID: subjectID,
 		Surface:   surface,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			// Row swept between INSERT and GET — window has expired, allow.
+			// Row swept between the denial and this read — window has expired, allow.
 			return nil, nil, nil
 		}
-		return nil, nil, fmt.Errorf("get rate limit: %w", err)
+		return nil, nil, fmt.Errorf("lock rate limit: %w", err)
 	}
+
+	// Test hook: fires with the counter row locked, before the denial commits.
+	if s.deniedHook != nil {
+		s.deniedHook()
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, nil, fmt.Errorf("commit reserve rate limit denial: %w", err)
 	}
