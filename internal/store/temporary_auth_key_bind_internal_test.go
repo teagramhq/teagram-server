@@ -44,11 +44,6 @@ func TestBindTemporaryAuthKeyIsOneConditionalWrite(t *testing.T) {
 			t.Fatalf("save temporary key %d: %v", id, err)
 		}
 	}
-	// A one-second lifetime lets the test observe the expiry cap with a bind
-	// that asks for a much later expiry.
-	if err := s.SaveTemporaryAuthKey(ctx, shortLivedID, temporaryValue, 1); err != nil {
-		t.Fatalf("save short-lived temporary key: %v", err)
-	}
 
 	value, ok, err := s.PermanentAuthKey(ctx, permanentID)
 	if err != nil || !ok {
@@ -85,6 +80,12 @@ func TestBindTemporaryAuthKeyIsOneConditionalWrite(t *testing.T) {
 		t.Fatalf("link after bind: exists=%v bound=%v err=%v", exists, bound, err)
 	}
 
+	// A one-second lifetime lets the test observe the expiry cap with a bind
+	// that asks for a much later expiry. It is saved right before its bind so a
+	// slow run cannot let the lifetime lapse first.
+	if err := s.SaveTemporaryAuthKey(ctx, shortLivedID, temporaryValue, 1); err != nil {
+		t.Fatalf("save short-lived temporary key: %v", err)
+	}
 	if bound, err := s.BindTemporaryAuthKey(ctx, shortLivedID, permanentID, later); err != nil || !bound {
 		t.Fatalf("bind of a one-second key with a later expiry: bound=%v err=%v", bound, err)
 	}
@@ -100,12 +101,25 @@ func TestBindTemporaryAuthKeyIsOneConditionalWrite(t *testing.T) {
 		t.Fatalf("bind with expires_at in the past: bound=%v err=%v, want no write", bound, err)
 	}
 
-	// Both bounds were capped at or before soon, and the one-second key was
-	// capped at its own lifetime. After the wait, each lookup misses.
-	time.Sleep(time.Until(time.Unix(soon, 0)) + 2*time.Second)
-	for _, id := range []int64{otherTemporaryID, shortLivedID} {
-		if _, ok, err := s.FrameAuthKeyByID(ctx, id, time.Minute); err != nil || ok {
-			t.Fatalf("temporary key %d after its capped expiry: ok=%v err=%v, want expired", id, ok, err)
-		}
+	// Each bind is capped at the stored expiry, never the requested one: the
+	// earlier-expiry key ends at soon, and the one-second key keeps its own
+	// lifetime. The rows are read back, so no wait is needed.
+	var otherExpiresAt time.Time
+	if err := s.rawDB().QueryRow(ctx,
+		`SELECT expires_at FROM temporary_auth_keys WHERE id = $1`, otherTemporaryID,
+	).Scan(&otherExpiresAt); err != nil {
+		t.Fatalf("read capped expiry: %v", err)
+	}
+	if otherExpiresAt.Unix() != soon {
+		t.Fatalf("bound expiry = %d, want the earlier requested expiry %d", otherExpiresAt.Unix(), soon)
+	}
+	var shortLifetimeMicros int64
+	if err := s.rawDB().QueryRow(ctx,
+		`SELECT (EXTRACT(EPOCH FROM (expires_at - created_at)) * 1000000)::bigint FROM temporary_auth_keys WHERE id = $1`, shortLivedID,
+	).Scan(&shortLifetimeMicros); err != nil {
+		t.Fatalf("read capped lifetime: %v", err)
+	}
+	if shortLifetimeMicros > time.Second.Microseconds() {
+		t.Fatalf("short-lived key lifetime after bind = %dµs, want at most %dµs", shortLifetimeMicros, time.Second.Microseconds())
 	}
 }
