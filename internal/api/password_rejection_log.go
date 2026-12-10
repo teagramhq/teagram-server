@@ -43,22 +43,27 @@ const (
 )
 
 // rejectLogKey names one suppression bucket: a server-resolved user id and the
-// limiter that answered. The user id comes from the pending login, so the key
-// space is bounded by accounts that have a password, not by client input.
+// limiter that answered. The user id is resolved on the server from the pending
+// login, so the key space is bounded by the user ids the server resolves, not by
+// client input.
 type rejectLogKey struct {
 	userID  int64
 	limiter rejectLimiter
 }
 
-// rejectLogWindow is the state of one bucket: the horizon the denials are
-// counted against, the furthest end an overlap may move that horizon to, and the
-// denials counted since the last written line. The horizon starts at the exact
-// deadline of the denial window that the last written line reported. The reach
-// is one window past that deadline, so a continuous chain of overlapping buckets
-// writes a line about once per window rather than never.
+// rejectLogWindow is the live bucket of one key. It holds the horizon the
+// denials are counted against, the furthest end an overlap may move that horizon
+// to, and the denials counted since the last written line. Every bucket in the
+// map is armed by arm, so it always has a horizon and one queued expiry. The
+// horizon starts at the exact deadline of the denial window that the last
+// written line reported. The reach is one window past that deadline, so a
+// continuous chain of overlapping buckets writes a line about once per window
+// rather than never. A pruned bucket keeps no window; its count moves to
+// rejectLog.owed.
 type rejectLogWindow struct {
-	until      time.Time
-	reach      time.Time
+	until time.Time
+	reach time.Time
+	// suppressed counts the denials that landed in this bucket since its line.
 	suppressed int64
 	// span is the configured length of the limiter window the bucket serves.
 	span time.Duration
@@ -146,7 +151,11 @@ func (q *rejectLogExpiries) pop() (rejectLogExpiry, bool) {
 type rejectLog struct {
 	mu      sync.Mutex
 	windows map[rejectLogKey]rejectLogWindow
-	expiry  rejectLogExpiries
+	// owed holds the denials that a pruned bucket counted and no line has reported
+	// yet. A key is in owed only while it has no window. The next written line for
+	// the key takes its entry.
+	owed   map[rejectLogKey]int64
+	expiry rejectLogExpiries
 }
 
 // rejectLogs holds one rejectLog per store. Every listener's handler shares the
@@ -204,12 +213,20 @@ func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Du
 		l.windows[key] = w
 		return 0, false
 	}
-	var suppressed int64
+	suppressed := l.takeOwed(key)
 	if seen {
-		suppressed = w.suppressed
+		suppressed += w.suppressed
 	}
 	l.arm(key, rejectLogWindow{until: until, reach: until.Add(window), span: window, setAt: now})
 	return suppressed, true
+}
+
+// takeOwed returns the denials a pruned bucket still owed for key and clears
+// them, because the line about to be written reports them. The caller holds l.mu.
+func (l *rejectLog) takeOwed(key rejectLogKey) int64 {
+	n := l.owed[key]
+	delete(l.owed, key)
+	return n
 }
 
 // arm stores the bucket for key with its horizon at w.until and queues its one
@@ -230,8 +247,7 @@ func (l *rejectLog) arm(key rejectLogKey, w rejectLogWindow) {
 // clock, so the comparison is between two readings of this host, never between
 // a database deadline and the wall clock. A bucket is pruned once it has been
 // over for rejectLogRetain. Its window goes with it, but a count it still owes
-// is kept on the key, so the next line for that key reports it; the key then
-// holds only that count until that line is written. Each key has one live
+// moves to owed, so the next line for that key reports it. Each key has one live
 // entry, the one its bucket queued. An entry that is not live is stale and is
 // discarded. A live entry whose horizon moved on through overlap is requeued
 // once, at its new expiry, so the heap holds at most one entry per key plus the
@@ -251,12 +267,16 @@ func (l *rejectLog) expireLocked(now time.Time) {
 			// The horizon moved on through overlapping buckets. The live entry waits
 			// for the new expiry.
 			l.arm(e.key, w)
-		case w.suppressed == 0:
-			delete(l.windows, e.key)
 		default:
-			// Prune the window and keep the count owed, so the next line for the key
-			// carries it. A zero horizon takes no later denial as an overlap.
-			l.windows[e.key] = rejectLogWindow{suppressed: w.suppressed}
+			// The window is pruned. A count it still owes moves to owed, so the next
+			// line for the key reports it.
+			delete(l.windows, e.key)
+			if w.suppressed > 0 {
+				if l.owed == nil {
+					l.owed = make(map[rejectLogKey]int64)
+				}
+				l.owed[e.key] += w.suppressed
+			}
 		}
 	}
 }

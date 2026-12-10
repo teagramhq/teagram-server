@@ -308,8 +308,11 @@ func TestRejectLogExpiresAFewBucketsPerAdmission(t *testing.T) {
 			t.Fatalf("expired quiet key %d was never retired", id)
 		}
 	}
-	if w, ok := l.windows[counted]; !ok || w.suppressed != 1 || !w.until.IsZero() {
-		t.Fatalf("expired counted bucket = (%+v, %v), want its window pruned and its count of 1 kept", w, ok)
+	if _, ok := l.windows[counted]; ok {
+		t.Fatal("expired counted bucket kept its window")
+	}
+	if got := l.owed[counted]; got != 1 {
+		t.Fatalf("owed count of the pruned bucket = %d, want 1", got)
 	}
 	n, ok := l.admit(counted, late, late.Add(window), window)
 	if !ok || n != 1 {
@@ -342,8 +345,16 @@ func TestRejectLogCarriesCountAcrossPrune(t *testing.T) {
 	if _, ok := l.admit(other, late, late.Add(window), window); !ok {
 		t.Fatal("unrelated admission did not write")
 	}
-	if _, ok := l.windows[key]; !ok {
-		t.Fatal("pruning dropped the count owed by the expired window")
+	if got := l.owed[key]; got != 3 {
+		t.Fatalf("owed count after the prune = %d, want 3", got)
+	}
+	if _, ok := l.windows[key]; ok {
+		t.Fatal("pruned window was kept")
+	}
+	for k, w := range l.windows {
+		if w.until.IsZero() || w.queued.IsZero() {
+			t.Fatalf("live bucket %v has no horizon or queued entry: %+v", k, w)
+		}
 	}
 
 	n, ok := l.admit(key, late, late.Add(window), window)
