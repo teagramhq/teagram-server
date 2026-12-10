@@ -14,7 +14,6 @@ import (
 	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/mtproto"
-	"github.com/teagramhq/teagram-server/internal/pgtest"
 )
 
 // bindHeldConn replays frames on one live connection. Before it reads frame 1
@@ -244,7 +243,6 @@ func TestBoundTempKeyRefusesNextFrameAfterResetAuthorizations(t *testing.T) {
 // temporary key's expiry into the past. Its next frame gets -404, and a new
 // temporary key that binds afterwards serves requests as the same user.
 func TestBoundTempKeyExpiryAnswersNotFoundThenFreshBindWorks(t *testing.T) {
-	pgtest.SkipSQLite(t, "moves the bound row's expires_at with a raw PostgreSQL update")
 	f := newBindFixture(t)
 	server := bindTestServer(t, f.store)
 	bindID := newMsgID()
@@ -301,7 +299,6 @@ func TestBoundTempKeyExpiryAnswersNotFoundThenFreshBindWorks(t *testing.T) {
 // TestBoundTempKeyRPCMovesPermanentKeyLastSeen checks that a frame served on a
 // bound temporary key advances last-seen on its permanent key's row.
 func TestBoundTempKeyRPCMovesPermanentKeyLastSeen(t *testing.T) {
-	pgtest.SkipSQLite(t, "reads last_seen_at with a raw PostgreSQL query")
 	f := newBindFixture(t)
 	ctx := context.Background()
 	pool := lookupPool(t, f.dsn)
