@@ -206,7 +206,7 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 
 	// Reserve tokens atomically before SRP verification. If over limit,
 	// FLOOD_WAIT is returned without evaluating the proof.
-	accountReserve, rl, err := h.store.ReserveRateLimitWithDeadline(r.Ctx, pendingUserID, "check_password", h.rateLimitCheckPassword)
+	accountReserve, rl, err := h.store.ReserveRateLimit(r.Ctx, pendingUserID, "check_password", h.rateLimitCheckPassword)
 	if err != nil {
 		h.log.Error("check password: rate limit reserve", "err", err)
 		return nil, errInternal

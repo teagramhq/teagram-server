@@ -50,17 +50,6 @@ FROM rate_limits
 WHERE subject_id = $1
   AND surface = $2;
 
--- name: LockRateLimitExpiresAt :one
--- Read the expiry deadline of a denied rate-limit check under the counter row
--- lock. The caller runs it in a transaction that holds the lock until commit, so
--- a rollover that reopens the window waits behind the denial and cannot move the
--- deadline it reports. The read returns the latest committed row version.
-SELECT expires_at
-FROM rate_limits
-WHERE subject_id = $1
-  AND surface = $2
-FOR UPDATE;
-
 -- name: TryConsumeRateLimitCost :one
 -- Attempt to consume a bounded number of rate-limit tokens atomically.
 -- A request whose cost exceeds the configured limit is deliberately not

@@ -8766,28 +8766,6 @@ func (q *sqliteQuerier) LockProfileUploadReceiptsForDeletion(ctx context.Context
 	return convertedResult, nil
 }
 
-func (q *sqliteQuerier) LockRateLimitExpiresAt(ctx context.Context, arg db.LockRateLimitExpiresAtParams) (pgtype.Timestamptz, error) {
-	sqliteArg0, err := sqliteConvert[dbsqlite.LockRateLimitExpiresAtParams](arg)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero pgtype.Timestamptz
-		return zero, err
-	}
-	sqliteResult, err := q.queries.LockRateLimitExpiresAt(ctx, sqliteArg0)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero pgtype.Timestamptz
-		return zero, err
-	}
-	convertedResult, err := sqliteConvert[pgtype.Timestamptz](sqliteResult)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero pgtype.Timestamptz
-		return zero, err
-	}
-	return convertedResult, nil
-}
-
 func (q *sqliteQuerier) LockRegistrationInvite(ctx context.Context, id int64) (int64, error) {
 	sqliteArg0, err := sqliteConvert[int64](id)
 	if err != nil {

@@ -168,8 +168,8 @@ func NextBackoff(prev, uptime time.Duration) time.Duration { return nextBackoff(
 // each own their own hook without racing.
 func SetDeniedHook(s *Store, fn func()) { s.deniedHook = fn }
 
-// SetReserveGapHook installs a callback that fires in ReserveRateLimitWithDeadline after the
-// attempt denies and before the denial's locked read. Tests use it to close the
+// SetReserveGapHook installs a callback that fires in ReserveRateLimit after the
+// attempt denies and before the denial's expires_at read. Tests use it to close the
 // window in that gap.
 func SetReserveGapHook(s *Store, fn func()) { s.reserveGapHook = fn }
 

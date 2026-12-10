@@ -532,7 +532,6 @@ type Querier interface {
 	LockProfilePhotoState(ctx context.Context, userID int64) (db.ProfilePhotoState, error)
 	LockProfileUploadReceipt(ctx context.Context, arg db.LockProfileUploadReceiptParams) (db.ProfileUploadReceipt, error)
 	LockProfileUploadReceiptsForDeletion(ctx context.Context, arg db.LockProfileUploadReceiptsForDeletionParams) ([]db.LockProfileUploadReceiptsForDeletionRow, error)
-	LockRateLimitExpiresAt(ctx context.Context, arg db.LockRateLimitExpiresAtParams) (pgtype.Timestamptz, error)
 	LockRegistrationInvite(ctx context.Context, id int64) (int64, error)
 	LockServerAdministration(ctx context.Context) ([]db.ServerAdministration, error)
 	LockUnboundAuthKey(ctx context.Context, id int64) (int64, error)

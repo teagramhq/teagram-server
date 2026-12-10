@@ -2,13 +2,11 @@ package store_test
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -506,7 +504,6 @@ func TestRateLimitWaitRoundsUp(t *testing.T) {
 // the denied row's own expires_at as Deadline, and Wait is that remainder
 // rounded up to whole seconds.
 func TestReserveRateLimitDenialDeadlineIsRowExpiry(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s, err := store.Open(context.Background(), dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
@@ -524,7 +521,7 @@ func TestReserveRateLimitDenialDeadlineIsRowExpiry(t *testing.T) {
 	const subject = 1700
 	const surface = "reserve_deadline"
 
-	if _, rl, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg); err != nil || rl != nil {
+	if _, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg); err != nil || rl != nil {
 		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
 	}
 
@@ -536,7 +533,7 @@ func TestReserveRateLimitDenialDeadlineIsRowExpiry(t *testing.T) {
 	}
 	store.SetNowFunc(s, func() time.Time { return expiresAt.Add(-9990 * time.Millisecond) })
 
-	_, rl, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg)
+	_, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
 	if err != nil {
 		t.Fatalf("denied reserve: %v", err)
 	}
@@ -551,95 +548,10 @@ func TestReserveRateLimitDenialDeadlineIsRowExpiry(t *testing.T) {
 	}
 }
 
-// TestReserveRateLimitDeniedDeadlineSurvivesRollover pins a denial to the window
-// it was decided on. A rollover that starts while the denial's locked read is
-// open must not move the deadline the denial reports: the counter row stays
-// locked until the denial's transaction commits, so the rollover waits.
-func TestReserveRateLimitDeniedDeadlineSurvivesRollover(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
-	t.Parallel()
-	dsn := pgtest.DSN(t)
-	s, err := store.Open(context.Background(), dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := s.Close(); err != nil {
-			t.Errorf("close store: %v", err)
-		}
-	})
-
-	cfg := store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
-	ctx := context.Background()
-	const subject = 1800
-	const surface = "reserve_rollover"
-
-	if _, rl, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg); err != nil || rl != nil {
-		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
-	}
-	denyingDeadline, err := store.RateLimitExpiresAt(ctx, s, subject, surface)
-	if err != nil {
-		t.Fatalf("read expires_at: %v", err)
-	}
-
-	// Once the denial has been decided, another session ages the window past
-	// its end and reserves into the reopened one. That session queues on the
-	// counter row behind the denial's transaction, so the hook returns only once
-	// a backend is observed waiting on that row. The denial then reads its
-	// deadline before it commits.
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect for activity: %v", err)
-	}
-	defer func() { _ = conn.Close(ctx) }() //nolint:errcheck // best-effort close
-
-	var fired atomic.Bool
-	var waitErr error
-	rolled := make(chan error, 1)
-	store.SetDeniedHook(s, func() {
-		if fired.Swap(true) {
-			return
-		}
-		go func() {
-			if err := store.AgeRateLimitWindow(ctx, s, subject, surface, cfg.Window+time.Second); err != nil {
-				rolled <- err
-				return
-			}
-			_, _, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg)
-			rolled <- err
-		}()
-		waitErr = waitForRateLimitRowLock(ctx, conn)
-	})
-	defer store.SetDeniedHook(s, nil)
-
-	_, rl, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg)
-	if err != nil {
-		t.Fatalf("denied reserve: %v", err)
-	}
-	if waitErr != nil {
-		t.Fatalf("rollover did not queue on the counter row: %v", waitErr)
-	}
-	if rl == nil {
-		t.Fatal("expected denial, got allowed")
-	}
-	if !rl.Deadline.Equal(denyingDeadline) {
-		t.Errorf("Deadline = %v, want the denying window's %v: a rollover moved it", rl.Deadline, denyingDeadline)
-	}
-
-	select {
-	case err := <-rolled:
-		if err != nil {
-			t.Fatalf("rollover reserve: %v", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("rollover did not finish after the denial committed")
-	}
-}
-
 // TestReserveRateLimitGapClosureStaysDenied covers a window that closes between
-// the denied attempt and the denial's locked read. The reserve must stay a
-// denial, as it was before the locked read: it reports the one-second floor for
-// a window already past its end and admits no reservation.
+// the denied attempt and the denial's expires_at read. The reserve must stay a
+// denial: it reports the one-second floor for a window already past its end and
+// admits no reservation.
 func TestReserveRateLimitGapClosureStaysDenied(t *testing.T) {
 	t.Parallel()
 	s, err := store.Open(context.Background(), pgtest.DSN(t), pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
@@ -657,7 +569,7 @@ func TestReserveRateLimitGapClosureStaysDenied(t *testing.T) {
 	const subject = 1801
 	const surface = "reserve_gap_closure"
 
-	if _, rl, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg); err != nil || rl != nil {
+	if _, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg); err != nil || rl != nil {
 		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
 	}
 
@@ -668,7 +580,7 @@ func TestReserveRateLimitGapClosureStaysDenied(t *testing.T) {
 	})
 	defer store.SetReserveGapHook(s, nil)
 
-	res, rl, err := s.ReserveRateLimitWithDeadline(ctx, subject, surface, cfg)
+	res, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
 	if err != nil {
 		t.Fatalf("denied reserve: %v", err)
 	}
@@ -680,76 +592,6 @@ func TestReserveRateLimitGapClosureStaysDenied(t *testing.T) {
 	}
 	if rl.Wait != time.Second {
 		t.Errorf("Wait = %v, want the 1s floor for a window already past its end", rl.Wait)
-	}
-}
-
-// TestReserveRateLimitDenialCarriesNoDeadline pins the plain reserve the download
-// lanes use: a denial carries its wait and no Deadline, because only the
-// checkPassword log reads the window end and only ReserveRateLimitWithDeadline
-// takes the counter row lock to read it.
-func TestReserveRateLimitDenialCarriesNoDeadline(t *testing.T) {
-	t.Parallel()
-	s, err := store.Open(context.Background(), pgtest.DSN(t), pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := s.Close(); err != nil {
-			t.Errorf("close store: %v", err)
-		}
-	})
-
-	cfg := store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
-	ctx := context.Background()
-	const subject = 1802
-	const surface = "reserve_no_deadline"
-
-	if _, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg); err != nil || rl != nil {
-		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
-	}
-	res, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
-	if err != nil {
-		t.Fatalf("denied reserve: %v", err)
-	}
-	if res != nil || rl == nil {
-		t.Fatalf("second reserve = (%v, %v), want denial", res, rl)
-	}
-	if !rl.Deadline.IsZero() {
-		t.Errorf("Deadline = %v, want zero for an unlocked denial", rl.Deadline)
-	}
-	if rl.Wait <= 0 {
-		t.Errorf("Wait = %v, want the remaining window", rl.Wait)
-	}
-}
-
-// waitForRateLimitRowLock polls PostgreSQL until another backend is waiting on
-// a lock for a statement that touches rate_limits, which is the rollover queued
-// behind the denied row.
-func waitForRateLimitRowLock(ctx context.Context, conn *pgx.Conn) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		var waiting bool
-		if err := conn.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1 FROM pg_stat_activity
-				WHERE datname = current_database()
-				  AND pid <> pg_backend_pid()
-				  AND wait_event_type = 'Lock'
-				  AND query ILIKE '%rate_limits%'
-			)`).Scan(&waiting); err != nil {
-			return fmt.Errorf("inspect PostgreSQL activity: %w", err)
-		}
-		if waiting {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("no backend waited on rate_limits: %w", ctx.Err())
-		case <-ticker.C:
-		}
 	}
 }
 

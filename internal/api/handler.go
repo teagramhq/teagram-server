@@ -867,7 +867,7 @@ func (h *handlers) reserveRateLimitIP(r *mtproto.Request, surface string, cfg st
 		h.log.Error("rate limit: convert IP to subject", "err", err)
 		return nil, nil, errInternal
 	}
-	return h.store.ReserveRateLimitWithDeadline(r.Ctx, subjectID, surface, cfg)
+	return h.store.ReserveRateLimit(r.Ctx, subjectID, surface, cfg)
 }
 
 // refundRateLimitIP refunds a previously reserved per-IP rate-limit token.
