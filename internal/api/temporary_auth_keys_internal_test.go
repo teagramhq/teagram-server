@@ -17,8 +17,8 @@ func TestTemporaryAuthKeyGateRejectsMalformedBody(t *testing.T) {
 		return nil
 	})
 	req := &mtproto.Request{
-		TemporaryAuthKey: true,
-		Buf:              &bin.Buffer{},
+		KeyKind: mtproto.AuthKeyTemporaryUnbound,
+		Buf:     &bin.Buffer{},
 	}
 	if err := temporaryAuthKeyGate(next).OnMessage(nil, req); !errors.Is(err, errAuthKeyPermEmpty) {
 		t.Fatalf("gate error = %v, want %v", err, errAuthKeyPermEmpty)
@@ -34,11 +34,11 @@ func temporaryGateSignInRequest(t *testing.T, bound bool) *mtproto.Request {
 	if err := (&tg.AuthSignInRequest{}).Encode(body); err != nil {
 		t.Fatalf("encode sign-in: %v", err)
 	}
-	return &mtproto.Request{
-		TemporaryAuthKey:      true,
-		TemporaryAuthKeyBound: bound,
-		Buf:                   body,
+	kind := mtproto.AuthKeyTemporaryUnbound
+	if bound {
+		kind = mtproto.AuthKeyTemporaryBound
 	}
+	return &mtproto.Request{KeyKind: kind, Buf: body}
 }
 
 func TestTemporaryAuthKeyGateRefusesSignInOnUnboundKey(t *testing.T) {

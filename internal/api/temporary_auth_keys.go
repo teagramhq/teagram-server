@@ -33,7 +33,7 @@ var temporaryPreAuthAllowList = map[uint32]bool{
 // has bound yet. Such a key has no authorization, so only pre-auth methods run.
 // A bound temporary key is its permanent key and follows that key's rules.
 func temporaryKeyUnbound(req *mtproto.Request) bool {
-	return req != nil && req.TemporaryAuthKey && !req.TemporaryAuthKeyBound
+	return req != nil && req.KeyKind == mtproto.AuthKeyTemporaryUnbound
 }
 
 func temporaryAuthKeyBlocked(id uint32, req *mtproto.Request) bool {
@@ -70,7 +70,7 @@ func temporaryAuthKeyGate(next mtproto.Handler) mtproto.Handler {
 // that permanent key, and the bind is one conditional write that succeeds only
 // for an unbound, unexpired temporary key.
 func (h *handlers) handleBindTempAuthKey(c *mtproto.Conn, r *mtproto.Request) (bin.Encoder, error) {
-	if !r.TemporaryAuthKey {
+	if r.KeyKind == mtproto.AuthKeyPermanent {
 		return nil, errEncryptedMessageInvalid
 	}
 	var req tg.AuthBindTempAuthKeyRequest

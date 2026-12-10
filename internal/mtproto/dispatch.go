@@ -17,6 +17,21 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
+// AuthKeyKind classifies the key a frame was encrypted with. One value per
+// state keeps "bound but not temporary" unrepresentable.
+type AuthKeyKind uint8
+
+const (
+	// AuthKeyPermanent is a permanent key, whose authorization is its own.
+	AuthKeyPermanent AuthKeyKind = iota
+	// AuthKeyTemporaryUnbound is a temporary key no permanent key has bound. It
+	// has no authorization, so only pre-auth methods run on it.
+	AuthKeyTemporaryUnbound
+	// AuthKeyTemporaryBound is a temporary key bound to a permanent key. Its
+	// authorization is that permanent key's.
+	AuthKeyTemporaryBound
+)
+
 // Request represents a decrypted MTProto RPC request handed to a Handler.
 type Request struct {
 	// AuthKeyID is the permanent authorization key ID for the session. For an
@@ -29,13 +44,10 @@ type Request struct {
 	// yet completed sign-in (no verifier stored). It is derived from the
 	// AuthKeyByID lookup that already runs per frame, never an extra query.
 	Provisional bool
-	// TemporaryAuthKey reports that the frame was encrypted with a temporary
-	// key, independently of the resolved authorization identity.
-	TemporaryAuthKey bool
-	// TemporaryAuthKeyBound reports that the frame's temporary key is bound to a
-	// permanent key, so its authorization is that permanent key's. An unbound
-	// temporary key has no authorization of its own.
-	TemporaryAuthKeyBound bool
+	// KeyKind is the kind of key the frame was encrypted with, independently of
+	// the resolved authorization identity. A bound temporary key answers for its
+	// permanent key; an unbound one has no authorization of its own.
+	KeyKind AuthKeyKind
 	// ClientAddr is the peer address of the connection this request arrived on,
 	// read off the socket at accept. It is the only address the server has, and
 	// it is never derived from anything the client sends: MTProto carries no
@@ -111,6 +123,12 @@ type Request struct {
 	rpcLogMethod string
 	rpcResult    RPCResultClass
 	rpcStart     func(string)
+}
+
+// Temporary reports whether the frame was encrypted with a temporary key,
+// bound or not.
+func (r *Request) Temporary() bool {
+	return r != nil && r.KeyKind != AuthKeyPermanent
 }
 
 // Tailnet reports whether this request arrived through a listener configured

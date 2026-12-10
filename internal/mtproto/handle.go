@@ -334,12 +334,18 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	// Buffer now holds the plaintext message body.
 	b.ResetTo(msg.Data())
 	c.prefetchPeerFrame()
+	keyKind := AuthKeyPermanent
+	if c.temporaryKey.Load() {
+		keyKind = AuthKeyTemporaryUnbound
+		if c.AuthKeyID() != c.CipherAuthKeyID() {
+			keyKind = AuthKeyTemporaryBound
+		}
+	}
 	req := &Request{
 		AuthKeyID:             authKeyIDFromInt64(c.AuthKeyID()),
 		UserID:                userID,
 		Provisional:           provisional,
-		TemporaryAuthKey:      c.temporaryKey.Load(),
-		TemporaryAuthKeyBound: c.temporaryKey.Load() && c.AuthKeyID() != c.CipherAuthKeyID(),
+		KeyKind:               keyKind,
 		ClientAddr:            clientAddr,
 		RateLimitListener:     slot.rateLimitListener(),
 		conn:                  c,

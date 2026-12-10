@@ -257,8 +257,8 @@ func TestKeyExchangeCountSurvivesPreAuthSlotClear(t *testing.T) {
 		waitForMixedExchangeRPCResult(t, ctx, client, result.AuthKey, requestID)
 		select {
 		case req := <-requests:
-			if req.TemporaryAuthKey != (exchangeNumber == 2) {
-				t.Fatalf("exchange %d request temporary = %t, want %t", exchangeNumber, req.TemporaryAuthKey, exchangeNumber == 2)
+			if req.Temporary() != (exchangeNumber == 2) {
+				t.Fatalf("exchange %d request temporary = %t, want %t", exchangeNumber, req.Temporary(), exchangeNumber == 2)
 			}
 		case <-ctx.Done():
 			t.Fatalf("request after exchange %d did not reach handler", exchangeNumber)
