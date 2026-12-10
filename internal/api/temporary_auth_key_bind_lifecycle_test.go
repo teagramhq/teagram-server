@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +26,8 @@ type bindHeldConn struct {
 	sent       [][]byte
 	registered chan struct{}
 	release    chan struct{}
+	closed     chan struct{}
+	closeOnce  sync.Once
 }
 
 func (c *bindHeldConn) Recv(ctx context.Context, b *bin.Buffer) error {
@@ -35,6 +38,8 @@ func (c *bindHeldConn) Recv(ctx context.Context, b *bin.Buffer) error {
 		c.registered <- struct{}{}
 		select {
 		case <-c.release:
+		case <-c.closed:
+			return io.EOF
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -49,7 +54,12 @@ func (c *bindHeldConn) Send(_ context.Context, b *bin.Buffer) error {
 	return nil
 }
 
-func (c *bindHeldConn) Close() error { return nil }
+// Close unblocks a pending Recv, as the real transport does, so a revocation
+// that closes the socket while it is parked ends the connection there.
+func (c *bindHeldConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return nil
+}
 
 // heldBind is a connection served in the background by startHeldBind.
 type heldBind struct {
@@ -58,7 +68,12 @@ type heldBind struct {
 }
 
 func startHeldBind(server *mtproto.Server, frames [][]byte) heldBind {
-	conn := &bindHeldConn{frames: frames, registered: make(chan struct{}, 1), release: make(chan struct{})}
+	conn := &bindHeldConn{
+		frames:     frames,
+		registered: make(chan struct{}, 1),
+		release:    make(chan struct{}),
+		closed:     make(chan struct{}),
+	}
 	done := make(chan error, 1)
 	go func() { done <- server.ServeConn(context.Background(), conn) }()
 	return heldBind{conn: conn, done: done}
@@ -82,6 +97,12 @@ func (h heldBind) awaitNextFrame(t *testing.T) {
 func (h heldBind) finish(t *testing.T) [][]byte {
 	t.Helper()
 	close(h.conn.release)
+	h.awaitDone(t)
+	return h.conn.sent
+}
+
+func (h heldBind) awaitDone(t *testing.T) {
+	t.Helper()
 	select {
 	case err := <-h.done:
 		if err != nil && !errors.Is(err, io.EOF) {
@@ -90,7 +111,6 @@ func (h heldBind) finish(t *testing.T) [][]byte {
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out ending the held connection")
 	}
-	return h.conn.sent
 }
 
 // decryptedReplies decrypts every encrypted reply on sent. Transport-level
@@ -117,17 +137,28 @@ func protoErrorCodes(sent [][]byte) []int32 {
 	return codes
 }
 
-// requireNoUsers fails when the request answered by requestID returned a user
-// vector, which is the one result a served users.getUsers call can carry.
-func requireNoUsers(t *testing.T, replies [][]byte, requestID int64) {
+// requireFrameNotServed fails when the server sent any RPC reply to the frame
+// answered by requestID. An expired bound key must drop that frame without
+// answering it.
+func requireFrameNotServed(t *testing.T, replies [][]byte, requestID int64) {
 	t.Helper()
-	result := unhandledGatedServeResult(replies, requestID)
-	if result == nil {
-		return
+	if result := unhandledGatedServeResult(replies, requestID); result != nil {
+		t.Fatalf("frame %d on the bound temporary key got an RPC reply, want it not served", requestID)
 	}
-	var users tg.UserClassVector
-	if err := users.Decode(&bin.Buffer{Buf: result.Result}); err == nil {
-		t.Fatalf("frame %d on the bound temporary key was served with %d users, want it refused", requestID, len(users.Elems))
+}
+
+// requireUnregisteredRefusal requires the frame answered by requestID to get
+// exactly the 401 AUTH_KEY_UNREGISTERED that an unregistered key gets. Decoding
+// it as an RPC error rules out a user vector, so the revoked bound key ran
+// nothing as its user.
+func requireUnregisteredRefusal(t *testing.T, replies [][]byte, requestID int64) {
+	t.Helper()
+	code, message, ok := rpcErrorOf(t, replies, requestID)
+	if !ok {
+		t.Fatalf("frame %d on the revoked bound temporary key got no reply, want 401 AUTH_KEY_UNREGISTERED", requestID)
+	}
+	if code != 401 || message != "AUTH_KEY_UNREGISTERED" {
+		t.Fatalf("frame %d on the revoked bound temporary key got RPC error %d %q, want 401 AUTH_KEY_UNREGISTERED", requestID, code, message)
 	}
 }
 
@@ -191,7 +222,7 @@ func TestBoundTempKeyRefusesNextFrameAfterPermanentLogOut(t *testing.T) {
 	requireUnboundPermanentKey(t, f)
 	replies := decryptedReplies(t, held.finish(t), f.temp)
 	requireBindAccepted(t, replies, bindID)
-	requireNoUsers(t, replies, usersID)
+	requireUnregisteredRefusal(t, replies, usersID)
 }
 
 // TestBoundTempKeyRefusesNextFrameAfterResetAuthorizations binds a live
@@ -236,7 +267,7 @@ func TestBoundTempKeyRefusesNextFrameAfterResetAuthorizations(t *testing.T) {
 	requireUnboundPermanentKey(t, f)
 	replies := decryptedReplies(t, held.finish(t), f.temp)
 	requireBindAccepted(t, replies, bindID)
-	requireNoUsers(t, replies, usersID)
+	requireUnregisteredRefusal(t, replies, usersID)
 }
 
 // TestBoundTempKeyExpiryAnswersNotFoundThenFreshBindWorks moves a bound
@@ -264,7 +295,7 @@ func TestBoundTempKeyExpiryAnswersNotFoundThenFreshBindWorks(t *testing.T) {
 	sent := held.finish(t)
 	replies := decryptedReplies(t, sent, f.temp)
 	requireBindAccepted(t, replies, bindID)
-	requireNoUsers(t, replies, usersID)
+	requireFrameNotServed(t, replies, usersID)
 	if codes := protoErrorCodes(sent); !slices.Contains(codes, -404) {
 		t.Fatalf("transport errors on the expired bound key = %v, want -404", codes)
 	}
