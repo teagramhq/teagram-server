@@ -308,12 +308,53 @@ func TestRejectLogExpiresAFewBucketsPerAdmission(t *testing.T) {
 			t.Fatalf("expired quiet key %d was never retired", id)
 		}
 	}
-	if _, ok := l.windows[counted]; ok {
-		t.Fatal("expired bucket with a pending count was kept; the threat model prunes expired windows")
+	if w, ok := l.windows[counted]; !ok || w.suppressed != 1 || !w.until.IsZero() {
+		t.Fatalf("expired counted bucket = (%+v, %v), want its window pruned and its count of 1 kept", w, ok)
 	}
 	n, ok := l.admit(counted, late, late.Add(window), window)
-	if !ok || n != 0 {
-		t.Fatalf("counted key after its window = (%d, %v), want (0, true): the lost count is not carried", n, ok)
+	if !ok || n != 1 {
+		t.Fatalf("counted key after its window = (%d, %v), want (1, true): the pruned count must ride on the next line", n, ok)
+	}
+}
+
+// TestRejectLogCarriesCountAcrossPrune checks that pruning an expired window
+// keeps the denials it owed, so the next line for that key reports them. The
+// pruning comes from an unrelated admission, and the count is read once: the
+// line after the carry starts from zero.
+func TestRejectLogCarriesCountAcrossPrune(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	t0 := time.Unix(1000, 0)
+	const window = time.Second
+	key := rejectLogKey{userID: 50, limiter: rejectLimiterAccount}
+	other := rejectLogKey{userID: 51, limiter: rejectLimiterAccount}
+
+	if _, ok := l.admit(key, t0, t0.Add(window), window); !ok {
+		t.Fatal("first denial did not write")
+	}
+	for range 3 {
+		if _, ok := l.admit(key, t0, t0.Add(window), window); ok {
+			t.Fatal("repeat of the window wrote a line")
+		}
+	}
+
+	late := t0.Add(window + rejectLogRetain)
+	if _, ok := l.admit(other, late, late.Add(window), window); !ok {
+		t.Fatal("unrelated admission did not write")
+	}
+	if _, ok := l.windows[key]; !ok {
+		t.Fatal("pruning dropped the count owed by the expired window")
+	}
+
+	n, ok := l.admit(key, late, late.Add(window), window)
+	if !ok || n != 3 {
+		t.Fatalf("first denial after the prune = (%d, %v), want (3, true)", n, ok)
+	}
+	if _, ok := l.admit(key, late, late.Add(window), window); ok {
+		t.Fatal("repeat after the carried line wrote a line")
+	}
+	if n, ok := l.admit(key, late.Add(window), late.Add(2*window), window); !ok || n != 1 {
+		t.Fatalf("next window after the carry = (%d, %v), want (1, true): the carried count must not repeat", n, ok)
 	}
 }
 

@@ -505,8 +505,10 @@ func TestCheckPasswordTailnetSkipsIPLimiter(t *testing.T) {
 		}
 	}
 
+	// Report only that the check fired. The log buffer holds the request's
+	// outcome and may hold leaked material, so it is never printed.
 	if strings.Contains(logs.String(), "limiter=ip") {
-		t.Fatalf("tailnet request was limited by the ip limiter:\n%s", logs.String())
+		t.Fatal("tailnet request was limited by the ip limiter")
 	}
 	lines := rejectLines(logs.String())
 	requireLineCount(t, lines, 2)

@@ -228,13 +228,14 @@ func (l *rejectLog) arm(key rejectLogKey, w rejectLogWindow) {
 // expireLocked retires at most rejectLogExpirePerCall buckets from the head of
 // the expiry heap, which is the earliest expiry. now is this process's monotonic
 // clock, so the comparison is between two readings of this host, never between
-// a database deadline and the wall clock. A bucket is dropped once it has been
-// over for rejectLogRetain, even if it still owes a count: the threat model
-// prunes expired windows, and the count it owed is lost with it. Each key has
-// one live entry, the one its bucket queued. An entry that is not live is stale
-// and is discarded. A live entry whose horizon moved on through overlap is
-// requeued once, at its new expiry, so the heap holds at most one entry per key
-// plus the stale ones not yet reached.
+// a database deadline and the wall clock. A bucket is pruned once it has been
+// over for rejectLogRetain. Its window goes with it, but a count it still owes
+// is kept on the key, so the next line for that key reports it; the key then
+// holds only that count until that line is written. Each key has one live
+// entry, the one its bucket queued. An entry that is not live is stale and is
+// discarded. A live entry whose horizon moved on through overlap is requeued
+// once, at its new expiry, so the heap holds at most one entry per key plus the
+// stale ones not yet reached.
 func (l *rejectLog) expireLocked(now time.Time) {
 	for range rejectLogExpirePerCall {
 		if len(l.expiry) == 0 || now.Before(l.expiry[0].at) {
@@ -250,8 +251,12 @@ func (l *rejectLog) expireLocked(now time.Time) {
 			// The horizon moved on through overlapping buckets. The live entry waits
 			// for the new expiry.
 			l.arm(e.key, w)
-		default:
+		case w.suppressed == 0:
 			delete(l.windows, e.key)
+		default:
+			// Prune the window and keep the count owed, so the next line for the key
+			// carries it. A zero horizon takes no later denial as an overlap.
+			l.windows[e.key] = rejectLogWindow{suppressed: w.suppressed}
 		}
 	}
 }
