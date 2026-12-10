@@ -328,7 +328,7 @@ func TestRejectLogRekeyedBucketSurvivesStaleExpiry(t *testing.T) {
 	key := rejectLogKey{userID: 1, limiter: rejectLimiterAccount}
 	other := rejectLogKey{userID: 2, limiter: rejectLimiterAccount}
 	d1 := t0.Add(window)
-	d2 := t0.Add(time.Hour)
+	d2 := t0.Add(3 * time.Second)
 
 	if _, ok := l.admit(key, t0, d1, window); !ok {
 		t.Fatal("first window did not write")
@@ -336,8 +336,9 @@ func TestRejectLogRekeyedBucketSurvivesStaleExpiry(t *testing.T) {
 	if _, ok := l.admit(key, t0.Add(2*time.Second), d2, window); !ok {
 		t.Fatal("later window did not write")
 	}
-	// Past d1's retention, before d2's: the stale d1 entry is popped here.
-	late := t0.Add(3 * time.Minute)
+	// Past the first entry's expiry, before the live one's: the stale entry is
+	// popped here and must not drop the bucket.
+	late := t0.Add(2*time.Minute + 2*time.Second)
 	if _, ok := l.admit(other, late, late.Add(time.Minute), time.Minute); !ok {
 		t.Fatal("other key did not write")
 	}
@@ -378,7 +379,7 @@ func TestRejectLogExpiriesPopsEarliestDeadlineFirst(t *testing.T) {
 	t0 := time.Unix(1000, 0)
 	offsets := []int{5, 1, 9, 3, 7, 2, 8, 0, 6, 4, 4}
 	for i, off := range offsets {
-		q.push(rejectLogExpiry{key: rejectLogKey{userID: int64(i)}, until: t0.Add(time.Duration(off) * time.Second)})
+		q.push(rejectLogExpiry{key: rejectLogKey{userID: int64(i)}, at: t0.Add(time.Duration(off) * time.Second)})
 	}
 	var prev time.Time
 	for i := range offsets {
@@ -386,10 +387,10 @@ func TestRejectLogExpiriesPopsEarliestDeadlineFirst(t *testing.T) {
 		if !ok {
 			t.Fatalf("pop %d reported an empty heap with %d entries left", i, len(offsets)-i)
 		}
-		if i > 0 && e.until.Before(prev) {
-			t.Fatalf("pop %d returned %s after %s, want non-decreasing deadlines", i, e.until, prev)
+		if i > 0 && e.at.Before(prev) {
+			t.Fatalf("pop %d returned %s after %s, want non-decreasing deadlines", i, e.at, prev)
 		}
-		prev = e.until
+		prev = e.at
 	}
 	if len(q) != 0 {
 		t.Fatalf("heap holds %d entries after popping all, want none", len(q))
@@ -434,5 +435,27 @@ func TestRejectLogRetiresShortWindowBucketsBehindLongHead(t *testing.T) {
 	}
 	if _, ok := l.windows[long]; !ok {
 		t.Fatal("unexpired long-window bucket was retired early")
+	}
+}
+
+// TestRejectLogHostClockAheadKeepsBucketForItsWindow checks that expiry does not
+// read the database deadline against this host's clock. The host here runs three
+// minutes ahead of the database, so the deadline already looks three minutes in
+// the past when the first denial arrives. A repeat within the window must still
+// be suppressed, because the bucket is kept for its window on the monotonic clock.
+func TestRejectLogHostClockAheadKeepsBucketForItsWindow(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	key := rejectLogKey{userID: 4, limiter: rejectLimiterAccount}
+	t0 := time.Unix(1000, 0)
+	const window = time.Minute
+	const skew = 3 * time.Minute
+	dbDeadline := t0.Add(window - skew)
+
+	if _, ok := l.admit(key, t0, dbDeadline, window); !ok {
+		t.Fatal("first denial did not write")
+	}
+	if _, ok := l.admit(key, t0.Add(30*time.Second), dbDeadline, window); ok {
+		t.Fatal("repeat denial inside the window wrote a line: the bucket was dropped on the clock offset")
 	}
 }

@@ -60,21 +60,36 @@ type rejectLogWindow struct {
 	until      time.Time
 	reach      time.Time
 	suppressed int64
-	// queued is the end of the one expiry entry that is live for this key. Any
+	// span is the configured length of the limiter window the bucket serves.
+	span time.Duration
+	// setAt is this process's monotonic reading when the horizon was last set, by
+	// the admission that armed the bucket or moved its horizon through overlap.
+	// Expiry runs off it, never off a database deadline, so a clock offset between
+	// this host and Postgres cannot move the drop point.
+	setAt time.Time
+	// queued is the expiry time of the one entry that is live for this key. Any
 	// other entry for the key is stale and is discarded when it reaches the head.
 	queued time.Time
 }
 
-// rejectLogExpiry is one entry in the expiry queue. An entry is stale when its
-// bucket has since moved to a later window.
-type rejectLogExpiry struct {
-	key   rejectLogKey
-	until time.Time
+// expiresAt is when the bucket may be retired: the configured window plus the
+// retention after the admission that last set its horizon. The horizon's window
+// ends within span of that admission, so the bucket outlives its window by at
+// least rejectLogRetain, measured on this process's monotonic clock.
+func (w rejectLogWindow) expiresAt() time.Time {
+	return w.setAt.Add(w.span + rejectLogRetain)
 }
 
-// rejectLogExpiries is a min-heap of expiry entries ordered by deadline. Buckets
-// of different windows interleave, so the earliest deadline must be at the head
-// for an unexpired long window not to hold back expired short ones.
+// rejectLogExpiry is one entry in the expiry queue, at the monotonic time the
+// bucket may be retired. An entry is stale when its bucket has since moved on.
+type rejectLogExpiry struct {
+	key rejectLogKey
+	at  time.Time
+}
+
+// rejectLogExpiries is a min-heap of expiry entries ordered by expiry time.
+// Buckets of different windows interleave, so the earliest expiry must be at the
+// head for an unexpired long window not to hold back expired short ones.
 type rejectLogExpiries []rejectLogExpiry
 
 // push adds e and sifts it up to its place.
@@ -83,7 +98,7 @@ func (q *rejectLogExpiries) push(e rejectLogExpiry) {
 	h := *q
 	for i := len(h) - 1; i > 0; {
 		parent := (i - 1) / 2
-		if !h[i].until.Before(h[parent].until) {
+		if !h[i].at.Before(h[parent].at) {
 			return
 		}
 		h[i], h[parent] = h[parent], h[i]
@@ -105,10 +120,10 @@ func (q *rejectLogExpiries) pop() (rejectLogExpiry, bool) {
 	*q = h
 	for i := 0; ; {
 		least := i
-		if c := 2*i + 1; c < len(h) && h[c].until.Before(h[least].until) {
+		if c := 2*i + 1; c < len(h) && h[c].at.Before(h[least].at) {
 			least = c
 		}
-		if c := 2*i + 2; c < len(h) && h[c].until.Before(h[least].until) {
+		if c := 2*i + 2; c < len(h) && h[c].at.Before(h[least].at) {
 			least = c
 		}
 		if least == i {
@@ -182,9 +197,10 @@ func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Du
 	}
 	if seen && until.Add(-window).Before(w.until) && !until.After(w.reach) {
 		// An overlapping bucket is counted, and the horizon moves to its end, but
-		// never past the reach.
+		// never past the reach. Its expiry moves with the admission that set it.
 		w.suppressed++
 		w.until = until
+		w.setAt = now
 		l.windows[key] = w
 		return 0, false
 	}
@@ -192,45 +208,47 @@ func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Du
 	if seen {
 		suppressed = w.suppressed
 	}
-	l.arm(key, rejectLogWindow{until: until, reach: until.Add(window)})
+	l.arm(key, rejectLogWindow{until: until, reach: until.Add(window), span: window, setAt: now})
 	return suppressed, true
 }
 
 // arm stores the bucket for key with its horizon at w.until and queues its one
-// live expiry entry there. It is the only writer of queued and the only place an
-// expiry entry is pushed, so the heap holds the live entry for each key plus
-// stale ones, and the two cannot drift apart. The caller holds l.mu.
+// live expiry entry at expiresAt. It is the only writer of queued and the only
+// place an expiry entry is pushed, so the heap holds the live entry for each key
+// plus stale ones, and the two cannot drift apart. The caller holds l.mu.
 func (l *rejectLog) arm(key rejectLogKey, w rejectLogWindow) {
 	if l.windows == nil {
 		l.windows = make(map[rejectLogKey]rejectLogWindow)
 	}
-	w.queued = w.until
+	w.queued = w.expiresAt()
 	l.windows[key] = w
-	l.expiry.push(rejectLogExpiry{key: key, until: w.queued})
+	l.expiry.push(rejectLogExpiry{key: key, at: w.queued})
 }
 
 // expireLocked retires at most rejectLogExpirePerCall buckets from the head of
-// the expiry heap, which is the earliest deadline. A bucket is dropped once its
-// window has been over for rejectLogRetain, even if it still owes a count: the
-// threat model prunes expired windows, and the count it owed is lost with it.
-// Each key has one live entry, the one its bucket queued. An entry that is not
-// live is stale and is discarded. A live entry whose horizon moved on through
-// overlap is requeued once, at the new end, so the heap holds at most one entry
-// per key plus the stale ones not yet reached.
+// the expiry heap, which is the earliest expiry. now is this process's monotonic
+// clock, so the comparison is between two readings of this host, never between
+// a database deadline and the wall clock. A bucket is dropped once it has been
+// over for rejectLogRetain, even if it still owes a count: the threat model
+// prunes expired windows, and the count it owed is lost with it. Each key has
+// one live entry, the one its bucket queued. An entry that is not live is stale
+// and is discarded. A live entry whose horizon moved on through overlap is
+// requeued once, at its new expiry, so the heap holds at most one entry per key
+// plus the stale ones not yet reached.
 func (l *rejectLog) expireLocked(now time.Time) {
 	for range rejectLogExpirePerCall {
-		if len(l.expiry) == 0 || now.Before(l.expiry[0].until.Add(rejectLogRetain)) {
+		if len(l.expiry) == 0 || now.Before(l.expiry[0].at) {
 			return
 		}
 		e, _ := l.expiry.pop()
 		w, ok := l.windows[e.key]
 		switch {
 		case !ok:
-		case !w.queued.Equal(e.until):
+		case !w.queued.Equal(e.at):
 			// A stale entry: the key's live entry is a later one.
-		case w.until.After(e.until):
+		case w.expiresAt().After(e.at):
 			// The horizon moved on through overlapping buckets. The live entry waits
-			// for the new end.
+			// for the new expiry.
 			l.arm(e.key, w)
 		default:
 			delete(l.windows, e.key)
