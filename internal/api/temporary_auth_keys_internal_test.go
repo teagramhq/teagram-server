@@ -56,6 +56,22 @@ func TestTemporaryAuthKeyGateRefusesSignInOnUnboundKey(t *testing.T) {
 	}
 }
 
+func TestTemporaryAuthKeyGateRefusesRequestWithoutKeyKind(t *testing.T) {
+	called := false
+	next := mtproto.HandlerFunc(func(*mtproto.Conn, *mtproto.Request) error {
+		called = true
+		return nil
+	})
+	req := temporaryGateSignInRequest(t, true)
+	req.KeyKind = mtproto.AuthKeyKind(0) // the zero value: a request that never set its key kind
+	if err := temporaryAuthKeyGate(next).OnMessage(nil, req); !errors.Is(err, errAuthKeyPermEmpty) {
+		t.Fatalf("gate error = %v, want %v", err, errAuthKeyPermEmpty)
+	}
+	if called {
+		t.Fatal("gate forwarded a request whose key kind was never classified")
+	}
+}
+
 func TestTemporaryAuthKeyGateForwardsSignInOnBoundKey(t *testing.T) {
 	called := false
 	next := mtproto.HandlerFunc(func(*mtproto.Conn, *mtproto.Request) error {

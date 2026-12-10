@@ -85,11 +85,16 @@ func randomBindKey(t *testing.T) crypto.AuthKey {
 
 func bindTestServer(t *testing.T, st *store.Store) *mtproto.Server {
 	t.Helper()
+	return bindTestServerWithRateLimits(t, st, config.RateLimitsConfig{})
+}
+
+func bindTestServerWithRateLimits(t *testing.T, st *store.Store, limits config.RateLimitsConfig) *mtproto.Server {
+	t.Helper()
 	blobs, err := blob.NewLocal(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := api.New(st, 2, api.DefaultConfig(2, "127.0.0.1", 0), slog.New(slog.DiscardHandler), false, 100<<20, blobs, 2<<30, pgtest.PeerDeriver(), pgtest.PhotoDeriver(), config.RateLimitsConfig{}, config.RegistrationClosed)
+	handler := api.New(st, 2, api.DefaultConfig(2, "127.0.0.1", 0), slog.New(slog.DiscardHandler), false, 100<<20, blobs, 2<<30, pgtest.PeerDeriver(), pgtest.PhotoDeriver(), limits, config.RegistrationClosed)
 	return mtproto.New(exchange.PrivateKey{}, 2, mtproto.NewPgAuthKeyStore(st), handler, nil)
 }
 
@@ -352,5 +357,58 @@ func TestBindTempAuthKeyRejectsSecondBindWithAlreadyBound(t *testing.T) {
 	code, message, ok := rpcErrorOf(t, replies, secondID)
 	if !ok || code != 400 || message != "TEMP_AUTH_KEY_ALREADY_BOUND" {
 		t.Fatalf("second bind = %d %q (received=%v), want 400 TEMP_AUTH_KEY_ALREADY_BOUND", code, message, ok)
+	}
+}
+
+// containerEntry is one message carried inside a msg_container frame.
+type containerEntry struct {
+	msgID int64
+	body  bin.Encoder
+}
+
+// containerFrame encrypts a msg_container holding entries under key.
+func containerFrame(t *testing.T, key crypto.AuthKey, containerID int64, entries ...containerEntry) []byte {
+	t.Helper()
+	container := &proto.MessageContainer{Messages: make([]proto.Message, 0, len(entries))}
+	for i, entry := range entries {
+		var body bin.Buffer
+		if err := entry.body.Encode(&body); err != nil {
+			t.Fatalf("encode container message %d: %v", i, err)
+		}
+		container.Messages = append(container.Messages, proto.Message{
+			ID:    entry.msgID,
+			SeqNo: 2*i + 1,
+			Bytes: body.Len(),
+			Body:  body.Copy(),
+		})
+	}
+	return unhandledGatedServeClientFrame(t, key, containerID, container)
+}
+
+func TestBindTempAuthKeyInsideContainerVerifies(t *testing.T) {
+	f := newBindFixture(t)
+	bindID := newMsgID()
+	frame := containerFrame(t, f.temp, bindID+4<<20, containerEntry{
+		msgID: bindID,
+		body:  f.validParts(bindID).request(t, f.perm),
+	})
+	replies := serveBindFrames(t, bindTestServer(t, f.store), [][]byte{frame}, f.temp)
+	requireBindAccepted(t, replies, bindID)
+}
+
+func TestTemporaryKeyContainerSignInRefusedWhenUnbound(t *testing.T) {
+	f := newBindFixture(t)
+	signID := newMsgID()
+	frame := containerFrame(t, f.temp, signID+4<<20, containerEntry{
+		msgID: signID,
+		body:  &tg.AuthSignInRequest{},
+	})
+	replies := serveBindFrames(t, bindTestServer(t, f.store), [][]byte{frame}, f.temp)
+	code, message, ok := rpcErrorOf(t, replies, signID)
+	if !ok || code != 401 || message != "AUTH_KEY_PERM_EMPTY" {
+		t.Fatalf("sign-in inside a container on an unbound temporary key = %d %q (received=%v), want 401 AUTH_KEY_PERM_EMPTY", code, message, ok)
+	}
+	if _, bound, err := f.store.TemporaryAuthKeyBound(context.Background(), f.temp.IntID()); err != nil || bound {
+		t.Fatalf("refused container left the temporary key bound=%v err=%v", bound, err)
 	}
 }

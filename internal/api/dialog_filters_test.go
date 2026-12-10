@@ -74,6 +74,7 @@ func (c *dialogFilterRPC) dispatch(t *testing.T, request bin.Encoder) ([]byte, e
 	msgID := c.nextMsgID
 	c.nextMsgID += 4
 	if err := c.handler.OnMessage(c.conn, &mtproto.Request{
+		KeyKind:     mtproto.AuthKeyPermanent,
 		AuthKeyID:   c.key.ID,
 		UserID:      c.userID,
 		SessionID:   123,

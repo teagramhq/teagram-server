@@ -22,8 +22,12 @@ import (
 type AuthKeyKind uint8
 
 const (
+	// AuthKeyUnknown is the zero value: a Request whose key kind was never set.
+	// The temporary-key gate and the bind refuse it, so a Request built without
+	// its kind fails closed instead of reading as a permanent key.
+	AuthKeyUnknown AuthKeyKind = iota
 	// AuthKeyPermanent is a permanent key, whose authorization is its own.
-	AuthKeyPermanent AuthKeyKind = iota
+	AuthKeyPermanent
 	// AuthKeyTemporaryUnbound is a temporary key no permanent key has bound. It
 	// has no authorization, so only pre-auth methods run on it.
 	AuthKeyTemporaryUnbound
@@ -128,7 +132,7 @@ type Request struct {
 // Temporary reports whether the frame was encrypted with a temporary key,
 // bound or not.
 func (r *Request) Temporary() bool {
-	return r != nil && r.KeyKind != AuthKeyPermanent
+	return r != nil && (r.KeyKind == AuthKeyTemporaryUnbound || r.KeyKind == AuthKeyTemporaryBound)
 }
 
 // Tailnet reports whether this request arrived through a listener configured

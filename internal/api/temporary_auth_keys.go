@@ -36,8 +36,26 @@ func temporaryKeyUnbound(req *mtproto.Request) bool {
 	return req != nil && req.KeyKind == mtproto.AuthKeyTemporaryUnbound
 }
 
-func temporaryAuthKeyBlocked(id uint32, req *mtproto.Request) bool {
-	return temporaryKeyUnbound(req) && !temporaryPreAuthAllowList[id]
+// temporaryAuthKeyRefused reports whether the gate must answer req with
+// AUTH_KEY_PERM_EMPTY. A request whose key kind was never classified is refused
+// for every method. An unbound temporary key is refused for every method that
+// is not on the pre-auth allow-list, or whose method ID cannot be read.
+func temporaryAuthKeyRefused(req *mtproto.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.KeyKind == mtproto.AuthKeyUnknown {
+		return true
+	}
+	if !temporaryKeyUnbound(req) {
+		return false
+	}
+	body := req.BodyBuffer()
+	if body == nil {
+		return true
+	}
+	id, err := body.PeekID()
+	return err != nil || !temporaryPreAuthAllowList[id]
 }
 
 // temporaryAuthKeyGate runs after invoke wrappers are peeled, so its decision
@@ -45,21 +63,11 @@ func temporaryAuthKeyBlocked(id uint32, req *mtproto.Request) bool {
 // invokeWithLayer or initConnection.
 func temporaryAuthKeyGate(next mtproto.Handler) mtproto.Handler {
 	return mtproto.HandlerFunc(func(c *mtproto.Conn, req *mtproto.Request) error {
-		if temporaryKeyUnbound(req) {
-			body := req.BodyBuffer()
-			if body == nil {
-				if c == nil {
-					return errAuthKeyPermEmpty
-				}
-				return c.SendErr(req, errAuthKeyPermEmpty)
+		if temporaryAuthKeyRefused(req) {
+			if c == nil {
+				return errAuthKeyPermEmpty
 			}
-			id, err := body.PeekID()
-			if err != nil || temporaryAuthKeyBlocked(id, req) {
-				if c == nil {
-					return errAuthKeyPermEmpty
-				}
-				return c.SendErr(req, errAuthKeyPermEmpty)
-			}
+			return c.SendErr(req, errAuthKeyPermEmpty)
 		}
 		return next.OnMessage(c, req)
 	})
@@ -70,7 +78,7 @@ func temporaryAuthKeyGate(next mtproto.Handler) mtproto.Handler {
 // that permanent key, and the bind is one conditional write that succeeds only
 // for an unbound, unexpired temporary key.
 func (h *handlers) handleBindTempAuthKey(c *mtproto.Conn, r *mtproto.Request) (bin.Encoder, error) {
-	if r.KeyKind == mtproto.AuthKeyPermanent {
+	if r.KeyKind != mtproto.AuthKeyTemporaryUnbound && r.KeyKind != mtproto.AuthKeyTemporaryBound {
 		return nil, errEncryptedMessageInvalid
 	}
 	var req tg.AuthBindTempAuthKeyRequest

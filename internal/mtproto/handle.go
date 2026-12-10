@@ -560,6 +560,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				ClientAddrFromProxyV2: req.ClientAddrFromProxyV2,
 				ReCaptchaToken:        req.ReCaptchaToken,
 				AuthorizationMetadata: req.AuthorizationMetadata,
+				KeyKind:               req.KeyKind,
 				SessionID:             req.SessionID,
 				MsgID:                 m.ID,
 				ReceivedAt:            req.ReceivedAt,

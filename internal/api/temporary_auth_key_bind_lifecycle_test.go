@@ -6,15 +6,20 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
+	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/tg"
 
+	"github.com/teagramhq/teagram-server/internal/config"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
+	"github.com/teagramhq/teagram-server/internal/srp"
+	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 // bindHeldConn replays frames on one live connection. Before it reads frame 1
@@ -395,5 +400,101 @@ func TestBoundTempKeyResolvesPendingLoginOfPermanentKey(t *testing.T) {
 	}
 	if tempPending.Remaining <= 0 {
 		t.Fatalf("bound temporary key pending login remaining = %s, want a live lease", tempPending.Remaining)
+	}
+}
+
+// setPassword gives the fixture user a password, so account.getPassword issues
+// an SRP challenge and auth.checkPassword reaches its proof budget.
+func (f bindFixture) setPassword(t *testing.T) {
+	t.Helper()
+	algo := &tg.PasswordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow{
+		Salt1: make([]byte, 32),
+		Salt2: make([]byte, 32),
+		G:     srp.G,
+		P:     srp.PBytes(),
+	}
+	verifier, err := auth.NewPasswordHash([]byte("bound key password"), algo)
+	if err != nil {
+		t.Fatalf("make verifier: %v", err)
+	}
+	if err := f.store.UpsertPassword(context.Background(), store.UserPassword{
+		UserID: f.userID, Salt1: algo.Salt1, Salt2: algo.Salt2, Verifier: verifier,
+	}); err != nil {
+		t.Fatalf("store password: %v", err)
+	}
+}
+
+// TestBoundTempKeySRPChallengeIsKeyedByPermanentKey runs account.getPassword
+// over a bound temporary key. The challenge it issues must be keyed by the
+// permanent key, so only that key can consume it.
+func TestBoundTempKeySRPChallengeIsKeyedByPermanentKey(t *testing.T) {
+	f := newBindFixture(t)
+	f.setPassword(t)
+	bindID := newMsgID()
+	passwordID := bindID + 4<<20
+	frames := [][]byte{
+		unhandledGatedServeClientFrame(t, f.temp, bindID, f.validParts(bindID).request(t, f.perm)),
+		unhandledGatedServeClientFrame(t, f.temp, passwordID, &tg.AccountGetPasswordRequest{}),
+	}
+	replies := serveBindFrames(t, bindTestServer(t, f.store), frames, f.temp)
+	requireBindAccepted(t, replies, bindID)
+
+	result := unhandledGatedServeResult(replies, passwordID)
+	if result == nil {
+		t.Fatal("account.getPassword over the bound key did not receive an RPC result")
+	}
+	var password tg.AccountPassword
+	if err := password.Decode(&bin.Buffer{Buf: result.Result}); err != nil {
+		t.Fatalf("decode password state: %v", err)
+	}
+	if !password.HasPassword || password.SRPID == 0 {
+		t.Fatalf("password state has_password=%v srp_id=%d, want a challenge", password.HasPassword, password.SRPID)
+	}
+
+	ctx := context.Background()
+	if _, ok, err := f.store.ConsumeSRPChallenge(ctx, password.SRPID, f.temp.IntID()); err != nil || ok {
+		t.Fatalf("temporary key ID consumed the challenge ok=%v err=%v, want it keyed by the permanent key", ok, err)
+	}
+	if _, ok, err := f.store.ConsumeSRPChallenge(ctx, password.SRPID, f.perm.IntID()); err != nil || !ok {
+		t.Fatalf("permanent key ID could not consume the challenge ok=%v err=%v", ok, err)
+	}
+}
+
+// badPasswordCheckRequest is an auth.checkPassword whose proof cannot verify.
+func badPasswordCheckRequest() *tg.AuthCheckPasswordRequest {
+	return &tg.AuthCheckPasswordRequest{Password: &tg.InputCheckPasswordSRP{
+		SRPID: 0,
+		A:     make([]byte, 256),
+		M1:    make([]byte, 256),
+	}}
+}
+
+// TestBoundTempKeyCheckPasswordChargesPermanentKeysBudget spends the user's
+// check_password budget with a failed proof over a bound temporary key. The
+// permanent key of the same user must then be flood-waited, which shows the
+// bound key was charged to the permanent key's user rather than to itself.
+func TestBoundTempKeyCheckPasswordChargesPermanentKeysBudget(t *testing.T) {
+	f := newBindFixture(t)
+	f.setPassword(t)
+	server := bindTestServerWithRateLimits(t, f.store, config.RateLimitsConfig{
+		CheckPassword: store.RateLimitConfig{Limit: 1, Window: time.Hour},
+	})
+	bindID := newMsgID()
+	tempCheckID := bindID + 4<<20
+	replies := serveBindFrames(t, server, [][]byte{
+		unhandledGatedServeClientFrame(t, f.temp, bindID, f.validParts(bindID).request(t, f.perm)),
+		unhandledGatedServeClientFrame(t, f.temp, tempCheckID, badPasswordCheckRequest()),
+	}, f.temp)
+	requireBindAccepted(t, replies, bindID)
+	if _, message, ok := rpcErrorOf(t, replies, tempCheckID); !ok || strings.HasPrefix(message, "FLOOD_WAIT") {
+		t.Fatalf("first proof over the bound key = %q (received=%v), want it inside the budget", message, ok)
+	}
+
+	permCheckID := tempCheckID + 4<<20
+	permReplies := serveBindFrames(t, server, [][]byte{
+		unhandledGatedServeClientFrame(t, f.perm, permCheckID, badPasswordCheckRequest()),
+	}, f.perm)
+	if _, message, ok := rpcErrorOf(t, permReplies, permCheckID); !ok || !strings.HasPrefix(message, "FLOOD_WAIT") {
+		t.Fatalf("permanent key after the bound key spent the budget = %q (received=%v), want FLOOD_WAIT", message, ok)
 	}
 }
