@@ -60,11 +60,54 @@ type rejectLogWindow struct {
 	queued time.Time
 }
 
-// rejectLogExpiry is one entry in the expiry queue, in the order buckets were
-// written. An entry is stale when its bucket has since moved to a later window.
+// rejectLogExpiry is one entry in the expiry queue. An entry is stale when its
+// bucket has since moved to a later window.
 type rejectLogExpiry struct {
 	key   rejectLogKey
 	until time.Time
+}
+
+// rejectLogExpiries is a min-heap of expiry entries ordered by deadline. Buckets
+// of different windows interleave, so the earliest deadline must be at the head
+// for an unexpired long window not to hold back expired short ones.
+type rejectLogExpiries []rejectLogExpiry
+
+// push adds e and sifts it up to its place.
+func (q *rejectLogExpiries) push(e rejectLogExpiry) {
+	*q = append(*q, e)
+	h := *q
+	for i := len(h) - 1; i > 0; {
+		parent := (i - 1) / 2
+		if !h[i].until.Before(h[parent].until) {
+			return
+		}
+		h[i], h[parent] = h[parent], h[i]
+		i = parent
+	}
+}
+
+// pop removes and returns the earliest deadline. The heap must not be empty.
+func (q *rejectLogExpiries) pop() rejectLogExpiry {
+	h := *q
+	top := h[0]
+	last := len(h) - 1
+	h[0] = h[last]
+	h = h[:last]
+	*q = h
+	for i := 0; ; {
+		least := i
+		if c := 2*i + 1; c < len(h) && h[c].until.Before(h[least].until) {
+			least = c
+		}
+		if c := 2*i + 2; c < len(h) && h[c].until.Before(h[least].until) {
+			least = c
+		}
+		if least == i {
+			return top
+		}
+		h[i], h[least] = h[least], h[i]
+		i = least
+	}
 }
 
 // rejectLog decides which rate-limited auth.checkPassword denials write a line.
@@ -79,7 +122,7 @@ type rejectLogExpiry struct {
 type rejectLog struct {
 	mu      sync.Mutex
 	windows map[rejectLogKey]rejectLogWindow
-	expiry  []rejectLogExpiry
+	expiry  rejectLogExpiries
 }
 
 // rejectLogs holds one rejectLog per store. Every listener's handler shares the
@@ -145,25 +188,24 @@ func (l *rejectLog) admit(key rejectLogKey, now, until time.Time, window time.Du
 		l.windows = make(map[rejectLogKey]rejectLogWindow)
 	}
 	l.windows[key] = rejectLogWindow{until: until, reach: until.Add(window), queued: until}
-	l.expiry = append(l.expiry, rejectLogExpiry{key: key, until: until})
+	l.expiry.push(rejectLogExpiry{key: key, until: until})
 	return suppressed, true
 }
 
 // expireLocked retires at most rejectLogExpirePerCall buckets from the head of
-// the expiry queue. A bucket is dropped once its window has been over for
-// rejectLogRetain and it owes no count. Each key has one live entry, the one
-// its bucket queued. An entry that is not live is stale and is discarded. A
-// live entry whose horizon moved on through overlap is requeued once, at the
-// new end, so the queue holds at most one entry per key plus the stale ones not
-// yet reached. A bucket still holding a count stays, so its next line can carry
-// the count.
+// the expiry heap, which is the earliest deadline. A bucket is dropped once its
+// window has been over for rejectLogRetain and it owes no count. Each key has
+// one live entry, the one its bucket queued. An entry that is not live is stale
+// and is discarded. A live entry whose horizon moved on through overlap is
+// requeued once, at the new end, so the heap holds at most one entry per key
+// plus the stale ones not yet reached. A bucket still holding a count stays, so
+// its next line can carry the count.
 func (l *rejectLog) expireLocked(now time.Time) {
 	for range rejectLogExpirePerCall {
 		if len(l.expiry) == 0 || now.Before(l.expiry[0].until.Add(rejectLogRetain)) {
 			return
 		}
-		e := l.expiry[0]
-		l.expiry = l.expiry[1:]
+		e := l.expiry.pop()
 		w, ok := l.windows[e.key]
 		switch {
 		case !ok:
@@ -174,7 +216,7 @@ func (l *rejectLog) expireLocked(now time.Time) {
 			// for the new end.
 			w.queued = w.until
 			l.windows[e.key] = w
-			l.expiry = append(l.expiry, rejectLogExpiry{key: e.key, until: w.until})
+			l.expiry.push(rejectLogExpiry{key: e.key, until: w.until})
 		case w.until.Equal(e.until) && w.suppressed == 0:
 			delete(l.windows, e.key)
 		}

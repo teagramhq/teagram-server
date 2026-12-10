@@ -337,3 +337,67 @@ func TestRejectLogContinuousChainKeepsOneExpiryPerKey(t *testing.T) {
 		t.Fatalf("expiry queue holds %d entries after %d denials, want at most %d", n, buckets, bound)
 	}
 }
+
+// TestRejectLogExpiriesPopsEarliestDeadlineFirst checks the expiry heap returns
+// entries in deadline order whatever order they were pushed in.
+func TestRejectLogExpiriesPopsEarliestDeadlineFirst(t *testing.T) {
+	t.Parallel()
+	var q rejectLogExpiries
+	t0 := time.Unix(1000, 0)
+	offsets := []int{5, 1, 9, 3, 7, 2, 8, 0, 6, 4, 4}
+	for i, off := range offsets {
+		q.push(rejectLogExpiry{key: rejectLogKey{userID: int64(i)}, until: t0.Add(time.Duration(off) * time.Second)})
+	}
+	var prev time.Time
+	for i := range offsets {
+		e := q.pop()
+		if i > 0 && e.until.Before(prev) {
+			t.Fatalf("pop %d returned %s after %s, want non-decreasing deadlines", i, e.until, prev)
+		}
+		prev = e.until
+	}
+	if len(q) != 0 {
+		t.Fatalf("heap holds %d entries after popping all, want none", len(q))
+	}
+}
+
+// TestRejectLogRetiresShortWindowBucketsBehindLongHead checks mixed windows: a
+// long-window bucket admitted first must not keep already-expired short-window
+// buckets from being retired behind it.
+func TestRejectLogRetiresShortWindowBucketsBehindLongHead(t *testing.T) {
+	t.Parallel()
+	var l rejectLog
+	t0 := time.Unix(1000, 0)
+	const shortWindow = 10 * time.Second
+	const longWindow = time.Hour
+	const shortKeys = 8
+	long := rejectLogKey{userID: 1, limiter: rejectLimiterIP}
+
+	if _, ok := l.admit(long, t0, t0.Add(longWindow), longWindow); !ok {
+		t.Fatal("long-window denial did not write")
+	}
+	for id := range shortKeys {
+		key := rejectLogKey{userID: int64(10 + id), limiter: rejectLimiterAccount}
+		if _, ok := l.admit(key, t0, t0.Add(shortWindow), shortWindow); !ok {
+			t.Fatalf("short-window key %d did not write", id)
+		}
+	}
+
+	// Every short window is past its retention; the long head is not.
+	late := t0.Add(shortWindow + rejectLogRetain + time.Second)
+	for id := range shortKeys {
+		key := rejectLogKey{userID: int64(100 + id), limiter: rejectLimiterAccount}
+		if _, ok := l.admit(key, late, late.Add(shortWindow), shortWindow); !ok {
+			t.Fatalf("fresh key %d did not write", id)
+		}
+	}
+	for id := range shortKeys {
+		key := rejectLogKey{userID: int64(10 + id), limiter: rejectLimiterAccount}
+		if _, ok := l.windows[key]; ok {
+			t.Fatalf("expired short-window key %d sat behind the unexpired long head", id)
+		}
+	}
+	if _, ok := l.windows[long]; !ok {
+		t.Fatal("unexpired long-window bucket was retired early")
+	}
+}
