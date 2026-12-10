@@ -239,3 +239,47 @@ func TestBoundTemporaryKeysCountAgainstPermanentUserCap(t *testing.T) {
 		}
 	}
 }
+
+// TestTemporaryKeysBoundToUserlessPermanentKeyShareUnboundKeyCap proves temp
+// keys bound to one permanent key with no user share its pre-auth connection
+// cap. Each socket's hold must move to the permanent key on the bind, or every
+// temporary key would get a slot of its own.
+func TestTemporaryKeysBoundToUserlessPermanentKeyShareUnboundKeyCap(t *testing.T) {
+	t.Parallel()
+	perm := rebindTestKey()
+	first := distinctTempKey(t)
+	second := distinctTempKey(t)
+	store := newTempBindKeyStore(perm.IntID(), 0, first, second)
+	srv := mtproto.New(exchange.PrivateKey{}, 2, store, bindHandler{store: store, user: 0}, nil)
+	if err := srv.SetMaxConnsPerUnboundKey(1); err != nil {
+		t.Fatalf("set unbound-key cap: %v", err)
+	}
+
+	registered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	holding := make(chan error, 1)
+	holder := newHoldConn([][]byte{
+		clientFrame(t, first, 42, 1<<32, &tg.HelpGetConfigRequest{}),
+		clientFrame(t, first, 42, 2<<32, &mt.PingRequest{PingID: 2}),
+	}, registered, release)
+	go func() { holding <- srv.ServeConn(context.Background(), holder) }()
+	awaitSignal(t, registered, "the first bound temporary socket to register")
+
+	refused := newHoldConn([][]byte{
+		clientFrame(t, second, 43, 1<<32, &tg.HelpGetConfigRequest{}),
+		clientFrame(t, second, 43, 2<<32, &mt.PingRequest{PingID: 2}),
+	}, registered, release)
+	served := make(chan error, 1)
+	go func() { served <- srv.ServeConn(context.Background(), refused) }()
+	if err := awaitSignal(t, served, "the second temporary socket to be refused"); err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("refused socket serve error: %v", err)
+	}
+	if refused.i != 1 {
+		t.Fatalf("refused socket read %d frames, want 1: its bind frame should end the connection at the cap", refused.i)
+	}
+
+	close(release)
+	if err := awaitSignal(t, holding, "the first temporary socket to end"); err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("holding socket serve error: %v", err)
+	}
+}

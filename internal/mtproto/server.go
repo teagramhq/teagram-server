@@ -1998,11 +1998,13 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				chargeUser = userID
 			} else {
 				chargeUser = updated.userID
-				if updated.temporary && updated.userID != 0 && updated.AuthorizationKeyID() != updated.key.ID {
+				if updated.temporary && updated.AuthorizationKeyID() != updated.key.ID {
 					// A temporary key bound in this frame now answers for its
 					// permanent key. Adopt that identity in this frame, so the
-					// socket is registered under the permanent user, and evictable
-					// by the permanent key's logout, before its next frame.
+					// socket's pre-auth hold is charged to the permanent key even
+					// before anyone signs in on it, and once it has a user the socket
+					// is registered under that user and evictable by the permanent
+					// key's logout, before its next frame.
 					failureStage = "adopt_temporary_binding"
 					if err := conn.concurrentRPCs.wait(); err != nil {
 						return err
