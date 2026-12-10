@@ -1,0 +1,371 @@
+package api_test
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/crypto"
+	"github.com/gotd/td/tg"
+
+	"github.com/teagramhq/teagram-server/internal/mtproto"
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+)
+
+// bindHeldConn replays frames on one live connection. Before it reads frame 1
+// it reports on registered and parks until release, so a test can act on the
+// permanent key while the bound temporary socket is still connected.
+type bindHeldConn struct {
+	frames     [][]byte
+	next       int
+	sent       [][]byte
+	registered chan struct{}
+	release    chan struct{}
+}
+
+func (c *bindHeldConn) Recv(ctx context.Context, b *bin.Buffer) error {
+	if c.next == len(c.frames) {
+		return io.EOF
+	}
+	if c.next == 1 {
+		c.registered <- struct{}{}
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	b.ResetTo(slices.Clone(c.frames[c.next]))
+	c.next++
+	return nil
+}
+
+func (c *bindHeldConn) Send(_ context.Context, b *bin.Buffer) error {
+	c.sent = append(c.sent, slices.Clone(b.Buf))
+	return nil
+}
+
+func (c *bindHeldConn) Close() error { return nil }
+
+// heldBind is a connection served in the background by startHeldBind.
+type heldBind struct {
+	conn *bindHeldConn
+	done chan error
+}
+
+func startHeldBind(server *mtproto.Server, frames [][]byte) heldBind {
+	conn := &bindHeldConn{frames: frames, registered: make(chan struct{}, 1), release: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- server.ServeConn(context.Background(), conn) }()
+	return heldBind{conn: conn, done: done}
+}
+
+// awaitNextFrame returns once the held connection has served its first frame
+// and is waiting to read the second.
+func (h heldBind) awaitNextFrame(t *testing.T) {
+	t.Helper()
+	select {
+	case <-h.conn.registered:
+	case err := <-h.done:
+		t.Fatalf("connection ended before its next frame: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the held connection's next frame")
+	}
+}
+
+// finish lets the held connection read its remaining frames, waits for it to
+// end, and returns every frame the server sent on it.
+func (h heldBind) finish(t *testing.T) [][]byte {
+	t.Helper()
+	close(h.conn.release)
+	select {
+	case err := <-h.done:
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("serve held connection: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out ending the held connection")
+	}
+	return h.conn.sent
+}
+
+// decryptedReplies decrypts every encrypted reply on sent. Transport-level
+// errors are 4-byte frames and are not encrypted, so they are left out here.
+func decryptedReplies(t *testing.T, sent [][]byte, key crypto.AuthKey) [][]byte {
+	t.Helper()
+	var encrypted [][]byte
+	for _, frame := range sent {
+		if len(frame) != 4 {
+			encrypted = append(encrypted, frame)
+		}
+	}
+	return unhandledGatedServeReplies(t, encrypted, key)
+}
+
+// protoErrorCodes returns the transport-level error codes the server sent.
+func protoErrorCodes(sent [][]byte) []int32 {
+	var codes []int32
+	for _, frame := range sent {
+		if len(frame) == 4 {
+			codes = append(codes, int32(binary.LittleEndian.Uint32(frame))) //nolint:gosec // reads a server-sent 32-bit error code
+		}
+	}
+	return codes
+}
+
+// requireNoUsers fails when the request answered by requestID returned a user
+// vector, which is the one result a served users.getUsers call can carry.
+func requireNoUsers(t *testing.T, replies [][]byte, requestID int64) {
+	t.Helper()
+	result := unhandledGatedServeResult(replies, requestID)
+	if result == nil {
+		return
+	}
+	var users tg.UserClassVector
+	if err := users.Decode(&bin.Buffer{Buf: result.Result}); err == nil {
+		t.Fatalf("frame %d on the bound temporary key was served with %d users, want it refused", requestID, len(users.Elems))
+	}
+}
+
+// requireUnboundPermanentKey checks that the logout or reset ran: the permanent
+// key that owned the bound temporary key no longer has a user.
+func requireUnboundPermanentKey(t *testing.T, f bindFixture) {
+	t.Helper()
+	key, ok, err := f.store.AuthKeyByID(context.Background(), f.perm.IntID())
+	if err != nil {
+		t.Fatalf("read permanent key: %v", err)
+	}
+	if ok && key.UserID != 0 {
+		t.Fatalf("permanent key still bound to user %d after the logout or reset", key.UserID)
+	}
+}
+
+func usersSelfRequest() *tg.UsersGetUsersRequest {
+	return &tg.UsersGetUsersRequest{ID: []tg.InputUserClass{&tg.InputUserSelf{}}}
+}
+
+// validPartsFor is validParts for an arbitrary temporary key.
+func (f bindFixture) validPartsFor(temp crypto.AuthKey, msgID int64) bindParts {
+	expires := int(time.Now().Add(time.Hour).Unix())
+	return bindParts{
+		encryptMsgID: msgID,
+		inner: crypto.BindAuthKeyInner{
+			Nonce:         0x5a5a5a5a,
+			TempAuthKeyID: temp.IntID(),
+			PermAuthKeyID: f.perm.IntID(),
+			TempSessionID: bindTestSessionID,
+			ExpiresAt:     expires,
+		},
+		requestNonce:   0x5a5a5a5a,
+		requestExpires: expires,
+	}
+}
+
+// TestBoundTempKeyRefusesNextFrameAfterPermanentLogOut binds a live temporary
+// socket, logs its permanent key out on another connection, and expects the
+// socket's next frame to be refused.
+func TestBoundTempKeyRefusesNextFrameAfterPermanentLogOut(t *testing.T) {
+	f := newBindFixture(t)
+	server := bindTestServer(t, f.store)
+	bindID := newMsgID()
+	usersID := bindID + 4<<20
+
+	held := startHeldBind(server, [][]byte{
+		unhandledGatedServeClientFrame(t, f.temp, bindID, f.validParts(bindID).request(t, f.perm)),
+		unhandledGatedServeClientFrame(t, f.temp, usersID, usersSelfRequest()),
+	})
+	held.awaitNextFrame(t)
+
+	logOutID := newMsgID()
+	logOut := serveBindFrames(t, server, [][]byte{
+		unhandledGatedServeClientFrame(t, f.perm, logOutID, &tg.AuthLogOutRequest{}),
+	}, f.perm)
+	if result := unhandledGatedServeResult(logOut, logOutID); result == nil {
+		t.Fatal("auth.logOut on the permanent key did not receive an RPC result")
+	}
+
+	requireUnboundPermanentKey(t, f)
+	replies := decryptedReplies(t, held.finish(t), f.temp)
+	requireBindAccepted(t, replies, bindID)
+	requireNoUsers(t, replies, usersID)
+}
+
+// TestBoundTempKeyRefusesNextFrameAfterResetAuthorizations binds a live
+// temporary socket, resets the authorizations of its user from a second
+// permanent key, and expects the socket's next frame to be refused.
+func TestBoundTempKeyRefusesNextFrameAfterResetAuthorizations(t *testing.T) {
+	f := newBindFixture(t)
+	server := bindTestServer(t, f.store)
+	ctx := context.Background()
+	other := randomBindKey(t)
+	if err := f.store.SaveAuthKey(ctx, other.IntID(), other.Value[:]); err != nil {
+		t.Fatalf("save second permanent key: %v", err)
+	}
+	if err := f.store.BindAuthKeyUser(ctx, other.IntID(), f.userID); err != nil {
+		t.Fatalf("bind second permanent key: %v", err)
+	}
+	bindID := newMsgID()
+	usersID := bindID + 4<<20
+
+	held := startHeldBind(server, [][]byte{
+		unhandledGatedServeClientFrame(t, f.temp, bindID, f.validParts(bindID).request(t, f.perm)),
+		unhandledGatedServeClientFrame(t, f.temp, usersID, usersSelfRequest()),
+	})
+	held.awaitNextFrame(t)
+
+	resetID := newMsgID()
+	reset := serveBindFrames(t, server, [][]byte{
+		unhandledGatedServeClientFrame(t, other, resetID, &tg.AuthResetAuthorizationsRequest{}),
+	}, other)
+	result := unhandledGatedServeResult(reset, resetID)
+	if result == nil {
+		t.Fatal("auth.resetAuthorizations did not receive an RPC result")
+	}
+	var box tg.BoolBox
+	if err := box.Decode(&bin.Buffer{Buf: result.Result}); err != nil {
+		t.Fatalf("decode reset result: %v", err)
+	}
+	if _, ok := box.Bool.(*tg.BoolTrue); !ok {
+		t.Fatalf("reset result = %T, want boolTrue", box.Bool)
+	}
+
+	requireUnboundPermanentKey(t, f)
+	replies := decryptedReplies(t, held.finish(t), f.temp)
+	requireBindAccepted(t, replies, bindID)
+	requireNoUsers(t, replies, usersID)
+}
+
+// TestBoundTempKeyExpiryAnswersNotFoundThenFreshBindWorks moves a bound
+// temporary key's expiry into the past. Its next frame gets -404, and a new
+// temporary key that binds afterwards serves requests as the same user.
+func TestBoundTempKeyExpiryAnswersNotFoundThenFreshBindWorks(t *testing.T) {
+	pgtest.SkipSQLite(t, "moves the bound row's expires_at with a raw PostgreSQL update")
+	f := newBindFixture(t)
+	server := bindTestServer(t, f.store)
+	bindID := newMsgID()
+	usersID := bindID + 4<<20
+
+	held := startHeldBind(server, [][]byte{
+		unhandledGatedServeClientFrame(t, f.temp, bindID, f.validParts(bindID).request(t, f.perm)),
+		unhandledGatedServeClientFrame(t, f.temp, usersID, usersSelfRequest()),
+	})
+	held.awaitNextFrame(t)
+	pool := lookupPool(t, f.dsn)
+	if _, err := pool.Exec(context.Background(),
+		`UPDATE temporary_auth_keys SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`,
+		f.temp.IntID(),
+	); err != nil {
+		t.Fatalf("expire bound temporary key: %v", err)
+	}
+
+	sent := held.finish(t)
+	replies := decryptedReplies(t, sent, f.temp)
+	requireBindAccepted(t, replies, bindID)
+	requireNoUsers(t, replies, usersID)
+	if codes := protoErrorCodes(sent); !slices.Contains(codes, -404) {
+		t.Fatalf("transport errors on the expired bound key = %v, want -404", codes)
+	}
+
+	fresh := randomBindKey(t)
+	if err := f.store.SaveTemporaryAuthKey(context.Background(), fresh.IntID(), fresh.Value[:], 3600); err != nil {
+		t.Fatalf("save fresh temporary key: %v", err)
+	}
+	freshBindID := newMsgID()
+	freshUsersID := freshBindID + 4<<20
+	freshReplies := serveBindFrames(t, server, [][]byte{
+		unhandledGatedServeClientFrame(t, fresh, freshBindID, f.validPartsFor(fresh, freshBindID).request(t, f.perm)),
+		unhandledGatedServeClientFrame(t, fresh, freshUsersID, usersSelfRequest()),
+	}, fresh)
+	requireBindAccepted(t, freshReplies, freshBindID)
+	result := unhandledGatedServeResult(freshReplies, freshUsersID)
+	if result == nil {
+		t.Fatal("users.getUsers over the fresh bound key did not receive an RPC result")
+	}
+	var users tg.UserClassVector
+	if err := users.Decode(&bin.Buffer{Buf: result.Result}); err != nil {
+		t.Fatalf("decode users over the fresh bound key: %v", err)
+	}
+	if len(users.Elems) != 1 {
+		t.Fatalf("fresh bound key users = %d, want the bound user", len(users.Elems))
+	}
+	if self, ok := users.Elems[0].(*tg.User); !ok || self.ID != f.userID {
+		t.Fatalf("fresh bound key user = %#v, want user %d", users.Elems[0], f.userID)
+	}
+}
+
+// TestBoundTempKeyRPCMovesPermanentKeyLastSeen checks that a frame served on a
+// bound temporary key advances last-seen on its permanent key's row.
+func TestBoundTempKeyRPCMovesPermanentKeyLastSeen(t *testing.T) {
+	pgtest.SkipSQLite(t, "reads last_seen_at with a raw PostgreSQL query")
+	f := newBindFixture(t)
+	ctx := context.Background()
+	pool := lookupPool(t, f.dsn)
+	if _, err := pool.Exec(ctx,
+		`UPDATE auth_keys SET last_seen_at = now() - interval '2 hours' WHERE id = $1`, f.perm.IntID(),
+	); err != nil {
+		t.Fatalf("age permanent key last-seen: %v", err)
+	}
+
+	bindID := newMsgID()
+	usersID := bindID + 4<<20
+	replies := serveBindFrames(t, bindTestServer(t, f.store), [][]byte{
+		unhandledGatedServeClientFrame(t, f.temp, bindID, f.validParts(bindID).request(t, f.perm)),
+		unhandledGatedServeClientFrame(t, f.temp, usersID, usersSelfRequest()),
+	}, f.temp)
+	requireBindAccepted(t, replies, bindID)
+	if unhandledGatedServeResult(replies, usersID) == nil {
+		t.Fatal("users.getUsers over the bound key did not receive an RPC result")
+	}
+
+	var lastSeen time.Time
+	if err := pool.QueryRow(ctx, `SELECT last_seen_at FROM auth_keys WHERE id = $1`, f.perm.IntID()).Scan(&lastSeen); err != nil {
+		t.Fatalf("read permanent key last-seen: %v", err)
+	}
+	if time.Since(lastSeen) > time.Hour {
+		t.Fatalf("permanent key last-seen = %s ago after an RPC on its bound temporary key, want it advanced", time.Since(lastSeen))
+	}
+}
+
+// TestBoundTempKeyResolvesPendingLoginOfPermanentKey starts a pending login on
+// the permanent key and checks that the bound temporary key resolves to the
+// same pending login, keyed by the permanent key's ID.
+func TestBoundTempKeyResolvesPendingLoginOfPermanentKey(t *testing.T) {
+	f := newBindFixture(t)
+	ctx := context.Background()
+	bindID := newMsgID()
+	replies := serveBindFrames(t, bindTestServer(t, f.store), [][]byte{
+		unhandledGatedServeClientFrame(t, f.temp, bindID, f.validParts(bindID).request(t, f.perm)),
+	}, f.temp)
+	requireBindAccepted(t, replies, bindID)
+
+	if err := f.store.SetPendingUser(ctx, f.perm.IntID(), f.userID); err != nil {
+		t.Fatalf("start pending login on permanent key: %v", err)
+	}
+	resolver, ok := mtproto.NewPgAuthKeyStore(f.store).(mtproto.AuthKeyResolver)
+	if !ok {
+		t.Fatal("pg auth-key store does not resolve temporary keys")
+	}
+	viaTemp, ok, err := resolver.Resolve(ctx, f.temp.ID, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("resolve bound temporary key: ok=%v err=%v", ok, err)
+	}
+	viaPerm, ok, err := resolver.Resolve(ctx, f.perm.ID, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("resolve permanent key: ok=%v err=%v", ok, err)
+	}
+	tempPending, permPending := viaTemp.Pending(), viaPerm.Pending()
+	if permPending.UserID != f.userID {
+		t.Fatalf("permanent key pending user = %d, want %d", permPending.UserID, f.userID)
+	}
+	if tempPending.UserID != permPending.UserID || !tempPending.StartedAt.Equal(permPending.StartedAt) {
+		t.Fatalf("bound temporary key pending login = %+v, want the permanent key's %+v", tempPending, permPending)
+	}
+	if tempPending.Remaining <= 0 {
+		t.Fatalf("bound temporary key pending login remaining = %s, want a live lease", tempPending.Remaining)
+	}
+}

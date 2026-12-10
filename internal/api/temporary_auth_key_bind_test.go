@@ -30,6 +30,7 @@ const bindTestSessionID int64 = 42
 // are not bound yet, in a Postgres store.
 type bindFixture struct {
 	store   *store.Store
+	dsn     string
 	userID  int64
 	perm    crypto.AuthKey
 	temp    crypto.AuthKey
@@ -39,7 +40,8 @@ type bindFixture struct {
 func newBindFixture(t *testing.T) bindFixture {
 	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore())
+	dsn := pgtest.DSN(t)
+	st, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithoutBlobStore())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -53,7 +55,7 @@ func newBindFixture(t *testing.T) bindFixture {
 		t.Fatalf("create user: %v", err)
 	}
 	f := bindFixture{
-		store: st, userID: user.ID,
+		store: st, dsn: dsn, userID: user.ID,
 		perm: randomBindKey(t), temp: randomBindKey(t), tempTwo: randomBindKey(t),
 	}
 	if err := st.SaveAuthKey(ctx, f.perm.IntID(), f.perm.Value[:]); err != nil {
