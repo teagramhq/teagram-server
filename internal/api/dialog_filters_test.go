@@ -756,6 +756,7 @@ func TestDialogFilterAcknowledgementsIgnoreResponsesWrittenAfterDeadline(t *test
 				t.Fatalf("encode %s request: %v", tc.name, err)
 			}
 			req := &mtproto.Request{
+				KeyKind:   mtproto.AuthKeyPermanent,
 				AuthKeyID: client.key.ID,
 				UserID:    owner.ID,
 				SessionID: 123,

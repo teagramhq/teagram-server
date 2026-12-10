@@ -430,6 +430,7 @@ func TestRPCTraceRealRateLimitReplyPath(t *testing.T) {
 				t.Fatalf("encode request: %v", err)
 			}
 			req := &mtproto.Request{
+				KeyKind:    mtproto.AuthKeyPermanent,
 				UserID:     sentinelUserID,
 				ClientAddr: netip.MustParseAddr(sentinelAddr),
 				MsgID:      1 << 32,
