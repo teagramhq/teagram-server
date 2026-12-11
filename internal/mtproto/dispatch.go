@@ -65,6 +65,9 @@ type Request struct {
 	RateLimitListener store.RateLimitListener
 	// conn is the accepted connection that supplies the immutable listener policy.
 	conn *Conn
+	// cipherAuthKeyID is the ID of the key the frame was decrypted with. Unlike
+	// AuthKeyID it does not change when a temporary key binds.
+	cipherAuthKeyID int64
 	// ClientAddrFromProxyV2 is true when ClientAddr came from an allowlisted
 	// PROXY v2 header rather than the socket peer.
 	ClientAddrFromProxyV2 bool

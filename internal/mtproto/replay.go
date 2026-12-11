@@ -288,6 +288,13 @@ func requestAuthKeyID(req *Request) int64 {
 	return crypto.AuthKey{ID: req.AuthKeyID}.IntID()
 }
 
+// requestCipherKeyID is the key the frame was encrypted with. The replay cache
+// keys on it, not on the authorization key: binding a temporary key changes the
+// latter while the cipher key, and so the cache's entries, stay the same.
+func requestCipherKeyID(req *Request) int64 {
+	return req.cipherAuthKeyID
+}
+
 // admitContentRPC reports whether req, a content request, should be executed.
 // A duplicate of an answered request is answered again with the stored
 // rpc_result under a fresh server msg_id; a duplicate of a running request, or
@@ -303,7 +310,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	c.writeMu.Lock()
 	layer, known := c.DeclaredLayer()
 	legacyLayer := layercompat.NeedsLegacyConstructors(layer, known)
-	verdict, result := c.rpcReplay.begin(requestAuthKeyID(req), req.SessionID, req.MsgID, legacyLayer)
+	verdict, result := c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, req.MsgID, legacyLayer)
 	switch verdict {
 	case rpcReplayExecute:
 		c.writeMu.Unlock()

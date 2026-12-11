@@ -868,7 +868,8 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 	cipherKeyID := key.IntID()
 	authorizationID := AuthKeyIDInt64(resolution.authorizationKeyID)
 	c.writeMu.Lock()
-	keyChanged := c.authKey.IntID() != cipherKeyID || c.authKeyID.Load() != authorizationID
+	cipherChanged := c.authKey.IntID() != cipherKeyID
+	keyChanged := cipherChanged || c.authKeyID.Load() != authorizationID
 	c.authKey = key
 	c.authKeyID.Store(authorizationID)
 	c.cipherAuthKeyID.Store(cipherKeyID)
@@ -886,6 +887,11 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 		c.resetDialogFilterRecoveryLocked(c.owner, c.sessionID)
 		c.resetRPCOutcomesLocked()
 		c.pendingAcks = nil
+	}
+	// The replay cache is keyed by cipher key and session. Binding a temporary
+	// key changes only its authorization identity, so its dispatched msg_ids stay
+	// answerable from their first execution.
+	if cipherChanged {
 		c.rpcReplay.reset(cipherKeyID, c.sessionID)
 	}
 	c.writeMu.Unlock()
@@ -1694,7 +1700,7 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			// sendLocked encrypts wire in place, so the copy kept for answering a
 			// resend is taken first.
 			var replay []byte
-			authKeyID := requestAuthKeyID(req)
+			authKeyID := requestCipherKeyID(req)
 			if wire.Len() <= rpcReplayMaxEntryBytes && c.rpcReplay.awaiting(authKeyID, req.SessionID, req.MsgID) {
 				replay = slices.Clone(wire.Buf)
 			}

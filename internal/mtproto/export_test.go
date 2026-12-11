@@ -41,7 +41,7 @@ func SeedRPCReplayRateLimitForTest(c *Conn, req *Request, retryAfter time.Durati
 		set[msgID] = struct{}{}
 	}
 	c.rpcReplay = rpcReplayCache{
-		authKey:                requestAuthKeyID(req),
+		authKey:                requestCipherKeyID(req),
 		session:                req.SessionID,
 		lowWater:               req.MsgID,
 		recentlyEvictedIDs:     ids,
