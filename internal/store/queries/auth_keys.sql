@@ -62,6 +62,7 @@ WITH permanent AS (
            )::bigint AS pending_remaining_micros,
            u.login_mode,
            (up.user_id IS NOT NULL) AS has_password,
+           0::bigint AS temporary_remaining_micros,
            FALSE AS temporary
     FROM auth_keys ak
     LEFT JOIN users u ON u.id = ak.user_id
@@ -87,6 +88,12 @@ WITH permanent AS (
            )::bigint AS pending_remaining_micros,
            u.login_mode,
            (up.user_id IS NOT NULL) AS has_password,
+           GREATEST(
+               0::bigint,
+               FLOOR(EXTRACT(EPOCH FROM (
+                   temp.expires_at - clock_timestamp()
+               )) * 1000000)::bigint
+           ) AS temporary_remaining_micros,
            TRUE AS temporary
     FROM temporary_auth_keys temp
     LEFT JOIN auth_keys perm ON perm.id = temp.permanent_auth_key_id
@@ -99,7 +106,8 @@ WITH permanent AS (
 SELECT resolved.key_id, resolved.key_value, resolved.authorization_id,
        resolved.user_id, resolved.pending_user_id, resolved.pending_started_at,
        resolved.pending_remaining_micros, resolved.login_mode,
-       resolved.has_password, resolved.temporary
+       resolved.has_password, resolved.temporary_remaining_micros,
+       resolved.temporary
 FROM (
     SELECT * FROM temporary
     UNION ALL

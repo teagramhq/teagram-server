@@ -206,7 +206,11 @@ type Conn struct {
 	authKeyID       atomic.Int64
 	cipherAuthKeyID atomic.Int64
 	temporaryKey    atomic.Bool
-	ackBinding      atomic.Pointer[readAheadAckBinding]
+	// temporaryExpiresAt is the Unix-nanosecond instant the bound temporary
+	// key stops answering, 0 for no deadline. Pushes check it on every write,
+	// since an idle socket has no frame to refuse with -404.
+	temporaryExpiresAt atomic.Int64
+	ackBinding         atomic.Pointer[readAheadAckBinding]
 
 	// pendingLogin is set when auth.signIn stages a user for the password
 	// challenge. It belongs to this connection rather than the shared auth-key
@@ -874,6 +878,11 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 	c.authKeyID.Store(authorizationID)
 	c.cipherAuthKeyID.Store(cipherKeyID)
 	c.temporaryKey.Store(resolution.temporary)
+	var expiresAt int64
+	if !resolution.expiresAt.IsZero() {
+		expiresAt = resolution.expiresAt.UnixNano()
+	}
+	c.temporaryExpiresAt.Store(expiresAt)
 	c.ackBinding.Store(&readAheadAckBinding{key: key, session: c.sessionID})
 	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: authorizationID, Session: c.sessionID})
 	if keyChanged {
@@ -1285,6 +1294,14 @@ func (c *Conn) boundedWriteContext(ctx context.Context) (context.Context, contex
 	return c.shutdown.boundedWriteContext(ctx)
 }
 
+// temporaryKeyExpired reports whether the connection's bound temporary key has
+// reached its expiry on the connection clock. Such a socket receives no updates;
+// its next frame is refused with -404 by the key lookup.
+func (c *Conn) temporaryKeyExpired() bool {
+	expiresAt := c.temporaryExpiresAt.Load()
+	return expiresAt != 0 && !c.clock.Now().Before(time.Unix(0, expiresAt))
+}
+
 func (c *Conn) beginPush() bool {
 	for {
 		state := c.pushState.Load()
@@ -1369,6 +1386,9 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 		return false, nil
 	}
 	defer c.finishPush()
+	if c.temporaryKeyExpired() {
+		return false, nil
+	}
 	c.pushDeliveryMu.RLock()
 	defer c.pushDeliveryMu.RUnlock()
 	ctx, cancel := c.boundedWriteContext(ctx)

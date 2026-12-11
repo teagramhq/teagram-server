@@ -274,6 +274,7 @@ WITH permanent AS (
            )::bigint AS pending_remaining_micros,
            u.login_mode,
            (up.user_id IS NOT NULL) AS has_password,
+           0::bigint AS temporary_remaining_micros,
            FALSE AS temporary
     FROM auth_keys ak
     LEFT JOIN users u ON u.id = ak.user_id
@@ -299,6 +300,12 @@ WITH permanent AS (
            )::bigint AS pending_remaining_micros,
            u.login_mode,
            (up.user_id IS NOT NULL) AS has_password,
+           GREATEST(
+               0::bigint,
+               FLOOR(EXTRACT(EPOCH FROM (
+                   temp.expires_at - clock_timestamp()
+               )) * 1000000)::bigint
+           ) AS temporary_remaining_micros,
            TRUE AS temporary
     FROM temporary_auth_keys temp
     LEFT JOIN auth_keys perm ON perm.id = temp.permanent_auth_key_id
@@ -311,11 +318,12 @@ WITH permanent AS (
 SELECT resolved.key_id, resolved.key_value, resolved.authorization_id,
        resolved.user_id, resolved.pending_user_id, resolved.pending_started_at,
        resolved.pending_remaining_micros, resolved.login_mode,
-       resolved.has_password, resolved.temporary
+       resolved.has_password, resolved.temporary_remaining_micros,
+       resolved.temporary
 FROM (
-    SELECT key_id, key_value, authorization_id, user_id, pending_user_id, pending_started_at, pending_remaining_micros, login_mode, has_password, temporary FROM temporary
+    SELECT key_id, key_value, authorization_id, user_id, pending_user_id, pending_started_at, pending_remaining_micros, login_mode, has_password, temporary_remaining_micros, temporary FROM temporary
     UNION ALL
-    SELECT key_id, key_value, authorization_id, user_id, pending_user_id, pending_started_at, pending_remaining_micros, login_mode, has_password, temporary FROM permanent
+    SELECT key_id, key_value, authorization_id, user_id, pending_user_id, pending_started_at, pending_remaining_micros, login_mode, has_password, temporary_remaining_micros, temporary FROM permanent
 ) AS resolved
 ORDER BY resolved.temporary DESC
 LIMIT 1
@@ -327,16 +335,17 @@ type FrameAuthKeyByIDParams struct {
 }
 
 type FrameAuthKeyByIDRow struct {
-	KeyID                  int64
-	KeyValue               []byte
-	AuthorizationID        int64
-	UserID                 *int64
-	PendingUserID          *int64
-	PendingStartedAt       pgtype.Timestamptz
-	PendingRemainingMicros int64
-	LoginMode              *string
-	HasPassword            interface{}
-	Temporary              bool
+	KeyID                    int64
+	KeyValue                 []byte
+	AuthorizationID          int64
+	UserID                   *int64
+	PendingUserID            *int64
+	PendingStartedAt         pgtype.Timestamptz
+	PendingRemainingMicros   int64
+	LoginMode                *string
+	HasPassword              interface{}
+	TemporaryRemainingMicros interface{}
+	Temporary                bool
 }
 
 func (q *Queries) FrameAuthKeyByID(ctx context.Context, arg FrameAuthKeyByIDParams) (FrameAuthKeyByIDRow, error) {
@@ -352,6 +361,7 @@ func (q *Queries) FrameAuthKeyByID(ctx context.Context, arg FrameAuthKeyByIDPara
 		&i.PendingRemainingMicros,
 		&i.LoginMode,
 		&i.HasPassword,
+		&i.TemporaryRemainingMicros,
 		&i.Temporary,
 	)
 	return i, err

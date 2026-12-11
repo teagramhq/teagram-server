@@ -28,6 +28,9 @@ type AuthKeyResolution struct {
 	provisional        bool
 	pending            PendingLogin
 	temporary          bool
+	// expiresAt is when a temporary key stops answering. Zero means no
+	// deadline is carried, as for a permanent key.
+	expiresAt time.Time
 }
 
 // NewPermanentAuthKeyResolution builds a resolution whose cipher and
@@ -65,6 +68,16 @@ func (r AuthKeyResolution) Pending() PendingLogin { return r.pending }
 
 // Temporary reports whether the frame was decrypted with a temporary key.
 func (r AuthKeyResolution) Temporary() bool { return r.temporary }
+
+// ExpiresAt returns when the temporary key stops answering, or the zero time
+// when the resolution carries no deadline.
+func (r AuthKeyResolution) ExpiresAt() time.Time { return r.expiresAt }
+
+// WithExpiry returns r carrying the instant its temporary key expires.
+func (r AuthKeyResolution) WithExpiry(at time.Time) AuthKeyResolution {
+	r.expiresAt = at
+	return r
+}
 
 // AuthKeyResolver optionally resolves temporary keys and their permanent
 // authorization in the same lookup. Stores without temporary keys keep using

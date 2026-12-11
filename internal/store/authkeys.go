@@ -61,8 +61,11 @@ type FrameAuthKey struct {
 	PendingUserID    int64
 	PendingStartedAt time.Time
 	PendingRemaining time.Duration
-	Provisional      bool
-	Temporary        bool
+	// TemporaryRemaining is how long a temporary key keeps answering, measured
+	// on the database clock at lookup. It is zero for a permanent key.
+	TemporaryRemaining time.Duration
+	Provisional        bool
+	Temporary          bool
 }
 
 // AuthorizationMetadata is the client-supplied device description and socket
@@ -293,12 +296,17 @@ func (s *Store) FrameAuthKeyByID(ctx context.Context, id int64, pendingLifetime 
 	if !ok {
 		return FrameAuthKey{}, false, fmt.Errorf("frame auth key %d: has_password has unexpected type %T", row.KeyID, row.HasPassword)
 	}
+	temporaryRemaining, ok := row.TemporaryRemainingMicros.(int64)
+	if !ok {
+		return FrameAuthKey{}, false, fmt.Errorf("frame auth key %d: temporary remaining has unexpected type %T", row.KeyID, row.TemporaryRemainingMicros)
+	}
 	provisional := userID != 0 && row.LoginMode != nil && *row.LoginMode == "username" && !hasPassword
 	return FrameAuthKey{
 		ID: row.KeyID, Value: value, AuthorizationID: row.AuthorizationID,
 		UserID: userID, PendingUserID: pendingUserID, PendingStartedAt: pendingStartedAt,
-		PendingRemaining: time.Duration(row.PendingRemainingMicros) * time.Microsecond,
-		Provisional:      provisional, Temporary: row.Temporary,
+		PendingRemaining:   time.Duration(row.PendingRemainingMicros) * time.Microsecond,
+		TemporaryRemaining: time.Duration(temporaryRemaining) * time.Microsecond,
+		Provisional:        provisional, Temporary: row.Temporary,
 	}, true, nil
 }
 

@@ -4,7 +4,16 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/gotd/td/clock"
 )
+
+// SetClockForTest swaps the server's time source for conns accepted after the
+// call. Tests use it to move time past a temporary key's expiry while a socket
+// sits idle.
+func SetClockForTest(s *Server, c clock.Clock) {
+	s.clock = c
+}
 
 // LockSessionRegistryForTest holds the registry lock until the returned
 // function is called.

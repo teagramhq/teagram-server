@@ -71,7 +71,7 @@ func (p *pgAuthKeyStore) Resolve(ctx context.Context, id [8]byte, pendingLifetim
 	if row.Temporary {
 		return NewTemporaryAuthKeyResolution(
 			key, row.AuthorizationID, row.UserID, row.Provisional, pending,
-		), true, nil
+		).WithExpiry(time.Now().Add(row.TemporaryRemaining)), true, nil
 	}
 	return NewPermanentAuthKeyResolution(key, row.UserID, row.Provisional, pending), true, nil
 }

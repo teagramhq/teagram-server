@@ -27,6 +27,10 @@ type tempBindKeyStore struct {
 	user  int64
 	keys  map[int64]crypto.AuthKey
 	bound map[int64]bool
+	// expiresAt, when set, is the lifetime of every key: a lookup at or after
+	// it finds nothing, and a found key carries it. now reads the test's clock.
+	expiresAt time.Time
+	now       func() time.Time
 }
 
 func newTempBindKeyStore(perm, user int64, keys ...crypto.AuthKey) *tempBindKeyStore {
@@ -53,10 +57,17 @@ func (s *tempBindKeyStore) Resolve(_ context.Context, id [8]byte, _ time.Duratio
 	if !ok {
 		return mtproto.AuthKeyResolution{}, false, nil
 	}
-	if s.bound[cipherID] {
-		return mtproto.NewTemporaryAuthKeyResolution(key, s.perm, s.user, false, mtproto.PendingLogin{}), true, nil
+	if !s.expiresAt.IsZero() && !s.now().Before(s.expiresAt) {
+		return mtproto.AuthKeyResolution{}, false, nil
 	}
-	return mtproto.NewTemporaryAuthKeyResolution(key, cipherID, 0, false, mtproto.PendingLogin{}), true, nil
+	resolved := mtproto.NewTemporaryAuthKeyResolution(key, cipherID, 0, false, mtproto.PendingLogin{})
+	if s.bound[cipherID] {
+		resolved = mtproto.NewTemporaryAuthKeyResolution(key, s.perm, s.user, false, mtproto.PendingLogin{})
+	}
+	if !s.expiresAt.IsZero() {
+		resolved = resolved.WithExpiry(s.expiresAt)
+	}
+	return resolved, true, nil
 }
 
 func (s *tempBindKeyStore) bind(cipherID int64) {
@@ -88,6 +99,8 @@ type holdConn struct {
 	release    <-chan struct{}
 	closed     chan struct{}
 	closeOnce  sync.Once
+	sentMu     sync.Mutex
+	sent       [][]byte
 }
 
 func newHoldConn(frames [][]byte, registered chan<- struct{}, release <-chan struct{}) *holdConn {
@@ -113,7 +126,12 @@ func (c *holdConn) Recv(ctx context.Context, b *bin.Buffer) error {
 	return nil
 }
 
-func (c *holdConn) Send(context.Context, *bin.Buffer) error { return nil }
+func (c *holdConn) Send(_ context.Context, b *bin.Buffer) error {
+	c.sentMu.Lock()
+	defer c.sentMu.Unlock()
+	c.sent = append(c.sent, b.Copy())
+	return nil
+}
 
 func (c *holdConn) Close() error {
 	c.closeOnce.Do(func() { close(c.closed) })
