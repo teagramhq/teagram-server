@@ -859,6 +859,8 @@ func (h *handlers) batchMessages(ctx context.Context, userID int64, events []sto
 // subset whose create row needs a member list. It is a superset of what
 // eventToUpdate returns, so every chat the batch renders is in the batch's
 // snapshot: message chat peers, and the chat a participant-delete event names.
+// Only a new message or edit serializes a create row's member list, so only
+// those events put a chat in the member-list subset.
 func batchChatSnapshotIDs(events []store.Event, msgs map[int64]store.Message) (chatIDs, createChatIDs []int64) {
 	chats := map[int64]bool{}
 	creates := map[int64]bool{}
@@ -867,12 +869,15 @@ func batchChatSnapshotIDs(events []store.Event, msgs map[int64]store.Message) (c
 			continue
 		}
 		chats[m.PeerID] = true
-		if m.Action == store.ChatActionCreate && !m.Deleted {
-			creates[m.PeerID] = true
-		}
 	}
 	for _, ev := range events {
-		if ev.Type == store.EventChatParticipantDelete {
+		switch ev.Type {
+		case store.EventNewMessage, store.EventEdit:
+			m, ok := msgs[ev.LocalID]
+			if ok && m.PeerType == store.PeerTypeChat && m.Action == store.ChatActionCreate && !m.Deleted {
+				creates[m.PeerID] = true
+			}
+		case store.EventChatParticipantDelete:
 			chats[ev.LocalID] = true
 		}
 	}
