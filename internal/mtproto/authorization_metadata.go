@@ -60,8 +60,16 @@ func (c *Conn) setAuthorizationMetadata(metadata AuthorizationMetadata) {
 // Call it only after the transaction succeeds; a later per-frame lookup may
 // already see a different owner.
 func (c *Conn) RecordAuthorizationBinding(userID int64) {
-	c.authorizationBindingRecorded = true
+	c.MarkAuthorizationBinding()
 	c.observeAuthorizationOwner(userID)
+}
+
+// MarkAuthorizationBinding records a committed auth-key binding on this
+// connection's current frame without an owner. The frame's post-dispatch
+// refresh reads the committed owner, so a handler that cannot read it still
+// records the binding. Call it only after the transaction succeeds.
+func (c *Conn) MarkAuthorizationBinding() {
+	c.authorizationBindingRecorded = true
 }
 
 // observeAuthorizationOwner records the first bound owner this connection sees.

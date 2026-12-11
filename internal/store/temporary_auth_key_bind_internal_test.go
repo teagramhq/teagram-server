@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -126,5 +127,74 @@ func TestBindTemporaryAuthKeyIsOneConditionalWrite(t *testing.T) {
 	}
 	if shortLifetimeMicros > time.Second.Microseconds() {
 		t.Fatalf("short-lived key lifetime after bind = %dµs, want at most %dµs", shortLifetimeMicros, time.Second.Microseconds())
+	}
+}
+
+// Two binds of one unbound temporary key race to take it. The conditional
+// write must let exactly one of them through, and the stored link must name
+// that winner's permanent key.
+func TestBindTemporaryAuthKeyConcurrentBindsOneWinner(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	const temporaryID int64 = 0x1a1b1c1d1e1f2021
+	const firstPermanentID int64 = 0x2a2b2c2d2e2f3031
+	const secondPermanentID int64 = 0x3a3b3c3d3e3f4041
+	value := bytes.Repeat([]byte{0x5c}, 256)
+	for _, id := range []int64{firstPermanentID, secondPermanentID} {
+		if err := s.SaveAuthKey(ctx, id, value); err != nil {
+			t.Fatalf("save permanent key %d: %v", id, err)
+		}
+	}
+	if err := s.SaveTemporaryAuthKey(ctx, temporaryID, value, 3600); err != nil {
+		t.Fatalf("save temporary key: %v", err)
+	}
+
+	later := time.Now().Add(2 * time.Hour).Unix()
+	permanents := [2]int64{firstPermanentID, secondPermanentID}
+	var (
+		start = make(chan struct{})
+		done  sync.WaitGroup
+		bound [2]bool
+		errs  [2]error
+	)
+	for i := range permanents {
+		done.Go(func() {
+			<-start
+			bound[i], errs[i] = s.BindTemporaryAuthKey(ctx, temporaryID, permanents[i], later)
+		})
+	}
+	close(start)
+	done.Wait()
+
+	winner := int64(0)
+	wins := 0
+	for i := range permanents {
+		if errs[i] != nil {
+			t.Fatalf("concurrent bind with permanent %d: %v", permanents[i], errs[i])
+		}
+		if bound[i] {
+			wins++
+			winner = permanents[i]
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("concurrent binds of one temporary key: %d writes succeeded, want exactly 1", wins)
+	}
+	resolved, ok, err := s.FrameAuthKeyByID(ctx, temporaryID, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("resolve bound temporary key: ok=%v err=%v", ok, err)
+	}
+	if resolved.AuthorizationID != winner {
+		t.Fatalf("bound permanent key = %d, want the winning bind's %d", resolved.AuthorizationID, winner)
 	}
 }

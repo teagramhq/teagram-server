@@ -1995,6 +1995,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				// Key was revoked between dispatch and re-read; fall back to the
 				// pre-dispatch binding for the charge. The frame already decrypted
 				// under this key, so the connection is valid for this frame.
+				s.log.Info("bound temporary key vanished before refresh", "auth_key_id", hex.EncodeToString(authKeyID[:]))
 				chargeUser = userID
 			} else {
 				chargeUser = updated.userID
