@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 smoke_diagnostic_output_indent() (
   set -euo pipefail
 
@@ -8,7 +9,7 @@ smoke_diagnostic_output_indent() (
   cat >"$fixture_dir/go.mod" <<'EOF'
 module smoke-diagnostics-indent
 
-go 1.27.4
+go 1.27.5
 EOF
   cat >"$fixture_dir/fixture_test.go" <<'EOF'
 package fixture
@@ -95,6 +96,7 @@ smoke_emit_raw_output() {
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SMOKE_DIAGNOSTICS_ROOT="${SMOKE_DIAGNOSTICS_ROOT:-$(cd -- "$script_dir/../.." && pwd)}"
 SMOKE_E2E_PACKAGE="github.com/teagramhq/teagram-server/test/e2e"
+# shellcheck disable=SC1091
 source "$script_dir/smoke-scenarios.sh"
 
 report_smoke_failure_diagnostics() {
