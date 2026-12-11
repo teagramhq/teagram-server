@@ -330,6 +330,42 @@ func TestGetDifferenceParticipantDeleteFailsForMissingChat(t *testing.T) {
 	}
 }
 
+// TestChatListInfoParticipantsOmitMemberAddedMidSnapshot checks the store read
+// the participant-list replies build on. A removal and a joiner add commit
+// between the membership select and the roster read of one snapshot, so the
+// returned participants must omit the joiner. It lives here rather than in
+// internal/store because that package runs under SQLite, where the fan-out
+// writes this test needs are not ported.
+func TestChatListInfoParticipantsOmitMemberAddedMidSnapshot(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	room := newSnapshotRoom(t, s)
+	swap := room.newSwap(s)
+	swap.install(t, swapMidSnapshot)
+
+	snapshot, err := s.ChatListInfoWithParticipantsForMemberSnapshot(context.Background(), room.viewer.ID, []int64{room.chat.ID}, []int64{room.chat.ID})
+	if err != nil {
+		t.Fatalf("chat list info snapshot: %v", err)
+	}
+	swap.check(t)
+	if _, ok := snapshot.Chats[room.chat.ID]; !ok {
+		t.Fatal("viewer's snapshot has no chat entry; the viewer was a member when the snapshot opened")
+	}
+	if got := snapshot.ParticipantCounts[room.chat.ID]; got != 3 {
+		t.Errorf("participant count = %d, want 3 (the pre-removal roster)", got)
+	}
+	got := make([]int64, 0, len(snapshot.Participants[room.chat.ID]))
+	for _, p := range snapshot.Participants[room.chat.ID] {
+		got = append(got, p.UserID)
+	}
+	want := []int64{room.creator.ID, room.viewer.ID, room.stable.ID}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("participants = %v, want %v with the joiner %d absent", got, want, room.joiner.ID)
+	}
+}
+
 func TestSearchGlobalReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	t.Parallel()
 	for _, tc := range swapPoints {
