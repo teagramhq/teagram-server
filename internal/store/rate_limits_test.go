@@ -499,6 +499,102 @@ func TestRateLimitWaitRoundsUp(t *testing.T) {
 	}
 }
 
+// TestReserveRateLimitDenialDeadlineIsRowExpiry pins the exact window end the
+// checkPassword log keys its suppression on: a ReserveRateLimit denial carries
+// the denied row's own expires_at as Deadline, and Wait is that remainder
+// rounded up to whole seconds.
+func TestReserveRateLimitDenialDeadlineIsRowExpiry(t *testing.T) {
+	t.Parallel()
+	dsn := pgtest.DSN(t)
+	s, err := store.Open(context.Background(), dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	cfg := store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
+	ctx := context.Background()
+	const subject = 1700
+	const surface = "reserve_deadline"
+
+	if _, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg); err != nil || rl != nil {
+		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
+	}
+
+	// Pin the clock 9.99s short of the row's own expiry, as the wait-rounding
+	// test does, so the rounding is the only thing the Wait can show.
+	expiresAt, err := store.RateLimitExpiresAt(ctx, s, subject, surface)
+	if err != nil {
+		t.Fatalf("read expires_at: %v", err)
+	}
+	store.SetNowFunc(s, func() time.Time { return expiresAt.Add(-9990 * time.Millisecond) })
+
+	_, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
+	if err != nil {
+		t.Fatalf("denied reserve: %v", err)
+	}
+	if rl == nil {
+		t.Fatal("second reserve: expected denial, got allowed")
+	}
+	if !rl.Deadline.Equal(expiresAt) {
+		t.Errorf("Deadline = %v, want the denied row's expires_at %v", rl.Deadline, expiresAt)
+	}
+	if rl.Wait != 10*time.Second {
+		t.Errorf("Wait = %v, want 10s: the 9.99s remainder rounded up", rl.Wait)
+	}
+}
+
+// TestReserveRateLimitGapClosureStaysDenied covers a window that closes between
+// the denied attempt and the denial's expires_at read. The reserve must stay a
+// denial: it reports the one-second floor for a window already past its end and
+// admits no reservation.
+func TestReserveRateLimitGapClosureStaysDenied(t *testing.T) {
+	t.Parallel()
+	s, err := store.Open(context.Background(), pgtest.DSN(t), pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	cfg := store.RateLimitConfig{Limit: 1, Window: 10 * time.Second}
+	ctx := context.Background()
+	const subject = 1801
+	const surface = "reserve_gap_closure"
+
+	if _, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg); err != nil || rl != nil {
+		t.Fatalf("first reserve = (%v, %v), want allowed", rl, err)
+	}
+
+	store.SetReserveGapHook(s, func() {
+		if err := store.AgeRateLimitWindow(ctx, s, subject, surface, cfg.Window+time.Second); err != nil {
+			t.Errorf("close window in gap: %v", err)
+		}
+	})
+	defer store.SetReserveGapHook(s, nil)
+
+	res, rl, err := s.ReserveRateLimit(ctx, subject, surface, cfg)
+	if err != nil {
+		t.Fatalf("denied reserve: %v", err)
+	}
+	if res != nil {
+		t.Fatalf("reserve admitted with reservation %+v after its window closed in the gap, want denial", res)
+	}
+	if rl == nil {
+		t.Fatal("expected denial, got allowed")
+	}
+	if rl.Wait != time.Second {
+		t.Errorf("Wait = %v, want the 1s floor for a window already past its end", rl.Wait)
+	}
+}
+
 // TestCheckRateLimitBudgetNoRow proves that a budget check on a surface with
 // no row returns nil (allowed) without creating one. This is the invariant that
 // prevents a read-only check from silently seeding a counter.
