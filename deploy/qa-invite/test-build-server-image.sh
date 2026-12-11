@@ -12,7 +12,7 @@ LOG_FILE=$TEST_ROOT/build.log
 CALLS=$TEST_ROOT/docker-calls
 
 cat > "$DOCKERFILE" <<'DOCKERFILE'
-FROM mirror.gcr.io/library/golang:1.27.4 AS build
+FROM mirror.gcr.io/library/golang:1.27.5 AS build
 FROM mirror.gcr.io/library/node:22-bookworm-slim AS sticker-bundle-generator
 FROM gcr.io/distroless/static-debian12:nonroot
 DOCKERFILE
@@ -31,14 +31,14 @@ done
 printf '%s\n' "$dockerfile" >> "$FAKE_DOCKER_CALLS"
 if [[ "$dockerfile" == "$FAKE_DOCKER_ORIGINAL" ]]; then
   if [[ "$FAKE_DOCKER_MODE" == rate-limit ]]; then
-    printf 'unexpected status from https://mirror.gcr.io/v2/library/golang/manifests/1.27.4: 429 Too Many Requests\n' >&2
+    printf 'unexpected status from https://mirror.gcr.io/v2/library/golang/manifests/1.27.5: 429 Too Many Requests\n' >&2
   else
     printf 'non-rate-limited build failure\n' >&2
   fi
   exit 1
 fi
 if [[ "$dockerfile" == "$FAKE_DOCKER_FALLBACK" ]]; then
-  grep -Fq 'FROM docker.io/library/golang:1.27.4 AS build' "$dockerfile"
+  grep -Fq 'FROM docker.io/library/golang:1.27.5 AS build' "$dockerfile"
   grep -Fq 'FROM docker.io/library/node:22-bookworm-slim AS sticker-bundle-generator' "$dockerfile"
   grep -Fq 'FROM gcr.io/distroless/static-debian12:nonroot' "$dockerfile"
   ! grep -Fq 'FROM mirror.gcr.io/' "$dockerfile"
