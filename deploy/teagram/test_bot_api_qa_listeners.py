@@ -50,15 +50,16 @@ class ListenerInspectionTests(unittest.TestCase):
     def add_process(self, pid: int, command: str, *inodes: int):
         process = self.proc / str(pid)
         (process / "fd").mkdir(parents=True)
-        (process / "comm").write_text(command + "\n")
-        self.write_state(pid, "S")
+        (process / "comm").write_bytes(command.encode("utf-8") + b"\n")
+        self.write_state(pid, "S", command)
         for index, inode in enumerate(inodes):
             os.symlink(f"socket:[{inode}]", process / "fd" / str(index))
 
-    def write_state(self, pid: int, state: str):
+    def write_state(self, pid: int, state: str, command: str = "proc", threads: int = 1):
         process = self.proc / str(pid)
         process.mkdir(parents=True, exist_ok=True)
-        (process / "stat").write_text(f"{pid} (proc) {state} 1 {pid} {pid} 0 -1 4194560\n")
+        (process / "stat").write_bytes(f"{pid} ({command}) {state} 1 {pid} {pid} 0 -1 4194560\n".encode("utf-8"))
+        (process / "status").write_text(f"Name:\t{command}\nState:\t{state}\nThreads:\t{threads}\n", encoding="utf-8")
 
     def deny_fd_scan(self, pid: int):
         fd_path = self.proc / str(pid) / "fd"
@@ -116,7 +117,7 @@ class ListenerInspectionTests(unittest.TestCase):
         failures = (
             ("fd scan", LISTENERS.os, "scandir", process / "fd"),
             ("fd readlink", LISTENERS.os, "readlink", process / "fd" / "0"),
-            ("comm read", Path, "read_text", process / "comm"),
+            ("comm read", Path, "read_bytes", process / "comm"),
         )
 
         for stage, owner, method, failed_path in failures:
@@ -186,7 +187,7 @@ class ListenerInspectionTests(unittest.TestCase):
         process = self.proc / "51"
         for stage, owner, method, denied_path in (
             ("fd readlink", LISTENERS.os, "readlink", process / "fd" / "0"),
-            ("comm read", Path, "read_text", process / "comm"),
+            ("comm read", Path, "read_bytes", process / "comm"),
         ):
             with self.subTest(stage=stage):
                 with self.deny_access(owner, method, denied_path):
@@ -199,7 +200,7 @@ class ListenerInspectionTests(unittest.TestCase):
         process = self.proc / "51"
         for stage, owner, method, denied_path in (
             ("fd readlink", LISTENERS.os, "readlink", process / "fd" / "0"),
-            ("comm read", Path, "read_text", process / "comm"),
+            ("comm read", Path, "read_bytes", process / "comm"),
         ):
             with self.subTest(stage=stage):
                 with self.deny_access(owner, method, denied_path):
@@ -219,6 +220,40 @@ class ListenerInspectionTests(unittest.TestCase):
 
         self.assertEqual(1, status)
         self.assertIn("cannot inspect live process 51", stderr)
+        self.assertIn("Permission denied", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_skips_unreadable_fd_of_zombie_with_non_ascii_name(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "prögram-ü", 1002)
+        self.write_state(51, "Z", "prögram-ü", threads=1)
+        with self.deny_fd_scan(51):
+            self.assertTrue(self.inspect())
+
+    def test_fails_on_unreadable_fd_of_live_pid_with_non_ascii_name_naming_the_pid(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "prögram-ü", 1002)
+        with self.deny_fd_scan(51):
+            status, stderr = self.inspect_cli()
+
+        self.assertEqual(1, status)
+        self.assertIn("cannot inspect live process 51", stderr)
+        self.assertIn("Permission denied", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_fails_on_unreadable_fd_of_zombie_leader_with_surviving_thread(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        self.write_state(51, "Z", "tailscaled", threads=2)
+        (self.proc / "51" / "task" / "52").mkdir(parents=True)
+        with self.deny_fd_scan(51):
+            status, stderr = self.inspect_cli()
+
+        self.assertEqual(1, status)
+        self.assertIn("cannot inspect exiting process 51 while its threads remain", stderr)
         self.assertIn("Permission denied", stderr)
         self.assertNotIn("Traceback", stderr)
 

@@ -51,20 +51,39 @@ def read_listeners(proc_root: Path) -> list[tuple[ipaddress.IPv4Address | ipaddr
     return listeners
 
 
+def thread_count(status: bytes) -> int | None:
+    for line in status.splitlines():
+        if line.startswith(b"Threads:"):
+            count = line.partition(b":")[2].strip()
+            return int(count) if count.isdigit() else None
+    return None
+
+
 def require_exited(proc_root: Path, pid: str, error: OSError) -> None:
-    """Return only if pid has exited or is dying; a live pid with an unreadable fd fails the check."""
+    """Return only if pid has exited, or is a zombie whose thread group has no threads left."""
     try:
-        fields = (proc_root / pid / "stat").read_text(encoding="ascii").rsplit(")", 1)[-1].split()
+        stat = (proc_root / pid / "stat").read_bytes()
     except (FileNotFoundError, ProcessLookupError):
         return
     except OSError:
-        fields = []
-    if fields and fields[0] in {"Z", "X", "x"}:
+        stat = b""
+    # The command name is in parentheses and may hold any bytes, so split on the last ')' without decoding.
+    fields = stat.rsplit(b")", 1)[-1].split()
+    if not fields or fields[0] not in {b"Z", b"X", b"x"}:
+        raise ValueError(f"cannot inspect live process {pid}: {error}") from error
+    # A zombie leader's fd directory is unreadable while sibling threads may still hold its sockets.
+    try:
+        status = (proc_root / pid / "status").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
         return
-    raise ValueError(f"cannot inspect live process {pid}: {error}") from error
+    except OSError as status_error:
+        raise ValueError(f"cannot inspect exiting process {pid}: {status_error}") from status_error
+    threads = thread_count(status)
+    if threads is None or threads > 1:
+        raise ValueError(f"cannot inspect exiting process {pid} while its threads remain: {error}") from error
 
 
-def socket_owners(proc_root: Path, wanted: set[str]) -> dict[str, set[str]]:
+def socket_owners(proc_root: Path, wanted: set[str]) -> dict[str, set[bytes]]:
     owners = {inode: set() for inode in wanted}
     try:
         processes = os.scandir(proc_root)
@@ -98,7 +117,7 @@ def socket_owners(proc_root: Path, wanted: set[str]) -> dict[str, set[str]]:
                     continue
                 try:
                     comm_path = proc_root / process.name / "comm"
-                    command = comm_path.read_text(encoding="ascii").strip()
+                    command = comm_path.read_bytes().strip()
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 except OSError as error:
@@ -127,7 +146,7 @@ def inspect_listeners(proc_root: Path, tail_ipv4: str, tail_ipv6: str) -> bool:
 
     owners = socket_owners(proc_root, tailscale_inodes) if tailscale_inodes else {}
     for inode in tailscale_inodes:
-        if owners[inode] != {"tailscaled"}:
+        if owners[inode] != {b"tailscaled"}:
             raise ValueError("Tailscale address listener is not owned by tailscaled")
     return has_loopback
 
