@@ -51,12 +51,13 @@ def read_listeners(proc_root: Path) -> list[tuple[ipaddress.IPv4Address | ipaddr
     return listeners
 
 
-def thread_count(status: bytes) -> int | None:
-    for line in status.splitlines():
-        if line.startswith(b"Threads:"):
-            count = line.partition(b":")[2].strip()
-            return int(count) if count.isdigit() else None
-    return None
+def exit_record(stat: bytes) -> tuple[bytes, int | None]:
+    """Return the state and thread count (stat field 20) from one record, so both describe the same task."""
+    # The command name is in parentheses and may hold any bytes, so split on the last ')' without decoding.
+    fields = stat.rsplit(b")", 1)[-1].split()
+    state = fields[0] if fields else b""
+    threads = fields[17] if len(fields) > 17 else b""
+    return state, int(threads) if threads.isdigit() else None
 
 
 def require_exited(proc_root: Path, pid: str, error: OSError) -> None:
@@ -67,19 +68,11 @@ def require_exited(proc_root: Path, pid: str, error: OSError) -> None:
         return
     except OSError as stat_error:
         raise ValueError(f"cannot inspect process {pid}: {stat_error}") from stat_error
-    # The command name is in parentheses and may hold any bytes, so split on the last ')' without decoding.
-    fields = stat.rsplit(b")", 1)[-1].split()
-    if not fields or fields[0] not in {b"Z", b"X", b"x"}:
+    state, threads = exit_record(stat)
+    if state not in {b"Z", b"X", b"x"}:
         raise ValueError(f"cannot inspect live process {pid}: {error}") from error
     # A zombie leader's fd directory is unreadable while sibling threads may still hold its sockets.
-    try:
-        status = (proc_root / pid / "status").read_bytes()
-    except (FileNotFoundError, ProcessLookupError):
-        return
-    except OSError as status_error:
-        raise ValueError(f"cannot inspect exiting process {pid}: {status_error}") from status_error
-    threads = thread_count(status)
-    if threads is None:
+    if threads is None or threads < 1:
         raise ValueError(f"cannot inspect exiting process {pid}: thread count unreadable: {error}") from error
     if threads > 1:
         raise ValueError(f"cannot inspect exiting process {pid} while its threads remain: {error}") from error

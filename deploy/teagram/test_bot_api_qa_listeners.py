@@ -58,8 +58,9 @@ class ListenerInspectionTests(unittest.TestCase):
     def write_state(self, pid: int, state: str, command: str = "proc", threads: int = 1):
         process = self.proc / str(pid)
         process.mkdir(parents=True, exist_ok=True)
-        (process / "stat").write_bytes(f"{pid} ({command}) {state} 1 {pid} {pid} 0 -1 4194560\n".encode("utf-8"))
-        (process / "status").write_text(f"Name:\t{command}\nState:\t{state}\nThreads:\t{threads}\n", encoding="utf-8")
+        # Fields 3 (state) and 20 (num_threads) are the ones the check reads; the rest is placeholder.
+        fields = f"{state} 1 {pid} {pid} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 {threads} 0 0"
+        (process / "stat").write_bytes(f"{pid} ({command}) {fields}\n".encode("utf-8"))
 
     def deny_fd_scan(self, pid: int):
         fd_path = self.proc / str(pid) / "fd"
@@ -280,18 +281,31 @@ class ListenerInspectionTests(unittest.TestCase):
         self.assertIn("Input/output error", stderr)
         self.assertNotIn("Traceback", stderr)
 
-    def test_fails_on_zombie_leader_status_without_threads_line_naming_the_pid(self):
+    def test_fails_on_zombie_leader_stat_without_thread_count_naming_the_pid(self):
         self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
         self.add_process(50, "tailscaled", 1002)
         self.add_process(51, "tailscaled", 1002)
-        self.write_state(51, "Z", "tailscaled")
-        (self.proc / "51" / "status").write_text("Name:\ttailscaled\nState:\tZ\n", encoding="utf-8")
+        (self.proc / "51" / "stat").write_bytes(b"51 (tailscaled) Z 1 51 51\n")
         with self.deny_fd_scan(51):
             status, stderr = self.inspect_cli()
 
         self.assertEqual(1, status)
         self.assertIn("cannot inspect exiting process 51: thread count unreadable", stderr)
         self.assertIn("Permission denied", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_fails_on_zombie_leader_when_a_replacement_status_reports_one_thread(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        self.write_state(51, "Z", "tailscaled", threads=2)
+        # A live leader that took over the pid after the zombie's stat read would report one thread here.
+        (self.proc / "51" / "status").write_text("Name:\ttailscaled\nState:\tS\nThreads:\t1\n", encoding="utf-8")
+        with self.deny_fd_scan(51):
+            status, stderr = self.inspect_cli()
+
+        self.assertEqual(1, status)
+        self.assertIn("cannot inspect exiting process 51 while its threads remain", stderr)
         self.assertNotIn("Traceback", stderr)
 
     def test_reports_fd_directory_errors_with_path_and_cause(self):
