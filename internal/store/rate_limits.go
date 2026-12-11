@@ -50,6 +50,10 @@ type RateLimitResult struct {
 	// Surface identifies a fixed compound limiter counter when the result came
 	// from one. It is telemetry metadata only and is not persisted.
 	Surface RateLimitResultSurface
+	// Deadline is the exact end of the denying fixed window. Wait is rounded up
+	// to whole seconds, so it can run past this point. ReserveRateLimit sets it;
+	// other denials leave it zero.
+	Deadline time.Time
 }
 
 // ErrRateLimitStorage reports that the limiter itself could not be consulted or
@@ -354,6 +358,10 @@ func (s *Store) ReserveRateLimit(ctx context.Context, subjectID int64, surface s
 		return nil, nil, fmt.Errorf("reserve rate limit: %w", err)
 	}
 
+	if s.reserveGapHook != nil {
+		s.reserveGapHook()
+	}
+
 	// Test hook: fires after INSERT denial, before GET.
 	if s.deniedHook != nil {
 		s.deniedHook()
@@ -372,7 +380,7 @@ func (s *Store) ReserveRateLimit(ctx context.Context, subjectID int64, surface s
 		return nil, nil, fmt.Errorf("get rate limit: %w", err)
 	}
 
-	return nil, &RateLimitResult{Wait: waitUntil(s.now(), expiresAt.Time)}, nil
+	return nil, &RateLimitResult{Wait: waitUntil(s.now(), expiresAt.Time), Deadline: expiresAt.Time}, nil
 }
 
 // RateLimitReservation carries the window start from a successful token
