@@ -5,6 +5,7 @@ import (
 	cryptorand "crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"maps"
 	"net/netip"
@@ -227,7 +228,8 @@ func rejectLines(logs string) []string {
 	return out
 }
 
-// assertNoSecretMaterial fails when logs carry any secret in raw, hex or base64.
+// assertNoSecretMaterial fails when logs carry any secret in raw, hex, base64 or
+// the fmt rendering a slog.Any of the bytes produces, such as "[165 165 ...]".
 // It names the secret that leaked and never prints the captured log, so a
 // failure does not copy the leaked bytes into CI output.
 func assertNoSecretMaterial(t *testing.T, logs string, secrets map[string][]byte) {
@@ -236,7 +238,7 @@ func assertNoSecretMaterial(t *testing.T, logs string, secrets map[string][]byte
 		if len(b) == 0 {
 			t.Fatalf("secret %s is empty; the check would pass trivially", name)
 		}
-		for _, form := range []string{string(b), hex.EncodeToString(b), base64.StdEncoding.EncodeToString(b)} {
+		for _, form := range []string{string(b), hex.EncodeToString(b), base64.StdEncoding.EncodeToString(b), fmt.Sprintf("%v", b)} {
 			if strings.Contains(logs, form) {
 				t.Fatalf("captured log holds %s material", name)
 			}
