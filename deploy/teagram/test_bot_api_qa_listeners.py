@@ -71,6 +71,16 @@ class ListenerInspectionTests(unittest.TestCase):
 
         return patch.object(LISTENERS.os, "scandir", side_effect=scandir_denied, autospec=True)
 
+    def deny_access(self, owner, method, denied_path):
+        original = getattr(owner, method)
+
+        def raise_eacces(path, *args, **kwargs):
+            if Path(path) == denied_path:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return original(path, *args, **kwargs)
+
+        return patch.object(owner, method, side_effect=raise_eacces, autospec=True)
+
     def inspect(self):
         return LISTENERS.inspect_listeners(self.proc, "100.64.1.1", "fd7a:115c:a1e0::1")
 
@@ -167,6 +177,38 @@ class ListenerInspectionTests(unittest.TestCase):
                 self.write_state(pid, state)
                 with self.deny_fd_scan(pid):
                     self.assertTrue(self.inspect())
+
+    def test_skips_unreadable_descriptor_and_comm_of_exiting_pid(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        self.write_state(51, "Z")
+        process = self.proc / "51"
+        for stage, owner, method, denied_path in (
+            ("fd readlink", LISTENERS.os, "readlink", process / "fd" / "0"),
+            ("comm read", Path, "read_text", process / "comm"),
+        ):
+            with self.subTest(stage=stage):
+                with self.deny_access(owner, method, denied_path):
+                    self.assertTrue(self.inspect())
+
+    def test_fails_on_unreadable_descriptor_or_comm_of_live_pid_naming_the_pid(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        process = self.proc / "51"
+        for stage, owner, method, denied_path in (
+            ("fd readlink", LISTENERS.os, "readlink", process / "fd" / "0"),
+            ("comm read", Path, "read_text", process / "comm"),
+        ):
+            with self.subTest(stage=stage):
+                with self.deny_access(owner, method, denied_path):
+                    status, stderr = self.inspect_cli()
+
+                self.assertEqual(1, status)
+                self.assertIn("cannot inspect live process 51", stderr)
+                self.assertIn("Permission denied", stderr)
+                self.assertNotIn("Traceback", stderr)
 
     def test_fails_on_unreadable_fd_of_live_pid_naming_the_pid(self):
         self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
