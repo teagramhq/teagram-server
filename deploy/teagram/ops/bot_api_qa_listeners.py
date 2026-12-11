@@ -51,6 +51,19 @@ def read_listeners(proc_root: Path) -> list[tuple[ipaddress.IPv4Address | ipaddr
     return listeners
 
 
+def require_exited(proc_root: Path, pid: str, error: OSError) -> None:
+    """Return only if pid has exited or is dying; a live pid with an unreadable fd fails the check."""
+    try:
+        fields = (proc_root / pid / "stat").read_text(encoding="ascii").rsplit(")", 1)[-1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return
+    except OSError:
+        fields = []
+    if fields and fields[0] in {"Z", "X", "x"}:
+        return
+    raise ValueError(f"cannot inspect live process {pid}: {error}") from error
+
+
 def socket_owners(proc_root: Path, wanted: set[str]) -> dict[str, set[str]]:
     owners = {inode: set() for inode in wanted}
     try:
@@ -68,7 +81,9 @@ def socket_owners(proc_root: Path, wanted: set[str]) -> dict[str, set[str]]:
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except OSError as error:
-                raise ValueError(f"cannot inspect {fd_path}: {error}") from error
+                # A zombie's fd directory reads as EACCES before the pid is reaped.
+                require_exited(proc_root, process.name, error)
+                continue
 
             for descriptor in descriptors:
                 try:
@@ -76,7 +91,8 @@ def socket_owners(proc_root: Path, wanted: set[str]) -> dict[str, set[str]]:
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 except OSError as error:
-                    raise ValueError(f"cannot read {descriptor.path}: {error}") from error
+                    require_exited(proc_root, process.name, error)
+                    continue
                 match = SOCKET_FD.fullmatch(target)
                 if not match or match.group(1) not in wanted:
                     continue
@@ -86,7 +102,8 @@ def socket_owners(proc_root: Path, wanted: set[str]) -> dict[str, set[str]]:
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 except OSError as error:
-                    raise ValueError(f"cannot read {comm_path}: {error}") from error
+                    require_exited(proc_root, process.name, error)
+                    continue
                 owners[match.group(1)].add(command)
     return owners
 
