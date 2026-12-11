@@ -65,8 +65,8 @@ def require_exited(proc_root: Path, pid: str, error: OSError) -> None:
         stat = (proc_root / pid / "stat").read_bytes()
     except (FileNotFoundError, ProcessLookupError):
         return
-    except OSError:
-        stat = b""
+    except OSError as stat_error:
+        raise ValueError(f"cannot inspect process {pid}: {stat_error}") from stat_error
     # The command name is in parentheses and may hold any bytes, so split on the last ')' without decoding.
     fields = stat.rsplit(b")", 1)[-1].split()
     if not fields or fields[0] not in {b"Z", b"X", b"x"}:
@@ -79,7 +79,9 @@ def require_exited(proc_root: Path, pid: str, error: OSError) -> None:
     except OSError as status_error:
         raise ValueError(f"cannot inspect exiting process {pid}: {status_error}") from status_error
     threads = thread_count(status)
-    if threads is None or threads > 1:
+    if threads is None:
+        raise ValueError(f"cannot inspect exiting process {pid}: thread count unreadable: {error}") from error
+    if threads > 1:
         raise ValueError(f"cannot inspect exiting process {pid} while its threads remain: {error}") from error
 
 

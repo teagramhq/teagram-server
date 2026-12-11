@@ -257,6 +257,43 @@ class ListenerInspectionTests(unittest.TestCase):
         self.assertIn("Permission denied", stderr)
         self.assertNotIn("Traceback", stderr)
 
+    def test_fails_on_unreadable_stat_of_unreaped_pid_naming_the_pid_and_cause(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        self.write_state(51, "Z", "tailscaled")
+        stat_path = self.proc / "51" / "stat"
+        original_read_bytes = Path.read_bytes
+
+        def read_bytes_with_io_error(path, *args, **kwargs):
+            if Path(path) == stat_path:
+                raise OSError(errno.EIO, "Input/output error", str(path))
+            return original_read_bytes(path, *args, **kwargs)
+
+        with self.deny_fd_scan(51), patch.object(
+            Path, "read_bytes", side_effect=read_bytes_with_io_error, autospec=True
+        ):
+            status, stderr = self.inspect_cli()
+
+        self.assertEqual(1, status)
+        self.assertIn("cannot inspect process 51", stderr)
+        self.assertIn("Input/output error", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_fails_on_zombie_leader_status_without_threads_line_naming_the_pid(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        self.write_state(51, "Z", "tailscaled")
+        (self.proc / "51" / "status").write_text("Name:\ttailscaled\nState:\tZ\n", encoding="utf-8")
+        with self.deny_fd_scan(51):
+            status, stderr = self.inspect_cli()
+
+        self.assertEqual(1, status)
+        self.assertIn("cannot inspect exiting process 51: thread count unreadable", stderr)
+        self.assertIn("Permission denied", stderr)
+        self.assertNotIn("Traceback", stderr)
+
     def test_reports_fd_directory_errors_with_path_and_cause(self):
         self.write_tables([tcp_row("100.64.1.1", 1002)], [])
         fd_path = self.proc / "50" / "fd"
