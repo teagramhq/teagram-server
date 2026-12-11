@@ -207,6 +207,52 @@ func TestGetDifferenceReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	assertRoomNotMixed(t, room, chats, users, createUsers, hasCreate)
 }
 
+// TestGetDifferenceParticipantDeleteNeverDisclosesPostRemovalVersion removes the
+// viewer, adds a joiner, then renders a participant-delete event for the room.
+// The update must not carry the room's live version, which the add has moved
+// past the removal, and the room must be ChatForbidden in the same reply.
+func TestGetDifferenceParticipantDeleteNeverDisclosesPostRemovalVersion(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	room := newSnapshotRoom(t, s)
+
+	var mutationErr error
+	room.swapViewerForJoiner(t, s, &mutationErr)()
+	if mutationErr != nil {
+		t.Fatalf("remove viewer and add joiner: %v", mutationErr)
+	}
+	live, ok, err := s.ChatByID(context.Background(), room.chat.ID)
+	if err != nil || !ok {
+		t.Fatalf("live chat: ok=%v err=%v", ok, err)
+	}
+
+	events := []store.Event{{Pts: 1, Type: store.EventChatParticipantDelete, LocalID: room.chat.ID}}
+	updates, _, chats, err := api.BuildUpdateBatchForTest(s, room.viewer.ID, events)
+	if err != nil {
+		t.Fatalf("render participant delete: %v", err)
+	}
+	if len(updates) != 1 {
+		t.Fatalf("updates = %d, want 1", len(updates))
+	}
+	removal, ok := updates[0].(*tg.UpdateChatParticipantDelete)
+	if !ok {
+		t.Fatalf("update = %T, want *tg.UpdateChatParticipantDelete", updates[0])
+	}
+	if removal.Version == live.Version {
+		t.Fatalf("removed viewer got the live version %d, which is post-add", live.Version)
+	}
+	if removal.Version != 0 {
+		t.Fatalf("removed viewer got version %d, want 0 (no event-time version is stored)", removal.Version)
+	}
+	entries := roomChatEntries(chats, room.chat.ID)
+	if len(entries) != 1 {
+		t.Fatalf("room entries = %d, want 1", len(entries))
+	}
+	if _, ok := entries[0].(*tg.ChatForbidden); !ok {
+		t.Fatalf("room entry = %T, want *tg.ChatForbidden", entries[0])
+	}
+}
+
 func TestSearchGlobalReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	t.Parallel()
 	s := openStore(t)

@@ -954,16 +954,17 @@ func (h *handlers) eventToUpdate(ctx context.Context, userID int64, ev store.Eve
 		return &tg.UpdateDeleteMessages{Messages: []int{int(ev.LocalID)}, Pts: ev.Pts, PtsCount: 1}, nil, nil, nil, nil
 
 	case store.EventChatParticipantDelete:
-		chat, ok, err := h.store.ChatByID(ctx, ev.LocalID)
-		if err != nil {
-			return nil, nil, nil, nil, err
-		}
-		if !ok {
-			return nil, nil, nil, nil, fmt.Errorf("chat %d missing for participant-delete event", ev.LocalID)
+		// The version comes from the batch snapshot, never a live read: a viewer
+		// still in the chat gets the snapshot's version. A viewer outside it gets
+		// none, since the log keeps no event-time version and a live one would
+		// reveal changes made after the removal.
+		var version int
+		if chat, member := chats.Chats[ev.LocalID]; member {
+			version = chat.Version
 		}
 		return &tg.UpdateChatParticipantDelete{
-			ChatID: chat.ID, UserID: userID, Version: chat.Version,
-		}, []int64{userID}, []int64{chat.ID}, nil, nil
+			ChatID: ev.LocalID, UserID: userID, Version: version,
+		}, []int64{userID}, []int64{ev.LocalID}, nil, nil
 
 	case store.EventReadIn, store.EventReadOut:
 		if ev.LocalID == 0 {
