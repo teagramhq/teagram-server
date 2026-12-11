@@ -117,7 +117,7 @@ details.
 
 ## Build
 
-The server requires Go 1.27.4. Docker is used for the Postgres test harness;
+The server requires Go 1.27.5. Docker is used for the Postgres test harness;
 Compose, Atlas, and `golangci-lint` are used by local development and CI.
 `make build`, `make test`, and `make lint` are the standard project commands.
 The full test suite runs in CI.
