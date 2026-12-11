@@ -145,12 +145,14 @@ func (h *handlers) globalCursorPeer(peer tg.InputPeerClass, viewerID int64) (sto
 // spans chats.
 //
 // The member list is read from the page's snapshot, which also holds the
-// caller's membership, and that is the whole authorization on it. The row is the caller's
-// retained copy, which they keep after leaving a chat by accepted design, but
-// the roster is read live: served ungated it would hand a removed member the
-// chat's current membership — people who joined after they left, with a peer
-// access hash derived for them. Ownership of the row does not extend to it, and
-// getDialogs settled the same question the same way for the same event.
+// caller's membership, and that membership check is the whole authorization on
+// it. The row is the caller's retained copy, which they keep after leaving a
+// chat by accepted design, but the roster is not part of that copy: a caller the
+// snapshot does not show as a member gets an empty list. Served ungated, the
+// chat's current membership would hand a removed member people who joined after
+// they left, with a peer access hash derived for them. Ownership of the row does
+// not extend to it, and getDialogs settled the same question the same way for
+// the same event.
 func searchCreateUsers(hits []store.GlobalSearchHit, snapshot store.ChatListInfoSnapshot) map[int64][]int64 {
 	out := map[int64][]int64{}
 	for _, hit := range hits {
