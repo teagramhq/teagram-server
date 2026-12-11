@@ -61,9 +61,21 @@ func (s *Store) ChatListInfoForMemberSnapshot(ctx context.Context, viewerID int6
 // is a member of. Membership, metadata, counts and member lists come from one
 // repeatable-read snapshot, so a reply built from it never pairs a member list
 // from one moment with a membership decision from another. participantChatIDs
-// is read only for chats selected by the membership check; with none requested
-// the member-list query does not run.
+// must be a subset of chatIDs; a caller that asks for a member list it did not
+// request in chatIDs gets an error, not a silently empty list. A requested chat
+// the viewer is not a member of still gets no member list, which is the
+// intended result for a removed viewer. With none requested the member-list
+// query does not run.
 func (s *Store) ChatListInfoWithParticipantsForMemberSnapshot(ctx context.Context, viewerID int64, chatIDs, participantChatIDs []int64) (ChatListInfoSnapshot, error) {
+	requested := make(map[int64]bool, len(chatIDs))
+	for _, id := range chatIDs {
+		requested[id] = true
+	}
+	for _, id := range participantChatIDs {
+		if !requested[id] {
+			return ChatListInfoSnapshot{}, fmt.Errorf("participant chat %d was not requested in the chat list snapshot", id)
+		}
+	}
 	snapshot := ChatListInfoSnapshot{
 		Chats:             map[int64]Chat{},
 		ParticipantCounts: map[int64]int64{},

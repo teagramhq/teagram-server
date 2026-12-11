@@ -53,25 +53,80 @@ func newSnapshotRoom(t *testing.T, s *store.Store) snapshotRoom {
 	return room
 }
 
-// swapViewerForJoiner removes the viewer and then adds the joiner. It runs once,
-// from inside a store snapshot, so the change commits between the reads of that
-// snapshot's reply. The first error is kept for the caller to check.
-func (r snapshotRoom) swapViewerForJoiner(t *testing.T, s *store.Store, err *error) func() {
-	t.Helper()
+// swapPoint says where in a reply the room change commits.
+type swapPoint int
+
+const (
+	// swapBeforeSnapshot commits the change before the reply's chat snapshot
+	// opens, so the whole reply reads the post-change room.
+	swapBeforeSnapshot swapPoint = iota
+	// swapMidSnapshot commits the change after the snapshot's membership select
+	// and before its roster read. A roster read outside that snapshot would then
+	// name the joiner while the membership decision still shows the viewer.
+	swapMidSnapshot
+)
+
+var swapPoints = []struct {
+	name  string
+	point swapPoint
+}{
+	{name: "before snapshot", point: swapBeforeSnapshot},
+	{name: "mid snapshot", point: swapMidSnapshot},
+}
+
+// roomSwap is the viewer's removal followed by the joiner's add. It runs once,
+// from a hook inside a read, so the change commits between that read's steps.
+type roomSwap struct {
+	s     *store.Store
+	room  snapshotRoom
+	fired bool
+	err   error
+}
+
+func (r snapshotRoom) newSwap(s *store.Store) *roomSwap {
+	return &roomSwap{s: s, room: r}
+}
+
+// run removes the viewer and then adds the joiner. Later calls do nothing.
+func (w *roomSwap) run() {
+	if w.fired {
+		return
+	}
+	w.fired = true
 	ctx := context.Background()
-	fired := false
-	return func() {
-		if fired {
-			return
-		}
-		fired = true
-		if _, _, _, rerr := s.RemoveChatUser(ctx, r.chat.ID, r.viewer.ID, r.creator.ID); rerr != nil {
-			*err = rerr
-			return
-		}
-		if _, _, _, aerr := s.AddChatUser(ctx, r.chat.ID, r.joiner.ID, r.creator.ID); aerr != nil {
-			*err = aerr
-		}
+	if _, _, _, err := w.s.RemoveChatUser(ctx, w.room.chat.ID, w.room.viewer.ID, w.room.creator.ID); err != nil {
+		w.err = err
+		return
+	}
+	if _, _, _, err := w.s.AddChatUser(ctx, w.room.chat.ID, w.room.joiner.ID, w.room.creator.ID); err != nil {
+		w.err = err
+	}
+}
+
+// install points the store hook for point at run. The hook is cleared when the
+// test ends. Callers of getDialogs use its own before-load hook instead.
+func (w *roomSwap) install(t *testing.T, point swapPoint) {
+	t.Helper()
+	switch point {
+	case swapBeforeSnapshot:
+		store.SetChatListInfoBeforeSnapshotHook(w.s, func() { w.run() })
+		t.Cleanup(func() { store.SetChatListInfoBeforeSnapshotHook(w.s, nil) })
+	case swapMidSnapshot:
+		store.SetChatListInfoSnapshotHook(w.s, func([]int64) { w.run() })
+		t.Cleanup(func() { store.SetChatListInfoSnapshotHook(w.s, nil) })
+	}
+}
+
+// check fails the test unless the change ran during the read and committed.
+// A read that never reaches its hook would otherwise pass without exercising
+// the race.
+func (w *roomSwap) check(t *testing.T) {
+	t.Helper()
+	if !w.fired {
+		t.Fatal("room change never ran, so the reply was not read against a concurrent change")
+	}
+	if w.err != nil {
+		t.Fatalf("commit room change during read: %v", w.err)
 	}
 }
 
@@ -158,53 +213,63 @@ func assertRoomNotMixed(t *testing.T, room snapshotRoom, chats []tg.ChatClass, u
 
 func TestGetDialogsReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	t.Parallel()
-	s := openStore(t)
-	room := newSnapshotRoom(t, s)
+	for _, tc := range swapPoints {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := openStore(t)
+			room := newSnapshotRoom(t, s)
+			swap := room.newSwap(s)
 
-	var mutationErr error
-	enc, err := api.GetDialogsForTestWithBeforeLoadChatsHook(s, room.viewer.ID, room.swapViewerForJoiner(t, s, &mutationErr))
-	if err != nil {
-		t.Fatalf("getDialogs: %v", err)
+			var enc bin.Encoder
+			var err error
+			if tc.point == swapBeforeSnapshot {
+				enc, err = api.GetDialogsForTestWithBeforeLoadChatsHook(s, room.viewer.ID, swap.run)
+			} else {
+				swap.install(t, tc.point)
+				enc, err = api.GetDialogsForTest(s, room.viewer.ID)
+			}
+			if err != nil {
+				t.Fatalf("getDialogs: %v", err)
+			}
+			swap.check(t)
+			res := dialogsResult(t, enc)
+			createUsers, hasCreate := createRowUsers(res.Messages)
+			if !hasCreate {
+				t.Fatalf("reply carries no create row, so the roster is not checked")
+			}
+			assertRoomNotMixed(t, room, res.Chats, res.Users, createUsers, hasCreate)
+		})
 	}
-	if mutationErr != nil {
-		t.Fatalf("mutate room during read: %v", mutationErr)
-	}
-	res := dialogsResult(t, enc)
-	createUsers, hasCreate := createRowUsers(res.Messages)
-	if !hasCreate {
-		t.Fatalf("reply carries no create row, so the roster is not checked")
-	}
-	assertRoomNotMixed(t, room, res.Chats, res.Users, createUsers, hasCreate)
 }
 
 func TestGetDifferenceReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	t.Parallel()
-	s := openStore(t)
-	room := newSnapshotRoom(t, s)
+	for _, tc := range swapPoints {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := openStore(t)
+			room := newSnapshotRoom(t, s)
+			swap := room.newSwap(s)
+			swap.install(t, tc.point)
 
-	var mutationErr error
-	swap := room.swapViewerForJoiner(t, s, &mutationErr)
-	store.SetChatListInfoBeforeSnapshotHook(s, func() { swap() })
-	t.Cleanup(func() { store.SetChatListInfoBeforeSnapshotHook(s, nil) })
-
-	updates, users, chats, err := api.BuildUpdatesChatsForTest(s, room.viewer.ID, 0)
-	if err != nil {
-		t.Fatalf("getDifference: %v", err)
+			updates, users, chats, err := api.BuildUpdatesChatsForTest(s, room.viewer.ID, 0)
+			if err != nil {
+				t.Fatalf("getDifference: %v", err)
+			}
+			swap.check(t)
+			var msgs []tg.MessageClass
+			for _, u := range updates {
+				if m, ok := u.(*tg.UpdateNewMessage); ok {
+					msgs = append(msgs, m.Message)
+				}
+			}
+			createUsers, hasCreate := createRowUsers(msgs)
+			if !hasCreate {
+				t.Fatalf("reply carries no create row, so the roster is not checked")
+			}
+			assertRoomNotMixed(t, room, chats, users, createUsers, hasCreate)
+		})
 	}
-	if mutationErr != nil {
-		t.Fatalf("mutate room during read: %v", mutationErr)
-	}
-	var msgs []tg.MessageClass
-	for _, u := range updates {
-		if m, ok := u.(*tg.UpdateNewMessage); ok {
-			msgs = append(msgs, m.Message)
-		}
-	}
-	createUsers, hasCreate := createRowUsers(msgs)
-	if !hasCreate {
-		t.Fatalf("reply carries no create row, so the roster is not checked")
-	}
-	assertRoomNotMixed(t, room, chats, users, createUsers, hasCreate)
 }
 
 // TestGetDifferenceParticipantDeleteNeverDisclosesPostRemovalVersion removes the
@@ -216,11 +281,9 @@ func TestGetDifferenceParticipantDeleteNeverDisclosesPostRemovalVersion(t *testi
 	s := openStore(t)
 	room := newSnapshotRoom(t, s)
 
-	var mutationErr error
-	room.swapViewerForJoiner(t, s, &mutationErr)()
-	if mutationErr != nil {
-		t.Fatalf("remove viewer and add joiner: %v", mutationErr)
-	}
+	swap := room.newSwap(s)
+	swap.run()
+	swap.check(t)
 	live, ok, err := s.ChatByID(context.Background(), room.chat.ID)
 	if err != nil || !ok {
 		t.Fatalf("live chat: ok=%v err=%v", ok, err)
@@ -253,66 +316,80 @@ func TestGetDifferenceParticipantDeleteNeverDisclosesPostRemovalVersion(t *testi
 	}
 }
 
-func TestSearchGlobalReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
+// TestGetDifferenceParticipantDeleteFailsForMissingChat pins the error a
+// participant-delete event gets when its chat row does not exist. The batch must
+// fail rather than emit an update that names no chat.
+func TestGetDifferenceParticipantDeleteFailsForMissingChat(t *testing.T) {
 	t.Parallel()
 	s := openStore(t)
 	room := newSnapshotRoom(t, s)
 
-	var mutationErr error
-	swap := room.swapViewerForJoiner(t, s, &mutationErr)
-	store.SetChatListInfoBeforeSnapshotHook(s, func() { swap() })
-	t.Cleanup(func() { store.SetChatListInfoBeforeSnapshotHook(s, nil) })
+	events := []store.Event{{Pts: 1, Type: store.EventChatParticipantDelete, LocalID: room.chat.ID + 1_000_000}}
+	if _, _, _, err := api.BuildUpdateBatchForTest(s, room.viewer.ID, events); err == nil {
+		t.Fatal("participant delete for a missing chat rendered, want an error")
+	}
+}
 
-	enc, err := api.SearchGlobalForTest(s, room.viewer.ID, &tg.MessagesSearchGlobalRequest{
-		Q: "Snapshot", Filter: &tg.InputMessagesFilterEmpty{}, OffsetPeer: &tg.InputPeerEmpty{},
-	})
-	if err != nil {
-		t.Fatalf("searchGlobal: %v", err)
+func TestSearchGlobalReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
+	t.Parallel()
+	for _, tc := range swapPoints {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := openStore(t)
+			room := newSnapshotRoom(t, s)
+			swap := room.newSwap(s)
+			swap.install(t, tc.point)
+
+			enc, err := api.SearchGlobalForTest(s, room.viewer.ID, &tg.MessagesSearchGlobalRequest{
+				Q: "Snapshot", Filter: &tg.InputMessagesFilterEmpty{}, OffsetPeer: &tg.InputPeerEmpty{},
+			})
+			if err != nil {
+				t.Fatalf("searchGlobal: %v", err)
+			}
+			swap.check(t)
+			res, ok := enc.(*tg.MessagesMessagesSlice)
+			if !ok {
+				t.Fatalf("searchGlobal = %T, want messagesSlice", enc)
+			}
+			createUsers, hasCreate := createRowUsers(res.Messages)
+			if !hasCreate {
+				t.Fatalf("reply carries no create row, so the roster is not checked")
+			}
+			assertRoomNotMixed(t, room, res.Chats, res.Users, createUsers, hasCreate)
+		})
 	}
-	if mutationErr != nil {
-		t.Fatalf("mutate room during read: %v", mutationErr)
-	}
-	res, ok := enc.(*tg.MessagesMessagesSlice)
-	if !ok {
-		t.Fatalf("searchGlobal = %T, want messagesSlice", enc)
-	}
-	createUsers, hasCreate := createRowUsers(res.Messages)
-	if !hasCreate {
-		t.Fatalf("reply carries no create row, so the roster is not checked")
-	}
-	assertRoomNotMixed(t, room, res.Chats, res.Users, createUsers, hasCreate)
 }
 
 func TestSearchChatReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	t.Parallel()
-	s := openStore(t)
-	room := newSnapshotRoom(t, s)
+	for _, tc := range swapPoints {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := openStore(t)
+			room := newSnapshotRoom(t, s)
+			swap := room.newSwap(s)
+			swap.install(t, tc.point)
 
-	var mutationErr error
-	swap := room.swapViewerForJoiner(t, s, &mutationErr)
-	store.SetChatListInfoBeforeSnapshotHook(s, func() { swap() })
-	t.Cleanup(func() { store.SetChatListInfoBeforeSnapshotHook(s, nil) })
-
-	enc, err := api.SearchForTest(s, room.viewer.ID, &tg.MessagesSearchRequest{
-		Peer:   &tg.InputPeerChat{ChatID: room.chat.ID},
-		Q:      "Snapshot",
-		Filter: &tg.InputMessagesFilterEmpty{},
-	})
-	if err != nil {
-		t.Fatalf("search chat: %v", err)
+			enc, err := api.SearchForTest(s, room.viewer.ID, &tg.MessagesSearchRequest{
+				Peer:   &tg.InputPeerChat{ChatID: room.chat.ID},
+				Q:      "Snapshot",
+				Filter: &tg.InputMessagesFilterEmpty{},
+			})
+			if err != nil {
+				t.Fatalf("search chat: %v", err)
+			}
+			swap.check(t)
+			res, ok := enc.(*tg.MessagesMessages)
+			if !ok {
+				t.Fatalf("search chat = %T, want messages", enc)
+			}
+			createUsers, hasCreate := createRowUsers(res.Messages)
+			if !hasCreate {
+				t.Fatalf("reply carries no create row, so the roster is not checked")
+			}
+			assertRoomNotMixed(t, room, res.Chats, res.Users, createUsers, hasCreate)
+		})
 	}
-	if mutationErr != nil {
-		t.Fatalf("mutate room during read: %v", mutationErr)
-	}
-	res, ok := enc.(*tg.MessagesMessages)
-	if !ok {
-		t.Fatalf("search chat = %T, want messages", enc)
-	}
-	createUsers, hasCreate := createRowUsers(res.Messages)
-	if !hasCreate {
-		t.Fatalf("reply carries no create row, so the roster is not checked")
-	}
-	assertRoomNotMixed(t, room, res.Chats, res.Users, createUsers, hasCreate)
 }
 
 func TestForwardReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
@@ -328,10 +405,8 @@ func TestForwardReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	}
 	sourceID := updateMessageID(t, sent)
 
-	var mutationErr error
-	swap := room.swapViewerForJoiner(t, s, &mutationErr)
-	store.SetChatListInfoSnapshotHook(s, func([]int64) { swap() })
-	t.Cleanup(func() { store.SetChatListInfoSnapshotHook(s, nil) })
+	swap := room.newSwap(s)
+	swap.install(t, swapMidSnapshot)
 
 	enc, err := api.ForwardMessagesForTest(s, room.viewer.ID, &tg.MessagesForwardMessagesRequest{
 		FromPeer: &tg.InputPeerChat{ChatID: room.chat.ID},
@@ -342,9 +417,7 @@ func TestForwardReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("forward: %v", err)
 	}
-	if mutationErr != nil {
-		t.Fatalf("mutate room during read: %v", mutationErr)
-	}
+	swap.check(t)
 	res, ok := enc.(*tg.Updates)
 	if !ok {
 		t.Fatalf("forward = %T, want updates", enc)

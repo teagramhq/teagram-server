@@ -14,8 +14,8 @@ import (
 // createRowUsers is the participant list for a ChatActionCreate row, read from
 // the snapshot that also holds the viewer's membership of chatID. A viewer the
 // snapshot does not show as a member gets nil, matching the empty user list
-// getDifference serves for the same event. The caller must have requested
-// chatID's member list in that snapshot.
+// getDifference serves for the same event. The snapshot read fails if chatID was
+// not requested as a member-list chat, so a nil here always means non-member.
 func createRowUsers(snapshot store.ChatListInfoSnapshot, chatID int64) []int64 {
 	if _, member := snapshot.Chats[chatID]; !member {
 		return nil
