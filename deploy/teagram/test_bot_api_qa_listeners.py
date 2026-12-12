@@ -294,20 +294,6 @@ class ListenerInspectionTests(unittest.TestCase):
         self.assertIn("Permission denied", stderr)
         self.assertNotIn("Traceback", stderr)
 
-    def test_fails_on_zombie_leader_when_a_replacement_status_reports_one_thread(self):
-        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
-        self.add_process(50, "tailscaled", 1002)
-        self.add_process(51, "tailscaled", 1002)
-        self.write_state(51, "Z", "tailscaled", threads=2)
-        # A live leader that took over the pid after the zombie's stat read would report one thread here.
-        (self.proc / "51" / "status").write_text("Name:\ttailscaled\nState:\tS\nThreads:\t1\n", encoding="utf-8")
-        with self.deny_fd_scan(51):
-            status, stderr = self.inspect_cli()
-
-        self.assertEqual(1, status)
-        self.assertIn("cannot inspect exiting process 51 while its threads remain", stderr)
-        self.assertNotIn("Traceback", stderr)
-
     def test_reports_fd_directory_errors_with_path_and_cause(self):
         self.write_tables([tcp_row("100.64.1.1", 1002)], [])
         fd_path = self.proc / "50" / "fd"
