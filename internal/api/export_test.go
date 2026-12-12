@@ -862,6 +862,11 @@ func CreateRowUsersForTest(snapshot store.ChatListInfoSnapshot, chatID int64) ([
 	return createRowUsers(snapshot, chatID)
 }
 
+// LoadChatsFromSnapshotForTest exposes loadChatsFromSnapshot for the external api_test package.
+func LoadChatsFromSnapshotForTest(s *store.Store, chatIDs []int64, viewerID int64, snapshot store.ChatListInfoSnapshot) ([]tg.ChatClass, error) {
+	return testHandlers(s).loadChatsFromSnapshot(context.Background(), chatIDs, viewerID, snapshot)
+}
+
 // LoadUsersForTest exposes loadUsers for the external api_test package.
 func LoadUsersForTest(s *store.Store, ids []int64, viewerID int64) ([]tg.UserClass, error) {
 	set := make(map[int64]bool, len(ids))

@@ -1242,10 +1242,14 @@ func chatIDList(ids map[int64]bool) []int64 {
 // lists or other chat state, so every chat in the reply comes from one snapshot.
 // A chat absent from the snapshot is either gone or one the viewer is not in; the
 // existence check below tells those apart, and only a non-member gets
-// ChatForbidden.
+// ChatForbidden. A chat the snapshot was not asked for is an error, since its
+// absence says nothing about membership.
 func (h *handlers) loadChatsFromSnapshot(ctx context.Context, chatIDs []int64, viewerID int64, snapshot store.ChatListInfoSnapshot) ([]tg.ChatClass, error) {
 	chats := make([]tg.ChatClass, 0, len(chatIDs))
 	for _, id := range chatIDs {
+		if !snapshot.Requested(id) {
+			return nil, fmt.Errorf("chat %d was not requested in the snapshot", id)
+		}
 		member, ok := snapshot.Member(id)
 		if !ok {
 			// Keep absent chats omitted. This lookup is used only to distinguish a

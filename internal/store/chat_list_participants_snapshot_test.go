@@ -54,9 +54,48 @@ func TestChatListInfoMarkedParticipantReadsOnlyMarkedRows(t *testing.T) {
 	if !ok {
 		t.Fatal("creator is not a member of the chat in the snapshot")
 	}
-	if member.RosterLoaded {
+	if _, loaded := member.Roster(); loaded {
 		t.Fatal("marker read loaded the full roster")
 	}
+}
+
+// TestChatListInfoSnapshotRecordsRequestedChats pins what the snapshot knows
+// about its own request: a chat named in chatIDs is requested, a member chat
+// that was not named is not, so a renderer can tell the two apart.
+func TestChatListInfoSnapshotRecordsRequestedChats(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	creator := mustUser(t, s, "+15551276021")
+	member := mustUser(t, s, "+15551276022")
+	requested := chatWith(t, s, creator, member)
+	unrequested := chatWith(t, s, creator, member)
+
+	snapshot, err := s.ChatListInfoForMemberSnapshot(ctx, member.ID, []int64{requested.ID})
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if !snapshot.Requested(requested.ID) {
+		t.Fatal("requested member chat reported as not requested")
+	}
+	if _, ok := snapshot.Member(unrequested.ID); ok {
+		t.Fatal("unrequested member chat present in snapshot")
+	}
+	if snapshot.Requested(unrequested.ID) {
+		t.Fatal("unrequested member chat reported as requested")
+	}
+	if _, loaded := mustMember(t, snapshot, requested.ID).Roster(); loaded {
+		t.Fatal("roster reported loaded without being requested")
+	}
+}
+
+func mustMember(t *testing.T, snapshot store.ChatListInfoSnapshot, chatID int64) store.ChatListMember {
+	t.Helper()
+	member, ok := snapshot.Member(chatID)
+	if !ok {
+		t.Fatalf("chat %d missing from snapshot", chatID)
+	}
+	return member
 }
 
 // TestChatListInfoMarkedParticipantHidesNonMemberViewer pins the removed-viewer

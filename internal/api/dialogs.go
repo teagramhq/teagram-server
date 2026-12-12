@@ -22,11 +22,12 @@ func createRowUsers(snapshot store.ChatListInfoSnapshot, chatID int64) ([]int64,
 	if !ok {
 		return nil, nil
 	}
-	if !member.RosterLoaded {
+	participants, loaded := member.Roster()
+	if !loaded {
 		return nil, fmt.Errorf("create row roster for member chat %d was not loaded", chatID)
 	}
-	ids := make([]int64, len(member.Participants))
-	for i, p := range member.Participants {
+	ids := make([]int64, len(participants))
+	for i, p := range participants {
 		ids[i] = p.UserID
 	}
 	return ids, nil

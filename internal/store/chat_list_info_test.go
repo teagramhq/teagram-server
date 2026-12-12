@@ -78,7 +78,7 @@ CROSS JOIN unnest($3::bigint[]) AS users(user_id)`, userIDs[0], chatIDs, userIDs
 		if got := member.ParticipantCount; got != 200 {
 			t.Errorf("chat %d participant count = %d, want 200", id, got)
 		}
-		if member.RosterLoaded {
+		if _, loaded := member.Roster(); loaded {
 			t.Errorf("chat %d roster loaded without being requested", id)
 		}
 	}

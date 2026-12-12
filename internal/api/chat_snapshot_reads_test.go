@@ -379,11 +379,12 @@ func TestChatListInfoParticipantsOmitMemberAddedMidSnapshot(t *testing.T) {
 	if got := member.ParticipantCount; got != 3 {
 		t.Errorf("participant count = %d, want 3 (the pre-removal roster)", got)
 	}
-	if !member.RosterLoaded {
+	participants, loaded := member.Roster()
+	if !loaded {
 		t.Fatal("roster was requested for the room but the snapshot reports it unloaded")
 	}
-	got := make([]int64, 0, len(member.Participants))
-	for _, p := range member.Participants {
+	got := make([]int64, 0, len(participants))
+	for _, p := range participants {
 		got = append(got, p.UserID)
 	}
 	want := []int64{room.creator.ID, room.viewer.ID, room.stable.ID}
@@ -391,6 +392,44 @@ func TestChatListInfoParticipantsOmitMemberAddedMidSnapshot(t *testing.T) {
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Fatalf("participants = %v, want %v with the joiner %d absent", got, want, room.joiner.ID)
+	}
+}
+
+// TestLoadChatsFromSnapshotRejectsUnrequestedMemberChat pins the chat-list
+// contract: a viewer who is a member of a chat the snapshot was not asked for
+// gets an error, never ChatForbidden, which would read as a removal. A requested
+// chat the viewer is not in still degrades to ChatForbidden.
+func TestLoadChatsFromSnapshotRejectsUnrequestedMemberChat(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	room := newSnapshotRoom(t, s)
+	ctx := context.Background()
+	other, err := s.CreateChat(ctx, room.creator.ID, "Other Room", []int64{room.viewer.ID})
+	if err != nil {
+		t.Fatalf("create other chat: %v", err)
+	}
+
+	snapshot, err := s.ChatListInfoForMemberSnapshot(ctx, room.viewer.ID, []int64{room.chat.ID})
+	if err != nil {
+		t.Fatalf("chat list info snapshot: %v", err)
+	}
+	if _, err := api.LoadChatsFromSnapshotForTest(s, []int64{other.ID}, room.viewer.ID, snapshot); err == nil {
+		t.Fatal("member chat outside the snapshot's request rendered, want an error")
+	}
+
+	nonMember, err := s.ChatListInfoForMemberSnapshot(ctx, room.joiner.ID, []int64{room.chat.ID})
+	if err != nil {
+		t.Fatalf("chat list info snapshot for non-member: %v", err)
+	}
+	chats, err := api.LoadChatsFromSnapshotForTest(s, []int64{room.chat.ID}, room.joiner.ID, nonMember)
+	if err != nil {
+		t.Fatalf("requested non-member chat: %v", err)
+	}
+	if len(chats) != 1 {
+		t.Fatalf("requested non-member chats = %d entries, want 1", len(chats))
+	}
+	if _, ok := chats[0].(*tg.ChatForbidden); !ok {
+		t.Fatalf("requested non-member entry = %T, want ChatForbidden", chats[0])
 	}
 }
 

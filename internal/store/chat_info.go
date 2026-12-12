@@ -27,6 +27,9 @@ type ChatInfoSnapshot struct {
 // The fields are unexported so a caller cannot attach a count or roster to a
 // chat the viewer is not a member of; read them through Member.
 type ChatListInfoSnapshot struct {
+	// requested holds every chat named in the read that built the snapshot. A
+	// chat outside it was never read, so its absence does not mean non-membership.
+	requested         map[int64]bool
 	chats             map[int64]Chat
 	participantCounts map[int64]int64
 	// participants holds the member list of each requested chat the viewer is a
@@ -50,10 +53,16 @@ type ChatUserRef struct {
 type ChatListMember struct {
 	Chat             Chat
 	ParticipantCount int64
-	// Participants is the member list. It is only meaningful when RosterLoaded is
-	// true; otherwise the snapshot never read the roster.
-	Participants []Participant
-	RosterLoaded bool
+	// participants is the member list. It is only meaningful when rosterLoaded is
+	// true; otherwise the snapshot never read the roster. Roster is the only reader.
+	participants []Participant
+	rosterLoaded bool
+}
+
+// Roster returns the member list of the chat. ok is false unless the snapshot
+// read the roster, so an unrequested roster is never mistaken for an empty room.
+func (m ChatListMember) Roster() (participants []Participant, ok bool) {
+	return m.participants, m.rosterLoaded
 }
 
 // Member returns the chat, its participant count and its roster from the
@@ -67,9 +76,17 @@ func (s ChatListInfoSnapshot) Member(chatID int64) (ChatListMember, bool) {
 	return ChatListMember{
 		Chat:             chat,
 		ParticipantCount: s.participantCounts[chatID],
-		Participants:     s.participants[chatID],
-		RosterLoaded:     s.rosterLoaded[chatID],
+		participants:     s.participants[chatID],
+		rosterLoaded:     s.rosterLoaded[chatID],
 	}, true
+}
+
+// Requested reports whether chatID was named in the read that built the
+// snapshot. A requested chat the viewer is not in is absent from Member; a chat
+// that was never requested is absent too, and is not known to be a non-member.
+// A renderer must check Requested before it treats an absent chat as forbidden.
+func (s ChatListInfoSnapshot) Requested(chatID int64) bool {
+	return s.requested[chatID]
 }
 
 // MarkedParticipant returns the member row of userID in chatID from the marks
@@ -115,7 +132,7 @@ func (s *Store) ChatListInfoForMemberSnapshot(ctx context.Context, viewerID int6
 // from one moment with a membership decision from another. participantChatIDs
 // must be a subset of chatIDs; a caller that asks for a member list it did not
 // request in chatIDs gets an error. A requested chat the viewer is a member of
-// but whose list was not requested is a member with RosterLoaded false. A
+// but whose list was not requested is a member whose Roster reports false. A
 // requested chat the viewer is not a member of gets no member list, which is the
 // intended result for a removed viewer. With none requested the member-list
 // query does not run.
@@ -145,6 +162,7 @@ func (s *Store) ChatListInfoWithRostersAndMarksForMemberSnapshot(ctx context.Con
 		}
 	}
 	snapshot := ChatListInfoSnapshot{
+		requested:         requested,
 		chats:             map[int64]Chat{},
 		participantCounts: map[int64]int64{},
 		participants:      map[int64][]Participant{},
