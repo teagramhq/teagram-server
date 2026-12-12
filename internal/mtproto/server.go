@@ -2120,8 +2120,9 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 // touchState is one connection's activity-write bookkeeping.
 type touchState struct {
 	at time.Time
-	// metadata is the device description last written with this connection's
-	// activity, nil until one is written.
+	// metadata is the device description last sent with this connection's
+	// activity write, nil until one is sent. A failed write counts as sent, so it
+	// is retried at touchInterval rather than on every frame.
 	metadata *AuthorizationMetadata
 }
 
@@ -2141,6 +2142,12 @@ func (s *Server) touch(ctx context.Context, id [8]byte, clientAddr netip.Addr, e
 		return
 	}
 	last.at = now
+	if writesMetadata {
+		// Recorded before the write, so a failed write leaves the throttle window
+		// in place instead of making every following frame write again.
+		attempted := *metadata
+		last.metadata = &attempted
+	}
 	var err error
 	if withMetadata {
 		err = toucher.TouchWithMetadata(ctx, id, clientAddr, expectedUserID, metadata)
@@ -2149,11 +2156,6 @@ func (s *Server) touch(ctx context.Context, id [8]byte, clientAddr netip.Addr, e
 	}
 	if err != nil {
 		s.logServerFailure(serverFailureKeyPersistence)
-		return
-	}
-	if writesMetadata {
-		written := *metadata
-		last.metadata = &written
 	}
 }
 
