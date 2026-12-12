@@ -806,6 +806,33 @@ func (s *Store) SweepNeverBoundAuthKeys(ctx context.Context, idleWindow, maxAge,
 	}
 }
 
+// TemporaryAuthKeySweepBatch bounds how many expired temporary auth keys one
+// deletion statement may remove.
+const TemporaryAuthKeySweepBatch = 1000
+
+// SweepExpiredTemporaryAuthKeys hard-deletes temporary auth keys whose expiry
+// has passed on the database clock. Deleting the rows removes their key
+// material, which forward secrecy requires; filtering them out on read would
+// leave the material in place. It runs in passes of at most batch rows per
+// statement and returns once a pass finds fewer rows than batch. It returns
+// only the total number deleted so callers cannot log key identifiers.
+func (s *Store) SweepExpiredTemporaryAuthKeys(ctx context.Context, batch int) (int, error) {
+	if batch <= 0 || batch > math.MaxInt32 {
+		return 0, fmt.Errorf("sweep expired temporary auth keys: batch %d out of range", batch)
+	}
+	deleted := 0
+	for {
+		n, err := s.q.SweepExpiredTemporaryAuthKeyBatch(ctx, int32(batch))
+		if err != nil {
+			return deleted, fmt.Errorf("sweep expired temporary auth keys: delete batch: %w", err)
+		}
+		deleted += int(n)
+		if n < int64(batch) {
+			return deleted, nil
+		}
+	}
+}
+
 func rollbackNeverBoundAuthKeySweepBatch(tx Tx, operationErr error) error {
 	rollbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

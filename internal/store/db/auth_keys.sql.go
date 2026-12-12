@@ -626,6 +626,31 @@ func (q *Queries) SweepExpiredAuthorizationBatch(ctx context.Context, batch int3
 	return items, nil
 }
 
+const sweepExpiredTemporaryAuthKeyBatch = `-- name: SweepExpiredTemporaryAuthKeyBatch :execrows
+WITH expired AS MATERIALIZED (
+    SELECT temp.id
+    FROM temporary_auth_keys AS temp
+    WHERE temp.expires_at <= clock_timestamp()
+    ORDER BY temp.expires_at, temp.id
+    LIMIT $1::int
+    FOR UPDATE OF temp SKIP LOCKED
+)
+DELETE FROM temporary_auth_keys AS temp
+USING expired
+WHERE temp.id = expired.id
+  AND temp.expires_at <= clock_timestamp()
+`
+
+// Expiry uses the database clock, the same clock FrameAuthKeyByID reads, so a
+// key stops resolving and is deleted on the same reading.
+func (q *Queries) SweepExpiredTemporaryAuthKeyBatch(ctx context.Context, batch int32) (int64, error) {
+	result, err := q.db.Exec(ctx, sweepExpiredTemporaryAuthKeyBatch, batch)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const sweepNeverBoundAuthKeyBatch = `-- name: SweepNeverBoundAuthKeyBatch :execrows
 WITH candidates AS MATERIALIZED (
     SELECT auth_key.id

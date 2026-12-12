@@ -1191,11 +1191,9 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) error {
 	sweepWG.Go(func() {
 		sweepExpiredAuthorizations(sweepCtx, st, log)
 	})
-	if cfg.AuthKeySweepIdleWindow > 0 && cfg.AuthKeySweepMaxAge > 0 {
-		sweepWG.Go(func() {
-			sweepNeverBoundAuthKeys(sweepCtx, st, cfg.AuthKeySweepIdleWindow, cfg.AuthKeySweepMaxAge, mtproto.DefaultPendingLoginLifetime, log)
-		})
-	}
+	sweepWG.Go(func() {
+		sweepNeverBoundAuthKeys(sweepCtx, st, cfg.AuthKeySweepIdleWindow, cfg.AuthKeySweepMaxAge, mtproto.DefaultPendingLoginLifetime, log)
+	})
 	sweepWG.Go(func() {
 		sweepExpiredUploadParts(sweepCtx, st, cfg.UploadPartTTL, log)
 	})
@@ -1713,8 +1711,12 @@ func sweepExpiredAuthorizations(ctx context.Context, st *store.Store, log *slog.
 	}
 }
 
-// sweepNeverBoundAuthKeys periodically removes only keys that have never been
-// bound to an account and have no live pending login.
+// sweepNeverBoundAuthKeys periodically removes keys that have never been bound
+// to an account and have no live pending login, when both retention windows are
+// positive. Each tick also deletes expired temporary keys regardless of those
+// windows. Deletion happens on the next tick after expiry, so a temporary key's
+// material can remain up to sweepInterval past its expires_at; reads stop
+// resolving the key at expires_at either way.
 func sweepNeverBoundAuthKeys(ctx context.Context, st *store.Store, idleWindow, maxAge, pendingLifetime time.Duration, log *slog.Logger) {
 	ticker := time.NewTicker(sweepInterval)
 	defer ticker.Stop()
@@ -1723,14 +1725,29 @@ func sweepNeverBoundAuthKeys(ctx context.Context, st *store.Store, idleWindow, m
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			deleted, err := st.SweepNeverBoundAuthKeys(ctx, idleWindow, maxAge, pendingLifetime, store.NeverBoundAuthKeySweepBatch)
-			if err != nil {
-				log.Error("sweep never-bound auth keys", "deleted", deleted, "err", err)
-				continue
-			}
+			sweepAuthKeysOnce(ctx, st, idleWindow, maxAge, pendingLifetime, log)
+		}
+	}
+}
+
+// sweepAuthKeysOnce runs one tick of the auth-key sweep. The never-bound pass
+// runs only when both retention windows are positive; the expired temporary key
+// pass runs on every tick regardless of those windows.
+func sweepAuthKeysOnce(ctx context.Context, st *store.Store, idleWindow, maxAge, pendingLifetime time.Duration, log *slog.Logger) {
+	if idleWindow > 0 && maxAge > 0 {
+		deleted, err := st.SweepNeverBoundAuthKeys(ctx, idleWindow, maxAge, pendingLifetime, store.NeverBoundAuthKeySweepBatch)
+		if err != nil {
+			log.Error("sweep never-bound auth keys", "deleted", deleted, "err", err)
+		} else {
 			log.Info("swept never-bound auth keys", "deleted", deleted)
 		}
 	}
+	expired, err := st.SweepExpiredTemporaryAuthKeys(ctx, store.TemporaryAuthKeySweepBatch)
+	if err != nil {
+		log.Error("sweep expired temporary auth keys", "deleted", expired, "err", err)
+		return
+	}
+	log.Info("swept expired temporary auth keys", "deleted", expired)
 }
 
 // sweepExpiredUploadParts periodically deletes unassembled upload parts older
