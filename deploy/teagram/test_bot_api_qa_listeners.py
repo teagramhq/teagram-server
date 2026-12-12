@@ -285,6 +285,18 @@ class ListenerInspectionTests(unittest.TestCase):
         self.assertIn("Input/output error", stderr)
         self.assertNotIn("Traceback", stderr)
 
+    def test_fails_on_empty_fd_scan_of_zombie_leader_with_surviving_thread_naming_the_pid(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        self.write_state(51, "Z", "tailscaled", threads=2)
+        (self.proc / "51" / "fd" / "0").unlink()
+        status, stderr = self.inspect_cli()
+
+        self.assertEqual(1, status)
+        self.assertIn("cannot inspect exiting process 51 while its threads remain", stderr)
+        self.assertNotIn("Traceback", stderr)
+
     def test_fails_on_zombie_leader_stat_without_thread_count_naming_the_pid(self):
         self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
         self.add_process(50, "tailscaled", 1002)

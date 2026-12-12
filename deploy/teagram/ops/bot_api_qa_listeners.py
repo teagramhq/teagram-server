@@ -60,24 +60,52 @@ def exit_record(stat: bytes) -> tuple[bytes, int | None]:
     return state, int(threads) if threads.isdigit() else None
 
 
-def require_exited(proc_root: Path, pid: str, error: OSError) -> None:
-    """Return only if pid has exited, or is a zombie whose leader is the only thread left."""
+ZOMBIE_STATES = {b"Z", b"X", b"x"}
+
+
+def leader_record(proc_root: Path, pid: str) -> tuple[bytes, int | None] | None:
+    """Return the state and thread count of pid, or None once pid is gone."""
     try:
         stat = (proc_root / pid / "stat").read_bytes()
     except (FileNotFoundError, ProcessLookupError):
-        return
+        return None
     except OSError as stat_error:
         raise ValueError(f"cannot inspect process {pid}: {stat_error}") from stat_error
-    state, threads = exit_record(stat)
-    if state not in {b"Z", b"X", b"x"}:
+    return exit_record(stat)
+
+
+def require_leader_alone(pid: str, threads: int | None, error: OSError | None) -> None:
+    """Return only if a zombie leader is the only thread left: sibling threads can still hold its sockets."""
+    detail = f": {error}" if error is not None else ""
+    if threads is None:
+        raise ValueError(f"cannot inspect exiting process {pid}: thread count unreadable{detail}") from error
+    if threads < 1:
+        raise ValueError(f"cannot inspect exiting process {pid}: thread count {threads}{detail}") from error
+    if threads > 1:
+        raise ValueError(f"cannot inspect exiting process {pid} while its threads remain{detail}") from error
+
+
+def require_exited(proc_root: Path, pid: str, error: OSError) -> None:
+    """Return only if pid has exited, or is a zombie whose leader is the only thread left."""
+    record = leader_record(proc_root, pid)
+    if record is None:
+        return
+    state, threads = record
+    if state not in ZOMBIE_STATES:
         raise ValueError(f"cannot inspect live process {pid}: {error}") from error
     # A zombie leader's fd directory is unreadable while sibling threads may still hold its sockets.
-    if threads is None:
-        raise ValueError(f"cannot inspect exiting process {pid}: thread count unreadable: {error}") from error
-    if threads < 1:
-        raise ValueError(f"cannot inspect exiting process {pid}: thread count {threads}: {error}") from error
-    if threads > 1:
-        raise ValueError(f"cannot inspect exiting process {pid} while its threads remain: {error}") from error
+    require_leader_alone(pid, threads, error)
+
+
+def require_no_surviving_threads(proc_root: Path, pid: str) -> None:
+    """Return only if pid is not a zombie with sibling threads left. An empty fd scan is not proof of no sockets."""
+    record = leader_record(proc_root, pid)
+    if record is None:
+        return
+    state, threads = record
+    # A zombie leader's fd table is released at exit while its sibling threads keep their sockets.
+    if state in ZOMBIE_STATES:
+        require_leader_alone(pid, threads, None)
 
 
 def socket_owners(proc_root: Path, wanted: set[str]) -> dict[str, set[bytes]]:
@@ -99,6 +127,9 @@ def socket_owners(proc_root: Path, wanted: set[str]) -> dict[str, set[bytes]]:
             except OSError as error:
                 # A zombie's fd directory reads as EACCES before the pid is reaped.
                 require_exited(proc_root, process.name, error)
+                continue
+            if not descriptors:
+                require_no_surviving_threads(proc_root, process.name)
                 continue
 
             for descriptor in descriptors:
