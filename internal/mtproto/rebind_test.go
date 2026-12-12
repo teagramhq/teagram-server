@@ -223,7 +223,7 @@ func (s *unboundTemporaryTouchStore) Resolve(_ context.Context, id [8]byte, _ ti
 	if id != s.key.ID {
 		return mtproto.AuthKeyResolution{}, false, nil
 	}
-	return mtproto.NewTemporaryAuthKeyResolution(s.key, s.key.IntID(), 0, false, mtproto.PendingLogin{}), true, nil
+	return mtproto.NewTemporaryAuthKeyResolution(s.key, s.key.IntID(), 0, false, mtproto.PendingLogin{}, time.Time{}), true, nil
 }
 func (s *unboundTemporaryTouchStore) Touch(context.Context, [8]byte) error {
 	s.touches++

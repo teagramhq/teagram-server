@@ -44,10 +44,12 @@ func NewPermanentAuthKeyResolution(key crypto.AuthKey, userID int64, provisional
 
 // NewTemporaryAuthKeyResolution builds a resolution whose authorization
 // identity is supplied by the temporary-key lookup that resolved its parent.
-func NewTemporaryAuthKeyResolution(key crypto.AuthKey, authorizationKeyID int64, userID int64, provisional bool, pending PendingLogin) AuthKeyResolution {
+// expiresAt is the instant the temporary key stops answering; it is required,
+// so a temporary resolution always carries its deadline.
+func NewTemporaryAuthKeyResolution(key crypto.AuthKey, authorizationKeyID int64, userID int64, provisional bool, pending PendingLogin, expiresAt time.Time) AuthKeyResolution {
 	return AuthKeyResolution{
 		key: key, authorizationKeyID: authKeyIDFromInt64(authorizationKeyID), userID: userID,
-		provisional: provisional, pending: pending, temporary: true,
+		provisional: provisional, pending: pending, temporary: true, expiresAt: expiresAt,
 	}
 }
 
@@ -70,14 +72,8 @@ func (r AuthKeyResolution) Pending() PendingLogin { return r.pending }
 func (r AuthKeyResolution) Temporary() bool { return r.temporary }
 
 // ExpiresAt returns when the temporary key stops answering, or the zero time
-// when the resolution carries no deadline.
+// for a permanent key, which carries no deadline.
 func (r AuthKeyResolution) ExpiresAt() time.Time { return r.expiresAt }
-
-// WithExpiry returns r carrying the instant its temporary key expires.
-func (r AuthKeyResolution) WithExpiry(at time.Time) AuthKeyResolution {
-	r.expiresAt = at
-	return r
-}
 
 // AuthKeyResolver optionally resolves temporary keys and their permanent
 // authorization in the same lookup. Stores without temporary keys keep using
@@ -214,7 +210,7 @@ func (s *memoryAuthKeyStore) Resolve(_ context.Context, id [8]byte, _ time.Durat
 		}
 		return NewTemporaryAuthKeyResolution(
 			temporary.key, AuthKeyIDInt64(temporary.authorizationID), temporary.userID,
-			temporary.provisional, temporary.pending,
+			temporary.provisional, temporary.pending, temporary.expiresAt,
 		), true, nil
 	}
 	key, ok := s.keys[id]

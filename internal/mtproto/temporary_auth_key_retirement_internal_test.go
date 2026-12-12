@@ -123,7 +123,7 @@ func (s *expireTemporaryKeyOnSecondLookup) Resolve(context.Context, [8]byte, tim
 	if s.lookups.Add(1) != 1 {
 		return AuthKeyResolution{}, false, nil
 	}
-	return NewTemporaryAuthKeyResolution(s.key, s.authorizationKeyID, s.userID, false, PendingLogin{}), true, nil
+	return NewTemporaryAuthKeyResolution(s.key, s.authorizationKeyID, s.userID, false, PendingLogin{}, time.Time{}), true, nil
 }
 
 type blockedAuthKeyNotFoundTransport struct {

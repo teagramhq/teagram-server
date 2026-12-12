@@ -60,12 +60,9 @@ func (s *tempBindKeyStore) Resolve(_ context.Context, id [8]byte, _ time.Duratio
 	if !s.expiresAt.IsZero() && !s.now().Before(s.expiresAt) {
 		return mtproto.AuthKeyResolution{}, false, nil
 	}
-	resolved := mtproto.NewTemporaryAuthKeyResolution(key, cipherID, 0, false, mtproto.PendingLogin{})
+	resolved := mtproto.NewTemporaryAuthKeyResolution(key, cipherID, 0, false, mtproto.PendingLogin{}, s.expiresAt)
 	if s.bound[cipherID] {
-		resolved = mtproto.NewTemporaryAuthKeyResolution(key, s.perm, s.user, false, mtproto.PendingLogin{})
-	}
-	if !s.expiresAt.IsZero() {
-		resolved = resolved.WithExpiry(s.expiresAt)
+		resolved = mtproto.NewTemporaryAuthKeyResolution(key, s.perm, s.user, false, mtproto.PendingLogin{}, s.expiresAt)
 	}
 	return resolved, true, nil
 }
