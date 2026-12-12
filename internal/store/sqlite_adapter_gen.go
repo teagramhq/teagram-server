@@ -762,6 +762,28 @@ func (q *sqliteQuerier) BindAuthKeyUserWithMetadata(ctx context.Context, arg db.
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) BindTemporaryAuthKey(ctx context.Context, arg db.BindTemporaryAuthKeyParams) (int64, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.BindTemporaryAuthKeyParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.BindTemporaryAuthKey(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) BlobInventoryReferences(ctx context.Context) ([]db.BlobInventoryReferencesRow, error) {
 	sqliteResult, err := q.queries.BlobInventoryReferences(ctx)
 	if err != nil {
@@ -9837,6 +9859,28 @@ func (q *sqliteQuerier) PendingLoginByID(ctx context.Context, arg db.PendingLogi
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) PermanentAuthKeyValue(ctx context.Context, id int64) ([]byte, error) {
+	sqliteArg0, err := sqliteConvert[int64](id)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []byte
+		return zero, err
+	}
+	sqliteResult, err := q.queries.PermanentAuthKeyValue(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []byte
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]byte](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []byte
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) PhotoDerivativeChunkForDownload(ctx context.Context, arg db.PhotoDerivativeChunkForDownloadParams) ([]byte, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.PhotoDerivativeChunkForDownloadParams](arg)
 	if err != nil {
@@ -12207,6 +12251,28 @@ func (q *sqliteQuerier) TouchBoundAuthKey(ctx context.Context, arg db.TouchBound
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) TemporaryAuthKeyPermanentLink(ctx context.Context, id int64) (*int64, error) {
+	sqliteArg0, err := sqliteConvert[int64](id)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero *int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.TemporaryAuthKeyPermanentLink(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero *int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[*int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero *int64
 		return zero, err
 	}
 	return convertedResult, nil

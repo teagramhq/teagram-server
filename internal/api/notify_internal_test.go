@@ -916,10 +916,11 @@ func TestRegisterReplyAfterSuccessRunsHookAfterWire(t *testing.T) {
 		t.Fatal("seed sender watermark")
 	}
 	err := d.OnMessage(conn, &mtproto.Request{
-		Ctx:    context.Background(),
-		UserID: 1,
-		MsgID:  1,
-		Buf:    &body,
+		KeyKind: mtproto.AuthKeyPermanent,
+		Ctx:     context.Background(),
+		UserID:  1,
+		MsgID:   1,
+		Buf:     &body,
 	})
 	if err != nil {
 		t.Fatalf("dispatch: %v", err)
@@ -954,10 +955,11 @@ func TestRegisterReplyAfterSuccessRunsFailureHook(t *testing.T) {
 	conn := mtproto.NewTestConn(replyFailureTransport{}, key)
 	conn.SetOwner(1)
 	err := d.OnMessage(conn, &mtproto.Request{
-		Ctx:    context.Background(),
-		UserID: 1,
-		MsgID:  1,
-		Buf:    &body,
+		KeyKind: mtproto.AuthKeyPermanent,
+		Ctx:     context.Background(),
+		UserID:  1,
+		MsgID:   1,
+		Buf:     &body,
 	})
 	if err == nil {
 		t.Fatal("dispatch succeeded despite result write failure")

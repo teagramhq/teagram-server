@@ -206,7 +206,11 @@ type Conn struct {
 	authKeyID       atomic.Int64
 	cipherAuthKeyID atomic.Int64
 	temporaryKey    atomic.Bool
-	ackBinding      atomic.Pointer[readAheadAckBinding]
+	// temporaryExpiresAt is the Unix-nanosecond instant the bound temporary
+	// key stops answering, 0 for no deadline. Pushes check it on every write,
+	// since an idle socket has no frame to refuse with -404.
+	temporaryExpiresAt atomic.Int64
+	ackBinding         atomic.Pointer[readAheadAckBinding]
 
 	// pendingLogin is set when auth.signIn stages a user for the password
 	// challenge. It belongs to this connection rather than the shared auth-key
@@ -868,11 +872,17 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 	cipherKeyID := key.IntID()
 	authorizationID := AuthKeyIDInt64(resolution.authorizationKeyID)
 	c.writeMu.Lock()
-	keyChanged := c.authKey.IntID() != cipherKeyID || c.authKeyID.Load() != authorizationID
+	cipherChanged := c.authKey.IntID() != cipherKeyID
+	keyChanged := cipherChanged || c.authKeyID.Load() != authorizationID
 	c.authKey = key
 	c.authKeyID.Store(authorizationID)
 	c.cipherAuthKeyID.Store(cipherKeyID)
 	c.temporaryKey.Store(resolution.temporary)
+	var expiresAt int64
+	if !resolution.expiresAt.IsZero() {
+		expiresAt = resolution.expiresAt.UnixNano()
+	}
+	c.temporaryExpiresAt.Store(expiresAt)
 	c.ackBinding.Store(&readAheadAckBinding{key: key, session: c.sessionID})
 	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: authorizationID, Session: c.sessionID})
 	if keyChanged {
@@ -886,6 +896,11 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 		c.resetDialogFilterRecoveryLocked(c.owner, c.sessionID)
 		c.resetRPCOutcomesLocked()
 		c.pendingAcks = nil
+	}
+	// The replay cache is keyed by cipher key and session. Binding a temporary
+	// key changes only its authorization identity, so its dispatched msg_ids stay
+	// answerable from their first execution.
+	if cipherChanged {
 		c.rpcReplay.reset(cipherKeyID, c.sessionID)
 	}
 	c.writeMu.Unlock()
@@ -1279,6 +1294,14 @@ func (c *Conn) boundedWriteContext(ctx context.Context) (context.Context, contex
 	return c.shutdown.boundedWriteContext(ctx)
 }
 
+// temporaryKeyExpired reports whether the connection's bound temporary key has
+// reached its expiry on the connection clock. Such a socket receives no updates;
+// its next frame is refused with -404 by the key lookup.
+func (c *Conn) temporaryKeyExpired() bool {
+	expiresAt := c.temporaryExpiresAt.Load()
+	return expiresAt != 0 && !c.clock.Now().Before(time.Unix(0, expiresAt))
+}
+
 func (c *Conn) beginPush() bool {
 	for {
 		state := c.pushState.Load()
@@ -1363,6 +1386,9 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 		return false, nil
 	}
 	defer c.finishPush()
+	if c.temporaryKeyExpired() {
+		return false, nil
+	}
 	c.pushDeliveryMu.RLock()
 	defer c.pushDeliveryMu.RUnlock()
 	ctx, cancel := c.boundedWriteContext(ctx)
@@ -1390,6 +1416,11 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 				return
 			}
 			if c.owner != owner || (checkBinding && (c.authKeyID.Load() != authKeyID || c.sessionID != sessionID)) {
+				return
+			}
+			// The expiry check above ran before pushDeliveryMu and writeMu, so a
+			// push that waited behind them may have crossed the expiry since.
+			if c.temporaryKeyExpired() {
 				return
 			}
 			attempted = true
@@ -1459,6 +1490,9 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 			}
 			state := c.dialogFilterRecovery.Load()
 			if c.owner != owner || c.sessionID != session || state == nil || state.owner != owner || state.session != session || !state.initialized || !state.inFlight || state.claimID != claimID {
+				return
+			}
+			if c.temporaryKeyExpired() {
 				return
 			}
 			attempted = true
@@ -1584,6 +1618,9 @@ func (c *Conn) PushToAtWatermark(ctx context.Context, owner int64, expectedPts i
 		return false, false, nil
 	}
 	defer c.finishPush()
+	if c.temporaryKeyExpired() {
+		return false, false, nil
+	}
 	c.pushDeliveryMu.RLock()
 	defer c.pushDeliveryMu.RUnlock()
 	ctx, cancel := c.boundedWriteContext(ctx)
@@ -1611,6 +1648,9 @@ func (c *Conn) PushToAtWatermark(ctx context.Context, owner int64, expectedPts i
 				return
 			}
 			if c.owner != owner {
+				return
+			}
+			if c.temporaryKeyExpired() {
 				return
 			}
 			if int(c.lastPushedPts.Load()) != expectedPts {
@@ -1694,7 +1734,7 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			// sendLocked encrypts wire in place, so the copy kept for answering a
 			// resend is taken first.
 			var replay []byte
-			authKeyID := requestAuthKeyID(req)
+			authKeyID := requestCipherKeyID(req)
 			if wire.Len() <= rpcReplayMaxEntryBytes && c.rpcReplay.awaiting(authKeyID, req.SessionID, req.MsgID) {
 				replay = slices.Clone(wire.Buf)
 			}

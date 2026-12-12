@@ -17,6 +17,25 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
+// AuthKeyKind classifies the key a frame was encrypted with. One value per
+// state keeps "bound but not temporary" unrepresentable.
+type AuthKeyKind uint8
+
+const (
+	// AuthKeyUnknown is the zero value: a Request whose key kind was never set.
+	// The temporary-key gate and the bind refuse it, so a Request built without
+	// its kind fails closed instead of reading as a permanent key.
+	AuthKeyUnknown AuthKeyKind = iota
+	// AuthKeyPermanent is a permanent key, whose authorization is its own.
+	AuthKeyPermanent
+	// AuthKeyTemporaryUnbound is a temporary key no permanent key has bound. It
+	// has no authorization, so only pre-auth methods run on it.
+	AuthKeyTemporaryUnbound
+	// AuthKeyTemporaryBound is a temporary key bound to a permanent key. Its
+	// authorization is that permanent key's.
+	AuthKeyTemporaryBound
+)
+
 // Request represents a decrypted MTProto RPC request handed to a Handler.
 type Request struct {
 	// AuthKeyID is the permanent authorization key ID for the session. For an
@@ -29,9 +48,10 @@ type Request struct {
 	// yet completed sign-in (no verifier stored). It is derived from the
 	// AuthKeyByID lookup that already runs per frame, never an extra query.
 	Provisional bool
-	// TemporaryAuthKey reports that the frame was encrypted with a temporary
-	// key, independently of the resolved authorization identity.
-	TemporaryAuthKey bool
+	// KeyKind is the kind of key the frame was encrypted with, independently of
+	// the resolved authorization identity. A bound temporary key answers for its
+	// permanent key; an unbound one has no authorization of its own.
+	KeyKind AuthKeyKind
 	// ClientAddr is the peer address of the connection this request arrived on,
 	// read off the socket at accept. It is the only address the server has, and
 	// it is never derived from anything the client sends: MTProto carries no
@@ -45,6 +65,9 @@ type Request struct {
 	RateLimitListener store.RateLimitListener
 	// conn is the accepted connection that supplies the immutable listener policy.
 	conn *Conn
+	// cipherAuthKeyID is the ID of the key the frame was decrypted with. Unlike
+	// AuthKeyID it does not change when a temporary key binds.
+	cipherAuthKeyID int64
 	// ClientAddrFromProxyV2 is true when ClientAddr came from an allowlisted
 	// PROXY v2 header rather than the socket peer.
 	ClientAddrFromProxyV2 bool
@@ -107,6 +130,12 @@ type Request struct {
 	rpcLogMethod string
 	rpcResult    RPCResultClass
 	rpcStart     func(string)
+}
+
+// Temporary reports whether the frame was encrypted with a temporary key,
+// bound or not.
+func (r *Request) Temporary() bool {
+	return r != nil && (r.KeyKind == AuthKeyTemporaryUnbound || r.KeyKind == AuthKeyTemporaryBound)
 }
 
 // Tailnet reports whether this request arrived through a listener configured

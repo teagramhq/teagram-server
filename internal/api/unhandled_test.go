@@ -120,14 +120,14 @@ func TestUnhandledLogsDeclaredLayerAcrossUnwrappedRequests(t *testing.T) {
 		t.Fatalf("encode layer declaration: %v", err)
 	}
 	pass := mtproto.HandlerFunc(func(_ *mtproto.Conn, _ *mtproto.Request) error { return nil })
-	if err := mtproto.UnpackInvokeWithAfterMsg(pass, nil).OnMessage(conn, &mtproto.Request{Buf: &body}); err != nil {
+	if err := mtproto.UnpackInvokeWithAfterMsg(pass, nil).OnMessage(conn, &mtproto.Request{KeyKind: mtproto.AuthKeyPermanent, Buf: &body}); err != nil {
 		t.Fatalf("dispatch layer declaration: %v", err)
 	}
 	var unwrapped bin.Buffer
 	if err := (&tg.HelpGetConfigRequest{}).Encode(&unwrapped); err != nil {
 		t.Fatalf("encode unwrapped request: %v", err)
 	}
-	if err := mtproto.UnpackInvokeWithAfterMsg(pass, nil).OnMessage(conn, &mtproto.Request{Buf: &unwrapped}); err != nil {
+	if err := mtproto.UnpackInvokeWithAfterMsg(pass, nil).OnMessage(conn, &mtproto.Request{KeyKind: mtproto.AuthKeyPermanent, Buf: &unwrapped}); err != nil {
 		t.Fatalf("dispatch unwrapped request: %v", err)
 	}
 

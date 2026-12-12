@@ -131,7 +131,8 @@ func TestServeConnStatusCallbackFiresOnBind(t *testing.T) {
 func TestServeConnStatusCallbackNoFireOnRebind(t *testing.T) {
 	t.Parallel()
 	key := rebindTestKey()
-	ks := &statusKeyStore{key: key, users: []int64{7, 9}}
+	// Lookups: frame 1, its registration re-read, frame 2, its re-read, frame 3.
+	ks := &statusKeyStore{key: key, users: []int64{7, 7, 9, 9, 9}}
 	srv := mtproto.New(exchange.PrivateKey{}, 2, ks, nil, nil)
 	srv.OnStatusChange(ks.OnStatusChange)
 

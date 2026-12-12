@@ -1,0 +1,8 @@
+# source: github.com/gotd/td v0.166.1 generated TL schema, layer 233
+# builder: github.com/gotd/td v0.166.1 mtproto/bind.go, bindTempAuthKeyAttempt (request at lines 111-116)
+body: { auth.bindTempAuthKey
+  perm_auth_key_id: <N>,
+  nonce: <N>,
+  expires_at: <N>,
+  encrypted_message: REDACTED,
+}

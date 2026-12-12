@@ -25,7 +25,7 @@ func TestExpiredTemporaryKeyDisownsBeforeNotFoundWrite(t *testing.T) {
 		parentRaw[i] = byte(i + 1)
 	}
 	parentKey := parentRaw.WithID()
-	store := &expireTemporaryKeyOnSecondLookup{
+	store := &expireTemporaryKeyOnThirdLookup{
 		key: key, authorizationKeyID: parentKey.IntID(), userID: 7,
 	}
 	transport := newBlockedAuthKeyNotFoundTransport()
@@ -101,29 +101,31 @@ func TestExpiredTemporaryKeyDisownsBeforeNotFoundWrite(t *testing.T) {
 	}
 }
 
-type expireTemporaryKeyOnSecondLookup struct {
+// expireTemporaryKeyOnThirdLookup serves the key for the first frame and its
+// registration re-read, then reports it expired for the next frame.
+type expireTemporaryKeyOnThirdLookup struct {
 	key                crypto.AuthKey
 	authorizationKeyID int64
 	userID             int64
 	lookups            atomic.Int32
 }
 
-func (s *expireTemporaryKeyOnSecondLookup) Save(context.Context, crypto.AuthKey) error {
+func (s *expireTemporaryKeyOnThirdLookup) Save(context.Context, crypto.AuthKey) error {
 	return nil
 }
 
-func (s *expireTemporaryKeyOnSecondLookup) Get(ctx context.Context, id [8]byte, pendingLifetime time.Duration) (crypto.AuthKey, int64, bool, PendingLogin, bool, error) {
+func (s *expireTemporaryKeyOnThirdLookup) Get(ctx context.Context, id [8]byte, pendingLifetime time.Duration) (crypto.AuthKey, int64, bool, PendingLogin, bool, error) {
 	resolution, ok, err := s.Resolve(ctx, id, pendingLifetime)
 	return resolution.Key(), resolution.UserID(), resolution.Provisional(), resolution.Pending(), ok, err
 }
 
-func (s *expireTemporaryKeyOnSecondLookup) Touch(context.Context, [8]byte) error { return nil }
+func (s *expireTemporaryKeyOnThirdLookup) Touch(context.Context, [8]byte) error { return nil }
 
-func (s *expireTemporaryKeyOnSecondLookup) Resolve(context.Context, [8]byte, time.Duration) (AuthKeyResolution, bool, error) {
-	if s.lookups.Add(1) != 1 {
+func (s *expireTemporaryKeyOnThirdLookup) Resolve(context.Context, [8]byte, time.Duration) (AuthKeyResolution, bool, error) {
+	if s.lookups.Add(1) > 2 {
 		return AuthKeyResolution{}, false, nil
 	}
-	return NewTemporaryAuthKeyResolution(s.key, s.authorizationKeyID, s.userID, false, PendingLogin{}), true, nil
+	return NewTemporaryAuthKeyResolution(s.key, s.authorizationKeyID, s.userID, false, PendingLogin{}, time.Time{}), true, nil
 }
 
 type blockedAuthKeyNotFoundTransport struct {

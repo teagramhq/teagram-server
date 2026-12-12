@@ -108,18 +108,18 @@ func TestServeConnResyncsRegistryWithKeyBinding(t *testing.T) {
 	}{
 		{
 			name:  "first login registers once the key binds",
-			users: []int64{0, 7},
-			want:  [][]int64{{}, {}, {7}},
+			users: []int64{0, 7, 7},
+			want:  [][]int64{{}, {}, {7}, {7}},
 		},
 		{
 			name:  "rebind moves the conn to the new user",
-			users: []int64{7, 9},
-			want:  [][]int64{{}, {7}, {9}},
+			users: []int64{7, 7, 9},
+			want:  [][]int64{{}, {7}, {9}, {9}},
 		},
 		{
 			name:  "unbind leaves the conn in no bucket",
-			users: []int64{7, 0},
-			want:  [][]int64{{}, {7}, {}},
+			users: []int64{7, 7, 0},
+			want:  [][]int64{{}, {7}, {}, {}},
 		},
 		{
 			name:  "an unchanged binding does not register twice",
@@ -223,7 +223,7 @@ func (s *unboundTemporaryTouchStore) Resolve(_ context.Context, id [8]byte, _ ti
 	if id != s.key.ID {
 		return mtproto.AuthKeyResolution{}, false, nil
 	}
-	return mtproto.NewTemporaryAuthKeyResolution(s.key, s.key.IntID(), 0, false, mtproto.PendingLogin{}), true, nil
+	return mtproto.NewTemporaryAuthKeyResolution(s.key, s.key.IntID(), 0, false, mtproto.PendingLogin{}, time.Time{}), true, nil
 }
 func (s *unboundTemporaryTouchStore) Touch(context.Context, [8]byte) error {
 	s.touches++

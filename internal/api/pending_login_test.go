@@ -99,6 +99,7 @@ func assertSignInMarksPending(t *testing.T, h mtproto.Handler, key crypto.AuthKe
 	}
 
 	err := h.OnMessage(conn, &mtproto.Request{
+		KeyKind:    mtproto.AuthKeyPermanent,
 		AuthKeyID:  key.ID,
 		ClientAddr: netip.MustParseAddr("10.0.0.20"),
 		MsgID:      1 << 32,

@@ -52,6 +52,7 @@ func dispatchProfilePhotoMutationWithContext(
 	transport := &settingsDispatcherTransport{}
 	conn := mtproto.NewTestConn(transport, key)
 	if err := h.OnMessage(conn, &mtproto.Request{
+		KeyKind:   mtproto.AuthKeyPermanent,
 		AuthKeyID: key.ID,
 		UserID:    userID,
 		SessionID: sessionID,

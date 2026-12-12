@@ -70,7 +70,7 @@ func (s *mixedExchangeKeyStore) Resolve(_ context.Context, id [8]byte, _ time.Du
 		return mtproto.AuthKeyResolution{}, false, s.lookupErr
 	}
 	if key, ok := s.temporaryKeys[id]; ok {
-		return mtproto.NewTemporaryAuthKeyResolution(key, mtproto.AuthKeyIDInt64(key.ID), 0, false, mtproto.PendingLogin{}), true, nil
+		return mtproto.NewTemporaryAuthKeyResolution(key, mtproto.AuthKeyIDInt64(key.ID), 0, false, mtproto.PendingLogin{}, time.Time{}), true, nil
 	}
 	if s.present && id == s.key.ID {
 		return mtproto.NewPermanentAuthKeyResolution(s.key, s.userID, false, mtproto.PendingLogin{}), true, nil
@@ -257,8 +257,8 @@ func TestKeyExchangeCountSurvivesPreAuthSlotClear(t *testing.T) {
 		waitForMixedExchangeRPCResult(t, ctx, client, result.AuthKey, requestID)
 		select {
 		case req := <-requests:
-			if req.TemporaryAuthKey != (exchangeNumber == 2) {
-				t.Fatalf("exchange %d request temporary = %t, want %t", exchangeNumber, req.TemporaryAuthKey, exchangeNumber == 2)
+			if req.Temporary() != (exchangeNumber == 2) {
+				t.Fatalf("exchange %d request temporary = %t, want %t", exchangeNumber, req.Temporary(), exchangeNumber == 2)
 			}
 		case <-ctx.Done():
 			t.Fatalf("request after exchange %d did not reach handler", exchangeNumber)

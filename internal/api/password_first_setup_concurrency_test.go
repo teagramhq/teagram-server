@@ -474,6 +474,7 @@ func dispatchWithPersistedAuthKey(t *testing.T, ctx context.Context, h mtproto.H
 	}
 	const msgID = int64(1 << 32)
 	if err := h.OnMessage(conn, &mtproto.Request{
+		KeyKind:     mtproto.AuthKeyPermanent,
 		Ctx:         ctx,
 		AuthKeyID:   reconnectedKey.ID,
 		UserID:      persisted.UserID,

@@ -86,6 +86,7 @@ func TestGetArchivedStickersDoesNotSpendUnimplementedBudget(t *testing.T) {
 			t.Fatalf("encode getArchivedStickers call %d: %v", i+1, err)
 		}
 		if err := h.OnMessage(conn, &mtproto.Request{
+			KeyKind:   mtproto.AuthKeyPermanent,
 			AuthKeyID: key.ID,
 			UserID:    owner.ID,
 			MsgID:     msgID,
@@ -109,6 +110,7 @@ func TestGetArchivedStickersDoesNotSpendUnimplementedBudget(t *testing.T) {
 	}
 	msgID := int64(1<<32) + 65*4
 	err = h.OnMessage(conn, &mtproto.Request{
+		KeyKind:   mtproto.AuthKeyPermanent,
 		AuthKeyID: key.ID,
 		UserID:    owner.ID,
 		MsgID:     msgID,

@@ -40,6 +40,7 @@ func dispatchChannelDeleteMessages(
 	}
 	const msgID = int64(1 << 32)
 	if err := h.OnMessage(conn, &mtproto.Request{
+		KeyKind:   mtproto.AuthKeyPermanent,
 		AuthKeyID: key.ID,
 		UserID:    userID,
 		MsgID:     msgID,
