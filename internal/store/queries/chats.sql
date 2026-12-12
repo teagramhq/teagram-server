@@ -373,6 +373,17 @@ WHERE chat_id = ANY(sqlc.arg(chat_ids)::bigint[])
 GROUP BY chat_id
 ORDER BY chat_id;
 
+-- ChatMarkedParticipantsByChatUsers reads the member rows of the listed users in
+-- the listed chats, for a caller that renders only those rows. Every returned
+-- row is in a listed chat and names a listed user, so a roster is never read
+-- whole. A pair of listed user and chat that was not asked for can still match,
+-- so the caller keeps only the pairs it named.
+-- name: ChatMarkedParticipantsByChatUsers :many
+SELECT * FROM chat_participants
+WHERE chat_id = ANY(sqlc.arg(chat_ids)::bigint[])
+  AND user_id = ANY(sqlc.arg(user_ids)::bigint[])
+ORDER BY chat_id, user_id;
+
 -- SetChatPinnedMessage sets or clears the pinned message id on a chat.
 -- The pinned_message_id stores the creator-owned copy's local_id; fanout_id
 -- resolves that logical message to each member's local copy. NULL clears the pin.

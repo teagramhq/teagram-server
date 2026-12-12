@@ -322,12 +322,61 @@ func (q *Queries) ChatByIDForUpdate(ctx context.Context, id int64) (Chat, error)
 	return i, err
 }
 
+const chatMarkedParticipantsByChatUsers = `-- name: ChatMarkedParticipantsByChatUsers :many
+SELECT * FROM chat_participants
+WHERE chat_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)))
+  AND user_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
+ORDER BY chat_id, user_id;
+
+
+
+
+`
+
+type ChatMarkedParticipantsByChatUsersParams struct {
+	ChatIds []int64
+	UserIds []int64
+}
+
+// ChatMarkedParticipantsByChatUsers reads the member rows of the listed users in
+// the listed chats, for a caller that renders only those rows. Every returned
+// row is in a listed chat and names a listed user, so a roster is never read
+// whole. A pair of listed user and chat that was not asked for can still match,
+// so the caller keeps only the pairs it named.
+func (q *Queries) ChatMarkedParticipantsByChatUsers(ctx context.Context, arg ChatMarkedParticipantsByChatUsersParams) ([]ChatParticipant, error) {
+	rows, err := q.db.QueryContext(ctx, chatMarkedParticipantsByChatUsers, arg.ChatIds, arg.UserIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChatParticipant
+	for rows.Next() {
+		var i ChatParticipant
+		if err := rows.Scan(
+			&i.ChatID,
+			&i.UserID,
+			&i.InviterID,
+			&i.Date,
+			&i.IsAdmin,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const chatParticipantCountsByChatIDs = `-- name: ChatParticipantCountsByChatIDs :many
 SELECT chat_id, CAST(count(*) AS INTEGER) AS participant_count
 FROM chat_participants
 WHERE chat_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)))
 GROUP BY chat_id
 ORDER BY chat_id;
+
+
 
 
 

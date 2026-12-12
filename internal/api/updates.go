@@ -756,14 +756,14 @@ func (h *handlers) buildUpdates(ctx context.Context, userID int64, fromPts int, 
 
 // batchScope names what a caller reads from a batch's snapshot beyond what the
 // batch's own events need: chats it renders from the returned chatSnapshot, and
-// chats whose member list it reads from that snapshot.
+// member rows it reads from that snapshot.
 type batchScope struct {
-	chatIDs       []int64
-	memberListIDs []int64
+	chatIDs []int64
+	marks   []store.ChatUserRef
 }
 
 // buildUpdateBatch renders events into one batch. scope adds chats and member
-// lists to the batch's snapshot, so the caller renders them from the same read.
+// rows to the batch's snapshot, so the caller renders them from the same read.
 func (h *handlers) buildUpdateBatch(ctx context.Context, userID int64, fromPts int, state store.State, events []store.Event, limit int, scope batchScope) (updateBatch, error) {
 	b := updateBatch{state: state, head: state.Pts}
 	if len(events) > limit {
@@ -793,8 +793,7 @@ func (h *handlers) buildUpdateBatch(ctx context.Context, userID int64, fromPts i
 	// ChatForbidden for the same chat.
 	snapshotChatIDs, createChatIDs := batchChatSnapshotIDs(events, msgs)
 	snapshotChatIDs = unionChatIDs(snapshotChatIDs, scope.chatIDs)
-	createChatIDs = unionChatIDs(createChatIDs, scope.memberListIDs)
-	chatSnapshot, err := h.store.ChatListInfoWithParticipantsForMemberSnapshot(ctx, userID, snapshotChatIDs, createChatIDs)
+	chatSnapshot, err := h.store.ChatListInfoWithRostersAndMarksForMemberSnapshot(ctx, userID, snapshotChatIDs, createChatIDs, scope.marks)
 	if err != nil {
 		return updateBatch{}, err
 	}
@@ -1209,23 +1208,21 @@ func adminUpdatesFromSnapshot(markers []store.ChatAdminMarker, snapshot store.Ch
 	userIDs := make(map[int64]bool, len(markers))
 	for _, marker := range markers {
 		member, ok := snapshot.Member(marker.ChatID)
-		if !ok || !member.RosterLoaded {
+		if !ok {
 			continue
 		}
-		for _, p := range member.Participants {
-			if p.UserID != marker.UserID {
-				continue
-			}
-			eventIDs = append(eventIDs, marker.EventID)
-			userIDs[marker.UserID] = true
-			updates = append(updates, &tg.UpdateChatParticipantAdmin{
-				ChatID:  marker.ChatID,
-				UserID:  marker.UserID,
-				IsAdmin: p.Admin,
-				Version: member.Chat.Version,
-			})
-			break
+		target, ok := snapshot.MarkedParticipant(marker.ChatID, marker.UserID)
+		if !ok {
+			continue
 		}
+		eventIDs = append(eventIDs, marker.EventID)
+		userIDs[marker.UserID] = true
+		updates = append(updates, &tg.UpdateChatParticipantAdmin{
+			ChatID:  marker.ChatID,
+			UserID:  marker.UserID,
+			IsAdmin: target.Admin,
+			Version: member.Chat.Version,
+		})
 	}
 	return updates, eventIDs, userIDs
 }
@@ -1953,13 +1950,17 @@ func (h *handlers) handleGetDifferenceForConn(c *mtproto.Conn, r *mtproto.Reques
 	if includePinRefresh {
 		ptsLimit--
 	}
-	// The batch snapshot also covers the admin and removal chats, and the member
-	// lists of the admin chats. One snapshot renders every chat in the reply and
-	// every admin role, so no part of the reply comes from a read of its own.
+	// The batch snapshot also covers the admin and removal chats, and the marked
+	// member row of each admin change. One snapshot renders every chat in the reply
+	// and every admin role, so no part of the reply comes from a read of its own.
 	scopeChatIDs := unionChatIDs(chatIDList(adminChatIDs), chatIDList(chatRemovalChatSet))
+	adminMarks := make([]store.ChatUserRef, 0, len(adminMarkers))
+	for _, marker := range adminMarkers {
+		adminMarks = append(adminMarks, store.ChatUserRef{ChatID: marker.ChatID, UserID: marker.UserID})
+	}
 	b, err := h.buildUpdateBatch(r.Ctx, r.UserID, req.Pts, state, ptsEvents, ptsLimit, batchScope{
-		chatIDs:       scopeChatIDs,
-		memberListIDs: chatIDList(adminChatIDs),
+		chatIDs: scopeChatIDs,
+		marks:   adminMarks,
 	})
 	if err != nil {
 		h.log.Error("build get difference updates", "user_id", r.UserID, "err", err)
