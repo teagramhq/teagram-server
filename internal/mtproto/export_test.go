@@ -15,6 +15,13 @@ func SetClockForTest(s *Server, c clock.Clock) {
 	s.clock = c
 }
 
+// SetTemporaryExpiryForTest marks c as bound to a temporary key that stops
+// answering at expiresAt, as setKeyWithIdentity does for a bound socket.
+func SetTemporaryExpiryForTest(c *Conn, expiresAt time.Time) {
+	c.temporaryKey.Store(true)
+	c.temporaryExpiresAt.Store(expiresAt.UnixNano())
+}
+
 // LockSessionRegistryForTest holds the registry lock until the returned
 // function is called.
 func LockSessionRegistryForTest(registry *SessionRegistry) func() {

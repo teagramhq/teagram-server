@@ -1418,6 +1418,11 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 			if c.owner != owner || (checkBinding && (c.authKeyID.Load() != authKeyID || c.sessionID != sessionID)) {
 				return
 			}
+			// The expiry check above ran before pushDeliveryMu and writeMu, so a
+			// push that waited behind them may have crossed the expiry since.
+			if c.temporaryKeyExpired() {
+				return
+			}
 			attempted = true
 			sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
 			if sendErr == nil {
@@ -1485,6 +1490,9 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 			}
 			state := c.dialogFilterRecovery.Load()
 			if c.owner != owner || c.sessionID != session || state == nil || state.owner != owner || state.session != session || !state.initialized || !state.inFlight || state.claimID != claimID {
+				return
+			}
+			if c.temporaryKeyExpired() {
 				return
 			}
 			attempted = true
@@ -1610,6 +1618,9 @@ func (c *Conn) PushToAtWatermark(ctx context.Context, owner int64, expectedPts i
 		return false, false, nil
 	}
 	defer c.finishPush()
+	if c.temporaryKeyExpired() {
+		return false, false, nil
+	}
 	c.pushDeliveryMu.RLock()
 	defer c.pushDeliveryMu.RUnlock()
 	ctx, cancel := c.boundedWriteContext(ctx)
@@ -1637,6 +1648,9 @@ func (c *Conn) PushToAtWatermark(ctx context.Context, owner int64, expectedPts i
 				return
 			}
 			if c.owner != owner {
+				return
+			}
+			if c.temporaryKeyExpired() {
 				return
 			}
 			if int(c.lastPushedPts.Load()) != expectedPts {

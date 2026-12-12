@@ -115,3 +115,135 @@ func sentAuthKeyNotFound(conn *holdConn) bool {
 	}
 	return false
 }
+
+// expiringPushConn is a test connection on fc, owned by user 7, whose bound
+// temporary key stops answering at expiry. clk drives the connection clock.
+func expiringPushConn(t *testing.T, fc *fakeConn, clk *manualClock, expiry time.Time) *mtproto.Conn {
+	t.Helper()
+	c := mtproto.NewTestConn(fc, testKey(t))
+	c.SetOwner(7)
+	c.SetClock(clk)
+	mtproto.SetTemporaryExpiryForTest(c, expiry)
+	return c
+}
+
+// TestOrderedPushSkipsExpiredTemporaryKey proves the ordered-update path stops
+// writing to a bound temporary socket once its key has expired, while the same
+// path still writes before expiry.
+func TestOrderedPushSkipsExpiredTemporaryKey(t *testing.T) {
+	t.Parallel()
+	fc := &fakeConn{}
+	clk := &manualClock{now: time.Unix(1_800_000_000, 0)}
+	expiry := clk.Now().Add(time.Minute)
+	c := expiringPushConn(t, fc, clk, expiry)
+	ctx := context.Background()
+
+	pushed, stale, err := c.PushToAtWatermark(ctx, 7, 0, &mt.Pong{PingID: 1}, 1)
+	if err != nil || stale || !pushed {
+		t.Fatalf("ordered push before expiry: pushed=%v stale=%v err=%v, want written", pushed, stale, err)
+	}
+
+	clk.set(expiry.Add(time.Second))
+	before := fc.writes()
+	pushed, stale, err = c.PushToAtWatermark(ctx, 7, 1, &mt.Pong{PingID: 2}, 2)
+	if err != nil {
+		t.Fatalf("ordered push after expiry: %v", err)
+	}
+	if pushed || stale {
+		t.Fatalf("ordered push after expiry: pushed=%v stale=%v, want false:false", pushed, stale)
+	}
+	if got := fc.writes(); got != before {
+		t.Fatalf("ordered update reached an expired temporary socket: writes = %d, want %d", got, before)
+	}
+}
+
+// assertHeldPushDropsAfterExpiry parks a push on the delivery barrier, lets the
+// temporary key expire while it waits, then releases it. The push already
+// passed its pre-barrier expiry check, so only the check under the write lock
+// stops it from reaching the socket.
+func assertHeldPushDropsAfterExpiry(t *testing.T, push func(*mtproto.Conn) (bool, error)) {
+	t.Helper()
+	fc := &fakeConn{}
+	clk := &manualClock{now: time.Unix(1_800_000_000, 0)}
+	expiry := clk.Now().Add(time.Minute)
+	c := expiringPushConn(t, fc, clk, expiry)
+
+	release := c.BeginPushDeliveryBarrier()
+	var releaseOnce sync.Once
+	unlock := func() { releaseOnce.Do(release) }
+	defer unlock()
+
+	type outcome struct {
+		pushed bool
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		pushed, err := push(c)
+		done <- outcome{pushed: pushed, err: err}
+	}()
+	// Give the push time to pass its pre-barrier check and park on the barrier.
+	time.Sleep(50 * time.Millisecond)
+
+	clk.set(expiry.Add(time.Second))
+	unlock()
+
+	got := awaitSignal(t, done, "the held push to finish")
+	if got.err != nil {
+		t.Fatalf("held push: %v", got.err)
+	}
+	if got.pushed {
+		t.Fatal("push held across temporary key expiry was written to the socket")
+	}
+	if n := fc.writes(); n != 0 {
+		t.Fatalf("expired temporary socket received %d writes, want 0", n)
+	}
+}
+
+// TestPushHeldAcrossTemporaryExpiryIsNotSent covers the plain push path: a
+// push that waits on the delivery barrier across expiry must not be sent.
+func TestPushHeldAcrossTemporaryExpiryIsNotSent(t *testing.T) {
+	t.Parallel()
+	assertHeldPushDropsAfterExpiry(t, func(c *mtproto.Conn) (bool, error) {
+		return c.PushTo(context.Background(), 7, &mt.Pong{PingID: 3}, 1)
+	})
+}
+
+// TestOrderedPushHeldAcrossTemporaryExpiryIsNotSent covers the ordered path.
+func TestOrderedPushHeldAcrossTemporaryExpiryIsNotSent(t *testing.T) {
+	t.Parallel()
+	assertHeldPushDropsAfterExpiry(t, func(c *mtproto.Conn) (bool, error) {
+		pushed, _, err := c.PushToAtWatermark(context.Background(), 7, 0, &mt.Pong{PingID: 4}, 1)
+		return pushed, err
+	})
+}
+
+// TestDialogFilterRecoverySkipsExpiredTemporaryKey proves a recovery nudge held
+// across expiry is not written to the expired temporary socket.
+func TestDialogFilterRecoverySkipsExpiredTemporaryKey(t *testing.T) {
+	t.Parallel()
+	fc := &fakeConn{}
+	clk := &manualClock{now: time.Unix(1_800_000_000, 0)}
+	expiry := clk.Now().Add(time.Minute)
+	c := expiringPushConn(t, fc, clk, expiry)
+	c.EnsureDialogFilterRecoveryBinding(7, 123, 0)
+	if !c.MarkDialogFilterRecovery(7, 123, 1, 0) || !c.AcknowledgeDialogFilterDifference(7, 123, true) {
+		t.Fatal("could not prepare a pending recovery push")
+	}
+	claimID, claimed := c.ClaimDialogFilterRecoveryAttempt(7, 123, 0, clk.Now())
+	if !claimed {
+		t.Fatal("could not claim recovery push")
+	}
+
+	clk.set(expiry.Add(time.Second))
+	pushed, err := c.PushDialogFilterRecovery(context.Background(), 7, 123, claimID, &tg.UpdateDialogFilters{})
+	if err != nil {
+		t.Fatalf("recovery push after expiry: %v", err)
+	}
+	if pushed {
+		t.Fatal("recovery nudge written to an expired temporary socket")
+	}
+	if n := fc.writes(); n != 0 {
+		t.Fatalf("expired temporary socket received %d writes, want 0", n)
+	}
+}
