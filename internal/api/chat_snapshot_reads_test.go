@@ -516,17 +516,99 @@ func updateMessageID(t *testing.T, enc bin.Encoder) int {
 	return 0
 }
 
-// TestGetDifferenceAdminChatSharesBatchSnapshot gives the viewer an undelivered
-// admin change in the room and a pre-removal create row in the same pts window.
-// The reply reads the room for the admin stream and for the batch. The viewer's
-// removal commits between the reply's first and second chat reads. The room must
-// appear exactly once, and never as a live chat next to a ChatForbidden.
-//
-// The second chat read is the batch snapshot on the base revision, after the
-// admin stream has already read the room live. Today's single snapshot takes no
-// second read, so the removal only commits before the reply and the room stays
-// pre-removal throughout.
-func TestGetDifferenceAdminChatSharesBatchSnapshot(t *testing.T) {
+// firstSnapshotChange installs a store hook that runs change once, just before
+// the reply's first chat snapshot opens. Every admin marker has been read by
+// then, and no chat has. The returned pointer reports whether the change ran.
+func firstSnapshotChange(t *testing.T, s *store.Store, change func()) *bool {
+	t.Helper()
+	fired := new(bool)
+	store.SetChatListInfoBeforeSnapshotHook(s, func() {
+		if *fired {
+			return
+		}
+		*fired = true
+		change()
+	})
+	t.Cleanup(func() { store.SetChatListInfoBeforeSnapshotHook(s, nil) })
+	return fired
+}
+
+// chatVersionForTest reads the room's current version.
+func chatVersionForTest(t *testing.T, s *store.Store, chatID int64) int {
+	t.Helper()
+	chat, ok, err := s.ChatByID(context.Background(), chatID)
+	if err != nil || !ok {
+		t.Fatalf("read chat %d: ok=%v err=%v", chatID, ok, err)
+	}
+	return chat.Version
+}
+
+// TestGetDifferenceAdminUpdateAgreesWithChatSnapshot demotes the promoted member
+// after the admin marker is read and before the reply's chat snapshot opens. The
+// admin update must carry the snapshot's role and version, the same ones the
+// room's Chats entry carries, never the marker-time role and version.
+func TestGetDifferenceAdminUpdateAgreesWithChatSnapshot(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	room := newSnapshotRoom(t, s)
+	ctx := context.Background()
+	if _, _, err := s.SetChatAdmin(ctx, room.chat.ID, room.stable.ID, room.creator.ID, true); err != nil {
+		t.Fatalf("promote stable: %v", err)
+	}
+	versionBefore := chatVersionForTest(t, s, room.chat.ID)
+
+	var changeErr error
+	fired := firstSnapshotChange(t, s, func() {
+		_, _, changeErr = s.SetChatAdmin(ctx, room.chat.ID, room.stable.ID, room.creator.ID, false)
+	})
+	enc, err := api.GetDifferenceForTest(s, room.viewer.ID, &tg.UpdatesGetDifferenceRequest{Pts: 0})
+	if err != nil {
+		t.Fatalf("getDifference: %v", err)
+	}
+	if !*fired {
+		t.Fatal("demotion never ran, so the reply was not read against a concurrent change")
+	}
+	if changeErr != nil {
+		t.Fatalf("demote during read: %v", changeErr)
+	}
+	if got := chatVersionForTest(t, s, room.chat.ID); got == versionBefore {
+		t.Fatal("demotion did not move the chat version, so the test cannot tell the reads apart")
+	}
+
+	difference, ok := enc.(*tg.UpdatesDifference)
+	if !ok {
+		t.Fatalf("getDifference = %T, want *tg.UpdatesDifference", enc)
+	}
+	var admin []*tg.UpdateChatParticipantAdmin
+	for _, u := range difference.OtherUpdates {
+		if a, ok := u.(*tg.UpdateChatParticipantAdmin); ok && a.ChatID == room.chat.ID && a.UserID == room.stable.ID {
+			admin = append(admin, a)
+		}
+	}
+	if len(admin) != 1 {
+		t.Fatalf("reply has %d admin updates for the promoted member, want 1", len(admin))
+	}
+	entries := roomChatEntries(difference.Chats, room.chat.ID)
+	if len(entries) != 1 {
+		t.Fatalf("reply has %d entries for the room, want 1", len(entries))
+	}
+	live, ok := entries[0].(*tg.Chat)
+	if !ok {
+		t.Fatalf("room entry = %T, want a live *tg.Chat for the member", entries[0])
+	}
+	if admin[0].Version != live.Version {
+		t.Fatalf("admin update version = %d, Chats entry version = %d; they must come from one snapshot", admin[0].Version, live.Version)
+	}
+	if admin[0].IsAdmin {
+		t.Fatal("admin update still reports the promoted role after the demotion committed before the snapshot")
+	}
+}
+
+// TestGetDifferenceRemovedViewerGetsNoAdminUpdate removes the viewer after the
+// admin marker is read and before the reply's chat snapshot opens. The room must
+// come back once, as ChatForbidden, and the removed viewer must get no admin
+// update for it: that update would carry a live version the viewer may not see.
+func TestGetDifferenceRemovedViewerGetsNoAdminUpdate(t *testing.T) {
 	t.Parallel()
 	s := openStore(t)
 	room := newSnapshotRoom(t, s)
@@ -536,31 +618,32 @@ func TestGetDifferenceAdminChatSharesBatchSnapshot(t *testing.T) {
 	}
 
 	swap := room.newSwap(s)
-	reads := 0
-	store.SetChatListInfoBeforeSnapshotHook(s, func() {
-		reads++
-		if reads == 2 {
-			swap.run()
-		}
-	})
-	t.Cleanup(func() { store.SetChatListInfoBeforeSnapshotHook(s, nil) })
-
+	fired := firstSnapshotChange(t, s, swap.run)
 	enc, err := api.GetDifferenceForTest(s, room.viewer.ID, &tg.UpdatesGetDifferenceRequest{Pts: 0})
 	if err != nil {
 		t.Fatalf("getDifference: %v", err)
 	}
+	if !*fired {
+		t.Fatal("removal never ran, so the reply was not read against a concurrent change")
+	}
+	swap.check(t)
+
 	difference, ok := enc.(*tg.UpdatesDifference)
 	if !ok {
 		t.Fatalf("getDifference = %T, want *tg.UpdatesDifference", enc)
 	}
-	if entries := roomChatEntries(difference.Chats, room.chat.ID); len(entries) != 1 {
+	entries := roomChatEntries(difference.Chats, room.chat.ID)
+	if len(entries) != 1 {
 		t.Fatalf("reply has %d entries for the room, want exactly one: %v", len(entries), entries)
 	}
-	createUsers, hasCreate := createRowUsers(difference.NewMessages)
-	if !hasCreate {
-		t.Fatalf("reply carries no create row, so the roster is not checked")
+	if _, ok := entries[0].(*tg.ChatForbidden); !ok {
+		t.Fatalf("removed viewer's room entry = %T, want ChatForbidden", entries[0])
 	}
-	assertRoomNotMixed(t, room, difference.Chats, difference.Users, createUsers, hasCreate)
+	for _, u := range difference.OtherUpdates {
+		if a, ok := u.(*tg.UpdateChatParticipantAdmin); ok && a.ChatID == room.chat.ID {
+			t.Fatalf("removed viewer got an admin update for the room: %+v", a)
+		}
+	}
 }
 
 // TestCreateRowUsersRejectsMemberWithoutRoster pins the reverse of the

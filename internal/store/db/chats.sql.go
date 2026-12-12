@@ -227,9 +227,7 @@ func (q *Queries) ChatAdminEventsByIDs(ctx context.Context, eventIds []int64) ([
 const chatAdminSnapshotsForMember = `-- name: ChatAdminSnapshotsForMember :many
 SELECT marker.event_id,
        marker.chat_id,
-       marker.target_id AS user_id,
-       target.is_admin,
-       chat.version
+       marker.target_id AS user_id
 FROM chat_admin_state_markers AS marker
 JOIN chat_admin_events AS event
   ON event.id = marker.event_id
@@ -238,7 +236,6 @@ JOIN chat_admin_events AS event
 JOIN chat_participants AS viewer
   ON viewer.chat_id = marker.chat_id
  AND viewer.user_id = marker.owner_id
-JOIN chats AS chat ON chat.id = marker.chat_id
 JOIN chat_participants AS target
   ON target.chat_id = marker.chat_id
  AND target.user_id = marker.target_id
@@ -256,13 +253,13 @@ type ChatAdminSnapshotsForMemberRow struct {
 	EventID int64
 	ChatID  int64
 	UserID  int64
-	IsAdmin bool
-	Version int32
 }
 
-// ChatAdminSnapshotsForMember returns the current role state for each target
-// with a pending pull marker. EventID lets the response-success hook consume
-// only versions included in this response, preserving newer concurrent changes.
+// ChatAdminSnapshotsForMember returns each target with a pending pull marker.
+// The role and chat version are not read here: the reply takes them from its
+// chat snapshot, so they agree with the Chats entry. EventID lets the
+// response-success hook consume only markers included in this response,
+// preserving newer concurrent changes.
 func (q *Queries) ChatAdminSnapshotsForMember(ctx context.Context, arg ChatAdminSnapshotsForMemberParams) ([]ChatAdminSnapshotsForMemberRow, error) {
 	rows, err := q.db.Query(ctx, chatAdminSnapshotsForMember, arg.OwnerID, arg.Lim)
 	if err != nil {
@@ -272,13 +269,7 @@ func (q *Queries) ChatAdminSnapshotsForMember(ctx context.Context, arg ChatAdmin
 	var items []ChatAdminSnapshotsForMemberRow
 	for rows.Next() {
 		var i ChatAdminSnapshotsForMemberRow
-		if err := rows.Scan(
-			&i.EventID,
-			&i.ChatID,
-			&i.UserID,
-			&i.IsAdmin,
-			&i.Version,
-		); err != nil {
+		if err := rows.Scan(&i.EventID, &i.ChatID, &i.UserID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

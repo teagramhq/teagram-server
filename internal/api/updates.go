@@ -751,13 +751,20 @@ func (h *handlers) buildUpdates(ctx context.Context, userID int64, fromPts int, 
 	if err != nil {
 		return updateBatch{}, err
 	}
-	return h.buildUpdateBatch(ctx, userID, fromPts, state, events, maxDiffEvents, nil)
+	return h.buildUpdateBatch(ctx, userID, fromPts, state, events, maxDiffEvents, batchScope{})
 }
 
-// buildUpdateBatch renders events into one batch. extraChatIDs are basic chats
-// the caller renders from the batch's returned chatSnapshot, so they are read in
-// the same snapshot as the batch's own chats.
-func (h *handlers) buildUpdateBatch(ctx context.Context, userID int64, fromPts int, state store.State, events []store.Event, limit int, extraChatIDs []int64) (updateBatch, error) {
+// batchScope names what a caller reads from a batch's snapshot beyond what the
+// batch's own events need: chats it renders from the returned chatSnapshot, and
+// chats whose member list it reads from that snapshot.
+type batchScope struct {
+	chatIDs       []int64
+	memberListIDs []int64
+}
+
+// buildUpdateBatch renders events into one batch. scope adds chats and member
+// lists to the batch's snapshot, so the caller renders them from the same read.
+func (h *handlers) buildUpdateBatch(ctx context.Context, userID int64, fromPts int, state store.State, events []store.Event, limit int, scope batchScope) (updateBatch, error) {
 	b := updateBatch{state: state, head: state.Pts}
 	if len(events) > limit {
 		events = events[:limit]
@@ -785,16 +792,8 @@ func (h *handlers) buildUpdateBatch(ctx context.Context, userID int64, fromPts i
 	// one snapshot. A removed viewer's batch then never pairs a member list with a
 	// ChatForbidden for the same chat.
 	snapshotChatIDs, createChatIDs := batchChatSnapshotIDs(events, msgs)
-	if len(extraChatIDs) > 0 {
-		union := make(map[int64]bool, len(snapshotChatIDs)+len(extraChatIDs))
-		for _, id := range snapshotChatIDs {
-			union[id] = true
-		}
-		for _, id := range extraChatIDs {
-			union[id] = true
-		}
-		snapshotChatIDs = chatIDList(union)
-	}
+	snapshotChatIDs = unionChatIDs(snapshotChatIDs, scope.chatIDs)
+	createChatIDs = unionChatIDs(createChatIDs, scope.memberListIDs)
 	chatSnapshot, err := h.store.ChatListInfoWithParticipantsForMemberSnapshot(ctx, userID, snapshotChatIDs, createChatIDs)
 	if err != nil {
 		return updateBatch{}, err
@@ -1184,6 +1183,51 @@ func (h *handlers) loadChats(ctx context.Context, ids map[int64]bool, viewerID i
 		return nil, err
 	}
 	return h.loadChatsFromSnapshot(ctx, chatIDs, viewerID, snapshot)
+}
+
+// unionChatIDs returns the ids of a and b, each once.
+func unionChatIDs(a, b []int64) []int64 {
+	union := make(map[int64]bool, len(a)+len(b))
+	for _, id := range a {
+		union[id] = true
+	}
+	for _, id := range b {
+		union[id] = true
+	}
+	return chatIDList(union)
+}
+
+// adminUpdatesFromSnapshot renders one UpdateChatParticipantAdmin per marker whose
+// chat and target the batch snapshot still shows. Role and version both come from
+// that snapshot, so they match the reply's Chats entry for the chat. A marker
+// whose viewer has left the chat, or whose target is no longer a member, renders
+// nothing and stays pending. It returns the event ids rendered and the target
+// users to load.
+func adminUpdatesFromSnapshot(markers []store.ChatAdminMarker, snapshot store.ChatListInfoSnapshot) ([]tg.UpdateClass, []int64, map[int64]bool) {
+	var updates []tg.UpdateClass
+	var eventIDs []int64
+	userIDs := make(map[int64]bool, len(markers))
+	for _, marker := range markers {
+		member, ok := snapshot.Member(marker.ChatID)
+		if !ok || !member.RosterLoaded {
+			continue
+		}
+		for _, p := range member.Participants {
+			if p.UserID != marker.UserID {
+				continue
+			}
+			eventIDs = append(eventIDs, marker.EventID)
+			userIDs[marker.UserID] = true
+			updates = append(updates, &tg.UpdateChatParticipantAdmin{
+				ChatID:  marker.ChatID,
+				UserID:  marker.UserID,
+				IsAdmin: p.Admin,
+				Version: member.Chat.Version,
+			})
+			break
+		}
+	}
+	return updates, eventIDs, userIDs
 }
 
 // chatIDList returns the keys of ids as a slice, for the snapshot reads that take
@@ -1788,42 +1832,25 @@ func (h *handlers) handleGetDifferenceForConn(c *mtproto.Conn, r *mtproto.Reques
 	}
 	ptsMoreAtCap := len(ptsEvents) > maxDiffEvents
 
-	// Role state is a durable, non-pts snapshot with its own cap. The response-success
-	// hook consumes only the marker versions carried by this reply.
-	adminSnapshots, err := h.store.ChatAdminSnapshotsForMember(r.Ctx, r.UserID, int32(maxDiffEvents+1))
+	// Admin markers are durable, non-pts and capped on their own. The markers only
+	// name the pending changes: their role and chat version are rendered after the
+	// batch snapshot exists, so they agree with the reply's Chats entries. The
+	// response-success hook consumes only the markers this reply rendered.
+	adminMarkers, err := h.store.ChatAdminMarkersForMember(r.Ctx, r.UserID, int32(maxDiffEvents+1))
 	if err != nil {
-		h.log.Error("get difference chat admin snapshots", "user_id", r.UserID, "err", err)
+		h.log.Error("get difference chat admin markers", "user_id", r.UserID, "err", err)
 		return nil, nil, errInternal
 	}
-	adminMore := len(adminSnapshots) > maxDiffEvents
+	adminMore := len(adminMarkers) > maxDiffEvents
 	if adminMore {
-		adminSnapshots = adminSnapshots[:maxDiffEvents]
+		adminMarkers = adminMarkers[:maxDiffEvents]
 	}
 	var adminUpdates []tg.UpdateClass
-	adminEventIDs := make([]int64, 0, len(adminSnapshots))
+	var adminEventIDs []int64
 	var adminUsers []tg.UserClass
-	// The admin stream's chats are rendered after buildUpdateBatch, from the
-	// batch's snapshot, so they never come from a read of their own.
-	adminChatIDs := make(map[int64]bool, len(adminSnapshots))
-	if len(adminSnapshots) > 0 {
-		userIDs := make(map[int64]bool, len(adminSnapshots))
-		for _, snapshot := range adminSnapshots {
-			adminEventIDs = append(adminEventIDs, snapshot.EventID)
-			userIDs[snapshot.UserID] = true
-			adminChatIDs[snapshot.ChatID] = true
-			adminUpdates = append(adminUpdates, &tg.UpdateChatParticipantAdmin{
-				ChatID:  snapshot.ChatID,
-				UserID:  snapshot.UserID,
-				IsAdmin: snapshot.IsAdmin,
-				Version: snapshot.Version,
-			})
-		}
-		users, uerr := h.loadUsers(r.Ctx, userIDs, r.UserID)
-		if uerr != nil {
-			h.log.Error("get difference chat admin users", "user_id", r.UserID, "err", uerr)
-			return nil, nil, errInternal
-		}
-		adminUsers = users
+	adminChatIDs := make(map[int64]bool, len(adminMarkers))
+	for _, marker := range adminMarkers {
+		adminChatIDs[marker.ChatID] = true
 	}
 	consumeAdminMarkers := func() {
 		if len(adminEventIDs) == 0 {
@@ -1926,20 +1953,27 @@ func (h *handlers) handleGetDifferenceForConn(c *mtproto.Conn, r *mtproto.Reques
 	if includePinRefresh {
 		ptsLimit--
 	}
-	// The batch snapshot also covers the admin and removal chats. One snapshot
-	// renders every chat in the reply, so a chat cannot appear once as a live
-	// tg.Chat and once as a tg.ChatForbidden because the viewer left mid-reply.
-	subStreamChatIDs := make(map[int64]bool, len(adminChatIDs)+len(chatRemovalChatSet))
-	for id := range adminChatIDs {
-		subStreamChatIDs[id] = true
-	}
-	for id := range chatRemovalChatSet {
-		subStreamChatIDs[id] = true
-	}
-	b, err := h.buildUpdateBatch(r.Ctx, r.UserID, req.Pts, state, ptsEvents, ptsLimit, chatIDList(subStreamChatIDs))
+	// The batch snapshot also covers the admin and removal chats, and the member
+	// lists of the admin chats. One snapshot renders every chat in the reply and
+	// every admin role, so no part of the reply comes from a read of its own.
+	scopeChatIDs := unionChatIDs(chatIDList(adminChatIDs), chatIDList(chatRemovalChatSet))
+	b, err := h.buildUpdateBatch(r.Ctx, r.UserID, req.Pts, state, ptsEvents, ptsLimit, batchScope{
+		chatIDs:       scopeChatIDs,
+		memberListIDs: chatIDList(adminChatIDs),
+	})
 	if err != nil {
 		h.log.Error("build get difference updates", "user_id", r.UserID, "err", err)
 		return nil, nil, errInternal
+	}
+	var adminUserIDs map[int64]bool
+	adminUpdates, adminEventIDs, adminUserIDs = adminUpdatesFromSnapshot(adminMarkers, b.chatSnapshot)
+	if len(adminUserIDs) > 0 {
+		users, uerr := h.loadUsers(r.Ctx, adminUserIDs, r.UserID)
+		if uerr != nil {
+			h.log.Error("get difference chat admin users", "user_id", r.UserID, "err", uerr)
+			return nil, nil, errInternal
+		}
+		adminUsers = users
 	}
 	adminChats, cerr := h.loadChatsFromSnapshot(r.Ctx, chatIDList(adminChatIDs), r.UserID, b.chatSnapshot)
 	if cerr != nil {
