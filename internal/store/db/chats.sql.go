@@ -364,10 +364,14 @@ func (q *Queries) ChatByIDForUpdate(ctx context.Context, id int64) (Chat, error)
 }
 
 const chatMarkedParticipantsByChatUsers = `-- name: ChatMarkedParticipantsByChatUsers :many
-SELECT chat_id, user_id, inviter_id, date, is_admin FROM chat_participants
-WHERE chat_id = ANY($1::bigint[])
-  AND user_id = ANY($2::bigint[])
-ORDER BY chat_id, user_id
+WITH pairs AS (
+    SELECT chat_ids.chat_id, user_ids.user_id
+    FROM unnest($1::bigint[]) WITH ORDINALITY AS chat_ids(chat_id, ord)
+    JOIN unnest($2::bigint[]) WITH ORDINALITY AS user_ids(user_id, ord) USING (ord)
+)
+SELECT p.chat_id, p.user_id, p.inviter_id, p.date, p.is_admin FROM pairs
+JOIN chat_participants p ON p.chat_id = pairs.chat_id AND p.user_id = pairs.user_id
+ORDER BY p.chat_id, p.user_id
 `
 
 type ChatMarkedParticipantsByChatUsersParams struct {
@@ -375,11 +379,9 @@ type ChatMarkedParticipantsByChatUsersParams struct {
 	UserIds []int64
 }
 
-// ChatMarkedParticipantsByChatUsers reads the member rows of the listed users in
-// the listed chats, for a caller that renders only those rows. Every returned
-// row is in a listed chat and names a listed user, so a roster is never read
-// whole. A pair of listed user and chat that was not asked for can still match,
-// so the caller keeps only the pairs it named.
+// ChatMarkedParticipantsByChatUsers reads the member rows of the pairs named by
+// position: chat_ids[i] with user_ids[i]. Each pair is one primary-key lookup,
+// so no roster and no unrequested pair is read.
 func (q *Queries) ChatMarkedParticipantsByChatUsers(ctx context.Context, arg ChatMarkedParticipantsByChatUsersParams) ([]ChatParticipant, error) {
 	rows, err := q.db.Query(ctx, chatMarkedParticipantsByChatUsers, arg.ChatIds, arg.UserIds)
 	if err != nil {

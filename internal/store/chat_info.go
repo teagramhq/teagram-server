@@ -220,33 +220,26 @@ func (s *Store) ChatListInfoWithRostersAndMarksForMemberSnapshot(ctx context.Con
 		}
 	}
 
-	// Marks of chats the viewer is not a member of are dropped here, so a removed
-	// viewer's snapshot holds no member row for them.
-	wantedMarks := make(map[ChatUserRef]bool, len(marks))
-	markChatIDs := make(map[int64]bool, len(marks))
-	markUserIDs := make(map[int64]bool, len(marks))
+	// Only marks of chats the viewer is a member of are read, each named pair once.
+	// The query matches exactly the pairs passed in, so a removed viewer's marks
+	// and unnamed members are never read.
+	var pairs db.ChatMarkedParticipantsByChatUsersParams
+	seenMarks := make(map[ChatUserRef]bool, len(marks))
 	for _, mark := range marks {
-		if _, member := snapshot.chats[mark.ChatID]; !member {
+		if _, member := snapshot.chats[mark.ChatID]; !member || seenMarks[mark] {
 			continue
 		}
-		wantedMarks[mark] = true
-		markChatIDs[mark.ChatID] = true
-		markUserIDs[mark.UserID] = true
+		seenMarks[mark] = true
+		pairs.ChatIds = append(pairs.ChatIds, mark.ChatID)
+		pairs.UserIds = append(pairs.UserIds, mark.UserID)
 	}
-	if len(wantedMarks) > 0 {
-		markRows, err := qtx.ChatMarkedParticipantsByChatUsers(ctx, db.ChatMarkedParticipantsByChatUsersParams{
-			ChatIds: boolKeys(markChatIDs),
-			UserIds: boolKeys(markUserIDs),
-		})
+	if len(pairs.ChatIds) > 0 {
+		markRows, err := qtx.ChatMarkedParticipantsByChatUsers(ctx, pairs)
 		if err != nil {
 			return ChatListInfoSnapshot{}, fmt.Errorf("select marked chat participants: %w", err)
 		}
 		for _, row := range markRows {
-			key := ChatUserRef{ChatID: row.ChatID, UserID: row.UserID}
-			if !wantedMarks[key] {
-				continue
-			}
-			snapshot.marked[key] = Participant{
+			snapshot.marked[ChatUserRef{ChatID: row.ChatID, UserID: row.UserID}] = Participant{
 				UserID: row.UserID, InviterID: row.InviterID, Date: row.Date.Time, Admin: row.IsAdmin,
 			}
 		}

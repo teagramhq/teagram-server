@@ -323,14 +323,19 @@ func (q *Queries) ChatByIDForUpdate(ctx context.Context, id int64) (Chat, error)
 }
 
 const chatMarkedParticipantsByChatUsers = `-- name: ChatMarkedParticipantsByChatUsers :many
-SELECT * FROM chat_participants
-WHERE chat_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)))
-  AND user_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
-ORDER BY chat_id, user_id;
-
-
-
-
+WITH chat_ids AS (
+    SELECT key AS pos, CAST(value AS INTEGER) AS chat_id FROM json_each(?1)
+), user_ids AS (
+    SELECT key AS pos, CAST(value AS INTEGER) AS user_id FROM json_each(?2)
+), pairs AS (
+    SELECT chat_ids.chat_id, user_ids.user_id
+    FROM chat_ids
+    JOIN user_ids ON user_ids.pos = chat_ids.pos
+)
+SELECT p.chat_id, p.user_id, p.inviter_id, p.date, p.is_admin
+FROM pairs
+JOIN chat_participants p ON p.chat_id = pairs.chat_id AND p.user_id = pairs.user_id
+ORDER BY p.chat_id, p.user_id;
 `
 
 type ChatMarkedParticipantsByChatUsersParams struct {
@@ -338,11 +343,9 @@ type ChatMarkedParticipantsByChatUsersParams struct {
 	UserIds []int64
 }
 
-// ChatMarkedParticipantsByChatUsers reads the member rows of the listed users in
-// the listed chats, for a caller that renders only those rows. Every returned
-// row is in a listed chat and names a listed user, so a roster is never read
-// whole. A pair of listed user and chat that was not asked for can still match,
-// so the caller keeps only the pairs it named.
+// ChatMarkedParticipantsByChatUsers reads the member rows of the pairs named by
+// position: chat_ids[i] with user_ids[i]. Each pair is one primary-key lookup,
+// so no roster and no unrequested pair is read.
 func (q *Queries) ChatMarkedParticipantsByChatUsers(ctx context.Context, arg ChatMarkedParticipantsByChatUsersParams) ([]ChatParticipant, error) {
 	rows, err := q.db.QueryContext(ctx, chatMarkedParticipantsByChatUsers, arg.ChatIds, arg.UserIds)
 	if err != nil {
@@ -375,8 +378,6 @@ FROM chat_participants
 WHERE chat_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)))
 GROUP BY chat_id
 ORDER BY chat_id;
-
-
 
 
 

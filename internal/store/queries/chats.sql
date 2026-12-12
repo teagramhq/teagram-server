@@ -373,16 +373,18 @@ WHERE chat_id = ANY(sqlc.arg(chat_ids)::bigint[])
 GROUP BY chat_id
 ORDER BY chat_id;
 
--- ChatMarkedParticipantsByChatUsers reads the member rows of the listed users in
--- the listed chats, for a caller that renders only those rows. Every returned
--- row is in a listed chat and names a listed user, so a roster is never read
--- whole. A pair of listed user and chat that was not asked for can still match,
--- so the caller keeps only the pairs it named.
+-- ChatMarkedParticipantsByChatUsers reads the member rows of the pairs named by
+-- position: chat_ids[i] with user_ids[i]. Each pair is one primary-key lookup,
+-- so no roster and no unrequested pair is read.
 -- name: ChatMarkedParticipantsByChatUsers :many
-SELECT * FROM chat_participants
-WHERE chat_id = ANY(sqlc.arg(chat_ids)::bigint[])
-  AND user_id = ANY(sqlc.arg(user_ids)::bigint[])
-ORDER BY chat_id, user_id;
+WITH pairs AS (
+    SELECT chat_ids.chat_id, user_ids.user_id
+    FROM unnest(sqlc.arg(chat_ids)::bigint[]) WITH ORDINALITY AS chat_ids(chat_id, ord)
+    JOIN unnest(sqlc.arg(user_ids)::bigint[]) WITH ORDINALITY AS user_ids(user_id, ord) USING (ord)
+)
+SELECT p.* FROM pairs
+JOIN chat_participants p ON p.chat_id = pairs.chat_id AND p.user_id = pairs.user_id
+ORDER BY p.chat_id, p.user_id;
 
 -- SetChatPinnedMessage sets or clears the pinned message id on a chat.
 -- The pinned_message_id stores the creator-owned copy's local_id; fanout_id
