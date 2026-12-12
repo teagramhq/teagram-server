@@ -438,6 +438,31 @@ func TestBindTempAuthKeyRejectsSecondBindWithAlreadyBound(t *testing.T) {
 	}
 }
 
+func TestBindTempAuthKeyRejectsSecondBindOnProvisionalSessionWithAlreadyBound(t *testing.T) {
+	f := newBindFixture(t)
+	ctx := context.Background()
+	provisional, err := f.store.CreateUsernameUser(ctx, "bindprovisional", "Pat", "Doe")
+	if err != nil {
+		t.Fatalf("create username-mode user: %v", err)
+	}
+	if err := f.store.BindAuthKeyUser(ctx, f.perm.IntID(), provisional.ID); err != nil {
+		t.Fatalf("rebind permanent key to provisional user: %v", err)
+	}
+	server := bindTestServer(t, f.store)
+	firstID := newMsgID()
+	secondID := firstID + 4<<20
+
+	replies := serveBindFrames(t, server, [][]byte{
+		unhandledGatedServeClientFrame(t, f.temp, firstID, f.validParts(firstID).request(t, f.perm)),
+		unhandledGatedServeClientFrame(t, f.temp, secondID, f.validParts(secondID).request(t, f.perm)),
+	}, f.temp)
+	requireBindAccepted(t, replies, firstID)
+	code, message, ok := rpcErrorOf(t, replies, secondID)
+	if !ok || code != 400 || message != "TEMP_AUTH_KEY_ALREADY_BOUND" {
+		t.Fatalf("second bind on a provisional session = %d %q (received=%v), want 400 TEMP_AUTH_KEY_ALREADY_BOUND", code, message, ok)
+	}
+}
+
 // containerEntry is one message carried inside a msg_container frame.
 type containerEntry struct {
 	msgID int64

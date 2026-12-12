@@ -121,7 +121,7 @@ func revokingReply(c *mtproto.Conn, req *mtproto.Request, call int) error {
 func TestResentRequestIsAnsweredFromFirstExecution(t *testing.T) {
 	t.Parallel()
 	key := rebindTestKey()
-	keys := &bindingKeyStore{key: key, users: []int64{7, 0}}
+	keys := &bindingKeyStore{key: key, users: []int64{7, 7, 0}}
 	h := &countingHandler{reply: revokingReply}
 
 	const msgID = 1 << 32

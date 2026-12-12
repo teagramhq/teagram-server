@@ -23,8 +23,10 @@ func TestStaleSocketCannotRefreshAuthorizationAfterRebind(t *testing.T) {
 
 	key := authorizationRebindTestKey()
 	store := &authorizationRebindKeyStore{
-		key:   key,
-		users: []int64{7, 9},
+		key: key,
+		// Lookups in order: the first frame's own lookup, the registration
+		// re-read under A before the rebind, then the stale socket's next frame.
+		users: []int64{7, 7, 9},
 		owner: 7,
 		metadata: AuthorizationMetadata{
 			DeviceModel: "User A device", Platform: "a-platform", SystemVersion: "A OS",
@@ -306,3 +308,66 @@ func authorizationRebindTestKey() crypto.AuthKey {
 var _ AuthKeyMetadataToucher = (*authorizationRebindKeyStore)(nil)
 var _ transport.Conn = (*authorizationFrameConn)(nil)
 var _ clock.Clock = (*advancingAuthorizationClock)(nil)
+
+// fixedAuthorizationClock never advances, so every touch after the first falls
+// inside the last-seen throttle window.
+type fixedAuthorizationClock struct {
+	now time.Time
+}
+
+func (c *fixedAuthorizationClock) Now() time.Time { return c.now }
+
+func (*fixedAuthorizationClock) Timer(d time.Duration) clock.Timer {
+	return clock.System.Timer(d)
+}
+
+func (*fixedAuthorizationClock) Ticker(d time.Duration) clock.Ticker {
+	return clock.System.Ticker(d)
+}
+
+var _ clock.Clock = (*fixedAuthorizationClock)(nil)
+
+func TestInitConnectionAfterBindPersistsDeviceDetailsInsideThrottle(t *testing.T) {
+	t.Parallel()
+
+	key := authorizationRebindTestKey()
+	store := &authorizationRebindKeyStore{
+		key:   key,
+		users: []int64{0, 7, 7},
+	}
+	bound := false
+	handler := UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+		if !bound {
+			// The first frame is an unbound key's bind. Its refresh reads A and
+			// it must not spend the socket's throttle window on a zero owner.
+			store.owner = 7
+			c.RecordAuthorizationBinding(7)
+			bound = true
+		}
+		return c.SendResult(req, &tg.BoolTrue{})
+	}))
+	server := New(exchange.PrivateKey{}, 2, store, handler, nil)
+	server.clock = &fixedAuthorizationClock{now: time.Unix(1_700_000_000, 0)}
+
+	frames := [][]byte{
+		authorizationFrame(t, key, 42, 1<<32, &mt.PingRequest{PingID: 1}),
+		authorizationFrame(t, key, 42, 2<<32, &tg.InitConnectionRequest{
+			APIID: 1, DeviceModel: "User A device", SystemVersion: "A OS", AppVersion: "1.0",
+			LangPack: "a-platform", Query: &mt.PingRequest{PingID: 2},
+		}),
+	}
+	conn := &authorizationFrameConn{frames: frames}
+	err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("serveConn error = %v, want scripted EOF", err)
+	}
+	if got, want := store.metadata, (AuthorizationMetadata{
+		DeviceModel: "User A device", Platform: "a-platform", SystemVersion: "A OS",
+		APIID: 1, AppVersion: "1.0",
+	}); got != want {
+		t.Fatalf("authorization metadata after initConnection on the bound socket = %+v, want %+v", got, want)
+	}
+	if store.metadataTouches != 1 {
+		t.Fatalf("metadata touches = %d, want one for the initConnection frame", store.metadataTouches)
+	}
+}

@@ -1749,6 +1749,9 @@ func (u *Updater) DeliverEncryptedMsg(ctx context.Context, recipientID int64, qt
 // ignored: closing every conn of the user instead would turn one forged NOTIFY
 // line into a whole-account disconnect.
 func (u *Updater) Evict(_ context.Context, userID, authKeyID int64) {
+	// Noted before the scan: a socket still being registered for this user is
+	// refused, since the scan cannot see it until it is in the bucket.
+	u.registry.NoteEviction(userID)
 	for _, c := range u.registry.Conns(userID) {
 		if c.AuthKeyID() != authKeyID {
 			continue

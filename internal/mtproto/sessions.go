@@ -19,6 +19,7 @@ type SessionRegistry struct {
 	layerCountsMu      sync.RWMutex
 	mu                 sync.Mutex
 	m                  map[int64][]*Conn
+	registering        map[int64]*registrationWatch
 	limitedUserConns   map[int64]int
 	onStatusChange     func(context.Context, int64, bool)
 	statusChangeTails  map[int64]*StatusChange
@@ -299,6 +300,59 @@ func (r *SessionRegistry) Add(userID int64, c *Conn) bool {
 // application locks.
 func (r *SessionRegistry) AddWithStatus(userID int64, c *Conn) (bool, *StatusChange) {
 	return r.add(userID, c, true)
+}
+
+// registrationWatch counts one user's sockets between reading their key and
+// entering the bucket, and records whether an eviction for that user landed
+// while any of them were watched.
+type registrationWatch struct {
+	pending int
+	evicted bool
+}
+
+// beginRegistration starts watching for evictions of userID. It runs before the
+// key is read for a registration, so an eviction that lands after the read is
+// still seen even though the socket is not in the bucket yet.
+func (r *SessionRegistry) beginRegistration(userID int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.registering == nil {
+		r.registering = make(map[int64]*registrationWatch)
+	}
+	w := r.registering[userID]
+	if w == nil {
+		w = &registrationWatch{}
+		r.registering[userID] = w
+	}
+	w.pending++
+}
+
+// endRegistration stops watching userID and reports whether an eviction for it
+// landed while the watch was open.
+func (r *SessionRegistry) endRegistration(userID int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w := r.registering[userID]
+	if w == nil {
+		return false
+	}
+	evicted := w.evicted
+	w.pending--
+	if w.pending == 0 {
+		delete(r.registering, userID)
+	}
+	return evicted
+}
+
+// NoteEviction records an eviction for userID. A socket being registered for
+// that user is refused: the eviction may have reached the registry before the
+// socket was in its bucket, where it could not close the socket.
+func (r *SessionRegistry) NoteEviction(userID int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if w := r.registering[userID]; w != nil {
+		w.evicted = true
+	}
 }
 
 func (r *SessionRegistry) add(userID int64, c *Conn, trackStatus bool) (bool, *StatusChange) {

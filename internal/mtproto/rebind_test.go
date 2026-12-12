@@ -108,18 +108,18 @@ func TestServeConnResyncsRegistryWithKeyBinding(t *testing.T) {
 	}{
 		{
 			name:  "first login registers once the key binds",
-			users: []int64{0, 7},
-			want:  [][]int64{{}, {}, {7}},
+			users: []int64{0, 7, 7},
+			want:  [][]int64{{}, {}, {7}, {7}},
 		},
 		{
 			name:  "rebind moves the conn to the new user",
-			users: []int64{7, 9},
-			want:  [][]int64{{}, {7}, {9}},
+			users: []int64{7, 7, 9},
+			want:  [][]int64{{}, {7}, {9}, {9}},
 		},
 		{
 			name:  "unbind leaves the conn in no bucket",
-			users: []int64{7, 0},
-			want:  [][]int64{{}, {7}, {}},
+			users: []int64{7, 7, 0},
+			want:  [][]int64{{}, {7}, {}, {}},
 		},
 		{
 			name:  "an unchanged binding does not register twice",

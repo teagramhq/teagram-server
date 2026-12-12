@@ -911,8 +911,11 @@ func (h *handlers) recordRateLimitDenial(surface string) {
 // provisionalAllowList holds the method IDs that a provisional session may call.
 // A provisional session is a username-mode account with no verifier: it can
 // read its dialogs and server configuration, set its password, check password
-// state, or log out.
+// state, or log out. auth.bindTempAuthKey passes the gate so its handler can
+// answer a second bind with TEMP_AUTH_KEY_ALREADY_BOUND; the handler itself
+// verifies the bind and grants nothing to a session it does not validate.
 var provisionalAllowList = map[uint32]bool{
+	tg.AuthBindTempAuthKeyRequestTypeID:           true,
 	tg.HelpGetConfigRequestTypeID:                 true,
 	tg.HelpGetAppConfigRequestTypeID:              true,
 	tg.HelpGetNearestDCRequestTypeID:              true,
