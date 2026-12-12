@@ -2088,6 +2088,8 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			// The key moved to another binding after this frame's lookup. The
 			// socket stays open unregistered, and its next frame resolves the new
 			// binding and registers it, as after any rebind.
+			attrs := connectionIDLogAttrs(closeDiagnostics)
+			s.log.Info("connection kept unregistered: auth key binding moved before registration", attrs...)
 		case err != nil:
 			return errors.Join(errAuthKeyLookupFailure, err)
 		case !registered:
