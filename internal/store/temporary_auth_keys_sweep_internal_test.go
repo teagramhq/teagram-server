@@ -10,9 +10,11 @@ import (
 
 func expireTemporaryAuthKeyForSweep(t *testing.T, ctx context.Context, s *Store, id int64) {
 	t.Helper()
-	if _, err := s.rawDB().Exec(ctx,
-		`UPDATE temporary_auth_keys SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, id,
-	); err != nil {
+	query := `UPDATE temporary_auth_keys SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`
+	if s.isSQLite() {
+		query = `UPDATE temporary_auth_keys SET expires_at = 0 WHERE id = $1`
+	}
+	if _, err := s.rawDB().Exec(ctx, query, id); err != nil {
 		t.Fatalf("expire temporary key %d: %v", id, err)
 	}
 }
@@ -27,7 +29,6 @@ func countTemporaryAuthKeysForSweep(t *testing.T, ctx context.Context, s *Store,
 }
 
 func TestSweepExpiredTemporaryAuthKeysDeletesOnlyExpiredTemporaryRows(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL clock timestamps and raw PostgreSQL store queries")
 	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
@@ -98,7 +99,6 @@ func TestSweepExpiredTemporaryAuthKeysDeletesOnlyExpiredTemporaryRows(t *testing
 }
 
 func TestSweepExpiredTemporaryAuthKeysClearsEveryBatchInOnePass(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL clock timestamps and raw PostgreSQL store queries")
 	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
@@ -140,7 +140,6 @@ func TestSweepExpiredTemporaryAuthKeysClearsEveryBatchInOnePass(t *testing.T) {
 }
 
 func TestSweepExpiredTemporaryAuthKeysRejectsInvalidBatchAndClosedStore(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL clock timestamps and raw PostgreSQL store queries")
 	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
