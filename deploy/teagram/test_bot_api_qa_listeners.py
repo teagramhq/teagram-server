@@ -179,6 +179,11 @@ class ListenerInspectionTests(unittest.TestCase):
                 self.write_state(pid, state)
                 with self.deny_fd_scan(pid):
                     self.assertTrue(self.inspect())
+        with self.subTest(state="vanished"):
+            self.add_process(53, "tailscaled", 1002)
+            (self.proc / "53" / "stat").unlink()
+            with self.deny_fd_scan(53):
+                self.assertTrue(self.inspect())
 
     def test_skips_unreadable_descriptor_and_comm_of_exiting_pid(self):
         self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
@@ -249,7 +254,6 @@ class ListenerInspectionTests(unittest.TestCase):
         self.add_process(50, "tailscaled", 1002)
         self.add_process(51, "tailscaled", 1002)
         self.write_state(51, "Z", "tailscaled", threads=2)
-        (self.proc / "51" / "task" / "52").mkdir(parents=True)
         with self.deny_fd_scan(51):
             status, stderr = self.inspect_cli()
 
