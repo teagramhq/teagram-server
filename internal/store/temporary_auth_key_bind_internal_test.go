@@ -90,9 +90,13 @@ func TestBindTemporaryAuthKeyIsOneConditionalWrite(t *testing.T) {
 	if bound, err := s.BindTemporaryAuthKey(ctx, shortLivedID, permanentID, later); err != nil || !bound {
 		t.Fatalf("bind of a one-second key with a later expiry: bound=%v err=%v", bound, err)
 	}
+	// Read back before the one-second lifetime can lapse: the bind must not
+	// extend it to the requested expiry.
+	assertTemporaryRemainingAtMost(ctx, t, s, shortLivedID, 3*time.Second)
 	if bound, err := s.BindTemporaryAuthKey(ctx, otherTemporaryID, permanentID, soon); err != nil || !bound {
 		t.Fatalf("bind with an earlier expiry: bound=%v err=%v", bound, err)
 	}
+	assertTemporaryRemainingAtMost(ctx, t, s, otherTemporaryID, 4*time.Second)
 
 	past := now.Add(-time.Minute).Unix()
 	if bound, err := s.BindTemporaryAuthKey(ctx, otherTemporaryID+1, permanentID, later); err != nil || bound {
@@ -102,31 +106,20 @@ func TestBindTemporaryAuthKeyIsOneConditionalWrite(t *testing.T) {
 		t.Fatalf("bind with expires_at in the past: bound=%v err=%v, want no write", bound, err)
 	}
 
-	// The row checks read expires_at with PostgreSQL interval arithmetic. SQLite
-	// stores integer seconds, so they run on PostgreSQL only, and the bind
-	// behaviour above runs on both dialects.
-	if s.isSQLite() {
-		return
+}
+
+// assertTemporaryRemainingAtMost resolves a bound temporary key through
+// FrameAuthKeyByID, which both dialects answer, and fails if the key keeps
+// answering for longer than limit. A bind that extends a key past its stored
+// expiry shows up here as a remaining lifetime near the requested one.
+func assertTemporaryRemainingAtMost(ctx context.Context, t *testing.T, s *Store, id int64, limit time.Duration) {
+	t.Helper()
+	resolved, ok, err := s.FrameAuthKeyByID(ctx, id, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("resolve bound temporary key %d: ok=%v err=%v", id, ok, err)
 	}
-	// Each bind is capped at the stored expiry, never the requested one. The
-	// rows are read back, so no wait is needed.
-	var earlyExpiresAt time.Time
-	if err := s.rawDB().QueryRow(ctx,
-		`SELECT expires_at FROM temporary_auth_keys WHERE id = $1`, otherTemporaryID,
-	).Scan(&earlyExpiresAt); err != nil {
-		t.Fatalf("read capped expiry: %v", err)
-	}
-	if earlyExpiresAt.Unix() != soon {
-		t.Fatalf("bound expiry = %d, want the earlier requested expiry %d", earlyExpiresAt.Unix(), soon)
-	}
-	var shortLifetimeMicros int64
-	if err := s.rawDB().QueryRow(ctx,
-		`SELECT (EXTRACT(EPOCH FROM (expires_at - created_at)) * 1000000)::bigint FROM temporary_auth_keys WHERE id = $1`, shortLivedID,
-	).Scan(&shortLifetimeMicros); err != nil {
-		t.Fatalf("read capped lifetime: %v", err)
-	}
-	if shortLifetimeMicros > time.Second.Microseconds() {
-		t.Fatalf("short-lived key lifetime after bind = %dµs, want at most %dµs", shortLifetimeMicros, time.Second.Microseconds())
+	if resolved.TemporaryRemaining > limit {
+		t.Fatalf("bound temporary key %d remains %v, want at most %v: the bind extended its stored expiry", id, resolved.TemporaryRemaining, limit)
 	}
 }
 
