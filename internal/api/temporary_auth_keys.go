@@ -81,17 +81,19 @@ func (h *handlers) handleBindTempAuthKey(c *mtproto.Conn, r *mtproto.Request) (b
 	if r.KeyKind != mtproto.AuthKeyTemporaryUnbound && r.KeyKind != mtproto.AuthKeyTemporaryBound {
 		return nil, errEncryptedMessageInvalid
 	}
+	tempID := c.CipherAuthKeyID()
 	var req tg.AuthBindTempAuthKeyRequest
 	if err := req.Decode(r.BodyBuffer()); err != nil {
+		h.logBindRefused(tempID, "malformed request")
 		return nil, errEncryptedMessageInvalid
 	}
-	tempID := c.CipherAuthKeyID()
 	permValue, found, err := h.store.PermanentAuthKey(r.Ctx, req.PermAuthKeyID)
 	if err != nil {
 		h.log.Error("bind temporary auth key: load permanent key", "err", err)
 		return nil, errInternal
 	}
 	if !found {
+		h.logBindRefused(tempID, "permanent key missing")
 		return nil, errEncryptedMessageInvalid
 	}
 	var permKey crypto.Key
@@ -105,6 +107,7 @@ func (h *handlers) handleBindTempAuthKey(c *mtproto.Conn, r *mtproto.Request) (b
 		ExpiresAt:     req.ExpiresAt,
 	}
 	if err := mtproto.VerifyTempAuthKeyBind(permKey.WithID(), req.EncryptedMessage, want); err != nil {
+		h.logBindRefused(tempID, "encrypted bind failed verification")
 		return nil, errEncryptedMessageInvalid
 	}
 	bound, err := h.store.BindTemporaryAuthKey(r.Ctx, tempID, req.PermAuthKeyID, int64(req.ExpiresAt))
@@ -130,6 +133,12 @@ func (h *handlers) handleBindTempAuthKey(c *mtproto.Conn, r *mtproto.Request) (b
 	if exists {
 		reason = "temporary key expired before the bind"
 	}
-	h.log.Info("bind temporary auth key: refused, nothing bound", "temp_auth_key_id", tempID, "reason", reason)
+	h.logBindRefused(tempID, reason)
 	return nil, errEncryptedMessageInvalid
+}
+
+// logBindRefused records why a bind bound nothing. It carries the temporary
+// key's ID and a fixed reason, never the decrypted inner or any key bytes.
+func (h *handlers) logBindRefused(tempID int64, reason string) {
+	h.log.Info("bind temporary auth key: refused, nothing bound", "temp_auth_key_id", tempID, "reason", reason)
 }

@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,9 +43,15 @@ type bindFixture struct {
 
 func newBindFixture(t *testing.T) bindFixture {
 	t.Helper()
+	return newBindFixtureWithOptions(t)
+}
+
+func newBindFixtureWithOptions(t *testing.T, options ...store.Option) bindFixture {
+	t.Helper()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
-	st, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithoutBlobStore())
+	options = append([]store.Option{store.WithoutBlobStore()}, options...)
+	st, err := store.Open(ctx, dsn, pgtest.EncKey(), options...)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -90,11 +98,16 @@ func bindTestServer(t *testing.T, st *store.Store) *mtproto.Server {
 
 func bindTestServerWithRateLimits(t *testing.T, st *store.Store, limits config.RateLimitsConfig) *mtproto.Server {
 	t.Helper()
+	return bindTestServerWithLogger(t, st, limits, slog.New(slog.DiscardHandler))
+}
+
+func bindTestServerWithLogger(t *testing.T, st *store.Store, limits config.RateLimitsConfig, logger *slog.Logger) *mtproto.Server {
+	t.Helper()
 	blobs, err := blob.NewLocal(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := api.New(st, 2, api.DefaultConfig(2, "127.0.0.1", 0), slog.New(slog.DiscardHandler), false, 100<<20, blobs, 2<<30, pgtest.PeerDeriver(), pgtest.PhotoDeriver(), limits, config.RegistrationClosed)
+	handler := api.New(st, 2, api.DefaultConfig(2, "127.0.0.1", 0), logger, false, 100<<20, blobs, 2<<30, pgtest.PeerDeriver(), pgtest.PhotoDeriver(), limits, config.RegistrationClosed)
 	return mtproto.New(exchange.PrivateKey{}, 2, mtproto.NewPgAuthKeyStore(st), handler, nil)
 }
 
@@ -192,6 +205,71 @@ func requireBindRejected(t *testing.T, f bindFixture, key crypto.AuthKey, bind *
 	}
 	if _, bound, err := f.store.TemporaryAuthKeyBound(context.Background(), key.IntID()); err != nil || bound {
 		t.Fatalf("rejected bind left the key it arrived on bound=%v err=%v", bound, err)
+	}
+}
+
+// bindRequestIDOnly encodes the auth.bindTempAuthKey constructor ID with no
+// fields, so the handler cannot decode it.
+type bindRequestIDOnly struct{}
+
+func (bindRequestIDOnly) Encode(b *bin.Buffer) error {
+	b.PutID(tg.AuthBindTempAuthKeyRequestTypeID)
+	return nil
+}
+
+// TestBindTempAuthKeyLogsEveryRefusalWithoutKeyMaterial refuses a bind for each
+// reason that binds nothing, and checks that each refusal logs its reason at
+// Info without writing the permanent key's bytes to the log.
+func TestBindTempAuthKeyLogsEveryRefusalWithoutKeyMaterial(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+		frame  func(t *testing.T, f bindFixture, msgID int64) []byte
+	}{
+		{"malformed request", "malformed request", func(t *testing.T, f bindFixture, msgID int64) []byte {
+			t.Helper()
+			return unhandledGatedServeClientFrame(t, f.temp, msgID, bindRequestIDOnly{})
+		}},
+		{"permanent key missing", "permanent key missing", func(t *testing.T, f bindFixture, msgID int64) []byte {
+			t.Helper()
+			unknown := randomBindKey(t)
+			return unhandledGatedServeClientFrame(t, f.temp, msgID, f.validParts(msgID).request(t, unknown))
+		}},
+		{"failed verification", "encrypted bind failed verification", func(t *testing.T, f bindFixture, msgID int64) []byte {
+			t.Helper()
+			bind := f.validParts(msgID).request(t, f.perm)
+			bind.EncryptedMessage[8] ^= 0x01
+			return unhandledGatedServeClientFrame(t, f.temp, msgID, bind)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBindFixture(t)
+			msgID := newMsgID()
+			var logs strings.Builder
+			server := bindTestServerWithLogger(t, f.store, config.RateLimitsConfig{}, slog.New(slog.NewTextHandler(&logs, nil)))
+			replies := serveBindFrames(t, server, [][]byte{tc.frame(t, f, msgID)}, f.temp)
+
+			code, message, ok := rpcErrorOf(t, replies, msgID)
+			if !ok || code != 400 || message != "ENCRYPTED_MESSAGE_INVALID" {
+				t.Fatalf("bind = %d %q (received=%v), want 400 ENCRYPTED_MESSAGE_INVALID", code, message, ok)
+			}
+			var refusal string
+			for line := range strings.SplitSeq(logs.String(), "\n") {
+				if strings.Contains(line, "bind temporary auth key: refused") {
+					refusal = line
+				}
+			}
+			if refusal == "" {
+				t.Fatalf("refused bind logged no refusal line; log:\n%s", logs.String())
+			}
+			if !strings.Contains(refusal, "level=INFO") || !strings.Contains(refusal, `reason="`+tc.reason+`"`) {
+				t.Fatalf("refusal line = %q, want Info with reason %q", refusal, tc.reason)
+			}
+			if strings.Contains(logs.String(), hex.EncodeToString(f.perm.Value[:])) {
+				t.Fatalf("refused bind wrote the permanent key's bytes to the log:\n%s", logs.String())
+			}
+		})
 	}
 }
 

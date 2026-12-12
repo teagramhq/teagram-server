@@ -403,6 +403,67 @@ func TestBoundTempKeyResolvesPendingLoginOfPermanentKey(t *testing.T) {
 	}
 }
 
+// TestBoundTempKeyAuthorizationsAndMetadataUsePermanentKey binds a temporary
+// key, then checks that account.getAuthorizations over it lists one entry, the
+// permanent key's, and that initConnection over the bound key writes its device
+// metadata to the permanent key's row and to no row of the temporary key.
+func TestBoundTempKeyAuthorizationsAndMetadataUsePermanentKey(t *testing.T) {
+	f := newBindFixtureWithOptions(t, store.WithSessionDeviceLabels(true))
+	bindID := newMsgID()
+	authsID := bindID + 4<<20
+	replies := serveBindFrames(t, bindTestServer(t, f.store), [][]byte{
+		unhandledGatedServeClientFrame(t, f.temp, bindID, f.validParts(bindID).request(t, f.perm)),
+		unhandledGatedServeClientFrame(t, f.temp, authsID, &tg.AccountGetAuthorizationsRequest{}),
+	}, f.temp)
+	requireBindAccepted(t, replies, bindID)
+	result := unhandledGatedServeResult(replies, authsID)
+	if result == nil {
+		t.Fatal("account.getAuthorizations over the bound key did not receive an RPC result")
+	}
+	var auths tg.AccountAuthorizations
+	if err := auths.Decode(&bin.Buffer{Buf: result.Result}); err != nil {
+		t.Fatalf("decode authorizations: %v", err)
+	}
+	if len(auths.Authorizations) != 1 {
+		t.Fatalf("authorizations over the bound key = %d entries, want one for the permanent key", len(auths.Authorizations))
+	}
+	if got := auths.Authorizations[0]; got.Hash != f.perm.IntID() || !got.Current {
+		t.Fatalf("authorization over the bound key = hash %d current %v, want the permanent key %d as current", got.Hash, got.Current, f.perm.IntID())
+	}
+
+	initID := bindID + 8<<20
+	initReplies := serveBindFrames(t, bindTestServer(t, f.store), [][]byte{
+		unhandledGatedServeClientFrame(t, f.temp, initID, &tg.InitConnectionRequest{
+			APIID: 2, DeviceModel: "Bound device", SystemVersion: "bound OS", AppVersion: "2.0",
+			SystemLangCode: "en", LangPack: "bound-platform",
+			Query: &tg.HelpGetConfigRequest{},
+		}),
+	}, f.temp)
+	if unhandledGatedServeResult(initReplies, initID) == nil {
+		t.Fatal("initConnection over the bound key did not receive an RPC result")
+	}
+
+	ctx := context.Background()
+	sessions, err := f.store.AuthKeysByUser(ctx, f.userID)
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("load sessions after initConnection: sessions=%d err=%v", len(sessions), err)
+	}
+	perm := sessions[0]
+	if perm.ID != f.perm.IntID() {
+		t.Fatalf("session row id = %d, want the permanent key %d", perm.ID, f.perm.IntID())
+	}
+	if perm.DeviceModel != "Bound device" || perm.Platform != "bound-platform" || perm.APIID != 2 || perm.AppVersion != "2.0" {
+		t.Fatalf("permanent key metadata = %q %q api %d %q, want the initConnection fields", perm.DeviceModel, perm.Platform, perm.APIID, perm.AppVersion)
+	}
+	var tempRows int
+	if err := lookupPool(t, f.dsn).QueryRow(ctx, `SELECT count(*) FROM auth_keys WHERE id = $1`, f.temp.IntID()).Scan(&tempRows); err != nil {
+		t.Fatalf("count temporary key rows: %v", err)
+	}
+	if tempRows != 0 {
+		t.Fatalf("temporary key has %d auth_keys rows, want none: its metadata belongs to the permanent key", tempRows)
+	}
+}
+
 // setPassword gives the fixture user a password, so account.getPassword issues
 // an SRP challenge and auth.checkPassword reaches its proof budget.
 func (f bindFixture) setPassword(t *testing.T) {
