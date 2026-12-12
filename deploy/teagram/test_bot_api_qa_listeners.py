@@ -50,9 +50,38 @@ class ListenerInspectionTests(unittest.TestCase):
     def add_process(self, pid: int, command: str, *inodes: int):
         process = self.proc / str(pid)
         (process / "fd").mkdir(parents=True)
-        (process / "comm").write_text(command + "\n")
+        (process / "comm").write_bytes(command.encode("utf-8") + b"\n")
+        self.write_state(pid, "S", command)
         for index, inode in enumerate(inodes):
             os.symlink(f"socket:[{inode}]", process / "fd" / str(index))
+
+    def write_state(self, pid: int, state: str, command: str = "proc", threads: int = 1):
+        process = self.proc / str(pid)
+        process.mkdir(parents=True, exist_ok=True)
+        # Fields 3 (state) and 20 (num_threads) are the ones the check reads; the rest is placeholder.
+        fields = f"{state} 1 {pid} {pid} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 {threads} 0 0"
+        (process / "stat").write_bytes(f"{pid} ({command}) {fields}\n".encode("utf-8"))
+
+    def deny_fd_scan(self, pid: int):
+        fd_path = self.proc / str(pid) / "fd"
+        original_scandir = LISTENERS.os.scandir
+
+        def scandir_denied(path, *args, **kwargs):
+            if Path(path) == fd_path:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return original_scandir(path, *args, **kwargs)
+
+        return patch.object(LISTENERS.os, "scandir", side_effect=scandir_denied, autospec=True)
+
+    def deny_access(self, owner, method, denied_path):
+        original = getattr(owner, method)
+
+        def raise_eacces(path, *args, **kwargs):
+            if Path(path) == denied_path:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return original(path, *args, **kwargs)
+
+        return patch.object(owner, method, side_effect=raise_eacces, autospec=True)
 
     def inspect(self):
         return LISTENERS.inspect_listeners(self.proc, "100.64.1.1", "fd7a:115c:a1e0::1")
@@ -89,7 +118,7 @@ class ListenerInspectionTests(unittest.TestCase):
         failures = (
             ("fd scan", LISTENERS.os, "scandir", process / "fd"),
             ("fd readlink", LISTENERS.os, "readlink", process / "fd" / "0"),
-            ("comm read", Path, "read_text", process / "comm"),
+            ("comm read", Path, "read_bytes", process / "comm"),
         )
 
         for stage, owner, method, failed_path in failures:
@@ -141,10 +170,151 @@ class ListenerInspectionTests(unittest.TestCase):
         with patch.object(LISTENERS.os, "scandir", side_effect=scandir_with_exit, autospec=True):
             self.assertTrue(self.inspect())
 
+    def test_skips_unreadable_fd_of_exiting_pid(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        for pid, state in ((51, "Z"), (52, "X")):
+            with self.subTest(state=state):
+                self.add_process(pid, "tailscaled", 1002)
+                self.write_state(pid, state)
+                with self.deny_fd_scan(pid):
+                    self.assertTrue(self.inspect())
+        with self.subTest(state="vanished"):
+            self.add_process(53, "tailscaled", 1002)
+            (self.proc / "53" / "stat").unlink()
+            with self.deny_fd_scan(53):
+                self.assertTrue(self.inspect())
+
+    def test_skips_unreadable_descriptor_and_comm_of_exiting_pid(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        self.write_state(51, "Z")
+        process = self.proc / "51"
+        for stage, owner, method, denied_path in (
+            ("fd readlink", LISTENERS.os, "readlink", process / "fd" / "0"),
+            ("comm read", Path, "read_bytes", process / "comm"),
+        ):
+            with self.subTest(stage=stage):
+                with self.deny_access(owner, method, denied_path):
+                    self.assertTrue(self.inspect())
+
+    def test_fails_on_unreadable_descriptor_or_comm_of_live_pid_naming_the_pid(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        process = self.proc / "51"
+        for stage, owner, method, denied_path in (
+            ("fd readlink", LISTENERS.os, "readlink", process / "fd" / "0"),
+            ("comm read", Path, "read_bytes", process / "comm"),
+        ):
+            with self.subTest(stage=stage):
+                with self.deny_access(owner, method, denied_path):
+                    status, stderr = self.inspect_cli()
+
+                self.assertEqual(1, status)
+                self.assertIn("cannot inspect live process 51", stderr)
+                self.assertIn("Permission denied", stderr)
+                self.assertNotIn("Traceback", stderr)
+
+    def test_fails_on_unreadable_fd_of_live_pid_naming_the_pid(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        with self.deny_fd_scan(51):
+            status, stderr = self.inspect_cli()
+
+        self.assertEqual(1, status)
+        self.assertIn("cannot inspect live process 51", stderr)
+        self.assertIn("Permission denied", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_skips_unreadable_fd_of_zombie_with_non_ascii_name(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "prögram-ü", 1002)
+        self.write_state(51, "Z", "prögram-ü", threads=1)
+        with self.deny_fd_scan(51):
+            self.assertTrue(self.inspect())
+
+    def test_fails_on_unreadable_fd_of_live_pid_with_non_ascii_name_naming_the_pid(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "prögram-ü", 1002)
+        with self.deny_fd_scan(51):
+            status, stderr = self.inspect_cli()
+
+        self.assertEqual(1, status)
+        self.assertIn("cannot inspect live process 51", stderr)
+        self.assertIn("Permission denied", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_fails_on_unreadable_fd_of_zombie_leader_with_surviving_thread(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        self.write_state(51, "Z", "tailscaled", threads=2)
+        with self.deny_fd_scan(51):
+            status, stderr = self.inspect_cli()
+
+        self.assertEqual(1, status)
+        self.assertIn("cannot inspect exiting process 51 while its threads remain", stderr)
+        self.assertIn("Permission denied", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_fails_on_unreadable_stat_of_unreaped_pid_naming_the_pid_and_cause(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        self.write_state(51, "Z", "tailscaled")
+        stat_path = self.proc / "51" / "stat"
+        original_read_bytes = Path.read_bytes
+
+        def read_bytes_with_io_error(path, *args, **kwargs):
+            if Path(path) == stat_path:
+                raise OSError(errno.EIO, "Input/output error", str(path))
+            return original_read_bytes(path, *args, **kwargs)
+
+        with self.deny_fd_scan(51), patch.object(
+            Path, "read_bytes", side_effect=read_bytes_with_io_error, autospec=True
+        ):
+            status, stderr = self.inspect_cli()
+
+        self.assertEqual(1, status)
+        self.assertIn("cannot inspect process 51", stderr)
+        self.assertIn("Input/output error", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_fails_on_empty_fd_scan_of_zombie_leader_with_surviving_thread_naming_the_pid(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        self.write_state(51, "Z", "tailscaled", threads=2)
+        (self.proc / "51" / "fd" / "0").unlink()
+        status, stderr = self.inspect_cli()
+
+        self.assertEqual(1, status)
+        self.assertIn("cannot inspect exiting process 51 while its threads remain", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_fails_on_zombie_leader_stat_without_thread_count_naming_the_pid(self):
+        self.write_tables([tcp_row("127.0.0.1", 1001), tcp_row("100.64.1.1", 1002)], [])
+        self.add_process(50, "tailscaled", 1002)
+        self.add_process(51, "tailscaled", 1002)
+        (self.proc / "51" / "stat").write_bytes(b"51 (tailscaled) Z 1 51 51\n")
+        with self.deny_fd_scan(51):
+            status, stderr = self.inspect_cli()
+
+        self.assertEqual(1, status)
+        self.assertIn("cannot inspect exiting process 51: thread count unreadable", stderr)
+        self.assertIn("Permission denied", stderr)
+        self.assertNotIn("Traceback", stderr)
+
     def test_reports_fd_directory_errors_with_path_and_cause(self):
         self.write_tables([tcp_row("100.64.1.1", 1002)], [])
         fd_path = self.proc / "50" / "fd"
         fd_path.parent.mkdir()
+        self.write_state(50, "S")
         fd_path.write_text("not a directory")
 
         status, stderr = self.inspect_cli()
@@ -157,6 +327,7 @@ class ListenerInspectionTests(unittest.TestCase):
         self.write_tables([tcp_row("100.64.1.1", 1002)], [])
         fd_path = self.proc / "50" / "fd"
         fd_path.mkdir(parents=True)
+        self.write_state(50, "S")
         descriptor_path = fd_path / "3"
         descriptor_path.write_text("not a symlink")
 
@@ -170,6 +341,7 @@ class ListenerInspectionTests(unittest.TestCase):
         self.write_tables([tcp_row("100.64.1.1", 1002)], [])
         process = self.proc / "50"
         (process / "fd").mkdir(parents=True)
+        self.write_state(50, "S")
         os.symlink("socket:[1002]", process / "fd" / "3")
         comm_path = process / "comm"
         comm_path.mkdir()

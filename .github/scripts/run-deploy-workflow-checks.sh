@@ -379,6 +379,7 @@ run_check() {
       bash deploy/teagram/test-bot-api-qa-optional-restore.sh
       # Each run gets a unique Compose project; lock the loopback port while its fixture binds it.
       run_with_loopback_port_lock bash deploy/teagram/test-bot-api-relays.sh
+      python3 -B deploy/teagram/test_bot_api_qa_listeners.py
       ;;
     'Check media encryption and cleanup operations')
       bash deploy/teagram/test-media-encryption-ops.sh
