@@ -2603,6 +2603,9 @@ func (h *handlers) handleSearch(r *mtproto.Request) (bin.Encoder, error) {
 			return nil, err
 		}
 	}
+	if h.searchAfterMembershipHook != nil {
+		h.searchAfterMembershipHook()
+	}
 	if filterChatPhotos {
 		switch peerType {
 		case store.PeerTypeChannel:

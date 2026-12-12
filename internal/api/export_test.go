@@ -841,6 +841,15 @@ func BuildUpdatesChatsForTest(s *store.Store, userID int64, fromPts int) ([]tg.U
 	return b.ups, b.users, b.chats, err
 }
 
+// BuildUpdatesChatsWithAfterEventsHookForTest is BuildUpdatesChatsForTest with
+// hook run after the batch's events are rendered and before its chats are.
+func BuildUpdatesChatsWithAfterEventsHookForTest(s *store.Store, userID int64, fromPts int, hook func()) ([]tg.UpdateClass, []tg.UserClass, []tg.ChatClass, error) {
+	h := testHandlers(s)
+	h.buildUpdateBatchAfterEventsHook = hook
+	b, err := h.buildUpdates(context.Background(), userID, fromPts, true)
+	return b.ups, b.users, b.chats, err
+}
+
 // BuildUpdateBatchForTest renders the given events through the batch renderer
 // for userID, so a test can present an event kind the store does not write.
 func BuildUpdateBatchForTest(s *store.Store, userID int64, events []store.Event) ([]tg.UpdateClass, []tg.UserClass, []tg.ChatClass, error) {
@@ -1962,6 +1971,18 @@ func SearchForTest(s *store.Store, userID int64, req *tg.MessagesSearchRequest) 
 	return testHandlers(s).handleSearch(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
 
+// SearchForTestWithAfterMembershipHook is SearchForTest with hook run after a
+// chat peer's membership check and before the search reads its rows.
+func SearchForTestWithAfterMembershipHook(s *store.Store, userID int64, req *tg.MessagesSearchRequest, hook func()) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	h.searchAfterMembershipHook = hook
+	return h.handleSearch(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
 // SearchCountersForTest invokes messages.getSearchCounters for the caller.
 func SearchCountersForTest(s *store.Store, userID int64, req *tg.MessagesGetSearchCountersRequest) (bin.Encoder, error) {
 	var buf bin.Buffer
@@ -2032,6 +2053,18 @@ func SearchGlobalForTest(s *store.Store, userID int64, req *tg.MessagesSearchGlo
 		return nil, err
 	}
 	return testHandlers(s).handleSearchGlobal(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
+// SearchGlobalForTestWithAfterRostersHook is SearchGlobalForTest with hook run
+// after the page's create-row rosters are read and before its chats are.
+func SearchGlobalForTestWithAfterRostersHook(s *store.Store, userID int64, req *tg.MessagesSearchGlobalRequest, hook func()) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	h.searchGlobalAfterRostersHook = hook
+	return h.handleSearchGlobal(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
 
 // SearchGlobalForTestWithLimits invokes handleSearchGlobal for the caller with a

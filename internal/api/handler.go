@@ -62,6 +62,15 @@ type handlers struct {
 	// getDialogsBeforeLoadChatsHook is a test-only pause after dialog assembly and
 	// before the page's chat snapshot is read.
 	getDialogsBeforeLoadChatsHook func()
+	// buildUpdateBatchAfterEventsHook is a test-only pause after a batch's events
+	// are rendered and before its basic chats are rendered.
+	buildUpdateBatchAfterEventsHook func()
+	// searchGlobalAfterRostersHook is a test-only pause after a global page's
+	// create-row rosters are read and before its chats are rendered.
+	searchGlobalAfterRostersHook func()
+	// searchAfterMembershipHook is a test-only pause after a chat peer's
+	// membership check and before the search reads its rows.
+	searchAfterMembershipHook func()
 	// logLoginCodes gates the one log call that carries credential material.
 	logLoginCodes bool
 	// maxFileBytes is the per-file upload cap the save handlers enforce.

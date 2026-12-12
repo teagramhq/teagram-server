@@ -812,6 +812,9 @@ func (h *handlers) buildUpdateBatch(ctx context.Context, userID int64, fromPts i
 		b.state.Pts = events[len(events)-1].Pts
 	}
 
+	if h.buildUpdateBatchAfterEventsHook != nil {
+		h.buildUpdateBatchAfterEventsHook()
+	}
 	b.users, err = h.loadUsers(ctx, peers, userID)
 	if err != nil {
 		return updateBatch{}, err

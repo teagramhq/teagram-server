@@ -236,6 +236,9 @@ func (h *handlers) globalSearchSlice(r *mtproto.Request, hits []store.GlobalSear
 		return nil, errInternal
 	}
 	createUsers := searchCreateUsers(hits, chatSnapshot)
+	if h.searchGlobalAfterRostersHook != nil {
+		h.searchGlobalAfterRostersHook()
+	}
 	pollViews, err := h.pollViewsForMessages(r.Ctx, r.UserID, owned)
 	if err != nil {
 		h.log.Error("search global polls", "user_id", r.UserID, "err", err)

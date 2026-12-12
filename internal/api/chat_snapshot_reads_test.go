@@ -64,6 +64,11 @@ const (
 	// and before its roster read. A roster read outside that snapshot would then
 	// name the joiner while the membership decision still shows the viewer.
 	swapMidSnapshot
+	// swapAtSeam commits the change at the reply's own seam, which the test names
+	// with a handler hook: after the create-row roster read for getDifference and
+	// searchGlobal, and after the chat peer's membership check for search-in-chat.
+	// The roster read is the step the reply must not answer from a later state.
+	swapAtSeam
 )
 
 var swapPoints = []struct {
@@ -72,6 +77,16 @@ var swapPoints = []struct {
 }{
 	{name: "before snapshot", point: swapBeforeSnapshot},
 	{name: "mid snapshot", point: swapMidSnapshot},
+}
+
+// seamSwapPoints adds the reply's own seam to the store-level points.
+var seamSwapPoints = []struct {
+	name  string
+	point swapPoint
+}{
+	{name: "before snapshot", point: swapBeforeSnapshot},
+	{name: "mid snapshot", point: swapMidSnapshot},
+	{name: "at reply seam", point: swapAtSeam},
 }
 
 // roomSwap is the viewer's removal followed by the joiner's add. It runs once,
@@ -115,6 +130,15 @@ func (w *roomSwap) install(t *testing.T, point swapPoint) {
 		store.SetChatListInfoSnapshotHook(w.s, func([]int64) { w.run() })
 		t.Cleanup(func() { store.SetChatListInfoSnapshotHook(w.s, nil) })
 	}
+}
+
+// seamHook returns the hook a reply's seam runs for point, or nil when point is a
+// store-level pause that install sets instead.
+func (w *roomSwap) seamHook(point swapPoint) func() {
+	if point == swapAtSeam {
+		return w.run
+	}
+	return nil
 }
 
 // check fails the test unless the change ran during the read and committed.
@@ -244,7 +268,7 @@ func TestGetDialogsReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 
 func TestGetDifferenceReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	t.Parallel()
-	for _, tc := range swapPoints {
+	for _, tc := range seamSwapPoints {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			s := openStore(t)
@@ -252,7 +276,7 @@ func TestGetDifferenceReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 			swap := room.newSwap(s)
 			swap.install(t, tc.point)
 
-			updates, users, chats, err := api.BuildUpdatesChatsForTest(s, room.viewer.ID, 0)
+			updates, users, chats, err := api.BuildUpdatesChatsWithAfterEventsHookForTest(s, room.viewer.ID, 0, swap.seamHook(tc.point))
 			if err != nil {
 				t.Fatalf("getDifference: %v", err)
 			}
@@ -368,7 +392,7 @@ func TestChatListInfoParticipantsOmitMemberAddedMidSnapshot(t *testing.T) {
 
 func TestSearchGlobalReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	t.Parallel()
-	for _, tc := range swapPoints {
+	for _, tc := range seamSwapPoints {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			s := openStore(t)
@@ -376,9 +400,9 @@ func TestSearchGlobalReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 			swap := room.newSwap(s)
 			swap.install(t, tc.point)
 
-			enc, err := api.SearchGlobalForTest(s, room.viewer.ID, &tg.MessagesSearchGlobalRequest{
+			enc, err := api.SearchGlobalForTestWithAfterRostersHook(s, room.viewer.ID, &tg.MessagesSearchGlobalRequest{
 				Q: "Snapshot", Filter: &tg.InputMessagesFilterEmpty{}, OffsetPeer: &tg.InputPeerEmpty{},
-			})
+			}, swap.seamHook(tc.point))
 			if err != nil {
 				t.Fatalf("searchGlobal: %v", err)
 			}
@@ -398,7 +422,7 @@ func TestSearchGlobalReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 
 func TestSearchChatReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	t.Parallel()
-	for _, tc := range swapPoints {
+	for _, tc := range seamSwapPoints {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			s := openStore(t)
@@ -406,11 +430,11 @@ func TestSearchChatReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 			swap := room.newSwap(s)
 			swap.install(t, tc.point)
 
-			enc, err := api.SearchForTest(s, room.viewer.ID, &tg.MessagesSearchRequest{
+			enc, err := api.SearchForTestWithAfterMembershipHook(s, room.viewer.ID, &tg.MessagesSearchRequest{
 				Peer:   &tg.InputPeerChat{ChatID: room.chat.ID},
 				Q:      "Snapshot",
 				Filter: &tg.InputMessagesFilterEmpty{},
-			})
+			}, swap.seamHook(tc.point))
 			if err != nil {
 				t.Fatalf("search chat: %v", err)
 			}
