@@ -17,15 +17,24 @@ import (
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 )
 
-// manualClock reads a time that moves only when a test sets it.
+// manualClock reads a time that moves only when a test sets it. When reads is
+// set, each Now call also signals it, so a test can wait for a push to read the
+// clock before it moves the clock.
 type manualClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu    sync.Mutex
+	now   time.Time
+	reads chan struct{}
 }
 
 func (c *manualClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.reads != nil {
+		select {
+		case c.reads <- struct{}{}:
+		default:
+		}
+	}
 	return c.now
 }
 
@@ -166,6 +175,7 @@ func assertHeldPushDropsAfterExpiry(t *testing.T, push func(*mtproto.Conn) (bool
 	fc := &fakeConn{}
 	clk := &manualClock{now: time.Unix(1_800_000_000, 0)}
 	expiry := clk.Now().Add(time.Minute)
+	clk.reads = make(chan struct{}, 1)
 	c := expiringPushConn(t, fc, clk, expiry)
 
 	release := c.BeginPushDeliveryBarrier()
@@ -182,8 +192,9 @@ func assertHeldPushDropsAfterExpiry(t *testing.T, push func(*mtproto.Conn) (bool
 		pushed, err := push(c)
 		done <- outcome{pushed: pushed, err: err}
 	}()
-	// Give the push time to pass its pre-barrier check and park on the barrier.
-	time.Sleep(50 * time.Millisecond)
+	// The push's first clock read is its pre-barrier expiry check, which passes
+	// because the clock has not moved yet. It then waits on the barrier.
+	awaitSignal(t, clk.reads, "the held push to run its expiry check")
 
 	clk.set(expiry.Add(time.Second))
 	unlock()
