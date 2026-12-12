@@ -93,15 +93,15 @@ WHERE recipient.event_id = $1
   AND recipient.target_id = event.user_id
 ORDER BY recipient.owner_id;
 
--- ChatAdminSnapshotsForMember returns the current role state for each target
--- with a pending pull marker. EventID lets the response-success hook consume
--- only versions included in this response, preserving newer concurrent changes.
+-- ChatAdminSnapshotsForMember returns each target with a pending pull marker.
+-- The role and chat version are not read here: the reply takes them from its
+-- chat snapshot, so they agree with the Chats entry. EventID lets the
+-- response-success hook consume only markers included in this response,
+-- preserving newer concurrent changes.
 -- name: ChatAdminSnapshotsForMember :many
 SELECT marker.event_id,
        marker.chat_id,
-       marker.target_id AS user_id,
-       target.is_admin,
-       chat.version
+       marker.target_id AS user_id
 FROM chat_admin_state_markers AS marker
 JOIN chat_admin_events AS event
   ON event.id = marker.event_id
@@ -110,7 +110,6 @@ JOIN chat_admin_events AS event
 JOIN chat_participants AS viewer
   ON viewer.chat_id = marker.chat_id
  AND viewer.user_id = marker.owner_id
-JOIN chats AS chat ON chat.id = marker.chat_id
 JOIN chat_participants AS target
   ON target.chat_id = marker.chat_id
  AND target.user_id = marker.target_id
@@ -373,6 +372,19 @@ FROM chat_participants
 WHERE chat_id = ANY(sqlc.arg(chat_ids)::bigint[])
 GROUP BY chat_id
 ORDER BY chat_id;
+
+-- ChatMarkedParticipantsByChatUsers reads the member rows of the pairs named by
+-- position: chat_ids[i] with user_ids[i]. Each pair is one primary-key lookup,
+-- so no roster and no unrequested pair is read.
+-- name: ChatMarkedParticipantsByChatUsers :many
+WITH pairs AS (
+    SELECT chat_ids.chat_id, user_ids.user_id
+    FROM unnest(sqlc.arg(chat_ids)::bigint[]) WITH ORDINALITY AS chat_ids(chat_id, ord)
+    JOIN unnest(sqlc.arg(user_ids)::bigint[]) WITH ORDINALITY AS user_ids(user_id, ord) USING (ord)
+)
+SELECT p.* FROM pairs
+JOIN chat_participants p ON p.chat_id = pairs.chat_id AND p.user_id = pairs.user_id
+ORDER BY p.chat_id, p.user_id;
 
 -- SetChatPinnedMessage sets or clears the pinned message id on a chat.
 -- The pinned_message_id stores the creator-owned copy's local_id; fanout_id

@@ -754,11 +754,11 @@ func (u *Updater) DeliverChatAbout(ctx context.Context, userID, chatID int64) {
 		u.log.Error("deliver chat about snapshot", "chat_id", chatID, "user_id", userID, "err", err)
 		return
 	}
-	chat, found := snapshot.Chats[chatID]
+	member, found := snapshot.Member(chatID)
 	if !found {
 		return
 	}
-	wireChat, err := u.h.chatToTL(ctx, chat, int(snapshot.ParticipantCounts[chatID]), userID)
+	wireChat, err := u.h.chatToTL(ctx, member.Chat, int(member.ParticipantCount), userID)
 	if err != nil {
 		u.log.Error("deliver chat about photo", "chat_id", chatID, "user_id", userID, "err", err)
 		return

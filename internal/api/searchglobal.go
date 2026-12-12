@@ -144,14 +144,16 @@ func (h *handlers) globalCursorPeer(peer tg.InputPeerClass, viewerID int64) (sto
 // here with an empty one. Only the batching is new here, because a global page
 // spans chats.
 //
-// The lookup goes through createUsersForDialog rather than reading participants
-// directly, and that is the whole authorization on it. The row is the caller's
-// retained copy, which they keep after leaving a chat by accepted design, but
-// the roster is read live: served ungated it would hand a removed member the
-// chat's current membership — people who joined after they left, with a peer
-// access hash derived for them. Ownership of the row does not extend to it, and
-// getDialogs settled the same question the same way for the same event.
-func (h *handlers) searchCreateUsers(r *mtproto.Request, hits []store.GlobalSearchHit) (map[int64][]int64, error) {
+// The member list is read from the page's snapshot, which also holds the
+// caller's membership, and that membership check is the whole authorization on
+// it. The row is the caller's retained copy, which they keep after leaving a
+// chat by accepted design, but the roster is not part of that copy: a caller the
+// snapshot does not show as a member gets an empty list. Served ungated, the
+// chat's current membership would hand a removed member people who joined after
+// they left, with a peer access hash derived for them. Ownership of the row does
+// not extend to it, and getDialogs settled the same question the same way for
+// the same event.
+func searchCreateUsers(hits []store.GlobalSearchHit, snapshot store.ChatListInfoSnapshot) (map[int64][]int64, error) {
 	out := map[int64][]int64{}
 	for _, hit := range hits {
 		if hit.Owned == nil || hit.Owned.Action != store.ChatActionCreate {
@@ -160,13 +162,25 @@ func (h *handlers) searchCreateUsers(r *mtproto.Request, hits []store.GlobalSear
 		if _, done := out[hit.PeerID]; done {
 			continue
 		}
-		ids, err := h.createUsersForDialog(r.Ctx, hit.PeerID, r.UserID)
+		users, err := createRowUsers(snapshot, hit.PeerID)
 		if err != nil {
 			return nil, err
 		}
-		out[hit.PeerID] = ids
+		out[hit.PeerID] = users
 	}
 	return out, nil
+}
+
+// searchCreateChatIDs lists the chats whose create row a page carries, so their
+// member lists are read in the page's snapshot.
+func searchCreateChatIDs(hits []store.GlobalSearchHit) map[int64]bool {
+	out := map[int64]bool{}
+	for _, hit := range hits {
+		if hit.Owned != nil && hit.Owned.Action == store.ChatActionCreate {
+			out[hit.PeerID] = true
+		}
+	}
+	return out
 }
 
 // globalSearchSlice renders a cross-dialog page into messages.messagesSlice: the
@@ -218,17 +232,27 @@ func (h *handlers) globalSearchSlice(r *mtproto.Request, hits []store.GlobalSear
 			channelPolls[channelPollKey{channelID: post.ChannelID, localID: post.LocalID}] = &poll
 		}
 	}
-	createUsers, err := h.searchCreateUsers(r, hits)
+	// The create rows' member lists and the Chats entries come from one snapshot,
+	// so a removed viewer never gets a member list next to a ChatForbidden.
+	chatSnapshot, err := h.store.ChatListInfoWithParticipantsForMemberSnapshot(r.Ctx, r.UserID, chatIDList(chatIDs), chatIDList(searchCreateChatIDs(hits)))
 	if err != nil {
-		h.log.Error("search global participants", "user_id", r.UserID, "err", err)
+		h.log.Error("search global chat snapshot", "user_id", r.UserID, "err", err)
 		return nil, errInternal
+	}
+	createUsers, err := searchCreateUsers(hits, chatSnapshot)
+	if err != nil {
+		h.log.Error("search global create row roster", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
+	if h.searchGlobalAfterRostersHook != nil {
+		h.searchGlobalAfterRostersHook()
 	}
 	pollViews, err := h.pollViewsForMessages(r.Ctx, r.UserID, owned)
 	if err != nil {
 		h.log.Error("search global polls", "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
-	chats, err := h.loadChats(r.Ctx, chatIDs, r.UserID)
+	chats, err := h.loadChatsFromSnapshot(r.Ctx, chatIDList(chatIDs), r.UserID, chatSnapshot)
 	if err != nil {
 		h.log.Error("search global chats", "err", err)
 		return nil, errInternal

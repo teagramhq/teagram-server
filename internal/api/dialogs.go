@@ -11,23 +11,23 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
-// createUsersForDialog fetches the participant list for a ChatActionCreate row
-// when the viewer is still a member. A removed viewer gets nil, matching the
-// empty user list getDifference serves for the same event.
-func (h *handlers) createUsersForDialog(ctx context.Context, chatID, viewerID int64) ([]int64, error) {
-	member, err := h.store.IsMember(ctx, chatID, viewerID)
-	if err != nil {
-		return nil, err
-	}
-	if !member {
+// createRowUsers is the participant list for a ChatActionCreate row, read from
+// the snapshot that also holds the viewer's membership of chatID. A viewer the
+// snapshot does not show as a member gets nil, matching the empty user list
+// getDifference serves for the same event. A member whose chat was not requested
+// as a member-list chat is an error, never an empty roster: an empty list would
+// read as an empty room.
+func createRowUsers(snapshot store.ChatListInfoSnapshot, chatID int64) ([]int64, error) {
+	member, ok := snapshot.Member(chatID)
+	if !ok {
 		return nil, nil
 	}
-	parts, err := h.store.Participants(ctx, chatID)
-	if err != nil {
-		return nil, err
+	participants, loaded := member.Roster()
+	if !loaded {
+		return nil, fmt.Errorf("create row roster for member chat %d was not loaded", chatID)
 	}
-	ids := make([]int64, len(parts))
-	for i, p := range parts {
+	ids := make([]int64, len(participants))
+	for i, p := range participants {
 		ids[i] = p.UserID
 	}
 	return ids, nil
@@ -134,9 +134,9 @@ func (h *handlers) handleGetDialogs(r *mtproto.Request) (bin.Encoder, error) {
 	// Top messages are collected first and mapped after the loop, so the whole
 	// page's media is hydrated in one query rather than one per dialog.
 	tops := make([]store.Message, 0, len(dialogs))
-	topCreateUsers := make([][]int64, 0, len(dialogs))
 	peerIDs := map[int64]bool{r.UserID: true}
 	chatIDs := map[int64]bool{}
+	createChatIDs := map[int64]bool{}
 	topIDs := make([]int64, len(dialogs))
 	for i, d := range dialogs {
 		topIDs[i] = d.TopMessage
@@ -169,31 +169,50 @@ func (h *handlers) handleGetDialogs(r *mtproto.Request) (bin.Encoder, error) {
 			// The author is the peer in a 1:1 but any member in a group, so it is
 			// taken off the message rather than off the dialog's peer id.
 			peerIDs[m.FromID] = true
-			var createUsers []int64
 			switch m.Action {
 			case store.ChatActionAddUser, store.ChatActionDeleteUser:
 				// ActionUserID is stored on the viewer's own row, so no membership
 				// gate is needed — the row exists because fan-out wrote it here.
 				peerIDs[m.ActionUserID] = true
 			case store.ChatActionCreate:
-				cu, cerr := h.createUsersForDialog(r.Ctx, m.PeerID, r.UserID)
-				if cerr != nil {
-					h.log.Error("get dialogs create users", "user_id", r.UserID, "err", cerr)
-					return nil, errInternal
-				}
-				createUsers = cu
-				for _, id := range cu {
-					peerIDs[id] = true
-				}
+				createChatIDs[m.PeerID] = true
 			}
 			tops = append(tops, m)
-			topCreateUsers = append(topCreateUsers, createUsers)
 		} else {
 			// A stale dialog cursor must not make a soft-deleted row visible.
 			dialog.TopMessage = 0
 		}
 	}
 	profile.mark("dialog and peer assembly")
+
+	// One snapshot renders every basic chat on the page: the Chats entries and the
+	// create rows' member lists read membership once, so a reply is wholly
+	// pre-removal or wholly post-removal for the viewer.
+	if h.getDialogsBeforeLoadChatsHook != nil {
+		h.getDialogsBeforeLoadChatsHook()
+	}
+	basicChatIDs := chatIDList(chatIDs)
+	chatSnapshot, err := h.store.ChatListInfoWithParticipantsForMemberSnapshot(r.Ctx, r.UserID, basicChatIDs, chatIDList(createChatIDs))
+	if err != nil {
+		h.log.Error("get dialogs chat snapshot", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
+	topCreateUsers := make([][]int64, len(tops))
+	for i, m := range tops {
+		if m.Action != store.ChatActionCreate {
+			continue
+		}
+		users, err := createRowUsers(chatSnapshot, m.PeerID)
+		if err != nil {
+			h.log.Error("get dialogs create row roster", "user_id", r.UserID, "chat_id", m.PeerID, "err", err)
+			return nil, errInternal
+		}
+		topCreateUsers[i] = users
+		for _, id := range topCreateUsers[i] {
+			peerIDs[id] = true
+		}
+	}
+	profile.mark("chat snapshot")
 
 	reactionIDs := make([]int64, len(tops))
 	for i, message := range tops {
@@ -306,13 +325,10 @@ func (h *handlers) handleGetDialogs(r *mtproto.Request) (bin.Encoder, error) {
 	// No membership check on the list itself: a dialog row exists only because a
 	// fan-out wrote it for this owner, so an attacker-chosen id never reaches here.
 	// A removed member keeps their dialog row by design, which is why the viewer is
-	// passed down — loadChats degrades those to tg.ChatForbidden, which carries
-	// the id and an empty title and nothing else — no live title, version or
-	// participant count reaches a removed member.
-	if h.getDialogsBeforeLoadChatsHook != nil {
-		h.getDialogsBeforeLoadChatsHook()
-	}
-	chats, err := h.loadChats(r.Ctx, chatIDs, r.UserID)
+	// passed down: loadChatsFromSnapshot degrades those to tg.ChatForbidden, which
+	// carries the id and an empty title and nothing else. No live title, version
+	// or participant count reaches a removed member.
+	chats, err := h.loadChatsFromSnapshot(r.Ctx, basicChatIDs, r.UserID, chatSnapshot)
 	if err != nil {
 		h.log.Error("get dialogs chats", "err", err)
 		return nil, errInternal
