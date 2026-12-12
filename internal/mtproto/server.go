@@ -1608,7 +1608,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	// either seen by the watch, which refuses the registration, or finds the conn
 	// in the bucket and closes it. The owner is taken only after the watch clears,
 	// so no push reaches a socket whose key was revoked meanwhile.
-	rebind := func(userID int64, admit func() error) (bool, error) {
+	rebind := func(userID, authKeyID int64, admit func() error) (bool, error) {
 		if userID == registeredUser {
 			return true, nil
 		}
@@ -1616,13 +1616,13 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		if userID == 0 {
 			return true, nil
 		}
-		s.registry.beginRegistration(userID)
+		s.registry.beginRegistration(userID, authKeyID)
 		if err := admit(); err != nil {
-			s.registry.endRegistration(userID)
+			s.registry.endRegistration(userID, authKeyID)
 			return false, err
 		}
 		added, change := s.registry.AddWithStatus(userID, conn)
-		evicted := s.registry.endRegistration(userID)
+		evicted := s.registry.endRegistration(userID, authKeyID)
 		if !added {
 			// The user already holds the maximum number of sockets here. The conn
 			// stays disowned and the caller closes it, rather than serving a socket
@@ -2063,7 +2063,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// inside the rpcHandle above, so a socket keeps the previous user until
 		// its next frame of any kind or the read timeout, whichever comes first.
 		failureStage = "read_registration_auth_key"
-		registered, err := rebind(bindUser, func() error {
+		registered, err := rebind(bindUser, AuthKeyIDInt64(authorizationKeyID), func() error {
 			current, ok, err := resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)
 			if err != nil {
 				return errors.Join(errors.New("read auth key for registration"), err)
