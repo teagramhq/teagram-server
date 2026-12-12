@@ -1714,7 +1714,8 @@ func sweepExpiredAuthorizations(ctx context.Context, st *store.Store, log *slog.
 }
 
 // sweepNeverBoundAuthKeys periodically removes only keys that have never been
-// bound to an account and have no live pending login.
+// bound to an account and have no live pending login. Each tick also deletes
+// expired temporary keys, so their key material does not outlive its expiry.
 func sweepNeverBoundAuthKeys(ctx context.Context, st *store.Store, idleWindow, maxAge, pendingLifetime time.Duration, log *slog.Logger) {
 	ticker := time.NewTicker(sweepInterval)
 	defer ticker.Stop()
@@ -1726,9 +1727,15 @@ func sweepNeverBoundAuthKeys(ctx context.Context, st *store.Store, idleWindow, m
 			deleted, err := st.SweepNeverBoundAuthKeys(ctx, idleWindow, maxAge, pendingLifetime, store.NeverBoundAuthKeySweepBatch)
 			if err != nil {
 				log.Error("sweep never-bound auth keys", "deleted", deleted, "err", err)
+			} else {
+				log.Info("swept never-bound auth keys", "deleted", deleted)
+			}
+			expired, err := st.SweepExpiredTemporaryAuthKeys(ctx, store.TemporaryAuthKeySweepBatch)
+			if err != nil {
+				log.Error("sweep expired temporary auth keys", "deleted", expired, "err", err)
 				continue
 			}
-			log.Info("swept never-bound auth keys", "deleted", deleted)
+			log.Info("swept expired temporary auth keys", "deleted", expired)
 		}
 	}
 }
