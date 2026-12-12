@@ -372,14 +372,18 @@ func TestChatListInfoParticipantsOmitMemberAddedMidSnapshot(t *testing.T) {
 		t.Fatalf("chat list info snapshot: %v", err)
 	}
 	swap.check(t)
-	if _, ok := snapshot.Chats[room.chat.ID]; !ok {
+	member, ok := snapshot.Member(room.chat.ID)
+	if !ok {
 		t.Fatal("viewer's snapshot has no chat entry; the viewer was a member when the snapshot opened")
 	}
-	if got := snapshot.ParticipantCounts[room.chat.ID]; got != 3 {
+	if got := member.ParticipantCount; got != 3 {
 		t.Errorf("participant count = %d, want 3 (the pre-removal roster)", got)
 	}
-	got := make([]int64, 0, len(snapshot.Participants[room.chat.ID]))
-	for _, p := range snapshot.Participants[room.chat.ID] {
+	if !member.RosterLoaded {
+		t.Fatal("roster was requested for the room but the snapshot reports it unloaded")
+	}
+	got := make([]int64, 0, len(member.Participants))
+	for _, p := range member.Participants {
 		got = append(got, p.UserID)
 	}
 	want := []int64{room.creator.ID, room.viewer.ID, room.stable.ID}
@@ -510,4 +514,88 @@ func updateMessageID(t *testing.T, enc bin.Encoder) int {
 	}
 	t.Fatalf("send reply carries no UpdateMessageID")
 	return 0
+}
+
+// TestGetDifferenceAdminChatSharesBatchSnapshot gives the viewer an undelivered
+// admin change in the room and a pre-removal create row in the same pts window.
+// The reply reads the room for the admin stream and for the batch. The viewer's
+// removal commits between the reply's first and second chat reads. The room must
+// appear exactly once, and never as a live chat next to a ChatForbidden.
+//
+// The second chat read is the batch snapshot on the base revision, after the
+// admin stream has already read the room live. Today's single snapshot takes no
+// second read, so the removal only commits before the reply and the room stays
+// pre-removal throughout.
+func TestGetDifferenceAdminChatSharesBatchSnapshot(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	room := newSnapshotRoom(t, s)
+	ctx := context.Background()
+	if _, _, err := s.SetChatAdmin(ctx, room.chat.ID, room.stable.ID, room.creator.ID, true); err != nil {
+		t.Fatalf("promote stable: %v", err)
+	}
+
+	swap := room.newSwap(s)
+	reads := 0
+	store.SetChatListInfoBeforeSnapshotHook(s, func() {
+		reads++
+		if reads == 2 {
+			swap.run()
+		}
+	})
+	t.Cleanup(func() { store.SetChatListInfoBeforeSnapshotHook(s, nil) })
+
+	enc, err := api.GetDifferenceForTest(s, room.viewer.ID, &tg.UpdatesGetDifferenceRequest{Pts: 0})
+	if err != nil {
+		t.Fatalf("getDifference: %v", err)
+	}
+	difference, ok := enc.(*tg.UpdatesDifference)
+	if !ok {
+		t.Fatalf("getDifference = %T, want *tg.UpdatesDifference", enc)
+	}
+	if entries := roomChatEntries(difference.Chats, room.chat.ID); len(entries) != 1 {
+		t.Fatalf("reply has %d entries for the room, want exactly one: %v", len(entries), entries)
+	}
+	createUsers, hasCreate := createRowUsers(difference.NewMessages)
+	if !hasCreate {
+		t.Fatalf("reply carries no create row, so the roster is not checked")
+	}
+	assertRoomNotMixed(t, room, difference.Chats, difference.Users, createUsers, hasCreate)
+}
+
+// TestCreateRowUsersRejectsMemberWithoutRoster pins the reverse of the
+// participant-chat contract: a viewer who is a member of a chat whose roster
+// was not requested gets an error, never an empty member list that would read
+// as an empty room. A non-member gets nil.
+func TestCreateRowUsersRejectsMemberWithoutRoster(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	room := newSnapshotRoom(t, s)
+	ctx := context.Background()
+
+	withoutRoster, err := s.ChatListInfoForMemberSnapshot(ctx, room.viewer.ID, []int64{room.chat.ID})
+	if err != nil {
+		t.Fatalf("chat list info snapshot: %v", err)
+	}
+	if _, err := api.CreateRowUsersForTest(withoutRoster, room.chat.ID); err == nil {
+		t.Fatal("member without a requested roster returned no error, want one")
+	}
+
+	withRoster, err := s.ChatListInfoWithParticipantsForMemberSnapshot(ctx, room.viewer.ID, []int64{room.chat.ID}, []int64{room.chat.ID})
+	if err != nil {
+		t.Fatalf("chat list info snapshot with roster: %v", err)
+	}
+	users, err := api.CreateRowUsersForTest(withRoster, room.chat.ID)
+	if err != nil || len(users) != 3 {
+		t.Fatalf("member with roster = %v, %v; want 3 users and no error", users, err)
+	}
+
+	nonMember, err := s.ChatListInfoWithParticipantsForMemberSnapshot(ctx, room.joiner.ID, []int64{room.chat.ID}, []int64{room.chat.ID})
+	if err != nil {
+		t.Fatalf("chat list info snapshot for non-member: %v", err)
+	}
+	users, err = api.CreateRowUsersForTest(nonMember, room.chat.ID)
+	if err != nil || users != nil {
+		t.Fatalf("non-member = %v, %v; want nil and no error", users, err)
+	}
 }

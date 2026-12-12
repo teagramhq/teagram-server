@@ -153,7 +153,7 @@ func (h *handlers) globalCursorPeer(peer tg.InputPeerClass, viewerID int64) (sto
 // they left, with a peer access hash derived for them. Ownership of the row does
 // not extend to it, and getDialogs settled the same question the same way for
 // the same event.
-func searchCreateUsers(hits []store.GlobalSearchHit, snapshot store.ChatListInfoSnapshot) map[int64][]int64 {
+func searchCreateUsers(hits []store.GlobalSearchHit, snapshot store.ChatListInfoSnapshot) (map[int64][]int64, error) {
 	out := map[int64][]int64{}
 	for _, hit := range hits {
 		if hit.Owned == nil || hit.Owned.Action != store.ChatActionCreate {
@@ -162,9 +162,13 @@ func searchCreateUsers(hits []store.GlobalSearchHit, snapshot store.ChatListInfo
 		if _, done := out[hit.PeerID]; done {
 			continue
 		}
-		out[hit.PeerID] = createRowUsers(snapshot, hit.PeerID)
+		users, err := createRowUsers(snapshot, hit.PeerID)
+		if err != nil {
+			return nil, err
+		}
+		out[hit.PeerID] = users
 	}
-	return out
+	return out, nil
 }
 
 // searchCreateChatIDs lists the chats whose create row a page carries, so their
@@ -235,7 +239,11 @@ func (h *handlers) globalSearchSlice(r *mtproto.Request, hits []store.GlobalSear
 		h.log.Error("search global chat snapshot", "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
-	createUsers := searchCreateUsers(hits, chatSnapshot)
+	createUsers, err := searchCreateUsers(hits, chatSnapshot)
+	if err != nil {
+		h.log.Error("search global create row roster", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
 	if h.searchGlobalAfterRostersHook != nil {
 		h.searchGlobalAfterRostersHook()
 	}

@@ -712,6 +712,9 @@ type updateBatch struct {
 	users []tg.UserClass
 	chats []tg.ChatClass
 	state store.State
+	// chatSnapshot is the one snapshot every chat in this batch was rendered
+	// from, including any extra chats the caller asked for.
+	chatSnapshot store.ChatListInfoSnapshot
 	// head is the user's pts as read for this batch, before any truncation
 	// clamp on state. It is what a reader within maxDiffEvents of it can be
 	// brought up to by a single further window.
@@ -748,10 +751,13 @@ func (h *handlers) buildUpdates(ctx context.Context, userID int64, fromPts int, 
 	if err != nil {
 		return updateBatch{}, err
 	}
-	return h.buildUpdateBatch(ctx, userID, fromPts, state, events, maxDiffEvents)
+	return h.buildUpdateBatch(ctx, userID, fromPts, state, events, maxDiffEvents, nil)
 }
 
-func (h *handlers) buildUpdateBatch(ctx context.Context, userID int64, fromPts int, state store.State, events []store.Event, limit int) (updateBatch, error) {
+// buildUpdateBatch renders events into one batch. extraChatIDs are basic chats
+// the caller renders from the batch's returned chatSnapshot, so they are read in
+// the same snapshot as the batch's own chats.
+func (h *handlers) buildUpdateBatch(ctx context.Context, userID int64, fromPts int, state store.State, events []store.Event, limit int, extraChatIDs []int64) (updateBatch, error) {
 	b := updateBatch{state: state, head: state.Pts}
 	if len(events) > limit {
 		events = events[:limit]
@@ -779,10 +785,21 @@ func (h *handlers) buildUpdateBatch(ctx context.Context, userID int64, fromPts i
 	// one snapshot. A removed viewer's batch then never pairs a member list with a
 	// ChatForbidden for the same chat.
 	snapshotChatIDs, createChatIDs := batchChatSnapshotIDs(events, msgs)
+	if len(extraChatIDs) > 0 {
+		union := make(map[int64]bool, len(snapshotChatIDs)+len(extraChatIDs))
+		for _, id := range snapshotChatIDs {
+			union[id] = true
+		}
+		for _, id := range extraChatIDs {
+			union[id] = true
+		}
+		snapshotChatIDs = chatIDList(union)
+	}
 	chatSnapshot, err := h.store.ChatListInfoWithParticipantsForMemberSnapshot(ctx, userID, snapshotChatIDs, createChatIDs)
 	if err != nil {
 		return updateBatch{}, err
 	}
+	b.chatSnapshot = chatSnapshot
 
 	peers := map[int64]bool{}
 	basicChats := map[int64]bool{}
@@ -916,7 +933,11 @@ func (h *handlers) eventToUpdate(ctx context.Context, userID int64, ev store.Eve
 		// An empty list is what a non-member gets.
 		var createUsers []int64
 		if m.Action == store.ChatActionCreate {
-			createUsers = createRowUsers(chats, m.PeerID)
+			var err error
+			createUsers, err = createRowUsers(chats, m.PeerID)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
 		}
 		tlMsg := h.messageToTL(m, createUsers, files, nil, nil, h.dcID)
 		if poll, ok := pollViews[m.LocalID]; ok {
@@ -968,8 +989,8 @@ func (h *handlers) eventToUpdate(ctx context.Context, userID int64, ev store.Eve
 		// reveal changes made after the removal. The chat row itself must still
 		// exist; only its membership is what the snapshot decides.
 		var version int
-		if chat, member := chats.Chats[ev.LocalID]; member {
-			version = chat.Version
+		if member, ok := chats.Member(ev.LocalID); ok {
+			version = member.Chat.Version
 		} else {
 			_, exists, err := h.store.ChatByID(ctx, ev.LocalID)
 			if err != nil {
@@ -1184,7 +1205,7 @@ func chatIDList(ids map[int64]bool) []int64 {
 func (h *handlers) loadChatsFromSnapshot(ctx context.Context, chatIDs []int64, viewerID int64, snapshot store.ChatListInfoSnapshot) ([]tg.ChatClass, error) {
 	chats := make([]tg.ChatClass, 0, len(chatIDs))
 	for _, id := range chatIDs {
-		chat, ok := snapshot.Chats[id]
+		member, ok := snapshot.Member(id)
 		if !ok {
 			// Keep absent chats omitted. This lookup is used only to distinguish a
 			// deleted chat from an existing chat excluded by the membership snapshot.
@@ -1197,7 +1218,7 @@ func (h *handlers) loadChatsFromSnapshot(ctx context.Context, chatIDs []int64, v
 			}
 			continue
 		}
-		wireChat, err := h.chatToTL(ctx, chat, int(snapshot.ParticipantCounts[id]), viewerID)
+		wireChat, err := h.chatToTL(ctx, member.Chat, int(member.ParticipantCount), viewerID)
 		if err != nil {
 			return nil, fmt.Errorf("load chat %d photo: %w", id, err)
 		}
@@ -1781,14 +1802,15 @@ func (h *handlers) handleGetDifferenceForConn(c *mtproto.Conn, r *mtproto.Reques
 	var adminUpdates []tg.UpdateClass
 	adminEventIDs := make([]int64, 0, len(adminSnapshots))
 	var adminUsers []tg.UserClass
-	var adminChats []tg.ChatClass
+	// The admin stream's chats are rendered after buildUpdateBatch, from the
+	// batch's snapshot, so they never come from a read of their own.
+	adminChatIDs := make(map[int64]bool, len(adminSnapshots))
 	if len(adminSnapshots) > 0 {
 		userIDs := make(map[int64]bool, len(adminSnapshots))
-		chatIDs := make(map[int64]bool, len(adminSnapshots))
 		for _, snapshot := range adminSnapshots {
 			adminEventIDs = append(adminEventIDs, snapshot.EventID)
 			userIDs[snapshot.UserID] = true
-			chatIDs[snapshot.ChatID] = true
+			adminChatIDs[snapshot.ChatID] = true
 			adminUpdates = append(adminUpdates, &tg.UpdateChatParticipantAdmin{
 				ChatID:  snapshot.ChatID,
 				UserID:  snapshot.UserID,
@@ -1801,12 +1823,7 @@ func (h *handlers) handleGetDifferenceForConn(c *mtproto.Conn, r *mtproto.Reques
 			h.log.Error("get difference chat admin users", "user_id", r.UserID, "err", uerr)
 			return nil, nil, errInternal
 		}
-		chats, cerr := h.loadChats(r.Ctx, chatIDs, r.UserID)
-		if cerr != nil {
-			h.log.Error("get difference chat admin chats", "user_id", r.UserID, "err", cerr)
-			return nil, nil, errInternal
-		}
-		adminUsers, adminChats = users, chats
+		adminUsers = users
 	}
 	consumeAdminMarkers := func() {
 		if len(adminEventIDs) == 0 {
@@ -1832,14 +1849,15 @@ func (h *handlers) handleGetDifferenceForConn(c *mtproto.Conn, r *mtproto.Reques
 	var chatRemovalUpdates []tg.UpdateClass
 	chatRemovalChatIDs := make([]int64, 0, len(chatRemovalSnapshots))
 	var chatRemovalUsers []tg.UserClass
-	var chatRemovalChats []tg.ChatClass
+	// Like the admin stream, the removal stream's chats come from the batch's
+	// snapshot, rendered after buildUpdateBatch.
+	chatRemovalChatSet := make(map[int64]bool, len(chatRemovalSnapshots))
 	if len(chatRemovalSnapshots) > 0 {
 		userIDs := make(map[int64]bool, len(chatRemovalSnapshots))
-		chatIDs := make(map[int64]bool, len(chatRemovalSnapshots))
 		for _, snapshot := range chatRemovalSnapshots {
 			chatRemovalChatIDs = append(chatRemovalChatIDs, snapshot.ChatID)
 			userIDs[snapshot.OwnerID] = true
-			chatIDs[snapshot.ChatID] = true
+			chatRemovalChatSet[snapshot.ChatID] = true
 			chatRemovalUpdates = append(chatRemovalUpdates, &tg.UpdateChatParticipantDelete{
 				ChatID:  snapshot.ChatID,
 				UserID:  snapshot.OwnerID,
@@ -1851,12 +1869,7 @@ func (h *handlers) handleGetDifferenceForConn(c *mtproto.Conn, r *mtproto.Reques
 			h.log.Error("get difference chat removal users", "user_id", r.UserID, "err", uerr)
 			return nil, nil, errInternal
 		}
-		chats, cerr := h.loadChats(r.Ctx, chatIDs, r.UserID)
-		if cerr != nil {
-			h.log.Error("get difference chat removal chats", "user_id", r.UserID, "err", cerr)
-			return nil, nil, errInternal
-		}
-		chatRemovalUsers, chatRemovalChats = users, chats
+		chatRemovalUsers = users
 	}
 	// Qts replay retains its independent 500-event cap. A client-ahead qts remains
 	// clamped to the current state.
@@ -1913,9 +1926,29 @@ func (h *handlers) handleGetDifferenceForConn(c *mtproto.Conn, r *mtproto.Reques
 	if includePinRefresh {
 		ptsLimit--
 	}
-	b, err := h.buildUpdateBatch(r.Ctx, r.UserID, req.Pts, state, ptsEvents, ptsLimit)
+	// The batch snapshot also covers the admin and removal chats. One snapshot
+	// renders every chat in the reply, so a chat cannot appear once as a live
+	// tg.Chat and once as a tg.ChatForbidden because the viewer left mid-reply.
+	subStreamChatIDs := make(map[int64]bool, len(adminChatIDs)+len(chatRemovalChatSet))
+	for id := range adminChatIDs {
+		subStreamChatIDs[id] = true
+	}
+	for id := range chatRemovalChatSet {
+		subStreamChatIDs[id] = true
+	}
+	b, err := h.buildUpdateBatch(r.Ctx, r.UserID, req.Pts, state, ptsEvents, ptsLimit, chatIDList(subStreamChatIDs))
 	if err != nil {
 		h.log.Error("build get difference updates", "user_id", r.UserID, "err", err)
+		return nil, nil, errInternal
+	}
+	adminChats, cerr := h.loadChatsFromSnapshot(r.Ctx, chatIDList(adminChatIDs), r.UserID, b.chatSnapshot)
+	if cerr != nil {
+		h.log.Error("get difference chat admin chats", "user_id", r.UserID, "err", cerr)
+		return nil, nil, errInternal
+	}
+	chatRemovalChats, cerr := h.loadChatsFromSnapshot(r.Ctx, chatIDList(chatRemovalChatSet), r.UserID, b.chatSnapshot)
+	if cerr != nil {
+		h.log.Error("get difference chat removal chats", "user_id", r.UserID, "err", cerr)
 		return nil, nil, errInternal
 	}
 	b.users = appendUniqueDifferenceUsers(b.users, adminUsers)

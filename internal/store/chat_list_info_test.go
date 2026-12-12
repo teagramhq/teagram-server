@@ -69,15 +69,17 @@ CROSS JOIN unnest($3::bigint[]) AS users(user_id)`, userIDs[0], chatIDs, userIDs
 	if err != nil {
 		t.Fatalf("chat list snapshot: %v", err)
 	}
-	if len(snapshot.Chats) != 100 || len(snapshot.ParticipantCounts) != 100 {
-		t.Fatalf("snapshot chats/counts = %d/%d, want 100/100", len(snapshot.Chats), len(snapshot.ParticipantCounts))
-	}
 	for _, id := range chatIDs {
-		if _, ok := snapshot.Chats[id]; !ok {
+		member, ok := snapshot.Member(id)
+		if !ok {
 			t.Errorf("chat %d missing from member snapshot", id)
+			continue
 		}
-		if got := snapshot.ParticipantCounts[id]; got != 200 {
+		if got := member.ParticipantCount; got != 200 {
 			t.Errorf("chat %d participant count = %d, want 200", id, got)
+		}
+		if member.RosterLoaded {
+			t.Errorf("chat %d roster loaded without being requested", id)
 		}
 	}
 }

@@ -853,8 +853,13 @@ func BuildUpdatesChatsWithAfterEventsHookForTest(s *store.Store, userID int64, f
 // BuildUpdateBatchForTest renders the given events through the batch renderer
 // for userID, so a test can present an event kind the store does not write.
 func BuildUpdateBatchForTest(s *store.Store, userID int64, events []store.Event) ([]tg.UpdateClass, []tg.UserClass, []tg.ChatClass, error) {
-	b, err := testHandlers(s).buildUpdateBatch(context.Background(), userID, 0, store.State{}, events, maxDiffEvents)
+	b, err := testHandlers(s).buildUpdateBatch(context.Background(), userID, 0, store.State{}, events, maxDiffEvents, nil)
 	return b.ups, b.users, b.chats, err
+}
+
+// CreateRowUsersForTest exposes createRowUsers for the external api_test package.
+func CreateRowUsersForTest(snapshot store.ChatListInfoSnapshot, chatID int64) ([]int64, error) {
+	return createRowUsers(snapshot, chatID)
 }
 
 // LoadUsersForTest exposes loadUsers for the external api_test package.

@@ -2769,7 +2769,11 @@ func (h *handlers) chatSearch(
 	}
 	var createUsers []int64
 	if createChatIDs != nil {
-		createUsers = createRowUsers(chatSnapshot, chatID)
+		createUsers, err = createRowUsers(chatSnapshot, chatID)
+		if err != nil {
+			h.log.Error("search messages create row roster", "chat_id", chatID, "err", err)
+			return nil, errInternal
+		}
 	}
 
 	tlMsgs := make([]tg.MessageClass, len(msgs))

@@ -14,18 +14,22 @@ import (
 // createRowUsers is the participant list for a ChatActionCreate row, read from
 // the snapshot that also holds the viewer's membership of chatID. A viewer the
 // snapshot does not show as a member gets nil, matching the empty user list
-// getDifference serves for the same event. The snapshot read fails if chatID was
-// not requested as a member-list chat, so a nil here always means non-member.
-func createRowUsers(snapshot store.ChatListInfoSnapshot, chatID int64) []int64 {
-	if _, member := snapshot.Chats[chatID]; !member {
-		return nil
+// getDifference serves for the same event. A member whose chat was not requested
+// as a member-list chat is an error, never an empty roster: an empty list would
+// read as an empty room.
+func createRowUsers(snapshot store.ChatListInfoSnapshot, chatID int64) ([]int64, error) {
+	member, ok := snapshot.Member(chatID)
+	if !ok {
+		return nil, nil
 	}
-	parts := snapshot.Participants[chatID]
-	ids := make([]int64, len(parts))
-	for i, p := range parts {
+	if !member.RosterLoaded {
+		return nil, fmt.Errorf("create row roster for member chat %d was not loaded", chatID)
+	}
+	ids := make([]int64, len(member.Participants))
+	for i, p := range member.Participants {
 		ids[i] = p.UserID
 	}
-	return ids
+	return ids, nil
 }
 
 // maxChannelDialogs caps the channels one getDialogs reply carries.
@@ -197,7 +201,12 @@ func (h *handlers) handleGetDialogs(r *mtproto.Request) (bin.Encoder, error) {
 		if m.Action != store.ChatActionCreate {
 			continue
 		}
-		topCreateUsers[i] = createRowUsers(chatSnapshot, m.PeerID)
+		users, err := createRowUsers(chatSnapshot, m.PeerID)
+		if err != nil {
+			h.log.Error("get dialogs create row roster", "user_id", r.UserID, "chat_id", m.PeerID, "err", err)
+			return nil, errInternal
+		}
+		topCreateUsers[i] = users
 		for _, id := range topCreateUsers[i] {
 			peerIDs[id] = true
 		}

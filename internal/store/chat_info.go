@@ -24,12 +24,43 @@ type ChatInfoSnapshot struct {
 // ChatListInfoSnapshot is the bounded read set for messages.getChats and for
 // any reply that renders a basic chat for a viewer. Membership, metadata, counts
 // and the requested member lists all come from one repeatable-read snapshot.
+// The fields are unexported so a caller cannot attach a count or roster to a
+// chat the viewer is not a member of; read them through Member.
 type ChatListInfoSnapshot struct {
-	Chats             map[int64]Chat
-	ParticipantCounts map[int64]int64
-	// Participants holds the member list of each requested chat the viewer is a
+	chats             map[int64]Chat
+	participantCounts map[int64]int64
+	// participants holds the member list of each requested chat the viewer is a
 	// member of. A chat the viewer is not in has no entry.
-	Participants map[int64][]Participant
+	participants map[int64][]Participant
+	// rosterLoaded marks the member chats whose member list was requested.
+	rosterLoaded map[int64]bool
+}
+
+// ChatListMember is a viewer's membership of one chat in a ChatListInfoSnapshot,
+// with the chat, its participant count and, when requested, its roster.
+type ChatListMember struct {
+	Chat             Chat
+	ParticipantCount int64
+	// Participants is the member list. It is only meaningful when RosterLoaded is
+	// true; otherwise the snapshot never read the roster.
+	Participants []Participant
+	RosterLoaded bool
+}
+
+// Member returns the chat, its participant count and its roster from the
+// snapshot. ok is false when the viewer is not a member of chatID in the
+// snapshot, including a chat that does not exist.
+func (s ChatListInfoSnapshot) Member(chatID int64) (ChatListMember, bool) {
+	chat, ok := s.chats[chatID]
+	if !ok {
+		return ChatListMember{}, false
+	}
+	return ChatListMember{
+		Chat:             chat,
+		ParticipantCount: s.participantCounts[chatID],
+		Participants:     s.participants[chatID],
+		RosterLoaded:     s.rosterLoaded[chatID],
+	}, true
 }
 
 // SetChatInfoSnapshotHook installs the test-only pause between the membership
@@ -57,13 +88,14 @@ func (s *Store) ChatListInfoForMemberSnapshot(ctx context.Context, viewerID int6
 }
 
 // ChatListInfoWithParticipantsForMemberSnapshot is ChatListInfoForMemberSnapshot
-// that also returns the member list of each participantChatIDs entry the viewer
-// is a member of. Membership, metadata, counts and member lists come from one
+// that also loads the member list of each participantChatIDs entry the viewer is
+// a member of. Membership, metadata, counts and member lists come from one
 // repeatable-read snapshot, so a reply built from it never pairs a member list
 // from one moment with a membership decision from another. participantChatIDs
 // must be a subset of chatIDs; a caller that asks for a member list it did not
-// request in chatIDs gets an error, not a silently empty list. A requested chat
-// the viewer is not a member of still gets no member list, which is the
+// request in chatIDs gets an error. A requested chat the viewer is a member of
+// but whose list was not requested is a member with RosterLoaded false. A
+// requested chat the viewer is not a member of gets no member list, which is the
 // intended result for a removed viewer. With none requested the member-list
 // query does not run.
 func (s *Store) ChatListInfoWithParticipantsForMemberSnapshot(ctx context.Context, viewerID int64, chatIDs, participantChatIDs []int64) (ChatListInfoSnapshot, error) {
@@ -77,9 +109,10 @@ func (s *Store) ChatListInfoWithParticipantsForMemberSnapshot(ctx context.Contex
 		}
 	}
 	snapshot := ChatListInfoSnapshot{
-		Chats:             map[int64]Chat{},
-		ParticipantCounts: map[int64]int64{},
-		Participants:      map[int64][]Participant{},
+		chats:             map[int64]Chat{},
+		participantCounts: map[int64]int64{},
+		participants:      map[int64][]Participant{},
+		rosterLoaded:      map[int64]bool{},
 	}
 	if len(chatIDs) == 0 {
 		return snapshot, nil
@@ -108,7 +141,7 @@ func (s *Store) ChatListInfoWithParticipantsForMemberSnapshot(ctx context.Contex
 	selectedIDs := make([]int64, 0, len(chatRows))
 	for _, row := range chatRows {
 		chat := chatFromRow(row)
-		snapshot.Chats[chat.ID] = chat
+		snapshot.chats[chat.ID] = chat
 		selectedIDs = append(selectedIDs, chat.ID)
 	}
 	if len(selectedIDs) == 0 {
@@ -126,7 +159,7 @@ func (s *Store) ChatListInfoWithParticipantsForMemberSnapshot(ctx context.Contex
 		return ChatListInfoSnapshot{}, fmt.Errorf("count member chat participants: %w", err)
 	}
 	for _, row := range countRows {
-		snapshot.ParticipantCounts[row.ChatID] = row.ParticipantCount
+		snapshot.participantCounts[row.ChatID] = row.ParticipantCount
 	}
 
 	memberListIDs := make([]int64, 0, len(participantChatIDs))
@@ -141,9 +174,12 @@ func (s *Store) ChatListInfoWithParticipantsForMemberSnapshot(ctx context.Contex
 			return ChatListInfoSnapshot{}, fmt.Errorf("select member chat participants: %w", err)
 		}
 		for _, row := range participantRows {
-			snapshot.Participants[row.ChatID] = append(snapshot.Participants[row.ChatID], Participant{
+			snapshot.participants[row.ChatID] = append(snapshot.participants[row.ChatID], Participant{
 				UserID: row.UserID, InviterID: row.InviterID, Date: row.Date.Time, Admin: row.IsAdmin,
 			})
+		}
+		for _, id := range memberListIDs {
+			snapshot.rosterLoaded[id] = true
 		}
 	}
 
