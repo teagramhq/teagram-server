@@ -131,7 +131,9 @@ func (h *handlers) handleBindTempAuthKey(c *mtproto.Conn, r *mtproto.Request) (b
 	}
 	reason := "temporary key missing"
 	if exists {
-		reason = "temporary key expired before the bind"
+		// The same write refuses an expires_at that is not in the future, so
+		// name both causes rather than blame the stored key alone.
+		reason = "temporary key expired or expires_at not in the future"
 	}
 	h.logBindRefused(tempID, reason)
 	return nil, errEncryptedMessageInvalid

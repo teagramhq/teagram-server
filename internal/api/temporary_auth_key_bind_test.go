@@ -241,6 +241,13 @@ func TestBindTempAuthKeyLogsEveryRefusalWithoutKeyMaterial(t *testing.T) {
 			bind.EncryptedMessage[8] ^= 0x01
 			return unhandledGatedServeClientFrame(t, f.temp, msgID, bind)
 		}},
+		{"expires_at not in the future", "temporary key expired or expires_at not in the future", func(t *testing.T, f bindFixture, msgID int64) []byte {
+			t.Helper()
+			parts := f.validParts(msgID)
+			past := int(time.Now().Add(-time.Minute).Unix())
+			parts.inner.ExpiresAt, parts.requestExpires = past, past
+			return unhandledGatedServeClientFrame(t, f.temp, msgID, parts.request(t, f.perm))
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
