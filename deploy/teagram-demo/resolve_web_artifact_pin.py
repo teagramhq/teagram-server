@@ -24,7 +24,7 @@ from typing import Any, Callable
 API_ROOT = "https://api.github.com/repos/teagramhq/teagram-web"
 PUBLICATION_RUNS_URL = (
     f"{API_ROOT}/actions/workflows/private-artifact.yml/runs"
-    "?branch=master&event=push&head_sha={source_commit}&status=success&per_page=100"
+    "?branch=master&event=push&head_sha={source_commit}&per_page=100"
 )
 LIVE_MANIFEST_URL = "https://web.teagram.io/mtproto-target.json"
 MAX_FETCH_ATTEMPTS = 6
@@ -330,6 +330,8 @@ def resolve_published_identity(
     if not isinstance(records, list):
         raise ValueError("master publication runs are invalid")
 
+    # The runs listing's status filter can omit a successful run, so each run's own
+    # record decides whether it qualifies.
     candidates = sorted(
         (
             record["run_number"],
@@ -338,6 +340,10 @@ def resolve_published_identity(
         for record in records
         if isinstance(record, dict)
         and record.get("head_sha") == source_commit
+        and record.get("head_branch") == "master"
+        and record.get("event") == "push"
+        and record.get("status") == "completed"
+        and record.get("conclusion") == "success"
         and type(record.get("run_number")) is int
         and record.get("run_number", 0) > 0
         and type(record.get("id")) is int

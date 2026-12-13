@@ -77,6 +77,10 @@ def published_responses() -> dict[str, Any]:
 
 def fake_fetch(responses: dict[str, Any]):
     def fetch(url: str) -> Any:
+        # Like GitHub's workflow-runs listing today: a query with a status filter
+        # omits the successful master push run even though it exists.
+        if "/actions/workflows/private-artifact.yml/runs?" in url and "status=" in url:
+            return {"total_count": 0, "workflow_runs": []}
         if url not in responses:
             raise AssertionError(f"unexpected upstream request: {url}")
         return responses[url]
@@ -627,7 +631,40 @@ def check_live_publication_fails_closed() -> None:
         raise SystemExit("resolver accepted a publication that changed during validation")
 
 
+def check_only_completed_successful_master_push_runs_qualify() -> None:
+    qualifying = published_responses()[RUNS_URL]["workflow_runs"][0]
+    non_qualifying = {
+        "in progress": {"status": "in_progress", "conclusion": None},
+        "failed": {"conclusion": "failure"},
+        "cancelled": {"conclusion": "cancelled"},
+        "on another branch": {"head_branch": "feature"},
+        "from another event": {"event": "pull_request"},
+    }
+    for label, changes in non_qualifying.items():
+        responses = published_responses()
+        responses[RUNS_URL] = {"workflow_runs": [dict(qualifying, **changes)]}
+        try:
+            MODULE.resolve_published_identity(
+                SOURCE_SHA, ARTIFACT_DIGEST, fetch=fake_fetch(responses)
+            )
+        except ValueError as error:
+            if "no successful master publication run" not in str(error):
+                raise SystemExit(f"run {label} failed for the wrong reason: {error}")
+            continue
+        raise SystemExit(f"resolver accepted a run that is {label}")
+
+    newer_failure = dict(qualifying, id=RUN_ID + 1, run_number=24, conclusion="failure")
+    responses = published_responses()
+    responses[RUNS_URL] = {"workflow_runs": [newer_failure, qualifying]}
+    resolved = MODULE.resolve_published_identity(
+        SOURCE_SHA, ARTIFACT_DIGEST, fetch=fake_fetch(responses)
+    )
+    if resolved["runId"] != RUN_ID:
+        raise SystemExit("a newer non-qualifying run displaced the successful master run")
+
+
 def main() -> None:
+    check_only_completed_successful_master_push_runs_qualify()
     check_fetch_retries_transient_errors()
     check_fetch_recovers_after_gateway_outage()
     check_fetch_uses_github_token_when_configured()
