@@ -873,16 +873,19 @@ func (c *Conn) setKey(key crypto.AuthKey) {
 }
 
 // setKeyWithIdentity publishes the key for the frame being handled. When the
-// key resolves to another user, or to none, the previous owner is cleared in
-// the same writer-lock section that installs the cipher. A push for that owner
-// checks the owner under writeMu, so none can be encrypted with the new key.
+// key resolves to another user, or to none, or changes its authorization key,
+// the previous owner is cleared in the same writer-lock section that installs
+// the cipher. A push for that owner checks the owner under writeMu, so none can
+// be encrypted with the new key. A same-user switch is admitted again after the
+// frame, which takes the owner back only once the new registration is checked.
 func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 	key := resolution.key
 	cipherKeyID := key.IntID()
 	authorizationID := AuthKeyIDInt64(resolution.authorizationKeyID)
 	c.writeMu.Lock()
 	cipherChanged := c.authKey.IntID() != cipherKeyID
-	keyChanged := cipherChanged || c.authKeyID.Load() != authorizationID
+	authChanged := c.authKeyID.Load() != authorizationID
+	keyChanged := cipherChanged || authChanged
 	c.authKey = key
 	c.authKeyID.Store(authorizationID)
 	c.cipherAuthKeyID.Store(cipherKeyID)
@@ -894,7 +897,7 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 	c.temporaryExpiresAt.Store(expiresAt)
 	c.ackBinding.Store(&readAheadAckBinding{key: key, session: c.sessionID})
 	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: authorizationID, Session: c.sessionID})
-	if c.owner != 0 && c.owner != resolution.userID {
+	if c.owner != 0 && (c.owner != resolution.userID || authChanged) {
 		c.setOwnerLocked(0)
 	}
 	if keyChanged {

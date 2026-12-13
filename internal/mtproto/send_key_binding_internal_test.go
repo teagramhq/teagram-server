@@ -181,3 +181,34 @@ func TestInstallingUnboundTemporaryKeyDisownsBeforePushes(t *testing.T) {
 		t.Fatalf("transport writes = %d, want 0", got)
 	}
 }
+
+// TestSwitchToTemporaryKeyOfSameUserDisownsBeforePushes covers a socket that
+// moves from permanent key A to a temporary key bound to another permanent key
+// of the same user. The resolved user does not change, but the authorization
+// key does, so the socket is disowned until registration is checked again
+// after the frame. A push for the user must not be written under the new key.
+func TestSwitchToTemporaryKeyOfSameUserDisownsBeforePushes(t *testing.T) {
+	t.Parallel()
+
+	perm := switchTestKey(0x10)
+	permB := switchTestKey(0x40)
+	temp := switchTestKey(0x80)
+	transport := &keyBindingTestTransport{}
+	conn := NewTestConn(transport, perm)
+	conn.setOwner(7)
+
+	conn.setKeyWithIdentity(NewTemporaryAuthKeyResolution(
+		temp, AuthKeyIDInt64(permB.ID), 7, false, PendingLogin{}, time.Now().Add(time.Hour),
+	))
+
+	pushed, err := conn.PushTo(context.Background(), 7, &mt.Pong{PingID: 1}, 0)
+	if err != nil {
+		t.Fatalf("push after the switch: %v", err)
+	}
+	if pushed {
+		t.Fatal("push for the user was written under a temporary key bound to another authorization key before registration was checked")
+	}
+	if got := transport.frameCount(); got != 0 {
+		t.Fatalf("transport writes = %d, want 0", got)
+	}
+}
