@@ -112,7 +112,6 @@ func TestBindTemporaryAuthKeyRefusesExpiredRequestOrRow(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("postgres", func(t *testing.T) {
-		pgtest.SkipSQLite(t, "uses PostgreSQL clock timestamps and raw PostgreSQL store queries")
 		t.Parallel()
 		s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
 		if err != nil {
@@ -124,11 +123,7 @@ func TestBindTemporaryAuthKeyRefusesExpiredRequestOrRow(t *testing.T) {
 			}
 		})
 		assertExpiredBindsRefused(ctx, t, s, func(id int64) {
-			if _, err := s.rawDB().Exec(ctx,
-				`UPDATE temporary_auth_keys SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, id,
-			); err != nil {
-				t.Fatalf("expire Postgres temporary key: %v", err)
-			}
+			expireTemporaryAuthKeyForSweep(t, ctx, s, id)
 		})
 	})
 
