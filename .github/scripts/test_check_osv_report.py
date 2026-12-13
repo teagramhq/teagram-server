@@ -17,6 +17,7 @@ from check_osv_report import (
     analyze,
     analyze_govulncheck_findings,
     parse_govulncheck_report,
+    reachable_names,
     summary_text,
 )
 
@@ -246,10 +247,10 @@ class CheckOSVReportTest(unittest.TestCase):
 
             findings = parse_govulncheck_report(report_path)
 
-        self.assertEqual(list(findings), ["GO-2026-1"])
-        self.assertEqual(findings["GO-2026-1"]["osv"], osv_metadata)
+        self.assertEqual(list(findings), [("GO-2026-1", "")])
+        self.assertEqual(findings[("GO-2026-1", "")]["osv"], osv_metadata)
         self.assertEqual(
-            findings["GO-2026-1"]["finding"]["fixed_version"], "go1.25.4"
+            findings[("GO-2026-1", "")]["finding"]["fixed_version"], "go1.25.4"
         )
 
     def test_main_fails_for_govulncheck_only_fixed_high_finding(self) -> None:
@@ -325,7 +326,7 @@ class CheckOSVReportTest(unittest.TestCase):
         self.assertEqual(without_fixes, ["GO-2026-4 reachable via govulncheck"])
         self.assertIn(
             "GO-2026-4 reachable via govulncheck",
-            summary_text(list(findings), without_fixes),
+            summary_text(reachable_names(findings), without_fixes),
         )
 
     def test_fixed_reachable_govulncheck_finding_without_severity_fails_closed(self) -> None:
@@ -401,6 +402,116 @@ class CheckOSVReportTest(unittest.TestCase):
 
         self.assertEqual(failures, [])
         self.assertEqual(without_fixes, [])
+
+    def test_reachable_advisory_in_two_modules_fails_each_fixed_module(self) -> None:
+        findings = govulncheck_findings(
+            {"config": {"scanner_name": "govulncheck"}},
+            {
+                "osv": vulnerability(
+                    "GO-2026-7051",
+                    "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+                    "v1.27.5",
+                )
+            },
+            {
+                "finding": {
+                    "osv": "GO-2026-7051",
+                    "fixed_version": "v1.27.5",
+                    "trace": [{"module": "stdlib", "function": "net/http.Serve"}],
+                }
+            },
+            {
+                "finding": {
+                    "osv": "GO-2026-7051",
+                    "fixed_version": "v0.64.0",
+                    "trace": [
+                        {"module": "golang.org/x/net", "function": "http2.ReadFrame"}
+                    ],
+                }
+            },
+        )
+
+        failures, without_fixes = analyze_govulncheck_findings(findings)
+
+        self.assertEqual(without_fixes, [])
+        self.assertEqual(len(failures), 2)
+        self.assertTrue(
+            any(
+                "GO-2026-7051 in stdlib" in failure and "fixed version: v1.27.5" in failure
+                for failure in failures
+            )
+        )
+        self.assertTrue(
+            any(
+                "GO-2026-7051 in golang.org/x/net" in failure
+                and "fixed version: v0.64.0" in failure
+                for failure in failures
+            )
+        )
+
+    def test_unfixed_module_of_multi_module_advisory_is_listed_without_fix(self) -> None:
+        findings = govulncheck_findings(
+            {"config": {"scanner_name": "govulncheck"}},
+            {
+                "osv": vulnerability(
+                    "GO-2026-7051",
+                    "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+                    "v1.27.5",
+                )
+            },
+            {
+                "finding": {
+                    "osv": "GO-2026-7051",
+                    "fixed_version": "v1.27.5",
+                    "trace": [{"module": "stdlib", "function": "net/http.Serve"}],
+                }
+            },
+            {
+                "finding": {
+                    "osv": "GO-2026-7051",
+                    "trace": [
+                        {"module": "golang.org/x/net", "function": "http2.ReadFrame"}
+                    ],
+                }
+            },
+        )
+
+        failures, without_fixes = analyze_govulncheck_findings(findings)
+
+        self.assertEqual(len(failures), 1)
+        self.assertIn("GO-2026-7051 in stdlib", failures[0])
+        self.assertIn("fixed version: v1.27.5", failures[0])
+        self.assertEqual(
+            without_fixes,
+            ["GO-2026-7051 in golang.org/x/net reachable via govulncheck"],
+        )
+
+    def test_same_module_conflicting_fixed_versions_still_raise(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError, "conflicting fixed versions for GO-2026-7051"
+        ):
+            govulncheck_findings(
+                {"config": {"scanner_name": "govulncheck"}},
+                {"osv": {"id": "GO-2026-7051"}},
+                {
+                    "finding": {
+                        "osv": "GO-2026-7051",
+                        "fixed_version": "v0.63.0",
+                        "trace": [
+                            {"module": "golang.org/x/net", "function": "http2.ReadFrame"}
+                        ],
+                    }
+                },
+                {
+                    "finding": {
+                        "osv": "GO-2026-7051",
+                        "fixed_version": "v0.64.0",
+                        "trace": [
+                            {"module": "golang.org/x/net", "function": "http2.Dial"}
+                        ],
+                    }
+                },
+            )
 
     def test_reachable_govulncheck_finding_requires_osv_metadata(self) -> None:
         with self.assertRaisesRegex(ValueError, "missing OSV metadata"):

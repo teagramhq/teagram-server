@@ -228,7 +228,8 @@ def analyze(report: dict[str, Any]) -> tuple[list[str], list[str]]:
     return sorted(failures), sorted(without_fixes)
 
 
-def parse_govulncheck_report(report_path: Path) -> dict[str, dict[str, Any]]:
+def parse_govulncheck_report(report_path: Path) -> dict[tuple[str, str], dict[str, Any]]:
+    """Return reachable findings keyed by (advisory ID, vulnerable module)."""
     try:
         text = report_path.read_text(encoding="utf-8")
     except OSError as error:
@@ -258,7 +259,7 @@ def parse_govulncheck_report(report_path: Path) -> dict[str, dict[str, Any]]:
         raise ValueError("govulncheck report is missing its scanner configuration")
 
     osv_entries: dict[str, dict[str, Any]] = {}
-    findings: dict[str, dict[str, Any]] = {}
+    findings: dict[tuple[str, str], dict[str, Any]] = {}
     for message in messages:
         if "osv" in message:
             vulnerability = message["osv"]
@@ -286,13 +287,20 @@ def parse_govulncheck_report(report_path: Path) -> dict[str, dict[str, Any]]:
         trace = finding.get("trace", [])
         if not isinstance(trace, list):
             raise ValueError("govulncheck emitted an invalid finding trace")
-        if any(
-            isinstance(frame, dict)
+        reachable_frames = [
+            frame
+            for frame in trace
+            if isinstance(frame, dict)
             and isinstance(frame.get("function"), str)
             and frame["function"]
-            for frame in trace
-        ):
-            existing = findings.get(identifier)
+        ]
+        if reachable_frames:
+            # The first frame is the vulnerable symbol, so its module is the one the fix applies to.
+            module = reachable_frames[0].get("module", "")
+            if not isinstance(module, str):
+                raise ValueError("govulncheck emitted an invalid finding module")
+            key = (identifier, module)
+            existing = findings.get(key)
             if (
                 existing is not None
                 and existing.get("fixed_version")
@@ -303,31 +311,57 @@ def parse_govulncheck_report(report_path: Path) -> dict[str, dict[str, Any]]:
                     f"govulncheck emitted conflicting fixed versions for {identifier}"
                 )
             if existing is None or (not existing.get("fixed_version") and fixed_version):
-                findings[identifier] = finding
+                findings[key] = finding
 
-    missing_metadata = sorted(findings.keys() - osv_entries.keys())
+    missing_metadata = sorted({identifier for identifier, _ in findings} - osv_entries.keys())
     if missing_metadata:
         raise ValueError(
             "govulncheck findings are missing OSV metadata: " + ", ".join(missing_metadata)
         )
     return {
-        identifier: {"finding": findings[identifier], "osv": osv_entries[identifier]}
-        for identifier in sorted(findings)
+        key: {"finding": findings[key], "osv": osv_entries[key[0]]}
+        for key in sorted(findings)
     }
 
 
+def advisory_modules(
+    findings: dict[tuple[str, str], dict[str, Any]],
+) -> dict[str, set[str]]:
+    modules: dict[str, set[str]] = {}
+    for identifier, module in findings:
+        modules.setdefault(identifier, set()).add(module)
+    return modules
+
+
+def reachable_name(
+    identifier: str,
+    module: str,
+    modules: dict[str, set[str]],
+) -> str:
+    """Name a reachable finding, adding its module only when the advisory spans several."""
+    if len(modules[identifier]) > 1:
+        return f"{identifier} in {module or 'unknown module'}"
+    return identifier
+
+
+def reachable_names(findings: dict[tuple[str, str], dict[str, Any]]) -> list[str]:
+    modules = advisory_modules(findings)
+    return [reachable_name(identifier, module, modules) for identifier, module in sorted(findings)]
+
+
 def analyze_govulncheck_findings(
-    findings: dict[str, dict[str, Any]],
+    findings: dict[tuple[str, str], dict[str, Any]],
     aliased_severities: dict[str, bool] | None = None,
 ) -> tuple[list[str], list[str]]:
     failures: set[str] = set()
     without_fixes: set[str] = set()
     aliased_severities = aliased_severities or {}
-    for identifier, joined in findings.items():
+    modules = advisory_modules(findings)
+    for (identifier, module), joined in findings.items():
         vulnerability = joined["osv"]
         finding = joined["finding"]
         fixed_version = finding.get("fixed_version", "")
-        item = f"{identifier} reachable via govulncheck"
+        item = f"{reachable_name(identifier, module, modules)} reachable via govulncheck"
         if not fixed_version:
             without_fixes.add(item)
             continue
@@ -378,7 +412,7 @@ def main() -> int:
         )
         failures = sorted(set(failures) | set(govulncheck_failures))
         without_fixes = sorted(set(without_fixes) | set(govulncheck_without_fixes))
-        summary = summary_text(sorted(reachable_findings), without_fixes)
+        summary = summary_text(reachable_names(reachable_findings), without_fixes)
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary_path:
             with Path(summary_path).open("a", encoding="utf-8") as output:
