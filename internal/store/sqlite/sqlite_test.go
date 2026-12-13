@@ -1414,7 +1414,7 @@ func TestEncryptedRollbackJournalDoesNotContainPlaintext(t *testing.T) {
 func TestOpenEnforcesSingleProcessPerDatabase(t *testing.T) {
 	const helperEnv = "TEAGRAM_SQLITE_LOCK_HELPER"
 	if os.Getenv(helperEnv) == "1" {
-		_, err := Open(os.Getenv("TEAGRAM_SQLITE_LOCK_PATH"), testKey(), Options{})
+		_, err := Open(helperDatabasePath(t, "store.db"), testKey(), Options{})
 		if err == nil {
 			t.Fatal("second process opened a database that is already in use")
 		}
@@ -1434,16 +1434,7 @@ func TestOpenEnforcesSingleProcessPerDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	command := os.Args[0]
-	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
-	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command = emulator
-		args = append([]string{os.Args[0]}, args...)
-	}
-	//nolint:gosec // command is this test binary or its configured local emulator.
-	cmd := exec.CommandContext(context.Background(), command, args...)
-	cmd.Env = append(os.Environ(), helperEnv+"=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
-	output, err := cmd.CombinedOutput()
+	output, err := runSQLiteHelperProcess(t, "TestOpenEnforcesSingleProcessPerDatabase", filepath.Dir(path), helperEnv+"=1")
 	if err != nil {
 		t.Fatalf("second-process open helper failed: %v\n%s", err, output)
 	}
@@ -1502,16 +1493,7 @@ func TestCloseKeepsProcessLockWhileRowsAreActive(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	command := os.Args[0]
-	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
-	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command = emulator
-		args = append([]string{os.Args[0]}, args...)
-	}
-	//nolint:gosec // command is this test binary or its configured local emulator.
-	cmd := exec.CommandContext(context.Background(), command, args...)
-	cmd.Env = append(os.Environ(), "TEAGRAM_SQLITE_LOCK_HELPER=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
-	output, err := cmd.CombinedOutput()
+	output, err := runSQLiteHelperProcess(t, "TestOpenEnforcesSingleProcessPerDatabase", filepath.Dir(path), "TEAGRAM_SQLITE_LOCK_HELPER=1")
 	if err != nil {
 		closeTestRows(t, rows)
 		t.Fatalf("second-process open helper failed during shutdown: %v\n%s", err, output)
@@ -1922,7 +1904,7 @@ func TestCloseKeepsProcessLockWhileTransactionIsActive(t *testing.T) {
 func TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses(t *testing.T) {
 	const helperEnv = "TEAGRAM_SQLITE_HARDLINK_HELPER"
 	if os.Getenv(helperEnv) == "1" {
-		_, err := Open(os.Getenv("TEAGRAM_SQLITE_LOCK_PATH"), testKey(), Options{})
+		_, err := Open(helperDatabasePath(t, "store-alias.db"), testKey(), Options{})
 		if err == nil {
 			t.Fatal("second process opened a hard-linked database alias")
 		}
@@ -1947,16 +1929,7 @@ func TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses(t *testing.T) {
 		t.Fatalf("create hard-linked database alias: %v", err)
 	}
 
-	command := os.Args[0]
-	args := []string{"-test.run=^TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses$"}
-	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command = emulator
-		args = append([]string{os.Args[0]}, args...)
-	}
-	//nolint:gosec // command is this test binary or its configured local emulator.
-	cmd := exec.CommandContext(context.Background(), command, args...)
-	cmd.Env = append(os.Environ(), helperEnv+"=1", "TEAGRAM_SQLITE_LOCK_PATH="+alias)
-	output, err := cmd.CombinedOutput()
+	output, err := runSQLiteHelperProcess(t, "TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses", dir, helperEnv+"=1")
 	if err != nil {
 		t.Fatalf("second-process alias helper failed: %v\n%s", err, output)
 	}
@@ -2014,7 +1987,7 @@ func TestOpenRejectsWrongKey(t *testing.T) {
 func TestOpenWrongKeyPreservesUncheckpointedWAL(t *testing.T) {
 	const helperEnv = "TEAGRAM_SQLITE_UNCLEAN_SHUTDOWN_HELPER"
 	if os.Getenv(helperEnv) == "1" {
-		h, err := Open(os.Getenv("TEAGRAM_SQLITE_UNCLEAN_SHUTDOWN_PATH"), testKey(), Options{})
+		h, err := Open(helperDatabasePath(t, "store.db"), testKey(), Options{})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
@@ -2034,16 +2007,7 @@ func TestOpenWrongKeyPreservesUncheckpointedWAL(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "store.db")
-	command := os.Args[0]
-	args := []string{"-test.run=^TestOpenWrongKeyPreservesUncheckpointedWAL$"}
-	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command = emulator
-		args = append([]string{os.Args[0]}, args...)
-	}
-	//nolint:gosec // command is this test binary or its configured local emulator.
-	cmd := exec.CommandContext(context.Background(), command, args...)
-	cmd.Env = append(os.Environ(), helperEnv+"=1", "TEAGRAM_SQLITE_UNCLEAN_SHUTDOWN_PATH="+path)
-	output, err := cmd.CombinedOutput()
+	output, err := runSQLiteHelperProcess(t, "TestOpenWrongKeyPreservesUncheckpointedWAL", filepath.Dir(path), helperEnv+"=1")
 	if err != nil {
 		t.Fatalf("unclean-shutdown helper failed: %v\n%s", err, output)
 	}
@@ -4695,18 +4659,49 @@ func closeTestDB(t *testing.T, h *DB) {
 	}
 }
 
-func assertSecondProcessOpenFails(t *testing.T, path string) {
+// runSQLiteHelperProcess re-runs this test binary, or the configured local
+// emulator, as a child process that executes only testName. The child starts
+// in dir and opens its database by a fixed name there (see helperDatabasePath),
+// so no path is passed through the environment or the command line.
+func runSQLiteHelperProcess(t *testing.T, testName, dir string, env ...string) ([]byte, error) {
 	t.Helper()
-	command := os.Args[0]
-	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
+	self, err := filepath.Abs(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := self
+	args := []string{"-test.run=^" + testName + "$"}
 	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command = emulator
-		args = append([]string{os.Args[0]}, args...)
+		command, err = filepath.Abs(emulator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args = append([]string{self}, args...)
 	}
 	//nolint:gosec // command is this test binary or its configured local emulator.
 	cmd := exec.CommandContext(context.Background(), command, args...)
-	cmd.Env = append(os.Environ(), "TEAGRAM_SQLITE_LOCK_HELPER=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
-	output, err := cmd.CombinedOutput()
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
+	return cmd.CombinedOutput()
+}
+
+// helperDatabasePath names the database a child process opens: name inside the
+// working directory the parent started the child in.
+func helperDatabasePath(t *testing.T, name string) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, name)
+}
+
+func assertSecondProcessOpenFails(t *testing.T, path string) {
+	t.Helper()
+	if filepath.Base(path) != "store.db" {
+		t.Fatalf("second-process helper opens store.db in its working directory, got %q", path)
+	}
+	output, err := runSQLiteHelperProcess(t, "TestOpenEnforcesSingleProcessPerDatabase", filepath.Dir(path), "TEAGRAM_SQLITE_LOCK_HELPER=1")
 	if err != nil {
 		t.Fatalf("second-process open helper failed: %v\n%s", err, output)
 	}
