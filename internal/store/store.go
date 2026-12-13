@@ -151,6 +151,11 @@ type Store struct {
 	// commit membership changes between reads and verify snapshot consistency.
 	chatListInfoSnapshotHook func([]int64)
 
+	// chatListInfoBeforeSnapshotHook is a test-only callback fired before the
+	// member-chat snapshot opens. It lets tests commit membership changes between a
+	// caller's earlier reads and the chat snapshot that follows.
+	chatListInfoBeforeSnapshotHook func()
+
 	// channelFullInfoSnapshotHook is a test-only callback fired after the
 	// channel and viewer membership are selected and before full-info hydration.
 	// It lets tests commit a removal or ban between those reads and verify that

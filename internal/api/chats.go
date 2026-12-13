@@ -711,12 +711,12 @@ func (h *handlers) handleGetChats(r *mtproto.Request) (bin.Encoder, error) {
 	}
 	chats := make([]tg.ChatClass, 0, len(chatIDs))
 	for _, id := range chatIDs {
-		chat, ok := snapshot.Chats[id]
+		member, ok := snapshot.Member(id)
 		if !ok {
 			chats = append(chats, &tg.ChatForbidden{ID: id, Title: ""})
 			continue
 		}
-		wireChat, err := h.chatToTL(r.Ctx, chat, int(snapshot.ParticipantCounts[id]), r.UserID)
+		wireChat, err := h.chatToTL(r.Ctx, member.Chat, int(member.ParticipantCount), r.UserID)
 		if err != nil {
 			h.log.Error("get chats photo", "chat_id", id, "user_id", r.UserID, "err", err)
 			return nil, errInternal

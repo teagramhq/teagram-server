@@ -190,6 +190,7 @@ type Querier interface {
 	ChatByID(ctx context.Context, id int64) (db.Chat, error)
 	ChatByIDForUpdate(ctx context.Context, id int64) (db.Chat, error)
 	ChatMessageCopiesForDeletion(ctx context.Context, arg db.ChatMessageCopiesForDeletionParams) ([]db.Message, error)
+	ChatMarkedParticipantsByChatUsers(ctx context.Context, arg db.ChatMarkedParticipantsByChatUsersParams) ([]db.ChatParticipant, error)
 	ChatParticipantCountsByChatIDs(ctx context.Context, chatIds []int64) ([]db.ChatParticipantCountsByChatIDsRow, error)
 	ChatParticipants(ctx context.Context, chatID int64) ([]db.ChatParticipant, error)
 	ChatParticipantsByChatIDs(ctx context.Context, chatIds []int64) ([]db.ChatParticipant, error)

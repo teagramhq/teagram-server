@@ -2571,6 +2571,28 @@ func (q *sqliteQuerier) ChatMessageCopiesForDeletion(ctx context.Context, arg db
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) ChatMarkedParticipantsByChatUsers(ctx context.Context, arg db.ChatMarkedParticipantsByChatUsersParams) ([]db.ChatParticipant, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChatMarkedParticipantsByChatUsersParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChatParticipant
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChatMarkedParticipantsByChatUsers(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChatParticipant
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ChatParticipant](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChatParticipant
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) ChatParticipantCountsByChatIDs(ctx context.Context, chatIds []int64) ([]db.ChatParticipantCountsByChatIDsRow, error) {
 	sqliteArg0, err := sqliteConvert[[]int64](chatIds)
 	if err != nil {
