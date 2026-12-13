@@ -350,6 +350,14 @@ func TestBindTempAuthKeyRejectsEveryUnverifiedField(t *testing.T) {
 // helper always writes 0, so the non-zero case is encrypted here.
 func encryptBindWithSeqNo(t *testing.T, perm crypto.AuthKey, msgID int64, seqNo int32, inner crypto.BindAuthKeyInner) []byte {
 	t.Helper()
+	return encryptBindEnvelope(t, perm, msgID, seqNo, inner, nil)
+}
+
+// encryptBindEnvelope builds the bind envelope. A non-nil headerMsgKey is written
+// as the envelope's msg_key and keys its encryption in place of the digest of
+// the plaintext, so the envelope decrypts cleanly and only the digest disagrees.
+func encryptBindEnvelope(t *testing.T, perm crypto.AuthKey, msgID int64, seqNo int32, inner crypto.BindAuthKeyInner, headerMsgKey *bin.Int128) []byte {
+	t.Helper()
 	payload := &bin.Buffer{}
 	if err := payload.Encode(&inner); err != nil {
 		t.Fatalf("encode inner: %v", err)
@@ -361,6 +369,9 @@ func encryptBindWithSeqNo(t *testing.T, perm crypto.AuthKey, msgID int64, seqNo 
 	plaintext.PutInt(len(payload.Buf))
 	plaintext.Put(payload.Buf)
 	msgKey := crypto.MessageKeyV1(plaintext.Buf)
+	if headerMsgKey != nil {
+		msgKey = *headerMsgKey
+	}
 	if rem := len(plaintext.Buf) % aes.BlockSize; rem != 0 {
 		plaintext.Buf = append(plaintext.Buf, make([]byte, aes.BlockSize-rem)...)
 	}
@@ -385,11 +396,19 @@ func TestBindTempAuthKeyRejectsNonZeroSeqNoWithoutBinding(t *testing.T) {
 	requireBindRejected(t, f, f.temp, bind, msgID, "ENCRYPTED_MESSAGE_INVALID")
 }
 
+// A flipped msg_key byte breaks decryption before the digest is compared, so it
+// cannot show the digest check works. This envelope decrypts cleanly under its
+// header msg_key, and only the digest of the decrypted plaintext disagrees.
 func TestBindTempAuthKeyRejectsBadMsgKey(t *testing.T) {
 	f := newBindFixture(t)
 	msgID := newMsgID()
-	bind := f.validParts(msgID).request(t, f.perm)
-	bind.EncryptedMessage[8] ^= 0x01
+	parts := f.validParts(msgID)
+	bind := parts.request(t, f.perm)
+	var header bin.Int128
+	for i := range header {
+		header[i] = 0xa5
+	}
+	bind.EncryptedMessage = encryptBindEnvelope(t, f.perm, msgID, 0, parts.inner, &header)
 	requireBindRejected(t, f, f.temp, bind, msgID, "ENCRYPTED_MESSAGE_INVALID")
 }
 

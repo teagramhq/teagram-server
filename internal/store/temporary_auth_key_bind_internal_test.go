@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -98,14 +99,94 @@ func TestBindTemporaryAuthKeyIsOneConditionalWrite(t *testing.T) {
 	}
 	assertTemporaryRemainingAtMost(ctx, t, s, otherTemporaryID, 4*time.Second)
 
-	past := now.Add(-time.Minute).Unix()
 	if bound, err := s.BindTemporaryAuthKey(ctx, otherTemporaryID+1, permanentID, later); err != nil || bound {
 		t.Fatalf("bind of an unknown key: bound=%v err=%v, want no write", bound, err)
 	}
-	if bound, err := s.BindTemporaryAuthKey(ctx, unknownID, permanentID, past); err != nil || bound {
-		t.Fatalf("bind with expires_at in the past: bound=%v err=%v, want no write", bound, err)
+}
+
+// TestBindTemporaryAuthKeyRefusesExpiredRequestOrRow checks the two expiry
+// refusals on both databases. Each refused bind targets a live, unbound row, so
+// only the requested expiry or the row's own expiry can make it fail.
+func TestBindTemporaryAuthKeyRefusesExpiredRequestOrRow(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("postgres", func(t *testing.T) {
+		pgtest.SkipSQLite(t, "uses PostgreSQL clock timestamps and raw PostgreSQL store queries")
+		t.Parallel()
+		s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
+		if err != nil {
+			t.Fatalf("open Postgres store: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil {
+				t.Errorf("close Postgres store: %v", err)
+			}
+		})
+		assertExpiredBindsRefused(ctx, t, s, func(id int64) {
+			if _, err := s.rawDB().Exec(ctx,
+				`UPDATE temporary_auth_keys SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, id,
+			); err != nil {
+				t.Fatalf("expire Postgres temporary key: %v", err)
+			}
+		})
+	})
+
+	t.Run("sqlite", func(t *testing.T) {
+		t.Parallel()
+		s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "bind-expiry.db"), pgtest.EncKey(), WithoutBlobStore())
+		if err != nil {
+			t.Fatalf("open SQLite store: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil {
+				t.Errorf("close SQLite store: %v", err)
+			}
+		})
+		sqliteStore, ok := s.pool.(*sqlitePool)
+		if !ok {
+			t.Fatal("opened SQLite store has an unexpected pool type")
+		}
+		assertExpiredBindsRefused(ctx, t, s, func(id int64) {
+			if _, err := sqliteStore.db.ExecContext(ctx,
+				`UPDATE temporary_auth_keys SET expires_at = 0 WHERE id = ?1`, id,
+			); err != nil {
+				t.Fatalf("expire SQLite temporary key: %v", err)
+			}
+		})
+	})
+}
+
+func assertExpiredBindsRefused(ctx context.Context, t *testing.T, s *Store, expireRow func(id int64)) {
+	t.Helper()
+	const permanentID int64 = 0x4a4b4c4d4e4f5051
+	const pastRequestID int64 = 0x5a5b5c5d5e5f6061
+	const expiredRowID int64 = 0x6a6b6c6d6e6f7071
+	value := bytes.Repeat([]byte{0x7e}, 256)
+	if err := s.SaveAuthKey(ctx, permanentID, value); err != nil {
+		t.Fatalf("save permanent key: %v", err)
+	}
+	for _, id := range []int64{pastRequestID, expiredRowID} {
+		if err := s.SaveTemporaryAuthKey(ctx, id, value, 3600); err != nil {
+			t.Fatalf("save temporary key %d: %v", id, err)
+		}
 	}
 
+	past := time.Now().Add(-time.Minute).Unix()
+	if bound, err := s.BindTemporaryAuthKey(ctx, pastRequestID, permanentID, past); err != nil || bound {
+		t.Fatalf("bind of a live key with expires_at in the past: bound=%v err=%v, want no write", bound, err)
+	}
+	expireRow(expiredRowID)
+	future := time.Now().Add(2 * time.Hour).Unix()
+	if bound, err := s.BindTemporaryAuthKey(ctx, expiredRowID, permanentID, future); err != nil || bound {
+		t.Fatalf("bind of an expired key with a future expires_at: bound=%v err=%v, want no write", bound, err)
+	}
+	for _, id := range []int64{pastRequestID, expiredRowID} {
+		exists, bound, err := s.TemporaryAuthKeyBound(ctx, id)
+		if err != nil || !exists || bound {
+			t.Fatalf("link of key %d: exists=%v bound=%v err=%v, want an unbound row", id, exists, bound, err)
+		}
+	}
 }
 
 // assertTemporaryRemainingAtMost resolves a bound temporary key through
