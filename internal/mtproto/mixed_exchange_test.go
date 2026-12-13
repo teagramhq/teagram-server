@@ -425,6 +425,17 @@ func TestMixedExchangeFrameKeepsRevocationCheckOnNextFrame(t *testing.T) {
 	case <-run.ctx.Done():
 		t.Fatal("mixed frame did not reach the handler")
 	}
+	// The socket registers after its frame is answered. Revoking before that
+	// re-read closes the socket at registration, not on the next frame.
+	for range 200 {
+		if run.server.Registry().TotalConns() == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := run.server.Registry().TotalConns(); got != 1 {
+		t.Fatalf("registered connections before revoke = %d, want 1", got)
+	}
 
 	keys.setPresent(false)
 	if err := run.client.Send(run.ctx, &bin.Buffer{Buf: clientFrame(t, key, 59, int64(2)<<32, &tg.HelpGetConfigRequest{})}); err != nil {
