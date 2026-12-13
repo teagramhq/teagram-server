@@ -15,7 +15,6 @@ type userInviteUsageResult struct {
 	WeeklyCount          int64
 	OldestIssuedAtMicros int64
 	OldestIssuedAtValid  bool
-	NowValid             bool
 }
 
 func insertUserInviteUsageFixture(ctx context.Context, s *Store, inviterID int64, digest byte, issuedAt time.Time) error {
@@ -93,15 +92,22 @@ func TestUserInviteUsageMatchesPostgres(t *testing.T) {
 				t.Fatalf("insert invite fixture %d: %v", fixture.digest, err)
 			}
 		}
+		before := time.Now().UTC().Truncate(time.Microsecond)
 		usage, err := s.q.UserInviteUsage(ctx, inviter.ID)
+		after := time.Now().UTC()
 		if err != nil {
 			t.Fatalf("read user invite usage: %v", err)
+		}
+		// The returned clock anchors quota expiry, so it must be a real instant
+		// inside the window this call ran in, not just a non-null value.
+		if !usage.Now.Valid || usage.Now.Time.Before(before) || usage.Now.Time.After(after) {
+			t.Fatalf("user invite usage clock = %v (valid %t), want within [%v, %v]",
+				usage.Now.Time, usage.Now.Valid, before, after)
 		}
 		return userInviteUsageResult{
 			WeeklyCount:          usage.WeeklyCount,
 			OldestIssuedAtMicros: usage.OldestIssuedAt.Time.UnixMicro(),
 			OldestIssuedAtValid:  usage.OldestIssuedAt.Valid,
-			NowValid:             usage.Now.Valid,
 		}
 	}
 
@@ -109,7 +115,6 @@ func TestUserInviteUsageMatchesPostgres(t *testing.T) {
 		WeeklyCount:          2,
 		OldestIssuedAtMicros: oldest.UnixMicro(),
 		OldestIssuedAtValid:  true,
-		NowValid:             true,
 	}
 	if got := run(postgres); got != want {
 		t.Fatalf("Postgres user invite usage = %+v, want %+v", got, want)

@@ -26,10 +26,10 @@ func insertRegistrationInviteRow(ctx context.Context, db *DB, handle string, dig
 	return err
 }
 
-// TestRegistrationInviteLifetimeMatchesPostgres pins the 30-day cap in
-// microseconds. PostgreSQL accepts expires_at = issued_at + 30 days and rejects
-// one microsecond more; SQLite must make the same decision.
-func TestRegistrationInviteLifetimeMatchesPostgres(t *testing.T) {
+// TestRegistrationInviteLifetimeSQLiteBoundary pins the 30-day cap in
+// microseconds on the SQLite side. The same boundary inputs run against
+// PostgreSQL in TestRegistrationInviteLifetimeMatchesPostgres (package store).
+func TestRegistrationInviteLifetimeSQLiteBoundary(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "invite-lifetime.db"), testKey(), Options{})
 	if err != nil {
