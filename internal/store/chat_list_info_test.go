@@ -69,6 +69,9 @@ CROSS JOIN unnest($3::bigint[]) AS users(user_id)`, userIDs[0], chatIDs, userIDs
 	if err != nil {
 		t.Fatalf("chat list snapshot: %v", err)
 	}
+	if chats, counts := store.ChatListInfoSnapshotSizesForTest(snapshot); chats != 100 || counts != 100 {
+		t.Fatalf("snapshot chats/counts = %d/%d, want 100/100", chats, counts)
+	}
 	for _, id := range chatIDs {
 		member, ok := snapshot.Member(id)
 		if !ok {

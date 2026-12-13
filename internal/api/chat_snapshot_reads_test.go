@@ -13,12 +13,18 @@ import (
 )
 
 // snapshotRoom is a basic chat whose create row lists its three original
-// members. The viewer is removed and a joiner is added while a reply reads the
-// room, so every reply here must show the room either as it was before the
-// removal or as it is after it, never a mix of the two.
+// members. The viewer is removed and two joiners are added while a reply reads
+// the room, so every reply here must show the room either as it was before the
+// removal or as it is after it, never a mix of the two. The two joiners make the
+// post-change count differ from the pre-removal count of three.
 type snapshotRoom struct {
-	creator, viewer, stable, joiner store.User
-	chat                            store.Chat
+	creator, viewer, stable, joiner, joiner2 store.User
+	chat                                     store.Chat
+}
+
+// joinerIDs returns the ids of the users added after the viewer left.
+func (r snapshotRoom) joinerIDs() []int64 {
+	return []int64{r.joiner.ID, r.joiner2.ID}
 }
 
 const snapshotRoomTitle = "Snapshot Room"
@@ -39,6 +45,9 @@ func newSnapshotRoom(t *testing.T, s *store.Store) snapshotRoom {
 	}
 	if room.joiner, err = s.CreateUser(ctx, "+15551300004"); err != nil {
 		t.Fatalf("joiner: %v", err)
+	}
+	if room.joiner2, err = s.CreateUser(ctx, "+15551300005"); err != nil {
+		t.Fatalf("second joiner: %v", err)
 	}
 	if room.chat, err = s.CreateChat(ctx, room.creator.ID, snapshotRoomTitle, []int64{room.viewer.ID, room.stable.ID}); err != nil {
 		t.Fatalf("create chat: %v", err)
@@ -89,7 +98,7 @@ var seamSwapPoints = []struct {
 	{name: "at reply seam", point: swapAtSeam},
 }
 
-// roomSwap is the viewer's removal followed by the joiner's add. It runs once,
+// roomSwap is the viewer's removal followed by the joiners' adds. It runs once,
 // from a hook inside a read, so the change commits between that read's steps.
 type roomSwap struct {
 	s     *store.Store
@@ -102,7 +111,7 @@ func (r snapshotRoom) newSwap(s *store.Store) *roomSwap {
 	return &roomSwap{s: s, room: r}
 }
 
-// run removes the viewer and then adds the joiner. Later calls do nothing.
+// run removes the viewer and then adds each joiner. Later calls do nothing.
 func (w *roomSwap) run() {
 	if w.fired {
 		return
@@ -113,8 +122,11 @@ func (w *roomSwap) run() {
 		w.err = err
 		return
 	}
-	if _, _, _, err := w.s.AddChatUser(ctx, w.room.chat.ID, w.room.joiner.ID, w.room.creator.ID); err != nil {
-		w.err = err
+	for _, joiner := range []store.User{w.room.joiner, w.room.joiner2} {
+		if _, _, _, err := w.s.AddChatUser(ctx, w.room.chat.ID, joiner.ID, w.room.creator.ID); err != nil {
+			w.err = err
+			return
+		}
 	}
 }
 
@@ -225,12 +237,14 @@ func assertRoomNotMixed(t *testing.T, room snapshotRoom, chats []tg.ChatClass, u
 			}
 		}
 	}
-	if slices.Contains(createUsers, room.joiner.ID) {
-		t.Fatalf("create-row roster names the joiner added after the viewer left: %v", createUsers)
+	for _, joiner := range room.joinerIDs() {
+		if slices.Contains(createUsers, joiner) {
+			t.Fatalf("create-row roster names a joiner added after the viewer left: %v", createUsers)
+		}
 	}
 	for _, u := range users {
-		if user, ok := u.(*tg.User); ok && user.ID == room.joiner.ID {
-			t.Fatalf("reply names the joiner added after the viewer left")
+		if slices.Contains(room.joinerIDs(), u.GetID()) {
+			t.Fatalf("reply names a joiner added after the viewer left: user %d", u.GetID())
 		}
 	}
 }
