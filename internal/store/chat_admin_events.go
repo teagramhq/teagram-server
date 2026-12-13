@@ -15,14 +15,13 @@ type ChatAdminEvent struct {
 	Version int
 }
 
-// ChatAdminSnapshot is the current role and chat version for a participant
-// whose admin state the requesting member was entitled to observe.
-type ChatAdminSnapshot struct {
+// ChatAdminMarker names a pending admin-state change the requesting member has
+// not yet received. Its role and chat version are read from the reply's chat
+// snapshot, not stored here, so they agree with the rest of the reply.
+type ChatAdminMarker struct {
 	EventID int64
 	ChatID  int64
 	UserID  int64
-	IsAdmin bool
-	Version int
 }
 
 func (s *Store) ChatAdminEventsByIDs(ctx context.Context, ids []int64) ([]ChatAdminEvent, error) {
@@ -56,10 +55,10 @@ func (s *Store) ChatAdminEventRecipientsByEvent(ctx context.Context, eventID int
 	return rows, nil
 }
 
-// ChatAdminSnapshotsForMember returns pending durable current role state for
-// participants whose admin state the member may observe. It is independent of
-// pts so getDifference can repair a missed push.
-func (s *Store) ChatAdminSnapshotsForMember(ctx context.Context, ownerID int64, limit int32) ([]ChatAdminSnapshot, error) {
+// ChatAdminMarkersForMember returns the pending admin-state markers whose
+// participant the member may still observe. It is independent of pts so
+// getDifference can repair a missed push.
+func (s *Store) ChatAdminMarkersForMember(ctx context.Context, ownerID int64, limit int32) ([]ChatAdminMarker, error) {
 	rows, err := s.q.ChatAdminSnapshotsForMember(ctx, db.ChatAdminSnapshotsForMemberParams{
 		OwnerID: ownerID,
 		Lim:     limit,
@@ -67,17 +66,11 @@ func (s *Store) ChatAdminSnapshotsForMember(ctx context.Context, ownerID int64, 
 	if err != nil {
 		return nil, fmt.Errorf("chat admin snapshots for member: %w", err)
 	}
-	snapshots := make([]ChatAdminSnapshot, len(rows))
+	markers := make([]ChatAdminMarker, len(rows))
 	for i, row := range rows {
-		snapshots[i] = ChatAdminSnapshot{
-			EventID: row.EventID,
-			ChatID:  row.ChatID,
-			UserID:  row.UserID,
-			IsAdmin: row.IsAdmin,
-			Version: int(row.Version),
-		}
+		markers[i] = ChatAdminMarker{EventID: row.EventID, ChatID: row.ChatID, UserID: row.UserID}
 	}
-	return snapshots, nil
+	return markers, nil
 }
 
 // DeleteChatAdminStateMarkersByEventIDs consumes the exact role snapshots

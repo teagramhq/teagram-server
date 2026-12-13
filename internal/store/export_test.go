@@ -57,6 +57,12 @@ func ChannelPostSummaryControlConnection(ctx context.Context, s *Store) (*pgx.Co
 	return pgx.Connect(ctx, StorePool(s).Config().ConnString())
 }
 
+// ChatListInfoSnapshotSizesForTest returns how many member chats and how many
+// participant counts the snapshot holds, so a test can pin both sizes.
+func ChatListInfoSnapshotSizesForTest(snapshot ChatListInfoSnapshot) (chats, counts int) {
+	return len(snapshot.chats), len(snapshot.participantCounts)
+}
+
 func ListenUpdateNotificationsForTest(ctx context.Context, s *Store) (*pgx.Conn, error) {
 	conn, err := pgx.Connect(ctx, StorePool(s).Config().ConnString())
 	if err != nil {

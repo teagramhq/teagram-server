@@ -2215,9 +2215,24 @@ func (h *handlers) forwardReply(r *mtproto.Request, destPeerType store.PeerType,
 		}
 	}
 
+	// Every basic chat the reply names, including the destination, is rendered
+	// from one snapshot: membership, metadata and counts are read once, so the
+	// destination and each reference agree on whether the viewer is still in it.
+	snapshotChatIDs := map[int64]bool{}
+	for chid := range basicChatRefs {
+		snapshotChatIDs[chid] = true
+	}
+	if destPeerType == store.PeerTypeChat {
+		snapshotChatIDs[destPeerID] = true
+	}
+	chatSnapshot, err := h.store.ChatListInfoForMemberSnapshot(r.Ctx, r.UserID, chatIDList(snapshotChatIDs))
+	if err != nil {
+		h.log.Error("forward reply chat snapshot", "err", err)
+		return nil, errInternal
+	}
+
 	var users []tg.UserClass
 	var chats []tg.ChatClass
-	var err error
 	if destPeerType == store.PeerTypeUser {
 		users, err = h.twoUsers(r.Ctx, r.UserID, destPeerID)
 		userRefs[r.UserID] = true
@@ -2231,7 +2246,7 @@ func (h *handlers) forwardReply(r *mtproto.Request, destPeerType store.PeerType,
 		basicChatRefs[destPeerID] = true
 		users, err = h.loadUsers(r.Ctx, recipients, r.UserID)
 		if err == nil {
-			chats, err = h.loadChats(r.Ctx, map[int64]bool{destPeerID: true}, r.UserID)
+			chats, err = h.loadChatsFromSnapshot(r.Ctx, []int64{destPeerID}, r.UserID, chatSnapshot)
 		}
 	}
 	if err != nil {
@@ -2260,43 +2275,13 @@ func (h *handlers) forwardReply(r *mtproto.Request, destPeerType store.PeerType,
 	for _, user := range wireExtraUsers {
 		users = append(users, user)
 	}
-	// Load basic chat references.
-	for chid := range basicChatRefs {
-		if _, loaded := basicChatRefs[chid]; !loaded {
-			continue
-		}
-		c, ok, cerr := h.store.ChatByID(r.Ctx, chid)
-		if cerr != nil {
-			h.log.Error("forward reply fwd chat", "err", cerr)
-			return nil, errInternal
-		}
-		if ok {
-			member, merr := h.store.IsMember(r.Ctx, chid, r.UserID)
-			if merr != nil {
-				h.log.Error("forward reply fwd chat member", "err", merr)
-				return nil, errInternal
-			}
-			var count int
-			if member {
-				parts, perr := h.store.Participants(r.Ctx, chid)
-				if perr != nil {
-					h.log.Error("forward reply fwd chat participants", "err", perr)
-					return nil, errInternal
-				}
-				count = len(parts)
-			}
-			if member {
-				wireChat, renderErr := h.chatToTL(r.Ctx, c, count, r.UserID)
-				if renderErr != nil {
-					h.log.Error("forward reply fwd chat photo", "err", renderErr)
-					return nil, errInternal
-				}
-				chats = append(chats, wireChat)
-			} else {
-				chats = append(chats, &tg.ChatForbidden{ID: c.ID, Title: ""})
-			}
-		}
+	// Load basic chat references from the reply's snapshot.
+	refChats, err := h.loadChatsFromSnapshot(r.Ctx, chatIDList(basicChatRefs), r.UserID, chatSnapshot)
+	if err != nil {
+		h.log.Error("forward reply fwd chat", "err", err)
+		return nil, errInternal
 	}
+	chats = append(chats, refChats...)
 	// Load channel references with viewer-aware loader.
 	if len(channelRefs) > 0 {
 		channelTL, cerr := h.loadChannels(r.Ctx, channelRefs, r.UserID)
@@ -2618,6 +2603,9 @@ func (h *handlers) handleSearch(r *mtproto.Request) (bin.Encoder, error) {
 			return nil, err
 		}
 	}
+	if h.searchAfterMembershipHook != nil {
+		h.searchAfterMembershipHook()
+	}
 	if filterChatPhotos {
 		switch peerType {
 		case store.PeerTypeChannel:
@@ -2764,20 +2752,27 @@ func (h *handlers) chatSearch(
 	count int,
 	mediaSearch bool,
 ) (bin.Encoder, error) {
-	// Load createUsers for any create service rows, mirroring chatHistory.
-	var createUsers []int64
+	// The create row's member list and the Chats entry come from one snapshot that
+	// also holds the viewer's membership, mirroring chatHistory. A non-member gets
+	// neither the list nor a live chat.
+	var createChatIDs []int64
 	for _, m := range msgs {
 		if m.Action == store.ChatActionCreate {
-			parts, perr := h.store.Participants(r.Ctx, chatID)
-			if perr != nil {
-				h.log.Error("search messages participants", "chat_id", chatID, "err", perr)
-				return nil, errInternal
-			}
-			createUsers = make([]int64, len(parts))
-			for i, p := range parts {
-				createUsers[i] = p.UserID
-			}
+			createChatIDs = []int64{chatID}
 			break
+		}
+	}
+	chatSnapshot, err := h.store.ChatListInfoWithParticipantsForMemberSnapshot(r.Ctx, r.UserID, []int64{chatID}, createChatIDs)
+	if err != nil {
+		h.log.Error("search messages chat snapshot", "chat_id", chatID, "err", err)
+		return nil, errInternal
+	}
+	var createUsers []int64
+	if createChatIDs != nil {
+		createUsers, err = createRowUsers(chatSnapshot, chatID)
+		if err != nil {
+			h.log.Error("search messages create row roster", "chat_id", chatID, "err", err)
+			return nil, errInternal
 		}
 	}
 
@@ -2814,7 +2809,7 @@ func (h *handlers) chatSearch(
 		h.log.Error("search messages users", "err", err)
 		return nil, errInternal
 	}
-	chats, err := h.loadChats(r.Ctx, map[int64]bool{chatID: true}, r.UserID)
+	chats, err := h.loadChatsFromSnapshot(r.Ctx, []int64{chatID}, r.UserID, chatSnapshot)
 	if err != nil {
 		h.log.Error("search messages chats", "err", err)
 		return nil, errInternal
