@@ -713,6 +713,7 @@ type Querier interface {
 	SweepExpiredSendCodeIPPhones(ctx context.Context) (int64, error)
 	SweepExpiredServerLimitLeases(ctx context.Context) (int64, error)
 	SweepExpiredSignInFailCalls(ctx context.Context) (int64, error)
+	SweepExpiredTemporaryAuthKeyBatch(ctx context.Context, batch int32) (int64, error)
 	SweepNeverBoundAuthKeyBatch(ctx context.Context, arg db.SweepNeverBoundAuthKeyBatchParams) (int64, error)
 	TakeOverErasureFlushClaim(ctx context.Context, arg db.TakeOverErasureFlushClaimParams) (db.TakeOverErasureFlushClaimRow, error)
 	TakedownUserStickerSetFiles(ctx context.Context, setID int64) ([]db.TakedownUserStickerSetFilesRow, error)

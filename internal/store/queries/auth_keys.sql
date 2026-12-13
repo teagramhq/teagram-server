@@ -296,6 +296,23 @@ WHERE auth_key.id = candidates.id
       )
   );
 
+-- name: SweepExpiredTemporaryAuthKeyBatch :execrows
+-- Expiry uses the database clock sampled once at statement start. A stable
+-- cutoff lets the expires_at index serve the batch select; it never deletes a
+-- key that FrameAuthKeyByID still resolves, since that read happens later.
+WITH expired AS MATERIALIZED (
+    SELECT temp.id
+    FROM temporary_auth_keys AS temp
+    WHERE temp.expires_at <= statement_timestamp()
+    ORDER BY temp.expires_at, temp.id
+    LIMIT sqlc.arg(batch)::int
+    FOR UPDATE OF temp SKIP LOCKED
+)
+DELETE FROM temporary_auth_keys AS temp
+USING expired
+WHERE temp.id = expired.id
+  AND temp.expires_at <= statement_timestamp();
+
 -- name: LockAuthKeyForResetAuthorization :one
 SELECT id FROM auth_keys
 WHERE id = sqlc.arg(caller_id)

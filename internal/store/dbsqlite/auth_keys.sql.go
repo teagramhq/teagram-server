@@ -563,6 +563,28 @@ func (q *Queries) SetPendingUser(ctx context.Context, arg SetPendingUserParams) 
 	return i, err
 }
 
+const sweepExpiredTemporaryAuthKeyBatch = `-- name: SweepExpiredTemporaryAuthKeyBatch :execrows
+DELETE FROM temporary_auth_keys
+WHERE id IN (
+    SELECT id
+    FROM temporary_auth_keys
+    WHERE expires_at <= sqlite_now_unix_micros()
+    ORDER BY expires_at, id
+    LIMIT ?1
+);
+`
+
+// Expiry uses the database clock sampled once at statement start. A stable
+// cutoff lets the expires_at index serve the batch select; it never deletes a
+// key that FrameAuthKeyByID still resolves, since that read happens later.
+func (q *Queries) SweepExpiredTemporaryAuthKeyBatch(ctx context.Context, batch int32) (int64, error) {
+	result, err := q.db.ExecContext(ctx, sweepExpiredTemporaryAuthKeyBatch, batch)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const touchAuthKey = `-- name: TouchAuthKey :exec
 UPDATE auth_keys
 SET last_seen_at = sqlite_now_unix_micros(),
