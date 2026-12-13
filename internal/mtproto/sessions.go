@@ -340,6 +340,11 @@ func (r *SessionRegistry) beginRegistration(userID, authKeyID int64) {
 func (r *SessionRegistry) endRegistration(userID, authKeyID int64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.endRegistrationLocked(userID, authKeyID)
+}
+
+// endRegistrationLocked is endRegistration for a caller already holding mu.
+func (r *SessionRegistry) endRegistrationLocked(userID, authKeyID int64) bool {
 	key := registrationKey{userID: userID, authKeyID: authKeyID}
 	w := r.registering[key]
 	if w == nil {
@@ -351,6 +356,22 @@ func (r *SessionRegistry) endRegistration(userID, authKeyID int64) bool {
 		delete(r.registering, key)
 	}
 	return evicted
+}
+
+// finishRegistration ends the watch on authKeyID for userID and admits c in one
+// critical section. An eviction that landed while the watch was open refuses c
+// before it enters the bucket, so a refused socket queues no presence change.
+// Otherwise c is admitted and its online transition is queued under the same lock.
+func (r *SessionRegistry) finishRegistration(userID, authKeyID int64, c *Conn) (admitted, evicted bool, change *StatusChange) {
+	r.layerCountsMu.Lock()
+	defer r.layerCountsMu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.endRegistrationLocked(userID, authKeyID) {
+		return false, true, nil
+	}
+	admitted, change = r.addLocked(userID, c, true)
+	return admitted, false, change
 }
 
 // NoteEviction records an eviction for authKeyID of userID. A socket being
@@ -370,6 +391,11 @@ func (r *SessionRegistry) add(userID int64, c *Conn, trackStatus bool) (bool, *S
 	defer r.layerCountsMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.addLocked(userID, c, trackStatus)
+}
+
+// addLocked is add for a caller already holding layerCountsMu and mu.
+func (r *SessionRegistry) addLocked(userID int64, c *Conn, trackStatus bool) (bool, *StatusChange) {
 	if c.listenerPath != ListenerPathTailnet && r.limitedUserConns[userID] >= r.maxUserConns {
 		return false, nil
 	}

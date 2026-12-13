@@ -1612,9 +1612,32 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	// commits after that read notifies this replica, and the notification is
 	// either seen by the watch, which refuses the registration, or finds the conn
 	// in the bucket and closes it. The owner is taken only after the watch clears,
-	// so no push reaches a socket whose key was revoked meanwhile.
+	// so no push reaches a socket whose key was revoked meanwhile. A switch to
+	// another key of the same user keeps the socket in its bucket: the slot and
+	// the presence it carries are not released, and only the key is revalidated.
 	rebind := func(userID, authKeyID int64, admit func() error) (bool, error) {
 		if userID == registeredUser && (userID == 0 || authKeyID == registeredAuthKey) {
+			return true, nil
+		}
+		if userID != 0 && userID == registeredUser {
+			// Same user, another key: the socket keeps its slot, so the user's
+			// presence does not flap and no other socket can take the slot while the
+			// new key is revalidated. Pushes stop until the new key is confirmed.
+			conn.setOwner(0)
+			s.registry.beginRegistration(userID, authKeyID)
+			if err := admit(); err != nil {
+				s.registry.endRegistration(userID, authKeyID)
+				unbind()
+				return false, err
+			}
+			if s.registry.endRegistration(userID, authKeyID) {
+				// Evicted while switching: the socket leaves, and its offline
+				// transition is real because it was online.
+				unbind()
+				return false, errRegistrationRevoked
+			}
+			registeredAuthKey = authKeyID
+			conn.setOwner(userID)
 			return true, nil
 		}
 		unbind()
@@ -1626,8 +1649,11 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			s.registry.endRegistration(userID, authKeyID)
 			return false, err
 		}
-		added, change := s.registry.AddWithStatus(userID, conn)
-		evicted := s.registry.endRegistration(userID, authKeyID)
+		added, evicted, change := s.registry.finishRegistration(userID, authKeyID, conn)
+		if evicted {
+			// Refused before it entered the bucket, so it owes no presence change.
+			return false, errRegistrationRevoked
+		}
 		if !added {
 			// The user already holds the maximum number of sockets here. The conn
 			// stays disowned and the caller closes it, rather than serving a socket
@@ -1636,16 +1662,6 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		}
 		registeredUser = userID
 		registeredAuthKey = authKeyID
-		if evicted {
-			// The add queued an online transition, which must complete before the
-			// offline one that taking the conn back out queues.
-			_, offline := s.registry.RemoveWithStatus(userID, conn)
-			registeredUser = 0
-			registeredAuthKey = 0
-			s.registry.NotifyStatusChange(requestCtx, change)
-			s.registry.NotifyStatusChange(requestCtx, offline)
-			return false, errRegistrationRevoked
-		}
 		conn.setOwner(userID)
 		s.registry.NotifyStatusChange(requestCtx, change)
 		return true, nil
