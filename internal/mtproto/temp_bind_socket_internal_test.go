@@ -186,7 +186,9 @@ func TestTemporaryBindToPendingKeyTakesLeaseAtTheCap(t *testing.T) {
 	}()
 	defer func() {
 		cancelFirst()
-		if err := <-firstDone; err != nil && !errors.Is(err, context.Canceled) {
+		// The test cancels this socket, and the server's hard cutoff may close it
+		// first, so the read can end as a disconnect instead of the cancellation.
+		if err := <-firstDone; err != nil && !errors.Is(err, context.Canceled) && !isDisconnect(err) {
 			t.Errorf("first pending connection: serveConn = %v", err)
 		}
 	}()
