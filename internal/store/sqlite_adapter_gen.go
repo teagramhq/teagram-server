@@ -13343,8 +13343,25 @@ func (q *sqliteQuerier) UserInviteAccountAge(ctx context.Context, userID int64) 
 }
 
 func (q *sqliteQuerier) UserInviteUsage(ctx context.Context, inviterUserID int64) (db.UserInviteUsageRow, error) {
-	var zero0 db.UserInviteUsageRow
-	return zero0, &QueryNotPortedError{Query: "UserInviteUsage"}
+	sqliteArg0, err := sqliteConvert[int64](inviterUserID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.UserInviteUsageRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UserInviteUsage(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.UserInviteUsageRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.UserInviteUsageRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.UserInviteUsageRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) UserKindByID(ctx context.Context, userID int64) (string, error) {

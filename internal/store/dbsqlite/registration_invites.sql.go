@@ -326,3 +326,33 @@ func (q *Queries) UserInviteAccountAge(ctx context.Context, userID int64) (UserI
 	err := row.Scan(&i.CreatedAt, &i.Now)
 	return i, err
 }
+
+const userInviteUsage = `-- name: UserInviteUsage :one
+WITH current_clock AS (SELECT sqlite_now_unix_micros() AS now),
+usage AS (
+    SELECT count(*) AS weekly_count,
+           min(invite.issued_at) AS oldest_issued_at
+    FROM registration_invites AS invite
+    CROSS JOIN current_clock
+    WHERE invite.inviter_user_id = ?1
+      AND invite.issued_at > current_clock.now - 604800000000
+)
+SELECT usage.weekly_count, usage.oldest_issued_at, current_clock.now AS now
+FROM usage CROSS JOIN current_clock;
+`
+
+type UserInviteUsageRow struct {
+	WeeklyCount    int64
+	OldestIssuedAt pgtype.Timestamptz
+	Now            pgtype.Timestamptz
+}
+
+// Every invite issued during the trailing seven days counts, regardless of
+// whether it is pending, used, expired, or revoked. The same database clock
+// also anchors the next time a quota slot opens.
+func (q *Queries) UserInviteUsage(ctx context.Context, inviterUserID int64) (UserInviteUsageRow, error) {
+	row := q.db.QueryRowContext(ctx, userInviteUsage, inviterUserID)
+	var i UserInviteUsageRow
+	err := row.Scan(&i.WeeklyCount, &i.OldestIssuedAt, &i.Now)
+	return i, err
+}

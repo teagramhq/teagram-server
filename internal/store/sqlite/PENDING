@@ -74,5 +74,4 @@ UpsertChatAdminStateMarkers	unnest
 UpsertDialogs	unnest
 UpsertUploadPart	PostgreSQL data-modifying CTE
 UserCreatedStickerSetsBySearchCandidates	unnest
-UserInviteUsage	PostgreSQL date or interval function
 UserStickerSetOccupiedShortNames	cast to text[]
