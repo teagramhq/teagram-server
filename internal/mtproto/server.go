@@ -2000,13 +2000,15 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// an already-held slot after reading the database's current binding.
 		//
 		// Read the binding after dispatch only if a handler recorded a committed
-		// binding on an unbound session that has not already proven signed-in.
-		// This also handles containers whose later entries may return the key to
-		// an unbound pending-user state before the frame finishes.
+		// binding on a frame whose key was unbound before dispatch. A socket that
+		// has signed in before still reads it: a fresh key may bind on it, and its
+		// registration must follow that bind. This also handles containers whose
+		// later entries may return the key to an unbound pending-user state before
+		// the frame finishes.
 		var chargeUser = userID
 		// bindUser is the user the socket is registered under after this frame.
 		var bindUser = userID
-		if userID == 0 && !hold.signedIn && conn.authorizationBindingRecorded {
+		if userID == 0 && conn.authorizationBindingRecorded {
 			var ok bool
 			var err error
 			failureStage = "refresh_auth_key"
@@ -2035,6 +2037,20 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 					}
 					conn.setKeyWithIdentity(updated)
 					conn.observeAuthorizationOwner(updated.userID)
+					// The permanent key may already await its password. The bound socket
+					// then holds that login's slot and lease from this frame on, as a
+					// socket that arrived on the key does.
+					if updated.pending.UserID != 0 {
+						failureStage = "maintain_pending_login_lease"
+						admitted, err := observePendingLogin(updated.pending.StartedAt, updated.pending.Remaining)
+						if err != nil {
+							s.logPendingLoginLeaseFailure(err, closeDiagnostics.transport)
+							return errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))
+						}
+						if !admitted {
+							return nil
+						}
+					}
 					authorizationKeyID = updated.AuthorizationKeyID()
 					bindUser = updated.userID
 				}
@@ -2135,16 +2151,18 @@ type touchState struct {
 // A device description that has not been written on this connection is written
 // even inside the throttle window: initConnection can arrive after the
 // connection's first touch, and its details must not wait for a later one.
+// Later changes are not written early, so a client that keeps alternating them
+// writes once per interval, with the latest description.
 func (s *Server) touch(ctx context.Context, id [8]byte, clientAddr netip.Addr, expectedUserID int64, metadata *AuthorizationMetadata, refreshDetails bool, last *touchState) {
 	now := s.clock.Now()
 	toucher, withMetadata := s.keys.(AuthKeyMetadataToucher)
 	withMetadata = withMetadata && refreshDetails
-	writesMetadata := withMetadata && metadata != nil && (last.metadata == nil || *last.metadata != *metadata)
-	if now.Sub(last.at) < touchInterval && !writesMetadata {
+	firstMetadata := withMetadata && metadata != nil && last.metadata == nil
+	if now.Sub(last.at) < touchInterval && !firstMetadata {
 		return
 	}
 	last.at = now
-	if writesMetadata {
+	if withMetadata && metadata != nil {
 		// Recorded before the write, so a failed write leaves the throttle window
 		// in place instead of making every following frame write again.
 		attempted := *metadata
