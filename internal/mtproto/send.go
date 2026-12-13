@@ -823,6 +823,11 @@ func (c *Conn) closeUnderlying() error {
 func (c *Conn) setOwner(userID int64) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	c.setOwnerLocked(userID)
+}
+
+// setOwnerLocked is setOwner for a caller that already holds writeMu.
+func (c *Conn) setOwnerLocked(userID int64) {
 	if c.owner == userID {
 		return
 	}
@@ -867,6 +872,10 @@ func (c *Conn) setKey(key crypto.AuthKey) {
 	c.setKeyWithIdentity(NewPermanentAuthKeyResolution(key, 0, false, PendingLogin{}))
 }
 
+// setKeyWithIdentity publishes the key for the frame being handled. When the
+// key resolves to another user, or to none, the previous owner is cleared in
+// the same writer-lock section that installs the cipher. A push for that owner
+// checks the owner under writeMu, so none can be encrypted with the new key.
 func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 	key := resolution.key
 	cipherKeyID := key.IntID()
@@ -885,6 +894,9 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 	c.temporaryExpiresAt.Store(expiresAt)
 	c.ackBinding.Store(&readAheadAckBinding{key: key, session: c.sessionID})
 	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: authorizationID, Session: c.sessionID})
+	if c.owner != 0 && c.owner != resolution.userID {
+		c.setOwnerLocked(0)
+	}
 	if keyChanged {
 		c.pendingRPCOwner = 0
 		c.pendingRPCAuthKey = 0

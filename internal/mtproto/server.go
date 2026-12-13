@@ -1592,6 +1592,10 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	// owner's pts means nothing in the new owner's space. A new owner is taken
 	// only after the registration has cleared the revocation watch.
 	var registeredUser int64
+	// registeredAuthKey is the permanent key the registration was admitted for.
+	// Eviction and revocation are checked per key, so a switch to a temporary
+	// key bound to another key of the same user must be admitted again.
+	var registeredAuthKey int64
 	// unbind disowns the conn and removes it from its user's bucket.
 	unbind := func() {
 		conn.setOwner(0)
@@ -1601,6 +1605,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			}
 			registeredUser = 0
 		}
+		registeredAuthKey = 0
 	}
 	// rebind registers the conn under userID and reports whether it is bound.
 	// admit reads the key before the conn enters the bucket. A revocation that
@@ -1609,7 +1614,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	// in the bucket and closes it. The owner is taken only after the watch clears,
 	// so no push reaches a socket whose key was revoked meanwhile.
 	rebind := func(userID, authKeyID int64, admit func() error) (bool, error) {
-		if userID == registeredUser {
+		if userID == registeredUser && (userID == 0 || authKeyID == registeredAuthKey) {
 			return true, nil
 		}
 		unbind()
@@ -1630,11 +1635,13 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			return false, nil
 		}
 		registeredUser = userID
+		registeredAuthKey = authKeyID
 		if evicted {
 			// The add queued an online transition, which must complete before the
 			// offline one that taking the conn back out queues.
 			_, offline := s.registry.RemoveWithStatus(userID, conn)
 			registeredUser = 0
+			registeredAuthKey = 0
 			s.registry.NotifyStatusChange(requestCtx, change)
 			s.registry.NotifyStatusChange(requestCtx, offline)
 			return false, errRegistrationRevoked

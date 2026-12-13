@@ -148,3 +148,36 @@ func TestQueuedPushIsDroppedAcrossAuthKeyChange(t *testing.T) {
 		t.Fatal("cipher and authorization key IDs were not published together under the writer lock")
 	}
 }
+
+// TestInstallingUnboundTemporaryKeyDisownsBeforePushes covers a socket that
+// leaves its permanent key for an unbound temporary key. The cipher change
+// clears the previous owner under the same writer lock, so a push for that
+// owner cannot be encrypted with the unbound key.
+func TestInstallingUnboundTemporaryKeyDisownsBeforePushes(t *testing.T) {
+	t.Parallel()
+
+	var permRaw, tempRaw crypto.Key
+	for i := range permRaw {
+		permRaw[i] = byte(i) + 1
+		tempRaw[i] = byte(i) + 2
+	}
+	perm, temp := permRaw.WithID(), tempRaw.WithID()
+	transport := &keyBindingTestTransport{}
+	conn := NewTestConn(transport, perm)
+	conn.setOwner(7)
+
+	conn.setKeyWithIdentity(NewTemporaryAuthKeyResolution(
+		temp, AuthKeyIDInt64(temp.ID), 0, false, PendingLogin{}, time.Now().Add(time.Hour),
+	))
+
+	pushed, err := conn.PushTo(context.Background(), 7, &mt.Pong{PingID: 1}, 0)
+	if err != nil {
+		t.Fatalf("push after the switch: %v", err)
+	}
+	if pushed {
+		t.Fatal("push for the previous owner was written under the unbound temporary key")
+	}
+	if got := transport.frameCount(); got != 0 {
+		t.Fatalf("transport writes = %d, want 0", got)
+	}
+}
