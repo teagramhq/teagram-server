@@ -16,8 +16,13 @@ import (
 // snapshot does not show as a member gets nil, matching the empty user list
 // getDifference serves for the same event. A member whose chat was not requested
 // as a member-list chat is an error, never an empty roster: an empty list would
-// read as an empty room.
+// read as an empty room. A chat the snapshot never requested is an error too:
+// its absence from the snapshot says nothing about membership, so nil would
+// pass for a non-member's answer.
 func createRowUsers(snapshot store.ChatListInfoSnapshot, chatID int64) ([]int64, error) {
+	if !snapshot.Requested(chatID) {
+		return nil, fmt.Errorf("create row roster for chat %d was not requested in the snapshot", chatID)
+	}
 	member, ok := snapshot.Member(chatID)
 	if !ok {
 		return nil, nil

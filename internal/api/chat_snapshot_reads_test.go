@@ -228,12 +228,12 @@ func assertRoomNotMixed(t *testing.T, room snapshotRoom, chats []tg.ChatClass, u
 			t.Fatalf("removed viewer got a create-row roster %v next to ChatForbidden", createUsers)
 		}
 		if live > 0 {
+			// The roster is in user id order, which is what a reply without a
+			// concurrent change serves, so the order itself is compared.
 			want := []int64{room.creator.ID, room.viewer.ID, room.stable.ID}
 			slices.Sort(want)
-			got := slices.Clone(createUsers)
-			slices.Sort(got)
-			if !slices.Equal(got, want) {
-				t.Fatalf("create-row roster = %v, want %v", got, want)
+			if !slices.Equal(createUsers, want) {
+				t.Fatalf("create-row roster = %v, want %v", createUsers, want)
 			}
 		}
 	}
@@ -295,19 +295,72 @@ func TestGetDifferenceReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 				t.Fatalf("getDifference: %v", err)
 			}
 			swap.check(t)
-			var msgs []tg.MessageClass
-			for _, u := range updates {
-				if m, ok := u.(*tg.UpdateNewMessage); ok {
-					msgs = append(msgs, m.Message)
-				}
-			}
-			createUsers, hasCreate := createRowUsers(msgs)
-			if !hasCreate {
-				t.Fatalf("reply carries no create row, so the roster is not checked")
-			}
-			assertRoomNotMixed(t, room, chats, users, createUsers, hasCreate)
+			assertDifferenceNotMixed(t, room, updates, users, chats)
 		})
 	}
+}
+
+// TestPushReplyNeverMixesRemovedViewerRoomState renders the batch the push path
+// builds for the removed viewer. Deliver calls buildUpdates with the basic unread
+// count off, so this runs the same reads with that flag cleared.
+func TestPushReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
+	t.Parallel()
+	for _, tc := range seamSwapPoints {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := openStore(t)
+			room := newSnapshotRoom(t, s)
+			swap := room.newSwap(s)
+			swap.install(t, tc.point)
+
+			updates, users, chats, err := api.BuildUpdatesChatsForPushWithAfterEventsHookForTest(s, room.viewer.ID, 0, swap.seamHook(tc.point))
+			if err != nil {
+				t.Fatalf("push batch: %v", err)
+			}
+			swap.check(t)
+			assertDifferenceNotMixed(t, room, updates, users, chats)
+		})
+	}
+}
+
+// assertDifferenceNotMixed checks the room in a getDifference or push batch: the
+// create row among its new messages must carry a roster the room agrees with.
+func assertDifferenceNotMixed(t *testing.T, room snapshotRoom, updates []tg.UpdateClass, users []tg.UserClass, chats []tg.ChatClass) {
+	t.Helper()
+	var msgs []tg.MessageClass
+	for _, u := range updates {
+		if m, ok := u.(*tg.UpdateNewMessage); ok {
+			msgs = append(msgs, m.Message)
+		}
+	}
+	createUsers, hasCreate := createRowUsers(msgs)
+	if !hasCreate {
+		t.Fatalf("reply carries no create row, so the roster is not checked")
+	}
+	assertRoomNotMixed(t, room, chats, users, createUsers, hasCreate)
+}
+
+// TestCreateRowRosterInUserIDOrderWithoutConcurrency pins the roster order a
+// reply serves when nothing changes the room during the read.
+func TestCreateRowRosterInUserIDOrderWithoutConcurrency(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	room := newSnapshotRoom(t, s)
+
+	enc, err := api.GetDialogsForTest(s, room.viewer.ID)
+	if err != nil {
+		t.Fatalf("getDialogs: %v", err)
+	}
+	res := dialogsResult(t, enc)
+	createUsers, hasCreate := createRowUsers(res.Messages)
+	if !hasCreate {
+		t.Fatalf("reply carries no create row, so the roster is not checked")
+	}
+	want := []int64{room.creator.ID, room.viewer.ID, room.stable.ID}
+	if !slices.Equal(createUsers, want) {
+		t.Fatalf("create-row roster = %v, want %v in user id order", createUsers, want)
+	}
+	assertRoomNotMixed(t, room, res.Chats, res.Users, createUsers, hasCreate)
 }
 
 // TestGetDifferenceParticipantDeleteNeverDisclosesPostRemovalVersion removes the
@@ -351,6 +404,43 @@ func TestGetDifferenceParticipantDeleteNeverDisclosesPostRemovalVersion(t *testi
 	}
 	if _, ok := entries[0].(*tg.ChatForbidden); !ok {
 		t.Fatalf("room entry = %T, want *tg.ChatForbidden", entries[0])
+	}
+}
+
+// TestGetDifferenceParticipantDeleteShowsLiveVersionToMember renders a
+// participant-delete event for a viewer who is still in the room. That viewer may
+// see the live version, and the room must come back as a live chat.
+func TestGetDifferenceParticipantDeleteShowsLiveVersionToMember(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	room := newSnapshotRoom(t, s)
+	ctx := context.Background()
+	live, ok, err := s.ChatByID(ctx, room.chat.ID)
+	if err != nil || !ok {
+		t.Fatalf("live chat: ok=%v err=%v", ok, err)
+	}
+
+	events := []store.Event{{Pts: 1, Type: store.EventChatParticipantDelete, LocalID: room.chat.ID}}
+	updates, _, chats, err := api.BuildUpdateBatchForTest(s, room.stable.ID, events)
+	if err != nil {
+		t.Fatalf("render participant delete: %v", err)
+	}
+	if len(updates) != 1 {
+		t.Fatalf("updates = %d, want 1", len(updates))
+	}
+	removal, ok := updates[0].(*tg.UpdateChatParticipantDelete)
+	if !ok {
+		t.Fatalf("update = %T, want *tg.UpdateChatParticipantDelete", updates[0])
+	}
+	if removal.Version != live.Version {
+		t.Fatalf("member got version %d, want the live version %d", removal.Version, live.Version)
+	}
+	entries := roomChatEntries(chats, room.chat.ID)
+	if len(entries) != 1 {
+		t.Fatalf("room entries = %d, want 1", len(entries))
+	}
+	if _, ok := entries[0].(*tg.Chat); !ok {
+		t.Fatalf("room entry = %T, want a live *tg.Chat for the member", entries[0])
 	}
 }
 
@@ -509,37 +599,52 @@ func TestSearchChatReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	}
 }
 
+// TestForwardReplyNeverMixesRemovedViewerRoomState forwards a message from a chat
+// the viewer stays in into the room the viewer is removed from. A forward reply
+// names only its destination, so the room the change hits is the destination, and
+// it must come back wholly pre-removal or wholly post-removal. The source is a
+// separate chat the change never touches.
 func TestForwardReplyNeverMixesRemovedViewerRoomState(t *testing.T) {
 	t.Parallel()
-	s := openStore(t)
-	room := newSnapshotRoom(t, s)
+	for _, tc := range swapPoints {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := openStore(t)
+			room := newSnapshotRoom(t, s)
+			ctx := context.Background()
+			source, err := s.CreateChat(ctx, room.viewer.ID, "Forward Source", []int64{room.stable.ID})
+			if err != nil {
+				t.Fatalf("create source chat: %v", err)
+			}
 
-	sent, err := api.SendMessageForTest(s, room.viewer.ID, &tg.MessagesSendMessageRequest{
-		Peer: &tg.InputPeerChat{ChatID: room.chat.ID}, Message: "forward me", RandomID: 7001,
-	})
-	if err != nil {
-		t.Fatalf("send source: %v", err)
-	}
-	sourceID := updateMessageID(t, sent)
+			sent, err := api.SendMessageForTest(s, room.viewer.ID, &tg.MessagesSendMessageRequest{
+				Peer: &tg.InputPeerChat{ChatID: source.ID}, Message: "forward me", RandomID: 7001,
+			})
+			if err != nil {
+				t.Fatalf("send source: %v", err)
+			}
+			sourceID := updateMessageID(t, sent)
 
-	swap := room.newSwap(s)
-	swap.install(t, swapMidSnapshot)
+			swap := room.newSwap(s)
+			swap.install(t, tc.point)
 
-	enc, err := api.ForwardMessagesForTest(s, room.viewer.ID, &tg.MessagesForwardMessagesRequest{
-		FromPeer: &tg.InputPeerChat{ChatID: room.chat.ID},
-		ToPeer:   &tg.InputPeerChat{ChatID: room.chat.ID},
-		ID:       []int{sourceID},
-		RandomID: []int64{7002},
-	})
-	if err != nil {
-		t.Fatalf("forward: %v", err)
+			enc, err := api.ForwardMessagesForTest(s, room.viewer.ID, &tg.MessagesForwardMessagesRequest{
+				FromPeer: &tg.InputPeerChat{ChatID: source.ID},
+				ToPeer:   &tg.InputPeerChat{ChatID: room.chat.ID},
+				ID:       []int{sourceID},
+				RandomID: []int64{7002},
+			})
+			if err != nil {
+				t.Fatalf("forward: %v", err)
+			}
+			swap.check(t)
+			res, ok := enc.(*tg.Updates)
+			if !ok {
+				t.Fatalf("forward = %T, want updates", enc)
+			}
+			assertRoomNotMixed(t, room, res.Chats, res.Users, nil, false)
+		})
 	}
-	swap.check(t)
-	res, ok := enc.(*tg.Updates)
-	if !ok {
-		t.Fatalf("forward = %T, want updates", enc)
-	}
-	assertRoomNotMixed(t, room, res.Chats, res.Users, nil, false)
 }
 
 // dialogsResult asserts the reply is a full messages.dialogs and returns it.
@@ -733,5 +838,19 @@ func TestCreateRowUsersRejectsMemberWithoutRoster(t *testing.T) {
 	users, err = api.CreateRowUsersForTest(nonMember, room.chat.ID)
 	if err != nil || users != nil {
 		t.Fatalf("non-member = %v, %v; want nil and no error", users, err)
+	}
+
+	// A chat the snapshot never requested says nothing about membership, so it
+	// must error rather than read as a non-member's nil.
+	other, err := s.CreateChat(ctx, room.creator.ID, "Unrequested Room", []int64{room.viewer.ID})
+	if err != nil {
+		t.Fatalf("create unrequested chat: %v", err)
+	}
+	unrequested, err := s.ChatListInfoWithParticipantsForMemberSnapshot(ctx, room.viewer.ID, []int64{other.ID}, []int64{other.ID})
+	if err != nil {
+		t.Fatalf("chat list info snapshot for unrequested chat: %v", err)
+	}
+	if _, err := api.CreateRowUsersForTest(unrequested, room.chat.ID); err == nil {
+		t.Fatal("chat the snapshot never requested returned no error, want one")
 	}
 }

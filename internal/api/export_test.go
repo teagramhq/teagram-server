@@ -850,6 +850,16 @@ func BuildUpdatesChatsWithAfterEventsHookForTest(s *store.Store, userID int64, f
 	return b.ups, b.users, b.chats, err
 }
 
+// BuildUpdatesChatsForPushWithAfterEventsHookForTest is
+// BuildUpdatesChatsWithAfterEventsHookForTest for the push entry point, which
+// Deliver calls with the basic unread count off.
+func BuildUpdatesChatsForPushWithAfterEventsHookForTest(s *store.Store, userID int64, fromPts int, hook func()) ([]tg.UpdateClass, []tg.UserClass, []tg.ChatClass, error) {
+	h := testHandlers(s)
+	h.buildUpdateBatchAfterEventsHook = hook
+	b, err := h.buildUpdates(context.Background(), userID, fromPts, false)
+	return b.ups, b.users, b.chats, err
+}
+
 // BuildUpdateBatchForTest renders the given events through the batch renderer
 // for userID, so a test can present an event kind the store does not write.
 func BuildUpdateBatchForTest(s *store.Store, userID int64, events []store.Event) ([]tg.UpdateClass, []tg.UserClass, []tg.ChatClass, error) {
