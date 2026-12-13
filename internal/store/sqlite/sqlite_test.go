@@ -4698,15 +4698,12 @@ func TestSQLiteHelperProcessRunsBareEmulatorFromPath(t *testing.T) {
 		return
 	}
 	if runtime.GOOS == "windows" {
-		t.Skip("fake emulator is a symlink to env(1)")
-	}
-	envPath, err := exec.LookPath("env")
-	if err != nil {
-		t.Skip("env(1) not available")
+		t.Skip("fake emulator is a POSIX shell script")
 	}
 	bin := t.TempDir()
 	fake := filepath.Join(bin, "sqlite-test-emulator")
-	if err := os.Symlink(envPath, fake); err != nil {
+	//nolint:gosec // the fixture must be executable to stand in for an emulator.
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec \"$@\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
