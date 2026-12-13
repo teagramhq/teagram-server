@@ -4698,21 +4698,11 @@ func TestSQLiteHelperProcessRunsBareEmulatorFromPath(t *testing.T) {
 		return
 	}
 	if runtime.GOOS == "windows" {
-		t.Skip("fake emulator is a POSIX shell script")
+		t.Skip("the probe runs env, which is a POSIX utility")
 	}
-	bin := t.TempDir()
-	fake := filepath.Join(bin, "sqlite-test-emulator")
-	// env runs its arguments as a command, so a link to it stands in for an
-	// emulator that execs the test binary it is given.
-	envPath, err := exec.LookPath("env")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(envPath, fake); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", "sqlite-test-emulator")
+	// env runs the test binary it is given, so it stands in for an emulator
+	// that execs its arguments. Naming it bare checks the PATH lookup.
+	t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", "env")
 
 	output, err := runSQLiteHelperProcess(t, "TestSQLiteHelperProcessRunsBareEmulatorFromPath", t.TempDir(), probeEnv+"=1")
 	if err != nil {
