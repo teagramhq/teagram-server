@@ -831,6 +831,7 @@ func (c *Conn) setOwnerLocked(userID int64) {
 	if c.owner == userID {
 		return
 	}
+	previous := c.owner
 	c.owner = userID
 	c.recoveryBinding.Store(&recoveryBinding{Owner: userID, AuthKeyID: c.authKeyID.Load(), Session: c.sessionID})
 	c.lastPushedPts.Store(0)
@@ -842,7 +843,12 @@ func (c *Conn) setOwnerLocked(userID int64) {
 	c.pendingRPCOverflow = nil
 	c.pendingRPCOverflowSaturated = false
 	c.resetDialogFilterRecoveryLocked(userID, c.sessionID)
-	c.resetRPCOutcomesLocked()
+	// Results made under an owner that is replaced or dropped do not answer
+	// invokeAfterMsg for the next one. Gaining the first owner keeps them, so a
+	// committed bind still answers its dependents after the socket registers.
+	if previous != 0 {
+		c.resetRPCOutcomesLocked()
+	}
 }
 
 func newConn(
@@ -909,14 +915,15 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 		c.pendingRPCOverflow = nil
 		c.pendingRPCOverflowSaturated = false
 		c.resetDialogFilterRecoveryLocked(c.owner, c.sessionID)
-		c.resetRPCOutcomesLocked()
 		c.pendingAcks = nil
 	}
-	// The replay cache is keyed by cipher key and session. Binding a temporary
-	// key changes only its authorization identity, so its dispatched msg_ids stay
-	// answerable from their first execution.
+	// The replay cache and the dependency ring are keyed by cipher key and
+	// session. Binding a temporary key changes only its authorization identity,
+	// so its dispatched msg_ids stay answerable from their first execution, and
+	// a committed bind still answers invokeAfterMsg in the next frame.
 	if cipherChanged {
 		c.rpcReplay.reset(cipherKeyID, c.sessionID)
+		c.resetRPCOutcomesLocked()
 	}
 	c.writeMu.Unlock()
 }

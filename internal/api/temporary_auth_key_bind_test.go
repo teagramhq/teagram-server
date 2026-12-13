@@ -541,3 +541,63 @@ func TestTemporaryKeyContainerSignInRefusedWhenUnbound(t *testing.T) {
 		t.Fatalf("refused container left the temporary key bound=%v err=%v", bound, err)
 	}
 }
+
+// requireSelfUserResult decodes the users.getUsers(self) result for msgID and
+// asserts it names userID, the user the permanent key signs in.
+func requireSelfUserResult(t *testing.T, replies [][]byte, msgID, userID int64) {
+	t.Helper()
+	result := unhandledGatedServeResult(replies, msgID)
+	if result == nil {
+		t.Fatal("users.getUsers over the bound key did not receive an RPC result")
+	}
+	var users tg.UserClassVector
+	if err := users.Decode(&bin.Buffer{Buf: result.Result}); err != nil {
+		code, message, _ := rpcErrorOf(t, replies, msgID)
+		t.Fatalf("users.getUsers over the bound key = %d %q, want the bound user", code, message)
+	}
+	if len(users.Elems) != 1 {
+		t.Fatalf("users result has %d entries, want the bound user", len(users.Elems))
+	}
+	self, ok := users.Elems[0].(*tg.User)
+	if !ok || self.ID != userID {
+		t.Fatalf("users result = %#v, want user %d", users.Elems[0], userID)
+	}
+}
+
+// A bind and an invokeAfterMsg child that depends on it, in one container: the
+// dependent child must run as the permanent key's user, not as the unbound key
+// the container arrived on.
+func TestBindTempAuthKeyInContainerDependentChildRunsAsUser(t *testing.T) {
+	f := newBindFixture(t)
+	bindID := newMsgID()
+	usersID := bindID + 4
+	frame := containerFrame(t, f.temp, bindID+4<<20,
+		containerEntry{msgID: bindID, body: f.validParts(bindID).request(t, f.perm)},
+		containerEntry{msgID: usersID, body: &tg.InvokeAfterMsgRequest{
+			MsgID: bindID,
+			Query: &tg.UsersGetUsersRequest{ID: []tg.InputUserClass{&tg.InputUserSelf{}}},
+		}},
+	)
+	replies := serveBindFrames(t, bindTestServer(t, f.store), [][]byte{frame}, f.temp)
+	requireBindAccepted(t, replies, bindID)
+	requireSelfUserResult(t, replies, usersID, f.userID)
+}
+
+// A bind followed by a later frame whose invokeAfterMsg depends on it: the
+// bind's committed outcome must still answer the dependency after the socket
+// adopts the permanent key's identity.
+func TestBindTempAuthKeyLaterFrameDependencyOnBindAnswers(t *testing.T) {
+	f := newBindFixture(t)
+	bindID := newMsgID()
+	usersID := bindID + 4<<20
+	frames := [][]byte{
+		unhandledGatedServeClientFrame(t, f.temp, bindID, f.validParts(bindID).request(t, f.perm)),
+		unhandledGatedServeClientFrame(t, f.temp, usersID, &tg.InvokeAfterMsgRequest{
+			MsgID: bindID,
+			Query: &tg.UsersGetUsersRequest{ID: []tg.InputUserClass{&tg.InputUserSelf{}}},
+		}),
+	}
+	replies := serveBindFrames(t, bindTestServer(t, f.store), frames, f.temp)
+	requireBindAccepted(t, replies, bindID)
+	requireSelfUserResult(t, replies, usersID, f.userID)
+}
