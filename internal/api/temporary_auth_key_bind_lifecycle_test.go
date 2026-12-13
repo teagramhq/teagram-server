@@ -2,7 +2,6 @@ package api_test
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"io"
 	"slices"
@@ -132,11 +131,16 @@ func decryptedReplies(t *testing.T, sent [][]byte, key crypto.AuthKey) [][]byte 
 }
 
 // protoErrorCodes returns the transport-level error codes the server sent.
-func protoErrorCodes(sent [][]byte) []int32 {
+func protoErrorCodes(t *testing.T, sent [][]byte) []int32 {
+	t.Helper()
 	var codes []int32
 	for _, frame := range sent {
 		if len(frame) == 4 {
-			codes = append(codes, int32(binary.LittleEndian.Uint32(frame))) //nolint:gosec // reads a server-sent 32-bit error code
+			code, err := (&bin.Buffer{Buf: frame}).Int32()
+			if err != nil {
+				t.Fatalf("read transport error code: %v", err)
+			}
+			codes = append(codes, code)
 		}
 	}
 	return codes
@@ -301,7 +305,7 @@ func TestBoundTempKeyExpiryAnswersNotFoundThenFreshBindWorks(t *testing.T) {
 	replies := decryptedReplies(t, sent, f.temp)
 	requireBindAccepted(t, replies, bindID)
 	requireFrameNotServed(t, replies, usersID)
-	if codes := protoErrorCodes(sent); !slices.Contains(codes, -404) {
+	if codes := protoErrorCodes(t, sent); !slices.Contains(codes, -404) {
 		t.Fatalf("transport errors on the expired bound key = %v, want -404", codes)
 	}
 
