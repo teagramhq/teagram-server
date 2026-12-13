@@ -574,8 +574,9 @@ WHERE id IN (
 );
 `
 
-// Expiry uses the database clock, the same clock FrameAuthKeyByID reads, so a
-// key stops resolving and is deleted on the same reading.
+// Expiry uses the database clock sampled once at statement start. A stable
+// cutoff lets the expires_at index serve the batch select; it never deletes a
+// key that FrameAuthKeyByID still resolves, since that read happens later.
 func (q *Queries) SweepExpiredTemporaryAuthKeyBatch(ctx context.Context, batch int32) (int64, error) {
 	result, err := q.db.ExecContext(ctx, sweepExpiredTemporaryAuthKeyBatch, batch)
 	if err != nil {

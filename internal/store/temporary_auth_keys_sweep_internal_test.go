@@ -121,12 +121,27 @@ func TestSweepExpiredTemporaryAuthKeysClearsEveryBatchInOnePass(t *testing.T) {
 		expireTemporaryAuthKeyForSweep(t, ctx, s, id)
 	}
 
+	one, err := s.q.SweepExpiredTemporaryAuthKeyBatch(ctx, batch)
+	if err != nil {
+		t.Fatalf("sweep one batch: %v", err)
+	}
+	if one != batch {
+		t.Fatalf("one statement deleted %d, want %d", one, batch)
+	}
+	remaining := 0
+	for _, id := range ids {
+		remaining += countTemporaryAuthKeysForSweep(t, ctx, s, id)
+	}
+	if want := len(ids) - batch; remaining != want {
+		t.Fatalf("rows after one batch = %d, want %d", remaining, want)
+	}
+
 	deleted, err := s.SweepExpiredTemporaryAuthKeys(ctx, batch)
 	if err != nil {
 		t.Fatalf("sweep expired temporary auth keys: %v", err)
 	}
-	if deleted != len(ids) {
-		t.Fatalf("deleted = %d, want %d across batches of %d", deleted, len(ids), batch)
+	if deleted != len(ids)-batch {
+		t.Fatalf("deleted = %d, want %d across batches of %d", deleted, len(ids)-batch, batch)
 	}
 	for _, id := range ids {
 		if n := countTemporaryAuthKeysForSweep(t, ctx, s, id); n != 0 {
