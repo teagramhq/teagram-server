@@ -186,7 +186,9 @@ func TestTemporaryBindToPendingKeyTakesLeaseAtTheCap(t *testing.T) {
 	}()
 	defer func() {
 		cancelFirst()
-		<-firstDone
+		if err := <-firstDone; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("first pending connection: serveConn = %v", err)
+		}
 	}()
 	select {
 	case <-firstReady:
