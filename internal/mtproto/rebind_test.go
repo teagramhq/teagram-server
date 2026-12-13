@@ -28,13 +28,21 @@ type bindingKeyStore struct {
 	// exists but is bound to nobody. The last entry repeats if lookups outrun it.
 	users []int64
 	n     int
+	// frame, when set, selects the entry for the frame being served instead of
+	// the n-th lookup, so a frame's answer does not depend on how many reads the
+	// server makes for it.
+	frame *int
 }
 
 func (s *bindingKeyStore) Save(context.Context, crypto.AuthKey) error { return nil }
 func (s *bindingKeyStore) Touch(context.Context, [8]byte) error       { return nil }
 
 func (s *bindingKeyStore) Get(context.Context, [8]byte, time.Duration) (crypto.AuthKey, int64, bool, mtproto.PendingLogin, bool, error) {
-	userID := s.users[min(s.n, len(s.users)-1)]
+	idx := s.n
+	if s.frame != nil {
+		idx = *s.frame
+	}
+	userID := s.users[min(idx, len(s.users)-1)]
 	s.n++
 	return s.key, userID, false, mtproto.PendingLogin{}, true, nil
 }

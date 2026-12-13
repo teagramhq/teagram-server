@@ -360,7 +360,7 @@ func TestStalledPushWriteDeadlineDoesNotCancelRPCOnTCPAndWebSocket(t *testing.T)
 			websocketTransport := tc.websocket
 			callerDeadline := tc.callerDeadline
 			key := shutdownTestAuthKey()
-			keys := &shutdownLookupAuthKeyStore{key: key, blockAt: 2, blocked: make(chan struct{}), release: make(chan struct{})}
+			keys := &shutdownLookupAuthKeyStore{key: key, blocked: make(chan struct{}), release: make(chan struct{})}
 			keys.unblock()
 			type activeRequest struct {
 				conn     *Conn
@@ -624,10 +624,11 @@ func TestWebSocketDrainKeepsPendingReadPastItsDeadline(t *testing.T) {
 }
 
 type shutdownLookupAuthKeyStore struct {
-	key     crypto.AuthKey
-	lookups atomic.Int32
-	// blockAt is the 1-based lookup that waits on release; zero never waits.
-	blockAt    int32
+	key crypto.AuthKey
+	// armed makes the next lookup close blocked and wait on release. Tests arm
+	// it once the frame they want held is the one about to read its key, so the
+	// held lookup does not depend on how many reads the server makes per frame.
+	armed      atomic.Bool
 	blocked    chan struct{}
 	release    chan struct{}
 	releaseOne sync.Once
@@ -640,7 +641,7 @@ func (s *shutdownLookupAuthKeyStore) Get(_ context.Context, id [8]byte, _ time.D
 	if id != s.key.ID {
 		return crypto.AuthKey{}, 0, false, PendingLogin{}, false, nil
 	}
-	if n := s.lookups.Add(1); s.blockAt != 0 && n == s.blockAt {
+	if s.armed.CompareAndSwap(true, false) {
 		close(s.blocked)
 		<-s.release
 	}
@@ -665,7 +666,6 @@ func TestWebSocketDrainDuringKeyLookupWaitsForQueuedPush(t *testing.T) {
 	key := shutdownTestAuthKey()
 	keys := &shutdownLookupAuthKeyStore{
 		key:     key,
-		blockAt: 3,
 		blocked: make(chan struct{}),
 		release: make(chan struct{}),
 	}
@@ -760,10 +760,13 @@ func TestWebSocketDrainDuringKeyLookupWaitsForQueuedPush(t *testing.T) {
 		}{pushed: pushed, err: err}
 	}()
 	waitShutdownChannel(t, queuedPong.ready, "WebSocket push queued behind the writer lock")
+	// Only the acknowledgement's lookup is held: the ping's lookups are all done
+	// once its registration has completed.
+	keys.armed.Store(true)
 	if err := pair.client.Send(ctx, &bin.Buffer{Buf: shutdownClientFrame(t, key, 42, 2<<32, &mt.MsgsAck{MsgIDs: []int64{1 << 32}})}); err != nil {
 		t.Fatalf("send acknowledgement entering auth-key lookup: %v", err)
 	}
-	waitShutdownChannel(t, keys.blocked, "second WebSocket auth-key lookup")
+	waitShutdownChannel(t, keys.blocked, "WebSocket auth-key lookup for the acknowledgement")
 
 	server.shutdown.beginDrain()
 	if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {

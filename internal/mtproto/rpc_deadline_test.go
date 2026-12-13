@@ -26,12 +26,18 @@ import (
 type recordingFrameConn struct {
 	frames [][]byte
 	i      int
+	// before, when set, is called with the number of frames already served
+	// before each Recv, so a key store can follow the frame being served.
+	before func(served int)
 
 	mu   sync.Mutex
 	sent [][]byte
 }
 
 func (c *recordingFrameConn) Recv(_ context.Context, b *bin.Buffer) error {
+	if c.before != nil {
+		c.before(c.i)
+	}
 	if c.i >= len(c.frames) {
 		return io.EOF
 	}
