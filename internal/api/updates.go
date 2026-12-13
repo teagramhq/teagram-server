@@ -882,18 +882,23 @@ func (h *handlers) batchMessages(ctx context.Context, userID int64, events []sto
 func batchChatSnapshotIDs(events []store.Event, msgs map[int64]store.Message) (chatIDs, createChatIDs []int64) {
 	chats := map[int64]bool{}
 	creates := map[int64]bool{}
-	for _, m := range msgs {
-		if m.PeerType != store.PeerTypeChat {
-			continue
-		}
-		chats[m.PeerID] = true
-	}
 	for _, ev := range events {
 		switch ev.Type {
 		case store.EventNewMessage, store.EventEdit:
+			// A deleted copy renders only MessageEmpty, which names no chat.
 			m, ok := msgs[ev.LocalID]
-			if ok && m.PeerType == store.PeerTypeChat && m.Action == store.ChatActionCreate && !m.Deleted {
+			if !ok || m.Deleted || m.PeerType != store.PeerTypeChat {
+				continue
+			}
+			chats[m.PeerID] = true
+			if m.Action == store.ChatActionCreate {
 				creates[m.PeerID] = true
+			}
+		case store.EventReadIn, store.EventReadOut, store.EventPin, store.EventUnpin:
+			// A deleted copy still names its chat for read and pin state.
+			m, ok := msgs[ev.LocalID]
+			if ok && m.PeerType == store.PeerTypeChat {
+				chats[m.PeerID] = true
 			}
 		case store.EventChatParticipantDelete:
 			chats[ev.LocalID] = true
