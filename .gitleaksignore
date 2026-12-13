@@ -7,3 +7,4 @@
 # Atlas migration checksum; the new hash is integrity metadata, not a credential.
 0da603edb279ce2b8e10ec47c862d2db5730292a:migrations/atlas.sum:generic-api-key:193
 d8394690c0780abc11cff5c0ced702689feac6ed:migrations/atlas.sum:generic-api-key:195
+e649519c860b14666634e32999c94405637e8b69:migrations/atlas.sum:generic-api-key:196
