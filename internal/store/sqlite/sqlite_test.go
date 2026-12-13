@@ -4672,7 +4672,11 @@ func runSQLiteHelperProcess(t *testing.T, testName, dir string, env ...string) (
 	command := self
 	args := []string{"-test.run=^" + testName + "$"}
 	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command, err = filepath.Abs(emulator)
+		command, err = exec.LookPath(emulator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		command, err = filepath.Abs(command)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4683,6 +4687,38 @@ func runSQLiteHelperProcess(t *testing.T, testName, dir string, env ...string) (
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), env...)
 	return cmd.CombinedOutput()
+}
+
+func TestSQLiteHelperProcessRunsBareEmulatorFromPath(t *testing.T) {
+	const probeEnv = "TEAGRAM_SQLITE_EMULATOR_PROBE"
+	if os.Getenv(probeEnv) == "1" {
+		if _, err := fmt.Fprintln(os.Stdout, "emulator probe ran"); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("fake emulator is a symlink to env(1)")
+	}
+	envPath, err := exec.LookPath("env")
+	if err != nil {
+		t.Skip("env(1) not available")
+	}
+	bin := t.TempDir()
+	fake := filepath.Join(bin, "sqlite-test-emulator")
+	if err := os.Symlink(envPath, fake); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", "sqlite-test-emulator")
+
+	output, err := runSQLiteHelperProcess(t, "TestSQLiteHelperProcessRunsBareEmulatorFromPath", t.TempDir(), probeEnv+"=1")
+	if err != nil {
+		t.Fatalf("bare emulator helper failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "emulator probe ran") {
+		t.Fatalf("bare emulator helper output = %q, want probe marker", output)
+	}
 }
 
 // helperDatabasePath names the database a child process opens: name inside the
