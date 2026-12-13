@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/tg"
 
+	"github.com/teagramhq/teagram-server/internal/api"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 )
 
@@ -188,23 +190,29 @@ func TestBoundTemporaryKeyIsEvictedByPermanentLogoutBeforeNextFrame(t *testing.T
 		t.Fatalf("socket authorization key = %d, want the permanent key %d", got, perm.IntID())
 	}
 
-	// A logout of the permanent key evicts matching sockets, as the API updater
-	// does: it closes each one whose authorization key matches.
-	for _, c := range bucket {
-		if c.AuthKeyID() == perm.IntID() {
-			if err := c.Close(); err != nil {
-				t.Fatalf("evict: %v", err)
-			}
-		}
-	}
+	// An unrelated session of the same user, on its own key, must survive the
+	// eviction of the permanent key.
+	otherFake := &fakeConn{}
+	unrelated := mtproto.NewTestConn(otherFake, distinctTempKey(t))
+	unrelated.SetOwner(user)
+	srv.Registry().Add(user, unrelated)
+
+	// A logout of the permanent key goes through the API updater's eviction,
+	// which closes each socket of the user whose authorization key matches.
+	updater := api.NewUpdater(nil, 2, srv.Registry(), slog.New(slog.DiscardHandler), nil)
+	updater.Evict(context.Background(), user, perm.IntID())
 	if err := <-served; err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("serve after eviction: %v", err)
 	}
 	if conn.i != 1 {
-		t.Fatalf("serve loop read %d frames after eviction, want 1: the next frame was not refused", conn.i)
+		t.Fatalf("serve loop read %d frames after eviction, want 1: the bound socket closed before its next frame", conn.i)
 	}
-	if left := srv.Registry().Conns(user); len(left) != 0 {
-		t.Fatalf("evicted temporary socket still registered: %d", len(left))
+	if otherFake.closed() {
+		t.Fatal("eviction of the permanent key closed an unrelated session of the same user")
+	}
+	left := srv.Registry().Conns(user)
+	if len(left) != 1 || left[0] != unrelated {
+		t.Fatalf("registered sockets after eviction = %d, want only the unrelated session", len(left))
 	}
 	close(release)
 }
