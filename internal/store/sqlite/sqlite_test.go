@@ -4702,8 +4702,13 @@ func TestSQLiteHelperProcessRunsBareEmulatorFromPath(t *testing.T) {
 	}
 	bin := t.TempDir()
 	fake := filepath.Join(bin, "sqlite-test-emulator")
-	//nolint:gosec // the fixture must be executable to stand in for an emulator.
-	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec \"$@\"\n"), 0o700); err != nil {
+	// env runs its arguments as a command, so a link to it stands in for an
+	// emulator that execs the test binary it is given.
+	envPath, err := exec.LookPath("env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(envPath, fake); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
