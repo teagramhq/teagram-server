@@ -4689,18 +4689,44 @@ func runSQLiteHelperProcess(t *testing.T, testName, dir string, env ...string) (
 	return cmd.CombinedOutput()
 }
 
-// testBinaryPath returns the absolute path of this test binary. A bare name
-// was launched from PATH, so it is resolved there, not in the working directory.
+// testBinaryPath returns the absolute path of this test binary. A bare argv[0]
+// is resolved on PATH, except under a configured emulator: the emulator passes
+// argv[0] as typed and opens it in the working directory, so it is looked up
+// there first.
 func testBinaryPath() (string, error) {
 	name := os.Args[0]
-	if filepath.Base(name) == name {
-		found, err := exec.LookPath(name)
+	if filepath.Base(name) != name {
+		return filepath.Abs(name)
+	}
+	if os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR") != "" {
+		inDir, err := workingDirHas(name)
 		if err != nil {
 			return "", err
 		}
-		name = found
+		if inDir {
+			return filepath.Abs(name)
+		}
 	}
-	return filepath.Abs(name)
+	found, err := exec.LookPath(name)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(found)
+}
+
+// workingDirHas reports whether the working directory lists an entry called
+// name. It compares against the directory listing instead of statting name.
+func workingDirHas(name string) (bool, error) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if entry.Name() == name {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func TestSQLiteHelperProcessRunsBareEmulatorFromPath(t *testing.T) {
@@ -4741,7 +4767,7 @@ func TestSQLiteHelperProcessRunsBareTestBinaryFromPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the probe links the test binary under a bare name, which needs POSIX symlinks")
 	}
-	self, err := filepath.Abs(os.Args[0])
+	self, err := testBinaryPath()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4763,6 +4789,47 @@ func TestSQLiteHelperProcessRunsBareTestBinaryFromPath(t *testing.T) {
 	}
 	if !strings.Contains(string(output), "bare self probe ran") {
 		t.Fatalf("bare test binary helper output = %q, want probe marker", output)
+	}
+}
+
+func TestSQLiteHelperProcessResolvesEmulatorGuestFromWorkingDir(t *testing.T) {
+	const probeEnv = "TEAGRAM_SQLITE_GUEST_PROBE"
+	if os.Getenv(probeEnv) == "1" {
+		if _, err := fmt.Fprintln(os.Stdout, "emulator guest probe ran"); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("the probe links the test binary under a bare name, which needs POSIX symlinks")
+	}
+	self, err := testBinaryPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Under an emulator, argv[0] is the guest path as typed, and the emulator
+	// resolves it in the working directory, not PATH. The directory holding the
+	// guest is not on PATH, so only the working-directory lookup can find it.
+	const guestName = "teagram-sqlite-guest.test"
+	guestDir := t.TempDir()
+	if err := os.Symlink(self, filepath.Join(guestDir, guestName)); err != nil {
+		t.Fatal(err)
+	}
+	// With no emulator configured, env stands in for one, as in the probe above.
+	if os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR") == "" {
+		t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", "env")
+	}
+	t.Chdir(guestDir)
+	origArg0 := os.Args[0]
+	os.Args[0] = guestName
+	t.Cleanup(func() { os.Args[0] = origArg0 })
+
+	output, err := runSQLiteHelperProcess(t, "TestSQLiteHelperProcessResolvesEmulatorGuestFromWorkingDir", t.TempDir(), probeEnv+"=1")
+	if err != nil {
+		t.Fatalf("emulator guest helper failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "emulator guest probe ran") {
+		t.Fatalf("emulator guest helper output = %q, want probe marker", output)
 	}
 }
 
