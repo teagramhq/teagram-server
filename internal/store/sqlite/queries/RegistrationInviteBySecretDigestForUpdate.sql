@@ -29,7 +29,7 @@ CROSS JOIN current_clock
 UNION ALL
 SELECT 0,
        NULL,
-       zeroblob(32),
+       zeroblob(64),
        NULL,
        NULL,
        NULL,

@@ -14,12 +14,17 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
+// registrationInviteClockSlack absorbs read latency between the test's wall
+// clock and the database clock. It is far below the day-scale shift a broken
+// clock source would produce.
+const registrationInviteClockSlack = 5 * time.Second
+
 func registrationInviteQueryDigest(b byte) []byte {
 	return bytes.Repeat([]byte{b}, 32)
 }
 
-// withRegistrationInviteTx runs fn on the querier of one transaction, the same
-// way the invite service does, so SQLite routes its writes to the writer.
+// withRegistrationInviteTx runs fn on the querier of one transaction, the way
+// the invite lookup runs in production, where its row lock is taken.
 func withRegistrationInviteTx(ctx context.Context, t *testing.T, s *Store, fn func(q Querier) error) {
 	t.Helper()
 	tx, err := s.begin(ctx)
@@ -33,6 +38,38 @@ func withRegistrationInviteTx(ctx context.Context, t *testing.T, s *Store, fn fu
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit invite transaction: %v", err)
 	}
+}
+
+// insertRegistrationInviteQueryFixture inserts one operator-handle invite with
+// explicit instants and returns the id the database assigned to it.
+func insertRegistrationInviteQueryFixture(ctx context.Context, t *testing.T, s *Store, handle string, digest byte, issuedAt, expiresAt time.Time) int64 {
+	t.Helper()
+	secret := registrationInviteQueryDigest(digest)
+	var id int64
+	switch pool := s.pool.(type) {
+	case *sqlitePool:
+		if _, err := pool.db.ExecContext(ctx,
+			`INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at)
+			 VALUES (?1, ?2, ?3, ?4)`,
+			handle, secret, issuedAt.UnixMicro(), expiresAt.UnixMicro()); err != nil {
+			t.Fatalf("insert fixture %q: %v", handle, err)
+		}
+		if err := pool.db.QueryRowContext(ctx,
+			`SELECT id FROM registration_invites WHERE secret_digest = ?1`, secret).Scan(&id); err != nil {
+			t.Fatalf("read fixture id %q: %v", handle, err)
+		}
+	case postgresPool:
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at)
+			 VALUES ($1, $2, $3, $4)
+			 RETURNING id`,
+			handle, secret, issuedAt.UTC(), expiresAt.UTC()).Scan(&id); err != nil {
+			t.Fatalf("insert fixture %q: %v", handle, err)
+		}
+	default:
+		t.Fatalf("unsupported registration invite pool %T", s.pool)
+	}
+	return id
 }
 
 func openRegistrationInviteQueryStores(t *testing.T) (*Store, *Store) {
@@ -59,85 +96,130 @@ func openRegistrationInviteQueryStores(t *testing.T) (*Store, *Store) {
 	return postgres, sqliteStore
 }
 
-type registrationInviteInsertSnapshot struct {
-	Handle        string
-	HasInviter    bool
-	State         string
-	ValidTimes    bool
-	Lifetime      time.Duration
-	ConsumedValid bool
-	RevokedValid  bool
+// assertRegistrationInviteWindow checks that an invite issued by one call has
+// an issue instant inside that call's wall-clock window and an expiry exactly
+// one lifetime later.
+func assertRegistrationInviteWindow(t *testing.T, issuedAt, expiresAt pgtype.Timestamptz, lifetime time.Duration, before, after time.Time) {
+	t.Helper()
+	if !issuedAt.Valid || !expiresAt.Valid {
+		t.Fatalf("issued_at or expires_at is NULL: issued %v, expires %v", issuedAt.Valid, expiresAt.Valid)
+	}
+	if issuedAt.Time.Before(before.Add(-registrationInviteClockSlack)) || issuedAt.Time.After(after.Add(registrationInviteClockSlack)) {
+		t.Fatalf("issued_at %v outside call window [%v, %v]", issuedAt.Time, before, after)
+	}
+	if got := expiresAt.Time.Sub(issuedAt.Time); got != lifetime {
+		t.Fatalf("expires_at - issued_at = %v, want %v", got, lifetime)
+	}
 }
 
-func newRegistrationInviteInsertSnapshot(handle *string, inviterUserID *int64, issuedAt, expiresAt, consumedAt, revokedAt pgtype.Timestamptz, state string) registrationInviteInsertSnapshot {
-	snapshot := registrationInviteInsertSnapshot{
-		HasInviter:    inviterUserID != nil,
-		State:         state,
-		ValidTimes:    issuedAt.Valid && expiresAt.Valid,
-		ConsumedValid: consumedAt.Valid,
-		RevokedValid:  revokedAt.Valid,
-	}
-	if handle != nil {
-		snapshot.Handle = *handle
-	}
-	if snapshot.ValidTimes {
-		snapshot.Lifetime = expiresAt.Time.Sub(issuedAt.Time)
-	}
-	return snapshot
+type registrationInviteInsertSnapshot struct {
+	ID            int64
+	Handle        string
+	InviterUserID int64
+	State         string
+	ConsumedSet   bool
+	RevokedSet    bool
 }
 
 // TestRegistrationInviteInsertsMatchPostgres issues an operator invite and a
-// user invite with the same one-hour lifetime in both dialects. Issue instants
-// come from each database's own clock, so the comparison keeps the handle,
-// inviter, state, redemption fields, and the expiry minus issue interval.
+// user invite through the plain querier, with no transaction around them, in
+// both dialects. Each returned row must match the stored row, and its issue
+// and expiry instants must fall inside the call's own clock window.
 func TestRegistrationInviteInsertsMatchPostgres(t *testing.T) {
 	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
 	ctx := context.Background()
 	postgres, sqliteStore := openRegistrationInviteQueryStores(t)
 
-	lifetimeUs := int64(time.Hour / time.Microsecond)
-	run := func(s *Store, phone string) []registrationInviteInsertSnapshot {
+	const lifetime = time.Hour
+	lifetimeUs := int64(lifetime / time.Microsecond)
+	check := func(s *Store, phone string) []registrationInviteInsertSnapshot {
 		t.Helper()
 		inviter, err := s.CreateUser(ctx, phone)
 		if err != nil {
 			t.Fatalf("create inviter: %v", err)
 		}
-		var operator db.InsertRegistrationInviteRow
+
+		beforeOperator := time.Now()
+		operator, err := s.q.InsertRegistrationInvite(ctx, db.InsertRegistrationInviteParams{
+			Handle:       "Operator-Invite",
+			SecretDigest: registrationInviteQueryDigest(1),
+			LifetimeUs:   lifetimeUs,
+		})
+		afterOperator := time.Now()
+		if err != nil {
+			t.Fatalf("insert operator invite: %v", err)
+		}
+		beforeUser := time.Now()
+		user, err := s.q.InsertUserRegistrationInvite(ctx, db.InsertUserRegistrationInviteParams{
+			InviterUserID: &inviter.ID,
+			SecretDigest:  registrationInviteQueryDigest(2),
+			LifetimeUs:    lifetimeUs,
+		})
+		afterUser := time.Now()
+		if err != nil {
+			t.Fatalf("insert user invite: %v", err)
+		}
+
+		if operator.Handle == nil || *operator.Handle != "operator-invite" || operator.InviterUserID != nil {
+			t.Fatalf("operator invite row = handle %v inviter %v, want operator-invite and no inviter", operator.Handle, operator.InviterUserID)
+		}
+		if user.Handle != nil || user.InviterUserID == nil || *user.InviterUserID != inviter.ID {
+			t.Fatalf("user invite row = handle %v inviter %v, want no handle and inviter %d", user.Handle, user.InviterUserID, inviter.ID)
+		}
+		assertRegistrationInviteWindow(t, operator.IssuedAt, operator.ExpiresAt, lifetime, beforeOperator, afterOperator)
+		assertRegistrationInviteWindow(t, user.IssuedAt, user.ExpiresAt, lifetime, beforeUser, afterUser)
+
+		// The returned ids must address the stored rows: a digest lookup of
+		// each returns the same id and the same instants.
+		var storedOperator, storedUser db.RegistrationInviteBySecretDigestForUpdateRow
 		withRegistrationInviteTx(ctx, t, s, func(q Querier) error {
 			var err error
-			operator, err = q.InsertRegistrationInvite(ctx, db.InsertRegistrationInviteParams{
-				Handle:       "Operator-Invite",
-				SecretDigest: registrationInviteQueryDigest(1),
-				LifetimeUs:   lifetimeUs,
+			storedOperator, err = q.RegistrationInviteBySecretDigestForUpdate(ctx, db.RegistrationInviteBySecretDigestForUpdateParams{
+				Handle: "operator-invite", SecretDigest: registrationInviteQueryDigest(1),
 			})
 			return err
 		})
-		var user db.InsertUserRegistrationInviteRow
 		withRegistrationInviteTx(ctx, t, s, func(q Querier) error {
 			var err error
-			user, err = q.InsertUserRegistrationInvite(ctx, db.InsertUserRegistrationInviteParams{
-				InviterUserID: &inviter.ID,
-				SecretDigest:  registrationInviteQueryDigest(2),
-				LifetimeUs:    lifetimeUs,
+			storedUser, err = q.RegistrationInviteBySecretDigestForUpdate(ctx, db.RegistrationInviteBySecretDigestForUpdateParams{
+				Handle: "unused-handle", SecretDigest: registrationInviteQueryDigest(2),
 			})
 			return err
 		})
+		if !storedOperator.Found || storedOperator.ID != operator.ID || !storedOperator.IssuedAt.Time.Equal(operator.IssuedAt.Time) {
+			t.Fatalf("stored operator invite = id %d found %v issued %v, want id %d issued %v", storedOperator.ID, storedOperator.Found, storedOperator.IssuedAt.Time, operator.ID, operator.IssuedAt.Time)
+		}
+		if !storedUser.Found || storedUser.ID != user.ID || !storedUser.IssuedAt.Time.Equal(user.IssuedAt.Time) {
+			t.Fatalf("stored user invite = id %d found %v issued %v, want id %d issued %v", storedUser.ID, storedUser.Found, storedUser.IssuedAt.Time, user.ID, user.IssuedAt.Time)
+		}
+		if storedUser.InviterUserID == nil || *storedUser.InviterUserID != inviter.ID {
+			t.Fatalf("stored user invite inviter = %v, want %d", storedUser.InviterUserID, inviter.ID)
+		}
+
 		return []registrationInviteInsertSnapshot{
-			newRegistrationInviteInsertSnapshot(operator.Handle, operator.InviterUserID, operator.IssuedAt, operator.ExpiresAt, operator.ConsumedAt, operator.RevokedAt, operator.State),
-			newRegistrationInviteInsertSnapshot(user.Handle, user.InviterUserID, user.IssuedAt, user.ExpiresAt, user.ConsumedAt, user.RevokedAt, user.State),
+			{ID: operator.ID, Handle: *operator.Handle, State: operator.State, ConsumedSet: operator.ConsumedAt.Valid, RevokedSet: operator.RevokedAt.Valid},
+			{ID: user.ID, InviterUserID: *user.InviterUserID, State: user.State, ConsumedSet: user.ConsumedAt.Valid, RevokedSet: user.RevokedAt.Valid},
 		}
 	}
 
-	want := []registrationInviteInsertSnapshot{
-		{Handle: "operator-invite", State: "issued", ValidTimes: true, Lifetime: time.Hour},
-		{HasInviter: true, State: "issued", ValidTimes: true, Lifetime: time.Hour},
-	}
-	if got := run(postgres, "+15550301"); !slices.Equal(got, want) {
-		t.Fatalf("Postgres invite inserts = %+v, want %+v", got, want)
-	}
-	if got := run(sqliteStore, "+15550302"); !slices.Equal(got, want) {
-		t.Fatalf("SQLite invite inserts = %+v, want %+v", got, want)
+	// Ids are assigned per database, so each dialect is compared against
+	// its own ids: the first insert of a fresh store is the operator invite.
+	for _, tc := range []struct {
+		name  string
+		store *Store
+		phone string
+	}{
+		{"PostgreSQL", postgres, "+15550301"},
+		{"SQLite", sqliteStore, "+15550302"},
+	} {
+		got := check(tc.store, tc.phone)
+		if len(got) != 2 || got[0].Handle != "operator-invite" || got[0].State != "issued" || got[0].ConsumedSet || got[0].RevokedSet {
+			t.Fatalf("%s operator insert = %+v, want issued operator-invite", tc.name, got[0])
+		}
+		if got[1].InviterUserID == 0 || got[1].State != "issued" || got[1].ConsumedSet || got[1].RevokedSet {
+			t.Fatalf("%s user insert = %+v, want issued invite with an inviter", tc.name, got[1])
+		}
 	}
 }
 
@@ -145,44 +227,81 @@ type registrationInviteLookupSnapshot struct {
 	Found                  bool
 	Live                   bool
 	OperatorHandleReserved bool
-	State                  string
+	ID                     int64
 	Handle                 string
-	HasInviter             bool
-	ConsumedValid          bool
-	RevokedValid           bool
+	Digest                 string
+	InviterUserID          int64
+	State                  string
+	IssuedAtMicros         int64
+	ExpiresAtMicros        int64
+	ConsumedSet            bool
+	ConsumedByUserID       int64
+	RevokedSet             bool
+}
+
+func registrationInviteLookupSnapshotOf(row db.RegistrationInviteBySecretDigestForUpdateRow) registrationInviteLookupSnapshot {
+	snapshot := registrationInviteLookupSnapshot{
+		Found:                  row.Found,
+		Live:                   row.Live,
+		OperatorHandleReserved: row.OperatorHandleReserved,
+		ID:                     row.ID,
+		Digest:                 string(row.SecretDigest),
+		State:                  row.State,
+		ConsumedSet:            row.ConsumedAt.Valid,
+		RevokedSet:             row.RevokedAt.Valid,
+	}
+	if row.Handle != nil {
+		snapshot.Handle = *row.Handle
+	}
+	if row.InviterUserID != nil {
+		snapshot.InviterUserID = *row.InviterUserID
+	}
+	if row.IssuedAt.Valid {
+		snapshot.IssuedAtMicros = row.IssuedAt.Time.UnixMicro()
+	}
+	if row.ExpiresAt.Valid {
+		snapshot.ExpiresAtMicros = row.ExpiresAt.Time.UnixMicro()
+	}
+	if row.ConsumedByUserID != nil {
+		snapshot.ConsumedByUserID = *row.ConsumedByUserID
+	}
+	return snapshot
 }
 
 // TestRegistrationInviteDigestLookupMatchesPostgres reads four digests through
-// the locked lookup in both dialects: a live operator invite, a naturally
-// expired operator invite, a live user invite, and an absent digest. Each read
-// must report the same found, live, state, and handle-reservation flags.
+// the locked lookup in each dialect and compares every returned field with the
+// fixture that was stored: the id, handle, digest, inviter, state, instants,
+// redemption fields and the live and handle-reservation flags. The absent
+// digest must return the sentinel row with a zero id and the zero digest that
+// PostgreSQL's decode(repeat('00', 64), 'hex') produces, 64 bytes long.
 func TestRegistrationInviteDigestLookupMatchesPostgres(t *testing.T) {
 	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
 	ctx := context.Background()
 	postgres, sqliteStore := openRegistrationInviteQueryStores(t)
 
-	run := func(s *Store, phone string) []registrationInviteLookupSnapshot {
+	check := func(s *Store, phone string) []registrationInviteLookupSnapshot {
 		t.Helper()
 		inviter, err := s.CreateUser(ctx, phone)
 		if err != nil {
 			t.Fatalf("create inviter: %v", err)
 		}
 		now := time.Now().UTC().Truncate(time.Microsecond)
-		if err := insertRegistrationInviteLifetimeFixture(ctx, s, "live-handle", 1, now.Add(-time.Minute), now.Add(24*time.Hour)); err != nil {
-			t.Fatalf("insert live operator invite: %v", err)
-		}
-		if err := insertRegistrationInviteLifetimeFixture(ctx, s, "expired-handle", 2, now.Add(-48*time.Hour), now.Add(-time.Hour)); err != nil {
-			t.Fatalf("insert expired operator invite: %v", err)
-		}
-		withRegistrationInviteTx(ctx, t, s, func(q Querier) error {
-			_, err := q.InsertUserRegistrationInvite(ctx, db.InsertUserRegistrationInviteParams{
-				InviterUserID: &inviter.ID,
-				SecretDigest:  registrationInviteQueryDigest(3),
-				LifetimeUs:    int64(time.Hour / time.Microsecond),
-			})
-			return err
+		liveIssued, liveExpires := now.Add(-time.Minute), now.Add(24*time.Hour)
+		expiredIssued, expiredExpires := now.Add(-48*time.Hour), now.Add(-time.Hour)
+		liveID := insertRegistrationInviteQueryFixture(ctx, t, s, "live-handle", 1, liveIssued, liveExpires)
+		expiredID := insertRegistrationInviteQueryFixture(ctx, t, s, "expired-handle", 2, expiredIssued, expiredExpires)
+		userIssueBefore := time.Now()
+		userInvite, err := s.q.InsertUserRegistrationInvite(ctx, db.InsertUserRegistrationInviteParams{
+			InviterUserID: &inviter.ID,
+			SecretDigest:  registrationInviteQueryDigest(3),
+			LifetimeUs:    int64(time.Hour / time.Microsecond),
 		})
+		userIssueAfter := time.Now()
+		if err != nil {
+			t.Fatalf("insert user invite: %v", err)
+		}
+		assertRegistrationInviteWindow(t, userInvite.IssuedAt, userInvite.ExpiresAt, time.Hour, userIssueBefore, userIssueAfter)
 
 		lookups := []struct {
 			handle string
@@ -193,7 +312,7 @@ func TestRegistrationInviteDigestLookupMatchesPostgres(t *testing.T) {
 			{handle: "live-handle", digest: 3},
 			{handle: "live-handle", digest: 9},
 		}
-		snapshots := make([]registrationInviteLookupSnapshot, 0, len(lookups))
+		got := make([]registrationInviteLookupSnapshot, 0, len(lookups))
 		for _, lookup := range lookups {
 			var row db.RegistrationInviteBySecretDigestForUpdateRow
 			withRegistrationInviteTx(ctx, t, s, func(q Querier) error {
@@ -204,41 +323,46 @@ func TestRegistrationInviteDigestLookupMatchesPostgres(t *testing.T) {
 				})
 				return err
 			})
-			snapshot := registrationInviteLookupSnapshot{
-				Found:                  row.Found,
-				Live:                   row.Live,
-				OperatorHandleReserved: row.OperatorHandleReserved,
-				State:                  row.State,
-				HasInviter:             row.InviterUserID != nil,
-				ConsumedValid:          row.ConsumedAt.Valid,
-				RevokedValid:           row.RevokedAt.Valid,
-			}
-			if row.Handle != nil {
-				snapshot.Handle = *row.Handle
-			}
-			snapshots = append(snapshots, snapshot)
+			got = append(got, registrationInviteLookupSnapshotOf(row))
 		}
-		return snapshots
+
+		want := []registrationInviteLookupSnapshot{
+			{
+				Found: true, Live: true, OperatorHandleReserved: true,
+				ID: liveID, Handle: "live-handle", Digest: string(registrationInviteQueryDigest(1)),
+				State: "issued", IssuedAtMicros: liveIssued.UnixMicro(), ExpiresAtMicros: liveExpires.UnixMicro(),
+			},
+			{
+				Found: true, Live: false, OperatorHandleReserved: false,
+				ID: expiredID, Handle: "expired-handle", Digest: string(registrationInviteQueryDigest(2)),
+				State: "issued", IssuedAtMicros: expiredIssued.UnixMicro(), ExpiresAtMicros: expiredExpires.UnixMicro(),
+			},
+			{
+				Found: true, Live: true, OperatorHandleReserved: true,
+				ID: userInvite.ID, Digest: string(registrationInviteQueryDigest(3)), InviterUserID: inviter.ID,
+				State:          "issued",
+				IssuedAtMicros: userInvite.IssuedAt.Time.UnixMicro(), ExpiresAtMicros: userInvite.ExpiresAt.Time.UnixMicro(),
+			},
+			{
+				Found: false, Live: false, OperatorHandleReserved: true,
+				ID: 0, Digest: string(make([]byte, 64)), State: "expired",
+			},
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("digest lookups = %+v, want %+v", got, want)
+		}
+		return got
 	}
 
-	want := []registrationInviteLookupSnapshot{
-		{Found: true, Live: true, OperatorHandleReserved: true, State: "issued", Handle: "live-handle"},
-		{Found: true, Live: false, OperatorHandleReserved: false, State: "issued", Handle: "expired-handle"},
-		{Found: true, Live: true, OperatorHandleReserved: true, State: "issued", HasInviter: true},
-		{Found: false, Live: false, OperatorHandleReserved: true, State: "expired"},
-	}
-	if got := run(postgres, "+15550303"); !slices.Equal(got, want) {
-		t.Fatalf("Postgres digest lookups = %+v, want %+v", got, want)
-	}
-	if got := run(sqliteStore, "+15550304"); !slices.Equal(got, want) {
-		t.Fatalf("SQLite digest lookups = %+v, want %+v", got, want)
-	}
+	check(postgres, "+15550303")
+	check(sqliteStore, "+15550304")
 }
 
-// TestRevokeUserRegistrationInviteMatchesPostgres revokes a live invite, then
-// repeats the call and tries a live invite owned by another inviter, a
-// naturally expired invite, and a missing id. Only the first call affects a
-// row in either dialect, and the revoked state is then visible to the lookup.
+// TestRevokeUserRegistrationInviteMatchesPostgres revokes through the plain
+// querier, as the invite service does. It revokes a live invite, repeats the
+// call, and tries a live invite owned by another inviter, a naturally expired
+// invite, and a missing id. Only the first call affects a row in either
+// dialect, and the revoked state is visible to the lookup.
 func TestRevokeUserRegistrationInviteMatchesPostgres(t *testing.T) {
 	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
@@ -262,16 +386,14 @@ func TestRevokeUserRegistrationInviteMatchesPostgres(t *testing.T) {
 		}
 		hourUs := int64(time.Hour / time.Microsecond)
 		insertUser := func(inviterID int64, digest byte, lifetimeUs int64) db.InsertUserRegistrationInviteRow {
-			var row db.InsertUserRegistrationInviteRow
-			withRegistrationInviteTx(ctx, t, s, func(q Querier) error {
-				var err error
-				row, err = q.InsertUserRegistrationInvite(ctx, db.InsertUserRegistrationInviteParams{
-					InviterUserID: &inviterID,
-					SecretDigest:  registrationInviteQueryDigest(digest),
-					LifetimeUs:    lifetimeUs,
-				})
-				return err
+			row, err := s.q.InsertUserRegistrationInvite(ctx, db.InsertUserRegistrationInviteParams{
+				InviterUserID: &inviterID,
+				SecretDigest:  registrationInviteQueryDigest(digest),
+				LifetimeUs:    lifetimeUs,
 			})
+			if err != nil {
+				t.Fatalf("insert user invite: %v", err)
+			}
 			return row
 		}
 		live := insertUser(inviter.ID, 1, hourUs)
@@ -291,14 +413,12 @@ func TestRevokeUserRegistrationInviteMatchesPostgres(t *testing.T) {
 			{expired.ID, inviter.ID},
 			{live.ID + 1000000, inviter.ID},
 		} {
-			var count int64
-			withRegistrationInviteTx(ctx, t, s, func(q Querier) error {
-				var err error
-				count, err = q.RevokeUserRegistrationInvite(ctx, db.RevokeUserRegistrationInviteParams{
-					ID: call.id, InviterUserID: call.inviter,
-				})
-				return err
+			count, err := s.q.RevokeUserRegistrationInvite(ctx, db.RevokeUserRegistrationInviteParams{
+				ID: call.id, InviterUserID: call.inviter,
 			})
+			if err != nil {
+				t.Fatalf("revoke invite %d: %v", call.id, err)
+			}
 			counts = append(counts, count)
 		}
 

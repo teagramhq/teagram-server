@@ -64,14 +64,13 @@ func (q *Queries) ExpireRegistrationInvite(ctx context.Context, handle string) (
 }
 
 const insertRegistrationInvite = `-- name: InsertRegistrationInvite :one
-WITH issued AS (SELECT sqlite_now_unix_micros() AS at)
 INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at)
 SELECT
     lower(?1),
     ?2,
     issued.at,
     issued.at + ?3
-FROM issued
+FROM (SELECT sqlite_now_unix_micros() AS at) AS issued
 RETURNING id, handle, inviter_user_id, issued_at, expires_at, state, consumed_at, revoked_at;
 `
 
@@ -95,7 +94,7 @@ type InsertRegistrationInviteRow struct {
 // Issue returns metadata but never returns the stored digest. The secret is
 // generated and retained only by the caller that receives the result.
 func (q *Queries) InsertRegistrationInvite(ctx context.Context, arg InsertRegistrationInviteParams) (InsertRegistrationInviteRow, error) {
-	row := q.db.QueryRowContext(ctx, insertRegistrationInvite, arg.Handle, arg.SecretDigest, arg.LifetimeUs)
+	row := q.WriteQueryRowContext(ctx, insertRegistrationInvite, arg.Handle, arg.SecretDigest, arg.LifetimeUs)
 	var i InsertRegistrationInviteRow
 	err := row.Scan(
 		&i.ID,
@@ -111,7 +110,6 @@ func (q *Queries) InsertRegistrationInvite(ctx context.Context, arg InsertRegist
 }
 
 const insertUserRegistrationInvite = `-- name: InsertUserRegistrationInvite :one
-WITH issued AS (SELECT sqlite_now_unix_micros() AS at)
 INSERT INTO registration_invites (handle, inviter_user_id, secret_digest, issued_at, expires_at)
 SELECT
     NULL,
@@ -119,7 +117,7 @@ SELECT
     ?2,
     issued.at,
     issued.at + ?3
-FROM issued
+FROM (SELECT sqlite_now_unix_micros() AS at) AS issued
 RETURNING id, handle, inviter_user_id, issued_at, expires_at, state, consumed_at, revoked_at;
 `
 
@@ -143,7 +141,7 @@ type InsertUserRegistrationInviteRow struct {
 // User-issued invites are not tied to a username. Their inviter is recorded on
 // the invite row and the secret digest is the only credential persisted.
 func (q *Queries) InsertUserRegistrationInvite(ctx context.Context, arg InsertUserRegistrationInviteParams) (InsertUserRegistrationInviteRow, error) {
-	row := q.db.QueryRowContext(ctx, insertUserRegistrationInvite, arg.InviterUserID, arg.SecretDigest, arg.LifetimeUs)
+	row := q.WriteQueryRowContext(ctx, insertUserRegistrationInvite, arg.InviterUserID, arg.SecretDigest, arg.LifetimeUs)
 	var i InsertUserRegistrationInviteRow
 	err := row.Scan(
 		&i.ID,
@@ -370,7 +368,7 @@ CROSS JOIN current_clock
 UNION ALL
 SELECT 0,
        NULL,
-       zeroblob(32),
+       zeroblob(64),
        NULL,
        NULL,
        NULL,
