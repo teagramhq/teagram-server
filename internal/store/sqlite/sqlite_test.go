@@ -4662,23 +4662,20 @@ func closeTestDB(t *testing.T, h *DB) {
 // runSQLiteHelperProcess re-runs this test binary, or the configured local
 // emulator, as a child process that executes only testName. The child starts
 // in dir and opens its database by a fixed name there (see helperDatabasePath),
-// so no path is passed through the environment or the command line.
+// so no path is passed through the environment or the command line. Resolution
+// failures are returned, not fatal, so the caller's cleanup still runs.
 func runSQLiteHelperProcess(t *testing.T, testName, dir string, env ...string) ([]byte, error) {
 	t.Helper()
 	self, err := testBinaryPath()
 	if err != nil {
-		t.Fatal(err)
+		return nil, fmt.Errorf("resolve test binary: %w", err)
 	}
 	command := self
 	args := []string{"-test.run=^" + testName + "$"}
 	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command, err = exec.LookPath(emulator)
+		command, err = resolveEmulator(emulator)
 		if err != nil {
-			t.Fatal(err)
-		}
-		command, err = filepath.Abs(command)
-		if err != nil {
-			t.Fatal(err)
+			return nil, fmt.Errorf("resolve test emulator: %w", err)
 		}
 		args = append([]string{self}, args...)
 	}
@@ -4687,6 +4684,17 @@ func runSQLiteHelperProcess(t *testing.T, testName, dir string, env ...string) (
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), env...)
 	return cmd.CombinedOutput()
+}
+
+// resolveEmulator returns the absolute path of the configured emulator. A bare
+// name is looked up on PATH. A path is made absolute against the current working
+// directory, so callers that change directory must resolve it first.
+func resolveEmulator(name string) (string, error) {
+	found, err := exec.LookPath(name)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(found)
 }
 
 // testBinaryPath returns the absolute path of this test binary. A bare argv[0]
@@ -4815,10 +4823,29 @@ func TestSQLiteHelperProcessResolvesEmulatorGuestFromWorkingDir(t *testing.T) {
 	if err := os.Symlink(self, filepath.Join(guestDir, guestName)); err != nil {
 		t.Fatal(err)
 	}
-	// With no emulator configured, env stands in for one, as in the probe above.
-	if os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR") == "" {
-		t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", "env")
+	// The emulator is reached through a relative path from the directory the
+	// test starts in. With no emulator configured, env stands in for one, as in
+	// the probe above. The relative path is resolved before the guest's directory
+	// is entered, the same way a configured relative path must be.
+	base := "env"
+	if configured := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); configured != "" {
+		base = configured
 	}
+	baseAbs, err := resolveEmulator(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emuDir := t.TempDir()
+	if err := os.Symlink(baseAbs, filepath.Join(emuDir, "teagram-sqlite-emulator")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(emuDir)
+	t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", "./teagram-sqlite-emulator")
+	emulatorAbs, err := resolveEmulator("./teagram-sqlite-emulator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", emulatorAbs)
 	t.Chdir(guestDir)
 	origArg0 := os.Args[0]
 	os.Args[0] = guestName
@@ -4830,6 +4857,20 @@ func TestSQLiteHelperProcessResolvesEmulatorGuestFromWorkingDir(t *testing.T) {
 	}
 	if !strings.Contains(string(output), "emulator guest probe ran") {
 		t.Fatalf("emulator guest helper output = %q, want probe marker", output)
+	}
+}
+
+func TestSQLiteHelperProcessReturnsMissingEmulatorError(t *testing.T) {
+	// A configured emulator that does not exist must come back as an error, so
+	// a caller holding a lock can release it before failing.
+	t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", filepath.Join(t.TempDir(), "missing-emulator"))
+
+	output, err := runSQLiteHelperProcess(t, "TestSQLiteHelperProcessReturnsMissingEmulatorError", t.TempDir(), "TEAGRAM_SQLITE_UNUSED=1")
+	if err == nil {
+		t.Fatalf("runSQLiteHelperProcess() with a missing emulator succeeded, output %q", output)
+	}
+	if !strings.Contains(err.Error(), "resolve test emulator") {
+		t.Fatalf("error = %v, want emulator resolution failure", err)
 	}
 }
 
