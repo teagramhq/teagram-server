@@ -150,7 +150,7 @@ type Conn struct {
 	// to must meet before a later container entry dispatches. The frame sets it
 	// before dispatch, because the connection's cap and pending-login hold live
 	// in that frame's scope.
-	bindAdmission func(AuthKeyResolution) (bool, error)
+	bindAdmission func(AuthKeyResolution) error
 	// authorizationMetadataSet distinguishes absent initConnection data from an
 	// explicit empty device description on an already-bound key.
 	authorizationMetadataSet bool

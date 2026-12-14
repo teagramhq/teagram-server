@@ -1708,12 +1708,13 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	var pendingLoginTimer *time.Timer
 	observePendingLogin := func(startedAt time.Time, remaining time.Duration) (bool, error) {
 		if !pendingLoginObserved {
-			pendingLoginObserved = true
 			acquired, err := pending.acquire(requestCtx)
 			if err != nil {
 				return false, err
 			}
 			if !acquired {
+				// Not marked observed: a denied connection must not pass the
+				// next frame's check as if it held the lease.
 				if dropped, ok := s.pendingLoginCapLog.allow(time.Now(), preAuthLogInterval); ok {
 					attrs := connectionIDLogAttrs(closeDiagnostics)
 					attrs = append(attrs, "cap", s.pendingLogins.max, "suppressed", dropped)
@@ -1721,6 +1722,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				}
 				return false, nil
 			}
+			pendingLoginObserved = true
 		}
 		if pendingLoginStartSet && pendingLoginStart.Equal(startedAt) {
 			return true, nil
@@ -1761,20 +1763,23 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	// A container entry that binds this key continues as the permanent key. Its
 	// connection cap and pending-login lease are charged here, before the next
 	// entry dispatches, as a frame on that key would charge them.
-	conn.bindAdmission = func(resolved AuthKeyResolution) (bool, error) {
+	conn.bindAdmission = func(resolved AuthKeyResolution) error {
 		if !hold.charge(resolved.AuthorizationKeyID(), resolved.userID) {
-			return false, nil
+			return errUnboundKeyCap
 		}
 		if resolved.pending.UserID == 0 {
-			return true, nil
+			return nil
 		}
 		failureStage = "maintain_pending_login_lease"
 		admitted, err := observePendingLogin(resolved.pending.StartedAt, resolved.pending.Remaining)
 		if err != nil {
 			s.logPendingLoginLeaseFailure(err, closeDiagnostics.transport)
-			return false, errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))
+			return errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))
 		}
-		return admitted, nil
+		if !admitted {
+			return errBindAdmissionRefused
+		}
+		return nil
 	}
 	defer func() {
 		if pendingLoginTimer != nil {
@@ -2013,6 +2018,10 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 					attrs = append(attrs, "cap", s.unboundKeys.max, "suppressed", dropped)
 					s.log.Info("connection closed at the cap on one unbound auth key", attrs...)
 				}
+				return nil
+			}
+			if errors.Is(err, errBindAdmissionRefused) {
+				// The pending-login cap was logged when it refused the lease.
 				return nil
 			}
 			return errors.Join(errRequestHandlingFailure, err)

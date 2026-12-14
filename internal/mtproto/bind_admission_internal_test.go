@@ -94,13 +94,16 @@ func newBindAdmissionRun(store *bindAdmissionStore) *bindAdmissionRun {
 	return run
 }
 
-func (r *bindAdmissionRun) serve(t *testing.T, frames ...[]byte) {
+// serve runs the frames on one connection and returns how many of them the
+// connection read before it ended.
+func (r *bindAdmissionRun) serve(t *testing.T, frames ...[]byte) int {
 	t.Helper()
 	conn := &authorizationFrameConn{frames: frames}
 	err := r.server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
 	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("serveConn error = %v, want nil or scripted EOF", err)
 	}
+	return conn.i
 }
 
 func bindAdmissionKey(t *testing.T) crypto.AuthKey {
@@ -192,5 +195,41 @@ func TestBoundAdmissionReadsExpiredKeyOncePerBind(t *testing.T) {
 	}
 	if few, many := lookups(1), lookups(6); few != many {
 		t.Fatalf("auth-key lookups = %d for 2 entries and %d for 7, want the same: the lookup repeats per entry", few, many)
+	}
+}
+
+// TestBoundAdmissionDenialEndsConnectionBeforeFollowUpFrame proves a pending-login
+// refusal of the entry after a bind ends the connection. A frame sent after the
+// refusal is not read, so it cannot pass the lease check as if the connection
+// held the lease.
+func TestBoundAdmissionDenialEndsConnectionBeforeFollowUpFrame(t *testing.T) {
+	t.Parallel()
+	temp, perm := bindAdmissionKey(t), bindAdmissionKey(t)
+	pending := PendingLogin{UserID: 7, StartedAt: time.Now(), Remaining: time.Minute}
+	run := newBindAdmissionRun(&bindAdmissionStore{temp: temp, perm: perm, pending: pending})
+	if err := run.server.SetMaxPendingLoginConns(1); err != nil {
+		t.Fatalf("set pending-login cap: %v", err)
+	}
+	if !run.server.pendingLogins.acquire() {
+		t.Fatal("fill the pending-login cap")
+	}
+	const followUpID = bindAdmissionBase + 100
+
+	read := run.serve(t,
+		authorizationContainerFrame(t, temp, 42, bindAdmissionBase,
+			&tg.HelpGetConfigRequest{},
+			&tg.AccountGetPasswordRequest{},
+		),
+		authorizationFrame(t, temp, 42, followUpID, &tg.HelpGetConfigRequest{}),
+	)
+
+	if got := run.ran[bindAdmissionBase+1]; got != 0 {
+		t.Fatalf("refused entry ran %d times, want 0", got)
+	}
+	if read != 1 {
+		t.Fatalf("connection read %d frames after a pending-login refusal, want 1: the follow-up frame was not refused", read)
+	}
+	if got := run.ran[followUpID]; got != 0 {
+		t.Fatalf("follow-up frame ran %d times after a pending-login refusal, want 0", got)
 	}
 }

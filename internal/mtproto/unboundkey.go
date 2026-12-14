@@ -7,6 +7,10 @@ import (
 
 var errUnboundKeyCap = errors.New("unbound auth key connection cap exceeded")
 
+// errBindAdmissionRefused ends the connection when a container entry's bind
+// leaves the bound key without a pending-login lease.
+var errBindAdmissionRefused = errors.New("bound auth key refused by the pending-login cap")
+
 // DefaultMaxConnsPerUnboundKey is the shipped deployment-wide bound on what
 // one auth key with no signed-in user may hold: 8 concurrent connections.
 //
