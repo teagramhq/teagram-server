@@ -4665,7 +4665,7 @@ func closeTestDB(t *testing.T, h *DB) {
 // so no path is passed through the environment or the command line.
 func runSQLiteHelperProcess(t *testing.T, testName, dir string, env ...string) ([]byte, error) {
 	t.Helper()
-	self, err := filepath.Abs(os.Args[0])
+	self, err := testBinaryPath()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4689,6 +4689,20 @@ func runSQLiteHelperProcess(t *testing.T, testName, dir string, env ...string) (
 	return cmd.CombinedOutput()
 }
 
+// testBinaryPath returns the absolute path of this test binary. A bare name
+// was launched from PATH, so it is resolved there, not in the working directory.
+func testBinaryPath() (string, error) {
+	name := os.Args[0]
+	if filepath.Base(name) == name {
+		found, err := exec.LookPath(name)
+		if err != nil {
+			return "", err
+		}
+		name = found
+	}
+	return filepath.Abs(name)
+}
+
 func TestSQLiteHelperProcessRunsBareEmulatorFromPath(t *testing.T) {
 	const probeEnv = "TEAGRAM_SQLITE_EMULATOR_PROBE"
 	if os.Getenv(probeEnv) == "1" {
@@ -4700,9 +4714,12 @@ func TestSQLiteHelperProcessRunsBareEmulatorFromPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the probe runs env, which is a POSIX utility")
 	}
-	// env runs the test binary it is given, so it stands in for an emulator
-	// that execs its arguments. Naming it bare checks the PATH lookup.
-	t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", "env")
+	// With no emulator configured, env stands in for one: it runs the test
+	// binary it is given. Naming it bare checks the PATH lookup. A configured
+	// emulator is left as it is.
+	if os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR") == "" {
+		t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", "env")
+	}
 
 	output, err := runSQLiteHelperProcess(t, "TestSQLiteHelperProcessRunsBareEmulatorFromPath", t.TempDir(), probeEnv+"=1")
 	if err != nil {
@@ -4710,6 +4727,42 @@ func TestSQLiteHelperProcessRunsBareEmulatorFromPath(t *testing.T) {
 	}
 	if !strings.Contains(string(output), "emulator probe ran") {
 		t.Fatalf("bare emulator helper output = %q, want probe marker", output)
+	}
+}
+
+func TestSQLiteHelperProcessRunsBareTestBinaryFromPath(t *testing.T) {
+	const probeEnv = "TEAGRAM_SQLITE_BARE_SELF_PROBE"
+	if os.Getenv(probeEnv) == "1" {
+		if _, err := fmt.Fprintln(os.Stdout, "bare self probe ran"); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("the probe links the test binary under a bare name, which needs POSIX symlinks")
+	}
+	self, err := filepath.Abs(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Launch the test binary under a bare name that only PATH can resolve, from
+	// a working directory that does not hold it, as a shell would.
+	const bareName = "teagram-sqlite-bare-self.test"
+	binDir := t.TempDir()
+	if err := os.Symlink(self, filepath.Join(binDir, bareName)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	origArg0 := os.Args[0]
+	os.Args[0] = bareName
+	t.Cleanup(func() { os.Args[0] = origArg0 })
+
+	output, err := runSQLiteHelperProcess(t, "TestSQLiteHelperProcessRunsBareTestBinaryFromPath", t.TempDir(), probeEnv+"=1")
+	if err != nil {
+		t.Fatalf("bare test binary helper failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "bare self probe ran") {
+		t.Fatalf("bare test binary helper output = %q, want probe marker", output)
 	}
 }
 
