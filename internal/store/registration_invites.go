@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	sqlite3 "github.com/ncruces/go-sqlite3"
 
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
@@ -160,8 +161,7 @@ func (s *Store) IssueInvite(ctx context.Context, handle string, lifetimes ...tim
 		LifetimeUs:   lifetime.Microseconds(),
 	})
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "registration_invites_live_handle_idx" {
+		if isLiveHandleConflict(err) {
 			return RegistrationInvite{}, "", ErrInviteLive
 		}
 		return RegistrationInvite{}, "", fmt.Errorf("issue invite: insert: %w", err)
@@ -170,6 +170,19 @@ func (s *Store) IssueInvite(ctx context.Context, handle string, lifetimes ...tim
 		return RegistrationInvite{}, "", fmt.Errorf("issue invite: commit: %w", err)
 	}
 	return registrationInviteFromInsert(row), secret, nil
+}
+
+// isLiveHandleConflict reports whether err is the partial unique index on
+// issued handles refusing a second live invite. PostgreSQL names the index;
+// SQLite names the violated column, which only this index holds for handles.
+func isLiveHandleConflict(err error) bool {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+		return pgErr.Code == "23505" && pgErr.ConstraintName == "registration_invites_live_handle_idx"
+	}
+	sqliteErr, ok := errors.AsType[*sqlite3.Error](err)
+	return ok &&
+		sqliteErr.ExtendedCode() == sqlite3.CONSTRAINT_UNIQUE &&
+		strings.HasSuffix(sqliteErr.Error(), "UNIQUE constraint failed: registration_invites.handle")
 }
 
 // IssueUserInvite creates a handle-less invite attributed to inviterUserID.

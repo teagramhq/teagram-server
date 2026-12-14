@@ -1398,3 +1398,16 @@ func TestUserInviteHistoryIndexSupportsOwnerQueries(t *testing.T) {
 		t.Fatalf("user invite history index = %q, want inviter, issue time, and id ordering", definition)
 	}
 }
+
+func TestIssueInviteRejectsLiveDuplicateOnEveryDialect(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+
+	if _, _, err := s.IssueInvite(ctx, "Carol", time.Hour); err != nil {
+		t.Fatalf("first invite: %v", err)
+	}
+	if _, _, err := s.IssueInvite(ctx, "carol", time.Hour); !errors.Is(err, store.ErrInviteLive) {
+		t.Fatalf("live duplicate: err = %v, want ErrInviteLive", err)
+	}
+}
