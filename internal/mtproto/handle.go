@@ -553,8 +553,12 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 			// An earlier entry may have committed a temporary key's bind. Later
 			// entries run as the permanent key it bound, not as the unbound key
 			// the container arrived on.
-			if err := s.adoptCommittedBinding(c, req); err != nil {
+			admitted, err := s.adoptCommittedBinding(c, admission, req)
+			if err != nil {
 				return err
+			}
+			if !admitted {
+				return nil
 			}
 			m := container.Messages[i]
 			child := &Request{
@@ -668,21 +672,31 @@ func (s *Server) dispatchRPC(c *Conn, req *Request, handler Handler) error {
 // a temporary key that an earlier entry of the same frame bound. The frame's
 // post-dispatch refresh runs only after the whole frame, so without this a
 // container's later entries keep the unbound identity they were built with.
-// Only a frame on an unbound temporary key is considered, and a key that no
-// longer resolves keeps the identity the frame had.
-func (s *Server) adoptCommittedBinding(c *Conn, req *Request) error {
+// The limits a frame on that permanent key meets are applied first, and
+// false means the entry must not dispatch. Only a frame on an unbound temporary
+// key is considered. The key is read once per recorded bind, on the container's
+// admission deadline, so a key that no longer resolves is not read again for
+// the entries after it.
+func (s *Server) adoptCommittedBinding(c *Conn, admission *rpcAdmission, req *Request) (bool, error) {
 	if c == nil || !c.authorizationBindingRecorded || req.KeyKind != AuthKeyTemporaryUnbound {
-		return nil
+		return true, nil
 	}
 	if err := c.concurrentRPCs.wait(); err != nil {
-		return err
+		return false, err
 	}
-	resolved, ok, err := resolveAuthKey(req.Ctx, s.keys, authKeyIDFromInt64(c.CipherAuthKeyID()), s.pendingLoginLifetime)
+	resolved, ok, err := resolveAuthKey(admission.ctx, s.keys, authKeyIDFromInt64(c.CipherAuthKeyID()), s.pendingLoginLifetime)
 	if err != nil {
-		return errors.Join(errAuthKeyLookupFailure, errors.Join(errors.New("get auth key"), err))
+		return false, errors.Join(errAuthKeyLookupFailure, errors.Join(errors.New("get auth key"), err))
 	}
 	if !ok || !resolved.temporary || resolved.AuthorizationKeyID() == resolved.key.ID {
-		return nil
+		c.authorizationBindingRecorded = false
+		return true, nil
+	}
+	if c.bindAdmission != nil {
+		admitted, err := c.bindAdmission(resolved)
+		if err != nil || !admitted {
+			return false, err
+		}
 	}
 	c.setKeyWithIdentity(resolved)
 	c.observeAuthorizationOwner(resolved.userID)
@@ -690,5 +704,5 @@ func (s *Server) adoptCommittedBinding(c *Conn, req *Request) error {
 	req.Provisional = resolved.provisional
 	req.AuthKeyID = resolved.AuthorizationKeyID()
 	req.KeyKind = AuthKeyTemporaryBound
-	return nil
+	return true, nil
 }

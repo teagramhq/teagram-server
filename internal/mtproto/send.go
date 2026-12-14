@@ -146,6 +146,11 @@ type Conn struct {
 	// authorizationBindingRecorded is set by a committed binding handler and
 	// reset before each frame is dispatched. It gates the post-dispatch key read.
 	authorizationBindingRecorded bool
+	// bindAdmission applies the limits a frame on the permanent key it resolved
+	// to must meet before a later container entry dispatches. The frame sets it
+	// before dispatch, because the connection's cap and pending-login hold live
+	// in that frame's scope.
+	bindAdmission func(AuthKeyResolution) (bool, error)
 	// authorizationMetadataSet distinguishes absent initConnection data from an
 	// explicit empty device description on an already-bound key.
 	authorizationMetadataSet bool
@@ -915,15 +920,16 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 		c.pendingRPCOverflow = nil
 		c.pendingRPCOverflowSaturated = false
 		c.resetDialogFilterRecoveryLocked(c.owner, c.sessionID)
-		c.pendingAcks = nil
 	}
-	// The replay cache and the dependency ring are keyed by cipher key and
-	// session. Binding a temporary key changes only its authorization identity,
-	// so its dispatched msg_ids stay answerable from their first execution, and
-	// a committed bind still answers invokeAfterMsg in the next frame.
+	// The replay cache, the dependency ring and the owed acknowledgements are
+	// keyed by cipher key and session. Binding a temporary key changes only its
+	// authorization identity, so its dispatched msg_ids stay answerable from
+	// their first execution, a committed bind still answers invokeAfterMsg in the
+	// next frame, and a queued RPC is still acknowledged during a slow one.
 	if cipherChanged {
 		c.rpcReplay.reset(cipherKeyID, c.sessionID)
 		c.resetRPCOutcomesLocked()
+		c.pendingAcks = nil
 	}
 	c.writeMu.Unlock()
 }

@@ -1758,6 +1758,24 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		}
 		return true, nil
 	}
+	// A container entry that binds this key continues as the permanent key. Its
+	// connection cap and pending-login lease are charged here, before the next
+	// entry dispatches, as a frame on that key would charge them.
+	conn.bindAdmission = func(resolved AuthKeyResolution) (bool, error) {
+		if !hold.charge(resolved.AuthorizationKeyID(), resolved.userID) {
+			return false, nil
+		}
+		if resolved.pending.UserID == 0 {
+			return true, nil
+		}
+		failureStage = "maintain_pending_login_lease"
+		admitted, err := observePendingLogin(resolved.pending.StartedAt, resolved.pending.Remaining)
+		if err != nil {
+			s.logPendingLoginLeaseFailure(err, closeDiagnostics.transport)
+			return false, errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))
+		}
+		return admitted, nil
+	}
 	defer func() {
 		if pendingLoginTimer != nil {
 			pendingLoginTimer.Stop()
