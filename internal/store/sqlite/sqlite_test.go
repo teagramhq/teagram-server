@@ -4835,13 +4835,17 @@ func TestSQLiteHelperProcessResolvesEmulatorGuestFromWorkingDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The link keeps the emulator's own name: multi-call binaries such as
+	// coreutils env refuse to run under a name they do not provide.
+	emuName := filepath.Base(baseAbs)
 	emuDir := t.TempDir()
-	if err := os.Symlink(baseAbs, filepath.Join(emuDir, "teagram-sqlite-emulator")); err != nil {
+	if err := os.Symlink(baseAbs, filepath.Join(emuDir, emuName)); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(emuDir)
-	t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", "./teagram-sqlite-emulator")
-	emulatorAbs, err := resolveEmulator("./teagram-sqlite-emulator")
+	relEmulator := "./" + emuName
+	t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", relEmulator)
+	emulatorAbs, err := resolveEmulator(relEmulator)
 	if err != nil {
 		t.Fatal(err)
 	}
