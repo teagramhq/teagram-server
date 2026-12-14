@@ -422,7 +422,7 @@ func inviteSecretMatches(secret string, stored []byte) bool {
 
 // ConsumeInvite consumes an operator invite inside tx. User invites require
 // ConsumeInviteForUser so quota and listener policy are explicit.
-func (s *Store) ConsumeInvite(ctx context.Context, tx pgx.Tx, handle, secret string) error {
+func (s *Store) ConsumeInvite(ctx context.Context, tx Tx, handle, secret string) error {
 	return s.ConsumeInviteForUser(ctx, tx, handle, secret, 0, 0, false)
 }
 
@@ -430,11 +430,11 @@ func (s *Store) ConsumeInvite(ctx context.Context, tx pgx.Tx, handle, secret str
 // invites are unaffected by quota or listener mode; user invites require an
 // enabled invite listener and a positive configured quota. The redeemer is
 // recorded atomically with the state transition.
-func (s *Store) ConsumeInviteForUser(ctx context.Context, tx pgx.Tx, handle, secret string, redeemerUserID int64, userInviteQuota int, allowUserInvites bool) error {
+func (s *Store) ConsumeInviteForUser(ctx context.Context, tx Tx, handle, secret string, redeemerUserID int64, userInviteQuota int, allowUserInvites bool) error {
 	if tx == nil {
 		return ErrInviteTransactionRequired
 	}
-	storeTx := Tx(tx)
+	storeTx := tx
 	row, err := s.registrationInviteBySecretDigestForUpdate(ctx, storeTx, handle, secret)
 	if err != nil {
 		return fmt.Errorf("consume invite: load: %w", err)
