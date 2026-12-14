@@ -1706,9 +1706,9 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	}
 	firstFrame := true
 	var pendingLoginTimer *time.Timer
-	observePendingLogin := func(startedAt time.Time, remaining time.Duration) (bool, error) {
+	observePendingLogin := func(ctx context.Context, startedAt time.Time, remaining time.Duration) (bool, error) {
 		if !pendingLoginObserved {
-			acquired, err := pending.acquire(requestCtx)
+			acquired, err := pending.acquire(ctx)
 			if err != nil {
 				return false, err
 			}
@@ -1728,7 +1728,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			return true, nil
 		}
 		if pendingLoginStartSet {
-			if err := pending.renew(requestCtx); err != nil {
+			if err := pending.renew(ctx); err != nil {
 				return false, err
 			}
 		}
@@ -1762,8 +1762,10 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	}
 	// A container entry that binds this key continues as the permanent key. Its
 	// connection cap and pending-login lease are charged here, before the next
-	// entry dispatches, as a frame on that key would charge them.
-	conn.bindAdmission = func(resolved AuthKeyResolution) error {
+	// entry dispatches, as a frame on that key would charge them. The lease
+	// calls run under the container's RPC deadline, so a stalled lease store
+	// cannot hold the container past it.
+	conn.bindAdmission = func(admissionCtx context.Context, resolved AuthKeyResolution) error {
 		if !hold.charge(resolved.AuthorizationKeyID(), resolved.userID) {
 			return errUnboundKeyCap
 		}
@@ -1771,7 +1773,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			return nil
 		}
 		failureStage = "maintain_pending_login_lease"
-		admitted, err := observePendingLogin(resolved.pending.StartedAt, resolved.pending.Remaining)
+		admitted, err := observePendingLogin(admissionCtx, resolved.pending.StartedAt, resolved.pending.Remaining)
 		if err != nil {
 			s.logPendingLoginLeaseFailure(err, closeDiagnostics.transport)
 			return errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))
@@ -1974,7 +1976,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// database-started lease before dispatching the first request.
 		if pendingLogin.UserID != 0 {
 			failureStage = "maintain_pending_login_lease"
-			admitted, err := observePendingLogin(pendingLogin.StartedAt, pendingLogin.Remaining)
+			admitted, err := observePendingLogin(requestCtx, pendingLogin.StartedAt, pendingLogin.Remaining)
 			if err != nil {
 				s.logPendingLoginLeaseFailure(err, closeDiagnostics.transport)
 				return errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))
@@ -2034,7 +2036,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// moves forward.
 		if conn.PendingLogin() {
 			failureStage = "maintain_pending_login_lease"
-			admitted, err := observePendingLogin(conn.pendingLoginSince(), conn.pendingLoginRemaining())
+			admitted, err := observePendingLogin(requestCtx, conn.pendingLoginSince(), conn.pendingLoginRemaining())
 			if err != nil {
 				s.logPendingLoginLeaseFailure(err, closeDiagnostics.transport)
 				return errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))
@@ -2092,7 +2094,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 					// socket that arrived on the key does.
 					if updated.pending.UserID != 0 {
 						failureStage = "maintain_pending_login_lease"
-						admitted, err := observePendingLogin(updated.pending.StartedAt, updated.pending.Remaining)
+						admitted, err := observePendingLogin(requestCtx, updated.pending.StartedAt, updated.pending.Remaining)
 						if err != nil {
 							s.logPendingLoginLeaseFailure(err, closeDiagnostics.transport)
 							return errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))

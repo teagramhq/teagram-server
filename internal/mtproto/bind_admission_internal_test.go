@@ -14,6 +14,8 @@ import (
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/exchange"
 	"github.com/gotd/td/tg"
+
+	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 // bindAdmissionBase is the msg_id of a container's first entry, the bind in
@@ -81,6 +83,12 @@ type bindAdmissionRun struct {
 }
 
 func newBindAdmissionRun(store *bindAdmissionStore) *bindAdmissionRun {
+	return newBindAdmissionRunOn(store, store)
+}
+
+// newBindAdmissionRunOn serves through keys, which wraps store, so a test can
+// give the server a key store with extra behavior such as a lease store.
+func newBindAdmissionRunOn(store *bindAdmissionStore, keys AuthKeyStore) *bindAdmissionRun {
 	run := &bindAdmissionRun{store: store, ran: map[int64]int{}}
 	handler := HandlerFunc(func(c *Conn, req *Request) error {
 		run.ran[req.MsgID]++
@@ -90,7 +98,7 @@ func newBindAdmissionRun(store *bindAdmissionStore) *bindAdmissionRun {
 		}
 		return c.SendResult(req, &tg.BoolTrue{})
 	})
-	run.server = New(exchange.PrivateKey{}, 2, store, handler, nil)
+	run.server = New(exchange.PrivateKey{}, 2, keys, handler, nil)
 	return run
 }
 
@@ -231,5 +239,84 @@ func TestBoundAdmissionDenialEndsConnectionBeforeFollowUpFrame(t *testing.T) {
 	}
 	if got := run.ran[followUpID]; got != 0 {
 		t.Fatalf("follow-up frame ran %d times after a pending-login refusal, want 0", got)
+	}
+}
+
+// blockingLeaseStore is a bind store whose pending-login lease calls block until
+// their context ends. Past blockingLeaseSafetyStop they return on their own and
+// mark the store outlived, so a caller that ignores its deadline fails the test
+// instead of hanging it.
+type blockingLeaseStore struct {
+	*bindAdmissionStore
+
+	mu       sync.Mutex
+	calls    int
+	outlived bool
+}
+
+const blockingLeaseSafetyStop = 2 * time.Second
+
+func (s *blockingLeaseStore) TryAcquireLimitLease(ctx context.Context, _ int64, _ string, _ int, _ time.Duration) (*store.LimitLease, *store.RateLimitResult, error) {
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	case <-time.After(blockingLeaseSafetyStop):
+		s.mu.Lock()
+		s.outlived = true
+		s.mu.Unlock()
+		return nil, nil, errors.New("lease call outlived its context")
+	}
+}
+
+func (*blockingLeaseStore) RenewLimitLease(context.Context, *store.LimitLease, time.Duration) error {
+	return nil
+}
+
+func (*blockingLeaseStore) ReleaseLimitLease(context.Context, *store.LimitLease) error {
+	return nil
+}
+
+// TestBindAdmissionLeaseCallEndsAtRPCDeadline proves the pending-login lease a
+// container entry takes after binding a key awaiting its password runs under the
+// container's RPC deadline. A stalled lease store must return at that deadline,
+// and the entry after the bind must not run.
+func TestBindAdmissionLeaseCallEndsAtRPCDeadline(t *testing.T) {
+	t.Parallel()
+	temp, perm := bindAdmissionKey(t), bindAdmissionKey(t)
+	pending := PendingLogin{UserID: 7, StartedAt: time.Now(), Remaining: time.Minute}
+	base := &bindAdmissionStore{temp: temp, perm: perm, pending: pending}
+	leases := &blockingLeaseStore{bindAdmissionStore: base}
+	run := newBindAdmissionRunOn(base, leases)
+	if err := run.server.SetRPCDeadline(100 * time.Millisecond); err != nil {
+		t.Fatalf("set rpc deadline: %v", err)
+	}
+
+	frame := authorizationContainerFrame(t, temp, 42, bindAdmissionBase,
+		&tg.HelpGetConfigRequest{},
+		&tg.AccountGetPasswordRequest{},
+		&tg.AccountGetPasswordRequest{},
+	)
+	err := run.server.serveConn(context.Background(), &authorizationFrameConn{frames: [][]byte{frame}}, netip.MustParseAddr("203.0.113.7"), nil)
+	if !errors.Is(err, errRequestHandlingFailure) {
+		t.Fatalf("serveConn error = %v, want the request-handling failure of the stalled lease call", err)
+	}
+
+	leases.mu.Lock()
+	calls, outlived := leases.calls, leases.outlived
+	leases.mu.Unlock()
+	if outlived {
+		t.Fatal("pending-login lease call outlived the container's RPC deadline: it ran on the connection context")
+	}
+	if calls != 1 {
+		t.Fatalf("lease calls = %d, want 1", calls)
+	}
+	if got := run.ran[bindAdmissionBase]; got != 1 {
+		t.Fatalf("bind ran %d times, want 1", got)
+	}
+	if got := run.ran[bindAdmissionBase+1] + run.ran[bindAdmissionBase+2]; got != 0 {
+		t.Fatalf("entries after the bind ran %d times behind a stalled lease, want 0", got)
 	}
 }

@@ -689,7 +689,7 @@ func (s *Server) adoptCommittedBinding(c *Conn, admission *rpcAdmission, req *Re
 		return nil
 	}
 	if c.bindAdmission != nil {
-		if err := c.bindAdmission(resolved); err != nil {
+		if err := c.bindAdmission(admission.ctx, resolved); err != nil {
 			return err
 		}
 	}
