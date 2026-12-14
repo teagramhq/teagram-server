@@ -1414,7 +1414,7 @@ func TestEncryptedRollbackJournalDoesNotContainPlaintext(t *testing.T) {
 func TestOpenEnforcesSingleProcessPerDatabase(t *testing.T) {
 	const helperEnv = "TEAGRAM_SQLITE_LOCK_HELPER"
 	if os.Getenv(helperEnv) == "1" {
-		_, err := Open(os.Getenv("TEAGRAM_SQLITE_LOCK_PATH"), testKey(), Options{})
+		_, err := Open(helperDatabasePath(t, "store.db"), testKey(), Options{})
 		if err == nil {
 			t.Fatal("second process opened a database that is already in use")
 		}
@@ -1434,16 +1434,7 @@ func TestOpenEnforcesSingleProcessPerDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	command := os.Args[0]
-	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
-	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command = emulator
-		args = append([]string{os.Args[0]}, args...)
-	}
-	//nolint:gosec // command is this test binary or its configured local emulator.
-	cmd := exec.CommandContext(context.Background(), command, args...)
-	cmd.Env = append(os.Environ(), helperEnv+"=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
-	output, err := cmd.CombinedOutput()
+	output, err := runSQLiteHelperProcess(t, "TestOpenEnforcesSingleProcessPerDatabase", filepath.Dir(path), helperEnv+"=1")
 	if err != nil {
 		t.Fatalf("second-process open helper failed: %v\n%s", err, output)
 	}
@@ -1502,16 +1493,7 @@ func TestCloseKeepsProcessLockWhileRowsAreActive(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	command := os.Args[0]
-	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
-	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command = emulator
-		args = append([]string{os.Args[0]}, args...)
-	}
-	//nolint:gosec // command is this test binary or its configured local emulator.
-	cmd := exec.CommandContext(context.Background(), command, args...)
-	cmd.Env = append(os.Environ(), "TEAGRAM_SQLITE_LOCK_HELPER=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
-	output, err := cmd.CombinedOutput()
+	output, err := runSQLiteHelperProcess(t, "TestOpenEnforcesSingleProcessPerDatabase", filepath.Dir(path), "TEAGRAM_SQLITE_LOCK_HELPER=1")
 	if err != nil {
 		closeTestRows(t, rows)
 		t.Fatalf("second-process open helper failed during shutdown: %v\n%s", err, output)
@@ -1922,7 +1904,7 @@ func TestCloseKeepsProcessLockWhileTransactionIsActive(t *testing.T) {
 func TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses(t *testing.T) {
 	const helperEnv = "TEAGRAM_SQLITE_HARDLINK_HELPER"
 	if os.Getenv(helperEnv) == "1" {
-		_, err := Open(os.Getenv("TEAGRAM_SQLITE_LOCK_PATH"), testKey(), Options{})
+		_, err := Open(helperDatabasePath(t, "store-alias.db"), testKey(), Options{})
 		if err == nil {
 			t.Fatal("second process opened a hard-linked database alias")
 		}
@@ -1947,16 +1929,7 @@ func TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses(t *testing.T) {
 		t.Fatalf("create hard-linked database alias: %v", err)
 	}
 
-	command := os.Args[0]
-	args := []string{"-test.run=^TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses$"}
-	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command = emulator
-		args = append([]string{os.Args[0]}, args...)
-	}
-	//nolint:gosec // command is this test binary or its configured local emulator.
-	cmd := exec.CommandContext(context.Background(), command, args...)
-	cmd.Env = append(os.Environ(), helperEnv+"=1", "TEAGRAM_SQLITE_LOCK_PATH="+alias)
-	output, err := cmd.CombinedOutput()
+	output, err := runSQLiteHelperProcess(t, "TestOpenRejectsHardLinkedDatabaseAliasAcrossProcesses", dir, helperEnv+"=1")
 	if err != nil {
 		t.Fatalf("second-process alias helper failed: %v\n%s", err, output)
 	}
@@ -2014,7 +1987,7 @@ func TestOpenRejectsWrongKey(t *testing.T) {
 func TestOpenWrongKeyPreservesUncheckpointedWAL(t *testing.T) {
 	const helperEnv = "TEAGRAM_SQLITE_UNCLEAN_SHUTDOWN_HELPER"
 	if os.Getenv(helperEnv) == "1" {
-		h, err := Open(os.Getenv("TEAGRAM_SQLITE_UNCLEAN_SHUTDOWN_PATH"), testKey(), Options{})
+		h, err := Open(helperDatabasePath(t, "store.db"), testKey(), Options{})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
@@ -2034,16 +2007,7 @@ func TestOpenWrongKeyPreservesUncheckpointedWAL(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "store.db")
-	command := os.Args[0]
-	args := []string{"-test.run=^TestOpenWrongKeyPreservesUncheckpointedWAL$"}
-	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command = emulator
-		args = append([]string{os.Args[0]}, args...)
-	}
-	//nolint:gosec // command is this test binary or its configured local emulator.
-	cmd := exec.CommandContext(context.Background(), command, args...)
-	cmd.Env = append(os.Environ(), helperEnv+"=1", "TEAGRAM_SQLITE_UNCLEAN_SHUTDOWN_PATH="+path)
-	output, err := cmd.CombinedOutput()
+	output, err := runSQLiteHelperProcess(t, "TestOpenWrongKeyPreservesUncheckpointedWAL", filepath.Dir(path), helperEnv+"=1")
 	if err != nil {
 		t.Fatalf("unclean-shutdown helper failed: %v\n%s", err, output)
 	}
@@ -4695,18 +4659,242 @@ func closeTestDB(t *testing.T, h *DB) {
 	}
 }
 
-func assertSecondProcessOpenFails(t *testing.T, path string) {
+// runSQLiteHelperProcess re-runs this test binary, or the configured local
+// emulator, as a child process that executes only testName. The child starts
+// in dir and opens its database by a fixed name there (see helperDatabasePath),
+// so no path is passed through the environment or the command line. Resolution
+// failures are returned, not fatal, so the caller's cleanup still runs.
+func runSQLiteHelperProcess(t *testing.T, testName, dir string, env ...string) ([]byte, error) {
 	t.Helper()
-	command := os.Args[0]
-	args := []string{"-test.run=^TestOpenEnforcesSingleProcessPerDatabase$"}
+	self, err := testBinaryPath()
+	if err != nil {
+		return nil, fmt.Errorf("resolve test binary: %w", err)
+	}
+	command := self
+	args := []string{"-test.run=^" + testName + "$"}
 	if emulator := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); emulator != "" {
-		command = emulator
-		args = append([]string{os.Args[0]}, args...)
+		command, err = resolveEmulator(emulator)
+		if err != nil {
+			return nil, fmt.Errorf("resolve test emulator: %w", err)
+		}
+		args = append([]string{self}, args...)
 	}
 	//nolint:gosec // command is this test binary or its configured local emulator.
 	cmd := exec.CommandContext(context.Background(), command, args...)
-	cmd.Env = append(os.Environ(), "TEAGRAM_SQLITE_LOCK_HELPER=1", "TEAGRAM_SQLITE_LOCK_PATH="+path)
-	output, err := cmd.CombinedOutput()
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
+	return cmd.CombinedOutput()
+}
+
+// resolveEmulator returns the absolute path of the configured emulator. A bare
+// name is looked up on PATH. A path is made absolute against the current working
+// directory, so callers that change directory must resolve it first.
+func resolveEmulator(name string) (string, error) {
+	found, err := exec.LookPath(name)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(found)
+}
+
+// testBinaryPath returns the absolute path of this test binary. A bare argv[0]
+// is resolved on PATH, except under a configured emulator: the emulator passes
+// argv[0] as typed and opens it in the working directory, so it is looked up
+// there first.
+func testBinaryPath() (string, error) {
+	name := os.Args[0]
+	if filepath.Base(name) != name {
+		return filepath.Abs(name)
+	}
+	if os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR") != "" {
+		inDir, err := workingDirHas(name)
+		if err != nil {
+			return "", err
+		}
+		if inDir {
+			return filepath.Abs(name)
+		}
+	}
+	found, err := exec.LookPath(name)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(found)
+}
+
+// workingDirHas reports whether the working directory lists an entry called
+// name. It compares against the directory listing instead of statting name.
+func workingDirHas(name string) (bool, error) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if entry.Name() == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func TestSQLiteHelperProcessRunsBareEmulatorFromPath(t *testing.T) {
+	const probeEnv = "TEAGRAM_SQLITE_EMULATOR_PROBE"
+	if os.Getenv(probeEnv) == "1" {
+		if _, err := fmt.Fprintln(os.Stdout, "emulator probe ran"); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("the probe runs env, which is a POSIX utility")
+	}
+	// With no emulator configured, env stands in for one: it runs the test
+	// binary it is given. Naming it bare checks the PATH lookup. A configured
+	// emulator is left as it is.
+	if os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR") == "" {
+		t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", "env")
+	}
+
+	output, err := runSQLiteHelperProcess(t, "TestSQLiteHelperProcessRunsBareEmulatorFromPath", t.TempDir(), probeEnv+"=1")
+	if err != nil {
+		t.Fatalf("bare emulator helper failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "emulator probe ran") {
+		t.Fatalf("bare emulator helper output = %q, want probe marker", output)
+	}
+}
+
+func TestSQLiteHelperProcessRunsBareTestBinaryFromPath(t *testing.T) {
+	const probeEnv = "TEAGRAM_SQLITE_BARE_SELF_PROBE"
+	if os.Getenv(probeEnv) == "1" {
+		if _, err := fmt.Fprintln(os.Stdout, "bare self probe ran"); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("the probe links the test binary under a bare name, which needs POSIX symlinks")
+	}
+	self, err := testBinaryPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Launch the test binary under a bare name that only PATH can resolve, from
+	// a working directory that does not hold it, as a shell would.
+	const bareName = "teagram-sqlite-bare-self.test"
+	binDir := t.TempDir()
+	if err := os.Symlink(self, filepath.Join(binDir, bareName)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	origArg0 := os.Args[0]
+	os.Args[0] = bareName
+	t.Cleanup(func() { os.Args[0] = origArg0 })
+
+	output, err := runSQLiteHelperProcess(t, "TestSQLiteHelperProcessRunsBareTestBinaryFromPath", t.TempDir(), probeEnv+"=1")
+	if err != nil {
+		t.Fatalf("bare test binary helper failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "bare self probe ran") {
+		t.Fatalf("bare test binary helper output = %q, want probe marker", output)
+	}
+}
+
+func TestSQLiteHelperProcessResolvesEmulatorGuestFromWorkingDir(t *testing.T) {
+	const probeEnv = "TEAGRAM_SQLITE_GUEST_PROBE"
+	if os.Getenv(probeEnv) == "1" {
+		if _, err := fmt.Fprintln(os.Stdout, "emulator guest probe ran"); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("the probe links the test binary under a bare name, which needs POSIX symlinks")
+	}
+	self, err := testBinaryPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Under an emulator, argv[0] is the guest path as typed, and the emulator
+	// resolves it in the working directory, not PATH. The directory holding the
+	// guest is not on PATH, so only the working-directory lookup can find it.
+	const guestName = "teagram-sqlite-guest.test"
+	guestDir := t.TempDir()
+	if err := os.Symlink(self, filepath.Join(guestDir, guestName)); err != nil {
+		t.Fatal(err)
+	}
+	// The emulator is reached through a relative path from the directory the
+	// test starts in. With no emulator configured, env stands in for one, as in
+	// the probe above. The relative path is resolved before the guest's directory
+	// is entered, the same way a configured relative path must be.
+	base := "env"
+	if configured := os.Getenv("TEAGRAM_SQLITE_TEST_EMULATOR"); configured != "" {
+		base = configured
+	}
+	baseAbs, err := resolveEmulator(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The link keeps the emulator's own name: multi-call binaries such as
+	// coreutils env refuse to run under a name they do not provide.
+	emuName := filepath.Base(baseAbs)
+	emuDir := t.TempDir()
+	if err := os.Symlink(baseAbs, filepath.Join(emuDir, emuName)); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(emuDir)
+	relEmulator := "./" + emuName
+	t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", relEmulator)
+	emulatorAbs, err := resolveEmulator(relEmulator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", emulatorAbs)
+	t.Chdir(guestDir)
+	origArg0 := os.Args[0]
+	os.Args[0] = guestName
+	t.Cleanup(func() { os.Args[0] = origArg0 })
+
+	output, err := runSQLiteHelperProcess(t, "TestSQLiteHelperProcessResolvesEmulatorGuestFromWorkingDir", t.TempDir(), probeEnv+"=1")
+	if err != nil {
+		t.Fatalf("emulator guest helper failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "emulator guest probe ran") {
+		t.Fatalf("emulator guest helper output = %q, want probe marker", output)
+	}
+}
+
+func TestSQLiteHelperProcessReturnsMissingEmulatorError(t *testing.T) {
+	// A configured emulator that does not exist must come back as an error, so
+	// a caller holding a lock can release it before failing.
+	t.Setenv("TEAGRAM_SQLITE_TEST_EMULATOR", filepath.Join(t.TempDir(), "missing-emulator"))
+
+	output, err := runSQLiteHelperProcess(t, "TestSQLiteHelperProcessReturnsMissingEmulatorError", t.TempDir(), "TEAGRAM_SQLITE_UNUSED=1")
+	if err == nil {
+		t.Fatalf("runSQLiteHelperProcess() with a missing emulator succeeded, output %q", output)
+	}
+	if !strings.Contains(err.Error(), "resolve test emulator") {
+		t.Fatalf("error = %v, want emulator resolution failure", err)
+	}
+}
+
+// helperDatabasePath names the database a child process opens: name inside the
+// working directory the parent started the child in.
+func helperDatabasePath(t *testing.T, name string) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, name)
+}
+
+func assertSecondProcessOpenFails(t *testing.T, path string) {
+	t.Helper()
+	if filepath.Base(path) != "store.db" {
+		t.Fatalf("second-process helper opens store.db in its working directory, got %q", path)
+	}
+	output, err := runSQLiteHelperProcess(t, "TestOpenEnforcesSingleProcessPerDatabase", filepath.Dir(path), "TEAGRAM_SQLITE_LOCK_HELPER=1")
 	if err != nil {
 		t.Fatalf("second-process open helper failed: %v\n%s", err, output)
 	}
