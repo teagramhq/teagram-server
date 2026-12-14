@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -238,12 +239,31 @@ func TestRegistrationInviteLifetimeRebuildKeepsRowsAndIndexes(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "registration_invites_check1") {
 		t.Fatalf("insert over lifetime after rebuild error = %v, want registration_invites_check1", err)
 	}
+
+	// Index names alone do not show the partial WHERE or the UNIQUE, so check
+	// their behaviour: a second live invite for a handle, and a second invite
+	// with an existing digest, are rejected; a non-live invite may reuse a handle.
+	err = insertRegistrationInviteRow(ctx, db, "issued-row", 7, registrationInviteIssuedAt, registrationInviteIssuedAt+10)
+	if err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		t.Fatalf("duplicate live handle after rebuild error = %v, want UNIQUE rejection", err)
+	}
+	err = insertRegistrationInviteRow(ctx, db, "fresh-handle", 1, registrationInviteIssuedAt, registrationInviteIssuedAt+10)
+	if err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		t.Fatalf("duplicate secret digest after rebuild error = %v, want UNIQUE rejection", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at, state, revoked_at) VALUES ('issued-row', ?, ?, ?, 'revoked', ?)`,
+		bytes.Repeat([]byte{8}, 32), registrationInviteIssuedAt, registrationInviteIssuedAt+10, registrationInviteIssuedAt+5); err != nil {
+		t.Fatalf("revoked invite reusing a live handle after rebuild: %v", err)
+	}
 }
 
 // TestRegistrationInviteRebuildKeepsCheckConstraints inserts one violating row
-// per constraint the rebuild restated by hand and requires SQLite to reject it
-// by that constraint's name. The schema parity test does not compare CHECK text,
-// so this is the only guard that the restated constraints survived.
+// per constraint the rebuild restated by hand and requires SQLite to reject it.
+// Named CHECK constraints are matched by exact name, so registration_invites_check
+// does not match a registration_invites_check1 failure. SQLite does not name a
+// violated foreign key, so those cases match SQLite's FOREIGN KEY failure. The
+// schema parity test does not compare CHECK text, so this is the only guard that
+// the restated constraints survived.
 func TestRegistrationInviteRebuildKeepsCheckConstraints(t *testing.T) {
 	ctx := context.Background()
 	db := openRebuiltRegistrationInviteDatabase(t)
@@ -251,45 +271,105 @@ func TestRegistrationInviteRebuildKeepsCheckConstraints(t *testing.T) {
 	expires := issued + 10
 
 	for _, tc := range []struct {
-		name       string
-		constraint string
-		query      string
-		args       []any
+		name    string
+		failure string
+		query   string
+		args    []any
 	}{
 		{
-			name:       "state machine: consumed without consumed_at",
-			constraint: "registration_invites_check2",
-			query:      `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at, state) VALUES ('bad-consumed', ?, ?, ?, 'consumed')`,
-			args:       []any{bytes.Repeat([]byte{7}, 32), issued, expires},
+			name:    "expiry not after issue",
+			failure: "CHECK constraint failed: registration_invites_check",
+			query:   `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at) VALUES ('bad-order', ?, ?, ?)`,
+			args:    []any{bytes.Repeat([]byte{11}, 32), issued, issued},
 		},
 		{
-			name:       "handle or inviter kind: neither handle nor inviter",
-			constraint: "registration_invites_handle_inviter_kind_check",
-			query:      `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at) VALUES (NULL, ?, ?, ?)`,
-			args:       []any{bytes.Repeat([]byte{8}, 32), issued, expires},
+			name:    "state machine: consumed without consumed_at",
+			failure: "CHECK constraint failed: registration_invites_check2",
+			query:   `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at, state) VALUES ('bad-consumed', ?, ?, ?, 'consumed')`,
+			args:    []any{bytes.Repeat([]byte{7}, 32), issued, expires},
 		},
 		{
-			name:       "secret digest length: 31 bytes",
-			constraint: "registration_invites_secret_digest_check",
-			query:      `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at) VALUES ('short-digest', ?, ?, ?)`,
-			args:       []any{bytes.Repeat([]byte{9}, 31), issued, expires},
+			name:    "handle or inviter kind: neither handle nor inviter",
+			failure: "CHECK constraint failed: registration_invites_handle_inviter_kind_check",
+			query:   `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at) VALUES (NULL, ?, ?, ?)`,
+			args:    []any{bytes.Repeat([]byte{8}, 32), issued, expires},
+		},
+		{
+			// An empty handle also fails handle_inviter_kind; SQLite reports
+			// handle_check first because it is declared first.
+			name:    "empty handle is rejected",
+			failure: "CHECK constraint failed: registration_invites_handle_check",
+			query:   `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at) VALUES ('', ?, ?, ?)`,
+			args:    []any{bytes.Repeat([]byte{12}, 32), issued, expires},
+		},
+		{
+			name:    "secret digest length: 31 bytes",
+			failure: "CHECK constraint failed: registration_invites_secret_digest_check",
+			query:   `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at) VALUES ('short-digest', ?, ?, ?)`,
+			args:    []any{bytes.Repeat([]byte{9}, 31), issued, expires},
 		},
 		{
 			// registration_invites_state_check is shadowed: check2 already admits
 			// only the four states, so SQLite reports check2 for any unknown state.
-			name:       "unknown state is rejected by the state machine",
-			constraint: "registration_invites_check2",
-			query:      `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at, state) VALUES ('bad-state', ?, ?, ?, 'bogus')`,
-			args:       []any{bytes.Repeat([]byte{10}, 32), issued, expires},
+			name:    "unknown state is rejected by the state machine",
+			failure: "CHECK constraint failed: registration_invites_check2",
+			query:   `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at, state) VALUES ('bad-state', ?, ?, ?, 'bogus')`,
+			args:    []any{bytes.Repeat([]byte{10}, 32), issued, expires},
+		},
+		{
+			name:    "issued_at must be an integer",
+			failure: "CHECK constraint failed: registration_invites_issued_at_integer",
+			query:   `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at) VALUES ('real-issued', ?, 1800000000000000.5, 1800000000000010.5)`,
+			args:    []any{bytes.Repeat([]byte{13}, 32)},
+		},
+		{
+			name:    "expires_at must be an integer",
+			failure: "CHECK constraint failed: registration_invites_expires_at_integer",
+			query:   `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at) VALUES ('real-expires', ?, ?, 1800000000000010.5)`,
+			args:    []any{bytes.Repeat([]byte{14}, 32), issued},
+		},
+		{
+			name:    "consumed_at must be an integer",
+			failure: "CHECK constraint failed: registration_invites_consumed_at_integer",
+			query:   `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at, state, consumed_at) VALUES ('real-consumed', ?, ?, ?, 'consumed', 1800000000000005.5)`,
+			args:    []any{bytes.Repeat([]byte{15}, 32), issued, expires},
+		},
+		{
+			name:    "revoked_at must be an integer",
+			failure: "CHECK constraint failed: registration_invites_revoked_at_integer",
+			query:   `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at, state, revoked_at) VALUES ('real-revoked', ?, ?, ?, 'revoked', 1800000000000005.5)`,
+			args:    []any{bytes.Repeat([]byte{16}, 32), issued, expires},
+		},
+		{
+			name:    "inviter must reference an existing user",
+			failure: "FOREIGN KEY constraint failed",
+			query:   `INSERT INTO registration_invites (handle, inviter_user_id, secret_digest, issued_at, expires_at) VALUES (NULL, 999, ?, ?, ?)`,
+			args:    []any{bytes.Repeat([]byte{17}, 32), issued, expires},
+		},
+		{
+			name:    "redeemer must reference an existing user",
+			failure: "FOREIGN KEY constraint failed",
+			query:   `INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at, state, consumed_at, consumed_by_user_id) VALUES ('bad-redeemer', ?, ?, ?, 'consumed', ?, 999)`,
+			args:    []any{bytes.Repeat([]byte{18}, 32), issued, expires, issued + 5},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := db.ExecContext(ctx, tc.query, tc.args...)
-			if err == nil || !strings.Contains(err.Error(), tc.constraint) {
-				t.Fatalf("insert violating %s: error = %v, want rejection by %s", tc.name, err, tc.constraint)
+			if !namesSQLiteFailure(err, tc.failure) {
+				t.Fatalf("insert violating %s: error = %v, want %q", tc.name, err, tc.failure)
 			}
 		})
 	}
+}
+
+// namesSQLiteFailure reports whether err is the failure text exactly. The text
+// must not run on into a longer name, so a CHECK named registration_invites_check
+// is not matched by registration_invites_check1 or registration_invites_check2.
+func namesSQLiteFailure(err error, failure string) bool {
+	if err == nil {
+		return false
+	}
+	return regexp.MustCompile(regexp.QuoteMeta(failure) + `($|[^A-Za-z0-9_])`).MatchString(err.Error())
 }
 
 func derefInt64(value *int64) int64 {
