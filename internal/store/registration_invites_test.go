@@ -475,6 +475,87 @@ func TestRevokeAndConsumeInviteRowOrderChoosesOneWinner(t *testing.T) {
 	}
 }
 
+// TestRevokeAndConsumeRaceEndsInOneTerminalState races revoke against consume
+// on fresh invites, without forcing an order. Whichever commits first decides
+// the invite: consume wins only when it succeeds, and then the invite is
+// consumed; otherwise it is revoked. Both dialects must reach one of those two
+// states and refuse the invite afterwards.
+func TestRevokeAndConsumeRaceEndsInOneTerminalState(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const rounds = 20
+	type outcome struct {
+		invite     store.RegistrationInvite
+		secret     string
+		revokeErr  error
+		consumeErr error
+	}
+	outcomes := make([]outcome, rounds)
+	for round := range rounds {
+		invite, secret, err := s.IssueInvite(ctx, fmt.Sprintf("race-%d", round))
+		if err != nil {
+			t.Fatalf("round %d issue: %v", round, err)
+		}
+		outcomes[round] = outcome{invite: invite, secret: secret}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			outcomes[round].revokeErr = s.RevokeInvite(ctx, invite.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			tx, err := store.BeginForTest(ctx, s)
+			if err != nil {
+				outcomes[round].consumeErr = err
+				return
+			}
+			err = s.ConsumeInvite(ctx, tx, invite.Handle, secret)
+			if err == nil {
+				err = tx.Commit(ctx)
+			} else if rollbackErr := tx.Rollback(ctx); rollbackErr != nil {
+				err = rollbackErr
+			}
+			outcomes[round].consumeErr = err
+		}()
+		close(start)
+		wg.Wait()
+	}
+
+	listed, err := s.ListInvites(ctx)
+	if err != nil {
+		t.Fatalf("list invites: %v", err)
+	}
+	states := make(map[int64]store.InviteState, len(listed))
+	for _, got := range listed {
+		states[got.ID] = got.State
+	}
+	for round, o := range outcomes {
+		if o.revokeErr != nil {
+			t.Fatalf("round %d revoke: %v", round, o.revokeErr)
+		}
+		want := store.InviteRevoked
+		if o.consumeErr == nil {
+			want = store.InviteConsumed
+		} else if !errors.Is(o.consumeErr, store.ErrInviteInvalid) {
+			t.Fatalf("round %d consume: unexpected error %v", round, o.consumeErr)
+		}
+		if states[o.invite.ID] != want {
+			t.Errorf("round %d state = %q, want %q", round, states[o.invite.ID], want)
+		}
+		if err := s.VerifyInvite(ctx, o.invite.Handle, o.secret); !errors.Is(err, store.ErrInviteInvalid) {
+			t.Errorf("round %d verify after race: err = %v, want ErrInviteInvalid", round, err)
+		}
+	}
+}
+
 func TestVerifyInviteUsesUniformDatabaseOperations(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
