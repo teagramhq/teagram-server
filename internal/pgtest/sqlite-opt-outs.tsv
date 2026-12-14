@@ -227,7 +227,6 @@ TestConcurrentAddChannelMembersEnforcesAccountCapAcrossChannels	uses PostgreSQL 
 TestConcurrentAssignOperatorServerAdministrator	uses PostgreSQL table locks and raw singleton fixtures
 TestConcurrentAuthorizationSweepsUnbindEachKeyOnce	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
 TestConcurrentChatSendAndRemoval	uses PostgreSQL advisory locks to order chat sends and removals
-TestConcurrentConsumeInviteHasExactlyOneWinner	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestConcurrentContactAddsRespectOwnerCap	calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks
 TestConcurrentCreateUserElectsExactlyOneAdministrator	uses StorePool raw SQL to inspect or alter the administration singleton
 TestConcurrentCreateUserInviteEnforcesWeeklyQuotaAcrossStates	uses PostgreSQL-only invite SQL or row-lock fixtures
@@ -463,7 +462,6 @@ TestIssueCodeCooldownSurvivesExhaustion	depends on PostgreSQL phone code sequenc
 TestIssueCodeForUsernameIndependentRows	depends on PostgreSQL phone code sequence defaults
 TestIssueCodeNormalization	depends on PostgreSQL phone code sequence defaults
 TestIssueCodeResendCooldown	depends on PostgreSQL phone code sequence defaults
-TestIssueInviteRejectsLiveDuplicateAndAllowsExpiredReplacement	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestIssueInviteStoresOnlyDigestAndCanonicalizesHandle	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestIssueUserInviteStoresOnlyDigestAndInviter	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestJoinAfterPreHistoryToggleReturnsGetsTheNewFloor	uses PostgreSQL savepoints for unique channel ID retries
@@ -961,7 +959,6 @@ TestVerifyCodeAttemptCap	depends on PostgreSQL phone code sequence defaults
 TestVerifyCodeExpired	depends on PostgreSQL phone code sequence defaults
 TestVerifyCodeIdentifierBinding	depends on PostgreSQL phone code sequence defaults
 TestVerifyCodeSingleUse	depends on PostgreSQL phone code sequence defaults
-TestVerifyInviteReturnsOneNegativeForEveryUnusableState	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestVerifyInviteUsesUniformDatabaseOperations	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestVoteCloseRaceAndRepeatedClosePreservePollMetadata	calls SQLite PENDING query NextFanoutID
 TestWaitAcceptingPassesForSharedContainer	requires the shared Postgres test container
