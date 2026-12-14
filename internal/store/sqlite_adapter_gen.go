@@ -7833,8 +7833,25 @@ func (q *sqliteQuerier) InsertPublicSendCodeIPPhone(ctx context.Context, arg db.
 }
 
 func (q *sqliteQuerier) InsertRegistrationInvite(ctx context.Context, arg db.InsertRegistrationInviteParams) (db.InsertRegistrationInviteRow, error) {
-	var zero0 db.InsertRegistrationInviteRow
-	return zero0, &QueryNotPortedError{Query: "InsertRegistrationInvite"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertRegistrationInviteParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.InsertRegistrationInviteRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.InsertRegistrationInvite(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.InsertRegistrationInviteRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.InsertRegistrationInviteRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.InsertRegistrationInviteRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) InsertSavedGIF(ctx context.Context, arg db.InsertSavedGIFParams) (int64, error) {
@@ -7963,8 +7980,25 @@ func (q *sqliteQuerier) InsertUserPhoto(ctx context.Context, arg db.InsertUserPh
 }
 
 func (q *sqliteQuerier) InsertUserRegistrationInvite(ctx context.Context, arg db.InsertUserRegistrationInviteParams) (db.InsertUserRegistrationInviteRow, error) {
-	var zero0 db.InsertUserRegistrationInviteRow
-	return zero0, &QueryNotPortedError{Query: "InsertUserRegistrationInvite"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertUserRegistrationInviteParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.InsertUserRegistrationInviteRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.InsertUserRegistrationInvite(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.InsertUserRegistrationInviteRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.InsertUserRegistrationInviteRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.InsertUserRegistrationInviteRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) InsertUserStickerSetReport(ctx context.Context, arg db.InsertUserStickerSetReportParams) error {
@@ -10525,8 +10559,25 @@ func (q *sqliteQuerier) RefundRateLimit(ctx context.Context, arg db.RefundRateLi
 }
 
 func (q *sqliteQuerier) RegistrationInviteBySecretDigestForUpdate(ctx context.Context, arg db.RegistrationInviteBySecretDigestForUpdateParams) (db.RegistrationInviteBySecretDigestForUpdateRow, error) {
-	var zero0 db.RegistrationInviteBySecretDigestForUpdateRow
-	return zero0, &QueryNotPortedError{Query: "RegistrationInviteBySecretDigestForUpdate"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.RegistrationInviteBySecretDigestForUpdateParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.RegistrationInviteBySecretDigestForUpdateRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.RegistrationInviteBySecretDigestForUpdate(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.RegistrationInviteBySecretDigestForUpdateRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.RegistrationInviteBySecretDigestForUpdateRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.RegistrationInviteBySecretDigestForUpdateRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) RegistrationInviteForRedeemer(ctx context.Context, redeemerUserID int64) (*int64, error) {
@@ -10782,8 +10833,25 @@ func (q *sqliteQuerier) RevokeRegistrationInvite(ctx context.Context, id int64) 
 }
 
 func (q *sqliteQuerier) RevokeUserRegistrationInvite(ctx context.Context, arg db.RevokeUserRegistrationInviteParams) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "RevokeUserRegistrationInvite"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.RevokeUserRegistrationInviteParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.RevokeUserRegistrationInvite(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) RevokeUserRegistrationInvites(ctx context.Context, inviterUserID int64) (int64, error) {

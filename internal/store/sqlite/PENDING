@@ -34,9 +34,7 @@ InsertLastSeenPrivacyAllowedUsers	unnest
 InsertLastSeenPrivacyDisallowedUsers	unnest
 InsertMessageDeleteNoChangeReceipt	CTE INSERT
 InsertNewMessageEvents	unnest
-InsertRegistrationInvite	CTE INSERT
 InsertSavedGIF	cast to text[]
-InsertUserRegistrationInvite	CTE INSERT
 LiveProfilePhotosForDeletion	cast to bigint[]
 MarkChatRemovalEventsDeliveredForAuthKey	unnest
 MarkChatRemovalEventsIssuedForAuthKey	unnest
@@ -49,10 +47,8 @@ PollIDsForMessageCopies	unnest
 PollVotersPage	PostgreSQL string aggregate
 ProfilePhotosByOwner	MATERIALIZED CTE
 PruneChatRemovalClientStateHistoryForAuthKey	PostgreSQL DELETE USING
-RegistrationInviteBySecretDigestForUpdate	MATERIALIZED CTE
 RemoveProfilePhotoStateEntries	cast to bigint[]
 ReserveChatRemovalDifferenceStateDateForAuthKey	CTE INSERT
-RevokeUserRegistrationInvite	PostgreSQL UPDATE FROM
 SavedGIFs	cast to text[]
 SearchResultsCalendarCount	cast to text[]
 SearchResultsCalendarPage	cast to text[]

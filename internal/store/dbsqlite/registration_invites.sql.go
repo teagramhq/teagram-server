@@ -63,6 +63,101 @@ func (q *Queries) ExpireRegistrationInvite(ctx context.Context, handle string) (
 	return result.RowsAffected()
 }
 
+const insertRegistrationInvite = `-- name: InsertRegistrationInvite :one
+WITH issued AS (SELECT sqlite_now_unix_micros() AS at)
+INSERT INTO registration_invites (handle, secret_digest, issued_at, expires_at)
+SELECT
+    lower(?1),
+    ?2,
+    issued.at,
+    issued.at + ?3
+FROM issued
+RETURNING id, handle, inviter_user_id, issued_at, expires_at, state, consumed_at, revoked_at;
+`
+
+type InsertRegistrationInviteParams struct {
+	Handle       string
+	SecretDigest []byte
+	LifetimeUs   int64
+}
+
+type InsertRegistrationInviteRow struct {
+	ID            int64
+	Handle        *string
+	InviterUserID *int64
+	IssuedAt      pgtype.Timestamptz
+	ExpiresAt     pgtype.Timestamptz
+	State         string
+	ConsumedAt    pgtype.Timestamptz
+	RevokedAt     pgtype.Timestamptz
+}
+
+// Issue returns metadata but never returns the stored digest. The secret is
+// generated and retained only by the caller that receives the result.
+func (q *Queries) InsertRegistrationInvite(ctx context.Context, arg InsertRegistrationInviteParams) (InsertRegistrationInviteRow, error) {
+	row := q.db.QueryRowContext(ctx, insertRegistrationInvite, arg.Handle, arg.SecretDigest, arg.LifetimeUs)
+	var i InsertRegistrationInviteRow
+	err := row.Scan(
+		&i.ID,
+		&i.Handle,
+		&i.InviterUserID,
+		&i.IssuedAt,
+		&i.ExpiresAt,
+		&i.State,
+		&i.ConsumedAt,
+		&i.RevokedAt,
+	)
+	return i, err
+}
+
+const insertUserRegistrationInvite = `-- name: InsertUserRegistrationInvite :one
+WITH issued AS (SELECT sqlite_now_unix_micros() AS at)
+INSERT INTO registration_invites (handle, inviter_user_id, secret_digest, issued_at, expires_at)
+SELECT
+    NULL,
+    ?1,
+    ?2,
+    issued.at,
+    issued.at + ?3
+FROM issued
+RETURNING id, handle, inviter_user_id, issued_at, expires_at, state, consumed_at, revoked_at;
+`
+
+type InsertUserRegistrationInviteParams struct {
+	InviterUserID *int64
+	SecretDigest  []byte
+	LifetimeUs    int64
+}
+
+type InsertUserRegistrationInviteRow struct {
+	ID            int64
+	Handle        *string
+	InviterUserID *int64
+	IssuedAt      pgtype.Timestamptz
+	ExpiresAt     pgtype.Timestamptz
+	State         string
+	ConsumedAt    pgtype.Timestamptz
+	RevokedAt     pgtype.Timestamptz
+}
+
+// User-issued invites are not tied to a username. Their inviter is recorded on
+// the invite row and the secret digest is the only credential persisted.
+func (q *Queries) InsertUserRegistrationInvite(ctx context.Context, arg InsertUserRegistrationInviteParams) (InsertUserRegistrationInviteRow, error) {
+	row := q.db.QueryRowContext(ctx, insertUserRegistrationInvite, arg.InviterUserID, arg.SecretDigest, arg.LifetimeUs)
+	var i InsertUserRegistrationInviteRow
+	err := row.Scan(
+		&i.ID,
+		&i.Handle,
+		&i.InviterUserID,
+		&i.IssuedAt,
+		&i.ExpiresAt,
+		&i.State,
+		&i.ConsumedAt,
+		&i.RevokedAt,
+	)
+	return i, err
+}
+
 const listRegistrationInvitees = `-- name: ListRegistrationInvitees :many
 SELECT id AS invite_id, consumed_by_user_id AS invitee_user_id, consumed_at AS redeemed_at
 FROM registration_invites
@@ -244,6 +339,99 @@ func (q *Queries) LockRegistrationInvite(ctx context.Context, id int64) (int64, 
 	return id_2, err
 }
 
+const registrationInviteBySecretDigestForUpdate = `-- name: RegistrationInviteBySecretDigestForUpdate :one
+WITH current_clock AS (SELECT sqlite_now_unix_micros() AS now),
+operator_handle AS (
+    SELECT EXISTS (
+        SELECT 1
+        FROM registration_invites candidate
+        CROSS JOIN current_clock
+        WHERE candidate.handle = lower(?1)
+          AND candidate.state = 'issued'
+          AND candidate.expires_at > current_clock.now
+          AND candidate.inviter_user_id IS NULL
+    ) AS reserved
+),
+locked AS (
+    SELECT id, handle, secret_digest, inviter_user_id, issued_at, expires_at,
+           state, consumed_at, revoked_at, consumed_by_user_id
+    FROM registration_invites invite
+    WHERE invite.secret_digest = ?2
+)
+SELECT locked.id, locked.handle, locked.secret_digest, locked.inviter_user_id,
+       locked.issued_at, locked.expires_at, locked.state, locked.consumed_at,
+       locked.revoked_at, locked.consumed_by_user_id,
+       1 AS found,
+       COALESCE(locked.state = 'issued' AND locked.expires_at > current_clock.now, 0) AS live,
+       operator_handle.reserved AS operator_handle_reserved
+FROM locked
+CROSS JOIN operator_handle
+CROSS JOIN current_clock
+UNION ALL
+SELECT 0,
+       NULL,
+       zeroblob(32),
+       NULL,
+       NULL,
+       NULL,
+       'expired',
+       NULL,
+       NULL,
+       NULL,
+       0,
+       0,
+       operator_handle.reserved
+FROM operator_handle
+CROSS JOIN current_clock
+WHERE NOT EXISTS (SELECT 1 FROM locked);
+`
+
+type RegistrationInviteBySecretDigestForUpdateParams struct {
+	Handle       string
+	SecretDigest []byte
+}
+
+type RegistrationInviteBySecretDigestForUpdateRow struct {
+	ID                     int64
+	Handle                 *string
+	SecretDigest           []byte
+	InviterUserID          *int64
+	IssuedAt               pgtype.Timestamptz
+	ExpiresAt              pgtype.Timestamptz
+	State                  string
+	ConsumedAt             pgtype.Timestamptz
+	RevokedAt              pgtype.Timestamptz
+	ConsumedByUserID       *int64
+	Found                  bool
+	Live                   bool
+	OperatorHandleReserved bool
+}
+
+// The digest lookup is the single locked invite lookup for verification and
+// redemption. The handle probe runs in the same query for every request so
+// absent, terminal, and valid digests use the same database path; user invites
+// cannot claim a handle reserved by a live operator invite.
+func (q *Queries) RegistrationInviteBySecretDigestForUpdate(ctx context.Context, arg RegistrationInviteBySecretDigestForUpdateParams) (RegistrationInviteBySecretDigestForUpdateRow, error) {
+	row := q.db.QueryRowContext(ctx, registrationInviteBySecretDigestForUpdate, arg.Handle, arg.SecretDigest)
+	var i RegistrationInviteBySecretDigestForUpdateRow
+	err := row.Scan(
+		&i.ID,
+		&i.Handle,
+		&i.SecretDigest,
+		&i.InviterUserID,
+		&i.IssuedAt,
+		&i.ExpiresAt,
+		&i.State,
+		&i.ConsumedAt,
+		&i.RevokedAt,
+		&i.ConsumedByUserID,
+		&i.Found,
+		&i.Live,
+		&i.OperatorHandleReserved,
+	)
+	return i, err
+}
+
 const registrationInviteForRedeemer = `-- name: RegistrationInviteForRedeemer :one
 SELECT inviter_user_id
 FROM registration_invites
@@ -276,6 +464,31 @@ WHERE id = ?1
 
 func (q *Queries) RevokeRegistrationInvite(ctx context.Context, id int64) (int64, error) {
 	result, err := q.db.ExecContext(ctx, revokeRegistrationInvite, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const revokeUserRegistrationInvite = `-- name: RevokeUserRegistrationInvite :execrows
+WITH current_clock AS (SELECT sqlite_now_unix_micros() AS now)
+UPDATE registration_invites
+SET state = 'revoked', revoked_at = (SELECT now FROM current_clock)
+WHERE id = ?1
+  AND inviter_user_id = ?2
+  AND state = 'issued'
+  AND expires_at > (SELECT now FROM current_clock);
+`
+
+type RevokeUserRegistrationInviteParams struct {
+	ID            int64
+	InviterUserID int64
+}
+
+// Revoke is scoped in the UPDATE predicate. A missing id and an id owned by
+// someone else both affect zero rows and are indistinguishable to the caller.
+func (q *Queries) RevokeUserRegistrationInvite(ctx context.Context, arg RevokeUserRegistrationInviteParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, revokeUserRegistrationInvite, arg.ID, arg.InviterUserID)
 	if err != nil {
 		return 0, err
 	}
@@ -332,8 +545,8 @@ WITH current_clock AS (SELECT sqlite_now_unix_micros() AS now),
 usage AS (
     SELECT count(*) AS weekly_count,
            min(invite.issued_at) AS oldest_issued_at
-    FROM registration_invites AS invite
-    CROSS JOIN current_clock
+    FROM current_clock
+    CROSS JOIN registration_invites AS invite
     WHERE invite.inviter_user_id = ?1
       AND invite.issued_at > current_clock.now - 604800000000
 )
