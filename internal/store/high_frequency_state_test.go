@@ -1319,6 +1319,169 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 	}
 }
 
+func TestHighFrequencyHydrationReadsRetryOverlappingFlushes(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses repeatable-read snapshots for hydration retries")
+	ctx := context.Background()
+	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if s.highFrequencyState == nil {
+		s.highFrequencyState = newHighFrequencyState(s, time.Hour)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	owner, err := s.CreateUser(ctx, "+15551279981")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	target, err := s.CreateUser(ctx, "+15551279982")
+	if err != nil {
+		t.Fatalf("create target: %v", err)
+	}
+	if _, err := s.q.InsertContact(ctx, db.InsertContactParams{OwnerID: owner.ID, ContactID: target.ID}); err != nil {
+		t.Fatalf("insert contact: %v", err)
+	}
+	directMessage, _, _, duplicate, err := s.SendMessage(ctx, owner.ID, target.ID, "status retry fixture", 811, 0, 0)
+	if err != nil || duplicate {
+		t.Fatalf("send direct message: duplicate=%t err=%v", duplicate, err)
+	}
+	chat, err := s.CreateChat(ctx, owner.ID, "status retry chat", []int64{target.ID})
+	if err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	if err := s.q.InsertMessage(ctx, db.InsertMessageParams{
+		OwnerID: owner.ID, LocalID: 812, PeerType: int16(PeerTypeChat), PeerID: chat.ID,
+		FromID: target.ID, Message: "history status retry fixture", FanoutID: 812,
+	}); err != nil {
+		t.Fatalf("insert chat message: %v", err)
+	}
+	if _, err := s.ToggleDialogPin(ctx, owner.ID, DialogPinPeer{PeerType: PeerTypeUser, PeerID: target.ID}, true, time.Now()); err != nil {
+		t.Fatalf("pin target dialog: %v", err)
+	}
+
+	baseQuerier := s.q
+	control := &statusFlushRetryControl{
+		flush: func() error { return s.highFrequencyState.flush(ctx) },
+	}
+	s.queryForDBTX = func(dbtx DBTX) Querier {
+		return &flushAfterUsersByIDQuerier{Querier: db.New(dbtx), afterRead: control.afterRead}
+	}
+	s.q = &flushAfterContactsWithUsersQuerier{Querier: baseQuerier, afterRead: control.afterRead}
+	defer func() { s.q = baseQuerier }()
+
+	reads := []struct {
+		name string
+		read func() (User, error)
+	}{
+		{name: "contacts", read: func() (User, error) {
+			contacts, _, err := s.ContactsWithUsers(ctx, owner.ID)
+			if err != nil {
+				return User{}, err
+			}
+			if len(contacts) != 1 {
+				return User{}, fmt.Errorf("contacts returned %d rows", len(contacts))
+			}
+			return contacts[0].User, nil
+		}},
+		{name: "chat history", read: func() (User, error) {
+			snapshot, err := s.ChatHistoryForMemberSnapshot(ctx, owner.ID, chat.ID, 0, 0, 0, 20)
+			return snapshot.Users[target.ID], err
+		}},
+		{name: "chat info", read: func() (User, error) {
+			snapshot, err := s.ChatInfoForMemberSnapshot(ctx, owner.ID, []int64{chat.ID})
+			return snapshot.Users[target.ID], err
+		}},
+		{name: "peer dialogs", read: func() (User, error) {
+			snapshot, err := s.PeerDialogsSnapshot(ctx, owner.ID, []PeerDialogKey{{PeerType: PeerTypeUser, PeerID: target.ID}})
+			return snapshot.Users[target.ID], err
+		}},
+		{name: "pinned peer dialogs", read: func() (User, error) {
+			snapshot, err := s.DialogPinsPeerSnapshot(ctx, owner.ID, time.Now())
+			return snapshot.PeerDialogs.Users[target.ID], err
+		}},
+		{name: "message lookup", read: func() (User, error) {
+			snapshot, err := s.MessagesForLookupSnapshot(ctx, owner.ID, []MessageLookup{{ID: directMessage.LocalID}})
+			return snapshot.Users[target.ID], err
+		}},
+	}
+	for _, test := range reads {
+		t.Run(test.name, func(t *testing.T) {
+			if err := s.SetUserStatus(ctx, target.ID, true); err != nil {
+				t.Fatalf("set pending status: %v", err)
+			}
+			control.prepare()
+			user, err := test.read()
+			if err != nil {
+				t.Fatalf("read hydrated user: %v", err)
+			}
+			if !user.IsOnline || user.LastSeenAt == nil {
+				t.Fatalf("hydrated user = %+v, want online status persisted by the overlapping flush", user)
+			}
+			if got := control.readCount; got != 2 {
+				t.Fatalf("user hydration queries = %d, want retry after the overlapping flush", got)
+			}
+			if control.flushErr != nil {
+				t.Fatalf("flush between query and status capture: %v", control.flushErr)
+			}
+		})
+	}
+}
+
+type statusFlushRetryControl struct {
+	flush     func() error
+	flushNext bool
+	readCount int
+	flushErr  error
+}
+
+func (control *statusFlushRetryControl) prepare() {
+	control.flushNext = true
+	control.readCount = 0
+	control.flushErr = nil
+}
+
+func (control *statusFlushRetryControl) afterRead() {
+	control.readCount++
+	if !control.flushNext {
+		return
+	}
+	control.flushNext = false
+	control.flushErr = control.flush()
+}
+
+type flushAfterUsersByIDQuerier struct {
+	Querier
+
+	afterRead func()
+}
+
+func (querier *flushAfterUsersByIDQuerier) UsersByID(ctx context.Context, ids []int64) ([]db.UsersByIDRow, error) {
+	rows, err := querier.Querier.UsersByID(ctx, ids)
+	if err == nil {
+		querier.afterRead()
+	}
+	return rows, err
+}
+
+type flushAfterContactsWithUsersQuerier struct {
+	Querier
+
+	afterRead func()
+}
+
+func (querier *flushAfterContactsWithUsersQuerier) ContactsWithUsers(ctx context.Context, ownerID int64) ([]db.ContactsWithUsersRow, error) {
+	rows, err := querier.Querier.ContactsWithUsers(ctx, ownerID)
+	if err == nil {
+		querier.afterRead()
+	}
+	return rows, err
+}
+
 func TestSQLiteHighFrequencyTickerRetainsStateAfterFailure(t *testing.T) {
 	ctx := context.Background()
 	interval := 25 * time.Millisecond

@@ -29,101 +29,123 @@ func SetChatHistorySnapshotHook(s *Store, fn func()) { s.chatHistorySnapshotHook
 // when viewerID is a current member. An absent chat and a non-member both
 // return ErrNotMember.
 func (s *Store) ChatHistoryForMemberSnapshot(ctx context.Context, viewerID, chatID int64, offsetID, offsetDate, addOffset, limit int) (ChatHistorySnapshot, error) {
-	statusSnapshot := s.userStatusSnapshot()
-	snapshot := ChatHistorySnapshot{
-		Users:         map[int64]User{},
-		EntitledUsers: map[int64]bool{},
-	}
-	tx, err := s.beginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	})
-	if err != nil {
-		return ChatHistorySnapshot{}, fmt.Errorf("begin chat history snapshot: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.queriesForTx(tx)
-
-	chatRows, err := qtx.ChatsByIDsForMember(ctx, db.ChatsByIDsForMemberParams{
-		UserID:  viewerID,
-		ChatIds: []int64{chatID},
-	})
-	if err != nil {
-		return ChatHistorySnapshot{}, fmt.Errorf("select member chat for history: %w", err)
-	}
-	if len(chatRows) == 0 {
-		return ChatHistorySnapshot{}, ErrNotMember
-	}
-	snapshot.Chat = chatFromRow(chatRows[0])
-	if hook := s.chatHistorySnapshotHook; hook != nil {
-		hook()
-	}
-
-	messageRows, err := historyPage(ctx, qtx, viewerID, PeerTypeChat, chatID, offsetID, offsetDate, addOffset, limit)
-	if err != nil {
-		return ChatHistorySnapshot{}, fmt.Errorf("select chat history page: %w", err)
-	}
-	snapshot.Messages = messagesFromRows(messageRows)
-
-	participantRows, err := qtx.ChatParticipants(ctx, chatID)
-	if err != nil {
-		return ChatHistorySnapshot{}, fmt.Errorf("select chat history participants: %w", err)
-	}
-	snapshot.Participants = make([]Participant, len(participantRows))
-	for i, row := range participantRows {
-		snapshot.Participants[i] = Participant{UserID: row.UserID, InviterID: row.InviterID, Date: row.Date.Time}
-	}
-
-	userIDSet := map[int64]struct{}{viewerID: {}}
-	includeParticipants := false
-	for _, message := range snapshot.Messages {
-		if message.FromID != 0 {
-			userIDSet[message.FromID] = struct{}{}
+	var activeTx Tx
+	defer func() {
+		if activeTx != nil {
+			_ = activeTx.Rollback(ctx) //nolint:errcheck // best-effort cleanup while returning the original error
 		}
-		switch message.Action {
-		case ChatActionAddUser, ChatActionDeleteUser:
-			if message.ActionUserID != 0 {
-				userIDSet[message.ActionUserID] = struct{}{}
+	}()
+	for {
+		generation := s.userStatusGeneration()
+		snapshot := ChatHistorySnapshot{
+			Users:         map[int64]User{},
+			EntitledUsers: map[int64]bool{},
+		}
+		tx, err := s.beginTx(ctx, pgx.TxOptions{
+			IsoLevel:   pgx.RepeatableRead,
+			AccessMode: pgx.ReadOnly,
+		})
+		if err != nil {
+			return ChatHistorySnapshot{}, fmt.Errorf("begin chat history snapshot: %w", err)
+		}
+		activeTx = tx
+		qtx := s.queriesForTx(tx)
+
+		chatRows, err := qtx.ChatsByIDsForMember(ctx, db.ChatsByIDsForMemberParams{
+			UserID:  viewerID,
+			ChatIds: []int64{chatID},
+		})
+		if err != nil {
+			return ChatHistorySnapshot{}, fmt.Errorf("select member chat for history: %w", err)
+		}
+		if len(chatRows) == 0 {
+			return ChatHistorySnapshot{}, ErrNotMember
+		}
+		snapshot.Chat = chatFromRow(chatRows[0])
+		if hook := s.chatHistorySnapshotHook; hook != nil {
+			hook()
+		}
+
+		messageRows, err := historyPage(ctx, qtx, viewerID, PeerTypeChat, chatID, offsetID, offsetDate, addOffset, limit)
+		if err != nil {
+			return ChatHistorySnapshot{}, fmt.Errorf("select chat history page: %w", err)
+		}
+		snapshot.Messages = messagesFromRows(messageRows)
+
+		participantRows, err := qtx.ChatParticipants(ctx, chatID)
+		if err != nil {
+			return ChatHistorySnapshot{}, fmt.Errorf("select chat history participants: %w", err)
+		}
+		snapshot.Participants = make([]Participant, len(participantRows))
+		for i, row := range participantRows {
+			snapshot.Participants[i] = Participant{UserID: row.UserID, InviterID: row.InviterID, Date: row.Date.Time}
+		}
+
+		userIDSet := map[int64]struct{}{viewerID: {}}
+		includeParticipants := false
+		for _, message := range snapshot.Messages {
+			if message.FromID != 0 {
+				userIDSet[message.FromID] = struct{}{}
 			}
-		case ChatActionCreate:
-			includeParticipants = true
+			switch message.Action {
+			case ChatActionAddUser, ChatActionDeleteUser:
+				if message.ActionUserID != 0 {
+					userIDSet[message.ActionUserID] = struct{}{}
+				}
+			case ChatActionCreate:
+				includeParticipants = true
+			}
 		}
-	}
-	if includeParticipants {
-		for _, participant := range snapshot.Participants {
-			userIDSet[participant.UserID] = struct{}{}
+		if includeParticipants {
+			for _, participant := range snapshot.Participants {
+				userIDSet[participant.UserID] = struct{}{}
+			}
 		}
-	}
-	userIDs := make([]int64, 0, len(userIDSet))
-	for id := range userIDSet {
-		userIDs = append(userIDs, id)
-	}
-	slices.Sort(userIDs)
+		userIDs := make([]int64, 0, len(userIDSet))
+		for id := range userIDSet {
+			userIDs = append(userIDs, id)
+		}
+		slices.Sort(userIDs)
 
-	userRows, err := qtx.UsersByID(ctx, userIDs)
-	if err != nil {
-		return ChatHistorySnapshot{}, fmt.Errorf("select chat history users: %w", err)
-	}
-	for _, row := range userRows {
-		snapshot.Users[row.ID] = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
-	}
-	entitledRows, err := qtx.EntitledUserIDs(ctx, db.EntitledUserIDsParams{
-		ViewerID: viewerID,
-		Ids:      userIDs,
-	})
-	if err != nil {
-		return ChatHistorySnapshot{}, fmt.Errorf("select entitled chat history users: %w", err)
-	}
-	for i, row := range entitledRows {
-		id, ok := row.(int64)
-		if !ok {
-			return ChatHistorySnapshot{}, fmt.Errorf("entitled chat history users: unexpected type %T at row %d", row, i)
+		userRows, err := qtx.UsersByID(ctx, userIDs)
+		if err != nil {
+			return ChatHistorySnapshot{}, fmt.Errorf("select chat history users: %w", err)
 		}
-		snapshot.EntitledUsers[id] = true
-	}
+		returnedUserIDs := make([]int64, len(userRows))
+		for i, row := range userRows {
+			returnedUserIDs[i] = row.ID
+		}
+		statusSnapshot, current := s.userStatusSnapshotForGenerationIfCurrent(returnedUserIDs, generation)
+		if !current {
+			if err := tx.Rollback(ctx); err != nil {
+				activeTx = nil
+				return ChatHistorySnapshot{}, fmt.Errorf("rollback stale chat history snapshot: %w", err)
+			}
+			activeTx = nil
+			continue
+		}
+		for _, row := range userRows {
+			snapshot.Users[row.ID] = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
+		}
+		entitledRows, err := qtx.EntitledUserIDs(ctx, db.EntitledUserIDsParams{
+			ViewerID: viewerID,
+			Ids:      userIDs,
+		})
+		if err != nil {
+			return ChatHistorySnapshot{}, fmt.Errorf("select entitled chat history users: %w", err)
+		}
+		for i, row := range entitledRows {
+			id, ok := row.(int64)
+			if !ok {
+				return ChatHistorySnapshot{}, fmt.Errorf("entitled chat history users: unexpected type %T at row %d", row, i)
+			}
+			snapshot.EntitledUsers[id] = true
+		}
 
-	if err := tx.Commit(ctx); err != nil {
-		return ChatHistorySnapshot{}, fmt.Errorf("commit chat history snapshot: %w", err)
+		if err := tx.Commit(ctx); err != nil {
+			return ChatHistorySnapshot{}, fmt.Errorf("commit chat history snapshot: %w", err)
+		}
+		activeTx = nil
+		return snapshot, nil
 	}
-	return snapshot, nil
 }

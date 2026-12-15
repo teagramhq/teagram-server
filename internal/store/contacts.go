@@ -281,43 +281,53 @@ func (s *Store) Contacts(ctx context.Context, ownerID int64) ([]Contact, int, er
 // deterministic contacts hashes. Hash-only checks should use Contacts so they
 // do not hydrate users unnecessarily.
 func (s *Store) ContactsWithUsers(ctx context.Context, ownerID int64) ([]ContactWithUser, int, error) {
-	statusSnapshot := s.userStatusSnapshot()
-	rows, err := s.q.ContactsWithUsers(ctx, ownerID)
-	if err != nil {
-		return nil, 0, fmt.Errorf("list contacts with users: %w", err)
-	}
-	if len(rows) == 0 {
-		return []ContactWithUser{}, 0, nil
-	}
-	total := int(rows[0].Total)
-	if len(rows) != total {
-		return nil, 0, fmt.Errorf("list contacts with users: got %d rows for %d contacts", len(rows), total)
-	}
-	contacts := make([]ContactWithUser, len(rows))
-	for i, row := range rows {
-		var photoID int64
-		if row.PhotoFileID != nil {
-			photoID = *row.PhotoFileID
+	for {
+		generation := s.userStatusGeneration()
+		rows, err := s.q.ContactsWithUsers(ctx, ownerID)
+		if err != nil {
+			return nil, 0, fmt.Errorf("list contacts with users: %w", err)
 		}
-		contacts[i] = ContactWithUser{
-			Contact: Contact{UserID: row.ContactID, Mutual: row.Mutual},
-			User: s.userFromDB(db.UserByIDRow{
-				ID:                    row.ContactID,
-				FirstName:             row.FirstName,
-				LastName:              row.LastName,
-				IsOnline:              row.IsOnline,
-				LastSeenAt:            row.LastSeenAt,
-				Username:              row.Username,
-				Kind:                  row.Kind,
-				EmojiStatusDocumentID: row.EmojiStatusDocumentID,
-			}, statusSnapshot),
-			PhotoID: photoID,
+		if len(rows) == 0 {
+			return []ContactWithUser{}, 0, nil
 		}
+		total := int(rows[0].Total)
+		if len(rows) != total {
+			return nil, 0, fmt.Errorf("list contacts with users: got %d rows for %d contacts", len(rows), total)
+		}
+		userIDs := make([]int64, len(rows))
+		for i, row := range rows {
+			userIDs[i] = row.ContactID
+		}
+		statusSnapshot, current := s.userStatusSnapshotForGenerationIfCurrent(userIDs, generation)
+		if !current {
+			continue
+		}
+		contacts := make([]ContactWithUser, len(rows))
+		for i, row := range rows {
+			var photoID int64
+			if row.PhotoFileID != nil {
+				photoID = *row.PhotoFileID
+			}
+			contacts[i] = ContactWithUser{
+				Contact: Contact{UserID: row.ContactID, Mutual: row.Mutual},
+				User: s.userFromDB(db.UserByIDRow{
+					ID:                    row.ContactID,
+					FirstName:             row.FirstName,
+					LastName:              row.LastName,
+					IsOnline:              row.IsOnline,
+					LastSeenAt:            row.LastSeenAt,
+					Username:              row.Username,
+					Kind:                  row.Kind,
+					EmojiStatusDocumentID: row.EmojiStatusDocumentID,
+				}, statusSnapshot),
+				PhotoID: photoID,
+			}
+		}
+		slices.SortFunc(contacts, func(a, b ContactWithUser) int {
+			return cmp.Compare(a.Contact.UserID, b.Contact.UserID)
+		})
+		return contacts, total, nil
 	}
-	slices.SortFunc(contacts, func(a, b ContactWithUser) int {
-		return cmp.Compare(a.Contact.UserID, b.Contact.UserID)
-	})
-	return contacts, total, nil
 }
 
 // ContactStates returns the owner's existing edges within contactIDs and each

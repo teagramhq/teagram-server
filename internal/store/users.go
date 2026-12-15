@@ -369,6 +369,17 @@ func (s *Store) userStatusSnapshotForGeneration(userIDs []int64) (map[int64]cach
 	return s.highFrequencyState.userStatusSnapshotForGeneration(userIDs)
 }
 
+func (s *Store) userStatusSnapshotForGenerationIfCurrent(
+	userIDs []int64,
+	generation uint64,
+) (map[int64]cachedUserStatus, bool) {
+	if len(userIDs) == 0 {
+		return nil, true
+	}
+	snapshot, currentGeneration := s.userStatusSnapshotForGeneration(userIDs)
+	return snapshot, currentGeneration == generation
+}
+
 func (s *Store) userFromDB(row db.UserByIDRow, snapshot map[int64]cachedUserStatus) User {
 	if hook := s.userFromDBHook; hook != nil {
 		hook()

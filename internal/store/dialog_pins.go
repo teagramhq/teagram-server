@@ -48,60 +48,78 @@ type DialogPinsPeerSnapshot struct {
 // DialogPinsPeerSnapshot returns the caller's currently visible default-folder
 // pins with the peer dialogs and update state rendered from the same snapshot.
 func (s *Store) DialogPinsPeerSnapshot(ctx context.Context, ownerID int64, now time.Time) (DialogPinsPeerSnapshot, error) {
-	statusSnapshot := s.userStatusSnapshot()
-	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return DialogPinsPeerSnapshot{}, fmt.Errorf("begin dialog pins snapshot: %w", err)
-	}
-	defer func() { _ = tx.Rollback(context.Background()) }() //nolint:errcheck // no-op after commit
-	qtx := s.queriesForTx(tx)
-	rows, err := qtx.ListDialogPins(ctx, ownerID)
-	if err != nil {
-		return DialogPinsPeerSnapshot{}, fmt.Errorf("list dialog pins: %w", err)
-	}
-	pins := make([]DialogPin, 0, len(rows))
-	for _, row := range rows {
-		if row.Position == nil {
-			return DialogPinsPeerSnapshot{}, errors.New("stored dialog pin has no position")
+	var activeTx Tx
+	defer func() {
+		if activeTx != nil {
+			_ = activeTx.Rollback(ctx) //nolint:errcheck // best-effort cleanup while returning the original error
 		}
-		pin := DialogPin{PeerType: PeerType(row.PeerType), PeerID: row.PeerID, Position: int(*row.Position)}
-		pins = append(pins, pin)
-	}
-	accessible, err := dialogPinAccessiblePeers(ctx, qtx, ownerID, dialogPinPeerKeys(pins), now)
-	if err != nil {
-		return DialogPinsPeerSnapshot{}, err
-	}
-	visiblePins := make([]DialogPin, 0, len(pins))
-	visiblePeers := make([]PeerDialogKey, 0, len(pins))
-	for _, pin := range pins {
-		key := DialogPinPeer{PeerType: pin.PeerType, PeerID: pin.PeerID}
-		if !accessible[key] {
+	}()
+	for {
+		generation := s.userStatusGeneration()
+		tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return DialogPinsPeerSnapshot{}, fmt.Errorf("begin dialog pins snapshot: %w", err)
+		}
+		activeTx = tx
+		qtx := s.queriesForTx(tx)
+		rows, err := qtx.ListDialogPins(ctx, ownerID)
+		if err != nil {
+			return DialogPinsPeerSnapshot{}, fmt.Errorf("list dialog pins: %w", err)
+		}
+		pins := make([]DialogPin, 0, len(rows))
+		for _, row := range rows {
+			if row.Position == nil {
+				return DialogPinsPeerSnapshot{}, errors.New("stored dialog pin has no position")
+			}
+			pin := DialogPin{PeerType: PeerType(row.PeerType), PeerID: row.PeerID, Position: int(*row.Position)}
+			pins = append(pins, pin)
+		}
+		accessible, err := dialogPinAccessiblePeers(ctx, qtx, ownerID, dialogPinPeerKeys(pins), now)
+		if err != nil {
+			return DialogPinsPeerSnapshot{}, err
+		}
+		visiblePins := make([]DialogPin, 0, len(pins))
+		visiblePeers := make([]PeerDialogKey, 0, len(pins))
+		for _, pin := range pins {
+			key := DialogPinPeer{PeerType: pin.PeerType, PeerID: pin.PeerID}
+			if !accessible[key] {
+				continue
+			}
+			visiblePins = append(visiblePins, pin)
+			visiblePeers = append(visiblePeers, PeerDialogKey{PeerType: pin.PeerType, PeerID: pin.PeerID})
+		}
+		retry := false
+		peerSnapshot, err := s.peerDialogsSnapshotInTx(ctx, tx, ownerID, visiblePeers, true, generation, &retry)
+		if err != nil {
+			return DialogPinsPeerSnapshot{}, err
+		}
+		if retry {
+			if err := tx.Rollback(ctx); err != nil {
+				activeTx = nil
+				return DialogPinsPeerSnapshot{}, fmt.Errorf("rollback stale dialog pins snapshot: %w", err)
+			}
+			activeTx = nil
 			continue
 		}
-		visiblePins = append(visiblePins, pin)
-		visiblePeers = append(visiblePeers, PeerDialogKey{PeerType: pin.PeerType, PeerID: pin.PeerID})
-	}
-	peerSnapshot, err := s.peerDialogsSnapshotInTx(ctx, tx, ownerID, visiblePeers, true, statusSnapshot)
-	if err != nil {
-		return DialogPinsPeerSnapshot{}, err
-	}
-	// Current basic-group membership can authorize a pin without an existing
-	// dialogs row; the snapshot synthesizes a zero-message chat dialog for it.
-	// Keep pins limited to peers present in the rendered snapshot.
-	present := make(map[DialogPinPeer]bool, len(peerSnapshot.Dialogs))
-	for _, dialog := range peerSnapshot.Dialogs {
-		present[DialogPinPeer{PeerType: dialog.Dialog.PeerType, PeerID: dialog.Dialog.PeerID}] = true
-	}
-	filteredPins := make([]DialogPin, 0, len(visiblePins))
-	for _, pin := range visiblePins {
-		if present[DialogPinPeer{PeerType: pin.PeerType, PeerID: pin.PeerID}] {
-			filteredPins = append(filteredPins, pin)
+		// Current basic-group membership can authorize a pin without an existing
+		// dialogs row; the snapshot synthesizes a zero-message chat dialog for it.
+		// Keep pins limited to peers present in the rendered snapshot.
+		present := make(map[DialogPinPeer]bool, len(peerSnapshot.Dialogs))
+		for _, dialog := range peerSnapshot.Dialogs {
+			present[DialogPinPeer{PeerType: dialog.Dialog.PeerType, PeerID: dialog.Dialog.PeerID}] = true
 		}
+		filteredPins := make([]DialogPin, 0, len(visiblePins))
+		for _, pin := range visiblePins {
+			if present[DialogPinPeer{PeerType: pin.PeerType, PeerID: pin.PeerID}] {
+				filteredPins = append(filteredPins, pin)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return DialogPinsPeerSnapshot{}, fmt.Errorf("commit dialog pins snapshot: %w", err)
+		}
+		activeTx = nil
+		return DialogPinsPeerSnapshot{Pins: filteredPins, PeerDialogs: peerSnapshot}, nil
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return DialogPinsPeerSnapshot{}, fmt.Errorf("commit dialog pins snapshot: %w", err)
-	}
-	return DialogPinsPeerSnapshot{Pins: filteredPins, PeerDialogs: peerSnapshot}, nil
 }
 
 // DialogPinChangeAt returns the persistent marker time, including after the
