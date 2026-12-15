@@ -73,9 +73,13 @@ Configuration is read from environment variables. The full reference is in
 ```mermaid
 flowchart LR
   public[Public clients] --> cloudflared[cloudflared]
+  public -->|web.teagram.io primary| pages[GitHub Pages]
+  cloudflared -->|web.teagram.io Pages failover| teagramweb[teagram-web:80]
   tailnet[Tailnet clients] -->|Tailscale into the cluster: MTProto TCP, WebSocket, admin, Bot API| teagramd[teagramd listeners]
-  cloudflared -->|Public web| linkselector[linkselector]
-  linkselector --> web[web app]
+  tailnet -->|teagram.tailaa4918.ts.net| proxy[In-cluster Tailscale proxy]
+  proxy --> linkselector[linkselector]
+  linkselector -->|web traffic| teagramweb
+  linkselector -->|teagramd links| linklanding[linklanding]
   cloudflared -->|Server discovery, public WebSocket, Bot API| teagramd
   teagramd --> postgres[(Postgres)]
   teagramd --> rustfs[(RustFS)]
