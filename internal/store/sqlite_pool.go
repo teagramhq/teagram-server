@@ -174,8 +174,8 @@ func openSQLiteStore(ctx context.Context, dsn string, encKey []byte, store *Stor
 	store.queryForDBTX = func(dbtx DBTX) Querier {
 		queries := sqliteQueriesForDBTX(database, dbtx)
 		base := newSQLiteQuerier(queries)
-		base = newSQLiteDateHistoryQuerier(base, queries)
-		return newSQLiteMessageWritesQuerier(base, dbtx)
+		base = newSQLiteMessageWritesQuerier(base, dbtx)
+		return newSQLiteDateHistoryQuerier(base, queries)
 	}
 	store.q = store.queriesForDBTX(pool)
 	store.assemblyLimit = max(1, int(maxConns)/assemblyPoolShareDivisor)
