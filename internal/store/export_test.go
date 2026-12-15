@@ -685,6 +685,16 @@ func StorePool(s *Store) *pgxpool.Pool {
 	return postgres.pool
 }
 
+// BeginForTest opens a transaction on whichever dialect the Store runs, the
+// way production code does, for tests that run on both PostgreSQL and SQLite.
+func BeginForTest(ctx context.Context, s *Store) (Tx, error) {
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return tx, nil
+}
+
 func ExecStoreSQLForTest(ctx context.Context, s *Store, query string, args ...any) error {
 	_, err := s.pool.Exec(ctx, query, args...)
 	return err

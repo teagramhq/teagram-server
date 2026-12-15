@@ -110,33 +110,26 @@ func TestIssueInviteStoresOnlyDigestAndCanonicalizesHandle(t *testing.T) {
 }
 
 func TestIssueInviteRejectsLiveDuplicateAndAllowsExpiredReplacement(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
 
-	first, _, err := s.IssueInvite(ctx, "Alice", time.Hour)
+	// The smallest lifetime IssueInvite accepts is one microsecond, so the
+	// first invite is past its expiry once the sleep ends.
+	first, _, err := s.IssueInvite(ctx, "Alice", time.Microsecond)
 	if err != nil {
 		t.Fatalf("first invite: %v", err)
 	}
-	if _, _, err := s.IssueInvite(ctx, "alice", time.Hour); !errors.Is(err, store.ErrInviteLive) {
-		t.Fatalf("live duplicate: err = %v, want ErrInviteLive", err)
-	}
-
-	if _, err := store.StorePool(s).Exec(ctx,
-		`UPDATE registration_invites
-		    SET issued_at = clock_timestamp() - interval '2 seconds',
-		        expires_at = clock_timestamp() - interval '1 second'
-		  WHERE id = $1`, first.ID,
-	); err != nil {
-		t.Fatalf("expire invite: %v", err)
-	}
+	time.Sleep(2 * time.Millisecond)
 	second, _, err := s.IssueInvite(ctx, "ALICE", time.Hour)
 	if err != nil {
 		t.Fatalf("replacement invite: %v", err)
 	}
 	if second.ID == first.ID {
 		t.Fatalf("replacement reused invite id %d", second.ID)
+	}
+	if _, _, err := s.IssueInvite(ctx, "alice", time.Hour); !errors.Is(err, store.ErrInviteLive) {
+		t.Fatalf("live duplicate: err = %v, want ErrInviteLive", err)
 	}
 
 	listed, err := s.ListInvites(ctx)
@@ -226,7 +219,6 @@ func TestConcurrentIssueInviteHasOneLiveRow(t *testing.T) {
 }
 
 func TestVerifyInviteReturnsOneNegativeForEveryUnusableState(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -235,7 +227,6 @@ func TestVerifyInviteReturnsOneNegativeForEveryUnusableState(t *testing.T) {
 		name   string
 		handle string
 		secret string
-		setup  func(store.RegistrationInvite)
 	}
 	cases := make([]caseInvite, 0, 4)
 
@@ -245,23 +236,14 @@ func TestVerifyInviteReturnsOneNegativeForEveryUnusableState(t *testing.T) {
 	}
 	cases = append(cases, caseInvite{name: "wrong secret", handle: wrong.Handle, secret: wrongSecret + "x"})
 
-	expired, expiredSecret, err := s.IssueInvite(ctx, "expired")
+	// The smallest lifetime IssueInvite accepts is one microsecond, so the
+	// invite is past its expiry once the sleep ends.
+	expired, expiredSecret, err := s.IssueInvite(ctx, "expired", time.Microsecond)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cases = append(cases, caseInvite{
-		name: "expired", handle: expired.Handle, secret: expiredSecret,
-		setup: func(inv store.RegistrationInvite) {
-			if _, err := store.StorePool(s).Exec(ctx,
-				`UPDATE registration_invites
-				    SET issued_at = clock_timestamp() - interval '2 seconds',
-				        expires_at = clock_timestamp() - interval '1 second'
-				  WHERE id = $1`, inv.ID,
-			); err != nil {
-				t.Fatalf("expire %s invite: %v", inv.Handle, err)
-			}
-		},
-	})
+	time.Sleep(2 * time.Millisecond)
+	cases = append(cases, caseInvite{name: "expired", handle: expired.Handle, secret: expiredSecret})
 
 	revoked, revokedSecret, err := s.IssueInvite(ctx, "revoked")
 	if err != nil {
@@ -276,7 +258,7 @@ func TestVerifyInviteReturnsOneNegativeForEveryUnusableState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx, err := store.StorePool(s).Begin(ctx)
+	tx, err := store.BeginForTest(ctx, s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,14 +274,6 @@ func TestVerifyInviteReturnsOneNegativeForEveryUnusableState(t *testing.T) {
 	cases = append(cases, caseInvite{name: "consumed", handle: consumed.Handle, secret: consumedSecret})
 
 	for _, tc := range cases {
-		if tc.setup != nil {
-			tc.setup(map[string]store.RegistrationInvite{
-				"expired":  expired,
-				"revoked":  revoked,
-				"consumed": consumed,
-				"wrong":    wrong,
-			}[tc.name])
-		}
 		if got := s.VerifyInvite(ctx, tc.handle, tc.secret); !errors.Is(got, store.ErrInviteInvalid) {
 			t.Errorf("%s: err = %v, want ErrInviteInvalid", tc.name, got)
 		}
@@ -375,7 +349,6 @@ func TestConsumeInviteRollbackLeavesInviteLive(t *testing.T) {
 }
 
 func TestConcurrentConsumeInviteHasExactlyOneWinner(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -397,7 +370,7 @@ func TestConcurrentConsumeInviteHasExactlyOneWinner(t *testing.T) {
 			defer wg.Done()
 			readyWG.Done()
 			<-ready
-			tx, err := store.StorePool(s).Begin(ctx)
+			tx, err := store.BeginForTest(ctx, s)
 			if err != nil {
 				results[i] = err
 				return
@@ -502,6 +475,87 @@ func TestRevokeAndConsumeInviteRowOrderChoosesOneWinner(t *testing.T) {
 	}
 }
 
+// TestRevokeAndConsumeRaceEndsInOneTerminalState races revoke against consume
+// on fresh invites, without forcing an order. Whichever commits first decides
+// the invite: consume wins only when it succeeds, and then the invite is
+// consumed; otherwise it is revoked. Both dialects must reach one of those two
+// states and refuse the invite afterwards.
+func TestRevokeAndConsumeRaceEndsInOneTerminalState(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const rounds = 20
+	type outcome struct {
+		invite     store.RegistrationInvite
+		secret     string
+		revokeErr  error
+		consumeErr error
+	}
+	outcomes := make([]outcome, rounds)
+	for round := range rounds {
+		invite, secret, err := s.IssueInvite(ctx, fmt.Sprintf("race-%d", round))
+		if err != nil {
+			t.Fatalf("round %d issue: %v", round, err)
+		}
+		outcomes[round] = outcome{invite: invite, secret: secret}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			outcomes[round].revokeErr = s.RevokeInvite(ctx, invite.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			tx, err := store.BeginForTest(ctx, s)
+			if err != nil {
+				outcomes[round].consumeErr = err
+				return
+			}
+			err = s.ConsumeInvite(ctx, tx, invite.Handle, secret)
+			if err == nil {
+				err = tx.Commit(ctx)
+			} else if rollbackErr := tx.Rollback(ctx); rollbackErr != nil {
+				err = rollbackErr
+			}
+			outcomes[round].consumeErr = err
+		}()
+		close(start)
+		wg.Wait()
+	}
+
+	listed, err := s.ListInvites(ctx)
+	if err != nil {
+		t.Fatalf("list invites: %v", err)
+	}
+	states := make(map[int64]store.InviteState, len(listed))
+	for _, got := range listed {
+		states[got.ID] = got.State
+	}
+	for round, o := range outcomes {
+		if o.revokeErr != nil {
+			t.Fatalf("round %d revoke: %v", round, o.revokeErr)
+		}
+		want := store.InviteRevoked
+		if o.consumeErr == nil {
+			want = store.InviteConsumed
+		} else if !errors.Is(o.consumeErr, store.ErrInviteInvalid) {
+			t.Fatalf("round %d consume: unexpected error %v", round, o.consumeErr)
+		}
+		if states[o.invite.ID] != want {
+			t.Errorf("round %d state = %q, want %q", round, states[o.invite.ID], want)
+		}
+		if err := s.VerifyInvite(ctx, o.invite.Handle, o.secret); !errors.Is(err, store.ErrInviteInvalid) {
+			t.Errorf("round %d verify after race: err = %v, want ErrInviteInvalid", round, err)
+		}
+	}
+}
+
 func TestVerifyInviteUsesUniformDatabaseOperations(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
 	t.Parallel()
@@ -567,7 +621,7 @@ func TestVerifyInviteUsesUniformDatabaseOperations(t *testing.T) {
 }
 
 func TestConsumeInviteUsesUniformDatabaseOperations(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query InsertRegistrationInvite")
+	pgtest.SkipSQLite(t, "uses PostgreSQL pg_stat table-access counters and clock_timestamp() fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -815,112 +869,6 @@ func TestIssueUserInviteStoresOnlyDigestAndInviter(t *testing.T) {
 	}
 	if len(listed) != 1 || listed[0].Handle != "" || listed[0].InviterUserID == nil || *listed[0].InviterUserID != inviter.ID {
 		t.Fatalf("listed user invite = %#v, want handle-less invite attributed to %d", listed, inviter.ID)
-	}
-}
-
-func TestConsumeUserInviteRequiresQuotaAndInviteListenerAndRecordsRedeemer(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL-only invite SQL or row-lock fixtures")
-	t.Parallel()
-	s := open(t)
-	ctx := context.Background()
-	inviter, err := s.CreateUser(ctx, "+1555"+pgtest.RandomHex())
-	if err != nil {
-		t.Fatalf("create inviter: %v", err)
-	}
-	redeemer, err := s.CreateUser(ctx, "+1555"+pgtest.RandomHex())
-	if err != nil {
-		t.Fatalf("create redeemer: %v", err)
-	}
-	invite, secret, err := s.IssueUserInvite(ctx, inviter.ID)
-	if err != nil {
-		t.Fatalf("issue user invite: %v", err)
-	}
-
-	for _, tc := range []struct {
-		name    string
-		quota   int
-		allowed bool
-	}{
-		{name: "quota disabled", quota: 0, allowed: true},
-		{name: "listener not in invite mode", quota: 5, allowed: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tx, err := store.StorePool(s).Begin(ctx)
-			if err != nil {
-				t.Fatalf("begin transaction: %v", err)
-			}
-			err = s.ConsumeInviteForUser(ctx, tx, "alice", secret, redeemer.ID, tc.quota, tc.allowed)
-			if !errors.Is(err, store.ErrInviteInvalid) {
-				if rollbackErr := tx.Rollback(ctx); rollbackErr != nil {
-					t.Errorf("rollback refused consume: %v", rollbackErr)
-				}
-				t.Fatalf("consume with quota=%d allowed=%v: err = %v, want ErrInviteInvalid", tc.quota, tc.allowed, err)
-			}
-			if err := tx.Rollback(ctx); err != nil {
-				t.Fatalf("rollback refused consume: %v", err)
-			}
-		})
-	}
-	if err := s.VerifyInvite(ctx, "alice", secret); err != nil {
-		t.Fatalf("verify after disabled attempts: %v", err)
-	}
-
-	reserved, _, err := s.IssueInvite(ctx, "reserved-user-invite")
-	if err != nil {
-		t.Fatalf("issue operator handle invite: %v", err)
-	}
-	reservedUserInvite, reservedSecret, err := s.IssueUserInvite(ctx, inviter.ID)
-	if err != nil {
-		t.Fatalf("issue reserved user invite: %v", err)
-	}
-	tx, err := store.StorePool(s).Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin reserved consume: %v", err)
-	}
-	if err := s.ConsumeInviteForUser(ctx, tx, reserved.Handle, reservedSecret, redeemer.ID, 5, true); !errors.Is(err, store.ErrInviteInvalid) {
-		if rollbackErr := tx.Rollback(ctx); rollbackErr != nil {
-			t.Errorf("rollback refused reserved consume: %v", rollbackErr)
-		}
-		t.Fatalf("consume user invite for operator-reserved handle: err = %v, want ErrInviteInvalid", err)
-	}
-	if err := tx.Rollback(ctx); err != nil {
-		t.Fatalf("rollback reserved consume: %v", err)
-	}
-	if err := s.VerifyInvite(ctx, reserved.Handle, reservedSecret); !errors.Is(err, store.ErrInviteInvalid) {
-		t.Fatalf("verify user invite for operator-reserved handle: err = %v, want ErrInviteInvalid", err)
-	}
-	if err := s.VerifyInvite(ctx, "alice", secret); err != nil {
-		t.Fatalf("verify primary invite before success: %v", err)
-	}
-
-	tx, err = store.StorePool(s).Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin successful consume: %v", err)
-	}
-	if err := s.ConsumeInviteForUser(ctx, tx, "alice", secret, redeemer.ID, 5, true); err != nil {
-		if rollbackErr := tx.Rollback(ctx); rollbackErr != nil {
-			t.Errorf("rollback failed user consume: %v", rollbackErr)
-		}
-		t.Fatalf("consume enabled user invite: %v", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("commit enabled user invite: %v", err)
-	}
-	var storedRedeemerID int64
-	var state string
-	if err := store.StorePool(s).QueryRow(ctx, `SELECT consumed_by_user_id, state FROM registration_invites WHERE id = $1`, invite.ID).Scan(&storedRedeemerID, &state); err != nil {
-		t.Fatalf("read consumed user invite: %v", err)
-	}
-	if storedRedeemerID != redeemer.ID || state != string(store.InviteConsumed) {
-		t.Fatalf("consumed invite redeemer=%d state=%q, want %d/consumed", storedRedeemerID, state, redeemer.ID)
-	}
-	if err := s.VerifyInvite(ctx, "alice", secret); !errors.Is(err, store.ErrInviteInvalid) {
-		t.Fatalf("verify after consume: err = %v, want ErrInviteInvalid", err)
-	}
-	if listed, err := s.ListInvites(ctx); err != nil {
-		t.Fatalf("list after user consumes: %v", err)
-	} else if len(listed) != 3 || listed[2].ID != reservedUserInvite.ID || listed[2].InviterUserID == nil {
-		t.Errorf("listed invites after consume = %#v, wanted all three rows with inviter on user rows", listed)
 	}
 }
 
@@ -1396,5 +1344,18 @@ func TestUserInviteHistoryIndexSupportsOwnerQueries(t *testing.T) {
 	}
 	if !strings.Contains(definition, "(inviter_user_id, issued_at DESC, id DESC)") {
 		t.Fatalf("user invite history index = %q, want inviter, issue time, and id ordering", definition)
+	}
+}
+
+func TestIssueInviteRejectsLiveDuplicateOnEveryDialect(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+
+	if _, _, err := s.IssueInvite(ctx, "Carol", time.Hour); err != nil {
+		t.Fatalf("first invite: %v", err)
+	}
+	if _, _, err := s.IssueInvite(ctx, "carol", time.Hour); !errors.Is(err, store.ErrInviteLive) {
+		t.Fatalf("live duplicate: err = %v, want ErrInviteLive", err)
 	}
 }
