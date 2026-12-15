@@ -1474,7 +1474,8 @@ func (s *Store) ChannelHistoryWithOffset(
 	if err != nil {
 		return nil, 0, fmt.Errorf("count channel history: %w", err)
 	}
-	postCount, err := channelPostUnreadSummaryCount(
+	postCount, err := channelPostUnreadSummaryCountForStore(
+		s,
 		countRow.Entitled,
 		countRow.StatusExists,
 		countRow.SummaryVersion,

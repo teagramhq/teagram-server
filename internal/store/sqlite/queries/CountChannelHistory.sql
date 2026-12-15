@@ -52,7 +52,14 @@ summary AS (
                           AND post.local_id = (SELECT available_min_id + 1 FROM member)
                     ), 0)
                     ELSE 0 END
-                ELSE 0 END AS total_live
+                ELSE (SELECT count(*)
+                      FROM member
+                      JOIN channel_messages AS post
+                        ON post.channel_id = sqlc.arg(channel_id)
+                       AND post.local_id > member.available_min_id
+                      WHERE post.deleted = 0 AND post.action_type = 0)
+           END AS total_live
+    FROM member
 ),
 expiring_suffix_keys(depth, prefix) AS (
     SELECT 0, 0 FROM member WHERE available_min_id = 0
@@ -116,6 +123,7 @@ expiring AS (
                             AND post.expires_at = clock.now)
                     ELSE 0 END
                 ELSE 0 END AS expiring_expired
+    FROM member
 ),
 expiring_totals AS (
     SELECT expiring.*,

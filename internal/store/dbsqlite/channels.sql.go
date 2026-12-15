@@ -354,7 +354,12 @@ summary_counts AS (
                         WHERE post.channel_id = members.channel_id AND post.local_id = members.marker + 1
                     ), 0)
                     ELSE 0 END
-                ELSE 0 END AS total_live,
+                ELSE (SELECT count(*)
+                      FROM channel_messages AS post
+                      WHERE post.channel_id = members.channel_id
+                        AND post.local_id > members.marker
+                        AND post.deleted = 0 AND post.action_type = 0)
+           END AS total_live,
            CASE WHEN members.summary_version = 1 AND members.summary_ready = 1
                 THEN coalesce(sum(author.live_count), 0) + CASE
                     WHEN members.marker > 0 AND members.marker % 2 = 0
@@ -366,7 +371,13 @@ summary_counts AS (
                         WHERE post.channel_id = members.channel_id AND post.local_id = members.marker + 1
                     ), 0)
                     ELSE 0 END
-                ELSE 0 END AS author_live
+                ELSE (SELECT count(*)
+                      FROM channel_messages AS post
+                      WHERE post.channel_id = members.channel_id
+                        AND post.local_id > members.marker
+                        AND post.deleted = 0 AND post.action_type = 0
+                        AND post.from_id = members.user_id)
+           END AS author_live
     FROM members
     LEFT JOIN suffix_keys AS key
       ON key.channel_id = members.channel_id AND key.user_id = members.user_id
@@ -432,13 +443,19 @@ LEFT JOIN summary_counts AS unread
 LEFT JOIN channel_messages AS top
   ON top.channel_id = c.id
  AND top.local_id = (
-     SELECT post.local_id
-     FROM channel_messages AS post
-     WHERE post.channel_id = c.id AND post.deleted = 0
-       AND post.local_id > p.available_min_id
-       AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
-     ORDER BY post.local_id DESC
-     LIMIT 1
+     SELECT max(candidate.local_id)
+     FROM (
+         SELECT max(post.local_id) AS local_id
+         FROM channel_messages AS post INDEXED BY channel_messages_visible_local_idx
+         WHERE post.channel_id = c.id AND post.deleted = 0
+           AND post.local_id > p.available_min_id AND post.expires_at IS NULL
+         UNION ALL
+         SELECT max(post.local_id)
+         FROM channel_messages AS post INDEXED BY channel_messages_visible_expiry_idx
+         WHERE post.channel_id = c.id AND post.deleted = 0
+           AND post.local_id > p.available_min_id
+           AND post.expires_at > sqlite_now_unix_micros()
+     ) AS candidate
  )
 ORDER BY c.id;
 `
@@ -1261,7 +1278,12 @@ summary_counts AS (
                    WHERE post.channel_id = member.channel_id AND post.local_id = member.marker + 1
                ), 0)
                ELSE 0
-           END ELSE 0 END AS total_live,
+           END ELSE (SELECT count(*)
+                     FROM channel_messages AS post
+                     WHERE post.channel_id = member.channel_id
+                       AND post.local_id > member.marker
+                       AND post.deleted = 0 AND post.action_type = 0)
+           END AS total_live,
            CASE WHEN coalesce(summary_state.version, 0) = 1 AND coalesce(summary_state.ready, 0) = 1
                 THEN coalesce(sum(author.live_count), 0) + CASE
                WHEN member.marker > 0 AND member.marker % 2 = 0
@@ -1274,7 +1296,13 @@ summary_counts AS (
                    WHERE post.channel_id = member.channel_id AND post.local_id = member.marker + 1
                ), 0)
                ELSE 0
-           END ELSE 0 END AS author_live
+           END ELSE (SELECT count(*)
+                     FROM channel_messages AS post
+                     WHERE post.channel_id = member.channel_id
+                       AND post.local_id > member.marker
+                       AND post.deleted = 0 AND post.action_type = 0
+                       AND post.from_id = member.user_id)
+           END AS author_live
     FROM member
     LEFT JOIN summary_state ON true
     LEFT JOIN suffix_keys AS key ON key.channel_id = member.channel_id AND key.user_id = member.user_id

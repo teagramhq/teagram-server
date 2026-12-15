@@ -1,6 +1,12 @@
 -- SQLite keeps the same sparse prefix summaries as PostgreSQL. Existing
 -- channels remain unavailable until the explicit per-channel initializer
 -- rebuilds their nodes; newly created channels start ready and empty.
+-- Dialog previews find their top row through separate indexes for never-expiring
+-- rows and currently unexpired TTL rows, skipping arbitrarily long hidden tails.
+CREATE INDEX channel_messages_visible_local_idx
+ON channel_messages(channel_id, local_id DESC)
+WHERE deleted = 0 AND expires_at IS NULL;
+
 CREATE TRIGGER channels_post_summary_ready_after_insert
 AFTER INSERT ON channels
 BEGIN

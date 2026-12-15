@@ -621,6 +621,7 @@ func TestChannelPostSummaryReadinessDistinguishesEmptyMissingAndWrongVersion(t *
 }
 
 func TestExplicitUnreadSurfacesFailWhenSummariesAreNotReady(t *testing.T) {
+	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -639,6 +640,7 @@ func TestExplicitUnreadSurfacesFailWhenSummariesAreNotReady(t *testing.T) {
 		`UPDATE channel_post_summary_state SET ready = false WHERE channel_id = $1`, channel.ID); err != nil {
 		t.Fatalf("mark summaries not ready: %v", err)
 	}
+	post(t, s, channel.ID, creator.ID, "written during rebuild", 72352)
 
 	if _, err = s.ChannelDialogsForUser(ctx, reader.ID); !errors.Is(err, store.ErrChannelPostSummaryNotReady) {
 		t.Fatalf("channel dialogs with unready summaries = %v, want not-ready refusal", err)

@@ -138,7 +138,8 @@ func (s *Store) ChannelFullInfoForViewer(
 		if err != nil {
 			return ChannelFullInfoSnapshot{}, false, fmt.Errorf("select channel viewer read state: %w", err)
 		}
-		exactUnread, err := channelPostUnreadSummaryCount(
+		exactUnread, err := channelPostUnreadSummaryCountForStore(
+			s,
 			readState.SummaryEntitled,
 			readState.SummaryStatusExists,
 			readState.UnreadSummaryVersion,

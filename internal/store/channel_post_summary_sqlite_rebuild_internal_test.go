@@ -1,0 +1,128 @@
+package store
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store/db"
+)
+
+func TestSQLiteUnreadSurfacesUseSourceCountsDuringSummaryRebuild(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "summary-rebuild.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	creator, err := s.CreateUser(ctx, "+15551250501")
+	if err != nil {
+		t.Fatalf("create channel creator: %v", err)
+	}
+	reader, err := s.CreateUser(ctx, "+15551250502")
+	if err != nil {
+		t.Fatalf("create channel reader: %v", err)
+	}
+	channel, err := s.CreateChannel(ctx, creator.ID, "summary rebuild", "", true)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	invite, err := s.CreateChannelInvite(ctx, channel.ID, creator.ID)
+	if err != nil {
+		t.Fatalf("create channel invite: %v", err)
+	}
+	if _, _, err = s.JoinChannelByInvite(ctx, invite, reader.ID); err != nil {
+		t.Fatalf("join reader: %v", err)
+	}
+	if _, _, _, err = s.PostChannelMessage(ctx, channel.ID, creator.ID, "before rebuild", 81001, nil, 0); err != nil {
+		t.Fatalf("post before rebuild: %v", err)
+	}
+
+	if _, err = s.pool.Exec(ctx, `UPDATE channel_post_summary_state SET ready = 0 WHERE channel_id = $1`, channel.ID); err != nil {
+		t.Fatalf("mark summaries unready: %v", err)
+	}
+	for _, post := range []struct {
+		fromID   int64
+		text     string
+		randomID int64
+	}{
+		{creator.ID, "first during rebuild", 81002},
+		{reader.ID, "reader post during rebuild", 81003},
+		{creator.ID, "last during rebuild", 81004},
+	} {
+		if _, _, _, err = s.PostChannelMessage(ctx, channel.ID, post.fromID, post.text, post.randomID, nil, 0); err != nil {
+			t.Fatalf("post during rebuild: %v", err)
+		}
+	}
+
+	var dialogSourceCount, stateSourceCount int64
+	if err = s.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM channel_messages AS post
+		JOIN channel_participants AS participant
+		  ON participant.channel_id = post.channel_id AND participant.user_id = ?2
+		LEFT JOIN channel_read_state AS read_state
+		  ON read_state.channel_id = participant.channel_id AND read_state.user_id = participant.user_id
+		WHERE post.channel_id = ?1
+		  AND post.local_id > max(coalesce(read_state.read_max_id, 0), participant.available_min_id)
+		  AND post.deleted = 0 AND post.action_type = 0
+		  AND post.from_id <> participant.user_id
+	`, channel.ID, reader.ID).Scan(&dialogSourceCount); err != nil {
+		t.Fatalf("count viewer-scoped dialog source rows: %v", err)
+	}
+	if err = s.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM channel_messages AS post
+		JOIN channel_participants AS participant
+		  ON participant.channel_id = post.channel_id AND participant.user_id = ?2
+		LEFT JOIN channel_read_state AS read_state
+		  ON read_state.channel_id = participant.channel_id AND read_state.user_id = participant.user_id
+		WHERE post.channel_id = ?1
+		  AND post.local_id > coalesce(read_state.read_max_id, 0)
+		  AND post.deleted = 0 AND post.action_type = 0
+		  AND post.from_id <> participant.user_id
+	`, channel.ID, reader.ID).Scan(&stateSourceCount); err != nil {
+		t.Fatalf("count viewer-scoped account-state source rows: %v", err)
+	}
+	if dialogSourceCount != 3 || stateSourceCount != dialogSourceCount {
+		t.Fatalf("source unread counts = dialog %d, account state %d; want both 3", dialogSourceCount, stateSourceCount)
+	}
+
+	state, err := s.State(ctx, reader.ID)
+	if err != nil || int64(state.UnreadCount) != stateSourceCount {
+		t.Errorf("account unread count = %d, err %v; want source count %d", state.UnreadCount, err, stateSourceCount)
+	}
+	dialogs, err := s.ChannelDialogsForUser(ctx, reader.ID)
+	if err != nil || len(dialogs) != 1 || int64(dialogs[0].UnreadCount) != dialogSourceCount {
+		t.Errorf("channel dialogs = %+v, err %v; want one dialog with source count %d", dialogs, err, dialogSourceCount)
+	}
+	fullInfo, exists, err := s.ChannelFullInfoForViewer(ctx, channel.ID, reader.ID)
+	if err != nil || !exists || int64(fullInfo.UnreadCount) != dialogSourceCount {
+		t.Errorf("channel full info = %+v, exists %v, err %v; want source count %d", fullInfo, exists, err, dialogSourceCount)
+	}
+	peers, err := s.q.PeerChannelDialogsForOwner(ctx, db.PeerChannelDialogsForOwnerParams{
+		OwnerID:    reader.ID,
+		ChannelIds: []int64{channel.ID},
+	})
+	if err != nil {
+		t.Fatalf("read peer channel dialogs during rebuild: %v", err)
+	}
+	peerFound := false
+	for _, dialog := range peers {
+		if dialog.ChannelID == channel.ID {
+			peerFound = true
+			if int64(dialog.UnreadCount) != dialogSourceCount {
+				t.Errorf("peer channel unread count = %d, want source count %d", dialog.UnreadCount, dialogSourceCount)
+			}
+		}
+	}
+	if !peerFound {
+		t.Error("peer channel dialog missing during summary rebuild")
+	}
+}

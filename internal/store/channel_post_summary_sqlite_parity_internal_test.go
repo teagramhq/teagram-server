@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
@@ -126,8 +128,8 @@ func TestChannelPostSummaryQueriesMatchPostgres(t *testing.T) {
 		if fallbackHistory.ExpiredPostCount != 2 {
 			t.Fatalf("fallback expired post count = %d, want 2 while expiring summaries are unready", fallbackHistory.ExpiredPostCount)
 		}
-		if got := fallbackHistory.TotalLive - fallbackHistory.ExpiredPostCount + fallbackHistory.ServiceCount; got != 7 {
-			t.Fatalf("fallback channel history count = %d, want 7", got)
+		if got := fallbackHistory.TotalLive - fallbackHistory.ExpiredPostCount + fallbackHistory.ServiceCount; got != 8 {
+			t.Fatalf("fallback channel history count = %d, want 8", got)
 		}
 		initialized, remaining, err := fixture.store.InitializeChannelPostExpiringSummaries(ctx, 10)
 		if err != nil || initialized != 1 || remaining != 0 {
@@ -219,6 +221,38 @@ func TestChannelPostSummaryQueriesMatchPostgres(t *testing.T) {
 			}
 		}
 	}
+
+	for _, fixture := range []struct {
+		name string
+		data channelPostSummaryFixture
+	}{
+		{name: "Postgres", data: postgresFixture},
+		{name: "SQLite", data: sqliteFixture},
+	} {
+		name := fixture.name
+		data := fixture.data
+		outsider, err := data.store.CreateUser(ctx, "+15551250399")
+		if err != nil {
+			t.Fatalf("create absent history viewer: %v", err)
+		}
+		if _, err = data.store.q.CountChannelHistory(ctx, db.CountChannelHistoryParams{
+			ChannelID: data.channelIDs[0],
+			OwnerID:   outsider.ID,
+		}); !errors.Is(err, pgx.ErrNoRows) {
+			t.Errorf("%s history count for absent viewer = %v, want pgx.ErrNoRows", name, err)
+		}
+
+		bannedUntil := time.Now().Add(time.Hour)
+		if err = data.store.SetChannelBan(ctx, data.channelIDs[0], data.ownerID, data.readerID, &bannedUntil, false); err != nil {
+			t.Fatalf("ban history viewer: %v", err)
+		}
+		if _, err = data.store.q.CountChannelHistory(ctx, db.CountChannelHistoryParams{
+			ChannelID: data.channelIDs[0],
+			OwnerID:   data.readerID,
+		}); !errors.Is(err, pgx.ErrNoRows) {
+			t.Errorf("%s history count for banned viewer = %v, want pgx.ErrNoRows", name, err)
+		}
+	}
 }
 
 type channelPostSummaryFixture struct {
@@ -283,6 +317,10 @@ func seedChannelPostSummaryParity(t *testing.T, ctx context.Context, s *Store, p
 	firstPost := post(owner.ID, "first live", 81001)
 	authorPost := post(owner.ID, "author scope", 81002)
 	post(reader.ID, "reader post at marker two boundary", 81003)
+	readerEvenMarkerPost := post(reader.ID, "reader post at marker four boundary", 81012)
+	if readerEvenMarkerPost.LocalID != 5 {
+		t.Fatalf("reader boundary post local ID = %d, want 5 (marker 4 + 1)", readerEvenMarkerPost.LocalID)
+	}
 	expiredPost := post(owner.ID, "expired but unswept", 81004)
 	post(reader.ID, "reader post at marker four boundary", 81005)
 	post(owner.ID, "unread owner post", 81006)

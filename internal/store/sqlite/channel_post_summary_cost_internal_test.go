@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -27,6 +28,7 @@ var channelSummaryCostArgPattern = regexp.MustCompile(`sqlc\.arg\(([a-z_]+)\)`)
 
 func channelSummaryQuerySteps(t *testing.T, store *DB, sqlText string, values map[string]any) int {
 	t.Helper()
+	isChannelDialogs := sqlText == channelDialogsForUserSummarySQL
 	var args []any
 	sqlText = channelSummaryCostArgPattern.ReplaceAllStringFunc(sqlText, func(arg string) string {
 		name := channelSummaryCostArgPattern.FindStringSubmatch(arg)[1]
@@ -73,10 +75,22 @@ func channelSummaryQuerySteps(t *testing.T, store *DB, sqlText string, values ma
 				return bindErr
 			}
 		}
+		rowCount := 0
+		var topLocalID int64
 		for stmt.Step() {
+			rowCount++
+			if isChannelDialogs {
+				topLocalID = stmt.ColumnInt64(25)
+			}
 		}
 		if err := stmt.Err(); err != nil {
 			return fmt.Errorf("step summary query: %w", err)
+		}
+		if rowCount == 0 {
+			return errors.New("summary query returned no rows")
+		}
+		if isChannelDialogs && topLocalID != 1 {
+			return fmt.Errorf("channel dialog top local ID = %d, want 1", topLocalID)
 		}
 		steps = stmt.Status(sqlite3.STMTSTATUS_VM_STEP, false)
 		return nil
@@ -110,33 +124,69 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 		}
 	}
 
-	measure := func(size int64) map[string]int {
+	measure := func(size int64, invisibleKind int64) map[string]int {
 		t.Helper()
-		if size > 100 {
-			for _, statement := range []string{
-				`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id = 1`,
-				`DELETE FROM channel_messages WHERE channel_id = 1`,
-				`UPDATE channel_state SET next_local_id = 1 WHERE channel_id = 1`,
-			} {
-				if _, err := store.ExecContext(ctx, statement); err != nil {
-					t.Fatalf("reset summary cost fixture: %v", err)
-				}
+		for _, statement := range []string{
+			`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id = 1`,
+			`DELETE FROM channel_messages WHERE channel_id = 1`,
+			`UPDATE channel_state SET next_local_id = 1 WHERE channel_id = 1`,
+		} {
+			if _, err := store.ExecContext(ctx, statement); err != nil {
+				t.Fatalf("reset summary cost fixture: %v", err)
 			}
 		}
-		if _, err := store.ExecContext(ctx, `
+		insertSQL := `
 			WITH RECURSIVE ids(local_id) AS (
 				SELECT 1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < ?1
 			)
-			INSERT INTO channel_messages(channel_id, local_id, from_id, date, message)
-			SELECT 1, local_id, 1, 1700000000000000 + local_id, 'summary cost post' FROM ids
-		`, size); err != nil {
+			INSERT INTO channel_messages(channel_id, local_id, from_id, date, message, deleted, expires_at)
+			SELECT 1, local_id, 1, 1700000000000000 + local_id, 'summary cost post',
+			       CASE WHEN local_id > 1 THEN 1 ELSE 0 END, NULL
+			FROM ids
+		`
+		if invisibleKind == 1 {
+			insertSQL = `
+				WITH RECURSIVE ids(local_id) AS (
+					SELECT 1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < ?1
+				)
+				INSERT INTO channel_messages(channel_id, local_id, from_id, date, message, deleted, expires_at)
+				SELECT 1, local_id, 1, 1700000000000000 + local_id, 'summary cost post',
+				       0, NULL
+				FROM ids
+			`
+		}
+		if _, err := store.ExecContext(ctx, insertSQL, size); err != nil {
 			t.Fatalf("seed %d channel posts: %v", size, err)
+		}
+		if invisibleKind == 1 {
+			if _, err := store.ExecContext(ctx, `UPDATE channel_messages SET expires_at = -1 WHERE channel_id = 1 AND local_id > 1`); err != nil {
+				t.Fatalf("expire %d trailing channel posts: %v", size-1, err)
+			}
 		}
 		if _, err := store.ExecContext(ctx, `UPDATE channel_state SET next_local_id = ?1 WHERE channel_id = 1`, size+1); err != nil {
 			t.Fatalf("advance channel allocator to %d: %v", size+1, err)
 		}
+		var hiddenRows int64
+		if err := store.reader.QueryRowContext(ctx, `SELECT count(*) FROM channel_messages WHERE channel_id = 1 AND local_id > 1 AND (deleted = 1 OR expires_at <= sqlite_now_unix_micros())`).Scan(&hiddenRows); err != nil {
+			t.Fatalf("count invisible trailing rows: %v", err)
+		}
+		if hiddenRows != size-1 {
+			t.Fatalf("%d rows, kind %d: found %d invisible trailing rows, want %d", size, invisibleKind, hiddenRows, size-1)
+		}
 		if _, err := store.ExecContext(ctx, `UPDATE channel_post_summary_state SET ready = 1, expiring_ready = 1 WHERE channel_id = 1`); err != nil {
 			t.Fatalf("initialize %d channel post summaries: %v", size, err)
+		}
+		var directTop int64
+		if err := store.reader.QueryRowContext(ctx, `
+			SELECT local_id FROM channel_messages
+			WHERE channel_id = 1 AND deleted = 0 AND local_id > 0
+			  AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros())
+			ORDER BY local_id DESC LIMIT 1
+		`).Scan(&directTop); err != nil {
+			t.Fatalf("read direct top message: %v", err)
+		}
+		if directTop != 1 {
+			t.Fatalf("direct top local ID = %d, want 1", directTop)
 		}
 		if _, err := store.ExecContext(ctx, `UPDATE channel_read_state SET read_max_id = ?1 WHERE channel_id = 1 AND user_id = 1`, size/2); err != nil {
 			t.Fatalf("advance read marker for %d posts: %v", size, err)
@@ -156,19 +206,30 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 		}
 	}
 
-	small := measure(100)
-	large := measure(10_000)
+	smallDeleted := measure(100, 0)
+	largeDeleted := measure(10_000, 0)
+	smallExpired := measure(100, 1)
+	largeExpired := measure(10_000, 1)
 	for _, query := range []string{
 		"ChannelDialogsForUser",
 		"PeerChannelDialogsForOwner",
 		"ChannelReadStateForViewer",
 		"UnreadCountForOwner",
 	} {
-		smallSteps := small[query]
-		largeSteps := large[query]
-		t.Logf("%s: 100 posts used %d VM steps; 10,000 posts used %d", query, smallSteps, largeSteps)
-		if largeSteps > smallSteps+500 {
-			t.Errorf("%s cost grew with history: 100 posts used %d VM steps, 10,000 posts used %d", query, smallSteps, largeSteps)
+		for _, pair := range []struct {
+			kind  string
+			small map[string]int
+			large map[string]int
+		}{
+			{kind: "deleted", small: smallDeleted, large: largeDeleted},
+			{kind: "expired", small: smallExpired, large: largeExpired},
+		} {
+			smallSteps := pair.small[query]
+			largeSteps := pair.large[query]
+			t.Logf("%s with %s trailing rows: 100 used %d VM steps; 10,000 used %d", query, pair.kind, smallSteps, largeSteps)
+			if largeSteps > smallSteps+500 {
+				t.Errorf("%s cost grew with %s history: 100 rows used %d VM steps, 10,000 rows used %d", query, pair.kind, smallSteps, largeSteps)
+			}
 		}
 	}
 }

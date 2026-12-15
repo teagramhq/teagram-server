@@ -106,6 +106,22 @@ func channelPostUnreadSummaryCount(
 	return totalLive - authorLive, nil
 }
 
+func channelPostUnreadSummaryCountForStore(
+	s *Store,
+	entitled, statusExists bool,
+	version int16,
+	ready bool,
+	totalLive, authorLive int64,
+) (int64, error) {
+	if !s.isSQLite() || ready || !entitled || !statusExists || version != 1 {
+		return channelPostUnreadSummaryCount(entitled, statusExists, version, ready, totalLive, authorLive)
+	}
+	if totalLive < authorLive {
+		return 0, fmt.Errorf("%w: author source count exceeds total", ErrChannelPostSummaryCorrupt)
+	}
+	return totalLive - authorLive, nil
+}
+
 func channelOwnerUnreadCount(row db.UnreadCountForOwnerRow) (int, error) {
 	if row.UnavailableChannelCount != 0 {
 		return 0, fmt.Errorf("%w: %d channel summaries unavailable", ErrChannelPostSummaryNotReady, row.UnavailableChannelCount)
@@ -207,7 +223,8 @@ func (s *Store) ChannelPostUnreadCount(ctx context.Context, channelID, viewerID,
 	if err != nil {
 		return 0, fmt.Errorf("count channel post unread suffix: %w", err)
 	}
-	unread, err := channelPostUnreadSummaryCount(
+	unread, err := channelPostUnreadSummaryCountForStore(
+		s,
 		row.Entitled,
 		row.StatusExists,
 		row.Version,
