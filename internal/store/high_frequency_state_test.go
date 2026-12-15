@@ -276,6 +276,12 @@ func TestSQLiteHighFrequencyStatusTimestampFollowsActorApplicationOrder(t *testi
 
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- s.SetUserStatus(ctx, user.ID, true) }()
+	releaseClockAndJoinFirst := func() {
+		releaseClock()
+		if err := <-firstDone; err != nil {
+			t.Errorf("first status update after releasing actor clock: %v", err)
+		}
+	}
 	select {
 	case <-firstClockEntered:
 	case <-time.After(time.Second):
@@ -291,8 +297,7 @@ func TestSQLiteHighFrequencyStatusTimestampFollowsActorApplicationOrder(t *testi
 	for len(s.highFrequencyState.requests) == 0 {
 		select {
 		case err := <-secondDone:
-			releaseClock()
-			<-firstDone
+			releaseClockAndJoinFirst()
 			t.Fatalf("second update completed before the first actor update: %v", err)
 		case <-queued.C:
 		case <-queueDeadline.C:
@@ -301,8 +306,7 @@ func TestSQLiteHighFrequencyStatusTimestampFollowsActorApplicationOrder(t *testi
 	}
 	select {
 	case err := <-secondDone:
-		releaseClock()
-		<-firstDone
+		releaseClockAndJoinFirst()
 		t.Fatalf("second update completed while the first actor update was blocked: %v", err)
 	default:
 	}
