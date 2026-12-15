@@ -49,26 +49,32 @@ a new username.
 
 ## Abuse limits and residual risk
 
-The production overlay enables `TG_PUBLIC_WEBSOCKET_LISTEN_ADDR` and sets
-`TG_CLIENT_ADDR_TRUST=socket`. The listener therefore uses the immediate
-socket peer for RPC and pre-auth per-network limits; it does not use
-`CF-Connecting-IP` or `X-Forwarded-For`. With the current Cloudflare Tunnel
-path, that peer is a `cloudflared` pod address, so callers behind the same
-connector peer share a network bucket. The NetworkPolicy allows port 2446 only
-from `cloudflared` pods; the Cloudflare zone, tunnel administrators, and cluster
-administrators remain trusted boundaries.
+The production overlay sets `TG_CLIENT_ADDR_TRUST=cf-connecting-ip` and trusts
+`CF-Connecting-IP` from socket peers in `10.42.0.0/16`, the K3s pod range. The
+public listener uses that header value as the client address for per-network
+limits. The NetworkPolicy admits port 2446 only from `cloudflared` pods; the
+Cloudflare zone, tunnel administrators, and cluster administrators remain
+trusted boundaries.
+
+The public key-exchange budget admits 20 exchanges per client network in a
+fixed one-hour window. Its key is an IPv4 `/32` or IPv6 `/64` derived from
+`CF-Connecting-IP`; a request refused by this per-network limit does not
+consume another count. Two users behind different home connections do not
+share a key-exchange budget when their forwarded addresses map to distinct
+bucket prefixes (different IPv4 `/32`s or IPv6 `/64`s). Different IPv6
+addresses within the same `/64`, and callers sharing one IPv4 egress address,
+share a budget.
 
 The default TCP listener and tailnet WebSocket listener continue to use their
 socket peers. Request headers cannot choose or merge their listener scope. A
 different deployment that trusts an L4 proxy must configure `proxy-v2` with its
 explicit balancer allowlist.
 
-The 20-per-hour `account.checkUsername` budget uses the observed socket peer
-for public WebSocket requests. Its key is the listener-scoped IPv4 `/32` or
-IPv6 `/64` bucket, shared across unauthenticated auth keys; invalid and
-reserved-name probes consume it because charging precedes validation. Under
-the current production trust mode this identifies the connector peer, not the
-end-user address. The four-to-one ratio against
+The 20-per-hour `account.checkUsername` budget uses the forwarded client
+address for public WebSocket requests. Its key is the listener-scoped IPv4
+`/32` or IPv6 `/64` bucket, shared across unauthenticated auth keys; invalid
+and reserved-name probes consume it because charging precedes validation. The
+four-to-one ratio against
 `auth.signUp` is correction headroom, not a measured anonymity threshold. The
 limit slows broad probing from one network, but a small targeted list fits
 within a window and multiple networks can multiply it. Deployments relying on
