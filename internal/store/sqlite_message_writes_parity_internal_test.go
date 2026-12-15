@@ -384,20 +384,59 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	if !reflect.DeepEqual(sqliteChannelEvents, postgresChannelEvents) {
 		t.Fatalf("SQLite channel events = %v, Postgres = %v", sqliteChannelEvents, postgresChannelEvents)
 	}
-	postgresMarker, err := messageWriteCount(ctx, postgres,
-		`SELECT count(*) FROM channel_post_markers WHERE channel_id = $1 AND user_id = $2`,
-		`SELECT count(*) FROM channel_post_markers WHERE channel_id = ?1 AND user_id = ?2`, postgresChannel, postgresOwner.ID)
+	postgresMarkers, err := readMessageWriteIntRows(ctx, postgres,
+		`SELECT marker.channel_id, marker.user_id,
+		        (EXTRACT(EPOCH FROM marker.last_post_at) * 1000000)::bigint,
+		        (EXTRACT(EPOCH FROM participant.last_post_at) * 1000000)::bigint
+		 FROM channel_post_markers AS marker
+		 JOIN channel_participants AS participant USING (channel_id, user_id)
+		 WHERE marker.channel_id = $1 AND marker.user_id = $2`,
+		`SELECT marker.channel_id, marker.user_id, marker.last_post_at, participant.last_post_at
+		 FROM channel_post_markers AS marker
+		 JOIN channel_participants AS participant USING (channel_id, user_id)
+		 WHERE marker.channel_id = ?1 AND marker.user_id = ?2`, 4, postgresChannel, postgresOwner.ID)
 	if err != nil {
-		t.Fatalf("read Postgres channel post marker: %v", err)
+		t.Fatalf("read Postgres channel post marker timestamps: %v", err)
 	}
-	sqliteMarker, err := messageWriteCount(ctx, sqliteStore,
-		`SELECT count(*) FROM channel_post_markers WHERE channel_id = $1 AND user_id = $2`,
-		`SELECT count(*) FROM channel_post_markers WHERE channel_id = ?1 AND user_id = ?2`, sqliteChannel, sqliteOwner.ID)
+	sqliteMarkers, err := readMessageWriteIntRows(ctx, sqliteStore,
+		`SELECT marker.channel_id, marker.user_id,
+		        (EXTRACT(EPOCH FROM marker.last_post_at) * 1000000)::bigint,
+		        (EXTRACT(EPOCH FROM participant.last_post_at) * 1000000)::bigint
+		 FROM channel_post_markers AS marker
+		 JOIN channel_participants AS participant USING (channel_id, user_id)
+		 WHERE marker.channel_id = $1 AND marker.user_id = $2`,
+		`SELECT marker.channel_id, marker.user_id, marker.last_post_at, participant.last_post_at
+		 FROM channel_post_markers AS marker
+		 JOIN channel_participants AS participant USING (channel_id, user_id)
+		 WHERE marker.channel_id = ?1 AND marker.user_id = ?2`, 4, sqliteChannel, sqliteOwner.ID)
 	if err != nil {
-		t.Fatalf("read SQLite channel post marker: %v", err)
+		t.Fatalf("read SQLite channel post marker timestamps: %v", err)
 	}
-	if postgresMarker != 1 || sqliteMarker != postgresMarker {
-		t.Fatalf("channel post marker count: SQLite=%d Postgres=%d, want 1", sqliteMarker, postgresMarker)
+	if len(postgresMarkers) != 1 || len(sqliteMarkers) != 1 {
+		t.Fatalf("channel post marker rows: SQLite=%v Postgres=%v, want one row each", sqliteMarkers, postgresMarkers)
+	}
+	for _, marker := range []struct {
+		name string
+		row  []int64
+	}{
+		{name: "Postgres", row: postgresMarkers[0]},
+		{name: "SQLite", row: sqliteMarkers[0]},
+	} {
+		if marker.row[2] <= 0 || marker.row[2] != marker.row[3] {
+			t.Errorf("%s channel post marker row = %v, want a positive timestamp matching participant last_post_at", marker.name, marker.row)
+		}
+	}
+	if sqliteMarkers[0][0] != postgresMarkers[0][0] || sqliteMarkers[0][1] != postgresMarkers[0][1] {
+		t.Fatalf("channel post marker identity: SQLite=%v Postgres=%v", sqliteMarkers[0][:2], postgresMarkers[0][:2])
+	}
+	markerTimeDelta := postgresMarkers[0][2] - sqliteMarkers[0][2]
+	if markerTimeDelta < 0 {
+		markerTimeDelta = -markerTimeDelta
+	}
+	const maxChannelMarkerClockSkewMicros int64 = 5_000_000
+	if markerTimeDelta > maxChannelMarkerClockSkewMicros {
+		t.Fatalf("channel post marker timestamps differ: SQLite=%v Postgres=%v, delta %d microseconds exceeds %d microseconds",
+			sqliteMarkers[0], postgresMarkers[0], markerTimeDelta, maxChannelMarkerClockSkewMicros)
 	}
 
 	upsertDialogs := func(s *Store, owner, peer User) error {
@@ -1000,20 +1039,4 @@ func readMessageWriteIntRows(ctx context.Context, s *Store, postgresSQL, sqliteS
 		return nil, err
 	}
 	return result, nil
-}
-
-func messageWriteCount(ctx context.Context, s *Store, postgresSQL, sqliteSQL string, args ...any) (int64, error) {
-	rows, err := messageWriteRows(ctx, s, postgresSQL, sqliteSQL, args...)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-	var count int64
-	if !rows.Next() {
-		return 0, rows.Err()
-	}
-	if err := rows.Scan(&count); err != nil {
-		return 0, err
-	}
-	return count, rows.Err()
 }
