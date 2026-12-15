@@ -624,8 +624,11 @@ func TestWebSocketDrainKeepsPendingReadPastItsDeadline(t *testing.T) {
 }
 
 type shutdownLookupAuthKeyStore struct {
-	key        crypto.AuthKey
-	lookups    atomic.Int32
+	key crypto.AuthKey
+	// armed makes the next lookup close blocked and wait on release. Tests arm
+	// it once the frame they want held is the one about to read its key, so the
+	// held lookup does not depend on how many reads the server makes per frame.
+	armed      atomic.Bool
 	blocked    chan struct{}
 	release    chan struct{}
 	releaseOne sync.Once
@@ -638,7 +641,7 @@ func (s *shutdownLookupAuthKeyStore) Get(_ context.Context, id [8]byte, _ time.D
 	if id != s.key.ID {
 		return crypto.AuthKey{}, 0, false, PendingLogin{}, false, nil
 	}
-	if s.lookups.Add(1) == 2 {
+	if s.armed.CompareAndSwap(true, false) {
 		close(s.blocked)
 		<-s.release
 	}
@@ -696,6 +699,18 @@ func TestWebSocketDrainDuringKeyLookupWaitsForQueuedPush(t *testing.T) {
 		keys.unblock()
 	}()
 
+	// Registration completes once the owner is set, which the online status
+	// callback follows. Waiting for it keeps the test from holding the writer
+	// lock while registration still needs it.
+	registered := make(chan struct{}, 1)
+	server.OnStatusChange(func(_ context.Context, userID int64, online bool) {
+		if userID == 7 && online {
+			select {
+			case registered <- struct{}{}:
+			default:
+			}
+		}
+	})
 	serveDone := make(chan error, 1)
 	go func() {
 		serveDone <- server.serveConnWithContexts(
@@ -714,19 +729,14 @@ func TestWebSocketDrainDuringKeyLookupWaitsForQueuedPush(t *testing.T) {
 		t.Fatalf("send initial WebSocket ping: %v", err)
 	}
 	assertShutdownInternalPong(t, ctx, pair.client, key, 1)
-	var connections []*Conn
-	registryTicker := time.NewTicker(time.Millisecond)
-	defer registryTicker.Stop()
-	for {
-		connections = server.Registry().Conns(7)
-		if len(connections) == 1 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("registered WebSocket connections = %d, want 1", len(connections))
-		case <-registryTicker.C:
-		}
+	select {
+	case <-registered:
+	case <-ctx.Done():
+		t.Fatal("WebSocket connection did not register for user 7")
+	}
+	connections := server.Registry().Conns(7)
+	if len(connections) != 1 {
+		t.Fatalf("registered WebSocket connections = %d, want 1", len(connections))
 	}
 	conn := connections[0]
 	conn.writeMu.Lock()
@@ -750,10 +760,13 @@ func TestWebSocketDrainDuringKeyLookupWaitsForQueuedPush(t *testing.T) {
 		}{pushed: pushed, err: err}
 	}()
 	waitShutdownChannel(t, queuedPong.ready, "WebSocket push queued behind the writer lock")
+	// Only the acknowledgement's lookup is held: the ping's lookups are all done
+	// once its registration has completed.
+	keys.armed.Store(true)
 	if err := pair.client.Send(ctx, &bin.Buffer{Buf: shutdownClientFrame(t, key, 42, 2<<32, &mt.MsgsAck{MsgIDs: []int64{1 << 32}})}); err != nil {
 		t.Fatalf("send acknowledgement entering auth-key lookup: %v", err)
 	}
-	waitShutdownChannel(t, keys.blocked, "second WebSocket auth-key lookup")
+	waitShutdownChannel(t, keys.blocked, "WebSocket auth-key lookup for the acknowledgement")
 
 	server.shutdown.beginDrain()
 	if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {

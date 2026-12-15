@@ -35,13 +35,21 @@ type statusKeyStore struct {
 	provisional bool
 	n           int
 	events      []statusEvent
+	// frame, when set, selects the user for the frame being served instead of
+	// the n-th lookup, so a frame's answer does not depend on how many reads the
+	// server makes for it.
+	frame *int
 }
 
 func (s *statusKeyStore) Save(context.Context, crypto.AuthKey) error { return nil }
 func (s *statusKeyStore) Touch(context.Context, [8]byte) error       { return nil }
 
 func (s *statusKeyStore) Get(context.Context, [8]byte, time.Duration) (crypto.AuthKey, int64, bool, mtproto.PendingLogin, bool, error) {
-	userID := s.users[min(s.n, len(s.users)-1)]
+	idx := s.n
+	if s.frame != nil {
+		idx = *s.frame
+	}
+	userID := s.users[min(idx, len(s.users)-1)]
 	s.n++
 	return s.key, userID, s.provisional, mtproto.PendingLogin{}, true, nil
 }
@@ -131,7 +139,9 @@ func TestServeConnStatusCallbackFiresOnBind(t *testing.T) {
 func TestServeConnStatusCallbackNoFireOnRebind(t *testing.T) {
 	t.Parallel()
 	key := rebindTestKey()
-	ks := &statusKeyStore{key: key, users: []int64{7, 9}}
+	// Frame 1 is bound to user 7; frames 2 and 3 are bound to user 9.
+	var served int
+	ks := &statusKeyStore{key: key, users: []int64{7, 9, 9}, frame: &served}
 	srv := mtproto.New(exchange.PrivateKey{}, 2, ks, nil, nil)
 	srv.OnStatusChange(ks.OnStatusChange)
 
@@ -147,7 +157,8 @@ func TestServeConnStatusCallbackNoFireOnRebind(t *testing.T) {
 		frames[i] = statusClientFrame(t, key, 42, int64(i+1)<<32, &mt.PingRequest{PingID: int64(i + 1)})
 	}
 
-	err := srv.ServeConn(context.Background(), &statusFrameConn{frames: frames})
+	conn := &statusFrameConn{frames: frames, before: func(n int) { served = n }}
+	err := srv.ServeConn(context.Background(), conn)
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("ServeConn = %v, want io.EOF", err)
 	}

@@ -19,6 +19,7 @@ type SessionRegistry struct {
 	layerCountsMu      sync.RWMutex
 	mu                 sync.Mutex
 	m                  map[int64][]*Conn
+	registering        map[registrationKey]*registrationWatch
 	limitedUserConns   map[int64]int
 	onStatusChange     func(context.Context, int64, bool)
 	statusChangeTails  map[int64]*StatusChange
@@ -301,11 +302,100 @@ func (r *SessionRegistry) AddWithStatus(userID int64, c *Conn) (bool, *StatusCha
 	return r.add(userID, c, true)
 }
 
+// registrationKey identifies one permanent auth key of one user. Evictions are
+// per key, so a registration is watched only for the key it is registering.
+type registrationKey struct {
+	userID    int64
+	authKeyID int64
+}
+
+// registrationWatch counts one key's sockets between reading the key and
+// entering the bucket, and records whether an eviction for that key landed
+// while any of them were watched.
+type registrationWatch struct {
+	pending int
+	evicted bool
+}
+
+// beginRegistration starts watching for evictions of authKeyID for userID. It
+// runs before the key is read for a registration, so an eviction that lands
+// after the read is still seen even though the socket is not in the bucket yet.
+func (r *SessionRegistry) beginRegistration(userID, authKeyID int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.registering == nil {
+		r.registering = make(map[registrationKey]*registrationWatch)
+	}
+	key := registrationKey{userID: userID, authKeyID: authKeyID}
+	w := r.registering[key]
+	if w == nil {
+		w = &registrationWatch{}
+		r.registering[key] = w
+	}
+	w.pending++
+}
+
+// endRegistration stops watching authKeyID for userID and reports whether an
+// eviction for it landed while the watch was open.
+func (r *SessionRegistry) endRegistration(userID, authKeyID int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.endRegistrationLocked(userID, authKeyID)
+}
+
+// endRegistrationLocked is endRegistration for a caller already holding mu.
+func (r *SessionRegistry) endRegistrationLocked(userID, authKeyID int64) bool {
+	key := registrationKey{userID: userID, authKeyID: authKeyID}
+	w := r.registering[key]
+	if w == nil {
+		return false
+	}
+	evicted := w.evicted
+	w.pending--
+	if w.pending == 0 {
+		delete(r.registering, key)
+	}
+	return evicted
+}
+
+// finishRegistration ends the watch on authKeyID for userID and admits c in one
+// critical section. An eviction that landed while the watch was open refuses c
+// before it enters the bucket, so a refused socket queues no presence change.
+// Otherwise c is admitted and its online transition is queued under the same lock.
+func (r *SessionRegistry) finishRegistration(userID, authKeyID int64, c *Conn) (admitted, evicted bool, change *StatusChange) {
+	r.layerCountsMu.Lock()
+	defer r.layerCountsMu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.endRegistrationLocked(userID, authKeyID) {
+		return false, true, nil
+	}
+	admitted, change = r.addLocked(userID, c, true)
+	return admitted, false, change
+}
+
+// NoteEviction records an eviction for authKeyID of userID. A socket being
+// registered for that key is refused: the eviction may have reached the registry
+// before the socket was in its bucket, where it could not close the socket.
+// Sockets registering other keys of the same user are unaffected.
+func (r *SessionRegistry) NoteEviction(userID, authKeyID int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if w := r.registering[registrationKey{userID: userID, authKeyID: authKeyID}]; w != nil {
+		w.evicted = true
+	}
+}
+
 func (r *SessionRegistry) add(userID int64, c *Conn, trackStatus bool) (bool, *StatusChange) {
 	r.layerCountsMu.Lock()
 	defer r.layerCountsMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.addLocked(userID, c, trackStatus)
+}
+
+// addLocked is add for a caller already holding layerCountsMu and mu.
+func (r *SessionRegistry) addLocked(userID int64, c *Conn, trackStatus bool) (bool, *StatusChange) {
 	if c.listenerPath != ListenerPathTailnet && r.limitedUserConns[userID] >= r.maxUserConns {
 		return false, nil
 	}

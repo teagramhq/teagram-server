@@ -248,8 +248,8 @@ func TestTemporaryKeyExchangeDoesNotCreatePermanentAuthKey(t *testing.T) {
 	})
 	select {
 	case req := <-requests:
-		if req.AuthKeyID != result.AuthKey.ID || req.UserID != 0 || !req.TemporaryAuthKey {
-			t.Fatalf("unbound temporary RPC identity = key %x user %d temporary %t, want temporary key %x with no user", req.AuthKeyID, req.UserID, req.TemporaryAuthKey, result.AuthKey.ID)
+		if req.AuthKeyID != result.AuthKey.ID || req.UserID != 0 || !req.Temporary() {
+			t.Fatalf("unbound temporary RPC identity = key %x user %d temporary %t, want temporary key %x with no user", req.AuthKeyID, req.UserID, req.Temporary(), result.AuthKey.ID)
 		}
 	case <-ctx.Done():
 		t.Fatal("unbound temporary RPC did not reach the handler")
@@ -291,8 +291,8 @@ func TestTemporaryKeyExchangeDoesNotCreatePermanentAuthKey(t *testing.T) {
 	})
 	select {
 	case req := <-requests:
-		if req.AuthKeyID != expiredUnboundResult.AuthKey.ID || req.UserID != 0 || !req.TemporaryAuthKey {
-			t.Fatalf("expiration-test unbound RPC identity = key %x user %d temporary %t, want temporary key %x with no user", req.AuthKeyID, req.UserID, req.TemporaryAuthKey, expiredUnboundResult.AuthKey.ID)
+		if req.AuthKeyID != expiredUnboundResult.AuthKey.ID || req.UserID != 0 || !req.Temporary() {
+			t.Fatalf("expiration-test unbound RPC identity = key %x user %d temporary %t, want temporary key %x with no user", req.AuthKeyID, req.UserID, req.Temporary(), expiredUnboundResult.AuthKey.ID)
 		}
 	case <-ctx.Done():
 		t.Fatal("expiration-test unbound temporary RPC did not reach the handler")
@@ -329,8 +329,8 @@ func TestTemporaryKeyExchangeDoesNotCreatePermanentAuthKey(t *testing.T) {
 	})
 	select {
 	case req := <-requests:
-		if req.AuthKeyID != permanentKey.ID || req.UserID != user.ID || !req.TemporaryAuthKey {
-			t.Fatalf("linked temporary RPC identity = key %x user %d temporary %t, want parent key %x user %d temporary", req.AuthKeyID, req.UserID, req.TemporaryAuthKey, permanentKey.ID, user.ID)
+		if req.AuthKeyID != permanentKey.ID || req.UserID != user.ID || !req.Temporary() {
+			t.Fatalf("linked temporary RPC identity = key %x user %d temporary %t, want parent key %x user %d temporary", req.AuthKeyID, req.UserID, req.Temporary(), permanentKey.ID, user.ID)
 		}
 	case <-ctx.Done():
 		t.Fatal("linked temporary RPC did not reach the handler")
@@ -358,8 +358,8 @@ func TestTemporaryKeyExchangeDoesNotCreatePermanentAuthKey(t *testing.T) {
 	})
 	select {
 	case req := <-requests:
-		if req.AuthKeyID != secondResult.AuthKey.ID || req.UserID != 0 || !req.TemporaryAuthKey {
-			t.Fatalf("second unbound temporary RPC identity = key %x user %d temporary %t, want temporary key %x with no user", req.AuthKeyID, req.UserID, req.TemporaryAuthKey, secondResult.AuthKey.ID)
+		if req.AuthKeyID != secondResult.AuthKey.ID || req.UserID != 0 || !req.Temporary() {
+			t.Fatalf("second unbound temporary RPC identity = key %x user %d temporary %t, want temporary key %x with no user", req.AuthKeyID, req.UserID, req.Temporary(), secondResult.AuthKey.ID)
 		}
 	case <-ctx.Done():
 		t.Fatal("second unbound temporary RPC did not reach the handler")
@@ -376,8 +376,8 @@ func TestTemporaryKeyExchangeDoesNotCreatePermanentAuthKey(t *testing.T) {
 	})
 	select {
 	case req := <-requests:
-		if req.AuthKeyID != permanentKey.ID || req.UserID != user.ID || !req.TemporaryAuthKey {
-			t.Fatalf("second linked temporary RPC identity = key %x user %d temporary %t, want parent key %x user %d temporary", req.AuthKeyID, req.UserID, req.TemporaryAuthKey, permanentKey.ID, user.ID)
+		if req.AuthKeyID != permanentKey.ID || req.UserID != user.ID || !req.Temporary() {
+			t.Fatalf("second linked temporary RPC identity = key %x user %d temporary %t, want parent key %x user %d temporary", req.AuthKeyID, req.UserID, req.Temporary(), permanentKey.ID, user.ID)
 		}
 	case <-ctx.Done():
 		t.Fatal("second linked temporary RPC did not reach the handler")

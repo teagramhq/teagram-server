@@ -121,15 +121,26 @@ func revokingReply(c *mtproto.Conn, req *mtproto.Request, call int) error {
 func TestResentRequestIsAnsweredFromFirstExecution(t *testing.T) {
 	t.Parallel()
 	key := rebindTestKey()
-	keys := &bindingKeyStore{key: key, users: []int64{7, 0}}
+	// The first frame runs while the key is bound to 7; its resend finds the
+	// key bound to nobody, after the revoking execution.
+	var served int
+	keys := &bindingKeyStore{key: key, users: []int64{7, 0}, frame: &served}
 	h := &countingHandler{reply: revokingReply}
 
 	const msgID = 1 << 32
 	request := &tg.AccountResetAuthorizationRequest{Hash: 1}
-	bodies := serveReplayFrames(t, keys, h, key,
-		clientFrame(t, key, 42, msgID, request),
-		clientFrame(t, key, 42, msgID, request),
-	)
+	srv := mtproto.New(exchange.PrivateKey{}, 2, keys, h, nil)
+	conn := &recordingFrameConn{
+		frames: [][]byte{
+			clientFrame(t, key, 42, msgID, request),
+			clientFrame(t, key, 42, msgID, request),
+		},
+		before: func(n int) { served = n },
+	}
+	if err := srv.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
+		t.Fatalf("ServeConn = %v, want io.EOF once the script is exhausted", err)
+	}
+	bodies := conn.replies(t, key)
 
 	if got := h.calls[msgID]; got != 1 {
 		t.Fatalf("handler ran %d times for one msg_id, want 1", got)

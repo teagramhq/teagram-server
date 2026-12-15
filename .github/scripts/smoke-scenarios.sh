@@ -6,6 +6,7 @@ SMOKE_SCENARIOS=(
   sticker-bundle-catalogue
   user-created-sticker-sets
   reset-authorizations
+  pfs-sign-in-send-receive
   authorization-device-metadata
   authorization-ttl
   last-seen-privacy

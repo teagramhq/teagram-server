@@ -4,7 +4,23 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/gotd/td/clock"
 )
+
+// SetClockForTest swaps the server's time source for conns accepted after the
+// call. Tests use it to move time past a temporary key's expiry while a socket
+// sits idle.
+func SetClockForTest(s *Server, c clock.Clock) {
+	s.clock = c
+}
+
+// SetTemporaryExpiryForTest marks c as bound to a temporary key that stops
+// answering at expiresAt, as setKeyWithIdentity does for a bound socket.
+func SetTemporaryExpiryForTest(c *Conn, expiresAt time.Time) {
+	c.temporaryKey.Store(true)
+	c.temporaryExpiresAt.Store(expiresAt.UnixNano())
+}
 
 // LockSessionRegistryForTest holds the registry lock until the returned
 // function is called.
@@ -41,7 +57,7 @@ func SeedRPCReplayRateLimitForTest(c *Conn, req *Request, retryAfter time.Durati
 		set[msgID] = struct{}{}
 	}
 	c.rpcReplay = rpcReplayCache{
-		authKey:                requestAuthKeyID(req),
+		authKey:                requestCipherKeyID(req),
 		session:                req.SessionID,
 		lowWater:               req.MsgID,
 		recentlyEvictedIDs:     ids,

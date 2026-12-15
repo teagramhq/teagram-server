@@ -14,6 +14,7 @@ WITH permanent AS (
            END AS pending_remaining_micros,
            u.login_mode,
            (up.user_id IS NOT NULL) AS has_password,
+           0 AS temporary_remaining_micros,
            0 AS temporary
     FROM auth_keys ak
     LEFT JOIN users u ON u.id = ak.user_id
@@ -34,6 +35,11 @@ WITH permanent AS (
            END AS pending_remaining_micros,
            u.login_mode,
            (up.user_id IS NOT NULL) AS has_password,
+           CASE
+               WHEN temp.expires_at - sqlite_now_unix_micros() > 0
+               THEN temp.expires_at - sqlite_now_unix_micros()
+               ELSE 0
+           END AS temporary_remaining_micros,
            1 AS temporary
     FROM temporary_auth_keys temp
     LEFT JOIN auth_keys perm ON perm.id = temp.permanent_auth_key_id
@@ -46,7 +52,8 @@ WITH permanent AS (
 SELECT resolved.key_id, resolved.key_value, resolved.authorization_id,
        resolved.user_id, resolved.pending_user_id, resolved.pending_started_at,
        resolved.pending_remaining_micros, resolved.login_mode,
-       resolved.has_password, resolved.temporary
+       resolved.has_password, resolved.temporary_remaining_micros,
+       resolved.temporary
 FROM (
     SELECT * FROM temporary
     UNION ALL

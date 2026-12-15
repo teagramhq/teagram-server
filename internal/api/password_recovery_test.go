@@ -132,6 +132,7 @@ func dispatchPasswordRecoveryError(t *testing.T, handler mtproto.Handler, userID
 	}
 	const msgID = int64(1 << 32)
 	err := handler.OnMessage(conn, &mtproto.Request{
+		KeyKind:   mtproto.AuthKeyPermanent,
 		AuthKeyID: key.ID, UserID: userID, MsgID: msgID, Buf: &body, Ctx: context.Background(),
 	})
 	if err != nil {

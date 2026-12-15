@@ -505,6 +505,7 @@ func dispatchStartup(t *testing.T, h mtproto.Handler, method startupMethod, user
 	}
 	const msgID = int64(1 << 32)
 	if err := h.OnMessage(conn, &mtproto.Request{
+		KeyKind:     mtproto.AuthKeyPermanent,
 		AuthKeyID:   key.ID,
 		UserID:      userID,
 		Provisional: provisional,
@@ -525,6 +526,7 @@ func dispatchStartupError(t *testing.T, h mtproto.Handler, method startupMethod,
 		t.Fatalf("encode %s request: %v", method.name, err)
 	}
 	return h.OnMessage(mtproto.NewTestConn(&startupDispatcherTransport{}, key), &mtproto.Request{
+		KeyKind:   mtproto.AuthKeyPermanent,
 		AuthKeyID: key.ID,
 		UserID:    userID,
 		MsgID:     int64(1 << 32),

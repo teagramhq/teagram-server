@@ -23,6 +23,7 @@ import (
 func provisionalBody(t *testing.T) *mtproto.Request {
 	t.Helper()
 	return &mtproto.Request{
+		KeyKind:     mtproto.AuthKeyPermanent,
 		Ctx:         context.Background(),
 		UserID:      1,
 		Provisional: true,
@@ -202,7 +203,7 @@ func helpCountriesListRequest(t *testing.T) *mtproto.Request {
 	if err := (&tg.HelpGetCountriesListRequest{LangCode: "", Hash: 0}).Encode(&buf); err != nil {
 		t.Fatalf("encode help.getCountriesList: %v", err)
 	}
-	return &mtproto.Request{Ctx: context.Background(), Buf: &buf}
+	return &mtproto.Request{KeyKind: mtproto.AuthKeyPermanent, Ctx: context.Background(), Buf: &buf}
 }
 
 // TestGatedFallbackSamplesTheLog covers the second cost of the burst on the

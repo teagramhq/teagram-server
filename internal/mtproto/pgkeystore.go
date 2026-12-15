@@ -54,6 +54,10 @@ func (p *pgAuthKeyStore) Get(ctx context.Context, id [8]byte, pendingLifetime ti
 }
 
 func (p *pgAuthKeyStore) Resolve(ctx context.Context, id [8]byte, pendingLifetime time.Duration) (AuthKeyResolution, bool, error) {
+	// The database reads the temporary key's remaining lifetime during the
+	// lookup, so anchor the expiry before it. Latency after that read then
+	// shortens the key's life instead of extending it past the stored expiry.
+	lookupStarted := time.Now()
 	row, ok, err := p.s.FrameAuthKeyByID(ctx, AuthKeyIDInt64(id), pendingLifetime)
 	if err != nil {
 		return AuthKeyResolution{}, false, err
@@ -71,6 +75,7 @@ func (p *pgAuthKeyStore) Resolve(ctx context.Context, id [8]byte, pendingLifetim
 	if row.Temporary {
 		return NewTemporaryAuthKeyResolution(
 			key, row.AuthorizationID, row.UserID, row.Provisional, pending,
+			lookupStarted.Add(row.TemporaryRemaining),
 		), true, nil
 	}
 	return NewPermanentAuthKeyResolution(key, row.UserID, row.Provisional, pending), true, nil

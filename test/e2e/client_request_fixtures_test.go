@@ -3,6 +3,7 @@ package e2e_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/crypto"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/tdp"
 	"github.com/gotd/td/telegram"
@@ -259,7 +262,8 @@ func redactClientNumber(fieldName string, value int64) bool {
 		return false
 	}
 	switch fieldName {
-	case "id", "api_id", "file_id", "photo_id", "chat_id", "channel_id", "user_id", "document_id", "access_hash", "random_id", "thumb_document_id":
+	case "id", "api_id", "file_id", "photo_id", "chat_id", "channel_id", "user_id", "document_id", "access_hash", "random_id", "thumb_document_id",
+		"perm_auth_key_id", "nonce", "expires_at":
 		return true
 	default:
 		return false
@@ -596,6 +600,7 @@ func TestSmokeClientRequestFixturesAreLayer233Shapes(t *testing.T) {
 	for _, name := range []string{
 		"layer-233/auth.sendCode.1",
 		"layer-233/auth.signIn.1",
+		"layer-233/auth.bindTempAuthKey.1",
 		"layer-233/messages_sendMessage.1",
 		"layer-233/messages_sendMessage.reply.1",
 		"layer-233/messages_getDialogs.1",
@@ -654,6 +659,51 @@ func newSmokePhoneClientWithRequests(
 
 const clientRequestFixturesTimeout = 3 * time.Minute
 
+// replayBindTempAuthKeyShape builds auth.bindTempAuthKey the way gotd's PFS bind
+// does (mtproto/bind.go) and matches its shape against the layer-233 fixture.
+// gotd sends the bind below the telegram middleware chain, so the recorder never
+// sees it on the wire; the live bind is covered by the PFS sign-in smoke test.
+func replayBindTempAuthKeyShape(t *testing.T, requests *clientRequestRecorder) {
+	t.Helper()
+	perm, temp := bindShapeAuthKey(t), bindShapeAuthKey(t)
+	nonce, err := crypto.RandInt64(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate bind nonce: %v", err)
+	}
+	inner := crypto.BindAuthKeyInner{
+		Nonce:         nonce,
+		TempAuthKeyID: temp.IntID(),
+		PermAuthKeyID: perm.IntID(),
+		TempSessionID: 0x5e6f,
+		ExpiresAt:     int(time.Now().Add(time.Hour).Unix()),
+	}
+	msgID := int64(proto.NewMessageID(time.Now(), proto.MessageFromClient))
+	encrypted, err := crypto.EncryptBindMessage(rand.Reader, perm, msgID, &inner)
+	if err != nil {
+		t.Fatalf("encrypt bind message: %v", err)
+	}
+	req := &tg.AuthBindTempAuthKeyRequest{
+		PermAuthKeyID:    perm.IntID(),
+		Nonce:            inner.Nonce,
+		ExpiresAt:        inner.ExpiresAt,
+		EncryptedMessage: encrypted,
+	}
+	shape, err := clientTLObjectShape(req)
+	requests.add(capturedClientRequest{method: req.TypeInfo().Name, shape: shape, err: err})
+	if err := requests.matchFixtureSince(0, filepath.Join("layer-233", "auth.bindTempAuthKey.1")); err != nil {
+		t.Fatalf("replay layer-233 bind fixture: %v", err)
+	}
+}
+
+func bindShapeAuthKey(t *testing.T) crypto.AuthKey {
+	t.Helper()
+	var raw crypto.Key
+	if _, err := rand.Read(raw[:]); err != nil {
+		t.Fatalf("generate auth key: %v", err)
+	}
+	return raw.WithID()
+}
+
 func testSmokeClientRequestFixtures(t *testing.T) {
 	t.Helper()
 	// This replay covers many RPCs; allow room for the parallel CI smoke load.
@@ -678,6 +728,7 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 			t.Fatalf("replay layer-233 login fixture %s: %v", fixtureName, err)
 		}
 	}
+	replayBindTempAuthKeyShape(t, creator.requests)
 	if err := fixtureClientCall(t, creator, "layer-229/ephemeral_getWelcomeMessages.1", func(ctx context.Context, api *tg.Client) error {
 		result, err := api.EphemeralGetWelcomeMessages(ctx, &tg.EphemeralGetWelcomeMessagesRequest{
 			Peer: peerUser(creator.id, member.id),

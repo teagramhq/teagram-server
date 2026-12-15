@@ -216,6 +216,7 @@ func TestLegacyInputReplyToDispatcherStoresReplyAndPushesHeader(t *testing.T) {
 	dispatcher := New(s, 2, &tg.Config{}, slog.New(slog.DiscardHandler), false, TestMaxFileBytes, blobs, TestMaxUserStorageBytes, h.peers, h.photos, config.RateLimitsConfig{}, config.RegistrationClosed)
 	declareLayerForTest(t, conn, 228)
 	if err := dispatcher.OnMessage(conn, &mtproto.Request{
+		KeyKind:   mtproto.AuthKeyPermanent,
 		AuthKeyID: key.ID, UserID: sender.ID, SessionID: 1, MsgID: 1 << 32, Buf: body, Ctx: ctx,
 	}); err != nil {
 		t.Fatalf("dispatch legacy reply: %v", err)
@@ -244,6 +245,7 @@ func TestLegacyInputReplyToDispatcherStoresReplyAndPushesHeader(t *testing.T) {
 	}
 	const historyRequestID = 1<<32 + 4
 	if err := dispatcher.OnMessage(conn, &mtproto.Request{
+		KeyKind:   mtproto.AuthKeyPermanent,
 		AuthKeyID: key.ID, UserID: sender.ID, SessionID: 1, MsgID: historyRequestID, Buf: &historyBody, Ctx: ctx,
 	}); err != nil {
 		t.Fatalf("dispatch messages.getHistory: %v", err)
@@ -348,7 +350,7 @@ func declareLayerForTest(t *testing.T, conn *mtproto.Conn, layer int) {
 		t.Fatalf("encode layer %d declaration: %v", layer, err)
 	}
 	setLayer := mtproto.UnpackInvoke(mtproto.HandlerFunc(func(*mtproto.Conn, *mtproto.Request) error { return nil }))
-	if err := setLayer.OnMessage(conn, &mtproto.Request{Buf: &body, Ctx: context.Background()}); err != nil {
+	if err := setLayer.OnMessage(conn, &mtproto.Request{KeyKind: mtproto.AuthKeyPermanent, Buf: &body, Ctx: context.Background()}); err != nil {
 		t.Fatalf("declare layer %d: %v", layer, err)
 	}
 	if got, known := conn.DeclaredLayer(); !known || got != int64(layer) {

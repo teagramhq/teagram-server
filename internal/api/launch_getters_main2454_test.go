@@ -99,6 +99,7 @@ func TestMAIN2454CollectibleEmojiStatusesDoNotChargeUnimplementedBudget(t *testi
 			t.Fatalf("encode unimplemented request %d: %v", i+1, err)
 		}
 		err := h.OnMessage(conn, &mtproto.Request{
+			KeyKind:   mtproto.AuthKeyPermanent,
 			AuthKeyID: key.ID,
 			UserID:    1,
 			MsgID:     firstMsgID + int64(i+1)*4,
@@ -121,6 +122,7 @@ func TestMAIN2454CollectibleEmojiStatusesDoNotChargeUnimplementedBudget(t *testi
 	}
 	const finalMsgID = firstMsgID + 256*4
 	if err := h.OnMessage(conn, &mtproto.Request{
+		KeyKind:   mtproto.AuthKeyPermanent,
 		AuthKeyID: key.ID,
 		UserID:    1,
 		MsgID:     finalMsgID,
@@ -160,6 +162,7 @@ func dispatchMAIN2454Body(t *testing.T, h mtproto.Handler, userID int64, request
 	conn := mtproto.NewTestConn(transport, key)
 	const msgID = int64(1 << 32)
 	if err := h.OnMessage(conn, &mtproto.Request{
+		KeyKind:   mtproto.AuthKeyPermanent,
 		AuthKeyID: key.ID,
 		UserID:    userID,
 		MsgID:     msgID,

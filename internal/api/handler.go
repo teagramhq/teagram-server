@@ -189,6 +189,8 @@ type handlers struct {
 	turnstileSignInEnabled bool
 	// Sign-up rejection records are sampled independently by fixed reason class.
 	signUpRejectionLogs signUpRejectionSampler
+	// Bind refusal records are sampled independently by fixed reason class.
+	bindRefusalLogs bindRefusalSampler
 	// dialogFilterSync coordinates connection-local folder recovery with the
 	// replica's committed owner marker.
 	dialogFilterSync *DialogFilterSync
@@ -496,6 +498,7 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 	register(d, tg.AccountUpdateUsernameRequestTypeID, h.handleUpdateUsername)
 	register(d, tg.AccountUpdateProfileRequestTypeID, h.handleUpdateProfile)
 	registerWithConn(d, tg.AuthCheckPasswordRequestTypeID, h.handleCheckPasswordWithConn)
+	registerWithConn(d, tg.AuthBindTempAuthKeyRequestTypeID, h.handleBindTempAuthKey)
 	register(d, tg.AuthRequestPasswordRecoveryRequestTypeID, h.handleRequestPasswordRecovery)
 	register(d, tg.AuthCheckRecoveryPasswordRequestTypeID, h.handleRecoveryCodeInvalid)
 	register(d, tg.AuthRecoverPasswordRequestTypeID, h.handleRecoveryCodeInvalid)
@@ -919,8 +922,11 @@ func (h *handlers) recordRateLimitDenial(surface string) {
 // provisionalAllowList holds the method IDs that a provisional session may call.
 // A provisional session is a username-mode account with no verifier: it can
 // read its dialogs and server configuration, set its password, check password
-// state, or log out.
+// state, or log out. auth.bindTempAuthKey passes the gate so its handler can
+// answer a second bind with TEMP_AUTH_KEY_ALREADY_BOUND; the handler itself
+// verifies the bind and grants nothing to a session it does not validate.
 var provisionalAllowList = map[uint32]bool{
+	tg.AuthBindTempAuthKeyRequestTypeID:           true,
 	tg.HelpGetConfigRequestTypeID:                 true,
 	tg.HelpGetAppConfigRequestTypeID:              true,
 	tg.HelpGetNearestDCRequestTypeID:              true,

@@ -28,13 +28,21 @@ type bindingKeyStore struct {
 	// exists but is bound to nobody. The last entry repeats if lookups outrun it.
 	users []int64
 	n     int
+	// frame, when set, selects the entry for the frame being served instead of
+	// the n-th lookup, so a frame's answer does not depend on how many reads the
+	// server makes for it.
+	frame *int
 }
 
 func (s *bindingKeyStore) Save(context.Context, crypto.AuthKey) error { return nil }
 func (s *bindingKeyStore) Touch(context.Context, [8]byte) error       { return nil }
 
 func (s *bindingKeyStore) Get(context.Context, [8]byte, time.Duration) (crypto.AuthKey, int64, bool, mtproto.PendingLogin, bool, error) {
-	userID := s.users[min(s.n, len(s.users)-1)]
+	idx := s.n
+	if s.frame != nil {
+		idx = *s.frame
+	}
+	userID := s.users[min(idx, len(s.users)-1)]
 	s.n++
 	return s.key, userID, false, mtproto.PendingLogin{}, true, nil
 }
@@ -108,18 +116,18 @@ func TestServeConnResyncsRegistryWithKeyBinding(t *testing.T) {
 	}{
 		{
 			name:  "first login registers once the key binds",
-			users: []int64{0, 7},
-			want:  [][]int64{{}, {}, {7}},
+			users: []int64{0, 7, 7},
+			want:  [][]int64{{}, {}, {7}, {7}},
 		},
 		{
 			name:  "rebind moves the conn to the new user",
-			users: []int64{7, 9},
-			want:  [][]int64{{}, {7}, {9}},
+			users: []int64{7, 7, 9},
+			want:  [][]int64{{}, {7}, {9}, {9}},
 		},
 		{
 			name:  "unbind leaves the conn in no bucket",
-			users: []int64{7, 0},
-			want:  [][]int64{{}, {7}, {}},
+			users: []int64{7, 7, 0},
+			want:  [][]int64{{}, {7}, {}, {}},
 		},
 		{
 			name:  "an unchanged binding does not register twice",
@@ -223,7 +231,7 @@ func (s *unboundTemporaryTouchStore) Resolve(_ context.Context, id [8]byte, _ ti
 	if id != s.key.ID {
 		return mtproto.AuthKeyResolution{}, false, nil
 	}
-	return mtproto.NewTemporaryAuthKeyResolution(s.key, s.key.IntID(), 0, false, mtproto.PendingLogin{}), true, nil
+	return mtproto.NewTemporaryAuthKeyResolution(s.key, s.key.IntID(), 0, false, mtproto.PendingLogin{}, time.Time{}), true, nil
 }
 func (s *unboundTemporaryTouchStore) Touch(context.Context, [8]byte) error {
 	s.touches++

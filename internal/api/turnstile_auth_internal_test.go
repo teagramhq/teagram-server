@@ -272,7 +272,7 @@ func turnstileAuthRequest(t *testing.T, request bin.Encoder, token string) *mtpr
 	if err := request.Encode(&buf); err != nil {
 		t.Fatalf("encode auth request: %v", err)
 	}
-	return &mtproto.Request{Ctx: context.Background(), Buf: &buf, ReCaptchaToken: token}
+	return &mtproto.Request{KeyKind: mtproto.AuthKeyPermanent, Ctx: context.Background(), Buf: &buf, ReCaptchaToken: token}
 }
 
 func assertSigninTurnstileRequired(t *testing.T, err error) {

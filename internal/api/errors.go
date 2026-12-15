@@ -47,8 +47,15 @@ var (
 	// client already backs off on, and it says what is true: the condition
 	// clears on its own as the window rolls. It replaces errMethodNotImpl only
 	// past the budget, never inside it.
-	errMethodNotImplFlood      = rpcErr(420, "FLOOD_WAIT_30")
-	errAuthKeyUnreg            = rpcErr(401, "AUTH_KEY_UNREGISTERED")
+	errMethodNotImplFlood = rpcErr(420, "FLOOD_WAIT_30")
+	errAuthKeyUnreg       = rpcErr(401, "AUTH_KEY_UNREGISTERED")
+	// errEncryptedMessageInvalid answers every failed check on
+	// auth.bindTempAuthKey alike, so a caller learns nothing about which field
+	// was wrong.
+	errEncryptedMessageInvalid = rpcErr(400, "ENCRYPTED_MESSAGE_INVALID")
+	// errTempAuthKeyAlreadyBound rejects a second bind of a temporary key that
+	// already has a permanent key. A bound key never rebinds.
+	errTempAuthKeyAlreadyBound = rpcErr(400, "TEMP_AUTH_KEY_ALREADY_BOUND")
 	errAuthKeyPermEmpty        = rpcErr(401, "AUTH_KEY_PERM_EMPTY")
 	errAuthorizationTTLInvalid = rpcErr(400, "TTL_DAYS_INVALID")
 	// errInputPeersEmpty rejects messages.getPeerDialogs without any peers.

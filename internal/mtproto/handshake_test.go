@@ -36,7 +36,8 @@ func (s *revokedKeyStore) Get(context.Context, [8]byte, time.Duration) (crypto.A
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.gets++
-	if s.gets > 1 {
+	// Lookup 1 is the ping's, lookup 2 re-reads the key to register the socket.
+	if s.gets > 2 {
 		return crypto.AuthKey{}, 0, false, mtproto.PendingLogin{}, false, nil
 	}
 	return s.key, s.userID, false, mtproto.PendingLogin{}, true, nil
@@ -120,8 +121,11 @@ func TestHandshakeFrameDropsRegistration(t *testing.T) {
 		}
 	}
 
-	if got := store.lookups(); got != 1 {
-		t.Fatalf("keys.Get called %d times, want 1: the handshake path does not re-validate the key (the re-read is gated on userID==0, so a signed-in session only calls once), which is why the conn must be dropped rather than re-checked", got)
+	// Two reads, both from the ping: its own lookup and the re-read that confirms
+	// its registration. The renegotiations make none, so the conn is dropped
+	// rather than re-checked.
+	if got := store.lookups(); got != 2 {
+		t.Fatalf("keys.Get called %d times, want 2 (the ping's lookup and its registration re-read); renegotiation must not read the key", got)
 	}
 	// Leaving the bucket is not enough on its own: a delivery holding the conn
 	// from an earlier snapshot must find it disowned too.

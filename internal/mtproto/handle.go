@@ -334,14 +334,22 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	// Buffer now holds the plaintext message body.
 	b.ResetTo(msg.Data())
 	c.prefetchPeerFrame()
+	keyKind := AuthKeyPermanent
+	if c.temporaryKey.Load() {
+		keyKind = AuthKeyTemporaryUnbound
+		if c.AuthKeyID() != c.CipherAuthKeyID() {
+			keyKind = AuthKeyTemporaryBound
+		}
+	}
 	req := &Request{
 		AuthKeyID:             authKeyIDFromInt64(c.AuthKeyID()),
 		UserID:                userID,
 		Provisional:           provisional,
-		TemporaryAuthKey:      c.temporaryKey.Load(),
+		KeyKind:               keyKind,
 		ClientAddr:            clientAddr,
 		RateLimitListener:     slot.rateLimitListener(),
 		conn:                  c,
+		cipherAuthKeyID:       c.CipherAuthKeyID(),
 		ClientAddrFromProxyV2: s.proxyV2 != nil,
 		SessionID:             msg.SessionID,
 		MsgID:                 msg.MessageID,
@@ -542,6 +550,12 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 			c.queueAckRecords(containerAcks(&container)...)
 		}
 		for i := range container.Messages {
+			// An earlier entry may have committed a temporary key's bind. Later
+			// entries run as the permanent key it bound, not as the unbound key
+			// the container arrived on.
+			if err := s.adoptCommittedBinding(c, admission, req); err != nil {
+				return err
+			}
 			m := container.Messages[i]
 			child := &Request{
 				AuthKeyID:             req.AuthKeyID,
@@ -550,9 +564,11 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				ClientAddr:            req.ClientAddr,
 				RateLimitListener:     req.RateLimitListener,
 				conn:                  req.conn,
+				cipherAuthKeyID:       req.cipherAuthKeyID,
 				ClientAddrFromProxyV2: req.ClientAddrFromProxyV2,
 				ReCaptchaToken:        req.ReCaptchaToken,
 				AuthorizationMetadata: req.AuthorizationMetadata,
+				KeyKind:               req.KeyKind,
 				SessionID:             req.SessionID,
 				MsgID:                 m.ID,
 				ReceivedAt:            req.ReceivedAt,
@@ -645,5 +661,43 @@ func (s *Server) dispatchRPC(c *Conn, req *Request, handler Handler) error {
 		}
 		return markRequestFailureCause(requestFailureHandlerError, err)
 	}
+	return nil
+}
+
+// adoptCommittedBinding gives req and its connection the permanent identity of
+// a temporary key that an earlier entry of the same frame bound. The frame's
+// post-dispatch refresh runs only after the whole frame, so without this a
+// container's later entries keep the unbound identity they were built with.
+// The limits a frame on that permanent key meets are applied first, and a
+// refusal is returned as the error that ends the connection. Only a frame on an
+// unbound temporary key is considered. The key is read once per recorded bind, on the container's
+// admission deadline, so a key that no longer resolves is not read again for
+// the entries after it.
+func (s *Server) adoptCommittedBinding(c *Conn, admission *rpcAdmission, req *Request) error {
+	if c == nil || !c.authorizationBindingRecorded || req.KeyKind != AuthKeyTemporaryUnbound {
+		return nil
+	}
+	if err := c.concurrentRPCs.wait(); err != nil {
+		return err
+	}
+	resolved, ok, err := resolveAuthKey(admission.ctx, s.keys, authKeyIDFromInt64(c.CipherAuthKeyID()), s.pendingLoginLifetime)
+	if err != nil {
+		return errors.Join(errAuthKeyLookupFailure, errors.Join(errors.New("get auth key"), err))
+	}
+	if !ok || !resolved.temporary || resolved.AuthorizationKeyID() == resolved.key.ID {
+		c.authorizationBindingRecorded = false
+		return nil
+	}
+	if c.bindAdmission != nil {
+		if err := c.bindAdmission(admission.ctx, resolved); err != nil {
+			return err
+		}
+	}
+	c.setKeyWithIdentity(resolved)
+	c.observeAuthorizationOwner(resolved.userID)
+	req.UserID = resolved.userID
+	req.Provisional = resolved.provisional
+	req.AuthKeyID = resolved.AuthorizationKeyID()
+	req.KeyKind = AuthKeyTemporaryBound
 	return nil
 }

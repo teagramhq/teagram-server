@@ -52,6 +52,10 @@ import (
 )
 
 func TestSmoke(t *testing.T) {
+	t.Run("pfs-sign-in-send-receive", func(t *testing.T) {
+		t.Parallel()
+		testSmokePFSSignInSendReceive(t)
+	})
 	t.Run("bot-api-get-me", func(t *testing.T) {
 		t.Parallel()
 		testSmokeBotAPIGetMe(t)

@@ -20,7 +20,10 @@ func TestProvisionalAllowListContainsExpectedMethods(t *testing.T) {
 	// session is permitted to call. The help and langpack methods cover gotd's
 	// connection setup and language discovery before the user finishes
 	// registration.
+	// auth.bindTempAuthKey reaches its handler, which binds only the temporary key
+	// the frame arrived on, so a second bind answers TEMP_AUTH_KEY_ALREADY_BOUND.
 	want := map[uint32]bool{
+		tg.AuthBindTempAuthKeyRequestTypeID:           true,
 		tg.HelpGetConfigRequestTypeID:                 true,
 		tg.HelpGetAppConfigRequestTypeID:              true,
 		tg.HelpGetNearestDCRequestTypeID:              true,

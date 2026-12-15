@@ -332,6 +332,7 @@ func dispatchSettingsWithContextAndAddr(t *testing.T, h mtproto.Handler, method 
 	}
 	const msgID = int64(1 << 32)
 	if err := h.OnMessage(conn, &mtproto.Request{
+		KeyKind:     mtproto.AuthKeyPermanent,
 		AuthKeyID:   key.ID,
 		UserID:      userID,
 		Provisional: provisional,

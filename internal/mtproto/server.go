@@ -76,6 +76,8 @@ const (
 
 var (
 	errAuthKeyLookupFailure      = errors.New("auth key lookup failed")
+	errRegistrationRevoked       = errors.New("auth key revoked before the socket was registered")
+	errBindingMoved              = errors.New("auth key binding moved before the socket was registered")
 	errAuthKeyPersistenceFailure = errors.New("auth key persistence failed")
 	errAuthKeyExchangeFailure    = errors.New("auth key exchange failed")
 	errRequestHandlingFailure    = errors.New("request handling failed")
@@ -1574,55 +1576,99 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	// under any counter lock the sampler would have — there is none.
 	defer conn.FlushUnimplementedLog()
 	b := new(bin.Buffer)
-	var lastTouch time.Time
+	var lastTouch touchState
 	var exchangeAttempts int
 	// registeredUser is the userID this conn is currently registered under
-	// (0 = none). bind moves the conn to userID and is the only thing that
-	// writes it, so every path that changes or drops the binding — rebind,
-	// unbind, renegotiation, loop exit — goes through one definition.
+	// (0 = none). rebind and unbind are the only things that write it, so every
+	// path that changes or drops the binding (rebind, unbind, renegotiation,
+	// loop exit) goes through one of them.
 	//
-	// Ownership is handed over before the registry buckets change: Conns gives
+	// Ownership is dropped before the registry buckets change: Conns gives
 	// delivery a snapshot and the update batch is built from the database before
 	// anything is written, so a delivery for the previous user can already be in
 	// flight. setOwner waits for that write to finish and makes every later one
 	// fail its ownership check; moving the conn between buckets alone would not
 	// stop it. setOwner also clears the push watermark, since the previous
-	// owner's pts means nothing in the new owner's space.
-	// It reports whether the conn is bound: only a registration refused by the
-	// per-user connection cap fails, and unbinding always succeeds.
+	// owner's pts means nothing in the new owner's space. A new owner is taken
+	// only after the registration has cleared the revocation watch.
 	var registeredUser int64
-	bind := func(userID int64) bool {
-		if userID == registeredUser {
-			return true
-		}
-		conn.setOwner(userID)
+	// registeredAuthKey is the permanent key the registration was admitted for.
+	// Eviction and revocation are checked per key, so a switch to a temporary
+	// key bound to another key of the same user must be admitted again.
+	var registeredAuthKey int64
+	// unbind disowns the conn and removes it from its user's bucket.
+	unbind := func() {
+		conn.setOwner(0)
 		if registeredUser != 0 {
 			if last, change := s.registry.RemoveWithStatus(registeredUser, conn); last {
 				s.registry.NotifyStatusChange(requestCtx, change)
 			}
 			registeredUser = 0
 		}
-		// Register once the auth key resolves to a bound user (post-login,
-		// reconnect or rebind); the conn's session is established so pushes can
-		// write.
-		if userID != 0 {
-			added, change := s.registry.AddWithStatus(userID, conn)
-			if !added {
-				// The user already holds the maximum number of sockets here.
-				// Disowned so nothing is written to it, and reported so the
-				// caller closes it rather than serving a socket the user's
-				// updates will never reach.
-				conn.setOwner(0)
-				return false
-			}
-			s.registry.NotifyStatusChange(requestCtx, change)
-			registeredUser = userID
+		registeredAuthKey = 0
+	}
+	// rebind registers the conn under userID and reports whether it is bound.
+	// admit reads the key before the conn enters the bucket. A revocation that
+	// commits after that read notifies this replica, and the notification is
+	// either seen by the watch, which refuses the registration, or finds the conn
+	// in the bucket and closes it. The owner is taken only after the watch clears,
+	// so no push reaches a socket whose key was revoked meanwhile. A switch to
+	// another key of the same user keeps the socket in its bucket: the slot and
+	// the presence it carries are not released, and only the key is revalidated.
+	rebind := func(userID, authKeyID int64, admit func() error) (bool, error) {
+		if userID == registeredUser && (userID == 0 || authKeyID == registeredAuthKey) {
+			return true, nil
 		}
-		return true
+		if userID != 0 && userID == registeredUser {
+			// Same user, another key: the socket keeps its slot, so the user's
+			// presence does not flap and no other socket can take the slot while the
+			// new key is revalidated. Pushes stop until the new key is confirmed.
+			conn.setOwner(0)
+			s.registry.beginRegistration(userID, authKeyID)
+			if err := admit(); err != nil {
+				s.registry.endRegistration(userID, authKeyID)
+				unbind()
+				return false, err
+			}
+			if s.registry.endRegistration(userID, authKeyID) {
+				// Evicted while switching: the socket leaves, and its offline
+				// transition is real because it was online.
+				unbind()
+				return false, errRegistrationRevoked
+			}
+			registeredAuthKey = authKeyID
+			conn.setOwner(userID)
+			return true, nil
+		}
+		unbind()
+		if userID == 0 {
+			return true, nil
+		}
+		s.registry.beginRegistration(userID, authKeyID)
+		if err := admit(); err != nil {
+			s.registry.endRegistration(userID, authKeyID)
+			return false, err
+		}
+		added, evicted, change := s.registry.finishRegistration(userID, authKeyID, conn)
+		if evicted {
+			// Refused before it entered the bucket, so it owes no presence change.
+			return false, errRegistrationRevoked
+		}
+		if !added {
+			// The user already holds the maximum number of sockets here. The conn
+			// stays disowned and the caller closes it, rather than serving a socket
+			// the user's updates will never reach.
+			return false, nil
+		}
+		registeredUser = userID
+		registeredAuthKey = authKeyID
+		conn.setOwner(userID)
+		s.registry.NotifyStatusChange(requestCtx, change)
+		return true, nil
 	}
 	// The registry only holds live sockets, and a delivery already holding this
 	// conn in a snapshot writes nothing to it on the way out.
-	defer bind(0)
+	defer unbind()
 	// Where the pre-auth slot ends, this begins: the connection is out from
 	// under the bounds on anonymous sockets the moment it proves a key, and
 	// under the per-user cap only once someone signs in on that key. The hold is
@@ -1660,14 +1706,15 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	}
 	firstFrame := true
 	var pendingLoginTimer *time.Timer
-	observePendingLogin := func(startedAt time.Time, remaining time.Duration) (bool, error) {
+	observePendingLogin := func(ctx context.Context, startedAt time.Time, remaining time.Duration) (bool, error) {
 		if !pendingLoginObserved {
-			pendingLoginObserved = true
-			acquired, err := pending.acquire(requestCtx)
+			acquired, err := pending.acquire(ctx)
 			if err != nil {
 				return false, err
 			}
 			if !acquired {
+				// Not marked observed: a denied connection must not pass the
+				// next frame's check as if it held the lease.
 				if dropped, ok := s.pendingLoginCapLog.allow(time.Now(), preAuthLogInterval); ok {
 					attrs := connectionIDLogAttrs(closeDiagnostics)
 					attrs = append(attrs, "cap", s.pendingLogins.max, "suppressed", dropped)
@@ -1675,12 +1722,13 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				}
 				return false, nil
 			}
+			pendingLoginObserved = true
 		}
 		if pendingLoginStartSet && pendingLoginStart.Equal(startedAt) {
 			return true, nil
 		}
 		if pendingLoginStartSet {
-			if err := pending.renew(requestCtx); err != nil {
+			if err := pending.renew(ctx); err != nil {
 				return false, err
 			}
 		}
@@ -1712,6 +1760,29 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		}
 		return true, nil
 	}
+	// A container entry that binds this key continues as the permanent key. Its
+	// connection cap and pending-login lease are charged here, before the next
+	// entry dispatches, as a frame on that key would charge them. The lease
+	// calls run under the container's RPC deadline, so a stalled lease store
+	// cannot hold the container past it.
+	conn.bindAdmission = func(admissionCtx context.Context, resolved AuthKeyResolution) error {
+		if !hold.charge(resolved.AuthorizationKeyID(), resolved.userID) {
+			return errUnboundKeyCap
+		}
+		if resolved.pending.UserID == 0 {
+			return nil
+		}
+		failureStage = "maintain_pending_login_lease"
+		admitted, err := observePendingLogin(admissionCtx, resolved.pending.StartedAt, resolved.pending.Remaining)
+		if err != nil {
+			s.logPendingLoginLeaseFailure(err, closeDiagnostics.transport)
+			return errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))
+		}
+		if !admitted {
+			return errBindAdmissionRefused
+		}
+		return nil
+	}
 	defer func() {
 		if pendingLoginTimer != nil {
 			pendingLoginTimer.Stop()
@@ -1729,7 +1800,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			}
 			<-pushesDone
 		}
-		bind(0)
+		unbind()
 		s.shutdown.waitForRetirement(conn.transportClosed.Load())
 	}
 	for {
@@ -1812,7 +1883,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			// Before runExchange, not after: gotd applies its own 60s
 			// DefaultTimeout per handshake read, wider than the frame deadline.
 			closeDiagnostics.observeExchangeStage(exchangeStageReadReqPQ, time.Now())
-			bind(0)
+			unbind()
 			exchangeTransport := tconn
 			if peerReader != nil {
 				exchangeTransport = peerQueueConn{Conn: tconn, reader: peerReader}
@@ -1861,7 +1932,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				return nil
 			}
 			if closeAfterNotFound {
-				bind(0)
+				unbind()
 			}
 			failureStage = "write_auth_key_not_found"
 			if err := s.sendProtoError(requestCtx, tconn, codec.CodeAuthKeyNotFound); err != nil {
@@ -1896,16 +1967,16 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		conn.observeAuthorizationOwner(userID)
 		// Stop delivering updates under the old identity before dispatching a
 		// frame whose key now resolves to a different user (including no user).
-		// The post-dispatch bind below registers the newly resolved identity.
-		if registeredUser != userID && !bind(0) {
-			return nil
+		// The post-dispatch rebind below registers the newly resolved identity.
+		if registeredUser != userID {
+			unbind()
 		}
 		// A pending auth key can arrive on any replica after a reconnect. Charge
 		// this socket against the shared pending-login cap and arm its
 		// database-started lease before dispatching the first request.
 		if pendingLogin.UserID != 0 {
 			failureStage = "maintain_pending_login_lease"
-			admitted, err := observePendingLogin(pendingLogin.StartedAt, pendingLogin.Remaining)
+			admitted, err := observePendingLogin(requestCtx, pendingLogin.StartedAt, pendingLogin.Remaining)
 			if err != nil {
 				s.logPendingLoginLeaseFailure(err, closeDiagnostics.transport)
 				return errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))
@@ -1951,6 +2022,10 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				}
 				return nil
 			}
+			if errors.Is(err, errBindAdmissionRefused) {
+				// The pending-login cap was logged when it refused the lease.
+				return nil
+			}
 			return errors.Join(errRequestHandlingFailure, err)
 		}
 		closeDiagnostics.observeAuthenticatedFrame(conn.authKey.ID, conn.sessionID)
@@ -1961,7 +2036,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// moves forward.
 		if conn.PendingLogin() {
 			failureStage = "maintain_pending_login_lease"
-			admitted, err := observePendingLogin(conn.pendingLoginSince(), conn.pendingLoginRemaining())
+			admitted, err := observePendingLogin(requestCtx, conn.pendingLoginSince(), conn.pendingLoginRemaining())
 			if err != nil {
 				s.logPendingLoginLeaseFailure(err, closeDiagnostics.transport)
 				return errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))
@@ -1977,11 +2052,15 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// an already-held slot after reading the database's current binding.
 		//
 		// Read the binding after dispatch only if a handler recorded a committed
-		// binding on an unbound session that has not already proven signed-in.
-		// This also handles containers whose later entries may return the key to
-		// an unbound pending-user state before the frame finishes.
+		// binding on a frame whose key was unbound before dispatch. A socket that
+		// has signed in before still reads it: a fresh key may bind on it, and its
+		// registration must follow that bind. This also handles containers whose
+		// later entries may return the key to an unbound pending-user state before
+		// the frame finishes.
 		var chargeUser = userID
-		if userID == 0 && !hold.signedIn && conn.authorizationBindingRecorded {
+		// bindUser is the user the socket is registered under after this frame.
+		var bindUser = userID
+		if userID == 0 && conn.authorizationBindingRecorded {
 			var ok bool
 			var err error
 			failureStage = "refresh_auth_key"
@@ -1993,9 +2072,40 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				// Key was revoked between dispatch and re-read; fall back to the
 				// pre-dispatch binding for the charge. The frame already decrypted
 				// under this key, so the connection is valid for this frame.
+				s.log.Info("bound temporary key vanished before refresh", "auth_key_id", hex.EncodeToString(authKeyID[:]))
 				chargeUser = userID
 			} else {
 				chargeUser = updated.userID
+				if updated.temporary && updated.AuthorizationKeyID() != updated.key.ID {
+					// A temporary key bound in this frame now answers for its
+					// permanent key. Adopt that identity in this frame, so the
+					// socket's pre-auth hold is charged to the permanent key even
+					// before anyone signs in on it, and once it has a user the socket
+					// is registered under that user and evictable by the permanent
+					// key's logout, before its next frame.
+					failureStage = "adopt_temporary_binding"
+					if err := conn.concurrentRPCs.wait(); err != nil {
+						return err
+					}
+					conn.setKeyWithIdentity(updated)
+					conn.observeAuthorizationOwner(updated.userID)
+					// The permanent key may already await its password. The bound socket
+					// then holds that login's slot and lease from this frame on, as a
+					// socket that arrived on the key does.
+					if updated.pending.UserID != 0 {
+						failureStage = "maintain_pending_login_lease"
+						admitted, err := observePendingLogin(requestCtx, updated.pending.StartedAt, updated.pending.Remaining)
+						if err != nil {
+							s.logPendingLoginLeaseFailure(err, closeDiagnostics.transport)
+							return errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))
+						}
+						if !admitted {
+							return nil
+						}
+					}
+					authorizationKeyID = updated.AuthorizationKeyID()
+					bindUser = updated.userID
+				}
 			}
 		}
 		if !hold.charge(authorizationKeyID, chargeUser) {
@@ -2020,7 +2130,37 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// ponytail: resyncs on the conn's next frame, since the rebind lands
 		// inside the rpcHandle above, so a socket keeps the previous user until
 		// its next frame of any kind or the read timeout, whichever comes first.
-		if !bind(userID) {
+		failureStage = "read_registration_auth_key"
+		registered, err := rebind(bindUser, AuthKeyIDInt64(authorizationKeyID), func() error {
+			current, ok, err := resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)
+			if err != nil {
+				return errors.Join(errors.New("read auth key for registration"), err)
+			}
+			if !ok {
+				return errRegistrationRevoked
+			}
+			if current.userID != bindUser || current.AuthorizationKeyID() != authorizationKeyID {
+				return errBindingMoved
+			}
+			return nil
+		})
+		switch {
+		case errors.Is(err, errRegistrationRevoked):
+			// Revoked after this frame's lookup and before the socket was
+			// registered. The frame was answered; the socket is already out of the
+			// registry and closes now, so the client re-keys.
+			attrs := connectionIDLogAttrs(closeDiagnostics)
+			s.log.Info("connection closed: key revoked before registration", attrs...)
+			return nil
+		case errors.Is(err, errBindingMoved):
+			// The key moved to another binding after this frame's lookup. The
+			// socket stays open unregistered, and its next frame resolves the new
+			// binding and registers it, as after any rebind.
+			attrs := connectionIDLogAttrs(closeDiagnostics)
+			s.log.Info("connection kept unregistered: auth key binding moved before registration", attrs...)
+		case err != nil:
+			return errors.Join(errAuthKeyLookupFailure, err)
+		case !registered:
 			// Past the per-user connection cap. The frame just handled was
 			// answered normally; the socket then closes on the way out, so a
 			// client that keeps opening sockets is refused the new one instead
@@ -2042,22 +2182,46 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		}
 		// Unlinked temporary keys have no permanent auth_keys row to touch.
 		if !resolved.temporary || authorizationKeyID != key.ID {
-			s.touch(requestCtx, authorizationKeyID, clientAddr, userID, metadata, conn.canRefreshAuthorizationDetails(userID), &lastTouch)
+			s.touch(requestCtx, authorizationKeyID, clientAddr, bindUser, metadata, conn.canRefreshAuthorizationDetails(bindUser), &lastTouch)
 		}
 	}
+}
+
+// touchState is one connection's activity-write bookkeeping.
+type touchState struct {
+	at time.Time
+	// metadata is the device description last sent with this connection's
+	// activity write, nil until one is sent. A failed write counts as sent, so it
+	// is retried at touchInterval rather than on every frame.
+	metadata *AuthorizationMetadata
 }
 
 // touch advances the auth key's last-seen time at most once per touchInterval
 // per connection. It is best-effort: a failed update is logged, never fatal, so
 // activity tracking cannot break an otherwise-healthy session.
-func (s *Server) touch(ctx context.Context, id [8]byte, clientAddr netip.Addr, expectedUserID int64, metadata *AuthorizationMetadata, refreshDetails bool, last *time.Time) {
+//
+// A device description that has not been written on this connection is written
+// even inside the throttle window: initConnection can arrive after the
+// connection's first touch, and its details must not wait for a later one.
+// Later changes are not written early, so a client that keeps alternating them
+// writes once per interval, with the latest description.
+func (s *Server) touch(ctx context.Context, id [8]byte, clientAddr netip.Addr, expectedUserID int64, metadata *AuthorizationMetadata, refreshDetails bool, last *touchState) {
 	now := s.clock.Now()
-	if now.Sub(*last) < touchInterval {
+	toucher, withMetadata := s.keys.(AuthKeyMetadataToucher)
+	withMetadata = withMetadata && refreshDetails
+	firstMetadata := withMetadata && metadata != nil && last.metadata == nil
+	if now.Sub(last.at) < touchInterval && !firstMetadata {
 		return
 	}
-	*last = now
+	last.at = now
+	if withMetadata && metadata != nil {
+		// Recorded before the write, so a failed write leaves the throttle window
+		// in place instead of making every following frame write again.
+		attempted := *metadata
+		last.metadata = &attempted
+	}
 	var err error
-	if toucher, ok := s.keys.(AuthKeyMetadataToucher); ok && refreshDetails {
+	if withMetadata {
 		err = toucher.TouchWithMetadata(ctx, id, clientAddr, expectedUserID, metadata)
 	} else {
 		err = s.keys.Touch(ctx, id)

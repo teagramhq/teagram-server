@@ -428,6 +428,7 @@ func dispatchRegisteredSend(t *testing.T, handler mtproto.Handler, userID int64,
 	}
 	const msgID = int64(1 << 32)
 	if err := handler.OnMessage(conn, &mtproto.Request{
+		KeyKind:   mtproto.AuthKeyPermanent,
 		AuthKeyID: key.ID, UserID: userID, Provisional: provisional,
 		MsgID: msgID, Buf: &body, Ctx: context.Background(),
 	}); err != nil {

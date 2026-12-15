@@ -71,6 +71,9 @@ func TestTemporaryAuthKeyFrameLookupAndExpiry(t *testing.T) {
 	if !bytes.Equal(resolved.Value, temporaryValue) {
 		t.Fatal("resolved temporary key material changed")
 	}
+	if remaining := resolved.TemporaryRemaining; remaining < time.Hour-time.Minute || remaining > time.Hour {
+		t.Fatalf("temporary remaining = %v, want about the saved hour", remaining)
+	}
 	var storedValue []byte
 	if err := s.rawDB().QueryRow(ctx, `SELECT key_value FROM temporary_auth_keys WHERE id = $1`, temporaryID).Scan(&storedValue); err != nil {
 		t.Fatalf("read stored temporary key: %v", err)

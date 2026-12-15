@@ -1,0 +1,15 @@
+{
+  "layer": 233,
+  "client": "gotd v0.166.1",
+  "source": "source-derived/auth.bindTempAuthKey.1.txt",
+  "method": "auth.bindTempAuthKey",
+  "request": {
+    "type": "auth.bindTempAuthKey",
+    "fields": {
+      "perm_auth_key_id": "<N>",
+      "nonce": "<N>",
+      "expires_at": "<N>",
+      "encrypted_message": "REDACTED"
+    }
+  }
+}

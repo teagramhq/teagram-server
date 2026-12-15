@@ -148,3 +148,67 @@ func TestQueuedPushIsDroppedAcrossAuthKeyChange(t *testing.T) {
 		t.Fatal("cipher and authorization key IDs were not published together under the writer lock")
 	}
 }
+
+// TestInstallingUnboundTemporaryKeyDisownsBeforePushes covers a socket that
+// leaves its permanent key for an unbound temporary key. The cipher change
+// clears the previous owner under the same writer lock, so a push for that
+// owner cannot be encrypted with the unbound key.
+func TestInstallingUnboundTemporaryKeyDisownsBeforePushes(t *testing.T) {
+	t.Parallel()
+
+	var permRaw, tempRaw crypto.Key
+	for i := range permRaw {
+		permRaw[i] = byte(i) + 1
+		tempRaw[i] = byte(i) + 2
+	}
+	perm, temp := permRaw.WithID(), tempRaw.WithID()
+	transport := &keyBindingTestTransport{}
+	conn := NewTestConn(transport, perm)
+	conn.setOwner(7)
+
+	conn.setKeyWithIdentity(NewTemporaryAuthKeyResolution(
+		temp, AuthKeyIDInt64(temp.ID), 0, false, PendingLogin{}, time.Now().Add(time.Hour),
+	))
+
+	pushed, err := conn.PushTo(context.Background(), 7, &mt.Pong{PingID: 1}, 0)
+	if err != nil {
+		t.Fatalf("push after the switch: %v", err)
+	}
+	if pushed {
+		t.Fatal("push for the previous owner was written under the unbound temporary key")
+	}
+	if got := transport.frameCount(); got != 0 {
+		t.Fatalf("transport writes = %d, want 0", got)
+	}
+}
+
+// TestSwitchToTemporaryKeyOfSameUserDisownsBeforePushes covers a socket that
+// moves from permanent key A to a temporary key bound to another permanent key
+// of the same user. The resolved user does not change, but the authorization
+// key does, so the socket is disowned until registration is checked again
+// after the frame. A push for the user must not be written under the new key.
+func TestSwitchToTemporaryKeyOfSameUserDisownsBeforePushes(t *testing.T) {
+	t.Parallel()
+
+	perm := switchTestKey(0x10)
+	permB := switchTestKey(0x40)
+	temp := switchTestKey(0x80)
+	transport := &keyBindingTestTransport{}
+	conn := NewTestConn(transport, perm)
+	conn.setOwner(7)
+
+	conn.setKeyWithIdentity(NewTemporaryAuthKeyResolution(
+		temp, AuthKeyIDInt64(permB.ID), 7, false, PendingLogin{}, time.Now().Add(time.Hour),
+	))
+
+	pushed, err := conn.PushTo(context.Background(), 7, &mt.Pong{PingID: 1}, 0)
+	if err != nil {
+		t.Fatalf("push after the switch: %v", err)
+	}
+	if pushed {
+		t.Fatal("push for the user was written under a temporary key bound to another authorization key before registration was checked")
+	}
+	if got := transport.frameCount(); got != 0 {
+		t.Fatalf("transport writes = %d, want 0", got)
+	}
+}
