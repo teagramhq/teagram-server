@@ -278,16 +278,22 @@ func (s *Store) EntitledUserIDs(ctx context.Context, viewerID int64, ids []int64
 
 // UserByPhone returns the user for phone, ok=false when absent.
 func (s *Store) UserByPhone(ctx context.Context, phone string) (User, bool, error) {
-	statusSnapshot := s.userStatusSnapshot()
 	normalized := NormalizePhone(phone)
-	u, err := s.q.UserByPhone(ctx, &normalized)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		return User{}, false, nil
-	case err != nil:
-		return User{}, false, fmt.Errorf("user by phone: %w", err)
+	for {
+		generation := s.userStatusGeneration()
+		u, err := s.q.UserByPhone(ctx, &normalized)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return User{}, false, nil
+		case err != nil:
+			return User{}, false, fmt.Errorf("user by phone: %w", err)
+		}
+		statusSnapshot, snapshotGeneration := s.userStatusSnapshotForGeneration([]int64{u.ID})
+		if generation != snapshotGeneration {
+			continue
+		}
+		return s.userFromDB(db.UserByIDRow(u), statusSnapshot), true, nil
 	}
-	return s.userFromDB(db.UserByIDRow(u), statusSnapshot), true, nil
 }
 
 // UserLoginMode returns the login_mode of the user with id.
@@ -347,6 +353,20 @@ func (s *Store) userStatusSnapshotFor(userIDs []int64) map[int64]cachedUserStatu
 		return nil
 	}
 	return s.highFrequencyState.userStatusSnapshotFor(userIDs)
+}
+
+func (s *Store) userStatusGeneration() uint64 {
+	if s.highFrequencyState == nil {
+		return 0
+	}
+	return s.highFrequencyState.snapshot.statusGeneration()
+}
+
+func (s *Store) userStatusSnapshotForGeneration(userIDs []int64) (map[int64]cachedUserStatus, uint64) {
+	if s.highFrequencyState == nil {
+		return nil, 0
+	}
+	return s.highFrequencyState.userStatusSnapshotForGeneration(userIDs)
 }
 
 func (s *Store) userFromDB(row db.UserByIDRow, snapshot map[int64]cachedUserStatus) User {
@@ -642,20 +662,33 @@ func (s *Store) updateUsername(ctx context.Context, userID int64, username strin
 // matched against the stored name_tsv tsvector (first_name + last_name) using
 // plainto_tsquery on the 'simple' dictionary.
 func (s *Store) SearchContacts(ctx context.Context, ownerID int64, query string, limit int32) ([]User, error) {
-	statusSnapshot := s.userStatusSnapshot()
-	rows, err := s.q.SearchContactsByName(ctx, db.SearchContactsByNameParams{
-		OwnerID: ownerID,
-		Query:   query,
-		Lim:     limit,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("search contacts: %w", err)
+	for {
+		generation := s.userStatusGeneration()
+		rows, err := s.q.SearchContactsByName(ctx, db.SearchContactsByNameParams{
+			OwnerID: ownerID,
+			Query:   query,
+			Lim:     limit,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("search contacts: %w", err)
+		}
+		if len(rows) == 0 {
+			return []User{}, nil
+		}
+		ids := make([]int64, len(rows))
+		for i, row := range rows {
+			ids[i] = row.ID
+		}
+		statusSnapshot, snapshotGeneration := s.userStatusSnapshotForGeneration(ids)
+		if generation != snapshotGeneration {
+			continue
+		}
+		out := make([]User, len(rows))
+		for i, row := range rows {
+			out[i] = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
+		}
+		return out, nil
 	}
-	out := make([]User, len(rows))
-	for i, r := range rows {
-		out[i] = s.userFromDB(db.UserByIDRow(r), statusSnapshot)
-	}
-	return out, nil
 }
 
 // ClaimUsername claims a username for a user: inserts into the usernames table

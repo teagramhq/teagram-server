@@ -330,6 +330,103 @@ func TestSQLiteHighFrequencyStatusTimestampFollowsActorApplicationOrder(t *testi
 	}
 }
 
+func TestSQLiteStatusUpdateRechecksOverdueDeadlineAfterSnapshotLock(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "status-overdue-lock.db"), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	}()
+	user, err := s.CreateUser(ctx, "+15551279989")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	base := time.Date(2026, time.December, 15, 12, 0, 0, 0, time.UTC)
+	var now atomic.Int64
+	now.Store(base.UnixNano())
+	SetNowFunc(s, func() time.Time { return time.Unix(0, now.Load()).UTC() })
+	if err := s.SetUserStatus(ctx, user.ID, true); err != nil {
+		t.Fatalf("set initial online status: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `CREATE TRIGGER reject_status_flush BEFORE UPDATE ON users BEGIN SELECT RAISE(ABORT, 'reject status flush'); END`); err != nil {
+		t.Fatalf("install rejecting flush trigger: %v", err)
+	}
+	defer func() {
+		if _, err := s.pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS reject_status_flush`); err != nil {
+			t.Errorf("remove rejecting flush trigger: %v", err)
+		}
+	}()
+
+	snapshot := s.highFrequencyState.snapshot
+	snapshot.mu.RLock()
+	actorStarted := make(chan struct{})
+	secondDone := make(chan error, 1)
+	statusCtx := &errObservedContext{Context: ctx, checked: actorStarted}
+	go func() { secondDone <- s.SetUserStatus(statusCtx, user.ID, false) }()
+
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	select {
+	case <-actorStarted:
+	case <-deadline.C:
+		snapshot.mu.RUnlock()
+		t.Fatal("second status update did not reach the state actor")
+	}
+	deadline.Reset(time.Second)
+	writerWaiting := false
+	var queuedReaderDone chan struct{}
+	for !writerWaiting {
+		readerEntered := make(chan struct{})
+		readerDone := make(chan struct{})
+		go func() {
+			snapshot.mu.RLock()
+			close(readerEntered)
+			snapshot.mu.RUnlock()
+			close(readerDone)
+		}()
+		select {
+		case <-readerEntered:
+			<-readerDone
+			select {
+			case err := <-secondDone:
+				snapshot.mu.RUnlock()
+				t.Fatalf("second status update completed before the snapshot writer queued: %v", err)
+			default:
+			}
+		case <-time.After(5 * time.Millisecond):
+			writerWaiting = true
+		case <-deadline.C:
+			snapshot.mu.RUnlock()
+			t.Fatal("second status update did not reach the snapshot write lock")
+		}
+		if writerWaiting {
+			queuedReaderDone = readerDone
+		}
+	}
+
+	now.Store(base.Add(2 * time.Hour).UnixNano())
+	snapshot.mu.RUnlock()
+	<-queuedReaderDone
+	if err := <-secondDone; err == nil || !strings.Contains(err.Error(), "reject status flush") {
+		t.Fatalf("second status update error = %v, want rejected overdue flush", err)
+	}
+	if status := s.userStatusSnapshotFor([]int64{user.ID})[user.ID]; !status.online {
+		t.Fatalf("pending status after rejected overdue flush = %+v, want original online value", status)
+	}
+
+	if _, err := s.pool.Exec(ctx, `DROP TRIGGER reject_status_flush`); err != nil {
+		t.Fatalf("remove rejecting flush trigger: %v", err)
+	}
+	if err := s.highFrequencyState.flush(ctx); err != nil {
+		t.Fatalf("flush retained status: %v", err)
+	}
+}
+
 func TestSQLiteHighFrequencyStatusCancellationWhileSnapshotLockAndWriterBlocked(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "status-cancel-lock.db"), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
@@ -718,6 +815,135 @@ func TestSQLiteHighFrequencyStatusSnapshotSurvivesFlushBetweenReadAndHydration(t
 	}
 }
 
+func TestSQLiteUserByPhoneRetriesWhenFlushOverlapsLookup(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "phone-status-flush-retry.db"), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	}()
+	user, err := s.CreateUser(ctx, "+15551279988")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	if err := s.SetUserStatus(ctx, user.ID, true); err != nil {
+		t.Fatalf("set online: %v", err)
+	}
+
+	baseQuerier := s.q
+	lookup := &flushAfterUserByPhoneReadQuerier{
+		Querier: baseQuerier,
+		flush:   func() error { return s.highFrequencyState.flush(ctx) },
+	}
+	s.q = lookup
+	defer func() { s.q = baseQuerier }()
+
+	got, ok, err := s.UserByPhone(ctx, user.Phone)
+	if err != nil || !ok {
+		t.Fatalf("lookup by phone: user=%+v present=%t err=%v", got, ok, err)
+	}
+	if lookup.flushErr != nil {
+		t.Fatalf("flush between query and snapshot capture: %v", lookup.flushErr)
+	}
+	if lookup.reads != 2 {
+		t.Fatalf("phone lookup reads = %d, want retry after overlapping flush", lookup.reads)
+	}
+	if !got.IsOnline || got.LastSeenAt == nil {
+		t.Fatalf("user after overlapping flush = %+v, want the persisted online status", got)
+	}
+}
+
+type flushAfterUserByPhoneReadQuerier struct {
+	Querier
+
+	flush    func() error
+	reads    int
+	flushErr error
+}
+
+func (querier *flushAfterUserByPhoneReadQuerier) UserByPhone(ctx context.Context, phone *string) (db.UserByPhoneRow, error) {
+	row, err := querier.Querier.UserByPhone(ctx, phone)
+	querier.reads++
+	if querier.reads == 1 && err == nil {
+		querier.flushErr = querier.flush()
+	}
+	return row, err
+}
+
+func TestSQLiteSearchContactsRetriesWhenFlushOverlapsLookup(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "contact-status-flush-retry.db"), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	}()
+	owner, err := s.CreateUser(ctx, "+15551279987")
+	if err != nil {
+		t.Fatalf("create contact owner: %v", err)
+	}
+	target, err := s.CreateUser(ctx, "+15551279985")
+	if err != nil {
+		t.Fatalf("create contact target: %v", err)
+	}
+	firstName, lastName := "Flush", "Overlap"
+	if err := s.UpdateProfile(ctx, target.ID, &firstName, &lastName); err != nil {
+		t.Fatalf("set target profile: %v", err)
+	}
+	if _, _, _, _, err := s.SendMessage(ctx, owner.ID, target.ID, "contact search fixture", 812, 0, 0); err != nil {
+		t.Fatalf("create target dialog: %v", err)
+	}
+	if err := s.SetUserStatus(ctx, target.ID, true); err != nil {
+		t.Fatalf("set target online: %v", err)
+	}
+
+	baseQuerier := s.q
+	lookup := &flushAfterSearchContactQuerier{
+		Querier: baseQuerier,
+		flush:   func() error { return s.highFrequencyState.flush(ctx) },
+	}
+	s.q = lookup
+	defer func() { s.q = baseQuerier }()
+
+	lookup.flushNext = true
+	users, err := s.SearchContacts(ctx, owner.ID, "Flush", 10)
+	if err != nil {
+		t.Fatalf("search contacts: %v", err)
+	}
+	if len(users) != 1 || users[0].ID != target.ID || !users[0].IsOnline {
+		t.Fatalf("contact search results = %+v, want the target with persisted online status", users)
+	}
+	if lookup.searchReads != 2 || lookup.flushErr != nil {
+		t.Fatalf("contact search reads=%d flush err=%v, want one retry after a successful flush", lookup.searchReads, lookup.flushErr)
+	}
+}
+
+type flushAfterSearchContactQuerier struct {
+	Querier
+
+	flush       func() error
+	flushNext   bool
+	searchReads int
+	flushErr    error
+}
+
+func (querier *flushAfterSearchContactQuerier) SearchContactsByName(ctx context.Context, arg db.SearchContactsByNameParams) ([]db.SearchContactsByNameRow, error) {
+	rows, err := querier.Querier.SearchContactsByName(ctx, arg)
+	querier.searchReads++
+	if querier.flushNext && err == nil {
+		querier.flushNext = false
+		querier.flushErr = querier.flush()
+	}
+	return rows, err
+}
+
 func TestUsernameByHandleRetriesWhenOwnerChanges(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "username-owner-retry.db"), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
@@ -778,6 +1004,42 @@ func TestUsernameByHandleRetriesWhenOwnerChanges(t *testing.T) {
 	}
 }
 
+func TestUsernameByHandleRetriesOnlyWithSQLiteHighFrequencyState(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		sqlite        bool
+		wantOwnerRead int
+	}{
+		{name: "SQLite", sqlite: true, wantOwnerRead: 2},
+		{name: "Postgres", wantOwnerRead: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			lookup := &disappearingUsernameOwnerQuerier{}
+			s := &Store{q: lookup}
+			if test.sqlite {
+				s.highFrequencyState = &highFrequencyState{
+					snapshot: &highFrequencySnapshot{statuses: make(map[int64]cachedUserStatus)},
+				}
+			}
+
+			_, ok, err := s.UsernameByHandle(context.Background(), "vanishing_handle")
+			if test.sqlite {
+				if err != nil || ok {
+					t.Fatalf("SQLite lookup after owner disappears: ok=%t err=%v, want clean miss", ok, err)
+				}
+			} else if !errors.Is(err, pgx.ErrNoRows) || ok {
+				t.Fatalf("Postgres lookup after owner disappears: ok=%t err=%v, want the original load error", ok, err)
+			}
+			if lookup.ownerReads != test.wantOwnerRead {
+				t.Fatalf("username owner reads = %d, want %d", lookup.ownerReads, test.wantOwnerRead)
+			}
+			if lookup.userReads != 1 {
+				t.Fatalf("user reads = %d, want 1", lookup.userReads)
+			}
+		})
+	}
+}
+
 type changingUsernameOwnerQuerier struct {
 	Querier
 
@@ -800,6 +1062,26 @@ func (querier *changingUsernameOwnerQuerier) GetUsernameByHandle(_ context.Conte
 func (querier *changingUsernameOwnerQuerier) GetUserByUsername(context.Context, string) (db.GetUserByUsernameRow, error) {
 	querier.userReads++
 	return querier.user, nil
+}
+
+type disappearingUsernameOwnerQuerier struct {
+	Querier
+
+	ownerReads int
+	userReads  int
+}
+
+func (querier *disappearingUsernameOwnerQuerier) GetUsernameByHandle(_ context.Context, handle string) (db.GetUsernameByHandleRow, error) {
+	querier.ownerReads++
+	if querier.ownerReads > 1 {
+		return db.GetUsernameByHandleRow{}, pgx.ErrNoRows
+	}
+	return db.GetUsernameByHandleRow{Handle: handle, OwnerType: "user", OwnerID: 1}, nil
+}
+
+func (querier *disappearingUsernameOwnerQuerier) GetUserByUsername(context.Context, string) (db.GetUserByUsernameRow, error) {
+	querier.userReads++
+	return db.GetUserByUsernameRow{}, pgx.ErrNoRows
 }
 
 func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {

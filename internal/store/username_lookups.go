@@ -136,7 +136,11 @@ func (s *Store) UsernameHandleTaken(ctx context.Context, handle string) (bool, e
 // cleared its username, the usernames row is deleted in the same transaction
 // (see UpdateUsername), so a stale row cannot exist.
 func (s *Store) UsernameByHandle(ctx context.Context, handle string) (UsernameResolution, bool, error) {
-	for range 2 {
+	attempts := 1
+	if s.highFrequencyState != nil {
+		attempts++
+	}
+	for range attempts {
 		row, err := s.q.GetUsernameByHandle(ctx, handle)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
@@ -150,7 +154,13 @@ func (s *Store) UsernameByHandle(ctx context.Context, handle string) (UsernameRe
 			statusSnapshot := s.userStatusSnapshotFor([]int64{row.OwnerID})
 			u, err := s.q.GetUserByUsername(ctx, handle)
 			if errors.Is(err, pgx.ErrNoRows) || (err == nil && u.ID != row.OwnerID) {
-				continue
+				if s.highFrequencyState != nil {
+					continue
+				}
+				if err != nil {
+					return UsernameResolution{}, false, fmt.Errorf("load user: %w", err)
+				}
+				return UsernameResolution{}, false, errors.New("username owner changed during lookup")
 			}
 			if err != nil {
 				return UsernameResolution{}, false, fmt.Errorf("load user: %w", err)

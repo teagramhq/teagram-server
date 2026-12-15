@@ -31,22 +31,21 @@ type cachedUserStatus struct {
 }
 
 // highFrequencySnapshot holds pending status for actor writes and concurrent
-// reads. mu is a leaf lock, held only for map access; no other lock is acquired
-// while it is held.
+// reads. mu is a leaf lock; it is held for map access and the final deadline
+// check before status publication. No other lock is acquired while it is held.
 type highFrequencySnapshot struct {
-	mu       sync.RWMutex
-	statuses map[int64]cachedUserStatus
+	mu         sync.RWMutex
+	statuses   map[int64]cachedUserStatus
+	generation uint64
 }
 
-func (snapshot *highFrequencySnapshot) setStatus(
+func (snapshot *highFrequencySnapshot) setStatusLocked(
 	ctx context.Context,
 	userID int64,
 	online bool,
 	lastSeen time.Time,
 	publication *atomic.Uint32,
 ) error {
-	snapshot.mu.Lock()
-	defer snapshot.mu.Unlock()
 	if publication == nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -67,6 +66,11 @@ func (snapshot *highFrequencySnapshot) pendingStatuses() map[int64]cachedUserSta
 }
 
 func (snapshot *highFrequencySnapshot) pendingStatusesFor(userIDs []int64) map[int64]cachedUserStatus {
+	statuses, _ := snapshot.pendingStatusesForGeneration(userIDs)
+	return statuses
+}
+
+func (snapshot *highFrequencySnapshot) pendingStatusesForGeneration(userIDs []int64) (map[int64]cachedUserStatus, uint64) {
 	snapshot.mu.RLock()
 	defer snapshot.mu.RUnlock()
 	statuses := make(map[int64]cachedUserStatus, len(userIDs))
@@ -75,7 +79,13 @@ func (snapshot *highFrequencySnapshot) pendingStatusesFor(userIDs []int64) map[i
 			statuses[userID] = status
 		}
 	}
-	return statuses
+	return statuses, snapshot.generation
+}
+
+func (snapshot *highFrequencySnapshot) statusGeneration() uint64 {
+	snapshot.mu.RLock()
+	defer snapshot.mu.RUnlock()
+	return snapshot.generation
 }
 
 func (snapshot *highFrequencySnapshot) hasPendingStatuses() bool {
@@ -91,6 +101,9 @@ func (snapshot *highFrequencySnapshot) clearStatuses(statuses map[int64]cachedUs
 		if pending, ok := snapshot.statuses[userID]; ok && pending == flushed {
 			delete(snapshot.statuses, userID)
 		}
+	}
+	if len(statuses) > 0 {
+		snapshot.generation++
 	}
 }
 
@@ -177,6 +190,10 @@ func newHighFrequencyState(store *Store, interval time.Duration) *highFrequencyS
 
 func (state *highFrequencyState) userStatusSnapshotFor(userIDs []int64) map[int64]cachedUserStatus {
 	return state.snapshot.pendingStatusesFor(userIDs)
+}
+
+func (state *highFrequencyState) userStatusSnapshotForGeneration(userIDs []int64) (map[int64]cachedUserStatus, uint64) {
+	return state.snapshot.pendingStatusesForGeneration(userIDs)
 }
 
 func (state *highFrequencyState) setUserStatus(ctx context.Context, userID int64, online bool) error {
@@ -325,8 +342,14 @@ func (state *highFrequencyState) handle(
 	}
 	switch request := call.request.(type) {
 	case *setHighFrequencyStatusRequest:
-		lastSeen := state.store.now()
-		return highFrequencyResponse{err: state.snapshot.setStatus(call.ctx, request.userID, request.online, lastSeen, call.statusPublication)}
+		return highFrequencyResponse{err: state.publishStatus(
+			call.ctx,
+			request.userID,
+			request.online,
+			call.statusPublication,
+			dirtyTypingLimits,
+			dirtySince,
+		)}
 	case *checkTypingRateLimitRequest:
 		result, err := state.checkTypingLimit(call.ctx, &request.typingRateLimitRequest, true, typingLimits, dirtyTypingLimits, dirtySince)
 		return highFrequencyResponse{rateLimit: result, err: err}
@@ -339,6 +362,32 @@ func (state *highFrequencyState) handle(
 		return highFrequencyResponse{err: state.flushDirty(call.ctx, dirtyTypingLimits)}
 	default:
 		return highFrequencyResponse{err: fmt.Errorf("unknown SQLite high-frequency request %T", request)}
+	}
+}
+
+func (state *highFrequencyState) publishStatus(
+	ctx context.Context,
+	userID int64,
+	online bool,
+	publication *atomic.Uint32,
+	dirtyTypingLimits map[int64]typingRateLimitState,
+	dirtySince *time.Time,
+) error {
+	for {
+		state.snapshot.mu.Lock()
+		now := state.store.now()
+		if !dirtySince.IsZero() && now.Sub(*dirtySince) >= state.interval {
+			state.snapshot.mu.Unlock()
+			// Flush without the snapshot lock. A failed flush must leave this
+			// status unpublished; a successful flush gets a fresh deadline check.
+			if err := state.flushIfOverdue(ctx, dirtyTypingLimits, dirtySince); err != nil {
+				return err
+			}
+			continue
+		}
+		err := state.snapshot.setStatusLocked(ctx, userID, online, now, publication)
+		state.snapshot.mu.Unlock()
+		return err
 	}
 }
 

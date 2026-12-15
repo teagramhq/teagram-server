@@ -1350,8 +1350,8 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) error {
 	}
 	cfg.WarnPreAuthLifetime(log)
 
-	// Connection lifecycle callback: when a session binds or closes, record the
-	// status change and notify other replicas.
+	// Each session bind or last disconnect records one users status transition.
+	// In SQLite, SetUserStatus shares account.updateStatus's high-frequency buffer.
 	server.OnStatusChange(func(ctx context.Context, userID int64, online bool) {
 		if err := st.SetUserStatus(ctx, userID, online); err != nil {
 			log.Error("set user status", "user_id", userID, "online", online, "err", err)

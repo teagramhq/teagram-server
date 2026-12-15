@@ -1394,12 +1394,14 @@ func load(log *slog.Logger, allowKeyGeneration bool) (Config, error) {
 		}
 		cfg.StatementTimeout = d
 	}
-	if v := os.Getenv("TG_SQLITE_HIGH_FREQUENCY_FLUSH_INTERVAL"); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil || d <= 0 {
-			return Config{}, errors.New("TG_SQLITE_HIGH_FREQUENCY_FLUSH_INTERVAL must be a positive duration")
+	if strings.HasPrefix(cfg.PostgresDSN, "sqlite:") {
+		if v := os.Getenv("TG_SQLITE_HIGH_FREQUENCY_FLUSH_INTERVAL"); v != "" {
+			d, err := time.ParseDuration(v)
+			if err != nil || d <= 0 {
+				return Config{}, errors.New("TG_SQLITE_HIGH_FREQUENCY_FLUSH_INTERVAL must be a positive duration")
+			}
+			cfg.SQLiteHighFrequencyFlushInterval = d
 		}
-		cfg.SQLiteHighFrequencyFlushInterval = d
 	}
 	// Identifier-only profile retention, validated against the restore horizon.
 	// The receipt bound also carries the upload variables, so it is checked here,
