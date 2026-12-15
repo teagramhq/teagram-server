@@ -1,11 +1,13 @@
 package sqlite
 
 import (
+	"context"
 	_ "embed"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/ncruces/go-sqlite3"
@@ -173,12 +175,16 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 		}
 	}
 	disableChannelMessageFixtureMaintenance(t, store)
+	if _, err := store.ExecContext(ctx, `DROP TRIGGER channel_post_summary_rebuild_after_ready`); err != nil {
+		t.Fatalf("disable full summary rebuild in cost fixture: %v", err)
+	}
 
 	measure := func(size int64, invisibleKind int64) map[string]int {
 		t.Helper()
 		for _, statement := range []string{
 			`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id = 1`,
 			`DELETE FROM channel_messages WHERE channel_id = 1`,
+			`DELETE FROM channel_post_summaries WHERE channel_id = 1`,
 			`UPDATE channel_state SET next_local_id = 1 WHERE channel_id = 1`,
 		} {
 			if _, err := store.ExecContext(ctx, statement); err != nil {
@@ -224,8 +230,9 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 		if hiddenRows != wantHiddenRows {
 			t.Fatalf("%d rows, kind %d: found %d invisible trailing rows, want %d", size, invisibleKind, hiddenRows, wantHiddenRows)
 		}
-		if _, err := store.ExecContext(ctx, `UPDATE channel_post_summary_state SET ready = 1, expiring_ready = 1 WHERE channel_id = 1`); err != nil {
-			t.Fatalf("initialize %d channel post summaries: %v", size, err)
+		seedChannelSummarySuffixForCost(t, ctx, store, 1, 1, size/2)
+		if _, err := store.ExecContext(ctx, `UPDATE channel_post_summary_state SET ready = 1 WHERE channel_id = 1`); err != nil {
+			t.Fatalf("mark %d channel post summaries ready: %v", size, err)
 		}
 		var directTop int64
 		if err := store.reader.QueryRowContext(ctx, `
@@ -291,6 +298,118 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 	})
 }
 
+type channelSummaryCostSuffix struct {
+	depth  int64
+	prefix int64
+	total  int64
+	author int64
+}
+
+func seedChannelSummarySuffixForCost(t *testing.T, ctx context.Context, store *DB, channelID, userID, marker int64) {
+	t.Helper()
+	// Seed only the unread suffix nodes these queries read; rebuilding the full
+	// trie for 10,000 rows dominates the SQLite race suite without adding coverage.
+	suffixes := make([]channelSummaryCostSuffix, 0, 62)
+	for depth := int64(1); depth <= 62; depth++ {
+		if (marker>>(63-depth))&1 != 0 {
+			continue
+		}
+		suffixes = append(suffixes, channelSummaryCostSuffix{
+			depth:  depth,
+			prefix: ((marker >> (64 - depth)) << 1) | 1,
+		})
+	}
+
+	rows, err := store.reader.QueryContext(ctx, `
+		SELECT local_id, from_id
+		FROM channel_messages
+		WHERE channel_id = ?1 AND local_id > ?2 AND deleted = 0 AND action_type = 0
+	`, channelID, marker)
+	if err != nil {
+		t.Fatalf("read source posts for cost summary: %v", err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Errorf("close source posts for cost summary: %v", err)
+		}
+	}()
+	var sourceCount, sourceAuthorCount, markerSuccessorCount, markerSuccessorAuthorCount int64
+	for rows.Next() {
+		var localID, fromID int64
+		if err := rows.Scan(&localID, &fromID); err != nil {
+			t.Fatalf("scan source post for cost summary: %v", err)
+		}
+		sourceCount++
+		if fromID == userID {
+			sourceAuthorCount++
+		}
+		if marker > 0 && marker%2 == 0 && localID == marker+1 {
+			markerSuccessorCount++
+			if fromID == userID {
+				markerSuccessorAuthorCount++
+			}
+			continue
+		}
+		matched := false
+		for i := range suffixes {
+			suffix := &suffixes[i]
+			if localID>>(63-suffix.depth) != suffix.prefix {
+				continue
+			}
+			suffix.total++
+			if fromID == userID {
+				suffix.author++
+			}
+			matched = true
+			break
+		}
+		if !matched {
+			t.Fatalf("source post %d is not covered by the unread suffix keys", localID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate source posts for cost summary: %v", err)
+	}
+	var suffixCount, suffixAuthorCount int64
+	for _, suffix := range suffixes {
+		suffixCount += suffix.total
+		suffixAuthorCount += suffix.author
+	}
+	if suffixCount+markerSuccessorCount != sourceCount || suffixAuthorCount+markerSuccessorAuthorCount != sourceAuthorCount {
+		t.Fatalf("suffix counts = (%d, %d), marker successor = (%d, %d), source rows = (%d, %d)", suffixCount, suffixAuthorCount, markerSuccessorCount, markerSuccessorAuthorCount, sourceCount, sourceAuthorCount)
+	}
+
+	var statement strings.Builder
+	args := make([]any, 0, len(suffixes)*12)
+	appendScope := func(scopeKind, authorID int64, authorScope bool) {
+		for _, suffix := range suffixes {
+			liveCount := suffix.total
+			if authorScope {
+				liveCount = suffix.author
+			}
+			if liveCount == 0 {
+				continue
+			}
+			if statement.Len() > 0 {
+				statement.WriteString(", ")
+			}
+			statement.WriteString("(?, ?, ?, ?, ?, ?)")
+			args = append(args, channelID, scopeKind, authorID, suffix.depth, suffix.prefix, liveCount)
+		}
+	}
+	appendScope(0, 0, false)
+	appendScope(1, userID, true)
+	if statement.Len() == 0 {
+		return
+	}
+	_, err = store.ExecContext(ctx, `
+		INSERT INTO channel_post_summaries(channel_id, scope_kind, author_id, depth, prefix, live_count)
+		VALUES `+statement.String(), args...)
+	if err != nil {
+		t.Fatalf("seed unread suffix summaries from source posts: %v", err)
+	}
+}
+
 func measureUnexpiredTTLDialogCosts(t *testing.T) {
 	t.Helper()
 	ctx := t.Context()
@@ -352,8 +471,10 @@ func measureUnexpiredTTLDialogCosts(t *testing.T) {
 			t.Fatalf("channel %d has %d non-live TTL posts", history.channelID, invalidTTLRows)
 		}
 	}
-	if _, err := store.ExecContext(ctx, `UPDATE channel_post_summary_state SET ready = 1, expiring_ready = 1 WHERE channel_id IN (1, 2)`); err != nil {
-		t.Fatalf("initialize SQLite TTL cost summaries: %v", err)
+	for _, history := range histories {
+		if _, err := store.ExecContext(ctx, `UPDATE channel_read_state SET read_max_id = ?1 WHERE channel_id = ?2 AND user_id = ?3`, history.size, history.channelID, history.userID); err != nil {
+			t.Fatalf("mark TTL channel %d posts read: %v", history.channelID, err)
+		}
 	}
 
 	measure := func(history struct {
