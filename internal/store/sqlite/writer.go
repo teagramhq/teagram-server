@@ -461,10 +461,12 @@ func (tx *groupedTx) hasRollbackExecs() bool {
 }
 
 func (tx *groupedTx) runRollbackExecs(conn *sql.Conn) error {
-	return executeRollbackExecs(conn, tx.takeRollbackExecs())
+	return executeRollbackExecs(conn, tx.snapshotRollbackExecs())
 }
 
-func (tx *groupedTx) takeRollbackExecs() []rollbackExec {
+// Keep the statements attached until the outer batch commits; its rollback can
+// undo reservations replayed after a caller savepoint rollback.
+func (tx *groupedTx) snapshotRollbackExecs() []rollbackExec {
 	tx.completionMu.Lock()
 	tx.rollbackExecsClosed = true
 	statements := append([]rollbackExec(nil), tx.rollbackSQL...)
@@ -669,7 +671,7 @@ func (group *groupedWrite) run() {
 				rollbackTxs = append(rollbackTxs, active)
 			}
 			for _, tx := range rollbackTxs {
-				rollbackStatements = append(rollbackStatements, tx.takeRollbackExecs()...)
+				rollbackStatements = append(rollbackStatements, tx.snapshotRollbackExecs()...)
 			}
 			if len(rollbackStatements) > 0 {
 				var restoreErr error

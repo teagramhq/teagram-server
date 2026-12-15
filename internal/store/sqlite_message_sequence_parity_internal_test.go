@@ -157,7 +157,7 @@ func TestMessageSequencesSurviveTransactionRollbackParity(t *testing.T) {
 	}
 }
 
-func TestMessageSequencesSurviveGroupedBatchRollback(t *testing.T) {
+func TestMessageSequencesSurviveGroupedSavepointRollbackAndBatchFailure(t *testing.T) {
 	ctx := context.Background()
 	database, err := sqlite.Open(
 		filepath.Join(t.TempDir(), "message-sequences-group-rollback.db"),
@@ -172,6 +172,15 @@ func TestMessageSequencesSurviveGroupedBatchRollback(t *testing.T) {
 			t.Errorf("close SQLite database: %v", err)
 		}
 	})
+	if _, err := database.ExecContext(ctx, `CREATE TABLE sequence_batch_parent (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create deferred foreign-key parent: %v", err)
+	}
+	if _, err := database.ExecContext(ctx, `
+		CREATE TABLE sequence_batch_child (
+			parent_id INTEGER REFERENCES sequence_batch_parent(id) DEFERRABLE INITIALLY DEFERRED
+		)`); err != nil {
+		t.Fatalf("create deferred foreign-key child: %v", err)
+	}
 
 	firstRawTx, err := database.BeginWriteTx(ctx)
 	if err != nil {
@@ -180,15 +189,6 @@ func TestMessageSequencesSurviveGroupedBatchRollback(t *testing.T) {
 	firstTx := &sqlitePoolTx{tx: firstRawTx}
 	firstSQLiteQueries := dbsqlite.New(firstRawTx)
 	firstQueries := newSQLiteMessageWritesQuerier(newSQLiteQuerier(firstSQLiteQueries), firstTx, firstSQLiteQueries)
-	if _, err := firstTx.Exec(ctx, `CREATE TABLE sequence_batch_parent (id INTEGER PRIMARY KEY)`); err != nil {
-		t.Fatalf("create deferred foreign-key parent: %v (rollback: %v)", err, firstTx.Rollback(ctx))
-	}
-	if _, err := firstTx.Exec(ctx, `
-		CREATE TABLE sequence_batch_child (
-			parent_id INTEGER REFERENCES sequence_batch_parent(id) DEFERRABLE INITIALLY DEFERRED
-		)`); err != nil {
-		t.Fatalf("create deferred foreign-key child: %v (rollback: %v)", err, firstTx.Rollback(ctx))
-	}
 	fanoutID, err := firstQueries.NextFanoutID(ctx)
 	if err != nil {
 		t.Fatalf("allocate fanout ID in first scope: %v (rollback: %v)", err, firstTx.Rollback(ctx))
@@ -213,26 +213,21 @@ func TestMessageSequencesSurviveGroupedBatchRollback(t *testing.T) {
 	}()
 	<-secondQueued
 
-	firstCommit := make(chan error, 1)
-	go func() { firstCommit <- firstTx.Commit(ctx) }()
+	if err := firstTx.Rollback(ctx); err != nil {
+		t.Fatalf("roll back sequence allocation savepoint: %v", err)
+	}
 	secondResult := <-secondStarted
 	if secondResult.err != nil {
-		firstErr := <-firstCommit
-		t.Fatalf("begin later statement scope: %v (first scope finish: %v)", secondResult.err, firstErr)
+		t.Fatalf("begin later statement scope: %v", secondResult.err)
 	}
 	secondTx := &sqlitePoolTx{tx: secondResult.tx}
 	if _, err := secondTx.Exec(ctx, `INSERT INTO sequence_batch_child (parent_id) VALUES (1)`); err != nil {
 		finishErr := secondTx.Rollback(ctx)
-		firstErr := <-firstCommit
-		t.Fatalf("insert deferred foreign-key violation: %v (second rollback: %v, first finish: %v)", err, finishErr, firstErr)
+		t.Fatalf("insert deferred foreign-key violation: %v (second rollback: %v)", err, finishErr)
 	}
 	secondErr := secondTx.Commit(ctx)
 	if !errors.Is(secondErr, sqlite3.CONSTRAINT_FOREIGNKEY) {
-		firstErr := <-firstCommit
-		t.Fatalf("later scope commit error = %v, want deferred foreign-key violation (first finish: %v)", secondErr, firstErr)
-	}
-	if err := <-firstCommit; !errors.Is(err, sqlite3.CONSTRAINT_FOREIGNKEY) {
-		t.Fatalf("first scope commit error = %v, want grouped deferred foreign-key rollback", err)
+		t.Fatalf("later scope commit error = %v, want deferred foreign-key violation", secondErr)
 	}
 
 	nextRawTx, err := database.BeginWriteTx(ctx)
