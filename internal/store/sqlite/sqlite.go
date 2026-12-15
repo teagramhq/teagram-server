@@ -122,6 +122,8 @@ type Tx struct {
 	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
 	stopContext func() bool
 	releaseOnce sync.Once
+	// Lock order: contextMu before rollbackMu. rollbackMu protects only rollbackSQL
+	// and finished; release it before taking other locks, running SQL or hooks, or calling finish.
 	rollbackMu  sync.Mutex
 	rollbackSQL []rollbackExec
 	finished    bool

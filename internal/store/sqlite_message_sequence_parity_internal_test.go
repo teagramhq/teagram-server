@@ -2,11 +2,17 @@ package store
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
+	"time"
+
+	sqlite3 "github.com/ncruces/go-sqlite3"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
+	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
+	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
 func TestMessageSequencesMatchPostgresAcrossRestartAndPrune(t *testing.T) {
@@ -148,5 +154,105 @@ func TestMessageSequencesSurviveTransactionRollbackParity(t *testing.T) {
 	}
 	if sqliteIDs.fanoutAfter <= sqliteIDs.fanoutBefore || sqliteIDs.secretAfter <= sqliteIDs.secretBefore {
 		t.Fatalf("SQLite reused rolled-back sequence IDs: %+v", sqliteIDs)
+	}
+}
+
+func TestMessageSequencesSurviveGroupedBatchRollback(t *testing.T) {
+	ctx := context.Background()
+	database, err := sqlite.Open(
+		filepath.Join(t.TempDir(), "message-sequences-group-rollback.db"),
+		pgtest.EncKey(),
+		sqlite.Options{WriteBatchDelay: 5 * time.Second},
+	)
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	firstRawTx, err := database.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin ID allocation scope: %v", err)
+	}
+	firstTx := &sqlitePoolTx{tx: firstRawTx}
+	firstQueries := newSQLiteMessageWritesQuerier(newSQLiteQuerier(dbsqlite.New(firstRawTx)), firstTx)
+	if _, err := firstTx.Exec(ctx, `CREATE TABLE sequence_batch_parent (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create deferred foreign-key parent: %v (rollback: %v)", err, firstTx.Rollback(ctx))
+	}
+	if _, err := firstTx.Exec(ctx, `
+		CREATE TABLE sequence_batch_child (
+			parent_id INTEGER REFERENCES sequence_batch_parent(id) DEFERRABLE INITIALLY DEFERRED
+		)`); err != nil {
+		t.Fatalf("create deferred foreign-key child: %v (rollback: %v)", err, firstTx.Rollback(ctx))
+	}
+	fanoutID, err := firstQueries.NextFanoutID(ctx)
+	if err != nil {
+		t.Fatalf("allocate fanout ID in first scope: %v (rollback: %v)", err, firstTx.Rollback(ctx))
+	}
+	secretChatID, err := firstQueries.NextSecretChatID(ctx)
+	if err != nil {
+		t.Fatalf("allocate secret chat ID in first scope: %v (rollback: %v)", err, firstTx.Rollback(ctx))
+	}
+
+	secondQueued := make(chan struct{})
+	secondContext := sqlite.WithWriteQueueObserver(ctx, func() { close(secondQueued) })
+	secondStarted := make(chan struct {
+		tx  *sqlite.Tx
+		err error
+	}, 1)
+	go func() {
+		tx, err := database.BeginWriteTx(secondContext)
+		secondStarted <- struct {
+			tx  *sqlite.Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	<-secondQueued
+
+	firstCommit := make(chan error, 1)
+	go func() { firstCommit <- firstTx.Commit(ctx) }()
+	secondResult := <-secondStarted
+	if secondResult.err != nil {
+		<-firstCommit
+		t.Fatalf("begin later statement scope: %v", secondResult.err)
+	}
+	secondTx := &sqlitePoolTx{tx: secondResult.tx}
+	if _, err := secondTx.Exec(ctx, `INSERT INTO sequence_batch_child (parent_id) VALUES (1)`); err != nil {
+		finishErr := secondTx.Rollback(ctx)
+		firstErr := <-firstCommit
+		t.Fatalf("insert deferred foreign-key violation: %v (second rollback: %v, first finish: %v)", err, finishErr, firstErr)
+	}
+	secondErr := secondTx.Commit(ctx)
+	if !errors.Is(secondErr, sqlite3.CONSTRAINT_FOREIGNKEY) {
+		firstErr := <-firstCommit
+		t.Fatalf("later scope commit error = %v, want deferred foreign-key violation (first finish: %v)", secondErr, firstErr)
+	}
+	if err := <-firstCommit; !errors.Is(err, sqlite3.CONSTRAINT_FOREIGNKEY) {
+		t.Fatalf("first scope commit error = %v, want grouped deferred foreign-key rollback", err)
+	}
+
+	nextRawTx, err := database.BeginWriteTx(ctx)
+	if err != nil {
+		t.Fatalf("begin next ID allocation scope: %v", err)
+	}
+	nextTx := &sqlitePoolTx{tx: nextRawTx}
+	nextQueries := newSQLiteMessageWritesQuerier(newSQLiteQuerier(dbsqlite.New(nextRawTx)), nextTx)
+	nextFanoutID, err := nextQueries.NextFanoutID(ctx)
+	if err != nil {
+		t.Fatalf("allocate fanout ID after batch rollback: %v (rollback: %v)", err, nextTx.Rollback(ctx))
+	}
+	nextSecretChatID, err := nextQueries.NextSecretChatID(ctx)
+	if err != nil {
+		t.Fatalf("allocate secret chat ID after batch rollback: %v (rollback: %v)", err, nextTx.Rollback(ctx))
+	}
+	if err := nextTx.Commit(ctx); err != nil {
+		t.Fatalf("commit next ID allocation scope: %v", err)
+	}
+	if nextFanoutID <= fanoutID || nextSecretChatID <= secretChatID {
+		t.Fatalf("grouped rollback reused allocator IDs: allocated=(%d,%d), next=(%d,%d)",
+			fanoutID, secretChatID, nextFanoutID, nextSecretChatID)
 	}
 }
