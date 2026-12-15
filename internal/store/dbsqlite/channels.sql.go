@@ -440,22 +440,33 @@ JOIN channels AS c ON c.id = p.channel_id
 JOIN channel_state AS cs ON cs.channel_id = c.id
 LEFT JOIN summary_counts AS unread
   ON unread.channel_id = p.channel_id AND unread.user_id = p.user_id
+
 LEFT JOIN channel_messages AS top
   ON top.channel_id = c.id
- AND top.local_id = (
-     SELECT max(candidate.local_id)
-     FROM (
-         SELECT max(post.local_id) AS local_id
-         FROM channel_messages AS post INDEXED BY channel_messages_visible_local_idx
-         WHERE post.channel_id = c.id AND post.deleted = 0
-           AND post.local_id > p.available_min_id AND post.expires_at IS NULL
-         UNION ALL
-         SELECT max(post.local_id)
-         FROM channel_messages AS post INDEXED BY channel_messages_visible_expiry_idx
-         WHERE post.channel_id = c.id AND post.deleted = 0
-           AND post.local_id > p.available_min_id
-           AND post.expires_at > sqlite_now_unix_micros()
-     ) AS candidate
+ AND top.local_id = coalesce(
+     (
+         SELECT CASE WHEN post.deleted = 0 AND post.local_id > p.available_min_id
+                           AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+                     THEN post.local_id END
+         FROM channel_messages AS post
+         WHERE post.channel_id = c.id
+         ORDER BY post.local_id DESC LIMIT 1
+     ),
+     (
+         SELECT max(candidate.local_id)
+         FROM (
+             SELECT max(post.local_id) AS local_id
+             FROM channel_messages AS post INDEXED BY channel_messages_visible_local_idx
+             WHERE post.channel_id = c.id AND post.deleted = 0
+               AND post.local_id > p.available_min_id AND post.expires_at IS NULL
+             UNION ALL
+             SELECT max(post.local_id)
+             FROM channel_messages AS post INDEXED BY channel_messages_visible_expiry_idx
+             WHERE post.channel_id = c.id AND post.deleted = 0
+               AND post.local_id > p.available_min_id
+               AND post.expires_at > sqlite_now_unix_micros()
+         ) AS candidate
+     )
  )
 ORDER BY c.id;
 `
