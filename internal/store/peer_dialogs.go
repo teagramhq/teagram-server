@@ -78,7 +78,7 @@ func (s *Store) PeerDialogsSnapshot(ctx context.Context, ownerID int64, peers []
 	return snapshot, nil
 }
 
-func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx Tx, ownerID int64, peers []PeerDialogKey, includeMembershipOnlyChats bool, statusSnapshot *highFrequencySnapshot) (PeerDialogsSnapshot, error) {
+func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx Tx, ownerID int64, peers []PeerDialogKey, includeMembershipOnlyChats bool, statusSnapshot map[int64]cachedUserStatus) (PeerDialogsSnapshot, error) {
 	snapshot := PeerDialogsSnapshot{
 		CloudDrafts:       map[PeerDialogKey]CloudDraft{},
 		Users:             map[int64]User{},

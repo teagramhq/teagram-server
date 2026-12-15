@@ -222,7 +222,7 @@ func emptyMessagesReadSnapshot(resultCount int) MessagesReadSnapshot {
 	}
 }
 
-func (s *Store) hydrateMessagesReadSnapshot(ctx context.Context, qtx Querier, ownerID int64, messages []Message, snapshot *MessagesReadSnapshot, statusSnapshot *highFrequencySnapshot) error {
+func (s *Store) hydrateMessagesReadSnapshot(ctx context.Context, qtx Querier, ownerID int64, messages []Message, snapshot *MessagesReadSnapshot, statusSnapshot map[int64]cachedUserStatus) error {
 	if len(messages) == 0 {
 		return nil
 	}

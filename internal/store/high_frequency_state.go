@@ -37,13 +37,6 @@ type highFrequencySnapshot struct {
 	statuses map[int64]cachedUserStatus
 }
 
-func (snapshot *highFrequencySnapshot) status(userID int64) (cachedUserStatus, bool) {
-	snapshot.mu.RLock()
-	defer snapshot.mu.RUnlock()
-	status, ok := snapshot.statuses[userID]
-	return status, ok
-}
-
 func (snapshot *highFrequencySnapshot) setStatus(userID int64, status cachedUserStatus) {
 	snapshot.mu.Lock()
 	snapshot.statuses[userID] = status
@@ -149,8 +142,8 @@ func newHighFrequencyState(store *Store, interval time.Duration) *highFrequencyS
 	return state
 }
 
-func (state *highFrequencyState) userStatusSnapshot() *highFrequencySnapshot {
-	return state.snapshot
+func (state *highFrequencyState) userStatusSnapshot() map[int64]cachedUserStatus {
+	return state.snapshot.pendingStatuses()
 }
 
 func (state *highFrequencyState) setUserStatus(ctx context.Context, userID int64, online bool, at time.Time) error {

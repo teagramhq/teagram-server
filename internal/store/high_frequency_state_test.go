@@ -144,7 +144,7 @@ func TestHighFrequencyCallReturnsWhenContextExpiresWaitingForActor(t *testing.T)
 	call.result <- highFrequencyResponse{}
 }
 
-func TestSQLiteHighFrequencyStatusSnapshotIsUpdatedInPlace(t *testing.T) {
+func TestSQLiteHighFrequencyStatusSnapshotIsCopiedBeforeHydration(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "status-snapshot.db"), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
 	if err != nil {
@@ -160,16 +160,293 @@ func TestSQLiteHighFrequencyStatusSnapshotIsUpdatedInPlace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create user: %v", err)
 	}
-	snapshot := s.userStatusSnapshot()
+	before := s.userStatusSnapshot()
 	if err := s.SetUserStatus(ctx, user.ID, true); err != nil {
 		t.Fatalf("set online: %v", err)
 	}
-	if got := s.userStatusSnapshot(); got != snapshot {
-		t.Fatal("status update replaced the shared snapshot")
+	if _, ok := before[user.ID]; ok {
+		t.Fatal("status update changed an already captured status snapshot")
+	}
+	snapshot := s.userStatusSnapshot()
+	status, ok := snapshot[user.ID]
+	if !ok || !status.online {
+		t.Fatalf("captured statuses = %+v, want pending online status", snapshot)
 	}
 	updated, ok, err := s.UserByID(ctx, user.ID)
 	if err != nil || !ok || !updated.IsOnline || updated.LastSeenAt == nil {
 		t.Fatalf("user after status update = %+v, present=%t err=%v; want latest online status", updated, ok, err)
+	}
+	if !updated.LastSeenAt.Equal(status.lastSeen) {
+		t.Fatalf("last-seen timestamp = %v, want captured value %v", updated.LastSeenAt, status.lastSeen)
+	}
+}
+
+func TestSQLiteHighFrequencyStatusSnapshotSurvivesFlushBetweenReadAndHydration(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "status-snapshot-race.db"), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	}()
+
+	user, err := s.CreateUser(ctx, "+15551279994")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	if err := s.SetUserStatus(ctx, user.ID, true); err != nil {
+		t.Fatalf("set online: %v", err)
+	}
+	expectedStatus := s.userStatusSnapshot()[user.ID]
+	var flushErr error
+	s.userFromDBHook = func() {
+		s.userFromDBHook = nil
+		flushErr = s.highFrequencyState.flush(ctx)
+	}
+
+	got, ok, err := s.UserByID(ctx, user.ID)
+	if err != nil || !ok {
+		t.Fatalf("user lookup: user=%+v present=%t err=%v", got, ok, err)
+	}
+	if flushErr != nil {
+		t.Fatalf("flush between database read and hydration: %v", flushErr)
+	}
+	if !got.IsOnline {
+		t.Fatalf("user status after concurrent flush = %+v, want online status from captured overlay", got)
+	}
+	if got.LastSeenAt == nil || !got.LastSeenAt.Equal(expectedStatus.lastSeen) {
+		t.Fatalf("last-seen timestamp after concurrent flush = %v, want captured timestamp %v", got.LastSeenAt, expectedStatus.lastSeen)
+	}
+}
+
+func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
+	ctx := context.Background()
+	// Several hydration queries do not have SQLite adapters yet; enable the
+	// same pending-state actor on PostgreSQL to cover every shared hydration path.
+	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	s.highFrequencyState = newHighFrequencyState(s, time.Hour)
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	owner, err := s.CreateUser(ctx, "+15551279993")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	target, err := s.CreateUser(ctx, "+15551279992")
+	if err != nil {
+		t.Fatalf("create target: %v", err)
+	}
+	firstName, lastName := "Presence", "Target"
+	if err := s.UpdateProfile(ctx, target.ID, &firstName, &lastName); err != nil {
+		t.Fatalf("set target profile: %v", err)
+	}
+	if err := s.ClaimUsername(ctx, target.ID, "presence_target"); err != nil {
+		t.Fatalf("claim target username: %v", err)
+	}
+	if _, err := s.q.InsertContact(ctx, db.InsertContactParams{OwnerID: owner.ID, ContactID: target.ID}); err != nil {
+		t.Fatalf("insert target contact fixture: %v", err)
+	}
+	directMessage, senderPts, recipientPts, duplicate, err := s.SendMessage(ctx, owner.ID, target.ID, "direct", 101, 0, 0)
+	if err != nil {
+		t.Fatalf("send direct message: %v", err)
+	}
+	if duplicate || senderPts == 0 || recipientPts == 0 {
+		t.Fatalf("send direct message result: sender pts=%d recipient pts=%d duplicate=%t", senderPts, recipientPts, duplicate)
+	}
+	chat, err := s.CreateChat(ctx, owner.ID, "status chat", []int64{target.ID})
+	if err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	if err := s.q.InsertMessage(ctx, db.InsertMessageParams{
+		OwnerID: owner.ID, LocalID: 999, PeerType: int16(PeerTypeChat), PeerID: chat.ID,
+		FromID: target.ID, Message: "group", FanoutID: 1,
+	}); err != nil {
+		t.Fatalf("insert chat history fixture: %v", err)
+	}
+	if _, err := s.ToggleDialogPin(ctx, owner.ID, DialogPinPeer{PeerType: PeerTypeUser, PeerID: target.ID}, true, time.Now()); err != nil {
+		t.Fatalf("pin target dialog: %v", err)
+	}
+	if err := s.SetUserStatus(ctx, target.ID, true); err != nil {
+		t.Fatalf("set target online: %v", err)
+	}
+	expectedStatus := s.userStatusSnapshot()[target.ID]
+
+	findUsers := func(users []User) (User, error) {
+		for _, user := range users {
+			if user.ID == target.ID {
+				return user, nil
+			}
+		}
+		return User{}, fmt.Errorf("user %d was not hydrated", target.ID)
+	}
+	findChannelHistoryUser := func(users []ChannelHistoryUser) (User, error) {
+		for _, result := range users {
+			if result.User.ID == target.ID {
+				return result.User, nil
+			}
+		}
+		return User{}, fmt.Errorf("user %d was not hydrated", target.ID)
+	}
+
+	tests := []struct {
+		name string
+		read func() (User, error)
+	}{
+		{name: "CreateUser", read: func() (User, error) {
+			user, err := s.CreateUser(ctx, target.Phone)
+			return user, err
+		}},
+		{name: "UserByID", read: func() (User, error) {
+			user, ok, err := s.UserByID(ctx, target.ID)
+			if err != nil {
+				return User{}, err
+			}
+			if !ok {
+				return User{}, fmt.Errorf("user %d was not found", target.ID)
+			}
+			return user, nil
+		}},
+		{name: "UsersByID", read: func() (User, error) {
+			users, err := s.UsersByID(ctx, []int64{target.ID})
+			if err != nil {
+				return User{}, err
+			}
+			user, ok := users[target.ID]
+			if !ok {
+				return User{}, fmt.Errorf("user %d was not found", target.ID)
+			}
+			return user, nil
+		}},
+		{name: "UserByPhone", read: func() (User, error) {
+			user, ok, err := s.UserByPhone(ctx, target.Phone)
+			if err != nil {
+				return User{}, err
+			}
+			if !ok {
+				return User{}, fmt.Errorf("user %d was not found", target.ID)
+			}
+			return user, nil
+		}},
+		{name: "SearchContacts", read: func() (User, error) {
+			users, err := s.SearchContacts(ctx, owner.ID, "Presence", 10)
+			if err != nil {
+				return User{}, err
+			}
+			return findUsers(users)
+		}},
+		{name: "ContactsWithUsers", read: func() (User, error) {
+			contacts, _, err := s.ContactsWithUsers(ctx, owner.ID)
+			if err != nil {
+				return User{}, err
+			}
+			users := make([]User, len(contacts))
+			for i, contact := range contacts {
+				users[i] = contact.User
+			}
+			return findUsers(users)
+		}},
+		{name: "UsernameByHandle", read: func() (User, error) {
+			resolution, ok, err := s.UsernameByHandle(ctx, "presence_target")
+			if err != nil {
+				return User{}, err
+			}
+			if !ok {
+				return User{}, errors.New("username presence_target was not found")
+			}
+			return resolution.User, nil
+		}},
+		{name: "PeerSettingsForViewer", read: func() (User, error) {
+			snapshot, ok, err := s.PeerSettingsForViewer(ctx, owner.ID, PeerDialogKey{PeerType: PeerTypeUser, PeerID: target.ID})
+			if err != nil {
+				return User{}, err
+			}
+			if !ok {
+				return User{}, fmt.Errorf("peer %d was not found", target.ID)
+			}
+			return snapshot.User, nil
+		}},
+		{name: "PeerDialogsSnapshot", read: func() (User, error) {
+			snapshot, err := s.PeerDialogsSnapshot(ctx, owner.ID, []PeerDialogKey{{PeerType: PeerTypeUser, PeerID: target.ID}})
+			if err != nil {
+				return User{}, err
+			}
+			user, ok := snapshot.Users[target.ID]
+			if !ok {
+				return User{}, fmt.Errorf("user %d was not hydrated", target.ID)
+			}
+			return user, nil
+		}},
+		{name: "DialogPinsPeerSnapshot", read: func() (User, error) {
+			snapshot, err := s.DialogPinsPeerSnapshot(ctx, owner.ID, time.Now())
+			if err != nil {
+				return User{}, err
+			}
+			user, ok := snapshot.PeerDialogs.Users[target.ID]
+			if !ok {
+				return User{}, fmt.Errorf("user %d was not hydrated", target.ID)
+			}
+			return user, nil
+		}},
+		{name: "MessagesForLookupSnapshot", read: func() (User, error) {
+			snapshot, err := s.MessagesForLookupSnapshot(ctx, owner.ID, []MessageLookup{{ID: directMessage.LocalID}})
+			if err != nil {
+				return User{}, err
+			}
+			user, ok := snapshot.Users[target.ID]
+			if !ok {
+				return User{}, fmt.Errorf("user %d was not hydrated", target.ID)
+			}
+			return user, nil
+		}},
+		{name: "ChatHistoryForMemberSnapshot", read: func() (User, error) {
+			snapshot, err := s.ChatHistoryForMemberSnapshot(ctx, owner.ID, chat.ID, 0, 0, 0, 20)
+			if err != nil {
+				return User{}, err
+			}
+			user, ok := snapshot.Users[target.ID]
+			if !ok {
+				return User{}, fmt.Errorf("user %d was not hydrated", target.ID)
+			}
+			return user, nil
+		}},
+		{name: "ChatInfoForMemberSnapshot", read: func() (User, error) {
+			snapshot, err := s.ChatInfoForMemberSnapshot(ctx, owner.ID, []int64{chat.ID})
+			if err != nil {
+				return User{}, err
+			}
+			user, ok := snapshot.Users[target.ID]
+			if !ok {
+				return User{}, fmt.Errorf("user %d was not hydrated", target.ID)
+			}
+			return user, nil
+		}},
+		{name: "ChannelHistoryUsersForViewer", read: func() (User, error) {
+			users, err := s.ChannelHistoryUsersForViewer(ctx, owner.ID, []int64{target.ID})
+			if err != nil {
+				return User{}, err
+			}
+			return findChannelHistoryUser(users)
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			user, err := test.read()
+			if err != nil {
+				t.Fatalf("read hydrated user: %v", err)
+			}
+			if !user.IsOnline || user.LastSeenAt == nil || !user.LastSeenAt.Equal(expectedStatus.lastSeen) {
+				t.Fatalf("hydrated user = %+v, want pending online status with last-seen timestamp %v", user, expectedStatus.lastSeen)
+			}
+		})
 	}
 }
 

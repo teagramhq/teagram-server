@@ -228,6 +228,11 @@ type Store struct {
 	// Store for the reason profilePartsSnapshotHook is.
 	profilePartsBeforeAssembleHook func(ownerID, clientFileID int64)
 
+	// userFromDBHook is a test-only pause after the database row has been read
+	// and before its captured status overlay is applied. It makes the flush/read
+	// race deterministic without involving scheduler timing.
+	userFromDBHook func()
+
 	// now reads the clock the client-visible rate-limit wait is measured
 	// against. Production always holds time.Now; it is a field so a test can
 	// pin the remainder of an open window to an exact sub-second value instead

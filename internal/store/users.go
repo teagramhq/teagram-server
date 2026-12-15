@@ -332,19 +332,22 @@ func UserFromDB(u db.UserByIDRow) User {
 	}
 }
 
-func (s *Store) userStatusSnapshot() *highFrequencySnapshot {
+// userStatusSnapshot copies the pending overlay. Callers capture it before
+// querying so a flush cannot clear a status between the database read and
+// userFromDB hydration.
+func (s *Store) userStatusSnapshot() map[int64]cachedUserStatus {
 	if s.highFrequencyState == nil {
 		return nil
 	}
 	return s.highFrequencyState.userStatusSnapshot()
 }
 
-func (s *Store) userFromDB(row db.UserByIDRow, snapshot *highFrequencySnapshot) User {
-	user := UserFromDB(row)
-	if snapshot == nil {
-		return user
+func (s *Store) userFromDB(row db.UserByIDRow, snapshot map[int64]cachedUserStatus) User {
+	if hook := s.userFromDBHook; hook != nil {
+		hook()
 	}
-	if status, ok := snapshot.status(user.ID); ok {
+	user := UserFromDB(row)
+	if status, ok := snapshot[user.ID]; ok {
 		lastSeen := status.lastSeen
 		user.IsOnline = status.online
 		user.LastSeenAt = &lastSeen
