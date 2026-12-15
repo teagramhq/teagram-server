@@ -115,6 +115,124 @@ func TestSQLiteHighFrequencyStateAvoidsPerEventWritesAndSurvivesClose(t *testing
 	}
 }
 
+func TestHighFrequencyCallReturnsWhenContextExpiresWaitingForActor(t *testing.T) {
+	requests := make(chan highFrequencyRequest, 1)
+	done := make(chan struct{})
+	defer close(done)
+	state := &highFrequencyState{requests: requests, done: done}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := state.call(ctx, highFrequencyRequest{ctx: ctx, kind: setHighFrequencyStatus})
+		result <- err
+	}()
+
+	request := <-requests
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("call error = %v, want context cancellation", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("call did not return after its context was canceled")
+	}
+
+	request.result <- highFrequencyResponse{}
+}
+
+func TestSQLiteHighFrequencyStatusSnapshotIsUpdatedInPlace(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "status-snapshot.db"), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	}()
+
+	user, err := s.CreateUser(ctx, "+15551279997")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	snapshot := s.userStatusSnapshot()
+	if err := s.SetUserStatus(ctx, user.ID, true); err != nil {
+		t.Fatalf("set online: %v", err)
+	}
+	if got := s.userStatusSnapshot(); got != snapshot {
+		t.Fatal("status update replaced the shared snapshot")
+	}
+	updated, ok, err := s.UserByID(ctx, user.ID)
+	if err != nil || !ok || !updated.IsOnline || updated.LastSeenAt == nil {
+		t.Fatalf("user after status update = %+v, present=%t err=%v; want latest online status", updated, ok, err)
+	}
+}
+
+func TestSQLiteHighFrequencyFlushRetainsStateAfterFailure(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "failed-high-frequency-flush.db"), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	}()
+
+	user, err := s.CreateUser(ctx, "+15551279996")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	base := time.Now()
+	s.now = func() time.Time { return base }
+	if err := s.SetUserStatus(ctx, user.ID, true); err != nil {
+		t.Fatalf("set online: %v", err)
+	}
+	limit := RateLimitConfig{Limit: 10, Window: 24 * time.Hour}
+	if result, err := s.CheckRateLimitCost(ctx, user.ID, typingRateLimitSurface, limit, 1); err != nil || result != nil {
+		t.Fatalf("charge typing counter: result=%+v err=%v", result, err)
+	}
+	if _, err := s.pool.Exec(ctx, `CREATE TRIGGER reject_status_flush BEFORE UPDATE ON users BEGIN SELECT RAISE(ABORT, 'reject status flush'); END`); err != nil {
+		t.Fatalf("install flush failure trigger: %v", err)
+	}
+	if err := s.highFrequencyState.flush(ctx); err == nil {
+		t.Fatal("flush succeeded with a rejecting trigger")
+	}
+	s.now = func() time.Time { return base.Add(2 * time.Hour) }
+	_, typingErr := s.CheckRateLimitCost(ctx, user.ID, typingRateLimitSurface, limit, 1)
+	writeErr := s.SetUserStatus(ctx, user.ID, false)
+	if _, err := s.pool.Exec(ctx, `DROP TRIGGER reject_status_flush`); err != nil {
+		t.Fatalf("remove flush failure trigger: %v", err)
+	}
+	if typingErr == nil {
+		t.Fatal("charged another typing event after the pending state exceeded one flush interval")
+	}
+	if writeErr == nil {
+		t.Fatal("accepted another buffered update after the pending state exceeded one flush interval")
+	}
+	if err := s.SetUserStatus(ctx, user.ID, false); err != nil {
+		t.Fatalf("retry pending flush after removing trigger: %v", err)
+	}
+	stored, err := s.q.UserByID(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("read persisted status after retry: %v", err)
+	}
+	if !stored.IsOnline {
+		t.Fatal("retry did not persist the online status before accepting the next update")
+	}
+	counter, err := s.q.GetRateLimitState(ctx, db.GetRateLimitStateParams{
+		SubjectID: user.ID,
+		Surface:   typingRateLimitSurface,
+	})
+	if err != nil || counter.TokenCount != 1 {
+		t.Fatalf("persisted typing counter after retry = %+v err=%v, want one charge", counter, err)
+	}
+}
+
 func TestSQLiteHighFrequencyFlushBatchesStateInOneTransaction(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

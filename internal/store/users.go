@@ -344,7 +344,7 @@ func (s *Store) userFromDB(row db.UserByIDRow, snapshot *highFrequencySnapshot) 
 	if snapshot == nil {
 		return user
 	}
-	if status, ok := snapshot.statuses[user.ID]; ok {
+	if status, ok := snapshot.status(user.ID); ok {
 		lastSeen := status.lastSeen
 		user.IsOnline = status.online
 		user.LastSeenAt = &lastSeen
