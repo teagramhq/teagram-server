@@ -160,7 +160,6 @@ func (s *Store) UsernameByHandle(ctx context.Context, handle string) (UsernameRe
 				if err != nil {
 					return UsernameResolution{}, false, fmt.Errorf("load user: %w", err)
 				}
-				return UsernameResolution{}, false, errors.New("username owner changed during lookup")
 			}
 			if err != nil {
 				return UsernameResolution{}, false, fmt.Errorf("load user: %w", err)

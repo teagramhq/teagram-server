@@ -54,6 +54,7 @@ func (s *Store) DialogPinsPeerSnapshot(ctx context.Context, ownerID int64, now t
 			_ = activeTx.Rollback(ctx) //nolint:errcheck // best-effort cleanup while returning the original error
 		}
 	}()
+	restarts := 0
 	for {
 		generation := s.userStatusGeneration()
 		tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
@@ -99,6 +100,9 @@ func (s *Store) DialogPinsPeerSnapshot(ctx context.Context, ownerID int64, now t
 				return DialogPinsPeerSnapshot{}, fmt.Errorf("rollback stale dialog pins snapshot: %w", err)
 			}
 			activeTx = nil
+			if err := restartUserStatusSnapshot(&restarts); err != nil {
+				return DialogPinsPeerSnapshot{}, err
+			}
 			continue
 		}
 		// Current basic-group membership can authorize a pin without an existing

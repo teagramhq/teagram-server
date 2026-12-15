@@ -862,7 +862,7 @@ func (h *handlers) handleGetHistory(r *mtproto.Request) (bin.Encoder, error) {
 		}
 		if serr != nil {
 			h.log.Error("get chat history snapshot", "user_id", r.UserID, "chat_id", toID, "err", serr)
-			return nil, errInternal
+			return nil, storeReadRPCError(serr)
 		}
 		return h.chatHistory(r, snapshot)
 	}
@@ -973,7 +973,7 @@ func (h *handlers) handleGetMessages(r *mtproto.Request) (bin.Encoder, error) {
 	snapshot, err := h.store.MessagesForLookupSnapshot(r.Ctx, r.UserID, lookups)
 	if err != nil {
 		h.log.Error("get messages snapshot", "user_id", r.UserID, "err", err)
-		return nil, errInternal
+		return nil, storeReadRPCError(err)
 	}
 	selectedMessages := make([]store.Message, 0, len(snapshot.Results))
 	for _, result := range snapshot.Results {

@@ -290,6 +290,7 @@ func (s *Store) ChatInfoForMemberSnapshot(ctx context.Context, viewerID int64, c
 			_ = activeTx.Rollback(ctx) //nolint:errcheck // best-effort cleanup while returning the original error
 		}
 	}()
+	restarts := 0
 	for {
 		generation := s.userStatusGeneration()
 		snapshot := ChatInfoSnapshot{
@@ -386,6 +387,9 @@ func (s *Store) ChatInfoForMemberSnapshot(ctx context.Context, viewerID int64, c
 					return ChatInfoSnapshot{}, fmt.Errorf("rollback stale chat info snapshot: %w", err)
 				}
 				activeTx = nil
+				if err := restartUserStatusSnapshot(&restarts); err != nil {
+					return ChatInfoSnapshot{}, err
+				}
 				continue
 			}
 			for _, row := range userRows {

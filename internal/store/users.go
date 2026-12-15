@@ -279,6 +279,7 @@ func (s *Store) EntitledUserIDs(ctx context.Context, viewerID int64, ids []int64
 // UserByPhone returns the user for phone, ok=false when absent.
 func (s *Store) UserByPhone(ctx context.Context, phone string) (User, bool, error) {
 	normalized := NormalizePhone(phone)
+	restarts := 0
 	for {
 		generation := s.userStatusGeneration()
 		u, err := s.q.UserByPhone(ctx, &normalized)
@@ -290,6 +291,9 @@ func (s *Store) UserByPhone(ctx context.Context, phone string) (User, bool, erro
 		}
 		statusSnapshot, snapshotGeneration := s.userStatusSnapshotForGeneration([]int64{u.ID})
 		if generation != snapshotGeneration {
+			if err := restartUserStatusSnapshot(&restarts); err != nil {
+				return User{}, false, fmt.Errorf("user by phone: %w", err)
+			}
 			continue
 		}
 		return s.userFromDB(db.UserByIDRow(u), statusSnapshot), true, nil
@@ -378,6 +382,24 @@ func (s *Store) userStatusSnapshotForGenerationIfCurrent(
 	}
 	snapshot, currentGeneration := s.userStatusSnapshotForGeneration(userIDs)
 	return snapshot, currentGeneration == generation
+}
+
+const maxUserStatusSnapshotRestarts = 3
+
+// ErrUserStatusSnapshotRetry reports sustained presence flush contention while
+// hydrating users. The caller can safely retry the read after a short delay.
+var ErrUserStatusSnapshotRetry = errors.New("user status snapshot changed during read")
+
+func restartUserStatusSnapshot(restarts *int) error {
+	if *restarts >= maxUserStatusSnapshotRestarts {
+		return fmt.Errorf(
+			"user status snapshot changed after %d restarts: %w",
+			*restarts,
+			ErrUserStatusSnapshotRetry,
+		)
+	}
+	(*restarts)++
+	return nil
 }
 
 func (s *Store) userFromDB(row db.UserByIDRow, snapshot map[int64]cachedUserStatus) User {
@@ -673,6 +695,7 @@ func (s *Store) updateUsername(ctx context.Context, userID int64, username strin
 // matched against the stored name_tsv tsvector (first_name + last_name) using
 // plainto_tsquery on the 'simple' dictionary.
 func (s *Store) SearchContacts(ctx context.Context, ownerID int64, query string, limit int32) ([]User, error) {
+	restarts := 0
 	for {
 		generation := s.userStatusGeneration()
 		rows, err := s.q.SearchContactsByName(ctx, db.SearchContactsByNameParams{
@@ -692,6 +715,9 @@ func (s *Store) SearchContacts(ctx context.Context, ownerID int64, query string,
 		}
 		statusSnapshot, snapshotGeneration := s.userStatusSnapshotForGeneration(ids)
 		if generation != snapshotGeneration {
+			if err := restartUserStatusSnapshot(&restarts); err != nil {
+				return nil, fmt.Errorf("search contacts: %w", err)
+			}
 			continue
 		}
 		out := make([]User, len(rows))

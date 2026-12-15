@@ -65,6 +65,7 @@ func (s *Store) PeerDialogsSnapshot(ctx context.Context, ownerID int64, peers []
 			_ = activeTx.Rollback(ctx) //nolint:errcheck // best-effort cleanup while returning the original error
 		}
 	}()
+	restarts := 0
 	for {
 		generation := s.userStatusGeneration()
 		tx, err := s.beginTx(ctx, pgx.TxOptions{
@@ -86,6 +87,9 @@ func (s *Store) PeerDialogsSnapshot(ctx context.Context, ownerID int64, peers []
 				return PeerDialogsSnapshot{}, fmt.Errorf("rollback stale peer dialogs snapshot: %w", err)
 			}
 			activeTx = nil
+			if err := restartUserStatusSnapshot(&restarts); err != nil {
+				return PeerDialogsSnapshot{}, err
+			}
 			continue
 		}
 		if err := tx.Commit(ctx); err != nil {

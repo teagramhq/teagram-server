@@ -872,6 +872,11 @@ func CreateRowUsersForTest(snapshot store.ChatListInfoSnapshot, chatID int64) ([
 	return createRowUsers(snapshot, chatID)
 }
 
+// StoreReadRPCErrorForTest exposes storeReadRPCError to the external test package.
+func StoreReadRPCErrorForTest(err error) error {
+	return storeReadRPCError(err)
+}
+
 // LoadChatsFromSnapshotForTest exposes loadChatsFromSnapshot for the external api_test package.
 func LoadChatsFromSnapshotForTest(s *store.Store, chatIDs []int64, viewerID int64, snapshot store.ChatListInfoSnapshot) ([]tg.ChatClass, error) {
 	return testHandlers(s).loadChatsFromSnapshot(context.Background(), chatIDs, viewerID, snapshot)

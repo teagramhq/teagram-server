@@ -73,6 +73,7 @@ func (s *Store) MessagesForLookupSnapshot(ctx context.Context, ownerID int64, lo
 			_ = activeTx.Rollback(ctx) //nolint:errcheck // best-effort cleanup while returning the original error
 		}
 	}()
+	restarts := 0
 	for {
 		generation := s.userStatusGeneration()
 		snapshot := emptyMessagesReadSnapshot(len(lookups))
@@ -221,6 +222,9 @@ func (s *Store) MessagesForLookupSnapshot(ctx context.Context, ownerID int64, lo
 				return MessagesReadSnapshot{}, fmt.Errorf("rollback stale messages read snapshot: %w", err)
 			}
 			activeTx = nil
+			if err := restartUserStatusSnapshot(&restarts); err != nil {
+				return MessagesReadSnapshot{}, err
+			}
 			continue
 		}
 		if err = tx.Commit(ctx); err != nil {

@@ -625,7 +625,7 @@ func (h *handlers) handleGetFullChat(r *mtproto.Request) (bin.Encoder, error) {
 	snapshot, err := h.store.ChatInfoForMemberSnapshot(r.Ctx, r.UserID, []int64{req.ChatID})
 	if err != nil {
 		h.log.Error("get full chat", "chat_id", req.ChatID, "user_id", r.UserID, "err", err)
-		return nil, errInternal
+		return nil, storeReadRPCError(err)
 	}
 	chat, ok := snapshot.Chats[req.ChatID]
 	if !ok {

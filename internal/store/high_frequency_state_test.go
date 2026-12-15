@@ -857,6 +857,92 @@ func TestSQLiteUserByPhoneRetriesWhenFlushOverlapsLookup(t *testing.T) {
 	}
 }
 
+func TestSQLiteUserByPhoneBoundsRetriesAcrossRepeatedFlushes(t *testing.T) {
+	const interval = 10 * time.Millisecond
+	ctx := context.Background()
+	s, err := Open(
+		ctx,
+		"sqlite:"+filepath.Join(t.TempDir(), "phone-status-repeated-flushes.db"),
+		pgtest.EncKey(),
+		WithoutBlobStore(),
+		WithSQLiteHighFrequencyFlushInterval(interval),
+	)
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	}()
+	user, err := s.CreateUser(ctx, "+15551279984")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	baseQuerier := s.q
+	lookup := &flushDuringUserByPhoneReadQuerier{
+		Querier:  baseQuerier,
+		store:    s,
+		userID:   user.ID,
+		interval: interval,
+	}
+	s.q = lookup
+	defer func() { s.q = baseQuerier }()
+
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, _, err = s.UserByPhone(readCtx, user.Phone)
+	if err == nil {
+		t.Fatal("lookup succeeded despite a status flush overlapping every read")
+	}
+	if !errors.Is(err, ErrUserStatusSnapshotRetry) {
+		t.Fatalf("lookup error = %v, want the retryable status snapshot error", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lookup reached its deadline instead of returning a bounded retry error: %v", err)
+	}
+	if lookup.flushes < 2 {
+		t.Fatalf("lookup overlapped %d periodic status flushes, want more than one", lookup.flushes)
+	}
+}
+
+type flushDuringUserByPhoneReadQuerier struct {
+	Querier
+
+	store    *Store
+	userID   int64
+	interval time.Duration
+	reads    int
+	flushes  int
+}
+
+func (querier *flushDuringUserByPhoneReadQuerier) UserByPhone(ctx context.Context, phone *string) (db.UserByPhoneRow, error) {
+	row, err := querier.Querier.UserByPhone(ctx, phone)
+	querier.reads++
+	if err != nil {
+		return row, err
+	}
+
+	generation := querier.store.userStatusGeneration()
+	if err := querier.store.SetUserStatus(ctx, querier.userID, querier.reads%2 == 1); err != nil {
+		return row, err
+	}
+	ticker := time.NewTicker(querier.interval / 5)
+	defer ticker.Stop()
+	for {
+		if querier.store.userStatusGeneration() > generation {
+			querier.flushes++
+			return row, nil
+		}
+		select {
+		case <-ctx.Done():
+			return row, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 type flushAfterUserByPhoneReadQuerier struct {
 	Querier
 
@@ -1037,6 +1123,32 @@ func TestUsernameByHandleRetriesOnlyWithSQLiteHighFrequencyState(t *testing.T) {
 				t.Fatalf("user reads = %d, want 1", lookup.userReads)
 			}
 		})
+	}
+}
+
+func TestUsernameByHandleReturnsResolvedUserWhenOwnerDiffersInPostgres(t *testing.T) {
+	phone := "+15551279983"
+	lookup := &changingUsernameOwnerQuerier{
+		staleOwnerID:   1,
+		currentOwnerID: 2,
+		user: db.GetUserByUsernameRow{
+			ID:       2,
+			Kind:     "user",
+			Phone:    &phone,
+			Username: "resolved_handle",
+		},
+	}
+	s := &Store{q: lookup}
+
+	resolution, ok, err := s.UsernameByHandle(context.Background(), "resolved_handle")
+	if err != nil || !ok {
+		t.Fatalf("Postgres username lookup: resolution=%+v ok=%t err=%v", resolution, ok, err)
+	}
+	if resolution.User.ID != lookup.currentOwnerID {
+		t.Fatalf("resolved user ID = %d, want the user returned by GetUserByUsername (%d)", resolution.User.ID, lookup.currentOwnerID)
+	}
+	if lookup.ownerReads != 1 || lookup.userReads != 1 {
+		t.Fatalf("Postgres username reads: owner=%d user=%d, want one query of each", lookup.ownerReads, lookup.userReads)
 	}
 }
 
