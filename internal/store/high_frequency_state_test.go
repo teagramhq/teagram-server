@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -224,13 +225,15 @@ func TestSQLiteHighFrequencyStatusSnapshotSurvivesFlushBetweenReadAndHydration(t
 
 func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 	ctx := context.Background()
-	// Several hydration queries do not have SQLite adapters yet; enable the
-	// same pending-state actor on PostgreSQL to cover every shared hydration path.
-	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
+	// Several hydration queries lack SQLite adapters. PostgreSQL covers every
+	// hydration path; SQLite runs the subset its adapter supports.
+	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	s.highFrequencyState = newHighFrequencyState(s, time.Hour)
+	if s.highFrequencyState == nil {
+		s.highFrequencyState = newHighFrequencyState(s, time.Hour)
+	}
 	defer func() {
 		if err := s.Close(); err != nil {
 			t.Errorf("close store: %v", err)
@@ -298,14 +301,15 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 	}
 
 	tests := []struct {
-		name string
-		read func() (User, error)
+		name            string
+		sqliteSupported bool
+		read            func() (User, error)
 	}{
-		{name: "CreateUser", read: func() (User, error) {
+		{name: "CreateUser", sqliteSupported: true, read: func() (User, error) {
 			user, err := s.CreateUser(ctx, target.Phone)
 			return user, err
 		}},
-		{name: "UserByID", read: func() (User, error) {
+		{name: "UserByID", sqliteSupported: true, read: func() (User, error) {
 			user, ok, err := s.UserByID(ctx, target.ID)
 			if err != nil {
 				return User{}, err
@@ -315,7 +319,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return user, nil
 		}},
-		{name: "UsersByID", read: func() (User, error) {
+		{name: "UsersByID", sqliteSupported: true, read: func() (User, error) {
 			users, err := s.UsersByID(ctx, []int64{target.ID})
 			if err != nil {
 				return User{}, err
@@ -326,7 +330,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return user, nil
 		}},
-		{name: "UserByPhone", read: func() (User, error) {
+		{name: "UserByPhone", sqliteSupported: true, read: func() (User, error) {
 			user, ok, err := s.UserByPhone(ctx, target.Phone)
 			if err != nil {
 				return User{}, err
@@ -336,7 +340,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return user, nil
 		}},
-		{name: "SearchContacts", read: func() (User, error) {
+		{name: "SearchContacts", sqliteSupported: true, read: func() (User, error) {
 			users, err := s.SearchContacts(ctx, owner.ID, "Presence", 10)
 			if err != nil {
 				return User{}, err
@@ -354,7 +358,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return findUsers(users)
 		}},
-		{name: "UsernameByHandle", read: func() (User, error) {
+		{name: "UsernameByHandle", sqliteSupported: true, read: func() (User, error) {
 			resolution, ok, err := s.UsernameByHandle(ctx, "presence_target")
 			if err != nil {
 				return User{}, err
@@ -364,7 +368,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return resolution.User, nil
 		}},
-		{name: "PeerSettingsForViewer", read: func() (User, error) {
+		{name: "PeerSettingsForViewer", sqliteSupported: true, read: func() (User, error) {
 			snapshot, ok, err := s.PeerSettingsForViewer(ctx, owner.ID, PeerDialogKey{PeerType: PeerTypeUser, PeerID: target.ID})
 			if err != nil {
 				return User{}, err
@@ -437,7 +441,11 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			return findChannelHistoryUser(users)
 		}},
 	}
+	sqlite := os.Getenv("TG_DIALECT") == "sqlite"
 	for _, test := range tests {
+		if sqlite && !test.sqliteSupported {
+			continue
+		}
 		t.Run(test.name, func(t *testing.T) {
 			user, err := test.read()
 			if err != nil {
