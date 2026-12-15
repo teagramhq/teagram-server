@@ -439,7 +439,8 @@ LEFT JOIN channel_messages AS top
        AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
      ORDER BY post.local_id DESC
      LIMIT 1
- );
+ )
+ORDER BY c.id;
 `
 
 type ChannelDialogsForUserParams struct {

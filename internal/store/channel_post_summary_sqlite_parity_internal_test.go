@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 )
 
 type channelPostSummaryDialogParity struct {
+	ChannelID   int64
 	Title       string
 	ReadMaxID   int64
 	UnreadCount int
@@ -67,8 +69,8 @@ func TestChannelPostSummaryQueriesMatchPostgres(t *testing.T) {
 		}
 	})
 
-	setChannelPostSummaryIDSource(postgres, []int64{3_000_000_001, 3_000_000_001, 3_000_000_002})
-	setChannelPostSummaryIDSource(sqliteStore, []int64{3_000_000_001, 3_000_000_001, 3_000_000_002})
+	setChannelPostSummaryIDSource(postgres, []int64{3_000_000_002, 3_000_000_002, 3_000_000_001})
+	setChannelPostSummaryIDSource(sqliteStore, []int64{3_000_000_002, 3_000_000_002, 3_000_000_001})
 	postgresFixture := seedChannelPostSummaryParity(t, ctx, postgres, "+15551250351")
 	sqliteFixture := seedChannelPostSummaryParity(t, ctx, sqliteStore, "+15551250351")
 
@@ -98,6 +100,33 @@ func TestChannelPostSummaryQueriesMatchPostgres(t *testing.T) {
 		`, fixture.channelIDs[0]); err != nil {
 			t.Fatalf("mark expiring summaries unready: %v", err)
 		}
+		var expiringReady bool
+		var expiringNodeCount int64
+		if err := fixture.store.pool.QueryRow(ctx, `
+			SELECT state.expiring_ready,
+			       (SELECT count(*) FROM channel_post_summaries AS summary
+			        WHERE summary.channel_id = state.channel_id AND summary.scope_kind IN (2, 3))
+			FROM channel_post_summary_state AS state
+			WHERE state.channel_id = $1
+		`, fixture.channelIDs[0]).Scan(&expiringReady, &expiringNodeCount); err != nil {
+			t.Fatalf("read expiring summary readiness before fallback count: %v", err)
+		}
+		if expiringReady || expiringNodeCount != 0 {
+			t.Fatalf("expiring summaries before fallback count = ready %v, %d nodes; want unready and no nodes", expiringReady, expiringNodeCount)
+		}
+		fallbackHistory, err := fixture.store.q.CountChannelHistory(ctx, db.CountChannelHistoryParams{
+			ChannelID: fixture.channelIDs[0],
+			OwnerID:   fixture.readerID,
+		})
+		if err != nil {
+			t.Fatalf("count channel history before expiring summary rebuild: %v", err)
+		}
+		if fallbackHistory.ExpiredPostCount != 1 {
+			t.Fatalf("fallback expired post count = %d, want 1 while expiring summaries are unready", fallbackHistory.ExpiredPostCount)
+		}
+		if got := fallbackHistory.TotalLive - fallbackHistory.ExpiredPostCount + fallbackHistory.ServiceCount; got != 3 {
+			t.Fatalf("fallback channel history count = %d, want 3", got)
+		}
 		initialized, remaining, err := fixture.store.InitializeChannelPostExpiringSummaries(ctx, 10)
 		if err != nil || initialized != 1 || remaining != 0 {
 			t.Fatalf("rebuild expiring summaries = %d initialized, %d remaining, err %v; want 1/0", initialized, remaining, err)
@@ -115,6 +144,23 @@ func TestChannelPostSummaryQueriesMatchPostgres(t *testing.T) {
 	sqliteResult := readChannelPostSummaryQueryParity(t, ctx, sqliteStore, sqliteFixture)
 	if !reflect.DeepEqual(postgresResult, sqliteResult) {
 		t.Fatalf("SQLite summary-backed queries differ from Postgres:\nPostgres: %+v\nSQLite:  %+v", postgresResult, sqliteResult)
+	}
+	wantDialogIDs := append([]int64(nil), sqliteFixture.channelIDs...)
+	slices.Sort(wantDialogIDs)
+	for _, result := range []struct {
+		name string
+		rows []channelPostSummaryDialogParity
+	}{
+		{name: "Postgres", rows: postgresResult.Dialogs},
+		{name: "SQLite", rows: sqliteResult.Dialogs},
+	} {
+		gotDialogIDs := make([]int64, len(result.rows))
+		for i, row := range result.rows {
+			gotDialogIDs[i] = row.ChannelID
+		}
+		if !reflect.DeepEqual(gotDialogIDs, wantDialogIDs) {
+			t.Fatalf("%s channel dialog IDs = %v, want ascending IDs %v", result.name, gotDialogIDs, wantDialogIDs)
+		}
 	}
 }
 
@@ -314,6 +360,7 @@ func readChannelPostSummaryQueryParity(
 			topMessage = row.Top.Message
 		}
 		dialogParity = append(dialogParity, channelPostSummaryDialogParity{
+			ChannelID:   row.Channel.ID,
 			Title:       row.Channel.Title,
 			ReadMaxID:   row.ReadInboxMaxID,
 			UnreadCount: row.UnreadCount,
