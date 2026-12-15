@@ -1320,7 +1320,10 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 }
 
 func TestHighFrequencyHydrationReadsRetryOverlappingFlushes(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses repeatable-read snapshots for hydration retries")
+	pgtest.SkipSQLite(
+		t,
+		"uses PostgreSQL repeatable-read snapshots to force a flush between user query and status capture",
+	)
 	ctx := context.Background()
 	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
 	if err != nil {
