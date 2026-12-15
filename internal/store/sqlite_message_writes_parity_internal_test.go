@@ -393,31 +393,117 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 		t.Fatalf("duplicate dialog keys: SQLite error=%v, Postgres error=%v; both must reject duplicates", sqliteDuplicateErr, postgresDuplicateErr)
 	}
 
-	for _, pair := range []struct {
-		name   string
-		store  *Store
-		owner  User
-		sender User
-	}{{"Postgres", postgres, postgresOwner, postgresSender}, {"SQLite", sqliteStore, sqliteOwner, sqliteSender}} {
-		if err := pair.store.q.InsertMessage(ctx, db.InsertMessageParams{
-			OwnerID: pair.owner.ID, LocalID: 10, PeerType: int16(PeerTypeUser),
-			PeerID: pair.sender.ID, FromID: pair.sender.ID, Message: "incoming bot event",
-			Out: false, RandomID: 8110,
+	stickerDocumentID := int64(-916)
+	botEventFixtures := []struct {
+		name              string
+		localID           int64
+		pts               int64
+		message           string
+		nonHumanSender    bool
+		out               bool
+		actionType        int16
+		fileID            int64
+		stickerDocumentID *int64
+	}{
+		{name: "eligible", localID: 10, pts: 4, message: "incoming bot event"},
+		{name: "outgoing", localID: 11, pts: 5, message: "outgoing bot event", out: true},
+		{name: "deleted", localID: 12, pts: 6, message: "deleted bot event"},
+		{name: "expired", localID: 13, pts: 7, message: "expired bot event"},
+		{name: "action", localID: 14, pts: 8, message: "action bot event", actionType: 1},
+		{name: "file", localID: 15, pts: 9, message: "file bot event", fileID: 915},
+		{name: "sticker", localID: 16, pts: 10, message: "sticker bot event", stickerDocumentID: &stickerDocumentID},
+		{name: "poll copy", localID: 17, pts: 11, message: "poll bot event"},
+		{name: "empty text", localID: 18, pts: 12},
+		{name: "non-human sender", localID: 19, pts: 13, message: "bot sender event", nonHumanSender: true},
+	}
+	insertBotEvents := func(pairName string, s *Store, owner, sender User) {
+		t.Helper()
+		botSenderID, err := s.q.CreateBotUser(ctx, "bot event sender")
+		if err != nil {
+			t.Fatalf("create %s bot event sender: %v", pairName, err)
+		}
+		ownerIDs := make([]int64, 0, len(botEventFixtures))
+		pts := make([]int64, 0, len(botEventFixtures))
+		localIDs := make([]int64, 0, len(botEventFixtures))
+		for _, fixture := range botEventFixtures {
+			fromID := sender.ID
+			if fixture.nonHumanSender {
+				fromID = botSenderID
+			}
+			if err := s.q.InsertMessage(ctx, db.InsertMessageParams{
+				OwnerID: owner.ID, LocalID: fixture.localID, PeerType: int16(PeerTypeUser),
+				PeerID: fromID, FromID: fromID, Message: fixture.message, Out: fixture.out,
+				RandomID: 8100 + fixture.localID, ActionType: fixture.actionType,
+				FileID: fixture.fileID, StickerDocumentID: fixture.stickerDocumentID,
+			}); err != nil {
+				t.Fatalf("insert %s %s message: %v", pairName, fixture.name, err)
+			}
+			ownerIDs = append(ownerIDs, owner.ID)
+			pts = append(pts, fixture.pts)
+			localIDs = append(localIDs, fixture.localID)
+		}
+		dateSQL := `UPDATE messages SET date = '2026-01-02T03:04:05Z' WHERE owner_id = $1 AND local_id BETWEEN 10 AND 19`
+		if _, ok := s.pool.(*sqlitePool); ok {
+			dateSQL = `UPDATE messages SET date = 1767323045000000 WHERE owner_id = ?1 AND local_id BETWEEN 10 AND 19`
+		}
+		if _, err := s.pool.Exec(ctx, dateSQL, owner.ID); err != nil {
+			t.Fatalf("set %s bot event timestamps: %v", pairName, err)
+		}
+		if err := messageWriteExec(ctx, s,
+			`UPDATE messages SET deleted = true WHERE owner_id = $1 AND local_id = $2`,
+			`UPDATE messages SET deleted = 1 WHERE owner_id = ?1 AND local_id = ?2`, owner.ID, int64(12)); err != nil {
+			t.Fatalf("mark %s deleted bot event: %v", pairName, err)
+		}
+		if err := messageWriteExec(ctx, s,
+			`UPDATE messages SET expires_at = '2020-01-01T00:00:00Z' WHERE owner_id = $1 AND local_id = $2`,
+			`UPDATE messages SET expires_at = 1577836800000000 WHERE owner_id = ?1 AND local_id = ?2`, owner.ID, int64(13)); err != nil {
+			t.Fatalf("expire %s bot event: %v", pairName, err)
+		}
+		poll, err := s.q.InsertPoll(ctx, db.InsertPollParams{
+			ID: 81_017, CreatorID: owner.ID, SourceLocalID: 17,
+			Question: []byte("poll copy"), DescriptionEntities: `{"version":1,"entities":[]}`,
+		})
+		if err != nil {
+			t.Fatalf("insert %s bot event poll: %v", pairName, err)
+		}
+		if _, err := s.q.InsertPollMessageCopy(ctx, db.InsertPollMessageCopyParams{
+			OwnerID: owner.ID, LocalID: 17, PollID: poll.ID,
 		}); err != nil {
-			t.Fatalf("insert %s incoming message: %v", pair.name, err)
+			t.Fatalf("insert %s bot event poll copy: %v", pairName, err)
 		}
-		dateSQL := "UPDATE messages SET date = '2026-01-02T03:04:05Z' WHERE owner_id = $1 AND local_id = $2"
-		if _, ok := pair.store.pool.(*sqlitePool); ok {
-			dateSQL = "UPDATE messages SET date = 1767323045000000 WHERE owner_id = ?1 AND local_id = ?2"
-		}
-		if _, err := pair.store.pool.Exec(ctx, dateSQL, pair.owner.ID, int64(10)); err != nil {
-			t.Fatalf("set %s bot event timestamp: %v", pair.name, err)
-		}
-		if err := pair.store.q.InsertNewMessageEvents(ctx, db.InsertNewMessageEventsParams{
-			OwnerIds: []int64{pair.owner.ID}, Pts: []int64{4},
-			Type: int16(EventNewMessage), LocalIds: []int64{10},
+		if err := s.q.InsertNewMessageEvents(ctx, db.InsertNewMessageEventsParams{
+			OwnerIds: ownerIDs, Pts: pts, Type: int16(EventNewMessage), LocalIds: localIDs,
 		}); err != nil {
-			t.Fatalf("insert %s bot event: %v", pair.name, err)
+			t.Fatalf("insert %s bot events: %v", pairName, err)
+		}
+	}
+	insertBotEvents("Postgres", postgres, postgresOwner, postgresSender)
+	insertBotEvents("SQLite", sqliteStore, sqliteOwner, sqliteSender)
+
+	assertBotEventEligibility := func(name string, owner User, rows []db.BotMessageEventsRow) {
+		for i, fixture := range botEventFixtures {
+			var found *db.BotMessageEventsRow
+			for i := range rows {
+				if rows[i].Pts == fixture.pts {
+					found = &rows[i]
+					break
+				}
+			}
+			if found == nil {
+				t.Errorf("%s %s event at pts %d is missing from the bounded event window", name, fixture.name, fixture.pts)
+				continue
+			}
+			if i == 0 {
+				if found.MessageOwnerID != owner.ID || found.MessageLocalID != fixture.localID ||
+					found.MessageText != fixture.message || !found.HasHumanSender || found.SenderID == 0 {
+					t.Errorf("%s eligible event did not retain its message: %+v", name, *found)
+				}
+				continue
+			}
+			if found.MessageOwnerID != 0 || found.MessageLocalID != 0 || found.MessageText != "" ||
+				found.MessageFromID != 0 || found.HasHumanSender || found.SenderID != 0 {
+				t.Errorf("%s %s event exposed ineligible message data: %+v", name, fixture.name, *found)
+			}
 		}
 	}
 	postgresBotEvents, err := postgres.q.BotMessageEvents(ctx, db.BotMessageEventsParams{
@@ -432,6 +518,8 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read SQLite bot events: %v", err)
 	}
+	assertBotEventEligibility("Postgres", postgresOwner, postgresBotEvents)
+	assertBotEventEligibility("SQLite", sqliteOwner, sqliteBotEvents)
 	for i := range postgresBotEvents {
 		postgresBotEvents[i].MessageDate.Time = postgresBotEvents[i].MessageDate.Time.UTC().Round(0)
 		sqliteBotEvents[i].MessageDate.Time = sqliteBotEvents[i].MessageDate.Time.UTC().Round(0)

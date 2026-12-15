@@ -108,6 +108,10 @@ LEFT JOIN messages AS m
  AND e.type = 1
  AND m.peer_type = 1
  AND m.peer_id = m.from_id
+ AND EXISTS (
+     SELECT 1 FROM users AS human_sender
+     WHERE human_sender.id = m.from_id AND human_sender.kind = 'human'
+ )
  AND m.out = false
  AND m.deleted = false
  AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())

@@ -1076,9 +1076,9 @@ func TestAllocatorInventoryRecordsUnguardedClasses(t *testing.T) {
 	}
 }
 
-// TestAllocatorInventoryDatabaseNoReuseMechanisms checks the schema mechanisms
-// behind the inventory's no-reuse claims.
-func TestAllocatorInventoryDatabaseNoReuseMechanisms(t *testing.T) {
+// TestAllocatorInventoryDurableNoReuse checks the schema mechanisms behind the
+// inventory's no-reuse claims.
+func TestAllocatorInventoryDurableNoReuse(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses PostgreSQL sequence catalog queries through StorePool")
 	t.Parallel()
 	ctx := context.Background()
@@ -1097,11 +1097,10 @@ func TestAllocatorInventoryDatabaseNoReuseMechanisms(t *testing.T) {
 	}
 }
 
-// TestAllocatorInventoryDurableNoReuse records the scope of every no-reuse
-// claim. Random draws are live-row unique only, so the inventory names them as
-// lifetime exclusion pending acceptance. This contract check is dialect
-// independent; database-specific sequence and index checks live above.
-func TestAllocatorInventoryDurableNoReuse(t *testing.T) {
+// TestAllocatorInventoryNoReuseScope records the scope of every no-reuse claim.
+// Random draws are live-row unique only, so the inventory names them as
+// lifetime exclusion pending acceptance.
+func TestAllocatorInventoryNoReuseScope(t *testing.T) {
 	t.Parallel()
 	inventory := allocatorInventory()
 

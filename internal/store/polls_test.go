@@ -187,7 +187,26 @@ func TestPollDrawUsesControlledSource(t *testing.T) {
 		t.Errorf("repeated poll collisions took %d draws, want exactly %d", drawCount, store.PollIDAttempts)
 	}
 
-	channel := mustChannel(t, s, creator.ID, "controlled poll channel")
+	channelID := time.Now().UnixNano()
+	for _, fixture := range []struct {
+		query string
+		args  []any
+	}{
+		{
+			query: `INSERT INTO channels (id, title, about, creator_id, megagroup) VALUES ($1, 'controlled poll channel', '', $2, false)`,
+			args:  []any{channelID, creator.ID},
+		},
+		{query: `INSERT INTO channel_state (channel_id) VALUES ($1)`, args: []any{channelID}},
+		{
+			query: `INSERT INTO channel_participants (channel_id, user_id, role, join_pts) VALUES ($1, $2, 2, 0)`,
+			args:  []any{channelID, creator.ID},
+		},
+	} {
+		if err := store.ExecStoreSQLForTest(ctx, s, fixture.query, fixture.args...); err != nil {
+			t.Fatalf("seed controlled poll channel: %v", err)
+		}
+	}
+	channel := store.Channel{ID: channelID}
 	draws = []int64{73, 75}
 	drawCount = 0
 	store.SetPollIDSource(s, func() (int64, error) {
@@ -1253,9 +1272,20 @@ func pollAnswer(t *testing.T, poll store.Poll, option string) store.PollAnswer {
 
 func pollRowCount(t *testing.T, s *store.Store) int64 {
 	t.Helper()
+	rows, err := store.QueryStoreSQLForTest(context.Background(), s, "SELECT count(*) FROM polls")
+	if err != nil {
+		t.Fatalf("query poll row count: %v", err)
+	}
+	defer rows.Close()
 	var count int64
-	if err := store.StorePool(s).QueryRow(context.Background(), "SELECT count(*) FROM polls").Scan(&count); err != nil {
+	if !rows.Next() {
+		t.Fatalf("read poll row count: %v", rows.Err())
+	}
+	if err := rows.Scan(&count); err != nil {
 		t.Fatalf("count poll rows: %v", err)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate poll row count: %v", err)
 	}
 	return count
 }
