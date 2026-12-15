@@ -136,55 +136,61 @@ func (s *Store) UsernameHandleTaken(ctx context.Context, handle string) (bool, e
 // cleared its username, the usernames row is deleted in the same transaction
 // (see UpdateUsername), so a stale row cannot exist.
 func (s *Store) UsernameByHandle(ctx context.Context, handle string) (UsernameResolution, bool, error) {
-	statusSnapshot := s.userStatusSnapshot()
-	row, err := s.q.GetUsernameByHandle(ctx, handle)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		return UsernameResolution{}, false, nil
-	case err != nil:
-		return UsernameResolution{}, false, fmt.Errorf("username lookup: %w", err)
-	}
+	for range 2 {
+		row, err := s.q.GetUsernameByHandle(ctx, handle)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return UsernameResolution{}, false, nil
+		case err != nil:
+			return UsernameResolution{}, false, fmt.Errorf("username lookup: %w", err)
+		}
 
-	switch row.OwnerType {
-	case "user":
-		u, err := s.q.GetUserByUsername(ctx, handle)
-		if err != nil {
-			return UsernameResolution{}, false, fmt.Errorf("load user: %w", err)
+		switch row.OwnerType {
+		case "user":
+			statusSnapshot := s.userStatusSnapshotFor([]int64{row.OwnerID})
+			u, err := s.q.GetUserByUsername(ctx, handle)
+			if errors.Is(err, pgx.ErrNoRows) || (err == nil && u.ID != row.OwnerID) {
+				continue
+			}
+			if err != nil {
+				return UsernameResolution{}, false, fmt.Errorf("load user: %w", err)
+			}
+			// Username comes off the joined usernames row — the handle that admitted
+			// this account to the result — for the same reason the channel arm below
+			// takes it off the row: the denormalized users.username copy is not
+			// authoritative, and a writer that released the handle without clearing
+			// the copy must not make two RPCs name the same account differently.
+			return UsernameResolution{Kind: UsernameKindUser, User: s.userFromDB(db.UserByIDRow{
+				ID:                    u.ID,
+				Kind:                  u.Kind,
+				Phone:                 u.Phone,
+				FirstName:             u.FirstName,
+				LastName:              u.LastName,
+				CreatedAt:             u.CreatedAt,
+				IsOnline:              u.IsOnline,
+				LastSeenAt:            u.LastSeenAt,
+				Username:              &u.Username,
+				EmojiStatusDocumentID: u.EmojiStatusDocumentID,
+			}, statusSnapshot)}, true, nil
+		case "channel":
+			c, err := s.q.GetChannelByUsername(ctx, handle)
+			if err != nil {
+				return UsernameResolution{}, false, fmt.Errorf("load channel: %w", err)
+			}
+			ch := channelFromRow(c)
+			// The handle that resolved the channel, off the usernames row, replaces
+			// the denormalized channels.username copy the row carries. The two are
+			// written in one transaction today, but only this row is authoritative,
+			// and contacts.search already reports the handle from it — a writer that
+			// released the handle without clearing the copy must not make the two
+			// RPCs name the same channel differently.
+			ch.Username = &row.Handle
+			return UsernameResolution{Kind: UsernameKindChannel, Channel: ch}, true, nil
+		default:
+			return UsernameResolution{}, false, fmt.Errorf("unknown owner type: %s", row.OwnerType)
 		}
-		// Username comes off the joined usernames row — the handle that admitted
-		// this account to the result — for the same reason the channel arm below
-		// takes it off the row: the denormalized users.username copy is not
-		// authoritative, and a writer that released the handle without clearing
-		// the copy must not make two RPCs name the same account differently.
-		return UsernameResolution{Kind: UsernameKindUser, User: s.userFromDB(db.UserByIDRow{
-			ID:                    u.ID,
-			Kind:                  u.Kind,
-			Phone:                 u.Phone,
-			FirstName:             u.FirstName,
-			LastName:              u.LastName,
-			CreatedAt:             u.CreatedAt,
-			IsOnline:              u.IsOnline,
-			LastSeenAt:            u.LastSeenAt,
-			Username:              &u.Username,
-			EmojiStatusDocumentID: u.EmojiStatusDocumentID,
-		}, statusSnapshot)}, true, nil
-	case "channel":
-		c, err := s.q.GetChannelByUsername(ctx, handle)
-		if err != nil {
-			return UsernameResolution{}, false, fmt.Errorf("load channel: %w", err)
-		}
-		ch := channelFromRow(c)
-		// The handle that resolved the channel, off the usernames row, replaces
-		// the denormalized channels.username copy the row carries. The two are
-		// written in one transaction today, but only this row is authoritative,
-		// and contacts.search already reports the handle from it — a writer that
-		// released the handle without clearing the copy must not make the two
-		// RPCs name the same channel differently.
-		ch.Username = &row.Handle
-		return UsernameResolution{Kind: UsernameKindChannel, Channel: ch}, true, nil
-	default:
-		return UsernameResolution{}, false, fmt.Errorf("unknown owner type: %s", row.OwnerType)
 	}
+	return UsernameResolution{}, false, errors.New("username owner changed during lookup")
 }
 
 // UsernameKind discriminates the type of entity a username resolves to.
