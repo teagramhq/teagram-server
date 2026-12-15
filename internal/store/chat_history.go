@@ -29,6 +29,7 @@ func SetChatHistorySnapshotHook(s *Store, fn func()) { s.chatHistorySnapshotHook
 // when viewerID is a current member. An absent chat and a non-member both
 // return ErrNotMember.
 func (s *Store) ChatHistoryForMemberSnapshot(ctx context.Context, viewerID, chatID int64, offsetID, offsetDate, addOffset, limit int) (ChatHistorySnapshot, error) {
+	statusSnapshot := s.userStatusSnapshot()
 	snapshot := ChatHistorySnapshot{
 		Users:         map[int64]User{},
 		EntitledUsers: map[int64]bool{},
@@ -104,7 +105,7 @@ func (s *Store) ChatHistoryForMemberSnapshot(ctx context.Context, viewerID, chat
 		return ChatHistorySnapshot{}, fmt.Errorf("select chat history users: %w", err)
 	}
 	for _, row := range userRows {
-		snapshot.Users[row.ID] = UserFromDB(db.UserByIDRow(row))
+		snapshot.Users[row.ID] = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
 	}
 	entitledRows, err := qtx.EntitledUserIDs(ctx, db.EntitledUserIDsParams{
 		ViewerID: viewerID,

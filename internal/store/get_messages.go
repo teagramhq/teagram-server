@@ -64,6 +64,7 @@ func (s *Store) MessagesForLookupSnapshot(ctx context.Context, ownerID int64, lo
 	if len(sourceIDs) == 0 {
 		return snapshot, nil
 	}
+	statusSnapshot := s.userStatusSnapshot()
 
 	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
@@ -197,7 +198,7 @@ func (s *Store) MessagesForLookupSnapshot(ctx context.Context, ownerID int64, lo
 		messages = append(messages, messageByLocalID[result.Message.LocalID])
 		delete(messageByLocalID, result.Message.LocalID)
 	}
-	if err = s.hydrateMessagesReadSnapshot(ctx, qtx, ownerID, messages, &snapshot); err != nil {
+	if err = s.hydrateMessagesReadSnapshot(ctx, qtx, ownerID, messages, &snapshot, statusSnapshot); err != nil {
 		return snapshot, err
 	}
 	if err = tx.Commit(ctx); err != nil {
@@ -221,7 +222,7 @@ func emptyMessagesReadSnapshot(resultCount int) MessagesReadSnapshot {
 	}
 }
 
-func (s *Store) hydrateMessagesReadSnapshot(ctx context.Context, qtx Querier, ownerID int64, messages []Message, snapshot *MessagesReadSnapshot) error {
+func (s *Store) hydrateMessagesReadSnapshot(ctx context.Context, qtx Querier, ownerID int64, messages []Message, snapshot *MessagesReadSnapshot, statusSnapshot *highFrequencySnapshot) error {
 	if len(messages) == 0 {
 		return nil
 	}
@@ -273,7 +274,7 @@ func (s *Store) hydrateMessagesReadSnapshot(ctx context.Context, qtx Querier, ow
 		return fmt.Errorf("hydrate messages users: %w", err)
 	}
 	for _, row := range userRows {
-		snapshot.Users[row.ID] = UserFromDB(db.UserByIDRow(row))
+		snapshot.Users[row.ID] = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
 	}
 	entitledRows, err := qtx.EntitledUserIDs(ctx, db.EntitledUserIDsParams{ViewerID: ownerID, Ids: userIDList})
 	if err != nil {

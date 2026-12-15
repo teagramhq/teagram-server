@@ -273,6 +273,7 @@ func (s *Store) ChatListInfoWithRostersAndMarksForMemberSnapshot(ctx context.Con
 // participant row, along with their participants and entitled profile source
 // rows. The membership decision and all hydration share one read-only snapshot.
 func (s *Store) ChatInfoForMemberSnapshot(ctx context.Context, viewerID int64, chatIDs []int64) (ChatInfoSnapshot, error) {
+	statusSnapshot := s.userStatusSnapshot()
 	snapshot := ChatInfoSnapshot{
 		Chats:              map[int64]Chat{},
 		Abouts:             map[int64]string{},
@@ -360,7 +361,7 @@ func (s *Store) ChatInfoForMemberSnapshot(ctx context.Context, viewerID int64, c
 			return ChatInfoSnapshot{}, fmt.Errorf("select chat info users: %w", err)
 		}
 		for _, row := range userRows {
-			snapshot.Users[row.ID] = UserFromDB(db.UserByIDRow(row))
+			snapshot.Users[row.ID] = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
 		}
 		entitledRows, err := qtx.EntitledUserIDs(ctx, db.EntitledUserIDsParams{
 			ViewerID: viewerID,

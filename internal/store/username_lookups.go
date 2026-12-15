@@ -136,6 +136,7 @@ func (s *Store) UsernameHandleTaken(ctx context.Context, handle string) (bool, e
 // cleared its username, the usernames row is deleted in the same transaction
 // (see UpdateUsername), so a stale row cannot exist.
 func (s *Store) UsernameByHandle(ctx context.Context, handle string) (UsernameResolution, bool, error) {
+	statusSnapshot := s.userStatusSnapshot()
 	row, err := s.q.GetUsernameByHandle(ctx, handle)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -155,7 +156,7 @@ func (s *Store) UsernameByHandle(ctx context.Context, handle string) (UsernameRe
 		// takes it off the row: the denormalized users.username copy is not
 		// authoritative, and a writer that released the handle without clearing
 		// the copy must not make two RPCs name the same account differently.
-		return UsernameResolution{Kind: UsernameKindUser, User: UserFromDB(db.UserByIDRow{
+		return UsernameResolution{Kind: UsernameKindUser, User: s.userFromDB(db.UserByIDRow{
 			ID:                    u.ID,
 			Kind:                  u.Kind,
 			Phone:                 u.Phone,
@@ -166,7 +167,7 @@ func (s *Store) UsernameByHandle(ctx context.Context, handle string) (UsernameRe
 			LastSeenAt:            u.LastSeenAt,
 			Username:              &u.Username,
 			EmojiStatusDocumentID: u.EmojiStatusDocumentID,
-		})}, true, nil
+		}, statusSnapshot)}, true, nil
 	case "channel":
 		c, err := s.q.GetChannelByUsername(ctx, handle)
 		if err != nil {

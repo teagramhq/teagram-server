@@ -48,6 +48,7 @@ type DialogPinsPeerSnapshot struct {
 // DialogPinsPeerSnapshot returns the caller's currently visible default-folder
 // pins with the peer dialogs and update state rendered from the same snapshot.
 func (s *Store) DialogPinsPeerSnapshot(ctx context.Context, ownerID int64, now time.Time) (DialogPinsPeerSnapshot, error) {
+	statusSnapshot := s.userStatusSnapshot()
 	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return DialogPinsPeerSnapshot{}, fmt.Errorf("begin dialog pins snapshot: %w", err)
@@ -80,7 +81,7 @@ func (s *Store) DialogPinsPeerSnapshot(ctx context.Context, ownerID int64, now t
 		visiblePins = append(visiblePins, pin)
 		visiblePeers = append(visiblePeers, PeerDialogKey{PeerType: pin.PeerType, PeerID: pin.PeerID})
 	}
-	peerSnapshot, err := s.peerDialogsSnapshotInTx(ctx, tx, ownerID, visiblePeers, true)
+	peerSnapshot, err := s.peerDialogsSnapshotInTx(ctx, tx, ownerID, visiblePeers, true, statusSnapshot)
 	if err != nil {
 		return DialogPinsPeerSnapshot{}, err
 	}

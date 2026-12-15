@@ -192,6 +192,7 @@ func runAdminCommandWithEUID(args []string, stdin io.Reader, stderr io.Writer, e
 		store.WithLogger(quietLog),
 		store.WithPoolConfig(cfg.PostgresPool),
 		store.WithStatementTimeout(cfg.StatementTimeout),
+		store.WithSQLiteHighFrequencyFlushInterval(cfg.SQLiteHighFrequencyFlushInterval),
 		store.WithSessionIP(cfg.SessionIP),
 		store.WithSessionDeviceLabels(cfg.SessionDeviceLabels),
 		store.WithoutBlobStore(),
@@ -296,6 +297,7 @@ func runAdminCreateUserCommand(args []string, stdin io.Reader, stderr io.Writer)
 		store.WithLogger(quietLog),
 		store.WithPoolConfig(cfg.PostgresPool),
 		store.WithStatementTimeout(cfg.StatementTimeout),
+		store.WithSQLiteHighFrequencyFlushInterval(cfg.SQLiteHighFrequencyFlushInterval),
 		store.WithSessionIP(cfg.SessionIP),
 		store.WithSessionDeviceLabels(cfg.SessionDeviceLabels),
 		store.WithoutBlobStore(),
@@ -415,6 +417,7 @@ func runMaintenanceCommand(args []string, log *slog.Logger, _ io.Writer, stderr 
 	storeOptions := []store.Option{
 		store.WithLogger(log),
 		store.WithPoolConfig(cfg.PostgresPool),
+		store.WithSQLiteHighFrequencyFlushInterval(cfg.SQLiteHighFrequencyFlushInterval),
 		store.WithSessionIP(cfg.SessionIP),
 		store.WithSessionDeviceLabels(cfg.SessionDeviceLabels),
 		store.WithoutBlobStore(),
@@ -604,6 +607,7 @@ func runInviteCommand(args []string, log *slog.Logger, stdout, stderr io.Writer)
 		store.WithLogger(log),
 		store.WithPoolConfig(cfg.PostgresPool),
 		store.WithStatementTimeout(cfg.StatementTimeout),
+		store.WithSQLiteHighFrequencyFlushInterval(cfg.SQLiteHighFrequencyFlushInterval),
 		store.WithSessionIP(cfg.SessionIP),
 		store.WithSessionDeviceLabels(cfg.SessionDeviceLabels),
 		store.WithoutBlobStore(),
@@ -748,6 +752,7 @@ func runBotCommandWithIO(args []string, log *slog.Logger, stdin io.Reader, stdou
 		store.WithLogger(log),
 		store.WithPoolConfig(cfg.PostgresPool),
 		store.WithStatementTimeout(cfg.StatementTimeout),
+		store.WithSQLiteHighFrequencyFlushInterval(cfg.SQLiteHighFrequencyFlushInterval),
 		store.WithSessionIP(cfg.SessionIP),
 		store.WithSessionDeviceLabels(cfg.SessionDeviceLabels),
 		store.WithoutBlobStore(),
@@ -1133,6 +1138,7 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) error {
 		store.WithAuthKeyUnbindLogging(cfg.LogAuthKeyUnbinds), store.WithBlobStore(blobs),
 		store.WithPoolConfig(cfg.PostgresPool),
 		store.WithStatementTimeout(cfg.StatementTimeout),
+		store.WithSQLiteHighFrequencyFlushInterval(cfg.SQLiteHighFrequencyFlushInterval),
 		store.WithSessionIP(cfg.SessionIP),
 		store.WithSessionDeviceLabels(cfg.SessionDeviceLabels))
 	if err != nil {

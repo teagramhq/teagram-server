@@ -6762,6 +6762,28 @@ func (q *sqliteQuerier) GetRateLimitExpiresAt(ctx context.Context, arg db.GetRat
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) GetRateLimitState(ctx context.Context, arg db.GetRateLimitStateParams) (db.GetRateLimitStateRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.GetRateLimitStateParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.GetRateLimitStateRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.GetRateLimitState(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.GetRateLimitStateRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.GetRateLimitStateRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.GetRateLimitStateRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) GetSecretChatByAdminRandomID(ctx context.Context, arg db.GetSecretChatByAdminRandomIDParams) (db.SecretChat, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.GetSecretChatByAdminRandomIDParams](arg)
 	if err != nil {
@@ -10920,6 +10942,16 @@ func (q *sqliteQuerier) RevokeUserRegistrationInvites(ctx context.Context, invit
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) ReplaceRateLimitState(ctx context.Context, arg db.ReplaceRateLimitStateParams) error {
+	sqliteArg0, err := sqliteConvert[dbsqlite.ReplaceRateLimitStateParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.ReplaceRateLimitState(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
 func (q *sqliteQuerier) RotateBotToken(ctx context.Context, arg db.RotateBotTokenParams) (int64, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.RotateBotTokenParams](arg)
 	if err != nil {
@@ -11906,6 +11938,28 @@ func (q *sqliteQuerier) SetUserStatus(ctx context.Context, arg db.SetUserStatusP
 		return zero, err
 	}
 	sqliteResult, err := q.queries.SetUserStatus(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SetUserStatusAt(ctx context.Context, arg db.SetUserStatusAtParams) (int64, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SetUserStatusAtParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SetUserStatusAt(ctx, sqliteArg0)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int64

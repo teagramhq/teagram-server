@@ -359,6 +359,9 @@ type Config struct {
 	// bound RPCDeadline puts on the handler side. See
 	// store.WithStatementTimeout. Zero disables it.
 	StatementTimeout time.Duration
+	// SQLiteHighFrequencyFlushInterval bounds how long buffered presence and
+	// typing rate-limit state can remain uncommitted in SQLite mode.
+	SQLiteHighFrequencyFlushInterval time.Duration
 	// ProfileGalleryRetention is how long the identifier-only records of a
 	// gallery mutation have to outlive the gallery rows they describe: the
 	// off-alpha erasure-ledger record for a gallery delete, and the local rows
@@ -1130,8 +1133,9 @@ func load(log *slog.Logger, allowKeyGeneration bool) (Config, error) {
 		MaxPendingLoginConns:  mtproto.DefaultMaxPendingLoginConns,
 		KeyExchangeLimits:     mtproto.DefaultExchangeLimits(),
 
-		RPCDeadline:      mtproto.DefaultRPCDeadline,
-		StatementTimeout: DefaultStatementTimeout,
+		RPCDeadline:                      mtproto.DefaultRPCDeadline,
+		StatementTimeout:                 DefaultStatementTimeout,
+		SQLiteHighFrequencyFlushInterval: store.DefaultSQLiteHighFrequencyFlushInterval,
 
 		// Identifier-only profile retention starts at the restore horizon. The
 		// receipt bound is raised below to the widest horizon it has to clear: the
@@ -1389,6 +1393,13 @@ func load(log *slog.Logger, allowKeyGeneration bool) (Config, error) {
 			return Config{}, errors.New("TG_STATEMENT_TIMEOUT must not be negative, and 0 disables the timeout")
 		}
 		cfg.StatementTimeout = d
+	}
+	if v := os.Getenv("TG_SQLITE_HIGH_FREQUENCY_FLUSH_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return Config{}, errors.New("TG_SQLITE_HIGH_FREQUENCY_FLUSH_INTERVAL must be a positive duration")
+		}
+		cfg.SQLiteHighFrequencyFlushInterval = d
 	}
 	// Identifier-only profile retention, validated against the restore horizon.
 	// The receipt bound also carries the upload variables, so it is checked here,

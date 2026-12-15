@@ -59,6 +59,7 @@ func SetPeerDialogsSnapshotHook(s *Store, fn func()) { s.peerDialogsSnapshotHook
 // User peers from that set may receive a public profile by the validated hash;
 // user ids derived from selected dialog rows remain subject to live entitlement.
 func (s *Store) PeerDialogsSnapshot(ctx context.Context, ownerID int64, peers []PeerDialogKey) (PeerDialogsSnapshot, error) {
+	statusSnapshot := s.userStatusSnapshot()
 	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
@@ -67,7 +68,7 @@ func (s *Store) PeerDialogsSnapshot(ctx context.Context, ownerID int64, peers []
 		return PeerDialogsSnapshot{}, fmt.Errorf("begin peer dialogs snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	snapshot, err := s.peerDialogsSnapshotInTx(ctx, tx, ownerID, peers, false)
+	snapshot, err := s.peerDialogsSnapshotInTx(ctx, tx, ownerID, peers, false, statusSnapshot)
 	if err != nil {
 		return PeerDialogsSnapshot{}, err
 	}
@@ -77,7 +78,7 @@ func (s *Store) PeerDialogsSnapshot(ctx context.Context, ownerID int64, peers []
 	return snapshot, nil
 }
 
-func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx Tx, ownerID int64, peers []PeerDialogKey, includeMembershipOnlyChats bool) (PeerDialogsSnapshot, error) {
+func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx Tx, ownerID int64, peers []PeerDialogKey, includeMembershipOnlyChats bool, statusSnapshot *highFrequencySnapshot) (PeerDialogsSnapshot, error) {
 	snapshot := PeerDialogsSnapshot{
 		CloudDrafts:       map[PeerDialogKey]CloudDraft{},
 		Users:             map[int64]User{},
@@ -292,7 +293,7 @@ func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx Tx, ownerID int6
 		return PeerDialogsSnapshot{}, fmt.Errorf("peer dialog users: %w", err)
 	}
 	for _, row := range userRows {
-		snapshot.Users[row.ID] = UserFromDB(db.UserByIDRow(row))
+		snapshot.Users[row.ID] = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
 	}
 	entitledRows, err := qtx.EntitledUserIDs(ctx, db.EntitledUserIDsParams{ViewerID: ownerID, Ids: userIDs})
 	if err != nil {

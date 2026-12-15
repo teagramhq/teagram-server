@@ -20,6 +20,7 @@ type ChannelHistoryUser struct {
 // ChannelHistoryUsersForViewer loads page authors and their profile metadata
 // in one statement, keeping query count independent of page author count.
 func (s *Store) ChannelHistoryUsersForViewer(ctx context.Context, viewerID int64, ids []int64) ([]ChannelHistoryUser, error) {
+	statusSnapshot := s.userStatusSnapshot()
 	if viewerID <= 0 {
 		return nil, errors.New("channel history users: viewer ID must be positive")
 	}
@@ -43,7 +44,7 @@ func (s *Store) ChannelHistoryUsersForViewer(ctx context.Context, viewerID int64
 
 	users := make([]ChannelHistoryUser, 0, len(rows))
 	for _, row := range rows {
-		user := UserFromDB(db.UserByIDRow{
+		user := s.userFromDB(db.UserByIDRow{
 			ID:                    row.ID,
 			Phone:                 row.Phone,
 			FirstName:             row.FirstName,
@@ -54,7 +55,7 @@ func (s *Store) ChannelHistoryUsersForViewer(ctx context.Context, viewerID int64
 			Username:              row.Username,
 			Kind:                  row.Kind,
 			EmojiStatusDocumentID: row.EmojiStatusDocumentID,
-		})
+		}, statusSnapshot)
 		visibility := LastSeenVisibility{Level: LastSeenAccessCoarse, Bucket: LastSeenBucketRecently}
 		if row.ID != viewerID {
 			visibility, err = lastSeenVisibility(user, lastSeenPrivacyInputs{

@@ -281,6 +281,7 @@ func (s *Store) Contacts(ctx context.Context, ownerID int64) ([]Contact, int, er
 // deterministic contacts hashes. Hash-only checks should use Contacts so they
 // do not hydrate users unnecessarily.
 func (s *Store) ContactsWithUsers(ctx context.Context, ownerID int64) ([]ContactWithUser, int, error) {
+	statusSnapshot := s.userStatusSnapshot()
 	rows, err := s.q.ContactsWithUsers(ctx, ownerID)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list contacts with users: %w", err)
@@ -300,7 +301,7 @@ func (s *Store) ContactsWithUsers(ctx context.Context, ownerID int64) ([]Contact
 		}
 		contacts[i] = ContactWithUser{
 			Contact: Contact{UserID: row.ContactID, Mutual: row.Mutual},
-			User: UserFromDB(db.UserByIDRow{
+			User: s.userFromDB(db.UserByIDRow{
 				ID:                    row.ContactID,
 				FirstName:             row.FirstName,
 				LastName:              row.LastName,
@@ -309,7 +310,7 @@ func (s *Store) ContactsWithUsers(ctx context.Context, ownerID int64) ([]Contact
 				Username:              row.Username,
 				Kind:                  row.Kind,
 				EmojiStatusDocumentID: row.EmojiStatusDocumentID,
-			}),
+			}, statusSnapshot),
 			PhotoID: photoID,
 		}
 	}

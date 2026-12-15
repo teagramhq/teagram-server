@@ -181,5 +181,6 @@ func openSQLiteStore(ctx context.Context, dsn string, encKey []byte, store *Stor
 	store.assemblyHeadroom = int(maxConns) - store.assemblyLimit
 	store.assemblySlots = make(chan struct{}, store.assemblyLimit)
 	store.profileAssemblySlots = make(chan struct{}, min(store.assemblyLimit, max(0, store.assemblyHeadroom-1)))
+	store.highFrequencyState = newHighFrequencyState(store, store.sqliteHighFrequencyFlushInterval)
 	return store, nil
 }

@@ -31,6 +31,7 @@ Rate-limit counts use integer syntax and windows use Go duration syntax. A zero 
 | `TG_PG_MIN_CONNS` | `2` | Minimum pooled sessions, from 0 through `TG_PG_MAX_CONNS` |
 | `TG_PG_MAX_CONN_IDLE_TIME` | `5m` | Positive duration after which idle pooled sessions above the minimum may close |
 | `TG_STATEMENT_TIMEOUT` | `17s` | Postgres timeout for each statement on every pooled session; `0s` disables it |
+| `TG_SQLITE_HIGH_FREQUENCY_FLUSH_INTERVAL` | `1s` | Positive interval for flushing SQLite presence and typing rate-limit state; at most one interval of these values can be lost on a crash |
 | `TG_AUTHKEY_ENC_KEY`| *(required)*     | 64 hex chars (32 bytes) — master key that encrypts auth keys at rest; must stay stable and be the same on every replica, or persisted sessions can no longer be decrypted |
 | `TG_AUTHKEY_ENC_KEY_FILE`| *(unset)*   | Path the master key is read from when `TG_AUTHKEY_ENC_KEY` is empty. A missing file is generated into (0600) on first start as a dev key only when both `TG_REPLICA_ID` and `TG_RSA_KEY_FINGERPRINT` are unset. With either identity pin, the file must already exist; startup never generates a pinned key |
 | `TG_RSA_KEY_PATH`   | `server_key.pem` | Path to the server's RSA private key        |
