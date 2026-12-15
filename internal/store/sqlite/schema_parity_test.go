@@ -77,6 +77,13 @@ var postgresOnlyIndexes = map[string]string{
 	"users_name_tsv_idx":                                              "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
 }
 
+// SQLite-only indexes keep the SQLite dialog-preview plan bounded without
+// changing the PostgreSQL schema or queries.
+var sqliteOnlyIndexes = map[string]string{
+	"channel_messages_visible_local_idx":  "SQLite dialog-preview index for never-expiring posts",
+	"channel_messages_visible_expiry_idx": "SQLite dialog-preview index for expiring posts",
+}
+
 func TestEmbeddedSQLiteSchemaMatchesPostgres(t *testing.T) {
 	t.Parallel()
 	pgtest.SkipSQLite(t, "compares SQLite schema against Postgres metadata")
@@ -1907,6 +1914,7 @@ func compareSchemaIndexes(expected, actual []indexShape) []string {
 	want := make(map[string]int)
 	got := make(map[string]int)
 	seenExceptions := make(map[string]bool)
+	seenSQLiteExceptions := make(map[string]bool)
 	var differences []string
 	for _, index := range expected {
 		if index.method != "btree" {
@@ -1923,6 +1931,10 @@ func compareSchemaIndexes(expected, actual []indexShape) []string {
 		want[indexKey(index)]++
 	}
 	for _, index := range actual {
+		if _, ok := sqliteOnlyIndexes[index.name]; ok {
+			seenSQLiteExceptions[index.name] = true
+			continue
+		}
 		got[indexKey(index)]++
 	}
 	for key, count := range want {
@@ -1938,6 +1950,11 @@ func compareSchemaIndexes(expected, actual []indexShape) []string {
 	for name := range postgresOnlyIndexes {
 		if !seenExceptions[name] {
 			differences = append(differences, "Postgres-only index exception no longer matches an index: "+name)
+		}
+	}
+	for name := range sqliteOnlyIndexes {
+		if !seenSQLiteExceptions[name] {
+			differences = append(differences, "SQLite-only index exception no longer matches an index: "+name)
 		}
 	}
 	return differences
