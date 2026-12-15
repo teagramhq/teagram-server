@@ -189,6 +189,8 @@ type handlers struct {
 	turnstileSignInEnabled bool
 	// Sign-up rejection records are sampled independently by fixed reason class.
 	signUpRejectionLogs signUpRejectionSampler
+	// Bind refusal records are sampled independently by fixed reason class.
+	bindRefusalLogs bindRefusalSampler
 	// dialogFilterSync coordinates connection-local folder recovery with the
 	// replica's committed owner marker.
 	dialogFilterSync *DialogFilterSync

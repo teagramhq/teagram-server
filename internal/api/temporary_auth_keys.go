@@ -84,7 +84,7 @@ func (h *handlers) handleBindTempAuthKey(c *mtproto.Conn, r *mtproto.Request) (b
 	tempID := c.CipherAuthKeyID()
 	var req tg.AuthBindTempAuthKeyRequest
 	if err := req.Decode(r.BodyBuffer()); err != nil {
-		h.logBindRefused(tempID, "malformed request")
+		h.logBindRefused(tempID, bindRefusalMalformedRequest)
 		return nil, errEncryptedMessageInvalid
 	}
 	permValue, found, err := h.store.PermanentAuthKey(r.Ctx, req.PermAuthKeyID)
@@ -93,7 +93,7 @@ func (h *handlers) handleBindTempAuthKey(c *mtproto.Conn, r *mtproto.Request) (b
 		return nil, errInternal
 	}
 	if !found {
-		h.logBindRefused(tempID, "permanent key missing")
+		h.logBindRefused(tempID, bindRefusalPermanentKeyMissing)
 		return nil, errEncryptedMessageInvalid
 	}
 	var permKey crypto.Key
@@ -107,7 +107,7 @@ func (h *handlers) handleBindTempAuthKey(c *mtproto.Conn, r *mtproto.Request) (b
 		ExpiresAt:     req.ExpiresAt,
 	}
 	if err := mtproto.VerifyTempAuthKeyBind(permKey.WithID(), req.EncryptedMessage, want); err != nil {
-		h.logBindRefused(tempID, "encrypted bind failed verification")
+		h.logBindRefused(tempID, bindRefusalVerificationFailed)
 		return nil, errEncryptedMessageInvalid
 	}
 	bound, err := h.store.BindTemporaryAuthKey(r.Ctx, tempID, req.PermAuthKeyID, int64(req.ExpiresAt))
@@ -129,18 +129,12 @@ func (h *handlers) handleBindTempAuthKey(c *mtproto.Conn, r *mtproto.Request) (b
 	if exists && alreadyBound {
 		return nil, errTempAuthKeyAlreadyBound
 	}
-	reason := "temporary key missing"
+	reason := bindRefusalTemporaryKeyMissing
 	if exists {
 		// The same write refuses an expires_at that is not in the future, so
 		// name both causes rather than blame the stored key alone.
-		reason = "temporary key expired or expires_at not in the future"
+		reason = bindRefusalTemporaryKeyExpired
 	}
 	h.logBindRefused(tempID, reason)
 	return nil, errEncryptedMessageInvalid
-}
-
-// logBindRefused records why a bind bound nothing. It carries the temporary
-// key's ID and a fixed reason, never the decrypted inner or any key bytes.
-func (h *handlers) logBindRefused(tempID int64, reason string) {
-	h.log.Info("bind temporary auth key: refused, nothing bound", "temp_auth_key_id", tempID, "reason", reason)
 }
