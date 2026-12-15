@@ -14,7 +14,6 @@ import (
 )
 
 func TestChannelPostSummarySchemaIsInstalled(t *testing.T) {
-	pgtest.SkipSQLite(t, "checks Postgres-only channel summary schema metadata")
 	t.Parallel()
 	s := open(t)
 
@@ -28,7 +27,6 @@ func TestChannelPostSummarySchemaIsInstalled(t *testing.T) {
 }
 
 func TestChannelPostSummaryInitializationCountsExactSuffixes(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -657,6 +655,7 @@ func TestExplicitUnreadSurfacesFailWhenSummariesAreNotReady(t *testing.T) {
 }
 
 func TestChannelPostSummaryFailedRebuildStaysUnavailableAndRetries(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL CHECK constraint DDL to inject a failed rebuild")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

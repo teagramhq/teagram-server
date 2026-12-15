@@ -254,6 +254,9 @@ func TestChannelPollAnswerMediaURLSurvivesCreationRetryAndReloadedHistory(t *tes
 	}
 	assertMediaURL("retried message", *retriedMessage.Poll)
 
+	if err := s.Close(); err != nil {
+		t.Fatalf("close store before reload: %v", err)
+	}
 	reloaded := openStore(t, dsn)
 	history, err := reloaded.ChannelHistory(ctx, channel.ID, 0, 10)
 	if err != nil {
@@ -303,7 +306,7 @@ func TestCreatePollValidatesFixedAnswersBeforeRandomIDDedup(t *testing.T) {
 }
 
 func TestPollSendValidationFailureLeavesNoMessageOrPoll(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw pool to verify poll rows are unchanged")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

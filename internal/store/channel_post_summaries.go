@@ -393,6 +393,9 @@ func (s *Store) initializeChannelPostExpiringSummaries(ctx context.Context, chan
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	rebuilt, err := s.queriesForTx(tx).InitializeChannelPostExpiringSummaries(ctx, channelID)
+	if s.isSQLite() && errors.Is(err, pgx.ErrNoRows) {
+		rebuilt, err = false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("rebuild channel %d expiring summaries: %w", channelID, err)
 	}

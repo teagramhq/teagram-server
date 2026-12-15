@@ -252,12 +252,12 @@ func randomChannelID() (int64, error) {
 // insertChannel writes the channels row under a freshly drawn id, redrawing when
 // the id is already taken.
 //
-// Each attempt runs in its own savepoint (a nested pgx transaction): a unique
-// violation aborts the enclosing transaction otherwise, and the per-account cap
-// read above this must not be redone under a second snapshot. Only a
-// channels_pkey violation is a collision — any other unique violation is a real
-// error and is returned, not retried. Exhausting channelIDAttempts is likewise
-// an error: the sequence is never the answer to a draw that will not land.
+// PostgreSQL attempts run in savepoints because a unique violation aborts the
+// enclosing transaction. SQLite checks the primary key before inserting; its
+// serialized writer makes that check and insert atomic with respect to other
+// SQLite writers, and avoids poisoning the transaction with a failed insert.
+// Exhausting channelIDAttempts is likewise an error: the sequence is never the
+// answer to a draw that will not land.
 func (s *Store) insertChannel(ctx context.Context, tx NotifyingTx, p db.InsertChannelParams) (db.Channel, error) {
 	var last error
 	for range channelIDAttempts {
@@ -266,6 +266,21 @@ func (s *Store) insertChannel(ctx context.Context, tx NotifyingTx, p db.InsertCh
 			return db.Channel{}, err
 		}
 		p.ID = id
+		if s.isSQLite() {
+			_, lookupErr := s.queriesForTx(tx).ChannelByID(ctx, id)
+			if lookupErr == nil {
+				last = fmt.Errorf("channel ID %d is already occupied", id)
+				continue
+			}
+			if !errors.Is(lookupErr, pgx.ErrNoRows) {
+				return db.Channel{}, fmt.Errorf("check channel ID collision: %w", lookupErr)
+			}
+			row, insertErr := s.queriesForTx(tx).InsertChannel(ctx, p)
+			if insertErr == nil {
+				return row, nil
+			}
+			return db.Channel{}, fmt.Errorf("insert channel: %w", insertErr)
+		}
 
 		sp, err := beginPostgresSavepoint(ctx, tx)
 		if err != nil {

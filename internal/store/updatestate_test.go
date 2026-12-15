@@ -4,9 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
-
-	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -73,8 +70,7 @@ func TestUpdateStateEventsSince(t *testing.T) {
 func TestStateCountsUnreadWithoutUpdateStateRow(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	dsn := pgtest.DSN(t)
-	s := openStore(t, dsn)
+	s := open(t)
 	creator := mustUser(t, s, "+15551239011")
 	reader := mustUser(t, s, "+15551239012")
 	channel := mustChannel(t, s, creator.ID, "missing update state")
@@ -86,16 +82,7 @@ func TestStateCountsUnreadWithoutUpdateStateRow(t *testing.T) {
 		t.Fatalf("join channel: %v", err)
 	}
 	post(t, s, channel.ID, creator.ID, "unread post", 901101)
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect to test database: %v", err)
-	}
-	t.Cleanup(func() {
-		if closeErr := conn.Close(ctx); closeErr != nil {
-			t.Errorf("close test database connection: %v", closeErr)
-		}
-	})
-	if _, err = conn.Exec(ctx, `DELETE FROM update_state WHERE user_id = $1`, reader.ID); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s, `DELETE FROM update_state WHERE user_id = $1`, reader.ID); err != nil {
 		t.Fatalf("remove update state row: %v", err)
 	}
 

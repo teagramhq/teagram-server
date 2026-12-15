@@ -133,7 +133,6 @@ func TestForwardChannelSourcePreservesDuplicateRequestMapping(t *testing.T) {
 }
 
 func TestForwardChannelSourceRejectsWholeBatchWhenOnePostIsInvalid(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -164,7 +163,7 @@ func TestForwardChannelSourceRejectsWholeBatchWhenOnePostIsInvalid(t *testing.T)
 }
 
 func TestForwardSkipsTombstoningPostsBeforeSharedFileLock(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
+	pgtest.SkipSQLite(t, "uses PostgreSQL control connections and row locks for forward authorization")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -255,7 +254,7 @@ func TestForwardSkipsTombstoningPostsBeforeSharedFileLock(t *testing.T) {
 }
 
 func TestChannelForwardCopyRemainsDownloadableAfterSourceTakedown(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query FileForDownload")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
