@@ -473,6 +473,56 @@ func TestGroupedTxClosesRollbackRegistrationWhileReplaying(t *testing.T) {
 	}
 }
 
+func TestTxRollbackClosesRollbackRegistrationWhileReplaying(t *testing.T) {
+	connector := &rollbackExecBlockingConnector{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(connector.release) }) }
+	defer release()
+
+	pool := sql.OpenDB(connector)
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close test pool: %v", err)
+		}
+	})
+	conn, err := pool.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("acquire test connection: %v", err)
+	}
+	tx := &Tx{backend: rollbackOnlyTxBackend{}, conn: conn, ctx: context.Background()}
+
+	if !tx.OnRollbackExec("FIRST") {
+		t.Fatal("register first rollback reservation")
+	}
+	rollbackDone := make(chan error, 1)
+	go func() { rollbackDone <- tx.Rollback() }()
+	select {
+	case <-connector.started:
+	case <-time.After(5 * time.Second):
+		release()
+		if err := <-rollbackDone; err != nil {
+			t.Fatalf("complete rollback after timeout: %v", err)
+		}
+		t.Fatal("first rollback reservation did not start replaying")
+	}
+
+	accepted := tx.OnRollbackExec("SECOND")
+	release()
+	if err := <-rollbackDone; err != nil {
+		t.Fatalf("rollback with first reservation: %v", err)
+	}
+	if accepted {
+		t.Fatal("accepted a reservation after rollback had snapshotted its list")
+	}
+}
+
+type rollbackOnlyTxBackend struct{ txBackend }
+
+func (rollbackOnlyTxBackend) Rollback() error { return nil }
+
 func TestGroupedRowsCloseReturnsWhenCallerFinishesAfterCloseQueued(t *testing.T) {
 	pool := sql.OpenDB(&rowsCloseErrorConnector{})
 	t.Cleanup(func() {

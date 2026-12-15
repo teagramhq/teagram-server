@@ -122,11 +122,12 @@ type Tx struct {
 	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
 	stopContext func() bool
 	releaseOnce sync.Once
-	// Lock order: contextMu before rollbackMu. rollbackMu protects only rollbackSQL
-	// and finished; release it before taking other locks, running SQL or hooks, or calling finish.
-	rollbackMu  sync.Mutex
-	rollbackSQL []rollbackExec
-	finished    bool
+	// Lock order: contextMu before rollbackMu. rollbackMu protects rollbackSQL,
+	// rollbackExecsClosed and finished; release it before taking other locks, running SQL or hooks, or calling finish.
+	rollbackMu          sync.Mutex
+	rollbackSQL         []rollbackExec
+	rollbackExecsClosed bool
+	finished            bool
 }
 
 type rollbackExec struct {
@@ -233,7 +234,7 @@ func (tx *Tx) OnRollbackExec(query string, args ...any) bool {
 	}
 	tx.rollbackMu.Lock()
 	defer tx.rollbackMu.Unlock()
-	if tx.finished {
+	if tx.finished || tx.rollbackExecsClosed {
 		return false
 	}
 	tx.rollbackSQL = append(tx.rollbackSQL, rollbackExec{query: query, args: append([]any(nil), args...)})
@@ -242,7 +243,8 @@ func (tx *Tx) OnRollbackExec(query string, args ...any) bool {
 
 func (tx *Tx) runRollbackExecs() error {
 	tx.rollbackMu.Lock()
-	statements := tx.rollbackSQL
+	tx.rollbackExecsClosed = true
+	statements := append([]rollbackExec(nil), tx.rollbackSQL...)
 	tx.rollbackSQL = nil
 	tx.rollbackMu.Unlock()
 	if tx.conn == nil {
