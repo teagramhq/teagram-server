@@ -154,6 +154,44 @@ func (q *sqliteMessageWritesQuerier) UpsertDialogs(ctx context.Context, arg db.U
 	return q.Querier.UpsertDialogs(ctx, arg)
 }
 
+func (q *sqliteMessageWritesQuerier) NextFanoutID(ctx context.Context) (int64, error) {
+	id, err := q.Querier.NextFanoutID(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err := q.persistSequenceReservationOnRollback("message_fanout_seq", id); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+func (q *sqliteMessageWritesQuerier) NextSecretChatID(ctx context.Context) (int64, error) {
+	id, err := q.Querier.NextSecretChatID(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err := q.persistSequenceReservationOnRollback("secret_chats_id_seq", id); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+func (q *sqliteMessageWritesQuerier) persistSequenceReservationOnRollback(name string, id int64) error {
+	if _, inTransaction := q.dbtx.(Tx); !inTransaction {
+		return nil
+	}
+	registrar, ok := q.dbtx.(interface {
+		OnSQLiteRollbackExec(string, ...any) bool
+	})
+	if !ok || !registrar.OnSQLiteRollbackExec(`
+		INSERT INTO _sqlite_allocator_sequences (name, value)
+		VALUES (?1, ?2)
+		ON CONFLICT (name) DO UPDATE SET value = max(value, excluded.value)`, name, id) {
+		return fmt.Errorf("SQLite allocator %s cannot preserve its rollback reservation", name)
+	}
+	return nil
+}
+
 func (q *sqliteMessageWritesQuerier) withWriteTx(ctx context.Context, fn func(DBTX) error) error {
 	if tx, ok := q.dbtx.(Tx); ok {
 		return fn(tx)

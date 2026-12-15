@@ -156,6 +156,13 @@ func (tx *notifyingTx) Rollback(ctx context.Context) error {
 	return tx.Tx.Rollback(ctx)
 }
 
+func (tx *notifyingTx) OnSQLiteRollbackExec(query string, args ...any) bool {
+	registrar, ok := tx.Tx.(interface {
+		OnSQLiteRollbackExec(string, ...any) bool
+	})
+	return ok && registrar.OnSQLiteRollbackExec(query, args...)
+}
+
 func (tx *notifyingTx) finishTransactionLocks() {
 	release := func() {
 		if err := tx.locker.ReleaseTransactionLocks(tx); err != nil {

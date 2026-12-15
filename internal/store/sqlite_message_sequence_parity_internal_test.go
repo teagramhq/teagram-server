@@ -95,3 +95,58 @@ func TestMessageSequencesMatchPostgresAcrossRestartAndPrune(t *testing.T) {
 			sqliteFirstFanout, sqliteFirstSecret, sqliteNextFanout, sqliteNextSecret)
 	}
 }
+
+func TestMessageSequencesSurviveTransactionRollbackParity(t *testing.T) {
+	pgtest.SkipSQLiteParity(t)
+	t.Parallel()
+	ctx, postgres, sqliteStore := openMessageWritesParityPair(t)
+
+	type allocation struct {
+		fanoutBefore int64
+		secretBefore int64
+		fanoutAfter  int64
+		secretAfter  int64
+	}
+	allocateAndRollback := func(t *testing.T, s *Store) allocation {
+		t.Helper()
+		tx, err := s.begin(ctx)
+		if err != nil {
+			t.Fatalf("begin allocator transaction: %v", err)
+		}
+		qtx := s.queriesForTx(tx)
+		fanoutID, err := qtx.NextFanoutID(ctx)
+		if err != nil {
+			t.Fatalf("allocate fanout id in transaction: %v", err)
+		}
+		secretChatID, err := qtx.NextSecretChatID(ctx)
+		if err != nil {
+			t.Fatalf("allocate secret chat id in transaction: %v", err)
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatalf("roll back allocator transaction: %v", err)
+		}
+		fanoutNext, err := s.q.NextFanoutID(ctx)
+		if err != nil {
+			t.Fatalf("allocate next fanout id: %v", err)
+		}
+		secretNext, err := s.q.NextSecretChatID(ctx)
+		if err != nil {
+			t.Fatalf("allocate next secret chat id: %v", err)
+		}
+		return allocation{
+			fanoutBefore: fanoutID,
+			secretBefore: secretChatID,
+			fanoutAfter:  fanoutNext,
+			secretAfter:  secretNext,
+		}
+	}
+
+	postgresIDs := allocateAndRollback(t, postgres)
+	sqliteIDs := allocateAndRollback(t, sqliteStore)
+	if sqliteIDs != postgresIDs {
+		t.Fatalf("IDs after transaction rollback: SQLite=%+v, Postgres=%+v", sqliteIDs, postgresIDs)
+	}
+	if sqliteIDs.fanoutAfter <= sqliteIDs.fanoutBefore || sqliteIDs.secretAfter <= sqliteIDs.secretBefore {
+		t.Fatalf("SQLite reused rolled-back sequence IDs: %+v", sqliteIDs)
+	}
+}

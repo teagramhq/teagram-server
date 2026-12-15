@@ -122,6 +122,14 @@ type Tx struct {
 	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
 	stopContext func() bool
 	releaseOnce sync.Once
+	rollbackMu  sync.Mutex
+	rollbackSQL []rollbackExec
+	finished    bool
+}
+
+type rollbackExec struct {
+	query string
+	args  []any
 }
 
 type txBackend interface {
@@ -190,7 +198,10 @@ func (backend groupedTxBackend) Commit(ctx, _ context.Context, hook func()) erro
 
 func (backend groupedTxBackend) Rollback() error           { return backend.tx.rollback() }
 func (backend groupedTxBackend) OnFinish(hook func()) bool { return backend.tx.onFinish(hook) }
-func (groupedTxBackend) IsWriteTransaction() bool          { return true }
+func (backend groupedTxBackend) OnRollbackExec(query string, args ...any) bool {
+	return backend.tx.onRollbackExec(query, args...)
+}
+func (groupedTxBackend) IsWriteTransaction() bool { return true }
 
 // IsSQLiteWriteTransaction marks transactions that hold a writer slot so
 // session locks can reject acquisition after entering the serialized writer.
@@ -203,6 +214,45 @@ func (tx *Tx) IsSQLiteWriteTransaction() bool {
 // batch; ordinary transactions have no deferred finish point.
 func (tx *Tx) OnFinish(hook func()) bool {
 	return tx != nil && tx.backend != nil && tx.backend.OnFinish(hook)
+}
+
+// OnRollbackExec schedules a statement outside this transaction's rollback
+// scope. Grouped writes run it after rolling back the caller savepoint; a
+// regular transaction runs it after SQL rollback and before releasing its
+// writer connection.
+func (tx *Tx) OnRollbackExec(query string, args ...any) bool {
+	if tx == nil || tx.backend == nil || query == "" {
+		return false
+	}
+	if registrar, ok := tx.backend.(interface {
+		OnRollbackExec(string, ...any) bool
+	}); ok {
+		return registrar.OnRollbackExec(query, args...)
+	}
+	tx.rollbackMu.Lock()
+	defer tx.rollbackMu.Unlock()
+	if tx.finished {
+		return false
+	}
+	tx.rollbackSQL = append(tx.rollbackSQL, rollbackExec{query: query, args: append([]any(nil), args...)})
+	return true
+}
+
+func (tx *Tx) runRollbackExecs() error {
+	tx.rollbackMu.Lock()
+	statements := tx.rollbackSQL
+	tx.rollbackSQL = nil
+	tx.rollbackMu.Unlock()
+	if tx.conn == nil {
+		return nil
+	}
+	var result error
+	for _, statement := range statements {
+		if _, err := tx.conn.ExecContext(context.Background(), statement.query, statement.args...); err != nil {
+			result = errors.Join(result, fmt.Errorf("sqlite: execute rollback reservation: %w", err))
+		}
+	}
+	return result
 }
 
 // Open opens the encrypted database, verifies its format, and applies embedded migrations.
@@ -848,14 +898,20 @@ func (tx *Tx) CommitWithPostCommitHook(ctx context.Context, hook func()) error {
 	tx.contextMu.Lock()
 	if err := tx.ctx.Err(); err != nil {
 		rollbackErr := tx.backend.Rollback()
+		if rollbackErr == nil || errors.Is(rollbackErr, sql.ErrTxDone) {
+			rollbackErr = errors.Join(rollbackErr, tx.runRollbackExecs())
+		}
 		if tx.recordError != nil {
 			tx.recordError(rollbackErr)
 		}
 		tx.contextMu.Unlock()
 		tx.finish(nil)
-		return err
+		return errors.Join(err, rollbackErr)
 	}
 	err := tx.backend.Commit(ctx, tx.ctx, hook)
+	if err != nil && !errors.Is(err, ErrRowsOpen) {
+		err = errors.Join(err, tx.runRollbackExecs())
+	}
 	tx.contextMu.Unlock()
 	if errors.Is(err, ErrRowsOpen) {
 		return err
@@ -906,6 +962,9 @@ func (tx *Tx) Rollback() error {
 	}
 	tx.contextMu.Lock()
 	err := tx.backend.Rollback()
+	if err == nil || errors.Is(err, sql.ErrTxDone) {
+		err = errors.Join(err, tx.runRollbackExecs())
+	}
 	tx.contextMu.Unlock()
 	tx.finish(nil)
 	return err
@@ -917,6 +976,9 @@ func (tx *Tx) rollbackFromContext() {
 	}
 	tx.contextMu.Lock()
 	err := tx.backend.Rollback()
+	if err == nil || errors.Is(err, sql.ErrTxDone) {
+		err = errors.Join(err, tx.runRollbackExecs())
+	}
 	// Record before unlocking because another terminal call can win releaseOnce.
 	if tx.recordError != nil {
 		tx.recordError(err)
@@ -937,6 +999,10 @@ func (tx *Tx) stopContextCleanup() {
 
 func (tx *Tx) finish(err error) {
 	tx.releaseOnce.Do(func() {
+		tx.rollbackMu.Lock()
+		tx.finished = true
+		tx.rollbackSQL = nil
+		tx.rollbackMu.Unlock()
 		tx.stopContextCleanup()
 		if tx.recordError != nil {
 			tx.recordError(err)

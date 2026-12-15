@@ -97,6 +97,10 @@ func (tx *sqlitePoolTx) CommitWithPostCommitHook(ctx context.Context, hook func(
 
 func (tx *sqlitePoolTx) OnFinish(hook func()) bool { return tx.tx.OnFinish(hook) }
 
+func (tx *sqlitePoolTx) OnSQLiteRollbackExec(query string, args ...any) bool {
+	return tx.tx.OnRollbackExec(query, args...)
+}
+
 func (tx *sqlitePoolTx) IsSQLiteWriteTransaction() bool { return tx.tx.IsSQLiteWriteTransaction() }
 
 type sqlitePoolConn struct{ pool *sqlitePool }
