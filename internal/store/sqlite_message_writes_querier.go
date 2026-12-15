@@ -263,6 +263,9 @@ func (q *sqliteMessageWritesQuerier) UpsertDialogs(ctx context.Context, arg db.U
 }
 
 func (q *sqliteMessageWritesQuerier) NextFanoutID(ctx context.Context) (int64, error) {
+	if id, ok := q.takeReservedSequenceID("message_fanout_seq"); ok {
+		return id, nil
+	}
 	id, err := q.Querier.NextFanoutID(ctx)
 	if err != nil {
 		return 0, err
@@ -274,6 +277,9 @@ func (q *sqliteMessageWritesQuerier) NextFanoutID(ctx context.Context) (int64, e
 }
 
 func (q *sqliteMessageWritesQuerier) NextSecretChatID(ctx context.Context) (int64, error) {
+	if id, ok := q.takeReservedSequenceID("secret_chats_id_seq"); ok {
+		return id, nil
+	}
 	id, err := q.Querier.NextSecretChatID(ctx)
 	if err != nil {
 		return 0, err
@@ -282,6 +288,16 @@ func (q *sqliteMessageWritesQuerier) NextSecretChatID(ctx context.Context) (int6
 		return 0, err
 	}
 	return id, nil
+}
+
+func (q *sqliteMessageWritesQuerier) takeReservedSequenceID(name string) (int64, bool) {
+	provider, ok := q.dbtx.(interface {
+		takeSQLiteSequenceReservation(string) (int64, bool)
+	})
+	if !ok {
+		return 0, false
+	}
+	return provider.takeSQLiteSequenceReservation(name)
 }
 
 func (q *sqliteMessageWritesQuerier) persistSequenceReservationOnRollback(name string, id int64) error {

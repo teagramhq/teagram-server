@@ -69,7 +69,33 @@ func (pool *sqlitePool) closeError() error {
 
 func (pool *sqlitePool) sqliteQueries() *dbsqlite.Queries { return dbsqlite.New(pool.db) }
 
-type sqlitePoolTx struct{ tx *sqlite.Tx }
+type sqlitePoolTx struct {
+	tx          *sqlite.Tx
+	sequenceMu  sync.Mutex
+	sequenceIDs map[string][]int64
+}
+
+func (tx *sqlitePoolTx) setSQLiteSequenceReservations(fanoutIDs, secretChatIDs []int64) {
+	tx.sequenceMu.Lock()
+	if tx.sequenceIDs == nil {
+		tx.sequenceIDs = make(map[string][]int64)
+	}
+	tx.sequenceIDs["message_fanout_seq"] = append(tx.sequenceIDs["message_fanout_seq"], fanoutIDs...)
+	tx.sequenceIDs["secret_chats_id_seq"] = append(tx.sequenceIDs["secret_chats_id_seq"], secretChatIDs...)
+	tx.sequenceMu.Unlock()
+}
+
+func (tx *sqlitePoolTx) takeSQLiteSequenceReservation(name string) (int64, bool) {
+	tx.sequenceMu.Lock()
+	defer tx.sequenceMu.Unlock()
+	ids := tx.sequenceIDs[name]
+	if len(ids) == 0 {
+		return 0, false
+	}
+	id := ids[0]
+	tx.sequenceIDs[name] = ids[1:]
+	return id, true
+}
 
 func (tx *sqlitePoolTx) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
 	return sqliteRawExec(ctx, tx.tx, query, args...)

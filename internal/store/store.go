@@ -465,6 +465,49 @@ func (s *Store) begin(ctx context.Context) (NotifyingTx, error) {
 	return s.wrapTransaction(tx), nil
 }
 
+// beginWithSQLiteSequenceReservations commits sequence IDs before opening the
+// caller transaction. A rollback of that transaction can then never make an
+// ID visible to a caller available to a later process again. Unused
+// reservations are intentional sequence gaps, as with PostgreSQL nextval.
+func (s *Store) beginWithSQLiteSequenceReservations(ctx context.Context, fanoutCount, secretChatCount int) (NotifyingTx, error) {
+	if fanoutCount < 0 || secretChatCount < 0 {
+		return nil, errors.New("store: SQLite sequence reservation count is negative")
+	}
+	if !s.isSQLite() || fanoutCount+secretChatCount == 0 {
+		return s.begin(ctx)
+	}
+
+	fanoutIDs := make([]int64, 0, fanoutCount)
+	for range fanoutCount {
+		id, err := s.q.NextFanoutID(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("reserve SQLite fanout ID: %w", err)
+		}
+		fanoutIDs = append(fanoutIDs, id)
+	}
+	secretChatIDs := make([]int64, 0, secretChatCount)
+	for range secretChatCount {
+		id, err := s.q.NextSecretChatID(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("reserve SQLite secret chat ID: %w", err)
+		}
+		secretChatIDs = append(secretChatIDs, id)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	reservations, ok := tx.(interface {
+		setSQLiteSequenceReservations([]int64, []int64)
+	})
+	if !ok {
+		return nil, errors.Join(errors.New("store: SQLite transaction cannot receive sequence reservations"), tx.Rollback(ctx))
+	}
+	reservations.setSQLiteSequenceReservations(fanoutIDs, secretChatIDs)
+	return s.wrapTransaction(tx), nil
+}
+
 func (s *Store) beginTx(ctx context.Context, opts pgx.TxOptions) (NotifyingTx, error) {
 	tx, err := s.pool.BeginTx(ctx, opts)
 	if err != nil {

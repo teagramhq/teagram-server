@@ -478,7 +478,20 @@ func allocateTestSequenceID(t *testing.T, ctx context.Context, tx *Tx, name stri
 	return id
 }
 
-func triggerOuterRollbackFailure(t *testing.T, db *DB, connector *rollbackFailureConnector) (int64, int64) {
+func allocateDurableSequenceID(t *testing.T, db *DB, name string) int64 {
+	t.Helper()
+	query := `INSERT INTO _sqlite_allocator_sequences (name, value)
+		VALUES ('` + name + `', 1)
+		ON CONFLICT (name) DO UPDATE SET value = value + 1
+		RETURNING value`
+	var id int64
+	if err := db.WriteQueryRowContext(context.Background(), query).Scan(&id); err != nil {
+		t.Fatalf("allocate durable %s: %v", name, err)
+	}
+	return id
+}
+
+func triggerOuterRollbackFailure(t *testing.T, db *DB, connector *rollbackFailureConnector, durableReservations *[2]int64) (int64, int64) {
 	t.Helper()
 	ctx := context.Background()
 	first, err := db.BeginWriteTx(ctx)
@@ -486,7 +499,18 @@ func triggerOuterRollbackFailure(t *testing.T, db *DB, connector *rollbackFailur
 		t.Fatalf("begin first caller: %v", err)
 	}
 	cleanupWriteTx(t, first)
-	fanoutID, secretChatID := allocateSequenceIDsWithRollback(t, ctx, first)
+	var fanoutID, secretChatID int64
+	if durableReservations == nil {
+		fanoutID, secretChatID = allocateSequenceIDsWithRollback(t, ctx, first)
+	} else {
+		fanoutID, secretChatID = durableReservations[0], durableReservations[1]
+		if !first.OnRollbackExec(sequenceReservationTestSQL, "message_fanout_seq", fanoutID) {
+			t.Fatal("register durable fanout sequence reservation")
+		}
+		if !first.OnRollbackExec(sequenceReservationTestSQL, "secret_chats_id_seq", secretChatID) {
+			t.Fatal("register durable secret-chat sequence reservation")
+		}
+	}
 	if _, err := first.ExecContext(ctx, "FIRST"); err != nil {
 		t.Fatalf("write first caller: %v", err)
 	}
@@ -539,6 +563,9 @@ func triggerOuterRollbackFailure(t *testing.T, db *DB, connector *rollbackFailur
 	case <-time.After(5 * time.Second):
 		t.Fatal("first caller did not receive the failed group result")
 	}
+	if err := second.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		t.Errorf("roll back second caller after failed batch: %v", err)
+	}
 	return fanoutID, secretChatID
 }
 
@@ -546,7 +573,7 @@ func TestSequenceIDsSurviveOuterRollbackFailureAndCleanRestore(t *testing.T) {
 	rollbackErr := errors.New("outer rollback failed")
 	connector := &rollbackFailureConnector{rollbackErr: rollbackErr}
 	db := openRollbackFailureTestDB(t, connector)
-	fanoutID, secretChatID := triggerOuterRollbackFailure(t, db, connector)
+	fanoutID, secretChatID := triggerOuterRollbackFailure(t, db, connector, nil)
 
 	next, err := db.BeginWriteTx(context.Background())
 	if err != nil {
@@ -567,11 +594,25 @@ func TestSequenceIDsSurviveOuterRollbackFailureAndCleanRestore(t *testing.T) {
 func TestSequenceRestoreFailureMarksGroupedWriterUnavailable(t *testing.T) {
 	rollbackErr := errors.New("outer rollback failed")
 	restoreErr := errors.New("sequence restore failed")
+	path := filepath.Join(t.TempDir(), "sequence-restore-reopen.db")
+	db, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	t.Cleanup(func() { closeTestDB(t, db) })
+	ctx := context.Background()
+	fanoutID := allocateDurableSequenceID(t, db, "message_fanout_seq")
+	secretChatID := allocateDurableSequenceID(t, db, "secret_chats_id_seq")
+	if err := db.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
 	connector := &rollbackFailureConnector{rollbackErr: rollbackErr, restoreErr: restoreErr}
-	db := openRollbackFailureTestDB(t, connector)
-	triggerOuterRollbackFailure(t, db, connector)
+	db.writer = sql.OpenDB(connector)
+	db.writer.SetMaxOpenConns(1)
+	db.serverAdminGuard = false
+	failedFanoutID, failedSecretChatID := triggerOuterRollbackFailure(t, db, connector, &[2]int64{fanoutID, secretChatID})
 
-	_, err := db.BeginWriteTx(context.Background())
+	_, err = db.BeginWriteTx(ctx)
 	if err == nil {
 		t.Fatal("BeginWriteTx after failed sequence restore succeeded")
 	}
@@ -580,6 +621,21 @@ func TestSequenceRestoreFailureMarksGroupedWriterUnavailable(t *testing.T) {
 	}
 	if !errors.Is(err, restoreErr) {
 		t.Fatalf("BeginWriteTx error = %v, want sequence restore error %v", err, restoreErr)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close database after failed sequence restore: %v", err)
+	}
+
+	reopened, err := Open(path, testKey(), Options{})
+	if err != nil {
+		t.Fatalf("reopen SQLite database: %v", err)
+	}
+	t.Cleanup(func() { closeTestDB(t, reopened) })
+	nextFanoutID := allocateDurableSequenceID(t, reopened, "message_fanout_seq")
+	nextSecretChatID := allocateDurableSequenceID(t, reopened, "secret_chats_id_seq")
+	if nextFanoutID <= failedFanoutID || nextSecretChatID <= failedSecretChatID {
+		t.Fatalf("failed restore allowed sequence reuse after reopen: allocated=(%d,%d), next=(%d,%d)",
+			failedFanoutID, failedSecretChatID, nextFanoutID, nextSecretChatID)
 	}
 }
 
@@ -596,11 +652,17 @@ func TestGroupedRollbackReservationReplayFailureAbortsBatch(t *testing.T) {
 	allocateSequenceIDsWithRollback(t, ctx, first)
 
 	secondQueued := make(chan struct{})
-	secondBeginDone := make(chan error, 1)
+	secondBeginDone := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
 	secondCtx := WithWriteQueueObserver(ctx, func() { close(secondQueued) })
 	go func() {
-		_, err := db.BeginWriteTx(secondCtx)
-		secondBeginDone <- err
+		tx, err := db.BeginWriteTx(secondCtx)
+		secondBeginDone <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
 	}()
 	select {
 	case <-secondQueued:
@@ -616,9 +678,14 @@ func TestGroupedRollbackReservationReplayFailureAbortsBatch(t *testing.T) {
 		t.Fatalf("caller savepoint rollback error = %v, want persist-reservation context", rollbackErr)
 	}
 	select {
-	case err := <-secondBeginDone:
-		if !errors.Is(err, replayErr) {
-			t.Fatalf("queued caller error = %v, want aborted batch error %v", err, replayErr)
+	case result := <-secondBeginDone:
+		if result.tx != nil {
+			if rollbackErr := result.tx.Rollback(); rollbackErr != nil {
+				t.Errorf("roll back unexpectedly successful queued caller: %v", rollbackErr)
+			}
+		}
+		if !errors.Is(result.err, replayErr) {
+			t.Fatalf("queued caller error = %v, want aborted batch error %v", result.err, replayErr)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("queued caller did not receive the aborted batch error")

@@ -358,7 +358,7 @@ func (s *Store) SetChatHistoryTTL(
 	if !ValidHistoryTTLPeriod(period) {
 		return Chat{}, Message{}, nil, false, ErrHistoryTTLPeriodInvalid
 	}
-	m, err := s.beginChatMutation(ctx, chatID, callerID)
+	m, err := s.beginChatMutation(ctx, chatID, callerID, 1)
 	if err != nil {
 		return Chat{}, Message{}, nil, false, err
 	}

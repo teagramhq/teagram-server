@@ -1298,36 +1298,28 @@ func (q *Queries) MarkChatRemovalEventsIssuedForAuthKey(ctx context.Context, arg
 }
 
 const pruneChatRemovalClientStateHistoryForAuthKey = `-- name: PruneChatRemovalClientStateHistoryForAuthKey :exec
-WITH selected_chats AS (
+WITH selected_chats AS MATERIALIZED (
     SELECT CAST(value AS INTEGER) AS chat_id
     FROM json_each(?4)
 GROUP BY CAST(value AS INTEGER)
 ), ranked AS (
-    SELECT history.owner_id,
-           history.auth_key_id,
-           history.chat_id,
-           history.difference_state_date,
+    SELECT history.rowid AS history_rowid,
            row_number() OVER (
                PARTITION BY history.owner_id, history.auth_key_id, history.chat_id
                ORDER BY history.difference_state_date DESC
            ) AS token_rank
-    FROM chat_removal_client_state_history AS history
-    JOIN selected_chats ON selected_chats.chat_id = history.chat_id
-    WHERE history.owner_id = ?2
+    FROM selected_chats
+    CROSS JOIN chat_removal_client_state_history AS history
+    WHERE history.chat_id = selected_chats.chat_id
+      AND history.owner_id = ?2
       AND history.auth_key_id = ?3
+), rows_to_delete AS (
+    SELECT history_rowid
+    FROM ranked
+    WHERE token_rank > ?1
 )
-DELETE FROM chat_removal_client_state_history AS history
-WHERE history.owner_id = ?2
-  AND history.auth_key_id = ?3
-  AND EXISTS (
-      SELECT 1
-      FROM ranked
-      WHERE ranked.owner_id = history.owner_id
-        AND ranked.auth_key_id = history.auth_key_id
-        AND ranked.chat_id = history.chat_id
-        AND ranked.difference_state_date = history.difference_state_date
-        AND ranked.token_rank > ?1
-  );
+DELETE FROM chat_removal_client_state_history
+WHERE rowid IN (SELECT history_rowid FROM rows_to_delete);
 `
 
 type PruneChatRemovalClientStateHistoryForAuthKeyParams struct {

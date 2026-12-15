@@ -211,7 +211,11 @@ func TestMessageSequencesSurviveGroupedSavepointRollbackAndBatchFailure(t *testi
 			err error
 		}{tx: tx, err: err}
 	}()
-	<-secondQueued
+	select {
+	case <-secondQueued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second caller was not admitted to the writer group")
+	}
 
 	if err := firstTx.Rollback(ctx); err != nil {
 		t.Fatalf("roll back sequence allocation savepoint: %v", err)
@@ -221,6 +225,7 @@ func TestMessageSequencesSurviveGroupedSavepointRollbackAndBatchFailure(t *testi
 		t.Fatalf("begin later statement scope: %v", secondResult.err)
 	}
 	secondTx := &sqlitePoolTx{tx: secondResult.tx}
+	defer func() { _ = secondTx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	if _, err := secondTx.Exec(ctx, `INSERT INTO sequence_batch_child (parent_id) VALUES (1)`); err != nil {
 		finishErr := secondTx.Rollback(ctx)
 		t.Fatalf("insert deferred foreign-key violation: %v (second rollback: %v)", err, finishErr)
@@ -272,7 +277,7 @@ func TestMessageSequencesSurviveAutomaticTransactionRollback(t *testing.T) {
 		t.Fatalf("seed uniqueness fixture: %v", err)
 	}
 
-	tx, err := store.begin(ctx)
+	tx, err := store.beginWithSQLiteSequenceReservations(ctx, 1, 1)
 	if err != nil {
 		t.Fatalf("begin sequence transaction: %v", err)
 	}

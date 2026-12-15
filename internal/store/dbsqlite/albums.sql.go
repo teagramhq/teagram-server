@@ -341,20 +341,22 @@ type InsertAlbumMessagesParams struct {
 // InsertAlbumMessages writes every owner copy of every album item in one
 // statement. The arrays are parallel, one element per row.
 func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessagesParams) error {
-	_, err := q.db.ExecContext(ctx, insertAlbumMessages,
-		arg.OwnerIds,
-		arg.LocalIds,
-		arg.PeerType,
-		arg.PeerIds,
-		arg.FromID,
-		arg.Texts,
-		arg.Outs,
-		arg.RandomIds,
-		arg.PeerLocalIds,
-		arg.FanoutIds,
-		arg.FileIds,
-		arg.GroupedID,
-		arg.Entities,
+	rows := make([][]any, len(arg.OwnerIds))
+	for i, ownerID := range arg.OwnerIds {
+		rows[i] = []any{
+			ownerID, sqliteGeneratedArrayValue(arg.LocalIds, i), sqliteGeneratedArrayValue(arg.PeerIds, i),
+			sqliteGeneratedArrayValue(arg.Texts, i), sqliteGeneratedArrayValue(arg.Outs, i),
+			sqliteGeneratedArrayValue(arg.RandomIds, i), sqliteGeneratedArrayValue(arg.PeerLocalIds, i),
+			sqliteGeneratedArrayValue(arg.FanoutIds, i), sqliteGeneratedArrayValue(arg.FileIds, i),
+			sqliteGeneratedArrayValue(arg.Entities, i),
+		}
+	}
+	encodedRows, err := encodeSQLiteGeneratedRows(rows)
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx, insertAlbumMessages,
+		encodedRows, nil, arg.PeerType, nil, arg.FromID, nil, nil, nil, nil, nil, nil, arg.GroupedID, nil,
 	)
 	return err
 }
@@ -403,17 +405,19 @@ type InsertChannelAlbumMessagesParams struct {
 
 // InsertChannelAlbumMessages writes every post of one channel album.
 func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChannelAlbumMessagesParams) error {
-	_, err := q.db.ExecContext(ctx, insertChannelAlbumMessages,
-		arg.ChannelID,
-		arg.LocalIds,
-		arg.FromID,
-		arg.Texts,
-		arg.RandomIds,
-		arg.FileIds,
-		arg.ReplyToMsgID,
-		arg.GroupedID,
-		arg.PostAuthor,
-		arg.Entities,
+	rows := make([][]any, len(arg.LocalIds))
+	for i, localID := range arg.LocalIds {
+		rows[i] = []any{
+			localID, sqliteGeneratedArrayValue(arg.Texts, i), sqliteGeneratedArrayValue(arg.RandomIds, i),
+			sqliteGeneratedArrayValue(arg.FileIds, i), sqliteGeneratedArrayValue(arg.Entities, i),
+		}
+	}
+	encodedRows, err := encodeSQLiteGeneratedRows(rows)
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx, insertChannelAlbumMessages,
+		arg.ChannelID, encodedRows, arg.FromID, nil, nil, nil, arg.ReplyToMsgID, arg.GroupedID, arg.PostAuthor, nil,
 	)
 	return err
 }
@@ -442,11 +446,16 @@ type InsertChannelNewMessageEventsParams struct {
 
 // InsertChannelNewMessageEvents writes one new-message event per album post.
 func (q *Queries) InsertChannelNewMessageEvents(ctx context.Context, arg InsertChannelNewMessageEventsParams) error {
-	_, err := q.db.ExecContext(ctx, insertChannelNewMessageEvents,
-		arg.ChannelID,
-		arg.Pts,
-		arg.Type,
-		arg.LocalIds,
+	rows := make([][]any, len(arg.Pts))
+	for i, pts := range arg.Pts {
+		rows[i] = []any{pts, sqliteGeneratedArrayValue(arg.LocalIds, i)}
+	}
+	encodedRows, err := encodeSQLiteGeneratedRows(rows)
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx, insertChannelNewMessageEvents,
+		arg.ChannelID, encodedRows, arg.Type, nil,
 	)
 	return err
 }
@@ -475,12 +484,15 @@ type InsertNewMessageEventsParams struct {
 
 // InsertNewMessageEvents writes one new-message event per album row.
 func (q *Queries) InsertNewMessageEvents(ctx context.Context, arg InsertNewMessageEventsParams) error {
-	_, err := q.db.ExecContext(ctx, insertNewMessageEvents,
-		arg.OwnerIds,
-		arg.Pts,
-		arg.Type,
-		arg.LocalIds,
-	)
+	rows := make([][]any, len(arg.OwnerIds))
+	for i, ownerID := range arg.OwnerIds {
+		rows[i] = []any{ownerID, sqliteGeneratedArrayValue(arg.Pts, i), sqliteGeneratedArrayValue(arg.LocalIds, i)}
+	}
+	encodedRows, err := encodeSQLiteGeneratedRows(rows)
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx, insertNewMessageEvents, encodedRows, nil, arg.Type, nil)
 	return err
 }
 
@@ -670,12 +682,17 @@ type UpsertDialogsParams struct {
 
 // UpsertDialogs is UpsertDialog for many owners of one peer kind.
 func (q *Queries) UpsertDialogs(ctx context.Context, arg UpsertDialogsParams) error {
-	_, err := q.db.ExecContext(ctx, upsertDialogs,
-		arg.OwnerIds,
-		arg.PeerType,
-		arg.PeerIds,
-		arg.TopMessages,
-		arg.UnreadCounts,
-	)
+	rows := make([][]any, len(arg.OwnerIds))
+	for i, ownerID := range arg.OwnerIds {
+		rows[i] = []any{
+			ownerID, sqliteGeneratedArrayValue(arg.PeerIds, i), sqliteGeneratedArrayValue(arg.TopMessages, i),
+			sqliteGeneratedArrayValue(arg.UnreadCounts, i),
+		}
+	}
+	encodedRows, err := encodeSQLiteGeneratedRows(rows)
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx, upsertDialogs, encodedRows, arg.PeerType, nil, nil, nil)
 	return err
 }

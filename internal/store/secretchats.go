@@ -122,7 +122,7 @@ func (c SecretChat) Other(userID int64) int64 {
 // CreateSecretChatRequest allocates a chat id and writes the 'requested' row for
 // adminID, storing both g_a and its SHA-256. It returns ErrSecretChatsTooMany
 // when adminID already holds MaxOutstandingSecretChats outstanding requests,
-// and ErrYouBlockedUser, before anything is charged or allocated, when adminID
+// and ErrYouBlockedUser, before anything is charged or written, when adminID
 // has blocked participantID. When participantID has blocked adminID the row is
 // written withheld: adminID's answer, dedup, cap and budget are unchanged, and
 // the participant never sees it.
@@ -130,12 +130,13 @@ func (c SecretChat) Other(userID int64) int64 {
 // budget is the per-account allowance for creating rows, charged inside this
 // transaction; a zero RateLimitConfig leaves the call unbudgeted. The order
 // inside the transaction is deliberate: dedup, then the block decision, then the
-// outstanding cap, then the charge, then the id allocation and the insert. Only
-// an otherwise valid new row pays. A dedup hit, a block refusal and a cap refusal
-// return before the charge, so they leave the counter untouched, and a refusal
-// from the budget returns before nextval, so rows, the id sequence and the
-// counter are all unchanged. Dedup comes before the block decision so a resend
-// returns the stored answer, withheld or not, whatever the block state is now.
+// outstanding cap, then the charge, then the id use and the insert. Only an
+// otherwise valid new row pays. A dedup hit, a block refusal and a cap refusal
+// leave the budget counter untouched, and a refusal from the budget rolls its
+// charge back. SQLite commits the ID reservation before opening this
+// transaction, so an unused ID can leave a sequence gap on any refusal or
+// rollback. Dedup comes before the block decision so a resend returns the
+// stored answer, withheld or not, whatever the block state is now.
 //
 // When randomID is non-zero, a prior row with the same (adminID, randomID) is
 // returned instead of creating a new one. This implements client-side dedup: a
@@ -151,7 +152,7 @@ func (c SecretChat) Other(userID int64) int64 {
 // writeMu in internal/mtproto/send.go. The counter row lock the charge takes is
 // acquired after them and is the last lock this transaction takes.
 func (s *Store) CreateSecretChatRequest(ctx context.Context, adminID, participantID int64, gA, gAHash []byte, randomID int64, budget RateLimitConfig) (SecretChat, bool, error) {
-	tx, err := s.begin(ctx)
+	tx, err := s.beginWithSQLiteSequenceReservations(ctx, 0, 1)
 	if err != nil {
 		return SecretChat{}, false, fmt.Errorf("begin: %w", err)
 	}

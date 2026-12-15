@@ -29,9 +29,10 @@ var ErrRowsOpen = errors.New("sqlite: close query rows before issuing another co
 type writeContextKey struct{}
 type writeQueueObserverKey struct{}
 
-// WithWriteQueueObserver attaches a callback that runs after a write caller is
-// admitted to the grouped-writer queue. The callback runs in the enqueueing
-// goroutine and should be nonblocking. It is not called if enqueueing fails.
+// WithWriteQueueObserver attaches a callback that runs after the writer group
+// has admitted a write caller as active or pending. The callback runs in the
+// enqueueing goroutine and should be nonblocking. It is not called if admission
+// fails.
 func WithWriteQueueObserver(ctx context.Context, observer func()) context.Context {
 	if ctx == nil || observer == nil {
 		return ctx
@@ -84,6 +85,8 @@ type groupedCancellation struct {
 type groupedTx struct {
 	group               *groupedWrite
 	ctx                 context.Context
+	admitted            chan struct{}
+	admitOnce           sync.Once
 	started             chan error
 	commands            chan groupedCommand
 	finished            chan struct{}
@@ -184,6 +187,7 @@ func (group *groupedWrite) begin(ctx context.Context) (*groupedTx, error) {
 	tx := &groupedTx{
 		group:    group,
 		ctx:      ctx,
+		admitted: make(chan struct{}),
 		started:  make(chan error, 1),
 		commands: make(chan groupedCommand, 32),
 		finished: make(chan struct{}),
@@ -193,14 +197,22 @@ func (group *groupedWrite) begin(ctx context.Context) (*groupedTx, error) {
 	})
 	select {
 	case group.queue <- tx:
-		if observer, ok := ctx.Value(writeQueueObserverKey{}).(func()); ok {
-			observer()
-		}
 	case <-ctx.Done():
 		tx.markFinished()
 		return nil, ctx.Err()
 	case <-group.done:
 		tx.markFinished()
+		return nil, errDBClosing
+	}
+	select {
+	case <-tx.admitted:
+		if observer, ok := ctx.Value(writeQueueObserverKey{}).(func()); ok {
+			observer()
+		}
+	case <-ctx.Done():
+		tx.requestCancel(ctx.Err())
+		return nil, ctx.Err()
+	case <-group.done:
 		return nil, errDBClosing
 	}
 	select {
@@ -425,6 +437,13 @@ func (tx *groupedTx) markFinished() {
 			hook()
 		}
 	})
+}
+
+func (tx *groupedTx) markAdmitted() {
+	if tx == nil {
+		return
+	}
+	tx.admitOnce.Do(func() { close(tx.admitted) })
 }
 
 func (tx *groupedTx) onFinish(hook func()) bool {
@@ -801,6 +820,7 @@ func (group *groupedWrite) run() {
 			return
 		}
 		active = tx
+		tx.markAdmitted()
 		scopeErr = nil
 		tx.started <- nil
 	}
@@ -952,6 +972,7 @@ func (group *groupedWrite) run() {
 		case tx := <-group.queue:
 			if active != nil || conn != nil {
 				pending = append(pending, tx)
+				tx.markAdmitted()
 				continue
 			}
 			activate(tx)

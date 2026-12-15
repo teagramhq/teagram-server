@@ -13,6 +13,7 @@ import (
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
+	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
 )
 
 type messageWriteSnapshot struct {
@@ -81,6 +82,61 @@ func messageWriteRows(ctx context.Context, s *Store, postgresSQL, sqliteSQL stri
 		return s.pool.Query(ctx, sqliteSQL, args...)
 	}
 	return s.pool.Query(ctx, postgresSQL, args...)
+}
+
+func insertMessageWriteAlbum(ctx context.Context, s *Store, arg db.InsertAlbumMessagesParams) error {
+	if pool, ok := s.pool.(*sqlitePool); ok {
+		sqliteArg, err := sqliteConvert[dbsqlite.InsertAlbumMessagesParams](arg)
+		if err != nil {
+			return err
+		}
+		return pool.sqliteQueries().InsertAlbumMessages(ctx, sqliteArg)
+	}
+	return s.q.InsertAlbumMessages(ctx, arg)
+}
+
+func insertMessageWriteChannelAlbum(ctx context.Context, s *Store, arg db.InsertChannelAlbumMessagesParams) error {
+	if pool, ok := s.pool.(*sqlitePool); ok {
+		sqliteArg, err := sqliteConvert[dbsqlite.InsertChannelAlbumMessagesParams](arg)
+		if err != nil {
+			return err
+		}
+		return pool.sqliteQueries().InsertChannelAlbumMessages(ctx, sqliteArg)
+	}
+	return s.q.InsertChannelAlbumMessages(ctx, arg)
+}
+
+func insertMessageWriteEvents(ctx context.Context, s *Store, arg db.InsertNewMessageEventsParams) error {
+	if pool, ok := s.pool.(*sqlitePool); ok {
+		sqliteArg, err := sqliteConvert[dbsqlite.InsertNewMessageEventsParams](arg)
+		if err != nil {
+			return err
+		}
+		return pool.sqliteQueries().InsertNewMessageEvents(ctx, sqliteArg)
+	}
+	return s.q.InsertNewMessageEvents(ctx, arg)
+}
+
+func insertMessageWriteChannelEvents(ctx context.Context, s *Store, arg db.InsertChannelNewMessageEventsParams) error {
+	if pool, ok := s.pool.(*sqlitePool); ok {
+		sqliteArg, err := sqliteConvert[dbsqlite.InsertChannelNewMessageEventsParams](arg)
+		if err != nil {
+			return err
+		}
+		return pool.sqliteQueries().InsertChannelNewMessageEvents(ctx, sqliteArg)
+	}
+	return s.q.InsertChannelNewMessageEvents(ctx, arg)
+}
+
+func upsertMessageWriteDialogs(ctx context.Context, s *Store, arg db.UpsertDialogsParams) error {
+	if pool, ok := s.pool.(*sqlitePool); ok {
+		sqliteArg, err := sqliteConvert[dbsqlite.UpsertDialogsParams](arg)
+		if err != nil {
+			return err
+		}
+		return pool.sqliteQueries().UpsertDialogs(ctx, sqliteArg)
+	}
+	return s.q.UpsertDialogs(ctx, arg)
 }
 
 func readMessageWriteSnapshots(ctx context.Context, s *Store, ownerID int64) ([]messageWriteSnapshot, error) {
@@ -247,10 +303,10 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 			PeerLocalIds: []int64{11, 12, 13}, FanoutIds: []int64{0, 0, 0},
 			FileIds: []int64{0, 0, 0}, GroupedID: 9101, Entities: entities,
 		}
-		if err := s.q.InsertAlbumMessages(ctx, arg); err != nil {
+		if err := insertMessageWriteAlbum(ctx, s, arg); err != nil {
 			t.Fatalf("insert album messages: %v", err)
 		}
-		if err := s.q.InsertAlbumMessages(ctx, db.InsertAlbumMessagesParams{
+		if err := insertMessageWriteAlbum(ctx, s, db.InsertAlbumMessagesParams{
 			OwnerIds: []int64{}, LocalIds: []int64{}, PeerType: int16(PeerTypeUser),
 			PeerIds: []int64{}, FromID: sender.ID, Texts: []string{}, Outs: []bool{},
 			RandomIds: []int64{}, PeerLocalIds: []int64{}, FanoutIds: []int64{},
@@ -291,13 +347,13 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 
 	insertEvents := func(s *Store, owner User) {
 		t.Helper()
-		if err := s.q.InsertNewMessageEvents(ctx, db.InsertNewMessageEventsParams{
+		if err := insertMessageWriteEvents(ctx, s, db.InsertNewMessageEventsParams{
 			OwnerIds: []int64{owner.ID, owner.ID, owner.ID}, Pts: []int64{1, 2, 3},
 			Type: int16(EventNewMessage), LocalIds: []int64{1, 2, 3},
 		}); err != nil {
 			t.Fatalf("insert message events: %v", err)
 		}
-		if err := s.q.InsertNewMessageEvents(ctx, db.InsertNewMessageEventsParams{}); err != nil {
+		if err := insertMessageWriteEvents(ctx, s, db.InsertNewMessageEventsParams{}); err != nil {
 			t.Fatalf("insert empty message events: %v", err)
 		}
 	}
@@ -329,7 +385,7 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 			}
 			fileIDs[i] = file.ID
 		}
-		if err := s.q.InsertChannelAlbumMessages(ctx, db.InsertChannelAlbumMessagesParams{
+		if err := insertMessageWriteChannelAlbum(ctx, s, db.InsertChannelAlbumMessagesParams{
 			ChannelID: channelID, LocalIds: []int64{1, 2, 3}, FromID: sender.ID,
 			Texts:     []string{"first post", "second post", "third post"},
 			RandomIds: []int64{8201, 8202, 8203}, FileIds: fileIDs,
@@ -337,13 +393,13 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("insert channel album: %v", err)
 		}
-		if err := s.q.InsertChannelNewMessageEvents(ctx, db.InsertChannelNewMessageEventsParams{
+		if err := insertMessageWriteChannelEvents(ctx, s, db.InsertChannelNewMessageEventsParams{
 			ChannelID: channelID, Pts: []int64{1, 2, 3}, Type: int16(EventNewMessage),
 			LocalIds: []int64{1, 2, 3},
 		}); err != nil {
 			t.Fatalf("insert channel album events: %v", err)
 		}
-		if err := s.q.InsertChannelNewMessageEvents(ctx, db.InsertChannelNewMessageEventsParams{}); err != nil {
+		if err := insertMessageWriteChannelEvents(ctx, s, db.InsertChannelNewMessageEventsParams{}); err != nil {
 			t.Fatalf("insert empty channel events: %v", err)
 		}
 		marked, err := s.q.UpdateChannelPostMarker(ctx, db.UpdateChannelPostMarkerParams{
@@ -440,7 +496,7 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	}
 
 	upsertDialogs := func(s *Store, owner, peer User) error {
-		return s.q.UpsertDialogs(ctx, db.UpsertDialogsParams{
+		return upsertMessageWriteDialogs(ctx, s, db.UpsertDialogsParams{
 			OwnerIds: []int64{owner.ID, peer.ID}, PeerType: int16(PeerTypeUser),
 			PeerIds: []int64{peer.ID, owner.ID}, TopMessages: []int64{3, 5},
 			UnreadCounts: []int32{1, 2},
@@ -558,7 +614,7 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("insert %s bot event poll copy: %v", pairName, err)
 		}
-		if err := s.q.InsertNewMessageEvents(ctx, db.InsertNewMessageEventsParams{
+		if err := insertMessageWriteEvents(ctx, s, db.InsertNewMessageEventsParams{
 			OwnerIds: ownerIDs, Pts: pts, Type: int16(EventNewMessage), LocalIds: localIDs,
 		}); err != nil {
 			t.Fatalf("insert %s bot events: %v", pairName, err)
@@ -946,19 +1002,48 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 		t.Fatalf("reserved dates: SQLite=%v Postgres=%v, want [204 205]", sqliteReserved, postgresReserved)
 	}
 
-	acknowledge := func(s *Store, fixture chatFixture) []int64 {
+	acknowledge := func(s *Store, fixture chatFixture, stateDate, requestPts, requestQts int64) []int64 {
 		t.Helper()
 		rows, err := s.q.AcknowledgeChatRemovalEventsForState(ctx, db.AcknowledgeChatRemovalEventsForStateParams{
 			OwnerID: fixture.member.ID, AuthKeyID: authKeyID,
-			DifferenceStateDate: 202, RequestPts: 100, RequestQts: 100,
+			DifferenceStateDate: stateDate, RequestPts: requestPts, RequestQts: requestQts,
 		})
 		if err != nil {
 			t.Fatalf("acknowledge chat removal state: %v", err)
 		}
 		return rows
 	}
-	postgresAck := acknowledge(postgres, postgresFixture)
-	sqliteAck := acknowledge(sqliteStore, sqliteFixture)
+	for _, token := range []struct {
+		name string
+		date int64
+		pts  int64
+	}{
+		{name: "historical", date: 202, pts: 22},
+		{name: "current", date: 203, pts: 23},
+	} {
+		for _, short := range []struct {
+			name string
+			pts  int64
+			qts  int64
+		}{
+			{name: "PTS", pts: token.pts - 1, qts: 2},
+			{name: "QTS", pts: token.pts, qts: 1},
+		} {
+			if got := acknowledge(postgres, postgresFixture, token.date, short.pts, short.qts); len(got) != 0 {
+				t.Errorf("Postgres %s token accepted one-short %s request %d/%d and returned %v", token.name, short.name, short.pts, short.qts, got)
+			}
+			if got := acknowledge(sqliteStore, sqliteFixture, token.date, short.pts, short.qts); len(got) != 0 {
+				t.Errorf("SQLite %s token accepted one-short %s request %d/%d and returned %v", token.name, short.name, short.pts, short.qts, got)
+			}
+			postgresState, sqliteState := assertRemovalStateParity(token.name + " token one-short " + short.name)
+			if !reflect.DeepEqual(postgresState, postgresIssued) || !reflect.DeepEqual(sqliteState, sqliteIssued) {
+				t.Fatalf("%s token one-short %s request changed acknowledgement state: before Postgres=%v SQLite=%v, after Postgres=%v SQLite=%v",
+					token.name, short.name, postgresIssued, sqliteIssued, postgresState, sqliteState)
+			}
+		}
+	}
+	postgresAck := acknowledge(postgres, postgresFixture, 202, 22, 2)
+	sqliteAck := acknowledge(sqliteStore, sqliteFixture, 202, 22, 2)
 	if !reflect.DeepEqual(sqliteAck, postgresAck) || !reflect.DeepEqual(sqliteAck, []int64{150, 150}) {
 		t.Fatalf("acknowledged resume dates: SQLite=%v Postgres=%v", sqliteAck, postgresAck)
 	}
@@ -978,10 +1063,10 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 			t.Errorf("%s second auth-key state changed during acknowledgement: %v", states.name, states.rows)
 		}
 	}
-	if got := acknowledge(postgres, postgresFixture); !reflect.DeepEqual(got, postgresAck) {
+	if got := acknowledge(postgres, postgresFixture, 202, 22, 2); !reflect.DeepEqual(got, postgresAck) {
 		t.Fatalf("repeated Postgres acknowledgement = %v, want %v", got, postgresAck)
 	}
-	if got := acknowledge(sqliteStore, sqliteFixture); !reflect.DeepEqual(got, sqliteAck) {
+	if got := acknowledge(sqliteStore, sqliteFixture, 202, 22, 2); !reflect.DeepEqual(got, sqliteAck) {
 		t.Fatalf("repeated SQLite acknowledgement = %v, want %v", got, sqliteAck)
 	}
 	postgresReplayState, sqliteReplayState := assertRemovalStateParity("acknowledgement replay")

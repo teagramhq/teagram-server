@@ -87,6 +87,16 @@ func (tx *notifyingTx) storeLocker() Locker {
 	return tx.locker
 }
 
+func (tx *notifyingTx) takeSQLiteSequenceReservation(name string) (int64, bool) {
+	provider, ok := tx.Tx.(interface {
+		takeSQLiteSequenceReservation(string) (int64, bool)
+	})
+	if !ok {
+		return 0, false
+	}
+	return provider.takeSQLiteSequenceReservation(name)
+}
+
 func (tx *notifyingTx) bufferNotification(channel, payload string) error {
 	if channel == "" {
 		return errors.New("store: notification channel is empty")

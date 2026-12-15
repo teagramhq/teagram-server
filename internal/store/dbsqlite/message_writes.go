@@ -2,7 +2,25 @@
 
 package dbsqlite
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+)
+
+func encodeSQLiteGeneratedRows(rows [][]any) (string, error) {
+	encoded, err := json.Marshal(rows)
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
+}
+
+func sqliteGeneratedArrayValue[T any](values []T, index int) any {
+	if index >= len(values) {
+		return nil
+	}
+	return values[index]
+}
 
 func (q *Queries) InsertAlbumMessagesRows(ctx context.Context, rows string, arg InsertAlbumMessagesParams) error {
 	_, err := q.db.ExecContext(ctx, insertAlbumMessages,
