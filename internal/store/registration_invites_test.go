@@ -621,7 +621,7 @@ func TestVerifyInviteUsesUniformDatabaseOperations(t *testing.T) {
 }
 
 func TestConsumeInviteUsesUniformDatabaseOperations(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query InsertRegistrationInvite")
+	pgtest.SkipSQLite(t, "uses PostgreSQL pg_stat table-access counters and clock_timestamp() fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

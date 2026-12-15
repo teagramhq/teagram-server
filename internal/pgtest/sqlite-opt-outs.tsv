@@ -243,8 +243,7 @@ TestConcurrentResavesLeaveNoUnnamedObject	calls SQLite PENDING query UpsertUploa
 TestConcurrentUploadGrantLimitCleansLosingAssembly	opens the same encrypted SQLite file twice for concurrent writers
 TestConfiguredPoolPreservesStatementTimeoutAndAssemblyReserve	uses StorePool raw SQL to inspect PostgreSQL pool configuration
 TestConsumeInviteRollbackLeavesInviteLive	uses PostgreSQL-only invite SQL or row-lock fixtures
-TestConsumeInviteUsesUniformDatabaseOperations	calls SQLite PENDING query InsertRegistrationInvite
-TestConsumeUserInviteRequiresQuotaAndInviteListenerAndRecordsRedeemer	uses PostgreSQL-only invite SQL or row-lock fixtures
+TestConsumeInviteUsesUniformDatabaseOperations	uses PostgreSQL pg_stat table-access counters and clock_timestamp() fixtures
 TestContactStatesBoundsReverseLookupForLargeOwner	runs PostgreSQL query plans and large fixture queries
 TestContactsAreDirectedIdempotentAndMutual	calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks
 TestContactsRejectSelfAndMissingUsers	calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks
