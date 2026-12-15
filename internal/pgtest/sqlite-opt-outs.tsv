@@ -88,9 +88,7 @@ TestBotCreatedBeforeFirstHumanDoesNotConsumeAdministratorElection	depends on Pos
 TestBotMessageEventsSkipsExpiredAndPollCopyText	uses PostgreSQL bot schema or SQLite PENDING bot event queries
 TestBotTokenActiveTracksRevocation	uses PostgreSQL bot schema or SQLite PENDING bot event queries
 TestBotTokenLifecycleStoresOnlyHashAndNormalizesFailures	uses PostgreSQL bot schema or SQLite PENDING bot event queries
-TestBotUpdatePhotoHistoryAdvancesScanOffset	uses PostgreSQL bot schema or SQLite PENDING bot event queries
 TestBotUpdatePollGenerationFencesOffsetWrites	uses PostgreSQL bot schema or SQLite PENDING bot event queries
-TestBotUpdatesReadIncomingTextAndKeepConfirmedOffsetMonotonic	uses PostgreSQL bot schema or SQLite PENDING bot event queries
 TestBrowserAcceptanceAccountHighWaterProbeAndPublicPrivileges	uses PostgreSQL replication-role fixtures and catalog queries
 TestBrowserAcceptanceAccountHighWaterTracksCommittedAndRolledBackAccounts	uses PostgreSQL replication-role fixtures and catalog queries
 TestBrowserAcceptanceProbeMigrationRejectsOwnedObjects	creates Postgres roles and replays a security migration

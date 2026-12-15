@@ -289,31 +289,37 @@ func (q *Queries) ExpiredMessageRandomIDs(ctx context.Context, arg ExpiredMessag
 }
 
 const insertAlbumMessages = `-- name: InsertAlbumMessages :exec
+WITH args AS MATERIALIZED (
+    SELECT CAST(?1 AS TEXT) AS rows,
+           ?2 AS local_ids,
+           ?3 AS peer_type,
+           ?4 AS peer_ids,
+           ?5 AS from_id,
+           ?6 AS texts,
+           ?7 AS outs,
+           ?8 AS random_ids,
+           ?9 AS peer_local_ids,
+           ?10 AS fanout_ids,
+           ?11 AS file_ids,
+           ?12 AS grouped_id,
+           ?13 AS entities
+)
 INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id,
                       fanout_id, file_id, grouped_id, entities)
-SELECT CAST(owner.value AS INTEGER),
-       CAST(local.value AS INTEGER),
-       ?3,
-       CAST(peer.value AS INTEGER),
-       ?5,
-       body.value,
-       CAST(outgoing.value AS INTEGER),
-       CAST(random.value AS INTEGER),
-       CAST(peer_local.value AS INTEGER),
-       CAST(fanout.value AS INTEGER),
-       CAST(file.value AS INTEGER),
-       ?12,
-       NULLIF(entities.value, '')
-FROM json_each(?1) AS owner
-LEFT JOIN json_each(?2) AS local ON local.key = owner.key
-LEFT JOIN json_each(?4) AS peer ON peer.key = owner.key
-LEFT JOIN json_each(?6) AS body ON body.key = owner.key
-LEFT JOIN json_each(?7) AS outgoing ON outgoing.key = owner.key
-LEFT JOIN json_each(?8) AS random ON random.key = owner.key
-LEFT JOIN json_each(?9) AS peer_local ON peer_local.key = owner.key
-LEFT JOIN json_each(?10) AS fanout ON fanout.key = owner.key
-LEFT JOIN json_each(?11) AS file ON file.key = owner.key
-LEFT JOIN json_each(?13) AS entities ON entities.key = owner.key;
+SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER),
+       args.peer_type,
+       CAST(json_extract(batch_rows.value, '$[2]') AS INTEGER),
+       args.from_id,
+       json_extract(batch_rows.value, '$[3]'),
+       CAST(json_extract(batch_rows.value, '$[4]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[5]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[6]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[7]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[8]') AS INTEGER),
+       args.grouped_id,
+       NULLIF(json_extract(batch_rows.value, '$[9]'), '')
+FROM args, json_each(args.rows) AS batch_rows;
 `
 
 type InsertAlbumMessagesParams struct {
@@ -354,24 +360,32 @@ func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessag
 }
 
 const insertChannelAlbumMessages = `-- name: InsertChannelAlbumMessages :exec
+WITH args AS MATERIALIZED (
+    SELECT ?1 AS channel_id,
+           CAST(?2 AS TEXT) AS rows,
+           ?3 AS from_id,
+           ?4 AS texts,
+           ?5 AS random_ids,
+           ?6 AS file_ids,
+           ?7 AS reply_to_msg_id,
+           ?8 AS grouped_id,
+           ?9 AS post_author,
+           ?10 AS entities
+)
 INSERT INTO channel_messages (
     channel_id, local_id, from_id, message, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities
 )
-SELECT ?1,
-       CAST(local.value AS INTEGER),
-       ?3,
-       body.value,
-       CAST(random.value AS INTEGER),
-       CAST(file.value AS INTEGER),
-       ?7,
-       ?8,
-       ?9,
-       NULLIF(entities.value, '')
-FROM json_each(?2) AS local
-LEFT JOIN json_each(?4) AS body ON body.key = local.key
-LEFT JOIN json_each(?5) AS random ON random.key = local.key
-LEFT JOIN json_each(?6) AS file ON file.key = local.key
-LEFT JOIN json_each(?10) AS entities ON entities.key = local.key;
+SELECT args.channel_id,
+       CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
+       args.from_id,
+       json_extract(batch_rows.value, '$[1]'),
+       CAST(json_extract(batch_rows.value, '$[2]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[3]') AS INTEGER),
+       args.reply_to_msg_id,
+       args.grouped_id,
+       args.post_author,
+       NULLIF(json_extract(batch_rows.value, '$[4]'), '')
+FROM args, json_each(args.rows) AS batch_rows;
 `
 
 type InsertChannelAlbumMessagesParams struct {
@@ -405,13 +419,18 @@ func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChan
 }
 
 const insertChannelNewMessageEvents = `-- name: InsertChannelNewMessageEvents :exec
+WITH args AS MATERIALIZED (
+    SELECT ?1 AS channel_id,
+           CAST(?2 AS TEXT) AS rows,
+           ?3 AS type,
+           ?4 AS local_ids
+)
 INSERT INTO channel_events (channel_id, pts, type, local_id)
-SELECT ?1,
-       CAST(pts.value AS INTEGER),
-       ?3,
-       CAST(local.value AS INTEGER)
-FROM json_each(?2) AS pts
-LEFT JOIN json_each(?4) AS local ON local.key = pts.key;
+SELECT args.channel_id,
+       CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
+       args.type,
+       CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER)
+FROM args, json_each(args.rows) AS batch_rows;
 `
 
 type InsertChannelNewMessageEventsParams struct {
@@ -433,14 +452,18 @@ func (q *Queries) InsertChannelNewMessageEvents(ctx context.Context, arg InsertC
 }
 
 const insertNewMessageEvents = `-- name: InsertNewMessageEvents :exec
+WITH args AS MATERIALIZED (
+    SELECT CAST(?1 AS TEXT) AS rows,
+           ?2 AS pts,
+           ?3 AS type,
+           ?4 AS local_ids
+)
 INSERT INTO message_events (owner_id, pts, type, local_id)
-SELECT CAST(owner.value AS INTEGER),
-       CAST(pts.value AS INTEGER),
-       ?3,
-       CAST(local.value AS INTEGER)
-FROM json_each(?1) AS owner
-LEFT JOIN json_each(?2) AS pts ON pts.key = owner.key
-LEFT JOIN json_each(?4) AS local ON local.key = owner.key;
+SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER),
+       args.type,
+       CAST(json_extract(batch_rows.value, '$[2]') AS INTEGER)
+FROM args, json_each(args.rows) AS batch_rows;
 `
 
 type InsertNewMessageEventsParams struct {
@@ -617,16 +640,20 @@ func (q *Queries) OwnedUploadGrantFileIDs(ctx context.Context, arg OwnedUploadGr
 }
 
 const upsertDialogs = `-- name: UpsertDialogs :exec
+WITH args AS MATERIALIZED (
+    SELECT CAST(?1 AS TEXT) AS rows,
+           ?2 AS peer_type,
+           ?3 AS peer_ids,
+           ?4 AS top_messages,
+           ?5 AS unread_counts
+)
 INSERT INTO dialogs (owner_id, peer_type, peer_id, top_message, unread_count)
-SELECT CAST(owner.value AS INTEGER),
-       ?2,
-       CAST(peer.value AS INTEGER),
-       CAST(top_message.value AS INTEGER),
-       CAST(unread.value AS INTEGER)
-FROM json_each(?1) AS owner
-LEFT JOIN json_each(?3) AS peer ON peer.key = owner.key
-LEFT JOIN json_each(?4) AS top_message ON top_message.key = owner.key
-LEFT JOIN json_each(?5) AS unread ON unread.key = owner.key
+SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
+       args.peer_type,
+       CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[2]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[3]') AS INTEGER)
+FROM args, json_each(args.rows) AS batch_rows
 WHERE 1
 ON CONFLICT (owner_id, peer_type, peer_id) DO UPDATE
   SET top_message = excluded.top_message,

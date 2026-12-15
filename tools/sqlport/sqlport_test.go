@@ -328,6 +328,21 @@ func (q *Queries) SetUser(ctx context.Context, arg SetUserParams) (int64, error)
 			t.Errorf("generated SQLite DBTX helper does not contain %q: %s", want, generatedDB)
 		}
 	}
+	bulkWrites, err := os.ReadFile(filepath.Join(sqliteDir, "message_writes.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"InsertAlbumMessagesRows(ctx context.Context, rows string",
+		"InsertChannelAlbumMessagesRows(ctx context.Context, rows string",
+		"InsertNewMessageEventsRows(ctx context.Context, rows string",
+		"InsertChannelNewMessageEventsRows(ctx context.Context, rows string",
+		"UpsertDialogsRows(ctx context.Context, rows string",
+	} {
+		if !strings.Contains(string(bulkWrites), want) {
+			t.Errorf("generated SQLite bulk query helpers do not contain %q: %s", want, bulkWrites)
+		}
+	}
 }
 
 func TestRewriteQueryNamesPositionalParametersFromPostgresArgs(t *testing.T) {

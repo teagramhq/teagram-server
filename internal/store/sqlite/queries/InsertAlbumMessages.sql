@@ -1,26 +1,32 @@
 -- name: InsertAlbumMessages :exec
+WITH args AS MATERIALIZED (
+    SELECT CAST(sqlc.arg(owner_ids) AS TEXT) AS rows,
+           sqlc.arg(local_ids) AS local_ids,
+           sqlc.arg(peer_type) AS peer_type,
+           sqlc.arg(peer_ids) AS peer_ids,
+           sqlc.arg(from_id) AS from_id,
+           sqlc.arg(texts) AS texts,
+           sqlc.arg(outs) AS outs,
+           sqlc.arg(random_ids) AS random_ids,
+           sqlc.arg(peer_local_ids) AS peer_local_ids,
+           sqlc.arg(fanout_ids) AS fanout_ids,
+           sqlc.arg(file_ids) AS file_ids,
+           sqlc.arg(grouped_id) AS grouped_id,
+           sqlc.arg(entities) AS entities
+)
 INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id,
                       fanout_id, file_id, grouped_id, entities)
-SELECT CAST(owner.value AS INTEGER),
-       CAST(local.value AS INTEGER),
-       sqlc.arg(peer_type),
-       CAST(peer.value AS INTEGER),
-       sqlc.arg(from_id),
-       body.value,
-       CAST(outgoing.value AS INTEGER),
-       CAST(random.value AS INTEGER),
-       CAST(peer_local.value AS INTEGER),
-       CAST(fanout.value AS INTEGER),
-       CAST(file.value AS INTEGER),
-       sqlc.arg(grouped_id),
-       NULLIF(entities.value, '')
-FROM json_each(sqlc.arg(owner_ids)) AS owner
-LEFT JOIN json_each(sqlc.arg(local_ids)) AS local ON local.key = owner.key
-LEFT JOIN json_each(sqlc.arg(peer_ids)) AS peer ON peer.key = owner.key
-LEFT JOIN json_each(sqlc.arg(texts)) AS body ON body.key = owner.key
-LEFT JOIN json_each(sqlc.arg(outs)) AS outgoing ON outgoing.key = owner.key
-LEFT JOIN json_each(sqlc.arg(random_ids)) AS random ON random.key = owner.key
-LEFT JOIN json_each(sqlc.arg(peer_local_ids)) AS peer_local ON peer_local.key = owner.key
-LEFT JOIN json_each(sqlc.arg(fanout_ids)) AS fanout ON fanout.key = owner.key
-LEFT JOIN json_each(sqlc.arg(file_ids)) AS file ON file.key = owner.key
-LEFT JOIN json_each(sqlc.arg(entities)) AS entities ON entities.key = owner.key;
+SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER),
+       args.peer_type,
+       CAST(json_extract(batch_rows.value, '$[2]') AS INTEGER),
+       args.from_id,
+       json_extract(batch_rows.value, '$[3]'),
+       CAST(json_extract(batch_rows.value, '$[4]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[5]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[6]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[7]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[8]') AS INTEGER),
+       args.grouped_id,
+       NULLIF(json_extract(batch_rows.value, '$[9]'), '')
+FROM args, json_each(args.rows) AS batch_rows;

@@ -430,6 +430,49 @@ func TestOuterRollbackFailureDiscardsWriterConnection(t *testing.T) {
 	}
 }
 
+func TestGroupedTxClosesRollbackRegistrationWhileReplaying(t *testing.T) {
+	connector := &rollbackExecBlockingConnector{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	pool := sql.OpenDB(connector)
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close test pool: %v", err)
+		}
+	})
+	conn, err := pool.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("acquire test connection: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("close test connection: %v", err)
+		}
+	})
+
+	tx := &groupedTx{}
+	if !tx.onRollbackExec("FIRST") {
+		t.Fatal("register first rollback reservation")
+	}
+	runDone := make(chan error, 1)
+	go func() { runDone <- tx.runRollbackExecs(conn) }()
+	select {
+	case <-connector.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first rollback reservation did not start replaying")
+	}
+
+	accepted := tx.onRollbackExec("SECOND")
+	close(connector.release)
+	if err := <-runDone; err != nil {
+		t.Fatalf("replay first rollback reservation: %v", err)
+	}
+	if accepted {
+		t.Fatal("accepted a reservation after rollback replay had snapshotted its list")
+	}
+}
+
 func TestGroupedRowsCloseReturnsWhenCallerFinishesAfterCloseQueued(t *testing.T) {
 	pool := sql.OpenDB(&rowsCloseErrorConnector{})
 	t.Cleanup(func() {
@@ -5415,5 +5458,44 @@ func assertNoPlaintextMarker(t *testing.T, dir, marker string) {
 		if strings.Contains(string(contents), marker) {
 			t.Fatalf("database file %q contains plaintext marker", entry.Name())
 		}
+	}
+}
+
+type rollbackExecBlockingConnector struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (connector *rollbackExecBlockingConnector) Connect(context.Context) (driver.Conn, error) {
+	return &rollbackExecBlockingConn{connector: connector}, nil
+}
+
+func (connector *rollbackExecBlockingConnector) Driver() driver.Driver { return connector }
+
+func (connector *rollbackExecBlockingConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+type rollbackExecBlockingConn struct {
+	connector *rollbackExecBlockingConnector
+}
+
+func (*rollbackExecBlockingConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare is not supported")
+}
+
+func (*rollbackExecBlockingConn) Close() error { return nil }
+
+func (*rollbackExecBlockingConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("transaction API is not supported")
+}
+
+func (conn *rollbackExecBlockingConn) ExecContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+	close(conn.connector.started)
+	select {
+	case <-conn.connector.release:
+		return driver.RowsAffected(1), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }

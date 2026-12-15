@@ -91,7 +91,6 @@ func TestBotAccountSchemaProtectsKindsAndAuthKeyBindings(t *testing.T) {
 }
 
 func TestBotUpdatesReadIncomingTextAndKeepConfirmedOffsetMonotonic(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
 	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore())
@@ -121,6 +120,14 @@ func TestBotUpdatesReadIncomingTextAndKeepConfirmedOffsetMonotonic(t *testing.T)
 	if _, _, _, err := st.SendBotMessage(ctx, bot.ID, human.ID, "reply", 93002); err != nil {
 		t.Fatalf("send bot reply: %v", err)
 	}
+	senderBot, _, err := st.CreateBot(ctx, "updates_sender_bot", "Sender")
+	if err != nil {
+		t.Fatalf("create bot sender: %v", err)
+	}
+	_, _, nonHumanPts, duplicate, err := st.SendMessage(ctx, senderBot.ID, bot.ID, "bot-authored message", 93004, 0, 0)
+	if err != nil || duplicate {
+		t.Fatalf("send bot-authored message: duplicate=%v err=%v", duplicate, err)
+	}
 	_, _, afterGapPts, duplicate, err := st.SendMessage(ctx, human.ID, bot.ID, "after gap", 93003, 0, 0)
 	if err != nil {
 		t.Fatalf("send text after bot event gap: %v", err)
@@ -134,7 +141,7 @@ func TestBotUpdatesReadIncomingTextAndKeepConfirmedOffsetMonotonic(t *testing.T)
 	}
 	events := page.Events
 	if len(events) != 2 || events[0].Pts != int64(incomingPts) || events[1].Pts != int64(afterGapPts) || events[0].Type != store.EventNewMessage || events[1].Type != store.EventNewMessage {
-		t.Fatalf("bot events = %+v, want incoming texts at pts %d and %d around the bot-send gap", events, incomingPts, afterGapPts)
+		t.Fatalf("bot events = %+v, want only human texts at pts %d and %d around bot-authored event %d", events, incomingPts, afterGapPts, nonHumanPts)
 	}
 	if page.NextOffset != int64(afterGapPts+1) {
 		t.Fatalf("bot event scan offset = %d, want %d after the last event", page.NextOffset, afterGapPts+1)
@@ -285,7 +292,6 @@ func TestBotMessageEventsSkipsExpiredAndPollCopyText(t *testing.T) {
 }
 
 func TestBotUpdatePhotoHistoryAdvancesScanOffset(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

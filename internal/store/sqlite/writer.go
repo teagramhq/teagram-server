@@ -52,6 +52,8 @@ type groupedWrite struct {
 	stop          chan struct{}
 	done          chan struct{}
 	stopOnce      sync.Once
+	failureMu     sync.Mutex
+	failure       error
 }
 
 // groupedWriteTimer lets writer tests advance batch deadlines without wall-clock timing.
@@ -80,19 +82,20 @@ type groupedCancellation struct {
 }
 
 type groupedTx struct {
-	group           *groupedWrite
-	ctx             context.Context
-	started         chan error
-	commands        chan groupedCommand
-	finished        chan struct{}
-	finish          sync.Once
-	completeOnce    sync.Once
-	completionMu    sync.Mutex
-	completed       bool
-	completionErr   error
-	completionHooks []func()
-	rollbackSQL     []rollbackExec
-	stopCancel      func() bool
+	group               *groupedWrite
+	ctx                 context.Context
+	started             chan error
+	commands            chan groupedCommand
+	finished            chan struct{}
+	finish              sync.Once
+	completeOnce        sync.Once
+	completionMu        sync.Mutex
+	completed           bool
+	completionErr       error
+	completionHooks     []func()
+	rollbackSQL         []rollbackExec
+	rollbackExecsClosed bool
+	stopCancel          func() bool
 }
 
 type groupedCommandKind uint8
@@ -175,6 +178,9 @@ func (group *groupedWrite) begin(ctx context.Context) (*groupedTx, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := group.failureError(); err != nil {
+		return nil, fmt.Errorf("sqlite: writer unavailable: %w", err)
+	}
 	tx := &groupedTx{
 		group:    group,
 		ctx:      ctx,
@@ -210,6 +216,24 @@ func (group *groupedWrite) begin(ctx context.Context) (*groupedTx, error) {
 		tx.markFinished()
 		return nil, errDBClosing
 	}
+}
+
+func (group *groupedWrite) failureError() error {
+	group.failureMu.Lock()
+	defer group.failureMu.Unlock()
+	return group.failure
+}
+
+func (group *groupedWrite) fail(err error) {
+	if err == nil {
+		return
+	}
+	group.failureMu.Lock()
+	if group.failure == nil {
+		group.failure = err
+	}
+	group.failureMu.Unlock()
+	group.stopOnce.Do(func() { close(group.stop) })
 }
 
 func (group *groupedWrite) close() {
@@ -423,7 +447,7 @@ func (tx *groupedTx) onRollbackExec(query string, args ...any) bool {
 	}
 	tx.completionMu.Lock()
 	defer tx.completionMu.Unlock()
-	if tx.completed {
+	if tx.completed || tx.rollbackExecsClosed {
 		return false
 	}
 	tx.rollbackSQL = append(tx.rollbackSQL, rollbackExec{query: query, args: append([]any(nil), args...)})
@@ -437,9 +461,18 @@ func (tx *groupedTx) hasRollbackExecs() bool {
 }
 
 func (tx *groupedTx) runRollbackExecs(conn *sql.Conn) error {
+	return executeRollbackExecs(conn, tx.takeRollbackExecs())
+}
+
+func (tx *groupedTx) takeRollbackExecs() []rollbackExec {
 	tx.completionMu.Lock()
+	tx.rollbackExecsClosed = true
 	statements := append([]rollbackExec(nil), tx.rollbackSQL...)
 	tx.completionMu.Unlock()
+	return statements
+}
+
+func executeRollbackExecs(conn *sql.Conn, statements []rollbackExec) error {
 	var result error
 	for _, statement := range statements {
 		if _, err := conn.ExecContext(context.Background(), statement.query, statement.args...); err != nil {
@@ -585,6 +618,7 @@ func (group *groupedWrite) run() {
 		committedOK := false
 		rollbackSucceeded := false
 		var cleanupErr error
+		var rollbackDiscardErr error
 		discardAfterRollbackFailure := func() error {
 			discardErr := conn.Raw(func(any) error { return sqldriver.ErrBadConn })
 			if discardErr != nil && !errors.Is(discardErr, sqldriver.ErrBadConn) {
@@ -600,9 +634,9 @@ func (group *groupedWrite) run() {
 				cleanupErr = errors.Join(cleanupErr, rollbackErr)
 				batchErr = errors.Join(batchErr, rollbackErr)
 				if rollbackErr != nil {
-					discardErr := discardAfterRollbackFailure()
-					cleanupErr = errors.Join(cleanupErr, discardErr)
-					batchErr = errors.Join(batchErr, discardErr)
+					rollbackDiscardErr = discardAfterRollbackFailure()
+					cleanupErr = errors.Join(cleanupErr, rollbackDiscardErr)
+					batchErr = errors.Join(batchErr, rollbackDiscardErr)
 				}
 			} else {
 				committedOK = true
@@ -613,9 +647,9 @@ func (group *groupedWrite) run() {
 			cleanupErr = errors.Join(cleanupErr, rollbackErr)
 			batchErr = errors.Join(batchErr, rollbackErr)
 			if rollbackErr != nil {
-				discardErr := discardAfterRollbackFailure()
-				cleanupErr = errors.Join(cleanupErr, discardErr)
-				batchErr = errors.Join(batchErr, discardErr)
+				rollbackDiscardErr = discardAfterRollbackFailure()
+				cleanupErr = errors.Join(cleanupErr, rollbackDiscardErr)
+				batchErr = errors.Join(batchErr, rollbackDiscardErr)
 			}
 		}
 		if committedOK {
@@ -624,7 +658,8 @@ func (group *groupedWrite) run() {
 					item.postCommit()
 				}
 			}
-		} else if rollbackSucceeded {
+		} else {
+			var rollbackStatements []rollbackExec
 			rollbackTxs := make([]*groupedTx, 0, len(committed)+len(rollbackCompleted)+1)
 			for _, item := range committed {
 				rollbackTxs = append(rollbackTxs, item.tx)
@@ -634,10 +669,41 @@ func (group *groupedWrite) run() {
 				rollbackTxs = append(rollbackTxs, active)
 			}
 			for _, tx := range rollbackTxs {
-				if err := tx.runRollbackExecs(conn); err != nil {
-					batchErr = errors.Join(batchErr, err)
-					cleanupErr = errors.Join(cleanupErr, err)
+				rollbackStatements = append(rollbackStatements, tx.takeRollbackExecs()...)
+			}
+			if len(rollbackStatements) > 0 {
+				var restoreErr error
+				switch {
+				case rollbackSucceeded:
+					restoreErr = executeRollbackExecs(conn, rollbackStatements)
+				case rollbackDiscardErr != nil:
+					restoreErr = fmt.Errorf("sqlite: cannot restore sequence reservations after failed rollback: %w", rollbackDiscardErr)
+				default:
+					failedConn := conn
+					conn = nil
+					if failedConn != nil {
+						if err := failedConn.Close(); err != nil {
+							cleanupErr = errors.Join(cleanupErr, err)
+							batchErr = errors.Join(batchErr, err)
+						}
+					}
+					cleanConn, err := group.db.writer.Conn(context.Background())
+					if err != nil {
+						restoreErr = fmt.Errorf("sqlite: acquire clean writer connection to restore sequence reservations: %w", err)
+					} else {
+						restoreErr = executeRollbackExecs(cleanConn, rollbackStatements)
+						if err := cleanConn.Close(); err != nil {
+							restoreErr = errors.Join(restoreErr, fmt.Errorf("sqlite: close clean writer connection after restoring sequence reservations: %w", err))
+						}
+					}
 				}
+				if restoreErr != nil {
+					batchErr = errors.Join(batchErr, restoreErr)
+					cleanupErr = errors.Join(cleanupErr, restoreErr)
+					group.fail(restoreErr)
+				}
+			} else if rollbackDiscardErr != nil {
+				group.fail(rollbackDiscardErr)
 			}
 		}
 		if conn != nil {
@@ -690,6 +756,11 @@ func (group *groupedWrite) run() {
 	}
 
 	activate := func(tx *groupedTx) {
+		if err := group.failureError(); err != nil {
+			tx.started <- fmt.Errorf("sqlite: writer unavailable: %w", err)
+			tx.markFinished()
+			return
+		}
 		if err := tx.ctx.Err(); err != nil {
 			tx.started <- err
 			tx.markFinished()

@@ -178,7 +178,8 @@ func TestMessageSequencesSurviveGroupedBatchRollback(t *testing.T) {
 		t.Fatalf("begin ID allocation scope: %v", err)
 	}
 	firstTx := &sqlitePoolTx{tx: firstRawTx}
-	firstQueries := newSQLiteMessageWritesQuerier(newSQLiteQuerier(dbsqlite.New(firstRawTx)), firstTx)
+	firstSQLiteQueries := dbsqlite.New(firstRawTx)
+	firstQueries := newSQLiteMessageWritesQuerier(newSQLiteQuerier(firstSQLiteQueries), firstTx, firstSQLiteQueries)
 	if _, err := firstTx.Exec(ctx, `CREATE TABLE sequence_batch_parent (id INTEGER PRIMARY KEY)`); err != nil {
 		t.Fatalf("create deferred foreign-key parent: %v (rollback: %v)", err, firstTx.Rollback(ctx))
 	}
@@ -239,7 +240,8 @@ func TestMessageSequencesSurviveGroupedBatchRollback(t *testing.T) {
 		t.Fatalf("begin next ID allocation scope: %v", err)
 	}
 	nextTx := &sqlitePoolTx{tx: nextRawTx}
-	nextQueries := newSQLiteMessageWritesQuerier(newSQLiteQuerier(dbsqlite.New(nextRawTx)), nextTx)
+	nextSQLiteQueries := dbsqlite.New(nextRawTx)
+	nextQueries := newSQLiteMessageWritesQuerier(newSQLiteQuerier(nextSQLiteQueries), nextTx, nextSQLiteQueries)
 	nextFanoutID, err := nextQueries.NextFanoutID(ctx)
 	if err != nil {
 		t.Fatalf("allocate fanout ID after batch rollback: %v (rollback: %v)", err, nextTx.Rollback(ctx))
@@ -253,6 +255,59 @@ func TestMessageSequencesSurviveGroupedBatchRollback(t *testing.T) {
 	}
 	if nextFanoutID <= fanoutID || nextSecretChatID <= secretChatID {
 		t.Fatalf("grouped rollback reused allocator IDs: allocated=(%d,%d), next=(%d,%d)",
+			fanoutID, secretChatID, nextFanoutID, nextSecretChatID)
+	}
+}
+
+func TestMessageSequencesSurviveAutomaticTransactionRollback(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "message-sequences-auto-rollback.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	if _, err := store.pool.Exec(ctx, `CREATE TABLE rollback_unique (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create uniqueness fixture: %v", err)
+	}
+	if _, err := store.pool.Exec(ctx, `INSERT INTO rollback_unique (id) VALUES (1)`); err != nil {
+		t.Fatalf("seed uniqueness fixture: %v", err)
+	}
+
+	tx, err := store.begin(ctx)
+	if err != nil {
+		t.Fatalf("begin sequence transaction: %v", err)
+	}
+	queries := store.queriesForTx(tx)
+	fanoutID, err := queries.NextFanoutID(ctx)
+	if err != nil {
+		t.Fatalf("allocate fanout ID before automatic rollback: %v (rollback: %v)", err, tx.Rollback(ctx))
+	}
+	secretChatID, err := queries.NextSecretChatID(ctx)
+	if err != nil {
+		t.Fatalf("allocate secret chat ID before automatic rollback: %v (rollback: %v)", err, tx.Rollback(ctx))
+	}
+	if _, err := tx.Exec(ctx, `INSERT OR ROLLBACK INTO rollback_unique (id) VALUES (1)`); err == nil {
+		rollbackErr := tx.Rollback(ctx)
+		t.Fatalf("INSERT OR ROLLBACK unexpectedly succeeded (rollback: %v)", rollbackErr)
+	}
+	if err := tx.Commit(ctx); err == nil {
+		t.Fatal("commit after INSERT OR ROLLBACK succeeded")
+	}
+
+	nextFanoutID, err := store.q.NextFanoutID(ctx)
+	if err != nil {
+		t.Fatalf("allocate fanout ID after automatic rollback: %v", err)
+	}
+	nextSecretChatID, err := store.q.NextSecretChatID(ctx)
+	if err != nil {
+		t.Fatalf("allocate secret chat ID after automatic rollback: %v", err)
+	}
+	if nextFanoutID <= fanoutID || nextSecretChatID <= secretChatID {
+		t.Fatalf("automatic rollback reused reserved IDs: allocated=(%d,%d), next=(%d,%d)",
 			fanoutID, secretChatID, nextFanoutID, nextSecretChatID)
 	}
 }
