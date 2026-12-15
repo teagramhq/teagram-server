@@ -396,13 +396,15 @@ that Job's logs, sets its TTL to zero, and waits for the TTL controller to
 remove it so the same SHA can recreate the Job. Newly failed Jobs are detected
 within the polling interval and their logs are included in the failed run.
 
-The Cloudflare Tunnel's remotely managed route for `web.teagram.io` targets
-`http://linkselector:8081`. The selector sends teagramd links to
-`http://linklanding:8082` and ordinary web traffic to the `teagram-web`
-Service on port 80. Route `server.teagram.io` `/apiws` and discovery paths
-directly to `http://teagramd:2446`; it advertises `server.teagram.io:443` and
-allows the `https://web.teagram.io` origin. Add a Cloudflare Tunnel route for
-`server.teagram.io` with path regex `^/bot[^/]+/` to
+The Cloudflare Tunnel's remotely managed catch-all route for `web.teagram.io`
+targets `http://teagram-web:80`, the k3s failover for the GitHub Pages site.
+The tailnet web hostname, `https://teagram.tailaa4918.ts.net/`, goes through
+the in-cluster Tailscale proxy to `http://linkselector:8081`. The selector
+sends teagramd links to `http://linklanding:8082` and ordinary web traffic to
+the `teagram-web` Service on port 80. Route `server.teagram.io` `/apiws` and
+discovery paths directly to `http://teagramd:2446`; it advertises
+`server.teagram.io:443` and allows the `https://web.teagram.io` origin. Add a
+Cloudflare Tunnel route for `server.teagram.io` with path regex `^/bot[^/]+/` to
 `http://teagramd:2449`; the full path is forwarded unchanged. The public Bot
 API and WebSocket listeners accept `CF-Connecting-IP` only when the socket
 peer is in the K3s pod range. NetworkPolicy admits their ports only from
@@ -415,7 +417,7 @@ MTProto port 2443.
 
 | Path | Route | Listener |
 | --- | --- | --- |
-| Public web, `web.teagram.io` | cloudflared to `linkselector:8081` | linkselector routes to `teagram-web:80` and `linklanding:8082` |
+| Public web failover, `web.teagram.io` | cloudflared to `teagram-web:80` | k3s copy of the GitHub Pages site |
 | Public desktop, `server.teagram.io` | cloudflared to `teagramd:2446` for `/apiws` and both discovery aliases | public WebSocket listener |
 | Public Bot API | cloudflared to `teagramd:2449` | public Bot API listener |
 | Tailnet web, `https://teagram.tailaa4918.ts.net/` | in-cluster Tailscale proxy to `linkselector:8081` | linkselector |
