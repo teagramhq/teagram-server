@@ -59,10 +59,11 @@ trusted boundaries.
 The public key-exchange budget admits 20 exchanges per client network in a
 fixed one-hour window. Its key is an IPv4 `/32` or IPv6 `/64` derived from
 `CF-Connecting-IP`; a request refused by this per-network limit does not
-consume another count. Two users on different home connections with distinct
-public egress addresses do not share a key-exchange budget because their
-forwarded client addresses produce separate keys. Callers sharing one IPv4
-egress address or IPv6 `/64` share a budget.
+consume another count. Two users behind different home connections do not
+share a key-exchange budget when their forwarded addresses map to distinct
+bucket prefixes (different IPv4 `/32`s or IPv6 `/64`s). Different IPv6
+addresses within the same `/64`, and callers sharing one IPv4 egress address,
+share a budget.
 
 The default TCP listener and tailnet WebSocket listener continue to use their
 socket peers. Request headers cannot choose or merge their listener scope. A
