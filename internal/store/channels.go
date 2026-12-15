@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 	"strings"
 	"time"
 
@@ -2217,6 +2218,12 @@ type ChannelDialogRow struct {
 	Top            *ChannelMessage
 }
 
+func sortChannelDialogRowsByID(rows []db.ChannelDialogsForUserRow) {
+	sort.Slice(rows, func(i, j int) bool {
+		return rows[i].ChannelID < rows[j].ChannelID
+	})
+}
+
 // ChannelDialogsForUser returns every unbanned channel the user belongs to,
 // including empty channels, alongside the viewer's membership, channel pts, and
 // newest non-deleted post. Top is nil when a channel has no live post. One query
@@ -2241,6 +2248,7 @@ func (s *Store) ChannelDialogsForUserWithPins(ctx context.Context, userID int64,
 	if err != nil {
 		return nil, fmt.Errorf("channel dialogs for user: %w", err)
 	}
+	sortChannelDialogRowsByID(rows)
 	out := make([]ChannelDialogRow, len(rows))
 	for i, r := range rows {
 		exactUnread, err := channelPostUnreadSummaryCount(

@@ -34,13 +34,15 @@ type channelPostSummaryPeerParity struct {
 }
 
 type channelPostSummaryQueryParity struct {
-	ChannelUnread int64
-	OwnerUnread   int64
-	ReadMaxID     int64
-	ReadUnread    int32
-	HistoryCount  int64
-	Dialogs       []channelPostSummaryDialogParity
-	PeerDialogs   []channelPostSummaryPeerParity
+	ChannelUnread    int64
+	SuffixTotalLive  int64
+	SuffixAuthorLive int64
+	OwnerUnread      int64
+	ReadMaxID        int64
+	ReadUnread       int32
+	HistoryCount     int64
+	Dialogs          []channelPostSummaryDialogParity
+	PeerDialogs      []channelPostSummaryPeerParity
 }
 
 type channelPostSummaryRow [5]int64
@@ -121,11 +123,11 @@ func TestChannelPostSummaryQueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("count channel history before expiring summary rebuild: %v", err)
 		}
-		if fallbackHistory.ExpiredPostCount != 1 {
-			t.Fatalf("fallback expired post count = %d, want 1 while expiring summaries are unready", fallbackHistory.ExpiredPostCount)
+		if fallbackHistory.ExpiredPostCount != 2 {
+			t.Fatalf("fallback expired post count = %d, want 2 while expiring summaries are unready", fallbackHistory.ExpiredPostCount)
 		}
-		if got := fallbackHistory.TotalLive - fallbackHistory.ExpiredPostCount + fallbackHistory.ServiceCount; got != 3 {
-			t.Fatalf("fallback channel history count = %d, want 3", got)
+		if got := fallbackHistory.TotalLive - fallbackHistory.ExpiredPostCount + fallbackHistory.ServiceCount; got != 7 {
+			t.Fatalf("fallback channel history count = %d, want 7", got)
 		}
 		initialized, remaining, err := fixture.store.InitializeChannelPostExpiringSummaries(ctx, 10)
 		if err != nil || initialized != 1 || remaining != 0 {
@@ -140,26 +142,81 @@ func TestChannelPostSummaryQueriesMatchPostgres(t *testing.T) {
 		}
 	}
 
-	postgresResult := readChannelPostSummaryQueryParity(t, ctx, postgres, postgresFixture)
-	sqliteResult := readChannelPostSummaryQueryParity(t, ctx, sqliteStore, sqliteFixture)
-	if !reflect.DeepEqual(postgresResult, sqliteResult) {
-		t.Fatalf("SQLite summary-backed queries differ from Postgres:\nPostgres: %+v\nSQLite:  %+v", postgresResult, sqliteResult)
-	}
 	wantDialogIDs := append([]int64(nil), sqliteFixture.channelIDs...)
 	slices.Sort(wantDialogIDs)
-	for _, result := range []struct {
-		name string
-		rows []channelPostSummaryDialogParity
-	}{
-		{name: "Postgres", rows: postgresResult.Dialogs},
-		{name: "SQLite", rows: sqliteResult.Dialogs},
-	} {
-		gotDialogIDs := make([]int64, len(result.rows))
-		for i, row := range result.rows {
-			gotDialogIDs[i] = row.ChannelID
+	for _, marker := range []int64{1, 2, 4} {
+		for _, fixture := range []struct {
+			name string
+			data channelPostSummaryFixture
+		}{
+			{name: "Postgres", data: postgresFixture},
+			{name: "SQLite", data: sqliteFixture},
+		} {
+			advanced, err := fixture.data.store.AdvanceChannelReadMarker(ctx, fixture.data.channelIDs[0], fixture.data.readerID, marker)
+			if err != nil {
+				t.Fatalf("advance %s reader marker to %d: %v", fixture.name, marker, err)
+			}
+			if advanced != marker {
+				t.Fatalf("%s reader marker = %d, want %d", fixture.name, advanced, marker)
+			}
 		}
-		if !reflect.DeepEqual(gotDialogIDs, wantDialogIDs) {
-			t.Fatalf("%s channel dialog IDs = %v, want ascending IDs %v", result.name, gotDialogIDs, wantDialogIDs)
+		postgresResult := readChannelPostSummaryQueryParity(t, ctx, postgres, postgresFixture, marker)
+		sqliteResult := readChannelPostSummaryQueryParity(t, ctx, sqliteStore, sqliteFixture, marker)
+		if !reflect.DeepEqual(postgresResult, sqliteResult) {
+			t.Fatalf("SQLite summary-backed queries differ from Postgres at marker %d:\nPostgres: %+v\nSQLite:  %+v", marker, postgresResult, sqliteResult)
+		}
+		if marker == 2 || marker == 4 {
+			wantUnread := postgresResult.SuffixTotalLive - postgresResult.SuffixAuthorLive
+			if postgresResult.SuffixAuthorLive == 0 || wantUnread <= 0 {
+				t.Fatalf("marker %d did not exercise viewer-authored and other unread posts: total %d, author %d", marker, postgresResult.SuffixTotalLive, postgresResult.SuffixAuthorLive)
+			}
+			if postgresResult.ChannelUnread != wantUnread || postgresResult.OwnerUnread != wantUnread || int64(postgresResult.ReadUnread) != wantUnread {
+				t.Fatalf("marker %d unread lookups disagree with suffix: channel %d, owner %d, read state %d, suffix total %d author %d", marker, postgresResult.ChannelUnread, postgresResult.OwnerUnread, postgresResult.ReadUnread, postgresResult.SuffixTotalLive, postgresResult.SuffixAuthorLive)
+			}
+			if postgresResult.ReadMaxID != marker {
+				t.Fatalf("read-state marker = %d, want %d", postgresResult.ReadMaxID, marker)
+			}
+			mainDialogFound := false
+			for _, dialog := range postgresResult.Dialogs {
+				if dialog.ChannelID != postgresFixture.channelIDs[0] {
+					continue
+				}
+				mainDialogFound = true
+				if int64(dialog.UnreadCount) != wantUnread || dialog.ReadMaxID != marker {
+					t.Fatalf("channel dialog at marker %d = unread %d, read max %d; want unread %d and read max %d", marker, dialog.UnreadCount, dialog.ReadMaxID, wantUnread, marker)
+				}
+			}
+			if !mainDialogFound {
+				t.Fatal("main channel dialog missing from parity result")
+			}
+			mainPeerFound := false
+			for _, peer := range postgresResult.PeerDialogs {
+				if peer.Title != "Summary main" {
+					continue
+				}
+				mainPeerFound = true
+				if int64(peer.UnreadCount) != wantUnread || peer.ReadMaxID != marker {
+					t.Fatalf("peer dialog at marker %d = unread %d, read max %d; want unread %d and read max %d", marker, peer.UnreadCount, peer.ReadMaxID, wantUnread, marker)
+				}
+			}
+			if !mainPeerFound {
+				t.Fatal("main peer dialog missing from parity result")
+			}
+		}
+		for _, result := range []struct {
+			name string
+			rows []channelPostSummaryDialogParity
+		}{
+			{name: "Postgres", rows: postgresResult.Dialogs},
+			{name: "SQLite", rows: sqliteResult.Dialogs},
+		} {
+			gotDialogIDs := make([]int64, len(result.rows))
+			for i, row := range result.rows {
+				gotDialogIDs[i] = row.ChannelID
+			}
+			if !reflect.DeepEqual(gotDialogIDs, wantDialogIDs) {
+				t.Fatalf("%s channel dialog IDs = %v, want ascending IDs %v", result.name, gotDialogIDs, wantDialogIDs)
+			}
 		}
 	}
 }
@@ -225,9 +282,15 @@ func seedChannelPostSummaryParity(t *testing.T, ctx context.Context, s *Store, p
 	}
 	firstPost := post(owner.ID, "first live", 81001)
 	authorPost := post(owner.ID, "author scope", 81002)
-	deletePost := post(author.ID, "physically deleted", 81003)
+	post(reader.ID, "reader post at marker two boundary", 81003)
 	expiredPost := post(owner.ID, "expired but unswept", 81004)
-	sweptPost := post(author.ID, "expired and swept", 81005)
+	post(reader.ID, "reader post at marker four boundary", 81005)
+	post(owner.ID, "unread owner post", 81006)
+	post(reader.ID, "reader post after both markers", 81007)
+	deletePost := post(author.ID, "physically deleted", 81008)
+	readerDeletedPost := post(reader.ID, "reader post deleted", 81009)
+	readerExpiredPost := post(reader.ID, "reader post expired", 81010)
+	sweptPost := post(author.ID, "expired and swept", 81011)
 
 	if _, err := s.pool.Exec(ctx, `UPDATE channel_messages SET message = 'content edit' WHERE channel_id = $1 AND local_id = $2`, first.ID, firstPost.LocalID); err != nil {
 		t.Fatalf("edit post content: %v", err)
@@ -244,8 +307,14 @@ func seedChannelPostSummaryParity(t *testing.T, ctx context.Context, s *Store, p
 	if _, err := s.pool.Exec(ctx, `DELETE FROM channel_messages WHERE channel_id = $1 AND local_id = $2`, first.ID, deletePost.LocalID); err != nil {
 		t.Fatalf("physically delete post: %v", err)
 	}
+	if _, err := s.pool.Exec(ctx, `UPDATE channel_messages SET deleted = true WHERE channel_id = $1 AND local_id = $2`, first.ID, readerDeletedPost.LocalID); err != nil {
+		t.Fatalf("delete reader-authored post: %v", err)
+	}
 	if err := setChannelPostSummaryExpiry(ctx, s, first.ID, expiredPost.LocalID, time.Now().UTC().Add(-time.Hour)); err != nil {
 		t.Fatalf("expire unswept post: %v", err)
+	}
+	if err := setChannelPostSummaryExpiry(ctx, s, first.ID, readerExpiredPost.LocalID, time.Now().UTC().Add(-time.Hour)); err != nil {
+		t.Fatalf("expire reader-authored post: %v", err)
 	}
 	if err := setChannelPostSummaryExpiry(ctx, s, first.ID, sweptPost.LocalID, time.Now().UTC().Add(-time.Hour)); err != nil {
 		t.Fatalf("expire post before TTL sweep: %v", err)
@@ -304,13 +373,14 @@ func readChannelPostSummaryQueryParity(
 	ctx context.Context,
 	s *Store,
 	fixture channelPostSummaryFixture,
+	marker int64,
 ) channelPostSummaryQueryParity {
 	t.Helper()
 	channelID := fixture.channelIDs[0]
 	suffix, err := s.q.ChannelPostUnreadSuffixCounts(ctx, db.ChannelPostUnreadSuffixCountsParams{
 		ChannelID: channelID,
 		ViewerID:  fixture.readerID,
-		Marker:    1,
+		Marker:    marker,
 	})
 	if err != nil {
 		t.Fatalf("read channel unread suffix summary: %v", err)
@@ -389,12 +459,14 @@ func readChannelPostSummaryQueryParity(
 	}
 	sort.Slice(peerParity, func(i, j int) bool { return peerParity[i].Title < peerParity[j].Title })
 	return channelPostSummaryQueryParity{
-		ChannelUnread: channelUnread,
-		OwnerUnread:   ownerUnread.UnreadCount,
-		ReadMaxID:     readState.ReadMaxID,
-		ReadUnread:    readState.UnreadCount,
-		HistoryCount:  postCount - history.ExpiredPostCount + history.ServiceCount,
-		Dialogs:       dialogParity,
-		PeerDialogs:   peerParity,
+		ChannelUnread:    channelUnread,
+		SuffixTotalLive:  suffix.TotalLive,
+		SuffixAuthorLive: suffix.AuthorLive,
+		OwnerUnread:      ownerUnread.UnreadCount,
+		ReadMaxID:        readState.ReadMaxID,
+		ReadUnread:       readState.UnreadCount,
+		HistoryCount:     postCount - history.ExpiredPostCount + history.ServiceCount,
+		Dialogs:          dialogParity,
+		PeerDialogs:      peerParity,
 	}
 }
