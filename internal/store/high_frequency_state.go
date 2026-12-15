@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -18,7 +19,8 @@ import (
 // SQLite presence and typing rate-limit state.
 const DefaultSQLiteHighFrequencyFlushInterval = time.Second
 
-const typingRateLimitSurface = "messages_set_typing"
+// TypingRateLimitSurface identifies the messages.setTyping rate-limit counter.
+const TypingRateLimitSurface = "messages_set_typing"
 
 var errHighFrequencyStateClosed = errors.New("SQLite high-frequency state is closed")
 
@@ -27,6 +29,9 @@ type cachedUserStatus struct {
 	lastSeen time.Time
 }
 
+// highFrequencySnapshot holds pending status for actor writes and concurrent
+// reads. mu is a leaf lock, held only for map access; no other lock is acquired
+// while it is held.
 type highFrequencySnapshot struct {
 	mu       sync.RWMutex
 	statuses map[int64]cachedUserStatus
@@ -45,10 +50,28 @@ func (snapshot *highFrequencySnapshot) setStatus(userID int64, status cachedUser
 	snapshot.mu.Unlock()
 }
 
-func (snapshot *highFrequencySnapshot) deleteStatus(userID int64) {
+func (snapshot *highFrequencySnapshot) pendingStatuses() map[int64]cachedUserStatus {
+	snapshot.mu.RLock()
+	defer snapshot.mu.RUnlock()
+	statuses := make(map[int64]cachedUserStatus, len(snapshot.statuses))
+	maps.Copy(statuses, snapshot.statuses)
+	return statuses
+}
+
+func (snapshot *highFrequencySnapshot) hasPendingStatuses() bool {
+	snapshot.mu.RLock()
+	defer snapshot.mu.RUnlock()
+	return len(snapshot.statuses) > 0
+}
+
+func (snapshot *highFrequencySnapshot) clearStatuses(statuses map[int64]cachedUserStatus) {
 	snapshot.mu.Lock()
-	delete(snapshot.statuses, userID)
-	snapshot.mu.Unlock()
+	defer snapshot.mu.Unlock()
+	for userID, flushed := range statuses {
+		if pending, ok := snapshot.statuses[userID]; ok && pending == flushed {
+			delete(snapshot.statuses, userID)
+		}
+	}
 }
 
 type typingRateLimitState struct {
@@ -57,25 +80,44 @@ type typingRateLimitState struct {
 	expiresAt   time.Time
 }
 
-type highFrequencyRequestKind uint8
+type highFrequencyRequest interface {
+	isHighFrequencyRequest()
+}
 
-const (
-	setHighFrequencyStatus highFrequencyRequestKind = iota
-	checkTypingRateLimit
-	checkTypingRateLimitBudget
-	flushHighFrequencyState
-	closeHighFrequencyState
-)
-
-type highFrequencyRequest struct {
-	kind     highFrequencyRequestKind
-	ctx      context.Context
+type setHighFrequencyStatusRequest struct {
 	userID   int64
 	online   bool
 	lastSeen time.Time
-	cost     int
-	limit    RateLimitConfig
-	result   chan highFrequencyResponse
+}
+
+func (*setHighFrequencyStatusRequest) isHighFrequencyRequest() {}
+
+type typingRateLimitRequest struct {
+	subjectID int64
+	limit     RateLimitConfig
+	cost      int
+}
+
+type checkTypingRateLimitRequest struct{ typingRateLimitRequest }
+
+func (*checkTypingRateLimitRequest) isHighFrequencyRequest() {}
+
+type checkTypingRateLimitBudgetRequest struct{ typingRateLimitRequest }
+
+func (*checkTypingRateLimitBudgetRequest) isHighFrequencyRequest() {}
+
+type flushHighFrequencyStateRequest struct{}
+
+func (*flushHighFrequencyStateRequest) isHighFrequencyRequest() {}
+
+type closeHighFrequencyStateRequest struct{}
+
+func (*closeHighFrequencyStateRequest) isHighFrequencyRequest() {}
+
+type highFrequencyCall struct {
+	ctx     context.Context
+	request highFrequencyRequest
+	result  chan highFrequencyResponse
 }
 
 type highFrequencyResponse struct {
@@ -86,7 +128,7 @@ type highFrequencyResponse struct {
 type highFrequencyState struct {
 	store    *Store
 	interval time.Duration
-	requests chan highFrequencyRequest
+	requests chan highFrequencyCall
 	done     chan struct{}
 	snapshot *highFrequencySnapshot
 	closeErr error
@@ -99,7 +141,7 @@ func newHighFrequencyState(store *Store, interval time.Duration) *highFrequencyS
 	state := &highFrequencyState{
 		store:    store,
 		interval: interval,
-		requests: make(chan highFrequencyRequest, 256),
+		requests: make(chan highFrequencyCall, 256),
 		done:     make(chan struct{}),
 		snapshot: &highFrequencySnapshot{statuses: make(map[int64]cachedUserStatus)},
 	}
@@ -112,9 +154,7 @@ func (state *highFrequencyState) userStatusSnapshot() *highFrequencySnapshot {
 }
 
 func (state *highFrequencyState) setUserStatus(ctx context.Context, userID int64, online bool, at time.Time) error {
-	response, err := state.call(ctx, highFrequencyRequest{
-		kind:     setHighFrequencyStatus,
-		ctx:      ctx,
+	response, err := state.call(ctx, &setHighFrequencyStatusRequest{
 		userID:   userID,
 		online:   online,
 		lastSeen: at,
@@ -132,17 +172,16 @@ func (state *highFrequencyState) checkRateLimit(
 	cost int,
 	consume bool,
 ) (*RateLimitResult, error) {
-	kind := checkTypingRateLimitBudget
-	if consume {
-		kind = checkTypingRateLimit
+	requestData := typingRateLimitRequest{
+		subjectID: subjectID,
+		limit:     cfg,
+		cost:      cost,
 	}
-	response, err := state.call(ctx, highFrequencyRequest{
-		kind:   kind,
-		ctx:    ctx,
-		userID: subjectID,
-		cost:   cost,
-		limit:  cfg,
-	})
+	var request highFrequencyRequest = &checkTypingRateLimitRequest{typingRateLimitRequest: requestData}
+	if !consume {
+		request = &checkTypingRateLimitBudgetRequest{typingRateLimitRequest: requestData}
+	}
+	response, err := state.call(ctx, request)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +189,7 @@ func (state *highFrequencyState) checkRateLimit(
 }
 
 func (state *highFrequencyState) flush(ctx context.Context) error {
-	response, err := state.call(ctx, highFrequencyRequest{kind: flushHighFrequencyState, ctx: ctx})
+	response, err := state.call(ctx, &flushHighFrequencyStateRequest{})
 	if err != nil {
 		return err
 	}
@@ -158,7 +197,7 @@ func (state *highFrequencyState) flush(ctx context.Context) error {
 }
 
 func (state *highFrequencyState) close() error {
-	response, err := state.call(context.Background(), highFrequencyRequest{kind: closeHighFrequencyState, ctx: context.Background()})
+	response, err := state.call(context.Background(), &closeHighFrequencyStateRequest{})
 	if err != nil {
 		if errors.Is(err, errHighFrequencyStateClosed) {
 			return state.closeErr
@@ -172,22 +211,22 @@ func (state *highFrequencyState) call(ctx context.Context, request highFrequency
 	if ctx == nil {
 		return highFrequencyResponse{}, errors.New("SQLite high-frequency state: context is nil")
 	}
-	request.result = make(chan highFrequencyResponse, 1)
+	call := highFrequencyCall{ctx: ctx, request: request, result: make(chan highFrequencyResponse, 1)}
 	select {
-	case state.requests <- request:
+	case state.requests <- call:
 	case <-ctx.Done():
 		return highFrequencyResponse{}, ctx.Err()
 	case <-state.done:
 		return highFrequencyResponse{}, errHighFrequencyStateClosed
 	}
 	select {
-	case response := <-request.result:
+	case response := <-call.result:
 		return response, nil
 	case <-ctx.Done():
 		return highFrequencyResponse{}, ctx.Err()
 	case <-state.done:
 		select {
-		case response := <-request.result:
+		case response := <-call.result:
 			return response, nil
 		default:
 			return highFrequencyResponse{}, errHighFrequencyStateClosed
@@ -199,35 +238,33 @@ func (state *highFrequencyState) run() {
 	ticker := time.NewTicker(state.interval)
 	defer ticker.Stop()
 
-	statuses := make(map[int64]cachedUserStatus)
-	dirtyStatuses := make(map[int64]cachedUserStatus)
 	typingLimits := make(map[int64]typingRateLimitState)
 	dirtyTypingLimits := make(map[int64]typingRateLimitState)
 	dirtySince := time.Time{}
 
 	for {
 		select {
-		case request := <-state.requests:
-			response := state.handle(request, statuses, dirtyStatuses, typingLimits, dirtyTypingLimits, &dirtySince)
-			if len(dirtyStatuses) == 0 && len(dirtyTypingLimits) == 0 {
+		case call := <-state.requests:
+			response := state.handle(call, typingLimits, dirtyTypingLimits, &dirtySince)
+			if !state.snapshot.hasPendingStatuses() && len(dirtyTypingLimits) == 0 {
 				dirtySince = time.Time{}
 			} else if dirtySince.IsZero() {
 				dirtySince = state.store.now()
 			}
-			request.result <- response
-			if request.kind == closeHighFrequencyState {
+			call.result <- response
+			if _, closeRequest := call.request.(*closeHighFrequencyStateRequest); closeRequest {
 				state.closeErr = response.err
 				close(state.done)
 				return
 			}
 		case <-ticker.C:
 			state.expireTypingLimits(typingLimits, dirtyTypingLimits, state.store.now())
-			if len(dirtyStatuses) == 0 && len(dirtyTypingLimits) == 0 {
+			if !state.snapshot.hasPendingStatuses() && len(dirtyTypingLimits) == 0 {
 				dirtySince = time.Time{}
 			}
-			if err := state.flushDirty(context.Background(), statuses, dirtyStatuses, dirtyTypingLimits); err != nil {
+			if err := state.flushDirty(context.Background(), dirtyTypingLimits); err != nil {
 				state.store.log.Error("flush SQLite high-frequency state", "err", err)
-			} else if len(dirtyStatuses) == 0 && len(dirtyTypingLimits) == 0 {
+			} else if !state.snapshot.hasPendingStatuses() && len(dirtyTypingLimits) == 0 {
 				dirtySince = time.Time{}
 			}
 		}
@@ -235,52 +272,55 @@ func (state *highFrequencyState) run() {
 }
 
 func (state *highFrequencyState) handle(
-	request highFrequencyRequest,
-	statuses map[int64]cachedUserStatus,
-	dirtyStatuses map[int64]cachedUserStatus,
+	call highFrequencyCall,
 	typingLimits map[int64]typingRateLimitState,
 	dirtyTypingLimits map[int64]typingRateLimitState,
 	dirtySince *time.Time,
 ) highFrequencyResponse {
-	if err := request.ctx.Err(); err != nil && request.kind != closeHighFrequencyState {
+	_, isClose := call.request.(*closeHighFrequencyStateRequest)
+	if err := call.ctx.Err(); err != nil && !isClose {
 		return highFrequencyResponse{err: err}
 	}
-	if (request.kind == setHighFrequencyStatus || request.kind == checkTypingRateLimit) &&
+	_, isStatusUpdate := call.request.(*setHighFrequencyStatusRequest)
+	_, isTypingCheck := call.request.(*checkTypingRateLimitRequest)
+	if (isStatusUpdate || isTypingCheck) &&
 		!dirtySince.IsZero() && state.store.now().Sub(*dirtySince) >= state.interval {
-		if err := state.flushDirty(request.ctx, statuses, dirtyStatuses, dirtyTypingLimits); err != nil {
+		if err := state.flushDirty(call.ctx, dirtyTypingLimits); err != nil {
 			return highFrequencyResponse{err: fmt.Errorf("flush overdue SQLite high-frequency state: %w", err)}
 		}
 		*dirtySince = time.Time{}
 	}
-	switch request.kind {
-	case setHighFrequencyStatus:
-		status := cachedUserStatus{online: request.online, lastSeen: request.lastSeen}
-		statuses[request.userID] = status
-		dirtyStatuses[request.userID] = status
-		state.snapshot.setStatus(request.userID, status)
+	switch request := call.request.(type) {
+	case *setHighFrequencyStatusRequest:
+		state.snapshot.setStatus(request.userID, cachedUserStatus{online: request.online, lastSeen: request.lastSeen})
 		return highFrequencyResponse{}
-	case checkTypingRateLimit, checkTypingRateLimitBudget:
-		result, err := state.checkTypingLimit(request, typingLimits, dirtyTypingLimits)
+	case *checkTypingRateLimitRequest:
+		result, err := state.checkTypingLimit(call.ctx, &request.typingRateLimitRequest, true, typingLimits, dirtyTypingLimits)
 		return highFrequencyResponse{rateLimit: result, err: err}
-	case flushHighFrequencyState:
-		return highFrequencyResponse{err: state.flushDirty(request.ctx, statuses, dirtyStatuses, dirtyTypingLimits)}
-	case closeHighFrequencyState:
-		return highFrequencyResponse{err: state.flushDirty(request.ctx, statuses, dirtyStatuses, dirtyTypingLimits)}
+	case *checkTypingRateLimitBudgetRequest:
+		result, err := state.checkTypingLimit(call.ctx, &request.typingRateLimitRequest, false, typingLimits, dirtyTypingLimits)
+		return highFrequencyResponse{rateLimit: result, err: err}
+	case *flushHighFrequencyStateRequest:
+		return highFrequencyResponse{err: state.flushDirty(call.ctx, dirtyTypingLimits)}
+	case *closeHighFrequencyStateRequest:
+		return highFrequencyResponse{err: state.flushDirty(call.ctx, dirtyTypingLimits)}
 	default:
-		return highFrequencyResponse{err: fmt.Errorf("unknown SQLite high-frequency operation %d", request.kind)}
+		return highFrequencyResponse{err: fmt.Errorf("unknown SQLite high-frequency request %T", request)}
 	}
 }
 
 func (state *highFrequencyState) checkTypingLimit(
-	request highFrequencyRequest,
+	ctx context.Context,
+	request *typingRateLimitRequest,
+	consume bool,
 	typingLimits map[int64]typingRateLimitState,
 	dirtyTypingLimits map[int64]typingRateLimitState,
 ) (*RateLimitResult, error) {
-	counter, found := typingLimits[request.userID]
+	counter, found := typingLimits[request.subjectID]
 	if !found {
-		row, err := state.store.q.GetRateLimitState(request.ctx, db.GetRateLimitStateParams{
-			SubjectID: request.userID,
-			Surface:   typingRateLimitSurface,
+		row, err := state.store.q.GetRateLimitState(ctx, db.GetRateLimitStateParams{
+			SubjectID: request.subjectID,
+			Surface:   TypingRateLimitSurface,
 		})
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("load typing rate limit state: %w", err)
@@ -309,19 +349,19 @@ func (state *highFrequencyState) checkTypingLimit(
 
 	if request.cost > request.limit.Limit || counter.tokenCount+int64(request.cost) > int64(request.limit.Limit) {
 		if found {
-			typingLimits[request.userID] = counter
+			typingLimits[request.subjectID] = counter
 		}
 		return &RateLimitResult{Wait: waitUntil(now, expiresAt)}, nil
 	}
-	if request.kind == checkTypingRateLimitBudget {
+	if !consume {
 		return nil, nil //nolint:nilnil // nil result means this budget check is allowed.
 	}
 
 	counter.tokenCount += int64(request.cost)
 	counter.windowStart = windowStart
 	counter.expiresAt = expiresAt
-	typingLimits[request.userID] = counter
-	dirtyTypingLimits[request.userID] = counter
+	typingLimits[request.subjectID] = counter
+	dirtyTypingLimits[request.subjectID] = counter
 	return nil, nil //nolint:nilnil // nil result means this rate-limit check is allowed.
 }
 
@@ -340,21 +380,16 @@ func (state *highFrequencyState) expireTypingLimits(
 
 func (state *highFrequencyState) flushDirty(
 	ctx context.Context,
-	statuses map[int64]cachedUserStatus,
-	dirtyStatuses map[int64]cachedUserStatus,
 	dirtyTypingLimits map[int64]typingRateLimitState,
 ) error {
-	if len(dirtyStatuses) == 0 && len(dirtyTypingLimits) == 0 {
+	statuses := state.snapshot.pendingStatuses()
+	if len(statuses) == 0 && len(dirtyTypingLimits) == 0 {
 		return nil
 	}
-	if err := state.store.flushHighFrequencyState(ctx, dirtyStatuses, dirtyTypingLimits); err != nil {
+	if err := state.store.flushHighFrequencyState(ctx, statuses, dirtyTypingLimits); err != nil {
 		return err
 	}
-	for userID := range dirtyStatuses {
-		delete(statuses, userID)
-		delete(dirtyStatuses, userID)
-		state.snapshot.deleteStatus(userID)
-	}
+	state.snapshot.clearStatuses(statuses)
 	for subjectID := range dirtyTypingLimits {
 		delete(dirtyTypingLimits, subjectID)
 	}
@@ -405,7 +440,7 @@ func (s *Store) flushHighFrequencyState(
 		counter := typingLimits[subjectID]
 		if err := qtx.ReplaceRateLimitState(ctx, db.ReplaceRateLimitStateParams{
 			SubjectID:   subjectID,
-			Surface:     typingRateLimitSurface,
+			Surface:     TypingRateLimitSurface,
 			TokenCount:  int32(counter.tokenCount), //nolint:gosec // typing counters are bounded by their configured limit
 			WindowStart: pgtype.Timestamptz{Time: counter.windowStart, Valid: true},
 			ExpiresAt:   pgtype.Timestamptz{Time: counter.expiresAt, Valid: true},

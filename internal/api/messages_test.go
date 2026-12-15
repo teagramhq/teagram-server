@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -1492,6 +1493,31 @@ func TestSetTypingIsRateLimitedPerAccount(t *testing.T) {
 	var rpc *tgerr.Error
 	if !errors.As(err, &rpc) || rpc.Code != 420 || !strings.HasPrefix(rpc.Message, "FLOOD_WAIT_") {
 		t.Fatalf("second setTyping error = %v, want FLOOD_WAIT", err)
+	}
+}
+
+func TestSetTypingUsesStoreRateLimitSurface(t *testing.T) {
+	ctx := context.Background()
+	s, err := store.Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "typing-rate-limit-surface.db"), pgtest.EncKey(), store.WithoutBlobStore(), store.WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	users, chat := chatWith(t, s, "+15551292068", "+15551292069")
+	request := &tg.MessagesSetTypingRequest{
+		Peer: &tg.InputPeerChat{ChatID: chat.ID}, Action: &tg.SendMessageTypingAction{},
+	}
+	limit := store.RateLimitConfig{Limit: 1, Window: time.Hour}
+	if _, err := api.SetTypingForTestWithRateLimit(s, users[0].ID, request, limit); err != nil {
+		t.Fatalf("set typing: %v", err)
+	}
+	result, err := s.CheckRateLimitBudgetCost(ctx, users[0].ID, store.TypingRateLimitSurface, limit, 1)
+	if err != nil || result == nil {
+		t.Fatalf("typing budget using exported surface = %+v err=%v, want consumed budget", result, err)
 	}
 }
 

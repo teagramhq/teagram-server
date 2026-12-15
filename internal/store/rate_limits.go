@@ -195,7 +195,7 @@ func (s *Store) CheckRateLimitCost(ctx context.Context, subjectID int64, surface
 	if cost <= 0 {
 		return nil, fmt.Errorf("check rate limit: invalid cost %d", cost)
 	}
-	if s.highFrequencyState != nil && surface == typingRateLimitSurface {
+	if s.highFrequencyState != nil && surface == TypingRateLimitSurface {
 		result, err := s.highFrequencyState.checkRateLimit(ctx, subjectID, cfg, cost, true)
 		if err != nil {
 			return nil, fmt.Errorf("check rate limit: %w", err)
@@ -283,7 +283,7 @@ func (s *Store) CheckRateLimitBudget(ctx context.Context, subjectID int64, surfa
 func (s *Store) CheckRateLimitBudgetCost(
 	ctx context.Context, subjectID int64, surface string, cfg RateLimitConfig, cost int,
 ) (*RateLimitResult, error) {
-	if s.highFrequencyState != nil && surface == typingRateLimitSurface {
+	if s.highFrequencyState != nil && surface == TypingRateLimitSurface {
 		if !cfg.enabled() {
 			return nil, nil //nolint:nilnil // disabled config is not an error
 		}

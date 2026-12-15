@@ -1456,7 +1456,7 @@ func (h *handlers) handleSetTyping(r *mtproto.Request) (bin.Encoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := h.checkRateLimit(r, "messages_set_typing", h.rateLimitSetTyping); err != nil {
+	if err := h.checkRateLimit(r, store.TypingRateLimitSurface, h.rateLimitSetTyping); err != nil {
 		return nil, err
 	}
 	var peerType store.PeerType
