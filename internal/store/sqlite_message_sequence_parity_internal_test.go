@@ -216,8 +216,8 @@ func TestMessageSequencesSurviveGroupedBatchRollback(t *testing.T) {
 	go func() { firstCommit <- firstTx.Commit(ctx) }()
 	secondResult := <-secondStarted
 	if secondResult.err != nil {
-		<-firstCommit
-		t.Fatalf("begin later statement scope: %v", secondResult.err)
+		firstErr := <-firstCommit
+		t.Fatalf("begin later statement scope: %v (first scope finish: %v)", secondResult.err, firstErr)
 	}
 	secondTx := &sqlitePoolTx{tx: secondResult.tx}
 	if _, err := secondTx.Exec(ctx, `INSERT INTO sequence_batch_child (parent_id) VALUES (1)`); err != nil {
