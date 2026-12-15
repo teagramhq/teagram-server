@@ -29,6 +29,7 @@ var channelSummaryCostArgPattern = regexp.MustCompile(`sqlc\.arg\(([a-z_]+)\)`)
 func channelSummaryQuerySteps(t *testing.T, store *DB, sqlText string, values map[string]any) int {
 	t.Helper()
 	isChannelDialogs := sqlText == channelDialogsForUserSummarySQL
+	isPeerChannelDialogs := sqlText == peerChannelDialogsForOwnerSummarySQL
 	var args []any
 	sqlText = channelSummaryCostArgPattern.ReplaceAllStringFunc(sqlText, func(arg string) string {
 		name := channelSummaryCostArgPattern.FindStringSubmatch(arg)[1]
@@ -77,10 +78,14 @@ func channelSummaryQuerySteps(t *testing.T, store *DB, sqlText string, values ma
 		}
 		rowCount := 0
 		var topLocalID int64
+		var peerTopLocalID int64
 		for stmt.Step() {
 			rowCount++
 			if isChannelDialogs {
 				topLocalID = stmt.ColumnInt64(25)
+			}
+			if isPeerChannelDialogs {
+				peerTopLocalID = stmt.ColumnInt64(26)
 			}
 		}
 		if err := stmt.Err(); err != nil {
@@ -89,8 +94,23 @@ func channelSummaryQuerySteps(t *testing.T, store *DB, sqlText string, values ma
 		if rowCount == 0 {
 			return errors.New("summary query returned no rows")
 		}
-		if isChannelDialogs && topLocalID != 1 {
-			return fmt.Errorf("channel dialog top local ID = %d, want 1", topLocalID)
+		if isChannelDialogs {
+			wantTopLocalID, ok := values["top_local_id"].(int64)
+			if !ok {
+				return errors.New("channel dialog top local ID expectation is missing")
+			}
+			if topLocalID != wantTopLocalID {
+				return fmt.Errorf("channel dialog top local ID = %d, want %d", topLocalID, wantTopLocalID)
+			}
+		}
+		if isPeerChannelDialogs {
+			wantTopLocalID, ok := values["top_local_id"].(int64)
+			if !ok {
+				return errors.New("peer channel dialog top local ID expectation is missing")
+			}
+			if peerTopLocalID != wantTopLocalID {
+				return fmt.Errorf("peer channel dialog top local ID = %d, want %d", peerTopLocalID, wantTopLocalID)
+			}
 		}
 		steps = stmt.Status(sqlite3.STMTSTATUS_VM_STEP, false)
 		return nil
@@ -144,7 +164,8 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 			       CASE WHEN local_id > 1 THEN 1 ELSE 0 END, NULL
 			FROM ids
 		`
-		if invisibleKind == 1 {
+		switch invisibleKind {
+		case 1:
 			insertSQL = `
 				WITH RECURSIVE ids(local_id) AS (
 					SELECT 1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < ?1
@@ -152,6 +173,17 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 				INSERT INTO channel_messages(channel_id, local_id, from_id, date, message, deleted, expires_at)
 				SELECT 1, local_id, 1, 1700000000000000 + local_id, 'summary cost post',
 				       0, NULL
+				FROM ids
+			`
+		case 2:
+			// Make expiry order oppose local-ID order so a broad live-TTL scan shows up in VM steps.
+			insertSQL = `
+				WITH RECURSIVE ids(local_id) AS (
+					SELECT 1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < ?1
+				)
+				INSERT INTO channel_messages(channel_id, local_id, from_id, date, message, deleted, expires_at)
+				SELECT 1, local_id, 1, 1700000000000000 + local_id, 'summary cost post',
+				       0, 4102444800000000 - local_id
 				FROM ids
 			`
 		}
@@ -170,8 +202,12 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 		if err := store.reader.QueryRowContext(ctx, `SELECT count(*) FROM channel_messages WHERE channel_id = 1 AND local_id > 1 AND (deleted = 1 OR expires_at <= sqlite_now_unix_micros())`).Scan(&hiddenRows); err != nil {
 			t.Fatalf("count invisible trailing rows: %v", err)
 		}
-		if hiddenRows != size-1 {
-			t.Fatalf("%d rows, kind %d: found %d invisible trailing rows, want %d", size, invisibleKind, hiddenRows, size-1)
+		wantHiddenRows := size - 1
+		if invisibleKind == 2 {
+			wantHiddenRows = 0
+		}
+		if hiddenRows != wantHiddenRows {
+			t.Fatalf("%d rows, kind %d: found %d invisible trailing rows, want %d", size, invisibleKind, hiddenRows, wantHiddenRows)
 		}
 		if _, err := store.ExecContext(ctx, `UPDATE channel_post_summary_state SET ready = 1, expiring_ready = 1 WHERE channel_id = 1`); err != nil {
 			t.Fatalf("initialize %d channel post summaries: %v", size, err)
@@ -185,8 +221,12 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 		`).Scan(&directTop); err != nil {
 			t.Fatalf("read direct top message: %v", err)
 		}
-		if directTop != 1 {
-			t.Fatalf("direct top local ID = %d, want 1", directTop)
+		wantTopLocalID := int64(1)
+		if invisibleKind == 2 {
+			wantTopLocalID = size
+		}
+		if directTop != wantTopLocalID {
+			t.Fatalf("direct top local ID = %d, want %d", directTop, wantTopLocalID)
 		}
 		if _, err := store.ExecContext(ctx, `UPDATE channel_read_state SET read_max_id = ?1 WHERE channel_id = 1 AND user_id = 1`, size/2); err != nil {
 			t.Fatalf("advance read marker for %d posts: %v", size, err)
@@ -197,19 +237,23 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 			"exclude_pinned": int64(0),
 			"owner_id":       int64(1),
 			"user_id":        int64(1),
+			"top_local_id":   wantTopLocalID,
 		}
-		return map[string]int{
+		steps := map[string]int{
 			"ChannelDialogsForUser":      channelSummaryQuerySteps(t, store, channelDialogsForUserSummarySQL, values),
 			"PeerChannelDialogsForOwner": channelSummaryQuerySteps(t, store, peerChannelDialogsForOwnerSummarySQL, values),
 			"ChannelReadStateForViewer":  channelSummaryQuerySteps(t, store, channelReadStateForViewerSummarySQL, values),
 			"UnreadCountForOwner":        channelSummaryQuerySteps(t, store, unreadCountForOwnerSummarySQL, values),
 		}
+		return steps
 	}
 
 	smallDeleted := measure(100, 0)
 	largeDeleted := measure(10_000, 0)
 	smallExpired := measure(100, 1)
 	largeExpired := measure(10_000, 1)
+	smallUnexpiredTTL := measure(100, 2)
+	largeUnexpiredTTL := measure(10_000, 2)
 	for _, query := range []string{
 		"ChannelDialogsForUser",
 		"PeerChannelDialogsForOwner",
@@ -223,6 +267,7 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 		}{
 			{kind: "deleted", small: smallDeleted, large: largeDeleted},
 			{kind: "expired", small: smallExpired, large: largeExpired},
+			{kind: "unexpired TTL", small: smallUnexpiredTTL, large: largeUnexpiredTTL},
 		} {
 			smallSteps := pair.small[query]
 			largeSteps := pair.large[query]
