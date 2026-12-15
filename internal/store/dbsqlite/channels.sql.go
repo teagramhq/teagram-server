@@ -2397,3 +2397,26 @@ func (q *Queries) UpdateChannelParticipantRole(ctx context.Context, arg UpdateCh
 	}
 	return result.RowsAffected()
 }
+
+const updateChannelPostMarker = `
+-- name: UpdateChannelPostMarker :execrows
+UPDATE channel_participants
+SET last_post_at = sqlite_now_unix_micros()
+WHERE channel_id = ?1
+  AND user_id = ?2;
+`
+
+type UpdateChannelPostMarkerParams struct {
+	ChannelID int64
+	UserID    int64
+}
+
+// Posts already hold channel_state FOR UPDATE. Update both the membership-scoped
+// compatibility value and the durable marker from one database timestamp.
+func (q *Queries) UpdateChannelPostMarker(ctx context.Context, arg UpdateChannelPostMarkerParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateChannelPostMarker, arg.ChannelID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}

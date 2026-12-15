@@ -412,7 +412,7 @@ func TestMessageDeleteCompositionConflictingLockedLoserReturnsMismatch(t *testin
 }
 
 func TestMessageDeleteCompositionPostRollbackLookupOverridesPrelockRefusal(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for receipt and capacity assertions")
 	for _, conflicting := range []bool{false, true} {
 		name := "matching winner"
 		if conflicting {

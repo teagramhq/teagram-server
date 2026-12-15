@@ -17,7 +17,7 @@ import (
 // walk must skip C rather than bump C's pts a second time or emit a second
 // event for a row that is already gone from C's view.
 func TestDeleteMessagesConcurrentSelfAndRevoke(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "requires a competing write to commit inside an open transaction")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -106,7 +106,7 @@ func TestDeleteMessagesConcurrentSelfAndRevoke(t *testing.T) {
 // deleted check would have missed this (the snapshot says live); only the write
 // can decide it.
 func TestDeleteMessagesConcurrentSelfDeleteFailsClosed(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "requires a competing write to commit inside an open transaction")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

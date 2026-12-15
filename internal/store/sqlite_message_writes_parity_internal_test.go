@@ -1,0 +1,784 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store/db"
+)
+
+type messageWriteSnapshot struct {
+	OwnerID     int64
+	LocalID     int64
+	PeerType    int64
+	PeerID      int64
+	FromID      int64
+	Text        string
+	Out         int64
+	RandomID    int64
+	PeerLocalID int64
+	FanoutID    int64
+	FileID      int64
+	GroupedID   int64
+	Entities    string
+}
+
+type channelAlbumWriteSnapshot struct {
+	LocalID    int64
+	FromID     int64
+	Text       string
+	RandomID   int64
+	FileID     int64
+	ReplyToID  int64
+	GroupedID  int64
+	PostAuthor string
+	Entities   string
+}
+
+func openMessageWritesParityPair(t *testing.T) (context.Context, *Store, *Store) {
+	t.Helper()
+	ctx := context.Background()
+	postgres, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open Postgres store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := postgres.Close(); err != nil {
+			t.Errorf("close Postgres store: %v", err)
+		}
+	})
+	sqliteStore, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "message-writes-parity.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sqliteStore.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	return ctx, postgres, sqliteStore
+}
+
+func messageWriteExec(ctx context.Context, s *Store, postgresSQL, sqliteSQL string, args ...any) error {
+	if _, ok := s.pool.(*sqlitePool); ok {
+		_, err := s.pool.Exec(ctx, sqliteSQL, args...)
+		return err
+	}
+	_, err := s.pool.Exec(ctx, postgresSQL, args...)
+	return err
+}
+
+func messageWriteRows(ctx context.Context, s *Store, postgresSQL, sqliteSQL string, args ...any) (pgx.Rows, error) {
+	if _, ok := s.pool.(*sqlitePool); ok {
+		return s.pool.Query(ctx, sqliteSQL, args...)
+	}
+	return s.pool.Query(ctx, postgresSQL, args...)
+}
+
+func readMessageWriteSnapshots(ctx context.Context, s *Store, ownerID int64) ([]messageWriteSnapshot, error) {
+	rows, err := messageWriteRows(ctx, s,
+		`SELECT owner_id, local_id, peer_type, peer_id, from_id, message,
+		        CASE WHEN out THEN 1 ELSE 0 END, random_id, peer_local_id,
+		        fanout_id, file_id, COALESCE(grouped_id, 0), COALESCE(entities::text, '')
+		 FROM messages WHERE owner_id = $1 ORDER BY local_id`,
+		`SELECT owner_id, local_id, peer_type, peer_id, from_id, message,
+		        CASE WHEN out THEN 1 ELSE 0 END, random_id, peer_local_id,
+		        fanout_id, file_id, COALESCE(grouped_id, 0), COALESCE(entities, '')
+		 FROM messages WHERE owner_id = ?1 ORDER BY local_id`, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []messageWriteSnapshot
+	for rows.Next() {
+		var row messageWriteSnapshot
+		if err := rows.Scan(
+			&row.OwnerID, &row.LocalID, &row.PeerType, &row.PeerID, &row.FromID,
+			&row.Text, &row.Out, &row.RandomID, &row.PeerLocalID, &row.FanoutID,
+			&row.FileID, &row.GroupedID, &row.Entities,
+		); err != nil {
+			return nil, err
+		}
+		row.Entities = normalizeMessageWriteJSON(row.Entities)
+		result = append(result, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func readChannelAlbumWriteSnapshots(ctx context.Context, s *Store, channelID int64) ([]channelAlbumWriteSnapshot, error) {
+	rows, err := messageWriteRows(ctx, s,
+		`SELECT local_id, from_id, message, random_id, file_id, COALESCE(reply_to_msg_id, 0),
+		        grouped_id, COALESCE(post_author, ''), COALESCE(entities::text, '')
+		 FROM channel_messages WHERE channel_id = $1 ORDER BY local_id`,
+		`SELECT local_id, from_id, message, random_id, file_id, COALESCE(reply_to_msg_id, 0),
+		        grouped_id, COALESCE(post_author, ''), COALESCE(entities, '')
+		 FROM channel_messages WHERE channel_id = ?1 ORDER BY local_id`, channelID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []channelAlbumWriteSnapshot
+	for rows.Next() {
+		var row channelAlbumWriteSnapshot
+		if err := rows.Scan(
+			&row.LocalID, &row.FromID, &row.Text, &row.RandomID, &row.FileID,
+			&row.ReplyToID, &row.GroupedID, &row.PostAuthor, &row.Entities,
+		); err != nil {
+			return nil, err
+		}
+		row.Entities = normalizeMessageWriteJSON(row.Entities)
+		result = append(result, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func normalizeMessageWriteJSON(value string) string {
+	if value == "" {
+		return ""
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(value), &decoded); err != nil {
+		return value
+	}
+	normalized, err := json.Marshal(decoded)
+	if err != nil {
+		return value
+	}
+	return string(normalized)
+}
+
+func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
+	pgtest.SkipSQLiteParity(t)
+	t.Parallel()
+	ctx, postgres, sqliteStore := openMessageWritesParityPair(t)
+
+	seed := func(s *Store) (User, User, User, int64) {
+		t.Helper()
+		owner, err := s.CreateUser(ctx, "+15559871001")
+		if err != nil {
+			t.Fatalf("create owner: %v", err)
+		}
+		sender, err := s.CreateUser(ctx, "+15559871002")
+		if err != nil {
+			t.Fatalf("create sender: %v", err)
+		}
+		peer, err := s.CreateUser(ctx, "+15559871003")
+		if err != nil {
+			t.Fatalf("create peer: %v", err)
+		}
+		const channelID int64 = 91_001
+		if err := messageWriteExec(ctx, s,
+			`INSERT INTO channels (id, title, creator_id, megagroup) VALUES ($1, $2, $3, true)`,
+			`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (?1, ?2, ?3, 1)`,
+			channelID, "album parity", owner.ID); err != nil {
+			t.Fatalf("insert channel fixture: %v", err)
+		}
+		if err := messageWriteExec(ctx, s,
+			`INSERT INTO channel_state (channel_id, pts, next_local_id) VALUES ($1, 0, 1)`,
+			`INSERT INTO channel_state (channel_id, pts, next_local_id) VALUES (?1, 0, 1)`, channelID); err != nil {
+			t.Fatalf("insert channel state fixture: %v", err)
+		}
+		if err := messageWriteExec(ctx, s,
+			`INSERT INTO channel_participants (channel_id, user_id, role, join_pts) VALUES ($1, $2, 2, 0)`,
+			`INSERT INTO channel_participants (channel_id, user_id, role, join_pts) VALUES (?1, ?2, 2, 0)`, channelID, owner.ID); err != nil {
+			t.Fatalf("insert channel participant fixture: %v", err)
+		}
+		return owner, sender, peer, channelID
+	}
+	postgresOwner, postgresSender, postgresPeer, postgresChannel := seed(postgres)
+	sqliteOwner, sqliteSender, sqlitePeer, sqliteChannel := seed(sqliteStore)
+
+	entities := []string{"", `[{"_":"messageEntityBold","offset":0,"length":5}]`, `[{"_":"messageEntityItalic","offset":1,"length":3}]`}
+	insertAlbum := func(s *Store, owner, sender, peer User) {
+		t.Helper()
+		arg := db.InsertAlbumMessagesParams{
+			OwnerIds: []int64{owner.ID, owner.ID, owner.ID}, LocalIds: []int64{1, 2, 3},
+			PeerType: int16(PeerTypeUser), PeerIds: []int64{peer.ID, peer.ID, peer.ID},
+			FromID: sender.ID, Texts: []string{"first photo", "second photo", "third photo"},
+			Outs: []bool{true, true, true}, RandomIds: []int64{8101, 8102, 8103},
+			PeerLocalIds: []int64{11, 12, 13}, FanoutIds: []int64{0, 0, 0},
+			FileIds: []int64{0, 0, 0}, GroupedID: 9101, Entities: entities,
+		}
+		if err := s.q.InsertAlbumMessages(ctx, arg); err != nil {
+			t.Fatalf("insert album messages: %v", err)
+		}
+		if err := s.q.InsertAlbumMessages(ctx, db.InsertAlbumMessagesParams{
+			OwnerIds: []int64{}, LocalIds: []int64{}, PeerType: int16(PeerTypeUser),
+			PeerIds: []int64{}, FromID: sender.ID, Texts: []string{}, Outs: []bool{},
+			RandomIds: []int64{}, PeerLocalIds: []int64{}, FanoutIds: []int64{},
+			FileIds: []int64{}, GroupedID: 9102, Entities: []string{},
+		}); err != nil {
+			t.Fatalf("insert empty album: %v", err)
+		}
+	}
+	insertAlbum(postgres, postgresOwner, postgresSender, postgresPeer)
+	insertAlbum(sqliteStore, sqliteOwner, sqliteSender, sqlitePeer)
+
+	postgresMessages, err := readMessageWriteSnapshots(ctx, postgres, postgresOwner.ID)
+	if err != nil {
+		t.Fatalf("read Postgres album messages: %v", err)
+	}
+	sqliteMessages, err := readMessageWriteSnapshots(ctx, sqliteStore, sqliteOwner.ID)
+	if err != nil {
+		t.Fatalf("read SQLite album messages: %v", err)
+	}
+	if !reflect.DeepEqual(sqliteMessages, postgresMessages) {
+		t.Fatalf("SQLite album messages = %+v, Postgres = %+v", sqliteMessages, postgresMessages)
+	}
+	if len(sqliteMessages) != 3 || sqliteMessages[1].Entities != normalizeMessageWriteJSON(entities[1]) {
+		t.Fatalf("SQLite album entities = %+v, want three rows and normalized bold entity", sqliteMessages)
+	}
+
+	insertEvents := func(s *Store, owner User) {
+		t.Helper()
+		if err := s.q.InsertNewMessageEvents(ctx, db.InsertNewMessageEventsParams{
+			OwnerIds: []int64{owner.ID, owner.ID, owner.ID}, Pts: []int64{1, 2, 3},
+			Type: int16(EventNewMessage), LocalIds: []int64{1, 2, 3},
+		}); err != nil {
+			t.Fatalf("insert message events: %v", err)
+		}
+		if err := s.q.InsertNewMessageEvents(ctx, db.InsertNewMessageEventsParams{}); err != nil {
+			t.Fatalf("insert empty message events: %v", err)
+		}
+	}
+	insertEvents(postgres, postgresOwner)
+	insertEvents(sqliteStore, sqliteOwner)
+	postgresEvents, err := readMessageWriteIntRows(ctx, postgres,
+		`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id = $1 ORDER BY pts`,
+		`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id = ?1 ORDER BY pts`, 4, postgresOwner.ID)
+	if err != nil {
+		t.Fatalf("read Postgres message events: %v", err)
+	}
+	sqliteEvents, err := readMessageWriteIntRows(ctx, sqliteStore,
+		`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id = $1 ORDER BY pts`,
+		`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id = ?1 ORDER BY pts`, 4, sqliteOwner.ID)
+	if err != nil {
+		t.Fatalf("read SQLite message events: %v", err)
+	}
+	if !reflect.DeepEqual(sqliteEvents, postgresEvents) {
+		t.Fatalf("SQLite message events = %v, Postgres = %v", sqliteEvents, postgresEvents)
+	}
+
+	insertChannelAlbum := func(s *Store, owner, sender User, channelID int64) {
+		t.Helper()
+		fileIDs := make([]int64, 3)
+		for i := range fileIDs {
+			file, err := s.AllocateFile(ctx, owner.ID, 1, "image/jpeg", "album.jpg", 1_000)
+			if err != nil {
+				t.Fatalf("allocate album file: %v", err)
+			}
+			fileIDs[i] = file.ID
+		}
+		if err := s.q.InsertChannelAlbumMessages(ctx, db.InsertChannelAlbumMessagesParams{
+			ChannelID: channelID, LocalIds: []int64{1, 2, 3}, FromID: sender.ID,
+			Texts:     []string{"first post", "second post", "third post"},
+			RandomIds: []int64{8201, 8202, 8203}, FileIds: fileIDs,
+			GroupedID: 9201, PostAuthor: nil, Entities: entities,
+		}); err != nil {
+			t.Fatalf("insert channel album: %v", err)
+		}
+		if err := s.q.InsertChannelNewMessageEvents(ctx, db.InsertChannelNewMessageEventsParams{
+			ChannelID: channelID, Pts: []int64{1, 2, 3}, Type: int16(EventNewMessage),
+			LocalIds: []int64{1, 2, 3},
+		}); err != nil {
+			t.Fatalf("insert channel album events: %v", err)
+		}
+		if err := s.q.InsertChannelNewMessageEvents(ctx, db.InsertChannelNewMessageEventsParams{}); err != nil {
+			t.Fatalf("insert empty channel events: %v", err)
+		}
+		marked, err := s.q.UpdateChannelPostMarker(ctx, db.UpdateChannelPostMarkerParams{
+			ChannelID: channelID, UserID: owner.ID,
+		})
+		if err != nil {
+			t.Fatalf("update channel post marker: %v", err)
+		}
+		if marked != 1 {
+			t.Fatalf("channel post marker updated %d rows, want 1", marked)
+		}
+	}
+	insertChannelAlbum(postgres, postgresOwner, postgresSender, postgresChannel)
+	insertChannelAlbum(sqliteStore, sqliteOwner, sqliteSender, sqliteChannel)
+	postgresChannelRows, err := readChannelAlbumWriteSnapshots(ctx, postgres, postgresChannel)
+	if err != nil {
+		t.Fatalf("read Postgres channel album: %v", err)
+	}
+	sqliteChannelRows, err := readChannelAlbumWriteSnapshots(ctx, sqliteStore, sqliteChannel)
+	if err != nil {
+		t.Fatalf("read SQLite channel album: %v", err)
+	}
+	if !reflect.DeepEqual(sqliteChannelRows, postgresChannelRows) {
+		t.Fatalf("SQLite channel album = %+v, Postgres = %+v", sqliteChannelRows, postgresChannelRows)
+	}
+	postgresChannelEvents, err := readMessageWriteIntRows(ctx, postgres,
+		`SELECT channel_id, pts, type, local_id FROM channel_events WHERE channel_id = $1 ORDER BY pts`,
+		`SELECT channel_id, pts, type, local_id FROM channel_events WHERE channel_id = ?1 ORDER BY pts`, 4, postgresChannel)
+	if err != nil {
+		t.Fatalf("read Postgres channel events: %v", err)
+	}
+	sqliteChannelEvents, err := readMessageWriteIntRows(ctx, sqliteStore,
+		`SELECT channel_id, pts, type, local_id FROM channel_events WHERE channel_id = $1 ORDER BY pts`,
+		`SELECT channel_id, pts, type, local_id FROM channel_events WHERE channel_id = ?1 ORDER BY pts`, 4, sqliteChannel)
+	if err != nil {
+		t.Fatalf("read SQLite channel events: %v", err)
+	}
+	if !reflect.DeepEqual(sqliteChannelEvents, postgresChannelEvents) {
+		t.Fatalf("SQLite channel events = %v, Postgres = %v", sqliteChannelEvents, postgresChannelEvents)
+	}
+	postgresMarker, err := messageWriteCount(ctx, postgres,
+		`SELECT count(*) FROM channel_post_markers WHERE channel_id = $1 AND user_id = $2`,
+		`SELECT count(*) FROM channel_post_markers WHERE channel_id = ?1 AND user_id = ?2`, postgresChannel, postgresOwner.ID)
+	if err != nil {
+		t.Fatalf("read Postgres channel post marker: %v", err)
+	}
+	sqliteMarker, err := messageWriteCount(ctx, sqliteStore,
+		`SELECT count(*) FROM channel_post_markers WHERE channel_id = $1 AND user_id = $2`,
+		`SELECT count(*) FROM channel_post_markers WHERE channel_id = ?1 AND user_id = ?2`, sqliteChannel, sqliteOwner.ID)
+	if err != nil {
+		t.Fatalf("read SQLite channel post marker: %v", err)
+	}
+	if postgresMarker != 1 || sqliteMarker != postgresMarker {
+		t.Fatalf("channel post marker count: SQLite=%d Postgres=%d, want 1", sqliteMarker, postgresMarker)
+	}
+
+	upsertDialogs := func(s *Store, owner, peer User) error {
+		return s.q.UpsertDialogs(ctx, db.UpsertDialogsParams{
+			OwnerIds: []int64{owner.ID, peer.ID}, PeerType: int16(PeerTypeUser),
+			PeerIds: []int64{peer.ID, owner.ID}, TopMessages: []int64{3, 5},
+			UnreadCounts: []int32{1, 2},
+		})
+	}
+	if err := upsertDialogs(postgres, postgresOwner, postgresPeer); err != nil {
+		t.Fatalf("upsert Postgres dialogs: %v", err)
+	}
+	if err := upsertDialogs(sqliteStore, sqliteOwner, sqlitePeer); err != nil {
+		t.Fatalf("upsert SQLite dialogs: %v", err)
+	}
+	postgresDialogs, err := readMessageWriteIntRows(ctx, postgres,
+		`SELECT owner_id, peer_type, peer_id, top_message, unread_count FROM dialogs ORDER BY owner_id, peer_type, peer_id`,
+		`SELECT owner_id, peer_type, peer_id, top_message, unread_count FROM dialogs ORDER BY owner_id, peer_type, peer_id`, 5)
+	if err != nil {
+		t.Fatalf("read Postgres dialogs: %v", err)
+	}
+	sqliteDialogs, err := readMessageWriteIntRows(ctx, sqliteStore,
+		`SELECT owner_id, peer_type, peer_id, top_message, unread_count FROM dialogs ORDER BY owner_id, peer_type, peer_id`,
+		`SELECT owner_id, peer_type, peer_id, top_message, unread_count FROM dialogs ORDER BY owner_id, peer_type, peer_id`, 5)
+	if err != nil {
+		t.Fatalf("read SQLite dialogs: %v", err)
+	}
+	if !reflect.DeepEqual(sqliteDialogs, postgresDialogs) {
+		t.Fatalf("SQLite dialogs = %v, Postgres = %v", sqliteDialogs, postgresDialogs)
+	}
+	duplicateDialogs := db.UpsertDialogsParams{
+		OwnerIds: []int64{postgresOwner.ID, postgresOwner.ID}, PeerType: int16(PeerTypeUser),
+		PeerIds: []int64{postgresPeer.ID, postgresPeer.ID}, TopMessages: []int64{7, 8},
+		UnreadCounts: []int32{1, 1},
+	}
+	postgresDuplicateErr := postgres.q.UpsertDialogs(ctx, duplicateDialogs)
+	duplicateDialogs.OwnerIds = []int64{sqliteOwner.ID, sqliteOwner.ID}
+	duplicateDialogs.PeerIds = []int64{sqlitePeer.ID, sqlitePeer.ID}
+	sqliteDuplicateErr := sqliteStore.q.UpsertDialogs(ctx, duplicateDialogs)
+	if postgresDuplicateErr == nil || sqliteDuplicateErr == nil {
+		t.Fatalf("duplicate dialog keys: SQLite error=%v, Postgres error=%v; both must reject duplicates", sqliteDuplicateErr, postgresDuplicateErr)
+	}
+
+	for _, pair := range []struct {
+		name   string
+		store  *Store
+		owner  User
+		sender User
+	}{{"Postgres", postgres, postgresOwner, postgresSender}, {"SQLite", sqliteStore, sqliteOwner, sqliteSender}} {
+		if err := pair.store.q.InsertMessage(ctx, db.InsertMessageParams{
+			OwnerID: pair.owner.ID, LocalID: 10, PeerType: int16(PeerTypeUser),
+			PeerID: pair.sender.ID, FromID: pair.sender.ID, Message: "incoming bot event",
+			Out: false, RandomID: 8110,
+		}); err != nil {
+			t.Fatalf("insert %s incoming message: %v", pair.name, err)
+		}
+		dateSQL := "UPDATE messages SET date = '2026-01-02T03:04:05Z' WHERE owner_id = $1 AND local_id = $2"
+		if _, ok := pair.store.pool.(*sqlitePool); ok {
+			dateSQL = "UPDATE messages SET date = 1767323045000000 WHERE owner_id = ?1 AND local_id = ?2"
+		}
+		if _, err := pair.store.pool.Exec(ctx, dateSQL, pair.owner.ID, int64(10)); err != nil {
+			t.Fatalf("set %s bot event timestamp: %v", pair.name, err)
+		}
+		if err := pair.store.q.InsertNewMessageEvents(ctx, db.InsertNewMessageEventsParams{
+			OwnerIds: []int64{pair.owner.ID}, Pts: []int64{4},
+			Type: int16(EventNewMessage), LocalIds: []int64{10},
+		}); err != nil {
+			t.Fatalf("insert %s bot event: %v", pair.name, err)
+		}
+	}
+	postgresBotEvents, err := postgres.q.BotMessageEvents(ctx, db.BotMessageEventsParams{
+		OwnerID: postgresOwner.ID, FromPts: 1, Lim: 20,
+	})
+	if err != nil {
+		t.Fatalf("read Postgres bot events: %v", err)
+	}
+	sqliteBotEvents, err := sqliteStore.q.BotMessageEvents(ctx, db.BotMessageEventsParams{
+		OwnerID: sqliteOwner.ID, FromPts: 1, Lim: 20,
+	})
+	if err != nil {
+		t.Fatalf("read SQLite bot events: %v", err)
+	}
+	for i := range postgresBotEvents {
+		postgresBotEvents[i].MessageDate.Time = postgresBotEvents[i].MessageDate.Time.UTC().Round(0)
+		sqliteBotEvents[i].MessageDate.Time = sqliteBotEvents[i].MessageDate.Time.UTC().Round(0)
+	}
+	if !reflect.DeepEqual(sqliteBotEvents, postgresBotEvents) {
+		t.Fatalf("SQLite bot events = %+v, Postgres = %+v", sqliteBotEvents, postgresBotEvents)
+	}
+}
+
+func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
+	pgtest.SkipSQLiteParity(t)
+	t.Parallel()
+	ctx, postgres, sqliteStore := openMessageWritesParityPair(t)
+
+	type chatFixture struct {
+		owner  User
+		target User
+		member User
+	}
+	seed := func(s *Store) chatFixture {
+		t.Helper()
+		owner, err := s.CreateUser(ctx, "+15559872001")
+		if err != nil {
+			t.Fatalf("create chat owner: %v", err)
+		}
+		target, err := s.CreateUser(ctx, "+15559872002")
+		if err != nil {
+			t.Fatalf("create admin target: %v", err)
+		}
+		member, err := s.CreateUser(ctx, "+15559872003")
+		if err != nil {
+			t.Fatalf("create chat member: %v", err)
+		}
+		for _, chatID := range []int64{92_001, 92_002} {
+			if err := messageWriteExec(ctx, s,
+				`INSERT INTO chats (id, title, creator_id) VALUES ($1, 'state parity', $2)`,
+				`INSERT INTO chats (id, title, creator_id) VALUES (?1, 'state parity', ?2)`, chatID, owner.ID); err != nil {
+				t.Fatalf("insert chat fixture %d: %v", chatID, err)
+			}
+			for _, userID := range []int64{owner.ID, target.ID, member.ID} {
+				if err := messageWriteExec(ctx, s,
+					`INSERT INTO chat_participants (chat_id, user_id, inviter_id) VALUES ($1, $2, $3)`,
+					`INSERT INTO chat_participants (chat_id, user_id, inviter_id) VALUES (?1, ?2, ?3)`, chatID, userID, owner.ID); err != nil {
+					t.Fatalf("insert chat participant %d/%d: %v", chatID, userID, err)
+				}
+			}
+		}
+		return chatFixture{owner: owner, target: target, member: member}
+	}
+	postgresFixture := seed(postgres)
+	sqliteFixture := seed(sqliteStore)
+	const chatID int64 = 92_001
+	const authKeyID int64 = 72_001
+
+	createAdminEvent := func(s *Store, fixture chatFixture) db.ChatAdminEvent {
+		t.Helper()
+		event, err := s.q.InsertChatAdminEvent(ctx, db.InsertChatAdminEventParams{
+			ChatID: chatID, UserID: fixture.target.ID, IsAdmin: true, Version: 2,
+		})
+		if err != nil {
+			t.Fatalf("insert admin event: %v", err)
+		}
+		return event
+	}
+	postgresAdminEvent := createAdminEvent(postgres, postgresFixture)
+	sqliteAdminEvent := createAdminEvent(sqliteStore, sqliteFixture)
+	upsertAdminMarkers := func(s *Store, fixture chatFixture, event db.ChatAdminEvent) {
+		t.Helper()
+		owners := []int64{fixture.owner.ID, fixture.target.ID, fixture.member.ID}
+		if err := s.q.UpsertChatAdminEventRecipients(ctx, db.UpsertChatAdminEventRecipientsParams{
+			ChatID: chatID, TargetID: fixture.target.ID, EventID: event.ID, OwnerIds: owners,
+		}); err != nil {
+			t.Fatalf("upsert admin event recipients: %v", err)
+		}
+		if err := s.q.UpsertChatAdminStateMarkers(ctx, db.UpsertChatAdminStateMarkersParams{
+			ChatID: chatID, TargetID: fixture.target.ID, EventID: event.ID, OwnerIds: owners,
+		}); err != nil {
+			t.Fatalf("upsert admin state markers: %v", err)
+		}
+		if err := s.q.UpsertChatAdminEventRecipients(ctx, db.UpsertChatAdminEventRecipientsParams{
+			ChatID: chatID, TargetID: fixture.target.ID, EventID: event.ID, OwnerIds: []int64{},
+		}); err != nil {
+			t.Fatalf("upsert empty admin recipients: %v", err)
+		}
+		if err := s.q.UpsertChatAdminStateMarkers(ctx, db.UpsertChatAdminStateMarkersParams{
+			ChatID: chatID, TargetID: fixture.target.ID, EventID: event.ID, OwnerIds: []int64{},
+		}); err != nil {
+			t.Fatalf("upsert empty admin markers: %v", err)
+		}
+	}
+	upsertAdminMarkers(postgres, postgresFixture, postgresAdminEvent)
+	upsertAdminMarkers(sqliteStore, sqliteFixture, sqliteAdminEvent)
+	postgresRecipients, err := postgres.q.ChatAdminEventRecipientsByEvent(ctx, postgresAdminEvent.ID)
+	if err != nil {
+		t.Fatalf("read Postgres admin recipients: %v", err)
+	}
+	sqliteRecipients, err := sqliteStore.q.ChatAdminEventRecipientsByEvent(ctx, sqliteAdminEvent.ID)
+	if err != nil {
+		t.Fatalf("read SQLite admin recipients: %v", err)
+	}
+	if !reflect.DeepEqual(sqliteRecipients, postgresRecipients) {
+		t.Fatalf("SQLite admin recipients = %v, Postgres = %v", sqliteRecipients, postgresRecipients)
+	}
+	postgresSnapshots, err := postgres.q.ChatAdminSnapshotsForMember(ctx, db.ChatAdminSnapshotsForMemberParams{
+		OwnerID: postgresFixture.owner.ID, Lim: 20,
+	})
+	if err != nil {
+		t.Fatalf("read Postgres admin state markers: %v", err)
+	}
+	sqliteSnapshots, err := sqliteStore.q.ChatAdminSnapshotsForMember(ctx, db.ChatAdminSnapshotsForMemberParams{
+		OwnerID: sqliteFixture.owner.ID, Lim: 20,
+	})
+	if err != nil {
+		t.Fatalf("read SQLite admin state markers: %v", err)
+	}
+	if !reflect.DeepEqual(sqliteSnapshots, postgresSnapshots) {
+		t.Fatalf("SQLite admin state markers = %+v, Postgres = %+v", sqliteSnapshots, postgresSnapshots)
+	}
+	duplicateAdminOwners := []int64{postgresFixture.owner.ID, postgresFixture.owner.ID}
+	postgresDuplicateRecipientErr := postgres.q.UpsertChatAdminEventRecipients(ctx, db.UpsertChatAdminEventRecipientsParams{
+		ChatID: chatID, TargetID: postgresFixture.target.ID, EventID: postgresAdminEvent.ID, OwnerIds: duplicateAdminOwners,
+	})
+	postgresDuplicateMarkerErr := postgres.q.UpsertChatAdminStateMarkers(ctx, db.UpsertChatAdminStateMarkersParams{
+		ChatID: chatID, TargetID: postgresFixture.target.ID, EventID: postgresAdminEvent.ID, OwnerIds: duplicateAdminOwners,
+	})
+	sqliteDuplicateOwners := []int64{sqliteFixture.owner.ID, sqliteFixture.owner.ID}
+	sqliteDuplicateRecipientErr := sqliteStore.q.UpsertChatAdminEventRecipients(ctx, db.UpsertChatAdminEventRecipientsParams{
+		ChatID: chatID, TargetID: sqliteFixture.target.ID, EventID: sqliteAdminEvent.ID, OwnerIds: sqliteDuplicateOwners,
+	})
+	sqliteDuplicateMarkerErr := sqliteStore.q.UpsertChatAdminStateMarkers(ctx, db.UpsertChatAdminStateMarkersParams{
+		ChatID: chatID, TargetID: sqliteFixture.target.ID, EventID: sqliteAdminEvent.ID, OwnerIds: sqliteDuplicateOwners,
+	})
+	if postgresDuplicateRecipientErr == nil || sqliteDuplicateRecipientErr == nil || postgresDuplicateMarkerErr == nil || sqliteDuplicateMarkerErr == nil {
+		t.Fatalf("duplicate admin owners must fail: SQLite recipients=%v markers=%v, Postgres recipients=%v markers=%v",
+			sqliteDuplicateRecipientErr, sqliteDuplicateMarkerErr, postgresDuplicateRecipientErr, postgresDuplicateMarkerErr)
+	}
+
+	insertRemovalEvents := func(s *Store, fixture chatFixture) {
+		t.Helper()
+		for i, removalChatID := range []int64{92_001, 92_002} {
+			if _, err := s.q.InsertChatRemovalEvent(ctx, db.InsertChatRemovalEventParams{
+				OwnerID: fixture.member.ID, ChatID: removalChatID, Version: int32(i + 4),
+			}); err != nil {
+				t.Fatalf("insert chat removal event: %v", err)
+			}
+		}
+	}
+	insertRemovalEvents(postgres, postgresFixture)
+	insertRemovalEvents(sqliteStore, sqliteFixture)
+	writeRemovalState := func(s *Store, fixture chatFixture) {
+		t.Helper()
+		if err := s.q.MarkChatRemovalEventsDeliveredForAuthKey(ctx, db.MarkChatRemovalEventsDeliveredForAuthKeyParams{
+			OwnerID: fixture.member.ID, AuthKeyID: authKeyID, ChatIds: []int64{92_001, 92_002},
+		}); err != nil {
+			t.Fatalf("mark chat removal events delivered: %v", err)
+		}
+		if err := s.q.MarkChatRemovalEventsDeliveredForAuthKey(ctx, db.MarkChatRemovalEventsDeliveredForAuthKeyParams{
+			OwnerID: fixture.member.ID, AuthKeyID: authKeyID, ChatIds: []int64{},
+		}); err != nil {
+			t.Fatalf("mark empty chat removal events delivered: %v", err)
+		}
+		for _, stateDate := range []int64{201, 202, 203} {
+			if err := s.q.MarkChatRemovalEventsIssuedForAuthKey(ctx, db.MarkChatRemovalEventsIssuedForAuthKeyParams{
+				OwnerID: fixture.member.ID, AuthKeyID: authKeyID,
+				DifferenceStatePts: stateDate - 180, DifferenceStateQts: 2,
+				DifferenceStateDate: stateDate, ResumeDate: 150, ChatIds: []int64{92_001, 92_002},
+			}); err != nil {
+				t.Fatalf("mark chat removal events issued at %d: %v", stateDate, err)
+			}
+		}
+		if err := s.q.MarkChatRemovalEventsIssuedForAuthKey(ctx, db.MarkChatRemovalEventsIssuedForAuthKeyParams{
+			OwnerID: fixture.member.ID, AuthKeyID: authKeyID,
+			DifferenceStatePts: 23, DifferenceStateQts: 2,
+			DifferenceStateDate: 204, ResumeDate: 150, ChatIds: []int64{},
+		}); err != nil {
+			t.Fatalf("mark empty chat removal events issued: %v", err)
+		}
+		if err := s.q.PruneChatRemovalClientStateHistoryForAuthKey(ctx, db.PruneChatRemovalClientStateHistoryForAuthKeyParams{
+			KeepCount: 1, OwnerID: fixture.member.ID, AuthKeyID: authKeyID,
+			ChatIds: []int64{92_001, 92_002},
+		}); err != nil {
+			t.Fatalf("prune chat removal history: %v", err)
+		}
+		if err := s.q.PruneChatRemovalClientStateHistoryForAuthKey(ctx, db.PruneChatRemovalClientStateHistoryForAuthKeyParams{
+			KeepCount: 1, OwnerID: fixture.member.ID, AuthKeyID: authKeyID,
+			ChatIds: []int64{92_001, 92_001, 92_002, 92_002},
+		}); err != nil {
+			t.Fatalf("prune duplicate chat removal IDs: %v", err)
+		}
+		if err := s.q.PruneChatRemovalClientStateHistoryForAuthKey(ctx, db.PruneChatRemovalClientStateHistoryForAuthKeyParams{
+			KeepCount: 1, OwnerID: fixture.member.ID, AuthKeyID: authKeyID, ChatIds: []int64{},
+		}); err != nil {
+			t.Fatalf("prune empty chat removal IDs: %v", err)
+		}
+	}
+	writeRemovalState(postgres, postgresFixture)
+	writeRemovalState(sqliteStore, sqliteFixture)
+	postgresRemovalStates, err := readMessageWriteIntRows(ctx, postgres,
+		`SELECT chat_id, CASE WHEN acknowledged_at IS NULL THEN 0 ELSE 1 END,
+		        COALESCE(difference_state_pts, 0), COALESCE(difference_state_qts, 0),
+		        COALESCE(difference_state_date, 0), COALESCE(resume_date, 0)
+		 FROM chat_removal_client_state WHERE owner_id = $1 AND auth_key_id = $2 ORDER BY chat_id`,
+		`SELECT chat_id, CASE WHEN acknowledged_at IS NULL THEN 0 ELSE 1 END,
+		        COALESCE(difference_state_pts, 0), COALESCE(difference_state_qts, 0),
+		        COALESCE(difference_state_date, 0), COALESCE(resume_date, 0)
+		 FROM chat_removal_client_state WHERE owner_id = ?1 AND auth_key_id = ?2 ORDER BY chat_id`, 6,
+		postgresFixture.member.ID, authKeyID)
+	if err != nil {
+		t.Fatalf("read Postgres removal states: %v", err)
+	}
+	sqliteRemovalStates, err := readMessageWriteIntRows(ctx, sqliteStore,
+		`SELECT chat_id, CASE WHEN acknowledged_at IS NULL THEN 0 ELSE 1 END,
+		        COALESCE(difference_state_pts, 0), COALESCE(difference_state_qts, 0),
+		        COALESCE(difference_state_date, 0), COALESCE(resume_date, 0)
+		 FROM chat_removal_client_state WHERE owner_id = $1 AND auth_key_id = $2 ORDER BY chat_id`,
+		`SELECT chat_id, CASE WHEN acknowledged_at IS NULL THEN 0 ELSE 1 END,
+		        COALESCE(difference_state_pts, 0), COALESCE(difference_state_qts, 0),
+		        COALESCE(difference_state_date, 0), COALESCE(resume_date, 0)
+		 FROM chat_removal_client_state WHERE owner_id = ?1 AND auth_key_id = ?2 ORDER BY chat_id`, 6,
+		sqliteFixture.member.ID, authKeyID)
+	if err != nil {
+		t.Fatalf("read SQLite removal states: %v", err)
+	}
+	if !reflect.DeepEqual(sqliteRemovalStates, postgresRemovalStates) {
+		t.Fatalf("SQLite removal states = %v, Postgres = %v", sqliteRemovalStates, postgresRemovalStates)
+	}
+	postgresHistory, err := readMessageWriteIntRows(ctx, postgres,
+		`SELECT chat_id, difference_state_pts, difference_state_qts, difference_state_date, resume_date
+		 FROM chat_removal_client_state_history WHERE owner_id = $1 AND auth_key_id = $2 ORDER BY chat_id, difference_state_date`,
+		`SELECT chat_id, difference_state_pts, difference_state_qts, difference_state_date, resume_date
+		 FROM chat_removal_client_state_history WHERE owner_id = ?1 AND auth_key_id = ?2 ORDER BY chat_id, difference_state_date`, 5,
+		postgresFixture.member.ID, authKeyID)
+	if err != nil {
+		t.Fatalf("read Postgres removal history: %v", err)
+	}
+	sqliteHistory, err := readMessageWriteIntRows(ctx, sqliteStore,
+		`SELECT chat_id, difference_state_pts, difference_state_qts, difference_state_date, resume_date
+		 FROM chat_removal_client_state_history WHERE owner_id = $1 AND auth_key_id = $2 ORDER BY chat_id, difference_state_date`,
+		`SELECT chat_id, difference_state_pts, difference_state_qts, difference_state_date, resume_date
+		 FROM chat_removal_client_state_history WHERE owner_id = ?1 AND auth_key_id = ?2 ORDER BY chat_id, difference_state_date`, 5,
+		sqliteFixture.member.ID, authKeyID)
+	if err != nil {
+		t.Fatalf("read SQLite removal history: %v", err)
+	}
+	if !reflect.DeepEqual(sqliteHistory, postgresHistory) || len(sqliteHistory) != 2 || sqliteHistory[0][3] != 202 {
+		t.Fatalf("SQLite removal history = %v, Postgres = %v, want the two latest tokens", sqliteHistory, postgresHistory)
+	}
+
+	reserveDates := func(s *Store, fixture chatFixture) []int64 {
+		t.Helper()
+		first, err := s.q.ReserveChatRemovalDifferenceStateDateForAuthKey(ctx, db.ReserveChatRemovalDifferenceStateDateForAuthKeyParams{
+			OwnerID: fixture.member.ID, AuthKeyID: authKeyID, CandidateDate: 200,
+		})
+		if err != nil {
+			t.Fatalf("reserve first chat removal difference date: %v", err)
+		}
+		second, err := s.q.ReserveChatRemovalDifferenceStateDateForAuthKey(ctx, db.ReserveChatRemovalDifferenceStateDateForAuthKeyParams{
+			OwnerID: fixture.member.ID, AuthKeyID: authKeyID, CandidateDate: 200,
+		})
+		if err != nil {
+			t.Fatalf("reserve second chat removal difference date: %v", err)
+		}
+		return []int64{first, second}
+	}
+	postgresReserved := reserveDates(postgres, postgresFixture)
+	sqliteReserved := reserveDates(sqliteStore, sqliteFixture)
+	if !reflect.DeepEqual(sqliteReserved, postgresReserved) || sqliteReserved[0] != 204 || sqliteReserved[1] != 205 {
+		t.Fatalf("reserved dates: SQLite=%v Postgres=%v, want [204 205]", sqliteReserved, postgresReserved)
+	}
+
+	acknowledge := func(s *Store, fixture chatFixture) []int64 {
+		t.Helper()
+		rows, err := s.q.AcknowledgeChatRemovalEventsForState(ctx, db.AcknowledgeChatRemovalEventsForStateParams{
+			OwnerID: fixture.member.ID, AuthKeyID: authKeyID,
+			DifferenceStateDate: 202, RequestPts: 100, RequestQts: 100,
+		})
+		if err != nil {
+			t.Fatalf("acknowledge chat removal state: %v", err)
+		}
+		return rows
+	}
+	postgresAck := acknowledge(postgres, postgresFixture)
+	sqliteAck := acknowledge(sqliteStore, sqliteFixture)
+	if !reflect.DeepEqual(sqliteAck, postgresAck) || !reflect.DeepEqual(sqliteAck, []int64{150, 150}) {
+		t.Fatalf("acknowledged resume dates: SQLite=%v Postgres=%v", sqliteAck, postgresAck)
+	}
+	if got := acknowledge(sqliteStore, sqliteFixture); !reflect.DeepEqual(got, sqliteAck) {
+		t.Fatalf("repeated SQLite acknowledgement = %v, want %v", got, sqliteAck)
+	}
+	if err := postgres.q.MarkChatRemovalEventsDeliveredForAuthKey(ctx, db.MarkChatRemovalEventsDeliveredForAuthKeyParams{
+		OwnerID: postgresFixture.member.ID, AuthKeyID: authKeyID, ChatIds: []int64{92_003, 92_003},
+	}); err == nil {
+		t.Fatal("Postgres accepted duplicate delivered chat ids")
+	}
+	if err := sqliteStore.q.MarkChatRemovalEventsDeliveredForAuthKey(ctx, db.MarkChatRemovalEventsDeliveredForAuthKeyParams{
+		OwnerID: sqliteFixture.member.ID, AuthKeyID: authKeyID, ChatIds: []int64{92_003, 92_003},
+	}); err == nil {
+		t.Fatal("SQLite accepted duplicate delivered chat ids")
+	}
+	if err := postgres.q.MarkChatRemovalEventsIssuedForAuthKey(ctx, db.MarkChatRemovalEventsIssuedForAuthKeyParams{
+		OwnerID: postgresFixture.member.ID, AuthKeyID: authKeyID, ChatIds: []int64{92_003, 92_003},
+	}); err == nil {
+		t.Fatal("Postgres accepted duplicate issued chat ids")
+	}
+	if err := sqliteStore.q.MarkChatRemovalEventsIssuedForAuthKey(ctx, db.MarkChatRemovalEventsIssuedForAuthKeyParams{
+		OwnerID: sqliteFixture.member.ID, AuthKeyID: authKeyID, ChatIds: []int64{92_003, 92_003},
+	}); err == nil {
+		t.Fatal("SQLite accepted duplicate issued chat ids")
+	}
+}
+
+func readMessageWriteIntRows(ctx context.Context, s *Store, postgresSQL, sqliteSQL string, columnCount int, args ...any) ([][]int64, error) {
+	rows, err := messageWriteRows(ctx, s, postgresSQL, sqliteSQL, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result [][]int64
+	for rows.Next() {
+		values := make([]int64, columnCount)
+		dest := make([]any, columnCount)
+		for i := range values {
+			dest[i] = &values[i]
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		result = append(result, values)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func messageWriteCount(ctx context.Context, s *Store, postgresSQL, sqliteSQL string, args ...any) (int64, error) {
+	rows, err := messageWriteRows(ctx, s, postgresSQL, sqliteSQL, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var count int64
+	if !rows.Next() {
+		return 0, rows.Err()
+	}
+	if err := rows.Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, rows.Err()
+}

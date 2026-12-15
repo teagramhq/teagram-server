@@ -7,6 +7,8 @@ package dbsqlite
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const activeBotPollGeneration = `-- name: ActiveBotPollGeneration :one
@@ -64,6 +66,150 @@ func (q *Queries) ActiveBotTokenState(ctx context.Context, userID int64) (Active
 	var i ActiveBotTokenStateRow
 	err := row.Scan(&i.TokenHash, &i.UpdateOffset)
 	return i, err
+}
+
+const botMessageEvents = `-- name: BotMessageEvents :many
+WITH clock AS MATERIALIZED (
+    SELECT sqlite_now_unix_micros() AS now
+), event_window AS MATERIALIZED (
+    SELECT e.owner_id, e.pts, e.type, e.local_id
+    FROM message_events AS e
+    WHERE e.owner_id = ?1
+      AND e.pts >= ?2
+    ORDER BY e.pts
+    LIMIT ?3
+), bounded_events AS (
+    SELECT e.owner_id,
+           e.pts,
+           e.type,
+           e.local_id,
+           MAX(e.pts) OVER () + 1 AS next_offset
+    FROM event_window AS e
+)
+SELECT e.pts,
+       e.type,
+       e.local_id,
+       e.next_offset,
+       COALESCE(sender.id, 0) > 0 AS has_human_sender,
+       COALESCE(m.owner_id, 0) AS message_owner_id,
+       COALESCE(m.local_id, 0) AS message_local_id,
+       COALESCE(m.peer_type, 0) AS message_peer_type,
+       COALESCE(m.peer_id, 0) AS message_peer_id,
+       COALESCE(m.from_id, 0) AS message_from_id,
+       COALESCE(m.date, 0) AS message_date,
+       COALESCE(m.message, '') AS message_text,
+       COALESCE(m.out, 0) AS message_out,
+       COALESCE(m.deleted, 0) AS message_deleted,
+       COALESCE(m.action_type, 0) AS message_action_type,
+       COALESCE(m.file_id, 0) AS message_file_id,
+       m.sticker_document_id AS message_sticker_document_id,
+       COALESCE(sender.id, 0) AS sender_id,
+       COALESCE(sender.kind, 'human') AS sender_kind,
+       COALESCE(sender.first_name, '') AS sender_first_name,
+       COALESCE(sender.last_name, '') AS sender_last_name,
+       sender_username.handle AS sender_username
+FROM bounded_events AS e
+CROSS JOIN clock
+LEFT JOIN messages AS m
+  ON m.owner_id = e.owner_id
+ AND m.local_id = e.local_id
+ AND e.type = 1
+ AND m.peer_type = 1
+ AND m.peer_id = m.from_id
+ AND m.out = 0
+ AND m.deleted = 0
+ AND (m.expires_at IS NULL OR m.expires_at > clock.now)
+ AND m.action_type = 0
+ AND m.message <> ''
+ AND m.file_id = 0
+ AND m.sticker_document_id IS NULL
+ AND NOT EXISTS (
+     SELECT 1 FROM poll_message_copies AS p
+     WHERE p.owner_id = m.owner_id AND p.local_id = m.local_id
+ )
+LEFT JOIN users AS sender
+  ON sender.id = m.from_id
+ AND sender.kind = 'human'
+LEFT JOIN usernames AS sender_username
+  ON sender_username.owner_type = 'user'
+ AND sender_username.owner_id = sender.id
+ORDER BY e.pts;
+`
+
+type BotMessageEventsParams struct {
+	OwnerID int64
+	FromPts int64
+	Lim     int32
+}
+
+type BotMessageEventsRow struct {
+	Pts                      int64
+	Type                     int16
+	LocalID                  int64
+	NextOffset               int64
+	HasHumanSender           bool
+	MessageOwnerID           int64
+	MessageLocalID           int64
+	MessagePeerType          int16
+	MessagePeerID            int64
+	MessageFromID            int64
+	MessageDate              pgtype.Timestamptz
+	MessageText              string
+	MessageOut               bool
+	MessageDeleted           bool
+	MessageActionType        int16
+	MessageFileID            int64
+	MessageStickerDocumentID *int64
+	SenderID                 int64
+	SenderKind               string
+	SenderFirstName          string
+	SenderLastName           string
+	SenderUsername           *string
+}
+
+// BotMessageEvents returns a bounded event window, the retained incoming text
+// messages in that window, and the exclusive offset after the last scanned pts.
+func (q *Queries) BotMessageEvents(ctx context.Context, arg BotMessageEventsParams) ([]BotMessageEventsRow, error) {
+	rows, err := q.db.QueryContext(ctx, botMessageEvents, arg.OwnerID, arg.FromPts, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []BotMessageEventsRow
+	for rows.Next() {
+		var i BotMessageEventsRow
+		if err := rows.Scan(
+			&i.Pts,
+			&i.Type,
+			&i.LocalID,
+			&i.NextOffset,
+			&i.HasHumanSender,
+			&i.MessageOwnerID,
+			&i.MessageLocalID,
+			&i.MessagePeerType,
+			&i.MessagePeerID,
+			&i.MessageFromID,
+			&i.MessageDate,
+			&i.MessageText,
+			&i.MessageOut,
+			&i.MessageDeleted,
+			&i.MessageActionType,
+			&i.MessageFileID,
+			&i.MessageStickerDocumentID,
+			&i.SenderID,
+			&i.SenderKind,
+			&i.SenderFirstName,
+			&i.SenderLastName,
+			&i.SenderUsername,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const createBotUser = `-- name: CreateBotUser :one

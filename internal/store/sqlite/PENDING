@@ -1,9 +1,7 @@
 # Queries intentionally unavailable in SQLite mode. This list may only shrink.
-AcknowledgeChatRemovalEventsForState	PostgreSQL data-modifying CTE
 AdvanceErasureFlushClaim	PostgreSQL UPDATE FROM
 AlbumPhotoFilesForUpload	unnest
 AllocatedFileIDCeiling	PostgreSQL function pg_sequence_last_value
-BotMessageEvents	MATERIALIZED CTE
 ChannelDialogsForUser	PostgreSQL function channel_post_unread_suffix_counts
 ChannelHistoryUsersForViewer	unnest
 ChannelMessageReactionListForMember	MATERIALIZED CTE
@@ -27,28 +25,18 @@ GetSendCodeIPPhoneUsage	PostgreSQL boolean aggregate
 HistoryPageAround	MATERIALIZED CTE
 InitializeChannelPostExpiringSummaries	PostgreSQL function initialize_channel_post_expiring_summaries
 InitializeChannelPostSummaries	PostgreSQL function initialize_channel_post_summaries
-InsertAlbumMessages	unnest
-InsertChannelAlbumMessages	unnest
-InsertChannelNewMessageEvents	unnest
 InsertLastSeenPrivacyAllowedUsers	unnest
 InsertLastSeenPrivacyDisallowedUsers	unnest
 InsertMessageDeleteNoChangeReceipt	CTE INSERT
-InsertNewMessageEvents	unnest
 InsertSavedGIF	cast to text[]
 LiveProfilePhotosForDeletion	cast to bigint[]
-MarkChatRemovalEventsDeliveredForAuthKey	unnest
-MarkChatRemovalEventsIssuedForAuthKey	unnest
 MarkPhotoFileStored	cast to text[]
 MessageReactionListForOwner	MATERIALIZED CTE
-NextFanoutID	SQL function nextval
-NextSecretChatID	SQL function nextval
 PeerChannelDialogsForOwner	PostgreSQL function channel_post_unread_suffix_counts
 PollIDsForMessageCopies	unnest
 PollVotersPage	PostgreSQL string aggregate
 ProfilePhotosByOwner	MATERIALIZED CTE
-PruneChatRemovalClientStateHistoryForAuthKey	PostgreSQL DELETE USING
 RemoveProfilePhotoStateEntries	cast to bigint[]
-ReserveChatRemovalDifferenceStateDateForAuthKey	CTE INSERT
 SavedGIFs	cast to text[]
 SearchResultsCalendarCount	cast to text[]
 SearchResultsCalendarPage	cast to text[]
@@ -64,10 +52,6 @@ SweepNeverBoundAuthKeyBatch	MATERIALIZED CTE
 UnbindAuthKeyForLogout	MATERIALIZED CTE
 UnbindOtherAuthKeysForOwner	MATERIALIZED CTE
 UnreadCountForOwner	PostgreSQL function channel_post_unread_suffix_counts
-UpdateChannelPostMarker	PostgreSQL data-modifying CTE
-UpsertChatAdminEventRecipients	unnest
-UpsertChatAdminStateMarkers	unnest
-UpsertDialogs	unnest
 UpsertUploadPart	PostgreSQL data-modifying CTE
 UserCreatedStickerSetsBySearchCandidates	unnest
 UserStickerSetOccupiedShortNames	cast to text[]

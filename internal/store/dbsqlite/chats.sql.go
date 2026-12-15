@@ -11,6 +11,67 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const acknowledgeChatRemovalEventsForState = `
+
+-- name: AcknowledgeChatRemovalEventsForState :many
+SELECT state_rows.resume_date
+FROM (
+    SELECT history.chat_id, history.resume_date
+    FROM chat_removal_client_state_history AS history
+    WHERE history.owner_id = ?1
+      AND history.auth_key_id = ?2
+      AND history.difference_state_date = ?3
+      AND history.difference_state_pts <= ?4
+      AND history.difference_state_qts <= ?5
+    UNION ALL
+    SELECT client_state.chat_id, client_state.resume_date
+    FROM chat_removal_client_state AS client_state
+    WHERE client_state.owner_id = ?1
+      AND client_state.auth_key_id = ?2
+      AND client_state.difference_state_date = ?3
+      AND client_state.difference_state_pts <= ?4
+      AND client_state.difference_state_qts <= ?5
+) AS state_rows
+ORDER BY state_rows.chat_id;
+`
+
+type AcknowledgeChatRemovalEventsForStateParams struct {
+	OwnerID             int64
+	AuthKeyID           int64
+	DifferenceStateDate int64
+	RequestPts          int64
+	RequestQts          int64
+}
+
+// A client confirms only rows issued with the Date it presents to
+// updates.getDifference, once its PTS and QTS have reached the returned state.
+// Return the logical Date used before the token so other Date-based streams resume.
+func (q *Queries) AcknowledgeChatRemovalEventsForState(ctx context.Context, arg AcknowledgeChatRemovalEventsForStateParams) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, acknowledgeChatRemovalEventsForState,
+		arg.OwnerID,
+		arg.AuthKeyID,
+		arg.DifferenceStateDate,
+		arg.RequestPts,
+		arg.RequestQts,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var resume_date int64
+		if err := rows.Scan(&resume_date); err != nil {
+			return nil, err
+		}
+		items = append(items, resume_date)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const bumpChatVersion = `-- name: BumpChatVersion :one
 UPDATE chats SET version = version + 1 WHERE id = ?1 RETURNING *;
 
@@ -1157,6 +1218,176 @@ func (q *Queries) IsChatMember(ctx context.Context, arg IsChatMemberParams) (boo
 	return exists, err
 }
 
+const markChatRemovalEventsDeliveredForAuthKey = `-- name: MarkChatRemovalEventsDeliveredForAuthKey :exec
+INSERT INTO chat_removal_client_state (
+    owner_id, auth_key_id, chat_id, delivered_at
+)
+SELECT ?1,
+       ?2,
+       CAST(pending.value AS INTEGER),
+       sqlite_now_unix_micros()
+FROM json_each(?3) AS pending
+WHERE 1
+ON CONFLICT (owner_id, auth_key_id, chat_id)
+DO UPDATE SET delivered_at = excluded.delivered_at
+WHERE chat_removal_client_state.acknowledged_at IS NULL;
+`
+
+type MarkChatRemovalEventsDeliveredForAuthKeyParams struct {
+	OwnerID   int64
+	AuthKeyID int64
+	ChatIds   []int64
+}
+
+// MarkChatRemovalEventsDeliveredForAuthKey records a live push delivery. A live
+// push has no applied-state cursor, so it remains pending until a difference
+// response carries it and the client presents that response's state.
+func (q *Queries) MarkChatRemovalEventsDeliveredForAuthKey(ctx context.Context, arg MarkChatRemovalEventsDeliveredForAuthKeyParams) error {
+	_, err := q.db.ExecContext(ctx, markChatRemovalEventsDeliveredForAuthKey, arg.OwnerID, arg.AuthKeyID, arg.ChatIds)
+	return err
+}
+
+const markChatRemovalEventsIssuedForAuthKey = `-- name: MarkChatRemovalEventsIssuedForAuthKey :exec
+INSERT INTO chat_removal_client_state (
+    owner_id, auth_key_id, chat_id, delivered_at,
+    difference_state_pts, difference_state_qts, difference_state_date, resume_date
+)
+SELECT ?1,
+       ?2,
+       CAST(pending.value AS INTEGER),
+       sqlite_now_unix_micros(),
+       ?3,
+       ?4,
+       ?5,
+       ?6
+FROM json_each(?7) AS pending
+WHERE 1
+ON CONFLICT (owner_id, auth_key_id, chat_id)
+DO UPDATE SET delivered_at = excluded.delivered_at,
+              difference_state_pts = excluded.difference_state_pts,
+              difference_state_qts = excluded.difference_state_qts,
+              difference_state_date = excluded.difference_state_date,
+              resume_date = excluded.resume_date;
+`
+
+type MarkChatRemovalEventsIssuedForAuthKeyParams struct {
+	OwnerID             int64
+	AuthKeyID           int64
+	DifferenceStatePts  int64
+	DifferenceStateQts  int64
+	DifferenceStateDate int64
+	ResumeDate          int64
+	ChatIds             []int64
+}
+
+// MarkChatRemovalEventsIssuedForAuthKey records the difference state that
+// included these rows before replying; presenting its Date on a later
+// getDifference is the client's acknowledgement.
+// The history trigger archives the prior token mapping before the row changes.
+func (q *Queries) MarkChatRemovalEventsIssuedForAuthKey(ctx context.Context, arg MarkChatRemovalEventsIssuedForAuthKeyParams) error {
+	_, err := q.db.ExecContext(ctx, markChatRemovalEventsIssuedForAuthKey,
+		arg.OwnerID,
+		arg.AuthKeyID,
+		arg.DifferenceStatePts,
+		arg.DifferenceStateQts,
+		arg.DifferenceStateDate,
+		arg.ResumeDate,
+		arg.ChatIds,
+	)
+	return err
+}
+
+const pruneChatRemovalClientStateHistoryForAuthKey = `-- name: PruneChatRemovalClientStateHistoryForAuthKey :exec
+WITH selected_chats AS (
+    SELECT CAST(value AS INTEGER) AS chat_id
+    FROM json_each(?4)
+GROUP BY CAST(value AS INTEGER)
+), ranked AS (
+    SELECT history.owner_id,
+           history.auth_key_id,
+           history.chat_id,
+           history.difference_state_date,
+           row_number() OVER (
+               PARTITION BY history.owner_id, history.auth_key_id, history.chat_id
+               ORDER BY history.difference_state_date DESC
+           ) AS token_rank
+    FROM chat_removal_client_state_history AS history
+    JOIN selected_chats ON selected_chats.chat_id = history.chat_id
+    WHERE history.owner_id = ?2
+      AND history.auth_key_id = ?3
+)
+DELETE FROM chat_removal_client_state_history AS history
+WHERE history.owner_id = ?2
+  AND history.auth_key_id = ?3
+  AND EXISTS (
+      SELECT 1
+      FROM ranked
+      WHERE ranked.owner_id = history.owner_id
+        AND ranked.auth_key_id = history.auth_key_id
+        AND ranked.chat_id = history.chat_id
+        AND ranked.difference_state_date = history.difference_state_date
+        AND ranked.token_rank > ?1
+  );
+`
+
+type PruneChatRemovalClientStateHistoryForAuthKeyParams struct {
+	KeepCount int64
+	OwnerID   int64
+	AuthKeyID int64
+	ChatIds   []int64
+}
+
+// PruneChatRemovalClientStateHistoryForAuthKey keeps a small retry window for
+// each chat while the current token remains on chat_removal_client_state.
+func (q *Queries) PruneChatRemovalClientStateHistoryForAuthKey(ctx context.Context, arg PruneChatRemovalClientStateHistoryForAuthKeyParams) error {
+	_, err := q.db.ExecContext(ctx, pruneChatRemovalClientStateHistoryForAuthKey,
+		arg.KeepCount,
+		arg.OwnerID,
+		arg.AuthKeyID,
+		arg.ChatIds,
+	)
+	return err
+}
+
+const reserveChatRemovalDifferenceStateDateForAuthKey = `-- name: ReserveChatRemovalDifferenceStateDateForAuthKey :one
+INSERT INTO chat_removal_difference_state_tokens AS token_state (
+    owner_id, auth_key_id, last_state_date
+)
+VALUES (
+    ?1,
+    ?2,
+    max(
+        ?3,
+        COALESCE((
+            SELECT MAX(difference_state_date)
+            FROM chat_removal_client_state
+            WHERE owner_id = ?1
+              AND auth_key_id = ?2
+        ), 0) + 1
+    )
+)
+ON CONFLICT (owner_id, auth_key_id)
+DO UPDATE SET last_state_date = max(token_state.last_state_date + 1, excluded.last_state_date)
+RETURNING last_state_date;
+`
+
+type ReserveChatRemovalDifferenceStateDateForAuthKeyParams struct {
+	OwnerID       int64
+	AuthKeyID     int64
+	CandidateDate int64
+}
+
+// ReserveChatRemovalDifferenceStateDateForAuthKey allocates one Date token
+// atomically for every response using this authorization key. The token row
+// serializes concurrent requests, while the client-state maximum seeds keys
+// that were issued tokens before this allocator was introduced.
+func (q *Queries) ReserveChatRemovalDifferenceStateDateForAuthKey(ctx context.Context, arg ReserveChatRemovalDifferenceStateDateForAuthKeyParams) (int64, error) {
+	row := q.WriteQueryRowContext(ctx, reserveChatRemovalDifferenceStateDateForAuthKey, arg.OwnerID, arg.AuthKeyID, arg.CandidateDate)
+	var last_state_date int64
+	err := row.Scan(&last_state_date)
+	return last_state_date, err
+}
+
 const searchPinnedChatMessageForOwner = `-- name: SearchPinnedChatMessageForOwner :many
 SELECT viewer_copy.*
 FROM chats c
@@ -1425,4 +1656,66 @@ func (q *Queries) SetChatTitle(ctx context.Context, arg SetChatTitleParams) (Cha
 		&i.CurrentPhotoUploaderID,
 	)
 	return i, err
+}
+
+const upsertChatAdminEventRecipients = `-- name: UpsertChatAdminEventRecipients :exec
+INSERT INTO chat_admin_event_recipients (owner_id, chat_id, target_id, event_id)
+SELECT CAST(recipient.value AS INTEGER),
+       ?1,
+       ?2,
+       ?3
+FROM json_each(?4) AS recipient
+WHERE 1
+ON CONFLICT (owner_id, chat_id, target_id)
+DO UPDATE SET event_id = excluded.event_id;
+`
+
+type UpsertChatAdminEventRecipientsParams struct {
+	ChatID   int64
+	TargetID int64
+	EventID  int64
+	OwnerIds []int64
+}
+
+// UpsertChatAdminEventRecipients keeps one current live recipient per
+// member/chat/target tuple for transient fanout in the role mutation transaction.
+func (q *Queries) UpsertChatAdminEventRecipients(ctx context.Context, arg UpsertChatAdminEventRecipientsParams) error {
+	_, err := q.db.ExecContext(ctx, upsertChatAdminEventRecipients,
+		arg.ChatID,
+		arg.TargetID,
+		arg.EventID,
+		arg.OwnerIds,
+	)
+	return err
+}
+
+const upsertChatAdminStateMarkers = `-- name: UpsertChatAdminStateMarkers :exec
+INSERT INTO chat_admin_state_markers (owner_id, chat_id, target_id, event_id)
+SELECT CAST(recipient.value AS INTEGER),
+       ?1,
+       ?2,
+       ?3
+FROM json_each(?4) AS recipient
+WHERE 1
+ON CONFLICT (owner_id, chat_id, target_id)
+DO UPDATE SET event_id = excluded.event_id;
+`
+
+type UpsertChatAdminStateMarkersParams struct {
+	ChatID   int64
+	TargetID int64
+	EventID  int64
+	OwnerIds []int64
+}
+
+// UpsertChatAdminStateMarkers keeps the latest pending pull version separately
+// so acknowledging one connection's difference does not suppress live fanout.
+func (q *Queries) UpsertChatAdminStateMarkers(ctx context.Context, arg UpsertChatAdminStateMarkersParams) error {
+	_, err := q.db.ExecContext(ctx, upsertChatAdminStateMarkers,
+		arg.ChatID,
+		arg.TargetID,
+		arg.EventID,
+		arg.OwnerIds,
+	)
+	return err
 }

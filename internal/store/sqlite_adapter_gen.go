@@ -63,8 +63,25 @@ func (q *sqliteQuerier) AcceptSecretChat(ctx context.Context, arg db.AcceptSecre
 }
 
 func (q *sqliteQuerier) AcknowledgeChatRemovalEventsForState(ctx context.Context, arg db.AcknowledgeChatRemovalEventsForStateParams) ([]int64, error) {
-	var zero0 []int64
-	return zero0, &QueryNotPortedError{Query: "AcknowledgeChatRemovalEventsForState"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.AcknowledgeChatRemovalEventsForStateParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.AcknowledgeChatRemovalEventsForState(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) ActionOpenUserStickerSetReports(ctx context.Context, setID int64) (int64, error) {
@@ -845,8 +862,25 @@ func (q *sqliteQuerier) BotHasStartedPrivateChat(ctx context.Context, arg db.Bot
 }
 
 func (q *sqliteQuerier) BotMessageEvents(ctx context.Context, arg db.BotMessageEventsParams) ([]db.BotMessageEventsRow, error) {
-	var zero0 []db.BotMessageEventsRow
-	return zero0, &QueryNotPortedError{Query: "BotMessageEvents"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.BotMessageEventsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.BotMessageEventsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.BotMessageEvents(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.BotMessageEventsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.BotMessageEventsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.BotMessageEventsRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) BumpChannelPtsOnly(ctx context.Context, channelID int64) (int64, error) {
@@ -7120,7 +7154,13 @@ func (q *sqliteQuerier) InsertAdminStickerSetEvent(ctx context.Context, arg db.I
 }
 
 func (q *sqliteQuerier) InsertAlbumMessages(ctx context.Context, arg db.InsertAlbumMessagesParams) error {
-	return &QueryNotPortedError{Query: "InsertAlbumMessages"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertAlbumMessagesParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.InsertAlbumMessages(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) InsertBlockedUser(ctx context.Context, arg db.InsertBlockedUserParams) (int64, error) {
@@ -7178,7 +7218,13 @@ func (q *sqliteQuerier) InsertChannel(ctx context.Context, arg db.InsertChannelP
 }
 
 func (q *sqliteQuerier) InsertChannelAlbumMessages(ctx context.Context, arg db.InsertChannelAlbumMessagesParams) error {
-	return &QueryNotPortedError{Query: "InsertChannelAlbumMessages"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertChannelAlbumMessagesParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.InsertChannelAlbumMessages(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) InsertChannelCreateMessage(ctx context.Context, arg db.InsertChannelCreateMessageParams) error {
@@ -7242,7 +7288,13 @@ func (q *sqliteQuerier) InsertChannelMessage(ctx context.Context, arg db.InsertC
 }
 
 func (q *sqliteQuerier) InsertChannelNewMessageEvents(ctx context.Context, arg db.InsertChannelNewMessageEventsParams) error {
-	return &QueryNotPortedError{Query: "InsertChannelNewMessageEvents"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertChannelNewMessageEventsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.InsertChannelNewMessageEvents(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) InsertChannelParticipant(ctx context.Context, arg db.InsertChannelParticipantParams) error {
@@ -7681,7 +7733,13 @@ func (q *sqliteQuerier) InsertMessageDeletePendingReceipt(ctx context.Context, a
 }
 
 func (q *sqliteQuerier) InsertNewMessageEvents(ctx context.Context, arg db.InsertNewMessageEventsParams) error {
-	return &QueryNotPortedError{Query: "InsertNewMessageEvents"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertNewMessageEventsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.InsertNewMessageEvents(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) InsertPasswordIfAbsent(ctx context.Context, arg db.InsertPasswordIfAbsentParams) (int64, error) {
@@ -9003,11 +9061,23 @@ func (q *sqliteQuerier) MarkChannelPostSummariesNotReady(ctx context.Context, ch
 }
 
 func (q *sqliteQuerier) MarkChatRemovalEventsDeliveredForAuthKey(ctx context.Context, arg db.MarkChatRemovalEventsDeliveredForAuthKeyParams) error {
-	return &QueryNotPortedError{Query: "MarkChatRemovalEventsDeliveredForAuthKey"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.MarkChatRemovalEventsDeliveredForAuthKeyParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.MarkChatRemovalEventsDeliveredForAuthKey(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) MarkChatRemovalEventsIssuedForAuthKey(ctx context.Context, arg db.MarkChatRemovalEventsIssuedForAuthKeyParams) error {
-	return &QueryNotPortedError{Query: "MarkChatRemovalEventsIssuedForAuthKey"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.MarkChatRemovalEventsIssuedForAuthKeyParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.MarkChatRemovalEventsIssuedForAuthKey(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) MarkCloudDraftChanged(ctx context.Context, arg db.MarkCloudDraftChangedParams) error {
@@ -9533,13 +9603,35 @@ func (q *sqliteQuerier) NextChannelDeletionJob(ctx context.Context) (db.NextChan
 }
 
 func (q *sqliteQuerier) NextFanoutID(ctx context.Context) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "NextFanoutID"}
+	sqliteResult, err := q.queries.NextFanoutID(ctx)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) NextSecretChatID(ctx context.Context) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "NextSecretChatID"}
+	sqliteResult, err := q.queries.NextSecretChatID(ctx)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) NotifySettingsChangesForOwnerSince(ctx context.Context, arg db.NotifySettingsChangesForOwnerSinceParams) ([]db.NotifySettingsChangesForOwnerSinceRow, error) {
@@ -10481,7 +10573,13 @@ func (q *sqliteQuerier) PromotePendingUser(ctx context.Context, arg db.PromotePe
 }
 
 func (q *sqliteQuerier) PruneChatRemovalClientStateHistoryForAuthKey(ctx context.Context, arg db.PruneChatRemovalClientStateHistoryForAuthKeyParams) error {
-	return &QueryNotPortedError{Query: "PruneChatRemovalClientStateHistoryForAuthKey"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.PruneChatRemovalClientStateHistoryForAuthKeyParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.PruneChatRemovalClientStateHistoryForAuthKey(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) PruneNotifySettingsForOwner(ctx context.Context, ownerID int64) error {
@@ -10762,8 +10860,25 @@ func (q *sqliteQuerier) RenewServerLimitLease(ctx context.Context, arg db.RenewS
 }
 
 func (q *sqliteQuerier) ReserveChatRemovalDifferenceStateDateForAuthKey(ctx context.Context, arg db.ReserveChatRemovalDifferenceStateDateForAuthKeyParams) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "ReserveChatRemovalDifferenceStateDateForAuthKey"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.ReserveChatRemovalDifferenceStateDateForAuthKeyParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ReserveChatRemovalDifferenceStateDateForAuthKey(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) ResetAuthorization(ctx context.Context, arg db.ResetAuthorizationParams) (int64, error) {
@@ -12626,8 +12741,25 @@ func (q *sqliteQuerier) UpdateChannelParticipantRole(ctx context.Context, arg db
 }
 
 func (q *sqliteQuerier) UpdateChannelPostMarker(ctx context.Context, arg db.UpdateChannelPostMarkerParams) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "UpdateChannelPostMarker"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.UpdateChannelPostMarkerParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UpdateChannelPostMarker(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) UpdateMessageSearchUnreadyDialogProgress(ctx context.Context, arg db.UpdateMessageSearchUnreadyDialogProgressParams) error {
@@ -12871,11 +13003,23 @@ func (q *sqliteQuerier) UpsertChannelMessageReaction(ctx context.Context, arg db
 }
 
 func (q *sqliteQuerier) UpsertChatAdminEventRecipients(ctx context.Context, arg db.UpsertChatAdminEventRecipientsParams) error {
-	return &QueryNotPortedError{Query: "UpsertChatAdminEventRecipients"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.UpsertChatAdminEventRecipientsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.UpsertChatAdminEventRecipients(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) UpsertChatAdminStateMarkers(ctx context.Context, arg db.UpsertChatAdminStateMarkersParams) error {
-	return &QueryNotPortedError{Query: "UpsertChatAdminStateMarkers"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.UpsertChatAdminStateMarkersParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.UpsertChatAdminStateMarkers(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) UpsertCloudDraft(ctx context.Context, arg db.UpsertCloudDraftParams) error {
@@ -12919,7 +13063,13 @@ func (q *sqliteQuerier) UpsertDialogUnreadMark(ctx context.Context, arg db.Upser
 }
 
 func (q *sqliteQuerier) UpsertDialogs(ctx context.Context, arg db.UpsertDialogsParams) error {
-	return &QueryNotPortedError{Query: "UpsertDialogs"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.UpsertDialogsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.UpsertDialogs(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) UpsertLastSeenPrivacyRule(ctx context.Context, arg db.UpsertLastSeenPrivacyRuleParams) error {

@@ -288,6 +288,179 @@ func (q *Queries) ExpiredMessageRandomIDs(ctx context.Context, arg ExpiredMessag
 	return items, nil
 }
 
+const insertAlbumMessages = `-- name: InsertAlbumMessages :exec
+INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id,
+                      fanout_id, file_id, grouped_id, entities)
+SELECT CAST(owner.value AS INTEGER),
+       CAST(local.value AS INTEGER),
+       ?3,
+       CAST(peer.value AS INTEGER),
+       ?5,
+       body.value,
+       CAST(outgoing.value AS INTEGER),
+       CAST(random.value AS INTEGER),
+       CAST(peer_local.value AS INTEGER),
+       CAST(fanout.value AS INTEGER),
+       CAST(file.value AS INTEGER),
+       ?12,
+       NULLIF(entities.value, '')
+FROM json_each(?1) AS owner
+LEFT JOIN json_each(?2) AS local ON local.key = owner.key
+LEFT JOIN json_each(?4) AS peer ON peer.key = owner.key
+LEFT JOIN json_each(?6) AS body ON body.key = owner.key
+LEFT JOIN json_each(?7) AS outgoing ON outgoing.key = owner.key
+LEFT JOIN json_each(?8) AS random ON random.key = owner.key
+LEFT JOIN json_each(?9) AS peer_local ON peer_local.key = owner.key
+LEFT JOIN json_each(?10) AS fanout ON fanout.key = owner.key
+LEFT JOIN json_each(?11) AS file ON file.key = owner.key
+LEFT JOIN json_each(?13) AS entities ON entities.key = owner.key;
+`
+
+type InsertAlbumMessagesParams struct {
+	OwnerIds     []int64
+	LocalIds     []int64
+	PeerType     int16
+	PeerIds      []int64
+	FromID       int64
+	Texts        []string
+	Outs         []bool
+	RandomIds    []int64
+	PeerLocalIds []int64
+	FanoutIds    []int64
+	FileIds      []int64
+	GroupedID    int64
+	Entities     []string
+}
+
+// InsertAlbumMessages writes every owner copy of every album item in one
+// statement. The arrays are parallel, one element per row.
+func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessagesParams) error {
+	_, err := q.db.ExecContext(ctx, insertAlbumMessages,
+		arg.OwnerIds,
+		arg.LocalIds,
+		arg.PeerType,
+		arg.PeerIds,
+		arg.FromID,
+		arg.Texts,
+		arg.Outs,
+		arg.RandomIds,
+		arg.PeerLocalIds,
+		arg.FanoutIds,
+		arg.FileIds,
+		arg.GroupedID,
+		arg.Entities,
+	)
+	return err
+}
+
+const insertChannelAlbumMessages = `-- name: InsertChannelAlbumMessages :exec
+INSERT INTO channel_messages (
+    channel_id, local_id, from_id, message, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities
+)
+SELECT ?1,
+       CAST(local.value AS INTEGER),
+       ?3,
+       body.value,
+       CAST(random.value AS INTEGER),
+       CAST(file.value AS INTEGER),
+       ?7,
+       ?8,
+       ?9,
+       NULLIF(entities.value, '')
+FROM json_each(?2) AS local
+LEFT JOIN json_each(?4) AS body ON body.key = local.key
+LEFT JOIN json_each(?5) AS random ON random.key = local.key
+LEFT JOIN json_each(?6) AS file ON file.key = local.key
+LEFT JOIN json_each(?10) AS entities ON entities.key = local.key;
+`
+
+type InsertChannelAlbumMessagesParams struct {
+	ChannelID    int64
+	LocalIds     []int64
+	FromID       int64
+	Texts        []string
+	RandomIds    []int64
+	FileIds      []int64
+	ReplyToMsgID *int32
+	GroupedID    int64
+	PostAuthor   *string
+	Entities     []string
+}
+
+// InsertChannelAlbumMessages writes every post of one channel album.
+func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChannelAlbumMessagesParams) error {
+	_, err := q.db.ExecContext(ctx, insertChannelAlbumMessages,
+		arg.ChannelID,
+		arg.LocalIds,
+		arg.FromID,
+		arg.Texts,
+		arg.RandomIds,
+		arg.FileIds,
+		arg.ReplyToMsgID,
+		arg.GroupedID,
+		arg.PostAuthor,
+		arg.Entities,
+	)
+	return err
+}
+
+const insertChannelNewMessageEvents = `-- name: InsertChannelNewMessageEvents :exec
+INSERT INTO channel_events (channel_id, pts, type, local_id)
+SELECT ?1,
+       CAST(pts.value AS INTEGER),
+       ?3,
+       CAST(local.value AS INTEGER)
+FROM json_each(?2) AS pts
+LEFT JOIN json_each(?4) AS local ON local.key = pts.key;
+`
+
+type InsertChannelNewMessageEventsParams struct {
+	ChannelID int64
+	Pts       []int64
+	Type      int16
+	LocalIds  []int64
+}
+
+// InsertChannelNewMessageEvents writes one new-message event per album post.
+func (q *Queries) InsertChannelNewMessageEvents(ctx context.Context, arg InsertChannelNewMessageEventsParams) error {
+	_, err := q.db.ExecContext(ctx, insertChannelNewMessageEvents,
+		arg.ChannelID,
+		arg.Pts,
+		arg.Type,
+		arg.LocalIds,
+	)
+	return err
+}
+
+const insertNewMessageEvents = `-- name: InsertNewMessageEvents :exec
+INSERT INTO message_events (owner_id, pts, type, local_id)
+SELECT CAST(owner.value AS INTEGER),
+       CAST(pts.value AS INTEGER),
+       ?3,
+       CAST(local.value AS INTEGER)
+FROM json_each(?1) AS owner
+LEFT JOIN json_each(?2) AS pts ON pts.key = owner.key
+LEFT JOIN json_each(?4) AS local ON local.key = owner.key;
+`
+
+type InsertNewMessageEventsParams struct {
+	OwnerIds []int64
+	Pts      []int64
+	Type     int16
+	LocalIds []int64
+}
+
+// InsertNewMessageEvents writes one new-message event per album row.
+func (q *Queries) InsertNewMessageEvents(ctx context.Context, arg InsertNewMessageEventsParams) error {
+	_, err := q.db.ExecContext(ctx, insertNewMessageEvents,
+		arg.OwnerIds,
+		arg.Pts,
+		arg.Type,
+		arg.LocalIds,
+	)
+	return err
+}
+
 const lockUploadGrants = `-- name: LockUploadGrants :many
 SELECT file_id FROM file_upload_grants
 WHERE owner_id = CAST(?1 AS INTEGER)
@@ -441,4 +614,41 @@ func (q *Queries) OwnedUploadGrantFileIDs(ctx context.Context, arg OwnedUploadGr
 		return nil, err
 	}
 	return items, nil
+}
+
+const upsertDialogs = `-- name: UpsertDialogs :exec
+INSERT INTO dialogs (owner_id, peer_type, peer_id, top_message, unread_count)
+SELECT CAST(owner.value AS INTEGER),
+       ?2,
+       CAST(peer.value AS INTEGER),
+       CAST(top_message.value AS INTEGER),
+       CAST(unread.value AS INTEGER)
+FROM json_each(?1) AS owner
+LEFT JOIN json_each(?3) AS peer ON peer.key = owner.key
+LEFT JOIN json_each(?4) AS top_message ON top_message.key = owner.key
+LEFT JOIN json_each(?5) AS unread ON unread.key = owner.key
+WHERE 1
+ON CONFLICT (owner_id, peer_type, peer_id) DO UPDATE
+  SET top_message = excluded.top_message,
+      unread_count = dialogs.unread_count + excluded.unread_count;
+`
+
+type UpsertDialogsParams struct {
+	OwnerIds     []int64
+	PeerType     int16
+	PeerIds      []int64
+	TopMessages  []int64
+	UnreadCounts []int32
+}
+
+// UpsertDialogs is UpsertDialog for many owners of one peer kind.
+func (q *Queries) UpsertDialogs(ctx context.Context, arg UpsertDialogsParams) error {
+	_, err := q.db.ExecContext(ctx, upsertDialogs,
+		arg.OwnerIds,
+		arg.PeerType,
+		arg.PeerIds,
+		arg.TopMessages,
+		arg.UnreadCounts,
+	)
+	return err
 }

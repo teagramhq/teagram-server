@@ -16,7 +16,6 @@ import (
 )
 
 func TestPollMessageCopiesByOwnerLocalIDs(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -58,7 +57,6 @@ func TestPollMessageCopiesByOwnerLocalIDs(t *testing.T) {
 }
 
 func TestCreatePollDeduplicatesAcrossMessageCopies(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -133,7 +131,6 @@ func TestCreatePollDeduplicatesAcrossMessageCopies(t *testing.T) {
 }
 
 func TestPollDrawUsesControlledSource(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -279,7 +276,7 @@ func TestChannelPollAnswerMediaURLSurvivesCreationRetryAndReloadedHistory(t *tes
 }
 
 func TestCreatePollValidatesFixedAnswersBeforeRandomIDDedup(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect poll validation results")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -360,7 +357,7 @@ func TestPollSendValidationFailureLeavesNoMessageOrPoll(t *testing.T) {
 }
 
 func TestClosePollEmitsDurableEditForEachChatMemberAndIsIdempotent(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -423,7 +420,7 @@ func TestClosePollEmitsDurableEditForEachChatMemberAndIsIdempotent(t *testing.T)
 }
 
 func TestPollVotePersistsOneEventPerEntitledCopyOnlyForChanges(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -506,7 +503,7 @@ func TestPollVotePersistsOneEventPerEntitledCopyOnlyForChanges(t *testing.T) {
 }
 
 func TestPollVoteEventFailureRollsBackVoteAndPts(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -570,7 +567,6 @@ FOR EACH ROW EXECUTE FUNCTION fail_poll_vote_event();`)
 }
 
 func TestPollVoteEnforcesQuizNoRevoteButAllowsIdenticalRetry(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -606,7 +602,7 @@ func TestPollVoteEnforcesQuizNoRevoteButAllowsIdenticalRetry(t *testing.T) {
 }
 
 func TestClosedPollRejectsAnIdenticalVoteRetry(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -636,7 +632,6 @@ func TestClosedPollRejectsAnIdenticalVoteRetry(t *testing.T) {
 }
 
 func TestTimedPollRetrySurvivesNearAndPastDeadline(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -669,7 +664,7 @@ func TestTimedPollRetrySurvivesNearAndPastDeadline(t *testing.T) {
 }
 
 func TestCreatePollSerializesWithConcurrentRestriction(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "uses PostgreSQL lock inspection for chat-row contention")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -750,7 +745,7 @@ func TestCreatePollSerializesWithConcurrentRestriction(t *testing.T) {
 }
 
 func TestPollRejectsUnownedAndInvalidMessageCopiesWithoutWrites(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -827,7 +822,7 @@ func TestPollRejectsUnownedAndInvalidMessageCopiesWithoutWrites(t *testing.T) {
 }
 
 func TestPollVoteReplacementCountsOneVoterAndSurvivesStoreReopen(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -885,7 +880,6 @@ func TestPollVoteReplacementCountsOneVoterAndSurvivesStoreReopen(t *testing.T) {
 }
 
 func TestConcurrentFirstQuizVotesAllowOnlyOneSelection(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -954,7 +948,7 @@ func TestConcurrentFirstQuizVotesAllowOnlyOneSelection(t *testing.T) {
 }
 
 func TestVoteCloseRaceAndRepeatedClosePreservePollMetadata(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1063,7 +1057,7 @@ func TestVoteCloseRaceAndRepeatedClosePreservePollMetadata(t *testing.T) {
 }
 
 func TestPollCleanupKeepsAnotherPeersRetainedCopy(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1115,7 +1109,7 @@ func TestPollCleanupKeepsAnotherPeersRetainedCopy(t *testing.T) {
 }
 
 func TestConcurrentLastCopyDeletesSerializePollCleanup(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL for concurrent poll cleanup assertions")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1194,7 +1188,7 @@ func TestConcurrentLastCopyDeletesSerializePollCleanup(t *testing.T) {
 }
 
 func TestExpiredQuizReadRevealsKeyWithoutExplicitClose(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to expire poll deadlines")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1315,7 +1309,7 @@ func waitForLockWaiterOrDone(ctx context.Context, s *store.Store, minWaiters int
 }
 
 func TestDeleteMessagesBatchLocksPollsInStableOrder(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

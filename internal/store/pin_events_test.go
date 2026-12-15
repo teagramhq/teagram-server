@@ -5,7 +5,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -13,7 +12,6 @@ import (
 // spend one pts per member and record an event naming that member's own copy,
 // and that a request matching the current state records nothing.
 func TestSetChatPinnedMessageRecordsMemberEvents(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

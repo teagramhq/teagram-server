@@ -1380,6 +1380,22 @@ func (q *Queries) MessagesByFanout(ctx context.Context, fanoutID int64) ([]Messa
 	return items, nil
 }
 
+const nextFanoutID = `-- name: NextFanoutID :one
+INSERT INTO _sqlite_allocator_sequences (name, value)
+VALUES ('message_fanout_seq', 1)
+ON CONFLICT (name) DO UPDATE SET value = value + 1
+RETURNING value AS fanout_id;
+`
+
+// NextFanoutID allocates the id shared by every per-member copy of one chat
+// message. One value per fan-out, never 0.
+func (q *Queries) NextFanoutID(ctx context.Context) (int64, error) {
+	row := q.WriteQueryRowContext(ctx, nextFanoutID)
+	var fanout_id int64
+	err := row.Scan(&fanout_id)
+	return fanout_id, err
+}
+
 const searchFilteredMessagesPage = `-- name: SearchFilteredMessagesPage :many
 WITH page AS (
     SELECT m.local_id
