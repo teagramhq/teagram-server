@@ -215,7 +215,7 @@ func (s *Store) CreateUsernameAccountWithPassword(ctx context.Context, handle st
 
 // UserByID returns the user for id, ok=false when absent.
 func (s *Store) UserByID(ctx context.Context, id int64) (User, bool, error) {
-	statusSnapshot := s.userStatusSnapshot()
+	statusSnapshot := s.userStatusSnapshotFor([]int64{id})
 	u, err := s.q.UserByID(ctx, id)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -233,7 +233,7 @@ func (s *Store) UsersByID(ctx context.Context, ids []int64) (map[int64]User, err
 	if len(ids) == 0 {
 		return map[int64]User{}, nil
 	}
-	statusSnapshot := s.userStatusSnapshot()
+	statusSnapshot := s.userStatusSnapshotFor(ids)
 	rows, err := s.q.UsersByID(ctx, ids)
 	if err != nil {
 		return nil, fmt.Errorf("users by id: %w", err)
@@ -339,7 +339,14 @@ func (s *Store) userStatusSnapshot() map[int64]cachedUserStatus {
 	if s.highFrequencyState == nil {
 		return nil
 	}
-	return s.highFrequencyState.userStatusSnapshot()
+	return s.highFrequencyState.snapshot.pendingStatuses()
+}
+
+func (s *Store) userStatusSnapshotFor(userIDs []int64) map[int64]cachedUserStatus {
+	if s.highFrequencyState == nil {
+		return nil
+	}
+	return s.highFrequencyState.userStatusSnapshotFor(userIDs)
 }
 
 func (s *Store) userFromDB(row db.UserByIDRow, snapshot map[int64]cachedUserStatus) User {
@@ -382,7 +389,7 @@ func (s *Store) SetUserStatus(ctx context.Context, userID int64, online bool) er
 		case err != nil:
 			return fmt.Errorf("set user status: %w", err)
 		}
-		if err := s.highFrequencyState.setUserStatus(ctx, userID, online, s.now()); err != nil {
+		if err := s.highFrequencyState.setUserStatus(ctx, userID, online); err != nil {
 			return fmt.Errorf("set user status: %w", err)
 		}
 		return nil

@@ -20,7 +20,6 @@ type ChannelHistoryUser struct {
 // ChannelHistoryUsersForViewer loads page authors and their profile metadata
 // in one statement, keeping query count independent of page author count.
 func (s *Store) ChannelHistoryUsersForViewer(ctx context.Context, viewerID int64, ids []int64) ([]ChannelHistoryUser, error) {
-	statusSnapshot := s.userStatusSnapshot()
 	if viewerID <= 0 {
 		return nil, errors.New("channel history users: viewer ID must be positive")
 	}
@@ -33,6 +32,7 @@ func (s *Store) ChannelHistoryUsersForViewer(ctx context.Context, viewerID int64
 			return nil, errors.New("channel history users: user IDs must be positive")
 		}
 	}
+	statusSnapshot := s.userStatusSnapshotFor(ids)
 
 	rows, err := s.q.ChannelHistoryUsersForViewer(ctx, db.ChannelHistoryUsersForViewerParams{
 		ViewerID: viewerID,

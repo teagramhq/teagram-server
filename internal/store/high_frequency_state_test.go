@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -47,22 +48,82 @@ func TestSQLiteHighFrequencyStateAvoidsPerEventWritesAndSurvivesClose(t *testing
 		ids[i] = users[i].ID
 	}
 
-	var queuedWrites atomic.Int64
-	eventCtx := sqlite.WithWriteQueueObserver(ctx, func() { queuedWrites.Add(1) })
-	for _, user := range users {
-		if err := s.SetUserStatus(eventCtx, user.ID, true); err != nil {
-			t.Fatalf("set user %d online: %v", user.ID, err)
-		}
-	}
+	const messagesPerSecond = 20
+	var statusWrites, typingWrites, messageWrites, flushWrites atomic.Int64
+	statusCtx := sqlite.WithWriteQueueObserver(ctx, func() { statusWrites.Add(1) })
+	typingCtx := sqlite.WithWriteQueueObserver(ctx, func() { typingWrites.Add(1) })
+	messageCtx := sqlite.WithWriteQueueObserver(ctx, func() { messageWrites.Add(1) })
+	flushCtx := sqlite.WithWriteQueueObserver(ctx, func() { flushWrites.Add(1) })
 	limit := RateLimitConfig{Limit: 20, Window: time.Minute}
-	for range limit.Limit {
-		if result, err := s.CheckRateLimitCost(eventCtx, users[0].ID, TypingRateLimitSurface, limit, 1); err != nil || result != nil {
-			t.Fatalf("charge typing counter: result=%+v err=%v", result, err)
-		}
-		time.Sleep(50 * time.Millisecond)
+	start := make(chan struct{})
+	var events sync.WaitGroup
+	var eventErrors sync.Mutex
+	var errs []error
+	recordError := func(err error) {
+		eventErrors.Lock()
+		errs = append(errs, err)
+		eventErrors.Unlock()
 	}
-	if got := queuedWrites.Load(); got != 0 {
-		t.Fatalf("high-frequency events queued %d writer transactions, want 0 before flush", got)
+	events.Add(3)
+	go func() {
+		defer events.Done()
+		ticker := time.NewTicker(time.Second / clients)
+		defer ticker.Stop()
+		<-start
+		for i, user := range users {
+			<-ticker.C
+			if err := s.SetUserStatus(statusCtx, user.ID, true); err != nil {
+				recordError(fmt.Errorf("set user %d online: %w", user.ID, err))
+			}
+			if i == len(users)-1 {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer events.Done()
+		ticker := time.NewTicker(time.Second / messagesPerSecond)
+		defer ticker.Stop()
+		<-start
+		for range messagesPerSecond {
+			<-ticker.C
+			if result, err := s.CheckRateLimitCost(typingCtx, users[0].ID, TypingRateLimitSurface, limit, 1); err != nil || result != nil {
+				if err != nil {
+					recordError(fmt.Errorf("charge typing counter: %w", err))
+				} else {
+					recordError(fmt.Errorf("charge typing counter was denied: %+v", result))
+				}
+			}
+		}
+	}()
+	go func() {
+		defer events.Done()
+		ticker := time.NewTicker(time.Second / messagesPerSecond)
+		defer ticker.Stop()
+		<-start
+		for i := range messagesPerSecond {
+			<-ticker.C
+			_, _, _, duplicate, err := s.SendMessage(messageCtx, users[i].ID, users[(i+1)%len(users)].ID, fmt.Sprintf("load message %d", i), int64(i+1), 0, 0)
+			if err != nil {
+				recordError(fmt.Errorf("send message %d: %w", i, err))
+			} else if duplicate {
+				recordError(fmt.Errorf("send message %d was reported as a duplicate", i))
+			}
+		}
+	}()
+	close(start)
+	events.Wait()
+	for _, err := range errs {
+		t.Error(err)
+	}
+	if got := statusWrites.Load(); got != 0 {
+		t.Fatalf("status events queued %d writer transactions, want 0 before flush", got)
+	}
+	if got := typingWrites.Load(); got != 0 {
+		t.Fatalf("typing events queued %d writer transactions, want 0 before flush", got)
+	}
+	if got := messageWrites.Load(); got != messagesPerSecond {
+		t.Fatalf("message sends queued %d writer transactions, want %d synchronous transactions", got, messagesPerSecond)
 	}
 
 	readUsers, err := s.UsersByID(ctx, ids)
@@ -92,6 +153,12 @@ func TestSQLiteHighFrequencyStateAvoidsPerEventWritesAndSurvivesClose(t *testing
 		t.Fatalf("typing budget before flush = %+v err=%v, want exhausted in-memory counter", result, err)
 	}
 
+	if err := s.highFrequencyState.flush(flushCtx); err != nil {
+		t.Fatalf("flush high-frequency state: %v", err)
+	}
+	if got := flushWrites.Load(); got != 1 {
+		t.Fatalf("high-frequency flush queued %d writer transactions, want one", got)
+	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("close SQLite store: %v", err)
 	}
@@ -143,6 +210,238 @@ func TestHighFrequencyCallReturnsWhenContextExpiresWaitingForActor(t *testing.T)
 	}
 
 	call.result <- highFrequencyResponse{}
+}
+
+type errObservedContext struct {
+	context.Context
+
+	checked chan struct{}
+	once    sync.Once
+}
+
+func (ctx *errObservedContext) Err() error {
+	ctx.once.Do(func() { close(ctx.checked) })
+	return ctx.Context.Err()
+}
+
+func TestHighFrequencySnapshotCopiesOnlyRequestedStatuses(t *testing.T) {
+	snapshot := highFrequencySnapshot{statuses: make(map[int64]cachedUserStatus, 50)}
+	for id := int64(1); id <= 50; id++ {
+		snapshot.statuses[id] = cachedUserStatus{online: id%2 == 0}
+	}
+
+	copied := snapshot.pendingStatusesFor([]int64{24, 41})
+	if len(copied) != 2 {
+		t.Fatalf("copied %d statuses, want only two requested IDs", len(copied))
+	}
+	if !copied[24].online || copied[41].online {
+		t.Fatalf("copied requested statuses = %+v, want IDs 24 and 41", copied)
+	}
+	if _, ok := copied[22]; ok {
+		t.Fatal("copied a status that was not requested")
+	}
+}
+
+func TestSQLiteHighFrequencyStatusTimestampFollowsActorApplicationOrder(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "status-application-order.db"), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	}()
+	user, err := s.CreateUser(ctx, "+15551279991")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	base := time.Date(2026, time.December, 15, 12, 0, 0, 0, time.UTC)
+	firstClockEntered := make(chan struct{})
+	releaseFirstClock := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseClock := func() { releaseOnce.Do(func() { close(releaseFirstClock) }) }
+	defer releaseClock()
+	var clockCalls atomic.Int64
+	SetNowFunc(s, func() time.Time {
+		call := clockCalls.Add(1)
+		if call == 1 {
+			close(firstClockEntered)
+			<-releaseFirstClock
+		}
+		return base.Add(time.Duration(call) * time.Second)
+	})
+
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- s.SetUserStatus(ctx, user.ID, true) }()
+	select {
+	case <-firstClockEntered:
+	case <-time.After(time.Second):
+		t.Fatal("first status update did not reach the actor clock")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- s.SetUserStatus(ctx, user.ID, false) }()
+	queued := time.NewTicker(time.Millisecond)
+	defer queued.Stop()
+	queueDeadline := time.NewTimer(time.Second)
+	defer queueDeadline.Stop()
+	for len(s.highFrequencyState.requests) == 0 {
+		select {
+		case err := <-secondDone:
+			releaseClock()
+			<-firstDone
+			t.Fatalf("second update completed before the first actor update: %v", err)
+		case <-queued.C:
+		case <-queueDeadline.C:
+			t.Fatal("second status update was not queued behind the first")
+		}
+	}
+	select {
+	case err := <-secondDone:
+		releaseClock()
+		<-firstDone
+		t.Fatalf("second update completed while the first actor update was blocked: %v", err)
+	default:
+	}
+	releaseClock()
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first status update: %v", err)
+	}
+	if err := <-secondDone; err != nil {
+		t.Fatalf("second status update: %v", err)
+	}
+
+	got, ok, err := s.UserByID(ctx, user.ID)
+	if err != nil || !ok {
+		t.Fatalf("read final status: user=%+v present=%t err=%v", got, ok, err)
+	}
+	if got.IsOnline {
+		t.Fatal("older first update overwrote the second session's offline status")
+	}
+	if got.LastSeenAt == nil || !got.LastSeenAt.After(base.Add(time.Second)) {
+		t.Fatalf("last-seen timestamp = %v, want timestamp from the later actor update", got.LastSeenAt)
+	}
+}
+
+func TestSQLiteHighFrequencyStatusCancellationWhileSnapshotLockAndWriterBlocked(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "status-cancel-lock.db"), pgtest.EncKey(), WithoutBlobStore(), WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	}()
+	user, err := s.CreateUser(ctx, "+15551279990")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	heldWriter, err := s.begin(ctx)
+	if err != nil {
+		t.Fatalf("hold SQLite writer: %v", err)
+	}
+	writerReleased := false
+	defer func() {
+		if !writerReleased {
+			if err := heldWriter.Rollback(context.Background()); err != nil {
+				t.Errorf("release held SQLite writer during cleanup: %v", err)
+			}
+		}
+	}()
+
+	baseCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	statusCtx := &errObservedContext{Context: baseCtx, checked: make(chan struct{})}
+	s.highFrequencyState.snapshot.mu.Lock()
+	statusDone := make(chan error, 1)
+	go func() { statusDone <- s.highFrequencyState.setUserStatus(statusCtx, user.ID, true) }()
+	select {
+	case <-statusCtx.checked:
+	case <-time.After(time.Second):
+		s.highFrequencyState.snapshot.mu.Unlock()
+		t.Fatal("status actor did not pass its initial context check")
+	}
+	cancel()
+	select {
+	case err := <-statusDone:
+		if !errors.Is(err, context.Canceled) {
+			s.highFrequencyState.snapshot.mu.Unlock()
+			t.Fatalf("canceled status call error = %v, want context cancellation", err)
+		}
+	case <-time.After(time.Second):
+		s.highFrequencyState.snapshot.mu.Unlock()
+		t.Fatal("status caller did not return after cancellation")
+	}
+	s.highFrequencyState.snapshot.mu.Unlock()
+
+	writeQueued := make(chan struct{})
+	flushCtx := sqlite.WithWriteQueueObserver(ctx, func() { close(writeQueued) })
+	flushDone := make(chan error, 1)
+	go func() { flushDone <- s.highFrequencyState.flush(flushCtx) }()
+	unexpectedWrite := false
+	select {
+	case err := <-flushDone:
+		if err != nil {
+			t.Fatalf("flush after canceled status: %v", err)
+		}
+	case <-writeQueued:
+		unexpectedWrite = true
+	case <-time.After(time.Second):
+		unexpectedWrite = true
+	}
+	if err := heldWriter.Rollback(ctx); err != nil {
+		t.Fatalf("release held SQLite writer: %v", err)
+	}
+	writerReleased = true
+	if unexpectedWrite {
+		select {
+		case err := <-flushDone:
+			if err != nil {
+				t.Fatalf("drain flush after unexpected write: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("flush remained blocked after releasing SQLite writer")
+		}
+		t.Fatal("canceled status was published and queued for persistence")
+	}
+	stored, err := s.q.UserByID(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("read stored user after cancellation: %v", err)
+	}
+	if stored.IsOnline {
+		t.Fatal("canceled status was persisted")
+	}
+}
+
+func TestHighFrequencyIdleTickerDoesNotReadStoreClock(t *testing.T) {
+	var clockReads atomic.Int64
+	store := &Store{
+		now: func() time.Time {
+			clockReads.Add(1)
+			return time.Now()
+		},
+		log: slog.Default(),
+	}
+	state := newHighFrequencyState(store, 5*time.Millisecond)
+	for range 10 {
+		SetNowFunc(store, func() time.Time {
+			clockReads.Add(1)
+			return time.Now()
+		})
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if err := state.close(); err != nil {
+		t.Fatalf("close idle high-frequency state: %v", err)
+	}
+	if got := clockReads.Load(); got != 0 {
+		t.Fatalf("idle ticker read the store clock %d times without typing counters", got)
+	}
 }
 
 func TestSQLiteHighFrequencyStatusSnapshotIsCopiedBeforeHydration(t *testing.T) {

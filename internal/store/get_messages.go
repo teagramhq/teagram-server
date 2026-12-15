@@ -65,7 +65,6 @@ func (s *Store) MessagesForLookupSnapshot(ctx context.Context, ownerID int64, lo
 		return snapshot, nil
 	}
 	statusSnapshot := s.userStatusSnapshot()
-
 	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,

@@ -34,7 +34,10 @@ func (s *Store) PeerSettingsForViewer(ctx context.Context, ownerID int64, peer P
 	if ownerID <= 0 || peer.PeerID <= 0 {
 		return PeerSettingsSnapshot{}, false, nil
 	}
-	statusSnapshot := s.userStatusSnapshot()
+	var statusSnapshot map[int64]cachedUserStatus
+	if peer.PeerType == PeerTypeUser {
+		statusSnapshot = s.userStatusSnapshotFor([]int64{peer.PeerID})
+	}
 
 	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,

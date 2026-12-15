@@ -37,10 +37,14 @@ type highFrequencySnapshot struct {
 	statuses map[int64]cachedUserStatus
 }
 
-func (snapshot *highFrequencySnapshot) setStatus(userID int64, status cachedUserStatus) {
+func (snapshot *highFrequencySnapshot) setStatus(ctx context.Context, userID int64, online bool, lastSeen time.Time) error {
 	snapshot.mu.Lock()
-	snapshot.statuses[userID] = status
-	snapshot.mu.Unlock()
+	defer snapshot.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	snapshot.statuses[userID] = cachedUserStatus{online: online, lastSeen: lastSeen}
+	return nil
 }
 
 func (snapshot *highFrequencySnapshot) pendingStatuses() map[int64]cachedUserStatus {
@@ -48,6 +52,18 @@ func (snapshot *highFrequencySnapshot) pendingStatuses() map[int64]cachedUserSta
 	defer snapshot.mu.RUnlock()
 	statuses := make(map[int64]cachedUserStatus, len(snapshot.statuses))
 	maps.Copy(statuses, snapshot.statuses)
+	return statuses
+}
+
+func (snapshot *highFrequencySnapshot) pendingStatusesFor(userIDs []int64) map[int64]cachedUserStatus {
+	snapshot.mu.RLock()
+	defer snapshot.mu.RUnlock()
+	statuses := make(map[int64]cachedUserStatus, len(userIDs))
+	for _, userID := range userIDs {
+		if status, ok := snapshot.statuses[userID]; ok {
+			statuses[userID] = status
+		}
+	}
 	return statuses
 }
 
@@ -78,9 +94,8 @@ type highFrequencyRequest interface {
 }
 
 type setHighFrequencyStatusRequest struct {
-	userID   int64
-	online   bool
-	lastSeen time.Time
+	userID int64
+	online bool
 }
 
 func (*setHighFrequencyStatusRequest) isHighFrequencyRequest() {}
@@ -142,16 +157,12 @@ func newHighFrequencyState(store *Store, interval time.Duration) *highFrequencyS
 	return state
 }
 
-func (state *highFrequencyState) userStatusSnapshot() map[int64]cachedUserStatus {
-	return state.snapshot.pendingStatuses()
+func (state *highFrequencyState) userStatusSnapshotFor(userIDs []int64) map[int64]cachedUserStatus {
+	return state.snapshot.pendingStatusesFor(userIDs)
 }
 
-func (state *highFrequencyState) setUserStatus(ctx context.Context, userID int64, online bool, at time.Time) error {
-	response, err := state.call(ctx, &setHighFrequencyStatusRequest{
-		userID:   userID,
-		online:   online,
-		lastSeen: at,
-	})
+func (state *highFrequencyState) setUserStatus(ctx context.Context, userID int64, online bool) error {
+	response, err := state.call(ctx, &setHighFrequencyStatusRequest{userID: userID, online: online})
 	if err != nil {
 		return err
 	}
@@ -251,7 +262,9 @@ func (state *highFrequencyState) run() {
 				return
 			}
 		case <-ticker.C:
-			state.expireTypingLimits(typingLimits, dirtyTypingLimits, state.store.now())
+			if len(typingLimits) > 0 {
+				state.expireTypingLimits(typingLimits, dirtyTypingLimits, state.store.now())
+			}
 			if !state.snapshot.hasPendingStatuses() && len(dirtyTypingLimits) == 0 {
 				dirtySince = time.Time{}
 			}
@@ -285,8 +298,8 @@ func (state *highFrequencyState) handle(
 	}
 	switch request := call.request.(type) {
 	case *setHighFrequencyStatusRequest:
-		state.snapshot.setStatus(request.userID, cachedUserStatus{online: request.online, lastSeen: request.lastSeen})
-		return highFrequencyResponse{}
+		lastSeen := state.store.now()
+		return highFrequencyResponse{err: state.snapshot.setStatus(call.ctx, request.userID, request.online, lastSeen)}
 	case *checkTypingRateLimitRequest:
 		result, err := state.checkTypingLimit(call.ctx, &request.typingRateLimitRequest, true, typingLimits, dirtyTypingLimits)
 		return highFrequencyResponse{rateLimit: result, err: err}
