@@ -80,8 +80,9 @@ var postgresOnlyIndexes = map[string]string{
 // SQLite-only indexes keep the SQLite dialog-preview plan bounded without
 // changing the PostgreSQL schema or queries.
 var sqliteOnlyIndexes = map[string]string{
-	"channel_messages_visible_local_idx":  "SQLite dialog-preview index for never-expiring posts",
-	"channel_messages_visible_expiry_idx": "SQLite dialog-preview index for expiring posts",
+	"channel_messages_visible_local_idx":     "SQLite dialog-preview index for never-expiring posts",
+	"channel_messages_visible_expiry_idx":    "SQLite dialog-preview index for unexpired TTL existence checks",
+	"channel_messages_visible_ttl_local_idx": "SQLite dialog-preview index for local-ID ordered TTL lookups",
 }
 
 func TestEmbeddedSQLiteSchemaMatchesPostgres(t *testing.T) {

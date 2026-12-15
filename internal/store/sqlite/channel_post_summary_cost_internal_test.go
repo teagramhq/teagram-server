@@ -293,7 +293,7 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 		}
 	}
 
-	t.Run("unexpired TTL dialog previews", func(t *testing.T) {
+	t.Run("unexpired TTL dialog previews below a hidden newest row", func(t *testing.T) {
 		measureUnexpiredTTLDialogCosts(t)
 	})
 }
@@ -434,6 +434,9 @@ func measureUnexpiredTTLDialogCosts(t *testing.T) {
 		}
 	}
 	disableChannelMessageFixtureMaintenance(t, store)
+	if _, err := store.ExecContext(ctx, `DROP INDEX channel_messages_visible_ttl_local_idx`); err != nil {
+		t.Fatalf("defer TTL local index construction until after bulk seeding: %v", err)
+	}
 
 	histories := []struct {
 		channelID int64
@@ -456,20 +459,51 @@ func measureUnexpiredTTLDialogCosts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed %d unexpired TTL posts: %v", history.size, err)
 		}
-		if _, err := store.ExecContext(ctx, `UPDATE channel_state SET next_local_id = ?1 WHERE channel_id = ?2`, history.size+1, history.channelID); err != nil {
+		if _, err := store.ExecContext(ctx, `
+			INSERT INTO channel_messages(channel_id, local_id, from_id, date, ttl_period, message, deleted, expires_at)
+			SELECT ?1, ?2, ?3, 4102444800000000 - 86400000000 - ?2, 86400, 'hidden newest post',
+			       0, -1
+		`, history.channelID, history.size+1, history.userID); err != nil {
+			t.Fatalf("seed hidden newest post in channel %d: %v", history.channelID, err)
+		}
+		if _, err := store.ExecContext(ctx, `UPDATE channel_state SET next_local_id = ?1 WHERE channel_id = ?2`, history.size+2, history.channelID); err != nil {
 			t.Fatalf("advance TTL channel %d allocator: %v", history.channelID, err)
 		}
-		var invalidTTLRows int64
+		var invalidTTLRows, liveTTLRows int64
 		if err := store.reader.QueryRowContext(ctx, `
 			SELECT count(*) FROM channel_messages
-			WHERE channel_id = ?1
-			  AND (deleted <> 0 OR ttl_period <> 86400 OR expires_at IS NULL OR expires_at <= sqlite_now_unix_micros())
-		`, history.channelID).Scan(&invalidTTLRows); err != nil {
+			WHERE channel_id = ?1 AND local_id <= ?2 AND deleted = 0
+			  AND (ttl_period <> 86400 OR expires_at IS NULL OR expires_at <= sqlite_now_unix_micros())
+		`, history.channelID, history.size).Scan(&invalidTTLRows); err != nil {
 			t.Fatalf("check %d unexpired TTL posts: %v", history.size, err)
 		}
 		if invalidTTLRows != 0 {
-			t.Fatalf("channel %d has %d non-live TTL posts", history.channelID, invalidTTLRows)
+			t.Fatalf("channel %d has %d invalid live TTL posts", history.channelID, invalidTTLRows)
 		}
+		if err := store.reader.QueryRowContext(ctx, `
+			SELECT count(*) FROM channel_messages
+			WHERE channel_id = ?1 AND deleted = 0 AND ttl_period = 86400
+			  AND expires_at > sqlite_now_unix_micros()
+		`, history.channelID).Scan(&liveTTLRows); err != nil {
+			t.Fatalf("count live TTL posts in channel %d: %v", history.channelID, err)
+		}
+		if liveTTLRows != history.size {
+			t.Fatalf("channel %d has %d live TTL posts, want %d", history.channelID, liveTTLRows, history.size)
+		}
+		var hiddenNewestDeleted, hiddenNewestExpiry int64
+		if err := store.reader.QueryRowContext(ctx, `SELECT deleted, expires_at FROM channel_messages WHERE channel_id = ?1 AND local_id = ?2`, history.channelID, history.size+1).Scan(&hiddenNewestDeleted, &hiddenNewestExpiry); err != nil {
+			t.Fatalf("read hidden newest post in channel %d: %v", history.channelID, err)
+		}
+		if hiddenNewestDeleted != 0 || hiddenNewestExpiry != -1 {
+			t.Fatalf("channel %d newest post = (deleted %d, expires_at %d), want a non-deleted expired post", history.channelID, hiddenNewestDeleted, hiddenNewestExpiry)
+		}
+	}
+	if _, err := store.ExecContext(ctx, `
+		CREATE INDEX channel_messages_visible_ttl_local_idx
+		ON channel_messages(channel_id, local_id DESC)
+		WHERE deleted = 0 AND expires_at IS NOT NULL
+	`); err != nil {
+		t.Fatalf("create TTL local index for dialog cost queries: %v", err)
 	}
 	for _, history := range histories {
 		if _, err := store.ExecContext(ctx, `UPDATE channel_read_state SET read_max_id = ?1 WHERE channel_id = ?2 AND user_id = ?3`, history.size, history.channelID, history.userID); err != nil {
@@ -500,9 +534,9 @@ func measureUnexpiredTTLDialogCosts(t *testing.T) {
 	smallSteps := measure(histories[0])
 	largeSteps := measure(histories[1])
 	for _, query := range []string{"ChannelDialogsForUser", "PeerChannelDialogsForOwner"} {
-		t.Logf("%s with unexpired TTL rows: 100 used %d VM steps; 10,000 used %d", query, smallSteps[query], largeSteps[query])
+		t.Logf("%s with unexpired TTL rows below a hidden newest row: 100 used %d VM steps; 10,000 used %d", query, smallSteps[query], largeSteps[query])
 		if largeSteps[query] > smallSteps[query]+500 {
-			t.Errorf("%s cost grew with unexpired TTL history: 100 rows used %d VM steps, 10,000 rows used %d", query, smallSteps[query], largeSteps[query])
+			t.Errorf("%s cost grew with unexpired TTL history below a hidden newest row: 100 rows used %d VM steps, 10,000 rows used %d", query, smallSteps[query], largeSteps[query])
 		}
 	}
 }

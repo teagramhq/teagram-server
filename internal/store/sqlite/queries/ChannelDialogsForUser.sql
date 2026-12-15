@@ -130,7 +130,7 @@ JOIN channels AS c ON c.id = p.channel_id
 JOIN channel_state AS cs ON cs.channel_id = c.id
 LEFT JOIN summary_counts AS unread
   ON unread.channel_id = p.channel_id AND unread.user_id = p.user_id
--- Fast path a live newest post before the expiry-first fallback scans TTL history.
+-- Probe the newest post first; the fallback seeks TTL candidates in local-ID order.
 LEFT JOIN channel_messages AS top
   ON top.channel_id = c.id
  AND top.local_id = coalesce(
@@ -150,11 +150,20 @@ LEFT JOIN channel_messages AS top
              WHERE post.channel_id = c.id AND post.deleted = 0
                AND post.local_id > p.available_min_id AND post.expires_at IS NULL
              UNION ALL
-             SELECT max(post.local_id)
-             FROM channel_messages AS post INDEXED BY channel_messages_visible_expiry_idx
-             WHERE post.channel_id = c.id AND post.deleted = 0
-               AND post.local_id > p.available_min_id
-               AND post.expires_at > sqlite_now_unix_micros()
+             SELECT CASE WHEN EXISTS (
+                 SELECT 1
+                 FROM channel_messages AS post INDEXED BY channel_messages_visible_expiry_idx
+                 WHERE post.channel_id = c.id AND post.deleted = 0
+                   AND post.local_id > p.available_min_id
+                   AND post.expires_at > sqlite_now_unix_micros()
+             ) THEN (
+                 SELECT post.local_id
+                 FROM channel_messages AS post INDEXED BY channel_messages_visible_ttl_local_idx
+                 WHERE post.channel_id = c.id AND post.deleted = 0
+                   AND post.local_id > p.available_min_id
+                   AND post.expires_at > sqlite_now_unix_micros()
+                 ORDER BY post.local_id DESC LIMIT 1
+             ) END AS local_id
          ) AS candidate
      )
  )
