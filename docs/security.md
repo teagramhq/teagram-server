@@ -392,6 +392,39 @@ but do not remove their terms from the FTS index; those terms remain until the
 source row is physically deleted or its indexed text is replaced. Database
 and backup retention still apply after deletion.
 
+# Threat model: private message content in SQLite
+
+## Assets and boundaries
+
+SQLite message writes persist message text and serialized entities in
+`messages` and `channel_messages`, alongside owner or channel, peer, sender,
+and message identifiers. Private chats have a copy per owner, so a body can be
+present in two rows. Entity data can also reveal mentions and referenced
+objects. Normal chat messages are not end-to-end encrypted: the server handles
+their readable content. Secret-chat payloads remain client-encrypted.
+
+The Adiantum VFS encrypts the SQLite database with the store's configured
+32-byte master key. `Store.Open` also uses that key to encrypt auth-key values.
+The database is shared across owners and SQLite has no per-owner grants;
+application handlers and queries enforce ownership and channel visibility.
+The message-write queries run inside the authenticated send path, which builds
+the owner-specific rows. The write query itself is not an authorization
+boundary.
+
+## Abuse cases and controls
+
+| Abuse case | Control and remaining risk |
+|---|---|
+| Someone obtains a copy of the SQLite database | Adiantum protects database content while the key is unavailable. A reader who also obtains the key can decrypt message text, entities, and auth-key values. Restrict access to the key and database copies to trusted operators. |
+| A caller reads or writes another owner's message | Ownership is enforced in application code, not by SQLite grants. The authenticated send path selects the owner rows, and read paths apply their authorization and visibility checks. A query or handler defect could cross that boundary. |
+| A privileged operator or compromised process reads live data | The running service has the key and handles normal message text in readable form. At-rest encryption does not protect data from that process or an operator with both database and key access. |
+| Deleted content remains available | This path keeps existing message retention behavior: soft-deleted source rows may retain their body, and deletion does not remove copies already in backups. See the [private message-search postings model](#threat-model-private-message-search-postings) for source-row and backup retention details. |
+
+This change adds no separate message lifetime, per-owner database role, or
+message-content encryption scheme. Protect the database, its backups, the
+configured key, and the running service as parts of the same sensitive data
+boundary.
+
 # Threat model: WebSocket failure diagnostics
 
 ## Assets and boundaries
