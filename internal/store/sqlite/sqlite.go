@@ -906,6 +906,9 @@ func (tx *Tx) Rollback() error {
 	}
 	tx.contextMu.Lock()
 	err := tx.backend.Rollback()
+	if tx.recordError != nil {
+		tx.recordError(err)
+	}
 	tx.contextMu.Unlock()
 	tx.finish(nil)
 	return err

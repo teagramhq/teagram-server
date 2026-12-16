@@ -2634,6 +2634,39 @@ func TestContextRollbackErrorSurvivesConcurrentFinish(t *testing.T) {
 	}
 }
 
+func TestExplicitRollbackFailureIsReportedByDBClose(t *testing.T) {
+	rollbackErr := errors.New("driver rollback failed")
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	close(releaseRollback)
+	pool := sql.OpenDB(&failingRollbackConnector{
+		rollbackStarted: rollbackStarted,
+		releaseRollback: releaseRollback,
+		rollbackErr:     rollbackErr,
+	})
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close test pool: %v", err)
+		}
+	})
+	sqlTx, err := pool.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{writer: pool, reader: pool}
+	tx := &Tx{backend: &sqlTxBackend{tx: sqlTx}, ctx: context.Background(), recordError: db.recordResourceError}
+
+	_ = tx.Rollback() //nolint:errcheck // The caller under test discards this error.
+	select {
+	case <-rollbackStarted:
+	default:
+		t.Fatal("explicit rollback did not reach the driver")
+	}
+	if err := db.Close(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("DB.Close() error = %v, want the ignored rollback error %v", err, rollbackErr)
+	}
+}
+
 func TestCanceledCommitRecordsOwnedRollbackErrorBeforeUnlock(t *testing.T) {
 	rollbackErr := errors.New("driver rollback failed")
 	rollbackStarted := make(chan struct{})
