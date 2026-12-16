@@ -61,7 +61,7 @@ func messageDeletePendingFixture(t *testing.T, ownerID int64) messageDeleteRecei
 	}
 }
 
-func messageDeleteReceiptOwner(t *testing.T, ctx context.Context, conn *pgx.Conn, phone string) int64 {
+func messageDeleteReceiptOwner(t *testing.T, ctx context.Context, conn db.DBTX, phone string) int64 {
 	t.Helper()
 	var id int64
 	if err := conn.QueryRow(ctx, `INSERT INTO users (phone) VALUES ($1) RETURNING id`, phone).Scan(&id); err != nil {
@@ -644,14 +644,19 @@ func TestMessageDeleteReceiptQueriesPreserveResultAndOwnerIsolation(t *testing.T
 }
 
 func TestMessageDeleteReceiptNoChangeUsesDatabaseAnchorAndOriginalCount(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
-	conn := profilePhotoConn(t, ctx)
+	s := open(t)
+	conn := store.StoreDBTXForTest(s)
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE server_administration SET election_closed = true WHERE singleton_id = 1`); err != nil {
+		t.Fatalf("close server administrator election: %v", err)
+	}
 	owner := messageDeleteReceiptOwner(t, ctx, conn, "+15551795011")
-	q := db.New(conn)
-	if _, err := conn.Exec(ctx, `SET TIME ZONE 'Europe/Paris'`); err != nil {
-		t.Fatalf("set fixture timezone: %v", err)
+	q := store.QueriesForTest(s)
+	if !store.StoreIsSQLiteForTest(s) {
+		if err := store.ExecStoreSQLForTest(ctx, s, `SET TIME ZONE 'Europe/Paris'`); err != nil {
+			t.Fatalf("set fixture timezone: %v", err)
+		}
 	}
 	var before, after time.Time
 	if err := conn.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&before); err != nil {
@@ -688,7 +693,13 @@ func TestMessageDeleteReceiptNoChangeUsesDatabaseAnchorAndOriginalCount(t *testi
 		t.Fatalf("no-change raw count/inventory deadline = %+v, err %v", group, err)
 	}
 	_, err = q.InsertMessageDeleteNoChangeReceipt(ctx, params)
-	messageDeleteReceiptWantSQLState(t, err, "23505")
+	if store.StoreIsSQLiteForTest(s) {
+		if err == nil {
+			t.Fatal("duplicate no-change identity was accepted")
+		}
+	} else {
+		messageDeleteReceiptWantSQLState(t, err, "23505")
+	}
 	got, err := q.MessageDeleteReceiptByOwnerIdentity(ctx, db.MessageDeleteReceiptByOwnerIdentityParams{
 		OwnerID: owner, AuthKeyID: params.AuthKeyID, SessionID: params.SessionID, MsgID: params.MsgID,
 	})

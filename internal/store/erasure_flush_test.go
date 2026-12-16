@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
@@ -48,7 +49,7 @@ type erasureFlushProof struct {
 	arrivalSeq int64
 }
 
-func erasureFlushOutbox(t *testing.T, ctx context.Context, q *db.Queries, epoch int64, n int64) erasureFlushStream {
+func erasureFlushOutbox(t *testing.T, ctx context.Context, q store.Querier, epoch int64, n int64) erasureFlushStream {
 	t.Helper()
 	stream := erasureLedgerStream(t)
 	s := erasureFlushStream{epoch: epoch, stream: stream[:]}
@@ -79,25 +80,25 @@ func erasureFlushHolder(t *testing.T) []byte {
 	return key[:]
 }
 
-func erasureFlushGrant(ctx context.Context, q *db.Queries, s erasureFlushStream, holder []byte, position int64) (int64, error) {
+func erasureFlushGrant(ctx context.Context, q store.Querier, s erasureFlushStream, holder []byte, position int64) (int64, error) {
 	return q.GrantErasureFlushClaim(ctx, db.GrantErasureFlushClaimParams{
 		Holder: holder, Epoch: s.epoch, StreamID: s.stream, Position: position,
 	})
 }
 
-func erasureFlushAdvance(ctx context.Context, q *db.Queries, s erasureFlushStream, holder []byte, generation, position int64) (int64, error) {
+func erasureFlushAdvance(ctx context.Context, q store.Querier, s erasureFlushStream, holder []byte, generation, position int64) (int64, error) {
 	return q.AdvanceErasureFlushClaim(ctx, db.AdvanceErasureFlushClaimParams{
 		Epoch: s.epoch, StreamID: s.stream, Holder: holder, Generation: generation, Position: position,
 	})
 }
 
-func erasureFlushTakeOver(ctx context.Context, q *db.Queries, s erasureFlushStream, holder []byte, generation int64) (db.TakeOverErasureFlushClaimRow, error) {
+func erasureFlushTakeOver(ctx context.Context, q store.Querier, s erasureFlushStream, holder []byte, generation int64) (db.TakeOverErasureFlushClaimRow, error) {
 	return q.TakeOverErasureFlushClaim(ctx, db.TakeOverErasureFlushClaimParams{
 		Holder: holder, Epoch: s.epoch, StreamID: s.stream, Generation: generation,
 	})
 }
 
-func erasureFlushConfirm(ctx context.Context, q *db.Queries, s erasureFlushStream, seq, generation int64, proof erasureFlushProof) (int64, error) {
+func erasureFlushConfirm(ctx context.Context, q store.Querier, s erasureFlushStream, seq, generation int64, proof erasureFlushProof) (int64, error) {
 	return q.ConfirmErasureFlushPosition(ctx, db.ConfirmErasureFlushPositionParams{
 		Checksum:     proof.checksum,
 		ArrivalSeq:   proof.arrivalSeq,
@@ -110,7 +111,7 @@ func erasureFlushConfirm(ctx context.Context, q *db.Queries, s erasureFlushStrea
 	})
 }
 
-func erasureFlushMustGrant(t *testing.T, ctx context.Context, q *db.Queries, s erasureFlushStream, holder []byte, position int64) int64 {
+func erasureFlushMustGrant(t *testing.T, ctx context.Context, q store.Querier, s erasureFlushStream, holder []byte, position int64) int64 {
 	t.Helper()
 	generation, err := erasureFlushGrant(ctx, q, s, holder, position)
 	if err != nil {
@@ -119,7 +120,7 @@ func erasureFlushMustGrant(t *testing.T, ctx context.Context, q *db.Queries, s e
 	return generation
 }
 
-func erasureFlushMustAdvance(t *testing.T, ctx context.Context, q *db.Queries, s erasureFlushStream, holder []byte, generation, position int64) int64 {
+func erasureFlushMustAdvance(t *testing.T, ctx context.Context, q store.Querier, s erasureFlushStream, holder []byte, generation, position int64) int64 {
 	t.Helper()
 	next, err := erasureFlushAdvance(ctx, q, s, holder, generation, position)
 	if err != nil {
@@ -131,7 +132,7 @@ func erasureFlushMustAdvance(t *testing.T, ctx context.Context, q *db.Queries, s
 	return next
 }
 
-func erasureFlushWantConfirm(t *testing.T, ctx context.Context, q *db.Queries, s erasureFlushStream, seq, generation int64, proof erasureFlushProof, want int64) {
+func erasureFlushWantConfirm(t *testing.T, ctx context.Context, q store.Querier, s erasureFlushStream, seq, generation int64, proof erasureFlushProof, want int64) {
 	t.Helper()
 	got, err := erasureFlushConfirm(ctx, q, s, seq, generation, proof)
 	if err != nil {
@@ -149,7 +150,7 @@ func erasureFlushWantNoRow(t *testing.T, what string, err error) {
 	}
 }
 
-func erasureFlushConfirmations(t *testing.T, ctx context.Context, q *db.Queries, s erasureFlushStream) []db.ErasureFlushConfirmation {
+func erasureFlushConfirmations(t *testing.T, ctx context.Context, q store.Querier, s erasureFlushStream) []db.ErasureFlushConfirmation {
 	t.Helper()
 	rows, err := q.ErasureFlushStreamConfirmations(ctx, db.ErasureFlushStreamConfirmationsParams{Epoch: s.epoch, StreamID: s.stream})
 	if err != nil {
@@ -160,7 +161,7 @@ func erasureFlushConfirmations(t *testing.T, ctx context.Context, q *db.Queries,
 
 // erasureFlushWantStored asserts the stream's confirmations are exactly proofs,
 // keyed by seq.
-func erasureFlushWantStored(t *testing.T, ctx context.Context, q *db.Queries, s erasureFlushStream, proofs map[int64]erasureFlushProof) {
+func erasureFlushWantStored(t *testing.T, ctx context.Context, q store.Querier, s erasureFlushStream, proofs map[int64]erasureFlushProof) {
 	t.Helper()
 	rows := erasureFlushConfirmations(t, ctx, q, s)
 	if len(rows) != len(proofs) {

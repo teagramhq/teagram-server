@@ -195,7 +195,6 @@ func TestAuthorizationTTLSettingsAreOwnerScopedAndRefreshCaller(t *testing.T) {
 }
 
 func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key sweep plans, locks, or raw fixtures")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
@@ -241,24 +240,22 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 	if err := settings.SetAuthorizationTTL(ctx, owner.ID, callerKey, 7); err != nil {
 		t.Fatalf("set owner TTL: %v", err)
 	}
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect to age auth keys: %v", err)
+	pool := store.StoreDBTXForTest(s)
+	var databaseNow time.Time
+	if err := pool.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&databaseNow); err != nil {
+		t.Fatalf("read auth-key fixture clock: %v", err)
 	}
-	t.Cleanup(func() {
-		if err := conn.Close(context.Background()); err != nil {
-			t.Errorf("close test connection: %v", err)
-		}
-	})
 	for _, keyID := range []int64{idleKey, idleKey2, idleKey3, foreignKey, pendingKey, provisionalKey} {
-		if _, err := conn.Exec(ctx, `UPDATE auth_keys SET last_seen_at = now() - interval '8 days' WHERE id = $1`, keyID); err != nil {
+		if err := store.ExecStoreSQLForTest(ctx, s,
+			`UPDATE auth_keys SET last_seen_at = $1 WHERE id = $2`, databaseNow.Add(-8*24*time.Hour), keyID); err != nil {
 			t.Fatalf("age auth key %d: %v", keyID, err)
 		}
 	}
-	if _, err := conn.Exec(ctx, `UPDATE auth_keys SET last_seen_at = now() - interval '6 days 23 hours' WHERE id = $1`, recentKey); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`UPDATE auth_keys SET last_seen_at = $1 WHERE id = $2`, databaseNow.Add(-6*24*time.Hour-23*time.Hour), recentKey); err != nil {
 		t.Fatalf("age recent auth key: %v", err)
 	}
-	if _, err := conn.Exec(ctx, `UPDATE users SET authorization_ttl_days = 7 WHERE id = $1`, provisional.ID); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE users SET authorization_ttl_days = 7 WHERE id = $1`, provisional.ID); err != nil {
 		t.Fatalf("set provisional TTL fixture: %v", err)
 	}
 
@@ -289,7 +286,7 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 	requireAuthKey(t, ctx, s, pendingKey, true, 0, owner.ID)
 	requireAuthKey(t, ctx, s, provisionalKey, true, provisional.ID, 0)
 	var accountCount int
-	if err := conn.QueryRow(ctx, `SELECT count(*) FROM users WHERE id = $1`, owner.ID).Scan(&accountCount); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE id = $1`, owner.ID).Scan(&accountCount); err != nil {
 		t.Fatalf("read owner after sweep: %v", err)
 	}
 	if accountCount != 1 {

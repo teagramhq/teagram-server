@@ -7,7 +7,74 @@ package dbsqlite
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const extendMessageDeleteReceiptRetention = `-- name: ExtendMessageDeleteReceiptRetention :one
+WITH requested AS MATERIALIZED (
+    SELECT stored.state, stored.retain_until,
+           ?1 AS inventory_outcome,
+           CASE
+               WHEN ?1 = 'known'
+                    AND stored.state IN ('confirmed', 'local_no_change')
+               THEN COALESCE(stored.confirmed_at, stored.local_completed_at)
+                    + max(97, ?2) * 86400000000
+           END AS requested_until
+    FROM message_delete_receipts AS stored
+    WHERE stored.owner_id = ?3
+      AND stored.auth_key_id = ?4
+      AND stored.session_id = ?5
+      AND stored.msg_id = ?6
+)
+SELECT CASE
+           WHEN requested.inventory_outcome = 'unknown' THEN 'refused_unknown'
+           WHEN requested.inventory_outcome = 'conflicting' THEN 'refused_conflicting'
+           WHEN requested.state = 'pending' THEN 'pending'
+           WHEN requested.requested_until > requested.retain_until THEN 'extended'
+           ELSE 'unchanged'
+       END AS outcome,
+       requested.state,
+       CASE
+           WHEN requested.requested_until > requested.retain_until THEN requested.requested_until
+           ELSE requested.retain_until
+       END AS retain_until
+FROM requested;
+`
+
+type ExtendMessageDeleteReceiptRetentionParams struct {
+	InventoryOutcome string
+	InventoryDays    int32
+	OwnerID          int64
+	AuthKeyID        []byte
+	SessionID        int64
+	MsgID            int64
+}
+
+type ExtendMessageDeleteReceiptRetentionRow struct {
+	Outcome     string
+	State       string
+	RetainUntil pgtype.Timestamptz
+}
+
+// Only known inventory can extend a terminal deadline. Retention uses elapsed
+// 24-hour days, independent of the database session timezone and DST. The UPDATE predicate
+// compares against the stored row, so a shorter/equal request never rewrites
+// it and concurrent extensions cannot shorten an already-extended deadline.
+// Test-only inert helper; no runtime caller.
+func (q *Queries) ExtendMessageDeleteReceiptRetention(ctx context.Context, arg ExtendMessageDeleteReceiptRetentionParams) (ExtendMessageDeleteReceiptRetentionRow, error) {
+	row := q.db.QueryRowContext(ctx, extendMessageDeleteReceiptRetention,
+		arg.InventoryOutcome,
+		arg.InventoryDays,
+		arg.OwnerID,
+		arg.AuthKeyID,
+		arg.SessionID,
+		arg.MsgID,
+	)
+	var i ExtendMessageDeleteReceiptRetentionRow
+	err := row.Scan(&i.Outcome, &i.State, &i.RetainUntil)
+	return i, err
+}
 
 const incrementMessageDeleteCapacityRefusal = `-- name: IncrementMessageDeleteCapacityRefusal :one
 INSERT INTO message_delete_capacity_refusals (owner_id, total)
@@ -32,6 +99,80 @@ func (q *Queries) IncrementMessageDeleteCapacityRefusal(ctx context.Context, own
 	var total int64
 	err := row.Scan(&total)
 	return total, err
+}
+
+const insertMessageDeleteNoChangeReceipt = `-- name: InsertMessageDeleteNoChangeReceipt :one
+WITH clock AS MATERIALIZED (
+    SELECT COALESCE(?13, sqlite_now_unix_micros()) AS at
+)
+INSERT INTO message_delete_receipts (
+    owner_id, auth_key_id, session_id, msg_id, method, id_space, revoke, target_ids,
+    pts, pts_count, receipt_key, state, local_completed_at, retain_until
+)
+SELECT ?1, ?2, ?3, ?4,
+       ?5, ?6, ?7, ?8,
+       ?9, ?10, ?11, 'local_no_change',
+       clock.at,
+       sqlite_greatest(clock.at + 8380800000000, ?12)
+FROM clock
+RETURNING *;
+`
+
+type InsertMessageDeleteNoChangeReceiptParams struct {
+	OwnerID     int64
+	AuthKeyID   []byte
+	SessionID   int64
+	MsgID       int64
+	Method      string
+	IDSpace     string
+	Revoke      bool
+	TargetIds   []int32
+	Pts         int32
+	PtsCount    int32
+	ReceiptKey  []byte
+	RetainUntil pgtype.Timestamptz
+}
+
+// Local completion is assigned once by the database in the inserting statement.
+// A supplied later inventory deadline is retained; NULL uses the 97-day floor.
+func (q *Queries) InsertMessageDeleteNoChangeReceipt(ctx context.Context, arg InsertMessageDeleteNoChangeReceiptParams) (MessageDeleteReceipt, error) {
+	row := q.db.QueryRowContext(ctx, insertMessageDeleteNoChangeReceipt,
+		arg.OwnerID,
+		arg.AuthKeyID,
+		arg.SessionID,
+		arg.MsgID,
+		arg.Method,
+		arg.IDSpace,
+		arg.Revoke,
+		arg.TargetIds,
+		arg.Pts,
+		arg.PtsCount,
+		arg.ReceiptKey,
+		arg.RetainUntil,
+	)
+	var i MessageDeleteReceipt
+	err := row.Scan(
+		&i.OwnerID,
+		&i.AuthKeyID,
+		&i.SessionID,
+		&i.MsgID,
+		&i.Method,
+		&i.IDSpace,
+		&i.Revoke,
+		&i.TargetIds,
+		&i.Pts,
+		&i.PtsCount,
+		&i.ReceiptKey,
+		&i.State,
+		&i.OperationKey,
+		&i.Epoch,
+		&i.StreamID,
+		&i.Position,
+		&i.ConfirmedAt,
+		&i.LocalCompletedAt,
+		&i.RetainUntil,
+	)
+	return i, err
 }
 
 const insertMessageDeletePendingReceipt = `

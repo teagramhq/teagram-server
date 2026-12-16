@@ -222,7 +222,7 @@ func erasureLedgerKind(kind erasureledger.Kind) int16 {
 
 // erasureLedgerCounts reads the three table totals through the generated access,
 // which is what every emptiness claim below rests on.
-func erasureLedgerCounts(t *testing.T, ctx context.Context, q *db.Queries) (outbox, markers, completions, streamCounters int64) {
+func erasureLedgerCounts(t *testing.T, ctx context.Context, q store.Querier) (outbox, markers, completions, streamCounters int64) {
 	t.Helper()
 	outbox, err := q.ErasureOutboxTotal(ctx)
 	if err != nil {

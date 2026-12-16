@@ -4,6 +4,7 @@ package sqlite
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"embed"
 	"encoding/base64"
@@ -1243,6 +1244,7 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		{"sqlite_blob_from_base64", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobFromBase64},
 		{"sqlite_greatest", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteGreatest},
 		{"sqlite_least", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteLeast},
+		{"sqlite_sha256", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteSHA256},
 		{"sqlite_unicode_lower", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnicodeLower},
 		{"sqlite_fts5_query", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteFTS5Query},
 		{"sqlite_search_terms_json", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteSearchTermsJSON},
@@ -1257,6 +1259,15 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		}
 	}
 	return nil
+}
+
+func sqliteSHA256(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if len(args) == 0 || args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	sum := sha256.Sum256(args[0].Blob(nil))
+	ctx.ResultBlob(sum[:])
 }
 
 func sqliteMessageHasURL(ctx sqlite3.Context, args ...sqlite3.Value) {

@@ -1,0 +1,294 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store/db"
+)
+
+func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "retention-queries.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	checks := []struct {
+		name string
+		run  func() error
+	}{
+		{
+			name: "InsertSavedGIF",
+			run: func() error {
+				_, err := s.q.InsertSavedGIF(ctx, db.InsertSavedGIFParams{})
+				return err
+			},
+		},
+		{
+			name: "ConfirmErasureFlushPosition",
+			run: func() error {
+				_, err := s.q.ConfirmErasureFlushPosition(ctx, db.ConfirmErasureFlushPositionParams{})
+				return err
+			},
+		},
+		{
+			name: "InsertMessageDeleteNoChangeReceipt",
+			run: func() error {
+				_, err := s.q.InsertMessageDeleteNoChangeReceipt(ctx, db.InsertMessageDeleteNoChangeReceiptParams{})
+				return err
+			},
+		},
+		{
+			name: "ExtendMessageDeleteReceiptRetention",
+			run: func() error {
+				_, err := s.q.ExtendMessageDeleteReceiptRetention(ctx, db.ExtendMessageDeleteReceiptRetentionParams{})
+				return err
+			},
+		},
+		{
+			name: "SweepExpiredAuthorizationBatch",
+			run: func() error {
+				_, err := s.q.SweepExpiredAuthorizationBatch(ctx, 1)
+				return err
+			},
+		},
+		{
+			name: "SweepNeverBoundAuthKeyBatch",
+			run: func() error {
+				_, err := s.q.SweepNeverBoundAuthKeyBatch(ctx, db.SweepNeverBoundAuthKeyBatchParams{Batch: 1})
+				return err
+			},
+		},
+	}
+	for _, check := range checks {
+		t.Run(check.name, func(t *testing.T) {
+			if err := check.run(); errors.Is(err, ErrQueryNotPorted) {
+				t.Fatalf("query remains unavailable in SQLite mode: %v", err)
+			}
+		})
+	}
+}
+
+func TestSQLiteInsertSavedGIFUsesStrictExpiryCutoff(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "saved-gif-cutoff.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	uploader, err := s.CreateUser(ctx, "+15550001101")
+	if err != nil {
+		t.Fatalf("create uploader: %v", err)
+	}
+	viewer, err := s.CreateUser(ctx, "+15550001102")
+	if err != nil {
+		t.Fatalf("create viewer: %v", err)
+	}
+	file, err := s.AllocateFile(ctx, uploader.ID, 17, "video/mp4", "cutoff.mp4", 1<<30)
+	if err != nil {
+		t.Fatalf("allocate file: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE files SET subtype_rights = ?1 WHERE id = ?2`, `["send_gifs"]`, file.ID); err != nil {
+		t.Fatalf("set GIF rights: %v", err)
+	}
+	if err := s.MarkFileStored(ctx, file.ID); err != nil {
+		t.Fatalf("mark file stored: %v", err)
+	}
+	message, _, _, duplicate, err := s.SendMessage(ctx, uploader.ID, viewer.ID, "gif", 1101, file.ID, 0)
+	if err != nil {
+		t.Fatalf("send GIF source message: %v", err)
+	}
+	if duplicate {
+		t.Fatal("send GIF fixture unexpectedly reused a message")
+	}
+	messageID := message.PeerLocalID
+	if messageID == 0 {
+		t.Fatalf("source message has no viewer copy: %+v", message)
+	}
+	queries, ok := s.q.(*sqliteRetentionQuerier)
+	if !ok {
+		t.Fatalf("SQLite retention querier has type %T", s.q)
+	}
+	at := time.Now().UTC().Truncate(time.Microsecond).UnixMicro()
+	for _, tc := range []struct {
+		name     string
+		delta    int64
+		wantRows int64
+	}{
+		{name: "one microsecond before", delta: -1},
+		{name: "at equality", delta: 0},
+		{name: "one microsecond after", delta: 1, wantRows: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := s.pool.Exec(ctx, `DELETE FROM saved_gifs WHERE owner_id = ?1 AND file_id = ?2`, viewer.ID, file.ID); err != nil {
+				t.Fatalf("clear saved GIF fixture: %v", err)
+			}
+			if _, err := s.pool.Exec(ctx,
+				`UPDATE messages SET expires_at = ?1 WHERE owner_id = ?2 AND local_id = ?3`,
+				at+tc.delta, viewer.ID, messageID,
+			); err != nil {
+				t.Fatalf("set message expiry: %v", err)
+			}
+			rows, err := queries.insertSavedGIFAt(ctx, db.InsertSavedGIFParams{
+				OwnerID: viewer.ID, ID: file.ID, AccessHash: file.AccessHash,
+			}, &at)
+			if err != nil {
+				t.Fatalf("insert saved GIF: %v", err)
+			}
+			if rows != tc.wantRows {
+				t.Fatalf("inserted rows = %d, want %d", rows, tc.wantRows)
+			}
+			if tc.wantRows == 0 {
+				return
+			}
+			var firstSavedAt int64
+			if err := s.pool.QueryRow(ctx,
+				`SELECT saved_at FROM saved_gifs WHERE owner_id = ?1 AND file_id = ?2`, viewer.ID, file.ID,
+			).Scan(&firstSavedAt); err != nil {
+				t.Fatalf("read first saved time: %v", err)
+			}
+			if firstSavedAt != at {
+				t.Fatalf("first saved time = %d, want sampled clock %d", firstSavedAt, at)
+			}
+			rows, err = queries.insertSavedGIFAt(ctx, db.InsertSavedGIFParams{
+				OwnerID: viewer.ID, ID: file.ID, AccessHash: file.AccessHash,
+			}, &at)
+			if err != nil || rows != 1 {
+				t.Fatalf("resave rows = %d, err=%v; want one row", rows, err)
+			}
+			var resavedAt int64
+			if err := s.pool.QueryRow(ctx,
+				`SELECT saved_at FROM saved_gifs WHERE owner_id = ?1 AND file_id = ?2`, viewer.ID, file.ID,
+			).Scan(&resavedAt); err != nil {
+				t.Fatalf("read resaved time: %v", err)
+			}
+			if resavedAt != firstSavedAt+1 {
+				t.Fatalf("resaved time = %d, want %d", resavedAt, firstSavedAt+1)
+			}
+		})
+	}
+}
+
+func TestSQLiteAuthorizationSweepsUseStrictCutoffsAndPendingExpiry(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "authorization-cutoffs.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	owner, err := s.CreateUser(ctx, "+15550001201")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE users SET authorization_ttl_days = 7 WHERE id = ?1`, owner.ID); err != nil {
+		t.Fatalf("set authorization TTL: %v", err)
+	}
+	at := time.Now().UTC().Truncate(time.Microsecond).UnixMicro()
+	ttl := int64(7 * 24 * time.Hour / time.Microsecond)
+	expiredIDs := []int64{0x660101, 0x660102, 0x660103}
+	for _, id := range expiredIDs {
+		if err := s.SaveAuthKey(ctx, id, []byte("cutoff auth key")); err != nil {
+			t.Fatalf("save auth key %d: %v", id, err)
+		}
+		if err := s.BindAuthKeyUser(ctx, id, owner.ID); err != nil {
+			t.Fatalf("bind auth key %d: %v", id, err)
+		}
+	}
+	for i, delta := range []int64{-1, 0, 1} {
+		if _, err := s.pool.Exec(ctx,
+			`UPDATE auth_keys SET last_seen_at = ?1 WHERE id = ?2`,
+			at-ttl+delta, expiredIDs[i],
+		); err != nil {
+			t.Fatalf("set auth-key cutoff fixture %d: %v", i, err)
+		}
+	}
+	queries, ok := s.q.(*sqliteRetentionQuerier)
+	if !ok {
+		t.Fatalf("SQLite retention querier has type %T", s.q)
+	}
+	revoked, err := queries.sweepExpiredAuthorizationBatchAt(ctx, 10, &at)
+	if err != nil {
+		t.Fatalf("sweep expired authorizations: %v", err)
+	}
+	if len(revoked) != 1 || revoked[0].ID != expiredIDs[0] || revoked[0].UserID == nil || *revoked[0].UserID != owner.ID {
+		t.Fatalf("revoked keys = %+v, want only the key one microsecond past the strict cutoff", revoked)
+	}
+
+	const (
+		idleWindow      = int64(time.Hour / time.Microsecond)
+		maxAge          = int64(3 * time.Hour / time.Microsecond)
+		pendingLifetime = int64(30 * time.Minute / time.Microsecond)
+	)
+	neverBound := []struct {
+		id      int64
+		seen    int64
+		created int64
+		pending int64
+	}{
+		{id: 0x660201, seen: at - idleWindow - 1, created: at},
+		{id: 0x660202, seen: at - idleWindow, created: at},
+		{id: 0x660203, seen: at - idleWindow + 1, created: at},
+		{id: 0x660204, seen: at, created: at - maxAge - 1},
+		{id: 0x660205, seen: at, created: at - maxAge},
+		{id: 0x660206, seen: at, created: at - maxAge + 1},
+		{id: 0x660207, seen: at - idleWindow - 1, created: at, pending: at - pendingLifetime + 1},
+		{id: 0x660208, seen: at - idleWindow - 1, created: at, pending: at - pendingLifetime},
+		{id: 0x660209, seen: at - idleWindow - 1, created: at, pending: at - pendingLifetime - 1},
+	}
+	for _, fixture := range neverBound {
+		if err := s.SaveAuthKey(ctx, fixture.id, []byte("never-bound cutoff key")); err != nil {
+			t.Fatalf("save never-bound key %d: %v", fixture.id, err)
+		}
+		if fixture.pending == 0 {
+			if _, err := s.pool.Exec(ctx,
+				`UPDATE auth_keys SET last_seen_at = ?1, created_at = ?2 WHERE id = ?3`,
+				fixture.seen, fixture.created, fixture.id,
+			); err != nil {
+				t.Fatalf("set never-bound key %d timestamps: %v", fixture.id, err)
+			}
+		} else if _, err := s.pool.Exec(ctx,
+			`UPDATE auth_keys SET last_seen_at = ?1, created_at = ?2, pending_user_id = ?3, pending_started_at = ?4 WHERE id = ?5`,
+			fixture.seen, fixture.created, owner.ID, fixture.pending, fixture.id,
+		); err != nil {
+			t.Fatalf("set pending key %d timestamps: %v", fixture.id, err)
+		}
+	}
+	deleted, err := queries.sweepNeverBoundAuthKeyBatchAt(ctx, db.SweepNeverBoundAuthKeyBatchParams{
+		IdleWindowMicros: idleWindow, MaxAgeMicros: maxAge,
+		PendingLifetimeMicros: pendingLifetime, Batch: 9,
+	}, &at)
+	if err != nil {
+		t.Fatalf("sweep never-bound keys: %v", err)
+	}
+	if deleted != 4 {
+		t.Fatalf("deleted never-bound keys = %d, want 4 across both cutoffs and pending expiry", deleted)
+	}
+	for _, fixture := range neverBound {
+		var exists int64
+		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM auth_keys WHERE id = ?1`, fixture.id).Scan(&exists); err != nil {
+			t.Fatalf("check never-bound key %d: %v", fixture.id, err)
+		}
+		wantExists := fixture.id == 0x660202 || fixture.id == 0x660203 || fixture.id == 0x660205 || fixture.id == 0x660206 || fixture.id == 0x660207
+		if (exists != 0) != wantExists {
+			t.Errorf("never-bound key %d exists = %v, want %v", fixture.id, exists != 0, wantExists)
+		}
+	}
+}

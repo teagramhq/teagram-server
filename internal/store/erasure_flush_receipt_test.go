@@ -3,27 +3,42 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
 // The receipt snapshots include every column, so accidental changes to saved
 // results, identity or local_no_change rows are visible as well as state changes.
-func erasureFlushReceiptSnapshot(t *testing.T, ctx context.Context, conn db.DBTX, f messageDeleteReceiptFixture) []byte {
+func erasureFlushReceiptSnapshot(t *testing.T, ctx context.Context, q store.Querier, f messageDeleteReceiptFixture) []byte {
 	t.Helper()
-	var row []byte
-	if err := conn.QueryRow(ctx, `SELECT row_to_json(r)::text FROM message_delete_receipts AS r
-		WHERE owner_id=$1 AND auth_key_id=$2 AND session_id=$3 AND msg_id=$4`,
-		f.ownerID, f.authKeyID, f.sessionID, f.msgID).Scan(&row); err != nil {
-		t.Fatalf("snapshot receipt: %v", err)
+	row, err := q.MessageDeleteReceiptByOwnerIdentity(ctx, messageDeleteIdentity(f))
+	if err != nil {
+		t.Fatalf("read receipt snapshot: %v", err)
 	}
-	return row
+	encoded, err := json.Marshal(map[string]any{
+		"owner_id": row.OwnerID, "auth_key_id": row.AuthKeyID,
+		"session_id": row.SessionID, "msg_id": row.MsgID,
+		"method": row.Method, "id_space": row.IDSpace,
+		"revoke": row.Revoke, "target_ids": row.TargetIds,
+		"pts": row.Pts, "pts_count": row.PtsCount,
+		"receipt_key": row.ReceiptKey, "state": row.State,
+		"operation_key": row.OperationKey, "epoch": row.Epoch,
+		"stream_id": row.StreamID, "position": row.Position,
+		"confirmed_at": row.ConfirmedAt, "local_completed_at": row.LocalCompletedAt,
+		"retain_until": row.RetainUntil,
+	})
+	if err != nil {
+		t.Fatalf("encode receipt snapshot: %v", err)
+	}
+	return encoded
 }
 
 func erasureFlushReceiptFixture(t *testing.T, owner int64, s erasureFlushStream) messageDeleteReceiptFixture {
@@ -35,20 +50,23 @@ func erasureFlushReceiptFixture(t *testing.T, owner int64, s erasureFlushStream)
 }
 
 func TestErasureFlushConfirmsOnlyMatchingPendingReceipt(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
-	conn := profilePhotoConn(t, ctx)
-	q := db.New(conn)
-	s := erasureFlushOutbox(t, ctx, q, 1, 1)
+	storeDB := open(t)
+	conn := store.StoreDBTXForTest(storeDB)
+	if err := store.ExecStoreSQLForTest(ctx, storeDB, `UPDATE server_administration SET election_closed = true WHERE singleton_id = 1`); err != nil {
+		t.Fatalf("close server administrator election: %v", err)
+	}
+	q := store.QueriesForTest(storeDB)
+	outbox := erasureFlushOutbox(t, ctx, q, 1, 1)
 	owner := messageDeleteReceiptOwner(t, ctx, conn, "+15551861001")
-	f := erasureFlushReceiptFixture(t, owner, s)
+	f := erasureFlushReceiptFixture(t, owner, outbox)
 	if err := messageDeleteReceiptRawInsert(ctx, conn, f); err != nil {
 		t.Fatal(err)
 	}
 	untouched := make([]messageDeleteReceiptFixture, 0, 5)
 	for i, field := range []string{"key", "epoch", "stream", "position", "local_no_change"} {
-		other := erasureFlushReceiptFixture(t, owner, s)
+		other := erasureFlushReceiptFixture(t, owner, outbox)
 		other.msgID += int64(4 * (i + 1))
 		switch field {
 		case "key":
@@ -74,37 +92,43 @@ func TestErasureFlushConfirmsOnlyMatchingPendingReceipt(t *testing.T) {
 	}
 	before := make([][]byte, len(untouched))
 	for i, other := range untouched {
-		before[i] = erasureFlushReceiptSnapshot(t, ctx, conn, other)
+		before[i] = erasureFlushReceiptSnapshot(t, ctx, q, other)
 	}
-	generation := erasureFlushMustGrant(t, ctx, q, s, erasureFlushHolder(t), 1)
+	generation := erasureFlushMustGrant(t, ctx, q, outbox, erasureFlushHolder(t), 1)
 	// Use a transaction clock established before confirmation, rather than a
 	// statement clock, and verify that both persisted timestamps use that anchor.
-	tx, err := conn.Begin(ctx)
+	tx, err := store.BeginForTest(ctx, storeDB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
-		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
-			t.Error(err)
+		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("roll back erasure receipt transaction: %v", err)
 		}
 	}()
-	var anchor time.Time
-	if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&anchor); err != nil {
+	var beforeConfirmation time.Time
+	if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&beforeConfirmation); err != nil {
 		t.Fatal(err)
 	}
-	erasureFlushWantConfirm(t, ctx, db.New(tx), s, 1, generation, erasureFlushMatchingProof(s, 1, 1), 1)
-	row, err := db.New(tx).MessageDeleteReceiptByOwnerIdentity(ctx, db.MessageDeleteReceiptByOwnerIdentityParams{
+	qtx := store.QueriesForTxForTest(storeDB, tx)
+	erasureFlushWantConfirm(t, ctx, qtx, outbox, 1, generation, erasureFlushMatchingProof(outbox, 1, 1), 1)
+	row, err := qtx.MessageDeleteReceiptByOwnerIdentity(ctx, db.MessageDeleteReceiptByOwnerIdentityParams{
 		OwnerID: f.ownerID, AuthKeyID: f.authKeyID, SessionID: f.sessionID, MsgID: f.msgID,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if row.State != "confirmed" || !row.ConfirmedAt.Valid || !row.ConfirmedAt.Time.Equal(anchor) ||
-		!row.RetainUntil.Valid || row.RetainUntil.Time.Sub(row.ConfirmedAt.Time) < 97*24*time.Hour {
-		t.Fatalf("confirmation did not atomically anchor receipt retention: %+v, transaction clock %v", row, anchor)
+	var afterConfirmation time.Time
+	if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&afterConfirmation); err != nil {
+		t.Fatal(err)
+	}
+	if row.State != "confirmed" || !row.ConfirmedAt.Valid ||
+		row.ConfirmedAt.Time.Before(beforeConfirmation) || row.ConfirmedAt.Time.After(afterConfirmation) ||
+		!row.RetainUntil.Valid || row.RetainUntil.Time.Sub(row.ConfirmedAt.Time) != 97*24*time.Hour {
+		t.Fatalf("confirmation did not atomically anchor receipt retention: %+v, clock bounds %v..%v", row, beforeConfirmation, afterConfirmation)
 	}
 	for i, other := range untouched {
-		if after := erasureFlushReceiptSnapshot(t, ctx, tx, other); !bytes.Equal(after, before[i]) {
+		if after := erasureFlushReceiptSnapshot(t, ctx, qtx, other); !bytes.Equal(after, before[i]) {
 			t.Fatalf("unrelated receipt changed: before %s, after %s", before[i], after)
 		}
 	}
@@ -112,7 +136,7 @@ func TestErasureFlushConfirmsOnlyMatchingPendingReceipt(t *testing.T) {
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := erasureFlushConfirmations(t, ctx, q, s); len(got) != 0 {
+	if got := erasureFlushConfirmations(t, ctx, q, outbox); len(got) != 0 {
 		t.Fatalf("confirmation survived rollback: %+v", got)
 	}
 	var state string
@@ -122,39 +146,42 @@ func TestErasureFlushConfirmsOnlyMatchingPendingReceipt(t *testing.T) {
 }
 
 func TestErasureFlushRefusedAndRepeatedConfirmationLeaveReceiptsUnchanged(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
-	conn := profilePhotoConn(t, ctx)
-	q := db.New(conn)
-	s := erasureFlushOutbox(t, ctx, q, 1, 1)
+	storeDB := open(t)
+	conn := store.StoreDBTXForTest(storeDB)
+	if err := store.ExecStoreSQLForTest(ctx, storeDB, `UPDATE server_administration SET election_closed = true WHERE singleton_id = 1`); err != nil {
+		t.Fatalf("close server administrator election: %v", err)
+	}
+	q := store.QueriesForTest(storeDB)
+	outbox := erasureFlushOutbox(t, ctx, q, 1, 1)
 	owner := messageDeleteReceiptOwner(t, ctx, conn, "+15551861002")
-	f := erasureFlushReceiptFixture(t, owner, s)
+	f := erasureFlushReceiptFixture(t, owner, outbox)
 	if err := messageDeleteReceiptRawInsert(ctx, conn, f); err != nil {
 		t.Fatal(err)
 	}
-	generation := erasureFlushMustGrant(t, ctx, q, s, erasureFlushHolder(t), 1)
-	proof := erasureFlushMatchingProof(s, 1, 1)
-	before := erasureFlushReceiptSnapshot(t, ctx, conn, f)
-	erasureFlushWantConfirm(t, ctx, q, s, 1, generation+1, proof, 0)
-	if after := erasureFlushReceiptSnapshot(t, ctx, conn, f); !bytes.Equal(before, after) {
+	generation := erasureFlushMustGrant(t, ctx, q, outbox, erasureFlushHolder(t), 1)
+	proof := erasureFlushMatchingProof(outbox, 1, 1)
+	before := erasureFlushReceiptSnapshot(t, ctx, q, f)
+	erasureFlushWantConfirm(t, ctx, q, outbox, 1, generation+1, proof, 0)
+	if after := erasureFlushReceiptSnapshot(t, ctx, q, f); !bytes.Equal(before, after) {
 		t.Fatalf("refusal changed receipt: %s -> %s", before, after)
 	}
-	erasureFlushWantConfirm(t, ctx, q, s, 1, generation, proof, 1)
-	before = erasureFlushReceiptSnapshot(t, ctx, conn, f)
+	erasureFlushWantConfirm(t, ctx, q, outbox, 1, generation, proof, 1)
+	before = erasureFlushReceiptSnapshot(t, ctx, q, f)
 	// A late pending reference must not be updated by an already-confirmed
 	// insert. This catches coupling based on stored evidence instead of RETURNING.
-	late := erasureFlushReceiptFixture(t, owner, s)
+	late := erasureFlushReceiptFixture(t, owner, outbox)
 	late.msgID += 4
 	if err := messageDeleteReceiptRawInsert(ctx, conn, late); err != nil {
 		t.Fatal(err)
 	}
-	lateBefore := erasureFlushReceiptSnapshot(t, ctx, conn, late)
-	erasureFlushWantConfirm(t, ctx, q, s, 1, generation, proof, 0)
-	if after := erasureFlushReceiptSnapshot(t, ctx, conn, f); !bytes.Equal(before, after) {
+	lateBefore := erasureFlushReceiptSnapshot(t, ctx, q, late)
+	erasureFlushWantConfirm(t, ctx, q, outbox, 1, generation, proof, 0)
+	if after := erasureFlushReceiptSnapshot(t, ctx, q, f); !bytes.Equal(before, after) {
 		t.Fatalf("repeat changed confirmed receipt: %s -> %s", before, after)
 	}
-	if after := erasureFlushReceiptSnapshot(t, ctx, conn, late); !bytes.Equal(lateBefore, after) {
+	if after := erasureFlushReceiptSnapshot(t, ctx, q, late); !bytes.Equal(lateBefore, after) {
 		t.Fatalf("repeat changed pending receipt: %s -> %s", lateBefore, after)
 	}
 }

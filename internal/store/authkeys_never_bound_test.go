@@ -35,7 +35,6 @@ func saveNeverBoundSweepKey(t *testing.T, ctx context.Context, s *store.Store, i
 }
 
 func TestSweepNeverBoundAuthKeysUsesIdleAndMaximumAgeWithoutDeletingBoundOrPendingKeys(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks, plans, or SQLite PENDING auth-key queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -66,38 +65,39 @@ func TestSweepNeverBoundAuthKeysUsesIdleAndMaximumAgeWithoutDeletingBoundOrPendi
 	if err := s.BindAuthKeyUser(ctx, everBoundKey, owner.ID); err != nil {
 		t.Fatalf("bind retained key: %v", err)
 	}
-	if _, _, err := s.LogOutAuthKey(ctx, everBoundKey); err != nil {
-		t.Fatalf("log out retained key: %v", err)
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE auth_keys SET user_id = NULL WHERE id = $1`, everBoundKey); err != nil {
+		t.Fatalf("unbind retained previously-bound key: %v", err)
 	}
 
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect to age auth keys: %v", err)
+	pool := store.StoreDBTXForTest(s)
+	var databaseNow time.Time
+	if err := pool.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&databaseNow); err != nil {
+		t.Fatalf("read auth-key fixture clock: %v", err)
 	}
-	t.Cleanup(func() {
-		if err := conn.Close(context.Background()); err != nil {
-			t.Errorf("close test connection: %v", err)
-		}
-	})
 	for _, fixture := range []struct {
 		id         int64
-		createdAgo string
-		seenAgo    string
-		pendingAgo string
+		createdAgo time.Duration
+		seenAgo    time.Duration
+		pendingAgo time.Duration
 	}{
-		{id: idleKey, createdAgo: "26 hours", seenAgo: "25 hours"},
-		{id: livePendingKey, createdAgo: "26 hours", seenAgo: "25 hours"},
-		{id: expiredPending, createdAgo: "26 hours", seenAgo: "25 hours", pendingAgo: "2 hours"},
-		{id: everBoundKey, createdAgo: "30 days", seenAgo: "30 days"},
-		{id: maxAgeKey, createdAgo: "73 hours", seenAgo: "1 hour"},
-		{id: activeRecentKey, createdAgo: "1 hour", seenAgo: "1 minute"},
+		{id: idleKey, createdAgo: 26 * time.Hour, seenAgo: 25 * time.Hour},
+		{id: livePendingKey, createdAgo: 26 * time.Hour, seenAgo: 25 * time.Hour},
+		{id: expiredPending, createdAgo: 26 * time.Hour, seenAgo: 25 * time.Hour, pendingAgo: 2 * time.Hour},
+		{id: everBoundKey, createdAgo: 30 * 24 * time.Hour, seenAgo: 30 * 24 * time.Hour},
+		{id: maxAgeKey, createdAgo: 73 * time.Hour, seenAgo: time.Hour},
+		{id: activeRecentKey, createdAgo: time.Hour, seenAgo: time.Minute},
 	} {
-		query := `UPDATE auth_keys SET created_at = clock_timestamp() - interval '` + fixture.createdAgo + `', last_seen_at = clock_timestamp() - interval '` + fixture.seenAgo + `'`
-		if fixture.pendingAgo != "" {
-			query += `, pending_started_at = clock_timestamp() - interval '` + fixture.pendingAgo + `'`
+		query := `UPDATE auth_keys SET created_at = $1, last_seen_at = $2`
+		args := []any{databaseNow.Add(-fixture.createdAgo), databaseNow.Add(-fixture.seenAgo)}
+		if fixture.pendingAgo != 0 {
+			query += `, pending_started_at = $3`
+			args = append(args, databaseNow.Add(-fixture.pendingAgo))
+			query += ` WHERE id = $4`
+		} else {
+			query += ` WHERE id = $3`
 		}
-		query += ` WHERE id = $1`
-		if _, err := conn.Exec(ctx, query, fixture.id); err != nil {
+		args = append(args, fixture.id)
+		if err := store.ExecStoreSQLForTest(ctx, s, query, args...); err != nil {
 			t.Fatalf("age auth key fixture: %v", err)
 		}
 	}
@@ -122,7 +122,7 @@ func TestSweepNeverBoundAuthKeysUsesIdleAndMaximumAgeWithoutDeletingBoundOrPendi
 		{id: activeRecentKey, name: "recently active", exists: true},
 	} {
 		var exists bool
-		if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM auth_keys WHERE id = $1)`, fixture.id).Scan(&exists); err != nil {
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM auth_keys WHERE id = $1)`, fixture.id).Scan(&exists); err != nil {
 			t.Fatalf("check %s fixture: %v", fixture.name, err)
 		}
 		if exists != fixture.exists {
