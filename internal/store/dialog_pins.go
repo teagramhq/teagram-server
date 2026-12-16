@@ -51,7 +51,7 @@ func (s *Store) DialogPinsPeerSnapshot(ctx context.Context, ownerID int64, now t
 	var activeTx Tx
 	defer func() {
 		if activeTx != nil {
-			_ = activeTx.Rollback(ctx) //nolint:errcheck // best-effort cleanup while returning the original error
+			_ = activeTx.Rollback(context.Background()) //nolint:errcheck // cleanup must outlive a canceled request
 		}
 	}()
 	restarts := 0
