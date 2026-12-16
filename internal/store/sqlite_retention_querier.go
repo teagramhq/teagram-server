@@ -63,6 +63,16 @@ func sqliteDBTXInTransaction(dbtx DBTX) bool {
 	return false
 }
 
+func (q *sqliteRetentionQuerier) SQLiteFileIDCeiling(ctx context.Context) (int64, error) {
+	reader, ok := q.Querier.(interface {
+		SQLiteFileIDCeiling(context.Context) (int64, error)
+	})
+	if !ok {
+		return 0, errors.New("SQLite retention adapter cannot read the file id ceiling")
+	}
+	return reader.SQLiteFileIDCeiling(ctx)
+}
+
 func (q *sqliteRetentionQuerier) withWriteTx(
 	ctx context.Context,
 	fn func(context.Context, DBTX, *dbsqlite.Queries) error,

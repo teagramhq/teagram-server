@@ -79,6 +79,33 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 	}
 }
 
+func TestSQLiteRetentionQuerierPreservesFileIDCeiling(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "file-id-ceiling.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	reader, ok := s.q.(interface {
+		SQLiteFileIDCeiling(context.Context) (int64, error)
+	})
+	if !ok {
+		t.Fatalf("SQLite retention querier %T does not expose the file ID ceiling", s.q)
+	}
+	ceiling, err := reader.SQLiteFileIDCeiling(ctx)
+	if err != nil {
+		t.Fatalf("read SQLite file ID ceiling: %v", err)
+	}
+	if ceiling != 0 {
+		t.Fatalf("initial SQLite file ID ceiling = %d, want 0", ceiling)
+	}
+}
+
 func TestSQLiteInsertSavedGIFUsesStrictExpiryCutoff(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "saved-gif-cutoff.db"), pgtest.EncKey(), WithoutBlobStore())
