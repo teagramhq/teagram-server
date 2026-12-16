@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from run_go_test_shard import shard_test_names, test_pattern
+from run_go_test_shard import completed_test_timing, shard_test_names, test_pattern
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +18,24 @@ SHARD_RUNNER = Path(__file__).with_name("run_go_test_shard.py")
 
 
 class GoTestShardingTests(unittest.TestCase):
+    def test_completed_test_timing_ignores_subtests_and_non_pass_events(self) -> None:
+        self.assertEqual(
+            completed_test_timing({"Action": "pass", "Test": "TestSlow", "Elapsed": 7.25}),
+            ("TestSlow", 7.25),
+        )
+        self.assertIsNone(
+            completed_test_timing({"Action": "pass", "Test": "TestSlow/subtest", "Elapsed": 7.25})
+        )
+        self.assertIsNone(
+            completed_test_timing({"Action": "run", "Test": "TestSlow", "Elapsed": 7.25})
+        )
+        self.assertEqual(
+            completed_test_timing(
+                {"Action": "pass", "Package": "example/internal/store", "Elapsed": 10}
+            ),
+            (None, 10.0),
+        )
+
     def test_each_eligible_test_is_assigned_to_one_shard(self) -> None:
         names = [
             "TestStoreRead",

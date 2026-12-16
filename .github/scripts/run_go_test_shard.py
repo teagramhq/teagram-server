@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -39,6 +40,20 @@ def test_pattern(test_names: list[str]) -> str:
     if not test_names:
         return r"^$"
     return "^(" + "|".join(re.escape(name) for name in test_names) + ")$"
+
+
+def completed_test_timing(event: dict[str, object]) -> tuple[str | None, float] | None:
+    if event.get("Action") != "pass":
+        return None
+
+    elapsed = event.get("Elapsed")
+    if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool):
+        return None
+
+    test_name = event.get("Test")
+    if test_name is not None and (not isinstance(test_name, str) or "/" in test_name):
+        return None
+    return test_name, float(elapsed)
 
 
 def list_test_names(package: str) -> list[str]:
@@ -105,11 +120,48 @@ def main() -> int:
         "-count=1",
         "-timeout",
         "25m",
+        "-json",
     ]
     if args.skip_pattern:
         command.extend(("-skip", args.skip_pattern))
     command.extend(("-run", test_pattern(selected), args.package))
-    return subprocess.run(command, check=False).returncode
+    result = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+    test_timings: list[tuple[str, float]] = []
+    package_summary: tuple[str, float] | None = None
+    if result.stdout is None:
+        raise RuntimeError("could not read Go test output")
+
+    for line in result.stdout:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            sys.stdout.write(line)
+            continue
+
+        output = event.get("Output")
+        if isinstance(output, str):
+            sys.stdout.write(output)
+
+        timing = completed_test_timing(event)
+        if timing is None:
+            continue
+        test_name, elapsed = timing
+        if test_name is None:
+            package_name = event.get("Package")
+            if isinstance(package_name, str):
+                package_summary = package_name, elapsed
+        else:
+            test_timings.append((test_name, elapsed))
+
+    returncode = result.wait()
+    if package_summary is not None:
+        package_name, elapsed = package_summary
+        print(f"ok  \t{package_name}\t{elapsed:.3f}s")
+    if test_timings:
+        print(f"{args.package}: slowest test entrypoints in this shard:")
+        for test_name, elapsed in sorted(test_timings, key=lambda item: item[1], reverse=True)[:20]:
+            print(f"  {elapsed:.3f}s {test_name}")
+    return returncode
 
 
 if __name__ == "__main__":
