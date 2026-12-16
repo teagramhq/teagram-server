@@ -99,7 +99,7 @@ test-unit-packages-rest: docker-bridge
 	$(TESTENV) go test -race -count=1 -timeout 25m -skip '$(FLEET_CAP_TEST)' $$(go list ./... | grep -v -e '^$(E2E_PKG)$$' -e '^$(STORE_TEST_PKG)$$' -e '^$(STORE_SQLITE_TEST_PKG)$$')
 
 test-go-shard: docker-bridge
-	$(TESTENV) python3 .github/scripts/run_go_test_shard.py --package "$${GO_TEST_PACKAGE}" --shard-number "$${GO_TEST_SHARD_NUMBER}" --shard-count 4 --skip-pattern '$(FLEET_CAP_TEST)'
+	$(TESTENV) python3 .github/scripts/run_go_test_shard.py --package "$${GO_TEST_PACKAGE}" --shard-number "$${GO_TEST_SHARD_NUMBER}" --shard-count 5 --skip-pattern '$(FLEET_CAP_TEST)'
 
 # The exactly-cap fleet writer shares pgtest's reusable Postgres across
 # packages. Run it after the package pool and CI's E2E suite so unrelated

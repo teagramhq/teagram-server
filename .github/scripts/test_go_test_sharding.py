@@ -22,8 +22,8 @@ class GoTestShardingTests(unittest.TestCase):
         skip_pattern = "TestFleetSnapshotCountsExactlyAtCapAndDisablesDistinctAboveIt"
         assignments = [
             name
-            for shard_number in range(1, 5)
-            for name in shard_test_names(names, shard_number, 4, skip_pattern)
+            for shard_number in range(1, 6)
+            for name in shard_test_names(names, shard_number, 5, skip_pattern)
         ]
 
         self.assertEqual(
@@ -35,8 +35,8 @@ class GoTestShardingTests(unittest.TestCase):
         names = ["TestStoreRead", "TestStoreWrite", "TestAddedLater"]
         assignments = [
             name
-            for shard_number in range(1, 5)
-            for name in shard_test_names(names, shard_number, 4)
+            for shard_number in range(1, 6)
+            for name in shard_test_names(names, shard_number, 5)
         ]
 
         self.assertEqual(collections.Counter(assignments), collections.Counter(names))

@@ -207,11 +207,11 @@ class RealServerFixtureGateTests(unittest.TestCase):
         self.assertRegex(
             shards,
             r"(?m)^    name: 'test: go \(\$\{\{ matrix\.package \}\} shard "
-            r"\$\{\{ matrix\.shard \}\}/4\)'$",
+            r"\$\{\{ matrix\.shard \}\}/5\)'$",
         )
         self.assertIn("fail-fast: false", shards)
         self.assertIn("package: [store, sqlite]", shards)
-        self.assertIn("shard: [1, 2, 3, 4]", shards)
+        self.assertIn("shard: [1, 2, 3, 4, 5]", shards)
         self.assertIn(
             "GO_TEST_PACKAGE: ${{ matrix.package == 'store' && './internal/store' "
             "|| './internal/store/sqlite' }}",
@@ -222,7 +222,7 @@ class RealServerFixtureGateTests(unittest.TestCase):
         makefile = (repo_root / "Makefile").read_text(encoding="utf-8")
         self.assertIn("test-go-shard: docker-bridge", makefile)
         self.assertIn(
-            "--shard-count 4 --skip-pattern '$(FLEET_CAP_TEST)'",
+            "--shard-count 5 --skip-pattern '$(FLEET_CAP_TEST)'",
             makefile,
         )
 
@@ -543,7 +543,7 @@ class RealServerFixtureGateTests(unittest.TestCase):
             "build-linux-mipsle": "build: linux (mipsle)",
             "build-browser-acceptance-image": "build: browser-acceptance-image (${{ matrix.arch }})",
             "test-photo-worker": "test: photo-worker (${{ matrix.arch }})",
-            "test-go-store-shards": "test: go (${{ matrix.package }} shard ${{ matrix.shard }}/4)",
+            "test-go-store-shards": "test: go (${{ matrix.package }} shard ${{ matrix.shard }}/5)",
             "test-go-sqlite": "test: go (sqlite)",
         }
         retired_jobs = {
