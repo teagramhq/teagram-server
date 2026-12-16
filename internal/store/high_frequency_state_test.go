@@ -164,6 +164,9 @@ func TestSQLiteHighFrequencyStateAvoidsPerEventWritesAndSurvivesClose(t *testing
 	if result, err := s.CheckRateLimitBudgetCost(ctx, users[0].ID, MessageSendRateLimitSurface, sendLimit, sendLimit.Limit-1); err != nil || result != nil {
 		t.Fatalf("message-send budget before flush = %+v err=%v, want one independent token charged", result, err)
 	}
+	if result, err := s.CheckRateLimitBudgetCost(ctx, users[0].ID, MessageSendRateLimitSurface, sendLimit, sendLimit.Limit); err != nil || result == nil {
+		t.Fatalf("message-send budget for the full limit before flush = %+v err=%v, want denied after one token was charged", result, err)
+	}
 
 	if err := s.highFrequencyState.flush(flushCtx); err != nil {
 		t.Fatalf("flush high-frequency state: %v", err)

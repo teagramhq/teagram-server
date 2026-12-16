@@ -1521,6 +1521,41 @@ func TestSetTypingUsesStoreRateLimitSurface(t *testing.T) {
 	}
 }
 
+func TestSendMessageUsesPendingSQLiteRateLimitBudget(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := store.Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "send-rate-limit-surface.db"), pgtest.EncKey(), store.WithoutBlobStore(), store.WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	sender, err := s.CreateUser(ctx, "+15551292100")
+	if err != nil {
+		t.Fatalf("create sender: %v", err)
+	}
+	limit := store.RateLimitConfig{Limit: 60, Window: time.Minute}
+	if _, err := api.SendMessageForTestWithLimits(s, sender.ID, limit, &tg.MessagesSendMessageRequest{
+		Peer: &tg.InputPeerSelf{}, Message: "pending send charge", RandomID: 1,
+	}); err != nil {
+		t.Fatalf("messages.sendMessage: %v", err)
+	}
+	if _, ok, err := s.MessageByRandomID(ctx, sender.ID, 1); err != nil || !ok {
+		t.Fatalf("message by random ID after messages.sendMessage: present=%t err=%v", ok, err)
+	}
+
+	if result, err := s.CheckRateLimitBudgetCost(ctx, sender.ID, store.MessageSendRateLimitSurface, limit, 59); err != nil || result != nil {
+		t.Fatalf("message-send budget for 59 tokens before flush = %+v err=%v, want allowed", result, err)
+	}
+	if result, err := s.CheckRateLimitBudgetCost(ctx, sender.ID, store.MessageSendRateLimitSurface, limit, 60); err != nil || result == nil {
+		t.Fatalf("message-send budget for 60 tokens before flush = %+v err=%v, want denied", result, err)
+	}
+}
+
 // TestSetTypingAcrossBlockAnswersTrueAndStaysRateLimited: a block in either
 // direction never turns typing into an error, and blocked typing still spends
 // the caller's budget.
