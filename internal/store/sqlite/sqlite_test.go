@@ -283,29 +283,32 @@ func TestWriteGroupRollsBackOnlyTheFailedCallerSavepoint(t *testing.T) {
 		t.Fatalf("write first caller: %v", err)
 	}
 
-	beginPending := func() <-chan struct {
+	type beginResult struct {
 		tx  *Tx
 		err error
-	} {
-		result := make(chan struct {
-			tx  *Tx
-			err error
-		}, 1)
-		started := make(chan struct{})
-		go func() {
-			close(started)
-			tx, err := db.BeginWriteTx(ctx)
-			result <- struct {
-				tx  *Tx
-				err error
-			}{tx: tx, err: err}
-		}()
-		<-started
-		return result
 	}
-	secondResult := beginPending()
-	thirdResult := beginPending()
-	time.Sleep(10 * time.Millisecond)
+	beginPending := func() (<-chan beginResult, <-chan struct{}) {
+		result := make(chan beginResult, 1)
+		admitted := make(chan struct{})
+		pendingCtx := WithWriteQueueObserver(ctx, func() { close(admitted) })
+		go func() {
+			tx, err := db.BeginWriteTx(pendingCtx)
+			result <- beginResult{tx: tx, err: err}
+		}()
+		return result, admitted
+	}
+	waitForAdmission := func(admitted <-chan struct{}, caller string) {
+		t.Helper()
+		select {
+		case <-admitted:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s caller was not admitted to the writer queue", caller)
+		}
+	}
+	secondResult, secondAdmitted := beginPending()
+	waitForAdmission(secondAdmitted, "second")
+	thirdResult, thirdAdmitted := beginPending()
+	waitForAdmission(thirdAdmitted, "third")
 	firstCommit := make(chan error, 1)
 	go func() { firstCommit <- first.Commit() }()
 
