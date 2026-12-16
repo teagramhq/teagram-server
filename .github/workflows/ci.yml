@@ -416,6 +416,9 @@ jobs:
       - name: Test Actions cache write policy
         run: python3 .github/scripts/test_actions_cache_policy.py
 
+      - name: Test Go test shard coverage
+        run: python3 .github/scripts/test_go_test_sharding.py
+
       - name: Test Linux QEMU smoke timeouts and routing
         run: python3 .github/scripts/test_linux_qemu_smoke.py
 
@@ -1007,7 +1010,7 @@ jobs:
         run: bash .github/scripts/pull-base-images.sh --image mirror.gcr.io/postgres:18-alpine
 
       - name: Test non-E2E packages
-        run: make test-unit-packages
+        run: make test-unit-packages-rest
 
       # The suite talks to one shared Postgres container, so when that container
       # dies mid-run every remaining test fails with a connection error and the
@@ -1127,6 +1130,66 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  test-go-store-shards:
+    name: 'test: go (${{ matrix.package }} shard ${{ matrix.shard }}/4)'
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [store, sqlite]
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      TESTCONTAINERS_RYUK_DISABLED: "true"
+      COMPOSE_PROFILES: local
+      TG_PGTEST_CONTAINER_NAME: tg-test-pg-unit
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Cache Go modules
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: go-mod-${{ runner.os }}-
+
+      - name: Download Go modules
+        run: go mod download
+
+      - name: Restore Go build and test results
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: go-build-v2-${{ runner.os }}-${{ hashFiles('**/go.sum') }}-
+
+      - name: Pre-pull the shared PostgreSQL test image with retry
+        run: bash .github/scripts/pull-base-images.sh --image mirror.gcr.io/postgres:18-alpine
+
+      - name: Test package shard
+        env:
+          GO_TEST_PACKAGE: ${{ matrix.package == 'store' && './internal/store' || './internal/store/sqlite' }}
+          GO_TEST_SHARD_NUMBER: ${{ matrix.shard }}
+        run: make test-go-shard
+
+      - name: Postgres container state on failure
+        if: failure()
+        run: |
+          docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} oomkilled={{.State.OOMKilled}} error={{.State.Error}}' "$TG_PGTEST_CONTAINER_NAME" || echo "container gone"
+          docker logs --tail 50 "$TG_PGTEST_CONTAINER_NAME" 2>&1 || true
+          free -m
+
   test-go-fleet-cap:
     name: 'test: go-fleet-cap'
     outputs:
@@ -1135,11 +1198,13 @@ jobs:
     needs:
       - test-go
       - test-go-e2e
+      - test-go-store-shards
     if: >-
       ${{
         !cancelled() &&
         always() &&
         needs.test-go.result == 'success' &&
+        needs.test-go-store-shards.result == 'success' &&
         (needs.test-go-e2e.result == 'success' || needs.test-go-e2e.result == 'failure')
       }}
     runs-on: ubuntu-26.04
@@ -2785,6 +2850,7 @@ jobs:
     needs:
       - check-security
       - test-go
+      - test-go-store-shards
       - check-sticker-license
       - test-photo-worker
       - test-real-server-fixtures
@@ -2825,6 +2891,7 @@ jobs:
         env:
           CHECK_SECURITY_RESULT: ${{ needs.check-security.result }}
           TEST_GO_RESULT: ${{ needs.test-go.result }}
+          TEST_GO_STORE_SHARDS_RESULT: ${{ needs.test-go-store-shards.result }}
           CHECK_STICKER_LICENSE_RESULT: ${{ needs.check-sticker-license.result }}
           LINT_GO_RESULT: ${{ needs.lint-go.result }}
           CHECK_SQLC_DRIFT_RESULT: ${{ needs.check-sqlc-drift.result }}
@@ -2869,6 +2936,7 @@ jobs:
           lane_results=(
             "check-security=$CHECK_SECURITY_RESULT"
             "test-go=$TEST_GO_RESULT"
+            "test-go-store-shards=$TEST_GO_STORE_SHARDS_RESULT"
             "check-sticker-license=$CHECK_STICKER_LICENSE_RESULT"
             "test-photo-worker=$TEST_PHOTO_WORKER_RESULT"
             "test-real-server-fixtures=$TEST_REAL_SERVER_FIXTURES_RESULT"
@@ -2904,6 +2972,7 @@ jobs:
           )
           if [[ "$CHECK_SECURITY_RESULT" != "success" ||
                 "$TEST_GO_RESULT" != "success" ||
+                "$TEST_GO_STORE_SHARDS_RESULT" != "success" ||
                 "$CHECK_STICKER_LICENSE_RESULT" != "success" ||
                 "$TEST_PHOTO_WORKER_RESULT" != "success" ||
                 "$TEST_REAL_SERVER_FIXTURES_RESULT" != "success" ||

@@ -203,6 +203,7 @@ class PullBaseImagesTests(unittest.TestCase):
         )
         for job_name in (
             "test-go",
+            "test-go-store-shards",
             "test-go-e2e",
             "test-go-fleet-cap",
             "test-smoke",
