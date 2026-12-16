@@ -1132,6 +1132,14 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 	}
 	for _, dialect := range dialects {
 		t.Run(dialect.name, func(t *testing.T) {
+			channelID := int64(9_100_000)
+			if err := messageWriteExec(ctx, dialect.store,
+				`INSERT INTO channels (id, title, creator_id, megagroup) VALUES ($1, $2, $3, $4)`,
+				`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (?1, ?2, ?3, ?4)`,
+				channelID, dialect.name+" validation channel", dialect.owner.ID, true,
+			); err != nil {
+				t.Fatalf("seed channel: %v", err)
+			}
 			newDialogs := func(caseID int) db.UpsertDialogsParams {
 				peerID := int64(900_000 + caseID*2)
 				return db.UpsertDialogsParams{
@@ -1231,6 +1239,70 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 						`SELECT count(*) FROM messages WHERE owner_id = $1 AND local_id IN ($2, $3)`,
 						`SELECT count(*) FROM messages WHERE owner_id = ?1 AND local_id IN (?2, ?3)`,
 						dialect.owner.ID, localID, localID+1,
+					)
+				})
+			}
+
+			newChannelAlbum := func(caseID int) db.InsertChannelAlbumMessagesParams {
+				localID := int64(8000 + caseID*2)
+				return db.InsertChannelAlbumMessagesParams{
+					ChannelID: channelID, LocalIds: []int64{localID, localID + 1}, FromID: dialect.owner.ID,
+					Texts: []string{"first", "second"}, RandomIds: []int64{81, 82}, FileIds: []int64{0, 0},
+					GroupedID: 9201, Entities: []string{"", ""},
+				}
+			}
+			for caseID, mismatch := range []struct {
+				name   string
+				mutate func(*db.InsertChannelAlbumMessagesParams)
+			}{
+				{name: "local ids", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.LocalIds = arg.LocalIds[:1] }},
+				{name: "texts", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Texts = arg.Texts[:1] }},
+				{name: "random ids", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.RandomIds = arg.RandomIds[:1] }},
+				{name: "file ids", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.FileIds = arg.FileIds[:1] }},
+				{name: "entities", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Entities = arg.Entities[:1] }},
+			} {
+				t.Run("InsertChannelAlbumMessages/"+mismatch.name, func(t *testing.T) {
+					argCaseID := caseID + 300
+					localID := int64(8000 + argCaseID*2)
+					arg := newChannelAlbum(argCaseID)
+					mismatch.mutate(&arg)
+					if err := dialect.store.q.InsertChannelAlbumMessages(ctx, arg); err == nil {
+						t.Error("InsertChannelAlbumMessages accepted mismatched parallel arrays")
+					}
+					assertMessageWriteRowsAbsent(t, ctx, dialect.store,
+						`SELECT count(*) FROM channel_messages WHERE channel_id = $1 AND local_id IN ($2, $3)`,
+						`SELECT count(*) FROM channel_messages WHERE channel_id = ?1 AND local_id IN (?2, ?3)`,
+						channelID, localID, localID+1,
+					)
+				})
+			}
+
+			newChannelEvents := func(caseID int) db.InsertChannelNewMessageEventsParams {
+				pts := int64(9000 + caseID*2)
+				return db.InsertChannelNewMessageEventsParams{
+					ChannelID: channelID, Pts: []int64{pts, pts + 1}, Type: int16(EventNewMessage),
+					LocalIds: []int64{int64(caseID*2 + 1), int64(caseID*2 + 2)},
+				}
+			}
+			for caseID, mismatch := range []struct {
+				name   string
+				mutate func(*db.InsertChannelNewMessageEventsParams)
+			}{
+				{name: "pts", mutate: func(arg *db.InsertChannelNewMessageEventsParams) { arg.Pts = arg.Pts[:1] }},
+				{name: "local ids", mutate: func(arg *db.InsertChannelNewMessageEventsParams) { arg.LocalIds = arg.LocalIds[:1] }},
+			} {
+				t.Run("InsertChannelNewMessageEvents/"+mismatch.name, func(t *testing.T) {
+					argCaseID := caseID + 400
+					pts := int64(9000 + argCaseID*2)
+					arg := newChannelEvents(argCaseID)
+					mismatch.mutate(&arg)
+					if err := dialect.store.q.InsertChannelNewMessageEvents(ctx, arg); err == nil {
+						t.Error("InsertChannelNewMessageEvents accepted mismatched parallel arrays")
+					}
+					assertMessageWriteRowsAbsent(t, ctx, dialect.store,
+						`SELECT count(*) FROM channel_events WHERE channel_id = $1 AND pts IN ($2, $3)`,
+						`SELECT count(*) FROM channel_events WHERE channel_id = ?1 AND pts IN (?2, ?3)`,
+						channelID, pts, pts+1,
 					)
 				})
 			}

@@ -522,7 +522,7 @@ func TestRollbackFailureWithSequenceReservationFailsWriterClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin writer transaction: %v", err)
 	}
-	if !tx.OnRollbackExec(sequenceReservationTestSQL, "message_fanout_seq", int64(1)) {
+	if !tx.OnRollbackRestoreSequence(SequenceMessageFanout, 1) {
 		t.Fatal("register fanout sequence reservation")
 	}
 	if err := tx.Rollback(); !errors.Is(err, rollbackErr) {
@@ -540,11 +540,6 @@ func TestRollbackFailureWithSequenceReservationFailsWriterClosed(t *testing.T) {
 		t.Fatalf("close error = %v, want recorded rollback error %v", err, rollbackErr)
 	}
 }
-
-const sequenceReservationTestSQL = `
-	INSERT INTO _sqlite_allocator_sequences (name, value)
-	VALUES (?1, ?2)
-	ON CONFLICT (name) DO UPDATE SET value = max(value, excluded.value)`
 
 func openRollbackFailureTestDB(t *testing.T, connector *rollbackFailureConnector) *DB {
 	t.Helper()
@@ -564,39 +559,39 @@ func openRollbackFailureTestDB(t *testing.T, connector *rollbackFailureConnector
 
 func allocateSequenceIDsWithRollback(t *testing.T, ctx context.Context, tx *Tx) (int64, int64) {
 	t.Helper()
-	fanoutID := allocateTestSequenceID(t, ctx, tx, "message_fanout_seq")
-	if !tx.OnRollbackExec(sequenceReservationTestSQL, "message_fanout_seq", fanoutID) {
+	fanoutID := allocateTestSequenceID(t, ctx, tx, SequenceMessageFanout)
+	if !tx.OnRollbackRestoreSequence(SequenceMessageFanout, fanoutID) {
 		t.Fatal("register fanout sequence reservation")
 	}
-	secretChatID := allocateTestSequenceID(t, ctx, tx, "secret_chats_id_seq")
-	if !tx.OnRollbackExec(sequenceReservationTestSQL, "secret_chats_id_seq", secretChatID) {
+	secretChatID := allocateTestSequenceID(t, ctx, tx, SequenceSecretChatID)
+	if !tx.OnRollbackRestoreSequence(SequenceSecretChatID, secretChatID) {
 		t.Fatal("register secret chat sequence reservation")
 	}
 	return fanoutID, secretChatID
 }
 
-func allocateTestSequenceID(t *testing.T, ctx context.Context, tx *Tx, name string) int64 {
+func allocateTestSequenceID(t *testing.T, ctx context.Context, tx *Tx, name SequenceName) int64 {
 	t.Helper()
 	query := `INSERT INTO _sqlite_allocator_sequences (name, value)
-		VALUES ('` + name + `', 1)
+		VALUES (?1, 1)
 		ON CONFLICT (name) DO UPDATE SET value = value + 1
 		RETURNING value`
 	var id int64
-	if err := tx.QueryRowContext(ctx, query).Scan(&id); err != nil {
-		t.Fatalf("allocate %s: %v", name, err)
+	if err := tx.QueryRowContext(ctx, query, name.String()).Scan(&id); err != nil {
+		t.Fatalf("allocate %s: %v", name.String(), err)
 	}
 	return id
 }
 
-func allocateDurableSequenceID(t *testing.T, db *DB, name string) int64 {
+func allocateDurableSequenceID(t *testing.T, db *DB, name SequenceName) int64 {
 	t.Helper()
 	query := `INSERT INTO _sqlite_allocator_sequences (name, value)
-		VALUES ('` + name + `', 1)
+		VALUES (?1, 1)
 		ON CONFLICT (name) DO UPDATE SET value = value + 1
 		RETURNING value`
 	var id int64
-	if err := db.WriteQueryRowContext(context.Background(), query).Scan(&id); err != nil {
-		t.Fatalf("allocate durable %s: %v", name, err)
+	if err := db.WriteQueryRowContext(context.Background(), query, name.String()).Scan(&id); err != nil {
+		t.Fatalf("allocate durable %s: %v", name.String(), err)
 	}
 	return id
 }
@@ -614,10 +609,10 @@ func triggerOuterRollbackFailure(t *testing.T, db *DB, connector *rollbackFailur
 		fanoutID, secretChatID = allocateSequenceIDsWithRollback(t, ctx, first)
 	} else {
 		fanoutID, secretChatID = durableReservations[0], durableReservations[1]
-		if !first.OnRollbackExec(sequenceReservationTestSQL, "message_fanout_seq", fanoutID) {
+		if !first.OnRollbackRestoreSequence(SequenceMessageFanout, fanoutID) {
 			t.Fatal("register durable fanout sequence reservation")
 		}
-		if !first.OnRollbackExec(sequenceReservationTestSQL, "secret_chats_id_seq", secretChatID) {
+		if !first.OnRollbackRestoreSequence(SequenceSecretChatID, secretChatID) {
 			t.Fatal("register durable secret-chat sequence reservation")
 		}
 	}
@@ -690,8 +685,8 @@ func TestSequenceIDsSurviveOuterRollbackFailureAndCleanRestore(t *testing.T) {
 		t.Fatalf("begin after clean-connection reservation restore: %v", err)
 	}
 	cleanupWriteTx(t, next)
-	nextFanoutID := allocateTestSequenceID(t, context.Background(), next, "message_fanout_seq")
-	nextSecretChatID := allocateTestSequenceID(t, context.Background(), next, "secret_chats_id_seq")
+	nextFanoutID := allocateTestSequenceID(t, context.Background(), next, SequenceMessageFanout)
+	nextSecretChatID := allocateTestSequenceID(t, context.Background(), next, SequenceSecretChatID)
 	if nextFanoutID <= fanoutID || nextSecretChatID <= secretChatID {
 		t.Fatalf("clean-connection restore reused allocator IDs: allocated=(%d,%d), next=(%d,%d)",
 			fanoutID, secretChatID, nextFanoutID, nextSecretChatID)
@@ -711,8 +706,8 @@ func TestSequenceRestoreFailureMarksGroupedWriterUnavailable(t *testing.T) {
 	}
 	t.Cleanup(func() { closeTestDB(t, db) })
 	ctx := context.Background()
-	fanoutID := allocateDurableSequenceID(t, db, "message_fanout_seq")
-	secretChatID := allocateDurableSequenceID(t, db, "secret_chats_id_seq")
+	fanoutID := allocateDurableSequenceID(t, db, SequenceMessageFanout)
+	secretChatID := allocateDurableSequenceID(t, db, SequenceSecretChatID)
 	if err := db.writer.Close(); err != nil {
 		t.Fatalf("close original writer pool: %v", err)
 	}
@@ -741,8 +736,8 @@ func TestSequenceRestoreFailureMarksGroupedWriterUnavailable(t *testing.T) {
 		t.Fatalf("reopen SQLite database: %v", err)
 	}
 	t.Cleanup(func() { closeTestDB(t, reopened) })
-	nextFanoutID := allocateDurableSequenceID(t, reopened, "message_fanout_seq")
-	nextSecretChatID := allocateDurableSequenceID(t, reopened, "secret_chats_id_seq")
+	nextFanoutID := allocateDurableSequenceID(t, reopened, SequenceMessageFanout)
+	nextSecretChatID := allocateDurableSequenceID(t, reopened, SequenceSecretChatID)
 	if nextFanoutID <= failedFanoutID || nextSecretChatID <= failedSecretChatID {
 		t.Fatalf("failed restore allowed sequence reuse after reopen: allocated=(%d,%d), next=(%d,%d)",
 			failedFanoutID, failedSecretChatID, nextFanoutID, nextSecretChatID)
@@ -824,18 +819,18 @@ func TestGroupedTxClosesRollbackRegistrationWhileReplaying(t *testing.T) {
 	})
 
 	tx := &groupedTx{}
-	if !tx.onRollbackExec("FIRST") {
+	if !tx.onRollbackRestoreSequence(SequenceMessageFanout, 1) {
 		t.Fatal("register first rollback reservation")
 	}
 	runDone := make(chan error, 1)
-	go func() { runDone <- tx.runRollbackExecs(conn) }()
+	go func() { runDone <- tx.runRollbackRestores(conn) }()
 	select {
 	case <-connector.started:
 	case <-time.After(5 * time.Second):
 		t.Fatal("first rollback reservation did not start replaying")
 	}
 
-	accepted := tx.onRollbackExec("SECOND")
+	accepted := tx.onRollbackRestoreSequence(SequenceSecretChatID, 2)
 	close(connector.release)
 	if err := <-runDone; err != nil {
 		t.Fatalf("replay first rollback reservation: %v", err)
@@ -866,7 +861,7 @@ func TestTxRollbackClosesRollbackRegistrationWhileReplaying(t *testing.T) {
 	}
 	tx := &Tx{backend: rollbackOnlyTxBackend{}, conn: conn, ctx: context.Background()}
 
-	if !tx.OnRollbackExec("FIRST") {
+	if !tx.OnRollbackRestoreSequence(SequenceMessageFanout, 1) {
 		t.Fatal("register first rollback reservation")
 	}
 	rollbackDone := make(chan error, 1)
@@ -881,7 +876,7 @@ func TestTxRollbackClosesRollbackRegistrationWhileReplaying(t *testing.T) {
 		t.Fatal("first rollback reservation did not start replaying")
 	}
 
-	accepted := tx.OnRollbackExec("SECOND")
+	accepted := tx.OnRollbackRestoreSequence(SequenceSecretChatID, 2)
 	release()
 	if err := <-rollbackDone; err != nil {
 		t.Fatalf("rollback with first reservation: %v", err)
@@ -5657,19 +5652,25 @@ func (conn *rollbackFailureConn) setSequenceValue(name string, value int64) {
 	conn.connector.mu.Unlock()
 }
 
-func (conn *rollbackFailureConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+func (conn *rollbackFailureConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	if conn.closed {
 		return nil, driver.ErrBadConn
 	}
+	if len(args) != 1 {
+		return nil, fmt.Errorf("sequence allocation has %d args, want 1: %s", len(args), strings.TrimSpace(query))
+	}
+	sequenceName, ok := args[0].Value.(string)
+	if !ok {
+		return nil, fmt.Errorf("sequence allocation name has type %T", args[0].Value)
+	}
 	var name string
-	upperQuery := strings.ToUpper(query)
-	switch {
-	case strings.Contains(upperQuery, "MESSAGE_FANOUT_SEQ"):
-		name = "message_fanout_seq"
-	case strings.Contains(upperQuery, "SECRET_CHATS_ID_SEQ"):
-		name = "secret_chats_id_seq"
+	switch sequenceName {
+	case SequenceMessageFanout.String():
+		name = SequenceMessageFanout.String()
+	case SequenceSecretChatID.String():
+		name = SequenceSecretChatID.String()
 	default:
 		return nil, fmt.Errorf("unsupported rollback-failure test query: %s", strings.TrimSpace(query))
 	}

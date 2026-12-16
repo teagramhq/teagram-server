@@ -77,6 +77,29 @@ func (q *messageWriteValidationQuerier) InsertAlbumMessages(ctx context.Context,
 	return q.Querier.InsertAlbumMessages(ctx, arg)
 }
 
+func (q *messageWriteValidationQuerier) InsertChannelAlbumMessages(ctx context.Context, arg db.InsertChannelAlbumMessagesParams) error {
+	if err := validateMessageWriteArrayLengths("InsertChannelAlbumMessages",
+		parallelArrayLength{name: "LocalIds", length: len(arg.LocalIds)},
+		parallelArrayLength{name: "Texts", length: len(arg.Texts)},
+		parallelArrayLength{name: "RandomIds", length: len(arg.RandomIds)},
+		parallelArrayLength{name: "FileIds", length: len(arg.FileIds)},
+		parallelArrayLength{name: "Entities", length: len(arg.Entities)},
+	); err != nil {
+		return err
+	}
+	return q.Querier.InsertChannelAlbumMessages(ctx, arg)
+}
+
+func (q *messageWriteValidationQuerier) InsertChannelNewMessageEvents(ctx context.Context, arg db.InsertChannelNewMessageEventsParams) error {
+	if err := validateMessageWriteArrayLengths("InsertChannelNewMessageEvents",
+		parallelArrayLength{name: "Pts", length: len(arg.Pts)},
+		parallelArrayLength{name: "LocalIds", length: len(arg.LocalIds)},
+	); err != nil {
+		return err
+	}
+	return q.Querier.InsertChannelNewMessageEvents(ctx, arg)
+}
+
 func validateMessageWriteArrayLengths(query string, arrays ...parallelArrayLength) error {
 	if len(arrays) < 2 {
 		return nil

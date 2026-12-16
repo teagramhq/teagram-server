@@ -87,14 +87,24 @@ func (tx *notifyingTx) storeLocker() Locker {
 	return tx.locker
 }
 
-func (tx *notifyingTx) takeSQLiteSequenceReservation(name string) (int64, bool) {
+func (tx *notifyingTx) takeSQLiteSequenceReservation(name sqlite.SequenceName) (int64, bool) {
 	provider, ok := tx.Tx.(interface {
-		takeSQLiteSequenceReservation(string) (int64, bool)
+		takeSQLiteSequenceReservation(sqlite.SequenceName) (int64, bool)
 	})
 	if !ok {
 		return 0, false
 	}
 	return provider.takeSQLiteSequenceReservation(name)
+}
+
+func (tx *notifyingTx) nextSQLiteSequenceID(ctx context.Context, name sqlite.SequenceName) (int64, error) {
+	provider, ok := tx.Tx.(interface {
+		nextSQLiteSequenceID(context.Context, sqlite.SequenceName) (int64, error)
+	})
+	if !ok {
+		return 0, errors.New("store: SQLite transaction cannot allocate sequence IDs")
+	}
+	return provider.nextSQLiteSequenceID(ctx, name)
 }
 
 func (tx *notifyingTx) bufferNotification(channel, payload string) error {
@@ -166,11 +176,11 @@ func (tx *notifyingTx) Rollback(ctx context.Context) error {
 	return tx.Tx.Rollback(ctx)
 }
 
-func (tx *notifyingTx) OnSQLiteRollbackExec(query string, args ...any) bool {
+func (tx *notifyingTx) OnSQLiteRollbackRestoreSequence(name sqlite.SequenceName, value int64) bool {
 	registrar, ok := tx.Tx.(interface {
-		OnSQLiteRollbackExec(string, ...any) bool
+		OnSQLiteRollbackRestoreSequence(sqlite.SequenceName, int64) bool
 	})
-	return ok && registrar.OnSQLiteRollbackExec(query, args...)
+	return ok && registrar.OnSQLiteRollbackRestoreSequence(name, value)
 }
 
 func (tx *notifyingTx) finishTransactionLocks() {

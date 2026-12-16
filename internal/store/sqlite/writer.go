@@ -83,22 +83,22 @@ type groupedCancellation struct {
 }
 
 type groupedTx struct {
-	group               *groupedWrite
-	ctx                 context.Context
-	admitted            chan struct{}
-	admitOnce           sync.Once
-	started             chan error
-	commands            chan groupedCommand
-	finished            chan struct{}
-	finish              sync.Once
-	completeOnce        sync.Once
-	completionMu        sync.Mutex
-	completed           bool
-	completionErr       error
-	completionHooks     []func()
-	rollbackSQL         []rollbackExec
-	rollbackExecsClosed bool
-	stopCancel          func() bool
+	group                  *groupedWrite
+	ctx                    context.Context
+	admitted               chan struct{}
+	admitOnce              sync.Once
+	started                chan error
+	commands               chan groupedCommand
+	finished               chan struct{}
+	finish                 sync.Once
+	completeOnce           sync.Once
+	completionMu           sync.Mutex
+	completed              bool
+	completionErr          error
+	completionHooks        []func()
+	rollbackRestores       []sequenceRestore
+	rollbackRestoresClosed bool
+	stopCancel             func() bool
 }
 
 type groupedCommandKind uint8
@@ -469,52 +469,52 @@ func (tx *groupedTx) onFinish(hook func()) bool {
 	return true
 }
 
-func (tx *groupedTx) onRollbackExec(query string, args ...any) bool {
-	if tx == nil || query == "" {
+func (tx *groupedTx) onRollbackRestoreSequence(name SequenceName, value int64) bool {
+	if tx == nil || name.String() == "" || value <= 0 {
 		return false
 	}
 	tx.completionMu.Lock()
 	defer tx.completionMu.Unlock()
-	if tx.completed || tx.rollbackExecsClosed {
+	if tx.completed || tx.rollbackRestoresClosed {
 		return false
 	}
-	tx.rollbackSQL = append(tx.rollbackSQL, rollbackExec{query: query, args: append([]any(nil), args...)})
+	tx.rollbackRestores = append(tx.rollbackRestores, sequenceRestore{name: name, value: value})
 	return true
 }
 
-func (tx *groupedTx) hasRollbackExecs() bool {
+func (tx *groupedTx) hasRollbackRestores() bool {
 	tx.completionMu.Lock()
 	defer tx.completionMu.Unlock()
-	return len(tx.rollbackSQL) != 0
+	return len(tx.rollbackRestores) != 0
 }
 
-func (tx *groupedTx) runRollbackExecs(conn *sql.Conn) error {
-	return executeRollbackExecs(conn, tx.snapshotRollbackExecs())
+func (tx *groupedTx) runRollbackRestores(conn *sql.Conn) error {
+	return executeRollbackRestores(conn, tx.snapshotRollbackRestores())
 }
 
 // Keep the statements attached until the outer batch commits; its rollback can
 // undo reservations replayed after a caller savepoint rollback.
-func (tx *groupedTx) snapshotRollbackExecs() []rollbackExec {
+func (tx *groupedTx) snapshotRollbackRestores() []sequenceRestore {
 	tx.completionMu.Lock()
-	tx.rollbackExecsClosed = true
-	statements := append([]rollbackExec(nil), tx.rollbackSQL...)
+	tx.rollbackRestoresClosed = true
+	restores := append([]sequenceRestore(nil), tx.rollbackRestores...)
 	tx.completionMu.Unlock()
-	return statements
+	return restores
 }
 
-func executeRollbackExecs(conn *sql.Conn, statements []rollbackExec) error {
+func executeRollbackRestores(conn *sql.Conn, restores []sequenceRestore) error {
 	var result error
-	for _, statement := range statements {
-		if _, err := conn.ExecContext(context.Background(), statement.query, statement.args...); err != nil {
+	for _, restore := range restores {
+		if _, err := conn.ExecContext(context.Background(), sequenceRestoreSQL, restore.name.String(), restore.value); err != nil {
 			result = errors.Join(result, fmt.Errorf("sqlite: execute rollback reservation: %w", err))
 		}
 	}
 	return result
 }
 
-func (tx *groupedTx) discardRollbackExecs() {
+func (tx *groupedTx) discardRollbackRestores() {
 	tx.completionMu.Lock()
-	tx.rollbackSQL = nil
+	tx.rollbackRestores = nil
 	tx.completionMu.Unlock()
 }
 
@@ -689,7 +689,7 @@ func (group *groupedWrite) run() {
 				}
 			}
 		} else {
-			var rollbackStatements []rollbackExec
+			var rollbackStatements []sequenceRestore
 			rollbackTxs := make([]*groupedTx, 0, len(committed)+len(rollbackCompleted)+1)
 			for _, item := range committed {
 				rollbackTxs = append(rollbackTxs, item.tx)
@@ -699,13 +699,13 @@ func (group *groupedWrite) run() {
 				rollbackTxs = append(rollbackTxs, active)
 			}
 			for _, tx := range rollbackTxs {
-				rollbackStatements = append(rollbackStatements, tx.snapshotRollbackExecs()...)
+				rollbackStatements = append(rollbackStatements, tx.snapshotRollbackRestores()...)
 			}
 			if len(rollbackStatements) > 0 {
 				var restoreErr error
 				switch {
 				case rollbackSucceeded:
-					restoreErr = executeRollbackExecs(conn, rollbackStatements)
+					restoreErr = executeRollbackRestores(conn, rollbackStatements)
 				case rollbackDiscardErr != nil:
 					restoreErr = fmt.Errorf("sqlite: cannot restore sequence reservations after failed rollback: %w", rollbackDiscardErr)
 				default:
@@ -721,7 +721,7 @@ func (group *groupedWrite) run() {
 					if err != nil {
 						restoreErr = fmt.Errorf("sqlite: acquire clean writer connection to restore sequence reservations: %w", err)
 					} else {
-						restoreErr = executeRollbackExecs(cleanConn, rollbackStatements)
+						restoreErr = executeRollbackRestores(cleanConn, rollbackStatements)
 						if err := cleanConn.Close(); err != nil {
 							restoreErr = errors.Join(restoreErr, fmt.Errorf("sqlite: close clean writer connection after restoring sequence reservations: %w", err))
 						}
@@ -747,14 +747,14 @@ func (group *groupedWrite) run() {
 			conn = nil
 		}
 		for _, item := range committed {
-			item.tx.discardRollbackExecs()
+			item.tx.discardRollbackRestores()
 			item.tx.complete(batchErr)
 		}
 		for _, tx := range rollbackCompleted {
-			tx.discardRollbackExecs()
+			tx.discardRollbackRestores()
 		}
 		if active != nil {
-			active.discardRollbackExecs()
+			active.discardRollbackRestores()
 		}
 		committed = nil
 		rollbackCompleted = nil
@@ -844,7 +844,7 @@ func (group *groupedWrite) run() {
 	}
 
 	finishScope := func(err error) {
-		if active.hasRollbackExecs() {
+		if active.hasRollbackRestores() {
 			rollbackCompleted = append(rollbackCompleted, active)
 		}
 		active.complete(err)
@@ -933,7 +933,7 @@ func (group *groupedWrite) run() {
 			terminalErr, abortCleanupErr := abortBatchWithCleanup(errors.Join(err, rollbackCleanupErr))
 			return terminalErr, errors.Join(cleanupErr, abortCleanupErr)
 		}
-		if hookErr := active.runRollbackExecs(conn); hookErr != nil {
+		if hookErr := active.runRollbackRestores(conn); hookErr != nil {
 			cleanupErr = errors.Join(cleanupErr, hookErr)
 			terminalErr, abortCleanupErr := abortBatchWithCleanup(errors.Join(err, hookErr))
 			return terminalErr, errors.Join(cleanupErr, abortCleanupErr)
@@ -953,7 +953,7 @@ func (group *groupedWrite) run() {
 			}
 			return abortBatch(terminalErr)
 		}
-		if hookErr := active.runRollbackExecs(conn); hookErr != nil {
+		if hookErr := active.runRollbackRestores(conn); hookErr != nil {
 			return abortBatch(errors.Join(terminalErr, hookErr))
 		}
 		finishScope(terminalErr)
@@ -1184,7 +1184,7 @@ func (group *groupedWrite) run() {
 				_, releaseErr := conn.ExecContext(context.Background(), "RELEASE "+scopeName)
 				err := errors.Join(rollbackErr, releaseErr)
 				if err == nil {
-					err = active.runRollbackExecs(conn)
+					err = active.runRollbackRestores(conn)
 				}
 				switch {
 				case isGroupAbortError(err) || rollbackErr != nil || releaseErr != nil:

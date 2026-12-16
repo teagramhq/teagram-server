@@ -8,6 +8,7 @@ import (
 
 	"github.com/teagramhq/teagram-server/internal/store/db"
 	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
+	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
 type sqliteMessageWritesQuerier struct {
@@ -263,36 +264,36 @@ func (q *sqliteMessageWritesQuerier) UpsertDialogs(ctx context.Context, arg db.U
 }
 
 func (q *sqliteMessageWritesQuerier) NextFanoutID(ctx context.Context) (int64, error) {
-	if id, ok := q.takeReservedSequenceID("message_fanout_seq"); ok {
-		return id, nil
-	}
-	id, err := q.Querier.NextFanoutID(ctx)
-	if err != nil {
-		return 0, err
-	}
-	if err := q.persistSequenceReservationOnRollback("message_fanout_seq", id); err != nil {
-		return 0, err
-	}
-	return id, nil
+	return q.nextSequenceID(ctx, sqlite.SequenceMessageFanout)
 }
 
 func (q *sqliteMessageWritesQuerier) NextSecretChatID(ctx context.Context) (int64, error) {
-	if id, ok := q.takeReservedSequenceID("secret_chats_id_seq"); ok {
+	return q.nextSequenceID(ctx, sqlite.SequenceSecretChatID)
+}
+
+func (q *sqliteMessageWritesQuerier) nextSequenceID(ctx context.Context, name sqlite.SequenceName) (int64, error) {
+	if id, ok := q.takeReservedSequenceID(name); ok {
 		return id, nil
 	}
-	id, err := q.Querier.NextSecretChatID(ctx)
+	provider, ok := q.dbtx.(interface {
+		nextSQLiteSequenceID(context.Context, sqlite.SequenceName) (int64, error)
+	})
+	if !ok {
+		return 0, errors.New("sqlite: message-write query cannot allocate sequence IDs")
+	}
+	id, err := provider.nextSQLiteSequenceID(ctx, name)
 	if err != nil {
 		return 0, err
 	}
-	if err := q.persistSequenceReservationOnRollback("secret_chats_id_seq", id); err != nil {
+	if err := q.persistSequenceReservationOnRollback(name, id); err != nil {
 		return 0, err
 	}
 	return id, nil
 }
 
-func (q *sqliteMessageWritesQuerier) takeReservedSequenceID(name string) (int64, bool) {
+func (q *sqliteMessageWritesQuerier) takeReservedSequenceID(name sqlite.SequenceName) (int64, bool) {
 	provider, ok := q.dbtx.(interface {
-		takeSQLiteSequenceReservation(string) (int64, bool)
+		takeSQLiteSequenceReservation(sqlite.SequenceName) (int64, bool)
 	})
 	if !ok {
 		return 0, false
@@ -300,18 +301,15 @@ func (q *sqliteMessageWritesQuerier) takeReservedSequenceID(name string) (int64,
 	return provider.takeSQLiteSequenceReservation(name)
 }
 
-func (q *sqliteMessageWritesQuerier) persistSequenceReservationOnRollback(name string, id int64) error {
+func (q *sqliteMessageWritesQuerier) persistSequenceReservationOnRollback(name sqlite.SequenceName, id int64) error {
 	if _, inTransaction := q.dbtx.(Tx); !inTransaction {
 		return nil
 	}
 	registrar, ok := q.dbtx.(interface {
-		OnSQLiteRollbackExec(string, ...any) bool
+		OnSQLiteRollbackRestoreSequence(sqlite.SequenceName, int64) bool
 	})
-	if !ok || !registrar.OnSQLiteRollbackExec(`
-		INSERT INTO _sqlite_allocator_sequences (name, value)
-		VALUES (?1, ?2)
-		ON CONFLICT (name) DO UPDATE SET value = max(value, excluded.value)`, name, id) {
-		return fmt.Errorf("SQLite allocator %s cannot preserve its rollback reservation", name)
+	if !ok || !registrar.OnSQLiteRollbackRestoreSequence(name, id) {
+		return fmt.Errorf("SQLite allocator %s cannot preserve its rollback reservation", name.String())
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -309,5 +310,35 @@ func TestMessageSequencesSurviveAutomaticTransactionRollback(t *testing.T) {
 	if nextFanoutID <= fanoutID || nextSecretChatID <= secretChatID {
 		t.Fatalf("automatic rollback reused reserved IDs: allocated=(%d,%d), next=(%d,%d)",
 			fanoutID, secretChatID, nextFanoutID, nextSecretChatID)
+	}
+}
+
+func TestSQLiteAlbumSequenceReservationsUseConstantWriterTransactions(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "album-sequence-reservations.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	for _, count := range []int{1, 10} {
+		var writerTransactions atomic.Int64
+		observedCtx := sqlite.WithWriteQueueObserver(ctx, func() {
+			writerTransactions.Add(1)
+		})
+		tx, err := store.beginWithSQLiteSequenceReservations(observedCtx, count, 0)
+		if err != nil {
+			t.Fatalf("begin with %d fanout reservations: %v", count, err)
+		}
+		if err := tx.Rollback(observedCtx); err != nil {
+			t.Fatalf("roll back %d fanout reservations: %v", count, err)
+		}
+		if got := writerTransactions.Load(); got != 2 {
+			t.Errorf("%d fanout reservations used %d writer transactions, want one reservation transaction and one caller transaction", count, got)
+		}
 	}
 }

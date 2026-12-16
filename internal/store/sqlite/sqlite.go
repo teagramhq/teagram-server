@@ -124,18 +124,23 @@ type Tx struct {
 	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
 	stopContext func() bool
 	releaseOnce sync.Once
-	// Lock order: contextMu before rollbackMu. rollbackMu protects rollbackSQL,
-	// rollbackExecsClosed and finished; release it before taking other locks, running SQL or hooks, or calling finish.
-	rollbackMu          sync.Mutex
-	rollbackSQL         []rollbackExec
-	rollbackExecsClosed bool
-	finished            bool
+	// Lock order: contextMu before rollbackMu. rollbackMu protects rollbackRestores,
+	// rollbackRestoresClosed and finished; release it before taking other locks, running SQL or hooks, or calling finish.
+	rollbackMu             sync.Mutex
+	rollbackRestores       []sequenceRestore
+	rollbackRestoresClosed bool
+	finished               bool
 }
 
-type rollbackExec struct {
-	query string
-	args  []any
+type sequenceRestore struct {
+	name  SequenceName
+	value int64
 }
+
+const sequenceRestoreSQL = `
+	INSERT INTO _sqlite_allocator_sequences (name, value)
+	VALUES (?1, ?2)
+	ON CONFLICT (name) DO UPDATE SET value = max(value, excluded.value)`
 
 type txBackend interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
@@ -203,8 +208,8 @@ func (backend groupedTxBackend) Commit(ctx, _ context.Context, hook func()) erro
 
 func (backend groupedTxBackend) Rollback() error           { return backend.tx.rollback() }
 func (backend groupedTxBackend) OnFinish(hook func()) bool { return backend.tx.onFinish(hook) }
-func (backend groupedTxBackend) OnRollbackExec(query string, args ...any) bool {
-	return backend.tx.onRollbackExec(query, args...)
+func (backend groupedTxBackend) OnRollbackRestoreSequence(name SequenceName, value int64) bool {
+	return backend.tx.onRollbackRestoreSequence(name, value)
 }
 func (groupedTxBackend) IsWriteTransaction() bool { return true }
 
@@ -221,47 +226,46 @@ func (tx *Tx) OnFinish(hook func()) bool {
 	return tx != nil && tx.backend != nil && tx.backend.OnFinish(hook)
 }
 
-// OnRollbackExec schedules a statement outside this transaction's rollback
-// scope. Grouped writes run it after rolling back the caller savepoint; a
-// regular transaction runs it after SQL rollback and before releasing its
-// writer connection.
-func (tx *Tx) OnRollbackExec(query string, args ...any) bool {
-	if tx == nil || tx.backend == nil || query == "" {
+// OnRollbackRestoreSequence preserves an allocated ID outside this
+// transaction's rollback scope. Grouped writes restore it after rolling back
+// the caller savepoint; ordinary transactions restore it after SQL rollback.
+func (tx *Tx) OnRollbackRestoreSequence(name SequenceName, value int64) bool {
+	if tx == nil || tx.backend == nil || name.String() == "" || value <= 0 {
 		return false
 	}
 	if registrar, ok := tx.backend.(interface {
-		OnRollbackExec(string, ...any) bool
+		OnRollbackRestoreSequence(SequenceName, int64) bool
 	}); ok {
-		return registrar.OnRollbackExec(query, args...)
+		return registrar.OnRollbackRestoreSequence(name, value)
 	}
 	tx.rollbackMu.Lock()
 	defer tx.rollbackMu.Unlock()
-	if tx.finished || tx.rollbackExecsClosed {
+	if tx.finished || tx.rollbackRestoresClosed {
 		return false
 	}
-	tx.rollbackSQL = append(tx.rollbackSQL, rollbackExec{query: query, args: append([]any(nil), args...)})
+	tx.rollbackRestores = append(tx.rollbackRestores, sequenceRestore{name: name, value: value})
 	return true
 }
 
-func (tx *Tx) takeRollbackExecs() []rollbackExec {
+func (tx *Tx) takeRollbackRestores() []sequenceRestore {
 	tx.rollbackMu.Lock()
-	tx.rollbackExecsClosed = true
-	statements := append([]rollbackExec(nil), tx.rollbackSQL...)
-	tx.rollbackSQL = nil
+	tx.rollbackRestoresClosed = true
+	restores := append([]sequenceRestore(nil), tx.rollbackRestores...)
+	tx.rollbackRestores = nil
 	tx.rollbackMu.Unlock()
-	return statements
+	return restores
 }
 
-func (tx *Tx) executeRollbackExecs(statements []rollbackExec) error {
+func (tx *Tx) executeRollbackRestores(restores []sequenceRestore) error {
 	if tx.conn == nil {
-		if len(statements) > 0 {
+		if len(restores) > 0 {
 			return errors.New("sqlite: cannot restore sequence reservations without writer connection")
 		}
 		return nil
 	}
 	var result error
-	for _, statement := range statements {
-		if _, err := tx.conn.ExecContext(context.Background(), statement.query, statement.args...); err != nil {
+	for _, restore := range restores {
+		if _, err := tx.conn.ExecContext(context.Background(), sequenceRestoreSQL, restore.name.String(), restore.value); err != nil {
 			result = errors.Join(result, fmt.Errorf("sqlite: execute rollback reservation: %w", err))
 		}
 	}
@@ -269,9 +273,9 @@ func (tx *Tx) executeRollbackExecs(statements []rollbackExec) error {
 }
 
 func (tx *Tx) restoreRollbackReservations(rollbackErr error) error {
-	statements := tx.takeRollbackExecs()
+	restores := tx.takeRollbackRestores()
 	if rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-		if len(statements) == 0 {
+		if len(restores) == 0 {
 			return rollbackErr
 		}
 		restoreErr := fmt.Errorf("sqlite: cannot restore sequence reservations after failed rollback: %w", rollbackErr)
@@ -281,7 +285,7 @@ func (tx *Tx) restoreRollbackReservations(rollbackErr error) error {
 		return restoreErr
 	}
 
-	restoreErr := tx.executeRollbackExecs(statements)
+	restoreErr := tx.executeRollbackRestores(restores)
 	if restoreErr != nil {
 		if tx.failWriter != nil {
 			tx.failWriter(restoreErr)
@@ -1042,7 +1046,7 @@ func (tx *Tx) finish(err error) {
 	tx.releaseOnce.Do(func() {
 		tx.rollbackMu.Lock()
 		tx.finished = true
-		tx.rollbackSQL = nil
+		tx.rollbackRestores = nil
 		tx.rollbackMu.Unlock()
 		tx.stopContextCleanup()
 		if tx.recordError != nil {

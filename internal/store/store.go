@@ -20,6 +20,7 @@ import (
 	"github.com/teagramhq/teagram-server/internal/catalog"
 	"github.com/teagramhq/teagram-server/internal/keycrypt"
 	"github.com/teagramhq/teagram-server/internal/store/db"
+	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
 // Store is the Postgres-backed persistence layer.
@@ -476,25 +477,28 @@ func (s *Store) beginWithSQLiteSequenceReservations(ctx context.Context, fanoutC
 	if fanoutCount < 0 || secretChatCount < 0 {
 		return nil, errors.New("store: SQLite sequence reservation count is negative")
 	}
-	if !s.isSQLite() || fanoutCount+secretChatCount == 0 {
+	if !s.isSQLite() || fanoutCount == 0 && secretChatCount == 0 {
 		return s.begin(ctx)
 	}
-
-	fanoutIDs := make([]int64, 0, fanoutCount)
-	for range fanoutCount {
-		id, err := s.q.NextFanoutID(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("reserve SQLite fanout ID: %w", err)
-		}
-		fanoutIDs = append(fanoutIDs, id)
+	pool, ok := s.pool.(*sqlitePool)
+	if !ok {
+		return nil, errors.New("store: SQLite sequence reservations have no SQLite pool")
 	}
-	secretChatIDs := make([]int64, 0, secretChatCount)
-	for range secretChatCount {
-		id, err := s.q.NextSecretChatID(ctx)
+	fanoutIDs := []int64(nil)
+	if fanoutCount > 0 {
+		var err error
+		fanoutIDs, err = pool.reserveSQLiteSequenceIDs(ctx, sqlite.SequenceMessageFanout, fanoutCount)
 		if err != nil {
-			return nil, fmt.Errorf("reserve SQLite secret chat ID: %w", err)
+			return nil, fmt.Errorf("reserve SQLite fanout IDs: %w", err)
 		}
-		secretChatIDs = append(secretChatIDs, id)
+	}
+	secretChatIDs := []int64(nil)
+	if secretChatCount > 0 {
+		var err error
+		secretChatIDs, err = pool.reserveSQLiteSequenceIDs(ctx, sqlite.SequenceSecretChatID, secretChatCount)
+		if err != nil {
+			return nil, fmt.Errorf("reserve SQLite secret chat IDs: %w", err)
+		}
 	}
 
 	tx, err := s.pool.Begin(ctx)
