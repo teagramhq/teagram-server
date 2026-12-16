@@ -24,14 +24,16 @@ import (
 
 // Store is the Postgres-backed persistence layer.
 type Store struct {
-	pool                  storePool
-	q                     Querier
-	queryForDBTX          func(DBTX) Querier
-	locker                Locker
-	notifier              Notifier
-	fileIDReservationOnce sync.Once
-	fileIDReservationGate chan struct{}
-	cipher                *keycrypt.Cipher
+	pool                             storePool
+	q                                Querier
+	queryForDBTX                     func(DBTX) Querier
+	locker                           Locker
+	notifier                         Notifier
+	fileIDReservationOnce            sync.Once
+	fileIDReservationGate            chan struct{}
+	cipher                           *keycrypt.Cipher
+	sqliteHighFrequencyFlushInterval time.Duration
+	highFrequencyState               *highFrequencyState
 	// blobs is the backend in-flight upload part bytes go to; the parts rows
 	// account for them. Every Store owns one.
 	blobs blob.Store
@@ -226,6 +228,11 @@ type Store struct {
 	// Store for the reason profilePartsSnapshotHook is.
 	profilePartsBeforeAssembleHook func(ownerID, clientFileID int64)
 
+	// userFromDBHook is a test-only pause after the database row has been read
+	// and before its captured status overlay is applied. It makes the flush/read
+	// race deterministic without involving scheduler timing.
+	userFromDBHook func()
+
 	// now reads the clock the client-visible rate-limit wait is measured
 	// against. Production always holds time.Now; it is a field so a test can
 	// pin the remainder of an open window to an exact sub-second value instead
@@ -368,6 +375,17 @@ func WithStatementTimeout(d time.Duration) Option {
 	}
 }
 
+// WithSQLiteHighFrequencyFlushInterval sets how often SQLite presence and
+// typing or message-send rate-limit state is written to the database. It
+// defaults to one second and has no effect in Postgres mode.
+func WithSQLiteHighFrequencyFlushInterval(d time.Duration) Option {
+	return func(s *Store) {
+		if d > 0 {
+			s.sqliteHighFrequencyFlushInterval = d
+		}
+	}
+}
+
 // WithSessionIP enables storage and exposure of client addresses on
 // authorization rows. The default is disabled.
 func WithSessionIP(enabled bool) Option {
@@ -506,15 +524,16 @@ func Open(ctx context.Context, dsn string, encKey []byte, opts ...Option) (*Stor
 		return nil, err
 	}
 	s := &Store{
-		cipher:                 cipher,
-		maxChannelParticipants: defaultMaxChannelParticipants,
-		maxChannelsPerUser:     defaultMaxChannelsPerUser,
-		maxContactsPerUser:     MaxContactsPerUser,
-		newChannelID:           randomChannelID,
-		newPollID:              randomPollID,
-		log:                    slog.Default(),
-		sessionDeviceLabels:    true,
-		now:                    time.Now,
+		cipher:                           cipher,
+		maxChannelParticipants:           defaultMaxChannelParticipants,
+		maxChannelsPerUser:               defaultMaxChannelsPerUser,
+		maxContactsPerUser:               MaxContactsPerUser,
+		newChannelID:                     randomChannelID,
+		newPollID:                        randomPollID,
+		log:                              slog.Default(),
+		sessionDeviceLabels:              true,
+		now:                              time.Now,
+		sqliteHighFrequencyFlushInterval: DefaultSQLiteHighFrequencyFlushInterval,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -780,9 +799,13 @@ func (s *Store) checkSchema(ctx context.Context, q queryRower) error {
 
 // Close releases the connection pool.
 func (s *Store) Close() error {
+	var stateErr error
+	if s.highFrequencyState != nil {
+		stateErr = s.highFrequencyState.close()
+	}
 	s.pool.Close()
 	if closer, ok := s.pool.(interface{ closeError() error }); ok {
-		return closer.closeError()
+		return errors.Join(stateErr, closer.closeError())
 	}
-	return nil
+	return stateErr
 }

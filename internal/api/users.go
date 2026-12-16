@@ -60,7 +60,7 @@ func (h *handlers) handleResolvePhone(r *mtproto.Request) (bin.Encoder, error) {
 	user, ok, err := h.store.UserByPhone(r.Ctx, phone)
 	if err != nil {
 		h.log.Error("resolve phone: lookup", "user_id", r.UserID, "err", err)
-		return nil, errInternal
+		return nil, storeReadRPCError(err)
 	}
 	if !ok {
 		return nil, errPhoneNotOccupied
@@ -324,7 +324,7 @@ func (h *handlers) handleContactsSearch(r *mtproto.Request) (bin.Encoder, error)
 	}
 	if contactsErr != nil {
 		h.log.Error("contacts.search: store query", "user_id", r.UserID, "err", contactsErr)
-		return nil, errInternal
+		return nil, storeReadRPCError(contactsErr)
 	}
 	if memberChannelsErr != nil {
 		h.log.Error("contacts.search: member channels", "user_id", r.UserID, "err", memberChannelsErr)

@@ -325,6 +325,7 @@ TestDialogPartnersEmpty	uses PostgreSQL raw dialog partner SQL
 TestDialogPartnersExcludesChatDialogs	uses PostgreSQL raw dialog partner SQL
 TestDialogPartnersIgnoresDeletedDialog	uses PostgreSQL raw dialog partner SQL
 TestDialogPartnersReturnsPartnersOnly	uses PostgreSQL raw dialog partner SQL
+TestDialogPinsPeerSnapshotCancellationKeepsConnectionReusable	verifies PostgreSQL connection reuse after snapshot cancellation
 TestDialogsAndReadState	uses PostgreSQL raw query pools and unread aggregation
 TestDialogsPaging	uses PostgreSQL raw query pools and unread aggregation
 TestDialogsWithPinsUsesCustomPlans	uses StorePool raw SQL for PostgreSQL dialog page plans
@@ -443,6 +444,7 @@ TestForwardSkipsTombstoningPostsBeforeSharedFileLock	uses PostgreSQL savepoints 
 TestGenericFanOutCannotForgeChatPhotoServiceAction	calls SQLite PENDING query MarkPhotoFileStored
 TestGetNotifySettingsDoesNotWaitOnPeerWriteLocks	uses StorePool raw SQL and PostgreSQL peer row locks
 TestGroupChannelPermissionStateMigrationPreservesDataAndChecksValues	uses PostgreSQL migration history and schema inspection
+TestHighFrequencyHydrationReadsRetryOverlappingFlushes	uses PostgreSQL repeatable-read snapshots to force a flush between user query and status capture
 TestHistoricalCustomEmojiChannelMessagesRespectHistoryFloor	calls SQLite PENDING query StickerFilesForOwner
 TestHistoryFloorSurvivesIdempotentJoinAndUnbanAndRefreshesAfterLeave	uses PostgreSQL savepoints for unique channel ID retries
 TestHistoryPageAroundReadsOnlyItsWindow	asserts a PostgreSQL EXPLAIN plan at scale

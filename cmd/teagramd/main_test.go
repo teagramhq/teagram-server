@@ -30,6 +30,17 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
+func TestStoreCloseFailureIsReturnedOnShutdown(t *testing.T) {
+	flushErr := errors.New("flush SQLite high-frequency state: reject status flush")
+	runErr := func() (runErr error) {
+		defer closeStoreOnReturn(slog.New(slog.DiscardHandler), func() error { return flushErr }, &runErr)
+		return nil
+	}()
+	if !errors.Is(runErr, flushErr) || !strings.Contains(runErr.Error(), "store close") {
+		t.Fatalf("shutdown error = %v, want joined store close flush error", runErr)
+	}
+}
+
 func TestPhotoThumbSupervisorFailureDisablesDerivativesWithoutAbortingStartup(t *testing.T) {
 	var logs bytes.Buffer
 	startupErr := errors.New("worker unavailable")

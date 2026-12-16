@@ -192,6 +192,7 @@ func runAdminCommandWithEUID(args []string, stdin io.Reader, stderr io.Writer, e
 		store.WithLogger(quietLog),
 		store.WithPoolConfig(cfg.PostgresPool),
 		store.WithStatementTimeout(cfg.StatementTimeout),
+		store.WithSQLiteHighFrequencyFlushInterval(cfg.SQLiteHighFrequencyFlushInterval),
 		store.WithSessionIP(cfg.SessionIP),
 		store.WithSessionDeviceLabels(cfg.SessionDeviceLabels),
 		store.WithoutBlobStore(),
@@ -296,6 +297,7 @@ func runAdminCreateUserCommand(args []string, stdin io.Reader, stderr io.Writer)
 		store.WithLogger(quietLog),
 		store.WithPoolConfig(cfg.PostgresPool),
 		store.WithStatementTimeout(cfg.StatementTimeout),
+		store.WithSQLiteHighFrequencyFlushInterval(cfg.SQLiteHighFrequencyFlushInterval),
 		store.WithSessionIP(cfg.SessionIP),
 		store.WithSessionDeviceLabels(cfg.SessionDeviceLabels),
 		store.WithoutBlobStore(),
@@ -415,6 +417,7 @@ func runMaintenanceCommand(args []string, log *slog.Logger, _ io.Writer, stderr 
 	storeOptions := []store.Option{
 		store.WithLogger(log),
 		store.WithPoolConfig(cfg.PostgresPool),
+		store.WithSQLiteHighFrequencyFlushInterval(cfg.SQLiteHighFrequencyFlushInterval),
 		store.WithSessionIP(cfg.SessionIP),
 		store.WithSessionDeviceLabels(cfg.SessionDeviceLabels),
 		store.WithoutBlobStore(),
@@ -604,6 +607,7 @@ func runInviteCommand(args []string, log *slog.Logger, stdout, stderr io.Writer)
 		store.WithLogger(log),
 		store.WithPoolConfig(cfg.PostgresPool),
 		store.WithStatementTimeout(cfg.StatementTimeout),
+		store.WithSQLiteHighFrequencyFlushInterval(cfg.SQLiteHighFrequencyFlushInterval),
 		store.WithSessionIP(cfg.SessionIP),
 		store.WithSessionDeviceLabels(cfg.SessionDeviceLabels),
 		store.WithoutBlobStore(),
@@ -748,6 +752,7 @@ func runBotCommandWithIO(args []string, log *slog.Logger, stdin io.Reader, stdou
 		store.WithLogger(log),
 		store.WithPoolConfig(cfg.PostgresPool),
 		store.WithStatementTimeout(cfg.StatementTimeout),
+		store.WithSQLiteHighFrequencyFlushInterval(cfg.SQLiteHighFrequencyFlushInterval),
 		store.WithSessionIP(cfg.SessionIP),
 		store.WithSessionDeviceLabels(cfg.SessionDeviceLabels),
 		store.WithoutBlobStore(),
@@ -1055,7 +1060,7 @@ func serveUntilBotAPIError(ctx context.Context, failures <-chan error, serve fun
 	}
 }
 
-func runAtBlobModePath(log *slog.Logger, blobModePath string) error {
+func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 	if err := validateServeEnvironment(); err != nil {
 		return err
 	}
@@ -1133,16 +1138,13 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) error {
 		store.WithAuthKeyUnbindLogging(cfg.LogAuthKeyUnbinds), store.WithBlobStore(blobs),
 		store.WithPoolConfig(cfg.PostgresPool),
 		store.WithStatementTimeout(cfg.StatementTimeout),
+		store.WithSQLiteHighFrequencyFlushInterval(cfg.SQLiteHighFrequencyFlushInterval),
 		store.WithSessionIP(cfg.SessionIP),
 		store.WithSessionDeviceLabels(cfg.SessionDeviceLabels))
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if cerr := st.Close(); cerr != nil {
-			log.Error("store close", "err", cerr)
-		}
-	}()
+	defer closeStoreOnReturn(log, st.Close, &runErr)
 	wipeGeneration := ""
 	if cfg.AdvertiseDemoGuestSignUp {
 		wipeGeneration, err = st.DemoWipeGeneration(ctx)
@@ -1344,8 +1346,8 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) error {
 	}
 	cfg.WarnPreAuthLifetime(log)
 
-	// Connection lifecycle callback: when a session binds or closes, record the
-	// status change and notify other replicas.
+	// Each session bind or last disconnect records one users status transition.
+	// In SQLite, SetUserStatus shares account.updateStatus's high-frequency buffer.
 	server.OnStatusChange(func(ctx context.Context, userID int64, online bool) {
 		if err := st.SetUserStatus(ctx, userID, online); err != nil {
 			log.Error("set user status", "user_id", userID, "online", online, "err", err)
@@ -1552,6 +1554,13 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) error {
 	return serveUntilBotAPIError(ctx, botAPIErrors, func(ctx context.Context) error {
 		return serveMTProto(ctx, server, ln, websocketLn, publicWebSocket)
 	})
+}
+
+func closeStoreOnReturn(log *slog.Logger, closeStore func() error, runErr *error) {
+	if closeErr := closeStore(); closeErr != nil {
+		log.Error("store close", "err", closeErr)
+		*runErr = errors.Join(*runErr, fmt.Errorf("store close: %w", closeErr))
+	}
 }
 
 func listenerDiscoveryDocuments(cfg config.Config, pub *rsa.PublicKey, wipeGeneration string) (discovery.Document, discovery.Document, error) {
