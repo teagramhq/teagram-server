@@ -112,7 +112,8 @@ func (pool *sqlitePool) nextSQLiteSequenceID(ctx context.Context, name sqlite.Se
 }
 
 type sqlitePoolTx struct {
-	tx          *sqlite.Tx
+	tx *sqlite.Tx
+	// sequenceMu is a leaf lock: release it before SQL, hooks, or any other lock.
 	sequenceMu  sync.Mutex
 	sequenceIDs map[sqlite.SequenceName][]int64
 }
@@ -139,10 +140,13 @@ func (tx *sqlitePoolTx) takeSQLiteSequenceReservation(name sqlite.SequenceName) 
 	return id, true
 }
 
-func (tx *sqlitePoolTx) nextSQLiteSequenceID(ctx context.Context, name sqlite.SequenceName) (int64, error) {
-	ids, err := reserveSQLiteSequenceBlock(ctx, tx.tx, name, 1)
+func (tx *sqlitePoolTx) allocateSQLiteSecretChatIDAfterCharge(ctx context.Context) (int64, error) {
+	ids, err := reserveSQLiteSequenceBlock(ctx, tx.tx, sqlite.SequenceSecretChatID, 1)
 	if err != nil {
 		return 0, err
+	}
+	if !tx.tx.OnRollbackRestoreSequence(sqlite.SequenceSecretChatID, ids[0]) {
+		return 0, fmt.Errorf("SQLite allocator %s cannot preserve its rollback reservation", sqlite.SequenceSecretChatID.String())
 	}
 	return ids[0], nil
 }

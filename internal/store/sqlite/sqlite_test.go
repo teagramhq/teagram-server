@@ -583,20 +583,7 @@ func allocateTestSequenceID(t *testing.T, ctx context.Context, tx *Tx, name Sequ
 	return id
 }
 
-func allocateDurableSequenceID(t *testing.T, db *DB, name SequenceName) int64 {
-	t.Helper()
-	query := `INSERT INTO _sqlite_allocator_sequences (name, value)
-		VALUES (?1, 1)
-		ON CONFLICT (name) DO UPDATE SET value = value + 1
-		RETURNING value`
-	var id int64
-	if err := db.WriteQueryRowContext(context.Background(), query, name.String()).Scan(&id); err != nil {
-		t.Fatalf("allocate durable %s: %v", name.String(), err)
-	}
-	return id
-}
-
-func triggerOuterRollbackFailure(t *testing.T, db *DB, connector *rollbackFailureConnector, durableReservations *[2]int64) (int64, int64) {
+func triggerOuterRollbackFailure(t *testing.T, db *DB, connector *rollbackFailureConnector) (int64, int64) {
 	t.Helper()
 	ctx := context.Background()
 	first, err := db.BeginWriteTx(ctx)
@@ -604,18 +591,7 @@ func triggerOuterRollbackFailure(t *testing.T, db *DB, connector *rollbackFailur
 		t.Fatalf("begin first caller: %v", err)
 	}
 	cleanupWriteTx(t, first)
-	var fanoutID, secretChatID int64
-	if durableReservations == nil {
-		fanoutID, secretChatID = allocateSequenceIDsWithRollback(t, ctx, first)
-	} else {
-		fanoutID, secretChatID = durableReservations[0], durableReservations[1]
-		if !first.OnRollbackRestoreSequence(SequenceMessageFanout, fanoutID) {
-			t.Fatal("register durable fanout sequence reservation")
-		}
-		if !first.OnRollbackRestoreSequence(SequenceSecretChatID, secretChatID) {
-			t.Fatal("register durable secret-chat sequence reservation")
-		}
-	}
+	fanoutID, secretChatID := allocateSequenceIDsWithRollback(t, ctx, first)
 	if _, err := first.ExecContext(ctx, "FIRST"); err != nil {
 		t.Fatalf("write first caller: %v", err)
 	}
@@ -678,7 +654,7 @@ func TestSequenceIDsSurviveOuterRollbackFailureAndCleanRestore(t *testing.T) {
 	rollbackErr := errors.New("outer rollback failed")
 	connector := &rollbackFailureConnector{rollbackErr: rollbackErr}
 	db := openRollbackFailureTestDB(t, connector)
-	fanoutID, secretChatID := triggerOuterRollbackFailure(t, db, connector, nil)
+	fanoutID, secretChatID := triggerOuterRollbackFailure(t, db, connector)
 
 	next, err := db.BeginWriteTx(context.Background())
 	if err != nil {
@@ -706,8 +682,6 @@ func TestSequenceRestoreFailureMarksGroupedWriterUnavailable(t *testing.T) {
 	}
 	t.Cleanup(func() { closeTestDB(t, db) })
 	ctx := context.Background()
-	fanoutID := allocateDurableSequenceID(t, db, SequenceMessageFanout)
-	secretChatID := allocateDurableSequenceID(t, db, SequenceSecretChatID)
 	if err := db.writer.Close(); err != nil {
 		t.Fatalf("close original writer pool: %v", err)
 	}
@@ -715,7 +689,10 @@ func TestSequenceRestoreFailureMarksGroupedWriterUnavailable(t *testing.T) {
 	db.writer = sql.OpenDB(connector)
 	db.writer.SetMaxOpenConns(1)
 	db.serverAdminGuard = false
-	failedFanoutID, failedSecretChatID := triggerOuterRollbackFailure(t, db, connector, &[2]int64{fanoutID, secretChatID})
+	failedFanoutID, failedSecretChatID := triggerOuterRollbackFailure(t, db, connector)
+	if failedFanoutID <= 0 || failedSecretChatID <= 0 {
+		t.Fatalf("transactional allocations = (%d,%d), want positive sequence IDs", failedFanoutID, failedSecretChatID)
+	}
 
 	_, err = db.BeginWriteTx(ctx)
 	if err == nil {
@@ -729,18 +706,6 @@ func TestSequenceRestoreFailureMarksGroupedWriterUnavailable(t *testing.T) {
 	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("close database after failed sequence restore: %v", err)
-	}
-
-	reopened, err := Open(path, testKey(), Options{})
-	if err != nil {
-		t.Fatalf("reopen SQLite database: %v", err)
-	}
-	t.Cleanup(func() { closeTestDB(t, reopened) })
-	nextFanoutID := allocateDurableSequenceID(t, reopened, SequenceMessageFanout)
-	nextSecretChatID := allocateDurableSequenceID(t, reopened, SequenceSecretChatID)
-	if nextFanoutID <= failedFanoutID || nextSecretChatID <= failedSecretChatID {
-		t.Fatalf("failed restore allowed sequence reuse after reopen: allocated=(%d,%d), next=(%d,%d)",
-			failedFanoutID, failedSecretChatID, nextFanoutID, nextSecretChatID)
 	}
 }
 

@@ -183,6 +183,16 @@ func (tx *notifyingTx) OnSQLiteRollbackRestoreSequence(name sqlite.SequenceName,
 	return ok && registrar.OnSQLiteRollbackRestoreSequence(name, value)
 }
 
+func (tx *notifyingTx) allocateSQLiteSecretChatIDAfterCharge(ctx context.Context) (int64, error) {
+	allocator, ok := tx.Tx.(interface {
+		allocateSQLiteSecretChatIDAfterCharge(context.Context) (int64, error)
+	})
+	if !ok {
+		return 0, errors.New("store: transaction cannot allocate a SQLite sequence ID")
+	}
+	return allocator.allocateSQLiteSecretChatIDAfterCharge(ctx)
+}
+
 func (tx *notifyingTx) finishTransactionLocks() {
 	release := func() {
 		if err := tx.locker.ReleaseTransactionLocks(tx); err != nil {

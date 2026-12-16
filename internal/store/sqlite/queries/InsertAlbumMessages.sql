@@ -12,9 +12,10 @@ WITH args AS MATERIALIZED (
            sqlc.arg(fanout_ids) AS fanout_ids,
            sqlc.arg(file_ids) AS file_ids,
            sqlc.arg(grouped_id) AS grouped_id,
-           sqlc.arg(entities) AS entities
+           sqlc.arg(entities) AS entities,
+           sqlite_now_unix_micros() AS date
 )
-INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id,
+INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id, date,
                       fanout_id, file_id, grouped_id, entities)
 SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER),
@@ -25,6 +26,7 @@ SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[4]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[5]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[6]') AS INTEGER),
+       args.date,
        CAST(json_extract(batch_rows.value, '$[7]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[8]') AS INTEGER),
        args.grouped_id,

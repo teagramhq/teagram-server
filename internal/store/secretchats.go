@@ -130,13 +130,14 @@ func (c SecretChat) Other(userID int64) int64 {
 // budget is the per-account allowance for creating rows, charged inside this
 // transaction; a zero RateLimitConfig leaves the call unbudgeted. The order
 // inside the transaction is deliberate: dedup, then the block decision, then the
-// outstanding cap, then the charge, then the id use and the insert. Only an
+// outstanding cap, then the charge, then the id allocation and the insert. Only an
 // otherwise valid new row pays. A dedup hit, a block refusal and a cap refusal
 // leave the budget counter untouched, and a refusal from the budget rolls its
-// charge back. SQLite commits the ID reservation before opening this
-// transaction, so an unused ID can leave a sequence gap on any refusal or
-// rollback. Dedup comes before the block decision so a resend returns the
-// stored answer, withheld or not, whatever the block state is now.
+// charge back. SQLite allocates the ID in this transaction only after every
+// refusal and the budget charge have passed. The returned ID is not exposed
+// unless the row and sequence update commit together. Dedup comes before the
+// block decision so a resend returns the stored answer, withheld or not,
+// whatever the block state is now.
 //
 // When randomID is non-zero, a prior row with the same (adminID, randomID) is
 // returned instead of creating a new one. This implements client-side dedup: a
@@ -152,7 +153,7 @@ func (c SecretChat) Other(userID int64) int64 {
 // writeMu in internal/mtproto/send.go. The counter row lock the charge takes is
 // acquired after them and is the last lock this transaction takes.
 func (s *Store) CreateSecretChatRequest(ctx context.Context, adminID, participantID int64, gA, gAHash []byte, randomID int64, budget RateLimitConfig) (SecretChat, bool, error) {
-	tx, err := s.beginWithSQLiteSequenceReservations(ctx, 0, 1)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return SecretChat{}, false, fmt.Errorf("begin: %w", err)
 	}
@@ -201,7 +202,18 @@ func (s *Store) CreateSecretChatRequest(ctx context.Context, adminID, participan
 		return SecretChat{}, false, err
 	}
 
-	id, err := qtx.NextSecretChatID(ctx)
+	var id int64
+	if s.isSQLite() {
+		allocator, ok := tx.(interface {
+			allocateSQLiteSecretChatIDAfterCharge(context.Context) (int64, error)
+		})
+		if !ok {
+			return SecretChat{}, false, errors.New("SQLite secret chat ID allocator is unavailable")
+		}
+		id, err = allocator.allocateSQLiteSecretChatIDAfterCharge(ctx)
+	} else {
+		id, err = qtx.NextSecretChatID(ctx)
+	}
 	if err != nil {
 		return SecretChat{}, false, fmt.Errorf("next id: %w", err)
 	}

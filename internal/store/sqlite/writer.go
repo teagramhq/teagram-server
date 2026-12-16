@@ -53,8 +53,9 @@ type groupedWrite struct {
 	stop          chan struct{}
 	done          chan struct{}
 	stopOnce      sync.Once
-	failureMu     sync.Mutex
-	failure       error
+	// failureMu is a leaf lock; release it before SQL, hooks, or other locks.
+	failureMu sync.Mutex
+	failure   error
 }
 
 // groupedWriteTimer lets writer tests advance batch deadlines without wall-clock timing.

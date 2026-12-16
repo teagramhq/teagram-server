@@ -302,9 +302,10 @@ WITH args AS MATERIALIZED (
            ?10 AS fanout_ids,
            ?11 AS file_ids,
            ?12 AS grouped_id,
-           ?13 AS entities
+           ?13 AS entities,
+           sqlite_now_unix_micros() AS date
 )
-INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id,
+INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id, date,
                       fanout_id, file_id, grouped_id, entities)
 SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER),
@@ -315,6 +316,7 @@ SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[4]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[5]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[6]') AS INTEGER),
+       args.date,
        CAST(json_extract(batch_rows.value, '$[7]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[8]') AS INTEGER),
        args.grouped_id,
@@ -372,15 +374,17 @@ WITH args AS MATERIALIZED (
            ?7 AS reply_to_msg_id,
            ?8 AS grouped_id,
            ?9 AS post_author,
-           ?10 AS entities
+           ?10 AS entities,
+           sqlite_now_unix_micros() AS date
 )
 INSERT INTO channel_messages (
-    channel_id, local_id, from_id, message, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities
+    channel_id, local_id, from_id, message, date, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities
 )
 SELECT args.channel_id,
        CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
        args.from_id,
        json_extract(batch_rows.value, '$[1]'),
+       args.date,
        CAST(json_extract(batch_rows.value, '$[2]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[3]') AS INTEGER),
        args.reply_to_msg_id,

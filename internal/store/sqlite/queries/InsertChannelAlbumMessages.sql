@@ -9,15 +9,17 @@ WITH args AS MATERIALIZED (
            sqlc.narg(reply_to_msg_id) AS reply_to_msg_id,
            sqlc.arg(grouped_id) AS grouped_id,
            sqlc.narg(post_author) AS post_author,
-           sqlc.arg(entities) AS entities
+           sqlc.arg(entities) AS entities,
+           sqlite_now_unix_micros() AS date
 )
 INSERT INTO channel_messages (
-    channel_id, local_id, from_id, message, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities
+    channel_id, local_id, from_id, message, date, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities
 )
 SELECT args.channel_id,
        CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
        args.from_id,
        json_extract(batch_rows.value, '$[1]'),
+       args.date,
        CAST(json_extract(batch_rows.value, '$[2]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[3]') AS INTEGER),
        args.reply_to_msg_id,

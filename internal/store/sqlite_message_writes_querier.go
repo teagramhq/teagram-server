@@ -275,6 +275,9 @@ func (q *sqliteMessageWritesQuerier) nextSequenceID(ctx context.Context, name sq
 	if id, ok := q.takeReservedSequenceID(name); ok {
 		return id, nil
 	}
+	if _, inTransaction := q.dbtx.(Tx); inTransaction {
+		return 0, fmt.Errorf("SQLite allocator %s has no durable ID reservation", name.String())
+	}
 	provider, ok := q.dbtx.(interface {
 		nextSQLiteSequenceID(context.Context, sqlite.SequenceName) (int64, error)
 	})
@@ -283,9 +286,6 @@ func (q *sqliteMessageWritesQuerier) nextSequenceID(ctx context.Context, name sq
 	}
 	id, err := provider.nextSQLiteSequenceID(ctx, name)
 	if err != nil {
-		return 0, err
-	}
-	if err := q.persistSequenceReservationOnRollback(name, id); err != nil {
 		return 0, err
 	}
 	return id, nil
@@ -299,19 +299,6 @@ func (q *sqliteMessageWritesQuerier) takeReservedSequenceID(name sqlite.Sequence
 		return 0, false
 	}
 	return provider.takeSQLiteSequenceReservation(name)
-}
-
-func (q *sqliteMessageWritesQuerier) persistSequenceReservationOnRollback(name sqlite.SequenceName, id int64) error {
-	if _, inTransaction := q.dbtx.(Tx); !inTransaction {
-		return nil
-	}
-	registrar, ok := q.dbtx.(interface {
-		OnSQLiteRollbackRestoreSequence(sqlite.SequenceName, int64) bool
-	})
-	if !ok || !registrar.OnSQLiteRollbackRestoreSequence(name, id) {
-		return fmt.Errorf("SQLite allocator %s cannot preserve its rollback reservation", name.String())
-	}
-	return nil
 }
 
 func (q *sqliteMessageWritesQuerier) withWriteTx(ctx context.Context, fn func(DBTX) error) error {
