@@ -501,6 +501,46 @@ func TestOuterRollbackFailureDiscardsWriterConnection(t *testing.T) {
 	}
 }
 
+func TestRollbackFailureWithSequenceReservationFailsWriterClosed(t *testing.T) {
+	rollbackErr := errors.New("driver rollback failed")
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	close(releaseRollback)
+	pool := sql.OpenDB(&failingRollbackConnector{
+		rollbackStarted: rollbackStarted,
+		releaseRollback: releaseRollback,
+		rollbackErr:     rollbackErr,
+	})
+	db := &DB{writer: pool, reader: pool}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil && !errors.Is(err, rollbackErr) {
+			t.Errorf("close database: %v", err)
+		}
+	})
+
+	tx, err := db.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin writer transaction: %v", err)
+	}
+	if !tx.OnRollbackExec(sequenceReservationTestSQL, "message_fanout_seq", int64(1)) {
+		t.Fatal("register fanout sequence reservation")
+	}
+	if err := tx.Rollback(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("rollback error = %v, want driver error %v", err, rollbackErr)
+	}
+
+	next, err := db.BeginWriteTx(context.Background())
+	if err == nil {
+		if commitErr := next.Commit(); commitErr != nil {
+			t.Fatalf("commit transaction after unexpected writer recovery: %v", commitErr)
+		}
+		t.Fatal("writer accepted a new transaction after it could not restore a sequence reservation")
+	}
+	if err := db.Close(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("close error = %v, want recorded rollback error %v", err, rollbackErr)
+	}
+}
+
 const sequenceReservationTestSQL = `
 	INSERT INTO _sqlite_allocator_sequences (name, value)
 	VALUES (?1, ?2)

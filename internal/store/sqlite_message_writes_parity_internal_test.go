@@ -1102,6 +1102,164 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	}
 }
 
+func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
+	pgtest.SkipSQLiteParity(t)
+	t.Parallel()
+	ctx, postgres, sqliteStore := openMessageWritesParityPair(t)
+
+	seed := func(s *Store) (User, User) {
+		t.Helper()
+		owner, err := s.CreateUser(ctx, "+15559872001")
+		if err != nil {
+			t.Fatalf("create owner: %v", err)
+		}
+		peer, err := s.CreateUser(ctx, "+15559872002")
+		if err != nil {
+			t.Fatalf("create peer: %v", err)
+		}
+		return owner, peer
+	}
+	postgresOwner, postgresPeer := seed(postgres)
+	sqliteOwner, sqlitePeer := seed(sqliteStore)
+
+	dialects := []struct {
+		name        string
+		store       *Store
+		owner, peer User
+	}{
+		{name: "Postgres", store: postgres, owner: postgresOwner, peer: postgresPeer},
+		{name: "SQLite", store: sqliteStore, owner: sqliteOwner, peer: sqlitePeer},
+	}
+	for _, dialect := range dialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			newDialogs := func(caseID int) db.UpsertDialogsParams {
+				peerID := int64(900_000 + caseID*2)
+				return db.UpsertDialogsParams{
+					OwnerIds: []int64{dialect.owner.ID, dialect.peer.ID}, PeerType: int16(PeerTypeUser),
+					PeerIds: []int64{peerID, peerID + 1}, TopMessages: []int64{3, 4},
+					UnreadCounts: []int32{1, 2},
+				}
+			}
+			for caseID, mismatch := range []struct {
+				name   string
+				mutate func(*db.UpsertDialogsParams)
+			}{
+				{name: "owner ids", mutate: func(arg *db.UpsertDialogsParams) { arg.OwnerIds = arg.OwnerIds[:1] }},
+				{name: "peer ids", mutate: func(arg *db.UpsertDialogsParams) { arg.PeerIds = arg.PeerIds[:1] }},
+				{name: "top messages", mutate: func(arg *db.UpsertDialogsParams) { arg.TopMessages = arg.TopMessages[:1] }},
+				{name: "unread counts", mutate: func(arg *db.UpsertDialogsParams) { arg.UnreadCounts = arg.UnreadCounts[:1] }},
+			} {
+				t.Run("UpsertDialogs/"+mismatch.name, func(t *testing.T) {
+					arg := newDialogs(caseID)
+					mismatch.mutate(&arg)
+					if err := dialect.store.q.UpsertDialogs(ctx, arg); err == nil {
+						t.Error("UpsertDialogs accepted mismatched parallel arrays")
+					}
+					assertMessageWriteRowsAbsent(t, ctx, dialect.store,
+						`SELECT count(*) FROM dialogs WHERE owner_id = $1 AND peer_id = $2`,
+						`SELECT count(*) FROM dialogs WHERE owner_id = ?1 AND peer_id = ?2`,
+						dialect.owner.ID, arg.PeerIds[0],
+					)
+				})
+			}
+
+			newEvents := func(caseID int) db.InsertNewMessageEventsParams {
+				pts := int64(1000 + caseID*2)
+				return db.InsertNewMessageEventsParams{
+					OwnerIds: []int64{dialect.owner.ID, dialect.owner.ID}, Pts: []int64{pts, pts + 1},
+					Type: int16(EventNewMessage), LocalIds: []int64{1, 2},
+				}
+			}
+			for caseID, mismatch := range []struct {
+				name   string
+				mutate func(*db.InsertNewMessageEventsParams)
+			}{
+				{name: "owner ids", mutate: func(arg *db.InsertNewMessageEventsParams) { arg.OwnerIds = arg.OwnerIds[:1] }},
+				{name: "pts", mutate: func(arg *db.InsertNewMessageEventsParams) { arg.Pts = arg.Pts[:1] }},
+				{name: "local ids", mutate: func(arg *db.InsertNewMessageEventsParams) { arg.LocalIds = arg.LocalIds[:1] }},
+			} {
+				t.Run("InsertNewMessageEvents/"+mismatch.name, func(t *testing.T) {
+					argCaseID := caseID + 100
+					pts := int64(1000 + argCaseID*2)
+					arg := newEvents(argCaseID)
+					mismatch.mutate(&arg)
+					if err := dialect.store.q.InsertNewMessageEvents(ctx, arg); err == nil {
+						t.Error("InsertNewMessageEvents accepted mismatched parallel arrays")
+					}
+					assertMessageWriteRowsAbsent(t, ctx, dialect.store,
+						`SELECT count(*) FROM message_events WHERE owner_id = $1 AND pts IN ($2, $3)`,
+						`SELECT count(*) FROM message_events WHERE owner_id = ?1 AND pts IN (?2, ?3)`,
+						dialect.owner.ID, pts, pts+1,
+					)
+				})
+			}
+
+			newAlbum := func(caseID int) db.InsertAlbumMessagesParams {
+				localID := int64(2000 + caseID*2)
+				return db.InsertAlbumMessagesParams{
+					OwnerIds: []int64{dialect.owner.ID, dialect.owner.ID}, LocalIds: []int64{localID, localID + 1},
+					PeerType: int16(PeerTypeUser), PeerIds: []int64{dialect.peer.ID, dialect.peer.ID},
+					FromID: dialect.owner.ID, Texts: []string{"first", "second"}, Outs: []bool{true, true},
+					RandomIds: []int64{71, 72}, PeerLocalIds: []int64{11, 12}, FanoutIds: []int64{0, 0},
+					FileIds: []int64{0, 0}, GroupedID: 9101, Entities: []string{"", ""},
+				}
+			}
+			for caseID, mismatch := range []struct {
+				name   string
+				mutate func(*db.InsertAlbumMessagesParams)
+			}{
+				{name: "owner ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.OwnerIds = arg.OwnerIds[:1] }},
+				{name: "local ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.LocalIds = arg.LocalIds[:1] }},
+				{name: "peer ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.PeerIds = arg.PeerIds[:1] }},
+				{name: "texts", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Texts = arg.Texts[:1] }},
+				{name: "outs", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Outs = arg.Outs[:1] }},
+				{name: "random ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.RandomIds = arg.RandomIds[:1] }},
+				{name: "peer local ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.PeerLocalIds = arg.PeerLocalIds[:1] }},
+				{name: "fanout ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.FanoutIds = arg.FanoutIds[:1] }},
+				{name: "file ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.FileIds = arg.FileIds[:1] }},
+				{name: "entities", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities = arg.Entities[:1] }},
+			} {
+				t.Run("InsertAlbumMessages/"+mismatch.name, func(t *testing.T) {
+					argCaseID := caseID + 200
+					localID := int64(2000 + argCaseID*2)
+					arg := newAlbum(argCaseID)
+					mismatch.mutate(&arg)
+					if err := dialect.store.q.InsertAlbumMessages(ctx, arg); err == nil {
+						t.Error("InsertAlbumMessages accepted mismatched parallel arrays")
+					}
+					assertMessageWriteRowsAbsent(t, ctx, dialect.store,
+						`SELECT count(*) FROM messages WHERE owner_id = $1 AND local_id IN ($2, $3)`,
+						`SELECT count(*) FROM messages WHERE owner_id = ?1 AND local_id IN (?2, ?3)`,
+						dialect.owner.ID, localID, localID+1,
+					)
+				})
+			}
+		})
+	}
+}
+
+func assertMessageWriteRowsAbsent(t *testing.T, ctx context.Context, s *Store, postgresSQL, sqliteSQL string, args ...any) {
+	t.Helper()
+	rows, err := messageWriteRows(ctx, s, postgresSQL, sqliteSQL, args...)
+	if err != nil {
+		t.Fatalf("count rows after rejected write: %v", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("count query returned no result")
+	}
+	var count int64
+	if err := rows.Scan(&count); err != nil {
+		t.Fatalf("scan row count: %v", err)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read row count: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("rejected write left %d matching rows, want none", count)
+	}
+}
+
 func readMessageWriteIntRows(ctx context.Context, s *Store, postgresSQL, sqliteSQL string, columnCount int, args ...any) ([][]int64, error) {
 	rows, err := messageWriteRows(ctx, s, postgresSQL, sqliteSQL, args...)
 	if err != nil {

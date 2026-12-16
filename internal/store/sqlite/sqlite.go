@@ -78,6 +78,7 @@ type DB struct {
 	lifecycleMu    sync.Mutex
 	lifecycleCond  *sync.Cond
 	lifecycleErr   error
+	writerFailed   error
 	activeResource int
 	closing        bool
 }
@@ -119,6 +120,7 @@ type Tx struct {
 	ctx         context.Context
 	release     func()
 	recordError func(error)
+	failWriter  func(error)
 	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
 	stopContext func() bool
 	releaseOnce sync.Once
@@ -241,13 +243,20 @@ func (tx *Tx) OnRollbackExec(query string, args ...any) bool {
 	return true
 }
 
-func (tx *Tx) runRollbackExecs() error {
+func (tx *Tx) takeRollbackExecs() []rollbackExec {
 	tx.rollbackMu.Lock()
 	tx.rollbackExecsClosed = true
 	statements := append([]rollbackExec(nil), tx.rollbackSQL...)
 	tx.rollbackSQL = nil
 	tx.rollbackMu.Unlock()
+	return statements
+}
+
+func (tx *Tx) executeRollbackExecs(statements []rollbackExec) error {
 	if tx.conn == nil {
+		if len(statements) > 0 {
+			return errors.New("sqlite: cannot restore sequence reservations without writer connection")
+		}
 		return nil
 	}
 	var result error
@@ -257,6 +266,28 @@ func (tx *Tx) runRollbackExecs() error {
 		}
 	}
 	return result
+}
+
+func (tx *Tx) restoreRollbackReservations(rollbackErr error) error {
+	statements := tx.takeRollbackExecs()
+	if rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+		if len(statements) == 0 {
+			return rollbackErr
+		}
+		restoreErr := fmt.Errorf("sqlite: cannot restore sequence reservations after failed rollback: %w", rollbackErr)
+		if tx.failWriter != nil {
+			tx.failWriter(restoreErr)
+		}
+		return restoreErr
+	}
+
+	restoreErr := tx.executeRollbackExecs(statements)
+	if restoreErr != nil {
+		if tx.failWriter != nil {
+			tx.failWriter(restoreErr)
+		}
+	}
+	return errors.Join(rollbackErr, restoreErr)
 }
 
 // Open opens the encrypted database, verifies its format, and applies embedded migrations.
@@ -533,7 +564,7 @@ func (db *DB) beginTx(ctx context.Context, pool *sql.DB) (*Tx, error) {
 			serverAdminGuard: pool == db.writer && db.serverAdminGuard,
 			recordError:      db.recordResourceError,
 		},
-		conn: conn, ctx: ctx, release: db.releaseResource, recordError: db.recordResourceError,
+		conn: conn, ctx: ctx, release: db.releaseResource, recordError: db.recordResourceError, failWriter: db.failWriter,
 	}
 	result.contextMu.Lock()
 	result.stopContext = context.AfterFunc(ctx, result.rollbackFromContext)
@@ -547,7 +578,7 @@ func (db *DB) acquireResource() bool {
 	}
 	db.lifecycleMu.Lock()
 	defer db.lifecycleMu.Unlock()
-	if db.closing || db.writer == nil || db.reader == nil {
+	if db.closing || db.writerFailed != nil || db.writer == nil || db.reader == nil {
 		return false
 	}
 	db.activeResource++
@@ -569,6 +600,15 @@ func (db *DB) recordResourceError(err error) {
 	}
 	db.lifecycleMu.Lock()
 	db.lifecycleErr = errors.Join(db.lifecycleErr, err)
+	db.lifecycleMu.Unlock()
+}
+
+func (db *DB) failWriter(err error) {
+	if err == nil || errors.Is(err, sql.ErrTxDone) {
+		return
+	}
+	db.lifecycleMu.Lock()
+	db.writerFailed = errors.Join(db.writerFailed, err)
 	db.lifecycleMu.Unlock()
 }
 
@@ -901,10 +941,7 @@ func (tx *Tx) CommitWithPostCommitHook(ctx context.Context, hook func()) error {
 	}
 	tx.contextMu.Lock()
 	if err := tx.ctx.Err(); err != nil {
-		rollbackErr := tx.backend.Rollback()
-		if rollbackErr == nil || errors.Is(rollbackErr, sql.ErrTxDone) {
-			rollbackErr = errors.Join(rollbackErr, tx.runRollbackExecs())
-		}
+		rollbackErr := tx.restoreRollbackReservations(tx.backend.Rollback())
 		if tx.recordError != nil {
 			tx.recordError(rollbackErr)
 		}
@@ -914,7 +951,11 @@ func (tx *Tx) CommitWithPostCommitHook(ctx context.Context, hook func()) error {
 	}
 	err := tx.backend.Commit(ctx, tx.ctx, hook)
 	if err != nil && !errors.Is(err, ErrRowsOpen) {
-		err = errors.Join(err, tx.runRollbackExecs())
+		restoreErr := tx.restoreRollbackReservations(nil)
+		if restoreErr != nil && tx.recordError != nil {
+			tx.recordError(restoreErr)
+		}
+		err = errors.Join(err, restoreErr)
 	}
 	tx.contextMu.Unlock()
 	if errors.Is(err, ErrRowsOpen) {
@@ -965,9 +1006,9 @@ func (tx *Tx) Rollback() error {
 		return sql.ErrTxDone
 	}
 	tx.contextMu.Lock()
-	err := tx.backend.Rollback()
-	if err == nil || errors.Is(err, sql.ErrTxDone) {
-		err = errors.Join(err, tx.runRollbackExecs())
+	err := tx.restoreRollbackReservations(tx.backend.Rollback())
+	if tx.recordError != nil {
+		tx.recordError(err)
 	}
 	tx.contextMu.Unlock()
 	tx.finish(nil)
@@ -979,11 +1020,7 @@ func (tx *Tx) rollbackFromContext() {
 		return
 	}
 	tx.contextMu.Lock()
-	err := tx.backend.Rollback()
-	if err == nil || errors.Is(err, sql.ErrTxDone) {
-		err = errors.Join(err, tx.runRollbackExecs())
-	}
-	// Record before unlocking because another terminal call can win releaseOnce.
+	err := tx.restoreRollbackReservations(tx.backend.Rollback())
 	if tx.recordError != nil {
 		tx.recordError(err)
 	}

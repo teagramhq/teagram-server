@@ -438,10 +438,13 @@ func (s *Store) logAuthKeyUnbind(operation, reason, outcome string, authKeyID, u
 }
 
 func (s *Store) queriesForDBTX(dbtx DBTX) Querier {
+	var q Querier
 	if s.queryForDBTX == nil {
-		return db.New(dbtx)
+		q = db.New(dbtx)
+	} else {
+		q = s.queryForDBTX(dbtx)
 	}
-	return s.queryForDBTX(dbtx)
+	return newMessageWriteValidationQuerier(q)
 }
 
 func (s *Store) queriesForTx(tx Tx) Querier {
