@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -1492,6 +1493,66 @@ func TestSetTypingIsRateLimitedPerAccount(t *testing.T) {
 	var rpc *tgerr.Error
 	if !errors.As(err, &rpc) || rpc.Code != 420 || !strings.HasPrefix(rpc.Message, "FLOOD_WAIT_") {
 		t.Fatalf("second setTyping error = %v, want FLOOD_WAIT", err)
+	}
+}
+
+func TestSetTypingUsesStoreRateLimitSurface(t *testing.T) {
+	ctx := context.Background()
+	s, err := store.Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "typing-rate-limit-surface.db"), pgtest.EncKey(), store.WithoutBlobStore(), store.WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	users, chat := chatWith(t, s, "+15551292068", "+15551292069")
+	request := &tg.MessagesSetTypingRequest{
+		Peer: &tg.InputPeerChat{ChatID: chat.ID}, Action: &tg.SendMessageTypingAction{},
+	}
+	limit := store.RateLimitConfig{Limit: 1, Window: time.Hour}
+	if _, err := api.SetTypingForTestWithRateLimit(s, users[0].ID, request, limit); err != nil {
+		t.Fatalf("set typing: %v", err)
+	}
+	result, err := s.CheckRateLimitBudgetCost(ctx, users[0].ID, store.TypingRateLimitSurface, limit, 1)
+	if err != nil || result == nil {
+		t.Fatalf("typing budget using exported surface = %+v err=%v, want consumed budget", result, err)
+	}
+}
+
+func TestSendMessageUsesPendingSQLiteRateLimitBudget(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := store.Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "send-rate-limit-surface.db"), pgtest.EncKey(), store.WithoutBlobStore(), store.WithSQLiteHighFrequencyFlushInterval(time.Hour))
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	sender, err := s.CreateUser(ctx, "+15551292100")
+	if err != nil {
+		t.Fatalf("create sender: %v", err)
+	}
+	limit := store.RateLimitConfig{Limit: 60, Window: time.Minute}
+	if _, err := api.SendMessageForTestWithLimits(s, sender.ID, limit, &tg.MessagesSendMessageRequest{
+		Peer: &tg.InputPeerSelf{}, Message: "pending send charge", RandomID: 1,
+	}); err != nil {
+		t.Fatalf("messages.sendMessage: %v", err)
+	}
+	if _, ok, err := s.MessageByRandomID(ctx, sender.ID, 1); err != nil || !ok {
+		t.Fatalf("message by random ID after messages.sendMessage: present=%t err=%v", ok, err)
+	}
+
+	if result, err := s.CheckRateLimitBudgetCost(ctx, sender.ID, store.MessageSendRateLimitSurface, limit, 59); err != nil || result != nil {
+		t.Fatalf("message-send budget for 59 tokens before flush = %+v err=%v, want allowed", result, err)
+	}
+	if result, err := s.CheckRateLimitBudgetCost(ctx, sender.ID, store.MessageSendRateLimitSurface, limit, 60); err != nil || result == nil {
+		t.Fatalf("message-send budget for 60 tokens before flush = %+v err=%v, want denied", result, err)
 	}
 }
 

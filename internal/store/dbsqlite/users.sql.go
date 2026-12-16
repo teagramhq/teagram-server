@@ -241,6 +241,25 @@ func (q *Queries) SetUserStatus(ctx context.Context, arg SetUserStatusParams) (i
 	return result.RowsAffected()
 }
 
+const setUserStatusAt = `-- name: SetUserStatusAt :execrows
+UPDATE users SET is_online = ?2, last_seen_at = ?3 WHERE id = ?1;
+
+`
+
+type SetUserStatusAtParams struct {
+	ID         int64
+	IsOnline   bool
+	LastSeenAt pgtype.Timestamptz
+}
+
+func (q *Queries) SetUserStatusAt(ctx context.Context, arg SetUserStatusAtParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setUserStatusAt, arg.ID, arg.IsOnline, arg.LastSeenAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const setUsername = `-- name: SetUsername :execrows
 UPDATE users SET username = ?2 WHERE id = ?1;
 

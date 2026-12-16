@@ -407,7 +407,7 @@ func (h *handlers) handleGetPeerDialogs(r *mtproto.Request) (bin.Encoder, error)
 	snapshot, err := h.store.PeerDialogsSnapshot(r.Ctx, r.UserID, peers)
 	if err != nil {
 		h.log.Error("get peer dialogs", "user_id", r.UserID, "err", err)
-		return nil, errInternal
+		return nil, storeReadRPCError(err)
 	}
 	result, err := h.peerDialogsToTL(r.Ctx, snapshot, r.UserID)
 	if err != nil {

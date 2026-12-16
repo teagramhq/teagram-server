@@ -59,25 +59,48 @@ func SetPeerDialogsSnapshotHook(s *Store, fn func()) { s.peerDialogsSnapshotHook
 // User peers from that set may receive a public profile by the validated hash;
 // user ids derived from selected dialog rows remain subject to live entitlement.
 func (s *Store) PeerDialogsSnapshot(ctx context.Context, ownerID int64, peers []PeerDialogKey) (PeerDialogsSnapshot, error) {
-	tx, err := s.beginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	})
-	if err != nil {
-		return PeerDialogsSnapshot{}, fmt.Errorf("begin peer dialogs snapshot: %w", err)
+	var activeTx Tx
+	defer func() {
+		if activeTx != nil {
+			_ = activeTx.Rollback(ctx) //nolint:errcheck // best-effort cleanup while returning the original error
+		}
+	}()
+	restarts := 0
+	for {
+		generation := s.userStatusGeneration()
+		tx, err := s.beginTx(ctx, pgx.TxOptions{
+			IsoLevel:   pgx.RepeatableRead,
+			AccessMode: pgx.ReadOnly,
+		})
+		if err != nil {
+			return PeerDialogsSnapshot{}, fmt.Errorf("begin peer dialogs snapshot: %w", err)
+		}
+		activeTx = tx
+		retry := false
+		snapshot, err := s.peerDialogsSnapshotInTx(ctx, tx, ownerID, peers, false, generation, &retry)
+		if err != nil {
+			return PeerDialogsSnapshot{}, err
+		}
+		if retry {
+			if err := tx.Rollback(ctx); err != nil {
+				activeTx = nil
+				return PeerDialogsSnapshot{}, fmt.Errorf("rollback stale peer dialogs snapshot: %w", err)
+			}
+			activeTx = nil
+			if err := restartUserStatusSnapshot(&restarts); err != nil {
+				return PeerDialogsSnapshot{}, err
+			}
+			continue
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return PeerDialogsSnapshot{}, fmt.Errorf("commit peer dialogs snapshot: %w", err)
+		}
+		activeTx = nil
+		return snapshot, nil
 	}
-	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	snapshot, err := s.peerDialogsSnapshotInTx(ctx, tx, ownerID, peers, false)
-	if err != nil {
-		return PeerDialogsSnapshot{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return PeerDialogsSnapshot{}, fmt.Errorf("commit peer dialogs snapshot: %w", err)
-	}
-	return snapshot, nil
 }
 
-func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx Tx, ownerID int64, peers []PeerDialogKey, includeMembershipOnlyChats bool) (PeerDialogsSnapshot, error) {
+func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx Tx, ownerID int64, peers []PeerDialogKey, includeMembershipOnlyChats bool, generation uint64, retry *bool) (PeerDialogsSnapshot, error) {
 	snapshot := PeerDialogsSnapshot{
 		CloudDrafts:       map[PeerDialogKey]CloudDraft{},
 		Users:             map[int64]User{},
@@ -291,8 +314,17 @@ func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx Tx, ownerID int6
 	if err != nil {
 		return PeerDialogsSnapshot{}, fmt.Errorf("peer dialog users: %w", err)
 	}
+	returnedUserIDs := make([]int64, len(userRows))
+	for i, row := range userRows {
+		returnedUserIDs[i] = row.ID
+	}
+	statusSnapshot, current := s.userStatusSnapshotForGenerationIfCurrent(returnedUserIDs, generation)
+	if !current {
+		*retry = true
+		return PeerDialogsSnapshot{}, nil
+	}
 	for _, row := range userRows {
-		snapshot.Users[row.ID] = UserFromDB(db.UserByIDRow(row))
+		snapshot.Users[row.ID] = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
 	}
 	entitledRows, err := qtx.EntitledUserIDs(ctx, db.EntitledUserIDsParams{ViewerID: ownerID, Ids: userIDs})
 	if err != nil {
