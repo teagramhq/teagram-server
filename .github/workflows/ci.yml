@@ -2850,7 +2850,6 @@ jobs:
     needs:
       - check-security
       - test-go
-      - test-go-store-shards
       - check-sticker-license
       - test-photo-worker
       - test-real-server-fixtures
@@ -2883,6 +2882,7 @@ jobs:
       - ops-go-build-cache
       - test-alpha-bootstrap
       - test-go-sqlite
+      - test-go-store-shards
     runs-on: ubuntu-26.04
     timeout-minutes: 5
 
