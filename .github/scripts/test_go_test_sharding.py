@@ -36,11 +36,30 @@ class GoTestShardingTests(unittest.TestCase):
             (None, 10.0),
         )
 
+    def test_hot_store_scale_test_has_a_dedicated_shard(self) -> None:
+        names = [
+            "TestHotQueryPlansAtScale",
+            "TestStoreRead",
+            "TestStoreWrite",
+            "TestStoreDelete",
+        ]
+        assignments = [
+            shard_test_names(names, shard_number, 5, package="./internal/store")
+            for shard_number in range(1, 6)
+        ]
+
+        self.assertEqual(assignments[4], ["TestHotQueryPlansAtScale"])
+        self.assertCountEqual(
+            [name for shard in assignments[:4] for name in shard],
+            names[1:],
+        )
+
     def test_each_eligible_test_is_assigned_to_one_shard(self) -> None:
         names = [
             "TestStoreRead",
             "TestStoreWrite",
             "TestStoreDelete",
+            "TestHotQueryPlansAtScale",
             "ExampleStore_query",
             "FuzzStoreDecode",
             "TestFleetSnapshotCountsExactlyAtCapAndDisablesDistinctAboveIt",
@@ -49,7 +68,13 @@ class GoTestShardingTests(unittest.TestCase):
         assignments = [
             name
             for shard_number in range(1, 6)
-            for name in shard_test_names(names, shard_number, 5, skip_pattern)
+            for name in shard_test_names(
+                names,
+                shard_number,
+                5,
+                skip_pattern,
+                package="./internal/store",
+            )
         ]
 
         self.assertEqual(

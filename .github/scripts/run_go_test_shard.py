@@ -11,9 +11,17 @@ import subprocess
 import sys
 
 
-def shard_index(test_name: str, shard_count: int) -> int:
+def shard_index(test_name: str, shard_count: int, package: str = "") -> int:
     if shard_count < 1:
         raise ValueError("shard count must be positive")
+
+    if package == "./internal/store" and shard_count == 5:
+        # This million-row PostgreSQL fixture took 306s in CI; reserve one
+        # shard for it and distribute the remaining store tests across four.
+        if test_name == "TestHotQueryPlansAtScale":
+            return 4
+        shard_count = 4
+
     digest = hashlib.sha256(test_name.encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big") % shard_count
 
@@ -23,6 +31,7 @@ def shard_test_names(
     shard_number: int,
     shard_count: int,
     skip_pattern: str = "",
+    package: str = "",
 ) -> list[str]:
     if shard_count < 1 or not 1 <= shard_number <= shard_count:
         raise ValueError("shard number must be between 1 and the shard count")
@@ -32,7 +41,7 @@ def shard_test_names(
         name
         for name in test_names
         if (skipped is None or skipped.fullmatch(name) is None)
-        and shard_index(name, shard_count) == shard_number - 1
+        and shard_index(name, shard_count, package) == shard_number - 1
     )
 
 
@@ -98,6 +107,7 @@ def main() -> int:
             args.shard_number,
             args.shard_count,
             args.skip_pattern,
+            args.package,
         )
     except (re.error, RuntimeError, ValueError) as error:
         print(f"go test shard setup failed: {error}", file=sys.stderr)
@@ -140,7 +150,9 @@ def main() -> int:
 
         output = event.get("Output")
         if isinstance(output, str):
-            sys.stdout.write(output)
+            is_package_ok = event.get("Test") is None and output.startswith("ok  ")
+            if not is_package_ok:
+                sys.stdout.write(output)
 
         timing = completed_test_timing(event)
         if timing is None:
