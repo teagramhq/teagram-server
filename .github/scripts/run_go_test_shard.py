@@ -61,7 +61,7 @@ def list_test_names(package: str) -> list[str]:
     names = {
         line
         for line in result.stdout.splitlines()
-        if line.startswith(("Test", "Example", "Fuzz")) and line.isidentifier()
+        if line.startswith(("Test", "Example", "Fuzz"))
     }
     if not names:
         raise RuntimeError(f"no test entrypoints found in {package}")
