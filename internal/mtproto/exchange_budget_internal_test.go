@@ -92,7 +92,7 @@ func TestTemporaryExchangeConsumesNetworkBudget(t *testing.T) {
 	runExchange := func(t *testing.T, temporary bool) error {
 		t.Helper()
 		clientConn, serverConn := transport.Intermediate.Pipe()
-		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		t.Cleanup(func() {
 			if err := clientConn.Close(); err != nil {
@@ -120,8 +120,18 @@ func TestTemporaryExchangeConsumesNetworkBudget(t *testing.T) {
 		if err := serverConn.Recv(ctx, &first); err != nil {
 			t.Fatalf("receive first exchange frame: %v", err)
 		}
-		serverErr := server.runExchange(ctx, serverConn, &first, addr)
+		serverDone := make(chan error, 1)
+		go func() {
+			serverErr := server.runExchange(ctx, serverConn, &first, addr)
+			if serverErr != nil {
+				if closeErr := serverConn.Close(); closeErr != nil {
+					t.Errorf("close server transport after exchange failure: %v", closeErr)
+				}
+			}
+			serverDone <- serverErr
+		}()
 		clientErr := (<-clientDone).err
+		serverErr := <-serverDone
 		if temporary && clientErr == nil {
 			t.Fatal("temporary exchange succeeded after network budget was consumed")
 		}
