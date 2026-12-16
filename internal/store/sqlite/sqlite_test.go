@@ -122,6 +122,73 @@ func TestWriteGroupWaitsForBatchCommit(t *testing.T) {
 	}
 }
 
+func TestBeginWriteTxReturnsStartupFailures(t *testing.T) {
+	for _, command := range []string{"BEGIN IMMEDIATE", "SAVEPOINT STORE_WRITE_1"} {
+		t.Run(command, func(t *testing.T) {
+			startupErr := errors.New("injected " + command + " failure")
+			commandStarted := make(chan struct{})
+			releaseCommand := make(chan struct{})
+			close(releaseCommand)
+			db, err := Open(filepath.Join(t.TempDir(), "begin-startup-failure.db"), testKey(), Options{})
+			if err != nil {
+				t.Fatalf("open SQLite database: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := db.Close(); err != nil {
+					t.Errorf("close SQLite database: %v", err)
+				}
+			})
+			if err := db.writer.Close(); err != nil {
+				t.Fatalf("close original writer pool: %v", err)
+			}
+			db.writer = sql.OpenDB(&blockingExecConnector{blocks: map[string]blockingExec{
+				command: {started: commandStarted, release: releaseCommand, execErr: startupErr},
+			}})
+			db.writer.SetMaxOpenConns(1)
+			db.serverAdminGuard = false
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			beginDone := make(chan struct {
+				tx  *Tx
+				err error
+			}, 1)
+			go func() {
+				tx, err := db.BeginWriteTx(ctx)
+				beginDone <- struct {
+					tx  *Tx
+					err error
+				}{tx: tx, err: err}
+			}()
+			select {
+			case <-commandStarted:
+			case <-time.After(time.Second):
+				t.Fatalf("begin did not execute %s", command)
+			}
+
+			select {
+			case result := <-beginDone:
+				if result.tx != nil {
+					if err := result.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+						t.Errorf("roll back unexpectedly successful startup: %v", err)
+					}
+				}
+				if !errors.Is(result.err, startupErr) {
+					t.Fatalf("BeginWriteTx error = %v, want injected startup error %v", result.err, startupErr)
+				}
+			case <-time.After(time.Second):
+				cancel()
+				select {
+				case result := <-beginDone:
+					t.Fatalf("BeginWriteTx did not return startup error %v; after cancellation got tx=%v err=%v", startupErr, result.tx, result.err)
+				case <-time.After(time.Second):
+					t.Fatalf("BeginWriteTx did not return after %s failed or context was canceled", command)
+				}
+			}
+		})
+	}
+}
+
 func TestWriteQueryRowContextOnWriteTransaction(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "write-query-row-tx.db"), testKey(), Options{})

@@ -204,11 +204,20 @@ func (group *groupedWrite) begin(ctx context.Context) (*groupedTx, error) {
 		tx.markFinished()
 		return nil, errDBClosing
 	}
-	select {
-	case <-tx.admitted:
+	notifyAdmitted := func() {
 		if observer, ok := ctx.Value(writeQueueObserverKey{}).(func()); ok {
 			observer()
 		}
+	}
+	select {
+	case <-tx.admitted:
+		notifyAdmitted()
+	case err := <-tx.started:
+		if err != nil {
+			return nil, err
+		}
+		notifyAdmitted()
+		return tx, nil
 	case <-ctx.Done():
 		tx.requestCancel(ctx.Err())
 		return nil, ctx.Err()
