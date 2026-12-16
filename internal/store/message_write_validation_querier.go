@@ -2,9 +2,9 @@ package store
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/teagramhq/teagram-server/internal/store/db"
+	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
 )
 
 type messageWriteValidationQuerier struct {
@@ -45,6 +45,9 @@ func (q *messageWriteValidationQuerier) UpsertDialogs(ctx context.Context, arg d
 	); err != nil {
 		return err
 	}
+	if err := dbsqlite.ValidateMessageWriteUniquePairs("UpsertDialogs", "OwnerIds", arg.OwnerIds, "PeerIds", arg.PeerIds); err != nil {
+		return err
+	}
 	return q.Querier.UpsertDialogs(ctx, arg)
 }
 
@@ -54,6 +57,9 @@ func (q *messageWriteValidationQuerier) InsertNewMessageEvents(ctx context.Conte
 		parallelArrayLength{name: "Pts", length: len(arg.Pts)},
 		parallelArrayLength{name: "LocalIds", length: len(arg.LocalIds)},
 	); err != nil {
+		return err
+	}
+	if err := dbsqlite.ValidateMessageWriteUniquePairs("InsertNewMessageEvents", "OwnerIds", arg.OwnerIds, "Pts", arg.Pts); err != nil {
 		return err
 	}
 	return q.Querier.InsertNewMessageEvents(ctx, arg)
@@ -74,6 +80,9 @@ func (q *messageWriteValidationQuerier) InsertAlbumMessages(ctx context.Context,
 	); err != nil {
 		return err
 	}
+	if err := dbsqlite.ValidateMessageWriteUniquePairs("InsertAlbumMessages", "OwnerIds", arg.OwnerIds, "LocalIds", arg.LocalIds); err != nil {
+		return err
+	}
 	return q.Querier.InsertAlbumMessages(ctx, arg)
 }
 
@@ -87,6 +96,9 @@ func (q *messageWriteValidationQuerier) InsertChannelAlbumMessages(ctx context.C
 	); err != nil {
 		return err
 	}
+	if err := dbsqlite.ValidateMessageWriteUniqueIDs("InsertChannelAlbumMessages", "LocalIds", arg.LocalIds); err != nil {
+		return err
+	}
 	return q.Querier.InsertChannelAlbumMessages(ctx, arg)
 }
 
@@ -97,19 +109,16 @@ func (q *messageWriteValidationQuerier) InsertChannelNewMessageEvents(ctx contex
 	); err != nil {
 		return err
 	}
+	if err := dbsqlite.ValidateMessageWriteUniqueIDs("InsertChannelNewMessageEvents", "Pts", arg.Pts); err != nil {
+		return err
+	}
 	return q.Querier.InsertChannelNewMessageEvents(ctx, arg)
 }
 
 func validateMessageWriteArrayLengths(query string, arrays ...parallelArrayLength) error {
-	if len(arrays) < 2 {
-		return nil
+	shared := make([]dbsqlite.MessageWriteArrayLength, len(arrays))
+	for i, array := range arrays {
+		shared[i] = dbsqlite.MessageWriteArrayLength{Name: array.name, Length: array.length}
 	}
-	want := arrays[0]
-	for _, array := range arrays[1:] {
-		if array.length != want.length {
-			return fmt.Errorf("store: %s has mismatched parallel array lengths: %s=%d, %s=%d",
-				query, want.name, want.length, array.name, array.length)
-		}
-	}
-	return nil
+	return dbsqlite.ValidateMessageWriteArrayLengths(query, shared...)
 }

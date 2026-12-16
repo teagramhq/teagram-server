@@ -1,5 +1,5 @@
--- The store adapter applies the acknowledgement update and returns these rows
--- in one SQLite write transaction.
+-- The generated SQLite method applies the acknowledgement update and returns
+-- these rows in one write transaction.
 -- name: AcknowledgeChatRemovalEventsForState :many
 SELECT state_rows.resume_date
 FROM (

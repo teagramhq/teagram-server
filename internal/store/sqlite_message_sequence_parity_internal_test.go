@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -111,10 +113,29 @@ func TestSQLiteMessageSequencesPersistOnlyCommittedIDs(t *testing.T) {
 		}
 	})
 
+	commitTx, err := store.begin(ctx)
+	if err != nil {
+		t.Fatalf("begin committed allocation transaction: %v", err)
+	}
+	defer rollbackSQLiteSequenceTx(t, ctx, commitTx)
+	commitQueries := store.queriesForTx(commitTx)
+	committedFanoutID, err := commitQueries.NextFanoutID(ctx)
+	if err != nil {
+		t.Fatalf("allocate committed fanout ID: %v", err)
+	}
+	committedSecretChatID, err := commitQueries.NextSecretChatID(ctx)
+	if err != nil {
+		t.Fatalf("allocate committed secret chat ID: %v", err)
+	}
+	if err := commitTx.Commit(ctx); err != nil {
+		t.Fatalf("commit allocation transaction: %v", err)
+	}
+
 	rollbackTx, err := store.begin(ctx)
 	if err != nil {
-		t.Fatalf("begin allocation transaction: %v", err)
+		t.Fatalf("begin rolled-back allocation transaction: %v", err)
 	}
+	defer rollbackSQLiteSequenceTx(t, ctx, rollbackTx)
 	rollbackQueries := store.queriesForTx(rollbackTx)
 	rolledBackFanoutID, err := rollbackQueries.NextFanoutID(ctx)
 	if err != nil {
@@ -124,29 +145,12 @@ func TestSQLiteMessageSequencesPersistOnlyCommittedIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("allocate secret chat ID before rollback: %v", err)
 	}
+	if rolledBackFanoutID <= committedFanoutID || rolledBackSecretChatID <= committedSecretChatID {
+		t.Fatalf("rolled-back IDs=(%d,%d), want values above committed IDs=(%d,%d)",
+			rolledBackFanoutID, rolledBackSecretChatID, committedFanoutID, committedSecretChatID)
+	}
 	if err := rollbackTx.Rollback(ctx); err != nil {
 		t.Fatalf("roll back allocation transaction: %v", err)
-	}
-
-	commitTx, err := store.begin(ctx)
-	if err != nil {
-		t.Fatalf("begin committed allocation transaction: %v", err)
-	}
-	commitQueries := store.queriesForTx(commitTx)
-	committedFanoutID, err := commitQueries.NextFanoutID(ctx)
-	if err != nil {
-		t.Fatalf("allocate fanout ID after rollback: %v", err)
-	}
-	committedSecretChatID, err := commitQueries.NextSecretChatID(ctx)
-	if err != nil {
-		t.Fatalf("allocate secret chat ID after rollback: %v", err)
-	}
-	if committedFanoutID != rolledBackFanoutID || committedSecretChatID != rolledBackSecretChatID {
-		t.Fatalf("IDs after rollback=(%d,%d), want the rolled-back values=(%d,%d)",
-			committedFanoutID, committedSecretChatID, rolledBackFanoutID, rolledBackSecretChatID)
-	}
-	if err := commitTx.Commit(ctx); err != nil {
-		t.Fatalf("commit allocation transaction: %v", err)
 	}
 
 	if err := store.Close(); err != nil {
@@ -167,5 +171,12 @@ func TestSQLiteMessageSequencesPersistOnlyCommittedIDs(t *testing.T) {
 	if nextFanoutID <= committedFanoutID || nextSecretChatID <= committedSecretChatID {
 		t.Fatalf("restart reused committed sequence IDs: committed=(%d,%d), next=(%d,%d)",
 			committedFanoutID, committedSecretChatID, nextFanoutID, nextSecretChatID)
+	}
+}
+
+func rollbackSQLiteSequenceTx(t *testing.T, ctx context.Context, tx NotifyingTx) {
+	t.Helper()
+	if err := tx.Rollback(ctx); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		t.Errorf("rollback sequence transaction during cleanup: %v", err)
 	}
 }

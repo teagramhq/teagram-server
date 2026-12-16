@@ -363,6 +363,7 @@ func (db *DB) BeginWriteTx(ctx context.Context) (*Tx, error) {
 		}
 		result := &Tx{
 			ctx: ctx, backend: groupedTxBackend{tx: groupTx}, release: db.releaseResource,
+			recordError: db.recordResourceError,
 		}
 		result.contextMu.Lock()
 		result.stopContext = context.AfterFunc(ctx, result.rollbackFromContext)

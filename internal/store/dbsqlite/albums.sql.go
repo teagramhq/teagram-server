@@ -343,6 +343,23 @@ type InsertAlbumMessagesParams struct {
 // InsertAlbumMessages writes every owner copy of every album item in one
 // statement. The arrays are parallel, one element per row.
 func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessagesParams) error {
+	if err := ValidateMessageWriteArrayLengths("InsertAlbumMessages",
+		MessageWriteArrayLength{Name: "OwnerIds", Length: len(arg.OwnerIds)},
+		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
+		MessageWriteArrayLength{Name: "PeerIds", Length: len(arg.PeerIds)},
+		MessageWriteArrayLength{Name: "Texts", Length: len(arg.Texts)},
+		MessageWriteArrayLength{Name: "Outs", Length: len(arg.Outs)},
+		MessageWriteArrayLength{Name: "RandomIds", Length: len(arg.RandomIds)},
+		MessageWriteArrayLength{Name: "PeerLocalIds", Length: len(arg.PeerLocalIds)},
+		MessageWriteArrayLength{Name: "FanoutIds", Length: len(arg.FanoutIds)},
+		MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
+		MessageWriteArrayLength{Name: "Entities", Length: len(arg.Entities)},
+	); err != nil {
+		return err
+	}
+	if err := ValidateMessageWriteUniquePairs("InsertAlbumMessages", "OwnerIds", arg.OwnerIds, "LocalIds", arg.LocalIds); err != nil {
+		return err
+	}
 	rows := make([][]any, len(arg.OwnerIds))
 	for i, ownerID := range arg.OwnerIds {
 		rows[i] = []any{
@@ -409,6 +426,18 @@ type InsertChannelAlbumMessagesParams struct {
 
 // InsertChannelAlbumMessages writes every post of one channel album.
 func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChannelAlbumMessagesParams) error {
+	if err := ValidateMessageWriteArrayLengths("InsertChannelAlbumMessages",
+		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
+		MessageWriteArrayLength{Name: "Texts", Length: len(arg.Texts)},
+		MessageWriteArrayLength{Name: "RandomIds", Length: len(arg.RandomIds)},
+		MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
+		MessageWriteArrayLength{Name: "Entities", Length: len(arg.Entities)},
+	); err != nil {
+		return err
+	}
+	if err := ValidateMessageWriteUniqueIDs("InsertChannelAlbumMessages", "LocalIds", arg.LocalIds); err != nil {
+		return err
+	}
 	rows := make([][]any, len(arg.LocalIds))
 	for i, localID := range arg.LocalIds {
 		rows[i] = []any{
@@ -450,6 +479,15 @@ type InsertChannelNewMessageEventsParams struct {
 
 // InsertChannelNewMessageEvents writes one new-message event per album post.
 func (q *Queries) InsertChannelNewMessageEvents(ctx context.Context, arg InsertChannelNewMessageEventsParams) error {
+	if err := ValidateMessageWriteArrayLengths("InsertChannelNewMessageEvents",
+		MessageWriteArrayLength{Name: "Pts", Length: len(arg.Pts)},
+		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
+	); err != nil {
+		return err
+	}
+	if err := ValidateMessageWriteUniqueIDs("InsertChannelNewMessageEvents", "Pts", arg.Pts); err != nil {
+		return err
+	}
 	rows := make([][]any, len(arg.Pts))
 	for i, pts := range arg.Pts {
 		rows[i] = []any{pts, sqliteGeneratedArrayValue(arg.LocalIds, i)}
@@ -488,6 +526,16 @@ type InsertNewMessageEventsParams struct {
 
 // InsertNewMessageEvents writes one new-message event per album row.
 func (q *Queries) InsertNewMessageEvents(ctx context.Context, arg InsertNewMessageEventsParams) error {
+	if err := ValidateMessageWriteArrayLengths("InsertNewMessageEvents",
+		MessageWriteArrayLength{Name: "OwnerIds", Length: len(arg.OwnerIds)},
+		MessageWriteArrayLength{Name: "Pts", Length: len(arg.Pts)},
+		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
+	); err != nil {
+		return err
+	}
+	if err := ValidateMessageWriteUniquePairs("InsertNewMessageEvents", "OwnerIds", arg.OwnerIds, "Pts", arg.Pts); err != nil {
+		return err
+	}
 	rows := make([][]any, len(arg.OwnerIds))
 	for i, ownerID := range arg.OwnerIds {
 		rows[i] = []any{ownerID, sqliteGeneratedArrayValue(arg.Pts, i), sqliteGeneratedArrayValue(arg.LocalIds, i)}
@@ -686,6 +734,17 @@ type UpsertDialogsParams struct {
 
 // UpsertDialogs is UpsertDialog for many owners of one peer kind.
 func (q *Queries) UpsertDialogs(ctx context.Context, arg UpsertDialogsParams) error {
+	if err := ValidateMessageWriteArrayLengths("UpsertDialogs",
+		MessageWriteArrayLength{Name: "OwnerIds", Length: len(arg.OwnerIds)},
+		MessageWriteArrayLength{Name: "PeerIds", Length: len(arg.PeerIds)},
+		MessageWriteArrayLength{Name: "TopMessages", Length: len(arg.TopMessages)},
+		MessageWriteArrayLength{Name: "UnreadCounts", Length: len(arg.UnreadCounts)},
+	); err != nil {
+		return err
+	}
+	if err := ValidateMessageWriteUniquePairs("UpsertDialogs", "OwnerIds", arg.OwnerIds, "PeerIds", arg.PeerIds); err != nil {
+		return err
+	}
 	rows := make([][]any, len(arg.OwnerIds))
 	for i, ownerID := range arg.OwnerIds {
 		rows[i] = []any{

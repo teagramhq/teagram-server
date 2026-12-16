@@ -296,6 +296,47 @@ func TestSQLiteGeneratedBulkMessageMethodsWriteRows(t *testing.T) {
 	if len(channelRows) != 1 || channelRows[0].FileID != file.ID {
 		t.Fatalf("generated channel album rows = %+v, want file %d", channelRows, file.ID)
 	}
+	beforeEvents, err := readMessageWriteIntRows(ctx, store,
+		`SELECT pts, local_id FROM message_events WHERE owner_id = $1 ORDER BY pts`,
+		`SELECT pts, local_id FROM message_events WHERE owner_id = ?1 ORDER BY pts`, 2, owner.ID)
+	if err != nil {
+		t.Fatalf("read generated events before mismatched insert: %v", err)
+	}
+	if err := queries.InsertNewMessageEvents(ctx, dbsqlite.InsertNewMessageEventsParams{
+		OwnerIds: []int64{owner.ID}, Pts: []int64{52, 53}, Type: int16(EventNewMessage), LocalIds: []int64{32, 33},
+	}); err == nil {
+		t.Fatal("generated message event insert accepted mismatched parallel arrays")
+	}
+	afterEvents, err := readMessageWriteIntRows(ctx, store,
+		`SELECT pts, local_id FROM message_events WHERE owner_id = $1 ORDER BY pts`,
+		`SELECT pts, local_id FROM message_events WHERE owner_id = ?1 ORDER BY pts`, 2, owner.ID)
+	if err != nil {
+		t.Fatalf("read generated events after rejected mismatched insert: %v", err)
+	}
+	if !reflect.DeepEqual(afterEvents, beforeEvents) {
+		t.Fatalf("mismatched generated insert changed events: before=%v after=%v", beforeEvents, afterEvents)
+	}
+	beforeDialog, err := readMessageWriteIntRows(ctx, store,
+		`SELECT top_message, unread_count FROM dialogs WHERE owner_id = $1 AND peer_id = $2`,
+		`SELECT top_message, unread_count FROM dialogs WHERE owner_id = ?1 AND peer_id = ?2`, 2, owner.ID, peer.ID)
+	if err != nil {
+		t.Fatalf("read generated dialog before duplicate upsert: %v", err)
+	}
+	if err := queries.UpsertDialogs(ctx, dbsqlite.UpsertDialogsParams{
+		OwnerIds: []int64{owner.ID, owner.ID}, PeerType: int16(PeerTypeUser), PeerIds: []int64{peer.ID, peer.ID},
+		TopMessages: []int64{32, 33}, UnreadCounts: []int32{1, 2},
+	}); err == nil {
+		t.Fatal("generated dialog upsert accepted duplicate conflict keys")
+	}
+	afterDialog, err := readMessageWriteIntRows(ctx, store,
+		`SELECT top_message, unread_count FROM dialogs WHERE owner_id = $1 AND peer_id = $2`,
+		`SELECT top_message, unread_count FROM dialogs WHERE owner_id = ?1 AND peer_id = ?2`, 2, owner.ID, peer.ID)
+	if err != nil {
+		t.Fatalf("read generated dialog after rejected duplicate upsert: %v", err)
+	}
+	if !reflect.DeepEqual(afterDialog, beforeDialog) {
+		t.Fatalf("duplicate generated upsert changed dialog: before=%v after=%v", beforeDialog, afterDialog)
+	}
 	for name, write := range map[string]func() error{
 		"InsertAlbumMessages": func() error { return queries.InsertAlbumMessages(ctx, dbsqlite.InsertAlbumMessagesParams{}) },
 		"InsertChannelAlbumMessages": func() error {
@@ -312,6 +353,64 @@ func TestSQLiteGeneratedBulkMessageMethodsWriteRows(t *testing.T) {
 				t.Fatalf("generated SQLite query: %v", err)
 			}
 		})
+	}
+}
+
+func TestSQLiteGeneratedAcknowledgeChatRemovalEventsForStatePersistsAcknowledgement(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "generated-chat-removal-ack.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	pool, ok := store.pool.(*sqlitePool)
+	if !ok {
+		t.Fatal("SQLite store has a non-SQLite pool")
+	}
+	owner, err := store.CreateUser(ctx, "+15559871903")
+	if err != nil {
+		t.Fatalf("create removal owner: %v", err)
+	}
+	const chatID int64 = 93_101
+	const authKeyID int64 = 93_102
+	if err := messageWriteExec(ctx, store,
+		`INSERT INTO chats (id, title, creator_id) VALUES ($1, 'direct acknowledgement', $2)`,
+		`INSERT INTO chats (id, title, creator_id) VALUES (?1, 'direct acknowledgement', ?2)`, chatID, owner.ID); err != nil {
+		t.Fatalf("insert removal chat: %v", err)
+	}
+	if _, err := store.q.InsertChatRemovalEvent(ctx, db.InsertChatRemovalEventParams{
+		OwnerID: owner.ID, ChatID: chatID, Version: 1,
+	}); err != nil {
+		t.Fatalf("insert chat removal event: %v", err)
+	}
+	if err := store.q.MarkChatRemovalEventsIssuedForAuthKey(ctx, db.MarkChatRemovalEventsIssuedForAuthKeyParams{
+		OwnerID: owner.ID, AuthKeyID: authKeyID, DifferenceStatePts: 7, DifferenceStateQts: 3,
+		DifferenceStateDate: 300, ResumeDate: 250, ChatIds: []int64{chatID},
+	}); err != nil {
+		t.Fatalf("issue chat removal state: %v", err)
+	}
+	rows, err := dbsqlite.New(pool.db).AcknowledgeChatRemovalEventsForState(ctx, dbsqlite.AcknowledgeChatRemovalEventsForStateParams{
+		OwnerID: owner.ID, AuthKeyID: authKeyID, DifferenceStateDate: 300, RequestPts: 7, RequestQts: 3,
+	})
+	if err != nil {
+		t.Fatalf("acknowledge through generated SQLite method: %v", err)
+	}
+	if !reflect.DeepEqual(rows, []int64{250}) {
+		t.Fatalf("generated acknowledgement resume dates = %v, want [250]", rows)
+	}
+	var acknowledgedAt int64
+	if err := pool.db.QueryRowContext(ctx,
+		`SELECT acknowledged_at FROM chat_removal_client_state WHERE owner_id = ?1 AND auth_key_id = ?2 AND chat_id = ?3`,
+		owner.ID, authKeyID, chatID,
+	).Scan(&acknowledgedAt); err != nil {
+		t.Fatalf("read generated acknowledgement state: %v", err)
+	}
+	if acknowledgedAt <= 0 {
+		t.Fatalf("generated acknowledgement timestamp = %d, want persisted acknowledgement", acknowledgedAt)
 	}
 }
 
@@ -504,7 +603,7 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 			t.Fatalf("insert channel album: %v", err)
 		}
 		if err := insertMessageWriteChannelEvents(ctx, s, db.InsertChannelNewMessageEventsParams{
-			ChannelID: channelID, Pts: []int64{1, 2, 3}, Type: int16(EventNewMessage),
+			ChannelID: channelID, Pts: []int64{11, 12, 13}, Type: int16(EventNewMessage),
 			LocalIds: []int64{1, 2, 3},
 		}); err != nil {
 			t.Fatalf("insert channel album events: %v", err)
@@ -983,6 +1082,21 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 		}
 		return rows
 	}
+	readRemovalTimestamps := func(s *Store, fixture chatFixture) [][]int64 {
+		t.Helper()
+		rows, err := readMessageWriteIntRows(ctx, s,
+			`SELECT auth_key_id, chat_id,
+			        COALESCE((EXTRACT(EPOCH FROM delivered_at) * 1000000)::bigint, 0),
+			        COALESCE((EXTRACT(EPOCH FROM acknowledged_at) * 1000000)::bigint, 0)
+			 FROM chat_removal_client_state WHERE owner_id = $1 ORDER BY auth_key_id, chat_id`,
+			`SELECT auth_key_id, chat_id, COALESCE(delivered_at, 0), COALESCE(acknowledged_at, 0)
+			 FROM chat_removal_client_state WHERE owner_id = ?1 ORDER BY auth_key_id, chat_id`, 4,
+			fixture.member.ID)
+		if err != nil {
+			t.Fatalf("read removal timestamps: %v", err)
+		}
+		return rows
+	}
 	assertRemovalStateParity := func(stage string) ([][]int64, [][]int64) {
 		t.Helper()
 		postgresRows := readRemovalState(postgres, postgresFixture)
@@ -1189,6 +1303,8 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 			t.Errorf("%s second auth-key state changed during acknowledgement: %v", states.name, states.rows)
 		}
 	}
+	postgresAckTimestamps := readRemovalTimestamps(postgres, postgresFixture)
+	sqliteAckTimestamps := readRemovalTimestamps(sqliteStore, sqliteFixture)
 	if got := acknowledge(postgres, postgresFixture, 202, 22, 2); !reflect.DeepEqual(got, postgresAck) {
 		t.Fatalf("repeated Postgres acknowledgement = %v, want %v", got, postgresAck)
 	}
@@ -1199,6 +1315,12 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	if !reflect.DeepEqual(postgresReplayState, postgresAckState) || !reflect.DeepEqual(sqliteReplayState, sqliteAckState) {
 		t.Fatalf("replayed acknowledgement changed persisted state: before Postgres=%v SQLite=%v, after Postgres=%v SQLite=%v",
 			postgresAckState, sqliteAckState, postgresReplayState, sqliteReplayState)
+	}
+	postgresReplayTimestamps := readRemovalTimestamps(postgres, postgresFixture)
+	sqliteReplayTimestamps := readRemovalTimestamps(sqliteStore, sqliteFixture)
+	if !reflect.DeepEqual(postgresReplayTimestamps, postgresAckTimestamps) || !reflect.DeepEqual(sqliteReplayTimestamps, sqliteAckTimestamps) {
+		t.Fatalf("replayed acknowledgement changed timestamps: Postgres before=%v after=%v; SQLite before=%v after=%v",
+			postgresAckTimestamps, postgresReplayTimestamps, sqliteAckTimestamps, sqliteReplayTimestamps)
 	}
 	duplicateAcknowledgedDelivery := []int64{92_001, 92_001}
 	if err := postgres.q.MarkChatRemovalEventsDeliveredForAuthKey(ctx, db.MarkChatRemovalEventsDeliveredForAuthKeyParams{
@@ -1216,15 +1338,47 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 		t.Fatalf("acknowledged delivery replay changed persisted state: before Postgres=%v SQLite=%v, after Postgres=%v SQLite=%v",
 			postgresAckState, sqliteAckState, postgresDeliveryReplay, sqliteDeliveryReplay)
 	}
+	postgresDeliveryTimestamps := readRemovalTimestamps(postgres, postgresFixture)
+	sqliteDeliveryTimestamps := readRemovalTimestamps(sqliteStore, sqliteFixture)
+	if !reflect.DeepEqual(postgresDeliveryTimestamps, postgresAckTimestamps) || !reflect.DeepEqual(sqliteDeliveryTimestamps, sqliteAckTimestamps) {
+		t.Fatalf("delivery replay of acknowledged rows changed timestamps: Postgres before=%v after=%v; SQLite before=%v after=%v",
+			postgresAckTimestamps, postgresDeliveryTimestamps, sqliteAckTimestamps, sqliteDeliveryTimestamps)
+	}
+	for _, issue := range []struct {
+		name    string
+		store   *Store
+		fixture chatFixture
+	}{
+		{name: "Postgres", store: postgres, fixture: postgresFixture},
+		{name: "SQLite", store: sqliteStore, fixture: sqliteFixture},
+	} {
+		if err := issue.store.q.MarkChatRemovalEventsIssuedForAuthKey(ctx, db.MarkChatRemovalEventsIssuedForAuthKeyParams{
+			OwnerID: issue.fixture.member.ID, AuthKeyID: authKeyID,
+			DifferenceStatePts: 24, DifferenceStateQts: 2, DifferenceStateDate: 205,
+			ResumeDate: 150, ChatIds: []int64{92_001},
+		}); err != nil {
+			t.Fatalf("%s rejected single issuance for existing removal event: %v", issue.name, err)
+		}
+	}
+	postgresBeforeDuplicateIssue, sqliteBeforeDuplicateIssue := assertRemovalStateParity("single existing-event issuance")
 	if err := postgres.q.MarkChatRemovalEventsIssuedForAuthKey(ctx, db.MarkChatRemovalEventsIssuedForAuthKeyParams{
-		OwnerID: postgresFixture.member.ID, AuthKeyID: authKeyID, ChatIds: []int64{92_003, 92_003},
+		OwnerID: postgresFixture.member.ID, AuthKeyID: authKeyID,
+		DifferenceStatePts: 25, DifferenceStateQts: 2, DifferenceStateDate: 206,
+		ResumeDate: 150, ChatIds: []int64{92_001, 92_001},
 	}); err == nil {
 		t.Fatal("Postgres accepted duplicate issued chat ids")
 	}
 	if err := sqliteStore.q.MarkChatRemovalEventsIssuedForAuthKey(ctx, db.MarkChatRemovalEventsIssuedForAuthKeyParams{
-		OwnerID: sqliteFixture.member.ID, AuthKeyID: authKeyID, ChatIds: []int64{92_003, 92_003},
+		OwnerID: sqliteFixture.member.ID, AuthKeyID: authKeyID,
+		DifferenceStatePts: 25, DifferenceStateQts: 2, DifferenceStateDate: 206,
+		ResumeDate: 150, ChatIds: []int64{92_001, 92_001},
 	}); err == nil {
 		t.Fatal("SQLite accepted duplicate issued chat ids")
+	}
+	postgresAfterDuplicateIssue, sqliteAfterDuplicateIssue := assertRemovalStateParity("rejected duplicate issuance")
+	if !reflect.DeepEqual(postgresAfterDuplicateIssue, postgresBeforeDuplicateIssue) || !reflect.DeepEqual(sqliteAfterDuplicateIssue, sqliteBeforeDuplicateIssue) {
+		t.Fatalf("rejected duplicate issuance changed persisted state: before Postgres=%v SQLite=%v, after Postgres=%v SQLite=%v",
+			postgresBeforeDuplicateIssue, sqliteBeforeDuplicateIssue, postgresAfterDuplicateIssue, sqliteAfterDuplicateIssue)
 	}
 }
 
@@ -1432,6 +1586,50 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 					)
 				})
 			}
+
+			duplicateAlbum := newAlbum(500)
+			duplicateAlbum.LocalIds = []int64{duplicateAlbum.LocalIds[0], duplicateAlbum.LocalIds[0]}
+			if err := dialect.store.q.InsertAlbumMessages(ctx, duplicateAlbum); err == nil {
+				t.Error("InsertAlbumMessages accepted duplicate owner/local-id keys")
+			}
+			assertMessageWriteRowsAbsent(t, ctx, dialect.store,
+				`SELECT count(*) FROM messages WHERE owner_id = $1 AND local_id = $2`,
+				`SELECT count(*) FROM messages WHERE owner_id = ?1 AND local_id = ?2`,
+				dialect.owner.ID, duplicateAlbum.LocalIds[0],
+			)
+
+			duplicateEvents := newEvents(500)
+			duplicateEvents.Pts = []int64{duplicateEvents.Pts[0], duplicateEvents.Pts[0]}
+			if err := dialect.store.q.InsertNewMessageEvents(ctx, duplicateEvents); err == nil {
+				t.Error("InsertNewMessageEvents accepted duplicate owner/pts keys")
+			}
+			assertMessageWriteRowsAbsent(t, ctx, dialect.store,
+				`SELECT count(*) FROM message_events WHERE owner_id = $1 AND pts = $2`,
+				`SELECT count(*) FROM message_events WHERE owner_id = ?1 AND pts = ?2`,
+				dialect.owner.ID, duplicateEvents.Pts[0],
+			)
+
+			duplicateChannelAlbum := newChannelAlbum(500)
+			duplicateChannelAlbum.LocalIds = []int64{duplicateChannelAlbum.LocalIds[0], duplicateChannelAlbum.LocalIds[0]}
+			if err := dialect.store.q.InsertChannelAlbumMessages(ctx, duplicateChannelAlbum); err == nil {
+				t.Error("InsertChannelAlbumMessages accepted duplicate channel/local-id keys")
+			}
+			assertMessageWriteRowsAbsent(t, ctx, dialect.store,
+				`SELECT count(*) FROM channel_messages WHERE channel_id = $1 AND local_id = $2`,
+				`SELECT count(*) FROM channel_messages WHERE channel_id = ?1 AND local_id = ?2`,
+				channelID, duplicateChannelAlbum.LocalIds[0],
+			)
+
+			duplicateChannelEvents := newChannelEvents(500)
+			duplicateChannelEvents.Pts = []int64{duplicateChannelEvents.Pts[0], duplicateChannelEvents.Pts[0]}
+			if err := dialect.store.q.InsertChannelNewMessageEvents(ctx, duplicateChannelEvents); err == nil {
+				t.Error("InsertChannelNewMessageEvents accepted duplicate channel/pts keys")
+			}
+			assertMessageWriteRowsAbsent(t, ctx, dialect.store,
+				`SELECT count(*) FROM channel_events WHERE channel_id = $1 AND pts = $2`,
+				`SELECT count(*) FROM channel_events WHERE channel_id = ?1 AND pts = ?2`,
+				channelID, duplicateChannelEvents.Pts[0],
+			)
 		})
 	}
 }

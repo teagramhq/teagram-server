@@ -47,29 +47,7 @@ type AcknowledgeChatRemovalEventsForStateParams struct {
 // updates.getDifference, once its PTS and QTS have reached the returned state.
 // Return the logical Date used before the token so other Date-based streams resume.
 func (q *Queries) AcknowledgeChatRemovalEventsForState(ctx context.Context, arg AcknowledgeChatRemovalEventsForStateParams) ([]int64, error) {
-	rows, err := q.db.QueryContext(ctx, acknowledgeChatRemovalEventsForState,
-		arg.OwnerID,
-		arg.AuthKeyID,
-		arg.DifferenceStateDate,
-		arg.RequestPts,
-		arg.RequestQts,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []int64
-	for rows.Next() {
-		var resume_date int64
-		if err := rows.Scan(&resume_date); err != nil {
-			return nil, err
-		}
-		items = append(items, resume_date)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return q.acknowledgeChatRemovalEventsForState(ctx, arg)
 }
 
 const bumpChatVersion = `-- name: BumpChatVersion :one

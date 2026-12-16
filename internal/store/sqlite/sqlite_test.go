@@ -2667,6 +2667,37 @@ func TestExplicitRollbackFailureIsReportedByDBClose(t *testing.T) {
 	}
 }
 
+func TestBeginWriteTxSavepointRollbackFailureIsReportedByDBClose(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "begin-write-savepoint-rollback-error.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	wantCloseError := false
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil && !wantCloseError {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	tx, err := h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin write transaction: %v", err)
+	}
+	if _, err := tx.ExecContext(context.Background(), "RELEASE store_write_1"); err != nil {
+		t.Fatalf("release caller savepoint: %v", err)
+	}
+	rollbackErr := tx.Rollback()
+	if rollbackErr == nil {
+		t.Fatal("rollback succeeded after its caller savepoint was released")
+	}
+
+	closeErr := h.Close()
+	wantCloseError = true
+	if !errors.Is(closeErr, rollbackErr) {
+		t.Fatalf("DB.Close() error = %v, want grouped rollback error %v", closeErr, rollbackErr)
+	}
+}
+
 func TestCanceledCommitRecordsOwnedRollbackErrorBeforeUnlock(t *testing.T) {
 	rollbackErr := errors.New("driver rollback failed")
 	rollbackStarted := make(chan struct{})

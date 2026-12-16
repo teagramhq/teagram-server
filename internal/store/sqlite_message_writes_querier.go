@@ -89,83 +89,6 @@ func (q *sqliteMessageWritesQuerier) InsertChannelNewMessageEvents(ctx context.C
 	return normalizeSQLiteQueryError(err)
 }
 
-func (q *sqliteMessageWritesQuerier) AcknowledgeChatRemovalEventsForState(
-	ctx context.Context,
-	arg db.AcknowledgeChatRemovalEventsForStateParams,
-) ([]int64, error) {
-	var resumeDates []int64
-	err := q.withWriteTx(ctx, func(tx DBTX) error {
-		rows, err := tx.Query(ctx, `
-			SELECT state_rows.chat_id, state_rows.resume_date
-			FROM (
-			    SELECT history.chat_id, history.resume_date
-			    FROM chat_removal_client_state_history AS history
-			    WHERE history.owner_id = ?1
-			      AND history.auth_key_id = ?2
-			      AND history.difference_state_date = ?3
-			      AND history.difference_state_pts <= ?4
-			      AND history.difference_state_qts <= ?5
-			    UNION ALL
-			    SELECT client_state.chat_id, client_state.resume_date
-			    FROM chat_removal_client_state AS client_state
-			    WHERE client_state.owner_id = ?1
-			      AND client_state.auth_key_id = ?2
-			      AND client_state.difference_state_date = ?3
-			      AND client_state.difference_state_pts <= ?4
-			      AND client_state.difference_state_qts <= ?5
-			) AS state_rows
-			ORDER BY state_rows.chat_id`,
-			arg.OwnerID, arg.AuthKeyID, arg.DifferenceStateDate, arg.RequestPts, arg.RequestQts,
-		)
-		if err != nil {
-			return normalizeSQLiteQueryError(err)
-		}
-
-		var chatIDs []int64
-		seenChatIDs := make(map[int64]struct{})
-		for rows.Next() {
-			var chatID, resumeDate int64
-			if err := rows.Scan(&chatID, &resumeDate); err != nil {
-				rows.Close()
-				return normalizeSQLiteQueryError(err)
-			}
-			resumeDates = append(resumeDates, resumeDate)
-			if _, ok := seenChatIDs[chatID]; !ok {
-				seenChatIDs[chatID] = struct{}{}
-				chatIDs = append(chatIDs, chatID)
-			}
-		}
-		rowsErr := rows.Err()
-		rows.Close()
-		if rowsErr != nil {
-			return normalizeSQLiteQueryError(rowsErr)
-		}
-		if len(chatIDs) == 0 {
-			return nil
-		}
-
-		encodedChatIDs, err := json.Marshal(chatIDs)
-		if err != nil {
-			return fmt.Errorf("encode acknowledged chat ids: %w", err)
-		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE chat_removal_client_state
-			SET acknowledged_at = COALESCE(acknowledged_at, sqlite_now_unix_micros())
-			WHERE owner_id = ?1
-			  AND auth_key_id = ?2
-			  AND chat_id IN (
-			      SELECT CAST(value AS INTEGER) FROM json_each(?3)
-			  )`, arg.OwnerID, arg.AuthKeyID, string(encodedChatIDs)); err != nil {
-			return normalizeSQLiteQueryError(err)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return resumeDates, nil
-}
-
 func (q *sqliteMessageWritesQuerier) MarkChatRemovalEventsDeliveredForAuthKey(
 	ctx context.Context,
 	arg db.MarkChatRemovalEventsDeliveredForAuthKeyParams,
@@ -232,19 +155,8 @@ func (q *sqliteMessageWritesQuerier) UpsertChatAdminStateMarkers(
 }
 
 func (q *sqliteMessageWritesQuerier) UpsertDialogs(ctx context.Context, arg db.UpsertDialogsParams) error {
-	if len(arg.OwnerIds) == len(arg.PeerIds) {
-		type key struct {
-			ownerID int64
-			peerID  int64
-		}
-		seen := make(map[key]struct{}, len(arg.OwnerIds))
-		for i, ownerID := range arg.OwnerIds {
-			rowKey := key{ownerID: ownerID, peerID: arg.PeerIds[i]}
-			if _, ok := seen[rowKey]; ok {
-				return errors.New("sqlite: duplicate conflict key in UpsertDialogs")
-			}
-			seen[rowKey] = struct{}{}
-		}
+	if err := dbsqlite.ValidateMessageWriteUniquePairs("UpsertDialogs", "OwnerIds", arg.OwnerIds, "PeerIds", arg.PeerIds); err != nil {
+		return err
 	}
 	rows := make([][]any, len(arg.OwnerIds))
 	for i, ownerID := range arg.OwnerIds {
@@ -260,27 +172,6 @@ func (q *sqliteMessageWritesQuerier) UpsertDialogs(ctx context.Context, arg db.U
 	return normalizeSQLiteQueryError(q.sqliteQueries.UpsertDialogsRows(ctx, encodedRows, dbsqlite.UpsertDialogsParams{
 		PeerType: arg.PeerType,
 	}))
-}
-
-func (q *sqliteMessageWritesQuerier) withWriteTx(ctx context.Context, fn func(DBTX) error) error {
-	if tx, ok := q.dbtx.(Tx); ok {
-		return fn(tx)
-	}
-	beginner, ok := q.dbtx.(transactionBeginner)
-	if !ok {
-		return errors.New("sqlite: message-write query has no transaction-capable database")
-	}
-	tx, err := beginner.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin SQLite message-write query: %w", err)
-	}
-	if err := fn(tx); err != nil {
-		return errors.Join(err, tx.Rollback(ctx))
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit SQLite message-write query: %w", err)
-	}
-	return nil
 }
 
 func hasDuplicateInt64(values []int64) bool {

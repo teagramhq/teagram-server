@@ -5,7 +5,62 @@ package dbsqlite
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
+
+type MessageWriteArrayLength struct {
+	Name   string
+	Length int
+}
+
+func ValidateMessageWriteArrayLengths(query string, arrays ...MessageWriteArrayLength) error {
+	if len(arrays) < 2 {
+		return nil
+	}
+	want := arrays[0]
+	for _, array := range arrays[1:] {
+		if array.Length != want.Length {
+			return fmt.Errorf("store: %s has mismatched parallel array lengths: %s=%d, %s=%d",
+				query, want.Name, want.Length, array.Name, array.Length)
+		}
+	}
+	return nil
+}
+
+func ValidateMessageWriteUniqueIDs(query, name string, values []int64) error {
+	seen := make(map[int64]struct{}, len(values))
+	for _, value := range values {
+		if _, ok := seen[value]; ok {
+			return fmt.Errorf("store: %s has duplicate conflict key %s=%d", query, name, value)
+		}
+		seen[value] = struct{}{}
+	}
+	return nil
+}
+
+func ValidateMessageWriteUniquePairs(query, firstName string, firstValues []int64, secondName string, secondValues []int64) error {
+	if len(firstValues) != len(secondValues) {
+		return fmt.Errorf("store: %s has mismatched parallel array lengths: %s=%d, %s=%d",
+			query, firstName, len(firstValues), secondName, len(secondValues))
+	}
+	type key struct {
+		first  int64
+		second int64
+	}
+	seen := make(map[key]struct{}, len(firstValues))
+	for i, first := range firstValues {
+		value := key{first: first, second: secondValues[i]}
+		if _, ok := seen[value]; ok {
+			return fmt.Errorf("store: %s has duplicate conflict key %s=%d, %s=%d",
+				query, firstName, value.first, secondName, value.second)
+		}
+		seen[value] = struct{}{}
+	}
+	return nil
+}
 
 func encodeSQLiteGeneratedRows(rows [][]any) (string, error) {
 	encoded, err := json.Marshal(rows)
@@ -20,6 +75,84 @@ func sqliteGeneratedArrayValue[T any](values []T, index int) any {
 		return nil
 	}
 	return values[index]
+}
+
+const acknowledgeChatRemovalEventsForStateUpdate = "UPDATE chat_removal_client_state\n" +
+	"SET acknowledged_at = COALESCE(acknowledged_at, sqlite_now_unix_micros())\n" +
+	"WHERE owner_id = ?1\n" +
+	"  AND auth_key_id = ?2\n" +
+	"  AND chat_id IN (\n" +
+	"      SELECT history.chat_id\n" +
+	"      FROM chat_removal_client_state_history AS history\n" +
+	"      WHERE history.owner_id = ?1\n" +
+	"        AND history.auth_key_id = ?2\n" +
+	"        AND history.difference_state_date = ?3\n" +
+	"        AND history.difference_state_pts <= ?4\n" +
+	"        AND history.difference_state_qts <= ?5\n" +
+	"      UNION\n" +
+	"      SELECT client_state.chat_id\n" +
+	"      FROM chat_removal_client_state AS client_state\n" +
+	"      WHERE client_state.owner_id = ?1\n" +
+	"        AND client_state.auth_key_id = ?2\n" +
+	"        AND client_state.difference_state_date = ?3\n" +
+	"        AND client_state.difference_state_pts <= ?4\n" +
+	"        AND client_state.difference_state_qts <= ?5\n" +
+	"  )"
+
+func (q *Queries) acknowledgeChatRemovalEventsForState(
+	ctx context.Context,
+	arg AcknowledgeChatRemovalEventsForStateParams,
+) ([]int64, error) {
+	var resumeDates []int64
+	err := q.withWriteTx(ctx, func(writeCtx context.Context, txQueries *Queries) error {
+		rows, err := txQueries.db.QueryContext(writeCtx, acknowledgeChatRemovalEventsForState,
+			arg.OwnerID, arg.AuthKeyID, arg.DifferenceStateDate, arg.RequestPts, arg.RequestQts,
+		)
+		if err != nil {
+			return fmt.Errorf("read chat removal acknowledgement state: %w", err)
+		}
+		var scanErr error
+		for rows.Next() {
+			var resumeDate int64
+			if scanErr = rows.Scan(&resumeDate); scanErr != nil {
+				break
+			}
+			resumeDates = append(resumeDates, resumeDate)
+		}
+		rowsErr := errors.Join(scanErr, rows.Err())
+		closeErr := rows.Close()
+		if err := errors.Join(rowsErr, closeErr); err != nil {
+			return fmt.Errorf("read chat removal acknowledgement state: %w", err)
+		}
+		if len(resumeDates) == 0 {
+			return nil
+		}
+		if _, err := txQueries.db.ExecContext(writeCtx, acknowledgeChatRemovalEventsForStateUpdate,
+			arg.OwnerID, arg.AuthKeyID, arg.DifferenceStateDate, arg.RequestPts, arg.RequestQts,
+		); err != nil {
+			return fmt.Errorf("persist chat removal acknowledgement: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resumeDates, nil
+}
+
+func (q *Queries) withWriteTx(ctx context.Context, fn func(context.Context, *Queries) error) error {
+	if _, ok := q.db.(*sqlite.Tx); ok {
+		return fn(ctx, q)
+	}
+	beginner, ok := q.db.(interface {
+		WithWriteTx(context.Context, func(context.Context, *sqlite.Tx) error) error
+	})
+	if !ok {
+		return errors.New("sqlite: generated query has no transaction-capable database")
+	}
+	return beginner.WithWriteTx(ctx, func(writeCtx context.Context, tx *sqlite.Tx) error {
+		return fn(writeCtx, q.WithTx(tx))
+	})
 }
 
 func (q *Queries) InsertAlbumMessagesRows(ctx context.Context, rows string, arg InsertAlbumMessagesParams) error {
