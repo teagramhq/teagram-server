@@ -49,12 +49,14 @@ func TestSQLiteHighFrequencyStateAvoidsPerEventWritesAndSurvivesClose(t *testing
 	}
 
 	const messagesPerSecond = 20
-	var statusWrites, typingWrites, messageWrites, flushWrites atomic.Int64
+	var statusWrites, typingWrites, sendCounterWrites, messageWrites, flushWrites atomic.Int64
 	statusCtx := sqlite.WithWriteQueueObserver(ctx, func() { statusWrites.Add(1) })
 	typingCtx := sqlite.WithWriteQueueObserver(ctx, func() { typingWrites.Add(1) })
+	sendCounterCtx := sqlite.WithWriteQueueObserver(ctx, func() { sendCounterWrites.Add(1) })
 	messageCtx := sqlite.WithWriteQueueObserver(ctx, func() { messageWrites.Add(1) })
 	flushCtx := sqlite.WithWriteQueueObserver(ctx, func() { flushWrites.Add(1) })
-	limit := RateLimitConfig{Limit: 1, Window: time.Minute}
+	typingLimit := RateLimitConfig{Limit: 1, Window: time.Minute}
+	sendLimit := RateLimitConfig{Limit: 60, Window: time.Minute}
 	start := make(chan struct{})
 	var events sync.WaitGroup
 	var eventErrors sync.Mutex
@@ -80,11 +82,19 @@ func TestSQLiteHighFrequencyStateAvoidsPerEventWritesAndSurvivesClose(t *testing
 				return
 			}
 			<-sendSlots[client]
-			if result, err := s.CheckRateLimitCost(typingCtx, user.ID, TypingRateLimitSurface, limit, 1); err != nil || result != nil {
+			if result, err := s.CheckRateLimitCost(typingCtx, user.ID, TypingRateLimitSurface, typingLimit, 1); err != nil || result != nil {
 				if err != nil {
 					recordError(fmt.Errorf("charge typing counter for user %d: %w", user.ID, err))
 				} else {
 					recordError(fmt.Errorf("typing counter for user %d was denied: %+v", user.ID, result))
+				}
+			}
+			// Public messages.sendMessage charges this surface before the store mutation.
+			if result, err := s.CheckRateLimitCost(sendCounterCtx, user.ID, MessageSendRateLimitSurface, sendLimit, 1); err != nil || result != nil {
+				if err != nil {
+					recordError(fmt.Errorf("charge message-send counter for user %d: %w", user.ID, err))
+				} else {
+					recordError(fmt.Errorf("message-send counter for user %d was denied: %+v", user.ID, result))
 				}
 			}
 			_, _, _, duplicate, err := s.SendMessage(messageCtx, user.ID, users[(client+1)%len(users)].ID, fmt.Sprintf("load message %d", client), int64(client+1), 0, 0)
@@ -111,6 +121,9 @@ func TestSQLiteHighFrequencyStateAvoidsPerEventWritesAndSurvivesClose(t *testing
 	}
 	if got := typingWrites.Load(); got != 0 {
 		t.Fatalf("typing events queued %d writer transactions, want 0 before flush", got)
+	}
+	if got := sendCounterWrites.Load(); got != 0 {
+		t.Fatalf("message-send counters queued %d writer transactions, want 0 before flush", got)
 	}
 	if got := messageWrites.Load(); got != messagesPerSecond {
 		t.Fatalf("message sends queued %d writer transactions, want %d synchronous transactions", got, messagesPerSecond)
@@ -139,8 +152,17 @@ func TestSQLiteHighFrequencyStateAvoidsPerEventWritesAndSurvivesClose(t *testing
 	}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("stored typing rate limit before flush error = %v, want no row", err)
 	}
-	if result, err := s.CheckRateLimitBudgetCost(ctx, users[0].ID, TypingRateLimitSurface, limit, 1); err != nil || result == nil {
+	if _, err := s.q.GetRateLimitState(ctx, db.GetRateLimitStateParams{
+		SubjectID: users[0].ID,
+		Surface:   MessageSendRateLimitSurface,
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("stored message-send rate limit before flush error = %v, want no row", err)
+	}
+	if result, err := s.CheckRateLimitBudgetCost(ctx, users[0].ID, TypingRateLimitSurface, typingLimit, 1); err != nil || result == nil {
 		t.Fatalf("typing budget before flush = %+v err=%v, want exhausted in-memory counter", result, err)
+	}
+	if result, err := s.CheckRateLimitBudgetCost(ctx, users[0].ID, MessageSendRateLimitSurface, sendLimit, sendLimit.Limit-1); err != nil || result != nil {
+		t.Fatalf("message-send budget before flush = %+v err=%v, want one independent token charged", result, err)
 	}
 
 	if err := s.highFrequencyState.flush(flushCtx); err != nil {
@@ -149,10 +171,16 @@ func TestSQLiteHighFrequencyStateAvoidsPerEventWritesAndSurvivesClose(t *testing
 	if got := flushWrites.Load(); got != 1 {
 		t.Fatalf("high-frequency flush queued %d writer transactions, want one", got)
 	}
+	for _, surface := range []string{TypingRateLimitSurface, MessageSendRateLimitSurface} {
+		row, err := s.q.GetRateLimitState(ctx, db.GetRateLimitStateParams{SubjectID: users[0].ID, Surface: surface})
+		if err != nil || row.TokenCount != 1 {
+			t.Fatalf("stored %s counter after flush = %+v err=%v, want one token", surface, row, err)
+		}
+	}
 	if err := s.SetUserStatus(ctx, ids[1], false); err != nil {
 		t.Fatalf("set user %d offline after manual flush: %v", ids[1], err)
 	}
-	if result, err := s.CheckRateLimitCost(ctx, users[20].ID, TypingRateLimitSurface, limit, 1); err != nil || result != nil {
+	if result, err := s.CheckRateLimitCost(ctx, users[20].ID, TypingRateLimitSurface, typingLimit, 1); err != nil || result != nil {
 		t.Fatalf("charge typing counter after manual flush: result=%+v err=%v", result, err)
 	}
 	if err := s.Close(); err != nil {
@@ -177,10 +205,13 @@ func TestSQLiteHighFrequencyStateAvoidsPerEventWritesAndSurvivesClose(t *testing
 			t.Fatalf("user %d after close = %+v, present=%t err=%v; want online=%t with persisted last-seen", id, user, ok, err, wantOnline)
 		}
 	}
-	if result, err := reopened.CheckRateLimitBudgetCost(ctx, users[0].ID, TypingRateLimitSurface, limit, 1); err != nil || result == nil {
+	if result, err := reopened.CheckRateLimitBudgetCost(ctx, users[0].ID, TypingRateLimitSurface, typingLimit, 1); err != nil || result == nil {
 		t.Fatalf("typing budget after close = %+v err=%v, want exhausted persisted counter", result, err)
 	}
-	if result, err := reopened.CheckRateLimitBudgetCost(ctx, users[20].ID, TypingRateLimitSurface, limit, 1); err != nil || result == nil {
+	if result, err := reopened.CheckRateLimitBudgetCost(ctx, users[0].ID, MessageSendRateLimitSurface, sendLimit, sendLimit.Limit); err != nil || result == nil {
+		t.Fatalf("message-send budget after close = %+v err=%v, want persisted counter", result, err)
+	}
+	if result, err := reopened.CheckRateLimitBudgetCost(ctx, users[20].ID, TypingRateLimitSurface, typingLimit, 1); err != nil || result == nil {
 		t.Fatalf("typing budget charged after manual flush = %+v err=%v, want exhausted persisted counter", result, err)
 	}
 }

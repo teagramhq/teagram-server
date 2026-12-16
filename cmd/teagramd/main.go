@@ -1060,7 +1060,7 @@ func serveUntilBotAPIError(ctx context.Context, failures <-chan error, serve fun
 	}
 }
 
-func runAtBlobModePath(log *slog.Logger, blobModePath string) error {
+func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 	if err := validateServeEnvironment(); err != nil {
 		return err
 	}
@@ -1144,11 +1144,7 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) error {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if cerr := st.Close(); cerr != nil {
-			log.Error("store close", "err", cerr)
-		}
-	}()
+	defer closeStoreOnReturn(log, st.Close, &runErr)
 	wipeGeneration := ""
 	if cfg.AdvertiseDemoGuestSignUp {
 		wipeGeneration, err = st.DemoWipeGeneration(ctx)
@@ -1558,6 +1554,13 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) error {
 	return serveUntilBotAPIError(ctx, botAPIErrors, func(ctx context.Context) error {
 		return serveMTProto(ctx, server, ln, websocketLn, publicWebSocket)
 	})
+}
+
+func closeStoreOnReturn(log *slog.Logger, closeStore func() error, runErr *error) {
+	if closeErr := closeStore(); closeErr != nil {
+		log.Error("store close", "err", closeErr)
+		*runErr = errors.Join(*runErr, fmt.Errorf("store close: %w", closeErr))
+	}
 }
 
 func listenerDiscoveryDocuments(cfg config.Config, pub *rsa.PublicKey, wipeGeneration string) (discovery.Document, discovery.Document, error) {

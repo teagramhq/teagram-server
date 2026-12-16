@@ -177,8 +177,8 @@ const (
 // storage failure.
 //
 // Postgres exactness under concurrency comes from the row-level lock taken by
-// the INSERT ... ON CONFLICT query. SQLite serializes the typing surface in its
-// in-memory high-frequency state owner.
+// the INSERT ... ON CONFLICT query. SQLite serializes the typing and message-send
+// surfaces in its in-memory high-frequency state owner.
 func (s *Store) CheckRateLimit(ctx context.Context, subjectID int64, surface string, cfg RateLimitConfig) (*RateLimitResult, error) {
 	return s.CheckRateLimitCost(ctx, subjectID, surface, cfg, 1)
 }
@@ -195,8 +195,8 @@ func (s *Store) CheckRateLimitCost(ctx context.Context, subjectID int64, surface
 	if cost <= 0 {
 		return nil, fmt.Errorf("check rate limit: invalid cost %d", cost)
 	}
-	if s.highFrequencyState != nil && surface == TypingRateLimitSurface {
-		result, err := s.highFrequencyState.checkRateLimit(ctx, subjectID, cfg, cost, true)
+	if s.highFrequencyState != nil && isBufferedSQLiteRateLimitSurface(surface) {
+		result, err := s.highFrequencyState.checkRateLimit(ctx, subjectID, surface, cfg, cost, true)
 		if err != nil {
 			return nil, fmt.Errorf("check rate limit: %w", err)
 		}
@@ -272,7 +272,8 @@ func (s *Store) SweepExpiredRateLimits(ctx context.Context) (int64, error) {
 //
 // This is the read-only half of the check-then-charge pattern used by
 // auth.checkPassword: the limit is checked first, SRP verification runs second,
-// and a failure charge follows only on bad proofs.
+// and a failure charge follows only on bad proofs. Buffered SQLite surfaces
+// include pending charges when answering the budget read.
 func (s *Store) CheckRateLimitBudget(ctx context.Context, subjectID int64, surface string, cfg RateLimitConfig) (*RateLimitResult, error) {
 	return s.CheckRateLimitBudgetCost(ctx, subjectID, surface, cfg, 1)
 }
@@ -283,20 +284,24 @@ func (s *Store) CheckRateLimitBudget(ctx context.Context, subjectID int64, surfa
 func (s *Store) CheckRateLimitBudgetCost(
 	ctx context.Context, subjectID int64, surface string, cfg RateLimitConfig, cost int,
 ) (*RateLimitResult, error) {
-	if s.highFrequencyState != nil && surface == TypingRateLimitSurface {
+	if s.highFrequencyState != nil && isBufferedSQLiteRateLimitSurface(surface) {
 		if !cfg.enabled() {
 			return nil, nil //nolint:nilnil // disabled config is not an error
 		}
 		if cost <= 0 {
 			return nil, fmt.Errorf("check rate limit budget: invalid cost %d", cost)
 		}
-		result, err := s.highFrequencyState.checkRateLimit(ctx, subjectID, cfg, cost, false)
+		result, err := s.highFrequencyState.checkRateLimit(ctx, subjectID, surface, cfg, cost, false)
 		if err != nil {
 			return nil, fmt.Errorf("check rate limit budget: %w", err)
 		}
 		return result, nil
 	}
 	return s.checkRateLimitBudgetCost(ctx, s.q, subjectID, surface, cfg, cost)
+}
+
+func isBufferedSQLiteRateLimitSurface(surface string) bool {
+	return surface == TypingRateLimitSurface || surface == MessageSendRateLimitSurface
 }
 
 func (s *Store) checkRateLimitBudgetCost(

@@ -376,8 +376,8 @@ func WithStatementTimeout(d time.Duration) Option {
 }
 
 // WithSQLiteHighFrequencyFlushInterval sets how often SQLite presence and
-// typing rate-limit state is written to the database. It defaults to one
-// second and has no effect in Postgres mode.
+// typing or message-send rate-limit state is written to the database. It
+// defaults to one second and has no effect in Postgres mode.
 func WithSQLiteHighFrequencyFlushInterval(d time.Duration) Option {
 	return func(s *Store) {
 		if d > 0 {
