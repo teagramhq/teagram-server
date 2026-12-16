@@ -325,6 +325,7 @@ TestDialogPartnersEmpty	uses PostgreSQL raw dialog partner SQL
 TestDialogPartnersExcludesChatDialogs	uses PostgreSQL raw dialog partner SQL
 TestDialogPartnersIgnoresDeletedDialog	uses PostgreSQL raw dialog partner SQL
 TestDialogPartnersReturnsPartnersOnly	uses PostgreSQL raw dialog partner SQL
+TestDialogPinsPeerSnapshotCancellationKeepsConnectionReusable	verifies PostgreSQL connection reuse after snapshot cancellation
 TestDialogsAndReadState	uses PostgreSQL raw query pools and unread aggregation
 TestDialogsPaging	uses PostgreSQL raw query pools and unread aggregation
 TestDialogsWithPinsUsesCustomPlans	uses StorePool raw SQL for PostgreSQL dialog page plans
