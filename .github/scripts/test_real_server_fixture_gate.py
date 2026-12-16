@@ -185,7 +185,12 @@ class RealServerFixtureGateTests(unittest.TestCase):
         workflow = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 
         jobs: dict[str, str] = {}
-        for job_name in ("test-go", "test-go-e2e", "test-go-fleet-cap"):
+        for job_name in (
+            "test-go",
+            "test-go-store-shards",
+            "test-go-e2e",
+            "test-go-fleet-cap",
+        ):
             job = re.search(
                 rf"(?ms)^  {re.escape(job_name)}:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
                 workflow,
@@ -194,9 +199,34 @@ class RealServerFixtureGateTests(unittest.TestCase):
             jobs[job_name] = job.group("body")
 
         self.assertRegex(jobs["test-go"], r"(?m)^    name: 'test: go'$")
+        self.assertRegex(jobs["test-go"], r"(?m)^    timeout-minutes: 50$")
         self.assertRegex(jobs["test-go"], r"(?m)^      TG_PGTEST_CONTAINER_NAME: tg-test-pg-unit$")
-        self.assertIn("run: make test-unit-packages", jobs["test-go"])
+        self.assertIn("run: make test-unit-packages-rest", jobs["test-go"])
         self.assertNotIn("run-e2e-diagnostics.sh", jobs["test-go"])
+
+        shards = jobs["test-go-store-shards"]
+        self.assertRegex(shards, r"(?m)^    timeout-minutes: 50$")
+        self.assertRegex(
+            shards,
+            r"(?m)^    name: 'test: go \(\$\{\{ matrix\.package \}\} shard "
+            r"\$\{\{ matrix\.shard \}\}/5\)'$",
+        )
+        self.assertIn("fail-fast: false", shards)
+        self.assertIn("package: [store, sqlite]", shards)
+        self.assertIn("shard: [1, 2, 3, 4, 5]", shards)
+        self.assertIn(
+            "GO_TEST_PACKAGE: ${{ matrix.package == 'store' && './internal/store' "
+            "|| './internal/store/sqlite' }}",
+            shards,
+        )
+        self.assertIn("run: make test-go-shard", shards)
+        self.assertIn("name: Postgres container state on failure", shards)
+        makefile = (repo_root / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("test-go-shard: docker-bridge", makefile)
+        self.assertIn(
+            "--shard-count 5 --skip-pattern '$(FLEET_CAP_TEST)'",
+            makefile,
+        )
 
         e2e = jobs["test-go-e2e"]
         self.assertRegex(e2e, r"(?m)^    name: 'test: go-e2e'$")
@@ -209,8 +239,10 @@ class RealServerFixtureGateTests(unittest.TestCase):
         self.assertRegex(fleet_cap, r"(?m)^    name: 'test: go-fleet-cap'$")
         self.assertRegex(
             fleet_cap,
-            r"(?ms)^    needs:\n      - test-go\n      - test-go-e2e\n",
+            r"(?ms)^    needs:\n      - test-go\n      - test-go-e2e\n"
+            r"      - test-go-store-shards\n",
         )
+        self.assertIn("needs.test-go-store-shards.result == 'success'", fleet_cap)
         self.assertIn("needs.test-go-e2e.result == 'failure'", fleet_cap)
         self.assertRegex(fleet_cap, r"(?m)^      TG_PGTEST_CONTAINER_NAME: tg-test-pg-fleet-cap$")
         self.assertIn("run: make test-fleet-cap", fleet_cap)
@@ -424,6 +456,7 @@ class RealServerFixtureGateTests(unittest.TestCase):
         for job_name in (
             "check-sticker-license",
             "test-go",
+            "test-go-store-shards",
             "test-go-e2e",
             "test-go-fleet-cap",
             "test-e2e-admin",
@@ -512,6 +545,7 @@ class RealServerFixtureGateTests(unittest.TestCase):
             "build-linux-mipsle": "build: linux (mipsle)",
             "build-browser-acceptance-image": "build: browser-acceptance-image (${{ matrix.arch }})",
             "test-photo-worker": "test: photo-worker (${{ matrix.arch }})",
+            "test-go-store-shards": "test: go (${{ matrix.package }} shard ${{ matrix.shard }}/5)",
             "test-go-sqlite": "test: go (sqlite)",
         }
         retired_jobs = {
@@ -541,10 +575,11 @@ class RealServerFixtureGateTests(unittest.TestCase):
         needed_lanes = re.findall(r"(?m)^      - ([A-Za-z0-9_-]+)$", needs.group("entries"))
         expected_dependencies = expected_lanes
         self.assertEqual(
-            needed_lanes[:5],
+            needed_lanes[:6],
             [
                 "check-security",
                 "test-go",
+                "test-go-store-shards",
                 "check-sticker-license",
                 "test-photo-worker",
                 "test-real-server-fixtures",

@@ -149,7 +149,7 @@ check_ci_contract() {
     ci_fail 'the deploy workflow contract worker count must remain fixed at five'
   [[ "$(.github/scripts/run-deploy-workflow-checks.sh --check-groups)" == '5 workers cover all 38 deploy workflow checks exactly once' ]] ||
     ci_fail 'every deploy workflow check must be assigned to exactly one fixed worker'
-  [[ "$(ci_query '.jobs.ci.needs | to_entries[] | select(.value == "check-deploy-workflow") | .key')" == '19' ]] ||
+  [[ "$(ci_query '.jobs.ci.needs | to_entries[] | select(.value == "check-deploy-workflow") | .key')" == '20' ]] ||
     ci_fail 'the deploy workflow check must remain in its existing position in ci.needs'
   [[ "$(ci_query '.jobs."test-alpha-bootstrap".name')" == 'test: alpha-bootstrap' ]] ||
     ci_fail 'the alpha bootstrap fixture must keep its dedicated test job name'
