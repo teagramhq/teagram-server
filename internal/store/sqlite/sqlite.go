@@ -849,9 +849,7 @@ func (tx *Tx) CommitWithPostCommitHook(ctx context.Context, hook func()) error {
 	tx.contextMu.Lock()
 	if err := tx.ctx.Err(); err != nil {
 		rollbackErr := tx.backend.Rollback()
-		if tx.recordError != nil {
-			tx.recordError(rollbackErr)
-		}
+		tx.recordRollbackError(rollbackErr)
 		tx.contextMu.Unlock()
 		tx.finish(nil)
 		return err
@@ -907,9 +905,7 @@ func (tx *Tx) Rollback() error {
 	}
 	tx.contextMu.Lock()
 	err := tx.backend.Rollback()
-	if tx.recordError != nil {
-		tx.recordError(err)
-	}
+	tx.recordRollbackError(err)
 	tx.contextMu.Unlock()
 	tx.finish(nil)
 	return err
@@ -922,11 +918,23 @@ func (tx *Tx) rollbackFromContext() {
 	tx.contextMu.Lock()
 	err := tx.backend.Rollback()
 	// Record before unlocking because another terminal call can win releaseOnce.
-	if tx.recordError != nil {
-		tx.recordError(err)
-	}
+	tx.recordRollbackError(err)
 	tx.contextMu.Unlock()
 	tx.finish(nil)
+}
+
+func (tx *Tx) recordRollbackError(err error) {
+	if tx.recordError == nil {
+		return
+	}
+	if _, grouped := tx.backend.(groupedTxBackend); grouped && tx.ctx != nil {
+		if ctxErr := tx.ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) && errors.Unwrap(err) == nil {
+			if _, joined := err.(interface{ Unwrap() []error }); !joined {
+				return
+			}
+		}
+	}
+	tx.recordError(err)
 }
 
 func (tx *Tx) stopContextCleanup() {

@@ -2291,6 +2291,43 @@ func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
 	}
 }
 
+func TestCanceledRollbackDoesNotPoisonDBClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	groupTx := &groupedTx{
+		group:    &groupedWrite{done: make(chan struct{})},
+		commands: make(chan groupedCommand),
+		finished: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		groupTx.complete(nil)
+		close(groupTx.group.done)
+	})
+	db := &DB{}
+	tx := &Tx{
+		backend:     groupedTxBackend{tx: groupTx},
+		ctx:         ctx,
+		recordError: db.recordResourceError,
+	}
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- tx.Commit() }()
+	select {
+	case command := <-groupTx.commands:
+		if command.kind != groupedRollback {
+			t.Fatalf("rollback command kind = %d, want groupedRollback", command.kind)
+		}
+		command.result <- groupedResult{err: context.Canceled}
+	case <-time.After(time.Second):
+		t.Fatal("canceled Commit did not send the grouped rollback")
+	}
+	if err := <-commitDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Commit() error = %v, want context.Canceled", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("DB.Close() after expected canceled rollback: %v", err)
+	}
+}
+
 func TestGroupedTxRollbackReturnsWhenCancellationFinishesCaller(t *testing.T) {
 	group := &groupedWrite{done: make(chan struct{})}
 	defer close(group.done)
