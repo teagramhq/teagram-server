@@ -199,11 +199,13 @@ class RealServerFixtureGateTests(unittest.TestCase):
             jobs[job_name] = job.group("body")
 
         self.assertRegex(jobs["test-go"], r"(?m)^    name: 'test: go'$")
+        self.assertRegex(jobs["test-go"], r"(?m)^    timeout-minutes: 50$")
         self.assertRegex(jobs["test-go"], r"(?m)^      TG_PGTEST_CONTAINER_NAME: tg-test-pg-unit$")
         self.assertIn("run: make test-unit-packages-rest", jobs["test-go"])
         self.assertNotIn("run-e2e-diagnostics.sh", jobs["test-go"])
 
         shards = jobs["test-go-store-shards"]
+        self.assertRegex(shards, r"(?m)^    timeout-minutes: 50$")
         self.assertRegex(
             shards,
             r"(?m)^    name: 'test: go \(\$\{\{ matrix\.package \}\} shard "

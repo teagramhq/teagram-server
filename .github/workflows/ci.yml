@@ -1139,7 +1139,8 @@ jobs:
         package: [store, sqlite]
         shard: [1, 2, 3, 4, 5]
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    # Match test: go so setup and race compilation leave the full 25m Go test timeout.
+    timeout-minutes: 50
     permissions:
       contents: read
     env:
