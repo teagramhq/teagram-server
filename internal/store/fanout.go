@@ -89,7 +89,7 @@ type FanOut struct {
 // The sender's copy is the zero Message when FromID is not among the recipients,
 // which happens only for a service message announcing its own sender's removal.
 func (s *Store) SendChatMessage(ctx context.Context, f FanOut) (sender Message, perOwner map[int64]int, dup bool, err error) {
-	tx, err := s.beginWithSQLiteSequenceReservations(ctx, 1, 0)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Message{}, nil, false, fmt.Errorf("begin: %w", err)
 	}
@@ -113,7 +113,7 @@ func (s *Store) SendChatPollMessage(ctx context.Context, f FanOut, draft PollDra
 		return Message{}, nil, Poll{}, false, err
 	}
 	f.additionalCustomEmojiDocumentIDs = positiveCustomEmojiDocumentIDs(draft.DescriptionEntities)
-	tx, err := s.beginWithSQLiteSequenceReservations(ctx, 1, 0)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return Message{}, nil, Poll{}, false, fmt.Errorf("begin: %w", err)
 	}

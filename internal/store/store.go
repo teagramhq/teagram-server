@@ -20,7 +20,6 @@ import (
 	"github.com/teagramhq/teagram-server/internal/catalog"
 	"github.com/teagramhq/teagram-server/internal/keycrypt"
 	"github.com/teagramhq/teagram-server/internal/store/db"
-	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
 // Store is the Postgres-backed persistence layer.
@@ -466,52 +465,6 @@ func (s *Store) begin(ctx context.Context) (NotifyingTx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.wrapTransaction(tx), nil
-}
-
-// beginWithSQLiteSequenceReservations commits sequence IDs before opening the
-// caller transaction. A rollback of that transaction can then never make an
-// ID visible to a caller available to a later process again. Unused
-// reservations are intentional sequence gaps, as with PostgreSQL nextval.
-func (s *Store) beginWithSQLiteSequenceReservations(ctx context.Context, fanoutCount, secretChatCount int) (NotifyingTx, error) {
-	if fanoutCount < 0 || secretChatCount < 0 {
-		return nil, errors.New("store: SQLite sequence reservation count is negative")
-	}
-	if !s.isSQLite() || fanoutCount == 0 && secretChatCount == 0 {
-		return s.begin(ctx)
-	}
-	pool, ok := s.pool.(*sqlitePool)
-	if !ok {
-		return nil, errors.New("store: SQLite sequence reservations have no SQLite pool")
-	}
-	fanoutIDs := []int64(nil)
-	if fanoutCount > 0 {
-		var err error
-		fanoutIDs, err = pool.reserveSQLiteSequenceIDs(ctx, sqlite.SequenceMessageFanout, fanoutCount)
-		if err != nil {
-			return nil, fmt.Errorf("reserve SQLite fanout IDs: %w", err)
-		}
-	}
-	secretChatIDs := []int64(nil)
-	if secretChatCount > 0 {
-		var err error
-		secretChatIDs, err = pool.reserveSQLiteSequenceIDs(ctx, sqlite.SequenceSecretChatID, secretChatCount)
-		if err != nil {
-			return nil, fmt.Errorf("reserve SQLite secret chat IDs: %w", err)
-		}
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	reservations, ok := tx.(interface {
-		setSQLiteSequenceReservations([]int64, []int64)
-	})
-	if !ok {
-		return nil, errors.Join(errors.New("store: SQLite transaction cannot receive sequence reservations"), tx.Rollback(ctx))
-	}
-	reservations.setSQLiteSequenceReservations(fanoutIDs, secretChatIDs)
 	return s.wrapTransaction(tx), nil
 }
 

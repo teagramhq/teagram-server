@@ -493,7 +493,7 @@ func (s *Store) SendChatAlbum(ctx context.Context, chatID int64, a AlbumSend) (A
 		return AlbumResult{}, ErrNotMember
 	}
 	fromID, n := a.FromID, len(a.Items)
-	tx, err := s.beginWithSQLiteSequenceReservations(ctx, n, 0)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return AlbumResult{}, fmt.Errorf("begin: %w", err)
 	}

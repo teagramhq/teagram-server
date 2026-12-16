@@ -12,7 +12,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -500,360 +499,6 @@ func TestOuterRollbackFailureDiscardsWriterConnection(t *testing.T) {
 		t.Fatalf("physical writer connections = %d, want a fresh connection after rollback failure", got)
 	}
 }
-
-func TestRollbackFailureWithSequenceReservationFailsWriterClosed(t *testing.T) {
-	rollbackErr := errors.New("driver rollback failed")
-	rollbackStarted := make(chan struct{})
-	releaseRollback := make(chan struct{})
-	close(releaseRollback)
-	pool := sql.OpenDB(&failingRollbackConnector{
-		rollbackStarted: rollbackStarted,
-		releaseRollback: releaseRollback,
-		rollbackErr:     rollbackErr,
-	})
-	db := &DB{writer: pool, reader: pool}
-	t.Cleanup(func() {
-		if err := db.Close(); err != nil && !errors.Is(err, rollbackErr) {
-			t.Errorf("close database: %v", err)
-		}
-	})
-
-	tx, err := db.BeginWriteTx(context.Background())
-	if err != nil {
-		t.Fatalf("begin writer transaction: %v", err)
-	}
-	if !tx.OnRollbackRestoreSequence(SequenceMessageFanout, 1) {
-		t.Fatal("register fanout sequence reservation")
-	}
-	if err := tx.Rollback(); !errors.Is(err, rollbackErr) {
-		t.Fatalf("rollback error = %v, want driver error %v", err, rollbackErr)
-	}
-
-	next, err := db.BeginWriteTx(context.Background())
-	if err == nil {
-		if commitErr := next.Commit(); commitErr != nil {
-			t.Fatalf("commit transaction after unexpected writer recovery: %v", commitErr)
-		}
-		t.Fatal("writer accepted a new transaction after it could not restore a sequence reservation")
-	}
-	if err := db.Close(); !errors.Is(err, rollbackErr) {
-		t.Fatalf("close error = %v, want recorded rollback error %v", err, rollbackErr)
-	}
-}
-
-func openRollbackFailureTestDB(t *testing.T, connector *rollbackFailureConnector) *DB {
-	t.Helper()
-	db, err := Open(filepath.Join(t.TempDir(), "rollback-sequence-failure.db"), testKey(), Options{})
-	if err != nil {
-		t.Fatalf("open SQLite database: %v", err)
-	}
-	if err := db.writer.Close(); err != nil {
-		t.Fatalf("close original writer pool: %v", err)
-	}
-	db.writer = sql.OpenDB(connector)
-	db.writer.SetMaxOpenConns(1)
-	db.serverAdminGuard = false
-	t.Cleanup(func() { closeTestDB(t, db) })
-	return db
-}
-
-func allocateSequenceIDsWithRollback(t *testing.T, ctx context.Context, tx *Tx) (int64, int64) {
-	t.Helper()
-	fanoutID := allocateTestSequenceID(t, ctx, tx, SequenceMessageFanout)
-	if !tx.OnRollbackRestoreSequence(SequenceMessageFanout, fanoutID) {
-		t.Fatal("register fanout sequence reservation")
-	}
-	secretChatID := allocateTestSequenceID(t, ctx, tx, SequenceSecretChatID)
-	if !tx.OnRollbackRestoreSequence(SequenceSecretChatID, secretChatID) {
-		t.Fatal("register secret chat sequence reservation")
-	}
-	return fanoutID, secretChatID
-}
-
-func allocateTestSequenceID(t *testing.T, ctx context.Context, tx *Tx, name SequenceName) int64 {
-	t.Helper()
-	query := `INSERT INTO _sqlite_allocator_sequences (name, value)
-		VALUES (?1, 1)
-		ON CONFLICT (name) DO UPDATE SET value = value + 1
-		RETURNING value`
-	var id int64
-	if err := tx.QueryRowContext(ctx, query, name.String()).Scan(&id); err != nil {
-		t.Fatalf("allocate %s: %v", name.String(), err)
-	}
-	return id
-}
-
-func triggerOuterRollbackFailure(t *testing.T, db *DB, connector *rollbackFailureConnector) (int64, int64) {
-	t.Helper()
-	ctx := context.Background()
-	first, err := db.BeginWriteTx(ctx)
-	if err != nil {
-		t.Fatalf("begin first caller: %v", err)
-	}
-	cleanupWriteTx(t, first)
-	fanoutID, secretChatID := allocateSequenceIDsWithRollback(t, ctx, first)
-	if _, err := first.ExecContext(ctx, "FIRST"); err != nil {
-		t.Fatalf("write first caller: %v", err)
-	}
-
-	secondQueued := make(chan struct{})
-	secondBeginDone := make(chan struct {
-		tx  *Tx
-		err error
-	}, 1)
-	secondCtx := WithWriteQueueObserver(ctx, func() { close(secondQueued) })
-	go func() {
-		tx, err := db.BeginWriteTx(secondCtx)
-		secondBeginDone <- struct {
-			tx  *Tx
-			err error
-		}{tx: tx, err: err}
-	}()
-	select {
-	case <-secondQueued:
-	case <-time.After(5 * time.Second):
-		t.Fatal("second caller was not admitted to the writer queue")
-	}
-
-	firstCommitDone := make(chan error, 1)
-	go func() { firstCommitDone <- first.Commit() }()
-	var second *Tx
-	select {
-	case result := <-secondBeginDone:
-		if result.err != nil {
-			firstErr := <-firstCommitDone
-			t.Fatalf("begin second caller: %v (first commit: %v)", result.err, firstErr)
-		}
-		second = result.tx
-	case <-time.After(5 * time.Second):
-		t.Fatal("second caller did not start after the first savepoint released")
-	}
-	cleanupWriteTx(t, second)
-	if _, err := second.ExecContext(ctx, "FATAL"); !errors.Is(err, sqlite3.IOERR) {
-		firstErr := <-firstCommitDone
-		t.Fatalf("fatal second statement error = %v, want sqlite IOERR (first commit: %v)", err, firstErr)
-	}
-	select {
-	case err := <-firstCommitDone:
-		if !errors.Is(err, sqlite3.IOERR) {
-			t.Fatalf("first caller commit error = %v, want sqlite IOERR", err)
-		}
-		if connector.rollbackErr != nil && !errors.Is(err, connector.rollbackErr) {
-			t.Fatalf("first caller commit error = %v, want outer rollback failure %v", err, connector.rollbackErr)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("first caller did not receive the failed group result")
-	}
-	if err := second.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-		t.Errorf("roll back second caller after failed batch: %v", err)
-	}
-	return fanoutID, secretChatID
-}
-
-func TestSequenceIDsSurviveOuterRollbackFailureAndCleanRestore(t *testing.T) {
-	rollbackErr := errors.New("outer rollback failed")
-	connector := &rollbackFailureConnector{rollbackErr: rollbackErr}
-	db := openRollbackFailureTestDB(t, connector)
-	fanoutID, secretChatID := triggerOuterRollbackFailure(t, db, connector)
-
-	next, err := db.BeginWriteTx(context.Background())
-	if err != nil {
-		t.Fatalf("begin after clean-connection reservation restore: %v", err)
-	}
-	cleanupWriteTx(t, next)
-	nextFanoutID := allocateTestSequenceID(t, context.Background(), next, SequenceMessageFanout)
-	nextSecretChatID := allocateTestSequenceID(t, context.Background(), next, SequenceSecretChatID)
-	if nextFanoutID <= fanoutID || nextSecretChatID <= secretChatID {
-		t.Fatalf("clean-connection restore reused allocator IDs: allocated=(%d,%d), next=(%d,%d)",
-			fanoutID, secretChatID, nextFanoutID, nextSecretChatID)
-	}
-	if err := next.Commit(); err != nil {
-		t.Fatalf("commit next allocation: %v", err)
-	}
-}
-
-func TestSequenceRestoreFailureMarksGroupedWriterUnavailable(t *testing.T) {
-	rollbackErr := errors.New("outer rollback failed")
-	restoreErr := errors.New("sequence restore failed")
-	path := filepath.Join(t.TempDir(), "sequence-restore-reopen.db")
-	db, err := Open(path, testKey(), Options{})
-	if err != nil {
-		t.Fatalf("open SQLite database: %v", err)
-	}
-	t.Cleanup(func() { closeTestDB(t, db) })
-	ctx := context.Background()
-	if err := db.writer.Close(); err != nil {
-		t.Fatalf("close original writer pool: %v", err)
-	}
-	connector := &rollbackFailureConnector{rollbackErr: rollbackErr, restoreErr: restoreErr}
-	db.writer = sql.OpenDB(connector)
-	db.writer.SetMaxOpenConns(1)
-	db.serverAdminGuard = false
-	failedFanoutID, failedSecretChatID := triggerOuterRollbackFailure(t, db, connector)
-	if failedFanoutID <= 0 || failedSecretChatID <= 0 {
-		t.Fatalf("transactional allocations = (%d,%d), want positive sequence IDs", failedFanoutID, failedSecretChatID)
-	}
-
-	_, err = db.BeginWriteTx(ctx)
-	if err == nil {
-		t.Fatal("BeginWriteTx after failed sequence restore succeeded")
-	}
-	if !strings.Contains(err.Error(), "writer unavailable") {
-		t.Fatalf("BeginWriteTx error = %v, want writer unavailable", err)
-	}
-	if !errors.Is(err, restoreErr) {
-		t.Fatalf("BeginWriteTx error = %v, want sequence restore error %v", err, restoreErr)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("close database after failed sequence restore: %v", err)
-	}
-}
-
-func TestGroupedRollbackReservationReplayFailureAbortsBatch(t *testing.T) {
-	replayErr := errors.New("caller rollback reservation failed")
-	connector := &rollbackFailureConnector{reservationErr: replayErr}
-	db := openRollbackFailureTestDB(t, connector)
-	ctx := context.Background()
-	first, err := db.BeginWriteTx(ctx)
-	if err != nil {
-		t.Fatalf("begin first caller: %v", err)
-	}
-	cleanupWriteTx(t, first)
-	allocateSequenceIDsWithRollback(t, ctx, first)
-
-	secondQueued := make(chan struct{})
-	secondBeginDone := make(chan struct {
-		tx  *Tx
-		err error
-	}, 1)
-	secondCtx := WithWriteQueueObserver(ctx, func() { close(secondQueued) })
-	go func() {
-		tx, err := db.BeginWriteTx(secondCtx)
-		secondBeginDone <- struct {
-			tx  *Tx
-			err error
-		}{tx: tx, err: err}
-	}()
-	select {
-	case <-secondQueued:
-	case <-time.After(5 * time.Second):
-		t.Fatal("second caller was not admitted to the writer queue")
-	}
-
-	rollbackErr := first.Rollback()
-	if !errors.Is(rollbackErr, replayErr) {
-		t.Fatalf("caller savepoint rollback error = %v, want reservation replay error %v", rollbackErr, replayErr)
-	}
-	if !strings.Contains(rollbackErr.Error(), "persist caller rollback reservation") {
-		t.Fatalf("caller savepoint rollback error = %v, want persist-reservation context", rollbackErr)
-	}
-	select {
-	case result := <-secondBeginDone:
-		if result.tx != nil {
-			if rollbackErr := result.tx.Rollback(); rollbackErr != nil {
-				t.Errorf("roll back unexpectedly successful queued caller: %v", rollbackErr)
-			}
-		}
-		if !errors.Is(result.err, replayErr) {
-			t.Fatalf("queued caller error = %v, want aborted batch error %v", result.err, replayErr)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("queued caller did not receive the aborted batch error")
-	}
-}
-
-func TestGroupedTxClosesRollbackRegistrationWhileReplaying(t *testing.T) {
-	connector := &rollbackExecBlockingConnector{
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	pool := sql.OpenDB(connector)
-	t.Cleanup(func() {
-		if err := pool.Close(); err != nil {
-			t.Errorf("close test pool: %v", err)
-		}
-	})
-	conn, err := pool.Conn(context.Background())
-	if err != nil {
-		t.Fatalf("acquire test connection: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := conn.Close(); err != nil {
-			t.Errorf("close test connection: %v", err)
-		}
-	})
-
-	tx := &groupedTx{}
-	if !tx.onRollbackRestoreSequence(SequenceMessageFanout, 1) {
-		t.Fatal("register first rollback reservation")
-	}
-	runDone := make(chan error, 1)
-	go func() { runDone <- tx.runRollbackRestores(conn) }()
-	select {
-	case <-connector.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first rollback reservation did not start replaying")
-	}
-
-	accepted := tx.onRollbackRestoreSequence(SequenceSecretChatID, 2)
-	close(connector.release)
-	if err := <-runDone; err != nil {
-		t.Fatalf("replay first rollback reservation: %v", err)
-	}
-	if accepted {
-		t.Fatal("accepted a reservation after rollback replay had snapshotted its list")
-	}
-}
-
-func TestTxRollbackClosesRollbackRegistrationWhileReplaying(t *testing.T) {
-	connector := &rollbackExecBlockingConnector{
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(connector.release) }) }
-	defer release()
-
-	pool := sql.OpenDB(connector)
-	t.Cleanup(func() {
-		if err := pool.Close(); err != nil {
-			t.Errorf("close test pool: %v", err)
-		}
-	})
-	conn, err := pool.Conn(context.Background())
-	if err != nil {
-		t.Fatalf("acquire test connection: %v", err)
-	}
-	tx := &Tx{backend: rollbackOnlyTxBackend{}, conn: conn, ctx: context.Background()}
-
-	if !tx.OnRollbackRestoreSequence(SequenceMessageFanout, 1) {
-		t.Fatal("register first rollback reservation")
-	}
-	rollbackDone := make(chan error, 1)
-	go func() { rollbackDone <- tx.Rollback() }()
-	select {
-	case <-connector.started:
-	case <-time.After(5 * time.Second):
-		release()
-		if err := <-rollbackDone; err != nil {
-			t.Fatalf("complete rollback after timeout: %v", err)
-		}
-		t.Fatal("first rollback reservation did not start replaying")
-	}
-
-	accepted := tx.OnRollbackRestoreSequence(SequenceSecretChatID, 2)
-	release()
-	if err := <-rollbackDone; err != nil {
-		t.Fatalf("rollback with first reservation: %v", err)
-	}
-	if accepted {
-		t.Fatal("accepted a reservation after rollback had snapshotted its list")
-	}
-}
-
-type rollbackOnlyTxBackend struct{ txBackend }
-
-func (rollbackOnlyTxBackend) Rollback() error { return nil }
 
 func TestGroupedRowsCloseReturnsWhenCallerFinishesAfterCloseQueued(t *testing.T) {
 	pool := sql.OpenDB(&rowsCloseErrorConnector{})
@@ -5440,15 +5085,10 @@ func (conn *blockingExecConn) ExecContext(ctx context.Context, query string, _ [
 }
 
 type rollbackFailureConnector struct {
-	mu                sync.Mutex
-	conns             []*rollbackFailureConn
-	rollbackErr       error
-	rollbackFailed    bool
-	restoreErr        error
-	restoreFailed     bool
-	reservationErr    error
-	reservationFailed bool
-	sequences         map[string]int64
+	mu             sync.Mutex
+	conns          []*rollbackFailureConn
+	rollbackErr    error
+	rollbackFailed bool
 }
 
 func (connector *rollbackFailureConnector) Connect(context.Context) (driver.Conn, error) {
@@ -5471,18 +5111,12 @@ func (connector *rollbackFailureConnector) connectionCount() int {
 	return len(connector.conns)
 }
 
-func cloneRollbackSequences(values map[string]int64) map[string]int64 {
-	return maps.Clone(values)
-}
-
 type rollbackFailureConn struct {
-	connector          *rollbackFailureConnector
-	id                 int
-	mu                 sync.Mutex
-	txOpen             bool
-	closed             bool
-	txSequences        map[string]int64
-	savepointSequences []map[string]int64
+	connector *rollbackFailureConnector
+	id        int
+	mu        sync.Mutex
+	txOpen    bool
+	closed    bool
 }
 
 func (*rollbackFailureConn) Prepare(string) (driver.Stmt, error) {
@@ -5493,8 +5127,6 @@ func (conn *rollbackFailureConn) Close() error {
 	conn.mu.Lock()
 	conn.closed = true
 	conn.txOpen = false
-	conn.txSequences = nil
-	conn.savepointSequences = nil
 	conn.mu.Unlock()
 	return nil
 }
@@ -5503,7 +5135,7 @@ func (*rollbackFailureConn) Begin() (driver.Tx, error) {
 	return nil, errors.New("transaction API is not supported")
 }
 
-func (conn *rollbackFailureConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+func (conn *rollbackFailureConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	if conn.closed {
@@ -5514,166 +5146,31 @@ func (conn *rollbackFailureConn) ExecContext(_ context.Context, query string, ar
 		if conn.txOpen {
 			return nil, errors.New("transaction is already open")
 		}
-		conn.connector.mu.Lock()
-		conn.txSequences = cloneRollbackSequences(conn.connector.sequences)
-		conn.connector.mu.Unlock()
-		conn.savepointSequences = nil
 		conn.txOpen = true
 	case normalized == "COMMIT":
 		if !conn.txOpen {
 			return nil, errors.New("no transaction is open")
 		}
-		conn.connector.mu.Lock()
-		conn.connector.sequences = cloneRollbackSequences(conn.txSequences)
-		conn.connector.mu.Unlock()
-		conn.txSequences = nil
-		conn.savepointSequences = nil
 		conn.txOpen = false
 	case normalized == "ROLLBACK":
-		conn.connector.mu.Lock()
-		failRollback := conn.id == 1 && conn.connector.rollbackErr != nil && !conn.connector.rollbackFailed
-		if failRollback {
+		if conn.id == 1 {
+			conn.connector.mu.Lock()
+			failRollback := !conn.connector.rollbackFailed
 			conn.connector.rollbackFailed = true
+			conn.connector.mu.Unlock()
+			if failRollback {
+				return nil, conn.connector.rollbackErr
+			}
 		}
-		rollbackErr := conn.connector.rollbackErr
-		conn.connector.mu.Unlock()
 		conn.txOpen = false
-		conn.txSequences = nil
-		conn.savepointSequences = nil
-		if failRollback {
-			return nil, rollbackErr
-		}
-	case strings.HasPrefix(normalized, "INSERT INTO _SQLITE_ALLOCATOR_SEQUENCES"):
-		if len(args) != 2 {
-			return nil, fmt.Errorf("sequence reservation has %d args, want 2", len(args))
-		}
-		name, ok := args[0].Value.(string)
-		if !ok {
-			return nil, fmt.Errorf("sequence reservation name has type %T", args[0].Value)
-		}
-		value, ok := args[1].Value.(int64)
-		if !ok {
-			return nil, fmt.Errorf("sequence reservation value has type %T", args[1].Value)
-		}
-		conn.connector.mu.Lock()
-		var reservationErr error
-		switch {
-		case conn.id == 1 && conn.connector.reservationErr != nil && !conn.connector.reservationFailed:
-			conn.connector.reservationFailed = true
-			reservationErr = conn.connector.reservationErr
-		case conn.id > 1 && conn.connector.restoreErr != nil && !conn.connector.restoreFailed:
-			conn.connector.restoreFailed = true
-			reservationErr = conn.connector.restoreErr
-		}
-		conn.connector.mu.Unlock()
-		if reservationErr != nil {
-			return nil, reservationErr
-		}
-		conn.setSequenceValue(name, value)
 	case normalized == "FATAL":
 		return nil, sqlite3.IOERR
-	case strings.HasPrefix(normalized, "SAVEPOINT "):
+	case strings.HasPrefix(normalized, "SAVEPOINT "), strings.HasPrefix(normalized, "RELEASE "), strings.HasPrefix(normalized, "ROLLBACK TO "):
 		if !conn.txOpen {
 			return nil, errors.New("savepoint command has no open transaction")
 		}
-		conn.savepointSequences = append(conn.savepointSequences, cloneRollbackSequences(conn.txSequences))
-	case strings.HasPrefix(normalized, "ROLLBACK TO "):
-		if !conn.txOpen {
-			return nil, errors.New("savepoint command has no open transaction")
-		}
-		if len(conn.savepointSequences) == 0 {
-			return nil, errors.New("rollback to without a savepoint")
-		}
-		conn.txSequences = cloneRollbackSequences(conn.savepointSequences[len(conn.savepointSequences)-1])
-	case strings.HasPrefix(normalized, "RELEASE "):
-		if !conn.txOpen {
-			return nil, errors.New("savepoint command has no open transaction")
-		}
-		if len(conn.savepointSequences) == 0 {
-			return nil, errors.New("release without a savepoint")
-		}
-		conn.savepointSequences = conn.savepointSequences[:len(conn.savepointSequences)-1]
 	}
 	return driver.RowsAffected(1), nil
-}
-
-func (conn *rollbackFailureConn) setSequenceValue(name string, value int64) {
-	if conn.txOpen {
-		if conn.txSequences == nil {
-			conn.txSequences = make(map[string]int64)
-		}
-		if value > conn.txSequences[name] {
-			conn.txSequences[name] = value
-		}
-		return
-	}
-	conn.connector.mu.Lock()
-	if conn.connector.sequences == nil {
-		conn.connector.sequences = make(map[string]int64)
-	}
-	if value > conn.connector.sequences[name] {
-		conn.connector.sequences[name] = value
-	}
-	conn.connector.mu.Unlock()
-}
-
-func (conn *rollbackFailureConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	if conn.closed {
-		return nil, driver.ErrBadConn
-	}
-	if len(args) != 1 {
-		return nil, fmt.Errorf("sequence allocation has %d args, want 1: %s", len(args), strings.TrimSpace(query))
-	}
-	sequenceName, ok := args[0].Value.(string)
-	if !ok {
-		return nil, fmt.Errorf("sequence allocation name has type %T", args[0].Value)
-	}
-	var name string
-	switch sequenceName {
-	case SequenceMessageFanout.String():
-		name = SequenceMessageFanout.String()
-	case SequenceSecretChatID.String():
-		name = SequenceSecretChatID.String()
-	default:
-		return nil, fmt.Errorf("unsupported rollback-failure test query: %s", strings.TrimSpace(query))
-	}
-	var value int64
-	if conn.txOpen {
-		if conn.txSequences == nil {
-			conn.txSequences = make(map[string]int64)
-		}
-		conn.txSequences[name]++
-		value = conn.txSequences[name]
-	} else {
-		conn.connector.mu.Lock()
-		if conn.connector.sequences == nil {
-			conn.connector.sequences = make(map[string]int64)
-		}
-		conn.connector.sequences[name]++
-		value = conn.connector.sequences[name]
-		conn.connector.mu.Unlock()
-	}
-	return &rollbackFailureRows{value: value}, nil
-}
-
-type rollbackFailureRows struct {
-	value   int64
-	yielded bool
-}
-
-func (*rollbackFailureRows) Columns() []string { return []string{"value"} }
-
-func (*rollbackFailureRows) Close() error { return nil }
-
-func (rows *rollbackFailureRows) Next(destination []driver.Value) error {
-	if rows.yielded {
-		return io.EOF
-	}
-	destination[0] = rows.value
-	rows.yielded = true
-	return nil
 }
 
 type rowsCloseErrorConnector struct {
@@ -5988,44 +5485,5 @@ func assertNoPlaintextMarker(t *testing.T, dir, marker string) {
 		if strings.Contains(string(contents), marker) {
 			t.Fatalf("database file %q contains plaintext marker", entry.Name())
 		}
-	}
-}
-
-type rollbackExecBlockingConnector struct {
-	started chan struct{}
-	release chan struct{}
-}
-
-func (connector *rollbackExecBlockingConnector) Connect(context.Context) (driver.Conn, error) {
-	return &rollbackExecBlockingConn{connector: connector}, nil
-}
-
-func (connector *rollbackExecBlockingConnector) Driver() driver.Driver { return connector }
-
-func (connector *rollbackExecBlockingConnector) Open(string) (driver.Conn, error) {
-	return connector.Connect(context.Background())
-}
-
-type rollbackExecBlockingConn struct {
-	connector *rollbackExecBlockingConnector
-}
-
-func (*rollbackExecBlockingConn) Prepare(string) (driver.Stmt, error) {
-	return nil, errors.New("prepare is not supported")
-}
-
-func (*rollbackExecBlockingConn) Close() error { return nil }
-
-func (*rollbackExecBlockingConn) Begin() (driver.Tx, error) {
-	return nil, errors.New("transaction API is not supported")
-}
-
-func (conn *rollbackExecBlockingConn) ExecContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
-	close(conn.connector.started)
-	select {
-	case <-conn.connector.release:
-		return driver.RowsAffected(1), nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
 }

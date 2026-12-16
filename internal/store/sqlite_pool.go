@@ -20,36 +20,6 @@ type sqlitePool struct {
 	closeErr  error
 }
 
-type sqliteSequenceWriteQuery interface {
-	WriteQueryRowContext(context.Context, string, ...any) *sqlite.Row
-}
-
-const reserveSQLiteSequenceBlockSQL = `
-	UPDATE _sqlite_allocator_sequences
-	SET value = value + ?2
-	WHERE name = ?1
-	RETURNING value`
-
-func reserveSQLiteSequenceBlock(ctx context.Context, writer sqliteSequenceWriteQuery, name sqlite.SequenceName, count int) ([]int64, error) {
-	key := name.String()
-	if key == "" {
-		return nil, fmt.Errorf("store: unknown SQLite allocator sequence %q", name)
-	}
-	if count <= 0 {
-		return nil, errors.New("store: SQLite sequence reservation count must be positive")
-	}
-	var lastID int64
-	if err := writer.WriteQueryRowContext(ctx, reserveSQLiteSequenceBlockSQL, key, count).Scan(&lastID); err != nil {
-		return nil, normalizeSQLiteQueryError(err)
-	}
-	firstID := lastID - int64(count) + 1
-	ids := make([]int64, count)
-	for i := range ids {
-		ids[i] = firstID + int64(i)
-	}
-	return ids, nil
-}
-
 func (pool *sqlitePool) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
 	return sqliteRawExec(ctx, pool.db, query, args...)
 }
@@ -99,57 +69,7 @@ func (pool *sqlitePool) closeError() error {
 
 func (pool *sqlitePool) sqliteQueries() *dbsqlite.Queries { return dbsqlite.New(pool.db) }
 
-func (pool *sqlitePool) reserveSQLiteSequenceIDs(ctx context.Context, name sqlite.SequenceName, count int) ([]int64, error) {
-	return reserveSQLiteSequenceBlock(ctx, pool.db, name, count)
-}
-
-func (pool *sqlitePool) nextSQLiteSequenceID(ctx context.Context, name sqlite.SequenceName) (int64, error) {
-	ids, err := reserveSQLiteSequenceBlock(ctx, pool.db, name, 1)
-	if err != nil {
-		return 0, err
-	}
-	return ids[0], nil
-}
-
-type sqlitePoolTx struct {
-	tx *sqlite.Tx
-	// sequenceMu is a leaf lock: release it before SQL, hooks, or any other lock.
-	sequenceMu  sync.Mutex
-	sequenceIDs map[sqlite.SequenceName][]int64
-}
-
-func (tx *sqlitePoolTx) setSQLiteSequenceReservations(fanoutIDs, secretChatIDs []int64) {
-	tx.sequenceMu.Lock()
-	if tx.sequenceIDs == nil {
-		tx.sequenceIDs = make(map[sqlite.SequenceName][]int64)
-	}
-	tx.sequenceIDs[sqlite.SequenceMessageFanout] = append(tx.sequenceIDs[sqlite.SequenceMessageFanout], fanoutIDs...)
-	tx.sequenceIDs[sqlite.SequenceSecretChatID] = append(tx.sequenceIDs[sqlite.SequenceSecretChatID], secretChatIDs...)
-	tx.sequenceMu.Unlock()
-}
-
-func (tx *sqlitePoolTx) takeSQLiteSequenceReservation(name sqlite.SequenceName) (int64, bool) {
-	tx.sequenceMu.Lock()
-	defer tx.sequenceMu.Unlock()
-	ids := tx.sequenceIDs[name]
-	if len(ids) == 0 {
-		return 0, false
-	}
-	id := ids[0]
-	tx.sequenceIDs[name] = ids[1:]
-	return id, true
-}
-
-func (tx *sqlitePoolTx) allocateSQLiteSecretChatIDAfterCharge(ctx context.Context) (int64, error) {
-	ids, err := reserveSQLiteSequenceBlock(ctx, tx.tx, sqlite.SequenceSecretChatID, 1)
-	if err != nil {
-		return 0, err
-	}
-	if !tx.tx.OnRollbackRestoreSequence(sqlite.SequenceSecretChatID, ids[0]) {
-		return 0, fmt.Errorf("SQLite allocator %s cannot preserve its rollback reservation", sqlite.SequenceSecretChatID.String())
-	}
-	return ids[0], nil
-}
+type sqlitePoolTx struct{ tx *sqlite.Tx }
 
 func (tx *sqlitePoolTx) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
 	return sqliteRawExec(ctx, tx.tx, query, args...)
@@ -176,10 +96,6 @@ func (tx *sqlitePoolTx) CommitWithPostCommitHook(ctx context.Context, hook func(
 }
 
 func (tx *sqlitePoolTx) OnFinish(hook func()) bool { return tx.tx.OnFinish(hook) }
-
-func (tx *sqlitePoolTx) OnSQLiteRollbackRestoreSequence(name sqlite.SequenceName, value int64) bool {
-	return tx.tx.OnRollbackRestoreSequence(name, value)
-}
 
 func (tx *sqlitePoolTx) IsSQLiteWriteTransaction() bool { return tx.tx.IsSQLiteWriteTransaction() }
 

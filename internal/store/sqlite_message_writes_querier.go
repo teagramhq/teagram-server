@@ -8,7 +8,6 @@ import (
 
 	"github.com/teagramhq/teagram-server/internal/store/db"
 	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
-	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
 type sqliteMessageWritesQuerier struct {
@@ -261,44 +260,6 @@ func (q *sqliteMessageWritesQuerier) UpsertDialogs(ctx context.Context, arg db.U
 	return normalizeSQLiteQueryError(q.sqliteQueries.UpsertDialogsRows(ctx, encodedRows, dbsqlite.UpsertDialogsParams{
 		PeerType: arg.PeerType,
 	}))
-}
-
-func (q *sqliteMessageWritesQuerier) NextFanoutID(ctx context.Context) (int64, error) {
-	return q.nextSequenceID(ctx, sqlite.SequenceMessageFanout)
-}
-
-func (q *sqliteMessageWritesQuerier) NextSecretChatID(ctx context.Context) (int64, error) {
-	return q.nextSequenceID(ctx, sqlite.SequenceSecretChatID)
-}
-
-func (q *sqliteMessageWritesQuerier) nextSequenceID(ctx context.Context, name sqlite.SequenceName) (int64, error) {
-	if id, ok := q.takeReservedSequenceID(name); ok {
-		return id, nil
-	}
-	if _, inTransaction := q.dbtx.(Tx); inTransaction {
-		return 0, fmt.Errorf("SQLite allocator %s has no durable ID reservation", name.String())
-	}
-	provider, ok := q.dbtx.(interface {
-		nextSQLiteSequenceID(context.Context, sqlite.SequenceName) (int64, error)
-	})
-	if !ok {
-		return 0, errors.New("sqlite: message-write query cannot allocate sequence IDs")
-	}
-	id, err := provider.nextSQLiteSequenceID(ctx, name)
-	if err != nil {
-		return 0, err
-	}
-	return id, nil
-}
-
-func (q *sqliteMessageWritesQuerier) takeReservedSequenceID(name sqlite.SequenceName) (int64, bool) {
-	provider, ok := q.dbtx.(interface {
-		takeSQLiteSequenceReservation(sqlite.SequenceName) (int64, bool)
-	})
-	if !ok {
-		return 0, false
-	}
-	return provider.takeSQLiteSequenceReservation(name)
 }
 
 func (q *sqliteMessageWritesQuerier) withWriteTx(ctx context.Context, fn func(DBTX) error) error {

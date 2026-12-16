@@ -203,17 +203,7 @@ func (s *Store) CreateSecretChatRequest(ctx context.Context, adminID, participan
 	}
 
 	var id int64
-	if s.isSQLite() {
-		allocator, ok := tx.(interface {
-			allocateSQLiteSecretChatIDAfterCharge(context.Context) (int64, error)
-		})
-		if !ok {
-			return SecretChat{}, false, errors.New("SQLite secret chat ID allocator is unavailable")
-		}
-		id, err = allocator.allocateSQLiteSecretChatIDAfterCharge(ctx)
-	} else {
-		id, err = qtx.NextSecretChatID(ctx)
-	}
+	id, err = qtx.NextSecretChatID(ctx)
 	if err != nil {
 		return SecretChat{}, false, fmt.Errorf("next id: %w", err)
 	}

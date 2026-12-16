@@ -87,26 +87,6 @@ func (tx *notifyingTx) storeLocker() Locker {
 	return tx.locker
 }
 
-func (tx *notifyingTx) takeSQLiteSequenceReservation(name sqlite.SequenceName) (int64, bool) {
-	provider, ok := tx.Tx.(interface {
-		takeSQLiteSequenceReservation(sqlite.SequenceName) (int64, bool)
-	})
-	if !ok {
-		return 0, false
-	}
-	return provider.takeSQLiteSequenceReservation(name)
-}
-
-func (tx *notifyingTx) nextSQLiteSequenceID(ctx context.Context, name sqlite.SequenceName) (int64, error) {
-	provider, ok := tx.Tx.(interface {
-		nextSQLiteSequenceID(context.Context, sqlite.SequenceName) (int64, error)
-	})
-	if !ok {
-		return 0, errors.New("store: SQLite transaction cannot allocate sequence IDs")
-	}
-	return provider.nextSQLiteSequenceID(ctx, name)
-}
-
 func (tx *notifyingTx) bufferNotification(channel, payload string) error {
 	if channel == "" {
 		return errors.New("store: notification channel is empty")
@@ -174,23 +154,6 @@ func (tx *notifyingTx) Rollback(ctx context.Context) error {
 	tx.pending = nil
 	tx.seen = nil
 	return tx.Tx.Rollback(ctx)
-}
-
-func (tx *notifyingTx) OnSQLiteRollbackRestoreSequence(name sqlite.SequenceName, value int64) bool {
-	registrar, ok := tx.Tx.(interface {
-		OnSQLiteRollbackRestoreSequence(sqlite.SequenceName, int64) bool
-	})
-	return ok && registrar.OnSQLiteRollbackRestoreSequence(name, value)
-}
-
-func (tx *notifyingTx) allocateSQLiteSecretChatIDAfterCharge(ctx context.Context) (int64, error) {
-	allocator, ok := tx.Tx.(interface {
-		allocateSQLiteSecretChatIDAfterCharge(context.Context) (int64, error)
-	})
-	if !ok {
-		return 0, errors.New("store: transaction cannot allocate a SQLite sequence ID")
-	}
-	return allocator.allocateSQLiteSecretChatIDAfterCharge(ctx)
 }
 
 func (tx *notifyingTx) finishTransactionLocks() {

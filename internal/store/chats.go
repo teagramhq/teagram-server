@@ -272,7 +272,7 @@ func (s *Store) CheckChatPhotoEditPermission(ctx context.Context, chatID, caller
 // member-owner locks. The final eligibility check runs after those locks and
 // holds the terminal file reference lock through commit.
 func (s *Store) SetChatPhoto(ctx context.Context, chatID, callerID, fileID int64) (changed bool, chat Chat, sender Message, perOwner map[int64]int, err error) {
-	m, err := s.beginChatMutation(ctx, chatID, callerID, 1)
+	m, err := s.beginChatMutation(ctx, chatID, callerID)
 	if err != nil {
 		return false, Chat{}, Message{}, nil, err
 	}
@@ -371,12 +371,8 @@ func (s *Store) SetChatPhoto(ctx context.Context, chatID, callerID, fileID int64
 // reacquire subsets of the already-held set.
 //
 // The caller owns the transaction from here: it must roll back or commit.
-func (s *Store) beginChatMutation(ctx context.Context, chatID, callerID int64, fanoutReservations ...int) (*chatMutation, error) {
-	fanoutCount := 0
-	if len(fanoutReservations) > 0 {
-		fanoutCount = fanoutReservations[0]
-	}
-	tx, err := s.beginWithSQLiteSequenceReservations(ctx, fanoutCount, 0)
+func (s *Store) beginChatMutation(ctx context.Context, chatID, callerID int64) (*chatMutation, error) {
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin: %w", err)
 	}
@@ -562,7 +558,7 @@ func removeParticipant(ctx context.Context, tx Tx, qtx Querier, chatID, userID i
 // added=false means target was already a member: nothing was written, no service
 // message was emitted, and chats.version did not move.
 func (s *Store) AddChatUser(ctx context.Context, chatID, target, callerID int64) (added bool, sender Message, perOwner map[int64]int, err error) {
-	m, err := s.beginChatMutation(ctx, chatID, callerID, 1)
+	m, err := s.beginChatMutation(ctx, chatID, callerID)
 	if err != nil {
 		return false, Message{}, nil, err
 	}
@@ -650,7 +646,7 @@ func (s *Store) AddChatUser(ctx context.Context, chatID, target, callerID int64)
 // is, by the time it is written, deliberately not a member. The creator is never
 // removable, including by the creator itself.
 func (s *Store) RemoveChatUser(ctx context.Context, chatID, target, callerID int64) (removed bool, sender Message, perOwner map[int64]int, err error) {
-	m, err := s.beginChatMutation(ctx, chatID, callerID, 1)
+	m, err := s.beginChatMutation(ctx, chatID, callerID)
 	if err != nil {
 		return false, Message{}, nil, err
 	}
@@ -833,7 +829,7 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 // SetChatTitle renames the chat and announces it in one transaction. Current
 // default rights authorize non-creators under the locked chat row.
 func (s *Store) SetChatTitle(ctx context.Context, chatID, callerID int64, title string) (chat Chat, sender Message, perOwner map[int64]int, err error) {
-	m, err := s.beginChatMutation(ctx, chatID, callerID, 1)
+	m, err := s.beginChatMutation(ctx, chatID, callerID)
 	if err != nil {
 		return Chat{}, Message{}, nil, err
 	}

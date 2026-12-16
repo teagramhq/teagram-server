@@ -2050,11 +2050,7 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 		return nil, nil, ErrMessageInvalid
 	}
 
-	fanoutReservationCount := 0
-	if destPeerType == PeerTypeChat {
-		fanoutReservationCount = len(sources)
-	}
-	tx, err := s.beginWithSQLiteSequenceReservations(ctx, fanoutReservationCount, 0)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("begin: %w", err)
 	}
