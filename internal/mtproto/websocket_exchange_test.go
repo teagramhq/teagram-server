@@ -36,7 +36,7 @@ var (
 func TestServeWebSocketEmitsPlainExchangeRepliesOverObfuscatedAbridged(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	rsaKey := webSocketTestExchangeKey(t)
 	server := mtproto.New(
@@ -131,7 +131,7 @@ func TestServeWebSocketEmitsPlainExchangeRepliesOverObfuscatedAbridged(t *testin
 		EncryptedData:        encryptedData,
 	}
 	if err := sendPlainExchangeRequest(ctx, client, time.Unix(1_700_000_004, 0), reqDH); err != nil {
-		t.Fatalf("send req_DH_params: %v", err)
+		t.Fatal("send req_DH_params")
 	}
 
 	serverDHEnvelope, serverDHFrame, err := receivePlainExchangeReply(ctx, client)
