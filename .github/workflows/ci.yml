@@ -3061,15 +3061,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
+      - name: Verify the initial attempt published Kubernetes images
+        if: ${{ github.event_name == 'pull_request' && github.run_attempt > 1 }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/verify_pr_k8s_publish_attempt.sh
+
       - uses: actions/download-artifact@v8.0.2
+        if: ${{ github.event_name != 'pull_request' || github.run_attempt == 1 }}
         with:
           name: k8s-images-${{ github.sha }}
           path: ${{ runner.temp }}/k8s-images
 
       - name: Load the images that passed the k3s deployment check
+        if: ${{ github.event_name != 'pull_request' || github.run_attempt == 1 }}
         run: docker load --input "$RUNNER_TEMP/k8s-images/k8s-images.tar"
 
       - name: Publish immutable commit tags and capture digests
+        if: ${{ github.event_name != 'pull_request' || github.run_attempt == 1 }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -3139,6 +3148,7 @@ jobs:
           subject-digest: ${{ steps.k8s-image-digests.outputs.link-selector }}
 
       - name: Upload immutable image digests
+        if: ${{ github.event_name != 'pull_request' || github.run_attempt == 1 }}
         uses: actions/upload-artifact@v7.0.1
         with:
           name: k8s-image-digests-${{ env.K8S_IMAGE_REVISION }}
