@@ -3025,6 +3025,7 @@ jobs:
     needs:
       - check-security
       - test-go
+      - test-go-store-shards
       - test-go-sqlite
       - test-go-e2e
       - test-go-fleet-cap

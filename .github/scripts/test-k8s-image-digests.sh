@@ -61,6 +61,8 @@ jq --exit-status 'index("publish-k8s-images") != null' <<<"$ci_needs" >/dev/null
 publisher_needs="$(yq -o=json '.jobs."publish-k8s-images".needs' .github/workflows/ci.yml)"
 jq --exit-status 'index("ci") == null' <<<"$publisher_needs" >/dev/null ||
   fail 'the image publisher must not depend on the ci aggregate'
+jq --exit-status 'index("test-go-store-shards") != null' <<<"$publisher_needs" >/dev/null ||
+  fail 'Kubernetes image publication must wait for all Go store shards'
 publisher_if="$(yq -r '.jobs."publish-k8s-images".if' .github/workflows/ci.yml)"
 [[ "$publisher_if" != *'needs.ci.result'* ]] ||
   fail 'the image publisher must not form a dependency cycle with ci'
