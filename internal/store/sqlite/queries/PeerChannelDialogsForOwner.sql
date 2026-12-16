@@ -119,7 +119,7 @@ JOIN channels AS c ON c.id = p.channel_id
 JOIN channel_state ON channel_state.channel_id = c.id
 LEFT JOIN summary_counts AS unread
   ON unread.channel_id = p.channel_id AND unread.user_id = p.user_id
--- Probe the newest post first; the fallback seeks TTL candidates in local-ID order.
+-- Probe the newest post first; bound local-ID TTL probing before seeking through live TTL rows by expiry.
 LEFT JOIN channel_messages AS top
   ON top.channel_id = c.id
  AND top.local_id = coalesce(
@@ -139,20 +139,27 @@ LEFT JOIN channel_messages AS top
              WHERE post.channel_id = c.id AND post.deleted = 0
                AND post.local_id > p.available_min_id AND post.expires_at IS NULL
              UNION ALL
-             SELECT CASE WHEN EXISTS (
-                 SELECT 1
-                 FROM channel_messages AS post INDEXED BY channel_messages_visible_expiry_idx
-                 WHERE post.channel_id = c.id AND post.deleted = 0
-                   AND post.local_id > p.available_min_id
-                   AND post.expires_at > sqlite_now_unix_micros()
-             ) THEN (
-                 SELECT post.local_id
-                 FROM channel_messages AS post INDEXED BY channel_messages_visible_ttl_local_idx
-                 WHERE post.channel_id = c.id AND post.deleted = 0
-                   AND post.local_id > p.available_min_id
-                   AND post.expires_at > sqlite_now_unix_micros()
-                 ORDER BY post.local_id DESC LIMIT 1
-             ) END AS local_id
+             SELECT coalesce(
+                 (
+                     SELECT max(recent.local_id)
+                     FROM (
+                         SELECT post.local_id, post.expires_at
+                         FROM channel_messages AS post INDEXED BY channel_messages_visible_ttl_local_idx
+                         WHERE post.channel_id = c.id AND post.deleted = 0
+                           AND post.local_id > p.available_min_id
+                           AND post.expires_at IS NOT NULL
+                         ORDER BY post.local_id DESC LIMIT 32
+                     ) AS recent
+                     WHERE recent.expires_at > sqlite_now_unix_micros()
+                 ),
+                 (
+                     SELECT max(post.local_id)
+                     FROM channel_messages AS post INDEXED BY channel_messages_visible_expiry_idx
+                     WHERE post.channel_id = c.id AND post.deleted = 0
+                       AND post.local_id > p.available_min_id
+                       AND post.expires_at > sqlite_now_unix_micros()
+                 )
+             ) AS local_id
          ) AS candidate
      )
  );
