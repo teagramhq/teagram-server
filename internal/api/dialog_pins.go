@@ -44,7 +44,7 @@ func (h *handlers) handleGetPinnedDialogs(r *mtproto.Request) (bin.Encoder, erro
 		snapshot, err := h.store.PeerDialogsSnapshot(r.Ctx, r.UserID, nil)
 		if err != nil {
 			h.log.Error("get archived pinned dialogs", "user_id", r.UserID, "err", err)
-			return nil, errInternal
+			return nil, storeReadRPCError(err)
 		}
 		return &tg.MessagesPeerDialogs{State: *stateToTL(snapshot.State)}, nil
 	}
@@ -54,7 +54,7 @@ func (h *handlers) handleGetPinnedDialogs(r *mtproto.Request) (bin.Encoder, erro
 	snapshot, err := h.store.DialogPinsPeerSnapshot(r.Ctx, r.UserID, h.now())
 	if err != nil {
 		h.log.Error("get pinned dialogs", "user_id", r.UserID, "err", err)
-		return nil, errInternal
+		return nil, storeReadRPCError(err)
 	}
 	result, err := h.peerDialogsToTL(r.Ctx, snapshot.PeerDialogs, r.UserID)
 	if err != nil {

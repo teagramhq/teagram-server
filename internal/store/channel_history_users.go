@@ -32,6 +32,7 @@ func (s *Store) ChannelHistoryUsersForViewer(ctx context.Context, viewerID int64
 			return nil, errors.New("channel history users: user IDs must be positive")
 		}
 	}
+	statusSnapshot := s.userStatusSnapshotFor(ids)
 
 	rows, err := s.q.ChannelHistoryUsersForViewer(ctx, db.ChannelHistoryUsersForViewerParams{
 		ViewerID: viewerID,
@@ -43,7 +44,7 @@ func (s *Store) ChannelHistoryUsersForViewer(ctx context.Context, viewerID int64
 
 	users := make([]ChannelHistoryUser, 0, len(rows))
 	for _, row := range rows {
-		user := UserFromDB(db.UserByIDRow{
+		user := s.userFromDB(db.UserByIDRow{
 			ID:                    row.ID,
 			Phone:                 row.Phone,
 			FirstName:             row.FirstName,
@@ -54,7 +55,7 @@ func (s *Store) ChannelHistoryUsersForViewer(ctx context.Context, viewerID int64
 			Username:              row.Username,
 			Kind:                  row.Kind,
 			EmojiStatusDocumentID: row.EmojiStatusDocumentID,
-		})
+		}, statusSnapshot)
 		visibility := LastSeenVisibility{Level: LastSeenAccessCoarse, Bucket: LastSeenBucketRecently}
 		if row.ID != viewerID {
 			visibility, err = lastSeenVisibility(user, lastSeenPrivacyInputs{

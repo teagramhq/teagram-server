@@ -231,6 +231,9 @@ ORDER BY candidate.ordinality;
 -- name: SetUserStatus :execrows
 UPDATE users SET is_online = $2, last_seen_at = now() WHERE id = $1;
 
+-- name: SetUserStatusAt :execrows
+UPDATE users SET is_online = $2, last_seen_at = $3 WHERE id = $1;
+
 -- name: SetUserEmojiStatus :execrows
 UPDATE users
 SET emoji_status_document_id = NULLIF(sqlc.arg(document_id)::bigint, 0)

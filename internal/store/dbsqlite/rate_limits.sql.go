@@ -108,6 +108,32 @@ func (q *Queries) GetRateLimitExpiresAt(ctx context.Context, arg GetRateLimitExp
 	return expires_at, err
 }
 
+const getRateLimitState = `-- name: GetRateLimitState :one
+SELECT token_count, window_start, expires_at
+FROM rate_limits
+WHERE subject_id = ?1
+  AND surface = ?2;
+
+`
+
+type GetRateLimitStateParams struct {
+	SubjectID int64
+	Surface   string
+}
+
+type GetRateLimitStateRow struct {
+	TokenCount  int32
+	WindowStart pgtype.Timestamptz
+	ExpiresAt   pgtype.Timestamptz
+}
+
+func (q *Queries) GetRateLimitState(ctx context.Context, arg GetRateLimitStateParams) (GetRateLimitStateRow, error) {
+	row := q.db.QueryRowContext(ctx, getRateLimitState, arg.SubjectID, arg.Surface)
+	var i GetRateLimitStateRow
+	err := row.Scan(&i.TokenCount, &i.WindowStart, &i.ExpiresAt)
+	return i, err
+}
+
 const refundRateLimit = `-- name: RefundRateLimit :exec
 
 
@@ -132,6 +158,35 @@ type RefundRateLimitParams struct {
 // once the window rolls, tokens consumed in it are gone.
 func (q *Queries) RefundRateLimit(ctx context.Context, arg RefundRateLimitParams) error {
 	_, err := q.db.ExecContext(ctx, refundRateLimit, arg.SubjectID, arg.Surface, arg.WindowStart)
+	return err
+}
+
+const replaceRateLimitState = `-- name: ReplaceRateLimitState :exec
+INSERT INTO rate_limits (subject_id, surface, token_count, window_start, expires_at)
+VALUES (?1, ?2, ?3, ?4, ?5)
+ON CONFLICT (subject_id, surface) DO UPDATE SET
+    token_count = EXCLUDED.token_count,
+    window_start = EXCLUDED.window_start,
+    expires_at = EXCLUDED.expires_at;
+
+`
+
+type ReplaceRateLimitStateParams struct {
+	SubjectID   int64
+	Surface     string
+	TokenCount  int32
+	WindowStart pgtype.Timestamptz
+	ExpiresAt   pgtype.Timestamptz
+}
+
+func (q *Queries) ReplaceRateLimitState(ctx context.Context, arg ReplaceRateLimitStateParams) error {
+	_, err := q.db.ExecContext(ctx, replaceRateLimitState,
+		arg.SubjectID,
+		arg.Surface,
+		arg.TokenCount,
+		arg.WindowStart,
+		arg.ExpiresAt,
+	)
 	return err
 }
 

@@ -34,6 +34,10 @@ func (s *Store) PeerSettingsForViewer(ctx context.Context, ownerID int64, peer P
 	if ownerID <= 0 || peer.PeerID <= 0 {
 		return PeerSettingsSnapshot{}, false, nil
 	}
+	var statusSnapshot map[int64]cachedUserStatus
+	if peer.PeerType == PeerTypeUser {
+		statusSnapshot = s.userStatusSnapshotFor([]int64{peer.PeerID})
+	}
 
 	tx, err := s.beginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
@@ -62,7 +66,7 @@ func (s *Store) PeerSettingsForViewer(ctx context.Context, ownerID int64, peer P
 		if err != nil {
 			return PeerSettingsSnapshot{}, false, fmt.Errorf("select peer settings user: %w", err)
 		}
-		snapshot.User = UserFromDB(row)
+		snapshot.User = s.userFromDB(row, statusSnapshot)
 
 		snapshot.HasDialog, err = qtx.PeerDialogExists(ctx, db.PeerDialogExistsParams{
 			OwnerID: ownerID, PeerType: int16(PeerTypeUser), PeerID: peer.PeerID,

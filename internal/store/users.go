@@ -68,6 +68,7 @@ func NormalizePhone(phone string) string {
 // provisions the account's update_state row in the same transaction so the
 // update APIs and the two-sided send lock ordering never race a missing row.
 func (s *Store) CreateUser(ctx context.Context, phone string) (User, error) {
+	statusSnapshot := s.userStatusSnapshot()
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return User{}, fmt.Errorf("begin: %w", err)
@@ -86,13 +87,13 @@ func (s *Store) CreateUser(ctx context.Context, phone string) (User, error) {
 		row, loadErr := qtx.UserByID(ctx, inserted)
 		err = loadErr
 		if err == nil {
-			user = UserFromDB(row)
+			user = s.userFromDB(row, statusSnapshot)
 		}
 	} else {
 		row, loadErr := qtx.UserByPhone(ctx, &normalized)
 		err = loadErr
 		if err == nil {
-			user = UserFromDB(db.UserByIDRow(row))
+			user = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
 		}
 	}
 	if err != nil {
@@ -214,6 +215,7 @@ func (s *Store) CreateUsernameAccountWithPassword(ctx context.Context, handle st
 
 // UserByID returns the user for id, ok=false when absent.
 func (s *Store) UserByID(ctx context.Context, id int64) (User, bool, error) {
+	statusSnapshot := s.userStatusSnapshotFor([]int64{id})
 	u, err := s.q.UserByID(ctx, id)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -221,7 +223,7 @@ func (s *Store) UserByID(ctx context.Context, id int64) (User, bool, error) {
 	case err != nil:
 		return User{}, false, fmt.Errorf("user by id: %w", err)
 	}
-	return UserFromDB(u), true, nil
+	return s.userFromDB(u, statusSnapshot), true, nil
 }
 
 // UsersByID returns every user in ids in one query, keyed by id. Absent ids
@@ -231,13 +233,14 @@ func (s *Store) UsersByID(ctx context.Context, ids []int64) (map[int64]User, err
 	if len(ids) == 0 {
 		return map[int64]User{}, nil
 	}
+	statusSnapshot := s.userStatusSnapshotFor(ids)
 	rows, err := s.q.UsersByID(ctx, ids)
 	if err != nil {
 		return nil, fmt.Errorf("users by id: %w", err)
 	}
 	out := make(map[int64]User, len(rows))
 	for _, r := range rows {
-		out[r.ID] = UserFromDB(db.UserByIDRow(r))
+		out[r.ID] = s.userFromDB(db.UserByIDRow(r), statusSnapshot)
 	}
 	return out, nil
 }
@@ -276,14 +279,25 @@ func (s *Store) EntitledUserIDs(ctx context.Context, viewerID int64, ids []int64
 // UserByPhone returns the user for phone, ok=false when absent.
 func (s *Store) UserByPhone(ctx context.Context, phone string) (User, bool, error) {
 	normalized := NormalizePhone(phone)
-	u, err := s.q.UserByPhone(ctx, &normalized)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		return User{}, false, nil
-	case err != nil:
-		return User{}, false, fmt.Errorf("user by phone: %w", err)
+	restarts := 0
+	for {
+		generation := s.userStatusGeneration()
+		u, err := s.q.UserByPhone(ctx, &normalized)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return User{}, false, nil
+		case err != nil:
+			return User{}, false, fmt.Errorf("user by phone: %w", err)
+		}
+		statusSnapshot, snapshotGeneration := s.userStatusSnapshotForGeneration([]int64{u.ID})
+		if generation != snapshotGeneration {
+			if err := restartUserStatusSnapshot(&restarts); err != nil {
+				return User{}, false, fmt.Errorf("user by phone: %w", err)
+			}
+			continue
+		}
+		return s.userFromDB(db.UserByIDRow(u), statusSnapshot), true, nil
 	}
-	return UserFromDB(db.UserByIDRow(u)), true, nil
 }
 
 // UserLoginMode returns the login_mode of the user with id.
@@ -328,6 +342,79 @@ func UserFromDB(u db.UserByIDRow) User {
 	}
 }
 
+// userStatusSnapshot copies the pending overlay. Callers capture it before
+// querying so a flush cannot clear a status between the database read and
+// userFromDB hydration.
+func (s *Store) userStatusSnapshot() map[int64]cachedUserStatus {
+	if s.highFrequencyState == nil {
+		return nil
+	}
+	return s.highFrequencyState.snapshot.pendingStatuses()
+}
+
+func (s *Store) userStatusSnapshotFor(userIDs []int64) map[int64]cachedUserStatus {
+	if s.highFrequencyState == nil {
+		return nil
+	}
+	return s.highFrequencyState.userStatusSnapshotFor(userIDs)
+}
+
+func (s *Store) userStatusGeneration() uint64 {
+	if s.highFrequencyState == nil {
+		return 0
+	}
+	return s.highFrequencyState.snapshot.statusGeneration()
+}
+
+func (s *Store) userStatusSnapshotForGeneration(userIDs []int64) (map[int64]cachedUserStatus, uint64) {
+	if s.highFrequencyState == nil {
+		return nil, 0
+	}
+	return s.highFrequencyState.userStatusSnapshotForGeneration(userIDs)
+}
+
+func (s *Store) userStatusSnapshotForGenerationIfCurrent(
+	userIDs []int64,
+	generation uint64,
+) (map[int64]cachedUserStatus, bool) {
+	if len(userIDs) == 0 {
+		return nil, true
+	}
+	snapshot, currentGeneration := s.userStatusSnapshotForGeneration(userIDs)
+	return snapshot, currentGeneration == generation
+}
+
+const maxUserStatusSnapshotRestarts = 3
+
+// ErrUserStatusSnapshotRetry reports sustained presence flush contention while
+// hydrating users. The caller can safely retry the read after a short delay.
+var ErrUserStatusSnapshotRetry = errors.New("user status snapshot changed during read")
+
+func restartUserStatusSnapshot(restarts *int) error {
+	if *restarts >= maxUserStatusSnapshotRestarts {
+		return fmt.Errorf(
+			"user status snapshot changed after %d restarts: %w",
+			*restarts,
+			ErrUserStatusSnapshotRetry,
+		)
+	}
+	(*restarts)++
+	return nil
+}
+
+func (s *Store) userFromDB(row db.UserByIDRow, snapshot map[int64]cachedUserStatus) User {
+	if hook := s.userFromDBHook; hook != nil {
+		hook()
+	}
+	user := UserFromDB(row)
+	if status, ok := snapshot[user.ID]; ok {
+		lastSeen := status.lastSeen
+		user.IsOnline = status.online
+		user.LastSeenAt = &lastSeen
+	}
+	return user
+}
+
 // UserFromCreateUsernameUser converts the CreateUsernameUserRow (which does not
 // join usernames) to the store's User type. Phone is empty, Username is nil.
 func UserFromCreateUsernameUser(u db.CreateUsernameUserRow) User {
@@ -342,11 +429,24 @@ func UserFromCreateUsernameUser(u db.CreateUsernameUserRow) User {
 	}
 }
 
-// SetUserStatus updates a user's online status and last-seen timestamp in one
-// write. When online is true the user is marked online; when false the user is
-// marked offline. last_seen_at is set to NOW() in both cases. Returns an error
-// when the user does not exist.
+// SetUserStatus updates a user's online status and last-seen timestamp.
+// SQLite mode applies the change in memory and flushes it periodically;
+// Postgres mode writes it immediately. Returns an error when the user does not
+// exist.
 func (s *Store) SetUserStatus(ctx context.Context, userID int64, online bool) error {
+	if s.highFrequencyState != nil {
+		_, err := s.q.UserByID(ctx, userID)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return fmt.Errorf("set user status: user %d not found", userID)
+		case err != nil:
+			return fmt.Errorf("set user status: %w", err)
+		}
+		if err := s.highFrequencyState.setUserStatus(ctx, userID, online); err != nil {
+			return fmt.Errorf("set user status: %w", err)
+		}
+		return nil
+	}
 	n, err := s.q.SetUserStatus(ctx, db.SetUserStatusParams{ID: userID, IsOnline: online})
 	if err != nil {
 		return fmt.Errorf("set user status: %w", err)
@@ -595,19 +695,37 @@ func (s *Store) updateUsername(ctx context.Context, userID int64, username strin
 // matched against the stored name_tsv tsvector (first_name + last_name) using
 // plainto_tsquery on the 'simple' dictionary.
 func (s *Store) SearchContacts(ctx context.Context, ownerID int64, query string, limit int32) ([]User, error) {
-	rows, err := s.q.SearchContactsByName(ctx, db.SearchContactsByNameParams{
-		OwnerID: ownerID,
-		Query:   query,
-		Lim:     limit,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("search contacts: %w", err)
+	restarts := 0
+	for {
+		generation := s.userStatusGeneration()
+		rows, err := s.q.SearchContactsByName(ctx, db.SearchContactsByNameParams{
+			OwnerID: ownerID,
+			Query:   query,
+			Lim:     limit,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("search contacts: %w", err)
+		}
+		if len(rows) == 0 {
+			return []User{}, nil
+		}
+		ids := make([]int64, len(rows))
+		for i, row := range rows {
+			ids[i] = row.ID
+		}
+		statusSnapshot, snapshotGeneration := s.userStatusSnapshotForGeneration(ids)
+		if generation != snapshotGeneration {
+			if err := restartUserStatusSnapshot(&restarts); err != nil {
+				return nil, fmt.Errorf("search contacts: %w", err)
+			}
+			continue
+		}
+		out := make([]User, len(rows))
+		for i, row := range rows {
+			out[i] = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
+		}
+		return out, nil
 	}
-	out := make([]User, len(rows))
-	for i, r := range rows {
-		out[i] = UserFromDB(db.UserByIDRow(r))
-	}
-	return out, nil
 }
 
 // ClaimUsername claims a username for a user: inserts into the usernames table

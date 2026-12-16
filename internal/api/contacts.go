@@ -154,7 +154,7 @@ func (h *handlers) handleGetContacts(r *mtproto.Request) (bin.Encoder, error) {
 		rows, count, err := h.store.ContactsWithUsers(r.Ctx, r.UserID)
 		if err != nil {
 			h.log.Error("get contacts", "user_id", r.UserID, "err", err)
-			return nil, errInternal
+			return nil, storeReadRPCError(err)
 		}
 		total = count
 		contacts = make([]store.Contact, len(rows))

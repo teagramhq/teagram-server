@@ -95,6 +95,20 @@ FROM rate_limits
 WHERE subject_id = $1
   AND surface = $2;
 
+-- name: GetRateLimitState :one
+SELECT token_count, window_start, expires_at
+FROM rate_limits
+WHERE subject_id = $1
+  AND surface = $2;
+
+-- name: ReplaceRateLimitState :exec
+INSERT INTO rate_limits (subject_id, surface, token_count, window_start, expires_at)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (subject_id, surface) DO UPDATE SET
+    token_count = EXCLUDED.token_count,
+    window_start = EXCLUDED.window_start,
+    expires_at = EXCLUDED.expires_at;
+
 -- name: ChargeRateLimit :exec
 -- Charge a rate-limit counter after a failed attempt. Uses the same
 -- INSERT ... ON CONFLICT pattern as TryConsumeRateLimit but is called only

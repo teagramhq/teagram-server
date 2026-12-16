@@ -408,6 +408,7 @@ type Querier interface {
 	GetPublicSendCodeIPPhoneNextExpiry(ctx context.Context, ipKey netip.Prefix) (pgtype.Timestamptz, error)
 	GetPublicSendCodeIPPhoneUsage(ctx context.Context, arg db.GetPublicSendCodeIPPhoneUsageParams) (db.GetPublicSendCodeIPPhoneUsageRow, error)
 	GetRateLimitExpiresAt(ctx context.Context, arg db.GetRateLimitExpiresAtParams) (pgtype.Timestamptz, error)
+	GetRateLimitState(ctx context.Context, arg db.GetRateLimitStateParams) (db.GetRateLimitStateRow, error)
 	GetSecretChatByAdminRandomID(ctx context.Context, arg db.GetSecretChatByAdminRandomIDParams) (db.SecretChat, error)
 	GetSendCodeIPCallExpiry(ctx context.Context, ipKey netip.Prefix) (pgtype.Timestamptz, error)
 	GetSendCodeIPPhoneNextExpiry(ctx context.Context, ipKey netip.Prefix) (pgtype.Timestamptz, error)
@@ -644,6 +645,7 @@ type Querier interface {
 	RevokeRegistrationInvite(ctx context.Context, id int64) (int64, error)
 	RevokeUserRegistrationInvite(ctx context.Context, arg db.RevokeUserRegistrationInviteParams) (int64, error)
 	RevokeUserRegistrationInvites(ctx context.Context, inviterUserID int64) (int64, error)
+	ReplaceRateLimitState(ctx context.Context, arg db.ReplaceRateLimitStateParams) error
 	RotateBotToken(ctx context.Context, arg db.RotateBotTokenParams) (int64, error)
 	SaveAuthKey(ctx context.Context, arg db.SaveAuthKeyParams) error
 	SaveTemporaryAuthKey(ctx context.Context, arg db.SaveTemporaryAuthKeyParams) error
@@ -699,6 +701,7 @@ type Querier interface {
 	SetUserEmojiStatus(ctx context.Context, arg db.SetUserEmojiStatusParams) (int64, error)
 	SetUserHistoryTTL(ctx context.Context, arg db.SetUserHistoryTTLParams) error
 	SetUserStatus(ctx context.Context, arg db.SetUserStatusParams) (int64, error)
+	SetUserStatusAt(ctx context.Context, arg db.SetUserStatusAtParams) (int64, error)
 	SetUsername(ctx context.Context, arg db.SetUsernameParams) (int64, error)
 	ShiftUserCreatedStickerSetItemPositions(ctx context.Context, arg db.ShiftUserCreatedStickerSetItemPositionsParams) (int64, error)
 	StartBotUpdatePoll(ctx context.Context, arg db.StartBotUpdatePollParams) (db.StartBotUpdatePollRow, error)

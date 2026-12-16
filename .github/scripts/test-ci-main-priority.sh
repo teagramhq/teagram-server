@@ -46,4 +46,34 @@ publisher_if="$(yq -r '.jobs."publish-k8s-images".if' "$workflow")"
    "$publisher_if" != *"github.event_name == 'merge_group'"* ]] ||
   fail 'K8s image publication must run only on main pushes and same-repository pull requests'
 
+rerun_guard_if="$(yq -r '.jobs."publish-k8s-images".steps[] | select(.name == "Determine safe Kubernetes image publication on PR reruns") | .if' "$workflow")"
+[[ "$rerun_guard_if" == *"github.event_name == 'pull_request'"* &&
+   "$rerun_guard_if" == *'github.run_attempt > 1'* ]] ||
+  fail 'K8s image publication reruns must verify the first attempt'
+rerun_guard_id="$(yq -r '.jobs."publish-k8s-images".steps[] | select(.name == "Determine safe Kubernetes image publication on PR reruns") | .id' "$workflow")"
+[[ "$rerun_guard_id" == pr_k8s_publish_guard ]] ||
+  fail 'K8s image publication reruns must expose the guard decision'
+rerun_guard_run="$(yq -r '.jobs."publish-k8s-images".steps[] | select(.name == "Determine safe Kubernetes image publication on PR reruns") | .run' "$workflow")"
+[[ "$rerun_guard_run" == 'bash .github/scripts/verify_pr_k8s_publish_attempt.sh' ]] ||
+  fail 'K8s image publication reruns must use the tested first-attempt guard'
+publisher_steps="$(yq -o=json '.jobs."publish-k8s-images".steps' "$workflow")"
+guarded_publish_condition="steps.pr_k8s_publish_guard.outputs.publish == 'true'"
+for step_name in \
+  'actions/download-artifact@v8.0.2' \
+  'Load the images that passed the k3s deployment check' \
+  'Publish immutable commit tags and capture digests' \
+  'Upload immutable image digests'; do
+  jq --exit-status --arg name "$step_name" --arg publish_condition "$guarded_publish_condition" '
+    any(.[ ];
+      (.name == $name or .uses == $name)
+      and (.if | contains("github.event_name != '\''pull_request'\''"))
+      and (.if | contains("github.run_attempt == 1"))
+      and (.if | contains($publish_condition))
+    )
+  ' <<<"$publisher_steps" >/dev/null ||
+    fail "K8s image publication side effect $step_name must follow the guarded publish decision"
+done
+
+python3 -B .github/scripts/test_pr_k8s_publish_attempt.py
+
 printf 'PR CI cancellation policy holds\n'

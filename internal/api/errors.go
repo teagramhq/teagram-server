@@ -2,9 +2,12 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/gotd/td/tgerr"
+
+	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func rpcErr(code int, msg string) *tgerr.Error {
@@ -18,6 +21,13 @@ func FloodWaitError(seconds int) *tgerr.Error {
 		seconds = 1
 	}
 	return rpcErr(420, fmt.Sprintf("FLOOD_WAIT_%d", seconds))
+}
+
+func storeReadRPCError(err error) error {
+	if errors.Is(err, store.ErrUserStatusSnapshotRetry) {
+		return FloodWaitError(1)
+	}
+	return errInternal
 }
 
 var (

@@ -1,4 +1,4 @@
-.PHONY: tools-check check-catalog-deps sqlc generate templ css migrate-new migrate test test-unit test-unit-packages test-fleet-cap test-db test-sqlite check-sqlite-opt-outs perf docker-bridge lint lint-format lint-sql sqlfluff-install build run
+.PHONY: tools-check check-catalog-deps sqlc generate templ css migrate-new migrate test test-unit test-unit-packages test-unit-packages-rest test-go-shard test-fleet-cap test-db test-sqlite check-sqlite-opt-outs perf docker-bridge lint lint-format lint-sql sqlfluff-install build run
 
 # sqlc lives in a separate tools module (tools/go.mod) so its broken transitive
 # dep graph (grpc test deps -> a non-existent gonum package) stays out of the
@@ -72,6 +72,8 @@ migrate:
 # preparation, that leaves about 8m30s for Go's goroutine dump and diagnostics.
 E2E_PKG := github.com/teagramhq/teagram-server/test/e2e
 FLEET_CAP_TEST := TestFleetSnapshotCountsExactlyAtCapAndDisablesDistinctAboveIt
+STORE_TEST_PKG := github.com/teagramhq/teagram-server/internal/store
+STORE_SQLITE_TEST_PKG := github.com/teagramhq/teagram-server/internal/store/sqlite
 
 test: docker-bridge
 	$(TESTENV) go test -race -timeout 20m -skip '$(FLEET_CAP_TEST)' $$(go list ./... | grep -v '^$(E2E_PKG)$$')
@@ -90,6 +92,14 @@ test-unit: test-unit-packages
 
 test-unit-packages: docker-bridge
 	$(TESTENV) go test -race -timeout 25m -skip '$(FLEET_CAP_TEST)' $$(go list ./... | grep -v '^$(E2E_PKG)$$')
+
+# CI runs these two packages in name-based shards; keep every other non-E2E
+# package in the shared test: go job.
+test-unit-packages-rest: docker-bridge
+	$(TESTENV) go test -race -count=1 -timeout 25m -skip '$(FLEET_CAP_TEST)' $$(go list ./... | grep -v -e '^$(E2E_PKG)$$' -e '^$(STORE_TEST_PKG)$$' -e '^$(STORE_SQLITE_TEST_PKG)$$')
+
+test-go-shard: docker-bridge
+	$(TESTENV) python3 .github/scripts/run_go_test_shard.py --package "$${GO_TEST_PACKAGE}" --shard-number "$${GO_TEST_SHARD_NUMBER}" --shard-count 5 --skip-pattern '$(FLEET_CAP_TEST)'
 
 # The exactly-cap fleet writer shares pgtest's reusable Postgres across
 # packages. Run it after the package pool and CI's E2E suite so unrelated

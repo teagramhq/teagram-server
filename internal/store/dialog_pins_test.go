@@ -35,6 +35,77 @@ func openDialogPinsStore(t *testing.T, options ...Option) *Store {
 	return s
 }
 
+func TestDialogPinsPeerSnapshotCancellationKeepsConnectionReusable(t *testing.T) {
+	pgtest.SkipSQLite(t, "verifies PostgreSQL connection reuse after snapshot cancellation")
+	t.Parallel()
+	ctx := context.Background()
+	blobs, err := blob.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("create blob store: %v", err)
+	}
+	s, err := Open(ctx, pgtest.DSN(t)+"&pool_max_conns=2", pgtest.EncKey(), WithBlobStore(blobs))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	owner, err := s.CreateUser(ctx, "+15551369901")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	peer, err := s.CreateUser(ctx, "+15551369902")
+	if err != nil {
+		t.Fatalf("create peer: %v", err)
+	}
+	if err := s.q.UpsertDialog(ctx, db.UpsertDialogParams{
+		OwnerID: owner.ID, PeerType: int16(PeerTypeUser), PeerID: peer.ID,
+	}); err != nil {
+		t.Fatalf("insert peer dialog: %v", err)
+	}
+	if changed, err := s.ToggleDialogPin(ctx, owner.ID, DialogPinPeer{PeerType: PeerTypeUser, PeerID: peer.ID}, true, time.Now()); err != nil || !changed {
+		t.Fatalf("pin peer dialog: changed=%v err=%v", changed, err)
+	}
+
+	pool := StorePool(s)
+	if got := pool.Stat().TotalConns(); got != 1 {
+		t.Fatalf("open pool connections before snapshot = %d, want 1", got)
+	}
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire connection before snapshot: %v", err)
+	}
+	backendPID := conn.Conn().PgConn().PID()
+	conn.Release()
+
+	operationCtx, cancelOperation := context.WithCancel(ctx)
+	defer cancelOperation()
+	SetPeerDialogsSnapshotHook(s, cancelOperation)
+	defer SetPeerDialogsSnapshotHook(s, nil)
+	if _, err := s.DialogPinsPeerSnapshot(operationCtx, owner.ID, time.Now()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled pinned-dialog snapshot error = %v, want context.Canceled", err)
+	}
+
+	conn, err = s.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire connection after snapshot: %v", err)
+	}
+	defer conn.Release()
+	if got := conn.Conn().PgConn().PID(); got != backendPID {
+		t.Fatalf("backend PID after canceled snapshot = %d, want reusable connection %d", got, backendPID)
+	}
+	var result int
+	if err := conn.QueryRow(ctx, "SELECT 1").Scan(&result); err != nil {
+		t.Fatalf("query on connection after canceled snapshot: %v", err)
+	}
+	if result != 1 {
+		t.Fatalf("query result after canceled snapshot = %d, want 1", result)
+	}
+}
+
 type dialogPinsQueryModeTracer struct {
 	mu      sync.Mutex
 	queries [][]any
