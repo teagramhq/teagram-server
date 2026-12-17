@@ -330,6 +330,22 @@ func (q *Queries) SetUser(ctx context.Context, arg SetUserParams) (int64, error)
 	}
 }
 
+func TestSQLiteRetentionWritesAreGeneratedWithCanonicalMethods(t *testing.T) {
+	outputDir := t.TempDir()
+	if err := writeSQLiteRetentionWrites(outputDir); err != nil {
+		t.Fatalf("generate SQLite retention writes: %v", err)
+	}
+	methods, err := loadSQLiteQueryMethods(outputDir)
+	if err != nil {
+		t.Fatalf("load generated SQLite retention methods: %v", err)
+	}
+	for _, name := range []string{"ExtendMessageDeleteReceiptRetention", "ConfirmErasureFlushPosition"} {
+		if _, ok := methods[name]; !ok {
+			t.Errorf("generated SQLite retention methods do not include %s", name)
+		}
+	}
+}
+
 func TestRewriteQueryNamesPositionalParametersFromPostgresArgs(t *testing.T) {
 	got, err := rewriteQueryWithPositions("RepeatedOutOfOrder", `SELECT $2::bigint AS second, $1::bigint AS first, $2::bigint AS again`, map[int]string{1: "owner_id", 2: "local_id"})
 	if err != nil {

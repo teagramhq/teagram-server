@@ -1,6 +1,7 @@
 package sqlport
 
 import (
+	_ "embed"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -68,6 +69,9 @@ func Generate(root string) error {
 	if err := writeSQLitePackageFromPostgres(dbDir, sqliteOut, prepared, positionalNames); err != nil {
 		return err
 	}
+	if err := writeSQLiteRetentionWrites(sqliteOut); err != nil {
+		return err
+	}
 	interfacesPath := filepath.Join(root, "internal", "store", "interfaces.go")
 	interfaces, err := os.ReadFile(interfacesPath) // #nosec G304 -- Generate uses a fixed path inside the selected repository root.
 	if err != nil {
@@ -92,6 +96,17 @@ func Generate(root string) error {
 		return err
 	}
 	fmt.Printf("SQLite SQL generation: %d unchanged, %d rewritten, %d overridden, %d pending\n", prepared.unchanged, prepared.rewritten, prepared.overridden, len(prepared.pending))
+	return nil
+}
+
+//go:embed sqlite_retention_writes.go.tmpl
+var sqliteRetentionWritesSource []byte
+
+func writeSQLiteRetentionWrites(outputDir string) error {
+	path := filepath.Join(outputDir, "retention_writes.go")
+	if err := os.WriteFile(path, sqliteRetentionWritesSource, 0o644); err != nil { // #nosec G306,G703 -- Generated Go source stays readable; outputDir is selected by Generate under the repository root.
+		return fmt.Errorf("write generated SQLite retention methods: %w", err)
+	}
 	return nil
 }
 
