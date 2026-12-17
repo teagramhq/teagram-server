@@ -32,9 +32,22 @@ func seedExpiredBacklogChannel(t *testing.T, expiredRows int64) *DB {
 	for _, statement := range []string{
 		`INSERT INTO users (id, kind) VALUES (1, 'bot')`,
 		`INSERT INTO channels (id, title, creator_id, ttl_period) VALUES (1, 'unexpired backlog', 1, 86400)`,
-		// This fixture measures history query plans; summary write maintenance
-		// is covered by dedicated tests and would dominate its 100k-row load.
+		// This fixture measures history query plans; provide explicit TTL values and
+		// disable unrelated insert maintenance and indexes for the 100k-row seed.
 		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id = 1`,
+		`UPDATE channel_post_dialog_ttl_state SET ready = 0 WHERE channel_id = 1`,
+		`DROP TRIGGER channel_messages_stamp_history_ttl`,
+		`DROP TRIGGER channel_messages_search_fts_after_insert`,
+		`DROP TRIGGER channel_messages_search_postings_after_insert`,
+		`DROP TRIGGER channel_messages_custom_emoji_references_after_insert`,
+		`DROP INDEX channel_messages_file_idx`,
+		`DROP INDEX channel_messages_history_date_idx`,
+		`DROP INDEX channel_messages_history_service_count_idx`,
+		`DROP INDEX channel_messages_history_ttl_expiry_idx`,
+		`DROP INDEX channel_messages_history_ttl_service_date_idx`,
+		`DROP INDEX channel_messages_random_uniq`,
+		`DROP INDEX channel_messages_replies_idx`,
+		`DROP INDEX channel_messages_sticker_document_channel_idx`,
 		`INSERT INTO channel_state (channel_id) VALUES (1)`,
 		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1)`,
 	} {
@@ -49,8 +62,9 @@ func seedExpiredBacklogChannel(t *testing.T, expiredRows int64) *DB {
 			UNION ALL
 			SELECT local_id + 1 FROM ids WHERE local_id < ?1
 		)
-		INSERT INTO channel_messages (channel_id, local_id, from_id, date, message)
-		SELECT 1, local_id, 1, (?2 + local_id) * 1000000, 'expired backlog'
+		INSERT INTO channel_messages (channel_id, local_id, from_id, date, message, ttl_period, expires_at)
+		SELECT 1, local_id, 1, (?2 + local_id) * 1000000, 'expired backlog', 86400,
+		       (?2 + local_id + 86400) * 1000000
 		FROM ids
 	`, expiredRows, baseDate); err != nil {
 		t.Fatalf("seed expired backlog rows: %v", err)
@@ -68,17 +82,10 @@ func seedExpiredBacklogChannel(t *testing.T, expiredRows int64) *DB {
 			date = now - 3*86400*1000000
 		}
 		if _, err := store.ExecContext(ctx, `
-			INSERT INTO channel_messages (channel_id, local_id, from_id, date, message)
-			VALUES (1, ?1, 1, ?2, 'live unexpired post')
-		`, localID, date); err != nil {
+			INSERT INTO channel_messages (channel_id, local_id, from_id, date, message, ttl_period, expires_at)
+			VALUES (1, ?1, 1, ?2, 'live unexpired post', 86400, ?3)
+		`, localID, date, date+86400*1000000); err != nil {
 			t.Fatalf("seed live post %d: %v", localID, err)
-		}
-		if _, err := store.ExecContext(ctx, `
-			UPDATE channel_messages
-			SET ttl_period = 86400, expires_at = ?2
-			WHERE channel_id = 1 AND local_id = ?1
-		`, localID, date+86400*1000000); err != nil {
-			t.Fatalf("set live TTL window for post %d: %v", localID, err)
 		}
 	}
 	if _, err := store.ExecContext(ctx, `
