@@ -43,7 +43,12 @@ func TestSQLiteGeneratedValidatesTextAndEntities(t *testing.T) {
 			t.Fatalf("malformed entities %q were accepted", value)
 		}
 	}
-	if err := sqliteGeneratedValidateEntities([]string{"", "{\"bold\":true}"}); err != nil {
+	for _, value := range []string{"{\"x\":\"\\u0000\"}", "{\"x\":\"\\uD800\"}", "{\"x\":\"\\uDC00\"}"} {
+		if err := sqliteGeneratedValidateEntities([]string{value}); err == nil {
+			t.Fatalf("PostgreSQL JSONB-invalid entities %q were accepted", value)
+		}
+	}
+	if err := sqliteGeneratedValidateEntities([]string{"", "{\"bold\":true}", "{\"x\":\"\\\\u0000\"}", "{\"x\":\"\\uD83D\\uDE00\"}"}); err != nil {
 		t.Fatalf("valid and empty entities were rejected: %v", err)
 	}
 }

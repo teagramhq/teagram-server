@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -144,8 +145,63 @@ func sqliteGeneratedValidateEntities(values []string) error {
 		return err
 	}
 	for i, value := range values {
-		if value != "" && !json.Valid([]byte(value)) {
+		if value == "" {
+			continue
+		}
+		if !json.Valid([]byte(value)) {
 			return fmt.Errorf("sqlite: generated Entities[%d] is not valid JSON", i)
+		}
+		if err := sqliteGeneratedValidatePostgresJSONBStringEscapes(value); err != nil {
+			return fmt.Errorf("sqlite: generated Entities[%d] %w", i, err)
+		}
+	}
+	return nil
+}
+
+func sqliteGeneratedValidatePostgresJSONBStringEscapes(value string) error {
+	inString := false
+	for i := 0; i < len(value); {
+		switch value[i] {
+		case '"':
+			inString = !inString
+			i++
+		case '\\':
+			if !inString {
+				i++
+				continue
+			}
+			if i+1 >= len(value) {
+				return fmt.Errorf("contains an incomplete JSON escape")
+			}
+			if value[i+1] != 'u' {
+				i += 2
+				continue
+			}
+			if i+6 > len(value) {
+				return fmt.Errorf("contains an incomplete Unicode escape")
+			}
+			codeUnit, err := strconv.ParseUint(value[i+2:i+6], 16, 16)
+			if err != nil {
+				return fmt.Errorf("contains an invalid Unicode escape")
+			}
+			i += 6
+			switch {
+			case codeUnit == 0:
+				return fmt.Errorf("contains a JSONB-invalid zero code point")
+			case codeUnit >= 0xD800 && codeUnit <= 0xDBFF:
+				if i+6 > len(value) || value[i] != '\\' || value[i+1] != 'u' {
+					return fmt.Errorf("contains an unpaired high surrogate")
+				}
+				low, err := strconv.ParseUint(value[i+2:i+6], 16, 16)
+				if err != nil || low < 0xDC00 || low > 0xDFFF {
+					return fmt.Errorf("contains an invalid surrogate pair")
+				}
+				i += 6
+			case codeUnit >= 0xDC00 && codeUnit <= 0xDFFF:
+				return fmt.Errorf("contains an unpaired low surrogate")
+			}
+		default:
+			i++
 		}
 	}
 	return nil
