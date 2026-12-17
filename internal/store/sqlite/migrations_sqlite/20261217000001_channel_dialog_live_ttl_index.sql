@@ -1,5 +1,5 @@
--- Keep a per-local-ID prefix multiset of TTL expiries. Dialog previews can
--- descend to the newest live TTL post without scanning all older live posts.
+-- Keep per-local-ID prefixes for TTL posts that are live when indexed. Dialog
+-- previews can descend to the newest live TTL post without scanning history.
 CREATE TABLE channel_post_dialog_ttl_state (
     channel_id INTEGER PRIMARY KEY NOT NULL,
     ready INTEGER NOT NULL CHECK (ready IN (0, 1)),
@@ -49,12 +49,13 @@ BEGIN
     )
     SELECT post.channel_id, depths.depth,
            post.local_id >> (63 - depths.depth), post.expires_at, count(*)
-    FROM channel_messages AS post
+    FROM channel_messages AS post INDEXED BY channel_messages_visible_expiry_idx
     CROSS JOIN depths
     WHERE post.channel_id = NEW.channel_id
       AND post.local_id > 0
       AND post.deleted = 0
       AND post.expires_at IS NOT NULL
+      AND post.expires_at > sqlite_now_unix_micros()
     GROUP BY post.channel_id, depths.depth,
              post.local_id >> (63 - depths.depth), post.expires_at
     ON CONFLICT(channel_id, depth, prefix, expires_at)
@@ -68,6 +69,7 @@ END;
 CREATE TRIGGER channel_messages_dialog_ttl_expiry_after_insert
 AFTER INSERT ON channel_messages
 WHEN NEW.local_id > 0 AND NEW.deleted = 0 AND NEW.expires_at IS NOT NULL
+ AND NEW.expires_at > sqlite_now_unix_micros()
  AND EXISTS (
      SELECT 1 FROM channel_post_dialog_ttl_state
      WHERE channel_id = NEW.channel_id AND ready = 1
@@ -129,6 +131,7 @@ BEGIN
     SELECT NEW.channel_id, depths.depth, NEW.local_id >> (63 - depths.depth), NEW.expires_at, 1
     FROM depths
     WHERE NEW.local_id > 0 AND NEW.deleted = 0 AND NEW.expires_at IS NOT NULL
+      AND NEW.expires_at > sqlite_now_unix_micros()
       AND EXISTS (
           SELECT 1 FROM channel_post_dialog_ttl_state
           WHERE channel_id = NEW.channel_id AND ready = 1

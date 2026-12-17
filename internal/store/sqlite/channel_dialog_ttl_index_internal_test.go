@@ -80,7 +80,7 @@ func TestChannelDialogTTLExpiryPrefixesTrackPostMutations(t *testing.T) {
 			       post.expires_at, count(*)
 			FROM channel_messages AS post CROSS JOIN depths
 			WHERE post.channel_id = ?1 AND post.local_id > 0
-			  AND post.deleted = 0 AND post.expires_at IS NOT NULL
+			  AND post.deleted = 0 AND post.expires_at > sqlite_now_unix_micros()
 			GROUP BY post.channel_id, depths.depth,
 			         post.local_id >> (63 - depths.depth), post.expires_at
 			ORDER BY channel_id, depth, prefix, expires_at
