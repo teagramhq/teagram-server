@@ -2,10 +2,11 @@ package store
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
@@ -22,61 +23,191 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 			t.Errorf("close SQLite store: %v", err)
 		}
 	})
+	uploader, err := s.CreateUser(ctx, "+15550001101")
+	if err != nil {
+		t.Fatalf("create uploader: %v", err)
+	}
+	viewer, err := s.CreateUser(ctx, "+15550001102")
+	if err != nil {
+		t.Fatalf("create viewer: %v", err)
+	}
+	file, err := s.AllocateFile(ctx, uploader.ID, 17, "video/mp4", "ported.mp4", 1<<30)
+	if err != nil {
+		t.Fatalf("allocate file: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE files SET subtype_rights = ?1 WHERE id = ?2`, `["send_gifs"]`, file.ID); err != nil {
+		t.Fatalf("set GIF rights: %v", err)
+	}
+	if err := s.MarkFileStored(ctx, file.ID); err != nil {
+		t.Fatalf("mark file stored: %v", err)
+	}
+	message, _, _, duplicate, err := s.SendMessage(ctx, uploader.ID, viewer.ID, "gif", 1101, file.ID, 0)
+	if err != nil {
+		t.Fatalf("send GIF source message: %v", err)
+	}
+	if duplicate || message.PeerLocalID == 0 {
+		t.Fatalf("source message fixture = %+v, duplicate %t", message, duplicate)
+	}
 
 	checks := []struct {
 		name string
-		run  func() error
+		run  func(*testing.T)
 	}{
 		{
 			name: "InsertSavedGIF",
-			run: func() error {
-				_, err := s.q.InsertSavedGIF(ctx, db.InsertSavedGIFParams{})
-				return err
+			run: func(t *testing.T) {
+				t.Helper()
+				rows, err := s.q.InsertSavedGIF(ctx, db.InsertSavedGIFParams{
+					OwnerID: viewer.ID, ID: file.ID, AccessHash: file.AccessHash,
+				})
+				if err != nil || rows != 1 {
+					t.Fatalf("insert saved GIF = %d rows, err %v; want 1", rows, err)
+				}
 			},
 		},
 		{
 			name: "ConfirmErasureFlushPosition",
-			run: func() error {
-				_, err := s.q.ConfirmErasureFlushPosition(ctx, db.ConfirmErasureFlushPositionParams{})
-				return err
+			run: func(t *testing.T) {
+				t.Helper()
+				rows, err := s.q.ConfirmErasureFlushPosition(ctx, db.ConfirmErasureFlushPositionParams{
+					Epoch: 1, StreamID: []byte("0123456789abcdef"), Seq: 1, Generation: 1,
+					Checksum: []byte("0123456789abcdef0123456789abcdef"), ArrivalSeq: 1,
+					ProofKind: "synthetic", OperationKey: []byte("fedcba9876543210"),
+				})
+				if err != nil || rows != 0 {
+					t.Fatalf("confirm absent erasure claim = %d rows, err %v; want 0", rows, err)
+				}
 			},
 		},
 		{
 			name: "InsertMessageDeleteNoChangeReceipt",
-			run: func() error {
-				_, err := s.q.InsertMessageDeleteNoChangeReceipt(ctx, db.InsertMessageDeleteNoChangeReceiptParams{})
-				return err
+			run: func(t *testing.T) {
+				t.Helper()
+				receipt, err := s.q.InsertMessageDeleteNoChangeReceipt(ctx, db.InsertMessageDeleteNoChangeReceiptParams{
+					OwnerID: viewer.ID, AuthKeyID: []byte("authkey1"), SessionID: 1, MsgID: 1701,
+					Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{},
+					ReceiptKey: []byte("ported-receipt-1"),
+				})
+				if err != nil || receipt.OwnerID != viewer.ID || receipt.State != "local_no_change" ||
+					!receipt.LocalCompletedAt.Valid || !receipt.RetainUntil.Valid {
+					t.Fatalf("insert no-change receipt = %+v, err %v", receipt, err)
+				}
 			},
 		},
 		{
 			name: "ExtendMessageDeleteReceiptRetention",
-			run: func() error {
-				_, err := s.q.ExtendMessageDeleteReceiptRetention(ctx, db.ExtendMessageDeleteReceiptRetentionParams{})
-				return err
+			run: func(t *testing.T) {
+				t.Helper()
+				result, err := s.q.ExtendMessageDeleteReceiptRetention(ctx, db.ExtendMessageDeleteReceiptRetentionParams{
+					InventoryOutcome: "known", InventoryDays: 122, OwnerID: viewer.ID,
+					AuthKeyID: []byte("authkey1"), SessionID: 1, MsgID: 1701,
+				})
+				if err != nil || result.Outcome != "extended" || result.State != "local_no_change" || !result.RetainUntil.Valid {
+					t.Fatalf("extend no-change receipt = %+v, err %v; want an extended receipt", result, err)
+				}
 			},
 		},
 		{
 			name: "SweepExpiredAuthorizationBatch",
-			run: func() error {
-				_, err := s.q.SweepExpiredAuthorizationBatch(ctx, 1)
-				return err
+			run: func(t *testing.T) {
+				t.Helper()
+				rows, err := s.q.SweepExpiredAuthorizationBatch(ctx, 1)
+				if err != nil || len(rows) != 0 {
+					t.Fatalf("sweep expired authorizations = %d rows, err %v; want 0", len(rows), err)
+				}
 			},
 		},
 		{
 			name: "SweepNeverBoundAuthKeyBatch",
-			run: func() error {
-				_, err := s.q.SweepNeverBoundAuthKeyBatch(ctx, db.SweepNeverBoundAuthKeyBatchParams{Batch: 1})
-				return err
+			run: func(t *testing.T) {
+				t.Helper()
+				rows, err := s.q.SweepNeverBoundAuthKeyBatch(ctx, db.SweepNeverBoundAuthKeyBatchParams{
+					IdleWindowMicros:      int64(time.Hour / time.Microsecond),
+					MaxAgeMicros:          int64(24 * time.Hour / time.Microsecond),
+					PendingLifetimeMicros: int64(time.Hour / time.Microsecond), Batch: 1,
+				})
+				if err != nil || rows != 0 {
+					t.Fatalf("sweep never-bound keys = %d rows, err %v; want 0", rows, err)
+				}
 			},
 		},
 	}
 	for _, check := range checks {
 		t.Run(check.name, func(t *testing.T) {
-			if err := check.run(); errors.Is(err, ErrQueryNotPorted) {
-				t.Fatalf("query remains unavailable in SQLite mode: %v", err)
+			check.run(t)
+		})
+	}
+}
+
+func TestSQLiteTransactionClockRejectsZero(t *testing.T) {
+	zero := int64(0)
+	for _, tc := range []struct {
+		name string
+		tx   DBTX
+		at   *int64
+	}{
+		{name: "zero transaction start", tx: &sqlitePoolTx{}},
+		{name: "zero override", tx: &sqlitePoolTx{transactionStartedAtMicros: 1}, at: &zero},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := sqliteTransactionClockArgument(tc.tx, tc.at); err == nil {
+				t.Fatalf("zero transaction clock = %v, want error", got)
 			}
 		})
 	}
+}
+
+func TestSQLiteDBTXInTransactionOnlyAcceptsWriteTransactions(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "transaction-kind.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	reader, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatalf("begin read-only transaction: %v", err)
+	}
+	readerOpen := true
+	t.Cleanup(func() {
+		if readerOpen {
+			if err := reader.Rollback(ctx); err != nil {
+				t.Errorf("roll back read-only transaction during cleanup: %v", err)
+			}
+		}
+	})
+	if sqliteDBTXInTransaction(reader) {
+		t.Fatal("read-only transaction was classified as a writer")
+	}
+	if err := reader.Rollback(ctx); err != nil {
+		t.Fatalf("roll back read-only transaction: %v", err)
+	}
+	readerOpen = false
+
+	writer, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin write transaction: %v", err)
+	}
+	writerOpen := true
+	t.Cleanup(func() {
+		if writerOpen {
+			if err := writer.Rollback(ctx); err != nil {
+				t.Errorf("roll back write transaction during cleanup: %v", err)
+			}
+		}
+	})
+	if !sqliteDBTXInTransaction(writer) {
+		t.Fatal("write transaction was not classified as a writer")
+	}
+	if err := writer.Rollback(ctx); err != nil {
+		t.Fatalf("roll back write transaction: %v", err)
+	}
+	writerOpen = false
 }
 
 func TestSQLiteRetentionQuerierPreservesFileIDCeiling(t *testing.T) {

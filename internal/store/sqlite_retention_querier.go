@@ -54,8 +54,8 @@ func sqliteDBTXInTransaction(dbtx DBTX) bool {
 	if notifying, ok := dbtx.(*notifyingTx); ok {
 		return sqliteDBTXInTransaction(notifying.Tx)
 	}
-	if _, ok := dbtx.(*sqlitePoolTx); ok {
-		return true
+	if tx, ok := dbtx.(*sqlitePoolTx); ok {
+		return tx != nil && tx.tx != nil && tx.tx.IsSQLiteWriteTransaction()
 	}
 	if transaction, ok := dbtx.(interface{ IsSQLiteWriteTransaction() bool }); ok {
 		return transaction.IsSQLiteWriteTransaction()
@@ -94,12 +94,18 @@ func sqliteClockArgument(at *int64) any {
 
 func sqliteTransactionClockArgument(dbtx DBTX, at *int64) (any, error) {
 	if at != nil {
+		if *at == 0 {
+			return nil, errors.New("SQLite retention query requires a nonzero transaction start clock")
+		}
 		return *at, nil
 	}
 	if notifying, ok := dbtx.(*notifyingTx); ok {
 		return sqliteTransactionClockArgument(notifying.Tx, nil)
 	}
 	if tx, ok := dbtx.(*sqlitePoolTx); ok {
+		if tx == nil || tx.transactionStartedAtMicros == 0 {
+			return nil, errors.New("SQLite retention query requires a nonzero transaction start clock")
+		}
 		return tx.transactionStartedAtMicros, nil
 	}
 	return nil, errors.New("SQLite retention query requires a transaction start clock")
