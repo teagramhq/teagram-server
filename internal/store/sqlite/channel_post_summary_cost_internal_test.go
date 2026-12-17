@@ -293,7 +293,7 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 				)
 				INSERT INTO channel_messages(channel_id, local_id, from_id, date, message, deleted, expires_at)
 				SELECT 1, local_id, 1, 1700000000000000 + local_id, 'summary cost post',
-				       0, NULL
+				       0, 4102444800000000
 				FROM ids
 			`
 		}
@@ -301,8 +301,8 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 			t.Fatalf("seed %d channel posts: %v", size, err)
 		}
 		if invisibleKind == 1 {
-			if _, err := store.ExecContext(ctx, `UPDATE channel_messages SET expires_at = -1 WHERE channel_id = 1 AND local_id > 1`); err != nil {
-				t.Fatalf("expire %d trailing channel posts: %v", size-1, err)
+			if _, err := store.ExecContext(ctx, `UPDATE channel_messages SET expires_at = -1 WHERE channel_id = 1 AND local_id > ?1`, size-32); err != nil {
+				t.Fatalf("expire 32 trailing channel posts at history size %d: %v", size, err)
 			}
 		}
 		if _, err := store.ExecContext(ctx, `UPDATE channel_state SET next_local_id = ?1 WHERE channel_id = 1`, size+1); err != nil {
@@ -313,6 +313,9 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 			t.Fatalf("count invisible trailing rows: %v", err)
 		}
 		wantHiddenRows := size - 1
+		if invisibleKind == 1 {
+			wantHiddenRows = 32
+		}
 		if hiddenRows != wantHiddenRows {
 			t.Fatalf("%d rows, kind %d: found %d invisible trailing rows, want %d", size, invisibleKind, hiddenRows, wantHiddenRows)
 		}
@@ -329,8 +332,12 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 		`).Scan(&directTop); err != nil {
 			t.Fatalf("read direct top message: %v", err)
 		}
-		if directTop != 1 {
-			t.Fatalf("direct top local ID = %d, want 1", directTop)
+		wantTop := int64(1)
+		if invisibleKind == 1 {
+			wantTop = size - 32
+		}
+		if directTop != wantTop {
+			t.Fatalf("direct top local ID = %d, want %d", directTop, wantTop)
 		}
 		if _, err := store.ExecContext(ctx, `UPDATE channel_read_state SET read_max_id = ?1 WHERE channel_id = 1 AND user_id = 1`, size/2); err != nil {
 			t.Fatalf("advance read marker for %d posts: %v", size, err)
@@ -341,7 +348,7 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 			"exclude_pinned": int64(0),
 			"owner_id":       int64(1),
 			"user_id":        int64(1),
-			"top_local_id":   int64(1),
+			"top_local_id":   wantTop,
 		}
 		steps := map[string]int{
 			"ChannelDialogsForUser":      channelSummaryQuerySteps(t, store, channelDialogsForUserSummarySQL, values),
@@ -420,7 +427,7 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 			large map[string]int
 		}{
 			{kind: "deleted", small: smallDeleted, large: largeDeleted},
-			{kind: "expired", small: smallExpired, large: largeExpired},
+			{kind: "expired fixed suffix", small: smallExpired, large: largeExpired},
 			{kind: "unready visible", small: smallUnready, large: largeUnready},
 		} {
 			smallSteps := pair.small[query]
@@ -672,17 +679,19 @@ func measureTTLDialogCosts(t *testing.T) {
 		}
 	})
 	for _, statement := range []string{
-		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot'), (4, 'bot'), (5, 'bot'), (6, 'bot'), (7, 'bot'), (8, 'bot')`,
+		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot'), (4, 'bot'), (5, 'bot'), (6, 'bot'), (7, 'bot'), (8, 'bot'), (9, 'bot'), (10, 'bot')`,
 		`INSERT INTO channels (id, title, creator_id, ttl_period) VALUES
 			(1, 'small live TTL history', 1, 86400), (2, 'large live TTL history', 1, 86400),
 			(3, 'small expired TTL suffix', 1, 86400), (4, 'large expired TTL suffix', 1, 86400),
 			(5, 'small live TTL history behind expired suffix', 1, 86400),
 			(6, 'large live TTL history behind expired suffix', 1, 86400),
-			(7, 'small unready TTL history behind expired suffix', 1, 86400),
-			(8, 'large unready TTL history behind expired suffix', 1, 86400)`,
-		`INSERT INTO channel_state (channel_id) VALUES (1), (2), (3), (4), (5), (6), (7), (8)`,
-		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8)`,
-		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id BETWEEN 1 AND 8`,
+			(7, 'small unready summary TTL history behind expired suffix', 1, 86400),
+			(8, 'large unready summary TTL history behind expired suffix', 1, 86400),
+			(9, 'small ready summary TTL history before TTL rebuild', 1, 86400),
+			(10, 'large ready summary TTL history before TTL rebuild', 1, 86400)`,
+		`INSERT INTO channel_state (channel_id) VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)`,
+		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10)`,
+		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id BETWEEN 1 AND 10`,
 	} {
 		if _, err := store.ExecContext(ctx, statement); err != nil {
 			t.Fatalf("seed SQLite TTL cost fixture: %v", err)
@@ -708,13 +717,18 @@ func measureTTLDialogCosts(t *testing.T) {
 		{channelID: 3, userID: 3, liveRows: 1, expiredRows: 100, wantTop: 1},
 		{channelID: 4, userID: 4, liveRows: 1, expiredRows: 10_000, wantTop: 1},
 		// Keep many live TTL candidates below an expired suffix longer than the
-		// local-ID probe window; the live-row fallback must not scan them all.
+		// local-ID probe window while the TTL prefix summaries are ready.
 		{channelID: 5, userID: 5, liveRows: 100, expiredRows: 100, wantTop: 100},
 		{channelID: 6, userID: 6, liveRows: 10_000, expiredRows: 100, wantTop: 10_000},
 		// When unread summaries are unavailable, dialog reads will be refused;
 		// they must skip this history-sized TTL preview fallback altogether.
 		{channelID: 7, userID: 7, liveRows: 100, expiredRows: 32},
 		{channelID: 8, userID: 8, liveRows: 10_000, expiredRows: 32},
+		// Ready unread summaries do not imply that the TTL prefix index has been
+		// initialized for an existing channel; preview lookup must stop at the
+		// first live TTL row after a fixed expired run.
+		{channelID: 9, userID: 9, liveRows: 100, expiredRows: 32, wantTop: 100},
+		{channelID: 10, userID: 10, liveRows: 10_000, expiredRows: 32, wantTop: 10_000},
 	}
 	for _, history := range histories {
 		if history.liveRows > 0 {
@@ -811,7 +825,10 @@ func measureTTLDialogCosts(t *testing.T) {
 	if _, err := store.ExecContext(ctx, `DROP TRIGGER channel_post_summary_rebuild_after_ready`); err != nil {
 		t.Fatalf("disable summary rebuild in TTL cost fixture: %v", err)
 	}
-	if _, err := store.ExecContext(ctx, `UPDATE channel_post_summary_state SET ready = 1 WHERE channel_id BETWEEN 1 AND 6`); err != nil {
+	if _, err := store.ExecContext(ctx, `
+		UPDATE channel_post_summary_state SET ready = 1
+		WHERE channel_id BETWEEN 1 AND 6 OR channel_id BETWEEN 9 AND 10
+	`); err != nil {
 		t.Fatalf("mark ready TTL dialog summaries ready: %v", err)
 	}
 	if _, err := store.ExecContext(ctx, `UPDATE channel_post_dialog_ttl_state SET ready = 1 WHERE channel_id BETWEEN 1 AND 6`); err != nil {
@@ -833,7 +850,7 @@ func measureTTLDialogCosts(t *testing.T) {
 			"owner_id":       history.userID,
 			"user_id":        history.userID,
 			"top_local_id":   history.wantTop,
-			"assert_top":     history.channelID < 7,
+			"assert_top":     history.channelID < 7 || history.channelID > 8,
 		}
 		return map[string]int{
 			"ChannelDialogsForUser":      channelSummaryQuerySteps(t, store, channelDialogsForUserSummarySQL, values),
@@ -848,6 +865,7 @@ func measureTTLDialogCosts(t *testing.T) {
 		{name: "live TTL rows below one expired newest row", small: histories[0], large: histories[1]},
 		{name: "one live TTL row below an expired suffix", small: histories[2], large: histories[3]},
 		{name: "many live TTL rows below an expired suffix", small: histories[4], large: histories[5]},
+		{name: "ready summaries with an unready TTL prefix index", small: histories[8], large: histories[9]},
 	} {
 		smallSteps := measure(scenario.small)
 		largeSteps := measure(scenario.large)
@@ -856,6 +874,20 @@ func measureTTLDialogCosts(t *testing.T) {
 			if largeSteps[query] > smallSteps[query]+500 {
 				t.Errorf("%s cost grew with %s: 100 rows used %d VM steps, 10,000 rows used %d", query, scenario.name, smallSteps[query], largeSteps[query])
 			}
+		}
+	}
+	for _, history := range histories[8:] {
+		var summaryReady, ttlReady bool
+		if err := store.reader.QueryRowContext(ctx, `
+			SELECT summary.ready, dialog_ttl.ready
+			FROM channel_post_summary_state AS summary
+			JOIN channel_post_dialog_ttl_state AS dialog_ttl USING (channel_id)
+			WHERE channel_id = ?1
+		`, history.channelID).Scan(&summaryReady, &ttlReady); err != nil {
+			t.Fatalf("read readiness for channel %d: %v", history.channelID, err)
+		}
+		if !summaryReady || ttlReady {
+			t.Fatalf("channel %d summary readiness = %v, TTL prefix readiness = %v; want ready summary and unready TTL prefixes", history.channelID, summaryReady, ttlReady)
 		}
 	}
 
