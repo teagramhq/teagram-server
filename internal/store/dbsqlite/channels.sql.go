@@ -315,12 +315,15 @@ members AS (
            participant.role, participant.banned_until, participant.join_pts,
            max(coalesce(read_state.read_max_id, 0), participant.available_min_id) AS marker,
            state.version AS summary_version, state.ready AS summary_ready,
-           state.channel_id IS NOT NULL AS status_exists
+           state.channel_id IS NOT NULL AS status_exists,
+           coalesce(dialog_ttl_state.ready, 0) AS dialog_ttl_ready
     FROM channel_participants AS participant
     JOIN channels AS channel ON channel.id = participant.channel_id
     LEFT JOIN channel_read_state AS read_state
       ON read_state.channel_id = participant.channel_id AND read_state.user_id = participant.user_id
     LEFT JOIN channel_post_summary_state AS state ON state.channel_id = participant.channel_id
+    LEFT JOIN channel_post_dialog_ttl_state AS dialog_ttl_state
+      ON dialog_ttl_state.channel_id = participant.channel_id
     WHERE participant.user_id = ?1
       AND channel.deleted_at IS NULL
       AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
@@ -389,6 +392,65 @@ summary_counts AS (
      AND author.depth = key.depth AND author.prefix = key.prefix
     GROUP BY members.channel_id, members.user_id, members.marker,
              members.summary_version, members.summary_ready, members.status_exists
+),
+dialog_ttl_suffix_keys(channel_id, user_id, available_min_id, depth, prefix) AS (
+    SELECT members.channel_id, members.user_id, members.available_min_id, 0, 0
+    FROM members WHERE members.available_min_id = 0
+    UNION ALL
+    SELECT members.channel_id, members.user_id, members.available_min_id, depths.depth,
+           ((members.available_min_id >> (64 - depths.depth)) << 1) | 1
+    FROM members CROSS JOIN depths
+    WHERE members.available_min_id > 0
+      AND ((members.available_min_id >> (63 - depths.depth)) & 1) = 0
+),
+dialog_ttl_root_candidates AS (
+    SELECT key.channel_id, key.user_id, key.available_min_id, key.depth, key.prefix,
+           (
+               SELECT expiry.expires_at
+               FROM channel_post_dialog_ttl_expiries AS expiry
+               WHERE expiry.channel_id = key.channel_id
+                 AND expiry.depth = key.depth AND expiry.prefix = key.prefix
+               ORDER BY expiry.expires_at DESC LIMIT 1
+           ) AS max_expires_at
+    FROM dialog_ttl_suffix_keys AS key
+),
+dialog_ttl_roots AS (
+    SELECT channel_id, user_id, available_min_id, depth, prefix
+    FROM (
+        SELECT candidate.*,
+               row_number() OVER (PARTITION BY channel_id, user_id ORDER BY depth) AS rank
+        FROM dialog_ttl_root_candidates AS candidate
+        WHERE candidate.max_expires_at > sqlite_now_unix_micros()
+    )
+    WHERE rank = 1
+),
+dialog_ttl_path(channel_id, user_id, available_min_id, depth, prefix) AS (
+    SELECT channel_id, user_id, available_min_id, depth, prefix
+    FROM dialog_ttl_roots
+    UNION ALL
+    SELECT path.channel_id, path.user_id, path.available_min_id, path.depth + 1,
+           path.prefix * 2 + CASE WHEN coalesce((
+               SELECT expiry.expires_at
+               FROM channel_post_dialog_ttl_expiries AS expiry
+               WHERE expiry.channel_id = path.channel_id
+                 AND expiry.depth = path.depth + 1
+                 AND expiry.prefix = path.prefix * 2 + 1
+               ORDER BY expiry.expires_at DESC LIMIT 1
+           ), 0) > sqlite_now_unix_micros() THEN 1 ELSE 0 END
+    FROM dialog_ttl_path AS path
+    WHERE path.depth < 62
+),
+dialog_ttl_top AS (
+    SELECT path.channel_id, path.user_id, max(post.local_id) AS local_id
+    FROM dialog_ttl_path AS path
+    JOIN channel_messages AS post
+      ON post.channel_id = path.channel_id
+     AND post.local_id BETWEEN path.prefix * 2 AND path.prefix * 2 + 1
+     AND post.local_id > path.available_min_id
+     AND post.deleted = 0
+     AND post.expires_at > sqlite_now_unix_micros()
+    WHERE path.depth = 62
+    GROUP BY path.channel_id, path.user_id
 )
 SELECT c.id AS channel_id,
        c.title,
@@ -460,7 +522,11 @@ LEFT JOIN channel_messages AS top
              WHERE post.channel_id = c.id AND post.deleted = 0
                AND post.local_id > p.available_min_id AND post.expires_at IS NULL
              UNION ALL
-             SELECT coalesce(
+             SELECT CASE WHEN p.dialog_ttl_ready = 1 THEN (
+                 SELECT candidate.local_id
+                 FROM dialog_ttl_top AS candidate
+                 WHERE candidate.channel_id = c.id AND candidate.user_id = p.user_id
+             ) ELSE coalesce(
                  (
                      SELECT max(recent.local_id)
                      FROM (
@@ -480,7 +546,7 @@ LEFT JOIN channel_messages AS top
                        AND post.local_id > p.available_min_id
                        AND post.expires_at > sqlite_now_unix_micros()
                  )
-             ) AS local_id
+             ) END AS local_id
          ) AS candidate
      )
  )
