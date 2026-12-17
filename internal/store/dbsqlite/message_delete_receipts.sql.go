@@ -115,6 +115,8 @@ SELECT ?1, ?2, ?3, ?4,
        clock.at,
        sqlite_greatest(clock.at + 8380800000000, ?12)
 FROM clock
+WHERE ?12 IS NULL
+   OR ?12 NOT IN (-9223372036854775808, 9223372036854775807)
 RETURNING *;
 `
 
@@ -139,7 +141,7 @@ type InsertMessageDeleteNoChangeReceiptParams struct {
 }
 
 func (q *Queries) InsertMessageDeleteNoChangeReceipt(ctx context.Context, arg InsertMessageDeleteNoChangeReceiptParams) (MessageDeleteReceipt, error) {
-	row := q.db.QueryRowContext(ctx, insertMessageDeleteNoChangeReceipt,
+	row := q.WriteQueryRowContext(ctx, insertMessageDeleteNoChangeReceipt,
 		arg.OwnerID,
 		arg.AuthKeyID,
 		arg.SessionID,

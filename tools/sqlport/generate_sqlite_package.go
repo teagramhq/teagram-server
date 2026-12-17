@@ -46,6 +46,21 @@ func (q *Queries) WithTx(tx *sqlite.Tx) *Queries {
 	return &Queries{db: tx}
 }
 
+func sqliteTransactionClock(db DBTX, override *int64) *int64 {
+	if override != nil {
+		return override
+	}
+	clock, ok := db.(interface{ TransactionStartedAtUnixMicros() int64 })
+	if !ok {
+		return nil
+	}
+	at := clock.TransactionStartedAtUnixMicros()
+	if at == 0 {
+		return nil
+	}
+	return &at
+}
+
 func (q *Queries) ReadQueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row {
 	if reader, ok := q.db.(interface {
 		ReadQueryRowContext(context.Context, string, ...interface{}) *sqlite.Row
@@ -78,27 +93,28 @@ var sqliteGeneratedHelperNames = map[string]string{
 }
 
 type sqliteOnlyQueryArgument struct {
-	name      string
-	field     string
-	parameter string
+	name             string
+	field            string
+	parameter        string
+	transactionClock bool
 }
 
 var sqliteOnlyQueryArgs = map[string][]sqliteOnlyQueryArgument{
 	"InsertSavedGIF": {
 		{name: "test_statement_at_unix_micros", field: "TestStatementAtUnixMicros"},
-		{name: "test_transaction_at_unix_micros", field: "TestTransactionAtUnixMicros"},
+		{name: "test_transaction_at_unix_micros", field: "TestTransactionAtUnixMicros", transactionClock: true},
 	},
 	"InsertMessageDeleteNoChangeReceipt": {
 		{name: "test_statement_at_unix_micros", field: "TestStatementAtUnixMicros"},
 	},
 	"SweepExpiredAuthorizationBatch": {
-		{name: "test_transaction_at_unix_micros", parameter: "testTransactionAtUnixMicros"},
+		{name: "test_transaction_at_unix_micros", parameter: "testTransactionAtUnixMicros", transactionClock: true},
 	},
 	"SweepNeverBoundAuthKeyBatch": {
 		{name: "test_clock_unix_micros", field: "TestClockUnixMicros"},
 	},
 	"ConfirmErasureFlushPosition": {
-		{name: "test_transaction_at_unix_micros", field: "TestTransactionAtUnixMicros"},
+		{name: "test_transaction_at_unix_micros", field: "TestTransactionAtUnixMicros", transactionClock: true},
 	},
 }
 
@@ -277,11 +293,12 @@ func adaptPostgresQueryFile(path string, source []byte, queries map[string]named
 				if !exists {
 					return nil, nil, false, fmt.Errorf("PostgreSQL generated method %s is absent from SQLite source", queryName)
 				}
-				rewriteSQLiteDBCalls(declaration.Body, query.text)
 				appendSQLiteOnlyMethodParameters(declaration, sqliteOnlyQueryArgs[queryName])
 				if err := appendSQLiteOnlyCallArguments(declaration.Body, sqliteOnlyQueryArgs[queryName]); err != nil {
 					return nil, nil, false, fmt.Errorf("add SQLite-only arguments to %s: %w", queryName, err)
 				}
+				rewriteSQLiteDBCalls(declaration.Body, query.text)
+				appendSQLiteTransactionClockDefaults(declaration, sqliteOnlyQueryArgs[queryName])
 				if helperName, ok := sqliteGeneratedHelperNames[queryName]; ok {
 					declaration.Name.Name = helperName
 					switch queryName {
@@ -364,6 +381,49 @@ func appendSQLiteOnlyMethodParameters(function *ast.FuncDecl, arguments []sqlite
 	}
 }
 
+func appendSQLiteTransactionClockDefaults(function *ast.FuncDecl, arguments []sqliteOnlyQueryArgument) {
+	if function == nil || function.Body == nil {
+		return
+	}
+	var defaults []ast.Stmt
+	for _, argument := range arguments {
+		if !argument.transactionClock {
+			continue
+		}
+		var target ast.Expr
+		if argument.field != "" {
+			target = &ast.SelectorExpr{X: ast.NewIdent("arg"), Sel: ast.NewIdent(argument.field)}
+		} else if argument.parameter != "" {
+			target = ast.NewIdent(argument.parameter)
+		} else {
+			continue
+		}
+		clockValue := cloneSQLiteClockTarget(argument, "arg")
+		if argument.parameter != "" {
+			clockValue = ast.NewIdent(argument.parameter)
+		}
+		defaults = append(defaults, &ast.AssignStmt{
+			Lhs: []ast.Expr{target},
+			Tok: token.ASSIGN,
+			Rhs: []ast.Expr{&ast.CallExpr{
+				Fun: ast.NewIdent("sqliteTransactionClock"),
+				Args: []ast.Expr{
+					&ast.SelectorExpr{X: ast.NewIdent("q"), Sel: ast.NewIdent("db")},
+					clockValue,
+				},
+			}},
+		})
+	}
+	function.Body.List = append(defaults, function.Body.List...)
+}
+
+func cloneSQLiteClockTarget(argument sqliteOnlyQueryArgument, receiver string) ast.Expr {
+	if argument.field != "" {
+		return &ast.SelectorExpr{X: ast.NewIdent(receiver), Sel: ast.NewIdent(argument.field)}
+	}
+	return ast.NewIdent(argument.parameter)
+}
+
 func appendSQLiteOnlyCallArguments(body *ast.BlockStmt, arguments []sqliteOnlyQueryArgument) error {
 	if len(arguments) == 0 {
 		return nil
@@ -383,7 +443,7 @@ func appendSQLiteOnlyCallArguments(body *ast.BlockStmt, arguments []sqliteOnlyQu
 			return true
 		}
 		switch selector.Sel.Name {
-		case "ExecContext", "QueryContext", "QueryRowContext", "WriteQueryContext", "WriteQueryRowContext":
+		case "Exec", "Query", "QueryRow", "ExecContext", "QueryContext", "QueryRowContext", "WriteQueryContext", "WriteQueryRowContext":
 			if found {
 				return true
 			}
@@ -469,18 +529,75 @@ func rewriteSQLiteDBCalls(body *ast.BlockStmt, query string) {
 }
 
 func sqliteWriteReturningQuery(query string) bool {
-	code := strings.ToUpper(strings.TrimSpace(sqlCodeOnly(query)))
-	fields := strings.Fields(code)
-	if len(fields) < 2 || fields[len(fields)-1] == "" {
+	fields := sqliteTopLevelSQLWords(strings.ToUpper(sqlCodeOnly(query)))
+	if len(fields) < 2 {
 		return false
 	}
-	switch fields[0] {
-	case "INSERT", "UPDATE", "DELETE", "REPLACE":
-		if slices.Contains(fields[1:], "RETURNING") {
-			return true
+	statement := -1
+	if fields[0] == "WITH" {
+		for i, field := range fields[1:] {
+			if isSQLiteWriteKeyword(field) {
+				statement = i + 1
+				break
+			}
 		}
+	} else if isSQLiteWriteKeyword(fields[0]) {
+		statement = 0
 	}
-	return false
+	if statement < 0 {
+		return false
+	}
+	return slices.Contains(fields[statement+1:], "RETURNING")
+}
+
+func isSQLiteWriteKeyword(word string) bool {
+	switch word {
+	case "INSERT", "UPDATE", "DELETE", "REPLACE":
+		return true
+	default:
+		return false
+	}
+}
+
+func sqliteTopLevelSQLWords(sql string) []string {
+	var words []string
+	depth := 0
+	for i := 0; i < len(sql); {
+		if end, quoted := sqlQuotedOrCommentEnd(sql, i); quoted {
+			i = end
+			continue
+		}
+		switch sql[i] {
+		case '(':
+			depth++
+			i++
+			continue
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+			i++
+			continue
+		}
+		if depth == 0 && isSQLiteSQLWordStart(sql[i]) {
+			start := i
+			for i < len(sql) && isSQLiteSQLWordContinue(sql[i]) {
+				i++
+			}
+			words = append(words, sql[start:i])
+			continue
+		}
+		i++
+	}
+	return words
+}
+
+func isSQLiteSQLWordStart(value byte) bool {
+	return value >= 'A' && value <= 'Z' || value == '_'
+}
+
+func isSQLiteSQLWordContinue(value byte) bool {
+	return isSQLiteSQLWordStart(value) || value >= '0' && value <= '9' || value == '$'
 }
 
 func pruneUnusedImports(file *ast.File) {

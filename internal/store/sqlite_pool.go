@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -78,7 +77,7 @@ type sqlitePoolTx struct {
 }
 
 func newSQLitePoolTx(tx *sqlite.Tx) *sqlitePoolTx {
-	return &sqlitePoolTx{tx: tx, transactionStartedAtMicros: time.Now().UnixMicro()}
+	return &sqlitePoolTx{tx: tx, transactionStartedAtMicros: tx.TransactionStartedAtUnixMicros()}
 }
 
 func (tx *sqlitePoolTx) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {

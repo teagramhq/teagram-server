@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
 const applyMessageDeleteReceiptRetention = `
@@ -67,6 +69,26 @@ func (q *Queries) ExtendMessageDeleteReceiptRetention(
 // ConfirmErasureFlushPosition couples the inserted confirmation to the
 // pending receipt before returning from the caller's writer transaction.
 func (q *Queries) ConfirmErasureFlushPosition(
+	ctx context.Context,
+	arg ConfirmErasureFlushPositionParams,
+) (int64, error) {
+	arg.TestTransactionAtUnixMicros = sqliteTransactionClock(q.db, arg.TestTransactionAtUnixMicros)
+	if writer, ok := q.db.(interface {
+		WithWriteTx(context.Context, func(context.Context, *sqlite.Tx) error) error
+	}); ok {
+		var count int64
+		err := writer.WithWriteTx(ctx, func(writeCtx context.Context, tx *sqlite.Tx) error {
+			arg.TestTransactionAtUnixMicros = sqliteTransactionClock(tx, arg.TestTransactionAtUnixMicros)
+			var err error
+			count, err = q.WithTx(tx).confirmErasureFlushPosition(writeCtx, arg)
+			return err
+		})
+		return count, err
+	}
+	return q.confirmErasureFlushPosition(ctx, arg)
+}
+
+func (q *Queries) confirmErasureFlushPosition(
 	ctx context.Context,
 	arg ConfirmErasureFlushPositionParams,
 ) (int64, error) {

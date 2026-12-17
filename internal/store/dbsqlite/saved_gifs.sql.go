@@ -71,6 +71,7 @@ type InsertSavedGIFParams struct {
 }
 
 func (q *Queries) InsertSavedGIF(ctx context.Context, arg InsertSavedGIFParams) (int64, error) {
+	arg.TestTransactionAtUnixMicros = sqliteTransactionClock(q.db, arg.TestTransactionAtUnixMicros)
 	result, err := q.db.ExecContext(ctx, insertSavedGIF, arg.OwnerID, arg.ID, arg.AccessHash, arg.TestStatementAtUnixMicros, arg.TestTransactionAtUnixMicros)
 	if err != nil {
 		return 0, err

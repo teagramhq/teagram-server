@@ -346,6 +346,37 @@ func TestSQLiteRetentionWritesAreGeneratedWithCanonicalMethods(t *testing.T) {
 	}
 }
 
+func TestSQLiteWriteReturningQueryRecognizesCTEWrites(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		query string
+		want  bool
+	}{
+		{
+			name:  "update with returning",
+			query: `WITH clock AS MATERIALIZED (SELECT 1 AS at) UPDATE auth_keys SET user_id = NULL RETURNING id`,
+			want:  true,
+		},
+		{
+			name:  "insert with returning",
+			query: `WITH clock AS MATERIALIZED (SELECT 1 AS at) INSERT INTO receipts (id) SELECT at FROM clock RETURNING id`,
+			want:  true,
+		},
+		{
+			name:  "read CTE containing a returning word",
+			query: `WITH sample AS (SELECT 'RETURNING' AS label) SELECT label FROM sample`,
+			want:  false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sqliteWriteReturningQuery(tc.query); got != tc.want {
+				t.Fatalf("sqliteWriteReturningQuery(%q) = %t, want %t", tc.query, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRewriteQueryNamesPositionalParametersFromPostgresArgs(t *testing.T) {
 	got, err := rewriteQueryWithPositions("RepeatedOutOfOrder", `SELECT $2::bigint AS second, $1::bigint AS first, $2::bigint AS again`, map[int]string{1: "owner_id", 2: "local_id"})
 	if err != nil {
@@ -748,7 +779,9 @@ func (q *Queries) SweepExpiredAuthorizationBatch(ctx context.Context, batch int3
 	}
 	for _, want := range []string{
 		"TestStatementAtUnixMicros",
+		"arg.TestTransactionAtUnixMicros = sqliteTransactionClock(q.db, arg.TestTransactionAtUnixMicros)",
 		"arg.OwnerID, arg.TestStatementAtUnixMicros, arg.TestTransactionAtUnixMicros",
+		"testTransactionAtUnixMicros = sqliteTransactionClock(q.db, testTransactionAtUnixMicros)",
 		"testTransactionAtUnixMicros *int64",
 		"batch, testTransactionAtUnixMicros",
 		"SELECT ?2, ?1",

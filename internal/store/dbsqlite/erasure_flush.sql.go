@@ -105,7 +105,8 @@ type ConfirmErasureFlushPositionParams struct {
 }
 
 func (q *Queries) InsertErasureFlushConfirmation(ctx context.Context, arg ConfirmErasureFlushPositionParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, confirmErasureFlushPosition,
+	arg.TestTransactionAtUnixMicros = sqliteTransactionClock(q.db, arg.TestTransactionAtUnixMicros)
+	row := q.WriteQueryRowContext(ctx, confirmErasureFlushPosition,
 		arg.Epoch,
 		arg.StreamID,
 		arg.Seq,

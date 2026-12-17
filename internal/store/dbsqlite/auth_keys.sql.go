@@ -651,7 +651,8 @@ type SweepExpiredAuthorizationBatchRow struct {
 }
 
 func (q *Queries) SweepExpiredAuthorizationBatch(ctx context.Context, batch int32, testTransactionAtUnixMicros *int64) ([]SweepExpiredAuthorizationBatchRow, error) {
-	rows, err := q.db.QueryContext(ctx, sweepExpiredAuthorizationBatch, batch, testTransactionAtUnixMicros)
+	testTransactionAtUnixMicros = sqliteTransactionClock(q.db, testTransactionAtUnixMicros)
+	rows, err := q.WriteQueryContext(ctx, sweepExpiredAuthorizationBatch, batch, testTransactionAtUnixMicros)
 	if err != nil {
 		return nil, err
 	}

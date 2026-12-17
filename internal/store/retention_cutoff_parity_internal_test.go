@@ -656,10 +656,22 @@ func TestSweepNeverBoundAuthKeyBatchUsesStrictCutoffsInBothDialects(t *testing.T
 		IdleWindowMicros: int64(idleWindow / time.Microsecond), MaxAgeMicros: int64(maxAge / time.Microsecond),
 		PendingLifetimeMicros: int64(pendingLifetime / time.Microsecond), Batch: 1,
 	}
-	for call := range 4 {
+	orderedExpired := []int64{0x662101, 0x662108, 0x662109, 0x662104}
+	for call, wantExpired := range orderedExpired {
 		deleted, err := sweepNeverBoundAuthKeyBatchAtForTest(ctx, q, batch, at)
 		if err != nil || deleted != int64(batch.Batch) {
 			t.Fatalf("never-bound sweep call %d deleted %d rows, err %v; want batch %d", call+1, deleted, err, batch.Batch)
+		}
+		for i, id := range orderedExpired {
+			var exists bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM auth_keys WHERE id = $1)`, id).Scan(&exists); err != nil {
+				t.Fatalf("check never-bound key %d after sweep call %d: %v", id, call+1, err)
+			}
+			wantExists := i > call
+			if exists != wantExists {
+				t.Fatalf("never-bound key %d exists after sweep call %d = %v, want %v (next expected removal %d)",
+					id, call+1, exists, wantExists, wantExpired)
+			}
 		}
 	}
 	deleted, err := sweepNeverBoundAuthKeyBatchAtForTest(ctx, q, batch, at)

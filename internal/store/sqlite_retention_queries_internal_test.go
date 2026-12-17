@@ -3,12 +3,15 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
@@ -52,6 +55,44 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 	if duplicate || message.PeerLocalID == 0 {
 		t.Fatalf("source message fixture = %+v, duplicate %t", message, duplicate)
 	}
+	gifChannelFile, err := s.AllocateFile(ctx, uploader.ID, 18, "video/mp4", "transaction-clock.mp4", 1<<30)
+	if err != nil {
+		t.Fatalf("allocate channel-only GIF file: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE files SET subtype_rights = ?1 WHERE id = ?2`, `["send_gifs"]`, gifChannelFile.ID); err != nil {
+		t.Fatalf("set channel GIF rights: %v", err)
+	}
+	if err := s.MarkFileStored(ctx, gifChannelFile.ID); err != nil {
+		t.Fatalf("mark channel GIF file stored: %v", err)
+	}
+	channelID, err := randomChannelID()
+	if err != nil {
+		t.Fatalf("allocate GIF channel ID: %v", err)
+	}
+	for _, query := range []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{name: "GIF channel", sql: `INSERT INTO channels (id, title, creator_id) VALUES (?1, 'direct generated GIF clock', ?2)`, args: []any{channelID, uploader.ID}},
+		{name: "GIF channel state", sql: `INSERT INTO channel_state (channel_id) VALUES (?1)`, args: []any{channelID}},
+		{name: "GIF viewer participant", sql: `INSERT INTO channel_participants (channel_id, user_id, role, join_pts, available_min_id) VALUES (?1, ?2, 0, 0, 0)`, args: []any{channelID, viewer.ID}},
+		{name: "GIF channel message", sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id) VALUES (?1, 1, ?2, 'direct generated GIF source', ?3)`, args: []any{channelID, uploader.ID, gifChannelFile.ID}},
+	} {
+		if _, err := s.pool.Exec(ctx, query.sql, query.args...); err != nil {
+			t.Fatalf("seed %s: %v", query.name, err)
+		}
+	}
+	const cutoffAuthKeyID = int64(0x7811)
+	if err := s.SaveAuthKey(ctx, cutoffAuthKeyID, []byte("generated transaction cutoff key")); err != nil {
+		t.Fatalf("save generated transaction cutoff key: %v", err)
+	}
+	if err := s.BindAuthKeyUser(ctx, cutoffAuthKeyID, viewer.ID); err != nil {
+		t.Fatalf("bind generated transaction cutoff key: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE users SET authorization_ttl_days = 7 WHERE id = ?1`, viewer.ID); err != nil {
+		t.Fatalf("set generated transaction cutoff TTL: %v", err)
+	}
 
 	checks := []struct {
 		name string
@@ -79,6 +120,14 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 				}
 				clockMicros := poolTx.transactionStartedAtMicros
 				q := dbsqlite.New(poolTx.tx)
+				if _, err := tx.Exec(ctx, `UPDATE auth_keys SET last_seen_at = ?1 WHERE id = ?2`,
+					clockMicros-int64(7*24*time.Hour/time.Microsecond), cutoffAuthKeyID); err != nil {
+					t.Fatalf("set generated authorization transaction boundary: %v", err)
+				}
+				if _, err := tx.Exec(ctx, `UPDATE channel_participants SET banned_until = ?1 WHERE channel_id = ?2 AND user_id = ?3`,
+					clockMicros+50_000, channelID, viewer.ID); err != nil {
+					t.Fatalf("set generated GIF transaction boundary: %v", err)
+				}
 
 				rows, err := q.InsertSavedGIF(ctx, dbsqlite.InsertSavedGIFParams{
 					OwnerID: viewer.ID, ID: file.ID, AccessHash: file.AccessHash,
@@ -103,8 +152,31 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 					t.Fatalf("direct no-change receipt timestamps = completed %v, retain %v; want clock %d and its 97-day deadline",
 						noChange.LocalCompletedAt, noChange.RetainUntil, clockMicros)
 				}
+				if _, err := q.InsertMessageDeleteNoChangeReceipt(ctx, dbsqlite.InsertMessageDeleteNoChangeReceiptParams{
+					OwnerID: viewer.ID, AuthKeyID: []byte("infinity"), SessionID: 31, MsgID: 1732,
+					Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{},
+					ReceiptKey:  []byte("infinite-retain1"),
+					RetainUntil: pgtype.Timestamptz{InfinityModifier: pgtype.Infinity, Valid: true},
+				}); !errors.Is(err, sql.ErrNoRows) {
+					t.Fatalf("direct generated no-change receipt with positive infinity = %v, want no-row rejection", err)
+				}
+				var infiniteRows int64
+				if err := tx.QueryRow(ctx, `SELECT count(*) FROM message_delete_receipts WHERE owner_id = ?1 AND auth_key_id = ?2 AND session_id = ?3 AND msg_id = ?4`,
+					viewer.ID, []byte("infinity"), int64(31), int64(1732)).Scan(&infiniteRows); err != nil {
+					t.Fatalf("count direct infinite receipts: %v", err)
+				}
+				if infiniteRows != 0 {
+					t.Fatalf("direct generated positive-infinite insert left %d receipt rows, want 0", infiniteRows)
+				}
 
-				expired, err := q.SweepExpiredAuthorizationBatch(ctx, 1, &clockMicros)
+				time.Sleep(100 * time.Millisecond)
+				channelRows, err := q.InsertSavedGIF(ctx, dbsqlite.InsertSavedGIFParams{
+					OwnerID: viewer.ID, ID: gifChannelFile.ID, AccessHash: gifChannelFile.AccessHash,
+				})
+				if err != nil || channelRows != 0 {
+					t.Fatalf("delayed direct generated GIF insert = %d rows, err %v; want transaction-start ban to refuse it", channelRows, err)
+				}
+				expired, err := q.SweepExpiredAuthorizationBatch(ctx, 1, nil)
 				if err != nil || len(expired) != 0 {
 					t.Fatalf("direct generated expired authorization sweep = %d rows, err %v", len(expired), err)
 				}
@@ -162,8 +234,7 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 					t.Fatalf("insert pending direct confirmation receipt: %v", err)
 				}
 				confirmed, err := q.ConfirmErasureFlushPosition(ctx, dbsqlite.ConfirmErasureFlushPositionParams{
-					TestTransactionAtUnixMicros: &clockMicros,
-					Epoch:                       epoch, StreamID: streamID, Seq: position, Generation: 1,
+					Epoch: epoch, StreamID: streamID, Seq: position, Generation: 1,
 					Checksum: checksum[:], ArrivalSeq: 1, ProofKind: "synthetic", OperationKey: operationKey,
 				})
 				if err != nil || confirmed != 1 {
@@ -288,6 +359,107 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 		t.Run(check.name, func(t *testing.T) {
 			check.run(t)
 		})
+	}
+}
+
+func TestSQLiteGeneratedRetentionWritesUseWriterPoolAndConfirmAtomically(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "retention-write-pool.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	owner, err := s.CreateUser(ctx, "+15550001121")
+	if err != nil {
+		t.Fatalf("create retention writer owner: %v", err)
+	}
+	sqliteStore, ok := s.pool.(*sqlitePool)
+	if !ok {
+		t.Fatalf("SQLite store pool has type %T", s.pool)
+	}
+	q := dbsqlite.New(sqliteStore.db)
+
+	_, err = q.InsertMessageDeleteNoChangeReceipt(ctx, dbsqlite.InsertMessageDeleteNoChangeReceiptParams{
+		OwnerID: owner.ID, AuthKeyID: []byte("poolnchg"), SessionID: 1, MsgID: 1801,
+		Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{},
+		ReceiptKey: []byte("pool-nochange-01"),
+	})
+	if err != nil {
+		t.Fatalf("insert no-change receipt through generated pool query: %v", err)
+	}
+
+	const expiredAuthKeyID = int64(0x7821)
+	if err := s.SaveAuthKey(ctx, expiredAuthKeyID, []byte("pool-expired-auth-key")); err != nil {
+		t.Fatalf("save expired authorization key: %v", err)
+	}
+	if err := s.BindAuthKeyUser(ctx, expiredAuthKeyID, owner.ID); err != nil {
+		t.Fatalf("bind expired authorization key: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE users SET authorization_ttl_days = 7 WHERE id = ?1`, owner.ID); err != nil {
+		t.Fatalf("set expired authorization TTL: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE auth_keys SET last_seen_at = ?1 WHERE id = ?2`, time.Now().Add(-8*24*time.Hour).UnixMicro(), expiredAuthKeyID); err != nil {
+		t.Fatalf("expire authorization key: %v", err)
+	}
+	revoked, err := q.SweepExpiredAuthorizationBatch(ctx, 1, nil)
+	if err != nil || len(revoked) != 1 || revoked[0].ID != expiredAuthKeyID {
+		t.Fatalf("sweep through generated pool query = %+v, err %v; want key %d", revoked, err, expiredAuthKeyID)
+	}
+
+	epoch := int64(92)
+	position := int64(1)
+	streamID := []byte("pool-stream-0001")
+	operationKey := []byte("pool-operation01")
+	record := []byte("writer pool confirmation record")
+	checksum := sha256.Sum256(record)
+	if err := q.InsertErasureOutboxRecord(ctx, dbsqlite.InsertErasureOutboxRecordParams{
+		OperationKey: operationKey, Epoch: epoch, StreamID: streamID, Seq: position, Kind: 1, Record: record,
+	}); err != nil {
+		t.Fatalf("insert pool confirmation outbox row: %v", err)
+	}
+	if _, err := q.GrantErasureFlushClaim(ctx, dbsqlite.GrantErasureFlushClaimParams{
+		Holder: []byte("pool-holder-0001"), Epoch: epoch, StreamID: streamID, Position: position,
+	}); err != nil {
+		t.Fatalf("grant pool confirmation claim: %v", err)
+	}
+	if _, err := q.InsertMessageDeletePendingReceipt(ctx, dbsqlite.InsertMessageDeletePendingReceiptParams{
+		OwnerID: owner.ID, AuthKeyID: []byte("poolcnfm"), SessionID: 2, MsgID: 1802,
+		Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{1},
+		ReceiptKey: []byte("pool-confirm-001"), OperationKey: operationKey,
+		Epoch: &epoch, StreamID: streamID, Position: &position,
+	}); err != nil {
+		t.Fatalf("insert pool pending confirmation receipt: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `CREATE TRIGGER fail_retention_confirmation BEFORE UPDATE OF state ON message_delete_receipts WHEN NEW.state = 'confirmed' BEGIN SELECT RAISE(ABORT, 'reject receipt confirmation'); END`); err != nil {
+		t.Fatalf("create confirmation rollback trigger: %v", err)
+	}
+	if _, err := q.ConfirmErasureFlushPosition(ctx, dbsqlite.ConfirmErasureFlushPositionParams{
+		Epoch: epoch, StreamID: streamID, Seq: position, Generation: 1,
+		Checksum: checksum[:], ArrivalSeq: 1, ProofKind: "synthetic", OperationKey: operationKey,
+	}); err == nil || !strings.Contains(err.Error(), "reject receipt confirmation") {
+		t.Fatalf("generated pool confirmation error = %v, want receipt update trigger error", err)
+	}
+	if _, err := s.pool.Exec(ctx, `DROP TRIGGER fail_retention_confirmation`); err != nil {
+		t.Fatalf("drop confirmation rollback trigger: %v", err)
+	}
+	var confirmationRows int64
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM erasure_flush_confirmation WHERE epoch = ?1 AND stream_id = ?2 AND seq = ?3`,
+		epoch, streamID, position).Scan(&confirmationRows); err != nil {
+		t.Fatalf("count rolled-back confirmation rows: %v", err)
+	}
+	if confirmationRows != 0 {
+		t.Fatalf("confirmation rows after failed receipt update = %d, want 0", confirmationRows)
+	}
+	stored, err := q.MessageDeleteReceiptByOwnerIdentity(ctx, dbsqlite.MessageDeleteReceiptByOwnerIdentityParams{
+		OwnerID: owner.ID, AuthKeyID: []byte("poolcnfm"), SessionID: 2, MsgID: 1802,
+	})
+	if err != nil || stored.State != "pending" {
+		t.Fatalf("receipt after failed generated pool confirmation = %+v, err %v; want pending", stored, err)
 	}
 }
 
