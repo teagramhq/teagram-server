@@ -679,7 +679,7 @@ func measureTTLDialogCosts(t *testing.T) {
 		}
 	})
 	for _, statement := range []string{
-		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot'), (4, 'bot'), (5, 'bot'), (6, 'bot'), (7, 'bot'), (8, 'bot'), (9, 'bot'), (10, 'bot'), (11, 'bot'), (12, 'bot')`,
+		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot'), (4, 'bot'), (5, 'bot'), (6, 'bot'), (7, 'bot'), (8, 'bot'), (9, 'bot'), (10, 'bot'), (11, 'bot'), (12, 'bot'), (13, 'bot'), (14, 'bot')`,
 		`INSERT INTO channels (id, title, creator_id, ttl_period) VALUES
 			(1, 'small live TTL history', 1, 86400), (2, 'large live TTL history', 1, 86400),
 			(3, 'small expired TTL suffix', 1, 86400), (4, 'large expired TTL suffix', 1, 86400),
@@ -690,10 +690,12 @@ func measureTTLDialogCosts(t *testing.T) {
 			(9, 'small ready summary TTL history before TTL rebuild', 1, 86400),
 			(10, 'large ready summary TTL history before TTL rebuild', 1, 86400),
 			(11, 'small no-live TTL history before TTL rebuild', 1, 86400),
-			(12, 'large no-live TTL history before TTL rebuild', 1, 86400)`,
-		`INSERT INTO channel_state (channel_id) VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12)`,
-		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11), (12, 12)`,
-		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id BETWEEN 1 AND 12`,
+			(12, 'large no-live TTL history before TTL rebuild', 1, 86400),
+			(13, 'small live TTL history below availability floor', 1, 86400),
+			(14, 'large live TTL history below availability floor', 1, 86400)`,
+		`INSERT INTO channel_state (channel_id) VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14)`,
+		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11), (12, 12), (13, 13), (14, 14)`,
+		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id BETWEEN 1 AND 14`,
 	} {
 		if _, err := store.ExecContext(ctx, statement); err != nil {
 			t.Fatalf("seed SQLite TTL cost fixture: %v", err)
@@ -709,6 +711,7 @@ func measureTTLDialogCosts(t *testing.T) {
 		userID      int64
 		liveRows    int64
 		expiredRows int64
+		floor       int64
 		wantTop     int64
 	}
 	histories := []history{
@@ -735,6 +738,10 @@ func measureTTLDialogCosts(t *testing.T) {
 		// without walking a history-sized suffix through the local-ID index.
 		{channelID: 11, userID: 11, expiredRows: 100},
 		{channelID: 12, userID: 12, expiredRows: 10_000},
+		// Live rows below the availability floor must not make the empty-result
+		// check walk every expiry-index entry.
+		{channelID: 13, userID: 13, liveRows: 100, floor: 100},
+		{channelID: 14, userID: 14, liveRows: 10_000, floor: 10_000},
 	}
 	for _, history := range histories {
 		if history.liveRows > 0 {
@@ -763,6 +770,11 @@ func measureTTLDialogCosts(t *testing.T) {
 			`, history.liveRows, history.liveRows+history.expiredRows, history.channelID, history.userID)
 			if err != nil {
 				t.Fatalf("seed %d expired TTL posts in channel %d: %v", history.expiredRows, history.channelID, err)
+			}
+		}
+		if history.floor > 0 {
+			if _, err := store.ExecContext(ctx, `UPDATE channel_participants SET available_min_id = ?1 WHERE channel_id = ?2 AND user_id = ?3`, history.floor, history.channelID, history.userID); err != nil {
+				t.Fatalf("set availability floor %d for channel %d: %v", history.floor, history.channelID, err)
 			}
 		}
 		lastLocalID := history.liveRows + history.expiredRows
@@ -833,7 +845,7 @@ func measureTTLDialogCosts(t *testing.T) {
 	}
 	if _, err := store.ExecContext(ctx, `
 		UPDATE channel_post_summary_state SET ready = 1
-		WHERE channel_id BETWEEN 1 AND 6 OR channel_id BETWEEN 9 AND 12
+		WHERE channel_id BETWEEN 1 AND 6 OR channel_id BETWEEN 9 AND 14
 	`); err != nil {
 		t.Fatalf("mark ready TTL dialog summaries ready: %v", err)
 	}
@@ -873,6 +885,7 @@ func measureTTLDialogCosts(t *testing.T) {
 		{name: "many live TTL rows below an expired suffix", small: histories[4], large: histories[5]},
 		{name: "ready summaries with an unready TTL prefix index", small: histories[8], large: histories[9]},
 		{name: "no live TTL rows with an unready TTL prefix index", small: histories[10], large: histories[11]},
+		{name: "live TTL rows below availability floor with an unready TTL prefix index", small: histories[12], large: histories[13]},
 	} {
 		smallSteps := measure(scenario.small)
 		largeSteps := measure(scenario.large)

@@ -227,7 +227,6 @@ LEFT JOIN channel_messages AS top
                      SELECT 1
                      FROM channel_messages AS live INDEXED BY channel_messages_visible_expiry_idx
                      WHERE live.channel_id = c.id AND live.deleted = 0
-                       AND live.local_id > p.available_min_id
                        AND live.expires_at > (SELECT now FROM clock)
                  ) THEN (
                      SELECT post.local_id
