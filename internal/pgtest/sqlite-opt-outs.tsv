@@ -40,7 +40,6 @@ TestAuthKeyProvisionalUnbound	calls SQLite PENDING auth-key queries or raw Postg
 TestAuthKeyProvisionalUsernameModeNoVerifier	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
 TestAuthKeysByUser	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
 TestAuthKeysEverBoundMigrationBackfillsExistingRows	uses PostgreSQL migration history and schema inspection
-TestAuthorizationMetadataClearsOnEveryUnbind	uses PostgreSQL session metadata fixtures and raw database connections
 TestAuthorizationTTLSettingsAreOwnerScopedAndRefreshCaller	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
 TestAuthorizationTTLSweepUsesOrderedBoundKeyIndex	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
 TestAuthorizationTouchWinsOverConcurrentSweep	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
@@ -901,7 +900,6 @@ TestStickerSetTakedownRevalidatesAfterBlobRead	uses SQLite PENDING query Sticker
 TestStoredDocumentsDefaultToDocumentMetadata	calls SQLite PENDING photo and media-erasure queries
 TestSweepDeletesBytesNotJustRows	calls SQLite PENDING query UpsertUploadPart
 TestSweepExpiredAuthorizationsRetainsExpiredKeyAndClearsChallenge	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
-TestSweepExpiredAuthorizationsWritesTTLUnbindDiagnostic	calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL
 TestSweepExpiredChannelPostsEmitsDeleteEvent	uses StorePool raw SQL to control and inspect expired message state
 TestSweepExpiredMessageCopiesDeletesEachOwnerCopyAndPreservesUnstamped	uses StorePool raw SQL to control and inspect expired message state
 TestSweepExpiredSendCodeIPLimits	calls SQLite PENDING query GetSendCodeIPPhoneUsage

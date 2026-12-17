@@ -38,6 +38,7 @@ type sqliteRetentionQuerier struct {
 	dbtx          DBTX
 	queries       *dbsqlite.Queries
 	inTransaction bool
+	dbtxIsTx      bool
 }
 
 func newSQLiteRetentionQuerier(base Querier, database *sqlite.DB, dbtx DBTX, queries *dbsqlite.Queries) Querier {
@@ -47,7 +48,19 @@ func newSQLiteRetentionQuerier(base Querier, database *sqlite.DB, dbtx DBTX, que
 		dbtx:          dbtx,
 		queries:       queries,
 		inTransaction: sqliteDBTXInTransaction(dbtx),
+		dbtxIsTx:      sqliteDBTXIsTransaction(dbtx),
 	}
+}
+
+func sqliteDBTXIsTransaction(dbtx DBTX) bool {
+	if notifying, ok := dbtx.(*notifyingTx); ok {
+		return sqliteDBTXIsTransaction(notifying.Tx)
+	}
+	if tx, ok := dbtx.(*sqlitePoolTx); ok {
+		return tx != nil && tx.tx != nil
+	}
+	_, ok := dbtx.(interface{ IsSQLiteWriteTransaction() bool })
+	return ok
 }
 
 func sqliteDBTXInTransaction(dbtx DBTX) bool {
@@ -79,6 +92,9 @@ func (q *sqliteRetentionQuerier) withWriteTx(
 ) error {
 	if q.inTransaction {
 		return fn(ctx, q.dbtx, q.queries)
+	}
+	if q.dbtxIsTx {
+		return errors.New("SQLite retention write query cannot run in a read-only transaction")
 	}
 	return q.db.WithWriteTx(ctx, func(writeCtx context.Context, tx *sqlite.Tx) error {
 		return fn(writeCtx, newSQLitePoolTx(tx), dbsqlite.New(tx))

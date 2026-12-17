@@ -16,7 +16,7 @@ WITH clock AS MATERIALIZED (
           )
       )
     ORDER BY auth_key.last_seen_at, auth_key.id
-    LIMIT ?1
+    LIMIT max(0, ?1)
 )
 UPDATE auth_keys AS auth_key
 SET user_id = NULL, pending_user_id = NULL, pending_started_at = NULL,

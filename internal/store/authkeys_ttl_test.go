@@ -21,6 +21,17 @@ type authorizationTTLSweeper interface {
 	SweepExpiredAuthorizations(context.Context, int) ([]store.AuthKey, error)
 }
 
+func TestSweepExpiredAuthorizationsRejectsNonPositiveBatch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t, pgtest.DSN(t))
+	for _, batch := range []int{0, -1} {
+		if _, err := s.SweepExpiredAuthorizations(ctx, batch); err == nil {
+			t.Errorf("sweep with batch %d succeeded, want an error", batch)
+		}
+	}
+}
+
 func TestAuthorizationTTLSweepUsesOrderedBoundKeyIndex(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key sweep plans, locks, or raw fixtures")
 	t.Parallel()

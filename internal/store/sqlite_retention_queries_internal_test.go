@@ -184,6 +184,9 @@ func TestSQLiteDBTXInTransactionOnlyAcceptsWriteTransactions(t *testing.T) {
 	if sqliteDBTXInTransaction(reader) {
 		t.Fatal("read-only transaction was classified as a writer")
 	}
+	if _, err := s.queriesForDBTX(reader).SweepExpiredAuthorizationBatch(ctx, 1); err == nil {
+		t.Fatal("write query on read-only transaction succeeded")
+	}
 	if err := reader.Rollback(ctx); err != nil {
 		t.Fatalf("roll back read-only transaction: %v", err)
 	}
