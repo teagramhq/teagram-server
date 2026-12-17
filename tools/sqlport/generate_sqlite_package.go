@@ -81,6 +81,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
@@ -194,6 +196,30 @@ func sqliteGeneratedValidateOptionalArrayLength(name string, values any, rowCoun
 	}
 	if array.Len() > rowCount {
 		return fmt.Errorf("sqlite: generated optional array %s has length %d, want at most %d", name, array.Len(), rowCount)
+	}
+	return nil
+}
+
+func sqliteGeneratedValidateTextValues(name string, values []string) error {
+	for i, value := range values {
+		if !utf8.ValidString(value) {
+			return fmt.Errorf("sqlite: generated %s[%d] is not valid UTF-8", name, i)
+		}
+		if strings.IndexByte(value, 0) >= 0 {
+			return fmt.Errorf("sqlite: generated %s[%d] contains NUL", name, i)
+		}
+	}
+	return nil
+}
+
+func sqliteGeneratedValidateEntities(values []string) error {
+	if err := sqliteGeneratedValidateTextValues("Entities", values); err != nil {
+		return err
+	}
+	for i, value := range values {
+		if value != "" && !json.Valid([]byte(value)) {
+			return fmt.Errorf("sqlite: generated Entities[%d] is not valid JSON", i)
+		}
 	}
 	return nil
 }
@@ -331,6 +357,25 @@ func TestSQLiteGeneratedValidateOptionalArrayLengthRejectsLongerTail(t *testing.
 		t.Fatalf("short optional array was rejected: %v", err)
 	}
 }
+
+func TestSQLiteGeneratedValidatesTextAndEntities(t *testing.T) {
+	for _, value := range []string{string([]byte{0xff}), "bad\x00text"} {
+		if err := sqliteGeneratedValidateTextValues("Texts", []string{value}); err == nil {
+			t.Fatalf("invalid text %q was accepted", value)
+		}
+		if err := sqliteGeneratedValidateEntities([]string{value}); err == nil {
+			t.Fatalf("invalid entity text %q was accepted", value)
+		}
+	}
+	for _, value := range []string{"{", "not JSON"} {
+		if err := sqliteGeneratedValidateEntities([]string{value}); err == nil {
+			t.Fatalf("malformed entities %q were accepted", value)
+		}
+	}
+	if err := sqliteGeneratedValidateEntities([]string{"", "{\"bold\":true}"}); err != nil {
+		t.Fatalf("valid and empty entities were rejected: %v", err)
+	}
+}
 `
 
 var sqliteCustomQueryBodies = map[string]string{
@@ -349,6 +394,12 @@ var sqliteCustomQueryBodies = map[string]string{
 		MessageWriteArrayLength{Name: "FanoutIds", Length: len(arg.FanoutIds)},
 		MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
 	); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateTextValues("Texts", arg.Texts); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateEntities(arg.Entities); err != nil {
 		return err
 	}
 	rows := make([][]any, len(arg.OwnerIds))
@@ -389,6 +440,17 @@ var sqliteCustomQueryBodies = map[string]string{
 		MessageWriteArrayLength{Name: "RandomIds", Length: len(arg.RandomIds)},
 	); err != nil {
 		return err
+	}
+	if err := sqliteGeneratedValidateTextValues("Texts", arg.Texts); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateEntities(arg.Entities); err != nil {
+		return err
+	}
+	if arg.PostAuthor != nil {
+		if err := sqliteGeneratedValidateTextValues("PostAuthor", []string{*arg.PostAuthor}); err != nil {
+			return err
+		}
 	}
 	rows := make([][]any, len(arg.LocalIds))
 	for i, localID := range arg.LocalIds {

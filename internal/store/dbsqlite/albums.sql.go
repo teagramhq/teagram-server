@@ -359,6 +359,12 @@ func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessag
 	); err != nil {
 		return err
 	}
+	if err := sqliteGeneratedValidateTextValues("Texts", arg.Texts); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateEntities(arg.Entities); err != nil {
+		return err
+	}
 	rows := make([][]any, len(arg.OwnerIds))
 	for i, ownerID := range arg.OwnerIds {
 		arrayValues, err := sqliteGeneratedArrayValues(i,
@@ -443,6 +449,17 @@ func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChan
 		MessageWriteArrayLength{Name: "RandomIds", Length: len(arg.RandomIds)},
 	); err != nil {
 		return err
+	}
+	if err := sqliteGeneratedValidateTextValues("Texts", arg.Texts); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateEntities(arg.Entities); err != nil {
+		return err
+	}
+	if arg.PostAuthor != nil {
+		if err := sqliteGeneratedValidateTextValues("PostAuthor", []string{*arg.PostAuthor}); err != nil {
+			return err
+		}
 	}
 	rows := make([][]any, len(arg.LocalIds))
 	for i, localID := range arg.LocalIds {

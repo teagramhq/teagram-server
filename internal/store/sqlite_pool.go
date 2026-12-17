@@ -174,7 +174,6 @@ func openSQLiteStore(ctx context.Context, dsn string, encKey []byte, store *Stor
 	store.queryForDBTX = func(dbtx DBTX) Querier {
 		queries := sqliteQueriesForDBTX(database, dbtx)
 		base := newSQLiteQuerier(queries)
-		base = newSQLiteMessageWritesQuerier(base, queries)
 		return newSQLiteDateHistoryQuerier(base, queries)
 	}
 	store.q = store.queriesForDBTX(pool)

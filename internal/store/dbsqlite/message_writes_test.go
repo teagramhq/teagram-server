@@ -28,3 +28,22 @@ func TestSQLiteGeneratedValidateOptionalArrayLengthRejectsLongerTail(t *testing.
 		t.Fatalf("short optional array was rejected: %v", err)
 	}
 }
+
+func TestSQLiteGeneratedValidatesTextAndEntities(t *testing.T) {
+	for _, value := range []string{string([]byte{0xff}), "bad\x00text"} {
+		if err := sqliteGeneratedValidateTextValues("Texts", []string{value}); err == nil {
+			t.Fatalf("invalid text %q was accepted", value)
+		}
+		if err := sqliteGeneratedValidateEntities([]string{value}); err == nil {
+			t.Fatalf("invalid entity text %q was accepted", value)
+		}
+	}
+	for _, value := range []string{"{", "not JSON"} {
+		if err := sqliteGeneratedValidateEntities([]string{value}); err == nil {
+			t.Fatalf("malformed entities %q were accepted", value)
+		}
+	}
+	if err := sqliteGeneratedValidateEntities([]string{"", "{\"bold\":true}"}); err != nil {
+		t.Fatalf("valid and empty entities were rejected: %v", err)
+	}
+}

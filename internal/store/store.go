@@ -462,7 +462,7 @@ func (s *Store) queriesForDBTX(dbtx DBTX) Querier {
 	} else {
 		q = s.queryForDBTX(dbtx)
 	}
-	return newMessageWriteValidationQuerier(q)
+	return q
 }
 
 func (s *Store) queriesForTx(tx Tx) Querier {

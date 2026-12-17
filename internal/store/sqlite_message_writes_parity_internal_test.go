@@ -1980,6 +1980,7 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 				{name: "owner ids", mutate: func(arg *db.InsertNewMessageEventsParams) { arg.OwnerIds = arg.OwnerIds[:1] }},
 				{name: "pts", mutate: func(arg *db.InsertNewMessageEventsParams) { arg.Pts = arg.Pts[:1] }},
 				{name: "local ids", mutate: func(arg *db.InsertNewMessageEventsParams) { arg.LocalIds = arg.LocalIds[:1] }},
+				{name: "duplicate owner/pts key", mutate: func(arg *db.InsertNewMessageEventsParams) { arg.Pts[1] = arg.Pts[0] }},
 			} {
 				t.Run("InsertNewMessageEvents/"+mismatch.name, func(t *testing.T) {
 					argCaseID := caseID + 100
@@ -2022,6 +2023,12 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 				{name: "fanout ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.FanoutIds = arg.FanoutIds[:1] }},
 				{name: "file ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.FileIds = arg.FileIds[:1] }},
 				{name: "entities longer than rows", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities = append(arg.Entities, "") }},
+				{name: "duplicate owner/local id key", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.LocalIds[1] = arg.LocalIds[0] }},
+				{name: "invalid UTF-8 text", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Texts[0] = string([]byte{0xff}) }},
+				{name: "NUL in text", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Texts[0] = "bad\x00text" }},
+				{name: "invalid UTF-8 entities", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities[0] = string([]byte{0xff}) }},
+				{name: "NUL in entities", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities[0] = "[]\x00" }},
+				{name: "malformed entities JSON", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities[0] = "{" }},
 			} {
 				t.Run("InsertAlbumMessages/"+mismatch.name, func(t *testing.T) {
 					argCaseID := caseID + 200
@@ -2029,7 +2036,7 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 					arg := newAlbum(argCaseID)
 					mismatch.mutate(&arg)
 					if err := dialect.store.q.InsertAlbumMessages(ctx, arg); err == nil {
-						t.Error("InsertAlbumMessages accepted mismatched parallel arrays")
+						t.Error("InsertAlbumMessages accepted invalid bulk input")
 					}
 					assertMessageWriteRowsAbsent(t, ctx, dialect.store,
 						`SELECT count(*) FROM messages WHERE owner_id = $1 AND local_id IN ($2, $3)`,
@@ -2057,6 +2064,14 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 				{name: "random ids", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.RandomIds = arg.RandomIds[:1] }},
 				{name: "file ids longer than rows", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.FileIds = append(arg.FileIds, arg.FileIds[0]) }},
 				{name: "entities longer than rows", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Entities = append(arg.Entities, "") }},
+				{name: "duplicate channel/local id key", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.LocalIds[1] = arg.LocalIds[0] }},
+				{name: "invalid UTF-8 text", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Texts[0] = string([]byte{0xff}) }},
+				{name: "NUL in text", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Texts[0] = "bad\x00text" }},
+				{name: "invalid UTF-8 entities", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Entities[0] = string([]byte{0xff}) }},
+				{name: "NUL in entities", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Entities[0] = "[]\x00" }},
+				{name: "malformed entities JSON", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Entities[0] = "{" }},
+				{name: "NUL in post author", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { value := "bad\x00author"; arg.PostAuthor = &value }},
+				{name: "invalid UTF-8 post author", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { value := string([]byte{0xff}); arg.PostAuthor = &value }},
 			} {
 				t.Run("InsertChannelAlbumMessages/"+mismatch.name, func(t *testing.T) {
 					argCaseID := caseID + 300
@@ -2064,7 +2079,7 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 					arg := newChannelAlbum(argCaseID)
 					mismatch.mutate(&arg)
 					if err := dialect.store.q.InsertChannelAlbumMessages(ctx, arg); err == nil {
-						t.Error("InsertChannelAlbumMessages accepted mismatched parallel arrays")
+						t.Error("InsertChannelAlbumMessages accepted invalid bulk input")
 					}
 					assertMessageWriteRowsAbsent(t, ctx, dialect.store,
 						`SELECT count(*) FROM channel_messages WHERE channel_id = $1 AND local_id IN ($2, $3)`,
@@ -2087,6 +2102,7 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 			}{
 				{name: "pts", mutate: func(arg *db.InsertChannelNewMessageEventsParams) { arg.Pts = arg.Pts[:1] }},
 				{name: "local ids", mutate: func(arg *db.InsertChannelNewMessageEventsParams) { arg.LocalIds = arg.LocalIds[:1] }},
+				{name: "duplicate channel/pts key", mutate: func(arg *db.InsertChannelNewMessageEventsParams) { arg.Pts[1] = arg.Pts[0] }},
 			} {
 				t.Run("InsertChannelNewMessageEvents/"+mismatch.name, func(t *testing.T) {
 					argCaseID := caseID + 400
@@ -2094,7 +2110,7 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 					arg := newChannelEvents(argCaseID)
 					mismatch.mutate(&arg)
 					if err := dialect.store.q.InsertChannelNewMessageEvents(ctx, arg); err == nil {
-						t.Error("InsertChannelNewMessageEvents accepted mismatched parallel arrays")
+						t.Error("InsertChannelNewMessageEvents accepted invalid bulk input")
 					}
 					assertMessageWriteRowsAbsent(t, ctx, dialect.store,
 						`SELECT count(*) FROM channel_events WHERE channel_id = $1 AND pts IN ($2, $3)`,
@@ -2104,49 +2120,6 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 				})
 			}
 
-			duplicateAlbum := newAlbum(500)
-			duplicateAlbum.LocalIds = []int64{duplicateAlbum.LocalIds[0], duplicateAlbum.LocalIds[0]}
-			if err := dialect.store.q.InsertAlbumMessages(ctx, duplicateAlbum); err == nil {
-				t.Error("InsertAlbumMessages accepted duplicate owner/local-id keys")
-			}
-			assertMessageWriteRowsAbsent(t, ctx, dialect.store,
-				`SELECT count(*) FROM messages WHERE owner_id = $1 AND local_id = $2`,
-				`SELECT count(*) FROM messages WHERE owner_id = ?1 AND local_id = ?2`,
-				dialect.owner.ID, duplicateAlbum.LocalIds[0],
-			)
-
-			duplicateEvents := newEvents(500)
-			duplicateEvents.Pts = []int64{duplicateEvents.Pts[0], duplicateEvents.Pts[0]}
-			if err := dialect.store.q.InsertNewMessageEvents(ctx, duplicateEvents); err == nil {
-				t.Error("InsertNewMessageEvents accepted duplicate owner/pts keys")
-			}
-			assertMessageWriteRowsAbsent(t, ctx, dialect.store,
-				`SELECT count(*) FROM message_events WHERE owner_id = $1 AND pts = $2`,
-				`SELECT count(*) FROM message_events WHERE owner_id = ?1 AND pts = ?2`,
-				dialect.owner.ID, duplicateEvents.Pts[0],
-			)
-
-			duplicateChannelAlbum := newChannelAlbum(500)
-			duplicateChannelAlbum.LocalIds = []int64{duplicateChannelAlbum.LocalIds[0], duplicateChannelAlbum.LocalIds[0]}
-			if err := dialect.store.q.InsertChannelAlbumMessages(ctx, duplicateChannelAlbum); err == nil {
-				t.Error("InsertChannelAlbumMessages accepted duplicate channel/local-id keys")
-			}
-			assertMessageWriteRowsAbsent(t, ctx, dialect.store,
-				`SELECT count(*) FROM channel_messages WHERE channel_id = $1 AND local_id = $2`,
-				`SELECT count(*) FROM channel_messages WHERE channel_id = ?1 AND local_id = ?2`,
-				channelID, duplicateChannelAlbum.LocalIds[0],
-			)
-
-			duplicateChannelEvents := newChannelEvents(500)
-			duplicateChannelEvents.Pts = []int64{duplicateChannelEvents.Pts[0], duplicateChannelEvents.Pts[0]}
-			if err := dialect.store.q.InsertChannelNewMessageEvents(ctx, duplicateChannelEvents); err == nil {
-				t.Error("InsertChannelNewMessageEvents accepted duplicate channel/pts keys")
-			}
-			assertMessageWriteRowsAbsent(t, ctx, dialect.store,
-				`SELECT count(*) FROM channel_events WHERE channel_id = $1 AND pts = $2`,
-				`SELECT count(*) FROM channel_events WHERE channel_id = ?1 AND pts = ?2`,
-				channelID, duplicateChannelEvents.Pts[0],
-			)
 		})
 	}
 }

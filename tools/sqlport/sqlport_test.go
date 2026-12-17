@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -414,6 +415,31 @@ func TestBulkMessageInsertCustomQueriesDeferDuplicateKeysToSQLite(t *testing.T) 
 	}
 	if !strings.Contains(sqliteCustomQueryBodies["UpsertDialogs"], "ValidateMessageWriteUniquePairs") {
 		t.Fatal("UpsertDialogs lost its duplicate-conflict guard")
+	}
+}
+
+func TestSQLiteChannelPostMarkerHasSingleLastPostAtWriter(t *testing.T) {
+	queryDir := filepath.Join("..", "..", "internal", "store", "sqlite", "queries")
+	entries, err := os.ReadDir(queryDir)
+	if err != nil {
+		t.Fatalf("read SQLite query directory: %v", err)
+	}
+	updateLastPostAt := regexp.MustCompile(`(?is)\bupdate\s+channel_participants\b.*?\bset\b.*?\blast_post_at\s*=`)
+	var writers []string
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".sql" {
+			continue
+		}
+		contents, err := os.ReadFile(filepath.Join(queryDir, entry.Name()))
+		if err != nil {
+			t.Fatalf("read SQLite query %s: %v", entry.Name(), err)
+		}
+		if updateLastPostAt.Match(contents) {
+			writers = append(writers, entry.Name())
+		}
+	}
+	if !reflect.DeepEqual(writers, []string{"UpdateChannelPostMarker.sql"}) {
+		t.Fatalf("SQLite last_post_at writers = %v, want only UpdateChannelPostMarker.sql", writers)
 	}
 }
 

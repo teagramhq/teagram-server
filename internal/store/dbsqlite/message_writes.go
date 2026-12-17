@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
@@ -121,6 +123,30 @@ func sqliteGeneratedValidateOptionalArrayLength(name string, values any, rowCoun
 	}
 	if array.Len() > rowCount {
 		return fmt.Errorf("sqlite: generated optional array %s has length %d, want at most %d", name, array.Len(), rowCount)
+	}
+	return nil
+}
+
+func sqliteGeneratedValidateTextValues(name string, values []string) error {
+	for i, value := range values {
+		if !utf8.ValidString(value) {
+			return fmt.Errorf("sqlite: generated %s[%d] is not valid UTF-8", name, i)
+		}
+		if strings.IndexByte(value, 0) >= 0 {
+			return fmt.Errorf("sqlite: generated %s[%d] contains NUL", name, i)
+		}
+	}
+	return nil
+}
+
+func sqliteGeneratedValidateEntities(values []string) error {
+	if err := sqliteGeneratedValidateTextValues("Entities", values); err != nil {
+		return err
+	}
+	for i, value := range values {
+		if value != "" && !json.Valid([]byte(value)) {
+			return fmt.Errorf("sqlite: generated Entities[%d] is not valid JSON", i)
+		}
 	}
 	return nil
 }
