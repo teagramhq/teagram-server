@@ -462,13 +462,14 @@ func measureTTLDialogCosts(t *testing.T) {
 	}
 	for _, history := range histories {
 		if history.liveRows > 0 {
+			// A shared live expiry keeps the synthetic prefix table compact; mutation tests cover multiple expiry values.
 			_, err := store.ExecContext(ctx, `
 				WITH RECURSIVE ids(local_id) AS (
 					SELECT 1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < ?1
 				)
 				INSERT INTO channel_messages(channel_id, local_id, from_id, date, ttl_period, message, deleted, expires_at)
-				SELECT ?2, local_id, ?3, 4102444800000000 - 86400000000 - local_id, 86400, 'summary cost post',
-				       0, 4102444800000000 - local_id
+			SELECT ?2, local_id, ?3, 4102444800000000 - 86400000000, 86400, 'summary cost post',
+			       0, 4102444800000000
 				FROM ids
 			`, history.liveRows, history.channelID, history.userID)
 			if err != nil {
@@ -521,18 +522,31 @@ func measureTTLDialogCosts(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("create TTL local index for dialog cost queries: %v", err)
 	}
+	// This cost fixture needs exact live prefixes; the separate mutation test checks
+	// full from-source rebuilds, including expired rows.
 	if _, err := store.ExecContext(ctx, `
 		INSERT INTO channel_post_dialog_ttl_expiries(channel_id, depth, prefix, expires_at, post_count)
-		WITH RECURSIVE depths(depth) AS (
+		WITH RECURSIVE
+		histories(channel_id, live_rows) AS (
+			VALUES (1, 100), (2, 10000), (3, 1), (4, 1), (5, 100), (6, 10000)
+		),
+		depths(depth) AS (
 			SELECT 0 UNION ALL SELECT depth + 1 FROM depths WHERE depth < 62
+		),
+		prefixes(channel_id, live_rows, depth, prefix, max_prefix) AS (
+			SELECT histories.channel_id, histories.live_rows, depths.depth,
+			       1 >> (63 - depths.depth), histories.live_rows >> (63 - depths.depth)
+			FROM histories CROSS JOIN depths
+			UNION ALL
+			SELECT channel_id, live_rows, depth, prefix + 1, max_prefix
+			FROM prefixes WHERE prefix < max_prefix
 		)
-		SELECT post.channel_id, depths.depth, post.local_id >> (63 - depths.depth),
-		       post.expires_at, count(*)
-		FROM channel_messages AS post CROSS JOIN depths
-		WHERE post.channel_id BETWEEN 1 AND 6
-		  AND post.local_id > 0 AND post.deleted = 0 AND post.expires_at IS NOT NULL
-		GROUP BY post.channel_id, depths.depth,
-		         post.local_id >> (63 - depths.depth), post.expires_at
+		SELECT channel_id, depth, prefix, 4102444800000000,
+		       CASE WHEN max_prefix = 0 THEN live_rows
+		            ELSE min(live_rows + 1, (prefix + 1) << (63 - depth))
+		               - max(1, prefix << (63 - depth))
+		       END
+		FROM prefixes WHERE 1
 		ON CONFLICT(channel_id, depth, prefix, expires_at)
 		DO UPDATE SET post_count = excluded.post_count
 	`); err != nil {
