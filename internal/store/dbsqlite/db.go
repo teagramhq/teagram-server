@@ -33,12 +33,12 @@ func sqliteTransactionClock(db DBTX, override *int64) *int64 {
 	if override != nil {
 		return override
 	}
-	clock, ok := db.(interface{ TransactionStartedAtUnixMicros() int64 })
+	clock, ok := db.(interface{ TransactionStartedAtUnixMicros() (int64, bool) })
 	if !ok {
 		return nil
 	}
-	at := clock.TransactionStartedAtUnixMicros()
-	if at == 0 {
+	at, valid := clock.TransactionStartedAtUnixMicros()
+	if !valid {
 		return nil
 	}
 	return &at

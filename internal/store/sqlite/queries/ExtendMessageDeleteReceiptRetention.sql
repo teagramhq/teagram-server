@@ -6,7 +6,7 @@ WITH requested AS MATERIALIZED (
                WHEN sqlc.arg(inventory_outcome) = 'known'
                     AND stored.state IN ('confirmed', 'local_no_change')
                THEN COALESCE(stored.confirmed_at, stored.local_completed_at)
-                    + max(97, sqlc.arg(inventory_days)) * 86400000000
+                    + sqlite_greatest(97, sqlc.arg(inventory_days)) * 86400000000
            END AS requested_until
     FROM message_delete_receipts AS stored
     WHERE stored.owner_id = sqlc.arg(owner_id)

@@ -15,6 +15,9 @@ import (
 //go:embed sqlite/queries/SweepExpiredAuthorizationBatch.sql
 var sqliteSweepExpiredAuthorizationBatchSQL string
 
+//go:embed sqlite/queries/SweepNeverBoundAuthKeyBatch.sql
+var sqliteSweepNeverBoundAuthKeyBatchSQL string
+
 type sqliteRetentionQuerier struct {
 	Querier
 
@@ -85,23 +88,19 @@ func (q *sqliteRetentionQuerier) withWriteTx(
 	})
 }
 
-func sqliteTransactionClockArgument(dbtx DBTX, at *int64) (any, error) {
+func sqliteTransactionClockArgument(dbtx DBTX, at *int64) (int64, error) {
 	if at != nil {
-		if *at == 0 {
-			return nil, errors.New("SQLite retention query requires a nonzero transaction start clock")
-		}
 		return *at, nil
 	}
 	if notifying, ok := dbtx.(*notifyingTx); ok {
 		return sqliteTransactionClockArgument(notifying.Tx, nil)
 	}
-	if tx, ok := dbtx.(*sqlitePoolTx); ok {
-		if tx == nil || tx.transactionStartedAtMicros == 0 {
-			return nil, errors.New("SQLite retention query requires a nonzero transaction start clock")
+	if clock, ok := dbtx.(interface{ TransactionStartedAtUnixMicros() (int64, bool) }); ok {
+		if at, valid := clock.TransactionStartedAtUnixMicros(); valid {
+			return at, nil
 		}
-		return tx.transactionStartedAtMicros, nil
 	}
-	return nil, errors.New("SQLite retention query requires a transaction start clock")
+	return 0, errors.New("SQLite retention query requires a writer transaction start clock")
 }
 
 func (q *sqliteRetentionQuerier) InsertSavedGIF(ctx context.Context, arg db.InsertSavedGIFParams) (int64, error) {
@@ -111,13 +110,9 @@ func (q *sqliteRetentionQuerier) InsertSavedGIF(ctx context.Context, arg db.Inse
 func (q *sqliteRetentionQuerier) insertSavedGIFAt(ctx context.Context, arg db.InsertSavedGIFParams, at *int64) (int64, error) {
 	var changed int64
 	err := q.withWriteTx(ctx, func(ctx context.Context, dbtx DBTX, queries *dbsqlite.Queries) error {
-		transactionClock, err := sqliteTransactionClockArgument(dbtx, nil)
+		transactionMicros, err := sqliteTransactionClockArgument(dbtx, nil)
 		if err != nil {
 			return err
-		}
-		transactionMicros, ok := transactionClock.(int64)
-		if !ok {
-			return errors.New("SQLite retention query requires a transaction start clock")
 		}
 		sqliteArg, err := sqliteConvert[dbsqlite.InsertSavedGIFParams](arg)
 		if err != nil {
@@ -184,13 +179,9 @@ func (q *sqliteRetentionQuerier) sweepExpiredAuthorizationBatchAt(
 ) ([]db.SweepExpiredAuthorizationBatchRow, error) {
 	var result []db.SweepExpiredAuthorizationBatchRow
 	err := q.withWriteTx(ctx, func(ctx context.Context, dbtx DBTX, queries *dbsqlite.Queries) error {
-		clock, err := sqliteTransactionClockArgument(dbtx, at)
+		transactionMicros, err := sqliteTransactionClockArgument(dbtx, at)
 		if err != nil {
 			return err
-		}
-		transactionMicros, ok := clock.(int64)
-		if !ok {
-			return errors.New("SQLite retention query requires a transaction start clock")
 		}
 		stored, err := queries.SweepExpiredAuthorizationBatch(ctx, batch, &transactionMicros)
 		if err != nil {
@@ -244,13 +235,9 @@ func (q *sqliteRetentionQuerier) confirmErasureFlushPositionAt(
 ) (int64, error) {
 	var confirmed int64
 	err := q.withWriteTx(ctx, func(ctx context.Context, dbtx DBTX, queries *dbsqlite.Queries) error {
-		clock, err := sqliteTransactionClockArgument(dbtx, at)
+		transactionMicros, err := sqliteTransactionClockArgument(dbtx, at)
 		if err != nil {
 			return err
-		}
-		transactionMicros, ok := clock.(int64)
-		if !ok {
-			return errors.New("SQLite retention query requires a transaction start clock")
 		}
 		count, err := queries.ConfirmErasureFlushPosition(ctx, dbsqlite.ConfirmErasureFlushPositionParams{
 			Epoch:                       arg.Epoch,

@@ -115,10 +115,10 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 				if !ok {
 					t.Fatalf("SQLite writer transaction has type %T", tx)
 				}
-				if poolTx.transactionStartedAtMicros == 0 {
-					t.Fatal("SQLite writer transaction has a zero start clock")
+				clockMicros, hasClock := poolTx.TransactionStartedAtUnixMicros()
+				if !hasClock {
+					t.Fatal("SQLite writer transaction has no start clock")
 				}
-				clockMicros := poolTx.transactionStartedAtMicros
 				q := dbsqlite.New(poolTx.tx)
 				if _, err := tx.Exec(ctx, `UPDATE auth_keys SET last_seen_at = ?1 WHERE id = ?2`,
 					clockMicros-int64(7*24*time.Hour/time.Microsecond), cutoffAuthKeyID); err != nil {
@@ -503,24 +503,68 @@ func TestSQLiteExpiredAuthorizationSweepUpdatesByPrimaryKey(t *testing.T) {
 	if !strings.Contains(plan, "SEARCH auth_key USING INTEGER PRIMARY KEY (rowid=?)") {
 		t.Fatalf("expired authorization sweep does not update selected keys by primary key:\n%s", plan)
 	}
+	if !strings.Contains(plan, "auth_keys_bound_last_seen_id_idx") {
+		t.Fatalf("expired authorization sweep does not select bound keys through their ordered index:\n%s", plan)
+	}
 }
 
-func TestSQLiteTransactionClockRejectsZero(t *testing.T) {
+func TestSQLiteNeverBoundAuthorizationSweepUsesPartialIndex(t *testing.T) {
 	t.Parallel()
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "never-bound-auth-key-plan.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	planSQL := strings.ReplaceAll(sqliteSweepNeverBoundAuthKeyBatchSQL,
+		"sqlc.narg(test_clock_unix_micros)", "?5")
+	planSQL = strings.ReplaceAll(planSQL, "sqlc.arg(batch)", "?4")
+	if strings.Contains(planSQL, "sqlc.") {
+		t.Fatal("never-bound authorization sweep plan SQL has unresolved sqlc arguments")
+	}
+	deleteAt := strings.Index(planSQL, "\nDELETE FROM auth_keys AS auth_key")
+	if deleteAt == -1 {
+		t.Fatal("never-bound authorization sweep SQL has no delete statement")
+	}
+	planSQL = planSQL[:deleteAt] + "\nSELECT id FROM candidates;"
+	rows, err := s.pool.Query(ctx, "EXPLAIN QUERY PLAN "+planSQL,
+		int64(time.Hour/time.Microsecond), int64(24*time.Hour/time.Microsecond),
+		int64(time.Hour/time.Microsecond), int32(1), time.Now().UnixMicro())
+	if err != nil {
+		t.Fatalf("explain never-bound authorization sweep: %v", err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan never-bound authorization sweep plan: %v", err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read never-bound authorization sweep plan: %v", err)
+	}
+	plan := strings.Join(details, "\n")
+	if !strings.Contains(plan, "auth_keys_never_bound_sweep_idx") {
+		t.Fatalf("never-bound authorization sweep does not select keys through its partial index:\n%s", plan)
+	}
+}
+
+func TestSQLiteTransactionClockRequiresValidityAndAllowsUnixEpoch(t *testing.T) {
+	t.Parallel()
+	if got, err := sqliteTransactionClockArgument(&sqlitePoolTx{}, nil); err == nil {
+		t.Fatalf("missing transaction clock = %d, want error", got)
+	}
 	zero := int64(0)
-	for _, tc := range []struct {
-		name string
-		tx   DBTX
-		at   *int64
-	}{
-		{name: "zero transaction start", tx: &sqlitePoolTx{}},
-		{name: "zero override", tx: &sqlitePoolTx{transactionStartedAtMicros: 1}, at: &zero},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got, err := sqliteTransactionClockArgument(tc.tx, tc.at); err == nil {
-				t.Fatalf("zero transaction clock = %v, want error", got)
-			}
-		})
+	if got, err := sqliteTransactionClockArgument(&sqlitePoolTx{}, &zero); err != nil || got != 0 {
+		t.Fatalf("valid Unix-epoch clock override = %d, err %v; want 0 without error", got, err)
 	}
 }
 

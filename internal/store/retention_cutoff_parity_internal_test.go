@@ -213,6 +213,37 @@ func TestInsertNoChangeReceiptUsesExactRetentionFloorBoundariesInBothDialects(t 
 	}
 }
 
+func TestInsertNoChangeReceiptUsesRetentionFloorForNegativeInfinityInBothDialects(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openRetentionCutoffTestStore(t)
+	owner, err := s.CreateUser(ctx, "+15550001348")
+	if err != nil {
+		t.Fatalf("create no-change receipt owner: %v", err)
+	}
+	ctx, _, q, at := beginRetentionCutoffTx(t, s)
+	floor := at.Add(97 * 24 * time.Hour)
+	row, err := insertMessageDeleteNoChangeReceiptAtForTest(ctx, q, db.InsertMessageDeleteNoChangeReceiptParams{
+		OwnerID: owner.ID, AuthKeyID: []byte("neginf01"), SessionID: 1, MsgID: 7148,
+		Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{}, ReceiptKey: []byte("negative-inf-key"),
+		RetainUntil: pgtype.Timestamptz{InfinityModifier: pgtype.NegativeInfinity, Valid: true},
+	}, at)
+	if err != nil {
+		t.Fatalf("insert no-change receipt with negative-infinite deadline: %v", err)
+	}
+	if !row.LocalCompletedAt.Valid || !row.LocalCompletedAt.Time.Equal(at) ||
+		!row.RetainUntil.Valid || !row.RetainUntil.Time.Equal(floor) {
+		t.Fatalf("negative-infinite receipt timestamps = completion %v, retain_until %v; want %v and %v",
+			row.LocalCompletedAt, row.RetainUntil, at, floor)
+	}
+	persisted, err := q.MessageDeleteReceiptByOwnerIdentity(ctx, db.MessageDeleteReceiptByOwnerIdentityParams{
+		OwnerID: owner.ID, AuthKeyID: []byte("neginf01"), SessionID: 1, MsgID: 7148,
+	})
+	if err != nil || !persisted.RetainUntil.Valid || !persisted.RetainUntil.Time.Equal(floor) {
+		t.Fatalf("persisted negative-infinite retain_until = %+v, err %v; want %s", persisted.RetainUntil, err, floor)
+	}
+}
+
 func TestExtendNoChangeReceiptUsesExactStoredDeadlineBoundariesInBothDialects(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -403,7 +434,11 @@ func TestInsertSavedGIFUsesTransactionStartForChannelBansInBothDialects(t *testi
 	})
 	var transactionNow time.Time
 	if sqliteTx, ok := tx.(*sqlitePoolTx); ok {
-		transactionNow = time.UnixMicro(sqliteTx.transactionStartedAtMicros).UTC()
+		transactionMicros, valid := sqliteTx.TransactionStartedAtUnixMicros()
+		if !valid {
+			t.Fatal("SQLite writer transaction has no start clock")
+		}
+		transactionNow = time.UnixMicro(transactionMicros).UTC()
 	} else if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&transactionNow); err != nil {
 		t.Fatalf("read saved GIF transaction clock: %v", err)
 	}

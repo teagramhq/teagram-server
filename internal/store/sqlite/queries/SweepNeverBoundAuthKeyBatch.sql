@@ -3,7 +3,7 @@ WITH clock AS MATERIALIZED (
     SELECT COALESCE(sqlc.narg(test_clock_unix_micros), sqlite_now_unix_micros()) AS at
 ), candidates AS MATERIALIZED (
     SELECT auth_key.id
-    FROM auth_keys AS auth_key
+    FROM auth_keys AS auth_key INDEXED BY auth_keys_never_bound_sweep_idx
     CROSS JOIN clock
     WHERE auth_key.user_id IS NULL
       AND auth_key.ever_bound_at IS NULL

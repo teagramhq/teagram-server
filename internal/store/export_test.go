@@ -700,10 +700,14 @@ func SQLiteTransactionStartedAtForTest(tx Tx) (time.Time, bool) {
 		return SQLiteTransactionStartedAtForTest(notifying.Tx)
 	}
 	sqliteTx, ok := tx.(*sqlitePoolTx)
-	if !ok || sqliteTx == nil || sqliteTx.transactionStartedAtMicros == 0 {
+	if !ok || sqliteTx == nil {
 		return time.Time{}, false
 	}
-	return time.UnixMicro(sqliteTx.transactionStartedAtMicros).UTC(), true
+	at, valid := sqliteTx.TransactionStartedAtUnixMicros()
+	if !valid {
+		return time.Time{}, false
+	}
+	return time.UnixMicro(at).UTC(), true
 }
 
 func QueriesForTest(s *Store) Querier { return s.q }

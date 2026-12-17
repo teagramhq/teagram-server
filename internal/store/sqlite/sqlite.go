@@ -838,12 +838,12 @@ func (tx *Tx) WriteQueryRowContext(ctx context.Context, query string, args ...an
 }
 
 // TransactionStartedAtUnixMicros returns the writer transaction's stable
-// start clock, or zero when this is not a writer transaction.
-func (tx *Tx) TransactionStartedAtUnixMicros() int64 {
+// start clock and whether this transaction has one.
+func (tx *Tx) TransactionStartedAtUnixMicros() (int64, bool) {
 	if tx == nil || tx.backend == nil || !tx.backend.IsWriteTransaction() {
-		return 0
+		return 0, false
 	}
-	return tx.transactionStartedAtMicros
+	return tx.transactionStartedAtMicros, true
 }
 
 // Commit commits the transaction and releases its database lifetime reference.

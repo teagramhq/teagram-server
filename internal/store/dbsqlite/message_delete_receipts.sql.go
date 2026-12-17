@@ -19,7 +19,7 @@ WITH requested AS MATERIALIZED (
                WHEN ?1 = 'known'
                     AND stored.state IN ('confirmed', 'local_no_change')
                THEN COALESCE(stored.confirmed_at, stored.local_completed_at)
-                    + max(97, ?2) * 86400000000
+                    + sqlite_greatest(97, ?2) * 86400000000
            END AS requested_until
     FROM message_delete_receipts AS stored
     WHERE stored.owner_id = ?3
@@ -116,7 +116,7 @@ SELECT ?1, ?2, ?3, ?4,
        sqlite_greatest(clock.at + 8380800000000, ?12)
 FROM clock
 WHERE ?12 IS NULL
-   OR ?12 NOT IN (-9223372036854775808, 9223372036854775807)
+   OR ?12 <> 9223372036854775807
 RETURNING *;
 `
 

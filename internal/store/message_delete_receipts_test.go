@@ -737,6 +737,21 @@ func TestMessageDeleteNoChangeReceiptRejectsPositiveInfinity(t *testing.T) {
 	}); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("receipt after rejecting positive-infinite deadline: %v, want no row", err)
 	}
+
+	params.AuthKeyID = []byte("neginf01")
+	params.MsgID = 2
+	negativeKey := erasureLedgerOpKey(t)
+	params.ReceiptKey = negativeKey[:]
+	params.RetainUntil = pgtype.Timestamptz{InfinityModifier: pgtype.NegativeInfinity, Valid: true}
+	negative, err := q.InsertMessageDeleteNoChangeReceipt(ctx, params)
+	if err != nil {
+		t.Fatalf("negative-infinite no-change receipt deadline was rejected: %v", err)
+	}
+	if !negative.LocalCompletedAt.Valid || !negative.RetainUntil.Valid ||
+		!negative.RetainUntil.Time.Equal(negative.LocalCompletedAt.Time.Add(97*24*time.Hour)) {
+		t.Fatalf("negative-infinite no-change receipt deadline = completion %v, retain %v; want completion + 97 days",
+			negative.LocalCompletedAt, negative.RetainUntil)
+	}
 }
 
 func TestMessageDeleteReceiptCountsAllRetainedStates(t *testing.T) {

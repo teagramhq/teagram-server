@@ -71,13 +71,17 @@ func (pool *sqlitePool) sqliteQueries() *dbsqlite.Queries { return dbsqlite.New(
 
 type sqlitePoolTx struct {
 	tx *sqlite.Tx
-	// SQLite has no transaction-stable clock, so retention writes bind this
-	// timestamp to match PostgreSQL's transaction_timestamp().
-	transactionStartedAtMicros int64
 }
 
 func newSQLitePoolTx(tx *sqlite.Tx) *sqlitePoolTx {
-	return &sqlitePoolTx{tx: tx, transactionStartedAtMicros: tx.TransactionStartedAtUnixMicros()}
+	return &sqlitePoolTx{tx: tx}
+}
+
+func (tx *sqlitePoolTx) TransactionStartedAtUnixMicros() (int64, bool) {
+	if tx == nil || tx.tx == nil {
+		return 0, false
+	}
+	return tx.tx.TransactionStartedAtUnixMicros()
 }
 
 func (tx *sqlitePoolTx) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
