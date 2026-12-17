@@ -519,6 +519,106 @@ func TestOuterRollbackFailureDiscardsWriterConnection(t *testing.T) {
 	}
 }
 
+func TestCanceledBeginSavepointFailureRecordsOuterRollbackError(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "canceled-begin-savepoint-rollback-failure.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	rollbackErr := errors.New("outer rollback failed after savepoint startup error")
+	savepointStarted := make(chan struct{})
+	releaseSavepoint := make(chan struct{})
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	close(releaseRollback)
+	var releaseSavepointOnce sync.Once
+	releaseBlockedSavepoint := func() {
+		releaseSavepointOnce.Do(func() { close(releaseSavepoint) })
+	}
+	closeResultReceived := false
+	rollbackFailureObserved := false
+	t.Cleanup(func() {
+		releaseBlockedSavepoint()
+		if !closeResultReceived {
+			closeErr := db.Close()
+			if rollbackFailureObserved {
+				if !errors.Is(closeErr, rollbackErr) {
+					t.Errorf("Close() error = %v, want outer rollback failure %v", closeErr, rollbackErr)
+				}
+			} else if closeErr != nil {
+				t.Errorf("Close() error = %v, want nil before rollback failure", closeErr)
+			}
+		}
+	})
+	if err := db.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	db.writer = sql.OpenDB(&blockingExecConnector{blocks: map[string]blockingExec{
+		"SAVEPOINT STORE_WRITE_1": {
+			started: savepointStarted, release: releaseSavepoint, execErr: sqlite3.IOERR,
+		},
+		"ROLLBACK": {
+			started: rollbackStarted, release: releaseRollback, execErr: rollbackErr,
+		},
+	}})
+	db.writer.SetMaxOpenConns(1)
+	db.serverAdminGuard = false
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	beginDone := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	go func() {
+		tx, err := db.BeginWriteTx(ctx)
+		beginDone <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	select {
+	case <-savepointStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first caller savepoint did not start")
+	}
+	cancel()
+	select {
+	case result := <-beginDone:
+		if result.tx != nil {
+			t.Fatalf("canceled BeginWriteTx returned transaction %v", result.tx)
+		}
+		if !errors.Is(result.err, context.Canceled) {
+			t.Fatalf("canceled BeginWriteTx error = %v, want context cancellation", result.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("BeginWriteTx did not return after cancellation while savepoint was blocked")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- db.Close() }()
+	select {
+	case <-db.writerGroup.stop:
+	case <-time.After(5 * time.Second):
+		t.Fatal("DB.Close did not request writer shutdown")
+	}
+	releaseBlockedSavepoint()
+	select {
+	case <-rollbackStarted:
+		rollbackFailureObserved = true
+	case <-time.After(5 * time.Second):
+		t.Fatal("outer rollback did not run after the savepoint returned SQLITE_IOERR")
+	}
+	select {
+	case closeErr := <-closeDone:
+		closeResultReceived = true
+		if !errors.Is(closeErr, rollbackErr) {
+			t.Fatalf("DB.Close() error = %v, want outer rollback failure %v", closeErr, rollbackErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DB.Close did not return after the blocked savepoint and rollback completed")
+	}
+}
+
 func TestGroupedRowsCloseReturnsWhenCallerFinishesAfterCloseQueued(t *testing.T) {
 	pool := sql.OpenDB(&rowsCloseErrorConnector{})
 	t.Cleanup(func() {

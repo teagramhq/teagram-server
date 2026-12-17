@@ -651,6 +651,10 @@ func (group *groupedWrite) run() {
 			}
 			conn = nil
 		}
+		if cleanupErr != nil && len(committed) == 0 && active == nil {
+			// An outer transaction can fail before any caller is committed to carry its cleanup error.
+			group.db.recordResourceError(cleanupErr)
+		}
 		for _, item := range committed {
 			item.tx.completeWithCleanup(batchErr, cleanupErr)
 		}

@@ -257,7 +257,6 @@ TestCreateChatDoesNotTakeOwnerLock	uses PostgreSQL advisory locks to test chat c
 TestCreateChatRejectsOversizeAndWritesNothing	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestCreateChatSkipsBlockedInvitee	calls SQLite PENDING query EvaluateLastSeenPrivacy
 TestCreatePollSerializesWithConcurrentRestriction	uses PostgreSQL lock inspection for chat-row contention
-TestCreatePollValidatesFixedAnswersBeforeRandomIDDedup	uses StorePool raw SQL to inspect poll validation results
 TestCreateUserFailsClosedWhenAdministrationSingletonIsDuplicated	uses StorePool raw SQL to inspect or alter the administration singleton
 TestCreateUserFailsClosedWhenAdministrationSingletonIsMissing	uses StorePool raw SQL to inspect or alter the administration singleton
 TestCreateUserFailsClosedWhenAdministrationStateIsInvalid	uses StorePool raw SQL to inspect or alter the administration singleton

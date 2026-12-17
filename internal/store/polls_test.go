@@ -295,7 +295,6 @@ func TestChannelPollAnswerMediaURLSurvivesCreationRetryAndReloadedHistory(t *tes
 }
 
 func TestCreatePollValidatesFixedAnswersBeforeRandomIDDedup(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect poll validation results")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
