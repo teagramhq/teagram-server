@@ -509,9 +509,16 @@ func TestErasureFlushStaleGenerationConfirmRacesTakeover(t *testing.T) {
 		erasureFlushWantStored(t, ctx, q, s, map[int64]erasureFlushProof{1: first})
 	})
 
+	// AdvanceErasureFlushClaim remains PostgreSQL-only, so keep these
+	// assertions under this test's PostgreSQL-only boundary.
 	t.Run("advance refusals", func(t *testing.T) {
 		t.Parallel()
 		erasureFlushPostgresAdvanceRefusals(t)
+	})
+
+	t.Run("closed stream refuses advance", func(t *testing.T) {
+		t.Parallel()
+		erasureFlushPostgresClosedStreamRefusesAdvance(t)
 	})
 }
 
@@ -664,14 +671,10 @@ func TestErasureFlushClosedStreamRefusesClaimOperationsAndConfirmation(t *testin
 	erasureFlushWantStored(t, ctx, q, open, map[int64]erasureFlushProof{1: openFirst})
 }
 
-func TestErasureFlushPostgresClosedStreamRefusesAdvance(t *testing.T) {
-	t.Parallel()
+func erasureFlushPostgresClosedStreamRefusesAdvance(t *testing.T) {
+	t.Helper()
 	ctx := context.Background()
 	storeDB := open(t)
-	if store.StoreIsSQLiteForTest(storeDB) {
-		t.Log("SQLite leaves closed-stream AdvanceErasureFlushClaim refusal behavior unasserted because the query is not ported")
-		return
-	}
 	q := store.QueriesForTest(storeDB)
 	closed := erasureFlushOutbox(t, ctx, q, 6, 2)
 	holder := erasureFlushHolder(t)
