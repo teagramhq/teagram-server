@@ -1934,6 +1934,87 @@ func TestWriterRowsCleanupErrorIsRecordedBeforeDBClose(t *testing.T) {
 	}
 }
 
+func TestGroupedRollbackReportsFatalRowsCloseAndOuterRollbackErrors(t *testing.T) {
+	rollbackErr := errors.New("outer rollback failed")
+	queryStarted := make(chan struct{})
+	releaseQuery := make(chan struct{})
+	close(releaseQuery)
+	outerRollbackStarted := make(chan struct{})
+	releaseOuterRollback := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseOuterRollback) }) }
+	defer release()
+
+	db, err := Open(filepath.Join(t.TempDir(), "fatal-rows-close-rollback.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	if err := db.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	connector := &blockingExecConnector{
+		blocks: map[string]blockingExec{
+			"ROLLBACK": {started: outerRollbackStarted, release: releaseOuterRollback, execErr: rollbackErr},
+		},
+		queryBlocks: map[string]blockingQuery{
+			"OPEN ROWS": {started: queryStarted, release: releaseQuery, closeErr: sqlite3.IOERR},
+		},
+	}
+	db.writer = sql.OpenDB(connector)
+	db.writer.SetMaxOpenConns(1)
+	db.serverAdminGuard = false
+	closeCalled := false
+	t.Cleanup(func() {
+		if closeCalled {
+			return
+		}
+		release()
+		if err := db.Close(); err != nil && !errors.Is(err, sqlite3.IOERR) && !errors.Is(err, rollbackErr) {
+			t.Errorf("close SQLite database during cleanup: %v", err)
+		}
+	})
+
+	tx, err := db.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin grouped write: %v", err)
+	}
+	rows, err := tx.QueryContext(context.Background(), "OPEN ROWS")
+	if err != nil {
+		t.Fatalf("query open writer rows: %v", err)
+	}
+	if rows == nil {
+		t.Fatal("query open writer rows returned nil rows")
+	}
+	select {
+	case <-queryStarted:
+	case <-time.After(time.Second):
+		t.Fatal("open-row query did not reach the driver")
+	}
+
+	rollbackDone := make(chan error, 1)
+	go func() { rollbackDone <- tx.Rollback() }()
+	select {
+	case <-outerRollbackStarted:
+	case <-time.After(time.Second):
+		t.Fatal("outer rollback did not start after the fatal rows close")
+	}
+	release()
+	select {
+	case err := <-rollbackDone:
+		if !errors.Is(err, sqlite3.IOERR) || !errors.Is(err, rollbackErr) {
+			t.Fatalf("Rollback() error = %v, want rows-close IOERR and outer rollback error", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rollback waiter did not finish after releasing outer rollback")
+	}
+
+	closeErr := db.Close()
+	closeCalled = true
+	if !errors.Is(closeErr, sqlite3.IOERR) || !errors.Is(closeErr, rollbackErr) {
+		t.Fatalf("DB.Close() error = %v, want rows-close IOERR and outer rollback error", closeErr)
+	}
+}
+
 func TestCloseKeepsProcessLockWhileTransactionIsActive(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	h, err := Open(path, testKey(), Options{})
@@ -2386,9 +2467,11 @@ func TestCanceledBlockedGroupedStatementRecordsOnlyCleanupFailure(t *testing.T) 
 		query        bool
 		rollbackErr  error
 		rowsCloseErr error
+		statementErr error
 	}{
 		{name: "Exec successful rollback"},
 		{name: "Exec failed rollback", rollbackErr: errors.New("savepoint rollback failed")},
+		{name: "Exec constraint error after cancellation", statementErr: errors.New("UNIQUE constraint failed: grouped_writes.id")},
 		{name: "query successful cleanup", query: true},
 		{name: "query failed rows close", query: true, rowsCloseErr: errors.New("query rows close failed")},
 		{name: "query failed rollback", query: true, rollbackErr: errors.New("savepoint rollback failed")},
@@ -2427,9 +2510,9 @@ func TestCanceledBlockedGroupedStatementRecordsOnlyCleanupFailure(t *testing.T) 
 					"BLOCKED QUERY": {started: blockStarted, release: releaseBlock, closeErr: test.rowsCloseErr},
 				}
 			} else {
-				connector.blockQuery = "BLOCKED WRITE"
-				connector.execStarted = blockStarted
-				connector.releaseExec = releaseBlock
+				connector.blocks["BLOCKED WRITE"] = blockingExec{
+					started: blockStarted, release: releaseBlock, execErr: test.statementErr,
+				}
 			}
 			db.writer = sql.OpenDB(connector)
 			db.writer.SetMaxOpenConns(1)
@@ -2499,6 +2582,9 @@ func TestCanceledBlockedGroupedStatementRecordsOnlyCleanupFailure(t *testing.T) 
 
 			closeErr := db.Close()
 			closeCalled = true
+			if test.statementErr != nil && errors.Is(closeErr, test.statementErr) {
+				t.Fatalf("DB.Close() recorded statement result as rollback cleanup failure: %v", closeErr)
+			}
 			wantCleanupErr := errors.Join(test.rollbackErr, test.rowsCloseErr)
 			if wantCleanupErr == nil {
 				if closeErr != nil {

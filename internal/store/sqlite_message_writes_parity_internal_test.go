@@ -1585,6 +1585,17 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 		}
 		return rows
 	}
+	readRemovalTokenState := func(s *Store, fixture chatFixture) [][]int64 {
+		t.Helper()
+		rows, err := readMessageWriteIntRows(ctx, s,
+			`SELECT auth_key_id, last_state_date FROM chat_removal_difference_state_tokens WHERE owner_id = $1 ORDER BY auth_key_id`,
+			`SELECT auth_key_id, last_state_date FROM chat_removal_difference_state_tokens WHERE owner_id = ?1 ORDER BY auth_key_id`, 2,
+			fixture.member.ID)
+		if err != nil {
+			t.Fatalf("read chat removal difference state tokens: %v", err)
+		}
+		return rows
+	}
 	readRemovalTimestamps := func(s *Store, fixture chatFixture) [][]int64 {
 		t.Helper()
 		rows, err := readMessageWriteIntRows(ctx, s,
@@ -1606,6 +1617,15 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 		sqliteRows := readRemovalState(sqliteStore, sqliteFixture)
 		if !reflect.DeepEqual(sqliteRows, postgresRows) {
 			t.Fatalf("removal state after %s: SQLite=%v, Postgres=%v", stage, sqliteRows, postgresRows)
+		}
+		return postgresRows, sqliteRows
+	}
+	assertRemovalTokenParity := func(stage string) ([][]int64, [][]int64) {
+		t.Helper()
+		postgresRows := readRemovalTokenState(postgres, postgresFixture)
+		sqliteRows := readRemovalTokenState(sqliteStore, sqliteFixture)
+		if !reflect.DeepEqual(sqliteRows, postgresRows) {
+			t.Fatalf("removal difference state tokens after %s: SQLite=%v, Postgres=%v", stage, sqliteRows, postgresRows)
 		}
 		return postgresRows, sqliteRows
 	}
@@ -1756,10 +1776,48 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 		}
 		return []int64{first, second}
 	}
+	reserveSecondKeyDate := func(s *Store, fixture chatFixture) int64 {
+		t.Helper()
+		date, err := s.q.ReserveChatRemovalDifferenceStateDateForAuthKey(ctx, db.ReserveChatRemovalDifferenceStateDateForAuthKeyParams{
+			OwnerID: fixture.member.ID, AuthKeyID: secondAuthKeyID, CandidateDate: 100,
+		})
+		if err != nil {
+			t.Fatalf("reserve second auth-key difference date: %v", err)
+		}
+		return date
+	}
+	if postgresDate, sqliteDate := reserveSecondKeyDate(postgres, postgresFixture), reserveSecondKeyDate(sqliteStore, sqliteFixture); postgresDate != 191 || sqliteDate != postgresDate {
+		t.Fatalf("second auth-key reserved dates: SQLite=%d Postgres=%d, want 191", sqliteDate, postgresDate)
+	}
+	postgresTokenBaseline, sqliteTokenBaseline := assertRemovalTokenParity("second auth-key reservation")
+	if want := [][]int64{{secondAuthKeyID, 191}}; !reflect.DeepEqual(postgresTokenBaseline, want) || !reflect.DeepEqual(sqliteTokenBaseline, want) {
+		t.Fatalf("token rows after second auth-key reservation: SQLite=%v Postgres=%v, want %v", sqliteTokenBaseline, postgresTokenBaseline, want)
+	}
 	postgresReserved := reserveDates(postgres, postgresFixture)
 	sqliteReserved := reserveDates(sqliteStore, sqliteFixture)
 	if !reflect.DeepEqual(sqliteReserved, postgresReserved) || sqliteReserved[0] != 204 || sqliteReserved[1] != 205 {
 		t.Fatalf("reserved dates: SQLite=%v Postgres=%v, want [204 205]", sqliteReserved, postgresReserved)
+	}
+	postgresTokens, sqliteTokens := assertRemovalTokenParity("primary auth-key reservations")
+	wantTokens := [][]int64{{authKeyID, 205}, {secondAuthKeyID, 191}}
+	if !reflect.DeepEqual(postgresTokens, wantTokens) || !reflect.DeepEqual(sqliteTokens, wantTokens) {
+		t.Fatalf("token rows after reservations: SQLite=%v Postgres=%v, want %v", sqliteTokens, postgresTokens, wantTokens)
+	}
+	postgresTokensBeforeDuplicate, sqliteTokensBeforeDuplicate := postgresTokens, sqliteTokens
+	duplicateIssueChatIDs := []int64{92_001, 92_001}
+	if _, err := postgres.IssueChatRemovalEventsForAuthKey(ctx, postgresFixture.member.ID, authKeyID,
+		duplicateIssueChatIDs, 400, 24, 3, 155); err == nil {
+		t.Fatal("Postgres accepted duplicate chat IDs when issuing chat removal events")
+	}
+	if _, err := sqliteStore.IssueChatRemovalEventsForAuthKey(ctx, sqliteFixture.member.ID, authKeyID,
+		duplicateIssueChatIDs, 400, 24, 3, 155); err == nil {
+		t.Fatal("SQLite accepted duplicate chat IDs when issuing chat removal events")
+	}
+	postgresTokensAfterDuplicate, sqliteTokensAfterDuplicate := assertRemovalTokenParity("rejected duplicate issuance")
+	if !reflect.DeepEqual(postgresTokensAfterDuplicate, postgresTokensBeforeDuplicate) ||
+		!reflect.DeepEqual(sqliteTokensAfterDuplicate, sqliteTokensBeforeDuplicate) {
+		t.Fatalf("rejected duplicate issuance changed reservations: before SQLite=%v Postgres=%v, after SQLite=%v Postgres=%v",
+			sqliteTokensBeforeDuplicate, postgresTokensBeforeDuplicate, sqliteTokensAfterDuplicate, postgresTokensAfterDuplicate)
 	}
 
 	acknowledge := func(s *Store, fixture chatFixture, stateDate, requestPts, requestQts int64) []int64 {

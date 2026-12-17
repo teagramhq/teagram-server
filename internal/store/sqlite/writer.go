@@ -805,31 +805,33 @@ func (group *groupedWrite) run() {
 	}
 
 	cancelActive := func(err, cleanupErr, reportedCleanupErr error) (error, error) {
+		resultErr := err
+		if scopeErr != nil && !errors.Is(resultErr, scopeErr) {
+			resultErr = errors.Join(resultErr, scopeErr)
+		}
 		if isGroupAbortError(cleanupErr) {
-			terminalErr, abortCleanupErr := abortBatchWithCleanup(errors.Join(err, cleanupErr), cleanupErr, reportedCleanupErr)
+			terminalErr, abortCleanupErr := abortBatchWithCleanup(errors.Join(resultErr, cleanupErr), cleanupErr, reportedCleanupErr)
 			return terminalErr, errors.Join(cleanupErr, abortCleanupErr)
 		}
 		if closeErr := closeActiveRows(); closeErr != nil {
 			cleanupErr = errors.Join(cleanupErr, closeErr)
-			err = errors.Join(err, closeErr)
+			resultErr = errors.Join(resultErr, closeErr)
 			if isGroupAbortError(closeErr) {
-				terminalErr, abortCleanupErr := abortBatchWithCleanup(err, cleanupErr, reportedCleanupErr)
+				terminalErr, abortCleanupErr := abortBatchWithCleanup(resultErr, cleanupErr, reportedCleanupErr)
 				return terminalErr, errors.Join(cleanupErr, abortCleanupErr)
 			}
-		}
-		if scopeErr != nil && !errors.Is(err, scopeErr) {
-			err = errors.Join(err, scopeErr)
 		}
 		_, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK TO "+scopeName)
 		_, releaseErr := conn.ExecContext(context.Background(), "RELEASE "+scopeName)
 		rollbackCleanupErr := errors.Join(rollbackErr, releaseErr)
 		if rollbackCleanupErr != nil {
 			cleanupErr = errors.Join(cleanupErr, rollbackCleanupErr)
-			terminalErr, abortCleanupErr := abortBatchWithCleanup(errors.Join(err, rollbackCleanupErr), cleanupErr, reportedCleanupErr)
+			terminalErr, abortCleanupErr := abortBatchWithCleanup(errors.Join(resultErr, rollbackCleanupErr), cleanupErr, reportedCleanupErr)
 			return terminalErr, errors.Join(cleanupErr, abortCleanupErr)
 		}
+		// Keep statement errors in the command result, not transaction cleanup state.
 		finishScope(err, cleanupErr)
-		return err, cleanupErr
+		return resultErr, cleanupErr
 	}
 
 	rollbackActiveScope := func(primaryErr error) error {
@@ -946,7 +948,7 @@ func (group *groupedWrite) run() {
 				}
 				if rowsCloseErr = closeActiveRows(); rowsCloseErr != nil {
 					if isGroupAbortError(rowsCloseErr) {
-						terminalErr := abortBatch(fmt.Errorf("sqlite: close write rows before rollback: %w", rowsCloseErr))
+						terminalErr := abortBatch(fmt.Errorf("sqlite: close write rows before rollback: %w", rowsCloseErr), rowsCloseErr)
 						command.result <- groupedResult{err: terminalErr}
 						continue
 					}
