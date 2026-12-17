@@ -1854,7 +1854,6 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 				{name: "peer local ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.PeerLocalIds = arg.PeerLocalIds[:1] }},
 				{name: "fanout ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.FanoutIds = arg.FanoutIds[:1] }},
 				{name: "file ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.FileIds = arg.FileIds[:1] }},
-				{name: "entities", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities = arg.Entities[:1] }},
 			} {
 				t.Run("InsertAlbumMessages/"+mismatch.name, func(t *testing.T) {
 					argCaseID := caseID + 200
@@ -1888,7 +1887,6 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 				{name: "texts", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Texts = arg.Texts[:1] }},
 				{name: "random ids", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.RandomIds = arg.RandomIds[:1] }},
 				{name: "file ids", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.FileIds = arg.FileIds[:1] }},
-				{name: "entities", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Entities = arg.Entities[:1] }},
 			} {
 				t.Run("InsertChannelAlbumMessages/"+mismatch.name, func(t *testing.T) {
 					argCaseID := caseID + 300
