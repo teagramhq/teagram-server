@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -203,6 +204,68 @@ func TestSweepExpiredAuthorizationBatchUsesStrictCutoffInBothDialects(t *testing
 	}
 	if len(revoked) != 1 || revoked[0].ID != ids[0] || revoked[0].UserID == nil || *revoked[0].UserID != owner.ID {
 		t.Fatalf("revoked keys = %+v, want only the key one microsecond past the strict cutoff", revoked)
+	}
+}
+
+func TestSweepExpiredAuthorizationBatchUsesTransactionStartClockInBothDialects(t *testing.T) {
+	ctx := context.Background()
+	s := openRetentionCutoffTestStore(t)
+	owner, err := s.CreateUser(ctx, "+15550001319")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	const (
+		authKeyID = int64(0x661109)
+		ttlDays   = 7
+	)
+	if _, err := s.pool.Exec(ctx, `UPDATE users SET authorization_ttl_days = $1 WHERE id = $2`, ttlDays, owner.ID); err != nil {
+		t.Fatalf("set authorization TTL: %v", err)
+	}
+	if err := s.SaveAuthKey(ctx, authKeyID, []byte("authorization transaction clock key")); err != nil {
+		t.Fatalf("save auth key: %v", err)
+	}
+	if err := s.BindAuthKeyUser(ctx, authKeyID, owner.ID); err != nil {
+		t.Fatalf("bind auth key: %v", err)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin authorization sweep transaction: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := tx.Rollback(ctx); err != nil {
+			t.Errorf("rollback authorization sweep transaction: %v", err)
+		}
+	})
+	var transactionNow time.Time
+	if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&transactionNow); err != nil {
+		t.Fatalf("read transaction clock: %v", err)
+	}
+	lastSeenAt := transactionNow.Add(-time.Duration(ttlDays) * 24 * time.Hour)
+	if _, err := tx.Exec(ctx, `UPDATE auth_keys SET last_seen_at = $1 WHERE id = $2`,
+		retentionCutoffTimestamp(s, lastSeenAt), authKeyID,
+	); err != nil {
+		t.Fatalf("set auth-key transaction-boundary fixture: %v", err)
+	}
+
+	// Keep the transaction open long enough that a statement clock crosses the
+	// strict TTL boundary while the transaction clock remains at equality.
+	time.Sleep(100 * time.Millisecond)
+	revoked, err := s.queriesForDBTX(tx).SweepExpiredAuthorizationBatch(ctx, 10)
+	if err != nil {
+		t.Fatalf("sweep expired authorizations: %v", err)
+	}
+	for _, row := range revoked {
+		if row.ID == authKeyID {
+			t.Fatalf("transaction-boundary auth key was revoked at transaction clock %s: %+v", transactionNow, revoked)
+		}
+	}
+	var userID sql.NullInt64
+	if err := tx.QueryRow(ctx, `SELECT user_id FROM auth_keys WHERE id = $1`, authKeyID).Scan(&userID); err != nil {
+		t.Fatalf("read auth-key binding after sweep: %v", err)
+	}
+	if !userID.Valid || userID.Int64 != owner.ID {
+		t.Fatalf("auth-key user_id after transaction-boundary sweep = %+v, want %d", userID, owner.ID)
 	}
 }
 

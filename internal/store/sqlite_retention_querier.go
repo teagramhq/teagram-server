@@ -81,7 +81,7 @@ func (q *sqliteRetentionQuerier) withWriteTx(
 		return fn(ctx, q.dbtx, q.queries)
 	}
 	return q.db.WithWriteTx(ctx, func(writeCtx context.Context, tx *sqlite.Tx) error {
-		return fn(writeCtx, &sqlitePoolTx{tx: tx}, dbsqlite.New(tx))
+		return fn(writeCtx, newSQLitePoolTx(tx), dbsqlite.New(tx))
 	})
 }
 
@@ -90,6 +90,19 @@ func sqliteClockArgument(at *int64) any {
 		return nil
 	}
 	return *at
+}
+
+func sqliteTransactionClockArgument(dbtx DBTX, at *int64) (any, error) {
+	if at != nil {
+		return *at, nil
+	}
+	if notifying, ok := dbtx.(*notifyingTx); ok {
+		return sqliteTransactionClockArgument(notifying.Tx, nil)
+	}
+	if tx, ok := dbtx.(*sqlitePoolTx); ok {
+		return tx.transactionStartedAtMicros, nil
+	}
+	return nil, errors.New("SQLite retention query requires a transaction start clock")
 }
 
 func (q *sqliteRetentionQuerier) InsertSavedGIF(ctx context.Context, arg db.InsertSavedGIFParams) (int64, error) {
@@ -200,8 +213,12 @@ func (q *sqliteRetentionQuerier) sweepExpiredAuthorizationBatchAt(
 	at *int64,
 ) ([]db.SweepExpiredAuthorizationBatchRow, error) {
 	var result []db.SweepExpiredAuthorizationBatchRow
-	err := q.withWriteTx(ctx, func(ctx context.Context, _ DBTX, queries *dbsqlite.Queries) (queryErr error) {
-		rows, err := queries.QueryContext(ctx, sqliteSweepExpiredAuthorizationBatchSQL, batch, sqliteClockArgument(at))
+	err := q.withWriteTx(ctx, func(ctx context.Context, dbtx DBTX, queries *dbsqlite.Queries) (queryErr error) {
+		clock, err := sqliteTransactionClockArgument(dbtx, at)
+		if err != nil {
+			return err
+		}
+		rows, err := queries.QueryContext(ctx, sqliteSweepExpiredAuthorizationBatchSQL, batch, clock)
 		if err != nil {
 			return err
 		}
@@ -271,6 +288,10 @@ func (q *sqliteRetentionQuerier) confirmErasureFlushPositionAt(
 ) (int64, error) {
 	var confirmed int64
 	err := q.withWriteTx(ctx, func(ctx context.Context, dbtx DBTX, queries *dbsqlite.Queries) error {
+		clock, err := sqliteTransactionClockArgument(dbtx, at)
+		if err != nil {
+			return err
+		}
 		count, err := queries.ConfirmErasureFlushPosition(ctx, dbsqlite.ConfirmErasureFlushPositionParams{
 			Epoch:        arg.Epoch,
 			StreamID:     arg.StreamID,
@@ -288,7 +309,7 @@ func (q *sqliteRetentionQuerier) confirmErasureFlushPositionAt(
 			return err
 		}
 		_, err = dbtx.Exec(ctx, sqliteConfirmErasureFlushReceiptSQL,
-			sqliteClockArgument(at), arg.OperationKey, arg.Epoch, arg.StreamID, arg.Seq,
+			clock, arg.OperationKey, arg.Epoch, arg.StreamID, arg.Seq,
 		)
 		if err != nil {
 			return err

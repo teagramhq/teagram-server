@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -37,7 +38,7 @@ func (pool *sqlitePool) Begin(ctx context.Context) (Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &sqlitePoolTx{tx: tx}, nil
+	return newSQLitePoolTx(tx), nil
 }
 
 func (pool *sqlitePool) BeginTx(ctx context.Context, opts pgx.TxOptions) (Tx, error) {
@@ -51,7 +52,7 @@ func (pool *sqlitePool) BeginTx(ctx context.Context, opts pgx.TxOptions) (Tx, er
 	if err != nil {
 		return nil, err
 	}
-	return &sqlitePoolTx{tx: tx}, nil
+	return newSQLitePoolTx(tx), nil
 }
 
 func (pool *sqlitePool) Acquire(context.Context) (PoolConn, error) {
@@ -69,7 +70,16 @@ func (pool *sqlitePool) closeError() error {
 
 func (pool *sqlitePool) sqliteQueries() *dbsqlite.Queries { return dbsqlite.New(pool.db) }
 
-type sqlitePoolTx struct{ tx *sqlite.Tx }
+type sqlitePoolTx struct {
+	tx *sqlite.Tx
+	// SQLite has no transaction-stable clock, so retention writes bind this
+	// timestamp to match PostgreSQL's transaction_timestamp().
+	transactionStartedAtMicros int64
+}
+
+func newSQLitePoolTx(tx *sqlite.Tx) *sqlitePoolTx {
+	return &sqlitePoolTx{tx: tx, transactionStartedAtMicros: time.Now().UnixMicro()}
+}
 
 func (tx *sqlitePoolTx) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
 	return sqliteRawExec(ctx, tx.tx, query, args...)

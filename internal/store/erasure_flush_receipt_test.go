@@ -110,6 +110,9 @@ func TestErasureFlushConfirmsOnlyMatchingPendingReceipt(t *testing.T) {
 	if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&beforeConfirmation); err != nil {
 		t.Fatal(err)
 	}
+	// Leave the transaction open long enough to distinguish its stable clock
+	// from a wall-clock sample taken by the receipt update statement.
+	time.Sleep(100 * time.Millisecond)
 	qtx := store.QueriesForTxForTest(storeDB, tx)
 	erasureFlushWantConfirm(t, ctx, qtx, outbox, 1, generation, erasureFlushMatchingProof(outbox, 1, 1), 1)
 	row, err := qtx.MessageDeleteReceiptByOwnerIdentity(ctx, db.MessageDeleteReceiptByOwnerIdentityParams{
@@ -123,7 +126,8 @@ func TestErasureFlushConfirmsOnlyMatchingPendingReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	if row.State != "confirmed" || !row.ConfirmedAt.Valid ||
-		row.ConfirmedAt.Time.Before(beforeConfirmation) || row.ConfirmedAt.Time.After(afterConfirmation) ||
+		row.ConfirmedAt.Time.Before(beforeConfirmation.Add(-10*time.Millisecond)) ||
+		row.ConfirmedAt.Time.After(beforeConfirmation.Add(10*time.Millisecond)) ||
 		!row.RetainUntil.Valid || row.RetainUntil.Time.Sub(row.ConfirmedAt.Time) != 97*24*time.Hour {
 		t.Fatalf("confirmation did not atomically anchor receipt retention: %+v, clock bounds %v..%v", row, beforeConfirmation, afterConfirmation)
 	}
