@@ -151,11 +151,11 @@ func hasDuplicateMessageWriteID(values []int64) bool {
 	return false
 }
 
-func chatRemovalDeliveryDuplicateError(err error, ownerID, authKeyID int64) error {
+func chatRemovalDeliveryDuplicateError(err error, ownerID, authKeyID, chatID int64) error {
 	if err != nil {
 		return fmt.Errorf("check duplicate chat removal delivery for owner_id=%d auth_key_id=%d: %w", ownerID, authKeyID, err)
 	}
-	return fmt.Errorf("sqlite: duplicate chat id in MarkChatRemovalEventsDeliveredForAuthKey for owner_id=%d auth_key_id=%d", ownerID, authKeyID)
+	return fmt.Errorf("sqlite: duplicate chat id in MarkChatRemovalEventsDeliveredForAuthKey for owner_id=%d auth_key_id=%d chat_id=%d", ownerID, authKeyID, chatID)
 }
 
 func encodeSQLiteGeneratedRows(rows [][]any) (string, error) {
@@ -395,8 +395,7 @@ const hasUnacknowledgedDuplicateChatRemovalDelivery = "WITH requested AS MATERIA
 	"    GROUP BY CAST(value AS INTEGER)\n" +
 	"    HAVING count(*) > 1\n" +
 	")\n" +
-	"SELECT EXISTS (\n" +
-	"    SELECT 1\n" +
+	"SELECT COUNT(*), COALESCE(MIN(requested.chat_id), 0)\n" +
 	"    FROM requested\n" +
 	"    WHERE NOT EXISTS (\n" +
 	"        SELECT 1\n" +
@@ -405,8 +404,7 @@ const hasUnacknowledgedDuplicateChatRemovalDelivery = "WITH requested AS MATERIA
 	"          AND state.auth_key_id = ?3\n" +
 	"          AND state.chat_id = requested.chat_id\n" +
 	"          AND state.acknowledged_at IS NOT NULL\n" +
-	"    )\n" +
-	")"
+	"    )"
 
 func (q *Queries) acknowledgeChatRemovalEventsForState(
 	ctx context.Context,
@@ -712,14 +710,14 @@ var sqliteCustomQueryBodies = map[string]string{
 		return err
 	}
 	return q.withWriteTx(ctx, func(writeCtx context.Context, txQueries *Queries) error {
-		var writesTwice int64
+		var writesTwice, duplicateChatID int64
 		if err := txQueries.db.QueryRowContext(writeCtx, hasUnacknowledgedDuplicateChatRemovalDelivery,
 			arg.ChatIds, arg.OwnerID, arg.AuthKeyID,
-		).Scan(&writesTwice); err != nil {
-			return chatRemovalDeliveryDuplicateError(err, arg.OwnerID, arg.AuthKeyID)
+		).Scan(&writesTwice, &duplicateChatID); err != nil {
+			return chatRemovalDeliveryDuplicateError(err, arg.OwnerID, arg.AuthKeyID, 0)
 		}
 		if writesTwice != 0 {
-			return chatRemovalDeliveryDuplicateError(nil, arg.OwnerID, arg.AuthKeyID)
+			return chatRemovalDeliveryDuplicateError(nil, arg.OwnerID, arg.AuthKeyID, duplicateChatID)
 		}
 		_, err := txQueries.db.ExecContext(writeCtx, markChatRemovalEventsDeliveredForAuthKey,
 			arg.OwnerID, arg.AuthKeyID, arg.ChatIds,

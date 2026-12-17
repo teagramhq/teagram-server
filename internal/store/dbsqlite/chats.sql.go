@@ -1226,14 +1226,14 @@ func (q *Queries) MarkChatRemovalEventsDeliveredForAuthKey(ctx context.Context, 
 		return err
 	}
 	return q.withWriteTx(ctx, func(writeCtx context.Context, txQueries *Queries) error {
-		var writesTwice int64
+		var writesTwice, duplicateChatID int64
 		if err := txQueries.db.QueryRowContext(writeCtx, hasUnacknowledgedDuplicateChatRemovalDelivery,
 			arg.ChatIds, arg.OwnerID, arg.AuthKeyID,
-		).Scan(&writesTwice); err != nil {
-			return chatRemovalDeliveryDuplicateError(err, arg.OwnerID, arg.AuthKeyID)
+		).Scan(&writesTwice, &duplicateChatID); err != nil {
+			return chatRemovalDeliveryDuplicateError(err, arg.OwnerID, arg.AuthKeyID, 0)
 		}
 		if writesTwice != 0 {
-			return chatRemovalDeliveryDuplicateError(nil, arg.OwnerID, arg.AuthKeyID)
+			return chatRemovalDeliveryDuplicateError(nil, arg.OwnerID, arg.AuthKeyID, duplicateChatID)
 		}
 		_, err := txQueries.db.ExecContext(writeCtx, markChatRemovalEventsDeliveredForAuthKey,
 			arg.OwnerID, arg.AuthKeyID, arg.ChatIds,

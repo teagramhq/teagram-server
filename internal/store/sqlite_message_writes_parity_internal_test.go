@@ -739,6 +739,25 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 		if marked != 1 {
 			t.Fatalf("channel post marker updated %d rows, want 1", marked)
 		}
+		marked, err = s.q.UpdateChannelPostMarker(ctx, db.UpdateChannelPostMarkerParams{
+			ChannelID: channelID, UserID: sender.ID,
+		})
+		if err != nil {
+			t.Fatalf("update non-member channel post marker: %v", err)
+		}
+		if marked != 0 {
+			t.Fatalf("non-member channel post marker updated %d rows, want 0", marked)
+		}
+		markers, err := readMessageWriteIntRows(ctx, s,
+			`SELECT channel_id, user_id FROM channel_post_markers WHERE channel_id = $1 AND user_id = $2`,
+			`SELECT channel_id, user_id FROM channel_post_markers WHERE channel_id = ?1 AND user_id = ?2`, 2,
+			channelID, sender.ID)
+		if err != nil {
+			t.Fatalf("read non-member channel post markers: %v", err)
+		}
+		if len(markers) != 0 {
+			t.Fatalf("non-member channel post marker rows = %v, want none", markers)
+		}
 	}
 	insertChannelAlbum(postgres, postgresOwner, postgresSender, postgresChannel)
 	insertChannelAlbum(sqliteStore, sqliteOwner, sqliteSender, sqliteChannel)
@@ -888,6 +907,21 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	}
 	if !reflect.DeepEqual(sqliteChannelEvents, postgresChannelEvents) {
 		t.Fatalf("SQLite channel events = %v, Postgres = %v", sqliteChannelEvents, postgresChannelEvents)
+	}
+	postgresMarkerIdentities, err := readMessageWriteIntRows(ctx, postgres,
+		`SELECT channel_id, user_id FROM channel_post_markers ORDER BY channel_id, user_id`,
+		`SELECT channel_id, user_id FROM channel_post_markers ORDER BY channel_id, user_id`, 2)
+	if err != nil {
+		t.Fatalf("read Postgres channel post marker identities: %v", err)
+	}
+	sqliteMarkerIdentities, err := readMessageWriteIntRows(ctx, sqliteStore,
+		`SELECT channel_id, user_id FROM channel_post_markers ORDER BY channel_id, user_id`,
+		`SELECT channel_id, user_id FROM channel_post_markers ORDER BY channel_id, user_id`, 2)
+	if err != nil {
+		t.Fatalf("read SQLite channel post marker identities: %v", err)
+	}
+	if !reflect.DeepEqual(sqliteMarkerIdentities, postgresMarkerIdentities) || len(sqliteMarkerIdentities) != 1 {
+		t.Fatalf("channel post marker identities: SQLite=%v Postgres=%v, want one matching participant row", sqliteMarkerIdentities, postgresMarkerIdentities)
 	}
 	postgresMarkers, err := readMessageWriteIntRows(ctx, postgres,
 		`SELECT marker.channel_id, marker.user_id,
@@ -1565,6 +1599,31 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	}
 	seedSecondAuthKey(postgres, postgresFixture)
 	seedSecondAuthKey(sqliteStore, sqliteFixture)
+	seedForeignOwnerRemovalState := func(s *Store, fixture chatFixture) {
+		t.Helper()
+		if _, err := s.q.InsertChatRemovalEvent(ctx, db.InsertChatRemovalEventParams{
+			OwnerID: fixture.target.ID, ChatID: chatID, Version: 9,
+		}); err != nil {
+			t.Fatalf("insert foreign-owner chat removal event: %v", err)
+		}
+		for _, stateDate := range []int64{201, 202, 203} {
+			if err := s.q.MarkChatRemovalEventsIssuedForAuthKey(ctx, db.MarkChatRemovalEventsIssuedForAuthKeyParams{
+				OwnerID: fixture.target.ID, AuthKeyID: authKeyID,
+				DifferenceStatePts: stateDate - 180, DifferenceStateQts: 2,
+				DifferenceStateDate: stateDate, ResumeDate: 150, ChatIds: []int64{chatID},
+			}); err != nil {
+				t.Fatalf("seed foreign-owner removal state at %d: %v", stateDate, err)
+			}
+		}
+		if err := messageWriteExec(ctx, s,
+			`UPDATE chat_removal_client_state SET delivered_at = TIMESTAMPTZ '1970-01-01 00:00:00.000001+00' WHERE owner_id = $1 AND auth_key_id = $2 AND chat_id = $3`,
+			`UPDATE chat_removal_client_state SET delivered_at = 1 WHERE owner_id = ?1 AND auth_key_id = ?2 AND chat_id = ?3`,
+			fixture.target.ID, authKeyID, chatID); err != nil {
+			t.Fatalf("set foreign-owner delivery marker sentinel: %v", err)
+		}
+	}
+	seedForeignOwnerRemovalState(postgres, postgresFixture)
+	seedForeignOwnerRemovalState(sqliteStore, sqliteFixture)
 
 	readRemovalState := func(s *Store, fixture chatFixture) [][]int64 {
 		t.Helper()
@@ -1610,6 +1669,52 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 			t.Fatalf("read removal timestamps: %v", err)
 		}
 		return rows
+	}
+	readOwnerRemovalRows := func(s *Store, ownerID int64) ([][]int64, [][]int64) {
+		t.Helper()
+		stateRows, err := readMessageWriteIntRows(ctx, s,
+			`SELECT owner_id, auth_key_id, chat_id,
+			        COALESCE((EXTRACT(EPOCH FROM delivered_at) * 1000000)::bigint, 0),
+			        COALESCE((EXTRACT(EPOCH FROM acknowledged_at) * 1000000)::bigint, 0),
+			        COALESCE(difference_state_pts, 0), COALESCE(difference_state_qts, 0),
+			        COALESCE(difference_state_date, 0), COALESCE(resume_date, 0)
+			 FROM chat_removal_client_state WHERE owner_id = $1 ORDER BY auth_key_id, chat_id`,
+			`SELECT owner_id, auth_key_id, chat_id, COALESCE(delivered_at, 0), COALESCE(acknowledged_at, 0),
+			        COALESCE(difference_state_pts, 0), COALESCE(difference_state_qts, 0),
+			        COALESCE(difference_state_date, 0), COALESCE(resume_date, 0)
+			 FROM chat_removal_client_state WHERE owner_id = ?1 ORDER BY auth_key_id, chat_id`, 9, ownerID)
+		if err != nil {
+			t.Fatalf("read owner chat removal client state: %v", err)
+		}
+		historyRows, err := readMessageWriteIntRows(ctx, s,
+			`SELECT owner_id, auth_key_id, chat_id, difference_state_pts, difference_state_qts, difference_state_date, resume_date
+			 FROM chat_removal_client_state_history WHERE owner_id = $1 ORDER BY auth_key_id, chat_id, difference_state_date`,
+			`SELECT owner_id, auth_key_id, chat_id, difference_state_pts, difference_state_qts, difference_state_date, resume_date
+			 FROM chat_removal_client_state_history WHERE owner_id = ?1 ORDER BY auth_key_id, chat_id, difference_state_date`, 7, ownerID)
+		if err != nil {
+			t.Fatalf("read owner chat removal client state history: %v", err)
+		}
+		return stateRows, historyRows
+	}
+	postgresForeignStateBefore, postgresForeignHistoryBefore := readOwnerRemovalRows(postgres, postgresFixture.target.ID)
+	sqliteForeignStateBefore, sqliteForeignHistoryBefore := readOwnerRemovalRows(sqliteStore, sqliteFixture.target.ID)
+	if len(postgresForeignStateBefore) != 1 || len(sqliteForeignStateBefore) != 1 ||
+		len(postgresForeignHistoryBefore) != 2 || len(sqliteForeignHistoryBefore) != 2 {
+		t.Fatalf("foreign-owner removal fixture missing: Postgres state=%v history=%v; SQLite state=%v history=%v",
+			postgresForeignStateBefore, postgresForeignHistoryBefore, sqliteForeignStateBefore, sqliteForeignHistoryBefore)
+	}
+	assertForeignOwnerRemovalUnchanged := func(stage string) {
+		t.Helper()
+		postgresState, postgresHistory := readOwnerRemovalRows(postgres, postgresFixture.target.ID)
+		sqliteState, sqliteHistory := readOwnerRemovalRows(sqliteStore, sqliteFixture.target.ID)
+		if !reflect.DeepEqual(postgresState, postgresForeignStateBefore) || !reflect.DeepEqual(postgresHistory, postgresForeignHistoryBefore) {
+			t.Fatalf("Postgres foreign-owner removal rows changed after %s: state before=%v after=%v; history before=%v after=%v",
+				stage, postgresForeignStateBefore, postgresState, postgresForeignHistoryBefore, postgresHistory)
+		}
+		if !reflect.DeepEqual(sqliteState, sqliteForeignStateBefore) || !reflect.DeepEqual(sqliteHistory, sqliteForeignHistoryBefore) {
+			t.Fatalf("SQLite foreign-owner removal rows changed after %s: state before=%v after=%v; history before=%v after=%v",
+				stage, sqliteForeignStateBefore, sqliteState, sqliteForeignHistoryBefore, sqliteHistory)
+		}
 	}
 	assertRemovalStateParity := func(stage string) ([][]int64, [][]int64) {
 		t.Helper()
@@ -1689,6 +1794,7 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	}
 	writeRemovalDelivery(postgres, postgresFixture)
 	writeRemovalDelivery(sqliteStore, sqliteFixture)
+	assertForeignOwnerRemovalUnchanged("member delivery")
 	postgresDelivered, sqliteDelivered := assertRemovalStateParity("delivery")
 	secondAuthBaseline := [][]int64{{secondAuthKeyID, 92_002, 1, 0, 10, 2, 190, 140}}
 	if got, want := rowsForAuthKey(sqliteDelivered, authKeyID), [][]int64{
@@ -1720,6 +1826,7 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	for _, identity := range []string{
 		fmt.Sprintf("owner_id=%d", sqliteFixture.member.ID),
 		fmt.Sprintf("auth_key_id=%d", authKeyID),
+		fmt.Sprintf("chat_id=%d", chatID),
 	} {
 		if !strings.Contains(sqliteDuplicateDeliveryErr.Error(), identity) {
 			t.Errorf("SQLite duplicate delivery error %q does not identify %s", sqliteDuplicateDeliveryErr, identity)
@@ -1733,6 +1840,7 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	}
 	writeRemovalIssuance(postgres, postgresFixture)
 	writeRemovalIssuance(sqliteStore, sqliteFixture)
+	assertForeignOwnerRemovalUnchanged("member issuance and pruning")
 	postgresIssued, sqliteIssued := assertRemovalStateParity("issuance")
 	if !reflect.DeepEqual(rowsForAuthKey(postgresIssued, secondAuthKeyID), secondAuthBaseline) ||
 		!reflect.DeepEqual(rowsForAuthKey(sqliteIssued, secondAuthKeyID), secondAuthBaseline) {
@@ -1866,6 +1974,7 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 		t.Fatalf("acknowledged resume dates: SQLite=%v Postgres=%v", sqliteAck, postgresAck)
 	}
 	postgresAckState, sqliteAckState := assertRemovalStateParity("acknowledgement")
+	assertForeignOwnerRemovalUnchanged("member acknowledgement")
 	for _, states := range []struct {
 		name string
 		rows [][]int64
@@ -1890,6 +1999,7 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 		t.Fatalf("repeated SQLite acknowledgement = %v, want %v", got, sqliteAck)
 	}
 	postgresReplayState, sqliteReplayState := assertRemovalStateParity("acknowledgement replay")
+	assertForeignOwnerRemovalUnchanged("member acknowledgement replay")
 	if !reflect.DeepEqual(postgresReplayState, postgresAckState) || !reflect.DeepEqual(sqliteReplayState, sqliteAckState) {
 		t.Fatalf("replayed acknowledgement changed persisted state: before Postgres=%v SQLite=%v, after Postgres=%v SQLite=%v",
 			postgresAckState, sqliteAckState, postgresReplayState, sqliteReplayState)
@@ -1912,6 +2022,7 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 		t.Fatalf("SQLite rejected duplicate delivery for an acknowledged removal event: %v", err)
 	}
 	postgresDeliveryReplay, sqliteDeliveryReplay := assertRemovalStateParity("acknowledged delivery replay")
+	assertForeignOwnerRemovalUnchanged("acknowledged member delivery replay")
 	if !reflect.DeepEqual(postgresDeliveryReplay, postgresAckState) || !reflect.DeepEqual(sqliteDeliveryReplay, sqliteAckState) {
 		t.Fatalf("acknowledged delivery replay changed persisted state: before Postgres=%v SQLite=%v, after Postgres=%v SQLite=%v",
 			postgresAckState, sqliteAckState, postgresDeliveryReplay, sqliteDeliveryReplay)
@@ -1954,6 +2065,7 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 		t.Fatal("SQLite accepted duplicate issued chat ids")
 	}
 	postgresAfterDuplicateIssue, sqliteAfterDuplicateIssue := assertRemovalStateParity("rejected duplicate issuance")
+	assertForeignOwnerRemovalUnchanged("rejected duplicate issuance")
 	if !reflect.DeepEqual(postgresAfterDuplicateIssue, postgresBeforeDuplicateIssue) || !reflect.DeepEqual(sqliteAfterDuplicateIssue, sqliteBeforeDuplicateIssue) {
 		t.Fatalf("rejected duplicate issuance changed persisted state: before Postgres=%v SQLite=%v, after Postgres=%v SQLite=%v",
 			postgresBeforeDuplicateIssue, sqliteBeforeDuplicateIssue, postgresAfterDuplicateIssue, sqliteAfterDuplicateIssue)

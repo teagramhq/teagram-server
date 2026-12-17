@@ -5412,6 +5412,119 @@ func migrationFS(files ...migrationFile) fs.FS {
 	return mapped
 }
 
+func TestMessageWriteSequenceMigrationSeedsExistingIDs(t *testing.T) {
+	ctx := context.Background()
+	migrationRoot, err := fs.Sub(embeddedMigrations, "migrations_sqlite")
+	if err != nil {
+		t.Fatalf("locate embedded migrations: %v", err)
+	}
+	sources, err := readMigrations(migrationRoot)
+	if err != nil {
+		t.Fatalf("read embedded migrations: %v", err)
+	}
+	const priorMigrationOrder = 20261213000001
+	var priorMigrations []migrationFile
+	for _, source := range sources {
+		if source.order > priorMigrationOrder {
+			break
+		}
+		priorMigrations = append(priorMigrations, migration(source.name, string(source.sql)))
+	}
+	if len(priorMigrations) == 0 || !strings.HasPrefix(priorMigrations[len(priorMigrations)-1].name, "20261213000001_") {
+		t.Fatalf("prior migration set does not end at %d: %v", priorMigrationOrder, priorMigrations)
+	}
+
+	const (
+		fanoutID     int64 = 82_001
+		secretChatID int64 = 83_001
+	)
+	path := filepath.Join(t.TempDir(), "message-write-sequences.db")
+	h, err := openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(priorMigrations...))
+	if err != nil {
+		t.Fatalf("open database before sequence migration: %v", err)
+	}
+	h.serverAdminGuard = false
+	for _, statement := range []string{
+		`UPDATE server_administration SET election_closed = 1 WHERE singleton_id = 1`,
+		`INSERT INTO users (id, phone) VALUES (1, '+15550000001'), (2, '+15550000002')`,
+		`INSERT INTO messages (owner_id, local_id, peer_id, from_id, message, "out", fanout_id)
+		 VALUES (1, 1, 2, 1, 'existing fanout row', 1, 82001)`,
+		`INSERT INTO secret_chats (id, admin_id, participant_id, state) VALUES (83001, 1, 2, 'active')`,
+	} {
+		if _, err := h.ExecContext(ctx, statement); err != nil {
+			closeErr := h.Close()
+			t.Fatalf("seed pre-migration row with %q: %v", statement, errors.Join(err, closeErr))
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close database before sequence migration: %v", err)
+	}
+
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, migrationRoot)
+	if err != nil {
+		t.Fatalf("apply message write sequence migration: %v", err)
+	}
+	h.serverAdminGuard = false
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("close database after sequence migration: %v", err)
+		}
+	})
+	nextID := func(query string) (int64, error) {
+		rows, err := h.WriteQueryContext(ctx, query)
+		if err != nil {
+			return 0, err
+		}
+		if !rows.Next() {
+			if err := rows.Err(); err != nil {
+				return 0, errors.Join(err, rows.Close())
+			}
+			return 0, errors.Join(sql.ErrNoRows, rows.Close())
+		}
+		var value int64
+		if err := rows.Scan(&value); err != nil {
+			return 0, errors.Join(err, rows.Close())
+		}
+		if rows.Next() {
+			return 0, errors.Join(errors.New("sequence allocator returned multiple rows"), rows.Close())
+		}
+		if err := rows.Err(); err != nil {
+			return 0, errors.Join(err, rows.Close())
+		}
+		return value, rows.Close()
+	}
+	for _, sequence := range []struct {
+		name  string
+		query string
+		prior int64
+	}{
+		{
+			name: "message fanout",
+			query: `INSERT INTO _sqlite_allocator_sequences (name, value)
+				VALUES ('message_fanout_seq', 1)
+				ON CONFLICT (name) DO UPDATE SET value = value + 1
+				RETURNING value`,
+			prior: fanoutID,
+		},
+		{
+			name: "secret chat",
+			query: `INSERT INTO _sqlite_allocator_sequences (name, value)
+				VALUES ('secret_chats_id_seq', 1)
+				ON CONFLICT (name) DO UPDATE SET value = value + 1
+				RETURNING value`,
+			prior: secretChatID,
+		},
+	} {
+		next, err := nextID(sequence.query)
+		if err != nil {
+			t.Fatalf("allocate next %s ID: %v", sequence.name, err)
+		}
+		if next <= sequence.prior {
+			t.Errorf("next %s ID = %d, want greater than existing ID %d", sequence.name, next, sequence.prior)
+		}
+	}
+}
+
 func pragmaString(t *testing.T, db *sql.DB, name string) string {
 	t.Helper()
 	var value string

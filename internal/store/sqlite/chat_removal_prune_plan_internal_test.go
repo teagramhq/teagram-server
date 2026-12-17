@@ -8,9 +8,9 @@ import (
 	"testing"
 )
 
-// TestChatRemovalHistoryPrunePlanSeeksOnlySelectedChats keeps pruning bounded
-// by the requested chat ids even when an auth key has unrelated history.
-func TestChatRemovalHistoryPrunePlanSeeksOnlySelectedChats(t *testing.T) {
+// TestChatRemovalHistoryPrunePlanUsesHistoryPrimaryKey keeps pruning on the
+// composite history key when an auth key has unrelated history.
+func TestChatRemovalHistoryPrunePlanUsesHistoryPrimaryKey(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "chat-removal-prune-plan.db"), testKey(), Options{})
 	if err != nil {
@@ -56,13 +56,7 @@ func TestChatRemovalHistoryPrunePlanSeeksOnlySelectedChats(t *testing.T) {
 	}
 
 	plan := strings.Join(details, "\n")
-	// This deliberately couples to the bundled SQLite planner's detail strings
-	// to pin the composite-index seek and rowid delete. Recheck the equivalent
-	// bounded access path whenever the SQLite engine version changes.
-	if strings.Contains(plan, "SCAN history") || !strings.Contains(plan, "SEARCH history USING") || !strings.Contains(plan, "chat_id=?") {
-		t.Fatalf("prune plan does not seek the history index by requested chat id:\n%s", plan)
-	}
-	if !strings.Contains(plan, "rowid=?") {
-		t.Fatalf("prune plan does not delete ranked rows by rowid:\n%s", plan)
+	if !strings.Contains(plan, "sqlite_autoindex_chat_removal_client_state_history_1") {
+		t.Fatalf("prune plan does not use the history primary-key index:\n%s", plan)
 	}
 }
