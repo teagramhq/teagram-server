@@ -13,6 +13,7 @@ import (
 )
 
 func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "retention-queries.db"), pgtest.EncKey(), WithoutBlobStore())
 	if err != nil {
@@ -140,6 +141,7 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 }
 
 func TestSQLiteTransactionClockRejectsZero(t *testing.T) {
+	t.Parallel()
 	zero := int64(0)
 	for _, tc := range []struct {
 		name string
@@ -158,6 +160,7 @@ func TestSQLiteTransactionClockRejectsZero(t *testing.T) {
 }
 
 func TestSQLiteDBTXInTransactionOnlyAcceptsWriteTransactions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "transaction-kind.db"), pgtest.EncKey(), WithoutBlobStore())
 	if err != nil {
@@ -214,6 +217,7 @@ func TestSQLiteDBTXInTransactionOnlyAcceptsWriteTransactions(t *testing.T) {
 }
 
 func TestSQLiteRetentionQuerierPreservesFileIDCeiling(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "file-id-ceiling.db"), pgtest.EncKey(), WithoutBlobStore())
 	if err != nil {
@@ -241,6 +245,7 @@ func TestSQLiteRetentionQuerierPreservesFileIDCeiling(t *testing.T) {
 }
 
 func TestSQLiteInsertSavedGIFUsesStrictExpiryCutoff(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "saved-gif-cutoff.db"), pgtest.EncKey(), WithoutBlobStore())
 	if err != nil {
@@ -345,6 +350,7 @@ func TestSQLiteInsertSavedGIFUsesStrictExpiryCutoff(t *testing.T) {
 }
 
 func TestSQLiteAuthorizationSweepsUseStrictCutoffsAndPendingExpiry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "authorization-cutoffs.db"), pgtest.EncKey(), WithoutBlobStore())
 	if err != nil {

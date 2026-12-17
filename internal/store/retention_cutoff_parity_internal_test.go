@@ -103,6 +103,7 @@ func sweepNeverBoundAuthKeyBatchAtForTest(ctx context.Context, q Querier, arg db
 }
 
 func TestInsertSavedGIFUsesStrictExpiryCutoffInBothDialects(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openRetentionCutoffTestStore(t)
 	uploader, err := s.CreateUser(ctx, "+15550001301")
@@ -169,6 +170,7 @@ func TestInsertSavedGIFUsesStrictExpiryCutoffInBothDialects(t *testing.T) {
 }
 
 func TestInsertSavedGIFUsesTransactionStartForChannelBansInBothDialects(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openRetentionCutoffTestStore(t)
 	uploader, err := s.CreateUser(ctx, "+15550001309")
@@ -245,6 +247,7 @@ func TestInsertSavedGIFUsesTransactionStartForChannelBansInBothDialects(t *testi
 }
 
 func TestSweepExpiredAuthorizationBatchUsesStrictCutoffInBothDialects(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openRetentionCutoffTestStore(t)
 	owner, err := s.CreateUser(ctx, "+15550001311")
@@ -284,6 +287,7 @@ func TestSweepExpiredAuthorizationBatchUsesStrictCutoffInBothDialects(t *testing
 }
 
 func TestSweepExpiredAuthorizationBatchRespectsBatchLimitInBothDialects(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openRetentionCutoffTestStore(t)
 	owner, err := s.CreateUser(ctx, "+15550001327")
@@ -332,6 +336,7 @@ func TestSweepExpiredAuthorizationBatchRespectsBatchLimitInBothDialects(t *testi
 }
 
 func TestSweepExpiredAuthorizationBatchUsesTransactionStartClockInBothDialects(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openRetentionCutoffTestStore(t)
 	owner, err := s.CreateUser(ctx, "+15550001319")
@@ -394,6 +399,7 @@ func TestSweepExpiredAuthorizationBatchUsesTransactionStartClockInBothDialects(t
 }
 
 func TestSweepNeverBoundAuthKeyBatchUsesStrictCutoffsInBothDialects(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := openRetentionCutoffTestStore(t)
 	owner, err := s.CreateUser(ctx, "+15550001321")

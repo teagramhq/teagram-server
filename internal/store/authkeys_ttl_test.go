@@ -222,16 +222,22 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create provisional user: %v", err)
 	}
+	passwordUser, err := s.CreateUsernameAccountWithPassword(ctx, "ttlpassword",
+		make([]byte, 32), make([]byte, 32), make([]byte, 256))
+	if err != nil {
+		t.Fatalf("create username user with password: %v", err)
+	}
 
 	const (
-		callerKey      = int64(0x6811)
-		idleKey        = int64(0x6812)
-		recentKey      = int64(0x6813)
-		foreignKey     = int64(0x6814)
-		pendingKey     = int64(0x6815)
-		provisionalKey = int64(0x6816)
-		idleKey2       = int64(0x6817)
-		idleKey3       = int64(0x6818)
+		callerKey       = int64(0x6811)
+		idleKey         = int64(0x6812)
+		recentKey       = int64(0x6813)
+		foreignKey      = int64(0x6814)
+		pendingKey      = int64(0x6815)
+		provisionalKey  = int64(0x6816)
+		idleKey2        = int64(0x6817)
+		idleKey3        = int64(0x6818)
+		passwordUserKey = int64(0x6819)
 	)
 	saveBoundAuthKey(t, ctx, s, callerKey, owner.ID)
 	saveBoundAuthKey(t, ctx, s, idleKey, owner.ID)
@@ -246,6 +252,7 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 		t.Fatalf("set pending owner: %v", err)
 	}
 	saveBoundAuthKey(t, ctx, s, provisionalKey, provisional.ID)
+	saveBoundAuthKey(t, ctx, s, passwordUserKey, passwordUser.ID)
 
 	settings := requireAuthorizationTTLSettings(t, s)
 	if err := settings.SetAuthorizationTTL(ctx, owner.ID, callerKey, 7); err != nil {
@@ -256,7 +263,7 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&databaseNow); err != nil {
 		t.Fatalf("read auth-key fixture clock: %v", err)
 	}
-	for _, keyID := range []int64{idleKey, idleKey2, idleKey3, foreignKey, pendingKey, provisionalKey} {
+	for _, keyID := range []int64{idleKey, idleKey2, idleKey3, foreignKey, pendingKey, provisionalKey, passwordUserKey} {
 		if err := store.ExecStoreSQLForTest(ctx, s,
 			`UPDATE auth_keys SET last_seen_at = $1 WHERE id = $2`, databaseNow.Add(-8*24*time.Hour), keyID); err != nil {
 			t.Fatalf("age auth key %d: %v", keyID, err)
@@ -269,6 +276,9 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE users SET authorization_ttl_days = 7 WHERE id = $1`, provisional.ID); err != nil {
 		t.Fatalf("set provisional TTL fixture: %v", err)
 	}
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE users SET authorization_ttl_days = 7 WHERE id = $1`, passwordUser.ID); err != nil {
+		t.Fatalf("set password username TTL fixture: %v", err)
+	}
 
 	sweeper, ok := any(s).(authorizationTTLSweeper)
 	if !ok {
@@ -280,13 +290,13 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 	}
 	removedIDs := make(map[int64]bool, len(removed))
 	for _, key := range removed {
-		if key.UserID != owner.ID {
-			t.Fatalf("revoked key %d owner = %d, want %d", key.ID, key.UserID, owner.ID)
+		if key.UserID != owner.ID && key.UserID != passwordUser.ID {
+			t.Fatalf("revoked key %d owner = %d, want %d or %d", key.ID, key.UserID, owner.ID, passwordUser.ID)
 		}
 		removedIDs[key.ID] = true
 	}
-	if len(removed) != 3 || len(removedIDs) != 3 || !removedIDs[idleKey] || !removedIDs[idleKey2] || !removedIDs[idleKey3] {
-		t.Fatalf("revoked key ids = %v, want %d, %d, and %d across bounded batches", removedIDs, idleKey, idleKey2, idleKey3)
+	if len(removed) != 4 || len(removedIDs) != 4 || !removedIDs[idleKey] || !removedIDs[idleKey2] || !removedIDs[idleKey3] || !removedIDs[passwordUserKey] {
+		t.Fatalf("revoked key ids = %v, want %d, %d, %d, and password username key %d across bounded batches", removedIDs, idleKey, idleKey2, idleKey3, passwordUserKey)
 	}
 	requireAuthKey(t, ctx, s, callerKey, true, owner.ID, 0)
 	requireAuthKey(t, ctx, s, idleKey, true, 0, 0)
@@ -296,6 +306,7 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 	requireAuthKey(t, ctx, s, foreignKey, true, foreign.ID, 0)
 	requireAuthKey(t, ctx, s, pendingKey, true, 0, owner.ID)
 	requireAuthKey(t, ctx, s, provisionalKey, true, provisional.ID, 0)
+	requireAuthKey(t, ctx, s, passwordUserKey, true, 0, 0)
 	var accountCount int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE id = $1`, owner.ID).Scan(&accountCount); err != nil {
 		t.Fatalf("read owner after sweep: %v", err)
