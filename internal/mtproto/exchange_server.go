@@ -164,7 +164,12 @@ func (s *Server) exchangeWithRSADecrypt(
 		return authKeyExchangeResult{}, fmt.Errorf("generate server nonce: %w", err)
 	}
 
-	pq, err := serverExchangePQ(s.cipher.Rand())
+	var pq *big.Int
+	if source := s.exchangePQ; source != nil {
+		pq, err = source()
+	} else {
+		pq, err = serverExchangePQ(s.cipher.Rand())
+	}
 	if err != nil {
 		return authKeyExchangeResult{}, fmt.Errorf("generate pq: %w", err)
 	}

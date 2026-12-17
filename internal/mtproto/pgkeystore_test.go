@@ -221,6 +221,7 @@ func TestTemporaryKeyExchangeDoesNotCreatePermanentAuthKey(t *testing.T) {
 		return c.SendResult(req, &tg.BoolTrue{})
 	}))
 	server := mtproto.New(privateKey, 2, keys, handler, nil)
+	mtproto.SetExchangePQForTest(server)
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)

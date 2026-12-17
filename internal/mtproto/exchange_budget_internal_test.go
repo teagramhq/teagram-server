@@ -82,6 +82,7 @@ func TestTemporaryExchangeConsumesNetworkBudget(t *testing.T) {
 	privateKey := exchange.PrivateKey{RSA: rsaKey}
 	keys := &exchangeBudgetTestStore{rejectAfter: 1}
 	server := New(privateKey, 2, keys, nil, nil)
+	SetExchangePQForTest(server)
 	limits := DefaultExchangeLimits()
 	limits.TailnetPerNetwork = store.RateLimitConfig{Limit: 1, Window: time.Minute}
 	if err := server.SetExchangeLimits(limits); err != nil {
