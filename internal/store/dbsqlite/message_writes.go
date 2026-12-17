@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 
 	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
@@ -73,11 +74,11 @@ func hasDuplicateMessageWriteID(values []int64) bool {
 	return false
 }
 
-func chatRemovalDeliveryDuplicateError(err error) error {
+func chatRemovalDeliveryDuplicateError(err error, ownerID, authKeyID int64) error {
 	if err != nil {
-		return fmt.Errorf("check duplicate chat removal delivery: %w", err)
+		return fmt.Errorf("check duplicate chat removal delivery for owner_id=%d auth_key_id=%d: %w", ownerID, authKeyID, err)
 	}
-	return errors.New("sqlite: duplicate chat id in MarkChatRemovalEventsDeliveredForAuthKey")
+	return fmt.Errorf("sqlite: duplicate chat id in MarkChatRemovalEventsDeliveredForAuthKey for owner_id=%d auth_key_id=%d", ownerID, authKeyID)
 }
 
 func encodeSQLiteGeneratedRows(rows [][]any) (string, error) {
@@ -88,11 +89,27 @@ func encodeSQLiteGeneratedRows(rows [][]any) (string, error) {
 	return string(encoded), nil
 }
 
-func sqliteGeneratedArrayValue[T any](values []T, index int) any {
-	if index >= len(values) {
-		return nil
+func sqliteGeneratedArrayValue(values any, index int) (any, error) {
+	array := reflect.ValueOf(values)
+	if !array.IsValid() || array.Kind() != reflect.Slice {
+		return nil, fmt.Errorf("sqlite: generated array value is not a slice")
 	}
-	return values[index]
+	if index < 0 || index >= array.Len() {
+		return nil, fmt.Errorf("sqlite: generated array index %d out of range (length %d)", index, array.Len())
+	}
+	return array.Index(index).Interface(), nil
+}
+
+func sqliteGeneratedArrayValues(index int, arrays ...any) ([]any, error) {
+	values := make([]any, len(arrays))
+	for i, array := range arrays {
+		value, err := sqliteGeneratedArrayValue(array, index)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: generated row array %d: %w", i, err)
+		}
+		values[i] = value
+	}
+	return values, nil
 }
 
 const acknowledgeChatRemovalEventsForStateUpdate = "UPDATE chat_removal_client_state\n" +

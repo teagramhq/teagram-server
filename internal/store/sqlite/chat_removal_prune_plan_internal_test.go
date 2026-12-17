@@ -56,6 +56,9 @@ func TestChatRemovalHistoryPrunePlanSeeksOnlySelectedChats(t *testing.T) {
 	}
 
 	plan := strings.Join(details, "\n")
+	// This deliberately couples to the bundled SQLite planner's detail strings
+	// to pin the composite-index seek and rowid delete. Recheck the equivalent
+	// bounded access path whenever the SQLite engine version changes.
 	if strings.Contains(plan, "SCAN history") || !strings.Contains(plan, "SEARCH history USING") || !strings.Contains(plan, "chat_id=?") {
 		t.Fatalf("prune plan does not seek the history index by requested chat id:\n%s", plan)
 	}

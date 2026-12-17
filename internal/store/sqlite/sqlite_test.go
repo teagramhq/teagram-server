@@ -2598,6 +2598,53 @@ func TestCanceledRollbackDoesNotPoisonDBClose(t *testing.T) {
 	}
 }
 
+func TestContextRollbackWarnsForBareContextError(t *testing.T) {
+	originalLogger := slog.Default()
+	logRecords := make(chan slog.Record, 1)
+	slog.SetDefault(slog.New(recordChannelHandler{records: logRecords}))
+	defer slog.SetDefault(originalLogger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	db := &DB{}
+	groupTx := &groupedTx{}
+	tx := &Tx{
+		backend:     groupedTxBackend{tx: groupTx},
+		ctx:         ctx,
+		recordError: db.recordResourceError,
+	}
+	tx.recordRollbackError(context.Canceled)
+
+	select {
+	case record := <-logRecords:
+		if record.Level != slog.LevelWarn {
+			t.Fatalf("rollback log level = %s, want WARN", record.Level)
+		}
+		if record.Message != "sqlite: transaction rollback returned a context error" {
+			t.Fatalf("rollback log message = %q", record.Message)
+		}
+		var loggedErr error
+		var hasErrorAttr bool
+		record.Attrs(func(attr slog.Attr) bool {
+			if attr.Key == "err" {
+				loggedErr, hasErrorAttr = attr.Value.Any().(error)
+			}
+			return true
+		})
+		if !hasErrorAttr || !errors.Is(loggedErr, context.Canceled) {
+			t.Fatalf("logged rollback error = %v, want context.Canceled", loggedErr)
+		}
+	default:
+		t.Fatal("bare context rollback error was not logged")
+	}
+
+	db.lifecycleMu.Lock()
+	defer db.lifecycleMu.Unlock()
+	if db.lifecycleErr != nil {
+		t.Fatalf("expected context rollback error was recorded as lifecycle failure: %v", db.lifecycleErr)
+	}
+}
+
 func TestGroupedTxRollbackReturnsWhenCancellationFinishesCaller(t *testing.T) {
 	group := &groupedWrite{done: make(chan struct{})}
 	defer close(group.done)

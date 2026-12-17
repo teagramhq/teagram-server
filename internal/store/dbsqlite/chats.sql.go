@@ -1230,10 +1230,10 @@ func (q *Queries) MarkChatRemovalEventsDeliveredForAuthKey(ctx context.Context, 
 		if err := txQueries.db.QueryRowContext(writeCtx, hasUnacknowledgedDuplicateChatRemovalDelivery,
 			arg.ChatIds, arg.OwnerID, arg.AuthKeyID,
 		).Scan(&writesTwice); err != nil {
-			return chatRemovalDeliveryDuplicateError(err)
+			return chatRemovalDeliveryDuplicateError(err, arg.OwnerID, arg.AuthKeyID)
 		}
 		if writesTwice != 0 {
-			return chatRemovalDeliveryDuplicateError(nil)
+			return chatRemovalDeliveryDuplicateError(nil, arg.OwnerID, arg.AuthKeyID)
 		}
 		_, err := txQueries.db.ExecContext(writeCtx, markChatRemovalEventsDeliveredForAuthKey,
 			arg.OwnerID, arg.AuthKeyID, arg.ChatIds,

@@ -359,13 +359,14 @@ func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessag
 	}
 	rows := make([][]any, len(arg.OwnerIds))
 	for i, ownerID := range arg.OwnerIds {
-		rows[i] = []any{
-			ownerID, sqliteGeneratedArrayValue(arg.LocalIds, i), sqliteGeneratedArrayValue(arg.PeerIds, i),
-			sqliteGeneratedArrayValue(arg.Texts, i), sqliteGeneratedArrayValue(arg.Outs, i),
-			sqliteGeneratedArrayValue(arg.RandomIds, i), sqliteGeneratedArrayValue(arg.PeerLocalIds, i),
-			sqliteGeneratedArrayValue(arg.FanoutIds, i), sqliteGeneratedArrayValue(arg.FileIds, i),
-			sqliteGeneratedArrayValue(arg.Entities, i),
+		arrayValues, err := sqliteGeneratedArrayValues(i,
+			arg.LocalIds, arg.PeerIds, arg.Texts, arg.Outs, arg.RandomIds,
+			arg.PeerLocalIds, arg.FanoutIds, arg.FileIds, arg.Entities,
+		)
+		if err != nil {
+			return err
 		}
+		rows[i] = append([]any{ownerID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
 	if err != nil {
@@ -434,10 +435,11 @@ func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChan
 	}
 	rows := make([][]any, len(arg.LocalIds))
 	for i, localID := range arg.LocalIds {
-		rows[i] = []any{
-			localID, sqliteGeneratedArrayValue(arg.Texts, i), sqliteGeneratedArrayValue(arg.RandomIds, i),
-			sqliteGeneratedArrayValue(arg.FileIds, i), sqliteGeneratedArrayValue(arg.Entities, i),
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.Texts, arg.RandomIds, arg.FileIds, arg.Entities)
+		if err != nil {
+			return err
 		}
+		rows[i] = append([]any{localID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
 	if err != nil {
@@ -481,7 +483,11 @@ func (q *Queries) InsertChannelNewMessageEvents(ctx context.Context, arg InsertC
 	}
 	rows := make([][]any, len(arg.Pts))
 	for i, pts := range arg.Pts {
-		rows[i] = []any{pts, sqliteGeneratedArrayValue(arg.LocalIds, i)}
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.LocalIds)
+		if err != nil {
+			return err
+		}
+		rows[i] = append([]any{pts}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
 	if err != nil {
@@ -526,7 +532,11 @@ func (q *Queries) InsertNewMessageEvents(ctx context.Context, arg InsertNewMessa
 	}
 	rows := make([][]any, len(arg.OwnerIds))
 	for i, ownerID := range arg.OwnerIds {
-		rows[i] = []any{ownerID, sqliteGeneratedArrayValue(arg.Pts, i), sqliteGeneratedArrayValue(arg.LocalIds, i)}
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.Pts, arg.LocalIds)
+		if err != nil {
+			return err
+		}
+		rows[i] = append([]any{ownerID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
 	if err != nil {
@@ -735,10 +745,11 @@ func (q *Queries) UpsertDialogs(ctx context.Context, arg UpsertDialogsParams) er
 	}
 	rows := make([][]any, len(arg.OwnerIds))
 	for i, ownerID := range arg.OwnerIds {
-		rows[i] = []any{
-			ownerID, sqliteGeneratedArrayValue(arg.PeerIds, i), sqliteGeneratedArrayValue(arg.TopMessages, i),
-			sqliteGeneratedArrayValue(arg.UnreadCounts, i),
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.PeerIds, arg.TopMessages, arg.UnreadCounts)
+		if err != nil {
+			return err
 		}
+		rows[i] = append([]any{ownerID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
 	if err != nil {

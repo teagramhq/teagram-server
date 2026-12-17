@@ -80,6 +80,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 
 	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
@@ -146,11 +147,11 @@ func hasDuplicateMessageWriteID(values []int64) bool {
 	return false
 }
 
-func chatRemovalDeliveryDuplicateError(err error) error {
+func chatRemovalDeliveryDuplicateError(err error, ownerID, authKeyID int64) error {
 	if err != nil {
-		return fmt.Errorf("check duplicate chat removal delivery: %w", err)
+		return fmt.Errorf("check duplicate chat removal delivery for owner_id=%d auth_key_id=%d: %w", ownerID, authKeyID, err)
 	}
-	return errors.New("sqlite: duplicate chat id in MarkChatRemovalEventsDeliveredForAuthKey")
+	return fmt.Errorf("sqlite: duplicate chat id in MarkChatRemovalEventsDeliveredForAuthKey for owner_id=%d auth_key_id=%d", ownerID, authKeyID)
 }
 
 func encodeSQLiteGeneratedRows(rows [][]any) (string, error) {
@@ -161,11 +162,27 @@ func encodeSQLiteGeneratedRows(rows [][]any) (string, error) {
 	return string(encoded), nil
 }
 
-func sqliteGeneratedArrayValue[T any](values []T, index int) any {
-	if index >= len(values) {
-		return nil
+func sqliteGeneratedArrayValue(values any, index int) (any, error) {
+	array := reflect.ValueOf(values)
+	if !array.IsValid() || array.Kind() != reflect.Slice {
+		return nil, fmt.Errorf("sqlite: generated array value is not a slice")
 	}
-	return values[index]
+	if index < 0 || index >= array.Len() {
+		return nil, fmt.Errorf("sqlite: generated array index %d out of range (length %d)", index, array.Len())
+	}
+	return array.Index(index).Interface(), nil
+}
+
+func sqliteGeneratedArrayValues(index int, arrays ...any) ([]any, error) {
+	values := make([]any, len(arrays))
+	for i, array := range arrays {
+		value, err := sqliteGeneratedArrayValue(array, index)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: generated row array %d: %w", i, err)
+		}
+		values[i] = value
+	}
+	return values, nil
 }
 
 const acknowledgeChatRemovalEventsForStateUpdate = "UPDATE chat_removal_client_state\n" +
@@ -259,6 +276,20 @@ func (q *Queries) withWriteTx(ctx context.Context, fn func(context.Context, *Que
 }
 `
 
+const sqliteMessageWritesTestSource = `package dbsqlite
+
+import "testing"
+
+func TestSQLiteGeneratedArrayValueValidatesIndex(t *testing.T) {
+	if got, err := sqliteGeneratedArrayValue([]string{"present"}, 0); err != nil || got != "present" {
+		t.Fatalf("in-range value = (%v, %v), want (present, nil)", got, err)
+	}
+	if got, err := sqliteGeneratedArrayValue([]string{"present"}, 1); err == nil || got != nil {
+		t.Fatalf("out-of-range value = (%v, %v), want (nil, error)", got, err)
+	}
+}
+`
+
 var sqliteCustomQueryBodies = map[string]string{
 	"InsertAlbumMessages": `
 	if err := ValidateMessageWriteArrayLengths("InsertAlbumMessages",
@@ -277,13 +308,14 @@ var sqliteCustomQueryBodies = map[string]string{
 	}
 	rows := make([][]any, len(arg.OwnerIds))
 	for i, ownerID := range arg.OwnerIds {
-		rows[i] = []any{
-			ownerID, sqliteGeneratedArrayValue(arg.LocalIds, i), sqliteGeneratedArrayValue(arg.PeerIds, i),
-			sqliteGeneratedArrayValue(arg.Texts, i), sqliteGeneratedArrayValue(arg.Outs, i),
-			sqliteGeneratedArrayValue(arg.RandomIds, i), sqliteGeneratedArrayValue(arg.PeerLocalIds, i),
-			sqliteGeneratedArrayValue(arg.FanoutIds, i), sqliteGeneratedArrayValue(arg.FileIds, i),
-			sqliteGeneratedArrayValue(arg.Entities, i),
+		arrayValues, err := sqliteGeneratedArrayValues(i,
+			arg.LocalIds, arg.PeerIds, arg.Texts, arg.Outs, arg.RandomIds,
+			arg.PeerLocalIds, arg.FanoutIds, arg.FileIds, arg.Entities,
+		)
+		if err != nil {
+			return err
 		}
+		rows[i] = append([]any{ownerID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
 	if err != nil {
@@ -306,10 +338,11 @@ var sqliteCustomQueryBodies = map[string]string{
 	}
 	rows := make([][]any, len(arg.LocalIds))
 	for i, localID := range arg.LocalIds {
-		rows[i] = []any{
-			localID, sqliteGeneratedArrayValue(arg.Texts, i), sqliteGeneratedArrayValue(arg.RandomIds, i),
-			sqliteGeneratedArrayValue(arg.FileIds, i), sqliteGeneratedArrayValue(arg.Entities, i),
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.Texts, arg.RandomIds, arg.FileIds, arg.Entities)
+		if err != nil {
+			return err
 		}
+		rows[i] = append([]any{localID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
 	if err != nil {
@@ -330,7 +363,11 @@ var sqliteCustomQueryBodies = map[string]string{
 	}
 	rows := make([][]any, len(arg.OwnerIds))
 	for i, ownerID := range arg.OwnerIds {
-		rows[i] = []any{ownerID, sqliteGeneratedArrayValue(arg.Pts, i), sqliteGeneratedArrayValue(arg.LocalIds, i)}
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.Pts, arg.LocalIds)
+		if err != nil {
+			return err
+		}
+		rows[i] = append([]any{ownerID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
 	if err != nil {
@@ -348,7 +385,11 @@ var sqliteCustomQueryBodies = map[string]string{
 	}
 	rows := make([][]any, len(arg.Pts))
 	for i, pts := range arg.Pts {
-		rows[i] = []any{pts, sqliteGeneratedArrayValue(arg.LocalIds, i)}
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.LocalIds)
+		if err != nil {
+			return err
+		}
+		rows[i] = append([]any{pts}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
 	if err != nil {
@@ -373,10 +414,11 @@ var sqliteCustomQueryBodies = map[string]string{
 	}
 	rows := make([][]any, len(arg.OwnerIds))
 	for i, ownerID := range arg.OwnerIds {
-		rows[i] = []any{
-			ownerID, sqliteGeneratedArrayValue(arg.PeerIds, i), sqliteGeneratedArrayValue(arg.TopMessages, i),
-			sqliteGeneratedArrayValue(arg.UnreadCounts, i),
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.PeerIds, arg.TopMessages, arg.UnreadCounts)
+		if err != nil {
+			return err
 		}
+		rows[i] = append([]any{ownerID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
 	if err != nil {
@@ -395,10 +437,10 @@ var sqliteCustomQueryBodies = map[string]string{
 		if err := txQueries.db.QueryRowContext(writeCtx, hasUnacknowledgedDuplicateChatRemovalDelivery,
 			arg.ChatIds, arg.OwnerID, arg.AuthKeyID,
 		).Scan(&writesTwice); err != nil {
-			return chatRemovalDeliveryDuplicateError(err)
+			return chatRemovalDeliveryDuplicateError(err, arg.OwnerID, arg.AuthKeyID)
 		}
 		if writesTwice != 0 {
-			return chatRemovalDeliveryDuplicateError(nil)
+			return chatRemovalDeliveryDuplicateError(nil, arg.OwnerID, arg.AuthKeyID)
 		}
 		_, err := txQueries.db.ExecContext(writeCtx, markChatRemovalEventsDeliveredForAuthKey,
 			arg.OwnerID, arg.AuthKeyID, arg.ChatIds,
@@ -492,6 +534,9 @@ func writeSQLitePackageFromPostgres(dbDir, outputDir string, prepared preparedQu
 	}
 	if err := os.WriteFile(filepath.Join(outputDir, "message_writes.go"), []byte(sqliteMessageWritesSource), 0o644); err != nil { // #nosec G306 -- Generated SQLite source stays readable in the repository.
 		return fmt.Errorf("write generated SQLite bulk message queries: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(outputDir, "message_writes_test.go"), []byte(sqliteMessageWritesTestSource), 0o644); err != nil { // #nosec G306 -- Generated SQLite test source stays readable in the repository.
+		return fmt.Errorf("write generated SQLite bulk message tests: %w", err)
 	}
 	return nil
 }

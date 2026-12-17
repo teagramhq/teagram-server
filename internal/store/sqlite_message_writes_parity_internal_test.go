@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1529,10 +1530,19 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	}); err == nil {
 		t.Fatal("Postgres accepted duplicate delivery for an unacknowledged removal event")
 	}
-	if err := sqliteGenerated.MarkChatRemovalEventsDeliveredForAuthKey(ctx, dbsqlite.MarkChatRemovalEventsDeliveredForAuthKeyParams{
+	sqliteDuplicateDeliveryErr := sqliteGenerated.MarkChatRemovalEventsDeliveredForAuthKey(ctx, dbsqlite.MarkChatRemovalEventsDeliveredForAuthKeyParams{
 		OwnerID: sqliteFixture.member.ID, AuthKeyID: authKeyID, ChatIds: duplicatePendingDelivery,
-	}); err == nil {
+	})
+	if sqliteDuplicateDeliveryErr == nil {
 		t.Fatal("SQLite accepted duplicate delivery for an unacknowledged removal event")
+	}
+	for _, identity := range []string{
+		fmt.Sprintf("owner_id=%d", sqliteFixture.member.ID),
+		fmt.Sprintf("auth_key_id=%d", authKeyID),
+	} {
+		if !strings.Contains(sqliteDuplicateDeliveryErr.Error(), identity) {
+			t.Errorf("SQLite duplicate delivery error %q does not identify %s", sqliteDuplicateDeliveryErr, identity)
+		}
 	}
 	if got := readRemovalTimestamps(postgres, postgresFixture); !reflect.DeepEqual(got, postgresPendingTimestampsBefore) {
 		t.Fatalf("rejected duplicate Postgres delivery changed timestamps: before=%v after=%v", postgresPendingTimestampsBefore, got)
