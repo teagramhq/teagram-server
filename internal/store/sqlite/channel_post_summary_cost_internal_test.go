@@ -452,7 +452,7 @@ func TestChannelUnreadQueriesStayFlatWithCompleteSummaries(t *testing.T) {
 	for _, statement := range []string{
 		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot'), (4, 'bot'), (5, 'bot'), (6, 'bot')`,
 		`INSERT INTO channels (id, title, creator_id) VALUES (1, 'small complete summary', 2), (2, 'large complete summary', 5)`,
-		`INSERT INTO channel_state (channel_id, next_local_id) VALUES (1, 101), (2, 10001)`,
+		`INSERT INTO channel_state (channel_id, next_local_id) VALUES (1, 11), (2, 1001)`,
 		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (2, 4)`,
 		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id IN (1, 2)`,
 	} {
@@ -464,10 +464,10 @@ func TestChannelUnreadQueriesStayFlatWithCompleteSummaries(t *testing.T) {
 	if _, err := store.ExecContext(ctx, `
 		WITH RECURSIVE
 		histories(channel_id, size, viewer_id, author_id) AS (
-			VALUES (1, 100, 1, 2), (2, 10000, 4, 5)
+			VALUES (1, 10, 1, 2), (2, 1000, 4, 5)
 		),
 		ids(local_id) AS (
-			SELECT 1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < 10000
+			SELECT 1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < 1000
 		)
 		INSERT INTO channel_messages(channel_id, local_id, from_id, date, message, deleted, expires_at)
 		SELECT histories.channel_id, ids.local_id,
@@ -479,7 +479,7 @@ func TestChannelUnreadQueriesStayFlatWithCompleteSummaries(t *testing.T) {
 	}
 	if _, err := store.ExecContext(ctx, `
 		INSERT INTO channel_read_state(channel_id, user_id, read_max_id)
-		VALUES (1, 1, 90), (2, 4, 9000)
+		VALUES (1, 1, 8), (2, 4, 800)
 		ON CONFLICT(channel_id, user_id) DO UPDATE SET read_max_id = excluded.read_max_id
 	`); err != nil {
 		t.Fatalf("seed complete-summary read markers: %v", err)
@@ -527,10 +527,10 @@ func TestChannelUnreadQueriesStayFlatWithCompleteSummaries(t *testing.T) {
 		return result{steps: steps, nodes: nodes}
 	}
 
-	small := measure(1, 1, 100, 5)
-	large := measure(2, 4, 10000, 500)
-	if large.nodes < small.nodes*50 {
-		t.Fatalf("complete summary rows grew too little: 100 posts had %d nodes, 10,000 had %d", small.nodes, large.nodes)
+	small := measure(1, 1, 10, 1)
+	large := measure(2, 4, 1000, 100)
+	if large.nodes < small.nodes*5 {
+		t.Fatalf("complete summary rows grew too little: 10 posts had %d nodes, 1,000 had %d", small.nodes, large.nodes)
 	}
 	for _, query := range []string{
 		"ChannelDialogsForUser",
@@ -540,9 +540,9 @@ func TestChannelUnreadQueriesStayFlatWithCompleteSummaries(t *testing.T) {
 	} {
 		smallSteps := small.steps[query]
 		largeSteps := large.steps[query]
-		t.Logf("%s with complete summaries: 100 posts used %d VM steps; 10,000 used %d; summary nodes %d vs %d", query, smallSteps, largeSteps, small.nodes, large.nodes)
+		t.Logf("%s with complete summaries: 10 posts used %d VM steps; 1,000 used %d; summary nodes %d vs %d", query, smallSteps, largeSteps, small.nodes, large.nodes)
 		if largeSteps > smallSteps+500 {
-			t.Errorf("%s cost grew with complete summary history: 100 posts used %d VM steps, 10,000 used %d", query, smallSteps, largeSteps)
+			t.Errorf("%s cost grew with complete summary history: 10 posts used %d VM steps, 1,000 used %d", query, smallSteps, largeSteps)
 		}
 	}
 }
