@@ -679,7 +679,7 @@ func measureTTLDialogCosts(t *testing.T) {
 		}
 	})
 	for _, statement := range []string{
-		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot'), (4, 'bot'), (5, 'bot'), (6, 'bot'), (7, 'bot'), (8, 'bot'), (9, 'bot'), (10, 'bot'), (11, 'bot'), (12, 'bot'), (13, 'bot'), (14, 'bot')`,
+		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot'), (4, 'bot'), (5, 'bot'), (6, 'bot'), (7, 'bot'), (8, 'bot'), (9, 'bot'), (10, 'bot'), (11, 'bot'), (12, 'bot'), (13, 'bot'), (14, 'bot'), (15, 'bot'), (16, 'bot'), (17, 'bot'), (18, 'bot')`,
 		`INSERT INTO channels (id, title, creator_id, ttl_period) VALUES
 			(1, 'small live TTL history', 1, 86400), (2, 'large live TTL history', 1, 86400),
 			(3, 'small expired TTL suffix', 1, 86400), (4, 'large expired TTL suffix', 1, 86400),
@@ -692,10 +692,15 @@ func measureTTLDialogCosts(t *testing.T) {
 			(11, 'small no-live TTL history before TTL rebuild', 1, 86400),
 			(12, 'large no-live TTL history before TTL rebuild', 1, 86400),
 			(13, 'small live TTL history below availability floor', 1, 86400),
-			(14, 'large live TTL history below availability floor', 1, 86400)`,
-		`INSERT INTO channel_state (channel_id) VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14)`,
-		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11), (12, 12), (13, 13), (14, 14)`,
-		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id BETWEEN 1 AND 14`,
+			(14, 'large live TTL history below availability floor', 1, 86400),
+			(15, 'small live TTL post below floor with expired suffix', 1, 86400),
+			(16, 'large live TTL post below floor with expired suffix', 1, 86400),
+			(17, 'small live TTL post above floor with expired suffix', 1, 86400),
+			(18, 'large live TTL post above floor with expired suffix', 1, 86400)`,
+		`INSERT INTO channel_state (channel_id) VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14), (15), (16), (17), (18)`,
+		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11), (12, 12), (13, 13), (14, 14), (15, 15), (16, 16), (17, 17), (18, 18)`,
+		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id BETWEEN 1 AND 18`,
+		`UPDATE channel_post_dialog_ttl_state SET ready = 0 WHERE channel_id BETWEEN 1 AND 18`,
 	} {
 		if _, err := store.ExecContext(ctx, statement); err != nil {
 			t.Fatalf("seed SQLite TTL cost fixture: %v", err)
@@ -707,12 +712,14 @@ func measureTTLDialogCosts(t *testing.T) {
 	}
 
 	type history struct {
-		channelID   int64
-		userID      int64
-		liveRows    int64
-		expiredRows int64
-		floor       int64
-		wantTop     int64
+		channelID      int64
+		userID         int64
+		liveStartID    int64
+		liveRows       int64
+		expiredStartID int64
+		expiredRows    int64
+		floor          int64
+		wantTop        int64
 	}
 	histories := []history{
 		// Keep the newest row expired, with live TTL rows below it.
@@ -742,32 +749,47 @@ func measureTTLDialogCosts(t *testing.T) {
 		// check walk every expiry-index entry.
 		{channelID: 13, userID: 13, liveRows: 100, floor: 100},
 		{channelID: 14, userID: 14, liveRows: 10_000, floor: 10_000},
+		// Ready dialog prefixes stay independent while expiring summaries remain pending.
+		{channelID: 15, userID: 15, liveStartID: 2, liveRows: 1, expiredStartID: 4, expiredRows: 100, floor: 3},
+		{channelID: 16, userID: 16, liveStartID: 2, liveRows: 1, expiredStartID: 4, expiredRows: 10_000, floor: 3},
+		{channelID: 17, userID: 17, liveStartID: 4, liveRows: 1, expiredStartID: 5, expiredRows: 100, floor: 3, wantTop: 4},
+		{channelID: 18, userID: 18, liveStartID: 4, liveRows: 1, expiredStartID: 5, expiredRows: 10_000, floor: 3, wantTop: 4},
 	}
 	for _, history := range histories {
+		liveStartID := history.liveStartID
+		if liveStartID == 0 {
+			liveStartID = 1
+		}
+		lastLiveID := int64(0)
 		if history.liveRows > 0 {
+			lastLiveID = liveStartID + history.liveRows - 1
 			// A shared live expiry keeps the synthetic prefix table compact; mutation tests cover multiple expiry values.
 			_, err := store.ExecContext(ctx, `
 				WITH RECURSIVE ids(local_id) AS (
-					SELECT 1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < ?1
+					SELECT ?1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < ?1 + ?2 - 1
 				)
 				INSERT INTO channel_messages(channel_id, local_id, from_id, date, ttl_period, message, deleted, expires_at)
-			SELECT ?2, local_id, ?3, 4102444800000000 - 86400000000, 86400, 'summary cost post',
+			SELECT ?3, local_id, ?4, 4102444800000000 - 86400000000, 86400, 'summary cost post',
 			       0, 4102444800000000
 				FROM ids
-			`, history.liveRows, history.channelID, history.userID)
+			`, liveStartID, history.liveRows, history.channelID, history.userID)
 			if err != nil {
 				t.Fatalf("seed %d unexpired TTL posts in channel %d: %v", history.liveRows, history.channelID, err)
 			}
 		}
+		expiredStartID := history.expiredStartID
+		if expiredStartID == 0 {
+			expiredStartID = lastLiveID + 1
+		}
 		if history.expiredRows > 0 {
 			_, err := store.ExecContext(ctx, `
 				WITH RECURSIVE ids(local_id) AS (
-					SELECT ?1 + 1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < ?2
+					SELECT ?1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < ?1 + ?2 - 1
 				)
 				INSERT INTO channel_messages(channel_id, local_id, from_id, date, ttl_period, message, deleted, expires_at)
 				SELECT ?3, local_id, ?4, 4102444800000000 - 86400000000 - local_id, 86400, 'expired TTL post', 0, -1
 				FROM ids
-			`, history.liveRows, history.liveRows+history.expiredRows, history.channelID, history.userID)
+			`, expiredStartID, history.expiredRows, history.channelID, history.userID)
 			if err != nil {
 				t.Fatalf("seed %d expired TTL posts in channel %d: %v", history.expiredRows, history.channelID, err)
 			}
@@ -777,16 +799,19 @@ func measureTTLDialogCosts(t *testing.T) {
 				t.Fatalf("set availability floor %d for channel %d: %v", history.floor, history.channelID, err)
 			}
 		}
-		lastLocalID := history.liveRows + history.expiredRows
+		lastLocalID := lastLiveID
+		if history.expiredRows > 0 {
+			lastLocalID = max(lastLocalID, expiredStartID+history.expiredRows-1)
+		}
 		if _, err := store.ExecContext(ctx, `UPDATE channel_state SET next_local_id = ?1 WHERE channel_id = ?2`, lastLocalID+1, history.channelID); err != nil {
 			t.Fatalf("advance TTL channel %d allocator: %v", history.channelID, err)
 		}
 		var liveTTLRows, expiredTTLRows int64
 		if err := store.reader.QueryRowContext(ctx, `
 			SELECT count(*) FROM channel_messages
-			WHERE channel_id = ?1 AND local_id <= ?2 AND deleted = 0
+			WHERE channel_id = ?1 AND local_id >= ?2 AND local_id < ?3 AND deleted = 0
 			  AND ttl_period = 86400 AND expires_at > sqlite_now_unix_micros()
-		`, history.channelID, history.liveRows).Scan(&liveTTLRows); err != nil {
+		`, history.channelID, liveStartID, liveStartID+history.liveRows).Scan(&liveTTLRows); err != nil {
 			t.Fatalf("check %d unexpired TTL posts in channel %d: %v", history.liveRows, history.channelID, err)
 		}
 		if liveTTLRows != history.liveRows {
@@ -794,9 +819,9 @@ func measureTTLDialogCosts(t *testing.T) {
 		}
 		if err := store.reader.QueryRowContext(ctx, `
 			SELECT count(*) FROM channel_messages
-			WHERE channel_id = ?1 AND local_id > ?2 AND deleted = 0
+			WHERE channel_id = ?1 AND local_id >= ?2 AND local_id < ?3 AND deleted = 0
 			  AND ttl_period = 86400 AND expires_at <= sqlite_now_unix_micros()
-		`, history.channelID, history.liveRows).Scan(&expiredTTLRows); err != nil {
+		`, history.channelID, expiredStartID, expiredStartID+history.expiredRows).Scan(&expiredTTLRows); err != nil {
 			t.Fatalf("count expired TTL suffix in channel %d: %v", history.channelID, err)
 		}
 		if expiredTTLRows != history.expiredRows {
@@ -815,45 +840,67 @@ func measureTTLDialogCosts(t *testing.T) {
 	if _, err := store.ExecContext(ctx, `
 		INSERT INTO channel_post_dialog_ttl_expiries(channel_id, depth, prefix, expires_at, post_count)
 		WITH RECURSIVE
-		histories(channel_id, live_rows) AS (
-			VALUES (1, 100), (2, 10000), (3, 1), (4, 1), (5, 100), (6, 10000)
+		histories(channel_id, first_local_id, live_rows) AS (
+			VALUES (1, 1, 100), (2, 1, 10000), (3, 1, 1), (4, 1, 1),
+			       (5, 1, 100), (6, 1, 10000), (15, 2, 1), (16, 2, 1),
+			       (17, 4, 1), (18, 4, 1)
 		),
 		depths(depth) AS (
 			SELECT 0 UNION ALL SELECT depth + 1 FROM depths WHERE depth < 62
 		),
-		prefixes(channel_id, live_rows, depth, prefix, max_prefix) AS (
-			SELECT histories.channel_id, histories.live_rows, depths.depth,
-			       1 >> (63 - depths.depth), histories.live_rows >> (63 - depths.depth)
+		prefixes(channel_id, first_local_id, live_rows, depth, prefix, max_prefix) AS (
+			SELECT histories.channel_id, histories.first_local_id, histories.live_rows, depths.depth,
+			       histories.first_local_id >> (63 - depths.depth),
+			       (histories.first_local_id + histories.live_rows - 1) >> (63 - depths.depth)
 			FROM histories CROSS JOIN depths
 			UNION ALL
-			SELECT channel_id, live_rows, depth, prefix + 1, max_prefix
+			SELECT channel_id, first_local_id, live_rows, depth, prefix + 1, max_prefix
 			FROM prefixes WHERE prefix < max_prefix
 		)
 		SELECT channel_id, depth, prefix, 4102444800000000,
-		       CASE WHEN max_prefix = 0 THEN live_rows
-		            ELSE min(live_rows + 1, (prefix + 1) << (63 - depth))
-		               - max(1, prefix << (63 - depth))
-		       END
-		FROM prefixes WHERE 1
+		       CASE WHEN depth = 0 THEN live_rows
+		            ELSE min(first_local_id + live_rows, (prefix + 1) << (63 - depth))
+	                   - max(first_local_id, prefix << (63 - depth))
+	       END
+		FROM prefixes
+		WHERE 1
 		ON CONFLICT(channel_id, depth, prefix, expires_at)
 		DO UPDATE SET post_count = excluded.post_count
 	`); err != nil {
-		t.Fatalf("build TTL dialog expiry prefixes for cost fixtures: %v", err)
+		t.Fatalf("seed live TTL dialog expiry prefixes for cost fixtures: %v", err)
+	}
+	if _, err := store.ExecContext(ctx, `DROP TRIGGER channel_post_dialog_ttl_expiries_after_ready`); err != nil {
+		t.Fatalf("skip full TTL prefix rebuild in the cost fixture: %v", err)
 	}
 	if _, err := store.ExecContext(ctx, `DROP TRIGGER channel_post_summary_rebuild_after_ready`); err != nil {
 		t.Fatalf("disable summary rebuild in TTL cost fixture: %v", err)
 	}
 	if _, err := store.ExecContext(ctx, `
 		UPDATE channel_post_summary_state SET ready = 1
-		WHERE channel_id BETWEEN 1 AND 6 OR channel_id BETWEEN 9 AND 14
+		WHERE channel_id BETWEEN 1 AND 6 OR channel_id BETWEEN 9 AND 18
 	`); err != nil {
 		t.Fatalf("mark ready TTL dialog summaries ready: %v", err)
 	}
-	if _, err := store.ExecContext(ctx, `UPDATE channel_post_dialog_ttl_state SET ready = 1 WHERE channel_id BETWEEN 1 AND 6`); err != nil {
+	if _, err := store.ExecContext(ctx, `UPDATE channel_post_dialog_ttl_state SET ready = 1 WHERE channel_id BETWEEN 1 AND 6 OR channel_id BETWEEN 15 AND 18`); err != nil {
 		t.Fatalf("mark TTL dialog expiry prefixes ready: %v", err)
 	}
 	for _, history := range histories {
-		readMaxID := history.liveRows + history.expiredRows
+		liveStartID := history.liveStartID
+		if liveStartID == 0 {
+			liveStartID = 1
+		}
+		lastLocalID := int64(0)
+		if history.liveRows > 0 {
+			lastLocalID = liveStartID + history.liveRows - 1
+		}
+		expiredStartID := history.expiredStartID
+		if expiredStartID == 0 {
+			expiredStartID = lastLocalID + 1
+		}
+		if history.expiredRows > 0 {
+			lastLocalID = max(lastLocalID, expiredStartID+history.expiredRows-1)
+		}
+		readMaxID := lastLocalID
 		if _, err := store.ExecContext(ctx, `UPDATE channel_read_state SET read_max_id = ?1 WHERE channel_id = ?2 AND user_id = ?3`, readMaxID, history.channelID, history.userID); err != nil {
 			t.Fatalf("mark TTL channel %d posts read: %v", history.channelID, err)
 		}
@@ -886,6 +933,8 @@ func measureTTLDialogCosts(t *testing.T) {
 		{name: "ready summaries with an unready TTL prefix index", small: histories[8], large: histories[9]},
 		{name: "no live TTL rows with an unready TTL prefix index", small: histories[10], large: histories[11]},
 		{name: "live TTL rows below availability floor with an unready TTL prefix index", small: histories[12], large: histories[13]},
+		{name: "one live TTL post below floor with an independent ready prefix", small: histories[14], large: histories[15]},
+		{name: "one live TTL post above floor with an independent ready prefix", small: histories[16], large: histories[17]},
 	} {
 		smallSteps := measure(scenario.small)
 		largeSteps := measure(scenario.large)
@@ -896,7 +945,7 @@ func measureTTLDialogCosts(t *testing.T) {
 			}
 		}
 	}
-	for _, history := range histories[8:] {
+	for _, history := range histories[8:14] {
 		var summaryReady, ttlReady bool
 		if err := store.reader.QueryRowContext(ctx, `
 			SELECT summary.ready, dialog_ttl.ready
@@ -908,6 +957,20 @@ func measureTTLDialogCosts(t *testing.T) {
 		}
 		if !summaryReady || ttlReady {
 			t.Fatalf("channel %d summary readiness = %v, TTL prefix readiness = %v; want ready summary and unready TTL prefixes", history.channelID, summaryReady, ttlReady)
+		}
+	}
+	for _, history := range histories[14:] {
+		var summaryReady, expiringReady, ttlReady bool
+		if err := store.reader.QueryRowContext(ctx, `
+			SELECT summary.ready, summary.expiring_ready, dialog_ttl.ready
+			FROM channel_post_summary_state AS summary
+			JOIN channel_post_dialog_ttl_state AS dialog_ttl USING (channel_id)
+			WHERE channel_id = ?1
+		`, history.channelID).Scan(&summaryReady, &expiringReady, &ttlReady); err != nil {
+			t.Fatalf("read independent readiness for channel %d: %v", history.channelID, err)
+		}
+		if !summaryReady || expiringReady || !ttlReady {
+			t.Fatalf("channel %d summary ready = %v, expiring ready = %v, dialog TTL ready = %v; want true, false, true", history.channelID, summaryReady, expiringReady, ttlReady)
 		}
 	}
 

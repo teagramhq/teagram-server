@@ -19,8 +19,8 @@ CREATE TABLE channel_post_dialog_ttl_expiries (
 ) WITHOUT ROWID;
 
 -- Existing channels need the normal bounded per-channel initializer to build
--- these derived rows. Keep their dialog lookups on the correct fallback until
--- that rebuild runs, and schedule the expiring-summary initializer again.
+-- these derived rows. The initializer commits preview readiness separately
+-- from expiring-summary readiness, and this migration schedules that work.
 INSERT INTO channel_post_dialog_ttl_state(channel_id, ready)
 SELECT channel_id, 0 FROM channel_post_summary_state;
 
@@ -32,28 +32,14 @@ CREATE TRIGGER channel_post_dialog_ttl_state_after_insert
 AFTER INSERT ON channel_post_summary_state
 BEGIN
     INSERT INTO channel_post_dialog_ttl_state(channel_id, ready)
-    VALUES (NEW.channel_id, NEW.ready = 1 AND NEW.expiring_ready = 1)
+    VALUES (NEW.channel_id, NEW.ready = 1)
     ON CONFLICT(channel_id) DO NOTHING;
 END;
 
-CREATE TRIGGER channel_post_dialog_ttl_state_after_not_ready
-AFTER UPDATE OF ready, expiring_ready ON channel_post_summary_state
-WHEN NEW.ready = 0 OR NEW.expiring_ready = 0
-BEGIN
-    UPDATE channel_post_dialog_ttl_state
-    SET ready = 0
-    WHERE channel_id = NEW.channel_id;
-END;
-
 CREATE TRIGGER channel_post_dialog_ttl_expiries_after_ready
-AFTER UPDATE OF ready, expiring_ready ON channel_post_summary_state
-WHEN NEW.ready = 1 AND NEW.expiring_ready = 1
- AND (OLD.ready = 0 OR OLD.expiring_ready = 0)
+AFTER UPDATE OF ready ON channel_post_dialog_ttl_state
+WHEN NEW.ready = 1 AND OLD.ready = 0
 BEGIN
-    INSERT INTO channel_post_dialog_ttl_state(channel_id, ready)
-    VALUES (NEW.channel_id, 0)
-    ON CONFLICT(channel_id) DO UPDATE SET ready = 0;
-
     DELETE FROM channel_post_dialog_ttl_expiries
     WHERE channel_id = NEW.channel_id;
 

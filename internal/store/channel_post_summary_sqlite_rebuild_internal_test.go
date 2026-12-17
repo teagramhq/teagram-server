@@ -184,3 +184,78 @@ func TestSQLiteInitializeChannelPostExpiringSummariesDistinguishesMissingChannel
 		t.Fatalf("missing channel expiring summary rebuild = %v, want missing-channel error", err)
 	}
 }
+
+func TestSQLiteExpiringSummaryRebuildInitializesDialogTTLPrefixesIndependently(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "dialog-ttl-prefix-rebuild.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	creator, err := s.CreateUser(ctx, "+15551250521")
+	if err != nil {
+		t.Fatalf("create channel creator: %v", err)
+	}
+	channel, err := s.CreateChannel(ctx, creator.ID, "dialog TTL prefix rebuild", "", true)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	if _, err = s.pool.Exec(ctx, `UPDATE channels SET ttl_period = 86400 WHERE id = $1`, channel.ID); err != nil {
+		t.Fatalf("enable channel TTL: %v", err)
+	}
+	message, _, _, err := s.PostChannelMessage(ctx, channel.ID, creator.ID, "live TTL post", 81021, nil, 0)
+	if err != nil {
+		t.Fatalf("post live TTL message: %v", err)
+	}
+	if _, err = s.pool.Exec(ctx, `UPDATE channel_post_summary_state SET expiring_ready = 0 WHERE channel_id = $1`, channel.ID); err != nil {
+		t.Fatalf("mark expiring summaries pending: %v", err)
+	}
+	if _, err = s.pool.Exec(ctx, `UPDATE channel_post_dialog_ttl_state SET ready = 0 WHERE channel_id = $1`, channel.ID); err != nil {
+		t.Fatalf("mark dialog TTL prefixes pending: %v", err)
+	}
+	if _, err = s.pool.Exec(ctx, `
+		CREATE TRIGGER fail_expiring_summary_rebuild
+		BEFORE UPDATE OF expiring_ready ON channel_post_summary_state
+		WHEN NEW.expiring_ready = 1
+		BEGIN
+			SELECT RAISE(ABORT, 'injected expiring summary rebuild failure');
+		END`); err != nil {
+		t.Fatalf("install expiring summary failure trigger: %v", err)
+	}
+
+	if _, remaining, err := s.InitializeChannelPostExpiringSummaries(ctx, 1); err == nil || remaining != 1 {
+		t.Fatalf("expiring summary rebuild = remaining %d, err %v; want one pending channel and injected error", remaining, err)
+	}
+	var expiringReady, dialogTTLReady bool
+	var prefixCount int64
+	if err = s.pool.QueryRow(ctx, `
+		SELECT summary.expiring_ready, dialog_ttl.ready,
+		       (SELECT count(*) FROM channel_post_dialog_ttl_expiries AS expiry
+		        WHERE expiry.channel_id = summary.channel_id)
+		FROM channel_post_summary_state AS summary
+		JOIN channel_post_dialog_ttl_state AS dialog_ttl USING (channel_id)
+		WHERE summary.channel_id = $1`, channel.ID).Scan(&expiringReady, &dialogTTLReady, &prefixCount); err != nil {
+		t.Fatalf("read independent summary and dialog-prefix readiness: %v", err)
+	}
+	if expiringReady || !dialogTTLReady || prefixCount == 0 {
+		t.Fatalf("after failed expiring rebuild: expiring ready %v, dialog TTL ready %v, prefixes %d; want false, true, nonzero", expiringReady, dialogTTLReady, prefixCount)
+	}
+
+	dialogs, err := s.ChannelDialogsForUser(ctx, creator.ID)
+	if err != nil || len(dialogs) != 1 || dialogs[0].Top == nil || dialogs[0].Top.LocalID != message.LocalID {
+		t.Fatalf("dialog after independent TTL-prefix rebuild = %+v, err %v; want live post %d", dialogs, err, message.LocalID)
+	}
+
+	if _, err = s.pool.Exec(ctx, `DROP TRIGGER fail_expiring_summary_rebuild`); err != nil {
+		t.Fatalf("remove injected expiring summary failure trigger: %v", err)
+	}
+	initialized, remaining, err := s.InitializeChannelPostExpiringSummaries(ctx, 1)
+	if err != nil || initialized != 1 || remaining != 0 {
+		t.Fatalf("retry expiring summary rebuild = initialized %d, remaining %d, err %v; want 1, 0, nil", initialized, remaining, err)
+	}
+}

@@ -187,6 +187,10 @@ func TestChannelDialogTTLIndexMigrationRebuildKeepsPreviewAndUnread(t *testing.T
 	}
 
 	assertDialog(readDialog())
+	if _, err := db.ExecContext(ctx, `UPDATE channel_post_dialog_ttl_state SET ready = 1 WHERE channel_id = 1`); err != nil {
+		t.Fatalf("initialize dialog TTL prefixes independently: %v", err)
+	}
+	assertDialog(readDialog())
 	initializeQuery := strings.ReplaceAll(initializeChannelPostExpiringSummariesMigrationSQL, "sqlc.arg(p_channel_id)", "?1")
 	var initialized bool
 	err = db.WriteQueryRowContext(ctx, initializeQuery, 1).Scan(&initialized)
@@ -198,6 +202,6 @@ func TestChannelDialogTTLIndexMigrationRebuildKeepsPreviewAndUnread(t *testing.T
 		t.Fatalf("read dialog TTL readiness after initialization: %v", err)
 	}
 	if !dialogTTLReady {
-		t.Fatal("dialog TTL index remains unready after expiring summary initialization")
+		t.Fatal("dialog TTL prefixes became unready after expiring summary initialization")
 	}
 }

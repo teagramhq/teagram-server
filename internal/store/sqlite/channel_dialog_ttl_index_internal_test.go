@@ -126,15 +126,16 @@ func TestChannelDialogTTLExpiryPrefixesTrackPostMutations(t *testing.T) {
 	if _, err := store.ExecContext(ctx, `UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id = 1`); err != nil {
 		t.Fatalf("mark summary state unready: %v", err)
 	}
-	assertReady(false)
+	assertReady(true)
 	if _, err := store.ExecContext(ctx, `
 		INSERT INTO channel_messages(channel_id, local_id, from_id, date, message, ttl_period, expires_at)
 		VALUES (1, 8, 1, 4102444800000008, 'inserted while unready', 86400, 4102444800000003)
 	`); err != nil {
-		t.Fatalf("insert while TTL index unready: %v", err)
+		t.Fatalf("insert while summary state is unready: %v", err)
 	}
+	assertMatchesSource()
 	if _, err := store.ExecContext(ctx, `UPDATE channel_post_summary_state SET ready = 1, expiring_ready = 1 WHERE channel_id = 1`); err != nil {
-		t.Fatalf("rebuild summary and dialog TTL indexes: %v", err)
+		t.Fatalf("rebuild summary indexes: %v", err)
 	}
 	assertReady(true)
 	assertMatchesSource()
