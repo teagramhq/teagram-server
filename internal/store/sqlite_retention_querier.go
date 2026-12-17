@@ -112,7 +112,13 @@ func (q *sqliteRetentionQuerier) InsertSavedGIF(ctx context.Context, arg db.Inse
 func (q *sqliteRetentionQuerier) insertSavedGIFAt(ctx context.Context, arg db.InsertSavedGIFParams, at *int64) (int64, error) {
 	var changed int64
 	err := q.withWriteTx(ctx, func(ctx context.Context, dbtx DBTX, _ *dbsqlite.Queries) error {
-		result, err := dbtx.Exec(ctx, sqliteInsertSavedGIFSQL, arg.OwnerID, arg.ID, arg.AccessHash, sqliteClockArgument(at))
+		transactionClock, err := sqliteTransactionClockArgument(dbtx, nil)
+		if err != nil {
+			return err
+		}
+		result, err := dbtx.Exec(ctx, sqliteInsertSavedGIFSQL,
+			arg.OwnerID, arg.ID, arg.AccessHash, sqliteClockArgument(at), transactionClock,
+		)
 		if err != nil {
 			return err
 		}

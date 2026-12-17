@@ -168,6 +168,82 @@ func TestInsertSavedGIFUsesStrictExpiryCutoffInBothDialects(t *testing.T) {
 	}
 }
 
+func TestInsertSavedGIFUsesTransactionStartForChannelBansInBothDialects(t *testing.T) {
+	ctx := context.Background()
+	s := openRetentionCutoffTestStore(t)
+	uploader, err := s.CreateUser(ctx, "+15550001309")
+	if err != nil {
+		t.Fatalf("create uploader: %v", err)
+	}
+	viewer, err := s.CreateUser(ctx, "+15550001310")
+	if err != nil {
+		t.Fatalf("create viewer: %v", err)
+	}
+	file, err := s.AllocateFile(ctx, uploader.ID, 17, "video/mp4", "channel-ban-cutoff.mp4", 1<<30)
+	if err != nil {
+		t.Fatalf("allocate file: %v", err)
+	}
+	if s.isSQLite() {
+		if _, err := s.pool.Exec(ctx, `UPDATE files SET subtype_rights = $1 WHERE id = $2`, `["send_gifs"]`, file.ID); err != nil {
+			t.Fatalf("set GIF rights: %v", err)
+		}
+	} else if _, err := s.pool.Exec(ctx, `UPDATE files SET subtype_rights = ARRAY['send_gifs']::text[] WHERE id = $1`, file.ID); err != nil {
+		t.Fatalf("set GIF rights: %v", err)
+	}
+	if err := s.MarkFileStored(ctx, file.ID); err != nil {
+		t.Fatalf("mark file stored: %v", err)
+	}
+	channelID, err := randomChannelID()
+	if err != nil {
+		t.Fatalf("allocate channel ID: %v", err)
+	}
+	for _, query := range []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{name: "channel", sql: `INSERT INTO channels (id, title, creator_id) VALUES ($1, 'saved GIF transaction clock', $2)`, args: []any{channelID, uploader.ID}},
+		{name: "channel state", sql: `INSERT INTO channel_state (channel_id) VALUES ($1)`, args: []any{channelID}},
+		{name: "viewer participant", sql: `INSERT INTO channel_participants (channel_id, user_id, role, join_pts, available_min_id) VALUES ($1, $2, 0, 0, 0)`, args: []any{channelID, viewer.ID}},
+		{name: "channel message", sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id) VALUES ($1, 1, $2, 'saved GIF source', $3)`, args: []any{channelID, uploader.ID, file.ID}},
+	} {
+		if _, err := s.pool.Exec(ctx, query.sql, query.args...); err != nil {
+			t.Fatalf("seed %s: %v", query.name, err)
+		}
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin saved GIF transaction: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := tx.Rollback(ctx); err != nil {
+			t.Errorf("rollback saved GIF transaction: %v", err)
+		}
+	})
+	var transactionNow time.Time
+	if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&transactionNow); err != nil {
+		t.Fatalf("read saved GIF transaction clock: %v", err)
+	}
+	banUntil := transactionNow.Add(100 * time.Millisecond)
+	if _, err := tx.Exec(ctx, `UPDATE channel_participants SET banned_until = $1 WHERE channel_id = $2 AND user_id = $3`,
+		retentionCutoffTimestamp(s, banUntil), channelID, viewer.ID,
+	); err != nil {
+		t.Fatalf("set expiring channel ban: %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+
+	rows, err := s.queriesForDBTX(tx).InsertSavedGIF(ctx, db.InsertSavedGIFParams{
+		OwnerID: viewer.ID, ID: file.ID, AccessHash: file.AccessHash,
+	})
+	if err != nil {
+		t.Fatalf("insert saved GIF under transaction-start ban: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("inserted %d saved GIF rows after ban expiry; transaction-start clock %s must still see the ban", rows, transactionNow)
+	}
+}
+
 func TestSweepExpiredAuthorizationBatchUsesStrictCutoffInBothDialects(t *testing.T) {
 	ctx := context.Background()
 	s := openRetentionCutoffTestStore(t)

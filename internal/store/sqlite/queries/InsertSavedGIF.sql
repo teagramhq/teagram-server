@@ -1,6 +1,8 @@
 -- name: InsertSavedGIF :execrows
+-- Message expiry and saved_at use statement time; channel bans use transaction time.
 WITH clock AS MATERIALIZED (
-    SELECT COALESCE(?4, sqlite_now_unix_micros()) AS at
+    SELECT COALESCE(?4, sqlite_now_unix_micros()) AS at,
+           ?5 AS transaction_at
 )
 INSERT INTO saved_gifs (owner_id, file_id, saved_at)
 SELECT ?1, file.id,
@@ -37,7 +39,7 @@ WHERE file.id = ?2
             AND message.deleted = 0
             AND message.local_id > participant.available_min_id
             AND (message.expires_at IS NULL OR message.expires_at > clock.at)
-            AND (participant.banned_until IS NULL OR participant.banned_until <= clock.at)
+            AND (participant.banned_until IS NULL OR participant.banned_until <= clock.transaction_at)
       )
   )
 ON CONFLICT (owner_id, file_id) DO UPDATE SET saved_at = excluded.saved_at;
