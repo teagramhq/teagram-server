@@ -386,17 +386,23 @@ func TestMessageDeleteReceiptRetentionExtensionIsMonotonicAndInert(t *testing.T)
 		t.Fatalf("commit retention extension fixtures: %v", err)
 	}
 	poolQueries := store.QueriesForTest(s)
-	beforeOverflow, err := poolQueries.MessageDeleteReceiptByOwnerIdentity(ctx, messageDeleteIdentity(confirmed))
-	if err != nil {
-		t.Fatalf("read receipt before overflow extension: %v", err)
-	}
-	if _, err := poolQueries.ExtendMessageDeleteReceiptRetention(ctx,
-		messageDeleteRetentionExtensionIdentity(confirmed, "known", int32(2_147_483_647))); err == nil {
-		t.Fatal("overflowing inventory retention extension succeeded")
-	}
-	afterOverflow, err := poolQueries.MessageDeleteReceiptByOwnerIdentity(ctx, messageDeleteIdentity(confirmed))
-	if err != nil || !reflect.DeepEqual(afterOverflow, beforeOverflow) {
-		t.Fatalf("overflowing extension changed receipt: before %+v, after %+v, err %v", beforeOverflow, afterOverflow, err)
+	for _, f := range []messageDeleteReceiptFixture{confirmed, noChange} {
+		t.Run(f.state+" rejects oversized known inventory retention", func(t *testing.T) {
+			beforeOverflow, err := poolQueries.MessageDeleteReceiptByOwnerIdentity(ctx, messageDeleteIdentity(f))
+			if err != nil || !beforeOverflow.RetainUntil.Valid {
+				t.Fatalf("read receipt before overflow extension: %+v, err %v", beforeOverflow, err)
+			}
+			if _, err := poolQueries.ExtendMessageDeleteReceiptRetention(ctx,
+				messageDeleteRetentionExtensionIdentity(f, "known", int32(2_147_483_647))); err == nil {
+				t.Fatal("overflowing inventory retention extension succeeded")
+			}
+			afterOverflow, err := poolQueries.MessageDeleteReceiptByOwnerIdentity(ctx, messageDeleteIdentity(f))
+			if err != nil || !afterOverflow.RetainUntil.Valid ||
+				!afterOverflow.RetainUntil.Time.Equal(beforeOverflow.RetainUntil.Time) ||
+				!reflect.DeepEqual(afterOverflow, beforeOverflow) {
+				t.Fatalf("overflowing extension changed receipt retain_until: before %+v, after %+v, err %v", beforeOverflow, afterOverflow, err)
+			}
+		})
 	}
 }
 

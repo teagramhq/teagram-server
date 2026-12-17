@@ -106,6 +106,25 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 				if err != nil || result.Outcome != "extended" || result.State != "local_no_change" || !result.RetainUntil.Valid {
 					t.Fatalf("extend no-change receipt = %+v, err %v; want an extended receipt", result, err)
 				}
+				identity := db.MessageDeleteReceiptByOwnerIdentityParams{
+					OwnerID: viewer.ID, AuthKeyID: []byte("authkey1"), SessionID: 1, MsgID: 1701,
+				}
+				beforeOverflow, err := s.q.MessageDeleteReceiptByOwnerIdentity(ctx, identity)
+				if err != nil || !beforeOverflow.RetainUntil.Valid {
+					t.Fatalf("read no-change receipt before overflow extension: %+v, err %v", beforeOverflow, err)
+				}
+				if _, err := s.q.ExtendMessageDeleteReceiptRetention(ctx, db.ExtendMessageDeleteReceiptRetentionParams{
+					InventoryOutcome: "known", InventoryDays: int32(2_147_483_647), OwnerID: viewer.ID,
+					AuthKeyID: []byte("authkey1"), SessionID: 1, MsgID: 1701,
+				}); err == nil {
+					t.Fatal("overflowing known inventory retention extension succeeded")
+				}
+				afterOverflow, err := s.q.MessageDeleteReceiptByOwnerIdentity(ctx, identity)
+				if err != nil || !afterOverflow.RetainUntil.Valid ||
+					!afterOverflow.RetainUntil.Time.Equal(beforeOverflow.RetainUntil.Time) {
+					t.Fatalf("overflowing extension changed no-change receipt retain_until: before %+v, after %+v, err %v",
+						beforeOverflow.RetainUntil, afterOverflow.RetainUntil, err)
+				}
 			},
 		},
 		{
