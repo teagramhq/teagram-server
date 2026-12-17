@@ -780,7 +780,7 @@ func (group *groupedWrite) run() {
 				return terminalErr, errors.Join(cleanupErr, abortCleanupErr)
 			}
 		}
-		if scopeErr != nil {
+		if scopeErr != nil && !errors.Is(err, scopeErr) {
 			err = errors.Join(err, scopeErr)
 		}
 		_, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK TO "+scopeName)

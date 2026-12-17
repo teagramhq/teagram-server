@@ -1221,8 +1221,25 @@ type MarkChatRemovalEventsDeliveredForAuthKeyParams struct {
 // push has no applied-state cursor, so it remains pending until a difference
 // response carries it and the client presents that response's state.
 func (q *Queries) MarkChatRemovalEventsDeliveredForAuthKey(ctx context.Context, arg MarkChatRemovalEventsDeliveredForAuthKeyParams) error {
-	_, err := q.db.ExecContext(ctx, markChatRemovalEventsDeliveredForAuthKey, arg.OwnerID, arg.AuthKeyID, arg.ChatIds)
-	return err
+	if !hasDuplicateMessageWriteID(arg.ChatIds) {
+		_, err := q.db.ExecContext(ctx, markChatRemovalEventsDeliveredForAuthKey, arg.OwnerID, arg.AuthKeyID, arg.ChatIds)
+		return err
+	}
+	return q.withWriteTx(ctx, func(writeCtx context.Context, txQueries *Queries) error {
+		var writesTwice int64
+		if err := txQueries.db.QueryRowContext(writeCtx, hasUnacknowledgedDuplicateChatRemovalDelivery,
+			arg.ChatIds, arg.OwnerID, arg.AuthKeyID,
+		).Scan(&writesTwice); err != nil {
+			return chatRemovalDeliveryDuplicateError(err)
+		}
+		if writesTwice != 0 {
+			return chatRemovalDeliveryDuplicateError(nil)
+		}
+		_, err := txQueries.db.ExecContext(writeCtx, markChatRemovalEventsDeliveredForAuthKey,
+			arg.OwnerID, arg.AuthKeyID, arg.ChatIds,
+		)
+		return err
+	})
 }
 
 const markChatRemovalEventsIssuedForAuthKey = `-- name: MarkChatRemovalEventsIssuedForAuthKey :exec
@@ -1263,14 +1280,12 @@ type MarkChatRemovalEventsIssuedForAuthKeyParams struct {
 // getDifference is the client's acknowledgement.
 // The history trigger archives the prior token mapping before the row changes.
 func (q *Queries) MarkChatRemovalEventsIssuedForAuthKey(ctx context.Context, arg MarkChatRemovalEventsIssuedForAuthKeyParams) error {
+	if err := ValidateMessageWriteUniqueIDs("MarkChatRemovalEventsIssuedForAuthKey", "ChatIds", arg.ChatIds); err != nil {
+		return err
+	}
 	_, err := q.db.ExecContext(ctx, markChatRemovalEventsIssuedForAuthKey,
-		arg.OwnerID,
-		arg.AuthKeyID,
-		arg.DifferenceStatePts,
-		arg.DifferenceStateQts,
-		arg.DifferenceStateDate,
-		arg.ResumeDate,
-		arg.ChatIds,
+		arg.OwnerID, arg.AuthKeyID, arg.DifferenceStatePts, arg.DifferenceStateQts,
+		arg.DifferenceStateDate, arg.ResumeDate, arg.ChatIds,
 	)
 	return err
 }
@@ -1650,12 +1665,10 @@ type UpsertChatAdminEventRecipientsParams struct {
 // UpsertChatAdminEventRecipients keeps one current live recipient per
 // member/chat/target tuple for transient fanout in the role mutation transaction.
 func (q *Queries) UpsertChatAdminEventRecipients(ctx context.Context, arg UpsertChatAdminEventRecipientsParams) error {
-	_, err := q.db.ExecContext(ctx, upsertChatAdminEventRecipients,
-		arg.ChatID,
-		arg.TargetID,
-		arg.EventID,
-		arg.OwnerIds,
-	)
+	if err := ValidateMessageWriteUniqueIDs("UpsertChatAdminEventRecipients", "OwnerIds", arg.OwnerIds); err != nil {
+		return err
+	}
+	_, err := q.db.ExecContext(ctx, upsertChatAdminEventRecipients, arg.ChatID, arg.TargetID, arg.EventID, arg.OwnerIds)
 	return err
 }
 
@@ -1681,11 +1694,9 @@ type UpsertChatAdminStateMarkersParams struct {
 // UpsertChatAdminStateMarkers keeps the latest pending pull version separately
 // so acknowledging one connection's difference does not suppress live fanout.
 func (q *Queries) UpsertChatAdminStateMarkers(ctx context.Context, arg UpsertChatAdminStateMarkersParams) error {
-	_, err := q.db.ExecContext(ctx, upsertChatAdminStateMarkers,
-		arg.ChatID,
-		arg.TargetID,
-		arg.EventID,
-		arg.OwnerIds,
-	)
+	if err := ValidateMessageWriteUniqueIDs("UpsertChatAdminStateMarkers", "OwnerIds", arg.OwnerIds); err != nil {
+		return err
+	}
+	_, err := q.db.ExecContext(ctx, upsertChatAdminStateMarkers, arg.ChatID, arg.TargetID, arg.EventID, arg.OwnerIds)
 	return err
 }

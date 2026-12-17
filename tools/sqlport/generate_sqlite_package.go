@@ -135,6 +135,24 @@ func ValidateMessageWriteUniquePairs(query, firstName string, firstValues []int6
 	return nil
 }
 
+func hasDuplicateMessageWriteID(values []int64) bool {
+	seen := make(map[int64]struct{}, len(values))
+	for _, value := range values {
+		if _, ok := seen[value]; ok {
+			return true
+		}
+		seen[value] = struct{}{}
+	}
+	return false
+}
+
+func chatRemovalDeliveryDuplicateError(err error) error {
+	if err != nil {
+		return fmt.Errorf("check duplicate chat removal delivery: %w", err)
+	}
+	return errors.New("sqlite: duplicate chat id in MarkChatRemovalEventsDeliveredForAuthKey")
+}
+
 func encodeSQLiteGeneratedRows(rows [][]any) (string, error) {
 	encoded, err := json.Marshal(rows)
 	if err != nil {
@@ -150,35 +168,58 @@ func sqliteGeneratedArrayValue[T any](values []T, index int) any {
 	return values[index]
 }
 
+const readChatRemovalAcknowledgementRows = "SELECT history.chat_id, history.resume_date\n" +
+	"FROM chat_removal_client_state_history AS history\n" +
+	"WHERE history.owner_id = ?1\n" +
+	"  AND history.auth_key_id = ?2\n" +
+	"  AND history.difference_state_date = ?3\n" +
+	"  AND history.difference_state_pts <= ?4\n" +
+	"  AND history.difference_state_qts <= ?5\n" +
+	"UNION ALL\n" +
+	"SELECT client_state.chat_id, client_state.resume_date\n" +
+	"FROM chat_removal_client_state AS client_state\n" +
+	"WHERE client_state.owner_id = ?1\n" +
+	"  AND client_state.auth_key_id = ?2\n" +
+	"  AND client_state.difference_state_date = ?3\n" +
+	"  AND client_state.difference_state_pts <= ?4\n" +
+	"  AND client_state.difference_state_qts <= ?5\n" +
+	"ORDER BY 1"
+
 const acknowledgeChatRemovalEventsForStateUpdate = "UPDATE chat_removal_client_state\n" +
 	"SET acknowledged_at = COALESCE(acknowledged_at, sqlite_now_unix_micros())\n" +
 	"WHERE owner_id = ?1\n" +
 	"  AND auth_key_id = ?2\n" +
 	"  AND chat_id IN (\n" +
-	"      SELECT history.chat_id\n" +
-	"      FROM chat_removal_client_state_history AS history\n" +
-	"      WHERE history.owner_id = ?1\n" +
-	"        AND history.auth_key_id = ?2\n" +
-	"        AND history.difference_state_date = ?3\n" +
-	"        AND history.difference_state_pts <= ?4\n" +
-	"        AND history.difference_state_qts <= ?5\n" +
-	"      UNION\n" +
-	"      SELECT client_state.chat_id\n" +
-	"      FROM chat_removal_client_state AS client_state\n" +
-	"      WHERE client_state.owner_id = ?1\n" +
-	"        AND client_state.auth_key_id = ?2\n" +
-	"        AND client_state.difference_state_date = ?3\n" +
-	"        AND client_state.difference_state_pts <= ?4\n" +
-	"        AND client_state.difference_state_qts <= ?5\n" +
+	"      SELECT CAST(value AS INTEGER)\n" +
+	"      FROM json_each(?3)\n" +
 	"  )"
+
+const hasUnacknowledgedDuplicateChatRemovalDelivery = "WITH requested AS MATERIALIZED (\n" +
+	"    SELECT CAST(value AS INTEGER) AS chat_id\n" +
+	"    FROM json_each(?1)\n" +
+	"    GROUP BY CAST(value AS INTEGER)\n" +
+	"    HAVING count(*) > 1\n" +
+	")\n" +
+	"SELECT EXISTS (\n" +
+	"    SELECT 1\n" +
+	"    FROM requested\n" +
+	"    WHERE NOT EXISTS (\n" +
+	"        SELECT 1\n" +
+	"        FROM chat_removal_client_state AS state\n" +
+	"        WHERE state.owner_id = ?2\n" +
+	"          AND state.auth_key_id = ?3\n" +
+	"          AND state.chat_id = requested.chat_id\n" +
+	"          AND state.acknowledged_at IS NOT NULL\n" +
+	"    )\n" +
+	")"
 
 func (q *Queries) acknowledgeChatRemovalEventsForState(
 	ctx context.Context,
 	arg AcknowledgeChatRemovalEventsForStateParams,
 ) ([]int64, error) {
-	var resumeDates []int64
+	var chatIDs, resumeDates []int64
 	err := q.withWriteTx(ctx, func(writeCtx context.Context, txQueries *Queries) error {
-		rows, err := txQueries.db.QueryContext(writeCtx, acknowledgeChatRemovalEventsForState,
+		rows, err := txQueries.db.QueryContext(writeCtx, readChatRemovalAcknowledgementRows,
 			arg.OwnerID, arg.AuthKeyID, arg.DifferenceStateDate, arg.RequestPts, arg.RequestQts,
 		)
 		if err != nil {
@@ -186,10 +227,12 @@ func (q *Queries) acknowledgeChatRemovalEventsForState(
 		}
 		var scanErr error
 		for rows.Next() {
+			var chatID int64
 			var resumeDate int64
-			if scanErr = rows.Scan(&resumeDate); scanErr != nil {
+			if scanErr = rows.Scan(&chatID, &resumeDate); scanErr != nil {
 				break
 			}
+			chatIDs = append(chatIDs, chatID)
 			resumeDates = append(resumeDates, resumeDate)
 		}
 		rowsErr := errors.Join(scanErr, rows.Err())
@@ -197,11 +240,15 @@ func (q *Queries) acknowledgeChatRemovalEventsForState(
 		if err := errors.Join(rowsErr, closeErr); err != nil {
 			return fmt.Errorf("read chat removal acknowledgement state: %w", err)
 		}
-		if len(resumeDates) == 0 {
+		if len(chatIDs) == 0 {
 			return nil
 		}
+		encodedChatIDs, err := json.Marshal(chatIDs)
+		if err != nil {
+			return fmt.Errorf("encode chat removal acknowledgement IDs: %w", err)
+		}
 		if _, err := txQueries.db.ExecContext(writeCtx, acknowledgeChatRemovalEventsForStateUpdate,
-			arg.OwnerID, arg.AuthKeyID, arg.DifferenceStateDate, arg.RequestPts, arg.RequestQts,
+			arg.OwnerID, arg.AuthKeyID, string(encodedChatIDs),
 		); err != nil {
 			return fmt.Errorf("persist chat removal acknowledgement: %w", err)
 		}
@@ -226,37 +273,6 @@ func (q *Queries) withWriteTx(ctx context.Context, fn func(context.Context, *Que
 	return beginner.WithWriteTx(ctx, func(writeCtx context.Context, tx *sqlite.Tx) error {
 		return fn(writeCtx, q.WithTx(tx))
 	})
-}
-
-func (q *Queries) InsertAlbumMessagesRows(ctx context.Context, rows string, arg InsertAlbumMessagesParams) error {
-	_, err := q.db.ExecContext(ctx, insertAlbumMessages,
-		rows, nil, arg.PeerType, nil, arg.FromID, nil, nil, nil, nil, nil, nil, arg.GroupedID, nil,
-	)
-	return err
-}
-
-func (q *Queries) InsertChannelAlbumMessagesRows(ctx context.Context, rows string, arg InsertChannelAlbumMessagesParams) error {
-	_, err := q.db.ExecContext(ctx, insertChannelAlbumMessages,
-		arg.ChannelID, rows, arg.FromID, nil, nil, nil, arg.ReplyToMsgID, arg.GroupedID, arg.PostAuthor, nil,
-	)
-	return err
-}
-
-func (q *Queries) InsertNewMessageEventsRows(ctx context.Context, rows string, arg InsertNewMessageEventsParams) error {
-	_, err := q.db.ExecContext(ctx, insertNewMessageEvents, rows, nil, arg.Type, nil)
-	return err
-}
-
-func (q *Queries) InsertChannelNewMessageEventsRows(ctx context.Context, rows string, arg InsertChannelNewMessageEventsParams) error {
-	_, err := q.db.ExecContext(ctx, insertChannelNewMessageEvents,
-		arg.ChannelID, rows, arg.Type, nil,
-	)
-	return err
-}
-
-func (q *Queries) UpsertDialogsRows(ctx context.Context, rows string, arg UpsertDialogsParams) error {
-	_, err := q.db.ExecContext(ctx, upsertDialogs, rows, arg.PeerType, nil, nil, nil)
-	return err
 }
 `
 
@@ -396,6 +412,51 @@ var sqliteCustomQueryBodies = map[string]string{
 		return err
 	}
 	_, err = q.db.ExecContext(ctx, upsertDialogs, encodedRows, arg.PeerType, nil, nil, nil)
+	return err
+`,
+	"MarkChatRemovalEventsDeliveredForAuthKey": `
+	if !hasDuplicateMessageWriteID(arg.ChatIds) {
+		_, err := q.db.ExecContext(ctx, markChatRemovalEventsDeliveredForAuthKey, arg.OwnerID, arg.AuthKeyID, arg.ChatIds)
+		return err
+	}
+	return q.withWriteTx(ctx, func(writeCtx context.Context, txQueries *Queries) error {
+		var writesTwice int64
+		if err := txQueries.db.QueryRowContext(writeCtx, hasUnacknowledgedDuplicateChatRemovalDelivery,
+			arg.ChatIds, arg.OwnerID, arg.AuthKeyID,
+		).Scan(&writesTwice); err != nil {
+			return chatRemovalDeliveryDuplicateError(err)
+		}
+		if writesTwice != 0 {
+			return chatRemovalDeliveryDuplicateError(nil)
+		}
+		_, err := txQueries.db.ExecContext(writeCtx, markChatRemovalEventsDeliveredForAuthKey,
+			arg.OwnerID, arg.AuthKeyID, arg.ChatIds,
+		)
+		return err
+	})
+`,
+	"MarkChatRemovalEventsIssuedForAuthKey": `
+	if err := ValidateMessageWriteUniqueIDs("MarkChatRemovalEventsIssuedForAuthKey", "ChatIds", arg.ChatIds); err != nil {
+		return err
+	}
+	_, err := q.db.ExecContext(ctx, markChatRemovalEventsIssuedForAuthKey,
+		arg.OwnerID, arg.AuthKeyID, arg.DifferenceStatePts, arg.DifferenceStateQts,
+		arg.DifferenceStateDate, arg.ResumeDate, arg.ChatIds,
+	)
+	return err
+`,
+	"UpsertChatAdminEventRecipients": `
+	if err := ValidateMessageWriteUniqueIDs("UpsertChatAdminEventRecipients", "OwnerIds", arg.OwnerIds); err != nil {
+		return err
+	}
+	_, err := q.db.ExecContext(ctx, upsertChatAdminEventRecipients, arg.ChatID, arg.TargetID, arg.EventID, arg.OwnerIds)
+	return err
+`,
+	"UpsertChatAdminStateMarkers": `
+	if err := ValidateMessageWriteUniqueIDs("UpsertChatAdminStateMarkers", "OwnerIds", arg.OwnerIds); err != nil {
+		return err
+	}
+	_, err := q.db.ExecContext(ctx, upsertChatAdminStateMarkers, arg.ChatID, arg.TargetID, arg.EventID, arg.OwnerIds)
 	return err
 `,
 	"AcknowledgeChatRemovalEventsForState": `

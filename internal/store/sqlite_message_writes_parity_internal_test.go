@@ -106,6 +106,15 @@ func insertMessageWriteChannelEvents(t *testing.T, ctx context.Context, s *Store
 	return withMessageWriteTransaction(t, ctx, s, func(q Querier) error { return q.InsertChannelNewMessageEvents(ctx, arg) })
 }
 
+func generatedSQLiteQueries(t *testing.T, s *Store) *dbsqlite.Queries {
+	t.Helper()
+	pool, ok := s.pool.(*sqlitePool)
+	if !ok {
+		t.Fatal("store does not use a SQLite pool")
+	}
+	return dbsqlite.New(pool.db)
+}
+
 func upsertMessageWriteDialogs(t *testing.T, ctx context.Context, s *Store, arg db.UpsertDialogsParams) error {
 	t.Helper()
 	return withMessageWriteTransaction(t, ctx, s, func(q Querier) error { return q.UpsertDialogs(ctx, arg) })
@@ -761,17 +770,58 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	if !reflect.DeepEqual(sqliteDialogs, postgresDialogs) {
 		t.Fatalf("SQLite dialogs = %v, Postgres = %v", sqliteDialogs, postgresDialogs)
 	}
+	updateDialogs := func(s *Store, owner, peer User) error {
+		return upsertMessageWriteDialogs(t, ctx, s, db.UpsertDialogsParams{
+			OwnerIds: []int64{owner.ID, peer.ID}, PeerType: int16(PeerTypeUser),
+			PeerIds: []int64{peer.ID, owner.ID}, TopMessages: []int64{8, 10},
+			UnreadCounts: []int32{2, 3},
+		})
+	}
+	if err := updateDialogs(postgres, postgresOwner, postgresPeer); err != nil {
+		t.Fatalf("update Postgres dialogs: %v", err)
+	}
+	if err := updateDialogs(sqliteStore, sqliteOwner, sqlitePeer); err != nil {
+		t.Fatalf("update SQLite dialogs: %v", err)
+	}
+	postgresDialogs, err = readMessageWriteIntRows(ctx, postgres,
+		`SELECT owner_id, peer_type, peer_id, top_message, unread_count FROM dialogs ORDER BY owner_id, peer_type, peer_id`,
+		`SELECT owner_id, peer_type, peer_id, top_message, unread_count FROM dialogs ORDER BY owner_id, peer_type, peer_id`, 5)
+	if err != nil {
+		t.Fatalf("read updated Postgres dialogs: %v", err)
+	}
+	sqliteDialogs, err = readMessageWriteIntRows(ctx, sqliteStore,
+		`SELECT owner_id, peer_type, peer_id, top_message, unread_count FROM dialogs ORDER BY owner_id, peer_type, peer_id`,
+		`SELECT owner_id, peer_type, peer_id, top_message, unread_count FROM dialogs ORDER BY owner_id, peer_type, peer_id`, 5)
+	if err != nil {
+		t.Fatalf("read updated SQLite dialogs: %v", err)
+	}
+	if !reflect.DeepEqual(sqliteDialogs, postgresDialogs) || len(sqliteDialogs) != 2 || sqliteDialogs[0][3] != 8 || sqliteDialogs[0][4] != 3 || sqliteDialogs[1][3] != 10 || sqliteDialogs[1][4] != 5 {
+		t.Fatalf("updated dialogs: SQLite=%v Postgres=%v, want advanced top messages and accumulated unread counts", sqliteDialogs, postgresDialogs)
+	}
 	duplicateDialogs := db.UpsertDialogsParams{
 		OwnerIds: []int64{postgresOwner.ID, postgresOwner.ID}, PeerType: int16(PeerTypeUser),
 		PeerIds: []int64{postgresPeer.ID, postgresPeer.ID}, TopMessages: []int64{7, 8},
 		UnreadCounts: []int32{1, 1},
 	}
-	postgresDuplicateErr := postgres.q.UpsertDialogs(ctx, duplicateDialogs)
+	postgresTx, err := postgres.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin duplicate-dialog transaction: %v", err)
+	}
+	defer func() {
+		if err := postgresTx.Rollback(ctx); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("rollback duplicate-dialog transaction: %v", err)
+		}
+	}()
+	postgresDuplicateErr := postgres.queriesForTx(postgresTx).UpsertDialogs(ctx, duplicateDialogs)
 	duplicateDialogs.OwnerIds = []int64{sqliteOwner.ID, sqliteOwner.ID}
 	duplicateDialogs.PeerIds = []int64{sqlitePeer.ID, sqlitePeer.ID}
 	sqliteDuplicateErr := sqliteStore.q.UpsertDialogs(ctx, duplicateDialogs)
 	if postgresDuplicateErr == nil || sqliteDuplicateErr == nil {
 		t.Fatalf("duplicate dialog keys: SQLite error=%v, Postgres error=%v; both must reject duplicates", sqliteDuplicateErr, postgresDuplicateErr)
+	}
+	var transactionStillUsable int
+	if err := postgresTx.QueryRow(ctx, `SELECT 1`).Scan(&transactionStillUsable); err == nil {
+		t.Fatal("Postgres transaction remained committable after a duplicate-key batch")
 	}
 
 	stickerDocumentID := int64(-916)
@@ -917,6 +967,149 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	}
 }
 
+func TestAlbumRowsWriteInterleavedOwnerCopiesMatchPostgres(t *testing.T) {
+	pgtest.SkipSQLiteParity(t)
+	t.Parallel()
+	ctx, postgres, sqliteStore := openMessageWritesParityPair(t)
+
+	type albumFixture struct {
+		sender    User
+		recipient User
+		files     []int64
+		texts     []string
+		entities  []string
+		rows      albumRows
+	}
+	seed := func(s *Store) albumFixture {
+		t.Helper()
+		sender, err := s.CreateUser(ctx, "+15559871501")
+		if err != nil {
+			t.Fatalf("create album sender: %v", err)
+		}
+		recipient, err := s.CreateUser(ctx, "+15559871502")
+		if err != nil {
+			t.Fatalf("create album recipient: %v", err)
+		}
+		bold, err := EncodeMessageEntities([]PollDescriptionEntity{{
+			Type: PollDescriptionEntityBold, Offset: 0, Length: 5,
+		}})
+		if err != nil {
+			t.Fatalf("encode album bold entities: %v", err)
+		}
+		italic, err := EncodeMessageEntities([]PollDescriptionEntity{{
+			Type: PollDescriptionEntityItalic, Offset: 1, Length: 3,
+		}})
+		if err != nil {
+			t.Fatalf("encode album italic entities: %v", err)
+		}
+		entities := []string{"", bold, italic}
+		texts := []string{"first", "second", "third"}
+		files := make([]int64, len(texts))
+		for i := range files {
+			file, err := s.AllocateFile(ctx, sender.ID, 1, "image/jpeg", "album-copy.jpg", 1_000)
+			if err != nil {
+				t.Fatalf("allocate album file %d: %v", i, err)
+			}
+			files[i] = file.ID
+		}
+
+		var rows albumRows
+		for i := range texts {
+			senderLocal := int64(101 + i)
+			recipientLocal := int64(201 + i)
+			rows.add(sender.ID, senderLocal, recipient.ID, int64(3101+i), recipientLocal,
+				0, files[i], int64(11+i), texts[i], entities[i], true)
+			rows.add(recipient.ID, recipientLocal, sender.ID, 0, senderLocal,
+				0, files[i], int64(21+i), texts[i], entities[i], false)
+		}
+		return albumFixture{sender: sender, recipient: recipient, files: files, texts: texts, entities: entities, rows: rows}
+	}
+	postgresFixture := seed(postgres)
+	sqliteFixture := seed(sqliteStore)
+	write := func(s *Store, fixture albumFixture) {
+		t.Helper()
+		if err := withMessageWriteTransaction(t, ctx, s, func(q Querier) error {
+			if err := fixture.rows.write(ctx, q, PeerTypeUser, fixture.sender.ID, 98_001); err != nil {
+				return err
+			}
+			return q.InsertNewMessageEvents(ctx, db.InsertNewMessageEventsParams{
+				OwnerIds: []int64{
+					fixture.sender.ID, fixture.recipient.ID,
+					fixture.sender.ID, fixture.recipient.ID,
+					fixture.sender.ID, fixture.recipient.ID,
+				},
+				Pts:      []int64{1_000_011, 2_000_021, 1_000_012, 2_000_022, 1_000_013, 2_000_023},
+				Type:     int16(EventNewMessage),
+				LocalIds: []int64{101, 201, 102, 202, 103, 203},
+			})
+		}); err != nil {
+			t.Fatalf("write interleaved album copies: %v", err)
+		}
+	}
+	write(postgres, postgresFixture)
+	write(sqliteStore, sqliteFixture)
+
+	assertOwnerCopies := func(name string, s *Store, fixture albumFixture, senderCopy bool) []messageWriteSnapshot {
+		t.Helper()
+		owner, peer := fixture.sender.ID, fixture.recipient.ID
+		localBase, peerLocalBase, out := int64(101), int64(201), int64(1)
+		if !senderCopy {
+			owner, peer = fixture.recipient.ID, fixture.sender.ID
+			localBase, peerLocalBase, out = 201, 101, 0
+		}
+		messages, err := readMessageWriteSnapshots(ctx, s, owner)
+		if err != nil {
+			t.Fatalf("read %s album copies for owner %d: %v", name, owner, err)
+		}
+		if len(messages) != 3 {
+			t.Fatalf("%s album copies for owner %d = %+v, want three rows", name, owner, messages)
+		}
+		for i, message := range messages {
+			wantRandomID := int64(0)
+			if senderCopy {
+				wantRandomID = int64(3101 + i)
+			}
+			if message.PeerID != peer || message.LocalID != localBase+int64(i) ||
+				message.PeerLocalID != peerLocalBase+int64(i) || message.Out != out ||
+				message.RandomID != wantRandomID || message.FileID != fixture.files[i] ||
+				message.Text != fixture.texts[i] || message.Entities != normalizeMessageWriteJSON(fixture.entities[i]) {
+				t.Fatalf("%s album copy for owner %d item %d = %+v", name, owner, i, message)
+			}
+		}
+		return messages
+	}
+	for _, copies := range []struct {
+		name       string
+		senderCopy bool
+	}{
+		{name: "sender", senderCopy: true},
+		{name: "recipient", senderCopy: false},
+	} {
+		postgresMessages := assertOwnerCopies("Postgres "+copies.name, postgres, postgresFixture, copies.senderCopy)
+		sqliteMessages := assertOwnerCopies("SQLite "+copies.name, sqliteStore, sqliteFixture, copies.senderCopy)
+		if !reflect.DeepEqual(sqliteMessages, postgresMessages) {
+			t.Fatalf("%s album copies differ: SQLite=%+v Postgres=%+v", copies.name, sqliteMessages, postgresMessages)
+		}
+	}
+	postgresEvents, err := readMessageWriteIntRows(ctx, postgres,
+		`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id IN ($1, $2) AND pts >= $3 ORDER BY owner_id, pts`,
+		`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id IN (?1, ?2) AND pts >= ?3 ORDER BY owner_id, pts`, 4,
+		postgresFixture.sender.ID, postgresFixture.recipient.ID, int64(1_000_000))
+	if err != nil {
+		t.Fatalf("read Postgres interleaved album events: %v", err)
+	}
+	sqliteEvents, err := readMessageWriteIntRows(ctx, sqliteStore,
+		`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id IN ($1, $2) AND pts >= $3 ORDER BY owner_id, pts`,
+		`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id IN (?1, ?2) AND pts >= ?3 ORDER BY owner_id, pts`, 4,
+		sqliteFixture.sender.ID, sqliteFixture.recipient.ID, int64(1_000_000))
+	if err != nil {
+		t.Fatalf("read SQLite interleaved album events: %v", err)
+	}
+	if !reflect.DeepEqual(sqliteEvents, postgresEvents) || len(sqliteEvents) != 6 {
+		t.Fatalf("interleaved album events: SQLite=%v Postgres=%v", sqliteEvents, postgresEvents)
+	}
+}
+
 func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
@@ -963,18 +1156,18 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	const authKeyID int64 = 72_001
 	const secondAuthKeyID int64 = 72_002
 
-	createAdminEvent := func(s *Store, fixture chatFixture) db.ChatAdminEvent {
+	createAdminEvent := func(s *Store, fixture chatFixture, version int32, isAdmin bool) db.ChatAdminEvent {
 		t.Helper()
 		event, err := s.q.InsertChatAdminEvent(ctx, db.InsertChatAdminEventParams{
-			ChatID: chatID, UserID: fixture.target.ID, IsAdmin: true, Version: 2,
+			ChatID: chatID, UserID: fixture.target.ID, IsAdmin: isAdmin, Version: version,
 		})
 		if err != nil {
 			t.Fatalf("insert admin event: %v", err)
 		}
 		return event
 	}
-	postgresAdminEvent := createAdminEvent(postgres, postgresFixture)
-	sqliteAdminEvent := createAdminEvent(sqliteStore, sqliteFixture)
+	postgresAdminEvent := createAdminEvent(postgres, postgresFixture, 2, true)
+	sqliteAdminEvent := createAdminEvent(sqliteStore, sqliteFixture, 2, true)
 	upsertAdminMarkers := func(s *Store, fixture chatFixture, event db.ChatAdminEvent) {
 		t.Helper()
 		owners := []int64{fixture.owner.ID, fixture.target.ID, fixture.member.ID}
@@ -1027,23 +1220,93 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	if !reflect.DeepEqual(sqliteSnapshots, postgresSnapshots) {
 		t.Fatalf("SQLite admin state markers = %+v, Postgres = %+v", sqliteSnapshots, postgresSnapshots)
 	}
+	readAdminRows := func(s *Store, targetID int64, table string) ([][]int64, error) {
+		t.Helper()
+		return readMessageWriteIntRows(ctx, s,
+			`SELECT owner_id, chat_id, target_id, event_id FROM `+table+` WHERE chat_id = $1 AND target_id = $2 ORDER BY owner_id`,
+			`SELECT owner_id, chat_id, target_id, event_id FROM `+table+` WHERE chat_id = ?1 AND target_id = ?2 ORDER BY owner_id`,
+			4, chatID, targetID)
+	}
+	postgresNewAdminEvent := createAdminEvent(postgres, postgresFixture, 3, false)
+	sqliteNewAdminEvent := createAdminEvent(sqliteStore, sqliteFixture, 3, false)
+	upsertAdminMarkers(postgres, postgresFixture, postgresNewAdminEvent)
+	upsertAdminMarkers(sqliteStore, sqliteFixture, sqliteNewAdminEvent)
+	upsertAdminMarkers(postgres, postgresFixture, postgresNewAdminEvent)
+	upsertAdminMarkers(sqliteStore, sqliteFixture, sqliteNewAdminEvent)
+	for _, table := range []string{"chat_admin_event_recipients", "chat_admin_state_markers"} {
+		postgresRows, err := readAdminRows(postgres, postgresFixture.target.ID, table)
+		if err != nil {
+			t.Fatalf("read Postgres %s after event replay: %v", table, err)
+		}
+		sqliteRows, err := readAdminRows(sqliteStore, sqliteFixture.target.ID, table)
+		if err != nil {
+			t.Fatalf("read SQLite %s after event replay: %v", table, err)
+		}
+		if !reflect.DeepEqual(sqliteRows, postgresRows) || len(sqliteRows) != 3 {
+			t.Fatalf("%s after newer event replay: SQLite=%v Postgres=%v, want one current row for every owner", table, sqliteRows, postgresRows)
+		}
+	}
+	postgresDuplicateEvent := createAdminEvent(postgres, postgresFixture, 4, true)
+	sqliteDuplicateEvent := createAdminEvent(sqliteStore, sqliteFixture, 4, true)
+	postgresRecipientBefore, err := readAdminRows(postgres, postgresFixture.target.ID, "chat_admin_event_recipients")
+	if err != nil {
+		t.Fatalf("read Postgres recipients before duplicate upsert: %v", err)
+	}
+	sqliteRecipientBefore, err := readAdminRows(sqliteStore, sqliteFixture.target.ID, "chat_admin_event_recipients")
+	if err != nil {
+		t.Fatalf("read SQLite recipients before duplicate upsert: %v", err)
+	}
+	postgresMarkerBefore, err := readAdminRows(postgres, postgresFixture.target.ID, "chat_admin_state_markers")
+	if err != nil {
+		t.Fatalf("read Postgres markers before duplicate upsert: %v", err)
+	}
+	sqliteMarkerBefore, err := readAdminRows(sqliteStore, sqliteFixture.target.ID, "chat_admin_state_markers")
+	if err != nil {
+		t.Fatalf("read SQLite markers before duplicate upsert: %v", err)
+	}
 	duplicateAdminOwners := []int64{postgresFixture.owner.ID, postgresFixture.owner.ID}
 	postgresDuplicateRecipientErr := postgres.q.UpsertChatAdminEventRecipients(ctx, db.UpsertChatAdminEventRecipientsParams{
-		ChatID: chatID, TargetID: postgresFixture.target.ID, EventID: postgresAdminEvent.ID, OwnerIds: duplicateAdminOwners,
+		ChatID: chatID, TargetID: postgresFixture.target.ID, EventID: postgresDuplicateEvent.ID, OwnerIds: duplicateAdminOwners,
 	})
 	postgresDuplicateMarkerErr := postgres.q.UpsertChatAdminStateMarkers(ctx, db.UpsertChatAdminStateMarkersParams{
-		ChatID: chatID, TargetID: postgresFixture.target.ID, EventID: postgresAdminEvent.ID, OwnerIds: duplicateAdminOwners,
+		ChatID: chatID, TargetID: postgresFixture.target.ID, EventID: postgresDuplicateEvent.ID, OwnerIds: duplicateAdminOwners,
 	})
 	sqliteDuplicateOwners := []int64{sqliteFixture.owner.ID, sqliteFixture.owner.ID}
-	sqliteDuplicateRecipientErr := sqliteStore.q.UpsertChatAdminEventRecipients(ctx, db.UpsertChatAdminEventRecipientsParams{
-		ChatID: chatID, TargetID: sqliteFixture.target.ID, EventID: sqliteAdminEvent.ID, OwnerIds: sqliteDuplicateOwners,
+	sqliteGenerated := generatedSQLiteQueries(t, sqliteStore)
+	sqliteDuplicateRecipientErr := sqliteGenerated.UpsertChatAdminEventRecipients(ctx, dbsqlite.UpsertChatAdminEventRecipientsParams{
+		ChatID: chatID, TargetID: sqliteFixture.target.ID, EventID: sqliteDuplicateEvent.ID, OwnerIds: sqliteDuplicateOwners,
 	})
-	sqliteDuplicateMarkerErr := sqliteStore.q.UpsertChatAdminStateMarkers(ctx, db.UpsertChatAdminStateMarkersParams{
-		ChatID: chatID, TargetID: sqliteFixture.target.ID, EventID: sqliteAdminEvent.ID, OwnerIds: sqliteDuplicateOwners,
+	sqliteDuplicateMarkerErr := sqliteGenerated.UpsertChatAdminStateMarkers(ctx, dbsqlite.UpsertChatAdminStateMarkersParams{
+		ChatID: chatID, TargetID: sqliteFixture.target.ID, EventID: sqliteDuplicateEvent.ID, OwnerIds: sqliteDuplicateOwners,
 	})
 	if postgresDuplicateRecipientErr == nil || sqliteDuplicateRecipientErr == nil || postgresDuplicateMarkerErr == nil || sqliteDuplicateMarkerErr == nil {
 		t.Fatalf("duplicate admin owners must fail: SQLite recipients=%v markers=%v, Postgres recipients=%v markers=%v",
 			sqliteDuplicateRecipientErr, sqliteDuplicateMarkerErr, postgresDuplicateRecipientErr, postgresDuplicateMarkerErr)
+	}
+	for _, check := range []struct {
+		table  string
+		before [][]int64
+	}{
+		{table: "chat_admin_event_recipients", before: postgresRecipientBefore},
+		{table: "chat_admin_state_markers", before: postgresMarkerBefore},
+	} {
+		postgresRows, err := readAdminRows(postgres, postgresFixture.target.ID, check.table)
+		if err != nil {
+			t.Fatalf("read Postgres %s after duplicate upsert: %v", check.table, err)
+		}
+		sqliteRows, err := readAdminRows(sqliteStore, sqliteFixture.target.ID, check.table)
+		if err != nil {
+			t.Fatalf("read SQLite %s after duplicate upsert: %v", check.table, err)
+		}
+		var sqliteBefore [][]int64
+		if check.table == "chat_admin_event_recipients" {
+			sqliteBefore = sqliteRecipientBefore
+		} else {
+			sqliteBefore = sqliteMarkerBefore
+		}
+		if !reflect.DeepEqual(postgresRows, check.before) || !reflect.DeepEqual(sqliteRows, sqliteBefore) || !reflect.DeepEqual(sqliteRows, postgresRows) {
+			t.Fatalf("rejected duplicate %s changed state: Postgres before=%v after=%v; SQLite before=%v after=%v", check.table, check.before, postgresRows, sqliteBefore, sqliteRows)
+		}
 	}
 
 	insertRemovalEvents := func(s *Store, fixture chatFixture) {
@@ -1194,15 +1457,23 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 		t.Fatalf("SQLite second auth-key state after delivery = %v, want untouched baseline %v", got, secondAuthBaseline)
 	}
 	duplicatePendingDelivery := []int64{92_001, 92_001}
+	postgresPendingTimestampsBefore := readRemovalTimestamps(postgres, postgresFixture)
+	sqlitePendingTimestampsBefore := readRemovalTimestamps(sqliteStore, sqliteFixture)
 	if err := postgres.q.MarkChatRemovalEventsDeliveredForAuthKey(ctx, db.MarkChatRemovalEventsDeliveredForAuthKeyParams{
 		OwnerID: postgresFixture.member.ID, AuthKeyID: authKeyID, ChatIds: duplicatePendingDelivery,
 	}); err == nil {
 		t.Fatal("Postgres accepted duplicate delivery for an unacknowledged removal event")
 	}
-	if err := sqliteStore.q.MarkChatRemovalEventsDeliveredForAuthKey(ctx, db.MarkChatRemovalEventsDeliveredForAuthKeyParams{
+	if err := sqliteGenerated.MarkChatRemovalEventsDeliveredForAuthKey(ctx, dbsqlite.MarkChatRemovalEventsDeliveredForAuthKeyParams{
 		OwnerID: sqliteFixture.member.ID, AuthKeyID: authKeyID, ChatIds: duplicatePendingDelivery,
 	}); err == nil {
 		t.Fatal("SQLite accepted duplicate delivery for an unacknowledged removal event")
+	}
+	if got := readRemovalTimestamps(postgres, postgresFixture); !reflect.DeepEqual(got, postgresPendingTimestampsBefore) {
+		t.Fatalf("rejected duplicate Postgres delivery changed timestamps: before=%v after=%v", postgresPendingTimestampsBefore, got)
+	}
+	if got := readRemovalTimestamps(sqliteStore, sqliteFixture); !reflect.DeepEqual(got, sqlitePendingTimestampsBefore) {
+		t.Fatalf("rejected duplicate SQLite delivery changed timestamps: before=%v after=%v", sqlitePendingTimestampsBefore, got)
 	}
 	writeRemovalIssuance(postgres, postgresFixture)
 	writeRemovalIssuance(sqliteStore, sqliteFixture)
@@ -1341,7 +1612,7 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Postgres rejected duplicate delivery for an acknowledged removal event: %v", err)
 	}
-	if err := sqliteStore.q.MarkChatRemovalEventsDeliveredForAuthKey(ctx, db.MarkChatRemovalEventsDeliveredForAuthKeyParams{
+	if err := sqliteGenerated.MarkChatRemovalEventsDeliveredForAuthKey(ctx, dbsqlite.MarkChatRemovalEventsDeliveredForAuthKeyParams{
 		OwnerID: sqliteFixture.member.ID, AuthKeyID: authKeyID, ChatIds: duplicateAcknowledgedDelivery,
 	}); err != nil {
 		t.Fatalf("SQLite rejected duplicate delivery for an acknowledged removal event: %v", err)
@@ -1381,7 +1652,7 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	}); err == nil {
 		t.Fatal("Postgres accepted duplicate issued chat ids")
 	}
-	if err := sqliteStore.q.MarkChatRemovalEventsIssuedForAuthKey(ctx, db.MarkChatRemovalEventsIssuedForAuthKeyParams{
+	if err := sqliteGenerated.MarkChatRemovalEventsIssuedForAuthKey(ctx, dbsqlite.MarkChatRemovalEventsIssuedForAuthKeyParams{
 		OwnerID: sqliteFixture.member.ID, AuthKeyID: authKeyID,
 		DifferenceStatePts: 25, DifferenceStateQts: 2, DifferenceStateDate: 206,
 		ResumeDate: 150, ChatIds: []int64{92_001, 92_001},

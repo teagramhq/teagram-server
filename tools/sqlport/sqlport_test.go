@@ -333,14 +333,14 @@ func (q *Queries) SetUser(ctx context.Context, arg SetUserParams) (int64, error)
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"InsertAlbumMessagesRows(ctx context.Context, rows string",
-		"InsertChannelAlbumMessagesRows(ctx context.Context, rows string",
-		"InsertNewMessageEventsRows(ctx context.Context, rows string",
-		"InsertChannelNewMessageEventsRows(ctx context.Context, rows string",
-		"UpsertDialogsRows(ctx context.Context, rows string",
+		"func ValidateMessageWriteArrayLengths(query string",
+		"func ValidateMessageWriteUniqueIDs(query, name string",
+		"func ValidateMessageWriteUniquePairs(query, firstName string",
+		"func hasDuplicateMessageWriteID(values []int64) bool",
+		"func (q *Queries) withWriteTx(ctx context.Context",
 	} {
 		if !strings.Contains(string(bulkWrites), want) {
-			t.Errorf("generated SQLite bulk query helpers do not contain %q: %s", want, bulkWrites)
+			t.Errorf("generated SQLite message-write helpers do not contain %q: %s", want, bulkWrites)
 		}
 	}
 }

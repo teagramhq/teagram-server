@@ -16,19 +16,18 @@ type sqliteFileIDCeilingReader interface {
 }
 
 type messageWriteValidationSQLiteQuerier struct {
-	*messageWriteValidationQuerier
+	Querier
 	sqliteFileIDCeilingReader
 }
 
 func newMessageWriteValidationQuerier(base Querier) Querier {
-	validated := &messageWriteValidationQuerier{Querier: base}
 	if ceilingReader, ok := base.(sqliteFileIDCeilingReader); ok {
 		return &messageWriteValidationSQLiteQuerier{
-			messageWriteValidationQuerier: validated,
-			sqliteFileIDCeilingReader:     ceilingReader,
+			Querier:                   base,
+			sqliteFileIDCeilingReader: ceilingReader,
 		}
 	}
-	return validated
+	return &messageWriteValidationQuerier{Querier: base}
 }
 
 func (q *messageWriteValidationQuerier) UpsertDialogs(ctx context.Context, arg db.UpsertDialogsParams) error {
@@ -40,9 +39,6 @@ func (q *messageWriteValidationQuerier) UpsertDialogs(ctx context.Context, arg d
 	); err != nil {
 		return err
 	}
-	if err := dbsqlite.ValidateMessageWriteUniquePairs("UpsertDialogs", "OwnerIds", arg.OwnerIds, "PeerIds", arg.PeerIds); err != nil {
-		return err
-	}
 	return q.Querier.UpsertDialogs(ctx, arg)
 }
 
@@ -52,9 +48,6 @@ func (q *messageWriteValidationQuerier) InsertNewMessageEvents(ctx context.Conte
 		dbsqlite.MessageWriteArrayLength{Name: "Pts", Length: len(arg.Pts)},
 		dbsqlite.MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
 	); err != nil {
-		return err
-	}
-	if err := dbsqlite.ValidateMessageWriteUniquePairs("InsertNewMessageEvents", "OwnerIds", arg.OwnerIds, "Pts", arg.Pts); err != nil {
 		return err
 	}
 	return q.Querier.InsertNewMessageEvents(ctx, arg)
@@ -75,9 +68,6 @@ func (q *messageWriteValidationQuerier) InsertAlbumMessages(ctx context.Context,
 	); err != nil {
 		return err
 	}
-	if err := dbsqlite.ValidateMessageWriteUniquePairs("InsertAlbumMessages", "OwnerIds", arg.OwnerIds, "LocalIds", arg.LocalIds); err != nil {
-		return err
-	}
 	return q.Querier.InsertAlbumMessages(ctx, arg)
 }
 
@@ -91,9 +81,6 @@ func (q *messageWriteValidationQuerier) InsertChannelAlbumMessages(ctx context.C
 	); err != nil {
 		return err
 	}
-	if err := dbsqlite.ValidateMessageWriteUniqueIDs("InsertChannelAlbumMessages", "LocalIds", arg.LocalIds); err != nil {
-		return err
-	}
 	return q.Querier.InsertChannelAlbumMessages(ctx, arg)
 }
 
@@ -102,9 +89,6 @@ func (q *messageWriteValidationQuerier) InsertChannelNewMessageEvents(ctx contex
 		dbsqlite.MessageWriteArrayLength{Name: "Pts", Length: len(arg.Pts)},
 		dbsqlite.MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
 	); err != nil {
-		return err
-	}
-	if err := dbsqlite.ValidateMessageWriteUniqueIDs("InsertChannelNewMessageEvents", "Pts", arg.Pts); err != nil {
 		return err
 	}
 	return q.Querier.InsertChannelNewMessageEvents(ctx, arg)
