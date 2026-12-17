@@ -10,7 +10,7 @@ TestAddChannelMembersRechecksAdminAfterChannelLock	uses PostgreSQL savepoints fo
 TestAddChatUserAlreadyMemberChangesNothing	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestAddChatUserAnnouncesToEveryMemberIncludingTheNewOne	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestAddChatUserAtCapRejectsAndWritesNothing	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
-TestAlbumGrantsLockInAscendingFileOrder	uses PostgreSQL raw fixtures for album grants and rows
+TestAlbumGrantsLockInAscendingFileOrder	tests PostgreSQL row-lock ordering for album grants
 TestAllocateAndCompleteFileSurvivesEraserRowLockFirst	calls SQLite PENDING query AllocatedFileIDCeiling
 TestAllocatorInventoryClassifiesEverySequence	uses PostgreSQL sequence catalog queries through StorePool
 TestAllocatorInventoryDurableNoReuse	uses PostgreSQL sequence catalog queries through StorePool
@@ -392,7 +392,7 @@ TestEvaluateLastSeenPrivacyReciprocity	calls SQLite PENDING query EvaluateLastSe
 TestEvaluateLastSeenPrivacyReverseBlockWithoutRules	calls SQLite PENDING query EvaluateLastSeenPrivacy
 TestExpiredMessageSweepResumesAfterStoreRestart	uses StorePool raw SQL to control and inspect expired message state
 TestExpiredQuizReadRevealsKeyWithoutExplicitClose	uses StorePool raw SQL to expire poll deadlines
-TestExpiredRandomIDRetriesDoNotReturnMessageContents	uses PostgreSQL raw fixtures for album grants and rows
+TestExpiredRandomIDRetriesDoNotReturnMessageContents	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
 TestExplicitUnreadSurfacesFailWhenSummariesAreNotReady	uses PostgreSQL savepoints for unique channel ID retries
 TestFailedPhotoAssemblyRemainsUnstoredAndReclaimable	calls SQLite PENDING photo and media-erasure queries
 TestFailedPhotoPublicationRollsBackCandidateDerivatives	uses PostgreSQL raw connections and triggers to reject publication
@@ -649,9 +649,9 @@ TestPollSendValidationFailureLeavesNoMessageOrPoll	calls SQLite PENDING query Un
 TestPollVoteEventFailureRollsBackVoteAndPts	calls SQLite PENDING query UnreadCountForOwner
 TestPollVotePersistsOneEventPerEntitledCopyOnlyForChanges	calls SQLite PENDING query UnreadCountForOwner
 TestPollVoteReplacementCountsOneVoterAndSurvivesStoreReopen	calls SQLite PENDING query UnreadCountForOwner
-TestPostChannelAlbumReplyRespectsHistoryFloor	uses PostgreSQL raw fixtures for album grants and rows
-TestPostChannelAlbumReversedGrantOrderAcrossChannels	uses PostgreSQL raw fixtures for album grants and rows
-TestPostChannelAlbumSharesGroupedIDAndReplays	uses PostgreSQL raw fixtures for album grants and rows
+TestPostChannelAlbumReplyRespectsHistoryFloor	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
+TestPostChannelAlbumReversedGrantOrderAcrossChannels	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
+TestPostChannelAlbumSharesGroupedIDAndReplays	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
 TestPostChannelMessageAdvancesStream	uses PostgreSQL savepoints for unique channel ID retries
 TestPostChannelMessageAsAllowsLapsedBan	uses PostgreSQL savepoints for unique channel ID retries
 TestPostChannelMessageAsAuthorizationPrecedesSlowModeWait	tests PostgreSQL row locking and connection behavior for slow mode
@@ -800,7 +800,7 @@ TestSecretChatsAfterPositionUsesDateIndexes	asserts PostgreSQL date-index query 
 TestSelfMessageOperationsDoNotMirrorWithinOwner	calls SQLite PENDING query PollIDsForMessageCopies
 TestSendBotMessageRefusesAUserWhoBlockedTheBotWithoutWriting	calls SQLite PENDING queries for bot eligibility and message delivery
 TestSendBotMessageRequiresStartedHumanAndUsesTwoSidedPath	calls SQLite PENDING queries for bot eligibility and message delivery
-TestSendChatAlbumFansOutAndChecksEveryItemsRights	uses PostgreSQL raw fixtures for album grants and rows
+TestSendChatAlbumFansOutAndChecksEveryItemsRights	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
 TestSendChatMediaFanOutIsAllOrNothing	uses StorePool raw SQL to erase a file row
 TestSendChatMessageDedupReportsTheStoredPts	calls SQLite PENDING queries for message locking or unread state
 TestSendChatMessageFansOutToEveryMember	calls SQLite PENDING query UnreadCountForOwner
@@ -830,11 +830,11 @@ TestSendMessageRetryKeepsValidatedReplyAfterTargetDeletion	calls SQLite PENDING 
 TestSendMessageToSelfStoresOneMessageAndDeduplicates	calls SQLite PENDING query UnreadCountForOwner
 TestSendReactionBlockedByDeleteLock	uses PostgreSQL delete locks or SQLite PENDING poll queries
 TestSendSelfUnaffectedByBlocks	calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures
-TestSendUserAlbumConcurrentUseSendsOnce	uses PostgreSQL raw fixtures for album grants and rows
-TestSendUserAlbumExpiredAndErasedGrantsRefused	uses PostgreSQL raw fixtures for album grants and rows
-TestSendUserAlbumOneBadItemConsumesNothing	uses PostgreSQL raw fixtures for album grants and rows
-TestSendUserAlbumResendRules	uses PostgreSQL raw fixtures for album grants and rows
-TestSendUserAlbumWritesEveryCopyWithOneGroupedID	uses PostgreSQL raw fixtures for album grants and rows
+TestSendUserAlbumConcurrentUseSendsOnce	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
+TestSendUserAlbumExpiredAndErasedGrantsRefused	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
+TestSendUserAlbumOneBadItemConsumesNothing	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
+TestSendUserAlbumResendRules	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
+TestSendUserAlbumWritesEveryCopyWithOneGroupedID	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
 TestServerAdministrationMigrationClosesNonEmptyDatabase	uses PostgreSQL migration history and schema inspection
 TestServerAdministrationMigrationRejectsQueuedLegacyInsert	uses PostgreSQL migration history and schema inspection
 TestServerAdministrationMigrationSerializesLegacyInsert	uses PostgreSQL migration history and schema inspection

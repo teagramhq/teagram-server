@@ -2314,6 +2314,72 @@ func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
 	}
 }
 
+func TestGroupedRollbackRecordsOpenRowsCloseError(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		cancelTx bool
+	}{
+		{name: "explicit rollback"},
+		{name: "context cancellation", cancelTx: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			closeErr := errors.New("query rows close failed")
+			queryStarted := make(chan struct{})
+			releaseQuery := make(chan struct{})
+			close(releaseQuery)
+			db, err := Open(filepath.Join(t.TempDir(), "open-rows-rollback.db"), testKey(), Options{})
+			if err != nil {
+				t.Fatalf("open SQLite database: %v", err)
+			}
+			if err := db.writer.Close(); err != nil {
+				t.Fatalf("close original writer pool: %v", err)
+			}
+			db.writer = sql.OpenDB(&blockingExecConnector{queryBlocks: map[string]blockingQuery{
+				"BLOCKED QUERY": {started: queryStarted, release: releaseQuery, closeErr: closeErr},
+			}})
+			db.writer.SetMaxOpenConns(1)
+			db.serverAdminGuard = false
+			closeCalled := false
+			t.Cleanup(func() {
+				if closeCalled {
+					return
+				}
+				if err := db.Close(); err != nil && !errors.Is(err, closeErr) {
+					t.Errorf("close SQLite database during cleanup: %v", err)
+				}
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if !test.cancelTx {
+				ctx = context.Background()
+			}
+			tx, err := db.BeginWriteTx(ctx)
+			if err != nil {
+				t.Fatalf("begin grouped write: %v", err)
+			}
+			if _, err := tx.QueryContext(context.Background(), "BLOCKED QUERY"); err != nil {
+				t.Fatalf("query with open rows: %v", err)
+			}
+			select {
+			case <-queryStarted:
+			case <-time.After(time.Second):
+				t.Fatal("query did not reach the driver")
+			}
+
+			if test.cancelTx {
+				cancel()
+			} else if err := tx.Rollback(); !errors.Is(err, closeErr) {
+				t.Fatalf("Rollback() error = %v, want query rows close error %v", err, closeErr)
+			}
+			if err := db.Close(); !errors.Is(err, closeErr) {
+				t.Fatalf("DB.Close() error = %v, want query rows close error %v", err, closeErr)
+			}
+			closeCalled = true
+		})
+	}
+}
+
 func TestCanceledBlockedGroupedStatementRecordsOnlyCleanupFailure(t *testing.T) {
 	for _, test := range []struct {
 		name         string
@@ -3089,6 +3155,85 @@ func TestExplicitRollbackFailureIsReportedByDBClose(t *testing.T) {
 	}
 	if err := db.Close(); !errors.Is(err, rollbackErr) {
 		t.Fatalf("DB.Close() error = %v, want the ignored rollback error %v", err, rollbackErr)
+	}
+}
+
+func TestCloseIncludesCanceledBeginSavepointRollbackFailure(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "canceled-begin-close-error.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	closeCalled := false
+	rollbackErr := errors.New("savepoint rollback failed")
+	var releaseSavepointOnce, releaseRollbackOnce sync.Once
+	releaseSavepoint := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	releaseSavepointDriver := func() { releaseSavepointOnce.Do(func() { close(releaseSavepoint) }) }
+	releaseRollbackDriver := func() { releaseRollbackOnce.Do(func() { close(releaseRollback) }) }
+	releaseDriver := func() {
+		releaseSavepointDriver()
+		releaseRollbackDriver()
+	}
+	t.Cleanup(func() {
+		releaseDriver()
+		if !closeCalled {
+			if err := h.Close(); err != nil && !errors.Is(err, rollbackErr) {
+				t.Errorf("close SQLite database during cleanup: %v", err)
+			}
+		}
+	})
+	if err := h.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	savepointStarted := make(chan struct{})
+	rollbackStarted := make(chan struct{})
+	h.writer = sql.OpenDB(&blockingExecConnector{blocks: map[string]blockingExec{
+		"SAVEPOINT STORE_WRITE_1":   {started: savepointStarted, release: releaseSavepoint},
+		"ROLLBACK TO STORE_WRITE_1": {started: rollbackStarted, release: releaseRollback, execErr: rollbackErr},
+	}})
+	h.writer.SetMaxOpenConns(1)
+	h.serverAdminGuard = false
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	beginDone := make(chan error, 1)
+	go func() {
+		_, err := h.BeginWriteTx(ctx)
+		beginDone <- err
+	}()
+	select {
+	case <-savepointStarted:
+	case <-time.After(time.Second):
+		t.Fatal("begin did not reach the blocked savepoint")
+	}
+	cancel()
+	select {
+	case err := <-beginDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("BeginWriteTx() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("BeginWriteTx did not return after cancellation")
+	}
+	releaseSavepointDriver()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(time.Second):
+		t.Fatal("cancellation cleanup did not reach savepoint rollback")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- h.Close() }()
+	select {
+	case <-h.writerGroup.stop:
+	case <-time.After(time.Second):
+		t.Fatal("DB.Close did not stop the grouped writer")
+	}
+	releaseRollbackDriver()
+	closeErr := <-closeDone
+	closeCalled = true
+	if !errors.Is(closeErr, rollbackErr) {
+		t.Fatalf("DB.Close() error = %v, want canceled savepoint rollback error %v", closeErr, rollbackErr)
 	}
 }
 

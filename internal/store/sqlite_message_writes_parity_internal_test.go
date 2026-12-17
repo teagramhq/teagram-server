@@ -427,15 +427,11 @@ func TestSQLiteGeneratedBulkMessageMethodsWriteRows(t *testing.T) {
 		t.Fatalf("duplicate generated upsert changed dialog: before=%v after=%v", beforeDialog, afterDialog)
 	}
 	for name, write := range map[string]func() error{
-		"InsertAlbumMessages": func() error { return queries.InsertAlbumMessages(ctx, dbsqlite.InsertAlbumMessagesParams{}) },
-		"InsertChannelAlbumMessages": func() error {
-			return queries.InsertChannelAlbumMessages(ctx, dbsqlite.InsertChannelAlbumMessagesParams{})
-		},
+		"InsertAlbumMessages":    func() error { return queries.InsertAlbumMessages(ctx, dbsqlite.InsertAlbumMessagesParams{}) },
 		"InsertNewMessageEvents": func() error { return queries.InsertNewMessageEvents(ctx, dbsqlite.InsertNewMessageEventsParams{}) },
 		"InsertChannelNewMessageEvents": func() error {
 			return queries.InsertChannelNewMessageEvents(ctx, dbsqlite.InsertChannelNewMessageEventsParams{})
 		},
-		"UpsertDialogs": func() error { return queries.UpsertDialogs(ctx, dbsqlite.UpsertDialogsParams{}) },
 	} {
 		t.Run("empty/"+name, func(t *testing.T) {
 			if err := write(); err != nil {
@@ -805,6 +801,29 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	if !reflect.DeepEqual(sqliteChannelRows, postgresChannelRows) {
 		t.Fatalf("SQLite channel album = %+v, Postgres = %+v", sqliteChannelRows, postgresChannelRows)
 	}
+	postgresChannelBefore := append([]channelAlbumWriteSnapshot(nil), postgresChannelRows...)
+	sqliteChannelBefore := append([]channelAlbumWriteSnapshot(nil), sqliteChannelRows...)
+	if err := insertMessageWriteChannelAlbum(t, ctx, postgres, db.InsertChannelAlbumMessagesParams{}); err != nil {
+		t.Fatalf("insert empty Postgres channel album: %v", err)
+	}
+	if err := insertMessageWriteChannelAlbum(t, ctx, sqliteStore, db.InsertChannelAlbumMessagesParams{}); err != nil {
+		t.Fatalf("insert empty SQLite channel album: %v", err)
+	}
+	postgresChannelRows, err = readChannelAlbumWriteSnapshots(ctx, postgres, postgresChannel)
+	if err != nil {
+		t.Fatalf("read Postgres channel album after empty insert: %v", err)
+	}
+	sqliteChannelRows, err = readChannelAlbumWriteSnapshots(ctx, sqliteStore, sqliteChannel)
+	if err != nil {
+		t.Fatalf("read SQLite channel album after empty insert: %v", err)
+	}
+	if !reflect.DeepEqual(postgresChannelRows, postgresChannelBefore) || !reflect.DeepEqual(sqliteChannelRows, sqliteChannelBefore) {
+		t.Fatalf("empty channel album insert changed rows: Postgres before=%+v after=%+v; SQLite before=%+v after=%+v",
+			postgresChannelBefore, postgresChannelRows, sqliteChannelBefore, sqliteChannelRows)
+	}
+	if !reflect.DeepEqual(sqliteChannelRows, postgresChannelRows) {
+		t.Fatalf("rows after empty channel album insert differ: SQLite=%+v Postgres=%+v", sqliteChannelRows, postgresChannelRows)
+	}
 	for _, dialect := range []struct {
 		name string
 		rows []channelAlbumWriteSnapshot
@@ -980,6 +999,33 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	}
 	if !reflect.DeepEqual(sqliteDialogs, postgresDialogs) || len(sqliteDialogs) != 2 || sqliteDialogs[0][3] != 8 || sqliteDialogs[0][4] != 3 || sqliteDialogs[1][3] != 10 || sqliteDialogs[1][4] != 5 {
 		t.Fatalf("updated dialogs: SQLite=%v Postgres=%v, want advanced top messages and accumulated unread counts", sqliteDialogs, postgresDialogs)
+	}
+	postgresDialogsBefore := append([][]int64(nil), postgresDialogs...)
+	sqliteDialogsBefore := append([][]int64(nil), sqliteDialogs...)
+	if err := upsertMessageWriteDialogs(t, ctx, postgres, db.UpsertDialogsParams{}); err != nil {
+		t.Fatalf("upsert empty Postgres dialogs: %v", err)
+	}
+	if err := upsertMessageWriteDialogs(t, ctx, sqliteStore, db.UpsertDialogsParams{}); err != nil {
+		t.Fatalf("upsert empty SQLite dialogs: %v", err)
+	}
+	postgresDialogs, err = readMessageWriteIntRows(ctx, postgres,
+		`SELECT owner_id, peer_type, peer_id, top_message, unread_count FROM dialogs ORDER BY owner_id, peer_type, peer_id`,
+		`SELECT owner_id, peer_type, peer_id, top_message, unread_count FROM dialogs ORDER BY owner_id, peer_type, peer_id`, 5)
+	if err != nil {
+		t.Fatalf("read Postgres dialogs after empty upsert: %v", err)
+	}
+	sqliteDialogs, err = readMessageWriteIntRows(ctx, sqliteStore,
+		`SELECT owner_id, peer_type, peer_id, top_message, unread_count FROM dialogs ORDER BY owner_id, peer_type, peer_id`,
+		`SELECT owner_id, peer_type, peer_id, top_message, unread_count FROM dialogs ORDER BY owner_id, peer_type, peer_id`, 5)
+	if err != nil {
+		t.Fatalf("read SQLite dialogs after empty upsert: %v", err)
+	}
+	if !reflect.DeepEqual(postgresDialogs, postgresDialogsBefore) || !reflect.DeepEqual(sqliteDialogs, sqliteDialogsBefore) {
+		t.Fatalf("empty dialog upsert changed rows: Postgres before=%v after=%v; SQLite before=%v after=%v",
+			postgresDialogsBefore, postgresDialogs, sqliteDialogsBefore, sqliteDialogs)
+	}
+	if !reflect.DeepEqual(sqliteDialogs, postgresDialogs) {
+		t.Fatalf("rows after empty dialog upsert differ: SQLite=%v Postgres=%v", sqliteDialogs, postgresDialogs)
 	}
 	duplicateDialogs := db.UpsertDialogsParams{
 		OwnerIds: []int64{postgresOwner.ID, postgresOwner.ID}, PeerType: int16(PeerTypeUser),

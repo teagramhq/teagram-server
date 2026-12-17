@@ -229,11 +229,13 @@ func (db *DB) Close() error {
 			}
 			db.lifecycleCond.Wait()
 		}
-		lifecycleErr := db.lifecycleErr
 		db.lifecycleMu.Unlock()
 		if db.writerGroup != nil {
 			db.writerGroup.close()
 		}
+		db.lifecycleMu.Lock()
+		lifecycleErr := db.lifecycleErr
+		db.lifecycleMu.Unlock()
 
 		var readerErr, writerErr error
 		if db.reader != nil {

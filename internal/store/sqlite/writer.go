@@ -828,7 +828,7 @@ func (group *groupedWrite) run() {
 			terminalErr, abortCleanupErr := abortBatchWithCleanup(errors.Join(err, rollbackCleanupErr), cleanupErr, reportedCleanupErr)
 			return terminalErr, errors.Join(cleanupErr, abortCleanupErr)
 		}
-		finishScope(err, reportedCleanupErr)
+		finishScope(err, cleanupErr)
 		return err, cleanupErr
 	}
 
@@ -938,19 +938,20 @@ func (group *groupedWrite) run() {
 			}
 			return
 		case command := <-activeCommands:
+			var rowsCloseErr error
 			if activeRows != nil && command.kind != groupedRowsClosed {
 				if command.kind != groupedRollback {
 					command.result <- groupedResult{err: ErrRowsOpen}
 					continue
 				}
-				if err := closeActiveRows(); err != nil {
-					if isGroupAbortError(err) {
-						terminalErr := abortBatch(fmt.Errorf("sqlite: close write rows before rollback: %w", err))
+				if rowsCloseErr = closeActiveRows(); rowsCloseErr != nil {
+					if isGroupAbortError(rowsCloseErr) {
+						terminalErr := abortBatch(fmt.Errorf("sqlite: close write rows before rollback: %w", rowsCloseErr))
 						command.result <- groupedResult{err: terminalErr}
 						continue
 					}
 					if scopeErr == nil {
-						scopeErr = err
+						scopeErr = rowsCloseErr
 					}
 				}
 			}
@@ -1076,11 +1077,12 @@ func (group *groupedWrite) run() {
 			case groupedRollback:
 				_, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK TO "+scopeName)
 				_, releaseErr := conn.ExecContext(context.Background(), "RELEASE "+scopeName)
-				err := errors.Join(rollbackErr, releaseErr)
+				rollbackCleanupErr := errors.Join(rollbackErr, releaseErr)
+				err := errors.Join(rowsCloseErr, rollbackCleanupErr)
 				if isGroupAbortError(err) || rollbackErr != nil || releaseErr != nil {
 					err = abortBatch(fmt.Errorf("sqlite: rollback caller savepoint: %w", err), err)
 				} else {
-					finishScope(err, nil)
+					finishScope(err, rowsCloseErr)
 				}
 				command.result <- groupedResult{err: err}
 			}
