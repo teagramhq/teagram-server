@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -84,32 +86,43 @@ func messageWriteRows(ctx context.Context, s *Store, postgresSQL, sqliteSQL stri
 	return s.pool.Query(ctx, postgresSQL, args...)
 }
 
-func insertMessageWriteAlbum(ctx context.Context, s *Store, arg db.InsertAlbumMessagesParams) error {
-	return withMessageWriteTransaction(ctx, s, func(q Querier) error { return q.InsertAlbumMessages(ctx, arg) })
+func insertMessageWriteAlbum(t *testing.T, ctx context.Context, s *Store, arg db.InsertAlbumMessagesParams) error {
+	t.Helper()
+	return withMessageWriteTransaction(t, ctx, s, func(q Querier) error { return q.InsertAlbumMessages(ctx, arg) })
 }
 
-func insertMessageWriteChannelAlbum(ctx context.Context, s *Store, arg db.InsertChannelAlbumMessagesParams) error {
-	return withMessageWriteTransaction(ctx, s, func(q Querier) error { return q.InsertChannelAlbumMessages(ctx, arg) })
+func insertMessageWriteChannelAlbum(t *testing.T, ctx context.Context, s *Store, arg db.InsertChannelAlbumMessagesParams) error {
+	t.Helper()
+	return withMessageWriteTransaction(t, ctx, s, func(q Querier) error { return q.InsertChannelAlbumMessages(ctx, arg) })
 }
 
-func insertMessageWriteEvents(ctx context.Context, s *Store, arg db.InsertNewMessageEventsParams) error {
-	return withMessageWriteTransaction(ctx, s, func(q Querier) error { return q.InsertNewMessageEvents(ctx, arg) })
+func insertMessageWriteEvents(t *testing.T, ctx context.Context, s *Store, arg db.InsertNewMessageEventsParams) error {
+	t.Helper()
+	return withMessageWriteTransaction(t, ctx, s, func(q Querier) error { return q.InsertNewMessageEvents(ctx, arg) })
 }
 
-func insertMessageWriteChannelEvents(ctx context.Context, s *Store, arg db.InsertChannelNewMessageEventsParams) error {
-	return withMessageWriteTransaction(ctx, s, func(q Querier) error { return q.InsertChannelNewMessageEvents(ctx, arg) })
+func insertMessageWriteChannelEvents(t *testing.T, ctx context.Context, s *Store, arg db.InsertChannelNewMessageEventsParams) error {
+	t.Helper()
+	return withMessageWriteTransaction(t, ctx, s, func(q Querier) error { return q.InsertChannelNewMessageEvents(ctx, arg) })
 }
 
-func upsertMessageWriteDialogs(ctx context.Context, s *Store, arg db.UpsertDialogsParams) error {
-	return withMessageWriteTransaction(ctx, s, func(q Querier) error { return q.UpsertDialogs(ctx, arg) })
+func upsertMessageWriteDialogs(t *testing.T, ctx context.Context, s *Store, arg db.UpsertDialogsParams) error {
+	t.Helper()
+	return withMessageWriteTransaction(t, ctx, s, func(q Querier) error { return q.UpsertDialogs(ctx, arg) })
 }
 
-func withMessageWriteTransaction(ctx context.Context, s *Store, write func(Querier) error) error {
+func withMessageWriteTransaction(t *testing.T, ctx context.Context, s *Store, write func(Querier) error) error {
+	t.Helper()
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
+	defer func() {
+		if err := tx.Rollback(ctx); err != nil &&
+			!errors.Is(err, sql.ErrTxDone) && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Errorf("rollback message write transaction during cleanup: %v", err)
+		}
+	}()
 	if err := write(s.queriesForTx(tx)); err != nil {
 		return err
 	}
@@ -496,10 +509,10 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 			PeerLocalIds: []int64{11, 12, 13}, FanoutIds: []int64{81001, 81002, 81003},
 			FileIds: fileIDs, GroupedID: 9101, Entities: entities,
 		}
-		if err := insertMessageWriteAlbum(ctx, s, arg); err != nil {
+		if err := insertMessageWriteAlbum(t, ctx, s, arg); err != nil {
 			t.Fatalf("insert album messages: %v", err)
 		}
-		if err := insertMessageWriteAlbum(ctx, s, db.InsertAlbumMessagesParams{
+		if err := insertMessageWriteAlbum(t, ctx, s, db.InsertAlbumMessagesParams{
 			OwnerIds: []int64{}, LocalIds: []int64{}, PeerType: int16(PeerTypeUser),
 			PeerIds: []int64{}, FromID: sender.ID, Texts: []string{}, Outs: []bool{},
 			RandomIds: []int64{}, PeerLocalIds: []int64{}, FanoutIds: []int64{},
@@ -556,13 +569,13 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 
 	insertEvents := func(s *Store, owner User) {
 		t.Helper()
-		if err := insertMessageWriteEvents(ctx, s, db.InsertNewMessageEventsParams{
+		if err := insertMessageWriteEvents(t, ctx, s, db.InsertNewMessageEventsParams{
 			OwnerIds: []int64{owner.ID, owner.ID, owner.ID}, Pts: []int64{1, 2, 3},
 			Type: int16(EventNewMessage), LocalIds: []int64{1, 2, 3},
 		}); err != nil {
 			t.Fatalf("insert message events: %v", err)
 		}
-		if err := insertMessageWriteEvents(ctx, s, db.InsertNewMessageEventsParams{}); err != nil {
+		if err := insertMessageWriteEvents(t, ctx, s, db.InsertNewMessageEventsParams{}); err != nil {
 			t.Fatalf("insert empty message events: %v", err)
 		}
 	}
@@ -594,7 +607,7 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 			}
 			fileIDs[i] = file.ID
 		}
-		if err := insertMessageWriteChannelAlbum(ctx, s, db.InsertChannelAlbumMessagesParams{
+		if err := insertMessageWriteChannelAlbum(t, ctx, s, db.InsertChannelAlbumMessagesParams{
 			ChannelID: channelID, LocalIds: []int64{1, 2, 3}, FromID: sender.ID,
 			Texts:     []string{"first post", "second post", "third post"},
 			RandomIds: []int64{8201, 8202, 8203}, FileIds: fileIDs,
@@ -602,13 +615,13 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("insert channel album: %v", err)
 		}
-		if err := insertMessageWriteChannelEvents(ctx, s, db.InsertChannelNewMessageEventsParams{
+		if err := insertMessageWriteChannelEvents(t, ctx, s, db.InsertChannelNewMessageEventsParams{
 			ChannelID: channelID, Pts: []int64{11, 12, 13}, Type: int16(EventNewMessage),
 			LocalIds: []int64{1, 2, 3},
 		}); err != nil {
 			t.Fatalf("insert channel album events: %v", err)
 		}
-		if err := insertMessageWriteChannelEvents(ctx, s, db.InsertChannelNewMessageEventsParams{}); err != nil {
+		if err := insertMessageWriteChannelEvents(t, ctx, s, db.InsertChannelNewMessageEventsParams{}); err != nil {
 			t.Fatalf("insert empty channel events: %v", err)
 		}
 		marked, err := s.q.UpdateChannelPostMarker(ctx, db.UpdateChannelPostMarkerParams{
@@ -721,7 +734,7 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	}
 
 	upsertDialogs := func(s *Store, owner, peer User) error {
-		return upsertMessageWriteDialogs(ctx, s, db.UpsertDialogsParams{
+		return upsertMessageWriteDialogs(t, ctx, s, db.UpsertDialogsParams{
 			OwnerIds: []int64{owner.ID, peer.ID}, PeerType: int16(PeerTypeUser),
 			PeerIds: []int64{peer.ID, owner.ID}, TopMessages: []int64{3, 5},
 			UnreadCounts: []int32{1, 2},
@@ -839,7 +852,7 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("insert %s bot event poll copy: %v", pairName, err)
 		}
-		if err := insertMessageWriteEvents(ctx, s, db.InsertNewMessageEventsParams{
+		if err := insertMessageWriteEvents(t, ctx, s, db.InsertNewMessageEventsParams{
 			OwnerIds: ownerIDs, Pts: pts, Type: int16(EventNewMessage), LocalIds: localIDs,
 		}); err != nil {
 			t.Fatalf("insert %s bot events: %v", pairName, err)

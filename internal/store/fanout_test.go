@@ -767,7 +767,7 @@ func TestChatWriteSkipsMemberRemovedAfterSend(t *testing.T) {
 
 // TestChatWriteNeverTouchesOneToOneRows is the F2 control: fanout_id = 0 is the
 // sentinel every 1:1 row carries, so a chat-peer row holding it must be rejected
-// rather than walked as a fan-out — walking it would reach the whole 1:1 table.
+// rather than walked as a fan-out, which would reach the whole 1:1 table.
 func TestChatWriteNeverTouchesOneToOneRows(t *testing.T) {
 	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()

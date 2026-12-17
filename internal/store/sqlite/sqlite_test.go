@@ -2693,7 +2693,9 @@ func TestExplicitRollbackFailureIsReportedByDBClose(t *testing.T) {
 	db := &DB{writer: pool, reader: pool}
 	tx := &Tx{backend: &sqlTxBackend{tx: sqlTx}, ctx: context.Background(), recordError: db.recordResourceError}
 
-	_ = tx.Rollback() //nolint:errcheck // The caller under test discards this error.
+	if err := tx.Rollback(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("explicit rollback error = %v, want injected driver error %v", err, rollbackErr)
+	}
 	select {
 	case <-rollbackStarted:
 	default:
