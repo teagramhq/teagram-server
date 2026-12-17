@@ -49,6 +49,13 @@ type channelPostSummaryQueryParity struct {
 
 type channelPostSummaryRow [5]int64
 
+type channelHistoryExpiredFloorParity struct {
+	Count                int
+	ExpiredPostCount     int64
+	ExpiredBacklogLarger bool
+	VisibleLocalIDs      []int64
+}
+
 func TestChannelPostSummaryQueriesMatchPostgres(t *testing.T) {
 	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
@@ -73,8 +80,8 @@ func TestChannelPostSummaryQueriesMatchPostgres(t *testing.T) {
 		}
 	})
 
-	setChannelPostSummaryIDSource(postgres, []int64{3_000_000_002, 3_000_000_002, 3_000_000_001, 3_000_000_003})
-	setChannelPostSummaryIDSource(sqliteStore, []int64{3_000_000_002, 3_000_000_002, 3_000_000_001, 3_000_000_003})
+	setChannelPostSummaryIDSource(postgres, []int64{3_000_000_002, 3_000_000_002, 3_000_000_001, 3_000_000_003, 3_000_000_004})
+	setChannelPostSummaryIDSource(sqliteStore, []int64{3_000_000_002, 3_000_000_002, 3_000_000_001, 3_000_000_003, 3_000_000_004})
 	postgresFixture := seedChannelPostSummaryParity(t, ctx, postgres, "+15551250351")
 	sqliteFixture := seedChannelPostSummaryParity(t, ctx, sqliteStore, "+15551250351")
 
@@ -262,6 +269,11 @@ func TestChannelPostSummaryQueriesMatchPostgres(t *testing.T) {
 	} {
 		assertChannelDialogTTLSuccessorAfterEvenFloor(t, ctx, fixture.name, fixture.data.store, fixture.data.ownerID)
 	}
+	postgresHistory := assertChannelHistoryExpiredFloor(t, ctx, "Postgres", postgres, postgresFixture.ownerID)
+	sqliteHistory := assertChannelHistoryExpiredFloor(t, ctx, "SQLite", sqliteStore, sqliteFixture.ownerID)
+	if !reflect.DeepEqual(postgresHistory, sqliteHistory) {
+		t.Fatalf("SQLite expired-floor history differs from Postgres: Postgres %+v, SQLite %+v", postgresHistory, sqliteHistory)
+	}
 }
 
 func assertChannelDialogTTLSuccessorAfterEvenFloor(t *testing.T, ctx context.Context, dialect string, s *Store, ownerID int64) {
@@ -321,6 +333,65 @@ func assertChannelDialogTTLSuccessorAfterEvenFloor(t *testing.T, ctx context.Con
 	}
 	if len(peerDialogs) != 1 || peerDialogs[0].TopLocalID != live.LocalID {
 		t.Fatalf("%s peer dialog top = %+v, want live TTL post %d", dialect, peerDialogs, live.LocalID)
+	}
+}
+
+func assertChannelHistoryExpiredFloor(t *testing.T, ctx context.Context, dialect string, s *Store, ownerID int64) channelHistoryExpiredFloorParity {
+	t.Helper()
+	channel, err := s.CreateChannel(ctx, ownerID, "Expired backlog floor "+dialect, "", true)
+	if err != nil {
+		t.Fatalf("create %s expired-floor channel: %v", dialect, err)
+	}
+	post := func(text string, randomID int64) ChannelMessage {
+		t.Helper()
+		message, _, duplicate, err := s.PostChannelMessage(ctx, channel.ID, ownerID, text, randomID, nil, 0)
+		if err != nil || duplicate {
+			t.Fatalf("post %s %q: duplicate=%v err=%v", dialect, text, duplicate, err)
+		}
+		return message
+	}
+	floorPost := post("post at history floor", 85001)
+	if _, err := s.pool.Exec(ctx, `UPDATE channels SET ttl_period = 86400 WHERE id = $1`, channel.ID); err != nil {
+		t.Fatalf("enable %s history TTL: %v", dialect, err)
+	}
+	expiredBefore := post("expired before live post", 85002)
+	live := post("unexpired post at floor suffix", 85003)
+	expiredAfter := post("expired after live post", 85004)
+	if floorPost.LocalID != 2 || expiredBefore.LocalID != 3 || live.LocalID != 4 || expiredAfter.LocalID != 5 {
+		t.Fatalf("%s history post IDs = %d, %d, %d, %d; want 2, 3, 4, 5", dialect, floorPost.LocalID, expiredBefore.LocalID, live.LocalID, expiredAfter.LocalID)
+	}
+	if err := setChannelPostSummaryExpiry(ctx, s, channel.ID, expiredBefore.LocalID, time.Now().UTC().Add(-time.Hour)); err != nil {
+		t.Fatalf("expire post 3 in %s: %v", dialect, err)
+	}
+	if err := setChannelPostSummaryExpiry(ctx, s, channel.ID, live.LocalID, time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatalf("keep post 4 live in %s: %v", dialect, err)
+	}
+	if err := setChannelPostSummaryExpiry(ctx, s, channel.ID, expiredAfter.LocalID, time.Now().UTC().Add(-time.Hour)); err != nil {
+		t.Fatalf("expire post 5 in %s: %v", dialect, err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE channel_participants SET available_min_id = 2 WHERE channel_id = $1 AND user_id = $2`, channel.ID, ownerID); err != nil {
+		t.Fatalf("set %s history floor: %v", dialect, err)
+	}
+
+	historyCount, err := s.q.CountChannelHistory(ctx, db.CountChannelHistoryParams{ChannelID: channel.ID, OwnerID: ownerID})
+	if err != nil {
+		t.Fatalf("count %s expired-floor history: %v", dialect, err)
+	}
+	if !historyCount.ExpiredBacklogLarger || historyCount.ExpiredPostCount != 2 {
+		t.Fatalf("%s expired-floor summary = backlog larger %v, expired %d; want true and 2", dialect, historyCount.ExpiredBacklogLarger, historyCount.ExpiredPostCount)
+	}
+	visible, count, err := s.ChannelHistoryWithOffset(ctx, channel.ID, ownerID, 0, 0, 0, 0, 0, 10)
+	if err != nil {
+		t.Fatalf("read %s expired-floor history page: %v", dialect, err)
+	}
+	if count != 1 || len(visible) != 1 || visible[0].LocalID != live.LocalID {
+		t.Fatalf("%s expired-floor page count=%d rows=%+v; want count 1 with only post 4", dialect, count, visible)
+	}
+	return channelHistoryExpiredFloorParity{
+		Count:                count,
+		ExpiredPostCount:     historyCount.ExpiredPostCount,
+		ExpiredBacklogLarger: historyCount.ExpiredBacklogLarger,
+		VisibleLocalIDs:      []int64{visible[0].LocalID},
 	}
 }
 

@@ -14,7 +14,6 @@ import (
 )
 
 func TestForwardChannelSourceUsesStoredPostData(t *testing.T) {
-	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel fixture")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -60,7 +59,6 @@ func TestForwardChannelSourceUsesStoredPostData(t *testing.T) {
 }
 
 func TestForwardChannelSourceRejectsNonLivePostsAtomically(t *testing.T) {
-	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel fixture")
 	t.Parallel()
 	cases := []struct {
 		name      string
@@ -106,7 +104,6 @@ func TestForwardChannelSourceRejectsNonLivePostsAtomically(t *testing.T) {
 }
 
 func TestForwardChannelSourcePreservesDuplicateRequestMapping(t *testing.T) {
-	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel fixture")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

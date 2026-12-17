@@ -32,6 +32,8 @@ func channelSummaryQuerySteps(t *testing.T, store *DB, sqlText string, values ma
 	t.Helper()
 	isChannelDialogs := sqlText == channelDialogsForUserSummarySQL
 	isPeerChannelDialogs := sqlText == peerChannelDialogsForOwnerSummarySQL
+	isChannelReadState := sqlText == channelReadStateForViewerSummarySQL
+	isOwnerUnread := sqlText == unreadCountForOwnerSummarySQL
 	var args []any
 	sqlText = channelSummaryCostArgPattern.ReplaceAllStringFunc(sqlText, func(arg string) string {
 		name := channelSummaryCostArgPattern.FindStringSubmatch(arg)[1]
@@ -81,13 +83,22 @@ func channelSummaryQuerySteps(t *testing.T, store *DB, sqlText string, values ma
 		rowCount := 0
 		var topLocalID int64
 		var peerTopLocalID int64
+		var unreadCount int64
 		for stmt.Step() {
 			rowCount++
 			if isChannelDialogs {
+				unreadCount = stmt.ColumnInt64(15)
 				topLocalID = stmt.ColumnInt64(25)
 			}
 			if isPeerChannelDialogs {
+				unreadCount = stmt.ColumnInt64(18)
 				peerTopLocalID = stmt.ColumnInt64(26)
+			}
+			if isChannelReadState {
+				unreadCount = stmt.ColumnInt64(1)
+			}
+			if isOwnerUnread {
+				unreadCount = stmt.ColumnInt64(0)
 			}
 		}
 		if err := stmt.Err(); err != nil {
@@ -117,6 +128,9 @@ func channelSummaryQuerySteps(t *testing.T, store *DB, sqlText string, values ma
 			if peerTopLocalID != wantTopLocalID {
 				return fmt.Errorf("peer channel dialog top local ID = %d, want %d", peerTopLocalID, wantTopLocalID)
 			}
+		}
+		if wantUnreadCount, ok := values["unread_count"].(int64); ok && unreadCount != wantUnreadCount {
+			return fmt.Errorf("summary query unread count = %d, want %d", unreadCount, wantUnreadCount)
 		}
 		steps = stmt.Status(sqlite3.STMTSTATUS_VM_STEP, false)
 		return nil
@@ -421,6 +435,116 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 	t.Run("TTL dialog previews stay flat below expired suffixes", func(t *testing.T) {
 		measureTTLDialogCosts(t)
 	})
+}
+
+func TestChannelUnreadQueriesStayFlatWithCompleteSummaries(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, err := Open(filepath.Join(t.TempDir(), "channel-summary-complete-cost.db"), make([]byte, 32), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	for _, statement := range []string{
+		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot'), (4, 'bot'), (5, 'bot'), (6, 'bot')`,
+		`INSERT INTO channels (id, title, creator_id) VALUES (1, 'small complete summary', 2), (2, 'large complete summary', 5)`,
+		`INSERT INTO channel_state (channel_id, next_local_id) VALUES (1, 101), (2, 10001)`,
+		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (2, 4)`,
+		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id IN (1, 2)`,
+	} {
+		if _, err := store.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("seed complete-summary cost fixture: %v", err)
+		}
+	}
+	disableChannelMessageFixtureMaintenance(t, store)
+	if _, err := store.ExecContext(ctx, `
+		WITH RECURSIVE
+		histories(channel_id, size, viewer_id, author_id) AS (
+			VALUES (1, 100, 1, 2), (2, 10000, 4, 5)
+		),
+		ids(local_id) AS (
+			SELECT 1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < 10000
+		)
+		INSERT INTO channel_messages(channel_id, local_id, from_id, date, message, deleted, expires_at)
+		SELECT histories.channel_id, ids.local_id,
+		       CASE WHEN ids.local_id % 2 = 0 THEN histories.viewer_id ELSE histories.author_id END,
+		       1700000000000000 + ids.local_id, 'complete summary cost post', 0, NULL
+		FROM histories JOIN ids ON ids.local_id <= histories.size
+	`); err != nil {
+		t.Fatalf("seed complete-summary source posts: %v", err)
+	}
+	if _, err := store.ExecContext(ctx, `
+		INSERT INTO channel_read_state(channel_id, user_id, read_max_id)
+		VALUES (1, 1, 90), (2, 4, 9000)
+		ON CONFLICT(channel_id, user_id) DO UPDATE SET read_max_id = excluded.read_max_id
+	`); err != nil {
+		t.Fatalf("seed complete-summary read markers: %v", err)
+	}
+	if _, err := store.ExecContext(ctx, `UPDATE channel_post_summary_state SET ready = 1 WHERE channel_id IN (1, 2)`); err != nil {
+		t.Fatalf("rebuild complete channel summaries: %v", err)
+	}
+
+	type result struct {
+		steps map[string]int
+		nodes int64
+	}
+	measure := func(channelID, userID, size, wantUnread int64) result {
+		t.Helper()
+		var ready bool
+		if err := store.reader.QueryRowContext(ctx, `
+			SELECT ready FROM channel_post_summary_state WHERE channel_id = ?1
+		`, channelID).Scan(&ready); err != nil || !ready {
+			t.Fatalf("channel %d summary readiness = %v, err %v; want ready", channelID, ready, err)
+		}
+		var nodes int64
+		if err := store.reader.QueryRowContext(ctx, `
+			SELECT count(*) FROM channel_post_summaries WHERE channel_id = ?1
+		`, channelID).Scan(&nodes); err != nil {
+			t.Fatalf("count channel %d complete summary nodes: %v", channelID, err)
+		}
+		if nodes < size*2 {
+			t.Fatalf("channel %d has %d summary nodes for %d posts, want at least two complete scope leaves per post", channelID, nodes, size)
+		}
+		values := map[string]any{
+			"channel_id":     channelID,
+			"channel_ids":    fmt.Sprintf("[%d]", channelID),
+			"exclude_pinned": int64(0),
+			"owner_id":       userID,
+			"user_id":        userID,
+			"top_local_id":   size,
+			"unread_count":   wantUnread,
+		}
+		steps := map[string]int{
+			"ChannelDialogsForUser":      channelSummaryQuerySteps(t, store, channelDialogsForUserSummarySQL, values),
+			"PeerChannelDialogsForOwner": channelSummaryQuerySteps(t, store, peerChannelDialogsForOwnerSummarySQL, values),
+			"ChannelReadStateForViewer":  channelSummaryQuerySteps(t, store, channelReadStateForViewerSummarySQL, values),
+			"UnreadCountForOwner":        channelSummaryQuerySteps(t, store, unreadCountForOwnerSummarySQL, values),
+		}
+		return result{steps: steps, nodes: nodes}
+	}
+
+	small := measure(1, 1, 100, 5)
+	large := measure(2, 4, 10000, 500)
+	if large.nodes < small.nodes*50 {
+		t.Fatalf("complete summary rows grew too little: 100 posts had %d nodes, 10,000 had %d", small.nodes, large.nodes)
+	}
+	for _, query := range []string{
+		"ChannelDialogsForUser",
+		"PeerChannelDialogsForOwner",
+		"ChannelReadStateForViewer",
+		"UnreadCountForOwner",
+	} {
+		smallSteps := small.steps[query]
+		largeSteps := large.steps[query]
+		t.Logf("%s with complete summaries: 100 posts used %d VM steps; 10,000 used %d; summary nodes %d vs %d", query, smallSteps, largeSteps, small.nodes, large.nodes)
+		if largeSteps > smallSteps+500 {
+			t.Errorf("%s cost grew with complete summary history: 100 posts used %d VM steps, 10,000 used %d", query, smallSteps, largeSteps)
+		}
+	}
 }
 
 type channelSummaryCostSuffix struct {

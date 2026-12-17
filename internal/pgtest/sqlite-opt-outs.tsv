@@ -142,7 +142,6 @@ TestChannelPostExpiringSummaryRebuildIsAtomicAndRetries	uses PostgreSQL channel 
 TestChannelPostExpiringSummaryRebuildSerializesWithTTLPosts	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
 TestChannelPostSummaryInitializationAndSourceMutationsSerialize	tests PostgreSQL row-lock serialization for summary initialization
 TestChannelPostSummaryMigrationIsAdditiveAndTransactional	uses PostgreSQL migration history and schema inspection
-TestChannelPostSummaryFailedRebuildStaysUnavailableAndRetries	uses PostgreSQL CHECK constraint DDL to inject a failed rebuild
 TestChannelPostSummaryTriggersMaintainMutationsAndFailClosed	installs PostgreSQL triggers and checks trigger rollback behavior
 TestChannelPostsFullTextIndex	uses PostgreSQL full-text SQL through StorePool
 TestChannelPostsFullTextIndexUsesGINIndex	inspects the PostgreSQL GIN index through StorePool
@@ -267,7 +266,6 @@ TestDeleteMessagesConcurrentSelfDeleteFailsClosed	calls SQLite PENDING query Nex
 TestDeleteMessagesOneSided	calls SQLite PENDING query PollIDsForMessageCopies
 TestDeleteMessagesSelfOnlyAcrossPeerTypes	calls SQLite PENDING query NextFanoutID
 TestDeleteUploadParts	calls SQLite PENDING query UpsertUploadPart
-TestDeletedChannelPostSweepResumesAcrossCalls	requires SQLite transaction savepoints for a channel fixture
 TestDeletingCurrentProfilePhotoFreesGalleryCapacity	uses PostgreSQL upload locking and the unported UpsertUploadPart query
 TestDemoWipeGenerationMigrationSeedsOneOpaqueValue	inspects Postgres migration constraints and direct pool state
 TestDialogCountBackfillsReleaseLocksPerOwner	uses PostgreSQL migration history and schema inspection
@@ -389,11 +387,7 @@ TestFleetSnapshotPublicationIsAtomicWhenTelemetryTableIsLocked	uses PostgreSQL f
 TestFleetSnapshotReaderReturnsErrorWhenTelemetryIsLocked	uses PostgreSQL fleet snapshot transactions and lock semantics
 TestFleetSnapshotRejectsInvalidMetadataAndAccountRows	uses PostgreSQL fleet snapshot transactions and lock semantics
 TestFleetSnapshotReplicaOrderIsStable	uses StorePool raw SQL for fleet snapshot assertions
-TestForwardChannelSourcePreservesDuplicateRequestMapping	requires SQLite transaction savepoints for a channel fixture
-TestForwardChannelSourceRejectsNonLivePostsAtomically	requires SQLite transaction savepoints for a channel fixture
-TestForwardChannelSourceUsesStoredPostData	requires SQLite transaction savepoints for a channel fixture
 TestForwardFailsClosedOnAbsentFileRow	uses StorePool raw SQL to erase a file row
-TestForwardMessagesDedupReportsTheStoredPts	calls SQLite PENDING queries for message locking or unread state
 TestForwardResendOfAnErasedFileIsRefused	uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries
 TestForwardSerializesAgainstFileRowRemoval	uses PostgreSQL row lock contention for file references
 TestForwardSkipsTombstoningPostsBeforeSharedFileLock	uses PostgreSQL control connections and row locks for forward authorization
@@ -527,7 +521,6 @@ TestNotifyFanoutSharesOneBudgetWhenPoolIsSaturated	tests PostgreSQL pool saturat
 TestNotifyHasFiniteBudgetWhenPoolIsSaturated	tests PostgreSQL pool saturation and notification deadlines
 TestNotifyReachesRawListener	tests PostgreSQL LISTEN/NOTIFY transport
 TestNotifySettingsCapAllowsUpdatesAndPrunesRemovedPeers	uses StorePool raw SQL to seed dialog visibility rows
-TestOneToOneDedupMirrorFallbackToCurrentPtsIsLogged	calls SQLite PENDING queries for message locking or unread state
 TestOpenAcceptsSchemaWithoutPublicListenerBudgets	uses PostgreSQL migration history and schema inspection
 TestOpenRefusesPoolWithoutAssemblyHeadroom	tests PostgreSQL pool headroom configuration
 TestOpenRejectsInvalidDialogsOwnerPageIdx	uses PostgreSQL migration history and schema inspection
