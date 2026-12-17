@@ -100,6 +100,20 @@ func sqliteGeneratedArrayValue(values any, index int) (any, error) {
 	return array.Index(index).Interface(), nil
 }
 
+func sqliteGeneratedOptionalArrayValue(values any, index int) (any, error) {
+	array := reflect.ValueOf(values)
+	if !array.IsValid() || array.Kind() != reflect.Slice {
+		return nil, fmt.Errorf("sqlite: generated optional array value is not a slice")
+	}
+	if index < 0 {
+		return nil, fmt.Errorf("sqlite: generated optional array index %d out of range (length %d)", index, array.Len())
+	}
+	if index >= array.Len() {
+		return nil, nil
+	}
+	return array.Index(index).Interface(), nil
+}
+
 func sqliteGeneratedArrayValues(index int, arrays ...any) ([]any, error) {
 	values := make([]any, len(arrays))
 	for i, array := range arrays {

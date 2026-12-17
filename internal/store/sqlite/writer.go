@@ -652,7 +652,7 @@ func (group *groupedWrite) run() {
 			conn = nil
 		}
 		for _, item := range committed {
-			item.tx.complete(batchErr)
+			item.tx.completeWithCleanup(batchErr, cleanupErr)
 		}
 		committed = nil
 		batchExpired = false
@@ -782,10 +782,10 @@ func (group *groupedWrite) run() {
 			cleanupErr = errors.Join(cleanupErr, batchCleanupErr)
 		}
 		if active != nil {
-			active.completeWithCleanup(err, reportedErr)
+			active.completeWithCleanup(err, cleanupErr)
 			active = nil
-		} else if reportedErr != nil {
-			group.db.recordResourceError(reportedErr)
+		} else if cleanupErr != nil {
+			group.db.recordResourceError(cleanupErr)
 		}
 		for _, tx := range pending {
 			tx.started <- err
@@ -806,14 +806,14 @@ func (group *groupedWrite) run() {
 
 	cancelActive := func(err, cleanupErr, reportedCleanupErr error) (error, error) {
 		if isGroupAbortError(cleanupErr) {
-			terminalErr, abortCleanupErr := abortBatchWithCleanup(errors.Join(err, cleanupErr), reportedCleanupErr)
+			terminalErr, abortCleanupErr := abortBatchWithCleanup(errors.Join(err, cleanupErr), cleanupErr, reportedCleanupErr)
 			return terminalErr, errors.Join(cleanupErr, abortCleanupErr)
 		}
 		if closeErr := closeActiveRows(); closeErr != nil {
 			cleanupErr = errors.Join(cleanupErr, closeErr)
 			err = errors.Join(err, closeErr)
 			if isGroupAbortError(closeErr) {
-				terminalErr, abortCleanupErr := abortBatchWithCleanup(err, reportedCleanupErr)
+				terminalErr, abortCleanupErr := abortBatchWithCleanup(err, cleanupErr, reportedCleanupErr)
 				return terminalErr, errors.Join(cleanupErr, abortCleanupErr)
 			}
 		}
@@ -825,7 +825,7 @@ func (group *groupedWrite) run() {
 		rollbackCleanupErr := errors.Join(rollbackErr, releaseErr)
 		if rollbackCleanupErr != nil {
 			cleanupErr = errors.Join(cleanupErr, rollbackCleanupErr)
-			terminalErr, abortCleanupErr := abortBatchWithCleanup(errors.Join(err, rollbackCleanupErr), reportedCleanupErr)
+			terminalErr, abortCleanupErr := abortBatchWithCleanup(errors.Join(err, rollbackCleanupErr), cleanupErr, reportedCleanupErr)
 			return terminalErr, errors.Join(cleanupErr, abortCleanupErr)
 		}
 		finishScope(err, reportedCleanupErr)
@@ -841,7 +841,7 @@ func (group *groupedWrite) run() {
 			if cleanupErr != nil {
 				slog.Default().Error("sqlite: caller savepoint rollback cleanup failed", "err", cleanupErr)
 			}
-			return abortBatch(terminalErr)
+			return abortBatch(terminalErr, cleanupErr)
 		}
 		finishScope(terminalErr, nil)
 		return terminalErr
@@ -1078,7 +1078,7 @@ func (group *groupedWrite) run() {
 				_, releaseErr := conn.ExecContext(context.Background(), "RELEASE "+scopeName)
 				err := errors.Join(rollbackErr, releaseErr)
 				if isGroupAbortError(err) || rollbackErr != nil || releaseErr != nil {
-					err = abortBatch(fmt.Errorf("sqlite: rollback caller savepoint: %w", err))
+					err = abortBatch(fmt.Errorf("sqlite: rollback caller savepoint: %w", err), err)
 				} else {
 					finishScope(err, nil)
 				}

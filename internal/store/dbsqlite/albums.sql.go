@@ -353,7 +353,6 @@ func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessag
 		MessageWriteArrayLength{Name: "PeerLocalIds", Length: len(arg.PeerLocalIds)},
 		MessageWriteArrayLength{Name: "FanoutIds", Length: len(arg.FanoutIds)},
 		MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
-		MessageWriteArrayLength{Name: "Entities", Length: len(arg.Entities)},
 	); err != nil {
 		return err
 	}
@@ -361,11 +360,16 @@ func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessag
 	for i, ownerID := range arg.OwnerIds {
 		arrayValues, err := sqliteGeneratedArrayValues(i,
 			arg.LocalIds, arg.PeerIds, arg.Texts, arg.Outs, arg.RandomIds,
-			arg.PeerLocalIds, arg.FanoutIds, arg.FileIds, arg.Entities,
+			arg.PeerLocalIds, arg.FanoutIds, arg.FileIds,
 		)
 		if err != nil {
 			return err
 		}
+		entities, err := sqliteGeneratedOptionalArrayValue(arg.Entities, i)
+		if err != nil {
+			return err
+		}
+		arrayValues = append(arrayValues, entities)
 		rows[i] = append([]any{ownerID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
@@ -428,17 +432,24 @@ func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChan
 		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
 		MessageWriteArrayLength{Name: "Texts", Length: len(arg.Texts)},
 		MessageWriteArrayLength{Name: "RandomIds", Length: len(arg.RandomIds)},
-		MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
-		MessageWriteArrayLength{Name: "Entities", Length: len(arg.Entities)},
 	); err != nil {
 		return err
 	}
 	rows := make([][]any, len(arg.LocalIds))
 	for i, localID := range arg.LocalIds {
-		arrayValues, err := sqliteGeneratedArrayValues(i, arg.Texts, arg.RandomIds, arg.FileIds, arg.Entities)
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.Texts, arg.RandomIds)
 		if err != nil {
 			return err
 		}
+		fileID, err := sqliteGeneratedOptionalArrayValue(arg.FileIds, i)
+		if err != nil {
+			return err
+		}
+		entities, err := sqliteGeneratedOptionalArrayValue(arg.Entities, i)
+		if err != nil {
+			return err
+		}
+		arrayValues = append(arrayValues, fileID, entities)
 		rows[i] = append([]any{localID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)

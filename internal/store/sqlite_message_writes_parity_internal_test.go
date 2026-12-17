@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
@@ -41,6 +42,7 @@ type channelAlbumWriteSnapshot struct {
 	Text       string
 	RandomID   int64
 	FileID     int64
+	FileIDNull bool
 	ReplyToID  int64
 	GroupedID  int64
 	PostAuthor string
@@ -187,12 +189,15 @@ func readChannelAlbumWriteSnapshots(ctx context.Context, s *Store, channelID int
 	var result []channelAlbumWriteSnapshot
 	for rows.Next() {
 		var row channelAlbumWriteSnapshot
+		var fileID sql.NullInt64
 		if err := rows.Scan(
-			&row.LocalID, &row.FromID, &row.Text, &row.RandomID, &row.FileID,
+			&row.LocalID, &row.FromID, &row.Text, &row.RandomID, &fileID,
 			&row.ReplyToID, &row.GroupedID, &row.PostAuthor, &row.Entities,
 		); err != nil {
 			return nil, err
 		}
+		row.FileID = fileID.Int64
+		row.FileIDNull = !fileID.Valid
 		row.Entities = normalizeMessageWriteJSON(row.Entities)
 		result = append(result, row)
 	}
@@ -288,6 +293,67 @@ func TestSQLiteGeneratedBulkMessageMethodsWriteRows(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("generated channel album insert: %v", err)
 	}
+	if err := queries.InsertAlbumMessages(ctx, dbsqlite.InsertAlbumMessagesParams{
+		OwnerIds: []int64{owner.ID, owner.ID}, LocalIds: []int64{32, 33}, PeerType: int16(PeerTypeUser),
+		PeerIds: []int64{peer.ID, peer.ID}, FromID: owner.ID, Texts: []string{"short file album", "short file album tail"},
+		Outs: []bool{true, true}, RandomIds: []int64{34, 35}, PeerLocalIds: []int64{36, 37},
+		FanoutIds: []int64{34002, 34003}, FileIds: []int64{file.ID, file.ID}, GroupedID: 38, Entities: []string{"[]"},
+	}); err != nil {
+		t.Fatalf("generated album insert with nullable array tails: %v", err)
+	}
+	if err := queries.InsertChannelAlbumMessages(ctx, dbsqlite.InsertChannelAlbumMessagesParams{
+		ChannelID: channelID, LocalIds: []int64{42, 43}, FromID: owner.ID,
+		Texts:     []string{"short file channel album", "short file channel album tail"},
+		RandomIds: []int64{44, 45}, FileIds: []int64{file.ID}, GroupedID: 46, Entities: []string{"[]"},
+	}); err != nil {
+		t.Fatalf("generated channel album insert with nullable array tails: %v", err)
+	}
+	assertNullableGeneratedTail := func(table, ownerColumn string, entityID, firstLocalID, lastLocalID int64, fileTailNull bool) {
+		t.Helper()
+		query := fmt.Sprintf(`
+			SELECT local_id, COALESCE(file_id, 0), file_id IS NULL, entities IS NULL
+			FROM %s WHERE %s = ?1 AND local_id BETWEEN ?2 AND ?3 ORDER BY local_id`, table, ownerColumn)
+		rows, err := store.pool.Query(ctx, query, entityID, firstLocalID, lastLocalID)
+		if err != nil {
+			t.Fatalf("read generated %s nullable array tails: %v", table, err)
+		}
+		defer rows.Close()
+		lastWant := struct {
+			localID, fileID, fileNull, entitiesNull int64
+		}{localID: lastLocalID, entitiesNull: 1}
+		if fileTailNull {
+			lastWant.fileNull = 1
+		} else {
+			lastWant.fileID = file.ID
+		}
+		for i, want := range []struct {
+			localID, fileID, fileNull, entitiesNull int64
+		}{
+			{localID: firstLocalID, fileID: file.ID},
+			lastWant,
+		} {
+			if !rows.Next() {
+				t.Fatalf("generated %s nullable tail row %d missing: %v", table, i, rows.Err())
+			}
+			var got struct {
+				localID, fileID, fileNull, entitiesNull int64
+			}
+			if err := rows.Scan(&got.localID, &got.fileID, &got.fileNull, &got.entitiesNull); err != nil {
+				t.Fatalf("scan generated %s nullable tail row: %v", table, err)
+			}
+			if got != want {
+				t.Fatalf("generated %s nullable tail row = %+v, want %+v", table, got, want)
+			}
+		}
+		if rows.Next() {
+			t.Fatalf("generated %s nullable tail returned extra rows", table)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("iterate generated %s nullable tail: %v", table, err)
+		}
+	}
+	assertNullableGeneratedTail("messages", "owner_id", owner.ID, 32, 33, false)
+	assertNullableGeneratedTail("channel_messages", "channel_id", channelID, 42, 43, true)
 	if err := queries.InsertNewMessageEvents(ctx, dbsqlite.InsertNewMessageEventsParams{
 		OwnerIds: []int64{owner.ID}, Pts: []int64{51}, Type: int16(EventNewMessage), LocalIds: []int64{31},
 	}); err != nil {
@@ -309,15 +375,15 @@ func TestSQLiteGeneratedBulkMessageMethodsWriteRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read generated album row: %v", err)
 	}
-	if len(messages) != 1 || messages[0].FanoutID != 34001 || messages[0].FileID != file.ID {
-		t.Fatalf("generated album rows = %+v, want fanout 34001 and file %d", messages, file.ID)
+	if len(messages) != 3 || messages[0].FanoutID != 34001 || messages[0].FileID != file.ID {
+		t.Fatalf("generated album rows = %+v, want the original row plus two nullable-tail rows", messages)
 	}
 	channelRows, err := readChannelAlbumWriteSnapshots(ctx, store, channelID)
 	if err != nil {
 		t.Fatalf("read generated channel album row: %v", err)
 	}
-	if len(channelRows) != 1 || channelRows[0].FileID != file.ID {
-		t.Fatalf("generated channel album rows = %+v, want file %d", channelRows, file.ID)
+	if len(channelRows) != 3 || channelRows[0].FileID != file.ID {
+		t.Fatalf("generated channel album rows = %+v, want the original row plus two nullable-tail rows", channelRows)
 	}
 	beforeEvents, err := readMessageWriteIntRows(ctx, store,
 		`SELECT pts, local_id FROM message_events WHERE owner_id = $1 ORDER BY pts`,
@@ -700,6 +766,34 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	}
 	insertChannelAlbumWithMissingTrailingEntity(postgres, postgresOwner, postgresSender, postgresChannel)
 	insertChannelAlbumWithMissingTrailingEntity(sqliteStore, sqliteOwner, sqliteSender, sqliteChannel)
+	insertChannelAlbumWithShortFileIDs := func(s *Store, owner, sender User, channelID int64) []int64 {
+		t.Helper()
+		fileIDs := make([]int64, 2)
+		for i := range fileIDs {
+			file, err := s.AllocateFile(ctx, owner.ID, 1, "image/jpeg", "album.jpg", 1_000)
+			if err != nil {
+				t.Fatalf("allocate channel album file: %v", err)
+			}
+			fileIDs[i] = file.ID
+		}
+		if err := insertMessageWriteChannelAlbum(t, ctx, s, db.InsertChannelAlbumMessagesParams{
+			ChannelID: channelID, LocalIds: []int64{6, 7}, FromID: sender.ID,
+			Texts: []string{"file post", "file post"}, RandomIds: []int64{8206, 8207},
+			FileIds: fileIDs, GroupedID: 9203, Entities: []string{"", ""},
+		}); err != nil {
+			t.Fatalf("insert channel album with complete file IDs: %v", err)
+		}
+		if err := insertMessageWriteChannelAlbum(t, ctx, s, db.InsertChannelAlbumMessagesParams{
+			ChannelID: channelID, LocalIds: []int64{8, 9}, FromID: sender.ID,
+			Texts: []string{"short file post", "short file post tail"}, RandomIds: []int64{8208, 8209},
+			FileIds: fileIDs[:1], GroupedID: 9204, Entities: []string{"", ""},
+		}); err != nil {
+			t.Fatalf("insert channel album with short file IDs: %v", err)
+		}
+		return fileIDs
+	}
+	postgresChannelFileIDs := insertChannelAlbumWithShortFileIDs(postgres, postgresOwner, postgresSender, postgresChannel)
+	sqliteChannelFileIDs := insertChannelAlbumWithShortFileIDs(sqliteStore, sqliteOwner, sqliteSender, sqliteChannel)
 	postgresChannelRows, err := readChannelAlbumWriteSnapshots(ctx, postgres, postgresChannel)
 	if err != nil {
 		t.Fatalf("read Postgres channel album: %v", err)
@@ -718,10 +812,31 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 		{name: "Postgres", rows: postgresChannelRows},
 		{name: "SQLite", rows: sqliteChannelRows},
 	} {
-		if len(dialect.rows) != 5 ||
-			dialect.rows[3].Entities != normalizeMessageWriteJSON(boldEntities) ||
+		if len(dialect.rows) != 9 {
+			t.Errorf("%s channel album row count = %d, want 9", dialect.name, len(dialect.rows))
+			continue
+		}
+		if dialect.rows[3].Entities != normalizeMessageWriteJSON(boldEntities) ||
 			dialect.rows[4].Entities != "" {
-			t.Errorf("%s channel album entities = %+v, want the missing trailing entity stored as NULL", dialect.name, dialect.rows)
+			t.Errorf("%s channel album entities = %+v, want nine rows with the missing trailing entity stored as NULL", dialect.name, dialect.rows)
+		}
+	}
+	for _, fixture := range []struct {
+		name    string
+		rows    []channelAlbumWriteSnapshot
+		fileIDs []int64
+	}{
+		{name: "Postgres", rows: postgresChannelRows, fileIDs: postgresChannelFileIDs},
+		{name: "SQLite", rows: sqliteChannelRows, fileIDs: sqliteChannelFileIDs},
+	} {
+		if len(fixture.rows) != 9 {
+			continue
+		}
+		if fixture.rows[5].FileIDNull || fixture.rows[5].FileID != fixture.fileIDs[0] ||
+			fixture.rows[6].FileIDNull || fixture.rows[6].FileID != fixture.fileIDs[1] ||
+			fixture.rows[7].FileIDNull || fixture.rows[7].FileID != fixture.fileIDs[0] ||
+			!fixture.rows[8].FileIDNull {
+			t.Errorf("%s channel album file IDs = %+v, want complete IDs followed by a nullable missing tail", fixture.name, fixture.rows[5:])
 		}
 	}
 	for _, dialect := range []struct {
@@ -1741,6 +1856,39 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	}
 }
 
+func TestPostgresShortPTSArrayAbortsTransaction(t *testing.T) {
+	pgtest.SkipSQLiteParity(t)
+	t.Parallel()
+	ctx, postgres, _ := openMessageWritesParityPair(t)
+	owner, err := postgres.CreateUser(ctx, "+15559872000")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	tx, err := postgres.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin Postgres transaction: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Errorf("rollback Postgres transaction: %v", err)
+		}
+	})
+	if err := postgres.queriesForDBTX(tx).InsertNewMessageEvents(ctx, db.InsertNewMessageEventsParams{
+		OwnerIds: []int64{owner.ID, owner.ID}, Pts: []int64{1},
+		Type: int16(EventNewMessage), LocalIds: []int64{1, 2},
+	}); err == nil {
+		t.Fatal("Postgres accepted an event batch with a short PTS array")
+	}
+	if _, err := tx.Exec(ctx, "SELECT 1"); err == nil {
+		t.Fatal("Postgres transaction remained usable after the short PTS statement error")
+	} else {
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "25P02" {
+			t.Fatalf("transaction state error = %v, want PostgreSQL 25P02", err)
+		}
+	}
+}
+
 func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
@@ -1778,6 +1926,14 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 				channelID, dialect.name+" validation channel", dialect.owner.ID, true,
 			); err != nil {
 				t.Fatalf("seed channel: %v", err)
+			}
+			fileIDs := make([]int64, 2)
+			for i := range fileIDs {
+				file, err := dialect.store.AllocateFile(ctx, dialect.owner.ID, 1, "image/jpeg", "validation.jpg", 1_000)
+				if err != nil {
+					t.Fatalf("allocate valid file fixture: %v", err)
+				}
+				fileIDs[i] = file.ID
 			}
 			newDialogs := func(caseID int) db.UpsertDialogsParams {
 				peerID := int64(900_000 + caseID*2)
@@ -1848,7 +2004,7 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 					PeerType: int16(PeerTypeUser), PeerIds: []int64{dialect.peer.ID, dialect.peer.ID},
 					FromID: dialect.owner.ID, Texts: []string{"first", "second"}, Outs: []bool{true, true},
 					RandomIds: []int64{71, 72}, PeerLocalIds: []int64{11, 12}, FanoutIds: []int64{0, 0},
-					FileIds: []int64{0, 0}, GroupedID: 9101, Entities: []string{"", ""},
+					FileIds: fileIDs, GroupedID: 9101, Entities: []string{"", ""},
 				}
 			}
 			for caseID, mismatch := range []struct {
@@ -1885,7 +2041,7 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 				localID := int64(8000 + caseID*2)
 				return db.InsertChannelAlbumMessagesParams{
 					ChannelID: channelID, LocalIds: []int64{localID, localID + 1}, FromID: dialect.owner.ID,
-					Texts: []string{"first", "second"}, RandomIds: []int64{81, 82}, FileIds: []int64{0, 0},
+					Texts: []string{"first", "second"}, RandomIds: []int64{81, 82}, FileIds: fileIDs,
 					GroupedID: 9201, Entities: []string{"", ""},
 				}
 			}
@@ -1896,7 +2052,6 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 				{name: "local ids", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.LocalIds = arg.LocalIds[:1] }},
 				{name: "texts", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Texts = arg.Texts[:1] }},
 				{name: "random ids", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.RandomIds = arg.RandomIds[:1] }},
-				{name: "file ids", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.FileIds = arg.FileIds[:1] }},
 			} {
 				t.Run("InsertChannelAlbumMessages/"+mismatch.name, func(t *testing.T) {
 					argCaseID := caseID + 300

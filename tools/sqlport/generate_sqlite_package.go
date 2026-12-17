@@ -173,6 +173,20 @@ func sqliteGeneratedArrayValue(values any, index int) (any, error) {
 	return array.Index(index).Interface(), nil
 }
 
+func sqliteGeneratedOptionalArrayValue(values any, index int) (any, error) {
+	array := reflect.ValueOf(values)
+	if !array.IsValid() || array.Kind() != reflect.Slice {
+		return nil, fmt.Errorf("sqlite: generated optional array value is not a slice")
+	}
+	if index < 0 {
+		return nil, fmt.Errorf("sqlite: generated optional array index %d out of range (length %d)", index, array.Len())
+	}
+	if index >= array.Len() {
+		return nil, nil
+	}
+	return array.Index(index).Interface(), nil
+}
+
 func sqliteGeneratedArrayValues(index int, arrays ...any) ([]any, error) {
 	values := make([]any, len(arrays))
 	for i, array := range arrays {
@@ -288,6 +302,15 @@ func TestSQLiteGeneratedArrayValueValidatesIndex(t *testing.T) {
 		t.Fatalf("out-of-range value = (%v, %v), want (nil, error)", got, err)
 	}
 }
+
+func TestSQLiteGeneratedOptionalArrayValuePadsMissingTailWithNull(t *testing.T) {
+	if got, err := sqliteGeneratedOptionalArrayValue([]int64{7}, 0); err != nil || got != int64(7) {
+		t.Fatalf("in-range optional value = (%v, %v), want (7, nil)", got, err)
+	}
+	if got, err := sqliteGeneratedOptionalArrayValue([]int64{7}, 1); err != nil || got != nil {
+		t.Fatalf("missing optional value = (%v, %v), want (nil, nil)", got, err)
+	}
+}
 `
 
 var sqliteCustomQueryBodies = map[string]string{
@@ -302,7 +325,6 @@ var sqliteCustomQueryBodies = map[string]string{
 		MessageWriteArrayLength{Name: "PeerLocalIds", Length: len(arg.PeerLocalIds)},
 		MessageWriteArrayLength{Name: "FanoutIds", Length: len(arg.FanoutIds)},
 		MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
-		MessageWriteArrayLength{Name: "Entities", Length: len(arg.Entities)},
 	); err != nil {
 		return err
 	}
@@ -310,11 +332,16 @@ var sqliteCustomQueryBodies = map[string]string{
 	for i, ownerID := range arg.OwnerIds {
 		arrayValues, err := sqliteGeneratedArrayValues(i,
 			arg.LocalIds, arg.PeerIds, arg.Texts, arg.Outs, arg.RandomIds,
-			arg.PeerLocalIds, arg.FanoutIds, arg.FileIds, arg.Entities,
+			arg.PeerLocalIds, arg.FanoutIds, arg.FileIds,
 		)
 		if err != nil {
 			return err
 		}
+		entities, err := sqliteGeneratedOptionalArrayValue(arg.Entities, i)
+		if err != nil {
+			return err
+		}
+		arrayValues = append(arrayValues, entities)
 		rows[i] = append([]any{ownerID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
@@ -331,17 +358,24 @@ var sqliteCustomQueryBodies = map[string]string{
 		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
 		MessageWriteArrayLength{Name: "Texts", Length: len(arg.Texts)},
 		MessageWriteArrayLength{Name: "RandomIds", Length: len(arg.RandomIds)},
-		MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
-		MessageWriteArrayLength{Name: "Entities", Length: len(arg.Entities)},
 	); err != nil {
 		return err
 	}
 	rows := make([][]any, len(arg.LocalIds))
 	for i, localID := range arg.LocalIds {
-		arrayValues, err := sqliteGeneratedArrayValues(i, arg.Texts, arg.RandomIds, arg.FileIds, arg.Entities)
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.Texts, arg.RandomIds)
 		if err != nil {
 			return err
 		}
+		fileID, err := sqliteGeneratedOptionalArrayValue(arg.FileIds, i)
+		if err != nil {
+			return err
+		}
+		entities, err := sqliteGeneratedOptionalArrayValue(arg.Entities, i)
+		if err != nil {
+			return err
+		}
+		arrayValues = append(arrayValues, fileID, entities)
 		rows[i] = append([]any{localID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
