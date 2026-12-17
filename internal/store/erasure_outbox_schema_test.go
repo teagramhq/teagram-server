@@ -1317,6 +1317,7 @@ func isSQLiteRetentionAdapterCall(site string) bool {
 		return false
 	}
 	return (method == "confirmErasureFlushPositionAt" && callee == "ConfirmErasureFlushPosition") ||
+		(method == "insertMessageDeleteNoChangeReceiptAt" && callee == "InsertMessageDeleteNoChangeReceipt") ||
 		(method == "ExtendMessageDeleteReceiptRetention" && callee == "ExtendMessageDeleteReceiptRetention")
 }
 
@@ -1325,6 +1326,7 @@ func TestSQLiteRetentionAdapterCallIsNotACaller(t *testing.T) {
 
 	for site, want := range map[string]bool{
 		"internal/store/sqlite_retention_querier.go:264 (*sqliteRetentionQuerier).confirmErasureFlushPositionAt calls ConfirmErasureFlushPosition":               true,
+		"internal/store/sqlite_retention_querier.go:159 (*sqliteRetentionQuerier).insertMessageDeleteNoChangeReceiptAt calls InsertMessageDeleteNoChangeReceipt": true,
 		"internal/store/sqlite_retention_querier.go:298 (*sqliteRetentionQuerier).ExtendMessageDeleteReceiptRetention calls ExtendMessageDeleteReceiptRetention": true,
 		"internal/store/sqlite_retention_querier.go:299 (*sqliteRetentionQuerier).other calls ConfirmErasureFlushPosition":                                       false,
 		"internal/store/sqlite_retention_querier.go:300 (*Store).ConfirmErasureFlushPosition calls ConfirmErasureFlushPosition":                                  false,
