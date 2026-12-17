@@ -1,6 +1,6 @@
 -- name: SweepExpiredAuthorizationBatch :many
 WITH clock AS MATERIALIZED (
-    SELECT COALESCE(?2, sqlite_now_unix_micros()) AS at
+    SELECT COALESCE(sqlc.narg(test_transaction_at_unix_micros), sqlite_now_unix_micros()) AS at
 ), expired AS MATERIALIZED (
     SELECT auth_key.id, auth_key.user_id
     FROM auth_keys AS auth_key
@@ -16,7 +16,7 @@ WITH clock AS MATERIALIZED (
           )
       )
     ORDER BY auth_key.last_seen_at, auth_key.id
-    LIMIT max(0, ?1)
+    LIMIT max(0, sqlc.arg(batch))
 )
 UPDATE auth_keys AS auth_key
 SET user_id = NULL, pending_user_id = NULL, pending_started_at = NULL,

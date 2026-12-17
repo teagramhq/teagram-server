@@ -83,25 +83,30 @@ func (q *Queries) CloseErasureFlushStream(ctx context.Context, arg CloseErasureF
 }
 
 const confirmErasureFlushPosition = `-- name: ConfirmErasureFlushPosition :one
-WITH claim AS (
+WITH clock AS MATERIALIZED (
+    SELECT COALESCE(
+        to_timestamp($1::bigint / 1000000.0),
+        transaction_timestamp()
+    ) AS at
+), claim AS (
     SELECT c.epoch, c.stream_id, c.position
     FROM erasure_flush_claim AS c
-    WHERE c.epoch = $1
-      AND c.stream_id = $2
-      AND c.position = $3
-      AND c.generation = $4
+    WHERE c.epoch = $2
+      AND c.stream_id = $3
+      AND c.position = $4
+      AND c.generation = $5
     FOR UPDATE
 ), confirmed AS (
     INSERT INTO erasure_flush_confirmation (
         epoch, stream_id, seq, operation_key, checksum, arrival_seq, proof_kind
     )
     SELECT o.epoch, o.stream_id, o.seq, o.operation_key,
-           $5::bytea, $6::bigint, $7::text
+           $6::bytea, $7::bigint, $8::text
     FROM claim
     INNER JOIN erasure_outbox AS o
         ON o.epoch = claim.epoch AND o.stream_id = claim.stream_id AND o.seq = claim.position
-    WHERE o.operation_key = $8
-      AND sha256(o.record) = $5::bytea
+    WHERE o.operation_key = $9
+      AND sha256(o.record) = $6::bytea
       AND (o.seq = 1 OR EXISTS (
           SELECT FROM erasure_flush_confirmation AS p
           WHERE p.epoch = o.epoch AND p.stream_id = o.stream_id AND p.seq = o.seq - 1
@@ -114,9 +119,10 @@ WITH claim AS (
     RETURNING operation_key, epoch, stream_id, seq
 ), receipts AS (
     UPDATE message_delete_receipts AS receipt
-    SET state = 'confirmed', confirmed_at = transaction_timestamp(),
-        retain_until = transaction_timestamp() + INTERVAL '8380800 seconds'
+    SET state = 'confirmed', confirmed_at = clock.at,
+        retain_until = clock.at + INTERVAL '8380800 seconds'
     FROM confirmed
+    CROSS JOIN clock
     WHERE receipt.operation_key = confirmed.operation_key
       AND receipt.epoch = confirmed.epoch
       AND receipt.stream_id = confirmed.stream_id
@@ -127,14 +133,15 @@ SELECT count(*)::bigint AS confirmed_count FROM confirmed
 `
 
 type ConfirmErasureFlushPositionParams struct {
-	Epoch        int64
-	StreamID     []byte
-	Seq          int64
-	Generation   int64
-	Checksum     []byte
-	ArrivalSeq   int64
-	ProofKind    string
-	OperationKey []byte
+	TestTransactionAtUnixMicros *int64
+	Epoch                       int64
+	StreamID                    []byte
+	Seq                         int64
+	Generation                  int64
+	Checksum                    []byte
+	ArrivalSeq                  int64
+	ProofKind                   string
+	OperationKey                []byte
 }
 
 // ConfirmErasureFlushPosition is the one pending-to-confirmed transition. The
@@ -150,6 +157,7 @@ type ConfirmErasureFlushPositionParams struct {
 // the same elapsed-seconds expression as the receipt retention CHECK.
 func (q *Queries) ConfirmErasureFlushPosition(ctx context.Context, arg ConfirmErasureFlushPositionParams) (int64, error) {
 	row := q.db.QueryRow(ctx, confirmErasureFlushPosition,
+		arg.TestTransactionAtUnixMicros,
 		arg.Epoch,
 		arg.StreamID,
 		arg.Seq,

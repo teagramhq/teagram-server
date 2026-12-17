@@ -10,14 +10,26 @@ import (
 )
 
 const insertSavedGIF = `-- name: InsertSavedGIF :execrows
+WITH clocks AS MATERIALIZED (
+    SELECT COALESCE(
+               to_timestamp($4::bigint / 1000000.0),
+               statement_timestamp()
+           ) AS statement_at,
+           COALESCE(
+               to_timestamp($5::bigint / 1000000.0),
+               transaction_timestamp()
+           ) AS transaction_at,
+           clock_timestamp() AS saved_at
+)
 INSERT INTO saved_gifs (owner_id, file_id, saved_at)
 SELECT $1, f.id,
        GREATEST(
-           clock_timestamp(),
+           clocks.saved_at,
            coalesce((SELECT max(saved_at) FROM saved_gifs WHERE owner_id = $1), '-infinity'::timestamptz)
                + interval '1 microsecond'
        )
 FROM files f
+CROSS JOIN clocks
 WHERE f.id = $2 AND f.access_hash = $3 AND f.stored = true
   AND f.media_kind = 'document'
   AND f.subtype_rights @> ARRAY['send_gifs']::TEXT[]
@@ -26,7 +38,7 @@ WHERE f.id = $2 AND f.access_hash = $3 AND f.stored = true
       EXISTS (
           SELECT 1 FROM messages m
           WHERE m.owner_id = $1 AND m.file_id = f.id AND m.deleted = false
-            AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+            AND (m.expires_at IS NULL OR m.expires_at > clocks.statement_at)
       )
       OR EXISTS (
           SELECT 1 FROM channel_messages cm
@@ -35,17 +47,19 @@ WHERE f.id = $2 AND f.access_hash = $3 AND f.stored = true
           WHERE cm.file_id = f.id
             AND cm.deleted = false
             AND cm.local_id > cp.available_min_id
-            AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-            AND (cp.banned_until IS NULL OR cp.banned_until <= now())
+            AND (cm.expires_at IS NULL OR cm.expires_at > clocks.statement_at)
+            AND (cp.banned_until IS NULL OR cp.banned_until <= clocks.transaction_at)
       )
   )
 ON CONFLICT (owner_id, file_id) DO UPDATE SET saved_at = EXCLUDED.saved_at
 `
 
 type InsertSavedGIFParams struct {
-	OwnerID    int64
-	ID         int64
-	AccessHash int64
+	OwnerID                     int64
+	ID                          int64
+	AccessHash                  int64
+	TestStatementAtUnixMicros   *int64
+	TestTransactionAtUnixMicros *int64
 }
 
 // InsertSavedGIF uses the same live-message and channel-membership conditions
@@ -53,7 +67,13 @@ type InsertSavedGIFParams struct {
 // Advancing beyond the owner's current maximum makes a re-save move to the
 // front even when calls happen within the same timestamp tick.
 func (q *Queries) InsertSavedGIF(ctx context.Context, arg InsertSavedGIFParams) (int64, error) {
-	result, err := q.db.Exec(ctx, insertSavedGIF, arg.OwnerID, arg.ID, arg.AccessHash)
+	result, err := q.db.Exec(ctx, insertSavedGIF,
+		arg.OwnerID,
+		arg.ID,
+		arg.AccessHash,
+		arg.TestStatementAtUnixMicros,
+		arg.TestTransactionAtUnixMicros,
+	)
 	if err != nil {
 		return 0, err
 	}

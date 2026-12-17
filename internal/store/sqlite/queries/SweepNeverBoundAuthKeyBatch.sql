@@ -1,6 +1,6 @@
 -- name: SweepNeverBoundAuthKeyBatch :execrows
 WITH clock AS MATERIALIZED (
-    SELECT COALESCE(?5, sqlite_now_unix_micros()) AS at
+    SELECT COALESCE(sqlc.narg(test_clock_unix_micros), sqlite_now_unix_micros()) AS at
 ), candidates AS MATERIALIZED (
     SELECT auth_key.id
     FROM auth_keys AS auth_key
@@ -17,7 +17,7 @@ WITH clock AS MATERIALIZED (
           AND auth_key.pending_started_at + ?3 > clock.at
       )
     ORDER BY auth_key.last_seen_at, auth_key.id
-    LIMIT max(0, ?4)
+    LIMIT max(0, sqlc.arg(batch))
 )
 DELETE FROM auth_keys AS auth_key
 WHERE auth_key.id IN (SELECT id FROM candidates)

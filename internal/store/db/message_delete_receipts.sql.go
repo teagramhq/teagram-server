@@ -109,7 +109,12 @@ func (q *Queries) IncrementMessageDeleteCapacityRefusal(ctx context.Context, own
 }
 
 const insertMessageDeleteNoChangeReceipt = `-- name: InsertMessageDeleteNoChangeReceipt :one
-WITH completion AS (SELECT statement_timestamp() AS at)
+WITH completion AS (
+    SELECT COALESCE(
+        to_timestamp($13::bigint / 1000000.0),
+        statement_timestamp()
+    ) AS at
+)
 INSERT INTO message_delete_receipts (
     owner_id, auth_key_id, session_id, msg_id, method, id_space, revoke, target_ids,
     pts, pts_count, receipt_key, state, local_completed_at, retain_until
@@ -121,18 +126,19 @@ RETURNING owner_id, auth_key_id, session_id, msg_id, method, id_space, revoke, t
 `
 
 type InsertMessageDeleteNoChangeReceiptParams struct {
-	OwnerID     int64
-	AuthKeyID   []byte
-	SessionID   int64
-	MsgID       int64
-	Method      string
-	IDSpace     string
-	Revoke      bool
-	TargetIds   []int32
-	Pts         int32
-	PtsCount    int32
-	ReceiptKey  []byte
-	RetainUntil pgtype.Timestamptz
+	OwnerID                   int64
+	AuthKeyID                 []byte
+	SessionID                 int64
+	MsgID                     int64
+	Method                    string
+	IDSpace                   string
+	Revoke                    bool
+	TargetIds                 []int32
+	Pts                       int32
+	PtsCount                  int32
+	ReceiptKey                []byte
+	RetainUntil               pgtype.Timestamptz
+	TestStatementAtUnixMicros *int64
 }
 
 // Local completion is assigned once by the database in the inserting statement.
@@ -151,6 +157,7 @@ func (q *Queries) InsertMessageDeleteNoChangeReceipt(ctx context.Context, arg In
 		arg.PtsCount,
 		arg.ReceiptKey,
 		arg.RetainUntil,
+		arg.TestStatementAtUnixMicros,
 	)
 	var i MessageDeleteReceipt
 	err := row.Scan(

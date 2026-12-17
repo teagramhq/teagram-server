@@ -87,7 +87,12 @@ RETURNING claim.position, claim.generation;
 -- when no receipt exists. Both retention fields use the transaction clock and
 -- the same elapsed-seconds expression as the receipt retention CHECK.
 -- name: ConfirmErasureFlushPosition :one
-WITH claim AS (
+WITH clock AS MATERIALIZED (
+    SELECT COALESCE(
+        to_timestamp(sqlc.narg(test_transaction_at_unix_micros)::bigint / 1000000.0),
+        transaction_timestamp()
+    ) AS at
+), claim AS (
     SELECT c.epoch, c.stream_id, c.position
     FROM erasure_flush_claim AS c
     WHERE c.epoch = sqlc.arg(epoch)
@@ -118,9 +123,10 @@ WITH claim AS (
     RETURNING operation_key, epoch, stream_id, seq
 ), receipts AS (
     UPDATE message_delete_receipts AS receipt
-    SET state = 'confirmed', confirmed_at = transaction_timestamp(),
-        retain_until = transaction_timestamp() + INTERVAL '8380800 seconds'
+    SET state = 'confirmed', confirmed_at = clock.at,
+        retain_until = clock.at + INTERVAL '8380800 seconds'
     FROM confirmed
+    CROSS JOIN clock
     WHERE receipt.operation_key = confirmed.operation_key
       AND receipt.epoch = confirmed.epoch
       AND receipt.stream_id = confirmed.stream_id

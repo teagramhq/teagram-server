@@ -12156,8 +12156,8 @@ func (q *sqliteQuerier) SweepExpiredAdminSessions(ctx context.Context) (int64, e
 	return convertedResult, nil
 }
 
-func (q *sqliteQuerier) SweepExpiredAuthorizationBatch(ctx context.Context, batch int32) ([]db.SweepExpiredAuthorizationBatchRow, error) {
-	sqliteArg0, err := sqliteConvert[int32](batch)
+func (q *sqliteQuerier) SweepExpiredAuthorizationBatch(ctx context.Context, arg db.SweepExpiredAuthorizationBatchParams) ([]db.SweepExpiredAuthorizationBatchRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SweepExpiredAuthorizationBatchParams](arg)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero []db.SweepExpiredAuthorizationBatchRow

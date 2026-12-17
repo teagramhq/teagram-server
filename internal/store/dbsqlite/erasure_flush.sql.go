@@ -33,7 +33,9 @@ func (q *Queries) CloseErasureFlushStream(ctx context.Context, arg CloseErasureF
 }
 
 const confirmErasureFlushPosition = `-- name: ConfirmErasureFlushPosition :one
-WITH candidate AS MATERIALIZED (
+WITH test_clock AS MATERIALIZED (
+    SELECT ?1 AS at
+), candidate AS MATERIALIZED (
     SELECT outbox.epoch, outbox.stream_id, outbox.seq, outbox.operation_key,
            sqlite_sha256(outbox.record) AS checksum
     FROM erasure_flush_claim AS claim
@@ -41,15 +43,15 @@ WITH candidate AS MATERIALIZED (
       ON outbox.epoch = claim.epoch
      AND outbox.stream_id = claim.stream_id
      AND outbox.seq = claim."position"
-    WHERE claim.epoch = ?1
-      AND claim.stream_id = ?2
-      AND claim."position" = ?3
-      AND claim.generation = ?4
-      AND outbox.operation_key = ?8
+    WHERE claim.epoch = ?2
+      AND claim.stream_id = ?3
+      AND claim."position" = ?4
+      AND claim.generation = ?5
+      AND outbox.operation_key = ?9
 ), verified AS MATERIALIZED (
     SELECT candidate.*
     FROM candidate
-    WHERE candidate.checksum = ?5
+    WHERE candidate.checksum = ?6
       AND (
           candidate.seq = 1
           OR EXISTS (
@@ -69,22 +71,24 @@ INSERT INTO erasure_flush_confirmation (
     epoch, stream_id, seq, operation_key, checksum, arrival_seq, proof_kind
 )
 SELECT verified.epoch, verified.stream_id, verified.seq, verified.operation_key,
-       verified.checksum, ?6, ?7
+       verified.checksum, ?7, ?8
 FROM verified
+CROSS JOIN test_clock
 WHERE true
 ON CONFLICT DO NOTHING
 RETURNING 1;
 `
 
 type ConfirmErasureFlushPositionParams struct {
-	Epoch        int64
-	StreamID     []byte
-	Seq          int64
-	Generation   int64
-	Checksum     []byte
-	ArrivalSeq   int64
-	ProofKind    string
-	OperationKey []byte
+	TestTransactionAtUnixMicros *int64
+	Epoch                       int64
+	StreamID                    []byte
+	Seq                         int64
+	Generation                  int64
+	Checksum                    []byte
+	ArrivalSeq                  int64
+	ProofKind                   string
+	OperationKey                []byte
 }
 
 // ConfirmErasureFlushPosition is the one pending-to-confirmed transition. The
@@ -98,8 +102,9 @@ type ConfirmErasureFlushPositionParams struct {
 // owner advisory, poll or counter locks. The result counts confirmations even
 // when no receipt exists. Both retention fields use the transaction clock and
 // the same elapsed-seconds expression as the receipt retention CHECK.
-func (q *Queries) ConfirmErasureFlushPosition(ctx context.Context, arg ConfirmErasureFlushPositionParams) (int64, error) {
+func (q *Queries) InsertErasureFlushConfirmation(ctx context.Context, arg ConfirmErasureFlushPositionParams) (int64, error) {
 	row := q.db.QueryRowContext(ctx, confirmErasureFlushPosition,
+		arg.TestTransactionAtUnixMicros,
 		arg.Epoch,
 		arg.StreamID,
 		arg.Seq,

@@ -258,13 +258,19 @@ WHERE id = sqlc.arg(auth_key_id)
   AND user_id = sqlc.arg(user_id);
 
 -- name: SweepExpiredAuthorizationBatch :many
-WITH expired AS MATERIALIZED (
+WITH clock AS MATERIALIZED (
+    SELECT COALESCE(
+        to_timestamp(sqlc.narg(test_transaction_at_unix_micros)::bigint / 1000000.0),
+        transaction_timestamp()
+    ) AS at
+), expired AS MATERIALIZED (
     SELECT ak.id, ak.user_id
     FROM auth_keys ak
     JOIN users u ON u.id = ak.user_id
+    CROSS JOIN clock
     -- Keep the partial-index predicate explicit for the ordered batch scan.
     WHERE ak.user_id IS NOT NULL
-      AND ak.last_seen_at < now() - (u.authorization_ttl_days * interval '1 day')
+      AND ak.last_seen_at < clock.at - (u.authorization_ttl_days * interval '1 day')
       AND NOT (
           u.login_mode = 'username'
           AND NOT EXISTS (SELECT 1 FROM user_passwords up WHERE up.user_id = u.id)
@@ -286,14 +292,20 @@ SELECT id, user_id
 FROM unbound;
 
 -- name: SweepNeverBoundAuthKeyBatch :execrows
-WITH candidates AS MATERIALIZED (
+WITH clock AS MATERIALIZED (
+    SELECT COALESCE(
+        to_timestamp(sqlc.narg(test_clock_unix_micros)::bigint / 1000000.0),
+        clock_timestamp()
+    ) AS at
+), candidates AS MATERIALIZED (
     SELECT auth_key.id
     FROM auth_keys AS auth_key
+    CROSS JOIN clock
     WHERE auth_key.user_id IS NULL
       AND auth_key.ever_bound_at IS NULL
       AND (
-          auth_key.last_seen_at < clock_timestamp() - (sqlc.arg(idle_window_micros)::bigint * interval '1 microsecond')
-          OR auth_key.created_at < clock_timestamp() - (sqlc.arg(max_age_micros)::bigint * interval '1 microsecond')
+          auth_key.last_seen_at < clock.at - (sqlc.arg(idle_window_micros)::bigint * interval '1 microsecond')
+          OR auth_key.created_at < clock.at - (sqlc.arg(max_age_micros)::bigint * interval '1 microsecond')
       )
       AND NOT (
           auth_key.pending_user_id IS NOT NULL
@@ -301,7 +313,7 @@ WITH candidates AS MATERIALIZED (
           AND (
               auth_key.pending_started_at
               + (sqlc.arg(pending_lifetime_micros)::bigint * interval '1 microsecond')
-              > clock_timestamp()
+              > clock.at
           )
       )
     ORDER BY auth_key.last_seen_at, auth_key.id
@@ -310,12 +322,13 @@ WITH candidates AS MATERIALIZED (
 )
 DELETE FROM auth_keys AS auth_key
 USING candidates
+ CROSS JOIN clock
 WHERE auth_key.id = candidates.id
   AND auth_key.user_id IS NULL
   AND auth_key.ever_bound_at IS NULL
   AND (
-      auth_key.last_seen_at < clock_timestamp() - (sqlc.arg(idle_window_micros)::bigint * interval '1 microsecond')
-      OR auth_key.created_at < clock_timestamp() - (sqlc.arg(max_age_micros)::bigint * interval '1 microsecond')
+      auth_key.last_seen_at < clock.at - (sqlc.arg(idle_window_micros)::bigint * interval '1 microsecond')
+      OR auth_key.created_at < clock.at - (sqlc.arg(max_age_micros)::bigint * interval '1 microsecond')
   )
   AND NOT (
       auth_key.pending_user_id IS NOT NULL
@@ -323,7 +336,7 @@ WHERE auth_key.id = candidates.id
       AND (
           auth_key.pending_started_at
           + (sqlc.arg(pending_lifetime_micros)::bigint * interval '1 microsecond')
-          > clock_timestamp()
+          > clock.at
       )
   );
 

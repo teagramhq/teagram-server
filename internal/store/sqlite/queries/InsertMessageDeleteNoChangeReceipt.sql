@@ -1,6 +1,6 @@
 -- name: InsertMessageDeleteNoChangeReceipt :one
 WITH clock AS MATERIALIZED (
-    SELECT COALESCE(?13, sqlite_now_unix_micros()) AS at
+    SELECT COALESCE(sqlc.narg(test_statement_at_unix_micros), sqlite_now_unix_micros()) AS at
 )
 INSERT INTO message_delete_receipts (
     owner_id, auth_key_id, session_id, msg_id, method, id_space, revoke, target_ids,

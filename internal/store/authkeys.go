@@ -764,7 +764,7 @@ func (s *Store) SweepExpiredAuthorizations(ctx context.Context, batch int) ([]Au
 			defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
 			qtx := s.queriesForTx(tx)
-			rows, err := qtx.SweepExpiredAuthorizationBatch(ctx, batchLimit)
+			rows, err := qtx.SweepExpiredAuthorizationBatch(ctx, db.SweepExpiredAuthorizationBatchParams{Batch: batchLimit})
 			if err != nil {
 				return nil, 0, fmt.Errorf("sweep expired authorization batch: unbind keys: %w", err)
 			}

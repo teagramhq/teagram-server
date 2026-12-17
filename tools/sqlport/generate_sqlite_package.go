@@ -71,6 +71,11 @@ func (q *Queries) WriteQueryRowContext(ctx context.Context, query string, args .
 }
 `
 
+var sqliteGeneratedHelperNames = map[string]string{
+	"ConfirmErasureFlushPosition":         "InsertErasureFlushConfirmation",
+	"ExtendMessageDeleteReceiptRetention": "PreviewMessageDeleteReceiptRetention",
+}
+
 func writeSQLitePackageFromPostgres(dbDir, outputDir string, prepared preparedQueries, positions map[string]map[int]string) error {
 	if err := os.MkdirAll(outputDir, 0o755); err != nil { // #nosec G301 -- Generated source directories use standard repository permissions.
 		return fmt.Errorf("create generated SQLite query package: %w", err)
@@ -234,17 +239,31 @@ func adaptPostgresQueryFile(path string, source []byte, queries map[string]named
 			declarations = append(declarations, declaration)
 		case *ast.FuncDecl:
 			if declaration.Recv != nil && isQueriesReceiver(declaration.Recv) {
-				if _, isPending := pending[declaration.Name.Name]; isPending {
+				queryName := declaration.Name.Name
+				if _, isPending := pending[queryName]; isPending {
 					if declaration.Doc != nil {
 						droppedComments[declaration.Doc] = struct{}{}
 					}
 					continue
 				}
-				query, exists := queries[declaration.Name.Name]
+				query, exists := queries[queryName]
 				if !exists {
-					return nil, nil, false, fmt.Errorf("PostgreSQL generated method %s is absent from SQLite source", declaration.Name.Name)
+					return nil, nil, false, fmt.Errorf("PostgreSQL generated method %s is absent from SQLite source", queryName)
 				}
 				rewriteSQLiteDBCalls(declaration.Body, query.text)
+				if helperName, ok := sqliteGeneratedHelperNames[queryName]; ok {
+					declaration.Name.Name = helperName
+					switch queryName {
+					case "ConfirmErasureFlushPosition":
+						declaration.Doc = &ast.CommentGroup{List: []*ast.Comment{{
+							Text: "// InsertErasureFlushConfirmation inserts confirmation evidence; the canonical method completes receipt updates in the same writer transaction.",
+						}}}
+					case "ExtendMessageDeleteReceiptRetention":
+						declaration.Doc = &ast.CommentGroup{List: []*ast.Comment{{
+							Text: "// PreviewMessageDeleteReceiptRetention computes the retention outcome; the canonical method applies extending deadlines.",
+						}}}
+					}
+				}
 			}
 			declarations = append(declarations, declaration)
 		default:

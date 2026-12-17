@@ -14,7 +14,12 @@ RETURNING *;
 -- Local completion is assigned once by the database in the inserting statement.
 -- A supplied later inventory deadline is retained; NULL uses the 97-day floor.
 -- name: InsertMessageDeleteNoChangeReceipt :one
-WITH completion AS (SELECT statement_timestamp() AS at)
+WITH completion AS (
+    SELECT COALESCE(
+        to_timestamp(sqlc.narg(test_statement_at_unix_micros)::bigint / 1000000.0),
+        statement_timestamp()
+    ) AS at
+)
 INSERT INTO message_delete_receipts (
     owner_id, auth_key_id, session_id, msg_id, method, id_space, revoke, target_ids,
     pts, pts_count, receipt_key, state, local_completed_at, retain_until

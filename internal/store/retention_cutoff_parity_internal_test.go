@@ -82,19 +82,22 @@ func retentionCutoffTimestamp(s *Store, at time.Time) any {
 }
 
 func insertSavedGIFAtForTest(ctx context.Context, q Querier, arg db.InsertSavedGIFParams, at time.Time) (int64, error) {
+	micros := at.UnixMicro()
+	arg.TestStatementAtUnixMicros = &micros
+	arg.TestTransactionAtUnixMicros = &micros
 	if sqliteQuerier, ok := q.(*sqliteRetentionQuerier); ok {
-		micros := at.UnixMicro()
 		return sqliteQuerier.insertSavedGIFAt(ctx, arg, &micros)
 	}
 	return q.InsertSavedGIF(ctx, arg)
 }
 
 func sweepExpiredAuthorizationBatchAtForTest(ctx context.Context, q Querier, batch int32, at time.Time) ([]db.SweepExpiredAuthorizationBatchRow, error) {
+	micros := at.UnixMicro()
+	arg := db.SweepExpiredAuthorizationBatchParams{Batch: batch, TestTransactionAtUnixMicros: &micros}
 	if sqliteQuerier, ok := q.(*sqliteRetentionQuerier); ok {
-		micros := at.UnixMicro()
-		return sqliteQuerier.sweepExpiredAuthorizationBatchAt(ctx, batch, &micros)
+		return sqliteQuerier.sweepExpiredAuthorizationBatchAt(ctx, arg, &micros)
 	}
-	return q.SweepExpiredAuthorizationBatch(ctx, batch)
+	return q.SweepExpiredAuthorizationBatch(ctx, arg)
 }
 
 func sweepNeverBoundAuthKeyBatchAtForTest(ctx context.Context, q Querier, arg db.SweepNeverBoundAuthKeyBatchParams, at time.Time) (int64, error) {
@@ -376,25 +379,38 @@ func TestInsertSavedGIFUsesTransactionStartForChannelBansInBothDialects(t *testi
 		}
 	})
 	var transactionNow time.Time
-	if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&transactionNow); err != nil {
+	if sqliteTx, ok := tx.(*sqlitePoolTx); ok {
+		transactionNow = time.UnixMicro(sqliteTx.transactionStartedAtMicros).UTC()
+	} else if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&transactionNow); err != nil {
 		t.Fatalf("read saved GIF transaction clock: %v", err)
 	}
-	banUntil := transactionNow.Add(100 * time.Millisecond)
-	if _, err := tx.Exec(ctx, `UPDATE channel_participants SET banned_until = $1 WHERE channel_id = $2 AND user_id = $3`,
-		retentionCutoffTimestamp(s, banUntil), channelID, viewer.ID,
-	); err != nil {
-		t.Fatalf("set expiring channel ban: %v", err)
-	}
-	time.Sleep(250 * time.Millisecond)
-
-	rows, err := s.queriesForDBTX(tx).InsertSavedGIF(ctx, db.InsertSavedGIFParams{
-		OwnerID: viewer.ID, ID: file.ID, AccessHash: file.AccessHash,
-	})
-	if err != nil {
-		t.Fatalf("insert saved GIF under transaction-start ban: %v", err)
-	}
-	if rows != 0 {
-		t.Fatalf("inserted %d saved GIF rows after ban expiry; transaction-start clock %s must still see the ban", rows, transactionNow)
+	for _, tc := range []struct {
+		name     string
+		delta    time.Duration
+		wantRows int64
+	}{
+		{name: "ban ended one microsecond before transaction start", delta: -time.Microsecond, wantRows: 1},
+		{name: "ban ended at transaction start", wantRows: 1},
+		{name: "ban ends one microsecond after transaction start", delta: time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			banUntil := transactionNow.Add(tc.delta)
+			if _, err := tx.Exec(ctx, `UPDATE channel_participants SET banned_until = $1 WHERE channel_id = $2 AND user_id = $3`,
+				retentionCutoffTimestamp(s, banUntil), channelID, viewer.ID,
+			); err != nil {
+				t.Fatalf("set channel ban cutoff: %v", err)
+			}
+			rows, err := insertSavedGIFAtForTest(ctx, s.queriesForDBTX(tx), db.InsertSavedGIFParams{
+				OwnerID: viewer.ID, ID: file.ID, AccessHash: file.AccessHash,
+			}, transactionNow)
+			if err != nil {
+				t.Fatalf("insert saved GIF at transaction-start cutoff: %v", err)
+			}
+			if rows != tc.wantRows {
+				t.Fatalf("inserted %d saved GIF rows with ban ending %s; want %d at transaction start %s",
+					rows, banUntil, tc.wantRows, transactionNow)
+			}
+		})
 	}
 }
 
@@ -532,7 +548,7 @@ func TestSweepExpiredAuthorizationBatchUsesTransactionStartClockInBothDialects(t
 	// Keep the transaction open long enough that a statement clock crosses the
 	// strict TTL boundary while the transaction clock remains at equality.
 	time.Sleep(100 * time.Millisecond)
-	revoked, err := s.queriesForDBTX(tx).SweepExpiredAuthorizationBatch(ctx, 10)
+	revoked, err := s.queriesForDBTX(tx).SweepExpiredAuthorizationBatch(ctx, db.SweepExpiredAuthorizationBatchParams{Batch: 10})
 	if err != nil {
 		t.Fatalf("sweep expired authorizations: %v", err)
 	}

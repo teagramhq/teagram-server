@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
+	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
 )
 
 func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
@@ -56,6 +58,130 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 		run  func(*testing.T)
 	}{
 		{
+			name: "DirectGeneratedWriterBindingsAndCompleteWrites",
+			run: func(t *testing.T) {
+				t.Helper()
+				tx, err := s.pool.Begin(ctx)
+				if err != nil {
+					t.Fatalf("begin direct generated writer transaction: %v", err)
+				}
+				t.Cleanup(func() {
+					if err := tx.Rollback(ctx); err != nil {
+						t.Errorf("rollback direct generated writer transaction: %v", err)
+					}
+				})
+				poolTx, ok := tx.(*sqlitePoolTx)
+				if !ok {
+					t.Fatalf("SQLite writer transaction has type %T", tx)
+				}
+				if poolTx.transactionStartedAtMicros == 0 {
+					t.Fatal("SQLite writer transaction has a zero start clock")
+				}
+				clockMicros := poolTx.transactionStartedAtMicros
+				q := dbsqlite.New(poolTx.tx)
+
+				rows, err := q.InsertSavedGIF(ctx, dbsqlite.InsertSavedGIFParams{
+					OwnerID: viewer.ID, ID: file.ID, AccessHash: file.AccessHash,
+					TestStatementAtUnixMicros: &clockMicros, TestTransactionAtUnixMicros: &clockMicros,
+				})
+				if err != nil || rows != 1 {
+					t.Fatalf("direct generated saved GIF insert = %d rows, err %v", rows, err)
+				}
+
+				const directAuthKeyID = "nochnge1"
+				const directReceiptKey = "nochngdr00000001"
+				noChange, err := q.InsertMessageDeleteNoChangeReceipt(ctx, dbsqlite.InsertMessageDeleteNoChangeReceiptParams{
+					OwnerID: viewer.ID, AuthKeyID: []byte(directAuthKeyID), SessionID: 31, MsgID: 1731,
+					Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{},
+					ReceiptKey: []byte(directReceiptKey), TestStatementAtUnixMicros: &clockMicros,
+				})
+				if err != nil {
+					t.Fatalf("direct generated no-change receipt insert: %v", err)
+				}
+				if !noChange.LocalCompletedAt.Valid || noChange.LocalCompletedAt.Time.UnixMicro() != clockMicros ||
+					!noChange.RetainUntil.Valid || noChange.RetainUntil.Time.UnixMicro() != clockMicros+int64(97*24*time.Hour/time.Microsecond) {
+					t.Fatalf("direct no-change receipt timestamps = completed %v, retain %v; want clock %d and its 97-day deadline",
+						noChange.LocalCompletedAt, noChange.RetainUntil, clockMicros)
+				}
+
+				expired, err := q.SweepExpiredAuthorizationBatch(ctx, dbsqlite.SweepExpiredAuthorizationBatchParams{
+					Batch: 1, TestTransactionAtUnixMicros: &clockMicros,
+				})
+				if err != nil || len(expired) != 0 {
+					t.Fatalf("direct generated expired authorization sweep = %d rows, err %v", len(expired), err)
+				}
+				neverBound, err := q.SweepNeverBoundAuthKeyBatch(ctx, dbsqlite.SweepNeverBoundAuthKeyBatchParams{
+					IdleWindowMicros:      int64(time.Hour / time.Microsecond),
+					MaxAgeMicros:          int64(24 * time.Hour / time.Microsecond),
+					PendingLifetimeMicros: int64(time.Hour / time.Microsecond),
+					TestClockUnixMicros:   &clockMicros, Batch: 1,
+				})
+				if err != nil || neverBound != 0 {
+					t.Fatalf("direct generated never-bound sweep = %d rows, err %v", neverBound, err)
+				}
+
+				extended, err := q.ExtendMessageDeleteReceiptRetention(ctx, dbsqlite.ExtendMessageDeleteReceiptRetentionParams{
+					InventoryOutcome: "known", InventoryDays: 122, OwnerID: viewer.ID,
+					AuthKeyID: []byte(directAuthKeyID), SessionID: 31, MsgID: 1731,
+				})
+				if err != nil || extended.Outcome != "extended" {
+					t.Fatalf("direct generated receipt extension = %+v, err %v", extended, err)
+				}
+				if !extended.RetainUntil.Valid || extended.RetainUntil.Time.UnixMicro() != clockMicros+int64(122*24*time.Hour/time.Microsecond) {
+					t.Fatalf("direct extension result deadline = %v; want transaction clock plus 122 days", extended.RetainUntil)
+				}
+				storedNoChange, err := q.MessageDeleteReceiptByOwnerIdentity(ctx, dbsqlite.MessageDeleteReceiptByOwnerIdentityParams{
+					OwnerID: viewer.ID, AuthKeyID: []byte(directAuthKeyID), SessionID: 31, MsgID: 1731,
+				})
+				if err != nil || !storedNoChange.RetainUntil.Valid ||
+					storedNoChange.RetainUntil.Time.UnixMicro() != clockMicros+int64(122*24*time.Hour/time.Microsecond) {
+					t.Fatalf("direct extension persisted deadline = %v, err %v", storedNoChange.RetainUntil, err)
+				}
+
+				epoch := int64(91)
+				position := int64(1)
+				streamID := []byte("0123456789abcdef")
+				operationKey := []byte("fedcba9876543210")
+				record := []byte("direct generated confirmation record")
+				checksum := sha256.Sum256(record)
+				if err := q.InsertErasureOutboxRecord(ctx, dbsqlite.InsertErasureOutboxRecordParams{
+					OperationKey: operationKey, Epoch: epoch, StreamID: streamID, Seq: position, Kind: 1, Record: record,
+				}); err != nil {
+					t.Fatalf("insert direct confirmation outbox row: %v", err)
+				}
+				holder := []byte("0123456789abcdef")
+				if _, err := q.GrantErasureFlushClaim(ctx, dbsqlite.GrantErasureFlushClaimParams{
+					Holder: holder, Epoch: epoch, StreamID: streamID, Position: position,
+				}); err != nil {
+					t.Fatalf("grant direct confirmation claim: %v", err)
+				}
+				if _, err := q.InsertMessageDeletePendingReceipt(ctx, dbsqlite.InsertMessageDeletePendingReceiptParams{
+					OwnerID: viewer.ID, AuthKeyID: []byte("confirm1"), SessionID: 32, MsgID: 1732,
+					Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{1},
+					ReceiptKey: []byte("cnfrm-dir0000001"), OperationKey: operationKey,
+					Epoch: &epoch, StreamID: streamID, Position: &position,
+				}); err != nil {
+					t.Fatalf("insert pending direct confirmation receipt: %v", err)
+				}
+				confirmed, err := q.ConfirmErasureFlushPosition(ctx, dbsqlite.ConfirmErasureFlushPositionParams{
+					TestTransactionAtUnixMicros: &clockMicros,
+					Epoch:                       epoch, StreamID: streamID, Seq: position, Generation: 1,
+					Checksum: checksum[:], ArrivalSeq: 1, ProofKind: "synthetic", OperationKey: operationKey,
+				})
+				if err != nil || confirmed != 1 {
+					t.Fatalf("direct generated erasure confirmation = %d rows, err %v", confirmed, err)
+				}
+				storedConfirmed, err := q.MessageDeleteReceiptByOwnerIdentity(ctx, dbsqlite.MessageDeleteReceiptByOwnerIdentityParams{
+					OwnerID: viewer.ID, AuthKeyID: []byte("confirm1"), SessionID: 32, MsgID: 1732,
+				})
+				if err != nil || storedConfirmed.State != "confirmed" ||
+					!storedConfirmed.ConfirmedAt.Valid || storedConfirmed.ConfirmedAt.Time.UnixMicro() != clockMicros ||
+					!storedConfirmed.RetainUntil.Valid || storedConfirmed.RetainUntil.Time.UnixMicro() != clockMicros+int64(97*24*time.Hour/time.Microsecond) {
+					t.Fatalf("direct confirmation persisted receipt = %+v, err %v", storedConfirmed, err)
+				}
+			},
+		},
+		{
 			name: "InsertSavedGIF",
 			run: func(t *testing.T) {
 				t.Helper()
@@ -100,15 +226,22 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 			name: "ExtendMessageDeleteReceiptRetention",
 			run: func(t *testing.T) {
 				t.Helper()
+				if _, err := s.q.InsertMessageDeleteNoChangeReceipt(ctx, db.InsertMessageDeleteNoChangeReceiptParams{
+					OwnerID: viewer.ID, AuthKeyID: []byte("authkey2"), SessionID: 2, MsgID: 1702,
+					Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{},
+					ReceiptKey: []byte("ported-receipt-2"),
+				}); err != nil {
+					t.Fatalf("seed extension receipt: %v", err)
+				}
 				result, err := s.q.ExtendMessageDeleteReceiptRetention(ctx, db.ExtendMessageDeleteReceiptRetentionParams{
 					InventoryOutcome: "known", InventoryDays: 122, OwnerID: viewer.ID,
-					AuthKeyID: []byte("authkey1"), SessionID: 1, MsgID: 1701,
+					AuthKeyID: []byte("authkey2"), SessionID: 2, MsgID: 1702,
 				})
 				if err != nil || result.Outcome != "extended" || result.State != "local_no_change" || !result.RetainUntil.Valid {
 					t.Fatalf("extend no-change receipt = %+v, err %v; want an extended receipt", result, err)
 				}
 				identity := db.MessageDeleteReceiptByOwnerIdentityParams{
-					OwnerID: viewer.ID, AuthKeyID: []byte("authkey1"), SessionID: 1, MsgID: 1701,
+					OwnerID: viewer.ID, AuthKeyID: []byte("authkey2"), SessionID: 2, MsgID: 1702,
 				}
 				beforeOverflow, err := s.q.MessageDeleteReceiptByOwnerIdentity(ctx, identity)
 				if err != nil || !beforeOverflow.RetainUntil.Valid {
@@ -116,7 +249,7 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 				}
 				if _, err := s.q.ExtendMessageDeleteReceiptRetention(ctx, db.ExtendMessageDeleteReceiptRetentionParams{
 					InventoryOutcome: "known", InventoryDays: int32(2_147_483_647), OwnerID: viewer.ID,
-					AuthKeyID: []byte("authkey1"), SessionID: 1, MsgID: 1701,
+					AuthKeyID: []byte("authkey2"), SessionID: 2, MsgID: 1702,
 				}); err == nil {
 					t.Fatal("overflowing known inventory retention extension succeeded")
 				}
@@ -132,7 +265,7 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 			name: "SweepExpiredAuthorizationBatch",
 			run: func(t *testing.T) {
 				t.Helper()
-				rows, err := s.q.SweepExpiredAuthorizationBatch(ctx, 1)
+				rows, err := s.q.SweepExpiredAuthorizationBatch(ctx, db.SweepExpiredAuthorizationBatchParams{Batch: 1})
 				if err != nil || len(rows) != 0 {
 					t.Fatalf("sweep expired authorizations = %d rows, err %v; want 0", len(rows), err)
 				}
@@ -173,7 +306,13 @@ func TestSQLiteExpiredAuthorizationSweepUpdatesByPrimaryKey(t *testing.T) {
 		}
 	})
 
-	rows, err := s.pool.Query(ctx, "EXPLAIN QUERY PLAN "+sqliteSweepExpiredAuthorizationBatchSQL, int32(1), time.Now().UnixMicro())
+	planSQL := strings.ReplaceAll(sqliteSweepExpiredAuthorizationBatchSQL,
+		"sqlc.narg(test_transaction_at_unix_micros)", "?1")
+	planSQL = strings.ReplaceAll(planSQL, "sqlc.arg(batch)", "?2")
+	if strings.Contains(planSQL, "sqlc.") {
+		t.Fatal("expired authorization sweep plan SQL has unresolved sqlc arguments")
+	}
+	rows, err := s.pool.Query(ctx, "EXPLAIN QUERY PLAN "+planSQL, time.Now().UnixMicro(), int32(1))
 	if err != nil {
 		t.Fatalf("explain expired authorization sweep: %v", err)
 	}
@@ -243,7 +382,7 @@ func TestSQLiteDBTXInTransactionOnlyAcceptsWriteTransactions(t *testing.T) {
 	if sqliteDBTXInTransaction(reader) {
 		t.Fatal("read-only transaction was classified as a writer")
 	}
-	if _, err := s.queriesForDBTX(reader).SweepExpiredAuthorizationBatch(ctx, 1); err == nil {
+	if _, err := s.queriesForDBTX(reader).SweepExpiredAuthorizationBatch(ctx, db.SweepExpiredAuthorizationBatchParams{Batch: 1}); err == nil {
 		t.Fatal("write query on read-only transaction succeeded")
 	}
 	if err := reader.Rollback(ctx); err != nil {
@@ -447,7 +586,7 @@ func TestSQLiteAuthorizationSweepsUseStrictCutoffsAndPendingExpiry(t *testing.T)
 	if !ok {
 		t.Fatalf("SQLite retention querier has type %T", s.q)
 	}
-	revoked, err := queries.sweepExpiredAuthorizationBatchAt(ctx, 10, &at)
+	revoked, err := queries.sweepExpiredAuthorizationBatchAt(ctx, db.SweepExpiredAuthorizationBatchParams{Batch: 10}, &at)
 	if err != nil {
 		t.Fatalf("sweep expired authorizations: %v", err)
 	}

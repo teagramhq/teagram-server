@@ -62,7 +62,7 @@ type ExtendMessageDeleteReceiptRetentionRow struct {
 // compares against the stored row, so a shorter/equal request never rewrites
 // it and concurrent extensions cannot shorten an already-extended deadline.
 // Test-only inert helper; no runtime caller.
-func (q *Queries) ExtendMessageDeleteReceiptRetention(ctx context.Context, arg ExtendMessageDeleteReceiptRetentionParams) (ExtendMessageDeleteReceiptRetentionRow, error) {
+func (q *Queries) PreviewMessageDeleteReceiptRetention(ctx context.Context, arg ExtendMessageDeleteReceiptRetentionParams) (ExtendMessageDeleteReceiptRetentionRow, error) {
 	row := q.db.QueryRowContext(ctx, extendMessageDeleteReceiptRetention,
 		arg.InventoryOutcome,
 		arg.InventoryDays,
@@ -119,18 +119,19 @@ RETURNING *;
 `
 
 type InsertMessageDeleteNoChangeReceiptParams struct {
-	OwnerID     int64
-	AuthKeyID   []byte
-	SessionID   int64
-	MsgID       int64
-	Method      string
-	IDSpace     string
-	Revoke      bool
-	TargetIds   []int32
-	Pts         int32
-	PtsCount    int32
-	ReceiptKey  []byte
-	RetainUntil pgtype.Timestamptz
+	OwnerID                   int64
+	AuthKeyID                 []byte
+	SessionID                 int64
+	MsgID                     int64
+	Method                    string
+	IDSpace                   string
+	Revoke                    bool
+	TargetIds                 []int32
+	Pts                       int32
+	PtsCount                  int32
+	ReceiptKey                []byte
+	RetainUntil               pgtype.Timestamptz
+	TestStatementAtUnixMicros *int64
 }
 
 // Local completion is assigned once by the database in the inserting statement.
@@ -149,6 +150,7 @@ func (q *Queries) InsertMessageDeleteNoChangeReceipt(ctx context.Context, arg In
 		arg.PtsCount,
 		arg.ReceiptKey,
 		arg.RetainUntil,
+		arg.TestStatementAtUnixMicros,
 	)
 	var i MessageDeleteReceipt
 	err := row.Scan(

@@ -2,11 +2,8 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	_ "embed"
-	"encoding/json"
 	"errors"
-	"fmt"
 
 	"github.com/jackc/pgx/v5/pgtype"
 
@@ -15,23 +12,8 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
-//go:embed sqlite/queries/InsertSavedGIF.sql
-var sqliteInsertSavedGIFSQL string
-
-//go:embed sqlite/queries/InsertMessageDeleteNoChangeReceipt.sql
-var sqliteInsertMessageDeleteNoChangeReceiptSQL string
-
 //go:embed sqlite/queries/SweepExpiredAuthorizationBatch.sql
 var sqliteSweepExpiredAuthorizationBatchSQL string
-
-//go:embed sqlite/queries/SweepNeverBoundAuthKeyBatch.sql
-var sqliteSweepNeverBoundAuthKeyBatchSQL string
-
-//go:embed sqlite/queries_only/ConfirmErasureFlushReceipt.sql
-var sqliteConfirmErasureFlushReceiptSQL string
-
-//go:embed sqlite/queries_only/ApplyMessageDeleteReceiptRetention.sql
-var sqliteApplyMessageDeleteReceiptRetentionSQL string
 
 type sqliteRetentionQuerier struct {
 	Querier
@@ -103,13 +85,6 @@ func (q *sqliteRetentionQuerier) withWriteTx(
 	})
 }
 
-func sqliteClockArgument(at *int64) any {
-	if at == nil {
-		return nil
-	}
-	return *at
-}
-
 func sqliteTransactionClockArgument(dbtx DBTX, at *int64) (any, error) {
 	if at != nil {
 		if *at == 0 {
@@ -135,18 +110,25 @@ func (q *sqliteRetentionQuerier) InsertSavedGIF(ctx context.Context, arg db.Inse
 
 func (q *sqliteRetentionQuerier) insertSavedGIFAt(ctx context.Context, arg db.InsertSavedGIFParams, at *int64) (int64, error) {
 	var changed int64
-	err := q.withWriteTx(ctx, func(ctx context.Context, dbtx DBTX, _ *dbsqlite.Queries) error {
+	err := q.withWriteTx(ctx, func(ctx context.Context, dbtx DBTX, queries *dbsqlite.Queries) error {
 		transactionClock, err := sqliteTransactionClockArgument(dbtx, nil)
 		if err != nil {
 			return err
 		}
-		result, err := dbtx.Exec(ctx, sqliteInsertSavedGIFSQL,
-			arg.OwnerID, arg.ID, arg.AccessHash, sqliteClockArgument(at), transactionClock,
-		)
+		transactionMicros, ok := transactionClock.(int64)
+		if !ok {
+			return errors.New("SQLite retention query requires a transaction start clock")
+		}
+		arg.TestStatementAtUnixMicros = at
+		arg.TestTransactionAtUnixMicros = &transactionMicros
+		sqliteArg, err := sqliteConvert[dbsqlite.InsertSavedGIFParams](arg)
 		if err != nil {
 			return err
 		}
-		changed = result.RowsAffected()
+		changed, err = queries.InsertSavedGIF(ctx, sqliteArg)
+		if err != nil {
+			return err
+		}
 		return nil
 	})
 	return changed, normalizeSQLiteQueryError(err)
@@ -169,23 +151,13 @@ func (q *sqliteRetentionQuerier) insertMessageDeleteNoChangeReceiptAt(
 ) (db.MessageDeleteReceipt, error) {
 	var result db.MessageDeleteReceipt
 	err := q.withWriteTx(ctx, func(ctx context.Context, _ DBTX, queries *dbsqlite.Queries) error {
-		row := queries.QueryRowContext(ctx, sqliteInsertMessageDeleteNoChangeReceiptSQL,
-			arg.OwnerID,
-			arg.AuthKeyID,
-			arg.SessionID,
-			arg.MsgID,
-			arg.Method,
-			arg.IDSpace,
-			arg.Revoke,
-			arg.TargetIds,
-			arg.Pts,
-			arg.PtsCount,
-			arg.ReceiptKey,
-			arg.RetainUntil,
-			sqliteClockArgument(at),
-		)
-		var stored dbsqlite.MessageDeleteReceipt
-		if err := scanSQLiteMessageDeleteReceipt(row, &stored); err != nil {
+		arg.TestStatementAtUnixMicros = at
+		sqliteArg, err := sqliteConvert[dbsqlite.InsertMessageDeleteNoChangeReceiptParams](arg)
+		if err != nil {
+			return err
+		}
+		stored, err := queries.InsertMessageDeleteNoChangeReceipt(ctx, sqliteArg)
+		if err != nil {
 			return err
 		}
 		converted, err := sqliteConvert[db.MessageDeleteReceipt](stored)
@@ -198,77 +170,32 @@ func (q *sqliteRetentionQuerier) insertMessageDeleteNoChangeReceiptAt(
 	return result, normalizeSQLiteQueryError(err)
 }
 
-type sqliteRowScanner interface {
-	Scan(...any) error
-}
-
-func scanSQLiteMessageDeleteReceipt(row sqliteRowScanner, receipt *dbsqlite.MessageDeleteReceipt) error {
-	var targetIDs string
-	if err := row.Scan(
-		&receipt.OwnerID,
-		&receipt.AuthKeyID,
-		&receipt.SessionID,
-		&receipt.MsgID,
-		&receipt.Method,
-		&receipt.IDSpace,
-		&receipt.Revoke,
-		&targetIDs,
-		&receipt.Pts,
-		&receipt.PtsCount,
-		&receipt.ReceiptKey,
-		&receipt.State,
-		&receipt.OperationKey,
-		&receipt.Epoch,
-		&receipt.StreamID,
-		&receipt.Position,
-		&receipt.ConfirmedAt,
-		&receipt.LocalCompletedAt,
-		&receipt.RetainUntil,
-	); err != nil {
-		return err
-	}
-	if err := json.Unmarshal([]byte(targetIDs), &receipt.TargetIds); err != nil {
-		return fmt.Errorf("decode SQLite message delete receipt target IDs: %w", err)
-	}
-	return nil
-}
-
 func (q *sqliteRetentionQuerier) SweepExpiredAuthorizationBatch(
 	ctx context.Context,
-	batch int32,
+	arg db.SweepExpiredAuthorizationBatchParams,
 ) ([]db.SweepExpiredAuthorizationBatchRow, error) {
-	return q.sweepExpiredAuthorizationBatchAt(ctx, batch, nil)
+	return q.sweepExpiredAuthorizationBatchAt(ctx, arg, nil)
 }
 
 func (q *sqliteRetentionQuerier) sweepExpiredAuthorizationBatchAt(
 	ctx context.Context,
-	batch int32,
+	arg db.SweepExpiredAuthorizationBatchParams,
 	at *int64,
 ) ([]db.SweepExpiredAuthorizationBatchRow, error) {
 	var result []db.SweepExpiredAuthorizationBatchRow
-	err := q.withWriteTx(ctx, func(ctx context.Context, dbtx DBTX, queries *dbsqlite.Queries) (queryErr error) {
+	err := q.withWriteTx(ctx, func(ctx context.Context, dbtx DBTX, queries *dbsqlite.Queries) error {
 		clock, err := sqliteTransactionClockArgument(dbtx, at)
 		if err != nil {
 			return err
 		}
-		rows, err := queries.QueryContext(ctx, sqliteSweepExpiredAuthorizationBatchSQL, batch, clock)
+		transactionMicros, ok := clock.(int64)
+		if !ok {
+			return errors.New("SQLite retention query requires a transaction start clock")
+		}
+		stored, err := queries.SweepExpiredAuthorizationBatch(ctx, dbsqlite.SweepExpiredAuthorizationBatchParams{
+			Batch: arg.Batch, TestTransactionAtUnixMicros: &transactionMicros,
+		})
 		if err != nil {
-			return err
-		}
-		defer func() {
-			if closeErr := rows.Close(); closeErr != nil {
-				queryErr = errors.Join(queryErr, closeErr)
-			}
-		}()
-		var stored []dbsqlite.SweepExpiredAuthorizationBatchRow
-		for rows.Next() {
-			var row dbsqlite.SweepExpiredAuthorizationBatchRow
-			if err := rows.Scan(&row.ID, &row.UserID); err != nil {
-				return err
-			}
-			stored = append(stored, row)
-		}
-		if err := rows.Err(); err != nil {
 			return err
 		}
 		result, err = sqliteConvert[[]db.SweepExpiredAuthorizationBatchRow](stored)
@@ -290,18 +217,16 @@ func (q *sqliteRetentionQuerier) sweepNeverBoundAuthKeyBatchAt(
 	at *int64,
 ) (int64, error) {
 	var changed int64
-	err := q.withWriteTx(ctx, func(ctx context.Context, dbtx DBTX, _ *dbsqlite.Queries) error {
-		result, err := dbtx.Exec(ctx, sqliteSweepNeverBoundAuthKeyBatchSQL,
-			arg.IdleWindowMicros,
-			arg.MaxAgeMicros,
-			arg.PendingLifetimeMicros,
-			arg.Batch,
-			sqliteClockArgument(at),
-		)
+	err := q.withWriteTx(ctx, func(ctx context.Context, _ DBTX, queries *dbsqlite.Queries) error {
+		arg.TestClockUnixMicros = at
+		sqliteArg, err := sqliteConvert[dbsqlite.SweepNeverBoundAuthKeyBatchParams](arg)
 		if err != nil {
 			return err
 		}
-		changed = result.RowsAffected()
+		changed, err = queries.SweepNeverBoundAuthKeyBatch(ctx, sqliteArg)
+		if err != nil {
+			return err
+		}
 		return nil
 	})
 	return changed, normalizeSQLiteQueryError(err)
@@ -325,25 +250,21 @@ func (q *sqliteRetentionQuerier) confirmErasureFlushPositionAt(
 		if err != nil {
 			return err
 		}
+		transactionMicros, ok := clock.(int64)
+		if !ok {
+			return errors.New("SQLite retention query requires a transaction start clock")
+		}
 		count, err := queries.ConfirmErasureFlushPosition(ctx, dbsqlite.ConfirmErasureFlushPositionParams{
-			Epoch:        arg.Epoch,
-			StreamID:     arg.StreamID,
-			Seq:          arg.Seq,
-			Generation:   arg.Generation,
-			Checksum:     arg.Checksum,
-			ArrivalSeq:   arg.ArrivalSeq,
-			ProofKind:    arg.ProofKind,
-			OperationKey: arg.OperationKey,
+			Epoch:                       arg.Epoch,
+			StreamID:                    arg.StreamID,
+			Seq:                         arg.Seq,
+			Generation:                  arg.Generation,
+			Checksum:                    arg.Checksum,
+			ArrivalSeq:                  arg.ArrivalSeq,
+			ProofKind:                   arg.ProofKind,
+			OperationKey:                arg.OperationKey,
+			TestTransactionAtUnixMicros: &transactionMicros,
 		})
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		_, err = dbtx.Exec(ctx, sqliteConfirmErasureFlushReceiptSQL,
-			clock, arg.OperationKey, arg.Epoch, arg.StreamID, arg.Seq,
-		)
 		if err != nil {
 			return err
 		}
@@ -358,8 +279,8 @@ func (q *sqliteRetentionQuerier) ExtendMessageDeleteReceiptRetention(
 	arg db.ExtendMessageDeleteReceiptRetentionParams,
 ) (db.ExtendMessageDeleteReceiptRetentionRow, error) {
 	var result db.ExtendMessageDeleteReceiptRetentionRow
-	err := q.withWriteTx(ctx, func(ctx context.Context, dbtx DBTX, queries *dbsqlite.Queries) error {
-		preview, err := queries.ExtendMessageDeleteReceiptRetention(ctx, dbsqlite.ExtendMessageDeleteReceiptRetentionParams{
+	err := q.withWriteTx(ctx, func(ctx context.Context, _ DBTX, queries *dbsqlite.Queries) error {
+		stored, err := queries.ExtendMessageDeleteReceiptRetention(ctx, dbsqlite.ExtendMessageDeleteReceiptRetentionParams{
 			InventoryOutcome: arg.InventoryOutcome,
 			InventoryDays:    arg.InventoryDays,
 			OwnerID:          arg.OwnerID,
@@ -370,20 +291,7 @@ func (q *sqliteRetentionQuerier) ExtendMessageDeleteReceiptRetention(
 		if err != nil {
 			return err
 		}
-		if preview.Outcome == "extended" {
-			updated, err := dbtx.Exec(ctx, sqliteApplyMessageDeleteReceiptRetentionSQL,
-				arg.OwnerID, arg.AuthKeyID, arg.SessionID, arg.MsgID,
-				preview.RetainUntil,
-			)
-			if err != nil {
-				return err
-			}
-			count := updated.RowsAffected()
-			if count != 1 {
-				return fmt.Errorf("SQLite message delete receipt extension changed %d rows after an extending preview", count)
-			}
-		}
-		result, err = sqliteConvert[db.ExtendMessageDeleteReceiptRetentionRow](preview)
+		result, err = sqliteConvert[db.ExtendMessageDeleteReceiptRetentionRow](stored)
 		return err
 	})
 	return result, normalizeSQLiteQueryError(err)

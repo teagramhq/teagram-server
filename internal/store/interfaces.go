@@ -709,7 +709,7 @@ type Querier interface {
 	StickerFilesForUserSet(ctx context.Context, arg db.StickerFilesForUserSetParams) ([]db.StickerFilesForUserSetRow, error)
 	StickerSetsByOwner(ctx context.Context, userID int64) ([]db.StickerSetsByOwnerRow, error)
 	SweepExpiredAdminSessions(ctx context.Context) (int64, error)
-	SweepExpiredAuthorizationBatch(ctx context.Context, batch int32) ([]db.SweepExpiredAuthorizationBatchRow, error)
+	SweepExpiredAuthorizationBatch(ctx context.Context, arg db.SweepExpiredAuthorizationBatchParams) ([]db.SweepExpiredAuthorizationBatchRow, error)
 	SweepExpiredPublicSendCodeIPCalls(ctx context.Context) (int64, error)
 	SweepExpiredPublicSendCodeIPPhones(ctx context.Context) (int64, error)
 	SweepExpiredPublicSignInFailCalls(ctx context.Context) (int64, error)

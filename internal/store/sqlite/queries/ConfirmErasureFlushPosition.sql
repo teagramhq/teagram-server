@@ -1,5 +1,7 @@
 -- name: ConfirmErasureFlushPosition :one
-WITH candidate AS MATERIALIZED (
+WITH test_clock AS MATERIALIZED (
+    SELECT sqlc.narg(test_transaction_at_unix_micros) AS at
+), candidate AS MATERIALIZED (
     SELECT outbox.epoch, outbox.stream_id, outbox.seq, outbox.operation_key,
            sqlite_sha256(outbox.record) AS checksum
     FROM erasure_flush_claim AS claim
@@ -37,6 +39,7 @@ INSERT INTO erasure_flush_confirmation (
 SELECT verified.epoch, verified.stream_id, verified.seq, verified.operation_key,
        verified.checksum, sqlc.arg(arrival_seq), sqlc.arg(proof_kind)
 FROM verified
+CROSS JOIN test_clock
 WHERE true
 ON CONFLICT DO NOTHING
 RETURNING 1;
