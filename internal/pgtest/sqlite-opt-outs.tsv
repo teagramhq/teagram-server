@@ -429,7 +429,6 @@ TestMaintainedDialogCount	uses PostgreSQL raw query pools and unread aggregation
 TestMaintainedDialogCountBatchWritesDuringInitialization	uses PostgreSQL raw query pools and unread aggregation
 TestMaintainedDialogUnreadTotal	uses PostgreSQL raw query pools and unread aggregation
 TestMarkDialogUnreadTimestampFollowsOwnerLockWait	uses PostgreSQL advisory locks and raw SQL
-TestMaxChannelParticipantsOptionBoundsAdmission	uses PostgreSQL query tracing, channel savepoints, or SQLite PENDING privacy queries
 TestMaxContactsPerUserOptionBoundsAdmission	uses PostgreSQL query tracing, channel savepoints, or SQLite PENDING privacy queries
 TestMaxPtsGap_Empty	uses StorePool raw SQL for metrics state
 TestMaxPtsGap_NoLiveAccounts	uses StorePool raw SQL to corrupt or inspect metrics state
@@ -711,7 +710,6 @@ TestSRPChallengeSharedSingleUseAndSealed	uses two Postgres-backed stores and raw
 TestSaveAndGetAuthKey	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
 TestSaveAndReadUploadPart	calls SQLite PENDING query UpsertUploadPart
 TestSaveAuthKeyIsIdempotentUpsert	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
-TestSaveCloudDraftWaitsForConcurrentChannelRemoval	requires SQLite transaction savepoints for a channel fixture
 TestSaveGIFMovesToFrontCapsAt200AndUnsaveIsIdempotent	uses StorePool raw SQL to inspect saved GIF ordering
 TestSaveGIFRequiresCurrentAnimatedDocumentEntitlement	uses StorePool raw SQL to seed GIF file metadata
 TestSaveTemporaryAuthKeyRejectsNonPositiveLifetimeWithoutWriting	uses PostgreSQL store queries
@@ -740,7 +738,6 @@ TestSecretChatRequestWithheldKeepsCapAndBudget	calls SQLite PENDING queries Eval
 TestSecretChatsAfterPositionUsesDateIndexes	asserts PostgreSQL date-index query plans
 TestSelfMessageOperationsDoNotMirrorWithinOwner	calls SQLite PENDING query PollIDsForMessageCopies
 TestSendBotMessageRefusesAUserWhoBlockedTheBotWithoutWriting	calls SQLite PENDING queries for bot eligibility and message delivery
-TestSendBotMessageRequiresStartedHumanAndUsesTwoSidedPath	calls SQLite PENDING queries for bot eligibility and message delivery
 TestSendChatAlbumFansOutAndChecksEveryItemsRights	uses PostgreSQL raw fixtures for album grants and rows
 TestSendChatMediaFanOutIsAllOrNothing	uses StorePool raw SQL to erase a file row
 TestSendChatMessageCarriesFileIDToEveryCopy	calls SQLite PENDING query NextFanoutID
@@ -757,7 +754,6 @@ TestSendChatMessageUsesActiveOwnerLocalReplyCopies	calls SQLite PENDING query Ne
 TestSendCodeIPDeniedCallConsumesNothing	calls SQLite PENDING query GetSendCodeIPPhoneUsage
 TestSendCodeIPPhoneQuota	calls SQLite PENDING query GetSendCodeIPPhoneUsage
 TestSendCodeIPPhoneQuotaCountsNormalizedNumbers	calls SQLite PENDING query GetSendCodeIPPhoneUsage
-TestSendDocsBanRejectsGenericDocumentPost	requires SQLite transaction savepoints for a channel fixture
 TestSendEncryptedMessage	calls SQLite PENDING query NextSecretChatID
 TestSendEncryptedMessageOrderedAgainstBlock	calls SQLite PENDING query NextSecretChatID
 TestSendEncryptedMessageResendAfterAckKeepsAnswer	calls SQLite PENDING query NextSecretChatID

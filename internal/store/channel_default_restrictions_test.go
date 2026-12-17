@@ -149,7 +149,6 @@ func TestPostChannelMessageAsChecksMediaRestrictionsForFilePosts(t *testing.T) {
 }
 
 func TestSendDocsBanRejectsGenericDocumentPost(t *testing.T) {
-	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel fixture")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

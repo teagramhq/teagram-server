@@ -11,7 +11,6 @@ import (
 )
 
 func TestSendBotMessageRequiresStartedHumanAndUsesTwoSidedPath(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for bot eligibility and message delivery")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
