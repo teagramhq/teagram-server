@@ -95,23 +95,6 @@ func sqliteGeneratedArrayValue[T any](values []T, index int) any {
 	return values[index]
 }
 
-const readChatRemovalAcknowledgementRows = "SELECT history.chat_id, history.resume_date\n" +
-	"FROM chat_removal_client_state_history AS history\n" +
-	"WHERE history.owner_id = ?1\n" +
-	"  AND history.auth_key_id = ?2\n" +
-	"  AND history.difference_state_date = ?3\n" +
-	"  AND history.difference_state_pts <= ?4\n" +
-	"  AND history.difference_state_qts <= ?5\n" +
-	"UNION ALL\n" +
-	"SELECT client_state.chat_id, client_state.resume_date\n" +
-	"FROM chat_removal_client_state AS client_state\n" +
-	"WHERE client_state.owner_id = ?1\n" +
-	"  AND client_state.auth_key_id = ?2\n" +
-	"  AND client_state.difference_state_date = ?3\n" +
-	"  AND client_state.difference_state_pts <= ?4\n" +
-	"  AND client_state.difference_state_qts <= ?5\n" +
-	"ORDER BY 1"
-
 const acknowledgeChatRemovalEventsForStateUpdate = "UPDATE chat_removal_client_state\n" +
 	"SET acknowledged_at = COALESCE(acknowledged_at, sqlite_now_unix_micros())\n" +
 	"WHERE owner_id = ?1\n" +
@@ -146,7 +129,7 @@ func (q *Queries) acknowledgeChatRemovalEventsForState(
 ) ([]int64, error) {
 	var chatIDs, resumeDates []int64
 	err := q.withWriteTx(ctx, func(writeCtx context.Context, txQueries *Queries) error {
-		rows, err := txQueries.db.QueryContext(writeCtx, readChatRemovalAcknowledgementRows,
+		rows, err := txQueries.db.QueryContext(writeCtx, acknowledgeChatRemovalEventsForState,
 			arg.OwnerID, arg.AuthKeyID, arg.DifferenceStateDate, arg.RequestPts, arg.RequestQts,
 		)
 		if err != nil {

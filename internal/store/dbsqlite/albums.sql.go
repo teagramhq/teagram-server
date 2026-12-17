@@ -357,9 +357,6 @@ func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessag
 	); err != nil {
 		return err
 	}
-	if err := ValidateMessageWriteUniquePairs("InsertAlbumMessages", "OwnerIds", arg.OwnerIds, "LocalIds", arg.LocalIds); err != nil {
-		return err
-	}
 	rows := make([][]any, len(arg.OwnerIds))
 	for i, ownerID := range arg.OwnerIds {
 		rows[i] = []any{
@@ -435,9 +432,6 @@ func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChan
 	); err != nil {
 		return err
 	}
-	if err := ValidateMessageWriteUniqueIDs("InsertChannelAlbumMessages", "LocalIds", arg.LocalIds); err != nil {
-		return err
-	}
 	rows := make([][]any, len(arg.LocalIds))
 	for i, localID := range arg.LocalIds {
 		rows[i] = []any{
@@ -485,9 +479,6 @@ func (q *Queries) InsertChannelNewMessageEvents(ctx context.Context, arg InsertC
 	); err != nil {
 		return err
 	}
-	if err := ValidateMessageWriteUniqueIDs("InsertChannelNewMessageEvents", "Pts", arg.Pts); err != nil {
-		return err
-	}
 	rows := make([][]any, len(arg.Pts))
 	for i, pts := range arg.Pts {
 		rows[i] = []any{pts, sqliteGeneratedArrayValue(arg.LocalIds, i)}
@@ -531,9 +522,6 @@ func (q *Queries) InsertNewMessageEvents(ctx context.Context, arg InsertNewMessa
 		MessageWriteArrayLength{Name: "Pts", Length: len(arg.Pts)},
 		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
 	); err != nil {
-		return err
-	}
-	if err := ValidateMessageWriteUniquePairs("InsertNewMessageEvents", "OwnerIds", arg.OwnerIds, "Pts", arg.Pts); err != nil {
 		return err
 	}
 	rows := make([][]any, len(arg.OwnerIds))

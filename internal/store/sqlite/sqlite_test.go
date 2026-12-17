@@ -2299,13 +2299,18 @@ func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
 	}
 }
 
-func TestCanceledBlockedGroupedExecRecordsOnlyRollbackFailure(t *testing.T) {
+func TestCanceledBlockedGroupedStatementRecordsOnlyCleanupFailure(t *testing.T) {
 	for _, test := range []struct {
-		name        string
-		rollbackErr error
+		name         string
+		query        bool
+		rollbackErr  error
+		rowsCloseErr error
 	}{
-		{name: "successful rollback"},
-		{name: "failed rollback", rollbackErr: errors.New("savepoint rollback failed")},
+		{name: "Exec successful rollback"},
+		{name: "Exec failed rollback", rollbackErr: errors.New("savepoint rollback failed")},
+		{name: "query successful cleanup", query: true},
+		{name: "query failed rows close", query: true, rowsCloseErr: errors.New("query rows close failed")},
+		{name: "query failed rollback", query: true, rollbackErr: errors.New("savepoint rollback failed")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			blockStarted := make(chan struct{})
@@ -2333,10 +2338,19 @@ func TestCanceledBlockedGroupedExecRecordsOnlyRollbackFailure(t *testing.T) {
 			if err := db.writer.Close(); err != nil {
 				t.Fatalf("close original writer pool: %v", err)
 			}
-			db.writer = sql.OpenDB(&blockingExecConnector{blocks: map[string]blockingExec{
-				"BLOCKED WRITE":             {started: blockStarted, release: releaseBlock},
+			connector := &blockingExecConnector{blocks: map[string]blockingExec{
 				"ROLLBACK TO STORE_WRITE_1": {started: rollbackStarted, release: releaseRollback, execErr: test.rollbackErr},
-			}})
+			}}
+			if test.query {
+				connector.queryBlocks = map[string]blockingQuery{
+					"BLOCKED QUERY": {started: blockStarted, release: releaseBlock, closeErr: test.rowsCloseErr},
+				}
+			} else {
+				connector.blockQuery = "BLOCKED WRITE"
+				connector.execStarted = blockStarted
+				connector.releaseExec = releaseBlock
+			}
+			db.writer = sql.OpenDB(connector)
 			db.writer.SetMaxOpenConns(1)
 			db.serverAdminGuard = false
 			closeCalled := false
@@ -2355,15 +2369,23 @@ func TestCanceledBlockedGroupedExecRecordsOnlyRollbackFailure(t *testing.T) {
 			if err != nil {
 				t.Fatalf("begin grouped write: %v", err)
 			}
-			execDone := make(chan error, 1)
+			statementDone := make(chan error, 1)
 			go func() {
+				if test.query {
+					rows, err := tx.QueryContext(ctx, "BLOCKED QUERY")
+					if rows != nil {
+						err = errors.Join(err, rows.Close())
+					}
+					statementDone <- err
+					return
+				}
 				_, err := tx.ExecContext(ctx, "BLOCKED WRITE")
-				execDone <- err
+				statementDone <- err
 			}()
 			select {
 			case <-blockStarted:
 			case <-time.After(time.Second):
-				t.Fatal("grouped Exec did not block in the driver")
+				t.Fatal("grouped statement did not block in the driver")
 			}
 
 			cancel()
@@ -2381,12 +2403,12 @@ func TestCanceledBlockedGroupedExecRecordsOnlyRollbackFailure(t *testing.T) {
 			}
 			release()
 			select {
-			case err := <-execDone:
+			case err := <-statementDone:
 				if !errors.Is(err, context.Canceled) {
-					t.Fatalf("blocked Exec error = %v, want context.Canceled", err)
+					t.Fatalf("blocked statement error = %v, want context.Canceled", err)
 				}
 			case <-time.After(time.Second):
-				t.Fatal("blocked Exec did not return after release")
+				t.Fatal("blocked statement did not return after release")
 			}
 			select {
 			case <-rollbackStarted:
@@ -2396,12 +2418,17 @@ func TestCanceledBlockedGroupedExecRecordsOnlyRollbackFailure(t *testing.T) {
 
 			closeErr := db.Close()
 			closeCalled = true
-			if test.rollbackErr == nil {
+			wantCleanupErr := errors.Join(test.rollbackErr, test.rowsCloseErr)
+			if wantCleanupErr == nil {
 				if closeErr != nil {
 					t.Fatalf("DB.Close() after successful cancellation cleanup = %v, want nil", closeErr)
 				}
-			} else if !errors.Is(closeErr, test.rollbackErr) {
-				t.Fatalf("DB.Close() = %v, want rollback cleanup error %v", closeErr, test.rollbackErr)
+			} else {
+				for _, cleanupErr := range []error{test.rollbackErr, test.rowsCloseErr} {
+					if cleanupErr != nil && !errors.Is(closeErr, cleanupErr) {
+						t.Fatalf("DB.Close() = %v, want cleanup error %v", closeErr, cleanupErr)
+					}
+				}
 			}
 		})
 	}
@@ -5204,6 +5231,7 @@ type blockingExecConnector struct {
 	releaseExec <-chan struct{}
 	cancelErr   error
 	blocks      map[string]blockingExec
+	queryBlocks map[string]blockingQuery
 	mu          sync.Mutex
 	queries     []string
 }
@@ -5223,6 +5251,12 @@ type blockingExec struct {
 	release   <-chan struct{}
 	cancelErr error
 	execErr   error
+}
+
+type blockingQuery struct {
+	started  chan<- struct{}
+	release  <-chan struct{}
+	closeErr error
 }
 
 type recordChannelHandler struct {
@@ -5302,6 +5336,20 @@ func (conn *blockingExecConn) ExecContext(ctx context.Context, query string, _ [
 		}
 	}
 	return driver.RowsAffected(1), nil
+}
+
+func (conn *blockingExecConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	queryKey := strings.ToUpper(strings.TrimSpace(query))
+	conn.connector.mu.Lock()
+	conn.connector.queries = append(conn.connector.queries, query)
+	block, hasBlock := conn.connector.queryBlocks[queryKey]
+	conn.connector.mu.Unlock()
+	if !hasBlock {
+		return nil, fmt.Errorf("unsupported test query %q", query)
+	}
+	close(block.started)
+	<-block.release
+	return &rowsCloseErrorRows{closeErr: block.closeErr}, nil
 }
 
 type rollbackFailureConnector struct {

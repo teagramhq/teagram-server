@@ -14,7 +14,7 @@ import (
 const acknowledgeChatRemovalEventsForState = `
 
 -- name: AcknowledgeChatRemovalEventsForState :many
-SELECT state_rows.resume_date
+SELECT state_rows.chat_id, state_rows.resume_date
 FROM (
     SELECT history.chat_id, history.resume_date
     FROM chat_removal_client_state_history AS history

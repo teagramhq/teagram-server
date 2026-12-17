@@ -938,10 +938,14 @@ func (group *groupedWrite) run() {
 				command.result <- groupedResult{result: result, err: err}
 			case groupedQuery:
 				rows, err := conn.QueryContext(context.WithoutCancel(command.ctx), command.query, command.args...)
+				var rowsCloseErr error
 				if err == nil {
 					err = command.ctx.Err()
 					if err != nil {
-						err = errors.Join(err, rows.Close())
+						rowsCloseErr = rows.Close()
+						if rowsCloseErr != nil {
+							err = errors.Join(err, rowsCloseErr)
+						}
 					}
 				}
 				if err != nil {

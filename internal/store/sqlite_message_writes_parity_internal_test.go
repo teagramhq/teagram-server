@@ -1029,21 +1029,9 @@ func TestAlbumRowsWriteInterleavedOwnerCopiesMatchPostgres(t *testing.T) {
 	write := func(s *Store, fixture albumFixture) {
 		t.Helper()
 		if err := withMessageWriteTransaction(t, ctx, s, func(q Querier) error {
-			if err := fixture.rows.write(ctx, q, PeerTypeUser, fixture.sender.ID, 98_001); err != nil {
-				return err
-			}
-			return q.InsertNewMessageEvents(ctx, db.InsertNewMessageEventsParams{
-				OwnerIds: []int64{
-					fixture.sender.ID, fixture.recipient.ID,
-					fixture.sender.ID, fixture.recipient.ID,
-					fixture.sender.ID, fixture.recipient.ID,
-				},
-				Pts:      []int64{1_000_011, 2_000_021, 1_000_012, 2_000_022, 1_000_013, 2_000_023},
-				Type:     int16(EventNewMessage),
-				LocalIds: []int64{101, 201, 102, 202, 103, 203},
-			})
+			return fixture.rows.write(ctx, q, PeerTypeUser, fixture.sender.ID, 98_001)
 		}); err != nil {
-			t.Fatalf("write interleaved album copies: %v", err)
+			t.Fatalf("write album copies: %v", err)
 		}
 	}
 	write(postgres, postgresFixture)
@@ -1091,22 +1079,32 @@ func TestAlbumRowsWriteInterleavedOwnerCopiesMatchPostgres(t *testing.T) {
 			t.Fatalf("%s album copies differ: SQLite=%+v Postgres=%+v", copies.name, sqliteMessages, postgresMessages)
 		}
 	}
-	postgresEvents, err := readMessageWriteIntRows(ctx, postgres,
-		`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id IN ($1, $2) AND pts >= $3 ORDER BY owner_id, pts`,
-		`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id IN (?1, ?2) AND pts >= ?3 ORDER BY owner_id, pts`, 4,
-		postgresFixture.sender.ID, postgresFixture.recipient.ID, int64(1_000_000))
-	if err != nil {
-		t.Fatalf("read Postgres interleaved album events: %v", err)
+	readEvents := func(name string, s *Store, fixture albumFixture) [][]int64 {
+		t.Helper()
+		events, err := readMessageWriteIntRows(ctx, s,
+			`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id IN ($1, $2) AND pts BETWEEN $3 AND $4 ORDER BY pts`,
+			`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id IN (?1, ?2) AND pts BETWEEN ?3 AND ?4 ORDER BY pts`, 4,
+			fixture.sender.ID, fixture.recipient.ID, int64(11), int64(23))
+		if err != nil {
+			t.Fatalf("read %s album events: %v", name, err)
+		}
+		want := [][]int64{
+			{fixture.sender.ID, 11, int64(EventNewMessage), 101},
+			{fixture.sender.ID, 12, int64(EventNewMessage), 102},
+			{fixture.sender.ID, 13, int64(EventNewMessage), 103},
+			{fixture.recipient.ID, 21, int64(EventNewMessage), 201},
+			{fixture.recipient.ID, 22, int64(EventNewMessage), 202},
+			{fixture.recipient.ID, 23, int64(EventNewMessage), 203},
+		}
+		if !reflect.DeepEqual(events, want) {
+			t.Fatalf("%s album events = %v, want %v", name, events, want)
+		}
+		return events
 	}
-	sqliteEvents, err := readMessageWriteIntRows(ctx, sqliteStore,
-		`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id IN ($1, $2) AND pts >= $3 ORDER BY owner_id, pts`,
-		`SELECT owner_id, pts, type, local_id FROM message_events WHERE owner_id IN (?1, ?2) AND pts >= ?3 ORDER BY owner_id, pts`, 4,
-		sqliteFixture.sender.ID, sqliteFixture.recipient.ID, int64(1_000_000))
-	if err != nil {
-		t.Fatalf("read SQLite interleaved album events: %v", err)
-	}
-	if !reflect.DeepEqual(sqliteEvents, postgresEvents) || len(sqliteEvents) != 6 {
-		t.Fatalf("interleaved album events: SQLite=%v Postgres=%v", sqliteEvents, postgresEvents)
+	postgresEvents := readEvents("Postgres", postgres, postgresFixture)
+	sqliteEvents := readEvents("SQLite", sqliteStore, sqliteFixture)
+	if !reflect.DeepEqual(sqliteEvents, postgresEvents) {
+		t.Fatalf("album events differ: SQLite=%v Postgres=%v", sqliteEvents, postgresEvents)
 	}
 }
 

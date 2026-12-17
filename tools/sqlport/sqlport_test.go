@@ -345,6 +345,78 @@ func (q *Queries) SetUser(ctx context.Context, arg SetUserParams) (int64, error)
 	}
 }
 
+func TestSQLiteAcknowledgementUsesGeneratedOverrideQuery(t *testing.T) {
+	query := namedQuery{
+		name: "AcknowledgeChatRemovalEventsForState",
+		text: `-- name: AcknowledgeChatRemovalEventsForState :many
+SELECT state_rows.chat_id, state_rows.resume_date
+FROM chat_removal_client_state_history AS state_rows
+WHERE state_rows.owner_id = sqlc.arg(owner_id)
+  AND state_rows.auth_key_id = sqlc.arg(auth_key_id)
+  AND state_rows.difference_state_date = sqlc.arg(difference_state_date)
+  AND state_rows.difference_state_pts <= sqlc.arg(request_pts)
+  AND state_rows.difference_state_qts <= sqlc.arg(request_qts)`,
+	}
+	source := []byte(`package db
+
+import "context"
+
+const acknowledgeChatRemovalEventsForState = "-- name: AcknowledgeChatRemovalEventsForState :many\nSELECT 1"
+
+type AcknowledgeChatRemovalEventsForStateParams struct {
+	OwnerID int64
+	AuthKeyID int64
+	DifferenceStateDate int64
+	RequestPts int64
+	RequestQts int64
+}
+
+func (q *Queries) AcknowledgeChatRemovalEventsForState(ctx context.Context, arg AcknowledgeChatRemovalEventsForStateParams) ([]int64, error) {
+	return nil, nil
+}
+`)
+	generated, _, _, err := adaptPostgresQueryFile("chats.sql.go", source,
+		map[string]namedQuery{query.name: query}, map[string]string{},
+		map[string]map[int]string{query.name: {1: "owner_id", 2: "auth_key_id", 3: "difference_state_date", 4: "request_pts", 5: "request_qts"}},
+	)
+	if err != nil {
+		t.Fatalf("generate acknowledgement override: %v", err)
+	}
+	for _, want := range []string{
+		"SELECT state_rows.chat_id, state_rows.resume_date",
+	} {
+		if !strings.Contains(string(generated), want) {
+			t.Errorf("generated acknowledgement query does not contain %q:\n%s", want, generated)
+		}
+	}
+	if !strings.Contains(sqliteMessageWritesSource, "txQueries.db.QueryContext(writeCtx, acknowledgeChatRemovalEventsForState") {
+		t.Fatal("generated acknowledgement method does not use its override query constant")
+	}
+	if strings.Contains(sqliteMessageWritesSource, "readChatRemovalAcknowledgementRows") {
+		t.Fatal("generated acknowledgement method retained a duplicate SQL constant")
+	}
+}
+
+func TestBulkMessageInsertCustomQueriesDeferDuplicateKeysToSQLite(t *testing.T) {
+	for _, name := range []string{
+		"InsertAlbumMessages",
+		"InsertChannelAlbumMessages",
+		"InsertNewMessageEvents",
+		"InsertChannelNewMessageEvents",
+	} {
+		body := sqliteCustomQueryBodies[name]
+		if !strings.Contains(body, "ValidateMessageWriteArrayLengths") {
+			t.Errorf("%s no longer validates parallel array lengths", name)
+		}
+		if strings.Contains(body, "ValidateMessageWriteUnique") {
+			t.Errorf("%s redundantly validates keys already enforced by SQLite", name)
+		}
+	}
+	if !strings.Contains(sqliteCustomQueryBodies["UpsertDialogs"], "ValidateMessageWriteUniquePairs") {
+		t.Fatal("UpsertDialogs lost its duplicate-conflict guard")
+	}
+}
+
 func TestRewriteQueryNamesPositionalParametersFromPostgresArgs(t *testing.T) {
 	got, err := rewriteQueryWithPositions("RepeatedOutOfOrder", `SELECT $2::bigint AS second, $1::bigint AS first, $2::bigint AS again`, map[int]string{1: "owner_id", 2: "local_id"})
 	if err != nil {
