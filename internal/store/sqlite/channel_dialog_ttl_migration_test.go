@@ -1,0 +1,184 @@
+//nolint:testpackage // in-package test replays the embedded SQLite migration chain.
+package sqlite
+
+import (
+	"context"
+	_ "embed"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const channelDialogTTLIndexMigration = "20261217000001_channel_dialog_live_ttl_index.sql"
+
+//go:embed queries/ChannelDialogsForUser.sql
+var channelDialogsForUserMigrationSQL string
+
+//go:embed queries/InitializeChannelPostExpiringSummaries.sql
+var initializeChannelPostExpiringSummariesMigrationSQL string
+
+func TestChannelDialogTTLIndexMigrationRebuildKeepsPreviewAndUnread(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "channel-dialog-ttl-rebuild.db")
+	key := testKey()
+	closeFixtureDB := func(db *DB) {
+		t.Helper()
+		if err := db.Close(); err != nil {
+			t.Errorf("close intermediate database: %v", err)
+		}
+	}
+
+	beforeSummaryMigrations, err := openWithMigrations(ctx, path, key, Options{}, registrationInviteMigrationsBefore(t, "20261213000002"))
+	if err != nil {
+		t.Fatalf("open database at 20261213000001 schema: %v", err)
+	}
+	for _, statement := range []string{
+		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot')`,
+		`INSERT INTO channels (id, title, creator_id) VALUES (1, 'TTL migration', 2)`,
+		`INSERT INTO channel_state (channel_id, next_local_id) VALUES (1, 3)`,
+		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (1, 2)`,
+	} {
+		if _, err := beforeSummaryMigrations.ExecContext(ctx, statement); err != nil {
+			closeFixtureDB(beforeSummaryMigrations)
+			t.Fatalf("seed pre-summary channel fixture: %v", err)
+		}
+	}
+	if _, err := beforeSummaryMigrations.ExecContext(ctx, `
+		INSERT INTO channel_messages(channel_id, local_id, from_id, message, expires_at)
+		VALUES (1, 1, 2, 'visible without TTL', NULL),
+		       (1, 2, 2, 'newest visible TTL post', ?1)
+	`, time.Now().Add(time.Hour).UnixMicro()); err != nil {
+		closeFixtureDB(beforeSummaryMigrations)
+		t.Fatalf("seed pre-summary visible and TTL posts: %v", err)
+	}
+	if err := beforeSummaryMigrations.Close(); err != nil {
+		t.Fatalf("close pre-summary database: %v", err)
+	}
+
+	beforeDialogIndex, err := openWithMigrations(ctx, path, key, Options{}, registrationInviteMigrationsBefore(t, channelDialogTTLIndexMigration))
+	if err != nil {
+		t.Fatalf("apply channel-post summary migrations before dialog TTL index: %v", err)
+	}
+	if _, err := beforeDialogIndex.ExecContext(ctx, `INSERT INTO channel_post_summary_state(channel_id, version, ready, expiring_ready) VALUES (1, 1, 0, 0)`); err != nil {
+		closeFixtureDB(beforeDialogIndex)
+		t.Fatalf("seed summary state for the pre-index channel: %v", err)
+	}
+	if _, err := beforeDialogIndex.ExecContext(ctx, `UPDATE channel_post_summary_state SET ready = 1 WHERE channel_id = 1`); err != nil {
+		closeFixtureDB(beforeDialogIndex)
+		t.Fatalf("initialize main channel summaries: %v", err)
+	}
+	if _, err := beforeDialogIndex.ExecContext(ctx, `UPDATE channel_post_summary_state SET expiring_ready = 1 WHERE channel_id = 1`); err != nil {
+		closeFixtureDB(beforeDialogIndex)
+		t.Fatalf("initialize expiring channel summaries: %v", err)
+	}
+	if _, err := beforeDialogIndex.ExecContext(ctx, `
+		INSERT INTO channel_read_state(channel_id, user_id, read_max_id) VALUES (1, 1, 0)
+		ON CONFLICT(channel_id, user_id) DO UPDATE SET read_max_id = 0
+	`); err != nil {
+		closeFixtureDB(beforeDialogIndex)
+		t.Fatalf("set migration fixture read marker: %v", err)
+	}
+	if err := beforeDialogIndex.Close(); err != nil {
+		t.Fatalf("close pre-index database: %v", err)
+	}
+
+	db, err := Open(path, key, Options{})
+	if err != nil {
+		t.Fatalf("apply channel dialog TTL index migration: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close migrated database: %v", err)
+		}
+	})
+
+	var dialogTTLReady, expiringSummaryReady bool
+	if err := db.QueryRowContext(ctx, `
+		SELECT dialog_state.ready, summary_state.expiring_ready
+		FROM channel_post_dialog_ttl_state AS dialog_state
+		JOIN channel_post_summary_state AS summary_state USING (channel_id)
+		WHERE dialog_state.channel_id = 1
+	`).Scan(&dialogTTLReady, &expiringSummaryReady); err != nil {
+		t.Fatalf("read backfilled dialog TTL readiness: %v", err)
+	}
+	if dialogTTLReady || expiringSummaryReady {
+		t.Fatalf("readiness after migration = dialog TTL %v, expiring summary %v; want both pending", dialogTTLReady, expiringSummaryReady)
+	}
+	var liveSummaryRoot int64
+	if err := db.QueryRowContext(ctx, `
+		SELECT live_count FROM channel_post_summaries
+		WHERE channel_id = 1 AND scope_kind = 0 AND author_id = 0 AND depth = 0 AND prefix = 0
+	`).Scan(&liveSummaryRoot); err != nil || liveSummaryRoot != 2 {
+		t.Fatalf("live summary root after migration = %d, err %v; want 2", liveSummaryRoot, err)
+	}
+	var availableMinID, readMaxID int64
+	if err := db.QueryRowContext(ctx, `
+		SELECT participant.available_min_id, coalesce(read_state.read_max_id, 0)
+		FROM channel_participants AS participant
+		LEFT JOIN channel_read_state AS read_state USING (channel_id, user_id)
+		WHERE participant.channel_id = 1 AND participant.user_id = 1
+	`).Scan(&availableMinID, &readMaxID); err != nil {
+		t.Fatalf("read migration fixture marker: %v", err)
+	}
+
+	readDialog := func() (int64, bool, int64, int64, int64, int64, string) {
+		t.Helper()
+		query := strings.ReplaceAll(channelDialogsForUserMigrationSQL, "sqlc.arg(user_id)", "?1")
+		query = strings.ReplaceAll(query, "sqlc.arg(exclude_pinned)", "?2")
+		query = strings.TrimSuffix(strings.TrimSpace(query), ";")
+		rows, err := db.QueryContext(ctx, `
+			SELECT channel_id, summary_ready, unread_count, summary_total_live, summary_author_live,
+			       top_local_id, top_message
+			FROM (`+query+`)
+		`, 1, false)
+		if err != nil {
+			t.Fatalf("read channel dialog: %v", err)
+		}
+		defer func() {
+			if err := rows.Close(); err != nil {
+				t.Errorf("close channel dialog rows: %v", err)
+			}
+		}()
+		if !rows.Next() {
+			if err := rows.Err(); err != nil {
+				t.Fatalf("iterate channel dialogs: %v", err)
+			}
+			t.Fatal("channel dialogs returned no rows")
+		}
+		var channelID, unreadCount, summaryTotalLive, summaryAuthorLive, topLocalID int64
+		var summaryReady bool
+		var topMessage string
+		if err := rows.Scan(&channelID, &summaryReady, &unreadCount, &summaryTotalLive, &summaryAuthorLive, &topLocalID, &topMessage); err != nil {
+			t.Fatalf("scan channel dialog: %v", err)
+		}
+		if rows.Next() {
+			t.Fatal("channel dialogs returned more than one row")
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("iterate channel dialogs: %v", err)
+		}
+		return channelID, summaryReady, unreadCount, summaryTotalLive, summaryAuthorLive, topLocalID, topMessage
+	}
+	assertDialog := func(channelID int64, summaryReady bool, unreadCount, summaryTotalLive, summaryAuthorLive, topLocalID int64, topMessage string) {
+		t.Helper()
+		if channelID != 1 || !summaryReady || unreadCount != 2 || summaryTotalLive != 2 || summaryAuthorLive != 0 || topLocalID != 2 || topMessage != "newest visible TTL post" {
+			t.Fatalf("channel dialog = id %d, ready %v, unread %d, summary (%d,%d), top %d %q; fixture marker=(%d,%d), want ready summary, unread 2, and TTL post 2 at top", channelID, summaryReady, unreadCount, summaryTotalLive, summaryAuthorLive, topLocalID, topMessage, availableMinID, readMaxID)
+		}
+	}
+
+	assertDialog(readDialog())
+	initializeQuery := strings.ReplaceAll(initializeChannelPostExpiringSummariesMigrationSQL, "sqlc.arg(p_channel_id)", "?1")
+	var initialized bool
+	err = db.WriteQueryRowContext(ctx, initializeQuery, 1).Scan(&initialized)
+	if err != nil || !initialized {
+		t.Fatalf("initialize expiring summaries = %v, err %v; want initialized", initialized, err)
+	}
+	assertDialog(readDialog())
+	if err := db.QueryRowContext(ctx, `SELECT ready FROM channel_post_dialog_ttl_state WHERE channel_id = 1`).Scan(&dialogTTLReady); err != nil {
+		t.Fatalf("read dialog TTL readiness after initialization: %v", err)
+	}
+	if !dialogTTLReady {
+		t.Fatal("dialog TTL index remains unready after expiring summary initialization")
+	}
+}

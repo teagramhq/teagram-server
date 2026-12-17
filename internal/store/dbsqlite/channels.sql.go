@@ -357,11 +357,7 @@ summary_counts AS (
                         WHERE post.channel_id = members.channel_id AND post.local_id = members.marker + 1
                     ), 0)
                     ELSE 0 END
-                ELSE (SELECT count(*)
-                      FROM channel_messages AS post
-                      WHERE post.channel_id = members.channel_id
-                        AND post.local_id > members.marker
-                        AND post.deleted = 0 AND post.action_type = 0)
+                ELSE 0
            END AS total_live,
            CASE WHEN members.summary_version = 1 AND members.summary_ready = 1
                 THEN coalesce(sum(author.live_count), 0) + CASE
@@ -374,12 +370,7 @@ summary_counts AS (
                         WHERE post.channel_id = members.channel_id AND post.local_id = members.marker + 1
                     ), 0)
                     ELSE 0 END
-                ELSE (SELECT count(*)
-                      FROM channel_messages AS post
-                      WHERE post.channel_id = members.channel_id
-                        AND post.local_id > members.marker
-                        AND post.deleted = 0 AND post.action_type = 0
-                        AND post.from_id = members.user_id)
+                ELSE 0
            END AS author_live
     FROM members
     LEFT JOIN suffix_keys AS key
@@ -1371,11 +1362,7 @@ summary_counts AS (
                    WHERE post.channel_id = member.channel_id AND post.local_id = member.marker + 1
                ), 0)
                ELSE 0
-           END ELSE (SELECT count(*)
-                     FROM channel_messages AS post
-                     WHERE post.channel_id = member.channel_id
-                       AND post.local_id > member.marker
-                       AND post.deleted = 0 AND post.action_type = 0)
+           END ELSE 0
            END AS total_live,
            CASE WHEN coalesce(summary_state.version, 0) = 1 AND coalesce(summary_state.ready, 0) = 1
                 THEN coalesce(sum(author.live_count), 0) + CASE
@@ -1389,12 +1376,7 @@ summary_counts AS (
                    WHERE post.channel_id = member.channel_id AND post.local_id = member.marker + 1
                ), 0)
                ELSE 0
-           END ELSE (SELECT count(*)
-                     FROM channel_messages AS post
-                     WHERE post.channel_id = member.channel_id
-                       AND post.local_id > member.marker
-                       AND post.deleted = 0 AND post.action_type = 0
-                       AND post.from_id = member.user_id)
+           END ELSE 0
            END AS author_live
     FROM member
     LEFT JOIN summary_state ON true

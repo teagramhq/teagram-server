@@ -200,8 +200,7 @@ func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx Tx, ownerID int6
 		return PeerDialogsSnapshot{}, fmt.Errorf("peer channel dialogs: %w", err)
 	}
 	for _, row := range channelRows {
-		exactUnread, err := channelPostUnreadSummaryCountForStore(
-			s,
+		exactUnread, err := channelPostUnreadSummaryCount(
 			row.SummaryEntitled,
 			row.SummaryStatusExists,
 			row.SummaryVersion,

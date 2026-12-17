@@ -3,7 +3,6 @@ package store_test
 import (
 	"context"
 	"errors"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -605,12 +604,8 @@ func TestChannelPostSummaryReadinessDistinguishesEmptyMissingAndWrongVersion(t *
 	if err != nil || status != store.ChannelPostSummaryNotReady {
 		t.Fatalf("not-ready status = %v, err %v", status, err)
 	}
-	if os.Getenv("TG_DIALECT") == "sqlite" {
-		if got, countErr := s.ChannelPostUnreadCount(ctx, channel.ID, creator.ID, 0); countErr != nil || got != 0 {
-			t.Fatalf("SQLite count while rebuilding empty summary = %d, err %v; want source count 0", got, countErr)
-		}
-	} else if _, err = s.ChannelPostUnreadCount(ctx, channel.ID, creator.ID, 0); !errors.Is(err, store.ErrChannelPostSummaryNotReady) {
-		t.Fatalf("Postgres count while not ready = %v, want not-ready refusal", err)
+	if _, err = s.ChannelPostUnreadCount(ctx, channel.ID, creator.ID, 0); !errors.Is(err, store.ErrChannelPostSummaryNotReady) {
+		t.Fatalf("count while not ready = %v, want not-ready refusal", err)
 	}
 	if err = store.ExecChannelPostSummarySQL(ctx, s,
 		`DELETE FROM channel_post_summary_state WHERE channel_id = $1`, channel.ID); err != nil {

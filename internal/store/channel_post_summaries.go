@@ -106,22 +106,6 @@ func channelPostUnreadSummaryCount(
 	return totalLive - authorLive, nil
 }
 
-func channelPostUnreadSummaryCountForStore(
-	s *Store,
-	entitled, statusExists bool,
-	version int16,
-	ready bool,
-	totalLive, authorLive int64,
-) (int64, error) {
-	if !s.isSQLite() || ready || !entitled || !statusExists || version != 1 {
-		return channelPostUnreadSummaryCount(entitled, statusExists, version, ready, totalLive, authorLive)
-	}
-	if totalLive < authorLive {
-		return 0, fmt.Errorf("%w: author source count exceeds total", ErrChannelPostSummaryCorrupt)
-	}
-	return totalLive - authorLive, nil
-}
-
 func channelOwnerUnreadCount(row db.UnreadCountForOwnerRow) (int, error) {
 	if row.UnavailableChannelCount != 0 {
 		return 0, fmt.Errorf("%w: %d channel summaries unavailable", ErrChannelPostSummaryNotReady, row.UnavailableChannelCount)
@@ -223,8 +207,7 @@ func (s *Store) ChannelPostUnreadCount(ctx context.Context, channelID, viewerID,
 	if err != nil {
 		return 0, fmt.Errorf("count channel post unread suffix: %w", err)
 	}
-	unread, err := channelPostUnreadSummaryCountForStore(
-		s,
+	unread, err := channelPostUnreadSummaryCount(
 		row.Entitled,
 		row.StatusExists,
 		row.Version,
@@ -409,8 +392,16 @@ func (s *Store) initializeChannelPostExpiringSummaries(ctx context.Context, chan
 		return false, fmt.Errorf("begin channel %d expiring summary rebuild: %w", channelID, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	rebuilt, err := s.queriesForTx(tx).InitializeChannelPostExpiringSummaries(ctx, channelID)
+	qtx := s.queriesForTx(tx)
+	if _, err = qtx.GetChannelState(ctx, channelID); errors.Is(err, pgx.ErrNoRows) {
+		return false, fmt.Errorf("%w: channel %d", ErrChannelPostSummaryChannelMissing, channelID)
+	} else if err != nil {
+		return false, fmt.Errorf("check channel %d state for expiring summary rebuild: %w", channelID, err)
+	}
+	rebuilt, err := qtx.InitializeChannelPostExpiringSummaries(ctx, channelID)
 	if s.isSQLite() && errors.Is(err, pgx.ErrNoRows) {
+		// SQLite UPDATE ... RETURNING yields no row for an already-initialized or
+		// otherwise ineligible channel; the state check above excludes missing channels.
 		rebuilt, err = false, nil
 	}
 	if err != nil {

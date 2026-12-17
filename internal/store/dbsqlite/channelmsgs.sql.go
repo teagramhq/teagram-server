@@ -2212,12 +2212,7 @@ summary AS (
                           AND post.local_id = (SELECT available_min_id + 1 FROM member)
                     ), 0)
                     ELSE 0 END
-                ELSE (SELECT count(*)
-                      FROM member
-                      JOIN channel_messages AS post
-                        ON post.channel_id = ?1
-                       AND post.local_id > member.available_min_id
-                      WHERE post.deleted = 0 AND post.action_type = 0)
+                ELSE 0
            END AS total_live
     FROM member
 ),

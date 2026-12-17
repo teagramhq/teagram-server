@@ -54,13 +54,6 @@ SELECT EXISTS (SELECT 1 FROM member) AS entitled,
                 ), 0)
                 ELSE 0
             END
-            WHEN EXISTS (SELECT 1 FROM member)
-                 AND EXISTS (SELECT 1 FROM summary_state WHERE version = 1)
-            THEN (SELECT count(*)
-                  FROM channel_messages AS post, args
-                  WHERE post.channel_id = args.channel_id
-                    AND post.local_id > args.marker
-                    AND post.deleted = 0 AND post.action_type = 0)
             ELSE 0
        END AS total_live,
        CASE WHEN EXISTS (SELECT 1 FROM member)
@@ -86,13 +79,5 @@ SELECT EXISTS (SELECT 1 FROM member) AS entitled,
                 ), 0)
                 ELSE 0
             END
-            WHEN EXISTS (SELECT 1 FROM member)
-                 AND EXISTS (SELECT 1 FROM summary_state WHERE version = 1)
-            THEN (SELECT count(*)
-                  FROM channel_messages AS post, args
-                  WHERE post.channel_id = args.channel_id
-                    AND post.local_id > args.marker
-                    AND post.deleted = 0 AND post.action_type = 0
-                    AND post.from_id = args.viewer_id)
             ELSE 0
        END AS author_live;

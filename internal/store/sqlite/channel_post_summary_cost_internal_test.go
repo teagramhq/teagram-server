@@ -265,11 +265,63 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 		}
 		return steps
 	}
+	measureUnready := func(size int64) map[string]int {
+		t.Helper()
+		for _, statement := range []string{
+			`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id = 1`,
+			`DELETE FROM channel_messages WHERE channel_id = 1`,
+			`DELETE FROM channel_post_summaries WHERE channel_id = 1`,
+			`UPDATE channel_state SET next_local_id = 1 WHERE channel_id = 1`,
+		} {
+			if _, err := store.ExecContext(ctx, statement); err != nil {
+				t.Fatalf("reset unready summary cost fixture: %v", err)
+			}
+		}
+		if _, err := store.ExecContext(ctx, `
+			WITH RECURSIVE ids(local_id) AS (
+				SELECT 1 UNION ALL SELECT local_id + 1 FROM ids WHERE local_id < ?1
+			)
+			INSERT INTO channel_messages(channel_id, local_id, from_id, date, message, deleted, expires_at)
+			SELECT 1, local_id, 1, 1700000000000000 + local_id, 'unready summary cost post', 0, NULL
+			FROM ids
+		`, size); err != nil {
+			t.Fatalf("seed %d visible unready channel posts: %v", size, err)
+		}
+		if _, err := store.ExecContext(ctx, `UPDATE channel_state SET next_local_id = ?1 WHERE channel_id = 1`, size+1); err != nil {
+			t.Fatalf("advance unready channel allocator to %d: %v", size+1, err)
+		}
+		var visibleRows int64
+		if err := store.reader.QueryRowContext(ctx, `
+			SELECT count(*) FROM channel_messages
+			WHERE channel_id = 1 AND deleted = 0 AND action_type = 0 AND expires_at IS NULL
+		`).Scan(&visibleRows); err != nil {
+			t.Fatalf("count visible unready rows: %v", err)
+		}
+		if visibleRows != size {
+			t.Fatalf("visible unready rows = %d, want %d", visibleRows, size)
+		}
+		values := map[string]any{
+			"channel_id":     int64(1),
+			"channel_ids":    "[1]",
+			"exclude_pinned": int64(0),
+			"owner_id":       int64(1),
+			"user_id":        int64(1),
+			"top_local_id":   size,
+		}
+		return map[string]int{
+			"ChannelDialogsForUser":      channelSummaryQuerySteps(t, store, channelDialogsForUserSummarySQL, values),
+			"PeerChannelDialogsForOwner": channelSummaryQuerySteps(t, store, peerChannelDialogsForOwnerSummarySQL, values),
+			"ChannelReadStateForViewer":  channelSummaryQuerySteps(t, store, channelReadStateForViewerSummarySQL, values),
+			"UnreadCountForOwner":        channelSummaryQuerySteps(t, store, unreadCountForOwnerSummarySQL, values),
+		}
+	}
 
 	smallDeleted := measure(100, 0)
 	largeDeleted := measure(10_000, 0)
 	smallExpired := measure(100, 1)
 	largeExpired := measure(10_000, 1)
+	smallUnready := measureUnready(100)
+	largeUnready := measureUnready(10_000)
 	for _, query := range []string{
 		"ChannelDialogsForUser",
 		"PeerChannelDialogsForOwner",
@@ -283,6 +335,7 @@ func TestChannelUnreadQueriesHaveFlatCostAcrossHistorySizes(t *testing.T) {
 		}{
 			{kind: "deleted", small: smallDeleted, large: largeDeleted},
 			{kind: "expired", small: smallExpired, large: largeExpired},
+			{kind: "unready visible", small: smallUnready, large: largeUnready},
 		} {
 			smallSteps := pair.small[query]
 			largeSteps := pair.large[query]

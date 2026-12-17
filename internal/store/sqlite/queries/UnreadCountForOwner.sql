@@ -39,11 +39,7 @@ summary_counts AS (
                         WHERE post.channel_id = members.channel_id AND post.local_id = members.marker + 1
                     ), 0)
                     ELSE 0 END
-                ELSE (SELECT count(*)
-                      FROM channel_messages AS post
-                      WHERE post.channel_id = members.channel_id
-                        AND post.local_id > members.marker
-                        AND post.deleted = 0 AND post.action_type = 0)
+                ELSE 0
            END AS total_live,
            CASE WHEN members.summary_version = 1 AND members.summary_ready = 1
                 THEN coalesce(sum(author.live_count), 0) + CASE
@@ -56,12 +52,7 @@ summary_counts AS (
                         WHERE post.channel_id = members.channel_id AND post.local_id = members.marker + 1
                     ), 0)
                     ELSE 0 END
-                ELSE (SELECT count(*)
-                      FROM channel_messages AS post
-                      WHERE post.channel_id = members.channel_id
-                        AND post.local_id > members.marker
-                        AND post.deleted = 0 AND post.action_type = 0
-                        AND post.from_id = members.user_id)
+                ELSE 0
            END AS author_live
     FROM members
     LEFT JOIN suffix_keys AS key
@@ -89,7 +80,8 @@ SELECT (
        (SELECT count(*)
         FROM channel_unread
         WHERE NOT channel_unread.status_exists
-           OR channel_unread.summary_version <> 1) AS unavailable_channel_count,
+           OR channel_unread.summary_version <> 1
+           OR NOT channel_unread.summary_ready) AS unavailable_channel_count,
        (SELECT count(*)
         FROM channel_unread
         WHERE channel_unread.total_live < channel_unread.author_live) AS corrupt_channel_count;

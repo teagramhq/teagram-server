@@ -2251,8 +2251,7 @@ func (s *Store) ChannelDialogsForUserWithPins(ctx context.Context, userID int64,
 	sortChannelDialogRowsByID(rows)
 	out := make([]ChannelDialogRow, len(rows))
 	for i, r := range rows {
-		exactUnread, err := channelPostUnreadSummaryCountForStore(
-			s,
+		exactUnread, err := channelPostUnreadSummaryCount(
 			r.SummaryEntitled,
 			r.SummaryStatusExists,
 			r.SummaryVersion,
