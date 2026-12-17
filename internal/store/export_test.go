@@ -2,6 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -17,13 +20,7 @@ import (
 // ChannelPostSummarySchemaInstalled lets store integration tests distinguish
 // an expanded database from one that has not received the summary migration.
 func ChannelPostSummarySchemaInstalled(ctx context.Context, s *Store) (bool, error) {
-	var installed bool
-	err := s.pool.QueryRow(ctx, `
-		SELECT to_regclass('public.channel_read_state') IS NOT NULL
-		   AND to_regclass('public.channel_post_summary_state') IS NOT NULL
-		   AND to_regclass('public.channel_post_summaries') IS NOT NULL
-	`).Scan(&installed)
-	return installed, err
+	return channelPostSummarySchemaInstalled(ctx, s.q)
 }
 
 func ChannelPostSummaryRootCount(ctx context.Context, s *Store, channelID int64, scopeKind int16, authorID int64) (int64, error) {
@@ -34,12 +31,23 @@ func ChannelPostSummaryRootCount(ctx context.Context, s *Store, channelID int64,
 		      FROM channel_post_summaries
 		     WHERE channel_id = $1 AND scope_kind = $2 AND author_id = $3
 		       AND depth = 0 AND prefix = 0
-		), 0)::bigint
+		), 0)
 	`, channelID, scopeKind, authorID).Scan(&count)
 	return count, err
 }
 
 func InsertChannelPostRunForTest(ctx context.Context, s *Store, channelID, firstID, lastID, authorID int64, deleted bool) error {
+	if pool, ok := s.pool.(*sqlitePool); ok {
+		_, err := pool.db.ExecContext(ctx, `
+			WITH RECURSIVE post_ids(local_id) AS (
+				SELECT ?1
+				UNION ALL SELECT local_id + 1 FROM post_ids WHERE local_id < ?2
+			)
+			INSERT INTO channel_messages (channel_id, local_id, from_id, message, deleted)
+			SELECT ?3, local_id, ?4, 'seeded channel post', ?5 FROM post_ids
+		`, firstID, lastID, channelID, authorID, deleted)
+		return err
+	}
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO channel_messages (channel_id, local_id, from_id, message, deleted)
 		SELECT $1, post_id, $4, 'seeded channel post', $5
@@ -98,58 +106,89 @@ func OwnerAllocatorStateForTest(ctx context.Context, s *Store, ownerID int64) (p
 }
 
 func ChannelPostSourceFingerprints(ctx context.Context, s *Store, channelID int64) ([5]string, error) {
+	queries := [...]string{
+		`SELECT * FROM channel_messages WHERE channel_id = $1 ORDER BY local_id`,
+		`SELECT * FROM channel_participants WHERE channel_id = $1 ORDER BY user_id`,
+		`SELECT * FROM channel_read_state WHERE channel_id = $1 ORDER BY user_id`,
+		`SELECT * FROM channel_state WHERE channel_id = $1`,
+		`SELECT * FROM channel_events WHERE channel_id = $1 ORDER BY pts`,
+	}
 	var fingerprints [5]string
-	err := s.pool.QueryRow(ctx, `
-		SELECT
-		    md5(COALESCE((SELECT string_agg(row_to_json(post)::text, E'\\n' ORDER BY post.local_id)
-		                    FROM channel_messages AS post WHERE post.channel_id = $1), '')),
-		    md5(COALESCE((SELECT string_agg(row_to_json(member)::text, E'\\n' ORDER BY member.user_id)
-		                    FROM channel_participants AS member WHERE member.channel_id = $1), '')),
-		    md5(COALESCE((SELECT string_agg(row_to_json(marker)::text, E'\\n' ORDER BY marker.user_id)
-		                    FROM channel_read_state AS marker WHERE marker.channel_id = $1), '')),
-		    md5(COALESCE((SELECT row_to_json(state)::text FROM channel_state AS state WHERE state.channel_id = $1), '')),
-		    md5(COALESCE((SELECT string_agg(row_to_json(event)::text, E'\\n' ORDER BY event.pts)
-		                    FROM channel_events AS event WHERE event.channel_id = $1), ''))
-	`, channelID).Scan(
-		&fingerprints[0], &fingerprints[1], &fingerprints[2], &fingerprints[3], &fingerprints[4],
-	)
-	return fingerprints, err
+	for i, query := range queries {
+		fingerprint, err := testRowsFingerprint(ctx, s, query, channelID)
+		if err != nil {
+			return fingerprints, err
+		}
+		fingerprints[i] = fingerprint
+	}
+	return fingerprints, nil
 }
 
 func ChannelWidthMutationFingerprints(ctx context.Context, s *Store, channelID int64) ([7]string, error) {
+	queries := [...]string{
+		`SELECT * FROM channel_messages WHERE channel_id = $1 ORDER BY local_id`,
+		`SELECT * FROM channel_participants WHERE channel_id = $1 ORDER BY user_id`,
+		`SELECT * FROM channel_read_state WHERE channel_id = $1 ORDER BY user_id`,
+		`SELECT * FROM channel_state WHERE channel_id = $1`,
+		`SELECT * FROM channel_events WHERE channel_id = $1 ORDER BY pts`,
+		`SELECT * FROM channel_post_markers WHERE channel_id = $1 ORDER BY user_id`,
+		`SELECT * FROM dialogs WHERE peer_type = 3 AND peer_id = $1 ORDER BY owner_id`,
+	}
 	var fingerprints [7]string
-	err := s.pool.QueryRow(ctx, `
-		SELECT
-		    md5(COALESCE((SELECT string_agg(row_to_json(post)::text, E'\\n' ORDER BY post.local_id)
-		                    FROM channel_messages AS post WHERE post.channel_id = $1), '')),
-		    md5(COALESCE((SELECT string_agg(row_to_json(member)::text, E'\\n' ORDER BY member.user_id)
-		                    FROM channel_participants AS member WHERE member.channel_id = $1), '')),
-		    md5(COALESCE((SELECT string_agg(row_to_json(marker)::text, E'\\n' ORDER BY marker.user_id)
-		                    FROM channel_read_state AS marker WHERE marker.channel_id = $1), '')),
-		    md5(COALESCE((SELECT row_to_json(state)::text FROM channel_state AS state WHERE state.channel_id = $1), '')),
-		    md5(COALESCE((SELECT string_agg(row_to_json(event)::text, E'\\n' ORDER BY event.pts)
-		                    FROM channel_events AS event WHERE event.channel_id = $1), '')),
-		    md5(COALESCE((SELECT string_agg(row_to_json(marker)::text, E'\\n' ORDER BY marker.user_id)
-		                    FROM channel_post_markers AS marker WHERE marker.channel_id = $1), '')),
-		    md5(COALESCE((SELECT string_agg(row_to_json(dialog)::text, E'\\n' ORDER BY dialog.owner_id)
-		                    FROM dialogs AS dialog WHERE dialog.peer_type = 3 AND dialog.peer_id = $1), ''))
-	`, channelID).Scan(
-		&fingerprints[0], &fingerprints[1], &fingerprints[2], &fingerprints[3],
-		&fingerprints[4], &fingerprints[5], &fingerprints[6],
-	)
-	return fingerprints, err
+	for i, query := range queries {
+		fingerprint, err := testRowsFingerprint(ctx, s, query, channelID)
+		if err != nil {
+			return fingerprints, err
+		}
+		fingerprints[i] = fingerprint
+	}
+	return fingerprints, nil
 }
 
 func ChannelPostDeliveryFingerprints(ctx context.Context, s *Store, channelID int64) ([2]string, error) {
+	queries := [...]string{
+		`SELECT * FROM channel_state WHERE channel_id = $1`,
+		`SELECT * FROM channel_events WHERE channel_id = $1 ORDER BY pts`,
+	}
 	var fingerprints [2]string
-	err := s.pool.QueryRow(ctx, `
-		SELECT
-		    md5(COALESCE((SELECT row_to_json(state)::text
-	                    FROM channel_state AS state WHERE state.channel_id = $1), '')),
-		    md5(COALESCE((SELECT string_agg(row_to_json(event)::text, E'\\n' ORDER BY event.pts)
-	                    FROM channel_events AS event WHERE event.channel_id = $1), ''))
-	`, channelID).Scan(&fingerprints[0], &fingerprints[1])
-	return fingerprints, err
+	for i, query := range queries {
+		fingerprint, err := testRowsFingerprint(ctx, s, query, channelID)
+		if err != nil {
+			return fingerprints, err
+		}
+		fingerprints[i] = fingerprint
+	}
+	return fingerprints, nil
+}
+
+func testRowsFingerprint(ctx context.Context, s *Store, query string, args ...any) (string, error) {
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+
+	hash := sha256.New()
+	for rows.Next() {
+		values, err := rows.Values()
+		if err != nil {
+			return "", err
+		}
+		encoded, err := json.Marshal(values)
+		if err != nil {
+			return "", err
+		}
+		if _, err := hash.Write(encoded); err != nil {
+			return "", err
+		}
+		if _, err := hash.Write([]byte{'\n'}); err != nil {
+			return "", err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 func ListenChannelPostNotificationsForTest(ctx context.Context, s *Store) (*pgx.Conn, error) {
@@ -568,6 +607,9 @@ func SetChannelRole(ctx context.Context, s *Store, channelID, userID int64, role
 // SetChannelBan because no Go time.Time encodes to infinity, and infinity is the
 // value the ban decode has to survive.
 func SetChannelBanInfinite(ctx context.Context, s *Store, channelID, userID int64) error {
+	if s.isSQLite() {
+		return SetChannelBan(ctx, s, channelID, userID, &bannedForever)
+	}
 	_, err := s.pool.Exec(ctx,
 		`UPDATE channel_participants SET banned_until = 'infinity' WHERE channel_id = $1 AND user_id = $2`,
 		channelID, userID)

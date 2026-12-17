@@ -85,7 +85,6 @@ func TestSaveCloudDraftWaitsForConcurrentChatRemoval(t *testing.T) {
 }
 
 func TestSaveCloudDraftWaitsForConcurrentChannelRemoval(t *testing.T) {
-	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel fixture")
 	t.Parallel()
 	ctx := context.Background()
 	s := openCloudDraftStore(t)

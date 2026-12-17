@@ -77,6 +77,20 @@ var postgresOnlyIndexes = map[string]string{
 	"users_name_tsv_idx":                                              "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
 }
 
+// SQLite-only indexes keep the SQLite dialog-preview plan bounded without
+// changing the PostgreSQL schema or queries.
+var sqliteOnlyIndexes = map[string]string{
+	"channel_messages_visible_local_idx":     "SQLite dialog-preview index for never-expiring posts",
+	"channel_messages_visible_expiry_idx":    "SQLite dialog-preview index for unexpired TTL existence checks",
+	"channel_messages_visible_ttl_local_idx": "SQLite dialog-preview index for local-ID ordered TTL lookups",
+}
+
+// SQLite-only tables maintain the bounded per-local-ID TTL expiry lookup.
+var sqliteOnlyTables = map[string]string{
+	"channel_post_dialog_ttl_state":    "readiness state for the SQLite dialog-preview TTL expiry index",
+	"channel_post_dialog_ttl_expiries": "per-local-ID expiry prefixes for bounded SQLite dialog previews",
+}
+
 func TestEmbeddedSQLiteSchemaMatchesPostgres(t *testing.T) {
 	t.Parallel()
 	pgtest.SkipSQLite(t, "compares SQLite schema against Postgres metadata")
@@ -1757,6 +1771,7 @@ func closeSQLiteRows(t *testing.T, rows *sql.Rows, description string) {
 
 func compareSchemaShapes(expected, actual schemaShape) []string {
 	var differences []string
+	seenSQLiteOnlyTables := make(map[string]bool)
 	for table := range expected.tables {
 		if _, ok := actual.tables[table]; !ok {
 			differences = append(differences, "table "+table+" is missing from SQLite")
@@ -1764,7 +1779,16 @@ func compareSchemaShapes(expected, actual schemaShape) []string {
 	}
 	for table := range actual.tables {
 		if _, ok := expected.tables[table]; !ok {
+			if _, ok := sqliteOnlyTables[table]; ok {
+				seenSQLiteOnlyTables[table] = true
+				continue
+			}
 			differences = append(differences, "table "+table+" is SQLite-only")
+		}
+	}
+	for table := range sqliteOnlyTables {
+		if !seenSQLiteOnlyTables[table] {
+			differences = append(differences, "SQLite-only table exception no longer matches an actual table: "+table)
 		}
 	}
 	for table, expectedColumns := range expected.tables {
@@ -1851,6 +1875,48 @@ func TestCompareSchemaShapesReportsColumnAndForeignKeyDifferences(t *testing.T) 
 	}
 }
 
+func TestCompareSchemaShapesAllowsDocumentedSQLiteOnlyTables(t *testing.T) {
+	t.Parallel()
+	expected := schemaShape{
+		tables: map[string]map[string]columnShape{
+			"channel_post_summary_state": {"channel_id": {class: "integer", nullable: false}},
+		},
+		primaryKeys: map[string][]string{"channel_post_summary_state": {"channel_id"}},
+	}
+	actual := schemaShape{
+		tables: map[string]map[string]columnShape{
+			"channel_post_summary_state":    {"channel_id": {class: "integer", nullable: false}},
+			"channel_post_dialog_ttl_state": {"channel_id": {class: "integer", nullable: false}},
+			"channel_post_dialog_ttl_expiries": {
+				"channel_id": {class: "integer", nullable: false},
+				"depth":      {class: "integer", nullable: false},
+				"prefix":     {class: "integer", nullable: false},
+				"expires_at": {class: "integer", nullable: false},
+				"post_count": {class: "integer", nullable: false},
+			},
+		},
+		primaryKeys: map[string][]string{
+			"channel_post_summary_state":       {"channel_id"},
+			"channel_post_dialog_ttl_state":    {"channel_id"},
+			"channel_post_dialog_ttl_expiries": {"channel_id", "depth", "prefix", "expires_at"},
+		},
+		foreignKeys: []foreignKeyShape{
+			{table: "channel_post_dialog_ttl_state", columns: []string{"channel_id"}, reference: "channel_post_summary_state", refColumns: []string{"channel_id"}, onUpdate: "NO ACTION", onDelete: "CASCADE"},
+			{table: "channel_post_dialog_ttl_expiries", columns: []string{"channel_id"}, reference: "channel_post_dialog_ttl_state", refColumns: []string{"channel_id"}, onUpdate: "NO ACTION", onDelete: "CASCADE"},
+		},
+	}
+	for name := range postgresOnlyIndexes {
+		expected.indexes = append(expected.indexes, indexShape{name: name, method: "gin"})
+	}
+	for name := range sqliteOnlyIndexes {
+		actual.indexes = append(actual.indexes, indexShape{name: name})
+	}
+
+	if differences := compareSchemaShapes(expected, actual); len(differences) != 0 {
+		t.Fatalf("documented SQLite-only TTL tables differ from Postgres:\n - %s", strings.Join(differences, "\n - "))
+	}
+}
+
 func TestSQLitePrimaryKeyNullabilityParity(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -1907,6 +1973,7 @@ func compareSchemaIndexes(expected, actual []indexShape) []string {
 	want := make(map[string]int)
 	got := make(map[string]int)
 	seenExceptions := make(map[string]bool)
+	seenSQLiteExceptions := make(map[string]bool)
 	var differences []string
 	for _, index := range expected {
 		if index.method != "btree" {
@@ -1923,6 +1990,10 @@ func compareSchemaIndexes(expected, actual []indexShape) []string {
 		want[indexKey(index)]++
 	}
 	for _, index := range actual {
+		if _, ok := sqliteOnlyIndexes[index.name]; ok {
+			seenSQLiteExceptions[index.name] = true
+			continue
+		}
 		got[indexKey(index)]++
 	}
 	for key, count := range want {
@@ -1940,6 +2011,11 @@ func compareSchemaIndexes(expected, actual []indexShape) []string {
 			differences = append(differences, "Postgres-only index exception no longer matches an index: "+name)
 		}
 	}
+	for name := range sqliteOnlyIndexes {
+		if !seenSQLiteExceptions[name] {
+			differences = append(differences, "SQLite-only index exception no longer matches an index: "+name)
+		}
+	}
 	return differences
 }
 
@@ -1950,6 +2026,9 @@ func compareSchemaForeignKeys(expected, actual []foreignKeyShape) []string {
 		want[foreignKeyKey(fk)]++
 	}
 	for _, fk := range actual {
+		if _, ok := sqliteOnlyTables[fk.table]; ok {
+			continue
+		}
 		got[foreignKeyKey(fk)]++
 	}
 	var differences []string

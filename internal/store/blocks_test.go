@@ -192,7 +192,7 @@ func TestBlockedAddRefusalDoesNotTakeOwnerLock(t *testing.T) {
 }
 
 func TestBlockedAddRefusesAfterConcurrentBlockCommits(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
+	pgtest.SkipSQLite(t, "uses PostgreSQL advisory locks to order concurrent block and add operations")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

@@ -33,6 +33,7 @@ func assertChannelParticipantCountMatchesRows(t *testing.T, ctx context.Context,
 }
 
 func TestChannelParticipantCountTracksMutationsAndConcurrentJoinsAndLeaves(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL connections and row locks for concurrent membership changes")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

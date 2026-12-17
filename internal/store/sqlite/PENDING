@@ -2,18 +2,13 @@
 AdvanceErasureFlushClaim	PostgreSQL UPDATE FROM
 AlbumPhotoFilesForUpload	unnest
 AllocatedFileIDCeiling	PostgreSQL function pg_sequence_last_value
-ChannelDialogsForUser	PostgreSQL function channel_post_unread_suffix_counts
 ChannelHistoryUsersForViewer	unnest
 ChannelMessageReactionListForMember	MATERIALIZED CTE
-ChannelPostSummarySchemaInstalled	PostgreSQL function to_regclass
-ChannelPostUnreadSuffixCounts	PostgreSQL function channel_post_unread_suffix_counts
-ChannelReadStateForViewer	PostgreSQL function channel_post_unread_suffix_counts
 CloudDraftsForPeers	unnest
 CommonChatsForUsers	cast to text[]
 ConfirmErasureFlushPosition	PostgreSQL data-modifying CTE
 ConsumeUploadGrants	unnest
 ContactsWithUsers	MATERIALIZED CTE
-CountChannelHistory	PostgreSQL function channel_post_unread_suffix_counts
 DialogUnreadMarksForPeers	unnest
 EntitledUserIDs	unnest
 EvaluateLastSeenPrivacy	unnest
@@ -23,8 +18,6 @@ FileForDownload	PostgreSQL function message_custom_emoji_document_ids
 GetPublicSendCodeIPPhoneUsage	PostgreSQL boolean aggregate
 GetSendCodeIPPhoneUsage	PostgreSQL boolean aggregate
 HistoryPageAround	MATERIALIZED CTE
-InitializeChannelPostExpiringSummaries	PostgreSQL function initialize_channel_post_expiring_summaries
-InitializeChannelPostSummaries	PostgreSQL function initialize_channel_post_summaries
 InsertLastSeenPrivacyAllowedUsers	unnest
 InsertLastSeenPrivacyDisallowedUsers	unnest
 InsertMessageDeleteNoChangeReceipt	CTE INSERT
@@ -32,7 +25,6 @@ InsertSavedGIF	cast to text[]
 LiveProfilePhotosForDeletion	cast to bigint[]
 MarkPhotoFileStored	cast to text[]
 MessageReactionListForOwner	MATERIALIZED CTE
-PeerChannelDialogsForOwner	PostgreSQL function channel_post_unread_suffix_counts
 PollIDsForMessageCopies	unnest
 PollVotersPage	PostgreSQL string aggregate
 ProfilePhotosByOwner	MATERIALIZED CTE
@@ -51,7 +43,6 @@ SweepExpiredAuthorizationBatch	MATERIALIZED CTE
 SweepNeverBoundAuthKeyBatch	MATERIALIZED CTE
 UnbindAuthKeyForLogout	MATERIALIZED CTE
 UnbindOtherAuthKeysForOwner	MATERIALIZED CTE
-UnreadCountForOwner	PostgreSQL function channel_post_unread_suffix_counts
 UpsertUploadPart	PostgreSQL data-modifying CTE
 UserCreatedStickerSetsBySearchCandidates	unnest
 UserStickerSetOccupiedShortNames	cast to text[]

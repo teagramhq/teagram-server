@@ -212,7 +212,64 @@ func Open(path string, key []byte, opts Options) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: locate embedded migrations: %w", err)
 	}
-	return openWithMigrations(context.Background(), path, key, opts, migrations)
+	db, err := openWithMigrations(context.Background(), path, key, opts, migrations)
+	if err != nil {
+		return nil, err
+	}
+	if err := initializeChannelDialogTTLPrefixes(context.Background(), db); err != nil {
+		return nil, errors.Join(fmt.Errorf("sqlite: initialize channel dialog TTL prefixes before serving: %w", err), db.Close())
+	}
+	return db, nil
+}
+
+const channelDialogTTLPrefixInitializationBatchSize = 1000
+
+// initializeChannelDialogTTLPrefixes completes the per-channel preview index
+// rebuilds left pending by the migration before the database can serve dialogs.
+// Each state transition commits its trigger-backed rebuild separately, while
+// the bounded keyset batch caps the amount of channel state held in memory.
+func initializeChannelDialogTTLPrefixes(ctx context.Context, db *DB) error {
+	for {
+		rows, err := db.QueryContext(ctx, `
+			SELECT dialog_state.channel_id
+			FROM channel_post_dialog_ttl_state AS dialog_state
+			JOIN channel_post_summary_state AS summary_state
+			  ON summary_state.channel_id = dialog_state.channel_id
+			JOIN channels AS channel ON channel.id = dialog_state.channel_id
+			WHERE dialog_state.ready = 0
+			  AND summary_state.version = 1
+			  AND summary_state.ready = 1
+			  AND channel.deleted_at IS NULL
+			ORDER BY dialog_state.channel_id
+			LIMIT ?1
+		`, channelDialogTTLPrefixInitializationBatchSize)
+		if err != nil {
+			return fmt.Errorf("list ready channels with pending dialog TTL prefixes: %w", err)
+		}
+		channelIDs := make([]int64, 0, channelDialogTTLPrefixInitializationBatchSize)
+		for rows.Next() {
+			var channelID int64
+			if err := rows.Scan(&channelID); err != nil {
+				return errors.Join(fmt.Errorf("scan channel with pending dialog TTL prefixes: %w", err), rows.Close())
+			}
+			channelIDs = append(channelIDs, channelID)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return fmt.Errorf("read channels with pending dialog TTL prefixes: %w", err)
+		}
+		if len(channelIDs) == 0 {
+			return nil
+		}
+		for _, channelID := range channelIDs {
+			if _, err := db.ExecContext(ctx, `
+				UPDATE channel_post_dialog_ttl_state
+				SET ready = 1
+				WHERE channel_id = ?1 AND ready = 0
+			`, channelID); err != nil {
+				return fmt.Errorf("rebuild dialog TTL prefixes for channel %d: %w", channelID, err)
+			}
+		}
+	}
 }
 
 // Close waits for active rows and transactions to finish, then closes both pools and releases the process lock.

@@ -175,7 +175,6 @@ func TestChatDedupFallbackToCurrentPtsIsLogged(t *testing.T) {
 // that value today and only a comment says so, which is exactly why the branch
 // has to announce itself rather than rely on the value staying unread.
 func TestOneToOneDedupMirrorFallbackToCurrentPtsIsLogged(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for message locking or unread state")
 	t.Parallel()
 	ctx := context.Background()
 	s, sink := openLogged(t)

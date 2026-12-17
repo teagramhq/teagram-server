@@ -102,6 +102,33 @@ func (q *Queries) ChannelPostSummaryReadinessByChannel(ctx context.Context, chan
 	return i, err
 }
 
+const channelPostSummarySchemaInstalled = `-- name: ChannelPostSummarySchemaInstalled :one
+SELECT
+    EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'channel_read_state')
+    AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'channel_post_summary_state')
+    AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'channel_post_summaries')
+    AND (
+        SELECT count(*)
+        FROM sqlite_schema
+        WHERE type = 'trigger'
+          AND name IN (
+              'channels_post_summary_ready_after_insert',
+              'channel_messages_post_summary_insert',
+              'channel_messages_post_summary_update',
+              'channel_messages_post_summary_delete',
+              'channel_post_summary_rebuild_after_ready',
+              'channel_post_summary_rebuild_expiring_after_ready'
+          )
+    ) = 6;
+`
+
+func (q *Queries) ChannelPostSummarySchemaInstalled(ctx context.Context) (*bool, error) {
+	row := q.db.QueryRowContext(ctx, channelPostSummarySchemaInstalled)
+	var column_1 *bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const channelPostSummaryUnavailableChannels = `-- name: ChannelPostSummaryUnavailableChannels :one
 SELECT CAST(count(*) AS INTEGER)
 FROM channels AS channel
@@ -118,6 +145,124 @@ func (q *Queries) ChannelPostSummaryUnavailableChannels(ctx context.Context) (in
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const channelPostUnreadSuffixCounts = `-- name: ChannelPostUnreadSuffixCounts :one
+WITH RECURSIVE
+args AS (
+    SELECT ?1 AS channel_id,
+           ?2 AS viewer_id,
+           ?3 AS marker
+),
+depths(depth) AS (
+    SELECT 1 UNION ALL SELECT depth + 1 FROM depths WHERE depth < 62
+),
+member AS (
+    SELECT participant.user_id
+    FROM channel_participants AS participant, args
+    WHERE participant.channel_id = args.channel_id
+      AND participant.user_id = args.viewer_id
+      AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+),
+summary_state AS (
+    SELECT state.version, state.ready
+    FROM channel_post_summary_state AS state, args
+    WHERE state.channel_id = args.channel_id
+),
+suffix_keys(depth, prefix) AS (
+    SELECT 0, 0 FROM args WHERE marker = 0
+    UNION ALL
+    SELECT depths.depth,
+           ((args.marker >> (64 - depths.depth)) << 1) | 1
+    FROM args CROSS JOIN depths
+    WHERE args.marker > 0
+      AND ((args.marker >> (63 - depths.depth)) & 1) = 0
+)
+SELECT EXISTS (SELECT 1 FROM member) AS entitled,
+       EXISTS (SELECT 1 FROM summary_state) AS status_exists,
+       coalesce((SELECT version FROM summary_state), 0) AS summary_version,
+       coalesce((SELECT ready FROM summary_state), 0) AS summary_ready,
+       CASE WHEN EXISTS (SELECT 1 FROM member)
+                  AND EXISTS (SELECT 1 FROM summary_state WHERE version = 1 AND ready = 1)
+            THEN coalesce((
+                SELECT sum(summary.live_count)
+                FROM suffix_keys AS key
+                JOIN channel_post_summaries AS summary
+                  ON summary.channel_id = (SELECT channel_id FROM args)
+                 AND summary.scope_kind = 0
+                 AND summary.author_id = 0
+                 AND summary.depth = key.depth
+                 AND summary.prefix = key.prefix
+            ), 0) + CASE
+                WHEN (SELECT marker FROM args) > 0 AND (SELECT marker FROM args) % 2 = 0
+                THEN coalesce((
+                    SELECT CASE WHEN post.deleted = 0 AND post.action_type = 0 THEN 1 ELSE 0 END
+                    FROM channel_messages AS post, args
+                    WHERE post.channel_id = args.channel_id
+                      AND post.local_id = args.marker + 1
+                ), 0)
+                ELSE 0
+            END
+            ELSE 0
+       END AS total_live,
+       CASE WHEN EXISTS (SELECT 1 FROM member)
+                  AND EXISTS (SELECT 1 FROM summary_state WHERE version = 1 AND ready = 1)
+            THEN coalesce((
+                SELECT sum(summary.live_count)
+                FROM suffix_keys AS key
+                JOIN channel_post_summaries AS summary
+                  ON summary.channel_id = (SELECT channel_id FROM args)
+                 AND summary.scope_kind = 1
+                 AND summary.author_id = (SELECT user_id FROM member)
+                 AND summary.depth = key.depth
+                 AND summary.prefix = key.prefix
+            ), 0) + CASE
+                WHEN (SELECT marker FROM args) > 0 AND (SELECT marker FROM args) % 2 = 0
+                THEN coalesce((
+                    SELECT CASE WHEN post.deleted = 0 AND post.action_type = 0
+                                      AND post.from_id = (SELECT user_id FROM member)
+                                THEN 1 ELSE 0 END
+                    FROM channel_messages AS post, args
+                    WHERE post.channel_id = args.channel_id
+                      AND post.local_id = args.marker + 1
+                ), 0)
+                ELSE 0
+            END
+            ELSE 0
+       END AS author_live;
+`
+
+type ChannelPostUnreadSuffixCountsParams struct {
+	ChannelID int64
+	ViewerID  int64
+	Marker    int64
+}
+
+type ChannelPostUnreadSuffixCountsRow struct {
+	Entitled     bool
+	StatusExists bool
+	Version      int16
+	Ready        bool
+	TotalLive    int64
+	AuthorLive   int64
+}
+
+// Membership and readiness share this statement snapshot with the two exact
+// suffix sums. Author scope comes only from the joined participant row.
+// Each suffix has at most 63 keys, so the two correlated PK lookups are bounded
+// at 126 equality probes and do not visit channel_messages.
+func (q *Queries) ChannelPostUnreadSuffixCounts(ctx context.Context, arg ChannelPostUnreadSuffixCountsParams) (ChannelPostUnreadSuffixCountsRow, error) {
+	row := q.db.QueryRowContext(ctx, channelPostUnreadSuffixCounts, arg.ChannelID, arg.ViewerID, arg.Marker)
+	var i ChannelPostUnreadSuffixCountsRow
+	err := row.Scan(
+		&i.Entitled,
+		&i.StatusExists,
+		&i.Version,
+		&i.Ready,
+		&i.TotalLive,
+		&i.AuthorLive,
+	)
+	return i, err
 }
 
 const channelReadMarkerForMember = `-- name: ChannelReadMarkerForMember :one
@@ -143,6 +288,34 @@ func (q *Queries) ChannelReadMarkerForMember(ctx context.Context, arg ChannelRea
 	var read_max_id int64
 	err := row.Scan(&read_max_id)
 	return read_max_id, err
+}
+
+const initializeChannelPostExpiringSummaries = `-- name: InitializeChannelPostExpiringSummaries :one
+UPDATE channel_post_summary_state
+SET expiring_ready = 1
+WHERE channel_id = ?1
+  AND version = 1
+  AND ready = 1
+  AND expiring_ready = 0
+RETURNING 1 = 1 AS initialized;
+`
+
+func (q *Queries) InitializeChannelPostExpiringSummaries(ctx context.Context, pChannelID int64) (bool, error) {
+	row := q.WriteQueryRowContext(ctx, initializeChannelPostExpiringSummaries, pChannelID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const initializeChannelPostSummaries = `-- name: InitializeChannelPostSummaries :exec
+UPDATE channel_post_summary_state
+SET version = 1, ready = 1, expiring_ready = 1
+WHERE channel_id = ?1;
+`
+
+func (q *Queries) InitializeChannelPostSummaries(ctx context.Context, pChannelID int64) error {
+	_, err := q.db.ExecContext(ctx, initializeChannelPostSummaries, pChannelID)
+	return err
 }
 
 const lockChannelStateForPostSummaryInitialization = `-- name: LockChannelStateForPostSummaryInitialization :one

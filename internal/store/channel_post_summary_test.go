@@ -14,7 +14,6 @@ import (
 )
 
 func TestChannelPostSummarySchemaIsInstalled(t *testing.T) {
-	pgtest.SkipSQLite(t, "checks Postgres-only channel summary schema metadata")
 	t.Parallel()
 	s := open(t)
 
@@ -28,7 +27,6 @@ func TestChannelPostSummarySchemaIsInstalled(t *testing.T) {
 }
 
 func TestChannelPostSummaryInitializationCountsExactSuffixes(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -641,6 +639,7 @@ func TestExplicitUnreadSurfacesFailWhenSummariesAreNotReady(t *testing.T) {
 		`UPDATE channel_post_summary_state SET ready = false WHERE channel_id = $1`, channel.ID); err != nil {
 		t.Fatalf("mark summaries not ready: %v", err)
 	}
+	post(t, s, channel.ID, creator.ID, "written during rebuild", 72352)
 
 	if _, err = s.ChannelDialogsForUser(ctx, reader.ID); !errors.Is(err, store.ErrChannelPostSummaryNotReady) {
 		t.Fatalf("channel dialogs with unready summaries = %v, want not-ready refusal", err)
@@ -658,7 +657,8 @@ func TestExplicitUnreadSurfacesFailWhenSummariesAreNotReady(t *testing.T) {
 
 func TestChannelPostSummaryFailedRebuildStaysUnavailableAndRetries(t *testing.T) {
 	t.Parallel()
-	s := open(t)
+	dsn := pgtest.DSN(t)
+	s := openStore(t, dsn)
 	ctx := context.Background()
 	creator := mustUser(t, s, "+15551269041")
 	reader := mustUser(t, s, "+15551269042")
@@ -674,13 +674,26 @@ func TestChannelPostSummaryFailedRebuildStaysUnavailableAndRetries(t *testing.T)
 	if err != nil {
 		t.Fatalf("read reader marker: %v", err)
 	}
-	_, _ = post(t, s, channel.ID, creator.ID, "live", 72301)
-	if err = store.ExecChannelPostSummarySQL(ctx, s,
-		`ALTER TABLE channel_post_summaries ADD CONSTRAINT channel_post_summary_test_fail CHECK (false) NOT VALID`); err != nil {
-		t.Fatalf("install rebuild failure constraint: %v", err)
+	_, _ = post(t, s, channel.ID, creator.ID, "first live post", 72301)
+	_, _ = post(t, s, channel.ID, creator.ID, "second live post", 72302)
+	isSQLite := strings.HasPrefix(dsn, "sqlite:")
+	if isSQLite {
+		err = store.ExecChannelPostSummarySQL(ctx, s, `
+			CREATE TRIGGER channel_post_summary_test_fail
+			BEFORE INSERT ON channel_post_summaries
+			BEGIN
+				SELECT RAISE(ABORT, 'injected summary rebuild failure');
+			END
+		`)
+	} else {
+		err = store.ExecChannelPostSummarySQL(ctx, s,
+			`ALTER TABLE channel_post_summaries ADD CONSTRAINT channel_post_summary_test_fail CHECK (false) NOT VALID`)
+	}
+	if err != nil {
+		t.Fatalf("install rebuild failure trigger: %v", err)
 	}
 	if err = s.InitializeChannelPostSummaries(ctx, channel.ID); err == nil {
-		t.Fatal("initialization succeeded with a failing derived-row constraint")
+		t.Fatal("initialization succeeded with a failing derived-row insert")
 	}
 	status, err := s.ChannelPostSummaryReadiness(ctx, channel.ID)
 	if err != nil || status != store.ChannelPostSummaryNotReady {
@@ -689,9 +702,14 @@ func TestChannelPostSummaryFailedRebuildStaysUnavailableAndRetries(t *testing.T)
 	if _, err = s.ChannelPostUnreadCount(ctx, channel.ID, reader.ID, readerMarker); !errors.Is(err, store.ErrChannelPostSummaryNotReady) {
 		t.Fatalf("count after failed rebuild = %v, want not-ready refusal", err)
 	}
-	if err = store.ExecChannelPostSummarySQL(ctx, s,
-		`ALTER TABLE channel_post_summaries DROP CONSTRAINT channel_post_summary_test_fail`); err != nil {
-		t.Fatalf("remove rebuild failure constraint: %v", err)
+	if isSQLite {
+		err = store.ExecChannelPostSummarySQL(ctx, s, `DROP TRIGGER channel_post_summary_test_fail`)
+	} else {
+		err = store.ExecChannelPostSummarySQL(ctx, s,
+			`ALTER TABLE channel_post_summaries DROP CONSTRAINT channel_post_summary_test_fail`)
+	}
+	if err != nil {
+		t.Fatalf("remove rebuild failure trigger: %v", err)
 	}
 	if err = s.InitializeChannelPostSummaries(ctx, channel.ID); err != nil {
 		t.Fatalf("retry initialization: %v", err)
@@ -701,7 +719,7 @@ func TestChannelPostSummaryFailedRebuildStaysUnavailableAndRetries(t *testing.T)
 		t.Fatalf("retry readiness = %v, err %v; want ready", status, err)
 	}
 	got, err := s.ChannelPostUnreadCount(ctx, channel.ID, reader.ID, readerMarker)
-	if err != nil || got != 1 {
-		t.Fatalf("unread after retry = %d, err %v; want 1", got, err)
+	if err != nil || got != 2 {
+		t.Fatalf("unread after retry = %d, err %v; want 2", got, err)
 	}
 }
