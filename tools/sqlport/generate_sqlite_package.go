@@ -187,6 +187,17 @@ func sqliteGeneratedOptionalArrayValue(values any, index int) (any, error) {
 	return array.Index(index).Interface(), nil
 }
 
+func sqliteGeneratedValidateOptionalArrayLength(name string, values any, rowCount int) error {
+	array := reflect.ValueOf(values)
+	if !array.IsValid() || array.Kind() != reflect.Slice {
+		return fmt.Errorf("sqlite: generated optional array %s is not a slice", name)
+	}
+	if array.Len() > rowCount {
+		return fmt.Errorf("sqlite: generated optional array %s has length %d, want at most %d", name, array.Len(), rowCount)
+	}
+	return nil
+}
+
 func sqliteGeneratedArrayValues(index int, arrays ...any) ([]any, error) {
 	values := make([]any, len(arrays))
 	for i, array := range arrays {
@@ -311,10 +322,22 @@ func TestSQLiteGeneratedOptionalArrayValuePadsMissingTailWithNull(t *testing.T) 
 		t.Fatalf("missing optional value = (%v, %v), want (nil, nil)", got, err)
 	}
 }
+
+func TestSQLiteGeneratedValidateOptionalArrayLengthRejectsLongerTail(t *testing.T) {
+	if err := sqliteGeneratedValidateOptionalArrayLength("Entities", []string{"[]", "[]", "[]"}, 2); err == nil {
+		t.Fatal("optional array longer than rows was accepted")
+	}
+	if err := sqliteGeneratedValidateOptionalArrayLength("Entities", []string{"[]"}, 2); err != nil {
+		t.Fatalf("short optional array was rejected: %v", err)
+	}
+}
 `
 
 var sqliteCustomQueryBodies = map[string]string{
 	"InsertAlbumMessages": `
+	if err := sqliteGeneratedValidateOptionalArrayLength("Entities", arg.Entities, len(arg.OwnerIds)); err != nil {
+		return err
+	}
 	if err := ValidateMessageWriteArrayLengths("InsertAlbumMessages",
 		MessageWriteArrayLength{Name: "OwnerIds", Length: len(arg.OwnerIds)},
 		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
@@ -354,6 +377,12 @@ var sqliteCustomQueryBodies = map[string]string{
 	return err
 `,
 	"InsertChannelAlbumMessages": `
+	if err := sqliteGeneratedValidateOptionalArrayLength("FileIds", arg.FileIds, len(arg.LocalIds)); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateOptionalArrayLength("Entities", arg.Entities, len(arg.LocalIds)); err != nil {
+		return err
+	}
 	if err := ValidateMessageWriteArrayLengths("InsertChannelAlbumMessages",
 		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
 		MessageWriteArrayLength{Name: "Texts", Length: len(arg.Texts)},

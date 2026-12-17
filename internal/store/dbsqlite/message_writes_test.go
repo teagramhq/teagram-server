@@ -19,3 +19,12 @@ func TestSQLiteGeneratedOptionalArrayValuePadsMissingTailWithNull(t *testing.T) 
 		t.Fatalf("missing optional value = (%v, %v), want (nil, nil)", got, err)
 	}
 }
+
+func TestSQLiteGeneratedValidateOptionalArrayLengthRejectsLongerTail(t *testing.T) {
+	if err := sqliteGeneratedValidateOptionalArrayLength("Entities", []string{"[]", "[]", "[]"}, 2); err == nil {
+		t.Fatal("optional array longer than rows was accepted")
+	}
+	if err := sqliteGeneratedValidateOptionalArrayLength("Entities", []string{"[]"}, 2); err != nil {
+		t.Fatalf("short optional array was rejected: %v", err)
+	}
+}

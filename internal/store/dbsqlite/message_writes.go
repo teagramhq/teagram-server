@@ -114,6 +114,17 @@ func sqliteGeneratedOptionalArrayValue(values any, index int) (any, error) {
 	return array.Index(index).Interface(), nil
 }
 
+func sqliteGeneratedValidateOptionalArrayLength(name string, values any, rowCount int) error {
+	array := reflect.ValueOf(values)
+	if !array.IsValid() || array.Kind() != reflect.Slice {
+		return fmt.Errorf("sqlite: generated optional array %s is not a slice", name)
+	}
+	if array.Len() > rowCount {
+		return fmt.Errorf("sqlite: generated optional array %s has length %d, want at most %d", name, array.Len(), rowCount)
+	}
+	return nil
+}
+
 func sqliteGeneratedArrayValues(index int, arrays ...any) ([]any, error) {
 	values := make([]any, len(arrays))
 	for i, array := range arrays {

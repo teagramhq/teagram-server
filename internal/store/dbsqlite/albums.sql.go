@@ -343,6 +343,9 @@ type InsertAlbumMessagesParams struct {
 // InsertAlbumMessages writes every owner copy of every album item in one
 // statement. The arrays are parallel, one element per row.
 func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessagesParams) error {
+	if err := sqliteGeneratedValidateOptionalArrayLength("Entities", arg.Entities, len(arg.OwnerIds)); err != nil {
+		return err
+	}
 	if err := ValidateMessageWriteArrayLengths("InsertAlbumMessages",
 		MessageWriteArrayLength{Name: "OwnerIds", Length: len(arg.OwnerIds)},
 		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
@@ -428,6 +431,12 @@ type InsertChannelAlbumMessagesParams struct {
 
 // InsertChannelAlbumMessages writes every post of one channel album.
 func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChannelAlbumMessagesParams) error {
+	if err := sqliteGeneratedValidateOptionalArrayLength("FileIds", arg.FileIds, len(arg.LocalIds)); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateOptionalArrayLength("Entities", arg.Entities, len(arg.LocalIds)); err != nil {
+		return err
+	}
 	if err := ValidateMessageWriteArrayLengths("InsertChannelAlbumMessages",
 		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
 		MessageWriteArrayLength{Name: "Texts", Length: len(arg.Texts)},
