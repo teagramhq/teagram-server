@@ -48,7 +48,12 @@ func TestSQLiteGeneratedValidatesTextAndEntities(t *testing.T) {
 			t.Fatalf("PostgreSQL JSONB-invalid entities %q were accepted", value)
 		}
 	}
-	if err := sqliteGeneratedValidateEntities([]string{"", "{\"bold\":true}", "{\"x\":\"\\\\u0000\"}", "{\"x\":\"\\uD83D\\uDE00\"}"}); err != nil {
+	for _, value := range []string{"{\"x\":1e1000000}", "{\"x\":1e-1000000}", "{\"x\":1e131072}", "{\"x\":1e-16384}", "{\"x\":0e1073741824}"} {
+		if err := sqliteGeneratedValidateEntities([]string{value}); err == nil {
+			t.Fatalf("PostgreSQL JSONB-out-of-range numeric %q was accepted", value)
+		}
+	}
+	if err := sqliteGeneratedValidateEntities([]string{"", "{\"bold\":true}", "{\"x\":\"\\\\u0000\"}", "{\"x\":\"\\uD83D\\uDE00\"}", "{\"x\":1e131071}", "{\"x\":1e-16383}", "{\"x\":0e1000000}"}); err != nil {
 		t.Fatalf("valid and empty entities were rejected: %v", err)
 	}
 }

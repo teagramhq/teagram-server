@@ -2031,6 +2031,9 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 				{name: "malformed entities JSON", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities[0] = "{" }},
 				{name: "JSONB NUL escape in entities", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities[0] = `{"x":"\u0000"}` }},
 				{name: "unpaired JSONB surrogate in entities", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities[0] = `{"x":"\uD800"}` }},
+				{name: "JSONB numeric integer overflow", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities[0] = `{"x":1e1000000}` }},
+				{name: "JSONB numeric scale overflow", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities[0] = `{"x":1e-1000000}` }},
+				{name: "JSONB numeric exponent overflow", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities[0] = `{"x":0e1073741824}` }},
 			} {
 				t.Run("InsertAlbumMessages/"+mismatch.name, func(t *testing.T) {
 					argCaseID := caseID + 200
@@ -2074,6 +2077,9 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 				{name: "malformed entities JSON", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Entities[0] = "{" }},
 				{name: "JSONB NUL escape in entities", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Entities[0] = `{"x":"\u0000"}` }},
 				{name: "unpaired JSONB surrogate in entities", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Entities[0] = `{"x":"\uD800"}` }},
+				{name: "JSONB numeric integer overflow", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Entities[0] = `{"x":1e1000000}` }},
+				{name: "JSONB numeric scale overflow", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Entities[0] = `{"x":1e-1000000}` }},
+				{name: "JSONB numeric exponent overflow", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { arg.Entities[0] = `{"x":0e1073741824}` }},
 				{name: "NUL in post author", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { value := "bad\x00author"; arg.PostAuthor = &value }},
 				{name: "invalid UTF-8 post author", mutate: func(arg *db.InsertChannelAlbumMessagesParams) { value := string([]byte{0xff}); arg.PostAuthor = &value }},
 			} {

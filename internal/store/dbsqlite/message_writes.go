@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strconv"
 	"strings"
@@ -154,6 +155,9 @@ func sqliteGeneratedValidateEntities(values []string) error {
 		if err := sqliteGeneratedValidatePostgresJSONBStringEscapes(value); err != nil {
 			return fmt.Errorf("sqlite: generated Entities[%d] %w", i, err)
 		}
+		if err := sqliteGeneratedValidatePostgresJSONBNumbers(value); err != nil {
+			return fmt.Errorf("sqlite: generated Entities[%d] %w", i, err)
+		}
 	}
 	return nil
 }
@@ -203,6 +207,90 @@ func sqliteGeneratedValidatePostgresJSONBStringEscapes(value string) error {
 		default:
 			i++
 		}
+	}
+	return nil
+}
+
+func sqliteGeneratedValidatePostgresJSONBNumbers(value string) error {
+	decoder := json.NewDecoder(strings.NewReader(value))
+	decoder.UseNumber()
+	for {
+		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("could not read JSON number: %w", err)
+		}
+		number, ok := token.(json.Number)
+		if !ok {
+			continue
+		}
+		if err := sqliteGeneratedValidatePostgresNumeric(number.String()); err != nil {
+			return err
+		}
+	}
+}
+
+func sqliteGeneratedValidatePostgresNumeric(number string) error {
+	const (
+		maxIntegerDigits  = int64(131072)
+		maxFractionDigits = int64(16383)
+		maxExponent       = int64(1073741823)
+	)
+
+	exponent := int64(0)
+	if exponentIndex := strings.IndexAny(number, "eE"); exponentIndex >= 0 {
+		parsed, err := strconv.ParseInt(number[exponentIndex+1:], 10, 64)
+		if err != nil || parsed > maxExponent || parsed < -maxExponent {
+			return fmt.Errorf("contains a number outside PostgreSQL numeric range")
+		}
+		exponent = parsed
+		number = number[:exponentIndex]
+	}
+	number = strings.TrimPrefix(number, "-")
+
+	integerPart := number
+	fractionalPart := ""
+	if decimalPoint := strings.IndexByte(number, '.'); decimalPoint >= 0 {
+		integerPart = number[:decimalPoint]
+		fractionalPart = number[decimalPoint+1:]
+	}
+
+	fractionalDigits := int64(len(fractionalPart))
+	if exponent < 0 {
+		exponentMagnitude := uint64(-(exponent + 1)) + 1
+		if fractionalDigits > maxFractionDigits || exponentMagnitude > uint64(maxFractionDigits-fractionalDigits) {
+			return fmt.Errorf("contains a number outside PostgreSQL numeric range")
+		}
+	} else if fractionalDigits > maxFractionDigits && uint64(exponent) < uint64(fractionalDigits-maxFractionDigits) {
+		return fmt.Errorf("contains a number outside PostgreSQL numeric range")
+	}
+
+	firstNonZero := int64(-1)
+	digitIndex := int64(0)
+	for i := 0; i < len(integerPart); i++ {
+		if integerPart[i] != '0' && firstNonZero < 0 {
+			firstNonZero = digitIndex
+		}
+		digitIndex++
+	}
+	for i := 0; i < len(fractionalPart); i++ {
+		if fractionalPart[i] != '0' && firstNonZero < 0 {
+			firstNonZero = digitIndex
+		}
+		digitIndex++
+	}
+	if firstNonZero < 0 {
+		return nil
+	}
+
+	if exponent > 0 && uint64(exponent) > uint64(len(number))+uint64(maxIntegerDigits) {
+		return fmt.Errorf("contains a number outside PostgreSQL numeric range")
+	}
+	integerDigits := int64(len(integerPart)) + exponent - firstNonZero
+	if integerDigits > maxIntegerDigits {
+		return fmt.Errorf("contains a number outside PostgreSQL numeric range")
 	}
 	return nil
 }
