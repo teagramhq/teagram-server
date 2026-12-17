@@ -384,17 +384,10 @@ func TestErasureFlushSerialOrderAndImmutableConfirmation(t *testing.T) {
 	erasureFlushWantStored(t, ctx, q, s, map[int64]erasureFlushProof{1: first})
 }
 
-// SQLite does not port AdvanceErasureFlushClaim. Keep every advancement
-// assertion in this explicitly PostgreSQL-only test instead of silently
-// skipping them in the cross-dialect confirmation test.
-func TestErasureFlushPostgresAdvanceRefusals(t *testing.T) {
-	t.Parallel()
+func erasureFlushPostgresAdvanceRefusals(t *testing.T) {
+	t.Helper()
 	ctx := context.Background()
 	storeDB := open(t)
-	if store.StoreIsSQLiteForTest(storeDB) {
-		t.Log("SQLite leaves AdvanceErasureFlushClaim refusal behavior unasserted because the query is not ported")
-		return
-	}
 	q := store.QueriesForTest(storeDB)
 	s := erasureFlushOutbox(t, ctx, q, 4, 2)
 	holder := erasureFlushHolder(t)
@@ -514,6 +507,11 @@ func TestErasureFlushStaleGenerationConfirmRacesTakeover(t *testing.T) {
 		erasureFlushWantConfirm(t, ctx, q, s, 1, generation, different, 0)
 		erasureFlushWantConfirm(t, ctx, q, s, 1, taken.Generation, different, 0)
 		erasureFlushWantStored(t, ctx, q, s, map[int64]erasureFlushProof{1: first})
+	})
+
+	t.Run("advance refusals", func(t *testing.T) {
+		t.Parallel()
+		erasureFlushPostgresAdvanceRefusals(t)
 	})
 }
 

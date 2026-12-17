@@ -283,6 +283,54 @@ func TestSweepExpiredAuthorizationBatchUsesStrictCutoffInBothDialects(t *testing
 	}
 }
 
+func TestSweepExpiredAuthorizationBatchRespectsBatchLimitInBothDialects(t *testing.T) {
+	ctx := context.Background()
+	s := openRetentionCutoffTestStore(t)
+	owner, err := s.CreateUser(ctx, "+15550001327")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	const ttlDays = 7
+	if _, err := s.pool.Exec(ctx, `UPDATE users SET authorization_ttl_days = $1 WHERE id = $2`, ttlDays, owner.ID); err != nil {
+		t.Fatalf("set authorization TTL: %v", err)
+	}
+	ids := []int64{0x661110, 0x661111}
+	for _, id := range ids {
+		if err := s.SaveAuthKey(ctx, id, []byte("authorization batch cutoff key")); err != nil {
+			t.Fatalf("save auth key %d: %v", id, err)
+		}
+		if err := s.BindAuthKeyUser(ctx, id, owner.ID); err != nil {
+			t.Fatalf("bind auth key %d: %v", id, err)
+		}
+	}
+
+	ctx, tx, q, at := beginRetentionCutoffTx(t, s)
+	lastSeenAt := retentionCutoffTimestamp(s, at.Add(-time.Duration(ttlDays)*24*time.Hour-time.Microsecond))
+	for _, id := range ids {
+		if _, err := tx.Exec(ctx, `UPDATE auth_keys SET last_seen_at = $1 WHERE id = $2`, lastSeenAt, id); err != nil {
+			t.Fatalf("set expired auth-key fixture %d: %v", id, err)
+		}
+	}
+
+	for call, wantID := range ids {
+		revoked, err := sweepExpiredAuthorizationBatchAtForTest(ctx, q, 1, at)
+		if err != nil {
+			t.Fatalf("sweep expired authorizations call %d: %v", call+1, err)
+		}
+		if len(revoked) != 1 || revoked[0].ID != wantID || revoked[0].UserID == nil || *revoked[0].UserID != owner.ID {
+			t.Fatalf("sweep call %d revoked %+v, want only auth key %d for owner %d", call+1, revoked, wantID, owner.ID)
+		}
+	}
+
+	revoked, err := sweepExpiredAuthorizationBatchAtForTest(ctx, q, 1, at)
+	if err != nil {
+		t.Fatalf("sweep expired authorizations after eligible rows are gone: %v", err)
+	}
+	if len(revoked) != 0 {
+		t.Fatalf("third sweep revoked %+v, want no rows", revoked)
+	}
+}
+
 func TestSweepExpiredAuthorizationBatchUsesTransactionStartClockInBothDialects(t *testing.T) {
 	ctx := context.Background()
 	s := openRetentionCutoffTestStore(t)
