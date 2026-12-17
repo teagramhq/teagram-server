@@ -9,7 +9,6 @@ import (
 )
 
 func TestSendMessageToSelfStoresOneMessageAndDeduplicates(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

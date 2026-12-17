@@ -10,7 +10,7 @@ import (
 )
 
 func TestNewGroupChannelPermissionStateDefaults(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
+	pgtest.SkipSQLite(t, "uses a PostgreSQL connection to inspect raw permission fields")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

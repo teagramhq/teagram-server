@@ -155,7 +155,6 @@ func TestPostChannelStickerRetryRequiresSameDocumentID(t *testing.T) {
 }
 
 func TestPostChannelStickerRespectsSendDocsBanOutsideDemoGeneral(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -181,7 +180,6 @@ func TestPostChannelStickerRespectsSendDocsBanOutsideDemoGeneral(t *testing.T) {
 }
 
 func TestPostDemoGeneralStickerAllowedWhenDefaultBansDocuments(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -291,7 +289,7 @@ func TestChannelHistoryWithOffsetUsesOrdinalAnchor(t *testing.T) {
 	}
 	for localID := int64(1); localID <= 31; localID++ {
 		date := time.Unix(1_700_000_000+(localID-1)*60, 0).UTC()
-		if _, err := store.StorePool(s).Exec(ctx,
+		if err := store.ExecStoreSQLForTest(ctx, s,
 			`UPDATE channel_messages SET date = $1 WHERE channel_id = $2 AND local_id = $3`, date, ch, localID); err != nil {
 			t.Fatalf("set date for channel post %d: %v", localID, err)
 		}
@@ -587,7 +585,6 @@ func TestPostChannelMessageAsBroadcastNeedsAdmin(t *testing.T) {
 }
 
 func TestPostChannelMessageAsMegagroupAdmitsMembers(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	creator := mustUser(t, s, "+15551260711")
@@ -627,7 +624,6 @@ func TestPostChannelMessageAsRejectsBanned(t *testing.T) {
 }
 
 func TestPostChannelMessageAsAllowsLapsedBan(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -645,7 +641,6 @@ func TestPostChannelMessageAsAllowsLapsedBan(t *testing.T) {
 }
 
 func TestPostChannelMessageAsRejectsPermanentBan(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -728,6 +723,41 @@ func TestChannelDialogsForUserReturnsChannelsWithTopMessageAndPts(t *testing.T) 
 	if row.Top.FromID != creator.ID {
 		t.Fatalf("top from_id = %d, want %d", row.Top.FromID, creator.ID)
 	}
+}
+
+func TestChannelDialogsIncludeTTLPostImmediatelyAfterEvenFloor(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	creator := mustUser(t, s, "+15551270003")
+	channel := mustChannel(t, s, creator.ID, "TTL floor successor")
+	if err := store.ExecChannelPostSummarySQL(ctx, s,
+		`UPDATE channels SET ttl_period = 86400 WHERE id = $1`, channel.ID); err != nil {
+		t.Fatalf("enable channel TTL: %v", err)
+	}
+	first, _ := post(t, s, channel.ID, creator.ID, "at floor", 301)
+	live, _ := post(t, s, channel.ID, creator.ID, "live TTL successor", 302)
+	deleted, _ := post(t, s, channel.ID, creator.ID, "newer deleted TTL post", 303)
+	if first.LocalID != 2 || live.LocalID != 3 || deleted.LocalID != 4 {
+		t.Fatalf("post IDs = %d, %d, %d; want 2, 3, 4", first.LocalID, live.LocalID, deleted.LocalID)
+	}
+	if err := store.ExecChannelPostSummarySQL(ctx, s,
+		`UPDATE channel_messages SET deleted = true WHERE channel_id = $1 AND local_id = $2`, channel.ID, deleted.LocalID); err != nil {
+		t.Fatalf("delete newest post: %v", err)
+	}
+	if err := store.ExecChannelPostSummarySQL(ctx, s,
+		`UPDATE channel_participants SET available_min_id = 2 WHERE channel_id = $1 AND user_id = $2`, channel.ID, creator.ID); err != nil {
+		t.Fatalf("set positive even history floor: %v", err)
+	}
+
+	dialogs, err := s.ChannelDialogsForUser(ctx, creator.ID)
+	if err != nil {
+		t.Fatalf("read channel dialogs: %v", err)
+	}
+	if len(dialogs) != 1 || dialogs[0].Top == nil || dialogs[0].Top.LocalID != live.LocalID {
+		t.Fatalf("channel dialog top = %+v, want live TTL post %d", dialogs, live.LocalID)
+	}
+
 }
 
 func TestChannelDialogsForUserIncludesEmptyChannel(t *testing.T) {
@@ -813,6 +843,7 @@ func TestChannelDialogsForUserExcludesNonMember(t *testing.T) {
 }
 
 func TestChannelPostsFullTextIndex(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL full-text SQL through StorePool")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -867,6 +898,7 @@ func TestChannelPostsFullTextIndex(t *testing.T) {
 }
 
 func TestChannelPostsFullTextIndexUsesGINIndex(t *testing.T) {
+	pgtest.SkipSQLite(t, "inspects the PostgreSQL GIN index through StorePool")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -973,6 +1005,7 @@ func TestSearchChannelPostsScopedToOneChannel(t *testing.T) {
 }
 
 func TestChannelHistoryByDateIncludesTTLChangeServiceMessage(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw pool to set dates and inspect TTL service expiry")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

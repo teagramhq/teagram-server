@@ -1,13 +1,9 @@
 TestAcceptSecretChatIsSingleWinner	calls SQLite PENDING query NextSecretChatID
 TestAccountHeadMissingStateIsError	uses StorePool raw SQL to corrupt or inspect metrics state
-TestAddAndUsernameAdmissionsRecordTheHistoryFloor/add_member	uses PostgreSQL savepoints for unique channel ID retries
-TestAddAndUsernameAdmissionsRecordTheHistoryFloor/join_by_username	uses PostgreSQL savepoints for unique channel ID retries
-TestAddChannelMembersEnforcesAccountCapAtAdmission	uses PostgreSQL savepoints for unique channel ID retries
-TestAddChannelMembersPreservesExistingMembershipState	uses PostgreSQL savepoints for unique channel ID retries
-TestAddChannelMembersRateLimitChargesAtCapTargets	uses PostgreSQL savepoints for unique channel ID retries
-TestAddChannelMembersRateLimitDeniesBeforeAdmissionLocks	uses PostgreSQL savepoints for unique channel ID retries
-TestAddChannelMembersRateLimitDeniesBeforeMembershipWrites	uses PostgreSQL savepoints for unique channel ID retries
-TestAddChannelMembersRechecksAdminAfterChannelLock	uses PostgreSQL savepoints for unique channel ID retries
+TestAddChannelMembersRateLimitChargesAtCapTargets	uses PostgreSQL raw pool to inspect rate-limit charges
+TestAddChannelMembersRateLimitDeniesBeforeAdmissionLocks	uses PostgreSQL row locks to verify rate-limit denial precedes admission locks
+TestAddChannelMembersRateLimitDeniesBeforeMembershipWrites	uses PostgreSQL trigger DDL to verify rate-limit denial precedes inserts
+TestAddChannelMembersRechecksAdminAfterChannelLock	uses PostgreSQL lock wait introspection for concurrency ordering
 TestAddChatUserAlreadyMemberChangesNothing	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestAddChatUserAnnouncesToEveryMemberIncludingTheNewOne	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestAddChatUserAtCapRejectsAndWritesNothing	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
@@ -45,7 +41,6 @@ TestAuthorizationTTLSettingsAreOwnerScopedAndRefreshCaller	uses PostgreSQL auth-
 TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
 TestAuthorizationTTLSweepUsesOrderedBoundKeyIndex	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
 TestAuthorizationTouchWinsOverConcurrentSweep	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
-TestBannedMemberCannotLeaveAwayTheBan	uses PostgreSQL savepoints for unique channel ID retries
 TestBasicGroupPhotoSchemaHasRestrictiveIndexedReference	uses PostgreSQL schema fixtures and raw database connections
 TestBatchDeleteLocksAllRowsBeforePostingBuckets	uses PostgreSQL full-text search and raw posting-table assertions
 TestBindAuthKeyUser	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
@@ -82,7 +77,7 @@ TestBlockUserIsDirectedAndIdempotent	calls SQLite PENDING query EvaluateLastSeen
 TestBlockedAddCoversAbsentAndFormerMemberWithoutRemovingExistingMembership	calls SQLite PENDING query NextFanoutID
 TestBlockedAddDoesNotWriteAndUnblockAllowsIt	calls SQLite PENDING query EvaluateLastSeenPrivacy
 TestBlockedAddRefusalDoesNotTakeOwnerLock	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestBlockedAddRefusesAfterConcurrentBlockCommits	calls SQLite PENDING query UnreadCountForOwner
+TestBlockedAddRefusesAfterConcurrentBlockCommits	uses PostgreSQL advisory locks to order concurrent block and add operations
 TestBlockedUsersSurviveStoreReopen	calls SQLite PENDING query EvaluateLastSeenPrivacy
 TestBotAccountSchemaProtectsKindsAndAuthKeyBindings	uses PostgreSQL bot schema or SQLite PENDING bot event queries
 TestBotCreatedBeforeFirstHumanDoesNotConsumeAdministratorElection	depends on PostgreSQL phone code sequence defaults
@@ -109,20 +104,10 @@ TestCatalogRefreshOrphanHistoryKeepsPreviousSnapshot	uses PostgreSQL catalog sch
 TestCatalogSnapshotLoadsMetadataCurrentStringsAndHistoryAtomically	uses PostgreSQL catalog schema and migration fixtures
 TestCatalogSnapshotRejectsCurrentRowsWithFutureChangeVersion	uses PostgreSQL catalog schema and migration fixtures
 TestCatalogSnapshotSkipsInvalidNonEnglishPackAndKeepsEnglish	uses PostgreSQL catalog schema and migration fixtures
-TestChannelAdmissionsRecordTheHistoryFloor/hidden	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelAdmissionsRecordTheHistoryFloor/visible	uses PostgreSQL savepoints for unique channel ID retries
 TestChannelBanSerializesWithDialogPinMutation	requires SQLite transaction savepoints for a channel fixture
-TestChannelByIDAndMemberOfReportAbsence	uses PostgreSQL savepoints for unique channel ID retries
 TestChannelCustomEmojiReferencesRespectMemberHistoryFloor	calls SQLite PENDING query StickerFilesForOwner
-TestChannelDeliverySnapshotForUsersLimitsMembershipRows	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelDialogsForUserExcludesDeletedTopMessage	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelDialogsForUserExcludesNonMember	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelDialogsForUserIncludesEmptyChannel	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelDialogsForUserReturnsChannelsWithTopMessageAndPts	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelEventsWindowIsBounded	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelForwardCopyRemainsDownloadableAfterSourceTakedown	uses PostgreSQL savepoints for unique channel ID retries
+TestChannelForwardCopyRemainsDownloadableAfterSourceTakedown	calls SQLite PENDING query FileForDownload
 TestChannelHistoryAroundCostIgnoresExpiredUnsweptPosts	uses PostgreSQL channel savepoints and raw fixtures
-TestChannelHistoryByDateIncludesTTLChangeServiceMessage	uses PostgreSQL savepoints for unique channel ID retries
 TestChannelHistoryCountCostIgnoresExpiredUnsweptPosts	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
 TestChannelHistoryCountCostIgnoresLiveTTLPostsWithoutBacklog	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
 TestChannelHistoryCountDoesNotReadEveryChannelMessage	requires SQLite transaction savepoints for a channel fixture
@@ -131,8 +116,7 @@ TestChannelHistoryCountFallsBackUntilExpiringNodesAreBuilt	uses PostgreSQL chann
 TestChannelHistoryCountIsExactOnBothScanDirections	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
 TestChannelHistoryCountStaysExactAcrossFloorAndSweep	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
 TestChannelHistoryCountTracksTTLPostsWrittenThroughNormalPath	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
-TestChannelHistoryCountWithoutActiveCreateServiceEntry	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelHistoryNewestFirstSkipsDeleted	uses PostgreSQL savepoints for unique channel ID retries
+TestChannelHistoryByDateIncludesTTLChangeServiceMessage	uses PostgreSQL raw pool to set dates and inspect TTL service expiry
 TestChannelHistoryPageByDateBoundsOlderOffsetsAndExpiredTail	asserts a PostgreSQL EXPLAIN plan at scale
 TestChannelHistoryPageByDateReadsOnlyItsWindow	asserts a PostgreSQL EXPLAIN plan at scale
 TestChannelHistoryPageByDateReadsOnlyItsWindowWithExpiredBacklog	asserts a PostgreSQL EXPLAIN plan at scale
@@ -141,49 +125,31 @@ TestChannelHistoryPageCostIgnoresExpiredUnsweptPosts	uses PostgreSQL channel sav
 TestChannelHistoryPageCostIgnoresExpiredUnsweptPostsBelowOffset	uses PostgreSQL channel savepoints and raw fixtures
 TestChannelHistoryPageUnexpiredMatchesWalk	uses PostgreSQL channel savepoints and raw fixtures
 TestChannelHistoryPageUsesWalkWithoutBacklog	uses PostgreSQL channel savepoints and raw fixtures
-TestChannelHistoryWithOffsetUsesOrdinalAnchor	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelMessagesKeepsDeletedRows	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelMutationsRejectNonMemberBeforeTheRowLock	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelParticipantCountTracksMutationsAndConcurrentJoinsAndLeaves	uses PostgreSQL savepoints for unique channel ID retries
+TestChannelMutationsRejectNonMemberBeforeTheRowLock	uses PostgreSQL row locks to verify concurrent unauthorized mutations
+TestChannelParticipantCountTracksMutationsAndConcurrentJoinsAndLeaves	uses PostgreSQL connections and row locks for concurrent membership changes
 TestChannelParticipantCountsMigrationBackfillsOlderSnapshot	uses a historical Postgres schema and migration replay
 TestChannelPhotoAttachmentInterlocksMediaErasure	requires SQLite transaction savepoints and PostgreSQL media locks
 TestChannelPhotoEventFailureRollsBackSelectionVersionAndPTS	requires SQLite transaction savepoints for a channel fixture
 TestChannelPhotoFreshAttachmentSerializesAgainstReuse	requires PostgreSQL row lock contention for channel photo reuse
-TestChannelPhotoPostFailsClosedOnAbsentFileRow	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelPhotoPostRightsComeFromStoredSubtype	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelPhotoPostSerializesAgainstFileRowRemoval	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelPhotoRetryRequiresPersistedPhotoKind	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelPhotoRetrySurvivesLaterRestrictionButNotABan	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelPollAnswerMediaURLSurvivesCreationRetryAndReloadedHistory	uses PostgreSQL savepoints for unique channel ID retries
+TestChannelPhotoPostRightsComeFromStoredSubtype	calls SQLite PENDING query MarkPhotoFileStored
+TestChannelPhotoPostSerializesAgainstFileRowRemoval	calls SQLite PENDING query MarkPhotoFileStored
+TestChannelPhotoRetryRequiresPersistedPhotoKind	calls SQLite PENDING query MarkPhotoFileStored
+TestChannelPhotoRetrySurvivesLaterRestrictionButNotABan	calls SQLite PENDING query MarkPhotoFileStored
 TestChannelPostExpiringNodesMatchRebuildAfterMutations	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
 TestChannelPostExpiringSummaryBackfillIsBoundedAndComplete	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
 TestChannelPostExpiringSummaryPendingReportsUnrebuiltChannels	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
 TestChannelPostExpiringSummaryRebuildIsAtomicAndRetries	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
 TestChannelPostExpiringSummaryRebuildSerializesWithTTLPosts	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
-TestChannelPostSummaryFailedRebuildStaysUnavailableAndRetries	uses PostgreSQL savepoints for unique channel ID retries
 TestChannelPostSummaryInitializationAndSourceMutationsSerialize	tests PostgreSQL row-lock serialization for summary initialization
-TestChannelPostSummaryInitializationCountsExactSuffixes	uses PostgreSQL savepoints for unique channel ID retries
 TestChannelPostSummaryMigrationIsAdditiveAndTransactional	uses PostgreSQL migration history and schema inspection
-TestChannelPostSummaryReadinessDistinguishesEmptyMissingAndWrongVersion	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelPostSummarySchemaIsInstalled	checks Postgres-only channel summary schema metadata
 TestChannelPostSummaryTriggersMaintainMutationsAndFailClosed	installs PostgreSQL triggers and checks trigger rollback behavior
-TestChannelPostsFullTextIndex	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelPostsFullTextIndexUsesGINIndex	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelReadMarkerAdmissionAndMonotonicAdvance	uses PostgreSQL savepoints for unique channel ID retries
+TestChannelPostsFullTextIndex	uses PostgreSQL full-text SQL through StorePool
+TestChannelPostsFullTextIndexUsesGINIndex	inspects the PostgreSQL GIN index through StorePool
 TestChannelReadStateMigrationInitializesFreshSchema	uses PostgreSQL migration history and schema inspection
 TestChannelReadStateMigrationUpgradesPopulatedDatabaseAtomically	uses PostgreSQL migration history and schema inspection
 TestChannelRemovalSerializesWithDialogPinMutation	requires SQLite transaction savepoints for a channel fixture
-TestChannelRightsRejectABannedCaller	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelRightsRejectSelfAndAbsentTargets	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelWidthRefusalAllowsLastLegalLocalIDAndPts/last_local_id	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelWidthRefusalAllowsLastLegalLocalIDAndPts/last_pts	uses PostgreSQL savepoints for unique channel ID retries
 TestChannelWidthRefusalCreationServicePostIsAtomic	uses Postgres triggers to force channel state overflow
-TestChannelWidthRefusalPtsOnlyDeleteIsAtomic	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelWidthRefusalPtsOnlyPollCloseIsAtomic	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelWidthRefusalRejectsBeyondWidthLocalIDAtomically	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelWidthRefusalRejectsEveryPostKindAtomically/photo	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelWidthRefusalRejectsEveryPostKindAtomically/poll	uses PostgreSQL savepoints for unique channel ID retries
-TestChannelWidthRefusalRejectsEveryPostKindAtomically/text	uses PostgreSQL savepoints for unique channel ID retries
+TestChannelWidthRefusalRejectsEveryPostKindAtomically/photo	calls SQLite PENDING query MarkPhotoFileStored
 TestChannelsIDRequiresExplicitValue	checks Postgres channel ID defaults through information_schema
 TestChatAdminMarkerIndexesSupportParticipantCascades	uses PostgreSQL migration history and schema inspection
 TestChatByID	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
@@ -221,9 +187,7 @@ TestClearReactionBlockedByDeleteLock	uses PostgreSQL delete locks or SQLite PEND
 TestClosePollEmitsDurableEditForEachChatMemberAndIsIdempotent	calls SQLite PENDING query NextFanoutID
 TestClosedPollRejectsAnIdenticalVoteRetry	calls SQLite PENDING query NextFanoutID
 TestCodeLifecycle	depends on PostgreSQL phone code sequence defaults
-TestConcurrentAddChannelMembersAndPostChannelMessage	uses PostgreSQL savepoints for unique channel ID retries
-TestConcurrentAddChannelMembersCannotOverfillChannel	uses PostgreSQL savepoints for unique channel ID retries
-TestConcurrentAddChannelMembersEnforcesAccountCapAcrossChannels	uses PostgreSQL savepoints for unique channel ID retries
+TestConcurrentAddChannelMembersAndPostChannelMessage	uses PostgreSQL lock wait introspection for concurrency ordering
 TestConcurrentAssignOperatorServerAdministrator	uses PostgreSQL table locks and raw singleton fixtures
 TestConcurrentAuthorizationSweepsUnbindEachKeyOnce	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
 TestConcurrentChatSendAndRemoval	uses PostgreSQL advisory locks to order chat sends and removals
@@ -234,8 +198,8 @@ TestConcurrentExpiredMessageSweepsDeleteCopiesOnce	uses StorePool raw SQL to con
 TestConcurrentFirstDialogFilterReadsSeedDefaultsOnceAndNotifyOwner	uses PostgreSQL array-valued dialog-filter state unsupported by SQLite
 TestConcurrentFirstQuizVotesAllowOnlyOneSelection	calls SQLite PENDING query NextFanoutID
 TestConcurrentIssueInviteHasOneLiveRow	uses PostgreSQL-only invite SQL or row-lock fixtures
-TestConcurrentJoinAndRevokeJoinWins	uses PostgreSQL savepoints for unique channel ID retries
-TestConcurrentJoinAndRevokeRevokeWins	uses PostgreSQL savepoints for unique channel ID retries
+TestConcurrentJoinAndRevokeJoinWins	uses PostgreSQL invite row locks to verify concurrent join ordering
+TestConcurrentJoinAndRevokeRevokeWins	uses PostgreSQL invite row locks to verify concurrent revoke ordering
 TestConcurrentLastCopyDeletesSerializePollCleanup	calls SQLite PENDING query NextFanoutID
 TestConcurrentMediaReferencesDoNotBlockEachOther	uses StorePool raw SQL to hold PostgreSQL file locks
 TestConcurrentReciprocalContactAddsConverge	calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks
@@ -250,12 +214,6 @@ TestContactsRejectSelfAndMissingUsers	calls SQLite PENDING query EvaluateLastSee
 TestContactsWithUsersAvoidsWindowAggAndBoundsReverseEdgeReads	runs PostgreSQL query plans and large fixture queries
 TestContainerOptionsHaveNoLogWaitStrategy	inspects the reusable Postgres container configuration
 TestContainerOptionsUseConfiguredContainerName	inspects the reusable Postgres container configuration
-TestCreateChannelDrawsSparseIDs	uses PostgreSQL savepoints for unique channel ID retries
-TestCreateChannelFailsAfterRepeatedCollisions	uses PostgreSQL savepoints for unique channel ID retries
-TestCreateChannelInviteIsA22CharHash	uses PostgreSQL savepoints for unique channel ID retries
-TestCreateChannelRejectsPastThePerAccountCap	uses PostgreSQL savepoints for unique channel ID retries
-TestCreateChannelRetriesOnIDCollision	uses PostgreSQL savepoints for unique channel ID retries
-TestCreateChannelSeatsTheCreatorAsOwner	uses PostgreSQL savepoints for unique channel ID retries
 TestCreateChatDedupesMembers	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestCreateChatDoesNotTakeOwnerLock	uses PostgreSQL advisory locks to test chat creation
 TestCreateChatRejectsOversizeAndWritesNothing	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
@@ -308,7 +266,6 @@ TestDeleteMessagesConcurrentSelfDeleteFailsClosed	calls SQLite PENDING query Nex
 TestDeleteMessagesOneSided	calls SQLite PENDING query PollIDsForMessageCopies
 TestDeleteMessagesSelfOnlyAcrossPeerTypes	calls SQLite PENDING query NextFanoutID
 TestDeleteUploadParts	calls SQLite PENDING query UpsertUploadPart
-TestDeletedChannelPostSweepResumesAcrossCalls	requires SQLite transaction savepoints for a channel fixture
 TestDeletingCurrentProfilePhotoFreesGalleryCapacity	uses PostgreSQL upload locking and the unported UpsertUploadPart query
 TestDemoWipeGenerationMigrationSeedsOneOpaqueValue	inspects Postgres migration constraints and direct pool state
 TestDialogCountBackfillsReleaseLocksPerOwner	uses PostgreSQL migration history and schema inspection
@@ -335,7 +292,6 @@ TestDirectSendsRefusedWhenSenderBlockedRecipient	calls SQLite PENDING privacy or
 TestDirectSendsWithheldFromRecipientWhoBlockedSender	calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures
 TestDisabledSessionDeviceLabelsStopFutureWrites	uses direct pgx connections to inspect session metadata
 TestDiscardSecretChatIsTerminal	calls SQLite PENDING query NextSecretChatID
-TestEditChannelUsernameRequiresChangeInfoToMakeMegagroupPublic	uses PostgreSQL savepoints for unique channel ID retries
 TestEditChatMessageEveryCopy	calls SQLite PENDING query NextFanoutID
 TestEditRejectsChatServiceMessage	calls SQLite PENDING query NextFanoutID
 TestEmbeddedSQLiteSchemaMatchesPostgres	compares SQLite schema against Postgres metadata
@@ -406,7 +362,6 @@ TestEvaluateLastSeenPrivacyReverseBlockWithoutRules	calls SQLite PENDING query E
 TestExpiredMessageSweepResumesAfterStoreRestart	uses StorePool raw SQL to control and inspect expired message state
 TestExpiredQuizReadRevealsKeyWithoutExplicitClose	calls SQLite PENDING query NextFanoutID
 TestExpiredRandomIDRetriesDoNotReturnMessageContents	uses PostgreSQL raw fixtures for album grants and rows
-TestExplicitUnreadSurfacesFailWhenSummariesAreNotReady	uses PostgreSQL savepoints for unique channel ID retries
 TestFailedPhotoAssemblyRemainsUnstoredAndReclaimable	calls SQLite PENDING photo and media-erasure queries
 TestFailedPhotoPublicationRollsBackCandidateDerivatives	uses PostgreSQL raw connections and triggers to reject publication
 TestFileForDownloadChannelMember	requires SQLite transaction savepoints for a channel post fixture
@@ -432,21 +387,15 @@ TestFleetSnapshotPublicationIsAtomicWhenTelemetryTableIsLocked	uses PostgreSQL f
 TestFleetSnapshotReaderReturnsErrorWhenTelemetryIsLocked	uses PostgreSQL fleet snapshot transactions and lock semantics
 TestFleetSnapshotRejectsInvalidMetadataAndAccountRows	uses PostgreSQL fleet snapshot transactions and lock semantics
 TestFleetSnapshotReplicaOrderIsStable	uses StorePool raw SQL for fleet snapshot assertions
-TestForwardChannelSourcePreservesDuplicateRequestMapping	requires SQLite transaction savepoints for a channel fixture
-TestForwardChannelSourceRejectsNonLivePostsAtomically	requires SQLite transaction savepoints for a channel fixture
-TestForwardChannelSourceRejectsWholeBatchWhenOnePostIsInvalid	uses PostgreSQL savepoints for unique channel ID retries
-TestForwardChannelSourceUsesStoredPostData	requires SQLite transaction savepoints for a channel fixture
 TestForwardFailsClosedOnAbsentFileRow	uses StorePool raw SQL to erase a file row
-TestForwardMessagesDedupReportsTheStoredPts	calls SQLite PENDING queries for message locking or unread state
 TestForwardResendOfAnErasedFileIsRefused	uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries
 TestForwardSerializesAgainstFileRowRemoval	uses PostgreSQL row lock contention for file references
-TestForwardSkipsTombstoningPostsBeforeSharedFileLock	uses PostgreSQL savepoints for unique channel ID retries
+TestForwardSkipsTombstoningPostsBeforeSharedFileLock	uses PostgreSQL control connections and row locks for forward authorization
 TestGenericFanOutCannotForgeChatPhotoServiceAction	calls SQLite PENDING query MarkPhotoFileStored
 TestGetNotifySettingsDoesNotWaitOnPeerWriteLocks	uses StorePool raw SQL and PostgreSQL peer row locks
 TestGroupChannelPermissionStateMigrationPreservesDataAndChecksValues	uses PostgreSQL migration history and schema inspection
 TestHighFrequencyHydrationReadsRetryOverlappingFlushes	uses PostgreSQL repeatable-read snapshots to force a flush between user query and status capture
 TestHistoricalCustomEmojiChannelMessagesRespectHistoryFloor	calls SQLite PENDING query StickerFilesForOwner
-TestHistoryFloorSurvivesIdempotentJoinAndUnbanAndRefreshesAfterLeave	uses PostgreSQL savepoints for unique channel ID retries
 TestHistoryPageAroundReadsOnlyItsWindow	asserts a PostgreSQL EXPLAIN plan at scale
 TestHistoryPageByDateAroundReadsHistoryWithoutDateIndex	asserts a PostgreSQL EXPLAIN plan at scale
 TestHistoryPageByDateAroundReadsMiddleWindow	asserts a PostgreSQL EXPLAIN plan at scale
@@ -454,7 +403,6 @@ TestHistoryPageByDateAroundReadsOnlyItsWindow	asserts a PostgreSQL EXPLAIN plan 
 TestHistoryWithDateNegativeAddOffsetShiftsAcrossDateAnchor	uses StorePool raw SQL for message history fixtures
 TestHistoryWithOffsetKeepsOwnerAndDeletedFilters	uses StorePool raw SQL to seed deleted history rows
 TestHotQueryPlansAtScale	runs PostgreSQL query plans and large fixture queries
-TestInfiniteBanIsPermanent	uses PostgreSQL savepoints for unique channel ID retries
 TestInstallAndUninstallAfterReorderKeepRelativeOrder	calls SQLite PENDING query SetInstalledStickerSetPositions
 TestInviteExpiryIsCheckedAfterRowLockAcquisition	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestIsMember	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
@@ -465,15 +413,10 @@ TestIssueCodeNormalization	depends on PostgreSQL phone code sequence defaults
 TestIssueCodeResendCooldown	depends on PostgreSQL phone code sequence defaults
 TestIssueInviteStoresOnlyDigestAndCanonicalizesHandle	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestIssueUserInviteStoresOnlyDigestAndInviter	uses PostgreSQL-only invite SQL or row-lock fixtures
-TestJoinAfterPreHistoryToggleReturnsGetsTheNewFloor	uses PostgreSQL savepoints for unique channel ID retries
-TestJoinAndHistoryFlagChangeSerializeByChannelThenStateLock	uses PostgreSQL savepoints for unique channel ID retries
-TestJoinChannelByInviteLocksChannelBeforeInvite	uses PostgreSQL savepoints for unique channel ID retries
-TestJoinChannelByInviteRecordsTheCurrentPts	uses PostgreSQL savepoints for unique channel ID retries
-TestJoinChannelByInviteRejectsAFullChannel	uses PostgreSQL savepoints for unique channel ID retries
-TestJoinChannelByInviteRejectsAnUnknownHash	uses PostgreSQL savepoints for unique channel ID retries
-TestJoinChannelByInviteRejectsPastThePerAccountCap	uses PostgreSQL savepoints for unique channel ID retries
+TestJoinAfterPreHistoryToggleReturnsGetsTheNewFloor	uses PostgreSQL row locks to verify channel state serialization
+TestJoinAndHistoryFlagChangeSerializeByChannelThenStateLock	uses PostgreSQL row locks to verify channel state serialization
+TestJoinChannelByInviteLocksChannelBeforeInvite	uses PostgreSQL row-lock wait introspection to verify lock order
 TestLastSeenPrivacyForViewerUsesContactIDsAtLargeUserScale	runs PostgreSQL query plans and large fixture queries
-TestLeaveChannelIsFalseTheSecondTime	uses PostgreSQL savepoints for unique channel ID retries
 TestLegacyChannelCustomEmojiEntityDoesNotGrantPlainFileDownload	requires SQLite transaction savepoints for a channel post fixture
 TestLegacyCustomEmojiEntityDoesNotGrantPlainFileDownload	calls SQLite PENDING query FileForDownload
 TestLimitLeaseConcurrentAdmissionAcrossStores	tests cross-store concurrent admission on PostgreSQL
@@ -486,7 +429,6 @@ TestMaintainedDialogCount	uses PostgreSQL raw query pools and unread aggregation
 TestMaintainedDialogCountBatchWritesDuringInitialization	uses PostgreSQL raw query pools and unread aggregation
 TestMaintainedDialogUnreadTotal	uses PostgreSQL raw query pools and unread aggregation
 TestMarkDialogUnreadTimestampFollowsOwnerLockWait	uses PostgreSQL advisory locks and raw SQL
-TestMaxChannelParticipantsOptionBoundsAdmission	uses PostgreSQL query tracing, channel savepoints, or SQLite PENDING privacy queries
 TestMaxContactsPerUserOptionBoundsAdmission	uses PostgreSQL query tracing, channel savepoints, or SQLite PENDING privacy queries
 TestMaxPtsGap_Empty	uses StorePool raw SQL for metrics state
 TestMaxPtsGap_NoLiveAccounts	uses StorePool raw SQL to corrupt or inspect metrics state
@@ -571,14 +513,13 @@ TestMetrics_WithUsers	uses StorePool raw SQL for metrics state
 TestMigrationReplayLockUsesAdminDatabase	uses PostgreSQL migration history and schema inspection
 TestMigrationsInstallPgStatStatements	uses PostgreSQL migration history and schema inspection
 TestNeverBoundAuthKeySweepUsesPartialIndex	uses PostgreSQL auth-key locks, plans, or SQLite PENDING auth-key queries
-TestNewGroupChannelPermissionStateDefaults	uses PostgreSQL savepoints for unique channel ID retries
+TestNewGroupChannelPermissionStateDefaults	uses a PostgreSQL connection to inspect raw permission fields
 TestNoFallbackLoggedOnAnOrdinaryResend	calls SQLite PENDING queries for message locking or unread state
 TestNotifierBuffersTransactionNotificationsUntilCommit	uses PostgreSQL LISTEN/NOTIFY listener transport
 TestNotifyFanoutSharesOneBudgetWhenPoolIsSaturated	tests PostgreSQL pool saturation and notification deadlines
 TestNotifyHasFiniteBudgetWhenPoolIsSaturated	tests PostgreSQL pool saturation and notification deadlines
 TestNotifyReachesRawListener	tests PostgreSQL LISTEN/NOTIFY transport
 TestNotifySettingsCapAllowsUpdatesAndPrunesRemovedPeers	uses StorePool raw SQL to seed dialog visibility rows
-TestOneToOneDedupMirrorFallbackToCurrentPtsIsLogged	calls SQLite PENDING queries for message locking or unread state
 TestOpenAcceptsSchemaWithoutPublicListenerBudgets	uses PostgreSQL migration history and schema inspection
 TestOpenRefusesPoolWithoutAssemblyHeadroom	tests PostgreSQL pool headroom configuration
 TestOpenRejectsInvalidDialogsOwnerPageIdx	uses PostgreSQL migration history and schema inspection
@@ -660,7 +601,7 @@ TestPollDescriptionMigrationUpgradesMainSchema	uses PostgreSQL migration history
 TestPollDrawUsesControlledSource	calls SQLite PENDING query NextFanoutID
 TestPollMessageCopiesByOwnerLocalIDs	calls SQLite PENDING query NextFanoutID
 TestPollRejectsUnownedAndInvalidMessageCopiesWithoutWrites	calls SQLite PENDING query NextFanoutID
-TestPollSendValidationFailureLeavesNoMessageOrPoll	calls SQLite PENDING query UnreadCountForOwner
+TestPollSendValidationFailureLeavesNoMessageOrPoll	uses PostgreSQL raw pool to verify poll rows are unchanged
 TestPollVoteEnforcesQuizNoRevoteButAllowsIdenticalRetry	calls SQLite PENDING query NextFanoutID
 TestPollVoteEventFailureRollsBackVoteAndPts	calls SQLite PENDING query NextFanoutID
 TestPollVotePersistsOneEventPerEntitledCopyOnlyForChanges	calls SQLite PENDING query NextFanoutID
@@ -668,29 +609,16 @@ TestPollVoteReplacementCountsOneVoterAndSurvivesStoreReopen	calls SQLite PENDING
 TestPostChannelAlbumReplyRespectsHistoryFloor	uses PostgreSQL raw fixtures for album grants and rows
 TestPostChannelAlbumReversedGrantOrderAcrossChannels	uses PostgreSQL raw fixtures for album grants and rows
 TestPostChannelAlbumSharesGroupedIDAndReplays	uses PostgreSQL raw fixtures for album grants and rows
-TestPostChannelMessageAdvancesStream	uses PostgreSQL savepoints for unique channel ID retries
-TestPostChannelMessageAsAllowsLapsedBan	uses PostgreSQL savepoints for unique channel ID retries
 TestPostChannelMessageAsAuthorizationPrecedesSlowModeWait	tests PostgreSQL row locking and connection behavior for slow mode
-TestPostChannelMessageAsBroadcastNeedsAdmin	uses PostgreSQL savepoints for unique channel ID retries
 TestPostChannelMessageAsChecksMediaRestrictionsForFilePosts	uses PostgreSQL channel schema fixtures and raw database connections
 TestPostChannelMessageAsClassifiesEveryStoredDefaultRight	uses PostgreSQL channel schema fixtures and raw database connections
-TestPostChannelMessageAsHidesUnknownChannel	uses PostgreSQL savepoints for unique channel ID retries
-TestPostChannelMessageAsMegagroupAdmitsMembers	uses PostgreSQL savepoints for unique channel ID retries
-TestPostChannelMessageAsRejectsBanned	uses PostgreSQL savepoints for unique channel ID retries
-TestPostChannelMessageAsRejectsPermanentBan	uses PostgreSQL savepoints for unique channel ID retries
 TestPostChannelMessageAsSlowModeExemptsAdminsAndBroadcasts	tests PostgreSQL row locking and connection behavior for slow mode
 TestPostChannelMessageAsSlowModeSerializesDistinctConcurrentPosts	tests PostgreSQL row locking and connection behavior for slow mode
 TestPostChannelMessageAsSlowModeSurvivesLeaveAndRejoin	tests PostgreSQL row locking and connection behavior for slow mode
 TestPostChannelMessageAsSlowModeWaitsAfterCommittedPostAndDedupsRetry	tests PostgreSQL row locking and connection behavior for slow mode
 TestPostChannelMessageDedupPrecedesDefaultRestriction	uses PostgreSQL channel schema fixtures and raw database connections
-TestPostChannelMessageDedupReportsTheStoredPts	calls SQLite PENDING queries for message locking or unread state
-TestPostChannelMessageDedupsRandomID	uses PostgreSQL savepoints for unique channel ID retries
-TestPostChannelMessageDedupsUnderConcurrency	uses PostgreSQL savepoints for unique channel ID retries
 TestPostChannelMessageKeepsThePermissionReadWindow	requires PostgreSQL channel row lock contention
-TestPostChannelStickerRespectsSendDocsBanOutsideDemoGeneral	uses PostgreSQL savepoints for unique channel ID retries
-TestPostChannelStickerRetryRequiresSameDocumentID	uses PostgreSQL savepoints for unique channel ID retries
 TestPostCommitNotifyFailureDoesNotFailCommittedTransaction	uses StorePool raw SQL to seed PostgreSQL notification fixtures
-TestPostDemoGeneralStickerAllowedWhenDefaultBansDocuments	uses PostgreSQL savepoints for unique channel ID retries
 TestProfileFilesOwnershipBackstopBuildsBehindAnOpenWrite	tests concurrent Postgres migration replay and template build
 TestProfileFilesOwnershipBackstopMigrationKeepsBothRunners	replays a migration against a disposable Postgres schema
 TestProfilePhotoCurrentSelectionNamesOnlyOwnGalleryEntry	tests Postgres foreign key behavior on profile photo selection
@@ -741,7 +669,6 @@ TestReadHistoryWithStaleMaxPreservesUnreadCount	uses PostgreSQL raw query pools 
 TestReadLegacyFlatPartKey	calls SQLite PENDING query UpsertUploadPart
 TestReadyDisjointChatFanoutsOverlapWithReversedPostingBucketCollisions	uses PostgreSQL full-text search and raw posting-table assertions
 TestRegistrationInviteHistoryLookupIndexes	uses PostgreSQL-only invite SQL or row-lock fixtures
-TestRejoinDoesNotClearABan	uses PostgreSQL savepoints for unique channel ID retries
 TestRemoveChatUserAllowsMemberSelfLeaveButNotCreatorSelfLeave	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestRemoveChatUserAnnouncesToTheRemovedUser	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestRemoveChatUserCannotRemoveCreator	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
@@ -773,9 +700,6 @@ TestResetAuthorizationsRollsBackWhenCommitFails	uses PostgreSQL auth-key locks a
 TestResetAuthorizationsWritesClientResetAllDiagnostic	calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL
 TestRetirementCollectsBytesLandingInsideIt	calls SQLite PENDING query UpsertUploadPart
 TestRevokeAndConsumeInviteRowOrderChoosesOneWinner	uses PostgreSQL-only invite SQL or row-lock fixtures
-TestRevokeChannelInvite	uses PostgreSQL savepoints for unique channel ID retries
-TestRevokeChannelInviteIdempotent	uses PostgreSQL savepoints for unique channel ID retries
-TestRevokeChannelInvitePerHash	uses PostgreSQL savepoints for unique channel ID retries
 TestRevokeUserInviteAndRedemptionChooseOneTerminalState	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestRevokeUserInviteHidesForeignIDsAndIsIdempotent	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestSQLiteOpenEnforcesMessageSearchPostingCascade	compares SQLite cascade behavior against Postgres
@@ -786,7 +710,6 @@ TestSRPChallengeSharedSingleUseAndSealed	uses two Postgres-backed stores and raw
 TestSaveAndGetAuthKey	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
 TestSaveAndReadUploadPart	calls SQLite PENDING query UpsertUploadPart
 TestSaveAuthKeyIsIdempotentUpsert	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
-TestSaveCloudDraftWaitsForConcurrentChannelRemoval	requires SQLite transaction savepoints for a channel fixture
 TestSaveGIFMovesToFrontCapsAt200AndUnsaveIsIdempotent	uses StorePool raw SQL to inspect saved GIF ordering
 TestSaveGIFRequiresCurrentAnimatedDocumentEntitlement	uses StorePool raw SQL to seed GIF file metadata
 TestSaveTemporaryAuthKeyRejectsNonPositiveLifetimeWithoutWriting	uses PostgreSQL store queries
@@ -804,7 +727,6 @@ TestSavedGIFsTrackCurrentFileEntitlement	uses StorePool raw SQL to seed GIF file
 TestSchemaCheckQueryPlansInBoundedMemory	uses PostgreSQL query plans and raw schema fixtures
 TestSchemaIndexParityChecksCollationAndSortOrder	compares SQLite index metadata against Postgres
 TestSchemaIndexParityChecksNullTreatment	compares SQLite index metadata against Postgres
-TestSearchChannelPostsScopedToOneChannel	uses PostgreSQL savepoints for unique channel ID retries
 TestSearchMessagesFallsBackForNotReadyDialog	uses PostgreSQL full-text search and raw posting-table assertions
 TestSearchMessagesMatchesLegacyForReadyDialogs	uses PostgreSQL full-text search and raw posting-table assertions
 TestSearchResultsCalendarPropagatesRollbackFailure	uses PostgreSQL table locks to test cancellation rollback
@@ -816,7 +738,6 @@ TestSecretChatRequestWithheldKeepsCapAndBudget	calls SQLite PENDING queries Eval
 TestSecretChatsAfterPositionUsesDateIndexes	asserts PostgreSQL date-index query plans
 TestSelfMessageOperationsDoNotMirrorWithinOwner	calls SQLite PENDING query PollIDsForMessageCopies
 TestSendBotMessageRefusesAUserWhoBlockedTheBotWithoutWriting	calls SQLite PENDING queries for bot eligibility and message delivery
-TestSendBotMessageRequiresStartedHumanAndUsesTwoSidedPath	calls SQLite PENDING queries for bot eligibility and message delivery
 TestSendChatAlbumFansOutAndChecksEveryItemsRights	uses PostgreSQL raw fixtures for album grants and rows
 TestSendChatMediaFanOutIsAllOrNothing	uses StorePool raw SQL to erase a file row
 TestSendChatMessageCarriesFileIDToEveryCopy	calls SQLite PENDING query NextFanoutID
@@ -833,19 +754,14 @@ TestSendChatMessageUsesActiveOwnerLocalReplyCopies	calls SQLite PENDING query Ne
 TestSendCodeIPDeniedCallConsumesNothing	calls SQLite PENDING query GetSendCodeIPPhoneUsage
 TestSendCodeIPPhoneQuota	calls SQLite PENDING query GetSendCodeIPPhoneUsage
 TestSendCodeIPPhoneQuotaCountsNormalizedNumbers	calls SQLite PENDING query GetSendCodeIPPhoneUsage
-TestSendDocsBanRejectsGenericDocumentPost	requires SQLite transaction savepoints for a channel fixture
 TestSendEncryptedMessage	calls SQLite PENDING query NextSecretChatID
 TestSendEncryptedMessageOrderedAgainstBlock	calls SQLite PENDING query NextSecretChatID
 TestSendEncryptedMessageResendAfterAckKeepsAnswer	calls SQLite PENDING query NextSecretChatID
 TestSendEncryptedMessageToBlockedUserRefused	calls SQLite PENDING query NextSecretChatID
 TestSendEncryptedMessageToBlockerIsWithheld	calls SQLite PENDING query NextSecretChatID
 TestSendMediaFailsClosedOnAbsentFileRow	uses StorePool raw SQL to remove a file row
-TestSendMessageDedupReportsTheStoredPts	calls SQLite PENDING queries for message locking or unread state
 TestSendMessageDoesNotReplyToDeletedRecipientTargetCopy	calls SQLite PENDING query PollIDsForMessageCopies
-TestSendMessageRandomIDDedup	calls SQLite PENDING query UnreadCountForOwner
-TestSendMessageRejectsReplyOutsideDestinationDialogBeforeWrites	calls SQLite PENDING query UnreadCountForOwner
 TestSendMessageRetryKeepsValidatedReplyAfterTargetDeletion	calls SQLite PENDING query PollIDsForMessageCopies
-TestSendMessageToSelfStoresOneMessageAndDeduplicates	calls SQLite PENDING query UnreadCountForOwner
 TestSendReactionBlockedByDeleteLock	uses PostgreSQL delete locks or SQLite PENDING poll queries
 TestSendSelfUnaffectedByBlocks	calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures
 TestSendUserAlbumConcurrentUseSendsOnce	uses PostgreSQL raw fixtures for album grants and rows
@@ -859,17 +775,8 @@ TestServerAdministrationMigrationSerializesLegacyInsert	uses PostgreSQL migratio
 TestServerAdministrationStartsOpenOnEmptyDatabase	uses StorePool raw SQL to inspect or alter the administration singleton
 TestServiceMessageReachesRemovedSubject	uses PostgreSQL advisory locks for chat membership updates
 TestSessionIPDisabledClearsOldIPOnBothTouchPaths	uses direct pgx connections to inspect session metadata
-TestSetChannelBanAdminMayBanAMemberOnly	uses PostgreSQL savepoints for unique channel ID retries
-TestSetChannelBanForeverThenUnban	uses PostgreSQL savepoints for unique channel ID retries
-TestSetChannelPinnedMessageAllowsLegitimateAdmin	uses PostgreSQL savepoints for unique channel ID retries
-TestSetChannelPinnedMessageRecordsChannelEvents	uses PostgreSQL savepoints for unique channel ID retries
-TestSetChannelPinnedMessageRejectsBannedAdmin	uses PostgreSQL savepoints for unique channel ID retries
-TestSetChannelPinnedMessageRejectsDeletedPost	uses PostgreSQL savepoints for unique channel ID retries
-TestSetChannelPinnedMessageRejectsDemotedAdmin	uses PostgreSQL savepoints for unique channel ID retries
-TestSetChannelPinnedMessageRejectsNonexistentPost	uses PostgreSQL savepoints for unique channel ID retries
-TestSetChannelPreHistoryHiddenRequiresCreatorOrChangeInfoAdmin	uses PostgreSQL savepoints for unique channel ID retries
-TestSetChannelRolePromotesAndDemotesForTheCreatorOnly	uses PostgreSQL savepoints for unique channel ID retries
-TestSetChannelRoleRejectsAnAdminCaller	uses PostgreSQL savepoints for unique channel ID retries
+TestSetChannelPinnedMessageRejectsBannedAdmin	uses PostgreSQL row-lock wait introspection for membership revalidation
+TestSetChannelPinnedMessageRejectsDemotedAdmin	uses PostgreSQL row-lock wait introspection for membership revalidation
 TestSetChatAboutRejectsRestrictedMember	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetChatAboutStoresAndClearsWithoutPTS	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetChatAvailableReactionsPersistsForMemberSnapshot	calls SQLite PENDING query SetChatAvailableReactions
@@ -897,7 +804,6 @@ TestStartListenerRecorderFailuresAreContainedAndObservable	tests LISTEN/NOTIFY l
 TestStartListenerRecordsBeforeCallback	tests PostgreSQL LISTEN/NOTIFY listener delivery
 TestStartListenerRepeatedStartStopDoesNotRetainRecorderWorker	tests PostgreSQL LISTEN/NOTIFY listener delivery
 TestStartListenerSnapshotSaturationPreservesDeliveryAndShutdown	tests LISTEN/NOTIFY listener delivery under snapshot saturation
-TestStateCountsUnreadWithoutUpdateStateRow	uses PostgreSQL savepoints for unique channel ID retries
 TestStatementTimeoutCancelsStatementKeepsSession	tests PostgreSQL statement timeout and session recovery
 TestStatusReconciliationIsNotCoalescedWithTransitions	uses PostgreSQL LISTEN/NOTIFY listener transport
 TestStickerSetAddBlocksReuploadedTakenDownContent	uses SQLite PENDING query StickerFilesForOwner
