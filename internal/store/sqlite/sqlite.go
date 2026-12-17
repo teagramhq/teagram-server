@@ -927,6 +927,11 @@ func (tx *Tx) recordRollbackError(err error) {
 	if tx.recordError == nil {
 		return
 	}
+	if groupedBackend, grouped := tx.backend.(groupedTxBackend); grouped {
+		if groupedBackend.tx.cleanupErrorRecorded(err) {
+			return
+		}
+	}
 	if _, grouped := tx.backend.(groupedTxBackend); grouped && tx.ctx != nil {
 		if ctxErr := tx.ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) && errors.Unwrap(err) == nil {
 			if _, joined := err.(interface{ Unwrap() []error }); !joined {

@@ -532,6 +532,29 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	}
 	insertAlbum(postgres, postgresOwner, postgresSender, postgresPeer)
 	insertAlbum(sqliteStore, sqliteOwner, sqliteSender, sqlitePeer)
+	insertAlbumWithMissingTrailingEntity := func(s *Store, owner, sender, peer User) {
+		t.Helper()
+		fileIDs := make([]int64, 2)
+		for i := range fileIDs {
+			file, err := s.AllocateFile(ctx, owner.ID, 1, "image/jpeg", "album-message.jpg", 1_000)
+			if err != nil {
+				t.Fatalf("allocate album message file: %v", err)
+			}
+			fileIDs[i] = file.ID
+		}
+		if err := insertMessageWriteAlbum(t, ctx, s, db.InsertAlbumMessagesParams{
+			OwnerIds: []int64{owner.ID, owner.ID}, LocalIds: []int64{4, 5},
+			PeerType: int16(PeerTypeUser), PeerIds: []int64{peer.ID, peer.ID},
+			FromID: sender.ID, Texts: []string{"entity caption", "plain caption"},
+			Outs: []bool{true, true}, RandomIds: []int64{8104, 8105},
+			PeerLocalIds: []int64{14, 15}, FanoutIds: []int64{81004, 81005},
+			FileIds: fileIDs, GroupedID: 9102, Entities: []string{boldEntities},
+		}); err != nil {
+			t.Fatalf("insert album with missing trailing entity: %v", err)
+		}
+	}
+	insertAlbumWithMissingTrailingEntity(postgres, postgresOwner, postgresSender, postgresPeer)
+	insertAlbumWithMissingTrailingEntity(sqliteStore, sqliteOwner, sqliteSender, sqlitePeer)
 
 	postgresMessages, err := readMessageWriteSnapshots(ctx, postgres, postgresOwner.ID)
 	if err != nil {
@@ -544,8 +567,19 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	if !reflect.DeepEqual(sqliteMessages, postgresMessages) {
 		t.Fatalf("SQLite album messages = %+v, Postgres = %+v", sqliteMessages, postgresMessages)
 	}
-	if len(sqliteMessages) != 3 || sqliteMessages[1].Entities != normalizeMessageWriteJSON(entities[1]) {
-		t.Fatalf("SQLite album entities = %+v, want three rows and normalized bold entity", sqliteMessages)
+	for _, dialect := range []struct {
+		name     string
+		messages []messageWriteSnapshot
+	}{
+		{name: "Postgres", messages: postgresMessages},
+		{name: "SQLite", messages: sqliteMessages},
+	} {
+		if len(dialect.messages) != 5 ||
+			dialect.messages[1].Entities != normalizeMessageWriteJSON(entities[1]) ||
+			dialect.messages[3].Entities != normalizeMessageWriteJSON(boldEntities) ||
+			dialect.messages[4].Entities != "" {
+			t.Errorf("%s album entities = %+v, want five rows with the missing trailing entity stored as NULL", dialect.name, dialect.messages)
+		}
 	}
 	wantBold := []PollDescriptionEntity{{Type: PollDescriptionEntityBold, Offset: 0, Length: 5}}
 	for _, dialect := range []struct {
@@ -568,8 +602,8 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 		{name: "SQLite", store: sqliteStore, owner: sqliteOwner},
 	} {
 		rows, err := readMessageWriteIntRows(ctx, dialect.store,
-			`SELECT (EXTRACT(EPOCH FROM date) * 1000000)::bigint, (EXTRACT(EPOCH FROM expires_at) * 1000000)::bigint FROM messages WHERE owner_id = $1 ORDER BY local_id`,
-			`SELECT date, expires_at FROM messages WHERE owner_id = ?1 ORDER BY local_id`, 2, dialect.owner.ID)
+			`SELECT (EXTRACT(EPOCH FROM date) * 1000000)::bigint, (EXTRACT(EPOCH FROM expires_at) * 1000000)::bigint FROM messages WHERE owner_id = $1 AND local_id <= 3 ORDER BY local_id`,
+			`SELECT date, expires_at FROM messages WHERE owner_id = ?1 AND local_id <= 3 ORDER BY local_id`, 2, dialect.owner.ID)
 		if err != nil {
 			t.Fatalf("read %s album timestamps: %v", dialect.name, err)
 		}
@@ -645,6 +679,26 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 	}
 	insertChannelAlbum(postgres, postgresOwner, postgresSender, postgresChannel)
 	insertChannelAlbum(sqliteStore, sqliteOwner, sqliteSender, sqliteChannel)
+	insertChannelAlbumWithMissingTrailingEntity := func(s *Store, owner, sender User, channelID int64) {
+		t.Helper()
+		fileIDs := make([]int64, 2)
+		for i := range fileIDs {
+			file, err := s.AllocateFile(ctx, owner.ID, 1, "image/jpeg", "album.jpg", 1_000)
+			if err != nil {
+				t.Fatalf("allocate channel album file: %v", err)
+			}
+			fileIDs[i] = file.ID
+		}
+		if err := insertMessageWriteChannelAlbum(t, ctx, s, db.InsertChannelAlbumMessagesParams{
+			ChannelID: channelID, LocalIds: []int64{4, 5}, FromID: sender.ID,
+			Texts: []string{"entity post", "plain post"}, RandomIds: []int64{8204, 8205},
+			FileIds: fileIDs, GroupedID: 9202, Entities: []string{boldEntities},
+		}); err != nil {
+			t.Fatalf("insert channel album with missing trailing entity: %v", err)
+		}
+	}
+	insertChannelAlbumWithMissingTrailingEntity(postgres, postgresOwner, postgresSender, postgresChannel)
+	insertChannelAlbumWithMissingTrailingEntity(sqliteStore, sqliteOwner, sqliteSender, sqliteChannel)
 	postgresChannelRows, err := readChannelAlbumWriteSnapshots(ctx, postgres, postgresChannel)
 	if err != nil {
 		t.Fatalf("read Postgres channel album: %v", err)
@@ -657,6 +711,19 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 		t.Fatalf("SQLite channel album = %+v, Postgres = %+v", sqliteChannelRows, postgresChannelRows)
 	}
 	for _, dialect := range []struct {
+		name string
+		rows []channelAlbumWriteSnapshot
+	}{
+		{name: "Postgres", rows: postgresChannelRows},
+		{name: "SQLite", rows: sqliteChannelRows},
+	} {
+		if len(dialect.rows) != 5 ||
+			dialect.rows[3].Entities != normalizeMessageWriteJSON(boldEntities) ||
+			dialect.rows[4].Entities != "" {
+			t.Errorf("%s channel album entities = %+v, want the missing trailing entity stored as NULL", dialect.name, dialect.rows)
+		}
+	}
+	for _, dialect := range []struct {
 		name  string
 		store *Store
 		id    int64
@@ -665,8 +732,8 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 		{name: "SQLite", store: sqliteStore, id: sqliteChannel},
 	} {
 		rows, err := readMessageWriteIntRows(ctx, dialect.store,
-			`SELECT (EXTRACT(EPOCH FROM date) * 1000000)::bigint, (EXTRACT(EPOCH FROM expires_at) * 1000000)::bigint FROM channel_messages WHERE channel_id = $1 ORDER BY local_id`,
-			`SELECT date, expires_at FROM channel_messages WHERE channel_id = ?1 ORDER BY local_id`, 2, dialect.id)
+			`SELECT (EXTRACT(EPOCH FROM date) * 1000000)::bigint, (EXTRACT(EPOCH FROM expires_at) * 1000000)::bigint FROM channel_messages WHERE channel_id = $1 AND local_id <= 3 ORDER BY local_id`,
+			`SELECT date, expires_at FROM channel_messages WHERE channel_id = ?1 AND local_id <= 3 ORDER BY local_id`, 2, dialect.id)
 		if err != nil {
 			t.Fatalf("read %s channel album timestamps: %v", dialect.name, err)
 		}

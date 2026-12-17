@@ -2434,6 +2434,133 @@ func TestCanceledBlockedGroupedStatementRecordsOnlyCleanupFailure(t *testing.T) 
 	}
 }
 
+func TestCanceledChildGroupedStatementSeparatesResultFromCleanup(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		query        bool
+		rowsCloseErr error
+	}{
+		{name: "Exec", query: false},
+		{name: "Query", query: true},
+		{name: "Query rows close failure", query: true, rowsCloseErr: errors.New("query rows close failed")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			blockStarted := make(chan struct{})
+			releaseBlock := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseBlock) }) }
+			defer release()
+
+			db, err := Open(filepath.Join(t.TempDir(), "cancel-child-write.db"), testKey(), Options{})
+			if err != nil {
+				t.Fatalf("open SQLite database: %v", err)
+			}
+			if err := db.writer.Close(); err != nil {
+				t.Fatalf("close original writer pool: %v", err)
+			}
+			connector := &blockingExecConnector{}
+			if test.query {
+				connector.queryBlocks = map[string]blockingQuery{
+					"BLOCKED QUERY": {started: blockStarted, release: releaseBlock, closeErr: test.rowsCloseErr},
+				}
+			} else {
+				connector.blockQuery = "BLOCKED WRITE"
+				connector.execStarted = blockStarted
+				connector.releaseExec = releaseBlock
+			}
+			db.writer = sql.OpenDB(connector)
+			db.writer.SetMaxOpenConns(1)
+			db.serverAdminGuard = false
+			closeCalled := false
+			t.Cleanup(func() {
+				if closeCalled {
+					return
+				}
+				release()
+				if err := db.Close(); err != nil && !errors.Is(err, test.rowsCloseErr) {
+					t.Errorf("close SQLite database during cleanup: %v", err)
+				}
+			})
+
+			statementCtx, cancelStatement := context.WithCancel(context.Background())
+			defer cancelStatement()
+			tx, err := db.BeginWriteTx(context.Background())
+			if err != nil {
+				t.Fatalf("begin grouped write: %v", err)
+			}
+			cleanupWriteTx(t, tx)
+			statementDone := make(chan error, 1)
+			go func() {
+				if test.query {
+					rows, err := tx.QueryContext(statementCtx, "BLOCKED QUERY")
+					if rows != nil {
+						err = errors.Join(err, rows.Close())
+					}
+					statementDone <- err
+					return
+				}
+				_, err := tx.ExecContext(statementCtx, "BLOCKED WRITE")
+				statementDone <- err
+			}()
+			select {
+			case <-blockStarted:
+			case <-time.After(time.Second):
+				t.Fatal("grouped statement did not block in the driver")
+			}
+
+			cancelStatement()
+			rollbackDone := make(chan error, 1)
+			go func() { rollbackDone <- tx.Rollback() }()
+			groupBackend, ok := tx.backend.(groupedTxBackend)
+			if !ok {
+				t.Fatal("write transaction does not use the grouped writer")
+			}
+			groupTx := groupBackend.tx
+			deadline := time.Now().Add(time.Second)
+			for len(groupTx.commands) == 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("rollback was not queued while the grouped statement was blocked")
+				}
+				runtime.Gosched()
+			}
+			release()
+
+			select {
+			case err := <-statementDone:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("blocked statement error = %v, want context.Canceled", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("blocked statement did not return after release")
+			}
+			select {
+			case err := <-rollbackDone:
+				if test.rowsCloseErr == nil && !errors.Is(err, sql.ErrTxDone) {
+					t.Fatalf("rollback after cancellation = %v, want sql.ErrTxDone", err)
+				}
+				if test.rowsCloseErr != nil && !errors.Is(err, test.rowsCloseErr) {
+					t.Fatalf("rollback after query cleanup failure = %v, want %v", err, test.rowsCloseErr)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("queued rollback did not return after statement cleanup")
+			}
+
+			closeErr := db.Close()
+			closeCalled = true
+			if errors.Is(closeErr, context.Canceled) {
+				t.Fatalf("DB.Close() recorded statement cancellation as cleanup failure: %v", closeErr)
+			}
+			if test.rowsCloseErr == nil {
+				if closeErr != nil {
+					t.Fatalf("DB.Close() after clean cancellation rollback = %v, want nil", closeErr)
+				}
+			} else if !errors.Is(closeErr, test.rowsCloseErr) {
+				t.Fatalf("DB.Close() = %v, want rows close cleanup error %v", closeErr, test.rowsCloseErr)
+			}
+		})
+	}
+}
+
 func TestCanceledRollbackDoesNotPoisonDBClose(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

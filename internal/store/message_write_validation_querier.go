@@ -20,6 +20,16 @@ type messageWriteValidationSQLiteQuerier struct {
 	sqliteFileIDCeilingReader
 }
 
+func (q *messageWriteValidationSQLiteQuerier) InsertAlbumMessages(ctx context.Context, arg db.InsertAlbumMessagesParams) error {
+	arg.Entities = padMessageWriteEntities(arg.Entities, len(arg.OwnerIds))
+	return q.Querier.InsertAlbumMessages(ctx, arg)
+}
+
+func (q *messageWriteValidationSQLiteQuerier) InsertChannelAlbumMessages(ctx context.Context, arg db.InsertChannelAlbumMessagesParams) error {
+	arg.Entities = padMessageWriteEntities(arg.Entities, len(arg.LocalIds))
+	return q.Querier.InsertChannelAlbumMessages(ctx, arg)
+}
+
 func newMessageWriteValidationQuerier(base Querier) Querier {
 	if ceilingReader, ok := base.(sqliteFileIDCeilingReader); ok {
 		return &messageWriteValidationSQLiteQuerier{
@@ -64,7 +74,6 @@ func (q *messageWriteValidationQuerier) InsertAlbumMessages(ctx context.Context,
 		dbsqlite.MessageWriteArrayLength{Name: "PeerLocalIds", Length: len(arg.PeerLocalIds)},
 		dbsqlite.MessageWriteArrayLength{Name: "FanoutIds", Length: len(arg.FanoutIds)},
 		dbsqlite.MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
-		dbsqlite.MessageWriteArrayLength{Name: "Entities", Length: len(arg.Entities)},
 	); err != nil {
 		return err
 	}
@@ -77,7 +86,6 @@ func (q *messageWriteValidationQuerier) InsertChannelAlbumMessages(ctx context.C
 		dbsqlite.MessageWriteArrayLength{Name: "Texts", Length: len(arg.Texts)},
 		dbsqlite.MessageWriteArrayLength{Name: "RandomIds", Length: len(arg.RandomIds)},
 		dbsqlite.MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
-		dbsqlite.MessageWriteArrayLength{Name: "Entities", Length: len(arg.Entities)},
 	); err != nil {
 		return err
 	}
@@ -96,4 +104,13 @@ func (q *messageWriteValidationQuerier) InsertChannelNewMessageEvents(ctx contex
 
 func validateMessageWriteArrayLengths(query string, arrays ...dbsqlite.MessageWriteArrayLength) error {
 	return dbsqlite.ValidateMessageWriteArrayLengths(query, arrays...)
+}
+
+func padMessageWriteEntities(entities []string, rowCount int) []string {
+	if len(entities) >= rowCount {
+		return entities
+	}
+	padded := make([]string, rowCount)
+	copy(padded, entities)
+	return padded
 }
