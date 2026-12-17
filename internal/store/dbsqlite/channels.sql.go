@@ -544,14 +544,20 @@ LEFT JOIN channel_messages AS top
                      SELECT candidate.local_id
                      FROM dialog_ttl_top AS candidate
                      WHERE candidate.channel_id = c.id AND candidate.user_id = p.user_id
-                 ) ELSE (
+                 ) ELSE CASE WHEN EXISTS (
+                     SELECT 1
+                     FROM channel_messages AS live INDEXED BY channel_messages_visible_expiry_idx
+                     WHERE live.channel_id = c.id AND live.deleted = 0
+                       AND live.local_id > p.available_min_id
+                       AND live.expires_at > (SELECT now FROM clock)
+                 ) THEN (
                      SELECT post.local_id
                      FROM channel_messages AS post INDEXED BY channel_messages_visible_ttl_local_idx
                      WHERE post.channel_id = c.id AND post.deleted = 0
                        AND post.local_id > p.available_min_id
                        AND post.expires_at > (SELECT now FROM clock)
                      ORDER BY post.local_id DESC LIMIT 1
-                 ) END
+                 ) END END
              END AS local_id
          ) AS candidate
      )

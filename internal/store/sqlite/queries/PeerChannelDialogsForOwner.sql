@@ -198,7 +198,7 @@ JOIN channels AS c ON c.id = p.channel_id
 JOIN channel_state ON channel_state.channel_id = c.id
 LEFT JOIN summary_counts AS unread
   ON unread.channel_id = p.channel_id AND unread.user_id = p.user_id
--- Ready TTL prefixes use bounded suffix seeks; pending prefixes scan only the expired suffix.
+-- Pending TTL prefixes probe by expiry first, avoiding full history scans when no TTL post is live.
 LEFT JOIN channel_messages AS top
   ON top.channel_id = c.id
  AND top.local_id = coalesce(
@@ -223,14 +223,20 @@ LEFT JOIN channel_messages AS top
                      SELECT candidate.local_id
                      FROM dialog_ttl_top AS candidate
                      WHERE candidate.channel_id = c.id AND candidate.user_id = p.user_id
-                 ) ELSE (
+                 ) ELSE CASE WHEN EXISTS (
+                     SELECT 1
+                     FROM channel_messages AS live INDEXED BY channel_messages_visible_expiry_idx
+                     WHERE live.channel_id = c.id AND live.deleted = 0
+                       AND live.local_id > p.available_min_id
+                       AND live.expires_at > (SELECT now FROM clock)
+                 ) THEN (
                      SELECT post.local_id
                      FROM channel_messages AS post INDEXED BY channel_messages_visible_ttl_local_idx
                      WHERE post.channel_id = c.id AND post.deleted = 0
                        AND post.local_id > p.available_min_id
                        AND post.expires_at > (SELECT now FROM clock)
                      ORDER BY post.local_id DESC LIMIT 1
-                 ) END
+                 ) END END
              END AS local_id
          ) AS candidate
      )

@@ -679,7 +679,7 @@ func measureTTLDialogCosts(t *testing.T) {
 		}
 	})
 	for _, statement := range []string{
-		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot'), (4, 'bot'), (5, 'bot'), (6, 'bot'), (7, 'bot'), (8, 'bot'), (9, 'bot'), (10, 'bot')`,
+		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot'), (4, 'bot'), (5, 'bot'), (6, 'bot'), (7, 'bot'), (8, 'bot'), (9, 'bot'), (10, 'bot'), (11, 'bot'), (12, 'bot')`,
 		`INSERT INTO channels (id, title, creator_id, ttl_period) VALUES
 			(1, 'small live TTL history', 1, 86400), (2, 'large live TTL history', 1, 86400),
 			(3, 'small expired TTL suffix', 1, 86400), (4, 'large expired TTL suffix', 1, 86400),
@@ -688,10 +688,12 @@ func measureTTLDialogCosts(t *testing.T) {
 			(7, 'small unready summary TTL history behind expired suffix', 1, 86400),
 			(8, 'large unready summary TTL history behind expired suffix', 1, 86400),
 			(9, 'small ready summary TTL history before TTL rebuild', 1, 86400),
-			(10, 'large ready summary TTL history before TTL rebuild', 1, 86400)`,
-		`INSERT INTO channel_state (channel_id) VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)`,
-		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10)`,
-		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id BETWEEN 1 AND 10`,
+			(10, 'large ready summary TTL history before TTL rebuild', 1, 86400),
+			(11, 'small no-live TTL history before TTL rebuild', 1, 86400),
+			(12, 'large no-live TTL history before TTL rebuild', 1, 86400)`,
+		`INSERT INTO channel_state (channel_id) VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12)`,
+		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11), (12, 12)`,
+		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id BETWEEN 1 AND 12`,
 	} {
 		if _, err := store.ExecContext(ctx, statement); err != nil {
 			t.Fatalf("seed SQLite TTL cost fixture: %v", err)
@@ -729,6 +731,10 @@ func measureTTLDialogCosts(t *testing.T) {
 		// first live TTL row after a fixed expired run.
 		{channelID: 9, userID: 9, liveRows: 100, expiredRows: 32, wantTop: 100},
 		{channelID: 10, userID: 10, liveRows: 10_000, expiredRows: 32, wantTop: 10_000},
+		// With no live TTL row, the expiry index should prove the empty result
+		// without walking a history-sized suffix through the local-ID index.
+		{channelID: 11, userID: 11, expiredRows: 100},
+		{channelID: 12, userID: 12, expiredRows: 10_000},
 	}
 	for _, history := range histories {
 		if history.liveRows > 0 {
@@ -827,7 +833,7 @@ func measureTTLDialogCosts(t *testing.T) {
 	}
 	if _, err := store.ExecContext(ctx, `
 		UPDATE channel_post_summary_state SET ready = 1
-		WHERE channel_id BETWEEN 1 AND 6 OR channel_id BETWEEN 9 AND 10
+		WHERE channel_id BETWEEN 1 AND 6 OR channel_id BETWEEN 9 AND 12
 	`); err != nil {
 		t.Fatalf("mark ready TTL dialog summaries ready: %v", err)
 	}
@@ -866,6 +872,7 @@ func measureTTLDialogCosts(t *testing.T) {
 		{name: "one live TTL row below an expired suffix", small: histories[2], large: histories[3]},
 		{name: "many live TTL rows below an expired suffix", small: histories[4], large: histories[5]},
 		{name: "ready summaries with an unready TTL prefix index", small: histories[8], large: histories[9]},
+		{name: "no live TTL rows with an unready TTL prefix index", small: histories[10], large: histories[11]},
 	} {
 		smallSteps := measure(scenario.small)
 		largeSteps := measure(scenario.large)
