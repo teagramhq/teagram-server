@@ -390,18 +390,11 @@ func appendSQLiteTransactionClockDefaults(function *ast.FuncDecl, arguments []sq
 		if !argument.transactionClock {
 			continue
 		}
-		var target ast.Expr
-		if argument.field != "" {
-			target = &ast.SelectorExpr{X: ast.NewIdent("arg"), Sel: ast.NewIdent(argument.field)}
-		} else if argument.parameter != "" {
-			target = ast.NewIdent(argument.parameter)
-		} else {
+		target := sqliteClockArgument(argument)
+		if target == nil {
 			continue
 		}
-		clockValue := cloneSQLiteClockTarget(argument, "arg")
-		if argument.parameter != "" {
-			clockValue = ast.NewIdent(argument.parameter)
-		}
+		clockValue := sqliteClockArgument(argument)
 		defaults = append(defaults, &ast.AssignStmt{
 			Lhs: []ast.Expr{target},
 			Tok: token.ASSIGN,
@@ -417,11 +410,14 @@ func appendSQLiteTransactionClockDefaults(function *ast.FuncDecl, arguments []sq
 	function.Body.List = append(defaults, function.Body.List...)
 }
 
-func cloneSQLiteClockTarget(argument sqliteOnlyQueryArgument, receiver string) ast.Expr {
+func sqliteClockArgument(argument sqliteOnlyQueryArgument) ast.Expr {
 	if argument.field != "" {
-		return &ast.SelectorExpr{X: ast.NewIdent(receiver), Sel: ast.NewIdent(argument.field)}
+		return &ast.SelectorExpr{X: ast.NewIdent("arg"), Sel: ast.NewIdent(argument.field)}
 	}
-	return ast.NewIdent(argument.parameter)
+	if argument.parameter != "" {
+		return ast.NewIdent(argument.parameter)
+	}
+	return nil
 }
 
 func appendSQLiteOnlyCallArguments(body *ast.BlockStmt, arguments []sqliteOnlyQueryArgument) error {
