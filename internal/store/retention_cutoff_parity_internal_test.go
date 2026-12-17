@@ -268,15 +268,19 @@ func TestSweepNeverBoundAuthKeyBatchUsesStrictCutoffsInBothDialects(t *testing.T
 		}
 	}
 
-	deleted, err := sweepNeverBoundAuthKeyBatchAtForTest(ctx, q, db.SweepNeverBoundAuthKeyBatchParams{
+	batch := db.SweepNeverBoundAuthKeyBatchParams{
 		IdleWindowMicros: int64(idleWindow / time.Microsecond), MaxAgeMicros: int64(maxAge / time.Microsecond),
-		PendingLifetimeMicros: int64(pendingLifetime / time.Microsecond), Batch: 10,
-	}, at)
-	if err != nil {
-		t.Fatalf("sweep never-bound keys: %v", err)
+		PendingLifetimeMicros: int64(pendingLifetime / time.Microsecond), Batch: 1,
 	}
-	if deleted != 4 {
-		t.Fatalf("deleted never-bound keys = %d, want one idle, one max-age, and two expired-pending keys", deleted)
+	for call := range 4 {
+		deleted, err := sweepNeverBoundAuthKeyBatchAtForTest(ctx, q, batch, at)
+		if err != nil || deleted != int64(batch.Batch) {
+			t.Fatalf("never-bound sweep call %d deleted %d rows, err %v; want batch %d", call+1, deleted, err, batch.Batch)
+		}
+	}
+	deleted, err := sweepNeverBoundAuthKeyBatchAtForTest(ctx, q, batch, at)
+	if err != nil || deleted != 0 {
+		t.Fatalf("never-bound sweep after eligible rows are gone deleted %d rows, err %v; want 0", deleted, err)
 	}
 	for _, fixture := range []struct {
 		id     int64

@@ -298,15 +298,19 @@ func TestSQLiteAuthorizationSweepsUseStrictCutoffsAndPendingExpiry(t *testing.T)
 			t.Fatalf("set pending key %d timestamps: %v", fixture.id, err)
 		}
 	}
-	deleted, err := queries.sweepNeverBoundAuthKeyBatchAt(ctx, db.SweepNeverBoundAuthKeyBatchParams{
+	batch := db.SweepNeverBoundAuthKeyBatchParams{
 		IdleWindowMicros: idleWindow, MaxAgeMicros: maxAge,
-		PendingLifetimeMicros: pendingLifetime, Batch: 9,
-	}, &at)
-	if err != nil {
-		t.Fatalf("sweep never-bound keys: %v", err)
+		PendingLifetimeMicros: pendingLifetime, Batch: 1,
 	}
-	if deleted != 4 {
-		t.Fatalf("deleted never-bound keys = %d, want 4 across both cutoffs and pending expiry", deleted)
+	for call := range 4 {
+		deleted, err := queries.sweepNeverBoundAuthKeyBatchAt(ctx, batch, &at)
+		if err != nil || deleted != int64(batch.Batch) {
+			t.Fatalf("never-bound sweep call %d deleted %d rows, err %v; want batch %d", call+1, deleted, err, batch.Batch)
+		}
+	}
+	deleted, err := queries.sweepNeverBoundAuthKeyBatchAt(ctx, batch, &at)
+	if err != nil || deleted != 0 {
+		t.Fatalf("never-bound sweep after eligible rows are gone deleted %d rows, err %v; want 0", deleted, err)
 	}
 	for _, fixture := range neverBound {
 		var exists int64
