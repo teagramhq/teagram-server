@@ -3,6 +3,7 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"math"
 	"slices"
@@ -712,6 +713,32 @@ func TestMessageDeleteReceiptNoChangeUsesDatabaseAnchorAndOriginalCount(t *testi
 	}
 }
 
+func TestMessageDeleteNoChangeReceiptRejectsPositiveInfinity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := open(t)
+	conn := store.StoreDBTXForTest(s)
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE server_administration SET election_closed = true WHERE singleton_id = 1`); err != nil {
+		t.Fatalf("close server administrator election: %v", err)
+	}
+	owner := messageDeleteReceiptOwner(t, ctx, conn, "+15551861019")
+	key := erasureLedgerOpKey(t)
+	params := db.InsertMessageDeleteNoChangeReceiptParams{
+		OwnerID: owner, AuthKeyID: []byte("infinity"), SessionID: 1, MsgID: 1,
+		Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{}, ReceiptKey: key[:],
+		RetainUntil: pgtype.Timestamptz{InfinityModifier: pgtype.Infinity, Valid: true},
+	}
+	q := store.QueriesForTest(s)
+	if _, err := q.InsertMessageDeleteNoChangeReceipt(ctx, params); err == nil {
+		t.Fatal("positive-infinite no-change receipt deadline was accepted")
+	}
+	if _, err := q.MessageDeleteReceiptByOwnerIdentity(ctx, db.MessageDeleteReceiptByOwnerIdentityParams{
+		OwnerID: owner, AuthKeyID: params.AuthKeyID, SessionID: params.SessionID, MsgID: params.MsgID,
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("receipt after rejecting positive-infinite deadline: %v, want no row", err)
+	}
+}
+
 func TestMessageDeleteReceiptCountsAllRetainedStates(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
@@ -765,21 +792,24 @@ func TestMessageDeleteReceiptCountsAllRetainedStates(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptPersistenceRollsBack(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
-	conn := profilePhotoConn(t, ctx)
+	s := open(t)
+	conn := store.StoreDBTXForTest(s)
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE server_administration SET election_closed = true WHERE singleton_id = 1`); err != nil {
+		t.Fatalf("close server administrator election: %v", err)
+	}
 	owner := messageDeleteReceiptOwner(t, ctx, conn, "+15551795015")
-	tx, err := conn.Begin(ctx)
+	tx, err := store.BeginForTest(ctx, s)
 	if err != nil {
 		t.Fatalf("begin disposable transaction: %v", err)
 	}
 	defer func() {
-		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) && !errors.Is(err, sql.ErrTxDone) {
 			t.Errorf("rollback: %v", err)
 		}
 	}()
-	q := db.New(tx)
+	q := store.QueriesForTxForTest(s, tx)
 	f := messageDeletePendingFixture(t, owner)
 	if _, err := q.InsertMessageDeletePendingReceipt(ctx, messageDeletePendingParams(f)); err != nil {
 		t.Fatalf("insert transactional pending receipt: %v", err)

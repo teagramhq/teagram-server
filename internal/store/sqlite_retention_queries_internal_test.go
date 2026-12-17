@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -156,6 +157,42 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 		t.Run(check.name, func(t *testing.T) {
 			check.run(t)
 		})
+	}
+}
+
+func TestSQLiteExpiredAuthorizationSweepUpdatesByPrimaryKey(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "expired-auth-key-plan.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	rows, err := s.pool.Query(ctx, "EXPLAIN QUERY PLAN "+sqliteSweepExpiredAuthorizationBatchSQL, int32(1), time.Now().UnixMicro())
+	if err != nil {
+		t.Fatalf("explain expired authorization sweep: %v", err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan expired authorization sweep plan: %v", err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read expired authorization sweep plan: %v", err)
+	}
+	plan := strings.Join(details, "\n")
+	if !strings.Contains(plan, "SEARCH auth_key USING INTEGER PRIMARY KEY (rowid=?)") {
+		t.Fatalf("expired authorization sweep does not update selected keys by primary key:\n%s", plan)
 	}
 }
 

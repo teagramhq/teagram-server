@@ -212,11 +212,18 @@ func TestMessageDeleteReceiptRetentionEligibilityUsesDatabaseClock(t *testing.T)
 					t.Fatalf("extend stored-deadline fixture = %+v, err %v", result, err)
 				}
 			}
-			clockNow := tc.clockNow
-			if !tc.useTestClock {
-				clockNow = databaseNow
+			var params db.MessageDeleteReceiptRetentionEligibleParams
+			switch {
+			case tc.useTestClock:
+				params = messageDeleteRetentionIdentityAt(tc.fixture, tc.inventoryOutcome, tc.inventoryDays, tc.clockNow)
+			case store.StoreIsSQLiteForTest(s):
+				params = messageDeleteRetentionIdentityAt(tc.fixture, tc.inventoryOutcome, tc.inventoryDays, databaseNow)
+			default:
+				params = messageDeleteRetentionIdentity(tc.fixture, tc.inventoryOutcome, tc.inventoryDays)
+				if tc.inventoryOutcome == "known" {
+					time.Sleep(time.Millisecond)
+				}
 			}
-			params := messageDeleteRetentionIdentityAt(tc.fixture, tc.inventoryOutcome, tc.inventoryDays, clockNow)
 			eligible, err := q.MessageDeleteReceiptRetentionEligible(ctx, params)
 			if err != nil {
 				t.Fatalf("evaluate eligibility: %v", err)

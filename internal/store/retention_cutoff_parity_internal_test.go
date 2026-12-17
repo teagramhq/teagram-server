@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"strconv"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
@@ -100,6 +103,155 @@ func sweepNeverBoundAuthKeyBatchAtForTest(ctx context.Context, q Querier, arg db
 		return sqliteQuerier.sweepNeverBoundAuthKeyBatchAt(ctx, arg, &micros)
 	}
 	return q.SweepNeverBoundAuthKeyBatch(ctx, arg)
+}
+
+func insertMessageDeleteNoChangeReceiptAtForTest(
+	ctx context.Context,
+	q Querier,
+	arg db.InsertMessageDeleteNoChangeReceiptParams,
+	at time.Time,
+) (db.MessageDeleteReceipt, error) {
+	if sqliteQuerier, ok := q.(*sqliteRetentionQuerier); ok {
+		micros := at.UnixMicro()
+		return sqliteQuerier.insertMessageDeleteNoChangeReceiptAt(ctx, arg, &micros)
+	}
+	return q.InsertMessageDeleteNoChangeReceipt(ctx, arg)
+}
+
+func messageDeleteReceiptMutationVersionAtForTest(t *testing.T, ctx context.Context, s *Store, tx Tx, identity db.MessageDeleteReceiptByOwnerIdentityParams) string {
+	t.Helper()
+	if s.isSQLite() {
+		var changes int64
+		if err := tx.QueryRow(ctx, `SELECT total_changes()`).Scan(&changes); err != nil {
+			t.Fatalf("read SQLite connection changes: %v", err)
+		}
+		return strconv.FormatInt(changes, 10)
+	}
+	var ctid string
+	if err := tx.QueryRow(ctx, `SELECT ctid::text FROM message_delete_receipts WHERE owner_id=$1 AND auth_key_id=$2 AND session_id=$3 AND msg_id=$4`,
+		identity.OwnerID, identity.AuthKeyID, identity.SessionID, identity.MsgID).Scan(&ctid); err != nil {
+		t.Fatalf("read receipt ctid: %v", err)
+	}
+	return ctid
+}
+
+func TestInsertNoChangeReceiptUsesExactRetentionFloorBoundariesInBothDialects(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openRetentionCutoffTestStore(t)
+	owner, err := s.CreateUser(ctx, "+15550001341")
+	if err != nil {
+		t.Fatalf("create no-change receipt owner: %v", err)
+	}
+	ctx, _, q, at := beginRetentionCutoffTx(t, s)
+	floor := at.Add(97 * 24 * time.Hour)
+	for i, tc := range []struct {
+		name  string
+		delta time.Duration
+	}{
+		{name: "one microsecond below floor", delta: -time.Microsecond},
+		{name: "at floor"},
+		{name: "one microsecond above floor", delta: time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			supplied := floor.Add(tc.delta)
+			var receiptKey [16]byte
+			var authKeyID [8]byte
+			suffix := []byte{1, 2, 3}[i]
+			receiptKey[15] = suffix
+			authKeyID[7] = suffix
+			row, err := insertMessageDeleteNoChangeReceiptAtForTest(ctx, q, db.InsertMessageDeleteNoChangeReceiptParams{
+				OwnerID: owner.ID, AuthKeyID: authKeyID[:], SessionID: int64(i + 1), MsgID: int64(7101 + i),
+				Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{}, ReceiptKey: receiptKey[:],
+				RetainUntil: pgtype.Timestamptz{Time: supplied, Valid: true},
+			}, at)
+			if err != nil {
+				t.Fatalf("insert no-change receipt: %v", err)
+			}
+			want := floor
+			if tc.delta > 0 {
+				want = supplied
+			}
+			if !row.LocalCompletedAt.Valid || !row.LocalCompletedAt.Time.Equal(at) ||
+				!row.RetainUntil.Valid || !row.RetainUntil.Time.Equal(want) {
+				t.Fatalf("receipt timestamps = completion %v, retain_until %v; want %v and %v",
+					row.LocalCompletedAt, row.RetainUntil, at, want)
+			}
+			persisted, err := q.MessageDeleteReceiptByOwnerIdentity(ctx, db.MessageDeleteReceiptByOwnerIdentityParams{
+				OwnerID: owner.ID, AuthKeyID: authKeyID[:], SessionID: int64(i + 1), MsgID: int64(7101 + i),
+			})
+			if err != nil || !persisted.RetainUntil.Valid || !persisted.RetainUntil.Time.Equal(want) {
+				t.Fatalf("persisted retain_until = %+v, err %v; want %s", persisted.RetainUntil, err, want)
+			}
+		})
+	}
+}
+
+func TestExtendNoChangeReceiptUsesExactStoredDeadlineBoundariesInBothDialects(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openRetentionCutoffTestStore(t)
+	owner, err := s.CreateUser(ctx, "+15550001342")
+	if err != nil {
+		t.Fatalf("create no-change receipt owner: %v", err)
+	}
+	ctx, tx, q, at := beginRetentionCutoffTx(t, s)
+	requested := at.Add(120 * 24 * time.Hour)
+	for i, tc := range []struct {
+		name       string
+		delta      time.Duration
+		wantExtend bool
+	}{
+		{name: "one microsecond below requested deadline", delta: -time.Microsecond, wantExtend: true},
+		{name: "at requested deadline"},
+		{name: "one microsecond above requested deadline", delta: time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var receiptKey [16]byte
+			var authKeyID [8]byte
+			suffix := []byte{4, 5, 6}[i]
+			receiptKey[15] = suffix
+			authKeyID[7] = suffix
+			identity := db.MessageDeleteReceiptByOwnerIdentityParams{
+				OwnerID: owner.ID, AuthKeyID: authKeyID[:], SessionID: int64(i + 1), MsgID: int64(7201 + i),
+			}
+			_, err := insertMessageDeleteNoChangeReceiptAtForTest(ctx, q, db.InsertMessageDeleteNoChangeReceiptParams{
+				OwnerID: identity.OwnerID, AuthKeyID: identity.AuthKeyID, SessionID: identity.SessionID, MsgID: identity.MsgID,
+				Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{}, ReceiptKey: receiptKey[:],
+				RetainUntil: pgtype.Timestamptz{Time: at.Add(97 * 24 * time.Hour), Valid: true},
+			}, at)
+			if err != nil {
+				t.Fatalf("insert no-change receipt: %v", err)
+			}
+			stored := requested.Add(tc.delta)
+			if _, err := tx.Exec(ctx, `UPDATE message_delete_receipts SET retain_until=$1 WHERE owner_id=$2 AND auth_key_id=$3 AND session_id=$4 AND msg_id=$5`,
+				retentionCutoffTimestamp(s, stored), identity.OwnerID, identity.AuthKeyID, identity.SessionID, identity.MsgID,
+			); err != nil {
+				t.Fatalf("set stored retention deadline: %v", err)
+			}
+			versionBefore := messageDeleteReceiptMutationVersionAtForTest(t, ctx, s, tx, identity)
+			result, err := q.ExtendMessageDeleteReceiptRetention(ctx, db.ExtendMessageDeleteReceiptRetentionParams{
+				OwnerID: identity.OwnerID, AuthKeyID: identity.AuthKeyID, SessionID: identity.SessionID, MsgID: identity.MsgID,
+				InventoryOutcome: "known", InventoryDays: 120,
+			})
+			wantDeadline, wantOutcome := stored, "unchanged"
+			if tc.wantExtend {
+				wantDeadline, wantOutcome = requested, "extended"
+			}
+			if err != nil || result.Outcome != wantOutcome || !result.RetainUntil.Valid || !result.RetainUntil.Time.Equal(wantDeadline) {
+				t.Fatalf("retention extension = %+v, err %v; want %s at %s", result, err, wantOutcome, wantDeadline)
+			}
+			after, err := q.MessageDeleteReceiptByOwnerIdentity(ctx, identity)
+			if err != nil || !after.RetainUntil.Valid || !after.RetainUntil.Time.Equal(wantDeadline) {
+				t.Fatalf("persisted retain_until = %+v, err %v; want %s", after.RetainUntil, err, wantDeadline)
+			}
+			versionAfter := messageDeleteReceiptMutationVersionAtForTest(t, ctx, s, tx, identity)
+			mutated := versionBefore != versionAfter
+			if mutated != tc.wantExtend {
+				t.Fatalf("retention extension mutation version = %q -> %q, want rewrite=%v", versionBefore, versionAfter, tc.wantExtend)
+			}
+		})
+	}
 }
 
 func TestInsertSavedGIFUsesStrictExpiryCutoffInBothDialects(t *testing.T) {

@@ -107,7 +107,13 @@ func TestErasureFlushConfirmsOnlyMatchingPendingReceipt(t *testing.T) {
 		}
 	}()
 	var beforeConfirmation time.Time
-	if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&beforeConfirmation); err != nil {
+	if store.StoreIsSQLiteForTest(storeDB) {
+		var ok bool
+		beforeConfirmation, ok = store.SQLiteTransactionStartedAtForTest(tx)
+		if !ok {
+			t.Fatal("read SQLite transaction start clock")
+		}
+	} else if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&beforeConfirmation); err != nil {
 		t.Fatal(err)
 	}
 	// Leave the transaction open long enough to distinguish its stable clock
@@ -122,14 +128,18 @@ func TestErasureFlushConfirmsOnlyMatchingPendingReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	var afterConfirmation time.Time
-	if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&afterConfirmation); err != nil {
-		t.Fatal(err)
+	if !store.StoreIsSQLiteForTest(storeDB) {
+		if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&afterConfirmation); err != nil {
+			t.Fatal(err)
+		}
+		if !afterConfirmation.Equal(beforeConfirmation) {
+			t.Fatalf("PostgreSQL transaction clock changed during confirmation: %s -> %s", beforeConfirmation, afterConfirmation)
+		}
 	}
 	if row.State != "confirmed" || !row.ConfirmedAt.Valid ||
-		row.ConfirmedAt.Time.Before(beforeConfirmation.Add(-10*time.Millisecond)) ||
-		row.ConfirmedAt.Time.After(beforeConfirmation.Add(10*time.Millisecond)) ||
-		!row.RetainUntil.Valid || row.RetainUntil.Time.Sub(row.ConfirmedAt.Time) != 97*24*time.Hour {
-		t.Fatalf("confirmation did not atomically anchor receipt retention: %+v, clock bounds %v..%v", row, beforeConfirmation, afterConfirmation)
+		!row.ConfirmedAt.Time.Equal(beforeConfirmation) ||
+		!row.RetainUntil.Valid || !row.RetainUntil.Time.Equal(beforeConfirmation.Add(97*24*time.Hour)) {
+		t.Fatalf("confirmation did not exactly anchor receipt retention: %+v, transaction clock %v, after clock %v", row, beforeConfirmation, afterConfirmation)
 	}
 	for i, other := range untouched {
 		if after := erasureFlushReceiptSnapshot(t, ctx, qtx, other); !bytes.Equal(after, before[i]) {

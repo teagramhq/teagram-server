@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5/pgtype"
+
 	"github.com/teagramhq/teagram-server/internal/store/db"
 	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
 	"github.com/teagramhq/teagram-server/internal/store/sqlite"
@@ -154,6 +156,9 @@ func (q *sqliteRetentionQuerier) InsertMessageDeleteNoChangeReceipt(
 	ctx context.Context,
 	arg db.InsertMessageDeleteNoChangeReceiptParams,
 ) (db.MessageDeleteReceipt, error) {
+	if arg.RetainUntil.Valid && arg.RetainUntil.InfinityModifier == pgtype.Infinity {
+		return db.MessageDeleteReceipt{}, errors.New("SQLite cannot store positive-infinite message delete receipt retention")
+	}
 	return q.insertMessageDeleteNoChangeReceiptAt(ctx, arg, nil)
 }
 

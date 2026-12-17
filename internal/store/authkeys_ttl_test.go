@@ -317,10 +317,8 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 }
 
 func TestSweepExpiredAuthorizationsRetainsExpiredKeyAndClearsChallenge(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key sweep plans, locks, or raw fixtures")
 	t.Parallel()
-	dsn := pgtest.DSN(t)
-	s := openStore(t, dsn)
+	s := open(t)
 	ctx := context.Background()
 	owner, err := s.CreateUser(ctx, "+15551260821")
 	if err != nil {
@@ -334,19 +332,11 @@ func TestSweepExpiredAuthorizationsRetainsExpiredKeyAndClearsChallenge(t *testin
 	if err != nil {
 		t.Fatalf("issue SRP challenge: %v", err)
 	}
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect to age auth key: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := conn.Close(context.Background()); err != nil {
-			t.Errorf("close test connection: %v", err)
-		}
-	})
-	if _, err := conn.Exec(ctx, `UPDATE users SET authorization_ttl_days = 7 WHERE id = $1`, owner.ID); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE users SET authorization_ttl_days = 7 WHERE id = $1`, owner.ID); err != nil {
 		t.Fatalf("set owner TTL fixture: %v", err)
 	}
-	if _, err := conn.Exec(ctx, `UPDATE auth_keys SET last_seen_at = now() - interval '8 days' WHERE id = $1`, keyID); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE auth_keys SET last_seen_at = $1 WHERE id = $2`,
+		time.Now().UTC().Add(-8*24*time.Hour), keyID); err != nil {
 		t.Fatalf("age auth key: %v", err)
 	}
 	sweeper, ok := any(s).(authorizationTTLSweeper)

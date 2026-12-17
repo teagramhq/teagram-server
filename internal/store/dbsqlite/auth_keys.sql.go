@@ -637,7 +637,8 @@ UPDATE auth_keys AS auth_key
 SET user_id = NULL, pending_user_id = NULL, pending_started_at = NULL,
     device_model = NULL, platform = NULL, system_version = NULL,
     api_id = NULL, app_version = NULL, ip = NULL
-WHERE EXISTS (
+WHERE auth_key.id IN (SELECT id FROM expired)
+  AND EXISTS (
     SELECT 1 FROM expired
     WHERE expired.id = auth_key.id AND expired.user_id = auth_key.user_id
 )
