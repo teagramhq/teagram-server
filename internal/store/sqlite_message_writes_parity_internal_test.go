@@ -279,6 +279,12 @@ func TestSQLiteGeneratedBulkMessageMethodsWriteRows(t *testing.T) {
 		channelID, "generated writes", owner.ID); err != nil {
 		t.Fatalf("insert channel fixture: %v", err)
 	}
+	if err := messageWriteExec(ctx, store,
+		`INSERT INTO channel_state (channel_id) VALUES ($1)`,
+		`INSERT INTO channel_state (channel_id) VALUES (?1)`,
+		channelID); err != nil {
+		t.Fatalf("insert channel state fixture: %v", err)
+	}
 	if err := queries.InsertAlbumMessages(ctx, dbsqlite.InsertAlbumMessagesParams{
 		OwnerIds: []int64{owner.ID}, LocalIds: []int64{31}, PeerType: int16(PeerTypeUser),
 		PeerIds: []int64{peer.ID}, FromID: owner.ID, Texts: []string{"generated album"},
