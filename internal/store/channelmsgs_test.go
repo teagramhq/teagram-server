@@ -725,6 +725,41 @@ func TestChannelDialogsForUserReturnsChannelsWithTopMessageAndPts(t *testing.T) 
 	}
 }
 
+func TestChannelDialogsIncludeTTLPostImmediatelyAfterEvenFloor(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	creator := mustUser(t, s, "+15551270003")
+	channel := mustChannel(t, s, creator.ID, "TTL floor successor")
+	if err := store.ExecChannelPostSummarySQL(ctx, s,
+		`UPDATE channels SET ttl_period = 86400 WHERE id = $1`, channel.ID); err != nil {
+		t.Fatalf("enable channel TTL: %v", err)
+	}
+	first, _ := post(t, s, channel.ID, creator.ID, "at floor", 301)
+	live, _ := post(t, s, channel.ID, creator.ID, "live TTL successor", 302)
+	deleted, _ := post(t, s, channel.ID, creator.ID, "newer deleted TTL post", 303)
+	if first.LocalID != 2 || live.LocalID != 3 || deleted.LocalID != 4 {
+		t.Fatalf("post IDs = %d, %d, %d; want 2, 3, 4", first.LocalID, live.LocalID, deleted.LocalID)
+	}
+	if err := store.ExecChannelPostSummarySQL(ctx, s,
+		`UPDATE channel_messages SET deleted = true WHERE channel_id = $1 AND local_id = $2`, channel.ID, deleted.LocalID); err != nil {
+		t.Fatalf("delete newest post: %v", err)
+	}
+	if err := store.ExecChannelPostSummarySQL(ctx, s,
+		`UPDATE channel_participants SET available_min_id = 2 WHERE channel_id = $1 AND user_id = $2`, channel.ID, creator.ID); err != nil {
+		t.Fatalf("set positive even history floor: %v", err)
+	}
+
+	dialogs, err := s.ChannelDialogsForUser(ctx, creator.ID)
+	if err != nil {
+		t.Fatalf("read channel dialogs: %v", err)
+	}
+	if len(dialogs) != 1 || dialogs[0].Top == nil || dialogs[0].Top.LocalID != live.LocalID {
+		t.Fatalf("channel dialog top = %+v, want live TTL post %d", dialogs, live.LocalID)
+	}
+
+}
+
 func TestChannelDialogsForUserIncludesEmptyChannel(t *testing.T) {
 	t.Parallel()
 	s := open(t)

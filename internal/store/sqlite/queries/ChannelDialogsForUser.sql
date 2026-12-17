@@ -1,5 +1,8 @@
 -- name: ChannelDialogsForUser :many
 WITH RECURSIVE
+clock AS MATERIALIZED (
+    SELECT sqlite_now_unix_micros() AS now
+),
 members AS (
     SELECT participant.channel_id, participant.user_id, participant.available_min_id,
            participant.role, participant.banned_until, participant.join_pts,
@@ -16,7 +19,7 @@ members AS (
       ON dialog_ttl_state.channel_id = participant.channel_id
     WHERE participant.user_id = sqlc.arg(user_id)
       AND channel.deleted_at IS NULL
-      AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+      AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT now FROM clock))
       AND (sqlc.arg(exclude_pinned) = 0 OR NOT EXISTS (
           SELECT 1 FROM user_dialog_pins AS pin
           WHERE pin.owner_id = participant.user_id AND pin.peer_type = 3
@@ -76,12 +79,15 @@ summary_counts AS (
 ),
 dialog_ttl_suffix_keys(channel_id, user_id, available_min_id, depth, prefix) AS (
     SELECT members.channel_id, members.user_id, members.available_min_id, 0, 0
-    FROM members WHERE members.available_min_id = 0
+    FROM members
+    WHERE members.available_min_id = 0
+      AND members.summary_version = 1 AND members.summary_ready = 1 AND members.dialog_ttl_ready = 1
     UNION ALL
     SELECT members.channel_id, members.user_id, members.available_min_id, depths.depth,
            ((members.available_min_id >> (64 - depths.depth)) << 1) | 1
     FROM members CROSS JOIN depths
     WHERE members.available_min_id > 0
+      AND members.summary_version = 1 AND members.summary_ready = 1 AND members.dialog_ttl_ready = 1
       AND ((members.available_min_id >> (63 - depths.depth)) & 1) = 0
 ),
 dialog_ttl_root_candidates AS (
@@ -101,7 +107,7 @@ dialog_ttl_roots AS (
         SELECT candidate.*,
                row_number() OVER (PARTITION BY channel_id, user_id ORDER BY depth) AS rank
         FROM dialog_ttl_root_candidates AS candidate
-        WHERE candidate.max_expires_at > sqlite_now_unix_micros()
+        WHERE candidate.max_expires_at > (SELECT now FROM clock)
     )
     WHERE rank = 1
 ),
@@ -117,11 +123,11 @@ dialog_ttl_path(channel_id, user_id, available_min_id, depth, prefix) AS (
                  AND expiry.depth = path.depth + 1
                  AND expiry.prefix = path.prefix * 2 + 1
                ORDER BY expiry.expires_at DESC LIMIT 1
-           ), 0) > sqlite_now_unix_micros() THEN 1 ELSE 0 END
+           ), 0) > (SELECT now FROM clock) THEN 1 ELSE 0 END
     FROM dialog_ttl_path AS path
     WHERE path.depth < 62
 ),
-dialog_ttl_top AS (
+dialog_ttl_path_top AS (
     SELECT path.channel_id, path.user_id, max(post.local_id) AS local_id
     FROM dialog_ttl_path AS path
     JOIN channel_messages AS post
@@ -129,9 +135,29 @@ dialog_ttl_top AS (
      AND post.local_id BETWEEN path.prefix * 2 AND path.prefix * 2 + 1
      AND post.local_id > path.available_min_id
      AND post.deleted = 0
-     AND post.expires_at > sqlite_now_unix_micros()
+     AND post.expires_at > (SELECT now FROM clock)
     WHERE path.depth = 62
     GROUP BY path.channel_id, path.user_id
+),
+dialog_ttl_top AS (
+    SELECT candidate.channel_id, candidate.user_id, max(candidate.local_id) AS local_id
+    FROM (
+        SELECT path_top.channel_id, path_top.user_id, path_top.local_id
+        FROM dialog_ttl_path_top AS path_top
+        UNION ALL
+        SELECT member.channel_id, member.user_id, post.local_id
+        FROM members AS member
+        JOIN channel_messages AS post
+          ON post.channel_id = member.channel_id
+         AND post.local_id = member.available_min_id + 1
+         AND post.deleted = 0
+         AND post.expires_at IS NOT NULL
+         AND post.expires_at > (SELECT now FROM clock)
+        WHERE member.available_min_id > 0
+          AND member.available_min_id % 2 = 0
+          AND member.summary_version = 1 AND member.summary_ready = 1 AND member.dialog_ttl_ready = 1
+    ) AS candidate
+    GROUP BY candidate.channel_id, candidate.user_id
 )
 SELECT c.id AS channel_id,
        c.title,
@@ -189,7 +215,7 @@ LEFT JOIN channel_messages AS top
  AND top.local_id = coalesce(
      (
          SELECT CASE WHEN post.deleted = 0 AND post.local_id > p.available_min_id
-                           AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
+                           AND (post.expires_at IS NULL OR post.expires_at > (SELECT now FROM clock))
                      THEN post.local_id END
          FROM channel_messages AS post
          WHERE post.channel_id = c.id
@@ -203,31 +229,33 @@ LEFT JOIN channel_messages AS top
              WHERE post.channel_id = c.id AND post.deleted = 0
                AND post.local_id > p.available_min_id AND post.expires_at IS NULL
              UNION ALL
-             SELECT CASE WHEN p.dialog_ttl_ready = 1 THEN (
-                 SELECT candidate.local_id
-                 FROM dialog_ttl_top AS candidate
-                 WHERE candidate.channel_id = c.id AND candidate.user_id = p.user_id
-             ) ELSE coalesce(
-                 (
-                     SELECT max(recent.local_id)
-                     FROM (
-                         SELECT post.local_id, post.expires_at
-                         FROM channel_messages AS post INDEXED BY channel_messages_visible_ttl_local_idx
+             SELECT CASE WHEN p.summary_version = 1 AND p.summary_ready = 1 THEN
+                 CASE WHEN p.dialog_ttl_ready = 1 THEN (
+                     SELECT candidate.local_id
+                     FROM dialog_ttl_top AS candidate
+                     WHERE candidate.channel_id = c.id AND candidate.user_id = p.user_id
+                 ) ELSE coalesce(
+                     (
+                         SELECT max(recent.local_id)
+                         FROM (
+                             SELECT post.local_id, post.expires_at
+                             FROM channel_messages AS post INDEXED BY channel_messages_visible_ttl_local_idx
+                             WHERE post.channel_id = c.id AND post.deleted = 0
+                               AND post.local_id > p.available_min_id
+                               AND post.expires_at IS NOT NULL
+                             ORDER BY post.local_id DESC LIMIT 32
+                         ) AS recent
+                         WHERE recent.expires_at > (SELECT now FROM clock)
+                     ),
+                     (
+                         SELECT max(post.local_id)
+                         FROM channel_messages AS post INDEXED BY channel_messages_visible_expiry_idx
                          WHERE post.channel_id = c.id AND post.deleted = 0
                            AND post.local_id > p.available_min_id
-                           AND post.expires_at IS NOT NULL
-                         ORDER BY post.local_id DESC LIMIT 32
-                     ) AS recent
-                     WHERE recent.expires_at > sqlite_now_unix_micros()
-                 ),
-                 (
-                     SELECT max(post.local_id)
-                     FROM channel_messages AS post INDEXED BY channel_messages_visible_expiry_idx
-                     WHERE post.channel_id = c.id AND post.deleted = 0
-                       AND post.local_id > p.available_min_id
-                       AND post.expires_at > sqlite_now_unix_micros()
-                 )
-             ) END AS local_id
+                           AND post.expires_at > (SELECT now FROM clock)
+                     )
+                 ) END
+             END AS local_id
          ) AS candidate
      )
  )

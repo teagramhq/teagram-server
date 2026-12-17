@@ -96,7 +96,11 @@ func channelSummaryQuerySteps(t *testing.T, store *DB, sqlText string, values ma
 		if rowCount == 0 {
 			return errors.New("summary query returned no rows")
 		}
-		if isChannelDialogs {
+		assertTop, ok := values["assert_top"].(bool)
+		if !ok {
+			assertTop = true
+		}
+		if isChannelDialogs && assertTop {
 			wantTopLocalID, ok := values["top_local_id"].(int64)
 			if !ok {
 				return errors.New("channel dialog top local ID expectation is missing")
@@ -105,7 +109,7 @@ func channelSummaryQuerySteps(t *testing.T, store *DB, sqlText string, values ma
 				return fmt.Errorf("channel dialog top local ID = %d, want %d", topLocalID, wantTopLocalID)
 			}
 		}
-		if isPeerChannelDialogs {
+		if isPeerChannelDialogs && assertTop {
 			wantTopLocalID, ok := values["top_local_id"].(int64)
 			if !ok {
 				return errors.New("peer channel dialog top local ID expectation is missing")
@@ -121,6 +125,74 @@ func channelSummaryQuerySteps(t *testing.T, store *DB, sqlText string, values ma
 		t.Fatalf("measure channel summary query: %v", err)
 	}
 	return steps
+}
+
+func channelSummaryQueryClockCalls(t *testing.T, store *DB, sqlText string, values map[string]any) int {
+	t.Helper()
+	var args []any
+	sqlText = channelSummaryCostArgPattern.ReplaceAllStringFunc(sqlText, func(arg string) string {
+		name := channelSummaryCostArgPattern.FindStringSubmatch(arg)[1]
+		args = append(args, values[name])
+		return "?"
+	})
+	conn, err := store.reader.Conn(t.Context())
+	if err != nil {
+		t.Fatalf("open reader connection: %v", err)
+	}
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("close reader connection: %v", err)
+		}
+	}()
+	clockCalls := 0
+	err = conn.Raw(func(dc any) error {
+		driverConn, ok := dc.(driver.Conn)
+		if !ok {
+			return fmt.Errorf("driver connection has type %T, want driver.Conn", dc)
+		}
+		raw := driverConn.Raw()
+		if err := raw.CreateFunction("sqlite_now_unix_micros", 0, sqlite3.INNOCUOUS, func(ctx sqlite3.Context, _ ...sqlite3.Value) {
+			clockCalls++
+			ctx.ResultInt64(4102444799999999)
+		}); err != nil {
+			return fmt.Errorf("replace SQLite clock for test: %w", err)
+		}
+		stmt, _, err := raw.Prepare(sqlText)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := stmt.Close(); err != nil {
+				t.Errorf("close statement: %v", err)
+			}
+		}()
+		for i, arg := range args {
+			var bindErr error
+			switch value := arg.(type) {
+			case int:
+				bindErr = stmt.BindInt64(i+1, int64(value))
+			case int64:
+				bindErr = stmt.BindInt64(i+1, value)
+			case string:
+				bindErr = stmt.BindText(i+1, value)
+			default:
+				return fmt.Errorf("unsupported argument %T", arg)
+			}
+			if bindErr != nil {
+				return bindErr
+			}
+		}
+		for stmt.Step() {
+		}
+		if err := stmt.Err(); err != nil {
+			return fmt.Errorf("step summary query: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("count statement clock calls: %v", err)
+	}
+	return clockCalls
 }
 
 func disableChannelMessageFixtureMaintenance(t *testing.T, store *DB) {
@@ -476,15 +548,17 @@ func measureTTLDialogCosts(t *testing.T) {
 		}
 	})
 	for _, statement := range []string{
-		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot'), (4, 'bot'), (5, 'bot'), (6, 'bot')`,
+		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot'), (4, 'bot'), (5, 'bot'), (6, 'bot'), (7, 'bot'), (8, 'bot')`,
 		`INSERT INTO channels (id, title, creator_id, ttl_period) VALUES
 			(1, 'small live TTL history', 1, 86400), (2, 'large live TTL history', 1, 86400),
 			(3, 'small expired TTL suffix', 1, 86400), (4, 'large expired TTL suffix', 1, 86400),
 			(5, 'small live TTL history behind expired suffix', 1, 86400),
-			(6, 'large live TTL history behind expired suffix', 1, 86400)`,
-		`INSERT INTO channel_state (channel_id) VALUES (1), (2), (3), (4), (5), (6)`,
-		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)`,
-		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id IN (1, 2, 3, 4, 5, 6)`,
+			(6, 'large live TTL history behind expired suffix', 1, 86400),
+			(7, 'small unready TTL history behind expired suffix', 1, 86400),
+			(8, 'large unready TTL history behind expired suffix', 1, 86400)`,
+		`INSERT INTO channel_state (channel_id) VALUES (1), (2), (3), (4), (5), (6), (7), (8)`,
+		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8)`,
+		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id BETWEEN 1 AND 8`,
 	} {
 		if _, err := store.ExecContext(ctx, statement); err != nil {
 			t.Fatalf("seed SQLite TTL cost fixture: %v", err)
@@ -500,18 +574,23 @@ func measureTTLDialogCosts(t *testing.T) {
 		userID      int64
 		liveRows    int64
 		expiredRows int64
+		wantTop     int64
 	}
 	histories := []history{
 		// Keep the newest row expired, with live TTL rows below it.
-		{channelID: 1, userID: 1, liveRows: 100, expiredRows: 1},
-		{channelID: 2, userID: 2, liveRows: 10_000, expiredRows: 1},
+		{channelID: 1, userID: 1, liveRows: 100, expiredRows: 1, wantTop: 100},
+		{channelID: 2, userID: 2, liveRows: 10_000, expiredRows: 1, wantTop: 10_000},
 		// Keep one live TTL candidate below a long suffix of expired posts.
-		{channelID: 3, userID: 3, liveRows: 1, expiredRows: 100},
-		{channelID: 4, userID: 4, liveRows: 1, expiredRows: 10_000},
+		{channelID: 3, userID: 3, liveRows: 1, expiredRows: 100, wantTop: 1},
+		{channelID: 4, userID: 4, liveRows: 1, expiredRows: 10_000, wantTop: 1},
 		// Keep many live TTL candidates below an expired suffix longer than the
 		// local-ID probe window; the live-row fallback must not scan them all.
-		{channelID: 5, userID: 5, liveRows: 100, expiredRows: 100},
-		{channelID: 6, userID: 6, liveRows: 10_000, expiredRows: 100},
+		{channelID: 5, userID: 5, liveRows: 100, expiredRows: 100, wantTop: 100},
+		{channelID: 6, userID: 6, liveRows: 10_000, expiredRows: 100, wantTop: 10_000},
+		// When unread summaries are unavailable, dialog reads will be refused;
+		// they must skip this history-sized TTL preview fallback altogether.
+		{channelID: 7, userID: 7, liveRows: 100, expiredRows: 32},
+		{channelID: 8, userID: 8, liveRows: 10_000, expiredRows: 32},
 	}
 	for _, history := range histories {
 		if history.liveRows > 0 {
@@ -605,6 +684,12 @@ func measureTTLDialogCosts(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("build TTL dialog expiry prefixes for cost fixtures: %v", err)
 	}
+	if _, err := store.ExecContext(ctx, `DROP TRIGGER channel_post_summary_rebuild_after_ready`); err != nil {
+		t.Fatalf("disable summary rebuild in TTL cost fixture: %v", err)
+	}
+	if _, err := store.ExecContext(ctx, `UPDATE channel_post_summary_state SET ready = 1 WHERE channel_id BETWEEN 1 AND 6`); err != nil {
+		t.Fatalf("mark ready TTL dialog summaries ready: %v", err)
+	}
 	if _, err := store.ExecContext(ctx, `UPDATE channel_post_dialog_ttl_state SET ready = 1 WHERE channel_id BETWEEN 1 AND 6`); err != nil {
 		t.Fatalf("mark TTL dialog expiry prefixes ready: %v", err)
 	}
@@ -623,7 +708,8 @@ func measureTTLDialogCosts(t *testing.T) {
 			"exclude_pinned": int64(0),
 			"owner_id":       history.userID,
 			"user_id":        history.userID,
-			"top_local_id":   history.liveRows,
+			"top_local_id":   history.wantTop,
+			"assert_top":     history.channelID < 7,
 		}
 		return map[string]int{
 			"ChannelDialogsForUser":      channelSummaryQuerySteps(t, store, channelDialogsForUserSummarySQL, values),
@@ -646,6 +732,33 @@ func measureTTLDialogCosts(t *testing.T) {
 			if largeSteps[query] > smallSteps[query]+500 {
 				t.Errorf("%s cost grew with %s: 100 rows used %d VM steps, 10,000 rows used %d", query, scenario.name, smallSteps[query], largeSteps[query])
 			}
+		}
+	}
+
+	smallUnreadySteps := measure(histories[6])
+	largeUnreadySteps := measure(histories[7])
+	for _, query := range []string{"ChannelDialogsForUser", "PeerChannelDialogsForOwner"} {
+		smallSteps := smallUnreadySteps[query]
+		largeSteps := largeUnreadySteps[query]
+		t.Logf("%s with unready summaries and 32 expired TTL rows: 100 used %d VM steps; 10,000 used %d", query, smallSteps, largeSteps)
+		if largeSteps > smallSteps+500 {
+			t.Errorf("%s unready preview cost grew with live TTL history: 100 rows used %d VM steps, 10,000 rows used %d", query, smallSteps, largeSteps)
+		}
+	}
+	clockValues := map[string]any{
+		"channel_id":     int64(1),
+		"channel_ids":    "[1]",
+		"exclude_pinned": int64(0),
+		"owner_id":       int64(1),
+		"user_id":        int64(1),
+		"top_local_id":   int64(100),
+	}
+	for name, query := range map[string]string{
+		"ChannelDialogsForUser":      channelDialogsForUserSummarySQL,
+		"PeerChannelDialogsForOwner": peerChannelDialogsForOwnerSummarySQL,
+	} {
+		if calls := channelSummaryQueryClockCalls(t, store, query, clockValues); calls != 1 {
+			t.Errorf("%s evaluated the SQLite statement clock %d times, want exactly once", name, calls)
 		}
 	}
 }

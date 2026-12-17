@@ -73,8 +73,8 @@ func TestChannelPostSummaryQueriesMatchPostgres(t *testing.T) {
 		}
 	})
 
-	setChannelPostSummaryIDSource(postgres, []int64{3_000_000_002, 3_000_000_002, 3_000_000_001})
-	setChannelPostSummaryIDSource(sqliteStore, []int64{3_000_000_002, 3_000_000_002, 3_000_000_001})
+	setChannelPostSummaryIDSource(postgres, []int64{3_000_000_002, 3_000_000_002, 3_000_000_001, 3_000_000_003})
+	setChannelPostSummaryIDSource(sqliteStore, []int64{3_000_000_002, 3_000_000_002, 3_000_000_001, 3_000_000_003})
 	postgresFixture := seedChannelPostSummaryParity(t, ctx, postgres, "+15551250351")
 	sqliteFixture := seedChannelPostSummaryParity(t, ctx, sqliteStore, "+15551250351")
 
@@ -252,6 +252,75 @@ func TestChannelPostSummaryQueriesMatchPostgres(t *testing.T) {
 		}); !errors.Is(err, pgx.ErrNoRows) {
 			t.Errorf("%s history count for banned viewer = %v, want pgx.ErrNoRows", name, err)
 		}
+	}
+	for _, fixture := range []struct {
+		name string
+		data channelPostSummaryFixture
+	}{
+		{name: "Postgres", data: postgresFixture},
+		{name: "SQLite", data: sqliteFixture},
+	} {
+		assertChannelDialogTTLSuccessorAfterEvenFloor(t, ctx, fixture.name, fixture.data.store, fixture.data.ownerID)
+	}
+}
+
+func assertChannelDialogTTLSuccessorAfterEvenFloor(t *testing.T, ctx context.Context, dialect string, s *Store, ownerID int64) {
+	t.Helper()
+	channel, err := s.CreateChannel(ctx, ownerID, "TTL even floor "+dialect, "", true)
+	if err != nil {
+		t.Fatalf("create %s even-floor TTL channel: %v", dialect, err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE channels SET ttl_period = 86400 WHERE id = $1`, channel.ID); err != nil {
+		t.Fatalf("enable %s channel TTL: %v", dialect, err)
+	}
+	post := func(text string, randomID int64) ChannelMessage {
+		t.Helper()
+		message, _, _, err := s.PostChannelMessage(ctx, channel.ID, ownerID, text, randomID, nil, 0)
+		if err != nil {
+			t.Fatalf("post %s %q: %v", dialect, text, err)
+		}
+		return message
+	}
+	post("post at history floor", 84001)
+	live := post("live TTL post after floor", 84002)
+	deleted := post("newer deleted post", 84003)
+	if live.LocalID != 3 || deleted.LocalID != 4 {
+		t.Fatalf("%s post IDs = %d and %d, want 3 and 4", dialect, live.LocalID, deleted.LocalID)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE channel_messages SET deleted = true WHERE channel_id = $1 AND local_id = $2`, channel.ID, deleted.LocalID); err != nil {
+		t.Fatalf("delete newest %s post: %v", dialect, err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE channel_participants SET available_min_id = 2 WHERE channel_id = $1 AND user_id = $2`, channel.ID, ownerID); err != nil {
+		t.Fatalf("set %s even history floor: %v", dialect, err)
+	}
+
+	dialogs, err := s.ChannelDialogsForUser(ctx, ownerID)
+	if err != nil {
+		t.Fatalf("read %s channel dialogs: %v", dialect, err)
+	}
+	var foundChannel bool
+	for _, dialog := range dialogs {
+		if dialog.Channel.ID != channel.ID {
+			continue
+		}
+		foundChannel = true
+		if dialog.Top == nil || dialog.Top.LocalID != live.LocalID {
+			t.Fatalf("%s channel dialog top = %+v, want live TTL post %d", dialect, dialog.Top, live.LocalID)
+		}
+	}
+	if !foundChannel {
+		t.Fatalf("%s channel dialog %d missing", dialect, channel.ID)
+	}
+
+	peerDialogs, err := s.q.PeerChannelDialogsForOwner(ctx, db.PeerChannelDialogsForOwnerParams{
+		OwnerID:    ownerID,
+		ChannelIds: []int64{channel.ID},
+	})
+	if err != nil {
+		t.Fatalf("read %s peer channel dialogs: %v", dialect, err)
+	}
+	if len(peerDialogs) != 1 || peerDialogs[0].TopLocalID != live.LocalID {
+		t.Fatalf("%s peer dialog top = %+v, want live TTL post %d", dialect, peerDialogs, live.LocalID)
 	}
 }
 

@@ -621,7 +621,6 @@ func TestChannelPostSummaryReadinessDistinguishesEmptyMissingAndWrongVersion(t *
 }
 
 func TestExplicitUnreadSurfacesFailWhenSummariesAreNotReady(t *testing.T) {
-	pgtest.SkipSQLiteParity(t)
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

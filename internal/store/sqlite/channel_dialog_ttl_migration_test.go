@@ -36,7 +36,7 @@ func TestChannelDialogTTLIndexMigrationRebuildKeepsPreviewAndUnread(t *testing.T
 	for _, statement := range []string{
 		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot')`,
 		`INSERT INTO channels (id, title, creator_id) VALUES (1, 'TTL migration', 2)`,
-		`INSERT INTO channel_state (channel_id, next_local_id) VALUES (1, 3)`,
+		`INSERT INTO channel_state (channel_id, next_local_id) VALUES (1, 4)`,
 		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1), (1, 2)`,
 	} {
 		if _, err := beforeSummaryMigrations.ExecContext(ctx, statement); err != nil {
@@ -44,13 +44,32 @@ func TestChannelDialogTTLIndexMigrationRebuildKeepsPreviewAndUnread(t *testing.T
 			t.Fatalf("seed pre-summary channel fixture: %v", err)
 		}
 	}
+	expiresAt := time.Now().Add(time.Hour).UTC()
 	if _, err := beforeSummaryMigrations.ExecContext(ctx, `
-		INSERT INTO channel_messages(channel_id, local_id, from_id, message, expires_at)
-		VALUES (1, 1, 2, 'visible without TTL', NULL),
-		       (1, 2, 2, 'newest visible TTL post', ?1)
-	`, time.Now().Add(time.Hour).UnixMicro()); err != nil {
+		INSERT INTO channel_messages(channel_id, local_id, from_id, message, deleted, expires_at)
+		VALUES (1, 1, 2, 'visible without TTL', 0, NULL),
+		       (1, 2, 2, 'newest visible TTL post', 0, ?1),
+		       (1, 3, 2, 'newer deleted post', 1, ?1)
+	`, expiresAt.UnixMicro()); err != nil {
 		closeFixtureDB(beforeSummaryMigrations)
 		t.Fatalf("seed pre-summary visible and TTL posts: %v", err)
+	}
+	if _, err := beforeSummaryMigrations.ExecContext(ctx, `
+		UPDATE channel_messages SET expires_at = ?1 WHERE channel_id = 1 AND local_id = 2
+	`, expiresAt.UnixMicro()); err != nil {
+		closeFixtureDB(beforeSummaryMigrations)
+		t.Fatalf("set TTL expiry after insert trigger: %v", err)
+	}
+	var storedExpiry int64
+	if err := beforeSummaryMigrations.QueryRowContext(ctx, `
+		SELECT expires_at FROM channel_messages WHERE channel_id = 1 AND local_id = 2
+	`).Scan(&storedExpiry); err != nil {
+		closeFixtureDB(beforeSummaryMigrations)
+		t.Fatalf("read seeded TTL expiry: %v", err)
+	}
+	if storedExpiry != expiresAt.UnixMicro() {
+		closeFixtureDB(beforeSummaryMigrations)
+		t.Fatalf("post 2 expiry = %d, want %d", storedExpiry, expiresAt.UnixMicro())
 	}
 	if err := beforeSummaryMigrations.Close(); err != nil {
 		t.Fatalf("close pre-summary database: %v", err)
