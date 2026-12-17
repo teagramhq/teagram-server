@@ -12156,14 +12156,14 @@ func (q *sqliteQuerier) SweepExpiredAdminSessions(ctx context.Context) (int64, e
 	return convertedResult, nil
 }
 
-func (q *sqliteQuerier) SweepExpiredAuthorizationBatch(ctx context.Context, arg db.SweepExpiredAuthorizationBatchParams) ([]db.SweepExpiredAuthorizationBatchRow, error) {
-	sqliteArg0, err := sqliteConvert[dbsqlite.SweepExpiredAuthorizationBatchParams](arg)
+func (q *sqliteQuerier) SweepExpiredAuthorizationBatch(ctx context.Context, batch int32) ([]db.SweepExpiredAuthorizationBatchRow, error) {
+	sqliteArg0, err := sqliteConvert[int32](batch)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero []db.SweepExpiredAuthorizationBatchRow
 		return zero, err
 	}
-	sqliteResult, err := q.queries.SweepExpiredAuthorizationBatch(ctx, sqliteArg0)
+	sqliteResult, err := q.queries.SweepExpiredAuthorizationBatch(ctx, sqliteArg0, nil)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero []db.SweepExpiredAuthorizationBatchRow
@@ -14075,7 +14075,12 @@ func sqliteConvertValue(source reflect.Value, target reflect.Type) (reflect.Valu
 			sourceField := source.FieldByName(field.Name)
 			if !sourceField.IsValid() {
 				if i >= source.NumField() {
-					return reflect.Value{}, fmt.Errorf("SQLite adapter source %s is missing field %s", source.Type(), field.Name)
+					switch field.Name {
+					case "TestStatementAtUnixMicros", "TestTransactionAtUnixMicros", "TestClockUnixMicros":
+						continue
+					default:
+						return reflect.Value{}, fmt.Errorf("SQLite adapter source %s is missing field %s", source.Type(), field.Name)
+					}
 				}
 				// sqlc may name a SQLite expression ColumnN even when the shared
 				// Postgres query gives that output an explicit alias. Both generators

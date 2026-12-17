@@ -681,6 +681,102 @@ func (q *Queries) DeleteAuthKey(ctx context.Context, id int64) error { return ni
 	}
 }
 
+func TestSQLiteOnlyRetentionClocksFollowPostgresQueryArguments(t *testing.T) {
+	dbDir := t.TempDir()
+	generated := `package db
+import "context"
+type InsertSavedGIFParams struct { OwnerID int64; ID int64; AccessHash int64 }
+type InsertMessageDeleteNoChangeReceiptParams struct { OwnerID int64; AuthKeyID []byte; SessionID int64; MsgID int64; Method string; IDSpace string; Revoke bool; TargetIds []int32; Pts int32; PtsCount int32; ReceiptKey []byte; RetainUntil int64 }
+type SweepNeverBoundAuthKeyBatchParams struct { IdleWindowMicros int64; MaxAgeMicros int64; PendingLifetimeMicros int64; Batch int32 }
+type ConfirmErasureFlushPositionParams struct { Epoch int64; StreamID []byte; Seq int64; Generation int64; Checksum []byte; ArrivalSeq int64; ProofKind string; OperationKey []byte }
+type Queries struct{}
+func (q *Queries) InsertSavedGIF(ctx context.Context, arg InsertSavedGIFParams) error { return nil }
+func (q *Queries) InsertMessageDeleteNoChangeReceipt(ctx context.Context, arg InsertMessageDeleteNoChangeReceiptParams) error { return nil }
+func (q *Queries) SweepExpiredAuthorizationBatch(ctx context.Context, batch int32) error { return nil }
+func (q *Queries) SweepNeverBoundAuthKeyBatch(ctx context.Context, arg SweepNeverBoundAuthKeyBatchParams) error { return nil }
+func (q *Queries) ConfirmErasureFlushPosition(ctx context.Context, arg ConfirmErasureFlushPositionParams) error { return nil }
+`
+	if err := os.WriteFile(filepath.Join(dbDir, "queries.sql.go"), []byte(generated), 0o600); err != nil {
+		t.Fatalf("write generated query fixture: %v", err)
+	}
+	positions, err := loadPositionalNames(dbDir)
+	if err != nil {
+		t.Fatalf("load PostgreSQL positional names: %v", err)
+	}
+	want := map[string]map[int]string{
+		"InsertSavedGIF":                     {1: "owner_id", 2: "id", 3: "access_hash", 4: "test_statement_at_unix_micros", 5: "test_transaction_at_unix_micros"},
+		"InsertMessageDeleteNoChangeReceipt": {1: "owner_id", 2: "auth_key_id", 3: "session_id", 4: "msg_id", 5: "method", 6: "id_space", 7: "revoke", 8: "target_ids", 9: "pts", 10: "pts_count", 11: "receipt_key", 12: "retain_until", 13: "test_statement_at_unix_micros"},
+		"SweepExpiredAuthorizationBatch":     {1: "batch", 2: "test_transaction_at_unix_micros"},
+		"SweepNeverBoundAuthKeyBatch":        {1: "idle_window_micros", 2: "max_age_micros", 3: "pending_lifetime_micros", 4: "batch", 5: "test_clock_unix_micros"},
+		"ConfirmErasureFlushPosition":        {1: "epoch", 2: "stream_id", 3: "seq", 4: "generation", 5: "checksum", 6: "arrival_seq", 7: "proof_kind", 8: "operation_key", 9: "test_transaction_at_unix_micros"},
+	}
+	if !reflect.DeepEqual(positions, want) {
+		t.Fatalf("positional names = %#v, want %#v", positions, want)
+	}
+}
+
+func TestAdaptPostgresQueryAddsSQLiteOnlyClockFieldAndBinding(t *testing.T) {
+	generated := []byte(`package db
+import "context"
+const insertSavedGIF = "-- name: InsertSavedGIF :execrows\nINSERT INTO saved_gifs (owner_id) VALUES ($1)"
+const sweepExpiredAuthorizationBatch = "-- name: SweepExpiredAuthorizationBatch :many\nSELECT $1::integer"
+type InsertSavedGIFParams struct { OwnerID int64 }
+type Queries struct { db DBTX }
+func (q *Queries) InsertSavedGIF(ctx context.Context, arg InsertSavedGIFParams) (int64, error) {
+    result, err := q.db.Exec(ctx, insertSavedGIF, arg.OwnerID)
+    if err != nil { return 0, err }
+    return result.RowsAffected(), nil
+}
+func (q *Queries) SweepExpiredAuthorizationBatch(ctx context.Context, batch int32) ([]int64, error) {
+    rows, err := q.db.Query(ctx, sweepExpiredAuthorizationBatch, batch)
+    if err != nil { return nil, err }
+    defer rows.Close()
+    return nil, nil
+}
+`)
+	queries := map[string]namedQuery{
+		"InsertSavedGIF":                 {name: "InsertSavedGIF", text: "-- name: InsertSavedGIF :execrows\nSELECT sqlc.narg(test_statement_at_unix_micros), sqlc.arg(owner_id), sqlc.narg(test_transaction_at_unix_micros)"},
+		"SweepExpiredAuthorizationBatch": {name: "SweepExpiredAuthorizationBatch", text: "-- name: SweepExpiredAuthorizationBatch :many\nSELECT sqlc.narg(test_transaction_at_unix_micros), sqlc.arg(batch)"},
+	}
+	positions := map[string]map[int]string{
+		"InsertSavedGIF":                 {1: "owner_id", 2: "test_statement_at_unix_micros", 3: "test_transaction_at_unix_micros"},
+		"SweepExpiredAuthorizationBatch": {1: "batch", 2: "test_transaction_at_unix_micros"},
+	}
+	got, _, _, err := adaptPostgresQueryFile("saved_gifs.sql.go", generated, queries, nil, positions)
+	if err != nil {
+		t.Fatalf("adapt PostgreSQL query for SQLite: %v", err)
+	}
+	for _, want := range []string{
+		"TestStatementAtUnixMicros",
+		"arg.OwnerID, arg.TestStatementAtUnixMicros, arg.TestTransactionAtUnixMicros",
+		"testTransactionAtUnixMicros *int64",
+		"batch, testTransactionAtUnixMicros",
+		"SELECT ?2, ?1",
+	} {
+		if !strings.Contains(string(got), want) {
+			t.Errorf("adapted SQLite query does not contain %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestSQLiteAdapterDefaultsStandaloneTestClockArgumentsToNil(t *testing.T) {
+	interfaces := `package store
+import "context"
+type Querier interface {
+    SweepExpiredAuthorizationBatch(ctx context.Context, batch int32) ([]int64, error)
+}`
+	sqliteMethods := map[string]sqliteQueryMethod{
+		"SweepExpiredAuthorizationBatch": {params: []string{"int32", "*int64"}, results: []string{"[]int64"}},
+	}
+	got, err := renderAdapter([]byte(interfaces), nil, sqliteMethods)
+	if err != nil {
+		t.Fatalf("render SQLite adapter: %v", err)
+	}
+	if !strings.Contains(got, "q.queries.SweepExpiredAuthorizationBatch(ctx, sqliteArg0, nil)") {
+		t.Fatalf("generated adapter does not supply a nil SQLite test clock:\n%s", got)
+	}
+}
+
 func TestWritePendingIsSortedAndNamesTheConstruct(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "PENDING")
 	if err := writePending(path, map[string]string{"Second": "LATERAL", "First": "ANY(array)"}); err != nil {

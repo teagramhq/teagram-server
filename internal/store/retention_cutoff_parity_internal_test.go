@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +14,30 @@ import (
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
+
+func TestPostgresRetentionQueriesDoNotAcceptTestClocks(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{
+		"queries/auth_keys.sql",
+		"queries/erasure_flush.sql",
+		"queries/message_delete_receipts.sql",
+		"queries/saved_gifs.sql",
+	} {
+		source, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read PostgreSQL query source %s: %v", path, err)
+		}
+		for _, clockArgument := range []string{
+			"test_statement_at_unix_micros",
+			"test_transaction_at_unix_micros",
+			"test_clock_unix_micros",
+		} {
+			if strings.Contains(string(source), clockArgument) {
+				t.Errorf("PostgreSQL query source %s contains SQLite-only clock argument %s", path, clockArgument)
+			}
+		}
+	}
+}
 
 func openRetentionCutoffTestStore(t *testing.T) *Store {
 	t.Helper()
@@ -83,8 +109,6 @@ func retentionCutoffTimestamp(s *Store, at time.Time) any {
 
 func insertSavedGIFAtForTest(ctx context.Context, q Querier, arg db.InsertSavedGIFParams, at time.Time) (int64, error) {
 	micros := at.UnixMicro()
-	arg.TestStatementAtUnixMicros = &micros
-	arg.TestTransactionAtUnixMicros = &micros
 	if sqliteQuerier, ok := q.(*sqliteRetentionQuerier); ok {
 		return sqliteQuerier.insertSavedGIFAt(ctx, arg, &micros)
 	}
@@ -93,11 +117,10 @@ func insertSavedGIFAtForTest(ctx context.Context, q Querier, arg db.InsertSavedG
 
 func sweepExpiredAuthorizationBatchAtForTest(ctx context.Context, q Querier, batch int32, at time.Time) ([]db.SweepExpiredAuthorizationBatchRow, error) {
 	micros := at.UnixMicro()
-	arg := db.SweepExpiredAuthorizationBatchParams{Batch: batch, TestTransactionAtUnixMicros: &micros}
 	if sqliteQuerier, ok := q.(*sqliteRetentionQuerier); ok {
-		return sqliteQuerier.sweepExpiredAuthorizationBatchAt(ctx, arg, &micros)
+		return sqliteQuerier.sweepExpiredAuthorizationBatchAt(ctx, batch, &micros)
 	}
-	return q.SweepExpiredAuthorizationBatch(ctx, arg)
+	return q.SweepExpiredAuthorizationBatch(ctx, batch)
 }
 
 func sweepNeverBoundAuthKeyBatchAtForTest(ctx context.Context, q Querier, arg db.SweepNeverBoundAuthKeyBatchParams, at time.Time) (int64, error) {
@@ -548,7 +571,7 @@ func TestSweepExpiredAuthorizationBatchUsesTransactionStartClockInBothDialects(t
 	// Keep the transaction open long enough that a statement clock crosses the
 	// strict TTL boundary while the transaction clock remains at equality.
 	time.Sleep(100 * time.Millisecond)
-	revoked, err := s.queriesForDBTX(tx).SweepExpiredAuthorizationBatch(ctx, db.SweepExpiredAuthorizationBatchParams{Batch: 10})
+	revoked, err := s.queriesForDBTX(tx).SweepExpiredAuthorizationBatch(ctx, 10)
 	if err != nil {
 		t.Fatalf("sweep expired authorizations: %v", err)
 	}

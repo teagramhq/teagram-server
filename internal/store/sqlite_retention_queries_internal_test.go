@@ -104,9 +104,7 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 						noChange.LocalCompletedAt, noChange.RetainUntil, clockMicros)
 				}
 
-				expired, err := q.SweepExpiredAuthorizationBatch(ctx, dbsqlite.SweepExpiredAuthorizationBatchParams{
-					Batch: 1, TestTransactionAtUnixMicros: &clockMicros,
-				})
+				expired, err := q.SweepExpiredAuthorizationBatch(ctx, 1, &clockMicros)
 				if err != nil || len(expired) != 0 {
 					t.Fatalf("direct generated expired authorization sweep = %d rows, err %v", len(expired), err)
 				}
@@ -265,7 +263,7 @@ func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
 			name: "SweepExpiredAuthorizationBatch",
 			run: func(t *testing.T) {
 				t.Helper()
-				rows, err := s.q.SweepExpiredAuthorizationBatch(ctx, db.SweepExpiredAuthorizationBatchParams{Batch: 1})
+				rows, err := s.q.SweepExpiredAuthorizationBatch(ctx, 1)
 				if err != nil || len(rows) != 0 {
 					t.Fatalf("sweep expired authorizations = %d rows, err %v; want 0", len(rows), err)
 				}
@@ -382,7 +380,7 @@ func TestSQLiteDBTXInTransactionOnlyAcceptsWriteTransactions(t *testing.T) {
 	if sqliteDBTXInTransaction(reader) {
 		t.Fatal("read-only transaction was classified as a writer")
 	}
-	if _, err := s.queriesForDBTX(reader).SweepExpiredAuthorizationBatch(ctx, db.SweepExpiredAuthorizationBatchParams{Batch: 1}); err == nil {
+	if _, err := s.queriesForDBTX(reader).SweepExpiredAuthorizationBatch(ctx, 1); err == nil {
 		t.Fatal("write query on read-only transaction succeeded")
 	}
 	if err := reader.Rollback(ctx); err != nil {
@@ -586,7 +584,7 @@ func TestSQLiteAuthorizationSweepsUseStrictCutoffsAndPendingExpiry(t *testing.T)
 	if !ok {
 		t.Fatalf("SQLite retention querier has type %T", s.q)
 	}
-	revoked, err := queries.sweepExpiredAuthorizationBatchAt(ctx, db.SweepExpiredAuthorizationBatchParams{Batch: 10}, &at)
+	revoked, err := queries.sweepExpiredAuthorizationBatchAt(ctx, 10, &at)
 	if err != nil {
 		t.Fatalf("sweep expired authorizations: %v", err)
 	}

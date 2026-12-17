@@ -119,12 +119,12 @@ func (q *sqliteRetentionQuerier) insertSavedGIFAt(ctx context.Context, arg db.In
 		if !ok {
 			return errors.New("SQLite retention query requires a transaction start clock")
 		}
-		arg.TestStatementAtUnixMicros = at
-		arg.TestTransactionAtUnixMicros = &transactionMicros
 		sqliteArg, err := sqliteConvert[dbsqlite.InsertSavedGIFParams](arg)
 		if err != nil {
 			return err
 		}
+		sqliteArg.TestStatementAtUnixMicros = at
+		sqliteArg.TestTransactionAtUnixMicros = &transactionMicros
 		changed, err = queries.InsertSavedGIF(ctx, sqliteArg)
 		if err != nil {
 			return err
@@ -151,11 +151,11 @@ func (q *sqliteRetentionQuerier) insertMessageDeleteNoChangeReceiptAt(
 ) (db.MessageDeleteReceipt, error) {
 	var result db.MessageDeleteReceipt
 	err := q.withWriteTx(ctx, func(ctx context.Context, _ DBTX, queries *dbsqlite.Queries) error {
-		arg.TestStatementAtUnixMicros = at
 		sqliteArg, err := sqliteConvert[dbsqlite.InsertMessageDeleteNoChangeReceiptParams](arg)
 		if err != nil {
 			return err
 		}
+		sqliteArg.TestStatementAtUnixMicros = at
 		stored, err := queries.InsertMessageDeleteNoChangeReceipt(ctx, sqliteArg)
 		if err != nil {
 			return err
@@ -172,14 +172,14 @@ func (q *sqliteRetentionQuerier) insertMessageDeleteNoChangeReceiptAt(
 
 func (q *sqliteRetentionQuerier) SweepExpiredAuthorizationBatch(
 	ctx context.Context,
-	arg db.SweepExpiredAuthorizationBatchParams,
+	batch int32,
 ) ([]db.SweepExpiredAuthorizationBatchRow, error) {
-	return q.sweepExpiredAuthorizationBatchAt(ctx, arg, nil)
+	return q.sweepExpiredAuthorizationBatchAt(ctx, batch, nil)
 }
 
 func (q *sqliteRetentionQuerier) sweepExpiredAuthorizationBatchAt(
 	ctx context.Context,
-	arg db.SweepExpiredAuthorizationBatchParams,
+	batch int32,
 	at *int64,
 ) ([]db.SweepExpiredAuthorizationBatchRow, error) {
 	var result []db.SweepExpiredAuthorizationBatchRow
@@ -192,9 +192,7 @@ func (q *sqliteRetentionQuerier) sweepExpiredAuthorizationBatchAt(
 		if !ok {
 			return errors.New("SQLite retention query requires a transaction start clock")
 		}
-		stored, err := queries.SweepExpiredAuthorizationBatch(ctx, dbsqlite.SweepExpiredAuthorizationBatchParams{
-			Batch: arg.Batch, TestTransactionAtUnixMicros: &transactionMicros,
-		})
+		stored, err := queries.SweepExpiredAuthorizationBatch(ctx, batch, &transactionMicros)
 		if err != nil {
 			return err
 		}
@@ -218,11 +216,11 @@ func (q *sqliteRetentionQuerier) sweepNeverBoundAuthKeyBatchAt(
 ) (int64, error) {
 	var changed int64
 	err := q.withWriteTx(ctx, func(ctx context.Context, _ DBTX, queries *dbsqlite.Queries) error {
-		arg.TestClockUnixMicros = at
 		sqliteArg, err := sqliteConvert[dbsqlite.SweepNeverBoundAuthKeyBatchParams](arg)
 		if err != nil {
 			return err
 		}
+		sqliteArg.TestClockUnixMicros = at
 		changed, err = queries.SweepNeverBoundAuthKeyBatch(ctx, sqliteArg)
 		if err != nil {
 			return err

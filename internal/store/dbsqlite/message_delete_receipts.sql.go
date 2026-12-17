@@ -131,11 +131,13 @@ type InsertMessageDeleteNoChangeReceiptParams struct {
 	PtsCount                  int32
 	ReceiptKey                []byte
 	RetainUntil               pgtype.Timestamptz
-	TestStatementAtUnixMicros *int64
+	TestStatementAtUnixMicros *
+
+	// Local completion is assigned once by the database in the inserting statement.
+	// A supplied later inventory deadline is retained; NULL uses the 97-day floor.
+	int64
 }
 
-// Local completion is assigned once by the database in the inserting statement.
-// A supplied later inventory deadline is retained; NULL uses the 97-day floor.
 func (q *Queries) InsertMessageDeleteNoChangeReceipt(ctx context.Context, arg InsertMessageDeleteNoChangeReceiptParams) (MessageDeleteReceipt, error) {
 	row := q.db.QueryRowContext(ctx, insertMessageDeleteNoChangeReceipt,
 		arg.OwnerID,
@@ -149,8 +151,7 @@ func (q *Queries) InsertMessageDeleteNoChangeReceipt(ctx context.Context, arg In
 		arg.Pts,
 		arg.PtsCount,
 		arg.ReceiptKey,
-		arg.RetainUntil,
-		arg.TestStatementAtUnixMicros,
+		arg.RetainUntil, arg.TestStatementAtUnixMicros,
 	)
 	var i MessageDeleteReceipt
 	err := row.Scan(

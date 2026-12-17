@@ -624,25 +624,19 @@ func (q *Queries) SetPendingUser(ctx context.Context, arg SetPendingUserParams) 
 }
 
 const sweepExpiredAuthorizationBatch = `-- name: SweepExpiredAuthorizationBatch :many
-WITH clock AS MATERIALIZED (
-    SELECT COALESCE(
-        to_timestamp($1::bigint / 1000000.0),
-        transaction_timestamp()
-    ) AS at
-), expired AS MATERIALIZED (
+WITH expired AS MATERIALIZED (
     SELECT ak.id, ak.user_id
     FROM auth_keys ak
     JOIN users u ON u.id = ak.user_id
-    CROSS JOIN clock
     -- Keep the partial-index predicate explicit for the ordered batch scan.
     WHERE ak.user_id IS NOT NULL
-      AND ak.last_seen_at < clock.at - (u.authorization_ttl_days * interval '1 day')
+      AND ak.last_seen_at < now() - (u.authorization_ttl_days * interval '1 day')
       AND NOT (
           u.login_mode = 'username'
           AND NOT EXISTS (SELECT 1 FROM user_passwords up WHERE up.user_id = u.id)
       )
     ORDER BY ak.last_seen_at, ak.id
-    LIMIT $2::int
+    LIMIT $1::int
     FOR UPDATE OF ak SKIP LOCKED
 ), unbound AS (
     UPDATE auth_keys AS ak
@@ -658,18 +652,13 @@ SELECT id, user_id
 FROM unbound
 `
 
-type SweepExpiredAuthorizationBatchParams struct {
-	TestTransactionAtUnixMicros *int64
-	Batch                       int32
-}
-
 type SweepExpiredAuthorizationBatchRow struct {
 	ID     int64
 	UserID *int64
 }
 
-func (q *Queries) SweepExpiredAuthorizationBatch(ctx context.Context, arg SweepExpiredAuthorizationBatchParams) ([]SweepExpiredAuthorizationBatchRow, error) {
-	rows, err := q.db.Query(ctx, sweepExpiredAuthorizationBatch, arg.TestTransactionAtUnixMicros, arg.Batch)
+func (q *Queries) SweepExpiredAuthorizationBatch(ctx context.Context, batch int32) ([]SweepExpiredAuthorizationBatchRow, error) {
+	rows, err := q.db.Query(ctx, sweepExpiredAuthorizationBatch, batch)
 	if err != nil {
 		return nil, err
 	}
@@ -715,20 +704,14 @@ func (q *Queries) SweepExpiredTemporaryAuthKeyBatch(ctx context.Context, batch i
 }
 
 const sweepNeverBoundAuthKeyBatch = `-- name: SweepNeverBoundAuthKeyBatch :execrows
-WITH clock AS MATERIALIZED (
-    SELECT COALESCE(
-        to_timestamp($4::bigint / 1000000.0),
-        clock_timestamp()
-    ) AS at
-), candidates AS MATERIALIZED (
+WITH candidates AS MATERIALIZED (
     SELECT auth_key.id
     FROM auth_keys AS auth_key
-    CROSS JOIN clock
     WHERE auth_key.user_id IS NULL
       AND auth_key.ever_bound_at IS NULL
       AND (
-          auth_key.last_seen_at < clock.at - ($1::bigint * interval '1 microsecond')
-          OR auth_key.created_at < clock.at - ($2::bigint * interval '1 microsecond')
+          auth_key.last_seen_at < clock_timestamp() - ($1::bigint * interval '1 microsecond')
+          OR auth_key.created_at < clock_timestamp() - ($2::bigint * interval '1 microsecond')
       )
       AND NOT (
           auth_key.pending_user_id IS NOT NULL
@@ -736,22 +719,21 @@ WITH clock AS MATERIALIZED (
           AND (
               auth_key.pending_started_at
               + ($3::bigint * interval '1 microsecond')
-              > clock.at
+              > clock_timestamp()
           )
       )
     ORDER BY auth_key.last_seen_at, auth_key.id
-    LIMIT $5::int
+    LIMIT $4::int
     FOR UPDATE OF auth_key SKIP LOCKED
 )
 DELETE FROM auth_keys AS auth_key
 USING candidates
- CROSS JOIN clock
 WHERE auth_key.id = candidates.id
   AND auth_key.user_id IS NULL
   AND auth_key.ever_bound_at IS NULL
   AND (
-      auth_key.last_seen_at < clock.at - ($1::bigint * interval '1 microsecond')
-      OR auth_key.created_at < clock.at - ($2::bigint * interval '1 microsecond')
+      auth_key.last_seen_at < clock_timestamp() - ($1::bigint * interval '1 microsecond')
+      OR auth_key.created_at < clock_timestamp() - ($2::bigint * interval '1 microsecond')
   )
   AND NOT (
       auth_key.pending_user_id IS NOT NULL
@@ -759,7 +741,7 @@ WHERE auth_key.id = candidates.id
       AND (
           auth_key.pending_started_at
           + ($3::bigint * interval '1 microsecond')
-          > clock.at
+          > clock_timestamp()
       )
   )
 `
@@ -768,7 +750,6 @@ type SweepNeverBoundAuthKeyBatchParams struct {
 	IdleWindowMicros      int64
 	MaxAgeMicros          int64
 	PendingLifetimeMicros int64
-	TestClockUnixMicros   *int64
 	Batch                 int32
 }
 
@@ -777,7 +758,6 @@ func (q *Queries) SweepNeverBoundAuthKeyBatch(ctx context.Context, arg SweepNeve
 		arg.IdleWindowMicros,
 		arg.MaxAgeMicros,
 		arg.PendingLifetimeMicros,
-		arg.TestClockUnixMicros,
 		arg.Batch,
 	)
 	if err != nil {

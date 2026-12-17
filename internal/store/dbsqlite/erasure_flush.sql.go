@@ -34,7 +34,7 @@ func (q *Queries) CloseErasureFlushStream(ctx context.Context, arg CloseErasureF
 
 const confirmErasureFlushPosition = `-- name: ConfirmErasureFlushPosition :one
 WITH test_clock AS MATERIALIZED (
-    SELECT ?1 AS at
+    SELECT ?9 AS at
 ), candidate AS MATERIALIZED (
     SELECT outbox.epoch, outbox.stream_id, outbox.seq, outbox.operation_key,
            sqlite_sha256(outbox.record) AS checksum
@@ -43,15 +43,15 @@ WITH test_clock AS MATERIALIZED (
       ON outbox.epoch = claim.epoch
      AND outbox.stream_id = claim.stream_id
      AND outbox.seq = claim."position"
-    WHERE claim.epoch = ?2
-      AND claim.stream_id = ?3
-      AND claim."position" = ?4
-      AND claim.generation = ?5
-      AND outbox.operation_key = ?9
+    WHERE claim.epoch = ?1
+      AND claim.stream_id = ?2
+      AND claim."position" = ?3
+      AND claim.generation = ?4
+      AND outbox.operation_key = ?8
 ), verified AS MATERIALIZED (
     SELECT candidate.*
     FROM candidate
-    WHERE candidate.checksum = ?6
+    WHERE candidate.checksum = ?5
       AND (
           candidate.seq = 1
           OR EXISTS (
@@ -71,7 +71,7 @@ INSERT INTO erasure_flush_confirmation (
     epoch, stream_id, seq, operation_key, checksum, arrival_seq, proof_kind
 )
 SELECT verified.epoch, verified.stream_id, verified.seq, verified.operation_key,
-       verified.checksum, ?7, ?8
+       verified.checksum, ?6, ?7
 FROM verified
 CROSS JOIN test_clock
 WHERE true
@@ -80,7 +80,6 @@ RETURNING 1;
 `
 
 type ConfirmErasureFlushPositionParams struct {
-	TestTransactionAtUnixMicros *int64
 	Epoch                       int64
 	StreamID                    []byte
 	Seq                         int64
@@ -89,22 +88,24 @@ type ConfirmErasureFlushPositionParams struct {
 	ArrivalSeq                  int64
 	ProofKind                   string
 	OperationKey                []byte
+	TestTransactionAtUnixMicros *
+
+	// ConfirmErasureFlushPosition is the one pending-to-confirmed transition. The
+	// claim row is locked first, and its generation is part of the locking
+	// predicate, so a takeover committed while this statement waits leaves no claim
+	// row and no insert. The checksum is computed here over the current outbox
+	// bytes; a value the caller computed earlier does not count. An existing
+	// confirmation is never changed: the conflict affects zero rows.
+	// Receipt coupling follows the insert RETURNING rows, so refusal and replay
+	// cannot touch receipts. Lock order is claim, confirmation, receipt, without
+	// owner advisory, poll or counter locks. The result counts confirmations even
+	// when no receipt exists. Both retention fields use the transaction clock and
+	// the same elapsed-seconds expression as the receipt retention CHECK.
+	int64
 }
 
-// ConfirmErasureFlushPosition is the one pending-to-confirmed transition. The
-// claim row is locked first, and its generation is part of the locking
-// predicate, so a takeover committed while this statement waits leaves no claim
-// row and no insert. The checksum is computed here over the current outbox
-// bytes; a value the caller computed earlier does not count. An existing
-// confirmation is never changed: the conflict affects zero rows.
-// Receipt coupling follows the insert RETURNING rows, so refusal and replay
-// cannot touch receipts. Lock order is claim, confirmation, receipt, without
-// owner advisory, poll or counter locks. The result counts confirmations even
-// when no receipt exists. Both retention fields use the transaction clock and
-// the same elapsed-seconds expression as the receipt retention CHECK.
 func (q *Queries) InsertErasureFlushConfirmation(ctx context.Context, arg ConfirmErasureFlushPositionParams) (int64, error) {
 	row := q.db.QueryRowContext(ctx, confirmErasureFlushPosition,
-		arg.TestTransactionAtUnixMicros,
 		arg.Epoch,
 		arg.StreamID,
 		arg.Seq,
@@ -112,7 +113,7 @@ func (q *Queries) InsertErasureFlushConfirmation(ctx context.Context, arg Confir
 		arg.Checksum,
 		arg.ArrivalSeq,
 		arg.ProofKind,
-		arg.OperationKey,
+		arg.OperationKey, arg.TestTransactionAtUnixMicros,
 	)
 	var confirmed_count int64
 	err := row.Scan(&confirmed_count)

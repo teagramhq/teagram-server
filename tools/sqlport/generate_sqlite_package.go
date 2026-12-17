@@ -2,6 +2,7 @@ package sqlport
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
@@ -74,6 +75,31 @@ func (q *Queries) WriteQueryRowContext(ctx context.Context, query string, args .
 var sqliteGeneratedHelperNames = map[string]string{
 	"ConfirmErasureFlushPosition":         "InsertErasureFlushConfirmation",
 	"ExtendMessageDeleteReceiptRetention": "PreviewMessageDeleteReceiptRetention",
+}
+
+type sqliteOnlyQueryArgument struct {
+	name      string
+	field     string
+	parameter string
+}
+
+var sqliteOnlyQueryArgs = map[string][]sqliteOnlyQueryArgument{
+	"InsertSavedGIF": {
+		{name: "test_statement_at_unix_micros", field: "TestStatementAtUnixMicros"},
+		{name: "test_transaction_at_unix_micros", field: "TestTransactionAtUnixMicros"},
+	},
+	"InsertMessageDeleteNoChangeReceipt": {
+		{name: "test_statement_at_unix_micros", field: "TestStatementAtUnixMicros"},
+	},
+	"SweepExpiredAuthorizationBatch": {
+		{name: "test_transaction_at_unix_micros", parameter: "testTransactionAtUnixMicros"},
+	},
+	"SweepNeverBoundAuthKeyBatch": {
+		{name: "test_clock_unix_micros", field: "TestClockUnixMicros"},
+	},
+	"ConfirmErasureFlushPosition": {
+		{name: "test_transaction_at_unix_micros", field: "TestTransactionAtUnixMicros"},
+	},
 }
 
 func writeSQLitePackageFromPostgres(dbDir, outputDir string, prepared preparedQueries, positions map[string]map[int]string) error {
@@ -226,6 +252,7 @@ func adaptPostgresQueryFile(path string, source []byte, queries map[string]named
 						}
 						continue
 					}
+					appendSQLiteOnlyParamFields(typeSpec)
 					specs = append(specs, typeSpec)
 				}
 				if len(specs) > 0 {
@@ -251,6 +278,10 @@ func adaptPostgresQueryFile(path string, source []byte, queries map[string]named
 					return nil, nil, false, fmt.Errorf("PostgreSQL generated method %s is absent from SQLite source", queryName)
 				}
 				rewriteSQLiteDBCalls(declaration.Body, query.text)
+				appendSQLiteOnlyMethodParameters(declaration, sqliteOnlyQueryArgs[queryName])
+				if err := appendSQLiteOnlyCallArguments(declaration.Body, sqliteOnlyQueryArgs[queryName]); err != nil {
+					return nil, nil, false, fmt.Errorf("add SQLite-only arguments to %s: %w", queryName, err)
+				}
 				if helperName, ok := sqliteGeneratedHelperNames[queryName]; ok {
 					declaration.Name.Name = helperName
 					switch queryName {
@@ -292,6 +323,88 @@ func adaptPostgresQueryFile(path string, source []byte, queries map[string]named
 		return nil, nil, false, fmt.Errorf("format generated SQLite queries from %s: %w", filepath.Base(path), err)
 	}
 	return formatted, found, len(declarations) > 0, nil
+}
+
+func appendSQLiteOnlyParamFields(typeSpec *ast.TypeSpec) {
+	if typeSpec == nil || !strings.HasSuffix(typeSpec.Name.Name, "Params") {
+		return
+	}
+	queryName := strings.TrimSuffix(typeSpec.Name.Name, "Params")
+	arguments := sqliteOnlyQueryArgs[queryName]
+	if len(arguments) == 0 {
+		return
+	}
+	structType, ok := typeSpec.Type.(*ast.StructType)
+	if !ok || structType.Fields == nil {
+		return
+	}
+	for _, argument := range arguments {
+		if argument.field == "" {
+			continue
+		}
+		structType.Fields.List = append(structType.Fields.List, &ast.Field{
+			Names: []*ast.Ident{ast.NewIdent(argument.field)},
+			Type:  &ast.StarExpr{X: ast.NewIdent("int64")},
+		})
+	}
+}
+
+func appendSQLiteOnlyMethodParameters(function *ast.FuncDecl, arguments []sqliteOnlyQueryArgument) {
+	if function == nil || function.Type == nil || function.Type.Params == nil {
+		return
+	}
+	for _, argument := range arguments {
+		if argument.parameter == "" {
+			continue
+		}
+		function.Type.Params.List = append(function.Type.Params.List, &ast.Field{
+			Names: []*ast.Ident{ast.NewIdent(argument.parameter)},
+			Type:  &ast.StarExpr{X: ast.NewIdent("int64")},
+		})
+	}
+}
+
+func appendSQLiteOnlyCallArguments(body *ast.BlockStmt, arguments []sqliteOnlyQueryArgument) error {
+	if len(arguments) == 0 {
+		return nil
+	}
+	var found bool
+	ast.Inspect(body, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		selector, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || selector.Sel == nil {
+			return true
+		}
+		database, ok := selector.X.(*ast.SelectorExpr)
+		if !ok || database.Sel.Name != "db" {
+			return true
+		}
+		switch selector.Sel.Name {
+		case "ExecContext", "QueryContext", "QueryRowContext", "WriteQueryContext", "WriteQueryRowContext":
+			if found {
+				return true
+			}
+			found = true
+			for _, argument := range arguments {
+				value := ast.Expr(&ast.SelectorExpr{
+					X:   ast.NewIdent("arg"),
+					Sel: ast.NewIdent(argument.field),
+				})
+				if argument.parameter != "" {
+					value = ast.NewIdent(argument.parameter)
+				}
+				call.Args = append(call.Args, value)
+			}
+		}
+		return true
+	})
+	if !found {
+		return errors.New("generated query has no database call to receive its SQLite-only arguments")
+	}
+	return nil
 }
 
 func pendingQueryType(typeName string, pending map[string]string) bool {

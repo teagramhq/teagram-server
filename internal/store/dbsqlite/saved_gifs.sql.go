@@ -57,25 +57,21 @@ ON CONFLICT (owner_id, file_id) DO UPDATE SET saved_at = excluded.saved_at;
 `
 
 type InsertSavedGIFParams struct {
-	OwnerID                     int64
-	ID                          int64
-	AccessHash                  int64
-	TestStatementAtUnixMicros   *int64
+	OwnerID                   int64
+	ID                        int64
+	AccessHash                int64
+	TestStatementAtUnixMicros *
+
+	// InsertSavedGIF uses the same live-message and channel-membership conditions
+	// as FileForDownload. A saved row records a bookmark, never a file entitlement.
+	// Advancing beyond the owner's current maximum makes a re-save move to the
+	// front even when calls happen within the same timestamp tick.
+	int64
 	TestTransactionAtUnixMicros *int64
 }
 
-// InsertSavedGIF uses the same live-message and channel-membership conditions
-// as FileForDownload. A saved row records a bookmark, never a file entitlement.
-// Advancing beyond the owner's current maximum makes a re-save move to the
-// front even when calls happen within the same timestamp tick.
 func (q *Queries) InsertSavedGIF(ctx context.Context, arg InsertSavedGIFParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, insertSavedGIF,
-		arg.OwnerID,
-		arg.ID,
-		arg.AccessHash,
-		arg.TestStatementAtUnixMicros,
-		arg.TestTransactionAtUnixMicros,
-	)
+	result, err := q.db.ExecContext(ctx, insertSavedGIF, arg.OwnerID, arg.ID, arg.AccessHash, arg.TestStatementAtUnixMicros, arg.TestTransactionAtUnixMicros)
 	if err != nil {
 		return 0, err
 	}

@@ -615,7 +615,7 @@ func (q *Queries) SetPendingUser(ctx context.Context, arg SetPendingUserParams) 
 
 const sweepExpiredAuthorizationBatch = `-- name: SweepExpiredAuthorizationBatch :many
 WITH clock AS MATERIALIZED (
-    SELECT COALESCE(?1, sqlite_now_unix_micros()) AS at
+    SELECT COALESCE(?2, sqlite_now_unix_micros()) AS at
 ), expired AS MATERIALIZED (
     SELECT auth_key.id, auth_key.user_id
     FROM auth_keys AS auth_key
@@ -631,7 +631,7 @@ WITH clock AS MATERIALIZED (
           )
       )
     ORDER BY auth_key.last_seen_at, auth_key.id
-    LIMIT max(0, ?2)
+    LIMIT max(0, ?1)
 )
 UPDATE auth_keys AS auth_key
 SET user_id = NULL, pending_user_id = NULL, pending_started_at = NULL,
@@ -645,18 +645,13 @@ WHERE auth_key.id IN (SELECT id FROM expired)
 RETURNING id, (SELECT user_id FROM expired WHERE expired.id = auth_keys.id) AS user_id;
 `
 
-type SweepExpiredAuthorizationBatchParams struct {
-	TestTransactionAtUnixMicros *int64
-	Batch                       int32
-}
-
 type SweepExpiredAuthorizationBatchRow struct {
 	ID     int64
 	UserID *int64
 }
 
-func (q *Queries) SweepExpiredAuthorizationBatch(ctx context.Context, arg SweepExpiredAuthorizationBatchParams) ([]SweepExpiredAuthorizationBatchRow, error) {
-	rows, err := q.db.QueryContext(ctx, sweepExpiredAuthorizationBatch, arg.TestTransactionAtUnixMicros, arg.Batch)
+func (q *Queries) SweepExpiredAuthorizationBatch(ctx context.Context, batch int32, testTransactionAtUnixMicros *int64) ([]SweepExpiredAuthorizationBatchRow, error) {
+	rows, err := q.db.QueryContext(ctx, sweepExpiredAuthorizationBatch, batch, testTransactionAtUnixMicros)
 	if err != nil {
 		return nil, err
 	}
@@ -699,7 +694,7 @@ func (q *Queries) SweepExpiredTemporaryAuthKeyBatch(ctx context.Context, batch i
 
 const sweepNeverBoundAuthKeyBatch = `-- name: SweepNeverBoundAuthKeyBatch :execrows
 WITH clock AS MATERIALIZED (
-    SELECT COALESCE(?4, sqlite_now_unix_micros()) AS at
+    SELECT COALESCE(?5, sqlite_now_unix_micros()) AS at
 ), candidates AS MATERIALIZED (
     SELECT auth_key.id
     FROM auth_keys AS auth_key
@@ -716,7 +711,7 @@ WITH clock AS MATERIALIZED (
           AND auth_key.pending_started_at + ?3 > clock.at
       )
     ORDER BY auth_key.last_seen_at, auth_key.id
-    LIMIT max(0, ?5)
+    LIMIT max(0, ?4)
 )
 DELETE FROM auth_keys AS auth_key
 WHERE auth_key.id IN (SELECT id FROM candidates)
@@ -728,8 +723,8 @@ type SweepNeverBoundAuthKeyBatchParams struct {
 	IdleWindowMicros      int64
 	MaxAgeMicros          int64
 	PendingLifetimeMicros int64
-	TestClockUnixMicros   *int64
 	Batch                 int32
+	TestClockUnixMicros   *int64
 }
 
 func (q *Queries) SweepNeverBoundAuthKeyBatch(ctx context.Context, arg SweepNeverBoundAuthKeyBatchParams) (int64, error) {
@@ -737,8 +732,7 @@ func (q *Queries) SweepNeverBoundAuthKeyBatch(ctx context.Context, arg SweepNeve
 		arg.IdleWindowMicros,
 		arg.MaxAgeMicros,
 		arg.PendingLifetimeMicros,
-		arg.TestClockUnixMicros,
-		arg.Batch,
+		arg.Batch, arg.TestClockUnixMicros,
 	)
 	if err != nil {
 		return 0, err
