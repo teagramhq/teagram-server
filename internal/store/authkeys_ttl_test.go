@@ -21,6 +21,17 @@ type authorizationTTLSweeper interface {
 	SweepExpiredAuthorizations(context.Context, int) ([]store.AuthKey, error)
 }
 
+func TestSweepExpiredAuthorizationsRejectsNonPositiveBatch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t, pgtest.DSN(t))
+	for _, batch := range []int{0, -1} {
+		if _, err := s.SweepExpiredAuthorizations(ctx, batch); err == nil {
+			t.Errorf("sweep with batch %d succeeded, want an error", batch)
+		}
+	}
+}
+
 func TestAuthorizationTTLSweepUsesOrderedBoundKeyIndex(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key sweep plans, locks, or raw fixtures")
 	t.Parallel()
@@ -195,7 +206,6 @@ func TestAuthorizationTTLSettingsAreOwnerScopedAndRefreshCaller(t *testing.T) {
 }
 
 func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key sweep plans, locks, or raw fixtures")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
@@ -212,16 +222,22 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create provisional user: %v", err)
 	}
+	passwordUser, err := s.CreateUsernameAccountWithPassword(ctx, "ttlpassword",
+		make([]byte, 32), make([]byte, 32), make([]byte, 256))
+	if err != nil {
+		t.Fatalf("create username user with password: %v", err)
+	}
 
 	const (
-		callerKey      = int64(0x6811)
-		idleKey        = int64(0x6812)
-		recentKey      = int64(0x6813)
-		foreignKey     = int64(0x6814)
-		pendingKey     = int64(0x6815)
-		provisionalKey = int64(0x6816)
-		idleKey2       = int64(0x6817)
-		idleKey3       = int64(0x6818)
+		callerKey       = int64(0x6811)
+		idleKey         = int64(0x6812)
+		recentKey       = int64(0x6813)
+		foreignKey      = int64(0x6814)
+		pendingKey      = int64(0x6815)
+		provisionalKey  = int64(0x6816)
+		idleKey2        = int64(0x6817)
+		idleKey3        = int64(0x6818)
+		passwordUserKey = int64(0x6819)
 	)
 	saveBoundAuthKey(t, ctx, s, callerKey, owner.ID)
 	saveBoundAuthKey(t, ctx, s, idleKey, owner.ID)
@@ -236,49 +252,59 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 		t.Fatalf("set pending owner: %v", err)
 	}
 	saveBoundAuthKey(t, ctx, s, provisionalKey, provisional.ID)
+	saveBoundAuthKey(t, ctx, s, passwordUserKey, passwordUser.ID)
 
 	settings := requireAuthorizationTTLSettings(t, s)
 	if err := settings.SetAuthorizationTTL(ctx, owner.ID, callerKey, 7); err != nil {
 		t.Fatalf("set owner TTL: %v", err)
 	}
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect to age auth keys: %v", err)
+	pool := store.StoreDBTXForTest(s)
+	var databaseNow time.Time
+	if err := pool.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&databaseNow); err != nil {
+		t.Fatalf("read auth-key fixture clock: %v", err)
 	}
-	t.Cleanup(func() {
-		if err := conn.Close(context.Background()); err != nil {
-			t.Errorf("close test connection: %v", err)
-		}
-	})
-	for _, keyID := range []int64{idleKey, idleKey2, idleKey3, foreignKey, pendingKey, provisionalKey} {
-		if _, err := conn.Exec(ctx, `UPDATE auth_keys SET last_seen_at = now() - interval '8 days' WHERE id = $1`, keyID); err != nil {
+	for _, keyID := range []int64{idleKey, idleKey2, idleKey3, foreignKey, pendingKey, provisionalKey, passwordUserKey} {
+		if err := store.ExecStoreSQLForTest(ctx, s,
+			`UPDATE auth_keys SET last_seen_at = $1 WHERE id = $2`, databaseNow.Add(-8*24*time.Hour), keyID); err != nil {
 			t.Fatalf("age auth key %d: %v", keyID, err)
 		}
 	}
-	if _, err := conn.Exec(ctx, `UPDATE auth_keys SET last_seen_at = now() - interval '6 days 23 hours' WHERE id = $1`, recentKey); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s,
+		`UPDATE auth_keys SET last_seen_at = $1 WHERE id = $2`, databaseNow.Add(-6*24*time.Hour-23*time.Hour), recentKey); err != nil {
 		t.Fatalf("age recent auth key: %v", err)
 	}
-	if _, err := conn.Exec(ctx, `UPDATE users SET authorization_ttl_days = 7 WHERE id = $1`, provisional.ID); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE users SET authorization_ttl_days = 7 WHERE id = $1`, provisional.ID); err != nil {
 		t.Fatalf("set provisional TTL fixture: %v", err)
+	}
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE users SET authorization_ttl_days = 7 WHERE id = $1`, passwordUser.ID); err != nil {
+		t.Fatalf("set password username TTL fixture: %v", err)
 	}
 
 	sweeper, ok := any(s).(authorizationTTLSweeper)
 	if !ok {
 		t.Fatal("Store does not expose authorization TTL sweep")
 	}
-	removed, err := sweeper.SweepExpiredAuthorizations(ctx, 1)
+	removed, err := sweeper.SweepExpiredAuthorizations(ctx, 10)
 	if err != nil {
 		t.Fatalf("sweep expired authorizations: %v", err)
 	}
-	removedIDs := make(map[int64]bool, len(removed))
-	for _, key := range removed {
-		if key.UserID != owner.ID {
-			t.Fatalf("revoked key %d owner = %d, want %d", key.ID, key.UserID, owner.ID)
-		}
-		removedIDs[key.ID] = true
+	wantOwners := map[int64]int64{
+		idleKey: owner.ID, idleKey2: owner.ID, idleKey3: owner.ID,
+		passwordUserKey: passwordUser.ID,
 	}
-	if len(removed) != 3 || len(removedIDs) != 3 || !removedIDs[idleKey] || !removedIDs[idleKey2] || !removedIDs[idleKey3] {
-		t.Fatalf("revoked key ids = %v, want %d, %d, and %d across bounded batches", removedIDs, idleKey, idleKey2, idleKey3)
+	removedOwners := make(map[int64]int64, len(removed))
+	for _, key := range removed {
+		wantOwner, ok := wantOwners[key.ID]
+		if !ok {
+			t.Fatalf("unexpected revoked key %d for owner %d", key.ID, key.UserID)
+		}
+		if key.UserID != wantOwner {
+			t.Fatalf("revoked key %d owner = %d, want exact owner %d", key.ID, key.UserID, wantOwner)
+		}
+		removedOwners[key.ID] = key.UserID
+	}
+	if len(removed) != len(wantOwners) || len(removedOwners) != len(wantOwners) {
+		t.Fatalf("revoked key owners = %v, want exact mapping %v", removedOwners, wantOwners)
 	}
 	requireAuthKey(t, ctx, s, callerKey, true, owner.ID, 0)
 	requireAuthKey(t, ctx, s, idleKey, true, 0, 0)
@@ -288,8 +314,9 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 	requireAuthKey(t, ctx, s, foreignKey, true, foreign.ID, 0)
 	requireAuthKey(t, ctx, s, pendingKey, true, 0, owner.ID)
 	requireAuthKey(t, ctx, s, provisionalKey, true, provisional.ID, 0)
+	requireAuthKey(t, ctx, s, passwordUserKey, true, 0, 0)
 	var accountCount int
-	if err := conn.QueryRow(ctx, `SELECT count(*) FROM users WHERE id = $1`, owner.ID).Scan(&accountCount); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE id = $1`, owner.ID).Scan(&accountCount); err != nil {
 		t.Fatalf("read owner after sweep: %v", err)
 	}
 	if accountCount != 1 {
@@ -298,10 +325,8 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 }
 
 func TestSweepExpiredAuthorizationsRetainsExpiredKeyAndClearsChallenge(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key sweep plans, locks, or raw fixtures")
 	t.Parallel()
-	dsn := pgtest.DSN(t)
-	s := openStore(t, dsn)
+	s := open(t)
 	ctx := context.Background()
 	owner, err := s.CreateUser(ctx, "+15551260821")
 	if err != nil {
@@ -315,19 +340,11 @@ func TestSweepExpiredAuthorizationsRetainsExpiredKeyAndClearsChallenge(t *testin
 	if err != nil {
 		t.Fatalf("issue SRP challenge: %v", err)
 	}
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect to age auth key: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := conn.Close(context.Background()); err != nil {
-			t.Errorf("close test connection: %v", err)
-		}
-	})
-	if _, err := conn.Exec(ctx, `UPDATE users SET authorization_ttl_days = 7 WHERE id = $1`, owner.ID); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE users SET authorization_ttl_days = 7 WHERE id = $1`, owner.ID); err != nil {
 		t.Fatalf("set owner TTL fixture: %v", err)
 	}
-	if _, err := conn.Exec(ctx, `UPDATE auth_keys SET last_seen_at = now() - interval '8 days' WHERE id = $1`, keyID); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE auth_keys SET last_seen_at = $1 WHERE id = $2`,
+		time.Now().UTC().Add(-8*24*time.Hour), keyID); err != nil {
 		t.Fatalf("age auth key: %v", err)
 	}
 	sweeper, ok := any(s).(authorizationTTLSweeper)

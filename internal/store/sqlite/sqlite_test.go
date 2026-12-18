@@ -39,6 +39,17 @@ func testKey() []byte {
 	return key
 }
 
+func TestTransactionStartedAtUnixMicrosReportsValiditySeparately(t *testing.T) {
+	writer := &Tx{backend: groupedTxBackend{}}
+	if got, valid := writer.TransactionStartedAtUnixMicros(); got != 0 || !valid {
+		t.Fatalf("zero-valued writer clock = %d, valid %t; want 0 and true", got, valid)
+	}
+	reader := &Tx{backend: &sqlTxBackend{}}
+	if got, valid := reader.TransactionStartedAtUnixMicros(); got != 0 || valid {
+		t.Fatalf("reader clock = %d, valid %t; want 0 and false", got, valid)
+	}
+}
+
 func cleanupWriteTx(t *testing.T, tx *Tx) {
 	t.Helper()
 	t.Cleanup(func() {

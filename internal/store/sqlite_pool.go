@@ -37,7 +37,7 @@ func (pool *sqlitePool) Begin(ctx context.Context) (Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &sqlitePoolTx{tx: tx}, nil
+	return newSQLitePoolTx(tx), nil
 }
 
 func (pool *sqlitePool) BeginTx(ctx context.Context, opts pgx.TxOptions) (Tx, error) {
@@ -51,7 +51,7 @@ func (pool *sqlitePool) BeginTx(ctx context.Context, opts pgx.TxOptions) (Tx, er
 	if err != nil {
 		return nil, err
 	}
-	return &sqlitePoolTx{tx: tx}, nil
+	return newSQLitePoolTx(tx), nil
 }
 
 func (pool *sqlitePool) Acquire(context.Context) (PoolConn, error) {
@@ -69,7 +69,20 @@ func (pool *sqlitePool) closeError() error {
 
 func (pool *sqlitePool) sqliteQueries() *dbsqlite.Queries { return dbsqlite.New(pool.db) }
 
-type sqlitePoolTx struct{ tx *sqlite.Tx }
+type sqlitePoolTx struct {
+	tx *sqlite.Tx
+}
+
+func newSQLitePoolTx(tx *sqlite.Tx) *sqlitePoolTx {
+	return &sqlitePoolTx{tx: tx}
+}
+
+func (tx *sqlitePoolTx) TransactionStartedAtUnixMicros() (int64, bool) {
+	if tx == nil || tx.tx == nil {
+		return 0, false
+	}
+	return tx.tx.TransactionStartedAtUnixMicros()
+}
 
 func (tx *sqlitePoolTx) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
 	return sqliteRawExec(ctx, tx.tx, query, args...)
@@ -174,7 +187,8 @@ func openSQLiteStore(ctx context.Context, dsn string, encKey []byte, store *Stor
 	store.queryForDBTX = func(dbtx DBTX) Querier {
 		queries := sqliteQueriesForDBTX(database, dbtx)
 		base := newSQLiteQuerier(queries)
-		return newSQLiteDateHistoryQuerier(base, queries)
+		base = newSQLiteDateHistoryQuerier(base, queries)
+		return newSQLiteRetentionQuerier(base, database, dbtx, queries)
 	}
 	store.q = store.queriesForDBTX(pool)
 	store.assemblyLimit = max(1, int(maxConns)/assemblyPoolShareDivisor)

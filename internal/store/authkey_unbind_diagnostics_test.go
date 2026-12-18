@@ -109,7 +109,6 @@ func TestResetAuthorizationsWritesClientResetAllDiagnostic(t *testing.T) {
 }
 
 func TestSweepExpiredAuthorizationsWritesTTLUnbindDiagnostic(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL")
 	t.Parallel()
 	ctx := context.Background()
 	var output bytes.Buffer
@@ -124,11 +123,11 @@ func TestSweepExpiredAuthorizationsWritesTTLUnbindDiagnostic(t *testing.T) {
 	if err := settings.SetAuthorizationTTL(ctx, owner.ID, keyID, 7); err != nil {
 		t.Fatalf("set authorization TTL: %v", err)
 	}
-	if _, err := store.StorePool(s).Exec(ctx, `
+	if err := store.ExecStoreSQLForTest(ctx, s, `
 		UPDATE auth_keys
-		SET last_seen_at = clock_timestamp() - interval '8 days'
-		WHERE id = $1
-	`, keyID); err != nil {
+		SET last_seen_at = $1
+		WHERE id = $2
+	`, time.Now().UTC().Add(-8*24*time.Hour), keyID); err != nil {
 		t.Fatalf("expire auth key: %v", err)
 	}
 

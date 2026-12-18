@@ -2,8 +2,10 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -79,17 +81,20 @@ func messageDeleteRetentionExtensionIdentity(f messageDeleteReceiptFixture, inve
 }
 
 func TestMessageDeleteReceiptRetentionEligibilityUsesDatabaseClock(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and database clock semantics")
 	t.Parallel()
 	ctx := context.Background()
-	conn := profilePhotoConn(t, ctx)
+	s := open(t)
+	conn := store.StoreDBTXForTest(s)
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE server_administration SET election_closed = true WHERE singleton_id = 1`); err != nil {
+		t.Fatalf("close server administrator election: %v", err)
+	}
 	owner := messageDeleteReceiptOwner(t, ctx, conn, "+15551795081")
-	tx, err := conn.Begin(ctx)
+	tx, err := store.BeginForTest(ctx, s)
 	if err != nil {
 		t.Fatalf("begin eligibility transaction: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) && !errors.Is(err, sql.ErrTxDone) {
 			t.Errorf("roll back eligibility transaction: %v", err)
 		}
 	})
@@ -97,7 +102,7 @@ func TestMessageDeleteReceiptRetentionEligibilityUsesDatabaseClock(t *testing.T)
 	if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&databaseNow); err != nil {
 		t.Fatalf("read database transaction clock: %v", err)
 	}
-	q := db.New(tx)
+	q := store.QueriesForTxForTest(s, tx)
 
 	cases := []struct {
 		name             string
@@ -207,9 +212,17 @@ func TestMessageDeleteReceiptRetentionEligibilityUsesDatabaseClock(t *testing.T)
 					t.Fatalf("extend stored-deadline fixture = %+v, err %v", result, err)
 				}
 			}
-			params := messageDeleteRetentionIdentity(tc.fixture, tc.inventoryOutcome, tc.inventoryDays)
-			if tc.useTestClock {
+			var params db.MessageDeleteReceiptRetentionEligibleParams
+			switch {
+			case tc.useTestClock:
 				params = messageDeleteRetentionIdentityAt(tc.fixture, tc.inventoryOutcome, tc.inventoryDays, tc.clockNow)
+			case store.StoreIsSQLiteForTest(s):
+				params = messageDeleteRetentionIdentityAt(tc.fixture, tc.inventoryOutcome, tc.inventoryDays, databaseNow)
+			default:
+				params = messageDeleteRetentionIdentity(tc.fixture, tc.inventoryOutcome, tc.inventoryDays)
+				if tc.inventoryOutcome == "known" {
+					time.Sleep(time.Millisecond)
+				}
 			}
 			eligible, err := q.MessageDeleteReceiptRetentionEligible(ctx, params)
 			if err != nil {
@@ -232,17 +245,33 @@ func TestMessageDeleteReceiptRetentionEligibilityUsesDatabaseClock(t *testing.T)
 	}
 }
 
+func messageDeleteReceiptMutationVersionForTest(t *testing.T, ctx context.Context, s *store.Store, tx store.Tx, f messageDeleteReceiptFixture) string {
+	t.Helper()
+	if store.StoreIsSQLiteForTest(s) {
+		var changes int64
+		if err := tx.QueryRow(ctx, `SELECT total_changes()`).Scan(&changes); err != nil {
+			t.Fatalf("read SQLite connection changes: %v", err)
+		}
+		return strconv.FormatInt(changes, 10)
+	}
+	var ctid string
+	if err := tx.QueryRow(ctx, `SELECT ctid::text FROM message_delete_receipts WHERE owner_id=$1 AND auth_key_id=$2 AND session_id=$3 AND msg_id=$4`,
+		f.ownerID, f.authKeyID, f.sessionID, f.msgID).Scan(&ctid); err != nil {
+		t.Fatalf("read receipt ctid: %v", err)
+	}
+	return ctid
+}
+
 func TestMessageDeleteReceiptRetentionExtensionIsMonotonicAndInert(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and database clock semantics")
 	t.Parallel()
 	ctx := context.Background()
-	conn := profilePhotoConn(t, ctx)
-	if _, err := conn.Exec(ctx, `SET TIME ZONE 'America/New_York'`); err != nil {
-		t.Fatalf("set database timezone across DST: %v", err)
+	s := open(t)
+	conn := store.StoreDBTXForTest(s)
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE server_administration SET election_closed = true WHERE singleton_id = 1`); err != nil {
+		t.Fatalf("close server administrator election: %v", err)
 	}
 	owner := messageDeleteReceiptOwner(t, ctx, conn, "+15551795082")
 	otherOwner := messageDeleteReceiptOwner(t, ctx, conn, "+15551795083")
-	q := db.New(conn)
 	anchor := time.Date(2026, 3, 7, 12, 0, 0, 0, time.FixedZone("UTC-5", -5*60*60))
 	floorDeadline := anchor.Add(messageDeleteReceiptRetentionFloor)
 	confirmed := messageDeleteConfirmedRetentionFixture(t, owner, 4, anchor, floorDeadline)
@@ -255,9 +284,24 @@ func TestMessageDeleteReceiptRetentionExtensionIsMonotonicAndInert(t *testing.T)
 			t.Fatalf("insert receipt fixture for owner %d: %v", f.ownerID, err)
 		}
 	}
-	if _, err := conn.Exec(ctx, `INSERT INTO message_delete_capacity_refusals (owner_id,total) VALUES ($1,17)`, owner); err != nil {
+	if err := store.ExecStoreSQLForTest(ctx, s, `INSERT INTO message_delete_capacity_refusals (owner_id,total) VALUES ($1,17)`, owner); err != nil {
 		t.Fatalf("seed owner refusal total: %v", err)
 	}
+	tx, err := store.BeginForTest(ctx, s)
+	if err != nil {
+		t.Fatalf("begin retention extension transaction: %v", err)
+	}
+	defer func() {
+		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("roll back retention extension transaction: %v", err)
+		}
+	}()
+	if !store.StoreIsSQLiteForTest(s) {
+		if _, err := tx.Exec(ctx, `SET TIME ZONE 'America/New_York'`); err != nil {
+			t.Fatalf("set database timezone across DST: %v", err)
+		}
+	}
+	q := store.QueriesForTxForTest(s, tx)
 	otherBefore, err := q.MessageDeleteReceiptByOwnerIdentity(ctx, messageDeleteIdentity(other))
 	if err != nil {
 		t.Fatalf("read other owner's row before extensions: %v", err)
@@ -284,11 +328,7 @@ func TestMessageDeleteReceiptRetentionExtensionIsMonotonicAndInert(t *testing.T)
 				t.Fatalf("extension changed fields other than deadline: got %+v, before %+v", got, before)
 			}
 
-			var ctidBeforeNoops string
-			if err := conn.QueryRow(ctx, `SELECT ctid::text FROM message_delete_receipts WHERE owner_id=$1 AND auth_key_id=$2 AND session_id=$3 AND msg_id=$4`,
-				f.ownerID, f.authKeyID, f.sessionID, f.msgID).Scan(&ctidBeforeNoops); err != nil {
-				t.Fatalf("read ctid after extension: %v", err)
-			}
+			versionBeforeNoops := messageDeleteReceiptMutationVersionForTest(t, ctx, s, tx, f)
 			for _, tc := range []struct {
 				name   string
 				status string
@@ -312,10 +352,9 @@ func TestMessageDeleteReceiptRetentionExtensionIsMonotonicAndInert(t *testing.T)
 						!result.RetainUntil.Time.Equal(anchor.Add(120*24*time.Hour)) {
 						t.Fatalf("%s extension = %+v, err %v, want %s at unchanged deadline", tc.name, result, err, wantOutcome)
 					}
-					var ctid string
-					if err := conn.QueryRow(ctx, `SELECT ctid::text FROM message_delete_receipts WHERE owner_id=$1 AND auth_key_id=$2 AND session_id=$3 AND msg_id=$4`,
-						f.ownerID, f.authKeyID, f.sessionID, f.msgID).Scan(&ctid); err != nil || ctid != ctidBeforeNoops {
-						t.Fatalf("%s extension rewrote the receipt: ctid %q -> %q, err %v", tc.name, ctidBeforeNoops, ctid, err)
+					version := messageDeleteReceiptMutationVersionForTest(t, ctx, s, tx, f)
+					if version != versionBeforeNoops {
+						t.Fatalf("%s extension rewrote the receipt: version %q -> %q", tc.name, versionBeforeNoops, version)
 					}
 				})
 			}
@@ -350,10 +389,32 @@ func TestMessageDeleteReceiptRetentionExtensionIsMonotonicAndInert(t *testing.T)
 	if _, err := q.MessageDeleteCapacityRefusalByOwner(ctx, otherOwner); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("other owner's refusal total = %v, want no row", err)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit retention extension fixtures: %v", err)
+	}
+	poolQueries := store.QueriesForTest(s)
+	for _, f := range []messageDeleteReceiptFixture{confirmed, noChange} {
+		t.Run(f.state+" rejects oversized known inventory retention", func(t *testing.T) {
+			beforeOverflow, err := poolQueries.MessageDeleteReceiptByOwnerIdentity(ctx, messageDeleteIdentity(f))
+			if err != nil || !beforeOverflow.RetainUntil.Valid {
+				t.Fatalf("read receipt before overflow extension: %+v, err %v", beforeOverflow, err)
+			}
+			if _, err := poolQueries.ExtendMessageDeleteReceiptRetention(ctx,
+				messageDeleteRetentionExtensionIdentity(f, "known", int32(2_147_483_647))); err == nil {
+				t.Fatal("overflowing inventory retention extension succeeded")
+			}
+			afterOverflow, err := poolQueries.MessageDeleteReceiptByOwnerIdentity(ctx, messageDeleteIdentity(f))
+			if err != nil || !afterOverflow.RetainUntil.Valid ||
+				!afterOverflow.RetainUntil.Time.Equal(beforeOverflow.RetainUntil.Time) ||
+				!reflect.DeepEqual(afterOverflow, beforeOverflow) {
+				t.Fatalf("overflowing extension changed receipt retain_until: before %+v, after %+v, err %v", beforeOverflow, afterOverflow, err)
+			}
+		})
+	}
 }
 
 func TestMessageDeleteReceiptRetentionDoesNotChangeCompositionOutcome(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and database clock semantics")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -384,7 +445,7 @@ func TestMessageDeleteReceiptRetentionDoesNotChangeCompositionOutcome(t *testing
 		t.Fatalf("composition state = %q, want local_no_change", beforeResult.State)
 	}
 
-	q := db.New(store.StorePool(s))
+	q := store.QueriesForTest(s)
 	var receipt messageDeleteReceiptFixture
 	receipt.ownerID, receipt.authKeyID, receipt.sessionID, receipt.msgID = a.ID, identity.AuthKeyID[:], identity.SessionID, identity.MsgID
 	beforeCount := messageDeleteReceiptOwnerCount(t, ctx, s, a.ID)

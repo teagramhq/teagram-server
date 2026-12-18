@@ -32,8 +32,34 @@ fi
 printf 'TestOne\tcorrected reason\n' > "$fixture/internal/pgtest/sqlite-opt-outs.tsv"
 (cd "$fixture" && ./tools/check-sqlite-opt-outs.sh "$base_with_manifest")
 
-printf 'TestTwo\treason two\n' >> "$fixture/internal/pgtest/sqlite-opt-outs.tsv"
+printf 'TestOne/subtest\tstill pending\n' > "$fixture/internal/pgtest/sqlite-opt-outs.tsv"
+(cd "$fixture" && ./tools/check-sqlite-opt-outs.sh "$base_with_manifest")
+
+printf 'TestOne\tstill pending\nTestOne/subtest\tstill pending\n' > "$fixture/internal/pgtest/sqlite-opt-outs.tsv"
 if (cd "$fixture" && ./tools/check-sqlite-opt-outs.sh "$base_with_manifest") >/dev/null 2>&1; then
+	echo 'added descendant while keeping the opted-out parent unexpectedly passed' >&2
+	exit 1
+fi
+
+printf 'TestOne/photo\tstill pending\n' > "$fixture/internal/pgtest/sqlite-opt-outs.tsv"
+git -C "$fixture" add internal/pgtest/sqlite-opt-outs.tsv
+git -C "$fixture" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm 'narrow manifest to a subtest'
+base_with_subtest="$(git -C "$fixture" rev-parse HEAD)"
+
+printf 'TestOne/text\tnew sibling\n' > "$fixture/internal/pgtest/sqlite-opt-outs.tsv"
+if (cd "$fixture" && ./tools/check-sqlite-opt-outs.sh "$base_with_subtest") >/dev/null 2>&1; then
+	echo 'expanded SQLite test opt-out to a sibling subtest unexpectedly passed' >&2
+	exit 1
+fi
+
+printf 'TestOne\twhole parent\n' > "$fixture/internal/pgtest/sqlite-opt-outs.tsv"
+if (cd "$fixture" && ./tools/check-sqlite-opt-outs.sh "$base_with_subtest") >/dev/null 2>&1; then
+	echo 'expanded SQLite test opt-out to its parent unexpectedly passed' >&2
+	exit 1
+fi
+
+printf 'TestTwo/subtest\treason two\n' >> "$fixture/internal/pgtest/sqlite-opt-outs.tsv"
+if (cd "$fixture" && ./tools/check-sqlite-opt-outs.sh "$base_with_subtest") >/dev/null 2>&1; then
 	echo 'added SQLite test opt-out unexpectedly passed' >&2
 	exit 1
 fi

@@ -1,6 +1,7 @@
 package sqlport
 
 import (
+	_ "embed"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -62,10 +63,13 @@ func Generate(root string) error {
 		return fmt.Errorf("close SQLite query validator: %w", closeErr)
 	}
 	sqliteOut := filepath.Join(root, "internal", "store", "dbsqlite")
-	if err := os.RemoveAll(sqliteOut); err != nil {
-		return fmt.Errorf("clean generated SQLite query package: %w", err)
+	if err := cleanSQLiteQueryPackage(sqliteOut); err != nil {
+		return err
 	}
 	if err := writeSQLitePackageFromPostgres(dbDir, sqliteOut, prepared, positionalNames); err != nil {
+		return err
+	}
+	if err := writeSQLiteRetentionWrites(sqliteOut); err != nil {
 		return err
 	}
 	interfacesPath := filepath.Join(root, "internal", "store", "interfaces.go")
@@ -92,6 +96,37 @@ func Generate(root string) error {
 		return err
 	}
 	fmt.Printf("SQLite SQL generation: %d unchanged, %d rewritten, %d overridden, %d pending\n", prepared.unchanged, prepared.rewritten, prepared.overridden, len(prepared.pending))
+	return nil
+}
+
+//go:embed sqlite_retention_writes.go.tmpl
+var sqliteRetentionWritesSource []byte
+
+func writeSQLiteRetentionWrites(outputDir string) error {
+	path := filepath.Join(outputDir, "retention_writes.go")
+	if err := os.WriteFile(path, sqliteRetentionWritesSource, 0o644); err != nil { // #nosec G306,G703 -- Generated Go source stays readable; outputDir is selected by Generate under the repository root.
+		return fmt.Errorf("write generated SQLite retention methods: %w", err)
+	}
+	return nil
+}
+
+func cleanSQLiteQueryPackage(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- Generated source directories use standard repository permissions.
+		return fmt.Errorf("create generated SQLite query package: %w", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("read generated SQLite query package: %w", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name != "db.go" && name != "models.go" && !strings.HasSuffix(name, ".sql.go") {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+			return fmt.Errorf("clean generated SQLite query package entry %s: %w", name, err)
+		}
+	}
 	return nil
 }
 
@@ -125,10 +160,7 @@ func loadSQLiteQueryMethods(dir string) (map[string]sqliteQueryMethod, error) {
 		}
 	}
 	methods := make(map[string]sqliteQueryMethod)
-	for name, file := range files {
-		if !strings.HasSuffix(name, ".sql.go") {
-			continue
-		}
+	for _, file := range files {
 		for _, declaration := range file.Decls {
 			function, ok := declaration.(*ast.FuncDecl)
 			if !ok || function.Recv == nil || function.Type == nil {

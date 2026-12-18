@@ -67,6 +67,9 @@ func loadPositionalNames(dbDir string) (map[string]map[int]string, error) {
 			if len(arguments) == 0 {
 				continue
 			}
+			for _, argument := range sqliteOnlyQueryArgs[function.Name.Name] {
+				arguments[len(arguments)+1] = argument.name
+			}
 			if _, exists := result[function.Name.Name]; exists {
 				return nil, fmt.Errorf("duplicate PostgreSQL query method %s", function.Name.Name)
 			}

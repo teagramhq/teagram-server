@@ -29,6 +29,21 @@ func (q *Queries) WithTx(tx *sqlite.Tx) *Queries {
 	return &Queries{db: tx}
 }
 
+func sqliteTransactionClock(db DBTX, override *int64) *int64 {
+	if override != nil {
+		return override
+	}
+	clock, ok := db.(interface{ TransactionStartedAtUnixMicros() (int64, bool) })
+	if !ok {
+		return nil
+	}
+	at, valid := clock.TransactionStartedAtUnixMicros()
+	if !valid {
+		return nil
+	}
+	return &at
+}
+
 func (q *Queries) ReadQueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row {
 	if reader, ok := q.db.(interface {
 		ReadQueryRowContext(context.Context, string, ...interface{}) *sqlite.Row

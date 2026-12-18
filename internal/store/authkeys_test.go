@@ -297,7 +297,6 @@ func TestAuthKeyProvisionalPhoneMode(t *testing.T) {
 }
 
 func TestAuthKeyProvisionalUsernameModeNoVerifier(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -323,7 +322,6 @@ func TestAuthKeyProvisionalUsernameModeNoVerifier(t *testing.T) {
 }
 
 func TestAuthKeyProvisionalClearedAfterVerifier(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

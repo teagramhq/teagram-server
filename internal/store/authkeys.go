@@ -1081,7 +1081,7 @@ func (s *Store) authKeyFromDB(k db.AuthKeyByIDRow) (AuthKey, error) {
 	}
 	provisional := false
 	if k.UserID != nil && k.LoginMode != nil && *k.LoginMode == "username" {
-		hasPw, ok := k.HasPassword.(bool)
+		hasPw, ok := sqliteBoolean(k.HasPassword)
 		if !ok {
 			return AuthKey{}, fmt.Errorf("auth key %d: has_password has unexpected type %T", k.ID, k.HasPassword)
 		}

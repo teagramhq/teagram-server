@@ -222,7 +222,7 @@ func erasureLedgerKind(kind erasureledger.Kind) int16 {
 
 // erasureLedgerCounts reads the three table totals through the generated access,
 // which is what every emptiness claim below rests on.
-func erasureLedgerCounts(t *testing.T, ctx context.Context, q *db.Queries) (outbox, markers, completions, streamCounters int64) {
+func erasureLedgerCounts(t *testing.T, ctx context.Context, q store.Querier) (outbox, markers, completions, streamCounters int64) {
 	t.Helper()
 	outbox, err := q.ErasureOutboxTotal(ctx)
 	if err != nil {
@@ -1192,11 +1192,13 @@ func TestErasureLedgerPersistenceHasNoRuntimeCaller(t *testing.T) {
 	var runtime, lookupPersistence, compositionLookups []string
 	var publicLookupWrapperCalls, transactionalLookupCalls []string
 	for _, site := range allRuntime {
-		// The generated SQLite adapter implements the Querier interface by
-		// forwarding each method to the same-named SQLite query. That is a
-		// dialect seam, not a caller: a live use still has to call the Querier
-		// method, and that call is caught here.
+		// SQLite adapters implement the Querier interface by forwarding to
+		// SQLite queries. Those are dialect seams, not callers: a live use still
+		// has to call the Querier method, and that call is caught here.
 		if strings.HasPrefix(site, "internal/store/sqlite_adapter_gen.go:") && isSQLiteAdapterForward(site) {
+			continue
+		}
+		if strings.HasPrefix(site, "internal/store/sqlite_retention_querier.go:") && isSQLiteRetentionAdapterCall(site) {
 			continue
 		}
 		if strings.HasPrefix(site, "internal/store/message_delete_receipt_composition.go:") &&
@@ -1303,6 +1305,36 @@ func isSQLiteAdapterForward(site string) bool {
 	}
 	method, callee, ok := strings.Cut(rest, " calls ")
 	return ok && method == callee
+}
+
+func isSQLiteRetentionAdapterCall(site string) bool {
+	_, rest, ok := strings.Cut(site, " (*sqliteRetentionQuerier).")
+	if !ok {
+		return false
+	}
+	method, callee, ok := strings.Cut(rest, " calls ")
+	if !ok {
+		return false
+	}
+	return (method == "confirmErasureFlushPositionAt" && callee == "ConfirmErasureFlushPosition") ||
+		(method == "insertMessageDeleteNoChangeReceiptAt" && callee == "InsertMessageDeleteNoChangeReceipt") ||
+		(method == "ExtendMessageDeleteReceiptRetention" && callee == "ExtendMessageDeleteReceiptRetention")
+}
+
+func TestSQLiteRetentionAdapterCallIsNotACaller(t *testing.T) {
+	t.Parallel()
+
+	for site, want := range map[string]bool{
+		"internal/store/sqlite_retention_querier.go:264 (*sqliteRetentionQuerier).confirmErasureFlushPositionAt calls ConfirmErasureFlushPosition":               true,
+		"internal/store/sqlite_retention_querier.go:159 (*sqliteRetentionQuerier).insertMessageDeleteNoChangeReceiptAt calls InsertMessageDeleteNoChangeReceipt": true,
+		"internal/store/sqlite_retention_querier.go:298 (*sqliteRetentionQuerier).ExtendMessageDeleteReceiptRetention calls ExtendMessageDeleteReceiptRetention": true,
+		"internal/store/sqlite_retention_querier.go:299 (*sqliteRetentionQuerier).other calls ConfirmErasureFlushPosition":                                       false,
+		"internal/store/sqlite_retention_querier.go:300 (*Store).ConfirmErasureFlushPosition calls ConfirmErasureFlushPosition":                                  false,
+	} {
+		if got := isSQLiteRetentionAdapterCall(site); got != want {
+			t.Errorf("isSQLiteRetentionAdapterCall(%q) = %v, want %v", site, got, want)
+		}
+	}
 }
 
 func TestSQLiteAdapterForwardIsNotACaller(t *testing.T) {
