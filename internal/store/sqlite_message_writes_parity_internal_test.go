@@ -1595,12 +1595,14 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("seed second auth-key delivery: %v", err)
 		}
-		if err := s.q.MarkChatRemovalEventsIssuedForAuthKey(ctx, db.MarkChatRemovalEventsIssuedForAuthKeyParams{
-			OwnerID: fixture.member.ID, AuthKeyID: secondAuthKeyID,
-			DifferenceStatePts: 10, DifferenceStateQts: 2,
-			DifferenceStateDate: 190, ResumeDate: 140, ChatIds: []int64{92_002},
-		}); err != nil {
-			t.Fatalf("seed second auth-key issued state: %v", err)
+		for _, stateDate := range []int64{188, 189, 190} {
+			if err := s.q.MarkChatRemovalEventsIssuedForAuthKey(ctx, db.MarkChatRemovalEventsIssuedForAuthKeyParams{
+				OwnerID: fixture.member.ID, AuthKeyID: secondAuthKeyID,
+				DifferenceStatePts: stateDate - 180, DifferenceStateQts: 2,
+				DifferenceStateDate: stateDate, ResumeDate: 140, ChatIds: []int64{92_002},
+			}); err != nil {
+				t.Fatalf("seed second auth-key issued state at %d: %v", stateDate, err)
+			}
 		}
 	}
 	seedSecondAuthKey(postgres, postgresFixture)
@@ -1872,6 +1874,30 @@ func TestChatRemovalAndAdminWritesMatchPostgres(t *testing.T) {
 	}
 	if !reflect.DeepEqual(sqliteHistory, postgresHistory) || len(sqliteHistory) != 2 || sqliteHistory[0][3] != 202 {
 		t.Fatalf("SQLite removal history = %v, Postgres = %v, want the two latest tokens", sqliteHistory, postgresHistory)
+	}
+	postgresSecondAuthHistory, err := readMessageWriteIntRows(ctx, postgres,
+		`SELECT chat_id, difference_state_pts, difference_state_qts, difference_state_date, resume_date
+		 FROM chat_removal_client_state_history WHERE owner_id = $1 AND auth_key_id = $2 ORDER BY chat_id, difference_state_date`,
+		`SELECT chat_id, difference_state_pts, difference_state_qts, difference_state_date, resume_date
+		 FROM chat_removal_client_state_history WHERE owner_id = ?1 AND auth_key_id = ?2 ORDER BY chat_id, difference_state_date`, 5,
+		postgresFixture.member.ID, secondAuthKeyID)
+	if err != nil {
+		t.Fatalf("read Postgres second auth-key removal history: %v", err)
+	}
+	sqliteSecondAuthHistory, err := readMessageWriteIntRows(ctx, sqliteStore,
+		`SELECT chat_id, difference_state_pts, difference_state_qts, difference_state_date, resume_date
+		 FROM chat_removal_client_state_history WHERE owner_id = $1 AND auth_key_id = $2 ORDER BY chat_id, difference_state_date`,
+		`SELECT chat_id, difference_state_pts, difference_state_qts, difference_state_date, resume_date
+		 FROM chat_removal_client_state_history WHERE owner_id = ?1 AND auth_key_id = ?2 ORDER BY chat_id, difference_state_date`, 5,
+		sqliteFixture.member.ID, secondAuthKeyID)
+	if err != nil {
+		t.Fatalf("read SQLite second auth-key removal history: %v", err)
+	}
+	secondAuthHistoryWant := [][]int64{{92_002, 8, 2, 188, 140}, {92_002, 9, 2, 189, 140}}
+	if !reflect.DeepEqual(postgresSecondAuthHistory, secondAuthHistoryWant) ||
+		!reflect.DeepEqual(sqliteSecondAuthHistory, secondAuthHistoryWant) {
+		t.Fatalf("second auth-key history after primary-key pruning: SQLite=%v Postgres=%v, want both archived rows %v",
+			sqliteSecondAuthHistory, postgresSecondAuthHistory, secondAuthHistoryWant)
 	}
 
 	reserveDates := func(s *Store, fixture chatFixture) []int64 {

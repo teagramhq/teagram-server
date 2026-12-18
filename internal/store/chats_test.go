@@ -947,7 +947,6 @@ func TestCreateChatRejectsOversizeAndWritesNothing(t *testing.T) {
 }
 
 func TestSetChatPinnedMessageRejectsDeletedMessage(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

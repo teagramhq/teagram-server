@@ -472,6 +472,9 @@ func (tx *groupedTx) finishedRollbackError() error {
 		(errors.Is(tx.completionErr, context.Canceled) || errors.Is(tx.completionErr, context.DeadlineExceeded)) {
 		return sql.ErrTxDone
 	}
+	if isGroupAbortError(tx.completionErr) {
+		return sql.ErrTxDone
+	}
 	return tx.completionErr
 }
 

@@ -2790,6 +2790,123 @@ func TestCanceledBlockedGroupedStatementRecordsOnlyCleanupFailure(t *testing.T) 
 	}
 }
 
+func TestCanceledInterruptedGroupedExecDoesNotPoisonRollbackOrClose(t *testing.T) {
+	execStarted := make(chan struct{})
+	releaseExec := make(chan struct{})
+	var releaseExecOnce sync.Once
+	release := func() { releaseExecOnce.Do(func() { close(releaseExec) }) }
+	db, err := Open(filepath.Join(t.TempDir(), "canceled-interrupted-exec.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	if err := db.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	connector := &blockingExecConnector{blocks: map[string]blockingExec{
+		"BLOCKED WRITE": {
+			started: execStarted, release: releaseExec, execErr: sqlite3.INTERRUPT,
+		},
+	}}
+	db.writer = sql.OpenDB(connector)
+	db.writer.SetMaxOpenConns(1)
+	db.serverAdminGuard = false
+	closeCalled := false
+	t.Cleanup(func() {
+		if closeCalled {
+			return
+		}
+		release()
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	tx, err := db.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin grouped write: %v", err)
+	}
+
+	execCtx, cancelExec := context.WithCancel(context.Background())
+	defer cancelExec()
+	execDone := make(chan error, 1)
+	go func() {
+		_, err := tx.ExecContext(execCtx, "BLOCKED WRITE")
+		execDone <- err
+	}()
+	select {
+	case <-execStarted:
+	case <-time.After(time.Second):
+		t.Fatal("grouped Exec did not block in the driver")
+	}
+
+	cancelExec()
+	select {
+	case err := <-execDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ExecContext() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled Exec did not return while the driver remained blocked")
+	}
+
+	rollbackDone := make(chan error, 1)
+	go func() { rollbackDone <- tx.Rollback() }()
+	groupedBackend, ok := tx.backend.(groupedTxBackend)
+	if !ok {
+		t.Fatal("write transaction does not use the grouped backend")
+	}
+	groupTx := groupedBackend.tx
+	deadline := time.Now().Add(time.Second)
+	for len(groupTx.commands) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("rollback was not queued while the grouped Exec was blocked")
+		}
+		runtime.Gosched()
+	}
+	command := <-groupTx.commands
+	if command.kind != groupedRollback {
+		t.Fatalf("queued command kind = %d, want groupedRollback", command.kind)
+	}
+	groupTx.commands <- command
+
+	abortedExecDone := make(chan error, 1)
+	go func() {
+		_, err := tx.ExecContext(context.Background(), "AFTER ABORT")
+		abortedExecDone <- err
+	}()
+	deadline = time.Now().Add(time.Second)
+	for len(groupTx.commands) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("second Exec was not queued while the first remained blocked")
+		}
+		runtime.Gosched()
+	}
+
+	release()
+	select {
+	case err := <-rollbackDone:
+		if !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("Rollback() error = %v, want sql.ErrTxDone after interrupted Exec cleanup", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued rollback did not return after interrupted Exec cleanup")
+	}
+	select {
+	case err := <-abortedExecDone:
+		if !errors.Is(err, sqlite3.INTERRUPT) {
+			t.Errorf("queued Exec() error = %v, want the interrupted statement cause", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued Exec did not return after interrupted statement cleanup")
+	}
+
+	closeErr := db.Close()
+	closeCalled = true
+	if closeErr != nil {
+		t.Fatalf("DB.Close() after successful outer rollback = %v, want nil", closeErr)
+	}
+}
+
 func TestCanceledChildGroupedStatementSeparatesResultFromCleanup(t *testing.T) {
 	for _, test := range []struct {
 		name         string

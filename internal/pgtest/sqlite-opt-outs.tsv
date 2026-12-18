@@ -744,7 +744,6 @@ TestSetChatAvailableReactionsPersistsForMemberSnapshot	calls SQLite PENDING quer
 TestSetChatPhotoPersistsCurrentPhotoAndOneHistoryCopyPerMember	calls SQLite PENDING query MarkPhotoFileStored
 TestSetChatPhotoRejectsPreviouslyReferencedOrNonPhotoFiles	calls SQLite PENDING query MarkPhotoFileStored
 TestSetChatPhotoReplaceClearKeepsFrozenMemberHistory	calls SQLite PENDING query MarkPhotoFileStored
-TestSetChatPinnedMessageRejectsDeletedMessage	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetChatPinnedMessageRejectsWrongPeerMessage	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetChatTitleRejectsRestrictedMember	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetPendingUserPersistsAndRefreshesDatabaseStart	uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures
