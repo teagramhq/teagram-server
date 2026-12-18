@@ -661,7 +661,7 @@ func exchangeTestPQFactors(t *testing.T, handshakes int) []exchangePQFactorPair 
 func exchangeTestReadResPQ(t *testing.T, server *Server) mt.ResPQ {
 	t.Helper()
 	client, serverConn := transport.Intermediate.Pipe()
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), exchange.DefaultTimeout)
 	t.Cleanup(cancel)
 	t.Cleanup(func() {
 		if err := client.Close(); err != nil {
@@ -676,6 +676,9 @@ func exchangeTestReadResPQ(t *testing.T, server *Server) mt.ResPQ {
 	serverDone := make(chan error, 1)
 	go func() {
 		_, err := server.exchange(ctx, serverConn)
+		if closeErr := serverConn.Close(); closeErr != nil {
+			t.Errorf("close server transport after exchange: %v", closeErr)
+		}
 		serverDone <- err
 	}()
 
@@ -696,9 +699,13 @@ func exchangeTestReadResPQ(t *testing.T, server *Server) mt.ResPQ {
 	if resPQ.Nonce != nonce {
 		t.Fatalf("resPQ nonce = %v, want %v", resPQ.Nonce, nonce)
 	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("close client transport before server exchange returns: %v", err)
+	}
+	serverErr := <-serverDone
 	cancel()
-	if err := <-serverDone; err == nil {
-		t.Fatal("server exchange succeeded after client closed before req_DH_params")
+	if !isClientCloseError(serverErr) {
+		t.Fatalf("server exchange after client close = %v, want EOF or closed pipe", serverErr)
 	}
 	return resPQ
 }
