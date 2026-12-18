@@ -10,10 +10,12 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
-	"math/bits"
 	"net/netip"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"testing/cryptotest"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -589,11 +591,24 @@ func TestTemporaryExchangeRejectsNonPositiveLifetimeWithoutPersistence(t *testin
 }
 
 func TestExchangeGeneratesRandomPQForEachHandshake(t *testing.T) {
+	const isolatedProcessEnv = "TEAGRAM_TEST_EXCHANGE_RANDOM_PQ_ISOLATED"
+	if os.Getenv(isolatedProcessEnv) != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestExchangeGeneratesRandomPQForEachHandshake$") // #nosec G204,G702 -- rerun this test binary with a fixed selector to isolate seeded process RNG.
+		cmd.Env = append(os.Environ(), isolatedProcessEnv+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated seeded pq comparison failed: %v\n%s", err, output)
+		}
+		return
+	}
+
 	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)
 	}
 	privateKey := exchange.PrivateKey{RSA: rsaKey}
+	cryptotest.SetGlobalRandom(t, 1)
+	factors := exchangeTestPQFactors(t, 2)
+	cryptotest.SetGlobalRandom(t, 1)
 	server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
 	values := make([]*big.Int, 0, 2)
 	for range 2 {
@@ -607,119 +622,74 @@ func TestExchangeGeneratesRandomPQForEachHandshake(t *testing.T) {
 		if bits := pq.BitLen(); bits != 61 && bits != 62 {
 			t.Fatalf("pq %d has bit length %d, want 61 or 62", i, bits)
 		}
-		p, q, ok := exchangeTestPQFactors(pq.Uint64())
-		if !ok {
-			t.Fatalf("pq %d = %s has no nontrivial factors", i, pq)
+		p, q := factors[i].p, factors[i].q
+		if p.BitLen() != 31 || q.BitLen() != 31 {
+			t.Fatalf("pq %d seeded draw factors have bit lengths %d and %d, want 31", i, p.BitLen(), q.BitLen())
 		}
-		if p == q {
-			t.Fatalf("pq %d uses repeated prime factors: %d", i, p)
+		if p.Cmp(q) == 0 {
+			t.Fatalf("pq %d seeded draw used repeated prime factors: %s", i, p)
 		}
-		pInt, qInt := new(big.Int).SetUint64(p), new(big.Int).SetUint64(q)
-		if pInt.BitLen() != 31 || qInt.BitLen() != 31 {
-			t.Fatalf("pq %d factors have bit lengths %d and %d, want 31", i, pInt.BitLen(), qInt.BitLen())
+		if !p.ProbablyPrime(20) || !q.ProbablyPrime(20) {
+			t.Fatalf("pq %d seeded draw factors are not both prime: %s, %s", i, p, q)
 		}
-		if !pInt.ProbablyPrime(20) || !qInt.ProbablyPrime(20) {
-			t.Fatalf("pq %d factors are not both prime: %s, %s", i, pInt, qInt)
+		// The seeded replay intentionally mirrors the server draw order: server nonce, p, then q.
+		if got := new(big.Int).Mul(p, q); got.Cmp(pq) != 0 {
+			t.Fatalf("pq %d = %s, want product %s from seeded server draw order (nonce, p, q)", i, pq, got)
 		}
 	}
 }
 
-// exchangeTestPQFactors factors the advertised value without using the gotd
-// client's deadline-bound factorizer.
-func exchangeTestPQFactors(n uint64) (uint64, uint64, bool) {
-	if n < 4 || new(big.Int).SetUint64(n).ProbablyPrime(20) {
-		return 0, 0, false
-	}
-	if n%2 == 0 {
-		return 2, n / 2, true
-	}
-	for c := uint64(1); ; c++ {
-		x, y, divisor := uint64(2), uint64(2), uint64(1)
-		for divisor == 1 {
-			x = exchangeTestPQStep(x, c, n)
-			y = exchangeTestPQStep(exchangeTestPQStep(y, c, n), c, n)
-			delta := x - y
-			if x < y {
-				delta = y - x
+type exchangePQFactorPair struct {
+	p *big.Int
+	q *big.Int
+}
+
+func exchangeTestPQFactors(t *testing.T, handshakes int) []exchangePQFactorPair {
+	t.Helper()
+	// This replay is coupled to exchange_server.go's draw order. The test runs in
+	// an isolated process so no other test can consume this seeded global stream.
+	reader := crypto.DefaultRand()
+	factors := make([]exchangePQFactorPair, 0, handshakes)
+	for range handshakes {
+		if _, err := crypto.RandInt128(reader); err != nil {
+			t.Fatalf("generate expected server nonce: %v", err)
+		}
+		p, err := rand.Prime(reader, 31)
+		if err != nil {
+			t.Fatalf("generate expected p factor: %v", err)
+		}
+		var q *big.Int
+		for {
+			q, err = rand.Prime(reader, 31)
+			if err != nil {
+				t.Fatalf("generate expected q factor: %v", err)
 			}
-			divisor = exchangeTestPQGCD(delta, n)
+			if p.Cmp(q) != 0 {
+				break
+			}
 		}
-		if divisor != n {
-			return divisor, n / divisor, true
-		}
+		factors = append(factors, exchangePQFactorPair{p: p, q: q})
 	}
-}
-
-func exchangeTestPQStep(x, c, n uint64) uint64 {
-	return (exchangeTestPQMultiplyMod(x, x, n) + c) % n
-}
-
-func exchangeTestPQMultiplyMod(x, y, n uint64) uint64 {
-	hi, lo := bits.Mul64(x, y)
-	_, remainder := bits.Div64(hi, lo, n)
-	return remainder
-}
-
-func exchangeTestPQGCD(a, b uint64) uint64 {
-	for b != 0 {
-		a, b = b, a%b
-	}
-	return a
+	return factors
 }
 
 func exchangeTestReadResPQ(t *testing.T, server *Server) mt.ResPQ {
 	t.Helper()
-	client, serverConn := transport.Intermediate.Pipe()
-	ctx, cancel := context.WithTimeout(t.Context(), exchange.DefaultTimeout)
-	serverDone := make(chan struct{})
-	var serverErr error
-	go func() {
-		_, serverErr = server.exchange(ctx, serverConn)
-		close(serverDone)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		if err := client.Close(); err != nil {
-			t.Errorf("close client transport: %v", err)
-		}
-		if err := serverConn.Close(); err != nil {
-			t.Errorf("close server transport: %v", err)
-		}
-		<-serverDone
-	})
-
 	nonce := bin.Int128{1}
 	frame := exchangeTestPlainFrame(t, int64(proto.NewMessageID(time.Now(), proto.MessageFromClient)), &mt.ReqPqMultiRequest{Nonce: nonce})
-	request := &bin.Buffer{Buf: frame}
-	if err := client.Send(ctx, request); err != nil {
-		if closeErr := client.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close client transport: %w", closeErr))
-		}
-		<-serverDone
-		t.Fatalf("send req_pq_multi: %v (server exchange: %v)", err, serverErr)
+	conn := &exchangeScriptConn{recv: [][]byte{frame}}
+	if _, err := server.exchange(context.Background(), conn); !errors.Is(err, io.EOF) {
+		t.Fatalf("server exchange after one req_pq_multi = %v, want EOF", err)
 	}
-	var response bin.Buffer
-	if err := client.Recv(ctx, &response); err != nil {
-		if closeErr := client.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close client transport: %w", closeErr))
-		}
-		<-serverDone
-		t.Fatalf("receive resPQ: %v (server exchange: %v)", err, serverErr)
+	if len(conn.sent) != 1 {
+		t.Fatalf("server sent %d replies for one req_pq_multi, want exactly one", len(conn.sent))
 	}
-	resPQ, ok := exchangeTestDecodeResPQ(response.Copy())
+	resPQ, ok := exchangeTestDecodeResPQ(conn.sent[0])
 	if !ok {
 		t.Fatal("decode resPQ response")
 	}
 	if resPQ.Nonce != nonce {
 		t.Fatalf("resPQ nonce = %v, want %v", resPQ.Nonce, nonce)
-	}
-	if err := client.Close(); err != nil {
-		<-serverDone
-		t.Fatalf("close client transport before server exchange returns: %v (server exchange: %v)", err, serverErr)
-	}
-	<-serverDone
-	if !isClientCloseError(serverErr) {
-		t.Fatalf("server exchange after client close = %v, want EOF or closed pipe", serverErr)
 	}
 	return resPQ
 }
