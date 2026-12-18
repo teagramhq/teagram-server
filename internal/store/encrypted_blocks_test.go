@@ -220,7 +220,6 @@ func TestSendEncryptedMessageOrderedAgainstBlock(t *testing.T) {
 // the original date and nothing delivered again, so the answer cannot tell
 // the sender whether the recipient received it or blocked them.
 func TestSendEncryptedMessageResendAfterAckKeepsAnswer(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

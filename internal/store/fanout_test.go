@@ -80,7 +80,6 @@ func dialogOf(t *testing.T, s *store.Store, ownerID, chatID int64) store.Dialog 
 }
 
 func TestSendChatMessageFansOutToEveryMember(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	a := mustUser(t, s, "+15551290001")
@@ -184,7 +183,6 @@ func TestSendChatMessageCarriesFileIDToEveryCopy(t *testing.T) {
 }
 
 func TestSendChatMessageRandomIDDedup(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -370,7 +368,6 @@ func TestSendChatMessageRetryKeepsReplyAfterTargetDeletion(t *testing.T) {
 }
 
 func TestSendChatMessageRejectsAbsentAndServiceReplyTargetsWithoutWrites(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -426,7 +423,6 @@ func TestSendChatMessageRejectsAbsentAndServiceReplyTargetsWithoutWrites(t *test
 }
 
 func TestEditChatMessageEveryCopy(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -510,7 +506,7 @@ func TestDeleteChatMessageEveryCopy(t *testing.T) {
 // service-message guard would buy nothing if the announcement stayed
 // deletable.
 func TestDeleteChatMessageAuthorization(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -769,7 +765,7 @@ func TestChatWriteSkipsMemberRemovedAfterSend(t *testing.T) {
 // sentinel every 1:1 row carries, so a chat-peer row holding it must be rejected
 // rather than walked as a fan-out, which would reach the whole 1:1 table.
 func TestChatWriteNeverTouchesOneToOneRows(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1233,7 +1229,7 @@ func TestDeleteChatMessageSelfOnlyByDepartedAuthor(t *testing.T) {
 // chat target deletes only the caller's copy, and a missing id still fails the
 // whole batch with no changes.
 func TestDeleteMessagesSelfOnlyAcrossPeerTypes(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

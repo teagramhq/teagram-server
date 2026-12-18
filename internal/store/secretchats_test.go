@@ -9,7 +9,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -343,7 +342,6 @@ func TestCreateSecretChatRequestDedupConcurrent(t *testing.T) {
 // sendEncryptedMessage path: create → accept → send, assert qts + bytes, then
 // assert dedup suppresses a second insert and qts bump.
 func TestSendEncryptedMessage(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

@@ -378,7 +378,6 @@ func TestPollSendValidationFailureLeavesNoMessageOrPoll(t *testing.T) {
 }
 
 func TestClosePollEmitsDurableEditForEachChatMemberAndIsIdempotent(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -441,7 +440,6 @@ func TestClosePollEmitsDurableEditForEachChatMemberAndIsIdempotent(t *testing.T)
 }
 
 func TestPollVotePersistsOneEventPerEntitledCopyOnlyForChanges(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -524,7 +522,7 @@ func TestPollVotePersistsOneEventPerEntitledCopyOnlyForChanges(t *testing.T) {
 }
 
 func TestPollVoteEventFailureRollsBackVoteAndPts(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
+	pgtest.SkipSQLite(t, "uses PostgreSQL trigger to inject a message-event failure")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -623,7 +621,6 @@ func TestPollVoteEnforcesQuizNoRevoteButAllowsIdenticalRetry(t *testing.T) {
 }
 
 func TestClosedPollRejectsAnIdenticalVoteRetry(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -766,7 +763,6 @@ func TestCreatePollSerializesWithConcurrentRestriction(t *testing.T) {
 }
 
 func TestPollRejectsUnownedAndInvalidMessageCopiesWithoutWrites(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -843,7 +839,6 @@ func TestPollRejectsUnownedAndInvalidMessageCopiesWithoutWrites(t *testing.T) {
 }
 
 func TestPollVoteReplacementCountsOneVoterAndSurvivesStoreReopen(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -890,6 +885,9 @@ func TestPollVoteReplacementCountsOneVoterAndSurvivesStoreReopen(t *testing.T) {
 	assertPollUpdateStateUnchanged(t, s, beforeInvalidVote)
 
 	// A second Store has no in-memory poll state to inherit from the first.
+	if err := s.Close(); err != nil {
+		t.Fatalf("close Store before reopen: %v", err)
+	}
 	restarted := openStore(t, dsn)
 	recovered, err := restarted.PollForMessage(ctx, member.ID, memberRef)
 	if err != nil {
@@ -969,7 +967,6 @@ func TestConcurrentFirstQuizVotesAllowOnlyOneSelection(t *testing.T) {
 }
 
 func TestVoteCloseRaceAndRepeatedClosePreservePollMetadata(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UnreadCountForOwner")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
