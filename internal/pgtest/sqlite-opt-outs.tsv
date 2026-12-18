@@ -40,6 +40,9 @@ TestAuthKeyProvisionalUnbound	calls SQLite PENDING auth-key queries or raw Postg
 TestAuthKeyProvisionalUsernameModeNoVerifier	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
 TestAuthKeysByUser	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
 TestAuthKeysEverBoundMigrationBackfillsExistingRows	uses PostgreSQL migration history and schema inspection
+TestAuthorizationMetadataClearsOnEveryUnbind	uses PostgreSQL session metadata fixtures and raw database connections
+TestAuthorizationMetadataClearsOnEveryUnbind/logout	calls SQLite PENDING query UnbindAuthKeyForLogout
+TestAuthorizationMetadataClearsOnEveryUnbind/reset_other_authorizations	calls SQLite PENDING query UnbindOtherAuthKeysForOwner
 TestAuthorizationTTLSettingsAreOwnerScopedAndRefreshCaller	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
 TestAuthorizationTTLSweepUsesOrderedBoundKeyIndex	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
 TestAuthorizationTouchWinsOverConcurrentSweep	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures

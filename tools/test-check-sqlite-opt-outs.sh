@@ -32,7 +32,10 @@ fi
 printf 'TestOne\tcorrected reason\n' > "$fixture/internal/pgtest/sqlite-opt-outs.tsv"
 (cd "$fixture" && ./tools/check-sqlite-opt-outs.sh "$base_with_manifest")
 
-printf 'TestTwo\treason two\n' >> "$fixture/internal/pgtest/sqlite-opt-outs.tsv"
+printf 'TestOne/subtest\tstill pending\n' > "$fixture/internal/pgtest/sqlite-opt-outs.tsv"
+(cd "$fixture" && ./tools/check-sqlite-opt-outs.sh "$base_with_manifest")
+
+printf 'TestTwo/subtest\treason two\n' >> "$fixture/internal/pgtest/sqlite-opt-outs.tsv"
 if (cd "$fixture" && ./tools/check-sqlite-opt-outs.sh "$base_with_manifest") >/dev/null 2>&1; then
 	echo 'added SQLite test opt-out unexpectedly passed' >&2
 	exit 1
