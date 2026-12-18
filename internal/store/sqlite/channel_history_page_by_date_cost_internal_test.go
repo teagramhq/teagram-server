@@ -33,6 +33,9 @@ func TestChannelHistoryPageByDateUsesBoundedStreamSeeksAtHistorySizes(t *testing
 	for _, statement := range []string{
 		`INSERT INTO users (id, kind) VALUES (1, 'bot')`,
 		`INSERT INTO channels (id, title, creator_id, ttl_period) VALUES (1, 'history cost', 1, 86400)`,
+		// This fixture measures history query plans; summary write maintenance
+		// is covered by dedicated tests and would dominate its 100k-row load.
+		`UPDATE channel_post_summary_state SET ready = 0, expiring_ready = 0 WHERE channel_id = 1`,
 		`INSERT INTO channel_state (channel_id) VALUES (1)`,
 		`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1)`,
 	} {

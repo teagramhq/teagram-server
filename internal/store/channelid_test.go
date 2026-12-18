@@ -54,7 +54,6 @@ func TestChannelsIDRequiresExplicitValue(t *testing.T) {
 // far under any realistic flake budget (20 draws land in increasing order with
 // probability 1/20!, and two draws land adjacent with probability 2/10^12).
 func TestCreateChannelDrawsSparseIDs(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

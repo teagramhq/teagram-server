@@ -167,8 +167,47 @@ func (s *Store) InitializeChannelPostSummaries(ctx context.Context, channelID in
 	if err = s.queriesForTx(populateTx).InitializeChannelPostSummaries(ctx, channelID); err != nil {
 		return fmt.Errorf("initialize channel post summaries: %w", err)
 	}
+	if err = s.markChannelPostDialogTTLPrefixesReady(ctx, populateTx, channelID); err != nil {
+		return fmt.Errorf("initialize channel dialog TTL prefixes: %w", err)
+	}
 	if err = populateTx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit channel post summary initialization: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) markChannelPostDialogTTLPrefixesReady(ctx context.Context, tx Tx, channelID int64) error {
+	if !s.isSQLite() {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `
+		UPDATE channel_post_dialog_ttl_state
+		SET ready = 1
+		WHERE channel_id = $1 AND ready = 0
+	`, channelID)
+	return err
+}
+
+func (s *Store) initializeChannelPostDialogTTLPrefixes(ctx context.Context, channelID int64) error {
+	if !s.isSQLite() {
+		return nil
+	}
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin channel %d dialog TTL prefix rebuild: %w", channelID, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
+	qtx := s.queriesForTx(tx)
+	if _, err = qtx.GetChannelState(ctx, channelID); errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: channel %d", ErrChannelPostSummaryChannelMissing, channelID)
+	} else if err != nil {
+		return fmt.Errorf("check channel %d state for dialog TTL prefix rebuild: %w", channelID, err)
+	}
+	if err = s.markChannelPostDialogTTLPrefixesReady(ctx, tx, channelID); err != nil {
+		return fmt.Errorf("rebuild channel %d dialog TTL prefixes: %w", channelID, err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit channel %d dialog TTL prefix rebuild: %w", channelID, err)
 	}
 	return nil
 }
@@ -340,13 +379,14 @@ func (s *Store) ChannelPostExpiringSummaryPending(ctx context.Context) (int64, e
 	return pending, nil
 }
 
-// InitializeChannelPostExpiringSummaries rebuilds the expiring-post nodes of up
-// to batchSize ready channels that still lack them, one transaction per channel,
-// and returns how many it rebuilt and how many channels remain pending. Group
-// history uses the cheap expiry subtraction for a channel only after its
-// rebuild, so the rollout is complete once remaining is zero with no error.
-// A channel that fails is skipped for this run and reported in the joined
-// error; progress and the pending count are returned either way.
+// InitializeChannelPostExpiringSummaries rebuilds dialog-preview TTL prefixes
+// on SQLite, then the expiring-post nodes for up to batchSize ready channels
+// that still lack them. Each rebuild commits per channel, and the method returns
+// how many expiring summaries it rebuilt and how many channels remain pending.
+// Group history uses the cheap expiry subtraction only after its rebuild, so
+// the rollout is complete once remaining is zero with no error. A channel that
+// fails is skipped for this run and reported in the joined error; progress and
+// the pending count are returned either way.
 func (s *Store) InitializeChannelPostExpiringSummaries(ctx context.Context, batchSize int) (initialized, remaining int64, err error) {
 	if batchSize < 1 || batchSize > ChannelPostExpiringSummaryMaxBatchSize {
 		return 0, 0, fmt.Errorf("initialize channel post expiring summaries: batch size must be between 1 and %d", ChannelPostExpiringSummaryMaxBatchSize)
@@ -387,12 +427,26 @@ func (s *Store) InitializeChannelPostExpiringSummaries(ctx context.Context, batc
 }
 
 func (s *Store) initializeChannelPostExpiringSummaries(ctx context.Context, channelID int64) (bool, error) {
+	if err := s.initializeChannelPostDialogTTLPrefixes(ctx, channelID); err != nil {
+		return false, err
+	}
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin channel %d expiring summary rebuild: %w", channelID, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	rebuilt, err := s.queriesForTx(tx).InitializeChannelPostExpiringSummaries(ctx, channelID)
+	qtx := s.queriesForTx(tx)
+	if _, err = qtx.GetChannelState(ctx, channelID); errors.Is(err, pgx.ErrNoRows) {
+		return false, fmt.Errorf("%w: channel %d", ErrChannelPostSummaryChannelMissing, channelID)
+	} else if err != nil {
+		return false, fmt.Errorf("check channel %d state for expiring summary rebuild: %w", channelID, err)
+	}
+	rebuilt, err := qtx.InitializeChannelPostExpiringSummaries(ctx, channelID)
+	if s.isSQLite() && errors.Is(err, pgx.ErrNoRows) {
+		// SQLite UPDATE ... RETURNING yields no row for an already-initialized or
+		// otherwise ineligible channel; the state check above excludes missing channels.
+		rebuilt, err = false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("rebuild channel %d expiring summaries: %w", channelID, err)
 	}

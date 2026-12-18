@@ -16,7 +16,6 @@ import (
 
 func mustChannel(t *testing.T, s *store.Store, creatorID int64, title string) store.Channel {
 	t.Helper()
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	ch, err := s.CreateChannel(context.Background(), creatorID, title, "", false)
 	if err != nil {
 		t.Fatalf("create channel: %v", err)
@@ -44,7 +43,6 @@ func postChannelThroughLocalIDFive(t *testing.T, s *store.Store, channelID, auth
 }
 
 func TestCreateChannelSeatsTheCreatorAsOwner(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -307,6 +305,7 @@ func TestHistoryFloorSurvivesIdempotentJoinAndUnbanAndRefreshesAfterLeave(t *tes
 }
 
 func TestJoinAndHistoryFlagChangeSerializeByChannelThenStateLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL row locks to verify channel state serialization")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -368,7 +367,6 @@ func TestJoinAndHistoryFlagChangeSerializeByChannelThenStateLock(t *testing.T) {
 }
 
 func TestSetChannelPreHistoryHiddenRequiresCreatorOrChangeInfoAdmin(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -416,7 +414,6 @@ func TestSetChannelPreHistoryHiddenRequiresCreatorOrChangeInfoAdmin(t *testing.T
 }
 
 func TestEditChannelUsernameRequiresChangeInfoToMakeMegagroupPublic(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -514,7 +511,7 @@ func TestEditChannelUsernameRequiresChangeInfoToMakeMegagroupPublic(t *testing.T
 }
 
 func TestJoinAfterPreHistoryToggleReturnsGetsTheNewFloor(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
+	pgtest.SkipSQLite(t, "uses PostgreSQL row locks to verify channel state serialization")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -688,7 +685,7 @@ func TestRejoinDoesNotClearABan(t *testing.T) {
 
 // 'infinity' is a permanent ban. pgx decodes it as a zero time.Time carrying an
 // infinity modifier, so a naive conversion turns it into a ban that expired in
-// year 1 — the one decode this type has to get right.
+// year 1. SQLite stores the same state as the year-9999 sentinel.
 func TestInfiniteBanIsPermanent(t *testing.T) {
 	t.Parallel()
 	s := open(t)
@@ -724,7 +721,6 @@ func roleOf(t *testing.T, s *store.Store, channelID, userID int64) int {
 }
 
 func TestSetChannelRolePromotesAndDemotesForTheCreatorOnly(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -767,7 +763,6 @@ func TestSetChannelRolePromotesAndDemotesForTheCreatorOnly(t *testing.T) {
 // G3: an admin holds no promotion right at all, and the rejection is the same
 // error an outsider gets.
 func TestSetChannelRoleRejectsAnAdminCaller(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -817,7 +812,6 @@ func TestSetChannelRoleRejectsAnAdminCaller(t *testing.T) {
 }
 
 func TestSetChannelBanAdminMayBanAMemberOnly(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -881,7 +875,6 @@ func TestSetChannelBanAdminMayBanAMemberOnly(t *testing.T) {
 // A banned caller has no rights on either method: the ban would otherwise be
 // toothless against an admin, whose row also survives leaving.
 func TestChannelRightsRejectABannedCaller(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -919,7 +912,6 @@ func TestChannelRightsRejectABannedCaller(t *testing.T) {
 }
 
 func TestChannelRightsRejectSelfAndAbsentTargets(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -962,7 +954,6 @@ func TestChannelRightsRejectSelfAndAbsentTargets(t *testing.T) {
 }
 
 func TestSetChannelBanForeverThenUnban(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -999,7 +990,6 @@ func TestSetChannelBanForeverThenUnban(t *testing.T) {
 // A ban outlives membership: leaving does not delete a banned row, so a re-join
 // on the same hash comes back banned and at the original join_pts.
 func TestBannedMemberCannotLeaveAwayTheBan(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1137,7 +1127,7 @@ func TestJoinChannelByInviteRejectsPastThePerAccountCap(t *testing.T) {
 // ErrNotMember. Both run concurrently because they must not serialise on one
 // another either.
 func TestChannelMutationsRejectNonMemberBeforeTheRowLock(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
+	pgtest.SkipSQLite(t, "uses PostgreSQL row locks to verify concurrent unauthorized mutations")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1267,6 +1257,7 @@ func TestRevokeChannelInvitePerHash(t *testing.T) {
 // JoinChannelByInvite would let the join read without blocking, close joinDone
 // before the sleep ends, and this assertion would fail.
 func TestConcurrentJoinAndRevokeJoinWins(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL invite row locks to verify concurrent join ordering")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1347,6 +1338,7 @@ func TestConcurrentJoinAndRevokeJoinWins(t *testing.T) {
 // start the join (blocks), commit the blocker. Revoke (first in queue) gets
 // the lock, commits. Join (second) gets the lock, sees revoked row, refuses.
 func TestConcurrentJoinAndRevokeRevokeWins(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL invite row locks to verify concurrent revoke ordering")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1415,6 +1407,7 @@ func TestConcurrentJoinAndRevokeRevokeWins(t *testing.T) {
 }
 
 func TestJoinChannelByInviteLocksChannelBeforeInvite(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL row-lock wait introspection to verify lock order")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1531,6 +1524,7 @@ func TestAddChannelMembersPreservesExistingMembershipState(t *testing.T) {
 }
 
 func TestAddChannelMembersRateLimitDeniesBeforeMembershipWrites(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL trigger DDL to verify rate-limit denial precedes inserts")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1569,6 +1563,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_channel_participant_insert_for_test()
 }
 
 func TestAddChannelMembersRateLimitDeniesBeforeAdmissionLocks(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL row locks to verify rate-limit denial precedes admission locks")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1650,6 +1645,7 @@ func TestAddChannelMembersEnforcesAccountCapAtAdmission(t *testing.T) {
 }
 
 func TestAddChannelMembersRateLimitChargesAtCapTargets(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL raw pool to inspect rate-limit charges")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1779,6 +1775,7 @@ func TestConcurrentAddChannelMembersEnforcesAccountCapAcrossChannels(t *testing.
 }
 
 func TestConcurrentAddChannelMembersAndPostChannelMessage(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL lock wait introspection for concurrency ordering")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -1853,6 +1850,7 @@ func TestConcurrentAddChannelMembersAndPostChannelMessage(t *testing.T) {
 }
 
 func TestAddChannelMembersRechecksAdminAfterChannelLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL lock wait introspection for concurrency ordering")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1912,7 +1910,7 @@ func TestAddChannelMembersRechecksAdminAfterChannelLock(t *testing.T) {
 // who passes the handler-level role check but is demoted to role 0 before the
 // store's write transaction commits is still refused.
 func TestSetChannelPinnedMessageRejectsDemotedAdmin(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
+	pgtest.SkipSQLite(t, "uses PostgreSQL row-lock wait introspection for membership revalidation")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1983,7 +1981,7 @@ func TestSetChannelPinnedMessageRejectsDemotedAdmin(t *testing.T) {
 // who passes the handler-level role check but is banned before the store's write
 // transaction commits is still refused.
 func TestSetChannelPinnedMessageRejectsBannedAdmin(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
+	pgtest.SkipSQLite(t, "uses PostgreSQL row-lock wait introspection for membership revalidation")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -2054,7 +2052,6 @@ func TestSetChannelPinnedMessageRejectsBannedAdmin(t *testing.T) {
 // TestSetChannelPinnedMessageAllowsLegitimateAdmin proves a legitimate admin
 // (role >= 1, not banned) can still pin and unpin messages.
 func TestSetChannelPinnedMessageAllowsLegitimateAdmin(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL savepoints for unique channel ID retries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
