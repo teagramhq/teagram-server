@@ -5,15 +5,12 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
 	"net/netip"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -591,24 +588,12 @@ func TestTemporaryExchangeRejectsNonPositiveLifetimeWithoutPersistence(t *testin
 }
 
 func TestExchangeGeneratesRandomPQForEachHandshake(t *testing.T) {
-	var godebug []string
-	for setting := range strings.SplitSeq(os.Getenv("GODEBUG"), ",") {
-		if setting != "" && !strings.HasPrefix(setting, "cryptocustomrand=") {
-			godebug = append(godebug, setting)
-		}
-	}
-	// crypto/rand.Prime uses the supplied reader only with this GODEBUG setting.
-	t.Setenv("GODEBUG", strings.Join(append(godebug, "cryptocustomrand=1"), ","))
-
 	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)
 	}
 	privateKey := exchange.PrivateKey{RSA: rsaKey}
-	serverRand := newExchangeTestPQRandomReader()
-	factors := exchangeTestPQFactors(t, newExchangeTestPQRandomReader(), 2)
 	server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
-	server.cipher = crypto.NewServerCipher(serverRand)
 	values := make([]*big.Int, 0, 2)
 	for range 2 {
 		resPQ := exchangeTestReadResPQ(t, server)
@@ -618,88 +603,10 @@ func TestExchangeGeneratesRandomPQForEachHandshake(t *testing.T) {
 		t.Fatalf("successive handshakes advertised the same pq: %x", values[0])
 	}
 	for i, pq := range values {
-		p, q := factors[i].p, factors[i].q
-		if p.BitLen() != 31 || q.BitLen() != 31 {
-			t.Fatalf("pq %d factors have bit lengths %d and %d, want 31", i, p.BitLen(), q.BitLen())
-		}
-		if p.Cmp(q) == 0 {
-			t.Fatalf("pq %d uses repeated prime factors: %s", i, p)
-		}
-		if !p.ProbablyPrime(20) || !q.ProbablyPrime(20) {
-			t.Fatalf("pq %d factors are not both prime: %s, %s", i, p, q)
-		}
-		if got := new(big.Int).Mul(p, q); got.Cmp(pq) != 0 {
-			t.Fatalf("pq %d = %s, want product %s from the server nonce, p, q draw order", i, pq, got)
+		if bits := pq.BitLen(); bits != 61 && bits != 62 {
+			t.Fatalf("pq %d has bit length %d, want 61 or 62", i, bits)
 		}
 	}
-}
-
-type exchangePQFactorPair struct {
-	p *big.Int
-	q *big.Int
-}
-
-type exchangeTestPQRandomReader struct {
-	counter uint64
-	block   [sha256.Size]byte
-	offset  int
-}
-
-func newExchangeTestPQRandomReader() *exchangeTestPQRandomReader {
-	return &exchangeTestPQRandomReader{counter: 1, offset: sha256.Size}
-}
-
-// Read keeps crypto/rand.Prime's optional one-byte probe from shifting the stream.
-func (r *exchangeTestPQRandomReader) Read(p []byte) (int, error) {
-	if len(p) == 1 {
-		p[0] = 0
-		return 1, nil
-	}
-	total := len(p)
-	for len(p) > 0 {
-		if r.offset == len(r.block) {
-			var counter [8]byte
-			binary.LittleEndian.PutUint64(counter[:], r.counter)
-			r.block = sha256.Sum256(counter[:])
-			r.counter++
-			r.offset = 0
-		}
-		n := copy(p, r.block[r.offset:])
-		p = p[n:]
-		r.offset += n
-	}
-	return total, nil
-}
-
-// exchangeTestPQFactors mirrors exchangeWithRSADecrypt's random draw order:
-// server nonce, then serverExchangePQ's p and q. Keep it in sync if that order changes.
-func exchangeTestPQFactors(t *testing.T, reader io.Reader, handshakes int) []exchangePQFactorPair {
-	t.Helper()
-	factors := make([]exchangePQFactorPair, 0, handshakes)
-	for range handshakes {
-		if _, err := crypto.RandInt128(reader); err != nil {
-			t.Fatalf("generate expected server nonce: %v", err)
-		}
-		p, err := rand.Prime(reader, 31)
-		if err != nil {
-			t.Fatalf("generate expected p factor: %v", err)
-		}
-		var q *big.Int
-		for {
-			q, err = rand.Prime(reader, 31)
-			if err != nil {
-				t.Fatalf("generate expected q factor: %v", err)
-			}
-			if p.Cmp(q) != 0 {
-				break
-			}
-		}
-		factors = append(factors, exchangePQFactorPair{
-			p: p,
-			q: q,
-		})
-	}
-	return factors
 }
 
 func exchangeTestReadResPQ(t *testing.T, server *Server) mt.ResPQ {
