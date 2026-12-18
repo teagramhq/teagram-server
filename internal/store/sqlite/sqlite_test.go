@@ -2495,6 +2495,95 @@ func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
 	}
 }
 
+func TestExpiredExecDeadlineDoesNotPoisonCloseAfterParentCancel(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "expired-exec-close.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	var releaseExecOnce sync.Once
+	releaseExec := make(chan struct{})
+	releaseBlockedExec := func() { releaseExecOnce.Do(func() { close(releaseExec) }) }
+	closeCalled := false
+	t.Cleanup(func() {
+		releaseBlockedExec()
+		if !closeCalled {
+			if err := h.Close(); err != nil {
+				t.Errorf("close SQLite database during cleanup: %v", err)
+			}
+		}
+	})
+	if err := h.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	execStarted := make(chan struct{})
+	h.writer = sql.OpenDB(&blockingExecConnector{blocks: map[string]blockingExec{
+		"BLOCKED STATEMENT": {started: execStarted, release: releaseExec},
+	}})
+	h.writer.SetMaxOpenConns(1)
+	h.serverAdminGuard = false
+
+	parentCtx, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+	tx, err := h.BeginWriteTx(parentCtx)
+	if err != nil {
+		t.Fatalf("begin write transaction: %v", err)
+	}
+	childCtx, cancelChild := context.WithTimeout(parentCtx, 20*time.Millisecond)
+	defer cancelChild()
+	execDone := make(chan error, 1)
+	go func() {
+		_, err := tx.ExecContext(childCtx, "BLOCKED STATEMENT")
+		execDone <- err
+	}()
+	select {
+	case <-execStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("statement did not reach the blocked driver")
+	}
+	select {
+	case <-childCtx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("statement child deadline did not expire")
+	}
+	cancelParent()
+
+	groupedBackend, ok := tx.backend.(groupedTxBackend)
+	if !ok {
+		t.Fatal("write transaction does not use the grouped backend")
+	}
+	groupTx := groupedBackend.tx
+	select {
+	case command := <-groupTx.commands:
+		if command.kind != groupedRollback {
+			t.Fatalf("queued command kind = %d, want groupedRollback", command.kind)
+		}
+		groupTx.commands <- command
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent cancellation did not queue transaction rollback")
+	}
+	releaseBlockedExec()
+	select {
+	case err := <-execDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ExecContext() error = %v, want the child deadline", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ExecContext did not return after releasing the driver")
+	}
+
+	closeCalled = true
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- h.Close() }()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() recorded the statement deadline as a lifecycle error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() did not finish after statement and rollback cleanup")
+	}
+}
+
 func TestGroupedRollbackRecordsOpenRowsCloseError(t *testing.T) {
 	for _, test := range []struct {
 		name     string

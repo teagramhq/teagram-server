@@ -4,7 +4,6 @@ TestAddChannelMembersRateLimitDeniesBeforeAdmissionLocks	uses PostgreSQL row loc
 TestAddChannelMembersRateLimitDeniesBeforeMembershipWrites	uses PostgreSQL trigger DDL to verify rate-limit denial precedes inserts
 TestAddChannelMembersRechecksAdminAfterChannelLock	uses PostgreSQL lock wait introspection for concurrency ordering
 TestAddChatUserAlreadyMemberChangesNothing	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
-TestAddChatUserAnnouncesToEveryMemberIncludingTheNewOne	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestAddChatUserAtCapRejectsAndWritesNothing	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestAlbumGrantsLockInAscendingFileOrder	tests PostgreSQL row-lock ordering for album grants
 TestAllocateAndCompleteFileSurvivesEraserRowLockFirst	calls SQLite PENDING query AllocatedFileIDCeiling
@@ -153,11 +152,9 @@ TestChatByID	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtu
 TestChatControlsReadRightsAfterConcurrentRestriction	uses direct pgx connections and Postgres lock contention
 TestChatCreatorCanRevokeDeleteEveryCurrentCopy	uses PostgreSQL advisory locks in chat membership changes
 TestChatCurrentPhotoForeignKeyRefusesDeletionUntilCleared	calls SQLite PENDING query MarkPhotoFileStored
-TestChatDedupFallbackToCurrentPtsIsLogged	calls SQLite PENDING queries for message locking or unread state
 TestChatDedupPtsFollowTheSendTimeRecipients	calls SQLite PENDING queries for message locking or unread state
 TestChatListInfoSnapshotReturnsCountsFor100Chats	uses PostgreSQL generate_series and raw SQL fixtures for chat counts
 TestChatMutationAuthorityRefusalDoesNotTakeOwnerLock	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
-TestChatMutationsCommitMembershipWithTheirAnnouncement	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestChatMutationsRejectNonMemberBeforeTheRowLock	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestChatMutationsRejectNonMemberCaller	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestChatPhotoAttachFailsAfterFileRowIsDeleted	calls SQLite PENDING query MarkPhotoFileStored
@@ -497,7 +494,6 @@ TestMigrationReplayLockUsesAdminDatabase	uses PostgreSQL migration history and s
 TestMigrationsInstallPgStatStatements	uses PostgreSQL migration history and schema inspection
 TestNeverBoundAuthKeySweepUsesPartialIndex	uses PostgreSQL auth-key locks, plans, or SQLite PENDING auth-key queries
 TestNewGroupChannelPermissionStateDefaults	uses a PostgreSQL connection to inspect raw permission fields
-TestNoFallbackLoggedOnAnOrdinaryResend	calls SQLite PENDING queries for message locking or unread state
 TestNotifierBuffersTransactionNotificationsUntilCommit	uses PostgreSQL LISTEN/NOTIFY listener transport
 TestNotifyFanoutSharesOneBudgetWhenPoolIsSaturated	tests PostgreSQL pool saturation and notification deadlines
 TestNotifyHasFiniteBudgetWhenPoolIsSaturated	tests PostgreSQL pool saturation and notification deadlines
@@ -581,7 +577,6 @@ TestPollCustomEmojiLookupsStartFromRequestedIDsAtScale	runs PostgreSQL query pla
 TestPollDescriptionCustomEmojiFollowsChannelVisibility	calls SQLite PENDING query StickerFilesForOwner
 TestPollDescriptionCustomEmojiFollowsPrivateMessageVisibility	calls SQLite PENDING query StickerFilesForOwner
 TestPollDescriptionMigrationUpgradesMainSchema	uses PostgreSQL migration history and schema inspection
-TestPollSendValidationFailureLeavesNoMessageOrPoll	uses PostgreSQL raw pool to verify poll rows are unchanged
 TestPollVoteEventFailureRollsBackVoteAndPts	uses PostgreSQL trigger to inject a message-event failure
 TestPostChannelAlbumReplyRespectsHistoryFloor	calls SQLite PENDING query MarkPhotoFileStored
 TestPostChannelAlbumReversedGrantOrderAcrossChannels	calls SQLite PENDING query MarkPhotoFileStored
@@ -646,12 +641,9 @@ TestReadHistoryWithStaleMaxPreservesUnreadCount	uses PostgreSQL raw query pools 
 TestReadLegacyFlatPartKey	calls SQLite PENDING query UpsertUploadPart
 TestReadyDisjointChatFanoutsOverlapWithReversedPostingBucketCollisions	uses PostgreSQL full-text search and raw posting-table assertions
 TestRegistrationInviteHistoryLookupIndexes	uses PostgreSQL-only invite SQL or row-lock fixtures
-TestRemoveChatUserAllowsMemberSelfLeaveButNotCreatorSelfLeave	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
-TestRemoveChatUserAnnouncesToTheRemovedUser	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestRemoveChatUserCannotRemoveCreator	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestRemoveChatUserNotAMemberChangesNothing	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestRemoveChatUserRequiresCreatorForOtherMembers	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
-TestRemoveChatUserSelfLeave	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestRemoveStickerSetThumbnailItemClearsReferenceAndChangesHash	calls SQLite PENDING query StickerFilesForOwner
 TestRemovedCustomEmojiCannotBeReferencedByMessagesOrChannelPosts	calls SQLite PENDING query StickerFilesForOwner
 TestRemovedMemberCannotEditOrDeleteChatMessage	uses PostgreSQL advisory locks in chat membership changes
@@ -716,7 +708,6 @@ TestSelfMessageOperationsDoNotMirrorWithinOwner	calls SQLite PENDING query PollI
 TestSendBotMessageRefusesAUserWhoBlockedTheBotWithoutWriting	calls SQLite PENDING queries for bot eligibility and message delivery
 TestSendChatAlbumFansOutAndChecksEveryItemsRights	calls SQLite PENDING query MarkPhotoFileStored
 TestSendChatMediaFanOutIsAllOrNothing	uses StorePool raw SQL to erase a file row
-TestSendChatMessageDedupReportsTheStoredPts	calls SQLite PENDING queries for message locking or unread state
 TestSendChatMessageRejectsNonMemberBeforeTheRowLock	uses PostgreSQL row lock contention for chat membership checks
 TestSendChatMessageRejectsNonMemberSender	uses PostgreSQL advisory locks for chat membership updates
 TestSendChatMessageRetryKeepsReplyAfterTargetDeletion	calls SQLite PENDING query PollIDsForMessageCopies
@@ -755,7 +746,6 @@ TestSetChatPhotoRejectsPreviouslyReferencedOrNonPhotoFiles	calls SQLite PENDING 
 TestSetChatPhotoReplaceClearKeepsFrozenMemberHistory	calls SQLite PENDING query MarkPhotoFileStored
 TestSetChatPinnedMessageRejectsDeletedMessage	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetChatPinnedMessageRejectsWrongPeerMessage	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
-TestSetChatTitleAnnouncesToEveryMember	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetChatTitleRejectsRestrictedMember	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetPendingUserPersistsAndRefreshesDatabaseStart	uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures
 TestStagePendingUserWritesPasswordChallengeDiagnostic	calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL

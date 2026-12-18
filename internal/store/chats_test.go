@@ -53,7 +53,6 @@ func assertService(t *testing.T, s *store.Store, ownerID, localID int64, fanoutI
 }
 
 func TestAddChatUserAnnouncesToEveryMemberIncludingTheNewOne(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -156,7 +155,6 @@ func TestAddChatUserAtCapRejectsAndWritesNothing(t *testing.T) {
 }
 
 func TestRemoveChatUserAnnouncesToTheRemovedUser(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -298,7 +296,6 @@ func TestRemoveChatUserCannotRemoveCreator(t *testing.T) {
 }
 
 func TestRemoveChatUserAllowsMemberSelfLeaveButNotCreatorSelfLeave(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -326,7 +323,6 @@ func TestRemoveChatUserAllowsMemberSelfLeaveButNotCreatorSelfLeave(t *testing.T)
 // TestRemoveChatUserSelfLeave is the F4 exception: the announcement's sender is
 // no longer a member by the time the fan-out runs, and it must still be written.
 func TestRemoveChatUserSelfLeave(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -353,7 +349,6 @@ func TestRemoveChatUserSelfLeave(t *testing.T) {
 }
 
 func TestSetChatTitleAnnouncesToEveryMember(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -687,7 +682,6 @@ func TestChatMutationAuthorityRefusalDoesNotTakeOwnerLock(t *testing.T) {
 // after a rejected one neither is — and structurally, by there being no commit
 // between the mutation and the fan-out in either method.
 func TestChatMutationsCommitMembershipWithTheirAnnouncement(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

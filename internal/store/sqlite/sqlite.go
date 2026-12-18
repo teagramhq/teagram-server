@@ -993,7 +993,10 @@ func (tx *Tx) recordRollbackError(err error) {
 		}
 	}
 	if _, grouped := tx.backend.(groupedTxBackend); grouped && tx.ctx != nil {
-		if ctxErr := tx.ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) && errors.Unwrap(err) == nil {
+		// A completed statement can return a child-context error that differs
+		// from the parent transaction's cancellation; it is not rollback failure.
+		if ctxErr := tx.ctx.Err(); ctxErr != nil &&
+			(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && errors.Unwrap(err) == nil {
 			if _, joined := err.(interface{ Unwrap() []error }); !joined {
 				slog.Warn("sqlite: transaction rollback returned a context error", "err", err)
 				return

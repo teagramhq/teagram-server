@@ -321,7 +321,6 @@ func TestCreatePollValidatesFixedAnswersBeforeRandomIDDedup(t *testing.T) {
 }
 
 func TestPollSendValidationFailureLeavesNoMessageOrPoll(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL raw pool to verify poll rows are unchanged")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
