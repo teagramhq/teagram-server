@@ -6,22 +6,18 @@ ChannelHistoryUsersForViewer	unnest
 ChannelMessageReactionListForMember	MATERIALIZED CTE
 CloudDraftsForPeers	unnest
 CommonChatsForUsers	cast to text[]
-ConfirmErasureFlushPosition	PostgreSQL data-modifying CTE
 ConsumeUploadGrants	unnest
 ContactsWithUsers	MATERIALIZED CTE
 DialogUnreadMarksForPeers	unnest
 EntitledUserIDs	unnest
 EvaluateLastSeenPrivacy	unnest
 ExistingOpenUserStickerSetReportTargets	unnest
-ExtendMessageDeleteReceiptRetention	MATERIALIZED CTE
 FileForDownload	PostgreSQL function message_custom_emoji_document_ids
 GetPublicSendCodeIPPhoneUsage	PostgreSQL boolean aggregate
 GetSendCodeIPPhoneUsage	PostgreSQL boolean aggregate
 HistoryPageAround	MATERIALIZED CTE
 InsertLastSeenPrivacyAllowedUsers	unnest
 InsertLastSeenPrivacyDisallowedUsers	unnest
-InsertMessageDeleteNoChangeReceipt	CTE INSERT
-InsertSavedGIF	cast to text[]
 LiveProfilePhotosForDeletion	cast to bigint[]
 MarkPhotoFileStored	cast to text[]
 MessageReactionListForOwner	MATERIALIZED CTE
@@ -39,8 +35,6 @@ SetCodeByHashAndPhone	PostgreSQL regex operator
 SetInstalledStickerSetPositions	unnest
 StickerFilesForOwner	unnest
 StickerFilesForUserSet	unnest
-SweepExpiredAuthorizationBatch	MATERIALIZED CTE
-SweepNeverBoundAuthKeyBatch	MATERIALIZED CTE
 UnbindAuthKeyForLogout	MATERIALIZED CTE
 UnbindOtherAuthKeysForOwner	MATERIALIZED CTE
 UpsertUploadPart	PostgreSQL data-modifying CTE

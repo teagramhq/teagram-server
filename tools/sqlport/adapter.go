@@ -204,7 +204,12 @@ func sqliteConvertValue(source reflect.Value, target reflect.Type) (reflect.Valu
 			sourceField := source.FieldByName(field.Name)
 			if !sourceField.IsValid() {
 				if i >= source.NumField() {
-					return reflect.Value{}, fmt.Errorf("SQLite adapter source %s is missing field %s", source.Type(), field.Name)
+						switch field.Name {
+						case "TestStatementAtUnixMicros", "TestTransactionAtUnixMicros", "TestClockUnixMicros":
+							continue
+						default:
+							return reflect.Value{}, fmt.Errorf("SQLite adapter source %s is missing field %s", source.Type(), field.Name)
+						}
 				}
 				// sqlc may name a SQLite expression ColumnN even when the shared
 				// Postgres query gives that output an explicit alias. Both generators
@@ -449,8 +454,15 @@ func writePortedMethod(source *strings.Builder, method adapterMethod, sqliteMeth
 	if len(method.params) > 0 && method.params[0].name == "ctx" {
 		parameterStart = 1
 	}
-	if len(sqliteMethod.params) != len(method.params)-parameterStart {
-		return fmt.Errorf("SQLite generated query method %s has %d parameters, Querier has %d", method.name, len(sqliteMethod.params), len(method.params)-parameterStart)
+	standaloneSQLiteOnlyArgs := 0
+	for _, argument := range sqliteOnlyQueryArgs[method.name] {
+		if argument.parameter != "" {
+			standaloneSQLiteOnlyArgs++
+		}
+	}
+	wantSQLiteParams := len(method.params) - parameterStart + standaloneSQLiteOnlyArgs
+	if len(sqliteMethod.params) != wantSQLiteParams {
+		return fmt.Errorf("SQLite generated query method %s has %d parameters, want %d including SQLite-only arguments", method.name, len(sqliteMethod.params), wantSQLiteParams)
 	}
 	resultCount := len(method.results) - 1
 	if len(sqliteMethod.results) != resultCount {
@@ -469,6 +481,11 @@ func writePortedMethod(source *strings.Builder, method adapterMethod, sqliteMeth
 		writeConversionError(source, method.results, "err")
 		callArgs = append(callArgs, converted)
 		queryParamIndex++
+	}
+	for _, argument := range sqliteOnlyQueryArgs[method.name] {
+		if argument.parameter != "" {
+			callArgs = append(callArgs, "nil")
+		}
 	}
 	if resultCount == 0 {
 		assignment := ":="

@@ -3512,8 +3512,25 @@ func (q *sqliteQuerier) CompleteProfileUploadReceipt(ctx context.Context, arg db
 }
 
 func (q *sqliteQuerier) ConfirmErasureFlushPosition(ctx context.Context, arg db.ConfirmErasureFlushPositionParams) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "ConfirmErasureFlushPosition"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.ConfirmErasureFlushPositionParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ConfirmErasureFlushPosition(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) ConsumeCode(ctx context.Context, arg db.ConsumeCodeParams) (int64, error) {
@@ -6311,8 +6328,25 @@ func (q *sqliteQuerier) ExpiredMessageRandomIDs(ctx context.Context, arg db.Expi
 }
 
 func (q *sqliteQuerier) ExtendMessageDeleteReceiptRetention(ctx context.Context, arg db.ExtendMessageDeleteReceiptRetentionParams) (db.ExtendMessageDeleteReceiptRetentionRow, error) {
-	var zero0 db.ExtendMessageDeleteReceiptRetentionRow
-	return zero0, &QueryNotPortedError{Query: "ExtendMessageDeleteReceiptRetention"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.ExtendMessageDeleteReceiptRetentionParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ExtendMessageDeleteReceiptRetentionRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ExtendMessageDeleteReceiptRetention(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ExtendMessageDeleteReceiptRetentionRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.ExtendMessageDeleteReceiptRetentionRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ExtendMessageDeleteReceiptRetentionRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) FileExistsForBlob(ctx context.Context, id int64) (bool, error) {
@@ -7830,8 +7864,25 @@ func (q *sqliteQuerier) InsertMessage(ctx context.Context, arg db.InsertMessageP
 }
 
 func (q *sqliteQuerier) InsertMessageDeleteNoChangeReceipt(ctx context.Context, arg db.InsertMessageDeleteNoChangeReceiptParams) (db.MessageDeleteReceipt, error) {
-	var zero0 db.MessageDeleteReceipt
-	return zero0, &QueryNotPortedError{Query: "InsertMessageDeleteNoChangeReceipt"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertMessageDeleteNoChangeReceiptParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.MessageDeleteReceipt
+		return zero, err
+	}
+	sqliteResult, err := q.queries.InsertMessageDeleteNoChangeReceipt(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.MessageDeleteReceipt
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.MessageDeleteReceipt](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.MessageDeleteReceipt
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) InsertMessageDeletePendingReceipt(ctx context.Context, arg db.InsertMessageDeletePendingReceiptParams) (db.MessageDeleteReceipt, error) {
@@ -8059,8 +8110,25 @@ func (q *sqliteQuerier) InsertRegistrationInvite(ctx context.Context, arg db.Ins
 }
 
 func (q *sqliteQuerier) InsertSavedGIF(ctx context.Context, arg db.InsertSavedGIFParams) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "InsertSavedGIF"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertSavedGIFParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.InsertSavedGIF(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) InsertSecretChat(ctx context.Context, arg db.InsertSecretChatParams) (db.SecretChat, error) {
@@ -12323,8 +12391,25 @@ func (q *sqliteQuerier) SweepExpiredAdminSessions(ctx context.Context) (int64, e
 }
 
 func (q *sqliteQuerier) SweepExpiredAuthorizationBatch(ctx context.Context, batch int32) ([]db.SweepExpiredAuthorizationBatchRow, error) {
-	var zero0 []db.SweepExpiredAuthorizationBatchRow
-	return zero0, &QueryNotPortedError{Query: "SweepExpiredAuthorizationBatch"}
+	sqliteArg0, err := sqliteConvert[int32](batch)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SweepExpiredAuthorizationBatchRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SweepExpiredAuthorizationBatch(ctx, sqliteArg0, nil)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SweepExpiredAuthorizationBatchRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SweepExpiredAuthorizationBatchRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SweepExpiredAuthorizationBatchRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) SweepExpiredPublicSendCodeIPCalls(ctx context.Context) (int64, error) {
@@ -12500,8 +12585,25 @@ func (q *sqliteQuerier) SweepExpiredTemporaryAuthKeyBatch(ctx context.Context, b
 }
 
 func (q *sqliteQuerier) SweepNeverBoundAuthKeyBatch(ctx context.Context, arg db.SweepNeverBoundAuthKeyBatchParams) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "SweepNeverBoundAuthKeyBatch"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.SweepNeverBoundAuthKeyBatchParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SweepNeverBoundAuthKeyBatch(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) TakeOverErasureFlushClaim(ctx context.Context, arg db.TakeOverErasureFlushClaimParams) (db.TakeOverErasureFlushClaimRow, error) {
@@ -14259,7 +14361,12 @@ func sqliteConvertValue(source reflect.Value, target reflect.Type) (reflect.Valu
 			sourceField := source.FieldByName(field.Name)
 			if !sourceField.IsValid() {
 				if i >= source.NumField() {
-					return reflect.Value{}, fmt.Errorf("SQLite adapter source %s is missing field %s", source.Type(), field.Name)
+					switch field.Name {
+					case "TestStatementAtUnixMicros", "TestTransactionAtUnixMicros", "TestClockUnixMicros":
+						continue
+					default:
+						return reflect.Value{}, fmt.Errorf("SQLite adapter source %s is missing field %s", source.Type(), field.Name)
+					}
 				}
 				// sqlc may name a SQLite expression ColumnN even when the shared
 				// Postgres query gives that output an explicit alias. Both generators

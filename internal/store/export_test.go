@@ -751,6 +751,27 @@ func BeginForTest(ctx context.Context, s *Store) (Tx, error) {
 	return tx, nil
 }
 
+func SQLiteTransactionStartedAtForTest(tx Tx) (time.Time, bool) {
+	if notifying, ok := tx.(*notifyingTx); ok {
+		return SQLiteTransactionStartedAtForTest(notifying.Tx)
+	}
+	sqliteTx, ok := tx.(*sqlitePoolTx)
+	if !ok || sqliteTx == nil {
+		return time.Time{}, false
+	}
+	at, valid := sqliteTx.TransactionStartedAtUnixMicros()
+	if !valid {
+		return time.Time{}, false
+	}
+	return time.UnixMicro(at).UTC(), true
+}
+
+func QueriesForTest(s *Store) Querier { return s.q }
+
+func QueriesForTxForTest(s *Store, tx Tx) Querier { return s.queriesForDBTX(tx) }
+
+func StoreIsSQLiteForTest(s *Store) bool { return s.isSQLite() }
+
 func ExecStoreSQLForTest(ctx context.Context, s *Store, query string, args ...any) error {
 	_, err := s.pool.Exec(ctx, query, args...)
 	return err

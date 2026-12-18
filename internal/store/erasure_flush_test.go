@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
@@ -48,7 +49,7 @@ type erasureFlushProof struct {
 	arrivalSeq int64
 }
 
-func erasureFlushOutbox(t *testing.T, ctx context.Context, q *db.Queries, epoch int64, n int64) erasureFlushStream {
+func erasureFlushOutbox(t *testing.T, ctx context.Context, q store.Querier, epoch int64, n int64) erasureFlushStream {
 	t.Helper()
 	stream := erasureLedgerStream(t)
 	s := erasureFlushStream{epoch: epoch, stream: stream[:]}
@@ -79,25 +80,25 @@ func erasureFlushHolder(t *testing.T) []byte {
 	return key[:]
 }
 
-func erasureFlushGrant(ctx context.Context, q *db.Queries, s erasureFlushStream, holder []byte, position int64) (int64, error) {
+func erasureFlushGrant(ctx context.Context, q store.Querier, s erasureFlushStream, holder []byte, position int64) (int64, error) {
 	return q.GrantErasureFlushClaim(ctx, db.GrantErasureFlushClaimParams{
 		Holder: holder, Epoch: s.epoch, StreamID: s.stream, Position: position,
 	})
 }
 
-func erasureFlushAdvance(ctx context.Context, q *db.Queries, s erasureFlushStream, holder []byte, generation, position int64) (int64, error) {
+func erasureFlushAdvance(ctx context.Context, q store.Querier, s erasureFlushStream, holder []byte, generation, position int64) (int64, error) {
 	return q.AdvanceErasureFlushClaim(ctx, db.AdvanceErasureFlushClaimParams{
 		Epoch: s.epoch, StreamID: s.stream, Holder: holder, Generation: generation, Position: position,
 	})
 }
 
-func erasureFlushTakeOver(ctx context.Context, q *db.Queries, s erasureFlushStream, holder []byte, generation int64) (db.TakeOverErasureFlushClaimRow, error) {
+func erasureFlushTakeOver(ctx context.Context, q store.Querier, s erasureFlushStream, holder []byte, generation int64) (db.TakeOverErasureFlushClaimRow, error) {
 	return q.TakeOverErasureFlushClaim(ctx, db.TakeOverErasureFlushClaimParams{
 		Holder: holder, Epoch: s.epoch, StreamID: s.stream, Generation: generation,
 	})
 }
 
-func erasureFlushConfirm(ctx context.Context, q *db.Queries, s erasureFlushStream, seq, generation int64, proof erasureFlushProof) (int64, error) {
+func erasureFlushConfirm(ctx context.Context, q store.Querier, s erasureFlushStream, seq, generation int64, proof erasureFlushProof) (int64, error) {
 	return q.ConfirmErasureFlushPosition(ctx, db.ConfirmErasureFlushPositionParams{
 		Checksum:     proof.checksum,
 		ArrivalSeq:   proof.arrivalSeq,
@@ -110,7 +111,7 @@ func erasureFlushConfirm(ctx context.Context, q *db.Queries, s erasureFlushStrea
 	})
 }
 
-func erasureFlushMustGrant(t *testing.T, ctx context.Context, q *db.Queries, s erasureFlushStream, holder []byte, position int64) int64 {
+func erasureFlushMustGrant(t *testing.T, ctx context.Context, q store.Querier, s erasureFlushStream, holder []byte, position int64) int64 {
 	t.Helper()
 	generation, err := erasureFlushGrant(ctx, q, s, holder, position)
 	if err != nil {
@@ -119,7 +120,7 @@ func erasureFlushMustGrant(t *testing.T, ctx context.Context, q *db.Queries, s e
 	return generation
 }
 
-func erasureFlushMustAdvance(t *testing.T, ctx context.Context, q *db.Queries, s erasureFlushStream, holder []byte, generation, position int64) int64 {
+func erasureFlushMustAdvance(t *testing.T, ctx context.Context, q store.Querier, s erasureFlushStream, holder []byte, generation, position int64) int64 {
 	t.Helper()
 	next, err := erasureFlushAdvance(ctx, q, s, holder, generation, position)
 	if err != nil {
@@ -131,7 +132,7 @@ func erasureFlushMustAdvance(t *testing.T, ctx context.Context, q *db.Queries, s
 	return next
 }
 
-func erasureFlushWantConfirm(t *testing.T, ctx context.Context, q *db.Queries, s erasureFlushStream, seq, generation int64, proof erasureFlushProof, want int64) {
+func erasureFlushWantConfirm(t *testing.T, ctx context.Context, q store.Querier, s erasureFlushStream, seq, generation int64, proof erasureFlushProof, want int64) {
 	t.Helper()
 	got, err := erasureFlushConfirm(ctx, q, s, seq, generation, proof)
 	if err != nil {
@@ -149,7 +150,7 @@ func erasureFlushWantNoRow(t *testing.T, what string, err error) {
 	}
 }
 
-func erasureFlushConfirmations(t *testing.T, ctx context.Context, q *db.Queries, s erasureFlushStream) []db.ErasureFlushConfirmation {
+func erasureFlushConfirmations(t *testing.T, ctx context.Context, q store.Querier, s erasureFlushStream) []db.ErasureFlushConfirmation {
 	t.Helper()
 	rows, err := q.ErasureFlushStreamConfirmations(ctx, db.ErasureFlushStreamConfirmationsParams{Epoch: s.epoch, StreamID: s.stream})
 	if err != nil {
@@ -160,7 +161,7 @@ func erasureFlushConfirmations(t *testing.T, ctx context.Context, q *db.Queries,
 
 // erasureFlushWantStored asserts the stream's confirmations are exactly proofs,
 // keyed by seq.
-func erasureFlushWantStored(t *testing.T, ctx context.Context, q *db.Queries, s erasureFlushStream, proofs map[int64]erasureFlushProof) {
+func erasureFlushWantStored(t *testing.T, ctx context.Context, q store.Querier, s erasureFlushStream, proofs map[int64]erasureFlushProof) {
 	t.Helper()
 	rows := erasureFlushConfirmations(t, ctx, q, s)
 	if len(rows) != len(proofs) {
@@ -349,10 +350,10 @@ func TestErasureFlushQueriesNeverRewriteEvidence(t *testing.T) {
 // TestErasureFlushSerialOrderAndImmutableConfirmation is the ticket's example:
 // n+1 is never claimed before n confirms, and a confirmed row never changes.
 func TestErasureFlushSerialOrderAndImmutableConfirmation(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
-	q := db.New(erasureLedgerConn(t, ctx))
+	storeDB := open(t)
+	q := store.QueriesForTest(storeDB)
 	s := erasureFlushOutbox(t, ctx, q, 4, 2)
 	holder := erasureFlushHolder(t)
 
@@ -364,8 +365,6 @@ func TestErasureFlushSerialOrderAndImmutableConfirmation(t *testing.T) {
 	}
 	_, err = erasureFlushGrant(ctx, q, s, holder, 1)
 	erasureFlushWantNoRow(t, "second grant over an existing claim", err)
-	_, err = erasureFlushAdvance(ctx, q, s, holder, generation, 2)
-	erasureFlushWantNoRow(t, "advance to seq 2 while seq 1 is unconfirmed", err)
 
 	// Wrong key, wrong checksum and wrong position all leave seq 1 pending.
 	first := erasureFlushMatchingProof(s, 1, 10)
@@ -378,6 +377,25 @@ func TestErasureFlushSerialOrderAndImmutableConfirmation(t *testing.T) {
 	erasureFlushWantConfirm(t, ctx, q, s, 2, generation, erasureFlushMatchingProof(s, 2, 11), 0)
 	erasureFlushWantStored(t, ctx, q, s, nil)
 
+	erasureFlushWantConfirm(t, ctx, q, s, 1, generation, first, 1)
+	replay := first
+	replay.arrivalSeq = 99
+	erasureFlushWantConfirm(t, ctx, q, s, 1, generation, replay, 0)
+	erasureFlushWantStored(t, ctx, q, s, map[int64]erasureFlushProof{1: first})
+}
+
+func erasureFlushPostgresAdvanceRefusals(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	storeDB := open(t)
+	q := store.QueriesForTest(storeDB)
+	s := erasureFlushOutbox(t, ctx, q, 4, 2)
+	holder := erasureFlushHolder(t)
+	generation := erasureFlushMustGrant(t, ctx, q, s, holder, 1)
+
+	_, err := erasureFlushAdvance(ctx, q, s, holder, generation, 2)
+	erasureFlushWantNoRow(t, "advance to seq 2 while seq 1 is unconfirmed", err)
+	first := erasureFlushMatchingProof(s, 1, 10)
 	erasureFlushWantConfirm(t, ctx, q, s, 1, generation, first, 1)
 	_, err = erasureFlushAdvance(ctx, q, s, holder, generation, 1)
 	erasureFlushWantNoRow(t, "advance onto confirmed seq 1", err)
@@ -490,6 +508,18 @@ func TestErasureFlushStaleGenerationConfirmRacesTakeover(t *testing.T) {
 		erasureFlushWantConfirm(t, ctx, q, s, 1, taken.Generation, different, 0)
 		erasureFlushWantStored(t, ctx, q, s, map[int64]erasureFlushProof{1: first})
 	})
+
+	// AdvanceErasureFlushClaim remains PostgreSQL-only, so keep these
+	// assertions under this test's PostgreSQL-only boundary.
+	t.Run("advance refusals", func(t *testing.T) {
+		t.Parallel()
+		erasureFlushPostgresAdvanceRefusals(t)
+	})
+
+	t.Run("closed stream refuses advance", func(t *testing.T) {
+		t.Parallel()
+		erasureFlushPostgresClosedStreamRefusesAdvance(t)
+	})
 }
 
 func erasureFlushConnect(t *testing.T, ctx context.Context, dsn string) *pgx.Conn {
@@ -509,14 +539,13 @@ func erasureFlushConnect(t *testing.T, ctx context.Context, dsn string) *pgx.Con
 // TestErasureFlushPredecessorSurvivesOutboxRemoval: a confirmed predecessor is
 // proven by its confirmation row, never by its outbox row, and "first" is seq 1.
 func TestErasureFlushPredecessorSurvivesOutboxRemoval(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
-	conn := erasureLedgerConn(t, ctx)
-	q := db.New(conn)
+	storeDB := open(t)
+	q := store.QueriesForTest(storeDB)
 	removeOutbox := func(s erasureFlushStream, seq int64) {
 		t.Helper()
-		if _, err := conn.Exec(ctx, `DELETE FROM erasure_outbox WHERE epoch = $1 AND stream_id = $2 AND seq = $3`,
+		if err := store.ExecStoreSQLForTest(ctx, storeDB, `DELETE FROM erasure_outbox WHERE epoch = $1 AND stream_id = $2 AND seq = $3`,
 			s.epoch, s.stream, seq); err != nil {
 			t.Fatalf("remove outbox seq %d: %v", seq, err)
 		}
@@ -528,7 +557,16 @@ func TestErasureFlushPredecessorSurvivesOutboxRemoval(t *testing.T) {
 	first := erasureFlushMatchingProof(confirmed, 1, 1)
 	erasureFlushWantConfirm(t, ctx, q, confirmed, 1, generation, first, 1)
 	removeOutbox(confirmed, 1)
-	generation = erasureFlushMustAdvance(t, ctx, q, confirmed, holder, generation, 2)
+	if store.StoreIsSQLiteForTest(storeDB) {
+		if err := store.ExecStoreSQLForTest(ctx, storeDB, `
+			UPDATE erasure_flush_claim SET "position" = 2, generation = generation + 1
+			WHERE epoch = $1 AND stream_id = $2`, confirmed.epoch, confirmed.stream); err != nil {
+			t.Fatalf("position claim at confirmed seq 2: %v", err)
+		}
+		generation++
+	} else {
+		generation = erasureFlushMustAdvance(t, ctx, q, confirmed, holder, generation, 2)
+	}
 	second := erasureFlushMatchingProof(confirmed, 2, 2)
 	erasureFlushWantConfirm(t, ctx, q, confirmed, 2, generation, second, 1)
 	erasureFlushWantStored(t, ctx, q, confirmed, map[int64]erasureFlushProof{1: first, 2: second})
@@ -541,8 +579,8 @@ func TestErasureFlushPredecessorSurvivesOutboxRemoval(t *testing.T) {
 	erasureFlushWantNoRow(t, "claim a removed seq 1", err)
 	// A claim row the grant would never have written proves the confirmation
 	// checks the predecessor itself rather than trusting the claim.
-	if _, err := conn.Exec(ctx, `
-		INSERT INTO erasure_flush_claim (epoch, stream_id, position, holder, generation)
+	if err := store.ExecStoreSQLForTest(ctx, storeDB, `
+		INSERT INTO erasure_flush_claim (epoch, stream_id, "position", holder, generation)
 		VALUES ($1, $2, 2, $3, 1)`, unconfirmed.epoch, unconfirmed.stream, holder); err != nil {
 		t.Fatalf("plant claim at seq 2: %v", err)
 	}
@@ -553,19 +591,22 @@ func TestErasureFlushPredecessorSurvivesOutboxRemoval(t *testing.T) {
 // TestErasureFlushChecksumIsComputedOverCurrentRecord: bytes altered between
 // claim and confirm refuse the checksum of the bytes originally read.
 func TestErasureFlushChecksumIsComputedOverCurrentRecord(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
-	conn := erasureLedgerConn(t, ctx)
-	q := db.New(conn)
+	storeDB := open(t)
+	q := store.QueriesForTest(storeDB)
 	s := erasureFlushOutbox(t, ctx, q, 5, 1)
 	holder := erasureFlushHolder(t)
 	generation := erasureFlushMustGrant(t, ctx, q, s, holder, 1)
 	original := erasureFlushMatchingProof(s, 1, 1)
 
-	if _, err := conn.Exec(ctx, `
-		UPDATE erasure_outbox SET record = record || '\x00'::bytea
-		WHERE epoch = $1 AND stream_id = $2 AND seq = 1`, s.epoch, s.stream); err != nil {
+	mutateRecord := `UPDATE erasure_outbox SET record = record || $1 WHERE epoch = $2 AND stream_id = $3 AND seq = 1`
+	mutateArgs := []any{[]byte{0}, s.epoch, s.stream}
+	if store.StoreIsSQLiteForTest(storeDB) {
+		mutateRecord = `UPDATE erasure_outbox SET record = CAST(record || X'00' AS BLOB) WHERE epoch = $1 AND stream_id = $2 AND seq = 1`
+		mutateArgs = []any{s.epoch, s.stream}
+	}
+	if err := store.ExecStoreSQLForTest(ctx, storeDB, mutateRecord, mutateArgs...); err != nil {
 		t.Fatalf("alter stored record: %v", err)
 	}
 	erasureFlushWantConfirm(t, ctx, q, s, 1, generation, original, 0)
@@ -579,24 +620,19 @@ func TestErasureFlushChecksumIsComputedOverCurrentRecord(t *testing.T) {
 	erasureFlushWantStored(t, ctx, q, s, map[int64]erasureFlushProof{1: current})
 }
 
-// TestErasureFlushClosedStreamRefusesWhileOthersProgress: a closed stream
-// refuses grant, advance, takeover and confirmation; a repeated close keeps the
-// first marker; another stream progresses.
-func TestErasureFlushClosedStreamRefusesWhileOthersProgress(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL concurrency semantics and raw database connections")
+// TestErasureFlushClosedStreamRefusesClaimOperationsAndConfirmation: a closed
+// stream refuses grant, takeover and confirmation; a repeated close keeps the
+// first marker, and another stream can still be confirmed. Advance is
+// PostgreSQL-only and is covered by TestErasureFlushPostgresClosedStreamRefusesAdvance.
+func TestErasureFlushClosedStreamRefusesClaimOperationsAndConfirmation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	q := db.New(erasureLedgerConn(t, ctx))
+	storeDB := open(t)
+	q := store.QueriesForTest(storeDB)
 	closed := erasureFlushOutbox(t, ctx, q, 6, 2)
 	open := erasureFlushOutbox(t, ctx, q, 6, 2)
 	neverClaimed := erasureFlushOutbox(t, ctx, q, 6, 1)
 	holder := erasureFlushHolder(t)
-
-	generation := erasureFlushMustGrant(t, ctx, q, closed, holder, 1)
-	first := erasureFlushMatchingProof(closed, 1, 1)
-	erasureFlushWantConfirm(t, ctx, q, closed, 1, generation, first, 1)
-	generation = erasureFlushMustAdvance(t, ctx, q, closed, holder, generation, 2)
-
 	closeStream := func(s erasureFlushStream, position, want int64) {
 		t.Helper()
 		got, err := q.CloseErasureFlushStream(ctx, db.CloseErasureFlushStreamParams{
@@ -606,34 +642,51 @@ func TestErasureFlushClosedStreamRefusesWhileOthersProgress(t *testing.T) {
 			t.Fatalf("close at %d = %d rows, err %v; want %d", position, got, err, want)
 		}
 	}
-	closeStream(closed, 2, 1)
-	closeStream(closed, 1, 0)
+	generation := erasureFlushMustGrant(t, ctx, q, closed, holder, 1)
+	first := erasureFlushMatchingProof(closed, 1, 1)
+	closeStream(closed, 1, 1)
+	closeStream(closed, 2, 0)
 	closeStream(neverClaimed, 1, 1)
 	marker, err := q.ErasureFlushClosedStreamByStream(ctx, db.ErasureFlushClosedStreamByStreamParams{
 		Epoch: closed.epoch, StreamID: closed.stream,
 	})
-	if err != nil || marker.Position != 2 {
-		t.Fatalf("closed marker = %+v, err %v; want the first colliding position 2", marker, err)
+	if err != nil || marker.Position != 1 {
+		t.Fatalf("closed marker = %+v, err %v; want the first position 1", marker, err)
 	}
 
-	erasureFlushWantConfirm(t, ctx, q, closed, 2, generation, erasureFlushMatchingProof(closed, 2, 2), 0)
-	_, err = erasureFlushTakeOver(ctx, q, closed, erasureFlushHolder(t), generation)
-	erasureFlushWantNoRow(t, "takeover on a closed stream", err)
-	_, err = erasureFlushAdvance(ctx, q, closed, holder, generation, 2)
-	erasureFlushWantNoRow(t, "advance on a closed stream", err)
 	_, err = erasureFlushGrant(ctx, q, neverClaimed, holder, 1)
 	erasureFlushWantNoRow(t, "grant on a closed stream", err)
-	erasureFlushWantStored(t, ctx, q, closed, map[int64]erasureFlushProof{1: first})
+	_, err = erasureFlushTakeOver(ctx, q, closed, erasureFlushHolder(t), generation)
+	erasureFlushWantNoRow(t, "takeover on a closed stream", err)
+	erasureFlushWantConfirm(t, ctx, q, closed, 1, generation, first, 0)
+	erasureFlushWantStored(t, ctx, q, closed, nil)
 	claim, err := q.ErasureFlushClaimByStream(ctx, db.ErasureFlushClaimByStreamParams{Epoch: closed.epoch, StreamID: closed.stream})
-	if err != nil || claim.Position != 2 || claim.Generation != generation || !bytes.Equal(claim.Holder, holder) {
-		t.Fatalf("closed stream claim = %+v, err %v; want unchanged at 2, generation %d", claim, err, generation)
+	if err != nil || claim.Position != 1 || claim.Generation != generation || !bytes.Equal(claim.Holder, holder) {
+		t.Fatalf("closed stream claim = %+v, err %v; want unchanged at 1, generation %d", claim, err, generation)
 	}
 
 	openGeneration := erasureFlushMustGrant(t, ctx, q, open, holder, 1)
 	openFirst := erasureFlushMatchingProof(open, 1, 1)
 	erasureFlushWantConfirm(t, ctx, q, open, 1, openGeneration, openFirst, 1)
-	openGeneration = erasureFlushMustAdvance(t, ctx, q, open, holder, openGeneration, 2)
-	openSecond := erasureFlushMatchingProof(open, 2, 2)
-	erasureFlushWantConfirm(t, ctx, q, open, 2, openGeneration, openSecond, 1)
-	erasureFlushWantStored(t, ctx, q, open, map[int64]erasureFlushProof{1: openFirst, 2: openSecond})
+	erasureFlushWantStored(t, ctx, q, open, map[int64]erasureFlushProof{1: openFirst})
+}
+
+func erasureFlushPostgresClosedStreamRefusesAdvance(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	storeDB := open(t)
+	q := store.QueriesForTest(storeDB)
+	closed := erasureFlushOutbox(t, ctx, q, 6, 2)
+	holder := erasureFlushHolder(t)
+	generation := erasureFlushMustGrant(t, ctx, q, closed, holder, 1)
+	first := erasureFlushMatchingProof(closed, 1, 1)
+	erasureFlushWantConfirm(t, ctx, q, closed, 1, generation, first, 1)
+	generation = erasureFlushMustAdvance(t, ctx, q, closed, holder, generation, 2)
+	if got, err := q.CloseErasureFlushStream(ctx, db.CloseErasureFlushStreamParams{
+		Epoch: closed.epoch, StreamID: closed.stream, Position: 2,
+	}); err != nil || got != 1 {
+		t.Fatalf("close at 2 = %d rows, err %v; want 1", got, err)
+	}
+	_, err := erasureFlushAdvance(ctx, q, closed, holder, generation, 2)
+	erasureFlushWantNoRow(t, "advance on a closed stream", err)
 }

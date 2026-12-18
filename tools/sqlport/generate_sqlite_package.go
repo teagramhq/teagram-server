@@ -2,6 +2,7 @@ package sqlport
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
@@ -43,6 +44,21 @@ func New(db DBTX) *Queries {
 
 func (q *Queries) WithTx(tx *sqlite.Tx) *Queries {
 	return &Queries{db: tx}
+}
+
+func sqliteTransactionClock(db DBTX, override *int64) *int64 {
+	if override != nil {
+		return override
+	}
+	clock, ok := db.(interface{ TransactionStartedAtUnixMicros() (int64, bool) })
+	if !ok {
+		return nil
+	}
+	at, valid := clock.TransactionStartedAtUnixMicros()
+	if !valid {
+		return nil
+	}
+	return &at
 }
 
 func (q *Queries) ReadQueryRowContext(ctx context.Context, query string, args ...interface{}) *sqlite.Row {
@@ -754,6 +770,37 @@ var sqliteCustomQueryBodies = map[string]string{
 `,
 }
 
+var sqliteGeneratedHelperNames = map[string]string{
+	"ConfirmErasureFlushPosition":         "InsertErasureFlushConfirmation",
+	"ExtendMessageDeleteReceiptRetention": "PreviewMessageDeleteReceiptRetention",
+}
+
+type sqliteOnlyQueryArgument struct {
+	name             string
+	field            string
+	parameter        string
+	transactionClock bool
+}
+
+var sqliteOnlyQueryArgs = map[string][]sqliteOnlyQueryArgument{
+	"InsertSavedGIF": {
+		{name: "test_statement_at_unix_micros", field: "TestStatementAtUnixMicros"},
+		{name: "test_transaction_at_unix_micros", field: "TestTransactionAtUnixMicros", transactionClock: true},
+	},
+	"InsertMessageDeleteNoChangeReceipt": {
+		{name: "test_statement_at_unix_micros", field: "TestStatementAtUnixMicros"},
+	},
+	"SweepExpiredAuthorizationBatch": {
+		{name: "test_transaction_at_unix_micros", parameter: "testTransactionAtUnixMicros", transactionClock: true},
+	},
+	"SweepNeverBoundAuthKeyBatch": {
+		{name: "test_clock_unix_micros", field: "TestClockUnixMicros"},
+	},
+	"ConfirmErasureFlushPosition": {
+		{name: "test_transaction_at_unix_micros", field: "TestTransactionAtUnixMicros", transactionClock: true},
+	},
+}
+
 func writeSQLitePackageFromPostgres(dbDir, outputDir string, prepared preparedQueries, positions map[string]map[int]string) error {
 	if err := os.MkdirAll(outputDir, 0o755); err != nil { // #nosec G301 -- Generated source directories use standard repository permissions.
 		return fmt.Errorf("create generated SQLite query package: %w", err)
@@ -910,6 +957,7 @@ func adaptPostgresQueryFile(path string, source []byte, queries map[string]named
 						}
 						continue
 					}
+					appendSQLiteOnlyParamFields(typeSpec)
 					specs = append(specs, typeSpec)
 				}
 				if len(specs) > 0 {
@@ -923,15 +971,20 @@ func adaptPostgresQueryFile(path string, source []byte, queries map[string]named
 			declarations = append(declarations, declaration)
 		case *ast.FuncDecl:
 			if declaration.Recv != nil && isQueriesReceiver(declaration.Recv) {
-				if _, isPending := pending[declaration.Name.Name]; isPending {
+				queryName := declaration.Name.Name
+				if _, isPending := pending[queryName]; isPending {
 					if declaration.Doc != nil {
 						droppedComments[declaration.Doc] = struct{}{}
 					}
 					continue
 				}
-				query, exists := queries[declaration.Name.Name]
+				query, exists := queries[queryName]
 				if !exists {
-					return nil, nil, false, fmt.Errorf("PostgreSQL generated method %s is absent from SQLite source", declaration.Name.Name)
+					return nil, nil, false, fmt.Errorf("PostgreSQL generated method %s is absent from SQLite source", queryName)
+				}
+				appendSQLiteOnlyMethodParameters(declaration, sqliteOnlyQueryArgs[queryName])
+				if err := appendSQLiteOnlyCallArguments(declaration.Body, sqliteOnlyQueryArgs[queryName]); err != nil {
+					return nil, nil, false, fmt.Errorf("add SQLite-only arguments to %s: %w", queryName, err)
 				}
 				if body, ok := sqliteCustomQueryBodies[declaration.Name.Name]; ok {
 					generatedBody, err := parseSQLiteCustomQueryBody(fset, declaration.Name.Name, body)
@@ -941,6 +994,20 @@ func adaptPostgresQueryFile(path string, source []byte, queries map[string]named
 					declaration.Body = generatedBody
 				} else {
 					rewriteSQLiteDBCalls(declaration.Body, query.text)
+				}
+				appendSQLiteTransactionClockDefaults(declaration, sqliteOnlyQueryArgs[queryName])
+				if helperName, ok := sqliteGeneratedHelperNames[queryName]; ok {
+					declaration.Name.Name = helperName
+					switch queryName {
+					case "ConfirmErasureFlushPosition":
+						declaration.Doc = &ast.CommentGroup{List: []*ast.Comment{{
+							Text: "// InsertErasureFlushConfirmation inserts confirmation evidence; the canonical method completes receipt updates in the same writer transaction.",
+						}}}
+					case "ExtendMessageDeleteReceiptRetention":
+						declaration.Doc = &ast.CommentGroup{List: []*ast.Comment{{
+							Text: "// PreviewMessageDeleteReceiptRetention computes the retention outcome; the canonical method applies extending deadlines.",
+						}}}
+					}
 				}
 			}
 			declarations = append(declarations, declaration)
@@ -984,6 +1051,127 @@ func parseSQLiteCustomQueryBody(fset *token.FileSet, name, body string) (*ast.Bl
 		}
 	}
 	return nil, fmt.Errorf("generated SQLite bulk method %s has no body", name)
+}
+
+func appendSQLiteOnlyParamFields(typeSpec *ast.TypeSpec) {
+	if typeSpec == nil || !strings.HasSuffix(typeSpec.Name.Name, "Params") {
+		return
+	}
+	queryName := strings.TrimSuffix(typeSpec.Name.Name, "Params")
+	arguments := sqliteOnlyQueryArgs[queryName]
+	if len(arguments) == 0 {
+		return
+	}
+	structType, ok := typeSpec.Type.(*ast.StructType)
+	if !ok || structType.Fields == nil {
+		return
+	}
+	for _, argument := range arguments {
+		if argument.field == "" {
+			continue
+		}
+		structType.Fields.List = append(structType.Fields.List, &ast.Field{
+			Names: []*ast.Ident{ast.NewIdent(argument.field)},
+			Type:  &ast.StarExpr{X: ast.NewIdent("int64")},
+		})
+	}
+}
+
+func appendSQLiteOnlyMethodParameters(function *ast.FuncDecl, arguments []sqliteOnlyQueryArgument) {
+	if function == nil || function.Type == nil || function.Type.Params == nil {
+		return
+	}
+	for _, argument := range arguments {
+		if argument.parameter == "" {
+			continue
+		}
+		function.Type.Params.List = append(function.Type.Params.List, &ast.Field{
+			Names: []*ast.Ident{ast.NewIdent(argument.parameter)},
+			Type:  &ast.StarExpr{X: ast.NewIdent("int64")},
+		})
+	}
+}
+
+func appendSQLiteTransactionClockDefaults(function *ast.FuncDecl, arguments []sqliteOnlyQueryArgument) {
+	if function == nil || function.Body == nil {
+		return
+	}
+	var defaults []ast.Stmt
+	for _, argument := range arguments {
+		if !argument.transactionClock {
+			continue
+		}
+		target := sqliteClockArgument(argument)
+		if target == nil {
+			continue
+		}
+		clockValue := sqliteClockArgument(argument)
+		defaults = append(defaults, &ast.AssignStmt{
+			Lhs: []ast.Expr{target},
+			Tok: token.ASSIGN,
+			Rhs: []ast.Expr{&ast.CallExpr{
+				Fun: ast.NewIdent("sqliteTransactionClock"),
+				Args: []ast.Expr{
+					&ast.SelectorExpr{X: ast.NewIdent("q"), Sel: ast.NewIdent("db")},
+					clockValue,
+				},
+			}},
+		})
+	}
+	function.Body.List = append(defaults, function.Body.List...)
+}
+
+func sqliteClockArgument(argument sqliteOnlyQueryArgument) ast.Expr {
+	if argument.field != "" {
+		return &ast.SelectorExpr{X: ast.NewIdent("arg"), Sel: ast.NewIdent(argument.field)}
+	}
+	if argument.parameter != "" {
+		return ast.NewIdent(argument.parameter)
+	}
+	return nil
+}
+
+func appendSQLiteOnlyCallArguments(body *ast.BlockStmt, arguments []sqliteOnlyQueryArgument) error {
+	if len(arguments) == 0 {
+		return nil
+	}
+	var found bool
+	ast.Inspect(body, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		selector, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || selector.Sel == nil {
+			return true
+		}
+		database, ok := selector.X.(*ast.SelectorExpr)
+		if !ok || database.Sel.Name != "db" {
+			return true
+		}
+		switch selector.Sel.Name {
+		case "Exec", "Query", "QueryRow", "ExecContext", "QueryContext", "QueryRowContext", "WriteQueryContext", "WriteQueryRowContext":
+			if found {
+				return true
+			}
+			found = true
+			for _, argument := range arguments {
+				value := ast.Expr(&ast.SelectorExpr{
+					X:   ast.NewIdent("arg"),
+					Sel: ast.NewIdent(argument.field),
+				})
+				if argument.parameter != "" {
+					value = ast.NewIdent(argument.parameter)
+				}
+				call.Args = append(call.Args, value)
+			}
+		}
+		return true
+	})
+	if !found {
+		return errors.New("generated query has no database call to receive its SQLite-only arguments")
+	}
+	return nil
 }
 
 func pendingQueryType(typeName string, pending map[string]string) bool {
@@ -1048,18 +1236,75 @@ func rewriteSQLiteDBCalls(body *ast.BlockStmt, query string) {
 }
 
 func sqliteWriteReturningQuery(query string) bool {
-	code := strings.ToUpper(strings.TrimSpace(sqlCodeOnly(query)))
-	fields := strings.Fields(code)
-	if len(fields) < 2 || fields[len(fields)-1] == "" {
+	fields := sqliteTopLevelSQLWords(strings.ToUpper(sqlCodeOnly(query)))
+	if len(fields) < 2 {
 		return false
 	}
-	switch fields[0] {
-	case "INSERT", "UPDATE", "DELETE", "REPLACE":
-		if slices.Contains(fields[1:], "RETURNING") {
-			return true
+	statement := -1
+	if fields[0] == "WITH" {
+		for i, field := range fields[1:] {
+			if isSQLiteWriteKeyword(field) {
+				statement = i + 1
+				break
+			}
 		}
+	} else if isSQLiteWriteKeyword(fields[0]) {
+		statement = 0
 	}
-	return false
+	if statement < 0 {
+		return false
+	}
+	return slices.Contains(fields[statement+1:], "RETURNING")
+}
+
+func isSQLiteWriteKeyword(word string) bool {
+	switch word {
+	case "INSERT", "UPDATE", "DELETE", "REPLACE":
+		return true
+	default:
+		return false
+	}
+}
+
+func sqliteTopLevelSQLWords(sql string) []string {
+	var words []string
+	depth := 0
+	for i := 0; i < len(sql); {
+		if end, quoted := sqlQuotedOrCommentEnd(sql, i); quoted {
+			i = end
+			continue
+		}
+		switch sql[i] {
+		case '(':
+			depth++
+			i++
+			continue
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+			i++
+			continue
+		}
+		if depth == 0 && isSQLiteSQLWordStart(sql[i]) {
+			start := i
+			for i < len(sql) && isSQLiteSQLWordContinue(sql[i]) {
+				i++
+			}
+			words = append(words, sql[start:i])
+			continue
+		}
+		i++
+	}
+	return words
+}
+
+func isSQLiteSQLWordStart(value byte) bool {
+	return value >= 'A' && value <= 'Z' || value == '_'
+}
+
+func isSQLiteSQLWordContinue(value byte) bool {
+	return isSQLiteSQLWordStart(value) || value >= '0' && value <= '9' || value == '$'
 }
 
 func pruneUnusedImports(file *ast.File) {

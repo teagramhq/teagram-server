@@ -3,6 +3,7 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"math"
 	"slices"
@@ -61,7 +62,7 @@ func messageDeletePendingFixture(t *testing.T, ownerID int64) messageDeleteRecei
 	}
 }
 
-func messageDeleteReceiptOwner(t *testing.T, ctx context.Context, conn *pgx.Conn, phone string) int64 {
+func messageDeleteReceiptOwner(t *testing.T, ctx context.Context, conn db.DBTX, phone string) int64 {
 	t.Helper()
 	var id int64
 	if err := conn.QueryRow(ctx, `INSERT INTO users (phone) VALUES ($1) RETURNING id`, phone).Scan(&id); err != nil {
@@ -644,14 +645,19 @@ func TestMessageDeleteReceiptQueriesPreserveResultAndOwnerIsolation(t *testing.T
 }
 
 func TestMessageDeleteReceiptNoChangeUsesDatabaseAnchorAndOriginalCount(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
-	conn := profilePhotoConn(t, ctx)
+	s := open(t)
+	conn := store.StoreDBTXForTest(s)
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE server_administration SET election_closed = true WHERE singleton_id = 1`); err != nil {
+		t.Fatalf("close server administrator election: %v", err)
+	}
 	owner := messageDeleteReceiptOwner(t, ctx, conn, "+15551795011")
-	q := db.New(conn)
-	if _, err := conn.Exec(ctx, `SET TIME ZONE 'Europe/Paris'`); err != nil {
-		t.Fatalf("set fixture timezone: %v", err)
+	q := store.QueriesForTest(s)
+	if !store.StoreIsSQLiteForTest(s) {
+		if err := store.ExecStoreSQLForTest(ctx, s, `SET TIME ZONE 'Europe/Paris'`); err != nil {
+			t.Fatalf("set fixture timezone: %v", err)
+		}
 	}
 	var before, after time.Time
 	if err := conn.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&before); err != nil {
@@ -688,7 +694,13 @@ func TestMessageDeleteReceiptNoChangeUsesDatabaseAnchorAndOriginalCount(t *testi
 		t.Fatalf("no-change raw count/inventory deadline = %+v, err %v", group, err)
 	}
 	_, err = q.InsertMessageDeleteNoChangeReceipt(ctx, params)
-	messageDeleteReceiptWantSQLState(t, err, "23505")
+	if store.StoreIsSQLiteForTest(s) {
+		if err == nil {
+			t.Fatal("duplicate no-change identity was accepted")
+		}
+	} else {
+		messageDeleteReceiptWantSQLState(t, err, "23505")
+	}
 	got, err := q.MessageDeleteReceiptByOwnerIdentity(ctx, db.MessageDeleteReceiptByOwnerIdentityParams{
 		OwnerID: owner, AuthKeyID: params.AuthKeyID, SessionID: params.SessionID, MsgID: params.MsgID,
 	})
@@ -698,6 +710,47 @@ func TestMessageDeleteReceiptNoChangeUsesDatabaseAnchorAndOriginalCount(t *testi
 	outbox, markers, completions, counters := erasureLedgerCounts(t, ctx, q)
 	if outbox != 0 || markers != 0 || completions != 0 || counters != 0 {
 		t.Fatalf("no-change persistence allocated a capture: %d/%d/%d/%d", outbox, markers, completions, counters)
+	}
+}
+
+func TestMessageDeleteNoChangeReceiptRejectsPositiveInfinity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := open(t)
+	conn := store.StoreDBTXForTest(s)
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE server_administration SET election_closed = true WHERE singleton_id = 1`); err != nil {
+		t.Fatalf("close server administrator election: %v", err)
+	}
+	owner := messageDeleteReceiptOwner(t, ctx, conn, "+15551861019")
+	key := erasureLedgerOpKey(t)
+	params := db.InsertMessageDeleteNoChangeReceiptParams{
+		OwnerID: owner, AuthKeyID: []byte("infinity"), SessionID: 1, MsgID: 1,
+		Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{}, ReceiptKey: key[:],
+		RetainUntil: pgtype.Timestamptz{InfinityModifier: pgtype.Infinity, Valid: true},
+	}
+	q := store.QueriesForTest(s)
+	if _, err := q.InsertMessageDeleteNoChangeReceipt(ctx, params); err == nil {
+		t.Fatal("positive-infinite no-change receipt deadline was accepted")
+	}
+	if _, err := q.MessageDeleteReceiptByOwnerIdentity(ctx, db.MessageDeleteReceiptByOwnerIdentityParams{
+		OwnerID: owner, AuthKeyID: params.AuthKeyID, SessionID: params.SessionID, MsgID: params.MsgID,
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("receipt after rejecting positive-infinite deadline: %v, want no row", err)
+	}
+
+	params.AuthKeyID = []byte("neginf01")
+	params.MsgID = 2
+	negativeKey := erasureLedgerOpKey(t)
+	params.ReceiptKey = negativeKey[:]
+	params.RetainUntil = pgtype.Timestamptz{InfinityModifier: pgtype.NegativeInfinity, Valid: true}
+	negative, err := q.InsertMessageDeleteNoChangeReceipt(ctx, params)
+	if err != nil {
+		t.Fatalf("negative-infinite no-change receipt deadline was rejected: %v", err)
+	}
+	if !negative.LocalCompletedAt.Valid || !negative.RetainUntil.Valid ||
+		!negative.RetainUntil.Time.Equal(negative.LocalCompletedAt.Time.Add(97*24*time.Hour)) {
+		t.Fatalf("negative-infinite no-change receipt deadline = completion %v, retain %v; want completion + 97 days",
+			negative.LocalCompletedAt, negative.RetainUntil)
 	}
 }
 
@@ -754,21 +807,24 @@ func TestMessageDeleteReceiptCountsAllRetainedStates(t *testing.T) {
 }
 
 func TestMessageDeleteReceiptPersistenceRollsBack(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL schema fixtures and raw database connections")
 	t.Parallel()
 	ctx := context.Background()
-	conn := profilePhotoConn(t, ctx)
+	s := open(t)
+	conn := store.StoreDBTXForTest(s)
+	if err := store.ExecStoreSQLForTest(ctx, s, `UPDATE server_administration SET election_closed = true WHERE singleton_id = 1`); err != nil {
+		t.Fatalf("close server administrator election: %v", err)
+	}
 	owner := messageDeleteReceiptOwner(t, ctx, conn, "+15551795015")
-	tx, err := conn.Begin(ctx)
+	tx, err := store.BeginForTest(ctx, s)
 	if err != nil {
 		t.Fatalf("begin disposable transaction: %v", err)
 	}
 	defer func() {
-		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) && !errors.Is(err, sql.ErrTxDone) {
 			t.Errorf("rollback: %v", err)
 		}
 	}()
-	q := db.New(tx)
+	q := store.QueriesForTxForTest(s, tx)
 	f := messageDeletePendingFixture(t, owner)
 	if _, err := q.InsertMessageDeletePendingReceipt(ctx, messageDeletePendingParams(f)); err != nil {
 		t.Fatalf("insert transactional pending receipt: %v", err)

@@ -32,6 +32,95 @@ func (q *Queries) CloseErasureFlushStream(ctx context.Context, arg CloseErasureF
 	return result.RowsAffected()
 }
 
+const confirmErasureFlushPosition = `-- name: ConfirmErasureFlushPosition :one
+WITH test_clock AS MATERIALIZED (
+    SELECT ?9 AS at
+), candidate AS MATERIALIZED (
+    SELECT outbox.epoch, outbox.stream_id, outbox.seq, outbox.operation_key,
+           sqlite_sha256(outbox.record) AS checksum
+    FROM erasure_flush_claim AS claim
+    JOIN erasure_outbox AS outbox
+      ON outbox.epoch = claim.epoch
+     AND outbox.stream_id = claim.stream_id
+     AND outbox.seq = claim."position"
+    WHERE claim.epoch = ?1
+      AND claim.stream_id = ?2
+      AND claim."position" = ?3
+      AND claim.generation = ?4
+      AND outbox.operation_key = ?8
+), verified AS MATERIALIZED (
+    SELECT candidate.*
+    FROM candidate
+    WHERE candidate.checksum = ?5
+      AND (
+          candidate.seq = 1
+          OR EXISTS (
+              SELECT 1 FROM erasure_flush_confirmation AS predecessor
+              WHERE predecessor.epoch = candidate.epoch
+                AND predecessor.stream_id = candidate.stream_id
+                AND predecessor.seq = candidate.seq - 1
+          )
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM erasure_flush_closed_stream AS closed
+          WHERE closed.epoch = candidate.epoch
+            AND closed.stream_id = candidate.stream_id
+      )
+)
+INSERT INTO erasure_flush_confirmation (
+    epoch, stream_id, seq, operation_key, checksum, arrival_seq, proof_kind
+)
+SELECT verified.epoch, verified.stream_id, verified.seq, verified.operation_key,
+       verified.checksum, ?6, ?7
+FROM verified
+CROSS JOIN test_clock
+WHERE true
+ON CONFLICT DO NOTHING
+RETURNING 1;
+`
+
+type ConfirmErasureFlushPositionParams struct {
+	Epoch                       int64
+	StreamID                    []byte
+	Seq                         int64
+	Generation                  int64
+	Checksum                    []byte
+	ArrivalSeq                  int64
+	ProofKind                   string
+	OperationKey                []byte
+	TestTransactionAtUnixMicros *
+
+	// ConfirmErasureFlushPosition is the one pending-to-confirmed transition. The
+	// claim row is locked first, and its generation is part of the locking
+	// predicate, so a takeover committed while this statement waits leaves no claim
+	// row and no insert. The checksum is computed here over the current outbox
+	// bytes; a value the caller computed earlier does not count. An existing
+	// confirmation is never changed: the conflict affects zero rows.
+	// Receipt coupling follows the insert RETURNING rows, so refusal and replay
+	// cannot touch receipts. Lock order is claim, confirmation, receipt, without
+	// owner advisory, poll or counter locks. The result counts confirmations even
+	// when no receipt exists. Both retention fields use the transaction clock and
+	// the same elapsed-seconds expression as the receipt retention CHECK.
+	int64
+}
+
+func (q *Queries) InsertErasureFlushConfirmation(ctx context.Context, arg ConfirmErasureFlushPositionParams) (int64, error) {
+	arg.TestTransactionAtUnixMicros = sqliteTransactionClock(q.db, arg.TestTransactionAtUnixMicros)
+	row := q.WriteQueryRowContext(ctx, confirmErasureFlushPosition,
+		arg.Epoch,
+		arg.StreamID,
+		arg.Seq,
+		arg.Generation,
+		arg.Checksum,
+		arg.ArrivalSeq,
+		arg.ProofKind,
+		arg.OperationKey, arg.TestTransactionAtUnixMicros,
+	)
+	var confirmed_count int64
+	err := row.Scan(&confirmed_count)
+	return confirmed_count, err
+}
+
 const erasureFlushClaimByStream = `-- name: ErasureFlushClaimByStream :one
 SELECT * FROM erasure_flush_claim
 WHERE epoch = ?1 AND stream_id = ?2;

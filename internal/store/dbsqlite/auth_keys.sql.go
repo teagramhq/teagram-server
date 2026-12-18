@@ -613,6 +613,64 @@ func (q *Queries) SetPendingUser(ctx context.Context, arg SetPendingUserParams) 
 	return i, err
 }
 
+const sweepExpiredAuthorizationBatch = `-- name: SweepExpiredAuthorizationBatch :many
+WITH clock AS MATERIALIZED (
+    SELECT COALESCE(?2, sqlite_now_unix_micros()) AS at
+), expired AS MATERIALIZED (
+    SELECT auth_key.id, auth_key.user_id
+    FROM auth_keys AS auth_key
+    JOIN users AS user ON user.id = auth_key.user_id
+    CROSS JOIN clock
+    WHERE auth_key.user_id IS NOT NULL
+      AND auth_key.last_seen_at < clock.at - user.authorization_ttl_days * 86400000000
+      AND NOT (
+          user.login_mode = 'username'
+          AND NOT EXISTS (
+              SELECT 1 FROM user_passwords AS password
+              WHERE password.user_id = user.id
+          )
+      )
+    ORDER BY auth_key.last_seen_at, auth_key.id
+    LIMIT max(0, ?1)
+)
+UPDATE auth_keys AS auth_key
+SET user_id = NULL, pending_user_id = NULL, pending_started_at = NULL,
+    device_model = NULL, platform = NULL, system_version = NULL,
+    api_id = NULL, app_version = NULL, ip = NULL
+WHERE auth_key.id IN (SELECT id FROM expired)
+  AND EXISTS (
+    SELECT 1 FROM expired
+    WHERE expired.id = auth_key.id AND expired.user_id = auth_key.user_id
+)
+RETURNING id, (SELECT user_id FROM expired WHERE expired.id = auth_keys.id) AS user_id;
+`
+
+type SweepExpiredAuthorizationBatchRow struct {
+	ID     int64
+	UserID *int64
+}
+
+func (q *Queries) SweepExpiredAuthorizationBatch(ctx context.Context, batch int32, testTransactionAtUnixMicros *int64) ([]SweepExpiredAuthorizationBatchRow, error) {
+	testTransactionAtUnixMicros = sqliteTransactionClock(q.db, testTransactionAtUnixMicros)
+	rows, err := q.WriteQueryContext(ctx, sweepExpiredAuthorizationBatch, batch, testTransactionAtUnixMicros)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SweepExpiredAuthorizationBatchRow
+	for rows.Next() {
+		var i SweepExpiredAuthorizationBatchRow
+		if err := rows.Scan(&i.ID, &i.UserID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const sweepExpiredTemporaryAuthKeyBatch = `-- name: SweepExpiredTemporaryAuthKeyBatch :execrows
 DELETE FROM temporary_auth_keys
 WHERE id IN (
@@ -629,6 +687,54 @@ WHERE id IN (
 // key that FrameAuthKeyByID still resolves, since that read happens later.
 func (q *Queries) SweepExpiredTemporaryAuthKeyBatch(ctx context.Context, batch int32) (int64, error) {
 	result, err := q.db.ExecContext(ctx, sweepExpiredTemporaryAuthKeyBatch, batch)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const sweepNeverBoundAuthKeyBatch = `-- name: SweepNeverBoundAuthKeyBatch :execrows
+WITH clock AS MATERIALIZED (
+    SELECT COALESCE(?5, sqlite_now_unix_micros()) AS at
+), candidates AS MATERIALIZED (
+    SELECT auth_key.id
+    FROM auth_keys AS auth_key INDEXED BY auth_keys_never_bound_sweep_idx
+    CROSS JOIN clock
+    WHERE auth_key.user_id IS NULL
+      AND auth_key.ever_bound_at IS NULL
+      AND (
+          auth_key.last_seen_at < clock.at - ?1
+          OR auth_key.created_at < clock.at - ?2
+      )
+      AND NOT (
+          auth_key.pending_user_id IS NOT NULL
+          AND auth_key.pending_started_at IS NOT NULL
+          AND auth_key.pending_started_at + ?3 > clock.at
+      )
+    ORDER BY auth_key.last_seen_at, auth_key.id
+    LIMIT max(0, ?4)
+)
+DELETE FROM auth_keys AS auth_key
+WHERE auth_key.id IN (SELECT id FROM candidates)
+  AND auth_key.user_id IS NULL
+  AND auth_key.ever_bound_at IS NULL;
+`
+
+type SweepNeverBoundAuthKeyBatchParams struct {
+	IdleWindowMicros      int64
+	MaxAgeMicros          int64
+	PendingLifetimeMicros int64
+	Batch                 int32
+	TestClockUnixMicros   *int64
+}
+
+func (q *Queries) SweepNeverBoundAuthKeyBatch(ctx context.Context, arg SweepNeverBoundAuthKeyBatchParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, sweepNeverBoundAuthKeyBatch,
+		arg.IdleWindowMicros,
+		arg.MaxAgeMicros,
+		arg.PendingLifetimeMicros,
+		arg.Batch, arg.TestClockUnixMicros,
+	)
 	if err != nil {
 		return 0, err
 	}

@@ -9,6 +9,77 @@ import (
 	"context"
 )
 
+const insertSavedGIF = `-- name: InsertSavedGIF :execrows
+
+WITH clock AS MATERIALIZED (
+    SELECT COALESCE(?4, sqlite_now_unix_micros()) AS at,
+           COALESCE(?5, sqlite_now_unix_micros()) AS transaction_at
+)
+INSERT INTO saved_gifs (owner_id, file_id, saved_at)
+SELECT ?1, file.id,
+       sqlite_greatest(
+           clock.at,
+           COALESCE(
+               (SELECT max(saved_at) + 1 FROM saved_gifs WHERE owner_id = ?1),
+               clock.at
+           )
+       )
+FROM files AS file
+CROSS JOIN clock
+WHERE file.id = ?2
+  AND file.access_hash = ?3
+  AND file.stored = 1
+  AND file.media_kind = 'document'
+  AND sqlite_text_array_contains(file.subtype_rights, 'send_gifs')
+  AND file.mime_type IN ('video/mp4', 'image/gif')
+  AND (
+      EXISTS (
+          SELECT 1 FROM messages AS message
+          WHERE message.owner_id = ?1
+            AND message.file_id <> 0
+            AND message.file_id = file.id
+            AND message.deleted = 0
+            AND (message.expires_at IS NULL OR message.expires_at > clock.at)
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM channel_messages AS message
+          JOIN channel_participants AS participant
+            ON participant.channel_id = message.channel_id
+           AND participant.user_id = ?1
+          WHERE message.file_id = file.id
+            AND message.deleted = 0
+            AND message.local_id > participant.available_min_id
+            AND (message.expires_at IS NULL OR message.expires_at > clock.at)
+            AND (participant.banned_until IS NULL OR participant.banned_until <= clock.transaction_at)
+      )
+  )
+ON CONFLICT (owner_id, file_id) DO UPDATE SET saved_at = excluded.saved_at;
+`
+
+type InsertSavedGIFParams struct {
+	OwnerID                   int64
+	ID                        int64
+	AccessHash                int64
+	TestStatementAtUnixMicros *
+
+	// InsertSavedGIF uses the same live-message and channel-membership conditions
+	// as FileForDownload. A saved row records a bookmark, never a file entitlement.
+	// Advancing beyond the owner's current maximum makes a re-save move to the
+	// front even when calls happen within the same timestamp tick.
+	int64
+	TestTransactionAtUnixMicros *int64
+}
+
+func (q *Queries) InsertSavedGIF(ctx context.Context, arg InsertSavedGIFParams) (int64, error) {
+	arg.TestTransactionAtUnixMicros = sqliteTransactionClock(q.db, arg.TestTransactionAtUnixMicros)
+	result, err := q.db.ExecContext(ctx, insertSavedGIF, arg.OwnerID, arg.ID, arg.AccessHash, arg.TestStatementAtUnixMicros, arg.TestTransactionAtUnixMicros)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const trimSavedGIFs = `-- name: TrimSavedGIFs :execrows
 DELETE FROM saved_gifs WHERE saved_gifs.owner_id = ?1 AND saved_gifs.file_id NOT IN (
     SELECT retained.file_id FROM saved_gifs AS retained

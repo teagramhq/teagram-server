@@ -4,6 +4,7 @@ package sqlite
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"embed"
 	"encoding/base64"
@@ -115,14 +116,15 @@ type Row struct {
 
 // Tx wraps a writer or reader transaction and tracks its lifetime for DB.Close.
 type Tx struct {
-	backend     txBackend
-	conn        *sql.Conn
-	ctx         context.Context
-	release     func()
-	recordError func(error)
-	contextMu   sync.Mutex // protects stopContext and serializes terminal transaction calls.
-	stopContext func() bool
-	releaseOnce sync.Once
+	backend                    txBackend
+	conn                       *sql.Conn
+	ctx                        context.Context
+	release                    func()
+	recordError                func(error)
+	transactionStartedAtMicros int64
+	contextMu                  sync.Mutex // protects stopContext and serializes terminal transaction calls.
+	stopContext                func() bool
+	releaseOnce                sync.Once
 }
 
 type txBackend interface {
@@ -423,7 +425,8 @@ func (db *DB) BeginWriteTx(ctx context.Context) (*Tx, error) {
 		}
 		result := &Tx{
 			ctx: ctx, backend: groupedTxBackend{tx: groupTx}, release: db.releaseResource,
-			recordError: db.recordResourceError,
+			recordError:                db.recordResourceError,
+			transactionStartedAtMicros: time.Now().UTC().UnixMicro(),
 		}
 		result.contextMu.Lock()
 		result.stopContext = context.AfterFunc(ctx, result.rollbackFromContext)
@@ -541,6 +544,9 @@ func (db *DB) beginTx(ctx context.Context, pool *sql.DB) (*Tx, error) {
 			recordError:      db.recordResourceError,
 		},
 		conn: conn, ctx: ctx, release: db.releaseResource, recordError: db.recordResourceError,
+	}
+	if pool == db.writer {
+		result.transactionStartedAtMicros = time.Now().UTC().UnixMicro()
 	}
 	result.contextMu.Lock()
 	result.stopContext = context.AfterFunc(ctx, result.rollbackFromContext)
@@ -890,6 +896,15 @@ func (tx *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *R
 // WriteQueryRowContext executes a writer query that returns one row within the transaction.
 func (tx *Tx) WriteQueryRowContext(ctx context.Context, query string, args ...any) *Row {
 	return queryRow(tx.QueryContext(ctx, query, args...))
+}
+
+// TransactionStartedAtUnixMicros returns the writer transaction's stable
+// start clock and whether this transaction has one.
+func (tx *Tx) TransactionStartedAtUnixMicros() (int64, bool) {
+	if tx == nil || tx.backend == nil || !tx.backend.IsWriteTransaction() {
+		return 0, false
+	}
+	return tx.transactionStartedAtMicros, true
 }
 
 // Commit commits the transaction and releases its database lifetime reference.
@@ -1324,6 +1339,7 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		{"sqlite_blob_from_base64", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobFromBase64},
 		{"sqlite_greatest", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteGreatest},
 		{"sqlite_least", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteLeast},
+		{"sqlite_sha256", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteSHA256},
 		{"sqlite_unicode_lower", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnicodeLower},
 		{"sqlite_fts5_query", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteFTS5Query},
 		{"sqlite_search_terms_json", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteSearchTermsJSON},
@@ -1338,6 +1354,15 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		}
 	}
 	return nil
+}
+
+func sqliteSHA256(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if len(args) == 0 || args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	sum := sha256.Sum256(args[0].Blob(nil))
+	ctx.ResultBlob(sum[:])
 }
 
 func sqliteMessageHasURL(ctx sqlite3.Context, args ...sqlite3.Value) {
