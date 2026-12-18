@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"math/bits"
 	"net/netip"
 	"strings"
 	"testing"
@@ -606,7 +607,64 @@ func TestExchangeGeneratesRandomPQForEachHandshake(t *testing.T) {
 		if bits := pq.BitLen(); bits != 61 && bits != 62 {
 			t.Fatalf("pq %d has bit length %d, want 61 or 62", i, bits)
 		}
+		p, q, ok := exchangeTestPQFactors(pq.Uint64())
+		if !ok {
+			t.Fatalf("pq %d = %s has no nontrivial factors", i, pq)
+		}
+		if p == q {
+			t.Fatalf("pq %d uses repeated prime factors: %d", i, p)
+		}
+		pInt, qInt := new(big.Int).SetUint64(p), new(big.Int).SetUint64(q)
+		if pInt.BitLen() != 31 || qInt.BitLen() != 31 {
+			t.Fatalf("pq %d factors have bit lengths %d and %d, want 31", i, pInt.BitLen(), qInt.BitLen())
+		}
+		if !pInt.ProbablyPrime(20) || !qInt.ProbablyPrime(20) {
+			t.Fatalf("pq %d factors are not both prime: %s, %s", i, pInt, qInt)
+		}
 	}
+}
+
+// exchangeTestPQFactors factors the advertised value without using the gotd
+// client's deadline-bound factorizer.
+func exchangeTestPQFactors(n uint64) (uint64, uint64, bool) {
+	if n < 4 || new(big.Int).SetUint64(n).ProbablyPrime(20) {
+		return 0, 0, false
+	}
+	if n%2 == 0 {
+		return 2, n / 2, true
+	}
+	for c := uint64(1); ; c++ {
+		x, y, divisor := uint64(2), uint64(2), uint64(1)
+		for divisor == 1 {
+			x = exchangeTestPQStep(x, c, n)
+			y = exchangeTestPQStep(exchangeTestPQStep(y, c, n), c, n)
+			delta := x - y
+			if x < y {
+				delta = y - x
+			}
+			divisor = exchangeTestPQGCD(delta, n)
+		}
+		if divisor != n {
+			return divisor, n / divisor, true
+		}
+	}
+}
+
+func exchangeTestPQStep(x, c, n uint64) uint64 {
+	return (exchangeTestPQMultiplyMod(x, x, n) + c) % n
+}
+
+func exchangeTestPQMultiplyMod(x, y, n uint64) uint64 {
+	hi, lo := bits.Mul64(x, y)
+	_, remainder := bits.Div64(hi, lo, n)
+	return remainder
+}
+
+func exchangeTestPQGCD(a, b uint64) uint64 {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
 }
 
 func exchangeTestReadResPQ(t *testing.T, server *Server) mt.ResPQ {
