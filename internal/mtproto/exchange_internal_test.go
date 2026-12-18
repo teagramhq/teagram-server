@@ -5,15 +5,17 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
-	"testing/cryptotest"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -589,15 +591,24 @@ func TestTemporaryExchangeRejectsNonPositiveLifetimeWithoutPersistence(t *testin
 }
 
 func TestExchangeGeneratesRandomPQForEachHandshake(t *testing.T) {
+	var godebug []string
+	for setting := range strings.SplitSeq(os.Getenv("GODEBUG"), ",") {
+		if setting != "" && !strings.HasPrefix(setting, "cryptocustomrand=") {
+			godebug = append(godebug, setting)
+		}
+	}
+	// crypto/rand.Prime uses the supplied reader only with this GODEBUG setting.
+	t.Setenv("GODEBUG", strings.Join(append(godebug, "cryptocustomrand=1"), ","))
+
 	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)
 	}
 	privateKey := exchange.PrivateKey{RSA: rsaKey}
-	cryptotest.SetGlobalRandom(t, 1)
-	factors := exchangeTestPQFactors(t, 2)
-	cryptotest.SetGlobalRandom(t, 1)
+	serverRand := newExchangeTestPQRandomReader()
+	factors := exchangeTestPQFactors(t, newExchangeTestPQRandomReader(), 2)
 	server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
+	server.cipher = crypto.NewServerCipher(serverRand)
 	values := make([]*big.Int, 0, 2)
 	for range 2 {
 		resPQ := exchangeTestReadResPQ(t, server)
@@ -618,7 +629,7 @@ func TestExchangeGeneratesRandomPQForEachHandshake(t *testing.T) {
 			t.Fatalf("pq %d factors are not both prime: %s, %s", i, p, q)
 		}
 		if got := new(big.Int).Mul(p, q); got.Cmp(pq) != 0 {
-			t.Fatalf("pq %d = %s, want product %s", i, pq, got)
+			t.Fatalf("pq %d = %s, want product %s from the server nonce, p, q draw order", i, pq, got)
 		}
 	}
 }
@@ -628,9 +639,42 @@ type exchangePQFactorPair struct {
 	q *big.Int
 }
 
-func exchangeTestPQFactors(t *testing.T, handshakes int) []exchangePQFactorPair {
+type exchangeTestPQRandomReader struct {
+	counter uint64
+	block   [sha256.Size]byte
+	offset  int
+}
+
+func newExchangeTestPQRandomReader() *exchangeTestPQRandomReader {
+	return &exchangeTestPQRandomReader{counter: 1, offset: sha256.Size}
+}
+
+// Read keeps crypto/rand.Prime's optional one-byte probe from shifting the stream.
+func (r *exchangeTestPQRandomReader) Read(p []byte) (int, error) {
+	if len(p) == 1 {
+		p[0] = 0
+		return 1, nil
+	}
+	total := len(p)
+	for len(p) > 0 {
+		if r.offset == len(r.block) {
+			var counter [8]byte
+			binary.LittleEndian.PutUint64(counter[:], r.counter)
+			r.block = sha256.Sum256(counter[:])
+			r.counter++
+			r.offset = 0
+		}
+		n := copy(p, r.block[r.offset:])
+		p = p[n:]
+		r.offset += n
+	}
+	return total, nil
+}
+
+// exchangeTestPQFactors mirrors exchangeWithRSADecrypt's random draw order:
+// server nonce, then serverExchangePQ's p and q. Keep it in sync if that order changes.
+func exchangeTestPQFactors(t *testing.T, reader io.Reader, handshakes int) []exchangePQFactorPair {
 	t.Helper()
-	reader := crypto.DefaultRand()
 	factors := make([]exchangePQFactorPair, 0, handshakes)
 	for range handshakes {
 		if _, err := crypto.RandInt128(reader); err != nil {
@@ -662,35 +706,40 @@ func exchangeTestReadResPQ(t *testing.T, server *Server) mt.ResPQ {
 	t.Helper()
 	client, serverConn := transport.Intermediate.Pipe()
 	ctx, cancel := context.WithTimeout(t.Context(), exchange.DefaultTimeout)
-	t.Cleanup(cancel)
+	serverDone := make(chan struct{})
+	var serverErr error
+	go func() {
+		_, serverErr = server.exchange(ctx, serverConn)
+		close(serverDone)
+	}()
 	t.Cleanup(func() {
+		cancel()
 		if err := client.Close(); err != nil {
 			t.Errorf("close client transport: %v", err)
 		}
-	})
-	t.Cleanup(func() {
 		if err := serverConn.Close(); err != nil {
 			t.Errorf("close server transport: %v", err)
 		}
+		<-serverDone
 	})
-	serverDone := make(chan error, 1)
-	go func() {
-		_, err := server.exchange(ctx, serverConn)
-		if closeErr := serverConn.Close(); closeErr != nil {
-			t.Errorf("close server transport after exchange: %v", closeErr)
-		}
-		serverDone <- err
-	}()
 
 	nonce := bin.Int128{1}
 	frame := exchangeTestPlainFrame(t, int64(proto.NewMessageID(time.Now(), proto.MessageFromClient)), &mt.ReqPqMultiRequest{Nonce: nonce})
 	request := &bin.Buffer{Buf: frame}
 	if err := client.Send(ctx, request); err != nil {
-		t.Fatalf("send req_pq_multi: %v", err)
+		if closeErr := client.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close client transport: %w", closeErr))
+		}
+		<-serverDone
+		t.Fatalf("send req_pq_multi: %v (server exchange: %v)", err, serverErr)
 	}
 	var response bin.Buffer
 	if err := client.Recv(ctx, &response); err != nil {
-		t.Fatalf("receive resPQ: %v", err)
+		if closeErr := client.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close client transport: %w", closeErr))
+		}
+		<-serverDone
+		t.Fatalf("receive resPQ: %v (server exchange: %v)", err, serverErr)
 	}
 	resPQ, ok := exchangeTestDecodeResPQ(response.Copy())
 	if !ok {
@@ -700,10 +749,10 @@ func exchangeTestReadResPQ(t *testing.T, server *Server) mt.ResPQ {
 		t.Fatalf("resPQ nonce = %v, want %v", resPQ.Nonce, nonce)
 	}
 	if err := client.Close(); err != nil {
-		t.Fatalf("close client transport before server exchange returns: %v", err)
+		<-serverDone
+		t.Fatalf("close client transport before server exchange returns: %v (server exchange: %v)", err, serverErr)
 	}
-	serverErr := <-serverDone
-	cancel()
+	<-serverDone
 	if !isClientCloseError(serverErr) {
 		t.Fatalf("server exchange after client close = %v, want EOF or closed pipe", serverErr)
 	}
