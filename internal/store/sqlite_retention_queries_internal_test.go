@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 	"github.com/teagramhq/teagram-server/internal/store/dbsqlite"
+	"github.com/teagramhq/teagram-server/internal/store/sqlite"
 )
 
 func TestSQLiteRetentionQueriesArePorted(t *testing.T) {
@@ -554,6 +556,189 @@ func TestSQLiteNeverBoundAuthorizationSweepUsesPartialIndex(t *testing.T) {
 	plan := strings.Join(details, "\n")
 	if !strings.Contains(plan, "auth_keys_never_bound_sweep_idx") {
 		t.Fatalf("never-bound authorization sweep does not select keys through its partial index:\n%s", plan)
+	}
+}
+
+func TestSQLiteInsertSavedGIFUsesOwnerFileIndex(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "saved-gif-plan.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	sqlText, err := os.ReadFile(filepath.Join("sqlite", "queries", "InsertSavedGIF.sql"))
+	if err != nil {
+		t.Fatalf("read SQLite saved GIF query: %v", err)
+	}
+	planSQL := strings.TrimPrefix(string(sqlText), "-- name: InsertSavedGIF :execrows\n-- Message expiry and saved_at use statement time; channel bans use transaction time.\n")
+	planSQL = strings.ReplaceAll(planSQL, "sqlc.narg(test_statement_at_unix_micros)", "?4")
+	planSQL = strings.ReplaceAll(planSQL, "sqlc.narg(test_transaction_at_unix_micros)", "?5")
+	planSQL = strings.Replace(planSQL, "INSERT INTO saved_gifs (owner_id, file_id, saved_at)\n", "", 1)
+	planSQL = strings.TrimSuffix(planSQL,
+		"ON CONFLICT (owner_id, file_id) DO UPDATE SET saved_at = excluded.saved_at;\n")
+	if strings.Contains(planSQL, "sqlc.") || strings.Contains(planSQL, "ON CONFLICT") {
+		t.Fatalf("could not derive SELECT plan from SQLite saved GIF query:\n%s", planSQL)
+	}
+	rows, err := s.pool.Query(ctx, "EXPLAIN QUERY PLAN "+planSQL,
+		int64(1), int64(1), int64(1), int64(1), int64(1))
+	if err != nil {
+		t.Fatalf("explain SQLite saved GIF insert: %v", err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan saved GIF plan: %v", err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read saved GIF plan: %v", err)
+	}
+	plan := strings.Join(details, "\n")
+	if !strings.Contains(plan, "SEARCH message USING INDEX messages_owner_file_idx (owner_id=? AND file_id=?)") {
+		t.Fatalf("saved GIF source lookup does not use the owner-and-file index:\n%s", plan)
+	}
+}
+
+type overlappingRetentionExtensionDB struct {
+	*sqlite.DB
+
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (db *overlappingRetentionExtensionDB) pause(ctx context.Context) error {
+	select {
+	case db.entered <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-db.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (db *overlappingRetentionExtensionDB) WithWriteTx(
+	ctx context.Context,
+	fn func(context.Context, *sqlite.Tx) error,
+) error {
+	if err := db.pause(ctx); err != nil {
+		return err
+	}
+	return db.DB.WithWriteTx(ctx, fn)
+}
+
+func (db *overlappingRetentionExtensionDB) ExecContext(
+	ctx context.Context,
+	query string,
+	args ...any,
+) (sql.Result, error) {
+	if strings.Contains(query, "SET retain_until = ?5") {
+		if err := db.pause(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return db.DB.ExecContext(ctx, query, args...)
+}
+
+func TestSQLiteOverlappingReceiptRetentionExtensionsAreIdempotent(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "overlapping-retention.db"), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	owner, err := s.CreateUser(ctx, "+15550001991")
+	if err != nil {
+		t.Fatalf("create receipt owner: %v", err)
+	}
+	sqliteStore, ok := s.pool.(*sqlitePool)
+	if !ok {
+		t.Fatalf("SQLite store pool has type %T", s.pool)
+	}
+	seed := dbsqlite.New(sqliteStore.db)
+	if _, err := seed.InsertMessageDeleteNoChangeReceipt(ctx, dbsqlite.InsertMessageDeleteNoChangeReceiptParams{
+		OwnerID: owner.ID, AuthKeyID: []byte("overlap1"), SessionID: 1, MsgID: 1991,
+		Method: "messages.deleteMessages", IDSpace: "owner_message", TargetIds: []int32{},
+		ReceiptKey: []byte("overlap-receipt1"),
+	}); err != nil {
+		t.Fatalf("insert receipt fixture: %v", err)
+	}
+
+	overlapDB := &overlappingRetentionExtensionDB{
+		DB: sqliteStore.db, entered: make(chan struct{}, 2), release: make(chan struct{}),
+	}
+	queries := dbsqlite.New(overlapDB)
+	arg := dbsqlite.ExtendMessageDeleteReceiptRetentionParams{
+		InventoryOutcome: "known", InventoryDays: 120, OwnerID: owner.ID,
+		AuthKeyID: []byte("overlap1"), SessionID: 1, MsgID: 1991,
+	}
+	type result struct {
+		row dbsqlite.ExtendMessageDeleteReceiptRetentionRow
+		err error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			row, err := queries.ExtendMessageDeleteReceiptRetention(ctx, arg)
+			results <- result{row: row, err: err}
+		}()
+	}
+
+	arrived := 0
+	arrivalTimeout := time.After(5 * time.Second)
+waitForOverlappingCalls:
+	for arrived < 2 {
+		select {
+		case <-overlapDB.entered:
+			arrived++
+		case <-arrivalTimeout:
+			break waitForOverlappingCalls
+		case <-ctx.Done():
+			break waitForOverlappingCalls
+		}
+	}
+	close(overlapDB.release)
+	var outcomes []string
+	for range 2 {
+		select {
+		case got := <-results:
+			if got.err != nil {
+				t.Errorf("extend receipt retention: %v", got.err)
+				continue
+			}
+			outcomes = append(outcomes, got.row.Outcome)
+		case <-ctx.Done():
+			t.Fatalf("wait for overlapping retention extensions: %v", ctx.Err())
+		}
+	}
+	if arrived != 2 {
+		t.Fatalf("only %d overlapping calls reached the preview/write boundary", arrived)
+	}
+	counts := map[string]int{}
+	for _, outcome := range outcomes {
+		counts[outcome]++
+	}
+	if counts["extended"] != 1 || counts["unchanged"] != 1 {
+		t.Fatalf("overlapping extension outcomes = %v, want one extended and one unchanged", outcomes)
 	}
 }
 

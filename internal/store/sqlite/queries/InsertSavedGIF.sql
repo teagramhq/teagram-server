@@ -25,6 +25,7 @@ WHERE file.id = ?2
       EXISTS (
           SELECT 1 FROM messages AS message
           WHERE message.owner_id = ?1
+            AND message.file_id <> 0
             AND message.file_id = file.id
             AND message.deleted = 0
             AND (message.expires_at IS NULL OR message.expires_at > clock.at)

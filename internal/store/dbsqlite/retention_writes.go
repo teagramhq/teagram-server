@@ -38,9 +38,27 @@ WHERE receipt.operation_key = ?2
   AND receipt.state = 'pending';
 `
 
-// ExtendMessageDeleteReceiptRetention completes the preview and deadline write
-// in the caller's writer transaction.
+// ExtendMessageDeleteReceiptRetention keeps its preview and deadline write in
+// one writer transaction.
 func (q *Queries) ExtendMessageDeleteReceiptRetention(
+	ctx context.Context,
+	arg ExtendMessageDeleteReceiptRetentionParams,
+) (ExtendMessageDeleteReceiptRetentionRow, error) {
+	if writer, ok := q.db.(interface {
+		WithWriteTx(context.Context, func(context.Context, *sqlite.Tx) error) error
+	}); ok {
+		var result ExtendMessageDeleteReceiptRetentionRow
+		err := writer.WithWriteTx(ctx, func(writeCtx context.Context, tx *sqlite.Tx) error {
+			var err error
+			result, err = q.WithTx(tx).extendMessageDeleteReceiptRetention(writeCtx, arg)
+			return err
+		})
+		return result, err
+	}
+	return q.extendMessageDeleteReceiptRetention(ctx, arg)
+}
+
+func (q *Queries) extendMessageDeleteReceiptRetention(
 	ctx context.Context,
 	arg ExtendMessageDeleteReceiptRetentionParams,
 ) (ExtendMessageDeleteReceiptRetentionRow, error) {

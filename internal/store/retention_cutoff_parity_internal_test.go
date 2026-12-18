@@ -423,15 +423,7 @@ func TestInsertSavedGIFUsesTransactionStartForChannelBansInBothDialects(t *testi
 		}
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		t.Fatalf("begin saved GIF transaction: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := tx.Rollback(ctx); err != nil {
-			t.Errorf("rollback saved GIF transaction: %v", err)
-		}
-	})
+	ctx, tx, q, statementNow := beginRetentionCutoffTx(t, s)
 	var transactionNow time.Time
 	if sqliteTx, ok := tx.(*sqlitePoolTx); ok {
 		transactionMicros, valid := sqliteTx.TransactionStartedAtUnixMicros()
@@ -439,8 +431,8 @@ func TestInsertSavedGIFUsesTransactionStartForChannelBansInBothDialects(t *testi
 			t.Fatal("SQLite writer transaction has no start clock")
 		}
 		transactionNow = time.UnixMicro(transactionMicros).UTC()
-	} else if err := tx.QueryRow(ctx, `SELECT transaction_timestamp()`).Scan(&transactionNow); err != nil {
-		t.Fatalf("read saved GIF transaction clock: %v", err)
+	} else {
+		transactionNow = statementNow
 	}
 	for _, tc := range []struct {
 		name     string
@@ -458,7 +450,7 @@ func TestInsertSavedGIFUsesTransactionStartForChannelBansInBothDialects(t *testi
 			); err != nil {
 				t.Fatalf("set channel ban cutoff: %v", err)
 			}
-			rows, err := insertSavedGIFAtForTest(ctx, s.queriesForDBTX(tx), db.InsertSavedGIFParams{
+			rows, err := insertSavedGIFAtForTest(ctx, q, db.InsertSavedGIFParams{
 				OwnerID: viewer.ID, ID: file.ID, AccessHash: file.AccessHash,
 			}, transactionNow)
 			if err != nil {
@@ -470,6 +462,64 @@ func TestInsertSavedGIFUsesTransactionStartForChannelBansInBothDialects(t *testi
 			}
 		})
 	}
+	for _, tc := range []struct {
+		name     string
+		delta    time.Duration
+		wantRows int64
+	}{
+		{name: "channel post expires one microsecond before statement time", delta: -time.Microsecond},
+		{name: "channel post expires at statement time"},
+		{name: "channel post expires one microsecond after statement time", delta: time.Microsecond, wantRows: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := tx.Exec(ctx, `UPDATE channel_participants SET banned_until = NULL, available_min_id = 0 WHERE channel_id = $1 AND user_id = $2`,
+				channelID, viewer.ID,
+			); err != nil {
+				t.Fatalf("clear channel ban and history floor: %v", err)
+			}
+			expiresAt := statementNow.Add(tc.delta)
+			if _, err := tx.Exec(ctx, `UPDATE channel_messages SET expires_at = $1 WHERE channel_id = $2 AND local_id = 1`,
+				retentionCutoffTimestamp(s, expiresAt), channelID,
+			); err != nil {
+				t.Fatalf("set channel post expiry: %v", err)
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM saved_gifs WHERE owner_id = $1 AND file_id = $2`, viewer.ID, file.ID); err != nil {
+				t.Fatalf("clear saved GIF before channel expiry case: %v", err)
+			}
+			rows, err := insertSavedGIFAtForTest(ctx, q, db.InsertSavedGIFParams{
+				OwnerID: viewer.ID, ID: file.ID, AccessHash: file.AccessHash,
+			}, statementNow)
+			if err != nil {
+				t.Fatalf("insert saved GIF at statement-time expiry cutoff: %v", err)
+			}
+			if rows != tc.wantRows {
+				t.Fatalf("inserted %d saved GIF rows with channel expiry %s around statement time %s; want %d",
+					rows, expiresAt, statementNow, tc.wantRows)
+			}
+		})
+	}
+	t.Run("channel post at history floor is refused", func(t *testing.T) {
+		if _, err := tx.Exec(ctx, `UPDATE channel_participants SET banned_until = NULL, available_min_id = 1 WHERE channel_id = $1 AND user_id = $2`,
+			channelID, viewer.ID,
+		); err != nil {
+			t.Fatalf("set channel post at history floor: %v", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE channel_messages SET expires_at = NULL WHERE channel_id = $1 AND local_id = 1`, channelID); err != nil {
+			t.Fatalf("clear channel post expiry: %v", err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM saved_gifs WHERE owner_id = $1 AND file_id = $2`, viewer.ID, file.ID); err != nil {
+			t.Fatalf("clear saved GIF before history-floor case: %v", err)
+		}
+		rows, err := insertSavedGIFAtForTest(ctx, q, db.InsertSavedGIFParams{
+			OwnerID: viewer.ID, ID: file.ID, AccessHash: file.AccessHash,
+		}, statementNow)
+		if err != nil {
+			t.Fatalf("insert saved GIF from channel post at history floor: %v", err)
+		}
+		if rows != 0 {
+			t.Fatalf("inserted %d saved GIF rows from post at local_id = available_min_id, want 0", rows)
+		}
+	})
 }
 
 func TestSweepExpiredAuthorizationBatchUsesStrictCutoffInBothDialects(t *testing.T) {

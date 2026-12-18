@@ -284,19 +284,27 @@ func TestAuthorizationTTLSweepRevokesOnlyIdleBoundKeys(t *testing.T) {
 	if !ok {
 		t.Fatal("Store does not expose authorization TTL sweep")
 	}
-	removed, err := sweeper.SweepExpiredAuthorizations(ctx, 1)
+	removed, err := sweeper.SweepExpiredAuthorizations(ctx, 10)
 	if err != nil {
 		t.Fatalf("sweep expired authorizations: %v", err)
 	}
-	removedIDs := make(map[int64]bool, len(removed))
-	for _, key := range removed {
-		if key.UserID != owner.ID && key.UserID != passwordUser.ID {
-			t.Fatalf("revoked key %d owner = %d, want %d or %d", key.ID, key.UserID, owner.ID, passwordUser.ID)
-		}
-		removedIDs[key.ID] = true
+	wantOwners := map[int64]int64{
+		idleKey: owner.ID, idleKey2: owner.ID, idleKey3: owner.ID,
+		passwordUserKey: passwordUser.ID,
 	}
-	if len(removed) != 4 || len(removedIDs) != 4 || !removedIDs[idleKey] || !removedIDs[idleKey2] || !removedIDs[idleKey3] || !removedIDs[passwordUserKey] {
-		t.Fatalf("revoked key ids = %v, want %d, %d, %d, and password username key %d across bounded batches", removedIDs, idleKey, idleKey2, idleKey3, passwordUserKey)
+	removedOwners := make(map[int64]int64, len(removed))
+	for _, key := range removed {
+		wantOwner, ok := wantOwners[key.ID]
+		if !ok {
+			t.Fatalf("unexpected revoked key %d for owner %d", key.ID, key.UserID)
+		}
+		if key.UserID != wantOwner {
+			t.Fatalf("revoked key %d owner = %d, want exact owner %d", key.ID, key.UserID, wantOwner)
+		}
+		removedOwners[key.ID] = key.UserID
+	}
+	if len(removed) != len(wantOwners) || len(removedOwners) != len(wantOwners) {
+		t.Fatalf("revoked key owners = %v, want exact mapping %v", removedOwners, wantOwners)
 	}
 	requireAuthKey(t, ctx, s, callerKey, true, owner.ID, 0)
 	requireAuthKey(t, ctx, s, idleKey, true, 0, 0)
