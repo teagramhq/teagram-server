@@ -207,6 +207,16 @@ func TestSignedInSocketRegistersBeforeRequestDispatch(t *testing.T) {
 
 func TestPushFromOnlineStatusWaitsForSessionCreated(t *testing.T) {
 	t.Parallel()
+	assertPushFromOnlineStatusWaitsForSessionCreated(t, false)
+}
+
+func TestOrderedPushFromOnlineStatusWaitsForSessionCreated(t *testing.T) {
+	t.Parallel()
+	assertPushFromOnlineStatusWaitsForSessionCreated(t, true)
+}
+
+func assertPushFromOnlineStatusWaitsForSessionCreated(t *testing.T, ordered bool) {
+	t.Helper()
 
 	key := authorizationRebindTestKey()
 	store := &delayedRegistrationKeyStore{
@@ -216,6 +226,8 @@ func TestPushFromOnlineStatusWaitsForSessionCreated(t *testing.T) {
 	conn := newRegistrationTestFrameConn(authorizationFrame(t, key, 42, 1<<32, &tg.HelpGetConfigRequest{}))
 	server := New(exchange.PrivateKey{}, 2, store, nil, nil)
 	pushResult := make(chan error, 1)
+	pushCompleted := make(chan struct{})
+	orderedCompletedBeforeAnnouncement := false
 	server.OnStatusChange(func(ctx context.Context, userID int64, online bool) {
 		if userID != 7 || !online {
 			return
@@ -228,15 +240,33 @@ func TestPushFromOnlineStatusWaitsForSessionCreated(t *testing.T) {
 		go func() {
 			pushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			pushed, err := conns[0].PushTo(pushCtx, userID, &mt.Pong{PingID: 1}, 0)
+			var pushed bool
+			var err error
+			if ordered {
+				var stale bool
+				pushed, stale, err = conns[0].PushToAtWatermark(pushCtx, userID, 0, &mt.Pong{PingID: 1}, 0)
+				if stale && err == nil {
+					err = errors.New("online callback ordered push was stale")
+				}
+			} else {
+				pushed, err = conns[0].PushTo(pushCtx, userID, &mt.Pong{PingID: 1}, 0)
+			}
 			if err == nil && !pushed {
 				err = errors.New("online callback push was not written")
 			}
 			pushResult <- err
+			close(pushCompleted)
 		}()
 		// Run the delivery goroutine while registration's synchronous callback
 		// is still on the serve loop, before it can write new_session_created.
 		runtime.Gosched()
+		if ordered {
+			select {
+			case <-pushCompleted:
+				orderedCompletedBeforeAnnouncement = true
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
 	})
 	server.handler = UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
 		select {
@@ -254,6 +284,9 @@ func TestPushFromOnlineStatusWaitsForSessionCreated(t *testing.T) {
 	defer cancel()
 	if err := server.serveConn(ctx, conn, netip.MustParseAddr("203.0.113.7"), nil); !errors.Is(err, io.EOF) {
 		t.Fatalf("serveConn = %v, want scripted EOF", err)
+	}
+	if orderedCompletedBeforeAnnouncement {
+		t.Fatal("ordered push completed before new_session_created")
 	}
 	bodies := conn.sentBodies(t, key)
 	if len(bodies) == 0 {

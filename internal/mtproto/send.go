@@ -1486,7 +1486,8 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 	if c.temporaryKeyExpired() {
 		return false, nil
 	}
-	return c.pushToReadySession(ctx, owner, authKeyID, sessionID, checkBinding, enc, pts, barrier)
+	pushed, _, err := c.pushToReadySession(ctx, owner, authKeyID, sessionID, checkBinding, enc, pts, barrier, nil)
+	return pushed, err
 }
 
 func (c *Conn) waitForSessionCreated(ctx context.Context) (*sessionCreatedBarrier, error) {
@@ -1507,6 +1508,8 @@ func (c *Conn) waitForSessionCreated(ctx context.Context) (*sessionCreatedBarrie
 	}
 }
 
+// pushToReadySession rechecks the current session barrier under writeMu before
+// sending. expectedPts is non-nil for ordered updates and guards their watermark.
 func (c *Conn) pushToReadySession(
 	ctx context.Context,
 	owner, authKeyID, sessionID int64,
@@ -1514,7 +1517,8 @@ func (c *Conn) pushToReadySession(
 	enc bin.Encoder,
 	pts int,
 	barrier *sessionCreatedBarrier,
-) (pushed bool, retErr error) {
+	expectedPts *int,
+) (pushed, stale bool, retErr error) {
 	c.pushDeliveryMu.RLock()
 	defer c.pushDeliveryMu.RUnlock()
 
@@ -1566,10 +1570,14 @@ func (c *Conn) pushToReadySession(
 				if c.temporaryKeyExpired() {
 					return
 				}
+				if expectedPts != nil && int(c.lastPushedPts.Load()) != *expectedPts {
+					stale = true
+					return
+				}
 				attempted = true
 				sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
 				if sendErr == nil {
-					if pts > 0 {
+					if pts > 0 && (expectedPts == nil || int64(pts) > c.lastPushedPts.Load()) {
 						c.lastPushedPts.Store(int64(pts))
 					}
 					pushed = true
@@ -1587,12 +1595,12 @@ func (c *Conn) pushToReadySession(
 		}
 		if retryLayer {
 			if attempt == maxDeclaredLayerEncodeAttempts-1 {
-				return false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(errDeclaredLayerChangedDuringEncode))
+				return false, false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(errDeclaredLayerChangedDuringEncode))
 			}
 			continue
 		}
 		if encodeFailure != nil {
-			return false, encodeFailure
+			return false, false, encodeFailure
 		}
 		break
 	}
@@ -1602,9 +1610,9 @@ func (c *Conn) pushToReadySession(
 				sendErr = errors.Join(sendErr, fmt.Errorf("close failed push transport: %w", closeErr))
 			}
 		}
-		return false, fmt.Errorf("push [%T]: %w", enc, sendErr)
+		return false, false, fmt.Errorf("push [%T]: %w", enc, sendErr)
 	}
-	return pushed, nil
+	return pushed, stale, nil
 }
 
 // PushDialogFilterRecovery writes a claimed recovery nudge only while the
@@ -1774,74 +1782,17 @@ func (c *Conn) PushToAtWatermark(ctx context.Context, owner int64, expectedPts i
 	if c.temporaryKeyExpired() {
 		return false, false, nil
 	}
-	c.pushDeliveryMu.RLock()
-	defer c.pushDeliveryMu.RUnlock()
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
-	var sendErr error
-	var attempted, pushed, stale bool
-	for attempt := range maxDeclaredLayerEncodeAttempts {
-		if err := c.writeContextError(ctx); err != nil {
-			sendErr = c.notAttemptedPushError(enc, err)
-			break
-		}
-		layer, known := c.DeclaredLayer()
-		layered := layercompat.ForLayer(enc, layer, known)
-		var b bin.Buffer
-		encodeErr := layered.Encode(&b)
-		var encodeFailure error
-		retry := c.withDeclaredLayerWrite(layer, known, func() {
-			if encodeErr != nil {
-				encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
-				return
-			}
-			if err := c.writeContextError(ctx); err != nil {
-				sendErr = c.notAttemptedPushError(layered, err)
-				return
-			}
-			if c.owner != owner {
-				return
-			}
-			if c.temporaryKeyExpired() {
-				return
-			}
-			if int(c.lastPushedPts.Load()) != expectedPts {
-				stale = true
-				return
-			}
-			attempted = true
-			sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
-			if sendErr == nil {
-				if pts > 0 && int64(pts) > c.lastPushedPts.Load() {
-					c.lastPushedPts.Store(int64(pts))
-				}
-				pushed = true
-			}
-		})
-		if retry {
-			if attempt == maxDeclaredLayerEncodeAttempts-1 {
-				return false, false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(errDeclaredLayerChangedDuringEncode))
-			}
-			continue
-		}
-		if encodeFailure != nil {
-			return false, false, encodeFailure
-		}
-		break
+	barrier, err := c.waitForSessionCreated(ctx)
+	if err != nil {
+		return false, false, fmt.Errorf("push [%T]: %w", enc, c.notAttemptedPushError(enc, err))
 	}
-	if sendErr != nil {
-		if attempted {
-			if closeErr := c.closeAfterSendFailure(sendErr); closeErr != nil {
-				sendErr = errors.Join(sendErr, fmt.Errorf("close failed push transport: %w", closeErr))
-			}
-		}
-		return false, false, fmt.Errorf("push [%T]: %w", enc, sendErr)
+	if c.temporaryKeyExpired() {
+		return false, false, nil
 	}
-	if stale {
-		return false, true, nil
-	}
-	return pushed, false, nil
+	return c.pushToReadySession(ctx, owner, 0, 0, false, enc, pts, barrier, &expectedPts)
 }
 
 func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error {
