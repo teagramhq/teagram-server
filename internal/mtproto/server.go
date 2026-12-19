@@ -1892,6 +1892,9 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			}
 			failureStage = "key_exchange"
 			if err := s.runExchangeWithCloseDiagnosticsForPath(readCtx, exchangeTransport, b, clientAddr, closeDiagnostics, &exchangeAttempts, slot.rateLimitListener(), path); err != nil {
+				if errors.Is(err, errKeyExchangeRejected) {
+					return nil
+				}
 				if errors.Is(err, errKeyExchangeRateLimited) {
 					return nil
 				}
@@ -2238,7 +2241,11 @@ func (s *Server) touch(ctx context.Context, id [8]byte, clientAddr netip.Addr, e
 // client as a protocol error and ends the connection.
 func (s *Server) runExchange(ctx context.Context, tconn transport.Conn, first *bin.Buffer, clientAddr netip.Addr) error {
 	var attempts int
-	return s.runExchangeWithCloseDiagnostics(ctx, tconn, first, clientAddr, nil, &attempts, store.RateLimitListenerTailnet)
+	err := s.runExchangeWithCloseDiagnostics(ctx, tconn, first, clientAddr, nil, &attempts, store.RateLimitListenerTailnet)
+	if errors.Is(err, errKeyExchangeRejected) {
+		return nil
+	}
+	return err
 }
 
 func (s *Server) runExchangeWithCloseDiagnostics(
@@ -2301,10 +2308,16 @@ func (s *Server) runExchangeWithCloseDiagnosticsForPath(
 			return unexpected
 		}
 		if exErr, ok := errors.AsType[*exchange.ServerExchangeError](err); ok {
-			// Report the failure to the client and close quietly, matching
-			// gotd tgtest: a bad handshake is not a server-side error.
+			connectionAttrs := connectionIDLogAttrs(closeDiagnostics)
+			attrs := make([]any, 0, 4+len(connectionAttrs))
+			attrs = append(attrs, "code", exErr.Code, "err", exErr.Err)
+			attrs = append(attrs, connectionAttrs...)
+			s.log.DebugContext(ctx, "key exchange rejected", attrs...)
 			if sendErr := s.sendProtoError(ctx, bc, exErr.Code); sendErr != nil {
 				return sendErr
+			}
+			if _, ok := errors.AsType[*serverExchangeParameterError](exErr.Err); ok {
+				return errKeyExchangeRejected
 			}
 			return nil
 		}

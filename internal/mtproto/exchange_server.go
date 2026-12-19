@@ -27,6 +27,7 @@ SOFTWARE.
 */
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -174,14 +175,16 @@ func (s *Server) exchangeWithRSADecrypt(
 		return authKeyExchangeResult{}, fmt.Errorf("generate pq: %w", err)
 	}
 
+	var lastResPQ mt.ResPQ
 sendResPQ:
 	logger.DebugContext(ctx, "Sending ResPQ", "pq", pq.String())
-	if err := write(&mt.ResPQ{
+	lastResPQ = mt.ResPQ{
 		Pq:                          pq.Bytes(),
 		Nonce:                       req.nonce,
 		ServerNonce:                 serverNonce,
 		ServerPublicKeyFingerprints: []int64{s.key.Fingerprint()},
-	}); err != nil {
+	}
+	if err := write(&lastResPQ); err != nil {
 		return authKeyExchangeResult{}, err
 	}
 
@@ -198,6 +201,11 @@ sendResPQ:
 		logger.DebugContext(ctx, "Received client ReqDHParamsRequest")
 	}
 
+	factors, err := validateServerExchangeReqDHParams(dhParams.dh, lastResPQ)
+	if err != nil {
+		return authKeyExchangeResult{}, keyNotFound(&serverExchangeParameterError{err: err})
+	}
+
 	decryptedInner, err := decryptRSA(dhParams.dh.EncryptedData, s.key.RSA)
 	if err != nil {
 		return authKeyExchangeResult{}, keyNotFound(err)
@@ -206,6 +214,9 @@ sendResPQ:
 	d, err := mt.DecodePQInnerData(b)
 	if err != nil {
 		return authKeyExchangeResult{}, err
+	}
+	if err := validateServerExchangePQInnerData(d, dhParams.dh, lastResPQ, factors); err != nil {
+		return authKeyExchangeResult{}, keyNotFound(&serverExchangeParameterError{err: err})
 	}
 
 	temporary := false
@@ -321,6 +332,83 @@ sendResPQ:
 		temporary: temporary,
 		expiresIn: expiresIn,
 	}, nil
+}
+
+type serverExchangePQFactors struct {
+	p []byte
+	q []byte
+}
+
+type serverExchangeParameterError struct {
+	err error
+}
+
+func (e *serverExchangeParameterError) Error() string { return e.err.Error() }
+
+func (e *serverExchangeParameterError) Unwrap() error { return e.err }
+
+func validateServerExchangeReqDHParams(req mt.ReqDHParamsRequest, resPQ mt.ResPQ) (serverExchangePQFactors, error) {
+	if req.Nonce != resPQ.Nonce {
+		return serverExchangePQFactors{}, errors.New("req_DH_params nonce does not match resPQ")
+	}
+	if req.ServerNonce != resPQ.ServerNonce {
+		return serverExchangePQFactors{}, errors.New("req_DH_params server_nonce does not match resPQ")
+	}
+	pBytes := serverExchangeSignificantIntegerBytes(req.P)
+	qBytes := serverExchangeSignificantIntegerBytes(req.Q)
+	pqBytes := serverExchangeSignificantIntegerBytes(resPQ.Pq)
+	if len(pBytes) > len(pqBytes) {
+		return serverExchangePQFactors{}, errors.New("req_DH_params p has more significant bytes than resPQ pq")
+	}
+	if len(qBytes) > len(pqBytes) {
+		return serverExchangePQFactors{}, errors.New("req_DH_params q has more significant bytes than resPQ pq")
+	}
+	p := new(big.Int).SetBytes(pBytes)
+	q := new(big.Int).SetBytes(qBytes)
+	if p.Cmp(big.NewInt(1)) <= 0 {
+		return serverExchangePQFactors{}, errors.New("req_DH_params p must be greater than one")
+	}
+	if p.Cmp(q) >= 0 {
+		return serverExchangePQFactors{}, errors.New("req_DH_params p must be less than q")
+	}
+	if new(big.Int).Mul(p, q).Cmp(new(big.Int).SetBytes(pqBytes)) != 0 {
+		return serverExchangePQFactors{}, errors.New("req_DH_params p and q product does not match resPQ pq")
+	}
+	return serverExchangePQFactors{p: pBytes, q: qBytes}, nil
+}
+
+func serverExchangeSignificantIntegerBytes(value []byte) []byte {
+	for len(value) > 0 && value[0] == 0 {
+		value = value[1:]
+	}
+	return value
+}
+
+func validateServerExchangePQInnerData(
+	inner mt.PQInnerDataClass,
+	req mt.ReqDHParamsRequest,
+	resPQ mt.ResPQ,
+	factors serverExchangePQFactors,
+) error {
+	if !bytes.Equal(
+		serverExchangeSignificantIntegerBytes(inner.GetPq()),
+		serverExchangeSignificantIntegerBytes(resPQ.Pq),
+	) {
+		return errors.New("inner pq does not match resPQ pq")
+	}
+	if !bytes.Equal(serverExchangeSignificantIntegerBytes(inner.GetP()), factors.p) {
+		return errors.New("inner p does not match req_DH_params p")
+	}
+	if !bytes.Equal(serverExchangeSignificantIntegerBytes(inner.GetQ()), factors.q) {
+		return errors.New("inner q does not match req_DH_params q")
+	}
+	if inner.GetNonce() != req.Nonce {
+		return errors.New("inner nonce does not match req_DH_params nonce")
+	}
+	if inner.GetServerNonce() != req.ServerNonce {
+		return errors.New("inner server_nonce does not match req_DH_params server_nonce")
+	}
+	return nil
 }
 
 func serverExchangeAuthKey(gB, a, dhPrime *big.Int) (crypto.Key, error) {
