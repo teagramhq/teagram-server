@@ -11,8 +11,11 @@ import (
 	"log/slog"
 	"math/big"
 	"net/netip"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"testing/cryptotest"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -378,6 +381,7 @@ func TestExchangeReportsInnerDataKindAndLifetime(t *testing.T) {
 			}
 			privateKey := exchange.PrivateKey{RSA: rsaKey}
 			server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
+			SetExchangePQForTest(server)
 			runner, ok := any(server).(exchangeRSADecryptRunner)
 			if !ok {
 				t.Fatal("server exchange does not expose its RSA decrypt operation")
@@ -468,6 +472,7 @@ func TestTemporaryExchangePersistsApartFromPermanentKeys(t *testing.T) {
 	privateKey := exchange.PrivateKey{RSA: rsaKey}
 	keys := NewMemoryAuthKeyStore()
 	server := New(privateKey, 2, keys, nil, nil)
+	SetExchangePQForTest(server)
 	clientConn, serverConn := transport.Intermediate.Pipe()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -534,6 +539,7 @@ func TestTemporaryExchangeRejectsNonPositiveLifetimeWithoutPersistence(t *testin
 				t.Fatal("memory auth-key store has unexpected type")
 			}
 			server := New(privateKey, 2, keys, nil, nil)
+			SetExchangePQForTest(server)
 			clientConn, serverConn := transport.Intermediate.Pipe()
 			ctx, cancel := context.WithTimeout(t.Context(), exchange.DefaultTimeout)
 			defer cancel()
@@ -585,48 +591,115 @@ func TestTemporaryExchangeRejectsNonPositiveLifetimeWithoutPersistence(t *testin
 }
 
 func TestExchangeGeneratesRandomPQForEachHandshake(t *testing.T) {
+	const isolatedProcessEnv = "TEAGRAM_TEST_EXCHANGE_RANDOM_PQ_ISOLATED"
+	if os.Getenv(isolatedProcessEnv) != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestExchangeGeneratesRandomPQForEachHandshake$", "-test.v") // #nosec G204,G702 -- rerun this test binary with a fixed selector to isolate seeded process RNG.
+		cmd.Env = append(os.Environ(), isolatedProcessEnv+"=1")
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("isolated seeded pq comparison failed: %v\n%s", err, output)
+		}
+		if !strings.Contains(string(output), "--- PASS: TestExchangeGeneratesRandomPQForEachHandshake") {
+			t.Fatalf("isolated seeded pq comparison did not run the expected test:\n%s", output)
+		}
+		return
+	}
+
 	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)
 	}
 	privateKey := exchange.PrivateKey{RSA: rsaKey}
+	cryptotest.SetGlobalRandom(t, 1)
+	factors := exchangeTestPQFactors(t, 2)
+	cryptotest.SetGlobalRandom(t, 1)
 	server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
 	values := make([]*big.Int, 0, 2)
-	for i := range 2 {
-		conn := &exchangeTestClientConn{Conn: nil, rsaKey: rsaKey}
-		clientResult, serverResult, clientErr, serverErr := exchangeTestRunHandshake(t, server, privateKey, conn)
-		if clientErr != nil {
-			t.Fatalf("client key exchange %d: %v", i, clientErr)
-		}
-		if serverErr != nil {
-			t.Fatalf("server key exchange %d: %v", i, serverErr)
-		}
-		if clientResult.AuthKey != serverResult.key {
-			t.Fatalf("exchange %d derived different client and server auth keys", i)
-		}
-		if len(conn.resPQs) != 1 {
-			t.Fatalf("exchange %d received %d ResPQ messages, want one", i, len(conn.resPQs))
-		}
-		values = append(values, new(big.Int).SetBytes(conn.resPQs[0].Pq))
+	for range 2 {
+		resPQ := exchangeTestReadResPQ(t, server)
+		values = append(values, new(big.Int).SetBytes(resPQ.Pq))
 	}
 	if values[0].Cmp(values[1]) == 0 {
 		t.Fatalf("successive handshakes advertised the same pq: %x", values[0])
 	}
 	for i, pq := range values {
-		p, q, err := crypto.DecomposePQ(pq, rand.Reader)
-		if err != nil {
-			t.Fatalf("decompose pq %d: %v", i, err)
+		if bits := pq.BitLen(); bits != 61 && bits != 62 {
+			t.Fatalf("pq %d has bit length %d, want 61 or 62", i, bits)
+		}
+		p, q := factors[i].p, factors[i].q
+		if p.BitLen() != 31 || q.BitLen() != 31 {
+			t.Fatalf("pq %d seeded draw factors have bit lengths %d and %d, want 31", i, p.BitLen(), q.BitLen())
 		}
 		if p.Cmp(q) == 0 {
-			t.Fatalf("pq %d has repeated prime factors: %s", i, pq)
+			t.Fatalf("pq %d seeded draw used repeated prime factors: %s", i, p)
 		}
-		if !crypto.Prime(p) || !crypto.Prime(q) {
-			t.Fatalf("pq %d factors are not both prime: %s, %s", i, p, q)
+		if !p.ProbablyPrime(20) || !q.ProbablyPrime(20) {
+			t.Fatalf("pq %d seeded draw factors are not both prime: %s, %s", i, p, q)
 		}
-		if new(big.Int).Mul(p, q).Cmp(pq) != 0 {
-			t.Fatalf("pq %d factors %s and %s do not multiply to %s", i, p, q, pq)
+		// The seeded replay intentionally mirrors the server draw order: server nonce, p, then q.
+		if got := new(big.Int).Mul(p, q); got.Cmp(pq) != 0 {
+			t.Fatalf("pq %d = %s, want product %s from seeded server draw order (nonce, p, q)", i, pq, got)
 		}
 	}
+}
+
+type exchangePQFactorPair struct {
+	p *big.Int
+	q *big.Int
+}
+
+func exchangeTestPQFactors(t *testing.T, handshakes int) []exchangePQFactorPair {
+	t.Helper()
+	// This replay is coupled to exchange_server.go's draw order. The test runs in
+	// an isolated process so no other test can consume this seeded global stream.
+	reader := crypto.DefaultRand()
+	factors := make([]exchangePQFactorPair, 0, handshakes)
+	for range handshakes {
+		if _, err := crypto.RandInt128(reader); err != nil {
+			t.Fatalf("generate expected server nonce: %v", err)
+		}
+		p, err := rand.Prime(reader, 31)
+		if err != nil {
+			t.Fatalf("generate expected p factor: %v", err)
+		}
+		var q *big.Int
+		for {
+			q, err = rand.Prime(reader, 31)
+			if err != nil {
+				t.Fatalf("generate expected q factor: %v", err)
+			}
+			if p.Cmp(q) != 0 {
+				break
+			}
+		}
+		factors = append(factors, exchangePQFactorPair{p: p, q: q})
+	}
+	return factors
+}
+
+func exchangeTestReadResPQ(t *testing.T, server *Server) mt.ResPQ {
+	t.Helper()
+	nonce := bin.Int128{1}
+	frame := exchangeTestPlainFrame(t, int64(proto.NewMessageID(time.Now(), proto.MessageFromClient)), &mt.ReqPqMultiRequest{Nonce: nonce})
+	conn := &exchangeScriptConn{recv: [][]byte{frame}}
+	if _, err := server.exchange(context.Background(), conn); !errors.Is(err, io.EOF) {
+		t.Fatalf("server exchange after one req_pq_multi = %v, want EOF", err)
+	}
+	if len(conn.sent) != 1 {
+		t.Fatalf("server sent %d replies for one req_pq_multi, want exactly one", len(conn.sent))
+	}
+	resPQ, ok := exchangeTestDecodeResPQ(conn.sent[0])
+	if !ok {
+		t.Fatal("decode resPQ response")
+	}
+	if resPQ.Nonce != nonce {
+		t.Fatalf("resPQ nonce = %v, want %v", resPQ.Nonce, nonce)
+	}
+	return resPQ
+}
+
+func exchangePQForTest() (*big.Int, error) {
+	return new(big.Int).Mul(big.NewInt(3), big.NewInt(101)), nil
 }
 
 func TestExchangeIgnoresLeadingFakeReqPQAndUsesRealNonce(t *testing.T) {
@@ -725,6 +798,7 @@ func exchangeTestRunHandshake(
 	conn *exchangeTestClientConn,
 ) (exchange.ClientExchangeResult, authKeyExchangeResult, error, error) {
 	t.Helper()
+	SetExchangePQForTest(server)
 	client, serverConn := transport.Intermediate.Pipe()
 	conn.Conn = client
 	ctx, cancel := context.WithTimeout(t.Context(), exchange.DefaultTimeout)
@@ -839,6 +913,7 @@ func TestExchangeWrongDCUsesSameErrorForPermanentAndTemporaryInnerData(t *testin
 			}
 			privateKey := exchange.PrivateKey{RSA: rsaKey}
 			server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
+			SetExchangePQForTest(server)
 			client, serverConn := transport.Intermediate.Pipe()
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()

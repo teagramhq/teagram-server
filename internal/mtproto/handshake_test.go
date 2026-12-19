@@ -68,6 +68,7 @@ func TestHandshakeFrameDropsRegistration(t *testing.T) {
 	key := rebindTestKey()
 	store := &revokedKeyStore{key: key, userID: 7}
 	srv := mtproto.New(priv, 2, store, nil, nil)
+	mtproto.SetExchangePQForTest(srv)
 
 	client, server := transport.Intermediate.Pipe()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)

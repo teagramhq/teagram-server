@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/netip"
 	"slices"
@@ -129,9 +130,10 @@ type Server struct {
 	shutdown                *serverShutdown
 	peerCancels             *peerCancelBudget
 
-	cipher crypto.Cipher
-	clock  clock.Clock
-	msgID  mtproto.MessageIDSource
+	cipher     crypto.Cipher
+	exchangePQ func() (*big.Int, error)
+	clock      clock.Clock
+	msgID      mtproto.MessageIDSource
 	// checkMsgIDTime refuses client msg_ids outside the time window around
 	// clock. Always on outside this package's own tests.
 	checkMsgIDTime bool

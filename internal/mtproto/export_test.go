@@ -15,6 +15,11 @@ func SetClockForTest(s *Server, c clock.Clock) {
 	s.clock = c
 }
 
+// SetExchangePQForTest selects the cheap test-only pq source for s.
+func SetExchangePQForTest(s *Server) {
+	s.exchangePQ = exchangePQForTest
+}
+
 // SetTemporaryExpiryForTest marks c as bound to a temporary key that stops
 // answering at expiresAt, as setKeyWithIdentity does for a bound socket.
 func SetTemporaryExpiryForTest(c *Conn, expiresAt time.Time) {

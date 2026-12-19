@@ -72,6 +72,7 @@ func TestServeWebSocketHandlesMessageBoundaries(t *testing.T) {
 				handler,
 				nil,
 			)
+			mtproto.SetExchangePQForTest(srv)
 
 			ln := mustListenTCP(t, ctx, "127.0.0.1:0")
 			srvCtx, stopServer := context.WithCancel(ctx)
@@ -622,6 +623,7 @@ func TestServeWebSocketWithHandlerUsesListenerOriginPolicy(t *testing.T) {
 		return c.SendResult(req, &tg.NearestDC{Country: "tailnet"})
 	})
 	srv := mtproto.New(exchange.PrivateKey{RSA: rsaKey}, 2, mtproto.NewMemoryAuthKeyStore(), tailnetHandler, nil)
+	mtproto.SetExchangePQForTest(srv)
 	srv.SetWebSocketOriginPatterns([]string{"https://tailnet.teagram.io"})
 	publicHandler := mtproto.HandlerFunc(func(c *mtproto.Conn, req *mtproto.Request) error {
 		return c.SendResult(req, &tg.NearestDC{Country: "public"})
@@ -711,6 +713,7 @@ func TestPublicWebSocketUsesCFConnectingIPForRequests(t *testing.T) {
 		return nil
 	})
 	server := mtproto.New(exchange.PrivateKey{RSA: rsaKey}, 2, mtproto.NewMemoryAuthKeyStore(), nil, nil)
+	mtproto.SetExchangePQForTest(server)
 	serveCloudflarePublicWebSocket(t, ctx, server, listener, handler, doc)
 
 	for _, tt := range []struct {
@@ -1019,6 +1022,7 @@ func TestTailnetWebSocketIgnoresCFConnectingIP(t *testing.T) {
 		return nil
 	})
 	server := mtproto.New(exchange.PrivateKey{RSA: rsaKey}, 2, mtproto.NewMemoryAuthKeyStore(), handler, nil)
+	mtproto.SetExchangePQForTest(server)
 	serveWebSocketWithHandler(t, ctx, server, listener, handler, nil)
 
 	ws, _, err := dialWebSocketWithHeaders(ctx, listener.Addr().String(), http.Header{

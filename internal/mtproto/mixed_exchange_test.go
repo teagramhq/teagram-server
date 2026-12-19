@@ -208,6 +208,7 @@ func TestKeyExchangeCountSurvivesPreAuthSlotClear(t *testing.T) {
 		return c.SendResult(req, &tg.BoolTrue{})
 	})
 	server := mtproto.New(privateKey, 2, keys, handler, nil)
+	mtproto.SetExchangePQForTest(server)
 	listener := mustListenTCP(t, ctx, "127.0.0.1:0")
 	serverCtx, stopServer := context.WithCancel(ctx)
 	served := make(chan error, 1)

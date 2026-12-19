@@ -56,6 +56,7 @@ func TestSlowRPCIsAcknowledgedBeforeClientResends(t *testing.T) {
 	})
 	store := mtproto.NewMemoryAuthKeyStore()
 	srv := mtproto.New(priv, 2, store, handler, nil)
+	mtproto.SetExchangePQForTest(srv)
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()

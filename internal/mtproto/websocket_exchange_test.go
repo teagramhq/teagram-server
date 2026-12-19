@@ -46,6 +46,7 @@ func TestServeWebSocketEmitsPlainExchangeRepliesOverObfuscatedAbridged(t *testin
 		nil,
 		nil,
 	)
+	mtproto.SetExchangePQForTest(server)
 	listener := mustListenTCP(t, ctx, "127.0.0.1:0")
 	serverCtx, stopServer := context.WithCancel(ctx)
 	served := make(chan error, 1)
@@ -95,9 +96,9 @@ func TestServeWebSocketEmitsPlainExchangeRepliesOverObfuscatedAbridged(t *testin
 	if err := decodePlainExchangeReply(resPQEnvelope, &resPQ); err != nil {
 		t.Fatalf("decode resPQ: %v", err)
 	}
-	pValue, qValue, err := crypto.DecomposePQ(new(big.Int).SetBytes(resPQ.Pq), rand.Reader)
-	if err != nil {
-		t.Fatalf("decompose server pq: %v", err)
+	pValue, qValue := big.NewInt(3), big.NewInt(101)
+	if got, want := new(big.Int).SetBytes(resPQ.Pq), new(big.Int).Mul(pValue, qValue); got.Cmp(want) != 0 {
+		t.Fatalf("server pq = %s, want test factors %s and %s", got, pValue, qValue)
 	}
 	p, q := pValue.Bytes(), qValue.Bytes()
 	newNonce, err := crypto.RandInt256(rand.Reader)
