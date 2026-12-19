@@ -88,6 +88,7 @@ fi
 
 grep -Fq 'TEAGRAM_QA_INVITE_BIND_ADDRESS=10.96.46.70' "$SCRIPT_DIR/.env.example" || fail 'Compose bind is not private to the demo LXC address'
 grep -Fq 'TEAGRAM_QA_INVITE_PROJECT_NAME=teagram-qa-invite' "$REMOTE" || fail 'Compose project name changed'
+grep -Fq 'for suffix in postgres identity blobs erasure-journal;' "$REMOTE" || fail 'QA deployment does not preserve the erasure journal volume'
 grep -Fq 'external: true' "$COMPOSE" || fail 'QA persistent volumes must be externally retained'
 grep -Fq 'internal: true' "$COMPOSE" || fail 'QA backend network must be internal'
 grep -Fq 'TG_REGISTRATION: invite' "$COMPOSE" || fail 'raw MTProto registration must use invite mode'
@@ -191,15 +192,19 @@ jq -e '
   and .volumes.qa_invite_pgdata.external == true
   and .volumes.qa_invite_tgkey.external == true
   and .volumes.qa_invite_tgblobs.external == true
+  and .volumes.qa_invite_erasure_journal.external == true
   and .volumes.qa_invite_pgdata.name == "teagram-qa-invite-postgres"
   and .volumes.qa_invite_tgkey.name == "teagram-qa-invite-identity"
   and .volumes.qa_invite_tgblobs.name == "teagram-qa-invite-blobs"
+  and .volumes.qa_invite_erasure_journal.name == "teagram-qa-invite-erasure-journal"
   and .services["qa-invite-postgres"].healthcheck.test == ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d teagram"]
   and .services["qa-invite-teagramd"].environment.TG_CLIENT_ADDR_TRUST == "cf-connecting-ip"
   and .services["qa-invite-teagramd"].environment.TG_CLIENT_ADDR_CF_PROXY_CIDRS == "198.18.131.3/32"
   and .services["qa-invite-teagramd"].environment.TG_LISTEN_ADDR == ":2443"
   and .services["qa-invite-teagramd"].environment.TG_ADVERTISE_ADDR == "teagram-demo.incus:443"
   and .services["qa-invite-teagramd"].environment.TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR == "teagram-demo.incus:443"
+  and .services["qa-invite-teagramd"].environment.TG_ERASURE_JOURNAL_DIR == "/var/lib/teagramd-erasure-journal"
+  and any(.services["qa-invite-teagramd"].volumes[]; .type == "volume" and .source == "qa_invite_erasure_journal" and .target == "/var/lib/teagramd-erasure-journal" and (.read_only // false) == false)
   and ((.services["qa-invite-teagramd"].networks.qa_invite_backend.aliases // []) | index("teagramd")) != null
   and ((.services["qa-invite-tls-edge"].networks.qa_invite_backend.aliases // []) | index("tls-edge")) != null
   and .services["qa-invite-tls-edge"].networks.qa_invite_backend.ipv4_address == "198.18.131.3"
@@ -226,7 +231,13 @@ jq -e --arg state "$test_state_dir" --arg web_source /opt/teagram-demo/.state/te
     and $config.services["qa-invite-teagramd"].environment.TG_REGISTRATION == $snapshot.registrationMode
     and ($config.services["qa-invite-teagramd"].environment.TG_USER_INVITE_QUOTA | tonumber) == $snapshot.inviteQuota
     and ($config.services["qa-invite-teagramd"].environment.TG_TURNSTILE_SIGNIN_ENABLED == ($snapshot.turnstileEnabled | tostring))
-    and (($config.volumes | [to_entries[].value.name] | sort) == ($snapshot.persistentVolumeNames | sort))
+    and (
+      ($config.volumes | [to_entries[].value.name]) as $current_volumes
+      | all($snapshot.persistentVolumeNames[]; . as $name | ($current_volumes | index($name)) != null)
+        and all($current_volumes[]; . as $name |
+          ($snapshot.persistentVolumeNames | index($name)) != null or
+            $name == "teagram-qa-invite-erasure-journal")
+    )
     and ($snapshot.publicDemo == "separate-compose-project")
     and (
       [$config.services[] | .volumes[]? | select(.type == "bind")] as $binds

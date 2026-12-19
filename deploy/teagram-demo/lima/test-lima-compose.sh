@@ -262,6 +262,16 @@ compose() {
 
 LIMA_JSON=$TMP_DIR/lima.json
 compose -f "$LIMA_COMPOSE" --project-name teagram-demo config --format json > "$LIMA_JSON"
+if jq -e '
+  .services.teagramd.environment.TG_ERASURE_JOURNAL_DIR == "/var/lib/teagramd-erasure-journal" and
+    any(.services.teagramd.volumes[]; .type == "volume" and .source == "erasure_journal" and
+      .target == "/var/lib/teagramd-erasure-journal" and (.read_only // false) == false) and
+    .volumes.erasure_journal.name == "teagram-demo_erasure_journal"
+' "$LIMA_JSON" >/dev/null; then
+  ok 'Lima keeps the erasure journal on a persistent writable volume'
+else
+  not_ok 'Lima keeps the erasure journal on a persistent writable volume'
+fi
 
 LEGACY_WEBSOCKET_ENV=$TMP_DIR/lima-legacy-websocket.env
 cp "$ENV_FILE" "$LEGACY_WEBSOCKET_ENV"
@@ -2147,6 +2157,7 @@ verify_migration_memory_gate_case() {
 
 run_migration_memory_gate_cases() {
   # shellcheck source=deploy/teagram-demo/lima/migration-memory-gate.sh
+  # shellcheck disable=SC1091 # SCRIPT_DIR resolves the fixture helper at runtime.
   source "$SCRIPT_DIR/migration-memory-gate.sh"
   verify_migration_memory_gate_case 'healthy measurements' \
     'migrate peak=98000000 bytes unreclaimable=18000000 bytes limit=134217728 bytes headroom=116217728 bytes oom_kill=0 exit=0' yes

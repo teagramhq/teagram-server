@@ -898,6 +898,41 @@ grep --fixed-strings --quiet '`--rollback` does not require readiness' deploy/k8
 grep --fixed-strings --quiet 'failed rollout leaves the workload unready' deploy/k8s/README.md ||
   fail 'the runbook must explain rollback after a failed unready rollout'
 statefulset=deploy/k8s/base/teagramd-statefulset.yaml
+journal_pvc=deploy/k8s/base/teagramd-erasure-journal-pvc.yaml
+[[ "$(yq -r '.kind' "$journal_pvc")" == PersistentVolumeClaim &&
+   "$(yq -r '.metadata.name' "$journal_pvc")" == teagramd-erasure-journal &&
+   "$(yq -r '.spec.accessModes | join(",")' "$journal_pvc")" == ReadWriteOnce &&
+   "$(yq -r '.spec.storageClassName' "$journal_pvc")" == local-path &&
+   "$(yq -r '.spec.resources.requests.storage' "$journal_pvc")" == 1Gi ]] ||
+  fail 'the erasure journal must use a dedicated 1Gi local-path claim'
+yq -e '.resources[] | select(. == "teagramd-erasure-journal-pvc.yaml")' \
+  deploy/k8s/base/kustomization.yaml >/dev/null ||
+  fail 'the production and CI base must include the dedicated erasure journal claim'
+[[ "$(yq -r '.spec.volumeClaimTemplates | map(.metadata.name) | join(",")' "$statefulset")" == \
+   'key-data,legacy-blobs,blob-mode' ]] ||
+  fail 'the erasure journal must not change existing StatefulSet claim templates'
+[[ "$(yq -r '.spec.template.spec.volumes[] | select(.name == "erasure-journal") | .persistentVolumeClaim.claimName' "$statefulset")" == \
+   teagramd-erasure-journal &&
+   "$(yq -r '.spec.template.spec.containers[] | select(.name == "teagramd") | .env[] | select(.name == "TG_ERASURE_JOURNAL_DIR") | .value' "$statefulset")" == \
+   /var/lib/teagramd-erasure-journal &&
+   "$(yq -r '.spec.template.spec.containers[] | select(.name == "teagramd") | .volumeMounts[] | select(.name == "erasure-journal") | .mountPath' "$statefulset")" == \
+   /var/lib/teagramd-erasure-journal &&
+   "$(yq -r '.spec.template.spec.initContainers[] | select(.name == "prepare-data-directories") | .volumeMounts[] | select(.name == "erasure-journal") | .mountPath' "$statefulset")" == \
+   /var/lib/teagramd-erasure-journal ]] ||
+  fail 'teagramd must mount the journal and set its directory before startup'
+prepare_directories_command="$(yq -r '.spec.template.spec.initContainers[] | select(.name == "prepare-data-directories") | .command | join(" ")' "$statefulset")"
+[[ "$prepare_directories_command" == *'chown 65532:65532 /var/lib/teagramd-erasure-journal'* &&
+   "$prepare_directories_command" == *'chmod 0700 /var/lib/teagramd-erasure-journal'* ]] ||
+  fail 'the journal directory must be owned by teagramd with mode 0700'
+rendered_prod="$(kubectl kustomize deploy/k8s/prod)"
+journal_claim_references="$(grep --fixed-strings --count 'claimName: teagramd-erasure-journal' <<< "$rendered_prod")"
+[[ "$journal_claim_references" == 1 ]] ||
+  fail 'the rendered production overlay must reference the journal claim only from teagramd'
+if ! grep --fixed-strings --quiet 'kubectl scale statefulset/teagramd --replicas=0 --namespace teagram' deploy/k8s/README.md ||
+  ! grep --fixed-strings --quiet 'kubectl wait --for=delete pod/teagramd-0 --namespace teagram' deploy/k8s/README.md ||
+  ! grep --fixed-strings --quiet 'never restore, replace, or delete it during a database restore' deploy/k8s/README.md; then
+  fail 'the restore runbook must stop teagramd and retain the independent journal volume'
+fi
 for probe in startupProbe readinessProbe livenessProbe; do
   probe_port="$(yq -r ".spec.template.spec.containers[] | select(.name == \"teagramd\") | .${probe}.tcpSocket.port" "$statefulset")"
   [[ "$probe_port" == mtproto ]] ||

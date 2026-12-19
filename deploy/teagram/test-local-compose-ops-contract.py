@@ -120,6 +120,26 @@ def main() -> None:
             ("deploy/teagram/ops/qa-password-timestamps.sh", "SERVER_SERVICE"),
         ],
     )
+    local_server = config["services"]["local-teagramd"]
+    if local_server["environment"].get("TG_ERASURE_JOURNAL_DIR") != "/var/lib/teagramd-erasure-journal":
+        raise AssertionError("local teagramd is missing the erasure journal directory")
+    if not any(
+        mount.get("type") == "volume"
+        and mount.get("source") == "erasure_journal"
+        and mount.get("target") == "/var/lib/teagramd-erasure-journal"
+        and not mount.get("read_only", False)
+        for mount in local_server.get("volumes", [])
+    ):
+        raise AssertionError("local teagramd is missing its persistent writable erasure journal volume")
+    default_journal = config.get("volumes", {}).get("erasure_journal", {}).get("name")
+    custom_journal = custom_config.get("volumes", {}).get("erasure_journal", {}).get("name")
+    if default_journal != "teagram_erasure_journal":
+        raise AssertionError(f"default local journal volume changed: {default_journal!r}")
+    if custom_journal != "custom-local_erasure_journal":
+        raise AssertionError(f"custom local project shares the wrong journal volume: {custom_journal!r}")
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    if "install -d -m 0700 -o 65532 -g 65532 /rootfs/var/lib/teagramd-erasure-journal" not in dockerfile:
+        raise AssertionError("the runtime image does not seed a private writable erasure journal directory")
     default_blobs = config.get("volumes", {}).get("local_tgblobs", {}).get("name")
     custom_blobs = custom_config.get("volumes", {}).get("local_tgblobs", {}).get("name")
     if default_blobs != "teagram_tgblobs":

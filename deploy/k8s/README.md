@@ -125,6 +125,13 @@ version, migration Job name, and `prod/source-revision` together. The production
 pin check must pass before applying that overlay. The retired Compose cutover
 does not select images or modify the live database.
 
+`teagramd-erasure-journal` is a standalone PVC in `base/`, referenced by the
+teagramd pod template. It does not change the StatefulSet's immutable
+`volumeClaimTemplates`, so `key-data`, `legacy-blobs`, and `blob-mode` remain
+untouched. The normal `Deploy.` server dry run and apply create the claim with
+the deployer's existing PVC permissions; `rollout undo` restores only the
+StatefulSet revision and leaves the journal PVC in place.
+
 The production overlay expects these namespace-scoped resources to be restored
 from the external secret and configuration management before it is applied.
 The bootstrap deliberately leaves them untouched:
@@ -206,6 +213,24 @@ kubectl get jobs --namespace teagram \
   --selector=app.kubernetes.io/name=postgres-backup --sort-by=.status.startTime
 kubectl get events --namespace teagram --sort-by=.lastTimestamp
 kubectl logs --namespace teagram job/<failed-backup-job> --all-containers=true
+```
+
+## Restoring a PostgreSQL dump
+
+Stop teagramd before restoring any dump into the live database, and keep it
+stopped until `pg_restore` has completed and the restored database has been
+verified. The append-only journal is a separate `teagramd-erasure-journal`
+PVC; never restore, replace, or delete it during a database restore or an
+application rollback. It is not mounted by backup Jobs. `Deploy.` rolls back
+the StatefulSet revision without deleting this PVC.
+
+```sh
+kubectl scale statefulset/teagramd --replicas=0 --namespace teagram
+kubectl wait --for=delete pod/teagramd-0 --namespace teagram --timeout=180s
+# Restore the selected verified dump with the established PostgreSQL restore procedure.
+# Leave teagramd at zero until pg_restore and restore verification both succeed.
+kubectl scale statefulset/teagramd --replicas=1 --namespace teagram
+kubectl rollout status statefulset/teagramd --namespace teagram --timeout=300s
 ```
 
 ## QA bot operations
