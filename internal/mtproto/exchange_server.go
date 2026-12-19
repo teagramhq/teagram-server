@@ -27,6 +27,7 @@ SOFTWARE.
 */
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -200,7 +201,8 @@ sendResPQ:
 		logger.DebugContext(ctx, "Received client ReqDHParamsRequest")
 	}
 
-	if err := validateServerExchangeReqDHParams(dhParams.dh, lastResPQ); err != nil {
+	factors, err := validateServerExchangeReqDHParams(dhParams.dh, lastResPQ)
+	if err != nil {
 		return authKeyExchangeResult{}, keyNotFound(err)
 	}
 
@@ -213,7 +215,7 @@ sendResPQ:
 	if err != nil {
 		return authKeyExchangeResult{}, err
 	}
-	if err := validateServerExchangePQInnerData(d, dhParams.dh, lastResPQ); err != nil {
+	if err := validateServerExchangePQInnerData(d, dhParams.dh, lastResPQ, factors); err != nil {
 		return authKeyExchangeResult{}, keyNotFound(err)
 	}
 
@@ -332,31 +334,39 @@ sendResPQ:
 	}, nil
 }
 
-func validateServerExchangeReqDHParams(req mt.ReqDHParamsRequest, resPQ mt.ResPQ) error {
+type serverExchangePQFactors struct {
+	p []byte
+	q []byte
+}
+
+func validateServerExchangeReqDHParams(req mt.ReqDHParamsRequest, resPQ mt.ResPQ) (serverExchangePQFactors, error) {
 	if req.Nonce != resPQ.Nonce {
-		return errors.New("req_DH_params nonce does not match resPQ")
+		return serverExchangePQFactors{}, errors.New("req_DH_params nonce does not match resPQ")
 	}
 	if req.ServerNonce != resPQ.ServerNonce {
-		return errors.New("req_DH_params server_nonce does not match resPQ")
+		return serverExchangePQFactors{}, errors.New("req_DH_params server_nonce does not match resPQ")
 	}
 	pBytes := serverExchangeSignificantIntegerBytes(req.P)
 	qBytes := serverExchangeSignificantIntegerBytes(req.Q)
 	pqBytes := serverExchangeSignificantIntegerBytes(resPQ.Pq)
 	if len(pBytes) > len(pqBytes) {
-		return errors.New("req_DH_params p has more significant bytes than resPQ pq")
+		return serverExchangePQFactors{}, errors.New("req_DH_params p has more significant bytes than resPQ pq")
 	}
 	if len(qBytes) > len(pqBytes) {
-		return errors.New("req_DH_params q has more significant bytes than resPQ pq")
+		return serverExchangePQFactors{}, errors.New("req_DH_params q has more significant bytes than resPQ pq")
 	}
 	p := new(big.Int).SetBytes(pBytes)
 	q := new(big.Int).SetBytes(qBytes)
+	if p.Cmp(big.NewInt(1)) <= 0 {
+		return serverExchangePQFactors{}, errors.New("req_DH_params p must be greater than one")
+	}
 	if p.Cmp(q) >= 0 {
-		return errors.New("req_DH_params p must be less than q")
+		return serverExchangePQFactors{}, errors.New("req_DH_params p must be less than q")
 	}
 	if new(big.Int).Mul(p, q).Cmp(new(big.Int).SetBytes(pqBytes)) != 0 {
-		return errors.New("req_DH_params p and q product does not match resPQ pq")
+		return serverExchangePQFactors{}, errors.New("req_DH_params p and q product does not match resPQ pq")
 	}
-	return nil
+	return serverExchangePQFactors{p: pBytes, q: qBytes}, nil
 }
 
 func serverExchangeSignificantIntegerBytes(value []byte) []byte {
@@ -370,14 +380,18 @@ func validateServerExchangePQInnerData(
 	inner mt.PQInnerDataClass,
 	req mt.ReqDHParamsRequest,
 	resPQ mt.ResPQ,
+	factors serverExchangePQFactors,
 ) error {
-	if new(big.Int).SetBytes(inner.GetPq()).Cmp(new(big.Int).SetBytes(resPQ.Pq)) != 0 {
+	if !bytes.Equal(
+		serverExchangeSignificantIntegerBytes(inner.GetPq()),
+		serverExchangeSignificantIntegerBytes(resPQ.Pq),
+	) {
 		return errors.New("inner pq does not match resPQ pq")
 	}
-	if new(big.Int).SetBytes(inner.GetP()).Cmp(new(big.Int).SetBytes(req.P)) != 0 {
+	if !bytes.Equal(serverExchangeSignificantIntegerBytes(inner.GetP()), factors.p) {
 		return errors.New("inner p does not match req_DH_params p")
 	}
-	if new(big.Int).SetBytes(inner.GetQ()).Cmp(new(big.Int).SetBytes(req.Q)) != 0 {
+	if !bytes.Equal(serverExchangeSignificantIntegerBytes(inner.GetQ()), factors.q) {
 		return errors.New("inner q does not match req_DH_params q")
 	}
 	if inner.GetNonce() != req.Nonce {

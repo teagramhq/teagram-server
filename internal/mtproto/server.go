@@ -1892,6 +1892,9 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			}
 			failureStage = "key_exchange"
 			if err := s.runExchangeWithCloseDiagnosticsForPath(readCtx, exchangeTransport, b, clientAddr, closeDiagnostics, &exchangeAttempts, slot.rateLimitListener(), path); err != nil {
+				if errors.Is(err, errKeyExchangeRejected) {
+					return nil
+				}
 				if errors.Is(err, errKeyExchangeRateLimited) {
 					return nil
 				}
@@ -2306,7 +2309,7 @@ func (s *Server) runExchangeWithCloseDiagnosticsForPath(
 			if sendErr := s.sendProtoError(ctx, bc, exErr.Code); sendErr != nil {
 				return sendErr
 			}
-			return nil
+			return errKeyExchangeRejected
 		}
 		failure := errors.Join(errAuthKeyExchangeFailure, errors.Join(errors.New("key exchange"), err))
 		cause := classifyExchangeFailure(err, diagnostics.operation)

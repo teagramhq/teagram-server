@@ -6,7 +6,9 @@ import (
 	"crypto/rsa"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/proto/codec"
+	"github.com/gotd/td/transport"
 )
 
 func TestExchangeRejectsOuterReqDHParamsBeforeRSAPad(t *testing.T) {
@@ -31,6 +34,7 @@ func TestExchangeRejectsOuterReqDHParamsBeforeRSAPad(t *testing.T) {
 	}{
 		{name: "wrong product"},
 		{name: "swapped p and q"},
+		{name: "unit p", wantErr: "req_DH_params p must be greater than one"},
 		{name: "wrong nonce"},
 		{name: "wrong server nonce"},
 		{name: "oversized p", wantErr: "req_DH_params p has more significant bytes than resPQ pq"},
@@ -74,7 +78,7 @@ func TestExchangeRejectsOuterReqDHParamsWithAuthKeyNotFound(t *testing.T) {
 		t.Fatalf("generate RSA key: %v", err)
 	}
 	privateKey := exchange.PrivateKey{RSA: rsaKey}
-	for _, name := range []string{"wrong product", "swapped p and q", "wrong nonce", "wrong server nonce", "oversized p", "oversized q"} {
+	for _, name := range []string{"wrong product", "swapped p and q", "unit p", "wrong nonce", "wrong server nonce", "oversized p", "oversized q"} {
 		t.Run(name, func(t *testing.T) {
 			keys, ok := NewMemoryAuthKeyStore().(*memoryAuthKeyStore)
 			if !ok {
@@ -84,11 +88,132 @@ func TestExchangeRejectsOuterReqDHParamsWithAuthKeyNotFound(t *testing.T) {
 			protocolErrors, err := exchangeTestRunPersistedHandshake(
 				t, server, privateKey, exchangeTestRewriteOuterReqDH(name),
 			)
-			if err != nil {
-				t.Fatalf("server key exchange: %v", err)
+			if !errors.Is(err, errKeyExchangeRejected) {
+				t.Fatalf("server key exchange result = %v, want rejected", err)
 			}
 			if len(protocolErrors) != 1 || protocolErrors[0] != -codec.CodeAuthKeyNotFound {
 				t.Fatalf("server protocol errors = %v, want one -404", protocolErrors)
+			}
+			exchangeTestAssertNoStoredKeys(t, keys)
+		})
+	}
+}
+
+func TestExchangeRejectedReqDHParamsClosesListener(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	privateKey := exchange.PrivateKey{RSA: rsaKey}
+	tests := []struct {
+		name         string
+		rewriteReqDH func(*mt.ReqDHParamsRequest) error
+	}{
+		{name: "outer mismatch", rewriteReqDH: exchangeTestRewriteOuterReqDH("wrong product")},
+		{name: "inner mismatch", rewriteReqDH: exchangeTestRewriteInnerData(rsaKey, "p_q_inner_data_dc", "p")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			keys, ok := NewMemoryAuthKeyStore().(*memoryAuthKeyStore)
+			if !ok {
+				t.Fatal("memory auth-key store has unexpected type")
+			}
+			server := New(privateKey, 2, keys, nil, nil)
+			SetExchangePQForTest(server)
+
+			listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			serverCtx, stopServer := context.WithCancel(context.Background())
+			serveDone := make(chan error, 1)
+			go func() { serveDone <- server.Serve(serverCtx, listener) }()
+			t.Cleanup(func() {
+				stopServer()
+				if closeErr := listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+					t.Errorf("listener close: %v", closeErr)
+				}
+				select {
+				case serveErr := <-serveDone:
+					if serveErr != nil {
+						t.Errorf("serve: %v", serveErr)
+					}
+				case <-time.After(5 * time.Second):
+					t.Error("server did not stop")
+				}
+			})
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			rawConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatalf("dial server: %v", err)
+			}
+			clientTransport, err := transport.Intermediate.Handshake(rawConn)
+			if err != nil {
+				t.Fatalf("transport handshake: %v", err)
+			}
+			defer func() {
+				if closeErr := clientTransport.Close(); closeErr != nil && !isDisconnect(closeErr) {
+					t.Errorf("client close: %v", closeErr)
+				}
+			}()
+
+			send := func(request bin.Encoder) error {
+				frame := exchangeTestPlainFrame(
+					t, int64(proto.NewMessageID(time.Now(), proto.MessageFromClient)), request,
+				)
+				return clientTransport.Send(ctx, &bin.Buffer{Buf: frame})
+			}
+			if err := send(&mt.ReqPqMultiRequest{Nonce: bin.Int128{1, 2, 3, 4}}); err != nil {
+				t.Fatalf("send req_pq_multi: %v", err)
+			}
+			var resPQFrame bin.Buffer
+			if err := clientTransport.Recv(ctx, &resPQFrame); err != nil {
+				t.Fatalf("receive resPQ: %v", err)
+			}
+			resPQ, ok := exchangeTestDecodeResPQ(resPQFrame.Copy())
+			if !ok {
+				t.Fatal("decode resPQ")
+			}
+			inner := &mt.PQInnerDataDC{
+				Pq: resPQ.Pq, P: []byte{3}, Q: []byte{101},
+				Nonce: resPQ.Nonce, ServerNonce: resPQ.ServerNonce,
+				NewNonce: bin.Int256{1, 2, 3, 4, 5, 6, 7, 8}, DC: 2,
+			}
+			var innerData bin.Buffer
+			if err := inner.Encode(&innerData); err != nil {
+				t.Fatalf("encode inner data: %v", err)
+			}
+			encryptedData, err := crypto.RSAPad(innerData.Buf, &rsaKey.PublicKey, rand.Reader)
+			if err != nil {
+				t.Fatalf("encrypt inner data: %v", err)
+			}
+			request := &mt.ReqDHParamsRequest{
+				Nonce: resPQ.Nonce, ServerNonce: resPQ.ServerNonce,
+				P: []byte{3}, Q: []byte{101},
+				PublicKeyFingerprint: (exchange.PublicKey{RSA: &rsaKey.PublicKey}).Fingerprint(),
+				EncryptedData:        encryptedData,
+			}
+			if err := tt.rewriteReqDH(request); err != nil {
+				t.Fatalf("rewrite req_DH_params: %v", err)
+			}
+			if err := send(request); err != nil {
+				t.Fatalf("send req_DH_params: %v", err)
+			}
+			var response bin.Buffer
+			err = clientTransport.Recv(ctx, &response)
+			var protocolErr *codec.ProtocolErr
+			if !errors.As(err, &protocolErr) || protocolErr.Code != codec.CodeAuthKeyNotFound {
+				t.Fatalf("req_DH_params response = %v, want protocol -404", err)
+			}
+
+			if err := rawConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatalf("set close deadline: %v", err)
+			}
+			var next [1]byte
+			if _, err := rawConn.Read(next[:]); !errors.Is(err, io.EOF) {
+				t.Fatalf("read after -404 = %v, want server-initiated connection close", err)
 			}
 			exchangeTestAssertNoStoredKeys(t, keys)
 		})
@@ -113,8 +238,8 @@ func TestExchangeRejectsMismatchedInnerDataWithAuthKeyNotFound(t *testing.T) {
 					t, server, privateKey,
 					exchangeTestRewriteInnerData(rsaKey, kind, field),
 				)
-				if err != nil {
-					t.Fatalf("server key exchange: %v", err)
+				if !errors.Is(err, errKeyExchangeRejected) {
+					t.Fatalf("server key exchange result = %v, want rejected", err)
 				}
 				if len(protocolErrors) != 1 || protocolErrors[0] != -codec.CodeAuthKeyNotFound {
 					t.Fatalf("server protocol errors = %v, want one -404", protocolErrors)
@@ -131,6 +256,10 @@ func exchangeTestRewriteOuterReqDH(name string) func(*mt.ReqDHParamsRequest) err
 		case "wrong product":
 			q := new(big.Int).SetBytes(request.Q)
 			request.Q = q.Add(q, big.NewInt(1)).Bytes()
+		case "unit p":
+			pq := new(big.Int).Mul(new(big.Int).SetBytes(request.P), new(big.Int).SetBytes(request.Q))
+			request.P = []byte{1}
+			request.Q = pq.Bytes()
 		case "swapped p and q":
 			p, q := append([]byte(nil), request.P...), append([]byte(nil), request.Q...)
 			if new(big.Int).SetBytes(p).Cmp(new(big.Int).SetBytes(q)) >= 0 {

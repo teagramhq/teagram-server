@@ -14,6 +14,8 @@ import (
 	"github.com/gotd/td/transport"
 )
 
+var errKeyExchangeRejected = errors.New("key exchange rejected")
+
 type authKeyExchangeResult struct {
 	key       crypto.AuthKey
 	temporary bool
