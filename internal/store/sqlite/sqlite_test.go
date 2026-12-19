@@ -2126,6 +2126,105 @@ func TestGroupedRollbackReportsFatalRowsCloseAndOuterRollbackErrors(t *testing.T
 	}
 }
 
+func TestGroupedRowsCloseRecordsFatalDriverCloseBeforeQueuedRollback(t *testing.T) {
+	queryStarted := make(chan struct{})
+	releaseQuery := make(chan struct{})
+	close(releaseQuery)
+	outerRollbackStarted := make(chan struct{})
+	releaseOuterRollback := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseOuterRollback) }) }
+	defer release()
+
+	db, err := Open(filepath.Join(t.TempDir(), "fatal-rows-close-queued-rollback.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	if err := db.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	db.writer = sql.OpenDB(&blockingExecConnector{
+		blocks: map[string]blockingExec{
+			"ROLLBACK": {started: outerRollbackStarted, release: releaseOuterRollback},
+		},
+		queryBlocks: map[string]blockingQuery{
+			"OPEN ROWS": {started: queryStarted, release: releaseQuery, closeErr: sqlite3.IOERR},
+		},
+	})
+	db.writer.SetMaxOpenConns(1)
+	db.serverAdminGuard = false
+	closeCalled := false
+	t.Cleanup(func() {
+		if closeCalled {
+			return
+		}
+		release()
+		if err := db.Close(); err != nil && !errors.Is(err, sqlite3.IOERR) {
+			t.Errorf("close SQLite database during cleanup: %v", err)
+		}
+	})
+
+	tx, err := db.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin grouped write: %v", err)
+	}
+	rows, err := tx.QueryContext(context.Background(), "OPEN ROWS")
+	if err != nil {
+		t.Fatalf("query open writer rows: %v", err)
+	}
+	select {
+	case <-queryStarted:
+	case <-time.After(time.Second):
+		t.Fatal("open-row query did not reach the driver")
+	}
+
+	rowsCloseDone := make(chan error, 1)
+	go func() { rowsCloseDone <- rows.Close() }()
+	select {
+	case <-outerRollbackStarted:
+	case <-time.After(time.Second):
+		t.Fatal("outer rollback did not start after the fatal rows close")
+	}
+
+	rollbackDone := make(chan error, 1)
+	go func() { rollbackDone <- tx.Rollback() }()
+	groupedBackend, ok := tx.backend.(groupedTxBackend)
+	if !ok {
+		t.Fatal("write transaction does not use the grouped backend")
+	}
+	waitForGroupedCommandCount(t, groupedBackend.tx, 1)
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- db.Close() }()
+	release()
+
+	select {
+	case err := <-rowsCloseDone:
+		if !errors.Is(err, sqlite3.IOERR) {
+			t.Fatalf("Rows.Close() error = %v, want SQLITE_IOERR", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Rows.Close() did not finish after releasing outer rollback")
+	}
+	select {
+	case err := <-rollbackDone:
+		if !errors.Is(err, sqlite3.IOERR) {
+			t.Fatalf("Rollback() error = %v, want SQLITE_IOERR cleanup error", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rollback waiter did not finish after releasing outer rollback")
+	}
+	select {
+	case err := <-closeDone:
+		closeCalled = true
+		if !errors.Is(err, sqlite3.IOERR) {
+			t.Fatalf("DB.Close() error = %v, want SQLITE_IOERR cleanup error", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("DB.Close() did not finish after rows and rollback cleanup")
+	}
+}
+
 func TestCloseKeepsProcessLockWhileTransactionIsActive(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	h, err := Open(path, testKey(), Options{})

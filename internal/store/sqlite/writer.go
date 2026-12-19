@@ -1035,13 +1035,17 @@ func (group *groupedWrite) run() {
 				}}
 			case groupedRowsClosed:
 				var err error
+				var closeErr error
 				if command.rows == activeRows {
-					err = errors.Join(command.rowsErr, closeActiveRows())
+					err = errors.Join(command.rowsErr, activeRows.Err())
+					closeErr = activeRows.Close()
+					activeRows = nil
+					err = errors.Join(err, closeErr)
 					if err != nil && scopeErr == nil {
 						scopeErr = err
 					}
 					if isGroupAbortError(err) {
-						err = abortBatch(fmt.Errorf("sqlite: write group aborted while closing rows: %w", err))
+						err = abortBatch(fmt.Errorf("sqlite: write group aborted while closing rows: %w", err), closeErr)
 					}
 				}
 				command.result <- groupedResult{err: err}
