@@ -1,7 +1,9 @@
 package mtproto
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net/netip"
@@ -83,6 +85,41 @@ type registrationTestFrameConn struct {
 	sent    [][]byte
 	sendErr error
 	closed  atomic.Bool
+}
+
+type heldEOFRegistrationFrameConn struct {
+	*registrationTestFrameConn
+
+	eof     chan struct{}
+	eofOnce sync.Once
+}
+
+func newHeldEOFRegistrationFrameConn(frames ...[]byte) *heldEOFRegistrationFrameConn {
+	return &heldEOFRegistrationFrameConn{
+		registrationTestFrameConn: newRegistrationTestFrameConn(frames...),
+		eof:                       make(chan struct{}),
+	}
+}
+
+func (c *heldEOFRegistrationFrameConn) Recv(ctx context.Context, b *bin.Buffer) error {
+	if c.i >= len(c.frames) {
+		select {
+		case <-c.eof:
+			return io.EOF
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return c.authorizationFrameConn.Recv(ctx, b)
+}
+
+func (c *heldEOFRegistrationFrameConn) releaseEOF() {
+	c.eofOnce.Do(func() { close(c.eof) })
+}
+
+func (c *heldEOFRegistrationFrameConn) Close() error {
+	c.releaseEOF()
+	return c.registrationTestFrameConn.Close()
 }
 
 func newRegistrationTestFrameConn(frames ...[]byte) *registrationTestFrameConn {
@@ -196,16 +233,19 @@ func TestSignedInSocketRegistersBeforeRequestDispatch(t *testing.T) {
 			store := &delayedRegistrationKeyStore{
 				key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
 			}
-			conn := newRegistrationTestFrameConn(authorizationFrame(t, key, 42, 1<<32, tt.request))
+			conn := newHeldEOFRegistrationFrameConn(authorizationFrame(t, key, 42, 1<<32, tt.request))
+			t.Cleanup(conn.releaseEOF)
 			server := New(exchange.PrivateKey{}, 2, store, nil, nil)
 			var handlerEntered atomic.Bool
 			handlerObserved := make(chan struct {
-				registered bool
-				pushed     bool
-				pushWrote  bool
+				registered        bool
+				pushed            bool
+				pushWrote         bool
+				concurrentPending bool
 			}, 1)
 			handler := HandlerFunc(func(c *Conn, req *Request) error {
 				handlerEntered.Store(true)
+				concurrentPending := c.concurrentRPCs.pending()
 				registered := false
 				for _, registeredConn := range server.Registry().Conns(7) {
 					registered = registered || registeredConn == c
@@ -216,17 +256,18 @@ func TestSignedInSocketRegistersBeforeRequestDispatch(t *testing.T) {
 					return err
 				}
 				handlerObserved <- struct {
-					registered bool
-					pushed     bool
-					pushWrote  bool
-				}{registered, pushed, conn.sentCount() > writesBefore}
+					registered        bool
+					pushed            bool
+					pushWrote         bool
+					concurrentPending bool
+				}{registered, pushed, conn.sentCount() > writesBefore, concurrentPending}
 				return c.SendResult(req, &tg.BoolTrue{})
 			})
-			var dispatch Handler = handler
+			dispatch := UnpackInvoke(handler)
 			if tt.concurrent {
 				dispatch = ConcurrentRPCs(dispatch, tg.MessagesGetSearchCountersRequestTypeID)
 			}
-			server.handler = UnpackInvoke(dispatch)
+			server.handler = dispatch
 
 			served := make(chan error, 1)
 			go func() {
@@ -252,9 +293,10 @@ func TestSignedInSocketRegistersBeforeRequestDispatch(t *testing.T) {
 
 			close(store.releaseRead)
 			var observed struct {
-				registered bool
-				pushed     bool
-				pushWrote  bool
+				registered        bool
+				pushed            bool
+				pushWrote         bool
+				concurrentPending bool
 			}
 			select {
 			case observed = <-handlerObserved:
@@ -267,11 +309,108 @@ func TestSignedInSocketRegistersBeforeRequestDispatch(t *testing.T) {
 			if !observed.pushed || !observed.pushWrote {
 				t.Errorf("push at handler entry: accepted=%t wrote=%t, want accepted and written", observed.pushed, observed.pushWrote)
 			}
+			if observed.concurrentPending != tt.concurrent {
+				t.Errorf("concurrent RPCs pending at handler entry = %t, want %t", observed.concurrentPending, tt.concurrent)
+			}
 
+			conn.releaseEOF()
 			if err := <-served; !errors.Is(err, io.EOF) {
 				t.Fatalf("serveConn = %v, want scripted EOF", err)
 			}
 		})
+	}
+}
+
+func TestQueuedPushUsesFirstDeclaredLayerBeforeSessionRelease(t *testing.T) {
+	t.Parallel()
+
+	key := authorizationRebindTestKey()
+	store := &delayedRegistrationKeyStore{
+		key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
+	}
+	close(store.releaseRead)
+	frame := authorizationFrame(t, key, 42, 1<<32, &tg.InvokeWithLayerRequest{
+		Layer: 230, Query: &tg.HelpGetConfigRequest{},
+	})
+	conn := newRegistrationTestFrameConn(frame)
+	server := New(exchange.PrivateKey{}, 2, store, nil, nil)
+	pushDone := make(chan error, 1)
+	update := &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateNewMessage{
+		Message: &tg.Message{
+			ID:      5,
+			PeerID:  &tg.PeerUser{UserID: 8},
+			Message: "reply",
+			ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 3},
+		},
+		Pts: 1, PtsCount: 1,
+	}}, Date: 1, Seq: 1}
+	server.OnStatusChange(func(ctx context.Context, userID int64, online bool) {
+		if userID != 7 || !online {
+			return
+		}
+		conns := server.Registry().Conns(userID)
+		if len(conns) != 1 {
+			pushDone <- errors.New("online callback did not find the admitted socket")
+			return
+		}
+		go func() {
+			pushed, err := conns[0].PushTo(ctx, userID, update, 0)
+			if err == nil && !pushed {
+				err = errors.New("queued layer compatibility push was not written")
+			}
+			pushDone <- err
+		}()
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for conns[0].pushState.Load()&pushAdmissionCount == 0 {
+			select {
+			case <-deadline.C:
+				pushDone <- errors.New("push did not queue behind session-created")
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	})
+	unpack := UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+		return c.SendResult(req, &tg.BoolTrue{})
+	}))
+	server.handler = HandlerFunc(func(c *Conn, req *Request) error {
+		select {
+		case err := <-pushDone:
+			if err != nil {
+				return err
+			}
+		case <-req.Ctx.Done():
+			return req.Ctx.Err()
+		}
+		return unpack.OnMessage(c, req)
+	})
+	server.clock = &advancingAuthorizationClock{nanos: atomic.Int64{}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := server.serveConn(ctx, conn, netip.MustParseAddr("203.0.113.7"), nil); !errors.Is(err, io.EOF) {
+		t.Fatalf("serveConn = %v, want scripted EOF", err)
+	}
+	bodies := conn.sentBodies(t, key)
+	var pushedBody []byte
+	for _, body := range bodies {
+		if len(body) >= 4 && binary.LittleEndian.Uint32(body[:4]) == tg.UpdatesTypeID {
+			pushedBody = body
+			break
+		}
+	}
+	if pushedBody == nil {
+		t.Fatalf("no pushed updates in server bodies: %x", bodies)
+	}
+	legacyReplyHeader := []byte{0x66, 0xdd, 0x97, 0x1b}
+	currentReplyHeader := []byte{0x75, 0xab, 0xb5, 0xdd}
+	if !bytes.Contains(pushedBody, legacyReplyHeader) {
+		t.Fatalf("layer 230 push lacks the legacy reply header: %x", pushedBody)
+	}
+	if bytes.Contains(pushedBody, currentReplyHeader) {
+		t.Fatalf("layer 230 push contains the current reply header: %x", pushedBody)
 	}
 }
 
@@ -719,6 +858,7 @@ func TestWrongMACDoesNotRegisterSocketOrOpenRevocationWatch(t *testing.T) {
 	store := &delayedRegistrationKeyStore{
 		key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
 	}
+	close(store.releaseRead)
 	var handled atomic.Int32
 	server := New(exchange.PrivateKey{}, 2, store, UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
 		handled.Add(1)

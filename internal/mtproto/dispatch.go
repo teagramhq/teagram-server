@@ -116,6 +116,9 @@ type Request struct {
 	// contentRPCAdmitted records that concurrent dispatch performed replay
 	// admission before recording an invokeWithLayer declaration.
 	contentRPCAdmitted bool
+	// sessionCreatedBarrier keeps pushes queued until an accepted layer
+	// declaration has been applied to this connection.
+	sessionCreatedBarrier *sessionCreatedBarrier
 	// msgIDTimeChecked records that concurrent dispatch validated the request
 	// before replay admission, so a queued worker does not validate it again.
 	msgIDTimeChecked bool
@@ -136,6 +139,15 @@ type Request struct {
 // bound or not.
 func (r *Request) Temporary() bool {
 	return r != nil && (r.KeyKind == AuthKeyTemporaryUnbound || r.KeyKind == AuthKeyTemporaryBound)
+}
+
+func (r *Request) completeSessionCreatedBarrier(c *Conn, err error) error {
+	if r == nil || r.sessionCreatedBarrier == nil {
+		return nil
+	}
+	barrier := r.sessionCreatedBarrier
+	r.sessionCreatedBarrier = nil
+	return c.completeSessionCreated(barrier, err)
 }
 
 // Tailnet reports whether this request arrived through a listener configured
@@ -249,6 +261,101 @@ func ConcurrentRPCBarriers(next Handler, typeIDs ...uint32) Handler {
 		registered[id] = struct{}{}
 	}
 	return &concurrentRPCBarrierHandler{next: next, typeIDs: registered}
+}
+
+func declaredLayerFromBody(body *bin.Buffer) (int, bool) {
+	if body == nil {
+		return 0, false
+	}
+	b := &bin.Buffer{Buf: body.Buf}
+	id, err := b.PeekID()
+	if err != nil {
+		return 0, false
+	}
+	obj := &peekIDObject{}
+	var declaredLayer int
+	hasLayer := false
+	for isInvokeWrapper(id) {
+		var wrapper bin.Decoder
+		var layer *tg.InvokeWithLayerRequest
+		switch id {
+		case tg.InvokeAfterMsgRequestTypeID:
+			wrapper = &tg.InvokeAfterMsgRequest{Query: obj}
+		case tg.InvokeAfterMsgsRequestTypeID:
+			wrapper = &tg.InvokeAfterMsgsRequest{Query: obj}
+		case tg.InvokeWithLayerRequestTypeID:
+			layer = &tg.InvokeWithLayerRequest{Query: obj}
+			wrapper = layer
+		case tg.InitConnectionRequestTypeID:
+			wrapper = &tg.InitConnectionRequest{Query: obj}
+		case tg.InvokeWithoutUpdatesRequestTypeID:
+			wrapper = &tg.InvokeWithoutUpdatesRequest{Query: obj}
+		case tg.InvokeWithTakeoutRequestTypeID:
+			wrapper = &tg.InvokeWithTakeoutRequest{Query: obj}
+		case tg.InvokeWithGooglePlayIntegrityRequestTypeID:
+			wrapper = &tg.InvokeWithGooglePlayIntegrityRequest{Query: obj}
+		case tg.InvokeWithBusinessConnectionRequestTypeID:
+			wrapper = &tg.InvokeWithBusinessConnectionRequest{Query: obj}
+		case tg.InvokeWithReCaptchaRequestTypeID:
+			wrapper = &tg.InvokeWithReCaptchaRequest{Query: obj}
+		case tg.InvokeWithApnsSecretRequestTypeID:
+			wrapper = &tg.InvokeWithApnsSecretRequest{Query: obj}
+		case tg.InvokeWithMessagesRangeRequestTypeID:
+			wrapper = &tg.InvokeWithMessagesRangeRequest{Query: obj}
+		default:
+			return declaredLayer, hasLayer
+		}
+		if err := wrapper.Decode(b); err != nil {
+			return declaredLayer, hasLayer
+		}
+		if layer != nil {
+			declaredLayer = layer.Layer
+			hasLayer = true
+		}
+		id = obj.TypeID
+	}
+	return declaredLayer, hasLayer
+}
+
+func requestBindsAuthorization(body *bin.Buffer, depth int) bool {
+	if body == nil || depth >= 4 {
+		return false
+	}
+	b := &bin.Buffer{Buf: body.Buf}
+	id, err := b.PeekID()
+	if err != nil {
+		return false
+	}
+	switch id {
+	case proto.GZIPTypeID:
+		var packed proto.GZIP
+		if err := packed.Decode(b); err != nil {
+			return false
+		}
+		return requestBindsAuthorization(&bin.Buffer{Buf: packed.Data}, depth+1)
+	case proto.MessageContainerTypeID:
+		var container proto.MessageContainer
+		if err := container.Decode(b); err != nil {
+			return false
+		}
+		for _, message := range container.Messages {
+			if requestBindsAuthorization(&bin.Buffer{Buf: message.Body}, depth+1) {
+				return true
+			}
+		}
+		return false
+	default:
+		id, err = enclosedInvokeMethodID(b, id)
+		if err != nil {
+			return false
+		}
+		switch id {
+		case tg.AuthBindTempAuthKeyRequestTypeID, tg.AuthSignUpRequestTypeID, tg.AuthCheckPasswordRequestTypeID:
+			return true
+		default:
+			return false
+		}
+	}
 }
 
 // concurrentRPCMethodID returns a direct method ID through the two stateless

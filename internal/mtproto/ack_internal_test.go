@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -250,6 +251,125 @@ func TestReadAheadFrameIsAcknowledgedDuringSlowRPC(t *testing.T) {
 	if err := <-served; !isClientCloseError(err) {
 		t.Errorf("serve after client close = %v, want EOF or closed pipe", err)
 	}
+}
+
+type signInRegistrationAckStore struct {
+	key              tdcrypto.AuthKey
+	permanent        tdcrypto.AuthKey
+	bound            atomic.Bool
+	lookups          atomic.Int32
+	registrationRead chan struct{}
+	releaseRead      chan struct{}
+	releaseOnce      sync.Once
+}
+
+func (s *signInRegistrationAckStore) Save(context.Context, tdcrypto.AuthKey) error { return nil }
+
+func (s *signInRegistrationAckStore) Get(context.Context, [8]byte, time.Duration) (tdcrypto.AuthKey, int64, bool, PendingLogin, bool, error) {
+	return s.key, 0, false, PendingLogin{}, true, nil
+}
+
+func (s *signInRegistrationAckStore) Resolve(_ context.Context, id [8]byte, _ time.Duration) (AuthKeyResolution, bool, error) {
+	if id != s.key.ID {
+		return AuthKeyResolution{}, false, nil
+	}
+	lookup := s.lookups.Add(1)
+	if !s.bound.Load() {
+		return NewPermanentAuthKeyResolution(s.key, 0, false, PendingLogin{}), true, nil
+	}
+	if lookup == 5 {
+		close(s.registrationRead)
+		<-s.releaseRead
+	}
+	return NewPermanentAuthKeyResolution(s.key, 7, false, PendingLogin{}), true, nil
+}
+
+func (s *signInRegistrationAckStore) Touch(context.Context, [8]byte) error { return nil }
+
+func (s *signInRegistrationAckStore) releaseRegistrationRead() {
+	s.releaseOnce.Do(func() { close(s.releaseRead) })
+}
+
+func TestReadAheadAckWaitsForPostSignInRegistration(t *testing.T) {
+	t.Parallel()
+
+	key := ackTestKey()
+	permanent := switchTestKey(0x20)
+	store := &signInRegistrationAckStore{
+		key: key, permanent: permanent, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
+	}
+	priorID, firstID, readAheadID := int64(1<<32), int64(2<<32), int64(3<<32)
+	frames := newHeldEOFRegistrationFrameConn(
+		authorizationFrame(t, key, 42, priorID, &tg.HelpGetConfigRequest{}),
+		authorizationFrame(t, key, 42, firstID, &tg.AuthSignUpRequest{}),
+		ackTestFrame(t, key, readAheadID, &tg.HelpGetConfigRequest{}),
+	)
+	t.Cleanup(func() {
+		store.releaseRegistrationRead()
+		frames.releaseEOF()
+	})
+	server := New(exchange.PrivateKey{}, 2, store, UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+		if req.MsgID == firstID {
+			store.bound.Store(true)
+			c.MarkAuthorizationBinding()
+		}
+		return c.SendResult(req, &tg.BoolTrue{})
+	})), nil)
+	if err := server.Registry().setMaxUserConns(1); err != nil {
+		t.Fatalf("set user connection cap: %v", err)
+	}
+	existing := NewTestConn(newRegistrationTestFrameConn(), permanent)
+	if !server.Registry().Add(7, existing) {
+		t.Fatal("could not occupy user's only socket slot")
+	}
+	t.Cleanup(func() { server.Registry().Remove(7, existing) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	served := make(chan error, 1)
+	go func() {
+		served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil)
+	}()
+	select {
+	case <-store.registrationRead:
+	case <-ctx.Done():
+		t.Fatal("post-sign-in registration read did not block")
+	}
+	select {
+	case <-time.After(ackDelay + 200*time.Millisecond):
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for the read-ahead acknowledgement delay")
+	}
+	if hasAckMessageID(t, frames.registrationTestFrameConn, key, readAheadID) {
+		t.Fatalf("read-ahead message %d was acknowledged before registration admission", readAheadID)
+	}
+
+	store.releaseRegistrationRead()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("serveConnWithContexts = %v, want clean cap refusal", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("serveConnWithContexts did not finish after registration was refused")
+	}
+	if hasAckMessageID(t, frames.registrationTestFrameConn, key, readAheadID) {
+		t.Fatalf("refused read-ahead message %d was acknowledged", readAheadID)
+	}
+}
+
+func hasAckMessageID(t *testing.T, conn *registrationTestFrameConn, key tdcrypto.AuthKey, messageID int64) bool {
+	t.Helper()
+	for _, body := range conn.sentBodies(t, key) {
+		var ack mt.MsgsAck
+		if err := ack.Decode(&bin.Buffer{Buf: body}); err != nil {
+			continue
+		}
+		if slices.Contains(ack.MsgIDs, messageID) {
+			return true
+		}
+	}
+	return false
 }
 
 // lockedLogSink records slog records from any goroutine.

@@ -264,11 +264,17 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 		// connection's layer, even when its original RPC is queued or complete.
 		execute, err := c.admitContentRPC(req)
 		if err != nil || !execute {
+			if completeErr := req.completeSessionCreatedBarrier(c, err); completeErr != nil {
+				return true, errors.Join(err, completeErr)
+			}
 			return true, err
 		}
 		req.contentRPCAdmitted = true
 		c.setDeclaredLayer(method.declaredLayer)
 		req.declaredLayerRecorded = true
+		if completeErr := req.completeSessionCreatedBarrier(c, nil); completeErr != nil {
+			return true, completeErr
+		}
 	}
 	req.rpcTypeID = typeID
 	req.rpcTypeIDSet = true

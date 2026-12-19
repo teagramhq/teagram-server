@@ -54,7 +54,7 @@ func TestSocketBindingMovedBeforeDispatchIsRefused(t *testing.T) {
 	server.OnStatusChange(recorder.record)
 
 	frames := [][]byte{
-		authorizationFrame(t, key, 42, 1<<32, &mt.PingRequest{PingID: 1}),
+		authorizationFrame(t, key, 42, 1<<32, &tg.HelpGetConfigRequest{}),
 		authorizationFrame(t, key, 42, 2<<32, &mt.PingRequest{PingID: 2}),
 	}
 	conn := newRegistrationTestFrameConn(frames...)

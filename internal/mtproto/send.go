@@ -262,6 +262,9 @@ type Conn struct {
 	// response write already holds when it answers one.
 	pendingAcks []queuedAck
 	ackTimer    *time.Timer
+	// readAheadAckAdmission holds read-ahead acknowledgements while an auth request
+	// establishes the socket's user binding. A refusal drops them.
+	readAheadAckAdmission atomic.Pointer[readAheadAckAdmission]
 	// acksStopped is set once the connection stops serving, so a flush that
 	// fires afterwards writes nothing.
 	acksStopped atomic.Bool

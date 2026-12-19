@@ -145,7 +145,7 @@ func TestEvictionDuringRegistrationEmitsNoPresence(t *testing.T) {
 	}
 
 	frames := [][]byte{
-		authorizationFrame(t, store.temp, 42, 1<<32, &mt.PingRequest{PingID: 1}),
+		authorizationFrame(t, store.temp, 42, 1<<32, &tg.HelpGetConfigRequest{}),
 	}
 	conn := newRegistrationTestFrameConn(frames...)
 	err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)

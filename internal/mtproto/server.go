@@ -2044,6 +2044,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				return nil
 			}
 		}); err != nil {
+			conn.finishReadAheadAckAdmission(false)
 			if errors.Is(err, errServerDraining) {
 				retire()
 				return nil
@@ -2091,6 +2092,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				return errors.Join(errRequestHandlingFailure, markRequestFailureCause(requestFailurePendingLoginStore, err))
 			}
 			if !admitted {
+				conn.finishReadAheadAckAdmission(false)
 				return nil
 			}
 		}
@@ -2158,6 +2160,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			}
 		}
 		if !hold.charge(authorizationKeyID, chargeUser) {
+			conn.finishReadAheadAckAdmission(false)
 			// This cap log intentionally omits the auth key ID: the cap and
 			// suppressed count show the pressure without identifying a client's
 			// session. Sampled -404 diagnostics are a separate exception and
@@ -2181,6 +2184,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		})
 		switch {
 		case errors.Is(err, errRegistrationRevoked):
+			conn.finishReadAheadAckAdmission(false)
 			// Revoked after this frame's lookup and before the socket was
 			// registered. The frame was answered; the socket is already out of the
 			// registry and closes now, so the client re-keys.
@@ -2188,14 +2192,17 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			s.log.Info("connection closed: key revoked before registration", attrs...)
 			return nil
 		case errors.Is(err, errBindingMoved):
+			conn.finishReadAheadAckAdmission(false)
 			// The key moved to another binding after this frame's lookup. The
 			// socket stays open unregistered, and its next frame resolves the new
 			// binding and registers it, as after any rebind.
 			attrs := connectionIDLogAttrs(closeDiagnostics)
 			s.log.Info("connection kept unregistered: auth key binding moved before registration", attrs...)
 		case err != nil:
+			conn.finishReadAheadAckAdmission(false)
 			return errors.Join(errAuthKeyLookupFailure, err)
 		case !registered:
+			conn.finishReadAheadAckAdmission(false)
 			// Past the per-user connection cap. The frame just handled was
 			// answered normally; the socket then closes on the way out, so a
 			// client that keeps opening sockets is refused the new one instead
@@ -2204,6 +2211,8 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			attrs = append(attrs, "user_id", userID)
 			s.log.Info("connection refused at user cap", attrs...)
 			return nil
+		default:
+			conn.finishReadAheadAckAdmission(true)
 		}
 
 		// Advance last-seen only after rpcHandle has decrypted and dispatched the

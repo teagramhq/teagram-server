@@ -314,8 +314,10 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	if c.pingDelayDisconnectDeadline.IsZero() {
 		c.authenticatedReadDeadline = time.Now().Add(s.authenticatedReadTimeout)
 	}
+	c.claimReadAheadAckAdmission(msg.MessageID, userID != 0)
 	if beforeDispatch != nil {
 		if err := beforeDispatch(); err != nil {
+			c.finishReadAheadAckAdmission(false)
 			if completeErr := c.completeSessionCreated(sessionCreatedBarrier, err); completeErr != nil {
 				return markRequestFailureCause(
 					requestFailureBeforeDispatch,
@@ -325,15 +327,18 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 			return markRequestFailureCause(requestFailureBeforeDispatch, err)
 		}
 	}
+	c.clearRefusedReadAheadAckAdmission()
+	c.finishReadAheadAckAdmission(true)
 
 	sessionCreatedErr := s.registry.sendSessionCreatedOnce(ctx, c.authKey.ID, msg.SessionID, s.clock.Now, func() error {
 		firstMsgID := firstClientMsgID(s.log, msg.MessageID, msg.Data())
 		return c.sendSessionCreated(ctx, saltFromKeyID(c.authKey.ID), firstMsgID)
 	})
-	if completeErr := c.completeSessionCreated(sessionCreatedBarrier, sessionCreatedErr); completeErr != nil {
-		sessionCreatedErr = errors.Join(sessionCreatedErr, completeErr)
-	}
 	if sessionCreatedErr != nil {
+		if completeErr := c.completeSessionCreated(sessionCreatedBarrier, sessionCreatedErr); completeErr != nil {
+			sessionCreatedErr = errors.Join(sessionCreatedErr, completeErr)
+		}
+		c.finishReadAheadAckAdmission(false)
 		return markRequestFailureCause(requestFailureSessionCreated, sessionCreatedErr)
 	}
 
@@ -344,7 +349,6 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 
 	// Buffer now holds the plaintext message body.
 	b.ResetTo(msg.Data())
-	c.prefetchPeerFrame()
 	keyKind := AuthKeyPermanent
 	if c.temporaryKey.Load() {
 		keyKind = AuthKeyTemporaryUnbound
@@ -369,6 +373,15 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		Buf:                   b,
 		Ctx:                   ctx,
 	}
+	if _, hasLayer := declaredLayerFromBody(req.Buf); hasLayer {
+		req.sessionCreatedBarrier = sessionCreatedBarrier
+	} else if completeErr := c.completeSessionCreated(sessionCreatedBarrier, nil); completeErr != nil {
+		return markRequestFailureCause(requestFailureSessionCreated, completeErr)
+	}
+	if userID == 0 && requestBindsAuthorization(req.Buf, 0) {
+		c.noteReadAheadBindingRequest(req.MsgID)
+	}
+	c.prefetchPeerFrame()
 	if handler == nil {
 		handler = s.handler
 	}
@@ -431,6 +444,9 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 		req.AuthorizationMetadata = c.AuthorizationMetadata()
 	}
 	defer func() {
+		if completeErr := req.completeSessionCreatedBarrier(c, err); completeErr != nil {
+			err = errors.Join(err, completeErr)
+		}
 		err = wrapRPCRequestFailure(req, err)
 	}()
 	if c != nil && c.peerLost.Load() {
@@ -609,6 +625,16 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 		if err != nil || !execute {
 			return err
 		}
+		req.contentRPCAdmitted = true
+	}
+	if c != nil && !req.declaredLayerRecorded {
+		if layer, ok := declaredLayerFromBody(req.BodyBuffer()); ok {
+			c.setDeclaredLayer(layer)
+			req.declaredLayerRecorded = true
+		}
+	}
+	if completeErr := req.completeSessionCreatedBarrier(c, nil); completeErr != nil {
+		return completeErr
 	}
 
 	// Direct RPCs are admitted here. A container carries its admission through
