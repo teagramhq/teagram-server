@@ -232,7 +232,7 @@ func (s *Store) TouchAccountActivity(ctx context.Context, userID int64) (time.Ti
 	checkedAt := time.Now()
 	activity, err := s.q.AccountActivityClock(ctx, userID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return checkedAt.Add(time.Hour), nil
+		return time.Time{}, fmt.Errorf("account activity for user %d: %w", userID, err)
 	}
 	if err != nil {
 		return time.Time{}, fmt.Errorf("read account activity clock: %w", err)

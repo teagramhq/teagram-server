@@ -242,7 +242,12 @@ type authenticatedActivityHandler struct {
 }
 
 func (h *authenticatedActivityHandler) OnMessage(c *mtproto.Conn, req *mtproto.Request) error {
-	if userID := req.AuthenticatedAccountID(); userID > 0 && h.store != nil {
+	if userID := req.AuthenticatedAccountID(); userID > 0 {
+		if h.store == nil {
+			err := errors.New("account activity store is not configured")
+			h.log.Error("record authenticated account activity", "user_id", userID, "err", err)
+			return errInternal
+		}
 		err := c.EnsureAccountActivity(req.Ctx, userID, time.Now, func() (time.Time, error) {
 			return h.store.TouchAccountActivity(req.Ctx, userID)
 		})

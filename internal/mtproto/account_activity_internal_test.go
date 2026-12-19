@@ -111,6 +111,27 @@ func TestConnDoesNotCacheFailedAccountActivityCheck(t *testing.T) {
 	}
 }
 
+func TestAccountActivityTouchStateWaitDoesNotExposePendingResult(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	state := &accountActivityTouchState{
+		nextCheck: time.Date(2026, time.December, 19, 13, 0, 0, 0, time.UTC),
+		done:      make(chan struct{}),
+		err:       errors.New("not published"),
+	}
+
+	nextCheck, err, completed := state.wait(ctx)
+	if completed {
+		t.Fatal("pending activity result was reported complete")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("pending activity wait error = %v, want context cancellation", err)
+	}
+	if !nextCheck.IsZero() {
+		t.Fatalf("pending activity wait exposed next check %v", nextCheck)
+	}
+}
+
 func TestConnCanceledActivityCheckDoesNotCancelWaiter(t *testing.T) {
 	conn := &Conn{}
 	now := time.Date(2026, time.December, 19, 12, 0, 0, 0, time.UTC)

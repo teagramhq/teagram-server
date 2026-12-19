@@ -54,6 +54,26 @@ func TestTouchAccountActivitySQLiteBumpsStaleValueAndThrottles(t *testing.T) {
 	assertAccountActivityBump(t, ctx, s, user.ID, true)
 }
 
+func TestTouchAccountActivityMissingAccountReturnsError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	key := make([]byte, 32)
+	key[0] = 42
+	s, err := Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "missing-account-activity.db"), key, WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	if _, err := s.TouchAccountActivity(ctx, 73); err == nil || !strings.Contains(err.Error(), "account activity for user 73") {
+		t.Fatalf("touch missing account activity error = %v, want contextual error", err)
+	}
+}
+
 func assertAccountActivityBump(t *testing.T, ctx context.Context, s *Store, userID int64, sqlite bool) {
 	t.Helper()
 	createdAt, initialActivity, _, err := accountActivityValues(ctx, s, userID, sqlite)

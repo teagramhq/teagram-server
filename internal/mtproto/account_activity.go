@@ -13,6 +13,20 @@ type accountActivityTouchState struct {
 	err       error
 }
 
+func (s *accountActivityTouchState) wait(ctx context.Context) (time.Time, error, bool) {
+	select {
+	case <-s.done:
+		return s.nextCheck, s.err, true
+	default:
+	}
+	select {
+	case <-s.done:
+		return s.nextCheck, s.err, true
+	case <-ctx.Done():
+		return time.Time{}, ctx.Err(), false
+	}
+}
+
 // EnsureAccountActivity runs touch once the previous database-derived deadline
 // has passed. Concurrent requests on the same connection share an in-flight
 // check and its result.
@@ -32,30 +46,18 @@ func (c *Conn) EnsureAccountActivity(ctx context.Context, userID int64, now func
 		}
 		current := c.accountActivityTouch.Load()
 		if current != nil {
-			select {
-			case <-current.done:
-				if current.err != nil {
-					if !errors.Is(current.err, context.Canceled) && !errors.Is(current.err, context.DeadlineExceeded) {
-						return current.err
-					}
-					continue
+			nextCheck, touchErr, completed := current.wait(ctx)
+			if !completed {
+				return touchErr
+			}
+			if touchErr != nil {
+				if !errors.Is(touchErr, context.Canceled) && !errors.Is(touchErr, context.DeadlineExceeded) {
+					return touchErr
 				}
-				if current.userID == userID && now().Before(current.nextCheck) {
-					return nil
-				}
-			default:
-				select {
-				case <-current.done:
-					if current.err != nil {
-						if !errors.Is(current.err, context.Canceled) && !errors.Is(current.err, context.DeadlineExceeded) {
-							return current.err
-						}
-						continue
-					}
-					continue
-				case <-ctx.Done():
-					return ctx.Err()
-				}
+				continue
+			}
+			if current.userID == userID && now().Before(nextCheck) {
+				return nil
 			}
 		}
 
