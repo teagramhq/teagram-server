@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/netip"
@@ -20,6 +21,8 @@ import (
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/proto/codec"
 	"github.com/gotd/td/transport"
+
+	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestExchangeRejectsOuterReqDHParamsBeforeRSAPad(t *testing.T) {
@@ -99,18 +102,34 @@ func TestExchangeRejectsOuterReqDHParamsWithAuthKeyNotFound(t *testing.T) {
 	}
 }
 
-func TestExchangeRejectedReqDHParamsClosesListener(t *testing.T) {
+func TestExchangeListenerHandlesServerExchangeErrorDisposition(t *testing.T) {
 	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)
 	}
 	privateKey := exchange.PrivateKey{RSA: rsaKey}
 	tests := []struct {
-		name         string
-		rewriteReqDH func(*mt.ReqDHParamsRequest) error
+		name                string
+		rewriteReqDH        func(*mt.ReqDHParamsRequest) error
+		repeatReqPQ         bool
+		echoFirstResPQNonce bool
+		innerDC             int
+		wantCode            int32
+		wantClose           bool
 	}{
-		{name: "outer mismatch", rewriteReqDH: exchangeTestRewriteOuterReqDH("wrong product")},
-		{name: "inner mismatch", rewriteReqDH: exchangeTestRewriteInnerData(rsaKey, "p_q_inner_data_dc", "p")},
+		{
+			name: "outer mismatch", rewriteReqDH: exchangeTestRewriteOuterReqDH("wrong product"),
+			wantCode: codec.CodeAuthKeyNotFound, wantClose: true,
+		},
+		{
+			name: "inner mismatch", rewriteReqDH: exchangeTestRewriteInnerData(rsaKey, "p_q_inner_data_dc", "p"),
+			wantCode: codec.CodeAuthKeyNotFound, wantClose: true,
+		},
+		{
+			name: "earlier resPQ nonce", repeatReqPQ: true, echoFirstResPQNonce: true,
+			wantCode: codec.CodeAuthKeyNotFound, wantClose: true,
+		},
+		{name: "wrong DC", innerDC: 3, wantCode: codec.CodeWrongDC},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -165,21 +184,51 @@ func TestExchangeRejectedReqDHParamsClosesListener(t *testing.T) {
 				)
 				return clientTransport.Send(ctx, &bin.Buffer{Buf: frame})
 			}
-			if err := send(&mt.ReqPqMultiRequest{Nonce: bin.Int128{1, 2, 3, 4}}); err != nil {
+			firstNonce := bin.Int128{1, 2, 3, 4}
+			if err := send(&mt.ReqPqMultiRequest{Nonce: firstNonce}); err != nil {
 				t.Fatalf("send req_pq_multi: %v", err)
 			}
 			var resPQFrame bin.Buffer
 			if err := clientTransport.Recv(ctx, &resPQFrame); err != nil {
 				t.Fatalf("receive resPQ: %v", err)
 			}
-			resPQ, ok := exchangeTestDecodeResPQ(resPQFrame.Copy())
+			firstResPQ, ok := exchangeTestDecodeResPQ(resPQFrame.Copy())
 			if !ok {
-				t.Fatal("decode resPQ")
+				t.Fatal("decode first resPQ")
+			}
+			resPQ := firstResPQ
+			if tt.repeatReqPQ {
+				latestNonce := bin.Int128{5, 6, 7, 8}
+				if err := send(&mt.ReqPqMultiRequest{Nonce: latestNonce}); err != nil {
+					t.Fatalf("send repeated req_pq_multi: %v", err)
+				}
+				var latestResPQFrame bin.Buffer
+				if err := clientTransport.Recv(ctx, &latestResPQFrame); err != nil {
+					t.Fatalf("receive repeated resPQ: %v", err)
+				}
+				resPQ, ok = exchangeTestDecodeResPQ(latestResPQFrame.Copy())
+				if !ok {
+					t.Fatal("decode repeated resPQ")
+				}
+				if resPQ.Nonce != latestNonce {
+					t.Fatalf("repeated resPQ nonce = %v, want %v", resPQ.Nonce, latestNonce)
+				}
+				if resPQ.ServerNonce != firstResPQ.ServerNonce {
+					t.Fatalf("server nonce changed across repeated req_pq_multi: %v then %v", firstResPQ.ServerNonce, resPQ.ServerNonce)
+				}
+			}
+			nonce, serverNonce := resPQ.Nonce, resPQ.ServerNonce
+			if tt.echoFirstResPQNonce {
+				nonce, serverNonce = firstResPQ.Nonce, firstResPQ.ServerNonce
+			}
+			innerDC := tt.innerDC
+			if innerDC == 0 {
+				innerDC = 2
 			}
 			inner := &mt.PQInnerDataDC{
 				Pq: resPQ.Pq, P: []byte{3}, Q: []byte{101},
-				Nonce: resPQ.Nonce, ServerNonce: resPQ.ServerNonce,
-				NewNonce: bin.Int256{1, 2, 3, 4, 5, 6, 7, 8}, DC: 2,
+				Nonce: nonce, ServerNonce: serverNonce,
+				NewNonce: bin.Int256{1, 2, 3, 4, 5, 6, 7, 8}, DC: innerDC,
 			}
 			var innerData bin.Buffer
 			if err := inner.Encode(&innerData); err != nil {
@@ -190,13 +239,15 @@ func TestExchangeRejectedReqDHParamsClosesListener(t *testing.T) {
 				t.Fatalf("encrypt inner data: %v", err)
 			}
 			request := &mt.ReqDHParamsRequest{
-				Nonce: resPQ.Nonce, ServerNonce: resPQ.ServerNonce,
+				Nonce: nonce, ServerNonce: serverNonce,
 				P: []byte{3}, Q: []byte{101},
 				PublicKeyFingerprint: (exchange.PublicKey{RSA: &rsaKey.PublicKey}).Fingerprint(),
 				EncryptedData:        encryptedData,
 			}
-			if err := tt.rewriteReqDH(request); err != nil {
-				t.Fatalf("rewrite req_DH_params: %v", err)
+			if tt.rewriteReqDH != nil {
+				if err := tt.rewriteReqDH(request); err != nil {
+					t.Fatalf("rewrite req_DH_params: %v", err)
+				}
 			}
 			if err := send(request); err != nil {
 				t.Fatalf("send req_DH_params: %v", err)
@@ -204,19 +255,81 @@ func TestExchangeRejectedReqDHParamsClosesListener(t *testing.T) {
 			var response bin.Buffer
 			err = clientTransport.Recv(ctx, &response)
 			var protocolErr *codec.ProtocolErr
-			if !errors.As(err, &protocolErr) || protocolErr.Code != codec.CodeAuthKeyNotFound {
-				t.Fatalf("req_DH_params response = %v, want protocol -404", err)
+			if !errors.As(err, &protocolErr) || protocolErr.Code != tt.wantCode {
+				t.Fatalf("req_DH_params response = %v, want protocol code %d", err, tt.wantCode)
 			}
 
-			if err := rawConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-				t.Fatalf("set close deadline: %v", err)
-			}
-			var next [1]byte
-			if _, err := rawConn.Read(next[:]); !errors.Is(err, io.EOF) {
-				t.Fatalf("read after -404 = %v, want server-initiated connection close", err)
+			if tt.wantClose {
+				if err := rawConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+					t.Fatalf("set close deadline: %v", err)
+				}
+				var next [1]byte
+				if _, err := rawConn.Read(next[:]); !errors.Is(err, io.EOF) {
+					t.Fatalf("read after protocol error = %v, want server-initiated connection close", err)
+				}
+			} else {
+				nextNonce := bin.Int128{9, 10, 11, 12}
+				if err := send(&mt.ReqPqMultiRequest{Nonce: nextNonce}); err != nil {
+					t.Fatalf("send req_pq_multi after wrong DC: %v", err)
+				}
+				var nextResPQFrame bin.Buffer
+				if err := clientTransport.Recv(ctx, &nextResPQFrame); err != nil {
+					t.Fatalf("receive resPQ after wrong DC: %v", err)
+				}
+				nextResPQ, ok := exchangeTestDecodeResPQ(nextResPQFrame.Copy())
+				if !ok || nextResPQ.Nonce != nextNonce {
+					t.Fatalf("resPQ after wrong DC = (%v, %t), want nonce %v", nextResPQ.Nonce, ok, nextNonce)
+				}
 			}
 			exchangeTestAssertNoStoredKeys(t, keys)
 		})
+	}
+}
+
+func TestExchangeRejectionLogsReasonAndConnectionID(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, crypto.RSAKeyBits)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	logSink := &exchangeLogCapture{}
+	server := New(exchange.PrivateKey{RSA: rsaKey}, 2, NewMemoryAuthKeyStore(), nil, slog.New(logSink))
+	SetExchangePQForTest(server)
+	firstFrame := exchangeTestPlainFrame(
+		t, int64(proto.NewMessageID(time.Now(), proto.MessageFromClient)),
+		&mt.ReqPqMultiRequest{Nonce: bin.Int128{1, 2, 3, 4}},
+	)
+	var first bin.Buffer
+	first.ResetTo(firstFrame)
+	conn := &exchangeTestReqDHConn{
+		t: t, rsaKey: rsaKey,
+		rewriteReqDH: exchangeTestRewriteOuterReqDH("wrong product"),
+	}
+	diagnostics := &transportCloseDiagnostics{connectionID: "exchange-test-connection"}
+	var attempts int
+	err = server.runExchangeWithCloseDiagnosticsForPath(
+		t.Context(), conn, &first, netip.MustParseAddr("192.0.2.1"), diagnostics,
+		&attempts, store.RateLimitListenerTailnet, ListenerPathLimited,
+	)
+	if !errors.Is(err, errKeyExchangeRejected) {
+		t.Fatalf("run exchange = %v, want rejected", err)
+	}
+	if logSink.records == 0 {
+		t.Fatal("rejected exchange was not logged")
+	}
+	if logSink.record.Level != slog.LevelDebug || logSink.record.Message != "key exchange rejected" {
+		t.Fatalf("rejection log = (%s, %q), want DEBUG key exchange rejected", logSink.record.Level, logSink.record.Message)
+	}
+	attrs := make(map[string]slog.Value)
+	logSink.record.Attrs(func(attr slog.Attr) bool {
+		attrs[attr.Key] = attr.Value
+		return true
+	})
+	if got, want := attrs["connection_id"].String(), "exchange-test-connection"; got != want {
+		t.Fatalf("rejection log connection_id = %q, want %q", got, want)
+	}
+	reason, ok := attrs["err"].Any().(error)
+	if !ok || reason.Error() != "req_DH_params p and q product does not match resPQ pq" {
+		t.Fatalf("rejection log err = %v, want parameter rejection reason", attrs["err"].Any())
 	}
 }
 

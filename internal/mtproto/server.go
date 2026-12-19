@@ -2308,12 +2308,18 @@ func (s *Server) runExchangeWithCloseDiagnosticsForPath(
 			return unexpected
 		}
 		if exErr, ok := errors.AsType[*exchange.ServerExchangeError](err); ok {
-			// Report the failure to the client and close quietly, matching
-			// gotd tgtest: a bad handshake is not a server-side error.
+			connectionAttrs := connectionIDLogAttrs(closeDiagnostics)
+			attrs := make([]any, 0, 4+len(connectionAttrs))
+			attrs = append(attrs, "code", exErr.Code, "err", exErr.Err)
+			attrs = append(attrs, connectionAttrs...)
+			s.log.DebugContext(ctx, "key exchange rejected", attrs...)
 			if sendErr := s.sendProtoError(ctx, bc, exErr.Code); sendErr != nil {
 				return sendErr
 			}
-			return errKeyExchangeRejected
+			if _, ok := errors.AsType[*serverExchangeParameterError](exErr.Err); ok {
+				return errKeyExchangeRejected
+			}
+			return nil
 		}
 		failure := errors.Join(errAuthKeyExchangeFailure, errors.Join(errors.New("key exchange"), err))
 		cause := classifyExchangeFailure(err, diagnostics.operation)

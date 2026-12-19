@@ -203,7 +203,7 @@ sendResPQ:
 
 	factors, err := validateServerExchangeReqDHParams(dhParams.dh, lastResPQ)
 	if err != nil {
-		return authKeyExchangeResult{}, keyNotFound(err)
+		return authKeyExchangeResult{}, keyNotFound(&serverExchangeParameterError{err: err})
 	}
 
 	decryptedInner, err := decryptRSA(dhParams.dh.EncryptedData, s.key.RSA)
@@ -216,7 +216,7 @@ sendResPQ:
 		return authKeyExchangeResult{}, err
 	}
 	if err := validateServerExchangePQInnerData(d, dhParams.dh, lastResPQ, factors); err != nil {
-		return authKeyExchangeResult{}, keyNotFound(err)
+		return authKeyExchangeResult{}, keyNotFound(&serverExchangeParameterError{err: err})
 	}
 
 	temporary := false
@@ -338,6 +338,14 @@ type serverExchangePQFactors struct {
 	p []byte
 	q []byte
 }
+
+type serverExchangeParameterError struct {
+	err error
+}
+
+func (e *serverExchangeParameterError) Error() string { return e.err.Error() }
+
+func (e *serverExchangeParameterError) Unwrap() error { return e.err }
 
 func validateServerExchangeReqDHParams(req mt.ReqDHParamsRequest, resPQ mt.ResPQ) (serverExchangePQFactors, error) {
 	if req.Nonce != resPQ.Nonce {
