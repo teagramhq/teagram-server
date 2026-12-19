@@ -121,6 +121,10 @@ type Conn struct {
 	writeMu   sync.Mutex
 	authKey   crypto.AuthKey
 	sessionID int64
+	// sessionCreated is published atomically and keeps server pushes behind the
+	// new_session_created write for the current admitted frame. Writers still
+	// hold writeMu while replacing it.
+	sessionCreated atomic.Pointer[sessionCreatedBarrier]
 	// owner is the user this conn's auth key is currently bound to, 0 for none.
 	// Delivery addresses every push to an owner, so a push built for the user
 	// who held the key a moment ago is dropped instead of written.
@@ -339,6 +343,16 @@ type recoveryBinding struct {
 	AuthKeyID int64
 	Session   int64
 }
+
+// sessionCreatedBarrier is completed after the current session's
+// new_session_created decision has finished. err is written before done is
+// closed, so push waiters can read it after observing the close.
+type sessionCreatedBarrier struct {
+	done chan struct{}
+	err  error
+}
+
+var errSessionCreatedBarrierUnavailable = errors.New("session-created barrier unavailable")
 
 type rpcOutcome struct {
 	msgID   int64
@@ -873,9 +887,20 @@ func newConn(
 		log:          log,
 		pushDrained:  make(chan struct{}),
 	}
+	conn.sessionCreated.Store(readySessionCreatedBarrier())
 	conn.dialogFilterRecovery.Store(&dialogFilterRecovery{firstDifference: true})
 	conn.recoveryBinding.Store(&recoveryBinding{})
 	return conn
+}
+
+func pendingSessionCreatedBarrier() *sessionCreatedBarrier {
+	return &sessionCreatedBarrier{done: make(chan struct{})}
+}
+
+func readySessionCreatedBarrier() *sessionCreatedBarrier {
+	barrier := pendingSessionCreatedBarrier()
+	close(barrier.done)
+	return barrier
 }
 
 // setKey binds the connection to the auth key for the frame being handled.
@@ -937,6 +962,23 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 // setSession records the client session id for subsequent server writes.
 func (c *Conn) setSession(id int64) {
 	c.writeMu.Lock()
+	c.setSessionLocked(id)
+	c.writeMu.Unlock()
+}
+
+// setSessionForDispatch updates the session and closes the window in which a
+// push could precede this frame's new_session_created decision. It runs only
+// after the frame's MAC has verified.
+func (c *Conn) setSessionForDispatch(id int64) *sessionCreatedBarrier {
+	c.writeMu.Lock()
+	c.setSessionLocked(id)
+	barrier := pendingSessionCreatedBarrier()
+	c.sessionCreated.Store(barrier)
+	c.writeMu.Unlock()
+	return barrier
+}
+
+func (c *Conn) setSessionLocked(id int64) {
 	changed := c.sessionID != id
 	c.sessionID = id
 	c.ackBinding.Store(&readAheadAckBinding{key: c.authKey, session: id})
@@ -947,7 +989,24 @@ func (c *Conn) setSession(id int64) {
 		c.pendingAcks = nil
 		c.rpcReplay.reset(c.authKey.IntID(), id)
 	}
-	c.writeMu.Unlock()
+}
+
+func (c *Conn) completeSessionCreated(barrier *sessionCreatedBarrier, err error) {
+	if barrier == nil {
+		return
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.sessionCreated.Load() != barrier {
+		return
+	}
+	select {
+	case <-barrier.done:
+		return
+	default:
+	}
+	barrier.err = err
+	close(barrier.done)
 }
 
 func (c *Conn) resetDialogFilterRecoveryLocked(owner, session int64) {
@@ -1417,13 +1476,50 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 	if c.temporaryKeyExpired() {
 		return false, nil
 	}
-	c.pushDeliveryMu.RLock()
-	defer c.pushDeliveryMu.RUnlock()
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
+	barrier, err := c.waitForSessionCreated(ctx)
+	if err != nil {
+		return false, fmt.Errorf("push [%T]: %w", enc, c.notAttemptedPushError(enc, err))
+	}
+	if c.temporaryKeyExpired() {
+		return false, nil
+	}
+	return c.pushToReadySession(ctx, owner, authKeyID, sessionID, checkBinding, enc, pts, barrier)
+}
+
+func (c *Conn) waitForSessionCreated(ctx context.Context) (*sessionCreatedBarrier, error) {
+	for {
+		barrier := c.sessionCreated.Load()
+		if barrier == nil {
+			return nil, errSessionCreatedBarrierUnavailable
+		}
+		select {
+		case <-barrier.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if c.sessionCreated.Load() != barrier {
+			continue
+		}
+		return barrier, barrier.err
+	}
+}
+
+func (c *Conn) pushToReadySession(
+	ctx context.Context,
+	owner, authKeyID, sessionID int64,
+	checkBinding bool,
+	enc bin.Encoder,
+	pts int,
+	barrier *sessionCreatedBarrier,
+) (pushed bool, retErr error) {
+	c.pushDeliveryMu.RLock()
+	defer c.pushDeliveryMu.RUnlock()
+
 	var sendErr error
-	var attempted, pushed bool
+	var attempted bool
 	for attempt := range maxDeclaredLayerEncodeAttempts {
 		if err := c.writeContextError(ctx); err != nil {
 			sendErr = c.notAttemptedPushError(enc, err)
@@ -1434,33 +1530,62 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 		var b bin.Buffer
 		encodeErr := layered.Encode(&b)
 		var encodeFailure error
-		retry := c.withDeclaredLayerWrite(layer, known, func() {
-			if encodeErr != nil {
-				encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
-				return
-			}
-			if err := c.writeContextError(ctx); err != nil {
-				sendErr = c.notAttemptedPushError(layered, err)
-				return
-			}
-			if c.owner != owner || (checkBinding && (c.authKeyID.Load() != authKeyID || c.sessionID != sessionID)) {
-				return
-			}
-			// The expiry check above ran before pushDeliveryMu and writeMu, so a
-			// push that waited behind them may have crossed the expiry since.
-			if c.temporaryKeyExpired() {
-				return
-			}
-			attempted = true
-			sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
-			if sendErr == nil {
-				if pts > 0 {
-					c.lastPushedPts.Store(int64(pts))
+		var retryLayer bool
+		for {
+			retrySession := false
+			retryLayer = c.withDeclaredLayerWrite(layer, known, func() {
+				if encodeErr != nil {
+					encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
+					return
 				}
-				pushed = true
+				if err := c.writeContextError(ctx); err != nil {
+					sendErr = c.notAttemptedPushError(layered, err)
+					return
+				}
+				if c.sessionCreated.Load() != barrier {
+					retrySession = true
+					return
+				}
+				if barrier != nil {
+					select {
+					case <-barrier.done:
+						if barrier.err != nil {
+							sendErr = c.notAttemptedPushError(layered, barrier.err)
+							return
+						}
+					default:
+						retrySession = true
+						return
+					}
+				}
+				if c.owner != owner || (checkBinding && (c.authKeyID.Load() != authKeyID || c.sessionID != sessionID)) {
+					return
+				}
+				// The expiry check above ran before pushDeliveryMu and writeMu, so a
+				// push that waited behind them may have crossed the expiry since.
+				if c.temporaryKeyExpired() {
+					return
+				}
+				attempted = true
+				sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
+				if sendErr == nil {
+					if pts > 0 {
+						c.lastPushedPts.Store(int64(pts))
+					}
+					pushed = true
+				}
+			})
+			if retryLayer || encodeFailure != nil || sendErr != nil || !retrySession {
+				break
 			}
-		})
-		if retry {
+			nextBarrier, waitErr := c.waitForSessionCreated(ctx)
+			if waitErr != nil {
+				sendErr = c.notAttemptedPushError(enc, waitErr)
+				break
+			}
+			barrier = nextBarrier
+		}
+		if retryLayer {
 			if attempt == maxDeclaredLayerEncodeAttempts-1 {
 				return false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(errDeclaredLayerChangedDuringEncode))
 			}

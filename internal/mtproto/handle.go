@@ -310,7 +310,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	// including a handler slow enough to cross what remains of the ceiling,
 	// which would otherwise close a connection that had already authenticated.
 	slot.clear()
-	c.setSession(msg.SessionID)
+	sessionCreatedBarrier := c.setSessionForDispatch(msg.SessionID)
 	if c.pingDelayDisconnectDeadline.IsZero() {
 		c.authenticatedReadDeadline = time.Now().Add(s.authenticatedReadTimeout)
 	}
@@ -320,11 +320,13 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		}
 	}
 
-	if err := s.registry.sendSessionCreatedOnce(ctx, c.authKey.ID, msg.SessionID, s.clock.Now, func() error {
+	sessionCreatedErr := s.registry.sendSessionCreatedOnce(ctx, c.authKey.ID, msg.SessionID, s.clock.Now, func() error {
 		firstMsgID := firstClientMsgID(s.log, msg.MessageID, msg.Data())
 		return c.sendSessionCreated(ctx, saltFromKeyID(c.authKey.ID), firstMsgID)
-	}); err != nil {
-		return markRequestFailureCause(requestFailureSessionCreated, err)
+	})
+	c.completeSessionCreated(sessionCreatedBarrier, sessionCreatedErr)
+	if sessionCreatedErr != nil {
+		return markRequestFailureCause(requestFailureSessionCreated, sessionCreatedErr)
 	}
 
 	// RPC deadlines start when work is admitted. Entries in one container share
