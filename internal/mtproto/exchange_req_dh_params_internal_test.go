@@ -25,12 +25,23 @@ func TestExchangeRejectsOuterReqDHParamsBeforeRSAPad(t *testing.T) {
 		t.Fatalf("generate RSA key: %v", err)
 	}
 	privateKey := exchange.PrivateKey{RSA: rsaKey}
-	for _, name := range []string{"wrong product", "swapped p and q", "wrong nonce", "wrong server nonce"} {
-		t.Run(name, func(t *testing.T) {
+	tests := []struct {
+		name    string
+		wantErr string
+	}{
+		{name: "wrong product"},
+		{name: "swapped p and q"},
+		{name: "wrong nonce"},
+		{name: "wrong server nonce"},
+		{name: "oversized p", wantErr: "req_DH_params p has more significant bytes than resPQ pq"},
+		{name: "oversized q", wantErr: "req_DH_params q has more significant bytes than resPQ pq"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			server := New(privateKey, 2, NewMemoryAuthKeyStore(), nil, nil)
 			conn := &exchangeTestClientConn{
 				rsaKey:       rsaKey,
-				rewriteReqDH: exchangeTestRewriteOuterReqDH(name),
+				rewriteReqDH: exchangeTestRewriteOuterReqDH(tt.name),
 			}
 			decryptCalls := 0
 			_, _, clientErr, serverErr := exchangeTestRunHandshakeWithRSADecrypt(
@@ -47,6 +58,9 @@ func TestExchangeRejectsOuterReqDHParamsBeforeRSAPad(t *testing.T) {
 			if !errors.As(serverErr, &exchangeErr) || exchangeErr.Code != codec.CodeAuthKeyNotFound {
 				t.Fatalf("server exchange error = %v, want auth-key-not-found", serverErr)
 			}
+			if tt.wantErr != "" && exchangeErr.Err.Error() != tt.wantErr {
+				t.Fatalf("server exchange reason = %q, want %q", exchangeErr.Err, tt.wantErr)
+			}
 			if decryptCalls != 0 {
 				t.Fatalf("RSA decrypt calls = %d, want none", decryptCalls)
 			}
@@ -60,7 +74,7 @@ func TestExchangeRejectsOuterReqDHParamsWithAuthKeyNotFound(t *testing.T) {
 		t.Fatalf("generate RSA key: %v", err)
 	}
 	privateKey := exchange.PrivateKey{RSA: rsaKey}
-	for _, name := range []string{"wrong product", "swapped p and q", "wrong nonce", "wrong server nonce"} {
+	for _, name := range []string{"wrong product", "swapped p and q", "wrong nonce", "wrong server nonce", "oversized p", "oversized q"} {
 		t.Run(name, func(t *testing.T) {
 			keys, ok := NewMemoryAuthKeyStore().(*memoryAuthKeyStore)
 			if !ok {
@@ -127,6 +141,14 @@ func exchangeTestRewriteOuterReqDH(name string) func(*mt.ReqDHParamsRequest) err
 			request.Nonce[0] ^= 1
 		case "wrong server nonce":
 			request.ServerNonce[0] ^= 1
+		case "oversized p":
+			p, q := make([]byte, 1<<16), make([]byte, 1<<16)
+			p[0], q[0] = 1, 2
+			request.P, request.Q = p, q
+		case "oversized q":
+			q := make([]byte, 1<<16)
+			q[0] = 1
+			request.Q = q
 		default:
 			return fmt.Errorf("unknown outer req_DH_params mutation %q", name)
 		}

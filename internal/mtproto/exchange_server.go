@@ -339,15 +339,31 @@ func validateServerExchangeReqDHParams(req mt.ReqDHParamsRequest, resPQ mt.ResPQ
 	if req.ServerNonce != resPQ.ServerNonce {
 		return errors.New("req_DH_params server_nonce does not match resPQ")
 	}
-	p := new(big.Int).SetBytes(req.P)
-	q := new(big.Int).SetBytes(req.Q)
+	pBytes := serverExchangeSignificantIntegerBytes(req.P)
+	qBytes := serverExchangeSignificantIntegerBytes(req.Q)
+	pqBytes := serverExchangeSignificantIntegerBytes(resPQ.Pq)
+	if len(pBytes) > len(pqBytes) {
+		return errors.New("req_DH_params p has more significant bytes than resPQ pq")
+	}
+	if len(qBytes) > len(pqBytes) {
+		return errors.New("req_DH_params q has more significant bytes than resPQ pq")
+	}
+	p := new(big.Int).SetBytes(pBytes)
+	q := new(big.Int).SetBytes(qBytes)
 	if p.Cmp(q) >= 0 {
 		return errors.New("req_DH_params p must be less than q")
 	}
-	if new(big.Int).Mul(p, q).Cmp(new(big.Int).SetBytes(resPQ.Pq)) != 0 {
+	if new(big.Int).Mul(p, q).Cmp(new(big.Int).SetBytes(pqBytes)) != 0 {
 		return errors.New("req_DH_params p and q product does not match resPQ pq")
 	}
 	return nil
+}
+
+func serverExchangeSignificantIntegerBytes(value []byte) []byte {
+	for len(value) > 0 && value[0] == 0 {
+		value = value[1:]
+	}
+	return value
 }
 
 func validateServerExchangePQInnerData(
