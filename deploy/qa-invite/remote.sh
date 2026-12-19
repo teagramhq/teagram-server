@@ -7,6 +7,7 @@ readonly STATE_DIR=${QA_INVITE_STATE_DIR:-/opt/teagram-demo/.state/qa-invite}
 readonly ENV_FILE=$STATE_DIR/.env
 readonly TLS_DIR=$STATE_DIR/tls
 readonly TLS_IDENTITY_DIR=$TLS_DIR/identity
+# shellcheck disable=SC2034 # Consumed by the sourced TLS helper.
 readonly TLS_PRIVATE_DIR=$TLS_IDENTITY_DIR/private
 readonly TLS_PUBLIC_DIR=$TLS_IDENTITY_DIR/public
 readonly CLIENT_DIR=$STATE_DIR/client
@@ -283,7 +284,7 @@ stop_legacy_services() {
 
 ensure_persistent_volumes() {
   local suffix
-  for suffix in postgres identity blobs; do
+  for suffix in postgres identity blobs erasure-journal; do
     docker volume create "teagram-qa-invite-$suffix" >/dev/null || return 1
   done
 }

@@ -4,6 +4,7 @@ kind: Kustomization
 namespace: teagram
 
 resources:
+  - teagramd-erasure-journal-pvc.yaml
   - postgres-service.yaml
   - postgres-statefulset.yaml
   - rustfs-service.yaml

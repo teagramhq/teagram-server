@@ -113,6 +113,16 @@ def demo_contract(compose: dict, tailnet: bool) -> None:
         "persistent server identity volume changed",
     )
     require(
+        environment["TG_ERASURE_JOURNAL_DIR"] == "/var/lib/teagramd-erasure-journal",
+        "server erasure journal directory changed",
+    )
+    require(
+        any(mount.get("type") == "volume" and mount.get("source") == "erasure_journal" and
+            mount.get("target") == "/var/lib/teagramd-erasure-journal" and
+            not mount.get("read_only", False) for mount in mounts),
+        "persistent writable erasure journal volume changed",
+    )
+    require(
         any(mount.get("type") == "volume" and mount.get("source") == "tgblobs" and
             mount.get("target") == "/var/lib/teagramd-blobs" and not mount.get("read_only", False)
             for mount in mounts),
@@ -124,6 +134,10 @@ def demo_contract(compose: dict, tailnet: bool) -> None:
         "blob authority is not mounted read-only",
     )
     require(compose["volumes"]["tgkey"]["name"] == "teagram-demo_tgkey", "identity volume name changed")
+    require(
+        compose["volumes"]["erasure_journal"]["name"] == "teagram-demo_erasure_journal",
+        "erasure journal volume name changed",
+    )
     require(compose["volumes"]["pgdata"]["name"] == "teagram-demo_pgdata", "database volume name changed")
     require(compose["volumes"]["tgblobs"]["name"] == "teagram-demo_tgblobs", "blob volume name changed")
     require(
@@ -172,6 +186,16 @@ def demo_contract(compose: dict, tailnet: bool) -> None:
         service = services.get(service_name)
         if service is None:
             continue
+        require(
+            service["environment"].get("TG_ERASURE_JOURNAL_DIR") == "/var/lib/teagramd-erasure-journal"
+            and any(
+                mount.get("type") == "volume"
+                and mount.get("source") == "erasure_journal"
+                and mount.get("target") == "/var/lib/teagramd-erasure-journal"
+                for mount in service.get("volumes", [])
+            ),
+            f"{service_name} does not retain the database erasure journal",
+        )
         require(sorted(service.get("networks", {})) == ["backend"], f"{service_name} is attached outside the private seed lane")
         if service_name == "teagramd-seed":
             seed_environment = service["environment"]

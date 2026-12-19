@@ -67,7 +67,8 @@ RUN if [ -n "$DEMO_BUILD_GOMAXPROCS" ]; then export GOMAXPROCS="$DEMO_BUILD_GOMA
 # write the identity key.
 RUN install -d -m 0755 /rootfs/var /rootfs/var/lib \
     && install -d -m 0700 -o 65532 -g 65532 /rootfs/var/lib/teagramd \
-    && install -d -m 0700 -o 65532 -g 65532 /rootfs/var/lib/teagramd-blobs
+    && install -d -m 0700 -o 65532 -g 65532 /rootfs/var/lib/teagramd-blobs \
+    && install -d -m 0700 -o 65532 -g 65532 /rootfs/var/lib/teagramd-erasure-journal
 
 # Keep the production deploy path fail-closed too: it copies the bundle into
 # the image only after the server's standalone validator accepts it. This
