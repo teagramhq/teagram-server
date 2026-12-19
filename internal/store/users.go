@@ -226,6 +226,16 @@ func (s *Store) UserByID(ctx context.Context, id int64) (User, bool, error) {
 	return s.userFromDB(u, statusSnapshot), true, nil
 }
 
+// TouchAccountActivity records authenticated account activity when the stored
+// value is more than one hour old. The database clock and conditional update
+// keep the timestamp server-owned and limit writes across concurrent sessions.
+func (s *Store) TouchAccountActivity(ctx context.Context, userID int64) error {
+	if err := s.q.TouchAccountActivity(ctx, userID); err != nil {
+		return fmt.Errorf("touch account activity: %w", err)
+	}
+	return nil
+}
+
 // UsersByID returns every user in ids in one query, keyed by id. Absent ids
 // are simply missing from the map. It is the batched counterpart of UserByID
 // for callers that hydrate a whole id set at once.

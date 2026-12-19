@@ -4,6 +4,12 @@ VALUES ($1)
 ON CONFLICT (phone) WHERE phone IS NOT NULL DO NOTHING
 RETURNING id;
 
+-- name: TouchAccountActivity :exec
+UPDATE users
+SET last_activity_at = now()
+WHERE id = sqlc.arg(user_id)::bigint
+  AND last_activity_at < now() - INTERVAL '1 hour';
+
 -- name: CreateUsernameUser :one
 INSERT INTO users (phone, login_mode, first_name, last_name)
 VALUES (NULL, 'username', $1, $2)

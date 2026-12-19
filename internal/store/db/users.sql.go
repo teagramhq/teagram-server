@@ -544,6 +544,18 @@ func (q *Queries) SetUsername(ctx context.Context, arg SetUsernameParams) (int64
 	return result.RowsAffected(), nil
 }
 
+const touchAccountActivity = `-- name: TouchAccountActivity :exec
+UPDATE users
+SET last_activity_at = now()
+WHERE id = $1::bigint
+  AND last_activity_at < now() - INTERVAL '1 hour'
+`
+
+func (q *Queries) TouchAccountActivity(ctx context.Context, userID int64) error {
+	_, err := q.db.Exec(ctx, touchAccountActivity, userID)
+	return err
+}
+
 const updateUserAbout = `-- name: UpdateUserAbout :execrows
 UPDATE users SET about = $1 WHERE id = $2
 `

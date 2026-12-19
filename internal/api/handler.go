@@ -233,6 +233,32 @@ type replyUpdate struct {
 // selfRevocation.
 type revokeFunc func(req *mtproto.Request) (res bin.Encoder, afterReply func(), err error)
 
+// authenticatedActivityHandler records each authenticated request before
+// dispatch while preserving the dispatcher's concurrency classifications.
+type authenticatedActivityHandler struct {
+	next  mtproto.Handler
+	store *store.Store
+}
+
+func (h *authenticatedActivityHandler) OnMessage(c *mtproto.Conn, req *mtproto.Request) error {
+	if userID := req.AuthenticatedAccountID(); userID > 0 && h.store != nil {
+		if err := h.store.TouchAccountActivity(req.Ctx, userID); err != nil {
+			return fmt.Errorf("record authenticated account activity for user %d: %w", userID, err)
+		}
+	}
+	return h.next.OnMessage(c, req)
+}
+
+func (h *authenticatedActivityHandler) CanRunConcurrently(typeID uint32) bool {
+	classifier, ok := h.next.(mtproto.ConcurrentRPCClassifier)
+	return ok && classifier.CanRunConcurrently(typeID)
+}
+
+func (h *authenticatedActivityHandler) MustWaitForConcurrentRPC(typeID uint32) bool {
+	classifier, ok := h.next.(mtproto.ConcurrentRPCBarrierClassifier)
+	return ok && classifier.MustWaitForConcurrentRPC(typeID)
+}
+
 // selfRevocation reports whether keyID is the key the request arrived on, which
 // is what decides when the eviction may be published.
 //
@@ -736,11 +762,14 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 	}
 	handler = mtproto.ConcurrentRPCs(handler, tg.MessagesGetSearchCountersRequestTypeID)
 	// Do not let a session revocation overtake earlier concurrent reads on its connection.
-	return mtproto.ConcurrentRPCBarriers(handler,
-		tg.AuthLogOutRequestTypeID,
-		tg.AuthResetAuthorizationsRequestTypeID,
-		tg.AccountResetAuthorizationRequestTypeID,
-	)
+	return &authenticatedActivityHandler{
+		next: mtproto.ConcurrentRPCBarriers(handler,
+			tg.AuthLogOutRequestTypeID,
+			tg.AuthResetAuthorizationsRequestTypeID,
+			tg.AccountResetAuthorizationRequestTypeID,
+		),
+		store: s,
+	}
 }
 
 func registerLangpackMethods(d *mtproto.Dispatcher, h *handlers) {
