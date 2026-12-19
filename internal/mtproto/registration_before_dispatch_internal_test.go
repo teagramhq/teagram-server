@@ -41,6 +41,41 @@ func (s *delayedRegistrationKeyStore) Touch(context.Context, [8]byte) error {
 	return nil
 }
 
+type sameUserRevalidationRefusalStore struct {
+	initialKey       crypto.AuthKey
+	switchedKey      crypto.AuthKey
+	switchedKeyReads atomic.Int32
+	registrationRead chan struct{}
+	releaseRead      chan struct{}
+	releaseOnce      sync.Once
+}
+
+func (s *sameUserRevalidationRefusalStore) Save(context.Context, crypto.AuthKey) error {
+	return nil
+}
+
+func (s *sameUserRevalidationRefusalStore) Get(_ context.Context, id [8]byte, _ time.Duration) (crypto.AuthKey, int64, bool, PendingLogin, bool, error) {
+	switch id {
+	case s.initialKey.ID:
+		return s.initialKey, 7, false, PendingLogin{}, true, nil
+	case s.switchedKey.ID:
+		if s.switchedKeyReads.Add(1) == 1 {
+			return s.switchedKey, 7, false, PendingLogin{}, true, nil
+		}
+		close(s.registrationRead)
+		<-s.releaseRead
+		return crypto.AuthKey{}, 0, false, PendingLogin{}, false, nil
+	default:
+		return crypto.AuthKey{}, 0, false, PendingLogin{}, false, nil
+	}
+}
+
+func (s *sameUserRevalidationRefusalStore) Touch(context.Context, [8]byte) error { return nil }
+
+func (s *sameUserRevalidationRefusalStore) releaseRegistrationRead() {
+	s.releaseOnce.Do(func() { close(s.releaseRead) })
+}
+
 type registrationTestFrameConn struct {
 	*authorizationFrameConn
 
@@ -429,6 +464,99 @@ func TestSocketAtUserCapIsRefusedBeforeRequestDispatch(t *testing.T) {
 	}
 	if got := recorder.snapshot(); len(got) != 0 {
 		t.Errorf("presence changes after refusal = %v, want none", got)
+	}
+}
+
+func TestPushFromSameUserSnapshotReturnsWhenKeyRevalidationIsRefused(t *testing.T) {
+	t.Parallel()
+
+	initialKey := authorizationRebindTestKey()
+	switchedKey := switchTestKey(0x40)
+	store := &sameUserRevalidationRefusalStore{
+		initialKey: initialKey, switchedKey: switchedKey,
+		registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
+	}
+	server := New(exchange.PrivateKey{}, 2, store, UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+		return c.SendResult(req, &tg.BoolTrue{})
+	})), nil)
+	conn := newRegistrationTestFrameConn(
+		authorizationFrame(t, initialKey, 42, 1<<32, &tg.HelpGetConfigRequest{}),
+		authorizationFrame(t, switchedKey, 42, 2<<32, &tg.HelpGetConfigRequest{}),
+	)
+	served := make(chan error, 1)
+	go func() {
+		served <- server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
+	}()
+	defer store.releaseRegistrationRead()
+
+	select {
+	case <-store.registrationRead:
+	case <-time.After(5 * time.Second):
+		t.Fatal("same-user key revalidation did not start")
+	}
+	registered := server.Registry().Conns(7)
+	if len(registered) != 1 {
+		t.Fatalf("same-user sockets during key revalidation = %d, want the existing socket", len(registered))
+	}
+	connection := registered[0]
+	writesBeforePush := conn.sentCount()
+
+	pushCtx, cancelPush := context.WithCancel(context.Background())
+	defer cancelPush()
+	pushDone := make(chan struct {
+		pushed bool
+		err    error
+	}, 1)
+	go func() {
+		pushed, err := connection.PushTo(pushCtx, 7, &mt.Pong{PingID: 1}, 0)
+		pushDone <- struct {
+			pushed bool
+			err    error
+		}{pushed, err}
+	}()
+	pushDeadline := time.NewTimer(5 * time.Second)
+	defer pushDeadline.Stop()
+	for connection.pushState.Load()&pushAdmissionCount == 0 {
+		select {
+		case <-pushDeadline.C:
+			t.Fatal("push did not enter admission during same-user key revalidation")
+		default:
+			runtime.Gosched()
+		}
+	}
+	select {
+	case result := <-pushDone:
+		t.Fatalf("push completed before the refused revalidation ended: pushed=%t err=%v", result.pushed, result.err)
+	default:
+	}
+
+	store.releaseRegistrationRead()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("serveConn = %v, want clean refusal", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveConn did not finish after key revalidation was refused")
+	}
+	select {
+	case result := <-pushDone:
+		if result.pushed {
+			t.Fatal("push from the stale same-user snapshot was written")
+		}
+		if !errors.Is(result.err, errRegistrationRevoked) {
+			t.Fatalf("push error = %v, want the key-revalidation refusal", result.err)
+		}
+		if !IsPushNotAttempted(result.err) {
+			t.Fatalf("push error = %v, want an unattempted push", result.err)
+		}
+	case <-time.After(time.Second):
+		cancelPush()
+		<-pushDone
+		t.Fatal("push remained blocked after same-user key revalidation was refused")
+	}
+	if got := conn.sentCount(); got != writesBeforePush {
+		t.Errorf("writes during refused revalidation = %d, want unchanged at %d", got, writesBeforePush)
 	}
 }
 

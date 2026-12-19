@@ -316,6 +316,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	}
 	if beforeDispatch != nil {
 		if err := beforeDispatch(); err != nil {
+			c.completeSessionCreated(sessionCreatedBarrier, err)
 			return markRequestFailureCause(requestFailureBeforeDispatch, err)
 		}
 	}
