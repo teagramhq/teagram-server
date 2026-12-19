@@ -373,6 +373,113 @@ func hasAckMessageID(t *testing.T, conn *registrationTestFrameConn, key tdcrypto
 	return false
 }
 
+type logoutReadAheadAckStore struct {
+	key     tdcrypto.AuthKey
+	revoked atomic.Bool
+}
+
+func (s *logoutReadAheadAckStore) Save(context.Context, tdcrypto.AuthKey) error { return nil }
+
+func (s *logoutReadAheadAckStore) Get(_ context.Context, id [8]byte, _ time.Duration) (tdcrypto.AuthKey, int64, bool, PendingLogin, bool, error) {
+	if id != s.key.ID || s.revoked.Load() {
+		return tdcrypto.AuthKey{}, 0, false, PendingLogin{}, false, nil
+	}
+	return s.key, 7, false, PendingLogin{}, true, nil
+}
+
+func (s *logoutReadAheadAckStore) Touch(context.Context, [8]byte) error { return nil }
+
+type logoutReadAheadFrameConn struct {
+	*heldEOFRegistrationFrameConn
+
+	queuedFrame chan struct{}
+	queuedOnce  sync.Once
+}
+
+func (c *logoutReadAheadFrameConn) Recv(ctx context.Context, b *bin.Buffer) error {
+	err := c.heldEOFRegistrationFrameConn.Recv(ctx, b)
+	if err == nil && c.i == 3 {
+		c.queuedOnce.Do(func() { close(c.queuedFrame) })
+	}
+	return err
+}
+
+func TestReadAheadAckWaitsAcrossLogout(t *testing.T) {
+	t.Parallel()
+
+	key := ackTestKey()
+	store := &logoutReadAheadAckStore{key: key}
+	firstID, logoutID, queuedID := int64(1<<32), int64(2<<32), int64(3<<32)
+	frames := &logoutReadAheadFrameConn{
+		heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
+			authorizationFrame(t, key, 42, firstID, &tg.HelpGetConfigRequest{}),
+			authorizationFrame(t, key, 42, logoutID, &tg.AuthLogOutRequest{}),
+			ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{}),
+		),
+		queuedFrame: make(chan struct{}),
+	}
+	t.Cleanup(frames.releaseEOF)
+
+	logoutStarted := make(chan struct{})
+	releaseLogout := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseLogout) }) }
+	t.Cleanup(release)
+	var queuedHandled atomic.Int32
+	server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+		switch req.MsgID {
+		case logoutID:
+			close(logoutStarted)
+			<-releaseLogout
+			store.revoked.Store(true)
+		case queuedID:
+			queuedHandled.Add(1)
+		}
+		return c.SendResult(req, &tg.BoolTrue{})
+	}), nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	served := make(chan error, 1)
+	go func() {
+		served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil)
+	}()
+	select {
+	case <-logoutStarted:
+	case <-ctx.Done():
+		t.Fatal("logout handler did not start")
+	}
+	select {
+	case <-frames.queuedFrame:
+	case <-ctx.Done():
+		t.Fatal("peer reader did not queue the post-logout frame")
+	}
+	select {
+	case <-time.After(ackDelay + 200*time.Millisecond):
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for a read-ahead ACK")
+	}
+	if hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) {
+		t.Fatalf("post-logout frame %d was acknowledged before logout completed", queuedID)
+	}
+
+	release()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("serveConnWithContexts = %v, want clean revoked-key close", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("serveConnWithContexts did not close after logout revoked the key")
+	}
+	if got := queuedHandled.Load(); got != 0 {
+		t.Fatalf("post-logout handler calls = %d, want 0", got)
+	}
+	if hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) {
+		t.Fatalf("post-logout frame %d was acknowledged after its key was revoked", queuedID)
+	}
+}
+
 type movedRegistrationAckStore struct {
 	key              tdcrypto.AuthKey
 	lookups          atomic.Int32

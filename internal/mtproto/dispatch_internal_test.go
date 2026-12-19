@@ -55,3 +55,31 @@ func TestRequestBodyHasDeclaredLayerThroughGZIPContainers(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestBindsAuthorizationTransitions(t *testing.T) {
+	tests := []struct {
+		name string
+		body bin.Encoder
+	}{
+		{name: "auth.signIn", body: &tg.AuthSignInRequest{}},
+		{name: "auth.logOut", body: &tg.AuthLogOutRequest{}},
+		{name: "account.resetAuthorization", body: &tg.AccountResetAuthorizationRequest{}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			body := encodeDispatchTestBody(t, test.body)
+			if !requestBindsAuthorization(&bin.Buffer{Buf: body}, 0) {
+				t.Fatal("authorization transition was not classified as binding")
+			}
+		})
+	}
+
+	logout := encodeDispatchTestBody(t, &tg.InvokeWithLayerRequest{
+		Layer: 228, Query: &tg.AuthLogOutRequest{},
+	})
+	container := encodeDispatchTestBody(t, dispatchTestContainer(t, logout))
+	wrapped := encodeDispatchTestBody(t, &proto.GZIP{Data: container})
+	if !requestBindsAuthorization(&bin.Buffer{Buf: wrapped}, 0) {
+		t.Fatal("GZIP-wrapped container logout was not classified as binding")
+	}
+}

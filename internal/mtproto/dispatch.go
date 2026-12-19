@@ -409,7 +409,12 @@ func requestBindsAuthorization(body *bin.Buffer, depth int) bool {
 			return false
 		}
 		switch id {
-		case tg.AuthBindTempAuthKeyRequestTypeID, tg.AuthSignUpRequestTypeID, tg.AuthCheckPasswordRequestTypeID:
+		case tg.AuthBindTempAuthKeyRequestTypeID,
+			tg.AuthCheckPasswordRequestTypeID,
+			tg.AuthLogOutRequestTypeID,
+			tg.AuthSignInRequestTypeID,
+			tg.AuthSignUpRequestTypeID,
+			tg.AccountResetAuthorizationRequestTypeID:
 			return true
 		default:
 			return false
