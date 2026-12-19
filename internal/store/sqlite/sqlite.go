@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"math"
 	"net/netip"
 	"net/url"
@@ -287,11 +288,13 @@ func (db *DB) Close() error {
 			}
 			db.lifecycleCond.Wait()
 		}
-		lifecycleErr := db.lifecycleErr
 		db.lifecycleMu.Unlock()
 		if db.writerGroup != nil {
 			db.writerGroup.close()
 		}
+		db.lifecycleMu.Lock()
+		lifecycleErr := db.lifecycleErr
+		db.lifecycleMu.Unlock()
 
 		var readerErr, writerErr error
 		if db.reader != nil {
@@ -422,6 +425,7 @@ func (db *DB) BeginWriteTx(ctx context.Context) (*Tx, error) {
 		}
 		result := &Tx{
 			ctx: ctx, backend: groupedTxBackend{tx: groupTx}, release: db.releaseResource,
+			recordError:                db.recordResourceError,
 			transactionStartedAtMicros: time.Now().UTC().UnixMicro(),
 		}
 		result.contextMu.Lock()
@@ -920,9 +924,7 @@ func (tx *Tx) CommitWithPostCommitHook(ctx context.Context, hook func()) error {
 	tx.contextMu.Lock()
 	if err := tx.ctx.Err(); err != nil {
 		rollbackErr := tx.backend.Rollback()
-		if tx.recordError != nil {
-			tx.recordError(rollbackErr)
-		}
+		tx.recordRollbackError(rollbackErr)
 		tx.contextMu.Unlock()
 		tx.finish(nil)
 		return err
@@ -978,6 +980,7 @@ func (tx *Tx) Rollback() error {
 	}
 	tx.contextMu.Lock()
 	err := tx.backend.Rollback()
+	tx.recordRollbackError(err)
 	tx.contextMu.Unlock()
 	tx.finish(nil)
 	return err
@@ -990,11 +993,32 @@ func (tx *Tx) rollbackFromContext() {
 	tx.contextMu.Lock()
 	err := tx.backend.Rollback()
 	// Record before unlocking because another terminal call can win releaseOnce.
-	if tx.recordError != nil {
-		tx.recordError(err)
-	}
+	tx.recordRollbackError(err)
 	tx.contextMu.Unlock()
 	tx.finish(nil)
+}
+
+func (tx *Tx) recordRollbackError(err error) {
+	if tx.recordError == nil {
+		return
+	}
+	if groupedBackend, grouped := tx.backend.(groupedTxBackend); grouped {
+		if groupedBackend.tx.cleanupErrorRecorded(err) {
+			return
+		}
+	}
+	if _, grouped := tx.backend.(groupedTxBackend); grouped && tx.ctx != nil {
+		// A completed statement can return a child-context error that differs
+		// from the parent transaction's cancellation; it is not rollback failure.
+		if ctxErr := tx.ctx.Err(); ctxErr != nil &&
+			(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && errors.Unwrap(err) == nil {
+			if _, joined := err.(interface{ Unwrap() []error }); !joined {
+				slog.Warn("sqlite: transaction rollback returned a context error", "err", err)
+				return
+			}
+		}
+	}
+	tx.recordError(err)
 }
 
 func (tx *Tx) stopContextCleanup() {

@@ -1076,12 +1076,8 @@ func TestAllocatorInventoryRecordsUnguardedClasses(t *testing.T) {
 	}
 }
 
-// TestAllocatorInventoryDurableNoReuse records the scope of every no-reuse
-// claim and checks the mechanism each rests on: a non-cycling sequence, a
-// counter that is never decremented, or a unique index behind a random draw.
-// Random draws are live-row unique only, so the inventory names them as
-// lifetime exclusion pending acceptance. This test records that limit; it does
-// not close it.
+// TestAllocatorInventoryDurableNoReuse checks the schema mechanisms behind the
+// inventory's no-reuse claims.
 func TestAllocatorInventoryDurableNoReuse(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses PostgreSQL sequence catalog queries through StorePool")
 	t.Parallel()
@@ -1089,12 +1085,24 @@ func TestAllocatorInventoryDurableNoReuse(t *testing.T) {
 	s := open(t)
 	state := readInventoryState(t, ctx, store.StorePool(s))
 	inventory := allocatorInventory()
-
 	for _, seq := range state.sequences {
 		if seq.cycles {
 			t.Errorf("sequence %s cycles: an issued id can come back", seq.name)
 		}
 	}
+	for _, f := range inventory {
+		if noReuseScope(f) == scopeLiveRow && !state.unique[f.name] {
+			t.Errorf("%s has no single-column unique index for its %s draw to lean on", f.name, f.kind)
+		}
+	}
+}
+
+// TestAllocatorInventoryNoReuseScope records the scope of every no-reuse claim.
+// Random draws are live-row unique only, so the inventory names them as
+// lifetime exclusion pending acceptance.
+func TestAllocatorInventoryNoReuseScope(t *testing.T) {
+	t.Parallel()
+	inventory := allocatorInventory()
 
 	byName := make(map[string]allocatorFact, len(inventory))
 	for _, f := range inventory {
@@ -1106,9 +1114,6 @@ func TestAllocatorInventoryDurableNoReuse(t *testing.T) {
 		switch noReuseScope(f) {
 		case scopeLiveRow:
 			pending = append(pending, f.name)
-			if !state.unique[f.name] {
-				t.Errorf("%s has no single-column unique index for its %s draw to lean on", f.name, f.kind)
-			}
 			for _, want := range []string{scopeLiveRow, "pending acceptance"} {
 				if !strings.Contains(f.noReuse, want) {
 					t.Errorf("%s is a %s draw: its no-reuse text must record %q, got %q", f.name, f.kind, want, f.noReuse)

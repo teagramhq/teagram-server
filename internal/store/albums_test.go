@@ -16,25 +16,19 @@ import (
 const albumGrantTTL = 6 * time.Hour
 
 type albumFixture struct {
-	s    *store.Store
-	conn *pgx.Conn
+	s  *store.Store
+	db store.DBTX
 }
 
 func newAlbumFixture(t *testing.T) albumFixture {
 	t.Helper()
-	pgtest.SkipSQLite(t, "uses PostgreSQL raw fixtures for album grants and rows")
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
-	conn, err := pgx.Connect(context.Background(), dsn)
-	if err != nil {
-		t.Fatalf("connect album fixture: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := conn.Close(context.Background()); err != nil {
-			t.Errorf("close album fixture: %v", err)
-		}
-	})
-	return albumFixture{s: s, conn: conn}
+	return albumFixture{s: s, db: store.StoreDBTXForTest(s)}
+}
+
+func (f albumFixture) exec(ctx context.Context, postgresSQL, sqliteSQL string, args ...any) error {
+	return store.StoreExecDialectSQLForTest(ctx, f.s, postgresSQL, sqliteSQL, args...)
 }
 
 // granted stores a file for ownerID and gives it an upload grant, the state
@@ -47,7 +41,7 @@ func (f albumFixture) granted(t *testing.T, ownerID int64, photo bool) store.Fil
 	} else {
 		file = storedFileWithBytes(t, f.s, ownerID)
 	}
-	if _, err := f.conn.Exec(context.Background(),
+	if _, err := f.db.Exec(context.Background(),
 		`INSERT INTO file_upload_grants (file_id, owner_id) VALUES ($1, $2)`, file.ID, ownerID); err != nil {
 		t.Fatalf("grant file %d: %v", file.ID, err)
 	}
@@ -57,7 +51,7 @@ func (f albumFixture) granted(t *testing.T, ownerID int64, photo bool) store.Fil
 func (f albumFixture) grantCount(t *testing.T, ownerID int64) int {
 	t.Helper()
 	var n int
-	if err := f.conn.QueryRow(context.Background(),
+	if err := f.db.QueryRow(context.Background(),
 		`SELECT count(*) FROM file_upload_grants WHERE owner_id = $1`, ownerID).Scan(&n); err != nil {
 		t.Fatalf("count grants: %v", err)
 	}
@@ -67,10 +61,23 @@ func (f albumFixture) grantCount(t *testing.T, ownerID int64) int {
 func (f albumFixture) messageCount(t *testing.T) int {
 	t.Helper()
 	var n int
-	if err := f.conn.QueryRow(context.Background(), `SELECT count(*) FROM messages WHERE grouped_id IS NOT NULL`).Scan(&n); err != nil {
+	if err := f.db.QueryRow(context.Background(), `SELECT count(*) FROM messages WHERE grouped_id IS NOT NULL`).Scan(&n); err != nil {
 		t.Fatalf("count album rows: %v", err)
 	}
 	return n
+}
+
+func TestAlbumFixtureUsesDialectNeutralDatabaseOperations(t *testing.T) {
+	t.Parallel()
+	f := newAlbumFixture(t)
+	owner := mustUser(t, f.s, "+15559185000")
+	f.granted(t, owner.ID, false)
+	if got := f.grantCount(t, owner.ID); got != 1 {
+		t.Fatalf("upload grants = %d, want 1", got)
+	}
+	if got := f.messageCount(t); got != 0 {
+		t.Fatalf("album messages = %d, want 0", got)
+	}
 }
 
 func albumOf(fromID, groupedID int64, randomBase int64, files ...store.File) store.AlbumSend {
@@ -85,6 +92,7 @@ func albumOf(fromID, groupedID int64, randomBase int64, files ...store.File) sto
 }
 
 func TestSendUserAlbumWritesEveryCopyWithOneGroupedID(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -122,6 +130,7 @@ func TestSendUserAlbumWritesEveryCopyWithOneGroupedID(t *testing.T) {
 }
 
 func TestSendUserAlbumOneBadItemConsumesNothing(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -159,13 +168,17 @@ func TestSendUserAlbumOneBadItemConsumesNothing(t *testing.T) {
 }
 
 func TestSendUserAlbumExpiredAndErasedGrantsRefused(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
 	a, b := mustUser(t, f.s, "+15559185021"), mustUser(t, f.s, "+15559185022")
 	files := []store.File{f.granted(t, a.ID, false), f.granted(t, a.ID, false)}
 
-	if _, err := f.conn.Exec(ctx, `UPDATE file_upload_grants SET created_at = now() - interval '7 hours' WHERE file_id = $1`, files[0].ID); err != nil {
+	if err := f.exec(ctx,
+		`UPDATE file_upload_grants SET created_at = now() - interval '7 hours' WHERE file_id = $1`,
+		`UPDATE file_upload_grants SET created_at = sqlite_now_unix_micros() - 25200000000 WHERE file_id = $1`,
+		files[0].ID); err != nil {
 		t.Fatalf("age grant: %v", err)
 	}
 	if _, err := f.s.SendUserAlbum(ctx, b.ID, albumOf(a.ID, 5, 800, files...)); !errors.Is(err, store.ErrMediaInvalid) {
@@ -173,7 +186,7 @@ func TestSendUserAlbumExpiredAndErasedGrantsRefused(t *testing.T) {
 	}
 
 	fresh := f.granted(t, a.ID, false)
-	if _, err := f.conn.Exec(ctx, `DELETE FROM files WHERE id = $1`, files[1].ID); err != nil {
+	if _, err := f.db.Exec(ctx, `DELETE FROM files WHERE id = $1`, files[1].ID); err != nil {
 		t.Fatalf("erase file: %v", err)
 	}
 	if _, err := f.s.SendUserAlbum(ctx, b.ID, albumOf(a.ID, 6, 810, fresh, files[1])); !errors.Is(err, store.ErrMediaInvalid) {
@@ -185,6 +198,7 @@ func TestSendUserAlbumExpiredAndErasedGrantsRefused(t *testing.T) {
 }
 
 func TestSendUserAlbumConcurrentUseSendsOnce(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -217,6 +231,7 @@ func TestSendUserAlbumConcurrentUseSendsOnce(t *testing.T) {
 }
 
 func TestSendUserAlbumResendRules(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -271,6 +286,7 @@ func TestSendUserAlbumResendRules(t *testing.T) {
 }
 
 func TestExpiredRandomIDRetriesDoNotReturnMessageContents(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -281,7 +297,10 @@ func TestExpiredRandomIDRetriesDoNotReturnMessageContents(t *testing.T) {
 	if _, _, _, _, err := f.s.SendMessage(ctx, owner.ID, peer.ID, "expired text", directRandomID, 0, 0); err != nil {
 		t.Fatalf("send direct message: %v", err)
 	}
-	if _, err := f.conn.Exec(ctx, `UPDATE messages SET expires_at = statement_timestamp() - interval '1 second' WHERE owner_id = $1 AND random_id = $2`, owner.ID, directRandomID); err != nil {
+	if err := f.exec(ctx,
+		`UPDATE messages SET expires_at = statement_timestamp() - interval '1 second' WHERE owner_id = $1 AND random_id = $2`,
+		`UPDATE messages SET expires_at = sqlite_now_unix_micros() - 1000000 WHERE owner_id = $1 AND random_id = $2`,
+		owner.ID, directRandomID); err != nil {
 		t.Fatalf("expire direct message: %v", err)
 	}
 	message, found, err := f.s.MessageByRandomID(ctx, owner.ID, directRandomID)
@@ -297,7 +316,10 @@ func TestExpiredRandomIDRetriesDoNotReturnMessageContents(t *testing.T) {
 	if _, _, _, err = f.s.PostChannelMessageAs(ctx, channel.ID, owner.ID, "expired channel text", channelTextRandomID, nil, 0); err != nil {
 		t.Fatalf("post channel text: %v", err)
 	}
-	if _, err = f.conn.Exec(ctx, `UPDATE channel_messages SET expires_at = statement_timestamp() - interval '1 second' WHERE channel_id = $1 AND random_id = $2`, channel.ID, channelTextRandomID); err != nil {
+	if err = f.exec(ctx,
+		`UPDATE channel_messages SET expires_at = statement_timestamp() - interval '1 second' WHERE channel_id = $1 AND random_id = $2`,
+		`UPDATE channel_messages SET expires_at = sqlite_now_unix_micros() - 1000000 WHERE channel_id = $1 AND random_id = $2`,
+		channel.ID, channelTextRandomID); err != nil {
 		t.Fatalf("expire channel text: %v", err)
 	}
 	channelMessage, _, duplicate, err := f.s.ChannelTextMessageRetryAs(ctx, channel.ID, owner.ID, channelTextRandomID)
@@ -313,8 +335,13 @@ func TestExpiredRandomIDRetriesDoNotReturnMessageContents(t *testing.T) {
 	if _, err = f.s.SendUserAlbum(ctx, peer.ID, albumOf(owner.ID, 151, userAlbumRandomID, userAlbumFiles...)); err != nil {
 		t.Fatalf("send user album: %v", err)
 	}
-	if _, err = f.conn.Exec(ctx, `UPDATE messages SET expires_at = statement_timestamp() - interval '1 second' WHERE owner_id = $1 AND random_id = ANY($2)`, owner.ID, []int64{userAlbumRandomID, userAlbumRandomID + 1}); err != nil {
-		t.Fatalf("expire user album: %v", err)
+	for _, randomID := range []int64{userAlbumRandomID, userAlbumRandomID + 1} {
+		if err = f.exec(ctx,
+			`UPDATE messages SET expires_at = statement_timestamp() - interval '1 second' WHERE owner_id = $1 AND random_id = $2`,
+			`UPDATE messages SET expires_at = sqlite_now_unix_micros() - 1000000 WHERE owner_id = $1 AND random_id = $2`,
+			owner.ID, randomID); err != nil {
+			t.Fatalf("expire user album: %v", err)
+		}
 	}
 	userAlbum, err := f.s.UserAlbumRetry(ctx, owner.ID, store.PeerTypeUser, peer.ID, []int64{userAlbumRandomID, userAlbumRandomID + 1})
 	if err == nil || userAlbum.Duplicate || len(userAlbum.Messages) != 0 {
@@ -330,8 +357,13 @@ func TestExpiredRandomIDRetriesDoNotReturnMessageContents(t *testing.T) {
 	if _, err = f.s.PostChannelAlbumAs(ctx, channel.ID, 0, albumOf(owner.ID, 152, channelAlbumRandomID, channelAlbumFiles...)); err != nil {
 		t.Fatalf("post channel album: %v", err)
 	}
-	if _, err = f.conn.Exec(ctx, `UPDATE channel_messages SET expires_at = statement_timestamp() - interval '1 second' WHERE channel_id = $1 AND random_id = ANY($2)`, channel.ID, []int64{channelAlbumRandomID, channelAlbumRandomID + 1}); err != nil {
-		t.Fatalf("expire channel album: %v", err)
+	for _, randomID := range []int64{channelAlbumRandomID, channelAlbumRandomID + 1} {
+		if err = f.exec(ctx,
+			`UPDATE channel_messages SET expires_at = statement_timestamp() - interval '1 second' WHERE channel_id = $1 AND random_id = $2`,
+			`UPDATE channel_messages SET expires_at = sqlite_now_unix_micros() - 1000000 WHERE channel_id = $1 AND random_id = $2`,
+			channel.ID, randomID); err != nil {
+			t.Fatalf("expire channel album: %v", err)
+		}
 	}
 	channelAlbum, err := f.s.ChannelAlbumRetryAs(ctx, channel.ID, owner.ID, []int64{channelAlbumRandomID, channelAlbumRandomID + 1})
 	if err == nil || channelAlbum.Duplicate || len(channelAlbum.Messages) != 0 {
@@ -344,6 +376,7 @@ func TestExpiredRandomIDRetriesDoNotReturnMessageContents(t *testing.T) {
 }
 
 func TestSendChatAlbumFansOutAndChecksEveryItemsRights(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -374,7 +407,7 @@ func TestSendChatAlbumFansOutAndChecksEveryItemsRights(t *testing.T) {
 		t.Fatalf("result = %+v, want 2 items to 3 owners", res)
 	}
 	var copies, fanouts int
-	if err = f.conn.QueryRow(ctx,
+	if err = f.db.QueryRow(ctx,
 		`SELECT count(*), count(DISTINCT fanout_id) FROM messages WHERE peer_type = 2 AND peer_id = $1 AND grouped_id = 22`,
 		chat.ID).Scan(&copies, &fanouts); err != nil {
 		t.Fatalf("count chat album rows: %v", err)
@@ -385,6 +418,7 @@ func TestSendChatAlbumFansOutAndChecksEveryItemsRights(t *testing.T) {
 }
 
 func TestPostChannelAlbumSharesGroupedIDAndReplays(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -415,6 +449,7 @@ func TestPostChannelAlbumSharesGroupedIDAndReplays(t *testing.T) {
 }
 
 func TestPostChannelAlbumReplyRespectsHistoryFloor(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -428,7 +463,7 @@ func TestPostChannelAlbumReplyRespectsHistoryFloor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post hidden target: %v", err)
 	}
-	if _, err = f.conn.Exec(ctx, `UPDATE channels SET pre_history_hidden = true WHERE id = $1`, channel.ID); err != nil {
+	if _, err = f.db.Exec(ctx, `UPDATE channels SET pre_history_hidden = true WHERE id = $1`, channel.ID); err != nil {
 		t.Fatalf("hide channel history: %v", err)
 	}
 	invite, err := f.s.CreateChannelInvite(ctx, channel.ID, creator.ID)
@@ -470,6 +505,7 @@ func TestPostChannelAlbumReplyRespectsHistoryFloor(t *testing.T) {
 // channel paths take no shared owner lock, so only the grant lock order keeps
 // them from deadlocking; the loser must answer ErrMediaInvalid.
 func TestPostChannelAlbumReversedGrantOrderAcrossChannels(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -513,22 +549,24 @@ func TestPostChannelAlbumReversedGrantOrderAcrossChannels(t *testing.T) {
 // the higher one first must wait on the lower grant before it locks the
 // higher one, so two albums can never each hold one and wait for the other.
 func TestAlbumGrantsLockInAscendingFileOrder(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row-lock ordering for album grants")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
+	pool := store.StorePool(f.s)
 	owner := mustUser(t, f.s, "+15559185081")
 	channel := mustChannel(t, f.s, owner.ID, "ordered")
 	low, high := f.granted(t, owner.ID, true), f.granted(t, owner.ID, true)
 	// Re-insert the lower grant so it sits after the higher one in the heap: a
 	// scan in physical order then meets the higher grant first.
-	if _, err := f.conn.Exec(ctx, `DELETE FROM file_upload_grants WHERE file_id = $1`, low.ID); err != nil {
+	if _, err := pool.Exec(ctx, `DELETE FROM file_upload_grants WHERE file_id = $1`, low.ID); err != nil {
 		t.Fatalf("drop lower grant: %v", err)
 	}
-	if _, err := f.conn.Exec(ctx, `INSERT INTO file_upload_grants (file_id, owner_id) VALUES ($1, $2)`, low.ID, owner.ID); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO file_upload_grants (file_id, owner_id) VALUES ($1, $2)`, low.ID, owner.ID); err != nil {
 		t.Fatalf("re-grant lower file: %v", err)
 	}
 
-	holder, err := f.conn.Begin(ctx)
+	holder, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin holder: %v", err)
 	}
@@ -545,7 +583,7 @@ func TestAlbumGrantsLockInAscendingFileOrder(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		var waiting int
-		if err = f.conn.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE NOT granted`).Scan(&waiting); err != nil {
+		if err = pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE NOT granted`).Scan(&waiting); err != nil {
 			t.Fatalf("read lock waits: %v", err)
 		}
 		if waiting > 0 {
@@ -557,7 +595,7 @@ func TestAlbumGrantsLockInAscendingFileOrder(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	probe, err := pgx.Connect(ctx, f.conn.Config().ConnString())
+	probe, err := pgx.Connect(ctx, pool.Config().ConnString())
 	if err != nil {
 		t.Fatalf("connect probe: %v", err)
 	}

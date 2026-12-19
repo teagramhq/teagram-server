@@ -727,6 +727,20 @@ func StorePool(s *Store) *pgxpool.Pool {
 	return postgres.pool
 }
 
+// StoreDBTXForTest returns dialect-neutral database operations for tests that
+// seed or inspect raw fixture rows.
+func StoreDBTXForTest(s *Store) DBTX { return s.pool }
+
+// StoreExecDialectSQLForTest executes the SQL variant for the store's dialect.
+func StoreExecDialectSQLForTest(ctx context.Context, s *Store, postgresSQL, sqliteSQL string, args ...any) error {
+	query := postgresSQL
+	if _, ok := s.pool.(*sqlitePool); ok {
+		query = sqliteSQL
+	}
+	_, err := s.pool.Exec(ctx, query, args...)
+	return err
+}
+
 // BeginForTest opens a transaction on whichever dialect the Store runs, the
 // way production code does, for tests that run on both PostgreSQL and SQLite.
 func BeginForTest(ctx context.Context, s *Store) (Tx, error) {
@@ -755,8 +769,6 @@ func SQLiteTransactionStartedAtForTest(tx Tx) (time.Time, bool) {
 func QueriesForTest(s *Store) Querier { return s.q }
 
 func QueriesForTxForTest(s *Store, tx Tx) Querier { return s.queriesForDBTX(tx) }
-
-func StoreDBTXForTest(s *Store) DBTX { return s.pool }
 
 func StoreIsSQLiteForTest(s *Store) bool { return s.isSQLite() }
 
