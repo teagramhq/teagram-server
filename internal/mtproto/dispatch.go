@@ -317,6 +317,67 @@ func declaredLayerFromBody(body *bin.Buffer) (int, bool) {
 	return declaredLayer, hasLayer
 }
 
+func bodyHasDeclaredLayer(body *bin.Buffer, depth int) bool {
+	if body == nil || depth >= 4 {
+		return false
+	}
+	b := &bin.Buffer{Buf: body.Buf}
+	id, err := b.PeekID()
+	if err != nil {
+		return false
+	}
+	switch id {
+	case proto.GZIPTypeID:
+		var packed proto.GZIP
+		if err := packed.Decode(b); err != nil {
+			return false
+		}
+		_, hasLayer := declaredLayerFromBody(&bin.Buffer{Buf: packed.Data})
+		return hasLayer
+	case proto.MessageContainerTypeID:
+		var container proto.MessageContainer
+		if err := container.Decode(b); err != nil {
+			return false
+		}
+		for _, message := range container.Messages {
+			if bodyHasDeclaredLayer(&bin.Buffer{Buf: message.Body}, depth+1) {
+				return true
+			}
+		}
+		return false
+	default:
+		_, hasLayer := declaredLayerFromBody(b)
+		return hasLayer
+	}
+}
+
+func requestBodyHasDeclaredLayer(req *Request) bool {
+	if req == nil {
+		return false
+	}
+	body := req.BodyBuffer()
+	if body == nil {
+		return false
+	}
+	b := &bin.Buffer{Buf: body.Buf}
+	id, err := b.PeekID()
+	if err != nil {
+		return false
+	}
+	if id != proto.GZIPTypeID {
+		return bodyHasDeclaredLayer(body, 0)
+	}
+	if req.gzipBody == nil {
+		var packed proto.GZIP
+		if err := packed.Decode(b); err != nil {
+			return false
+		}
+		req.gzipBody = &bin.Buffer{Buf: packed.Data}
+	}
+	_, hasLayer := declaredLayerFromBody(req.gzipBody)
+	return hasLayer
+}
+
 func requestBindsAuthorization(body *bin.Buffer, depth int) bool {
 	if body == nil || depth >= 4 {
 		return false

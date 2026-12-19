@@ -17,6 +17,7 @@ import (
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/exchange"
 	"github.com/gotd/td/mt"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 )
 
@@ -324,93 +325,193 @@ func TestSignedInSocketRegistersBeforeRequestDispatch(t *testing.T) {
 func TestQueuedPushUsesFirstDeclaredLayerBeforeSessionRelease(t *testing.T) {
 	t.Parallel()
 
-	key := authorizationRebindTestKey()
-	store := &delayedRegistrationKeyStore{
-		key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
+	var layerBody bin.Buffer
+	if err := (&tg.InvokeWithLayerRequest{Layer: 230, Query: &tg.HelpGetConfigRequest{}}).Encode(&layerBody); err != nil {
+		t.Fatal(err)
 	}
-	close(store.releaseRead)
-	frame := authorizationFrame(t, key, 42, 1<<32, &tg.InvokeWithLayerRequest{
-		Layer: 230, Query: &tg.HelpGetConfigRequest{},
-	})
-	conn := newRegistrationTestFrameConn(frame)
-	server := New(exchange.PrivateKey{}, 2, store, nil, nil)
-	pushDone := make(chan error, 1)
-	update := &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateNewMessage{
-		Message: &tg.Message{
-			ID:      5,
-			PeerID:  &tg.PeerUser{UserID: 8},
-			Message: "reply",
-			ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 3},
+	tests := []struct {
+		name             string
+		body             bin.Encoder
+		blockBeforeLayer bool
+	}{
+		{name: "direct", body: &tg.InvokeWithLayerRequest{Layer: 230, Query: &tg.HelpGetConfigRequest{}}},
+		{name: "gzip", body: &proto.GZIP{Data: layerBody.Copy()}},
+		{
+			name:             "container",
+			blockBeforeLayer: true,
+			body: func() bin.Encoder {
+				var priorRequest bin.Buffer
+				if err := (&tg.HelpGetConfigRequest{}).Encode(&priorRequest); err != nil {
+					t.Fatal(err)
+				}
+				return &proto.MessageContainer{Messages: []proto.Message{
+					{ID: 2 << 32, SeqNo: 1, Bytes: priorRequest.Len(), Body: priorRequest.Copy()},
+					{ID: 3 << 32, SeqNo: 3, Bytes: layerBody.Len(), Body: layerBody.Copy()},
+				}}
+			}(),
 		},
-		Pts: 1, PtsCount: 1,
-	}}, Date: 1, Seq: 1}
-	server.OnStatusChange(func(ctx context.Context, userID int64, online bool) {
-		if userID != 7 || !online {
-			return
-		}
-		conns := server.Registry().Conns(userID)
-		if len(conns) != 1 {
-			pushDone <- errors.New("online callback did not find the admitted socket")
-			return
-		}
-		go func() {
-			pushed, err := conns[0].PushTo(ctx, userID, update, 0)
-			if err == nil && !pushed {
-				err = errors.New("queued layer compatibility push was not written")
-			}
-			pushDone <- err
-		}()
-		deadline := time.NewTimer(5 * time.Second)
-		defer deadline.Stop()
-		for conns[0].pushState.Load()&pushAdmissionCount == 0 {
-			select {
-			case <-deadline.C:
-				pushDone <- errors.New("push did not queue behind session-created")
-				return
-			default:
-				runtime.Gosched()
-			}
-		}
-	})
-	unpack := UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
-		return c.SendResult(req, &tg.BoolTrue{})
-	}))
-	server.handler = HandlerFunc(func(c *Conn, req *Request) error {
-		select {
-		case err := <-pushDone:
-			if err != nil {
-				return err
-			}
-		case <-req.Ctx.Done():
-			return req.Ctx.Err()
-		}
-		return unpack.OnMessage(c, req)
-	})
-	server.clock = &advancingAuthorizationClock{nanos: atomic.Int64{}}
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := server.serveConn(ctx, conn, netip.MustParseAddr("203.0.113.7"), nil); !errors.Is(err, io.EOF) {
-		t.Fatalf("serveConn = %v, want scripted EOF", err)
+			key := authorizationRebindTestKey()
+			store := &delayedRegistrationKeyStore{
+				key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
+			}
+			close(store.releaseRead)
+			frame := authorizationFrame(t, key, 42, 4<<32, test.body)
+			conn := newRegistrationTestFrameConn(frame)
+			server := New(exchange.PrivateKey{}, 2, store, nil, nil)
+			pushDone := make(chan error, 1)
+			firstEntered := make(chan struct{})
+			releaseFirst := make(chan struct{})
+			var releaseFirstOnce sync.Once
+			releaseFirstFrame := func() { releaseFirstOnce.Do(func() { close(releaseFirst) }) }
+			t.Cleanup(releaseFirstFrame)
+			update := &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateNewMessage{
+				Message: &tg.Message{
+					ID:      5,
+					PeerID:  &tg.PeerUser{UserID: 8},
+					Message: "reply",
+					ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 3},
+				},
+				Pts: 1, PtsCount: 1,
+			}}, Date: 1, Seq: 1}
+			server.OnStatusChange(func(ctx context.Context, userID int64, online bool) {
+				if userID != 7 || !online {
+					return
+				}
+				conns := server.Registry().Conns(userID)
+				if len(conns) != 1 {
+					pushDone <- errors.New("online callback did not find the admitted socket")
+					return
+				}
+				go func() {
+					pushed, err := conns[0].PushTo(ctx, userID, update, 0)
+					if err == nil && !pushed {
+						err = errors.New("queued layer compatibility push was not written")
+					}
+					pushDone <- err
+				}()
+				deadline := time.NewTimer(5 * time.Second)
+				defer deadline.Stop()
+				for conns[0].pushState.Load()&pushAdmissionCount == 0 {
+					select {
+					case <-deadline.C:
+						pushDone <- errors.New("push did not queue behind session-created")
+						return
+					default:
+						runtime.Gosched()
+					}
+				}
+			})
+			unpack := UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+				return c.SendResult(req, &tg.BoolTrue{})
+			}))
+			server.handler = HandlerFunc(func(c *Conn, req *Request) error {
+				if test.blockBeforeLayer && req.MsgID == 2<<32 {
+					close(firstEntered)
+					select {
+					case <-releaseFirst:
+					case <-req.Ctx.Done():
+						return req.Ctx.Err()
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}
+				select {
+				case err := <-pushDone:
+					if err != nil {
+						return err
+					}
+				case <-req.Ctx.Done():
+					return req.Ctx.Err()
+				}
+				return unpack.OnMessage(c, req)
+			})
+			server.clock = &advancingAuthorizationClock{nanos: atomic.Int64{}}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			served := make(chan error, 1)
+			go func() {
+				served <- server.serveConn(ctx, conn, netip.MustParseAddr("203.0.113.7"), nil)
+			}()
+			if test.blockBeforeLayer {
+				select {
+				case <-firstEntered:
+				case <-ctx.Done():
+					t.Fatal("container did not reach the request before InvokeWithLayer")
+				}
+				select {
+				case err := <-pushDone:
+					t.Fatalf("queued push completed before the container's InvokeWithLayer was accepted: %v", err)
+				case <-time.After(ackDelay):
+				}
+				releaseFirstFrame()
+			}
+			select {
+			case err := <-served:
+				if !errors.Is(err, io.EOF) {
+					t.Fatalf("serveConn = %v, want scripted EOF", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("serveConn did not finish")
+			}
+			bodies := conn.sentBodies(t, key)
+			var pushedBody []byte
+			for _, body := range bodies {
+				if len(body) >= 4 && binary.LittleEndian.Uint32(body[:4]) == tg.UpdatesTypeID {
+					pushedBody = body
+					break
+				}
+			}
+			if pushedBody == nil {
+				t.Fatalf("no pushed updates in server bodies: %x", bodies)
+			}
+			legacyReplyHeader := []byte{0x66, 0xdd, 0x97, 0x1b}
+			currentReplyHeader := []byte{0x75, 0xab, 0xb5, 0xdd}
+			if !bytes.Contains(pushedBody, legacyReplyHeader) {
+				t.Fatalf("layer 230 push lacks the legacy reply header: %x", pushedBody)
+			}
+			if bytes.Contains(pushedBody, currentReplyHeader) {
+				t.Fatalf("layer 230 push contains the current reply header: %x", pushedBody)
+			}
+		})
 	}
-	bodies := conn.sentBodies(t, key)
-	var pushedBody []byte
-	for _, body := range bodies {
-		if len(body) >= 4 && binary.LittleEndian.Uint32(body[:4]) == tg.UpdatesTypeID {
-			pushedBody = body
-			break
-		}
+}
+
+func TestRequestBodyHasDeclaredLayerThroughGZIPAndContainer(t *testing.T) {
+	t.Parallel()
+
+	var layerBody bin.Buffer
+	if err := (&tg.InvokeWithLayerRequest{Layer: 230, Query: &tg.HelpGetConfigRequest{}}).Encode(&layerBody); err != nil {
+		t.Fatal(err)
 	}
-	if pushedBody == nil {
-		t.Fatalf("no pushed updates in server bodies: %x", bodies)
+	tests := []struct {
+		name string
+		body bin.Encoder
+	}{
+		{name: "direct", body: &tg.InvokeWithLayerRequest{Layer: 230, Query: &tg.HelpGetConfigRequest{}}},
+		{name: "gzip", body: &proto.GZIP{Data: layerBody.Copy()}},
+		{name: "container", body: &proto.MessageContainer{Messages: []proto.Message{{
+			ID: 2 << 32, SeqNo: 1, Bytes: layerBody.Len(), Body: layerBody.Copy(),
+		}}}},
+		{name: "ordinary", body: &tg.HelpGetConfigRequest{}},
 	}
-	legacyReplyHeader := []byte{0x66, 0xdd, 0x97, 0x1b}
-	currentReplyHeader := []byte{0x75, 0xab, 0xb5, 0xdd}
-	if !bytes.Contains(pushedBody, legacyReplyHeader) {
-		t.Fatalf("layer 230 push lacks the legacy reply header: %x", pushedBody)
-	}
-	if bytes.Contains(pushedBody, currentReplyHeader) {
-		t.Fatalf("layer 230 push contains the current reply header: %x", pushedBody)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var body bin.Buffer
+			if err := test.body.Encode(&body); err != nil {
+				t.Fatal(err)
+			}
+			req := &Request{Buf: &bin.Buffer{Buf: body.Copy()}}
+			got := requestBodyHasDeclaredLayer(req)
+			want := test.name != "ordinary"
+			if got != want {
+				t.Fatalf("bodyHasDeclaredLayer = %t, want %t", got, want)
+			}
+		})
 	}
 }
 

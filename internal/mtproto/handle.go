@@ -373,7 +373,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		Buf:                   b,
 		Ctx:                   ctx,
 	}
-	if _, hasLayer := declaredLayerFromBody(req.Buf); hasLayer {
+	if requestBodyHasDeclaredLayer(req) {
 		req.sessionCreatedBarrier = sessionCreatedBarrier
 	} else if completeErr := c.completeSessionCreated(sessionCreatedBarrier, nil); completeErr != nil {
 		return markRequestFailureCause(requestFailureSessionCreated, completeErr)
@@ -386,6 +386,9 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		handler = s.handler
 	}
 	if scheduled, err := s.dispatchConcurrentRPC(c, req, handler); scheduled {
+		if completeErr := req.completeSessionCreatedBarrier(c, err); completeErr != nil {
+			err = errors.Join(err, completeErr)
+		}
 		return err
 	}
 	return s.handleWithHandler(c, req, handler)
@@ -605,8 +608,15 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				admission:             admission,
 				ackQueued:             true,
 			}
+			if req.sessionCreatedBarrier != nil && requestBodyHasDeclaredLayer(child) {
+				child.sessionCreatedBarrier = req.sessionCreatedBarrier
+				req.sessionCreatedBarrier = nil
+			}
 			if scheduled, err := s.dispatchConcurrentRPC(c, child, handler); scheduled {
 				if err != nil {
+					if completeErr := child.completeSessionCreatedBarrier(c, err); completeErr != nil {
+						err = errors.Join(err, completeErr)
+					}
 					return err
 				}
 				continue
