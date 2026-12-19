@@ -88,8 +88,8 @@ func TestExchangeRejectsOuterReqDHParamsWithAuthKeyNotFound(t *testing.T) {
 			protocolErrors, err := exchangeTestRunPersistedHandshake(
 				t, server, privateKey, exchangeTestRewriteOuterReqDH(name),
 			)
-			if !errors.Is(err, errKeyExchangeRejected) {
-				t.Fatalf("server key exchange result = %v, want rejected", err)
+			if err != nil {
+				t.Fatalf("server key exchange: %v", err)
 			}
 			if len(protocolErrors) != 1 || protocolErrors[0] != -codec.CodeAuthKeyNotFound {
 				t.Fatalf("server protocol errors = %v, want one -404", protocolErrors)
@@ -238,8 +238,8 @@ func TestExchangeRejectsMismatchedInnerDataWithAuthKeyNotFound(t *testing.T) {
 					t, server, privateKey,
 					exchangeTestRewriteInnerData(rsaKey, kind, field),
 				)
-				if !errors.Is(err, errKeyExchangeRejected) {
-					t.Fatalf("server key exchange result = %v, want rejected", err)
+				if err != nil {
+					t.Fatalf("server key exchange: %v", err)
 				}
 				if len(protocolErrors) != 1 || protocolErrors[0] != -codec.CodeAuthKeyNotFound {
 					t.Fatalf("server protocol errors = %v, want one -404", protocolErrors)

@@ -2241,7 +2241,11 @@ func (s *Server) touch(ctx context.Context, id [8]byte, clientAddr netip.Addr, e
 // client as a protocol error and ends the connection.
 func (s *Server) runExchange(ctx context.Context, tconn transport.Conn, first *bin.Buffer, clientAddr netip.Addr) error {
 	var attempts int
-	return s.runExchangeWithCloseDiagnostics(ctx, tconn, first, clientAddr, nil, &attempts, store.RateLimitListenerTailnet)
+	err := s.runExchangeWithCloseDiagnostics(ctx, tconn, first, clientAddr, nil, &attempts, store.RateLimitListenerTailnet)
+	if errors.Is(err, errKeyExchangeRejected) {
+		return nil
+	}
+	return err
 }
 
 func (s *Server) runExchangeWithCloseDiagnostics(

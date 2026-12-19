@@ -585,8 +585,8 @@ func TestTemporaryExchangeRejectsNonPositiveLifetimeWithoutPersistence(t *testin
 			if clientResult.err == nil {
 				t.Fatal("temporary key exchange succeeded with a non-positive lifetime")
 			}
-			if err := <-serverDone; !errors.Is(err, errKeyExchangeRejected) {
-				t.Fatalf("server exchange result = %v, want rejected", err)
+			if err := <-serverDone; err != nil {
+				t.Fatalf("server exchange: %v", err)
 			}
 			keys.mu.Lock()
 			defer keys.mu.Unlock()
