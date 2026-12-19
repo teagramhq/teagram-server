@@ -227,13 +227,24 @@ func (s *Store) UserByID(ctx context.Context, id int64) (User, bool, error) {
 }
 
 // TouchAccountActivity records authenticated account activity when the stored
-// value is more than one hour old. The database clock and conditional update
-// keep the timestamp server-owned and limit writes across concurrent sessions.
-func (s *Store) TouchAccountActivity(ctx context.Context, userID int64) error {
-	if err := s.q.TouchAccountActivity(ctx, userID); err != nil {
-		return fmt.Errorf("touch account activity: %w", err)
+// value is more than one hour old and returns when another check may be needed.
+func (s *Store) TouchAccountActivity(ctx context.Context, userID int64) (time.Time, error) {
+	checkedAt := time.Now()
+	activity, err := s.q.AccountActivityClock(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return checkedAt.Add(time.Hour), nil
 	}
-	return nil
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read account activity clock: %w", err)
+	}
+	age := time.Duration(activity.DatabaseNow-activity.LastActivityAt) * time.Microsecond
+	if age <= time.Hour {
+		return checkedAt.Add(time.Hour - age), nil
+	}
+	if err := s.q.TouchAccountActivity(ctx, userID); err != nil {
+		return time.Time{}, fmt.Errorf("touch account activity: %w", err)
+	}
+	return checkedAt.Add(time.Hour), nil
 }
 
 // UsersByID returns every user in ids in one query, keyed by id. Absent ids

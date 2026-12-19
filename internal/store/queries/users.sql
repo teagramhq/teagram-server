@@ -10,6 +10,12 @@ SET last_activity_at = now()
 WHERE id = sqlc.arg(user_id)::bigint
   AND last_activity_at < now() - INTERVAL '1 hour';
 
+-- name: AccountActivityClock :one
+SELECT (extract(EPOCH FROM last_activity_at) * 1000000)::bigint AS last_activity_at,
+       (extract(EPOCH FROM now()) * 1000000)::bigint AS database_now
+FROM users
+WHERE id = sqlc.arg(user_id)::bigint;
+
 -- name: CreateUsernameUser :one
 INSERT INTO users (phone, login_mode, first_name, last_name)
 VALUES (NULL, 'username', $1, $2)

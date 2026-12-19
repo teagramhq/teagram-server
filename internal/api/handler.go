@@ -242,7 +242,10 @@ type authenticatedActivityHandler struct {
 
 func (h *authenticatedActivityHandler) OnMessage(c *mtproto.Conn, req *mtproto.Request) error {
 	if userID := req.AuthenticatedAccountID(); userID > 0 && h.store != nil {
-		if err := h.store.TouchAccountActivity(req.Ctx, userID); err != nil {
+		err := c.EnsureAccountActivity(req.Ctx, userID, time.Now, func() (time.Time, error) {
+			return h.store.TouchAccountActivity(req.Ctx, userID)
+		})
+		if err != nil {
 			return fmt.Errorf("record authenticated account activity for user %d: %w", userID, err)
 		}
 	}

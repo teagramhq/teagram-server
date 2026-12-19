@@ -76,8 +76,12 @@ func assertAccountActivityBump(t *testing.T, ctx context.Context, s *Store, user
 		t.Fatalf("read stale account activity: %v", err)
 	}
 
-	if err := s.TouchAccountActivity(ctx, userID); err != nil {
+	staleCheckAt, err := s.TouchAccountActivity(ctx, userID)
+	if err != nil {
 		t.Fatalf("touch stale account activity: %v", err)
+	}
+	if remaining := time.Until(staleCheckAt); remaining < 59*time.Minute || remaining > time.Hour {
+		t.Fatalf("next stale activity check in %s, want about one hour", remaining)
 	}
 	_, bumpedActivity, databaseNow, err := accountActivityValues(ctx, s, userID, sqlite)
 	if err != nil {
@@ -90,8 +94,12 @@ func assertAccountActivityBump(t *testing.T, ctx context.Context, s *Store, user
 		t.Fatalf("bumped account activity is %d microseconds from database time, want within one second", delta)
 	}
 
-	if err := s.TouchAccountActivity(ctx, userID); err != nil {
+	recentCheckAt, err := s.TouchAccountActivity(ctx, userID)
+	if err != nil {
 		t.Fatalf("touch recent account activity: %v", err)
+	}
+	if remaining := time.Until(recentCheckAt); remaining < 59*time.Minute || remaining > time.Hour {
+		t.Fatalf("next recent activity check in %s, want nearly one hour", remaining)
 	}
 	_, unchangedActivity, _, err := accountActivityValues(ctx, s, userID, sqlite)
 	if err != nil {

@@ -11,6 +11,25 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const accountActivityClock = `-- name: AccountActivityClock :one
+SELECT (extract(EPOCH FROM last_activity_at) * 1000000)::bigint AS last_activity_at,
+       (extract(EPOCH FROM now()) * 1000000)::bigint AS database_now
+FROM users
+WHERE id = $1::bigint
+`
+
+type AccountActivityClockRow struct {
+	LastActivityAt int64
+	DatabaseNow    int64
+}
+
+func (q *Queries) AccountActivityClock(ctx context.Context, userID int64) (AccountActivityClockRow, error) {
+	row := q.db.QueryRow(ctx, accountActivityClock, userID)
+	var i AccountActivityClockRow
+	err := row.Scan(&i.LastActivityAt, &i.DatabaseNow)
+	return i, err
+}
+
 const channelHistoryUsersForViewer = `-- name: ChannelHistoryUsersForViewer :many
 WITH candidate_ids AS MATERIALIZED (
     SELECT candidate.id, candidate.ordinality

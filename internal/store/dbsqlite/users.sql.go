@@ -11,6 +11,25 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const accountActivityClock = `-- name: AccountActivityClock :one
+SELECT last_activity_at,
+       sqlite_now_unix_micros() AS database_now
+FROM users
+WHERE id = ?1;
+`
+
+type AccountActivityClockRow struct {
+	LastActivityAt int64
+	DatabaseNow    int64
+}
+
+func (q *Queries) AccountActivityClock(ctx context.Context, userID int64) (AccountActivityClockRow, error) {
+	row := q.db.QueryRowContext(ctx, accountActivityClock, userID)
+	var i AccountActivityClockRow
+	err := row.Scan(&i.LastActivityAt, &i.DatabaseNow)
+	return i, err
+}
+
 const createUsernameUser = `-- name: CreateUsernameUser :one
 INSERT INTO users (phone, login_mode, first_name, last_name)
 VALUES (NULL, 'username', ?1, ?2)
