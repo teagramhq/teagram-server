@@ -2888,10 +2888,12 @@ func (q *Queries) UpdateChannelParticipantRole(ctx context.Context, arg UpdateCh
 	return result.RowsAffected()
 }
 
-const updateChannelPostMarker = `-- name: UpdateChannelPostMarker :execrows
+const updateChannelPostMarker = `
+-- name: UpdateChannelPostMarker :execrows
 UPDATE channel_participants
 SET last_post_at = sqlite_now_unix_micros()
-WHERE channel_id = ?1 AND user_id = ?2;
+WHERE channel_id = ?1
+  AND user_id = ?2;
 `
 
 type UpdateChannelPostMarkerParams struct {

@@ -288,6 +288,301 @@ func (q *Queries) ExpiredMessageRandomIDs(ctx context.Context, arg ExpiredMessag
 	return items, nil
 }
 
+const insertAlbumMessages = `-- name: InsertAlbumMessages :exec
+WITH args AS MATERIALIZED (
+    SELECT CAST(?1 AS TEXT) AS rows,
+           ?2 AS local_ids,
+           ?3 AS peer_type,
+           ?4 AS peer_ids,
+           ?5 AS from_id,
+           ?6 AS texts,
+           ?7 AS outs,
+           ?8 AS random_ids,
+           ?9 AS peer_local_ids,
+           ?10 AS fanout_ids,
+           ?11 AS file_ids,
+           ?12 AS grouped_id,
+           ?13 AS entities,
+           sqlite_now_unix_micros() AS date
+)
+INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id, date,
+                      fanout_id, file_id, grouped_id, entities)
+SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER),
+       args.peer_type,
+       CAST(json_extract(batch_rows.value, '$[2]') AS INTEGER),
+       args.from_id,
+       json_extract(batch_rows.value, '$[3]'),
+       CAST(json_extract(batch_rows.value, '$[4]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[5]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[6]') AS INTEGER),
+       args.date,
+       CAST(json_extract(batch_rows.value, '$[7]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[8]') AS INTEGER),
+       args.grouped_id,
+       NULLIF(json_extract(batch_rows.value, '$[9]'), '')
+FROM args, json_each(args.rows) AS batch_rows;
+`
+
+type InsertAlbumMessagesParams struct {
+	OwnerIds     []int64
+	LocalIds     []int64
+	PeerType     int16
+	PeerIds      []int64
+	FromID       int64
+	Texts        []string
+	Outs         []bool
+	RandomIds    []int64
+	PeerLocalIds []int64
+	FanoutIds    []int64
+	FileIds      []int64
+	GroupedID    int64
+	Entities     []string
+}
+
+// InsertAlbumMessages writes every owner copy of every album item in one
+// statement. The arrays are parallel, one element per row.
+func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessagesParams) error {
+	if err := sqliteGeneratedValidateOptionalArrayLength("Entities", arg.Entities, len(arg.OwnerIds)); err != nil {
+		return err
+	}
+	if err := ValidateMessageWriteArrayLengths("InsertAlbumMessages",
+		MessageWriteArrayLength{Name: "OwnerIds", Length: len(arg.OwnerIds)},
+		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
+		MessageWriteArrayLength{Name: "PeerIds", Length: len(arg.PeerIds)},
+		MessageWriteArrayLength{Name: "Texts", Length: len(arg.Texts)},
+		MessageWriteArrayLength{Name: "Outs", Length: len(arg.Outs)},
+		MessageWriteArrayLength{Name: "RandomIds", Length: len(arg.RandomIds)},
+		MessageWriteArrayLength{Name: "PeerLocalIds", Length: len(arg.PeerLocalIds)},
+		MessageWriteArrayLength{Name: "FanoutIds", Length: len(arg.FanoutIds)},
+		MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
+	); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateTextValues("Texts", arg.Texts); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateEntities(arg.Entities); err != nil {
+		return err
+	}
+	rows := make([][]any, len(arg.OwnerIds))
+	for i, ownerID := range arg.OwnerIds {
+		arrayValues, err := sqliteGeneratedArrayValues(i,
+			arg.LocalIds, arg.PeerIds, arg.Texts, arg.Outs, arg.RandomIds,
+			arg.PeerLocalIds, arg.FanoutIds, arg.FileIds,
+		)
+		if err != nil {
+			return err
+		}
+		entities, err := sqliteGeneratedOptionalArrayValue(arg.Entities, i)
+		if err != nil {
+			return err
+		}
+		arrayValues = append(arrayValues, entities)
+		rows[i] = append([]any{ownerID}, arrayValues...)
+	}
+	encodedRows, err := encodeSQLiteGeneratedRows(rows)
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx, insertAlbumMessages,
+		encodedRows, nil, arg.PeerType, nil, arg.FromID, nil, nil, nil, nil, nil, nil, arg.GroupedID, nil,
+	)
+	return err
+}
+
+const insertChannelAlbumMessages = `-- name: InsertChannelAlbumMessages :exec
+WITH args AS MATERIALIZED (
+    SELECT ?1 AS channel_id,
+           CAST(?2 AS TEXT) AS rows,
+           ?3 AS from_id,
+           ?4 AS texts,
+           ?5 AS random_ids,
+           ?6 AS file_ids,
+           ?7 AS reply_to_msg_id,
+           ?8 AS grouped_id,
+           ?9 AS post_author,
+           ?10 AS entities,
+           sqlite_now_unix_micros() AS date
+)
+INSERT INTO channel_messages (
+    channel_id, local_id, from_id, message, date, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities
+)
+SELECT args.channel_id,
+       CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
+       args.from_id,
+       json_extract(batch_rows.value, '$[1]'),
+       args.date,
+       CAST(json_extract(batch_rows.value, '$[2]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[3]') AS INTEGER),
+       args.reply_to_msg_id,
+       args.grouped_id,
+       args.post_author,
+       NULLIF(json_extract(batch_rows.value, '$[4]'), '')
+FROM args, json_each(args.rows) AS batch_rows;
+`
+
+type InsertChannelAlbumMessagesParams struct {
+	ChannelID    int64
+	LocalIds     []int64
+	FromID       int64
+	Texts        []string
+	RandomIds    []int64
+	FileIds      []int64
+	ReplyToMsgID *int32
+	GroupedID    int64
+	PostAuthor   *string
+	Entities     []string
+}
+
+// InsertChannelAlbumMessages writes every post of one channel album.
+func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChannelAlbumMessagesParams) error {
+	if err := sqliteGeneratedValidateOptionalArrayLength("FileIds", arg.FileIds, len(arg.LocalIds)); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateOptionalArrayLength("Entities", arg.Entities, len(arg.LocalIds)); err != nil {
+		return err
+	}
+	if err := ValidateMessageWriteArrayLengths("InsertChannelAlbumMessages",
+		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
+		MessageWriteArrayLength{Name: "Texts", Length: len(arg.Texts)},
+		MessageWriteArrayLength{Name: "RandomIds", Length: len(arg.RandomIds)},
+	); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateTextValues("Texts", arg.Texts); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateEntities(arg.Entities); err != nil {
+		return err
+	}
+	if arg.PostAuthor != nil {
+		if err := sqliteGeneratedValidateTextValues("PostAuthor", []string{*arg.PostAuthor}); err != nil {
+			return err
+		}
+	}
+	rows := make([][]any, len(arg.LocalIds))
+	for i, localID := range arg.LocalIds {
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.Texts, arg.RandomIds)
+		if err != nil {
+			return err
+		}
+		fileID, err := sqliteGeneratedOptionalArrayValue(arg.FileIds, i)
+		if err != nil {
+			return err
+		}
+		entities, err := sqliteGeneratedOptionalArrayValue(arg.Entities, i)
+		if err != nil {
+			return err
+		}
+		arrayValues = append(arrayValues, fileID, entities)
+		rows[i] = append([]any{localID}, arrayValues...)
+	}
+	encodedRows, err := encodeSQLiteGeneratedRows(rows)
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx, insertChannelAlbumMessages,
+		arg.ChannelID, encodedRows, arg.FromID, nil, nil, nil, arg.ReplyToMsgID, arg.GroupedID, arg.PostAuthor, nil,
+	)
+	return err
+}
+
+const insertChannelNewMessageEvents = `-- name: InsertChannelNewMessageEvents :exec
+WITH args AS MATERIALIZED (
+    SELECT ?1 AS channel_id,
+           CAST(?2 AS TEXT) AS rows,
+           ?3 AS type,
+           ?4 AS local_ids
+)
+INSERT INTO channel_events (channel_id, pts, type, local_id)
+SELECT args.channel_id,
+       CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
+       args.type,
+       CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER)
+FROM args, json_each(args.rows) AS batch_rows;
+`
+
+type InsertChannelNewMessageEventsParams struct {
+	ChannelID int64
+	Pts       []int64
+	Type      int16
+	LocalIds  []int64
+}
+
+// InsertChannelNewMessageEvents writes one new-message event per album post.
+func (q *Queries) InsertChannelNewMessageEvents(ctx context.Context, arg InsertChannelNewMessageEventsParams) error {
+	if err := ValidateMessageWriteArrayLengths("InsertChannelNewMessageEvents",
+		MessageWriteArrayLength{Name: "Pts", Length: len(arg.Pts)},
+		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
+	); err != nil {
+		return err
+	}
+	rows := make([][]any, len(arg.Pts))
+	for i, pts := range arg.Pts {
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.LocalIds)
+		if err != nil {
+			return err
+		}
+		rows[i] = append([]any{pts}, arrayValues...)
+	}
+	encodedRows, err := encodeSQLiteGeneratedRows(rows)
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx, insertChannelNewMessageEvents,
+		arg.ChannelID, encodedRows, arg.Type, nil,
+	)
+	return err
+}
+
+const insertNewMessageEvents = `-- name: InsertNewMessageEvents :exec
+WITH args AS MATERIALIZED (
+    SELECT CAST(?1 AS TEXT) AS rows,
+           ?2 AS pts,
+           ?3 AS type,
+           ?4 AS local_ids
+)
+INSERT INTO message_events (owner_id, pts, type, local_id)
+SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER),
+       args.type,
+       CAST(json_extract(batch_rows.value, '$[2]') AS INTEGER)
+FROM args, json_each(args.rows) AS batch_rows;
+`
+
+type InsertNewMessageEventsParams struct {
+	OwnerIds []int64
+	Pts      []int64
+	Type     int16
+	LocalIds []int64
+}
+
+// InsertNewMessageEvents writes one new-message event per album row.
+func (q *Queries) InsertNewMessageEvents(ctx context.Context, arg InsertNewMessageEventsParams) error {
+	if err := ValidateMessageWriteArrayLengths("InsertNewMessageEvents",
+		MessageWriteArrayLength{Name: "OwnerIds", Length: len(arg.OwnerIds)},
+		MessageWriteArrayLength{Name: "Pts", Length: len(arg.Pts)},
+		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
+	); err != nil {
+		return err
+	}
+	rows := make([][]any, len(arg.OwnerIds))
+	for i, ownerID := range arg.OwnerIds {
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.Pts, arg.LocalIds)
+		if err != nil {
+			return err
+		}
+		rows[i] = append([]any{ownerID}, arrayValues...)
+	}
+	encodedRows, err := encodeSQLiteGeneratedRows(rows)
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx, insertNewMessageEvents, encodedRows, nil, arg.Type, nil)
+	return err
+}
+
 const lockUploadGrants = `-- name: LockUploadGrants :many
 SELECT file_id FROM file_upload_grants
 WHERE owner_id = CAST(?1 AS INTEGER)
@@ -441,4 +736,62 @@ func (q *Queries) OwnedUploadGrantFileIDs(ctx context.Context, arg OwnedUploadGr
 		return nil, err
 	}
 	return items, nil
+}
+
+const upsertDialogs = `-- name: UpsertDialogs :exec
+WITH args AS MATERIALIZED (
+    SELECT CAST(?1 AS TEXT) AS rows,
+           ?2 AS peer_type,
+           ?3 AS peer_ids,
+           ?4 AS top_messages,
+           ?5 AS unread_counts
+)
+INSERT INTO dialogs (owner_id, peer_type, peer_id, top_message, unread_count)
+SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
+       args.peer_type,
+       CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[2]') AS INTEGER),
+       CAST(json_extract(batch_rows.value, '$[3]') AS INTEGER)
+FROM args, json_each(args.rows) AS batch_rows
+WHERE 1
+ON CONFLICT (owner_id, peer_type, peer_id) DO UPDATE
+  SET top_message = excluded.top_message,
+      unread_count = dialogs.unread_count + excluded.unread_count;
+`
+
+type UpsertDialogsParams struct {
+	OwnerIds     []int64
+	PeerType     int16
+	PeerIds      []int64
+	TopMessages  []int64
+	UnreadCounts []int32
+}
+
+// UpsertDialogs is UpsertDialog for many owners of one peer kind.
+func (q *Queries) UpsertDialogs(ctx context.Context, arg UpsertDialogsParams) error {
+	if err := ValidateMessageWriteArrayLengths("UpsertDialogs",
+		MessageWriteArrayLength{Name: "OwnerIds", Length: len(arg.OwnerIds)},
+		MessageWriteArrayLength{Name: "PeerIds", Length: len(arg.PeerIds)},
+		MessageWriteArrayLength{Name: "TopMessages", Length: len(arg.TopMessages)},
+		MessageWriteArrayLength{Name: "UnreadCounts", Length: len(arg.UnreadCounts)},
+	); err != nil {
+		return err
+	}
+	if err := ValidateMessageWriteUniquePairs("UpsertDialogs", "OwnerIds", arg.OwnerIds, "PeerIds", arg.PeerIds); err != nil {
+		return err
+	}
+	rows := make([][]any, len(arg.OwnerIds))
+	for i, ownerID := range arg.OwnerIds {
+		arrayValues, err := sqliteGeneratedArrayValues(i, arg.PeerIds, arg.TopMessages, arg.UnreadCounts)
+		if err != nil {
+			return err
+		}
+		rows[i] = append([]any{ownerID}, arrayValues...)
+	}
+	encodedRows, err := encodeSQLiteGeneratedRows(rows)
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx, upsertDialogs, encodedRows, arg.PeerType, nil, nil, nil)
+	return err
 }

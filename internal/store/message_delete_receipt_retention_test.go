@@ -414,7 +414,7 @@ func TestMessageDeleteReceiptRetentionExtensionIsMonotonicAndInert(t *testing.T)
 }
 
 func TestMessageDeleteReceiptRetentionDoesNotChangeCompositionOutcome(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

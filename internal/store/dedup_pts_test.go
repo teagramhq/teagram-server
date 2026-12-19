@@ -56,7 +56,6 @@ func TestSendMessageDedupReportsTheStoredPts(t *testing.T) {
 }
 
 func TestSendChatMessageDedupReportsTheStoredPts(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING queries for message locking or unread state")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

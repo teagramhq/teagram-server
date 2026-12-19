@@ -132,6 +132,73 @@ func TestWriteGroupWaitsForBatchCommit(t *testing.T) {
 	}
 }
 
+func TestBeginWriteTxReturnsStartupFailures(t *testing.T) {
+	for _, command := range []string{"BEGIN IMMEDIATE", "SAVEPOINT STORE_WRITE_1"} {
+		t.Run(command, func(t *testing.T) {
+			startupErr := errors.New("injected " + command + " failure")
+			commandStarted := make(chan struct{})
+			releaseCommand := make(chan struct{})
+			close(releaseCommand)
+			db, err := Open(filepath.Join(t.TempDir(), "begin-startup-failure.db"), testKey(), Options{})
+			if err != nil {
+				t.Fatalf("open SQLite database: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := db.Close(); err != nil {
+					t.Errorf("close SQLite database: %v", err)
+				}
+			})
+			if err := db.writer.Close(); err != nil {
+				t.Fatalf("close original writer pool: %v", err)
+			}
+			db.writer = sql.OpenDB(&blockingExecConnector{blocks: map[string]blockingExec{
+				command: {started: commandStarted, release: releaseCommand, execErr: startupErr},
+			}})
+			db.writer.SetMaxOpenConns(1)
+			db.serverAdminGuard = false
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			beginDone := make(chan struct {
+				tx  *Tx
+				err error
+			}, 1)
+			go func() {
+				tx, err := db.BeginWriteTx(ctx)
+				beginDone <- struct {
+					tx  *Tx
+					err error
+				}{tx: tx, err: err}
+			}()
+			select {
+			case <-commandStarted:
+			case <-time.After(time.Second):
+				t.Fatalf("begin did not execute %s", command)
+			}
+
+			select {
+			case result := <-beginDone:
+				if result.tx != nil {
+					if err := result.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+						t.Errorf("roll back unexpectedly successful startup: %v", err)
+					}
+				}
+				if !errors.Is(result.err, startupErr) {
+					t.Fatalf("BeginWriteTx error = %v, want injected startup error %v", result.err, startupErr)
+				}
+			case <-time.After(time.Second):
+				cancel()
+				select {
+				case result := <-beginDone:
+					t.Fatalf("BeginWriteTx did not return startup error %v; after cancellation got tx=%v err=%v", startupErr, result.tx, result.err)
+				case <-time.After(time.Second):
+					t.Fatalf("BeginWriteTx did not return after %s failed or context was canceled", command)
+				}
+			}
+		})
+	}
+}
+
 func TestWriteQueryRowContextOnWriteTransaction(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "write-query-row-tx.db"), testKey(), Options{})
@@ -226,29 +293,34 @@ func TestWriteGroupRollsBackOnlyTheFailedCallerSavepoint(t *testing.T) {
 		t.Fatalf("write first caller: %v", err)
 	}
 
-	beginPending := func() <-chan struct {
+	type beginResult struct {
 		tx  *Tx
 		err error
-	} {
-		result := make(chan struct {
-			tx  *Tx
-			err error
-		}, 1)
-		started := make(chan struct{})
-		go func() {
-			close(started)
-			tx, err := db.BeginWriteTx(ctx)
-			result <- struct {
-				tx  *Tx
-				err error
-			}{tx: tx, err: err}
-		}()
-		<-started
-		return result
 	}
-	secondResult := beginPending()
-	thirdResult := beginPending()
-	time.Sleep(10 * time.Millisecond)
+	beginPending := func() (<-chan beginResult, <-chan struct{}) {
+		result := make(chan beginResult, 1)
+		admitted := make(chan struct{})
+		pendingCtx, cancelPending := context.WithCancel(ctx)
+		t.Cleanup(cancelPending)
+		pendingCtx = WithWriteQueueObserver(pendingCtx, func() { close(admitted) })
+		go func() {
+			tx, err := db.BeginWriteTx(pendingCtx)
+			result <- beginResult{tx: tx, err: err}
+		}()
+		return result, admitted
+	}
+	waitForAdmission := func(admitted <-chan struct{}, caller string) {
+		t.Helper()
+		select {
+		case <-admitted:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s caller was not admitted to the writer queue", caller)
+		}
+	}
+	secondResult, secondAdmitted := beginPending()
+	waitForAdmission(secondAdmitted, "second")
+	thirdResult, thirdAdmitted := beginPending()
+	waitForAdmission(thirdAdmitted, "third")
 	firstCommit := make(chan error, 1)
 	go func() { firstCommit <- first.Commit() }()
 
@@ -348,12 +420,26 @@ func TestOuterRollbackFailureDiscardsWriterConnection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open SQLite database: %v", err)
 	}
-	t.Cleanup(func() { closeTestDB(t, db) })
+	rollbackErr := errors.New("outer rollback failed")
+	dbClosed := false
+	rollbackFailureObserved := false
+	t.Cleanup(func() {
+		if !dbClosed {
+			closeErr := db.Close()
+			dbClosed = true
+			if rollbackFailureObserved {
+				if !errors.Is(closeErr, rollbackErr) {
+					t.Errorf("Close() error = %v, want outer rollback failure %v", closeErr, rollbackErr)
+				}
+			} else if closeErr != nil {
+				t.Errorf("Close() error = %v, want nil before rollback failure", closeErr)
+			}
+		}
+	})
 	if err := db.writer.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	rollbackErr := errors.New("outer rollback failed")
 	connector := &rollbackFailureConnector{rollbackErr: rollbackErr}
 	db.writer = sql.OpenDB(connector)
 	db.writer.SetMaxOpenConns(1)
@@ -374,7 +460,9 @@ func TestOuterRollbackFailureDiscardsWriterConnection(t *testing.T) {
 		tx  *Tx
 		err error
 	}, 1)
-	secondCtx := WithWriteQueueObserver(ctx, func() { close(secondQueued) })
+	secondCtx, cancelSecond := context.WithCancel(ctx)
+	t.Cleanup(cancelSecond)
+	secondCtx = WithWriteQueueObserver(secondCtx, func() { close(secondQueued) })
 	go func() {
 		tx, err := db.BeginWriteTx(secondCtx)
 		secondBeginDone <- struct {
@@ -417,6 +505,7 @@ func TestOuterRollbackFailureDiscardsWriterConnection(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("first caller did not receive the failed group result")
 	}
+	rollbackFailureObserved = true
 	if got := abortedNotifications.Load(); got != 0 {
 		t.Fatalf("aborted group published %d notifications, want 0", got)
 	}
@@ -438,6 +527,106 @@ func TestOuterRollbackFailureDiscardsWriterConnection(t *testing.T) {
 	}
 	if got := connector.connectionCount(); got < 2 {
 		t.Fatalf("physical writer connections = %d, want a fresh connection after rollback failure", got)
+	}
+}
+
+func TestCanceledBeginSavepointFailureRecordsOuterRollbackError(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "canceled-begin-savepoint-rollback-failure.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	rollbackErr := errors.New("outer rollback failed after savepoint startup error")
+	savepointStarted := make(chan struct{})
+	releaseSavepoint := make(chan struct{})
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	close(releaseRollback)
+	var releaseSavepointOnce sync.Once
+	releaseBlockedSavepoint := func() {
+		releaseSavepointOnce.Do(func() { close(releaseSavepoint) })
+	}
+	closeResultReceived := false
+	rollbackFailureObserved := false
+	t.Cleanup(func() {
+		releaseBlockedSavepoint()
+		if !closeResultReceived {
+			closeErr := db.Close()
+			if rollbackFailureObserved {
+				if !errors.Is(closeErr, rollbackErr) {
+					t.Errorf("Close() error = %v, want outer rollback failure %v", closeErr, rollbackErr)
+				}
+			} else if closeErr != nil {
+				t.Errorf("Close() error = %v, want nil before rollback failure", closeErr)
+			}
+		}
+	})
+	if err := db.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	db.writer = sql.OpenDB(&blockingExecConnector{blocks: map[string]blockingExec{
+		"SAVEPOINT STORE_WRITE_1": {
+			started: savepointStarted, release: releaseSavepoint, execErr: sqlite3.IOERR,
+		},
+		"ROLLBACK": {
+			started: rollbackStarted, release: releaseRollback, execErr: rollbackErr,
+		},
+	}})
+	db.writer.SetMaxOpenConns(1)
+	db.serverAdminGuard = false
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	beginDone := make(chan struct {
+		tx  *Tx
+		err error
+	}, 1)
+	go func() {
+		tx, err := db.BeginWriteTx(ctx)
+		beginDone <- struct {
+			tx  *Tx
+			err error
+		}{tx: tx, err: err}
+	}()
+	select {
+	case <-savepointStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first caller savepoint did not start")
+	}
+	cancel()
+	select {
+	case result := <-beginDone:
+		if result.tx != nil {
+			t.Fatalf("canceled BeginWriteTx returned transaction %v", result.tx)
+		}
+		if !errors.Is(result.err, context.Canceled) {
+			t.Fatalf("canceled BeginWriteTx error = %v, want context cancellation", result.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("BeginWriteTx did not return after cancellation while savepoint was blocked")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- db.Close() }()
+	select {
+	case <-db.writerGroup.stop:
+	case <-time.After(5 * time.Second):
+		t.Fatal("DB.Close did not request writer shutdown")
+	}
+	releaseBlockedSavepoint()
+	select {
+	case <-rollbackStarted:
+		rollbackFailureObserved = true
+	case <-time.After(5 * time.Second):
+		t.Fatal("outer rollback did not run after the savepoint returned SQLITE_IOERR")
+	}
+	select {
+	case closeErr := <-closeDone:
+		closeResultReceived = true
+		if !errors.Is(closeErr, rollbackErr) {
+			t.Fatalf("DB.Close() error = %v, want outer rollback failure %v", closeErr, rollbackErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("DB.Close did not return after the blocked savepoint and rollback completed")
 	}
 }
 
@@ -512,7 +701,9 @@ func TestWriteGroupFatalRowsIterationAbortsReleasedNeighbors(t *testing.T) {
 	firstHook := make(chan struct{}, 1)
 	firstCommit := make(chan error, 1)
 	secondQueued := make(chan struct{})
-	secondCtx := WithWriteQueueObserver(ctx, func() { close(secondQueued) })
+	secondCtx, cancelSecond := context.WithCancel(ctx)
+	t.Cleanup(cancelSecond)
+	secondCtx = WithWriteQueueObserver(secondCtx, func() { close(secondQueued) })
 	secondResult := make(chan struct {
 		tx  *Tx
 		err error
@@ -598,7 +789,9 @@ func TestWriteGroupBatchDeadlineBoundsAdmissionWithPendingCallers(t *testing.T) 
 	beginQueued := func() (<-chan beginResult, <-chan struct{}) {
 		queued := make(chan struct{})
 		result := make(chan beginResult, 1)
-		queuedCtx := WithWriteQueueObserver(ctx, func() { close(queued) })
+		queuedCtx, cancelQueued := context.WithCancel(ctx)
+		t.Cleanup(cancelQueued)
+		queuedCtx = WithWriteQueueObserver(queuedCtx, func() { close(queued) })
 		go func() {
 			tx, err := db.BeginWriteTx(queuedCtx)
 			result <- beginResult{tx: tx, err: err}
@@ -1852,6 +2045,186 @@ func TestWriterRowsCleanupErrorIsRecordedBeforeDBClose(t *testing.T) {
 	}
 }
 
+func TestGroupedRollbackReportsFatalRowsCloseAndOuterRollbackErrors(t *testing.T) {
+	rollbackErr := errors.New("outer rollback failed")
+	queryStarted := make(chan struct{})
+	releaseQuery := make(chan struct{})
+	close(releaseQuery)
+	outerRollbackStarted := make(chan struct{})
+	releaseOuterRollback := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseOuterRollback) }) }
+	defer release()
+
+	db, err := Open(filepath.Join(t.TempDir(), "fatal-rows-close-rollback.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	if err := db.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	connector := &blockingExecConnector{
+		blocks: map[string]blockingExec{
+			"ROLLBACK": {started: outerRollbackStarted, release: releaseOuterRollback, execErr: rollbackErr},
+		},
+		queryBlocks: map[string]blockingQuery{
+			"OPEN ROWS": {started: queryStarted, release: releaseQuery, closeErr: sqlite3.IOERR},
+		},
+	}
+	db.writer = sql.OpenDB(connector)
+	db.writer.SetMaxOpenConns(1)
+	db.serverAdminGuard = false
+	closeCalled := false
+	t.Cleanup(func() {
+		if closeCalled {
+			return
+		}
+		release()
+		if err := db.Close(); err != nil && !errors.Is(err, sqlite3.IOERR) && !errors.Is(err, rollbackErr) {
+			t.Errorf("close SQLite database during cleanup: %v", err)
+		}
+	})
+
+	tx, err := db.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin grouped write: %v", err)
+	}
+	rows, err := tx.QueryContext(context.Background(), "OPEN ROWS")
+	if err != nil {
+		t.Fatalf("query open writer rows: %v", err)
+	}
+	if rows == nil {
+		t.Fatal("query open writer rows returned nil rows")
+	}
+	select {
+	case <-queryStarted:
+	case <-time.After(time.Second):
+		t.Fatal("open-row query did not reach the driver")
+	}
+
+	rollbackDone := make(chan error, 1)
+	go func() { rollbackDone <- tx.Rollback() }()
+	select {
+	case <-outerRollbackStarted:
+	case <-time.After(time.Second):
+		t.Fatal("outer rollback did not start after the fatal rows close")
+	}
+	release()
+	select {
+	case err := <-rollbackDone:
+		if !errors.Is(err, sqlite3.IOERR) || !errors.Is(err, rollbackErr) {
+			t.Fatalf("Rollback() error = %v, want rows-close IOERR and outer rollback error", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rollback waiter did not finish after releasing outer rollback")
+	}
+
+	closeErr := db.Close()
+	closeCalled = true
+	if !errors.Is(closeErr, sqlite3.IOERR) || !errors.Is(closeErr, rollbackErr) {
+		t.Fatalf("DB.Close() error = %v, want rows-close IOERR and outer rollback error", closeErr)
+	}
+}
+
+func TestGroupedRowsCloseRecordsFatalDriverCloseBeforeQueuedRollback(t *testing.T) {
+	queryStarted := make(chan struct{})
+	releaseQuery := make(chan struct{})
+	close(releaseQuery)
+	outerRollbackStarted := make(chan struct{})
+	releaseOuterRollback := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseOuterRollback) }) }
+	defer release()
+
+	db, err := Open(filepath.Join(t.TempDir(), "fatal-rows-close-queued-rollback.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	if err := db.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	db.writer = sql.OpenDB(&blockingExecConnector{
+		blocks: map[string]blockingExec{
+			"ROLLBACK": {started: outerRollbackStarted, release: releaseOuterRollback},
+		},
+		queryBlocks: map[string]blockingQuery{
+			"OPEN ROWS": {started: queryStarted, release: releaseQuery, closeErr: sqlite3.IOERR},
+		},
+	})
+	db.writer.SetMaxOpenConns(1)
+	db.serverAdminGuard = false
+	closeCalled := false
+	t.Cleanup(func() {
+		if closeCalled {
+			return
+		}
+		release()
+		if err := db.Close(); err != nil && !errors.Is(err, sqlite3.IOERR) {
+			t.Errorf("close SQLite database during cleanup: %v", err)
+		}
+	})
+
+	tx, err := db.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin grouped write: %v", err)
+	}
+	rows, err := tx.QueryContext(context.Background(), "OPEN ROWS")
+	if err != nil {
+		t.Fatalf("query open writer rows: %v", err)
+	}
+	select {
+	case <-queryStarted:
+	case <-time.After(time.Second):
+		t.Fatal("open-row query did not reach the driver")
+	}
+
+	rowsCloseDone := make(chan error, 1)
+	go func() { rowsCloseDone <- rows.Close() }()
+	select {
+	case <-outerRollbackStarted:
+	case <-time.After(time.Second):
+		t.Fatal("outer rollback did not start after the fatal rows close")
+	}
+
+	rollbackDone := make(chan error, 1)
+	go func() { rollbackDone <- tx.Rollback() }()
+	groupedBackend, ok := tx.backend.(groupedTxBackend)
+	if !ok {
+		t.Fatal("write transaction does not use the grouped backend")
+	}
+	waitForGroupedCommandCount(t, groupedBackend.tx, 1)
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- db.Close() }()
+	release()
+
+	select {
+	case err := <-rowsCloseDone:
+		if !errors.Is(err, sqlite3.IOERR) {
+			t.Fatalf("Rows.Close() error = %v, want SQLITE_IOERR", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Rows.Close() did not finish after releasing outer rollback")
+	}
+	select {
+	case err := <-rollbackDone:
+		if !errors.Is(err, sqlite3.IOERR) {
+			t.Fatalf("Rollback() error = %v, want SQLITE_IOERR cleanup error", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rollback waiter did not finish after releasing outer rollback")
+	}
+	select {
+	case err := <-closeDone:
+		closeCalled = true
+		if !errors.Is(err, sqlite3.IOERR) {
+			t.Fatalf("DB.Close() error = %v, want SQLITE_IOERR cleanup error", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("DB.Close() did not finish after rows and rollback cleanup")
+	}
+}
+
 func TestCloseKeepsProcessLockWhileTransactionIsActive(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.db")
 	h, err := Open(path, testKey(), Options{})
@@ -2232,6 +2605,659 @@ func TestCanceledCommitDoesNotPoisonClose(t *testing.T) {
 	}
 }
 
+func TestExpiredExecDeadlineDoesNotPoisonCloseAfterParentCancel(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "expired-exec-close.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	var releaseExecOnce sync.Once
+	releaseExec := make(chan struct{})
+	releaseBlockedExec := func() { releaseExecOnce.Do(func() { close(releaseExec) }) }
+	closeCalled := false
+	t.Cleanup(func() {
+		releaseBlockedExec()
+		if !closeCalled {
+			if err := h.Close(); err != nil {
+				t.Errorf("close SQLite database during cleanup: %v", err)
+			}
+		}
+	})
+	if err := h.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	execStarted := make(chan struct{})
+	h.writer = sql.OpenDB(&blockingExecConnector{blocks: map[string]blockingExec{
+		"BLOCKED STATEMENT": {started: execStarted, release: releaseExec},
+	}})
+	h.writer.SetMaxOpenConns(1)
+	h.serverAdminGuard = false
+
+	parentCtx, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+	tx, err := h.BeginWriteTx(parentCtx)
+	if err != nil {
+		t.Fatalf("begin write transaction: %v", err)
+	}
+	childCtx, cancelChild := context.WithTimeout(parentCtx, 20*time.Millisecond)
+	defer cancelChild()
+	execDone := make(chan error, 1)
+	go func() {
+		_, err := tx.ExecContext(childCtx, "BLOCKED STATEMENT")
+		execDone <- err
+	}()
+	select {
+	case <-execStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("statement did not reach the blocked driver")
+	}
+	select {
+	case <-childCtx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("statement child deadline did not expire")
+	}
+	cancelParent()
+
+	groupedBackend, ok := tx.backend.(groupedTxBackend)
+	if !ok {
+		t.Fatal("write transaction does not use the grouped backend")
+	}
+	groupTx := groupedBackend.tx
+	select {
+	case command := <-groupTx.commands:
+		if command.kind != groupedRollback {
+			t.Fatalf("queued command kind = %d, want groupedRollback", command.kind)
+		}
+		groupTx.commands <- command
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent cancellation did not queue transaction rollback")
+	}
+	releaseBlockedExec()
+	select {
+	case err := <-execDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ExecContext() error = %v, want the child deadline", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ExecContext did not return after releasing the driver")
+	}
+
+	closeCalled = true
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- h.Close() }()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() recorded the statement deadline as a lifecycle error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() did not finish after statement and rollback cleanup")
+	}
+}
+
+func TestGroupedRollbackRecordsOpenRowsCloseError(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		cancelTx bool
+	}{
+		{name: "explicit rollback"},
+		{name: "context cancellation", cancelTx: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			closeErr := errors.New("query rows close failed")
+			queryStarted := make(chan struct{})
+			releaseQuery := make(chan struct{})
+			close(releaseQuery)
+			db, err := Open(filepath.Join(t.TempDir(), "open-rows-rollback.db"), testKey(), Options{})
+			if err != nil {
+				t.Fatalf("open SQLite database: %v", err)
+			}
+			if err := db.writer.Close(); err != nil {
+				t.Fatalf("close original writer pool: %v", err)
+			}
+			db.writer = sql.OpenDB(&blockingExecConnector{queryBlocks: map[string]blockingQuery{
+				"BLOCKED QUERY": {started: queryStarted, release: releaseQuery, closeErr: closeErr},
+			}})
+			db.writer.SetMaxOpenConns(1)
+			db.serverAdminGuard = false
+			closeCalled := false
+			t.Cleanup(func() {
+				if closeCalled {
+					return
+				}
+				if err := db.Close(); err != nil && !errors.Is(err, closeErr) {
+					t.Errorf("close SQLite database during cleanup: %v", err)
+				}
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if !test.cancelTx {
+				ctx = context.Background()
+			}
+			tx, err := db.BeginWriteTx(ctx)
+			if err != nil {
+				t.Fatalf("begin grouped write: %v", err)
+			}
+			if _, err := tx.QueryContext(context.Background(), "BLOCKED QUERY"); err != nil {
+				t.Fatalf("query with open rows: %v", err)
+			}
+			select {
+			case <-queryStarted:
+			case <-time.After(time.Second):
+				t.Fatal("query did not reach the driver")
+			}
+
+			if test.cancelTx {
+				cancel()
+			} else if err := tx.Rollback(); !errors.Is(err, closeErr) {
+				t.Fatalf("Rollback() error = %v, want query rows close error %v", err, closeErr)
+			}
+			if err := db.Close(); !errors.Is(err, closeErr) {
+				t.Fatalf("DB.Close() error = %v, want query rows close error %v", err, closeErr)
+			}
+			closeCalled = true
+		})
+	}
+}
+
+func TestCanceledBlockedGroupedStatementRecordsOnlyCleanupFailure(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		query        bool
+		rollbackErr  error
+		rowsCloseErr error
+		statementErr error
+	}{
+		{name: "Exec successful rollback"},
+		{name: "Exec failed rollback", rollbackErr: errors.New("savepoint rollback failed")},
+		{name: "Exec constraint error after cancellation", statementErr: errors.New("UNIQUE constraint failed: grouped_writes.id")},
+		{name: "query successful cleanup", query: true},
+		{name: "query failed rows close", query: true, rowsCloseErr: errors.New("query rows close failed")},
+		{name: "query failed rollback", query: true, rollbackErr: errors.New("savepoint rollback failed")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			blockStarted := make(chan struct{})
+			releaseBlock := make(chan struct{})
+			rollbackStarted := make(chan struct{})
+			releaseRollback := make(chan struct{})
+			if test.rollbackErr == nil {
+				close(releaseRollback)
+			}
+			var releaseOnce sync.Once
+			release := func() {
+				releaseOnce.Do(func() {
+					close(releaseBlock)
+					if test.rollbackErr != nil {
+						close(releaseRollback)
+					}
+				})
+			}
+			defer release()
+
+			db, err := Open(filepath.Join(t.TempDir(), "cancel-blocked-write.db"), testKey(), Options{})
+			if err != nil {
+				t.Fatalf("open SQLite database: %v", err)
+			}
+			if err := db.writer.Close(); err != nil {
+				t.Fatalf("close original writer pool: %v", err)
+			}
+			connector := &blockingExecConnector{blocks: map[string]blockingExec{
+				"ROLLBACK TO STORE_WRITE_1": {started: rollbackStarted, release: releaseRollback, execErr: test.rollbackErr},
+			}}
+			if test.query {
+				connector.queryBlocks = map[string]blockingQuery{
+					"BLOCKED QUERY": {started: blockStarted, release: releaseBlock, closeErr: test.rowsCloseErr},
+				}
+			} else {
+				connector.blocks["BLOCKED WRITE"] = blockingExec{
+					started: blockStarted, release: releaseBlock, execErr: test.statementErr,
+				}
+			}
+			db.writer = sql.OpenDB(connector)
+			db.writer.SetMaxOpenConns(1)
+			db.serverAdminGuard = false
+			closeCalled := false
+			t.Cleanup(func() {
+				if closeCalled {
+					return
+				}
+				if err := db.Close(); err != nil && !errors.Is(err, test.rollbackErr) {
+					t.Errorf("close SQLite database during cleanup: %v", err)
+				}
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tx, err := db.BeginWriteTx(ctx)
+			if err != nil {
+				t.Fatalf("begin grouped write: %v", err)
+			}
+			statementDone := make(chan error, 1)
+			go func() {
+				if test.query {
+					rows, err := tx.QueryContext(ctx, "BLOCKED QUERY")
+					if rows != nil {
+						err = errors.Join(err, rows.Close())
+					}
+					statementDone <- err
+					return
+				}
+				_, err := tx.ExecContext(ctx, "BLOCKED WRITE")
+				statementDone <- err
+			}()
+			select {
+			case <-blockStarted:
+			case <-time.After(time.Second):
+				t.Fatal("grouped statement did not block in the driver")
+			}
+
+			cancel()
+			groupBackend, ok := tx.backend.(groupedTxBackend)
+			if !ok {
+				t.Fatal("write transaction does not use the grouped writer")
+			}
+			groupTx := groupBackend.tx
+			deadline := time.Now().Add(time.Second)
+			for len(groupTx.commands) == 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("context rollback was not queued while grouped Exec was blocked")
+				}
+				runtime.Gosched()
+			}
+			release()
+			select {
+			case err := <-statementDone:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("blocked statement error = %v, want context.Canceled", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("blocked statement did not return after release")
+			}
+			select {
+			case <-rollbackStarted:
+			case <-time.After(time.Second):
+				t.Fatal("savepoint rollback did not run")
+			}
+
+			closeErr := db.Close()
+			closeCalled = true
+			if test.statementErr != nil && errors.Is(closeErr, test.statementErr) {
+				t.Fatalf("DB.Close() recorded statement result as rollback cleanup failure: %v", closeErr)
+			}
+			wantCleanupErr := errors.Join(test.rollbackErr, test.rowsCloseErr)
+			if wantCleanupErr == nil {
+				if closeErr != nil {
+					t.Fatalf("DB.Close() after successful cancellation cleanup = %v, want nil", closeErr)
+				}
+			} else {
+				for _, cleanupErr := range []error{test.rollbackErr, test.rowsCloseErr} {
+					if cleanupErr != nil && !errors.Is(closeErr, cleanupErr) {
+						t.Fatalf("DB.Close() = %v, want cleanup error %v", closeErr, cleanupErr)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCanceledInterruptedGroupedExecDoesNotPoisonRollbackOrClose(t *testing.T) {
+	execStarted := make(chan struct{})
+	releaseExec := make(chan struct{})
+	var releaseExecOnce sync.Once
+	release := func() { releaseExecOnce.Do(func() { close(releaseExec) }) }
+	db, err := Open(filepath.Join(t.TempDir(), "canceled-interrupted-exec.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	if err := db.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	connector := &blockingExecConnector{blocks: map[string]blockingExec{
+		"BLOCKED WRITE": {
+			started: execStarted, release: releaseExec, execErr: sqlite3.INTERRUPT,
+		},
+	}}
+	db.writer = sql.OpenDB(connector)
+	db.writer.SetMaxOpenConns(1)
+	db.serverAdminGuard = false
+	closeCalled := false
+	t.Cleanup(func() {
+		if closeCalled {
+			return
+		}
+		release()
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	tx, err := db.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin grouped write: %v", err)
+	}
+
+	execCtx, cancelExec := context.WithCancel(context.Background())
+	defer cancelExec()
+	execDone := make(chan error, 1)
+	go func() {
+		_, err := tx.ExecContext(execCtx, "BLOCKED WRITE")
+		execDone <- err
+	}()
+	select {
+	case <-execStarted:
+	case <-time.After(time.Second):
+		t.Fatal("grouped Exec did not block in the driver")
+	}
+
+	cancelExec()
+	select {
+	case err := <-execDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ExecContext() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled Exec did not return while the driver remained blocked")
+	}
+
+	rollbackDone := make(chan error, 1)
+	go func() { rollbackDone <- tx.Rollback() }()
+	groupedBackend, ok := tx.backend.(groupedTxBackend)
+	if !ok {
+		t.Fatal("write transaction does not use the grouped backend")
+	}
+	groupTx := groupedBackend.tx
+	deadline := time.Now().Add(time.Second)
+	for len(groupTx.commands) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("rollback was not queued while the grouped Exec was blocked")
+		}
+		runtime.Gosched()
+	}
+	command := <-groupTx.commands
+	if command.kind != groupedRollback {
+		t.Fatalf("queued command kind = %d, want groupedRollback", command.kind)
+	}
+	groupTx.commands <- command
+
+	abortedExecDone := make(chan error, 1)
+	go func() {
+		_, err := tx.ExecContext(context.Background(), "AFTER ABORT")
+		abortedExecDone <- err
+	}()
+	deadline = time.Now().Add(time.Second)
+	for len(groupTx.commands) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("second Exec was not queued while the first remained blocked")
+		}
+		runtime.Gosched()
+	}
+
+	release()
+	select {
+	case err := <-rollbackDone:
+		if !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("Rollback() error = %v, want sql.ErrTxDone after interrupted Exec cleanup", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued rollback did not return after interrupted Exec cleanup")
+	}
+	select {
+	case err := <-abortedExecDone:
+		if !errors.Is(err, sqlite3.INTERRUPT) {
+			t.Errorf("queued Exec() error = %v, want the interrupted statement cause", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued Exec did not return after interrupted statement cleanup")
+	}
+
+	closeErr := db.Close()
+	closeCalled = true
+	if closeErr != nil {
+		t.Fatalf("DB.Close() after successful outer rollback = %v, want nil", closeErr)
+	}
+}
+
+func TestCanceledChildGroupedStatementSeparatesResultFromCleanup(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		query        bool
+		rowsCloseErr error
+		rollbackErr  error
+	}{
+		{name: "Exec", query: false},
+		{name: "Query", query: true},
+		{name: "Query rows close failure", query: true, rowsCloseErr: errors.New("query rows close failed")},
+		{name: "Exec rollback failure", rollbackErr: errors.New("savepoint rollback failed")},
+		{name: "Query rollback failure", query: true, rollbackErr: errors.New("savepoint rollback failed")},
+		{name: "Query rows close and rollback failures", query: true, rowsCloseErr: errors.New("query rows close failed"), rollbackErr: errors.New("savepoint rollback failed")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			blockStarted := make(chan struct{})
+			releaseBlock := make(chan struct{})
+			rollbackStarted := make(chan struct{})
+			releaseRollback := make(chan struct{})
+			var releaseBlockOnce, releaseRollbackOnce sync.Once
+			if test.rollbackErr == nil {
+				releaseRollbackOnce.Do(func() { close(releaseRollback) })
+			}
+			release := func() {
+				releaseBlockOnce.Do(func() { close(releaseBlock) })
+				releaseRollbackOnce.Do(func() { close(releaseRollback) })
+			}
+			defer release()
+
+			db, err := Open(filepath.Join(t.TempDir(), "cancel-child-write.db"), testKey(), Options{})
+			if err != nil {
+				t.Fatalf("open SQLite database: %v", err)
+			}
+			if err := db.writer.Close(); err != nil {
+				t.Fatalf("close original writer pool: %v", err)
+			}
+			connector := &blockingExecConnector{blocks: map[string]blockingExec{
+				"ROLLBACK TO STORE_WRITE_1": {started: rollbackStarted, release: releaseRollback, execErr: test.rollbackErr},
+			}}
+			if test.query {
+				connector.queryBlocks = map[string]blockingQuery{
+					"BLOCKED QUERY": {started: blockStarted, release: releaseBlock, closeErr: test.rowsCloseErr},
+				}
+			} else {
+				connector.blockQuery = "BLOCKED WRITE"
+				connector.execStarted = blockStarted
+				connector.releaseExec = releaseBlock
+			}
+			db.writer = sql.OpenDB(connector)
+			db.writer.SetMaxOpenConns(1)
+			db.serverAdminGuard = false
+			closeCalled := false
+			t.Cleanup(func() {
+				if closeCalled {
+					return
+				}
+				release()
+				if err := db.Close(); err != nil && !errors.Is(err, test.rowsCloseErr) {
+					t.Errorf("close SQLite database during cleanup: %v", err)
+				}
+			})
+
+			statementCtx, cancelStatement := context.WithCancel(context.Background())
+			defer cancelStatement()
+			tx, err := db.BeginWriteTx(context.Background())
+			if err != nil {
+				t.Fatalf("begin grouped write: %v", err)
+			}
+			cleanupWriteTx(t, tx)
+			statementDone := make(chan error, 1)
+			go func() {
+				if test.query {
+					rows, err := tx.QueryContext(statementCtx, "BLOCKED QUERY")
+					if rows != nil {
+						err = errors.Join(err, rows.Close())
+					}
+					statementDone <- err
+					return
+				}
+				_, err := tx.ExecContext(statementCtx, "BLOCKED WRITE")
+				statementDone <- err
+			}()
+			select {
+			case <-blockStarted:
+			case <-time.After(time.Second):
+				t.Fatal("grouped statement did not block in the driver")
+			}
+
+			cancelStatement()
+			rollbackDone := make(chan error, 1)
+			go func() { rollbackDone <- tx.Rollback() }()
+			groupBackend, ok := tx.backend.(groupedTxBackend)
+			if !ok {
+				t.Fatal("write transaction does not use the grouped writer")
+			}
+			groupTx := groupBackend.tx
+			deadline := time.Now().Add(time.Second)
+			for len(groupTx.commands) == 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("rollback was not queued while the grouped statement was blocked")
+				}
+				runtime.Gosched()
+			}
+			release()
+
+			select {
+			case err := <-statementDone:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("blocked statement error = %v, want context.Canceled", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("blocked statement did not return after release")
+			}
+			select {
+			case <-rollbackStarted:
+			case <-time.After(time.Second):
+				t.Fatal("queued rollback did not reach the driver")
+			}
+			if test.rollbackErr != nil {
+				releaseRollbackOnce.Do(func() { close(releaseRollback) })
+			}
+			select {
+			case err := <-rollbackDone:
+				for _, cleanupErr := range []error{test.rollbackErr, test.rowsCloseErr} {
+					if cleanupErr != nil {
+						if !errors.Is(err, cleanupErr) {
+							t.Fatalf("rollback after cancellation = %v, want cleanup error %v", err, cleanupErr)
+						}
+						continue
+					}
+				}
+				if test.rollbackErr == nil && test.rowsCloseErr == nil && !errors.Is(err, sql.ErrTxDone) {
+					t.Fatalf("rollback after cancellation = %v, want sql.ErrTxDone", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("queued rollback did not return after statement cleanup")
+			}
+
+			closeErr := db.Close()
+			closeCalled = true
+			if errors.Is(closeErr, context.Canceled) {
+				t.Fatalf("DB.Close() recorded statement cancellation as cleanup failure: %v", closeErr)
+			}
+			for _, cleanupErr := range []error{test.rowsCloseErr, test.rollbackErr} {
+				if cleanupErr != nil && !errors.Is(closeErr, cleanupErr) {
+					t.Fatalf("DB.Close() = %v, want cleanup error %v", closeErr, cleanupErr)
+				}
+			}
+			if test.rowsCloseErr == nil && test.rollbackErr == nil {
+				if closeErr != nil {
+					t.Fatalf("DB.Close() after clean cancellation rollback = %v, want nil", closeErr)
+				}
+			}
+		})
+	}
+}
+
+func TestCanceledRollbackDoesNotPoisonDBClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	groupTx := &groupedTx{
+		group:    &groupedWrite{done: make(chan struct{})},
+		commands: make(chan groupedCommand),
+		finished: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		groupTx.complete(nil)
+		close(groupTx.group.done)
+	})
+	db := &DB{}
+	tx := &Tx{
+		backend:     groupedTxBackend{tx: groupTx},
+		ctx:         ctx,
+		recordError: db.recordResourceError,
+	}
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- tx.Commit() }()
+	select {
+	case command := <-groupTx.commands:
+		if command.kind != groupedRollback {
+			t.Fatalf("rollback command kind = %d, want groupedRollback", command.kind)
+		}
+		command.result <- groupedResult{err: context.Canceled}
+	case <-time.After(time.Second):
+		t.Fatal("canceled Commit did not send the grouped rollback")
+	}
+	if err := <-commitDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Commit() error = %v, want context.Canceled", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("DB.Close() after expected canceled rollback: %v", err)
+	}
+}
+
+func TestContextRollbackWarnsForBareContextError(t *testing.T) {
+	originalLogger := slog.Default()
+	logRecords := make(chan slog.Record, 1)
+	slog.SetDefault(slog.New(recordChannelHandler{records: logRecords}))
+	defer slog.SetDefault(originalLogger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	db := &DB{}
+	groupTx := &groupedTx{}
+	tx := &Tx{
+		backend:     groupedTxBackend{tx: groupTx},
+		ctx:         ctx,
+		recordError: db.recordResourceError,
+	}
+	tx.recordRollbackError(context.Canceled)
+
+	select {
+	case record := <-logRecords:
+		if record.Level != slog.LevelWarn {
+			t.Fatalf("rollback log level = %s, want WARN", record.Level)
+		}
+		if record.Message != "sqlite: transaction rollback returned a context error" {
+			t.Fatalf("rollback log message = %q", record.Message)
+		}
+		var loggedErr error
+		var hasErrorAttr bool
+		record.Attrs(func(attr slog.Attr) bool {
+			if attr.Key == "err" {
+				loggedErr, hasErrorAttr = attr.Value.Any().(error)
+			}
+			return true
+		})
+		if !hasErrorAttr || !errors.Is(loggedErr, context.Canceled) {
+			t.Fatalf("logged rollback error = %v, want context.Canceled", loggedErr)
+		}
+	default:
+		t.Fatal("bare context rollback error was not logged")
+	}
+
+	db.lifecycleMu.Lock()
+	defer db.lifecycleMu.Unlock()
+	if db.lifecycleErr != nil {
+		t.Fatalf("expected context rollback error was recorded as lifecycle failure: %v", db.lifecycleErr)
+	}
+}
+
 func TestGroupedTxRollbackReturnsWhenCancellationFinishesCaller(t *testing.T) {
 	group := &groupedWrite{done: make(chan struct{})}
 	defer close(group.done)
@@ -2344,7 +3370,12 @@ func TestCanceledBeginWriteTxLogsSavepointRollbackFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open SQLite database: %v", err)
 	}
-	t.Cleanup(func() { closeTestDB(t, h) })
+	dbClosed := false
+	t.Cleanup(func() {
+		if !dbClosed {
+			closeTestDB(t, h)
+		}
+	})
 	if err := h.writer.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -2402,6 +3433,7 @@ func TestCanceledBeginWriteTxLogsSavepointRollbackFailure(t *testing.T) {
 	}
 
 	deadline := time.After(5 * time.Second)
+	logged := false
 	for {
 		select {
 		case record := <-logRecords:
@@ -2422,10 +3454,18 @@ func TestCanceledBeginWriteTxLogsSavepointRollbackFailure(t *testing.T) {
 			if !errors.Is(loggedErr, rollbackErr) {
 				t.Fatalf("logged cleanup error = %v, want %v", loggedErr, rollbackErr)
 			}
-			return
+			logged = true
 		case <-deadline:
 			t.Fatal("savepoint rollback failure after BeginWriteTx returned was not logged")
 		}
+		if logged {
+			break
+		}
+	}
+	closeErr := h.Close()
+	dbClosed = true
+	if !errors.Is(closeErr, rollbackErr) {
+		t.Fatalf("Close() error = %v, want savepoint rollback failure %v", closeErr, rollbackErr)
 	}
 }
 
@@ -2434,7 +3474,12 @@ func TestWriterShutdownLogsRollbackFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open SQLite database: %v", err)
 	}
-	t.Cleanup(func() { closeTestDB(t, h) })
+	dbClosed := false
+	t.Cleanup(func() {
+		if !dbClosed {
+			closeTestDB(t, h)
+		}
+	})
 	if err := h.writer.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -2511,6 +3556,11 @@ func TestWriterShutdownLogsRollbackFailure(t *testing.T) {
 	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
 		t.Fatalf("rollback after writer shutdown: %v", err)
 	}
+	closeErr := h.Close()
+	dbClosed = true
+	if !errors.Is(closeErr, rollbackErr) {
+		t.Fatalf("Close() error = %v, want outer rollback failure %v", closeErr, rollbackErr)
+	}
 }
 
 func TestContextRollbackErrorSurvivesConcurrentFinish(t *testing.T) {
@@ -2572,6 +3622,152 @@ func TestContextRollbackErrorSurvivesConcurrentFinish(t *testing.T) {
 
 	if err := db.Close(); !errors.Is(err, rollbackErr) {
 		t.Fatalf("DB.Close() error = %v, want the context rollback error %v", err, rollbackErr)
+	}
+}
+
+func TestExplicitRollbackFailureIsReportedByDBClose(t *testing.T) {
+	rollbackErr := errors.New("driver rollback failed")
+	rollbackStarted := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	close(releaseRollback)
+	pool := sql.OpenDB(&failingRollbackConnector{
+		rollbackStarted: rollbackStarted,
+		releaseRollback: releaseRollback,
+		rollbackErr:     rollbackErr,
+	})
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close test pool: %v", err)
+		}
+	})
+	sqlTx, err := pool.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{writer: pool, reader: pool}
+	tx := &Tx{backend: &sqlTxBackend{tx: sqlTx}, ctx: context.Background(), recordError: db.recordResourceError}
+
+	if err := tx.Rollback(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("explicit rollback error = %v, want injected driver error %v", err, rollbackErr)
+	}
+	select {
+	case <-rollbackStarted:
+	default:
+		t.Fatal("explicit rollback did not reach the driver")
+	}
+	if err := db.Close(); !errors.Is(err, rollbackErr) {
+		t.Fatalf("DB.Close() error = %v, want the ignored rollback error %v", err, rollbackErr)
+	}
+}
+
+func TestCloseIncludesCanceledBeginSavepointRollbackFailure(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "canceled-begin-close-error.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	closeCalled := false
+	rollbackErr := errors.New("savepoint rollback failed")
+	var releaseSavepointOnce, releaseRollbackOnce sync.Once
+	releaseSavepoint := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	releaseSavepointDriver := func() { releaseSavepointOnce.Do(func() { close(releaseSavepoint) }) }
+	releaseRollbackDriver := func() { releaseRollbackOnce.Do(func() { close(releaseRollback) }) }
+	releaseDriver := func() {
+		releaseSavepointDriver()
+		releaseRollbackDriver()
+	}
+	t.Cleanup(func() {
+		releaseDriver()
+		if !closeCalled {
+			if err := h.Close(); err != nil && !errors.Is(err, rollbackErr) {
+				t.Errorf("close SQLite database during cleanup: %v", err)
+			}
+		}
+	})
+	if err := h.writer.Close(); err != nil {
+		t.Fatalf("close original writer pool: %v", err)
+	}
+	savepointStarted := make(chan struct{})
+	rollbackStarted := make(chan struct{})
+	h.writer = sql.OpenDB(&blockingExecConnector{blocks: map[string]blockingExec{
+		"SAVEPOINT STORE_WRITE_1":   {started: savepointStarted, release: releaseSavepoint},
+		"ROLLBACK TO STORE_WRITE_1": {started: rollbackStarted, release: releaseRollback, execErr: rollbackErr},
+	}})
+	h.writer.SetMaxOpenConns(1)
+	h.serverAdminGuard = false
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	beginDone := make(chan error, 1)
+	go func() {
+		_, err := h.BeginWriteTx(ctx)
+		beginDone <- err
+	}()
+	select {
+	case <-savepointStarted:
+	case <-time.After(time.Second):
+		t.Fatal("begin did not reach the blocked savepoint")
+	}
+	cancel()
+	select {
+	case err := <-beginDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("BeginWriteTx() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("BeginWriteTx did not return after cancellation")
+	}
+	releaseSavepointDriver()
+	select {
+	case <-rollbackStarted:
+	case <-time.After(time.Second):
+		t.Fatal("cancellation cleanup did not reach savepoint rollback")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- h.Close() }()
+	select {
+	case <-h.writerGroup.stop:
+	case <-time.After(time.Second):
+		t.Fatal("DB.Close did not stop the grouped writer")
+	}
+	releaseRollbackDriver()
+	closeErr := <-closeDone
+	closeCalled = true
+	if !errors.Is(closeErr, rollbackErr) {
+		t.Fatalf("DB.Close() error = %v, want canceled savepoint rollback error %v", closeErr, rollbackErr)
+	}
+}
+
+func TestBeginWriteTxSavepointRollbackFailureIsReportedByDBClose(t *testing.T) {
+	h, err := Open(filepath.Join(t.TempDir(), "begin-write-savepoint-rollback-error.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite database: %v", err)
+	}
+	wantCloseError := false
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil && !wantCloseError {
+			t.Errorf("close SQLite database: %v", err)
+		}
+	})
+
+	tx, err := h.BeginWriteTx(context.Background())
+	if err != nil {
+		t.Fatalf("begin write transaction: %v", err)
+	}
+	cleanupWriteTx(t, tx)
+	if _, err := tx.ExecContext(context.Background(), "RELEASE store_write_1"); err != nil {
+		t.Fatalf("release caller savepoint: %v", err)
+	}
+	rollbackErr := tx.Rollback()
+	if rollbackErr == nil {
+		t.Fatal("rollback succeeded after its caller savepoint was released")
+	}
+
+	closeErr := h.Close()
+	wantCloseError = true
+	if !errors.Is(closeErr, rollbackErr) {
+		t.Fatalf("DB.Close() error = %v, want grouped rollback error %v", closeErr, rollbackErr)
 	}
 }
 
@@ -4632,6 +5828,119 @@ func migrationFS(files ...migrationFile) fs.FS {
 	return mapped
 }
 
+func TestMessageWriteSequenceMigrationSeedsExistingIDs(t *testing.T) {
+	ctx := context.Background()
+	migrationRoot, err := fs.Sub(embeddedMigrations, "migrations_sqlite")
+	if err != nil {
+		t.Fatalf("locate embedded migrations: %v", err)
+	}
+	sources, err := readMigrations(migrationRoot)
+	if err != nil {
+		t.Fatalf("read embedded migrations: %v", err)
+	}
+	const priorMigrationOrder = 20261213000001
+	var priorMigrations []migrationFile
+	for _, source := range sources {
+		if source.order > priorMigrationOrder {
+			break
+		}
+		priorMigrations = append(priorMigrations, migration(source.name, string(source.sql)))
+	}
+	if len(priorMigrations) == 0 || !strings.HasPrefix(priorMigrations[len(priorMigrations)-1].name, "20261213000001_") {
+		t.Fatalf("prior migration set does not end at %d: %v", priorMigrationOrder, priorMigrations)
+	}
+
+	const (
+		fanoutID     int64 = 82_001
+		secretChatID int64 = 83_001
+	)
+	path := filepath.Join(t.TempDir(), "message-write-sequences.db")
+	h, err := openWithMigrations(ctx, path, testKey(), Options{}, migrationFS(priorMigrations...))
+	if err != nil {
+		t.Fatalf("open database before sequence migration: %v", err)
+	}
+	h.serverAdminGuard = false
+	for _, statement := range []string{
+		`UPDATE server_administration SET election_closed = 1 WHERE singleton_id = 1`,
+		`INSERT INTO users (id, phone) VALUES (1, '+15550000001'), (2, '+15550000002')`,
+		`INSERT INTO messages (owner_id, local_id, peer_id, from_id, message, "out", fanout_id)
+		 VALUES (1, 1, 2, 1, 'existing fanout row', 1, 82001)`,
+		`INSERT INTO secret_chats (id, admin_id, participant_id, state) VALUES (83001, 1, 2, 'active')`,
+	} {
+		if _, err := h.ExecContext(ctx, statement); err != nil {
+			closeErr := h.Close()
+			t.Fatalf("seed pre-migration row with %q: %v", statement, errors.Join(err, closeErr))
+		}
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close database before sequence migration: %v", err)
+	}
+
+	h, err = openWithMigrations(ctx, path, testKey(), Options{}, migrationRoot)
+	if err != nil {
+		t.Fatalf("apply message write sequence migration: %v", err)
+	}
+	h.serverAdminGuard = false
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("close database after sequence migration: %v", err)
+		}
+	})
+	nextID := func(query string) (int64, error) {
+		rows, err := h.WriteQueryContext(ctx, query)
+		if err != nil {
+			return 0, err
+		}
+		if !rows.Next() {
+			if err := rows.Err(); err != nil {
+				return 0, errors.Join(err, rows.Close())
+			}
+			return 0, errors.Join(sql.ErrNoRows, rows.Close())
+		}
+		var value int64
+		if err := rows.Scan(&value); err != nil {
+			return 0, errors.Join(err, rows.Close())
+		}
+		if rows.Next() {
+			return 0, errors.Join(errors.New("sequence allocator returned multiple rows"), rows.Close())
+		}
+		if err := rows.Err(); err != nil {
+			return 0, errors.Join(err, rows.Close())
+		}
+		return value, rows.Close()
+	}
+	for _, sequence := range []struct {
+		name  string
+		query string
+		prior int64
+	}{
+		{
+			name: "message fanout",
+			query: `INSERT INTO _sqlite_allocator_sequences (name, value)
+				VALUES ('message_fanout_seq', 1)
+				ON CONFLICT (name) DO UPDATE SET value = value + 1
+				RETURNING value`,
+			prior: fanoutID,
+		},
+		{
+			name: "secret chat",
+			query: `INSERT INTO _sqlite_allocator_sequences (name, value)
+				VALUES ('secret_chats_id_seq', 1)
+				ON CONFLICT (name) DO UPDATE SET value = value + 1
+				RETURNING value`,
+			prior: secretChatID,
+		},
+	} {
+		next, err := nextID(sequence.query)
+		if err != nil {
+			t.Fatalf("allocate next %s ID: %v", sequence.name, err)
+		}
+		if next <= sequence.prior {
+			t.Errorf("next %s ID = %d, want greater than existing ID %d", sequence.name, next, sequence.prior)
+		}
+	}
+}
+
 func pragmaString(t *testing.T, db *sql.DB, name string) string {
 	t.Helper()
 	var value string
@@ -4925,6 +6234,7 @@ type blockingExecConnector struct {
 	releaseExec <-chan struct{}
 	cancelErr   error
 	blocks      map[string]blockingExec
+	queryBlocks map[string]blockingQuery
 	mu          sync.Mutex
 	queries     []string
 }
@@ -4944,6 +6254,12 @@ type blockingExec struct {
 	release   <-chan struct{}
 	cancelErr error
 	execErr   error
+}
+
+type blockingQuery struct {
+	started  chan<- struct{}
+	release  <-chan struct{}
+	closeErr error
 }
 
 type recordChannelHandler struct {
@@ -5023,6 +6339,20 @@ func (conn *blockingExecConn) ExecContext(ctx context.Context, query string, _ [
 		}
 	}
 	return driver.RowsAffected(1), nil
+}
+
+func (conn *blockingExecConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	queryKey := strings.ToUpper(strings.TrimSpace(query))
+	conn.connector.mu.Lock()
+	conn.connector.queries = append(conn.connector.queries, query)
+	block, hasBlock := conn.connector.queryBlocks[queryKey]
+	conn.connector.mu.Unlock()
+	if !hasBlock {
+		return nil, fmt.Errorf("unsupported test query %q", query)
+	}
+	close(block.started)
+	<-block.release
+	return &rowsCloseErrorRows{closeErr: block.closeErr}, nil
 }
 
 type rollbackFailureConnector struct {

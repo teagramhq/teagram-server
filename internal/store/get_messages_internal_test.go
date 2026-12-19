@@ -8,7 +8,7 @@ import (
 )
 
 func TestMessagesForLookupSnapshotKeepsEstablishedMembershipView(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query NextFanoutID")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query EntitledUserIDs")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

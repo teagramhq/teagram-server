@@ -440,6 +440,21 @@ func (q *Queries) InsertSecretChat(ctx context.Context, arg InsertSecretChatPara
 	return i, err
 }
 
+const nextSecretChatID = `-- name: NextSecretChatID :one
+INSERT INTO _sqlite_allocator_sequences (name, value)
+VALUES ('secret_chats_id_seq', 1)
+ON CONFLICT (name) DO UPDATE SET value = value + 1
+RETURNING value;
+`
+
+// Server-allocated chat id. Ids are never reused, including by a discarded chat.
+func (q *Queries) NextSecretChatID(ctx context.Context) (int64, error) {
+	row := q.WriteQueryRowContext(ctx, nextSecretChatID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const secretChatByID = `-- name: SecretChatByID :one
 SELECT * FROM secret_chats WHERE id = ?1;
 

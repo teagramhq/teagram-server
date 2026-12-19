@@ -122,7 +122,7 @@ func (c SecretChat) Other(userID int64) int64 {
 // CreateSecretChatRequest allocates a chat id and writes the 'requested' row for
 // adminID, storing both g_a and its SHA-256. It returns ErrSecretChatsTooMany
 // when adminID already holds MaxOutstandingSecretChats outstanding requests,
-// and ErrYouBlockedUser, before anything is charged or allocated, when adminID
+// and ErrYouBlockedUser, before anything is charged or written, when adminID
 // has blocked participantID. When participantID has blocked adminID the row is
 // written withheld: adminID's answer, dedup, cap and budget are unchanged, and
 // the participant never sees it.
@@ -130,12 +130,14 @@ func (c SecretChat) Other(userID int64) int64 {
 // budget is the per-account allowance for creating rows, charged inside this
 // transaction; a zero RateLimitConfig leaves the call unbudgeted. The order
 // inside the transaction is deliberate: dedup, then the block decision, then the
-// outstanding cap, then the charge, then the id allocation and the insert. Only
-// an otherwise valid new row pays. A dedup hit, a block refusal and a cap refusal
-// return before the charge, so they leave the counter untouched, and a refusal
-// from the budget returns before nextval, so rows, the id sequence and the
-// counter are all unchanged. Dedup comes before the block decision so a resend
-// returns the stored answer, withheld or not, whatever the block state is now.
+// outstanding cap, then the charge, then the id allocation and the insert. Only an
+// otherwise valid new row pays. A dedup hit, a block refusal and a cap refusal
+// leave the budget counter untouched, and a refusal from the budget rolls its
+// charge back. SQLite allocates the ID in this transaction only after every
+// refusal and the budget charge have passed. The returned ID is not exposed
+// unless the row and sequence update commit together. Dedup comes before the
+// block decision so a resend returns the stored answer, withheld or not,
+// whatever the block state is now.
 //
 // When randomID is non-zero, a prior row with the same (adminID, randomID) is
 // returned instead of creating a new one. This implements client-side dedup: a
@@ -200,7 +202,8 @@ func (s *Store) CreateSecretChatRequest(ctx context.Context, adminID, participan
 		return SecretChat{}, false, err
 	}
 
-	id, err := qtx.NextSecretChatID(ctx)
+	var id int64
+	id, err = qtx.NextSecretChatID(ctx)
 	if err != nil {
 		return SecretChat{}, false, fmt.Errorf("next id: %w", err)
 	}
