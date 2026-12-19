@@ -17,6 +17,7 @@ TestAmbiguousAssemblyClaimDiscardsConnection	uses StorePool raw SQL to force an 
 TestAssemblyCleanupRacingResaveLeavesNoUnnamedObject	calls SQLite PENDING query UpsertUploadPart
 TestAssemblyConcurrencyLeavesPoolHeadroom	tests PostgreSQL pool headroom configuration
 TestAssemblyConcurrencyScalesWithPool	tests PostgreSQL pool headroom configuration
+TestAccountLastActivityMigrationInitializesExistingAccounts	uses PostgreSQL migration history and schema inspection
 TestAssignOperatorServerAdministrator	uses PostgreSQL table locks and raw singleton fixtures
 TestAssignOperatorServerAdministratorIsIdempotent	uses PostgreSQL table locks and raw singleton fixtures
 TestAssignOperatorServerAdministratorRejectsElectionState	uses PostgreSQL table locks and raw singleton fixtures

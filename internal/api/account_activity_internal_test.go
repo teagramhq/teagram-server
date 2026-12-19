@@ -126,54 +126,68 @@ func TestAuthenticatedActivityMissingStoreFailsRPC(t *testing.T) {
 	}
 }
 
-func TestAuthenticatedActivityTemporaryUnboundDoesNotTouchAccount(t *testing.T) {
-	ctx := context.Background()
-	key := make([]byte, 32)
-	key[0] = 42
-	path := filepath.Join(t.TempDir(), "unbound-account-activity.db")
-	s, err := store.Open(ctx, "sqlite:"+path, key, store.WithoutBlobStore())
-	if err != nil {
-		t.Fatalf("open SQLite store: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := s.Close(); err != nil {
-			t.Errorf("close SQLite store: %v", err)
-		}
-	})
-	user, err := s.CreateUser(ctx, "+15551234573")
-	if err != nil {
-		t.Fatalf("create user: %v", err)
-	}
-	rawDB := openAccountActivitySQLiteDB(t, path, key)
-	const staleActivity int64 = 1577836800000000
-	if _, err := rawDB.ExecContext(ctx, "UPDATE users SET last_activity_at = ? WHERE id = ?", staleActivity, user.ID); err != nil {
-		t.Fatalf("make account activity stale: %v", err)
-	}
+func TestAuthenticatedActivityTracksTemporaryKeyBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		keyKind     mtproto.AuthKeyKind
+		wantTouched bool
+	}{
+		{name: "unbound", keyKind: mtproto.AuthKeyTemporaryUnbound},
+		{name: "bound", keyKind: mtproto.AuthKeyTemporaryBound, wantTouched: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			key := make([]byte, 32)
+			key[0] = 42
+			path := filepath.Join(t.TempDir(), "account-activity.db")
+			s, err := store.Open(ctx, "sqlite:"+path, key, store.WithoutBlobStore())
+			if err != nil {
+				t.Fatalf("open SQLite store: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := s.Close(); err != nil {
+					t.Errorf("close SQLite store: %v", err)
+				}
+			})
+			user, err := s.CreateUser(ctx, "+15551234573")
+			if err != nil {
+				t.Fatalf("create user: %v", err)
+			}
+			rawDB := openAccountActivitySQLiteDB(t, path, key)
+			const staleActivity int64 = 1577836800000000
+			if _, err := rawDB.ExecContext(ctx, "UPDATE users SET last_activity_at = ? WHERE id = ?", staleActivity, user.ID); err != nil {
+				t.Fatalf("make account activity stale: %v", err)
+			}
 
-	nextCalled := false
-	h := &authenticatedActivityHandler{
-		next: mtproto.HandlerFunc(func(*mtproto.Conn, *mtproto.Request) error {
-			nextCalled = true
-			return nil
-		}),
-		store: s,
-		log:   slog.New(slog.DiscardHandler),
-	}
-	req := &mtproto.Request{Ctx: ctx, UserID: user.ID, KeyKind: mtproto.AuthKeyTemporaryUnbound}
-	mtproto.MarkRequestTailnetForTesting(req)
-	if err := h.OnMessage(&mtproto.Conn{}, req); err != nil {
-		t.Fatalf("unbound activity request: %v", err)
-	}
-	if !nextCalled {
-		t.Fatal("unbound request was not dispatched")
-	}
+			nextCalled := false
+			h := &authenticatedActivityHandler{
+				next: mtproto.HandlerFunc(func(*mtproto.Conn, *mtproto.Request) error {
+					nextCalled = true
+					return nil
+				}),
+				store: s,
+				log:   slog.New(slog.DiscardHandler),
+			}
+			req := &mtproto.Request{Ctx: ctx, UserID: user.ID, KeyKind: tc.keyKind}
+			mtproto.MarkRequestTailnetForTesting(req)
+			if err := h.OnMessage(&mtproto.Conn{}, req); err != nil {
+				t.Fatalf("activity request: %v", err)
+			}
+			if !nextCalled {
+				t.Fatal("request was not dispatched")
+			}
 
-	var got int64
-	if err := rawDB.QueryRowContext(ctx, "SELECT last_activity_at FROM users WHERE id = ?", user.ID).Scan(&got); err != nil {
-		t.Fatalf("read account activity: %v", err)
-	}
-	if got != staleActivity {
-		t.Fatalf("unbound request changed account activity from %d to %d", staleActivity, got)
+			var got int64
+			if err := rawDB.QueryRowContext(ctx, "SELECT last_activity_at FROM users WHERE id = ?", user.ID).Scan(&got); err != nil {
+				t.Fatalf("read account activity: %v", err)
+			}
+			if tc.wantTouched && got <= staleActivity {
+				t.Fatalf("bound temporary key left account activity at %d, want it after %d", got, staleActivity)
+			}
+			if !tc.wantTouched && got != staleActivity {
+				t.Fatalf("unbound temporary key changed account activity from %d to %d", staleActivity, got)
+			}
+		})
 	}
 }
 
