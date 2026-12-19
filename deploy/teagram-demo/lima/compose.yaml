@@ -67,6 +67,7 @@ x-server-environment: &server-environment
   TG_RSA_KEY_PATH: /var/lib/teagramd/server_key.pem
   TG_AUTHKEY_ENC_KEY: ${TG_AUTHKEY_ENC_KEY:?set TG_AUTHKEY_ENC_KEY in the lima env file}
   TG_AUTHKEY_ENC_KEY_FILE: ${TG_AUTHKEY_ENC_KEY_FILE:-/var/lib/teagramd/enc_key.hex}
+  TG_ERASURE_JOURNAL_DIR: /var/lib/teagramd-erasure-journal
   TG_REPLICA_COUNT: "1"
   TG_CLIENT_ADDR_TRUST: cf-connecting-ip
   TG_CLIENT_ADDR_CF_PROXY_CIDRS: 198.18.130.2/32
@@ -92,6 +93,7 @@ x-server: &server
   read_only: true
   volumes:
     - tgkey:/var/lib/teagramd
+    - erasure_journal:/var/lib/teagramd-erasure-journal
     # Blobs sit on the capped filesystem prepared by prepare-blobs.sh. A named
     # volume would live on lima's root disk, so the bind is explicit, and
     # create_host_path refuses to start if the capped mount is missing.
@@ -256,6 +258,7 @@ services:
 volumes:
   pgdata:
   tgkey:
+  erasure_journal:
 
 secrets:
   teagram_demo_turnstile:

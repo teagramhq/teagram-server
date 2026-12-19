@@ -82,6 +82,7 @@ x-demo-server-environment: &demo-server-environment
   TG_TURNSTILE_HOSTNAMES: web.teagram.io,demo.teagram.io
   TG_TURNSTILE_QA_BYPASS_TOKEN_FILE: /run/secrets/teagram_demo_turnstile_qa_bypass
   TG_BLOB_DIR: /var/lib/teagramd-blobs
+  TG_ERASURE_JOURNAL_DIR: /var/lib/teagramd-erasure-journal
   GOMAXPROCS: "1"
   GOMEMLIMIT: 320MiB
 x-demo-seed-environment: &demo-seed-environment
@@ -121,6 +122,7 @@ x-demo-server: &demo-server
   volumes:
     - tgkey:/var/lib/teagramd
     - tgblobs:/var/lib/teagramd-blobs
+    - erasure_journal:/var/lib/teagramd-erasure-journal
     - .state/blob-mode:/run/teagramd/blob-mode:ro
   secrets:
     - teagram_demo_turnstile
@@ -473,6 +475,7 @@ services:
       # Retain the local data volume for the later verified transition and
       # recovery while the default backend uses S3.
       TG_BLOB_DIR: /var/lib/teagramd-blobs
+      TG_ERASURE_JOURNAL_DIR: /var/lib/teagramd-erasure-journal
       <<: [*blob-s3, *media-keys]
     ports:
       # Loopback only. 2443 is unauthenticated at the transport layer, so whoever
@@ -499,6 +502,7 @@ services:
       # are read-only. The runner-owned authority directory stays root-owned
       # and is mounted read-only so the server cannot change its backend mode.
       - tgkey:/var/lib/teagramd
+      - erasure_journal:/var/lib/teagramd-erasure-journal
       - local_tgblobs:/var/lib/teagramd-blobs:ro
       - ./.state/blob-mode:/run/teagramd/blob-mode:ro
       - type: bind
@@ -660,6 +664,7 @@ services:
     volumes:
       - tgkey:/var/lib/teagramd
       - tgblobs:/var/lib/teagramd-blobs
+      - erasure_journal:/var/lib/teagramd-erasure-journal
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -1169,6 +1174,7 @@ services:
       TG_LOG_LOGIN_CODES: "false"
       TG_AUTHKEY_ENC_KEY: ${TG_AUTHKEY_ENC_KEY:-}
       TG_AUTHKEY_ENC_KEY_FILE: /var/lib/teagramd/enc_key.hex
+      TG_ERASURE_JOURNAL_DIR: /var/lib/teagramd-erasure-journal
       TG_RSA_KEY_PATH: /var/lib/teagramd/server_key.pem
       TG_STICKER_IMPORT: "off"
       TG_UPLOADS_DISABLED: "true"
@@ -1180,6 +1186,7 @@ services:
     read_only: true
     volumes:
       - qa_invite_tgkey:/var/lib/teagramd
+      - qa_invite_erasure_journal:/var/lib/teagramd-erasure-journal
       - qa_invite_tgblobs:/var/lib/teagramd-blobs
     depends_on:
       qa-invite-migrate:
@@ -1248,6 +1255,7 @@ services:
 volumes:
   pgdata:
   tgkey:
+  erasure_journal:
   # Retained local data for the later verified transition and recovery. The
   # default S3 render mounts it read-only; the local stack writes its own volume.
   tgblobs:
@@ -1267,6 +1275,9 @@ volumes:
     external: true
   qa_invite_tgblobs:
     name: ${TEAGRAM_QA_INVITE_PROJECT_NAME:-teagram-qa-invite}-blobs
+    external: true
+  qa_invite_erasure_journal:
+    name: ${TEAGRAM_QA_INVITE_PROJECT_NAME:-teagram-qa-invite}-erasure-journal
     external: true
   rustfsdata:
   bot_api_socket:

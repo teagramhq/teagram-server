@@ -33,6 +33,8 @@ spec:
             - >-
               chown 65532:65532 /var/lib/teagramd /var/lib/teagramd-blobs;
               chmod 0700 /var/lib/teagramd /var/lib/teagramd-blobs;
+              chown 65532:65532 /var/lib/teagramd-erasure-journal;
+              chmod 0700 /var/lib/teagramd-erasure-journal;
               chown -R 0:65532 /run/teagramd/blob-mode;
               chmod -R go-w /run/teagramd/blob-mode
           securityContext:
@@ -57,6 +59,9 @@ spec:
               mountPath: /var/lib/teagramd-blobs
             - name: blob-mode
               mountPath: /run/teagramd/blob-mode
+            - name: erasure-journal
+              mountPath: /var/lib/teagramd-erasure-journal
+              readOnly: false
         - name: wait-for-database-migrations
           image: mirror.gcr.io/library/postgres:18-alpine@sha256:3b0ef735388b2cb097fc29b8bb421d86d57d0ddbe7aa1fbd6493e06d65028503
           imagePullPolicy: IfNotPresent
@@ -200,6 +205,8 @@ spec:
               value: /var/lib/teagramd-blobs
             - name: TG_AUTHKEY_ENC_KEY_FILE
               value: /var/lib/teagramd/enc_key.hex
+            - name: TG_ERASURE_JOURNAL_DIR
+              value: /var/lib/teagramd-erasure-journal
           ports:
             - name: mtproto
               containerPort: 2443
@@ -256,6 +263,9 @@ spec:
           volumeMounts:
             - name: key-data
               mountPath: /var/lib/teagramd
+            - name: erasure-journal
+              mountPath: /var/lib/teagramd-erasure-journal
+              readOnly: false
             - name: legacy-blobs
               mountPath: /var/lib/teagramd-blobs
               readOnly: true
@@ -272,6 +282,9 @@ spec:
               mountPath: /run/teagramd/media-keys
               readOnly: true
       volumes:
+        - name: erasure-journal
+          persistentVolumeClaim:
+            claimName: teagramd-erasure-journal
         - name: teagramd-blob-credentials
           secret:
             secretName: teagramd-blob-credentials

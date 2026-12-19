@@ -55,6 +55,7 @@ compose() {
 }
 
 # shellcheck source=deploy/qa-invite/tls.sh
+# shellcheck disable=SC1091 # SCRIPT_DIR resolves the fixture helper at runtime.
 source "$SCRIPT_DIR/tls.sh"
 
 cleanup() {
@@ -68,7 +69,7 @@ cleanup() {
   fi
   if ((VOLUMES_CREATED)); then
     local volume
-    for volume in "$PROJECT-postgres" "$PROJECT-identity" "$PROJECT-blobs"; do
+    for volume in "$PROJECT-postgres" "$PROJECT-identity" "$PROJECT-blobs" "$PROJECT-erasure-journal"; do
       if docker volume inspect "$volume" >/dev/null 2>&1 && ! docker volume rm "$volume" >/dev/null; then
         printf 'qa-invite browser flow: isolated volume cleanup failed\n' >&2
         result=1
@@ -218,6 +219,7 @@ VOLUMES_CREATED=1
 docker volume create "$PROJECT-postgres" >/dev/null
 docker volume create "$PROJECT-identity" >/dev/null
 docker volume create "$PROJECT-blobs" >/dev/null
+docker volume create "$PROJECT-erasure-journal" >/dev/null
 [[ -s "$STICKER_BUNDLE_DIR/manifest.json" ]] || fail 'validated sticker bundle is unavailable'
 
 if ! bash "$SCRIPT_DIR/build-server-image.sh" "$REPO_ROOT/Dockerfile" "$TMP_ROOT/Dockerfile.dockerhub" "$IMAGE_BUILD_LOG" -- \
