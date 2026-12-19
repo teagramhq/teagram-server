@@ -174,14 +174,16 @@ func (s *Server) exchangeWithRSADecrypt(
 		return authKeyExchangeResult{}, fmt.Errorf("generate pq: %w", err)
 	}
 
+	var lastResPQ mt.ResPQ
 sendResPQ:
 	logger.DebugContext(ctx, "Sending ResPQ", "pq", pq.String())
-	if err := write(&mt.ResPQ{
+	lastResPQ = mt.ResPQ{
 		Pq:                          pq.Bytes(),
 		Nonce:                       req.nonce,
 		ServerNonce:                 serverNonce,
 		ServerPublicKeyFingerprints: []int64{s.key.Fingerprint()},
-	}); err != nil {
+	}
+	if err := write(&lastResPQ); err != nil {
 		return authKeyExchangeResult{}, err
 	}
 
@@ -198,6 +200,10 @@ sendResPQ:
 		logger.DebugContext(ctx, "Received client ReqDHParamsRequest")
 	}
 
+	if err := validateServerExchangeReqDHParams(dhParams.dh, lastResPQ); err != nil {
+		return authKeyExchangeResult{}, keyNotFound(err)
+	}
+
 	decryptedInner, err := decryptRSA(dhParams.dh.EncryptedData, s.key.RSA)
 	if err != nil {
 		return authKeyExchangeResult{}, keyNotFound(err)
@@ -206,6 +212,9 @@ sendResPQ:
 	d, err := mt.DecodePQInnerData(b)
 	if err != nil {
 		return authKeyExchangeResult{}, err
+	}
+	if err := validateServerExchangePQInnerData(d, dhParams.dh, lastResPQ); err != nil {
+		return authKeyExchangeResult{}, keyNotFound(err)
 	}
 
 	temporary := false
@@ -321,6 +330,47 @@ sendResPQ:
 		temporary: temporary,
 		expiresIn: expiresIn,
 	}, nil
+}
+
+func validateServerExchangeReqDHParams(req mt.ReqDHParamsRequest, resPQ mt.ResPQ) error {
+	if req.Nonce != resPQ.Nonce {
+		return errors.New("req_DH_params nonce does not match resPQ")
+	}
+	if req.ServerNonce != resPQ.ServerNonce {
+		return errors.New("req_DH_params server_nonce does not match resPQ")
+	}
+	p := new(big.Int).SetBytes(req.P)
+	q := new(big.Int).SetBytes(req.Q)
+	if p.Cmp(q) >= 0 {
+		return errors.New("req_DH_params p must be less than q")
+	}
+	if new(big.Int).Mul(p, q).Cmp(new(big.Int).SetBytes(resPQ.Pq)) != 0 {
+		return errors.New("req_DH_params p and q product does not match resPQ pq")
+	}
+	return nil
+}
+
+func validateServerExchangePQInnerData(
+	inner mt.PQInnerDataClass,
+	req mt.ReqDHParamsRequest,
+	resPQ mt.ResPQ,
+) error {
+	if new(big.Int).SetBytes(inner.GetPq()).Cmp(new(big.Int).SetBytes(resPQ.Pq)) != 0 {
+		return errors.New("inner pq does not match resPQ pq")
+	}
+	if new(big.Int).SetBytes(inner.GetP()).Cmp(new(big.Int).SetBytes(req.P)) != 0 {
+		return errors.New("inner p does not match req_DH_params p")
+	}
+	if new(big.Int).SetBytes(inner.GetQ()).Cmp(new(big.Int).SetBytes(req.Q)) != 0 {
+		return errors.New("inner q does not match req_DH_params q")
+	}
+	if inner.GetNonce() != req.Nonce {
+		return errors.New("inner nonce does not match req_DH_params nonce")
+	}
+	if inner.GetServerNonce() != req.ServerNonce {
+		return errors.New("inner server_nonce does not match req_DH_params server_nonce")
+	}
+	return nil
 }
 
 func serverExchangeAuthKey(gB, a, dhPrime *big.Int) (crypto.Key, error) {
