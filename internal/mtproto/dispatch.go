@@ -332,8 +332,7 @@ func bodyHasDeclaredLayer(body *bin.Buffer, depth int) bool {
 		if err := packed.Decode(b); err != nil {
 			return false
 		}
-		_, hasLayer := declaredLayerFromBody(&bin.Buffer{Buf: packed.Data})
-		return hasLayer
+		return bodyHasDeclaredLayer(&bin.Buffer{Buf: packed.Data}, depth+1)
 	case proto.MessageContainerTypeID:
 		var container proto.MessageContainer
 		if err := container.Decode(b); err != nil {
@@ -374,8 +373,7 @@ func requestBodyHasDeclaredLayer(req *Request) bool {
 		}
 		req.gzipBody = &bin.Buffer{Buf: packed.Data}
 	}
-	_, hasLayer := declaredLayerFromBody(req.gzipBody)
-	return hasLayer
+	return bodyHasDeclaredLayer(req.gzipBody, 1)
 }
 
 func requestBindsAuthorization(body *bin.Buffer, depth int) bool {

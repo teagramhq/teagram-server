@@ -95,7 +95,7 @@ func TestReadAheadAcksDropStaleBinding(t *testing.T) {
 				}
 				frame := ackTestFrame(t, key, staleID, body)
 				c.writeMu.Lock()
-				c.queueReadAheadAcks(frame)
+				admission := c.queueReadAheadAcks(frame)
 				// Reproduce the binding update and queue reset performed under
 				// writeMu by setSession/setKey, before deferred enqueue can run.
 				switch change {
@@ -109,6 +109,7 @@ func TestReadAheadAcksDropStaleBinding(t *testing.T) {
 				}
 				c.pendingAcks = nil
 				c.writeMu.Unlock()
+				c.finishReadAheadAckAdmission(admission, true)
 				c.queueAcks(freshID)
 
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -370,6 +371,123 @@ func hasAckMessageID(t *testing.T, conn *registrationTestFrameConn, key tdcrypto
 		}
 	}
 	return false
+}
+
+type movedRegistrationAckStore struct {
+	key              tdcrypto.AuthKey
+	lookups          atomic.Int32
+	registrationRead chan struct{}
+	releaseRead      chan struct{}
+	releaseOnce      sync.Once
+}
+
+func (s *movedRegistrationAckStore) Save(context.Context, tdcrypto.AuthKey) error { return nil }
+
+func (s *movedRegistrationAckStore) Get(context.Context, [8]byte, time.Duration) (tdcrypto.AuthKey, int64, bool, PendingLogin, bool, error) {
+	return s.key, 0, false, PendingLogin{}, true, nil
+}
+
+func (s *movedRegistrationAckStore) Resolve(_ context.Context, id [8]byte, _ time.Duration) (AuthKeyResolution, bool, error) {
+	if id != s.key.ID {
+		return AuthKeyResolution{}, false, nil
+	}
+	switch s.lookups.Add(1) {
+	case 1, 2:
+		return NewPermanentAuthKeyResolution(s.key, 7, false, PendingLogin{}), true, nil
+	case 3:
+		return NewPermanentAuthKeyResolution(s.key, 8, false, PendingLogin{}), true, nil
+	case 4:
+		close(s.registrationRead)
+		<-s.releaseRead
+		return NewPermanentAuthKeyResolution(s.key, 9, false, PendingLogin{}), true, nil
+	default:
+		return NewPermanentAuthKeyResolution(s.key, 9, false, PendingLogin{}), true, nil
+	}
+}
+
+func (s *movedRegistrationAckStore) Touch(context.Context, [8]byte) error { return nil }
+
+func (s *movedRegistrationAckStore) releaseRegistrationRead() {
+	s.releaseOnce.Do(func() { close(s.releaseRead) })
+}
+
+func TestReadAheadAckWaitsForItsFrameRegistration(t *testing.T) {
+	for _, container := range []bool{false, true} {
+		name := "standalone"
+		if container {
+			name = "container"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			key := ackTestKey()
+			store := &movedRegistrationAckStore{
+				key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
+			}
+			firstID, readAheadID := int64(2<<32), int64(3<<32)
+			var readAheadBody bin.Encoder = &tg.HelpGetConfigRequest{}
+			wantAckID := readAheadID
+			if container {
+				var inner bin.Buffer
+				if err := readAheadBody.Encode(&inner); err != nil {
+					t.Fatalf("encode container request: %v", err)
+				}
+				wantAckID = 4 << 32
+				readAheadBody = &proto.MessageContainer{Messages: []proto.Message{{
+					ID: wantAckID, SeqNo: 1, Bytes: inner.Len(), Body: inner.Copy(),
+				}}}
+			}
+			frames := newHeldEOFRegistrationFrameConn(
+				authorizationFrame(t, key, 42, firstID, &tg.HelpGetConfigRequest{}),
+				ackTestFrame(t, key, readAheadID, readAheadBody),
+			)
+			t.Cleanup(func() {
+				store.releaseRegistrationRead()
+				frames.releaseEOF()
+			})
+			var handled atomic.Int32
+			server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+				handled.Add(1)
+				return c.SendResult(req, &tg.BoolTrue{})
+			}), nil)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			served := make(chan error, 1)
+			go func() {
+				served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil)
+			}()
+			select {
+			case <-store.registrationRead:
+			case <-ctx.Done():
+				t.Fatal("moved-binding registration read did not block")
+			}
+			select {
+			case <-time.After(ackDelay + 200*time.Millisecond):
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for the read-ahead acknowledgement delay")
+			}
+			if hasAckMessageID(t, frames.registrationTestFrameConn, key, wantAckID) {
+				t.Fatalf("read-ahead message %d was acknowledged before its registration decision", wantAckID)
+			}
+
+			store.releaseRegistrationRead()
+			select {
+			case err := <-served:
+				if err != nil {
+					t.Fatalf("serveConnWithContexts = %v, want clean binding-move refusal", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("serveConnWithContexts did not finish after registration was refused")
+			}
+			if got := handled.Load(); got != 1 {
+				t.Fatalf("handler calls = %d, want only the registered first frame", got)
+			}
+			if hasAckMessageID(t, frames.registrationTestFrameConn, key, wantAckID) {
+				t.Fatalf("refused read-ahead message %d was acknowledged", wantAckID)
+			}
+		})
+	}
 }
 
 // lockedLogSink records slog records from any goroutine.

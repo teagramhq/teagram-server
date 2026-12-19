@@ -15,9 +15,10 @@ const (
 )
 
 type peerFrameResult struct {
-	frame      *bin.Buffer
-	receivedAt time.Time
-	err        error
+	frame        *bin.Buffer
+	receivedAt   time.Time
+	ackAdmission *readAheadAckAdmission
+	err          error
 }
 
 // peerFrameReader owns all receives after RPC admission. Its queue and byte
@@ -25,6 +26,7 @@ type peerFrameResult struct {
 // One receive may cross the byte threshold, but never the frame threshold.
 type peerFrameReader struct {
 	server     *Server
+	requestCtx context.Context
 	transport  transport.Conn
 	conn       *Conn
 	frames     chan peerFrameResult
@@ -71,8 +73,22 @@ func (r *peerFrameReader) run() {
 				frame := new(bin.Buffer)
 				err := r.transport.Recv(context.Background(), frame)
 				receivedAt := time.Now()
+				var ackAdmission *readAheadAckAdmission
 				if err == nil {
-					r.conn.queueReadAheadAcks(frame.Buf)
+					ackAdmission = r.conn.queueReadAheadAcks(frame.Buf)
+					if ackAdmission != nil && ackAdmission.hasAcks && r.conn.readAheadAuthBindings.Load() == 0 {
+						ctx := r.requestCtx
+						if ctx == nil {
+							ctx = context.Background()
+						}
+						resolved, found, resolveErr := resolveAuthKey(ctx, r.server.keys, ackAdmission.authKeyID, r.server.pendingLoginLifetime)
+						ackAdmission.resolution = readAheadAuthKeyResolution{
+							resolved: resolved, found: found, err: resolveErr, ready: true,
+						}
+						if resolveErr == nil && found && r.conn.readAheadRegistrationMatches(resolved) {
+							r.conn.finishReadAheadAckAdmission(ackAdmission, true)
+						}
+					}
 				} else {
 					r.conn.observePeerDisconnect()
 					if r.conn.closeSource.Load() == closeSourcePeer {
@@ -81,7 +97,7 @@ func (r *peerFrameReader) run() {
 						}
 					}
 				}
-				result <- peerFrameResult{frame: frame, receivedAt: receivedAt, err: err}
+				result <- peerFrameResult{frame: frame, receivedAt: receivedAt, ackAdmission: ackAdmission, err: err}
 			}()
 		}
 		var output chan peerFrameResult
@@ -113,16 +129,16 @@ func (r *peerFrameReader) run() {
 	}
 }
 
-func (r *peerFrameReader) next(drainCtx context.Context, readDeadline time.Time, idleDeadline bool) (*bin.Buffer, time.Time, error) {
+func (r *peerFrameReader) next(drainCtx context.Context, readDeadline time.Time, idleDeadline bool) (*bin.Buffer, time.Time, *readAheadAckAdmission, error) {
 	if err := drainCtx.Err(); err != nil {
-		return nil, time.Time{}, errServerDraining
+		return nil, time.Time{}, nil, errServerDraining
 	}
 	r.start()
 	if !r.enabled {
 		select {
 		case r.demand <- struct{}{}:
 		case <-drainCtx.Done():
-			return nil, time.Time{}, errServerDraining
+			return nil, time.Time{}, nil, errServerDraining
 		}
 	}
 	timeout := r.server.readTimeout
@@ -136,19 +152,19 @@ func (r *peerFrameReader) next(drainCtx context.Context, readDeadline time.Time,
 	defer timer.Stop()
 	select {
 	case result := <-r.frames:
-		return result.frame, result.receivedAt, result.err
+		return result.frame, result.receivedAt, result.ackAdmission, result.err
 	case <-drainCtx.Done():
 		r.server.preserveDrainReadDeadline(r.transport)
-		return nil, time.Time{}, errServerDraining
+		return nil, time.Time{}, nil, errServerDraining
 	case <-timer.C:
 		if err := r.conn.closeServer(); err != nil && !isDisconnect(err) {
 			r.conn.log.Info("close connection at read deadline", "err", err)
 		}
 		r.join()
 		if idleDeadline {
-			return nil, time.Time{}, fmt.Errorf("%w: %w", errIdleReadTimeout, context.DeadlineExceeded)
+			return nil, time.Time{}, nil, fmt.Errorf("%w: %w", errIdleReadTimeout, context.DeadlineExceeded)
 		}
-		return nil, time.Time{}, context.DeadlineExceeded
+		return nil, time.Time{}, nil, context.DeadlineExceeded
 	}
 }
 

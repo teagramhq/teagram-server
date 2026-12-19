@@ -741,6 +741,7 @@ func TestRPCHandleReportsReplacedSessionCreatedBarrier(t *testing.T) {
 	var original *sessionCreatedBarrier
 	err := server.rpcHandle(
 		context.Background(), conn, b, 7, false, netip.Addr{}, nil,
+		nil,
 		HandlerFunc(func(*Conn, *Request) error {
 			handled.Store(true)
 			return nil
