@@ -1643,9 +1643,9 @@ func (c *Conn) pushToReadySession(
 
 // PushDialogFilterRecovery writes a claimed recovery nudge only while the
 // connection still has the owner, session and claim that were captured before
-// the asynchronous write was scheduled. The binding check and write share
-// writeMu with session rebinding, so an old session's repair cannot reach a
-// newly bound session for the same owner.
+// the asynchronous write was scheduled. It waits for the current session's
+// new_session_created decision and rechecks its barrier under writeMu, so the
+// push cannot precede that decision or reach a replaced session.
 func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int64, claimID uint64, enc bin.Encoder) (bool, error) {
 	if !c.beginPush() {
 		return false, nil
@@ -1653,6 +1653,14 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 	defer c.finishPush()
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
+
+	barrier, err := c.waitForSessionCreated(ctx)
+	if err != nil {
+		return false, fmt.Errorf("push [%T]: %w", enc, c.notAttemptedPushError(enc, err))
+	}
+	if c.temporaryKeyExpired() {
+		return false, nil
+	}
 
 	var sendErr error
 	var attempted, pushed bool
@@ -1666,27 +1674,56 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 		var b bin.Buffer
 		encodeErr := layered.Encode(&b)
 		var encodeFailure error
-		retry := c.withDeclaredLayerWrite(layer, known, func() {
-			if encodeErr != nil {
-				encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
-				return
+		var retryLayer, retrySession bool
+		for {
+			retrySession = false
+			retryLayer = c.withDeclaredLayerWrite(layer, known, func() {
+				if encodeErr != nil {
+					encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
+					return
+				}
+				if err := c.writeContextError(ctx); err != nil {
+					sendErr = c.notAttemptedPushError(layered, err)
+					return
+				}
+				if c.sessionCreated.Load() != barrier {
+					retrySession = true
+					return
+				}
+				if barrier != nil {
+					select {
+					case <-barrier.done:
+						if barrierErr := barrier.wait(ctx); barrierErr != nil {
+							sendErr = c.notAttemptedPushError(layered, barrierErr)
+							return
+						}
+					default:
+						retrySession = true
+						return
+					}
+				}
+				state := c.dialogFilterRecovery.Load()
+				if c.owner != owner || c.sessionID != session || state == nil || state.owner != owner || state.session != session || !state.initialized || !state.inFlight || state.claimID != claimID {
+					return
+				}
+				if c.temporaryKeyExpired() {
+					return
+				}
+				attempted = true
+				sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
+				pushed = sendErr == nil
+			})
+			if retryLayer || encodeFailure != nil || sendErr != nil || !retrySession {
+				break
 			}
-			if err := c.writeContextError(ctx); err != nil {
-				sendErr = c.notAttemptedPushError(layered, err)
-				return
+			nextBarrier, waitErr := c.waitForSessionCreated(ctx)
+			if waitErr != nil {
+				sendErr = c.notAttemptedPushError(enc, waitErr)
+				break
 			}
-			state := c.dialogFilterRecovery.Load()
-			if c.owner != owner || c.sessionID != session || state == nil || state.owner != owner || state.session != session || !state.initialized || !state.inFlight || state.claimID != claimID {
-				return
-			}
-			if c.temporaryKeyExpired() {
-				return
-			}
-			attempted = true
-			sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
-			pushed = sendErr == nil
-		})
-		if retry {
+			barrier = nextBarrier
+		}
+		if retryLayer {
 			if attempt == maxDeclaredLayerEncodeAttempts-1 {
 				return false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(errDeclaredLayerChangedDuringEncode))
 			}
@@ -1694,6 +1731,9 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 		}
 		if encodeFailure != nil {
 			return false, encodeFailure
+		}
+		if sendErr != nil {
+			break
 		}
 		break
 	}

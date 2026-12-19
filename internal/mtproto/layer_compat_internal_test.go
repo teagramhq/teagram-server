@@ -137,6 +137,88 @@ func TestPushToUsesDeclaredLayerReplyHeaderForm(t *testing.T) {
 	}
 }
 
+func TestPushDialogFilterRecoveryWaitsForSessionCreated(t *testing.T) {
+	key := layerCompatTestKey()
+	transport := &layerCompatTransport{}
+	conn := NewTestConn(transport, key)
+	conn.SetOwner(7)
+	conn.setSession(123)
+	conn.setDeclaredLayer(233)
+	conn.EnsureDialogFilterRecoveryBinding(7, 123, 0)
+	if !conn.MarkDialogFilterRecovery(7, 123, 1, 0) || !conn.AcknowledgeDialogFilterDifference(7, 123, true) {
+		t.Fatal("could not prepare a pending recovery push")
+	}
+	claimID, claimed := conn.ClaimDialogFilterRecoveryAttempt(7, 123, 0, time.Unix(1000, 0))
+	if !claimed {
+		t.Fatal("could not claim recovery push")
+	}
+
+	firstBarrier := conn.setSessionForDispatch(123)
+	encoder := &layerChangeBlockingEncoder{entered: make(chan struct{}), release: make(chan struct{}), once: new(sync.Once)}
+	var releaseOnce sync.Once
+	releaseEncoder := func() { releaseOnce.Do(func() { close(encoder.release) }) }
+	t.Cleanup(releaseEncoder)
+	result := make(chan struct {
+		pushed bool
+		err    error
+	}, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		pushed, err := conn.PushDialogFilterRecovery(ctx, 7, 123, claimID, encoder)
+		result <- struct {
+			pushed bool
+			err    error
+		}{pushed, err}
+	}()
+	select {
+	case <-encoder.entered:
+		t.Fatal("recovery push encoded before new_session_created completed")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if len(transport.frames) != 0 {
+		t.Fatalf("captured %d recovery writes before session creation", len(transport.frames))
+	}
+
+	conn.setDeclaredLayer(230)
+	if err := conn.completeSessionCreated(firstBarrier, nil); err != nil {
+		t.Fatalf("complete first session-created barrier: %v", err)
+	}
+	select {
+	case <-encoder.entered:
+	case <-ctx.Done():
+		t.Fatal("recovery push did not encode after session creation")
+	}
+	secondBarrier := conn.setSessionForDispatch(123)
+	releaseEncoder()
+	select {
+	case got := <-result:
+		t.Fatalf("recovery push finished before the replacement session barrier: (%t, %v)", got.pushed, got.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if len(transport.frames) != 0 {
+		t.Fatalf("captured %d recovery writes before the replacement session barrier", len(transport.frames))
+	}
+	if err := conn.completeSessionCreated(secondBarrier, nil); err != nil {
+		t.Fatalf("complete replacement session-created barrier: %v", err)
+	}
+	select {
+	case got := <-result:
+		if got.err != nil || !got.pushed {
+			t.Fatalf("recovery push = (%t, %v), want successful write", got.pushed, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("recovery push did not finish after replacement barrier")
+	}
+	if len(transport.frames) != 1 {
+		t.Fatalf("captured %d recovery frames, want one", len(transport.frames))
+	}
+	body := pushedBody(t, transport.frames[0], key)
+	if !bytes.Contains(body, []byte{0x66, 0xdd, 0x97, 0x1b}) || bytes.Contains(body, []byte{0x75, 0xab, 0xb5, 0xdd}) {
+		t.Fatalf("recovery push used the pre-InvokeWithLayer schema: %x", body)
+	}
+}
+
 func TestSendResultUsesDeclaredLayerReplyHeaderForm(t *testing.T) {
 	key := layerCompatTestKey()
 	response := &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateNewMessage{
