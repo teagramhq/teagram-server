@@ -345,14 +345,39 @@ type recoveryBinding struct {
 }
 
 // sessionCreatedBarrier is completed after the current session's
-// new_session_created decision has finished. err is written before done is
-// closed, so push waiters can read it after observing the close.
+// new_session_created decision has finished.
 type sessionCreatedBarrier struct {
-	done chan struct{}
-	err  error
+	done      chan struct{}
+	completed atomic.Bool
+	err       error
 }
 
-var errSessionCreatedBarrierUnavailable = errors.New("session-created barrier unavailable")
+var (
+	errSessionCreatedBarrierUnavailable = errors.New("session-created barrier unavailable")
+	errSessionCreatedBarrierReplaced    = errors.New("session-created barrier replaced before completion")
+)
+
+func (b *sessionCreatedBarrier) complete(err error) {
+	if !b.completed.CompareAndSwap(false, true) {
+		return
+	}
+	b.err = err
+	close(b.done)
+}
+
+func (b *sessionCreatedBarrier) wait(ctx context.Context) error {
+	select {
+	case <-b.done:
+		return b.err
+	default:
+	}
+	select {
+	case <-b.done:
+		return b.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 type rpcOutcome struct {
 	msgID   int64
@@ -899,7 +924,7 @@ func pendingSessionCreatedBarrier() *sessionCreatedBarrier {
 
 func readySessionCreatedBarrier() *sessionCreatedBarrier {
 	barrier := pendingSessionCreatedBarrier()
-	close(barrier.done)
+	barrier.complete(nil)
 	return barrier
 }
 
@@ -991,22 +1016,21 @@ func (c *Conn) setSessionLocked(id int64) {
 	}
 }
 
-func (c *Conn) completeSessionCreated(barrier *sessionCreatedBarrier, err error) {
+// completeSessionCreated wakes waiters on the frame's barrier. If a later
+// frame replaced it, the old barrier still completes so its waiters can retry;
+// the caller receives an error for the violated serve-loop invariant.
+func (c *Conn) completeSessionCreated(barrier *sessionCreatedBarrier, err error) error {
 	if barrier == nil {
-		return
+		return nil
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.sessionCreated.Load() != barrier {
-		return
+		barrier.complete(err)
+		return errSessionCreatedBarrierReplaced
 	}
-	select {
-	case <-barrier.done:
-		return
-	default:
-	}
-	barrier.err = err
-	close(barrier.done)
+	barrier.complete(err)
+	return nil
 }
 
 func (c *Conn) resetDialogFilterRecoveryLocked(owner, session int64) {
@@ -1496,15 +1520,14 @@ func (c *Conn) waitForSessionCreated(ctx context.Context) (*sessionCreatedBarrie
 		if barrier == nil {
 			return nil, errSessionCreatedBarrierUnavailable
 		}
-		select {
-		case <-barrier.done:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		err := barrier.wait(ctx)
+		if err != nil && ctx.Err() != nil {
+			return nil, err
 		}
 		if c.sessionCreated.Load() != barrier {
 			continue
 		}
-		return barrier, barrier.err
+		return barrier, err
 	}
 }
 
@@ -1553,8 +1576,8 @@ func (c *Conn) pushToReadySession(
 				if barrier != nil {
 					select {
 					case <-barrier.done:
-						if barrier.err != nil {
-							sendErr = c.notAttemptedPushError(layered, barrier.err)
+						if barrierErr := barrier.wait(ctx); barrierErr != nil {
+							sendErr = c.notAttemptedPushError(layered, barrierErr)
 							return
 						}
 					default:

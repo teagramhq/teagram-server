@@ -110,6 +110,41 @@ func (c *registrationTestFrameConn) sentCount() int {
 	return len(c.sent)
 }
 
+type sessionBarrierObservedFrameConn struct {
+	*registrationTestFrameConn
+
+	barrier           *sessionCreatedBarrier
+	sentBeforeBarrier atomic.Bool
+}
+
+func (c *sessionBarrierObservedFrameConn) Send(ctx context.Context, b *bin.Buffer) error {
+	select {
+	case <-c.barrier.done:
+	default:
+		c.sentBeforeBarrier.Store(true)
+	}
+	return c.registrationTestFrameConn.Send(ctx, b)
+}
+
+type sessionBarrierBlockingEncoder struct {
+	entered     chan struct{}
+	release     chan struct{}
+	once        sync.Once
+	releaseOnce sync.Once
+}
+
+func (e *sessionBarrierBlockingEncoder) ForLayer(int64, bool) bin.Encoder { return e }
+
+func (e *sessionBarrierBlockingEncoder) Encode(b *bin.Buffer) error {
+	e.once.Do(func() { close(e.entered) })
+	<-e.release
+	return (&mt.Pong{PingID: 2}).Encode(b)
+}
+
+func (e *sessionBarrierBlockingEncoder) releaseEncoding() {
+	e.releaseOnce.Do(func() { close(e.release) })
+}
+
 func (c *registrationTestFrameConn) sentBodies(t *testing.T, key crypto.AuthKey) [][]byte {
 	t.Helper()
 	c.mu.Lock()
@@ -375,6 +410,123 @@ func TestPushWaitForSessionCreatedHonorsContext(t *testing.T) {
 	}
 	if got := transport.sentCount(); got != 0 {
 		t.Errorf("writes while waiting for session-created = %d, want none", got)
+	}
+}
+
+func TestPushRetriesAfterSessionBarrierReplacementDuringEncode(t *testing.T) {
+	t.Parallel()
+
+	key := authorizationRebindTestKey()
+	barrierB2 := pendingSessionCreatedBarrier()
+	transport := &sessionBarrierObservedFrameConn{
+		registrationTestFrameConn: newRegistrationTestFrameConn(),
+		barrier:                   barrierB2,
+	}
+	conn := NewTestConn(transport, key)
+	conn.SetOwner(7)
+	barrierB1 := readySessionCreatedBarrier()
+	conn.sessionCreated.Store(barrierB1)
+	encoder := &sessionBarrierBlockingEncoder{entered: make(chan struct{}), release: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(func() {
+		conn.sessionCreated.Store(barrierB2)
+		encoder.releaseEncoding()
+		if err := conn.completeSessionCreated(barrierB2, nil); err != nil {
+			t.Errorf("complete replacement barrier during cleanup: %v", err)
+		}
+		cancel()
+	})
+	type pushResult struct {
+		pushed bool
+		err    error
+	}
+	pushDone := make(chan pushResult, 1)
+	go func() {
+		pushed, err := conn.PushTo(ctx, 7, encoder, 0)
+		pushDone <- pushResult{pushed: pushed, err: err}
+	}()
+
+	select {
+	case <-encoder.entered:
+	case <-ctx.Done():
+		t.Fatal("push did not pass barrier B1 and start encoding")
+	}
+	conn.sessionCreated.Store(barrierB2)
+	encoder.releaseEncoding()
+	select {
+	case result := <-pushDone:
+		t.Fatalf("push completed while replacement barrier B2 was pending: pushed=%t err=%v", result.pushed, result.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if got := transport.sentCount(); got != 0 {
+		t.Fatalf("push writes before barrier B2 completed = %d, want none", got)
+	}
+	if transport.sentBeforeBarrier.Load() {
+		t.Fatal("push transport observed a write before barrier B2 completed")
+	}
+
+	if err := conn.completeSessionCreated(barrierB2, nil); err != nil {
+		t.Fatalf("complete replacement barrier: %v", err)
+	}
+	select {
+	case result := <-pushDone:
+		if result.err != nil {
+			t.Fatalf("PushTo error = %v, want nil", result.err)
+		}
+		if !result.pushed {
+			t.Fatal("PushTo returned without writing after barrier B2 completed")
+		}
+	case <-ctx.Done():
+		t.Fatalf("PushTo did not resume after barrier B2 completed: %v", ctx.Err())
+	}
+	if got := transport.sentCount(); got != 1 {
+		t.Errorf("push writes after barrier B2 completed = %d, want exactly one", got)
+	}
+	if transport.sentBeforeBarrier.Load() {
+		t.Error("push transport observed a write before barrier B2 completed")
+	}
+}
+
+func TestRPCHandleReportsReplacedSessionCreatedBarrier(t *testing.T) {
+	t.Parallel()
+
+	key := authorizationRebindTestKey()
+	transport := newRegistrationTestFrameConn()
+	conn := NewTestConn(transport, key)
+	server := New(exchange.PrivateKey{}, 2, nil, nil, nil)
+	replacement := pendingSessionCreatedBarrier()
+	frame := authorizationFrame(t, key, 42, 1<<32, &mt.PingRequest{PingID: 1})
+	b := &bin.Buffer{Buf: frame}
+	var handled atomic.Bool
+	var original *sessionCreatedBarrier
+	err := server.rpcHandle(
+		context.Background(), conn, b, 7, false, netip.Addr{}, nil,
+		HandlerFunc(func(*Conn, *Request) error {
+			handled.Store(true)
+			return nil
+		}),
+		func() error {
+			original = conn.sessionCreated.Load()
+			conn.sessionCreated.Store(replacement)
+			return nil
+		},
+	)
+	if !errors.Is(err, errSessionCreatedBarrierReplaced) {
+		t.Fatalf("rpcHandle error = %v, want replaced session-created barrier", err)
+	}
+	if handled.Load() {
+		t.Error("handler ran after the session-created barrier was replaced")
+	}
+	if original == nil {
+		t.Fatal("rpcHandle did not publish its session-created barrier")
+	}
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), time.Second)
+	defer cancelWait()
+	if err := original.wait(waitCtx); err != nil {
+		t.Fatalf("wait for replaced barrier = %v, want completion", err)
+	}
+	if err := conn.completeSessionCreated(replacement, nil); err != nil {
+		t.Fatalf("complete replacement barrier: %v", err)
 	}
 }
 

@@ -316,7 +316,12 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	}
 	if beforeDispatch != nil {
 		if err := beforeDispatch(); err != nil {
-			c.completeSessionCreated(sessionCreatedBarrier, err)
+			if completeErr := c.completeSessionCreated(sessionCreatedBarrier, err); completeErr != nil {
+				return markRequestFailureCause(
+					requestFailureBeforeDispatch,
+					fmt.Errorf("complete session-created barrier after refusal (%s): %w", err.Error(), completeErr),
+				)
+			}
 			return markRequestFailureCause(requestFailureBeforeDispatch, err)
 		}
 	}
@@ -325,7 +330,9 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		firstMsgID := firstClientMsgID(s.log, msg.MessageID, msg.Data())
 		return c.sendSessionCreated(ctx, saltFromKeyID(c.authKey.ID), firstMsgID)
 	})
-	c.completeSessionCreated(sessionCreatedBarrier, sessionCreatedErr)
+	if completeErr := c.completeSessionCreated(sessionCreatedBarrier, sessionCreatedErr); completeErr != nil {
+		sessionCreatedErr = errors.Join(sessionCreatedErr, completeErr)
+	}
 	if sessionCreatedErr != nil {
 		return markRequestFailureCause(requestFailureSessionCreated, sessionCreatedErr)
 	}
