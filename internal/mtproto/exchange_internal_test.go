@@ -593,10 +593,14 @@ func TestTemporaryExchangeRejectsNonPositiveLifetimeWithoutPersistence(t *testin
 func TestExchangeGeneratesRandomPQForEachHandshake(t *testing.T) {
 	const isolatedProcessEnv = "TEAGRAM_TEST_EXCHANGE_RANDOM_PQ_ISOLATED"
 	if os.Getenv(isolatedProcessEnv) != "1" {
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestExchangeGeneratesRandomPQForEachHandshake$") // #nosec G204,G702 -- rerun this test binary with a fixed selector to isolate seeded process RNG.
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestExchangeGeneratesRandomPQForEachHandshake$", "-test.v") // #nosec G204,G702 -- rerun this test binary with a fixed selector to isolate seeded process RNG.
 		cmd.Env = append(os.Environ(), isolatedProcessEnv+"=1")
-		if output, err := cmd.CombinedOutput(); err != nil {
+		output, err := cmd.CombinedOutput()
+		if err != nil {
 			t.Fatalf("isolated seeded pq comparison failed: %v\n%s", err, output)
+		}
+		if !strings.Contains(string(output), "--- PASS: TestExchangeGeneratesRandomPQForEachHandshake") {
+			t.Fatalf("isolated seeded pq comparison did not run the expected test:\n%s", output)
 		}
 		return
 	}
