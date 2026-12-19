@@ -59,7 +59,8 @@ func TestInlineWidgetMessageRemainsUnimplementedAtLayer233(t *testing.T) {
 		t.Fatalf("blob store: %v", err)
 	}
 	key := unhandledGatedServeTestKey()
-	handler := api.New(nil, 2, api.DefaultConfig(2, "127.0.0.1", 0), slog.New(slog.DiscardHandler), false, 100<<20, blobs, 2<<30, pgtest.PeerDeriver(), pgtest.PhotoDeriver(), config.RateLimitsConfig{}, config.RegistrationClosed)
+	activityStore := unhandledGatedServeStore(t, 1)
+	handler := api.New(activityStore, 2, api.DefaultConfig(2, "127.0.0.1", 0), slog.New(slog.DiscardHandler), false, 100<<20, blobs, 2<<30, pgtest.PeerDeriver(), pgtest.PhotoDeriver(), config.RateLimitsConfig{}, config.RegistrationClosed)
 	server := mtproto.New(exchange.PrivateKey{}, 2, &unhandledGatedServeKeyStore{key: key, userID: 1}, handler, nil)
 	requestID := int64(proto.NewMessageID(time.Now(), proto.MessageFromClient)) &^ 3
 	frame := unhandledGatedServeClientFrame(t, key, requestID, &tg.InvokeWithLayerRequest{Layer: 233, Query: request})
