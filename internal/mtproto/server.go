@@ -79,6 +79,7 @@ var (
 	errAuthKeyLookupFailure      = errors.New("auth key lookup failed")
 	errRegistrationRevoked       = errors.New("auth key revoked before the socket was registered")
 	errBindingMoved              = errors.New("auth key binding moved before the socket was registered")
+	errRegistrationCap           = errors.New("user socket cap reached before request dispatch")
 	errAuthKeyPersistenceFailure = errors.New("auth key persistence failed")
 	errAuthKeyExchangeFailure    = errors.New("auth key exchange failed")
 	errRequestHandlingFailure    = errors.New("request handling failed")
@@ -1969,7 +1970,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		conn.observeAuthorizationOwner(userID)
 		// Stop delivering updates under the old identity before dispatching a
 		// frame whose key now resolves to a different user (including no user).
-		// The post-dispatch rebind below registers the newly resolved identity.
+		// A signed-in identity is admitted again after this frame's MAC verifies.
 		if registeredUser != userID {
 			unbind()
 		}
@@ -1997,20 +1998,51 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// verification but before dispatch, because auth.signIn can mark the
 		// connection pending from inside the handler. A hold already charged to
 		// this key skips that reservation so the post-dispatch charge below still
-		// observes a same-frame rebind.
+		// observes a same-frame rebind. Signed-in sockets are also registered in
+		// this callback, before the frame can be answered or reach its handler.
 		conn.authorizationBindingRecorded = false
 		failureStage = "dispatch_rpc"
+		admitRegistration := func(expectedUserID, expectedAuthKeyID int64) error {
+			current, ok, err := resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)
+			if err != nil {
+				return errors.Join(errors.New("read auth key for registration"), err)
+			}
+			if !ok {
+				return errRegistrationRevoked
+			}
+			if current.userID != expectedUserID ||
+				AuthKeyIDInt64(current.AuthorizationKeyID()) != expectedAuthKeyID {
+				return errBindingMoved
+			}
+			return nil
+		}
 		if err := s.rpcHandle(requestCtx, conn, b, userID, provisional, clientAddr, slot, handler, func() error {
 			if userID != 0 {
 				closeDiagnostics.markAuthorized()
 			}
-			if hold.signedIn || userID != 0 || (hold.charged && hold.key == authorizationKeyID) {
+			needsUnboundHold := !hold.signedIn && userID == 0 && (!hold.charged || hold.key != authorizationKeyID)
+			if needsUnboundHold && !hold.charge(authorizationKeyID, userID) {
+				return errUnboundKeyCap
+			}
+			if userID == 0 {
 				return nil
 			}
-			if hold.charge(authorizationKeyID, userID) {
+
+			failureStage = "read_registration_auth_key"
+			registered, err := rebind(userID, AuthKeyIDInt64(authorizationKeyID), func() error {
+				return admitRegistration(userID, AuthKeyIDInt64(authorizationKeyID))
+			})
+			switch {
+			case errors.Is(err, errRegistrationRevoked), errors.Is(err, errBindingMoved):
+				return err
+			case err != nil:
+				return errors.Join(errAuthKeyLookupFailure, err)
+			case !registered:
+				return errRegistrationCap
+			default:
+				failureStage = "dispatch_rpc"
 				return nil
 			}
-			return errUnboundKeyCap
 		}); err != nil {
 			if errors.Is(err, errServerDraining) {
 				retire()
@@ -2026,6 +2058,21 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			}
 			if errors.Is(err, errBindAdmissionRefused) {
 				// The pending-login cap was logged when it refused the lease.
+				return nil
+			}
+			if errors.Is(err, errRegistrationRevoked) {
+				attrs := connectionIDLogAttrs(closeDiagnostics)
+				s.log.Info("connection closed before request: key revoked before registration", attrs...)
+				return nil
+			}
+			if errors.Is(err, errBindingMoved) {
+				attrs := connectionIDLogAttrs(closeDiagnostics)
+				s.log.Info("connection closed before request: auth key binding moved", attrs...)
+				return nil
+			}
+			if errors.Is(err, errRegistrationCap) {
+				attrs := append(connectionIDLogAttrs(closeDiagnostics), "user_id", userID)
+				s.log.Info("connection closed before request at user cap", attrs...)
 				return nil
 			}
 			return errors.Join(errRequestHandlingFailure, err)
@@ -2125,26 +2172,12 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		if chargeUser != 0 || hold.signedIn {
 			closeDiagnostics.markAuthorized()
 		}
-		// Register the conn for the key's current binding, which s.keys.Get
-		// re-reads every frame. A changed binding was removed before dispatch;
-		// this adds the resolved user after the frame has been handled.
-		//
-		// ponytail: resyncs on the conn's next frame, since the rebind lands
-		// inside the rpcHandle above, so a socket keeps the previous user until
-		// its next frame of any kind or the read timeout, whichever comes first.
+		// A signed-in socket was admitted before dispatch. Keep this rebind for a
+		// frame that gives an unbound key a user: its binding did not exist until
+		// the handler committed it. For an already admitted socket this is a no-op.
 		failureStage = "read_registration_auth_key"
 		registered, err := rebind(bindUser, AuthKeyIDInt64(authorizationKeyID), func() error {
-			current, ok, err := resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)
-			if err != nil {
-				return errors.Join(errors.New("read auth key for registration"), err)
-			}
-			if !ok {
-				return errRegistrationRevoked
-			}
-			if current.userID != bindUser || current.AuthorizationKeyID() != authorizationKeyID {
-				return errBindingMoved
-			}
-			return nil
+			return admitRegistration(bindUser, AuthKeyIDInt64(authorizationKeyID))
 		})
 		switch {
 		case errors.Is(err, errRegistrationRevoked):

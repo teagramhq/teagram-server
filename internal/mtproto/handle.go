@@ -283,7 +283,8 @@ func (s *Server) admitRPC(ctx context.Context) (*rpcAdmission, bool) {
 // through a listener.
 // beforeDispatch runs after the frame's MAC verifies but before any response or
 // handler side effect. The serving loop uses it to reserve the unbound-key hold
-// before auth.signIn can mark the connection pending.
+// before auth.signIn can mark the connection pending, and to admit a signed-in
+// socket before its request is executed or answered.
 func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID int64, provisional bool, clientAddr netip.Addr, slot *preAuthSlot, handler Handler, beforeDispatch func() error) error {
 	m := &crypto.EncryptedMessage{}
 	if err := m.DecodeWithoutCopy(b); err != nil {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log/slog"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -37,61 +36,55 @@ func (s *movedBeforeRegistrationKeyStore) Get(context.Context, [8]byte, time.Dur
 
 func (s *movedBeforeRegistrationKeyStore) Touch(context.Context, [8]byte) error { return nil }
 
-// TestSocketBindingMovedBeforeRegistrationRegistersOnNextFrame covers the
-// binding that moves after a frame's lookup. The socket stays open but is not
-// registered under either user, and its next frame registers it under the new
-// user.
-func TestSocketBindingMovedBeforeRegistrationRegistersOnNextFrame(t *testing.T) {
+// TestSocketBindingMovedBeforeDispatchIsRefused covers a binding that moves
+// after the frame lookup. The frame must not run under the stale user.
+func TestSocketBindingMovedBeforeDispatchIsRefused(t *testing.T) {
 	t.Parallel()
 
 	key := authorizationRebindTestKey()
 	store := &movedBeforeRegistrationKeyStore{key: key}
+	var handled atomic.Int32
 	handler := UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+		handled.Add(1)
 		return c.SendResult(req, &tg.BoolTrue{})
 	}))
 	server := New(exchange.PrivateKey{}, 2, store, handler, nil)
 	server.clock = &advancingAuthorizationClock{nanos: atomic.Int64{}}
-	sink := &serverErrorLogSink{}
-	server.log = slog.New(sink)
+	recorder := &statusRecorder{}
+	server.OnStatusChange(recorder.record)
 
 	frames := [][]byte{
 		authorizationFrame(t, key, 42, 1<<32, &mt.PingRequest{PingID: 1}),
 		authorizationFrame(t, key, 42, 2<<32, &mt.PingRequest{PingID: 2}),
 	}
-	conn := &authorizationFrameConn{
-		frames: frames,
-		before: func(served int) {
-			switch served {
-			case 1:
-				// The registration read ran and found the binding moved.
-				if store.lookups != 2 {
-					t.Errorf("key reads after the first frame = %d, want 2: the registration read did not run", store.lookups)
-				}
-				if n := len(server.Registry().Conns(7)) + len(server.Registry().Conns(8)); n != 0 {
-					t.Errorf("socket is registered after its binding moved: %d registrations, want none", n)
-				}
-			case 2:
-				if n := len(server.Registry().Conns(8)); n != 1 {
-					t.Errorf("registrations under the new user after the second frame = %d, want 1", n)
-				}
-			}
-		},
-	}
+	conn := newRegistrationTestFrameConn(frames...)
 	err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
-	if !errors.Is(err, io.EOF) {
-		t.Fatalf("serveConn error = %v, want scripted EOF: the socket must stay open after its binding moved", err)
+	if err != nil {
+		t.Fatalf("serveConn error = %v, want clean refusal", err)
 	}
-	if conn.i != len(frames) {
-		t.Fatalf("socket read %d frames, want %d", conn.i, len(frames))
+	if store.lookups != 2 {
+		t.Errorf("key reads = %d, want the frame lookup and registration re-read", store.lookups)
 	}
-	logged := false
-	for _, record := range sink.snapshot() {
-		if record.message == "connection kept unregistered: auth key binding moved before registration" {
-			logged = true
-		}
+	if conn.i != 1 {
+		t.Errorf("socket read %d frames, want only the refused first frame", conn.i)
 	}
-	if !logged {
-		t.Fatalf("no log line for the socket left unregistered after its binding moved: %+v", sink.snapshot())
+	if got := handled.Load(); got != 0 {
+		t.Errorf("handler calls = %d, want none after the binding moved", got)
+	}
+	if got := conn.sentCount(); got != 0 {
+		t.Errorf("writes for refused frame = %d, want none", got)
+	}
+	if !conn.closed.Load() {
+		t.Error("socket stayed open after registration refusal")
+	}
+	if users := server.Registry().Users(); len(users) != 0 {
+		t.Errorf("registered users after refusal = %v, want none", users)
+	}
+	if got := registrationWatchCount(server); got != 0 {
+		t.Errorf("registration watches after refusal = %d, want none", got)
+	}
+	if got := recorder.snapshot(); len(got) != 0 {
+		t.Errorf("presence changes after refusal = %v, want none", got)
 	}
 }
 

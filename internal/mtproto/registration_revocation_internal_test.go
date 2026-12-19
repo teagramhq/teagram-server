@@ -40,29 +40,45 @@ func TestSocketRevokedBeforeRegistrationIsNotRegistered(t *testing.T) {
 
 	key := authorizationRebindTestKey()
 	store := &revokedAfterFirstLookupKeyStore{key: key}
+	var handled atomic.Int32
 	handler := UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+		handled.Add(1)
 		return c.SendResult(req, &tg.BoolTrue{})
 	}))
 	server := New(exchange.PrivateKey{}, 2, store, handler, nil)
 	server.clock = &advancingAuthorizationClock{nanos: atomic.Int64{}}
+	recorder := &statusRecorder{}
+	server.OnStatusChange(recorder.record)
 
 	frames := [][]byte{
 		authorizationFrame(t, key, 42, 1<<32, &mt.PingRequest{PingID: 1}),
 		authorizationFrame(t, key, 42, 2<<32, &mt.PingRequest{PingID: 2}),
 	}
-	conn := &authorizationFrameConn{
-		frames: frames,
-		before: func(served int) {
-			// Before the second frame is read. A registration that survived the
-			// revocation would let the socket take pushes for user 7 from here on.
-			if served == 1 && len(server.Registry().Conns(7)) != 0 {
-				t.Error("socket is registered under user 7 although its key was revoked before registration")
-			}
-		},
-	}
+	conn := newRegistrationTestFrameConn(frames...)
 	err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
-	if err != nil && !errors.Is(err, io.EOF) {
-		t.Fatalf("serveConn error = %v, want nil or scripted EOF", err)
+	if err != nil {
+		t.Fatalf("serveConn error = %v, want clean refusal", err)
+	}
+	if conn.i != 1 {
+		t.Errorf("socket read %d frames, want only the refused first frame", conn.i)
+	}
+	if got := handled.Load(); got != 0 {
+		t.Errorf("handler calls = %d, want none for a key revoked before registration", got)
+	}
+	if got := conn.sentCount(); got != 0 {
+		t.Errorf("writes for refused frame = %d, want none", got)
+	}
+	if !conn.closed.Load() {
+		t.Error("socket stayed open after registration refusal")
+	}
+	if got := len(server.Registry().Conns(7)); got != 0 {
+		t.Errorf("registered sockets after refusal = %d, want none", got)
+	}
+	if got := registrationWatchCount(server); got != 0 {
+		t.Errorf("registration watches after refusal = %d, want none", got)
+	}
+	if got := recorder.snapshot(); len(got) != 0 {
+		t.Errorf("presence changes after refusal = %v, want none", got)
 	}
 }
 
@@ -93,7 +109,9 @@ func TestSocketEvictedBeforeRegistrationIsNotRegistered(t *testing.T) {
 
 	key := authorizationRebindTestKey()
 	store := &evictedDuringReadKeyStore{key: key, evictedKeyID: key.IntID()}
+	var handled atomic.Int32
 	handler := UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+		handled.Add(1)
 		return c.SendResult(req, &tg.BoolTrue{})
 	}))
 	server := New(exchange.PrivateKey{}, 2, store, handler, nil)
@@ -104,13 +122,33 @@ func TestSocketEvictedBeforeRegistrationIsNotRegistered(t *testing.T) {
 		authorizationFrame(t, key, 42, 1<<32, &mt.PingRequest{PingID: 1}),
 		authorizationFrame(t, key, 42, 2<<32, &mt.PingRequest{PingID: 2}),
 	}
-	conn := &authorizationFrameConn{frames: frames}
+	conn := newRegistrationTestFrameConn(frames...)
+	recorder := &statusRecorder{}
+	server.OnStatusChange(recorder.record)
 	err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
 	if err != nil {
 		t.Fatalf("serveConn error = %v, want nil: the refused socket closes after its first frame", err)
 	}
 	if conn.i != 1 {
 		t.Fatalf("socket read %d frames, want 1: it was registered although its key was evicted before registration", conn.i)
+	}
+	if got := handled.Load(); got != 0 {
+		t.Errorf("handler calls = %d, want none for an evicted key", got)
+	}
+	if got := conn.sentCount(); got != 0 {
+		t.Errorf("writes for refused frame = %d, want none", got)
+	}
+	if !conn.closed.Load() {
+		t.Error("socket stayed open after registration refusal")
+	}
+	if got := len(server.Registry().Conns(7)); got != 0 {
+		t.Errorf("registered sockets after refusal = %d, want none", got)
+	}
+	if got := registrationWatchCount(server); got != 0 {
+		t.Errorf("registration watches after refusal = %d, want none", got)
+	}
+	if got := recorder.snapshot(); len(got) != 0 {
+		t.Errorf("presence changes after refusal = %v, want none", got)
 	}
 }
 
