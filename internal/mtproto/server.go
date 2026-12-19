@@ -1892,6 +1892,9 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			}
 			failureStage = "key_exchange"
 			if err := s.runExchangeWithCloseDiagnosticsForPath(readCtx, exchangeTransport, b, clientAddr, closeDiagnostics, &exchangeAttempts, slot.rateLimitListener(), path); err != nil {
+				if errors.Is(err, errKeyExchangeRejected) {
+					return nil
+				}
 				if errors.Is(err, errKeyExchangeRateLimited) {
 					return nil
 				}
@@ -2238,7 +2241,11 @@ func (s *Server) touch(ctx context.Context, id [8]byte, clientAddr netip.Addr, e
 // client as a protocol error and ends the connection.
 func (s *Server) runExchange(ctx context.Context, tconn transport.Conn, first *bin.Buffer, clientAddr netip.Addr) error {
 	var attempts int
-	return s.runExchangeWithCloseDiagnostics(ctx, tconn, first, clientAddr, nil, &attempts, store.RateLimitListenerTailnet)
+	err := s.runExchangeWithCloseDiagnostics(ctx, tconn, first, clientAddr, nil, &attempts, store.RateLimitListenerTailnet)
+	if errors.Is(err, errKeyExchangeRejected) {
+		return nil
+	}
+	return err
 }
 
 func (s *Server) runExchangeWithCloseDiagnostics(
@@ -2306,7 +2313,7 @@ func (s *Server) runExchangeWithCloseDiagnosticsForPath(
 			if sendErr := s.sendProtoError(ctx, bc, exErr.Code); sendErr != nil {
 				return sendErr
 			}
-			return nil
+			return errKeyExchangeRejected
 		}
 		failure := errors.Join(errAuthKeyExchangeFailure, errors.Join(errors.New("key exchange"), err))
 		cause := classifyExchangeFailure(err, diagnostics.operation)
