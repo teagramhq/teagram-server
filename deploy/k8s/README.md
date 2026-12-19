@@ -217,20 +217,37 @@ kubectl logs --namespace teagram job/<failed-backup-job> --all-containers=true
 
 ## Restoring a PostgreSQL dump
 
-Stop teagramd before restoring any dump into the live database, and keep it
-stopped until `pg_restore` has completed and the restored database has been
-verified. The append-only journal is a separate `teagramd-erasure-journal`
-PVC; never restore, replace, or delete it during a database restore or an
-application rollback. It is not mounted by backup Jobs. `Deploy.` rolls back
-the StatefulSet revision without deleting this PVC.
+Pause automatic deployments before restoring a dump: disable `Deploy.` and
+drain its existing runs before scaling teagramd down. Disabling the workflow
+prevents new runs, but it does not cancel queued or active runs. List runs
+including the disabled workflow, cancel each queued, requested, waiting,
+pending, or action-required run, and let active runs finish. Repeat the listing
+until no queued, requested, waiting, pending, action-required, or in-progress
+run remains; otherwise a queued `Deploy.` can reapply `replicas: 1` during
+`pg_restore`.
+
+```sh
+gh workflow disable deploy.yml --repo teagramhq/teagram-server
+gh run list --repo teagramhq/teagram-server --workflow deploy.yml --all --limit 200 --json databaseId,status
+```
+
+Cancel every queued, requested, waiting, pending, or action-required run with
+`gh run cancel <run-id>`. Do not scale down until all existing runs have
+completed or been cancelled. Keep `Deploy.` disabled through the database
+restore, verification, and teagramd rollout. The append-only journal is a
+separate `teagramd-erasure-journal` PVC; never restore, replace, or delete it
+during a database restore or application rollback. It is not mounted by backup
+Jobs. `Deploy.` rolls back the StatefulSet revision without deleting this PVC.
 
 ```sh
 kubectl scale statefulset/teagramd --replicas=0 --namespace teagram
 kubectl wait --for=delete pod/teagramd-0 --namespace teagram --timeout=180s
-# Restore the selected verified dump with the established PostgreSQL restore procedure.
-# Leave teagramd at zero until pg_restore and restore verification both succeed.
+# Restore the selected dump with pg_restore using the established procedure.
+# Verify the restored database before starting teagramd.
 kubectl scale statefulset/teagramd --replicas=1 --namespace teagram
 kubectl rollout status statefulset/teagramd --namespace teagram --timeout=300s
+# Resume automatic deployments only after the restore verification and rollout succeed.
+gh workflow enable deploy.yml --repo teagramhq/teagram-server
 ```
 
 ## QA bot operations

@@ -928,11 +928,66 @@ rendered_prod="$(kubectl kustomize deploy/k8s/prod)"
 journal_claim_references="$(grep --fixed-strings --count 'claimName: teagramd-erasure-journal' <<< "$rendered_prod")"
 [[ "$journal_claim_references" == 1 ]] ||
   fail 'the rendered production overlay must reference the journal claim only from teagramd'
-if ! grep --fixed-strings --quiet 'kubectl scale statefulset/teagramd --replicas=0 --namespace teagram' deploy/k8s/README.md ||
-  ! grep --fixed-strings --quiet 'kubectl wait --for=delete pod/teagramd-0 --namespace teagram' deploy/k8s/README.md ||
-  ! grep --fixed-strings --quiet 'never restore, replace, or delete it during a database restore' deploy/k8s/README.md; then
-  fail 'the restore runbook must stop teagramd and retain the independent journal volume'
-fi
+rendered_journal_claim="$(yq -r 'select(.kind == "StatefulSet" and .metadata.name == "teagramd") | .spec.template.spec.volumes[] | select(.name == "erasure-journal") | .persistentVolumeClaim.claimName' <<< "$rendered_prod")"
+rendered_journal_directory="$(yq -r 'select(.kind == "StatefulSet" and .metadata.name == "teagramd") | .spec.template.spec.containers[] | select(.name == "teagramd") | .env[] | select(.name == "TG_ERASURE_JOURNAL_DIR") | .value' <<< "$rendered_prod")"
+rendered_journal_mount="$(yq -r 'select(.kind == "StatefulSet" and .metadata.name == "teagramd") | .spec.template.spec.containers[] | select(.name == "teagramd") | .volumeMounts[] | select(.name == "erasure-journal") | .mountPath' <<< "$rendered_prod")"
+rendered_journal_mount_read_only="$(yq -r 'select(.kind == "StatefulSet" and .metadata.name == "teagramd") | .spec.template.spec.containers[] | select(.name == "teagramd") | .volumeMounts[] | select(.name == "erasure-journal") | .readOnly' <<< "$rendered_prod")"
+[[ "$rendered_journal_claim" == teagramd-erasure-journal &&
+   "$rendered_journal_directory" == /var/lib/teagramd-erasure-journal &&
+   "$rendered_journal_mount" == /var/lib/teagramd-erasure-journal &&
+   "$rendered_journal_mount_read_only" == false ]] ||
+  fail 'the rendered teagramd StatefulSet must mount the journal claim read-write at TG_ERASURE_JOURNAL_DIR'
+
+restore_runbook="$(awk '
+  /^## Restoring a PostgreSQL dump$/ { in_restore_section = 1 }
+  /^## QA bot operations$/ { in_restore_section = 0 }
+  in_restore_section { print }
+' deploy/k8s/README.md)"
+for restore_requirement in \
+  'gh workflow disable deploy.yml --repo teagramhq/teagram-server' \
+  'gh run list --repo teagramhq/teagram-server --workflow deploy.yml --all --limit 200 --json databaseId,status' \
+  'gh run cancel <run-id>' \
+  'Cancel every queued, requested, waiting,' \
+  'pending, or action-required run with' \
+  'let active runs' \
+  'no queued, requested, waiting, pending,' \
+  'action-required, or in-progress' \
+  'run remains; otherwise a queued' \
+  'kubectl scale statefulset/teagramd --replicas=0 --namespace teagram' \
+  'kubectl wait --for=delete pod/teagramd-0 --namespace teagram --timeout=180s' \
+  'Restore the selected dump with pg_restore' \
+  'Verify the restored database before starting teagramd' \
+  'kubectl scale statefulset/teagramd --replicas=1 --namespace teagram' \
+  'kubectl rollout status statefulset/teagramd --namespace teagram --timeout=300s' \
+  'gh workflow enable deploy.yml --repo teagramhq/teagram-server' \
+  'never restore, replace, or delete it' \
+  'during a database restore or application rollback'; do
+  grep --fixed-strings --quiet "$restore_requirement" <<< "$restore_runbook" ||
+    fail "the PostgreSQL restore section is missing: $restore_requirement"
+done
+restore_line() {
+  awk -v needle="$1" 'index($0, needle) { print NR; exit }' <<< "$restore_runbook"
+}
+restore_disable_line="$(restore_line 'gh workflow disable deploy.yml')"
+restore_list_line="$(restore_line 'gh run list --repo teagramhq/teagram-server')"
+restore_cancel_line="$(restore_line 'gh run cancel <run-id>')"
+restore_scale_down_line="$(restore_line 'kubectl scale statefulset/teagramd --replicas=0')"
+restore_pod_wait_line="$(restore_line 'kubectl wait --for=delete pod/teagramd-0')"
+restore_pg_restore_line="$(restore_line 'Restore the selected dump with pg_restore')"
+restore_verify_line="$(restore_line 'Verify the restored database before starting teagramd')"
+restore_scale_up_line="$(restore_line 'kubectl scale statefulset/teagramd --replicas=1')"
+restore_rollout_line="$(restore_line 'kubectl rollout status statefulset/teagramd')"
+restore_enable_line="$(restore_line 'gh workflow enable deploy.yml')"
+(( restore_disable_line < restore_list_line &&
+   restore_list_line < restore_cancel_line &&
+   restore_cancel_line < restore_scale_down_line &&
+   restore_scale_down_line < restore_pod_wait_line &&
+   restore_pod_wait_line < restore_pg_restore_line &&
+   restore_pg_restore_line < restore_verify_line &&
+   restore_verify_line < restore_scale_up_line &&
+   restore_scale_up_line < restore_rollout_line &&
+   restore_rollout_line < restore_enable_line )) ||
+  fail 'the restore section must pause and drain Deploy. before stopping teagramd, verify the restore before restarting, and resume Deploy. after rollout'
 for probe in startupProbe readinessProbe livenessProbe; do
   probe_port="$(yq -r ".spec.template.spec.containers[] | select(.name == \"teagramd\") | .${probe}.tcpSocket.port" "$statefulset")"
   [[ "$probe_port" == mtproto ]] ||
