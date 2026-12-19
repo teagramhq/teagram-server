@@ -19,7 +19,7 @@ import (
 )
 
 func TestBotAccountSchemaProtectsKindsAndAuthKeyBindings(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
+	pgtest.SkipSQLite(t, "uses raw pgx for PostgreSQL bot schema checks")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -220,7 +220,7 @@ func TestBotUpdatesReadIncomingTextAndKeepConfirmedOffsetMonotonic(t *testing.T)
 }
 
 func TestBotMessageEventsSkipsExpiredAndPollCopyText(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
+	pgtest.SkipSQLite(t, "uses raw pgx to seed PostgreSQL bot event fixtures")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -360,7 +360,6 @@ func TestBotUpdatePhotoHistoryAdvancesScanOffset(t *testing.T) {
 }
 
 func TestBotUpdatePollGenerationFencesOffsetWrites(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
 	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore())
@@ -416,7 +415,7 @@ func isForeignKeyViolation(err error) bool {
 }
 
 func TestBotTokenLifecycleStoresOnlyHashAndNormalizesFailures(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
+	pgtest.SkipSQLite(t, "uses raw pgx to inspect PostgreSQL token storage")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -505,7 +504,6 @@ func TestBotTokenLifecycleStoresOnlyHashAndNormalizesFailures(t *testing.T) {
 }
 
 func TestBotTokenActiveTracksRevocation(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL bot schema or SQLite PENDING bot event queries")
 	t.Parallel()
 	ctx := context.Background()
 	st, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore())
