@@ -238,6 +238,7 @@ type revokeFunc func(req *mtproto.Request) (res bin.Encoder, afterReply func(), 
 type authenticatedActivityHandler struct {
 	next  mtproto.Handler
 	store *store.Store
+	log   *slog.Logger
 }
 
 func (h *authenticatedActivityHandler) OnMessage(c *mtproto.Conn, req *mtproto.Request) error {
@@ -246,7 +247,8 @@ func (h *authenticatedActivityHandler) OnMessage(c *mtproto.Conn, req *mtproto.R
 			return h.store.TouchAccountActivity(req.Ctx, userID)
 		})
 		if err != nil {
-			return fmt.Errorf("record authenticated account activity for user %d: %w", userID, err)
+			h.log.Error("record authenticated account activity", "user_id", userID, "err", err)
+			return errInternal
 		}
 	}
 	return h.next.OnMessage(c, req)
@@ -772,6 +774,7 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 			tg.AccountResetAuthorizationRequestTypeID,
 		),
 		store: s,
+		log:   log,
 	}
 }
 
