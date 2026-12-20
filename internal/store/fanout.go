@@ -276,6 +276,10 @@ func fanOut(ctx context.Context, tx Tx, qtx Querier, log *slog.Logger, f FanOut)
 	if err = lockOwners(ctx, tx, owners...); err != nil {
 		return Message{}, nil, false, err
 	}
+	owners, err = liveChatOwners(ctx, qtx, owners, f.FromID)
+	if err != nil {
+		return Message{}, nil, false, err
+	}
 	// Idempotency: a resend with the same random_id returns the original. The
 	// token lives on the sender's copy only, so the 1:1 contract carries over
 	// unchanged — no new rows, no new events, no pts movement, and each owner

@@ -19,15 +19,15 @@ RETURNING id, phone, first_name, last_name, created_at, is_online, last_seen_at,
 -- probe rather than the copy's zero.
 
 -- name: UserByPhone :one
-SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at,
+SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at, u.deleted_at,
        un.handle AS username, u.kind,
        COALESCE(u.emoji_status_document_id, 0::bigint) AS emoji_status_document_id
 FROM users u
 LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = u.id
-WHERE u.phone = $1;
+WHERE u.phone = $1 AND u.deleted_at IS NULL;
 
 -- name: UserByID :one
-SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at,
+SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at, u.deleted_at,
        un.handle AS username, u.kind,
        COALESCE(u.emoji_status_document_id, 0::bigint) AS emoji_status_document_id
 FROM users u
@@ -35,7 +35,7 @@ LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = u.id
 WHERE u.id = $1;
 
 -- name: UsersByID :many
-SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at,
+SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at, u.deleted_at,
        un.handle AS username, u.kind,
        COALESCE(u.emoji_status_document_id, 0::bigint) AS emoji_status_document_id
 FROM users u
@@ -87,6 +87,7 @@ SELECT u.id,
        u.created_at,
        u.is_online,
        u.last_seen_at,
+       u.deleted_at,
        un.handle AS username,
        u.kind,
        COALESCE(u.emoji_status_document_id, 0::bigint) AS emoji_status_document_id,
@@ -228,6 +229,19 @@ FROM candidate_ids candidate
 JOIN entitled_ids USING (id)
 ORDER BY candidate.ordinality;
 
+-- name: LiveUserIDs :many
+SELECT id FROM users
+WHERE id = ANY(sqlc.arg(ids)::bigint[]) AND deleted_at IS NULL
+ORDER BY id;
+
+-- Initial membership has no owner locks. Hold the selected rows until the
+-- participants commit so a concurrent tombstone cannot overtake the insert.
+-- name: LockChatCreationUsers :many
+SELECT id FROM users
+WHERE id = ANY(sqlc.arg(ids)::bigint[]) AND deleted_at IS NULL
+ORDER BY id
+FOR SHARE;
+
 -- name: SetUserStatus :execrows
 UPDATE users SET is_online = $2, last_seen_at = now() WHERE id = $1;
 
@@ -310,7 +324,8 @@ SELECT login_mode FROM users WHERE id = sqlc.arg(id);
 WITH matched AS MATERIALIZED (
     SELECT tu.id
     FROM users tu
-    WHERE tu.name_tsv @@ plainto_tsquery('simple', sqlc.arg(query))
+    WHERE tu.deleted_at IS NULL
+      AND tu.name_tsv @@ plainto_tsquery('simple', sqlc.arg(query))
       AND EXISTS (
           SELECT 1 FROM dialogs d
           WHERE d.owner_id = sqlc.arg(owner_id)::bigint
@@ -318,7 +333,7 @@ WITH matched AS MATERIALIZED (
             AND d.peer_type = 1
       )
 )
-SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at,
+SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at, u.deleted_at,
        un.handle AS username, u.kind,
        COALESCE(u.emoji_status_document_id, 0::bigint) AS emoji_status_document_id
 FROM users u

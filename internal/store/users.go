@@ -46,6 +46,7 @@ const UsernameChangeLimit = 2
 // User is a persisted account.
 type User struct {
 	ID         int64
+	Deleted    bool
 	Kind       string
 	Phone      string
 	FirstName  string
@@ -56,6 +57,20 @@ type User struct {
 	// Nil when the account has no username.
 	Username              *string
 	EmojiStatusDocumentID int64
+}
+
+// requireLiveUsers runs on the mutation transaction after any owner locks.
+// Each operation uses its usual refusal for an unavailable account.
+func requireLiveUsers(ctx context.Context, q Querier, refusal error, ids ...int64) error {
+	ids = ascendingUnique(ids)
+	live, err := q.LiveUserIDs(ctx, ids)
+	if err != nil {
+		return fmt.Errorf("check live users: %w", err)
+	}
+	if len(live) != len(ids) {
+		return refusal
+	}
+	return nil
 }
 
 // NormalizePhone strips an optional leading '+' so that '+1555...' and
@@ -316,6 +331,9 @@ func (s *Store) UserLoginMode(ctx context.Context, id int64) (string, error) {
 // value authoritative. Nil means the account holds no handle, whatever the
 // denormalized users.username copy still says.
 func UserFromDB(u db.UserByIDRow) User {
+	if u.DeletedAt.Valid {
+		return User{ID: u.ID, Deleted: true}
+	}
 	var lastSeen *time.Time
 	if u.LastSeenAt.Valid {
 		t := u.LastSeenAt.Time
@@ -407,7 +425,7 @@ func (s *Store) userFromDB(row db.UserByIDRow, snapshot map[int64]cachedUserStat
 		hook()
 	}
 	user := UserFromDB(row)
-	if status, ok := snapshot[user.ID]; ok {
+	if status, ok := snapshot[user.ID]; ok && !user.Deleted {
 		lastSeen := status.lastSeen
 		user.IsOnline = status.online
 		user.LastSeenAt = &lastSeen

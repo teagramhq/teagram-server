@@ -727,7 +727,7 @@ func (h *handlers) handleInviteToChannel(r *mtproto.Request) (bin.Encoder, error
 			h.log.Error("invite channel target", "user_id", r.UserID, "err", err)
 			return nil, errInternal
 		}
-		if !found {
+		if !found || target.Deleted {
 			return nil, errPeerIDInvalid
 		}
 		if target.Kind == store.UserKindBot {
@@ -1479,7 +1479,7 @@ func (h *handlers) channelHistoryUsers(ctx context.Context, ids map[int64]bool, 
 
 	result := make([]tg.UserClass, 0, len(users))
 	for _, pageUser := range users {
-		if pageUser.User.ID != viewerID && !pageUser.Entitled {
+		if !pageUser.User.Deleted && pageUser.User.ID != viewerID && !pageUser.Entitled {
 			result = append(result, &tg.UserEmpty{ID: pageUser.User.ID})
 			continue
 		}

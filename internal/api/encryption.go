@@ -150,6 +150,8 @@ func (h *handlers) handleRequestEncryption(r *mtproto.Request) (bin.Encoder, err
 		return nil, FloodWaitError(int(flooded.Wait / time.Second))
 	case errors.Is(err, store.ErrSecretChatsTooMany):
 		return nil, errPeerFlood
+	case errors.Is(err, store.ErrUserDeleted):
+		return nil, errPeerIDInvalid
 	case errors.Is(err, store.ErrYouBlockedUser):
 		return nil, errYouBlockedUser
 	case errors.Is(err, store.ErrRateLimitStorage):
@@ -409,6 +411,9 @@ func (h *handlers) handleSendEncryptedMessage(r *mtproto.Request) (bin.Encoder, 
 		RandomID:    req.RandomID,
 		Data:        req.Data,
 	})
+	if errors.Is(err, store.ErrUserDeleted) {
+		return nil, errPeerIDInvalid
+	}
 	if errors.Is(err, store.ErrYouBlockedUser) {
 		return nil, errYouBlockedUser
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -337,6 +338,9 @@ func (s *Store) CreateChannelWithServiceMessage(ctx context.Context, creatorID i
 		return Channel{}, ChannelMessage{}, 0, fmt.Errorf("lock channel cap owner: %w", err)
 	}
 
+	if err := requireLiveUsers(ctx, qtx, ErrNotMember, creatorID); err != nil {
+		return Channel{}, ChannelMessage{}, 0, err
+	}
 	// Same count the join path decides its per-account cap on, and deliberately
 	// the same query: two counts of "channels this account is in" would be two
 	// definitions of the cap, and they would drift the first time one of them
@@ -800,6 +804,9 @@ func (s *Store) JoinChannelByInvite(ctx context.Context, hash string, userID int
 	if err = lockOwners(ctx, tx, userID); err != nil {
 		return Channel{}, ChannelMember{}, fmt.Errorf("lock channel cap owner: %w", err)
 	}
+	if err := requireLiveUsers(ctx, qtx, ErrInviteInvalid, userID); err != nil {
+		return Channel{}, ChannelMember{}, err
+	}
 	joined, err := qtx.CountChannelsForUser(ctx, userID)
 	if err != nil {
 		return Channel{}, ChannelMember{}, fmt.Errorf("count channels for user: %w", err)
@@ -977,8 +984,15 @@ func (s *Store) addChannelMembers(
 		return nil, fmt.Errorf("count participants: %w", err)
 	}
 
+	live, err := qtx.LiveUserIDs(ctx, absentTargets)
+	if err != nil {
+		return nil, fmt.Errorf("check channel invitees: %w", err)
+	}
 	eligible := make([]int64, 0, len(absentTargets))
 	for _, targetID := range absentTargets {
+		if _, ok := slices.BinarySearch(live, targetID); !ok {
+			continue
+		}
 		if seats >= int64(s.maxChannelParticipants) {
 			continue
 		}
@@ -2609,6 +2623,9 @@ func (s *Store) JoinChannelByUsername(ctx context.Context, channelID, userID int
 	}
 	if err = lockOwners(ctx, tx, userID); err != nil {
 		return Channel{}, ChannelMember{}, fmt.Errorf("lock channel cap owner: %w", err)
+	}
+	if err := requireLiveUsers(ctx, qtx, ErrNotMember, userID); err != nil {
+		return Channel{}, ChannelMember{}, err
 	}
 	joined, err := qtx.CountChannelsForUser(ctx, userID)
 	if err != nil {

@@ -117,7 +117,7 @@ func (q *Queries) GetChannelByUsername(ctx context.Context, handle string) (Chan
 
 const getUserByUsername = `-- name: GetUserByUsername :one
 SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at,
-       un.handle AS username, u.kind,
+       un.handle AS username, u.kind, u.deleted_at,
        COALESCE(u.emoji_status_document_id, 0::bigint) AS emoji_status_document_id
 FROM users u
 JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = u.id
@@ -134,6 +134,7 @@ type GetUserByUsernameRow struct {
 	LastSeenAt            pgtype.Timestamptz
 	Username              string
 	Kind                  string
+	DeletedAt             pgtype.Timestamptz
 	EmojiStatusDocumentID *int64
 }
 
@@ -152,6 +153,7 @@ func (q *Queries) GetUserByUsername(ctx context.Context, handle string) (GetUser
 		&i.LastSeenAt,
 		&i.Username,
 		&i.Kind,
+		&i.DeletedAt,
 		&i.EmojiStatusDocumentID,
 	)
 	return i, err
@@ -162,7 +164,7 @@ SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.la
        u.login_mode, u.kind, un.handle AS username
 FROM users u
 JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = u.id
-WHERE un.handle = lower($1)
+WHERE un.handle = lower($1) AND u.deleted_at IS NULL
 `
 
 type GetUserByUsernameWithLoginModeRow struct {

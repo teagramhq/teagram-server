@@ -1,0 +1,161 @@
+package api_test
+
+import (
+	"reflect"
+	"testing"
+
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+
+	"github.com/teagramhq/teagram-server/internal/api"
+	"github.com/teagramhq/teagram-server/internal/store"
+)
+
+func TestCreateChatDeletedInvitee(t *testing.T) {
+	t.Parallel()
+	s, dsn := openStoreDSN(t)
+	ctx := t.Context()
+	a := mustUser(t, s, "+15551509201")
+	b := mustUser(t, s, "+15551509202")
+	c := mustUser(t, s, "+15551509203")
+	channelExec(t, ctx, dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", b.ID)
+	enc, err := api.CreateChatForTest(s, a.ID, &tg.MessagesCreateChatRequest{Users: inputUsers(a.ID, b.ID, c.ID), Title: "mixed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEncodes(t, enc)
+	result, ok := enc.(*tg.MessagesInvitedUsers)
+	if !ok {
+		t.Fatalf("create chat returned %T", enc)
+	}
+	if len(result.MissingInvitees) != 1 || result.MissingInvitees[0].UserID != b.ID {
+		t.Fatalf("missing = %v", result.MissingInvitees)
+	}
+	ups, ok := result.Updates.(*tg.Updates)
+	if !ok || len(ups.Chats) != 1 {
+		t.Fatalf("create chat updates = %+v", result.Updates)
+	}
+	chat, ok := ups.Chats[0].(*tg.Chat)
+	if !ok {
+		t.Fatalf("created chat = %T", ups.Chats[0])
+	}
+	if chat.ParticipantsCount != 2 || len(ups.Users) != 2 {
+		t.Fatalf("participants = %d, users = %v", chat.ParticipantsCount, ups.Users)
+	}
+	events, err := s.EventsSince(ctx, b.ID, 0)
+	if err != nil || len(events) > 0 {
+		t.Errorf("deleted invitee events = %v, %v", events, err)
+	}
+	copies, err := s.History(ctx, b.ID, store.PeerTypeChat, chat.ID, 0, 10)
+	if err != nil || len(copies) > 0 {
+		t.Errorf("deleted invitee history = %v, %v", copies, err)
+	}
+	for id, want := range map[int64]int{a.ID: 1, b.ID: 0, c.ID: 1} {
+		member, err := s.IsMember(ctx, chat.ID, id)
+		if err != nil || member != (want == 1) {
+			t.Errorf("membership %d = %v, %v", id, member, err)
+		}
+		state, err := s.State(ctx, id)
+		if err != nil || state.Pts != want {
+			t.Errorf("state %d = %+v, %v", id, state, err)
+		}
+	}
+}
+
+func TestDeletedUserContactAndProfile(t *testing.T) {
+	t.Parallel()
+	s, dsn := openStoreDSN(t)
+	ctx := t.Context()
+	a := mustUser(t, s, "+15551509204")
+	b := mustUser(t, s, "+15551509205")
+	if err := s.ClaimUsername(ctx, b.ID, "oldmember"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddContact(ctx, a.ID, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := s.SendMessage(ctx, b.ID, a.ID, "before", 15, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	channelExec(t, ctx, dsn, "UPDATE users SET first_name='Oldmember', about='about', is_online=true, deleted_at=now() WHERE id=$1", b.ID)
+	if _, err := api.ResolvePhoneForTest(s, a.ID, &tg.ContactsResolvePhoneRequest{Phone: "+15551509205"}); !tgerr.Is(err, "PHONE_NOT_OCCUPIED") {
+		t.Errorf("resolve phone: %v", err)
+	}
+	if _, err := api.ResolveUsernameForTest(s, a.ID, &tg.ContactsResolveUsernameRequest{Username: "oldmember"}); !tgerr.Is(err, "USERNAME_NOT_OCCUPIED") {
+		t.Errorf("resolve username: %v", err)
+	}
+	if found := contactsSearchUsernames(t, s, a.ID, "oldmember"); len(found.Users) > 0 || len(found.MyResults) > 0 || len(found.Results) > 0 {
+		t.Errorf("search = %+v", found)
+	}
+	contacts, err := api.GetContactsForTest(s, a.ID, &tg.ContactsGetContactsRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := api.GetFullUserForTest(s, a.ID, &tg.UsersGetFullUserRequest{ID: api.InputUser(a.ID, b.ID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, ok := full.(*tg.UsersUserFull)
+	if !ok {
+		t.Fatalf("full user = %T", full)
+	}
+	list, ok := contacts.(*tg.ContactsContacts)
+	if !ok {
+		t.Fatalf("contacts = %T", contacts)
+	}
+	if profile.FullUser.About != "" {
+		t.Error("deleted profile includes about")
+	}
+	for _, users := range [][]tg.UserClass{list.Users, profile.Users} {
+		if len(users) != 1 || !reflect.DeepEqual(users[0], &tg.User{ID: b.ID, Deleted: true}) {
+			t.Errorf("deleted user = %+v", users)
+		}
+	}
+	assertEncodes(t, full)
+	assertEncodes(t, contacts)
+}
+
+func TestDeletedChannelCreatorHasNoRights(t *testing.T) {
+	t.Parallel()
+	s, dsn := openStoreDSN(t)
+	ctx := t.Context()
+	a := mustUser(t, s, "+15551509206")
+	b := mustUser(t, s, "+15551509207")
+	ch, err := s.CreateChannel(ctx, a.ID, "group", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddChannelMembers(ctx, ch.ID, a.ID, []int64{b.ID}); err != nil {
+		t.Fatal(err)
+	}
+	channelExec(t, ctx, dsn, "UPDATE users SET deleted_at=now() WHERE id=$1", a.ID)
+	h := fullChannelDispatcher(s)
+	channel := api.InputChannel(b.ID, ch.ID)
+	page, rpc := getParticipantsViaDispatcher(t, h, b.ID, false, channel, &tg.ChannelParticipantsRecent{}, 0, 10)
+	if rpc != nil {
+		t.Fatal(rpc)
+	}
+	for _, part := range page.Participants {
+		if _, creator := part.(*tg.ChannelParticipantCreator); creator {
+			t.Error("deleted owner still shown as creator")
+		}
+	}
+	one, rpc := getParticipantViaDispatcher(t, h, b.ID, false, channel, api.InputPeerUser(b.ID, a.ID))
+	if rpc != nil {
+		t.Fatal(rpc)
+	}
+	if _, left := one.Participant.(*tg.ChannelParticipantLeft); !left {
+		t.Errorf("participant = %T", one.Participant)
+	}
+	for _, users := range [][]tg.UserClass{page.Users, one.Users} {
+		found := false
+		for _, u := range users {
+			if user, ok := u.(*tg.User); ok && user.ID == a.ID && user.Deleted && user.FirstName == "" && user.Status == nil {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("missing tombstone in %v", users)
+		}
+	}
+}

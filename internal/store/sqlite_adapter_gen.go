@@ -1773,6 +1773,28 @@ func (q *sqliteQuerier) ChannelParticipantByUser(ctx context.Context, arg db.Cha
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) ChannelParticipantForDisplay(ctx context.Context, arg db.ChannelParticipantForDisplayParams) (db.ChannelParticipant, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelParticipantForDisplayParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ChannelParticipant
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChannelParticipantForDisplay(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ChannelParticipant
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.ChannelParticipant](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ChannelParticipant
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) ChannelParticipantForDelete(ctx context.Context, arg db.ChannelParticipantForDeleteParams) (db.ChannelParticipant, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelParticipantForDeleteParams](arg)
 	if err != nil {
@@ -8605,6 +8627,28 @@ func (q *sqliteQuerier) ListUserRegistrationInvitesAt(ctx context.Context, arg d
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) LiveUserIDs(ctx context.Context, ids []int64) ([]int64, error) {
+	sqliteArg0, err := sqliteConvert[[]int64](ids)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.LiveUserIDs(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) LivePartKeys(ctx context.Context, keys []string) ([]string, error) {
 	sqliteArg0, err := sqliteConvert[[]string](keys)
 	if err != nil {
@@ -8715,6 +8759,28 @@ func (q *sqliteQuerier) LockChannelForReaction(ctx context.Context, channelID in
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) LockChatCreationUsers(ctx context.Context, ids []int64) ([]int64, error) {
+	sqliteArg0, err := sqliteConvert[[]int64](ids)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.LockChatCreationUsers(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
 		return zero, err
 	}
 	return convertedResult, nil

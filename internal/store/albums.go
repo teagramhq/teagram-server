@@ -532,6 +532,10 @@ func (s *Store) SendChatAlbum(ctx context.Context, chatID int64, a AlbumSend) (A
 	if err = lockOwners(ctx, tx, owners...); err != nil {
 		return AlbumResult{}, err
 	}
+	owners, err = liveChatOwners(ctx, qtx, owners, fromID)
+	if err != nil {
+		return AlbumResult{}, err
+	}
 	randomIDs := albumRandomIDs(a.Items)
 	if existing, dup, dedupErr := userAlbumDedup(ctx, qtx, fromID, PeerTypeChat, chatID, randomIDs); dedupErr != nil {
 		return AlbumResult{}, dedupErr

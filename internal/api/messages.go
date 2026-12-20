@@ -519,6 +519,10 @@ func (h *handlers) handleSendMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 			clearSenderRPC(attempt)
 			return nil, nil, nil, errMessageIDInvalid
 		}
+		if errors.Is(err, store.ErrUserDeleted) {
+			clearSenderRPC(attempt)
+			return nil, nil, nil, errPeerIDInvalid
+		}
 		if errors.Is(err, store.ErrYouBlockedUser) {
 			clearSenderRPC(attempt)
 			return nil, nil, nil, errYouBlockedUser
@@ -1031,7 +1035,7 @@ func renderMessagesReadUsers(ctx context.Context, snapshot store.MessagesReadSna
 	}
 	users := make([]tg.UserClass, 0, len(snapshot.Users))
 	for id, user := range snapshot.Users {
-		if id != viewerID && !snapshot.EntitledUserIDs[id] {
+		if !user.Deleted && id != viewerID && !snapshot.EntitledUserIDs[id] {
 			users = append(users, &tg.UserEmpty{ID: id})
 			continue
 		}
@@ -1703,7 +1707,7 @@ func (h *handlers) handleForwardMessagesAfterReplyOnConn(c *mtproto.Conn, r *mtp
 		if errors.Is(err, store.ErrMessageInvalid) || errors.Is(err, store.ErrFileMissing) {
 			return nil, nil, nil, errMessageIDInvalid
 		}
-		if errors.Is(err, store.ErrNotMember) {
+		if errors.Is(err, store.ErrUserDeleted) || errors.Is(err, store.ErrNotMember) {
 			return nil, nil, nil, errPeerIDInvalid
 		}
 		if errors.Is(err, store.ErrChatWriteForbidden) {
@@ -1789,7 +1793,7 @@ func (h *handlers) handleForwardMessagesAfterReplyOnConn(c *mtproto.Conn, r *mtp
 		}
 		return nil, nil, nil, errMessageIDInvalid
 	}
-	if errors.Is(err, store.ErrNotMember) {
+	if errors.Is(err, store.ErrUserDeleted) || errors.Is(err, store.ErrNotMember) {
 		if attempt.conn != nil {
 			h.clearSenderAfterStoreFailure(attempt, r, err)
 		}
@@ -2017,7 +2021,7 @@ func (h *handlers) handleSendReaction(r *mtproto.Request) (bin.Encoder, error) {
 	if errors.Is(err, store.ErrMessageInvalid) {
 		return nil, errMessageIDInvalid
 	}
-	if errors.Is(err, store.ErrNotMember) {
+	if errors.Is(err, store.ErrUserDeleted) || errors.Is(err, store.ErrNotMember) {
 		return nil, errPeerIDInvalid
 	}
 	if errors.Is(err, store.ErrYouBlockedUser) {

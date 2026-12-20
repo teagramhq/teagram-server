@@ -495,7 +495,11 @@ func (q *Queries) ChannelDialogsForUser(ctx context.Context, arg ChannelDialogsF
 const channelFullInfoStats = `-- name: ChannelFullInfoStats :one
 SELECT
     count(*)::bigint AS participants_count,
-    count(*) FILTER (WHERE role >= 1 AND (banned_until IS NULL OR banned_until <= now()))::bigint AS admins_count,
+    count(*) FILTER (WHERE role >= 1 AND (banned_until IS NULL OR banned_until <= now())
+                     AND EXISTS (
+                         SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL
+                     )
+                     )::bigint AS admins_count,
     count(*) FILTER (WHERE banned_until > now())::bigint AS banned_count
 FROM channel_participants
 WHERE channel_id = $1
@@ -579,6 +583,7 @@ const channelMembersByUserChannelIDs = `-- name: ChannelMembersByUserChannelIDs 
 SELECT channel_id, user_id, role, banned_until, join_pts, date, last_post_at, admin_change_info, available_min_id FROM channel_participants
 WHERE user_id = $1::bigint
   AND channel_id = ANY($2::bigint[])
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL)
 `
 
 type ChannelMembersByUserChannelIDsParams struct {
@@ -617,7 +622,9 @@ func (q *Queries) ChannelMembersByUserChannelIDs(ctx context.Context, arg Channe
 }
 
 const channelParticipantByUser = `-- name: ChannelParticipantByUser :one
-SELECT channel_id, user_id, role, banned_until, join_pts, date, last_post_at, admin_change_info, available_min_id FROM channel_participants WHERE channel_id = $1 AND user_id = $2
+SELECT channel_id, user_id, role, banned_until, join_pts, date, last_post_at, admin_change_info, available_min_id FROM channel_participants
+WHERE channel_id = $1 AND user_id = $2
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL)
 `
 
 type ChannelParticipantByUserParams struct {
@@ -646,6 +653,7 @@ const channelParticipantForDelete = `-- name: ChannelParticipantForDelete :one
 SELECT channel_id, user_id, role, banned_until, join_pts, date, last_post_at, admin_change_info, available_min_id FROM channel_participants
 WHERE channel_id = $1 AND user_id = $2
   AND (banned_until IS NULL OR banned_until <= now())
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL)
 FOR SHARE
 `
 
@@ -673,10 +681,39 @@ func (q *Queries) ChannelParticipantForDelete(ctx context.Context, arg ChannelPa
 	return i, err
 }
 
+const channelParticipantForDisplay = `-- name: ChannelParticipantForDisplay :one
+SELECT channel_id, user_id, role, banned_until, join_pts, date, last_post_at, admin_change_info, available_min_id FROM channel_participants WHERE channel_id = $1 AND user_id = $2
+`
+
+type ChannelParticipantForDisplayParams struct {
+	ChannelID int64
+	UserID    int64
+}
+
+// A roster can still identify a deleted participant. Authority checks use
+// ChannelParticipantByUser, which must never return that participant.
+func (q *Queries) ChannelParticipantForDisplay(ctx context.Context, arg ChannelParticipantForDisplayParams) (ChannelParticipant, error) {
+	row := q.db.QueryRow(ctx, channelParticipantForDisplay, arg.ChannelID, arg.UserID)
+	var i ChannelParticipant
+	err := row.Scan(
+		&i.ChannelID,
+		&i.UserID,
+		&i.Role,
+		&i.BannedUntil,
+		&i.JoinPts,
+		&i.Date,
+		&i.LastPostAt,
+		&i.AdminChangeInfo,
+		&i.AvailableMinID,
+	)
+	return i, err
+}
+
 const channelParticipantForForward = `-- name: ChannelParticipantForForward :one
 SELECT channel_id, user_id, role, banned_until, join_pts, date, last_post_at, admin_change_info, available_min_id FROM channel_participants
 WHERE channel_id = $1 AND user_id = $2
   AND (banned_until IS NULL OR banned_until <= now())
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL)
 FOR SHARE
 `
 
@@ -757,6 +794,7 @@ const channelParticipantsForViewer = `-- name: ChannelParticipantsForViewer :man
 SELECT channel_id, user_id, role, banned_until, join_pts, date, last_post_at, admin_change_info, available_min_id FROM channel_participants
 WHERE user_id = $1::bigint
   AND channel_id = ANY($2::bigint[])
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL)
 `
 
 type ChannelParticipantsForViewerParams struct {
@@ -807,9 +845,14 @@ LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = cp.user_id
 WHERE cp.channel_id = $1::bigint
   AND (
       ($2::int = 0 AND (cp.banned_until IS NULL OR cp.banned_until <= now()))
-      OR ($2::int = 1 AND cp.role >= 1 AND (cp.banned_until IS NULL OR cp.banned_until <= now()))
+      OR (
+          $2::int = 1
+          AND u.deleted_at IS NULL
+          AND cp.role >= 1
+          AND (cp.banned_until IS NULL OR cp.banned_until <= now())
+      )
       OR ($2::int IN (2, 3) AND cp.banned_until > now())
-      OR ($2::int = 4 AND (cp.banned_until IS NULL OR cp.banned_until <= now())
+      OR ($2::int = 4 AND u.deleted_at IS NULL AND (cp.banned_until IS NULL OR cp.banned_until <= now())
           AND (u.name_tsv @@ plainto_tsquery('simple', $3::text)
                OR strpos(lower(COALESCE(un.handle, '')), lower($3::text)) > 0))
       OR ($2::int = 5 AND (cp.banned_until IS NULL OR cp.banned_until <= now())
@@ -880,9 +923,14 @@ LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = cp.user_id
 WHERE cp.channel_id = $1::bigint
   AND (
       ($2::int = 0 AND (cp.banned_until IS NULL OR cp.banned_until <= now()))
-      OR ($2::int = 1 AND cp.role >= 1 AND (cp.banned_until IS NULL OR cp.banned_until <= now()))
+      OR (
+          $2::int = 1
+          AND u.deleted_at IS NULL
+          AND cp.role >= 1
+          AND (cp.banned_until IS NULL OR cp.banned_until <= now())
+      )
       OR ($2::int IN (2, 3) AND cp.banned_until > now())
-      OR ($2::int = 4 AND (cp.banned_until IS NULL OR cp.banned_until <= now())
+      OR ($2::int = 4 AND u.deleted_at IS NULL AND (cp.banned_until IS NULL OR cp.banned_until <= now())
           AND (u.name_tsv @@ plainto_tsquery('simple', $3::text)
                OR strpos(lower(COALESCE(un.handle, '')), lower($3::text)) > 0))
       OR ($2::int = 5 AND (cp.banned_until IS NULL OR cp.banned_until <= now())
@@ -1005,7 +1053,10 @@ func (q *Queries) ChannelPinnedMessageForViewer(ctx context.Context, arg Channel
 }
 
 const channelPollParticipantForUpdate = `-- name: ChannelPollParticipantForUpdate :one
-SELECT channel_id, user_id, role, banned_until, join_pts, date, last_post_at, admin_change_info, available_min_id FROM channel_participants WHERE channel_id = $1 AND user_id = $2 FOR UPDATE
+SELECT channel_id, user_id, role, banned_until, join_pts, date, last_post_at, admin_change_info, available_min_id FROM channel_participants
+WHERE channel_id = $1 AND user_id = $2
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL)
+FOR UPDATE
 `
 
 type ChannelPollParticipantForUpdateParams struct {

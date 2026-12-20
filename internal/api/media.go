@@ -769,6 +769,10 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 		h.clearSenderAfterStoreFailure(attempt, r, err)
 		return nil, nil, nil, errMediaInvalid
 	}
+	if errors.Is(err, store.ErrUserDeleted) {
+		clearSenderRPC(attempt)
+		return nil, nil, nil, errPeerIDInvalid
+	}
 	if errors.Is(err, store.ErrYouBlockedUser) {
 		clearSenderRPC(attempt)
 		return nil, nil, nil, errYouBlockedUser

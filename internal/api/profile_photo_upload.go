@@ -144,7 +144,7 @@ func (h *handlers) attachCurrentProfilePhotos(ctx context.Context, viewerID int6
 		return err
 	}
 	for i, owner := range owners {
-		if photoID := photos[owner.ID]; photoID > 0 {
+		if photoID := photos[owner.ID]; !owner.Deleted && photoID > 0 {
 			rendered[i].SetPhoto(userProfilePhoto(photoID, h.dcID))
 		}
 	}

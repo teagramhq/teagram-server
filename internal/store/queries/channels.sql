@@ -26,7 +26,8 @@ SELECT * FROM channels WHERE id = ANY(sqlc.arg(ids)::bigint[]);
 -- name: ChannelMembersByUserChannelIDs :many
 SELECT * FROM channel_participants
 WHERE user_id = sqlc.arg(user_id)::bigint
-  AND channel_id = ANY(sqlc.arg(channel_ids)::bigint[]);
+  AND channel_id = ANY(sqlc.arg(channel_ids)::bigint[])
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL);
 
 -- name: SetChannelTitle :one
 UPDATE channels SET title = $2, version = version + 1 WHERE id = $1
@@ -149,8 +150,15 @@ WHERE participant.channel_id = sqlc.arg(channel_id)::bigint
   AND participant.user_id = ANY(sqlc.arg(user_ids)::bigint[])
 ORDER BY participant.user_id;
 
--- name: ChannelParticipantByUser :one
+-- A roster can still identify a deleted participant. Authority checks use
+-- ChannelParticipantByUser, which must never return that participant.
+-- name: ChannelParticipantForDisplay :one
 SELECT * FROM channel_participants WHERE channel_id = $1 AND user_id = $2;
+
+-- name: ChannelParticipantByUser :one
+SELECT * FROM channel_participants
+WHERE channel_id = $1 AND user_id = $2
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL);
 
 -- ChannelParticipantForForward linearizes channel-source authorization against
 -- bans, leaves, and role changes before any source post or file is locked.
@@ -158,6 +166,7 @@ SELECT * FROM channel_participants WHERE channel_id = $1 AND user_id = $2;
 SELECT * FROM channel_participants
 WHERE channel_id = $1 AND user_id = $2
   AND (banned_until IS NULL OR banned_until <= now())
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL)
 FOR SHARE;
 
 -- ChannelParticipantForDelete linearizes takedown authorization against a
@@ -166,12 +175,16 @@ FOR SHARE;
 SELECT * FROM channel_participants
 WHERE channel_id = $1 AND user_id = $2
   AND (banned_until IS NULL OR banned_until <= now())
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL)
 FOR SHARE;
 
 -- ChannelPollParticipantForUpdate serializes poll authorization with a ban,
 -- leave, or role change before a channel poll is mutated.
 -- name: ChannelPollParticipantForUpdate :one
-SELECT * FROM channel_participants WHERE channel_id = $1 AND user_id = $2 FOR UPDATE;
+SELECT * FROM channel_participants
+WHERE channel_id = $1 AND user_id = $2
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL)
+FOR UPDATE;
 
 -- InsertChannelReadStateForNewMember starts a membership at the committed
 -- channel top captured while the caller holds channel_state FOR UPDATE. A
@@ -229,9 +242,14 @@ LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = cp.user_id
 WHERE cp.channel_id = sqlc.arg(channel_id)::bigint
   AND (
       (sqlc.arg(filter)::int = 0 AND (cp.banned_until IS NULL OR cp.banned_until <= now()))
-      OR (sqlc.arg(filter)::int = 1 AND cp.role >= 1 AND (cp.banned_until IS NULL OR cp.banned_until <= now()))
+      OR (
+          sqlc.arg(filter)::int = 1
+          AND u.deleted_at IS NULL
+          AND cp.role >= 1
+          AND (cp.banned_until IS NULL OR cp.banned_until <= now())
+      )
       OR (sqlc.arg(filter)::int IN (2, 3) AND cp.banned_until > now())
-      OR (sqlc.arg(filter)::int = 4 AND (cp.banned_until IS NULL OR cp.banned_until <= now())
+      OR (sqlc.arg(filter)::int = 4 AND u.deleted_at IS NULL AND (cp.banned_until IS NULL OR cp.banned_until <= now())
           AND (u.name_tsv @@ plainto_tsquery('simple', sqlc.arg(query)::text)
                OR strpos(lower(COALESCE(un.handle, '')), lower(sqlc.arg(query)::text)) > 0))
       OR (sqlc.arg(filter)::int = 5 AND (cp.banned_until IS NULL OR cp.banned_until <= now())
@@ -269,9 +287,14 @@ LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = cp.user_id
 WHERE cp.channel_id = sqlc.arg(channel_id)::bigint
   AND (
       (sqlc.arg(filter)::int = 0 AND (cp.banned_until IS NULL OR cp.banned_until <= now()))
-      OR (sqlc.arg(filter)::int = 1 AND cp.role >= 1 AND (cp.banned_until IS NULL OR cp.banned_until <= now()))
+      OR (
+          sqlc.arg(filter)::int = 1
+          AND u.deleted_at IS NULL
+          AND cp.role >= 1
+          AND (cp.banned_until IS NULL OR cp.banned_until <= now())
+      )
       OR (sqlc.arg(filter)::int IN (2, 3) AND cp.banned_until > now())
-      OR (sqlc.arg(filter)::int = 4 AND (cp.banned_until IS NULL OR cp.banned_until <= now())
+      OR (sqlc.arg(filter)::int = 4 AND u.deleted_at IS NULL AND (cp.banned_until IS NULL OR cp.banned_until <= now())
           AND (u.name_tsv @@ plainto_tsquery('simple', sqlc.arg(query)::text)
                OR strpos(lower(COALESCE(un.handle, '')), lower(sqlc.arg(query)::text)) > 0))
       OR (sqlc.arg(filter)::int = 5 AND (cp.banned_until IS NULL OR cp.banned_until <= now())
@@ -294,7 +317,11 @@ LIMIT sqlc.arg(page_limit)::int OFFSET sqlc.arg(page_offset)::int;
 -- name: ChannelFullInfoStats :one
 SELECT
     count(*)::bigint AS participants_count,
-    count(*) FILTER (WHERE role >= 1 AND (banned_until IS NULL OR banned_until <= now()))::bigint AS admins_count,
+    count(*) FILTER (WHERE role >= 1 AND (banned_until IS NULL OR banned_until <= now())
+                     AND EXISTS (
+                         SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL
+                     )
+                     )::bigint AS admins_count,
     count(*) FILTER (WHERE banned_until > now())::bigint AS banned_count
 FROM channel_participants
 WHERE channel_id = $1;
@@ -315,7 +342,8 @@ LIMIT 1;
 -- name: ChannelParticipantsForViewer :many
 SELECT * FROM channel_participants
 WHERE user_id = sqlc.arg(viewer_id)::bigint
-  AND channel_id = ANY(sqlc.arg(channel_ids)::bigint[]);
+  AND channel_id = ANY(sqlc.arg(channel_ids)::bigint[])
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL);
 
 -- name: IsChannelMember :one
 SELECT EXISTS(SELECT 1 FROM channel_participants WHERE channel_id = $1 AND user_id = $2);

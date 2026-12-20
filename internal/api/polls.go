@@ -143,6 +143,10 @@ func (h *handlers) sendPrivatePoll(
 		clearSenderRPC(attempt)
 		return nil, nil, nil, errMediaInvalid
 	}
+	if errors.Is(err, store.ErrUserDeleted) {
+		clearSenderRPC(attempt)
+		return nil, nil, nil, errPeerIDInvalid
+	}
 	if errors.Is(err, store.ErrYouBlockedUser) {
 		clearSenderRPC(attempt)
 		return nil, nil, nil, errYouBlockedUser

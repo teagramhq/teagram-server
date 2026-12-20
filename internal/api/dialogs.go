@@ -532,7 +532,7 @@ func (h *handlers) peerDialogsToTL(ctx context.Context, snapshot store.PeerDialo
 	}
 	users := make([]tg.UserClass, 0, len(snapshot.Users))
 	for id, user := range snapshot.Users {
-		if id != viewerID && !snapshot.EntitledUsers[id] && !snapshot.ExplicitUserPeers[id] {
+		if !user.Deleted && id != viewerID && !snapshot.EntitledUsers[id] && !snapshot.ExplicitUserPeers[id] {
 			users = append(users, &tg.UserEmpty{ID: id})
 			continue
 		}

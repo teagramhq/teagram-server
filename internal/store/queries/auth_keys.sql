@@ -36,8 +36,14 @@ WHERE id = sqlc.arg(id);
 UPDATE temporary_auth_keys
 SET permanent_auth_key_id = sqlc.arg(permanent_auth_key_id),
     expires_at = LEAST(expires_at, to_timestamp(sqlc.arg(expires_at_unix)::bigint))
-WHERE id = sqlc.arg(id)
+WHERE temporary_auth_keys.id = sqlc.arg(id)
   AND permanent_auth_key_id IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM auth_keys AS permanent
+      JOIN users AS owner ON owner.id = permanent.user_id
+      WHERE permanent.id = sqlc.arg(permanent_auth_key_id)
+        AND owner.deleted_at IS NOT NULL
+  )
   AND expires_at > clock_timestamp()
   AND to_timestamp(sqlc.arg(expires_at_unix)::bigint) > clock_timestamp();
 
@@ -144,7 +150,8 @@ SET user_id = $2, ever_bound_at = COALESCE(ever_bound_at, clock_timestamp()),
     pending_user_id = NULL, pending_started_at = NULL,
     device_model = NULL, platform = NULL, system_version = NULL,
     api_id = NULL, app_version = NULL, ip = NULL
-WHERE id = $1;
+WHERE auth_keys.id = $1
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = $2 AND deleted_at IS NULL);
 
 -- name: BindAuthKeyUserWithMetadata :execrows
 UPDATE auth_keys
@@ -153,7 +160,8 @@ SET user_id = sqlc.arg(user_id), ever_bound_at = COALESCE(ever_bound_at, clock_t
     device_model = sqlc.arg(device_model), platform = sqlc.arg(platform),
     system_version = sqlc.arg(system_version), api_id = sqlc.arg(api_id),
     app_version = sqlc.arg(app_version), ip = sqlc.arg(ip)
-WHERE id = sqlc.arg(id);
+WHERE auth_keys.id = sqlc.arg(id)
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = sqlc.arg(user_id) AND deleted_at IS NULL);
 
 -- name: LockUnboundAuthKey :one
 -- Locks the key admission will bind, rejecting keys already authorized. A
@@ -377,7 +385,8 @@ UPDATE auth_keys
 SET user_id = NULL, pending_user_id = sqlc.arg(user_id), pending_started_at = clock_timestamp(),
     device_model = NULL, platform = NULL, system_version = NULL,
     api_id = NULL, app_version = NULL, ip = NULL
-WHERE id = sqlc.arg(id)
+WHERE auth_keys.id = sqlc.arg(id)
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = sqlc.arg(user_id) AND deleted_at IS NULL)
 RETURNING pending_started_at,
        GREATEST(
            0::bigint,
@@ -415,7 +424,8 @@ SET user_id = sqlc.arg(user_id), ever_bound_at = COALESCE(ever_bound_at, clock_t
     device_model = sqlc.arg(device_model), platform = sqlc.arg(platform),
     system_version = sqlc.arg(system_version), api_id = sqlc.arg(api_id),
     app_version = sqlc.arg(app_version), ip = sqlc.arg(ip)
-WHERE id = sqlc.arg(id)
+WHERE auth_keys.id = sqlc.arg(id)
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = sqlc.arg(user_id) AND deleted_at IS NULL)
   AND pending_user_id = sqlc.arg(user_id)
   AND pending_started_at = sqlc.arg(started_at)::timestamptz
   AND pending_started_at IS NOT NULL

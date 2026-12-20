@@ -1,0 +1,20 @@
+{
+  "layer": 233,
+  "client": "gotd v0.166.1",
+  "source": "source-derived/users_getUsers.1.txt",
+  "method": "users.getUsers",
+  "request": {
+    "type": "users.getUsers",
+    "fields": {
+      "id": [
+        {
+          "type": "inputUser",
+          "fields": {
+            "user_id": "<N>",
+            "access_hash": "<N>"
+          }
+        }
+      ]
+    }
+  }
+}

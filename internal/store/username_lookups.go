@@ -164,6 +164,9 @@ func (s *Store) UsernameByHandle(ctx context.Context, handle string) (UsernameRe
 			if err != nil {
 				return UsernameResolution{}, false, fmt.Errorf("load user: %w", err)
 			}
+			if u.DeletedAt.Valid {
+				return UsernameResolution{}, false, nil
+			}
 			// Username comes off the joined usernames row — the handle that admitted
 			// this account to the result — for the same reason the channel arm below
 			// takes it off the row: the denormalized users.username copy is not

@@ -1,0 +1,235 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/teagramhq/teagram-server/internal/store"
+)
+
+func tombstoneUser(t *testing.T, s *store.Store, id int64) {
+	t.Helper()
+	if err := store.StoreExecDialectSQLForTest(t.Context(), s,
+		"UPDATE users SET deleted_at = now() WHERE id = $1",
+		"UPDATE users SET deleted_at = 1700000000000000 WHERE id = ?1", id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeletedUserChatMembership(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	a := mustUser(t, s, "+15551509101")
+	b := mustUser(t, s, "+15551509102")
+	c := mustUser(t, s, "+15551509103")
+	tombstoneUser(t, s, b.ID)
+	if _, err := s.CreateChat(ctx, b.ID, "refused", []int64{a.ID}); !errors.Is(err, store.ErrNotMember) {
+		t.Errorf("deleted creator: %v", err)
+	}
+	chat, err := s.CreateChat(ctx, a.ID, "mixed", []int64{c.ID, b.ID, c.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := participantIDs(t, s, chat.ID); !slices.Equal(got, []int64{a.ID, c.ID}) {
+		t.Errorf("participants = %v", got)
+	}
+	if _, _, _, err := s.AddChatUser(ctx, chat.ID, b.ID, a.ID); !errors.Is(err, store.ErrNotMember) {
+		t.Errorf("add deleted user: %v", err)
+	}
+	if _, _, _, _, err := s.SendMessage(ctx, a.ID, b.ID, "refused", 17, 0, 0); err == nil {
+		t.Error("sent to deleted user")
+	}
+	if pts := statePts(t, s, b.ID); pts != 0 {
+		t.Errorf("deleted pts = %d", pts)
+	}
+}
+
+func TestDeletedUserAuthBinding(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	u := mustUser(t, s, "+15551509104")
+	for _, id := range []int64{71, 72} {
+		if err := s.SaveAuthKey(ctx, id, []byte("key")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started, _, err := s.StagePendingUser(ctx, 71, u.ID, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveBoundAuthKey(t, ctx, s, 73, u.ID)
+	if err := s.SaveTemporaryAuthKey(ctx, 74, []byte("temporary"), 3600); err != nil {
+		t.Fatal(err)
+	}
+	tombstoneUser(t, s, u.ID)
+	if bound, err := s.BindTemporaryAuthKey(ctx, 74, 73, time.Now().Add(time.Hour).Unix()); err != nil || bound {
+		t.Errorf("temporary bind = %v, %v", bound, err)
+	}
+	if err := s.PromotePendingUser(ctx, 71, u.ID, started, time.Minute); err == nil {
+		t.Error("promoted deleted user")
+	}
+	if err := s.BindAuthKeyUser(ctx, 72, u.ID); !errors.Is(err, store.ErrAuthKeyNotFound) {
+		t.Errorf("bind: %v", err)
+	}
+	if err := s.BindAuthKeyUserWithMetadata(ctx, 72, u.ID, store.AuthorizationMetadata{}); !errors.Is(err, store.ErrAuthKeyNotFound) {
+		t.Errorf("metadata bind: %v", err)
+	}
+	if err := s.SetPendingUser(ctx, 72, u.ID); !errors.Is(err, store.ErrAuthKeyNotFound) {
+		t.Errorf("staged: %v", err)
+	}
+	requireAuthKey(t, ctx, s, 72, true, 0, 0)
+}
+
+func TestDeletedCreatorBasicChat(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	a := mustUser(t, s, "+15551509105")
+	b := mustUser(t, s, "+15551509106")
+	c := mustUser(t, s, "+15551509107")
+	chat := chatWith(t, s, a, b)
+	if _, _, err := s.SetChatAdmin(ctx, chat.ID, b.ID, a.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	tombstoneUser(t, s, a.ID)
+	for _, id := range []int64{a.ID, b.ID} {
+		if _, _, _, err := s.SetChatTitle(ctx, chat.ID, id, "bad"); err == nil {
+			t.Errorf("%d renamed", id)
+		}
+		if _, _, err := s.SetChatPinnedMessage(ctx, chat.ID, id, nil); err == nil {
+			t.Errorf("%d pinned", id)
+		}
+		if _, err := s.DeleteChat(ctx, chat.ID, id); err == nil {
+			t.Fatalf("%d deleted", id)
+		}
+	}
+	if _, _, _, err := s.RemoveChatUser(ctx, chat.ID, b.ID, a.ID); err == nil {
+		t.Fatal("deleted creator removed member")
+	}
+	if _, pts, _, err := s.SendChatMessage(ctx, store.FanOut{ChatID: chat.ID, FromID: b.ID, Text: "still live", RandomID: 111}); err != nil || len(pts) != 1 || pts[b.ID] == 0 {
+		t.Fatalf("send: %v, %v", pts, err)
+	}
+	if added, _, _, err := s.AddChatUser(ctx, chat.ID, c.ID, b.ID); err != nil || !added {
+		t.Fatalf("add: %v, %v", added, err)
+	}
+	if left, _, _, err := s.RemoveChatUser(ctx, chat.ID, b.ID, b.ID); err != nil || !left {
+		t.Fatalf("leave: %v, %v", left, err)
+	}
+}
+
+// A table lock pauses the first membership write after liveness was decided.
+// In the reverse order the tombstone itself holds the conflicting row lock.
+func testCreateChatTombstoneRace(t *testing.T, deletionFirst bool) {
+	t.Helper()
+	s := open(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	b := mustUser(t, s, "+15551509108")
+	a := mustUser(t, s, "+15551509109")
+	pool := store.StorePool(s)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
+	const mark = "UPDATE users SET deleted_at = now() WHERE id = $1"
+	if deletionFirst {
+		_, err = tx.Exec(ctx, mark, b.ID)
+	} else {
+		_, err = tx.Exec(ctx, "LOCK TABLE chats IN SHARE MODE")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		chat store.Chat
+		err  error
+	}
+	created := make(chan result, 1)
+	go func() {
+		chat, err := s.CreateChat(ctx, a.ID, "race", []int64{b.ID})
+		created <- result{chat, err}
+	}()
+	if err := store.WaitForLockWaiters(ctx, s, 1); err != nil {
+		t.Fatal(err)
+	}
+	marked := make(chan error, 1)
+	if !deletionFirst {
+		go func() {
+			_, err := pool.Exec(ctx, mark, b.ID)
+			marked <- err
+		}()
+		if err := store.WaitForLockWaiters(ctx, s, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r := <-created
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if !deletionFirst {
+		if err := <-marked; err != nil {
+			t.Fatal(err)
+		}
+	}
+	member, err := s.IsMember(ctx, r.chat.ID, b.ID)
+	if err != nil || member == deletionFirst {
+		t.Fatalf("member = %v, err = %v, deletion first = %v", member, err, deletionFirst)
+	}
+	_, pts, _, err := s.SendChatMessage(ctx, store.FanOut{ChatID: r.chat.ID, FromID: a.ID, Text: "race", Action: store.ChatActionCreate})
+	if err != nil || len(pts) != 1 || pts[a.ID] != 1 || statePts(t, s, b.ID) != 0 {
+		t.Fatalf("announcement: %v, %v", pts, err)
+	}
+}
+
+func TestDeletedUserChannelMembership(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	a := mustUser(t, s, "+15551509110")
+	b := mustUser(t, s, "+15551509111")
+	c := mustUser(t, s, "+15551509112")
+	ch, err := s.CreateChannel(ctx, a.ID, "group", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := s.CreateChannelInvite(ctx, ch.ID, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EditChannelUsername(ctx, ch.ID, a.ID, "publicgroup"); err != nil {
+		t.Fatal(err)
+	}
+	tombstoneUser(t, s, b.ID)
+	if _, _, err := s.JoinChannelByInvite(ctx, hash, b.ID); !errors.Is(err, store.ErrInviteInvalid) {
+		t.Errorf("invite: %v", err)
+	}
+	if _, _, err := s.JoinChannelByUsername(ctx, ch.ID, b.ID); !errors.Is(err, store.ErrNotMember) {
+		t.Errorf("public join: %v", err)
+	}
+	added, err := s.AddChannelMembers(ctx, ch.ID, a.ID, []int64{b.ID, c.ID})
+	if err != nil || !slices.Equal(added, []int64{c.ID}) {
+		t.Fatalf("added %v: %v", added, err)
+	}
+	if err := s.SetChannelRoleWithRights(ctx, ch.ID, a.ID, c.ID, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	tombstoneUser(t, s, a.ID)
+	if _, ok, err := s.ChannelMemberOf(ctx, ch.ID, a.ID); err != nil || ok {
+		t.Errorf("deleted creator still active: %v, %v", ok, err)
+	}
+	if _, _, _, err := s.SetChannelTitle(ctx, ch.ID, a.ID, "invalid"); err == nil {
+		t.Error("deleted creator renamed channel")
+	}
+	if _, _, _, err := s.SetChannelTitle(ctx, ch.ID, c.ID, "valid"); err != nil {
+		t.Errorf("admin rename: %v", err)
+	}
+}

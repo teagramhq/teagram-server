@@ -115,7 +115,7 @@ func chatFromRow(r db.Chat) Chat {
 var ErrChatPhotoUnavailable = errors.New("chat photo upload unavailable")
 
 // CreateChat creates a chat owned by creatorID with the creator and each
-// unblocked memberID as participants, all in one transaction. Duplicate ids in
+// live, unblocked memberID as participants, all in one transaction. Duplicate ids in
 // memberIDs and creatorID appearing in memberIDs are deduped rather than
 // rejected. ErrChatFull if the deduped requested member count exceeds
 // maxChatParticipants; no rows are written then.
@@ -171,7 +171,15 @@ func (s *Store) CreateChat(ctx context.Context, creatorID int64, title string, m
 		}
 		filtered = append(filtered, id)
 	}
-	members = filtered
+	// Lock only block-eligible accounts, in user ID order. A tombstone
+	// either wins before this read or waits for the membership commit.
+	members, err = qtx.LockChatCreationUsers(ctx, filtered)
+	if err != nil {
+		return Chat{}, fmt.Errorf("lock initial chat members: %w", err)
+	}
+	if !slices.Contains(members, creatorID) {
+		return Chat{}, ErrNotMember
+	}
 
 	row, err := qtx.InsertChat(ctx, db.InsertChatParams{Title: title, CreatorID: creatorID})
 	if err != nil {
@@ -441,6 +449,9 @@ func (s *Store) beginChatMutation(ctx context.Context, chatID, callerID int64) (
 	if !m.seen[callerID] {
 		return nil, ErrNotMember
 	}
+	if err := requireLiveUsers(ctx, qtx, ErrNotMember, callerID); err != nil {
+		return nil, err
+	}
 
 	ok = true
 	return m, nil
@@ -515,6 +526,19 @@ func (m *chatMutation) lockOwners(ctx context.Context, extra ...int64) error {
 	return lockOwners(ctx, m.tx, append(append([]int64(nil), m.members...), extra...)...)
 }
 
+// liveChatOwners filters the locked recipient set before allocating copies,
+// including when deletion commits between creation and its announcement.
+func liveChatOwners(ctx context.Context, q Querier, owners []int64, senderID int64) ([]int64, error) {
+	live, err := q.LiveUserIDs(ctx, owners)
+	if err != nil {
+		return nil, fmt.Errorf("load live chat members: %w", err)
+	}
+	if !slices.Contains(live, senderID) {
+		return nil, ErrNotMember
+	}
+	return live, nil
+}
+
 // removeParticipant deletes one chat_participants row and takes that user's
 // per-owner advisory lock in the same transaction. It is the only path in the
 // tree that deletes a chat_participants row, and that is the point.
@@ -584,6 +608,9 @@ func (s *Store) AddChatUser(ctx context.Context, chatID, target, callerID int64)
 		}
 	}
 	if err = m.lockOwners(ctx, target); err != nil {
+		return false, Message{}, nil, err
+	}
+	if err := requireLiveUsers(ctx, m.qtx, ErrNotMember, callerID, target); err != nil {
 		return false, Message{}, nil, err
 	}
 	if !m.seen[target] {
@@ -661,6 +688,9 @@ func (s *Store) RemoveChatUser(ctx context.Context, chatID, target, callerID int
 		return false, Message{}, nil, err
 	}
 
+	if err := requireLiveUsers(ctx, m.qtx, ErrNotMember, callerID); err != nil {
+		return false, Message{}, nil, err
+	}
 	removed, err = removeParticipant(ctx, m.tx, m.qtx, chatID, target)
 	if err != nil {
 		return false, Message{}, nil, err
@@ -747,6 +777,9 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 		ownerIDs[i] = part.UserID
 	}
 	if err := lockOwners(ctx, tx, ownerIDs...); err != nil {
+		return ChatDeletion{}, err
+	}
+	if err := requireLiveUsers(ctx, qtx, ErrChatAdminRequired, callerID); err != nil {
 		return ChatDeletion{}, err
 	}
 	if chat.CurrentPhotoFileID != nil {
@@ -842,6 +875,9 @@ func (s *Store) SetChatTitle(ctx context.Context, chatID, callerID int64, title 
 		return Chat{}, Message{}, nil, err
 	}
 
+	if err := requireLiveUsers(ctx, m.qtx, ErrChatAdminRequired, m.creatorID, callerID); err != nil {
+		return Chat{}, Message{}, nil, err
+	}
 	row, err := m.qtx.SetChatTitle(ctx, db.SetChatTitleParams{ID: chatID, Title: title})
 	if err != nil {
 		return Chat{}, Message{}, nil, fmt.Errorf("set title: %w", err)
@@ -1066,6 +1102,9 @@ func (s *Store) SetChatPinnedMessage(ctx context.Context, chatID, callerID int64
 		return Chat{}, ChatPinChange{}, err
 	}
 
+	if err := requireLiveUsers(ctx, m.qtx, ErrChatAdminRequired, m.creatorID, callerID); err != nil {
+		return Chat{}, ChatPinChange{}, err
+	}
 	current, err := m.qtx.GetChatPinnedMessage(ctx, chatID)
 	if err != nil {
 		return Chat{}, ChatPinChange{}, fmt.Errorf("read chat pin: %w", err)

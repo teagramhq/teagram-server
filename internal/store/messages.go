@@ -657,6 +657,9 @@ func (s *Store) SendSavedPollMessage(ctx context.Context, userID, randomID int64
 		return Message{}, 0, Poll{}, false, err
 	}
 	qtx := s.queriesForTx(tx)
+	if err := requireLiveUsers(ctx, qtx, ErrUserDeleted, userID); err != nil {
+		return Message{}, 0, Poll{}, false, err
+	}
 	if err = qtx.EnsureUpdateState(ctx, userID); err != nil {
 		return Message{}, 0, Poll{}, false, fmt.Errorf("ensure saved poll state: %w", err)
 	}
@@ -2099,6 +2102,12 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 
 	if err = lockOwners(ctx, tx, lockIDs...); err != nil {
 		return nil, nil, err
+	}
+	if destPeerType == PeerTypeChat {
+		chatOwnerIDs, err = liveChatOwners(ctx, qtx, chatOwnerIDs, fromID)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	if err = lockChannelForwardSources(ctx, qtx, fromID, sources); err != nil {
 		return nil, nil, err
