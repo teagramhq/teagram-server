@@ -1694,7 +1694,22 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	var pendingLoginDeadline time.Time
 	var frameAckAdmission *readAheadAckAdmission
 	var frameAuthResolution readAheadAuthKeyResolution
+	releaseFrameAuthBinding := func() {
+		admission := frameAckAdmission
+		conn.finishReadAheadAckAdmission(admission, false)
+		if conn.currentFrameAuthBinding.Swap(false) {
+			if admission != nil && admission.authBinding {
+				conn.releaseReadAheadAuthBinding(admission)
+			} else {
+				conn.readAheadAuthBindings.Add(-1)
+			}
+			return
+		}
+		conn.releaseReadAheadAuthBinding(admission)
+	}
+	defer releaseFrameAuthBinding()
 	readFrame := func(readDeadline time.Time, idleDeadline bool) error {
+		releaseFrameAuthBinding()
 		frameAckAdmission = nil
 		frameAuthResolution = readAheadAuthKeyResolution{}
 		if peerReader == nil {
@@ -2220,9 +2235,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			s.log.Info("connection refused at user cap", attrs...)
 			return nil
 		}
-		if conn.currentFrameAuthBinding.Swap(false) {
-			conn.readAheadAuthBindings.Add(-1)
-		}
+		releaseFrameAuthBinding()
 
 		// Advance last-seen only after rpcHandle has decrypted and dispatched the
 		// frame, so activity reflects MAC-authenticated traffic. A garbage frame

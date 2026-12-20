@@ -1546,14 +1546,14 @@ func (c *Conn) pushToReadySession(
 	barrier *sessionCreatedBarrier,
 	expectedPts *int,
 ) (pushed, stale bool, retErr error) {
-	c.pushDeliveryMu.RLock()
-	defer c.pushDeliveryMu.RUnlock()
-
 	var sendErr error
 	var attempted bool
 	for attempt := range maxDeclaredLayerEncodeAttempts {
+		c.pushDeliveryMu.RLock()
+		lockHeld := true
 		if err := c.writeContextError(ctx); err != nil {
 			sendErr = c.notAttemptedPushError(enc, err)
+			c.pushDeliveryMu.RUnlock()
 			break
 		}
 		layer, known := c.DeclaredLayer()
@@ -1613,12 +1613,21 @@ func (c *Conn) pushToReadySession(
 			if retryLayer || encodeFailure != nil || sendErr != nil || !retrySession {
 				break
 			}
+			// An inline updates.getState child may need the write side to finish
+			// the session barrier, so wait only after releasing the read lock.
+			c.pushDeliveryMu.RUnlock()
+			lockHeld = false
 			nextBarrier, waitErr := c.waitForSessionCreated(ctx)
 			if waitErr != nil {
 				sendErr = c.notAttemptedPushError(enc, waitErr)
 				break
 			}
 			barrier = nextBarrier
+			c.pushDeliveryMu.RLock()
+			lockHeld = true
+		}
+		if lockHeld {
+			c.pushDeliveryMu.RUnlock()
 		}
 		if retryLayer {
 			if attempt == maxDeclaredLayerEncodeAttempts-1 {

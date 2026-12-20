@@ -389,17 +389,17 @@ func (s *logoutReadAheadAckStore) Get(_ context.Context, id [8]byte, _ time.Dura
 
 func (s *logoutReadAheadAckStore) Touch(context.Context, [8]byte) error { return nil }
 
-type logoutReadAheadFrameConn struct {
+type thirdFrameReadConn struct {
 	*heldEOFRegistrationFrameConn
 
-	queuedFrame chan struct{}
-	queuedOnce  sync.Once
+	thirdFrameRead chan struct{}
+	readOnce       sync.Once
 }
 
-func (c *logoutReadAheadFrameConn) Recv(ctx context.Context, b *bin.Buffer) error {
+func (c *thirdFrameReadConn) Recv(ctx context.Context, b *bin.Buffer) error {
 	err := c.heldEOFRegistrationFrameConn.Recv(ctx, b)
 	if err == nil && c.i == 3 {
-		c.queuedOnce.Do(func() { close(c.queuedFrame) })
+		c.readOnce.Do(func() { close(c.thirdFrameRead) })
 	}
 	return err
 }
@@ -410,13 +410,13 @@ func TestReadAheadAckWaitsAcrossLogout(t *testing.T) {
 	key := ackTestKey()
 	store := &logoutReadAheadAckStore{key: key}
 	firstID, logoutID, queuedID := int64(1<<32), int64(2<<32), int64(3<<32)
-	frames := &logoutReadAheadFrameConn{
+	frames := &thirdFrameReadConn{
 		heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
 			authorizationFrame(t, key, 42, firstID, &tg.HelpGetConfigRequest{}),
 			authorizationFrame(t, key, 42, logoutID, &tg.AuthLogOutRequest{}),
 			ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{}),
 		),
-		queuedFrame: make(chan struct{}),
+		thirdFrameRead: make(chan struct{}),
 	}
 	t.Cleanup(frames.releaseEOF)
 
@@ -450,7 +450,7 @@ func TestReadAheadAckWaitsAcrossLogout(t *testing.T) {
 		t.Fatal("logout handler did not start")
 	}
 	select {
-	case <-frames.queuedFrame:
+	case <-frames.thirdFrameRead:
 	case <-ctx.Done():
 		t.Fatal("peer reader did not queue the post-logout frame")
 	}
@@ -477,6 +477,112 @@ func TestReadAheadAckWaitsAcrossLogout(t *testing.T) {
 	}
 	if hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) {
 		t.Fatalf("post-logout frame %d was acknowledged after its key was revoked", queuedID)
+	}
+}
+
+type readAheadHoldReleaseStore struct {
+	key     tdcrypto.AuthKey
+	lookups atomic.Int32
+}
+
+func (s *readAheadHoldReleaseStore) Save(context.Context, tdcrypto.AuthKey) error { return nil }
+
+func (s *readAheadHoldReleaseStore) Get(context.Context, [8]byte, time.Duration) (tdcrypto.AuthKey, int64, bool, PendingLogin, bool, error) {
+	return s.key, 0, false, PendingLogin{}, true, nil
+}
+
+func (s *readAheadHoldReleaseStore) Resolve(_ context.Context, id [8]byte, _ time.Duration) (AuthKeyResolution, bool, error) {
+	if id != s.key.ID {
+		return AuthKeyResolution{}, false, nil
+	}
+	if s.lookups.Add(1) == 2 {
+		// The bind frame's temporary key disappeared before dispatch; the
+		// following read-ahead frame resolves against the current valid key.
+		return AuthKeyResolution{}, false, nil
+	}
+	return NewPermanentAuthKeyResolution(s.key, 0, false, PendingLogin{}), true, nil
+}
+
+func (s *readAheadHoldReleaseStore) Touch(context.Context, [8]byte) error { return nil }
+
+func TestMissingBindingFrameDoesNotBlockLaterReadAheadAck(t *testing.T) {
+	t.Parallel()
+
+	key := ackTestKey()
+	store := &readAheadHoldReleaseStore{key: key}
+	firstID, bindingID, laterID := int64(1<<32), int64(2<<32), int64(3<<32)
+	frames := &thirdFrameReadConn{
+		heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
+			authorizationFrame(t, key, 42, firstID, &tg.HelpGetConfigRequest{}),
+			ackTestFrame(t, key, bindingID, &tg.AuthBindTempAuthKeyRequest{}),
+			ackTestFrame(t, key, laterID, &tg.HelpGetConfigRequest{}),
+		),
+		thirdFrameRead: make(chan struct{}),
+	}
+	t.Cleanup(frames.releaseEOF)
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(release)
+	laterHandled := make(chan struct{})
+	var bindingHandled atomic.Int32
+	server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+		switch req.MsgID {
+		case firstID:
+			close(firstStarted)
+			<-releaseFirst
+		case bindingID:
+			bindingHandled.Add(1)
+		case laterID:
+			close(laterHandled)
+		}
+		return c.SendResult(req, &tg.BoolTrue{})
+	}), nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	served := make(chan error, 1)
+	go func() {
+		served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil)
+	}()
+	select {
+	case <-firstStarted:
+	case <-ctx.Done():
+		t.Fatal("slow RPC did not start")
+	}
+	select {
+	case <-frames.thirdFrameRead:
+	case <-ctx.Done():
+		t.Fatal("peer reader did not receive the later frame")
+	}
+	select {
+	case <-time.After(ackDelay + 200*time.Millisecond):
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for the later read-ahead ACK")
+	}
+	if !hasAckMessageID(t, frames.registrationTestFrameConn, key, laterID) {
+		t.Fatalf("later frame %d was not acknowledged while the slow RPC was running", laterID)
+	}
+
+	release()
+	select {
+	case <-laterHandled:
+	case <-ctx.Done():
+		t.Fatal("later frame was not dispatched after the missing-key frame")
+	}
+	frames.releaseEOF()
+	select {
+	case err := <-served:
+		if !isClientCloseError(err) {
+			t.Fatalf("serveConnWithContexts = %v, want clean EOF", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("serveConnWithContexts did not finish")
+	}
+	if got := bindingHandled.Load(); got != 0 {
+		t.Fatalf("missing-key binding handler calls = %d, want 0", got)
 	}
 }
 

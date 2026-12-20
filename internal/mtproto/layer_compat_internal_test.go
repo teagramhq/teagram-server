@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"slices"
 	"sync"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
+	"github.com/gotd/td/exchange"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/layercompat"
@@ -290,6 +293,119 @@ func (e *layerChangeBlockingEncoder) Encode(b *bin.Buffer) error {
 	e.once.Do(func() { close(e.entered) })
 	<-e.release
 	return layercompat.ForLayer(&tg.MessageReplyHeader{ReplyToMsgID: 55}, e.layer, e.known).Encode(b)
+}
+
+func TestContainerGetStateCanAcquireDeliveryBarrierWhilePushRetriesSession(t *testing.T) {
+	key := layerCompatTestKey()
+	wire := newRegistrationTestFrameConn()
+	conn := NewTestConn(wire, key)
+	conn.SetOwner(7)
+	conn.writeTimeout = 500 * time.Millisecond
+	t.Cleanup(func() {
+		conn.stopAcks()
+		conn.writeMu.Lock()
+		if conn.ackTimer != nil {
+			conn.ackTimer.Stop()
+		}
+		conn.writeMu.Unlock()
+	})
+
+	encoder := &layerChangeBlockingEncoder{entered: make(chan struct{}), release: make(chan struct{}), once: new(sync.Once)}
+	var releaseOnce sync.Once
+	releaseEncoder := func() { releaseOnce.Do(func() { close(encoder.release) }) }
+	t.Cleanup(releaseEncoder)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	type pushResult struct {
+		pushed bool
+		err    error
+	}
+	pushDone := make(chan pushResult, 1)
+	go func() {
+		pushed, err := conn.PushTo(ctx, 7, encoder, 0)
+		pushDone <- pushResult{pushed: pushed, err: err}
+	}()
+	select {
+	case <-encoder.entered:
+	case <-ctx.Done():
+		t.Fatal("push did not enter encoding")
+	}
+
+	barrier := conn.setSessionForDispatch(123)
+	stateBody := encodeDispatchTestBody(t, &tg.UpdatesGetStateRequest{})
+	layerBody := encodeDispatchTestBody(t, &tg.InvokeWithLayerRequest{
+		Layer: 228, Query: &tg.HelpGetConfigRequest{},
+	})
+	containerBody := encodeDispatchTestBody(t, &proto.MessageContainer{Messages: []proto.Message{
+		{ID: 1 << 32, SeqNo: 1, Bytes: len(stateBody), Body: stateBody},
+		{ID: 2 << 32, SeqNo: 1, Bytes: len(layerBody), Body: layerBody},
+	}})
+	stateAttempted := make(chan struct{})
+	stateEntered := make(chan struct{})
+	layerEntered := make(chan struct{})
+	handler := UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+		id, err := req.BodyBuffer().PeekID()
+		if err != nil {
+			return err
+		}
+		switch id {
+		case tg.UpdatesGetStateRequestTypeID:
+			close(stateAttempted)
+			release := c.BeginPushDeliveryBarrier()
+			defer release()
+			close(stateEntered)
+			return c.SendResult(req, &tg.BoolTrue{})
+		case tg.HelpGetConfigRequestTypeID:
+			close(layerEntered)
+			return c.SendResult(req, &tg.BoolTrue{})
+		default:
+			return fmt.Errorf("unexpected container child %#x", id)
+		}
+	}))
+	server := New(exchange.PrivateKey{}, 2, nil, nil, nil)
+	req := &Request{
+		Buf:                   &bin.Buffer{Buf: containerBody},
+		Ctx:                   ctx,
+		MsgID:                 3 << 32,
+		SessionID:             123,
+		UserID:                7,
+		conn:                  conn,
+		sessionCreatedBarrier: barrier,
+	}
+	handlerDone := make(chan error, 1)
+	go func() { handlerDone <- server.handleWithHandler(conn, req, handler) }()
+	select {
+	case <-stateAttempted:
+	case <-ctx.Done():
+		t.Fatal("updates.getState did not attempt its delivery barrier")
+	}
+	releaseEncoder()
+	select {
+	case <-stateEntered:
+	case <-ctx.Done():
+		t.Fatal("updates.getState remained blocked behind the push")
+	}
+	select {
+	case <-layerEntered:
+	case <-ctx.Done():
+		t.Fatal("layered child did not run after updates.getState")
+	}
+	select {
+	case err := <-handlerDone:
+		if err != nil {
+			t.Fatalf("container handler = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("container handler did not finish")
+	}
+	select {
+	case got := <-pushDone:
+		if got.err != nil || !got.pushed {
+			t.Fatalf("push = (%t, %v), want successful write", got.pushed, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("push did not retry after the session barrier completed")
+	}
 }
 
 func TestPushRetriesAfterLayerChangesDuringEncode(t *testing.T) {

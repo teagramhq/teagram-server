@@ -48,13 +48,14 @@ const (
 // readAheadAckAdmission binds one prefetched frame's ACKs to that frame's
 // MAC verification and registration decision.
 type readAheadAckAdmission struct {
-	messageID   int64
-	authKeyID   [8]byte
-	authBinding bool
-	hasAcks     bool
-	resolution  readAheadAuthKeyResolution
-	state       atomic.Uint32
-	acks        []queuedAck
+	messageID           int64
+	authKeyID           [8]byte
+	authBinding         bool
+	authBindingReleased atomic.Bool
+	hasAcks             bool
+	resolution          readAheadAuthKeyResolution
+	state               atomic.Uint32
+	acks                []queuedAck
 }
 
 type readAheadAuthKeyResolution struct {
@@ -179,6 +180,15 @@ func (c *Conn) finishReadAheadAckAdmission(admission *readAheadAckAdmission, acc
 	}
 	admission.acks = nil
 	admission.state.Store(readAheadAckAdmissionRefused)
+}
+
+func (c *Conn) releaseReadAheadAuthBinding(admission *readAheadAckAdmission) {
+	if admission == nil || !admission.authBinding {
+		return
+	}
+	if admission.authBindingReleased.CompareAndSwap(false, true) {
+		c.readAheadAuthBindings.Add(-1)
+	}
 }
 
 func (c *Conn) readAheadRegistrationMatches(resolved AuthKeyResolution) bool {

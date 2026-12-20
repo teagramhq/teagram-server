@@ -76,17 +76,26 @@ func (r *peerFrameReader) run() {
 				var ackAdmission *readAheadAckAdmission
 				if err == nil {
 					ackAdmission = r.conn.queueReadAheadAcks(frame.Buf)
-					if ackAdmission != nil && ackAdmission.hasAcks && r.conn.readAheadAuthBindings.Load() == 0 {
+					if ackAdmission != nil && (ackAdmission.hasAcks || ackAdmission.authBinding) &&
+						(ackAdmission.authBinding || r.conn.readAheadAuthBindings.Load() == 0) {
 						ctx := r.requestCtx
 						if ctx == nil {
 							ctx = context.Background()
 						}
 						resolved, found, resolveErr := resolveAuthKey(ctx, r.server.keys, ackAdmission.authKeyID, r.server.pendingLoginLifetime)
-						ackAdmission.resolution = readAheadAuthKeyResolution{
-							resolved: resolved, found: found, err: resolveErr, ready: true,
-						}
-						if resolveErr == nil && found && r.conn.readAheadRegistrationMatches(resolved) {
-							r.conn.finishReadAheadAckAdmission(ackAdmission, true)
+						if ackAdmission.authBinding {
+							if resolveErr == nil && !found {
+								ackAdmission.resolution = readAheadAuthKeyResolution{ready: true}
+								r.conn.finishReadAheadAckAdmission(ackAdmission, false)
+								r.conn.releaseReadAheadAuthBinding(ackAdmission)
+							}
+						} else {
+							ackAdmission.resolution = readAheadAuthKeyResolution{
+								resolved: resolved, found: found, err: resolveErr, ready: true,
+							}
+							if resolveErr == nil && found && r.conn.readAheadRegistrationMatches(resolved) {
+								r.conn.finishReadAheadAckAdmission(ackAdmission, true)
+							}
 						}
 					}
 				} else {
