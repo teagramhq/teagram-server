@@ -84,6 +84,28 @@ func (q *sqliteQuerier) AcknowledgeChatRemovalEventsForState(ctx context.Context
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) AccountActivityClock(ctx context.Context, userID int64) (db.AccountActivityClockRow, error) {
+	sqliteArg0, err := sqliteConvert[int64](userID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.AccountActivityClockRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.AccountActivityClock(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.AccountActivityClockRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.AccountActivityClockRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.AccountActivityClockRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) ActionOpenUserStickerSetReports(ctx context.Context, setID int64) (int64, error) {
 	sqliteArg0, err := sqliteConvert[int64](setID)
 	if err != nil {
@@ -12702,6 +12724,28 @@ func (q *sqliteQuerier) TombstoneDeletedChannelPosts(ctx context.Context, arg db
 		return zero, err
 	}
 	sqliteResult, err := q.queries.TombstoneDeletedChannelPosts(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) TouchAccountActivity(ctx context.Context, userID int64) (int64, error) {
+	sqliteArg0, err := sqliteConvert[int64](userID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.TouchAccountActivity(ctx, sqliteArg0)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int64

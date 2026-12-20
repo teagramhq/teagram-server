@@ -55,6 +55,7 @@ type exchangeTestClientConn struct {
 
 	rsaKey              *rsa.PrivateKey
 	fault               string
+	rewriteReqDH        func(*mt.ReqDHParamsRequest) error
 	fakeReqPQ           *mt.ReqPqMultiRequest
 	fakeReqPQSent       bool
 	fakeResponseSkipped bool
@@ -167,6 +168,12 @@ func (c *exchangeTestClientConn) Send(ctx context.Context, b *bin.Buffer) error 
 				return err
 			}
 			c.aesKey, c.aesIV = crypto.TempAESKeys(inner.GetNewNonce().BigInt(), inner.GetServerNonce().BigInt())
+		}
+		if c.rewriteReqDH != nil {
+			if err := c.rewriteReqDH(&request); err != nil {
+				return err
+			}
+			modified = true
 		}
 		if modified {
 			payload.Reset()
@@ -798,6 +805,17 @@ func exchangeTestRunHandshake(
 	conn *exchangeTestClientConn,
 ) (exchange.ClientExchangeResult, authKeyExchangeResult, error, error) {
 	t.Helper()
+	return exchangeTestRunHandshakeWithRSADecrypt(t, server, privateKey, conn, crypto.DecodeRSAPad)
+}
+
+func exchangeTestRunHandshakeWithRSADecrypt(
+	t *testing.T,
+	server *Server,
+	privateKey exchange.PrivateKey,
+	conn *exchangeTestClientConn,
+	decryptRSA func([]byte, *rsa.PrivateKey) ([]byte, error),
+) (exchange.ClientExchangeResult, authKeyExchangeResult, error, error) {
+	t.Helper()
 	SetExchangePQForTest(server)
 	client, serverConn := transport.Intermediate.Pipe()
 	conn.Conn = client
@@ -819,7 +837,7 @@ func exchangeTestRunHandshake(
 	}
 	serverDone := make(chan outcome, 1)
 	go func() {
-		result, err := server.exchange(ctx, serverConn)
+		result, err := server.exchangeWithRSADecrypt(ctx, serverConn, decryptRSA)
 		if closeErr := serverConn.Close(); closeErr != nil {
 			t.Errorf("close server transport after exchange: %v", closeErr)
 		}

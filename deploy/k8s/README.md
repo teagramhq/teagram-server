@@ -125,6 +125,13 @@ version, migration Job name, and `prod/source-revision` together. The production
 pin check must pass before applying that overlay. The retired Compose cutover
 does not select images or modify the live database.
 
+`teagramd-erasure-journal` is a standalone PVC in `base/`, referenced by the
+teagramd pod template. It does not change the StatefulSet's immutable
+`volumeClaimTemplates`, so `key-data`, `legacy-blobs`, and `blob-mode` remain
+untouched. The normal `Deploy.` server dry run and apply create the claim with
+the deployer's existing PVC permissions; `rollout undo` restores only the
+StatefulSet revision and leaves the journal PVC in place.
+
 The production overlay expects these namespace-scoped resources to be restored
 from the external secret and configuration management before it is applied.
 The bootstrap deliberately leaves them untouched:
@@ -206,6 +213,41 @@ kubectl get jobs --namespace teagram \
   --selector=app.kubernetes.io/name=postgres-backup --sort-by=.status.startTime
 kubectl get events --namespace teagram --sort-by=.lastTimestamp
 kubectl logs --namespace teagram job/<failed-backup-job> --all-containers=true
+```
+
+## Restoring a PostgreSQL dump
+
+Pause automatic deployments before restoring a dump: disable `Deploy.` and
+drain its existing runs before scaling teagramd down. Disabling the workflow
+prevents new runs, but it does not cancel queued or active runs. List runs
+including the disabled workflow, cancel each queued, requested, waiting,
+pending, or action-required run, and let active runs finish. Repeat the listing
+until no queued, requested, waiting, pending, action-required, or in-progress
+run remains; otherwise a queued `Deploy.` can reapply `replicas: 1` during
+`pg_restore`.
+
+```sh
+gh workflow disable deploy.yml --repo teagramhq/teagram-server
+gh run list --repo teagramhq/teagram-server --workflow deploy.yml --all --limit 200 --json databaseId,status
+```
+
+Cancel every queued, requested, waiting, pending, or action-required run with
+`gh run cancel <run-id>`. Do not scale down until all existing runs have
+completed or been cancelled. Keep `Deploy.` disabled through the database
+restore, verification, and teagramd rollout. The append-only journal is a
+separate `teagramd-erasure-journal` PVC; never restore, replace, or delete it
+during a database restore or application rollback. It is not mounted by backup
+Jobs. `Deploy.` rolls back the StatefulSet revision without deleting this PVC.
+
+```sh
+kubectl scale statefulset/teagramd --replicas=0 --namespace teagram
+kubectl wait --for=delete pod/teagramd-0 --namespace teagram --timeout=180s
+# Restore the selected dump with pg_restore using the established procedure.
+# Verify the restored database before starting teagramd.
+kubectl scale statefulset/teagramd --replicas=1 --namespace teagram
+kubectl rollout status statefulset/teagramd --namespace teagram --timeout=300s
+# Resume automatic deployments only after the restore verification and rollout succeed.
+gh workflow enable deploy.yml --repo teagramhq/teagram-server
 ```
 
 ## QA bot operations

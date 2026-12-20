@@ -588,9 +588,10 @@ fails, disable signin with
 `ssh -T teagram-demo 'run <main-sha> turnstile-signin-off'`. Verify the rollback
 with `go run ./deploy/teagram-demo/turnstile-signin-probe.go disabled`.
 
-Do not use `docker compose down -v`. The named `pgdata`, `tgkey` and `tgblobs`
-volumes have independent lifetimes; especially, removing `tgkey` changes the
-server fingerprint and invalidates existing client authorizations.
+Do not use `docker compose down -v`. The named `pgdata`, `tgkey`, `tgblobs` and
+`erasure_journal` volumes have independent lifetimes; especially, removing
+`tgkey` changes the server fingerprint and invalidates existing client
+authorizations.
 
 ## Weekly reset
 
