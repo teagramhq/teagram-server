@@ -1928,8 +1928,8 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		}
 
 		failureStage = "auth_key_lookup"
-		receipt := conn.claimReadAhead(frameAckAdmission)
 		resolved, ok, err := resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)
+		receipt := conn.claimReadAhead(frameAckAdmission)
 		if err != nil {
 			return errors.Join(errAuthKeyLookupFailure, errors.Join(errors.New("get auth key"), err))
 		}

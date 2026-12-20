@@ -111,8 +111,9 @@ func (c *Conn) queueBoundAckRecords(keyID [8]byte, session int64, acks ...queued
 	c.queueAcksLocked(acks...)
 }
 
-// claimReadAhead stops the timer from issuing a receipt once the serve loop
-// starts its own lookup. A receipt already on the wire pins the identity.
+// claimReadAhead runs after the dispatch lookup so the timer can independently
+// validate and send a receipt during the read. Under writeMu we either stop the
+// send or return the binding it acknowledged for comparison before dispatch.
 func (c *Conn) claimReadAhead(a *readAheadAckAdmission) *readAheadAckBinding {
 	if a == nil {
 		return nil

@@ -116,6 +116,100 @@ func TestFailedSignInReleasesQueuedReceiptsInOrder(t *testing.T) {
 	})
 }
 
+type blockedDispatchStore struct {
+	*logoutReadAheadAckStore
+
+	blockNext atomic.Bool
+	started   chan struct{}
+	release   chan struct{}
+}
+
+func (s *blockedDispatchStore) Resolve(ctx context.Context, id [8]byte, lifetime time.Duration) (AuthKeyResolution, bool, error) {
+	if s.blockNext.CompareAndSwap(true, false) {
+		close(s.started)
+		select {
+		case <-ctx.Done():
+			return AuthKeyResolution{}, false, ctx.Err()
+		case <-s.release:
+		}
+	}
+	return resolveAuthKey(ctx, s.logoutReadAheadAckStore, id, lifetime)
+}
+
+func TestQueuedReceiptDuringDispatchLookup(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		reassign bool
+	}{
+		{name: "unchanged"},
+		{name: "reassigned after receipt", reassign: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				store := &blockedDispatchStore{
+					logoutReadAheadAckStore: &logoutReadAheadAckStore{key: key},
+					started:                 make(chan struct{}),
+					release:                 make(chan struct{}),
+				}
+				store.user.Store(7)
+				const firstID, queuedID = 1 << 32, 2 << 32
+				frames := newHeldEOFRegistrationFrameConn(
+					ackTestFrame(t, key, firstID, &tg.HelpGetConfigRequest{}),
+					ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{}),
+				)
+				first := make(chan struct{})
+				var handled []int64
+				server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+					handled = append(handled, req.MsgID)
+					if req.MsgID == firstID {
+						<-first
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), nil)
+				ctx := t.Context()
+				served := make(chan error, 1)
+				go func() { served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil) }()
+				synctest.Wait()
+				// Finish the first RPC after prefetch but just before the timer.
+				// Only the next dispatch read stalls. The flush can still revalidate.
+				time.Sleep(ackDelay - time.Millisecond)
+				store.blockNext.Store(true)
+				close(first)
+				synctest.Wait()
+				select {
+				case <-store.started:
+				default:
+					t.Error("dispatch lookup did not start before the ACK deadline")
+				}
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				if !hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) {
+					t.Error("missing receipt at the ACK deadline while dispatch lookup was blocked")
+				}
+				if !slices.Equal(handled, []int64{firstID}) {
+					t.Errorf("handled %v before dispatch lookup finished", handled)
+				}
+				if tt.reassign {
+					store.user.Store(8)
+				}
+				close(store.release)
+				synctest.Wait()
+				frames.releaseEOF()
+				err := <-served
+				if tt.reassign {
+					if err != nil || !slices.Equal(handled, []int64{firstID}) {
+						t.Errorf("handled %v, serve = %v, want clean close without dispatching the reassigned frame", handled, err)
+					}
+				} else if !isClientCloseError(err) || !slices.Equal(handled, []int64{firstID, queuedID}) {
+					t.Errorf("handled %v, serve = %v, want both requests once in order and EOF", handled, err)
+				}
+			})
+		})
+	}
+}
+
 type blockedReceiptStore struct {
 	AuthKeyStore
 
