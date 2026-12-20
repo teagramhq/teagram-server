@@ -226,6 +226,43 @@ func (s *Store) UserByID(ctx context.Context, id int64) (User, bool, error) {
 	return s.userFromDB(u, statusSnapshot), true, nil
 }
 
+// TouchAccountActivity records authenticated account activity when the stored
+// value is more than one hour old and returns when another check may be needed.
+func (s *Store) TouchAccountActivity(ctx context.Context, userID int64) (time.Time, error) {
+	checkedAt := time.Now()
+	activity, err := s.q.AccountActivityClock(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, fmt.Errorf("account activity for user %d: %w", userID, err)
+	}
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read account activity clock: %w", err)
+	}
+	age := time.Duration(activity.DatabaseNow-activity.LastActivityAt) * time.Microsecond
+	if age <= time.Hour {
+		return checkedAt.Add(time.Hour - age), nil
+	}
+	rowsAffected, err := s.q.TouchAccountActivity(ctx, userID)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("touch account activity: %w", err)
+	}
+	if rowsAffected == 0 {
+		checkedAt = time.Now()
+		activity, err = s.q.AccountActivityClock(ctx, userID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return time.Time{}, fmt.Errorf("account activity for user %d: %w", userID, err)
+		}
+		if err != nil {
+			return time.Time{}, fmt.Errorf("read account activity clock after missed update: %w", err)
+		}
+		age = time.Duration(activity.DatabaseNow-activity.LastActivityAt) * time.Microsecond
+		if age > time.Hour {
+			return checkedAt, nil
+		}
+		return checkedAt.Add(time.Hour - age), nil
+	}
+	return checkedAt.Add(time.Hour), nil
+}
+
 // UsersByID returns every user in ids in one query, keyed by id. Absent ids
 // are simply missing from the map. It is the batched counterpart of UserByID
 // for callers that hydrate a whole id set at once.

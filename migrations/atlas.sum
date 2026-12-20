@@ -1,4 +1,4 @@
-h1:axDCj8ig367yqcDUeQ3OOmwz6Pu8a+xn+v2GN+IWs80=
+h1:P6uD6VWuHuOOdVb3O4YMhZYnaTtHkiUFrLz/38C3/zY=
 20260721000001_baseline.sql h1:cnO6K1z0Uv3goEvecgJixKSio6ziaB1rF7cQLoCWOxs=
 20260721000002_auth_keys.sql h1:+vNabm6vdEAgu3H5ZGw2Wr8D/Y6i4ikAAUO3JbfZQeE=
 20260721000003_code_hardening.sql h1:8pbAqUpqcwOONUfac+qC51QjfC1JnObNCcXa1HC/dr0=
@@ -194,3 +194,4 @@ h1:axDCj8ig367yqcDUeQ3OOmwz6Pu8a+xn+v2GN+IWs80=
 20261127000002_channel_messages_visible_channels_custom_emoji_gist_idx.sql h1:jugisGYZsEKinTuvgjkeGzXC/CeKGJ12crdgd0FSKPM=
 20261206000001_temporary_auth_keys.sql h1:aveeOYIxTAhbDZiZWxdAudqXfb3U50r0/C3Z/PoNKh0=
 20261208000004_temporary_auth_keys_expiry_idx.sql h1:U4SSHHDIiTTr7Pi/eF9mBwPlPkoLvEsdt4MEWkZ32GM=
+20261219000001_account_last_activity.sql h1:hs1gT6/HSclbWAj4OB+Xxbah7gghr33LSwggo27B28o=

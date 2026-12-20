@@ -11,6 +11,25 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const accountActivityClock = `-- name: AccountActivityClock :one
+SELECT last_activity_at,
+       sqlite_now_unix_micros() AS database_now
+FROM users
+WHERE id = ?1;
+`
+
+type AccountActivityClockRow struct {
+	LastActivityAt int64
+	DatabaseNow    int64
+}
+
+func (q *Queries) AccountActivityClock(ctx context.Context, userID int64) (AccountActivityClockRow, error) {
+	row := q.db.QueryRowContext(ctx, accountActivityClock, userID)
+	var i AccountActivityClockRow
+	err := row.Scan(&i.LastActivityAt, &i.DatabaseNow)
+	return i, err
+}
+
 const createUsernameUser = `-- name: CreateUsernameUser :one
 INSERT INTO users (phone, login_mode, first_name, last_name)
 VALUES (NULL, 'username', ?1, ?2)
@@ -272,6 +291,21 @@ type SetUsernameParams struct {
 
 func (q *Queries) SetUsername(ctx context.Context, arg SetUsernameParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setUsername, arg.ID, arg.Username)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const touchAccountActivity = `-- name: TouchAccountActivity :execrows
+UPDATE users
+SET last_activity_at = sqlite_now_unix_micros()
+WHERE id = ?1
+  AND last_activity_at < sqlite_now_unix_micros() - 3600000000;
+`
+
+func (q *Queries) TouchAccountActivity(ctx context.Context, userID int64) (int64, error) {
+	result, err := q.db.ExecContext(ctx, touchAccountActivity, userID)
 	if err != nil {
 		return 0, err
 	}

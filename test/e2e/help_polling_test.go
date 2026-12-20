@@ -29,6 +29,7 @@ import (
 
 type helpPollingFixture struct {
 	ctx       context.Context
+	dsn       string
 	store     *store.Store
 	codes     *codeSink
 	newClient func(*session.StorageMemory) *telegram.Client
@@ -44,7 +45,8 @@ func newHelpPollingFixture(t *testing.T) *helpPollingFixture {
 		t.Fatal(err)
 	}
 
-	st, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
+	dsn := pgtest.DSN(t)
+	st, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,6 +87,7 @@ func newHelpPollingFixture(t *testing.T) *helpPollingFixture {
 
 	return &helpPollingFixture{
 		ctx:   ctx,
+		dsn:   dsn,
 		store: st,
 		codes: codes,
 		newClient: func(sess *session.StorageMemory) *telegram.Client {
