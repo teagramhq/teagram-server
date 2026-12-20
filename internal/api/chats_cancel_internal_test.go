@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -309,6 +310,87 @@ func assertCreateChatAnnouncementAbsent(t *testing.T, ctx context.Context, s *st
 		if err != nil || len(history) != 0 {
 			t.Fatalf("user %d chat history = %v, err=%v; announcement should not commit after cancellation", userID, history, err)
 		}
+	}
+}
+
+func TestCreateChatDeletionBeforeAnnouncementMatchesReplay(t *testing.T) {
+	t.Parallel()
+	ctx, s, dsn := openCreateChatDB(t)
+	creator, err := s.CreateUser(ctx, "+15551509210")
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := s.CreateUser(ctx, "+15551509211")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, blocker := createChatLockBlocker(t, ctx, dsn, creator.ID)
+	var created bin.Encoder
+	done := make(chan error, 1)
+	go func() {
+		result, createErr := CreateChatForTest(s, creator.ID, &tg.MessagesCreateChatRequest{
+			Title: "Group", Users: []tg.InputUserClass{InputUser(creator.ID, member.ID)},
+		})
+		created = result
+		done <- createErr
+	}()
+	if !waitCreateChatAnnouncementBlocked(t, ctx, blocker, creator.ID) {
+		t.Fatal("announcement did not reach the owner lock")
+	}
+	if _, err := blocker.Exec(ctx, "UPDATE users SET deleted_at = now() WHERE id = $1", member.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := blocker.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	result, ok := created.(*tg.MessagesInvitedUsers)
+	if !ok || len(result.MissingInvitees) != 0 {
+		t.Fatalf("create result = %+v", created)
+	}
+	reply, ok := result.Updates.(*tg.Updates)
+	if !ok || len(reply.Updates) != 1 {
+		t.Fatalf("create updates = %+v", result.Updates)
+	}
+	update, ok := reply.Updates[0].(*tg.UpdateNewMessage)
+	if !ok {
+		t.Fatalf("create update = %T", reply.Updates[0])
+	}
+	replay := getDifferenceForPts(t, testHandlers(s), ctx, creator.ID, 0)
+	if len(replay.NewMessages) != 1 || replay.State.Pts != update.Pts {
+		t.Fatalf("create replay = %+v", replay)
+	}
+	check := func(label string, chats []tg.ChatClass, users []tg.UserClass, message tg.MessageClass) {
+		t.Helper()
+		if len(chats) != 1 {
+			t.Fatalf("%s chats = %v", label, chats)
+		}
+		if chat, ok := chats[0].(*tg.Chat); !ok || chat.ParticipantsCount != 2 {
+			t.Errorf("%s chat = %+v", label, chats[0])
+		}
+		service, ok := message.(*tg.MessageService)
+		if !ok {
+			t.Fatalf("%s message = %T", label, message)
+		}
+		if action, ok := service.Action.(*tg.MessageActionChatCreate); !ok || !slices.Equal(action.Users, []int64{creator.ID, member.ID}) {
+			t.Errorf("%s action = %+v", label, service.Action)
+		}
+		if !slices.ContainsFunc(users, func(u tg.UserClass) bool {
+			user, ok := u.(*tg.User)
+			return ok && user.ID == member.ID && user.Deleted
+		}) {
+			t.Errorf("%s omitted deleted member", label)
+		}
+	}
+	check("reply", reply.Chats, reply.Users, update.Message)
+	check("replay", replay.Chats, replay.Users, replay.NewMessages[0])
+	if state, err := s.State(ctx, member.ID); err != nil || state.Pts != 0 {
+		t.Errorf("deleted member state = %+v, %v", state, err)
+	}
+	if _, found, err := s.MessageByOwnerLocal(ctx, member.ID, 1); err != nil || found {
+		t.Errorf("deleted member announcement: found=%v, %v", found, err)
 	}
 }
 

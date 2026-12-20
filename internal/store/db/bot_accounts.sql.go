@@ -98,8 +98,8 @@ SELECT e.pts,
        m.sticker_document_id AS message_sticker_document_id,
        COALESCE(sender.id, 0)::bigint AS sender_id,
        COALESCE(sender.kind, 'human')::text AS sender_kind,
-       COALESCE(sender.first_name, '')::text AS sender_first_name,
-       COALESCE(sender.last_name, '')::text AS sender_last_name,
+       COALESCE(CASE WHEN sender.deleted_at IS NULL THEN sender.first_name END, '')::text AS sender_first_name,
+       COALESCE(CASE WHEN sender.deleted_at IS NULL THEN sender.last_name END, '')::text AS sender_last_name,
        sender_username.handle AS sender_username
 FROM bounded_events AS e
 LEFT JOIN messages AS m
@@ -125,6 +125,7 @@ LEFT JOIN users AS sender
 LEFT JOIN usernames AS sender_username
   ON sender_username.owner_type = 'user'
  AND sender_username.owner_id = sender.id
+ AND sender.deleted_at IS NULL
 ORDER BY e.pts
 `
 

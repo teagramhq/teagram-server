@@ -23,11 +23,12 @@ WHERE cp.channel_id = sqlc.arg(channel_id)
           ))
   )
   AND (sqlc.arg(filter) NOT IN (2, 3) OR sqlc.arg(query) = ''
-       OR EXISTS (
-           SELECT 1 FROM users_search_fts
-           WHERE users_search_fts.rowid = u.rowid
-             AND users_search_fts MATCH sqlite_fts5_query(sqlc.arg(query))
-       )
-       OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(sqlc.arg(query))) > 0)
+       OR (u.deleted_at IS NULL
+           AND (EXISTS (
+                    SELECT 1 FROM users_search_fts
+                    WHERE users_search_fts.rowid = u.rowid
+                      AND users_search_fts MATCH sqlite_fts5_query(sqlc.arg(query))
+                )
+                OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(sqlc.arg(query))) > 0)))
 ORDER BY cp.user_id
 LIMIT sqlc.arg(page_limit) OFFSET sqlc.arg(page_offset);

@@ -35,8 +35,8 @@ SELECT e.pts,
        m.sticker_document_id AS message_sticker_document_id,
        COALESCE(sender.id, 0) AS sender_id,
        COALESCE(sender.kind, 'human') AS sender_kind,
-       COALESCE(sender.first_name, '') AS sender_first_name,
-       COALESCE(sender.last_name, '') AS sender_last_name,
+       COALESCE(CASE WHEN sender.deleted_at IS NULL THEN sender.first_name END, '') AS sender_first_name,
+       COALESCE(CASE WHEN sender.deleted_at IS NULL THEN sender.last_name END, '') AS sender_last_name,
        sender_username.handle AS sender_username
 FROM bounded_events AS e
 CROSS JOIN clock
@@ -63,4 +63,5 @@ LEFT JOIN users AS sender
 LEFT JOIN usernames AS sender_username
   ON sender_username.owner_type = 'user'
  AND sender_username.owner_id = sender.id
+ AND sender.deleted_at IS NULL
 ORDER BY e.pts;

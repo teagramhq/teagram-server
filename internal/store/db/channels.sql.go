@@ -863,8 +863,9 @@ WHERE cp.channel_id = $1::bigint
           ))
   )
   AND ($2::int NOT IN (2, 3) OR $3::text = ''
-       OR u.name_tsv @@ plainto_tsquery('simple', $3::text)
-       OR strpos(lower(COALESCE(un.handle, '')), lower($3::text)) > 0)
+       OR (u.deleted_at IS NULL
+           AND (u.name_tsv @@ plainto_tsquery('simple', $3::text)
+                OR strpos(lower(COALESCE(un.handle, '')), lower($3::text)) > 0)))
 ORDER BY cp.user_id
 LIMIT $6::int OFFSET $5::int
 `
@@ -941,8 +942,9 @@ WHERE cp.channel_id = $1::bigint
           ))
   )
   AND ($2::int NOT IN (2, 3) OR $3::text = ''
-       OR u.name_tsv @@ plainto_tsquery('simple', $3::text)
-       OR strpos(lower(COALESCE(un.handle, '')), lower($3::text)) > 0)
+       OR (u.deleted_at IS NULL
+           AND (u.name_tsv @@ plainto_tsquery('simple', $3::text)
+                OR strpos(lower(COALESCE(un.handle, '')), lower($3::text)) > 0)))
 `
 
 type ChannelParticipantsPageCountParams struct {

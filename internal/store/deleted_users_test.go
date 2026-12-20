@@ -79,6 +79,121 @@ func TestSetUserHistoryTTLRejectsDeletedUser(t *testing.T) {
 	}
 }
 
+func TestDeletedUserMessageEdits(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	author := mustUser(t, s, "+15551509119")
+	peer := mustUser(t, s, "+15551509120")
+	other := mustUser(t, s, "+15551509121")
+	direct := send(t, s, author, peer, "direct", 1)
+	chat := chatWith(t, s, author, peer, other)
+	group, _ := sendChat(t, s, store.FanOut{ChatID: chat.ID, FromID: author.ID, Text: "group", RandomID: 2})
+	peerPts := ptsOf(t, s, peer.ID)
+	tombstoneUser(t, s, peer.ID)
+
+	if _, _, err := s.EditMessage(ctx, author.ID, direct.LocalID, "new direct"); !errors.Is(err, store.ErrMessageInvalid) {
+		t.Errorf("edit to deleted peer: %v", err)
+	}
+	if _, _, err := s.EditMessage(ctx, author.ID, group.LocalID, "new group"); err != nil {
+		t.Fatal(err)
+	}
+	for localID, want := range map[int64]string{direct.PeerLocalID: "direct", 2: "group"} {
+		if got := msgAt(t, s, peer.ID, localID); got.Text != want || got.EditDate != nil {
+			t.Errorf("deleted peer copy %d changed: %+v", localID, got)
+		}
+	}
+	if got := ptsOf(t, s, peer.ID); got != peerPts {
+		t.Errorf("deleted peer pts = %d, want %d", got, peerPts)
+	}
+	if events := eventsOf(t, s, peer.ID, peerPts); len(events) != 0 {
+		t.Errorf("deleted peer events = %v", events)
+	}
+	if got := msgAt(t, s, other.ID, 1); got.Text != "new group" || got.EditDate == nil {
+		t.Errorf("live member copy = %+v", got)
+	}
+	tombstoneUser(t, s, author.ID)
+	if _, _, err := s.EditMessage(ctx, author.ID, group.LocalID, "deleted author"); !errors.Is(err, store.ErrMessageInvalid) {
+		t.Errorf("deleted author edit: %v", err)
+	}
+}
+
+func TestBotMessageEventsRedactDeletedSender(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	bot, _, err := s.CreateBot(ctx, "pending_updates_bot", "Updates")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender, err := s.CreateUsernameUser(ctx, "formeruser", "Alice", "Smith")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClaimUsername(ctx, sender.ID, "formeruser"); err != nil {
+		t.Fatal(err)
+	}
+	msg, _, pts, _, err := s.SendMessage(ctx, sender.ID, bot.ID, "/start", 1, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.BotMessageEvents(ctx, bot.ID, 0, 10)
+	if err != nil || len(before.Events) != 1 {
+		t.Fatalf("live updates = %+v, %v", before, err)
+	}
+	if user := before.Events[0].Sender; user.FirstName != "Alice" || user.LastName != "Smith" || user.Username == nil || *user.Username != "formeruser" {
+		t.Fatalf("live sender = %+v", user)
+	}
+	tombstoneUser(t, s, sender.ID)
+	page, err := s.BotMessageEvents(ctx, bot.ID, 0, 10)
+	if err != nil || len(page.Events) != 1 || page.NextOffset != int64(pts+1) {
+		t.Fatalf("pending updates = %+v, %v", page, err)
+	}
+	event := page.Events[0]
+	if event.Pts != int64(pts) || event.Message.LocalID != msg.PeerLocalID || event.Message.Text != "/start" {
+		t.Errorf("pending message = %+v", event)
+	}
+	if user := event.Sender; user.ID != sender.ID || user.FirstName != "" || user.LastName != "" || user.Username != nil {
+		t.Errorf("deleted sender = %+v", user)
+	}
+}
+
+func TestDeletedUserChannelBanSearch(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	creator := mustUser(t, s, "+15551509122")
+	member, err := s.CreateUsernameUser(ctx, "oldhandle", "Former", "Member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClaimUsername(ctx, member.ID, "oldhandle"); err != nil {
+		t.Fatal(err)
+	}
+	ch := mustChannel(t, s, creator.ID, "group")
+	if _, err := s.AddChannelMembers(ctx, ch.ID, creator.ID, []int64{member.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetChannelBan(ctx, ch.ID, creator.ID, member.ID, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	check := func(query string, want int) {
+		t.Helper()
+		for _, filter := range []int32{store.ChannelParticipantFilterBanned, store.ChannelParticipantFilterKicked} {
+			page, found, err := s.ChannelParticipantsPageForViewer(ctx, ch.ID, creator.ID, filter, query, 0, 10)
+			if err != nil || !found || page.Count != int64(want) || len(page.Participants) != want {
+				t.Errorf("filter %d query %q: found=%v count=%d rows=%d err=%v, want %d", filter, query, found, page.Count, len(page.Participants), err, want)
+			}
+		}
+	}
+	check("former", 1)
+	check("oldhandle", 1)
+	tombstoneUser(t, s, member.ID)
+	check("former", 0)
+	check("oldhandle", 0)
+	check("", 1)
+}
+
 func TestDeletedUserAuthBinding(t *testing.T) {
 	t.Parallel()
 	s := open(t)

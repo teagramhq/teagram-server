@@ -1084,12 +1084,13 @@ WHERE cp.channel_id = ?1
           ))
   )
   AND (?2 NOT IN (2, 3) OR ?3 = ''
-       OR EXISTS (
-           SELECT 1 FROM users_search_fts
-           WHERE users_search_fts.rowid = u.rowid
-             AND users_search_fts MATCH sqlite_fts5_query(?3)
-       )
-       OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(?3)) > 0)
+       OR (u.deleted_at IS NULL
+           AND (EXISTS (
+                    SELECT 1 FROM users_search_fts
+                    WHERE users_search_fts.rowid = u.rowid
+                      AND users_search_fts MATCH sqlite_fts5_query(?3)
+                )
+                OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(?3)) > 0)))
 ORDER BY cp.user_id
 LIMIT ?6 OFFSET ?5;
 `
@@ -1165,12 +1166,13 @@ WHERE cp.channel_id = ?1
           ))
   )
   AND (?2 NOT IN (2, 3) OR ?3 = ''
-       OR EXISTS (
-           SELECT 1 FROM users_search_fts
-           WHERE users_search_fts.rowid = u.rowid
-             AND users_search_fts MATCH sqlite_fts5_query(?3)
-       )
-       OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(?3)) > 0);
+       OR (u.deleted_at IS NULL
+           AND (EXISTS (
+                    SELECT 1 FROM users_search_fts
+                    WHERE users_search_fts.rowid = u.rowid
+                      AND users_search_fts MATCH sqlite_fts5_query(?3)
+                )
+                OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(?3)) > 0)));
 `
 
 type ChannelParticipantsPageCountParams struct {

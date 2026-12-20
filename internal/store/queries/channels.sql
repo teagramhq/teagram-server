@@ -260,8 +260,9 @@ WHERE cp.channel_id = sqlc.arg(channel_id)::bigint
           ))
   )
   AND (sqlc.arg(filter)::int NOT IN (2, 3) OR sqlc.arg(query)::text = ''
-       OR u.name_tsv @@ plainto_tsquery('simple', sqlc.arg(query)::text)
-       OR strpos(lower(COALESCE(un.handle, '')), lower(sqlc.arg(query)::text)) > 0);
+       OR (u.deleted_at IS NULL
+           AND (u.name_tsv @@ plainto_tsquery('simple', sqlc.arg(query)::text)
+                OR strpos(lower(COALESCE(un.handle, '')), lower(sqlc.arg(query)::text)) > 0)));
 
 -- Recent participant responses report the exact stored channel row count.
 -- Unlike the filtered count below, this is constant-cost as a channel grows.
@@ -305,8 +306,9 @@ WHERE cp.channel_id = sqlc.arg(channel_id)::bigint
           ))
   )
   AND (sqlc.arg(filter)::int NOT IN (2, 3) OR sqlc.arg(query)::text = ''
-       OR u.name_tsv @@ plainto_tsquery('simple', sqlc.arg(query)::text)
-       OR strpos(lower(COALESCE(un.handle, '')), lower(sqlc.arg(query)::text)) > 0)
+       OR (u.deleted_at IS NULL
+           AND (u.name_tsv @@ plainto_tsquery('simple', sqlc.arg(query)::text)
+                OR strpos(lower(COALESCE(un.handle, '')), lower(sqlc.arg(query)::text)) > 0)))
 ORDER BY cp.user_id
 LIMIT sqlc.arg(page_limit)::int OFFSET sqlc.arg(page_offset)::int;
 

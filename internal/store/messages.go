@@ -958,11 +958,10 @@ func (s *Store) SearchFilteredMessages(
 // EditMessage edits the caller's own outgoing message and its mirror on the
 // peer's side, bumping both owners' pts with an edit event. Returns the peer id
 // and the editor's new pts. ErrMessageInvalid if the message is absent, deleted,
-// or not an outgoing message the caller authored.
+// or not an outgoing message the caller authored, or either account is deleted.
 //
-// On a chat message the mirror is every per-member copy of the fan-out rather
-// than one peer row, the returned peer id is the chat id, and the caller must
-// still be a member of that chat.
+// A chat edit updates the copies of live members and returns the chat id.
+// The caller must still be a live member of that chat.
 func (s *Store) EditMessage(ctx context.Context, ownerID, localID int64, text string) (int64, int, error) {
 	return s.EditMessageWithEntities(ctx, ownerID, localID, text, nil)
 }
@@ -1000,6 +999,9 @@ func (s *Store) EditMessageWithEntities(ctx context.Context, ownerID, localID in
 		return peerID, newPts, nil
 	}
 	if err = lockOwners(ctx, tx, ownerID, peerID); err != nil {
+		return 0, 0, err
+	}
+	if err = requireLiveUsers(ctx, qtx, ErrMessageInvalid, ownerID, peerID); err != nil {
 		return 0, 0, err
 	}
 	msg, err := qtx.MessageByOwnerLocal(ctx, db.MessageByOwnerLocalParams{OwnerID: ownerID, LocalID: localID})
@@ -1257,8 +1259,7 @@ func lockPollsForDeletedMessageCopies(ctx context.Context, qtx Querier, refs []m
 // with one edit event and one pts bump per affected owner. Returns the author's
 // new pts.
 //
-// The copy set comes from fanout_id and the member set from chatMembers, and the
-// write is their intersection: everyone who holds a copy and is still in the chat.
+// Only live accounts that hold a copy and are still in the chat receive edits.
 //
 // No chats row lock is taken here, deliberately. The member set is read after the
 // per-owner advisory locks, and every copy owner's lock is held by then, which is
@@ -1277,7 +1278,8 @@ func editChatMessage(ctx context.Context, tx Tx, qtx Querier, pre db.Message, te
 	if pre.ActionType != 0 {
 		return 0, ErrMessageInvalid
 	}
-	if err = lockOwners(ctx, tx, copyOwners(copies)...); err != nil {
+	owners := copyOwners(copies)
+	if err = lockOwners(ctx, tx, owners...); err != nil {
 		return 0, err
 	}
 	msg, err := qtx.MessageByOwnerLocal(ctx, db.MessageByOwnerLocalParams{OwnerID: pre.OwnerID, LocalID: pre.LocalID})
@@ -1300,6 +1302,16 @@ func editChatMessage(ctx context.Context, tx Tx, qtx Querier, pre db.Message, te
 	members, err := chatMembers(ctx, qtx, pre.PeerID)
 	if err != nil {
 		return 0, err
+	}
+	// A deleted account keeps its membership row and its last message copy.
+	live, err := qtx.LiveUserIDs(ctx, owners)
+	if err != nil {
+		return 0, fmt.Errorf("load live chat edit recipients: %w", err)
+	}
+	for id := range members {
+		if _, ok := slices.BinarySearch(live, id); !ok {
+			delete(members, id)
+		}
 	}
 	// The author must still be in the chat. ErrMessageInvalid rather than a
 	// distinct error keeps the RPC surface unchanged.
