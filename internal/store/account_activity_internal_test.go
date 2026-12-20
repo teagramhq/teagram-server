@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
 func TestTouchAccountActivityBumpsStaleValueAndThrottles(t *testing.T) {
@@ -30,6 +31,21 @@ func TestTouchAccountActivityBumpsStaleValueAndThrottles(t *testing.T) {
 		t.Fatalf("create user: %v", err)
 	}
 	assertAccountActivityBump(t, ctx, s, user.ID, strings.HasPrefix(dsn, "sqlite:"))
+}
+
+type delayedActivityClock struct {
+	Querier
+
+	winningActivity int64
+}
+
+func (q delayedActivityClock) AccountActivityClock(ctx context.Context, userID int64) (db.AccountActivityClockRow, error) {
+	row, err := q.Querier.AccountActivityClock(ctx, userID)
+	if err == nil && row.LastActivityAt == q.winningActivity {
+		// Delay delivery only after PostgreSQL sampled the clock on the reread.
+		time.Sleep(400 * time.Millisecond)
+	}
+	return row, err
 }
 
 func TestTouchAccountActivityConcurrentBumpRecomputesDeadline(t *testing.T) {
@@ -91,14 +107,12 @@ func TestTouchAccountActivityConcurrentBumpRecomputesDeadline(t *testing.T) {
 	}()
 	var winningActivity int64
 	if err := tx.QueryRow(ctx, `
-		UPDATE users SET last_activity_at = now() WHERE id = $1
+		UPDATE users SET last_activity_at = now() - INTERVAL '1 minute' WHERE id = $1
 		RETURNING (extract(EPOCH FROM last_activity_at) * 1000000)::bigint`, user.ID).Scan(&winningActivity); err != nil {
 		t.Fatalf("hold fresh account activity update: %v", err)
 	}
 
-	// Give the uncommitted timestamp a visible age before the second store reads
-	// the old committed value and waits on the first store's row lock.
-	time.Sleep(400 * time.Millisecond)
+	storeB.q = delayedActivityClock{Querier: storeB.q, winningActivity: winningActivity}
 	type touchResult struct {
 		checkAt time.Time
 		err     error
@@ -112,7 +126,8 @@ func TestTouchAccountActivityConcurrentBumpRecomputesDeadline(t *testing.T) {
 	lockDeadline := time.Now().Add(5 * time.Second)
 	for {
 		var waiting bool
-		if err := tx.QueryRow(ctx, `
+		// Read outside the locking transaction so each poll sees fresh activity.
+		if err := storeA.rawDB().QueryRow(ctx, `
 			SELECT EXISTS (
 				SELECT FROM pg_stat_activity
 				WHERE datname = current_database()

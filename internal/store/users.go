@@ -246,6 +246,7 @@ func (s *Store) TouchAccountActivity(ctx context.Context, userID int64) (time.Ti
 		return time.Time{}, fmt.Errorf("touch account activity: %w", err)
 	}
 	if rowsAffected == 0 {
+		checkedAt = time.Now()
 		activity, err = s.q.AccountActivityClock(ctx, userID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return time.Time{}, fmt.Errorf("account activity for user %d: %w", userID, err)
@@ -253,7 +254,6 @@ func (s *Store) TouchAccountActivity(ctx context.Context, userID int64) (time.Ti
 		if err != nil {
 			return time.Time{}, fmt.Errorf("read account activity clock after missed update: %w", err)
 		}
-		checkedAt = time.Now()
 		age = time.Duration(activity.DatabaseNow-activity.LastActivityAt) * time.Microsecond
 		if age > time.Hour {
 			return checkedAt, nil
