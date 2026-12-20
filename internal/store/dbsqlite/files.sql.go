@@ -516,7 +516,6 @@ const fileForDownload = `-- name: FileForDownload :one
 
 
 
-
 SELECT f.* FROM files f
 WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
   AND (
@@ -572,8 +571,7 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                             AND (ref.source_kind = 0 OR (ref.source_kind = 2 AND EXISTS (
                                 SELECT 1 FROM poll_message_copies copy
                                 WHERE copy.owner_id = ref.scope_id AND copy.local_id = ref.local_id
-                                  AND (copy.custom_emoji_document_ids = '[]' OR
-                                       sqlite_text_array_contains(copy.custom_emoji_document_ids, CAST(f.id AS TEXT)))
+                                  AND sqlite_text_array_contains(copy.custom_emoji_document_ids, CAST(f.id AS TEXT))
                             )))
                             AND m.deleted = 0
                             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
@@ -590,8 +588,7 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                                 SELECT 1 FROM channel_poll_messages copy
                                 JOIN channels c ON c.id = copy.channel_id AND c.deleted_at IS NULL
                                 WHERE copy.channel_id = ref.scope_id AND copy.local_id = ref.local_id
-                                  AND (copy.custom_emoji_document_ids = '[]' OR
-                                       sqlite_text_array_contains(copy.custom_emoji_document_ids, CAST(f.id AS TEXT)))
+                                  AND sqlite_text_array_contains(copy.custom_emoji_document_ids, CAST(f.id AS TEXT))
                             )))
                             AND cm.local_id > cp.available_min_id
                             AND cm.deleted = 0

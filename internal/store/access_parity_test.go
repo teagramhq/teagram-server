@@ -193,7 +193,7 @@ func TestFileForDownloadRechecksCustomEmojiSource(t *testing.T) {
 		VALUES (71, 72, $1, 'Emoji', 'test_emoji', 'emojis', 1, false)`, owner)
 	exec(`INSERT INTO user_created_sticker_set_items (set_id, "position", file_id, emoji, format, width, height)
 		VALUES (71, 0, $1, '😀', 'WEBP', 100, 100)`, file.ID)
-	msg, _, _, _, err := s.SendMessage(ctx, owner, viewer, "x", 77, 0, 0) //nolint:dogsled // Only the recipient copy ID is needed.
+	msg, _, _, _, err := s.SendMessage(ctx, owner, viewer, "x", 77, 0, 0) //nolint:dogsled // Only the message copy IDs are needed.
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,18 @@ func TestFileForDownloadRechecksCustomEmojiSource(t *testing.T) {
 	exec(`INSERT INTO channel_participants (channel_id, user_id) VALUES (81, $1)`, viewer)
 	exec(`INSERT INTO channel_messages (channel_id, local_id, from_id, message) VALUES (81, 1, $1, 'poll')`, owner)
 	exec(`INSERT INTO polls (id, creator_id, source_local_id, question, description_entities) VALUES (91, $1, 1, $2, $3)`, owner, []byte("q"), entities)
+	exec(`INSERT INTO poll_message_copies (owner_id, local_id, poll_id) VALUES ($1, $2, 91)`, owner, msg.LocalID)
 	exec(`INSERT INTO channel_poll_messages (channel_id, local_id, poll_id) VALUES (81, 1, 91)`)
+	check(owner, nil)
+	check(viewer, nil)
+	// The description still indexes the emoji, but each copy can lose access.
+	exec(`UPDATE poll_message_copies SET custom_emoji_document_ids = $1 WHERE poll_id = 91`, []string{})
+	exec(`UPDATE channel_poll_messages SET custom_emoji_document_ids = $1 WHERE poll_id = 91`, []string{})
+	check(owner, pgx.ErrNoRows)
+	check(viewer, pgx.ErrNoRows)
+	exec(`UPDATE polls SET description_entities = $1 WHERE id = 91`, `{"version":1,"entities":[]}`)
+	exec(`UPDATE polls SET description_entities = $1 WHERE id = 91`, entities)
+	check(owner, nil)
 	check(viewer, nil)
 	// A populated copy must match the complete ID, even when the reference
 	// index still points to this poll's original description.

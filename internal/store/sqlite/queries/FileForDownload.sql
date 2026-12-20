@@ -1,8 +1,7 @@
 -- name: FileForDownload :one
 -- SQLite indexes message and poll entities by document ID. A soft delete
 -- leaves the reference in place, so recheck the source message on every read.
--- SQLite poll triggers populate the reference index directly, leaving the
--- copy array at its empty default. If populated, the array must agree.
+-- Poll copies can lose a document ID while the description still indexes it.
 -- CROSS JOIN puts the viewer's memberships before the scoped index probe.
 SELECT f.* FROM files f
 WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
@@ -59,8 +58,7 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                             AND (ref.source_kind = 0 OR (ref.source_kind = 2 AND EXISTS (
                                 SELECT 1 FROM poll_message_copies copy
                                 WHERE copy.owner_id = ref.scope_id AND copy.local_id = ref.local_id
-                                  AND (copy.custom_emoji_document_ids = '[]' OR
-                                       sqlite_text_array_contains(copy.custom_emoji_document_ids, CAST(f.id AS TEXT)))
+                                  AND sqlite_text_array_contains(copy.custom_emoji_document_ids, CAST(f.id AS TEXT))
                             )))
                             AND m.deleted = 0
                             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
@@ -77,8 +75,7 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                                 SELECT 1 FROM channel_poll_messages copy
                                 JOIN channels c ON c.id = copy.channel_id AND c.deleted_at IS NULL
                                 WHERE copy.channel_id = ref.scope_id AND copy.local_id = ref.local_id
-                                  AND (copy.custom_emoji_document_ids = '[]' OR
-                                       sqlite_text_array_contains(copy.custom_emoji_document_ids, CAST(f.id AS TEXT)))
+                                  AND sqlite_text_array_contains(copy.custom_emoji_document_ids, CAST(f.id AS TEXT))
                             )))
                             AND cm.local_id > cp.available_min_id
                             AND cm.deleted = 0
