@@ -62,6 +62,26 @@ func TestCreateChatDeletedInvitee(t *testing.T) {
 	}
 }
 
+func TestGetFullChatDeletedMember(t *testing.T) {
+	t.Parallel()
+	s, dsn := openStoreDSN(t)
+	ctx := t.Context()
+	creator := mustUser(t, s, "+15551509208")
+	member := mustUser(t, s, "+15551509209")
+	chat, err := s.CreateChat(ctx, creator.ID, "group", []int64{member.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	channelExec(t, ctx, dsn, "UPDATE users SET first_name='Former', is_online=true, deleted_at=now() WHERE id=$1", member.ID)
+
+	full := getFullChat(t, fullChannelDispatcher(s), creator.ID, chat.ID)
+	want := &tg.User{ID: member.ID, Deleted: true}
+	want.SetFlags()
+	if got := loadUsersWire(t, full.Users, member.ID); !reflect.DeepEqual(got, want) {
+		t.Errorf("deleted chat member = %+v, want %+v", got, want)
+	}
+}
+
 func TestDeletedUserContactAndProfile(t *testing.T) {
 	t.Parallel()
 	s, dsn := openStoreDSN(t)

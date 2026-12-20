@@ -48,6 +48,37 @@ func TestDeletedUserChatMembership(t *testing.T) {
 	}
 }
 
+func TestSetUserHistoryTTLRejectsDeletedUser(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	live := mustUser(t, s, "+15551509117")
+	deleted := mustUser(t, s, "+15551509118")
+	tombstoneUser(t, s, deleted.ID)
+
+	owners := map[int64]int64{live.ID: deleted.ID, deleted.ID: live.ID}
+	for caller, peer := range owners {
+		_, callerPts, peerPts, changed, err := s.SetUserHistoryTTL(ctx, caller, peer, 86400, store.RateLimitConfig{})
+		if !errors.Is(err, store.ErrHistoryTTLPeerInvalid) || changed || callerPts != 0 || peerPts != 0 {
+			t.Errorf("set TTL as %d: changed = %v, pts = (%d, %d), err = %v", caller, changed, callerPts, peerPts, err)
+		}
+	}
+	for owner, peer := range owners {
+		if period, err := s.UserHistoryTTL(ctx, owner, peer); err != nil || period != 0 {
+			t.Errorf("TTL for %d = %d, %v", owner, period, err)
+		}
+		if messages, err := s.History(ctx, owner, store.PeerTypeUser, peer, 0, 10); err != nil || len(messages) != 0 {
+			t.Errorf("history for %d = %v, %v", owner, messages, err)
+		}
+		if events, err := s.EventsSince(ctx, owner, 0); err != nil || len(events) != 0 {
+			t.Errorf("events for %d = %v, %v", owner, events, err)
+		}
+		if pts := statePts(t, s, owner); pts != 0 {
+			t.Errorf("pts for %d = %d", owner, pts)
+		}
+	}
+}
+
 func TestDeletedUserAuthBinding(t *testing.T) {
 	t.Parallel()
 	s := open(t)

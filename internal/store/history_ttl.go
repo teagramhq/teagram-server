@@ -259,6 +259,9 @@ func (s *Store) SetUserHistoryTTL(
 		return Message{}, 0, 0, false, err
 	}
 	qtx := s.queriesForTx(tx)
+	if err = requireLiveUsers(ctx, qtx, ErrHistoryTTLPeerInvalid, callerID, peerID); err != nil {
+		return Message{}, 0, 0, false, err
+	}
 	current, err := qtx.UserHistoryTTL(ctx, db.UserHistoryTTLParams{UserID: callerID, PeerID: peerID})
 	if err != nil {
 		return Message{}, 0, 0, false, fmt.Errorf("read current user history TTL: %w", err)
