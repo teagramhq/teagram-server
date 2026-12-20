@@ -617,7 +617,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				} else {
 					// The session notice has been sent. This entry can run for
 					// the entire RPC budget before a later layer is accepted.
-					barrier.layerOnly.Store(true)
+					barrier.allowIndependentPushes()
 				}
 			}
 			if scheduled, err := s.dispatchConcurrentRPC(c, child, handler); scheduled {

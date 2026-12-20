@@ -126,6 +126,9 @@ type Conn struct {
 	// new_session_created write for the current admitted frame. Writers still
 	// hold writeMu while replacing it.
 	sessionCreated atomic.Pointer[sessionCreatedBarrier]
+	// Pushes queued behind a session notice keep their order through the write,
+	// even if the serve loop has already moved on to the next frame.
+	sessionPushTail atomic.Pointer[sessionPushWaiter]
 	// owner is the user this conn's auth key is currently bound to, 0 for none.
 	// Delivery addresses every push to an owner, so a push built for the user
 	// who held the key a moment ago is dropped instead of written.
@@ -355,8 +358,7 @@ type sessionCreatedBarrier struct {
 	done      chan struct{}
 	completed atomic.Bool
 	err       error
-	layerOnly atomic.Bool
-	waiters   atomic.Int32
+	layerOnly chan struct{}
 }
 
 var (
@@ -386,19 +388,31 @@ func (b *sessionCreatedBarrier) wait(ctx context.Context) error {
 	}
 }
 
+// Only the serve loop advances the barrier. Several entries can precede
+// the declaration, including entries inside nested containers.
+func (b *sessionCreatedBarrier) allowIndependentPushes() {
+	select {
+	case <-b.layerOnly:
+	default:
+		close(b.layerOnly)
+	}
+}
+
 func (b *sessionCreatedBarrier) waitForPush(ctx context.Context, enc bin.Encoder) error {
+	if b.completed.Load() {
+		return b.wait(ctx)
+	}
 	select {
 	case <-b.done:
 		return b.err
-	default:
-	}
-	// A later push must not pass one already queued for the session or layer.
-	if b.layerOnly.Load() && b.waiters.Load() == 0 && !layercompat.DependsOnLayer(enc) {
+	case <-b.layerOnly:
+		if layercompat.DependsOnLayer(enc) {
+			return b.wait(ctx)
+		}
 		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	b.waiters.Add(1)
-	defer b.waiters.Add(-1)
-	return b.wait(ctx)
 }
 
 type rpcOutcome struct {
@@ -942,7 +956,7 @@ func newConn(
 }
 
 func pendingSessionCreatedBarrier() *sessionCreatedBarrier {
-	return &sessionCreatedBarrier{done: make(chan struct{})}
+	return &sessionCreatedBarrier{done: make(chan struct{}), layerOnly: make(chan struct{})}
 }
 
 func readySessionCreatedBarrier() *sessionCreatedBarrier {
@@ -1528,31 +1542,81 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
-	barrier, err := c.waitForSessionCreated(ctx, enc)
-	if err != nil {
+	push := sessionPush{conn: c}
+	defer push.finish()
+	if err := push.wait(ctx, enc); err != nil {
 		return false, fmt.Errorf("push [%T]: %w", enc, c.notAttemptedPushError(enc, err))
 	}
 	if c.temporaryKeyExpired() {
 		return false, nil
 	}
-	pushed, _, err := c.pushToReadySession(ctx, owner, authKeyID, sessionID, checkBinding, enc, pts, barrier, nil)
+	pushed, _, err := c.pushToReadySession(ctx, owner, authKeyID, sessionID, checkBinding, enc, pts, &push, nil)
 	return pushed, err
 }
 
-func (c *Conn) waitForSessionCreated(ctx context.Context, enc bin.Encoder) (*sessionCreatedBarrier, error) {
+// A waiter publishes its predecessor by closing done. Normally the
+// predecessor has already finished and is nil. Cancellation while queued
+// passes the unfinished predecessor on to the next push.
+type sessionPushWaiter struct {
+	done     chan struct{}
+	previous *sessionPushWaiter
+}
+
+type sessionPush struct {
+	conn    *Conn
+	waiter  *sessionPushWaiter
+	barrier *sessionCreatedBarrier
+}
+
+func (p *sessionPush) finish() {
+	w := p.waiter
+	if w == nil {
+		return
+	}
+	close(w.done)
+	// Remove a canceled tail without losing a predecessor still writing.
+	for p.conn.sessionPushTail.CompareAndSwap(w, w.previous) && w.previous != nil {
+		w = w.previous
+		select {
+		case <-w.done:
+		default:
+			return
+		}
+	}
+}
+
+func (p *sessionPush) wait(ctx context.Context, enc bin.Encoder) error {
+	c := p.conn
 	for {
 		barrier := c.sessionCreated.Load()
 		if barrier == nil {
-			return nil, errSessionCreatedBarrierUnavailable
+			return errSessionCreatedBarrierUnavailable
+		}
+		// Avoid queueing on an established session. A push retrying after
+		// session replacement keeps its original place in the queue.
+		if p.waiter == nil && (!barrier.completed.Load() || c.sessionPushTail.Load() != nil) {
+			w := &sessionPushWaiter{done: make(chan struct{})}
+			p.waiter = w
+			w.previous = c.sessionPushTail.Swap(w)
+			for w.previous != nil {
+				select {
+				case <-w.previous.done:
+					w.previous = w.previous.previous
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			continue
 		}
 		err := barrier.waitForPush(ctx, enc)
 		if err != nil && ctx.Err() != nil {
-			return nil, err
+			return err
 		}
 		if c.sessionCreated.Load() != barrier {
 			continue
 		}
-		return barrier, err
+		p.barrier = barrier
+		return err
 	}
 }
 
@@ -1564,7 +1628,7 @@ func (c *Conn) pushToReadySession(
 	checkBinding bool,
 	enc bin.Encoder,
 	pts int,
-	barrier *sessionCreatedBarrier,
+	push *sessionPush,
 	expectedPts *int,
 ) (pushed, stale bool, retErr error) {
 	var sendErr error
@@ -1594,6 +1658,7 @@ func (c *Conn) pushToReadySession(
 					sendErr = c.notAttemptedPushError(layered, err)
 					return
 				}
+				barrier := push.barrier
 				if c.sessionCreated.Load() != barrier {
 					retrySession = true
 					return
@@ -1632,12 +1697,10 @@ func (c *Conn) pushToReadySession(
 			// the session barrier, so wait only after releasing the read lock.
 			c.pushDeliveryMu.RUnlock()
 			lockHeld = false
-			nextBarrier, waitErr := c.waitForSessionCreated(ctx, enc)
-			if waitErr != nil {
+			if waitErr := push.wait(ctx, enc); waitErr != nil {
 				sendErr = c.notAttemptedPushError(enc, waitErr)
 				break
 			}
-			barrier = nextBarrier
 			c.pushDeliveryMu.RLock()
 			lockHeld = true
 		}
@@ -1679,8 +1742,9 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
-	barrier, err := c.waitForSessionCreated(ctx, enc)
-	if err != nil {
+	push := sessionPush{conn: c}
+	defer push.finish()
+	if err := push.wait(ctx, enc); err != nil {
 		return false, fmt.Errorf("push [%T]: %w", enc, c.notAttemptedPushError(enc, err))
 	}
 	if c.temporaryKeyExpired() {
@@ -1711,6 +1775,7 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 					sendErr = c.notAttemptedPushError(layered, err)
 					return
 				}
+				barrier := push.barrier
 				if c.sessionCreated.Load() != barrier {
 					retrySession = true
 					return
@@ -1735,12 +1800,10 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 			if retryLayer || encodeFailure != nil || sendErr != nil || !retrySession {
 				break
 			}
-			nextBarrier, waitErr := c.waitForSessionCreated(ctx, enc)
-			if waitErr != nil {
+			if waitErr := push.wait(ctx, enc); waitErr != nil {
 				sendErr = c.notAttemptedPushError(enc, waitErr)
 				break
 			}
-			barrier = nextBarrier
 		}
 		if retryLayer {
 			if attempt == maxDeclaredLayerEncodeAttempts-1 {
@@ -1870,14 +1933,15 @@ func (c *Conn) PushToAtWatermark(ctx context.Context, owner int64, expectedPts i
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
-	barrier, err := c.waitForSessionCreated(ctx, enc)
-	if err != nil {
+	push := sessionPush{conn: c}
+	defer push.finish()
+	if err := push.wait(ctx, enc); err != nil {
 		return false, false, fmt.Errorf("push [%T]: %w", enc, c.notAttemptedPushError(enc, err))
 	}
 	if c.temporaryKeyExpired() {
 		return false, false, nil
 	}
-	return c.pushToReadySession(ctx, owner, 0, 0, false, enc, pts, barrier, &expectedPts)
+	return c.pushToReadySession(ctx, owner, 0, 0, false, enc, pts, &push, &expectedPts)
 }
 
 func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error {

@@ -326,6 +326,17 @@ func TestSignedInSocketRegistersBeforeRequestDispatch(t *testing.T) {
 
 func TestPushDuringContainerRPCBeforeLayerDeclaration(t *testing.T) {
 	t.Parallel()
+	assertPushBeforeContainerLayer(t, false)
+}
+
+func TestQueuedIndependentPushWakesBeforeContainerLayer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assertPushBeforeContainerLayer(t, true)
+	})
+}
+
+func assertPushBeforeContainerLayer(t *testing.T, queueAtRegistration bool) {
+	t.Helper()
 
 	first := encodeDispatchTestBody(t, &tg.HelpGetConfigRequest{})
 	layer := encodeDispatchTestBody(t, &tg.InvokeWithLayerRequest{Layer: 230, Query: &tg.HelpGetConfigRequest{}})
@@ -340,6 +351,28 @@ func TestPushDuringContainerRPCBeforeLayerDeclaration(t *testing.T) {
 	close(store.releaseRead)
 	wire := newRegistrationTestFrameConn(authorizationFrame(t, key, 42, 4<<32, container))
 	server := New(exchange.PrivateKey{}, 2, store, nil, nil)
+	pushDone := make(chan error, 1)
+	push := func(ctx context.Context, conn *Conn) {
+		pushCtx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		pushed, err := conn.PushTo(pushCtx, 7, &tg.UpdatesTooLong{}, 0)
+		if err == nil && !pushed {
+			err = errors.New("UpdatesTooLong was not written")
+		}
+		pushDone <- err
+	}
+	if queueAtRegistration {
+		server.OnStatusChange(func(ctx context.Context, userID int64, online bool) {
+			if userID != 7 || !online {
+				return
+			}
+			go push(ctx, server.Registry().Conns(userID)[0])
+			synctest.Wait()
+			if wire.sentCount() != 0 {
+				t.Error("push escaped before new_session_created")
+			}
+		})
+	}
 	entered := make(chan *Conn, 1)
 	release := make(chan struct{})
 	server.handler = UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
@@ -367,11 +400,16 @@ func TestPushDuringContainerRPCBeforeLayerDeclaration(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("first container RPC did not start")
 	}
-	pushCtx, stopPush := context.WithTimeout(ctx, time.Second)
-	defer stopPush()
-	pushed, err := conn.PushTo(pushCtx, 7, &tg.UpdatesTooLong{}, 0)
-	if err != nil || !pushed {
-		t.Fatalf("push during the first container RPC = (%t, %v), want a write before it returns", pushed, err)
+	if !queueAtRegistration {
+		push(ctx, conn)
+	}
+	select {
+	case err := <-pushDone:
+		if err != nil {
+			t.Fatalf("push before the first container RPC returned: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("push did not finish during the first container RPC")
 	}
 	bodies := wire.sentBodies(t, key)
 	if len(bodies) < 2 {
@@ -398,13 +436,63 @@ func TestPushDuringContainerRPCBeforeLayerDeclaration(t *testing.T) {
 	}
 }
 
+func TestQueuedIndependentPushesKeepWriteOrderAcrossCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key := authorizationRebindTestKey()
+		wire := newRegistrationTestFrameConn()
+		conn := NewTestConn(wire, key)
+		conn.SetOwner(7)
+		barrier := conn.setSessionForDispatch(42)
+		queue := func(ctx context.Context, enc bin.Encoder) {
+			go func() {
+				pushed, err := conn.PushTo(ctx, 7, enc, 0)
+				if ctx.Err() != nil && errors.Is(err, ctx.Err()) && !pushed {
+					return
+				}
+				if err != nil || !pushed {
+					t.Errorf("push [%T] = (%t, %v)", enc, pushed, err)
+				}
+			}()
+			synctest.Wait()
+		}
+		first := make(chan struct{})
+		queue(t.Context(), queuedKeyChangePushEncoder{ready: first})
+		ctx, cancel := context.WithCancel(t.Context())
+		queue(ctx, &tg.MessageReplyHeader{ReplyToMsgID: 2})
+		queue(t.Context(), &mt.Pong{PingID: 3})
+		cancel()
+		synctest.Wait()
+		barrier.allowIndependentPushes()
+		synctest.Wait()
+		if got := wire.sentCount(); got != 0 {
+			t.Errorf("got %d writes while the first push was encoding", got)
+		}
+		select {
+		case <-first:
+		default:
+			t.Fatal("first queued push did not start encoding after the session notice")
+		}
+		synctest.Wait()
+		bodies := wire.sentBodies(t, key)
+		if len(bodies) != 2 {
+			t.Fatalf("got %d writes before the layer declaration, want 2", len(bodies))
+		}
+		for i, want := range []int64{1, 3} {
+			var pong mt.Pong
+			if err := pong.Decode(&bin.Buffer{Buf: bodies[i]}); err != nil || pong.PingID != want {
+				t.Fatalf("push %d: ping ID = %d, err = %v, want %d", i, pong.PingID, err, want)
+			}
+		}
+	})
+}
+
 func TestIndependentPushDoesNotPassQueuedLayerDependentPush(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		wire := newRegistrationTestFrameConn()
 		conn := NewTestConn(wire, authorizationRebindTestKey())
 		conn.SetOwner(7)
 		barrier := conn.setSessionForDispatch(42)
-		barrier.layerOnly.Store(true)
+		barrier.allowIndependentPushes()
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
