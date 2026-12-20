@@ -297,16 +297,19 @@ func (q *Queries) SetUsername(ctx context.Context, arg SetUsernameParams) (int64
 	return result.RowsAffected()
 }
 
-const touchAccountActivity = `-- name: TouchAccountActivity :exec
+const touchAccountActivity = `-- name: TouchAccountActivity :execrows
 UPDATE users
 SET last_activity_at = sqlite_now_unix_micros()
 WHERE id = ?1
   AND last_activity_at < sqlite_now_unix_micros() - 3600000000;
 `
 
-func (q *Queries) TouchAccountActivity(ctx context.Context, userID int64) error {
-	_, err := q.db.ExecContext(ctx, touchAccountActivity, userID)
-	return err
+func (q *Queries) TouchAccountActivity(ctx context.Context, userID int64) (int64, error) {
+	result, err := q.db.ExecContext(ctx, touchAccountActivity, userID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const updateUserAbout = `-- name: UpdateUserAbout :execrows

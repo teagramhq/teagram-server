@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,6 +30,133 @@ func TestTouchAccountActivityBumpsStaleValueAndThrottles(t *testing.T) {
 		t.Fatalf("create user: %v", err)
 	}
 	assertAccountActivityBump(t, ctx, s, user.ID, strings.HasPrefix(dsn, "sqlite:"))
+}
+
+func TestTouchAccountActivityConcurrentBumpRecomputesDeadline(t *testing.T) {
+	pgtest.SkipSQLite(t, "coordinates concurrent PostgreSQL row updates")
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	dsn := pgtest.DSN(t)
+	const applicationName = "account_activity_race"
+	dsnB := accountActivityDSNWithApplicationName(t, dsn, applicationName)
+	key := pgtest.EncKey()
+	storeA, err := Open(ctx, dsn, key, WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open first store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := storeA.Close(); err != nil {
+			t.Errorf("close first store: %v", err)
+		}
+	})
+	storeB, err := Open(ctx, dsnB, key, WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open second store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := storeB.Close(); err != nil {
+			t.Errorf("close second store: %v", err)
+		}
+	})
+
+	user, err := storeA.CreateUser(ctx, "+15551234572")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	if _, err := storeA.rawDB().Exec(ctx,
+		`UPDATE users SET last_activity_at = now() - INTERVAL '2 hours' WHERE id = $1`, user.ID,
+	); err != nil {
+		t.Fatalf("make account activity stale: %v", err)
+	}
+
+	conn, err := storeA.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire first connection: %v", err)
+	}
+	defer conn.Release()
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin first account activity update: %v", err)
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if err := tx.Rollback(context.Background()); err != nil {
+			t.Errorf("roll back first account activity update: %v", err)
+		}
+	}()
+	var winningActivity int64
+	if err := tx.QueryRow(ctx, `
+		UPDATE users SET last_activity_at = now() WHERE id = $1
+		RETURNING (extract(EPOCH FROM last_activity_at) * 1000000)::bigint`, user.ID).Scan(&winningActivity); err != nil {
+		t.Fatalf("hold fresh account activity update: %v", err)
+	}
+
+	// Give the uncommitted timestamp a visible age before the second store reads
+	// the old committed value and waits on the first store's row lock.
+	time.Sleep(400 * time.Millisecond)
+	type touchResult struct {
+		checkAt time.Time
+		err     error
+	}
+	result := make(chan touchResult, 1)
+	go func() {
+		checkAt, err := storeB.TouchAccountActivity(ctx, user.ID)
+		result <- touchResult{checkAt: checkAt, err: err}
+	}()
+
+	lockDeadline := time.Now().Add(5 * time.Second)
+	for {
+		var waiting bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT FROM pg_stat_activity
+				WHERE datname = current_database()
+				  AND application_name = $1
+				  AND wait_event_type = 'Lock'
+				  AND query LIKE '%last_activity_at%'
+			)`, applicationName).Scan(&waiting); err != nil {
+			t.Fatalf("read account activity update wait state: %v", err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case touch := <-result:
+			t.Fatalf("second account activity touch returned before waiting for the row lock: %v", touch.err)
+		default:
+		}
+		if time.Now().After(lockDeadline) {
+			t.Fatal("second account activity touch never waited for the row lock")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit first account activity update: %v", err)
+	}
+	committed = true
+	touch := <-result
+	if touch.err != nil {
+		t.Fatalf("second account activity touch: %v", touch.err)
+	}
+
+	_, activityAt, databaseNow, err := accountActivityValues(ctx, storeB, user.ID, false)
+	if err != nil {
+		t.Fatalf("read account activity after concurrent update: %v", err)
+	}
+	if activityAt != winningActivity {
+		t.Fatalf("concurrent touch changed activity from %d to %d within the hour", winningActivity, activityAt)
+	}
+	age := time.Duration(databaseNow-activityAt) * time.Microsecond
+	expectedCheckAt := time.Now().Add(time.Hour - age)
+	if touch.checkAt.After(expectedCheckAt.Add(100 * time.Millisecond)) {
+		t.Fatalf("next account activity check = %s, later than stored activity deadline %s", touch.checkAt, expectedCheckAt)
+	}
 }
 
 func TestTouchAccountActivitySQLiteBumpsStaleValueAndThrottles(t *testing.T) {
@@ -145,4 +273,16 @@ WHERE id = $1`
 	}
 	err = s.rawDB().QueryRow(ctx, query, userID).Scan(&createdAt, &activity, &databaseNow)
 	return createdAt, activity, databaseNow, err
+}
+
+func accountActivityDSNWithApplicationName(t *testing.T, dsn, applicationName string) string {
+	t.Helper()
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("parse account activity DSN: %v", err)
+	}
+	query := u.Query()
+	query.Set("application_name", applicationName)
+	u.RawQuery = query.Encode()
+	return u.String()
 }

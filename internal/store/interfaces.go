@@ -727,7 +727,7 @@ type Querier interface {
 	TerminalizeProfileUploadReceiptsForDeletion(ctx context.Context, arg db.TerminalizeProfileUploadReceiptsForDeletionParams) (int64, error)
 	TombstoneChannelMessage(ctx context.Context, arg db.TombstoneChannelMessageParams) (int64, error)
 	TombstoneDeletedChannelPosts(ctx context.Context, arg db.TombstoneDeletedChannelPostsParams) (int64, error)
-	TouchAccountActivity(ctx context.Context, userID int64) error
+	TouchAccountActivity(ctx context.Context, userID int64) (int64, error)
 	TouchAuthKey(ctx context.Context, arg db.TouchAuthKeyParams) error
 	TouchAuthKeyWithIP(ctx context.Context, arg db.TouchAuthKeyWithIPParams) error
 	TouchBoundAuthKey(ctx context.Context, arg db.TouchBoundAuthKeyParams) (int64, error)

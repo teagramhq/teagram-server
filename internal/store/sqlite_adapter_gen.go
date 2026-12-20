@@ -12738,14 +12738,26 @@ func (q *sqliteQuerier) TombstoneDeletedChannelPosts(ctx context.Context, arg db
 	return convertedResult, nil
 }
 
-func (q *sqliteQuerier) TouchAccountActivity(ctx context.Context, userID int64) error {
+func (q *sqliteQuerier) TouchAccountActivity(ctx context.Context, userID int64) (int64, error) {
 	sqliteArg0, err := sqliteConvert[int64](userID)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
-		return err
+		var zero int64
+		return zero, err
 	}
-	err = q.queries.TouchAccountActivity(ctx, sqliteArg0)
-	return normalizeSQLiteQueryError(err)
+	sqliteResult, err := q.queries.TouchAccountActivity(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) TouchAuthKey(ctx context.Context, arg db.TouchAuthKeyParams) error {

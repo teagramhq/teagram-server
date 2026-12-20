@@ -40,6 +40,7 @@ func bodyForConstructor(id uint32) *bin.Buffer {
 }
 
 func TestInlineWidgetMessageRemainsUnimplementedAtLayer233(t *testing.T) {
+	t.Parallel()
 	if tg.Layer != 233 {
 		t.Fatalf("gotd schema layer = %d, want layer 233", tg.Layer)
 	}

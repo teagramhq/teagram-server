@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -70,17 +69,7 @@ func (c *unhandledGatedServeFrameConn) Close() error {
 func unhandledGatedServeStore(t *testing.T, userID int64) *store.Store {
 	t.Helper()
 	ctx := context.Background()
-	key := make([]byte, 32)
-	key[0] = 42
-	s, err := store.Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "unhandled-gated.db"), key, store.WithoutBlobStore())
-	if err != nil {
-		t.Fatalf("open SQLite activity store: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := s.Close(); err != nil {
-			t.Errorf("close SQLite activity store: %v", err)
-		}
-	})
+	s := openStore(t)
 	if userID > 0 {
 		user, err := s.CreateUser(ctx, "+15551234567")
 		if err != nil {

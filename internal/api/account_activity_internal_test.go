@@ -2,36 +2,22 @@ package api
 
 import (
 	"context"
-	"database/sql"
-	"encoding/hex"
 	"errors"
 	"log/slog"
-	"net/url"
-	"path/filepath"
 	"testing"
 
-	sqlite3 "github.com/ncruces/go-sqlite3"
-	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
-	_ "github.com/ncruces/go-sqlite3/vfs/adiantum"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/mtproto"
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestAuthenticatedActivityCanceledRequestReturnsContextErrorWithoutLogging(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	key := make([]byte, 32)
-	key[0] = 42
-	s, err := store.Open(context.Background(), "sqlite:"+filepath.Join(t.TempDir(), "canceled-activity.db"), key, store.WithoutBlobStore())
-	if err != nil {
-		t.Fatalf("open SQLite store: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := s.Close(); err != nil {
-			t.Errorf("close SQLite store: %v", err)
-		}
-	})
+	s := openAccountActivityStore(t)
 
 	logs := &accountActivityLogCapture{}
 	nextCalled := false
@@ -58,15 +44,14 @@ func TestAuthenticatedActivityCanceledRequestReturnsContextErrorWithoutLogging(t
 }
 
 func TestAuthenticatedActivityStoreFailureReturnsInternalRPCError(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	key := make([]byte, 32)
-	key[0] = 42
-	s, err := store.Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "activity.db"), key, store.WithoutBlobStore())
+	s, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore())
 	if err != nil {
-		t.Fatalf("open SQLite store: %v", err)
+		t.Fatalf("open store: %v", err)
 	}
 	if err := s.Close(); err != nil {
-		t.Fatalf("close SQLite store: %v", err)
+		t.Fatalf("close store: %v", err)
 	}
 
 	logs := &accountActivityLogCapture{}
@@ -104,18 +89,9 @@ func TestAuthenticatedActivityStoreFailureReturnsInternalRPCError(t *testing.T) 
 }
 
 func TestAuthenticatedActivityMissingAccountReturnsInternalRPCError(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	key := make([]byte, 32)
-	key[0] = 42
-	s, err := store.Open(ctx, "sqlite:"+filepath.Join(t.TempDir(), "missing-account-activity.db"), key, store.WithoutBlobStore())
-	if err != nil {
-		t.Fatalf("open SQLite store: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := s.Close(); err != nil {
-			t.Errorf("close SQLite store: %v", err)
-		}
-	})
+	s := openAccountActivityStore(t)
 
 	logs := &accountActivityLogCapture{}
 	nextCalled := false
@@ -142,6 +118,7 @@ func TestAuthenticatedActivityMissingAccountReturnsInternalRPCError(t *testing.T
 }
 
 func TestAuthenticatedActivityMissingStoreFailsRPC(t *testing.T) {
+	t.Parallel()
 	logs := &accountActivityLogCapture{}
 	nextCalled := false
 	h := &authenticatedActivityHandler{
@@ -166,6 +143,8 @@ func TestAuthenticatedActivityMissingStoreFailsRPC(t *testing.T) {
 }
 
 func TestAuthenticatedActivityTracksTemporaryKeyBinding(t *testing.T) {
+	pgtest.SkipSQLite(t, "bound-key activity test uses PostgreSQL raw connections")
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		keyKind     mtproto.AuthKeyKind
@@ -175,27 +154,37 @@ func TestAuthenticatedActivityTracksTemporaryKeyBinding(t *testing.T) {
 		{name: "bound", keyKind: mtproto.AuthKeyTemporaryBound, wantTouched: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
-			key := make([]byte, 32)
-			key[0] = 42
-			path := filepath.Join(t.TempDir(), "account-activity.db")
-			s, err := store.Open(ctx, "sqlite:"+path, key, store.WithoutBlobStore())
+			dsn := pgtest.DSN(t)
+			s, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithoutBlobStore())
 			if err != nil {
-				t.Fatalf("open SQLite store: %v", err)
+				t.Fatalf("open store: %v", err)
 			}
 			t.Cleanup(func() {
 				if err := s.Close(); err != nil {
-					t.Errorf("close SQLite store: %v", err)
+					t.Errorf("close store: %v", err)
+				}
+			})
+			rawDB, err := pgx.Connect(ctx, dsn)
+			if err != nil {
+				t.Fatalf("connect raw database: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := rawDB.Close(ctx); err != nil {
+					t.Errorf("close raw database: %v", err)
 				}
 			})
 			user, err := s.CreateUser(ctx, "+15551234573")
 			if err != nil {
 				t.Fatalf("create user: %v", err)
 			}
-			rawDB := openAccountActivitySQLiteDB(t, path, key)
-			const staleActivity int64 = 1577836800000000
-			if _, err := rawDB.ExecContext(ctx, "UPDATE users SET last_activity_at = ? WHERE id = ?", staleActivity, user.ID); err != nil {
+			if _, err := rawDB.Exec(ctx, "UPDATE users SET last_activity_at = now() - INTERVAL '2 hours' WHERE id = $1", user.ID); err != nil {
 				t.Fatalf("make account activity stale: %v", err)
+			}
+			var staleActivity int64
+			if err := rawDB.QueryRow(ctx, "SELECT (extract(epoch FROM last_activity_at) * 1000000)::bigint FROM users WHERE id = $1", user.ID).Scan(&staleActivity); err != nil {
+				t.Fatalf("read stale account activity: %v", err)
 			}
 
 			nextCalled := false
@@ -217,7 +206,7 @@ func TestAuthenticatedActivityTracksTemporaryKeyBinding(t *testing.T) {
 			}
 
 			var got int64
-			if err := rawDB.QueryRowContext(ctx, "SELECT last_activity_at FROM users WHERE id = ?", user.ID).Scan(&got); err != nil {
+			if err := rawDB.QueryRow(ctx, "SELECT (extract(epoch FROM last_activity_at) * 1000000)::bigint FROM users WHERE id = $1", user.ID).Scan(&got); err != nil {
 				t.Fatalf("read account activity: %v", err)
 			}
 			if tc.wantTouched && got <= staleActivity {
@@ -230,27 +219,18 @@ func TestAuthenticatedActivityTracksTemporaryKeyBinding(t *testing.T) {
 	}
 }
 
-func openAccountActivitySQLiteDB(t *testing.T, path string, key []byte) *sql.DB {
+func openAccountActivityStore(t *testing.T) *store.Store {
 	t.Helper()
-	uri := url.URL{Scheme: "file", Path: path}
-	query := uri.Query()
-	query.Set("mode", "rw")
-	query.Set("_timefmt", "unixepoch_micro")
-	query.Set("vfs", "adiantum")
-	uri.RawQuery = query.Encode()
-
-	db, err := sqlite3driver.Open(uri.String(), func(conn *sqlite3.Conn) error {
-		return conn.Exec("PRAGMA hexkey='" + hex.EncodeToString(key) + "';")
-	})
+	s, err := store.Open(context.Background(), pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore())
 	if err != nil {
-		t.Fatalf("open raw encrypted SQLite connection: %v", err)
+		t.Fatalf("open account activity store: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			t.Errorf("close raw SQLite connection: %v", err)
+		if err := s.Close(); err != nil {
+			t.Errorf("close account activity store: %v", err)
 		}
 	})
-	return db
+	return s
 }
 
 type accountActivityLogCapture struct {
