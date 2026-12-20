@@ -546,6 +546,20 @@ func TestReadAheadAckAfterSessionSwitch(t *testing.T) {
 	})
 }
 
+func requireQueuedFrameLog(t *testing.T, sink *serverErrorLogSink, diagnostics *transportCloseDiagnostics, reason string) {
+	t.Helper()
+	for _, record := range sink.snapshot() {
+		if record.level != slog.LevelInfo || !strings.Contains(record.message, reason) {
+			continue
+		}
+		openedAt, ok := record.attrs["opened_at"].(time.Time)
+		if record.attrs["connection_id"] == diagnostics.connectionID && ok && openedAt.Equal(diagnostics.openedAt) {
+			return
+		}
+	}
+	t.Errorf("missing Info log with %q and connection identity for %s", reason, diagnostics.connectionID)
+}
+
 func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 	const (
 		unchanged = iota
@@ -577,6 +591,7 @@ func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 				)
 				release := make(chan struct{})
 				var handled []int64
+				sink := &serverErrorLogSink{}
 				server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
 					if req.MsgID == revokeID {
 						// No eviction notification reaches the blocked connection.
@@ -592,11 +607,12 @@ func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 						}
 					}
 					return c.SendResult(req, &tg.BoolTrue{})
-				}), nil)
+				}), slog.New(sink))
 				ctx := t.Context()
+				diagnostics := newTransportCloseDiagnostics(transportTCP, "queued-receipt", time.Now())
 				served := make(chan error, 1)
 				go func() {
-					served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil)
+					served <- server.serveConnModeWithDiagnostics(ctx, ctx, frames, netip.Addr{}, nil, nil, true, server.handler, diagnostics)
 				}()
 				// Drain all runnable work, including read-ahead, before advancing the ACK timer.
 				synctest.Wait()
@@ -647,6 +663,9 @@ func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 				}
 				if err != nil || !slices.Equal(handled, []int64{slowID}) {
 					t.Errorf("handled %v, serve = %v, want only first request and clean close", handled, err)
+				}
+				if wantReceipt {
+					requireQueuedFrameLog(t, sink, diagnostics, "after acknowledgement")
 				}
 				for _, body := range frames.sentBodies(t, key) {
 					var result proto.Result
@@ -714,6 +733,7 @@ func TestMissingBindingFrameDoesNotBlockLaterReadAheadAck(t *testing.T) {
 	t.Cleanup(release)
 	laterHandled := make(chan struct{})
 	var bindingHandled atomic.Int32
+	sink := &serverErrorLogSink{}
 	server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
 		switch req.MsgID {
 		case firstID:
@@ -725,13 +745,14 @@ func TestMissingBindingFrameDoesNotBlockLaterReadAheadAck(t *testing.T) {
 			close(laterHandled)
 		}
 		return c.SendResult(req, &tg.BoolTrue{})
-	}), nil)
+	}), slog.New(sink))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	diagnostics := newTransportCloseDiagnostics(transportTCP, "missing-binding", time.Now())
 	served := make(chan error, 1)
 	go func() {
-		served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil)
+		served <- server.serveConnModeWithDiagnostics(ctx, ctx, frames, netip.Addr{}, nil, nil, true, server.handler, diagnostics)
 	}()
 	select {
 	case <-firstStarted:
@@ -770,6 +791,7 @@ func TestMissingBindingFrameDoesNotBlockLaterReadAheadAck(t *testing.T) {
 	if got := bindingHandled.Load(); got != 0 {
 		t.Fatalf("missing-key binding handler calls = %d, want 0", got)
 	}
+	requireQueuedFrameLog(t, sink, diagnostics, "missing at prefetch")
 }
 
 type movedRegistrationAckStore struct {

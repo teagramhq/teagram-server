@@ -1931,11 +1931,15 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			return errors.Join(errAuthKeyLookupFailure, errors.Join(errors.New("get auth key"), err))
 		}
 		if receipt != nil && (!ok || !receipt.matches(resolved) || receipt != conn.ackBinding.Load()) {
+			attrs := connectionIDLogAttrs(closeDiagnostics)
+			s.log.Info("connection closed before dispatch because authorization changed after acknowledgement", attrs...)
 			return nil
 		}
 		if ok && frameAckAdmission != nil && frameAckAdmission.missingBinding {
 			// Its hold was released at prefetch. Never revive that rejected
 			// operation after later frames have become eligible for receipts.
+			attrs := connectionIDLogAttrs(closeDiagnostics)
+			s.log.Info("skipped authorization change because auth key was missing at prefetch", attrs...)
 			continue
 		}
 		if !ok {
