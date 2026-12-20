@@ -226,8 +226,7 @@ type Conn struct {
 	ackBinding         atomic.Pointer[readAheadAckBinding]
 	// readAheadAuthBindings counts queued and active frames that may change the
 	// authorization binding, so later prefetched frames wait for their outcome.
-	readAheadAuthBindings   atomic.Int32
-	currentFrameAuthBinding atomic.Bool
+	readAheadAuthBindings atomic.Int32
 
 	// pendingLogin is set when auth.signIn stages a user for the password
 	// challenge. It belongs to this connection rather than the shared auth-key
@@ -248,7 +247,7 @@ type Conn struct {
 	// so the peer reader can distinguish an expired local write from peer loss.
 	activeWriteDeadline     time.Time
 	writeDeadlineGeneration uint64
-	startPeerRead           func()
+	onFrameAdmitted         func(bindsAuthorization bool)
 	frameReceivedAt         time.Time
 	concurrentRPCs          concurrentRPCSet
 

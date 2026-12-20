@@ -490,18 +490,22 @@ func TestReadAheadAckAfterSessionSwitch(t *testing.T) {
 			ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
 			ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{}),
 		)
-		// The later requests are eligible only after the switch completes.
-		switched := make(chan struct{})
+		// Prefetch both session 42 frames while session 41 is busy. Only
+		// queuedID arrives after the slow handler starts on session 42.
+		first, queued := make(chan struct{}), make(chan struct{})
 		frames.before = func(served int) {
-			if served == 2 {
-				<-switched
+			if served == 3 {
+				<-queued
 			}
 		}
 		release := make(chan struct{})
 		var handled []int64
 		server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
 			handled = append(handled, req.MsgID)
-			if req.MsgID == slowID {
+			switch req.MsgID {
+			case firstID:
+				<-first
+			case slowID:
 				<-release
 			}
 			return c.SendResult(req, &tg.BoolTrue{})
@@ -512,7 +516,22 @@ func TestReadAheadAckAfterSessionSwitch(t *testing.T) {
 			served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil)
 		}()
 		synctest.Wait()
-		close(switched)
+		if frames.i != 3 || !slices.Equal(handled, []int64{firstID}) {
+			t.Errorf("read %d frames and handled %v, want both session 42 frames prefetched", frames.i, handled)
+		}
+		time.Sleep(ackDelay)
+		synctest.Wait()
+		for _, id := range []int64{switchID, slowID} {
+			if hasAckMessageID(t, frames.registrationTestFrameConn, key, id) {
+				t.Errorf("acknowledged %d before session 42 was admitted", id)
+			}
+		}
+		close(first)
+		synctest.Wait()
+		if !slices.Equal(handled, []int64{firstID, switchID, slowID}) {
+			t.Errorf("handled %v before queued request, want slow RPC running", handled)
+		}
+		close(queued)
 		synctest.Wait()
 		time.Sleep(ackDelay)
 		synctest.Wait()

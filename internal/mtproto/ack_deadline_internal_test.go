@@ -57,6 +57,56 @@ func TestQueuedConcurrentRPCIsAcknowledgedBeforeWorkerStarts(t *testing.T) {
 	})
 }
 
+func TestInvokeAfterMsgAcknowledgedWhileDependencyRuns(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		key := ackTestKey()
+		const slowID, dependentID = 1 << 32, 2 << 32
+		frames := newHeldEOFRegistrationFrameConn(
+			ackTestFrame(t, key, slowID, &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}}),
+			ackTestFrame(t, key, dependentID, &tg.InvokeAfterMsgRequest{
+				MsgID: slowID, Query: &tg.HelpGetConfigRequest{},
+			}),
+		)
+		handler := &asyncRPCOrderHandler{
+			started:      make(chan struct{}),
+			cheapStarted: make(chan struct{}),
+			release:      make(chan struct{}),
+		}
+		server := New(exchange.PrivateKey{}, 2, &logoutReadAheadAckStore{key: key}, UnpackInvokeWithAfterMsg(handler, nil), nil)
+		ctx := t.Context()
+		served := make(chan error, 1)
+		go func() { served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil) }()
+		synctest.Wait()
+		time.Sleep(ackDelay)
+		synctest.Wait()
+		select {
+		case <-handler.started:
+		default:
+			t.Error("getSearchCounters did not start")
+		}
+		select {
+		case <-handler.cheapStarted:
+			t.Error("getConfig ran before its dependency completed")
+		default:
+		}
+		if !hasAckMessageID(t, frames.registrationTestFrameConn, key, dependentID) {
+			t.Error("invokeAfterMsg missed the ACK deadline while waiting for getSearchCounters")
+		}
+		close(handler.release)
+		synctest.Wait()
+		select {
+		case <-handler.cheapStarted:
+		default:
+			t.Error("getConfig did not run after its dependency completed")
+		}
+		frames.releaseEOF()
+		if err := <-served; !isClientCloseError(err) {
+			t.Errorf("serve = %v, want EOF", err)
+		}
+	})
+}
+
 func TestFailedSignInReleasesQueuedReceiptsInOrder(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

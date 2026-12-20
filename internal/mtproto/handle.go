@@ -376,14 +376,9 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	} else if completeErr := c.completeSessionCreated(sessionCreatedBarrier, nil); completeErr != nil {
 		return markRequestFailureCause(requestFailureSessionCreated, completeErr)
 	}
-	if requestBindsAuthorization(req.Buf, 0) {
-		if ackAdmission == nil || !ackAdmission.authBinding {
-			c.readAheadAuthBindings.Add(1)
-		}
-		c.currentFrameAuthBinding.Store(true)
+	if c.onFrameAdmitted != nil {
+		c.onFrameAdmitted(requestBindsAuthorization(req.Buf, 0))
 	}
-	c.admitAckBinding(s)
-	c.prefetchPeerFrame()
 	if handler == nil {
 		handler = s.handler
 	}

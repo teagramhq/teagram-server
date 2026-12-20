@@ -1538,7 +1538,6 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	var peerReader *peerFrameReader
 	if monitorPeer {
 		peerReader = &peerFrameReader{server: s, requestCtx: requestCtx, transport: tconn, conn: conn}
-		conn.startPeerRead = peerReader.prefetch
 	}
 	hardCutoffDone := make(chan struct{})
 	stopHardCutoff := context.AfterFunc(requestCtx, func() {
@@ -1693,22 +1692,37 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	var pendingLoginStartSet bool
 	var pendingLoginDeadline time.Time
 	var frameAckAdmission *readAheadAckAdmission
+	var frameAuthHold bool
 	releaseFrameAuthBinding := func(resume bool) {
-		active := conn.currentFrameAuthBinding.Swap(false)
-		if a := frameAckAdmission; a != nil && a.authBinding {
-			active = !a.missingBinding
+		if !frameAuthHold {
+			return
 		}
-		frameAckAdmission = nil
-		if active {
-			conn.readAheadAuthBindings.Add(-1)
-			if resume && peerReader != nil && peerReader.enabled {
-				peerReader.resumeAcks <- struct{}{}
+		frameAuthHold = false
+		conn.readAheadAuthBindings.Add(-1)
+		if resume && peerReader.enabled {
+			peerReader.resumeAcks <- struct{}{}
+		}
+	}
+	if peerReader != nil {
+		conn.onFrameAdmitted = func(bindsAuthorization bool) {
+			if bindsAuthorization && !frameAuthHold {
+				conn.readAheadAuthBindings.Add(1)
+				frameAuthHold = true
 			}
+			conn.admitAckBinding(s)
+			// Prefetch cannot classify frames for a different session.
+			// Once admitted, only actual authorization changes need to
+			// hold later receipts through the handler and binding reread.
+			if !bindsAuthorization {
+				releaseFrameAuthBinding(true)
+			}
+			peerReader.prefetch()
 		}
 	}
 	defer releaseFrameAuthBinding(false)
 	readFrame := func(readDeadline time.Time, idleDeadline bool) error {
 		releaseFrameAuthBinding(true)
+		frameAckAdmission = nil
 		if peerReader == nil {
 			if err := s.readOrDrainWithTimeout(readCtx, tconn, b, readDeadline, s.readTimeout, idleDeadline); err != nil {
 				return err
@@ -1721,6 +1735,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			b.ResetTo(frame.Buf)
 			conn.frameReceivedAt = receivedAt
 			frameAckAdmission = ackAdmission
+			frameAuthHold = ackAdmission != nil && ackAdmission.authBinding && !ackAdmission.missingBinding
 		}
 		return err
 	}
