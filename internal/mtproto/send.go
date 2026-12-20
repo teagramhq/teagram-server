@@ -91,18 +91,19 @@ func classifySendError(classification, err error) error {
 // Conn is a single served MTProto connection: the transport plus the crypto and
 // message-ID state needed to encrypt and send responses on the active session.
 type Conn struct {
-	transport    transport.Conn
-	shutdown     *serverShutdown
-	peerCancels  *peerCancelBudget
-	cipher       crypto.Cipher
-	msgID        mtproto.MessageIDSource
-	clock        clock.Clock
-	writeTimeout time.Duration
-	log          *slog.Logger
-	connectionID string
-	openedAt     time.Time
-	listenerPath ListenerPath
-	registry     atomic.Pointer[SessionRegistry]
+	transport            transport.Conn
+	shutdown             *serverShutdown
+	peerCancels          *peerCancelBudget
+	cipher               crypto.Cipher
+	msgID                mtproto.MessageIDSource
+	clock                clock.Clock
+	writeTimeout         time.Duration
+	log                  *slog.Logger
+	connectionID         string
+	openedAt             time.Time
+	listenerPath         ListenerPath
+	registry             atomic.Pointer[SessionRegistry]
+	accountActivityTouch atomic.Pointer[accountActivityTouchState]
 	// declaredLayer and declaredLayerSet store the most recent invokeWithLayer
 	// value. Updates are serialized with socket writes by writeMu; metrics may
 	// sample these atomics while the serving goroutine handles a request.

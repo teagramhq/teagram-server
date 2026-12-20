@@ -138,6 +138,19 @@ func (r *Request) Temporary() bool {
 	return r != nil && (r.KeyKind == AuthKeyTemporaryUnbound || r.KeyKind == AuthKeyTemporaryBound)
 }
 
+// AuthenticatedAccountID returns the account resolved for a bound key on a
+// server-owned connection. Synthetic dispatcher requests cannot establish this
+// authentication boundary by setting UserID alone.
+func (r *Request) AuthenticatedAccountID() int64 {
+	if r == nil || r.conn == nil || r.UserID <= 0 {
+		return 0
+	}
+	if r.KeyKind != AuthKeyPermanent && r.KeyKind != AuthKeyTemporaryBound {
+		return 0
+	}
+	return r.UserID
+}
+
 // Tailnet reports whether this request arrived through a listener configured
 // for the tailnet path.
 func (r *Request) Tailnet() bool {

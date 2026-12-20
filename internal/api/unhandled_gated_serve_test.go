@@ -21,6 +21,7 @@ import (
 	"github.com/teagramhq/teagram-server/internal/config"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 type unhandledGatedServeKeyStore struct {
@@ -65,6 +66,22 @@ func (c *unhandledGatedServeFrameConn) Close() error {
 	return nil
 }
 
+func unhandledGatedServeStore(t *testing.T, userID int64) *store.Store {
+	t.Helper()
+	ctx := context.Background()
+	s := openStore(t)
+	if userID > 0 {
+		user, err := s.CreateUser(ctx, "+15551234567")
+		if err != nil {
+			t.Fatalf("create activity account: %v", err)
+		}
+		if user.ID != userID {
+			t.Fatalf("activity account ID = %d, want %d", user.ID, userID)
+		}
+	}
+	return s
+}
+
 // TestHelpCountriesListSharedBudgetOnServeConn drives the registered method
 // and the unknown-method fallback through one gotd-backed ServeConn. It catches
 // a budget that is recreated per dispatch and a close verdict that fails to
@@ -88,7 +105,8 @@ func TestHelpCountriesListSharedBudgetOnServeConn(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			handler := api.New(nil, 2, api.DefaultConfig(2, "127.0.0.1", 0), slog.New(slog.DiscardHandler), false, 100<<20, blobs, 2<<30, pgtest.PeerDeriver(), pgtest.PhotoDeriver(), config.RateLimitsConfig{}, config.RegistrationClosed)
+			activityStore := unhandledGatedServeStore(t, state.userID)
+			handler := api.New(activityStore, 2, api.DefaultConfig(2, "127.0.0.1", 0), slog.New(slog.DiscardHandler), false, 100<<20, blobs, 2<<30, pgtest.PeerDeriver(), pgtest.PhotoDeriver(), config.RateLimitsConfig{}, config.RegistrationClosed)
 			server := mtproto.New(exchange.PrivateKey{}, 2, keys, handler, nil)
 
 			base := int64(proto.NewMessageID(time.Now(), proto.MessageFromClient)) &^ 3

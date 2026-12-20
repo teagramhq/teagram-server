@@ -11,6 +11,25 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const accountActivityClock = `-- name: AccountActivityClock :one
+SELECT (extract(EPOCH FROM last_activity_at) * 1000000)::bigint AS last_activity_at,
+       (extract(EPOCH FROM now()) * 1000000)::bigint AS database_now
+FROM users
+WHERE id = $1::bigint
+`
+
+type AccountActivityClockRow struct {
+	LastActivityAt int64
+	DatabaseNow    int64
+}
+
+func (q *Queries) AccountActivityClock(ctx context.Context, userID int64) (AccountActivityClockRow, error) {
+	row := q.db.QueryRow(ctx, accountActivityClock, userID)
+	var i AccountActivityClockRow
+	err := row.Scan(&i.LastActivityAt, &i.DatabaseNow)
+	return i, err
+}
+
 const channelHistoryUsersForViewer = `-- name: ChannelHistoryUsersForViewer :many
 WITH candidate_ids AS MATERIALIZED (
     SELECT candidate.id, candidate.ordinality
@@ -599,6 +618,21 @@ type SetUsernameParams struct {
 
 func (q *Queries) SetUsername(ctx context.Context, arg SetUsernameParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setUsername, arg.ID, arg.Username)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const touchAccountActivity = `-- name: TouchAccountActivity :execrows
+UPDATE users
+SET last_activity_at = now()
+WHERE id = $1::bigint
+  AND last_activity_at < now() - INTERVAL '1 hour'
+`
+
+func (q *Queries) TouchAccountActivity(ctx context.Context, userID int64) (int64, error) {
+	result, err := q.db.Exec(ctx, touchAccountActivity, userID)
 	if err != nil {
 		return 0, err
 	}

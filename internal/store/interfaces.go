@@ -66,6 +66,7 @@ func beginWithOptions(ctx context.Context, db transactionOptionsBeginner, opts p
 type Querier interface {
 	AcceptSecretChat(ctx context.Context, arg db.AcceptSecretChatParams) (db.SecretChat, error)
 	AcknowledgeChatRemovalEventsForState(ctx context.Context, arg db.AcknowledgeChatRemovalEventsForStateParams) ([]int64, error)
+	AccountActivityClock(ctx context.Context, userID int64) (db.AccountActivityClockRow, error)
 	ActionOpenUserStickerSetReports(ctx context.Context, setID int64) (int64, error)
 	ActiveBotPollGeneration(ctx context.Context, userID int64) (db.ActiveBotPollGenerationRow, error)
 	ActiveBotTokenHash(ctx context.Context, userID int64) ([]byte, error)
@@ -730,6 +731,7 @@ type Querier interface {
 	TerminalizeProfileUploadReceiptsForDeletion(ctx context.Context, arg db.TerminalizeProfileUploadReceiptsForDeletionParams) (int64, error)
 	TombstoneChannelMessage(ctx context.Context, arg db.TombstoneChannelMessageParams) (int64, error)
 	TombstoneDeletedChannelPosts(ctx context.Context, arg db.TombstoneDeletedChannelPostsParams) (int64, error)
+	TouchAccountActivity(ctx context.Context, userID int64) (int64, error)
 	TouchAuthKey(ctx context.Context, arg db.TouchAuthKeyParams) error
 	TouchAuthKeyWithIP(ctx context.Context, arg db.TouchAuthKeyWithIPParams) error
 	TouchBoundAuthKey(ctx context.Context, arg db.TouchBoundAuthKeyParams) (int64, error)
