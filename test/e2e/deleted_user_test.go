@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -67,8 +68,11 @@ func testSmokeDeletedUser(t *testing.T) {
 			return err
 		}
 		_, err = api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{Peer: peerUser(a.id, b.ID), Message: "after", RandomID: 20})
+		if err == nil {
+			return errors.New("message to deleted user succeeded")
+		}
 		if !isRPCMessage(err, "PEER_ID_INVALID") {
-			return fmt.Errorf("send to deleted user: %v", err)
+			return fmt.Errorf("send to deleted user: %w", err)
 		}
 		return nil
 	}); err != nil {
@@ -82,8 +86,11 @@ func testSmokeDeletedUser(t *testing.T) {
 				return err
 			}
 			resp, err := signInUsername(ctx, client.API(), handle, hash, "")
-			if _, ok := resp.(*tg.AuthAuthorizationSignUpRequired); !ok || err != nil {
-				return fmt.Errorf("sign in %s: %T, %v", handle, resp, err)
+			if err != nil {
+				return fmt.Errorf("sign in %s: %w", handle, err)
+			}
+			if _, ok := resp.(*tg.AuthAuthorizationSignUpRequired); !ok {
+				return fmt.Errorf("sign in %s: %T", handle, resp)
 			}
 		}
 		return nil
