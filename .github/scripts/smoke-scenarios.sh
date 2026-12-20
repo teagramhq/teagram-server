@@ -55,6 +55,7 @@ SMOKE_SCENARIOS=(
   mtproto-service-messages
   channel-polls
   peer-settings-bar-dismissal
+  deleted-user
   client-request-fixtures
   megagroup-slow-mode
   contacts-search
