@@ -794,7 +794,7 @@ func (s *Store) JoinChannelByInvite(ctx context.Context, hash string, userID int
 	}
 
 	// The channel_state row lock serializes seats in this channel.
-	seats, err := qtx.CountChannelParticipants(ctx, invite.ChannelID)
+	seats, err := qtx.CountChannelSeats(ctx, invite.ChannelID)
 	if err != nil {
 		return Channel{}, ChannelMember{}, fmt.Errorf("count participants: %w", err)
 	}
@@ -979,7 +979,7 @@ func (s *Store) addChannelMembers(
 	if err = lockOwners(ctx, tx, absentTargets...); err != nil {
 		return nil, fmt.Errorf("lock channel cap owners: %w", err)
 	}
-	seats, err := qtx.CountChannelParticipants(ctx, channelID)
+	seats, err := qtx.CountChannelSeats(ctx, channelID)
 	if err != nil {
 		return nil, fmt.Errorf("count participants: %w", err)
 	}
@@ -2614,7 +2614,7 @@ func (s *Store) JoinChannelByUsername(ctx context.Context, channelID, userID int
 	}
 
 	// The channel_state row lock serializes seats in this channel.
-	seats, err := qtx.CountChannelParticipants(ctx, channelID)
+	seats, err := qtx.CountChannelSeats(ctx, channelID)
 	if err != nil {
 		return Channel{}, ChannelMember{}, fmt.Errorf("count participants: %w", err)
 	}

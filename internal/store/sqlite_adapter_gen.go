@@ -3873,6 +3873,28 @@ func (q *sqliteQuerier) CountChannelParticipants(ctx context.Context, channelID 
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) CountChannelSeats(ctx context.Context, channelID int64) (int64, error) {
+	sqliteArg0, err := sqliteConvert[int64](channelID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.CountChannelSeats(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) CountChannelUsernameChanges(ctx context.Context, arg db.CountChannelUsernameChangesParams) (int64, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.CountChannelUsernameChangesParams](arg)
 	if err != nil {

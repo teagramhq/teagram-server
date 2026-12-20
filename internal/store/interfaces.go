@@ -249,6 +249,7 @@ type Querier interface {
 	CountBlockedUsers(ctx context.Context, blockerID int64) (int64, error)
 	CountChannelHistory(ctx context.Context, arg db.CountChannelHistoryParams) (db.CountChannelHistoryRow, error)
 	CountChannelParticipants(ctx context.Context, channelID int64) (int64, error)
+	CountChannelSeats(ctx context.Context, channelID int64) (int64, error)
 	CountChannelUsernameChanges(ctx context.Context, arg db.CountChannelUsernameChangesParams) (int64, error)
 	CountChannelsForUser(ctx context.Context, userID int64) (int64, error)
 	CountContacts(ctx context.Context, ownerID int64) (int64, error)

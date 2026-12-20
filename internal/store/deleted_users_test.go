@@ -233,3 +233,55 @@ func TestDeletedUserChannelMembership(t *testing.T) {
 		t.Errorf("admin rename: %v", err)
 	}
 }
+
+func TestDeletedChannelCreatorFreesOneSeat(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	store.SetChannelCaps(s, 2, 500)
+	creator := mustUser(t, s, "+15551509113")
+	admin := mustUser(t, s, "+15551509114")
+	joiner := mustUser(t, s, "+15551509115")
+	extra := mustUser(t, s, "+15551509116")
+	ch := mustChannel(t, s, creator.ID, "Capacity")
+	if err := s.EditChannelUsername(ctx, ch.ID, creator.ID, "capacitygroup"); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := s.CreateChannelInvite(ctx, ch.ID, creator.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.JoinChannelByInvite(ctx, hash, admin.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetChannelRoleWithRights(ctx, ch.ID, creator.ID, admin.ID, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.JoinChannelByInvite(ctx, hash, joiner.ID); !errors.Is(err, store.ErrChannelFull) {
+		t.Fatalf("join before deletion: %v, want ErrChannelFull", err)
+	}
+
+	tombstoneUser(t, s, creator.ID)
+	if _, _, err := s.JoinChannelByInvite(ctx, hash, joiner.ID); err != nil {
+		t.Fatalf("join in deleted creator's seat: %v", err)
+	}
+	if _, _, err := s.JoinChannelByInvite(ctx, hash, extra.ID); !errors.Is(err, store.ErrChannelFull) {
+		t.Fatalf("join past cap: %v, want ErrChannelFull", err)
+	}
+	if count, err := s.CountChannelParticipants(ctx, ch.ID); err != nil || count != 3 {
+		t.Fatalf("roster count including deleted creator = %d, %v", count, err)
+	}
+	if left, err := s.LeaveChannel(ctx, ch.ID, joiner.ID); err != nil || !left {
+		t.Fatalf("leave after invite: %v, %v", left, err)
+	}
+	if _, _, err := s.JoinChannelByUsername(ctx, ch.ID, joiner.ID); err != nil {
+		t.Fatalf("public join in deleted creator's seat: %v", err)
+	}
+	if left, err := s.LeaveChannel(ctx, ch.ID, joiner.ID); err != nil || !left {
+		t.Fatalf("leave after public join: %v, %v", left, err)
+	}
+	added, err := s.AddChannelMembers(ctx, ch.ID, admin.ID, []int64{joiner.ID, extra.ID})
+	if err != nil || !slices.Equal(added, []int64{joiner.ID}) {
+		t.Fatalf("admin added %v, %v, want only %d", added, err, joiner.ID)
+	}
+}

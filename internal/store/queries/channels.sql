@@ -351,6 +351,16 @@ SELECT EXISTS(SELECT 1 FROM channel_participants WHERE channel_id = $1 AND user_
 -- name: CountChannelParticipants :one
 SELECT count(*) FROM channel_participants WHERE channel_id = $1;
 
+-- A deleted creator retains a roster row but frees a seat just like a
+-- creator who left. Only subtract a creator row that is still present.
+-- name: CountChannelSeats :one
+SELECT (cc.participant_count - CASE WHEN cp.role = 2 AND u.deleted_at IS NOT NULL THEN 1 ELSE 0 END)::bigint AS seats
+FROM channel_participant_counts cc
+JOIN channels c ON c.id = cc.channel_id
+LEFT JOIN channel_participants cp ON cp.channel_id = c.id AND cp.user_id = c.creator_id
+LEFT JOIN users u ON u.id = cp.user_id
+WHERE cc.channel_id = $1;
+
 -- CountChannelsForUser backs the per-account cap. It counts memberships, so a
 -- channel the account was removed from stops counting against it.
 -- name: CountChannelsForUser :one

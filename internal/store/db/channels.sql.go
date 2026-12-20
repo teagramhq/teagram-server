@@ -1388,6 +1388,24 @@ func (q *Queries) CountChannelParticipants(ctx context.Context, channelID int64)
 	return count, err
 }
 
+const countChannelSeats = `-- name: CountChannelSeats :one
+SELECT (cc.participant_count - CASE WHEN cp.role = 2 AND u.deleted_at IS NOT NULL THEN 1 ELSE 0 END)::bigint AS seats
+FROM channel_participant_counts cc
+JOIN channels c ON c.id = cc.channel_id
+LEFT JOIN channel_participants cp ON cp.channel_id = c.id AND cp.user_id = c.creator_id
+LEFT JOIN users u ON u.id = cp.user_id
+WHERE cc.channel_id = $1
+`
+
+// A deleted creator retains a roster row but frees a seat just like a
+// creator who left. Only subtract a creator row that is still present.
+func (q *Queries) CountChannelSeats(ctx context.Context, channelID int64) (int64, error) {
+	row := q.db.QueryRow(ctx, countChannelSeats, channelID)
+	var seats int64
+	err := row.Scan(&seats)
+	return seats, err
+}
+
 const countChannelsForUser = `-- name: CountChannelsForUser :one
 SELECT count(*) FROM channel_participants WHERE user_id = $1
 `
