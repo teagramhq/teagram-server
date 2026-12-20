@@ -2062,6 +2062,7 @@ func TestGetDifferenceQtsGapFilling(t *testing.T) {
 	// Pre-send qts for bob is 0; alice sends one message.
 	preSendQts := 0
 	_, _, err = s.SendEncryptedMessage(ctx, store.EncryptedSend{
+		SenderID:    alice.ID,
 		RecipientID: bob.ID,
 		ChatID:      chat.ID,
 		RandomID:    42,
@@ -2153,6 +2154,7 @@ func TestGetDifferenceQtsGapFilling(t *testing.T) {
 	const overCap = 501
 	for i := range overCap {
 		_, _, err = s.SendEncryptedMessage(ctx, store.EncryptedSend{
+			SenderID:    carol.ID,
 			RecipientID: dave.ID,
 			ChatID:      chat2.ID,
 			RandomID:    int64(1000 + i),
@@ -2218,6 +2220,7 @@ func TestDialogPinRefreshSurvivesDifferenceUpdateCap(t *testing.T) {
 	}
 	for i := range 501 {
 		if _, _, err := s.SendEncryptedMessage(ctx, store.EncryptedSend{
+			SenderID:    initiator.ID,
 			RecipientID: owner.ID,
 			ChatID:      secretChat.ID,
 			RandomID:    int64(991200 + i),
