@@ -252,6 +252,9 @@ func (h *authenticatedActivityHandler) OnMessage(c *mtproto.Conn, req *mtproto.R
 			return h.store.TouchAccountActivity(req.Ctx, userID)
 		})
 		if err != nil {
+			if contextErr := req.Ctx.Err(); contextErr != nil {
+				return contextErr
+			}
 			h.log.Error("record authenticated account activity", "user_id", userID, "err", err)
 			return errInternal
 		}

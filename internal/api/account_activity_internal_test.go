@@ -18,6 +18,45 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
+func TestAuthenticatedActivityCanceledRequestReturnsContextErrorWithoutLogging(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	key := make([]byte, 32)
+	key[0] = 42
+	s, err := store.Open(context.Background(), "sqlite:"+filepath.Join(t.TempDir(), "canceled-activity.db"), key, store.WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	logs := &accountActivityLogCapture{}
+	nextCalled := false
+	h := &authenticatedActivityHandler{
+		next: mtproto.HandlerFunc(func(*mtproto.Conn, *mtproto.Request) error {
+			nextCalled = true
+			return nil
+		}),
+		store: s,
+		log:   slog.New(logs),
+	}
+	req := &mtproto.Request{Ctx: ctx, UserID: 7, KeyKind: mtproto.AuthKeyPermanent}
+	mtproto.MarkRequestTailnetForTesting(req)
+
+	if err := h.OnMessage(&mtproto.Conn{}, req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled activity request error = %v, want context.Canceled", err)
+	}
+	if nextCalled {
+		t.Fatal("dispatched RPC after request context was canceled")
+	}
+	if logs.called {
+		t.Fatalf("canceled activity request logged an error: %q", logs.record.Message)
+	}
+}
+
 func TestAuthenticatedActivityStoreFailureReturnsInternalRPCError(t *testing.T) {
 	ctx := context.Background()
 	key := make([]byte, 32)
