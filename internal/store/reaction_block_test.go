@@ -37,7 +37,6 @@ func mustUnblock(t *testing.T, s *store.Store, blockerID, blockedID int64) {
 // split except that the blocker may always clear, and unblocking delivers only
 // later reactions.
 func TestDirectReactionsFromBlockedReactor(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

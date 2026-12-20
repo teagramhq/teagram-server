@@ -771,6 +771,8 @@ var sqliteCustomQueryBodies = map[string]string{
 }
 
 var sqliteGeneratedHelperNames = map[string]string{
+	"UnbindAuthKeyForLogout":              "logoutBinding",
+	"UnbindOtherAuthKeysForOwner":         "otherOwnerBindings",
 	"ConfirmErasureFlushPosition":         "InsertErasureFlushConfirmation",
 	"ExtendMessageDeleteReceiptRetention": "PreviewMessageDeleteReceiptRetention",
 }

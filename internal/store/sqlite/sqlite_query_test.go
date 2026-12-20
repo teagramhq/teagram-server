@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -215,6 +216,44 @@ func TestSQLiteBlockedStickerQueryAcceptsByteArrayParameters(t *testing.T) {
 	}
 	if got {
 		t.Fatal("blocked-content query matched an absent SHA-256")
+	}
+}
+
+func TestFileForDownloadBoundsEmojiLookupsByScopeAndFile(t *testing.T) {
+	t.Parallel()
+	db := openStickerQueryTestDB(t)
+	query, err := os.ReadFile("queries/FileForDownload.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+string(query), 1, 2, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	var lookups []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(detail, "_sqlite_custom_emoji_message_references_lookup_idx") {
+			lookups = append(lookups, detail)
+			if !strings.Contains(detail, "entity_type=? AND scope_id=? AND file_id=?") {
+				t.Errorf("unbounded emoji reference lookup: %s", detail)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(lookups) < 2 {
+		t.Fatalf("expected private and channel reference lookups, got %v", lookups)
 	}
 }
 

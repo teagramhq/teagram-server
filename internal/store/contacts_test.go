@@ -15,7 +15,6 @@ import (
 )
 
 func TestContactsAreDirectedIdempotentAndMutual(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -81,7 +80,6 @@ func TestContactsAreDirectedIdempotentAndMutual(t *testing.T) {
 }
 
 func TestConcurrentReciprocalContactAddsConverge(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -124,7 +122,6 @@ func TestConcurrentReciprocalContactAddsConverge(t *testing.T) {
 }
 
 func TestRemovingContactLeavesOtherRelationshipsUnchanged(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -196,7 +193,6 @@ func TestRemovingContactLeavesOtherRelationshipsUnchanged(t *testing.T) {
 }
 
 func TestContactsRejectSelfAndMissingUsers(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -222,7 +218,7 @@ func TestContactsRejectSelfAndMissingUsers(t *testing.T) {
 }
 
 func TestConcurrentContactAddsRespectOwnerCap(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks")
+	pgtest.SkipSQLite(t, "seeds contact limits with PostgreSQL generate_series and a writable CTE")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)

@@ -80,6 +80,77 @@ func (q *Queries) InsertSavedGIF(ctx context.Context, arg InsertSavedGIFParams) 
 	return result.RowsAffected()
 }
 
+const savedGIFs = `-- name: SavedGIFs :many
+SELECT f.* FROM saved_gifs sg
+JOIN files f ON f.id = sg.file_id
+WHERE sg.owner_id = ?1
+  AND f.stored = true
+  AND f.media_kind = 'document'
+  AND sqlite_text_array_contains(f.subtype_rights, 'send_gifs')
+  AND f.mime_type IN ('video/mp4', 'image/gif')
+  AND (
+      EXISTS (
+          SELECT 1 FROM messages m
+          WHERE m.owner_id = ?1 AND m.file_id <> 0 AND m.file_id = f.id AND m.deleted = 0
+            AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+      )
+      OR EXISTS (
+          SELECT 1 FROM channel_messages cm
+          JOIN channel_participants cp
+            ON cp.channel_id = cm.channel_id AND cp.user_id = ?1
+          WHERE cm.file_id = f.id
+            AND cm.deleted = 0
+            AND cm.local_id > cp.available_min_id
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+            AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+      )
+  )
+ORDER BY sg.saved_at DESC, sg.file_id DESC
+LIMIT ?2;
+`
+
+type SavedGIFsParams struct {
+	OwnerID int64
+	Limit   int32
+}
+
+// SavedGIFs repeats the FileForDownload entitlement predicate at read time.
+// Expired, deleted, banned, departed, and history-floored source messages stop
+// appearing without granting any extra upload.getFile access.
+func (q *Queries) SavedGIFs(ctx context.Context, arg SavedGIFsParams) ([]File, error) {
+	rows, err := q.db.QueryContext(ctx, savedGIFs, arg.OwnerID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []File
+	for rows.Next() {
+		var i File
+		if err := rows.Scan(
+			&i.ID,
+			&i.UploaderID,
+			&i.AccessHash,
+			&i.Size,
+			&i.MimeType,
+			&i.FileName,
+			&i.Stored,
+			&i.Date,
+			&i.SubtypeRights,
+			&i.MediaKind,
+			&i.Width,
+			&i.Height,
+			&i.ContentSha256,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const trimSavedGIFs = `-- name: TrimSavedGIFs :execrows
 DELETE FROM saved_gifs WHERE saved_gifs.owner_id = ?1 AND saved_gifs.file_id NOT IN (
     SELECT retained.file_id FROM saved_gifs AS retained
