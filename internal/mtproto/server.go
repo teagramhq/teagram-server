@@ -2001,12 +2001,6 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		}
 		conn.setKeyWithIdentity(resolved)
 		conn.observeAuthorizationOwner(userID)
-		// Stop delivering updates under the old identity before dispatching a
-		// frame whose key now resolves to a different user (including no user).
-		// A signed-in identity is admitted again after this frame's MAC verifies.
-		if registeredUser != userID {
-			unbind()
-		}
 		// A pending auth key can arrive on any replica after a reconnect. Charge
 		// this socket against the shared pending-login cap and arm its
 		// database-started lease before dispatching the first request.
@@ -2057,10 +2051,9 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			if needsUnboundHold && !hold.charge(authorizationKeyID, userID) {
 				return errUnboundKeyCap
 			}
-			if userID == 0 {
-				return nil
-			}
-
+			// setKeyWithIdentity already stopped pushes for a changed owner.
+			// Only a verified frame can move the registration or drop it
+			// entirely when the key is now unbound.
 			failureStage = "read_registration_auth_key"
 			registered, err := rebind(userID, AuthKeyIDInt64(authorizationKeyID), func() error {
 				return admitRegistration(userID, AuthKeyIDInt64(authorizationKeyID))

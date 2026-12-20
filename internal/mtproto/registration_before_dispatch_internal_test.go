@@ -21,6 +21,8 @@ import (
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
+
+	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 type delayedRegistrationKeyStore struct {
@@ -1143,6 +1145,101 @@ func TestPushFromSameUserSnapshotReturnsWhenKeyRevalidationIsRefused(t *testing.
 	}
 	if got := conn.sentCount(); got != writesBeforePush {
 		t.Errorf("writes during refused revalidation = %d, want unchanged at %d", got, writesBeforePush)
+	}
+}
+
+// The pending-login lease survives sign-in. Its release lets the test inspect
+// the rejected frame's effects just before the serve loop removes the socket.
+type registrationSwitchStore struct {
+	first, second crypto.AuthKey
+	signedIn      bool
+	secondReads   int
+	onRelease     func()
+}
+
+func (*registrationSwitchStore) Save(context.Context, crypto.AuthKey) error { return nil }
+func (*registrationSwitchStore) Touch(context.Context, [8]byte) error       { return nil }
+
+func (s *registrationSwitchStore) Get(_ context.Context, id [8]byte, _ time.Duration) (crypto.AuthKey, int64, bool, PendingLogin, bool, error) {
+	switch id {
+	case s.first.ID:
+		if !s.signedIn {
+			pending := PendingLogin{UserID: 7, StartedAt: time.Now(), Remaining: time.Minute}
+			return s.first, 0, false, pending, true, nil
+		}
+		return s.first, 7, false, PendingLogin{}, true, nil
+	case s.second.ID:
+		s.secondReads++
+		return s.second, 8, false, PendingLogin{}, true, nil
+	default:
+		return crypto.AuthKey{}, 0, false, PendingLogin{}, false, nil
+	}
+}
+
+func (*registrationSwitchStore) TryAcquireLimitLease(context.Context, int64, string, int, time.Duration) (*store.LimitLease, *store.RateLimitResult, error) {
+	return &store.LimitLease{}, nil, nil
+}
+
+func (*registrationSwitchStore) RenewLimitLease(context.Context, *store.LimitLease, time.Duration) error {
+	return nil
+}
+
+func (s *registrationSwitchStore) ReleaseLimitLease(context.Context, *store.LimitLease) error {
+	s.onRelease()
+	return nil
+}
+
+func TestWrongMACPreservesRegisteredSocketUntilTeardown(t *testing.T) {
+	t.Parallel()
+
+	keys := &registrationSwitchStore{first: authorizationRebindTestKey(), second: switchTestKey(0x40)}
+	var socket *Conn
+	server := New(exchange.PrivateKey{}, 2, keys, HandlerFunc(func(c *Conn, req *Request) error {
+		if keys.signedIn {
+			t.Error("rejected frame reached the handler")
+		}
+		socket = c
+		keys.signedIn = true
+		c.RecordAuthorizationBinding(7)
+		return c.SendResult(req, &tg.BoolTrue{})
+	}), nil)
+	recorder := &statusRecorder{}
+	server.OnStatusChange(recorder.record)
+	checked := false
+	keys.onRelease = func() {
+		checked = true
+		if got := server.Registry().Conns(7); len(got) != 1 || got[0] != socket {
+			t.Errorf("user 7 has %d sockets, want the original socket", len(got))
+		}
+		if server.Registry().TotalConns() != 1 || len(server.Registry().Conns(8)) != 0 {
+			t.Errorf("registered users = %v, want only user 7", server.Registry().Users())
+		}
+		if got := recorder.snapshot(); !slices.Equal(got, []bool{true}) {
+			t.Errorf("presence before teardown = %v, want only online", got)
+		}
+		if got := registrationWatchCount(server); got != 0 || keys.secondReads != 1 {
+			t.Errorf("registration watches = %d, second key reads = %d, want no watch and only the frame lookup", got, keys.secondReads)
+		}
+	}
+	signIn := authorizationFrame(t, keys.first, 42, 1<<32, &tg.AuthCheckPasswordRequest{Password: &tg.InputCheckPasswordEmpty{}})
+	registered := authorizationFrame(t, keys.first, 42, 2<<32, &mt.PingRequest{PingID: 1})
+	rejected := authorizationFrame(t, keys.second, 42, 3<<32, &tg.HelpGetConfigRequest{})
+	rejected[len(rejected)-1] ^= 1
+	wire := newRegistrationTestFrameConn(signIn, registered, rejected)
+	wire.before = func(served int) {
+		if served == 2 && !slices.Equal(server.Registry().Conns(7), []*Conn{socket}) {
+			t.Error("original socket was not registered before the rejected frame")
+		}
+	}
+	err := server.serveConn(t.Context(), wire, netip.MustParseAddr("203.0.113.7"), nil)
+	if err == nil || classifyRequestFailure(nil, err) != requestFailureDecrypt {
+		t.Fatalf("serveConn = %v, want decryption failure", err)
+	}
+	if !checked {
+		t.Fatal("lease release did not observe the registration before teardown")
+	}
+	if got := recorder.snapshot(); !slices.Equal(got, []bool{true, false}) || server.Registry().TotalConns() != 0 {
+		t.Errorf("presence after teardown = %v, want online then offline and no registered sockets", got)
 	}
 }
 
