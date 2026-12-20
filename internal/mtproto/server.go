@@ -1693,25 +1693,19 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	var pendingLoginStartSet bool
 	var pendingLoginDeadline time.Time
 	var frameAckAdmission *readAheadAckAdmission
-	var frameAuthResolution readAheadAuthKeyResolution
 	releaseFrameAuthBinding := func() {
-		admission := frameAckAdmission
-		conn.finishReadAheadAckAdmission(admission, false)
-		if conn.currentFrameAuthBinding.Swap(false) {
-			if admission != nil && admission.authBinding {
-				conn.releaseReadAheadAuthBinding(admission)
-			} else {
-				conn.readAheadAuthBindings.Add(-1)
-			}
-			return
+		active := conn.currentFrameAuthBinding.Swap(false)
+		if a := frameAckAdmission; a != nil && a.authBinding {
+			active = !a.missingBinding
 		}
-		conn.releaseReadAheadAuthBinding(admission)
+		if active {
+			conn.readAheadAuthBindings.Add(-1)
+		}
 	}
 	defer releaseFrameAuthBinding()
 	readFrame := func(readDeadline time.Time, idleDeadline bool) error {
 		releaseFrameAuthBinding()
 		frameAckAdmission = nil
-		frameAuthResolution = readAheadAuthKeyResolution{}
 		if peerReader == nil {
 			if err := s.readOrDrainWithTimeout(readCtx, tconn, b, readDeadline, s.readTimeout, idleDeadline); err != nil {
 				return err
@@ -1724,9 +1718,6 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			b.ResetTo(frame.Buf)
 			conn.frameReceivedAt = receivedAt
 			frameAckAdmission = ackAdmission
-			if ackAdmission != nil {
-				frameAuthResolution = ackAdmission.resolution
-			}
 		}
 		return err
 	}
@@ -1934,16 +1925,18 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		}
 
 		failureStage = "auth_key_lookup"
-		var resolved AuthKeyResolution
-		var ok bool
-		var err error
-		if frameAuthResolution.ready {
-			resolved, ok, err = frameAuthResolution.resolved, frameAuthResolution.found, frameAuthResolution.err
-		} else {
-			resolved, ok, err = resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)
-		}
+		receipt := conn.claimReadAhead(frameAckAdmission)
+		resolved, ok, err := resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)
 		if err != nil {
 			return errors.Join(errAuthKeyLookupFailure, errors.Join(errors.New("get auth key"), err))
+		}
+		if receipt != nil && (!ok || !receipt.matches(resolved) || receipt != conn.ackBinding.Load()) {
+			return nil
+		}
+		if ok && frameAckAdmission != nil && frameAckAdmission.missingBinding {
+			// Its hold was released at prefetch. Never revive that rejected
+			// operation after later frames have become eligible for receipts.
+			continue
 		}
 		if !ok {
 			activeTemporaryKey := conn.temporaryKey.Load() && conn.CipherAuthKeyID() == AuthKeyIDInt64(authKeyID)

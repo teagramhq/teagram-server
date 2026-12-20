@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -62,7 +63,7 @@ func ackTestFrame(t *testing.T, key tdcrypto.AuthKey, msgID int64, body bin.Enco
 // so enqueue cannot win the race, for both standalone and container messages.
 func TestReadAheadAcksDropStaleBinding(t *testing.T) {
 	for _, container := range []bool{false, true} {
-		for _, change := range []string{"session", "key", "unchanged"} {
+		for _, change := range []string{"session", "key", "pending authorization", "unchanged"} {
 			t.Run(fmt.Sprintf("container=%t/%s", container, change), func(t *testing.T) {
 				t.Parallel()
 				key := ackTestKey()
@@ -70,6 +71,16 @@ func TestReadAheadAcksDropStaleBinding(t *testing.T) {
 				c := newConn(server, tdcrypto.NewServerCipher(tdcrypto.DefaultRand()), proto.NewMessageIDGen(clock.System.Now), clock.System, time.Second, slog.Default())
 				c.setKey(key)
 				c.setSession(42)
+				store := NewMemoryAuthKeyStore()
+				if err := store.Save(t.Context(), key); err != nil {
+					t.Fatal(err)
+				}
+				if change == "pending authorization" {
+					// The reader received a bind during registration, before
+					// it could verify the frame against an admitted session.
+					c.queueReadAheadAcks(ackTestFrame(t, key, 100, &tg.AuthBindTempAuthKeyRequest{}))
+				}
+				c.admitAckBinding(New(exchange.PrivateKey{}, 2, store, nil, nil))
 				t.Cleanup(func() {
 					c.stopAcks()
 					c.writeMu.Lock()
@@ -95,7 +106,7 @@ func TestReadAheadAcksDropStaleBinding(t *testing.T) {
 				}
 				frame := ackTestFrame(t, key, staleID, body)
 				c.writeMu.Lock()
-				admission := c.queueReadAheadAcks(frame)
+				c.queueReadAheadAcks(frame)
 				// Reproduce the binding update and queue reset performed under
 				// writeMu by setSession/setKey, before deferred enqueue can run.
 				switch change {
@@ -109,7 +120,6 @@ func TestReadAheadAcksDropStaleBinding(t *testing.T) {
 				}
 				c.pendingAcks = nil
 				c.writeMu.Unlock()
-				c.finishReadAheadAckAdmission(admission, true)
 				c.queueAcks(freshID)
 
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -258,7 +268,7 @@ type signInRegistrationAckStore struct {
 	key              tdcrypto.AuthKey
 	permanent        tdcrypto.AuthKey
 	bound            atomic.Bool
-	lookups          atomic.Int32
+	server           *Server
 	registrationRead chan struct{}
 	releaseRead      chan struct{}
 	releaseOnce      sync.Once
@@ -274,11 +284,10 @@ func (s *signInRegistrationAckStore) Resolve(_ context.Context, id [8]byte, _ ti
 	if id != s.key.ID {
 		return AuthKeyResolution{}, false, nil
 	}
-	lookup := s.lookups.Add(1)
 	if !s.bound.Load() {
 		return NewPermanentAuthKeyResolution(s.key, 0, false, PendingLogin{}), true, nil
 	}
-	if lookup == 5 {
+	if registrationWatchCount(s.server) != 0 {
 		close(s.registrationRead)
 		<-s.releaseRead
 	}
@@ -316,6 +325,7 @@ func TestReadAheadAckWaitsForPostSignInRegistration(t *testing.T) {
 		}
 		return c.SendResult(req, &tg.BoolTrue{})
 	})), nil)
+	store.server = server
 	if err := server.Registry().setMaxUserConns(1); err != nil {
 		t.Fatalf("set user connection cap: %v", err)
 	}
@@ -374,6 +384,7 @@ func hasAckMessageID(t *testing.T, conn *registrationTestFrameConn, key tdcrypto
 }
 
 type logoutReadAheadAckStore struct {
+	user    atomic.Int64
 	key     tdcrypto.AuthKey
 	revoked atomic.Bool
 }
@@ -384,7 +395,7 @@ func (s *logoutReadAheadAckStore) Get(_ context.Context, id [8]byte, _ time.Dura
 	if id != s.key.ID || s.revoked.Load() {
 		return tdcrypto.AuthKey{}, 0, false, PendingLogin{}, false, nil
 	}
-	return s.key, 7, false, PendingLogin{}, true, nil
+	return s.key, s.user.Load(), false, PendingLogin{}, true, nil
 }
 
 func (s *logoutReadAheadAckStore) Touch(context.Context, [8]byte) error { return nil }
@@ -409,6 +420,7 @@ func TestReadAheadAckWaitsAcrossLogout(t *testing.T) {
 
 	key := ackTestKey()
 	store := &logoutReadAheadAckStore{key: key}
+	store.user.Store(7)
 	firstID, logoutID, queuedID := int64(1<<32), int64(2<<32), int64(3<<32)
 	frames := &thirdFrameReadConn{
 		heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
@@ -477,6 +489,126 @@ func TestReadAheadAckWaitsAcrossLogout(t *testing.T) {
 	}
 	if hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) {
 		t.Fatalf("post-logout frame %d was acknowledged after its key was revoked", queuedID)
+	}
+}
+
+func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
+	const (
+		unchanged = iota
+		revokeBeforeFlush
+		revokeAfterFlush
+		rebindAfterFlush
+	)
+	for _, tt := range []struct {
+		name   string
+		user   int64
+		change int
+	}{
+		{name: "revoked before flush", user: 7, change: revokeBeforeFlush},
+		{name: "revoked after receipt", user: 7, change: revokeAfterFlush},
+		{name: "reassigned after receipt", user: 7, change: rebindAfterFlush},
+		{name: "signed in", user: 7},
+		{name: "unbound"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				store := &logoutReadAheadAckStore{key: key}
+				store.user.Store(tt.user)
+				const slowID, queuedID, revokeID = 1 << 32, 2 << 32, 3 << 32
+				frames := newHeldEOFRegistrationFrameConn(
+					ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
+					ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{}),
+				)
+				release := make(chan struct{})
+				var handled []int64
+				server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+					if req.MsgID == revokeID {
+						// No eviction notification reaches the blocked connection.
+						if tt.change == rebindAfterFlush {
+							store.user.Store(8)
+						} else {
+							store.revoked.Store(true)
+						}
+					} else {
+						handled = append(handled, req.MsgID)
+						if req.MsgID == slowID {
+							<-release
+						}
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), nil)
+				ctx := t.Context()
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil)
+				}()
+				// Drain all runnable work, including read-ahead, before advancing the ACK timer.
+				synctest.Wait()
+				wantRegistered := 0
+				if tt.user != 0 {
+					wantRegistered = 1
+				}
+				if frames.i != 2 || !slices.Equal(handled, []int64{slowID}) || server.Registry().TotalConns() != wantRegistered {
+					t.Errorf("before flush: read %d frames, handled %v, registered %d", frames.i, handled, server.Registry().TotalConns())
+				}
+				change := func() {
+					other := newRegistrationTestFrameConn(authorizationFrame(t, key, 43, revokeID, &tg.AuthLogOutRequest{}))
+					if err := server.serveConn(ctx, other, netip.Addr{}, nil); !errors.Is(err, io.EOF) {
+						t.Errorf("second connection: %v", err)
+					}
+				}
+				if tt.change == revokeBeforeFlush {
+					change()
+				}
+				time.Sleep(ackDelay)
+				synctest.Wait()
+				if !hasAckMessageID(t, frames.registrationTestFrameConn, key, slowID) {
+					t.Error("missing ACK for the running request")
+				}
+				wantReceipt := tt.change != revokeBeforeFlush
+				if got := hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID); got != wantReceipt {
+					t.Errorf("queued receipt at deadline = %v, want %v", got, wantReceipt)
+				}
+				if tt.change == revokeAfterFlush || tt.change == rebindAfterFlush {
+					change()
+				}
+				close(release)
+				synctest.Wait()
+				refused := tt.change != unchanged
+				if refused && !frames.closed.Load() {
+					t.Error("refused socket stayed open")
+				}
+				frames.releaseEOF()
+				err := <-served
+				if !frames.closed.Load() || server.Registry().TotalConns() != 0 {
+					t.Error("socket was not closed and removed")
+				}
+				if !refused {
+					if !isClientCloseError(err) || !slices.Equal(handled, []int64{slowID, queuedID}) {
+						t.Errorf("handled %v, serve = %v, want both requests once in order and EOF", handled, err)
+					}
+					return
+				}
+				if err != nil || !slices.Equal(handled, []int64{slowID}) {
+					t.Errorf("handled %v, serve = %v, want only first request and clean close", handled, err)
+				}
+				for _, body := range frames.sentBodies(t, key) {
+					var result proto.Result
+					var created mt.NewSessionCreated
+					if result.Decode(&bin.Buffer{Buf: body}) == nil && result.RequestMessageID == queuedID {
+						t.Error("sent RPC result for refused request")
+					}
+					if created.Decode(&bin.Buffer{Buf: body}) == nil && created.FirstMsgID == queuedID {
+						t.Error("created session for refused request")
+					}
+				}
+				if tt.change == revokeBeforeFlush && hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) {
+					t.Error("revoked request appeared in a wire ACK")
+				}
+			})
+		})
 	}
 }
 

@@ -286,13 +286,6 @@ func (s *Server) admitRPC(ctx context.Context) (*rpcAdmission, bool) {
 // before auth.signIn can mark the connection pending, and to admit a signed-in
 // socket before its request is executed or answered.
 func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID int64, provisional bool, clientAddr netip.Addr, slot *preAuthSlot, ackAdmission *readAheadAckAdmission, handler Handler, beforeDispatch func() error) error {
-	ackAdmissionResolved := false
-	defer func() {
-		if !ackAdmissionResolved {
-			c.finishReadAheadAckAdmission(ackAdmission, false)
-		}
-	}()
-
 	m := &crypto.EncryptedMessage{}
 	if err := m.DecodeWithoutCopy(b); err != nil {
 		return markRequestFailureCause(requestFailureDecode, fmt.Errorf("decode encrypted message: %w", err))
@@ -302,7 +295,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	if err != nil {
 		return markRequestFailureCause(requestFailureDecrypt, fmt.Errorf("decrypt message: %w", err))
 	}
-	if ackAdmission != nil && ackAdmission.messageID != msg.MessageID {
+	if ackAdmission != nil && ackAdmission.binding != nil && ackAdmission.messageID != msg.MessageID {
 		return errors.New("read-ahead acknowledgement frame mismatch")
 	}
 	if err := c.concurrentRPCs.failure(); err != nil {
@@ -335,8 +328,6 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 			return markRequestFailureCause(requestFailureBeforeDispatch, err)
 		}
 	}
-	c.finishReadAheadAckAdmission(ackAdmission, true)
-	ackAdmissionResolved = true
 
 	sessionCreatedErr := s.registry.sendSessionCreatedOnce(ctx, c.authKey.ID, msg.SessionID, s.clock.Now, func() error {
 		firstMsgID := firstClientMsgID(s.log, msg.MessageID, msg.Data())
@@ -391,6 +382,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		}
 		c.currentFrameAuthBinding.Store(true)
 	}
+	c.admitAckBinding(s)
 	c.prefetchPeerFrame()
 	if handler == nil {
 		handler = s.handler

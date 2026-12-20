@@ -881,6 +881,7 @@ func (c *Conn) setOwnerLocked(userID int64) {
 	}
 	previous := c.owner
 	c.owner = userID
+	c.ackBinding.Store(nil)
 	c.recoveryBinding.Store(&recoveryBinding{Owner: userID, AuthKeyID: c.authKeyID.Load(), Session: c.sessionID})
 	c.lastPushedPts.Store(0)
 	c.pendingRPCOwner = 0
@@ -960,7 +961,9 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 		expiresAt = resolution.expiresAt.UnixNano()
 	}
 	c.temporaryExpiresAt.Store(expiresAt)
-	c.ackBinding.Store(&readAheadAckBinding{key: key, session: c.sessionID})
+	if b := c.ackBinding.Load(); b != nil && !b.matches(resolution) {
+		c.ackBinding.Store(nil)
+	}
 	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: authorizationID, Session: c.sessionID})
 	if c.owner != 0 && (c.owner != resolution.userID || authChanged) {
 		c.setOwnerLocked(0)
@@ -1010,9 +1013,9 @@ func (c *Conn) setSessionForDispatch(id int64) *sessionCreatedBarrier {
 func (c *Conn) setSessionLocked(id int64) {
 	changed := c.sessionID != id
 	c.sessionID = id
-	c.ackBinding.Store(&readAheadAckBinding{key: c.authKey, session: id})
 	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: c.authKeyID.Load(), Session: id})
 	if changed {
+		c.ackBinding.Store(nil)
 		c.resetDialogFilterRecoveryLocked(c.owner, id)
 		c.resetRPCOutcomesLocked()
 		c.pendingAcks = nil

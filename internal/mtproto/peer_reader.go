@@ -69,36 +69,28 @@ func (r *peerFrameReader) run() {
 			result := make(chan peerFrameResult, 1)
 			receiving = result
 			requested = false
+			readAhead := enabled
 			go func() {
 				frame := new(bin.Buffer)
 				err := r.transport.Recv(context.Background(), frame)
 				receivedAt := time.Now()
 				var ackAdmission *readAheadAckAdmission
-				if err == nil {
+				if err == nil && readAhead {
 					ackAdmission = r.conn.queueReadAheadAcks(frame.Buf)
-					if ackAdmission != nil && (ackAdmission.hasAcks || ackAdmission.authBinding) &&
-						(ackAdmission.authBinding || r.conn.readAheadAuthBindings.Load() == 0) {
+					if ackAdmission != nil && ackAdmission.authBinding && ackAdmission.binding != nil {
+						// Only a definite miss can reject a bind early and unblock
+						// later receipts. A hit never authorizes dispatch.
 						ctx := r.requestCtx
 						if ctx == nil {
 							ctx = context.Background()
 						}
-						resolved, found, resolveErr := resolveAuthKey(ctx, r.server.keys, ackAdmission.authKeyID, r.server.pendingLoginLifetime)
-						if ackAdmission.authBinding {
-							if resolveErr == nil && !found {
-								ackAdmission.resolution = readAheadAuthKeyResolution{ready: true}
-								r.conn.finishReadAheadAckAdmission(ackAdmission, false)
-								r.conn.releaseReadAheadAuthBinding(ackAdmission)
-							}
-						} else {
-							ackAdmission.resolution = readAheadAuthKeyResolution{
-								resolved: resolved, found: found, err: resolveErr, ready: true,
-							}
-							if resolveErr == nil && found && r.conn.readAheadRegistrationMatches(resolved) {
-								r.conn.finishReadAheadAckAdmission(ackAdmission, true)
-							}
+						_, found, err := resolveAuthKey(ctx, r.server.keys, ackAdmission.binding.key.ID, r.server.pendingLoginLifetime)
+						if err == nil && !found {
+							ackAdmission.missingBinding = true
+							r.conn.readAheadAuthBindings.Add(-1)
 						}
 					}
-				} else {
+				} else if err != nil {
 					r.conn.observePeerDisconnect()
 					if r.conn.closeSource.Load() == closeSourcePeer {
 						if closeErr := r.conn.closeUnderlying(); closeErr != nil && !isDisconnect(closeErr) {
@@ -206,6 +198,9 @@ func (c peerQueueConn) Recv(ctx context.Context, b *bin.Buffer) error {
 	}
 	select {
 	case result := <-r.frames:
+		if a := result.ackAdmission; a != nil && a.authBinding && !a.missingBinding {
+			r.conn.readAheadAuthBindings.Add(-1)
+		}
 		b.ResetTo(result.frame.Buf)
 		return result.err
 	case <-ctx.Done():
