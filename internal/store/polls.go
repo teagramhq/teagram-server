@@ -11,6 +11,7 @@ import (
 	"math"
 	"math/big"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -619,22 +620,8 @@ func (s *Store) CastPollVoteWithUpdates(ctx context.Context, viewerID int64, ref
 		}
 	}
 
-	active := map[int64]bool{viewerID: true}
-	if ref.PeerType == PeerTypeChat {
-		active, err = chatMembers(ctx, qtx, ref.PeerID)
-		if err != nil {
-			return Poll{}, nil, false, err
-		}
-	} else if ref.PeerType == PeerTypeUser && ref.PeerID != viewerID {
-		for _, messageCopy := range copies {
-			active[messageCopy.OwnerID] = true
-		}
-	}
 	ownerPts := make(map[int64]int)
 	for _, messageCopy := range copies {
-		if messageCopy.Deleted || !active[messageCopy.OwnerID] {
-			continue
-		}
 		pts, bumpErr := bumpPtsOnly(ctx, qtx, messageCopy.OwnerID)
 		if bumpErr != nil {
 			return Poll{}, nil, false, fmt.Errorf("bump poll vote pts for %d: %w", messageCopy.OwnerID, bumpErr)
@@ -877,30 +864,14 @@ func (s *Store) ClosePollWithUpdates(ctx context.Context, callerID int64, ref Po
 		}
 		changed = n == 1
 		if changed {
-			active := map[int64]bool{callerID: true}
-			if ref.PeerType == PeerTypeChat {
-				active, err = chatMembers(ctx, qtx, ref.PeerID)
-				if err != nil {
-					return false, nil, err
-				}
-			} else if ref.PeerType == PeerTypeUser && ref.PeerID != callerID {
-				for _, messageCopy := range copies {
-					active[messageCopy.OwnerID] = true
-				}
-			}
 			postingRefs := make([]messageCopyRef, 0, len(copies))
 			for _, messageCopy := range copies {
-				if !messageCopy.Deleted && active[messageCopy.OwnerID] {
-					postingRefs = append(postingRefs, messageCopyRef{ownerID: messageCopy.OwnerID, localID: messageCopy.LocalID})
-				}
+				postingRefs = append(postingRefs, messageCopyRef{ownerID: messageCopy.OwnerID, localID: messageCopy.LocalID})
 			}
 			if err = lockMessageCopiesForSearchPostings(ctx, qtx, postingRefs); err != nil {
 				return false, nil, err
 			}
 			for _, messageCopy := range copies {
-				if messageCopy.Deleted || !active[messageCopy.OwnerID] {
-					continue
-				}
 				if err = qtx.SetEditedText(ctx, db.SetEditedTextParams{
 					OwnerID: messageCopy.OwnerID,
 					LocalID: messageCopy.LocalID,
@@ -1074,6 +1045,8 @@ func pollPeerAccess(ctx context.Context, q Querier, viewerID int64, ref PollMess
 	return nil
 }
 
+// lockPollMessage returns only reloaded, undeleted copies whose locked owners
+// can receive the poll mutation. Votes and closures use this same recipient set.
 func lockPollMessage(ctx context.Context, tx Tx, q Querier, viewerID int64, ref PollMessageRef) (db.Message, []db.Message, error) {
 	if err := pollPeerAccess(ctx, q, viewerID, ref); err != nil {
 		return db.Message{}, nil, err
@@ -1109,7 +1082,8 @@ func lockPollMessage(ctx context.Context, tx Tx, q Querier, viewerID int64, ref 
 			copies = append(copies, peer)
 		}
 	}
-	if err = lockOwners(ctx, tx, copyOwners(copies)...); err != nil {
+	owners := copyOwners(copies)
+	if err = lockOwners(ctx, tx, owners...); err != nil {
 		return db.Message{}, nil, err
 	}
 	msg, err := q.MessageByOwnerLocal(ctx, db.MessageByOwnerLocalParams{OwnerID: viewerID, LocalID: ref.LocalID})
@@ -1122,14 +1096,18 @@ func lockPollMessage(ctx context.Context, tx Tx, q Querier, viewerID int64, ref 
 	if !pollMessageMatches(msg, ref) {
 		return db.Message{}, nil, ErrMessageInvalid
 	}
-	if ref.PeerType == PeerTypeChat {
-		members, e := chatMembers(ctx, q, ref.PeerID)
-		if e != nil {
-			return db.Message{}, nil, e
-		}
-		if !members[viewerID] {
+	active, err := liveCopyOwners(ctx, q, msg, owners)
+	if err != nil {
+		return db.Message{}, nil, err
+	}
+	if !active[viewerID] {
+		if ref.PeerType == PeerTypeChat {
 			return db.Message{}, nil, ErrNotMember
 		}
+		return db.Message{}, nil, ErrMessageInvalid
+	}
+	copies = []db.Message{msg}
+	if ref.PeerType == PeerTypeChat {
 		copies, err = chatCopies(ctx, q, msg)
 		if err != nil {
 			return db.Message{}, nil, err
@@ -1145,11 +1123,11 @@ func lockPollMessage(ctx context.Context, tx Tx, q Querier, viewerID int64, ref 
 		if peer.PeerType != int16(PeerTypeUser) || peer.PeerID != viewerID || peer.PeerLocalID != msg.LocalID || peer.FromID != msg.FromID || peer.Out == msg.Out {
 			return db.Message{}, nil, ErrMessageInvalid
 		}
-		copies = []db.Message{msg}
-		if !peer.Deleted {
-			copies = append(copies, peer)
-		}
+		copies = append(copies, peer)
 	}
+	copies = slices.DeleteFunc(copies, func(c db.Message) bool {
+		return c.Deleted || !active[c.OwnerID]
+	})
 	return msg, copies, nil
 }
 

@@ -118,8 +118,8 @@ func (h *handlers) createdChatRoster(ctx context.Context, chatID int64, memberID
 // caller's own copy of the service message, at the caller's own new pts, plus
 // the users and the chat the client needs to render it.
 //
-// Only the caller's pts goes on the wire. Creation uses the committed roster
-// for the chat count, user profiles and service action.
+// Only the caller's pts goes on the wire. The roster includes deleted members
+// retained in the chat even though they no longer receive service messages.
 func (h *handlers) chatUpdate(ctx context.Context, callerID int64, chat store.Chat, sender store.Message, perOwner map[int64]int, createUsers []int64) (*tg.Updates, error) {
 	files, err := h.loadFiles(ctx, []store.Message{sender})
 	if err != nil {
@@ -131,8 +131,12 @@ func (h *handlers) chatUpdate(ctx context.Context, callerID int64, chat store.Ch
 			ids[uid] = true
 		}
 	} else {
-		for uid := range perOwner {
-			ids[uid] = true
+		participants, err := h.store.Participants(ctx, chat.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, participant := range participants {
+			ids[participant.UserID] = true
 		}
 	}
 	users, err := h.loadUsers(ctx, ids, callerID)

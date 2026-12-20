@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/gotd/td/tg"
@@ -60,6 +61,64 @@ func TestCreateChatDeletedInvitee(t *testing.T) {
 			t.Errorf("state %d = %+v, %v", id, state, err)
 		}
 	}
+}
+
+func TestRenameChatDeletedMemberMatchesReplay(t *testing.T) {
+	t.Parallel()
+	s, dsn := openStoreDSN(t)
+	creator := mustUser(t, s, "+15551509212")
+	member := mustUser(t, s, "+15551509213")
+	deleted := mustUser(t, s, "+15551509214")
+	chatID := createChatForTest(t, s, creator.ID, "before", member.ID, deleted.ID)
+	channelExec(t, t.Context(), dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", deleted.ID)
+	enc, err := api.EditChatTitleForTest(s, creator.ID, &tg.MessagesEditChatTitleRequest{ChatID: chatID, Title: "after"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, ok := enc.(*tg.Updates)
+	if !ok {
+		t.Fatalf("rename reply = %T", enc)
+	}
+	diff, err := api.GetDifferenceForTest(s, creator.ID, &tg.UpdatesGetDifferenceRequest{Pts: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, ok := diff.(*tg.UpdatesDifference)
+	if !ok || len(replay.NewMessages) != 1 {
+		t.Fatalf("rename replay = %+v", diff)
+	}
+	for label, chats := range map[string][]tg.ChatClass{"reply": reply.Chats, "replay": replay.Chats} {
+		if len(chats) != 1 {
+			t.Fatalf("%s chats = %v", label, chats)
+		}
+		if chat, ok := chats[0].(*tg.Chat); !ok || chat.ID != chatID || chat.Title != "after" || chat.ParticipantsCount != 3 {
+			t.Errorf("%s chat = %+v", label, chats[0])
+		}
+	}
+	if state, err := s.State(t.Context(), deleted.ID); err != nil || state.Pts != 1 {
+		t.Errorf("deleted member state = %+v, %v", state, err)
+	}
+}
+
+func TestReadHistoryDeletedSenderNotifiesOnlyReader(t *testing.T) {
+	t.Parallel()
+	s, dsn := openStoreDSN(t)
+	sender := mustUser(t, s, "+15551509215")
+	reader := mustUser(t, s, "+15551509216")
+	if _, _, _, _, err := s.SendMessage(t.Context(), sender.ID, reader.ID, "before", 1, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	channelExec(t, t.Context(), dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", sender.ID)
+	listener := notificationListener(t, dsn)
+	if _, err := api.ReadHistoryForTest(s, reader.ID, &tg.MessagesReadHistoryRequest{
+		Peer: api.InputPeerUser(reader.ID, sender.ID), MaxID: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitForReadHistoryNotification(t, listener).Payload; got != strconv.FormatInt(reader.ID, 10) {
+		t.Errorf("reader notification = %q", got)
+	}
+	assertNoReadHistoryNotification(t, listener)
 }
 
 func TestGetFullChatDeletedMember(t *testing.T) {

@@ -1121,6 +1121,32 @@ func copyOwners(copies []db.Message) []int64 {
 	return ids
 }
 
+// liveCopyOwners runs under the copy owners' locks. A retained message or
+// membership row alone does not entitle a deleted account to later updates.
+func liveCopyOwners(ctx context.Context, qtx Querier, msg db.Message, owners []int64) (map[int64]bool, error) {
+	live, err := qtx.LiveUserIDs(ctx, owners)
+	if err != nil {
+		return nil, fmt.Errorf("load live copy owners: %w", err)
+	}
+	if PeerType(msg.PeerType) == PeerTypeChat {
+		members, err := chatMembers(ctx, qtx, msg.PeerID)
+		if err != nil {
+			return nil, err
+		}
+		for id := range members {
+			if _, ok := slices.BinarySearch(live, id); !ok {
+				delete(members, id)
+			}
+		}
+		return members, nil
+	}
+	active := make(map[int64]bool, len(live))
+	for _, id := range live {
+		active[id] = true
+	}
+	return active, nil
+}
+
 type messageCopyRef struct {
 	ownerID int64
 	localID int64
@@ -1299,19 +1325,9 @@ func editChatMessage(ctx context.Context, tx Tx, qtx Querier, pre db.Message, te
 	if err = validateLiveUserCustomEmojiDocuments(ctx, qtx, newEmojiDocumentIDs...); err != nil {
 		return 0, err
 	}
-	members, err := chatMembers(ctx, qtx, pre.PeerID)
+	members, err := liveCopyOwners(ctx, qtx, msg, owners)
 	if err != nil {
 		return 0, err
-	}
-	// A deleted account keeps its membership row and its last message copy.
-	live, err := qtx.LiveUserIDs(ctx, owners)
-	if err != nil {
-		return 0, fmt.Errorf("load live chat edit recipients: %w", err)
-	}
-	for id := range members {
-		if _, ok := slices.BinarySearch(live, id); !ok {
-			delete(members, id)
-		}
 	}
 	// The author must still be in the chat. ErrMessageInvalid rather than a
 	// distinct error keeps the RPC surface unchanged.

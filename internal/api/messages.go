@@ -1189,13 +1189,13 @@ func (h *handlers) handleReadHistory(r *mtproto.Request) (bin.Encoder, error) {
 		return nil, err
 	}
 
-	readerPts, _, err := h.store.ReadHistory(r.Ctx, r.UserID, toID, int64(req.MaxID))
+	readerPts, peerPts, err := h.store.ReadHistory(r.Ctx, r.UserID, toID, int64(req.MaxID))
 	if err != nil {
 		h.log.Error("read history", "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
 	userIDs := []int64{r.UserID}
-	if toID != r.UserID {
+	if toID != r.UserID && peerPts != 0 {
 		userIDs = append(userIDs, toID)
 	}
 	h.notifyUsers(r.Ctx, userIDs)

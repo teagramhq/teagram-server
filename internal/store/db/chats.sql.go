@@ -483,6 +483,7 @@ JOIN messages viewer_copy
 JOIN chat_participants p
   ON p.chat_id = creator_copy.peer_id
  AND p.user_id = viewer_copy.owner_id
+JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
 WHERE creator_copy.owner_id = $1::bigint
   AND creator_copy.local_id = $2::bigint
   AND creator_copy.peer_type = $3::smallint
@@ -503,7 +504,7 @@ type ChatPinEventCopiesRow struct {
 	LocalID int64
 }
 
-// ChatPinEventCopies lists, for one creator-owned chat message, every current
+// ChatPinEventCopies lists, for one creator-owned chat message, each live
 // participant's copy of it, deleted copies included: a pin or unpin records
 // one event per row, and a deleted copy still names the chat the pin state
 // belongs to. A member with no copy at all records nothing.
