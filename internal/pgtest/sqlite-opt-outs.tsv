@@ -17,7 +17,6 @@ TestAmbiguousAssemblyClaimDiscardsConnection	uses StorePool raw SQL to force an 
 TestAssemblyCleanupRacingResaveLeavesNoUnnamedObject	calls SQLite PENDING query UpsertUploadPart
 TestAssemblyConcurrencyLeavesPoolHeadroom	tests PostgreSQL pool headroom configuration
 TestAssemblyConcurrencyScalesWithPool	tests PostgreSQL pool headroom configuration
-TestAccountLastActivityMigrationInitializesExistingAccounts	uses PostgreSQL migration history and schema inspection
 TestAssignOperatorServerAdministrator	uses PostgreSQL table locks and raw singleton fixtures
 TestAssignOperatorServerAdministratorIsIdempotent	uses PostgreSQL table locks and raw singleton fixtures
 TestAssignOperatorServerAdministratorRejectsElectionState	uses PostgreSQL table locks and raw singleton fixtures
@@ -25,7 +24,6 @@ TestAssignOperatorServerAdministratorRejectsInvalidAccountState	uses PostgreSQL 
 TestAssignOperatorServerAdministratorRejectsUsernameAmbiguity	uses PostgreSQL table locks and raw singleton fixtures
 TestAssignOperatorServerAdministratorRejectsVerifierAmbiguity	uses PostgreSQL table locks and raw singleton fixtures
 TestAssignOperatorServerAdministratorSerializesConcurrentUserCreation	uses PostgreSQL table locks and raw singleton fixtures
-TestAuthenticatedActivityTracksTemporaryKeyBinding	uses PostgreSQL raw connections to inspect account activity
 TestAuthKeyByIDReturnsPostgresComputedPendingLease	uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures
 TestAuthKeyEncryptionReadiness	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
 TestAuthKeyEverBoundMarker	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
@@ -782,7 +780,6 @@ TestTakedownActionsOpenStickerSetReports	calls SQLite PENDING query StickerFiles
 TestTemporaryAuthKeyFrameLookupAndExpiry	uses PostgreSQL clock timestamps and raw PostgreSQL store queries
 TestTextPathIssuesNoFilesQuery	uses StorePool query statistics for PostgreSQL access assertions
 TestTextSendTakesNoFileLock	uses PostgreSQL row lock contention for file references
-TestTouchAccountActivityConcurrentBumpRecomputesDeadline	coordinates concurrent PostgreSQL row updates
 TestUnreadyDisjointChatFanoutsWithReversedPostingBucketCollisions	uses PostgreSQL full-text search and raw posting-table assertions
 TestUnreadyDisjointRevokesWithReversedPostingBucketCollisions	uses PostgreSQL full-text search and raw posting-table assertions
 TestUnreadyDisjointSendsWithReversedPostingBucketCollisions	uses PostgreSQL full-text search and raw posting-table assertions

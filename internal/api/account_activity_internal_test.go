@@ -143,7 +143,6 @@ func TestAuthenticatedActivityMissingStoreFailsRPC(t *testing.T) {
 }
 
 func TestAuthenticatedActivityTracksTemporaryKeyBinding(t *testing.T) {
-	pgtest.SkipSQLite(t, "bound-key activity test uses PostgreSQL raw connections")
 	t.Parallel()
 	for _, tc := range []struct {
 		name        string
