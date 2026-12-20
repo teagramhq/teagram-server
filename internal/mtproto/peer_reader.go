@@ -32,6 +32,7 @@ type peerFrameReader struct {
 	frames     chan peerFrameResult
 	demand     chan struct{}
 	continuous chan struct{}
+	resumeAcks chan struct{}
 	stop       chan struct{}
 	done       chan struct{}
 	enabled    bool
@@ -44,6 +45,7 @@ func (r *peerFrameReader) start() {
 	r.frames = make(chan peerFrameResult)
 	r.demand = make(chan struct{})
 	r.continuous = make(chan struct{})
+	r.resumeAcks = make(chan struct{})
 	r.stop = make(chan struct{})
 	r.done = make(chan struct{})
 	go r.run()
@@ -59,6 +61,12 @@ func (r *peerFrameReader) prefetch() {
 
 func (r *peerFrameReader) run() {
 	defer close(r.done)
+	parent := r.requestCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	lookupCtx, cancelLookups := context.WithCancel(parent)
+	defer cancelLookups()
 	var queue []peerFrameResult
 	var buffered int
 	var receiving <-chan peerFrameResult
@@ -80,12 +88,12 @@ func (r *peerFrameReader) run() {
 					if ackAdmission != nil && ackAdmission.authBinding && ackAdmission.binding != nil {
 						// Only a definite miss can reject a bind early and unblock
 						// later receipts. A hit never authorizes dispatch.
-						ctx := r.requestCtx
-						if ctx == nil {
-							ctx = context.Background()
-						}
-						_, found, err := resolveAuthKey(ctx, r.server.keys, ackAdmission.binding.key.ID, r.server.pendingLoginLifetime)
-						if err == nil && !found {
+						_, found, err := resolveAuthKey(lookupCtx, r.server.keys, ackAdmission.binding.key.ID, r.server.pendingLoginLifetime)
+						if err != nil {
+							if lookupCtx.Err() == nil {
+								r.conn.log.Info("binding prefetch auth key lookup failed", "error", safeRPCErrorName(err))
+							}
+						} else if !found {
 							ackAdmission.missingBinding = true
 							r.conn.readAheadAuthBindings.Add(-1)
 						}
@@ -108,6 +116,7 @@ func (r *peerFrameReader) run() {
 		}
 		select {
 		case <-r.stop:
+			cancelLookups()
 			if receiving != nil {
 				<-receiving
 			}
@@ -117,8 +126,16 @@ func (r *peerFrameReader) run() {
 			continuous = nil
 		case <-r.demand:
 			requested = true
+		case <-r.resumeAcks:
+			// A completed authorization change releases only the prefix
+			// before the next unresolved change, in socket order.
+			r.resumeHeldAcks(queue)
 		case result := <-receiving:
 			receiving = nil
+			// A receive can overlap the release above.
+			if a := result.ackAdmission; a != nil && len(a.held) != 0 && r.conn.readAheadAuthBindings.Load() == 0 {
+				r.resumeHeldAcks([]peerFrameResult{result})
+			}
 			ended = result.err != nil
 			queue = append(queue, result)
 			buffered += result.frame.Len()
@@ -127,6 +144,25 @@ func (r *peerFrameReader) run() {
 			queue[0] = peerFrameResult{}
 			queue = queue[1:]
 		}
+	}
+}
+
+func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) {
+	var ready []queuedAck
+	for _, frame := range queue {
+		a := frame.ackAdmission
+		if a == nil {
+			continue
+		}
+		if a.authBinding && !a.missingBinding {
+			break
+		}
+		ready = append(ready, a.held...)
+		a.held = nil
+	}
+	if len(ready) != 0 {
+		// Deferred enqueue and flush both recheck the original admission.
+		go r.conn.queueAckRecords(ready...)
 	}
 }
 

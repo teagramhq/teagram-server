@@ -46,8 +46,9 @@ type readAheadAckAdmission struct {
 	messageID      int64
 	authBinding    bool
 	missingBinding bool
-	dispatching    bool // guarded by writeMu
-	acknowledged   bool // guarded by writeMu
+	held           []queuedAck // owned by the peer reader until the preceding hold clears
+	dispatching    bool        // guarded by writeMu
+	acknowledged   bool        // guarded by writeMu
 }
 
 // containerAcks returns the ids of the content messages in container, so a
@@ -173,42 +174,9 @@ func (c *Conn) answeredLocked(msgID int64) {
 	}
 }
 
-// recheckReceiptsLocked validates only the detached batch. Frames arriving
-// during the lookup need their own check. All early receipts on a socket
-// share one admitted binding. Ordinary dispatched ACKs need no extra read.
-func (c *Conn) recheckReceiptsLocked(ctx context.Context, acks []queuedAck) []queuedAck {
-	binding := c.ackBinding.Load()
-	var valid bool
-	for _, ack := range acks {
-		a := ack.readAhead
-		if a == nil || a.dispatching || a.binding != binding {
-			continue
-		}
-		c.writeMu.Unlock()
-		checkCtx, cancel := context.WithTimeout(ctx, c.writeTimeout)
-		current, found, err := resolveAuthKey(checkCtx, binding.keys, binding.key.ID, binding.pendingLifetime)
-		valid = err == nil && found && checkCtx.Err() == nil && binding.matches(current)
-		cancel()
-		c.writeMu.Lock()
-		if binding != c.ackBinding.Load() {
-			return nil
-		}
-		valid = valid && !c.temporaryKeyExpired()
-		break
-	}
-	out := acks[:0]
-	for _, ack := range acks {
-		if a := ack.readAhead; a != nil && (!valid || a.binding != binding || a.dispatching) {
-			continue
-		}
-		out = append(out, ack)
-	}
-	return out
-}
-
-// flushAcks writes one msgs_ack naming every content message still waiting for
-// its response. It runs on its own goroutine, so it is admitted like a push and
-// retirement waits for it.
+// flushAcks detaches one batch. Dispatched requests must be acknowledged
+// before a potentially slow key read for the prefetched requests. Retirement
+// waits for both writes as it would for a push.
 func (c *Conn) flushAcks() {
 	if !c.beginPush() {
 		return
@@ -221,12 +189,56 @@ func (c *Conn) flushAcks() {
 	acks := c.pendingAcks
 	c.pendingAcks = nil
 	c.ackTimer = nil
-	if !c.acksStopped.Load() && c.closeSource.Load() == closeSourceUnknown {
-		acks = c.recheckReceiptsLocked(ctx, acks)
+	binding := c.ackBinding.Load()
+	ordinary := acks[:0]
+	var receipts []queuedAck
+	for _, ack := range acks {
+		if a := ack.readAhead; a == nil {
+			ordinary = append(ordinary, ack)
+		} else if !a.dispatching && a.binding == binding {
+			receipts = append(receipts, ack)
+		}
 	}
-	if len(acks) == 0 || c.acksStopped.Load() || c.closeSource.Load() != closeSourceUnknown || ctx.Err() != nil {
+	if !c.sendAcksAndUnlock(ctx, ordinary) || len(receipts) == 0 {
+		return
+	}
+
+	// All candidates belong to the same admitted session. Dispatch may
+	// claim any of them or replace the binding while the store is reading.
+	checkCtx, stop := context.WithTimeout(ctx, c.writeTimeout)
+	current, found, err := resolveAuthKey(checkCtx, binding.keys, binding.key.ID, binding.pendingLifetime)
+	valid := err == nil && checkCtx.Err() == nil && found && binding.matches(current)
+	stop()
+	if err != nil && ctx.Err() == nil {
+		c.log.Info("read-ahead ACK auth key lookup failed", "error", safeRPCErrorName(err))
+	}
+	if !valid {
+		return
+	}
+
+	c.writeMu.Lock()
+	if binding != c.ackBinding.Load() || c.temporaryKeyExpired() {
 		c.writeMu.Unlock()
 		return
+	}
+	ready := receipts[:0]
+	for _, ack := range receipts {
+		if !ack.readAhead.dispatching {
+			ready = append(ready, ack)
+		}
+	}
+	c.sendAcksAndUnlock(ctx, ready)
+}
+
+// sendAcksAndUnlock consumes writeMu and reports whether the flush can continue.
+func (c *Conn) sendAcksAndUnlock(ctx context.Context, acks []queuedAck) bool {
+	if c.acksStopped.Load() || c.closeSource.Load() != closeSourceUnknown || ctx.Err() != nil {
+		c.writeMu.Unlock()
+		return false
+	}
+	if len(acks) == 0 {
+		c.writeMu.Unlock()
+		return true
 	}
 	ids := make([]int64, len(acks))
 	typeIDs := make([]uint32, 0, len(acks))
@@ -246,7 +258,7 @@ func (c *Conn) flushAcks() {
 	if err := (&mt.MsgsAck{MsgIDs: ids}).Encode(&b); err != nil {
 		c.writeMu.Unlock()
 		c.log.Error("encode msgs_ack", "err", err)
-		return
+		return false
 	}
 	err := c.sendLocked(ctx, proto.MessageFromServer, &b)
 	if err == nil {
@@ -265,7 +277,7 @@ func (c *Conn) flushAcks() {
 			attrs = append(attrs, "rpc_type_ids", typeIDs)
 		}
 		c.log.Debug("server operation succeeded", attrs...)
-		return
+		return true
 	}
 	if c.ackFailed != nil {
 		c.ackFailed(err, typeIDs)
@@ -273,6 +285,7 @@ func (c *Conn) flushAcks() {
 	if closeErr := c.closeAfterSendFailure(err); closeErr != nil && !isDisconnect(closeErr) {
 		c.log.Info("close connection after failed msgs_ack", "err", closeErr)
 	}
+	return false
 }
 
 // Published only after admission. Owner, key and session changes invalidate
@@ -332,9 +345,6 @@ func (c *Conn) queueReadAheadAcks(frame []byte) *readAheadAckAdmission {
 		c.readAheadAuthBindings.Add(1)
 		return admission
 	}
-	if c.readAheadAuthBindings.Load() != 0 {
-		return nil
-	}
 	var acks []queuedAck
 	if typeID == proto.MessageContainerTypeID {
 		var container proto.MessageContainer
@@ -353,7 +363,11 @@ func (c *Conn) queueReadAheadAcks(frame []byte) *readAheadAckAdmission {
 	for i := range acks {
 		acks[i].readAhead = admission
 	}
-	go c.queueBoundAckRecords(binding.key.ID, binding.session, acks...)
+	if c.readAheadAuthBindings.Load() != 0 {
+		admission.held = acks
+	} else {
+		go c.queueBoundAckRecords(binding.key.ID, binding.session, acks...)
+	}
 	return admission
 }
 

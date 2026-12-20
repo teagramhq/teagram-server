@@ -1693,7 +1693,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	var pendingLoginStartSet bool
 	var pendingLoginDeadline time.Time
 	var frameAckAdmission *readAheadAckAdmission
-	releaseFrameAuthBinding := func() {
+	releaseFrameAuthBinding := func(resume bool) {
 		active := conn.currentFrameAuthBinding.Swap(false)
 		if a := frameAckAdmission; a != nil && a.authBinding {
 			active = !a.missingBinding
@@ -1701,11 +1701,14 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		frameAckAdmission = nil
 		if active {
 			conn.readAheadAuthBindings.Add(-1)
+			if resume && peerReader != nil && peerReader.enabled {
+				peerReader.resumeAcks <- struct{}{}
+			}
 		}
 	}
-	defer releaseFrameAuthBinding()
+	defer releaseFrameAuthBinding(false)
 	readFrame := func(readDeadline time.Time, idleDeadline bool) error {
-		releaseFrameAuthBinding()
+		releaseFrameAuthBinding(true)
 		if peerReader == nil {
 			if err := s.readOrDrainWithTimeout(readCtx, tconn, b, readDeadline, s.readTimeout, idleDeadline); err != nil {
 				return err
@@ -2232,7 +2235,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			s.log.Info("connection refused at user cap", attrs...)
 			return nil
 		}
-		releaseFrameAuthBinding()
+		releaseFrameAuthBinding(true)
 
 		// Advance last-seen only after rpcHandle has decrypted and dispatched the
 		// frame, so activity reflects MAC-authenticated traffic. A garbage frame

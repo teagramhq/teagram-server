@@ -107,8 +107,8 @@ type Request struct {
 	contextCanceled bool
 	// gzipBody caches a safely decoded request body for scheduling and dispatch.
 	gzipBody *bin.Buffer
-	// ackQueued is set when the enclosing container already queued the
-	// message's acknowledgement.
+	// ackQueued is set when the container or concurrent scheduler already
+	// queued the message's acknowledgement.
 	ackQueued bool
 	// declaredLayerRecorded is set before concurrent dispatch so a worker does
 	// not apply an older request's wrapper after a newer declaration arrived.
@@ -275,14 +275,12 @@ func declaredLayerFromBody(body *bin.Buffer) (int, bool) {
 	obj := &peekIDObject{}
 	var declaredLayer int
 	hasLayer := false
-	for isInvokeWrapper(id) {
+	// Only these envelopes let the dispatcher reach a nested declaration.
+	// In particular, invokeAfterMsg refuses a wrapped query.
+	for {
 		var wrapper bin.Decoder
 		var layer *tg.InvokeWithLayerRequest
 		switch id {
-		case tg.InvokeAfterMsgRequestTypeID:
-			wrapper = &tg.InvokeAfterMsgRequest{Query: obj}
-		case tg.InvokeAfterMsgsRequestTypeID:
-			wrapper = &tg.InvokeAfterMsgsRequest{Query: obj}
 		case tg.InvokeWithLayerRequestTypeID:
 			layer = &tg.InvokeWithLayerRequest{Query: obj}
 			wrapper = layer
@@ -290,18 +288,6 @@ func declaredLayerFromBody(body *bin.Buffer) (int, bool) {
 			wrapper = &tg.InitConnectionRequest{Query: obj}
 		case tg.InvokeWithoutUpdatesRequestTypeID:
 			wrapper = &tg.InvokeWithoutUpdatesRequest{Query: obj}
-		case tg.InvokeWithTakeoutRequestTypeID:
-			wrapper = &tg.InvokeWithTakeoutRequest{Query: obj}
-		case tg.InvokeWithGooglePlayIntegrityRequestTypeID:
-			wrapper = &tg.InvokeWithGooglePlayIntegrityRequest{Query: obj}
-		case tg.InvokeWithBusinessConnectionRequestTypeID:
-			wrapper = &tg.InvokeWithBusinessConnectionRequest{Query: obj}
-		case tg.InvokeWithReCaptchaRequestTypeID:
-			wrapper = &tg.InvokeWithReCaptchaRequest{Query: obj}
-		case tg.InvokeWithApnsSecretRequestTypeID:
-			wrapper = &tg.InvokeWithApnsSecretRequest{Query: obj}
-		case tg.InvokeWithMessagesRangeRequestTypeID:
-			wrapper = &tg.InvokeWithMessagesRangeRequest{Query: obj}
 		default:
 			return declaredLayer, hasLayer
 		}
@@ -314,7 +300,6 @@ func declaredLayerFromBody(body *bin.Buffer) (int, bool) {
 		}
 		id = obj.TypeID
 	}
-	return declaredLayer, hasLayer
 }
 
 func bodyHasDeclaredLayer(body *bin.Buffer, depth int) bool {

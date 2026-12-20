@@ -285,6 +285,12 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 			return true, errPeerDisconnected
 		}
 	}
+	// A standalone request can spend its entire ACK window waiting for a
+	// worker. Container entries were already queued together at admission.
+	if !req.ackQueued && needsAck(req.seqNo, typeID) {
+		c.queueRPCAck(req.MsgID, typeID)
+		req.ackQueued = true
+	}
 	packed := req.Buf
 	req.Buf = &bin.Buffer{Buf: slices.Clone(packed.Buf)}
 	if req.Body == packed {

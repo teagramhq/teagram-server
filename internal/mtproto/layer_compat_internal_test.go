@@ -93,6 +93,39 @@ func TestPushToUsesDeclaredLayerConstructorForms(t *testing.T) {
 	}
 }
 
+func TestRefusedInvokeAfterMsgPreservesPushLayer(t *testing.T) {
+	t.Parallel()
+	key := layerCompatTestKey()
+	wire := &layerCompatTransport{}
+	conn := NewTestConn(wire, key)
+	conn.SetOwner(7)
+	conn.setDeclaredLayer(230)
+	body := encodeDispatchTestBody(t, &tg.InvokeAfterMsgRequest{
+		MsgID: 1 << 32,
+		Query: &tg.InvokeWithLayerRequest{Layer: 233, Query: &tg.HelpGetConfigRequest{}},
+	})
+	refused := false
+	handler := UnpackInvokeWithAfterMsg(HandlerFunc(func(*Conn, *Request) error {
+		t.Fatal("nested layer reached the handler")
+		return nil
+	}), func(_ *Conn, _ *Request, _ uint32, _ InvokeAfterMsgRefusal, _ UnimplementedVerdict) error {
+		refused = true
+		return nil
+	})
+	server := New(exchange.PrivateKey{}, 2, nil, handler, nil)
+	req := &Request{Ctx: t.Context(), Buf: &bin.Buffer{Buf: body}, SessionID: 123, MsgID: 2 << 32, UserID: 7, conn: conn}
+	if err := server.handleWithHandler(conn, req, handler); err != nil || !refused {
+		t.Fatalf("refused = %t, err = %v", refused, err)
+	}
+	if pushed, err := conn.PushTo(t.Context(), 7, &tg.UsersUserFull{FullUser: tg.UserFull{ID: 7}}, 0); err != nil || !pushed {
+		t.Fatalf("PushTo = (%t, %v)", pushed, err)
+	}
+	push := pushedBody(t, wire.frames[0], key)
+	if got := binary.LittleEndian.Uint32(push[4:8]); got != 0x06cbe645 {
+		t.Errorf("pushed userFull constructor = %#x, want layer 230", got)
+	}
+}
+
 func TestPushToUsesDeclaredLayerReplyHeaderForm(t *testing.T) {
 	key := layerCompatTestKey()
 	response := &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateNewMessage{
