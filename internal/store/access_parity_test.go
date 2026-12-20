@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
@@ -179,7 +180,8 @@ func TestLogoutReturnsPreviousOwnerOnlyOnce(t *testing.T) {
 func TestFileForDownloadRechecksCustomEmojiSource(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	s := open(t)
+	dsn := pgtest.DSN(t)
+	s := openStore(t, dsn)
 	owner := mustUser(t, s, "+15551100401").ID
 	viewer := mustUser(t, s, "+15551100402").ID
 	file := storedFile(t, s, owner)
@@ -238,6 +240,19 @@ func TestFileForDownloadRechecksCustomEmojiSource(t *testing.T) {
 	exec(`UPDATE channel_poll_messages SET custom_emoji_document_ids = $1 WHERE poll_id = 91`, []string{})
 	check(owner, pgx.ErrNoRows)
 	check(viewer, pgx.ErrNoRows)
+	if store.StoreIsSQLiteForTest(s) {
+		// Replay the poll reference backfill on open, as on a legacy upgrade.
+		// The description still contains the emoji after both copies cleared it.
+		exec(`UPDATE _sqlite_custom_emoji_reference_backfill
+			SET last_scope_id = NULL, last_local_id = NULL, high_scope_id = NULL, high_local_id = NULL, complete = 0
+			WHERE source_kind IN (2, 3)`)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s = openStore(t, dsn)
+		check(owner, pgx.ErrNoRows)
+		check(viewer, pgx.ErrNoRows)
+	}
 	exec(`UPDATE polls SET description_entities = $1 WHERE id = 91`, `{"version":1,"entities":[]}`)
 	exec(`UPDATE polls SET description_entities = $1 WHERE id = 91`, entities)
 	check(owner, nil)

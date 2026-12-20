@@ -39,16 +39,13 @@ var customEmojiReferenceBackfillSources = []customEmojiReferenceBackfillSource{
 }
 
 func backfillCustomEmojiMessageReferences(ctx context.Context, db *sql.DB) error {
-	var exists, hasPollIDs bool
+	var exists bool
 	if err := db.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM sqlite_schema
 			WHERE type = 'table' AND name = '_sqlite_custom_emoji_reference_backfill'
-		), EXISTS (
-			SELECT 1 FROM sqlite_schema
-			WHERE type = 'view' AND name = '_sqlite_poll_emoji_ids'
 		)
-	`).Scan(&exists, &hasPollIDs); err != nil {
+	`).Scan(&exists); err != nil {
 		return fmt.Errorf("sqlite: detect custom-emoji reference backfill: %w", err)
 	}
 	if !exists {
@@ -56,15 +53,14 @@ func backfillCustomEmojiMessageReferences(ctx context.Context, db *sql.DB) error
 	}
 
 	for _, source := range customEmojiReferenceBackfillSources {
-		fillCopyIDs := hasPollIDs && (source.kind == 2 || source.kind == 3)
-		if err := backfillCustomEmojiReferenceSource(ctx, db, source, fillCopyIDs); err != nil {
+		if err := backfillCustomEmojiReferenceSource(ctx, db, source); err != nil {
 			return fmt.Errorf("sqlite: backfill custom-emoji references for source %d: %w", source.kind, err)
 		}
 	}
 	return nil
 }
 
-func backfillCustomEmojiReferenceSource(ctx context.Context, db *sql.DB, source customEmojiReferenceBackfillSource, fillCopyIDs bool) error {
+func backfillCustomEmojiReferenceSource(ctx context.Context, db *sql.DB, source customEmojiReferenceBackfillSource) error {
 	for {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
@@ -165,24 +161,6 @@ func backfillCustomEmojiReferenceSource(ctx context.Context, db *sql.DB, source 
 		insertArgs = append(insertArgs, customEmojiReferenceBackfillBatchSize)
 		if _, err := tx.ExecContext(ctx, insertQuery, insertArgs...); err != nil {
 			return rollbackCustomEmojiReferenceBatch(tx, fmt.Errorf("insert batch references: %w", err))
-		}
-		if fillCopyIDs {
-			// Only initialize the legacy default. Commit IDs and cursor together
-			// so a restart never replays a completed batch over a later clear.
-			// #nosec G201 -- identifiers and range are fixed internal SQL fragments.
-			update := fmt.Sprintf(`
-				UPDATE %s AS copy
-				SET custom_emoji_document_ids = (
-					SELECT ids FROM _sqlite_poll_emoji_ids WHERE poll_id = copy.poll_id
-				)
-				WHERE custom_emoji_document_ids = '[]' AND (%s, local_id) IN (
-					SELECT scope_id, local_id FROM (%s) AS source_rows
-					WHERE %s ORDER BY scope_id, local_id LIMIT ?
-				)
-			`, source.table, source.scopeColumn, source.rowsSQL, customEmojiReferenceRangePredicate(lastScopeID.Valid))
-			if _, err := tx.ExecContext(ctx, update, insertArgs[1:]...); err != nil {
-				return rollbackCustomEmojiReferenceBatch(tx, fmt.Errorf("fill poll copy IDs: %w", err))
-			}
 		}
 		completeFlag := 0
 		if completeBatch {
