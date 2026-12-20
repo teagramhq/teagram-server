@@ -1698,6 +1698,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		if a := frameAckAdmission; a != nil && a.authBinding {
 			active = !a.missingBinding
 		}
+		frameAckAdmission = nil
 		if active {
 			conn.readAheadAuthBindings.Add(-1)
 		}
@@ -1705,7 +1706,6 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	defer releaseFrameAuthBinding()
 	readFrame := func(readDeadline time.Time, idleDeadline bool) error {
 		releaseFrameAuthBinding()
-		frameAckAdmission = nil
 		if peerReader == nil {
 			if err := s.readOrDrainWithTimeout(readCtx, tconn, b, readDeadline, s.readTimeout, idleDeadline); err != nil {
 				return err

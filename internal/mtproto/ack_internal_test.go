@@ -492,6 +492,60 @@ func TestReadAheadAckWaitsAcrossLogout(t *testing.T) {
 	}
 }
 
+func TestReadAheadAckAfterSessionSwitch(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		key := ackTestKey()
+		store := &logoutReadAheadAckStore{key: key}
+		store.user.Store(7)
+		const firstID, switchID, slowID, queuedID = 1 << 32, 2 << 32, 3 << 32, 4 << 32
+		frames := newHeldEOFRegistrationFrameConn(
+			authorizationFrame(t, key, 41, firstID, &tg.HelpGetConfigRequest{}),
+			authorizationFrame(t, key, 42, switchID, &tg.HelpGetConfigRequest{}),
+			ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
+			ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{}),
+		)
+		// The later requests are eligible only after the switch completes.
+		switched := make(chan struct{})
+		frames.before = func(served int) {
+			if served == 2 {
+				<-switched
+			}
+		}
+		release := make(chan struct{})
+		var handled []int64
+		server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+			handled = append(handled, req.MsgID)
+			if req.MsgID == slowID {
+				<-release
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}), nil)
+		ctx := t.Context()
+		served := make(chan error, 1)
+		go func() {
+			served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil)
+		}()
+		synctest.Wait()
+		close(switched)
+		synctest.Wait()
+		time.Sleep(ackDelay)
+		synctest.Wait()
+		if !slices.Equal(handled, []int64{firstID, switchID, slowID}) {
+			t.Errorf("handled before release = %v, want the slow RPC blocked after the switch", handled)
+		}
+		if !hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) {
+			t.Error("queued request was not acknowledged at the deadline after switching sessions")
+		}
+		close(release)
+		synctest.Wait()
+		frames.releaseEOF()
+		if err := <-served; !isClientCloseError(err) || !slices.Equal(handled, []int64{firstID, switchID, slowID, queuedID}) {
+			t.Errorf("handled %v, serve = %v, want all four requests once in order and EOF", handled, err)
+		}
+	})
+}
+
 func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 	const (
 		unchanged = iota
