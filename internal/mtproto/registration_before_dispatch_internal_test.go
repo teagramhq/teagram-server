@@ -8,9 +8,11 @@ import (
 	"io"
 	"net/netip"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -320,6 +322,109 @@ func TestSignedInSocketRegistersBeforeRequestDispatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPushDuringContainerRPCBeforeLayerDeclaration(t *testing.T) {
+	t.Parallel()
+
+	first := encodeDispatchTestBody(t, &tg.HelpGetConfigRequest{})
+	layer := encodeDispatchTestBody(t, &tg.InvokeWithLayerRequest{Layer: 230, Query: &tg.HelpGetConfigRequest{}})
+	container := &proto.MessageContainer{Messages: []proto.Message{
+		{ID: 2 << 32, SeqNo: 1, Bytes: len(first), Body: first},
+		{ID: 3 << 32, SeqNo: 3, Bytes: len(layer), Body: layer},
+	}}
+	key := authorizationRebindTestKey()
+	store := &delayedRegistrationKeyStore{
+		key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
+	}
+	close(store.releaseRead)
+	wire := newRegistrationTestFrameConn(authorizationFrame(t, key, 42, 4<<32, container))
+	server := New(exchange.PrivateKey{}, 2, store, nil, nil)
+	entered := make(chan *Conn, 1)
+	release := make(chan struct{})
+	server.handler = UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+		if req.MsgID == 2<<32 {
+			entered <- c
+			select {
+			case <-release:
+			case <-req.Ctx.Done():
+				return req.Ctx.Err()
+			}
+		}
+		return c.SendResult(req, &tg.BoolTrue{})
+	}))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	served := make(chan error, 1)
+	go func() {
+		served <- server.serveConn(ctx, wire, netip.MustParseAddr("203.0.113.7"), nil)
+	}()
+	var conn *Conn
+	select {
+	case conn = <-entered:
+	case err := <-served:
+		t.Fatalf("serveConn ended before the first RPC: %v", err)
+	case <-ctx.Done():
+		t.Fatal("first container RPC did not start")
+	}
+	pushCtx, stopPush := context.WithTimeout(ctx, time.Second)
+	defer stopPush()
+	pushed, err := conn.PushTo(pushCtx, 7, &tg.UpdatesTooLong{}, 0)
+	if err != nil || !pushed {
+		t.Fatalf("push during the first container RPC = (%t, %v), want a write before it returns", pushed, err)
+	}
+	bodies := wire.sentBodies(t, key)
+	if len(bodies) < 2 {
+		t.Fatalf("got %d writes during the first RPC, want new_session_created followed by the push", len(bodies))
+	}
+	var created mt.NewSessionCreated
+	if err := created.Decode(&bin.Buffer{Buf: bodies[0]}); err != nil {
+		t.Fatalf("first server frame is not new_session_created: %v", err)
+	}
+	if !slices.ContainsFunc(bodies[1:], func(body []byte) bool {
+		return len(body) >= 4 && binary.LittleEndian.Uint32(body) == tg.UpdatesTooLongTypeID
+	}) {
+		t.Fatal("no update on the wire while the first RPC was blocked")
+	}
+	if layer, known := conn.DeclaredLayer(); known {
+		t.Fatalf("layer %d was applied before the declaring entry ran", layer)
+	}
+	close(release)
+	if err := <-served; !errors.Is(err, io.EOF) {
+		t.Fatalf("serveConn = %v, want scripted EOF", err)
+	}
+	if layer, known := conn.DeclaredLayer(); !known || layer != 230 {
+		t.Fatalf("layer after the second entry = (%d, %t), want (230, true)", layer, known)
+	}
+}
+
+func TestIndependentPushDoesNotPassQueuedLayerDependentPush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wire := newRegistrationTestFrameConn()
+		conn := NewTestConn(wire, authorizationRebindTestKey())
+		conn.SetOwner(7)
+		barrier := conn.setSessionForDispatch(42)
+		barrier.layerOnly.Store(true)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		for _, enc := range []bin.Encoder{&tg.MessageReplyHeader{ReplyToMsgID: 2}, &tg.UpdatesTooLong{}} {
+			go func() {
+				if pushed, err := conn.PushTo(ctx, 7, enc, 0); pushed || !errors.Is(err, context.Canceled) {
+					t.Errorf("push [%T] = (%t, %v), want a canceled wait", enc, pushed, err)
+				}
+			}()
+			synctest.Wait()
+		}
+		if got := wire.sentCount(); got != 0 {
+			t.Fatalf("got %d writes while the earlier push awaited the layer", got)
+		}
+		cancel()
+		synctest.Wait()
+		if pushed, err := conn.PushTo(t.Context(), 7, &tg.UpdatesTooLong{}, 0); !pushed || err != nil {
+			t.Fatalf("push after canceled waits = (%t, %v), want a write", pushed, err)
+		}
+	})
 }
 
 func TestQueuedPushUsesFirstDeclaredLayerBeforeSessionRelease(t *testing.T) {

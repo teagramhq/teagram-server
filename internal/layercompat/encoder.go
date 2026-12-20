@@ -26,15 +26,27 @@ var (
 	usersUserFullType      = reflect.TypeFor[*tg.UsersUserFull]()
 )
 
+type layeredEncoder interface {
+	ForLayer(layer int64, known bool) bin.Encoder
+}
+
+// DependsOnLayer reports whether the legacy constructor set changes the
+// payload. Custom encoders select their own form and need the actual layer.
+func DependsOnLayer(enc bin.Encoder) bool {
+	if _, ok := enc.(layeredEncoder); ok {
+		return true
+	}
+	_, changed := adapt(reflect.ValueOf(enc))
+	return changed
+}
+
 // ForLayer returns an encoder for the constructor set understood by the
 // connection. Unknown and future layers use the current schema.
 func ForLayer(enc bin.Encoder, layer int64, known bool) bin.Encoder {
 	if enc == nil {
 		return enc
 	}
-	if layered, ok := enc.(interface {
-		ForLayer(layer int64, known bool) bin.Encoder
-	}); ok {
+	if layered, ok := enc.(layeredEncoder); ok {
 		return layered.ForLayer(layer, known)
 	}
 	if !NeedsLegacyConstructors(layer, known) {

@@ -349,12 +349,14 @@ type recoveryBinding struct {
 	Session   int64
 }
 
-// sessionCreatedBarrier is completed after the current session's
-// new_session_created decision has finished.
+// sessionCreatedBarrier covers the new_session_created decision and any
+// pending layer declaration in the frame.
 type sessionCreatedBarrier struct {
 	done      chan struct{}
 	completed atomic.Bool
 	err       error
+	layerOnly atomic.Bool
+	waiters   atomic.Int32
 }
 
 var (
@@ -382,6 +384,21 @@ func (b *sessionCreatedBarrier) wait(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (b *sessionCreatedBarrier) waitForPush(ctx context.Context, enc bin.Encoder) error {
+	select {
+	case <-b.done:
+		return b.err
+	default:
+	}
+	// A later push must not pass one already queued for the session or layer.
+	if b.layerOnly.Load() && b.waiters.Load() == 0 && !layercompat.DependsOnLayer(enc) {
+		return nil
+	}
+	b.waiters.Add(1)
+	defer b.waiters.Add(-1)
+	return b.wait(ctx)
 }
 
 type rpcOutcome struct {
@@ -1511,7 +1528,7 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
-	barrier, err := c.waitForSessionCreated(ctx)
+	barrier, err := c.waitForSessionCreated(ctx, enc)
 	if err != nil {
 		return false, fmt.Errorf("push [%T]: %w", enc, c.notAttemptedPushError(enc, err))
 	}
@@ -1522,13 +1539,13 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 	return pushed, err
 }
 
-func (c *Conn) waitForSessionCreated(ctx context.Context) (*sessionCreatedBarrier, error) {
+func (c *Conn) waitForSessionCreated(ctx context.Context, enc bin.Encoder) (*sessionCreatedBarrier, error) {
 	for {
 		barrier := c.sessionCreated.Load()
 		if barrier == nil {
 			return nil, errSessionCreatedBarrierUnavailable
 		}
-		err := barrier.wait(ctx)
+		err := barrier.waitForPush(ctx, enc)
 		if err != nil && ctx.Err() != nil {
 			return nil, err
 		}
@@ -1581,15 +1598,9 @@ func (c *Conn) pushToReadySession(
 					retrySession = true
 					return
 				}
-				if barrier != nil {
-					select {
-					case <-barrier.done:
-						if barrierErr := barrier.wait(ctx); barrierErr != nil {
-							sendErr = c.notAttemptedPushError(layered, barrierErr)
-							return
-						}
-					default:
-						retrySession = true
+				if barrier != nil && barrier.completed.Load() {
+					if barrierErr := barrier.wait(ctx); barrierErr != nil {
+						sendErr = c.notAttemptedPushError(layered, barrierErr)
 						return
 					}
 				}
@@ -1621,7 +1632,7 @@ func (c *Conn) pushToReadySession(
 			// the session barrier, so wait only after releasing the read lock.
 			c.pushDeliveryMu.RUnlock()
 			lockHeld = false
-			nextBarrier, waitErr := c.waitForSessionCreated(ctx)
+			nextBarrier, waitErr := c.waitForSessionCreated(ctx, enc)
 			if waitErr != nil {
 				sendErr = c.notAttemptedPushError(enc, waitErr)
 				break
@@ -1668,7 +1679,7 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
-	barrier, err := c.waitForSessionCreated(ctx)
+	barrier, err := c.waitForSessionCreated(ctx, enc)
 	if err != nil {
 		return false, fmt.Errorf("push [%T]: %w", enc, c.notAttemptedPushError(enc, err))
 	}
@@ -1704,15 +1715,9 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 					retrySession = true
 					return
 				}
-				if barrier != nil {
-					select {
-					case <-barrier.done:
-						if barrierErr := barrier.wait(ctx); barrierErr != nil {
-							sendErr = c.notAttemptedPushError(layered, barrierErr)
-							return
-						}
-					default:
-						retrySession = true
+				if barrier != nil && barrier.completed.Load() {
+					if barrierErr := barrier.wait(ctx); barrierErr != nil {
+						sendErr = c.notAttemptedPushError(layered, barrierErr)
 						return
 					}
 				}
@@ -1730,7 +1735,7 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 			if retryLayer || encodeFailure != nil || sendErr != nil || !retrySession {
 				break
 			}
-			nextBarrier, waitErr := c.waitForSessionCreated(ctx)
+			nextBarrier, waitErr := c.waitForSessionCreated(ctx, enc)
 			if waitErr != nil {
 				sendErr = c.notAttemptedPushError(enc, waitErr)
 				break
@@ -1865,7 +1870,7 @@ func (c *Conn) PushToAtWatermark(ctx context.Context, owner int64, expectedPts i
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
-	barrier, err := c.waitForSessionCreated(ctx)
+	barrier, err := c.waitForSessionCreated(ctx, enc)
 	if err != nil {
 		return false, false, fmt.Errorf("push [%T]: %w", enc, c.notAttemptedPushError(enc, err))
 	}

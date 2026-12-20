@@ -610,9 +610,15 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				admission:             admission,
 				ackQueued:             true,
 			}
-			if req.sessionCreatedBarrier != nil && requestBodyHasDeclaredLayer(child) {
-				child.sessionCreatedBarrier = req.sessionCreatedBarrier
-				req.sessionCreatedBarrier = nil
+			if barrier := req.sessionCreatedBarrier; barrier != nil {
+				if requestBodyHasDeclaredLayer(child) {
+					child.sessionCreatedBarrier = barrier
+					req.sessionCreatedBarrier = nil
+				} else {
+					// The session notice has been sent. This entry can run for
+					// the entire RPC budget before a later layer is accepted.
+					barrier.layerOnly.Store(true)
+				}
 			}
 			if scheduled, err := s.dispatchConcurrentRPC(c, child, handler); scheduled {
 				if err != nil {
