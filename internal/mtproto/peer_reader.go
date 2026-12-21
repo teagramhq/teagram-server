@@ -155,6 +155,12 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 			continue
 		}
 		if a.binding != binding {
+			// Dispatch must see the original receipt and refuse the
+			// frame if its acknowledged identity has changed.
+			if a.acknowledged.Load() {
+				hold = true
+				break
+			}
 			a = r.conn.classifyReadAheadAcks(frame.frame.Buf, binding)
 			frame.ackAdmission = a
 		}

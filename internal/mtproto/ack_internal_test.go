@@ -1122,8 +1122,9 @@ func TestLateReadAheadAckKeepsDispatchedLeafType(t *testing.T) {
 
 	// handleWithHandler records the top-level ID, then dispatch unwraps to the
 	// leaf. A delayed read-ahead enqueue must not restore that outer wrapper.
-	c.queueInitialRPCAck(messageID, tg.InvokeWithLayerRequestTypeID)
-	c.queueRPCAck(messageID, tg.AuthSignUpRequestTypeID)
+	req := &Request{MsgID: messageID}
+	c.queueInitialRPCAck(req, tg.InvokeWithLayerRequestTypeID)
+	c.queueRPCAck(req, tg.AuthSignUpRequestTypeID)
 	c.queueBoundAckRecords(key.ID, 42, queuedAck{
 		messageID:   messageID,
 		rpcTypeID:   tg.InvokeWithLayerRequestTypeID,

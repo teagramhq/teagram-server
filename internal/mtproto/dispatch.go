@@ -110,6 +110,8 @@ type Request struct {
 	// ackQueued is set when the container or concurrent scheduler already
 	// queued the message's acknowledgement.
 	ackQueued bool
+	// ackAdmission carries the prefetched frame's ACK deadline into dispatch.
+	ackAdmission *readAheadAckAdmission
 	// declaredLayerRecorded is set before concurrent dispatch so a worker does
 	// not apply an older request's wrapper after a newer declaration arrived.
 	declaredLayerRecorded bool
@@ -553,7 +555,7 @@ func (d *Dispatcher) OnMessage(c *Conn, req *Request) error {
 	if c != nil && needsAck(req.seqNo, id) {
 		// Wrapper and gzip constructors are replaced before dispatch. Refresh
 		// the queued acknowledgement with the leaf RPC used by its handler.
-		c.queueRPCAck(req.MsgID, id)
+		c.queueRPCAck(req, id)
 	}
 
 	d.mux.Lock()

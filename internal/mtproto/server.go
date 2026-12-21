@@ -1701,11 +1701,10 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	}
 	if peerReader != nil {
 		conn.onFrameAdmitted = func(bindsAuthorization bool) {
-			conn.admitAckBinding(s)
-			// Prefetch cannot classify frames for a different session.
-			// Once admitted, only actual authorization changes need to
-			// hold later receipts through the handler and binding reread.
-			if !peerReader.enabled || frameAuthHold != bindsAuthorization {
+			published := conn.admitAckBinding(s)
+			// Even an ordinary frame can register a newly signed-in key.
+			// Retry frames held while that registration was in progress.
+			if published || !peerReader.enabled || frameAuthHold != bindsAuthorization {
 				peerReader.prefetch(bindsAuthorization)
 			}
 			frameAuthHold = bindsAuthorization

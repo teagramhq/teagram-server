@@ -187,6 +187,140 @@ func TestFailedSignInReleasesQueuedReceiptsInOrder(t *testing.T) {
 	})
 }
 
+func TestQueuedReceiptsResumeAfterSignInRegistration(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		key := ackTestKey()
+		store := &signInRegistrationAckStore{
+			key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
+		}
+		const signInID, slowID, duringID, afterID = 1 << 32, 2 << 32, 3 << 32, 4 << 32
+		frames := newHeldEOFRegistrationFrameConn(
+			ackTestFrame(t, key, signInID, &tg.AuthSignInRequest{}),
+			ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
+			ackTestFrame(t, key, duringID, &tg.HelpGetConfigRequest{}),
+			ackTestFrame(t, key, afterID, &tg.HelpGetConfigRequest{}),
+		)
+		started, release := make(chan struct{}), make(chan struct{})
+		frames.before = func(served int) {
+			switch served {
+			case 2:
+				<-store.registrationRead
+			case 3:
+				<-started
+			}
+		}
+		var handled []int64
+		server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+			handled = append(handled, req.MsgID)
+			switch req.MsgID {
+			case signInID:
+				store.bound.Store(true)
+				c.MarkAuthorizationBinding()
+			case slowID:
+				close(started)
+				<-release
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}), nil)
+		store.server = server
+		ctx := t.Context()
+		served := make(chan error, 1)
+		go func() { served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil) }()
+		synctest.Wait()
+		time.Sleep(ackDelay)
+		synctest.Wait()
+		if frames.i != 3 || !slices.Equal(handled, []int64{signInID}) || server.Registry().TotalConns() != 0 {
+			t.Errorf("read %d frames, handled %v before registration", frames.i, handled)
+		}
+		if hasAckMessageID(t, frames.registrationTestFrameConn, key, duringID) {
+			t.Error("acknowledged a prefetched frame before registration")
+		}
+		store.releaseRegistrationRead()
+		synctest.Wait()
+		time.Sleep(ackDelay)
+		synctest.Wait()
+		if frames.i != 4 || !slices.Equal(handled, []int64{signInID, slowID}) || len(server.Registry().Conns(7)) != 1 {
+			t.Errorf("read %d frames, handled %v, want the registered handler blocked", frames.i, handled)
+		}
+		for _, id := range []int64{duringID, afterID} {
+			if !hasAckMessageID(t, frames.registrationTestFrameConn, key, id) {
+				t.Errorf("missing ACK for %d at the deadline after registration", id)
+			}
+		}
+		close(release)
+		synctest.Wait()
+		frames.releaseEOF()
+		if err := <-served; !isClientCloseError(err) || !slices.Equal(handled, []int64{signInID, slowID, duringID, afterID}) {
+			t.Errorf("handled %v, serve = %v, want all four requests once in order and EOF", handled, err)
+		}
+	})
+}
+
+func TestQueuedReceiptAcrossOwnerChange(t *testing.T) {
+	t.Parallel()
+	t.Run("pending", func(t *testing.T) { testQueuedReceiptAcrossOwnerChange(t, false) })
+	t.Run("already sent", func(t *testing.T) { testQueuedReceiptAcrossOwnerChange(t, true) })
+}
+
+func testQueuedReceiptAcrossOwnerChange(t *testing.T, sent bool) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		key := ackTestKey()
+		store := &logoutReadAheadAckStore{key: key}
+		store.user.Store(7)
+		const slowID, rebindID, queuedID = 1 << 32, 2 << 32, 3 << 32
+		frames := newHeldEOFRegistrationFrameConn(
+			ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
+			// This frame needs no receipt, so it can observe a new owner at dispatch.
+			authorizationFrame(t, key, 42, rebindID, &tg.HelpGetConfigRequest{}),
+			ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{}),
+		)
+		release, rebound := make(chan struct{}), make(chan struct{})
+		var handled []int64
+		server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+			handled = append(handled, req.MsgID)
+			switch req.MsgID {
+			case slowID:
+				<-release
+			case rebindID:
+				<-rebound
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}), nil)
+		ctx := t.Context()
+		served := make(chan error, 1)
+		go func() { served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil) }()
+		synctest.Wait()
+		if sent {
+			time.Sleep(ackDelay)
+			synctest.Wait()
+		}
+		if got := hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID); got != sent {
+			t.Errorf("receipt under original user = %t, want %t", got, sent)
+		}
+		store.user.Store(8)
+		close(release)
+		synctest.Wait()
+		time.Sleep(ackDelay)
+		synctest.Wait()
+		if !slices.Equal(handled, []int64{slowID, rebindID}) || !hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) {
+			t.Errorf("handled %v, want receipt by the deadline while the second RPC is blocked", handled)
+		}
+		close(rebound)
+		synctest.Wait()
+		frames.releaseEOF()
+		err := <-served
+		if sent {
+			if err != nil || !slices.Equal(handled, []int64{slowID, rebindID}) {
+				t.Errorf("handled %v, serve = %v, want close before dispatching the acknowledged request", handled, err)
+			}
+		} else if !isClientCloseError(err) || !slices.Equal(handled, []int64{slowID, rebindID, queuedID}) {
+			t.Errorf("handled %v, serve = %v, want all three requests once in order and EOF", handled, err)
+		}
+	})
+}
+
 type blockedDispatchStore struct {
 	*logoutReadAheadAckStore
 
@@ -281,6 +415,66 @@ func TestQueuedReceiptDuringDispatchLookup(t *testing.T) {
 	}
 }
 
+func TestDispatchPreservesDueAckDuringReceiptLookup(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		key := ackTestKey()
+		store := &blockedDispatchStore{
+			logoutReadAheadAckStore: &logoutReadAheadAckStore{key: key},
+			started:                 make(chan struct{}),
+			release:                 make(chan struct{}),
+		}
+		store.user.Store(7)
+		const firstID, secondID = 1 << 32, 2 << 32
+		frames := newHeldEOFRegistrationFrameConn(
+			ackTestFrame(t, key, firstID, &tg.HelpGetConfigRequest{}),
+			ackTestFrame(t, key, secondID, &tg.HelpGetConfigRequest{}),
+		)
+		first, second := make(chan struct{}), make(chan struct{})
+		var handled []int64
+		server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+			handled = append(handled, req.MsgID)
+			if req.MsgID == firstID {
+				<-first
+			} else {
+				<-second
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}), nil)
+		ctx := t.Context()
+		served := make(chan error, 1)
+		go func() { served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil) }()
+		synctest.Wait()
+		store.blockNext.Store(true)
+		time.Sleep(ackDelay)
+		synctest.Wait()
+		select {
+		case <-store.started:
+		default:
+			t.Error("receipt lookup did not start at the ACK deadline")
+		}
+		if hasAckMessageID(t, frames.registrationTestFrameConn, key, secondID) {
+			t.Error("second frame acknowledged before either lookup completed")
+		}
+		close(first)
+		synctest.Wait()
+		if !slices.Equal(handled, []int64{firstID, secondID}) {
+			t.Errorf("handled %v, want the second RPC running during the receipt lookup", handled)
+		}
+		close(store.release)
+		synctest.Wait()
+		if !hasAckMessageID(t, frames.registrationTestFrameConn, key, secondID) {
+			t.Error("dispatch restarted the ACK delay while the second RPC was blocked")
+		}
+		close(second)
+		synctest.Wait()
+		frames.releaseEOF()
+		if err := <-served; !isClientCloseError(err) {
+			t.Errorf("serve = %v, want EOF", err)
+		}
+	})
+}
+
 type blockedReceiptStore struct {
 	AuthKeyStore
 
@@ -324,7 +518,7 @@ func TestOrdinaryAckDoesNotWaitForReceiptLookup(t *testing.T) {
 		c.setSession(42)
 		c.admitAckBinding(server)
 		const runningID, queuedID = 1 << 32, 2 << 32
-		c.queueRPCAck(runningID, tg.HelpGetConfigRequestTypeID)
+		c.queueRPCAck(&Request{MsgID: runningID}, tg.HelpGetConfigRequestTypeID)
 		reader := peerFrameReader{conn: c}
 		frame := ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{})
 		reader.resumeHeldAcks([]peerFrameResult{readAheadTestFrame(c, frame)})

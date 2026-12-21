@@ -226,7 +226,7 @@ func (c *Conn) waitForConcurrentRPCs(req *Request) error {
 	}
 	if !req.ackQueued {
 		if id, err := req.BodyBuffer().PeekID(); err == nil && needsAck(req.seqNo, id) {
-			c.queueInitialRPCAck(req.MsgID, id)
+			c.queueInitialRPCAck(req, id)
 			req.ackQueued = true
 		}
 	}
@@ -303,7 +303,7 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 	// A standalone request can spend its entire ACK window waiting for a
 	// worker. Container entries were already queued together at admission.
 	if !req.ackQueued && needsAck(req.seqNo, typeID) {
-		c.queueRPCAck(req.MsgID, typeID)
+		c.queueRPCAck(req, typeID)
 		req.ackQueued = true
 	}
 	packed := req.Buf

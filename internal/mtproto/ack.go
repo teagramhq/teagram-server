@@ -2,6 +2,8 @@ package mtproto
 
 import (
 	"context"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -48,7 +50,8 @@ type readAheadAckAdmission struct {
 	missingBinding bool
 	held           []queuedAck // owned by the peer reader until the preceding hold clears
 	dispatching    bool        // guarded by writeMu
-	acknowledged   bool        // guarded by writeMu
+	due            bool        // guarded by writeMu
+	acknowledged   atomic.Bool // also read by the peer reader after a binding change
 }
 
 // containerAcks returns the ids of the content messages in container, so a
@@ -76,12 +79,12 @@ func (c *Conn) queueAcks(msgIDs ...int64) {
 	for _, id := range msgIDs {
 		acks = append(acks, queuedAck{messageID: id})
 	}
-	c.queueAckRecords(acks...)
+	c.queueAckRecords(nil, acks...)
 }
 
-func (c *Conn) queueRPCAck(messageID int64, rpcTypeID uint32) {
-	c.queueAckRecords(queuedAck{
-		messageID:           messageID,
+func (c *Conn) queueRPCAck(req *Request, rpcTypeID uint32) {
+	c.queueAckRecords(req.ackAdmission, queuedAck{
+		messageID:           req.MsgID,
 		rpcTypeID:           rpcTypeID,
 		typeIDKnown:         true,
 		typeIDAuthoritative: true,
@@ -90,14 +93,22 @@ func (c *Conn) queueRPCAck(messageID int64, rpcTypeID uint32) {
 
 // queueInitialRPCAck records the top-level constructor before wrapper decoding.
 // Dispatch replaces it with the authoritative leaf RPC constructor.
-func (c *Conn) queueInitialRPCAck(messageID int64, rpcTypeID uint32) {
-	c.queueAckRecords(queuedAck{messageID: messageID, rpcTypeID: rpcTypeID, typeIDKnown: true})
+func (c *Conn) queueInitialRPCAck(req *Request, rpcTypeID uint32) {
+	c.queueAckRecords(req.ackAdmission, queuedAck{messageID: req.MsgID, rpcTypeID: rpcTypeID, typeIDKnown: true})
 }
 
-func (c *Conn) queueAckRecords(acks ...queuedAck) {
+func (c *Conn) queueAckRecords(admission *readAheadAckAdmission, acks ...queuedAck) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	c.queueAcksLocked(acks...)
+	// Dispatch can claim a receipt while its flush is reading the key.
+	// Once admitted, the ordinary ACK inherits that expired deadline.
+	if admission != nil && admission.due && admission.binding == c.ackBinding.Load() {
+		admission.due = false
+		if c.ackTimer != nil && c.ackTimer.Stop() {
+			c.ackTimer.Reset(0)
+		}
+	}
 }
 
 // The peer reader must not wait behind a stalled write. Check the binding
@@ -121,7 +132,7 @@ func (c *Conn) claimReadAhead(a *readAheadAckAdmission) *readAheadAckBinding {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	a.dispatching = true
-	if a.acknowledged {
+	if a.acknowledged.Load() {
 		return a.binding
 	}
 	return nil
@@ -196,8 +207,11 @@ func (c *Conn) flushAcks() {
 	for _, ack := range acks {
 		if a := ack.readAhead; a == nil {
 			ordinary = append(ordinary, ack)
-		} else if !a.dispatching && a.binding == binding {
-			receipts = append(receipts, ack)
+		} else if a.binding == binding {
+			a.due = true
+			if !a.dispatching {
+				receipts = append(receipts, ack)
+			}
 		}
 	}
 	if !c.sendAcksAndUnlock(ctx, ordinary) || len(receipts) == 0 {
@@ -265,7 +279,8 @@ func (c *Conn) sendAcksAndUnlock(ctx context.Context, acks []queuedAck) bool {
 	if err == nil {
 		for _, ack := range acks {
 			if ack.readAhead != nil {
-				ack.readAhead.acknowledged = true
+				ack.readAhead.due = false
+				ack.readAhead.acknowledged.Store(true)
 			}
 		}
 	}
@@ -304,15 +319,23 @@ func (b *readAheadAckBinding) matches(r AuthKeyResolution) bool {
 	return b.key == r.key && b.authorizationID == AuthKeyIDInt64(r.AuthorizationKeyID()) && b.userID == r.userID
 }
 
-func (c *Conn) admitAckBinding(s *Server) {
+// admitAckBinding reports whether the reader has a new admission to use.
+func (c *Conn) admitAckBinding(s *Server) bool {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.ackBinding.Load() == nil {
-		c.ackBinding.Store(&readAheadAckBinding{
-			key: c.authKey, authorizationID: c.AuthKeyID(), userID: c.owner, session: c.sessionID,
-			keys: s.keys, pendingLifetime: s.pendingLoginLifetime,
-		})
+	if c.ackBinding.Load() != nil {
+		return false
 	}
+	// The reader reclassifies queued frames under the new admission. An
+	// obsolete receipt for the same ID would mask its replacement.
+	c.pendingAcks = slices.DeleteFunc(c.pendingAcks, func(ack queuedAck) bool {
+		return ack.readAhead != nil
+	})
+	c.ackBinding.Store(&readAheadAckBinding{
+		key: c.authKey, authorizationID: c.AuthKeyID(), userID: c.owner, session: c.sessionID,
+		keys: s.keys, pendingLifetime: s.pendingLoginLifetime,
+	})
+	return true
 }
 
 // Only the reader can release these receipts, in socket order. Keep the

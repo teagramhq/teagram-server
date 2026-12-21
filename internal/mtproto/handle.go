@@ -367,6 +367,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		SessionID:             msg.SessionID,
 		MsgID:                 msg.MessageID,
 		ReceivedAt:            c.frameReceivedAt,
+		ackAdmission:          ackAdmission,
 		seqNo:                 int(msg.SeqNo),
 		Buf:                   b,
 		Ctx:                   ctx,
@@ -465,7 +466,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 	req.rpcTypeIDSet = true
 	setRPCMethodForHandler(req, id, handler)
 	if c != nil && !req.ackQueued && needsAck(req.seqNo, id) {
-		c.queueInitialRPCAck(req.MsgID, id)
+		c.queueInitialRPCAck(req, id)
 	}
 
 	// Containers and acknowledgements are not executed; a container's entries
@@ -574,7 +575,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 			defer admission.finish()
 		}
 		if c != nil {
-			c.queueAckRecords(containerAcks(&container)...)
+			c.queueAckRecords(req.ackAdmission, containerAcks(&container)...)
 		}
 		for i := range container.Messages {
 			// An earlier entry may have committed a temporary key's bind. Later
