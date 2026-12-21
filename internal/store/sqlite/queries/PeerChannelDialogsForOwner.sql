@@ -11,6 +11,7 @@ members AS (
            state.channel_id IS NOT NULL AS status_exists,
            coalesce(dialog_ttl_state.ready, 0) AS dialog_ttl_ready
     FROM channel_participants AS participant
+    JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
     JOIN channel_state AS channel_state ON channel_state.channel_id = participant.channel_id
     LEFT JOIN channel_read_state AS read_state
       ON read_state.channel_id = participant.channel_id AND read_state.user_id = participant.user_id

@@ -249,9 +249,8 @@ func (s *Store) SecretChatByID(ctx context.Context, id int32) (SecretChat, error
 // be the responder; the initiator matches no row.
 //
 // ErrSecretChatStale means the guard rejected the transition — the chat was
-// already accepted, already discarded, withheld, or the caller is not the
-// responder. The
-// guard, not a prior read, is what makes a replayed accept safe: a second one
+// already accepted, discarded or withheld, a party was deleted, or the
+// caller is not the responder. The guard makes a replayed accept safe: a second one
 // that succeeded would rewrite the fingerprint under a chat the initiator has
 // already keyed.
 func (s *Store) AcceptSecretChat(ctx context.Context, id int32, participantID int64, gB []byte, keyFingerprint int64) (SecretChat, error) {

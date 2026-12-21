@@ -5,7 +5,6 @@ AllocatedFileIDCeiling	PostgreSQL function pg_sequence_last_value
 ChannelHistoryUsersForViewer	unnest
 ChannelMessageReactionListForMember	MATERIALIZED CTE
 CloudDraftsForPeers	unnest
-CommonChatsForUsers	cast to text[]
 ConsumeUploadGrants	unnest
 ContactsWithUsers	MATERIALIZED CTE
 DialogUnreadMarksForPeers	unnest

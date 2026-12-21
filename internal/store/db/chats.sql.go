@@ -164,6 +164,7 @@ JOIN chat_admin_events AS event ON event.id = recipient.event_id
 JOIN chat_participants AS participant
   ON participant.chat_id = recipient.chat_id
  AND participant.user_id = recipient.owner_id
+JOIN users AS owner ON owner.id = recipient.owner_id AND owner.deleted_at IS NULL
 WHERE recipient.event_id = $1
   AND recipient.chat_id = event.chat_id
   AND recipient.target_id = event.user_id
@@ -236,6 +237,7 @@ JOIN chat_admin_events AS event
 JOIN chat_participants AS viewer
   ON viewer.chat_id = marker.chat_id
  AND viewer.user_id = marker.owner_id
+JOIN users AS owner ON owner.id = marker.owner_id AND owner.deleted_at IS NULL
 JOIN chat_participants AS target
   ON target.chat_id = marker.chat_id
  AND target.user_id = marker.target_id

@@ -3,6 +3,7 @@
 -- is stable across pages and matches users.getFullUser.common_chats_count.
 -- Broadcast channels are excluded; an active ban excludes a supergroup member
 -- because that member cannot read the channel today.
+-- Keep every peer with the last candidate's id on the same page.
 -- name: CommonChatsForUsers :many
 WITH common_chats AS (
     SELECT c.id,
@@ -40,16 +41,17 @@ WITH common_chats AS (
       ON viewer.channel_id = c.id
      AND viewer.user_id = sqlc.arg(viewer_id)::bigint
      AND (viewer.banned_until IS NULL OR viewer.banned_until <= now())
+    JOIN users AS viewer_user ON viewer_user.id = viewer.user_id AND viewer_user.deleted_at IS NULL
     JOIN channel_participants AS target
       ON target.channel_id = c.id
      AND target.user_id = sqlc.arg(target_id)::bigint
      AND (target.banned_until IS NULL OR target.banned_until <= now())
+    JOIN users AS target_user ON target_user.id = target.user_id AND target_user.deleted_at IS NULL
     WHERE c.megagroup = true
 ), counted AS (
-    SELECT common_chats.*, count(*) OVER()::bigint AS total_count
+    SELECT common_chats.*, count(*) OVER() AS total_count
     FROM common_chats
 ), candidate_page AS (
-    -- Keep every peer with the last candidate's id on the same page.
     SELECT id
     FROM counted
     WHERE sqlc.arg(max_id)::bigint <= 0 OR id < sqlc.arg(max_id)::bigint
@@ -69,7 +71,7 @@ WITH common_chats AS (
            0::bigint AS creator_id,
            0::integer AS version,
            'epoch'::timestamptz AS date,
-           '{}'::text[] AS default_banned_rights,
+           NULL AS default_banned_rights,
            0::bigint AS participant_count,
            NULL::text AS username,
            0::smallint AS member_role,

@@ -1270,3 +1270,21 @@ func ProfilePartsSnapshotHook(s *Store, hook func(ownerID, clientFileID int64)) 
 	s.profilePartsSnapshotHook = hook
 	return prev
 }
+
+type recordingNotifier struct {
+	Notifier
+
+	sent []Notification
+}
+
+func (n *recordingNotifier) Notify(_ context.Context, channel, payload string) error {
+	n.sent = append(n.sent, Notification{Channel: channel, Payload: payload})
+	return nil
+}
+
+// RecordNotificationsForTest captures synchronous post-commit notifications.
+func RecordNotificationsForTest(s *Store) func() []Notification {
+	n := &recordingNotifier{Notifier: s.notifierForUse()}
+	s.notifier = n
+	return func() []Notification { return n.sent }
+}

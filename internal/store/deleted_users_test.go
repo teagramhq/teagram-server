@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/netip"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/teagramhq/teagram-server/internal/store"
+	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
 func tombstoneUser(t *testing.T, s *store.Store, id int64) {
@@ -476,6 +478,17 @@ func TestDeletedChannelCreatorMembershipViews(t *testing.T) {
 		t.Errorf("connected snapshot = %v at %d, err = %v", members, ceiling, err)
 	}
 	for id, want := range map[int64]int{creator.ID: 0, admin.ID: 1} {
+		q := store.QueriesForTest(s)
+		peers, err := q.PeerChannelDialogsForOwner(ctx, db.PeerChannelDialogsForOwnerParams{OwnerID: id, ChannelIds: []int64{ch.ID}})
+		if err != nil || len(peers) != want || (want == 1 && peers[0].TopMessage != "news") {
+			t.Errorf("user %d peer dialogs = %+v, err = %v", id, peers, err)
+		}
+		if unread, err := q.UnreadCountForOwner(ctx, id); err != nil || unread.UnreadCount != 0 {
+			t.Errorf("user %d unread = %+v, err = %v", id, unread, err)
+		}
+		if hits := searchGlobal(t, s, id, "news", nil, 10); len(hits) != want {
+			t.Errorf("user %d global search = %+v", id, hits)
+		}
 		admined, err := s.AdminedPublicChannels(ctx, id)
 		if err != nil || len(admined) != want || (want == 1 && admined[0].Role != 1) {
 			t.Errorf("user %d administered channels = %+v, err = %v", id, admined, err)
@@ -542,5 +555,94 @@ func TestDeletedChannelCreatorFreesOneSeat(t *testing.T) {
 	added, err := s.AddChannelMembers(ctx, ch.ID, admin.ID, []int64{joiner.ID, extra.ID})
 	if err != nil || !slices.Equal(added, []int64{joiner.ID}) {
 		t.Fatalf("admin added %v, %v, want only %d", added, err, joiner.ID)
+	}
+}
+
+func TestDeletedCreatorBetweenSearchReads(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	creator := mustUser(t, s, "+15551509166")
+	ch := mustChannel(t, s, creator.ID, "Search")
+	for id := int64(1); id <= 2; id++ {
+		if _, _, _, err := s.PostChannelMessage(ctx, ch.ID, creator.ID, "orchard", id, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pages := 0
+	store.SetSearchPageHook(s, func() {
+		pages++
+		if pages == 1 {
+			tombstoneUser(t, s, creator.ID)
+		}
+	})
+	defer store.SetSearchPageHook(s, nil)
+	if hits := searchGlobal(t, s, creator.ID, "orchard", nil, 1); len(hits) != 0 || pages != 1 {
+		t.Errorf("got %d hits across %d nonempty key pages, want no hits and only the initial page", len(hits), pages)
+	}
+}
+
+func TestDeletedCreatorCommonSupergroup(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	creator := mustUser(t, s, "+15551509167")
+	member := mustUser(t, s, "+15551509168")
+	ch, err := s.CreateChannel(ctx, creator.ID, "Shared", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddChannelMembers(ctx, ch.ID, creator.ID, []int64{member.ID}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		for viewer, target := range map[int64]int64{creator.ID: member.ID, member.ID: creator.ID} {
+			page, err := s.CommonChatsForUsers(ctx, viewer, target, 0, 10)
+			if err != nil || len(page.Chats) != want || page.Count != int64(want) {
+				t.Errorf("viewer %d common chats = %+v, %v, want %d", viewer, page, err, want)
+			}
+		}
+	}
+	check(1)
+	if left, err := s.LeaveChannel(ctx, ch.ID, member.ID); err != nil || !left {
+		t.Fatalf("leave = %v, %v", left, err)
+	}
+	check(0)
+	if _, err := s.AddChannelMembers(ctx, ch.ID, creator.ID, []int64{member.ID}); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	tombstoneUser(t, s, creator.ID)
+	check(0)
+}
+
+func TestDeletedPartyCannotAcceptSecretChat(t *testing.T) {
+	t.Parallel()
+	for _, party := range []string{"initiator", "responder"} {
+		t.Run(party, func(t *testing.T) {
+			t.Parallel()
+			s := open(t)
+			ctx := t.Context()
+			admin := mustUser(t, s, "+15551509169")
+			member := mustUser(t, s, "+15551509170")
+			ga := gaFor(1)
+			hash := sha256.Sum256(ga)
+			chat, _, err := s.CreateSecretChatRequest(ctx, admin.ID, member.ID, ga, hash[:], 0, store.RateLimitConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			deleted := admin.ID
+			if party == "responder" {
+				deleted = member.ID
+			}
+			tombstoneUser(t, s, deleted)
+			if _, err := s.AcceptSecretChat(ctx, chat.ID, member.ID, gaFor(2), 42); !errors.Is(err, store.ErrSecretChatStale) {
+				t.Errorf("accept = %v, want stale request", err)
+			}
+			if row, err := s.SecretChatByID(ctx, chat.ID); err != nil || row.State != store.SecretChatRequested {
+				t.Errorf("state = %q, err = %v", row.State, err)
+			}
+		})
 	}
 }

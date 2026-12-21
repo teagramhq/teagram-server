@@ -1249,32 +1249,41 @@ func lockMessageSearchPostingBucketsForOwners(ctx context.Context, qtx Querier, 
 // the message rows a delete batch will update. The IDs are sorted before taking
 // row locks so concurrent batches with different message orders share one lock
 // order, and callers must already hold the complete owner-lock set.
-func lockPollsForDeletedMessageCopies(ctx context.Context, qtx Querier, refs []messageCopyRef) error {
+func (s *Store) lockPollsForDeletedMessageCopies(ctx context.Context, qtx Querier, refs []messageCopyRef) error {
 	if len(refs) == 0 {
 		return nil
 	}
-	owners := make([]int64, len(refs))
-	localIDs := make([]int64, len(refs))
-	for i, ref := range refs {
-		owners[i] = ref.ownerID
-		localIDs[i] = ref.localID
+	// SQLite pairs two json_each scans by position. Bound the nested scan
+	// even for whole-chat deletion. Collect every ID before taking any lock.
+	batchSize := len(refs)
+	if s.isSQLite() {
+		batchSize = min(batchSize, 64)
 	}
-	pollIDs, err := qtx.PollIDsForMessageCopies(ctx, db.PollIDsForMessageCopiesParams{
-		OwnerIds: owners,
-		LocalIds: localIDs,
-	})
-	if err != nil {
-		return fmt.Errorf("load polls for delete batch: %w", err)
+	owners := make([]int64, batchSize)
+	localIDs := make([]int64, batchSize)
+	var pollIDs []int64
+	for batch := range slices.Chunk(refs, batchSize) {
+		for i, ref := range batch {
+			owners[i] = ref.ownerID
+			localIDs[i] = ref.localID
+		}
+		ids, err := qtx.PollIDsForMessageCopies(ctx, db.PollIDsForMessageCopiesParams{
+			OwnerIds: owners[:len(batch)],
+			LocalIds: localIDs[:len(batch)],
+		})
+		if err != nil {
+			return fmt.Errorf("load polls for delete batch: %w", err)
+		}
+		pollIDs = append(pollIDs, ids...)
 	}
 	slices.Sort(pollIDs)
 	pollIDs = slices.Compact(pollIDs)
 	for _, pollID := range pollIDs {
-		if _, err = qtx.PollByIDForUpdate(ctx, pollID); errors.Is(err, pgx.ErrNoRows) {
+		if _, err := qtx.PollByIDForUpdate(ctx, pollID); errors.Is(err, pgx.ErrNoRows) {
 			// A concurrent final-copy cleanup may have removed the poll after the
 			// reference query. The corresponding trigger then has no row to lock.
 			continue
-		}
-		if err != nil {
+		} else if err != nil {
 			return fmt.Errorf("lock poll %d for delete batch: %w", pollID, err)
 		}
 	}
@@ -1402,6 +1411,17 @@ type DeleteHistoryResult struct {
 // liveDeleteOwners checks the full batch once under the owner locks. Retained
 // copies confer neither permission to delete nor eligibility for updates.
 func liveDeleteOwners(ctx context.Context, q Querier, owners []int64, callerID int64, refusal error) (map[int64]bool, error) {
+	live, err := liveDeleteOwnerSet(ctx, q, owners)
+	if err != nil {
+		return nil, err
+	}
+	if !live[callerID] {
+		return nil, refusal
+	}
+	return live, nil
+}
+
+func liveDeleteOwnerSet(ctx context.Context, q Querier, owners []int64) (map[int64]bool, error) {
 	ids, err := q.LiveUserIDs(ctx, owners)
 	if err != nil {
 		return nil, fmt.Errorf("load live delete owners: %w", err)
@@ -1409,9 +1429,6 @@ func liveDeleteOwners(ctx context.Context, q Querier, owners []int64, callerID i
 	live := make(map[int64]bool, len(ids))
 	for _, id := range ids {
 		live[id] = true
-	}
-	if !live[callerID] {
-		return nil, refusal
 	}
 	return live, nil
 }
@@ -1464,7 +1481,7 @@ func (s *Store) DeleteHistoryBatch(
 			pollRefs = append(pollRefs, messageCopyRef{ownerID: message.PeerID, localID: message.PeerLocalID})
 		}
 	}
-	if err = lockPollsForDeletedMessageCopies(ctx, qtx, pollRefs); err != nil {
+	if err = s.lockPollsForDeletedMessageCopies(ctx, qtx, pollRefs); err != nil {
 		return DeleteHistoryResult{}, err
 	}
 	if err = lockMessageCopiesForSearchPostings(ctx, qtx, pollRefs); err != nil {
@@ -1569,12 +1586,17 @@ func refreshDialogSummariesAfterDelete(ctx context.Context, qtx Querier, keys ma
 }
 
 func markMessageCopyDeleted(ctx context.Context, qtx Querier, ownerID, localID int64) (int, bool, error) {
+	return deleteMessageCopy(ctx, qtx, ownerID, localID, true)
+}
+
+// Expiry cleans up retained copies even when the owner no longer receives updates.
+func deleteMessageCopy(ctx context.Context, qtx Querier, ownerID, localID int64, deliver bool) (int, bool, error) {
 	changed, err := qtx.SetDeleted(ctx, db.SetDeletedParams{OwnerID: ownerID, LocalID: localID})
 	if err != nil {
 		return 0, false, fmt.Errorf("set deleted: %w", err)
 	}
-	if changed == 0 {
-		return 0, false, nil
+	if changed == 0 || !deliver {
+		return 0, changed != 0, nil
 	}
 	pts, err := bumpPtsOnly(ctx, qtx, ownerID)
 	if err != nil {
@@ -1805,7 +1827,7 @@ func (s *Store) deleteMessagesWithReceipt(
 			pollRefs = append(pollRefs, messageCopyRef{ownerID: m.PeerID, localID: m.PeerLocalID})
 		}
 	}
-	if err = lockPollsForDeletedMessageCopies(ctx, qtx, pollRefs); err != nil {
+	if err = s.lockPollsForDeletedMessageCopies(ctx, qtx, pollRefs); err != nil {
 		return nil, err
 	}
 	if err = lockMessageCopiesForSearchPostings(ctx, qtx, pollRefs); err != nil {

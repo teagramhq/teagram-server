@@ -4,6 +4,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -284,4 +285,80 @@ func TestDeletedUserChatReadHistory(t *testing.T) {
 		t.Errorf("deleted sender receipts = %v, %v", receipts, err)
 	}
 	assertDeletedOwnerUnchanged(t, s, deleted.ID, 2)
+}
+
+func TestDeletedUserChatInfoRecipients(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	creator := mustUser(t, s, "+15551509161")
+	member := mustUser(t, s, "+15551509162")
+	deleted := mustUser(t, s, "+15551509163")
+	chat := chatWith(t, s, creator, member, deleted)
+	_, pending, err := s.SetChatAdmin(ctx, chat.ID, member.ID, creator.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tombstoneUser(t, s, deleted.ID)
+	want := []int64{creator.ID, member.ID}
+	if got, err := s.ChatAdminEventRecipientsByEvent(ctx, pending); err != nil || !slices.Equal(got, want) {
+		t.Errorf("pending admin recipients = %v, %v, want %v", got, err, want)
+	}
+	if markers, err := s.ChatAdminMarkersForMember(ctx, deleted.ID, 10); err != nil || len(markers) != 0 {
+		t.Errorf("pending replay = %v, %v", markers, err)
+	}
+	changed, event, err := s.SetChatAdmin(ctx, chat.ID, member.ID, creator.ID, false)
+	if err != nil || !changed {
+		t.Fatalf("admin change = %v, %v", changed, err)
+	}
+	// A read filter alone would hide new writes to the deleted owner.
+	var pushID, replayID int64
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `SELECT r.event_id, m.event_id
+		FROM chat_admin_event_recipients r
+		JOIN chat_admin_state_markers m USING (owner_id, chat_id, target_id)
+		WHERE r.owner_id = $1`, deleted.ID).Scan(&pushID, &replayID); err != nil || pushID != pending || replayID != pending {
+		t.Errorf("deleted owner push and replay IDs = %d, %d, %v, want unchanged %d", pushID, replayID, err, pending)
+	}
+	if got, err := s.ChatAdminEventRecipientsByEvent(ctx, event); err != nil || !slices.Equal(got, want) {
+		t.Errorf("admin recipients = %v, %v, want %v", got, err, want)
+	}
+	for id, count := range map[int64]int{creator.ID: 1, member.ID: 1, deleted.ID: 0} {
+		markers, err := s.ChatAdminMarkersForMember(ctx, id, 10)
+		if err != nil || len(markers) != count || (count == 1 && markers[0].EventID != event) {
+			t.Errorf("owner %d replay = %v, %v", id, markers, err)
+		}
+	}
+	if changed, got, err := s.SetChatAbout(ctx, chat.ID, creator.ID, "updated"); err != nil || !changed || !slices.Equal(got, want) {
+		t.Errorf("about changed = %v, recipients = %v, %v, want %v", changed, got, err, want)
+	}
+}
+
+func TestDeletedUserExpiryCleanup(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	live := mustUser(t, s, "+15551509164")
+	deleted := mustUser(t, s, "+15551509165")
+	send(t, s, live, deleted, "expires", 1)
+	tombstoneUser(t, s, deleted.ID)
+	if err := store.StoreExecDialectSQLForTest(ctx, s,
+		"UPDATE messages SET expires_at = now() - interval '1 second'",
+		"UPDATE messages SET expires_at = 1700000000000000"); err != nil {
+		t.Fatal(err)
+	}
+	notifications := store.RecordNotificationsForTest(s)
+	if count, more, err := s.SweepExpiredMessageCopies(ctx, 10); err != nil || more || count != 2 {
+		t.Fatalf("expired = %d, more = %v, err = %v", count, more, err)
+	}
+	if count, _, err := s.SweepExpiredMessageCopies(ctx, 10); err != nil || count != 0 {
+		t.Errorf("repeat sweep = %d, %v", count, err)
+	}
+	assertDeletedOwnerUnchanged(t, s, deleted.ID, 1)
+	if events := eventsOf(t, s, live.ID, 1); len(events) != 1 || events[0].Type != store.EventDelete || ptsOf(t, s, live.ID) != 2 {
+		t.Errorf("live expiry events = %+v", events)
+	}
+	want := store.Notification{Channel: store.ChannelUpdates, Payload: strconv.FormatInt(live.ID, 10)}
+	if got := notifications(); !slices.Equal(got, []store.Notification{want}) {
+		t.Errorf("expiry notifications = %v, want %v", got, want)
+	}
 }

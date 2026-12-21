@@ -250,15 +250,9 @@ func (h *handlers) handleAcceptEncryption(r *mtproto.Request) (bin.Encoder, erro
 	}, nil
 }
 
-// staleAcceptError names which terminal state rejected the accept. The guard
-// matches no row for either of them, so the state has to be re-read: the
-// preflight check above only sees a discard that had already committed when the
-// handler started, and a discard landing between that read and the UPDATE would
-// otherwise be reported as an already-accepted chat the client could then wait
-// forever to key.
-//
-// It is on the error path only, so the successful accept still costs one
-// statement. A reload that fails is returned as itself rather than guessed at.
+// staleAcceptError reloads the state only after the guarded update failed.
+// Another request may have accepted or discarded the chat since preflight.
+// A still-pending chat is unavailable when either account has been deleted.
 func (h *handlers) staleAcceptError(ctx context.Context, chatID int32) error {
 	chat, err := h.store.SecretChatByID(ctx, chatID)
 	if errors.Is(err, store.ErrSecretChatNotFound) {
@@ -271,6 +265,9 @@ func (h *handlers) staleAcceptError(ctx context.Context, chatID int32) error {
 	}
 	if chat.State == store.SecretChatDiscarded {
 		return errEncryptionAlreadyDeclined
+	}
+	if chat.State == store.SecretChatRequested {
+		return errEncryptionIDInvalid
 	}
 	return errEncryptionAlreadyAccepted
 }

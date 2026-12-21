@@ -443,7 +443,7 @@ func TestSetChatTitleRejectsRestrictedMember(t *testing.T) {
 	if !errors.Is(err, store.ErrChatAdminRequired) {
 		t.Fatalf("member rename: err = %v, want ErrChatAdminRequired", err)
 	}
-	if !reflect.DeepEqual(got, store.Chat{}) || perOwner != nil {
+	if !reflect.DeepEqual(got, store.ChatEdit{}) || perOwner != nil {
 		t.Fatalf("rejected rename: chat=%+v perOwner=%+v, want zero/nil", got, perOwner)
 	}
 	stored, ok, err := s.ChatByID(ctx, chat.ID)

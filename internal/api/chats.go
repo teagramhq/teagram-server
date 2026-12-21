@@ -120,30 +120,24 @@ func (h *handlers) createdChatRoster(ctx context.Context, chatID int64, memberID
 //
 // Only the caller's pts goes on the wire. The roster includes deleted members
 // retained in the chat even though they no longer receive service messages.
-func (h *handlers) chatUpdate(ctx context.Context, callerID int64, chat store.Chat, sender store.Message, perOwner map[int64]int, createUsers []int64) (*tg.Updates, error) {
+func (h *handlers) chatUpdate(ctx context.Context, callerID int64, edit store.ChatEdit, sender store.Message, perOwner map[int64]int) (*tg.Updates, error) {
 	files, err := h.loadFiles(ctx, []store.Message{sender})
 	if err != nil {
 		return nil, err
 	}
-	ids := make(map[int64]bool, len(perOwner))
-	if createUsers != nil {
-		for _, uid := range createUsers {
-			ids[uid] = true
-		}
-	} else {
-		participants, err := h.store.Participants(ctx, chat.ID)
-		if err != nil {
-			return nil, err
-		}
-		for _, participant := range participants {
-			ids[participant.UserID] = true
-		}
+	ids := make(map[int64]bool, len(edit.MemberIDs))
+	for _, uid := range edit.MemberIDs {
+		ids[uid] = true
+	}
+	var createUsers []int64
+	if sender.Action == store.ChatActionCreate {
+		createUsers = edit.MemberIDs
 	}
 	users, err := h.loadUsers(ctx, ids, callerID)
 	if err != nil {
 		return nil, err
 	}
-	wireChat, err := h.chatToTL(ctx, chat, len(ids), callerID)
+	wireChat, err := h.chatToTL(ctx, edit.Chat, len(ids), callerID)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +254,7 @@ func (h *handlers) handleCreateChat(r *mtproto.Request) (bin.Encoder, error) {
 	}
 	h.notifyOwners(completionCtx, perOwner, 0)
 
-	ups, err := h.chatUpdate(completionCtx, r.UserID, chat, sender, perOwner, roster)
+	ups, err := h.chatUpdate(completionCtx, r.UserID, store.ChatEdit{Chat: chat, MemberIDs: roster}, sender, perOwner)
 	if err != nil {
 		h.log.Error("create chat updates", "chat_id", chat.ID, "err", err)
 		return nil, errInternal
@@ -342,7 +336,7 @@ func (h *handlers) handleEditChatTitle(r *mtproto.Request) (bin.Encoder, error) 
 	}
 	h.notifyOwners(r.Ctx, perOwner, 0)
 
-	ups, err := h.chatUpdate(r.Ctx, r.UserID, chat, sender, perOwner, nil)
+	ups, err := h.chatUpdate(r.Ctx, r.UserID, chat, sender, perOwner)
 	if err != nil {
 		h.log.Error("edit chat title updates", "chat_id", chat.ID, "err", err)
 		return nil, errInternal
@@ -444,7 +438,7 @@ func (h *handlers) handleEditChatPhoto(r *mtproto.Request) (bin.Encoder, error) 
 		return &tg.Updates{Updates: []tg.UpdateClass{}, Date: int(h.now().Unix())}, nil
 	}
 	h.notifyOwners(r.Ctx, perOwner, 0)
-	updates, err := h.chatUpdate(r.Ctx, r.UserID, chat, sender, perOwner, nil)
+	updates, err := h.chatUpdate(r.Ctx, r.UserID, chat, sender, perOwner)
 	if err != nil {
 		h.log.Error("edit chat photo updates", "chat_id", req.ChatID, "err", err)
 		return nil, errInternal

@@ -1708,6 +1708,7 @@ const channelMessageTombstonesForMember = `-- name: ChannelMessageTombstonesForM
 SELECT cm.channel_id, cm.local_id
 FROM channel_messages cm
 JOIN channel_participants cp ON cp.channel_id = cm.channel_id AND cp.user_id = $1::bigint
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
 WHERE cm.channel_id = $2::bigint
   AND cm.local_id = ANY($3::bigint[])
   AND cm.deleted = true
@@ -1997,6 +1998,7 @@ SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date
        cm.post_author, cm.entities
 FROM channel_messages cm
 JOIN channel_participants cp ON cp.channel_id = cm.channel_id AND cp.user_id = $1::bigint
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
 WHERE cm.channel_id = $2::bigint
   AND cm.local_id = ANY($3::bigint[])
   AND cm.deleted = false

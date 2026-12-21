@@ -3507,8 +3507,25 @@ func (q *sqliteQuerier) CommitDialogFilterMutation(ctx context.Context, arg db.C
 }
 
 func (q *sqliteQuerier) CommonChatsForUsers(ctx context.Context, arg db.CommonChatsForUsersParams) ([]db.CommonChatsForUsersRow, error) {
-	var zero0 []db.CommonChatsForUsersRow
-	return zero0, &QueryNotPortedError{Query: "CommonChatsForUsers"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.CommonChatsForUsersParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.CommonChatsForUsersRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.CommonChatsForUsers(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.CommonChatsForUsersRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.CommonChatsForUsersRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.CommonChatsForUsersRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) CompleteChannelDeletionPosts(ctx context.Context, channelID int64) (int64, error) {

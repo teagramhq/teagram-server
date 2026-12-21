@@ -282,3 +282,36 @@ func TestDeletedChannelCreatorHasNoRights(t *testing.T) {
 		}
 	}
 }
+
+func TestAcceptEncryptionDeletedParty(t *testing.T) {
+	t.Parallel()
+	for _, party := range []string{"initiator", "responder"} {
+		t.Run(party, func(t *testing.T) {
+			t.Parallel()
+			s, dsn := openStoreDSN(t)
+			a, b := twoUsersFor(t, s, "+15551509231", "+15551509232")
+			waiting := requestChat(t, s, a, b)
+			id := int32(waiting.ID) //nolint:gosec // server-allocated int32 id
+			deleted := a
+			if party == "responder" {
+				deleted = b
+			}
+			channelExec(t, t.Context(), dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", deleted)
+			listener := notificationListener(t, dsn)
+			if _, err := listener.Exec(t.Context(), "LISTEN "+store.ChannelEncryption); err != nil {
+				t.Fatal(err)
+			}
+			_, err := api.AcceptEncryptionForTest(s, b, &tg.MessagesAcceptEncryptionRequest{
+				Peer: api.InputEncryptedChat(b, id), GB: validGB(), KeyFingerprint: 12,
+			})
+			if err == nil || rpcMessage(t, err) != "ENCRYPTION_ID_INVALID" {
+				t.Errorf("accept returned %v, want ENCRYPTION_ID_INVALID", err)
+			}
+			chat, err := s.SecretChatByID(t.Context(), id)
+			if err != nil || chat.State != store.SecretChatRequested || chat.KeyFingerprint != 0 {
+				t.Errorf("request state = %q, fingerprint = %d, err = %v", chat.State, chat.KeyFingerprint, err)
+			}
+			assertNoReadHistoryNotification(t, listener)
+		})
+	}
+}

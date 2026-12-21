@@ -67,6 +67,10 @@ func (s *Store) SweepExpiredMessageCopies(ctx context.Context, batchSize int) (i
 	if err = lockOwners(ctx, tx, ownerIDs...); err != nil {
 		return 0, false, err
 	}
+	live, err := liveDeleteOwnerSet(ctx, qtx, ownerIDs)
+	if err != nil {
+		return 0, false, err
+	}
 	var rows []db.ExpiredMessageCopyRowsForDeleteRow
 	for _, ownerID := range ownerIDs {
 		ownerRows, selectErr := qtx.ExpiredMessageCopyRowsForDelete(ctx, db.ExpiredMessageCopyRowsForDeleteParams{
@@ -82,7 +86,7 @@ func (s *Store) SweepExpiredMessageCopies(ctx context.Context, batchSize int) (i
 	for i, row := range rows {
 		refs[i] = messageCopyRef{ownerID: row.OwnerID, localID: row.LocalID}
 	}
-	if err = lockPollsForDeletedMessageCopies(ctx, qtx, refs); err != nil {
+	if err = s.lockPollsForDeletedMessageCopies(ctx, qtx, refs); err != nil {
 		return 0, false, err
 	}
 	if err = lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
@@ -93,7 +97,7 @@ func (s *Store) SweepExpiredMessageCopies(ctx context.Context, batchSize int) (i
 	changedOwners := make(map[int64]struct{})
 	refresh := make(map[messageDeleteDialog]struct{})
 	for _, row := range rows {
-		_, changed, deleteErr := markMessageCopyDeleted(ctx, qtx, row.OwnerID, row.LocalID)
+		_, changed, deleteErr := deleteMessageCopy(ctx, qtx, row.OwnerID, row.LocalID, live[row.OwnerID])
 		if deleteErr != nil {
 			return 0, false, fmt.Errorf("expire message copy %d:%d: %w", row.OwnerID, row.LocalID, deleteErr)
 		}
@@ -101,7 +105,9 @@ func (s *Store) SweepExpiredMessageCopies(ctx context.Context, batchSize int) (i
 			continue
 		}
 		deleted++
-		changedOwners[row.OwnerID] = struct{}{}
+		if live[row.OwnerID] {
+			changedOwners[row.OwnerID] = struct{}{}
+		}
 		refresh[messageDeleteDialog{
 			ownerID: row.OwnerID, peerType: PeerType(row.PeerType), peerID: row.PeerID,
 		}] = struct{}{}
@@ -357,42 +363,42 @@ func historyTTLMessageParams(ownerID, fromID, peerID, localID, peerLocalID int64
 // change-info authority and chat/member locks as a title edit.
 func (s *Store) SetChatHistoryTTL(
 	ctx context.Context, chatID, callerID int64, period int, budget RateLimitConfig,
-) (chat Chat, sender Message, perOwner map[int64]int, changed bool, err error) {
+) (chat ChatEdit, sender Message, perOwner map[int64]int, changed bool, err error) {
 	if !ValidHistoryTTLPeriod(period) {
-		return Chat{}, Message{}, nil, false, ErrHistoryTTLPeriodInvalid
+		return ChatEdit{}, Message{}, nil, false, ErrHistoryTTLPeriodInvalid
 	}
 	m, err := s.beginChatMutation(ctx, chatID, callerID)
 	if err != nil {
-		return Chat{}, Message{}, nil, false, err
+		return ChatEdit{}, Message{}, nil, false, err
 	}
 	defer func() { _ = m.tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	if !m.canChangeInfo(callerID) {
-		return Chat{}, Message{}, nil, false, ErrChatAdminRequired
+		return ChatEdit{}, Message{}, nil, false, ErrChatAdminRequired
 	}
 	if int(m.chat.TtlPeriod) == period {
-		return chatFromRow(m.chat), Message{}, nil, false, nil
+		return m.edit(m.chat), Message{}, nil, false, nil
 	}
 	if err = m.lockOwners(ctx); err != nil {
-		return Chat{}, Message{}, nil, false, err
+		return ChatEdit{}, Message{}, nil, false, err
 	}
 	if err = s.consumeRateLimitTx(ctx, m.qtx, callerID,
 		fmt.Sprintf("history_ttl_chat_%d", chatID), budget, 1); err != nil {
-		return Chat{}, Message{}, nil, false, err
+		return ChatEdit{}, Message{}, nil, false, err
 	}
 	row, err := m.qtx.SetChatHistoryTTL(ctx, db.SetChatHistoryTTLParams{ChatID: chatID, TtlPeriod: historyTTLPeriodValue(period)})
 	if err != nil {
-		return Chat{}, Message{}, nil, false, fmt.Errorf("set chat history TTL: %w", err)
+		return ChatEdit{}, Message{}, nil, false, fmt.Errorf("set chat history TTL: %w", err)
 	}
 	sender, perOwner, _, err = fanOut(ctx, m.tx, m.qtx, s.log, FanOut{
 		ChatID: chatID, FromID: callerID, Action: ChatActionSetMessagesTTL, TTLPeriod: period,
 	})
 	if err != nil {
-		return Chat{}, Message{}, nil, false, err
+		return ChatEdit{}, Message{}, nil, false, err
 	}
 	if err = m.tx.Commit(ctx); err != nil {
-		return Chat{}, Message{}, nil, false, fmt.Errorf("commit chat history TTL: %w", err)
+		return ChatEdit{}, Message{}, nil, false, fmt.Errorf("commit chat history TTL: %w", err)
 	}
-	return chatFromRow(row), sender, perOwner, true, nil
+	return m.edit(row), sender, perOwner, true, nil
 }
 
 // SetChannelHistoryTTL changes a channel's future-post TTL under the same
