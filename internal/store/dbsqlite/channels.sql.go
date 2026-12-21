@@ -16,6 +16,7 @@ SELECT c.id, c.title, c.about, c.creator_id, c.megagroup, c.version, c.date,
        c.pinned_message_id, c.signatures, un.handle, p.role
 FROM channel_participants p
 JOIN channels c ON c.id = p.channel_id
+JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
 JOIN usernames un ON un.owner_type = 'channel' AND un.owner_id = c.id
 WHERE p.user_id = ?1
   AND p.role >= 1
@@ -189,6 +190,7 @@ const channelDeliverySnapshot = `-- name: ChannelDeliverySnapshot :many
 SELECT participant.*, state.pts
 FROM channel_participants AS participant
 JOIN channel_state AS state ON state.channel_id = participant.channel_id
+JOIN users AS u ON u.id = participant.user_id AND u.deleted_at IS NULL
 WHERE participant.channel_id = ?1
 ORDER BY participant.user_id;
 
@@ -249,6 +251,7 @@ const channelDeliverySnapshotForUsers = `-- name: ChannelDeliverySnapshotForUser
 SELECT participant.*, state.pts
 FROM channel_participants AS participant
 JOIN channel_state AS state ON state.channel_id = participant.channel_id
+JOIN users AS u ON u.id = participant.user_id AND u.deleted_at IS NULL
 WHERE participant.channel_id = CAST(?1 AS INTEGER)
   AND participant.user_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 ORDER BY participant.user_id;
@@ -324,6 +327,7 @@ members AS (
            coalesce(dialog_ttl_state.ready, 0) AS dialog_ttl_ready
     FROM channel_participants AS participant
     JOIN channels AS channel ON channel.id = participant.channel_id
+    JOIN users AS u ON u.id = participant.user_id AND u.deleted_at IS NULL
     LEFT JOIN channel_read_state AS read_state
       ON read_state.channel_id = participant.channel_id AND read_state.user_id = participant.user_id
     LEFT JOIN channel_post_summary_state AS state ON state.channel_id = participant.channel_id
@@ -2230,6 +2234,7 @@ SELECT c.id, c.title, c.about, c.creator_id, c.megagroup, c.version, c.date,
        c.pinned_message_id, c.signatures, un.handle, p.role
 FROM channels c
 JOIN channel_participants p ON p.channel_id = c.id AND p.user_id = ?1
+JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
 LEFT JOIN usernames un ON un.owner_type = 'channel' AND un.owner_id = c.id
 WHERE c.id IN (
     SELECT tc.id FROM channels tc

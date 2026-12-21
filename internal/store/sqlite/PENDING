@@ -21,7 +21,6 @@ InsertLastSeenPrivacyDisallowedUsers	unnest
 LiveProfilePhotosForDeletion	cast to bigint[]
 MarkPhotoFileStored	cast to text[]
 MessageReactionListForOwner	MATERIALIZED CTE
-PollIDsForMessageCopies	unnest
 PollVotersPage	PostgreSQL string aggregate
 ProfilePhotosByOwner	MATERIALIZED CTE
 RemoveProfilePhotoStateEntries	cast to bigint[]

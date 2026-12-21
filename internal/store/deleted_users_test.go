@@ -446,6 +446,53 @@ func TestDeletedUserChannelMembership(t *testing.T) {
 	}
 }
 
+func TestDeletedChannelCreatorMembershipViews(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	creator := mustUser(t, s, "+15551509151")
+	admin := mustUser(t, s, "+15551509152")
+	ch := mustChannel(t, s, creator.ID, "Orchard")
+	if err := s.EditChannelUsername(ctx, ch.ID, creator.ID, "orchardnews"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddChannelMembers(ctx, ch.ID, creator.ID, []int64{admin.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetChannelRoleWithRights(ctx, ch.ID, creator.ID, admin.ID, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	tombstoneUser(t, s, creator.ID)
+	_, pts, _, err := s.PostChannelMessage(ctx, ch.ID, admin.ID, "news", 1, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	members, ceiling, err := s.ChannelDeliverySnapshot(ctx, ch.ID)
+	if err != nil || ceiling != pts || len(members) != 1 || members[0].UserID != admin.ID {
+		t.Errorf("delivery snapshot = %v at %d, err = %v", members, ceiling, err)
+	}
+	members, ceiling, err = s.ChannelDeliverySnapshotForUsers(ctx, ch.ID, []int64{creator.ID, admin.ID})
+	if err != nil || ceiling != pts || len(members) != 1 || members[0].UserID != admin.ID {
+		t.Errorf("connected snapshot = %v at %d, err = %v", members, ceiling, err)
+	}
+	for id, want := range map[int64]int{creator.ID: 0, admin.ID: 1} {
+		admined, err := s.AdminedPublicChannels(ctx, id)
+		if err != nil || len(admined) != want || (want == 1 && admined[0].Role != 1) {
+			t.Errorf("user %d administered channels = %+v, err = %v", id, admined, err)
+		}
+		dialogs, err := s.ChannelDialogsForUser(ctx, id)
+		if err != nil || len(dialogs) != want || (want == 1 && dialogs[0].Member.Role != 1) {
+			t.Errorf("user %d dialogs = %+v, err = %v", id, dialogs, err)
+		}
+		for _, query := range []string{"Orchard", "orchardnews"} {
+			matches, err := s.SearchMemberChannels(ctx, id, query, 10)
+			if err != nil || len(matches) != want || (want == 1 && matches[0].Member.Role != 1) {
+				t.Errorf("user %d member search %q = %+v, err = %v", id, query, matches, err)
+			}
+		}
+	}
+}
+
 func TestDeletedChannelCreatorFreesOneSeat(t *testing.T) {
 	t.Parallel()
 	s := open(t)

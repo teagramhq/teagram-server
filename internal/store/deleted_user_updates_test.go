@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"errors"
 	"maps"
 	"slices"
 	"testing"
@@ -16,6 +17,97 @@ func assertDeletedOwnerUnchanged(t *testing.T, s *store.Store, ownerID int64, be
 	if events := eventsOf(t, s, ownerID, before); len(events) != 0 {
 		t.Errorf("deleted owner events = %+v", events)
 	}
+}
+
+func TestDeletedCreatorCannotRevokeChatMessage(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	creator := mustUser(t, s, "+15551509142")
+	author := mustUser(t, s, "+15551509143")
+	member := mustUser(t, s, "+15551509144")
+	chat := chatWith(t, s, creator, author, member)
+	_, owners := sendChat(t, s, store.FanOut{ChatID: chat.ID, FromID: author.ID, Text: "keep", RandomID: 1})
+	tombstoneUser(t, s, creator.ID)
+	if targets, err := s.DeleteMessages(t.Context(), creator.ID, []int64{1}, true); !errors.Is(err, store.ErrMessageInvalid) || len(targets) != 0 {
+		t.Errorf("revoke targets = %v, err = %v", targets, err)
+	}
+	for id, before := range owners {
+		if msg := msgAt(t, s, id, 1); msg.Deleted || msg.Text != "keep" {
+			t.Errorf("owner %d lost message after refused revoke", id)
+		}
+		if pts, events := ptsOf(t, s, id), eventsOf(t, s, id, before); pts != before || len(events) != 0 {
+			t.Errorf("owner %d pts = %d, events = %v", id, pts, events)
+		}
+	}
+}
+
+func TestDeletedUserRevokeUpdates(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	author := mustUser(t, s, "+15551509145")
+	member := mustUser(t, s, "+15551509146")
+	deleted := mustUser(t, s, "+15551509147")
+	chat := chatWith(t, s, author, member, deleted)
+	group, _ := sendChat(t, s, store.FanOut{ChatID: chat.ID, FromID: author.ID, Text: "group", RandomID: 1})
+	direct := send(t, s, author, deleted, "direct", 2)
+	send(t, s, author, deleted, "history", 3)
+	tombstoneUser(t, s, deleted.ID)
+	targets, err := s.DeleteMessages(ctx, author.ID, []int64{group.LocalID, direct.LocalID}, true)
+	if err != nil || !maps.Equal(targets, map[int64]int{author.ID: 5, member.ID: 2}) {
+		t.Errorf("mixed revoke targets = %v, err = %v", targets, err)
+	}
+	assertDeletedOwnerUnchanged(t, s, deleted.ID, 3)
+	result, err := s.DeleteHistoryBatch(ctx, author.ID, store.PeerTypeUser, deleted.ID, 0, true, false)
+	if err != nil || !maps.Equal(result.PerOwner, map[int64]int{author.ID: 6}) || result.PtsCount != 1 {
+		t.Errorf("history revoke = %+v, err = %v", result, err)
+	}
+	assertDeletedOwnerUnchanged(t, s, deleted.ID, 3)
+	for _, owner := range []struct {
+		id     int64
+		before int
+		want   []int64
+	}{{author.ID, 3, []int64{1, 2, 3}}, {member.ID, 1, []int64{1}}} {
+		removed := make([]int64, 0, len(owner.want))
+		for _, event := range eventsOf(t, s, owner.id, owner.before) {
+			if event.Type != store.EventDelete || !msgAt(t, s, owner.id, event.LocalID).Deleted {
+				t.Errorf("owner %d unexpected delete event = %+v", owner.id, event)
+			}
+			removed = append(removed, event.LocalID)
+		}
+		if !slices.Equal(removed, owner.want) {
+			t.Errorf("owner %d delete events = %v, want %v", owner.id, removed, owner.want)
+		}
+	}
+}
+
+func TestDeletedUserChatDeletionUpdates(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	creator := mustUser(t, s, "+15551509148")
+	member := mustUser(t, s, "+15551509149")
+	deleted := mustUser(t, s, "+15551509150")
+	chat := chatWith(t, s, creator, member, deleted)
+	sendChat(t, s, store.FanOut{ChatID: chat.ID, FromID: member.ID, Text: "group", RandomID: 1})
+	tombstoneUser(t, s, deleted.ID)
+	result, err := s.DeleteChat(ctx, chat.ID, creator.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := participantIDs(t, s, chat.ID); len(ids) != 0 {
+		t.Errorf("remaining participants = %v", ids)
+	}
+	if !maps.Equal(result.OwnerPts, map[int64]int{creator.ID: 2, member.ID: 2}) || len(result.RemovalEvents) != 2 {
+		t.Errorf("chat deletion = %+v", result)
+	}
+	for _, id := range []int64{creator.ID, member.ID, deleted.ID} {
+		event, ok, err := s.ChatRemovalEventForOwnerChat(ctx, id, chat.ID)
+		if err != nil || ok != (id != deleted.ID) || (ok && !slices.Contains(result.RemovalEvents, event)) {
+			t.Errorf("owner %d removal = %+v, ok = %v, err = %v", id, event, ok, err)
+		}
+	}
+	assertDeletedOwnerUnchanged(t, s, deleted.ID, 1)
 }
 
 func TestDeletedUserPollUpdates(t *testing.T) {

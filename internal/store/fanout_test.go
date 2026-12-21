@@ -221,7 +221,6 @@ func TestSendChatMessageRandomIDDedup(t *testing.T) {
 }
 
 func TestSendChatMessageRetryRefusesErasedFile(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -255,7 +254,6 @@ func TestSendChatMessageRetryRefusesErasedFile(t *testing.T) {
 }
 
 func TestSendChatMessageUsesActiveOwnerLocalReplyCopies(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -322,7 +320,6 @@ func TestSendChatMessageUsesActiveOwnerLocalReplyCopies(t *testing.T) {
 }
 
 func TestSendChatMessageRetryKeepsReplyAfterTargetDeletion(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -467,7 +464,6 @@ func TestEditChatMessageEveryCopy(t *testing.T) {
 }
 
 func TestDeleteChatMessageEveryCopy(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -506,7 +502,6 @@ func TestDeleteChatMessageEveryCopy(t *testing.T) {
 // service-message guard would buy nothing if the announcement stayed
 // deletable.
 func TestDeleteChatMessageAuthorization(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -765,7 +760,6 @@ func TestChatWriteSkipsMemberRemovedAfterSend(t *testing.T) {
 // sentinel every 1:1 row carries, so a chat-peer row holding it must be rejected
 // rather than walked as a fan-out, which would reach the whole 1:1 table.
 func TestChatWriteNeverTouchesOneToOneRows(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1055,7 +1049,6 @@ func TestEditRejectsChatServiceMessage(t *testing.T) {
 // may not be the author, and the author may have left the chat; what the caller
 // may not do is touch a second member's row, pts or event log.
 func TestDeleteChatMessageSelfOnly(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1229,7 +1222,6 @@ func TestDeleteChatMessageSelfOnlyByDepartedAuthor(t *testing.T) {
 // chat target deletes only the caller's copy, and a missing id still fails the
 // whole batch with no changes.
 func TestDeleteMessagesSelfOnlyAcrossPeerTypes(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1314,7 +1306,6 @@ func TestDeleteMessagesSelfOnlyAcrossPeerTypes(t *testing.T) {
 // types: the chat target takes its whole fan-out with it, the 1:1 target takes
 // only its mirror, and a missing id still fails the whole batch.
 func TestDeleteMessagesAcrossChatAndOneToOne(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

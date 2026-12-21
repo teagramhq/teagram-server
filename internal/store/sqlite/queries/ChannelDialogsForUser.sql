@@ -12,6 +12,7 @@ members AS (
            coalesce(dialog_ttl_state.ready, 0) AS dialog_ttl_ready
     FROM channel_participants AS participant
     JOIN channels AS channel ON channel.id = participant.channel_id
+    JOIN users AS u ON u.id = participant.user_id AND u.deleted_at IS NULL
     LEFT JOIN channel_read_state AS read_state
       ON read_state.channel_id = participant.channel_id AND read_state.user_id = participant.user_id
     LEFT JOIN channel_post_summary_state AS state ON state.channel_id = participant.channel_id

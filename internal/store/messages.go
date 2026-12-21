@@ -1376,13 +1376,13 @@ func editChatMessage(ctx context.Context, tx Tx, qtx Querier, pre db.Message, te
 // to notify.
 //
 // revoke controls which side of a delete a message has. For a user-peer message
-// true soft-deletes both the owner row and the mirror row and bumps both users'
+// true soft-deletes the owner row and any live peer's mirror and bumps their
 // pts, false deletes only the caller's row and bumps only the caller's pts,
 // leaving the peer's row, pts and event log untouched. For a chat message
 // false deletes only the caller's copy and bumps only the caller's pts: any
 // member may clear any message from their own view, including one they did not
 // write, and a caller who has left the chat may clear a retained copy. True
-// walks every current member's copy of the fan-out, so only the author or chat
+// walks every live current member's copy of the fan-out, so only the author or chat
 // creator may take it, a service message may not be deleted at all, and the
 // caller must still be a member of every chat the batch touches. A batch may
 // span several chats and both peer types; each message behaves per the rule for
@@ -1397,6 +1397,23 @@ type DeleteHistoryResult struct {
 	PtsCount int
 	Offset   int
 	PerOwner map[int64]int
+}
+
+// liveDeleteOwners checks the full batch once under the owner locks. Retained
+// copies confer neither permission to delete nor eligibility for updates.
+func liveDeleteOwners(ctx context.Context, q Querier, owners []int64, callerID int64, refusal error) (map[int64]bool, error) {
+	ids, err := q.LiveUserIDs(ctx, owners)
+	if err != nil {
+		return nil, fmt.Errorf("load live delete owners: %w", err)
+	}
+	live := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		live[id] = true
+	}
+	if !live[callerID] {
+		return nil, refusal
+	}
+	return live, nil
 }
 
 // DeleteHistoryBatch removes at most deleteHistoryBatchSize live messages from
@@ -1427,6 +1444,11 @@ func (s *Store) DeleteHistoryBatch(
 	if err = lockOwners(ctx, tx, lockIDs...); err != nil {
 		return DeleteHistoryResult{}, err
 	}
+	live, err := liveDeleteOwners(ctx, qtx, lockIDs, ownerID, ErrMessageInvalid)
+	if err != nil {
+		return DeleteHistoryResult{}, err
+	}
+	revokeMirror := revoke && peerID != ownerID && live[peerID]
 
 	rows, err := qtx.DeleteHistoryBatch(ctx, db.DeleteHistoryBatchParams{
 		OwnerID: ownerID, PeerType: int16(peerType), PeerID: peerID,
@@ -1438,7 +1460,7 @@ func (s *Store) DeleteHistoryBatch(
 	pollRefs := make([]messageCopyRef, 0, len(rows)*2)
 	for _, message := range rows {
 		pollRefs = append(pollRefs, messageCopyRef{ownerID: ownerID, localID: message.LocalID})
-		if revoke && peerID != ownerID && message.PeerLocalID > 0 {
+		if revokeMirror && message.PeerLocalID > 0 {
 			pollRefs = append(pollRefs, messageCopyRef{ownerID: message.PeerID, localID: message.PeerLocalID})
 		}
 	}
@@ -1455,7 +1477,7 @@ func (s *Store) DeleteHistoryBatch(
 	if justClear {
 		refresh[messageDeleteDialog{ownerID: ownerID, peerType: peerType, peerID: peerID}] = struct{}{}
 	}
-	if revoke && peerID != ownerID {
+	if revokeMirror {
 		refresh[messageDeleteDialog{ownerID: peerID, peerType: PeerTypeUser, peerID: ownerID}] = struct{}{}
 	}
 	for _, message := range rows {
@@ -1469,7 +1491,7 @@ func (s *Store) DeleteHistoryBatch(
 		perOwner[ownerID] = ownerPts
 		ptsCount++
 
-		if !revoke || peerID == ownerID || message.PeerLocalID == 0 {
+		if !revokeMirror || message.PeerLocalID == 0 {
 			continue
 		}
 		peerPts, peerChanged, deleteErr := markMessageCopyDeleted(ctx, qtx, message.PeerID, message.PeerLocalID)
@@ -1682,6 +1704,10 @@ func (s *Store) deleteMessagesWithReceipt(
 	if err = lockOwners(ctx, tx, lockIDs...); err != nil {
 		return nil, err
 	}
+	live, err := liveDeleteOwners(ctx, qtx, lockIDs, ownerID, ErrMessageInvalid)
+	if err != nil {
+		return nil, err
+	}
 	if receipt != nil {
 		lookup, lookupErr := lookupMessageDeleteReceipt(ctx, qtx, receipt.identity, receipt.request)
 		if lookupErr != nil {
@@ -1723,6 +1749,11 @@ func (s *Store) deleteMessagesWithReceipt(
 		}
 		if !set[ownerID] {
 			return nil, ErrMessageInvalid
+		}
+		for id := range set {
+			if !live[id] {
+				delete(set, id)
+			}
 		}
 		members[chatID] = set
 	}
@@ -1770,7 +1801,7 @@ func (s *Store) deleteMessagesWithReceipt(
 			continue
 		}
 		pollRefs = append(pollRefs, messageCopyRef{ownerID: ownerID, localID: m.LocalID})
-		if revoke && m.PeerID != ownerID {
+		if revoke && m.PeerID != ownerID && live[m.PeerID] {
 			pollRefs = append(pollRefs, messageCopyRef{ownerID: m.PeerID, localID: m.PeerLocalID})
 		}
 	}
@@ -1853,7 +1884,7 @@ func (s *Store) deleteMessagesWithReceipt(
 			changedCopies = append(changedCopies, messageCopyRef{ownerID: ownerID, localID: m.LocalID})
 		}
 		perOwner[ownerID] = ownerPts
-		if !revoke || m.PeerID == ownerID {
+		if !revoke || m.PeerID == ownerID || !live[m.PeerID] {
 			continue
 		}
 		// The mirror is the peer's own copy. If the peer already cleared it with

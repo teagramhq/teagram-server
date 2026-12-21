@@ -16,6 +16,7 @@ SELECT c.id, c.title, c.about, c.creator_id, c.megagroup, c.version, c.date,
        c.pinned_message_id, c.signatures, un.handle, p.role
 FROM channel_participants p
 JOIN channels c ON c.id = p.channel_id
+JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
 JOIN usernames un ON un.owner_type = 'channel' AND un.owner_id = c.id
 WHERE p.user_id = $1
   AND p.role >= 1
@@ -172,6 +173,7 @@ const channelDeliverySnapshot = `-- name: ChannelDeliverySnapshot :many
 SELECT participant.channel_id, participant.user_id, participant.role, participant.banned_until, participant.join_pts, participant.date, participant.last_post_at, participant.admin_change_info, participant.available_min_id, state.pts
 FROM channel_participants AS participant
 JOIN channel_state AS state ON state.channel_id = participant.channel_id
+JOIN users AS u ON u.id = participant.user_id AND u.deleted_at IS NULL
 WHERE participant.channel_id = $1
 ORDER BY participant.user_id
 `
@@ -227,6 +229,7 @@ const channelDeliverySnapshotForUsers = `-- name: ChannelDeliverySnapshotForUser
 SELECT participant.channel_id, participant.user_id, participant.role, participant.banned_until, participant.join_pts, participant.date, participant.last_post_at, participant.admin_change_info, participant.available_min_id, state.pts
 FROM channel_participants AS participant
 JOIN channel_state AS state ON state.channel_id = participant.channel_id
+JOIN users AS u ON u.id = participant.user_id AND u.deleted_at IS NULL
 WHERE participant.channel_id = $1::bigint
   AND participant.user_id = ANY($2::bigint[])
 ORDER BY participant.user_id
@@ -334,6 +337,7 @@ SELECT
     ) AS pinned
 FROM channels c
 JOIN channel_participants p ON p.channel_id = c.id
+JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
 JOIN channel_state cs ON cs.channel_id = c.id
 LEFT JOIN channel_read_state read_state
   ON read_state.channel_id = c.id AND read_state.user_id = p.user_id
@@ -1850,6 +1854,7 @@ SELECT c.id, c.title, c.about, c.creator_id, c.megagroup, c.version, c.date,
        c.pinned_message_id, c.signatures, un.handle, p.role
 FROM channels c
 JOIN channel_participants p ON p.channel_id = c.id AND p.user_id = $1::bigint
+JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
 LEFT JOIN usernames un ON un.owner_type = 'channel' AND un.owner_id = c.id
 WHERE c.id IN (
     SELECT tc.id FROM channels tc

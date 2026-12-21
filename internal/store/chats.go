@@ -720,7 +720,7 @@ func (s *Store) RemoveChatUser(ctx context.Context, chatID, target, callerID int
 	return true, sender, perOwner, nil
 }
 
-// DeleteChat deactivates a basic chat and clears every current participant's
+// DeleteChat deactivates a basic chat and clears every live participant's
 // message copies in one transaction. The creator check and member snapshot are
 // made under the chats row lock, before the complete sorted owner-lock pass.
 // Empty membership is the tombstone state: creators cannot leave, and the chats
@@ -779,7 +779,8 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 	if err := lockOwners(ctx, tx, ownerIDs...); err != nil {
 		return ChatDeletion{}, err
 	}
-	if err := requireLiveUsers(ctx, qtx, ErrChatAdminRequired, callerID); err != nil {
+	live, err := liveDeleteOwners(ctx, qtx, ownerIDs, callerID, ErrChatAdminRequired)
+	if err != nil {
 		return ChatDeletion{}, err
 	}
 	if chat.CurrentPhotoFileID != nil {
@@ -824,6 +825,9 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 
 	deletion := ChatDeletion{OwnerPts: make(map[int64]int, len(ownerIDs)), RemovalEvents: make([]ChatRemovalEvent, 0, len(ownerIDs))}
 	for _, messageCopy := range copies {
+		if !live[messageCopy.OwnerID] {
+			continue
+		}
 		pts, changed, err := markMessageCopyDeleted(ctx, qtx, messageCopy.OwnerID, messageCopy.LocalID)
 		if err != nil {
 			return ChatDeletion{}, fmt.Errorf("delete chat message copy %d:%d: %w", messageCopy.OwnerID, messageCopy.LocalID, err)
@@ -837,15 +841,17 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 	// has no pts fields on the wire. Per-auth-key delivery and acknowledgement
 	// state lets each client replay it until getDifference confirms its state.
 	for _, ownerID := range ownerIDs {
-		event, err := qtx.InsertChatRemovalEvent(ctx, db.InsertChatRemovalEventParams{
-			OwnerID: ownerID, ChatID: chatID, Version: chat.Version,
-		})
-		if err != nil {
-			return ChatDeletion{}, fmt.Errorf("record chat removal for owner %d: %w", ownerID, err)
+		if live[ownerID] {
+			event, err := qtx.InsertChatRemovalEvent(ctx, db.InsertChatRemovalEventParams{
+				OwnerID: ownerID, ChatID: chatID, Version: chat.Version,
+			})
+			if err != nil {
+				return ChatDeletion{}, fmt.Errorf("record chat removal for owner %d: %w", ownerID, err)
+			}
+			deletion.RemovalEvents = append(deletion.RemovalEvents, ChatRemovalEvent{
+				OwnerID: ownerID, ChatID: chatID, Version: int(event.Version),
+			})
 		}
-		deletion.RemovalEvents = append(deletion.RemovalEvents, ChatRemovalEvent{
-			OwnerID: ownerID, ChatID: chatID, Version: int(event.Version),
-		})
 		if err := qtx.DeleteDialogForPeer(ctx, db.DeleteDialogForPeerParams{
 			OwnerID: ownerID, PeerType: int16(PeerTypeChat), PeerID: chatID,
 		}); err != nil {
