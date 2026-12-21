@@ -1944,10 +1944,10 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		}
 		if receipt != nil && (!ok || !receipt.matches(resolved) || receipt != conn.ackBinding.Load()) {
 			attrs := connectionIDLogAttrs(closeDiagnostics)
-			s.log.Info("connection closed before dispatch because authorization changed after acknowledgement", attrs...)
-			// A registered key miss closes below, after the re-key signal
-			// if the active temporary key expired.
-			if ok || registeredUser == 0 {
+			s.log.Info("skipped dispatch because authorization changed after acknowledgement", attrs...)
+			// Leave misses to the normal -404 path below so an unbound
+			// client can renew its expired temporary key on this socket.
+			if ok {
 				return nil
 			}
 		}

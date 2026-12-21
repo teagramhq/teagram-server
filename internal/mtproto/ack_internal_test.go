@@ -722,34 +722,61 @@ func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 type queuedTemporaryKeyConn struct {
 	*heldEOFRegistrationFrameConn
 
-	notFound *blockedAuthKeyNotFoundTransport
+	protoErrors chan int32
 }
 
 func (c *queuedTemporaryKeyConn) Send(ctx context.Context, b *bin.Buffer) error {
 	if b.Len() == 4 {
-		return c.notFound.Send(ctx, b)
+		code, err := b.Int32()
+		if err != nil {
+			return err
+		}
+		select {
+		case c.protoErrors <- code:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return c.heldEOFRegistrationFrameConn.Send(ctx, b)
 }
 
 func TestQueuedTemporaryKeyExpiresAfterReceipt(t *testing.T) {
 	t.Parallel()
+	t.Run("registered", func(t *testing.T) { testQueuedTemporaryKeyExpiresAfterReceipt(t, true) })
+	t.Run("unbound", func(t *testing.T) { testQueuedTemporaryKeyExpiresAfterReceipt(t, false) })
+}
+
+func testQueuedTemporaryKeyExpiresAfterReceipt(t *testing.T, registered bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		perm, key := tempBindTestKeys()
 		expires := time.Now().Add(2 * ackDelay)
-		store := &memoryAuthKeyStore{
-			keys: map[[8]byte]tdcrypto.AuthKey{perm.ID: perm},
-			temporaryKeys: map[[8]byte]memoryTemporaryAuthKey{
-				key.ID: {key: key, authorizationID: perm.ID, userID: 7, expiresAt: expires},
-			},
+		temp := memoryTemporaryAuthKey{key: key, authorizationID: key.ID, expiresAt: expires}
+		if registered {
+			temp.authorizationID = perm.ID
+			temp.userID = 7
 		}
-		const slowID, queuedID = 1 << 32, 2 << 32
+		store := &memoryAuthKeyStore{
+			keys:          map[[8]byte]tdcrypto.AuthKey{perm.ID: perm},
+			temporaryKeys: map[[8]byte]memoryTemporaryAuthKey{key.ID: temp},
+		}
+		const slowID, queuedID, retryID = 1 << 32, 2 << 32, 3 << 32
 		frames := &queuedTemporaryKeyConn{
 			heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
 				ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
 				ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{}),
 			),
-			notFound: newBlockedAuthKeyNotFoundTransport(),
+			protoErrors: make(chan int32),
+		}
+		retry := make(chan struct{})
+		if !registered {
+			frames.frames = append(frames.frames, ackTestFrame(t, key, retryID, &tg.HelpGetConfigRequest{}))
+			frames.before = func(served int) {
+				if served == 2 {
+					<-retry
+				}
+			}
 		}
 		release := make(chan struct{})
 		var handled []int64
@@ -766,28 +793,44 @@ func TestQueuedTemporaryKeyExpiresAfterReceipt(t *testing.T) {
 		synctest.Wait()
 		time.Sleep(ackDelay)
 		synctest.Wait()
-		if !hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) || len(server.Registry().Conns(7)) != 1 {
-			t.Error("expected a registered socket and a queued receipt before expiry")
+		if !hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) {
+			t.Error("missing queued receipt before expiry")
+		}
+		if got := len(server.Registry().Conns(7)) == 1; got != registered {
+			t.Errorf("registered before expiry = %t, want %t", got, registered)
 		}
 		time.Sleep(time.Until(expires))
 		close(release)
-		synctest.Wait()
-		select {
-		case <-frames.notFound.notFoundWriteEntered:
+		expectNotFound := func() {
+			t.Helper()
+			synctest.Wait()
 			if frames.closed.Load() || server.Registry().TotalConns() != 0 {
 				t.Error("socket must be open and unregistered during the -404 write")
 			}
-		default:
-			t.Error("missing -404 for expired temporary key after receipt")
+			select {
+			case code := <-frames.protoErrors:
+				if code != -404 {
+					t.Errorf("transport error = %d, want -404", code)
+				}
+			default:
+				t.Error("missing -404 for expired temporary key")
+			}
+			synctest.Wait()
 		}
-		frames.notFound.unblockNotFoundWrite()
-		synctest.Wait()
-		if !frames.closed.Load() {
-			t.Error("socket stayed open after -404")
+		expectNotFound()
+		if !registered {
+			close(retry)
+			expectNotFound()
+		}
+		if frames.closed.Load() != registered {
+			t.Errorf("socket closed after -404 = %t, want %t", frames.closed.Load(), registered)
 		}
 		frames.releaseEOF()
-		if err := <-served; err != nil || !slices.Equal(handled, []int64{slowID}) {
-			t.Errorf("handled %v, serve = %v, want only first request and clean close", handled, err)
+		if err := <-served; (registered && err != nil) || (!registered && !isClientCloseError(err)) {
+			t.Errorf("unexpected serve error: %v", err)
+		}
+		if !slices.Equal(handled, []int64{slowID}) {
+			t.Errorf("handled %v, want only first request", handled)
 		}
 	})
 }
