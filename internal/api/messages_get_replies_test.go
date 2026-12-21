@@ -333,12 +333,15 @@ func TestMessagesGetRepliesDeletedCreator(t *testing.T) {
 	t.Parallel()
 	s, dsn := openStoreDSN(t)
 	creator := mustUser(t, s, "+15551509331")
-	member := mustUser(t, s, "+15551509332")
+	admin := mustUser(t, s, "+15551509332")
 	group := createChannel(t, s, creator.ID, &tg.ChannelsCreateChannelRequest{Megagroup: true, Title: "Replies"})
-	joinChannelByInvite(t, s, store.Channel{ID: group.ID, CreatorID: creator.ID}, member.ID)
+	joinChannelByInvite(t, s, store.Channel{ID: group.ID, CreatorID: creator.ID}, admin.ID)
+	if err := s.SetChannelRoleWithRights(t.Context(), group.ID, creator.ID, admin.ID, 1, true); err != nil {
+		t.Fatalf("promote live admin: %v", err)
+	}
 	root := sentChannelMessageID(t, mustSendChannelMessage(t, s, creator.ID, group.ID, "root", 98201))
 	channelExec(t, t.Context(), dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", creator.ID)
-	sendChannelReply(t, s, member.ID, group.ID, root, "new reply", 98202)
+	sendChannelReply(t, s, admin.ID, group.ID, root, "new reply", 98202)
 	result, rpc := getRepliesViaDispatcher(t, fullChannelDispatcher(s), creator.ID, &tg.MessagesGetRepliesRequest{
 		Peer: api.InputPeerChannel(creator.ID, group.ID), MsgID: root, Limit: 10,
 	})

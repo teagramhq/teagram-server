@@ -343,6 +343,7 @@ func checkCreateChatDeletionBeforeAnnouncement(t *testing.T, deleteCreator bool)
 	if err != nil {
 		t.Fatal(err)
 	}
+	listener := createChatUpdateListener(t, ctx, dsn)
 	_, blocker := createChatLockBlocker(t, ctx, dsn, creator.ID)
 	var created bin.Encoder
 	done := make(chan error, 1)
@@ -372,6 +373,12 @@ func checkCreateChatDeletionBeforeAnnouncement(t *testing.T, deleteCreator bool)
 			t.Errorf("deleted creator result = %+v, %v", created, err)
 		}
 		assertCreateChatAnnouncementAbsent(t, ctx, s, creator.ID, member.ID)
+		var events int
+		if err := listener.QueryRow(ctx,
+			"SELECT count(*) FROM message_events WHERE owner_id = ANY($1::bigint[])", []int64{creator.ID, member.ID}).Scan(&events); err != nil || events != 0 {
+			t.Errorf("announcement events = %d, %v; want none", events, err)
+		}
+		assertNoCreateChatNotification(t, listener)
 		return
 	}
 	if err != nil {
@@ -422,6 +429,32 @@ func checkCreateChatDeletionBeforeAnnouncement(t *testing.T, deleteCreator bool)
 	}
 	if _, found, err := s.MessageByOwnerLocal(ctx, member.ID, 1); err != nil || found {
 		t.Errorf("deleted member announcement: found=%v, %v", found, err)
+	}
+}
+
+func createChatUpdateListener(t *testing.T, ctx context.Context, dsn string) *pgx.Conn {
+	t.Helper()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect create-chat update listener: %v", err)
+	}
+	if _, err := conn.Exec(ctx, "LISTEN "+store.ChannelUpdates); err != nil {
+		t.Fatalf("listen for create-chat updates: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(context.Background()); err != nil {
+			t.Errorf("close create-chat update listener: %v", err)
+		}
+	})
+	return conn
+}
+
+func assertNoCreateChatNotification(t *testing.T, conn *pgx.Conn) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if notification, err := conn.WaitForNotification(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unexpected create-chat notification %+v (err %v)", notification, err)
 	}
 }
 
