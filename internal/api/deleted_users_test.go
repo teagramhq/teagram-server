@@ -100,6 +100,50 @@ func TestRenameChatDeletedMemberMatchesReplay(t *testing.T) {
 	}
 }
 
+func TestDeletedUserProfilePhotoReply(t *testing.T) {
+	t.Parallel()
+	f := newGalleryFixture(t, "+15551509219", "+15551509220")
+	f.selectCurrentPhoto(t, f.owner, f.photoID)
+	if _, err := f.writer().Exec(t.Context(), "UPDATE users SET deleted_at = now() WHERE id = $1", f.owner); err != nil {
+		t.Fatal(err)
+	}
+	result, err := api.UpdateProfilePhotoForTest(f.s, f.owner, &tg.PhotosUpdateProfilePhotoRequest{
+		ID: &tg.InputPhoto{ID: f.photoID, AccessHash: f.credential(f.owner, f.owner, f.photoID)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, ok := result.(*tg.PhotosPhoto)
+	if !ok || len(reply.Users) != 1 || !reflect.DeepEqual(reply.Users[0], &tg.User{ID: f.owner, Deleted: true}) {
+		t.Errorf("profile response = %+v", result)
+	}
+}
+
+func TestDeletedCallerRPCRefusals(t *testing.T) {
+	t.Parallel()
+	s, dsn := openStoreDSN(t)
+	user := mustUser(t, s, "+15551509217")
+	peer := mustUser(t, s, "+15551509218")
+	channelExec(t, t.Context(), dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", user.ID)
+
+	_, err := api.ReadHistoryForTest(s, user.ID, &tg.MessagesReadHistoryRequest{
+		Peer: api.InputPeerUser(user.ID, peer.ID), MaxID: 1,
+	})
+	if !tgerr.Is(err, "PEER_ID_INVALID") {
+		t.Errorf("read history: %v", err)
+	}
+	_, err = api.SendMediaForTest(s, user.ID, newBlobs(t), api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
+		Peer: &tg.InputPeerSelf{}, Media: fixedPollMedia("Choose", "A", "B"), RandomID: 123,
+	})
+	if !tgerr.Is(err, "PEER_ID_INVALID") {
+		t.Errorf("saved poll: %v", err)
+	}
+	_, err = api.CreateChannelForTest(s, user.ID, &tg.ChannelsCreateChannelRequest{Title: "Group", Megagroup: true})
+	if !tgerr.Is(err, "PEER_ID_INVALID") {
+		t.Errorf("create channel: %v", err)
+	}
+}
+
 func TestReadHistoryDeletedSenderNotifiesOnlyReader(t *testing.T) {
 	t.Parallel()
 	s, dsn := openStoreDSN(t)

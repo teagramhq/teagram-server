@@ -66,11 +66,11 @@ DELETE FROM usernames WHERE owner_type = sqlc.arg(owner_type) AND owner_id = sql
 -- The handle reported back is the joined usernames row — the one that admitted
 -- the account to this result — not the denormalized users.username copy.
 SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at,
-       un.handle AS username, u.kind, u.deleted_at,
+       un.handle AS username, u.kind,
        COALESCE(u.emoji_status_document_id, 0::bigint) AS emoji_status_document_id
 FROM users u
 JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = u.id
-WHERE un.handle = lower(sqlc.arg(handle));
+WHERE un.handle = lower(sqlc.arg(handle)) AND u.deleted_at IS NULL;
 
 -- name: GetUserByUsernameWithLoginMode :one
 -- Resolves a normalized username to the owning user, including login_mode and kind.

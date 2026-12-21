@@ -14028,6 +14028,28 @@ func (q *sqliteQuerier) UserHistoryTTL(ctx context.Context, arg db.UserHistoryTT
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) UserIDByPhoneIncludingDeleted(ctx context.Context, phone *string) (int64, error) {
+	sqliteArg0, err := sqliteConvert[*string](phone)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UserIDByPhoneIncludingDeleted(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) UserInviteAccountAge(ctx context.Context, userID int64) (db.UserInviteAccountAgeRow, error) {
 	sqliteArg0, err := sqliteConvert[int64](userID)
 	if err != nil {

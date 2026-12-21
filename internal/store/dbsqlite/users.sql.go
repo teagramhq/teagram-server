@@ -96,6 +96,7 @@ VALUES (?1)
 ON CONFLICT (phone) WHERE phone IS NOT NULL DO NOTHING
 RETURNING id;
 
+
 `
 
 func (q *Queries) InsertUser(ctx context.Context, phone *string) (int64, error) {
@@ -523,6 +524,19 @@ func (q *Queries) UserByPhone(ctx context.Context, phone *string) (UserByPhoneRo
 		&i.EmojiStatusDocumentID,
 	)
 	return i, err
+}
+
+const userIDByPhoneIncludingDeleted = `-- name: UserIDByPhoneIncludingDeleted :one
+SELECT id FROM users WHERE phone = ?1;
+
+`
+
+// A phone conflict includes tombstones even though public lookup hides them.
+func (q *Queries) UserIDByPhoneIncludingDeleted(ctx context.Context, phone *string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, userIDByPhoneIncludingDeleted, phone)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const usersByID = `-- name: UsersByID :many

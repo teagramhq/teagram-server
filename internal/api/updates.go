@@ -594,9 +594,7 @@ func (h *handlers) renderUsersToTL(ctx context.Context, users []store.User, view
 		}
 	} else {
 		for i, user := range users {
-			if photoID := profilePhotoIDs[user.ID]; !user.Deleted && photoID > 0 {
-				out[i].SetPhoto(userProfilePhoto(photoID, h.dcID))
-			}
+			setUserProfilePhoto(out[i], profilePhotoIDs[user.ID], h.dcID)
 		}
 	}
 	return out, nil
@@ -617,7 +615,7 @@ func (h *handlers) userToTL(u store.User, viewerID int64, self bool, contact sto
 }
 
 func (h *handlers) userToTLWithAccessHash(u store.User, self bool, contact store.Contact, visibility store.LastSeenVisibility, accessHash int64) *tg.User {
-	if u.Deleted {
+	if u.IsDeleted() {
 		return &tg.User{ID: u.ID, Deleted: true}
 	}
 	tlUser := &tg.User{
@@ -651,7 +649,7 @@ func (h *handlers) userToTLWithAccessHash(u store.User, self bool, contact store
 // Self always gets UserStatusRecently — Telegram's canonical sentinel for
 // "this is your own account; your last-seen is not disclosed to yourself."
 func userStatusToTL(u store.User, self bool, visibility store.LastSeenVisibility) tg.UserStatusClass {
-	if u.Deleted {
+	if u.IsDeleted() {
 		return &tg.UserStatusEmpty{}
 	}
 	if self {
@@ -1142,7 +1140,7 @@ func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.User, 
 	}
 	out := make([]tg.UserClass, 0, len(users))
 	for id, u := range users {
-		if !u.Deleted && id != viewerID && !entitled[id] && !authorizedIDs[id] {
+		if !u.IsDeleted() && id != viewerID && !entitled[id] && !authorizedIDs[id] {
 			out = append(out, &tg.UserEmpty{ID: id})
 			continue
 		}

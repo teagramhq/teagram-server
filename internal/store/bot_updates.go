@@ -174,6 +174,18 @@ func (s *Store) BotMessageEvents(ctx context.Context, botID, fromPts int64, limi
 		if !row.HasHumanSender {
 			continue
 		}
+		var sender User
+		if row.SenderDeleted {
+			sender = NewDeletedUser(row.SenderID)
+		} else {
+			sender = User{
+				ID:        row.SenderID,
+				Kind:      row.SenderKind,
+				FirstName: row.SenderFirstName,
+				LastName:  row.SenderLastName,
+				Username:  row.SenderUsername,
+			}
+		}
 		page.Events = append(page.Events, BotMessageEvent{
 			Pts:     row.Pts,
 			Type:    EventType(row.Type),
@@ -192,13 +204,7 @@ func (s *Store) BotMessageEvents(ctx context.Context, botID, fromPts int64, limi
 				FileID:            row.MessageFileID,
 				StickerDocumentID: row.MessageStickerDocumentID,
 			},
-			Sender: User{
-				ID:        row.SenderID,
-				Kind:      row.SenderKind,
-				FirstName: row.SenderFirstName,
-				LastName:  row.SenderLastName,
-				Username:  row.SenderUsername,
-			},
+			Sender: sender,
 		})
 	}
 	return page, nil

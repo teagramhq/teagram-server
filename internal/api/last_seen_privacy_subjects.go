@@ -8,6 +8,9 @@ import "github.com/teagramhq/teagram-server/internal/store"
 func lastSeenPrivacySubjects(users []store.User, viewerID int64) []store.User {
 	subjects := make([]store.User, 0, len(users))
 	for _, user := range users {
+		if user.IsDeleted() {
+			continue
+		}
 		if user.ID == viewerID || user.IsOnline || user.LastSeenAt != nil {
 			subjects = append(subjects, user)
 		}

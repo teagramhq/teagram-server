@@ -784,6 +784,18 @@ func (q *Queries) UserByPhone(ctx context.Context, phone *string) (UserByPhoneRo
 	return i, err
 }
 
+const userIDByPhoneIncludingDeleted = `-- name: UserIDByPhoneIncludingDeleted :one
+SELECT id FROM users WHERE phone = $1
+`
+
+// A phone conflict includes tombstones even though public lookup hides them.
+func (q *Queries) UserIDByPhoneIncludingDeleted(ctx context.Context, phone *string) (int64, error) {
+	row := q.db.QueryRow(ctx, userIDByPhoneIncludingDeleted, phone)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
 const usersByID = `-- name: UsersByID :many
 SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at, u.deleted_at,
        un.handle AS username, u.kind,

@@ -4,6 +4,10 @@ VALUES ($1)
 ON CONFLICT (phone) WHERE phone IS NOT NULL DO NOTHING
 RETURNING id;
 
+-- A phone conflict includes tombstones even though public lookup hides them.
+-- name: UserIDByPhoneIncludingDeleted :one
+SELECT id FROM users WHERE phone = $1;
+
 -- name: TouchAccountActivity :execrows
 UPDATE users
 SET last_activity_at = now()

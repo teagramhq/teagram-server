@@ -776,7 +776,7 @@ func (h *handlers) chatInfoUsers(ctx context.Context, snapshot store.ChatInfoSna
 	users := make([]tg.UserClass, 0, len(ids))
 	for _, id := range ids {
 		user := snapshot.Users[id]
-		if !user.Deleted && id != viewerID && !snapshot.EntitledUsers[id] {
+		if !user.IsDeleted() && id != viewerID && !snapshot.EntitledUsers[id] {
 			users = append(users, &tg.UserEmpty{ID: id})
 			continue
 		}

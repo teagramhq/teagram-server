@@ -205,6 +205,13 @@ func TestPostDemoGeneralStickerAllowedWhenDefaultBansDocuments(t *testing.T) {
 	if err != nil || duplicate || post.LocalID == 0 {
 		t.Fatalf("post demo General sticker with send_docs banned = %+v duplicate=%t err=%v; want a new sticker post", post, duplicate, err)
 	}
+	tombstoneUser(t, s, creator.ID)
+	if _, found, err := s.UsernameByHandle(ctx, demo.SeedOwnerUsername); err != nil || found {
+		t.Errorf("deleted seed owner lookup = %v, %v", found, err)
+	}
+	if _, _, _, err := s.PostDemoGeneralChannelStickerAsWithEntities(ctx, channel.ID, member.ID, "sticker", 2404, -2403, 0, nil); !errors.Is(err, store.ErrChatWriteForbidden) {
+		t.Errorf("demo sticker exemption after owner deletion: %v", err)
+	}
 }
 
 func TestChannelEventsWindowIsBounded(t *testing.T) {

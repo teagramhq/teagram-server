@@ -104,6 +104,7 @@ SELECT e.pts,
        COALESCE(m.file_id, 0) AS message_file_id,
        m.sticker_document_id AS message_sticker_document_id,
        COALESCE(sender.id, 0) AS sender_id,
+       sender.deleted_at IS NOT NULL AS sender_deleted,
        COALESCE(sender.kind, 'human') AS sender_kind,
        COALESCE(CASE WHEN sender.deleted_at IS NULL THEN sender.first_name END, '') AS sender_first_name,
        COALESCE(CASE WHEN sender.deleted_at IS NULL THEN sender.last_name END, '') AS sender_last_name,
@@ -162,6 +163,7 @@ type BotMessageEventsRow struct {
 	MessageFileID            int64
 	MessageStickerDocumentID *int64
 	SenderID                 int64
+	SenderDeleted            bool
 	SenderKind               string
 	SenderFirstName          string
 	SenderLastName           string
@@ -198,6 +200,7 @@ func (q *Queries) BotMessageEvents(ctx context.Context, arg BotMessageEventsPara
 			&i.MessageFileID,
 			&i.MessageStickerDocumentID,
 			&i.SenderID,
+			&i.SenderDeleted,
 			&i.SenderKind,
 			&i.SenderFirstName,
 			&i.SenderLastName,

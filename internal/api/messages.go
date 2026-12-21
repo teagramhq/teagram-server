@@ -1035,7 +1035,7 @@ func renderMessagesReadUsers(ctx context.Context, snapshot store.MessagesReadSna
 	}
 	users := make([]tg.UserClass, 0, len(snapshot.Users))
 	for id, user := range snapshot.Users {
-		if !user.Deleted && id != viewerID && !snapshot.EntitledUserIDs[id] {
+		if !user.IsDeleted() && id != viewerID && !snapshot.EntitledUserIDs[id] {
 			users = append(users, &tg.UserEmpty{ID: id})
 			continue
 		}
@@ -1190,6 +1190,9 @@ func (h *handlers) handleReadHistory(r *mtproto.Request) (bin.Encoder, error) {
 	}
 
 	readerPts, peerPts, err := h.store.ReadHistory(r.Ctx, r.UserID, toID, int64(req.MaxID))
+	if errors.Is(err, store.ErrUserDeleted) {
+		return nil, errPeerIDInvalid
+	}
 	if err != nil {
 		h.log.Error("read history", "user_id", r.UserID, "err", err)
 		return nil, errInternal

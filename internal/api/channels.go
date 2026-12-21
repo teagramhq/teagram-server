@@ -172,6 +172,9 @@ func (h *handlers) handleCreateChannel(r *mtproto.Request) (bin.Encoder, error) 
 	if errors.Is(err, store.ErrTooManyChannels) {
 		return nil, errUsersTooMuch
 	}
+	if errors.Is(err, store.ErrNotMember) {
+		return nil, errPeerIDInvalid
+	}
 	if err != nil {
 		h.log.Error("create channel", "user_id", r.UserID, "err", err)
 		return nil, errInternal
@@ -727,7 +730,7 @@ func (h *handlers) handleInviteToChannel(r *mtproto.Request) (bin.Encoder, error
 			h.log.Error("invite channel target", "user_id", r.UserID, "err", err)
 			return nil, errInternal
 		}
-		if !found || target.Deleted {
+		if !found || target.IsDeleted() {
 			return nil, errPeerIDInvalid
 		}
 		if target.Kind == store.UserKindBot {
@@ -1479,7 +1482,7 @@ func (h *handlers) channelHistoryUsers(ctx context.Context, ids map[int64]bool, 
 
 	result := make([]tg.UserClass, 0, len(users))
 	for _, pageUser := range users {
-		if !pageUser.User.Deleted && pageUser.User.ID != viewerID && !pageUser.Entitled {
+		if !pageUser.User.IsDeleted() && pageUser.User.ID != viewerID && !pageUser.Entitled {
 			result = append(result, &tg.UserEmpty{ID: pageUser.User.ID})
 			continue
 		}

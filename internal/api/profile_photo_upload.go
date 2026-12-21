@@ -123,12 +123,14 @@ func (h *handlers) handleUploadProfilePhoto(r *mtproto.Request) (bin.Encoder, er
 		return nil, errInternal
 	}
 	user := h.userToTL(loadedUser, r.UserID, true, store.Contact{}, store.LastSeenVisibility{})
-	user.SetPhoto(userProfilePhoto(result.File.ID, h.dcID))
+	setUserProfilePhoto(user, result.File.ID, h.dcID)
 	return &tg.PhotosPhoto{Photo: photo, Users: []tg.UserClass{user}}, nil
 }
 
-func userProfilePhoto(photoID int64, dcID int) *tg.UserProfilePhoto {
-	return &tg.UserProfilePhoto{PhotoID: photoID, DCID: dcID}
+func setUserProfilePhoto(user *tg.User, photoID int64, dcID int) {
+	if !user.Deleted && photoID > 0 {
+		user.SetPhoto(&tg.UserProfilePhoto{PhotoID: photoID, DCID: dcID})
+	}
 }
 
 func (h *handlers) attachCurrentProfilePhotos(ctx context.Context, viewerID int64, owners []store.User, rendered []*tg.User) error {
@@ -144,9 +146,7 @@ func (h *handlers) attachCurrentProfilePhotos(ctx context.Context, viewerID int6
 		return err
 	}
 	for i, owner := range owners {
-		if photoID := photos[owner.ID]; !owner.Deleted && photoID > 0 {
-			rendered[i].SetPhoto(userProfilePhoto(photoID, h.dcID))
-		}
+		setUserProfilePhoto(rendered[i], photos[owner.ID], h.dcID)
 	}
 	return nil
 }

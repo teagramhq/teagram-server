@@ -334,7 +334,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.write(w, http.StatusInternalServerError, []byte(serverErrorBody), botID, method)
 		return
 	}
-	if !exists {
+	if !exists || user.IsDeleted() {
 		unauthorized(botID, method)
 		return
 	}
@@ -404,7 +404,7 @@ func (h *handler) sendMessage(w http.ResponseWriter, r *http.Request, botID int6
 		h.write(w, http.StatusInternalServerError, []byte(serverErrorBody), botID, method)
 		return
 	}
-	if !exists || user.Kind != store.UserKindBot {
+	if !exists || user.IsDeleted() || user.Kind != store.UserKindBot {
 		h.unauthorized(w, botID, method)
 		return
 	}

@@ -81,4 +81,10 @@ func TestDeletedBotConversationPartner(t *testing.T) {
 	if reply.Code != http.StatusForbidden || reply.Body.String() != forbiddenBody {
 		t.Errorf("reply to deleted user = %d %s", reply.Code, reply.Body)
 	}
+	if _, err := conn.Exec(ctx, "UPDATE users SET deleted_at = now() WHERE id = $1", bot.ID); err != nil {
+		t.Fatal(err)
+	}
+	if profile := request("getMe"); profile.Code != http.StatusUnauthorized {
+		t.Errorf("deleted bot profile = %d %s", profile.Code, profile.Body)
+	}
 }

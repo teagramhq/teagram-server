@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -40,8 +41,8 @@ func TestDeletedUserChatMembership(t *testing.T) {
 	if _, _, _, err := s.AddChatUser(ctx, chat.ID, b.ID, a.ID); !errors.Is(err, store.ErrNotMember) {
 		t.Errorf("add deleted user: %v", err)
 	}
-	if _, _, _, _, err := s.SendMessage(ctx, a.ID, b.ID, "refused", 17, 0, 0); err == nil {
-		t.Error("sent to deleted user")
+	if _, _, _, _, err := s.SendMessage(ctx, a.ID, b.ID, "refused", 17, 0, 0); !errors.Is(err, store.ErrUserDeleted) {
+		t.Errorf("send to deleted user: %v", err)
 	}
 	if pts := statePts(t, s, b.ID); pts != 0 {
 		t.Errorf("deleted pts = %d", pts)
@@ -153,8 +154,9 @@ func TestBotMessageEventsRedactDeletedSender(t *testing.T) {
 	if event.Pts != int64(pts) || event.Message.LocalID != msg.PeerLocalID || event.Message.Text != "/start" {
 		t.Errorf("pending message = %+v", event)
 	}
-	if user := event.Sender; user.ID != sender.ID || user.FirstName != "" || user.LastName != "" || user.Username != nil {
-		t.Errorf("deleted sender = %+v", user)
+	user, ok, err := s.UserByID(ctx, sender.ID)
+	if err != nil || !ok || !user.IsDeleted() || event.Sender != user || user != store.NewDeletedUser(sender.ID) {
+		t.Errorf("pending sender = %+v, want tombstone %+v, %v", event.Sender, user, err)
 	}
 }
 
@@ -192,6 +194,63 @@ func TestDeletedUserChannelBanSearch(t *testing.T) {
 	check("former", 0)
 	check("oldhandle", 0)
 	check("", 1)
+}
+
+func TestCreateUserRejectsDeletedPhone(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	const phone = "+15551509138"
+	user := mustUser(t, s, phone)
+	tombstoneUser(t, s, user.ID)
+	if got, err := s.CreateUser(t.Context(), phone); !errors.Is(err, store.ErrUserDeleted) || got.ID != 0 {
+		t.Errorf("recreate deleted phone = %+v, %v", got, err)
+	}
+	if _, found, err := s.UserByPhone(t.Context(), phone); err != nil || found {
+		t.Errorf("deleted phone lookup = %v, %v", found, err)
+	}
+}
+
+func TestDeletedUserPhoneSignInFailureCharge(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	const deleted, unknown = "+15551509139", "+15551509140"
+	user := mustUser(t, s, deleted)
+	tombstoneUser(t, s, user.ID)
+	addr := netip.MustParseAddr("192.0.2.1")
+	budget := store.RateLimitConfig{Limit: 5, Window: time.Hour}
+	for i, phone := range []string{unknown, deleted} {
+		// SQLite has no sequence default for the legacy phone-code ID.
+		hash, code := "fixture-"+phone, "12345"
+		if err := store.StoreExecDialectSQLForTest(ctx, s,
+			"INSERT INTO phone_codes (id, phone, code_hash, code, expires_at) VALUES ($1, $2, $3, $4, now() + interval '5 minutes')",
+			"INSERT INTO phone_codes (id, phone, code_hash, code, expires_at) VALUES (?1, ?2, ?3, ?4, sqlite_now_unix_micros() + 300000000)",
+			i+1, store.NormalizePhone(phone), hash, code); err != nil {
+			t.Fatal(err)
+		}
+		if wait, err := s.AttemptSignIn(ctx, addr, phone, hash, code, budget); !errors.Is(err, store.ErrCodeInvalid) || wait != nil {
+			t.Fatalf("sign-in %d = %v, %v", i, wait, err)
+		}
+		var count int
+		if err := store.StoreDBTXForTest(s).QueryRow(ctx, "SELECT token_count FROM sign_in_fail_calls").Scan(&count); err != nil || count != i+1 {
+			t.Errorf("failure count = %d, %v, want %d", count, err, i+1)
+		}
+		if err := store.StoreDBTXForTest(s).QueryRow(ctx, "SELECT count(*) FROM phone_codes WHERE consumed_at IS NOT NULL").Scan(&count); err != nil || count != i+1 {
+			t.Errorf("consumed codes = %d, %v, want %d", count, err, i+1)
+		}
+	}
+}
+
+func TestEncryptedSendRejectsInvalidSender(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	recipient := mustUser(t, s, "+15551509141")
+	for _, id := range []int64{0, -1} {
+		_, _, err := s.SendEncryptedMessage(t.Context(), store.EncryptedSend{SenderID: id, RecipientID: recipient.ID, RandomID: 1})
+		if !errors.Is(err, store.ErrMessageInvalid) {
+			t.Errorf("sender %d: %v", id, err)
+		}
+	}
 }
 
 func TestDeletedUserAuthBinding(t *testing.T) {
@@ -361,7 +420,14 @@ func TestDeletedUserChannelMembership(t *testing.T) {
 	if _, _, err := s.JoinChannelByUsername(ctx, ch.ID, b.ID); !errors.Is(err, store.ErrNotMember) {
 		t.Errorf("public join: %v", err)
 	}
-	added, err := s.AddChannelMembers(ctx, ch.ID, a.ID, []int64{b.ID, c.ID})
+	added, err := s.AddChannelMembers(ctx, ch.ID, a.ID, []int64{c.ID, b.ID})
+	if !errors.Is(err, store.ErrNotMember) || len(added) != 0 {
+		t.Errorf("mixed invite added %v: %v", added, err)
+	}
+	if _, ok, err := s.ChannelMemberOf(ctx, ch.ID, c.ID); err != nil || ok {
+		t.Fatalf("live target after refused invite = %v, %v", ok, err)
+	}
+	added, err = s.AddChannelMembers(ctx, ch.ID, a.ID, []int64{c.ID})
 	if err != nil || !slices.Equal(added, []int64{c.ID}) {
 		t.Fatalf("added %v: %v", added, err)
 	}
@@ -372,8 +438,8 @@ func TestDeletedUserChannelMembership(t *testing.T) {
 	if _, ok, err := s.ChannelMemberOf(ctx, ch.ID, a.ID); err != nil || ok {
 		t.Errorf("deleted creator still active: %v, %v", ok, err)
 	}
-	if _, _, _, err := s.SetChannelTitle(ctx, ch.ID, a.ID, "invalid"); err == nil {
-		t.Error("deleted creator renamed channel")
+	if _, _, _, err := s.SetChannelTitle(ctx, ch.ID, a.ID, "invalid"); !errors.Is(err, store.ErrNotMember) {
+		t.Errorf("deleted creator rename: %v", err)
 	}
 	if _, _, _, err := s.SetChannelTitle(ctx, ch.ID, c.ID, "valid"); err != nil {
 		t.Errorf("admin rename: %v", err)

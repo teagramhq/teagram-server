@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -859,7 +858,8 @@ func (s *Store) JoinChannelByInvite(ctx context.Context, hash string, userID int
 // non-banned admin or creator. Existing rows are no-ops, including banned rows:
 // the operation never changes a role, clears a ban, or resets join_pts. Targets
 // that are already present or at either admission cap are silently skipped; the
-// returned ids name only rows this call inserted.
+// returned ids name only rows this call inserted. A missing or deleted account
+// among the absent targets refuses the entire request.
 //
 // Lock order starts with the existing rights-mutation channel row. While holding
 // it, the caller role and distinct absent targets are read, and the add_chat_user
@@ -984,15 +984,11 @@ func (s *Store) addChannelMembers(
 		return nil, fmt.Errorf("count participants: %w", err)
 	}
 
-	live, err := qtx.LiveUserIDs(ctx, absentTargets)
-	if err != nil {
-		return nil, fmt.Errorf("check channel invitees: %w", err)
+	if err := requireLiveUsers(ctx, qtx, ErrNotMember, absentTargets...); err != nil {
+		return nil, err
 	}
 	eligible := make([]int64, 0, len(absentTargets))
 	for _, targetID := range absentTargets {
-		if _, ok := slices.BinarySearch(live, targetID); !ok {
-			continue
-		}
 		if seats >= int64(s.maxChannelParticipants) {
 			continue
 		}

@@ -8,11 +8,15 @@ import (
 
 	"github.com/gotd/td/tg"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/teagramhq/teagram-server/internal/config"
 )
 
 func testSmokeDeletedUser(t *testing.T) {
 	t.Helper()
-	f := newSmokeFixture(t)
+	f := newSmokeFixtureWithSetup(t, config.RegistrationClosed, func(f *smokeFixture) {
+		f.rateLimits = config.DefaultRateLimits()
+	})
 	const viewer, peer = "+15551509301", "+15551509302"
 	seedSmokeUsers(t, f, viewer, peer)
 	a := newSmokeClient(t, f, "viewer", viewer)
@@ -80,7 +84,17 @@ func testSmokeDeletedUser(t *testing.T) {
 	}
 	client := newUsernameClient(f.port, f.key, f.dcID, nil)
 	if err := client.Run(f.ctx, func(ctx context.Context) error {
-		for _, handle := range []string{"unknownmember", smokeUsernameForPhone(peer)} {
+		// Username sign-up handoff charges sendCode, but is not a failed
+		// phone-code verification. Compare deltas after the viewer's login.
+		const counters = `SELECT
+			(SELECT COALESCE(sum(token_count), 0) FROM send_code_ip_calls),
+			(SELECT count(*) FROM send_code_ip_phones),
+			(SELECT COALESCE(sum(token_count), 0) FROM sign_in_fail_calls)`
+		var calls, identifiers, failures int
+		if err := conn.QueryRow(ctx, counters).Scan(&calls, &identifiers, &failures); err != nil {
+			return err
+		}
+		for i, handle := range []string{"unknownmember", smokeUsernameForPhone(peer)} {
 			hash, err := sendCodeUsername(ctx, client.API(), handle)
 			if err != nil {
 				return err
@@ -91,6 +105,13 @@ func testSmokeDeletedUser(t *testing.T) {
 			}
 			if _, ok := resp.(*tg.AuthAuthorizationSignUpRequired); !ok {
 				return fmt.Errorf("sign in %s: %T", handle, resp)
+			}
+			var gotCalls, gotIdentifiers, gotFailures int
+			if err := conn.QueryRow(ctx, counters).Scan(&gotCalls, &gotIdentifiers, &gotFailures); err != nil {
+				return err
+			}
+			if gotCalls != calls+i+1 || gotIdentifiers != identifiers+i+1 || gotFailures != failures {
+				return fmt.Errorf("attempt %d cumulative charges: calls=%d identifiers=%d failures=%d", i+1, gotCalls-calls, gotIdentifiers-identifiers, gotFailures-failures)
 			}
 		}
 		return nil

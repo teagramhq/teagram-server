@@ -798,6 +798,7 @@ type Querier interface {
 	UserCreatedStickerSetsByInstalledIDs(ctx context.Context, dollar_1 []int64) ([]db.UserCreatedStickerSet, error)
 	UserCreatedStickerSetsBySearchCandidates(ctx context.Context, arg db.UserCreatedStickerSetsBySearchCandidatesParams) ([]db.UserCreatedStickerSetsBySearchCandidatesRow, error)
 	UserHistoryTTL(ctx context.Context, arg db.UserHistoryTTLParams) (int32, error)
+	UserIDByPhoneIncludingDeleted(ctx context.Context, phone *string) (int64, error)
 	UserInviteAccountAge(ctx context.Context, userID int64) (db.UserInviteAccountAgeRow, error)
 	UserInviteUsage(ctx context.Context, inviterUserID int64) (db.UserInviteUsageRow, error)
 	UserKindByID(ctx context.Context, userID int64) (string, error)

@@ -364,6 +364,9 @@ type EncryptedSend struct {
 // relative to writeMu in internal/mtproto/send.go. The transaction takes no
 // other lock; the message_send rate limit is charged by the handler before it.
 func (s *Store) SendEncryptedMessage(ctx context.Context, p EncryptedSend) (event EncryptedEvent, dup bool, err error) {
+	if p.SenderID <= 0 {
+		return EncryptedEvent{}, false, ErrMessageInvalid
+	}
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return EncryptedEvent{}, false, fmt.Errorf("begin: %w", err)
