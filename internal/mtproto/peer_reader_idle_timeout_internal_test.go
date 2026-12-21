@@ -105,7 +105,7 @@ func TestPeerFrameReaderCloseErrorsIncludeConnectionID(t *testing.T) {
 			reader := &peerFrameReader{server: server, transport: transport, conn: conn}
 
 			if tc.peerDisconnect {
-				reader.prefetch()
+				reader.prefetch(false)
 				_, _, admission, err := reader.next(context.Background(), time.Time{}, false)
 				if !errors.Is(err, io.EOF) {
 					t.Fatalf("peer read error = %v, want EOF", err)

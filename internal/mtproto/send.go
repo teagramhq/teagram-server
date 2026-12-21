@@ -224,9 +224,6 @@ type Conn struct {
 	// since an idle socket has no frame to refuse with -404.
 	temporaryExpiresAt atomic.Int64
 	ackBinding         atomic.Pointer[readAheadAckBinding]
-	// readAheadAuthBindings counts queued and active frames that may change the
-	// authorization binding, so later prefetched frames wait for their outcome.
-	readAheadAuthBindings atomic.Int32
 
 	// pendingLogin is set when auth.signIn stages a user for the password
 	// challenge. It belongs to this connection rather than the shared auth-key

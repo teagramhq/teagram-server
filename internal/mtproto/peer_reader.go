@@ -25,17 +25,16 @@ type peerFrameResult struct {
 // accounting belong to run; channels transfer frames without another lock.
 // One receive may cross the byte threshold, but never the frame threshold.
 type peerFrameReader struct {
-	server     *Server
-	requestCtx context.Context
-	transport  transport.Conn
-	conn       *Conn
-	frames     chan peerFrameResult
-	demand     chan struct{}
-	continuous chan struct{}
-	resumeAcks chan struct{}
-	stop       chan struct{}
-	done       chan struct{}
-	enabled    bool
+	server       *Server
+	requestCtx   context.Context
+	transport    transport.Conn
+	conn         *Conn
+	frames       chan peerFrameResult
+	demand       chan struct{}
+	prefetchMode chan bool
+	stop         chan struct{}
+	done         chan struct{}
+	enabled      bool
 }
 
 func (r *peerFrameReader) start() {
@@ -44,19 +43,18 @@ func (r *peerFrameReader) start() {
 	}
 	r.frames = make(chan peerFrameResult)
 	r.demand = make(chan struct{})
-	r.continuous = make(chan struct{})
-	r.resumeAcks = make(chan struct{})
+	r.prefetchMode = make(chan bool)
 	r.stop = make(chan struct{})
 	r.done = make(chan struct{})
 	go r.run()
 }
 
-func (r *peerFrameReader) prefetch() {
+// Start read-ahead on the first admitted frame, then resume receipts
+// whenever the serve loop resolves the frame that held them.
+func (r *peerFrameReader) prefetch(holdAcks bool) {
 	r.start()
-	if !r.enabled {
-		r.enabled = true
-		close(r.continuous)
-	}
+	r.enabled = true
+	r.prefetchMode <- holdAcks
 }
 
 func (r *peerFrameReader) run() {
@@ -70,7 +68,7 @@ func (r *peerFrameReader) run() {
 	var queue []peerFrameResult
 	var buffered int
 	var receiving <-chan peerFrameResult
-	continuous := r.continuous
+	holdAcks := false
 	enabled, requested, ended := false, false, false
 	for {
 		if receiving == nil && !ended && (enabled || requested) && len(queue) < peerQueueFrames && buffered < peerQueueBytes {
@@ -84,8 +82,8 @@ func (r *peerFrameReader) run() {
 				receivedAt := time.Now()
 				var ackAdmission *readAheadAckAdmission
 				if err == nil && readAhead {
-					ackAdmission = r.conn.queueReadAheadAcks(frame.Buf)
-					if ackAdmission != nil && ackAdmission.authBinding && ackAdmission.binding != nil {
+					ackAdmission = r.conn.classifyReadAheadAcks(frame.Buf, r.conn.ackBinding.Load())
+					if ackAdmission.authBinding && ackAdmission.binding != nil {
 						// Only a definite miss can reject a bind early and unblock
 						// later receipts. A hit never authorizes dispatch.
 						_, found, err := resolveAuthKey(lookupCtx, r.server.keys, ackAdmission.binding.key.ID, r.server.pendingLoginLifetime)
@@ -95,7 +93,6 @@ func (r *peerFrameReader) run() {
 							}
 						} else if !found {
 							ackAdmission.missingBinding = true
-							r.conn.readAheadAuthBindings.Add(-1)
 						}
 					}
 				} else if err != nil {
@@ -121,24 +118,21 @@ func (r *peerFrameReader) run() {
 				<-receiving
 			}
 			return
-		case <-continuous:
+		case holdAcks = <-r.prefetchMode:
 			enabled = true
-			continuous = nil
+			if !holdAcks {
+				holdAcks = r.resumeHeldAcks(queue)
+			}
 		case <-r.demand:
 			requested = true
-		case <-r.resumeAcks:
-			// A completed authorization change releases only the prefix
-			// before the next unresolved change, in socket order.
-			r.resumeHeldAcks(queue)
 		case result := <-receiving:
 			receiving = nil
-			// A receive can overlap the release above.
-			if a := result.ackAdmission; a != nil && len(a.held) != 0 && r.conn.readAheadAuthBindings.Load() == 0 {
-				r.resumeHeldAcks([]peerFrameResult{result})
-			}
 			ended = result.err != nil
 			queue = append(queue, result)
 			buffered += result.frame.Len()
+			if !holdAcks {
+				holdAcks = r.resumeHeldAcks(queue[len(queue)-1:])
+			}
 		case output <- first:
 			buffered -= first.frame.Len()
 			queue[0] = peerFrameResult{}
@@ -147,14 +141,25 @@ func (r *peerFrameReader) run() {
 	}
 }
 
-func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) {
+// A receive can overlap admission. Recheck frames classified under another
+// session and stop at the first switch or unresolved authorization change.
+// The reader keeps later arrivals on hold until that frame is resolved.
+func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
+	binding := r.conn.ackBinding.Load()
 	var ready []queuedAck
-	for _, frame := range queue {
+	hold := false
+	for i := range queue {
+		frame := &queue[i]
 		a := frame.ackAdmission
-		if a == nil {
+		if a == nil || a.missingBinding {
 			continue
 		}
-		if a.authBinding && !a.missingBinding {
+		if a.binding != binding {
+			a = r.conn.classifyReadAheadAcks(frame.frame.Buf, binding)
+			frame.ackAdmission = a
+		}
+		if a.authBinding {
+			hold = true
 			break
 		}
 		ready = append(ready, a.held...)
@@ -162,8 +167,9 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) {
 	}
 	if len(ready) != 0 {
 		// Deferred enqueue and flush both recheck the original admission.
-		go r.conn.queueAckRecords(ready...)
+		go r.conn.queueBoundAckRecords(binding.key.ID, binding.session, ready...)
 	}
+	return hold
 }
 
 func (r *peerFrameReader) next(drainCtx context.Context, readDeadline time.Time, idleDeadline bool) (*bin.Buffer, time.Time, *readAheadAckAdmission, error) {
@@ -234,9 +240,6 @@ func (c peerQueueConn) Recv(ctx context.Context, b *bin.Buffer) error {
 	}
 	select {
 	case result := <-r.frames:
-		if a := result.ackAdmission; a != nil && a.authBinding && !a.missingBinding {
-			r.conn.readAheadAuthBindings.Add(-1)
-		}
 		b.ResetTo(result.frame.Buf)
 		return result.err
 	case <-ctx.Done():

@@ -2,6 +2,7 @@ package mtproto
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"log/slog"
 	"net/netip"
@@ -64,8 +65,8 @@ func TestInvokeAfterMsgAcknowledgedWhileDependencyRuns(t *testing.T) {
 		const slowID, dependentID = 1 << 32, 2 << 32
 		frames := newHeldEOFRegistrationFrameConn(
 			ackTestFrame(t, key, slowID, &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}}),
-			ackTestFrame(t, key, dependentID, &tg.InvokeAfterMsgRequest{
-				MsgID: slowID, Query: &tg.HelpGetConfigRequest{},
+			ackTestFrame(t, key, dependentID, &tg.InvokeWithLayerRequest{
+				Layer: 230, Query: &tg.InvokeAfterMsgRequest{MsgID: slowID, Query: &tg.HelpGetConfigRequest{}},
 			}),
 		)
 		handler := &asyncRPCOrderHandler{
@@ -73,7 +74,9 @@ func TestInvokeAfterMsgAcknowledgedWhileDependencyRuns(t *testing.T) {
 			cheapStarted: make(chan struct{}),
 			release:      make(chan struct{}),
 		}
-		server := New(exchange.PrivateKey{}, 2, &logoutReadAheadAckStore{key: key}, UnpackInvokeWithAfterMsg(handler, nil), nil)
+		store := &logoutReadAheadAckStore{key: key}
+		store.user.Store(7)
+		server := New(exchange.PrivateKey{}, 2, store, UnpackInvokeWithAfterMsg(handler, nil), nil)
 		ctx := t.Context()
 		served := make(chan error, 1)
 		go func() { served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil) }()
@@ -85,13 +88,31 @@ func TestInvokeAfterMsgAcknowledgedWhileDependencyRuns(t *testing.T) {
 		default:
 			t.Error("getSearchCounters did not start")
 		}
+		if !hasAckMessageID(t, frames.registrationTestFrameConn, key, dependentID) {
+			t.Error("invokeAfterMsg missed the ACK deadline while waiting for getSearchCounters")
+		}
+		if conns := server.Registry().Conns(7); len(conns) != 1 {
+			t.Errorf("registered sockets = %d, want one", len(conns))
+		} else {
+			pushCtx, cancel := context.WithTimeout(ctx, time.Second)
+			pushed, err := conns[0].PushTo(pushCtx, 7, &tg.UpdatesTooLong{}, 0)
+			cancel()
+			if !pushed || err != nil {
+				t.Errorf("push during dependency wait = (%t, %v), want (true, nil)", pushed, err)
+			}
+			if layer, known := conns[0].DeclaredLayer(); known {
+				t.Errorf("layer %d was applied before the dependency completed", layer)
+			}
+		}
+		if !slices.ContainsFunc(frames.sentBodies(t, key), func(body []byte) bool {
+			return len(body) >= 4 && binary.LittleEndian.Uint32(body) == tg.UpdatesTooLongTypeID
+		}) {
+			t.Error("UpdatesTooLong missing from the wire during the dependency wait")
+		}
 		select {
 		case <-handler.cheapStarted:
 			t.Error("getConfig ran before its dependency completed")
 		default:
-		}
-		if !hasAckMessageID(t, frames.registrationTestFrameConn, key, dependentID) {
-			t.Error("invokeAfterMsg missed the ACK deadline while waiting for getSearchCounters")
 		}
 		close(handler.release)
 		synctest.Wait()
@@ -304,7 +325,9 @@ func TestOrdinaryAckDoesNotWaitForReceiptLookup(t *testing.T) {
 		c.admitAckBinding(server)
 		const runningID, queuedID = 1 << 32, 2 << 32
 		c.queueRPCAck(runningID, tg.HelpGetConfigRequestTypeID)
-		c.queueReadAheadAcks(ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{}))
+		reader := peerFrameReader{conn: c}
+		frame := ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{})
+		reader.resumeHeldAcks([]peerFrameResult{readAheadTestFrame(c, frame)})
 		synctest.Wait()
 		time.Sleep(ackDelay)
 		synctest.Wait()
@@ -346,7 +369,7 @@ func TestReaderStopsBindingLookupAtReadDeadline(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				reader := &peerFrameReader{server: server, requestCtx: ctx, transport: wire, conn: c}
-				reader.prefetch()
+				reader.prefetch(false)
 				<-store.started
 				if fail {
 					close(store.release)

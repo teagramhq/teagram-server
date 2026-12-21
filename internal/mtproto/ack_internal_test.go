@@ -57,6 +57,13 @@ func ackTestFrame(t *testing.T, key tdcrypto.AuthKey, msgID int64, body bin.Enco
 	return b.Copy()
 }
 
+func readAheadTestFrame(c *Conn, frame []byte) peerFrameResult {
+	return peerFrameResult{
+		frame:        &bin.Buffer{Buf: frame},
+		ackAdmission: c.classifyReadAheadAcks(frame, c.ackBinding.Load()),
+	}
+}
+
 // A queued read-ahead goroutine must not restore old acknowledgements after a
 // binding change cleared the queue. Hold writeMu until that change is complete
 // so enqueue cannot win the race, for both standalone and container messages.
@@ -74,10 +81,12 @@ func TestReadAheadAcksDropStaleBinding(t *testing.T) {
 					if err := store.Save(t.Context(), key); err != nil {
 						t.Fatal(err)
 					}
+					reader := peerFrameReader{conn: c}
+					var queue []peerFrameResult
 					if change == "pending authorization" {
 						// The reader received a bind during registration, before
 						// it could verify the frame against an admitted session.
-						c.queueReadAheadAcks(ackTestFrame(t, key, 100, &tg.AuthBindTempAuthKeyRequest{}))
+						queue = append(queue, readAheadTestFrame(c, ackTestFrame(t, key, 100, &tg.AuthBindTempAuthKeyRequest{})))
 					}
 					c.admitAckBinding(New(exchange.PrivateKey{}, 2, store, nil, nil))
 					const staleID, freshID = 1 << 32, 2 << 32
@@ -91,7 +100,7 @@ func TestReadAheadAcksDropStaleBinding(t *testing.T) {
 					}
 					frame := ackTestFrame(t, key, staleID, body)
 					c.writeMu.Lock()
-					c.queueReadAheadAcks(frame)
+					reader.resumeHeldAcks(append(queue, readAheadTestFrame(c, frame)))
 					// Reproduce the binding update and queue reset performed under
 					// writeMu by setSession/setKey, before deferred enqueue can run.
 					switch change {
@@ -479,22 +488,34 @@ func TestReadAheadAckWaitsAcrossLogout(t *testing.T) {
 
 func TestReadAheadAckAfterSessionSwitch(t *testing.T) {
 	t.Parallel()
+	t.Run("same session", func(t *testing.T) { testReadAheadAckAfterSessionSwitch(t, false) })
+	t.Run("switch back", func(t *testing.T) { testReadAheadAckAfterSessionSwitch(t, true) })
+}
+
+func testReadAheadAckAfterSessionSwitch(t *testing.T, switchBack bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		key := ackTestKey()
 		store := &logoutReadAheadAckStore{key: key}
 		store.user.Store(7)
-		const firstID, switchID, slowID, queuedID = 1 << 32, 2 << 32, 3 << 32, 4 << 32
+		const firstID, switchID, slowID, prefetchedID, queuedID = 1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32
+		prefetched := ackTestFrame(t, key, prefetchedID, &tg.HelpGetConfigRequest{})
+		if switchBack {
+			// Even a frame that needs no ACK can change the session again.
+			prefetched = authorizationFrame(t, key, 41, prefetchedID, &tg.HelpGetConfigRequest{})
+		}
 		frames := newHeldEOFRegistrationFrameConn(
 			authorizationFrame(t, key, 41, firstID, &tg.HelpGetConfigRequest{}),
 			authorizationFrame(t, key, 42, switchID, &tg.HelpGetConfigRequest{}),
 			ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
+			prefetched,
 			ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{}),
 		)
-		// Prefetch both session 42 frames while session 41 is busy. Only
+		// Prefetch three frames while session 41 is busy. Only
 		// queuedID arrives after the slow handler starts on session 42.
 		first, queued := make(chan struct{}), make(chan struct{})
 		frames.before = func(served int) {
-			if served == 3 {
+			if served == 4 {
 				<-queued
 			}
 		}
@@ -516,12 +537,12 @@ func TestReadAheadAckAfterSessionSwitch(t *testing.T) {
 			served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil)
 		}()
 		synctest.Wait()
-		if frames.i != 3 || !slices.Equal(handled, []int64{firstID}) {
-			t.Errorf("read %d frames and handled %v, want both session 42 frames prefetched", frames.i, handled)
+		if frames.i != 4 || !slices.Equal(handled, []int64{firstID}) {
+			t.Errorf("read %d frames and handled %v, want three frames prefetched", frames.i, handled)
 		}
 		time.Sleep(ackDelay)
 		synctest.Wait()
-		for _, id := range []int64{switchID, slowID} {
+		for _, id := range []int64{switchID, slowID, prefetchedID} {
 			if hasAckMessageID(t, frames.registrationTestFrameConn, key, id) {
 				t.Errorf("acknowledged %d before session 42 was admitted", id)
 			}
@@ -538,14 +559,17 @@ func TestReadAheadAckAfterSessionSwitch(t *testing.T) {
 		if !slices.Equal(handled, []int64{firstID, switchID, slowID}) {
 			t.Errorf("handled before release = %v, want the slow RPC blocked after the switch", handled)
 		}
-		if !hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) {
-			t.Error("queued request was not acknowledged at the deadline after switching sessions")
+		wantAck := !switchBack
+		for _, id := range []int64{prefetchedID, queuedID} {
+			if got := hasAckMessageID(t, frames.registrationTestFrameConn, key, id); got != wantAck {
+				t.Errorf("request %d acknowledged at deadline = %t, want %t", id, got, wantAck)
+			}
 		}
 		close(release)
 		synctest.Wait()
 		frames.releaseEOF()
-		if err := <-served; !isClientCloseError(err) || !slices.Equal(handled, []int64{firstID, switchID, slowID, queuedID}) {
-			t.Errorf("handled %v, serve = %v, want all four requests once in order and EOF", handled, err)
+		if err := <-served; !isClientCloseError(err) || !slices.Equal(handled, []int64{firstID, switchID, slowID, prefetchedID, queuedID}) {
+			t.Errorf("handled %v, serve = %v, want all five requests once in order and EOF", handled, err)
 		}
 	})
 }

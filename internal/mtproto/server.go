@@ -1693,35 +1693,26 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	var pendingLoginDeadline time.Time
 	var frameAckAdmission *readAheadAckAdmission
 	var frameAuthHold bool
-	releaseFrameAuthBinding := func(resume bool) {
-		if !frameAuthHold {
-			return
-		}
-		frameAuthHold = false
-		conn.readAheadAuthBindings.Add(-1)
-		if resume && peerReader.enabled {
-			peerReader.resumeAcks <- struct{}{}
+	releaseFrameAuthBinding := func() {
+		if frameAuthHold {
+			frameAuthHold = false
+			peerReader.prefetch(false)
 		}
 	}
 	if peerReader != nil {
 		conn.onFrameAdmitted = func(bindsAuthorization bool) {
-			if bindsAuthorization && !frameAuthHold {
-				conn.readAheadAuthBindings.Add(1)
-				frameAuthHold = true
-			}
 			conn.admitAckBinding(s)
 			// Prefetch cannot classify frames for a different session.
 			// Once admitted, only actual authorization changes need to
 			// hold later receipts through the handler and binding reread.
-			if !bindsAuthorization {
-				releaseFrameAuthBinding(true)
+			if !peerReader.enabled || frameAuthHold != bindsAuthorization {
+				peerReader.prefetch(bindsAuthorization)
 			}
-			peerReader.prefetch()
+			frameAuthHold = bindsAuthorization
 		}
 	}
-	defer releaseFrameAuthBinding(false)
 	readFrame := func(readDeadline time.Time, idleDeadline bool) error {
-		releaseFrameAuthBinding(true)
+		releaseFrameAuthBinding()
 		frameAckAdmission = nil
 		if peerReader == nil {
 			if err := s.readOrDrainWithTimeout(readCtx, tconn, b, readDeadline, s.readTimeout, idleDeadline); err != nil {
@@ -2246,7 +2237,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			s.log.Info("connection refused at user cap", attrs...)
 			return nil
 		}
-		releaseFrameAuthBinding(true)
+		releaseFrameAuthBinding()
 
 		// Advance last-seen only after rpcHandle has decrypted and dispatched the
 		// frame, so activity reflects MAC-authenticated traffic. A garbage frame

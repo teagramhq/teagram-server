@@ -315,59 +315,43 @@ func (c *Conn) admitAckBinding(s *Server) {
 	}
 }
 
-// A switch holds later receipts until the serve loop has admitted the new
-// session. Never use an unverified frame to select an identity.
-func (c *Conn) queueReadAheadAcks(frame []byte) *readAheadAckAdmission {
-	binding := c.ackBinding.Load()
-	hold := func() *readAheadAckAdmission {
-		c.readAheadAuthBindings.Add(1)
-		return &readAheadAckAdmission{authBinding: true}
-	}
+// Only the reader can release these receipts, in socket order. Keep the
+// binding even for non-content frames: they can switch sessions too.
+func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding) *readAheadAckAdmission {
 	if binding == nil {
-		// Registration is in progress. This frame may itself be a bind.
-		return hold()
+		return &readAheadAckAdmission{authBinding: true}
 	}
 	encrypted := &crypto.EncryptedMessage{}
 	if err := encrypted.DecodeWithoutCopy(&bin.Buffer{Buf: frame}); err != nil || binding.key.ID != encrypted.AuthKeyID {
-		return hold()
+		return &readAheadAckAdmission{authBinding: true}
 	}
 	msg, err := c.cipher.Decrypt(binding.key, encrypted)
 	if err != nil || msg.SessionID != binding.session {
-		return hold()
+		return &readAheadAckAdmission{authBinding: true}
 	}
+	admission := &readAheadAckAdmission{binding: binding, messageID: msg.MessageID}
 	body := &bin.Buffer{Buf: msg.Data()}
 	typeID, err := body.PeekID()
 	if err != nil {
-		return nil
-	}
-	admission := &readAheadAckAdmission{binding: binding, messageID: msg.MessageID}
-	if requestBindsAuthorization(body, 0) {
-		admission.authBinding = true
-		c.readAheadAuthBindings.Add(1)
 		return admission
 	}
-	var acks []queuedAck
+	if requestBindsAuthorization(body, 0) {
+		admission.authBinding = true
+		return admission
+	}
 	if typeID == proto.MessageContainerTypeID {
 		var container proto.MessageContainer
 		if err := container.Decode(body); err != nil {
-			return nil
+			return admission
 		}
-		acks = containerAcks(&container)
+		admission.held = containerAcks(&container)
 	} else if needsAck(int(msg.SeqNo), typeID) {
-		acks = []queuedAck{{
+		admission.held = []queuedAck{{
 			messageID: msg.MessageID, rpcTypeID: typeID, typeIDKnown: true,
 		}}
 	}
-	if len(acks) == 0 {
-		return nil
-	}
-	for i := range acks {
-		acks[i].readAhead = admission
-	}
-	if c.readAheadAuthBindings.Load() != 0 {
-		admission.held = acks
-	} else {
-		go c.queueBoundAckRecords(binding.key.ID, binding.session, acks...)
+	for i := range admission.held {
+		admission.held[i].readAhead = admission
 	}
 	return admission
 }
