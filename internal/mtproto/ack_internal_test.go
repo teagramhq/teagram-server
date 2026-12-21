@@ -591,18 +591,21 @@ func requireQueuedFrameLog(t *testing.T, sink *serverErrorLogSink, diagnostics *
 func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 	const (
 		unchanged = iota
-		revokeBeforeFlush
-		revokeAfterFlush
-		rebindAfterFlush
+		revoke
+		logout
+		rebind
 	)
 	for _, tt := range []struct {
-		name   string
-		user   int64
-		change int
+		name        string
+		user        int64
+		change      int
+		beforeFlush bool
 	}{
-		{name: "revoked before flush", user: 7, change: revokeBeforeFlush},
-		{name: "revoked after receipt", user: 7, change: revokeAfterFlush},
-		{name: "reassigned after receipt", user: 7, change: rebindAfterFlush},
+		{name: "revoked before flush", user: 7, change: revoke, beforeFlush: true},
+		{name: "revoked after receipt", user: 7, change: revoke},
+		{name: "logged out before flush", user: 7, change: logout, beforeFlush: true},
+		{name: "logged out after receipt", user: 7, change: logout},
+		{name: "reassigned after receipt", user: 7, change: rebind},
 		{name: "signed in", user: 7},
 		{name: "unbound"},
 	} {
@@ -623,10 +626,13 @@ func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 				server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
 					if req.MsgID == revokeID {
 						// No eviction notification reaches the blocked connection.
-						if tt.change == rebindAfterFlush {
-							store.user.Store(8)
-						} else {
+						switch tt.change {
+						case revoke:
 							store.revoked.Store(true)
+						case logout:
+							store.user.Store(0)
+						case rebind:
+							store.user.Store(8)
 						}
 					} else {
 						handled = append(handled, req.MsgID)
@@ -657,7 +663,7 @@ func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 						t.Errorf("second connection: %v", err)
 					}
 				}
-				if tt.change == revokeBeforeFlush {
+				if tt.beforeFlush {
 					change()
 				}
 				time.Sleep(ackDelay)
@@ -665,11 +671,11 @@ func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 				if !hasAckMessageID(t, frames.registrationTestFrameConn, key, slowID) {
 					t.Error("missing ACK for the running request")
 				}
-				wantReceipt := tt.change != revokeBeforeFlush
+				wantReceipt := !tt.beforeFlush
 				if got := hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID); got != wantReceipt {
 					t.Errorf("queued receipt at deadline = %v, want %v", got, wantReceipt)
 				}
-				if tt.change == revokeAfterFlush || tt.change == rebindAfterFlush {
+				if tt.change != unchanged && !tt.beforeFlush {
 					change()
 				}
 				close(release)
@@ -705,12 +711,85 @@ func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 						t.Error("created session for refused request")
 					}
 				}
-				if tt.change == revokeBeforeFlush && hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) {
+				if !wantReceipt && hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) {
 					t.Error("revoked request appeared in a wire ACK")
 				}
 			})
 		})
 	}
+}
+
+type queuedTemporaryKeyConn struct {
+	*heldEOFRegistrationFrameConn
+
+	notFound *blockedAuthKeyNotFoundTransport
+}
+
+func (c *queuedTemporaryKeyConn) Send(ctx context.Context, b *bin.Buffer) error {
+	if b.Len() == 4 {
+		return c.notFound.Send(ctx, b)
+	}
+	return c.heldEOFRegistrationFrameConn.Send(ctx, b)
+}
+
+func TestQueuedTemporaryKeyExpiresAfterReceipt(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		perm, key := tempBindTestKeys()
+		expires := time.Now().Add(2 * ackDelay)
+		store := &memoryAuthKeyStore{
+			keys: map[[8]byte]tdcrypto.AuthKey{perm.ID: perm},
+			temporaryKeys: map[[8]byte]memoryTemporaryAuthKey{
+				key.ID: {key: key, authorizationID: perm.ID, userID: 7, expiresAt: expires},
+			},
+		}
+		const slowID, queuedID = 1 << 32, 2 << 32
+		frames := &queuedTemporaryKeyConn{
+			heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
+				ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
+				ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{}),
+			),
+			notFound: newBlockedAuthKeyNotFoundTransport(),
+		}
+		release := make(chan struct{})
+		var handled []int64
+		server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+			handled = append(handled, req.MsgID)
+			if req.MsgID == slowID {
+				<-release
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}), nil)
+		ctx := t.Context()
+		served := make(chan error, 1)
+		go func() { served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil) }()
+		synctest.Wait()
+		time.Sleep(ackDelay)
+		synctest.Wait()
+		if !hasAckMessageID(t, frames.registrationTestFrameConn, key, queuedID) || len(server.Registry().Conns(7)) != 1 {
+			t.Error("expected a registered socket and a queued receipt before expiry")
+		}
+		time.Sleep(time.Until(expires))
+		close(release)
+		synctest.Wait()
+		select {
+		case <-frames.notFound.notFoundWriteEntered:
+			if frames.closed.Load() || server.Registry().TotalConns() != 0 {
+				t.Error("socket must be open and unregistered during the -404 write")
+			}
+		default:
+			t.Error("missing -404 for expired temporary key after receipt")
+		}
+		frames.notFound.unblockNotFoundWrite()
+		synctest.Wait()
+		if !frames.closed.Load() {
+			t.Error("socket stayed open after -404")
+		}
+		frames.releaseEOF()
+		if err := <-served; err != nil || !slices.Equal(handled, []int64{slowID}) {
+			t.Errorf("handled %v, serve = %v, want only first request and clean close", handled, err)
+		}
+	})
 }
 
 type readAheadHoldReleaseStore struct {

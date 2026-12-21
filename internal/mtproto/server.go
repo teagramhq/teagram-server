@@ -1851,6 +1851,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			idleDeadline = true
 		}
 		failureStage = "read_frame"
+		readStarted := time.Now()
 		if err := readFrame(readDeadline, idleDeadline); err != nil {
 			if errors.Is(err, errServerDraining) || s.shutdown.draining() {
 				retire()
@@ -1944,7 +1945,11 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		if receipt != nil && (!ok || !receipt.matches(resolved) || receipt != conn.ackBinding.Load()) {
 			attrs := connectionIDLogAttrs(closeDiagnostics)
 			s.log.Info("connection closed before dispatch because authorization changed after acknowledgement", attrs...)
-			return nil
+			// A registered key miss closes below, after the re-key signal
+			// if the active temporary key expired.
+			if ok || registeredUser == 0 {
+				return nil
+			}
 		}
 		if ok && frameAckAdmission != nil && frameAckAdmission.missingBinding {
 			// Its hold was released at prefetch. Never revive that rejected
@@ -1984,6 +1989,15 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				return nil
 			}
 			continue
+		}
+		// The peer reader also receives frames while the serve loop is idle.
+		// Those can resync an unbound key. A frame queued behind an earlier
+		// request must not run as unbound even if logout suppressed its ACK.
+		if conn.frameReceivedAt.Before(readStarted) && registeredUser != 0 && resolved.userID == 0 &&
+			conn.CipherAuthKeyID() == AuthKeyIDInt64(authKeyID) {
+			attrs := connectionIDLogAttrs(closeDiagnostics)
+			s.log.Info("connection closed before dispatch because queued frame lost its user", attrs...)
+			return nil
 		}
 		key := resolved.key
 		authorizationKeyID := resolved.authorizationKeyID
