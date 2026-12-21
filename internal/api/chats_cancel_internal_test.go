@@ -218,15 +218,24 @@ func createChatLockBlocker(t *testing.T, ctx context.Context, dsn string, creato
 
 func waitCreateChatAnnouncementBlocked(t *testing.T, ctx context.Context, tx pgx.Tx, creatorID int64) bool {
 	t.Helper()
+	if !waitForOwnerLockBlock(t, ctx, tx) {
+		return false
+	}
+	var committed bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM chats WHERE creator_id = $1)`, creatorID).Scan(&committed); err != nil {
+		t.Fatalf("check committed create-chat row: %v", err)
+	}
+	return committed
+}
+
+func waitForOwnerLockBlock(t *testing.T, ctx context.Context, tx pgx.Tx) bool {
+	t.Helper()
 	deadline := time.NewTimer(10 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		var committed, blocked bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM chats WHERE creator_id = $1)`, creatorID).Scan(&committed); err != nil {
-			t.Fatalf("check committed create-chat row: %v", err)
-		}
+		var blocked bool
 		if err := tx.QueryRow(ctx, `
 			SELECT EXISTS (
 				SELECT 1
@@ -237,9 +246,9 @@ func waitCreateChatAnnouncementBlocked(t *testing.T, ctx context.Context, tx pgx
 				  AND waiting.wait_event = 'advisory'
 			)
 		`).Scan(&blocked); err != nil {
-			t.Fatalf("check create-chat announcement wait: %v", err)
+			t.Fatalf("check owner lock wait: %v", err)
 		}
-		if committed && blocked {
+		if blocked {
 			return true
 		}
 		select {
@@ -313,8 +322,18 @@ func assertCreateChatAnnouncementAbsent(t *testing.T, ctx context.Context, s *st
 	}
 }
 
+func TestCreateChatCreatorDeletedBeforeAnnouncement(t *testing.T) {
+	t.Parallel()
+	checkCreateChatDeletionBeforeAnnouncement(t, true)
+}
+
 func TestCreateChatDeletionBeforeAnnouncementMatchesReplay(t *testing.T) {
 	t.Parallel()
+	checkCreateChatDeletionBeforeAnnouncement(t, false)
+}
+
+func checkCreateChatDeletionBeforeAnnouncement(t *testing.T, deleteCreator bool) {
+	t.Helper()
 	ctx, s, dsn := openCreateChatDB(t)
 	creator, err := s.CreateUser(ctx, "+15551509210")
 	if err != nil {
@@ -337,13 +356,25 @@ func TestCreateChatDeletionBeforeAnnouncementMatchesReplay(t *testing.T) {
 	if !waitCreateChatAnnouncementBlocked(t, ctx, blocker, creator.ID) {
 		t.Fatal("announcement did not reach the owner lock")
 	}
-	if _, err := blocker.Exec(ctx, "UPDATE users SET deleted_at = now() WHERE id = $1", member.ID); err != nil {
+	deletedID := member.ID
+	if deleteCreator {
+		deletedID = creator.ID
+	}
+	if _, err := blocker.Exec(ctx, "UPDATE users SET deleted_at = now() WHERE id = $1", deletedID); err != nil {
 		t.Fatal(err)
 	}
 	if err := blocker.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != nil {
+	err = <-done
+	if deleteCreator {
+		if !errors.Is(err, errPeerIDInvalid) || created != nil {
+			t.Errorf("deleted creator result = %+v, %v", created, err)
+		}
+		assertCreateChatAnnouncementAbsent(t, ctx, s, creator.ID, member.ID)
+		return
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	result, ok := created.(*tg.MessagesInvitedUsers)
@@ -532,5 +563,47 @@ func TestCreateChatCompletionSurvivesDrainStartAndStopsAtHardCutoff(t *testing.T
 	assertCreateChatAnnouncementAbsent(t, ctx, s, creator.ID, member.ID)
 	if err := blocker.Rollback(ctx); err != nil {
 		t.Fatalf("release create-chat owner lock: %v", err)
+	}
+}
+
+func TestChannelInviteCreatorDeletedDuringOwnerLockWait(t *testing.T) {
+	t.Parallel()
+	ctx, s, dsn := openCreateChatDB(t)
+	creator, err := s.CreateUser(ctx, "+15551509351")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.CreateUser(ctx, "+15551509352")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := s.CreateChannel(ctx, creator.ID, "invite", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, blocker := createChatLockBlocker(t, ctx, dsn, target.ID)
+	done := make(chan error, 1)
+	go func() {
+		_, addErr := s.AddChannelMembers(ctx, ch.ID, creator.ID, []int64{target.ID})
+		done <- addErr
+	}()
+	if !waitForOwnerLockBlock(t, ctx, blocker) {
+		t.Fatal("invitation did not reach the invitee owner lock")
+	}
+	if _, err := blocker.Exec(ctx, "UPDATE users SET deleted_at = now() WHERE id = $1", creator.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := blocker.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, store.ErrNotMember) {
+		t.Errorf("invite by deleted creator = %v", err)
+	}
+	var rows int
+	if err := conn.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM channel_participants WHERE channel_id = $1 AND user_id = $2)
+		     + (SELECT count(*) FROM channel_read_state WHERE channel_id = $1 AND user_id = $2)`,
+		ch.ID, target.ID).Scan(&rows); err != nil || rows != 0 {
+		t.Errorf("invitee rows = %d, %v", rows, err)
 	}
 }

@@ -1382,6 +1382,7 @@ WITH access AS (
     LEFT JOIN channel_participants cp
       ON cp.channel_id = c.id
      AND cp.user_id = sqlc.arg(owner_id)::bigint
+     AND EXISTS (SELECT 1 FROM users u WHERE u.id = cp.user_id AND u.deleted_at IS NULL)
     WHERE c.id = sqlc.arg(channel_id)::bigint
 ), root AS (
     SELECT 1

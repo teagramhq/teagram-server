@@ -140,4 +140,5 @@ WHERE user_id = $1 AND chat_id = ANY(sqlc.arg(chat_ids)::bigint[]);
 -- name: DialogFilterChannelMemberships :many
 SELECT *
 FROM channel_participants
-WHERE user_id = $1 AND channel_id = ANY(sqlc.arg(channel_ids)::bigint[]);
+WHERE user_id = $1 AND channel_id = ANY(sqlc.arg(channel_ids)::bigint[])
+  AND EXISTS (SELECT 1 FROM users u WHERE u.id = channel_participants.user_id AND u.deleted_at IS NULL);

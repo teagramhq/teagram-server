@@ -1785,6 +1785,7 @@ WITH access AS (
     LEFT JOIN channel_participants cp
       ON cp.channel_id = c.id
      AND cp.user_id = CAST(?1 AS INTEGER)
+     AND EXISTS (SELECT 1 FROM users u WHERE u.id = cp.user_id AND u.deleted_at IS NULL)
     WHERE c.id = CAST(?2 AS INTEGER)
 ), root AS (
     SELECT 1

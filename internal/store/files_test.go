@@ -747,3 +747,55 @@ func TestFileForDownloadChannelMember(t *testing.T) {
 		t.Fatalf("deleted post: want ErrFileNotFound, got %v", err)
 	}
 }
+
+func TestDeletedCreatorChannelAttachment(t *testing.T) {
+	t.Parallel()
+	ctx, s := t.Context(), open(t)
+	creator := mustUser(t, s, "+15551509361")
+	admin := mustUser(t, s, "+15551509362")
+	photo, err := s.AllocateFile(ctx, admin.ID, 8, "image/jpeg", "photo.jpg", bigQuota)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreDBTXForTest(s).Exec(ctx, `
+		INSERT INTO photo_derivatives (file_id, m_width, m_height, m_size, m_bytes, stripped)
+		VALUES ($1, 320, 240, 7, $2, $3)`, photo.ID, []byte("preview"), []byte{1, 1, 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreExecDialectSQLForTest(ctx, s,
+		`UPDATE files SET stored = true, media_kind = 'photo', width = 640, height = 480,
+		 subtype_rights = ARRAY['send_photos']::text[] WHERE id = $1`,
+		`UPDATE files SET stored = 1, media_kind = 'photo', width = 640, height = 480,
+		 subtype_rights = '["send_photos"]' WHERE id = ?1`, photo.ID); err != nil {
+		t.Fatal(err)
+	}
+	ch, _, err := store.SeedChannelWithMember(ctx, s, creator.ID, admin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetChannelRoleWithRights(ctx, ch.ID, creator.ID, admin.ID, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.PostChannelMessage(ctx, ch.ID, admin.ID, "photo", 1, &photo.ID, 0); err != nil {
+		t.Fatal(err)
+	}
+	check := func(viewer int64, want error) {
+		t.Helper()
+		// FileForDownload is pending on SQLite. Both thumbnail reads run on both databases.
+		if !store.StoreIsSQLiteForTest(s) {
+			if _, err := s.FileForDownload(ctx, photo.ID, photo.AccessHash, viewer); !errors.Is(err, want) {
+				t.Errorf("viewer %d attachment = %v, want %v", viewer, err, want)
+			}
+		}
+		if _, err := s.PhotoDerivativeForDownload(ctx, photo.ID, photo.AccessHash, viewer); !errors.Is(err, want) {
+			t.Errorf("viewer %d preview = %v, want %v", viewer, err, want)
+		}
+		if _, err := s.PhotoDerivativeChunkForDownload(ctx, photo.ID, photo.AccessHash, viewer, 0, 7); !errors.Is(err, want) {
+			t.Errorf("viewer %d bytes = %v, want %v", viewer, err, want)
+		}
+	}
+	check(creator.ID, nil)
+	tombstoneUser(t, s, creator.ID)
+	check(creator.ID, store.ErrFileNotFound)
+	check(admin.ID, nil)
+}

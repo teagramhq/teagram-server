@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,6 +67,20 @@ func NewDeletedUser(id int64) User {
 
 // IsDeleted reports whether only the user's ID may be rendered.
 func (u User) IsDeleted() bool { return u.deleted }
+
+// LiveDeliveryRecipients checks the sender and recipients in one snapshot.
+// A queued update from a deleted sender has no recipients.
+func (s *Store) LiveDeliveryRecipients(ctx context.Context, senderID int64, candidates []int64) ([]int64, error) {
+	live, err := s.q.LiveUserIDs(ctx, append([]int64{senderID}, candidates...))
+	if err != nil {
+		return nil, fmt.Errorf("load live delivery recipients: %w", err)
+	}
+	i := slices.Index(live, senderID)
+	if i < 0 {
+		return nil, nil
+	}
+	return slices.Delete(live, i, i+1), nil
+}
 
 // requireLiveUsers runs on the mutation transaction after any owner locks.
 // Each operation uses its usual refusal for an unavailable account.

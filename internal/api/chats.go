@@ -248,6 +248,9 @@ func (h *handlers) handleCreateChat(r *mtproto.Request) (bin.Encoder, error) {
 	sender, perOwner, _, err := h.store.SendChatMessage(completionCtx, store.FanOut{
 		ChatID: chat.ID, FromID: r.UserID, Text: title, Action: store.ChatActionCreate,
 	})
+	if errors.Is(err, store.ErrNotMember) {
+		return nil, errPeerIDInvalid
+	}
 	if err != nil {
 		h.log.Error("create chat announce", "chat_id", chat.ID, "err", err)
 		return nil, errInternal

@@ -646,3 +646,76 @@ func TestDeletedPartyCannotAcceptSecretChat(t *testing.T) {
 		})
 	}
 }
+
+func TestDeletedCreatorChannelRepliesAndDialogWrites(t *testing.T) {
+	t.Parallel()
+	ctx, s := t.Context(), open(t)
+	creator := mustUser(t, s, "+15551509311")
+	admin := mustUser(t, s, "+15551509312")
+	ch, err := s.CreateChannel(ctx, creator.ID, "replies", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddChannelMembers(ctx, ch.ID, creator.ID, []int64{admin.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetChannelRoleWithRights(ctx, ch.ID, creator.ID, admin.ID, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	root, _, _, err := s.PostChannelMessage(ctx, ch.ID, creator.ID, "root", 1, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tombstoneUser(t, s, creator.ID)
+	if _, _, _, err := s.PostChannelMessage(ctx, ch.ID, admin.ID, "reply", 2, nil, root.LocalID); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[int64]int{creator.ID: 0, admin.ID: 1} {
+		page, err := s.ChannelRepliesWithOffset(ctx, ch.ID, id, root.LocalID, 0, 0, 0, 0, 10)
+		if err != nil || page.IsMember != (want == 1) || page.Count != want || len(page.Messages) != want {
+			t.Errorf("viewer %d replies = %+v, %v", id, page, err)
+		}
+	}
+	peer := store.PeerDialogKey{PeerType: store.PeerTypeChannel, PeerID: ch.ID}
+	if _, err := s.MarkDialogUnreadUnmetered(ctx, creator.ID, peer, true); !errors.Is(err, store.ErrDialogUnreadMarkPeerInvalid) {
+		t.Errorf("mark unread = %v", err)
+	}
+	key := store.NotifySettingsKey{Scope: store.NotifySettingsScopePeer, PeerType: peer.PeerType, PeerID: ch.ID}
+	silent := true
+	if _, err := s.UpdateNotifySettingsUnmetered(ctx, creator.ID, key, store.NotifySettingsValue{Silent: &silent}); !errors.Is(err, store.ErrNotifySettingsPeerInvalid) {
+		t.Errorf("notify settings = %v", err)
+	}
+	pin := store.DialogPinPeer{PeerType: peer.PeerType, PeerID: ch.ID}
+	if _, err := s.ToggleDialogPin(ctx, creator.ID, pin, true, time.Now()); !errors.Is(err, store.ErrDialogPinPeerInvalid) {
+		t.Errorf("pin = %v", err)
+	}
+	var written int
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM user_dialog_unread_marks WHERE owner_id = $1)
+		     + (SELECT count(*) FROM user_notify_settings WHERE owner_id = $1)
+		     + (SELECT count(*) FROM user_dialog_pins WHERE owner_id = $1)`, creator.ID).Scan(&written); err != nil || written != 0 {
+		t.Errorf("dialog rows = %d, %v", written, err)
+	}
+}
+
+func TestDeleteChannelRemovesDeletedMembersWithoutDelivery(t *testing.T) {
+	t.Parallel()
+	ctx, s := t.Context(), open(t)
+	creator := mustUser(t, s, "+15551509321")
+	member := mustUser(t, s, "+15551509322")
+	deleted := mustUser(t, s, "+15551509323")
+	ch := mustChannel(t, s, creator.ID, "mixed")
+	if _, err := s.AddChannelMembers(ctx, ch.ID, creator.ID, []int64{member.ID, deleted.ID}); err != nil {
+		t.Fatal(err)
+	}
+	tombstoneUser(t, s, deleted.ID)
+	recipients, err := s.DeleteChannel(ctx, ch.ID, creator.ID)
+	if err != nil || !slices.Equal(recipients, []int64{creator.ID, member.ID}) {
+		t.Errorf("removal recipients = %v, %v", recipients, err)
+	}
+	var remaining int
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx,
+		"SELECT count(*) FROM channel_participants WHERE channel_id = $1", ch.ID).Scan(&remaining); err != nil || remaining != 0 {
+		t.Errorf("remaining participants = %d, %v", remaining, err)
+	}
+}

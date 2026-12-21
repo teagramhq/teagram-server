@@ -2116,6 +2116,7 @@ WITH access AS (
     LEFT JOIN channel_participants cp
       ON cp.channel_id = c.id
      AND cp.user_id = $1::bigint
+     AND EXISTS (SELECT 1 FROM users u WHERE u.id = cp.user_id AND u.deleted_at IS NULL)
     WHERE c.id = $2::bigint
 ), root AS (
     SELECT 1

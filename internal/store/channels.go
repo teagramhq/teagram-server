@@ -984,7 +984,7 @@ func (s *Store) addChannelMembers(
 		return nil, fmt.Errorf("count participants: %w", err)
 	}
 
-	if err := requireLiveUsers(ctx, qtx, ErrNotMember, absentTargets...); err != nil {
+	if err := requireLiveUsers(ctx, qtx, ErrNotMember, append([]int64{callerID}, absentTargets...)...); err != nil {
 		return nil, err
 	}
 	eligible := make([]int64, 0, len(absentTargets))
@@ -1907,6 +1907,11 @@ func (s *Store) DeleteChannel(ctx context.Context, channelID, callerID int64) ([
 		memberIDs[i] = row.UserID
 	}
 
+	recipients, err := liveChatOwners(ctx, qtx, memberIDs, callerID)
+	if err != nil {
+		return nil, err
+	}
+
 	if _, err = qtx.HoldChannelUsername(ctx, db.HoldChannelUsernameParams{
 		ChannelID: channelID,
 		CreatorID: channel.CreatorID,
@@ -1947,7 +1952,7 @@ func (s *Store) DeleteChannel(ctx context.Context, channelID, callerID int64) ([
 	if err = tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit channel delete: %w", err)
 	}
-	return memberIDs, nil
+	return recipients, nil
 }
 
 // ChannelsForUser returns every channel the user holds a participant row in.
