@@ -1035,7 +1035,7 @@ func renderMessagesReadUsers(ctx context.Context, snapshot store.MessagesReadSna
 	}
 	users := make([]tg.UserClass, 0, len(snapshot.Users))
 	for id, user := range snapshot.Users {
-		if !user.IsDeleted() && id != viewerID && !snapshot.EntitledUserIDs[id] {
+		if id != viewerID && !snapshot.EntitledUserIDs[id] {
 			users = append(users, &tg.UserEmpty{ID: id})
 			continue
 		}

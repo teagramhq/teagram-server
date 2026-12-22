@@ -1140,7 +1140,7 @@ func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.User, 
 	}
 	out := make([]tg.UserClass, 0, len(users))
 	for id, u := range users {
-		if !u.IsDeleted() && id != viewerID && !entitled[id] && !authorizedIDs[id] {
+		if id != viewerID && !entitled[id] && !authorizedIDs[id] {
 			out = append(out, &tg.UserEmpty{ID: id})
 			continue
 		}

@@ -188,6 +188,32 @@ func TestGetFullChatDeletedMember(t *testing.T) {
 	}
 }
 
+func TestGetFullChatHidesDeletedFormerInviterWithoutLiveEdge(t *testing.T) {
+	t.Parallel()
+	s, dsn := openStoreDSN(t)
+	ctx := t.Context()
+	creator := mustUser(t, s, "+15551509210")
+	viewer := mustUser(t, s, "+15551509211")
+	formerInviter := mustUser(t, s, "+15551509215")
+	invitee := mustUser(t, s, "+15551509216")
+	chat, err := s.CreateChat(ctx, creator.ID, "group", []int64{viewer.ID, formerInviter.ID})
+	if err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	if _, _, _, err := s.AddChatUser(ctx, chat.ID, invitee.ID, formerInviter.ID); err != nil {
+		t.Fatalf("add invitee: %v", err)
+	}
+	if _, _, _, err := s.RemoveChatUser(ctx, chat.ID, formerInviter.ID, creator.ID); err != nil {
+		t.Fatalf("remove former inviter: %v", err)
+	}
+	channelExec(t, ctx, dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", formerInviter.ID)
+
+	full := getFullChat(t, fullChannelDispatcher(s), viewer.ID, chat.ID)
+	if empty, ok := loadUsersWire(t, full.Users, formerInviter.ID).(*tg.UserEmpty); !ok || empty.ID != formerInviter.ID {
+		t.Fatalf("former inviter = %T, want userEmpty %d", loadUsersWire(t, full.Users, formerInviter.ID), formerInviter.ID)
+	}
+}
+
 func TestDeletedUserContactAndProfile(t *testing.T) {
 	t.Parallel()
 	s, dsn := openStoreDSN(t)

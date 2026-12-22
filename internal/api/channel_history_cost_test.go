@@ -97,7 +97,7 @@ func TestGroupHistoryStatementCountDoesNotDependOnAuthors(t *testing.T) {
 func TestGroupHistoryHidesFormerAuthorsWithoutAnotherLiveEdge(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	s := openStore(t)
+	s, dsn := openStoreDSN(t)
 	viewer, err := s.CreateUser(ctx, "+15551279991")
 	if err != nil {
 		t.Fatal(err)
@@ -119,6 +119,7 @@ func TestGroupHistoryHidesFormerAuthorsWithoutAnotherLiveEdge(t *testing.T) {
 	if left, err := s.LeaveChannel(ctx, group.ID, former.ID); err != nil || !left {
 		t.Fatalf("former author leave = %t, err %v", left, err)
 	}
+	channelExec(t, ctx, dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", former.ID)
 
 	result, err := api.GetHistoryForTest(s, viewer.ID, &tg.MessagesGetHistoryRequest{
 		Peer:  channelPeer(viewer.ID, group.ID),

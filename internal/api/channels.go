@@ -1483,7 +1483,7 @@ func (h *handlers) channelHistoryUsers(ctx context.Context, ids map[int64]bool, 
 
 	result := make([]tg.UserClass, 0, len(users))
 	for _, pageUser := range users {
-		if !pageUser.User.IsDeleted() && pageUser.User.ID != viewerID && !pageUser.Entitled {
+		if pageUser.User.ID != viewerID && !pageUser.Entitled {
 			result = append(result, &tg.UserEmpty{ID: pageUser.User.ID})
 			continue
 		}
