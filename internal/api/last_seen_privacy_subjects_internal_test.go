@@ -20,7 +20,7 @@ func TestDeletedUserIgnoresStaleProfileFields(t *testing.T) {
 		t.Errorf("deleted user included in presence lookup: %+v", got)
 	}
 	rendered := (&handlers{}).userToTLWithAccessHash(user, true, store.Contact{}, store.LastSeenVisibility{}, 123)
-	if !reflect.DeepEqual(rendered, &tg.User{ID: user.ID, Deleted: true}) {
+	if !reflect.DeepEqual(rendered, &tg.User{ID: user.ID, AccessHash: 123, Deleted: true}) {
 		t.Errorf("deleted user = %+v", rendered)
 	}
 }

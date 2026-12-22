@@ -115,7 +115,9 @@ func TestDeletedUserProfilePhotoReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	reply, ok := result.(*tg.PhotosPhoto)
-	if !ok || len(reply.Users) != 1 || !reflect.DeepEqual(reply.Users[0], &tg.User{ID: f.owner, Deleted: true}) {
+	if !ok || len(reply.Users) != 1 || !reflect.DeepEqual(reply.Users[0], &tg.User{
+		ID: f.owner, AccessHash: api.DeriveUserHash(f.owner, f.owner), Deleted: true,
+	}) {
 		t.Errorf("profile response = %+v", result)
 	}
 }
@@ -179,7 +181,7 @@ func TestGetFullChatDeletedMember(t *testing.T) {
 	channelExec(t, ctx, dsn, "UPDATE users SET first_name='Former', is_online=true, deleted_at=now() WHERE id=$1", member.ID)
 
 	full := getFullChat(t, fullChannelDispatcher(s), creator.ID, chat.ID)
-	want := &tg.User{ID: member.ID, Deleted: true}
+	want := &tg.User{ID: member.ID, AccessHash: api.DeriveUserHash(creator.ID, member.ID), Deleted: true}
 	want.SetFlags()
 	if got := loadUsersWire(t, full.Users, member.ID); !reflect.DeepEqual(got, want) {
 		t.Errorf("deleted chat member = %+v, want %+v", got, want)
@@ -231,7 +233,9 @@ func TestDeletedUserContactAndProfile(t *testing.T) {
 		t.Error("deleted profile includes about")
 	}
 	for _, users := range [][]tg.UserClass{list.Users, profile.Users} {
-		if len(users) != 1 || !reflect.DeepEqual(users[0], &tg.User{ID: b.ID, Deleted: true}) {
+		if len(users) != 1 || !reflect.DeepEqual(users[0], &tg.User{
+			ID: b.ID, AccessHash: api.DeriveUserHash(a.ID, b.ID), Deleted: true,
+		}) {
 			t.Errorf("deleted user = %+v", users)
 		}
 	}

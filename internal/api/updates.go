@@ -616,7 +616,7 @@ func (h *handlers) userToTL(u store.User, viewerID int64, self bool, contact sto
 
 func (h *handlers) userToTLWithAccessHash(u store.User, self bool, contact store.Contact, visibility store.LastSeenVisibility, accessHash int64) *tg.User {
 	if u.IsDeleted() {
-		return &tg.User{ID: u.ID, Deleted: true}
+		return &tg.User{ID: u.ID, AccessHash: accessHash, Deleted: true}
 	}
 	tlUser := &tg.User{
 		ID:            u.ID,

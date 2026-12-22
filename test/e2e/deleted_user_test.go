@@ -39,7 +39,36 @@ func testSmokeDeletedUser(t *testing.T) {
 	if _, err := conn.Exec(f.ctx, "UPDATE users SET deleted_at=now() WHERE id=$1", b.ID); err != nil {
 		t.Fatal(err)
 	}
-	history, err := getSmokeHistory(a, f.ctx, peerUser(a.id, b.ID))
+	var deletedPeerHash int64
+	if err := a.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+		dialogs, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+			OffsetPeer: &tg.InputPeerEmpty{},
+			Limit:      20,
+		})
+		if err != nil {
+			return err
+		}
+		var users []tg.UserClass
+		switch result := dialogs.(type) {
+		case *tg.MessagesDialogs:
+			users = result.Users
+		case *tg.MessagesDialogsSlice:
+			users = result.Users
+		default:
+			return fmt.Errorf("getDialogs response = %T", dialogs)
+		}
+		for _, entry := range users {
+			user, ok := entry.(*tg.User)
+			if ok && user.ID == b.ID && user.Deleted {
+				deletedPeerHash = user.AccessHash
+				return nil
+			}
+		}
+		return fmt.Errorf("getDialogs omitted deleted user %d", b.ID)
+	}); err != nil {
+		t.Fatalf("getDialogs deleted user: %v", err)
+	}
+	history, err := getSmokeHistory(a, f.ctx, &tg.InputPeerUser{UserID: b.ID, AccessHash: deletedPeerHash})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,14 +93,16 @@ func testSmokeDeletedUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := a.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
-		users, err := api.UsersGetUsers(ctx, []tg.InputUserClass{inputUser(a.id, b.ID)})
+		users, err := api.UsersGetUsers(ctx, []tg.InputUserClass{&tg.InputUser{UserID: b.ID, AccessHash: deletedPeerHash}})
 		if err != nil {
 			return err
 		}
 		if err := check(users); err != nil {
 			return err
 		}
-		_, err = api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{Peer: peerUser(a.id, b.ID), Message: "after", RandomID: 20})
+		_, err = api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+			Peer: &tg.InputPeerUser{UserID: b.ID, AccessHash: deletedPeerHash}, Message: "after", RandomID: 20,
+		})
 		if err == nil {
 			return errors.New("message to deleted user succeeded")
 		}
