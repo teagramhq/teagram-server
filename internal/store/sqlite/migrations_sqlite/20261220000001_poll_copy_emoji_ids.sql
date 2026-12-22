@@ -1,7 +1,8 @@
 -- Match the text IDs on Postgres poll copies. Keep extraction independent of
 -- reference trigger order, including when a description loses its last emoji.
--- Leave existing copies untouched. An empty list can be an explicit revocation
--- even when the description still references the document.
+-- Existing empty baseline arrays are backfilled in bounded startup batches;
+-- after upgrade, an empty list can be an explicit revocation even when the
+-- description still references the document.
 CREATE VIEW _sqlite_poll_emoji_ids AS
 SELECT p.id AS poll_id, (
     SELECT json_group_array(CAST(json_extract(entity.value, '$.argument') AS TEXT))
@@ -59,6 +60,18 @@ CREATE TABLE _sqlite_poll_copy_emoji_document_ids (
 
 CREATE INDEX _sqlite_poll_copy_emoji_document_ids_lookup_idx
     ON _sqlite_poll_copy_emoji_document_ids (copy_kind, scope_id, file_id, local_id);
+
+-- Fill baseline default-empty arrays in bounded, resumable startup batches.
+CREATE TABLE _sqlite_poll_copy_emoji_ids_backfill (
+    copy_kind INTEGER PRIMARY KEY CHECK (copy_kind IN (2, 3)),
+    last_scope_id INTEGER,
+    last_local_id INTEGER,
+    high_scope_id INTEGER,
+    high_local_id INTEGER,
+    complete INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1))
+);
+
+INSERT INTO _sqlite_poll_copy_emoji_ids_backfill (copy_kind) VALUES (2), (3);
 
 INSERT OR IGNORE INTO _sqlite_poll_copy_emoji_document_ids
     (copy_kind, scope_id, local_id, file_id)

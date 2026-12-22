@@ -1121,6 +1121,9 @@ func openWithMigrationsAndWriterGroup(ctx context.Context, path string, key []by
 	if err := backfillCustomEmojiMessageReferences(ctx, writer); err != nil {
 		return nil, closeWriterOnError(writer, err)
 	}
+	if err := backfillCustomEmojiPollCopyIDs(ctx, writer); err != nil {
+		return nil, closeWriterOnError(writer, err)
+	}
 	if err := backfillGlobalSearchPostings(ctx, writer); err != nil {
 		return nil, closeWriterOnError(writer, fmt.Errorf("sqlite: backfill global search postings: %w", err))
 	}
