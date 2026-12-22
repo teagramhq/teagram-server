@@ -259,6 +259,8 @@ type Conn struct {
 	rpcOutcomes    [64]rpcOutcome
 	rpcOutcomeNext int
 	rpcOutcomeSize int
+	// lastRPCResultAt is the write time of the current frame's RPC result.
+	lastRPCResultAt atomic.Int64
 
 	// pendingAcks holds the client content messages still owed an
 	// acknowledgement, with their RPC constructor for failure diagnostics, and
@@ -1992,6 +1994,9 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				req.rpcResult = RPCResultTransportFailure
 				return
 			}
+			// The serve loop uses the wire boundary to tell queued frames from
+			// resends that arrive after a self-revocation answer.
+			c.lastRPCResultAt.Store(time.Now().UnixNano())
 			if req.rpcResult == "" {
 				req.rpcResult = RPCResultSuccess
 			}
