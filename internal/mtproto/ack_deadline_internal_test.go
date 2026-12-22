@@ -456,10 +456,15 @@ func TestDispatchPreservesDueAckDuringReceiptLookup(t *testing.T) {
 		if hasAckMessageID(t, frames.registrationTestFrameConn, key, secondID) {
 			t.Error("second frame acknowledged before either lookup completed")
 		}
+		// The receipt validation is still blocked. Dispatch takes ownership of
+		// the frame and must preserve its expired ACK deadline independently.
 		close(first)
 		synctest.Wait()
 		if !slices.Equal(handled, []int64{firstID, secondID}) {
 			t.Errorf("handled %v, want the second RPC running during the receipt lookup", handled)
+		}
+		if !hasAckMessageID(t, frames.registrationTestFrameConn, key, secondID) {
+			t.Error("dispatch dropped the due ACK while receipt revalidation remained blocked")
 		}
 		close(store.release)
 		synctest.Wait()
