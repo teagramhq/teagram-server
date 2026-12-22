@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 
@@ -61,10 +62,9 @@ func (s *Store) CountDialogs(ctx context.Context, ownerID int64) (int, error) {
 // (monotonic; never regresses), recomputes the reader's unread count, and
 // advances the peer's outbox read marker to the mirror position. It emits a
 // read-inbox event for the reader and a read-outbox event for the peer, bumping
-// both owners' pts. A self dialog has no mirror row, so it emits only the
-// reader's read-inbox event. Returns each owner's new pts. If the reader has no
-// dialog with peer there is nothing to read: both current pts are returned
-// unchanged.
+// both owners' pts. For self dialogs and deleted peers, only the reader's
+// inbox advances. Returns each owner's new pts, or their current pts for a
+// missing dialog. A deleted peer always returns zero to suppress notification.
 func (s *Store) ReadHistory(ctx context.Context, ownerID, peerID, maxID int64) (readerPts, peerPts int, err error) {
 	tx, err := s.begin(ctx)
 	if err != nil {
@@ -76,6 +76,14 @@ func (s *Store) ReadHistory(ctx context.Context, ownerID, peerID, maxID int64) (
 	if err = lockOwners(ctx, tx, ownerID, peerID); err != nil {
 		return 0, 0, err
 	}
+	live, err := qtx.LiveUserIDs(ctx, []int64{ownerID, peerID})
+	if err != nil {
+		return 0, 0, fmt.Errorf("load live read participants: %w", err)
+	}
+	if !slices.Contains(live, ownerID) {
+		return 0, 0, ErrUserDeleted
+	}
+	peerLive := slices.Contains(live, peerID)
 
 	inbox, err := qtx.AdvanceReadInbox(ctx, db.AdvanceReadInboxParams{MaxID: maxID, OwnerID: ownerID, PeerType: int16(PeerTypeUser), PeerID: peerID})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -84,21 +92,27 @@ func (s *Store) ReadHistory(ctx context.Context, ownerID, peerID, maxID int64) (
 		if e != nil {
 			return 0, 0, e
 		}
+		if !peerLive {
+			pp = 0
+		}
 		return rp, pp, nil
 	}
 	if err != nil {
 		return 0, 0, fmt.Errorf("advance read inbox: %w", err)
 	}
-	if ownerID == peerID {
+	if ownerID == peerID || !peerLive {
 		rPts, e := bumpPtsOnly(ctx, qtx, ownerID)
 		if e != nil {
-			return 0, 0, fmt.Errorf("bump self reader: %w", e)
+			return 0, 0, fmt.Errorf("bump reader: %w", e)
 		}
 		if err = qtx.InsertEvent(ctx, db.InsertEventParams{OwnerID: ownerID, Pts: rPts, Type: int16(EventReadIn), LocalID: inbox.ReadInboxMaxID}); err != nil {
-			return 0, 0, fmt.Errorf("self read event: %w", err)
+			return 0, 0, fmt.Errorf("reader read event: %w", err)
 		}
 		if err = tx.Commit(ctx); err != nil {
 			return 0, 0, fmt.Errorf("commit: %w", err)
+		}
+		if !peerLive {
+			return int(rPts), 0, nil
 		}
 		return int(rPts), int(rPts), nil
 	}

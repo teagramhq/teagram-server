@@ -283,7 +283,7 @@ func (s *Store) ClearReaction(ctx context.Context, ownerID, localID int64) ([]Re
 	}, nil
 }
 
-// sendChatReaction records the caller's reaction on every current member's
+// sendChatReaction records the caller's reaction on every live member's
 // copy of the chat message. Returns the (ownerID, localID) pairs affected.
 //
 // Takes the chats row lock before the member-owner advisory locks so a
@@ -319,7 +319,8 @@ func sendChatReaction(ctx context.Context, tx Tx, qtx Querier, reactorID int64, 
 	if err != nil {
 		return nil, err
 	}
-	if err = lockOwners(ctx, tx, copyOwners(copies)...); err != nil {
+	owners := copyOwners(copies)
+	if err = lockOwners(ctx, tx, owners...); err != nil {
 		return nil, err
 	}
 
@@ -335,7 +336,7 @@ func sendChatReaction(ctx context.Context, tx Tx, qtx Querier, reactorID int64, 
 		return nil, ErrMessageInvalid
 	}
 
-	members, err = chatMembers(ctx, qtx, pre.PeerID)
+	members, err = liveCopyOwners(ctx, qtx, msg, owners)
 	if err != nil {
 		return nil, err
 	}
@@ -388,7 +389,7 @@ func lockLiveReactionCustomEmoji(ctx context.Context, qtx Querier, documentID in
 	return nil
 }
 
-// clearChatReaction removes the caller's reaction from every current member's
+// clearChatReaction removes the caller's reaction from every live member's
 // copy of the chat message. Returns the (ownerID, localID) pairs affected.
 //
 // Same locking pattern as sendChatReaction.
@@ -397,7 +398,8 @@ func clearChatReaction(ctx context.Context, tx Tx, qtx Querier, reactorID int64,
 	if err != nil {
 		return nil, err
 	}
-	if err = lockOwners(ctx, tx, copyOwners(copies)...); err != nil {
+	owners := copyOwners(copies)
+	if err = lockOwners(ctx, tx, owners...); err != nil {
 		return nil, err
 	}
 
@@ -413,7 +415,7 @@ func clearChatReaction(ctx context.Context, tx Tx, qtx Querier, reactorID int64,
 		return nil, ErrMessageInvalid
 	}
 
-	members, err := chatMembers(ctx, qtx, pre.PeerID)
+	members, err := liveCopyOwners(ctx, qtx, msg, owners)
 	if err != nil {
 		return nil, err
 	}

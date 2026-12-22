@@ -3,6 +3,7 @@ SELECT c.id, c.title, c.about, c.creator_id, c.megagroup, c.version, c.date,
        c.pinned_message_id, c.signatures, un.handle, p.role
 FROM channels c
 JOIN channel_participants p ON p.channel_id = c.id AND p.user_id = sqlc.arg(viewer_id)
+JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
 LEFT JOIN usernames un ON un.owner_type = 'channel' AND un.owner_id = c.id
 WHERE c.id IN (
     SELECT tc.id FROM channels tc

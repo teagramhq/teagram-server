@@ -291,6 +291,9 @@ var (
 	// not a participant of the chat, and by an absent chat id — the two are
 	// deliberately indistinguishable.
 	ErrNotMember = errors.New("not a chat member")
+	// ErrChatCreatorDeleted is returned when a create announcement loses its
+	// creator to account deletion after initial membership committed.
+	ErrChatCreatorDeleted = errors.New("chat creator deleted before announcement")
 	// ErrChatAdminRequired is returned when a basic-chat control is denied
 	// by current default rights or requires channel administrator rights.
 	ErrChatAdminRequired = errors.New("chat admin required")
@@ -770,7 +773,11 @@ const schemaCheckQuery = `
 	       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
 	              WHERE attrelid = to_regclass('public.users')
 	                AND attname = 'last_activity_at' AND attnum > 0
-	                AND NOT attisdropped AND attnotnull)`
+	                AND NOT attisdropped AND attnotnull),
+	       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+	              WHERE attrelid = to_regclass('public.users')
+	                AND attname = 'deleted_at' AND attnum > 0
+	                AND NOT attisdropped)`
 
 // checkSchema fails fast when the database has not been migrated to the current
 // version, turning a confusing runtime "column does not exist" into a clear
@@ -787,8 +794,8 @@ const schemaCheckQuery = `
 // exactly the un-migrated state this is here to refuse.
 // getDialogs also requires the dialog-count table and a valid page index.
 func (s *Store) checkSchema(ctx context.Context, q queryRower) error {
-	var hasParticipants, hasFanoutID, hasEvents, hasUserStatus, hasEncryptedEvents, hasFwdFromID, hasReactions, hasPinnedChat, hasPinnedChannel, hasNameTsv, hasRateLimits, hasNotifySettings, hasSendCodeIP, hasSignInFail, hasLoginMode, hasAuthorizationTTL, hasAdminSessions, hasPartSize, hasPartBlobKey, hasPartPayload, hasMessageFileIdx, hasPartBlobKeyIdx, hasBlockedUsers, hasRegistrationInvites, hasRegistrationInviteLiveIdx, hasServerAdministration, hasFileSubtypeRights, hasValidatedFileSubtypeRights, hasFileMediaMetadata, hasValidatedFileMediaMetadata, hasLanguageCatalog, hasChannelReadState, hasFleetSnapshots, hasFleetLiveAccounts, hasSRPChallenges, hasAuthKeysEverBound, hasValidatedAuthKeysEverBound, hasChatPhotoColumns, hasChatPhotoPair, hasChatPhotoOwnership, hasChatPhotoIndex, hasChatPhotoReceiptIndex, hasOwnerDialogCounts, hasDialogsOwnerPageIdx, hasUserLastActivity bool
-	err := q.QueryRow(ctx, schemaCheckQuery).Scan(&hasParticipants, &hasFanoutID, &hasEvents, &hasUserStatus, &hasEncryptedEvents, &hasFwdFromID, &hasReactions, &hasPinnedChat, &hasPinnedChannel, &hasNameTsv, &hasRateLimits, &hasNotifySettings, &hasSendCodeIP, &hasSignInFail, &hasLoginMode, &hasAuthorizationTTL, &hasAdminSessions, &hasPartSize, &hasPartBlobKey, &hasPartPayload, &hasMessageFileIdx, &hasPartBlobKeyIdx, &hasBlockedUsers, &hasRegistrationInvites, &hasRegistrationInviteLiveIdx, &hasServerAdministration, &hasFileSubtypeRights, &hasValidatedFileSubtypeRights, &hasFileMediaMetadata, &hasValidatedFileMediaMetadata, &hasLanguageCatalog, &hasChannelReadState, &hasFleetSnapshots, &hasFleetLiveAccounts, &hasSRPChallenges, &hasAuthKeysEverBound, &hasValidatedAuthKeysEverBound, &hasChatPhotoColumns, &hasChatPhotoPair, &hasChatPhotoOwnership, &hasChatPhotoIndex, &hasChatPhotoReceiptIndex, &hasOwnerDialogCounts, &hasDialogsOwnerPageIdx, &hasUserLastActivity)
+	var hasParticipants, hasFanoutID, hasEvents, hasUserStatus, hasEncryptedEvents, hasFwdFromID, hasReactions, hasPinnedChat, hasPinnedChannel, hasNameTsv, hasRateLimits, hasNotifySettings, hasSendCodeIP, hasSignInFail, hasLoginMode, hasAuthorizationTTL, hasAdminSessions, hasPartSize, hasPartBlobKey, hasPartPayload, hasMessageFileIdx, hasPartBlobKeyIdx, hasBlockedUsers, hasRegistrationInvites, hasRegistrationInviteLiveIdx, hasServerAdministration, hasFileSubtypeRights, hasValidatedFileSubtypeRights, hasFileMediaMetadata, hasValidatedFileMediaMetadata, hasLanguageCatalog, hasChannelReadState, hasFleetSnapshots, hasFleetLiveAccounts, hasSRPChallenges, hasAuthKeysEverBound, hasValidatedAuthKeysEverBound, hasChatPhotoColumns, hasChatPhotoPair, hasChatPhotoOwnership, hasChatPhotoIndex, hasChatPhotoReceiptIndex, hasOwnerDialogCounts, hasDialogsOwnerPageIdx, hasUserLastActivity, hasUserDeletedAt bool
+	err := q.QueryRow(ctx, schemaCheckQuery).Scan(&hasParticipants, &hasFanoutID, &hasEvents, &hasUserStatus, &hasEncryptedEvents, &hasFwdFromID, &hasReactions, &hasPinnedChat, &hasPinnedChannel, &hasNameTsv, &hasRateLimits, &hasNotifySettings, &hasSendCodeIP, &hasSignInFail, &hasLoginMode, &hasAuthorizationTTL, &hasAdminSessions, &hasPartSize, &hasPartBlobKey, &hasPartPayload, &hasMessageFileIdx, &hasPartBlobKeyIdx, &hasBlockedUsers, &hasRegistrationInvites, &hasRegistrationInviteLiveIdx, &hasServerAdministration, &hasFileSubtypeRights, &hasValidatedFileSubtypeRights, &hasFileMediaMetadata, &hasValidatedFileMediaMetadata, &hasLanguageCatalog, &hasChannelReadState, &hasFleetSnapshots, &hasFleetLiveAccounts, &hasSRPChallenges, &hasAuthKeysEverBound, &hasValidatedAuthKeysEverBound, &hasChatPhotoColumns, &hasChatPhotoPair, &hasChatPhotoOwnership, &hasChatPhotoIndex, &hasChatPhotoReceiptIndex, &hasOwnerDialogCounts, &hasDialogsOwnerPageIdx, &hasUserLastActivity, &hasUserDeletedAt)
 	if err != nil {
 		return fmt.Errorf("schema check: %w", err)
 	}
@@ -798,7 +805,7 @@ func (s *Store) checkSchema(ctx context.Context, q queryRower) error {
 	if hasPartPayload {
 		return errors.New("database schema is not migrated: obsolete column upload_parts.payload is present; run: atlas migrate apply --env local")
 	}
-	if !hasParticipants || !hasFanoutID || !hasEvents || !hasUserStatus || !hasEncryptedEvents || !hasFwdFromID || !hasReactions || !hasPinnedChat || !hasPinnedChannel || !hasNameTsv || !hasRateLimits || !hasNotifySettings || !hasSendCodeIP || !hasSignInFail || !hasLoginMode || !hasAuthorizationTTL || !hasAdminSessions || !hasPartBlobKey || !hasMessageFileIdx || !hasPartBlobKeyIdx || !hasBlockedUsers || !hasRegistrationInvites || !hasRegistrationInviteLiveIdx || !hasServerAdministration || !hasFileSubtypeRights || !hasValidatedFileSubtypeRights || !hasFileMediaMetadata || !hasValidatedFileMediaMetadata || !hasLanguageCatalog || !hasChannelReadState || !hasFleetSnapshots || !hasFleetLiveAccounts || !hasSRPChallenges || !hasAuthKeysEverBound || !hasValidatedAuthKeysEverBound || !hasChatPhotoColumns || !hasChatPhotoPair || !hasChatPhotoOwnership || !hasChatPhotoIndex || !hasChatPhotoReceiptIndex || !hasOwnerDialogCounts || !hasDialogsOwnerPageIdx || !hasUserLastActivity {
+	if !hasParticipants || !hasFanoutID || !hasEvents || !hasUserStatus || !hasEncryptedEvents || !hasFwdFromID || !hasReactions || !hasPinnedChat || !hasPinnedChannel || !hasNameTsv || !hasRateLimits || !hasNotifySettings || !hasSendCodeIP || !hasSignInFail || !hasLoginMode || !hasAuthorizationTTL || !hasAdminSessions || !hasPartBlobKey || !hasMessageFileIdx || !hasPartBlobKeyIdx || !hasBlockedUsers || !hasRegistrationInvites || !hasRegistrationInviteLiveIdx || !hasServerAdministration || !hasFileSubtypeRights || !hasValidatedFileSubtypeRights || !hasFileMediaMetadata || !hasValidatedFileMediaMetadata || !hasLanguageCatalog || !hasChannelReadState || !hasFleetSnapshots || !hasFleetLiveAccounts || !hasSRPChallenges || !hasAuthKeysEverBound || !hasValidatedAuthKeysEverBound || !hasChatPhotoColumns || !hasChatPhotoPair || !hasChatPhotoOwnership || !hasChatPhotoIndex || !hasChatPhotoReceiptIndex || !hasOwnerDialogCounts || !hasDialogsOwnerPageIdx || !hasUserLastActivity || !hasUserDeletedAt {
 		return errors.New("database schema is not migrated; run: atlas migrate apply --env local")
 	}
 	return nil

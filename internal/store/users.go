@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,6 +47,7 @@ const UsernameChangeLimit = 2
 // User is a persisted account.
 type User struct {
 	ID         int64
+	deleted    bool
 	Kind       string
 	Phone      string
 	FirstName  string
@@ -58,13 +60,50 @@ type User struct {
 	EmojiStatusDocumentID int64
 }
 
+// NewDeletedUser builds an ID-only reference for a retained account.
+func NewDeletedUser(id int64) User {
+	return User{ID: id, deleted: true}
+}
+
+// IsDeleted reports whether only the user's ID may be rendered.
+func (u User) IsDeleted() bool { return u.deleted }
+
+// LiveDeliveryRecipients checks the sender and recipients in one snapshot.
+// A queued update from a deleted sender has no recipients.
+func (s *Store) LiveDeliveryRecipients(ctx context.Context, senderID int64, candidates []int64) ([]int64, error) {
+	live, err := s.q.LiveUserIDs(ctx, append([]int64{senderID}, candidates...))
+	if err != nil {
+		return nil, fmt.Errorf("load live delivery recipients: %w", err)
+	}
+	i := slices.Index(live, senderID)
+	if i < 0 {
+		return nil, nil
+	}
+	return slices.Delete(live, i, i+1), nil
+}
+
+// requireLiveUsers runs on the mutation transaction after any owner locks.
+// Each operation uses its usual refusal for an unavailable account.
+func requireLiveUsers(ctx context.Context, q Querier, refusal error, ids ...int64) error {
+	ids = ascendingUnique(ids)
+	live, err := q.LiveUserIDs(ctx, ids)
+	if err != nil {
+		return fmt.Errorf("check live users: %w", err)
+	}
+	if len(live) != len(ids) {
+		return refusal
+	}
+	return nil
+}
+
 // NormalizePhone strips an optional leading '+' so that '+1555...' and
 // '1555...' resolve to the same value. Used on both read and write paths.
 func NormalizePhone(phone string) string {
 	return strings.TrimPrefix(phone, "+")
 }
 
-// CreateUser inserts a user for phone, or returns the existing row. It also
+// CreateUser inserts a user for phone, returns the existing live account, or
+// refuses a phone retained by a deleted account with ErrUserDeleted. It also
 // provisions the account's update_state row in the same transaction so the
 // update APIs and the two-sided send lock ordering never race a missing row.
 func (s *Store) CreateUser(ctx context.Context, phone string) (User, error) {
@@ -77,27 +116,24 @@ func (s *Store) CreateUser(ctx context.Context, phone string) (User, error) {
 	qtx := s.queriesForTx(tx)
 
 	normalized := NormalizePhone(phone)
-	inserted, err := qtx.InsertUser(ctx, &normalized)
+	id, err := qtx.InsertUser(ctx, &normalized)
 	created := err == nil
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return User{}, fmt.Errorf("create user: %w", err)
 	}
-	var user User
-	if created {
-		row, loadErr := qtx.UserByID(ctx, inserted)
-		err = loadErr
-		if err == nil {
-			user = s.userFromDB(row, statusSnapshot)
-		}
-	} else {
-		row, loadErr := qtx.UserByPhone(ctx, &normalized)
-		err = loadErr
-		if err == nil {
-			user = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
+	if !created {
+		id, err = qtx.UserIDByPhoneIncludingDeleted(ctx, &normalized)
+		if err != nil {
+			return User{}, fmt.Errorf("load conflicting user: %w", err)
 		}
 	}
+	row, err := qtx.UserByID(ctx, id)
 	if err != nil {
 		return User{}, fmt.Errorf("load created user: %w", err)
+	}
+	user := s.userFromDB(row, statusSnapshot)
+	if user.IsDeleted() {
+		return User{}, ErrUserDeleted
 	}
 	if err := qtx.EnsureUpdateState(ctx, user.ID); err != nil {
 		return User{}, fmt.Errorf("ensure update state: %w", err)
@@ -353,6 +389,9 @@ func (s *Store) UserLoginMode(ctx context.Context, id int64) (string, error) {
 // value authoritative. Nil means the account holds no handle, whatever the
 // denormalized users.username copy still says.
 func UserFromDB(u db.UserByIDRow) User {
+	if u.DeletedAt.Valid {
+		return NewDeletedUser(u.ID)
+	}
 	var lastSeen *time.Time
 	if u.LastSeenAt.Valid {
 		t := u.LastSeenAt.Time
@@ -444,7 +483,7 @@ func (s *Store) userFromDB(row db.UserByIDRow, snapshot map[int64]cachedUserStat
 		hook()
 	}
 	user := UserFromDB(row)
-	if status, ok := snapshot[user.ID]; ok {
+	if status, ok := snapshot[user.ID]; ok && !user.IsDeleted() {
 		lastSeen := status.lastSeen
 		user.IsOnline = status.online
 		user.LastSeenAt = &lastSeen

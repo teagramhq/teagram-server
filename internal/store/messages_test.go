@@ -214,7 +214,6 @@ func TestSendMessageRejectsReplyOutsideDestinationDialogBeforeWrites(t *testing.
 }
 
 func TestSendMessageDoesNotReplyToDeletedRecipientTargetCopy(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -286,7 +285,6 @@ func TestSendSelfMessageCanReplyWithinSavedDialog(t *testing.T) {
 }
 
 func TestSendMessageRetryKeepsValidatedReplyAfterTargetDeletion(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -525,7 +523,6 @@ func TestEditMessageBothSides(t *testing.T) {
 }
 
 func TestDeleteMessagesBothSides(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -569,7 +566,6 @@ func TestDeleteMessagesBothSides(t *testing.T) {
 // is soft-deleted and the caller's pts bumped, and nothing touches the peer's
 // row, pts or event log.
 func TestDeleteMessagesOneSided(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

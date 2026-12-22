@@ -372,7 +372,7 @@ func TestOwnerWidthRefusalServiceFanoutRollsBackTitleAndCopies(t *testing.T) {
 	if err == nil {
 		t.Fatal("service fanout succeeded when the last member local_id was exhausted")
 	}
-	if !reflect.DeepEqual(updated, store.Chat{}) || sender != (store.Message{}) || perOwner != nil {
+	if !reflect.DeepEqual(updated, store.ChatEdit{}) || sender != (store.Message{}) || perOwner != nil {
 		t.Errorf("refused title change returned chat=%+v sender=%+v pts=%v", updated, sender, perOwner)
 	}
 	assertOwnerVisibleSnapshotsUnchanged(t, s, before)

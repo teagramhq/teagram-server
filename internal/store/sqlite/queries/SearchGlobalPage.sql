@@ -92,6 +92,7 @@ WITH query_terms AS (
       AND cm.action_type = 0
       AND EXISTS (
           SELECT 1 FROM channel_participants cp
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE cp.channel_id = cm.channel_id
             AND cp.user_id = sqlc.arg(owner_id)
             AND cm.local_id > cp.available_min_id

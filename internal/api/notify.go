@@ -1336,7 +1336,7 @@ func (u *Updater) DeliverTyping(ctx context.Context, peerID, fromID int64) {
 	switch event.PeerType {
 	case store.PeerTypeUser:
 		update := &tg.UpdateUserTyping{UserID: fromID, Action: action}
-		u.pushTypingToUsers(ctx, []int64{peerID}, fromID, update)
+		u.pushTypingFromLiveUser(ctx, []int64{peerID}, fromID, update)
 	case store.PeerTypeChat:
 		participants, err := u.h.store.Participants(ctx, peerID)
 		if err != nil {
@@ -1360,7 +1360,7 @@ func (u *Updater) DeliverTyping(ctx context.Context, peerID, fromID int64) {
 			FromID: &tg.PeerUser{UserID: fromID},
 			Action: action,
 		}
-		u.pushTypingToUsers(ctx, members, fromID, update)
+		u.pushTypingFromLiveUser(ctx, members, fromID, update)
 	case store.PeerTypeChannel:
 		channel, found, err := u.h.store.ChannelByID(ctx, peerID)
 		if err != nil {
@@ -1419,6 +1419,16 @@ func decodeTypingAction(encoded []byte) (tg.SendMessageActionClass, error) {
 		return nil, errors.New("trailing bytes after typing action")
 	}
 	return action, nil
+}
+
+// Direct and basic-chat events lack the live membership snapshot used by channels.
+func (u *Updater) pushTypingFromLiveUser(ctx context.Context, candidates []int64, fromID int64, update tg.UpdateClass) {
+	recipients, err := u.h.store.LiveDeliveryRecipients(ctx, fromID, candidates)
+	if err != nil {
+		u.log.Error("load typing recipients", "from_id", fromID, "err", err)
+		return
+	}
+	u.pushTypingToUsers(ctx, recipients, fromID, update)
 }
 
 func (u *Updater) pushTypingToUsers(ctx context.Context, userIDs []int64, fromID int64, update tg.UpdateClass) {
@@ -1660,6 +1670,16 @@ func (u *Updater) DeliverStatus(ctx context.Context, userID int64, _ bool) {
 	}
 	if !ok {
 		u.log.Warn("deliver status user not found", "user_id", userID)
+		return
+	}
+	if len(viewerIDs) == 0 {
+		return
+	}
+	viewerIDs, err = u.h.store.LiveDeliveryRecipients(ctx, userID, viewerIDs)
+	if err != nil {
+		if !isStatusListenerStopCancellation(ctx, err) {
+			u.log.Error("deliver status recipients", "user_id", userID, "err", err)
+		}
 		return
 	}
 	if len(viewerIDs) == 0 {

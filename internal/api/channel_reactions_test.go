@@ -637,9 +637,9 @@ func TestChannelReactionRowsAreRemovedWithTombstonedPosts(t *testing.T) {
 	}
 }
 
-func TestChannelReactionSerializesWithBanAndTombstone(t *testing.T) {
+func TestChannelReactionSerializesWithBanTombstoneAndUserDeletion(t *testing.T) {
 	t.Parallel()
-	for _, path := range []string{"ban", "tombstone"} {
+	for _, path := range []string{"ban", "tombstone", "deleted viewer"} {
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
 			f := newChannelReactionFixture(t, false)
@@ -673,6 +673,13 @@ func TestChannelReactionSerializesWithBanAndTombstone(t *testing.T) {
 				}
 				if _, err := tx.Exec(ctx, `UPDATE channel_messages SET deleted=true WHERE channel_id=$1 AND local_id=$2`, f.channel.ID, f.post.LocalID); err != nil {
 					t.Fatalf("tombstone post: %v", err)
+				}
+			case "deleted viewer":
+				if _, err := tx.Exec(ctx, `SELECT id FROM channels WHERE id=$1 FOR NO KEY UPDATE`, f.channel.ID); err != nil {
+					t.Fatalf("lock channel for viewer deletion: %v", err)
+				}
+				if _, err := tx.Exec(ctx, `UPDATE users SET deleted_at=now() WHERE id=$1`, f.a.ID); err != nil {
+					t.Fatalf("tombstone reaction viewer: %v", err)
 				}
 			}
 

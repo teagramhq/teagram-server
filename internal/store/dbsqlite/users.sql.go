@@ -107,6 +107,7 @@ WITH candidate_ids AS MATERIALIZED (
     SELECT m.user_id
     FROM channel_participants v
     JOIN channel_participants m ON v.channel_id = m.channel_id
+    JOIN users AS live_viewer ON live_viewer.id = v.user_id AND live_viewer.deleted_at IS NULL
     WHERE v.user_id = ?2
       AND m.user_id IN (SELECT id FROM candidate_ids)
       AND (v.banned_until IS NULL OR v.banned_until <= sqlite_now_unix_micros())
@@ -175,6 +176,7 @@ VALUES (?1)
 ON CONFLICT (phone) WHERE phone IS NOT NULL DO NOTHING
 RETURNING id;
 
+
 `
 
 func (q *Queries) InsertUser(ctx context.Context, phone *string) (int64, error) {
@@ -184,6 +186,64 @@ func (q *Queries) InsertUser(ctx context.Context, phone *string) (int64, error) 
 	return id, err
 }
 
+const liveUserIDs = `-- name: LiveUserIDs :many
+SELECT id FROM users
+WHERE id IN (SELECT value FROM json_each(CAST(?1 AS TEXT))) AND deleted_at IS NULL
+ORDER BY id;
+
+
+
+`
+
+func (q *Queries) LiveUserIDs(ctx context.Context, ids []int64) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, liveUserIDs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockChatCreationUsers = `-- name: LockChatCreationUsers :many
+SELECT id FROM users
+WHERE id IN (SELECT value FROM json_each(CAST(?1 AS TEXT))) AND deleted_at IS NULL
+ORDER BY id;
+
+`
+
+// Initial membership has no owner locks. Hold the selected rows until the
+// participants commit so a concurrent tombstone cannot overtake the insert.
+func (q *Queries) LockChatCreationUsers(ctx context.Context, ids []int64) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, lockChatCreationUsers, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const searchContactsByName = `-- name: SearchContactsByName :many
 WITH candidates AS (
     SELECT DISTINCT peer_id AS id
@@ -191,7 +251,7 @@ WITH candidates AS (
     WHERE owner_id = ?3
       AND peer_type = 1
 )
-SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at,
+SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at, u.deleted_at,
        un.handle AS username, u.kind,
        COALESCE(u.emoji_status_document_id, 0) AS emoji_status_document_id
 FROM candidates
@@ -199,6 +259,7 @@ CROSS JOIN users u
 CROSS JOIN users_search_fts
 LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = u.id
 WHERE u.id = candidates.id
+  AND u.deleted_at IS NULL
   AND users_search_fts.rowid = u.rowid
   AND users_search_fts MATCH sqlite_fts5_query(?2)
 ORDER BY u.id
@@ -219,6 +280,7 @@ type SearchContactsByNameRow struct {
 	CreatedAt             pgtype.Timestamptz
 	IsOnline              bool
 	LastSeenAt            pgtype.Timestamptz
+	DeletedAt             pgtype.Timestamptz
 	Username              *string
 	Kind                  string
 	EmojiStatusDocumentID *int64
@@ -287,6 +349,7 @@ func (q *Queries) SearchContactsByName(ctx context.Context, arg SearchContactsBy
 			&i.CreatedAt,
 			&i.IsOnline,
 			&i.LastSeenAt,
+			&i.DeletedAt,
 			&i.Username,
 			&i.Kind,
 			&i.EmojiStatusDocumentID,
@@ -450,7 +513,7 @@ func (q *Queries) UserAboutByID(ctx context.Context, id int64) (string, error) {
 }
 
 const userByID = `-- name: UserByID :one
-SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at,
+SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at, u.deleted_at,
        un.handle AS username, u.kind,
        COALESCE(u.emoji_status_document_id, CAST(0 AS INTEGER)) AS emoji_status_document_id
 FROM users u
@@ -467,6 +530,7 @@ type UserByIDRow struct {
 	CreatedAt             pgtype.Timestamptz
 	IsOnline              bool
 	LastSeenAt            pgtype.Timestamptz
+	DeletedAt             pgtype.Timestamptz
 	Username              *string
 	Kind                  string
 	EmojiStatusDocumentID *int64
@@ -483,6 +547,7 @@ func (q *Queries) UserByID(ctx context.Context, id int64) (UserByIDRow, error) {
 		&i.CreatedAt,
 		&i.IsOnline,
 		&i.LastSeenAt,
+		&i.DeletedAt,
 		&i.Username,
 		&i.Kind,
 		&i.EmojiStatusDocumentID,
@@ -491,12 +556,12 @@ func (q *Queries) UserByID(ctx context.Context, id int64) (UserByIDRow, error) {
 }
 
 const userByPhone = `-- name: UserByPhone :one
-SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at,
+SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at, u.deleted_at,
        un.handle AS username, u.kind,
        COALESCE(u.emoji_status_document_id, CAST(0 AS INTEGER)) AS emoji_status_document_id
 FROM users u
 LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = u.id
-WHERE u.phone = ?1;
+WHERE u.phone = ?1 AND u.deleted_at IS NULL;
 
 `
 
@@ -508,6 +573,7 @@ type UserByPhoneRow struct {
 	CreatedAt             pgtype.Timestamptz
 	IsOnline              bool
 	LastSeenAt            pgtype.Timestamptz
+	DeletedAt             pgtype.Timestamptz
 	Username              *string
 	Kind                  string
 	EmojiStatusDocumentID *int64
@@ -532,6 +598,7 @@ func (q *Queries) UserByPhone(ctx context.Context, phone *string) (UserByPhoneRo
 		&i.CreatedAt,
 		&i.IsOnline,
 		&i.LastSeenAt,
+		&i.DeletedAt,
 		&i.Username,
 		&i.Kind,
 		&i.EmojiStatusDocumentID,
@@ -539,8 +606,21 @@ func (q *Queries) UserByPhone(ctx context.Context, phone *string) (UserByPhoneRo
 	return i, err
 }
 
+const userIDByPhoneIncludingDeleted = `-- name: UserIDByPhoneIncludingDeleted :one
+SELECT id FROM users WHERE phone = ?1;
+
+`
+
+// A phone conflict includes tombstones even though public lookup hides them.
+func (q *Queries) UserIDByPhoneIncludingDeleted(ctx context.Context, phone *string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, userIDByPhoneIncludingDeleted, phone)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
 const usersByID = `-- name: UsersByID :many
-SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at,
+SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at, u.deleted_at,
        un.handle AS username, u.kind,
        COALESCE(u.emoji_status_document_id, CAST(0 AS INTEGER)) AS emoji_status_document_id
 FROM users u
@@ -561,6 +641,7 @@ type UsersByIDRow struct {
 	CreatedAt             pgtype.Timestamptz
 	IsOnline              bool
 	LastSeenAt            pgtype.Timestamptz
+	DeletedAt             pgtype.Timestamptz
 	Username              *string
 	Kind                  string
 	EmojiStatusDocumentID *int64
@@ -583,6 +664,7 @@ func (q *Queries) UsersByID(ctx context.Context, ids []int64) ([]UsersByIDRow, e
 			&i.CreatedAt,
 			&i.IsOnline,
 			&i.LastSeenAt,
+			&i.DeletedAt,
 			&i.Username,
 			&i.Kind,
 			&i.EmojiStatusDocumentID,

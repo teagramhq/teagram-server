@@ -872,6 +872,60 @@ func TestSetChannelBanAdminMayBanAMemberOnly(t *testing.T) {
 	}
 }
 
+func TestSetChannelBanRejectsDeletedCreatorAfterTargetOwnerLock(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses PostgreSQL advisory lock wait introspection")
+	t.Parallel()
+	s := open(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	creator := mustUser(t, s, "+15551291061")
+	admin := mustUser(t, s, "+15551291062")
+	ch, hash, err := store.SeedChannelWithMember(ctx, s, creator.ID, admin.ID)
+	if err != nil {
+		t.Fatalf("seed channel: %v", err)
+	}
+	if _, _, err := s.JoinChannelByInvite(ctx, hash, admin.ID); err != nil {
+		t.Fatalf("re-join admin: %v", err)
+	}
+	if err := s.SetChannelRole(ctx, ch.ID, creator.ID, admin.ID, 1); err != nil {
+		t.Fatalf("promote admin: %v", err)
+	}
+
+	releaseOwner, err := store.HoldOwnerLock(ctx, s, admin.ID)
+	if err != nil {
+		t.Fatalf("hold target owner lock: %v", err)
+	}
+	defer func() {
+		if releaseOwner != nil {
+			releaseOwner()
+		}
+	}()
+
+	banDone := make(chan error, 1)
+	go func() {
+		banDone <- s.SetChannelBan(ctx, ch.ID, creator.ID, admin.ID, nil, true)
+	}()
+	if err := store.WaitForLockWaiters(ctx, s, 1); err != nil {
+		t.Fatalf("wait for ban to block on target owner lock: %v", err)
+	}
+	tombstoneUser(t, s, creator.ID)
+	releaseOwner()
+	releaseOwner = nil
+
+	select {
+	case err := <-banDone:
+		if !errors.Is(err, store.ErrNotMember) {
+			t.Fatalf("ban after creator deletion = %v, want ErrNotMember", err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("ban did not finish after target owner lock release: %v", ctx.Err())
+	}
+	member, found, err := s.ChannelMemberOf(ctx, ch.ID, admin.ID)
+	if err != nil || !found || member.Banned(time.Now()) {
+		t.Fatalf("admin after rejected ban = %+v, found=%v err=%v, want unbanned", member, found, err)
+	}
+}
+
 // A banned caller has no rights on either method: the ban would otherwise be
 // toothless against an admin, whose row also survives leaving.
 func TestChannelRightsRejectABannedCaller(t *testing.T) {

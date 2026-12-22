@@ -127,7 +127,7 @@ func (s *Store) UsernameHandleTaken(ctx context.Context, handle string) (bool, e
 
 // UsernameByHandle looks up a normalized handle in the usernames table and
 // returns the resolved entity. It returns the user or channel along with
-// whether it was found. A handle with no row returns ok=false.
+// whether it was found. An absent handle or deleted user returns ok=false.
 //
 // This is a single query against the usernames table — not found → false,
 // found → load the entity. There is no extra query path for "found in usernames
@@ -140,7 +140,7 @@ func (s *Store) UsernameByHandle(ctx context.Context, handle string) (UsernameRe
 	if s.highFrequencyState != nil {
 		attempts++
 	}
-	for range attempts {
+	for attempt := range attempts {
 		row, err := s.q.GetUsernameByHandle(ctx, handle)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
@@ -153,16 +153,17 @@ func (s *Store) UsernameByHandle(ctx context.Context, handle string) (UsernameRe
 		case "user":
 			statusSnapshot := s.userStatusSnapshotFor([]int64{row.OwnerID})
 			u, err := s.q.GetUserByUsername(ctx, handle)
-			if errors.Is(err, pgx.ErrNoRows) || (err == nil && u.ID != row.OwnerID) {
-				if s.highFrequencyState != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				if attempt+1 < attempts {
 					continue
 				}
-				if err != nil {
-					return UsernameResolution{}, false, fmt.Errorf("load user: %w", err)
-				}
+				return UsernameResolution{}, false, nil
 			}
 			if err != nil {
 				return UsernameResolution{}, false, fmt.Errorf("load user: %w", err)
+			}
+			if s.highFrequencyState != nil && u.ID != row.OwnerID {
+				continue
 			}
 			// Username comes off the joined usernames row — the handle that admitted
 			// this account to the result — for the same reason the channel arm below
@@ -178,6 +179,7 @@ func (s *Store) UsernameByHandle(ctx context.Context, handle string) (UsernameRe
 				CreatedAt:             u.CreatedAt,
 				IsOnline:              u.IsOnline,
 				LastSeenAt:            u.LastSeenAt,
+				DeletedAt:             u.DeletedAt,
 				Username:              &u.Username,
 				EmojiStatusDocumentID: u.EmojiStatusDocumentID,
 			}, statusSnapshot)}, true, nil

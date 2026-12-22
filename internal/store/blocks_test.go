@@ -359,6 +359,8 @@ func TestCreateChatSkipsBlockedInvitee(t *testing.T) {
 func TestCreateChatDoesNotTakeOwnerLock(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses PostgreSQL advisory locks to test chat creation")
 	t.Parallel()
+	t.Run("tombstone first", func(t *testing.T) { testCreateChatTombstoneRace(t, true) })
+	t.Run("membership first", func(t *testing.T) { testCreateChatTombstoneRace(t, false) })
 	s := open(t)
 	ctx := context.Background()
 	creator := mustUser(t, s, "+15551500411")

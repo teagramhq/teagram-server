@@ -67,6 +67,7 @@ WHERE setting.owner_id = ?1
       ))
       OR (setting.peer_type = 3 AND EXISTS (
           SELECT 1 FROM channel_participants AS participant
+          JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
           WHERE participant.channel_id = setting.peer_id
             AND participant.user_id = setting.owner_id
             AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
@@ -233,6 +234,7 @@ WHERE setting.owner_id = ?1
       ))
       OR (setting.peer_type = 3 AND EXISTS (
           SELECT 1 FROM channel_participants AS participant
+          JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
           WHERE participant.channel_id = setting.peer_id
             AND participant.user_id = setting.owner_id
             AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
@@ -355,6 +357,7 @@ WITH requested AS (
                ))
                OR (requested.peer_type = 3 AND EXISTS (
                    SELECT 1 FROM channel_participants AS participant
+                   JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
                    WHERE participant.channel_id = requested.peer_id
                      AND participant.user_id = requested.owner_id
                      AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
@@ -447,6 +450,7 @@ WHERE setting.owner_id = ?1
       ))
       OR (setting.peer_type = 3 AND EXISTS (
           SELECT 1 FROM channel_participants AS participant
+          JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
           WHERE participant.channel_id = setting.peer_id
             AND participant.user_id = setting.owner_id
             AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
@@ -507,6 +511,7 @@ WITH visible_peers AS (
     UNION ALL
     SELECT CAST(3 AS INTEGER) AS peer_type, participant.channel_id AS peer_id
     FROM channel_participants AS participant
+    JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
     WHERE participant.user_id = ?1
       AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
 )
@@ -609,6 +614,7 @@ DELETE FROM user_notify_settings WHERE user_notify_settings.owner_id = ?1
       ))
       OR (user_notify_settings.peer_type = 3 AND EXISTS (
           SELECT 1 FROM channel_participants AS participant
+          JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
           WHERE participant.channel_id = user_notify_settings.peer_id
             AND participant.user_id = user_notify_settings.owner_id
             AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())

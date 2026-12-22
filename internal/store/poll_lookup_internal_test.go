@@ -1,0 +1,98 @@
+package store
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store/db"
+)
+
+type pollLookupRecorder struct {
+	Querier
+
+	comparisons int64
+	locked      []int64
+}
+
+func (q *pollLookupRecorder) PollIDsForMessageCopies(ctx context.Context, arg db.PollIDsForMessageCopiesParams) ([]int64, error) {
+	q.comparisons += int64(len(arg.OwnerIds)) * int64(len(arg.LocalIds))
+	return q.Querier.PollIDsForMessageCopies(ctx, arg)
+}
+
+func (q *pollLookupRecorder) PollByIDForUpdate(ctx context.Context, id int64) (db.Poll, error) {
+	q.locked = append(q.locked, id)
+	return q.Querier.PollByIDForUpdate(ctx, id)
+}
+
+// A full basic chat with 250 messages has 50,000 copies. A nested scan of
+// both ID arrays does 2.5 billion comparisons while holding the writer.
+func TestSQLiteLargeChatPollLookup(t *testing.T) {
+	t.Parallel()
+	s, err := Open(t.Context(), pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if !s.isSQLite() {
+		t.Skip("SQLite writer cost")
+	}
+	ctx := t.Context()
+	owner, err := s.CreateUser(ctx, "+15551509171")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, _, _, duplicate, err := s.SendMessage(ctx, owner.ID, owner.ID, "poll", 1, 0, 0)
+	if err != nil || duplicate {
+		t.Fatalf("seed poll message: duplicate=%v err=%v", duplicate, err)
+	}
+	poll, _, err := s.CreatePoll(ctx, owner.ID, PollMessageRef{PeerType: PeerTypeUser, PeerID: owner.ID, LocalID: msg.LocalID}, PollDraft{
+		Question: []byte("Choose one"),
+		Answers:  []PollAnswer{{Option: []byte("a"), Text: []byte("A")}, {Option: []byte("b"), Text: []byte("B")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := tx.Rollback(t.Context()); err != nil {
+			t.Error(err)
+		}
+	}()
+	refs := make([]messageCopyRef, 250*maxChatParticipants)
+	for i := range refs {
+		refs[i] = messageCopyRef{ownerID: int64(i%maxChatParticipants + 1), localID: int64(i/maxChatParticipants + 1)}
+	}
+	if err := lockOwners(ctx, tx, owner.ID); err != nil {
+		t.Fatal(err)
+	}
+	var small int64
+	for _, size := range []int{5000, len(refs)} {
+		// The same poll in the first and final batch must lock only once.
+		refs[0] = messageCopyRef{ownerID: owner.ID, localID: msg.LocalID}
+		refs[size-1] = refs[0]
+		q := &pollLookupRecorder{Querier: s.queriesForTx(tx)}
+		start := time.Now()
+		if err := s.lockPollsForDeletedMessageCopies(t.Context(), q, refs[:size]); err != nil {
+			t.Fatalf("poll lookup for %d copies: %v", size, err)
+		}
+		if !slices.Equal(q.locked, []int64{poll.ID}) {
+			t.Errorf("locked polls = %v, want [%d]", q.locked, poll.ID)
+		}
+		t.Logf("%d copies in %s, at most %d pair comparisons", size, time.Since(start), q.comparisons)
+		if small == 0 {
+			small = q.comparisons
+		} else if q.comparisons > 11*small {
+			t.Errorf("10x copies raised pair comparison bound from %d to %d", small, q.comparisons)
+		}
+	}
+}

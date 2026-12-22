@@ -72,6 +72,9 @@ func (s *Store) AddContact(ctx context.Context, ownerID, contactID int64) (chang
 		return false, err
 	}
 	qtx := s.queriesForTx(tx)
+	if err := requireLiveUsers(ctx, qtx, ErrInvalidContact, ownerID, contactID); err != nil {
+		return false, err
+	}
 	exists, err := qtx.ContactExists(ctx, db.ContactExistsParams{
 		OwnerID:   ownerID,
 		ContactID: contactID,
@@ -319,6 +322,7 @@ func (s *Store) ContactsWithUsers(ctx context.Context, ownerID int64) ([]Contact
 					FirstName:             row.FirstName,
 					LastName:              row.LastName,
 					IsOnline:              row.IsOnline,
+					DeletedAt:             row.DeletedAt,
 					LastSeenAt:            row.LastSeenAt,
 					Username:              row.Username,
 					Kind:                  row.Kind,

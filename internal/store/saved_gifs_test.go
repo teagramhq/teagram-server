@@ -353,3 +353,38 @@ func TestSavedGIFBookmarkDoesNotBlockMediaErasure(t *testing.T) {
 		t.Fatalf("saved GIFs after erasure = %+v, err %v, want empty", got, err)
 	}
 }
+
+func TestDeletedCreatorChannelGIF(t *testing.T) {
+	t.Parallel()
+	ctx, s := t.Context(), open(t)
+	creator := mustUser(t, s, "+15551509391")
+	member := mustUser(t, s, "+15551509392")
+	file, err := s.AllocateFile(ctx, creator.ID, 17, "video/mp4", "clip.mp4", bigQuota)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreExecDialectSQLForTest(ctx, s,
+		`UPDATE files SET subtype_rights = ARRAY['send_gifs']::text[] WHERE id = $1`,
+		`UPDATE files SET subtype_rights = '["send_gifs"]' WHERE id = ?1`, file.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkFileStored(ctx, file.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.SeedChannelPost(ctx, s, creator.ID, member.ID, file.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveGIF(ctx, creator.ID, file.ID, file.AccessHash); err != nil {
+		t.Fatal(err)
+	}
+	tombstoneUser(t, s, creator.ID)
+	if err := s.SaveGIF(ctx, creator.ID, file.ID, file.AccessHash); !errors.Is(err, store.ErrSavedGIFInvalid) {
+		t.Errorf("save by deleted creator = %v", err)
+	}
+	if err := s.SaveGIF(ctx, member.ID, file.ID, file.AccessHash); err != nil {
+		t.Errorf("save by live member = %v", err)
+	}
+	if got, err := s.SavedGIFs(ctx, creator.ID); err != nil || len(got) != 0 {
+		t.Errorf("deleted creator saved GIFs = %v, %v", got, err)
+	}
+}

@@ -92,6 +92,7 @@ const dialogFilterChannelMemberships = `-- name: DialogFilterChannelMemberships 
 SELECT channel_id, user_id, role, banned_until, join_pts, date, last_post_at, admin_change_info, available_min_id
 FROM channel_participants
 WHERE user_id = $1 AND channel_id = ANY($2::bigint[])
+  AND EXISTS (SELECT 1 FROM users u WHERE u.id = channel_participants.user_id AND u.deleted_at IS NULL)
 `
 
 type DialogFilterChannelMembershipsParams struct {

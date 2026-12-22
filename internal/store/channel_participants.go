@@ -93,7 +93,7 @@ func (s *Store) ChannelParticipantForViewer(
 	if hook := s.channelParticipantsSnapshotHook; hook != nil {
 		hook()
 	}
-	participant, err := qtx.ChannelParticipantByUser(ctx, db.ChannelParticipantByUserParams{
+	participant, err := qtx.ChannelParticipantForDisplay(ctx, db.ChannelParticipantForDisplayParams{
 		ChannelID: channelID,
 		UserID:    participantID,
 	})

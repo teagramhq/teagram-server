@@ -1708,6 +1708,7 @@ const channelMessageTombstonesForMember = `-- name: ChannelMessageTombstonesForM
 SELECT cm.channel_id, cm.local_id
 FROM channel_messages cm
 JOIN channel_participants cp ON cp.channel_id = cm.channel_id AND cp.user_id = $1::bigint
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
 WHERE cm.channel_id = $2::bigint
   AND cm.local_id = ANY($3::bigint[])
   AND cm.deleted = true
@@ -1997,6 +1998,7 @@ SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date
        cm.post_author, cm.entities
 FROM channel_messages cm
 JOIN channel_participants cp ON cp.channel_id = cm.channel_id AND cp.user_id = $1::bigint
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
 WHERE cm.channel_id = $2::bigint
   AND cm.local_id = ANY($3::bigint[])
   AND cm.deleted = false
@@ -2114,6 +2116,7 @@ WITH access AS (
     LEFT JOIN channel_participants cp
       ON cp.channel_id = c.id
      AND cp.user_id = $1::bigint
+     AND EXISTS (SELECT 1 FROM users u WHERE u.id = cp.user_id AND u.deleted_at IS NULL)
     WHERE c.id = $2::bigint
 ), root AS (
     SELECT 1
@@ -2493,6 +2496,9 @@ WITH member AS MATERIALIZED (
     JOIN channels AS channel
       ON channel.id = participant.channel_id
      AND channel.deleted_at IS NULL
+    JOIN users AS viewer
+      ON viewer.id = participant.user_id
+     AND viewer.deleted_at IS NULL
     WHERE participant.channel_id = $1::bigint
       AND participant.user_id = $2::bigint
       AND (participant.banned_until IS NULL OR participant.banned_until <= now())
@@ -3008,6 +3014,9 @@ FROM channel_messages post
 JOIN channel_participants cp
   ON cp.channel_id = post.channel_id
  AND cp.user_id = $1::bigint
+JOIN users AS viewer
+  ON viewer.id = cp.user_id
+ AND viewer.deleted_at IS NULL
 WHERE post.channel_id = $2::bigint AND post.deleted = false
   AND (post.expires_at IS NULL OR post.expires_at > statement_timestamp())
   AND post.local_id > cp.available_min_id
@@ -3235,6 +3244,9 @@ JOIN channel_participants participant
   ON participant.channel_id = c.id
  AND participant.user_id = $1::bigint
  AND (participant.banned_until IS NULL OR participant.banned_until <= now())
+JOIN users AS viewer
+  ON viewer.id = participant.user_id
+ AND viewer.deleted_at IS NULL
 JOIN channel_messages post
   ON post.channel_id = c.id
  AND post.local_id = c.pinned_message_id

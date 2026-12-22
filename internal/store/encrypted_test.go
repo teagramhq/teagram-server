@@ -41,6 +41,7 @@ func TestEncryptedReceivedQueue(t *testing.T) {
 
 	// alice sends a message to bob.
 	_, _, err = s.SendEncryptedMessage(ctx, store.EncryptedSend{
+		SenderID:    alice.ID,
 		RecipientID: bob.ID,
 		ChatID:      chat.ID,
 		RandomID:    100,
@@ -52,6 +53,7 @@ func TestEncryptedReceivedQueue(t *testing.T) {
 
 	// bob sends a message to alice.
 	_, _, err = s.SendEncryptedMessage(ctx, store.EncryptedSend{
+		SenderID:    bob.ID,
 		RecipientID: alice.ID,
 		ChatID:      chat.ID,
 		RandomID:    200,
@@ -124,6 +126,7 @@ func TestEncryptedQtsClamp(t *testing.T) {
 	// Bump qts to 2 via sends.
 	for i := range 2 {
 		_, _, err = s.SendEncryptedMessage(ctx, store.EncryptedSend{
+			SenderID:    alice.ID,
 			RecipientID: bob.ID,
 			ChatID:      chat.ID,
 			RandomID:    int64(i + 1),
@@ -182,6 +185,7 @@ func TestEncryptedEventsMonotonic(t *testing.T) {
 
 	// Insert two events at qts 1 and 2.
 	_, _, err = s.SendEncryptedMessage(ctx, store.EncryptedSend{
+		SenderID:    alice.ID,
 		RecipientID: bob.ID,
 		ChatID:      chat.ID,
 		RandomID:    100,
@@ -191,6 +195,7 @@ func TestEncryptedEventsMonotonic(t *testing.T) {
 		t.Fatalf("insert 1: %v", err)
 	}
 	_, _, err = s.SendEncryptedMessage(ctx, store.EncryptedSend{
+		SenderID:    alice.ID,
 		RecipientID: bob.ID,
 		ChatID:      chat.ID,
 		RandomID:    200,

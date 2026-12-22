@@ -1,0 +1,4 @@
+# source: github.com/gotd/td v0.166.1 generated TL schema, layer 233
+body: { users.getUsers
+  id: [ { inputUser user_id: <N>, access_hash: <N> } ],
+}

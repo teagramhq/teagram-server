@@ -4,7 +4,6 @@ AllocatedFileIDCeiling	PostgreSQL function pg_sequence_last_value
 ChannelHistoryUsersForViewer	unnest
 ChannelMessageReactionListForMember	MATERIALIZED CTE
 CloudDraftsForPeers	unnest
-CommonChatsForUsers	cast to text[]
 ConsumeUploadGrants	unnest
 ContactsWithUsers	MATERIALIZED CTE
 DialogUnreadMarksForPeers	unnest
@@ -13,7 +12,6 @@ HistoryPageAround	MATERIALIZED CTE
 LiveProfilePhotosForDeletion	cast to bigint[]
 MarkPhotoFileStored	cast to text[]
 MessageReactionListForOwner	MATERIALIZED CTE
-PollIDsForMessageCopies	unnest
 PollVotersPage	PostgreSQL string aggregate
 ProfilePhotosByOwner	MATERIALIZED CTE
 RemoveProfilePhotoStateEntries	cast to bigint[]

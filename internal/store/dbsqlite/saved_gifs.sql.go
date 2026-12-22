@@ -47,6 +47,7 @@ WHERE file.id = ?2
           JOIN channel_participants AS participant
             ON participant.channel_id = message.channel_id
            AND participant.user_id = ?1
+          JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
           WHERE message.file_id = file.id
             AND message.deleted = 0
             AND message.local_id > participant.available_min_id
@@ -98,6 +99,7 @@ WHERE sg.owner_id = ?1
           SELECT 1 FROM channel_messages cm
           JOIN channel_participants cp
             ON cp.channel_id = cm.channel_id AND cp.user_id = ?1
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE cm.file_id = f.id
             AND cm.deleted = 0
             AND cm.local_id > cp.available_min_id

@@ -143,6 +143,10 @@ func (h *handlers) sendPrivatePoll(
 		clearSenderRPC(attempt)
 		return nil, nil, nil, errMediaInvalid
 	}
+	if errors.Is(err, store.ErrUserDeleted) {
+		clearSenderRPC(attempt)
+		return nil, nil, nil, errPeerIDInvalid
+	}
 	if errors.Is(err, store.ErrYouBlockedUser) {
 		clearSenderRPC(attempt)
 		return nil, nil, nil, errYouBlockedUser
@@ -608,6 +612,10 @@ func (h *handlers) sendSavedPoll(
 ) (bin.Encoder, *replyUpdate, func(), error) {
 	attempt := beginSenderRPC(c, r)
 	sender, pts, poll, duplicate, err := h.store.SendSavedPollMessage(r.Ctx, r.UserID, req.RandomID, req.Message, draft)
+	if errors.Is(err, store.ErrUserDeleted) {
+		clearSenderRPC(attempt)
+		return nil, nil, nil, pollStoreError(err)
+	}
 	if err != nil {
 		h.clearSenderAfterStoreFailure(attempt, r, err)
 		h.log.Error("send Saved Messages poll", "user_id", r.UserID, "err", err)
@@ -1053,7 +1061,7 @@ func pollStoreError(err error) error {
 		return errPollRevote
 	case errors.Is(err, store.ErrPollVoteRequired), errors.Is(err, store.ErrPollDenied):
 		return errPollVoteRequired
-	case errors.Is(err, store.ErrNotMember):
+	case errors.Is(err, store.ErrNotMember), errors.Is(err, store.ErrUserDeleted):
 		return errPeerIDInvalid
 	case errors.Is(err, store.ErrChatWriteForbidden):
 		return errChatWriteForbidden

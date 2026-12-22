@@ -112,7 +112,12 @@ func (s *Store) readChatHistoryAttempt(ctx context.Context, ownerID, chatID, bou
 		return ChatReadHistoryResult{}, false, ErrNotMember
 	}
 
-	result, err = advanceChatReadHistory(ctx, qtx, ownerID, chatID, bound, currentMembers)
+	// Both receipt capture and outbox updates use the same live sender set.
+	live, err := liveChatOwners(ctx, qtx, currentMembers, ownerID)
+	if err != nil {
+		return ChatReadHistoryResult{}, false, err
+	}
+	result, err = advanceChatReadHistory(ctx, qtx, ownerID, chatID, bound, live)
 	if err != nil {
 		return ChatReadHistoryResult{}, false, err
 	}

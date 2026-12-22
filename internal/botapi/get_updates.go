@@ -498,19 +498,25 @@ func (h *handler) hydrateBotUpdates(botID int64, events []store.BotMessageEvent,
 		if message.OwnerID != botID || message.LocalID != event.LocalID || message.PeerType != store.PeerTypeUser || message.Out || message.PeerID != message.FromID || message.FromID <= 0 || message.Deleted || message.Action != 0 || message.Text == "" || message.FileID != 0 || message.StickerDocumentID != nil {
 			continue
 		}
-		if user.ID != message.FromID || user.Kind != store.UserKindHuman {
+		if user.ID != message.FromID {
 			continue
 		}
-		username := ""
-		if user.Username != nil {
-			username = *user.Username
+		from := botAPIUpdateUser{ID: user.ID}
+		if !user.IsDeleted() {
+			if user.Kind != store.UserKindHuman {
+				continue
+			}
+			from.FirstName, from.LastName = user.FirstName, user.LastName
+			if user.Username != nil {
+				from.Username = *user.Username
+			}
 		}
 		updates = append(updates, botAPIUpdate{
 			UpdateID: event.Pts,
 			Message: botAPIUpdateMessage{
 				MessageID: message.LocalID,
-				From:      botAPIUpdateUser{ID: user.ID, FirstName: user.FirstName, LastName: user.LastName, Username: username},
-				Chat:      botAPIUpdateChat{ID: user.ID, FirstName: user.FirstName, LastName: user.LastName, Username: username, Type: "private"},
+				From:      from,
+				Chat:      botAPIUpdateChat{ID: from.ID, FirstName: from.FirstName, LastName: from.LastName, Username: from.Username, Type: "private"},
 				Date:      message.Date.Unix(),
 				Text:      message.Text,
 			},

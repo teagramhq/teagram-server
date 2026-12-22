@@ -337,6 +337,9 @@ func (s *Store) CreateChannelWithServiceMessage(ctx context.Context, creatorID i
 		return Channel{}, ChannelMessage{}, 0, fmt.Errorf("lock channel cap owner: %w", err)
 	}
 
+	if err := requireLiveUsers(ctx, qtx, ErrNotMember, creatorID); err != nil {
+		return Channel{}, ChannelMessage{}, 0, err
+	}
 	// Same count the join path decides its per-account cap on, and deliberately
 	// the same query: two counts of "channels this account is in" would be two
 	// definitions of the cap, and they would drift the first time one of them
@@ -790,7 +793,7 @@ func (s *Store) JoinChannelByInvite(ctx context.Context, hash string, userID int
 	}
 
 	// The channel_state row lock serializes seats in this channel.
-	seats, err := qtx.CountChannelParticipants(ctx, invite.ChannelID)
+	seats, err := qtx.CountChannelSeats(ctx, invite.ChannelID)
 	if err != nil {
 		return Channel{}, ChannelMember{}, fmt.Errorf("count participants: %w", err)
 	}
@@ -799,6 +802,9 @@ func (s *Store) JoinChannelByInvite(ctx context.Context, hash string, userID int
 	}
 	if err = lockOwners(ctx, tx, userID); err != nil {
 		return Channel{}, ChannelMember{}, fmt.Errorf("lock channel cap owner: %w", err)
+	}
+	if err := requireLiveUsers(ctx, qtx, ErrInviteInvalid, userID); err != nil {
+		return Channel{}, ChannelMember{}, err
 	}
 	joined, err := qtx.CountChannelsForUser(ctx, userID)
 	if err != nil {
@@ -852,7 +858,8 @@ func (s *Store) JoinChannelByInvite(ctx context.Context, hash string, userID int
 // non-banned admin or creator. Existing rows are no-ops, including banned rows:
 // the operation never changes a role, clears a ban, or resets join_pts. Targets
 // that are already present or at either admission cap are silently skipped; the
-// returned ids name only rows this call inserted.
+// returned ids name only rows this call inserted. A missing or deleted account
+// among the absent targets refuses the entire request.
 //
 // Lock order starts with the existing rights-mutation channel row. While holding
 // it, the caller role and distinct absent targets are read, and the add_chat_user
@@ -972,11 +979,14 @@ func (s *Store) addChannelMembers(
 	if err = lockOwners(ctx, tx, absentTargets...); err != nil {
 		return nil, fmt.Errorf("lock channel cap owners: %w", err)
 	}
-	seats, err := qtx.CountChannelParticipants(ctx, channelID)
+	seats, err := qtx.CountChannelSeats(ctx, channelID)
 	if err != nil {
 		return nil, fmt.Errorf("count participants: %w", err)
 	}
 
+	if err := requireLiveUsers(ctx, qtx, ErrNotMember, append([]int64{callerID}, absentTargets...)...); err != nil {
+		return nil, err
+	}
 	eligible := make([]int64, 0, len(absentTargets))
 	for _, targetID := range absentTargets {
 		if seats >= int64(s.maxChannelParticipants) {
@@ -1577,6 +1587,9 @@ func (s *Store) SetChannelBan(
 	if err := lockOwners(ctx, tx, targetID); err != nil {
 		return fmt.Errorf("lock channel ban target owner: %w", err)
 	}
+	if err := requireLiveUsers(ctx, qtx, ErrNotMember, callerID, targetID); err != nil {
+		return err
+	}
 
 	var banned pgtype.Timestamptz
 	switch {
@@ -1897,6 +1910,11 @@ func (s *Store) DeleteChannel(ctx context.Context, channelID, callerID int64) ([
 		memberIDs[i] = row.UserID
 	}
 
+	recipients, err := liveChatOwners(ctx, qtx, memberIDs, callerID)
+	if err != nil {
+		return nil, err
+	}
+
 	if _, err = qtx.HoldChannelUsername(ctx, db.HoldChannelUsernameParams{
 		ChannelID: channelID,
 		CreatorID: channel.CreatorID,
@@ -1937,7 +1955,7 @@ func (s *Store) DeleteChannel(ctx context.Context, channelID, callerID int64) ([
 	if err = tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit channel delete: %w", err)
 	}
-	return memberIDs, nil
+	return recipients, nil
 }
 
 // ChannelsForUser returns every channel the user holds a participant row in.
@@ -2600,7 +2618,7 @@ func (s *Store) JoinChannelByUsername(ctx context.Context, channelID, userID int
 	}
 
 	// The channel_state row lock serializes seats in this channel.
-	seats, err := qtx.CountChannelParticipants(ctx, channelID)
+	seats, err := qtx.CountChannelSeats(ctx, channelID)
 	if err != nil {
 		return Channel{}, ChannelMember{}, fmt.Errorf("count participants: %w", err)
 	}
@@ -2609,6 +2627,9 @@ func (s *Store) JoinChannelByUsername(ctx context.Context, channelID, userID int
 	}
 	if err = lockOwners(ctx, tx, userID); err != nil {
 		return Channel{}, ChannelMember{}, fmt.Errorf("lock channel cap owner: %w", err)
+	}
+	if err := requireLiveUsers(ctx, qtx, ErrNotMember, userID); err != nil {
+		return Channel{}, ChannelMember{}, err
 	}
 	joined, err := qtx.CountChannelsForUser(ctx, userID)
 	if err != nil {
