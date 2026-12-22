@@ -369,8 +369,19 @@ func checkCreateChatDeletionBeforeAnnouncement(t *testing.T, deleteCreator bool)
 	}
 	err = <-done
 	if deleteCreator {
-		if !errors.Is(err, errPeerIDInvalid) || created != nil {
-			t.Errorf("deleted creator result = %+v, %v", created, err)
+		if err != nil {
+			t.Fatalf("deleted creator create result: %v", err)
+		}
+		result, ok := created.(*tg.MessagesInvitedUsers)
+		if !ok || len(result.MissingInvitees) != 0 {
+			t.Fatalf("deleted creator create response = %+v", created)
+		}
+		updates, ok := result.Updates.(*tg.Updates)
+		if !ok || len(updates.Updates) != 0 || len(updates.Chats) != 1 {
+			t.Fatalf("deleted creator create updates = %+v; want committed chat without announcement", result.Updates)
+		}
+		if chat, ok := updates.Chats[0].(*tg.Chat); !ok || chat.ParticipantsCount != 2 {
+			t.Fatalf("deleted creator create chat = %+v; want the committed chat", updates.Chats[0])
 		}
 		assertCreateChatAnnouncementAbsent(t, ctx, s, creator.ID, member.ID)
 		var events int
