@@ -70,6 +70,29 @@ func (q *Queries) GetPublicSendCodeIPPhoneNextExpiry(ctx context.Context, ipKey 
 	return expires_at, err
 }
 
+const getPublicSendCodeIPPhoneUsage = `-- name: GetPublicSendCodeIPPhoneUsage :one
+SELECT count(*) AS used, COALESCE(max(phone = ?2), false) AS counted
+FROM public_send_code_ip_phones
+WHERE ip_key = ?1;
+`
+
+type GetPublicSendCodeIPPhoneUsageParams struct {
+	IpKey netip.Prefix
+	Phone string
+}
+
+type GetPublicSendCodeIPPhoneUsageRow struct {
+	Used    int32
+	Counted bool
+}
+
+func (q *Queries) GetPublicSendCodeIPPhoneUsage(ctx context.Context, arg GetPublicSendCodeIPPhoneUsageParams) (GetPublicSendCodeIPPhoneUsageRow, error) {
+	row := q.db.QueryRowContext(ctx, getPublicSendCodeIPPhoneUsage, arg.IpKey, arg.Phone)
+	var i GetPublicSendCodeIPPhoneUsageRow
+	err := row.Scan(&i.Used, &i.Counted)
+	return i, err
+}
+
 const getSendCodeIPCallExpiry = `-- name: GetSendCodeIPCallExpiry :one
 
 
@@ -106,6 +129,33 @@ func (q *Queries) GetSendCodeIPPhoneNextExpiry(ctx context.Context, ipKey netip.
 	var expires_at pgtype.Timestamptz
 	err := row.Scan(&expires_at)
 	return expires_at, err
+}
+
+const getSendCodeIPPhoneUsage = `-- name: GetSendCodeIPPhoneUsage :one
+SELECT count(*) AS used, COALESCE(max(phone = ?2), false) AS counted
+FROM send_code_ip_phones
+WHERE ip_key = ?1;
+`
+
+type GetSendCodeIPPhoneUsageParams struct {
+	IpKey netip.Prefix
+	Phone string
+}
+
+type GetSendCodeIPPhoneUsageRow struct {
+	Used    int32
+	Counted bool
+}
+
+// Report how many distinct phone numbers a key currently holds, and whether the
+// one being requested is already among them. A number the key has already been
+// charged for costs nothing to repeat; a new one needs a free slot. Caller must
+// have pruned first, so every row counted here is still inside its window.
+func (q *Queries) GetSendCodeIPPhoneUsage(ctx context.Context, arg GetSendCodeIPPhoneUsageParams) (GetSendCodeIPPhoneUsageRow, error) {
+	row := q.db.QueryRowContext(ctx, getSendCodeIPPhoneUsage, arg.IpKey, arg.Phone)
+	var i GetSendCodeIPPhoneUsageRow
+	err := row.Scan(&i.Used, &i.Counted)
+	return i, err
 }
 
 const insertPublicSendCodeIPPhone = `-- name: InsertPublicSendCodeIPPhone :exec

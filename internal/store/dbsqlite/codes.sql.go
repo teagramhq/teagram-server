@@ -301,3 +301,30 @@ func (q *Queries) InsertCode(ctx context.Context, arg InsertCodeParams) error {
 	)
 	return err
 }
+
+const setCodeByHashAndPhone = `-- name: SetCodeByHashAndPhone :execrows
+UPDATE phone_codes SET code = ?3
+WHERE code_hash = ?1 COLLATE BINARY
+  AND phone = ?2 COLLATE BINARY
+  AND consumed_at IS NULL
+  AND expires_at >= sqlite_now_unix_micros()
+  AND attempts < 3
+  AND code GLOB '[0-9][0-9][0-9][0-9][0-9]'
+  AND ?3 NOT GLOB '[0-9][0-9][0-9][0-9][0-9]';
+`
+
+type SetCodeByHashAndPhoneParams struct {
+	CodeHash string
+	Phone    string
+	Code     string
+}
+
+// Stores the caller-supplied username signIn code on the exact live code row.
+// The guards keep a concurrent consume or expiry from rewriting terminal state.
+func (q *Queries) SetCodeByHashAndPhone(ctx context.Context, arg SetCodeByHashAndPhoneParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setCodeByHashAndPhone, arg.CodeHash, arg.Phone, arg.Code)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}

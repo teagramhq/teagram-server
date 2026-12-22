@@ -14,7 +14,6 @@ import (
 )
 
 func TestLogOutAuthKeyWritesUnbindDiagnostic(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL")
 	t.Parallel()
 	ctx := context.Background()
 	const (
@@ -46,7 +45,6 @@ func TestLogOutAuthKeyWritesUnbindDiagnostic(t *testing.T) {
 }
 
 func TestStagePendingUserWritesPasswordChallengeDiagnostic(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL")
 	t.Parallel()
 	ctx := context.Background()
 	var output bytes.Buffer
@@ -65,7 +63,6 @@ func TestStagePendingUserWritesPasswordChallengeDiagnostic(t *testing.T) {
 }
 
 func TestResetAuthorizationWritesClientResetDiagnostic(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL")
 	t.Parallel()
 	ctx := context.Background()
 	var output bytes.Buffer
@@ -85,7 +82,6 @@ func TestResetAuthorizationWritesClientResetDiagnostic(t *testing.T) {
 }
 
 func TestResetAuthorizationsWritesClientResetAllDiagnostic(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL")
 	t.Parallel()
 	ctx := context.Background()
 	var output bytes.Buffer
@@ -161,7 +157,6 @@ func assertAuthKeyUnbindDiagnostic(t *testing.T, output *bytes.Buffer, operation
 }
 
 func TestLogOutAuthKeyDiagnosticsAreDisabledByDefault(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL")
 	t.Parallel()
 	ctx := context.Background()
 	var output bytes.Buffer

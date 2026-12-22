@@ -56,7 +56,6 @@ func assertNoEncryptedEvents(t *testing.T, s *store.Store, ownerID int64, wantQt
 // a resend after the unblock returns the original date and still delivers
 // nothing, while a new message after the unblock is delivered.
 func TestSendEncryptedMessageToBlockerIsWithheld(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -113,7 +112,6 @@ func TestSendEncryptedMessageToBlockerIsWithheld(t *testing.T) {
 // recipient gets ErrYouBlockedUser, including under a mutual block, and
 // nothing is recorded, so the same random_id is delivered after the unblock.
 func TestSendEncryptedMessageToBlockedUserRefused(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

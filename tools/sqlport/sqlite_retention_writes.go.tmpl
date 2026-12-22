@@ -126,3 +126,78 @@ func (q *Queries) confirmErasureFlushPosition(
 	)
 	return count, err
 }
+
+// SQLite RETURNING sees the cleared user_id. Capture the old bindings for
+// socket eviction, then clear exactly those keys in the same writer transaction.
+const clearAuthKeyBindings = `
+UPDATE auth_keys
+SET user_id = NULL, pending_user_id = NULL, pending_started_at = NULL,
+    device_model = NULL, platform = NULL, system_version = NULL,
+    api_id = NULL, app_version = NULL, ip = NULL
+WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1));
+`
+
+func (q *Queries) clearBindings(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	result, err := q.db.ExecContext(ctx, clearAuthKeyBindings, ids)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != int64(len(ids)) {
+		return fmt.Errorf("SQLite unbind changed %d of %d keys", n, len(ids))
+	}
+	return nil
+}
+
+func (q *Queries) withBindingWriter(ctx context.Context, fn func(context.Context, *Queries) error) error {
+	if writer, ok := q.db.(interface {
+		WithWriteTx(context.Context, func(context.Context, *sqlite.Tx) error) error
+	}); ok {
+		return writer.WithWriteTx(ctx, func(writeCtx context.Context, tx *sqlite.Tx) error {
+			return fn(writeCtx, q.WithTx(tx))
+		})
+	}
+	return fn(ctx, q)
+}
+
+func (q *Queries) UnbindAuthKeyForLogout(ctx context.Context, id int64) (int64, error) {
+	var userID int64
+	err := q.withBindingWriter(ctx, func(ctx context.Context, tx *Queries) error {
+		var err error
+		userID, err = tx.logoutBinding(ctx, id)
+		if err != nil {
+			return err
+		}
+		return tx.clearBindings(ctx, []int64{id})
+	})
+	if err != nil {
+		return 0, err
+	}
+	return userID, nil
+}
+
+func (q *Queries) UnbindOtherAuthKeysForOwner(ctx context.Context, arg UnbindOtherAuthKeysForOwnerParams) ([]UnbindOtherAuthKeysForOwnerRow, error) {
+	var rows []UnbindOtherAuthKeysForOwnerRow
+	err := q.withBindingWriter(ctx, func(ctx context.Context, tx *Queries) error {
+		var err error
+		rows, err = tx.otherOwnerBindings(ctx, arg)
+		if err != nil {
+			return err
+		}
+		ids := make([]int64, len(rows))
+		for i, row := range rows {
+			ids[i] = row.ID
+		}
+		return tx.clearBindings(ctx, ids)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}

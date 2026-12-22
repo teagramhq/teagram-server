@@ -32,8 +32,6 @@ TestAuthKeyProvisionalPhoneMode	calls SQLite PENDING auth-key queries or raw Pos
 TestAuthKeyProvisionalUnbound	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
 TestAuthKeysByUser	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
 TestAuthKeysEverBoundMigrationBackfillsExistingRows	uses PostgreSQL migration history and schema inspection
-TestAuthorizationMetadataClearsOnEveryUnbind/logout	calls SQLite PENDING query UnbindAuthKeyForLogout
-TestAuthorizationMetadataClearsOnEveryUnbind/reset_other_authorizations	calls SQLite PENDING query UnbindOtherAuthKeysForOwner
 TestAuthorizationTTLSettingsAreOwnerScopedAndRefreshCaller	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
 TestAuthorizationTTLSweepUsesOrderedBoundKeyIndex	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
 TestAuthorizationTouchWinsOverConcurrentSweep	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
@@ -68,13 +66,8 @@ TestBlobErasureSweepReclaimsEncryptedPrefixedObjects	uses PostgreSQL raw SQL to 
 TestBlobErasureSweepReclaimsInterruptedMediaUnlink	uses PostgreSQL raw SQL to seed and inspect blob erasure decisions
 TestBlobErasureSweepReclaimsOwnedClassesAndLeavesParts	uses PostgreSQL raw SQL to seed and inspect blob erasure decisions
 TestBlobInventoryReferencesMatchesCanonicalSQL	uses PostgreSQL raw connections to compare canonical inventory SQL
-TestBlockKeepsActiveSecretChat	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestBlockUserIsDirectedAndIdempotent	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestBlockedAddCoversAbsentAndFormerMemberWithoutRemovingExistingMembership	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestBlockedAddDoesNotWriteAndUnblockAllowsIt	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestBlockedAddRefusalDoesNotTakeOwnerLock	calls SQLite PENDING query EvaluateLastSeenPrivacy
+TestBlockedAddRefusalDoesNotTakeOwnerLock	requires a concurrent writer while a PostgreSQL owner lock is held
 TestBlockedAddRefusesAfterConcurrentBlockCommits	uses PostgreSQL advisory locks to order concurrent block and add operations
-TestBlockedUsersSurviveStoreReopen	calls SQLite PENDING query EvaluateLastSeenPrivacy
 TestBotAccountSchemaProtectsKindsAndAuthKeyBindings	uses raw pgx for PostgreSQL bot schema checks
 TestBotCreatedBeforeFirstHumanDoesNotConsumeAdministratorElection	depends on PostgreSQL phone code sequence defaults
 TestBotMessageEventsSkipsExpiredAndPollCopyText	uses raw pgx to seed PostgreSQL bot event fixtures
@@ -98,7 +91,6 @@ TestCatalogSnapshotRejectsCurrentRowsWithFutureChangeVersion	uses PostgreSQL cat
 TestCatalogSnapshotSkipsInvalidNonEnglishPackAndKeepsEnglish	uses PostgreSQL catalog schema and migration fixtures
 TestChannelBanSerializesWithDialogPinMutation	requires SQLite transaction savepoints for a channel fixture
 TestChannelCustomEmojiReferencesRespectMemberHistoryFloor	calls SQLite PENDING query StickerFilesForOwner
-TestChannelForwardCopyRemainsDownloadableAfterSourceTakedown	calls SQLite PENDING query FileForDownload
 TestChannelHistoryAroundCostIgnoresExpiredUnsweptPosts	uses PostgreSQL channel savepoints and raw fixtures
 TestChannelHistoryCountCostIgnoresExpiredUnsweptPosts	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
 TestChannelHistoryCountCostIgnoresLiveTTLPostsWithoutBacklog	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
@@ -179,7 +171,7 @@ TestConcurrentAddChannelMembersAndPostChannelMessage	uses PostgreSQL lock wait i
 TestConcurrentAssignOperatorServerAdministrator	uses PostgreSQL table locks and raw singleton fixtures
 TestConcurrentAuthorizationSweepsUnbindEachKeyOnce	uses PostgreSQL auth-key sweep plans, locks, or raw fixtures
 TestConcurrentChatSendAndRemoval	uses PostgreSQL advisory locks to order chat sends and removals
-TestConcurrentContactAddsRespectOwnerCap	calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks
+TestConcurrentContactAddsRespectOwnerCap	seeds contact limits with PostgreSQL generate_series and a writable CTE
 TestConcurrentCreateUserElectsExactlyOneAdministrator	uses StorePool raw SQL to inspect or alter the administration singleton
 TestConcurrentCreateUserInviteEnforcesWeeklyQuotaAcrossStates	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestConcurrentExpiredMessageSweepsDeleteCopiesOnce	uses StorePool raw SQL to control and inspect expired message state
@@ -189,22 +181,18 @@ TestConcurrentJoinAndRevokeJoinWins	uses PostgreSQL invite row locks to verify c
 TestConcurrentJoinAndRevokeRevokeWins	uses PostgreSQL invite row locks to verify concurrent revoke ordering
 TestConcurrentLastCopyDeletesSerializePollCleanup	uses StorePool raw SQL for concurrent poll cleanup assertions
 TestConcurrentMediaReferencesDoNotBlockEachOther	uses StorePool raw SQL to hold PostgreSQL file locks
-TestConcurrentReciprocalContactAddsConverge	calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks
 TestConcurrentResavesLeaveNoUnnamedObject	calls SQLite PENDING query UpsertUploadPart
 TestConcurrentUploadGrantLimitCleansLosingAssembly	opens the same encrypted SQLite file twice for concurrent writers
 TestConfiguredPoolPreservesStatementTimeoutAndAssemblyReserve	uses StorePool raw SQL to inspect PostgreSQL pool configuration
 TestConsumeInviteRollbackLeavesInviteLive	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestConsumeInviteUsesUniformDatabaseOperations	uses PostgreSQL pg_stat table-access counters and clock_timestamp() fixtures
 TestContactStatesBoundsReverseLookupForLargeOwner	runs PostgreSQL query plans and large fixture queries
-TestContactsAreDirectedIdempotentAndMutual	calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks
-TestContactsRejectSelfAndMissingUsers	calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks
 TestContactsWithUsersAvoidsWindowAggAndBoundsReverseEdgeReads	runs PostgreSQL query plans and large fixture queries
 TestContainerOptionsHaveNoLogWaitStrategy	inspects the reusable Postgres container configuration
 TestContainerOptionsUseConfiguredContainerName	inspects the reusable Postgres container configuration
 TestCreateChatDedupesMembers	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestCreateChatDoesNotTakeOwnerLock	uses PostgreSQL advisory locks to test chat creation
 TestCreateChatRejectsOversizeAndWritesNothing	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
-TestCreateChatSkipsBlockedInvitee	calls SQLite PENDING query EvaluateLastSeenPrivacy
 TestCreatePollSerializesWithConcurrentRestriction	uses PostgreSQL lock inspection for chat-row contention
 TestCreateUserFailsClosedWhenAdministrationSingletonIsDuplicated	uses StorePool raw SQL to inspect or alter the administration singleton
 TestCreateUserFailsClosedWhenAdministrationSingletonIsMissing	uses StorePool raw SQL to inspect or alter the administration singleton
@@ -269,9 +257,8 @@ TestDialogsAndReadState	uses PostgreSQL raw query pools and unread aggregation
 TestDialogsPaging	uses PostgreSQL raw query pools and unread aggregation
 TestDialogsWithPinsUsesCustomPlans	uses StorePool raw SQL for PostgreSQL dialog page plans
 TestDirectReactionBlockOrderedByPairLock	uses PostgreSQL advisory locks and raw SQL to order reaction with block
-TestDirectReactionsFromBlockedReactor	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestDirectSendsRefusedWhenSenderBlockedRecipient	calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures
-TestDirectSendsWithheldFromRecipientWhoBlockedSender	calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures
+TestDirectSendsRefusedWhenSenderBlockedRecipient	uses PostgreSQL LISTEN to check for unexpected notifications
+TestDirectSendsWithheldFromRecipientWhoBlockedSender	uses PostgreSQL LISTEN to check for unexpected notifications
 TestDisabledSessionDeviceLabelsStopFutureWrites	uses direct pgx connections to inspect session metadata
 TestEmbeddedSQLiteSchemaMatchesPostgres	compares SQLite schema against Postgres metadata
 TestEnsureTemplateDropsBuildingDatabaseAfterMigrationFailure	verifies Postgres template recovery after migration failure
@@ -323,20 +310,11 @@ TestErasureSweepRetainsGalleryReferenceAddedAfterScan	uses PostgreSQL erasure ra
 TestErasureSweepRetainsUnassembledFileThatBecomesStored	uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries
 TestErasureSweepSkipsRowHeldByAReferenceWriter	uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries
 TestErasureSweepUnlinksOnlyAfterTheRowCommits	uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries
-TestEvaluateLastSeenPrivacyBuckets	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestEvaluateLastSeenPrivacyContactsUseOwnerDirectedEdge	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestEvaluateLastSeenPrivacyDefaultsToEverybodyAndFailsClosed	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestEvaluateLastSeenPrivacyPrecedence	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestEvaluateLastSeenPrivacyReciprocity	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestEvaluateLastSeenPrivacyReverseBlockWithoutRules	calls SQLite PENDING query EvaluateLastSeenPrivacy
 TestExpiredMessageSweepResumesAfterStoreRestart	uses StorePool raw SQL to control and inspect expired message state
 TestExpiredQuizReadRevealsKeyWithoutExplicitClose	uses StorePool raw SQL to expire poll deadlines
 TestExpiredRandomIDRetriesDoNotReturnMessageContents	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
 TestFailedPhotoAssemblyRemainsUnstoredAndReclaimable	calls SQLite PENDING photo and media-erasure queries
 TestFailedPhotoPublicationRollsBackCandidateDerivatives	uses PostgreSQL raw connections and triggers to reject publication
-TestFileForDownloadChannelMember	requires SQLite transaction savepoints for a channel post fixture
-TestFileForDownloadGate	calls SQLite PENDING query FileForDownload
-TestFileForDownloadRejectsUnstoredFile	calls SQLite PENDING query FileForDownload
 TestFileSubtypeRightsMigrationPreservesLegacyAndStoresNewStates	uses PostgreSQL migration history and schema inspection
 TestFilesRejectsNonPositiveID	uses PostgreSQL schema fixtures and raw database connections
 TestFinaliseDeletesOneRowPerClaimedKey	calls SQLite PENDING query UpsertUploadPart
@@ -387,19 +365,14 @@ TestJoinAfterPreHistoryToggleReturnsGetsTheNewFloor	uses PostgreSQL row locks to
 TestJoinAndHistoryFlagChangeSerializeByChannelThenStateLock	uses PostgreSQL row locks to verify channel state serialization
 TestJoinChannelByInviteLocksChannelBeforeInvite	uses PostgreSQL row-lock wait introspection to verify lock order
 TestLastSeenPrivacyForViewerUsesContactIDsAtLargeUserScale	runs PostgreSQL query plans and large fixture queries
-TestLegacyChannelCustomEmojiEntityDoesNotGrantPlainFileDownload	requires SQLite transaction savepoints for a channel post fixture
-TestLegacyCustomEmojiEntityDoesNotGrantPlainFileDownload	calls SQLite PENDING query FileForDownload
 TestLimitLeaseConcurrentAdmissionAcrossStores	tests cross-store concurrent admission on PostgreSQL
 TestListUserInvitesIsBoundedNewestFirst	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestListUserInvitesIsScopedSafeAndReportsWeeklyUsage	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestListenerRoutesOnlyOwnerFromDialogFilterNotification	tests PostgreSQL LISTEN/NOTIFY listener delivery
-TestLogOutAuthKeyDiagnosticsAreDisabledByDefault	calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL
-TestLogOutAuthKeyWritesUnbindDiagnostic	calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL
 TestMaintainedDialogCount	uses PostgreSQL raw query pools and unread aggregation
 TestMaintainedDialogCountBatchWritesDuringInitialization	uses PostgreSQL raw query pools and unread aggregation
 TestMaintainedDialogUnreadTotal	uses PostgreSQL raw query pools and unread aggregation
 TestMarkDialogUnreadTimestampFollowsOwnerLockWait	uses PostgreSQL advisory locks and raw SQL
-TestMaxContactsPerUserOptionBoundsAdmission	uses PostgreSQL query tracing, channel savepoints, or SQLite PENDING privacy queries
 TestMaxPtsGap_Empty	uses StorePool raw SQL for metrics state
 TestMaxPtsGap_NoLiveAccounts	uses StorePool raw SQL to corrupt or inspect metrics state
 TestMaxPtsGap_UsesLiveAccounts	uses StorePool raw SQL to seed account metrics state
@@ -470,7 +443,6 @@ TestMessagePtsMatchesTheEventLog	calls SQLite PENDING queries for message lockin
 TestMessagePtsRefusesAnUnknownMessage	calls SQLite PENDING queries for message locking or unread state
 TestMessageSearchPostingDialogLocksStayBoundedForBulkWrites	uses PostgreSQL full-text search and raw posting-table assertions
 TestMessageSearchPostingsTrackMessageLifecycle	uses PostgreSQL full-text search and raw posting-table assertions
-TestMessagesForLookupSnapshotKeepsEstablishedMembershipView	calls SQLite PENDING query EntitledUserIDs
 TestMetricsOptionalEstimateFailureUsesUnavailableSentinel	uses StorePool raw SQL to corrupt or inspect metrics state
 TestMetrics_Empty	uses StorePool raw SQL for metrics state
 TestMetrics_WithChannel	uses StorePool raw SQL and savepoints for metrics state
@@ -633,26 +605,17 @@ TestRemoveChatUserRequiresCreatorForOtherMembers	calls SQLite PENDING chat queri
 TestRemoveStickerSetThumbnailItemClearsReferenceAndChangesHash	calls SQLite PENDING query StickerFilesForOwner
 TestRemovedCustomEmojiCannotBeReferencedByMessagesOrChannelPosts	calls SQLite PENDING query StickerFilesForOwner
 TestRemovedMemberCannotEditOrDeleteChatMessage	uses PostgreSQL advisory locks in chat membership changes
-TestRemovingContactLeavesOtherRelationshipsUnchanged	calls SQLite PENDING query EvaluateLastSeenPrivacy or uses PostgreSQL locks
 TestReorderInstalledStickerSetsIsPerOwner	calls SQLite PENDING query SetInstalledStickerSetPositions
 TestReorderInstalledStickerSetsPlacesListedSetsFirst	calls SQLite PENDING query SetInstalledStickerSetPositions
 TestReorderInstalledStickerSetsWithoutInstalledSetsIsEmpty	calls SQLite PENDING query SetInstalledStickerSetPositions
 TestRepeatedOutOfOrderPositionalParametersMatchPostgres	compares positional query behavior against Postgres
 TestResaveDeletesSupersededObject	calls SQLite PENDING query UpsertUploadPart
-TestResendKeepsAnswerAfterSenderBlocksRecipient	calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures
 TestResendOfAnErasedFileIsRefused	uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries
 TestReserveAndRefund	uses PostgreSQL schema fixtures and raw database connections
-TestResetAuthorizationWritesClientResetDiagnostic	calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL
-TestResetAuthorizationsAcceptsNegativeCallerKeyID	uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries
-TestResetAuthorizationsAndPendingPromotionRace	uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries
-TestResetAuthorizationsConcurrentCallersSerialize	uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries
-TestResetAuthorizationsKeepsLoginAfterDeleteSnapshot	uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries
-TestResetAuthorizationsOwnerScopeAndRetry	uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries
-TestResetAuthorizationsRechecksCallerAfterOwnerLockWait	uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries
-TestResetAuthorizationsRejectsInvalidCallerWithoutDeletingTargets	uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries
-TestResetAuthorizationsRollsBackWhenCanceledBeforeCommit	uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries
-TestResetAuthorizationsRollsBackWhenCommitFails	uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries
-TestResetAuthorizationsWritesClientResetAllDiagnostic	calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL
+TestResetAuthorizationsAndPendingPromotionRace	requires PostgreSQL locks, concurrent writers or deferred triggers
+TestResetAuthorizationsKeepsLoginAfterDeleteSnapshot	requires PostgreSQL locks, concurrent writers or deferred triggers
+TestResetAuthorizationsRechecksCallerAfterOwnerLockWait	requires PostgreSQL locks, concurrent writers or deferred triggers
+TestResetAuthorizationsRollsBackWhenCommitFails	requires PostgreSQL locks, concurrent writers or deferred triggers
 TestRetirementCollectsBytesLandingInsideIt	calls SQLite PENDING query UpsertUploadPart
 TestRevokeAndConsumeInviteRowOrderChoosesOneWinner	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestRevokeUserInviteAndRedemptionChooseOneTerminalState	uses PostgreSQL-only invite SQL or row-lock fixtures
@@ -665,8 +628,6 @@ TestSRPChallengeSharedSingleUseAndSealed	uses two Postgres-backed stores and raw
 TestSaveAndGetAuthKey	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
 TestSaveAndReadUploadPart	calls SQLite PENDING query UpsertUploadPart
 TestSaveAuthKeyIsIdempotentUpsert	calls SQLite PENDING auth-key queries or raw PostgreSQL pool SQL
-TestSaveGIFMovesToFrontCapsAt200AndUnsaveIsIdempotent	uses StorePool raw SQL to inspect saved GIF ordering
-TestSaveGIFRequiresCurrentAnimatedDocumentEntitlement	uses StorePool raw SQL to seed GIF file metadata
 TestSaveTemporaryAuthKeyRejectsNonPositiveLifetimeWithoutWriting	uses PostgreSQL store queries
 TestSaveUploadPartFileCap	calls SQLite PENDING query UpsertUploadPart
 TestSaveUploadPartRefusedWritesNothing	calls SQLite PENDING query UpsertUploadPart
@@ -676,9 +637,6 @@ TestSaveUploadPartRowCap	calls SQLite PENDING query UpsertUploadPart
 TestSaveUploadPartRowCapNoFalsePositive	calls SQLite PENDING query UpsertUploadPart
 TestSaveUploadPartUserQuota	calls SQLite PENDING query UpsertUploadPart
 TestSaveUploadPartUsesBlobOperationTimeout	calls SQLite PENDING query UpsertUploadPart
-TestSavedGIFBookmarkDoesNotBlockMediaErasure	uses StorePool raw SQL to inspect saved GIF retention during erasure
-TestSavedGIFInBasicChatRemainsReadableAfterLeaving	uses StorePool raw SQL to seed GIF file metadata
-TestSavedGIFsTrackCurrentFileEntitlement	uses StorePool raw SQL to seed GIF file metadata
 TestSchemaCheckQueryPlansInBoundedMemory	uses PostgreSQL query plans and raw schema fixtures
 TestSchemaIndexParityChecksCollationAndSortOrder	compares SQLite index metadata against Postgres
 TestSchemaIndexParityChecksNullTreatment	compares SQLite index metadata against Postgres
@@ -686,9 +644,6 @@ TestSearchMessagesFallsBackForNotReadyDialog	uses PostgreSQL full-text search an
 TestSearchMessagesMatchesLegacyForReadyDialogs	uses PostgreSQL full-text search and raw posting-table assertions
 TestSearchResultsCalendarPropagatesRollbackFailure	uses PostgreSQL table locks to test cancellation rollback
 TestSecretChatPartyDateIdxMigrationRollsBackAndRetries	tests migration rollback against an active Postgres lock
-TestSecretChatRequestFromBlockedAdminIsWithheld	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestSecretChatRequestToBlockedUserIsRefused	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestSecretChatRequestWithheldKeepsCapAndBudget	calls SQLite PENDING query EvaluateLastSeenPrivacy
 TestSecretChatsAfterPositionUsesDateIndexes	asserts PostgreSQL date-index query plans
 TestSelfMessageOperationsDoNotMirrorWithinOwner	calls SQLite PENDING query PollIDsForMessageCopies
 TestSendBotMessageRefusesAUserWhoBlockedTheBotWithoutWriting	calls SQLite PENDING queries for bot eligibility and message delivery
@@ -700,17 +655,11 @@ TestSendChatMessageRetryKeepsReplyAfterTargetDeletion	calls SQLite PENDING query
 TestSendChatMessageRetryRefusesErasedFile	calls SQLite PENDING query PollIDsForMessageCopies
 TestSendChatMessageSkipsMemberRemovedBeforeSend	uses PostgreSQL advisory locks to order chat removal with send
 TestSendChatMessageUsesActiveOwnerLocalReplyCopies	calls SQLite PENDING query PollIDsForMessageCopies
-TestSendCodeIPDeniedCallConsumesNothing	calls SQLite PENDING query GetSendCodeIPPhoneUsage
-TestSendCodeIPPhoneQuota	calls SQLite PENDING query GetSendCodeIPPhoneUsage
-TestSendCodeIPPhoneQuotaCountsNormalizedNumbers	calls SQLite PENDING query GetSendCodeIPPhoneUsage
 TestSendEncryptedMessageOrderedAgainstBlock	uses PostgreSQL StorePool SQL to order sends against block changes
-TestSendEncryptedMessageToBlockedUserRefused	calls SQLite PENDING query EvaluateLastSeenPrivacy
-TestSendEncryptedMessageToBlockerIsWithheld	calls SQLite PENDING query EvaluateLastSeenPrivacy
 TestSendMediaFailsClosedOnAbsentFileRow	uses StorePool raw SQL to remove a file row
 TestSendMessageDoesNotReplyToDeletedRecipientTargetCopy	calls SQLite PENDING query PollIDsForMessageCopies
 TestSendMessageRetryKeepsValidatedReplyAfterTargetDeletion	calls SQLite PENDING query PollIDsForMessageCopies
 TestSendReactionBlockedByDeleteLock	uses PostgreSQL delete locks or SQLite PENDING poll queries
-TestSendSelfUnaffectedByBlocks	calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures
 TestSendUserAlbumConcurrentUseSendsOnce	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
 TestSendUserAlbumExpiredAndErasedGrantsRefused	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
 TestSendUserAlbumOneBadItemConsumesNothing	calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)
@@ -733,7 +682,6 @@ TestSetChatPhotoReplaceClearKeepsFrozenMemberHistory	calls SQLite PENDING query 
 TestSetChatPinnedMessageRejectsWrongPeerMessage	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetChatTitleRejectsRestrictedMember	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetPendingUserPersistsAndRefreshesDatabaseStart	uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures
-TestStagePendingUserWritesPasswordChallengeDiagnostic	calls SQLite PENDING auth-key queries and raw PostgreSQL diagnostics SQL
 TestStaleSessionTouchCannotRestoreMetadataAfterUnbindOrRebind	uses direct pgx connections to inspect session metadata
 TestStartListenerBacksOffWhileDatabaseIsDown	tests PostgreSQL LISTEN/NOTIFY listener delivery
 TestStartListenerContainsMetricsPanicAndPreservesCallback	tests PostgreSQL LISTEN/NOTIFY listener delivery
@@ -762,7 +710,6 @@ TestStoredDocumentsDefaultToDocumentMetadata	calls SQLite PENDING photo and medi
 TestSweepDeletesBytesNotJustRows	calls SQLite PENDING query UpsertUploadPart
 TestSweepExpiredChannelPostsEmitsDeleteEvent	uses StorePool raw SQL to control and inspect expired message state
 TestSweepExpiredMessageCopiesDeletesEachOwnerCopyAndPreservesUnstamped	uses StorePool raw SQL to control and inspect expired message state
-TestSweepExpiredSendCodeIPLimits	calls SQLite PENDING query GetSendCodeIPPhoneUsage
 TestSweepExpiredSendCodeIPLimitsWithoutPublicBudgetTables	uses direct pgx connection and PostgreSQL DDL
 TestSweepExpiredUploadPartsCanceledContext	calls SQLite PENDING query UpsertUploadPart
 TestSweepExpiredUploadPartsDrains	calls SQLite PENDING query UpsertUploadPart
@@ -808,6 +755,4 @@ TestVerifyCodeIdentifierBinding	depends on PostgreSQL phone code sequence defaul
 TestVerifyCodeSingleUse	depends on PostgreSQL phone code sequence defaults
 TestVerifyInviteUsesUniformDatabaseOperations	uses PostgreSQL-only invite SQL or row-lock fixtures
 TestWaitAcceptingPassesForSharedContainer	requires the shared Postgres test container
-TestWithheldMessageFollowUpsReachOnlySender	calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures
-TestWithheldPollVoteAndCloseReachOnlySender	calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures
-TestWithheldSendStaysWithheldAcrossUnblock	calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures
+TestWithheldMessageFollowUpsReachOnlySender	calls SQLite PENDING query PollIDsForMessageCopies

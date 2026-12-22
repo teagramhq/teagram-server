@@ -15,7 +15,7 @@ import (
 func ownerMessageRows(t *testing.T, s *store.Store, ownerID int64) int {
 	t.Helper()
 	var n int
-	if err := store.StorePool(s).QueryRow(context.Background(),
+	if err := store.StoreDBTXForTest(s).QueryRow(context.Background(),
 		`SELECT count(*) FROM messages WHERE owner_id = $1`, ownerID).Scan(&n); err != nil {
 		t.Fatalf("count owner %d rows: %v", ownerID, err)
 	}
@@ -40,7 +40,7 @@ func assertWithheld(t *testing.T, s *store.Store, m store.Message) {
 }
 
 func TestDirectSendsWithheldFromRecipientWhoBlockedSender(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
+	pgtest.SkipSQLite(t, "uses PostgreSQL LISTEN to check for unexpected notifications")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	s := f.s
@@ -122,7 +122,7 @@ func TestDirectSendsWithheldFromRecipientWhoBlockedSender(t *testing.T) {
 }
 
 func TestDirectSendsRefusedWhenSenderBlockedRecipient(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
+	pgtest.SkipSQLite(t, "uses PostgreSQL LISTEN to check for unexpected notifications")
 	t.Parallel()
 	for _, mutual := range []bool{false, true} {
 		t.Run(map[bool]string{false: "sender block", true: "mutual block"}[mutual], func(t *testing.T) {
@@ -173,7 +173,6 @@ func TestDirectSendsRefusedWhenSenderBlockedRecipient(t *testing.T) {
 }
 
 func TestSendSelfUnaffectedByBlocks(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
 	t.Parallel()
 	s := open(t)
 	a, b := mustUser(t, s, "+15551862301"), mustUser(t, s, "+15551862302")
@@ -185,7 +184,6 @@ func TestSendSelfUnaffectedByBlocks(t *testing.T) {
 }
 
 func TestWithheldSendStaysWithheldAcrossUnblock(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -223,7 +221,6 @@ func TestWithheldSendStaysWithheldAcrossUnblock(t *testing.T) {
 }
 
 func TestResendKeepsAnswerAfterSenderBlocksRecipient(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -256,7 +253,7 @@ func TestResendKeepsAnswerAfterSenderBlocksRecipient(t *testing.T) {
 }
 
 func TestWithheldMessageFollowUpsReachOnlySender(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -301,7 +298,6 @@ func TestWithheldMessageFollowUpsReachOnlySender(t *testing.T) {
 }
 
 func TestWithheldPollVoteAndCloseReachOnlySender(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING privacy or poll queries and PostgreSQL block fixtures")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

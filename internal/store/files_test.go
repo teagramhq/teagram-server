@@ -452,10 +452,34 @@ func TestAmbiguousAssemblyClaimDiscardsConnection(t *testing.T) {
 	}
 }
 
+// The SQLite delete path still depends on PollIDsForMessageCopies.
+// Set the same tombstones directly for these download visibility fixtures.
+func revokeDownloadSource(t *testing.T, s *store.Store, message store.Message, both bool) {
+	t.Helper()
+	ctx := t.Context()
+	if store.StoreIsSQLiteForTest(s) {
+		if both {
+			if err := store.SetMessageDeleted(ctx, s, message.OwnerID, message.LocalID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.SetMessageDeleted(ctx, s, message.PeerID, message.PeerLocalID); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	owner, local := message.PeerID, message.PeerLocalID
+	if both {
+		owner, local = message.OwnerID, message.LocalID
+	}
+	if _, err := s.DeleteMessages(ctx, owner, []int64{local}, both); err != nil {
+		t.Fatalf("delete download source: %v", err)
+	}
+}
+
 // The gate: every rejection is the identical ErrFileNotFound, so a caller
 // cannot tell an absent id from a wrong hash from a file that is not theirs.
 func TestFileForDownloadGate(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query FileForDownload")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -494,9 +518,7 @@ func TestFileForDownloadGate(t *testing.T) {
 	}
 
 	// Soft-deleting the message revokes retrieval on both sides.
-	if _, err := s.DeleteMessages(ctx, a.ID, []int64{sender.LocalID}, true); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
+	revokeDownloadSource(t, s, sender, true)
 	if _, err := s.FileForDownload(ctx, f.ID, f.AccessHash, a.ID); !errors.Is(err, store.ErrFileNotFound) {
 		t.Fatalf("after delete, sender: want ErrFileNotFound, got %v", err)
 	}
@@ -506,7 +528,6 @@ func TestFileForDownloadGate(t *testing.T) {
 }
 
 func TestLegacyCustomEmojiEntityDoesNotGrantPlainFileDownload(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query FileForDownload")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -536,8 +557,8 @@ func TestLegacyCustomEmojiEntityDoesNotGrantPlainFileDownload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode legacy custom emoji entity: %v", err)
 	}
-	result, err := store.StorePool(s).Exec(ctx,
-		`UPDATE messages SET entities = $1::jsonb WHERE owner_id = $2 AND local_id = $3`,
+	result, err := store.StoreDBTXForTest(s).Exec(ctx,
+		`UPDATE messages SET entities = $1 WHERE owner_id = $2 AND local_id = $3`,
 		encoded, sender.ID, legacy.LocalID,
 	)
 	if err != nil {
@@ -547,16 +568,13 @@ func TestLegacyCustomEmojiEntityDoesNotGrantPlainFileDownload(t *testing.T) {
 		t.Fatalf("legacy entity update affected %d rows, want 1", result.RowsAffected())
 	}
 
-	if _, err := s.DeleteMessages(ctx, alice.ID, []int64{original.LocalID}, true); err != nil {
-		t.Fatalf("revoke original file message: %v", err)
-	}
+	revokeDownloadSource(t, s, original, true)
 	if _, err := s.FileForDownload(ctx, f.ID, f.AccessHash, sender.ID); !errors.Is(err, store.ErrFileNotFound) {
 		t.Fatalf("legacy entity after revocation: want ErrFileNotFound, got %v", err)
 	}
 }
 
 func TestLegacyChannelCustomEmojiEntityDoesNotGrantPlainFileDownload(t *testing.T) {
-	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel post fixture")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -587,8 +605,8 @@ func TestLegacyChannelCustomEmojiEntityDoesNotGrantPlainFileDownload(t *testing.
 	if err != nil {
 		t.Fatalf("encode legacy custom emoji entity: %v", err)
 	}
-	result, err := store.StorePool(s).Exec(ctx,
-		`UPDATE channel_messages SET entities = $1::jsonb WHERE channel_id = $2 AND local_id = $3`,
+	result, err := store.StoreDBTXForTest(s).Exec(ctx,
+		`UPDATE channel_messages SET entities = $1 WHERE channel_id = $2 AND local_id = $3`,
 		encoded, channel.ID, post.LocalID,
 	)
 	if err != nil {
@@ -598,9 +616,7 @@ func TestLegacyChannelCustomEmojiEntityDoesNotGrantPlainFileDownload(t *testing.
 		t.Fatalf("legacy channel entity update affected %d rows, want 1", result.RowsAffected())
 	}
 
-	if _, err := s.DeleteMessages(ctx, alice.ID, []int64{original.LocalID}, true); err != nil {
-		t.Fatalf("revoke original file message: %v", err)
-	}
+	revokeDownloadSource(t, s, original, true)
 	for _, viewer := range []struct {
 		name string
 		id   int64
@@ -612,7 +628,6 @@ func TestLegacyChannelCustomEmojiEntityDoesNotGrantPlainFileDownload(t *testing.
 }
 
 func TestFileForDownloadRejectsUnstoredFile(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query FileForDownload")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -664,7 +679,6 @@ func TestFilesByIDsReturnsOnlyStored(t *testing.T) {
 // non-membership and a soft-deleted post all revoke — as the same
 // ErrFileNotFound the 1:1 branch returns.
 func TestFileForDownloadChannelMember(t *testing.T) {
-	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel post fixture")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

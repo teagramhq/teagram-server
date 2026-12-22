@@ -12,7 +12,6 @@ import (
 )
 
 func TestBlockUserIsDirectedAndIdempotent(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -75,7 +74,6 @@ func TestBlockUserIsDirectedAndIdempotent(t *testing.T) {
 }
 
 func TestBlockedUsersSurviveStoreReopen(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -107,7 +105,6 @@ func TestBlockedUsersSurviveStoreReopen(t *testing.T) {
 }
 
 func TestBlockedAddDoesNotWriteAndUnblockAllowsIt(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -163,7 +160,7 @@ func TestBlockedAddDoesNotWriteAndUnblockAllowsIt(t *testing.T) {
 }
 
 func TestBlockedAddRefusalDoesNotTakeOwnerLock(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
+	pgtest.SkipSQLite(t, "requires a concurrent writer while a PostgreSQL owner lock is held")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -297,7 +294,6 @@ func TestBlockedAddRefusesAfterConcurrentBlockCommits(t *testing.T) {
 }
 
 func TestBlockedAddCoversAbsentAndFormerMemberWithoutRemovingExistingMembership(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -340,7 +336,6 @@ func TestBlockedAddCoversAbsentAndFormerMemberWithoutRemovingExistingMembership(
 }
 
 func TestCreateChatSkipsBlockedInvitee(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

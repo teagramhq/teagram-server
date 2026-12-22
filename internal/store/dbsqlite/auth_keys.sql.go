@@ -862,3 +862,55 @@ func (q *Queries) TouchBoundAuthKey(ctx context.Context, arg TouchBoundAuthKeyPa
 	}
 	return result.RowsAffected()
 }
+
+const unbindAuthKeyForLogout = `-- name: UnbindAuthKeyForLogout :one
+SELECT COALESCE(user_id, 0) AS user_id
+FROM auth_keys
+WHERE id = ?1;
+`
+
+func (q *Queries) logoutBinding(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRowContext(ctx, unbindAuthKeyForLogout, id)
+	var user_id int64
+	err := row.Scan(&user_id)
+	return user_id, err
+}
+
+const unbindOtherAuthKeysForOwner = `-- name: UnbindOtherAuthKeysForOwner :many
+SELECT id, user_id
+FROM auth_keys
+WHERE id <> ?1
+  AND (user_id = ?2 OR pending_user_id = ?2);
+`
+
+type UnbindOtherAuthKeysForOwnerParams struct {
+	CallerID int64
+	OwnerID  *int64
+}
+
+type UnbindOtherAuthKeysForOwnerRow struct {
+	ID     int64
+	UserID *int64
+}
+
+// Lock and return the old user binding while a promotion waiting on a row lock
+// is rechecked against its committed state.
+func (q *Queries) otherOwnerBindings(ctx context.Context, arg UnbindOtherAuthKeysForOwnerParams) ([]UnbindOtherAuthKeysForOwnerRow, error) {
+	rows, err := q.db.QueryContext(ctx, unbindOtherAuthKeysForOwner, arg.CallerID, arg.OwnerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UnbindOtherAuthKeysForOwnerRow
+	for rows.Next() {
+		var i UnbindOtherAuthKeysForOwnerRow
+		if err := rows.Scan(&i.ID, &i.UserID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

@@ -58,7 +58,6 @@ func requireAuthKey(t *testing.T, ctx context.Context, s *store.Store, keyID int
 }
 
 func TestResetAuthorizationsOwnerScopeAndRetry(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -130,7 +129,6 @@ func TestResetAuthorizationsOwnerScopeAndRetry(t *testing.T) {
 }
 
 func TestResetAuthorizationsAcceptsNegativeCallerKeyID(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -166,7 +164,6 @@ func TestResetAuthorizationsAcceptsNegativeCallerKeyID(t *testing.T) {
 }
 
 func TestResetAuthorizationsRejectsInvalidCallerWithoutDeletingTargets(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -208,7 +205,6 @@ func TestResetAuthorizationsRejectsInvalidCallerWithoutDeletingTargets(t *testin
 }
 
 func TestResetAuthorizationsConcurrentCallersSerialize(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -270,7 +266,7 @@ func TestResetAuthorizationsConcurrentCallersSerialize(t *testing.T) {
 }
 
 func TestResetAuthorizationsRechecksCallerAfterOwnerLockWait(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries")
+	pgtest.SkipSQLite(t, "requires PostgreSQL locks, concurrent writers or deferred triggers")
 	t.Parallel()
 	for _, change := range []string{"revoked", "rebound"} {
 		t.Run(change, func(t *testing.T) {
@@ -352,7 +348,7 @@ func TestResetAuthorizationsRechecksCallerAfterOwnerLockWait(t *testing.T) {
 }
 
 func TestResetAuthorizationsKeepsLoginAfterDeleteSnapshot(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries")
+	pgtest.SkipSQLite(t, "requires PostgreSQL locks, concurrent writers or deferred triggers")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -419,7 +415,7 @@ func TestResetAuthorizationsKeepsLoginAfterDeleteSnapshot(t *testing.T) {
 }
 
 func TestResetAuthorizationsAndPendingPromotionRace(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries")
+	pgtest.SkipSQLite(t, "requires PostgreSQL locks, concurrent writers or deferred triggers")
 	t.Parallel()
 	for _, first := range []string{"promotion", "reset"} {
 		t.Run(first+" first", func(t *testing.T) {
@@ -541,7 +537,7 @@ func TestResetAuthorizationsAndPendingPromotionRace(t *testing.T) {
 }
 
 func TestResetAuthorizationsRollsBackWhenCommitFails(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries")
+	pgtest.SkipSQLite(t, "requires PostgreSQL locks, concurrent writers or deferred triggers")
 	t.Parallel()
 	dsn := pgtest.DSN(t)
 	s := openStore(t, dsn)
@@ -595,7 +591,6 @@ FOR EACH ROW EXECUTE FUNCTION fail_auth_key_reset_at_commit();
 }
 
 func TestResetAuthorizationsRollsBackWhenCanceledBeforeCommit(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL auth-key locks and SQLite PENDING auth-key queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
