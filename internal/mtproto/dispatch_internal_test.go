@@ -135,6 +135,30 @@ func TestRequestBindsAuthorizationAtInspectionDepthLimit(t *testing.T) {
 	}
 }
 
+func TestRequestBindsAuthorizationSkipsInvalidInvokeAfterMsgDependencies(t *testing.T) {
+	const messageID = int64(3 << 32)
+	for _, test := range []struct {
+		name         string
+		dependencyID int64
+		want         bool
+	}{
+		{name: "earlier ID", dependencyID: 1 << 32, want: true},
+		{name: "zero ID", dependencyID: 0},
+		{name: "same ID", dependencyID: messageID},
+		{name: "future ID", dependencyID: 4 << 32},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := encodeDispatchTestBody(t, &tg.InvokeAfterMsgRequest{
+				MsgID: test.dependencyID, Query: &tg.AuthLogOutRequest{},
+			})
+			got := requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, 1234, messageID, 0, true)
+			if got != test.want {
+				t.Fatalf("binding classification = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
 func TestRequestBindsAuthorizationSkipsRefusedWrapperQueries(t *testing.T) {
 	const authorizationID = int64(1234)
 	for _, test := range []struct {
@@ -169,7 +193,7 @@ func TestRequestBindsAuthorizationSkipsRefusedWrapperQueries(t *testing.T) {
 	body := encodeDispatchTestBody(t, &tg.InvokeAfterMsgRequest{
 		MsgID: 1 << 32, Query: &tg.AuthLogOutRequest{},
 	})
-	if !requestBindsAuthorization(&bin.Buffer{Buf: body}, authorizationID, 0) {
+	if !requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, authorizationID, 2<<32, 0, true) {
 		t.Fatal("dispatchable invokeAfterMsg auth.logOut was not classified as binding")
 	}
 }

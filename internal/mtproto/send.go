@@ -1324,6 +1324,10 @@ func (c *Conn) sendAnswer(ctx context.Context, t proto.MessageType, message bin.
 // it to the transport. writeMu must be held: it guards both the session state
 // read here and the write itself.
 func (c *Conn) sendLocked(ctx context.Context, t proto.MessageType, b *bin.Buffer) error {
+	return c.sendLockedWithWriteTime(ctx, t, b, nil)
+}
+
+func (c *Conn) sendLockedWithWriteTime(ctx context.Context, t proto.MessageType, b *bin.Buffer, onWrite func(time.Time)) error {
 	if err := c.writeContextError(ctx); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
@@ -1369,7 +1373,11 @@ func (c *Conn) sendLocked(ctx context.Context, t proto.MessageType, b *bin.Buffe
 	})
 	defer writeDeadlineTimer.Stop()
 	err := c.transport.Send(ctx, b)
-	writeDeadlineExpired := !time.Now().Before(writeDeadline)
+	writtenAt := time.Now()
+	writeDeadlineExpired := !writtenAt.Before(writeDeadline)
+	if err == nil && onWrite != nil {
+		onWrite(writtenAt)
+	}
 	c.finishWriteDeadline(writeGeneration, err != nil && writeDeadlineExpired)
 	if err != nil {
 		wrapped := markRequestFailureCause(requestFailureTransport, fmt.Errorf("send: %w", err))
@@ -1990,18 +1998,23 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			if wire.Len() <= rpcReplayMaxEntryBytes && c.rpcReplay.awaiting(authKeyID, req.SessionID, req.MsgID) {
 				replay = slices.Clone(wire.Buf)
 			}
-			sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &wire)
+			sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &wire, func(writtenAt time.Time) {
+				if req.rpcResult == "" {
+					req.rpcResult = RPCResultSuccess
+				}
+				// The peer reader can receive a post-logout frame while deadline
+				// cleanup waits for active RPCs. Use the successful write instant
+				// as the boundary before entering that cleanup.
+				if req.rpcResult == RPCResultSuccess && requestIsSelfRevocation(req) {
+					c.lastSelfRevocationResultAt.CompareAndSwap(0, writtenAt.UnixNano())
+				}
+			})
 			if sendErr != nil {
 				req.rpcResult = RPCResultTransportFailure
 				return
 			}
 			if req.rpcResult == "" {
 				req.rpcResult = RPCResultSuccess
-			}
-			// Preserve the first successful self-revocation answer as the boundary
-			// for frames read in this outer message. A later no-op logout must not move it.
-			if req.rpcResult == RPCResultSuccess && requestIsSelfRevocation(req) {
-				c.lastSelfRevocationResultAt.CompareAndSwap(0, time.Now().UnixNano())
 			}
 			c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, replay, source, layercompat.NeedsLegacyConstructors(layer, known))
 			c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)

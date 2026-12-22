@@ -358,7 +358,7 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 	if err != nil {
 		return admission
 	}
-	if requestBindsAuthorizationWithPolicy(body, binding.authorizationID, 0, allowReCaptcha) {
+	if requestBindsAuthorizationAtMessage(body, binding.authorizationID, msg.MessageID, 0, allowReCaptcha) {
 		admission.authBinding = true
 		return admission
 	}

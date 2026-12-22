@@ -331,79 +331,88 @@ func TestOtherAuthorizationResetDoesNotHoldReadAheadAcks(t *testing.T) {
 	})
 }
 
-func TestAlwaysRefusedInvokeAfterMsgsDoesNotHoldReadAheadAcks(t *testing.T) {
+func TestRefusedInvokeAfterWrappersDoNotHoldReadAheadAcks(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		key := ackTestKey()
-		store := &logoutReadAheadAckStore{key: key}
-		store.user.Store(7)
-		const slowID, refusedID, laterID = 1 << 32, 2 << 32, 3 << 32
-		frames := &thirdFrameReadConn{
-			heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
-				ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
-				ackTestFrame(t, key, refusedID, &tg.InvokeAfterMsgsRequest{
-					MsgIDs: []int64{slowID}, Query: &tg.AuthLogOutRequest{},
-				}),
-				ackTestFrame(t, key, laterID, &tg.HelpGetConfigRequest{}),
-			),
-			thirdFrameRead: make(chan struct{}),
-		}
-		releaseSlow := make(chan struct{})
-		var releaseOnce sync.Once
-		release := func() { releaseOnce.Do(func() { close(releaseSlow) }) }
-		t.Cleanup(func() {
-			release()
-			frames.releaseEOF()
+	for _, refused := range []struct {
+		name string
+		body bin.Encoder
+	}{
+		{name: "invokeAfterMsgs", body: &tg.InvokeAfterMsgsRequest{MsgIDs: []int64{1 << 32}, Query: &tg.AuthLogOutRequest{}}},
+		{name: "invalid invokeAfterMsg", body: &tg.InvokeAfterMsgRequest{MsgID: 0, Query: &tg.AuthLogOutRequest{}}},
+	} {
+		t.Run(refused.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				store := &logoutReadAheadAckStore{key: key}
+				store.user.Store(7)
+				const slowID, refusedID, laterID = 1 << 32, 2 << 32, 3 << 32
+				frames := &thirdFrameReadConn{
+					heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
+						ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
+						ackTestFrame(t, key, refusedID, refused.body),
+						ackTestFrame(t, key, laterID, &tg.HelpGetConfigRequest{}),
+					),
+					thirdFrameRead: make(chan struct{}),
+				}
+				releaseSlow := make(chan struct{})
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(releaseSlow) }) }
+				t.Cleanup(func() {
+					release()
+					frames.releaseEOF()
+				})
+				var handled atomic.Int32
+				slowStarted := make(chan struct{})
+				handler := UnpackInvokeWithAfterMsg(HandlerFunc(func(c *Conn, req *Request) error {
+					handled.Add(1)
+					if req.MsgID == slowID {
+						close(slowStarted)
+						<-releaseSlow
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), nil)
+				server := New(exchange.PrivateKey{}, 2, store, handler, nil)
+				ctx := t.Context()
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil)
+				}()
+				synctest.Wait()
+				select {
+				case <-slowStarted:
+				case <-time.After(5 * time.Second):
+					t.Fatal("first RPC did not start")
+				}
+				select {
+				case <-frames.thirdFrameRead:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the refused wrapper and following request were not read ahead")
+				}
+
+				time.Sleep(ackDelay)
+				synctest.Wait()
+				if got := handled.Load(); got != 1 {
+					t.Fatalf("handled %d requests by the ACK deadline, want only the blocked first RPC", got)
+				}
+				for _, id := range []int64{refusedID, laterID} {
+					if !hasAckMessageID(t, frames.registrationTestFrameConn, key, id) {
+						t.Errorf("request %d was not acknowledged by ackDelay while the first RPC remained blocked", id)
+					}
+				}
+
+				release()
+				synctest.Wait()
+				frames.releaseEOF()
+				if err := <-served; !isClientCloseError(err) {
+					t.Fatalf("serveConnWithContexts = %v, want EOF after all requests", err)
+				}
+				if got := handled.Load(); got != 2 {
+					t.Errorf("handled %d requests, want the slow and following ordinary requests", got)
+				}
+			})
 		})
-		var handled atomic.Int32
-		slowStarted := make(chan struct{})
-		handler := UnpackInvokeWithAfterMsg(HandlerFunc(func(c *Conn, req *Request) error {
-			handled.Add(1)
-			if req.MsgID == slowID {
-				close(slowStarted)
-				<-releaseSlow
-			}
-			return c.SendResult(req, &tg.BoolTrue{})
-		}), nil)
-		server := New(exchange.PrivateKey{}, 2, store, handler, nil)
-		ctx := t.Context()
-		served := make(chan error, 1)
-		go func() {
-			served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil)
-		}()
-		synctest.Wait()
-		select {
-		case <-slowStarted:
-		case <-time.After(5 * time.Second):
-			t.Fatal("first RPC did not start")
-		}
-		select {
-		case <-frames.thirdFrameRead:
-		case <-time.After(5 * time.Second):
-			t.Fatal("the refused wrapper and following request were not read ahead")
-		}
-
-		time.Sleep(ackDelay)
-		synctest.Wait()
-		if got := handled.Load(); got != 1 {
-			t.Fatalf("handled %d requests by the ACK deadline, want only the blocked first RPC", got)
-		}
-		for _, id := range []int64{refusedID, laterID} {
-			if !hasAckMessageID(t, frames.registrationTestFrameConn, key, id) {
-				t.Errorf("request %d was not acknowledged by ackDelay while the first RPC remained blocked", id)
-			}
-		}
-
-		release()
-		synctest.Wait()
-		frames.releaseEOF()
-		if err := <-served; !isClientCloseError(err) {
-			t.Fatalf("serveConnWithContexts = %v, want EOF after all requests", err)
-		}
-		if got := handled.Load(); got != 2 {
-			t.Errorf("handled %d requests, want the slow and following ordinary requests", got)
-		}
-	})
+	}
 }
 
 func TestRefusedWrappedAuthorizationRequestsDoNotHoldReadAheadAcks(t *testing.T) {

@@ -340,8 +340,13 @@ func declaredLayerFromBody(body *bin.Buffer) (int, bool) {
 }
 
 func bodyHasDeclaredLayer(body *bin.Buffer, depth int) bool {
-	if body == nil || depth >= 4 {
+	if body == nil {
 		return false
+	}
+	if depth >= 4 {
+		// A deeper body may still contain invokeWithLayer. Keep dependent pushes
+		// behind the barrier until dispatch resolves the declaration.
+		return true
 	}
 	b := &bin.Buffer{Buf: body.Buf}
 	id, err := b.PeekID()
@@ -403,6 +408,10 @@ func requestBindsAuthorization(body *bin.Buffer, authorizationID int64, depth in
 }
 
 func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64, depth int, allowReCaptcha bool) bool {
+	return requestBindsAuthorizationAtMessage(body, authorizationID, 0, depth, allowReCaptcha)
+}
+
+func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha bool) bool {
 	if body == nil {
 		return false
 	}
@@ -422,21 +431,21 @@ func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64
 		if err := packed.Decode(b); err != nil {
 			return false
 		}
-		return requestBindsAuthorizationWithPolicy(&bin.Buffer{Buf: packed.Data}, authorizationID, depth+1, allowReCaptcha)
+		return requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha)
 	case proto.MessageContainerTypeID:
 		var container proto.MessageContainer
 		if err := container.Decode(b); err != nil {
 			return false
 		}
 		for _, message := range container.Messages {
-			if requestBindsAuthorizationWithPolicy(&bin.Buffer{Buf: message.Body}, authorizationID, depth+1, allowReCaptcha) {
+			if requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha) {
 				return true
 			}
 		}
 		return false
 	default:
 		var alwaysRefused bool
-		id, alwaysRefused, err = enclosedInvokeMethodID(b, id, allowReCaptcha)
+		id, alwaysRefused, err = enclosedInvokeMethodID(b, id, allowReCaptcha, messageID)
 		if err != nil || alwaysRefused {
 			return false
 		}
@@ -490,7 +499,7 @@ func requestIsSelfRevocation(req *Request) bool {
 	if err != nil {
 		return false
 	}
-	id, _, err = enclosedInvokeMethodID(b, id, true)
+	id, _, err = enclosedInvokeMethodID(b, id, true, req.MsgID)
 	if err != nil || (req.rpcTypeIDSet && req.rpcTypeID != id) {
 		return false
 	}
@@ -883,7 +892,7 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 	refuseUnsupported := func(innerID uint32) error {
 		if isInvokeWrapper(innerID) {
 			var err error
-			innerID, _, err = enclosedInvokeMethodID(req.BodyBuffer(), innerID, allowReCaptcha)
+			innerID, _, err = enclosedInvokeMethodID(req.BodyBuffer(), innerID, allowReCaptcha, req.MsgID)
 			if err != nil {
 				return err
 			}
@@ -924,7 +933,7 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 			if isInvokeWrapper(id) {
 				return refuseUnsupported(id)
 			}
-			if wrapper.MsgID <= 0 || wrapper.MsgID >= req.MsgID || c == nil {
+			if !invokeAfterMsgDependencyValid(wrapper.MsgID, req.MsgID) || c == nil {
 				return refuse(id, InvokeAfterMsgWaitTimeout, true)
 			}
 			found, success := c.RPCDependencyOutcome(req.SessionID, wrapper.MsgID, req.MsgID)
@@ -1015,16 +1024,18 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 // them, returning the leaf constructor for refusal accounting. In particular,
 // a nested folder mutation must still spend its attempt budget and repair only
 // its requester even though the wrapper form itself is unsupported.
-func enclosedInvokeMethodID(b *bin.Buffer, id uint32, allowReCaptcha bool) (uint32, bool, error) {
+func enclosedInvokeMethodID(b *bin.Buffer, id uint32, allowReCaptcha bool, messageID int64) (uint32, bool, error) {
 	obj := &peekIDObject{}
 	alwaysRefused := false
 	for isInvokeWrapper(id) {
 		wrapperID := id
 		alwaysRefused = alwaysRefused || invokeWrapperAlwaysRefused(wrapperID)
 		var r bin.Decoder
+		var invokeAfter *tg.InvokeAfterMsgRequest
 		switch id {
 		case tg.InvokeAfterMsgRequestTypeID:
-			r = &tg.InvokeAfterMsgRequest{Query: obj}
+			invokeAfter = &tg.InvokeAfterMsgRequest{Query: obj}
+			r = invokeAfter
 		case tg.InvokeAfterMsgsRequestTypeID:
 			r = &tg.InvokeAfterMsgsRequest{Query: obj}
 		case tg.InvokeWithLayerRequestTypeID:
@@ -1054,12 +1065,16 @@ func enclosedInvokeMethodID(b *bin.Buffer, id uint32, allowReCaptcha bool) (uint
 		id = obj.TypeID
 		switch wrapperID {
 		case tg.InvokeAfterMsgRequestTypeID:
-			alwaysRefused = alwaysRefused || isInvokeWrapper(id)
+			alwaysRefused = alwaysRefused || !invokeAfterMsgDependencyValid(invokeAfter.MsgID, messageID) || isInvokeWrapper(id)
 		case tg.InvokeWithReCaptchaRequestTypeID:
 			alwaysRefused = alwaysRefused || !allowReCaptcha || (id != tg.AuthSendCodeRequestTypeID && id != tg.AuthCheckPasswordRequestTypeID && id != tg.AuthSignUpRequestTypeID)
 		}
 	}
 	return id, alwaysRefused, nil
+}
+
+func invokeAfterMsgDependencyValid(dependencyID, messageID int64) bool {
+	return dependencyID > 0 && dependencyID < messageID
 }
 
 func invokeWrapperAlwaysRefused(id uint32) bool {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,10 +24,13 @@ import (
 type afterAnswerFrameConn struct {
 	*heldEOFRegistrationFrameConn
 
-	answerWritten    chan struct{}
-	secondFrameRead  chan struct{}
-	answerWrittenOne sync.Once
-	secondReadOnce   sync.Once
+	answerWritten       chan struct{}
+	secondFrameRead     chan struct{}
+	secondFrameGate     chan struct{}
+	secondFrameAt       atomic.Int64
+	afterSuccessfulSend func()
+	answerWrittenOne    sync.Once
+	secondReadOnce      sync.Once
 }
 
 func (c *afterAnswerFrameConn) Recv(ctx context.Context, b *bin.Buffer) error {
@@ -36,12 +40,31 @@ func (c *afterAnswerFrameConn) Recv(ctx context.Context, b *bin.Buffer) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+		if c.secondFrameGate != nil {
+			select {
+			case <-c.secondFrameGate:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 	}
 	err := c.heldEOFRegistrationFrameConn.Recv(ctx, b)
 	if err == nil && c.i == 2 {
+		c.secondFrameAt.Store(time.Now().UnixNano())
 		c.secondReadOnce.Do(func() { close(c.secondFrameRead) })
 	}
 	return err
+}
+
+func (c *afterAnswerFrameConn) Send(ctx context.Context, b *bin.Buffer) error {
+	if err := c.heldEOFRegistrationFrameConn.Send(ctx, b); err != nil {
+		return err
+	}
+	if afterSend := c.afterSuccessfulSend; afterSend != nil {
+		c.afterSuccessfulSend = nil
+		afterSend()
+	}
+	return nil
 }
 
 func (c *afterAnswerFrameConn) markAnswerWritten() {
@@ -192,11 +215,24 @@ func TestFrameAfterSelfRevocationAnswerIsNotQueued(t *testing.T) {
 						),
 						answerWritten:   make(chan struct{}),
 						secondFrameRead: make(chan struct{}),
+						secondFrameGate: make(chan struct{}),
+					}
+					deadlineCleanupPaused := make(chan struct{})
+					var deadlineConn atomic.Pointer[Conn]
+					var deadlineCleanupHeld atomic.Bool
+					var allowSecondFrame sync.Once
+					allowSecond := func() { allowSecondFrame.Do(func() { close(frames.secondFrameGate) }) }
+					unlockDeadlineCleanup := func() {
+						if deadlineCleanupHeld.CompareAndSwap(true, false) {
+							deadlineConn.Load().activeRPCMu.Unlock()
+						}
 					}
 					releaseLogout := make(chan struct{})
 					var releaseLogoutOnce sync.Once
 					release := func() { releaseLogoutOnce.Do(func() { close(releaseLogout) }) }
 					t.Cleanup(func() {
+						allowSecond()
+						unlockDeadlineCleanup()
 						release()
 						frames.markAnswerWritten()
 						frames.releaseEOF()
@@ -222,6 +258,13 @@ func TestFrameAfterSelfRevocationAnswerIsNotQueued(t *testing.T) {
 						if req.MsgID == logoutID {
 							revocationCalls.Add(1)
 							store.user.Store(0)
+							frames.afterSuccessfulSend = func() {
+								frames.markAnswerWritten()
+								c.activeRPCMu.Lock()
+								deadlineConn.Store(c)
+								deadlineCleanupHeld.Store(true)
+								close(deadlineCleanupPaused)
+							}
 							err := c.SendResult(req, &tg.BoolTrue{})
 							frames.markAnswerWritten()
 							<-releaseLogout
@@ -246,12 +289,36 @@ func TestFrameAfterSelfRevocationAnswerIsNotQueued(t *testing.T) {
 						)
 					}()
 
-					synctest.Wait()
+					select {
+					case <-deadlineCleanupPaused:
+					case <-time.After(5 * time.Second):
+						t.Fatal("successful logout write did not pause in deadline cleanup")
+					}
+					conn := deadlineConn.Load()
+					if conn == nil {
+						t.Fatal("deadline cleanup did not capture the connection")
+					}
+					boundary := conn.lastSelfRevocationResultAt.Load()
+					for range 10000 {
+						if boundary != 0 {
+							break
+						}
+						runtime.Gosched()
+						boundary = conn.lastSelfRevocationResultAt.Load()
+					}
+					allowSecond()
 					select {
 					case <-frames.secondFrameRead:
 					case <-time.After(5 * time.Second):
-						t.Fatal("resend was not read after the logout answer")
+						t.Fatal("resend was not read during write-deadline cleanup")
 					}
+					frameAt := frames.secondFrameAt.Load()
+					if boundary == 0 {
+						t.Error("successful self-revocation write boundary was not captured before deadline cleanup")
+					} else if frameAt == 0 || frameAt < boundary {
+						t.Errorf("self-revocation boundary %d is after read-ahead frame time %d", boundary, frameAt)
+					}
+					unlockDeadlineCleanup()
 					if server.Registry().TotalConns() != 1 {
 						t.Fatalf("before releasing logout: registered sockets = %d, want 1", server.Registry().TotalConns())
 					}

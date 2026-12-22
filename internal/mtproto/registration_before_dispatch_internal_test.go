@@ -524,6 +524,21 @@ func TestQueuedPushUsesFirstDeclaredLayerBeforeSessionRelease(t *testing.T) {
 	if err := (&tg.InvokeWithLayerRequest{Layer: 230, Query: &tg.HelpGetConfigRequest{}}).Encode(&layerBody); err != nil {
 		t.Fatal(err)
 	}
+	wrapContainer := func(messageID int64, body []byte) []byte {
+		t.Helper()
+		var encoded bin.Buffer
+		container := &proto.MessageContainer{Messages: []proto.Message{{
+			ID: messageID, SeqNo: 1, Bytes: len(body), Body: body,
+		}}}
+		if err := container.Encode(&encoded); err != nil {
+			t.Fatal(err)
+		}
+		return encoded.Copy()
+	}
+	deepLayerBody := layerBody.Copy()
+	for _, messageID := range []int64{6 << 32, 5 << 32, 4 << 32} {
+		deepLayerBody = wrapContainer(messageID, deepLayerBody)
+	}
 	tests := []struct {
 		name             string
 		body             bin.Encoder
@@ -545,6 +560,20 @@ func TestQueuedPushUsesFirstDeclaredLayerBeforeSessionRelease(t *testing.T) {
 				}}
 			}(),
 		},
+		{
+			name:             "four nested containers",
+			blockBeforeLayer: true,
+			body: func() bin.Encoder {
+				var priorRequest bin.Buffer
+				if err := (&tg.HelpGetConfigRequest{}).Encode(&priorRequest); err != nil {
+					t.Fatal(err)
+				}
+				return &proto.MessageContainer{Messages: []proto.Message{
+					{ID: 2 << 32, SeqNo: 1, Bytes: priorRequest.Len(), Body: priorRequest.Copy()},
+					{ID: 3 << 32, SeqNo: 3, Bytes: len(deepLayerBody), Body: deepLayerBody},
+				}}
+			}(),
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -555,7 +584,7 @@ func TestQueuedPushUsesFirstDeclaredLayerBeforeSessionRelease(t *testing.T) {
 				key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
 			}
 			close(store.releaseRead)
-			frame := authorizationFrame(t, key, 42, 4<<32, test.body)
+			frame := authorizationFrame(t, key, 42, 12<<32, test.body)
 			conn := newRegistrationTestFrameConn(frame)
 			server := New(exchange.PrivateKey{}, 2, store, nil, nil)
 			pushDone := make(chan error, 1)
@@ -683,21 +712,36 @@ func TestRequestBodyHasDeclaredLayerThroughGZIPAndContainer(t *testing.T) {
 	if err := (&tg.InvokeWithLayerRequest{Layer: 230, Query: &tg.HelpGetConfigRequest{}}).Encode(&layerBody); err != nil {
 		t.Fatal(err)
 	}
+	deepContainer := layerBody.Copy()
+	for _, messageID := range []int64{5 << 32, 4 << 32, 3 << 32, 2 << 32} {
+		var encoded bin.Buffer
+		container := &proto.MessageContainer{Messages: []proto.Message{{
+			ID: messageID, SeqNo: 1, Bytes: len(deepContainer), Body: deepContainer,
+		}}}
+		if err := container.Encode(&encoded); err != nil {
+			t.Fatal(err)
+		}
+		deepContainer = encoded.Copy()
+	}
 	tests := []struct {
 		name string
 		body bin.Encoder
+		buf  []byte
 	}{
 		{name: "direct", body: &tg.InvokeWithLayerRequest{Layer: 230, Query: &tg.HelpGetConfigRequest{}}},
 		{name: "gzip", body: &proto.GZIP{Data: layerBody.Copy()}},
 		{name: "container", body: &proto.MessageContainer{Messages: []proto.Message{{
 			ID: 2 << 32, SeqNo: 1, Bytes: layerBody.Len(), Body: layerBody.Copy(),
 		}}}},
+		{name: "four nested containers", buf: deepContainer},
 		{name: "ordinary", body: &tg.HelpGetConfigRequest{}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			var body bin.Buffer
-			if err := test.body.Encode(&body); err != nil {
+			if test.buf != nil {
+				body.Buf = test.buf
+			} else if err := test.body.Encode(&body); err != nil {
 				t.Fatal(err)
 			}
 			req := &Request{Buf: &bin.Buffer{Buf: body.Copy()}}
