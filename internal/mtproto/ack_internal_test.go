@@ -60,7 +60,7 @@ func ackTestFrame(t *testing.T, key tdcrypto.AuthKey, msgID int64, body bin.Enco
 func readAheadTestFrame(c *Conn, frame []byte) peerFrameResult {
 	return peerFrameResult{
 		frame:        &bin.Buffer{Buf: frame},
-		ackAdmission: c.classifyReadAheadAcks(frame, c.ackBinding.Load()),
+		ackAdmission: c.classifyReadAheadAcks(frame, c.ackBinding.Load(), true),
 	}
 }
 
@@ -414,6 +414,16 @@ func TestRefusedWrappedAuthorizationRequestsDoNotHoldReadAheadAcks(t *testing.T)
 		{
 			name: "invokeWithReCaptcha auth.signIn",
 			body: &tg.InvokeWithReCaptchaRequest{Query: &tg.AuthSignInRequest{}},
+		},
+		{
+			name: "disabled invokeWithReCaptcha auth.checkPassword",
+			body: &tg.InvokeWithReCaptchaRequest{Query: &tg.AuthCheckPasswordRequest{
+				Password: &tg.InputCheckPasswordSRP{},
+			}},
+		},
+		{
+			name: "disabled invokeWithReCaptcha auth.signUp",
+			body: &tg.InvokeWithReCaptchaRequest{Query: &tg.AuthSignUpRequest{}},
 		},
 		{
 			name: "invokeAfterMsg invokeWithLayer auth.logOut",

@@ -37,6 +37,10 @@ type peerFrameReader struct {
 	enabled      bool
 }
 
+func (r *peerFrameReader) allowReCaptcha() bool {
+	return r.server == nil || r.server.allowReCaptcha
+}
+
 func (r *peerFrameReader) start() {
 	if r.done != nil {
 		return
@@ -82,7 +86,7 @@ func (r *peerFrameReader) run() {
 				receivedAt := time.Now()
 				var ackAdmission *readAheadAckAdmission
 				if err == nil && readAhead {
-					ackAdmission = r.conn.classifyReadAheadAcks(frame.Buf, r.conn.ackBinding.Load())
+					ackAdmission = r.conn.classifyReadAheadAcks(frame.Buf, r.conn.ackBinding.Load(), r.allowReCaptcha())
 					if ackAdmission.authBinding && ackAdmission.binding != nil {
 						// Only a definite miss can reject a bind early and unblock
 						// later receipts. A hit never authorizes dispatch.
@@ -161,7 +165,7 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 				hold = true
 				break
 			}
-			a = r.conn.classifyReadAheadAcks(frame.frame.Buf, binding)
+			a = r.conn.classifyReadAheadAcks(frame.frame.Buf, binding, r.allowReCaptcha())
 			frame.ackAdmission = a
 		}
 		if a.authBinding {

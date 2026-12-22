@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/exchange"
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 )
@@ -170,5 +171,63 @@ func TestRequestBindsAuthorizationSkipsRefusedWrapperQueries(t *testing.T) {
 	})
 	if !requestBindsAuthorization(&bin.Buffer{Buf: body}, authorizationID, 0) {
 		t.Fatal("dispatchable invokeAfterMsg auth.logOut was not classified as binding")
+	}
+}
+
+func TestRequestBindsAuthorizationUsesReCaptchaPolicy(t *testing.T) {
+	const authorizationID = int64(1234)
+	for _, test := range []struct {
+		name string
+		body bin.Encoder
+	}{
+		{
+			name: "auth.checkPassword",
+			body: &tg.InvokeWithReCaptchaRequest{Query: &tg.AuthCheckPasswordRequest{
+				Password: &tg.InputCheckPasswordSRP{},
+			}},
+		},
+		{
+			name: "auth.signUp",
+			body: &tg.InvokeWithReCaptchaRequest{Query: &tg.AuthSignUpRequest{}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := encodeDispatchTestBody(t, test.body)
+			buffer := &bin.Buffer{Buf: body}
+			if requestBindsAuthorizationWithPolicy(buffer, authorizationID, 0, false) {
+				t.Fatal("disabled invokeWithReCaptcha wrapper was classified as an authorization change")
+			}
+			if !requestBindsAuthorizationWithPolicy(buffer, authorizationID, 0, true) {
+				t.Fatal("enabled invokeWithReCaptcha wrapper was not classified as an authorization change")
+			}
+		})
+	}
+}
+
+func TestServerCapturesReCaptchaPolicyThroughHandlerDecorators(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		wrap func(Handler) Handler
+		want bool
+	}{
+		{
+			name: "disabled",
+			wrap: func(next Handler) Handler { return UnpackInvokeWithAfterMsg(next, nil) },
+		},
+		{
+			name: "enabled",
+			wrap: func(next Handler) Handler { return UnpackInvokeWithAfterMsgAndReCaptcha(next, nil) },
+			want: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			handler := test.wrap(HandlerFunc(func(*Conn, *Request) error { return nil }))
+			handler = ConcurrentRPCs(handler, tg.HelpGetConfigRequestTypeID)
+			handler = ConcurrentRPCBarriers(handler, tg.AuthLogOutRequestTypeID)
+			server := New(exchange.PrivateKey{}, 2, nil, handler, nil)
+			if server.allowReCaptcha != test.want {
+				t.Fatalf("server allowReCaptcha = %t, want %t", server.allowReCaptcha, test.want)
+			}
+		})
 	}
 }

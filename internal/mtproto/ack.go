@@ -340,7 +340,7 @@ func (c *Conn) admitAckBinding(s *Server) bool {
 
 // Only the reader can release these receipts, in socket order. Keep the
 // binding even for non-content frames: they can switch sessions too.
-func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding) *readAheadAckAdmission {
+func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding, allowReCaptcha bool) *readAheadAckAdmission {
 	if binding == nil {
 		return &readAheadAckAdmission{authBinding: true}
 	}
@@ -358,7 +358,7 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding)
 	if err != nil {
 		return admission
 	}
-	if requestBindsAuthorization(body, binding.authorizationID, 0) {
+	if requestBindsAuthorizationWithPolicy(body, binding.authorizationID, 0, allowReCaptcha) {
 		admission.authBinding = true
 		return admission
 	}

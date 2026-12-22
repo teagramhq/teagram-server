@@ -187,6 +187,18 @@ type Handler interface {
 	OnMessage(c *Conn, req *Request) error
 }
 
+// InvokeWithReCaptchaPolicy reports whether the active handler accepts the
+// invokeWithReCaptcha envelope. Handler decorators that forward dispatch must
+// forward this policy too so ACK classification matches the final dispatcher.
+type InvokeWithReCaptchaPolicy interface {
+	AllowsInvokeWithReCaptcha() bool
+}
+
+func handlerAllowsInvokeWithReCaptcha(handler Handler) bool {
+	policy, ok := handler.(InvokeWithReCaptchaPolicy)
+	return !ok || policy.AllowsInvokeWithReCaptcha()
+}
+
 var _ Handler = HandlerFunc(nil)
 
 // HandlerFunc adapts a function to the Handler interface.
@@ -217,6 +229,10 @@ type concurrentRPCHandler struct {
 
 func (h *concurrentRPCHandler) OnMessage(c *Conn, req *Request) error {
 	return h.next.OnMessage(c, req)
+}
+
+func (h *concurrentRPCHandler) AllowsInvokeWithReCaptcha() bool {
+	return handlerAllowsInvokeWithReCaptcha(h.next)
 }
 
 func (h *concurrentRPCHandler) CanRunConcurrently(typeID uint32) bool {
@@ -251,6 +267,10 @@ type concurrentRPCBarrierHandler struct {
 
 func (h *concurrentRPCBarrierHandler) OnMessage(c *Conn, req *Request) error {
 	return h.next.OnMessage(c, req)
+}
+
+func (h *concurrentRPCBarrierHandler) AllowsInvokeWithReCaptcha() bool {
+	return handlerAllowsInvokeWithReCaptcha(h.next)
 }
 
 func (h *concurrentRPCBarrierHandler) CanRunConcurrently(typeID uint32) bool {
@@ -379,6 +399,10 @@ func requestBodyHasDeclaredLayer(req *Request) bool {
 }
 
 func requestBindsAuthorization(body *bin.Buffer, authorizationID int64, depth int) bool {
+	return requestBindsAuthorizationWithPolicy(body, authorizationID, depth, true)
+}
+
+func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64, depth int, allowReCaptcha bool) bool {
 	if body == nil {
 		return false
 	}
@@ -398,21 +422,21 @@ func requestBindsAuthorization(body *bin.Buffer, authorizationID int64, depth in
 		if err := packed.Decode(b); err != nil {
 			return false
 		}
-		return requestBindsAuthorization(&bin.Buffer{Buf: packed.Data}, authorizationID, depth+1)
+		return requestBindsAuthorizationWithPolicy(&bin.Buffer{Buf: packed.Data}, authorizationID, depth+1, allowReCaptcha)
 	case proto.MessageContainerTypeID:
 		var container proto.MessageContainer
 		if err := container.Decode(b); err != nil {
 			return false
 		}
 		for _, message := range container.Messages {
-			if requestBindsAuthorization(&bin.Buffer{Buf: message.Body}, authorizationID, depth+1) {
+			if requestBindsAuthorizationWithPolicy(&bin.Buffer{Buf: message.Body}, authorizationID, depth+1, allowReCaptcha) {
 				return true
 			}
 		}
 		return false
 	default:
 		var alwaysRefused bool
-		id, alwaysRefused, err = enclosedInvokeMethodID(b, id)
+		id, alwaysRefused, err = enclosedInvokeMethodID(b, id, allowReCaptcha)
 		if err != nil || alwaysRefused {
 			return false
 		}
@@ -466,7 +490,7 @@ func requestIsSelfRevocation(req *Request) bool {
 	if err != nil {
 		return false
 	}
-	id, _, err = enclosedInvokeMethodID(b, id)
+	id, _, err = enclosedInvokeMethodID(b, id, true)
 	if err != nil || (req.rpcTypeIDSet && req.rpcTypeID != id) {
 		return false
 	}
@@ -817,6 +841,10 @@ func (h *invokeAfterMsgHandler) OnMessage(c *Conn, req *Request) error {
 	return h.onMessage(c, req)
 }
 
+func (h *invokeAfterMsgHandler) AllowsInvokeWithReCaptcha() bool {
+	return h.allowReCaptcha
+}
+
 func unpackInvokeWithAfterMsg(next Handler, onRefusal func(*Conn, *Request, uint32, InvokeAfterMsgRefusal, UnimplementedVerdict) error, allowReCaptcha bool) Handler {
 	return &invokeAfterMsgHandler{next: next, onRefusal: onRefusal, allowReCaptcha: allowReCaptcha}
 }
@@ -855,7 +883,7 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 	refuseUnsupported := func(innerID uint32) error {
 		if isInvokeWrapper(innerID) {
 			var err error
-			innerID, _, err = enclosedInvokeMethodID(req.BodyBuffer(), innerID)
+			innerID, _, err = enclosedInvokeMethodID(req.BodyBuffer(), innerID, allowReCaptcha)
 			if err != nil {
 				return err
 			}
@@ -987,7 +1015,7 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 // them, returning the leaf constructor for refusal accounting. In particular,
 // a nested folder mutation must still spend its attempt budget and repair only
 // its requester even though the wrapper form itself is unsupported.
-func enclosedInvokeMethodID(b *bin.Buffer, id uint32) (uint32, bool, error) {
+func enclosedInvokeMethodID(b *bin.Buffer, id uint32, allowReCaptcha bool) (uint32, bool, error) {
 	obj := &peekIDObject{}
 	alwaysRefused := false
 	for isInvokeWrapper(id) {
@@ -1028,7 +1056,7 @@ func enclosedInvokeMethodID(b *bin.Buffer, id uint32) (uint32, bool, error) {
 		case tg.InvokeAfterMsgRequestTypeID:
 			alwaysRefused = alwaysRefused || isInvokeWrapper(id)
 		case tg.InvokeWithReCaptchaRequestTypeID:
-			alwaysRefused = alwaysRefused || (id != tg.AuthSendCodeRequestTypeID && id != tg.AuthCheckPasswordRequestTypeID && id != tg.AuthSignUpRequestTypeID)
+			alwaysRefused = alwaysRefused || !allowReCaptcha || (id != tg.AuthSendCodeRequestTypeID && id != tg.AuthCheckPasswordRequestTypeID && id != tg.AuthSignUpRequestTypeID)
 		}
 	}
 	return id, alwaysRefused, nil

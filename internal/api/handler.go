@@ -272,6 +272,11 @@ func (h *authenticatedActivityHandler) MustWaitForConcurrentRPC(typeID uint32) b
 	return ok && classifier.MustWaitForConcurrentRPC(typeID)
 }
 
+func (h *authenticatedActivityHandler) AllowsInvokeWithReCaptcha() bool {
+	policy, ok := h.next.(mtproto.InvokeWithReCaptchaPolicy)
+	return !ok || policy.AllowsInvokeWithReCaptcha()
+}
+
 // selfRevocation reports whether keyID is the key the request arrived on, which
 // is what decides when the eviction may be published.
 //
