@@ -795,11 +795,8 @@ func TestDeletedCreatorChannelAttachment(t *testing.T) {
 	}
 	check := func(viewer int64, want error) {
 		t.Helper()
-		// FileForDownload is pending on SQLite. Both thumbnail reads run on both databases.
-		if !store.StoreIsSQLiteForTest(s) {
-			if _, err := s.FileForDownload(ctx, photo.ID, photo.AccessHash, viewer); !errors.Is(err, want) {
-				t.Errorf("viewer %d attachment = %v, want %v", viewer, err, want)
-			}
+		if _, err := s.FileForDownload(ctx, photo.ID, photo.AccessHash, viewer); !errors.Is(err, want) {
+			t.Errorf("viewer %d attachment = %v, want %v", viewer, err, want)
 		}
 		if _, err := s.PhotoDerivativeForDownload(ctx, photo.ID, photo.AccessHash, viewer); !errors.Is(err, want) {
 			t.Errorf("viewer %d preview = %v, want %v", viewer, err, want)

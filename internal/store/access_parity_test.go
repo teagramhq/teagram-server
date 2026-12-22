@@ -158,6 +158,27 @@ func TestEntitledUserIDsChannelBansAndOrder(t *testing.T) {
 	}
 }
 
+func TestEntitledUserIDsDeletedChannelCreator(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := open(t)
+	creator := mustUser(t, s, "+15551100211")
+	member := mustUser(t, s, "+15551100212")
+	if _, _, err := store.SeedChannelWithMember(ctx, s, creator.ID, member.ID); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want ...int64) {
+		t.Helper()
+		got, err := s.EntitledUserIDs(ctx, creator.ID, []int64{member.ID})
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("entitled = %v, want %v: %v", got, want, err)
+		}
+	}
+	check(member.ID)
+	tombstoneUser(t, s, creator.ID)
+	check()
+}
+
 func TestLogoutReturnsPreviousOwnerOnlyOnce(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

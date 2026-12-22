@@ -27,6 +27,7 @@ WITH candidate_ids AS MATERIALIZED (
     SELECT m.user_id
     FROM channel_participants v
     JOIN channel_participants m ON v.channel_id = m.channel_id
+    JOIN users AS live_viewer ON live_viewer.id = v.user_id AND live_viewer.deleted_at IS NULL
     WHERE v.user_id = sqlc.arg(viewer_id)
       AND m.user_id IN (SELECT id FROM candidate_ids)
       AND (v.banned_until IS NULL OR v.banned_until <= sqlite_now_unix_micros())

@@ -557,6 +557,7 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                   SELECT 1 FROM channel_messages cm
                   JOIN channel_participants cp
                     ON cp.channel_id = cm.channel_id AND cp.user_id = ?3
+                  JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
                   WHERE cm.sticker_document_id = f.id
                     AND cm.deleted = 0
                     AND cm.local_id > cp.available_min_id
@@ -595,6 +596,7 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                       OR EXISTS (
                           SELECT 1
                           FROM channel_participants cp
+                          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
                           CROSS JOIN _sqlite_custom_emoji_message_references ref
                               INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
                             ON ref.scope_id = cp.channel_id AND ref.entity_type = 18 AND ref.file_id = f.id
@@ -613,6 +615,7 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                       OR EXISTS (
                           SELECT 1
                           FROM channel_participants cp
+                          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
                           CROSS JOIN _sqlite_poll_copy_emoji_document_ids ref
                               INDEXED BY _sqlite_poll_copy_emoji_document_ids_lookup_idx
                             ON ref.copy_kind = 3 AND ref.scope_id = cp.channel_id AND ref.file_id = CAST(f.id AS TEXT)
@@ -647,6 +650,7 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                   SELECT 1 FROM channel_messages cm
                   JOIN channel_participants cp
                     ON cp.channel_id = cm.channel_id AND cp.user_id = ?3
+                  JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
                   WHERE cm.file_id = f.id
                     AND cm.deleted = 0
                     AND cm.local_id > cp.available_min_id

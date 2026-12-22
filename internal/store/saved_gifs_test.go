@@ -384,10 +384,7 @@ func TestDeletedCreatorChannelGIF(t *testing.T) {
 	if err := s.SaveGIF(ctx, member.ID, file.ID, file.AccessHash); err != nil {
 		t.Errorf("save by live member = %v", err)
 	}
-	// SavedGIFs is pending on SQLite.
-	if !store.StoreIsSQLiteForTest(s) {
-		if got, err := s.SavedGIFs(ctx, creator.ID); err != nil || len(got) != 0 {
-			t.Errorf("deleted creator saved GIFs = %v, %v", got, err)
-		}
+	if got, err := s.SavedGIFs(ctx, creator.ID); err != nil || len(got) != 0 {
+		t.Errorf("deleted creator saved GIFs = %v, %v", got, err)
 	}
 }
