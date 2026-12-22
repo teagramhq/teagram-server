@@ -1061,9 +1061,17 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 	if err != nil {
 		return nil, err
 	}
-	member, err := h.requireChannelMember(r.Ctx, channelID, r.UserID)
+	members, currentPts, err := h.store.ChannelDeliverySnapshotForUsers(r.Ctx, channelID, []int64{r.UserID})
 	if err != nil {
-		return nil, err
+		h.log.Error("channel difference snapshot", "channel_id", channelID, "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
+	if len(members) != 1 || members[0].UserID != r.UserID || members[0].Banned(time.Now()) {
+		return nil, errPeerIDInvalid
+	}
+	member := members[0]
+	if h.channelDifferenceAfterSnapshotHook != nil {
+		h.channelDifferenceAfterSnapshotHook()
 	}
 
 	// Clamp pts to join_pts (G5 cost control). A client-supplied pts below the
@@ -1076,13 +1084,6 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 
 	// Clamp req.Limit into [1, maxDiffEvents].
 	limit := max(1, min(req.Limit, maxDiffEvents))
-
-	// Read state first to clamp ahead-of-server.
-	currentPts, err := h.store.ChannelState(r.Ctx, channelID)
-	if err != nil {
-		h.log.Error("channel difference state", "channel_id", channelID, "err", err)
-		return nil, errInternal
-	}
 
 	// Client pts above server's current pts: clamp to empty (same as
 	// handleGetDifference for the per-account stream).

@@ -65,6 +65,9 @@ type handlers struct {
 	// buildUpdateBatchAfterEventsHook is a test-only pause after a batch's events
 	// are rendered and before its basic chats are rendered.
 	buildUpdateBatchAfterEventsHook func()
+	// channelDifferenceAfterSnapshotHook pauses after the difference request's
+	// membership and event ceiling are read together.
+	channelDifferenceAfterSnapshotHook func()
 	// createChatBeforeAnnouncementHook is a test-only pause after the initial
 	// roster read and before the create announcement locks the chat.
 	createChatBeforeAnnouncementHook func(context.Context, int64)

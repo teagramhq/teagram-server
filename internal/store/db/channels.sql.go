@@ -255,8 +255,8 @@ type ChannelDeliverySnapshotForUsersRow struct {
 
 // ChannelDeliverySnapshotForUsers keeps the membership and event ceiling in
 // one statement snapshot while restricting work to accounts connected here.
-// Membership remains the authorization source; the user IDs only bound the
-// candidate set to connections that can receive a live push on this replica.
+// Membership and live account state are authorization sources; the user IDs
+// bound work to accounts that can receive a live push on this replica.
 func (q *Queries) ChannelDeliverySnapshotForUsers(ctx context.Context, arg ChannelDeliverySnapshotForUsersParams) ([]ChannelDeliverySnapshotForUsersRow, error) {
 	rows, err := q.db.Query(ctx, channelDeliverySnapshotForUsers, arg.ChannelID, arg.UserIds)
 	if err != nil {
