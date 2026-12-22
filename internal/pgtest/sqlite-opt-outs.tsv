@@ -373,7 +373,6 @@ TestMaintainedDialogCount	uses PostgreSQL raw query pools and unread aggregation
 TestMaintainedDialogCountBatchWritesDuringInitialization	uses PostgreSQL raw query pools and unread aggregation
 TestMaintainedDialogUnreadTotal	uses PostgreSQL raw query pools and unread aggregation
 TestMarkDialogUnreadTimestampFollowsOwnerLockWait	uses PostgreSQL advisory locks and raw SQL
-TestMaxContactsPerUserOptionBoundsAdmission	uses PostgreSQL query tracing, channel savepoints, or SQLite PENDING privacy queries
 TestMaxPtsGap_Empty	uses StorePool raw SQL for metrics state
 TestMaxPtsGap_NoLiveAccounts	uses StorePool raw SQL to corrupt or inspect metrics state
 TestMaxPtsGap_UsesLiveAccounts	uses StorePool raw SQL to seed account metrics state

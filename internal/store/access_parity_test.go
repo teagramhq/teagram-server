@@ -253,7 +253,21 @@ func TestFileForDownloadRechecksCustomEmojiSource(t *testing.T) {
 		check(owner, pgx.ErrNoRows)
 		check(viewer, pgx.ErrNoRows)
 	}
+	formattedEntities := fmt.Sprintf(
+		`{ "entities" : [ { "argument" : %d, "length" : 1, "offset" : 0, "type" : 18 } ], "version" : 1 }`,
+		file.ID,
+	)
+	exec(`UPDATE polls SET description_entities = $1 WHERE id = 91`, formattedEntities)
+	check(owner, pgx.ErrNoRows)
+	check(viewer, pgx.ErrNoRows)
+
 	exec(`UPDATE polls SET description_entities = $1 WHERE id = 91`, `{"version":1,"entities":[]}`)
+	copyIDs := []string{strconv.FormatInt(file.ID, 10)}
+	exec(`UPDATE poll_message_copies SET custom_emoji_document_ids = $1 WHERE poll_id = 91`, copyIDs)
+	exec(`UPDATE channel_poll_messages SET custom_emoji_document_ids = $1 WHERE poll_id = 91`, copyIDs)
+	check(owner, nil)
+	check(viewer, nil)
+
 	exec(`UPDATE polls SET description_entities = $1 WHERE id = 91`, entities)
 	check(owner, nil)
 	check(viewer, nil)

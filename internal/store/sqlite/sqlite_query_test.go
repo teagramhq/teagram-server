@@ -236,6 +236,7 @@ func TestFileForDownloadBoundsEmojiLookupsByScopeAndFile(t *testing.T) {
 		}
 	}()
 	var lookups []string
+	var copyLookups []string
 	for rows.Next() {
 		var id, parent, unused int
 		var detail string
@@ -248,12 +249,21 @@ func TestFileForDownloadBoundsEmojiLookupsByScopeAndFile(t *testing.T) {
 				t.Errorf("unbounded emoji reference lookup: %s", detail)
 			}
 		}
+		if strings.Contains(detail, "_sqlite_poll_copy_emoji_document_ids_lookup_idx") {
+			copyLookups = append(copyLookups, detail)
+			if !strings.Contains(detail, "copy_kind=? AND scope_id=? AND file_id=?") {
+				t.Errorf("unbounded stored poll-copy ID lookup: %s", detail)
+			}
+		}
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
 	if len(lookups) < 2 {
 		t.Fatalf("expected private and channel reference lookups, got %v", lookups)
+	}
+	if len(copyLookups) < 2 {
+		t.Fatalf("expected private and channel stored poll-copy ID lookups, got %v", copyLookups)
 	}
 }
 

@@ -53,4 +53,33 @@ func TestPollCopyEmojiUpgradePreservesLegacyIDs(t *testing.T) {
 			}
 		}
 	}
+	for _, tc := range []struct {
+		kind  int
+		scope int
+	}{
+		{kind: 2, scope: 1},
+		{kind: 3, scope: 9},
+	} {
+		var ids []string
+		rows, err := db.QueryContext(ctx, `SELECT file_id FROM _sqlite_poll_copy_emoji_document_ids WHERE copy_kind = ? AND scope_id = ? AND local_id = 3`, tc.kind, tc.scope)
+		if err != nil {
+			t.Fatalf("read indexed legacy poll copy IDs: %v", err)
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				if closeErr := rows.Close(); closeErr != nil {
+					t.Errorf("close indexed legacy poll copy IDs: %v", closeErr)
+				}
+				t.Fatalf("scan indexed legacy poll copy ID: %v", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close indexed legacy poll copy IDs: %v", err)
+		}
+		if len(ids) != 1 || ids[0] != "7" {
+			t.Errorf("indexed copy IDs for kind %d scope %d = %v, want [7]", tc.kind, tc.scope, ids)
+		}
+	}
 }
