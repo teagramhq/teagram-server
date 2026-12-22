@@ -324,6 +324,159 @@ func TestFrameAfterSelfRevocationAnswerIsNotQueued(t *testing.T) {
 	}
 }
 
+func TestFrameBetweenLogoutAnswersUsesFirstBoundary(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name         string
+		resendSameID bool
+	}{
+		{name: "same message ID", resendSameID: true},
+		{name: "new message ID"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				store := &logoutReadAheadAckStore{key: key}
+				store.user.Store(7)
+				const logoutID int64 = 1 << 32
+				secondLogoutID := logoutID + 4
+				containerID := logoutID + 8
+				resendID := containerID + 4
+				var resend bin.Encoder = &tg.HelpGetConfigRequest{}
+				if tt.resendSameID {
+					resendID = logoutID
+					resend = &tg.AuthLogOutRequest{}
+				}
+				firstBody := encodeDispatchTestBody(t, &tg.AuthLogOutRequest{})
+				secondBody := encodeDispatchTestBody(t, &tg.AuthLogOutRequest{})
+				container := &proto.MessageContainer{Messages: []proto.Message{
+					{ID: logoutID, SeqNo: 1, Bytes: len(firstBody), Body: firstBody},
+					{ID: secondLogoutID, SeqNo: 3, Bytes: len(secondBody), Body: secondBody},
+				}}
+				frames := &afterAnswerFrameConn{
+					heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
+						ackTestFrame(t, key, containerID, container),
+						ackTestFrame(t, key, resendID, resend),
+					),
+					answerWritten:   make(chan struct{}),
+					secondFrameRead: make(chan struct{}),
+				}
+				releaseFirst := make(chan struct{})
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+				t.Cleanup(func() {
+					release()
+					frames.markAnswerWritten()
+					frames.releaseEOF()
+				})
+
+				var firstCalls, secondCalls, laterCalls atomic.Int32
+				var laterUser atomic.Int64
+				dispatcher := NewDispatcher()
+				dispatcher.HandleFunc(tg.AuthLogOutRequestTypeID, func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case logoutID:
+						firstCalls.Add(1)
+						store.user.Store(0)
+						err := c.SendResult(req, &tg.BoolTrue{})
+						frames.markAnswerWritten()
+						<-releaseFirst
+						return err
+					case secondLogoutID:
+						secondCalls.Add(1)
+						return c.SendResult(req, &tg.BoolTrue{})
+					default:
+						return c.SendErr(req, tgerr.New(400, "UNEXPECTED_LOGOUT_ID"))
+					}
+				})
+				dispatcher.Fallback(HandlerFunc(func(c *Conn, req *Request) error {
+					laterCalls.Add(1)
+					laterUser.Store(req.UserID)
+					return c.SendErr(req, tgerr.New(401, "AUTH_KEY_UNREGISTERED"))
+				}))
+				server := New(exchange.PrivateKey{}, 2, store, UnpackInvoke(dispatcher), nil)
+				ctx := t.Context()
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConnModeWithDiagnostics(
+						ctx, ctx, frames, netip.Addr{}, nil, nil, true, server.handler, nil,
+					)
+				}()
+
+				synctest.Wait()
+				select {
+				case <-frames.secondFrameRead:
+				case <-time.After(5 * time.Second):
+					t.Fatal("resend was not read between the logout answers")
+				}
+				if firstCalls.Load() != 1 || secondCalls.Load() != 0 {
+					t.Fatalf("before releasing first logout: handler calls = %d/%d, want 1/0", firstCalls.Load(), secondCalls.Load())
+				}
+				// Keep the read timestamp strictly between the two logout answers.
+				time.Sleep(time.Nanosecond)
+				release()
+				synctest.Wait()
+
+				if frames.closed.Load() {
+					t.Fatal("socket closed for a frame received between the logout answers")
+				}
+				if server.Registry().TotalConns() != 0 {
+					t.Fatalf("registered sockets = %d, want the logged-out socket unregistered", server.Registry().TotalConns())
+				}
+				if firstCalls.Load() != 1 || secondCalls.Load() != 1 {
+					t.Fatalf("logout handler calls = %d/%d, want 1/1", firstCalls.Load(), secondCalls.Load())
+				}
+
+				bodies := frames.sentBodies(t, key)
+				var resendResults, secondLogoutResults []proto.Result
+				for _, body := range bodies {
+					var result proto.Result
+					if err := result.Decode(&bin.Buffer{Buf: body}); err != nil {
+						continue
+					}
+					switch result.RequestMessageID {
+					case resendID:
+						resendResults = append(resendResults, result)
+					case secondLogoutID:
+						secondLogoutResults = append(secondLogoutResults, result)
+					}
+				}
+				if len(secondLogoutResults) != 1 {
+					t.Fatalf("second no-op logout got %d results, want one", len(secondLogoutResults))
+				}
+				if tt.resendSameID {
+					if laterCalls.Load() != 0 {
+						t.Fatalf("same-ID resend ran the fallback %d times, want 0", laterCalls.Load())
+					}
+					if len(resendResults) != 2 {
+						t.Fatalf("same-ID resend got %d stored results, want 2", len(resendResults))
+					}
+				} else {
+					if laterCalls.Load() != 1 || laterUser.Load() != 0 {
+						t.Fatalf("new-ID handler calls/user = %d/%d, want 1/0", laterCalls.Load(), laterUser.Load())
+					}
+					if len(resendResults) != 1 {
+						t.Fatalf("new-ID request got %d results, want one", len(resendResults))
+					}
+					var answer mt.RPCError
+					if err := answer.Decode(&bin.Buffer{Buf: resendResults[0].Result}); err != nil {
+						t.Fatalf("decode unregistered-key result: %v", err)
+					}
+					if answer.ErrorCode != 401 || answer.ErrorMessage != "AUTH_KEY_UNREGISTERED" {
+						t.Fatalf("new-ID result = (%d, %q), want (401, AUTH_KEY_UNREGISTERED)", answer.ErrorCode, answer.ErrorMessage)
+					}
+				}
+
+				frames.releaseEOF()
+				if err := <-served; !errors.Is(err, io.EOF) {
+					t.Fatalf("ServeConn = %v, want io.EOF after releasing the scripted connection", err)
+				}
+			})
+		})
+	}
+}
+
 func TestFrameAfterSelfRevocationIgnoresLaterConcurrentResult(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {

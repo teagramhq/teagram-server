@@ -378,7 +378,7 @@ func requestBodyHasDeclaredLayer(req *Request) bool {
 	return bodyHasDeclaredLayer(req.gzipBody, 1)
 }
 
-func requestBindsAuthorization(body *bin.Buffer, depth int) bool {
+func requestBindsAuthorization(body *bin.Buffer, authorizationID int64, depth int) bool {
 	if body == nil || depth >= 4 {
 		return false
 	}
@@ -393,14 +393,14 @@ func requestBindsAuthorization(body *bin.Buffer, depth int) bool {
 		if err := packed.Decode(b); err != nil {
 			return false
 		}
-		return requestBindsAuthorization(&bin.Buffer{Buf: packed.Data}, depth+1)
+		return requestBindsAuthorization(&bin.Buffer{Buf: packed.Data}, authorizationID, depth+1)
 	case proto.MessageContainerTypeID:
 		var container proto.MessageContainer
 		if err := container.Decode(b); err != nil {
 			return false
 		}
 		for _, message := range container.Messages {
-			if requestBindsAuthorization(&bin.Buffer{Buf: message.Body}, depth+1) {
+			if requestBindsAuthorization(&bin.Buffer{Buf: message.Body}, authorizationID, depth+1) {
 				return true
 			}
 		}
@@ -415,9 +415,14 @@ func requestBindsAuthorization(body *bin.Buffer, depth int) bool {
 			tg.AuthCheckPasswordRequestTypeID,
 			tg.AuthLogOutRequestTypeID,
 			tg.AuthSignInRequestTypeID,
-			tg.AuthSignUpRequestTypeID,
-			tg.AccountResetAuthorizationRequestTypeID:
+			tg.AuthSignUpRequestTypeID:
 			return true
+		case tg.AccountResetAuthorizationRequestTypeID:
+			var reset tg.AccountResetAuthorizationRequest
+			if err := reset.Decode(b); err != nil {
+				return true
+			}
+			return reset.Hash == authorizationID
 		default:
 			return false
 		}

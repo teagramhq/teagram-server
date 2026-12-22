@@ -57,21 +57,42 @@ func TestRequestBodyHasDeclaredLayerThroughGZIPContainers(t *testing.T) {
 }
 
 func TestRequestBindsAuthorizationTransitions(t *testing.T) {
+	const authorizationID = int64(1234)
 	tests := []struct {
 		name string
 		body bin.Encoder
 	}{
 		{name: "auth.signIn", body: &tg.AuthSignInRequest{}},
 		{name: "auth.logOut", body: &tg.AuthLogOutRequest{}},
-		{name: "account.resetAuthorization", body: &tg.AccountResetAuthorizationRequest{}},
+		{name: "account.resetAuthorization", body: &tg.AccountResetAuthorizationRequest{Hash: authorizationID}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			body := encodeDispatchTestBody(t, test.body)
-			if !requestBindsAuthorization(&bin.Buffer{Buf: body}, 0) {
+			if !requestBindsAuthorization(&bin.Buffer{Buf: body}, authorizationID, 0) {
 				t.Fatal("authorization transition was not classified as binding")
 			}
 		})
+	}
+
+	otherReset := encodeDispatchTestBody(t, &tg.AccountResetAuthorizationRequest{Hash: authorizationID + 1})
+	if requestBindsAuthorization(&bin.Buffer{Buf: otherReset}, authorizationID, 0) {
+		t.Fatal("reset targeting another authorization was classified as binding")
+	}
+	for _, test := range []struct {
+		name string
+		hash int64
+		want bool
+	}{
+		{name: "wrapped current authorization", hash: authorizationID, want: true},
+		{name: "wrapped other authorization", hash: authorizationID + 1},
+	} {
+		wrappedReset := encodeDispatchTestBody(t, &tg.InvokeWithLayerRequest{
+			Layer: 228, Query: &tg.AccountResetAuthorizationRequest{Hash: test.hash},
+		})
+		if got := requestBindsAuthorization(&bin.Buffer{Buf: wrappedReset}, authorizationID, 0); got != test.want {
+			t.Errorf("%s classified as binding = %t, want %t", test.name, got, test.want)
+		}
 	}
 
 	logout := encodeDispatchTestBody(t, &tg.InvokeWithLayerRequest{
@@ -79,7 +100,7 @@ func TestRequestBindsAuthorizationTransitions(t *testing.T) {
 	})
 	container := encodeDispatchTestBody(t, dispatchTestContainer(t, logout))
 	wrapped := encodeDispatchTestBody(t, &proto.GZIP{Data: container})
-	if !requestBindsAuthorization(&bin.Buffer{Buf: wrapped}, 0) {
+	if !requestBindsAuthorization(&bin.Buffer{Buf: wrapped}, authorizationID, 0) {
 		t.Fatal("GZIP-wrapped container logout was not classified as binding")
 	}
 }

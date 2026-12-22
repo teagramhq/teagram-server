@@ -378,7 +378,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		return markRequestFailureCause(requestFailureSessionCreated, completeErr)
 	}
 	if c.onFrameAdmitted != nil {
-		c.onFrameAdmitted(requestBindsAuthorization(req.Buf, 0))
+		c.onFrameAdmitted(requestBindsAuthorization(req.Buf, c.AuthKeyID(), 0))
 	}
 	if handler == nil {
 		handler = s.handler

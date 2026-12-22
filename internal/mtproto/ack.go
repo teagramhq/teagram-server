@@ -358,7 +358,7 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding)
 	if err != nil {
 		return admission
 	}
-	if requestBindsAuthorization(body, 0) {
+	if requestBindsAuthorization(body, binding.authorizationID, 0) {
 		admission.authBinding = true
 		return admission
 	}

@@ -1995,11 +1995,10 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				req.rpcResult = RPCResultTransportFailure
 				return
 			}
-			// The serve loop uses the logout answer boundary to tell queued frames
-			// from resends that arrive after self-revocation. Concurrent RPCs share
-			// the connection, but their results do not define this boundary.
+			// Preserve the first self-revocation answer as the boundary for frames
+			// read in this outer message. A later no-op logout must not move it.
 			if requestIsSelfRevocation(req) {
-				c.lastSelfRevocationResultAt.Store(time.Now().UnixNano())
+				c.lastSelfRevocationResultAt.CompareAndSwap(0, time.Now().UnixNano())
 			}
 			if req.rpcResult == "" {
 				req.rpcResult = RPCResultSuccess
