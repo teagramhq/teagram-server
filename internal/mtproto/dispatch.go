@@ -406,8 +406,9 @@ func requestBindsAuthorization(body *bin.Buffer, authorizationID int64, depth in
 		}
 		return false
 	default:
-		id, err = enclosedInvokeMethodID(b, id)
-		if err != nil {
+		var alwaysRefused bool
+		id, alwaysRefused, err = enclosedInvokeMethodID(b, id)
+		if err != nil || alwaysRefused {
 			return false
 		}
 		switch id {
@@ -460,7 +461,7 @@ func requestIsSelfRevocation(req *Request) bool {
 	if err != nil {
 		return false
 	}
-	id, err = enclosedInvokeMethodID(b, id)
+	id, _, err = enclosedInvokeMethodID(b, id)
 	if err != nil || (req.rpcTypeIDSet && req.rpcTypeID != id) {
 		return false
 	}
@@ -849,7 +850,7 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 	refuseUnsupported := func(innerID uint32) error {
 		if isInvokeWrapper(innerID) {
 			var err error
-			innerID, err = enclosedInvokeMethodID(req.BodyBuffer(), innerID)
+			innerID, _, err = enclosedInvokeMethodID(req.BodyBuffer(), innerID)
 			if err != nil {
 				return err
 			}
@@ -981,9 +982,11 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 // them, returning the leaf constructor for refusal accounting. In particular,
 // a nested folder mutation must still spend its attempt budget and repair only
 // its requester even though the wrapper form itself is unsupported.
-func enclosedInvokeMethodID(b *bin.Buffer, id uint32) (uint32, error) {
+func enclosedInvokeMethodID(b *bin.Buffer, id uint32) (uint32, bool, error) {
 	obj := &peekIDObject{}
+	alwaysRefused := false
 	for isInvokeWrapper(id) {
+		alwaysRefused = alwaysRefused || invokeWrapperAlwaysRefused(id)
 		var r bin.Decoder
 		switch id {
 		case tg.InvokeAfterMsgRequestTypeID:
@@ -1009,14 +1012,28 @@ func enclosedInvokeMethodID(b *bin.Buffer, id uint32) (uint32, error) {
 		case tg.InvokeWithMessagesRangeRequestTypeID:
 			r = &tg.InvokeWithMessagesRangeRequest{Query: obj}
 		default:
-			return id, nil
+			return id, alwaysRefused, nil
 		}
 		if err := r.Decode(b); err != nil {
-			return 0, err
+			return 0, alwaysRefused, err
 		}
 		id = obj.TypeID
 	}
-	return id, nil
+	return id, alwaysRefused, nil
+}
+
+func invokeWrapperAlwaysRefused(id uint32) bool {
+	switch id {
+	case tg.InvokeAfterMsgsRequestTypeID,
+		tg.InvokeWithTakeoutRequestTypeID,
+		tg.InvokeWithGooglePlayIntegrityRequestTypeID,
+		tg.InvokeWithBusinessConnectionRequestTypeID,
+		tg.InvokeWithApnsSecretRequestTypeID,
+		tg.InvokeWithMessagesRangeRequestTypeID:
+		return true
+	default:
+		return false
+	}
 }
 
 func isInvokeWrapper(id uint32) bool {

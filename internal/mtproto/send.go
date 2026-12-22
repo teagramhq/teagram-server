@@ -1995,13 +1995,13 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				req.rpcResult = RPCResultTransportFailure
 				return
 			}
-			// Preserve the first self-revocation answer as the boundary for frames
-			// read in this outer message. A later no-op logout must not move it.
-			if requestIsSelfRevocation(req) {
-				c.lastSelfRevocationResultAt.CompareAndSwap(0, time.Now().UnixNano())
-			}
 			if req.rpcResult == "" {
 				req.rpcResult = RPCResultSuccess
+			}
+			// Preserve the first successful self-revocation answer as the boundary
+			// for frames read in this outer message. A later no-op logout must not move it.
+			if req.rpcResult == RPCResultSuccess && requestIsSelfRevocation(req) {
+				c.lastSelfRevocationResultAt.CompareAndSwap(0, time.Now().UnixNano())
 			}
 			c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, replay, source, layercompat.NeedsLegacyConstructors(layer, known))
 			c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)

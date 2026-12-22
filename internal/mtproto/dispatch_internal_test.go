@@ -103,4 +103,22 @@ func TestRequestBindsAuthorizationTransitions(t *testing.T) {
 	if !requestBindsAuthorization(&bin.Buffer{Buf: wrapped}, authorizationID, 0) {
 		t.Fatal("GZIP-wrapped container logout was not classified as binding")
 	}
+	for _, wrapper := range []struct {
+		name string
+		body bin.Encoder
+	}{
+		{name: "invokeAfterMsgs", body: &tg.InvokeAfterMsgsRequest{Query: &tg.AuthLogOutRequest{}}},
+		{name: "invokeWithTakeout", body: &tg.InvokeWithTakeoutRequest{Query: &tg.AuthLogOutRequest{}}},
+		{name: "invokeWithGooglePlayIntegrity", body: &tg.InvokeWithGooglePlayIntegrityRequest{Query: &tg.AuthLogOutRequest{}}},
+		{name: "invokeWithBusinessConnection", body: &tg.InvokeWithBusinessConnectionRequest{Query: &tg.AuthLogOutRequest{}}},
+		{name: "invokeWithApnsSecret", body: &tg.InvokeWithApnsSecretRequest{Query: &tg.AuthLogOutRequest{}}},
+		{name: "invokeWithMessagesRange", body: &tg.InvokeWithMessagesRangeRequest{Query: &tg.AuthLogOutRequest{}}},
+	} {
+		t.Run(wrapper.name, func(t *testing.T) {
+			body := encodeDispatchTestBody(t, wrapper.body)
+			if requestBindsAuthorization(&bin.Buffer{Buf: body}, authorizationID, 0) {
+				t.Fatal("always-refused wrapper was classified as an authorization change")
+			}
+		})
+	}
 }

@@ -329,9 +329,11 @@ func TestFrameBetweenLogoutAnswersUsesFirstBoundary(t *testing.T) {
 	for _, tt := range []struct {
 		name         string
 		resendSameID bool
+		firstFails   bool
 	}{
 		{name: "same message ID", resendSameID: true},
 		{name: "new message ID"},
+		{name: "new message ID after failed logout", firstFails: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -378,13 +380,19 @@ func TestFrameBetweenLogoutAnswersUsesFirstBoundary(t *testing.T) {
 					switch req.MsgID {
 					case logoutID:
 						firstCalls.Add(1)
-						store.user.Store(0)
-						err := c.SendResult(req, &tg.BoolTrue{})
+						var err error
+						if tt.firstFails {
+							err = c.SendErr(req, tgerr.New(400, "LOGOUT_FAILED"))
+						} else {
+							store.user.Store(0)
+							err = c.SendResult(req, &tg.BoolTrue{})
+						}
 						frames.markAnswerWritten()
 						<-releaseFirst
 						return err
 					case secondLogoutID:
 						secondCalls.Add(1)
+						store.user.Store(0)
 						return c.SendResult(req, &tg.BoolTrue{})
 					default:
 						return c.SendErr(req, tgerr.New(400, "UNEXPECTED_LOGOUT_ID"))
@@ -418,8 +426,8 @@ func TestFrameBetweenLogoutAnswersUsesFirstBoundary(t *testing.T) {
 				release()
 				synctest.Wait()
 
-				if frames.closed.Load() {
-					t.Fatal("socket closed for a frame received between the logout answers")
+				if got := frames.closed.Load(); got != tt.firstFails {
+					t.Fatalf("socket closed after the frame between logout answers = %t, want %t", got, tt.firstFails)
 				}
 				if server.Registry().TotalConns() != 0 {
 					t.Fatalf("registered sockets = %d, want the logged-out socket unregistered", server.Registry().TotalConns())
@@ -429,13 +437,19 @@ func TestFrameBetweenLogoutAnswersUsesFirstBoundary(t *testing.T) {
 				}
 
 				bodies := frames.sentBodies(t, key)
-				var resendResults, secondLogoutResults []proto.Result
+				var failedLogoutResults, resendResults, secondLogoutResults []proto.Result
 				for _, body := range bodies {
 					var result proto.Result
 					if err := result.Decode(&bin.Buffer{Buf: body}); err != nil {
 						continue
 					}
 					switch result.RequestMessageID {
+					case logoutID:
+						if tt.resendSameID {
+							resendResults = append(resendResults, result)
+						} else {
+							failedLogoutResults = append(failedLogoutResults, result)
+						}
 					case resendID:
 						resendResults = append(resendResults, result)
 					case secondLogoutID:
@@ -445,14 +459,32 @@ func TestFrameBetweenLogoutAnswersUsesFirstBoundary(t *testing.T) {
 				if len(secondLogoutResults) != 1 {
 					t.Fatalf("second no-op logout got %d results, want one", len(secondLogoutResults))
 				}
-				if tt.resendSameID {
+				switch {
+				case tt.firstFails:
+					if len(failedLogoutResults) != 1 {
+						t.Fatalf("failed first logout got %d results, want one", len(failedLogoutResults))
+					}
+					var failure mt.RPCError
+					if err := failure.Decode(&bin.Buffer{Buf: failedLogoutResults[0].Result}); err != nil {
+						t.Fatalf("decode failed first logout result: %v", err)
+					}
+					if failure.ErrorCode != 400 || failure.ErrorMessage != "LOGOUT_FAILED" {
+						t.Fatalf("first logout result = (%d, %q), want (400, LOGOUT_FAILED)", failure.ErrorCode, failure.ErrorMessage)
+					}
+					if laterCalls.Load() != 0 {
+						t.Fatalf("frame between failed and successful logout ran the handler %d times, want none", laterCalls.Load())
+					}
+					if len(resendResults) != 0 || hasAckMessageID(t, frames.registrationTestFrameConn, key, resendID) {
+						t.Fatalf("frame between failed and successful logout got %d RPC results or an ACK", len(resendResults))
+					}
+				case tt.resendSameID:
 					if laterCalls.Load() != 0 {
 						t.Fatalf("same-ID resend ran the fallback %d times, want 0", laterCalls.Load())
 					}
 					if len(resendResults) != 2 {
 						t.Fatalf("same-ID resend got %d stored results, want 2", len(resendResults))
 					}
-				} else {
+				default:
 					if laterCalls.Load() != 1 || laterUser.Load() != 0 {
 						t.Fatalf("new-ID handler calls/user = %d/%d, want 1/0", laterCalls.Load(), laterUser.Load())
 					}
@@ -469,7 +501,11 @@ func TestFrameBetweenLogoutAnswersUsesFirstBoundary(t *testing.T) {
 				}
 
 				frames.releaseEOF()
-				if err := <-served; !errors.Is(err, io.EOF) {
+				err := <-served
+				switch {
+				case tt.firstFails && err != nil:
+					t.Fatalf("ServeConn = %v, want a silent close after the pre-revocation frame", err)
+				case !tt.firstFails && !errors.Is(err, io.EOF):
 					t.Fatalf("ServeConn = %v, want io.EOF after releasing the scripted connection", err)
 				}
 			})
