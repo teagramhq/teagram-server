@@ -379,8 +379,13 @@ func requestBodyHasDeclaredLayer(req *Request) bool {
 }
 
 func requestBindsAuthorization(body *bin.Buffer, authorizationID int64, depth int) bool {
-	if body == nil || depth >= 4 {
+	if body == nil {
 		return false
+	}
+	if depth >= 4 {
+		// Dispatch still unwraps containers at this depth. Hold later ACKs
+		// because a deeper request may revoke or replace this authorization.
+		return true
 	}
 	b := &bin.Buffer{Buf: body.Buf}
 	id, err := b.PeekID()
@@ -986,7 +991,8 @@ func enclosedInvokeMethodID(b *bin.Buffer, id uint32) (uint32, bool, error) {
 	obj := &peekIDObject{}
 	alwaysRefused := false
 	for isInvokeWrapper(id) {
-		alwaysRefused = alwaysRefused || invokeWrapperAlwaysRefused(id)
+		wrapperID := id
+		alwaysRefused = alwaysRefused || invokeWrapperAlwaysRefused(wrapperID)
 		var r bin.Decoder
 		switch id {
 		case tg.InvokeAfterMsgRequestTypeID:
@@ -1018,6 +1024,12 @@ func enclosedInvokeMethodID(b *bin.Buffer, id uint32) (uint32, bool, error) {
 			return 0, alwaysRefused, err
 		}
 		id = obj.TypeID
+		switch wrapperID {
+		case tg.InvokeAfterMsgRequestTypeID:
+			alwaysRefused = alwaysRefused || isInvokeWrapper(id)
+		case tg.InvokeWithReCaptchaRequestTypeID:
+			alwaysRefused = alwaysRefused || (id != tg.AuthSendCodeRequestTypeID && id != tg.AuthCheckPasswordRequestTypeID && id != tg.AuthSignUpRequestTypeID)
+		}
 	}
 	return id, alwaysRefused, nil
 }

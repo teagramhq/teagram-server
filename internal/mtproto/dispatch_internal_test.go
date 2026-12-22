@@ -122,3 +122,53 @@ func TestRequestBindsAuthorizationTransitions(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestBindsAuthorizationAtInspectionDepthLimit(t *testing.T) {
+	const authorizationID = int64(1234)
+	body := encodeDispatchTestBody(t, &tg.AuthLogOutRequest{})
+	for range 4 {
+		body = encodeDispatchTestBody(t, dispatchTestContainer(t, body))
+	}
+	if !requestBindsAuthorization(&bin.Buffer{Buf: body}, authorizationID, 0) {
+		t.Fatal("authorization transition at the inspection depth limit was not conservatively classified as binding")
+	}
+}
+
+func TestRequestBindsAuthorizationSkipsRefusedWrapperQueries(t *testing.T) {
+	const authorizationID = int64(1234)
+	for _, test := range []struct {
+		name string
+		body bin.Encoder
+	}{
+		{
+			name: "invokeWithReCaptcha auth.signIn",
+			body: &tg.InvokeWithReCaptchaRequest{Query: &tg.AuthSignInRequest{}},
+		},
+		{
+			name: "invokeWithReCaptcha invokeWithLayer auth.signIn",
+			body: &tg.InvokeWithReCaptchaRequest{Query: &tg.InvokeWithLayerRequest{
+				Layer: 228, Query: &tg.AuthSignInRequest{},
+			}},
+		},
+		{
+			name: "invokeAfterMsg invokeWithLayer auth.logOut",
+			body: &tg.InvokeAfterMsgRequest{MsgID: 1 << 32, Query: &tg.InvokeWithLayerRequest{
+				Layer: 228, Query: &tg.AuthLogOutRequest{},
+			}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := encodeDispatchTestBody(t, test.body)
+			if requestBindsAuthorization(&bin.Buffer{Buf: body}, authorizationID, 0) {
+				t.Fatal("always-refused wrapper query was classified as an authorization change")
+			}
+		})
+	}
+
+	body := encodeDispatchTestBody(t, &tg.InvokeAfterMsgRequest{
+		MsgID: 1 << 32, Query: &tg.AuthLogOutRequest{},
+	})
+	if !requestBindsAuthorization(&bin.Buffer{Buf: body}, authorizationID, 0) {
+		t.Fatal("dispatchable invokeAfterMsg auth.logOut was not classified as binding")
+	}
+}
