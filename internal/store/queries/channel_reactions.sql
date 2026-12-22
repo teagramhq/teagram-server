@@ -13,6 +13,10 @@ FOR SHARE;
 SELECT * FROM channel_participants
 WHERE channel_id = sqlc.arg(channel_id)::bigint
   AND user_id = sqlc.arg(user_id)::bigint
+  AND EXISTS (
+      SELECT 1 FROM users AS viewer
+      WHERE viewer.id = sqlc.arg(user_id)::bigint AND viewer.deleted_at IS NULL
+  )
 FOR SHARE;
 
 -- The caller already holds the participant row FOR SHARE and passes its locked
@@ -123,6 +127,10 @@ WITH visible_message AS MATERIALIZED (
       AND message.action_type = 0
       AND (message.expires_at IS NULL OR message.expires_at > statement_timestamp())
       AND channel.deleted_at IS NULL
+      AND EXISTS (
+          SELECT 1 FROM users AS viewer
+          WHERE viewer.id = sqlc.arg(user_id)::bigint AND viewer.deleted_at IS NULL
+      )
       AND channel.megagroup = true
 ), matching AS MATERIALIZED (
     SELECT reaction.reactor_id, reaction.reaction, reaction.created_at

@@ -75,6 +75,10 @@ WITH visible_message AS MATERIALIZED (
       AND message.action_type = 0
       AND (message.expires_at IS NULL OR message.expires_at > statement_timestamp())
       AND channel.deleted_at IS NULL
+      AND EXISTS (
+          SELECT 1 FROM users AS viewer
+          WHERE viewer.id = $1::bigint AND viewer.deleted_at IS NULL
+      )
       AND channel.megagroup = true
 ), matching AS MATERIALIZED (
     SELECT reaction.reactor_id, reaction.reaction, reaction.created_at
@@ -291,6 +295,10 @@ const channelReactionParticipantForShare = `-- name: ChannelReactionParticipantF
 SELECT channel_id, user_id, role, banned_until, join_pts, date, last_post_at, admin_change_info, available_min_id FROM channel_participants
 WHERE channel_id = $1::bigint
   AND user_id = $2::bigint
+  AND EXISTS (
+      SELECT 1 FROM users AS viewer
+      WHERE viewer.id = $2::bigint AND viewer.deleted_at IS NULL
+  )
 FOR SHARE
 `
 

@@ -2171,6 +2171,8 @@ member AS (
     FROM channel_participants AS participant
     JOIN channels AS channel
       ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
+    JOIN users AS viewer
+      ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
     WHERE participant.channel_id = ?1
       AND participant.user_id = ?2
       AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT now FROM clock))
@@ -2799,6 +2801,9 @@ FROM channel_messages post
 JOIN channel_participants cp
   ON cp.channel_id = post.channel_id
  AND cp.user_id = ?1
+JOIN users viewer
+  ON viewer.id = cp.user_id
+ AND viewer.deleted_at IS NULL
 WHERE post.channel_id = ?2
   AND post.deleted = false
   AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())
@@ -3035,6 +3040,9 @@ JOIN channel_participants participant
   ON participant.channel_id = c.id
  AND participant.user_id = ?1
  AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+JOIN users viewer
+  ON viewer.id = participant.user_id
+ AND viewer.deleted_at IS NULL
 JOIN channel_messages post
   ON post.channel_id = c.id
  AND post.local_id = c.pinned_message_id

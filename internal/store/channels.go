@@ -1587,6 +1587,9 @@ func (s *Store) SetChannelBan(
 	if err := lockOwners(ctx, tx, targetID); err != nil {
 		return fmt.Errorf("lock channel ban target owner: %w", err)
 	}
+	if err := requireLiveUsers(ctx, qtx, ErrNotMember, callerID, targetID); err != nil {
+		return err
+	}
 
 	var banned pgtype.Timestamptz
 	switch {

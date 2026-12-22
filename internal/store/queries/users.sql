@@ -95,6 +95,10 @@ WITH candidate_ids AS MATERIALIZED (
       AND member.user_id = ANY(sqlc.arg(ids)::bigint[])
       AND (viewer.banned_until IS NULL OR viewer.banned_until <= now())
       AND (member.banned_until IS NULL OR member.banned_until <= now())
+      AND EXISTS (
+          SELECT 1 FROM users AS live_viewer
+          WHERE live_viewer.id = viewer.user_id AND live_viewer.deleted_at IS NULL
+      )
 )
 SELECT u.id,
        u.phone,
@@ -239,6 +243,10 @@ WITH candidate_ids AS MATERIALIZED (
       AND m.user_id = ANY(sqlc.arg(ids)::bigint[])
       AND (v.banned_until IS NULL OR v.banned_until <= now())
       AND (m.banned_until IS NULL OR m.banned_until <= now())
+      AND EXISTS (
+          SELECT 1 FROM users AS live_viewer
+          WHERE live_viewer.id = v.user_id AND live_viewer.deleted_at IS NULL
+      )
 )
 SELECT candidate.id
 FROM candidate_ids candidate

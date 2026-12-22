@@ -82,6 +82,43 @@ func TestSetUserHistoryTTLRejectsDeletedUser(t *testing.T) {
 	}
 }
 
+func TestDeletedChannelCreatorCannotReadAdminPostsThroughHistoryOrSearch(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	creator := mustUser(t, s, "+15551509131")
+	admin := mustUser(t, s, "+15551509132")
+	channel, _, err := store.SeedChannelWithMember(ctx, s, creator.ID, admin.ID)
+	if err != nil {
+		t.Fatalf("seed channel: %v", err)
+	}
+	if err := s.SetChannelRole(ctx, channel.ID, creator.ID, admin.ID, 1); err != nil {
+		t.Fatalf("promote admin: %v", err)
+	}
+	if _, found, err := s.ChannelMemberOf(ctx, channel.ID, creator.ID); err != nil || !found {
+		t.Fatalf("creator membership before deletion: found=%v err=%v", found, err)
+	}
+	tombstoneUser(t, s, creator.ID)
+
+	post, _, _, err := s.PostChannelMessage(ctx, channel.ID, admin.ID, "new admin post", 915132, nil, 0)
+	if err != nil {
+		t.Fatalf("post as admin after creator deletion: %v", err)
+	}
+	messageID := int32(post.LocalID) //nolint:gosec // local_id fits Telegram's message id
+	if _, _, err := s.SetChannelPinnedMessage(ctx, channel.ID, admin.ID, &messageID); err != nil {
+		t.Fatalf("pin admin post: %v", err)
+	}
+	if messages, _, err := s.ChannelHistoryWithOffset(ctx, channel.ID, creator.ID, 0, 0, 0, 0, 0, 10); !errors.Is(err, store.ErrNotMember) || len(messages) != 0 {
+		t.Errorf("deleted creator history = %v, err %v; want ErrNotMember and no posts", messages, err)
+	}
+	if messages, err := s.SearchChannelPosts(ctx, creator.ID, channel.ID, "new admin post", 0, 10); err != nil || len(messages) != 0 {
+		t.Errorf("deleted creator search = %v, err %v; want no posts", messages, err)
+	}
+	if messages, err := s.SearchPinnedChannelPost(ctx, creator.ID, channel.ID, "", 0, 10); err != nil || len(messages) != 0 {
+		t.Errorf("deleted creator pinned search = %v, err %v; want no posts", messages, err)
+	}
+}
+
 func TestDeletedUserMessageEdits(t *testing.T) {
 	t.Parallel()
 	s := open(t)

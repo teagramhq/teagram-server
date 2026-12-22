@@ -2496,6 +2496,9 @@ WITH member AS MATERIALIZED (
     JOIN channels AS channel
       ON channel.id = participant.channel_id
      AND channel.deleted_at IS NULL
+    JOIN users AS viewer
+      ON viewer.id = participant.user_id
+     AND viewer.deleted_at IS NULL
     WHERE participant.channel_id = $1::bigint
       AND participant.user_id = $2::bigint
       AND (participant.banned_until IS NULL OR participant.banned_until <= now())
@@ -3011,6 +3014,9 @@ FROM channel_messages post
 JOIN channel_participants cp
   ON cp.channel_id = post.channel_id
  AND cp.user_id = $1::bigint
+JOIN users AS viewer
+  ON viewer.id = cp.user_id
+ AND viewer.deleted_at IS NULL
 WHERE post.channel_id = $2::bigint AND post.deleted = false
   AND (post.expires_at IS NULL OR post.expires_at > statement_timestamp())
   AND post.local_id > cp.available_min_id
@@ -3238,6 +3244,9 @@ JOIN channel_participants participant
   ON participant.channel_id = c.id
  AND participant.user_id = $1::bigint
  AND (participant.banned_until IS NULL OR participant.banned_until <= now())
+JOIN users AS viewer
+  ON viewer.id = participant.user_id
+ AND viewer.deleted_at IS NULL
 JOIN channel_messages post
   ON post.channel_id = c.id
  AND post.local_id = c.pinned_message_id

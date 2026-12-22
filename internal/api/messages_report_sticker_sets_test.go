@@ -501,6 +501,46 @@ func TestMessagesReportRejectsBannedChannelMember(t *testing.T) {
 	requireReportRejected(t, ctx, dsn, h, reporter.ID, request)
 }
 
+func TestMessagesReportRejectsDeletedChannelCreator(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	blobs := testBlobs(t)
+	dsn := pgtest.DSN(t)
+	s := openStickerStore(t, blobs, dsn)
+	setOwner, err := s.CreateUser(ctx, "+15559420091")
+	if err != nil {
+		t.Fatalf("create sticker-set owner: %v", err)
+	}
+	reporter, err := s.CreateUser(ctx, "+15559420092")
+	if err != nil {
+		t.Fatalf("create reporter: %v", err)
+	}
+	admin, err := s.CreateUser(ctx, "+15559420093")
+	if err != nil {
+		t.Fatalf("create channel admin: %v", err)
+	}
+	h := fullChannelDispatcher(s)
+	file, _ := seedReportableEmojiSet(t, ctx, s, blobs, h, setOwner.ID, "report_deleted_creator")
+	channel, err := s.CreateChannel(ctx, reporter.ID, "Deleted report creator", "", false)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	if _, err := s.AddChannelMembers(ctx, channel.ID, reporter.ID, []int64{admin.ID}); err != nil {
+		t.Fatalf("add admin: %v", err)
+	}
+	if err := s.SetChannelRole(ctx, channel.ID, reporter.ID, admin.ID, 1); err != nil {
+		t.Fatalf("promote admin: %v", err)
+	}
+	post := postReportableEmoji(t, ctx, s, channel.ID, admin.ID, file.ID, 9420091)
+	channelExec(t, ctx, dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", reporter.ID)
+
+	request := &tg.MessagesReportRequest{
+		Peer: api.InputPeerChannel(reporter.ID, channel.ID),
+		ID:   []int{int(post.LocalID)},
+	}
+	requireReportRejected(t, ctx, dsn, h, reporter.ID, request)
+}
+
 func TestMessagesReportRejectsChannelPostBelowHistoryFloor(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

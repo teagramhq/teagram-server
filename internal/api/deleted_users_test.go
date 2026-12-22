@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
@@ -280,6 +281,134 @@ func TestDeletedChannelCreatorHasNoRights(t *testing.T) {
 		if !found {
 			t.Errorf("missing tombstone in %v", users)
 		}
+	}
+}
+
+func TestDeletedChannelCreatorDoesNotReceiveRetainedDraft(t *testing.T) {
+	t.Parallel()
+	s, dsn := openStoreDSN(t)
+	ctx := t.Context()
+	creator := mustUser(t, s, "+15551509240")
+	channel, err := s.CreateChannel(ctx, creator.ID, "Draft after deletion", "", true)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	key := store.PeerDialogKey{PeerType: store.PeerTypeChannel, PeerID: channel.ID}
+	changed, _, err := s.SaveCloudDraft(ctx, creator.ID, key.PeerType, key.PeerID, "private channel draft", false, 0)
+	if err != nil || !changed {
+		t.Fatalf("save channel draft: changed=%v err=%v", changed, err)
+	}
+	if _, found, err := s.CloudDraftStateForPeer(ctx, creator.ID, key); err != nil || !found {
+		t.Fatalf("queued draft lookup before deletion: found=%v err=%v", found, err)
+	}
+	channelExec(t, ctx, dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", creator.ID)
+
+	if change, found, err := s.CloudDraftStateForPeer(ctx, creator.ID, key); err != nil || found {
+		t.Errorf("queued draft lookup after deletion = (%+v, found=%v, err=%v), want no visible change", change, found, err)
+	}
+	changes, err := s.CloudDraftChangesForOwnerSince(ctx, creator.ID, time.Time{})
+	if err != nil || len(changes) != 0 {
+		t.Errorf("draft recovery changes after deletion = %v, err %v; want none", changes, err)
+	}
+	state, err := s.StateWithoutChannelUnread(ctx, creator.ID)
+	if err != nil {
+		t.Fatalf("read creator update state: %v", err)
+	}
+	difference, err := api.GetDifferenceForTest(s, creator.ID, &tg.UpdatesGetDifferenceRequest{Pts: state.Pts, Qts: state.Qts})
+	if err != nil {
+		t.Fatalf("get difference after deletion: %v", err)
+	}
+	var updates []tg.UpdateClass
+	switch result := difference.(type) {
+	case *tg.UpdatesDifference:
+		updates = result.OtherUpdates
+	case *tg.UpdatesDifferenceSlice:
+		updates = result.OtherUpdates
+	case *tg.UpdatesDifferenceEmpty:
+	default:
+		t.Fatalf("difference = %T, want a difference response", difference)
+	}
+	for _, update := range updates {
+		if _, ok := update.(*tg.UpdateDraftMessage); ok {
+			t.Fatalf("getDifference replayed a deleted owner's channel draft: %T", update)
+		}
+	}
+}
+
+func TestDeletedChannelCreatorGetsUserEmptyForOldForwardedChannelAuthor(t *testing.T) {
+	t.Parallel()
+	s, dsn := openStoreDSN(t)
+	ctx := t.Context()
+	creator := mustUser(t, s, "+15551509241")
+	author := mustUser(t, s, "+15551509242")
+	channel, err := s.CreateChannel(ctx, creator.ID, "Forwarded author entitlement", "", true)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	if _, err := s.AddChannelMembers(ctx, channel.ID, creator.ID, []int64{author.ID}); err != nil {
+		t.Fatalf("add channel author: %v", err)
+	}
+	if err := s.SetChannelRole(ctx, channel.ID, creator.ID, author.ID, 1); err != nil {
+		t.Fatalf("promote channel author: %v", err)
+	}
+	post, _, _, err := s.PostChannelMessage(ctx, channel.ID, author.ID, "forwarded source", 9159242, nil, 0)
+	if err != nil {
+		t.Fatalf("post as channel author: %v", err)
+	}
+	forwardedResult, err := api.ForwardMessagesForTest(s, author.ID, &tg.MessagesForwardMessagesRequest{
+		FromPeer: api.InputPeerChannel(author.ID, channel.ID),
+		ID:       []int{int(post.LocalID)},
+		RandomID: []int64{9159243},
+		ToPeer:   api.InputPeerUser(author.ID, creator.ID),
+	})
+	if err != nil {
+		t.Fatalf("forward channel post: %v", err)
+	}
+	if _, ok := forwardedResult.(*tg.Updates); !ok {
+		t.Fatalf("forward response = %T, want *tg.Updates", forwardedResult)
+	}
+	stored, err := s.History(ctx, creator.ID, store.PeerTypeUser, author.ID, 0, 10)
+	if err != nil || len(stored) != 1 || stored[0].FwdFromID != author.ID || stored[0].FromID != author.ID {
+		t.Fatalf("stored forward = %+v, err=%v; want source author %d", stored, err, author.ID)
+	}
+	request := &tg.MessagesGetMessagesRequest{ID: []tg.InputMessageClass{&tg.InputMessageID{ID: int(stored[0].LocalID)}}}
+	result, err := api.GetMessagesForTest(s, creator.ID, request)
+	if err != nil {
+		t.Fatalf("get forwarded message with direct dialog: %v", err)
+	}
+	response, ok := result.(*tg.MessagesMessages)
+	if !ok {
+		t.Fatalf("getMessages response = %T, want *tg.MessagesMessages", result)
+	}
+	if _, ok := loadUsersWire(t, response.Users, author.ID).(*tg.User); !ok {
+		t.Fatalf("live creator sees channel author as %T, want *tg.User", loadUsersWire(t, response.Users, author.ID))
+	}
+	channelExec(t, ctx, dsn, `DELETE FROM dialogs
+WHERE (owner_id = $1 AND peer_type = 1 AND peer_id = $2)
+   OR (owner_id = $2 AND peer_type = 1 AND peer_id = $1)`, creator.ID, author.ID)
+	result, err = api.GetMessagesForTest(s, creator.ID, request)
+	if err != nil {
+		t.Fatalf("get forwarded message with channel membership only: %v", err)
+	}
+	response, ok = result.(*tg.MessagesMessages)
+	if !ok {
+		t.Fatalf("getMessages response without direct dialog = %T, want *tg.MessagesMessages", result)
+	}
+	if _, ok := loadUsersWire(t, response.Users, author.ID).(*tg.User); !ok {
+		t.Fatalf("live creator sees channel author as %T without a direct dialog, want *tg.User", loadUsersWire(t, response.Users, author.ID))
+	}
+	channelExec(t, ctx, dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", creator.ID)
+
+	result, err = api.GetMessagesForTest(s, creator.ID, request)
+	if err != nil {
+		t.Fatalf("get forwarded message after creator deletion: %v", err)
+	}
+	response, ok = result.(*tg.MessagesMessages)
+	if !ok {
+		t.Fatalf("getMessages response after deletion = %T, want *tg.MessagesMessages", result)
+	}
+	if empty, ok := loadUsersWire(t, response.Users, author.ID).(*tg.UserEmpty); !ok || empty.ID != author.ID {
+		t.Fatalf("deleted creator sees forwarded author as %T, want userEmpty %d", loadUsersWire(t, response.Users, author.ID), author.ID)
 	}
 }
 
