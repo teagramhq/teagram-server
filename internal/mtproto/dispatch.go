@@ -118,6 +118,8 @@ type Request struct {
 	// contentRPCAdmitted records that concurrent dispatch performed replay
 	// admission before recording an invokeWithLayer declaration.
 	contentRPCAdmitted bool
+	// selfRevocation is captured before a revocation handler consumes its body.
+	selfRevocation bool
 	// sessionCreatedBarrier keeps pushes queued until an accepted layer
 	// declaration has been applied to this connection.
 	sessionCreatedBarrier *sessionCreatedBarrier
@@ -426,10 +428,25 @@ func requestIsSelfRevocation(req *Request) bool {
 	if req == nil {
 		return false
 	}
-	if req.rpcTypeIDSet {
-		return req.rpcTypeID == tg.AuthLogOutRequestTypeID
+	if req.selfRevocation {
+		return true
 	}
-	body := req.BodyBuffer()
+	if req.rpcTypeIDSet {
+		switch req.rpcTypeID {
+		case tg.AuthLogOutRequestTypeID:
+			return true
+		case tg.AccountResetAuthorizationRequestTypeID:
+		default:
+			return false
+		}
+	}
+	body := req.Buf
+	if req.gzipBody != nil {
+		body = req.gzipBody
+	}
+	if body == nil {
+		body = req.BodyBuffer()
+	}
 	if body == nil {
 		return false
 	}
@@ -439,7 +456,21 @@ func requestIsSelfRevocation(req *Request) bool {
 		return false
 	}
 	id, err = enclosedInvokeMethodID(b, id)
-	return err == nil && id == tg.AuthLogOutRequestTypeID
+	if err != nil || (req.rpcTypeIDSet && req.rpcTypeID != id) {
+		return false
+	}
+	switch id {
+	case tg.AuthLogOutRequestTypeID:
+		return true
+	case tg.AccountResetAuthorizationRequestTypeID:
+		var reset tg.AccountResetAuthorizationRequest
+		if err := reset.Decode(b); err != nil {
+			return false
+		}
+		return reset.Hash == AuthKeyIDInt64(req.AuthKeyID)
+	default:
+		return false
+	}
 }
 
 // concurrentRPCMethodID returns a direct method ID through the two stateless
@@ -572,6 +603,7 @@ func (d *Dispatcher) OnMessage(c *Conn, req *Request) error {
 	}
 	req.rpcTypeID = id
 	req.rpcTypeIDSet = true
+	req.selfRevocation = requestIsSelfRevocation(req)
 	if c != nil && needsAck(req.seqNo, id) {
 		// Wrapper and gzip constructors are replaced before dispatch. Refresh
 		// the queued acknowledgement with the leaf RPC used by its handler.
