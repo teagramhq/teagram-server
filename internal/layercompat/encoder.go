@@ -30,9 +30,17 @@ type layeredEncoder interface {
 	ForLayer(layer int64, known bool) bin.Encoder
 }
 
+type layerDependencyReporter interface {
+	LayerDependent() bool
+}
+
 // DependsOnLayer reports whether the legacy constructor set changes the
-// payload. Custom encoders select their own form and need the actual layer.
+// payload. Wrappers can report the dependency of their payload; other custom
+// encoders select their own form and need the actual layer.
 func DependsOnLayer(enc bin.Encoder) bool {
+	if reporter, ok := enc.(layerDependencyReporter); ok {
+		return reporter.LayerDependent()
+	}
 	if _, ok := enc.(layeredEncoder); ok {
 		return true
 	}
