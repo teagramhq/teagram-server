@@ -259,8 +259,9 @@ type Conn struct {
 	rpcOutcomes    [64]rpcOutcome
 	rpcOutcomeNext int
 	rpcOutcomeSize int
-	// lastRPCResultAt is the write time of the current frame's RPC result.
-	lastRPCResultAt atomic.Int64
+	// lastSelfRevocationResultAt is the write time of the auth.logOut result
+	// that unbound this connection. Other RPC results cannot move this boundary.
+	lastSelfRevocationResultAt atomic.Int64
 
 	// pendingAcks holds the client content messages still owed an
 	// acknowledgement, with their RPC constructor for failure diagnostics, and
@@ -1994,9 +1995,12 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				req.rpcResult = RPCResultTransportFailure
 				return
 			}
-			// The serve loop uses the wire boundary to tell queued frames from
-			// resends that arrive after a self-revocation answer.
-			c.lastRPCResultAt.Store(time.Now().UnixNano())
+			// The serve loop uses the logout answer boundary to tell queued frames
+			// from resends that arrive after self-revocation. Concurrent RPCs share
+			// the connection, but their results do not define this boundary.
+			if requestIsSelfRevocation(req) {
+				c.lastSelfRevocationResultAt.Store(time.Now().UnixNano())
+			}
 			if req.rpcResult == "" {
 				req.rpcResult = RPCResultSuccess
 			}

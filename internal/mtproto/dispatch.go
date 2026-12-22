@@ -422,6 +422,26 @@ func requestBindsAuthorization(body *bin.Buffer, depth int) bool {
 	}
 }
 
+func requestIsSelfRevocation(req *Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.rpcTypeIDSet {
+		return req.rpcTypeID == tg.AuthLogOutRequestTypeID
+	}
+	body := req.BodyBuffer()
+	if body == nil {
+		return false
+	}
+	b := &bin.Buffer{Buf: body.Buf}
+	id, err := b.PeekID()
+	if err != nil {
+		return false
+	}
+	id, err = enclosedInvokeMethodID(b, id)
+	return err == nil && id == tg.AuthLogOutRequestTypeID
+}
+
 // concurrentRPCMethodID returns a direct method ID through the two stateless
 // envelopes used around ordinary client requests. Other wrappers retain their
 // sequencing semantics and cannot opt a request into concurrent dispatch.
