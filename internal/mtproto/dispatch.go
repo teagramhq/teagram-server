@@ -123,6 +123,8 @@ type Request struct {
 	// sessionCreatedBarrier keeps pushes queued until an accepted layer
 	// declaration has been applied to this connection.
 	sessionCreatedBarrier *sessionCreatedBarrier
+	// barrierLender is the container request that lent this entry the barrier.
+	barrierLender *Request
 	// msgIDTimeChecked records that concurrent dispatch validated the request
 	// before replay admission, so a queued worker does not validate it again.
 	msgIDTimeChecked bool
@@ -151,6 +153,13 @@ func (r *Request) completeSessionCreatedBarrier(c *Conn, err error) error {
 	}
 	barrier := r.sessionCreatedBarrier
 	r.sessionCreatedBarrier = nil
+	// An entry that ends without an accepted declaration returns the barrier:
+	// a later entry may still declare the layer queued pushes must use.
+	if r.barrierLender != nil && !r.declaredLayerRecorded && err == nil {
+		barrier.allowIndependentPushes()
+		r.barrierLender.sessionCreatedBarrier = barrier
+		return nil
+	}
 	return c.completeSessionCreated(barrier, err)
 }
 
@@ -408,10 +417,11 @@ func requestBindsAuthorization(body *bin.Buffer, authorizationID int64, depth in
 }
 
 func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64, depth int, allowReCaptcha bool) bool {
-	return requestBindsAuthorizationAtMessage(body, authorizationID, 0, depth, allowReCaptcha)
+	return requestBindsAuthorizationAtMessage(body, authorizationID, 0, depth, allowReCaptcha, true)
 }
 
-func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha bool) bool {
+// temporaryKey is the kind of the key the frame was encrypted with.
+func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, temporaryKey bool) bool {
 	if body == nil {
 		return false
 	}
@@ -431,14 +441,14 @@ func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messa
 		if err := packed.Decode(b); err != nil {
 			return false
 		}
-		return requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha)
+		return requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha, temporaryKey)
 	case proto.MessageContainerTypeID:
 		var container proto.MessageContainer
 		if err := container.Decode(b); err != nil {
 			return false
 		}
 		for _, message := range container.Messages {
-			if requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha) {
+			if requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha, temporaryKey) {
 				return true
 			}
 		}
@@ -450,8 +460,10 @@ func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messa
 			return false
 		}
 		switch id {
-		case tg.AuthBindTempAuthKeyRequestTypeID,
-			tg.AuthCheckPasswordRequestTypeID,
+		case tg.AuthBindTempAuthKeyRequestTypeID:
+			// Only a temporary key can bind; a permanent key's bind is refused.
+			return temporaryKey
+		case tg.AuthCheckPasswordRequestTypeID,
 			tg.AuthLogOutRequestTypeID,
 			tg.AuthSignInRequestTypeID,
 			tg.AuthSignUpRequestTypeID:

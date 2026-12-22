@@ -4,18 +4,27 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/coder/websocket"
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/exchange"
+	"github.com/gotd/td/mt"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+	"github.com/gotd/td/transport"
 )
 
 func TestQueuedConcurrentRPCIsAcknowledgedBeforeWorkerStarts(t *testing.T) {
@@ -599,4 +608,179 @@ func TestReaderStopsBindingLookupAtReadDeadline(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A permanent key's bind is always refused, so it changes no authorization and
+// must not hold the receipts of the requests queued behind it.
+func TestPermanentKeyBindDoesNotHoldQueuedReceipts(t *testing.T) {
+	t.Parallel()
+	for _, container := range []bool{false, true} {
+		t.Run(fmt.Sprintf("container=%t", container), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				const slowID, bindID, nextID = 1 << 32, 2 << 32, 4 << 32
+				var bind bin.Encoder = &tg.AuthBindTempAuthKeyRequest{}
+				if container {
+					body := encodeDispatchTestBody(t, bind)
+					bind = &proto.MessageContainer{Messages: []proto.Message{{ID: bindID - 4, SeqNo: 1, Bytes: len(body), Body: body}}}
+				}
+				frames := newHeldEOFRegistrationFrameConn(
+					ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
+					ackTestFrame(t, key, bindID, bind),
+					ackTestFrame(t, key, nextID, &tg.HelpGetConfigRequest{}),
+				)
+				release := make(chan struct{})
+				server := New(exchange.PrivateKey{}, 2, &logoutReadAheadAckStore{key: key}, HandlerFunc(func(c *Conn, req *Request) error {
+					if req.MsgID == slowID {
+						<-release
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), nil)
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConnWithContexts(t.Context(), t.Context(), frames, netip.Addr{}, nil, nil)
+				}()
+				synctest.Wait()
+				time.Sleep(ackDelay)
+				synctest.Wait()
+				if !hasAckMessageID(t, frames.registrationTestFrameConn, key, nextID) {
+					t.Error("request behind a permanent key's bind was not acknowledged by ackDelay")
+				}
+				close(release)
+				synctest.Wait()
+				frames.releaseEOF()
+				if err := <-served; !isClientCloseError(err) {
+					t.Errorf("serve = %v, want EOF", err)
+				}
+			})
+		})
+	}
+}
+
+// One server can accept invokeWithReCaptcha on one listener and refuse it on
+// another, so receipts follow the handler of the connection that holds them.
+func TestReadAheadReceiptsFollowListenerReCaptchaPolicy(t *testing.T) {
+	t.Parallel()
+
+	key := ackTestKey()
+	keys := NewMemoryAuthKeyStore()
+	if err := keys.Save(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	const slowID, passwordID, nextID = 1 << 32, 2 << 32, 3 << 32
+	release := make(chan struct{})
+	inner := HandlerFunc(func(c *Conn, req *Request) error {
+		if req.MsgID == slowID {
+			select {
+			case <-release:
+			case <-req.Ctx.Done():
+				return req.Ctx.Err()
+			}
+		}
+		return c.SendResult(req, &tg.BoolTrue{})
+	})
+	server := New(exchange.PrivateKey{}, 2, keys, UnpackInvokeWithAfterMsg(inner, nil), nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	var serving sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		serving.Wait()
+	})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
+
+	listen := func(serve func(net.Listener) error) string {
+		l, err := new(net.ListenConfig).Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		serving.Go(func() {
+			if err := serve(l); err != nil {
+				t.Errorf("serve WebSocket: %v", err)
+			}
+		})
+		return "ws://" + l.Addr().String() + "/apiws"
+	}
+	defaultURL := listen(func(l net.Listener) error { return server.ServeWebSocket(ctx, l) })
+	publicURL := listen(func(l net.Listener) error {
+		return server.ServeWebSocketWithHandler(ctx, l, UnpackInvokeWithAfterMsgAndReCaptcha(inner, nil), nil)
+	})
+
+	for _, test := range []struct {
+		name     string
+		url      string
+		wantNext bool
+	}{
+		{name: "refusing listener", url: defaultURL, wantNext: true},
+		{name: "accepting listener", url: publicURL},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dialCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+			defer stop()
+			ws, response, err := websocket.Dial(dialCtx, test.url, nil)
+			if response != nil && response.Body != nil {
+				defer func() {
+					if err := response.Body.Close(); err != nil {
+						t.Errorf("close WebSocket response body: %v", err)
+					}
+				}()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				// A receive that reached its deadline has already closed the socket.
+				if err := ws.CloseNow(); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Logf("close WebSocket: %v", err)
+				}
+			}()
+			client, err := transport.Intermediate.Handshake(websocket.NetConn(ctx, ws, websocket.MessageBinary))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, frame := range [][]byte{
+				ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
+				ackTestFrame(t, key, passwordID, &tg.InvokeWithReCaptchaRequest{
+					Query: &tg.AuthCheckPasswordRequest{Password: &tg.InputCheckPasswordSRP{}},
+				}),
+				ackTestFrame(t, key, nextID, &tg.HelpGetConfigRequest{}),
+			} {
+				if err := client.Send(dialCtx, &bin.Buffer{Buf: frame}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// The blocked request's own receipt arrives at ackDelay. Allow the
+			// read-ahead receipts, which follow a key read, a second to arrive.
+			recvCtx, stopRecv := context.WithTimeout(ctx, 2*ackDelay)
+			defer stopRecv()
+			var acked []int64
+			for !slices.Contains(acked, nextID) {
+				var b bin.Buffer
+				if err := client.Recv(recvCtx, &b); err != nil {
+					break
+				}
+				message := &crypto.EncryptedMessage{}
+				if err := message.DecodeWithoutCopy(&b); err != nil {
+					t.Fatal(err)
+				}
+				data, err := crypto.NewClientCipher(crypto.DefaultRand()).Decrypt(key, message)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var ack mt.MsgsAck
+				if ack.Decode(&bin.Buffer{Buf: data.Data()}) == nil {
+					acked = append(acked, ack.MsgIDs...)
+				}
+			}
+			if !slices.Contains(acked, slowID) {
+				t.Fatalf("acknowledged %v, want the blocked request", acked)
+			}
+			if got := slices.Contains(acked, nextID); got != test.wantNext {
+				t.Errorf("request behind invokeWithReCaptcha acknowledged = %t, want %t (acknowledged %v)", got, test.wantNext, acked)
+			}
+		})
+	}
+	releaseOnce()
 }

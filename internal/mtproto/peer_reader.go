@@ -25,7 +25,9 @@ type peerFrameResult struct {
 // accounting belong to run; channels transfer frames without another lock.
 // One receive may cross the byte threshold, but never the frame threshold.
 type peerFrameReader struct {
-	server       *Server
+	server *Server
+	// handler is the listener's handler, whose wrapper policy classifies receipts.
+	handler      Handler
 	requestCtx   context.Context
 	transport    transport.Conn
 	conn         *Conn
@@ -35,10 +37,6 @@ type peerFrameReader struct {
 	stop         chan struct{}
 	done         chan struct{}
 	enabled      bool
-}
-
-func (r *peerFrameReader) allowReCaptcha() bool {
-	return r.server == nil || r.server.allowReCaptcha
 }
 
 func (r *peerFrameReader) start() {
@@ -86,7 +84,7 @@ func (r *peerFrameReader) run() {
 				receivedAt := time.Now()
 				var ackAdmission *readAheadAckAdmission
 				if err == nil && readAhead {
-					ackAdmission = r.conn.classifyReadAheadAcks(frame.Buf, r.conn.ackBinding.Load(), r.allowReCaptcha())
+					ackAdmission = r.conn.classifyReadAheadAcks(frame.Buf, r.conn.ackBinding.Load(), handlerAllowsInvokeWithReCaptcha(r.handler))
 					if ackAdmission.authBinding && ackAdmission.binding != nil {
 						// Only a definite miss can reject a bind early and unblock
 						// later receipts. A hit never authorizes dispatch.
@@ -165,7 +163,7 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 				hold = true
 				break
 			}
-			a = r.conn.classifyReadAheadAcks(frame.frame.Buf, binding, r.allowReCaptcha())
+			a = r.conn.classifyReadAheadAcks(frame.frame.Buf, binding, handlerAllowsInvokeWithReCaptcha(r.handler))
 			frame.ackAdmission = a
 		}
 		if a.authBinding {

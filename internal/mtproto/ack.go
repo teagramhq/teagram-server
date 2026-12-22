@@ -311,6 +311,7 @@ type readAheadAckBinding struct {
 	authorizationID int64
 	userID          int64
 	session         int64
+	temporaryKey    bool
 	keys            AuthKeyStore
 	pendingLifetime time.Duration
 }
@@ -333,7 +334,8 @@ func (c *Conn) admitAckBinding(s *Server) bool {
 	})
 	c.ackBinding.Store(&readAheadAckBinding{
 		key: c.authKey, authorizationID: c.AuthKeyID(), userID: c.owner, session: c.sessionID,
-		keys: s.keys, pendingLifetime: s.pendingLoginLifetime,
+		temporaryKey: c.temporaryKey.Load(),
+		keys:         s.keys, pendingLifetime: s.pendingLoginLifetime,
 	})
 	return true
 }
@@ -358,7 +360,7 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 	if err != nil {
 		return admission
 	}
-	if requestBindsAuthorizationAtMessage(body, binding.authorizationID, msg.MessageID, 0, allowReCaptcha) {
+	if requestBindsAuthorizationAtMessage(body, binding.authorizationID, msg.MessageID, 0, allowReCaptcha, binding.temporaryKey) {
 		admission.authBinding = true
 		return admission
 	}

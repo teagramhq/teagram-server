@@ -377,11 +377,12 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	} else if completeErr := c.completeSessionCreated(sessionCreatedBarrier, nil); completeErr != nil {
 		return markRequestFailureCause(requestFailureSessionCreated, completeErr)
 	}
-	if c.onFrameAdmitted != nil {
-		c.onFrameAdmitted(requestBindsAuthorizationAtMessage(req.Buf, c.AuthKeyID(), req.MsgID, 0, s.allowReCaptcha))
-	}
 	if handler == nil {
 		handler = s.handler
+	}
+	if c.onFrameAdmitted != nil {
+		c.onFrameAdmitted(requestBindsAuthorizationAtMessage(req.Buf, c.AuthKeyID(), req.MsgID, 0,
+			handlerAllowsInvokeWithReCaptcha(handler), req.Temporary()))
 	}
 	if scheduled, err := s.dispatchConcurrentRPC(c, req, handler); scheduled {
 		if completeErr := req.completeSessionCreatedBarrier(c, err); completeErr != nil {
@@ -609,6 +610,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 			if barrier := req.sessionCreatedBarrier; barrier != nil {
 				if requestBodyHasDeclaredLayer(child) {
 					child.sessionCreatedBarrier = barrier
+					child.barrierLender = req
 					req.sessionCreatedBarrier = nil
 				} else {
 					// The session notice has been sent. This entry can run for

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"runtime"
@@ -1332,5 +1333,97 @@ func TestWrongMACDoesNotRegisterSocketOrOpenRevocationWatch(t *testing.T) {
 	}
 	if got := store.touches.Load(); got != 0 {
 		t.Errorf("last-seen writes after wrong MAC = %d, want none", got)
+	}
+}
+
+func TestRefusedLayerDeclarationKeepsPushBarrierForLaterEntry(t *testing.T) {
+	t.Parallel()
+
+	for _, nested := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nested=%t", nested), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				declaration := encodeDispatchTestBody(t, &tg.InvokeWithLayerRequest{Layer: 230, Query: &tg.HelpGetConfigRequest{}})
+				sibling := encodeDispatchTestBody(t, &tg.HelpGetConfigRequest{})
+				now := time.Now().Unix() << 32
+				expiredID, slowID, declaringID := now-600<<32, now, now+4<<32
+				first := proto.Message{ID: expiredID, SeqNo: 1, Bytes: len(declaration), Body: declaration}
+				if nested {
+					inner := encodeDispatchTestBody(t, &proto.MessageContainer{Messages: []proto.Message{first}})
+					first = proto.Message{ID: now - 4<<32, SeqNo: 0, Bytes: len(inner), Body: inner}
+				}
+				container := &proto.MessageContainer{Messages: []proto.Message{
+					first,
+					{ID: slowID, SeqNo: 3, Bytes: len(sibling), Body: sibling},
+					{ID: declaringID, SeqNo: 5, Bytes: len(declaration), Body: declaration},
+				}}
+
+				key := authorizationRebindTestKey()
+				store := &delayedRegistrationKeyStore{
+					key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
+				}
+				close(store.releaseRead)
+				wire := newHeldEOFRegistrationFrameConn(authorizationFrame(t, key, 42, now+8<<32, container))
+				server := New(exchange.PrivateKey{}, 2, store, nil, nil)
+				server.checkMsgIDTime = true
+				update := &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateNewMessage{
+					Message: &tg.Message{
+						ID: 5, PeerID: &tg.PeerUser{UserID: 8}, Message: "reply",
+						ReplyTo: &tg.MessageReplyHeader{ReplyToMsgID: 3},
+					},
+					Pts: 1, PtsCount: 1,
+				}}, Date: 1, Seq: 1}
+				pushDone := make(chan error, 1)
+				server.OnStatusChange(func(ctx context.Context, userID int64, online bool) {
+					if userID != 7 || !online {
+						return
+					}
+					conn := server.Registry().Conns(userID)[0]
+					go func() {
+						pushed, err := conn.PushTo(ctx, userID, update, 0)
+						if err == nil && !pushed {
+							err = errors.New("queued layer compatibility push was not written")
+						}
+						pushDone <- err
+					}()
+					synctest.Wait()
+				})
+				entered, release := make(chan struct{}), make(chan struct{})
+				server.handler = UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+					if req.MsgID == slowID {
+						close(entered)
+						<-release
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}))
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConn(t.Context(), wire, netip.MustParseAddr("203.0.113.7"), nil)
+				}()
+				<-entered
+				synctest.Wait()
+				select {
+				case err := <-pushDone:
+					t.Errorf("push completed before an accepted layer declaration: %v", err)
+					pushDone <- err
+				default:
+				}
+				close(release)
+				// The push has to finish while the socket still has its owner.
+				if err := <-pushDone; err != nil {
+					t.Errorf("push: %v", err)
+				}
+				wire.releaseEOF()
+				if err := <-served; !errors.Is(err, io.EOF) {
+					t.Fatalf("serveConn = %v, want scripted EOF", err)
+				}
+				legacyReplyHeader := []byte{0x66, 0xdd, 0x97, 0x1b}
+				if !slices.ContainsFunc(wire.sentBodies(t, key), func(body []byte) bool {
+					return len(body) >= 4 && binary.LittleEndian.Uint32(body) == tg.UpdatesTypeID && bytes.Contains(body, legacyReplyHeader)
+				}) {
+					t.Error("push was not encoded for the declared layer 230")
+				}
+			})
+		})
 	}
 }

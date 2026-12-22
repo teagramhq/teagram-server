@@ -125,7 +125,6 @@ type Server struct {
 	key                     exchange.PrivateKey
 	keys                    AuthKeyStore
 	handler                 Handler
-	allowReCaptcha          bool
 	clientDiscoveryDocument []byte
 	rpcTracer               *RPCTracer
 	registry                *SessionRegistry
@@ -483,7 +482,6 @@ func New(key exchange.PrivateKey, dcID int, keys AuthKeyStore, handler Handler, 
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	allowReCaptcha := handlerAllowsInvokeWithReCaptcha(handler)
 	c := clock.System
 	leases, hasLeases := keys.(pendingLoginLeaseStore)
 	if !hasLeases {
@@ -500,7 +498,6 @@ func New(key exchange.PrivateKey, dcID int, keys AuthKeyStore, handler Handler, 
 		key:                      key,
 		keys:                     keys,
 		handler:                  handler,
-		allowReCaptcha:           allowReCaptcha,
 		registry:                 NewSessionRegistry(),
 		shutdown:                 newServerShutdown(),
 		peerCancels:              newPeerCancelBudget(time.Now, peerCancelMaxUserStates, peerCancelUserWindow, peerCancelGlobalRefillPeriod, peerCancelGlobalBurst),
@@ -1540,7 +1537,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	}
 	var peerReader *peerFrameReader
 	if monitorPeer {
-		peerReader = &peerFrameReader{server: s, requestCtx: requestCtx, transport: tconn, conn: conn}
+		peerReader = &peerFrameReader{server: s, handler: handler, requestCtx: requestCtx, transport: tconn, conn: conn}
 	}
 	hardCutoffDone := make(chan struct{})
 	stopHardCutoff := context.AfterFunc(requestCtx, func() {

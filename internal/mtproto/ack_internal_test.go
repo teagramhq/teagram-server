@@ -84,9 +84,9 @@ func TestReadAheadAcksDropStaleBinding(t *testing.T) {
 					reader := peerFrameReader{conn: c}
 					var queue []peerFrameResult
 					if change == "pending authorization" {
-						// The reader received a bind during registration, before
+						// The reader received a sign-in during registration, before
 						// it could verify the frame against an admitted session.
-						queue = append(queue, readAheadTestFrame(c, ackTestFrame(t, key, 100, &tg.AuthBindTempAuthKeyRequest{})))
+						queue = append(queue, readAheadTestFrame(c, ackTestFrame(t, key, 100, &tg.AuthSignInRequest{})))
 					}
 					c.admitAckBinding(New(exchange.PrivateKey{}, 2, store, nil, nil))
 					const staleID, freshID = 1 << 32, 2 << 32
@@ -1193,7 +1193,7 @@ func (s *readAheadHoldReleaseStore) Resolve(_ context.Context, id [8]byte, _ tim
 		// following read-ahead frame resolves against the current valid key.
 		return AuthKeyResolution{}, false, nil
 	}
-	return NewPermanentAuthKeyResolution(s.key, 0, false, PendingLogin{}), true, nil
+	return NewTemporaryAuthKeyResolution(s.key, s.key.IntID(), 0, false, PendingLogin{}, time.Now().Add(time.Hour)), true, nil
 }
 
 func (s *readAheadHoldReleaseStore) Touch(context.Context, [8]byte) error { return nil }

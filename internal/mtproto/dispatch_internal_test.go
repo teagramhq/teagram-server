@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/gotd/td/bin"
-	"github.com/gotd/td/exchange"
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 )
@@ -151,7 +150,7 @@ func TestRequestBindsAuthorizationSkipsInvalidInvokeAfterMsgDependencies(t *test
 			body := encodeDispatchTestBody(t, &tg.InvokeAfterMsgRequest{
 				MsgID: test.dependencyID, Query: &tg.AuthLogOutRequest{},
 			})
-			got := requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, 1234, messageID, 0, true)
+			got := requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, 1234, messageID, 0, true, true)
 			if got != test.want {
 				t.Fatalf("binding classification = %t, want %t", got, test.want)
 			}
@@ -193,7 +192,7 @@ func TestRequestBindsAuthorizationSkipsRefusedWrapperQueries(t *testing.T) {
 	body := encodeDispatchTestBody(t, &tg.InvokeAfterMsgRequest{
 		MsgID: 1 << 32, Query: &tg.AuthLogOutRequest{},
 	})
-	if !requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, authorizationID, 2<<32, 0, true) {
+	if !requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, authorizationID, 2<<32, 0, true, true) {
 		t.Fatal("dispatchable invokeAfterMsg auth.logOut was not classified as binding")
 	}
 }
@@ -228,7 +227,7 @@ func TestRequestBindsAuthorizationUsesReCaptchaPolicy(t *testing.T) {
 	}
 }
 
-func TestServerCapturesReCaptchaPolicyThroughHandlerDecorators(t *testing.T) {
+func TestReCaptchaPolicyThroughHandlerDecorators(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		wrap func(Handler) Handler
@@ -248,10 +247,19 @@ func TestServerCapturesReCaptchaPolicyThroughHandlerDecorators(t *testing.T) {
 			handler := test.wrap(HandlerFunc(func(*Conn, *Request) error { return nil }))
 			handler = ConcurrentRPCs(handler, tg.HelpGetConfigRequestTypeID)
 			handler = ConcurrentRPCBarriers(handler, tg.AuthLogOutRequestTypeID)
-			server := New(exchange.PrivateKey{}, 2, nil, handler, nil)
-			if server.allowReCaptcha != test.want {
-				t.Fatalf("server allowReCaptcha = %t, want %t", server.allowReCaptcha, test.want)
+			if got := handlerAllowsInvokeWithReCaptcha(handler); got != test.want {
+				t.Fatalf("allows invokeWithReCaptcha = %t, want %t", got, test.want)
 			}
 		})
+	}
+}
+
+func TestRequestBindsAuthorizationOnlyForTemporaryKeyBind(t *testing.T) {
+	body := encodeDispatchTestBody(t, &tg.AuthBindTempAuthKeyRequest{})
+	for _, temporaryKey := range []bool{false, true} {
+		got := requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, 1234, 1<<32, 0, true, temporaryKey)
+		if got != temporaryKey {
+			t.Errorf("temporaryKey=%t: auth.bindTempAuthKey classified as binding = %t", temporaryKey, got)
+		}
 	}
 }
