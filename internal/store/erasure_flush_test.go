@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -384,8 +385,8 @@ func TestErasureFlushSerialOrderAndImmutableConfirmation(t *testing.T) {
 	erasureFlushWantStored(t, ctx, q, s, map[int64]erasureFlushProof{1: first})
 }
 
-func erasureFlushPostgresAdvanceRefusals(t *testing.T) {
-	t.Helper()
+func TestErasureFlushAdvanceRefusals(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	storeDB := open(t)
 	q := store.QueriesForTest(storeDB)
@@ -508,18 +509,6 @@ func TestErasureFlushStaleGenerationConfirmRacesTakeover(t *testing.T) {
 		erasureFlushWantConfirm(t, ctx, q, s, 1, taken.Generation, different, 0)
 		erasureFlushWantStored(t, ctx, q, s, map[int64]erasureFlushProof{1: first})
 	})
-
-	// AdvanceErasureFlushClaim remains PostgreSQL-only, so keep these
-	// assertions under this test's PostgreSQL-only boundary.
-	t.Run("advance refusals", func(t *testing.T) {
-		t.Parallel()
-		erasureFlushPostgresAdvanceRefusals(t)
-	})
-
-	t.Run("closed stream refuses advance", func(t *testing.T) {
-		t.Parallel()
-		erasureFlushPostgresClosedStreamRefusesAdvance(t)
-	})
 }
 
 func erasureFlushConnect(t *testing.T, ctx context.Context, dsn string) *pgx.Conn {
@@ -557,16 +546,7 @@ func TestErasureFlushPredecessorSurvivesOutboxRemoval(t *testing.T) {
 	first := erasureFlushMatchingProof(confirmed, 1, 1)
 	erasureFlushWantConfirm(t, ctx, q, confirmed, 1, generation, first, 1)
 	removeOutbox(confirmed, 1)
-	if store.StoreIsSQLiteForTest(storeDB) {
-		if err := store.ExecStoreSQLForTest(ctx, storeDB, `
-			UPDATE erasure_flush_claim SET "position" = 2, generation = generation + 1
-			WHERE epoch = $1 AND stream_id = $2`, confirmed.epoch, confirmed.stream); err != nil {
-			t.Fatalf("position claim at confirmed seq 2: %v", err)
-		}
-		generation++
-	} else {
-		generation = erasureFlushMustAdvance(t, ctx, q, confirmed, holder, generation, 2)
-	}
+	generation = erasureFlushMustAdvance(t, ctx, q, confirmed, holder, generation, 2)
 	second := erasureFlushMatchingProof(confirmed, 2, 2)
 	erasureFlushWantConfirm(t, ctx, q, confirmed, 2, generation, second, 1)
 	erasureFlushWantStored(t, ctx, q, confirmed, map[int64]erasureFlushProof{1: first, 2: second})
@@ -622,8 +602,7 @@ func TestErasureFlushChecksumIsComputedOverCurrentRecord(t *testing.T) {
 
 // TestErasureFlushClosedStreamRefusesClaimOperationsAndConfirmation: a closed
 // stream refuses grant, takeover and confirmation; a repeated close keeps the
-// first marker, and another stream can still be confirmed. Advance is
-// PostgreSQL-only and is covered by TestErasureFlushPostgresClosedStreamRefusesAdvance.
+// first marker, and another stream can still be confirmed.
 func TestErasureFlushClosedStreamRefusesClaimOperationsAndConfirmation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -671,8 +650,8 @@ func TestErasureFlushClosedStreamRefusesClaimOperationsAndConfirmation(t *testin
 	erasureFlushWantStored(t, ctx, q, open, map[int64]erasureFlushProof{1: openFirst})
 }
 
-func erasureFlushPostgresClosedStreamRefusesAdvance(t *testing.T) {
-	t.Helper()
+func TestErasureFlushClosedStreamRefusesAdvance(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	storeDB := open(t)
 	q := store.QueriesForTest(storeDB)
@@ -689,4 +668,19 @@ func erasureFlushPostgresClosedStreamRefusesAdvance(t *testing.T) {
 	}
 	_, err := erasureFlushAdvance(ctx, q, closed, holder, generation, 2)
 	erasureFlushWantNoRow(t, "advance on a closed stream", err)
+}
+
+func TestErasureFlushAdvanceRejectsGenerationOverflow(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := open(t)
+	q := store.QueriesForTest(st)
+	stream := erasureFlushOutbox(t, ctx, q, 4, 1)
+	holder := erasureFlushHolder(t)
+	erasureFlushMustGrant(t, ctx, q, stream, holder, 1)
+	if err := store.ExecStoreSQLForTest(ctx, st, `UPDATE erasure_flush_claim SET generation = $1 WHERE stream_id = $2`, int64(math.MaxInt64), stream.stream); err != nil {
+		t.Fatal(err)
+	}
+	_, err := erasureFlushAdvance(ctx, q, stream, holder, math.MaxInt64, 1)
+	erasureFlushWantNoRow(t, "advance at maximum generation", err)
 }

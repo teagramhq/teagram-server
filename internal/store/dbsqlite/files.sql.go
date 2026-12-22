@@ -513,6 +513,208 @@ func (q *Queries) FileExistsForBlob(ctx context.Context, id int64) (bool, error)
 	return exists, err
 }
 
+const fileForDownload = `-- name: FileForDownload :one
+
+
+
+
+
+
+SELECT f.* FROM files f
+WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
+  AND (
+      EXISTS (
+          SELECT 1 FROM user_created_sticker_set_items i
+          JOIN user_created_sticker_sets s ON s.id = i.set_id AND s.is_live = true
+          WHERE i.file_id = f.id AND i.is_active = true
+      )
+      OR EXISTS (
+          SELECT 1 FROM user_created_sticker_sets s
+          WHERE s.thumb_file_id = f.id AND s.is_live = true
+      )
+      OR (
+          NOT EXISTS (
+              SELECT 1
+              FROM user_created_sticker_set_items i
+              JOIN user_created_sticker_sets s ON s.id = i.set_id
+              WHERE i.file_id = f.id AND s.is_live = false
+                AND (
+                    SELECT e.action
+                    FROM admin_sticker_set_events e
+                    WHERE e.set_id = s.id
+                    ORDER BY e.id DESC
+                    LIMIT 1
+                ) = 'takedown'
+          )
+          AND (
+              EXISTS (
+                  SELECT 1 FROM messages m
+                  WHERE m.owner_id = ?3 AND m.sticker_document_id = f.id
+                    AND m.deleted = 0
+                    AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+              )
+              OR EXISTS (
+                  SELECT 1 FROM channel_messages cm
+                  JOIN channel_participants cp
+                    ON cp.channel_id = cm.channel_id AND cp.user_id = ?3
+                  WHERE cm.sticker_document_id = f.id
+                    AND cm.deleted = 0
+                    AND cm.local_id > cp.available_min_id
+                    AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+                    AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+              )
+              OR (
+                  EXISTS (SELECT 1 FROM user_created_sticker_set_items i WHERE i.file_id = f.id)
+                  AND (
+                      EXISTS (
+                          SELECT 1
+                          FROM _sqlite_custom_emoji_message_references ref
+                              INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
+                          JOIN messages m ON m.owner_id = ref.scope_id AND m.local_id = ref.local_id
+                          WHERE ref.entity_type = 18 AND ref.scope_id = ?3 AND ref.file_id = f.id
+                            AND (ref.source_kind = 0 OR (ref.source_kind = 2 AND EXISTS (
+                                SELECT 1 FROM poll_message_copies copy
+                                WHERE copy.owner_id = ref.scope_id AND copy.local_id = ref.local_id
+                                  AND sqlite_text_array_contains(copy.custom_emoji_document_ids, CAST(f.id AS TEXT))
+                            )))
+                            AND m.deleted = 0
+                            AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+                      )
+                      OR EXISTS (
+                          SELECT 1
+                          FROM _sqlite_poll_copy_emoji_document_ids ref
+                              INDEXED BY _sqlite_poll_copy_emoji_document_ids_lookup_idx
+                          JOIN poll_message_copies copy
+                            ON copy.owner_id = ref.scope_id AND copy.local_id = ref.local_id
+                          JOIN messages m ON m.owner_id = copy.owner_id AND m.local_id = copy.local_id
+                          WHERE ref.copy_kind = 2 AND ref.scope_id = ?3 AND ref.file_id = CAST(f.id AS TEXT)
+                            AND sqlite_text_array_contains(copy.custom_emoji_document_ids, CAST(f.id AS TEXT))
+                            AND m.deleted = 0
+                            AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+                      )
+                      OR EXISTS (
+                          SELECT 1
+                          FROM channel_participants cp
+                          CROSS JOIN _sqlite_custom_emoji_message_references ref
+                              INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
+                            ON ref.scope_id = cp.channel_id AND ref.entity_type = 18 AND ref.file_id = f.id
+                          JOIN channel_messages cm ON cm.channel_id = ref.scope_id AND cm.local_id = ref.local_id
+                          WHERE cp.user_id = ?3 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+                            AND (ref.source_kind = 1 OR (ref.source_kind = 3 AND EXISTS (
+                                SELECT 1 FROM channel_poll_messages copy
+                                JOIN channels c ON c.id = copy.channel_id AND c.deleted_at IS NULL
+                                WHERE copy.channel_id = ref.scope_id AND copy.local_id = ref.local_id
+                                  AND sqlite_text_array_contains(copy.custom_emoji_document_ids, CAST(f.id AS TEXT))
+                            )))
+                            AND cm.local_id > cp.available_min_id
+                            AND cm.deleted = 0
+                            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+                      )
+                      OR EXISTS (
+                          SELECT 1
+                          FROM channel_participants cp
+                          CROSS JOIN _sqlite_poll_copy_emoji_document_ids ref
+                              INDEXED BY _sqlite_poll_copy_emoji_document_ids_lookup_idx
+                            ON ref.copy_kind = 3 AND ref.scope_id = cp.channel_id AND ref.file_id = CAST(f.id AS TEXT)
+                          JOIN channel_poll_messages copy
+                            ON copy.channel_id = ref.scope_id AND copy.local_id = ref.local_id
+                          JOIN channels c ON c.id = copy.channel_id AND c.deleted_at IS NULL
+                          JOIN channel_messages cm ON cm.channel_id = copy.channel_id AND cm.local_id = copy.local_id
+                          WHERE cp.user_id = ?3 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+                            AND sqlite_text_array_contains(copy.custom_emoji_document_ids, CAST(f.id AS TEXT))
+                            AND cm.local_id > cp.available_min_id
+                            AND cm.deleted = 0
+                            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+                      )
+                  )
+              )
+          )
+      )
+      OR (
+          NOT EXISTS (
+              SELECT 1 FROM user_created_sticker_set_items i WHERE i.file_id = f.id
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM user_created_sticker_sets s WHERE s.thumb_file_id = f.id
+          )
+          AND (
+              EXISTS (
+                  SELECT 1 FROM messages m
+                  WHERE m.owner_id = ?3 AND m.file_id = f.id AND m.file_id <> 0 AND m.deleted = 0
+                    AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+              )
+              OR EXISTS (
+                  SELECT 1 FROM channel_messages cm
+                  JOIN channel_participants cp
+                    ON cp.channel_id = cm.channel_id AND cp.user_id = ?3
+                  WHERE cm.file_id = f.id
+                    AND cm.deleted = 0
+                    AND cm.local_id > cp.available_min_id
+                    AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+                    AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+              )
+          )
+      )
+  );
+`
+
+type FileForDownloadParams struct {
+	ID         int64
+	AccessHash int64
+	OwnerID    int64
+}
+
+// FileForDownload is the one-query download authorization gate. Matching (id,
+// access_hash) is wire compatibility and defence in depth. A live user sticker
+// set is a public entitlement; once a file has any set-item reference, ordinary
+// file-message entitlement cannot bypass its live-state check. A caller's own
+// visible message retains removed-item bytes after an owner edit; the latest
+// admin takedown event suppresses that historical entitlement.
+// messages is per-owner — one row per entitled account, and one per member on a
+// chat fan-out — so the set of accounts allowed to read a file is already
+// enumerated on disk and needs no separate membership model. Channels are the
+// exception, and the channel EXISTS is why: a channel post writes ONE
+// channel_messages row and no per-member row at all, so entitlement there has
+// to be computed from membership rather than read off an enumeration.
+// banned_until is part of that computation — a banned member keeps their
+// channel_participants row, and without the predicate that retained row would
+// be an entitlement instead of a record, making a ban cosmetic for exactly the
+// content worth exfiltrating.
+//
+// Consequences that follow from putting it here rather than in the handler:
+// deleteMessages soft-deletes both sides, so deleting a media message actually
+// revokes retrieval instead of being cosmetic; and an (id, access_hash) pair
+// pasted to an account that never received the file is inert.
+//
+// Every rejection returns pgx.ErrNoRows, which the caller maps to ONE error.
+// files.id is dense BIGSERIAL, so distinguishing "no such file" from "wrong
+// hash" from "not yours" would turn this into an enumeration oracle over every
+// file on the server.
+// The messages file index is partial on file_id <> 0. files.id's positive
+// check makes that predicate redundant for a matching file, but Postgres
+// cannot prove it from file_id = f.id while f is an outer row. Keep the
+// explicit predicate in each message entitlement check below.
+func (q *Queries) FileForDownload(ctx context.Context, arg FileForDownloadParams) (File, error) {
+	row := q.db.QueryRowContext(ctx, fileForDownload, arg.ID, arg.AccessHash, arg.OwnerID)
+	var i File
+	err := row.Scan(
+		&i.ID,
+		&i.UploaderID,
+		&i.AccessHash,
+		&i.Size,
+		&i.MimeType,
+		&i.FileName,
+		&i.Stored,
+		&i.Date,
+		&i.SubtypeRights,
+		&i.MediaKind,
+		&i.Width,
+		&i.Height,
+		&i.ContentSha256,
+	)
+	return i, err
+}
+
 const fileMediaRightsForPost = `-- name: FileMediaRightsForPost :one
 SELECT id, media_kind, subtype_rights FROM files WHERE id = ?1;
 

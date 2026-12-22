@@ -7,7 +7,7 @@ import (
 	"fmt"
 )
 
-const customEmojiReferenceBackfillBatchSize = 500
+const customEmojiBackfillBatchSize = 500
 
 type customEmojiReferenceBackfillSource struct {
 	kind        int64
@@ -74,7 +74,7 @@ func backfillCustomEmojiReferenceSource(ctx context.Context, db *sql.DB, source 
 			FROM _sqlite_custom_emoji_reference_backfill
 			WHERE source_kind = ?
 		`, source.kind).Scan(&lastScopeID, &lastLocalID, &highScopeID, &highLocalID, &complete); err != nil {
-			return rollbackCustomEmojiReferenceBatch(tx, fmt.Errorf("read progress: %w", err))
+			return rollbackSQLiteBackfillBatch(tx, fmt.Errorf("read progress: %w", err))
 		}
 		if complete != 0 {
 			if err := tx.Commit(); err != nil {
@@ -92,7 +92,7 @@ func backfillCustomEmojiReferenceSource(ctx context.Context, db *sql.DB, source 
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE _sqlite_custom_emoji_reference_backfill SET complete = 1 WHERE source_kind = ?
 				`, source.kind); err != nil {
-					return rollbackCustomEmojiReferenceBatch(tx, fmt.Errorf("mark empty source complete: %w", err))
+					return rollbackSQLiteBackfillBatch(tx, fmt.Errorf("mark empty source complete: %w", err))
 				}
 				if err := tx.Commit(); err != nil {
 					return fmt.Errorf("commit empty source: %w", err)
@@ -100,13 +100,13 @@ func backfillCustomEmojiReferenceSource(ctx context.Context, db *sql.DB, source 
 				return nil
 			}
 			if err != nil {
-				return rollbackCustomEmojiReferenceBatch(tx, fmt.Errorf("read high-water mark: %w", err))
+				return rollbackSQLiteBackfillBatch(tx, fmt.Errorf("read high-water mark: %w", err))
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE _sqlite_custom_emoji_reference_backfill
 				SET high_scope_id = ?, high_local_id = ? WHERE source_kind = ?
 			`, highScopeID.Int64, highLocalID.Int64, source.kind); err != nil {
-				return rollbackCustomEmojiReferenceBatch(tx, fmt.Errorf("save high-water mark: %w", err))
+				return rollbackSQLiteBackfillBatch(tx, fmt.Errorf("save high-water mark: %w", err))
 			}
 		}
 
@@ -118,13 +118,13 @@ func backfillCustomEmojiReferenceSource(ctx context.Context, db *sql.DB, source 
 			WHERE %s ORDER BY scope_id, local_id LIMIT 1 OFFSET ?
 		`, source.rowsSQL, customEmojiReferenceRangePredicate(lastScopeID.Valid))
 		keyArgs := customEmojiReferenceRangeArgs(lastScopeID, lastLocalID, highScopeID, highLocalID)
-		keyArgs = append(keyArgs, customEmojiReferenceBackfillBatchSize-1)
+		keyArgs = append(keyArgs, customEmojiBackfillBatchSize-1)
 		err = tx.QueryRowContext(ctx, keyQuery, keyArgs...).Scan(&endScopeID, &endLocalID)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			completeBatch = true
 		case err != nil:
-			return rollbackCustomEmojiReferenceBatch(tx, fmt.Errorf("read batch boundary: %w", err))
+			return rollbackSQLiteBackfillBatch(tx, fmt.Errorf("read batch boundary: %w", err))
 		default:
 			completeBatch = endScopeID == highScopeID.Int64 && endLocalID == highLocalID.Int64
 		}
@@ -158,9 +158,9 @@ func backfillCustomEmojiReferenceSource(ctx context.Context, db *sql.DB, source 
 		insertArgs := make([]any, 0, 6)
 		insertArgs = append(insertArgs, source.kind)
 		insertArgs = append(insertArgs, customEmojiReferenceRangeArgs(lastScopeID, lastLocalID, highScopeID, highLocalID)...)
-		insertArgs = append(insertArgs, customEmojiReferenceBackfillBatchSize)
+		insertArgs = append(insertArgs, customEmojiBackfillBatchSize)
 		if _, err := tx.ExecContext(ctx, insertQuery, insertArgs...); err != nil {
-			return rollbackCustomEmojiReferenceBatch(tx, fmt.Errorf("insert batch references: %w", err))
+			return rollbackSQLiteBackfillBatch(tx, fmt.Errorf("insert batch references: %w", err))
 		}
 		completeFlag := 0
 		if completeBatch {
@@ -171,7 +171,7 @@ func backfillCustomEmojiReferenceSource(ctx context.Context, db *sql.DB, source 
 			SET last_scope_id = ?, last_local_id = ?, complete = ?
 			WHERE source_kind = ?
 		`, endScopeID, endLocalID, completeFlag, source.kind); err != nil {
-			return rollbackCustomEmojiReferenceBatch(tx, fmt.Errorf("save batch progress: %w", err))
+			return rollbackSQLiteBackfillBatch(tx, fmt.Errorf("save batch progress: %w", err))
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("commit batch: %w", err)
@@ -197,6 +197,6 @@ func customEmojiReferenceRangeArgs(lastScopeID, lastLocalID, highScopeID, highLo
 	return append(args, highScopeID.Int64, highLocalID.Int64)
 }
 
-func rollbackCustomEmojiReferenceBatch(tx *sql.Tx, cause error) error {
+func rollbackSQLiteBackfillBatch(tx *sql.Tx, cause error) error {
 	return errors.Join(cause, tx.Rollback())
 }

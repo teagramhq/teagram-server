@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"math"
+	"math/big"
 	"net/netip"
 	"net/url"
 	"os"
@@ -1120,6 +1121,9 @@ func openWithMigrationsAndWriterGroup(ctx context.Context, path string, key []by
 	if err := backfillCustomEmojiMessageReferences(ctx, writer); err != nil {
 		return nil, closeWriterOnError(writer, err)
 	}
+	if err := backfillCustomEmojiPollCopyIDs(ctx, writer); err != nil {
+		return nil, closeWriterOnError(writer, err)
+	}
 	if err := backfillGlobalSearchPostings(ctx, writer); err != nil {
 		return nil, closeWriterOnError(writer, fmt.Errorf("sqlite: backfill global search postings: %w", err))
 	}
@@ -1336,6 +1340,7 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		{"sqlite_text_array_valid", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayValid},
 		{"sqlite_text_array_contains", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayContains},
 		{"sqlite_text_array_equals", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteTextArrayEquals},
+		{"sqlite_json_equal", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteJSONEqual},
 		{"sqlite_blob_from_base64", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobFromBase64},
 		{"sqlite_greatest", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteGreatest},
 		{"sqlite_least", -1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteLeast},
@@ -1598,6 +1603,67 @@ func sqliteTextArrayEquals(ctx sqlite3.Context, args ...sqlite3.Value) {
 		}
 	}
 	ctx.ResultBool(true)
+}
+
+func sqliteJSONEqual(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL || args[1].Type() == sqlite3.NULL {
+		ctx.ResultBool(args[0].Type() == sqlite3.NULL && args[1].Type() == sqlite3.NULL)
+		return
+	}
+	decode := func(raw []byte) (any, bool) {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			return nil, false
+		}
+		var trailing any
+		if err := decoder.Decode(&trailing); err != io.EOF {
+			return nil, false
+		}
+		return value, true
+	}
+	left, leftOK := decode(args[0].RawText())
+	right, rightOK := decode(args[1].RawText())
+	ctx.ResultBool(leftOK && rightOK && sqliteJSONValuesEqual(left, right))
+}
+
+func sqliteJSONValuesEqual(left, right any) bool {
+	switch left := left.(type) {
+	case json.Number:
+		rightNumber, ok := right.(json.Number)
+		if !ok {
+			return false
+		}
+		leftRat, leftOK := new(big.Rat).SetString(left.String())
+		rightRat, rightOK := new(big.Rat).SetString(rightNumber.String())
+		return leftOK && rightOK && leftRat.Cmp(rightRat) == 0
+	case []any:
+		rightArray, ok := right.([]any)
+		if !ok || len(left) != len(rightArray) {
+			return false
+		}
+		for i := range left {
+			if !sqliteJSONValuesEqual(left[i], rightArray[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		rightObject, ok := right.(map[string]any)
+		if !ok || len(left) != len(rightObject) {
+			return false
+		}
+		for key, value := range left {
+			rightValue, ok := rightObject[key]
+			if !ok || !sqliteJSONValuesEqual(value, rightValue) {
+				return false
+			}
+		}
+		return true
+	default:
+		return reflect.DeepEqual(left, right)
+	}
 }
 
 func sqliteBlobFromBase64(ctx sqlite3.Context, args ...sqlite3.Value) {

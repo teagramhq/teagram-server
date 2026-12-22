@@ -523,8 +523,25 @@ func (q *sqliteQuerier) AdvanceChatReadInbox(ctx context.Context, arg db.Advance
 }
 
 func (q *sqliteQuerier) AdvanceErasureFlushClaim(ctx context.Context, arg db.AdvanceErasureFlushClaimParams) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "AdvanceErasureFlushClaim"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.AdvanceErasureFlushClaimParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.AdvanceErasureFlushClaim(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) AdvanceReadInbox(ctx context.Context, arg db.AdvanceReadInboxParams) (db.AdvanceReadInboxRow, error) {
@@ -5936,8 +5953,25 @@ func (q *sqliteQuerier) EnsureUpdateState(ctx context.Context, userID int64) err
 }
 
 func (q *sqliteQuerier) EntitledUserIDs(ctx context.Context, arg db.EntitledUserIDsParams) ([]any, error) {
-	var zero0 []any
-	return zero0, &QueryNotPortedError{Query: "EntitledUserIDs"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.EntitledUserIDsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []any
+		return zero, err
+	}
+	sqliteResult, err := q.queries.EntitledUserIDs(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []any
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]any](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []any
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) ErasureEpochCompletionTotal(ctx context.Context) (int64, error) {
@@ -6159,8 +6193,25 @@ func (q *sqliteQuerier) ErasureStreamCounterTotal(ctx context.Context) (int64, e
 }
 
 func (q *sqliteQuerier) EvaluateLastSeenPrivacy(ctx context.Context, arg db.EvaluateLastSeenPrivacyParams) ([]db.EvaluateLastSeenPrivacyRow, error) {
-	var zero0 []db.EvaluateLastSeenPrivacyRow
-	return zero0, &QueryNotPortedError{Query: "EvaluateLastSeenPrivacy"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.EvaluateLastSeenPrivacyParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.EvaluateLastSeenPrivacyRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.EvaluateLastSeenPrivacy(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.EvaluateLastSeenPrivacyRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.EvaluateLastSeenPrivacyRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.EvaluateLastSeenPrivacyRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) EvaluateLastSeenPrivacyForViewer(ctx context.Context, arg db.EvaluateLastSeenPrivacyForViewerParams) ([]db.EvaluateLastSeenPrivacyForViewerRow, error) {
@@ -6455,8 +6506,25 @@ func (q *sqliteQuerier) FileExistsForBlob(ctx context.Context, id int64) (bool, 
 }
 
 func (q *sqliteQuerier) FileForDownload(ctx context.Context, arg db.FileForDownloadParams) (db.File, error) {
-	var zero0 db.File
-	return zero0, &QueryNotPortedError{Query: "FileForDownload"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.FileForDownloadParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.File
+		return zero, err
+	}
+	sqliteResult, err := q.queries.FileForDownload(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.File
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.File](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.File
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) FileMediaRightsForPost(ctx context.Context, id int64) (db.FileMediaRightsForPostRow, error) {
@@ -6966,8 +7034,25 @@ func (q *sqliteQuerier) GetPublicSendCodeIPPhoneNextExpiry(ctx context.Context, 
 }
 
 func (q *sqliteQuerier) GetPublicSendCodeIPPhoneUsage(ctx context.Context, arg db.GetPublicSendCodeIPPhoneUsageParams) (db.GetPublicSendCodeIPPhoneUsageRow, error) {
-	var zero0 db.GetPublicSendCodeIPPhoneUsageRow
-	return zero0, &QueryNotPortedError{Query: "GetPublicSendCodeIPPhoneUsage"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.GetPublicSendCodeIPPhoneUsageParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.GetPublicSendCodeIPPhoneUsageRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.GetPublicSendCodeIPPhoneUsage(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.GetPublicSendCodeIPPhoneUsageRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.GetPublicSendCodeIPPhoneUsageRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.GetPublicSendCodeIPPhoneUsageRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) GetRateLimitExpiresAt(ctx context.Context, arg db.GetRateLimitExpiresAtParams) (pgtype.Timestamptz, error) {
@@ -7081,8 +7166,25 @@ func (q *sqliteQuerier) GetSendCodeIPPhoneNextExpiry(ctx context.Context, ipKey 
 }
 
 func (q *sqliteQuerier) GetSendCodeIPPhoneUsage(ctx context.Context, arg db.GetSendCodeIPPhoneUsageParams) (db.GetSendCodeIPPhoneUsageRow, error) {
-	var zero0 db.GetSendCodeIPPhoneUsageRow
-	return zero0, &QueryNotPortedError{Query: "GetSendCodeIPPhoneUsage"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.GetSendCodeIPPhoneUsageParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.GetSendCodeIPPhoneUsageRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.GetSendCodeIPPhoneUsage(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.GetSendCodeIPPhoneUsageRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.GetSendCodeIPPhoneUsageRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.GetSendCodeIPPhoneUsageRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) GetState(ctx context.Context, userID int64) (db.UpdateState, error) {
@@ -7929,11 +8031,23 @@ func (q *sqliteQuerier) InsertFileUploadGrant(ctx context.Context, arg db.Insert
 }
 
 func (q *sqliteQuerier) InsertLastSeenPrivacyAllowedUsers(ctx context.Context, arg db.InsertLastSeenPrivacyAllowedUsersParams) error {
-	return &QueryNotPortedError{Query: "InsertLastSeenPrivacyAllowedUsers"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertLastSeenPrivacyAllowedUsersParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.InsertLastSeenPrivacyAllowedUsers(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) InsertLastSeenPrivacyDisallowedUsers(ctx context.Context, arg db.InsertLastSeenPrivacyDisallowedUsersParams) error {
-	return &QueryNotPortedError{Query: "InsertLastSeenPrivacyDisallowedUsers"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertLastSeenPrivacyDisallowedUsersParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.InsertLastSeenPrivacyDisallowedUsers(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) InsertMessage(ctx context.Context, arg db.InsertMessageParams) error {
@@ -11441,8 +11555,25 @@ func (q *sqliteQuerier) SaveTemporaryAuthKey(ctx context.Context, arg db.SaveTem
 }
 
 func (q *sqliteQuerier) SavedGIFs(ctx context.Context, arg db.SavedGIFsParams) ([]db.File, error) {
-	var zero0 []db.File
-	return zero0, &QueryNotPortedError{Query: "SavedGIFs"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.SavedGIFsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.File
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SavedGIFs(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.File
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.File](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.File
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) SearchChannelPostsPage(ctx context.Context, arg db.SearchChannelPostsPageParams) ([]db.SearchChannelPostsPageRow, error) {
@@ -12227,8 +12358,25 @@ func (q *sqliteQuerier) SetChatTitle(ctx context.Context, arg db.SetChatTitlePar
 }
 
 func (q *sqliteQuerier) SetCodeByHashAndPhone(ctx context.Context, arg db.SetCodeByHashAndPhoneParams) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "SetCodeByHashAndPhone"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.SetCodeByHashAndPhoneParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SetCodeByHashAndPhone(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) SetDeleted(ctx context.Context, arg db.SetDeletedParams) (int64, error) {
@@ -13057,13 +13205,47 @@ func (q *sqliteQuerier) TryConsumeSendCodeIPCall(ctx context.Context, arg db.Try
 }
 
 func (q *sqliteQuerier) UnbindAuthKeyForLogout(ctx context.Context, id int64) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "UnbindAuthKeyForLogout"}
+	sqliteArg0, err := sqliteConvert[int64](id)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UnbindAuthKeyForLogout(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) UnbindOtherAuthKeysForOwner(ctx context.Context, arg db.UnbindOtherAuthKeysForOwnerParams) ([]db.UnbindOtherAuthKeysForOwnerRow, error) {
-	var zero0 []db.UnbindOtherAuthKeysForOwnerRow
-	return zero0, &QueryNotPortedError{Query: "UnbindOtherAuthKeysForOwner"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.UnbindOtherAuthKeysForOwnerParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UnbindOtherAuthKeysForOwnerRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UnbindOtherAuthKeysForOwner(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UnbindOtherAuthKeysForOwnerRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.UnbindOtherAuthKeysForOwnerRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UnbindOtherAuthKeysForOwnerRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) UninstallStickerSet(ctx context.Context, arg db.UninstallStickerSetParams) (int64, error) {
