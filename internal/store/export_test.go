@@ -727,6 +727,12 @@ func StorePool(s *Store) *pgxpool.Pool {
 	return postgres.pool
 }
 
+// StoreUsesSQLiteForTest reports the Store's test dialect.
+func StoreUsesSQLiteForTest(s *Store) bool {
+	_, ok := s.pool.(*sqlitePool)
+	return ok
+}
+
 // StoreDBTXForTest returns dialect-neutral database operations for tests that
 // seed or inspect raw fixture rows.
 func StoreDBTXForTest(s *Store) DBTX { return s.pool }

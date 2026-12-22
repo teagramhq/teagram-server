@@ -249,7 +249,18 @@ func (h *handlers) handleCreateChat(r *mtproto.Request) (bin.Encoder, error) {
 		ChatID: chat.ID, FromID: r.UserID, Text: title, Action: store.ChatActionCreate,
 	})
 	if errors.Is(err, store.ErrNotMember) {
-		return nil, errPeerIDInvalid
+		h.log.Warn("create chat announcement skipped", "chat_id", chat.ID, "user_id", r.UserID, "err", err)
+		wireChat, renderErr := h.chatToTL(completionCtx, chat, len(roster), r.UserID)
+		if renderErr != nil {
+			h.log.Error("create chat response", "chat_id", chat.ID, "err", renderErr)
+			return nil, errInternal
+		}
+		ups := &tg.Updates{
+			Updates: []tg.UpdateClass{},
+			Chats:   []tg.ChatClass{wireChat},
+			Date:    int(h.now().Unix()),
+		}
+		return &tg.MessagesInvitedUsers{Updates: ups, MissingInvitees: missing}, nil
 	}
 	if err != nil {
 		h.log.Error("create chat announce", "chat_id", chat.ID, "err", err)

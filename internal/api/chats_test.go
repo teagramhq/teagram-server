@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/teagramhq/teagram-server/internal/api"
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -110,6 +112,103 @@ func TestHandleCreateChatUnauthorized(t *testing.T) {
 	_, err := api.CreateChatForTest(s, 0, &tg.MessagesCreateChatRequest{Title: "Team"})
 	if msg := rpcMessage(t, err); msg != "AUTH_KEY_UNREGISTERED" {
 		t.Fatalf("unbound create: got %s, want AUTH_KEY_UNREGISTERED", msg)
+	}
+}
+
+func TestHandleCreateChatReturnsCommittedChatAfterCreatorDeletion(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s, dsn := openStoreDSN(t)
+	creator, err := s.CreateUser(ctx, "+15551292021")
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := s.CreateUser(ctx, "+15551292022")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }() //nolint:errcheck // no-op after commit
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", creator.ID); err != nil {
+		t.Fatalf("hold announcement owner lock: %v", err)
+	}
+	type result struct {
+		response bin.Encoder
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		response, err := api.CreateChatForTest(s, creator.ID, &tg.MessagesCreateChatRequest{
+			Title: "Committed chat",
+			Users: inputUsers(creator.ID, member.ID),
+		})
+		done <- result{response, err}
+	}()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting bool
+		if err := pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_stat_activity
+				WHERE datname = current_database()
+				  AND pid <> pg_backend_pid()
+				  AND wait_event_type = 'Lock'
+				  AND wait_event = 'advisory'
+				  AND query LIKE '%pg_advisory_xact_lock%'
+			)`).Scan(&waiting); err != nil {
+			t.Fatalf("inspect create chat announcement lock: %v", err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("create chat did not reach its announcement lock: %v", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+	if _, err := pool.Exec(ctx, "UPDATE users SET deleted_at = now() WHERE id = $1", creator.ID); err != nil {
+		t.Fatalf("tombstone creator between create and announcement: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("release announcement owner lock: %v", err)
+	}
+
+	var created result
+	select {
+	case created = <-done:
+	case <-ctx.Done():
+		t.Fatal("create chat RPC did not return after releasing announcement lock")
+	}
+	if created.err != nil {
+		t.Fatalf("create chat RPC returned an error after chat commit: %v", created.err)
+	}
+	assertEncodes(t, created.response)
+	invited, ok := created.response.(*tg.MessagesInvitedUsers)
+	if !ok {
+		t.Fatalf("create chat response = %T, want MessagesInvitedUsers", created.response)
+	}
+	updates, ok := invited.Updates.(*tg.Updates)
+	if !ok || len(updates.Updates) != 0 || len(updates.Chats) != 1 {
+		t.Fatalf("create chat updates = %+v, want committed chat and no announcement", invited.Updates)
+	}
+	chat, ok := updates.Chats[0].(*tg.Chat)
+	if !ok {
+		t.Fatalf("create chat payload = %T, want basic chat", updates.Chats[0])
+	}
+	if stored, found, err := s.ChatByID(ctx, chat.ID); err != nil || !found || stored.Title != "Committed chat" {
+		t.Fatalf("committed chat %d = %+v, found=%v err=%v", chat.ID, stored, found, err)
 	}
 }
 

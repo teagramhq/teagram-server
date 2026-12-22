@@ -121,7 +121,7 @@ func (q *Queries) GetChannelByUsername(ctx context.Context, handle string) (Chan
 const getUserByUsername = `-- name: GetUserByUsername :one
 
 
-SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at,
+SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at, u.deleted_at,
        un.handle AS username, u.kind,
        COALESCE(u.emoji_status_document_id, CAST(0 AS INTEGER)) AS emoji_status_document_id
 FROM users u
@@ -138,6 +138,7 @@ type GetUserByUsernameRow struct {
 	CreatedAt             pgtype.Timestamptz
 	IsOnline              bool
 	LastSeenAt            pgtype.Timestamptz
+	DeletedAt             pgtype.Timestamptz
 	Username              string
 	Kind                  string
 	EmojiStatusDocumentID *int64
@@ -156,6 +157,7 @@ func (q *Queries) GetUserByUsername(ctx context.Context, handle string) (GetUser
 		&i.CreatedAt,
 		&i.IsOnline,
 		&i.LastSeenAt,
+		&i.DeletedAt,
 		&i.Username,
 		&i.Kind,
 		&i.EmojiStatusDocumentID,

@@ -179,6 +179,7 @@ func (s *Store) UsernameByHandle(ctx context.Context, handle string) (UsernameRe
 				CreatedAt:             u.CreatedAt,
 				IsOnline:              u.IsOnline,
 				LastSeenAt:            u.LastSeenAt,
+				DeletedAt:             u.DeletedAt,
 				Username:              &u.Username,
 				EmojiStatusDocumentID: u.EmojiStatusDocumentID,
 			}, statusSnapshot)}, true, nil

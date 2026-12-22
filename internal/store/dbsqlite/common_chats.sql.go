@@ -32,8 +32,10 @@ WITH common_chats AS (
     FROM chats AS c
     JOIN chat_participants AS viewer
       ON viewer.chat_id = c.id AND viewer.user_id = CAST(?1 AS INTEGER)
+    JOIN users AS viewer_user ON viewer_user.id = viewer.user_id AND viewer_user.deleted_at IS NULL
     JOIN chat_participants AS target
       ON target.chat_id = c.id AND target.user_id = CAST(?2 AS INTEGER)
+    JOIN users AS target_user ON target_user.id = target.user_id AND target_user.deleted_at IS NULL
     JOIN chat_participants AS all_members ON all_members.chat_id = c.id
     GROUP BY c.id
 

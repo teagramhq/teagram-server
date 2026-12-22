@@ -375,6 +375,27 @@ func testCreateChatTombstoneRace(t *testing.T, deletionFirst bool) {
 	defer cancel()
 	b := mustUser(t, s, "+15551509108")
 	a := mustUser(t, s, "+15551509109")
+	if store.StoreUsesSQLiteForTest(s) {
+		if deletionFirst {
+			tombstoneUser(t, s, b.ID)
+		}
+		chat, err := s.CreateChat(ctx, a.ID, "race", []int64{b.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !deletionFirst {
+			tombstoneUser(t, s, b.ID)
+		}
+		member, err := s.IsMember(ctx, chat.ID, b.ID)
+		if err != nil || member == deletionFirst {
+			t.Fatalf("member = %v, err = %v, deletion first = %v", member, err, deletionFirst)
+		}
+		_, pts, _, err := s.SendChatMessage(ctx, store.FanOut{ChatID: chat.ID, FromID: a.ID, Text: "race", Action: store.ChatActionCreate})
+		if err != nil || len(pts) != 1 || pts[a.ID] != 1 || statePts(t, s, b.ID) != 0 {
+			t.Fatalf("announcement: %v, %v", pts, err)
+		}
+		return
+	}
 	pool := store.StorePool(s)
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -431,6 +452,21 @@ func testCreateChatTombstoneRace(t *testing.T, deletionFirst bool) {
 	_, pts, _, err := s.SendChatMessage(ctx, store.FanOut{ChatID: r.chat.ID, FromID: a.ID, Text: "race", Action: store.ChatActionCreate})
 	if err != nil || len(pts) != 1 || pts[a.ID] != 1 || statePts(t, s, b.ID) != 0 {
 		t.Fatalf("announcement: %v, %v", pts, err)
+	}
+}
+
+func TestCreateChatTombstoneRace(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		deletionFirst bool
+	}{
+		{name: "deletion first", deletionFirst: true},
+		{name: "membership commit first", deletionFirst: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			testCreateChatTombstoneRace(t, tc.deletionFirst)
+		})
 	}
 }
 
@@ -652,6 +688,23 @@ func TestDeletedCreatorCommonSupergroup(t *testing.T) {
 	check(1)
 	tombstoneUser(t, s, creator.ID)
 	check(0)
+}
+
+func TestDeletedUserBasicChatNotCommon(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := t.Context()
+	a := mustUser(t, s, "+15551509169")
+	b := mustUser(t, s, "+15551509170")
+	chatWith(t, s, a, b)
+	tombstoneUser(t, s, b.ID)
+
+	for viewer, target := range map[int64]int64{a.ID: b.ID, b.ID: a.ID} {
+		page, err := s.CommonChatsForUsers(ctx, viewer, target, 0, 10)
+		if err != nil || len(page.Chats) != 0 || page.Count != 0 {
+			t.Errorf("viewer %d common chats = %+v, %v, want empty page", viewer, page, err)
+		}
+	}
 }
 
 func TestDeletedPartyCannotAcceptSecretChat(t *testing.T) {
