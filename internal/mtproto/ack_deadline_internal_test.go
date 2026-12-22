@@ -432,7 +432,9 @@ func TestDispatchPreservesDueAckDuringReceiptLookup(t *testing.T) {
 		)
 		first, second := make(chan struct{}), make(chan struct{})
 		var handled []int64
-		server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+		// Exercise the real dispatch ACK enqueue after claimReadAhead marks the
+		// second frame as dispatching.
+		handler := NewDispatcher().HandleFunc(tg.HelpGetConfigRequestTypeID, func(c *Conn, req *Request) error {
 			handled = append(handled, req.MsgID)
 			if req.MsgID == firstID {
 				<-first
@@ -440,7 +442,8 @@ func TestDispatchPreservesDueAckDuringReceiptLookup(t *testing.T) {
 				<-second
 			}
 			return c.SendResult(req, &tg.BoolTrue{})
-		}), nil)
+		})
+		server := New(exchange.PrivateKey{}, 2, store, handler, nil)
 		ctx := t.Context()
 		served := make(chan error, 1)
 		go func() { served <- server.serveConnWithContexts(ctx, ctx, frames, netip.Addr{}, nil, nil) }()
