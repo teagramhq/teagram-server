@@ -589,8 +589,25 @@ func (q *sqliteQuerier) AdvanceReadOutbox(ctx context.Context, arg db.AdvanceRea
 }
 
 func (q *sqliteQuerier) AlbumPhotoFilesForUpload(ctx context.Context, arg db.AlbumPhotoFilesForUploadParams) ([]db.File, error) {
-	var zero0 []db.File
-	return zero0, &QueryNotPortedError{Query: "AlbumPhotoFilesForUpload"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.AlbumPhotoFilesForUploadParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.File
+		return zero, err
+	}
+	sqliteResult, err := q.queries.AlbumPhotoFilesForUpload(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.File
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.File](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.File
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) AllocateErasureStreamPosition(ctx context.Context, arg db.AllocateErasureStreamPositionParams) (int64, error) {
@@ -616,8 +633,19 @@ func (q *sqliteQuerier) AllocateErasureStreamPosition(ctx context.Context, arg d
 }
 
 func (q *sqliteQuerier) AllocatedFileIDCeiling(ctx context.Context) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "AllocatedFileIDCeiling"}
+	sqliteResult, err := q.queries.AllocatedFileIDCeiling(ctx)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) ArchiveUserCreatedStickerSetItem(ctx context.Context, arg db.ArchiveUserCreatedStickerSetItemParams) (int64, error) {
@@ -3502,8 +3530,25 @@ func (q *sqliteQuerier) CommitDialogFilterMutation(ctx context.Context, arg db.C
 }
 
 func (q *sqliteQuerier) CommonChatsForUsers(ctx context.Context, arg db.CommonChatsForUsersParams) ([]db.CommonChatsForUsersRow, error) {
-	var zero0 []db.CommonChatsForUsersRow
-	return zero0, &QueryNotPortedError{Query: "CommonChatsForUsers"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.CommonChatsForUsersParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.CommonChatsForUsersRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.CommonChatsForUsers(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.CommonChatsForUsersRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.CommonChatsForUsersRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.CommonChatsForUsersRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) CompleteChannelDeletionPosts(ctx context.Context, channelID int64) (int64, error) {
@@ -3683,8 +3728,25 @@ func (q *sqliteQuerier) ConsumeSignupTurnstileCodeForUsername(ctx context.Contex
 }
 
 func (q *sqliteQuerier) ConsumeUploadGrants(ctx context.Context, arg db.ConsumeUploadGrantsParams) ([]db.ConsumeUploadGrantsRow, error) {
-	var zero0 []db.ConsumeUploadGrantsRow
-	return zero0, &QueryNotPortedError{Query: "ConsumeUploadGrants"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.ConsumeUploadGrantsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ConsumeUploadGrantsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ConsumeUploadGrants(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ConsumeUploadGrantsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ConsumeUploadGrantsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ConsumeUploadGrantsRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) ContactExists(ctx context.Context, arg db.ContactExistsParams) (bool, error) {
@@ -3732,8 +3794,25 @@ func (q *sqliteQuerier) ContactStates(ctx context.Context, arg db.ContactStatesP
 }
 
 func (q *sqliteQuerier) ContactsWithUsers(ctx context.Context, ownerID int64) ([]db.ContactsWithUsersRow, error) {
-	var zero0 []db.ContactsWithUsersRow
-	return zero0, &QueryNotPortedError{Query: "ContactsWithUsers"}
+	sqliteArg0, err := sqliteConvert[int64](ownerID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ContactsWithUsersRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ContactsWithUsers(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ContactsWithUsersRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ContactsWithUsersRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ContactsWithUsersRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) CountActivePeerNotifySettings(ctx context.Context, ownerID int64) (int64, error) {
@@ -6242,8 +6321,25 @@ func (q *sqliteQuerier) ExistingFileIDs(ctx context.Context, ids []int64) ([]int
 }
 
 func (q *sqliteQuerier) ExistingOpenUserStickerSetReportTargets(ctx context.Context, arg db.ExistingOpenUserStickerSetReportTargetsParams) ([]db.ExistingOpenUserStickerSetReportTargetsRow, error) {
-	var zero0 []db.ExistingOpenUserStickerSetReportTargetsRow
-	return zero0, &QueryNotPortedError{Query: "ExistingOpenUserStickerSetReportTargets"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.ExistingOpenUserStickerSetReportTargetsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ExistingOpenUserStickerSetReportTargetsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ExistingOpenUserStickerSetReportTargets(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ExistingOpenUserStickerSetReportTargetsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ExistingOpenUserStickerSetReportTargetsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ExistingOpenUserStickerSetReportTargetsRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) ExpireRegistrationInvite(ctx context.Context, handle string) (int64, error) {
@@ -8764,8 +8860,25 @@ func (q *sqliteQuerier) LivePartKeys(ctx context.Context, keys []string) ([]stri
 }
 
 func (q *sqliteQuerier) LiveProfilePhotosForDeletion(ctx context.Context, arg db.LiveProfilePhotosForDeletionParams) ([]int64, error) {
-	var zero0 []int64
-	return zero0, &QueryNotPortedError{Query: "LiveProfilePhotosForDeletion"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.LiveProfilePhotosForDeletionParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.LiveProfilePhotosForDeletion(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) LockAuthKeyForPromotion(ctx context.Context, id int64) (int64, error) {
@@ -9471,8 +9584,25 @@ func (q *sqliteQuerier) MarkMessageSearchDialogReady(ctx context.Context, arg db
 }
 
 func (q *sqliteQuerier) MarkPhotoFileStored(ctx context.Context, arg db.MarkPhotoFileStoredParams) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "MarkPhotoFileStored"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.MarkPhotoFileStoredParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.MarkPhotoFileStored(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) MaxChatReadMessageID(ctx context.Context, arg db.MaxChatReadMessageIDParams) (int64, error) {
@@ -10869,8 +10999,25 @@ func (q *sqliteQuerier) ProfilePhotoForDownload(ctx context.Context, arg db.Prof
 }
 
 func (q *sqliteQuerier) ProfilePhotosByOwner(ctx context.Context, arg db.ProfilePhotosByOwnerParams) ([]db.ProfilePhotosByOwnerRow, error) {
-	var zero0 []db.ProfilePhotosByOwnerRow
-	return zero0, &QueryNotPortedError{Query: "ProfilePhotosByOwner"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.ProfilePhotosByOwnerParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ProfilePhotosByOwnerRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ProfilePhotosByOwner(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ProfilePhotosByOwnerRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ProfilePhotosByOwnerRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ProfilePhotosByOwnerRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) ProfileUploadReceipt(ctx context.Context, arg db.ProfileUploadReceiptParams) (db.ProfileUploadReceipt, error) {
@@ -11156,8 +11303,25 @@ func (q *sqliteQuerier) RemoveEligibleMessageDeleteReceipt(ctx context.Context, 
 }
 
 func (q *sqliteQuerier) RemoveProfilePhotoStateEntries(ctx context.Context, arg db.RemoveProfilePhotoStateEntriesParams) (db.ProfilePhotoState, error) {
-	var zero0 db.ProfilePhotoState
-	return zero0, &QueryNotPortedError{Query: "RemoveProfilePhotoStateEntries"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.RemoveProfilePhotoStateEntriesParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ProfilePhotoState
+		return zero, err
+	}
+	sqliteResult, err := q.queries.RemoveProfilePhotoStateEntries(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ProfilePhotoState
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.ProfilePhotoState](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ProfilePhotoState
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) RenameUserCreatedStickerSet(ctx context.Context, arg db.RenameUserCreatedStickerSetParams) (int64, error) {
@@ -12300,8 +12464,25 @@ func (q *sqliteQuerier) SetEditedTextWithEntities(ctx context.Context, arg db.Se
 }
 
 func (q *sqliteQuerier) SetInstalledStickerSetPositions(ctx context.Context, arg db.SetInstalledStickerSetPositionsParams) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "SetInstalledStickerSetPositions"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.SetInstalledStickerSetPositionsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SetInstalledStickerSetPositions(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) SetPendingUser(ctx context.Context, arg db.SetPendingUserParams) (db.SetPendingUserRow, error) {
@@ -12513,13 +12694,47 @@ func (q *sqliteQuerier) StartBotUpdatePoll(ctx context.Context, arg db.StartBotU
 }
 
 func (q *sqliteQuerier) StickerFilesForOwner(ctx context.Context, arg db.StickerFilesForOwnerParams) ([]db.StickerFilesForOwnerRow, error) {
-	var zero0 []db.StickerFilesForOwnerRow
-	return zero0, &QueryNotPortedError{Query: "StickerFilesForOwner"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.StickerFilesForOwnerParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.StickerFilesForOwnerRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.StickerFilesForOwner(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.StickerFilesForOwnerRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.StickerFilesForOwnerRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.StickerFilesForOwnerRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) StickerFilesForUserSet(ctx context.Context, arg db.StickerFilesForUserSetParams) ([]db.StickerFilesForUserSetRow, error) {
-	var zero0 []db.StickerFilesForUserSetRow
-	return zero0, &QueryNotPortedError{Query: "StickerFilesForUserSet"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.StickerFilesForUserSetParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.StickerFilesForUserSetRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.StickerFilesForUserSet(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.StickerFilesForUserSetRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.StickerFilesForUserSetRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.StickerFilesForUserSetRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) StickerSetsByOwner(ctx context.Context, userID int64) ([]db.StickerSetsByOwnerRow, error) {
@@ -13651,8 +13866,25 @@ func (q *sqliteQuerier) UpsertSRPChallenge(ctx context.Context, arg db.UpsertSRP
 }
 
 func (q *sqliteQuerier) UpsertUploadPart(ctx context.Context, arg db.UpsertUploadPartParams) (string, error) {
-	var zero0 string
-	return zero0, &QueryNotPortedError{Query: "UpsertUploadPart"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.UpsertUploadPartParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero string
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UpsertUploadPart(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero string
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[string](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero string
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) UserAboutByID(ctx context.Context, id int64) (string, error) {
@@ -14096,8 +14328,25 @@ func (q *sqliteQuerier) UserCreatedStickerSetsByInstalledIDs(ctx context.Context
 }
 
 func (q *sqliteQuerier) UserCreatedStickerSetsBySearchCandidates(ctx context.Context, arg db.UserCreatedStickerSetsBySearchCandidatesParams) ([]db.UserCreatedStickerSetsBySearchCandidatesRow, error) {
-	var zero0 []db.UserCreatedStickerSetsBySearchCandidatesRow
-	return zero0, &QueryNotPortedError{Query: "UserCreatedStickerSetsBySearchCandidates"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.UserCreatedStickerSetsBySearchCandidatesParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSetsBySearchCandidatesRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UserCreatedStickerSetsBySearchCandidates(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSetsBySearchCandidatesRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.UserCreatedStickerSetsBySearchCandidatesRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSetsBySearchCandidatesRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) UserHistoryTTL(ctx context.Context, arg db.UserHistoryTTLParams) (int32, error) {
@@ -14343,8 +14592,25 @@ func (q *sqliteQuerier) UserStickerSetMessageReferencedFileIDs(ctx context.Conte
 }
 
 func (q *sqliteQuerier) UserStickerSetOccupiedShortNames(ctx context.Context, dollar_1 []string) ([]string, error) {
-	var zero0 []string
-	return zero0, &QueryNotPortedError{Query: "UserStickerSetOccupiedShortNames"}
+	sqliteArg0, err := sqliteConvert[[]string](dollar_1)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []string
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UserStickerSetOccupiedShortNames(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []string
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]string](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []string
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) UserStickerSetShortNameExists(ctx context.Context, lower string) (bool, error) {

@@ -11,6 +11,31 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const allocatedFileIDCeiling = `-- name: AllocatedFileIDCeiling :one
+SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'files'), 0);
+`
+
+// AllocatedFileIDCeiling is the highest id the files sequence has ever
+// handed out, read from the sequence itself rather than from the rows.
+//
+// The two differ once a row is deleted: max(id) falls below the erased ids
+// while the sequence does not, and the sequence is the bound a pass over the
+// blob store's disk needs. A committed row delete whose unlink was lost
+// leaves its blob at the top of the id space, and a bound that has shrunk
+// below it puts that blob above the snapshot, where nothing names it until a
+// later upload allocates past it. The sequence is an upper bound on every id
+// allocated before the read and never falls below an id whose row was once
+// committed, which is what the classification's snapshot argument requires.
+//
+// pg_sequence_last_value is NULL on a sequence that never advanced, and the
+// coalesce makes the empty table the same zero the row-based query returns.
+func (q *Queries) AllocatedFileIDCeiling(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, allocatedFileIDCeiling)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const clearDeletedChannelFileRefs = `-- name: ClearDeletedChannelFileRefs :execrows
 UPDATE channel_messages SET file_id = NULL WHERE file_id = ?1 AND deleted = true;
 
@@ -1155,6 +1180,40 @@ UPDATE files SET stored = true WHERE id = ?1 AND stored = false;
 
 func (q *Queries) MarkFileStored(ctx context.Context, id int64) (int64, error) {
 	result, err := q.db.ExecContext(ctx, markFileStored, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const markPhotoFileStored = `-- name: MarkPhotoFileStored :execrows
+UPDATE files
+SET stored = true,
+    media_kind = 'photo',
+    width = ?2,
+    height = ?3,
+    content_sha256 = ?4,
+    subtype_rights = json_array('send_photos')
+WHERE id = ?1 AND stored = false;
+`
+
+type MarkPhotoFileStoredParams struct {
+	ID            int64
+	Width         *int32
+	Height        *int32
+	ContentSha256 []byte
+}
+
+// MarkPhotoFileStored makes the bytes and their validated photo metadata
+// visible together. The database check repeats the dimension boundary so no
+// other writer can publish an incomplete photo row.
+func (q *Queries) MarkPhotoFileStored(ctx context.Context, arg MarkPhotoFileStoredParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markPhotoFileStored,
+		arg.ID,
+		arg.Width,
+		arg.Height,
+		arg.ContentSha256,
+	)
 	if err != nil {
 		return 0, err
 	}

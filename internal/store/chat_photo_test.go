@@ -20,7 +20,6 @@ const chatPhotoConcurrencyTimeout = 30 * time.Second
 
 func chatPhotoFile(t *testing.T, s *store.Store, ownerID int64) store.File {
 	t.Helper()
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query MarkPhotoFileStored")
 	file, err := s.AllocateAndCompletePhotoFile(
 		context.Background(), ownerID, 19, "image/jpeg", "group-photo.jpg", 1<<30,
 		func(store.File) (store.PhotoDimensions, error) {
@@ -35,7 +34,6 @@ func chatPhotoFile(t *testing.T, s *store.Store, ownerID int64) store.File {
 
 func chatPhotoFileWithBytes(t *testing.T, s *store.Store, ownerID int64) store.File {
 	t.Helper()
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query MarkPhotoFileStored")
 	ctx := context.Background()
 	body := []byte("validated photo bytes")
 	file, err := s.AllocateAndCompletePhotoFile(ctx, ownerID, int64(len(body)), "image/jpeg", "group-photo.jpg", 1<<30,
@@ -52,7 +50,6 @@ func chatPhotoFileWithBytes(t *testing.T, s *store.Store, ownerID int64) store.F
 
 func chatPhotoFileWithDerivative(t *testing.T, s *store.Store, ownerID int64, original, preview []byte) store.File {
 	t.Helper()
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query MarkPhotoFileStored")
 	ctx := context.Background()
 	file, stored, err := s.AllocateAndCompletePhotoFileWithDerivatives(
 		ctx, ownerID, int64(len(original)), "image/jpeg", "group-photo.jpg", 1<<30,
@@ -171,6 +168,7 @@ func TestChatPhotoDownloadEntitlementsFollowCurrentMembershipAndFrozenHistory(t 
 }
 
 func TestSetChatPhotoPersistsCurrentPhotoAndOneHistoryCopyPerMember(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses pgx to inspect persisted chat-photo columns")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -408,6 +406,7 @@ func TestChatPhotoNoopAndRetriesStillCheckLockedAuthority(t *testing.T) {
 }
 
 func TestSetChatPhotoRejectsPreviouslyReferencedOrNonPhotoFiles(t *testing.T) {
+	pgtest.SkipSQLite(t, "uses raw PostgreSQL connections to inspect gallery and file-row state")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -467,6 +466,7 @@ func TestSetChatPhotoRejectsPreviouslyReferencedOrNonPhotoFiles(t *testing.T) {
 }
 
 func TestDeleteChatClearsPhotoAndReleasesHistoryRetention(t *testing.T) {
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -504,6 +504,7 @@ func TestDeleteChatClearsPhotoAndReleasesHistoryRetention(t *testing.T) {
 }
 
 func TestChatPhotoFanoutFailureRollsBackPointerVersionAndEvents(t *testing.T) {
+	pgtest.SkipSQLite(t, "installs a PostgreSQL trigger to inject a message-event failure")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -552,6 +553,7 @@ func TestChatPhotoFanoutFailureRollsBackPointerVersionAndEvents(t *testing.T) {
 }
 
 func TestChatPhotoLosesToConcurrentChangeInfoRestriction(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row-lock ordering for concurrent chat-photo authority")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -775,6 +777,7 @@ func TestChatPhotoConcurrentSelectAndClearSerialize(t *testing.T) {
 }
 
 func TestChatPhotoAttachFailsAfterFileRowIsDeleted(t *testing.T) {
+	pgtest.SkipSQLite(t, "tests PostgreSQL row-lock ordering for concurrent file deletion")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -916,7 +919,7 @@ func TestChatPhotoReferenceCountsAndUnassembledErasureProtection(t *testing.T) {
 }
 
 func TestChatCurrentPhotoForeignKeyRefusesDeletionUntilCleared(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query MarkPhotoFileStored")
+	pgtest.SkipSQLite(t, "checks PostgreSQL foreign-key behavior through pgx")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -945,7 +948,6 @@ func TestChatCurrentPhotoForeignKeyRefusesDeletionUntilCleared(t *testing.T) {
 }
 
 func TestGenericFanOutCannotForgeChatPhotoServiceAction(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query MarkPhotoFileStored")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

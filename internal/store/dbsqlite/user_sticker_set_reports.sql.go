@@ -225,6 +225,68 @@ func (q *Queries) DismissUserStickerSetReport(ctx context.Context, reportID int6
 	return result.RowsAffected()
 }
 
+const existingOpenUserStickerSetReportTargets = `-- name: ExistingOpenUserStickerSetReportTargets :many
+WITH requested AS MATERIALIZED (
+    SELECT CAST(set_targets.value AS INTEGER) AS set_id,
+           CAST(message_targets.value AS INTEGER) AS message_id
+    FROM json_each(?6) AS set_targets
+    JOIN json_each(?7) AS message_targets
+      ON message_targets.key = set_targets.key
+)
+SELECT report.set_id, report.message_id
+FROM user_sticker_set_reports AS report
+JOIN requested ON requested.set_id = report.set_id AND requested.message_id = report.message_id
+WHERE report.reporter_id = ?1
+  AND report.message_peer_type = ?2
+  AND report.message_peer_id = ?3
+  AND report.reason = ?4
+  AND report.comment = ?5
+  AND report.status = 'open';
+`
+
+type ExistingOpenUserStickerSetReportTargetsParams struct {
+	ReporterID      int64
+	MessagePeerType int16
+	MessagePeerID   int64
+	Reason          string
+	Comment         string
+	SetIds          []int64
+	MessageIds      []int64
+}
+
+type ExistingOpenUserStickerSetReportTargetsRow struct {
+	SetID     int64
+	MessageID int64
+}
+
+func (q *Queries) ExistingOpenUserStickerSetReportTargets(ctx context.Context, arg ExistingOpenUserStickerSetReportTargetsParams) ([]ExistingOpenUserStickerSetReportTargetsRow, error) {
+	rows, err := q.db.QueryContext(ctx, existingOpenUserStickerSetReportTargets,
+		arg.ReporterID,
+		arg.MessagePeerType,
+		arg.MessagePeerID,
+		arg.Reason,
+		arg.Comment,
+		arg.SetIds,
+		arg.MessageIds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ExistingOpenUserStickerSetReportTargetsRow
+	for rows.Next() {
+		var i ExistingOpenUserStickerSetReportTargetsRow
+		if err := rows.Scan(&i.SetID, &i.MessageID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const insertUserStickerSetReport = `-- name: InsertUserStickerSetReport :exec
 INSERT INTO user_sticker_set_reports (
     reporter_id, set_id, message_peer_type, message_peer_id, message_id, reason, comment

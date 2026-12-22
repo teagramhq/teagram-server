@@ -101,7 +101,7 @@ func assertPollCustomEmojiDownloads(t *testing.T, s *store.Store, ownerID int64,
 }
 
 func TestPollDescriptionCustomEmojiFollowsPrivateMessageVisibility(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -148,7 +148,6 @@ func TestPollDescriptionCustomEmojiFollowsPrivateMessageVisibility(t *testing.T)
 }
 
 func TestPollDescriptionCustomEmojiFollowsChannelVisibility(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -206,7 +205,7 @@ func TestPollDescriptionCustomEmojiFollowsChannelVisibility(t *testing.T) {
 }
 
 func TestChannelCustomEmojiReferencesRespectMemberHistoryFloor(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
+	pgtest.SkipSQLite(t, "uses StorePool for PostgreSQL channel-history fixture assertions")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -315,7 +314,6 @@ func TestChannelCustomEmojiReferencesRespectMemberHistoryFloor(t *testing.T) {
 }
 
 func TestHistoricalCustomEmojiChannelMessagesRespectHistoryFloor(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -395,7 +393,6 @@ func assertNoPollCustomEmojiReferences(t *testing.T, s *store.Store, ownerID int
 }
 
 func TestRemoveStickerSetThumbnailItemClearsReferenceAndChangesHash(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -445,7 +442,6 @@ func TestRemoveStickerSetThumbnailItemClearsReferenceAndChangesHash(t *testing.T
 }
 
 func TestRemovedCustomEmojiCannotBeReferencedByMessagesOrChannelPosts(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -500,7 +496,7 @@ func TestRemovedCustomEmojiCannotBeReferencedByMessagesOrChannelPosts(t *testing
 // The sticker_document_id and file_id download branches never see these
 // references, so FileForDownload must find them in the entities themselves.
 func TestCustomEmojiEntityKeepsRemovedDocumentDownloadable(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
+	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -579,7 +575,6 @@ func TestCustomEmojiEntityKeepsRemovedDocumentDownloadable(t *testing.T) {
 }
 
 func TestMessageEditsRejectOnlyNewRemovedCustomEmojiReferences(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

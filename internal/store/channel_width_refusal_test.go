@@ -65,7 +65,6 @@ func TestChannelWidthRefusalRejectsEveryPostKindAtomically(t *testing.T) {
 			name: "photo",
 			post: func(t *testing.T, ctx context.Context, s *store.Store, channel store.Channel, creator store.User) (store.ChannelMessage, int, bool, error) {
 				t.Helper()
-				pgtest.SkipSQLite(t, "calls SQLite PENDING query MarkPhotoFileStored")
 				photo := storedPhotoFile(t, s, creator.ID)
 				message, pts, duplicate, err := s.PostChannelPhotoAs(ctx, channel.ID, creator.ID, 1498002, "refused photo", photo.ID, 0)
 				return message, pts, duplicate, err

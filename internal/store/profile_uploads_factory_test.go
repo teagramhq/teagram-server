@@ -23,6 +23,7 @@ type profileUploadQueryTargets struct {
 	partModes          []string
 	files              []DBTX
 	fileConnections    []*pgx.Conn
+	sqlite             bool
 }
 
 type profileUploadQueryRecorder struct {
@@ -45,6 +46,10 @@ func (q *profileUploadQueryRecorder) UploadPartRefs(ctx context.Context, arg db.
 	if !ok {
 		return nil, fmt.Errorf("UploadPartRefs query target has type %T, want Tx", q.dbtx)
 	}
+	if q.targets.sqlite {
+		q.targets.partModes = append(q.targets.partModes, "sqlite")
+		return q.Querier.UploadPartRefs(ctx, arg)
+	}
 	var isolation, readOnly string
 	if err := tx.QueryRow(ctx, "SHOW transaction_isolation").Scan(&isolation); err != nil {
 		return nil, err
@@ -56,6 +61,16 @@ func (q *profileUploadQueryRecorder) UploadPartRefs(ctx context.Context, arg db.
 	return q.Querier.UploadPartRefs(ctx, arg)
 }
 
+func (q *profileUploadQueryRecorder) SQLiteFileIDCeiling(ctx context.Context) (int64, error) {
+	reader, ok := q.Querier.(interface {
+		SQLiteFileIDCeiling(context.Context) (int64, error)
+	})
+	if !ok {
+		return 0, fmt.Errorf("query target %T cannot read SQLite file ID ceiling", q.Querier)
+	}
+	return reader.SQLiteFileIDCeiling(ctx)
+}
+
 func (q *profileUploadQueryRecorder) ProfileFileForOwner(ctx context.Context, arg db.ProfileFileForOwnerParams) (db.ProfileFileForOwnerRow, error) {
 	q.targets.files = append(q.targets.files, q.dbtx)
 	if conn, ok := q.dbtx.(PoolConn); ok {
@@ -65,7 +80,6 @@ func (q *profileUploadQueryRecorder) ProfileFileForOwner(ctx context.Context, ar
 }
 
 func TestProfileUploadReadsUseStoreQuerierFactory(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	ctx := context.Background()
 	blobs, err := blob.NewLocal(t.TempDir())
@@ -90,9 +104,14 @@ func TestProfileUploadReadsUseStoreQuerierFactory(t *testing.T) {
 		t.Fatalf("save upload part: %v", err)
 	}
 
-	targets := &profileUploadQueryTargets{}
+	targets := &profileUploadQueryTargets{sqlite: s.isSQLite()}
+	baseFactory := s.queryForDBTX
 	s.queryForDBTX = func(dbtx DBTX) Querier {
-		return &profileUploadQueryRecorder{Querier: db.New(dbtx), dbtx: dbtx, targets: targets}
+		var base Querier = db.New(dbtx)
+		if baseFactory != nil {
+			base = baseFactory(dbtx)
+		}
+		return &profileUploadQueryRecorder{Querier: base, dbtx: dbtx, targets: targets}
 	}
 
 	assemblyFailure := errors.New("test assembly failure")
@@ -122,6 +141,20 @@ func TestProfileUploadReadsUseStoreQuerierFactory(t *testing.T) {
 	}
 	if len(targets.files) != 1 {
 		t.Fatalf("profile file query targets = %d, want one", len(targets.files))
+	}
+	if targets.sqlite {
+		if !slices.Contains(targets.partModes, "sqlite") {
+			t.Fatalf("parts query transaction modes = %v, want SQLite transaction", targets.partModes)
+		}
+		for i, target := range targets.receipts {
+			if target == nil {
+				t.Fatalf("receipt query target %d is nil", i)
+			}
+		}
+		if targets.files[0] == nil {
+			t.Fatal("file query target is nil")
+		}
+		return
 	}
 	for i, target := range targets.receipts {
 		if _, ok := target.(PoolConn); !ok {

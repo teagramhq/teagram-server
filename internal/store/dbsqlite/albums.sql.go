@@ -11,6 +11,73 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const albumPhotoFilesForUpload = `-- name: AlbumPhotoFilesForUpload :many
+SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name,
+       f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height,
+       f.content_sha256
+FROM files AS f
+JOIN file_upload_grants AS g ON g.file_id = f.id
+JOIN json_each(?1) AS requested
+JOIN json_each(?2) AS hashes ON hashes.key = requested.key
+WHERE g.owner_id = ?3
+  AND f.uploader_id = ?3
+  AND f.id = CAST(requested.value AS INTEGER)
+  AND f.access_hash = CAST(hashes.value AS INTEGER)
+  AND f.stored = true
+  AND f.media_kind = 'photo'
+  AND g.created_at >= ?4
+ORDER BY f.id;
+`
+
+type AlbumPhotoFilesForUploadParams struct {
+	FileIds      []int64
+	AccessHashes []int64
+	OwnerID      int64
+	NotBefore    pgtype.Timestamptz
+}
+
+// AlbumPhotoFilesForUpload reads only stored photo blobs the caller can
+// present with a live upload grant. The album transaction repeats this
+// authorization while consuming the grants after it takes its write locks.
+func (q *Queries) AlbumPhotoFilesForUpload(ctx context.Context, arg AlbumPhotoFilesForUploadParams) ([]File, error) {
+	rows, err := q.db.QueryContext(ctx, albumPhotoFilesForUpload,
+		arg.FileIds,
+		arg.AccessHashes,
+		arg.OwnerID,
+		arg.NotBefore,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []File
+	for rows.Next() {
+		var i File
+		if err := rows.Scan(
+			&i.ID,
+			&i.UploaderID,
+			&i.AccessHash,
+			&i.Size,
+			&i.MimeType,
+			&i.FileName,
+			&i.Stored,
+			&i.Date,
+			&i.SubtypeRights,
+			&i.MediaKind,
+			&i.Width,
+			&i.Height,
+			&i.ContentSha256,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const bumpChannelStateBy = `-- name: BumpChannelStateBy :one
 UPDATE channel_state
 SET pts = pts + CAST(?1 AS INTEGER), next_local_id = next_local_id + CAST(?1 AS INTEGER), date = sqlite_now_unix_micros()
@@ -140,6 +207,63 @@ func (q *Queries) ChannelMessagesByRandomIDs(ctx context.Context, arg ChannelMes
 			&i.PostAuthor,
 			&i.Entities,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const consumeUploadGrants = `-- name: ConsumeUploadGrants :many
+DELETE FROM file_upload_grants
+WHERE owner_id = ?3
+  AND created_at >= ?4
+  AND file_id IN (
+      SELECT CAST(requested.value AS INTEGER)
+      FROM json_each(?1) AS requested
+      JOIN json_each(?2) AS hashes ON hashes.key = requested.key
+      JOIN files AS f ON f.id = CAST(requested.value AS INTEGER)
+      WHERE f.access_hash = CAST(hashes.value AS INTEGER)
+        AND f.stored = true
+  )
+RETURNING file_id, '' AS media_kind, json_array() AS subtype_rights;
+`
+
+type ConsumeUploadGrantsParams struct {
+	FileIds      []int64
+	AccessHashes []int64
+	OwnerID      int64
+	NotBefore    pgtype.Timestamptz
+}
+
+type ConsumeUploadGrantsRow struct {
+	ID            int64
+	MediaKind     string
+	SubtypeRights []string
+}
+
+// ConsumeUploadGrants deletes every named grant the caller owns that is still
+// inside its lifetime and whose stored file carries the presented access hash.
+// The caller compares the returned rows with what it asked for and rolls the
+// whole transaction back on any shortfall, so a refused album consumes nothing.
+func (q *Queries) ConsumeUploadGrants(ctx context.Context, arg ConsumeUploadGrantsParams) ([]ConsumeUploadGrantsRow, error) {
+	rows, err := q.WriteQueryContext(ctx, consumeUploadGrants,
+		arg.FileIds,
+		arg.AccessHashes,
+		arg.OwnerID,
+		arg.NotBefore,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ConsumeUploadGrantsRow
+	for rows.Next() {
+		var i ConsumeUploadGrantsRow
+		if err := rows.Scan(&i.ID, &i.MediaKind, &i.SubtypeRights); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

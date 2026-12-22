@@ -13,7 +13,7 @@ import (
 )
 
 func TestUserStickerSetReportQuotaSerializesConcurrentReports(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
+	pgtest.SkipSQLite(t, "uses StorePool for PostgreSQL report-count assertions")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -62,7 +62,7 @@ func TestUserStickerSetReportQuotaSerializesConcurrentReports(t *testing.T) {
 }
 
 func TestUserStickerSetReportsDeduplicateOnlyIdenticalOpenReports(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
+	pgtest.SkipSQLite(t, "uses StorePool for PostgreSQL report-state assertions")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -175,7 +175,7 @@ func TestSweepExpiredUserStickerSetReportsUsesClosedAtAnd180DayRetention(t *test
 }
 
 func TestTakedownActionsOpenStickerSetReports(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
+	pgtest.SkipSQLite(t, "uses StorePool for PostgreSQL report-state assertions")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -206,7 +206,7 @@ func TestTakedownActionsOpenStickerSetReports(t *testing.T) {
 // the reporter with a completed flow and no stored report. That is intended:
 // the set is already unavailable, so there is nothing left to action.
 func TestCreateUserStickerSetReportsSkipsSetTakenDownBeforeInsert(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
+	pgtest.SkipSQLite(t, "uses StorePool for PostgreSQL report-count assertions")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -240,7 +240,7 @@ func TestCreateUserStickerSetReportsSkipsSetTakenDownBeforeInsert(t *testing.T) 
 }
 
 func TestCreateUserStickerSetReportsIgnoresMessagesOutsideReporterSpace(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
+	pgtest.SkipSQLite(t, "uses StorePool for PostgreSQL report-count assertions")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

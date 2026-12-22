@@ -1,0 +1,861 @@
+package store
+
+import (
+	"context"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store/db"
+)
+
+type stage8Fixture struct {
+	owner        User
+	viewer       User
+	other        User
+	oldPhoto     db.File
+	currentPhoto db.File
+	otherPhoto   db.File
+	freeDocument db.File
+	setDocument  db.File
+	markPhoto    db.File
+	cats         db.UserCreatedStickerSet
+	dogs         db.UserCreatedStickerSet
+}
+
+type stage8FileSnapshot struct {
+	ID            int64
+	UploaderID    int64
+	AccessHash    int64
+	Size          int64
+	MimeType      string
+	FileName      string
+	Stored        bool
+	SubtypeRights []string
+	MediaKind     string
+	Width         *int32
+	Height        *int32
+	ContentSHA256 []byte
+}
+
+type stage8ProfilePhotoSnapshot struct {
+	HasPhoto         bool
+	ID               int64
+	UploaderID       int64
+	AccessHash       int64
+	Size             int64
+	MimeType         string
+	FileName         string
+	Stored           bool
+	SubtypeRights    []string
+	MediaKind        string
+	Width            *int32
+	Height           *int32
+	DerivativeFileID *int64
+	MWidth           *int32
+	MHeight          *int32
+	MSize            *int32
+	Stripped         []byte
+	Total            int64
+}
+
+type stage8StickerFileSnapshot struct {
+	ID            int64
+	UploaderID    int64
+	AccessHash    int64
+	Size          int64
+	MimeType      string
+	FileName      string
+	Stored        bool
+	SubtypeRights []string
+	MediaKind     string
+	Width         *int32
+	Height        *int32
+}
+
+type stage8SearchSetSnapshot struct {
+	ID              int64
+	AccessHash      int64
+	CreatorID       int64
+	Title           string
+	ShortName       string
+	Software        string
+	Kind            string
+	TextColor       bool
+	ItemCount       int32
+	SetHash         int32
+	IsLive          bool
+	ThumbFileID     *int64
+	ThumbFormat     *string
+	ThumbSize       *int64
+	ThumbWidth      *int32
+	ThumbHeight     *int32
+	ThumbDurationNs int64
+	ThumbVersion    int32
+	ThumbDocumentID int64
+	Position        int32
+	FileID          int64
+	ItemAccessHash  int64
+	Size            int64
+	Emoji           string
+	Keywords        string
+	Format          string
+	Width           int32
+	Height          int32
+	DurationNs      int64
+	MaskCoords      string
+}
+
+type stage8ContactSnapshot struct {
+	ContactID             int64
+	Mutual                bool
+	Total                 int64
+	FirstName             string
+	LastName              string
+	IsOnline              bool
+	LastSeenValid         bool
+	Username              *string
+	Kind                  string
+	EmojiStatusDocumentID *int64
+	PhotoFileID           *int64
+}
+
+type stage8UploadPartSnapshot struct {
+	Size    int64
+	BlobKey string
+}
+
+func openStage8ParityPair(t *testing.T) (context.Context, *Store, *Store, string, func(*Store)) {
+	t.Helper()
+	ctx := context.Background()
+	postgres, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open Postgres store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := postgres.Close(); err != nil {
+			t.Errorf("close Postgres store: %v", err)
+		}
+	})
+
+	sqlitePath := filepath.Join(t.TempDir(), "stage8-parity.db")
+	sqliteStore, err := Open(ctx, "sqlite:"+sqlitePath, pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if sqliteStore == nil {
+			return
+		}
+		if err := sqliteStore.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	setSQLiteStore := func(next *Store) { sqliteStore = next }
+	return ctx, postgres, sqliteStore, sqlitePath, setSQLiteStore
+}
+
+func seedStage8Fixture(t *testing.T, ctx context.Context, s *Store, phonePrefix string) stage8Fixture {
+	t.Helper()
+	var f stage8Fixture
+	var err error
+	if f.owner, err = s.CreateUser(ctx, phonePrefix+"01"); err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	if f.viewer, err = s.CreateUser(ctx, phonePrefix+"02"); err != nil {
+		t.Fatalf("create viewer: %v", err)
+	}
+	if f.other, err = s.CreateUser(ctx, phonePrefix+"03"); err != nil {
+		t.Fatalf("create other user: %v", err)
+	}
+
+	f.oldPhoto = insertStage8File(t, ctx, s, f.owner.ID, 9101, "old-photo.webp")
+	f.currentPhoto = insertStage8File(t, ctx, s, f.owner.ID, 9102, "current-photo.webp")
+	f.otherPhoto = insertStage8File(t, ctx, s, f.other.ID, 9103, "other-photo.webp")
+	f.freeDocument = insertStage8File(t, ctx, s, f.owner.ID, 9201, "free-sticker.webp")
+	f.setDocument = insertStage8File(t, ctx, s, f.owner.ID, 9202, "set-sticker.webp")
+	f.markPhoto = insertStage8File(t, ctx, s, f.owner.ID, 9301, "mark-photo.webp")
+	for _, file := range []db.File{f.freeDocument, f.setDocument} {
+		if _, err := s.q.MarkFileStored(ctx, file.ID); err != nil {
+			t.Fatalf("mark document %d stored: %v", file.ID, err)
+		}
+	}
+
+	for _, userID := range []int64{f.owner.ID, f.other.ID} {
+		if err := s.q.EnsureProfilePhotoState(ctx, userID); err != nil {
+			t.Fatalf("ensure profile state for %d: %v", userID, err)
+		}
+	}
+	for clientFileID, photo := range map[int64]db.File{
+		7101: f.oldPhoto,
+		7102: f.currentPhoto,
+		7201: f.otherPhoto,
+	} {
+		ownerID := photo.UploaderID
+		if _, err := s.q.InsertUserPhoto(ctx, db.InsertUserPhotoParams{
+			UserID: ownerID, FileID: photo.ID, ClientFileID: clientFileID,
+		}); err != nil {
+			t.Fatalf("insert profile photo %d for %d: %v", photo.ID, ownerID, err)
+		}
+	}
+	for _, selection := range []struct{ userID, fileID int64 }{
+		{f.owner.ID, f.currentPhoto.ID},
+		{f.other.ID, f.otherPhoto.ID},
+	} {
+		if _, err := s.q.SelectProfilePhoto(ctx, db.SelectProfilePhotoParams{
+			UserID: selection.userID, CurrentFileID: &selection.fileID,
+		}); err != nil {
+			t.Fatalf("select profile photo %d for %d: %v", selection.fileID, selection.userID, err)
+		}
+	}
+	for _, photo := range []db.File{f.oldPhoto, f.currentPhoto} {
+		if err := s.q.InsertFileUploadGrant(ctx, db.InsertFileUploadGrantParams{
+			FileID: photo.ID, OwnerID: f.owner.ID,
+		}); err != nil {
+			t.Fatalf("insert upload grant for %d: %v", photo.ID, err)
+		}
+	}
+
+	f.cats = createStage8StickerSet(t, ctx, s, f.owner.ID, 9401, "Cats", "cats")
+	f.dogs = createStage8StickerSet(t, ctx, s, f.owner.ID, 9402, "Dogs", "dogs")
+	if _, err := s.q.InsertUserCreatedStickerSetItem(ctx, db.InsertUserCreatedStickerSetItemParams{
+		SetID: f.dogs.ID, FileID: f.setDocument.ID, Emoji: "😀", Format: "WEBP", Width: 100, Height: 100,
+		ContentSha256: make([]byte, 32),
+	}); err != nil {
+		t.Fatalf("insert sticker-set item: %v", err)
+	}
+	for _, setID := range []int64{f.cats.ID, f.dogs.ID} {
+		if _, err := s.q.InstallStickerSet(ctx, db.InstallStickerSetParams{UserID: f.owner.ID, SetID: setID}); err != nil {
+			t.Fatalf("install sticker set %d: %v", setID, err)
+		}
+	}
+	for _, report := range []struct{ setID, messageID int64 }{{f.dogs.ID, 42}, {f.cats.ID, 43}} {
+		if err := s.q.InsertUserStickerSetReport(ctx, db.InsertUserStickerSetReportParams{
+			ReporterID: f.viewer.ID, SetID: report.setID, MessagePeerType: 1, MessagePeerID: f.owner.ID,
+			MessageID: report.messageID, Reason: "abuse", Comment: "same comment",
+		}); err != nil {
+			t.Fatalf("insert sticker-set report for %d: %v", report.setID, err)
+		}
+	}
+
+	for _, edge := range [][2]int64{{f.owner.ID, f.viewer.ID}, {f.owner.ID, f.other.ID}, {f.other.ID, f.owner.ID}} {
+		if _, err := s.AddContact(ctx, edge[0], edge[1]); err != nil {
+			t.Fatalf("add contact %d -> %d: %v", edge[0], edge[1], err)
+		}
+	}
+	if _, err := s.CreateChat(ctx, f.owner.ID, "shared parity chat", []int64{f.viewer.ID}); err != nil {
+		t.Fatalf("create shared chat: %v", err)
+	}
+	return f
+}
+
+func insertStage8File(t *testing.T, ctx context.Context, s *Store, ownerID, accessHash int64, name string) db.File {
+	t.Helper()
+	file, err := s.q.InsertFile(ctx, db.InsertFileParams{
+		UploaderID: ownerID, AccessHash: accessHash, Size: 2048,
+		MimeType: "image/webp", FileName: name,
+	})
+	if err != nil {
+		t.Fatalf("insert file %q: %v", name, err)
+	}
+	return file
+}
+
+func createStage8StickerSet(t *testing.T, ctx context.Context, s *Store, ownerID, accessHash int64, title, shortName string) db.UserCreatedStickerSet {
+	t.Helper()
+	set, err := s.q.CreateUserCreatedStickerSet(ctx, db.CreateUserCreatedStickerSetParams{
+		AccessHash: accessHash, CreatorID: ownerID, Title: title, ShortName: shortName,
+		Kind: "regular", ItemCount: 1,
+	})
+	if err != nil {
+		t.Fatalf("create sticker set %q: %v", shortName, err)
+	}
+	return set
+}
+
+func stage8WriteQuery(t *testing.T, ctx context.Context, s *Store, fn func(Querier) error) {
+	t.Helper()
+	tx, err := s.begin(ctx)
+	if err != nil {
+		t.Fatalf("begin store write: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // rollback is a no-op after commit
+	if err := fn(s.queriesForTx(tx)); err != nil {
+		t.Fatalf("run store write query: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit store write: %v", err)
+	}
+}
+
+func stage8FileSnapshots(files []db.File) []stage8FileSnapshot {
+	result := make([]stage8FileSnapshot, 0, len(files))
+	for _, file := range files {
+		result = append(result, stage8FileSnapshot{
+			ID: file.ID, UploaderID: file.UploaderID, AccessHash: file.AccessHash, Size: file.Size,
+			MimeType: file.MimeType, FileName: file.FileName, Stored: file.Stored,
+			SubtypeRights: slices.Clone(file.SubtypeRights), MediaKind: file.MediaKind,
+			Width: file.Width, Height: file.Height, ContentSHA256: slices.Clone(file.ContentSha256),
+		})
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
+	return result
+}
+
+func stage8StickerFileSnapshots(files []db.StickerFilesForOwnerRow) []stage8StickerFileSnapshot {
+	result := make([]stage8StickerFileSnapshot, 0, len(files))
+	for _, file := range files {
+		result = append(result, stage8StickerFileSnapshot{
+			ID: file.ID, UploaderID: file.UploaderID, AccessHash: file.AccessHash, Size: file.Size,
+			MimeType: file.MimeType, FileName: file.FileName, Stored: file.Stored,
+			SubtypeRights: slices.Clone(file.SubtypeRights), MediaKind: file.MediaKind,
+			Width: file.Width, Height: file.Height,
+		})
+	}
+	sort.SliceStable(result, func(i, j int) bool { return result[i].ID < result[j].ID })
+	return result
+}
+
+func stage8ProfilePhotoSnapshots(rows []db.ProfilePhotosByOwnerRow) []stage8ProfilePhotoSnapshot {
+	result := make([]stage8ProfilePhotoSnapshot, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, stage8ProfilePhotoSnapshot{
+			HasPhoto: row.HasPhoto, ID: row.ID, UploaderID: row.UploaderID, AccessHash: row.AccessHash,
+			Size: row.Size, MimeType: row.MimeType, FileName: row.FileName, Stored: row.Stored,
+			SubtypeRights: slices.Clone(row.SubtypeRights), MediaKind: row.MediaKind,
+			Width: row.Width, Height: row.Height, DerivativeFileID: row.DerivativeFileID,
+			MWidth: row.MWidth, MHeight: row.MHeight, MSize: row.MSize,
+			Stripped: slices.Clone(row.Stripped), Total: row.Total,
+		})
+	}
+	return result
+}
+
+func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
+	pgtest.SkipSQLiteParity(t)
+	t.Parallel()
+	ctx, postgres, sqliteStore, sqlitePath, setSQLiteStore := openStage8ParityPair(t)
+	postgresFixture := seedStage8Fixture(t, ctx, postgres, "+1555991")
+	sqliteFixture := seedStage8Fixture(t, ctx, sqliteStore, "+1555991")
+	if postgresFixture.owner.ID != sqliteFixture.owner.ID || postgresFixture.currentPhoto.ID != sqliteFixture.currentPhoto.ID || postgresFixture.cats.ID != sqliteFixture.cats.ID {
+		t.Fatalf("parity fixture identities differ: Postgres owner/file/set %d/%d/%d, SQLite %d/%d/%d",
+			postgresFixture.owner.ID, postgresFixture.currentPhoto.ID, postgresFixture.cats.ID,
+			sqliteFixture.owner.ID, sqliteFixture.currentPhoto.ID, sqliteFixture.cats.ID)
+	}
+	f := postgresFixture
+	sf := sqliteFixture
+
+	t.Run("MarkPhotoFileStored", func(t *testing.T) {
+		mark := func(s *Store, fixture stage8Fixture) []int64 {
+			counts := make([]int64, 0, 4)
+			stage8WriteQuery(t, ctx, s, func(q Querier) error {
+				for _, file := range []db.File{fixture.oldPhoto, fixture.currentPhoto, fixture.otherPhoto, fixture.markPhoto} {
+					width, height := int32(320), int32(240)
+					count, err := q.MarkPhotoFileStored(ctx, db.MarkPhotoFileStoredParams{
+						ID: file.ID, Width: &width, Height: &height, ContentSha256: bytesOf(32, 0x49),
+					})
+					if err != nil {
+						return err
+					}
+					counts = append(counts, count)
+				}
+				count, err := q.MarkPhotoFileStored(ctx, db.MarkPhotoFileStoredParams{ID: fixture.currentPhoto.ID})
+				if err != nil {
+					return err
+				}
+				counts = append(counts, count)
+				return nil
+			})
+			return counts
+		}
+		postgresCounts := mark(postgres, f)
+		sqliteCounts := mark(sqliteStore, sf)
+		if !reflect.DeepEqual(postgresCounts, sqliteCounts) || !reflect.DeepEqual(postgresCounts, []int64{1, 1, 1, 1, 0}) {
+			t.Fatalf("photo-store affected rows: Postgres %v, SQLite %v, want [1 1 1 1 0]", postgresCounts, sqliteCounts)
+		}
+		postgresFiles, err := postgres.q.FilesByIDs(ctx, []int64{f.oldPhoto.ID, f.currentPhoto.ID, f.otherPhoto.ID, f.markPhoto.ID})
+		if err != nil {
+			t.Fatalf("read Postgres photo rows: %v", err)
+		}
+		sqliteFiles, err := sqliteStore.q.FilesByIDs(ctx, []int64{sf.oldPhoto.ID, sf.currentPhoto.ID, sf.otherPhoto.ID, sf.markPhoto.ID})
+		if err != nil {
+			t.Fatalf("read SQLite photo rows: %v", err)
+		}
+		if !reflect.DeepEqual(stage8FileSnapshots(postgresFiles), stage8FileSnapshots(sqliteFiles)) {
+			t.Fatalf("stored photo rows differ: Postgres %+v, SQLite %+v", stage8FileSnapshots(postgresFiles), stage8FileSnapshots(sqliteFiles))
+		}
+	})
+
+	t.Run("AlbumPhotoFilesForUpload", func(t *testing.T) {
+		notBefore := pgtype.Timestamptz{Time: time.Now().Add(-time.Hour), Valid: true}
+		for _, pair := range []struct {
+			name string
+			ids  []int64
+			hash []int64
+		}{{name: "empty"}, {name: "duplicates", ids: []int64{f.currentPhoto.ID, f.oldPhoto.ID, f.currentPhoto.ID}, hash: []int64{f.currentPhoto.AccessHash, f.oldPhoto.AccessHash, f.currentPhoto.AccessHash}}} {
+			t.Run(pair.name, func(t *testing.T) {
+				arg := db.AlbumPhotoFilesForUploadParams{FileIds: pair.ids, AccessHashes: pair.hash, OwnerID: f.owner.ID, NotBefore: notBefore}
+				postgresRows, err := postgres.q.AlbumPhotoFilesForUpload(ctx, arg)
+				if err != nil {
+					t.Fatalf("read Postgres album files: %v", err)
+				}
+				sqliteRows, err := sqliteStore.q.AlbumPhotoFilesForUpload(ctx, arg)
+				if err != nil {
+					t.Fatalf("read SQLite album files: %v", err)
+				}
+				if !reflect.DeepEqual(stage8FileSnapshots(postgresRows), stage8FileSnapshots(sqliteRows)) {
+					t.Fatalf("album file rows differ: Postgres %+v, SQLite %+v", stage8FileSnapshots(postgresRows), stage8FileSnapshots(sqliteRows))
+				}
+				if pair.name == "duplicates" && len(postgresRows) != 3 {
+					t.Fatalf("Postgres duplicate album references returned %d rows, want 3", len(postgresRows))
+				}
+			})
+		}
+	})
+
+	t.Run("ConsumeUploadGrants", func(t *testing.T) {
+		notBefore := pgtype.Timestamptz{Time: time.Now().Add(-time.Hour), Valid: true}
+		consume := func(s *Store, empty bool) []db.ConsumeUploadGrantsRow {
+			var result []db.ConsumeUploadGrantsRow
+			stage8WriteQuery(t, ctx, s, func(q Querier) error {
+				ids, hashes := []int64{f.currentPhoto.ID, f.oldPhoto.ID, f.currentPhoto.ID}, []int64{f.currentPhoto.AccessHash, f.oldPhoto.AccessHash, f.currentPhoto.AccessHash}
+				if empty {
+					ids, hashes = []int64{}, []int64{}
+				}
+				var err error
+				result, err = q.ConsumeUploadGrants(ctx, db.ConsumeUploadGrantsParams{FileIds: ids, AccessHashes: hashes, OwnerID: f.owner.ID, NotBefore: notBefore})
+				return err
+			})
+			return result
+		}
+		for _, empty := range []bool{true, false} {
+			postgresRows := consume(postgres, empty)
+			sqliteRows := consume(sqliteStore, empty)
+			normalize := func(rows []db.ConsumeUploadGrantsRow) []db.ConsumeUploadGrantsRow {
+				result := append([]db.ConsumeUploadGrantsRow{}, rows...)
+				sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
+				return result
+			}
+			if !reflect.DeepEqual(normalize(postgresRows), normalize(sqliteRows)) {
+				t.Fatalf("consumed grant rows differ for empty=%v: Postgres %+v, SQLite %+v", empty, postgresRows, sqliteRows)
+			}
+			if !empty && len(postgresRows) != 2 {
+				t.Fatalf("Postgres consumed %d grants for duplicate references, want 2 distinct grants", len(postgresRows))
+			}
+		}
+		postgresAgain := consume(postgres, false)
+		sqliteAgain := consume(sqliteStore, false)
+		if len(postgresAgain) != 0 || len(sqliteAgain) != 0 {
+			t.Fatalf("consuming grants twice returned Postgres %v and SQLite %v, want no rows", postgresAgain, sqliteAgain)
+		}
+	})
+
+	t.Run("UpsertUploadPart", func(t *testing.T) {
+		write := func(s *Store) []string {
+			results := make([]string, 0, 3)
+			stage8WriteQuery(t, ctx, s, func(q Querier) error {
+				for _, arg := range []db.UpsertUploadPartParams{
+					{UserID: f.owner.ID, FileID: 771, PartIndex: 0, Size: 100, BlobKey: "first-part"},
+					{UserID: f.owner.ID, FileID: 771, PartIndex: 0, Size: 120, BlobKey: "second-part"},
+					{UserID: f.owner.ID, FileID: 771, PartIndex: 0, Size: 120, BlobKey: "second-part"},
+				} {
+					key, err := q.UpsertUploadPart(ctx, arg)
+					if err != nil {
+						return err
+					}
+					results = append(results, key)
+				}
+				return nil
+			})
+			return results
+		}
+		postgresKeys := write(postgres)
+		sqliteKeys := write(sqliteStore)
+		if !reflect.DeepEqual(postgresKeys, sqliteKeys) || !reflect.DeepEqual(postgresKeys, []string{"", "first-part", "second-part"}) {
+			t.Fatalf("superseded upload keys: Postgres %q, SQLite %q, want [empty first-part second-part]", postgresKeys, sqliteKeys)
+		}
+		read := func(s *Store) stage8UploadPartSnapshot {
+			query := `SELECT size, blob_key FROM upload_parts WHERE user_id = $1 AND file_id = $2 AND part_index = $3`
+			if s.isSQLite() {
+				query = `SELECT size, blob_key FROM upload_parts WHERE user_id = ?1 AND file_id = ?2 AND part_index = ?3`
+			}
+			var result stage8UploadPartSnapshot
+			if err := s.pool.QueryRow(ctx, query, f.owner.ID, 771, int32(0)).Scan(&result.Size, &result.BlobKey); err != nil {
+				t.Fatalf("read stored upload part: %v", err)
+			}
+			return result
+		}
+		if postgresRow, sqliteRow := read(postgres), read(sqliteStore); postgresRow != sqliteRow || postgresRow != (stage8UploadPartSnapshot{Size: 120, BlobKey: "second-part"}) {
+			t.Fatalf("stored upload part differs: Postgres %+v, SQLite %+v", postgresRow, sqliteRow)
+		}
+	})
+
+	t.Run("AllocatedFileIDCeiling", func(t *testing.T) {
+		probePostgres := insertStage8File(t, ctx, postgres, f.owner.ID, 9501, "ceiling-probe.webp")
+		probeSQLite := insertStage8File(t, ctx, sqliteStore, sf.owner.ID, 9501, "ceiling-probe.webp")
+		if probePostgres.ID != probeSQLite.ID {
+			t.Fatalf("probe file IDs differ: Postgres %d, SQLite %d", probePostgres.ID, probeSQLite.ID)
+		}
+		for _, s := range []*Store{postgres, sqliteStore} {
+			ceiling, err := s.q.AllocatedFileIDCeiling(ctx)
+			if err != nil {
+				t.Fatalf("read allocated file ID ceiling: %v", err)
+			}
+			if ceiling < probePostgres.ID {
+				t.Fatalf("allocated file ID ceiling %d is below allocated ID %d", ceiling, probePostgres.ID)
+			}
+		}
+		deleteProbe := func(s *Store) {
+			query, args := `DELETE FROM files WHERE id = $1`, []any{probePostgres.ID}
+			if s.isSQLite() {
+				query = `DELETE FROM files WHERE id = ?1`
+			}
+			if _, err := s.pool.Exec(ctx, query, args...); err != nil {
+				t.Fatalf("delete ceiling probe: %v", err)
+			}
+			ceiling, err := s.q.AllocatedFileIDCeiling(ctx)
+			if err != nil || ceiling < probePostgres.ID {
+				t.Fatalf("allocated ceiling after deleting %d = %d, err=%v", probePostgres.ID, ceiling, err)
+			}
+		}
+		deleteProbe(postgres)
+		deleteProbe(sqliteStore)
+		if err := sqliteStore.Close(); err != nil {
+			t.Fatalf("close SQLite store before restart: %v", err)
+		}
+		var err error
+		sqliteStore, err = Open(ctx, "sqlite:"+sqlitePath, pgtest.EncKey(), WithoutBlobStore())
+		if err != nil {
+			t.Fatalf("reopen SQLite store: %v", err)
+		}
+		setSQLiteStore(sqliteStore)
+		ceiling, err := sqliteStore.q.AllocatedFileIDCeiling(ctx)
+		if err != nil || ceiling < probeSQLite.ID {
+			t.Fatalf("SQLite ceiling after restart = %d, err=%v; want at least allocated ID %d", ceiling, err, probeSQLite.ID)
+		}
+	})
+
+	t.Run("LiveProfilePhotosForDeletion", func(t *testing.T) {
+		for _, ids := range [][]int64{{}, {f.otherPhoto.ID, f.currentPhoto.ID, f.oldPhoto.ID, f.currentPhoto.ID}} {
+			arg := db.LiveProfilePhotosForDeletionParams{UserID: f.owner.ID, FileIds: ids}
+			postgresIDs, err := postgres.q.LiveProfilePhotosForDeletion(ctx, arg)
+			if err != nil {
+				t.Fatalf("read Postgres live profile photos: %v", err)
+			}
+			sqliteIDs, err := sqliteStore.q.LiveProfilePhotosForDeletion(ctx, arg)
+			if err != nil {
+				t.Fatalf("read SQLite live profile photos: %v", err)
+			}
+			if !reflect.DeepEqual(postgresIDs, sqliteIDs) {
+				t.Fatalf("live profile photo IDs differ for %v: Postgres %v, SQLite %v", ids, postgresIDs, sqliteIDs)
+			}
+			if len(ids) > 0 && !reflect.DeepEqual(postgresIDs, []int64{f.currentPhoto.ID, f.oldPhoto.ID}) {
+				t.Fatalf("live profile photos = %v, want current and older owner rows only", postgresIDs)
+			}
+		}
+	})
+
+	t.Run("ProfilePhotosByOwner", func(t *testing.T) {
+		arg := db.ProfilePhotosByOwnerParams{OwnerID: f.owner.ID, ViewerID: f.viewer.ID, PageLimit: 10}
+		postgresRows, err := postgres.q.ProfilePhotosByOwner(ctx, arg)
+		if err != nil {
+			t.Fatalf("read Postgres profile photo page: %v", err)
+		}
+		sqliteRows, err := sqliteStore.q.ProfilePhotosByOwner(ctx, arg)
+		if err != nil {
+			t.Fatalf("read SQLite profile photo page: %v", err)
+		}
+		if !reflect.DeepEqual(stage8ProfilePhotoSnapshots(postgresRows), stage8ProfilePhotoSnapshots(sqliteRows)) {
+			t.Fatalf("profile photo pages differ: Postgres %+v, SQLite %+v", stage8ProfilePhotoSnapshots(postgresRows), stage8ProfilePhotoSnapshots(sqliteRows))
+		}
+		if len(postgresRows) != 2 || postgresRows[0].Total != 2 {
+			t.Fatalf("profile photo page has %d rows and total %d, want two rows and total two", len(postgresRows), postgresRows[0].Total)
+		}
+	})
+
+	t.Run("RemoveProfilePhotoStateEntries", func(t *testing.T) {
+		remove := func(s *Store, ids []int64) db.ProfilePhotoState {
+			var result db.ProfilePhotoState
+			stage8WriteQuery(t, ctx, s, func(q Querier) error {
+				var err error
+				result, err = q.RemoveProfilePhotoStateEntries(ctx, db.RemoveProfilePhotoStateEntriesParams{UserID: f.owner.ID, FileIds: ids})
+				return err
+			})
+			return result
+		}
+		postgresEmpty := remove(postgres, []int64{})
+		sqliteEmpty := remove(sqliteStore, []int64{})
+		if !reflect.DeepEqual(postgresEmpty, sqliteEmpty) || postgresEmpty.MutationRevision != 1 {
+			t.Fatalf("empty profile deletion state: Postgres %+v, SQLite %+v", postgresEmpty, sqliteEmpty)
+		}
+		ids := []int64{f.currentPhoto.ID, f.oldPhoto.ID, f.oldPhoto.ID}
+		postgresRemoved := remove(postgres, ids)
+		sqliteRemoved := remove(sqliteStore, ids)
+		if !reflect.DeepEqual(postgresRemoved, sqliteRemoved) || postgresRemoved.CurrentFileID != nil || postgresRemoved.MutationRevision != 4 {
+			t.Fatalf("profile deletion state: Postgres %+v, SQLite %+v, want cleared pointer and revision 4", postgresRemoved, sqliteRemoved)
+		}
+	})
+
+	t.Run("SetInstalledStickerSetPositions", func(t *testing.T) {
+		setPositions := func(s *Store, ids []int64) int64 {
+			var count int64
+			stage8WriteQuery(t, ctx, s, func(q Querier) error {
+				var err error
+				count, err = q.SetInstalledStickerSetPositions(ctx, db.SetInstalledStickerSetPositionsParams{UserID: f.owner.ID, SetIds: ids})
+				return err
+			})
+			return count
+		}
+		if postgresCount, sqliteCount := setPositions(postgres, []int64{}), setPositions(sqliteStore, []int64{}); postgresCount != sqliteCount || postgresCount != 0 {
+			t.Fatalf("empty set position update changed Postgres %d rows and SQLite %d", postgresCount, sqliteCount)
+		}
+		ids := []int64{f.cats.ID, f.dogs.ID, f.cats.ID}
+		postgresCount, sqliteCount := setPositions(postgres, ids), setPositions(sqliteStore, ids)
+		if postgresCount != sqliteCount {
+			t.Fatalf("duplicate set position update changed Postgres %d rows and SQLite %d", postgresCount, sqliteCount)
+		}
+		readPositions := func(s *Store) [][2]int64 {
+			query := `SELECT set_id, COALESCE(sort_position, -1) FROM user_sticker_sets WHERE user_id = $1 ORDER BY set_id`
+			if s.isSQLite() {
+				query = `SELECT set_id, COALESCE(sort_position, -1) FROM user_sticker_sets WHERE user_id = ?1 ORDER BY set_id`
+			}
+			rows, err := s.pool.Query(ctx, query, f.owner.ID)
+			if err != nil {
+				t.Fatalf("read installed sticker positions: %v", err)
+			}
+			defer rows.Close()
+			var result [][2]int64
+			for rows.Next() {
+				var row [2]int64
+				if err := rows.Scan(&row[0], &row[1]); err != nil {
+					t.Fatalf("scan installed sticker positions: %v", err)
+				}
+				result = append(result, row)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("iterate installed sticker positions: %v", err)
+			}
+			return result
+		}
+		postgresPositions, sqlitePositions := readPositions(postgres), readPositions(sqliteStore)
+		if !reflect.DeepEqual(postgresPositions, sqlitePositions) {
+			t.Fatalf("installed sticker positions differ: Postgres %v, SQLite %v", postgresPositions, sqlitePositions)
+		}
+	})
+
+	t.Run("ExistingOpenUserStickerSetReportTargets", func(t *testing.T) {
+		query := func(s *Store, setIDs, messageIDs []int64) [][2]int64 {
+			rows, err := s.q.ExistingOpenUserStickerSetReportTargets(ctx, db.ExistingOpenUserStickerSetReportTargetsParams{
+				ReporterID: f.viewer.ID, MessagePeerType: 1, MessagePeerID: f.owner.ID,
+				Reason: "abuse", Comment: "same comment", SetIds: setIDs, MessageIds: messageIDs,
+			})
+			if err != nil {
+				t.Fatalf("read open report targets: %v", err)
+			}
+			result := make([][2]int64, 0, len(rows))
+			for _, row := range rows {
+				result = append(result, [2]int64{row.SetID, row.MessageID})
+			}
+			sort.Slice(result, func(i, j int) bool {
+				if result[i][0] != result[j][0] {
+					return result[i][0] < result[j][0]
+				}
+				return result[i][1] < result[j][1]
+			})
+			return result
+		}
+		if p, s := query(postgres, nil, nil), query(sqliteStore, nil, nil); !reflect.DeepEqual(p, s) || len(p) != 0 {
+			t.Fatalf("empty report candidates: Postgres %v, SQLite %v", p, s)
+		}
+		setIDs := []int64{f.dogs.ID, f.dogs.ID, f.cats.ID}
+		messageIDs := []int64{42, 42, 43}
+		postgresRows, sqliteRows := query(postgres, setIDs, messageIDs), query(sqliteStore, setIDs, messageIDs)
+		if !reflect.DeepEqual(postgresRows, sqliteRows) || len(postgresRows) != 3 {
+			t.Fatalf("duplicate report candidates: Postgres %v, SQLite %v, want three matching pairs", postgresRows, sqliteRows)
+		}
+	})
+
+	t.Run("StickerFilesForOwner", func(t *testing.T) {
+		read := func(s *Store, ids, hashes []int64) []stage8StickerFileSnapshot {
+			rows, err := s.q.StickerFilesForOwner(ctx, db.StickerFilesForOwnerParams{FileIds: ids, UploaderID: f.owner.ID, AccessHashes: hashes})
+			if err != nil {
+				t.Fatalf("read sticker files for owner: %v", err)
+			}
+			converted := make([]db.StickerFilesForOwnerRow, len(rows))
+			copy(converted, rows)
+			return stage8StickerFileSnapshots(converted)
+		}
+		ids := []int64{f.freeDocument.ID, f.freeDocument.ID, f.setDocument.ID}
+		hashes := []int64{f.freeDocument.AccessHash, f.freeDocument.AccessHash, f.setDocument.AccessHash}
+		postgresRows, sqliteRows := read(postgres, ids, hashes), read(sqliteStore, ids, hashes)
+		if !reflect.DeepEqual(postgresRows, sqliteRows) || len(postgresRows) != 2 {
+			t.Fatalf("sticker files for owner: Postgres %+v, SQLite %+v, want the repeated unassigned file", postgresRows, sqliteRows)
+		}
+		postgresEmpty, sqliteEmpty := read(postgres, nil, nil), read(sqliteStore, nil, nil)
+		if len(postgresEmpty) != 0 || !reflect.DeepEqual(postgresEmpty, sqliteEmpty) {
+			t.Fatalf("empty sticker file input: Postgres %+v, SQLite %+v", postgresEmpty, sqliteEmpty)
+		}
+	})
+
+	t.Run("StickerFilesForUserSet", func(t *testing.T) {
+		read := func(s *Store, ids, hashes []int64) []stage8StickerFileSnapshot {
+			rows, err := s.q.StickerFilesForUserSet(ctx, db.StickerFilesForUserSetParams{
+				FileIds: ids, UploaderID: f.owner.ID, AccessHashes: hashes, SetID: f.cats.ID,
+			})
+			if err != nil {
+				t.Fatalf("read files for user set: %v", err)
+			}
+			converted := make([]db.StickerFilesForOwnerRow, len(rows))
+			for i, row := range rows {
+				converted[i] = db.StickerFilesForOwnerRow{ID: row.ID, UploaderID: row.UploaderID, AccessHash: row.AccessHash, Size: row.Size, MimeType: row.MimeType, FileName: row.FileName, Stored: row.Stored, SubtypeRights: row.SubtypeRights, MediaKind: row.MediaKind, Width: row.Width, Height: row.Height}
+			}
+			return stage8StickerFileSnapshots(converted)
+		}
+		if p, s := read(postgres, nil, nil), read(sqliteStore, nil, nil); len(p) != 0 || !reflect.DeepEqual(p, s) {
+			t.Fatalf("empty sticker files for set: Postgres %+v, SQLite %+v", p, s)
+		}
+		ids := []int64{f.freeDocument.ID, f.setDocument.ID}
+		hashes := []int64{f.freeDocument.AccessHash, f.setDocument.AccessHash}
+		p, s := read(postgres, ids, hashes), read(sqliteStore, ids, hashes)
+		if !reflect.DeepEqual(p, s) || len(p) != 1 || p[0].ID != f.freeDocument.ID {
+			t.Fatalf("sticker files for set: Postgres %+v, SQLite %+v, want only unassigned file", p, s)
+		}
+		ids = []int64{f.freeDocument.ID, f.freeDocument.ID, f.setDocument.ID}
+		hashes = []int64{f.freeDocument.AccessHash, f.freeDocument.AccessHash, f.setDocument.AccessHash}
+		p, s = read(postgres, ids, hashes), read(sqliteStore, ids, hashes)
+		if !reflect.DeepEqual(p, s) || len(p) != 2 || p[0].ID != f.freeDocument.ID || p[1].ID != f.freeDocument.ID {
+			t.Fatalf("duplicate sticker files for set: Postgres %+v, SQLite %+v", p, s)
+		}
+	})
+
+	t.Run("UserCreatedStickerSetsBySearchCandidates", func(t *testing.T) {
+		arg := db.UserCreatedStickerSetsBySearchCandidatesParams{
+			SetIds: []int64{f.dogs.ID, f.cats.ID, f.dogs.ID}, AccessHashes: []int64{f.dogs.AccessHash, f.cats.AccessHash, f.dogs.AccessHash},
+		}
+		read := func(s *Store) []stage8SearchSetSnapshot {
+			rows, err := s.q.UserCreatedStickerSetsBySearchCandidates(ctx, arg)
+			if err != nil {
+				t.Fatalf("read search candidate sets: %v", err)
+			}
+			result := make([]stage8SearchSetSnapshot, 0, len(rows))
+			for _, row := range rows {
+				result = append(result, stage8SearchSetSnapshot{
+					ID: row.ID, AccessHash: row.AccessHash, CreatorID: row.CreatorID, Title: row.Title,
+					ShortName: row.ShortName, Software: row.Software, Kind: row.Kind, TextColor: row.TextColor,
+					ItemCount: row.ItemCount, SetHash: row.SetHash, IsLive: row.IsLive,
+					ThumbFileID: row.ThumbFileID, ThumbFormat: row.ThumbFormat, ThumbSize: row.ThumbSize,
+					ThumbWidth: row.ThumbWidth, ThumbHeight: row.ThumbHeight, ThumbDurationNs: row.ThumbDurationNs,
+					ThumbVersion: row.ThumbVersion, ThumbDocumentID: row.ThumbDocumentID,
+					Position: row.Position, FileID: row.FileID, ItemAccessHash: row.ItemAccessHash,
+					Size: row.Size, Emoji: row.Emoji, Keywords: row.Keywords, Format: row.Format,
+					Width: row.Width, Height: row.Height, DurationNs: row.DurationNs, MaskCoords: row.MaskCoords,
+				})
+			}
+			return result
+		}
+		postgresRows, sqliteRows := read(postgres), read(sqliteStore)
+		if !reflect.DeepEqual(postgresRows, sqliteRows) || len(postgresRows) != 2 || postgresRows[0].FileID != f.setDocument.ID {
+			t.Fatalf("search candidate results differ: Postgres %+v, SQLite %+v", postgresRows, sqliteRows)
+		}
+		arg = db.UserCreatedStickerSetsBySearchCandidatesParams{}
+		if p, s := read(postgres), read(sqliteStore); len(p) != 0 || !reflect.DeepEqual(p, s) {
+			t.Fatalf("empty search candidates: Postgres %+v, SQLite %+v", p, s)
+		}
+	})
+
+	t.Run("UserStickerSetOccupiedShortNames", func(t *testing.T) {
+		read := func(s *Store, names []string) []string {
+			rows, err := s.q.UserStickerSetOccupiedShortNames(ctx, names)
+			if err != nil {
+				t.Fatalf("read occupied sticker names: %v", err)
+			}
+			sort.Strings(rows)
+			return rows
+		}
+		if p, s := read(postgres, nil), read(sqliteStore, nil); !reflect.DeepEqual(p, s) || len(p) != 0 {
+			t.Fatalf("empty occupied names: Postgres %v, SQLite %v", p, s)
+		}
+		names := []string{"cats", "cats", "dogs", "missing"}
+		if p, s := read(postgres, names), read(sqliteStore, names); !reflect.DeepEqual(p, s) || !reflect.DeepEqual(p, []string{"cats", "dogs"}) {
+			t.Fatalf("occupied names: Postgres %v, SQLite %v, want cats and dogs", p, s)
+		}
+	})
+
+	t.Run("CommonChatsForUsers", func(t *testing.T) {
+		arg := db.CommonChatsForUsersParams{ViewerID: f.owner.ID, TargetID: f.viewer.ID, Lim: 20}
+		postgresRows, err := postgres.q.CommonChatsForUsers(ctx, arg)
+		if err != nil {
+			t.Fatalf("read Postgres common chats: %v", err)
+		}
+		sqliteRows, err := sqliteStore.q.CommonChatsForUsers(ctx, arg)
+		if err != nil {
+			t.Fatalf("read SQLite common chats: %v", err)
+		}
+		snapshot := func(rows []db.CommonChatsForUsersRow) [][10]any {
+			result := make([][10]any, 0, len(rows))
+			for _, row := range rows {
+				rights := slices.Clone(row.DefaultBannedRights)
+				if rights == nil {
+					rights = []string{}
+				}
+				result = append(result, [10]any{row.ID, row.PeerType, row.Title, row.CreatorID, row.Version, rights, row.ParticipantCount, row.Username, row.MemberRole, row.TotalCount})
+			}
+			return result
+		}
+		if !reflect.DeepEqual(snapshot(postgresRows), snapshot(sqliteRows)) || len(postgresRows) < 1 {
+			t.Fatalf("common chats differ: Postgres %+v, SQLite %+v", postgresRows, sqliteRows)
+		}
+		foundChat := false
+		for _, row := range postgresRows {
+			if row.ID != 0 && row.TotalCount == 1 {
+				foundChat = true
+			}
+		}
+		if !foundChat {
+			t.Fatalf("common chats omitted the shared chat: %+v", postgresRows)
+		}
+	})
+
+	t.Run("ContactsWithUsers", func(t *testing.T) {
+		read := func(s *Store) []stage8ContactSnapshot {
+			rows, err := s.q.ContactsWithUsers(ctx, f.owner.ID)
+			if err != nil {
+				t.Fatalf("read contacts with users: %v", err)
+			}
+			result := make([]stage8ContactSnapshot, 0, len(rows))
+			for _, row := range rows {
+				result = append(result, stage8ContactSnapshot{
+					ContactID: row.ContactID, Mutual: row.Mutual, Total: row.Total,
+					FirstName: row.FirstName, LastName: row.LastName, IsOnline: row.IsOnline,
+					LastSeenValid: row.LastSeenAt.Valid, Username: row.Username, Kind: row.Kind,
+					EmojiStatusDocumentID: row.EmojiStatusDocumentID, PhotoFileID: row.PhotoFileID,
+				})
+			}
+			sort.Slice(result, func(i, j int) bool { return result[i].ContactID < result[j].ContactID })
+			return result
+		}
+		postgresRows, sqliteRows := read(postgres), read(sqliteStore)
+		if !reflect.DeepEqual(postgresRows, sqliteRows) || len(postgresRows) != 2 {
+			t.Fatalf("contact rows differ: Postgres %+v, SQLite %+v", postgresRows, sqliteRows)
+		}
+		for _, row := range postgresRows {
+			if row.ContactID == f.other.ID && (!row.Mutual || row.PhotoFileID == nil || *row.PhotoFileID != f.otherPhoto.ID) {
+				t.Fatalf("other contact row = %+v, want mutual with its current photo", row)
+			}
+		}
+	})
+}
+
+func bytesOf(length int, value byte) []byte {
+	result := make([]byte, length)
+	for i := range result {
+		result[i] = value
+	}
+	return result
+}

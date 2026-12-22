@@ -149,7 +149,6 @@ func TestMarkFileStoredIsOnce(t *testing.T) {
 // the row; assembly then completes normally. This drives the real blob sweep,
 // including its commit path, rather than a test-only row lock that rolls back.
 func TestAllocateAndCompleteFileSurvivesEraserRowLockFirst(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query AllocatedFileIDCeiling")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

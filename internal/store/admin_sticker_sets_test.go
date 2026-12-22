@@ -154,7 +154,6 @@ func TestCreateUserStickerSetStoresFingerprintFromBlob(t *testing.T) {
 }
 
 func TestStickerSetTakedownInvalidDocumentRetainsHashAndBlocksReupload(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	blobs := &stickerSetReadGate{Store: testBlobs(t)}
@@ -202,7 +201,6 @@ func TestStickerSetTakedownInvalidDocumentRetainsHashAndBlocksReupload(t *testin
 }
 
 func TestStickerSetAddBlocksReuploadedTakenDownContent(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -238,7 +236,6 @@ func TestStickerSetAddBlocksReuploadedTakenDownContent(t *testing.T) {
 }
 
 func TestStickerSetTakedownOnlyFingerprintsActiveItems(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -279,7 +276,7 @@ func TestStickerSetTakedownOnlyFingerprintsActiveItems(t *testing.T) {
 }
 
 func TestOwnerDeletedStickerContentIsNotTakedownBlockedOrRestorable(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses SQLite PENDING query StickerFilesForOwner")
+	pgtest.SkipSQLite(t, "uses StorePool for PostgreSQL sticker-set state assertions")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

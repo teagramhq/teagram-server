@@ -1511,7 +1511,7 @@ func TestProfileUploadIntroducesNoReceiptCompaction(t *testing.T) {
 // when the call returns. The aged-out restart is in the sequence because that is
 // the path that moves a per-file claim onto a new row.
 func TestProfileUploadLeavesNoAdvisoryLockBehind(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
+	pgtest.SkipSQLite(t, "inspects PostgreSQL advisory lock state through pgx")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1607,7 +1607,7 @@ func profileAssembledObjects(tb testing.TB, dir string) int {
 // for the rest of the key's life. The quota here is not the subject, so it is
 // roomy; the one-photo quota is the two-process test's job.
 func TestProfileUploadPartReplacementDuringMeasurement(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
+	pgtest.SkipSQLite(t, "uses pgx connections to inspect upload receipt state")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -2140,7 +2140,7 @@ func TestProfileUploadTwoProcessRetryObservedOverlap(t *testing.T) {
 // slot, so another owner's media assembly can still use the shared assembly budget
 // and complete while the gallery Put is paused.
 func TestProfileUploadPausedPutLeavesAssemblySlotsForMessaging(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
+	pgtest.SkipSQLite(t, "tests PostgreSQL pool headroom under concurrent media assembly")
 	t.Parallel()
 	ctx := context.Background()
 
