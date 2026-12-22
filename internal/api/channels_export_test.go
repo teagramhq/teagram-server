@@ -190,6 +190,23 @@ func GetChannelDifferenceForTest(s *store.Store, userID int64, req *tg.UpdatesGe
 	return testHandlers(s).handleGetChannelDifference(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
 
+// GetChannelDifferenceForTestWithAfterSnapshotHook pauses after membership
+// and the event ceiling are read together.
+func GetChannelDifferenceForTestWithAfterSnapshotHook(
+	s *store.Store,
+	userID int64,
+	req *tg.UpdatesGetChannelDifferenceRequest,
+	hook func(),
+) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	h.channelDifferenceAfterSnapshotHook = hook
+	return h.handleGetChannelDifference(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
 // BuildChannelUpdatesForTest renders the next channel update batch the live
 // push path builds for a member.
 func BuildChannelUpdatesForTest(s *store.Store, userID, channelID int64, fromPts, limit int) (bin.Encoder, error) {

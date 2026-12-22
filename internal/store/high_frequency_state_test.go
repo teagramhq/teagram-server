@@ -1143,12 +1143,8 @@ func TestUsernameByHandleRetriesOnlyWithSQLiteHighFrequencyState(t *testing.T) {
 			}
 
 			_, ok, err := s.UsernameByHandle(context.Background(), "vanishing_handle")
-			if test.sqlite {
-				if err != nil || ok {
-					t.Fatalf("SQLite lookup after owner disappears: ok=%t err=%v, want clean miss", ok, err)
-				}
-			} else if !errors.Is(err, pgx.ErrNoRows) || ok {
-				t.Fatalf("Postgres lookup after owner disappears: ok=%t err=%v, want the original load error", ok, err)
+			if err != nil || ok {
+				t.Fatalf("lookup after owner disappears: ok=%t err=%v, want clean miss", ok, err)
 			}
 			if lookup.ownerReads != test.wantOwnerRead {
 				t.Fatalf("username owner reads = %d, want %d", lookup.ownerReads, test.wantOwnerRead)

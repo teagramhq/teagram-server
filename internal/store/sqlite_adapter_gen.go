@@ -1840,6 +1840,28 @@ func (q *sqliteQuerier) ChannelParticipantByUser(ctx context.Context, arg db.Cha
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) ChannelParticipantForDisplay(ctx context.Context, arg db.ChannelParticipantForDisplayParams) (db.ChannelParticipant, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelParticipantForDisplayParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ChannelParticipant
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChannelParticipantForDisplay(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ChannelParticipant
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.ChannelParticipant](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ChannelParticipant
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) ChannelParticipantForDelete(ctx context.Context, arg db.ChannelParticipantForDeleteParams) (db.ChannelParticipant, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelParticipantForDeleteParams](arg)
 	if err != nil {
@@ -3955,6 +3977,28 @@ func (q *sqliteQuerier) CountChannelParticipants(ctx context.Context, channelID 
 		return zero, err
 	}
 	sqliteResult, err := q.queries.CountChannelParticipants(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) CountChannelSeats(ctx context.Context, channelID int64) (int64, error) {
+	sqliteArg0, err := sqliteConvert[int64](channelID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.CountChannelSeats(ctx, sqliteArg0)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int64
@@ -8837,6 +8881,28 @@ func (q *sqliteQuerier) ListUserRegistrationInvitesAt(ctx context.Context, arg d
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) LiveUserIDs(ctx context.Context, ids []int64) ([]int64, error) {
+	sqliteArg0, err := sqliteConvert[[]int64](ids)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.LiveUserIDs(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) LivePartKeys(ctx context.Context, keys []string) ([]string, error) {
 	sqliteArg0, err := sqliteConvert[[]string](keys)
 	if err != nil {
@@ -8964,6 +9030,28 @@ func (q *sqliteQuerier) LockChannelForReaction(ctx context.Context, channelID in
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) LockChatCreationUsers(ctx context.Context, ids []int64) ([]int64, error) {
+	sqliteArg0, err := sqliteConvert[[]int64](ids)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.LockChatCreationUsers(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
 		return zero, err
 	}
 	return convertedResult, nil
@@ -10681,8 +10769,25 @@ func (q *sqliteQuerier) PollChannelMessageForViewer(ctx context.Context, arg db.
 }
 
 func (q *sqliteQuerier) PollIDsForMessageCopies(ctx context.Context, arg db.PollIDsForMessageCopiesParams) ([]int64, error) {
-	var zero0 []int64
-	return zero0, &QueryNotPortedError{Query: "PollIDsForMessageCopies"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.PollIDsForMessageCopiesParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.PollIDsForMessageCopies(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) PollIsClosed(ctx context.Context, id int64) (bool, error) {
@@ -14366,6 +14471,28 @@ func (q *sqliteQuerier) UserHistoryTTL(ctx context.Context, arg db.UserHistoryTT
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int32
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) UserIDByPhoneIncludingDeleted(ctx context.Context, phone *string) (int64, error) {
+	sqliteArg0, err := sqliteConvert[*string](phone)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UserIDByPhoneIncludingDeleted(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
 		return zero, err
 	}
 	return convertedResult, nil

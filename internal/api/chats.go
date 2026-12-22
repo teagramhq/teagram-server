@@ -87,55 +87,56 @@ func (h *handlers) resolveInvitees(ctx context.Context, users []tg.InputUserClas
 	return members, missing, nil
 }
 
-// addMissingCreatedChatInvitees reports valid invitees that the store filtered
-// before inserting the chat. The participant read is after CreateChat commits,
-// so the response reflects the durable membership set and keeps blocked users
-// out of both the chat and its success vector. The existing MissingInvitee
-// shape intentionally remains: a creator with a previously resolved invitee
-// can infer a block from this result, which is an accepted create-time residual.
-func (h *handlers) addMissingCreatedChatInvitees(ctx context.Context, chatID int64, memberIDs []int64, missing []tg.MissingInvitee) ([]tg.MissingInvitee, error) {
+// createdChatRoster reports invitees filtered from the committed initial
+// membership. A creator who previously resolved an invitee can infer a block
+// from the MissingInvitee result. The announcement takes its own locked roster
+// snapshot for the create reply.
+func (h *handlers) createdChatRoster(ctx context.Context, chatID int64, memberIDs []int64, missing []tg.MissingInvitee) ([]int64, []tg.MissingInvitee, error) {
 	participants, err := h.store.Participants(ctx, chatID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	present := make(map[int64]bool, len(participants))
-	for _, participant := range participants {
-		present[participant.UserID] = true
+	roster := make([]int64, len(participants))
+	for i, participant := range participants {
+		roster[i] = participant.UserID
 	}
 	reported := make(map[int64]bool, len(missing))
 	for _, invitee := range missing {
 		reported[invitee.UserID] = true
 	}
 	for _, id := range memberIDs {
-		if !present[id] && !reported[id] {
+		if _, present := slices.BinarySearch(roster, id); !present && !reported[id] {
 			missing = append(missing, tg.MissingInvitee{UserID: id})
 			reported[id] = true
 		}
 	}
-	return missing, nil
+	return roster, missing, nil
 }
 
 // chatUpdate builds the envelope a chat mutation returns to its caller: the
 // caller's own copy of the service message, at the caller's own new pts, plus
 // the users and the chat the client needs to render it.
 //
-// perOwner carries every member's new pts and is server-side notification state
-// only — never echoed to the caller. Only perOwner[callerID] leaves this
-// function, and its key set is used as the member set.
-func (h *handlers) chatUpdate(ctx context.Context, callerID int64, chat store.Chat, sender store.Message, perOwner map[int64]int, createUsers []int64) (*tg.Updates, error) {
+// Only the caller's pts goes on the wire. The roster includes deleted members
+// retained in the chat even though they no longer receive service messages.
+func (h *handlers) chatUpdate(ctx context.Context, callerID int64, edit store.ChatEdit, sender store.Message, perOwner map[int64]int) (*tg.Updates, error) {
 	files, err := h.loadFiles(ctx, []store.Message{sender})
 	if err != nil {
 		return nil, err
 	}
-	ids := make(map[int64]bool, len(perOwner))
-	for uid := range perOwner {
+	ids := make(map[int64]bool, len(edit.MemberIDs))
+	for _, uid := range edit.MemberIDs {
 		ids[uid] = true
+	}
+	var createUsers []int64
+	if sender.Action == store.ChatActionCreate {
+		createUsers = edit.MemberIDs
 	}
 	users, err := h.loadUsers(ctx, ids, callerID)
 	if err != nil {
 		return nil, err
 	}
-	wireChat, err := h.chatToTL(ctx, chat, len(perOwner), callerID)
+	wireChat, err := h.chatToTL(ctx, edit.Chat, len(ids), callerID)
 	if err != nil {
 		return nil, err
 	}
@@ -183,18 +184,6 @@ func (h *handlers) chatToTL(ctx context.Context, chat store.Chat, participantsCo
 	return chatToTL(chat, participantsCount, selfID, photo), nil
 }
 
-// memberIDs returns the fan-out's owners in ascending order, matching the order
-// store.Participants reads them so the create action's user list is identical
-// whether a client sees it here or replays it through getDifference.
-func memberIDs(perOwner map[int64]int) []int64 {
-	ids := make([]int64, 0, len(perOwner))
-	for uid := range perOwner {
-		ids = append(ids, uid)
-	}
-	slices.Sort(ids)
-	return ids
-}
-
 // handleCreateChat serves messages.createChat: it creates the chat, announces it
 // to every member with a service message, and returns the caller's own update.
 //
@@ -235,6 +224,9 @@ func (h *handlers) handleCreateChat(r *mtproto.Request) (bin.Encoder, error) {
 	}
 
 	chat, err := h.store.CreateChat(r.Ctx, r.UserID, title, members)
+	if errors.Is(err, store.ErrNotMember) {
+		return nil, errPeerIDInvalid
+	}
 	if errors.Is(err, store.ErrChatFull) {
 		return nil, errUsersTooMuch
 	}
@@ -246,22 +238,39 @@ func (h *handlers) handleCreateChat(r *mtproto.Request) (bin.Encoder, error) {
 	if completionCtx == nil {
 		completionCtx = r.Ctx
 	}
-	missing, err = h.addMissingCreatedChatInvitees(completionCtx, chat.ID, members, missing)
+	_, missing, err = h.createdChatRoster(completionCtx, chat.ID, members, missing)
 	if err != nil {
 		h.log.Error("create chat: inspect participants", "chat_id", chat.ID, "err", err)
 		return nil, errInternal
 	}
+	if h.createChatBeforeAnnouncementHook != nil {
+		h.createChatBeforeAnnouncementHook(completionCtx, chat.ID)
+	}
 
-	sender, perOwner, _, err := h.store.SendChatMessage(completionCtx, store.FanOut{
+	sender, perOwner, _, announced, err := h.store.SendChatMessageWithChatSnapshot(completionCtx, store.FanOut{
 		ChatID: chat.ID, FromID: r.UserID, Text: title, Action: store.ChatActionCreate,
 	})
+	if errors.Is(err, store.ErrChatCreatorDeleted) {
+		h.log.Warn("create chat announcement skipped", "chat_id", chat.ID, "user_id", r.UserID, "err", err)
+		wireChat, renderErr := h.chatToTL(completionCtx, announced.Chat, len(announced.MemberIDs), r.UserID)
+		if renderErr != nil {
+			h.log.Error("create chat response", "chat_id", chat.ID, "err", renderErr)
+			return nil, errInternal
+		}
+		ups := &tg.Updates{
+			Updates: []tg.UpdateClass{},
+			Chats:   []tg.ChatClass{wireChat},
+			Date:    int(h.now().Unix()),
+		}
+		return &tg.MessagesInvitedUsers{Updates: ups, MissingInvitees: missing}, nil
+	}
 	if err != nil {
 		h.log.Error("create chat announce", "chat_id", chat.ID, "err", err)
 		return nil, errInternal
 	}
 	h.notifyOwners(completionCtx, perOwner, 0)
 
-	ups, err := h.chatUpdate(completionCtx, r.UserID, chat, sender, perOwner, memberIDs(perOwner))
+	ups, err := h.chatUpdate(completionCtx, r.UserID, announced, sender, perOwner)
 	if err != nil {
 		h.log.Error("create chat updates", "chat_id", chat.ID, "err", err)
 		return nil, errInternal
@@ -343,7 +352,7 @@ func (h *handlers) handleEditChatTitle(r *mtproto.Request) (bin.Encoder, error) 
 	}
 	h.notifyOwners(r.Ctx, perOwner, 0)
 
-	ups, err := h.chatUpdate(r.Ctx, r.UserID, chat, sender, perOwner, nil)
+	ups, err := h.chatUpdate(r.Ctx, r.UserID, chat, sender, perOwner)
 	if err != nil {
 		h.log.Error("edit chat title updates", "chat_id", chat.ID, "err", err)
 		return nil, errInternal
@@ -445,7 +454,7 @@ func (h *handlers) handleEditChatPhoto(r *mtproto.Request) (bin.Encoder, error) 
 		return &tg.Updates{Updates: []tg.UpdateClass{}, Date: int(h.now().Unix())}, nil
 	}
 	h.notifyOwners(r.Ctx, perOwner, 0)
-	updates, err := h.chatUpdate(r.Ctx, r.UserID, chat, sender, perOwner, nil)
+	updates, err := h.chatUpdate(r.Ctx, r.UserID, chat, sender, perOwner)
 	if err != nil {
 		h.log.Error("edit chat photo updates", "chat_id", req.ChatID, "err", err)
 		return nil, errInternal

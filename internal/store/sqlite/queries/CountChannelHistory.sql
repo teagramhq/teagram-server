@@ -8,6 +8,8 @@ member AS (
     FROM channel_participants AS participant
     JOIN channels AS channel
       ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
+    JOIN users AS viewer
+      ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
     WHERE participant.channel_id = sqlc.arg(channel_id)
       AND participant.user_id = sqlc.arg(owner_id)
       AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT now FROM clock))

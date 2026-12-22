@@ -9,6 +9,9 @@ WITH requested_messages AS (
     JOIN channel_participants participant
       ON participant.channel_id = post.channel_id
      AND participant.user_id = sqlc.arg(reporter_id)
+    JOIN users reporter
+      ON reporter.id = participant.user_id
+     AND reporter.deleted_at IS NULL
     JOIN channels channel ON channel.id = post.channel_id AND channel.deleted_at IS NULL
     WHERE post.channel_id = sqlc.arg(peer_id)
       AND post.deleted = false

@@ -494,3 +494,45 @@ func waitForStatusQueryLock(t *testing.T, dsn, table string) {
 		}
 	}
 }
+
+func TestDeletedConnectedUserTypingAndStatus(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, dsn := openStoreDSN(t)
+	sender := mustUser(t, s, "+15551509341")
+	deleted := mustUser(t, s, "+15551509342")
+	live := mustUser(t, s, "+15551509343")
+	sendStatus(t, s, live, sender)
+	sendStatus(t, s, deleted, sender)
+	chat, err := s.CreateChat(ctx, sender.ID, "mixed", []int64{live.ID, deleted.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetUserStatus(ctx, sender.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	reg := mtproto.NewSessionRegistry()
+	updater := api.NewUpdater(s, 2, reg, nil, pgtest.PeerDeriver())
+	_, senderConn := newConnFor(t, reg, sender.ID)
+	_, deletedConn := newConnFor(t, reg, deleted.ID)
+	_, liveConn := newConnFor(t, reg, live.ID)
+	channelExec(t, ctx, dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", deleted.ID)
+	check := func(stage string, want int) {
+		t.Helper()
+		a, b, c := senderConn.sentMessages(), deletedConn.sentMessages(), liveConn.sentMessages()
+		if a != 0 || b != 0 || c != want {
+			t.Errorf("%s pushes to sender, deleted, live = %d, %d, %d, want 0, 0, %d", stage, a, b, c, want)
+		}
+	}
+	updater.DeliverTyping(ctx, sender.ID, deleted.ID)
+	updater.DeliverTyping(ctx, deleted.ID, sender.ID)
+	updater.DeliverTyping(ctx, live.ID, sender.ID)
+	check("direct typing", 1)
+	typing := store.WithTypingEvent(ctx, store.TypingEvent{PeerType: store.PeerTypeChat, PeerID: chat.ID})
+	updater.DeliverTyping(typing, chat.ID, deleted.ID)
+	updater.DeliverTyping(typing, chat.ID, sender.ID)
+	check("chat typing", 2)
+	updater.DeliverStatus(ctx, deleted.ID, false)
+	updater.DeliverStatus(ctx, sender.ID, true)
+	check("status", 3)
+}

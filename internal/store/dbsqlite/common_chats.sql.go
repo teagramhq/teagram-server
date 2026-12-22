@@ -26,8 +26,10 @@ WITH common_chats AS (
     FROM chats AS c
     JOIN chat_participants AS viewer
       ON viewer.chat_id = c.id AND viewer.user_id = ?1
+    JOIN users AS viewer_user ON viewer_user.id = viewer.user_id AND viewer_user.deleted_at IS NULL
     JOIN chat_participants AS target
       ON target.chat_id = c.id AND target.user_id = ?2
+    JOIN users AS target_user ON target_user.id = target.user_id AND target_user.deleted_at IS NULL
     JOIN chat_participants AS all_members ON all_members.chat_id = c.id
     GROUP BY c.id
 
@@ -48,10 +50,12 @@ WITH common_chats AS (
       ON viewer.channel_id = c.id
      AND viewer.user_id = ?1
      AND (viewer.banned_until IS NULL OR viewer.banned_until <= sqlite_now_unix_micros())
+    JOIN users AS viewer_user ON viewer_user.id = viewer.user_id AND viewer_user.deleted_at IS NULL
     JOIN channel_participants AS target
       ON target.channel_id = c.id
      AND target.user_id = ?2
      AND (target.banned_until IS NULL OR target.banned_until <= sqlite_now_unix_micros())
+    JOIN users AS target_user ON target_user.id = target.user_id AND target_user.deleted_at IS NULL
     WHERE c.megagroup = true
 ), counted AS (
     SELECT common_chats.*, count(*) OVER() AS total_count
@@ -118,6 +122,7 @@ type CommonChatsForUsersRow struct {
 // is stable across pages and matches users.getFullUser.common_chats_count.
 // Broadcast channels are excluded; an active ban excludes a supergroup member
 // because that member cannot read the channel today.
+// Keep every peer with the last candidate's id on the same page.
 func (q *Queries) CommonChatsForUsers(ctx context.Context, arg CommonChatsForUsersParams) ([]CommonChatsForUsersRow, error) {
 	rows, err := q.db.QueryContext(ctx, commonChatsForUsers,
 		arg.ViewerID,

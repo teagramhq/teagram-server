@@ -1,11 +1,29 @@
 package api
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
+	"github.com/gotd/td/tg"
+
 	"github.com/teagramhq/teagram-server/internal/store"
 )
+
+func TestDeletedUserIgnoresStaleProfileFields(t *testing.T) {
+	t.Parallel()
+	user := store.NewDeletedUser(1)
+	user.IsOnline = true
+	user.FirstName = "Former"
+	user.Phone = "123"
+	if got := lastSeenPrivacySubjects([]store.User{user}, user.ID); len(got) != 0 {
+		t.Errorf("deleted user included in presence lookup: %+v", got)
+	}
+	rendered := (&handlers{}).userToTLWithAccessHash(user, true, store.Contact{}, store.LastSeenVisibility{}, 123)
+	if !reflect.DeepEqual(rendered, &tg.User{ID: user.ID, AccessHash: 123, Deleted: true}) {
+		t.Errorf("deleted user = %+v", rendered)
+	}
+}
 
 func TestLastSeenPrivacySubjectsIncludesViewerAndSkipsOtherUsersWithNoPresence(t *testing.T) {
 	t.Parallel()

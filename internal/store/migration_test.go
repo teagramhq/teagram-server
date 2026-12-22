@@ -196,6 +196,34 @@ func TestOpenRejectsMissingOwnerDialogCounts(t *testing.T) {
 	requireOpenMigrationError(t, ctx, dsn)
 }
 
+func TestOpenRequiresUserDeletedAt(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	if os.Getenv("TG_DIALECT") == "sqlite" {
+		// SQLite applies its embedded migrations on open.
+		db := store.StoreDBTXForTest(open(t))
+		var nullable bool
+		if err := db.QueryRow(ctx, `SELECT "notnull" = 0 FROM pragma_table_info('users') WHERE name = 'deleted_at'`).Scan(&nullable); err != nil || !nullable {
+			t.Fatalf("users.deleted_at nullable = %v, %v", nullable, err)
+		}
+		return
+	}
+	dsn := pgtest.DSN(t)
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := conn.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := conn.Exec(ctx, "ALTER TABLE users DROP COLUMN deleted_at"); err != nil {
+		t.Fatal(err)
+	}
+	requireOpenMigrationError(t, ctx, dsn)
+}
+
 func TestOpenRejectsMissingAuthorizationTTLColumn(t *testing.T) {
 	pgtest.SkipSQLite(t, "uses PostgreSQL migration history and schema inspection")
 	t.Parallel()

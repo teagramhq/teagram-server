@@ -377,8 +377,10 @@ func TestMultiSocketSlowPushCannotStallAnotherAccount(t *testing.T) {
 func TestTransientFanoutSkipsUnattemptedConnections(t *testing.T) {
 	ctx := context.Background()
 	registry := mtproto.NewSessionRegistry()
-	updater := api.NewUpdater(nil, 2, registry, nil, nil)
-	const userID = int64(9002)
+	s, _ := openStoreDSN(t)
+	updater := api.NewUpdater(s, 2, registry, nil, pgtest.PeerDeriver())
+	userID := mustUser(t, s, "+15551509372").ID
+	senderID := mustUser(t, s, "+15551509382").ID
 	const attemptedWorkerCount = 8 // transientFanoutWorkerCount in api
 
 	transports := make([]*blockedPushTransport, mtproto.MaxUserConns)
@@ -395,7 +397,7 @@ func TestTransientFanoutSkipsUnattemptedConnections(t *testing.T) {
 	}
 
 	started := time.Now()
-	updater.DeliverTyping(ctx, userID, 42)
+	updater.DeliverTyping(ctx, userID, senderID)
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
 		t.Fatalf("transient fan-out took %s, want about one write timeout", elapsed)
 	}
@@ -680,8 +682,10 @@ func TestSaturatedStatusDoesNotStallUpdates(t *testing.T) {
 func TestTransientDeadlineDoesNotCloseBusyConnection(t *testing.T) {
 	ctx := context.Background()
 	registry := mtproto.NewSessionRegistry()
-	updater := api.NewUpdater(nil, 2, registry, nil, nil)
-	const userID = int64(9001)
+	s, _ := openStoreDSN(t)
+	updater := api.NewUpdater(s, 2, registry, nil, pgtest.PeerDeriver())
+	userID := mustUser(t, s, "+15551509371").ID
+	senderID := mustUser(t, s, "+15551509381").ID
 
 	transport := &serializationPushTransport{entered: make(chan struct{}), release: make(chan struct{})}
 	conn := mtproto.NewTestConn(transport, testPushKey(60))
@@ -705,7 +709,7 @@ func TestTransientDeadlineDoesNotCloseBusyConnection(t *testing.T) {
 	defer cancel()
 	callbackDone := make(chan struct{})
 	go func() {
-		updater.DeliverTyping(callbackCtx, userID, 42)
+		updater.DeliverTyping(callbackCtx, userID, senderID)
 		close(callbackDone)
 	}()
 	<-callbackCtx.Done()
@@ -735,7 +739,7 @@ func TestTransientDeadlineDoesNotCloseBusyConnection(t *testing.T) {
 		t.Fatalf("transport counts after skipped push = sends:%d closes:%d, want sends:1 closes:0", sends, closes)
 	}
 
-	updater.DeliverTyping(ctx, userID, 42)
+	updater.DeliverTyping(ctx, userID, senderID)
 	if sends, closes := transport.counts(); sends != 2 || closes != 0 {
 		t.Fatalf("transport counts after later push = sends:%d closes:%d, want sends:2 closes:0", sends, closes)
 	}

@@ -113,16 +113,19 @@ func (h *handlers) handleGetParticipants(r *mtproto.Request) (bin.Encoder, error
 	}
 
 	ids := make(map[int64]bool, len(snapshot.Participants))
-	participants := make([]tg.ChannelParticipantClass, len(snapshot.Participants))
-	now := time.Now()
-	for i, member := range snapshot.Participants {
+	for _, member := range snapshot.Participants {
 		ids[member.UserID] = true
-		participants[i] = channelParticipantToTL(member, r.UserID, now)
 	}
 	users, err := h.loadUsersForChannelParticipants(r.Ctx, ids, r.UserID)
 	if err != nil {
 		h.log.Error("get channel participant users", "channel_id", channelID, "user_id", r.UserID, "err", err)
 		return nil, errInternal
+	}
+	deleted := deletedParticipantIDs(users)
+	participants := make([]tg.ChannelParticipantClass, len(snapshot.Participants))
+	now := time.Now()
+	for i, member := range snapshot.Participants {
+		participants[i] = channelParticipantToTL(member, r.UserID, now, deleted[member.UserID])
 	}
 	return &tg.ChannelsChannelParticipants{
 		Count:        int(snapshot.Count),
@@ -173,13 +176,26 @@ func (h *handlers) handleGetParticipant(r *mtproto.Request) (bin.Encoder, error)
 		return nil, errInternal
 	}
 	return &tg.ChannelsChannelParticipant{
-		Participant: channelParticipantToTL(snapshot.Participant, r.UserID, time.Now()),
+		Participant: channelParticipantToTL(snapshot.Participant, r.UserID, time.Now(), deletedParticipantIDs(users)[participantID]),
 		Chats:       []tg.ChatClass{h.channelToTL(snapshot.Channel, snapshot.Viewer, true, r.UserID)},
 		Users:       users,
 	}, nil
 }
 
-func channelParticipantToTL(member store.ChannelMember, viewerID int64, now time.Time) tg.ChannelParticipantClass {
+func deletedParticipantIDs(users []tg.UserClass) map[int64]bool {
+	deleted := make(map[int64]bool)
+	for _, entry := range users {
+		if user, ok := entry.(*tg.User); ok && user.Deleted {
+			deleted[user.ID] = true
+		}
+	}
+	return deleted
+}
+
+func channelParticipantToTL(member store.ChannelMember, viewerID int64, now time.Time, deleted bool) tg.ChannelParticipantClass {
+	if deleted {
+		return &tg.ChannelParticipantLeft{Peer: &tg.PeerUser{UserID: member.UserID}}
+	}
 	date := 0
 	if !member.Date.IsZero() {
 		date = int(member.Date.Unix())

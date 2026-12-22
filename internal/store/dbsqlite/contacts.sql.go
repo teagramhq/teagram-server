@@ -111,6 +111,7 @@ SELECT uc.contact_id,
        u.last_name,
        u.is_online,
        u.last_seen_at,
+       u.deleted_at,
        un.handle AS username,
        u.kind,
        COALESCE(u.emoji_status_document_id, 0) AS emoji_status_document_id,
@@ -130,6 +131,7 @@ type ContactsWithUsersRow struct {
 	LastName              string
 	IsOnline              bool
 	LastSeenAt            pgtype.Timestamptz
+	DeletedAt             pgtype.Timestamptz
 	Username              *string
 	Kind                  string
 	EmojiStatusDocumentID *int64
@@ -158,6 +160,7 @@ func (q *Queries) ContactsWithUsers(ctx context.Context, ownerID int64) ([]Conta
 			&i.LastName,
 			&i.IsOnline,
 			&i.LastSeenAt,
+			&i.DeletedAt,
 			&i.Username,
 			&i.Kind,
 			&i.EmojiStatusDocumentID,

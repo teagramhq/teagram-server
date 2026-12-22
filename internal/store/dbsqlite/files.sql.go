@@ -96,6 +96,7 @@ const currentChannelPeerPhotoForDownload = `-- name: CurrentChannelPeerPhotoForD
 SELECT f.*
 FROM channels c
 JOIN channel_participants cp ON cp.channel_id = c.id AND cp.user_id = CAST(?1 AS INTEGER)
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
 JOIN files f ON f.id = c.current_photo_file_id AND f.uploader_id = c.current_photo_uploader_id
 WHERE c.id = CAST(?2 AS INTEGER)
   AND c.deleted_at IS NULL
@@ -139,6 +140,7 @@ const currentChannelPhotoForDownload = `-- name: CurrentChannelPhotoForDownload 
 SELECT f.*
 FROM channels c
 JOIN channel_participants cp ON cp.channel_id = c.id AND cp.user_id = CAST(?1 AS INTEGER)
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
 JOIN files f ON f.id = c.current_photo_file_id AND f.uploader_id = c.current_photo_uploader_id
 WHERE c.deleted_at IS NULL
   AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
@@ -580,6 +582,7 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                   SELECT 1 FROM channel_messages cm
                   JOIN channel_participants cp
                     ON cp.channel_id = cm.channel_id AND cp.user_id = ?3
+                  JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
                   WHERE cm.sticker_document_id = f.id
                     AND cm.deleted = 0
                     AND cm.local_id > cp.available_min_id
@@ -618,6 +621,7 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                       OR EXISTS (
                           SELECT 1
                           FROM channel_participants cp
+                          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
                           CROSS JOIN _sqlite_custom_emoji_message_references ref
                               INDEXED BY _sqlite_custom_emoji_message_references_lookup_idx
                             ON ref.scope_id = cp.channel_id AND ref.entity_type = 18 AND ref.file_id = f.id
@@ -636,6 +640,7 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                       OR EXISTS (
                           SELECT 1
                           FROM channel_participants cp
+                          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
                           CROSS JOIN _sqlite_poll_copy_emoji_document_ids ref
                               INDEXED BY _sqlite_poll_copy_emoji_document_ids_lookup_idx
                             ON ref.copy_kind = 3 AND ref.scope_id = cp.channel_id AND ref.file_id = CAST(f.id AS TEXT)
@@ -670,6 +675,7 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                   SELECT 1 FROM channel_messages cm
                   JOIN channel_participants cp
                     ON cp.channel_id = cm.channel_id AND cp.user_id = ?3
+                  JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
                   WHERE cm.file_id = f.id
                     AND cm.deleted = 0
                     AND cm.local_id > cp.available_min_id
@@ -1408,6 +1414,7 @@ WHERE f.id = ?3
           SELECT 1 FROM channel_messages cm
           JOIN channel_participants cp
             ON cp.channel_id = cm.channel_id AND cp.user_id = ?5
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE cm.file_id = f.id
             AND cm.deleted = false
             AND cm.local_id > cp.available_min_id
@@ -1424,6 +1431,7 @@ WHERE f.id = ?3
           SELECT 1 FROM channels c
           JOIN channel_participants cp ON cp.channel_id = c.id
             AND cp.user_id = CAST(?5 AS INTEGER)
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE c.current_photo_file_id = f.id
             AND c.current_photo_uploader_id = f.uploader_id
             AND c.deleted_at IS NULL
@@ -1476,6 +1484,7 @@ WHERE f.id = ?1
           SELECT 1 FROM channel_messages cm
           JOIN channel_participants cp
             ON cp.channel_id = cm.channel_id AND cp.user_id = ?3
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE cm.file_id = f.id
             AND cm.deleted = false
             AND cm.local_id > cp.available_min_id
@@ -1492,6 +1501,7 @@ WHERE f.id = ?1
           SELECT 1 FROM channels c
           JOIN channel_participants cp ON cp.channel_id = c.id
             AND cp.user_id = CAST(?3 AS INTEGER)
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE c.current_photo_file_id = f.id
             AND c.current_photo_uploader_id = f.uploader_id
             AND c.deleted_at IS NULL

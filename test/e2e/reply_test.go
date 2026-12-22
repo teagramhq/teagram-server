@@ -44,7 +44,7 @@ func TestReplyPersisted(t *testing.T) {
 	if !ok {
 		t.Fatalf("listener addr type = %T", ln.Addr())
 	}
-	stop := bootServerWithDelivery(t, ctx, key, dcID, st, dsn, codes.Logger(), ln)
+	registry, stop := bootServerWithRegistry(t, ctx, key, dcID, st, dsn, codes.Logger(), ln)
 	t.Cleanup(stop)
 
 	newClient := func(collector *updateCollector) *telegram.Client {
@@ -89,6 +89,7 @@ func TestReplyPersisted(t *testing.T) {
 		t.Fatalf("client B login timeout: %v", ctx.Err())
 	}
 
+	waitForOwnerConnections(t, ctx, registry, bUserID, 1, "reply recipient")
 	peerB := peerUser(aUserID, bUserID)
 
 	// 1. A sends a normal message (no reply) — get its local_id.
@@ -223,7 +224,7 @@ func TestReplyInHistory(t *testing.T) {
 	if !ok {
 		t.Fatalf("listener addr type = %T", ln.Addr())
 	}
-	stop := bootServerWithDelivery(t, ctx, key, dcID, st, dsn, codes.Logger(), ln)
+	registry, stop := bootServerWithRegistry(t, ctx, key, dcID, st, dsn, codes.Logger(), ln)
 	t.Cleanup(stop)
 
 	newClient := func(collector *updateCollector) *telegram.Client {
@@ -268,6 +269,7 @@ func TestReplyInHistory(t *testing.T) {
 		t.Fatalf("client B login timeout: %v", ctx.Err())
 	}
 
+	waitForOwnerConnections(t, ctx, registry, bUserID, 1, "reply recipient")
 	peerB := peerUser(aUserID, bUserID)
 	peerA := peerUser(bUserID, aUserID)
 
@@ -400,7 +402,7 @@ func TestNoReplyToWhenZero(t *testing.T) {
 	if !ok {
 		t.Fatalf("listener addr type = %T", ln.Addr())
 	}
-	stop := bootServerWithDelivery(t, ctx, key, dcID, st, dsn, codes.Logger(), ln)
+	registry, stop := bootServerWithRegistry(t, ctx, key, dcID, st, dsn, codes.Logger(), ln)
 	t.Cleanup(stop)
 
 	newClient := func(collector *updateCollector) *telegram.Client {
@@ -445,6 +447,7 @@ func TestNoReplyToWhenZero(t *testing.T) {
 		t.Fatalf("client B login timeout: %v", ctx.Err())
 	}
 
+	waitForOwnerConnections(t, ctx, registry, bUserID, 1, "reply recipient")
 	peerB := peerUser(aUserID, bUserID)
 	peerA := peerUser(bUserID, aUserID)
 

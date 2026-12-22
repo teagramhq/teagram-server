@@ -208,7 +208,11 @@ func (q *Queries) ChannelReactionMessageForShare(ctx context.Context, arg Channe
 const channelReactionParticipantForShare = `-- name: ChannelReactionParticipantForShare :one
 SELECT * FROM channel_participants
 WHERE channel_id = CAST(?1 AS INTEGER)
-  AND user_id = CAST(?2 AS INTEGER);
+  AND user_id = CAST(?2 AS INTEGER)
+  AND EXISTS (
+      SELECT 1 FROM users AS viewer
+      WHERE viewer.id = CAST(?2 AS INTEGER) AND viewer.deleted_at IS NULL
+  );
 
 
 

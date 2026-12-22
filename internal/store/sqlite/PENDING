@@ -5,7 +5,6 @@ CloudDraftsForPeers	unnest
 DialogUnreadMarksForPeers	unnest
 HistoryPageAround	MATERIALIZED CTE
 MessageReactionListForOwner	MATERIALIZED CTE
-PollIDsForMessageCopies	unnest
 PollVotersPage	PostgreSQL string aggregate
 SearchResultsCalendarCount	cast to text[]
 SearchResultsCalendarPage	cast to text[]

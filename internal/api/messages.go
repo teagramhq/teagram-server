@@ -519,6 +519,10 @@ func (h *handlers) handleSendMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 			clearSenderRPC(attempt)
 			return nil, nil, nil, errMessageIDInvalid
 		}
+		if errors.Is(err, store.ErrUserDeleted) {
+			clearSenderRPC(attempt)
+			return nil, nil, nil, errPeerIDInvalid
+		}
 		if errors.Is(err, store.ErrYouBlockedUser) {
 			clearSenderRPC(attempt)
 			return nil, nil, nil, errYouBlockedUser
@@ -1185,13 +1189,16 @@ func (h *handlers) handleReadHistory(r *mtproto.Request) (bin.Encoder, error) {
 		return nil, err
 	}
 
-	readerPts, _, err := h.store.ReadHistory(r.Ctx, r.UserID, toID, int64(req.MaxID))
+	readerPts, peerPts, err := h.store.ReadHistory(r.Ctx, r.UserID, toID, int64(req.MaxID))
+	if errors.Is(err, store.ErrUserDeleted) {
+		return nil, errPeerIDInvalid
+	}
 	if err != nil {
 		h.log.Error("read history", "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
 	userIDs := []int64{r.UserID}
-	if toID != r.UserID {
+	if toID != r.UserID && peerPts != 0 {
 		userIDs = append(userIDs, toID)
 	}
 	h.notifyUsers(r.Ctx, userIDs)
@@ -1703,7 +1710,7 @@ func (h *handlers) handleForwardMessagesAfterReplyOnConn(c *mtproto.Conn, r *mtp
 		if errors.Is(err, store.ErrMessageInvalid) || errors.Is(err, store.ErrFileMissing) {
 			return nil, nil, nil, errMessageIDInvalid
 		}
-		if errors.Is(err, store.ErrNotMember) {
+		if errors.Is(err, store.ErrUserDeleted) || errors.Is(err, store.ErrNotMember) {
 			return nil, nil, nil, errPeerIDInvalid
 		}
 		if errors.Is(err, store.ErrChatWriteForbidden) {
@@ -1789,7 +1796,7 @@ func (h *handlers) handleForwardMessagesAfterReplyOnConn(c *mtproto.Conn, r *mtp
 		}
 		return nil, nil, nil, errMessageIDInvalid
 	}
-	if errors.Is(err, store.ErrNotMember) {
+	if errors.Is(err, store.ErrUserDeleted) || errors.Is(err, store.ErrNotMember) {
 		if attempt.conn != nil {
 			h.clearSenderAfterStoreFailure(attempt, r, err)
 		}
@@ -2017,7 +2024,7 @@ func (h *handlers) handleSendReaction(r *mtproto.Request) (bin.Encoder, error) {
 	if errors.Is(err, store.ErrMessageInvalid) {
 		return nil, errMessageIDInvalid
 	}
-	if errors.Is(err, store.ErrNotMember) {
+	if errors.Is(err, store.ErrUserDeleted) || errors.Is(err, store.ErrNotMember) {
 		return nil, errPeerIDInvalid
 	}
 	if errors.Is(err, store.ErrYouBlockedUser) {

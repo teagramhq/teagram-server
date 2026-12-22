@@ -96,7 +96,8 @@ func (q *Queries) DialogFilterChangeAt(ctx context.Context, ownerID int64) (pgty
 const dialogFilterChannelMemberships = `-- name: DialogFilterChannelMemberships :many
 SELECT *
 FROM channel_participants
-WHERE user_id = ?1 AND channel_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)));
+WHERE user_id = ?1 AND channel_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
+  AND EXISTS (SELECT 1 FROM users u WHERE u.id = channel_participants.user_id AND u.deleted_at IS NULL);
 `
 
 type DialogFilterChannelMembershipsParams struct {

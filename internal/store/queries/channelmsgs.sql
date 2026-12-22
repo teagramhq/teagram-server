@@ -177,6 +177,7 @@ SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date
        cm.post_author, cm.entities
 FROM channel_messages cm
 JOIN channel_participants cp ON cp.channel_id = cm.channel_id AND cp.user_id = sqlc.arg(user_id)::bigint
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
 WHERE cm.channel_id = sqlc.arg(channel_id)::bigint
   AND cm.local_id = ANY(sqlc.arg(local_ids)::bigint[])
   AND cm.deleted = false
@@ -195,6 +196,7 @@ WHERE cm.channel_id = sqlc.arg(channel_id)::bigint
 SELECT cm.channel_id, cm.local_id
 FROM channel_messages cm
 JOIN channel_participants cp ON cp.channel_id = cm.channel_id AND cp.user_id = sqlc.arg(user_id)::bigint
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
 WHERE cm.channel_id = sqlc.arg(channel_id)::bigint
   AND cm.local_id = ANY(sqlc.arg(local_ids)::bigint[])
   AND cm.deleted = true
@@ -1254,6 +1256,9 @@ WITH member AS MATERIALIZED (
     JOIN channels AS channel
       ON channel.id = participant.channel_id
      AND channel.deleted_at IS NULL
+    JOIN users AS viewer
+      ON viewer.id = participant.user_id
+     AND viewer.deleted_at IS NULL
     WHERE participant.channel_id = sqlc.arg(channel_id)::bigint
       AND participant.user_id = sqlc.arg(owner_id)::bigint
       AND (participant.banned_until IS NULL OR participant.banned_until <= now())
@@ -1380,6 +1385,7 @@ WITH access AS (
     LEFT JOIN channel_participants cp
       ON cp.channel_id = c.id
      AND cp.user_id = sqlc.arg(owner_id)::bigint
+     AND EXISTS (SELECT 1 FROM users u WHERE u.id = cp.user_id AND u.deleted_at IS NULL)
     WHERE c.id = sqlc.arg(channel_id)::bigint
 ), root AS (
     SELECT 1
@@ -1496,6 +1502,9 @@ FROM channel_messages post
 JOIN channel_participants cp
   ON cp.channel_id = post.channel_id
  AND cp.user_id = sqlc.arg(owner_id)::bigint
+JOIN users AS viewer
+  ON viewer.id = cp.user_id
+ AND viewer.deleted_at IS NULL
 WHERE post.channel_id = sqlc.arg(channel_id)::bigint AND post.deleted = false
   AND (post.expires_at IS NULL OR post.expires_at > statement_timestamp())
   AND post.local_id > cp.available_min_id
@@ -1637,6 +1646,9 @@ JOIN channel_participants participant
   ON participant.channel_id = c.id
  AND participant.user_id = sqlc.arg(owner_id)::bigint
  AND (participant.banned_until IS NULL OR participant.banned_until <= now())
+JOIN users AS viewer
+  ON viewer.id = participant.user_id
+ AND viewer.deleted_at IS NULL
 JOIN channel_messages post
   ON post.channel_id = c.id
  AND post.local_id = c.pinned_message_id

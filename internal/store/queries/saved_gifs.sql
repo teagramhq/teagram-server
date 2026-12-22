@@ -25,6 +25,7 @@ WHERE f.id = $2 AND f.access_hash = $3 AND f.stored = true
           SELECT 1 FROM channel_messages cm
           JOIN channel_participants cp
             ON cp.channel_id = cm.channel_id AND cp.user_id = $1
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE cm.file_id = f.id
             AND cm.deleted = false
             AND cm.local_id > cp.available_min_id
@@ -67,6 +68,7 @@ WHERE sg.owner_id = $1
           SELECT 1 FROM channel_messages cm
           JOIN channel_participants cp
             ON cp.channel_id = cm.channel_id AND cp.user_id = $1
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE cm.file_id = f.id
             AND cm.deleted = false
             AND cm.local_id > cp.available_min_id

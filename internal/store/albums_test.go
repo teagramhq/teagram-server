@@ -227,7 +227,6 @@ func TestSendUserAlbumConcurrentUseSendsOnce(t *testing.T) {
 }
 
 func TestSendUserAlbumResendRules(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()

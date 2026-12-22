@@ -937,6 +937,7 @@ type User struct {
 	Kind                  string
 	EmojiStatusDocumentID *int64
 	LastActivityAt        pgtype.Timestamptz
+	DeletedAt             pgtype.Timestamptz
 }
 
 type UserContact struct {

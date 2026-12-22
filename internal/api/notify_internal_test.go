@@ -1487,6 +1487,48 @@ func chanPtsOf(t *testing.T, up *tg.Updates) []int {
 	return out
 }
 
+func TestDeliverChannelPostSkipsDeletedCreator(t *testing.T) {
+	t.Parallel()
+	ctx, s, dsn := openCreateChatDB(t)
+	creator, err := s.CreateUser(ctx, "+15550000411")
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := s.CreateUser(ctx, "+15550000412")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := createChannelWithMember(t, ctx, s, creator.ID, member.ID, "Delivery", true)
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := conn.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := conn.Exec(ctx, "UPDATE users SET deleted_at = now() WHERE id = $1", creator.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, pts, _, err := s.PostChannelMessage(ctx, ch.ID, member.ID, "next post", 123, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conns := map[int64]*fakePushConn{creator.ID: {}, member.ID: {}}
+	log := slog.New(slog.DiscardHandler)
+	u := &Updater{h: &handlers{store: s, log: log, peers: pgtest.PeerDeriver()}, log: log}
+	u.deliverChannelPost(ctx, ch.ID, []int64{creator.ID, member.ID}, func(id int64) []pushConn {
+		return []pushConn{conns[id]}
+	})
+	if got := conns[creator.ID].got; len(got) != 0 {
+		t.Errorf("deleted creator received %d pushes", len(got))
+	}
+	if got := conns[member.ID].got; len(got) != 1 || !slices.Equal(chanPtsOf(t, got[0]), []int{pts}) {
+		t.Errorf("live member pushes = %v, want post at pts %d", got, pts)
+	}
+}
+
 func TestDeliverChannelPostDoesNotPushPostCommittedAfterBan(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

@@ -68,6 +68,6 @@ func (h *handlers) handleUpdateProfilePhoto(r *mtproto.Request) (bin.Encoder, er
 		return nil, errInternal
 	}
 	user := h.userToTL(loadedUser, r.UserID, true, store.Contact{}, store.LastSeenVisibility{})
-	user.SetPhoto(userProfilePhoto(file.ID, h.dcID))
+	setUserProfilePhoto(user, file.ID, h.dcID)
 	return &tg.PhotosPhoto{Photo: photo, Users: []tg.UserClass{user}}, nil
 }

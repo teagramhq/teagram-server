@@ -253,7 +253,7 @@ func TestResendKeepsAnswerAfterSenderBlocksRecipient(t *testing.T) {
 }
 
 func TestWithheldMessageFollowUpsReachOnlySender(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
+	pgtest.SkipSQLite(t, "uses StorePool raw SQL to count reaction rows")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

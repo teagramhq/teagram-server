@@ -17,6 +17,7 @@ FROM channel_messages cm
 JOIN channel_participants cp
   ON cp.channel_id = cm.channel_id
  AND cp.user_id = CAST(?1 AS INTEGER)
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
 WHERE cm.channel_id = CAST(?2 AS INTEGER)
   AND cm.local_id = CAST(?3 AS INTEGER)
   AND cm.local_id > cp.available_min_id
@@ -49,8 +50,9 @@ func (q *Queries) ChannelPostDate(ctx context.Context, arg ChannelPostDateParams
 }
 
 const memberChannelIDs = `-- name: MemberChannelIDs :many
-SELECT channel_id FROM channel_participants
-WHERE user_id = ?1
+SELECT cp.channel_id FROM channel_participants cp
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
+WHERE cp.user_id = ?1
   AND (banned_until IS NULL OR banned_until <= sqlite_now_unix_micros())
 ORDER BY channel_id;
 
@@ -270,6 +272,7 @@ WITH query_terms AS (
       AND cm.action_type = 0
       AND EXISTS (
           SELECT 1 FROM channel_participants cp
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE cp.channel_id = cm.channel_id
             AND cp.user_id = ?2
             AND cm.local_id > cp.available_min_id

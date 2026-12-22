@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/gotd/td/bin"
@@ -419,6 +420,12 @@ func TestGetMessageReactionsListMegagroupVisibilityAndListFlag(t *testing.T) {
 
 	execReactionListSQL(t, f.dsn, `UPDATE channel_participants SET available_min_id=$1 WHERE channel_id=$2 AND user_id=$3`, f.post.LocalID, f.channel.ID, f.creator.ID)
 	requireReactionListError(t, f.s, f.creator.ID, messageReactionsListRequest(peer, int(f.post.LocalID), 50), "MSG_ID_INVALID")
+	execReactionListSQL(t, f.dsn, `UPDATE channel_participants SET available_min_id=0 WHERE channel_id=$1 AND user_id=$2`, f.channel.ID, f.creator.ID)
+	execReactionListSQL(t, f.dsn, `UPDATE users SET deleted_at=now() WHERE id=$1`, f.creator.ID)
+	requireReactionListError(t, f.s, f.creator.ID, messageReactionsListRequest(peer, int(f.post.LocalID), 50), "PEER_ID_INVALID")
+	if _, err := f.s.ChannelMessageReactionListForMember(context.Background(), f.creator.ID, f.channel.ID, f.post.LocalID, "", 0, 50); !errors.Is(err, store.ErrMessageInvalid) {
+		t.Errorf("deleted viewer reaction-list query = %v, want ErrMessageInvalid", err)
+	}
 }
 
 func TestGetMessageReactionsListRefusesBroadcastAndPrivatePeers(t *testing.T) {

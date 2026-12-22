@@ -2000,6 +2000,7 @@ WITH requested AS (
 visible_channels AS MATERIALIZED (
     SELECT cp.channel_id, cp.available_min_id
     FROM channel_participants cp
+    JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
     JOIN channels c ON c.id = cp.channel_id
     WHERE cp.user_id = $2
       AND (cp.banned_until IS NULL OR cp.banned_until <= now())

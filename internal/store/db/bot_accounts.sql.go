@@ -97,9 +97,10 @@ SELECT e.pts,
        COALESCE(m.file_id, 0)::bigint AS message_file_id,
        m.sticker_document_id AS message_sticker_document_id,
        COALESCE(sender.id, 0)::bigint AS sender_id,
+       (sender.deleted_at IS NOT NULL)::boolean AS sender_deleted,
        COALESCE(sender.kind, 'human')::text AS sender_kind,
-       COALESCE(sender.first_name, '')::text AS sender_first_name,
-       COALESCE(sender.last_name, '')::text AS sender_last_name,
+       COALESCE(CASE WHEN sender.deleted_at IS NULL THEN sender.first_name END, '')::text AS sender_first_name,
+       COALESCE(CASE WHEN sender.deleted_at IS NULL THEN sender.last_name END, '')::text AS sender_last_name,
        sender_username.handle AS sender_username
 FROM bounded_events AS e
 LEFT JOIN messages AS m
@@ -125,6 +126,7 @@ LEFT JOIN users AS sender
 LEFT JOIN usernames AS sender_username
   ON sender_username.owner_type = 'user'
  AND sender_username.owner_id = sender.id
+ AND sender.deleted_at IS NULL
 ORDER BY e.pts
 `
 
@@ -153,6 +155,7 @@ type BotMessageEventsRow struct {
 	MessageFileID            int64
 	MessageStickerDocumentID *int64
 	SenderID                 int64
+	SenderDeleted            bool
 	SenderKind               string
 	SenderFirstName          string
 	SenderLastName           string
@@ -189,6 +192,7 @@ func (q *Queries) BotMessageEvents(ctx context.Context, arg BotMessageEventsPara
 			&i.MessageFileID,
 			&i.MessageStickerDocumentID,
 			&i.SenderID,
+			&i.SenderDeleted,
 			&i.SenderKind,
 			&i.SenderFirstName,
 			&i.SenderLastName,

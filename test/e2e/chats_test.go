@@ -230,7 +230,7 @@ func TestChatReadHistoryPushesInboxToOtherSession(t *testing.T) {
 	codes := newMultiCodeSink()
 	ln := mustListen(t, ctx, "127.0.0.1:0")
 	addrPort := tcpPort(t, ln)
-	stop := bootServerWithDelivery(t, ctx, key, dcID, st, dsn, codes.Logger(), ln)
+	registry, stop := bootServerWithRegistry(t, ctx, key, dcID, st, dsn, codes.Logger(), ln)
 	t.Cleanup(stop)
 
 	const readerPhone, senderPhone = "+15551295001", "+15551295002"
@@ -294,6 +294,7 @@ func TestChatReadHistoryPushesInboxToOtherSession(t *testing.T) {
 	if userID1 != reader.ID || userID2 != reader.ID || userID1 != userID2 {
 		t.Fatalf("session user ids = %d/%d, want reader %d", userID1, userID2, reader.ID)
 	}
+	waitForOwnerConnections(t, ctx, registry, reader.ID, 2, "reader sessions")
 
 	var affected *tg.MessagesAffectedMessages
 	execChat(t, ctx, cmds1, func(ctx context.Context, client *tg.Client) error {

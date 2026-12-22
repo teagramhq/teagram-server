@@ -399,6 +399,9 @@ FROM channel_messages post
 JOIN channel_participants participant
   ON participant.channel_id = post.channel_id
  AND participant.user_id = $1::bigint
+JOIN users reporter
+  ON reporter.id = participant.user_id
+ AND reporter.deleted_at IS NULL
 JOIN channels channel ON channel.id = post.channel_id AND channel.deleted_at IS NULL
 LEFT JOIN LATERAL (
     SELECT item.set_id

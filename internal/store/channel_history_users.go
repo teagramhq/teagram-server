@@ -51,6 +51,7 @@ func (s *Store) ChannelHistoryUsersForViewer(ctx context.Context, viewerID int64
 			LastName:              row.LastName,
 			CreatedAt:             row.CreatedAt,
 			IsOnline:              row.IsOnline,
+			DeletedAt:             row.DeletedAt,
 			LastSeenAt:            row.LastSeenAt,
 			Username:              row.Username,
 			Kind:                  row.Kind,

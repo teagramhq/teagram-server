@@ -240,6 +240,39 @@ func TestLoadUsersBannedViewerGetsUserEmpty(t *testing.T) {
 	}
 }
 
+func TestLoadUsersDeletedChannelCreatorGetsNoMemberEntitlement(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, dsn := openStoreDSN(t)
+
+	creator := mustUser(t, s, "+15551960311")
+	member := mustUser(t, s, "+15551960312")
+	channel, err := s.CreateChannel(ctx, creator.ID, "Deleted viewer entitlement", "", false)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	if _, err := s.AddChannelMembers(ctx, channel.ID, creator.ID, []int64{member.ID}); err != nil {
+		t.Fatalf("add member: %v", err)
+	}
+
+	users, err := api.LoadUsersForTest(s, []int64{member.ID}, creator.ID)
+	if err != nil {
+		t.Fatalf("load member before deletion: %v", err)
+	}
+	if _, ok := loadUsersWire(t, users, member.ID).(*tg.User); !ok {
+		t.Fatalf("live creator sees member as %v, want full profile", loadUsersWire(t, users, member.ID))
+	}
+	channelExec(t, ctx, dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", creator.ID)
+
+	users, err = api.LoadUsersForTest(s, []int64{member.ID}, creator.ID)
+	if err != nil {
+		t.Fatalf("load member after creator deletion: %v", err)
+	}
+	if empty, ok := loadUsersWire(t, users, member.ID).(*tg.UserEmpty); !ok || empty.ID != member.ID {
+		t.Fatalf("deleted creator sees member as %v, want userEmpty %d", loadUsersWire(t, users, member.ID), member.ID)
+	}
+}
+
 // TestLoadUsersDegradedForNoSharedDialog reproduces the removed-member case the
 // ticket names at the loadUsers level: after B removes C from their chat and C
 // shares no 1:1 dialog with B, C's view of B degrades to userEmpty, and B's

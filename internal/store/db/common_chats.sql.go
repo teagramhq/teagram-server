@@ -26,8 +26,10 @@ WITH common_chats AS (
     FROM chats AS c
     JOIN chat_participants AS viewer
       ON viewer.chat_id = c.id AND viewer.user_id = $1::bigint
+    JOIN users AS viewer_user ON viewer_user.id = viewer.user_id AND viewer_user.deleted_at IS NULL
     JOIN chat_participants AS target
       ON target.chat_id = c.id AND target.user_id = $2::bigint
+    JOIN users AS target_user ON target_user.id = target.user_id AND target_user.deleted_at IS NULL
     JOIN chat_participants AS all_members ON all_members.chat_id = c.id
     GROUP BY c.id
 
@@ -48,16 +50,17 @@ WITH common_chats AS (
       ON viewer.channel_id = c.id
      AND viewer.user_id = $1::bigint
      AND (viewer.banned_until IS NULL OR viewer.banned_until <= now())
+    JOIN users AS viewer_user ON viewer_user.id = viewer.user_id AND viewer_user.deleted_at IS NULL
     JOIN channel_participants AS target
       ON target.channel_id = c.id
      AND target.user_id = $2::bigint
      AND (target.banned_until IS NULL OR target.banned_until <= now())
+    JOIN users AS target_user ON target_user.id = target.user_id AND target_user.deleted_at IS NULL
     WHERE c.megagroup = true
 ), counted AS (
-    SELECT common_chats.id, common_chats.peer_type, common_chats.title, common_chats.creator_id, common_chats.version, common_chats.date, common_chats.default_banned_rights, common_chats.participant_count, common_chats.username, common_chats.member_role, count(*) OVER()::bigint AS total_count
+    SELECT common_chats.id, common_chats.peer_type, common_chats.title, common_chats.creator_id, common_chats.version, common_chats.date, common_chats.default_banned_rights, common_chats.participant_count, common_chats.username, common_chats.member_role, count(*) OVER() AS total_count
     FROM common_chats
 ), candidate_page AS (
-    -- Keep every peer with the last candidate's id on the same page.
     SELECT id
     FROM counted
     WHERE $3::bigint <= 0 OR id < $3::bigint
@@ -77,7 +80,7 @@ WITH common_chats AS (
            0::bigint AS creator_id,
            0::integer AS version,
            'epoch'::timestamptz AS date,
-           '{}'::text[] AS default_banned_rights,
+           NULL AS default_banned_rights,
            0::bigint AS participant_count,
            NULL::text AS username,
            0::smallint AS member_role,
@@ -119,6 +122,7 @@ type CommonChatsForUsersRow struct {
 // is stable across pages and matches users.getFullUser.common_chats_count.
 // Broadcast channels are excluded; an active ban excludes a supergroup member
 // because that member cannot read the channel today.
+// Keep every peer with the last candidate's id on the same page.
 func (q *Queries) CommonChatsForUsers(ctx context.Context, arg CommonChatsForUsersParams) ([]CommonChatsForUsersRow, error) {
 	rows, err := q.db.Query(ctx, commonChatsForUsers,
 		arg.ViewerID,

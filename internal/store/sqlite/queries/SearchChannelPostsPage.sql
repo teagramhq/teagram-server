@@ -7,6 +7,9 @@ FROM channel_messages post
 JOIN channel_participants cp
   ON cp.channel_id = post.channel_id
  AND cp.user_id = sqlc.arg(owner_id)
+JOIN users viewer
+  ON viewer.id = cp.user_id
+ AND viewer.deleted_at IS NULL
 WHERE post.channel_id = sqlc.arg(channel_id)
   AND post.deleted = false
   AND (post.expires_at IS NULL OR post.expires_at > sqlite_now_unix_micros())

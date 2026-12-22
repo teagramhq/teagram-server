@@ -15,9 +15,10 @@ SELECT EXISTS (
 
 -- name: DialogUnreadMarkChannelMember :one
 SELECT EXISTS (
-    SELECT 1 FROM channel_participants
-    WHERE channel_id = $1 AND user_id = $2
-      AND (banned_until IS NULL OR banned_until <= now())
+    SELECT 1 FROM channel_participants AS participant
+    JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
+    WHERE participant.channel_id = $1 AND participant.user_id = $2
+      AND (participant.banned_until IS NULL OR participant.banned_until <= now())
 );
 
 -- name: DialogUnreadMarkCurrent :one
@@ -59,6 +60,7 @@ WHERE mark.owner_id = sqlc.arg(owner_id)
       ))
       OR (mark.peer_type = 3 AND EXISTS (
           SELECT 1 FROM channel_participants AS participant
+          JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
           WHERE participant.channel_id = mark.peer_id
             AND participant.user_id = mark.owner_id
             AND (participant.banned_until IS NULL OR participant.banned_until <= now())
@@ -87,6 +89,7 @@ WHERE mark.owner_id = sqlc.arg(owner_id)
       ))
       OR (mark.peer_type = 3 AND EXISTS (
           SELECT 1 FROM channel_participants AS participant
+          JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
           WHERE participant.channel_id = mark.peer_id
             AND participant.user_id = mark.owner_id
             AND (participant.banned_until IS NULL OR participant.banned_until <= now())
@@ -114,6 +117,7 @@ WHERE mark.owner_id = sqlc.arg(owner_id)
       ))
       OR (mark.peer_type = 3 AND EXISTS (
           SELECT 1 FROM channel_participants AS participant
+          JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
           WHERE participant.channel_id = mark.peer_id
             AND participant.user_id = mark.owner_id
             AND (participant.banned_until IS NULL OR participant.banned_until <= now())

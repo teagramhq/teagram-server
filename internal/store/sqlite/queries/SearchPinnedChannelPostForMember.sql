@@ -8,6 +8,9 @@ JOIN channel_participants participant
   ON participant.channel_id = c.id
  AND participant.user_id = sqlc.arg(owner_id)
  AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+JOIN users viewer
+  ON viewer.id = participant.user_id
+ AND viewer.deleted_at IS NULL
 JOIN channel_messages post
   ON post.channel_id = c.id
  AND post.local_id = c.pinned_message_id

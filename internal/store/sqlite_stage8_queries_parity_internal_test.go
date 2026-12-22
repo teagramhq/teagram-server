@@ -850,6 +850,47 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 			}
 		}
 	})
+
+	// Runs last: it tombstones a fixture user in both databases.
+	t.Run("DeletedUsers", func(t *testing.T) {
+		if _, err := postgres.pool.Exec(ctx, "UPDATE users SET deleted_at = to_timestamp(1700000000) WHERE id = $1", f.viewer.ID); err != nil {
+			t.Fatalf("tombstone Postgres viewer: %v", err)
+		}
+		if _, err := sqliteStore.pool.Exec(ctx, "UPDATE users SET deleted_at = 1700000000000000 WHERE id = ?1", f.viewer.ID); err != nil {
+			t.Fatalf("tombstone SQLite viewer: %v", err)
+		}
+		for _, arg := range []db.CommonChatsForUsersParams{
+			{ViewerID: f.owner.ID, TargetID: f.viewer.ID, Lim: 20},
+			{ViewerID: f.viewer.ID, TargetID: f.owner.ID, Lim: 20},
+		} {
+			for dialect, s := range map[string]*Store{"Postgres": postgres, "SQLite": sqliteStore} {
+				rows, err := s.q.CommonChatsForUsers(ctx, arg)
+				if err != nil {
+					t.Fatalf("read %s common chats: %v", dialect, err)
+				}
+				if len(rows) != 1 || rows[0].ID != 0 || rows[0].TotalCount != 0 {
+					t.Fatalf("%s common chats with a deleted user = %+v, want only the empty total row", dialect, rows)
+				}
+			}
+		}
+		read := func(s *Store) map[int64]int64 {
+			rows, err := s.q.ContactsWithUsers(ctx, f.owner.ID)
+			if err != nil {
+				t.Fatalf("read contacts with users: %v", err)
+			}
+			deleted := make(map[int64]int64, len(rows))
+			for _, row := range rows {
+				if row.DeletedAt.Valid {
+					deleted[row.ContactID] = row.DeletedAt.Time.Unix()
+				}
+			}
+			return deleted
+		}
+		want := map[int64]int64{f.viewer.ID: 1700000000}
+		if p, s := read(postgres), read(sqliteStore); !reflect.DeepEqual(p, want) || !reflect.DeepEqual(s, want) {
+			t.Fatalf("deleted contacts: Postgres %v, SQLite %v, want %v", p, s, want)
+		}
+	})
 }
 
 func bytesOf(length int, value byte) []byte {

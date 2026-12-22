@@ -267,7 +267,7 @@ func TestSetChatPhotoReplaceClearKeepsFrozenMemberHistory(t *testing.T) {
 				t.Errorf("owner %d returned PTS %d, event history has %d entries", member.ID, perOwner[member.ID], len(eventsOf(t, s, member.ID, 0)))
 			}
 		}
-		chat = updated
+		chat = updated.Chat
 	}
 
 	current, ok, err := s.ChatByID(ctx, chat.ID)
@@ -466,7 +466,6 @@ func TestSetChatPhotoRejectsPreviouslyReferencedOrNonPhotoFiles(t *testing.T) {
 }
 
 func TestDeleteChatClearsPhotoAndReleasesHistoryRetention(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

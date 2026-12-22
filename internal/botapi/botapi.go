@@ -334,7 +334,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.write(w, http.StatusInternalServerError, []byte(serverErrorBody), botID, method)
 		return
 	}
-	if !exists {
+	if !exists || user.IsDeleted() {
 		unauthorized(botID, method)
 		return
 	}
@@ -404,7 +404,7 @@ func (h *handler) sendMessage(w http.ResponseWriter, r *http.Request, botID int6
 		h.write(w, http.StatusInternalServerError, []byte(serverErrorBody), botID, method)
 		return
 	}
-	if !exists || user.Kind != store.UserKindBot {
+	if !exists || user.IsDeleted() || user.Kind != store.UserKindBot {
 		h.unauthorized(w, botID, method)
 		return
 	}
@@ -432,7 +432,7 @@ func (h *handler) sendMessage(w http.ResponseWriter, r *http.Request, botID int6
 	}
 	message, _, recipientPts, err := h.store.SendBotMessage(r.Context(), botID, chatID, text, randomID)
 	switch {
-	case errors.Is(err, store.ErrBotRecipientForbidden) || errors.Is(err, store.ErrYouBlockedUser):
+	case errors.Is(err, store.ErrBotRecipientForbidden) || errors.Is(err, store.ErrYouBlockedUser) || errors.Is(err, store.ErrUserDeleted):
 		h.write(w, http.StatusForbidden, []byte(forbiddenBody), botID, method)
 		return
 	case errors.Is(err, store.ErrBotBlockedByUser):
