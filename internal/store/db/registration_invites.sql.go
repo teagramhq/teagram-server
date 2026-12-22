@@ -489,7 +489,7 @@ func (q *Queries) RevokeUserRegistrationInvites(ctx context.Context, inviterUser
 const userInviteAccountAge = `-- name: UserInviteAccountAge :one
 SELECT created_at, clock_timestamp()::timestamptz AS now
 FROM users
-WHERE id = $1
+WHERE id = $1 AND deleted_at IS NULL
 `
 
 type UserInviteAccountAgeRow struct {

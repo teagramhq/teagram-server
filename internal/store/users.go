@@ -674,6 +674,9 @@ func (s *Store) updateUsername(ctx context.Context, userID int64, username strin
 	}
 
 	qtx := s.queriesForTx(tx)
+	if err := requireLiveUsers(ctx, qtx, ErrUserDeleted, userID); err != nil {
+		return err
+	}
 
 	// Block username changes for accounts whose handle is the login credential.
 	// This guard lives in the store, not the handler, so M16 and any future

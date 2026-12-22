@@ -39,7 +39,7 @@ RETURNING id, handle, inviter_user_id, issued_at, expires_at, state, consumed_at
 -- name: UserInviteAccountAge :one
 SELECT created_at, clock_timestamp()::timestamptz AS now
 FROM users
-WHERE id = sqlc.arg(user_id);
+WHERE id = sqlc.arg(user_id) AND deleted_at IS NULL;
 
 -- Every invite issued during the trailing seven days counts, regardless of
 -- whether it is pending, used, expired, or revoked. The same database clock

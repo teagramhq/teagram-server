@@ -173,7 +173,7 @@ func (s *Store) CreateChat(ctx context.Context, creatorID int64, title string, m
 	}
 	// Lock only block-eligible accounts, in user ID order. A tombstone
 	// either wins before this read or waits for the membership commit.
-	members, err = qtx.LockChatCreationUsers(ctx, filtered)
+	members, err = qtx.LockLiveUsers(ctx, filtered)
 	if err != nil {
 		return Chat{}, fmt.Errorf("lock initial chat members: %w", err)
 	}

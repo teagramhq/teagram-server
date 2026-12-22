@@ -72,6 +72,20 @@ func (q *Queries) AuthKeyByID(ctx context.Context, arg AuthKeyByIDParams) (AuthK
 	return i, err
 }
 
+const authKeyOwner = `-- name: AuthKeyOwner :one
+SELECT COALESCE(user_id, pending_user_id, 0)::bigint AS owner_id
+FROM auth_keys
+WHERE id = $1
+`
+
+// The account a permanent key is bound or password-pending for, 0 if none.
+func (q *Queries) AuthKeyOwner(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, authKeyOwner, id)
+	var owner_id int64
+	err := row.Scan(&owner_id)
+	return owner_id, err
+}
+
 const authKeysByUser = `-- name: AuthKeysByUser :many
 SELECT id, key_value, user_id, created_at, last_seen_at, pending_user_id, pending_started_at, device_model, platform, system_version, api_id, app_version, ip, ever_bound_at, user_kind, pending_user_kind FROM auth_keys WHERE user_id = $1
 `

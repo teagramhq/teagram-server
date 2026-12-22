@@ -58,7 +58,7 @@ SET owner_type = EXCLUDED.owner_type,
     owner_id = EXCLUDED.owner_id,
     hold_creator_id = NULL,
     hold_until = NULL
-WHERE usernames.owner_type = 'channel_hold'
+WHERE usernames.owner_type IN ('channel_hold', 'user_hold')
   AND usernames.hold_until <= sqlite_now_unix_micros()
 RETURNING handle, owner_type, owner_id;
 
@@ -281,14 +281,14 @@ SELECT EXISTS (
     WHERE un.handle = lower(?1)
       AND (
           un.owner_type IN ('user', 'channel')
-          OR (un.owner_type = 'channel_hold' AND un.hold_until > sqlite_now_unix_micros())
+          OR (un.owner_type IN ('channel_hold', 'user_hold') AND un.hold_until > sqlite_now_unix_micros())
       )
 );
 
 `
 
-// UsernameHandleTaken includes active channel holds without making a held
-// channel handle resolvable to its tombstoned channel row.
+// UsernameHandleTaken includes active holds without making a held handle
+// resolvable to the deleted channel or account that held it.
 func (q *Queries) UsernameHandleTaken(ctx context.Context, handle string) (bool, error) {
 	row := q.db.QueryRowContext(ctx, usernameHandleTaken, handle)
 	var exists bool

@@ -202,13 +202,79 @@ func (s *Store) PermanentAuthKey(ctx context.Context, id int64) (value []byte, o
 // extends a key's life. The write succeeds only for an unbound temporary key
 // that has not expired, and reports false otherwise without writing.
 func (s *Store) BindTemporaryAuthKey(ctx context.Context, id, permanentID, expiresAtUnix int64) (bool, error) {
-	rows, err := s.q.BindTemporaryAuthKey(ctx, db.BindTemporaryAuthKeyParams{
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("bind temporary auth key: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
+	qtx := s.queriesForTx(tx)
+
+	// A permanent key that belongs to an account is bound while that account's
+	// row is shared, so the binding commits before an erase, which removes it,
+	// or is refused because the erase took the key away.
+	owner, err := authKeyOwner(ctx, qtx, permanentID)
+	if err != nil {
+		return false, fmt.Errorf("bind temporary auth key: %w", err)
+	}
+	if owner != 0 {
+		if _, err := qtx.LockLiveUsers(ctx, []int64{owner}); err != nil {
+			return false, fmt.Errorf("bind temporary auth key: lock user: %w", err)
+		}
+		current, err := authKeyOwner(ctx, qtx, permanentID)
+		if err != nil {
+			return false, fmt.Errorf("bind temporary auth key: %w", err)
+		}
+		if current != owner {
+			return false, nil
+		}
+	}
+
+	rows, err := qtx.BindTemporaryAuthKey(ctx, db.BindTemporaryAuthKeyParams{
 		ID: id, PermanentAuthKeyID: &permanentID, ExpiresAtUnix: expiresAtUnix,
 	})
 	if err != nil {
 		return false, fmt.Errorf("bind temporary auth key: %w", err)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("bind temporary auth key: commit: %w", err)
+	}
 	return rows == 1, nil
+}
+
+// authKeyOwner returns the account a permanent key is bound or password-pending
+// for, 0 when it has none or does not exist.
+func authKeyOwner(ctx context.Context, qtx Querier, id int64) (int64, error) {
+	owner, err := qtx.AuthKeyOwner(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("auth key owner: %w", err)
+	}
+	return owner, nil
+}
+
+// whileUserShared commits write while userID's row is shared, which conflicts
+// with EraseAccount's tombstone update. A write that ties a key to the account
+// therefore commits before an erase, which revokes it, or runs after the
+// tombstone, which write's own guard must refuse.
+func (s *Store) whileUserShared(ctx context.Context, userID int64, write func(Querier) error) error {
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
+	qtx := s.queriesForTx(tx)
+	if _, err := qtx.LockLiveUsers(ctx, []int64{userID}); err != nil {
+		return fmt.Errorf("lock user: %w", err)
+	}
+	if err := write(qtx); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
 }
 
 // TemporaryAuthKeyBound reports whether temporary key id exists and, when it
@@ -345,7 +411,11 @@ func (s *Store) authKeyByID(ctx context.Context, id int64, lifetime time.Duratio
 // It returns ErrAuthKeyNotFound when no auth-key row matches id (absent key or a
 // concurrent delete), so callers fail closed instead of reporting a false bind.
 func (s *Store) BindAuthKeyUser(ctx context.Context, id, userID int64) error {
-	rows, err := s.q.BindAuthKeyUser(ctx, db.BindAuthKeyUserParams{ID: id, UserID: &userID})
+	var rows int64
+	err := s.whileUserShared(ctx, userID, func(q Querier) (err error) {
+		rows, err = q.BindAuthKeyUser(ctx, db.BindAuthKeyUserParams{ID: id, UserID: &userID})
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("bind auth key user: %w", err)
 	}
@@ -359,10 +429,14 @@ func (s *Store) BindAuthKeyUser(ctx context.Context, id, userID int64) error {
 // connection-local initConnection metadata and trusted client socket address.
 func (s *Store) BindAuthKeyUserWithMetadata(ctx context.Context, id, userID int64, metadata AuthorizationMetadata) error {
 	metadataParams := s.authorizationMetadataParams(metadata)
-	rows, err := s.q.BindAuthKeyUserWithMetadata(ctx, db.BindAuthKeyUserWithMetadataParams{
-		ID: id, UserID: &userID, DeviceModel: metadataParams.deviceModel, Platform: metadataParams.platform,
-		SystemVersion: metadataParams.systemVersion, ApiID: metadataParams.apiID,
-		AppVersion: metadataParams.appVersion, Ip: metadataParams.ip,
+	var rows int64
+	err := s.whileUserShared(ctx, userID, func(q Querier) (err error) {
+		rows, err = q.BindAuthKeyUserWithMetadata(ctx, db.BindAuthKeyUserWithMetadataParams{
+			ID: id, UserID: &userID, DeviceModel: metadataParams.deviceModel, Platform: metadataParams.platform,
+			SystemVersion: metadataParams.systemVersion, ApiID: metadataParams.apiID,
+			AppVersion: metadataParams.appVersion, Ip: metadataParams.ip,
+		})
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("bind auth key with metadata: %w", err)
@@ -398,10 +472,14 @@ func (s *Store) StagePendingUser(ctx context.Context, id, userID int64, lifetime
 		s.logAuthKeyUnbind("auth.signIn", "password_challenge", outcome, id, userID)
 	}()
 
-	staged, err := s.q.SetPendingUser(ctx, db.SetPendingUserParams{
-		ID:             id,
-		UserID:         &userID,
-		LifetimeMicros: int64(lifetime / time.Microsecond),
+	var staged db.SetPendingUserRow
+	err = s.whileUserShared(ctx, userID, func(q Querier) (err error) {
+		staged, err = q.SetPendingUser(ctx, db.SetPendingUserParams{
+			ID:             id,
+			UserID:         &userID,
+			LifetimeMicros: int64(lifetime / time.Microsecond),
+		})
+		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return time.Time{}, 0, ErrAuthKeyNotFound
@@ -487,6 +565,10 @@ func (s *Store) PromotePendingUserWithMetadata(ctx context.Context, id, userID i
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	qtx := s.queriesForTx(tx)
+	// User row before the key row, the order EraseAccount takes them in.
+	if _, err := qtx.LockLiveUsers(ctx, []int64{userID}); err != nil {
+		return fmt.Errorf("promote pending user: lock user: %w", err)
+	}
 	if _, err := qtx.LockAuthKeyForPromotion(ctx, id); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrAuthKeyNotFound

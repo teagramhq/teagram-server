@@ -664,6 +664,128 @@ func (q *sqliteQuerier) AuthKeyByID(ctx context.Context, arg db.AuthKeyByIDParam
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) AuthKeyOwner(ctx context.Context, id int64) (int64, error) {
+	sqliteArg0, err := sqliteConvert[int64](id)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.AuthKeyOwner(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) DeleteBlocksForBlocker(ctx context.Context, blockerID int64) error {
+	sqliteArg0, err := sqliteConvert[int64](blockerID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.DeleteBlocksForBlocker(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) DeleteContactsForOwner(ctx context.Context, ownerID int64) error {
+	sqliteArg0, err := sqliteConvert[int64](ownerID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.DeleteContactsForOwner(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) DeleteDialogsForOwner(ctx context.Context, ownerID int64) error {
+	sqliteArg0, err := sqliteConvert[int64](ownerID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.DeleteDialogsForOwner(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) DeleteEncryptedEventsForOwner(ctx context.Context, ownerID int64) error {
+	sqliteArg0, err := sqliteConvert[int64](ownerID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.DeleteEncryptedEventsForOwner(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) DeleteEncryptedSendAnswersForRecipient(ctx context.Context, recipientID int64) error {
+	sqliteArg0, err := sqliteConvert[int64](recipientID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.DeleteEncryptedSendAnswersForRecipient(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) DeleteMessagesForOwner(ctx context.Context, ownerID int64) error {
+	sqliteArg0, err := sqliteConvert[int64](ownerID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.DeleteMessagesForOwner(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) DeletePrivacyRulesForOwner(ctx context.Context, ownerID int64) error {
+	sqliteArg0, err := sqliteConvert[int64](ownerID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.DeletePrivacyRulesForOwner(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) DeleteSRPChallengesForUser(ctx context.Context, userID int64) error {
+	sqliteArg0, err := sqliteConvert[int64](userID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.DeleteSRPChallengesForUser(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) DeleteTemporaryAuthKeysForUser(ctx context.Context, userID int64) error {
+	sqliteArg0, err := sqliteConvert[int64](userID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.DeleteTemporaryAuthKeysForUser(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) EraseSecretChatsForUser(ctx context.Context, userID int64) error {
+	sqliteArg0, err := sqliteConvert[int64](userID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.EraseSecretChatsForUser(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
 func (q *sqliteQuerier) FrameAuthKeyByID(ctx context.Context, arg db.FrameAuthKeyByIDParams) (db.FrameAuthKeyByIDRow, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.FrameAuthKeyByIDParams](arg)
 	if err != nil {
@@ -7412,6 +7534,28 @@ func (q *sqliteQuerier) HoldChannelUsername(ctx context.Context, arg db.HoldChan
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) HoldUserHandle(ctx context.Context, arg db.HoldUserHandleParams) ([]string, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.HoldUserHandleParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []string
+		return zero, err
+	}
+	sqliteResult, err := q.queries.HoldUserHandle(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []string
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]string](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []string
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) IncrementCodeAttempts(ctx context.Context, codeHash string) error {
 	sqliteArg0, err := sqliteConvert[string](codeHash)
 	if err != nil {
@@ -8802,6 +8946,28 @@ func (q *sqliteQuerier) ListUserRegistrationInvitesAt(ctx context.Context, arg d
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) LiveMessageLocalIDs(ctx context.Context, ownerID int64) ([]int64, error) {
+	sqliteArg0, err := sqliteConvert[int64](ownerID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.LiveMessageLocalIDs(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) LiveUserIDs(ctx context.Context, ids []int64) ([]int64, error) {
 	sqliteArg0, err := sqliteConvert[[]int64](ids)
 	if err != nil {
@@ -8939,14 +9105,14 @@ func (q *sqliteQuerier) LockChannelForReaction(ctx context.Context, channelID in
 	return convertedResult, nil
 }
 
-func (q *sqliteQuerier) LockChatCreationUsers(ctx context.Context, ids []int64) ([]int64, error) {
+func (q *sqliteQuerier) LockLiveUsers(ctx context.Context, ids []int64) ([]int64, error) {
 	sqliteArg0, err := sqliteConvert[[]int64](ids)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero []int64
 		return zero, err
 	}
-	sqliteResult, err := q.queries.LockChatCreationUsers(ctx, sqliteArg0)
+	sqliteResult, err := q.queries.LockLiveUsers(ctx, sqliteArg0)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero []int64
@@ -11436,6 +11602,16 @@ func (q *sqliteQuerier) RevokeChannelInvite(ctx context.Context, arg db.RevokeCh
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) RevokeHandleRegistrationInvites(ctx context.Context, handle string) error {
+	sqliteArg0, err := sqliteConvert[string](handle)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.RevokeHandleRegistrationInvites(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
 func (q *sqliteQuerier) RevokeRegistrationInvite(ctx context.Context, id int64) (int64, error) {
 	sqliteArg0, err := sqliteConvert[int64](id)
 	if err != nil {
@@ -12994,6 +13170,28 @@ func (q *sqliteQuerier) TombstoneDeletedChannelPosts(ctx context.Context, arg db
 		return zero, err
 	}
 	sqliteResult, err := q.queries.TombstoneDeletedChannelPosts(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) TombstoneUser(ctx context.Context, arg db.TombstoneUserParams) (int64, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.TombstoneUserParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.TombstoneUser(ctx, sqliteArg0)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int64

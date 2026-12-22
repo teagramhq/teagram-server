@@ -95,6 +95,17 @@ type Querier interface {
 	AllocatedFileIDCeiling(ctx context.Context) (int64, error)
 	ArchiveUserCreatedStickerSetItem(ctx context.Context, arg db.ArchiveUserCreatedStickerSetItemParams) (int64, error)
 	AuthKeyByID(ctx context.Context, arg db.AuthKeyByIDParams) (db.AuthKeyByIDRow, error)
+	AuthKeyOwner(ctx context.Context, id int64) (int64, error)
+	DeleteBlocksForBlocker(ctx context.Context, blockerID int64) error
+	DeleteContactsForOwner(ctx context.Context, ownerID int64) error
+	DeleteDialogsForOwner(ctx context.Context, ownerID int64) error
+	DeleteEncryptedEventsForOwner(ctx context.Context, ownerID int64) error
+	DeleteEncryptedSendAnswersForRecipient(ctx context.Context, recipientID int64) error
+	DeleteMessagesForOwner(ctx context.Context, ownerID int64) error
+	DeletePrivacyRulesForOwner(ctx context.Context, ownerID int64) error
+	DeleteSRPChallengesForUser(ctx context.Context, userID int64) error
+	DeleteTemporaryAuthKeysForUser(ctx context.Context, userID int64) error
+	EraseSecretChatsForUser(ctx context.Context, userID int64) error
 	FrameAuthKeyByID(ctx context.Context, arg db.FrameAuthKeyByIDParams) (db.FrameAuthKeyByIDRow, error)
 	AuthKeysByUser(ctx context.Context, userID *int64) ([]db.AuthKey, error)
 	AuthorizationTTLDaysByUser(ctx context.Context, userID int64) (int32, error)
@@ -427,6 +438,7 @@ type Querier interface {
 	HistoryPageByDate(ctx context.Context, arg db.HistoryPageByDateParams) ([]db.Message, error)
 	HistoryPageByDateAround(ctx context.Context, arg db.HistoryPageByDateAroundParams) ([]db.HistoryPageByDateAroundRow, error)
 	HoldChannelUsername(ctx context.Context, arg db.HoldChannelUsernameParams) (string, error)
+	HoldUserHandle(ctx context.Context, arg db.HoldUserHandleParams) ([]string, error)
 	IncrementCodeAttempts(ctx context.Context, codeHash string) error
 	IncrementMessageDeleteCapacityRefusal(ctx context.Context, ownerID int64) (int64, error)
 	InitializeChannelPostExpiringSummaries(ctx context.Context, pChannelID int64) (bool, error)
@@ -515,6 +527,7 @@ type Querier interface {
 	ListRegistrationInvitees(ctx context.Context, inviterUserID int64) ([]db.ListRegistrationInviteesRow, error)
 	ListRegistrationInvites(ctx context.Context) ([]db.ListRegistrationInvitesRow, error)
 	ListUserRegistrationInvitesAt(ctx context.Context, arg db.ListUserRegistrationInvitesAtParams) ([]db.ListUserRegistrationInvitesAtRow, error)
+	LiveMessageLocalIDs(ctx context.Context, ownerID int64) ([]int64, error)
 	LiveUserIDs(ctx context.Context, ids []int64) ([]int64, error)
 	LivePartKeys(ctx context.Context, keys []string) ([]string, error)
 	LiveProfilePhotosForDeletion(ctx context.Context, arg db.LiveProfilePhotosForDeletionParams) ([]int64, error)
@@ -522,7 +535,7 @@ type Querier interface {
 	LockAuthKeyForResetAuthorization(ctx context.Context, arg db.LockAuthKeyForResetAuthorizationParams) (int64, error)
 	LockChannel(ctx context.Context, id int64) (db.Channel, error)
 	LockChannelForReaction(ctx context.Context, channelID int64) (int64, error)
-	LockChatCreationUsers(ctx context.Context, ids []int64) ([]int64, error)
+	LockLiveUsers(ctx context.Context, ids []int64) ([]int64, error)
 	LockChannelInvites(ctx context.Context, channelID int64) ([]string, error)
 	LockChannelState(ctx context.Context, channelID int64) (db.ChannelState, error)
 	LockChannelStateForPostSummaryInitialization(ctx context.Context, channelID int64) (int64, error)
@@ -647,6 +660,7 @@ type Querier interface {
 	RevokeAllChannelInvites(ctx context.Context, channelID int64) (int64, error)
 	RevokeBotToken(ctx context.Context, userID int64) (int64, error)
 	RevokeChannelInvite(ctx context.Context, arg db.RevokeChannelInviteParams) (int64, error)
+	RevokeHandleRegistrationInvites(ctx context.Context, handle string) error
 	RevokeRegistrationInvite(ctx context.Context, id int64) (int64, error)
 	RevokeUserRegistrationInvite(ctx context.Context, arg db.RevokeUserRegistrationInviteParams) (int64, error)
 	RevokeUserRegistrationInvites(ctx context.Context, inviterUserID int64) (int64, error)
@@ -731,6 +745,7 @@ type Querier interface {
 	TerminalizeProfileUploadReceiptsForDeletion(ctx context.Context, arg db.TerminalizeProfileUploadReceiptsForDeletionParams) (int64, error)
 	TombstoneChannelMessage(ctx context.Context, arg db.TombstoneChannelMessageParams) (int64, error)
 	TombstoneDeletedChannelPosts(ctx context.Context, arg db.TombstoneDeletedChannelPostsParams) (int64, error)
+	TombstoneUser(ctx context.Context, arg db.TombstoneUserParams) (int64, error)
 	TouchAccountActivity(ctx context.Context, userID int64) (int64, error)
 	TouchAuthKey(ctx context.Context, arg db.TouchAuthKeyParams) error
 	TouchAuthKeyWithIP(ctx context.Context, arg db.TouchAuthKeyWithIPParams) error
