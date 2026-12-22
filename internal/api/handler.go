@@ -65,6 +65,9 @@ type handlers struct {
 	// buildUpdateBatchAfterEventsHook is a test-only pause after a batch's events
 	// are rendered and before its basic chats are rendered.
 	buildUpdateBatchAfterEventsHook func()
+	// createChatBeforeAnnouncementHook is a test-only pause after the initial
+	// roster read and before the create announcement locks the chat.
+	createChatBeforeAnnouncementHook func(context.Context, int64)
 	// searchGlobalAfterRostersHook is a test-only pause after a global page's
 	// create-row rosters are read and before its chats are rendered.
 	searchGlobalAfterRostersHook func()

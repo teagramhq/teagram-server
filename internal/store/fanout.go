@@ -89,13 +89,25 @@ type FanOut struct {
 // The sender's copy is the zero Message when FromID is not among the recipients,
 // which happens only for a service message announcing its own sender's removal.
 func (s *Store) SendChatMessage(ctx context.Context, f FanOut) (sender Message, perOwner map[int64]int, dup bool, err error) {
+	return s.sendChatMessage(ctx, f, nil)
+}
+
+// SendChatMessageWithChatSnapshot returns the chat row and full member roster
+// read under the chats row lock used by the fan-out. The snapshot is captured
+// before deleted accounts are filtered from delivery recipients.
+func (s *Store) SendChatMessageWithChatSnapshot(ctx context.Context, f FanOut) (sender Message, perOwner map[int64]int, dup bool, snapshot ChatEdit, err error) {
+	sender, perOwner, dup, err = s.sendChatMessage(ctx, f, &snapshot)
+	return sender, perOwner, dup, snapshot, err
+}
+
+func (s *Store) sendChatMessage(ctx context.Context, f FanOut, snapshot *ChatEdit) (sender Message, perOwner map[int64]int, dup bool, err error) {
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return Message{}, nil, false, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	sender, perOwner, dup, err = fanOut(ctx, tx, s.queriesForTx(tx), s.log, f)
+	sender, perOwner, dup, err = fanOutWithChatSnapshot(ctx, tx, s.queriesForTx(tx), s.log, f, snapshot)
 	if err != nil {
 		return Message{}, nil, false, err
 	}
@@ -182,6 +194,10 @@ func (s *Store) SendChatPollMessage(ctx context.Context, f FanOut, draft PollDra
 // hole by forgetting to ask for it, at the cost of every future non-text action
 // owing its own in-transaction check.
 func fanOut(ctx context.Context, tx Tx, qtx Querier, log *slog.Logger, f FanOut) (sender Message, perOwner map[int64]int, dup bool, err error) {
+	return fanOutWithChatSnapshot(ctx, tx, qtx, log, f, nil)
+}
+
+func fanOutWithChatSnapshot(ctx context.Context, tx Tx, qtx Querier, log *slog.Logger, f FanOut, snapshot *ChatEdit) (sender Message, perOwner map[int64]int, dup bool, err error) {
 	if f.ChatID == 0 || f.FromID == 0 {
 		return Message{}, nil, false, ErrMessageInvalid
 	}
@@ -238,12 +254,20 @@ func fanOut(ctx context.Context, tx Tx, qtx Querier, log *slog.Logger, f FanOut)
 	if err != nil {
 		return Message{}, nil, false, fmt.Errorf("chat participants: %w", err)
 	}
+	if snapshot != nil {
+		snapshot.Chat = chatFromRow(chat)
+		snapshot.MemberIDs = make([]int64, len(parts))
+	}
 	owners := make([]int64, 0, len(parts)+len(f.Extra))
 	seen := make(map[int64]bool, len(parts)+len(f.Extra))
-	for _, p := range parts {
+	for i, p := range parts {
 		seen[p.UserID] = true
 		owners = append(owners, p.UserID)
+		if snapshot != nil {
+			snapshot.MemberIDs[i] = p.UserID
+		}
 	}
+	creatorInRoster := chat.CreatorID == f.FromID && seen[f.FromID]
 	// Sender membership, before Extra is merged in and before any advisory lock.
 	// Reading it off the member set rather than a second IsChatMember query keeps
 	// one read as the source of truth, and placing it here has two consequences
@@ -278,6 +302,9 @@ func fanOut(ctx context.Context, tx Tx, qtx Querier, log *slog.Logger, f FanOut)
 	}
 	owners, err = liveChatOwners(ctx, qtx, owners, f.FromID)
 	if err != nil {
+		if f.Action == ChatActionCreate && creatorInRoster && errors.Is(err, ErrNotMember) {
+			return Message{}, nil, false, ErrChatCreatorDeleted
+		}
 		return Message{}, nil, false, err
 	}
 	// Idempotency: a resend with the same random_id returns the original. The

@@ -87,11 +87,10 @@ func (h *handlers) resolveInvitees(ctx context.Context, users []tg.InputUserClas
 	return members, missing, nil
 }
 
-// createdChatRoster reads the committed membership in replay order and reports
-// invitees filtered before insertion. A deletion before the announcement can
-// exclude a member from delivery while leaving them in this roster.
-// As before, a creator who previously resolved an invitee can infer a block
-// from the MissingInvitee result.
+// createdChatRoster reports invitees filtered from the committed initial
+// membership. A creator who previously resolved an invitee can infer a block
+// from the MissingInvitee result. The announcement takes its own locked roster
+// snapshot for the create reply.
 func (h *handlers) createdChatRoster(ctx context.Context, chatID int64, memberIDs []int64, missing []tg.MissingInvitee) ([]int64, []tg.MissingInvitee, error) {
 	participants, err := h.store.Participants(ctx, chatID)
 	if err != nil {
@@ -239,18 +238,21 @@ func (h *handlers) handleCreateChat(r *mtproto.Request) (bin.Encoder, error) {
 	if completionCtx == nil {
 		completionCtx = r.Ctx
 	}
-	roster, missing, err := h.createdChatRoster(completionCtx, chat.ID, members, missing)
+	_, missing, err = h.createdChatRoster(completionCtx, chat.ID, members, missing)
 	if err != nil {
 		h.log.Error("create chat: inspect participants", "chat_id", chat.ID, "err", err)
 		return nil, errInternal
 	}
+	if h.createChatBeforeAnnouncementHook != nil {
+		h.createChatBeforeAnnouncementHook(completionCtx, chat.ID)
+	}
 
-	sender, perOwner, _, err := h.store.SendChatMessage(completionCtx, store.FanOut{
+	sender, perOwner, _, announced, err := h.store.SendChatMessageWithChatSnapshot(completionCtx, store.FanOut{
 		ChatID: chat.ID, FromID: r.UserID, Text: title, Action: store.ChatActionCreate,
 	})
-	if errors.Is(err, store.ErrNotMember) {
+	if errors.Is(err, store.ErrChatCreatorDeleted) {
 		h.log.Warn("create chat announcement skipped", "chat_id", chat.ID, "user_id", r.UserID, "err", err)
-		wireChat, renderErr := h.chatToTL(completionCtx, chat, len(roster), r.UserID)
+		wireChat, renderErr := h.chatToTL(completionCtx, announced.Chat, len(announced.MemberIDs), r.UserID)
 		if renderErr != nil {
 			h.log.Error("create chat response", "chat_id", chat.ID, "err", renderErr)
 			return nil, errInternal
@@ -268,7 +270,7 @@ func (h *handlers) handleCreateChat(r *mtproto.Request) (bin.Encoder, error) {
 	}
 	h.notifyOwners(completionCtx, perOwner, 0)
 
-	ups, err := h.chatUpdate(completionCtx, r.UserID, store.ChatEdit{Chat: chat, MemberIDs: roster}, sender, perOwner)
+	ups, err := h.chatUpdate(completionCtx, r.UserID, announced, sender, perOwner)
 	if err != nil {
 		h.log.Error("create chat updates", "chat_id", chat.ID, "err", err)
 		return nil, errInternal

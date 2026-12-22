@@ -291,6 +291,9 @@ var (
 	// not a participant of the chat, and by an absent chat id — the two are
 	// deliberately indistinguishable.
 	ErrNotMember = errors.New("not a chat member")
+	// ErrChatCreatorDeleted is returned when a create announcement loses its
+	// creator to account deletion after initial membership committed.
+	ErrChatCreatorDeleted = errors.New("chat creator deleted before announcement")
 	// ErrChatAdminRequired is returned when a basic-chat control is denied
 	// by current default rights or requires channel administrator rights.
 	ErrChatAdminRequired = errors.New("chat admin required")
