@@ -4,3 +4,164 @@
 // source: common_chats.sql
 
 package dbsqlite
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+const commonChatsForUsers = `
+
+
+
+
+
+-- name: CommonChatsForUsers :many
+WITH common_chats AS (
+    SELECT c.id,
+           CAST(2 AS INTEGER) AS peer_type,
+           c.title,
+           c.creator_id,
+           c.version,
+           c.date,
+           c.default_banned_rights,
+           CAST(count(all_members.user_id) AS INTEGER) AS participant_count,
+           CAST(NULL AS TEXT) AS username,
+           CAST(0 AS INTEGER) AS member_role
+    FROM chats AS c
+    JOIN chat_participants AS viewer
+      ON viewer.chat_id = c.id AND viewer.user_id = CAST(?1 AS INTEGER)
+    JOIN users AS viewer_user ON viewer_user.id = viewer.user_id AND viewer_user.deleted_at IS NULL
+    JOIN chat_participants AS target
+      ON target.chat_id = c.id AND target.user_id = CAST(?2 AS INTEGER)
+    JOIN users AS target_user ON target_user.id = target.user_id AND target_user.deleted_at IS NULL
+    JOIN chat_participants AS all_members ON all_members.chat_id = c.id
+    GROUP BY c.id
+
+    UNION ALL
+
+    SELECT c.id,
+           CAST(3 AS INTEGER) AS peer_type,
+           c.title,
+           c.creator_id,
+           c.version,
+           c.date,
+           c.default_banned_rights,
+           CAST(0 AS INTEGER) AS participant_count,
+           c.username,
+           viewer.role AS member_role
+    FROM channels AS c
+    JOIN channel_participants AS viewer
+      ON viewer.channel_id = c.id
+     AND viewer.user_id = CAST(?1 AS INTEGER)
+     AND (viewer.banned_until IS NULL OR viewer.banned_until <= sqlite_now_unix_micros())
+    JOIN users AS viewer_user ON viewer_user.id = viewer.user_id AND viewer_user.deleted_at IS NULL
+    JOIN channel_participants AS target
+      ON target.channel_id = c.id
+     AND target.user_id = CAST(?2 AS INTEGER)
+     AND (target.banned_until IS NULL OR target.banned_until <= sqlite_now_unix_micros())
+    JOIN users AS target_user ON target_user.id = target.user_id AND target_user.deleted_at IS NULL
+    WHERE c.megagroup = true
+), counted AS (
+    SELECT common_chats.*, count(*) OVER() AS total_count
+    FROM common_chats
+), candidate_page AS (
+    SELECT id
+    FROM counted
+    WHERE CAST(?3 AS INTEGER) <= 0 OR id < CAST(?3 AS INTEGER)
+    ORDER BY id DESC, peer_type DESC
+    LIMIT CAST(?4 AS INTEGER)
+), page AS (
+    SELECT counted.*
+    FROM counted
+    WHERE (CAST(?3 AS INTEGER) <= 0 OR id < CAST(?3 AS INTEGER))
+      AND id >= (SELECT MIN(id) FROM candidate_page)
+), results AS (
+    SELECT page.*, false AS is_empty FROM page
+    UNION ALL
+    SELECT CAST(0 AS INTEGER) AS id,
+           CAST(0 AS INTEGER) AS peer_type,
+           CAST('' AS TEXT) AS title,
+           CAST(0 AS INTEGER) AS creator_id,
+           CAST(0 AS INTEGER) AS version,
+           CAST('epoch' AS INTEGER) AS date,
+           NULL AS default_banned_rights,
+           CAST(0 AS INTEGER) AS participant_count,
+           CAST(NULL AS TEXT) AS username,
+           CAST(0 AS INTEGER) AS member_role,
+           CAST(COALESCE(MAX(total_count), 0) AS INTEGER) AS total_count,
+           true AS is_empty
+    FROM counted
+    WHERE NOT EXISTS (SELECT 1 FROM page)
+)
+SELECT id, peer_type, title, creator_id, version, date,
+       default_banned_rights, participant_count, username, member_role,
+       total_count
+FROM results
+ORDER BY is_empty, id DESC, peer_type DESC;
+`
+
+type CommonChatsForUsersParams struct {
+	ViewerID int64
+	TargetID int64
+	MaxID    int64
+	Lim      int32
+}
+
+type CommonChatsForUsersRow struct {
+	ID                  int64
+	PeerType            int16
+	Title               string
+	CreatorID           int64
+	Version             int32
+	Date                pgtype.Timestamptz
+	DefaultBannedRights []string
+	ParticipantCount    int64
+	Username            *string
+	MemberRole          int16
+	TotalCount          int64
+}
+
+// CommonChatsForUsers returns current basic-group and readable supergroup
+// memberships for both users. The total is computed before max_id paging so it
+// is stable across pages and matches users.getFullUser.common_chats_count.
+// Broadcast channels are excluded; an active ban excludes a supergroup member
+// because that member cannot read the channel today.
+// Keep every peer with the last candidate's id on the same page.
+func (q *Queries) CommonChatsForUsers(ctx context.Context, arg CommonChatsForUsersParams) ([]CommonChatsForUsersRow, error) {
+	rows, err := q.db.QueryContext(ctx, commonChatsForUsers,
+		arg.ViewerID,
+		arg.TargetID,
+		arg.MaxID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CommonChatsForUsersRow
+	for rows.Next() {
+		var i CommonChatsForUsersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.PeerType,
+			&i.Title,
+			&i.CreatorID,
+			&i.Version,
+			&i.Date,
+			&i.DefaultBannedRights,
+			&i.ParticipantCount,
+			&i.Username,
+			&i.MemberRole,
+			&i.TotalCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

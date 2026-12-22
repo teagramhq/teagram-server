@@ -377,6 +377,7 @@ func TestSendEncryptedMessage(t *testing.T) {
 	const sendRandomID int64 = 123456789
 
 	event, dup, err := s.SendEncryptedMessage(ctx, store.EncryptedSend{
+		SenderID:    alice.ID,
 		RecipientID: bob.ID,
 		ChatID:      chat.ID,
 		RandomID:    sendRandomID,
@@ -406,6 +407,7 @@ func TestSendEncryptedMessage(t *testing.T) {
 
 	// Dedup: same random_id returns dup=true without a second qts bump.
 	event2, dup2, err := s.SendEncryptedMessage(ctx, store.EncryptedSend{
+		SenderID:    alice.ID,
 		RecipientID: bob.ID,
 		ChatID:      chat.ID,
 		RandomID:    sendRandomID,

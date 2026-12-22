@@ -13,6 +13,7 @@ import (
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
+	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
 func TestPollMessageCopiesByOwnerLocalIDs(t *testing.T) {
@@ -26,7 +27,7 @@ func TestPollMessageCopiesByOwnerLocalIDs(t *testing.T) {
 	plainMessage, plainCopies := sendChat(t, s, store.FanOut{ChatID: chat.ID, FromID: creator.ID, Text: "plain", RandomID: 1400991})
 	pollMessage, pollCopies := sendChat(t, s, store.FanOut{ChatID: chat.ID, FromID: creator.ID, Text: "poll", RandomID: 1400992})
 	plainLocalID, pollLocalID := int64(plainCopies[creator.ID]), int64(pollCopies[creator.ID])
-	_, duplicate, err := s.CreatePoll(ctx, creator.ID, store.PollMessageRef{
+	poll, duplicate, err := s.CreatePoll(ctx, creator.ID, store.PollMessageRef{
 		PeerType: store.PeerTypeChat, PeerID: chat.ID, LocalID: pollLocalID,
 	}, ordinaryPollDraft())
 	if err != nil || duplicate {
@@ -53,6 +54,21 @@ func TestPollMessageCopiesByOwnerLocalIDs(t *testing.T) {
 
 	if plainMessage.LocalID != plainLocalID || pollMessage.LocalID != pollLocalID {
 		t.Fatal("sender local ids do not match their message copies")
+	}
+
+	// Delete batches pair each owner with the local ID at the same index.
+	q := store.QueriesForTest(s)
+	ids, err := q.PollIDsForMessageCopies(ctx, db.PollIDsForMessageCopiesParams{
+		OwnerIds: []int64{creator.ID, outsider.ID}, LocalIds: []int64{plainLocalID, pollLocalID},
+	})
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("mismatched copies selected polls %v, err %v", ids, err)
+	}
+	ids, err = q.PollIDsForMessageCopies(ctx, db.PollIDsForMessageCopiesParams{
+		OwnerIds: []int64{creator.ID, member.ID}, LocalIds: []int64{pollLocalID, pollLocalID},
+	})
+	if err != nil || !reflect.DeepEqual(ids, []int64{poll.ID}) {
+		t.Fatalf("poll ids = %v, err %v, want [%d]", ids, err, poll.ID)
 	}
 }
 
@@ -1074,7 +1090,6 @@ func TestVoteCloseRaceAndRepeatedClosePreservePollMetadata(t *testing.T) {
 }
 
 func TestPollCleanupKeepsAnotherPeersRetainedCopy(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -1337,7 +1352,7 @@ func waitForLockWaiterOrDone(ctx context.Context, s *store.Store, minWaiters int
 }
 
 func TestDeleteMessagesBatchLocksPollsInStableOrder(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query PollIDsForMessageCopies")
+	pgtest.SkipSQLite(t, "uses PostgreSQL lock inspection for poll-row contention")
 	t.Parallel()
 	s := open(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

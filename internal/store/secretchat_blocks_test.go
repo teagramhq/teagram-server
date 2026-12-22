@@ -7,8 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/teagramhq/teagram-server/internal/pgtest"
-
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -67,7 +65,6 @@ func assertSecretChatShown(t *testing.T, s *store.Store, userID int64, chatID in
 // never shown to or acceptable by the participant, and stays withheld after an
 // unblock and after the admin discards it.
 func TestSecretChatRequestFromBlockedAdminIsWithheld(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -134,7 +131,6 @@ func TestSecretChatRequestFromBlockedAdminIsWithheld(t *testing.T) {
 // TestSecretChatRequestWithheldKeepsCapAndBudget: a withheld request counts
 // against the admin's outstanding cap and budget exactly as a delivered one.
 func TestSecretChatRequestWithheldKeepsCapAndBudget(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -175,7 +171,6 @@ func TestSecretChatRequestWithheldKeepsCapAndBudget(t *testing.T) {
 // participant gets ErrYouBlockedUser with no row, no id consumed and no budget
 // charged.
 func TestSecretChatRequestToBlockedUserIsRefused(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -233,7 +228,6 @@ func TestSecretChatRequestToBlockedUserIsRefused(t *testing.T) {
 // TestBlockKeepsActiveSecretChat: blocking does not discard a chat that is
 // already active.
 func TestBlockKeepsActiveSecretChat(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

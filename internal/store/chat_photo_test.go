@@ -269,7 +269,7 @@ func TestSetChatPhotoReplaceClearKeepsFrozenMemberHistory(t *testing.T) {
 				t.Errorf("owner %d returned PTS %d, event history has %d entries", member.ID, perOwner[member.ID], len(eventsOf(t, s, member.ID, 0)))
 			}
 		}
-		chat = updated
+		chat = updated.Chat
 	}
 
 	current, ok, err := s.ChatByID(ctx, chat.ID)

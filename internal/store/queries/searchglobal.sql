@@ -77,6 +77,7 @@ WITH owned AS (
       AND cm.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query))
       AND EXISTS (
           SELECT 1 FROM channel_participants cp
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE cp.channel_id = cm.channel_id
             AND cp.user_id = sqlc.arg(owner_id)
             AND cm.local_id > cp.available_min_id
@@ -102,8 +103,9 @@ LIMIT sqlc.arg(lim)::int;
 -- end between this and the page query, which is exactly why the page query
 -- re-checks membership itself.
 -- name: MemberChannelIDs :many
-SELECT channel_id FROM channel_participants
-WHERE user_id = sqlc.arg(user_id)
+SELECT cp.channel_id FROM channel_participants cp
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
+WHERE cp.user_id = sqlc.arg(user_id)
   AND (banned_until IS NULL OR banned_until <= now())
 ORDER BY channel_id;
 
@@ -123,6 +125,7 @@ FROM channel_messages cm
 JOIN channel_participants cp
   ON cp.channel_id = cm.channel_id
  AND cp.user_id = sqlc.arg(owner_id)::bigint
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
 WHERE cm.channel_id = sqlc.arg(channel_id)::bigint
   AND cm.local_id = sqlc.arg(local_id)::bigint
   AND cm.local_id > cp.available_min_id

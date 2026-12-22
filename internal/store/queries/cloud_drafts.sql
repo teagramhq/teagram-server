@@ -199,6 +199,10 @@ WHERE changed.owner_id = sqlc.arg(owner_id)
           WHERE participant.channel_id = changed.peer_id
             AND participant.user_id = changed.owner_id
             AND (participant.banned_until IS NULL OR participant.banned_until <= now())
+            AND EXISTS (
+                SELECT 1 FROM users AS owner
+                WHERE owner.id = changed.owner_id AND owner.deleted_at IS NULL
+            )
       ))
   );
 
@@ -258,6 +262,10 @@ WHERE changed.owner_id = sqlc.arg(owner_id)
           WHERE participant.channel_id = changed.peer_id
             AND participant.user_id = changed.owner_id
             AND (participant.banned_until IS NULL OR participant.banned_until <= now())
+            AND EXISTS (
+                SELECT 1 FROM users AS owner
+                WHERE owner.id = changed.owner_id AND owner.deleted_at IS NULL
+            )
       ))
   )
 ORDER BY changed.changed_at, changed.peer_type, changed.peer_id

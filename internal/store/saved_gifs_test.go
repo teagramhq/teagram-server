@@ -17,8 +17,12 @@ func prepareSavedGIFFile(t *testing.T, s *store.Store, uploader, recipient int64
 	t.Helper()
 	ctx := context.Background()
 	f := allocate(t, s, uploader, 17)
-	if _, err := store.StorePool(s).Exec(ctx,
-		`UPDATE files SET mime_type = $2, subtype_rights = $3 WHERE id = $1`, f.ID, mimeType, rights); err != nil {
+	var subtypeRights any
+	if rights != nil {
+		subtypeRights = rights
+	}
+	if _, err := store.StoreDBTXForTest(s).Exec(ctx,
+		`UPDATE files SET mime_type = $1, subtype_rights = $2 WHERE id = $3`, mimeType, subtypeRights, f.ID); err != nil {
 		t.Fatalf("set GIF metadata: %v", err)
 	}
 	if stored {
@@ -38,7 +42,6 @@ func prepareSavedGIFFile(t *testing.T, s *store.Store, uploader, recipient int64
 }
 
 func TestSaveGIFRequiresCurrentAnimatedDocumentEntitlement(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses StorePool raw SQL to seed GIF file metadata")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -53,7 +56,7 @@ func TestSaveGIFRequiresCurrentAnimatedDocumentEntitlement(t *testing.T) {
 	unknownRights, _ := prepareSavedGIFFile(t, s, uploader.ID, recipient.ID, "video/mp4", nil, true)
 	imageGIF, _ := prepareSavedGIFFile(t, s, uploader.ID, recipient.ID, "image/gif", []string{"send_gifs"}, true)
 	photo := allocate(t, s, uploader.ID, 17)
-	if _, err := store.StorePool(s).Exec(ctx, `UPDATE files SET stored = true, media_kind = 'photo', width = 16, height = 16, mime_type = 'image/jpeg', subtype_rights = ARRAY['send_photos']::text[] WHERE id = $1`, photo.ID); err != nil {
+	if _, err := store.StoreDBTXForTest(s).Exec(ctx, `UPDATE files SET stored = true, media_kind = 'photo', width = 16, height = 16, mime_type = 'image/jpeg', subtype_rights = $1 WHERE id = $2`, []string{"send_photos"}, photo.ID); err != nil {
 		t.Fatalf("mark photo stored: %v", err)
 	}
 	if _, _, _, _, err := s.SendMessage(ctx, uploader.ID, recipient.ID, "photo", photo.ID+1000, photo.ID, 0); err != nil {
@@ -99,7 +102,6 @@ func TestSaveGIFRequiresCurrentAnimatedDocumentEntitlement(t *testing.T) {
 }
 
 func TestSavedGIFsTrackCurrentFileEntitlement(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses StorePool raw SQL to seed GIF file metadata")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -118,20 +120,16 @@ func TestSavedGIFsTrackCurrentFileEntitlement(t *testing.T) {
 			switch path {
 			case "delete for everyone":
 				revoke = func() {
-					if _, err := s.DeleteMessages(ctx, uploader.ID, []int64{message.LocalID}, true); err != nil {
-						t.Fatalf("delete source for everyone: %v", err)
-					}
+					revokeDownloadSource(t, s, message, true)
 				}
 			case "own delete":
 				revoke = func() {
-					if _, err := s.DeleteMessages(ctx, viewer.ID, []int64{message.PeerLocalID}, false); err != nil {
-						t.Fatalf("delete own source copy: %v", err)
-					}
+					revokeDownloadSource(t, s, message, false)
 				}
 			case "TTL expiry":
 				revoke = func() {
-					if _, err := store.StorePool(s).Exec(ctx,
-						`UPDATE messages SET expires_at = statement_timestamp() - interval '1 second' WHERE owner_id = $1 AND local_id = $2`, viewer.ID, message.PeerLocalID); err != nil {
+					if _, err := store.StoreDBTXForTest(s).Exec(ctx,
+						`UPDATE messages SET expires_at = $1 WHERE owner_id = $2 AND local_id = $3`, time.Now().Add(-time.Hour), viewer.ID, message.PeerLocalID); err != nil {
 						t.Fatalf("expire source message: %v", err)
 					}
 				}
@@ -156,8 +154,8 @@ func TestSavedGIFsTrackCurrentFileEntitlement(t *testing.T) {
 					}
 				case "channel history floor":
 					revoke = func() {
-						if _, err := store.StorePool(s).Exec(ctx,
-							`UPDATE channel_participants SET available_min_id = $3 WHERE channel_id = $1 AND user_id = $2`, channelID, viewer.ID, localID); err != nil {
+						if _, err := store.StoreDBTXForTest(s).Exec(ctx,
+							`UPDATE channel_participants SET available_min_id = $1 WHERE channel_id = $2 AND user_id = $3`, localID, channelID, viewer.ID); err != nil {
 							t.Fatalf("advance channel history floor: %v", err)
 						}
 					}
@@ -169,6 +167,9 @@ func TestSavedGIFsTrackCurrentFileEntitlement(t *testing.T) {
 			}
 			if _, err := s.FileForDownload(ctx, file.ID, file.AccessHash, viewer.ID); err != nil {
 				t.Fatalf("download before revocation: %v", err)
+			}
+			if got, err := s.SavedGIFs(ctx, viewer.ID); err != nil || len(got) != 1 || got[0].ID != file.ID {
+				t.Fatalf("before revocation: GIFs = %+v, error = %v", got, err)
 			}
 			revoke()
 			got, err := s.SavedGIFs(ctx, viewer.ID)
@@ -186,7 +187,6 @@ func TestSavedGIFsTrackCurrentFileEntitlement(t *testing.T) {
 }
 
 func TestSaveGIFMovesToFrontCapsAt200AndUnsaveIsIdempotent(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect saved GIF ordering")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -194,8 +194,8 @@ func TestSaveGIFMovesToFrontCapsAt200AndUnsaveIsIdempotent(t *testing.T) {
 	files := make([]store.File, 201)
 	for i := range files {
 		f := allocate(t, s, owner.ID, 17)
-		if _, err := store.StorePool(s).Exec(ctx,
-			`UPDATE files SET mime_type = 'video/mp4', subtype_rights = ARRAY['send_gifs']::text[] WHERE id = $1`, f.ID); err != nil {
+		if _, err := store.StoreDBTXForTest(s).Exec(ctx,
+			`UPDATE files SET mime_type = 'video/mp4', subtype_rights = $1 WHERE id = $2`, []string{"send_gifs"}, f.ID); err != nil {
 			t.Fatalf("set GIF metadata: %v", err)
 		}
 		if err := s.MarkFileStored(ctx, f.ID); err != nil {
@@ -220,7 +220,7 @@ func TestSaveGIFMovesToFrontCapsAt200AndUnsaveIsIdempotent(t *testing.T) {
 		}
 	}
 	var savedCount int64
-	if err := store.StorePool(s).QueryRow(ctx,
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx,
 		`SELECT count(*) FROM saved_gifs WHERE owner_id = $1`, owner.ID,
 	).Scan(&savedCount); err != nil {
 		t.Fatalf("count saved GIF rows: %v", err)
@@ -229,7 +229,7 @@ func TestSaveGIFMovesToFrontCapsAt200AndUnsaveIsIdempotent(t *testing.T) {
 		t.Fatalf("saved GIF row count = %d, want 200", savedCount)
 	}
 	var oldestPresent bool
-	if err := store.StorePool(s).QueryRow(ctx,
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM saved_gifs WHERE owner_id = $1 AND file_id = $2)`, owner.ID, files[1].ID,
 	).Scan(&oldestPresent); err != nil {
 		t.Fatalf("check oldest saved GIF row: %v", err)
@@ -272,7 +272,6 @@ func TestSaveGIFMovesToFrontCapsAt200AndUnsaveIsIdempotent(t *testing.T) {
 }
 
 func TestSavedGIFInBasicChatRemainsReadableAfterLeaving(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses StorePool raw SQL to seed GIF file metadata")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -304,7 +303,6 @@ func TestSavedGIFInBasicChatRemainsReadableAfterLeaving(t *testing.T) {
 }
 
 func TestSavedGIFBookmarkDoesNotBlockMediaErasure(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses StorePool raw SQL to inspect saved GIF retention during erasure")
 	t.Parallel()
 	ctx := context.Background()
 	blobs := testBlobs(t)
@@ -321,8 +319,8 @@ func TestSavedGIFBookmarkDoesNotBlockMediaErasure(t *testing.T) {
 	owner := mustUser(t, s, "+15559420001")
 	peer := mustUser(t, s, "+15559420002")
 	file := allocate(t, s, owner.ID, 17)
-	if _, err := store.StorePool(s).Exec(ctx,
-		`UPDATE files SET mime_type = 'video/mp4', subtype_rights = ARRAY['send_gifs']::text[] WHERE id = $1`, file.ID); err != nil {
+	if _, err := store.StoreDBTXForTest(s).Exec(ctx,
+		`UPDATE files SET mime_type = 'video/mp4', subtype_rights = $1 WHERE id = $2`, []string{"send_gifs"}, file.ID); err != nil {
 		t.Fatalf("set GIF metadata: %v", err)
 	}
 	body := []byte("erasable GIF bytes")
@@ -339,9 +337,7 @@ func TestSavedGIFBookmarkDoesNotBlockMediaErasure(t *testing.T) {
 	if err := s.SaveGIF(ctx, peer.ID, file.ID, file.AccessHash); err != nil {
 		t.Fatalf("save GIF: %v", err)
 	}
-	if _, err := s.DeleteMessages(ctx, owner.ID, []int64{message.LocalID}, true); err != nil {
-		t.Fatalf("delete GIF source: %v", err)
-	}
+	revokeDownloadSource(t, s, message, true)
 	counts, err := s.SweepMediaErasure(ctx, time.Now().Add(time.Hour), store.ErasureScanBatch)
 	if err != nil {
 		t.Fatalf("erase revoked GIF: %v", err)
@@ -355,5 +351,40 @@ func TestSavedGIFBookmarkDoesNotBlockMediaErasure(t *testing.T) {
 	got, err := s.SavedGIFs(ctx, peer.ID)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("saved GIFs after erasure = %+v, err %v, want empty", got, err)
+	}
+}
+
+func TestDeletedCreatorChannelGIF(t *testing.T) {
+	t.Parallel()
+	ctx, s := t.Context(), open(t)
+	creator := mustUser(t, s, "+15551509391")
+	member := mustUser(t, s, "+15551509392")
+	file, err := s.AllocateFile(ctx, creator.ID, 17, "video/mp4", "clip.mp4", bigQuota)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreExecDialectSQLForTest(ctx, s,
+		`UPDATE files SET subtype_rights = ARRAY['send_gifs']::text[] WHERE id = $1`,
+		`UPDATE files SET subtype_rights = '["send_gifs"]' WHERE id = ?1`, file.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkFileStored(ctx, file.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.SeedChannelPost(ctx, s, creator.ID, member.ID, file.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveGIF(ctx, creator.ID, file.ID, file.AccessHash); err != nil {
+		t.Fatal(err)
+	}
+	tombstoneUser(t, s, creator.ID)
+	if err := s.SaveGIF(ctx, creator.ID, file.ID, file.AccessHash); !errors.Is(err, store.ErrSavedGIFInvalid) {
+		t.Errorf("save by deleted creator = %v", err)
+	}
+	if err := s.SaveGIF(ctx, member.ID, file.ID, file.AccessHash); err != nil {
+		t.Errorf("save by live member = %v", err)
+	}
+	if got, err := s.SavedGIFs(ctx, creator.ID); err != nil || len(got) != 0 {
+		t.Errorf("deleted creator saved GIFs = %v, %v", got, err)
 	}
 }

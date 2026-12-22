@@ -73,6 +73,7 @@ const currentChannelPeerPhotoForDownload = `-- name: CurrentChannelPeerPhotoForD
 SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256
 FROM channels c
 JOIN channel_participants cp ON cp.channel_id = c.id AND cp.user_id = $1::bigint
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
 JOIN files f ON f.id = c.current_photo_file_id AND f.uploader_id = c.current_photo_uploader_id
 WHERE c.id = $2::bigint
   AND c.deleted_at IS NULL
@@ -113,6 +114,7 @@ const currentChannelPhotoForDownload = `-- name: CurrentChannelPhotoForDownload 
 SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256
 FROM channels c
 JOIN channel_participants cp ON cp.channel_id = c.id AND cp.user_id = $1::bigint
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
 JOIN files f ON f.id = c.current_photo_file_id AND f.uploader_id = c.current_photo_uploader_id
 WHERE c.deleted_at IS NULL
   AND (cp.banned_until IS NULL OR cp.banned_until <= now())
@@ -437,6 +439,7 @@ const fileForDownload = `-- name: FileForDownload :one
 WITH visible_poll_channels AS MATERIALIZED (
     SELECT cp.channel_id, cp.available_min_id
     FROM channel_participants cp
+    JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
     JOIN channels c ON c.id = cp.channel_id AND c.deleted_at IS NULL
     WHERE cp.user_id = $3
       AND (cp.banned_until IS NULL OR cp.banned_until <= now())
@@ -478,6 +481,7 @@ WHERE f.id = $1 AND f.access_hash = $2 AND f.stored = true
                   SELECT 1 FROM channel_messages cm
                   JOIN channel_participants cp
                     ON cp.channel_id = cm.channel_id AND cp.user_id = $3
+                  JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
                   WHERE cm.sticker_document_id = f.id
                     AND cm.deleted = false
                     AND cm.local_id > cp.available_min_id
@@ -531,6 +535,7 @@ WHERE f.id = $1 AND f.access_hash = $2 AND f.stored = true
                   SELECT 1 FROM channel_messages cm
                   JOIN channel_participants cp
                     ON cp.channel_id = cm.channel_id AND cp.user_id = $3
+                  JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
                   WHERE cm.deleted = false
                     AND cm.entities IS NOT NULL
                     AND EXISTS (
@@ -561,6 +566,7 @@ WHERE f.id = $1 AND f.access_hash = $2 AND f.stored = true
                   SELECT 1 FROM channel_messages cm
                   JOIN channel_participants cp
                     ON cp.channel_id = cm.channel_id AND cp.user_id = $3
+                  JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
                   WHERE cm.file_id = f.id
                     AND cm.deleted = false
                     AND cm.local_id > cp.available_min_id
@@ -1191,6 +1197,7 @@ WHERE f.id = $3
           SELECT 1 FROM channel_messages cm
           JOIN channel_participants cp
             ON cp.channel_id = cm.channel_id AND cp.user_id = $5
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE cm.file_id = f.id
             AND cm.deleted = false
             AND cm.local_id > cp.available_min_id
@@ -1207,6 +1214,7 @@ WHERE f.id = $3
           SELECT 1 FROM channels c
           JOIN channel_participants cp ON cp.channel_id = c.id
             AND cp.user_id = $5::bigint
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE c.current_photo_file_id = f.id
             AND c.current_photo_uploader_id = f.uploader_id
             AND c.deleted_at IS NULL
@@ -1258,6 +1266,7 @@ WHERE f.id = $1
           SELECT 1 FROM channel_messages cm
           JOIN channel_participants cp
             ON cp.channel_id = cm.channel_id AND cp.user_id = $3
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE cm.file_id = f.id
             AND cm.deleted = false
             AND cm.local_id > cp.available_min_id
@@ -1274,6 +1283,7 @@ WHERE f.id = $1
           SELECT 1 FROM channels c
           JOIN channel_participants cp ON cp.channel_id = c.id
             AND cp.user_id = $3::bigint
+          JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
           WHERE c.current_photo_file_id = f.id
             AND c.current_photo_uploader_id = f.uploader_id
             AND c.deleted_at IS NULL

@@ -1661,7 +1661,16 @@ func TestBuildUpdatesChatMessage(t *testing.T) {
 func TestGetDifferenceDegradesRemovedChatMate(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	s, users, chat := chatFixture(t, "+1555134", 3)
+	s, dsn := openStoreDSN(t)
+	users := []store.User{
+		mustUser(t, s, "+15551340001"),
+		mustUser(t, s, "+15551340002"),
+		mustUser(t, s, "+15551340003"),
+	}
+	chat, err := s.CreateChat(ctx, users[0].ID, "team", []int64{users[1].ID, users[2].ID})
+	if err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
 	viewer, removed := users[1], users[2]
 	before, err := s.State(ctx, viewer.ID)
 	if err != nil {
@@ -1670,6 +1679,7 @@ func TestGetDifferenceDegradesRemovedChatMate(t *testing.T) {
 	if _, _, _, err := s.RemoveChatUser(ctx, chat.ID, removed.ID, users[0].ID); err != nil {
 		t.Fatalf("remove chat user: %v", err)
 	}
+	channelExec(t, ctx, dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", removed.ID)
 
 	enc, err := api.GetDifferenceForTest(s, viewer.ID, &tg.UpdatesGetDifferenceRequest{Pts: before.Pts})
 	if err != nil {
@@ -2062,6 +2072,7 @@ func TestGetDifferenceQtsGapFilling(t *testing.T) {
 	// Pre-send qts for bob is 0; alice sends one message.
 	preSendQts := 0
 	_, _, err = s.SendEncryptedMessage(ctx, store.EncryptedSend{
+		SenderID:    alice.ID,
 		RecipientID: bob.ID,
 		ChatID:      chat.ID,
 		RandomID:    42,
@@ -2153,6 +2164,7 @@ func TestGetDifferenceQtsGapFilling(t *testing.T) {
 	const overCap = 501
 	for i := range overCap {
 		_, _, err = s.SendEncryptedMessage(ctx, store.EncryptedSend{
+			SenderID:    carol.ID,
 			RecipientID: dave.ID,
 			ChatID:      chat2.ID,
 			RandomID:    int64(1000 + i),
@@ -2218,6 +2230,7 @@ func TestDialogPinRefreshSurvivesDifferenceUpdateCap(t *testing.T) {
 	}
 	for i := range 501 {
 		if _, _, err := s.SendEncryptedMessage(ctx, store.EncryptedSend{
+			SenderID:    initiator.ID,
 			RecipientID: owner.ID,
 			ChatID:      secretChat.ID,
 			RandomID:    int64(991200 + i),

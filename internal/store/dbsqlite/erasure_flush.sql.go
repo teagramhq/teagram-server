@@ -9,6 +9,57 @@ import (
 	"context"
 )
 
+const advanceErasureFlushClaim = `-- name: AdvanceErasureFlushClaim :one
+UPDATE erasure_flush_claim AS claim
+SET "position" = o.seq, generation = claim.generation + 1
+FROM erasure_outbox AS o
+WHERE claim.epoch = ?1
+  AND claim.stream_id = ?2
+  AND claim.holder = ?3
+  AND claim.generation = ?4
+  AND claim.generation < 9223372036854775807
+  AND o.epoch = claim.epoch
+  AND o.stream_id = claim.stream_id
+  AND o.seq = ?5
+  AND NOT EXISTS (
+      SELECT 1 FROM erasure_flush_confirmation AS c
+      WHERE c.epoch = o.epoch AND c.stream_id = o.stream_id AND c.seq = o.seq
+  )
+  AND (o.seq = 1 OR EXISTS (
+      SELECT 1 FROM erasure_flush_confirmation AS p
+      WHERE p.epoch = o.epoch AND p.stream_id = o.stream_id AND p.seq = o.seq - 1
+  ))
+  AND NOT EXISTS (
+      SELECT 1 FROM erasure_flush_closed_stream AS x
+      WHERE x.epoch = o.epoch AND x.stream_id = o.stream_id
+  )
+RETURNING generation;
+`
+
+type AdvanceErasureFlushClaimParams struct {
+	Epoch      int64
+	StreamID   []byte
+	Holder     []byte
+	Generation int64
+	Position   int64
+}
+
+// AdvanceErasureFlushClaim moves the holder's claim to a flushable position and
+// raises its generation. It returns no row unless the caller holds the claim at
+// the generation it read.
+func (q *Queries) AdvanceErasureFlushClaim(ctx context.Context, arg AdvanceErasureFlushClaimParams) (int64, error) {
+	row := q.WriteQueryRowContext(ctx, advanceErasureFlushClaim,
+		arg.Epoch,
+		arg.StreamID,
+		arg.Holder,
+		arg.Generation,
+		arg.Position,
+	)
+	var generation int64
+	err := row.Scan(&generation)
+	return generation, err
+}
+
 const closeErasureFlushStream = `-- name: CloseErasureFlushStream :execrows
 INSERT INTO erasure_flush_closed_stream (epoch, stream_id, position)
 VALUES (?1, ?2, ?3)

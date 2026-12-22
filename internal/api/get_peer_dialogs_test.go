@@ -436,6 +436,7 @@ func TestGetPeerDialogsKeepsRequestedPeerSeparateFromRowEntitlement(t *testing.T
 	if _, _, _, err := s.RemoveChatUser(ctx, chat.ID, removed.ID, creator.ID); err != nil {
 		t.Fatalf("remove user: %v", err)
 	}
+	channelExec(t, ctx, dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", removed.ID)
 
 	enc, err := api.GetPeerDialogsForTest(s, viewer.ID, &tg.MessagesGetPeerDialogsRequest{
 		Peers: []tg.InputDialogPeerClass{

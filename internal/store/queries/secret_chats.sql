@@ -27,7 +27,10 @@ SELECT * FROM secret_chats WHERE id = $1;
 -- name: AcceptSecretChat :one
 UPDATE secret_chats
 SET state = 'active', g_a_or_b = sqlc.arg(g_a_or_b), key_fingerprint = sqlc.arg(key_fingerprint), date = now()
-WHERE id = sqlc.arg(id) AND participant_id = sqlc.arg(participant_id) AND state = 'requested' AND NOT withheld
+WHERE secret_chats.id = sqlc.arg(id) AND participant_id = sqlc.arg(participant_id)
+  AND state = 'requested' AND NOT withheld
+  AND EXISTS (SELECT 1 FROM users u WHERE u.id = secret_chats.admin_id AND u.deleted_at IS NULL)
+  AND EXISTS (SELECT 1 FROM users u WHERE u.id = secret_chats.participant_id AND u.deleted_at IS NULL)
 RETURNING *;
 
 -- DiscardSecretChat is idempotent by predicate: a chat already discarded matches

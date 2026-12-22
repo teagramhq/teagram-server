@@ -251,7 +251,6 @@ func TestForwardSkipsTombstoningPostsBeforeSharedFileLock(t *testing.T) {
 }
 
 func TestChannelForwardCopyRemainsDownloadableAfterSourceTakedown(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query FileForDownload")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

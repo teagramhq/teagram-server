@@ -183,6 +183,11 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("insert channel participant: %v", err)
 		}
+		if err := s.q.InsertChannelParticipant(ctx, db.InsertChannelParticipantParams{
+			ChannelID: channelID, UserID: reporter.ID, Role: 0, JoinPts: 0, AvailableMinID: 0,
+		}); err != nil {
+			t.Fatalf("insert report viewer channel participant: %v", err)
+		}
 		if err := s.q.InsertChannelMessage(ctx, db.InsertChannelMessageParams{
 			ChannelID: channelID, LocalID: 1, FromID: owner.ID, Message: "channel emoji", Entities: entities,
 		}); err != nil {
@@ -215,6 +220,25 @@ func TestLateralAndJSONQueriesMatchPostgres(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("find sticker sets in channel message: %v", err)
+		}
+		reporterChannel, err := s.q.UserStickerSetsInReadableChannelMessagesForReport(ctx, db.UserStickerSetsInReadableChannelMessagesForReportParams{
+			ReporterID: reporter.ID, PeerID: channelID, MessageIds: []int64{1},
+		})
+		if err != nil || len(reporterChannel) != 1 || reporterChannel[0].SetID == nil || *reporterChannel[0].SetID != set.ID {
+			t.Fatalf("live reporter channel visibility = %+v, err=%v; want sticker set %d", reporterChannel, err, set.ID)
+		}
+		deleteReporterSQL := "UPDATE users SET deleted_at = now() WHERE id = $1"
+		if s.isSQLite() {
+			deleteReporterSQL = "UPDATE users SET deleted_at = 1700000000000000 WHERE id = ?1"
+		}
+		if _, err := s.pool.Exec(ctx, deleteReporterSQL, reporter.ID); err != nil {
+			t.Fatalf("delete report viewer: %v", err)
+		}
+		reporterChannel, err = s.q.UserStickerSetsInReadableChannelMessagesForReport(ctx, db.UserStickerSetsInReadableChannelMessagesForReportParams{
+			ReporterID: reporter.ID, PeerID: channelID, MessageIds: []int64{1},
+		})
+		if err != nil || len(reporterChannel) != 0 {
+			t.Fatalf("deleted reporter channel visibility = %+v, err=%v; want no sticker sets", reporterChannel, err)
 		}
 		for _, localID := range []int64{2, 4, 5, 6} {
 			if err := s.q.InsertChannelMessage(ctx, db.InsertChannelMessageParams{

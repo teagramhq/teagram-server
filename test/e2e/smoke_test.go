@@ -280,6 +280,9 @@ func TestSmoke(t *testing.T) {
 		t.Parallel()
 		testSmokePeerSettingsBarDismissal(t)
 	})
+	t.Run("deleted-user", func(t *testing.T) {
+		testSmokeDeletedUser(t)
+	})
 	t.Run("client-request-fixtures", func(t *testing.T) {
 		// Keep this multi-client fixture out of concurrent smoke DB load.
 		testSmokeClientRequestFixtures(t)

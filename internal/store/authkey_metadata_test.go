@@ -71,27 +71,24 @@ func TestAuthorizationMetadataClearsOnEveryUnbind(t *testing.T) {
 	}
 
 	type metadataTest struct {
-		name             string
-		id               int64
-		wantPending      bool
-		seedPending      bool
-		sqliteSkipReason string
-		run              func() error
+		name        string
+		id          int64
+		wantPending bool
+		seedPending bool
+		run         func() error
 	}
 	tests := []metadataTest{
 		{
-			name:             "logout",
-			id:               0x7201,
-			sqliteSkipReason: "calls SQLite PENDING query UnbindAuthKeyForLogout",
+			name: "logout",
+			id:   0x7201,
 			run: func() error {
 				_, _, err := s.LogOutAuthKey(ctx, 0x7201)
 				return err
 			},
 		},
 		{
-			name:             "reset other authorizations",
-			id:               0x7205,
-			sqliteSkipReason: "calls SQLite PENDING query UnbindOtherAuthKeysForOwner",
+			name: "reset other authorizations",
+			id:   0x7205,
 			run: func() error {
 				_, err := resetAuthorizations(t, s, owner.ID, 0x7204)
 				return err
@@ -123,9 +120,6 @@ func TestAuthorizationMetadataClearsOnEveryUnbind(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if test.sqliteSkipReason != "" {
-				pgtest.SkipSQLite(t, test.sqliteSkipReason)
-			}
 			id := test.id
 			if test.name == "reset other authorizations" {
 				if err := s.SaveAuthKey(ctx, 0x7204, []byte("caller key")); err != nil {

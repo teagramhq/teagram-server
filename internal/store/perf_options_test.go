@@ -92,7 +92,6 @@ func TestMaxChannelParticipantsOptionBoundsAdmission(t *testing.T) {
 }
 
 func TestMaxContactsPerUserOptionBoundsAdmission(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL query tracing, channel savepoints, or SQLite PENDING privacy queries")
 	t.Parallel()
 	ctx := context.Background()
 	s, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore(), store.WithMaxContactsPerUser(2))

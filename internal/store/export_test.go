@@ -727,6 +727,12 @@ func StorePool(s *Store) *pgxpool.Pool {
 	return postgres.pool
 }
 
+// StoreUsesSQLiteForTest reports the Store's test dialect.
+func StoreUsesSQLiteForTest(s *Store) bool {
+	_, ok := s.pool.(*sqlitePool)
+	return ok
+}
+
 // StoreDBTXForTest returns dialect-neutral database operations for tests that
 // seed or inspect raw fixture rows.
 func StoreDBTXForTest(s *Store) DBTX { return s.pool }
@@ -1269,4 +1275,22 @@ func ProfilePartsSnapshotHook(s *Store, hook func(ownerID, clientFileID int64)) 
 	prev := s.profilePartsSnapshotHook
 	s.profilePartsSnapshotHook = hook
 	return prev
+}
+
+type recordingNotifier struct {
+	Notifier
+
+	sent []Notification
+}
+
+func (n *recordingNotifier) Notify(_ context.Context, channel, payload string) error {
+	n.sent = append(n.sent, Notification{Channel: channel, Payload: payload})
+	return nil
+}
+
+// RecordNotificationsForTest captures synchronous post-commit notifications.
+func RecordNotificationsForTest(s *Store) func() []Notification {
+	n := &recordingNotifier{Notifier: s.notifierForUse()}
+	s.notifier = n
+	return func() []Notification { return n.sent }
 }

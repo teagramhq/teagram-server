@@ -140,6 +140,7 @@ JOIN chat_admin_events AS event ON event.id = recipient.event_id
 JOIN chat_participants AS participant
   ON participant.chat_id = recipient.chat_id
  AND participant.user_id = recipient.owner_id
+JOIN users AS owner ON owner.id = recipient.owner_id AND owner.deleted_at IS NULL
 WHERE recipient.event_id = ?1
   AND recipient.chat_id = event.chat_id
   AND recipient.target_id = event.user_id
@@ -222,6 +223,7 @@ JOIN chat_admin_events AS event
 JOIN chat_participants AS viewer
   ON viewer.chat_id = marker.chat_id
  AND viewer.user_id = marker.owner_id
+JOIN users AS owner ON owner.id = marker.owner_id AND owner.deleted_at IS NULL
 JOIN chat_participants AS target
   ON target.chat_id = marker.chat_id
  AND target.user_id = marker.target_id
@@ -493,6 +495,7 @@ JOIN messages viewer_copy
 JOIN chat_participants p
   ON p.chat_id = creator_copy.peer_id
  AND p.user_id = viewer_copy.owner_id
+JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
 WHERE creator_copy.owner_id = CAST(?1 AS INTEGER)
   AND creator_copy.local_id = CAST(?2 AS INTEGER)
   AND creator_copy.peer_type = CAST(?3 AS INTEGER)
@@ -518,7 +521,7 @@ type ChatPinEventCopiesRow struct {
 	LocalID int64
 }
 
-// ChatPinEventCopies lists, for one creator-owned chat message, every current
+// ChatPinEventCopies lists, for one creator-owned chat message, each live
 // participant's copy of it, deleted copies included: a pin or unpin records
 // one event per row, and a deleted copy still names the chat the pin state
 // belongs to. A member with no copy at all records nothing.

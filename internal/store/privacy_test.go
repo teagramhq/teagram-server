@@ -5,12 +5,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func TestEvaluateLastSeenPrivacyPrecedence(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -57,7 +55,6 @@ func TestEvaluateLastSeenPrivacyPrecedence(t *testing.T) {
 }
 
 func TestEvaluateLastSeenPrivacyContactsUseOwnerDirectedEdge(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -101,7 +98,6 @@ func TestEvaluateLastSeenPrivacyContactsUseOwnerDirectedEdge(t *testing.T) {
 }
 
 func TestEvaluateLastSeenPrivacyReciprocity(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -134,7 +130,6 @@ func TestEvaluateLastSeenPrivacyReciprocity(t *testing.T) {
 }
 
 func TestEvaluateLastSeenPrivacyReverseBlockWithoutRules(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -142,7 +137,7 @@ func TestEvaluateLastSeenPrivacyReverseBlockWithoutRules(t *testing.T) {
 	viewer := mustUser(t, s, "+15551917502")
 
 	var ruleCount int
-	if err := store.StorePool(s).QueryRow(ctx, `
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `
 		SELECT count(*)
 		FROM user_privacy_rules
 		WHERE privacy_key = 'status_timestamp'
@@ -164,7 +159,6 @@ func TestEvaluateLastSeenPrivacyReverseBlockWithoutRules(t *testing.T) {
 }
 
 func TestEvaluateLastSeenPrivacyBuckets(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -219,7 +213,6 @@ func TestEvaluateLastSeenPrivacyBuckets(t *testing.T) {
 }
 
 func TestEvaluateLastSeenPrivacyDefaultsToEverybodyAndFailsClosed(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query EvaluateLastSeenPrivacy")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -242,7 +235,7 @@ func TestEvaluateLastSeenPrivacyDefaultsToEverybodyAndFailsClosed(t *testing.T) 
 		t.Fatalf("missing viewer evaluation returned results: %+v", got)
 	}
 
-	if _, err := store.StorePool(s).Exec(ctx, `DROP TABLE user_privacy_rule_users`); err != nil {
+	if _, err := store.StoreDBTXForTest(s).Exec(ctx, `DROP TABLE user_privacy_rule_users`); err != nil {
 		t.Fatalf("drop rule entries table: %v", err)
 	}
 	got, err = s.EvaluateLastSeenPrivacy(ctx, owner, []int64{viewer.ID})
@@ -263,7 +256,7 @@ func assertLastSeenVisibility(t *testing.T, got store.LastSeenVisibility, level 
 
 func setLastSeenRule(t *testing.T, s *store.Store, ownerID int64, baseRule string) {
 	t.Helper()
-	_, err := store.StorePool(s).Exec(context.Background(), `
+	_, err := store.StoreDBTXForTest(s).Exec(context.Background(), `
 		INSERT INTO user_privacy_rules (owner_id, privacy_key, base_rule)
 		VALUES ($1, 'status_timestamp', $2)
 		ON CONFLICT (owner_id, privacy_key) DO UPDATE SET base_rule = EXCLUDED.base_rule`, ownerID, baseRule)
@@ -274,7 +267,7 @@ func setLastSeenRule(t *testing.T, s *store.Store, ownerID int64, baseRule strin
 
 func setLastSeenEntry(t *testing.T, s *store.Store, ownerID, userID int64, entryType string) {
 	t.Helper()
-	_, err := store.StorePool(s).Exec(context.Background(), `
+	_, err := store.StoreDBTXForTest(s).Exec(context.Background(), `
 		INSERT INTO user_privacy_rule_users (owner_id, privacy_key, user_id, entry_type)
 		VALUES ($1, 'status_timestamp', $2, $3)`, ownerID, userID, entryType)
 	if err != nil {

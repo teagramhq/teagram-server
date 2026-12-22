@@ -622,6 +622,37 @@ func TestHandleGetHistoryOnChatListsEveryAuthor(t *testing.T) {
 	}
 }
 
+func TestHandleGetHistoryDegradesDeletedFormerChatMember(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, dsn := openStoreDSN(t)
+	users, chat := chatWith(t, s, "+15551292035", "+15551292036", "+15551292037")
+	former := users[2]
+	if _, err := api.SendMessageForTest(s, former.ID, &tg.MessagesSendMessageRequest{
+		Peer: &tg.InputPeerChat{ChatID: chat.ID}, Message: "before leaving", RandomID: 92038,
+	}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if _, _, _, err := s.RemoveChatUser(ctx, chat.ID, former.ID, users[0].ID); err != nil {
+		t.Fatalf("remove former member: %v", err)
+	}
+	channelExec(t, ctx, dsn, "UPDATE users SET deleted_at = now() WHERE id = $1", former.ID)
+
+	enc, err := api.GetHistoryForTest(s, users[1].ID, &tg.MessagesGetHistoryRequest{
+		Peer: &tg.InputPeerChat{ChatID: chat.ID}, Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("get history: %v", err)
+	}
+	history, ok := enc.(*tg.MessagesMessages)
+	if !ok {
+		t.Fatalf("get history result = %T, want *tg.MessagesMessages", enc)
+	}
+	if _, ok := loadUsersWire(t, history.Users, former.ID).(*tg.UserEmpty); !ok {
+		t.Fatalf("former member user = %T, want *tg.UserEmpty", loadUsersWire(t, history.Users, former.ID))
+	}
+}
+
 func TestHandleGetHistoryCapsOrdinalPageAtServerMaximum(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

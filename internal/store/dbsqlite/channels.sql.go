@@ -16,6 +16,7 @@ SELECT c.id, c.title, c.about, c.creator_id, c.megagroup, c.version, c.date,
        c.pinned_message_id, c.signatures, un.handle, p.role
 FROM channel_participants p
 JOIN channels c ON c.id = p.channel_id
+JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
 JOIN usernames un ON un.owner_type = 'channel' AND un.owner_id = c.id
 WHERE p.user_id = ?1
   AND p.role >= 1
@@ -189,6 +190,7 @@ const channelDeliverySnapshot = `-- name: ChannelDeliverySnapshot :many
 SELECT participant.*, state.pts
 FROM channel_participants AS participant
 JOIN channel_state AS state ON state.channel_id = participant.channel_id
+JOIN users AS u ON u.id = participant.user_id AND u.deleted_at IS NULL
 WHERE participant.channel_id = ?1
 ORDER BY participant.user_id;
 
@@ -249,9 +251,12 @@ const channelDeliverySnapshotForUsers = `-- name: ChannelDeliverySnapshotForUser
 SELECT participant.*, state.pts
 FROM channel_participants AS participant
 JOIN channel_state AS state ON state.channel_id = participant.channel_id
+JOIN users AS u ON u.id = participant.user_id AND u.deleted_at IS NULL
 WHERE participant.channel_id = CAST(?1 AS INTEGER)
   AND participant.user_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
 ORDER BY participant.user_id;
+
+
 
 `
 
@@ -275,8 +280,8 @@ type ChannelDeliverySnapshotForUsersRow struct {
 
 // ChannelDeliverySnapshotForUsers keeps the membership and event ceiling in
 // one statement snapshot while restricting work to accounts connected here.
-// Membership remains the authorization source; the user IDs only bound the
-// candidate set to connections that can receive a live push on this replica.
+// Membership and live account state are authorization sources; the user IDs
+// bound work to accounts that can receive a live push on this replica.
 func (q *Queries) ChannelDeliverySnapshotForUsers(ctx context.Context, arg ChannelDeliverySnapshotForUsersParams) ([]ChannelDeliverySnapshotForUsersRow, error) {
 	rows, err := q.db.QueryContext(ctx, channelDeliverySnapshotForUsers, arg.ChannelID, arg.UserIds)
 	if err != nil {
@@ -322,6 +327,7 @@ members AS (
            coalesce(dialog_ttl_state.ready, 0) AS dialog_ttl_ready
     FROM channel_participants AS participant
     JOIN channels AS channel ON channel.id = participant.channel_id
+    JOIN users AS u ON u.id = participant.user_id AND u.deleted_at IS NULL
     LEFT JOIN channel_read_state AS read_state
       ON read_state.channel_id = participant.channel_id AND read_state.user_id = participant.user_id
     LEFT JOIN channel_post_summary_state AS state ON state.channel_id = participant.channel_id
@@ -685,7 +691,11 @@ func (q *Queries) ChannelDialogsForUser(ctx context.Context, arg ChannelDialogsF
 const channelFullInfoStats = `-- name: ChannelFullInfoStats :one
 SELECT
     CAST(count(*) AS INTEGER) AS participants_count,
-    CAST(count(*) FILTER (WHERE role >= 1 AND (banned_until IS NULL OR banned_until <= sqlite_now_unix_micros())) AS INTEGER) AS admins_count,
+    CAST(count(*) FILTER (WHERE role >= 1 AND (banned_until IS NULL OR banned_until <= sqlite_now_unix_micros())
+                     AND EXISTS (
+                         SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL
+                     )
+                     ) AS INTEGER) AS admins_count,
     CAST(count(*) FILTER (WHERE banned_until > sqlite_now_unix_micros()) AS INTEGER) AS banned_count
 FROM channel_participants
 WHERE channel_id = ?1;
@@ -781,7 +791,8 @@ func (q *Queries) ChannelMegagroup(ctx context.Context, id int64) (bool, error) 
 const channelMembersByUserChannelIDs = `-- name: ChannelMembersByUserChannelIDs :many
 SELECT * FROM channel_participants
 WHERE user_id = CAST(?1 AS INTEGER)
-  AND channel_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)));
+  AND channel_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL);
 
 `
 
@@ -821,7 +832,9 @@ func (q *Queries) ChannelMembersByUserChannelIDs(ctx context.Context, arg Channe
 }
 
 const channelParticipantByUser = `-- name: ChannelParticipantByUser :one
-SELECT * FROM channel_participants WHERE channel_id = ?1 AND user_id = ?2;
+SELECT * FROM channel_participants
+WHERE channel_id = ?1 AND user_id = ?2
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL);
 
 
 
@@ -852,7 +865,8 @@ func (q *Queries) ChannelParticipantByUser(ctx context.Context, arg ChannelParti
 const channelParticipantForDelete = `-- name: ChannelParticipantForDelete :one
 SELECT * FROM channel_participants
 WHERE channel_id = ?1 AND user_id = ?2
-  AND (banned_until IS NULL OR banned_until <= sqlite_now_unix_micros());
+  AND (banned_until IS NULL OR banned_until <= sqlite_now_unix_micros())
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL);
 
 
 
@@ -882,10 +896,40 @@ func (q *Queries) ChannelParticipantForDelete(ctx context.Context, arg ChannelPa
 	return i, err
 }
 
+const channelParticipantForDisplay = `-- name: ChannelParticipantForDisplay :one
+SELECT * FROM channel_participants WHERE channel_id = ?1 AND user_id = ?2;
+
+`
+
+type ChannelParticipantForDisplayParams struct {
+	ChannelID int64
+	UserID    int64
+}
+
+// A roster can still identify a deleted participant. Authority checks use
+// ChannelParticipantByUser, which must never return that participant.
+func (q *Queries) ChannelParticipantForDisplay(ctx context.Context, arg ChannelParticipantForDisplayParams) (ChannelParticipant, error) {
+	row := q.db.QueryRowContext(ctx, channelParticipantForDisplay, arg.ChannelID, arg.UserID)
+	var i ChannelParticipant
+	err := row.Scan(
+		&i.ChannelID,
+		&i.UserID,
+		&i.Role,
+		&i.BannedUntil,
+		&i.JoinPts,
+		&i.Date,
+		&i.LastPostAt,
+		&i.AdminChangeInfo,
+		&i.AvailableMinID,
+	)
+	return i, err
+}
+
 const channelParticipantForForward = `-- name: ChannelParticipantForForward :one
 SELECT * FROM channel_participants
 WHERE channel_id = ?1 AND user_id = ?2
-  AND (banned_until IS NULL OR banned_until <= sqlite_now_unix_micros());
+  AND (banned_until IS NULL OR banned_until <= sqlite_now_unix_micros())
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL);
 
 
 
@@ -974,7 +1018,8 @@ func (q *Queries) ChannelParticipants(ctx context.Context, channelID int64) ([]C
 const channelParticipantsForViewer = `-- name: ChannelParticipantsForViewer :many
 SELECT * FROM channel_participants
 WHERE user_id = CAST(?1 AS INTEGER)
-  AND channel_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)));
+  AND channel_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL);
 
 `
 
@@ -1026,9 +1071,9 @@ LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = cp.user_id
 WHERE cp.channel_id = ?1
   AND (
       (?2 = 0 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
-      OR (?2 = 1 AND cp.role >= 1 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+      OR (?2 = 1 AND u.deleted_at IS NULL AND cp.role >= 1 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
       OR (?2 IN (2, 3) AND cp.banned_until > sqlite_now_unix_micros())
-      OR (?2 = 4 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+      OR (?2 = 4 AND u.deleted_at IS NULL AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
           AND (EXISTS (
                    SELECT 1 FROM users_search_fts
                    WHERE users_search_fts.rowid = u.rowid
@@ -1043,12 +1088,13 @@ WHERE cp.channel_id = ?1
           ))
   )
   AND (?2 NOT IN (2, 3) OR ?3 = ''
-       OR EXISTS (
-           SELECT 1 FROM users_search_fts
-           WHERE users_search_fts.rowid = u.rowid
-             AND users_search_fts MATCH sqlite_fts5_query(?3)
-       )
-       OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(?3)) > 0)
+       OR (u.deleted_at IS NULL
+           AND (EXISTS (
+                    SELECT 1 FROM users_search_fts
+                    WHERE users_search_fts.rowid = u.rowid
+                      AND users_search_fts MATCH sqlite_fts5_query(?3)
+                )
+                OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(?3)) > 0)))
 ORDER BY cp.user_id
 LIMIT ?6 OFFSET ?5;
 `
@@ -1107,9 +1153,9 @@ LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = cp.user_id
 WHERE cp.channel_id = ?1
   AND (
       (?2 = 0 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
-      OR (?2 = 1 AND cp.role >= 1 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
+      OR (?2 = 1 AND u.deleted_at IS NULL AND cp.role >= 1 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros()))
       OR (?2 IN (2, 3) AND cp.banned_until > sqlite_now_unix_micros())
-      OR (?2 = 4 AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+      OR (?2 = 4 AND u.deleted_at IS NULL AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
           AND (EXISTS (
                    SELECT 1 FROM users_search_fts
                    WHERE users_search_fts.rowid = u.rowid
@@ -1124,12 +1170,13 @@ WHERE cp.channel_id = ?1
           ))
   )
   AND (?2 NOT IN (2, 3) OR ?3 = ''
-       OR EXISTS (
-           SELECT 1 FROM users_search_fts
-           WHERE users_search_fts.rowid = u.rowid
-             AND users_search_fts MATCH sqlite_fts5_query(?3)
-       )
-       OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(?3)) > 0);
+       OR (u.deleted_at IS NULL
+           AND (EXISTS (
+                    SELECT 1 FROM users_search_fts
+                    WHERE users_search_fts.rowid = u.rowid
+                      AND users_search_fts MATCH sqlite_fts5_query(?3)
+                )
+                OR instr(sqlite_unicode_lower(COALESCE(un.handle, '')), sqlite_unicode_lower(?3)) > 0)));
 `
 
 type ChannelParticipantsPageCountParams struct {
@@ -1249,7 +1296,9 @@ func (q *Queries) ChannelPinnedMessageForViewer(ctx context.Context, arg Channel
 }
 
 const channelPollParticipantForUpdate = `-- name: ChannelPollParticipantForUpdate :one
-SELECT * FROM channel_participants WHERE channel_id = ?1 AND user_id = ?2;
+SELECT * FROM channel_participants
+WHERE channel_id = ?1 AND user_id = ?2
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL);
 
 
 
@@ -1672,6 +1721,27 @@ func (q *Queries) CountChannelParticipants(ctx context.Context, channelID int64)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const countChannelSeats = `-- name: CountChannelSeats :one
+SELECT CAST((cc.participant_count - CASE WHEN cp.role = 2 AND u.deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS INTEGER) AS seats
+FROM channel_participant_counts cc
+JOIN channels c ON c.id = cc.channel_id
+LEFT JOIN channel_participants cp ON cp.channel_id = c.id AND cp.user_id = c.creator_id
+LEFT JOIN users u ON u.id = cp.user_id
+WHERE cc.channel_id = ?1;
+
+
+
+`
+
+// A deleted creator retains a roster row but frees a seat just like a
+// creator who left. Only subtract a creator row that is still present.
+func (q *Queries) CountChannelSeats(ctx context.Context, channelID int64) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countChannelSeats, channelID)
+	var seats int64
+	err := row.Scan(&seats)
+	return seats, err
 }
 
 const countChannelsForUser = `-- name: CountChannelsForUser :one
@@ -2164,6 +2234,7 @@ SELECT c.id, c.title, c.about, c.creator_id, c.megagroup, c.version, c.date,
        c.pinned_message_id, c.signatures, un.handle, p.role
 FROM channels c
 JOIN channel_participants p ON p.channel_id = c.id AND p.user_id = ?1
+JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
 LEFT JOIN usernames un ON un.owner_type = 'channel' AND un.owner_id = c.id
 WHERE c.id IN (
     SELECT tc.id FROM channels tc

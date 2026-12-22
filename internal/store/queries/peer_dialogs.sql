@@ -73,6 +73,7 @@ SELECT
     top.post_author AS top_post_author
 FROM channels c
 JOIN channel_participants p ON p.channel_id = c.id
+JOIN users AS viewer ON viewer.id = p.user_id AND viewer.deleted_at IS NULL
 JOIN channel_state cs ON cs.channel_id = c.id
 LEFT JOIN channel_read_state read_state
   ON read_state.channel_id = c.id AND read_state.user_id = p.user_id
@@ -115,6 +116,7 @@ WITH channel_unread AS MATERIALIZED (
            summary.author_live::bigint AS author_live,
            LEAST(GREATEST(summary.total_live - summary.author_live, 0), 1000)::bigint AS unread_count
     FROM channel_participants AS participant
+    JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
     LEFT JOIN channel_read_state AS read_state
       ON read_state.channel_id = participant.channel_id
      AND read_state.user_id = participant.user_id

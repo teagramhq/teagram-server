@@ -132,7 +132,8 @@ SET user_id = $2, ever_bound_at = COALESCE(ever_bound_at, clock_timestamp()),
     pending_user_id = NULL, pending_started_at = NULL,
     device_model = NULL, platform = NULL, system_version = NULL,
     api_id = NULL, app_version = NULL, ip = NULL
-WHERE id = $1
+WHERE auth_keys.id = $1
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = $2 AND deleted_at IS NULL)
 `
 
 type BindAuthKeyUserParams struct {
@@ -155,7 +156,8 @@ SET user_id = $1, ever_bound_at = COALESCE(ever_bound_at, clock_timestamp()),
     device_model = $2, platform = $3,
     system_version = $4, api_id = $5,
     app_version = $6, ip = $7
-WHERE id = $8
+WHERE auth_keys.id = $8
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = $1 AND deleted_at IS NULL)
 `
 
 type BindAuthKeyUserWithMetadataParams struct {
@@ -190,8 +192,14 @@ const bindTemporaryAuthKey = `-- name: BindTemporaryAuthKey :execrows
 UPDATE temporary_auth_keys
 SET permanent_auth_key_id = $1,
     expires_at = LEAST(expires_at, to_timestamp($2::bigint))
-WHERE id = $3
+WHERE temporary_auth_keys.id = $3
   AND permanent_auth_key_id IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM auth_keys AS permanent
+      JOIN users AS owner ON owner.id = permanent.user_id
+      WHERE permanent.id = $1
+        AND owner.deleted_at IS NOT NULL
+  )
   AND expires_at > clock_timestamp()
   AND to_timestamp($2::bigint) > clock_timestamp()
 `
@@ -466,7 +474,8 @@ SET user_id = $1, ever_bound_at = COALESCE(ever_bound_at, clock_timestamp()),
     device_model = $2, platform = $3,
     system_version = $4, api_id = $5,
     app_version = $6, ip = $7
-WHERE id = $8
+WHERE auth_keys.id = $8
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = $1 AND deleted_at IS NULL)
   AND pending_user_id = $1
   AND pending_started_at = $9::timestamptz
   AND pending_started_at IS NOT NULL
@@ -593,7 +602,8 @@ UPDATE auth_keys
 SET user_id = NULL, pending_user_id = $1, pending_started_at = clock_timestamp(),
     device_model = NULL, platform = NULL, system_version = NULL,
     api_id = NULL, app_version = NULL, ip = NULL
-WHERE id = $2
+WHERE auth_keys.id = $2
+  AND EXISTS (SELECT 1 FROM users WHERE users.id = $1 AND deleted_at IS NULL)
 RETURNING pending_started_at,
        GREATEST(
            0::bigint,

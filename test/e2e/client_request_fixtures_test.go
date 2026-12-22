@@ -604,6 +604,7 @@ func TestSmokeClientRequestFixturesAreLayer233Shapes(t *testing.T) {
 		"layer-233/messages_sendMessage.1",
 		"layer-233/messages_sendMessage.reply.1",
 		"layer-233/messages_getDialogs.1",
+		"layer-233/users_getUsers.1",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := readClientRequestFixture(name); err != nil {
@@ -729,6 +730,18 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		}
 	}
 	replayBindTempAuthKeyShape(t, creator.requests)
+	if err := fixtureClientCall(t, creator, "layer-233/users_getUsers.1", func(ctx context.Context, api *tg.Client) error {
+		users, err := api.UsersGetUsers(ctx, []tg.InputUserClass{inputUser(creator.id, member.id)})
+		if err != nil {
+			return err
+		}
+		if len(users) != 1 || users[0].GetID() != member.id {
+			return fmt.Errorf("users.getUsers = %v", users)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("replay users.getUsers: %v", err)
+	}
 	if err := fixtureClientCall(t, creator, "layer-229/ephemeral_getWelcomeMessages.1", func(ctx context.Context, api *tg.Client) error {
 		result, err := api.EphemeralGetWelcomeMessages(ctx, &tg.EphemeralGetWelcomeMessagesRequest{
 			Peer: peerUser(creator.id, member.id),

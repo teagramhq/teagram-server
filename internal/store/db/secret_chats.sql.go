@@ -14,7 +14,10 @@ import (
 const acceptSecretChat = `-- name: AcceptSecretChat :one
 UPDATE secret_chats
 SET state = 'active', g_a_or_b = $1, key_fingerprint = $2, date = now()
-WHERE id = $3 AND participant_id = $4 AND state = 'requested' AND NOT withheld
+WHERE secret_chats.id = $3 AND participant_id = $4
+  AND state = 'requested' AND NOT withheld
+  AND EXISTS (SELECT 1 FROM users u WHERE u.id = secret_chats.admin_id AND u.deleted_at IS NULL)
+  AND EXISTS (SELECT 1 FROM users u WHERE u.id = secret_chats.participant_id AND u.deleted_at IS NULL)
 RETURNING id, admin_id, participant_id, state, g_a_hash, g_a, g_a_or_b, key_fingerprint, date, random_id, withheld
 `
 

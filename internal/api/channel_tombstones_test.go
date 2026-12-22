@@ -122,6 +122,88 @@ func TestChannelTombstonesAreHiddenFromContentReads(t *testing.T) {
 	}
 }
 
+func TestDeletedChannelCreatorDifferenceUsesMembershipEventSnapshot(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, dsn := openStoreDSN(t)
+	creator, err := s.CreateUser(ctx, "+15551293431")
+	if err != nil {
+		t.Fatalf("create creator: %v", err)
+	}
+	admin, err := s.CreateUser(ctx, "+15551293432")
+	if err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	channel, err := s.CreateChannel(ctx, creator.ID, "Deleted creator difference", "", false)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	if _, err = s.AddChannelMembers(ctx, channel.ID, creator.ID, []int64{admin.ID}); err != nil {
+		t.Fatalf("add admin: %v", err)
+	}
+	if err = s.SetChannelRole(ctx, channel.ID, creator.ID, admin.ID, 1); err != nil {
+		t.Fatalf("promote admin: %v", err)
+	}
+	if _, _, duplicate, err := s.PostChannelMessage(ctx, channel.ID, admin.ID, "before snapshot", 93431, nil, 0); err != nil || duplicate {
+		t.Fatalf("post before snapshot: duplicate=%v err=%v", duplicate, err)
+	}
+	var racedPostID int64
+	enc, err := api.GetChannelDifferenceForTestWithAfterSnapshotHook(s, creator.ID, &tg.UpdatesGetChannelDifferenceRequest{
+		Channel: api.InputChannel(creator.ID, channel.ID),
+		Filter:  &tg.ChannelMessagesFilterEmpty{},
+		Pts:     0,
+		Limit:   100,
+	}, func() {
+		channelExec(t, ctx, dsn, `UPDATE users SET deleted_at = clock_timestamp() WHERE id = $1`, creator.ID)
+		var postErr error
+		racedPost, _, duplicate, postErr := s.PostChannelMessage(ctx, channel.ID, admin.ID, "after snapshot", 93432, nil, 0)
+		if postErr != nil || duplicate {
+			t.Fatalf("post after snapshot: duplicate=%v err=%v", duplicate, postErr)
+		}
+		racedPostID = racedPost.LocalID
+	})
+	if err != nil {
+		t.Fatalf("get channel difference: %v", err)
+	}
+	difference, ok := enc.(*tg.UpdatesChannelDifference)
+	if !ok {
+		t.Fatalf("get channel difference response = %T, want *tg.UpdatesChannelDifference", enc)
+	}
+	var forbidden bool
+	for _, chat := range difference.Chats {
+		if forbiddenChannel, ok := chat.(*tg.ChannelForbidden); ok && forbiddenChannel.ID == channel.ID {
+			forbidden = true
+		}
+	}
+	if !forbidden {
+		t.Fatalf("difference chats = %v, want ChannelForbidden for deleted creator", difference.Chats)
+	}
+	var baselineIncluded bool
+	for _, message := range difference.NewMessages {
+		if post, ok := message.(*tg.Message); ok {
+			switch post.Message {
+			case "before snapshot":
+				baselineIncluded = true
+			case "after snapshot":
+				t.Fatalf("difference included post %d committed after its membership and event snapshot", racedPostID)
+			}
+		}
+	}
+	if !baselineIncluded {
+		t.Fatal("difference omitted the post committed before its membership and event snapshot")
+	}
+	if _, err = api.GetChannelDifferenceForTest(s, creator.ID, &tg.UpdatesGetChannelDifferenceRequest{
+		Channel: api.InputChannel(creator.ID, channel.ID),
+		Filter:  &tg.ChannelMessagesFilterEmpty{},
+		Pts:     0,
+		Limit:   100,
+	}); err == nil {
+		t.Fatal("deleted creator received a channel difference")
+	} else if message := rpcMessage(t, err); message != "PEER_ID_INVALID" {
+		t.Fatalf("deleted creator difference error = %s, want PEER_ID_INVALID", message)
+	}
+}
+
 func TestGetChannelDifferenceUsesDeletesForTombstonedNewAndEditEvents(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

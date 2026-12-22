@@ -613,10 +613,13 @@ func (h *handlers) handleGetFullUser(r *mtproto.Request) (bin.Encoder, error) {
 		commonChatsCount = commonChats.Count
 	}
 
-	about, err := h.store.UserAbout(r.Ctx, target)
-	if err != nil {
-		h.log.Error("get full user: load profile about", "user_id", r.UserID, "peer_id", target, "err", err)
-		return nil, errInternal
+	var about string
+	if !snapshot.User.IsDeleted() {
+		about, err = h.store.UserAbout(r.Ctx, target)
+		if err != nil {
+			h.log.Error("get full user: load profile about", "user_id", r.UserID, "peer_id", target, "err", err)
+			return nil, errInternal
+		}
 	}
 	ttlPeriod, err := h.store.UserHistoryTTL(r.Ctx, r.UserID, target)
 	if err != nil {
@@ -631,7 +634,7 @@ func (h *handlers) handleGetFullUser(r *mtproto.Request) (bin.Encoder, error) {
 		CommonChatsCount: int(commonChatsCount),
 	}
 	fullUser.SetTTLPeriod(ttlPeriod)
-	if snapshot.User.Kind == store.UserKindBot {
+	if !snapshot.User.IsDeleted() && snapshot.User.Kind == store.UserKindBot {
 		fullUser.SetBotInfo(tg.BotInfo{})
 	}
 	if about != "" {

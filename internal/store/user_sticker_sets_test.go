@@ -170,6 +170,10 @@ func TestPollDescriptionCustomEmojiFollowsChannelVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed poll channel: %v", err)
 	}
+	deleted := mustUser(t, s, "+15559202008")
+	if _, err := s.AddChannelMembers(ctx, channel.ID, sender.ID, []int64{deleted.ID}); err != nil {
+		t.Fatal(err)
+	}
 	post, _, _, duplicate, err := s.PostChannelPollAs(
 		ctx, channel.ID, sender.ID, 92202, "poll", pollDraftWithCustomEmojiIDs(fileIDs...),
 	)
@@ -188,6 +192,11 @@ func TestPollDescriptionCustomEmojiFollowsChannelVisibility(t *testing.T) {
 	}
 	assertNoPollCustomEmojiReferences(t, s, outsider.ID, fileIDs)
 	assertPollCustomEmojiDownloads(t, s, outsider.ID, files, false)
+
+	assertPollCustomEmojiReferences(t, s, deleted.ID, fileIDs)
+	tombstoneUser(t, s, deleted.ID)
+	assertNoPollCustomEmojiReferences(t, s, deleted.ID, fileIDs)
+	assertPollCustomEmojiDownloads(t, s, deleted.ID, files, false)
 
 	left, err := s.LeaveChannel(ctx, channel.ID, member.ID)
 	if err != nil || !left {

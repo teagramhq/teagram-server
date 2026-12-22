@@ -115,7 +115,7 @@ func chatFromRow(r db.Chat) Chat {
 var ErrChatPhotoUnavailable = errors.New("chat photo upload unavailable")
 
 // CreateChat creates a chat owned by creatorID with the creator and each
-// unblocked memberID as participants, all in one transaction. Duplicate ids in
+// live, unblocked memberID as participants, all in one transaction. Duplicate ids in
 // memberIDs and creatorID appearing in memberIDs are deduped rather than
 // rejected. ErrChatFull if the deduped requested member count exceeds
 // maxChatParticipants; no rows are written then.
@@ -171,7 +171,15 @@ func (s *Store) CreateChat(ctx context.Context, creatorID int64, title string, m
 		}
 		filtered = append(filtered, id)
 	}
-	members = filtered
+	// Lock only block-eligible accounts, in user ID order. A tombstone
+	// either wins before this read or waits for the membership commit.
+	members, err = qtx.LockChatCreationUsers(ctx, filtered)
+	if err != nil {
+		return Chat{}, fmt.Errorf("lock initial chat members: %w", err)
+	}
+	if !slices.Contains(members, creatorID) {
+		return Chat{}, ErrNotMember
+	}
 
 	row, err := qtx.InsertChat(ctx, db.InsertChatParams{Title: title, CreatorID: creatorID})
 	if err != nil {
@@ -260,6 +268,18 @@ func (s *Store) CheckChatPhotoEditPermission(ctx context.Context, chatID, caller
 	return nil
 }
 
+// ChatEdit keeps the chat version and roster from the same locked edit.
+// Deleted members remain in the roster but receive no service message.
+type ChatEdit struct {
+	Chat
+
+	MemberIDs []int64
+}
+
+func (m *chatMutation) edit(row db.Chat) ChatEdit {
+	return ChatEdit{Chat: chatFromRow(row), MemberIDs: m.members}
+}
+
 // SetChatPhoto replaces or clears a basic group's current photo and stores one
 // immutable service-message copy per member in the same transaction. fileID is
 // zero to clear. A changed selection bumps the chat version and every recipient's
@@ -271,35 +291,35 @@ func (s *Store) CheckChatPhotoEditPermission(ctx context.Context, chatID, caller
 // caller must run before this method, so JPEG and blob I/O never hold chat or
 // member-owner locks. The final eligibility check runs after those locks and
 // holds the terminal file reference lock through commit.
-func (s *Store) SetChatPhoto(ctx context.Context, chatID, callerID, fileID int64) (changed bool, chat Chat, sender Message, perOwner map[int64]int, err error) {
+func (s *Store) SetChatPhoto(ctx context.Context, chatID, callerID, fileID int64) (changed bool, chat ChatEdit, sender Message, perOwner map[int64]int, err error) {
 	m, err := s.beginChatMutation(ctx, chatID, callerID)
 	if err != nil {
-		return false, Chat{}, Message{}, nil, err
+		return false, ChatEdit{}, Message{}, nil, err
 	}
 	defer func() { _ = m.tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
 	if !m.canChangeInfo(callerID) {
-		return false, Chat{}, Message{}, nil, ErrChatAdminRequired
+		return false, ChatEdit{}, Message{}, nil, ErrChatAdminRequired
 	}
 	if fileID < 0 {
-		return false, Chat{}, Message{}, nil, ErrChatPhotoUnavailable
+		return false, ChatEdit{}, Message{}, nil, ErrChatPhotoUnavailable
 	}
 
 	if fileID == 0 {
 		if m.chat.CurrentPhotoFileID == nil {
-			return false, chatFromRow(m.chat), Message{}, nil, nil
+			return false, m.edit(m.chat), Message{}, nil, nil
 		}
 	} else if m.chat.CurrentPhotoFileID != nil && *m.chat.CurrentPhotoFileID == fileID {
 		if m.chat.CurrentPhotoUploaderID == nil || *m.chat.CurrentPhotoUploaderID != callerID {
-			return false, Chat{}, Message{}, nil, ErrChatPhotoUnavailable
+			return false, ChatEdit{}, Message{}, nil, ErrChatPhotoUnavailable
 		}
-		return false, chatFromRow(m.chat), Message{}, nil, nil
+		return false, m.edit(m.chat), Message{}, nil, nil
 	}
 
 	// Authority was decided before the recipient-sized lock set. Keep the lock
 	// order chat row -> sorted member-owner keys -> terminal file row.
 	if err = m.lockOwners(ctx); err != nil {
-		return false, Chat{}, Message{}, nil, err
+		return false, ChatEdit{}, Message{}, nil, err
 	}
 	action := ChatActionEditPhoto
 	var fileIDValue, uploaderIDValue *int64
@@ -311,18 +331,18 @@ func (s *Store) SetChatPhoto(ctx context.Context, chatID, callerID, fileID int64
 		})
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
-			return false, Chat{}, Message{}, nil, ErrChatPhotoUnavailable
+			return false, ChatEdit{}, Message{}, nil, ErrChatPhotoUnavailable
 		case err != nil:
-			return false, Chat{}, Message{}, nil, fmt.Errorf("lock chat photo upload: %w", err)
+			return false, ChatEdit{}, Message{}, nil, fmt.Errorf("lock chat photo upload: %w", err)
 		}
 		_, err = m.qtx.FreshPhotoFileForAttach(ctx, db.FreshPhotoFileForAttachParams{
 			FileID: fileID, UploaderID: callerID,
 		})
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
-			return false, Chat{}, Message{}, nil, ErrChatPhotoUnavailable
+			return false, ChatEdit{}, Message{}, nil, ErrChatPhotoUnavailable
 		case err != nil:
-			return false, Chat{}, Message{}, nil, fmt.Errorf("check chat photo eligibility: %w", err)
+			return false, ChatEdit{}, Message{}, nil, fmt.Errorf("check chat photo eligibility: %w", err)
 		}
 		fileIDValue = &fileID
 		uploaderIDValue = &callerID
@@ -332,19 +352,19 @@ func (s *Store) SetChatPhoto(ctx context.Context, chatID, callerID, fileID int64
 		ID: chatID, CurrentPhotoFileID: fileIDValue, CurrentPhotoUploaderID: uploaderIDValue,
 	})
 	if err != nil {
-		return false, Chat{}, Message{}, nil, fmt.Errorf("set chat current photo: %w", err)
+		return false, ChatEdit{}, Message{}, nil, fmt.Errorf("set chat current photo: %w", err)
 	}
 	sender, perOwner, _, err = fanOut(ctx, m.tx, m.qtx, s.log, FanOut{
 		ChatID: chatID, FromID: callerID, Action: action, FileID: fileID,
 		chatPhotoAuthorized: true,
 	})
 	if err != nil {
-		return false, Chat{}, Message{}, nil, err
+		return false, ChatEdit{}, Message{}, nil, err
 	}
 	if err = m.tx.Commit(ctx); err != nil {
-		return false, Chat{}, Message{}, nil, fmt.Errorf("commit chat photo: %w", err)
+		return false, ChatEdit{}, Message{}, nil, fmt.Errorf("commit chat photo: %w", err)
 	}
-	return true, chatFromRow(row), sender, perOwner, nil
+	return true, m.edit(row), sender, perOwner, nil
 }
 
 // beginChatMutation opens the transaction AddChatUser, RemoveChatUser and
@@ -441,6 +461,9 @@ func (s *Store) beginChatMutation(ctx context.Context, chatID, callerID int64) (
 	if !m.seen[callerID] {
 		return nil, ErrNotMember
 	}
+	if err := requireLiveUsers(ctx, qtx, ErrNotMember, callerID); err != nil {
+		return nil, err
+	}
 
 	ok = true
 	return m, nil
@@ -467,6 +490,10 @@ func (s *Store) SetChatAdmin(ctx context.Context, chatID, targetID, callerID int
 	if m.admins[targetID] == isAdmin {
 		return false, 0, nil
 	}
+	recipients, err := liveChatOwners(ctx, m.qtx, m.members, callerID)
+	if err != nil {
+		return false, 0, err
+	}
 	updated, err := m.qtx.SetChatParticipantAdmin(ctx, db.SetChatParticipantAdminParams{
 		ChatID: chatID, UserID: targetID, IsAdmin: isAdmin,
 	})
@@ -490,7 +517,7 @@ func (s *Store) SetChatAdmin(ctx context.Context, chatID, targetID, callerID int
 		ChatID:   chatID,
 		TargetID: targetID,
 		EventID:  event.ID,
-		OwnerIds: m.members,
+		OwnerIds: recipients,
 	}); err != nil {
 		return false, 0, fmt.Errorf("upsert chat admin event recipients: %w", err)
 	}
@@ -498,7 +525,7 @@ func (s *Store) SetChatAdmin(ctx context.Context, chatID, targetID, callerID int
 		ChatID:   chatID,
 		TargetID: targetID,
 		EventID:  event.ID,
-		OwnerIds: m.members,
+		OwnerIds: recipients,
 	}); err != nil {
 		return false, 0, fmt.Errorf("upsert chat admin state markers: %w", err)
 	}
@@ -513,6 +540,19 @@ func (s *Store) SetChatAdmin(ctx context.Context, chatID, targetID, callerID int
 // checks and before any write or fan-out.
 func (m *chatMutation) lockOwners(ctx context.Context, extra ...int64) error {
 	return lockOwners(ctx, m.tx, append(append([]int64(nil), m.members...), extra...)...)
+}
+
+// liveChatOwners filters the recipient set before delivery,
+// including when deletion commits between creation and its announcement.
+func liveChatOwners(ctx context.Context, q Querier, owners []int64, senderID int64) ([]int64, error) {
+	live, err := q.LiveUserIDs(ctx, owners)
+	if err != nil {
+		return nil, fmt.Errorf("load live chat members: %w", err)
+	}
+	if !slices.Contains(live, senderID) {
+		return nil, ErrNotMember
+	}
+	return live, nil
 }
 
 // removeParticipant deletes one chat_participants row and takes that user's
@@ -584,6 +624,9 @@ func (s *Store) AddChatUser(ctx context.Context, chatID, target, callerID int64)
 		}
 	}
 	if err = m.lockOwners(ctx, target); err != nil {
+		return false, Message{}, nil, err
+	}
+	if err := requireLiveUsers(ctx, m.qtx, ErrNotMember, callerID, target); err != nil {
 		return false, Message{}, nil, err
 	}
 	if !m.seen[target] {
@@ -661,6 +704,9 @@ func (s *Store) RemoveChatUser(ctx context.Context, chatID, target, callerID int
 		return false, Message{}, nil, err
 	}
 
+	if err := requireLiveUsers(ctx, m.qtx, ErrNotMember, callerID); err != nil {
+		return false, Message{}, nil, err
+	}
 	removed, err = removeParticipant(ctx, m.tx, m.qtx, chatID, target)
 	if err != nil {
 		return false, Message{}, nil, err
@@ -690,7 +736,7 @@ func (s *Store) RemoveChatUser(ctx context.Context, chatID, target, callerID int
 	return true, sender, perOwner, nil
 }
 
-// DeleteChat deactivates a basic chat and clears every current participant's
+// DeleteChat deactivates a basic chat and clears every live participant's
 // message copies in one transaction. The creator check and member snapshot are
 // made under the chats row lock, before the complete sorted owner-lock pass.
 // Empty membership is the tombstone state: creators cannot leave, and the chats
@@ -749,6 +795,10 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 	if err := lockOwners(ctx, tx, ownerIDs...); err != nil {
 		return ChatDeletion{}, err
 	}
+	live, err := liveDeleteOwners(ctx, qtx, ownerIDs, callerID, ErrChatAdminRequired)
+	if err != nil {
+		return ChatDeletion{}, err
+	}
 	if chat.CurrentPhotoFileID != nil {
 		if _, err := qtx.ClearChatCurrentPhoto(ctx, chatID); err != nil {
 			return ChatDeletion{}, fmt.Errorf("clear deleted chat photo: %w", err)
@@ -765,7 +815,7 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 	for i, messageCopy := range copies {
 		refs[i] = messageCopyRef{ownerID: messageCopy.OwnerID, localID: messageCopy.LocalID}
 	}
-	if err := lockPollsForDeletedMessageCopies(ctx, qtx, refs); err != nil {
+	if err := s.lockPollsForDeletedMessageCopies(ctx, qtx, refs); err != nil {
 		return ChatDeletion{}, err
 	}
 	// Lock the complete existing copy set before removeParticipant can fan out
@@ -791,6 +841,9 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 
 	deletion := ChatDeletion{OwnerPts: make(map[int64]int, len(ownerIDs)), RemovalEvents: make([]ChatRemovalEvent, 0, len(ownerIDs))}
 	for _, messageCopy := range copies {
+		if !live[messageCopy.OwnerID] {
+			continue
+		}
 		pts, changed, err := markMessageCopyDeleted(ctx, qtx, messageCopy.OwnerID, messageCopy.LocalID)
 		if err != nil {
 			return ChatDeletion{}, fmt.Errorf("delete chat message copy %d:%d: %w", messageCopy.OwnerID, messageCopy.LocalID, err)
@@ -804,15 +857,17 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 	// has no pts fields on the wire. Per-auth-key delivery and acknowledgement
 	// state lets each client replay it until getDifference confirms its state.
 	for _, ownerID := range ownerIDs {
-		event, err := qtx.InsertChatRemovalEvent(ctx, db.InsertChatRemovalEventParams{
-			OwnerID: ownerID, ChatID: chatID, Version: chat.Version,
-		})
-		if err != nil {
-			return ChatDeletion{}, fmt.Errorf("record chat removal for owner %d: %w", ownerID, err)
+		if live[ownerID] {
+			event, err := qtx.InsertChatRemovalEvent(ctx, db.InsertChatRemovalEventParams{
+				OwnerID: ownerID, ChatID: chatID, Version: chat.Version,
+			})
+			if err != nil {
+				return ChatDeletion{}, fmt.Errorf("record chat removal for owner %d: %w", ownerID, err)
+			}
+			deletion.RemovalEvents = append(deletion.RemovalEvents, ChatRemovalEvent{
+				OwnerID: ownerID, ChatID: chatID, Version: int(event.Version),
+			})
 		}
-		deletion.RemovalEvents = append(deletion.RemovalEvents, ChatRemovalEvent{
-			OwnerID: ownerID, ChatID: chatID, Version: int(event.Version),
-		})
 		if err := qtx.DeleteDialogForPeer(ctx, db.DeleteDialogForPeerParams{
 			OwnerID: ownerID, PeerType: int16(PeerTypeChat), PeerID: chatID,
 		}); err != nil {
@@ -828,34 +883,37 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 
 // SetChatTitle renames the chat and announces it in one transaction. Current
 // default rights authorize non-creators under the locked chat row.
-func (s *Store) SetChatTitle(ctx context.Context, chatID, callerID int64, title string) (chat Chat, sender Message, perOwner map[int64]int, err error) {
+func (s *Store) SetChatTitle(ctx context.Context, chatID, callerID int64, title string) (chat ChatEdit, sender Message, perOwner map[int64]int, err error) {
 	m, err := s.beginChatMutation(ctx, chatID, callerID)
 	if err != nil {
-		return Chat{}, Message{}, nil, err
+		return ChatEdit{}, Message{}, nil, err
 	}
 	defer func() { _ = m.tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
 	if !m.canChangeInfo(callerID) {
-		return Chat{}, Message{}, nil, ErrChatAdminRequired
+		return ChatEdit{}, Message{}, nil, ErrChatAdminRequired
 	}
 	if err = m.lockOwners(ctx); err != nil {
-		return Chat{}, Message{}, nil, err
+		return ChatEdit{}, Message{}, nil, err
 	}
 
+	if err := requireLiveUsers(ctx, m.qtx, ErrChatAdminRequired, m.creatorID, callerID); err != nil {
+		return ChatEdit{}, Message{}, nil, err
+	}
 	row, err := m.qtx.SetChatTitle(ctx, db.SetChatTitleParams{ID: chatID, Title: title})
 	if err != nil {
-		return Chat{}, Message{}, nil, fmt.Errorf("set title: %w", err)
+		return ChatEdit{}, Message{}, nil, fmt.Errorf("set title: %w", err)
 	}
 	sender, perOwner, _, err = fanOut(ctx, m.tx, m.qtx, s.log, FanOut{
 		ChatID: chatID, FromID: callerID, Text: title, Action: ChatActionEditTitle,
 	})
 	if err != nil {
-		return Chat{}, Message{}, nil, err
+		return ChatEdit{}, Message{}, nil, err
 	}
 	if err = m.tx.Commit(ctx); err != nil {
-		return Chat{}, Message{}, nil, fmt.Errorf("commit: %w", err)
+		return ChatEdit{}, Message{}, nil, fmt.Errorf("commit: %w", err)
 	}
-	return chatFromRow(row), sender, perOwner, nil
+	return m.edit(row), sender, perOwner, nil
 }
 
 // SetChatAbout replaces a basic chat's description. It uses the same locked
@@ -878,6 +936,10 @@ func (s *Store) SetChatAbout(ctx context.Context, chatID, callerID int64, about 
 	if current == about {
 		return false, nil, nil
 	}
+	recipients, err := liveChatOwners(ctx, m.qtx, m.members, callerID)
+	if err != nil {
+		return false, nil, err
+	}
 	if about == "" {
 		deleted, err := m.qtx.DeleteChatAbout(ctx, chatID)
 		if err != nil {
@@ -895,7 +957,7 @@ func (s *Store) SetChatAbout(ctx context.Context, chatID, callerID int64, about 
 	if err := m.tx.Commit(ctx); err != nil {
 		return false, nil, fmt.Errorf("commit chat about: %w", err)
 	}
-	return true, slices.Clone(m.members), nil
+	return true, recipients, nil
 }
 
 // SetChatDefaultBannedRights replaces a basic chat's default restriction set.
@@ -1066,6 +1128,9 @@ func (s *Store) SetChatPinnedMessage(ctx context.Context, chatID, callerID int64
 		return Chat{}, ChatPinChange{}, err
 	}
 
+	if err := requireLiveUsers(ctx, m.qtx, ErrChatAdminRequired, m.creatorID, callerID); err != nil {
+		return Chat{}, ChatPinChange{}, err
+	}
 	current, err := m.qtx.GetChatPinnedMessage(ctx, chatID)
 	if err != nil {
 		return Chat{}, ChatPinChange{}, fmt.Errorf("read chat pin: %w", err)

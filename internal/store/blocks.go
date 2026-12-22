@@ -121,6 +121,9 @@ func (s *Store) UnblockUser(ctx context.Context, blockerID, blockedID int64) (ch
 	return n > 0, nil
 }
 
+// ErrUserDeleted refuses a direct delivery involving a deleted account.
+var ErrUserDeleted = errors.New("user deleted")
+
 // withholdDirectSend decides a new 1:1 send from fromID to toID. The caller
 // holds lockOwners(fromID, toID), the lock BlockUser and UnblockUser take on
 // the same pair, and has already answered any random_id resend, so the block
@@ -129,6 +132,9 @@ func (s *Store) UnblockUser(ctx context.Context, blockerID, blockedID int64) (ch
 // is checked first so a mutual block reads the sender's own state; withhold is
 // true when the recipient blocked the sender and must receive nothing.
 func withholdDirectSend(ctx context.Context, qtx Querier, fromID, toID int64) (withhold bool, err error) {
+	if err := requireLiveUsers(ctx, qtx, ErrUserDeleted, fromID, toID); err != nil {
+		return false, err
+	}
 	if fromID == toID {
 		return false, nil
 	}

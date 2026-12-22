@@ -1,42 +1,28 @@
 # Queries intentionally unavailable in SQLite mode. This list may only shrink.
-AdvanceErasureFlushClaim	PostgreSQL UPDATE FROM
 AlbumPhotoFilesForUpload	unnest
 AllocatedFileIDCeiling	PostgreSQL function pg_sequence_last_value
 ChannelHistoryUsersForViewer	unnest
 ChannelMessageReactionListForMember	MATERIALIZED CTE
 CloudDraftsForPeers	unnest
-CommonChatsForUsers	cast to text[]
 ConsumeUploadGrants	unnest
 ContactsWithUsers	MATERIALIZED CTE
 DialogUnreadMarksForPeers	unnest
-EntitledUserIDs	unnest
-EvaluateLastSeenPrivacy	unnest
 ExistingOpenUserStickerSetReportTargets	unnest
-FileForDownload	PostgreSQL function message_custom_emoji_document_ids
-GetPublicSendCodeIPPhoneUsage	PostgreSQL boolean aggregate
-GetSendCodeIPPhoneUsage	PostgreSQL boolean aggregate
 HistoryPageAround	MATERIALIZED CTE
-InsertLastSeenPrivacyAllowedUsers	unnest
-InsertLastSeenPrivacyDisallowedUsers	unnest
 LiveProfilePhotosForDeletion	cast to bigint[]
 MarkPhotoFileStored	cast to text[]
 MessageReactionListForOwner	MATERIALIZED CTE
-PollIDsForMessageCopies	unnest
 PollVotersPage	PostgreSQL string aggregate
 ProfilePhotosByOwner	MATERIALIZED CTE
 RemoveProfilePhotoStateEntries	cast to bigint[]
-SavedGIFs	cast to text[]
 SearchResultsCalendarCount	cast to text[]
 SearchResultsCalendarPage	cast to text[]
 SearchResultsCalendarPeriods	cast to text[]
 SetChannelAvailableReactions	cast to text[]
 SetChatAvailableReactions	cast to text[]
-SetCodeByHashAndPhone	PostgreSQL regex operator
 SetInstalledStickerSetPositions	unnest
 StickerFilesForOwner	unnest
 StickerFilesForUserSet	unnest
-UnbindAuthKeyForLogout	MATERIALIZED CTE
-UnbindOtherAuthKeysForOwner	MATERIALIZED CTE
 UpsertUploadPart	PostgreSQL data-modifying CTE
 UserCreatedStickerSetsBySearchCandidates	unnest
 UserStickerSetOccupiedShortNames	cast to text[]

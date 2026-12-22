@@ -118,7 +118,7 @@ func (h *handlers) setChatHistoryTTLAfterReply(
 		skipSender = r.UserID
 	}
 	h.notifyOwners(r.Ctx, perOwner, skipSender)
-	updates, err := h.chatUpdate(r.Ctx, r.UserID, chat, sender, perOwner, nil)
+	updates, err := h.chatUpdate(r.Ctx, r.UserID, chat, sender, perOwner)
 	if err != nil {
 		if c != nil {
 			h.clearSenderAndNotify(attempt, r)

@@ -195,7 +195,7 @@ func (h *handlers) handleSendMultiMediaAfterReplyOnConn(c *mtproto.Conn, r *mtpr
 			return nil, nil, nil, errRandomIDDuplicate
 		case errors.Is(err, store.ErrMediaInvalid), errors.Is(err, store.ErrFileMissing):
 			return nil, nil, nil, errMediaInvalid
-		case errors.Is(err, store.ErrNotMember):
+		case errors.Is(err, store.ErrNotMember), errors.Is(err, store.ErrUserDeleted):
 			return nil, nil, nil, errPeerIDInvalid
 		case errors.Is(err, store.ErrChatWriteForbidden):
 			return nil, nil, nil, errChatWriteForbidden
