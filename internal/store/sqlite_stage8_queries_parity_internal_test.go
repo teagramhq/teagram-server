@@ -45,6 +45,7 @@ type stage8FileSnapshot struct {
 	Width         *int32
 	Height        *int32
 	ContentSHA256 []byte
+	DateMicros    int64
 }
 
 type stage8ProfilePhotoSnapshot struct {
@@ -66,6 +67,7 @@ type stage8ProfilePhotoSnapshot struct {
 	MSize            *int32
 	Stripped         []byte
 	Total            int64
+	DateMicros       int64
 }
 
 type stage8StickerFileSnapshot struct {
@@ -80,6 +82,7 @@ type stage8StickerFileSnapshot struct {
 	MediaKind     string
 	Width         *int32
 	Height        *int32
+	DateMicros    int64
 }
 
 type stage8SearchSetSnapshot struct {
@@ -276,6 +279,15 @@ func insertStage8File(t *testing.T, ctx context.Context, s *Store, ownerID, acce
 	if err != nil {
 		t.Fatalf("insert file %q: %v", name, err)
 	}
+	// Each database stamps its own clock, so pin a date the snapshots can compare.
+	date := time.UnixMicro(1700000000123456 + accessHash)
+	query, args := `UPDATE files SET date = $1 WHERE id = $2`, []any{date, file.ID}
+	if s.isSQLite() {
+		query, args = `UPDATE files SET date = ?1 WHERE id = ?2`, []any{date.UnixMicro(), file.ID}
+	}
+	if _, err := s.pool.Exec(ctx, query, args...); err != nil {
+		t.Fatalf("set date of file %q: %v", name, err)
+	}
 	return file
 }
 
@@ -312,6 +324,7 @@ func stage8FileSnapshots(files []db.File) []stage8FileSnapshot {
 		result = append(result, stage8FileSnapshot{
 			ID: file.ID, UploaderID: file.UploaderID, AccessHash: file.AccessHash, Size: file.Size,
 			MimeType: file.MimeType, FileName: file.FileName, Stored: file.Stored,
+			DateMicros:    file.Date.Time.UnixMicro(),
 			SubtypeRights: slices.Clone(file.SubtypeRights), MediaKind: file.MediaKind,
 			Width: file.Width, Height: file.Height, ContentSHA256: slices.Clone(file.ContentSha256),
 		})
@@ -325,6 +338,7 @@ func stage8StickerFileSnapshots(files []db.StickerFilesForOwnerRow) []stage8Stic
 		result = append(result, stage8StickerFileSnapshot{
 			ID: file.ID, UploaderID: file.UploaderID, AccessHash: file.AccessHash, Size: file.Size,
 			MimeType: file.MimeType, FileName: file.FileName, Stored: file.Stored,
+			DateMicros:    file.Date.Time.UnixMicro(),
 			SubtypeRights: slices.Clone(file.SubtypeRights), MediaKind: file.MediaKind,
 			Width: file.Width, Height: file.Height,
 		})
@@ -356,6 +370,7 @@ func stage8ProfilePhotoSnapshots(rows []db.ProfilePhotosByOwnerRow) []stage8Prof
 		result = append(result, stage8ProfilePhotoSnapshot{
 			HasPhoto: row.HasPhoto, ID: row.ID, UploaderID: row.UploaderID, AccessHash: row.AccessHash,
 			Size: row.Size, MimeType: row.MimeType, FileName: row.FileName, Stored: row.Stored,
+			DateMicros:    row.Date.Time.UnixMicro(),
 			SubtypeRights: slices.Clone(row.SubtypeRights), MediaKind: row.MediaKind,
 			Width: row.Width, Height: row.Height, DerivativeFileID: row.DerivativeFileID,
 			MWidth: row.MWidth, MHeight: row.MHeight, MSize: row.MSize,
@@ -594,20 +609,41 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 	})
 
 	t.Run("ProfilePhotosByOwner", func(t *testing.T) {
-		arg := db.ProfilePhotosByOwnerParams{OwnerID: f.owner.ID, ViewerID: f.viewer.ID, PageLimit: 10}
-		postgresRows, err := postgres.q.ProfilePhotosByOwner(ctx, arg)
-		if err != nil {
-			t.Fatalf("read Postgres profile photo page: %v", err)
-		}
-		sqliteRows, err := sqliteStore.q.ProfilePhotosByOwner(ctx, arg)
-		if err != nil {
-			t.Fatalf("read SQLite profile photo page: %v", err)
-		}
-		if !reflect.DeepEqual(stage8ProfilePhotoSnapshots(postgresRows), stage8ProfilePhotoSnapshots(sqliteRows)) {
-			t.Fatalf("profile photo pages differ: Postgres %+v, SQLite %+v", stage8ProfilePhotoSnapshots(postgresRows), stage8ProfilePhotoSnapshots(sqliteRows))
-		}
-		if len(postgresRows) != 2 || postgresRows[0].Total != 2 {
-			t.Fatalf("profile photo page has %d rows and total %d, want two rows and total two", len(postgresRows), postgresRows[0].Total)
+		for _, page := range []struct {
+			name          string
+			offset, maxID int64
+			want          []int64
+		}{
+			{name: "first page", want: []int64{f.currentPhoto.ID, f.oldPhoto.ID}},
+			{name: "exact photo", offset: -1, maxID: f.currentPhoto.ID, want: []int64{f.currentPhoto.ID}},
+			{name: "offset", offset: 1, want: []int64{f.oldPhoto.ID}},
+		} {
+			t.Run(page.name, func(t *testing.T) {
+				arg := db.ProfilePhotosByOwnerParams{
+					OwnerID: f.owner.ID, ViewerID: f.viewer.ID, PageOffset: page.offset, MaxID: page.maxID, PageLimit: 10,
+				}
+				postgresRows, err := postgres.q.ProfilePhotosByOwner(ctx, arg)
+				if err != nil {
+					t.Fatalf("read Postgres profile photo page: %v", err)
+				}
+				sqliteRows, err := sqliteStore.q.ProfilePhotosByOwner(ctx, arg)
+				if err != nil {
+					t.Fatalf("read SQLite profile photo page: %v", err)
+				}
+				if !reflect.DeepEqual(stage8ProfilePhotoSnapshots(postgresRows), stage8ProfilePhotoSnapshots(sqliteRows)) {
+					t.Fatalf("profile photo pages differ: Postgres %+v, SQLite %+v", stage8ProfilePhotoSnapshots(postgresRows), stage8ProfilePhotoSnapshots(sqliteRows))
+				}
+				var got []int64
+				for _, row := range postgresRows {
+					got = append(got, row.ID)
+					if row.Total != 2 {
+						t.Fatalf("profile photo total = %d, want 2", row.Total)
+					}
+				}
+				if !slices.Equal(got, page.want) {
+					t.Fatalf("profile photo page = %v, want %v", got, page.want)
+				}
+			})
 		}
 	})
 
@@ -744,7 +780,7 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 			}
 			converted := make([]db.StickerFilesForOwnerRow, len(rows))
 			for i, row := range rows {
-				converted[i] = db.StickerFilesForOwnerRow{ID: row.ID, UploaderID: row.UploaderID, AccessHash: row.AccessHash, Size: row.Size, MimeType: row.MimeType, FileName: row.FileName, Stored: row.Stored, SubtypeRights: row.SubtypeRights, MediaKind: row.MediaKind, Width: row.Width, Height: row.Height}
+				converted[i] = db.StickerFilesForOwnerRow(row)
 			}
 			return stage8StickerFileSnapshots(converted)
 		}
