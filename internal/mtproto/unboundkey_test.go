@@ -134,13 +134,14 @@ func TestUnboundKeyCapReleasesASignedInConnectionForGood(t *testing.T) {
 	sendFrame(t, ctx, conn, keys.key, session, int64(2)<<32)
 	wantRequests(t, seen, 1)
 
-	// The key is unbound again. A's next frame is an ordering barrier: the
-	// server cannot dispatch it until frame 2's post-dispatch charge has
-	// released A's slot. Handler entry for frame 2 alone does not prove that
-	// transition finished.
-	keys.bind(0)
+	// A's next frame is an ordering barrier: the server cannot dispatch it until
+	// frame 2's post-dispatch charge has released A's slot. Handler entry for
+	// frame 2 alone does not prove that transition finished.
 	sendFrame(t, ctx, conn, keys.key, session, int64(3)<<32)
 	wantRequests(t, seen, 1)
+
+	// The key is unbound again.
+	keys.bind(0)
 
 	// Another connection takes the freed slot — so the key is at its cap once
 	// more, with the signed-in connection outside it. This is one admission
@@ -151,6 +152,9 @@ func TestUnboundKeyCapReleasesASignedInConnectionForGood(t *testing.T) {
 		t.Fatal("the slot a signed-in connection released was never given back")
 	}
 
+	// A has been idle since frame 3. A frame sent while it was still serving
+	// that one would count as queued behind a request whose key lost its user,
+	// and close A for a reason other than the cap.
 	sendFrame(t, ctx, conn, keys.key, session, int64(4)<<32)
 	wantRequests(t, seen, 1)
 	if closedByServer(t, signedIn, time.Second) {
