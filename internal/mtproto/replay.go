@@ -110,9 +110,10 @@ const (
 // within the msg_id acceptance window instead of executing it twice. It is
 // guarded by writeMu.
 //
-// A key or session change clears it; an owner change deliberately does not. A
-// self-revocation unbinds the key between a request and its resend, and every
-// stored result was already sent to this same key and session.
+// A key or session change clears it; an owner change deliberately does not, so
+// that a resend never runs again. A self-revocation unbinds the key between a
+// request and its resend. Whether a stored result may still be sent is for
+// rpcReplayResult.answers to decide.
 type rpcReplayCache struct {
 	authKey int64
 	session int64
@@ -153,6 +154,18 @@ type rpcReplayResult struct {
 	wire        []byte
 	message     bin.Encoder
 	legacyLayer bool
+	// userID is the user the result was produced for, 0 when nobody was signed
+	// in. removedUser marks the answer to the request that took that user off
+	// the key.
+	userID      int64
+	removedUser bool
+}
+
+// answers reports whether the result may be sent again to a request from
+// userID. A key with nobody signed in gets another user's result only for the
+// request that removed that user.
+func (r *rpcReplayResult) answers(userID int64) bool {
+	return r.userID == 0 || r.userID == userID || (userID == 0 && r.removedUser)
 }
 
 func (r *rpcReplayCache) reset(authKey, session int64) {
@@ -210,16 +223,16 @@ func (r *rpcReplayCache) awaiting(authKey, session, msgID int64) bool {
 
 // record stores the encoded rpc_result sent for msgID. A result over the
 // per-entry cap stays unrecorded, leaving the request answered without a body.
-func (r *rpcReplayCache) record(authKey, session, msgID int64, result []byte, message bin.Encoder, legacyLayer bool) {
-	if !r.awaiting(authKey, session, msgID) || len(result) > rpcReplayMaxEntryBytes {
+func (r *rpcReplayCache) record(authKey, session, msgID int64, result rpcReplayResult) {
+	if !r.awaiting(authKey, session, msgID) || len(result.wire) > rpcReplayMaxEntryBytes {
 		return
 	}
-	if len(result) == 0 {
+	if len(result.wire) == 0 {
 		return
 	}
-	r.results[msgID] = &rpcReplayResult{wire: result, message: message, legacyLayer: legacyLayer}
-	r.bytes += len(result)
-	if message != nil {
+	r.results[msgID] = &result
+	r.bytes += len(result.wire)
+	if result.message != nil {
 		r.sourceOrder = append(r.sourceOrder, msgID)
 		r.evictSources()
 	}
@@ -350,8 +363,9 @@ func requestCipherKeyID(req *Request) int64 {
 
 // admitContentRPC reports whether req, a content request, should be executed.
 // A duplicate of an answered request is answered again with the stored
-// rpc_result under a fresh server msg_id; a duplicate of a running request, or
-// of one whose result was too large to keep, is dropped. An evicted request is
+// rpc_result under a fresh server msg_id; a duplicate of a running request, of
+// one whose result was too large to keep, or of one answered for another user,
+// is dropped. An evicted request is
 // dropped while its msg_id remains acceptable, while an unseen request below
 // the low-water mark gets bad_msg_notification 16 so the client can correct it.
 // New requests are rate-limited when the per-connection tombstone budget is full.
@@ -381,6 +395,11 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		c.writeMu.Unlock()
 		return false, nil
 	case rpcReplayAnswer:
+		if !result.answers(req.UserID) {
+			c.writeMu.Unlock()
+			c.log.Info("skipped resend of a result produced for another user")
+			return false, nil
+		}
 		c.answeredLocked(req.MsgID)
 		// sendLocked encrypts in place, so the stored result is copied. A
 		// connection may have declared another layer since the original

@@ -266,6 +266,9 @@ type Conn struct {
 	// that took the key's user away: a self-revocation or a staged password
 	// login. Other RPC results cannot move this boundary.
 	lastUserRemovedResultAt atomic.Int64
+	// frameSignedInUser is the user a login in the current frame signed in, 0
+	// if none did. Concurrent RPCs read it while the serve loop writes it.
+	frameSignedInUser atomic.Int64
 
 	// pendingAcks holds the client content messages still owed an
 	// acknowledgement, with their RPC constructor for failure diagnostics, and
@@ -2016,6 +2019,7 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			if wire.Len() <= rpcReplayMaxEntryBytes && c.rpcReplay.awaiting(authKeyID, req.SessionID, req.MsgID) {
 				replay = slices.Clone(wire.Buf)
 			}
+			var removedUser bool
 			sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &wire, func(writtenAt time.Time) {
 				if req.rpcResult == "" {
 					req.rpcResult = RPCResultSuccess
@@ -2023,8 +2027,9 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				// The peer reader can receive the next frame while deadline cleanup
 				// or lease acquisition is still running. Use the write instant as
 				// the boundary before entering them.
-				if req.rpcResult == RPCResultPasswordRequired ||
-					(req.rpcResult == RPCResultSuccess && requestIsSelfRevocation(req)) {
+				removedUser = req.rpcResult == RPCResultPasswordRequired ||
+					(req.rpcResult == RPCResultSuccess && requestIsSelfRevocation(req))
+				if removedUser {
 					c.lastUserRemovedResultAt.CompareAndSwap(0, writtenAt.UnixNano())
 				}
 			})
@@ -2035,7 +2040,19 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			if req.rpcResult == "" {
 				req.rpcResult = RPCResultSuccess
 			}
-			c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, replay, source, layercompat.NeedsLegacyConstructors(layer, known))
+			// A login runs with nobody signed in and answers for the user it
+			// signs in.
+			answeredUser := req.UserID
+			if answeredUser == 0 {
+				answeredUser = c.frameSignedInUser.Load()
+			}
+			c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, rpcReplayResult{
+				wire:        replay,
+				message:     source,
+				legacyLayer: layercompat.NeedsLegacyConstructors(layer, known),
+				userID:      answeredUser,
+				removedUser: removedUser,
+			})
 			c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)
 			if onSuccess != nil {
 				onSuccess()

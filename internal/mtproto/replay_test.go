@@ -128,7 +128,7 @@ func TestResentRequestIsAnsweredFromFirstExecution(t *testing.T) {
 	h := &countingHandler{reply: revokingReply}
 
 	const msgID = 1 << 32
-	request := &tg.AccountResetAuthorizationRequest{Hash: 1}
+	request := &tg.AccountResetAuthorizationRequest{Hash: mtproto.AuthKeyIDInt64(key.ID)}
 	srv := mtproto.New(exchange.PrivateKey{}, 2, keys, h, nil)
 	conn := &recordingFrameConn{
 		frames: [][]byte{
@@ -154,6 +154,95 @@ func TestResentRequestIsAnsweredFromFirstExecution(t *testing.T) {
 		if string(res) != string(want) {
 			t.Fatalf("result %d = %x, want boolTrue %x", i, res, want)
 		}
+	}
+}
+
+// TestResentRequestIsNotAnsweredToAnotherUser covers one key and session moving
+// from one user to another. A stored result goes back only to the user it was
+// produced for, or, on a key with nobody signed in, to a resend of the request
+// that removed that user.
+func TestResentRequestIsNotAnsweredToAnotherUser(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	const msgID = 1 << 32
+
+	for _, tt := range []struct {
+		name    string
+		request bin.Encoder
+		// users is the key's user at the original and at each resend.
+		users []int64
+		// signsIn is the user the original execution signs in, if any.
+		signsIn int64
+		// answers counts the original and the resends that get its result.
+		answers int
+	}{
+		{
+			name:    "ordinary request",
+			request: &tg.HelpGetConfigRequest{},
+			users:   []int64{7, 0, 9},
+			answers: 1,
+		},
+		{
+			name:    "self-revocation",
+			request: &tg.AccountResetAuthorizationRequest{Hash: mtproto.AuthKeyIDInt64(key.ID)},
+			users:   []int64{7, 0, 9},
+			answers: 2,
+		},
+		{
+			name:    "sign-in",
+			request: &tg.HelpGetConfigRequest{},
+			users:   []int64{0, 7, 0, 9},
+			signsIn: 7,
+			answers: 2,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var served int
+			keys := &bindingKeyStore{key: key, users: tt.users, frame: &served}
+			h := &countingHandler{reply: func(c *mtproto.Conn, req *mtproto.Request, _ int) error {
+				if tt.signsIn != 0 {
+					c.RecordAuthorizationBinding(tt.signsIn)
+				}
+				return c.SendResult(req, &tg.BoolTrue{})
+			}}
+			conn := &recordingFrameConn{before: func(n int) { served = n }}
+			for range tt.users {
+				conn.frames = append(conn.frames, clientFrame(t, key, 42, msgID, tt.request))
+			}
+			srv := mtproto.New(exchange.PrivateKey{}, 2, keys, h, nil)
+			if err := srv.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
+				t.Fatalf("ServeConn = %v, want io.EOF once the script is exhausted", err)
+			}
+			if got := h.calls[msgID]; got != 1 {
+				t.Fatalf("handler ran %d times for one msg_id, want 1", got)
+			}
+			if got := len(resultsFor(conn.replies(t, key), msgID)); got != tt.answers {
+				t.Fatalf("got %d results for the msg_id, want %d", got, tt.answers)
+			}
+		})
+	}
+}
+
+// TestSignInDoesNotClaimLaterFrames covers a request served on an unbound key
+// after a sign-in: its answer belongs to nobody, so its resend is answered.
+func TestSignInDoesNotClaimLaterFrames(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	const signInID, laterID = 1 << 32, 1<<32 + 4
+	h := &countingHandler{reply: func(c *mtproto.Conn, req *mtproto.Request, _ int) error {
+		if req.MsgID == signInID {
+			c.RecordAuthorizationBinding(7)
+		}
+		return c.SendResult(req, &tg.BoolTrue{})
+	}}
+	bodies := serveReplayFrames(t, &bindingKeyStore{key: key, users: []int64{0}}, h, key,
+		clientFrame(t, key, 42, signInID, &tg.HelpGetConfigRequest{}),
+		clientFrame(t, key, 42, laterID, &tg.HelpGetConfigRequest{}),
+		clientFrame(t, key, 42, laterID, &tg.HelpGetConfigRequest{}),
+	)
+	if got := len(resultsFor(bodies, laterID)); got != 2 {
+		t.Fatalf("got %d results for the later request, want 2", got)
 	}
 }
 

@@ -43,7 +43,7 @@ func TestRPCReplayTombstonesAreBoundedAndReleased(t *testing.T) {
 	pending := append([]int64(nil), cache.order...)
 	wire := make([]byte, rpcReplayMaxEntryBytes)
 	for _, msgID := range pending {
-		cache.record(authKey, session, msgID, wire, nil, false)
+		cache.record(authKey, session, msgID, rpcReplayResult{wire: wire})
 	}
 	if got := len(cache.recentlyEvictedIDs) - cache.recentlyEvictedHead; got > rpcReplayMaxEvictedIDs {
 		t.Fatalf("recently evicted IDs after pending results = %d, exceed hard cap %d", got, rpcReplayMaxEvictedIDs)
