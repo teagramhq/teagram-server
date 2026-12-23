@@ -17,6 +17,8 @@ import (
 	"github.com/gotd/td/transport"
 
 	"github.com/teagramhq/teagram-server/internal/mtproto"
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 type typingLayerTestKeys struct {
@@ -80,7 +82,26 @@ var _ transport.Conn = (*typingLayerTestTransport)(nil)
 func TestDeliverTypingPassesPendingLayerDeclarationAfterSessionCreated(t *testing.T) {
 	t.Parallel()
 
-	const userID = int64(7)
+	ctx := context.Background()
+	s, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+	typist, err := s.CreateUser(ctx, "+15557000001")
+	if err != nil {
+		t.Fatalf("create typist: %v", err)
+	}
+	recipient, err := s.CreateUser(ctx, "+15557000002")
+	if err != nil {
+		t.Fatalf("create recipient: %v", err)
+	}
+	userID := recipient.ID
+
 	var rawKey crypto.Key
 	for i := range rawKey {
 		rawKey[i] = byte(i + 1)
@@ -109,7 +130,7 @@ func TestDeliverTypingPassesPendingLayerDeclarationAfterSessionCreated(t *testin
 	server := mtproto.New(exchange.PrivateKey{}, 2, typingLayerTestKeys{key: key, userID: userID}, handler, nil)
 	const writeTimeout = 250 * time.Millisecond
 	server.SetWriteTimeout(writeTimeout)
-	updater := NewUpdater(nil, 2, server.Registry(), nil, nil)
+	updater := NewUpdater(s, 2, server.Registry(), nil, nil)
 
 	serveCtx, cancelServe := context.WithCancel(context.Background())
 	served := make(chan error, 1)
@@ -146,17 +167,19 @@ func TestDeliverTypingPassesPendingLayerDeclarationAfterSessionCreated(t *testin
 		t.Fatalf("first server frame is not new_session_created: %v", err)
 	}
 
-	typingCtx, cancelTyping := context.WithTimeout(context.Background(), writeTimeout)
+	// The first RPC stays blocked throughout, so a push held behind it cannot
+	// pass however long this deadline is; it also covers the recipient lookup.
+	typingCtx, cancelTyping := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelTyping()
 	typingDone := make(chan struct{})
 	go func() {
-		updater.DeliverTyping(typingCtx, userID, 42)
+		updater.DeliverTyping(typingCtx, userID, typist.ID)
 		close(typingDone)
 	}()
 
 	select {
 	case <-typingDone:
-	case <-time.After(2 * writeTimeout):
+	case <-time.After(10 * time.Second):
 		t.Fatal("DeliverTyping did not finish")
 	}
 	var updateFrame []byte
