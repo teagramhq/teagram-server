@@ -66,7 +66,6 @@ func (g *stickerSetReadGate) readCount() int {
 
 func openStickerSetReadGateStore(t *testing.T, blobs *stickerSetReadGate, dsns ...string) *store.Store {
 	t.Helper()
-	pgtest.SkipSQLite(t, "uses SQLite PENDING query StickerFilesForOwner and PostgreSQL sticker-set fixtures")
 	var dsn string
 	if len(dsns) > 0 {
 		dsn = dsns[0]
@@ -115,6 +114,7 @@ func createOneFileStickerSet(ctx context.Context, s *store.Store, owner store.Us
 }
 
 func TestCreateUserStickerSetStoresFingerprintFromBlob(t *testing.T) {
+	pgtest.SkipSQLite(t, "reads fixtures through the PostgreSQL pool")
 	t.Parallel()
 	ctx := context.Background()
 	blobs := &stickerSetReadGate{Store: testBlobs(t)}
@@ -154,6 +154,7 @@ func TestCreateUserStickerSetStoresFingerprintFromBlob(t *testing.T) {
 }
 
 func TestStickerSetTakedownInvalidDocumentRetainsHashAndBlocksReupload(t *testing.T) {
+	pgtest.SkipSQLite(t, "reads fixtures through the PostgreSQL pool")
 	t.Parallel()
 	ctx := context.Background()
 	blobs := &stickerSetReadGate{Store: testBlobs(t)}
@@ -384,6 +385,7 @@ func TestStickerSetTakedownDoesNotHoldInterlockDuringBlobRead(t *testing.T) {
 }
 
 func TestStickerSetTakedownRevalidatesAfterBlobRead(t *testing.T) {
+	pgtest.SkipSQLite(t, "reads fixtures through the PostgreSQL pool")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -471,6 +473,7 @@ func TestStickerSetTakedownRevalidatesAfterBlobRead(t *testing.T) {
 }
 
 func TestStickerSetCreatesShareInterlockWhileTakedownWaitsAndBlocksLaterDuplicate(t *testing.T) {
+	pgtest.SkipSQLite(t, "reads fixtures through the PostgreSQL pool")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()

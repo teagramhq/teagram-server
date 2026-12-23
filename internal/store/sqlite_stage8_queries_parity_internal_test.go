@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -851,7 +852,102 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 		}
 	})
 
-	// Runs last: it tombstones a fixture user in both databases.
+	t.Run("BlockedViewerPhotos", func(t *testing.T) {
+		block := func(s *Store, blockerID, blockedID int64) {
+			if _, err := s.BlockUser(ctx, blockerID, blockedID); err != nil {
+				t.Fatalf("block %d -> %d: %v", blockerID, blockedID, err)
+			}
+		}
+		for dialect, s := range map[string]*Store{"Postgres": postgres, "SQLite": sqliteStore} {
+			read := func() (contactPhoto *int64, photos []db.ProfilePhotosByOwnerRow) {
+				rows, err := s.q.ContactsWithUsers(ctx, f.owner.ID)
+				if err != nil {
+					t.Fatalf("read %s contacts with users: %v", dialect, err)
+				}
+				i := slices.IndexFunc(rows, func(row db.ContactsWithUsersRow) bool { return row.ContactID == f.other.ID })
+				if i < 0 {
+					t.Fatalf("%s contacts omitted user %d: %+v", dialect, f.other.ID, rows)
+				}
+				photos, err = s.q.ProfilePhotosByOwner(ctx, db.ProfilePhotosByOwnerParams{
+					OwnerID: f.other.ID, ViewerID: f.owner.ID, PageLimit: 10,
+				})
+				if err != nil {
+					t.Fatalf("read %s profile photos: %v", dialect, err)
+				}
+				return rows[i].PhotoFileID, photos
+			}
+
+			// The viewer blocking a contact does not hide that contact's photos.
+			block(s, f.owner.ID, f.other.ID)
+			contactPhoto, photos := read()
+			if contactPhoto == nil || *contactPhoto != f.otherPhoto.ID || len(photos) != 1 || photos[0].ID != f.otherPhoto.ID {
+				t.Fatalf("%s photos after the viewer's block = %v, %+v, want photo %d", dialect, contactPhoto, photos, f.otherPhoto.ID)
+			}
+
+			block(s, f.other.ID, f.owner.ID)
+			contactPhoto, photos = read()
+			if contactPhoto != nil || len(photos) != 1 || photos[0].HasPhoto || photos[0].ID != 0 || photos[0].Total != 0 {
+				t.Fatalf("%s photos after the owner's block = %v, %+v, want no photo identity or count", dialect, contactPhoto, photos)
+			}
+		}
+	})
+
+	t.Run("DeleteProfilePhotos", func(t *testing.T) {
+		for dialect, s := range map[string]*Store{"Postgres": postgres, "SQLite": sqliteStore} {
+			// A loaded runner can exceed the production lock wait; busy means nothing was written.
+			var deleted []int64
+			var err error
+			for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				deleted, err = s.DeleteProfilePhotos(ctx, f.other.ID, []int64{f.oldPhoto.ID, f.otherPhoto.ID})
+				if !errors.Is(err, ErrProfilePhotoBusy) || time.Now().After(deadline) {
+					break
+				}
+			}
+			if err != nil || !slices.Equal(deleted, []int64{f.otherPhoto.ID}) {
+				t.Fatalf("%s deleted photos = %v, err=%v, want only own photo %d", dialect, deleted, err, f.otherPhoto.ID)
+			}
+			var state db.ProfilePhotoState
+			stage8WriteQuery(t, ctx, s, func(q Querier) error {
+				var err error
+				state, err = q.LockProfilePhotoState(ctx, f.other.ID)
+				return err
+			})
+			if state.CurrentFileID != nil {
+				t.Fatalf("%s current photo after deletion = %d, want none", dialect, *state.CurrentFileID)
+			}
+			kept, err := s.q.LiveProfilePhotosForDeletion(ctx, db.LiveProfilePhotosForDeletionParams{
+				UserID: f.owner.ID, FileIds: []int64{f.oldPhoto.ID, f.currentPhoto.ID},
+			})
+			if err != nil || !slices.Equal(kept, []int64{f.oldPhoto.ID, f.currentPhoto.ID}) {
+				t.Fatalf("%s other owner's gallery = %v, err=%v, want both photos", dialect, kept, err)
+			}
+		}
+	})
+
+	t.Run("StickerFilesRefuseForeignFiles", func(t *testing.T) {
+		for dialect, s := range map[string]*Store{"Postgres": postgres, "SQLite": sqliteStore} {
+			for name, ref := range map[string]struct{ uploaderID, accessHash int64 }{
+				"another account": {f.viewer.ID, f.freeDocument.AccessHash},
+				"wrong hash":      {f.owner.ID, f.freeDocument.AccessHash + 1},
+			} {
+				ids, hashes := []int64{f.freeDocument.ID}, []int64{ref.accessHash}
+				owned, err := s.q.StickerFilesForOwner(ctx, db.StickerFilesForOwnerParams{
+					FileIds: ids, UploaderID: ref.uploaderID, AccessHashes: hashes,
+				})
+				if err != nil || len(owned) != 0 {
+					t.Fatalf("%s sticker files for owner with %s = %+v, err=%v, want none", dialect, name, owned, err)
+				}
+				forSet, err := s.q.StickerFilesForUserSet(ctx, db.StickerFilesForUserSetParams{
+					FileIds: ids, UploaderID: ref.uploaderID, AccessHashes: hashes, SetID: f.cats.ID,
+				})
+				if err != nil || len(forSet) != 0 {
+					t.Fatalf("%s sticker files for set with %s = %+v, err=%v, want none", dialect, name, forSet, err)
+				}
+			}
+		}
+	})
+
+	// Runs last: it tombstones fixture users in both databases.
 	t.Run("DeletedUsers", func(t *testing.T) {
 		if _, err := postgres.pool.Exec(ctx, "UPDATE users SET deleted_at = to_timestamp(1700000000) WHERE id = $1", f.viewer.ID); err != nil {
 			t.Fatalf("tombstone Postgres viewer: %v", err)
@@ -889,6 +985,23 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 		want := map[int64]int64{f.viewer.ID: 1700000000}
 		if p, s := read(postgres), read(sqliteStore); !reflect.DeepEqual(p, want) || !reflect.DeepEqual(s, want) {
 			t.Fatalf("deleted contacts: Postgres %v, SQLite %v, want %v", p, s, want)
+		}
+
+		if _, err := postgres.pool.Exec(ctx, "UPDATE users SET deleted_at = to_timestamp(1700000000) WHERE id = $1", f.owner.ID); err != nil {
+			t.Fatalf("tombstone Postgres owner: %v", err)
+		}
+		if _, err := sqliteStore.pool.Exec(ctx, "UPDATE users SET deleted_at = 1700000000000000 WHERE id = ?1", f.owner.ID); err != nil {
+			t.Fatalf("tombstone SQLite owner: %v", err)
+		}
+		photos := func(s *Store) []stage8ProfilePhotoSnapshot {
+			rows, err := s.q.ProfilePhotosByOwner(ctx, db.ProfilePhotosByOwnerParams{OwnerID: f.owner.ID, ViewerID: f.viewer.ID, PageLimit: 10})
+			if err != nil {
+				t.Fatalf("read deleted owner's photos: %v", err)
+			}
+			return stage8ProfilePhotoSnapshots(rows)
+		}
+		if p, s := photos(postgres), photos(sqliteStore); !reflect.DeepEqual(p, s) {
+			t.Fatalf("deleted owner's photos differ: Postgres %+v, SQLite %+v", p, s)
 		}
 	})
 }
