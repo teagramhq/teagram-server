@@ -441,6 +441,10 @@ func TestErasedAccountCannotRestoreState(t *testing.T) {
 	if err := s.UpdateUserAbout(ctx, b.ID, "back"); err == nil {
 		t.Error("about written to an erased account")
 	}
+	// The row itself: reads through the store blank a tombstone's name.
+	if n := countRows(t, s, "users WHERE id = $1 AND first_name = '' AND last_name = '' AND about = ''", b.ID); n != 1 {
+		t.Error("erased account's name or about is not empty")
+	}
 	if err := s.UpdateUsername(ctx, b.ID, "backagain"); !errors.Is(err, store.ErrUserDeleted) {
 		t.Errorf("username claim: %v", err)
 	}
