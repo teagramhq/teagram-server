@@ -383,7 +383,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		handler = s.handler
 	}
 	if c.onFrameAdmitted != nil {
-		c.onFrameAdmitted(requestBindsAuthorizationAtMessage(req.Buf, c.AuthKeyID(), req.MsgID, 0,
+		c.onFrameAdmitted(req, requestBindsAuthorizationAtMessage(req.Buf, c.AuthKeyID(), req.MsgID, 0,
 			handlerAllowsInvokeWithReCaptcha(handler), c.signUpClosed, req.KeyKind, s.oldestExecutableMsgTime()))
 	}
 	if scheduled, err := s.dispatchConcurrentRPC(c, req, handler); scheduled {

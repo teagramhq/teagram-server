@@ -244,21 +244,33 @@ func TestNestedOrdinaryRequestDoesNotHoldReadAheadAck(t *testing.T) {
 	})
 }
 
-// The ACK dispatch writes for a slow request binds the queued copies of that
-// request as an early receipt would: none may run once the identity has moved.
+// The ACK or the answer dispatch writes for a request binds the queued copies
+// of it as an early receipt would: none may run once the identity has moved.
 // A session switch between the two empties the replay cache, so only the
-// receipt stands between the copy and a second execution.
-func TestDispatchAckBindsQueuedCopyAcrossReassignment(t *testing.T) {
+// receipt stands between the copy and a second execution. That holds for a
+// frame the reader never classified, such as the first on a socket or the
+// first of another session.
+func TestDispatchReceiptBindsQueuedCopyAcrossReassignment(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name                           string
 		readAhead, container, switched bool
+		// newSession puts the request first in a session of its own.
+		newSession bool
+		// answered answers the request before its ACK is due and reassigns the
+		// key while the frame between it and its copy runs.
+		answered bool
 	}{
 		{name: "first frame"},
+		{name: "first frame behind session switch", switched: true},
+		{name: "first frame container behind session switch", container: true, switched: true},
+		{name: "first frame answered before its ACK", switched: true, answered: true},
+		{name: "first frame of a new session", newSession: true, switched: true},
 		{name: "read ahead", readAhead: true},
 		{name: "read ahead container", readAhead: true, container: true},
 		{name: "read ahead behind session switch", readAhead: true, switched: true},
 		{name: "read ahead container behind session switch", readAhead: true, container: true, switched: true},
+		{name: "read ahead answered before its ACK", readAhead: true, switched: true, answered: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -267,6 +279,10 @@ func TestDispatchAckBindsQueuedCopyAcrossReassignment(t *testing.T) {
 				store := &logoutReadAheadAckStore{key: key}
 				store.user.Store(7)
 				const leadID, msgID, switchID = 1 << 32, 3 << 32, 4 << 32
+				session, other := int64(42), int64(43)
+				if test.newSession {
+					session, other = other, session
+				}
 				executedID := int64(msgID)
 				var body bin.Encoder = &tg.HelpGetConfigRequest{}
 				if test.container {
@@ -274,17 +290,17 @@ func TestDispatchAckBindsQueuedCopyAcrossReassignment(t *testing.T) {
 					inner := encodeDispatchTestBody(t, body)
 					body = &proto.MessageContainer{Messages: []proto.Message{{ID: executedID, SeqNo: 1, Bytes: len(inner), Body: inner}}}
 				}
-				frame := ackTestFrame(t, key, msgID, body)
+				frame := ackSessionFrame(t, key, session, msgID, body)
 				var sent [][]byte
-				if test.readAhead {
+				if test.readAhead || test.newSession {
 					sent = append(sent, ackTestFrame(t, key, leadID, &tg.HelpGetConfigRequest{}))
 				}
 				sent = append(sent, frame)
 				if test.switched {
-					sent = append(sent, authorizationFrame(t, key, 43, switchID, &tg.HelpGetConfigRequest{}))
+					sent = append(sent, ackSessionFrame(t, key, other, switchID, &tg.HelpGetConfigRequest{}))
 				}
 				frames := newHeldEOFRegistrationFrameConn(append(sent, frame)...)
-				lead, slow := make(chan struct{}), make(chan struct{})
+				lead, slow, between := make(chan struct{}), make(chan struct{}), make(chan struct{})
 				var executed atomic.Int32
 				server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
 					switch req.MsgID {
@@ -293,6 +309,10 @@ func TestDispatchAckBindsQueuedCopyAcrossReassignment(t *testing.T) {
 					case executedID:
 						if executed.Add(1) == 1 {
 							<-slow
+						}
+					case switchID:
+						if test.answered {
+							<-between
 						}
 					}
 					return c.SendResult(req, &tg.BoolTrue{})
@@ -304,13 +324,23 @@ func TestDispatchAckBindsQueuedCopyAcrossReassignment(t *testing.T) {
 				synctest.Wait()
 				close(lead)
 				synctest.Wait()
-				time.Sleep(ackDelay)
-				synctest.Wait()
-				if !hasAckMessageID(t, frames.registrationTestFrameConn, key, executedID) {
-					t.Fatal("slow request was not acknowledged")
+				if test.answered {
+					close(slow)
+					synctest.Wait()
+					if hasAckMessageID(t, frames.registrationTestFrameConn, key, executedID) {
+						t.Fatal("request was acknowledged before its answer")
+					}
+					store.user.Store(8)
+					close(between)
+				} else {
+					time.Sleep(ackDelay)
+					synctest.Wait()
+					if !hasAckMessageID(t, frames.registrationTestFrameConn, key, executedID) {
+						t.Fatal("slow request was not acknowledged")
+					}
+					store.user.Store(8)
+					close(slow)
 				}
-				store.user.Store(8)
-				close(slow)
 				synctest.Wait()
 				frames.releaseEOF()
 				if err := <-served; err != nil {

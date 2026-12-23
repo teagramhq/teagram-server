@@ -34,6 +34,7 @@ type peerFrameReader struct {
 	frames       chan peerFrameResult
 	demand       chan struct{}
 	prefetchMode chan bool
+	dispatched   chan *readAheadAckAdmission
 	stop         chan struct{}
 	done         chan struct{}
 	enabled      bool
@@ -49,6 +50,7 @@ func (r *peerFrameReader) start() {
 	r.frames = make(chan peerFrameResult)
 	r.demand = make(chan struct{})
 	r.prefetchMode = make(chan bool)
+	r.dispatched = make(chan *readAheadAckAdmission)
 	r.stop = make(chan struct{})
 	r.done = make(chan struct{})
 	go r.run()
@@ -60,6 +62,13 @@ func (r *peerFrameReader) prefetch(holdAcks bool) {
 	r.start()
 	r.enabled = true
 	r.prefetchMode <- holdAcks
+}
+
+// takeDispatched replaces the admission of the frame dispatch owns, so that
+// copies of it share the receipts dispatch made for it.
+func (r *peerFrameReader) takeDispatched(a *readAheadAckAdmission) {
+	r.start()
+	r.dispatched <- a
 }
 
 func (r *peerFrameReader) run() {
@@ -128,6 +137,9 @@ func (r *peerFrameReader) run() {
 			if !holdAcks {
 				holdAcks = r.resumeHeldAcks(queue)
 			}
+		case a := <-r.dispatched:
+			r.taken = a
+			r.linkQueued(queue)
 		case <-r.demand:
 			requested = true
 		case result := <-receiving:
@@ -186,6 +198,27 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 		go r.conn.queueBoundAckRecords(binding.key.ID, binding.session, ready...)
 	}
 	return hold
+}
+
+// linkQueued links every copy already queued to the frame dispatch owns,
+// including one behind a hold: dispatch may have moved on by its release.
+func (r *peerFrameReader) linkQueued(queue []peerFrameResult) {
+	binding := r.taken.binding
+	for i := range queue {
+		frame := &queue[i]
+		a := frame.ackAdmission
+		if a == nil || a.missingBinding {
+			continue
+		}
+		if a.binding != binding {
+			if a.acknowledged() {
+				continue
+			}
+			a = r.conn.classifyReadAheadAcks(frame.frame.Buf, binding, handlerAllowsInvokeWithReCaptcha(r.handler))
+			frame.ackAdmission = a
+		}
+		r.adoptReceipts(a, queue[:i])
+	}
 }
 
 // adoptReceipts gives each content ID not yet released the receipt of an

@@ -40,12 +40,17 @@ func ackTestKey() tdcrypto.AuthKey {
 // ackTestFrame encrypts one content message (odd seqno) from the client.
 func ackTestFrame(t *testing.T, key tdcrypto.AuthKey, msgID int64, body bin.Encoder) []byte {
 	t.Helper()
+	return ackSessionFrame(t, key, 42, msgID, body)
+}
+
+func ackSessionFrame(t *testing.T, key tdcrypto.AuthKey, sessionID, msgID int64, body bin.Encoder) []byte {
+	t.Helper()
 	var b bin.Buffer
 	if err := body.Encode(&b); err != nil {
 		t.Fatalf("encode body: %v", err)
 	}
 	data := tdcrypto.EncryptedMessageData{
-		SessionID:              42,
+		SessionID:              sessionID,
 		MessageID:              msgID,
 		SeqNo:                  1,
 		MessageDataLen:         int32(b.Len()), //nolint:gosec // small test body

@@ -247,7 +247,7 @@ type Conn struct {
 	// so the peer reader can distinguish an expired local write from peer loss.
 	activeWriteDeadline     time.Time
 	writeDeadlineGeneration uint64
-	onFrameAdmitted         func(bindsAuthorization bool)
+	onFrameAdmitted         func(req *Request, bindsAuthorization bool)
 	frameReceivedAt         time.Time
 	concurrentRPCs          concurrentRPCSet
 

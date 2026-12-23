@@ -220,10 +220,14 @@ func (c *Conn) queueAcksLocked(acks ...queuedAck) {
 }
 
 // answeredLocked drops msgID from the owed acknowledgements: the response
-// being written for it acknowledges it. writeMu must be held.
+// being written for it acknowledges it, so its queued copies are bound as by a
+// sent ACK. writeMu must be held.
 func (c *Conn) answeredLocked(msgID int64) {
 	for i, ack := range c.pendingAcks {
 		if ack.messageID == msgID {
+			if ack.readAhead != nil {
+				ack.readAhead.acknowledged.Store(true)
+			}
 			c.pendingAcks = append(c.pendingAcks[:i], c.pendingAcks[i+1:]...)
 			return
 		}
@@ -401,8 +405,7 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 	}
 	admission := &readAheadAckAdmission{binding: binding, messageID: msg.MessageID}
 	body := &bin.Buffer{Buf: msg.Data()}
-	typeID, err := body.PeekID()
-	if err != nil {
+	if _, err := body.PeekID(); err != nil {
 		return admission
 	}
 	if requestBindsAuthorizationAtMessage(body, binding.authorizationID, msg.MessageID, 0, allowReCaptcha,
@@ -410,21 +413,44 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 		admission.authBinding = true
 		return admission
 	}
-	if typeID == proto.MessageContainerTypeID {
-		var container proto.MessageContainer
-		if err := container.Decode(body); err != nil {
-			return admission
-		}
-		admission.held = containerAcks(&container)
-	} else if needsAck(int(msg.SeqNo), typeID) {
-		admission.held = []queuedAck{{
-			messageID: msg.MessageID, rpcTypeID: typeID, typeIDKnown: true,
-		}}
-	}
+	admission.held = frameAcks(msg.MessageID, int(msg.SeqNo), body)
 	for i := range admission.held {
 		receipt := &readAheadReceipt{binding: binding, messageID: admission.held[i].messageID}
 		admission.held[i].readAhead, admission.held[i].early = receipt, true
 		admission.receipts = append(admission.receipts, receipt)
+	}
+	return admission
+}
+
+// frameAcks returns the content messages a frame carries without consuming body.
+func frameAcks(messageID int64, seqNo int, body *bin.Buffer) []queuedAck {
+	b := &bin.Buffer{Buf: body.Buf}
+	typeID, err := b.PeekID()
+	if err != nil {
+		return nil
+	}
+	if typeID == proto.MessageContainerTypeID {
+		var container proto.MessageContainer
+		if err := container.Decode(b); err != nil {
+			return nil
+		}
+		return containerAcks(&container)
+	}
+	if !needsAck(seqNo, typeID) {
+		return nil
+	}
+	return []queuedAck{{messageID: messageID, rpcTypeID: typeID, typeIDKnown: true}}
+}
+
+// dispatchAckAdmission gives a frame the reader did not admit under binding,
+// such as the first on a socket or the first of a session, the receipts that
+// bind its later copies. Dispatch already owns them, so none is sent early.
+func dispatchAckAdmission(binding *readAheadAckBinding, req *Request) *readAheadAckAdmission {
+	admission := &readAheadAckAdmission{binding: binding, messageID: req.MsgID}
+	for _, ack := range frameAcks(req.MsgID, req.seqNo, req.Buf) {
+		admission.receipts = append(admission.receipts, &readAheadReceipt{
+			binding: binding, messageID: ack.messageID, dispatching: true,
+		})
 	}
 	return admission
 }
