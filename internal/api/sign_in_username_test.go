@@ -488,7 +488,8 @@ func TestProvisionedUsernameAccountCompletesSRPLogin(t *testing.T) {
 	if err := (&tg.AuthCheckPasswordRequest{Password: proof}).Encode(&checkPasswordBuf); err != nil {
 		t.Fatalf("encode checkPassword: %v", err)
 	}
-	loginResult, err := api.HandleCheckPassword(h, &mtproto.Request{Ctx: ctx, AuthKeyID: [8]byte{1}, Buf: &checkPasswordBuf})
+	checkPassword := &mtproto.Request{Ctx: ctx, AuthKeyID: [8]byte{1}, Buf: &checkPasswordBuf}
+	loginResult, err := api.HandleCheckPassword(h, checkPassword)
 	if err != nil {
 		t.Fatalf("checkPassword: %v", err)
 	}
@@ -499,6 +500,9 @@ func TestProvisionedUsernameAccountCompletesSRPLogin(t *testing.T) {
 	loggedIn, ok := authorization.User.(*tg.User)
 	if !ok || loggedIn.ID != user.ID {
 		t.Fatalf("authorized user = %T %#v, want account %d", authorization.User, authorization.User, user.ID)
+	}
+	if got := checkPassword.SignedInUser(); got != loggedIn.ID {
+		t.Fatalf("checkPassword recorded user %d on its request, want %d", got, loggedIn.ID)
 	}
 }
 

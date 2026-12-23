@@ -120,6 +120,8 @@ type Request struct {
 	contentRPCAdmitted bool
 	// selfRevocation is captured before a revocation handler consumes its body.
 	selfRevocation bool
+	// signedInUserID is the user this request signed in, 0 if it signed none in.
+	signedInUserID int64
 	// sessionCreatedBarrier keeps pushes queued until an accepted layer
 	// declaration has been applied to this connection.
 	sessionCreatedBarrier *sessionCreatedBarrier
@@ -139,6 +141,18 @@ type Request struct {
 	rpcLogMethod string
 	rpcResult    RPCResultClass
 	rpcStart     func(string)
+}
+
+// RecordSignedInUser records that the request's answer belongs to userID, the
+// user it signed in. Its UserID is the identity its frame arrived with, which a
+// login, or an earlier entry of the same container, leaves behind.
+func (r *Request) RecordSignedInUser(userID int64) {
+	r.signedInUserID = userID
+}
+
+// SignedInUser is the user recorded by RecordSignedInUser, 0 if none was.
+func (r *Request) SignedInUser() int64 {
+	return r.signedInUserID
 }
 
 // Temporary reports whether the frame was encrypted with a temporary key,
@@ -437,14 +451,15 @@ func requestBindsAuthorization(body *bin.Buffer, authorizationID int64, depth in
 }
 
 func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64, depth int, allowReCaptcha bool) bool {
-	return requestBindsAuthorizationAtMessage(body, authorizationID, 0, depth, allowReCaptcha, false, AuthKeyUnknown, time.Time{})
+	return requestBindsAuthorizationAtMessage(body, authorizationID, 0, depth, allowReCaptcha, false, AuthKeyUnknown, time.Time{}, nil)
 }
 
 // keyKind is the kind of the key the frame was encrypted with; AuthKeyUnknown
 // counts every change. A msg_id older than oldest is refused unexecuted, so it
-// changes nothing; oldest is zero when msg_id time is not checked. With
+// changes nothing; oldest is zero when msg_id time is not checked. So does one
+// that answered reports, and answered may be nil. With
 // signUpClosed the listener refuses every auth.signUp.
-func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time) bool {
+func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered func(messageID int64) bool) bool {
 	if body == nil {
 		return false
 	}
@@ -464,14 +479,14 @@ func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messa
 		if err := packed.Decode(b); err != nil {
 			return false
 		}
-		return requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest)
+		return requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest, answered)
 	case proto.MessageContainerTypeID:
 		var container proto.MessageContainer
 		if err := container.Decode(b); err != nil {
 			return false
 		}
 		for _, message := range container.Messages {
-			if requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest) {
+			if requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest, answered) {
 				return true
 			}
 		}
@@ -480,6 +495,9 @@ func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messa
 		var alwaysRefused bool
 		id, alwaysRefused, err = enclosedInvokeMethodID(b, id, allowReCaptcha, messageID)
 		if err != nil || alwaysRefused || (!oldest.IsZero() && msgIDTime(messageID).Before(oldest)) {
+			return false
+		}
+		if answered != nil && answered(messageID) {
 			return false
 		}
 		// An unbound temporary key can bind and nothing else here. Every other

@@ -319,6 +319,7 @@ func (h *handlers) handleSignUpWithConn(c *mtproto.Conn, r *mtproto.Request) (bi
 			return nil, errInternal
 		}
 	}
+	r.RecordSignedInUser(user.ID)
 	if c != nil {
 		c.RecordAuthorizationBinding(user.ID)
 	}

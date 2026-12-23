@@ -49,16 +49,40 @@ const badMsgIDTooLow = 16
 type rpcOwnerLedger struct {
 	owners map[rpcMessage]rpcOwner
 	order  []rpcMessage
-	// floor is the highest msg_id forgotten to stay within bounds. An unknown
-	// request at or below it may be one of those, so it runs only for the owner
-	// every forgotten request had.
-	forgot     bool
-	floor      int64
-	floorOwner rpcOwner
-	floorMixed bool
+	// floors covers the requests forgotten to stay within bounds, per cipher
+	// key and session, so one scope's history cannot refuse another's requests.
+	floors     map[rpcScope]rpcFloor
+	floorOrder []rpcScope
+	// overflow covers the scopes dropped from floors, and so applies to all.
+	overflow *rpcFloor
 }
 
-type rpcMessage struct{ authKey, session, msgID int64 }
+type rpcScope struct{ authKey, session int64 }
+
+type rpcMessage struct {
+	scope rpcScope
+	msgID int64
+}
+
+// rpcFloor is the highest forgotten msg_id. An unknown request at or below it
+// may be a forgotten one, so it runs only for the owner all of those had.
+type rpcFloor struct {
+	msgID int64
+	owner rpcOwner
+	mixed bool
+}
+
+func (f rpcFloor) refuses(msgID int64, owner rpcOwner) bool {
+	return msgID <= f.msgID && (f.mixed || owner != f.owner)
+}
+
+func (f rpcFloor) merge(other rpcFloor) rpcFloor {
+	return rpcFloor{
+		msgID: max(f.msgID, other.msgID),
+		owner: f.owner,
+		mixed: f.mixed || other.mixed || f.owner != other.owner,
+	}
+}
 
 type rpcOwner struct{ userID, authKeyID int64 }
 
@@ -68,7 +92,10 @@ func (l *rpcOwnerLedger) claim(msg rpcMessage, owner rpcOwner) bool {
 	if first, ok := l.owners[msg]; ok {
 		return first == owner
 	}
-	if l.forgot && msg.msgID <= l.floor && (l.floorMixed || owner != l.floorOwner) {
+	if floor, ok := l.floors[msg.scope]; ok && floor.refuses(msg.msgID, owner) {
+		return false
+	}
+	if l.overflow != nil && l.overflow.refuses(msg.msgID, owner) {
 		return false
 	}
 	if l.owners == nil {
@@ -85,14 +112,29 @@ func (l *rpcOwnerLedger) claim(msg rpcMessage, owner rpcOwner) bool {
 func (l *rpcOwnerLedger) forgetOldest() {
 	oldest := l.order[0]
 	l.order = l.order[1:]
-	owner := l.owners[oldest]
+	forgotten := rpcFloor{msgID: oldest.msgID, owner: l.owners[oldest]}
 	delete(l.owners, oldest)
-	if !l.forgot {
-		l.forgot, l.floor, l.floorOwner = true, oldest.msgID, owner
+	if floor, ok := l.floors[oldest.scope]; ok {
+		l.floors[oldest.scope] = floor.merge(forgotten)
 		return
 	}
-	l.floor = max(l.floor, oldest.msgID)
-	l.floorMixed = l.floorMixed || owner != l.floorOwner
+	if l.floors == nil {
+		l.floors = make(map[rpcScope]rpcFloor)
+	}
+	l.floors[oldest.scope] = forgotten
+	l.floorOrder = append(l.floorOrder, oldest.scope)
+	if len(l.floorOrder) <= rpcReplayMaxEntries {
+		return
+	}
+	// A client that keeps changing sessions must not grow the ledger.
+	scope := l.floorOrder[0]
+	l.floorOrder = l.floorOrder[1:]
+	dropped := l.floors[scope]
+	delete(l.floors, scope)
+	if l.overflow != nil {
+		dropped = l.overflow.merge(dropped)
+	}
+	l.overflow = &dropped
 }
 
 type rpcReplayVerdict int
@@ -381,7 +423,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	legacyLayer := layercompat.NeedsLegacyConstructors(layer, known)
 	verdict, result := c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, req.MsgID, legacyLayer)
 	sameOwner := c.rpcOwners.claim(
-		rpcMessage{authKey: requestCipherKeyID(req), session: req.SessionID, msgID: req.MsgID},
+		rpcMessage{scope: rpcScope{authKey: requestCipherKeyID(req), session: req.SessionID}, msgID: req.MsgID},
 		rpcOwner{userID: req.UserID, authKeyID: requestAuthKeyID(req)},
 	)
 	switch verdict {

@@ -144,6 +144,13 @@ type SignUpTestRunner struct {
 	authKeyID [8]byte
 	addr      netip.Addr
 	now       time.Time
+	// last is the request the latest SignUpBodyWithContext dispatched.
+	last *mtproto.Request
+}
+
+// SignedInUser reports the user the latest sign-up recorded on its request.
+func (r *SignUpTestRunner) SignedInUser() int64 {
+	return r.last.SignedInUser()
 }
 
 // NewSignUpTestRunner builds a sign-up handler with a captured logger and fixed
@@ -252,12 +259,13 @@ func (r *SignUpTestRunner) SignUpWithContext(ctx context.Context, req *tg.AuthSi
 
 // SignUpBodyWithContext dispatches a raw request body using ctx.
 func (r *SignUpTestRunner) SignUpBodyWithContext(ctx context.Context, body *bin.Buffer) (bin.Encoder, error) {
-	return r.handler.handleSignUp(&mtproto.Request{
+	r.last = &mtproto.Request{
 		Ctx:        ctx,
 		AuthKeyID:  r.authKeyID,
 		ClientAddr: r.addr,
 		Buf:        body,
-	})
+	}
+	return r.handler.handleSignUp(r.last)
 }
 
 // LogIssuedCodeForTest drives the gated login-code log line for the external

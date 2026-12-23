@@ -151,7 +151,7 @@ func TestRequestBindsAuthorizationSkipsInvalidInvokeAfterMsgDependencies(t *test
 			body := encodeDispatchTestBody(t, &tg.InvokeAfterMsgRequest{
 				MsgID: test.dependencyID, Query: &tg.AuthLogOutRequest{},
 			})
-			got := requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, 1234, messageID, 0, true, false, AuthKeyPermanent, time.Time{})
+			got := requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, 1234, messageID, 0, true, false, AuthKeyPermanent, time.Time{}, nil)
 			if got != test.want {
 				t.Fatalf("binding classification = %t, want %t", got, test.want)
 			}
@@ -193,7 +193,7 @@ func TestRequestBindsAuthorizationSkipsRefusedWrapperQueries(t *testing.T) {
 	body := encodeDispatchTestBody(t, &tg.InvokeAfterMsgRequest{
 		MsgID: 1 << 32, Query: &tg.AuthLogOutRequest{},
 	})
-	if !requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, authorizationID, 2<<32, 0, true, false, AuthKeyPermanent, time.Time{}) {
+	if !requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, authorizationID, 2<<32, 0, true, false, AuthKeyPermanent, time.Time{}, nil) {
 		t.Fatal("dispatchable invokeAfterMsg auth.logOut was not classified as binding")
 	}
 }
@@ -274,7 +274,7 @@ func TestRequestBindsAuthorizationFollowsKeyKind(t *testing.T) {
 			"auth.bindTempAuthKey": {bind, test.wantBind},
 			"auth.signIn":          {signIn, test.wantSignIn},
 		} {
-			got := requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: request.body}, 1234, 1<<32, 0, true, false, test.kind, time.Time{})
+			got := requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: request.body}, 1234, 1<<32, 0, true, false, test.kind, time.Time{}, nil)
 			if got != request.want {
 				t.Errorf("key kind %d: %s classified as binding = %t, want %t", test.kind, name, got, request.want)
 			}

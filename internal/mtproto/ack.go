@@ -359,6 +359,31 @@ type readAheadAckBinding struct {
 	oldestMsgTime   func() time.Time
 	keys            AuthKeyStore
 	pendingLifetime time.Duration
+	// answered holds the msg_ids of the latest requests answered under this
+	// admission. Written under writeMu and read by the peer reader, which must
+	// not wait for that lock.
+	answered     [rpcReplayMaxEntries]atomic.Int64
+	answeredNext int // guarded by writeMu
+}
+
+// recordAnswered must be called with writeMu held.
+func (b *readAheadAckBinding) recordAnswered(msgID int64) {
+	b.answered[b.answeredNext].Store(msgID)
+	b.answeredNext = (b.answeredNext + 1) % len(b.answered)
+}
+
+// wasAnswered reports whether msgID already has its answer. A copy of it is
+// never run again, so it cannot change the authorization.
+func (b *readAheadAckBinding) wasAnswered(msgID int64) bool {
+	if b == nil || msgID == 0 {
+		return false
+	}
+	for i := range b.answered {
+		if b.answered[i].Load() == msgID {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *readAheadAckBinding) matches(r AuthKeyResolution) bool {
@@ -406,7 +431,7 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 		return admission
 	}
 	if requestBindsAuthorizationAtMessage(body, binding.authorizationID, msg.MessageID, 0, allowReCaptcha,
-		c.signUpClosed, binding.keyKind, binding.oldestMsgTime()) {
+		c.signUpClosed, binding.keyKind, binding.oldestMsgTime(), binding.wasAnswered) {
 		admission.authBinding = true
 		return admission
 	}

@@ -61,7 +61,6 @@ func (c *Conn) setAuthorizationMetadata(metadata AuthorizationMetadata) {
 // already see a different owner.
 func (c *Conn) RecordAuthorizationBinding(userID int64) {
 	c.MarkAuthorizationBinding()
-	c.frameSignedInUser.Store(userID)
 	c.observeAuthorizationOwner(userID)
 }
 

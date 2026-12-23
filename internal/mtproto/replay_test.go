@@ -202,6 +202,7 @@ func TestResentRequestIsNotAnsweredToAnotherUser(t *testing.T) {
 			keys := &bindingKeyStore{key: key, users: tt.users, frame: &served}
 			h := &countingHandler{reply: func(c *mtproto.Conn, req *mtproto.Request, _ int) error {
 				if tt.signsIn != 0 {
+					req.RecordSignedInUser(tt.signsIn)
 					c.RecordAuthorizationBinding(tt.signsIn)
 				}
 				return c.SendResult(req, &tg.BoolTrue{})
@@ -219,6 +220,61 @@ func TestResentRequestIsNotAnsweredToAnotherUser(t *testing.T) {
 			}
 			if got := len(resultsFor(conn.replies(t, key), msgID)); got != tt.answers {
 				t.Fatalf("got %d results for the msg_id, want %d", got, tt.answers)
+			}
+		})
+	}
+}
+
+// TestContainerSignUpResultBelongsToSignedUpUser covers a container admitted
+// for one user whose entries clear that user and sign up another. The signup's
+// stored result answers the user it created, not the one the frame arrived as.
+func TestContainerSignUpResultBelongsToSignedUpUser(t *testing.T) {
+	t.Parallel()
+	const signInID, signUpID = 1 << 32, 1<<32 + 4
+	const userA, userB = 7, 9
+
+	for _, tt := range []struct {
+		name     string
+		resendAs int64
+		answers  int
+	}{
+		{name: "resent as the signed up user", resendAs: userB, answers: 2},
+		{name: "resent as the previous user", resendAs: userA, answers: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			key := rebindTestKey()
+			signIn := encodeTL(t, &tg.AuthSignInRequest{PhoneNumber: "b"})
+			signUp := encodeTL(t, &tg.AuthSignUpRequest{PhoneNumber: "b"})
+			container := &proto.MessageContainer{Messages: []proto.Message{
+				{ID: signInID, SeqNo: 1, Bytes: len(signIn), Body: signIn},
+				{ID: signUpID, SeqNo: 3, Bytes: len(signUp), Body: signUp},
+			}}
+			var served int
+			keys := &bindingKeyStore{key: key, users: []int64{userA, tt.resendAs}, frame: &served}
+			h := &countingHandler{reply: func(c *mtproto.Conn, req *mtproto.Request, _ int) error {
+				if req.MsgID == signUpID {
+					req.RecordSignedInUser(userB)
+					c.RecordAuthorizationBinding(userB)
+				}
+				return c.SendResult(req, &tg.BoolTrue{})
+			}}
+			conn := &recordingFrameConn{
+				frames: [][]byte{
+					clientFrame(t, key, 42, signUpID+4, container),
+					clientFrame(t, key, 42, signUpID, &tg.AuthSignUpRequest{PhoneNumber: "b"}),
+				},
+				before: func(n int) { served = n },
+			}
+			srv := mtproto.New(exchange.PrivateKey{}, 2, keys, h, nil)
+			if err := srv.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
+				t.Fatalf("ServeConn = %v, want io.EOF once the script is exhausted", err)
+			}
+			if got := h.calls[signUpID]; got != 1 {
+				t.Fatalf("signup ran %d times, want 1", got)
+			}
+			if got := len(resultsFor(conn.replies(t, key), signUpID)); got != tt.answers {
+				t.Fatalf("got %d signup results, want %d", got, tt.answers)
 			}
 		})
 	}
@@ -397,6 +453,22 @@ func TestResentRequestScopedToKeyAndSession(t *testing.T) {
 			clientFrame(t, keyA, 42, msgID, request),
 			clientFrame(t, keyB, 42, msgID, request),
 		)
+		if got := h.calls[msgID]; got != 2 {
+			t.Fatalf("handler ran %d times across two keys, want 2", got)
+		}
+	})
+
+	t.Run("another key after the first is forgotten", func(t *testing.T) {
+		t.Parallel()
+		keyA, keyB := rebindTestKey(), makeTestKey(0x22)
+		keys := &keyRingStore{keys: map[[8]byte]crypto.AuthKey{keyA.ID: keyA, keyB.ID: keyB}, user: 7}
+		h := &countingHandler{reply: revokingReply}
+		frames := make([][]byte, 0, mtproto.RPCReplayMaxEntries+2)
+		for i := range mtproto.RPCReplayMaxEntries + 1 {
+			frames = append(frames, clientFrame(t, keyA, 42, msgID+int64(i)*4, request))
+		}
+		frames = append(frames, clientFrame(t, keyB, 42, msgID, request))
+		serveReplayFrames(t, keys, h, crypto.AuthKey{}, frames...)
 		if got := h.calls[msgID]; got != 2 {
 			t.Fatalf("handler ran %d times across two keys, want 2", got)
 		}

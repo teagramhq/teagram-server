@@ -2055,7 +2055,6 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// observes a same-frame rebind. Signed-in sockets are also registered in
 		// this callback, before the frame can be answered or reach its handler.
 		conn.authorizationBindingRecorded = false
-		conn.frameSignedInUser.Store(0)
 		// The next serve-loop check compares against this frame's answer.
 		conn.lastUserRemovedResultAt.Store(0)
 		failureStage = "dispatch_rpc"

@@ -492,7 +492,9 @@ func TestRPCOwnerLedgerRefusesForgottenRequestForAnotherOwner(t *testing.T) {
 	t.Parallel()
 	var ledger rpcOwnerLedger
 	first, second := rpcOwner{userID: 7, authKeyID: 1}, rpcOwner{userID: 8, authKeyID: 1}
-	msg := func(id int) rpcMessage { return rpcMessage{authKey: 1, session: 42, msgID: int64(id)} }
+	msg := func(id int) rpcMessage {
+		return rpcMessage{scope: rpcScope{authKey: 1, session: 42}, msgID: int64(id)}
+	}
 	for id := 1; id <= rpcReplayMaxEntries+1; id++ {
 		if !ledger.claim(msg(id), first) {
 			t.Fatalf("new request %d refused", id)
@@ -514,5 +516,81 @@ func TestRPCOwnerLedgerRefusesForgottenRequestForAnotherOwner(t *testing.T) {
 	}
 	if ledger.claim(msg(1), first) || ledger.claim(msg(1), second) {
 		t.Error("forgotten request passed after requests of two owners were forgotten")
+	}
+}
+
+// A resend of an answered request is answered from the stored result and never
+// runs again, so it cannot change authorization. Queued behind a slow request,
+// it must not hold the receipts of the requests after it.
+func TestResentAnsweredSignInDoesNotHoldReadAheadAck(t *testing.T) {
+	t.Parallel()
+	for _, contained := range []bool{false, true} {
+		name := "standalone"
+		if contained {
+			name = "container"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				wire := &queuedFrameConn{registrationTestFrameConn: newRegistrationTestFrameConn(), in: make(chan []byte)}
+				store := &logoutReadAheadAckStore{key: key}
+				const firstID, signInID, slowID, containerID, laterID = 1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32
+				release := make(chan struct{})
+				var signIns atomic.Int32
+				server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case signInID:
+						signIns.Add(1)
+						return c.SendErr(req, tgerr.New(400, "PHONE_CODE_INVALID"))
+					case slowID:
+						<-release
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), nil)
+
+				served := make(chan error, 1)
+				go func() {
+					diagnostics := newTransportCloseDiagnostics(transportTCP, "answered-resend", time.Now())
+					served <- server.serveConnModeWithDiagnostics(t.Context(), t.Context(), wire, netip.Addr{}, nil, nil, true, server.handler, diagnostics)
+				}()
+				send := func(frame []byte) {
+					wire.in <- frame
+					synctest.Wait()
+				}
+
+				resend := ackTestFrame(t, key, signInID, &tg.AuthSignInRequest{})
+				if contained {
+					var body bin.Buffer
+					if err := (&tg.AuthSignInRequest{}).Encode(&body); err != nil {
+						t.Fatal(err)
+					}
+					resend = ackTestFrame(t, key, containerID, &proto.MessageContainer{Messages: []proto.Message{
+						{ID: signInID, SeqNo: 1, Bytes: body.Len(), Body: body.Copy()},
+					}})
+				}
+
+				send(ackTestFrame(t, key, firstID, &tg.HelpGetConfigRequest{}))
+				send(ackTestFrame(t, key, signInID, &tg.AuthSignInRequest{}))
+				send(ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}))
+				send(resend)
+				send(ackTestFrame(t, key, laterID, &tg.HelpGetConfigRequest{}))
+				time.Sleep(ackDelay)
+				synctest.Wait()
+				if !hasAckMessageID(t, wire.registrationTestFrameConn, key, laterID) {
+					t.Error("request behind the resend was not acknowledged while the slow request ran")
+				}
+
+				close(release)
+				synctest.Wait()
+				close(wire.in)
+				if err := <-served; !isClientCloseError(err) {
+					t.Errorf("serve = %v, want clean EOF", err)
+				}
+				if got := signIns.Load(); got != 1 {
+					t.Errorf("signIn ran %d times, want 1", got)
+				}
+			})
+		})
 	}
 }

@@ -1,6 +1,7 @@
 package mtproto
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -266,9 +267,6 @@ type Conn struct {
 	// that took the key's user away: a self-revocation or a staged password
 	// login. Other RPC results cannot move this boundary.
 	lastUserRemovedResultAt atomic.Int64
-	// frameSignedInUser is the user a login in the current frame signed in, 0
-	// if none did. Concurrent RPCs read it while the serve loop writes it.
-	frameSignedInUser atomic.Int64
 
 	// pendingAcks holds the client content messages still owed an
 	// acknowledgement, with their RPC constructor for failure diagnostics, and
@@ -2040,11 +2038,10 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			if req.rpcResult == "" {
 				req.rpcResult = RPCResultSuccess
 			}
-			// A login runs with nobody signed in and answers for the user it
-			// signs in.
-			answeredUser := req.UserID
-			if answeredUser == 0 {
-				answeredUser = c.frameSignedInUser.Load()
+			answeredUser := cmp.Or(req.SignedInUser(), req.UserID)
+			if b := c.ackBinding.Load(); b != nil && b.key.IntID() == authKeyID && b.session == req.SessionID &&
+				c.rpcReplay.awaiting(authKeyID, req.SessionID, req.MsgID) {
+				b.recordAnswered(req.MsgID)
 			}
 			c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, rpcReplayResult{
 				wire:        replay,
