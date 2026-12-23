@@ -176,6 +176,12 @@ func verifyToRPC(err error) *tgerr.Error {
 	}
 }
 
+// signUpAdmitted reports whether mode can admit an account. Unknown modes fail
+// closed if a handler is constructed without startup validation.
+func signUpAdmitted(mode config.RegistrationMode) bool {
+	return mode == config.RegistrationInvite || mode == config.RegistrationOpen
+}
+
 // handleSignUp serves auth.signUp. Account creation is admitted when the
 // configured mode is invite or open and the store can commit the complete
 // admission transaction.
@@ -190,11 +196,8 @@ func (h *handlers) handleSignUpWithConn(c *mtproto.Conn, r *mtproto.Request) (bi
 		return nil, errMethodNotImpl
 	}
 
-	// Keep the closed gate before validation and storage work. Unknown modes also
-	// fail closed if a handler is constructed without startup validation.
-	switch h.registrationMode {
-	case config.RegistrationInvite, config.RegistrationOpen:
-	default:
+	// Keep the closed gate before validation and storage work.
+	if !signUpAdmitted(h.registrationMode) {
 		h.logSignUpRejection(signUpRegistrationModeUnavailable)
 		return nil, errInputRequestInvalid
 	}

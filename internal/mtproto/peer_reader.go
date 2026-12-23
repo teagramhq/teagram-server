@@ -37,6 +37,9 @@ type peerFrameReader struct {
 	stop         chan struct{}
 	done         chan struct{}
 	enabled      bool
+	// taken is the admission of the frame last handed out, which dispatch may
+	// still be running. Owned by run.
+	taken *readAheadAckAdmission
 }
 
 func (r *peerFrameReader) start() {
@@ -133,9 +136,10 @@ func (r *peerFrameReader) run() {
 			queue = append(queue, result)
 			buffered += result.frame.Len()
 			if !holdAcks {
-				holdAcks = r.resumeHeldAcks(queue[len(queue)-1:])
+				holdAcks = r.resumeHeldAcks(queue)
 			}
 		case output <- first:
+			r.taken = first.ackAdmission
 			buffered -= first.frame.Len()
 			queue[0] = peerFrameResult{}
 			queue = queue[1:]
@@ -159,7 +163,7 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 		if a.binding != binding {
 			// Dispatch must see the original receipt and refuse the
 			// frame if its acknowledged identity has changed.
-			if a.acknowledged.Load() {
+			if a.acknowledged() {
 				hold = true
 				break
 			}
@@ -170,6 +174,7 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 			hold = true
 			break
 		}
+		r.adoptReceipts(a, queue[:i])
 		ready = append(ready, a.held...)
 		a.held = nil
 	}
@@ -178,6 +183,34 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 		go r.conn.queueBoundAckRecords(binding.key.ID, binding.session, ready...)
 	}
 	return hold
+}
+
+// adoptReceipts gives each content ID about to be released the receipt of an
+// earlier copy under the same admission, so acknowledging or dispatching
+// either copy counts for both.
+func (r *peerFrameReader) adoptReceipts(a *readAheadAckAdmission, ahead []peerFrameResult) {
+	if len(a.held) == 0 {
+		return
+	}
+	earlier := make(map[int64]*readAheadReceipt)
+	add := func(other *readAheadAckAdmission) {
+		if other == nil || other.binding != a.binding {
+			return
+		}
+		for _, receipt := range other.receipts {
+			earlier[receipt.messageID] = receipt
+		}
+	}
+	add(r.taken)
+	for _, frame := range ahead {
+		add(frame.ackAdmission)
+	}
+	for i, ack := range a.held {
+		if receipt := earlier[ack.messageID]; receipt != nil {
+			a.held[i].readAhead = receipt
+			a.receipts[i] = receipt
+		}
+	}
 }
 
 func (r *peerFrameReader) next(drainCtx context.Context, readDeadline time.Time, idleDeadline bool) (*bin.Buffer, time.Time, *readAheadAckAdmission, error) {

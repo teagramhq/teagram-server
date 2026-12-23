@@ -208,6 +208,18 @@ func handlerAllowsInvokeWithReCaptcha(handler Handler) bool {
 	return !ok || policy.AllowsInvokeWithReCaptcha()
 }
 
+// SignUpPolicy reports whether the active handler can admit auth.signUp at
+// all. Handler decorators must forward it for the same reason as
+// InvokeWithReCaptchaPolicy.
+type SignUpPolicy interface {
+	AllowsSignUp() bool
+}
+
+func handlerAllowsSignUp(handler Handler) bool {
+	policy, ok := handler.(SignUpPolicy)
+	return !ok || policy.AllowsSignUp()
+}
+
 var _ Handler = HandlerFunc(nil)
 
 // HandlerFunc adapts a function to the Handler interface.
@@ -242,6 +254,10 @@ func (h *concurrentRPCHandler) OnMessage(c *Conn, req *Request) error {
 
 func (h *concurrentRPCHandler) AllowsInvokeWithReCaptcha() bool {
 	return handlerAllowsInvokeWithReCaptcha(h.next)
+}
+
+func (h *concurrentRPCHandler) AllowsSignUp() bool {
+	return handlerAllowsSignUp(h.next)
 }
 
 func (h *concurrentRPCHandler) CanRunConcurrently(typeID uint32) bool {
@@ -280,6 +296,10 @@ func (h *concurrentRPCBarrierHandler) OnMessage(c *Conn, req *Request) error {
 
 func (h *concurrentRPCBarrierHandler) AllowsInvokeWithReCaptcha() bool {
 	return handlerAllowsInvokeWithReCaptcha(h.next)
+}
+
+func (h *concurrentRPCBarrierHandler) AllowsSignUp() bool {
+	return handlerAllowsSignUp(h.next)
 }
 
 func (h *concurrentRPCBarrierHandler) CanRunConcurrently(typeID uint32) bool {
@@ -417,25 +437,26 @@ func requestBindsAuthorization(body *bin.Buffer, authorizationID int64, depth in
 }
 
 func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64, depth int, allowReCaptcha bool) bool {
-	return requestBindsAuthorizationAtMessage(body, authorizationID, 0, depth, allowReCaptcha, AuthKeyUnknown, time.Time{})
+	return requestBindsAuthorizationAtMessage(body, authorizationID, 0, depth, allowReCaptcha, false, AuthKeyUnknown, time.Time{})
 }
 
 // keyKind is the kind of the key the frame was encrypted with; AuthKeyUnknown
 // counts every change. A msg_id older than oldest is refused unexecuted, so it
-// changes nothing; oldest is zero when msg_id time is not checked.
-func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha bool, keyKind AuthKeyKind, oldest time.Time) bool {
+// changes nothing; oldest is zero when msg_id time is not checked. With
+// signUpClosed the listener refuses every auth.signUp.
+func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time) bool {
 	if body == nil {
 		return false
-	}
-	if depth >= 4 {
-		// Dispatch still unwraps containers at this depth. Hold later ACKs
-		// because a deeper request may revoke or replace this authorization.
-		return true
 	}
 	b := &bin.Buffer{Buf: body.Buf}
 	id, err := b.PeekID()
 	if err != nil {
 		return false
+	}
+	if depth >= 4 && (id == proto.GZIPTypeID || id == proto.MessageContainerTypeID) {
+		// Dispatch still unwraps containers at this depth. Hold later ACKs
+		// because a deeper request may revoke or replace this authorization.
+		return true
 	}
 	switch id {
 	case proto.GZIPTypeID:
@@ -443,14 +464,14 @@ func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messa
 		if err := packed.Decode(b); err != nil {
 			return false
 		}
-		return requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha, keyKind, oldest)
+		return requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest)
 	case proto.MessageContainerTypeID:
 		var container proto.MessageContainer
 		if err := container.Decode(b); err != nil {
 			return false
 		}
 		for _, message := range container.Messages {
-			if requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha, keyKind, oldest) {
+			if requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest) {
 				return true
 			}
 		}
@@ -471,9 +492,10 @@ func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messa
 			return keyKind == AuthKeyUnknown
 		case tg.AuthCheckPasswordRequestTypeID,
 			tg.AuthLogOutRequestTypeID,
-			tg.AuthSignInRequestTypeID,
-			tg.AuthSignUpRequestTypeID:
+			tg.AuthSignInRequestTypeID:
 			return true
+		case tg.AuthSignUpRequestTypeID:
+			return !signUpClosed
 		case tg.AccountResetAuthorizationRequestTypeID:
 			var reset tg.AccountResetAuthorizationRequest
 			if err := reset.Decode(b); err != nil {
@@ -870,6 +892,10 @@ func (h *invokeAfterMsgHandler) OnMessage(c *Conn, req *Request) error {
 
 func (h *invokeAfterMsgHandler) AllowsInvokeWithReCaptcha() bool {
 	return h.allowReCaptcha
+}
+
+func (h *invokeAfterMsgHandler) AllowsSignUp() bool {
+	return handlerAllowsSignUp(h.next)
 }
 
 func unpackInvokeWithAfterMsg(next Handler, onRefusal func(*Conn, *Request, uint32, InvokeAfterMsgRefusal, UnimplementedVerdict) error, allowReCaptcha bool) Handler {

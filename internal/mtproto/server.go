@@ -1517,6 +1517,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	conn.connectionID = closeDiagnostics.connectionID
 	conn.openedAt = closeDiagnostics.openedAt
 	conn.listenerPath = slot.listenerPath()
+	conn.signUpClosed = !handlerAllowsSignUp(handler)
 	conn.shutdown = s.shutdown
 	conn.peerCancels = s.peerCancels
 	conn.ackFailed = func(err error, rpcTypeIDs []uint32) {

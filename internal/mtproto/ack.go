@@ -34,7 +34,7 @@ func needsAck(seqNo int, typeID uint32) bool {
 }
 
 type queuedAck struct {
-	readAhead           *readAheadAckAdmission
+	readAhead           *readAheadReceipt
 	messageID           int64
 	rpcTypeID           uint32
 	typeIDKnown         bool
@@ -49,9 +49,24 @@ type readAheadAckAdmission struct {
 	authBinding    bool
 	missingBinding bool
 	held           []queuedAck // owned by the peer reader until the preceding hold clears
-	dispatching    bool        // guarded by writeMu
-	due            bool        // guarded by writeMu
-	acknowledged   atomic.Bool // also read by the peer reader after a binding change
+	// One per held entry. Owned by the peer reader until dispatch takes the frame.
+	receipts []*readAheadReceipt
+}
+
+// readAheadReceipt is the early acknowledgement of one msg_id under one
+// admission, shared by every copy of that msg_id in flight.
+type readAheadReceipt struct {
+	binding      *readAheadAckBinding
+	messageID    int64
+	dispatching  bool        // guarded by writeMu
+	due          bool        // guarded by writeMu
+	acknowledged atomic.Bool // also read by the peer reader after a binding change
+}
+
+func (a *readAheadAckAdmission) acknowledged() bool {
+	return slices.ContainsFunc(a.receipts, func(r *readAheadReceipt) bool {
+		return r.acknowledged.Load()
+	})
 }
 
 // containerAcks returns the ids of the content messages in container, so a
@@ -103,11 +118,18 @@ func (c *Conn) queueAckRecords(admission *readAheadAckAdmission, acks ...queuedA
 	c.queueAcksLocked(acks...)
 	// Dispatch can claim a receipt while its flush is reading the key.
 	// Once admitted, the ordinary ACK inherits that expired deadline.
-	if admission != nil && admission.due && admission.binding == c.ackBinding.Load() {
-		admission.due = false
-		if c.ackTimer != nil && c.ackTimer.Stop() {
-			c.ackTimer.Reset(0)
+	if admission == nil {
+		return
+	}
+	expired := false
+	for _, receipt := range admission.receipts {
+		if receipt.due && receipt.binding == c.ackBinding.Load() {
+			receipt.due = false
+			expired = true
 		}
+	}
+	if expired && c.ackTimer != nil && c.ackTimer.Stop() {
+		c.ackTimer.Reset(0)
 	}
 }
 
@@ -131,11 +153,14 @@ func (c *Conn) claimReadAhead(a *readAheadAckAdmission) *readAheadAckBinding {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	a.dispatching = true
-	if a.acknowledged.Load() {
-		return a.binding
+	var acknowledged *readAheadAckBinding
+	for _, receipt := range a.receipts {
+		receipt.dispatching = true
+		if receipt.acknowledged.Load() {
+			acknowledged = receipt.binding
+		}
 	}
-	return nil
+	return acknowledged
 }
 
 // queueAcksLocked updates the queue and its timer while writeMu is held.
@@ -362,7 +387,7 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 		return admission
 	}
 	if requestBindsAuthorizationAtMessage(body, binding.authorizationID, msg.MessageID, 0, allowReCaptcha,
-		binding.keyKind, binding.oldestMsgTime()) {
+		c.signUpClosed, binding.keyKind, binding.oldestMsgTime()) {
 		admission.authBinding = true
 		return admission
 	}
@@ -378,7 +403,9 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 		}}
 	}
 	for i := range admission.held {
-		admission.held[i].readAhead = admission
+		receipt := &readAheadReceipt{binding: binding, messageID: admission.held[i].messageID}
+		admission.held[i].readAhead = receipt
+		admission.receipts = append(admission.receipts, receipt)
 	}
 	return admission
 }
