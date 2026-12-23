@@ -1107,6 +1107,9 @@ func assertHelpConfigSuggestion(t *testing.T, ctx context.Context, raw *tg.Clien
 	if config.SuggestedLangCode != catalog.LanguageEnglish {
 		t.Fatalf("help.getConfig suggested_lang_code = %q, want %q", config.SuggestedLangCode, catalog.LanguageEnglish)
 	}
+	if config.EditTimeLimit != 172800 {
+		t.Fatalf("help.getConfig edit_time_limit = %d, want 172800", config.EditTimeLimit)
+	}
 }
 
 func assertLangpackSmokeCalls(t *testing.T, ctx context.Context, raw *tg.Client, dcID int, artifact catalog.Artifact) {
