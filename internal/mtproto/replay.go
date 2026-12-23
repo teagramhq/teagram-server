@@ -42,6 +42,59 @@ const (
 // unseen msg_id below the replay cache's low-water mark.
 const badMsgIDTooLow = 16
 
+// rpcOwnerLedger remembers who each content request first ran for, for the life
+// of the connection. The replay cache forgets a session when the connection
+// leaves it, so only this stops a resend from running again for someone else.
+// It is guarded by writeMu.
+type rpcOwnerLedger struct {
+	owners map[rpcMessage]rpcOwner
+	order  []rpcMessage
+	// floor is the highest msg_id forgotten to stay within bounds. An unknown
+	// request at or below it may be one of those, so it runs only for the owner
+	// every forgotten request had.
+	forgot     bool
+	floor      int64
+	floorOwner rpcOwner
+	floorMixed bool
+}
+
+type rpcMessage struct{ authKey, session, msgID int64 }
+
+type rpcOwner struct{ userID, authKeyID int64 }
+
+// claim records owner for msg unless it already has one, and reports whether
+// msg may run for owner.
+func (l *rpcOwnerLedger) claim(msg rpcMessage, owner rpcOwner) bool {
+	if first, ok := l.owners[msg]; ok {
+		return first == owner
+	}
+	if l.forgot && msg.msgID <= l.floor && (l.floorMixed || owner != l.floorOwner) {
+		return false
+	}
+	if l.owners == nil {
+		l.owners = make(map[rpcMessage]rpcOwner)
+	}
+	l.owners[msg] = owner
+	l.order = append(l.order, msg)
+	if len(l.order) > rpcReplayMaxEntries {
+		l.forgetOldest()
+	}
+	return true
+}
+
+func (l *rpcOwnerLedger) forgetOldest() {
+	oldest := l.order[0]
+	l.order = l.order[1:]
+	owner := l.owners[oldest]
+	delete(l.owners, oldest)
+	if !l.forgot {
+		l.forgot, l.floor, l.floorOwner = true, oldest.msgID, owner
+		return
+	}
+	l.floor = max(l.floor, oldest.msgID)
+	l.floorMixed = l.floorMixed || owner != l.floorOwner
+}
+
 type rpcReplayVerdict int
 
 const (
@@ -302,6 +355,8 @@ func requestCipherKeyID(req *Request) int64 {
 // dropped while its msg_id remains acceptable, while an unseen request below
 // the low-water mark gets bad_msg_notification 16 so the client can correct it.
 // New requests are rate-limited when the per-connection tombstone budget is full.
+// A request that already ran on this connection for another user or
+// authorization key is dropped, even after the replay cache forgot it.
 func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	writeCtx, cancel := c.boundedWriteContext(context.WithoutCancel(req.Ctx))
 	defer cancel()
@@ -311,10 +366,17 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	layer, known := c.DeclaredLayer()
 	legacyLayer := layercompat.NeedsLegacyConstructors(layer, known)
 	verdict, result := c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, req.MsgID, legacyLayer)
+	sameOwner := c.rpcOwners.claim(
+		rpcMessage{authKey: requestCipherKeyID(req), session: req.SessionID, msgID: req.MsgID},
+		rpcOwner{userID: req.UserID, authKeyID: requestAuthKeyID(req)},
+	)
 	switch verdict {
 	case rpcReplayExecute:
 		c.writeMu.Unlock()
-		return true, nil
+		if !sameOwner {
+			c.log.Info("skipped request that already ran under another authorization")
+		}
+		return sameOwner, nil
 	case rpcReplayDrop:
 		c.writeMu.Unlock()
 		return false, nil

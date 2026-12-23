@@ -247,7 +247,7 @@ type Conn struct {
 	// so the peer reader can distinguish an expired local write from peer loss.
 	activeWriteDeadline     time.Time
 	writeDeadlineGeneration uint64
-	onFrameAdmitted         func(req *Request, bindsAuthorization bool)
+	onFrameAdmitted         func(bindsAuthorization bool)
 	frameReceivedAt         time.Time
 	concurrentRPCs          concurrentRPCSet
 
@@ -282,6 +282,8 @@ type Conn struct {
 	// rpcReplay answers retransmitted requests without running them again.
 	// It is guarded by writeMu and, unlike rpcOutcomes, survives owner changes.
 	rpcReplay rpcReplayCache
+	// rpcOwners is guarded by writeMu and never reset.
+	rpcOwners rpcOwnerLedger
 }
 
 func (c *Conn) setDeclaredLayer(layer int) {

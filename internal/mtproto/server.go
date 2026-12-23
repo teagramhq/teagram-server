@@ -1701,14 +1701,8 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		}
 	}
 	if peerReader != nil {
-		conn.onFrameAdmitted = func(req *Request, bindsAuthorization bool) {
+		conn.onFrameAdmitted = func(bindsAuthorization bool) {
 			published := conn.admitAckBinding(s)
-			binding := conn.ackBinding.Load()
-			if a := frameAckAdmission; !bindsAuthorization &&
-				(a == nil || a.binding != binding || a.authBinding) {
-				req.ackAdmission = dispatchAckAdmission(binding, req)
-				peerReader.takeDispatched(req.ackAdmission)
-			}
 			// Even an ordinary frame can register a newly signed-in key.
 			// Retry frames held while that registration was in progress.
 			if published || !peerReader.enabled || frameAuthHold != bindsAuthorization {

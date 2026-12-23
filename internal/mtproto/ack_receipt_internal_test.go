@@ -14,6 +14,7 @@ import (
 	"github.com/gotd/td/exchange"
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 )
 
 // Copies of one msg_id are queued separately and their deferred enqueues can
@@ -244,13 +245,11 @@ func TestNestedOrdinaryRequestDoesNotHoldReadAheadAck(t *testing.T) {
 	})
 }
 
-// The ACK or the answer dispatch writes for a request binds the queued copies
-// of it as an early receipt would: none may run once the identity has moved.
-// A session switch between the two empties the replay cache, so only the
-// receipt stands between the copy and a second execution. That holds for a
-// frame the reader never classified, such as the first on a socket or the
-// first of another session.
-func TestDispatchReceiptBindsQueuedCopyAcrossReassignment(t *testing.T) {
+// A request that was acknowledged or answered must not run again for another
+// user. A session switch empties the replay cache, so the copy is refused by its
+// receipt or by the record of who the request ran for, including for a frame
+// the reader never classified, such as the first on a socket or of a session.
+func TestCopyIsNotExecutedAgainAcrossReassignment(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name                           string
@@ -343,13 +342,177 @@ func TestDispatchReceiptBindsQueuedCopyAcrossReassignment(t *testing.T) {
 				}
 				synctest.Wait()
 				frames.releaseEOF()
-				if err := <-served; err != nil {
-					t.Errorf("serve = %v, want the copy refused and the socket closed", err)
+				// A copy whose receipt is bound closes the socket; any other is
+				// dropped and leaves it open.
+				if err := <-served; err != nil && !isClientCloseError(err) {
+					t.Errorf("serve = %v, want the copy refused", err)
 				}
 				if got := executed.Load(); got != 1 {
 					t.Errorf("acknowledged request executed %d times, want once", got)
 				}
 			})
 		})
+	}
+}
+
+// A request answered off the serve loop is still running while the loop waits to
+// switch sessions, and a copy of it can arrive during that wait.
+func TestCopyArrivingWhileSessionSwitchWaitsIsNotExecutedAgain(t *testing.T) {
+	t.Parallel()
+	for _, readAhead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readAhead=%t", readAhead), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				wire := &queuedFrameConn{registrationTestFrameConn: newRegistrationTestFrameConn(), in: make(chan []byte)}
+				store := &logoutReadAheadAckStore{key: key}
+				store.user.Store(7)
+				const leadID, msgID, switchID = 1 << 32, 3 << 32, 4 << 32
+				slow := make(chan struct{})
+				var executed atomic.Int32
+				handler := ConcurrentRPCs(HandlerFunc(func(c *Conn, req *Request) error {
+					if req.MsgID == msgID && executed.Add(1) == 1 {
+						<-slow
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), tg.MessagesGetSearchCountersRequestTypeID)
+				server := New(exchange.PrivateKey{}, 2, store, handler, nil)
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConnWithContexts(t.Context(), t.Context(), wire, netip.Addr{}, nil, nil)
+				}()
+				if readAhead {
+					wire.in <- ackTestFrame(t, key, leadID, &tg.HelpGetConfigRequest{})
+				}
+				frame := ackTestFrame(t, key, msgID, &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}})
+				wire.in <- frame
+				wire.in <- ackSessionFrame(t, key, 43, switchID, &tg.HelpGetConfigRequest{})
+				synctest.Wait()
+				wire.in <- frame
+				time.Sleep(ackDelay)
+				synctest.Wait()
+				if !hasAckMessageID(t, wire.registrationTestFrameConn, key, msgID) {
+					t.Fatal("running request was not acknowledged")
+				}
+				store.user.Store(8)
+				close(slow)
+				synctest.Wait()
+				close(wire.in)
+				if err := <-served; err != nil && !isClientCloseError(err) {
+					t.Errorf("serve = %v, want the copy refused", err)
+				}
+				if got := executed.Load(); got != 1 {
+					t.Errorf("acknowledged request executed %d times, want once", got)
+				}
+			})
+		})
+	}
+}
+
+// An entry that changes authorization keeps its container from any early
+// receipt. The requests beside it must still not run again for another user.
+func TestRequestBesideAuthorizationChangeIsNotExecutedAgain(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name                    string
+		mixedFirst, mixedSecond bool
+	}{
+		{name: "container and its copy", mixedFirst: true, mixedSecond: true},
+		{name: "container then the request alone", mixedFirst: true},
+		{name: "request then a container holding it", mixedSecond: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				store := &logoutReadAheadAckStore{key: key}
+				store.user.Store(7)
+				const leadID, msgID, signInID, containerID, switchID = 1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32
+				ordinary := encodeDispatchTestBody(t, &tg.HelpGetConfigRequest{})
+				signIn := encodeDispatchTestBody(t, &tg.AuthSignInRequest{})
+				mixed := ackTestFrame(t, key, containerID, &proto.MessageContainer{Messages: []proto.Message{
+					{ID: msgID, SeqNo: 1, Bytes: len(ordinary), Body: ordinary},
+					{ID: signInID, SeqNo: 1, Bytes: len(signIn), Body: signIn},
+				}})
+				alone := ackTestFrame(t, key, msgID, &tg.HelpGetConfigRequest{})
+				first, second := alone, alone
+				if test.mixedFirst {
+					first = mixed
+				}
+				if test.mixedSecond {
+					second = mixed
+				}
+				frames := newHeldEOFRegistrationFrameConn(
+					ackTestFrame(t, key, leadID, &tg.HelpGetConfigRequest{}),
+					first,
+					ackSessionFrame(t, key, 43, switchID, &tg.HelpGetConfigRequest{}),
+					second,
+				)
+				slow := make(chan struct{})
+				var executed atomic.Int32
+				server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case msgID:
+						if executed.Add(1) == 1 {
+							<-slow
+						}
+					case signInID:
+						return c.SendErr(req, tgerr.New(400, "PHONE_CODE_INVALID"))
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), nil)
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConnWithContexts(t.Context(), t.Context(), frames, netip.Addr{}, nil, nil)
+				}()
+				synctest.Wait()
+				time.Sleep(ackDelay)
+				synctest.Wait()
+				if !hasAckMessageID(t, frames.registrationTestFrameConn, key, msgID) {
+					t.Fatal("slow request was not acknowledged")
+				}
+				store.user.Store(8)
+				close(slow)
+				synctest.Wait()
+				frames.releaseEOF()
+				if err := <-served; err != nil && !isClientCloseError(err) {
+					t.Errorf("serve = %v, want the copy refused", err)
+				}
+				if got := executed.Load(); got != 1 {
+					t.Errorf("acknowledged request executed %d times, want once", got)
+				}
+			})
+		})
+	}
+}
+
+// The ledger is bounded. A request it has forgotten must not pass as new for
+// anyone but the owner the forgotten requests had.
+func TestRPCOwnerLedgerRefusesForgottenRequestForAnotherOwner(t *testing.T) {
+	t.Parallel()
+	var ledger rpcOwnerLedger
+	first, second := rpcOwner{userID: 7, authKeyID: 1}, rpcOwner{userID: 8, authKeyID: 1}
+	msg := func(id int) rpcMessage { return rpcMessage{authKey: 1, session: 42, msgID: int64(id)} }
+	for id := 1; id <= rpcReplayMaxEntries+1; id++ {
+		if !ledger.claim(msg(id), first) {
+			t.Fatalf("new request %d refused", id)
+		}
+	}
+	if len(ledger.owners) != rpcReplayMaxEntries || len(ledger.order) != rpcReplayMaxEntries {
+		t.Fatalf("ledger holds %d owners, %d ids, want %d", len(ledger.owners), len(ledger.order), rpcReplayMaxEntries)
+	}
+	if ledger.claim(msg(1), second) {
+		t.Error("forgotten request passed for another owner")
+	}
+	if !ledger.claim(msg(rpcReplayMaxEntries+2), second) {
+		t.Error("request newer than every forgotten one refused")
+	}
+	// The second owner's request pushed out another of the first's; push out
+	// enough to forget the second's too, after which neither owner is safe.
+	for id := rpcReplayMaxEntries + 3; id <= 2*rpcReplayMaxEntries+2; id++ {
+		ledger.claim(msg(id), first)
+	}
+	if ledger.claim(msg(1), first) || ledger.claim(msg(1), second) {
+		t.Error("forgotten request passed after requests of two owners were forgotten")
 	}
 }
