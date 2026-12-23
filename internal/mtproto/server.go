@@ -1993,11 +1993,12 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// The peer reader also receives frames while the serve loop is idle.
 		// Those can resync an unbound key. A frame queued behind an earlier
 		// request must not run as unbound even if logout suppressed its ACK.
-		// Use the logout result write time when the preceding logout answered; a
+		// When the preceding request removed the user, as a logOut or a staged
+		// password login does, its answer's write time is the boundary; a
 		// read-ahead frame can arrive before this loop starts its next read.
 		frameReceivedBeforeAnswer := conn.frameReceivedAt.Before(readStarted)
-		if revocationAnsweredAt := conn.lastSelfRevocationResultAt.Load(); revocationAnsweredAt != 0 {
-			frameReceivedBeforeAnswer = conn.frameReceivedAt.UnixNano() < revocationAnsweredAt
+		if userRemovedAt := conn.lastUserRemovedResultAt.Load(); userRemovedAt != 0 {
+			frameReceivedBeforeAnswer = conn.frameReceivedAt.UnixNano() < userRemovedAt
 		}
 		if frameReceivedBeforeAnswer && registeredUser != 0 && resolved.userID == 0 &&
 			conn.CipherAuthKeyID() == AuthKeyIDInt64(authKeyID) {
@@ -2053,8 +2054,8 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// observes a same-frame rebind. Signed-in sockets are also registered in
 		// this callback, before the frame can be answered or reach its handler.
 		conn.authorizationBindingRecorded = false
-		// The next serve-loop check compares against this frame's logout result.
-		conn.lastSelfRevocationResultAt.Store(0)
+		// The next serve-loop check compares against this frame's answer.
+		conn.lastUserRemovedResultAt.Store(0)
 		failureStage = "dispatch_rpc"
 		admitRegistration := func(expectedUserID, expectedAuthKeyID int64) error {
 			current, ok, err := resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)

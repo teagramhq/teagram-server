@@ -417,11 +417,13 @@ func requestBindsAuthorization(body *bin.Buffer, authorizationID int64, depth in
 }
 
 func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64, depth int, allowReCaptcha bool) bool {
-	return requestBindsAuthorizationAtMessage(body, authorizationID, 0, depth, allowReCaptcha, true)
+	return requestBindsAuthorizationAtMessage(body, authorizationID, 0, depth, allowReCaptcha, AuthKeyUnknown, time.Time{})
 }
 
-// temporaryKey is the kind of the key the frame was encrypted with.
-func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, temporaryKey bool) bool {
+// keyKind is the kind of the key the frame was encrypted with; AuthKeyUnknown
+// counts every change. A msg_id older than oldest is refused unexecuted, so it
+// changes nothing; oldest is zero when msg_id time is not checked.
+func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha bool, keyKind AuthKeyKind, oldest time.Time) bool {
 	if body == nil {
 		return false
 	}
@@ -441,14 +443,14 @@ func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messa
 		if err := packed.Decode(b); err != nil {
 			return false
 		}
-		return requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha, temporaryKey)
+		return requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha, keyKind, oldest)
 	case proto.MessageContainerTypeID:
 		var container proto.MessageContainer
 		if err := container.Decode(b); err != nil {
 			return false
 		}
 		for _, message := range container.Messages {
-			if requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha, temporaryKey) {
+			if requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha, keyKind, oldest) {
 				return true
 			}
 		}
@@ -456,13 +458,17 @@ func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messa
 	default:
 		var alwaysRefused bool
 		id, alwaysRefused, err = enclosedInvokeMethodID(b, id, allowReCaptcha, messageID)
-		if err != nil || alwaysRefused {
+		if err != nil || alwaysRefused || (!oldest.IsZero() && msgIDTime(messageID).Before(oldest)) {
 			return false
+		}
+		// An unbound temporary key can bind and nothing else here. Every other
+		// kind of key is refused a bind.
+		if keyKind == AuthKeyTemporaryUnbound {
+			return id == tg.AuthBindTempAuthKeyRequestTypeID
 		}
 		switch id {
 		case tg.AuthBindTempAuthKeyRequestTypeID:
-			// Only a temporary key can bind; a permanent key's bind is refused.
-			return temporaryKey
+			return keyKind == AuthKeyUnknown
 		case tg.AuthCheckPasswordRequestTypeID,
 			tg.AuthLogOutRequestTypeID,
 			tg.AuthSignInRequestTypeID,

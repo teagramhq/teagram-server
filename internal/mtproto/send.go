@@ -259,9 +259,10 @@ type Conn struct {
 	rpcOutcomes    [64]rpcOutcome
 	rpcOutcomeNext int
 	rpcOutcomeSize int
-	// lastSelfRevocationResultAt is the write time of the auth.logOut result
-	// that unbound this connection. Other RPC results cannot move this boundary.
-	lastSelfRevocationResultAt atomic.Int64
+	// lastUserRemovedResultAt is the write time of the answer to the request
+	// that took the key's user away: a self-revocation or a staged password
+	// login. Other RPC results cannot move this boundary.
+	lastUserRemovedResultAt atomic.Int64
 
 	// pendingAcks holds the client content messages still owed an
 	// acknowledgement, with their RPC constructor for failure diagnostics, and
@@ -1451,6 +1452,18 @@ func (c *Conn) boundedWriteContext(ctx context.Context) (context.Context, contex
 	return c.shutdown.boundedWriteContext(ctx)
 }
 
+// keyKind classifies the key the current frame was encrypted with.
+func (c *Conn) keyKind() AuthKeyKind {
+	switch {
+	case !c.temporaryKey.Load():
+		return AuthKeyPermanent
+	case c.AuthKeyID() == c.CipherAuthKeyID():
+		return AuthKeyTemporaryUnbound
+	default:
+		return AuthKeyTemporaryBound
+	}
+}
+
 // temporaryKeyExpired reports whether the connection's bound temporary key has
 // reached its expiry on the connection clock. Such a socket receives no updates;
 // its next frame is refused with -404 by the key lookup.
@@ -2002,11 +2015,12 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				if req.rpcResult == "" {
 					req.rpcResult = RPCResultSuccess
 				}
-				// The peer reader can receive a post-logout frame while deadline
-				// cleanup waits for active RPCs. Use the successful write instant
-				// as the boundary before entering that cleanup.
-				if req.rpcResult == RPCResultSuccess && requestIsSelfRevocation(req) {
-					c.lastSelfRevocationResultAt.CompareAndSwap(0, writtenAt.UnixNano())
+				// The peer reader can receive the next frame while deadline cleanup
+				// or lease acquisition is still running. Use the write instant as
+				// the boundary before entering them.
+				if req.rpcResult == RPCResultPasswordRequired ||
+					(req.rpcResult == RPCResultSuccess && requestIsSelfRevocation(req)) {
+					c.lastUserRemovedResultAt.CompareAndSwap(0, writtenAt.UnixNano())
 				}
 			})
 			if sendErr != nil {

@@ -19,6 +19,8 @@ import (
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+
+	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 type afterAnswerFrameConn struct {
@@ -298,13 +300,13 @@ func TestFrameAfterSelfRevocationAnswerIsNotQueued(t *testing.T) {
 					if conn == nil {
 						t.Fatal("deadline cleanup did not capture the connection")
 					}
-					boundary := conn.lastSelfRevocationResultAt.Load()
+					boundary := conn.lastUserRemovedResultAt.Load()
 					for range 10000 {
 						if boundary != 0 {
 							break
 						}
 						runtime.Gosched()
-						boundary = conn.lastSelfRevocationResultAt.Load()
+						boundary = conn.lastUserRemovedResultAt.Load()
 					}
 					allowSecond()
 					select {
@@ -720,6 +722,131 @@ func TestFrameAfterSelfRevocationIgnoresLaterConcurrentResult(t *testing.T) {
 				frames.releaseEOF()
 				if err := <-served; !errors.Is(err, io.EOF) {
 					t.Fatalf("ServeConn = %v, want io.EOF after releasing the scripted connection", err)
+				}
+			})
+		})
+	}
+}
+
+// pendingLoginBoundaryStore stages a pending login on demand and holds the
+// lease acquisition that follows it.
+type pendingLoginBoundaryStore struct {
+	*logoutReadAheadAckStore
+
+	staged         atomic.Bool
+	startedAt      time.Time
+	leaseRequested chan struct{}
+	releaseLease   chan struct{}
+}
+
+func (s *pendingLoginBoundaryStore) Get(ctx context.Context, id [8]byte, lifetime time.Duration) (crypto.AuthKey, int64, bool, PendingLogin, bool, error) {
+	key, user, provisional, pending, ok, err := s.logoutReadAheadAckStore.Get(ctx, id, lifetime)
+	if s.staged.Load() {
+		pending = PendingLogin{UserID: 7, StartedAt: s.startedAt, Remaining: time.Minute}
+	}
+	return key, user, provisional, pending, ok, err
+}
+
+func (s *pendingLoginBoundaryStore) TryAcquireLimitLease(context.Context, int64, string, int, time.Duration) (*store.LimitLease, *store.RateLimitResult, error) {
+	close(s.leaseRequested)
+	<-s.releaseLease
+	return &store.LimitLease{}, nil, nil
+}
+
+func (*pendingLoginBoundaryStore) RenewLimitLease(context.Context, *store.LimitLease, time.Duration) error {
+	return nil
+}
+
+func (*pendingLoginBoundaryStore) ReleaseLimitLease(context.Context, *store.LimitLease) error {
+	return nil
+}
+
+func TestFrameAroundPasswordNeededAnswer(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name         string
+		signIn       bin.Encoder
+		beforeAnswer bool
+	}{
+		{name: "after the answer", signIn: &tg.AuthSignInRequest{}},
+		{name: "after a wrapped request's answer", signIn: &tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.AuthSignInRequest{}}},
+		{name: "before the answer", signIn: &tg.AuthSignInRequest{}, beforeAnswer: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				keys := &pendingLoginBoundaryStore{
+					logoutReadAheadAckStore: &logoutReadAheadAckStore{key: key},
+					startedAt:               time.Now(),
+					leaseRequested:          make(chan struct{}),
+					releaseLease:            make(chan struct{}),
+				}
+				keys.user.Store(7)
+				frames := &afterAnswerFrameConn{
+					heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
+						ackTestFrame(t, key, 1<<32, tt.signIn),
+						ackTestFrame(t, key, 2<<32, &tg.AccountGetPasswordRequest{}),
+					),
+					answerWritten:   make(chan struct{}),
+					secondFrameRead: make(chan struct{}),
+				}
+				var passwordCalls, passwordUser atomic.Int64
+				dispatcher := NewDispatcher()
+				dispatcher.HandleFunc(tg.AuthSignInRequestTypeID, func(c *Conn, req *Request) error {
+					keys.user.Store(0)
+					keys.staged.Store(true)
+					c.MarkPendingLogin(keys.startedAt, time.Minute)
+					if tt.beforeAnswer {
+						frames.markAnswerWritten()
+						<-frames.secondFrameRead
+						time.Sleep(time.Nanosecond)
+					}
+					err := c.SendErr(req, tgerr.New(401, "SESSION_PASSWORD_NEEDED"))
+					time.Sleep(time.Nanosecond)
+					frames.markAnswerWritten()
+					return err
+				})
+				dispatcher.HandleFunc(tg.AccountGetPasswordRequestTypeID, func(c *Conn, req *Request) error {
+					passwordCalls.Add(1)
+					passwordUser.Store(req.UserID)
+					return c.SendResult(req, &tg.BoolTrue{})
+				})
+				server := New(exchange.PrivateKey{}, 2, keys, UnpackInvoke(dispatcher), nil)
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConnModeWithDiagnostics(
+						t.Context(), t.Context(), frames, netip.Addr{}, nil, nil, true, server.handler, nil,
+					)
+				}()
+
+				<-keys.leaseRequested
+				<-frames.secondFrameRead
+				// The loop's next read must start after the frame arrived.
+				time.Sleep(time.Nanosecond)
+				close(keys.releaseLease)
+				synctest.Wait()
+
+				wantCalls := int64(1)
+				if tt.beforeAnswer {
+					wantCalls = 0
+				}
+				if got := passwordCalls.Load(); got != wantCalls {
+					t.Errorf("account.getPassword ran %d times, want %d", got, wantCalls)
+				}
+				if got := passwordUser.Load(); got != 0 {
+					t.Errorf("account.getPassword ran as user %d, want no user", got)
+				}
+				if got := frames.closed.Load(); got != tt.beforeAnswer {
+					t.Errorf("socket closed = %t, want %t", got, tt.beforeAnswer)
+				}
+				if got := server.Registry().TotalConns(); got != 0 {
+					t.Errorf("registered sockets = %d, want 0", got)
+				}
+
+				frames.releaseEOF()
+				if err := <-served; err != nil && !errors.Is(err, io.EOF) {
+					t.Errorf("serve = %v", err)
 				}
 			})
 		})

@@ -102,6 +102,15 @@ func msgIDTimeError(msgID int64, now time.Time) int {
 	}
 }
 
+// oldestExecutableMsgTime is the earliest msg_id time still executed, or zero
+// when msg_id time is not checked.
+func (s *Server) oldestExecutableMsgTime() time.Time {
+	if !s.checkMsgIDTime {
+		return time.Time{}
+	}
+	return s.clock.Now().Add(-msgIDMaxPast)
+}
+
 func msgIDTime(msgID int64) time.Time {
 	// The upper 32 bits are Unix seconds and the lower 32 a binary fraction.
 	frac := time.Duration((uint64(uint32(msgID)) * uint64(time.Second)) >> 32) //nolint:gosec // bounded by one second
@@ -347,18 +356,11 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 
 	// Buffer now holds the plaintext message body.
 	b.ResetTo(msg.Data())
-	keyKind := AuthKeyPermanent
-	if c.temporaryKey.Load() {
-		keyKind = AuthKeyTemporaryUnbound
-		if c.AuthKeyID() != c.CipherAuthKeyID() {
-			keyKind = AuthKeyTemporaryBound
-		}
-	}
 	req := &Request{
 		AuthKeyID:             authKeyIDFromInt64(c.AuthKeyID()),
 		UserID:                userID,
 		Provisional:           provisional,
-		KeyKind:               keyKind,
+		KeyKind:               c.keyKind(),
 		ClientAddr:            clientAddr,
 		RateLimitListener:     slot.rateLimitListener(),
 		conn:                  c,
@@ -382,7 +384,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	}
 	if c.onFrameAdmitted != nil {
 		c.onFrameAdmitted(requestBindsAuthorizationAtMessage(req.Buf, c.AuthKeyID(), req.MsgID, 0,
-			handlerAllowsInvokeWithReCaptcha(handler), req.Temporary()))
+			handlerAllowsInvokeWithReCaptcha(handler), req.KeyKind, s.oldestExecutableMsgTime()))
 	}
 	if scheduled, err := s.dispatchConcurrentRPC(c, req, handler); scheduled {
 		if completeErr := req.completeSessionCreatedBarrier(c, err); completeErr != nil {

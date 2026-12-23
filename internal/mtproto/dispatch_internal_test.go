@@ -2,6 +2,7 @@ package mtproto
 
 import (
 	"testing"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/proto"
@@ -150,7 +151,7 @@ func TestRequestBindsAuthorizationSkipsInvalidInvokeAfterMsgDependencies(t *test
 			body := encodeDispatchTestBody(t, &tg.InvokeAfterMsgRequest{
 				MsgID: test.dependencyID, Query: &tg.AuthLogOutRequest{},
 			})
-			got := requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, 1234, messageID, 0, true, true)
+			got := requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, 1234, messageID, 0, true, AuthKeyPermanent, time.Time{})
 			if got != test.want {
 				t.Fatalf("binding classification = %t, want %t", got, test.want)
 			}
@@ -192,7 +193,7 @@ func TestRequestBindsAuthorizationSkipsRefusedWrapperQueries(t *testing.T) {
 	body := encodeDispatchTestBody(t, &tg.InvokeAfterMsgRequest{
 		MsgID: 1 << 32, Query: &tg.AuthLogOutRequest{},
 	})
-	if !requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, authorizationID, 2<<32, 0, true, true) {
+	if !requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, authorizationID, 2<<32, 0, true, AuthKeyPermanent, time.Time{}) {
 		t.Fatal("dispatchable invokeAfterMsg auth.logOut was not classified as binding")
 	}
 }
@@ -254,12 +255,29 @@ func TestReCaptchaPolicyThroughHandlerDecorators(t *testing.T) {
 	}
 }
 
-func TestRequestBindsAuthorizationOnlyForTemporaryKeyBind(t *testing.T) {
-	body := encodeDispatchTestBody(t, &tg.AuthBindTempAuthKeyRequest{})
-	for _, temporaryKey := range []bool{false, true} {
-		got := requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: body}, 1234, 1<<32, 0, true, temporaryKey)
-		if got != temporaryKey {
-			t.Errorf("temporaryKey=%t: auth.bindTempAuthKey classified as binding = %t", temporaryKey, got)
+func TestRequestBindsAuthorizationFollowsKeyKind(t *testing.T) {
+	bind := encodeDispatchTestBody(t, &tg.AuthBindTempAuthKeyRequest{})
+	signIn := encodeDispatchTestBody(t, &tg.AuthSignInRequest{})
+	for _, test := range []struct {
+		kind       AuthKeyKind
+		wantBind   bool
+		wantSignIn bool
+	}{
+		{kind: AuthKeyPermanent, wantSignIn: true},
+		{kind: AuthKeyTemporaryUnbound, wantBind: true},
+		{kind: AuthKeyTemporaryBound, wantSignIn: true},
+	} {
+		for name, request := range map[string]struct {
+			body []byte
+			want bool
+		}{
+			"auth.bindTempAuthKey": {bind, test.wantBind},
+			"auth.signIn":          {signIn, test.wantSignIn},
+		} {
+			got := requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: request.body}, 1234, 1<<32, 0, true, test.kind, time.Time{})
+			if got != request.want {
+				t.Errorf("key kind %d: %s classified as binding = %t, want %t", test.kind, name, got, request.want)
+			}
 		}
 	}
 }

@@ -784,3 +784,146 @@ func TestReadAheadReceiptsFollowListenerReCaptchaPolicy(t *testing.T) {
 	}
 	releaseOnce()
 }
+
+type resolvedKeyStore struct {
+	*logoutReadAheadAckStore
+
+	resolution AuthKeyResolution
+}
+
+func (s resolvedKeyStore) Resolve(_ context.Context, id [8]byte, _ time.Duration) (AuthKeyResolution, bool, error) {
+	if id != s.key.ID {
+		return AuthKeyResolution{}, false, nil
+	}
+	return s.resolution, true, nil
+}
+
+func TestRefusedTemporaryKeyChangeDoesNotHoldQueuedReceipts(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		bound   bool
+		request bin.Encoder
+	}{
+		{name: "bind on a bound key", bound: true, request: &tg.AuthBindTempAuthKeyRequest{}},
+		{name: "sign in on an unbound key", request: &tg.AuthSignInRequest{}},
+	} {
+		for _, container := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/container=%t", tt.name, container), func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					key := ackTestKey()
+					authorizationID, userID := key.IntID(), int64(0)
+					if tt.bound {
+						authorizationID, userID = key.IntID()+1, 7
+					}
+					const slowID, changeID, nextID = 1 << 32, 2 << 32, 4 << 32
+					change := tt.request
+					if container {
+						body := encodeDispatchTestBody(t, change)
+						change = &proto.MessageContainer{Messages: []proto.Message{{ID: changeID - 4, SeqNo: 1, Bytes: len(body), Body: body}}}
+					}
+					frames := newHeldEOFRegistrationFrameConn(
+						ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
+						ackTestFrame(t, key, changeID, change),
+						ackTestFrame(t, key, nextID, &tg.HelpGetConfigRequest{}),
+					)
+					base := &logoutReadAheadAckStore{key: key}
+					base.user.Store(userID)
+					keys := resolvedKeyStore{
+						logoutReadAheadAckStore: base,
+						resolution: NewTemporaryAuthKeyResolution(
+							key, authorizationID, userID, false, PendingLogin{}, time.Now().Add(time.Hour),
+						),
+					}
+					release := make(chan struct{})
+					server := New(exchange.PrivateKey{}, 2, keys, HandlerFunc(func(c *Conn, req *Request) error {
+						if req.MsgID == slowID {
+							<-release
+						}
+						return c.SendResult(req, &tg.BoolTrue{})
+					}), nil)
+					served := make(chan error, 1)
+					go func() {
+						served <- server.serveConnWithContexts(t.Context(), t.Context(), frames, netip.Addr{}, nil, nil)
+					}()
+					synctest.Wait()
+					time.Sleep(ackDelay)
+					synctest.Wait()
+					if !hasAckMessageID(t, frames.registrationTestFrameConn, key, nextID) {
+						t.Error("request behind a refused change was not acknowledged by ackDelay")
+					}
+					close(release)
+					synctest.Wait()
+					frames.releaseEOF()
+					if err := <-served; !isClientCloseError(err) {
+						t.Errorf("serve = %v, want EOF", err)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestExpiredLogOutDoesNotHoldQueuedReceipts(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name      string
+		age       time.Duration
+		container bool
+		wantAck   bool
+	}{
+		{name: "expired request", age: msgIDMaxPast + time.Minute, wantAck: true},
+		{name: "expired container entry", age: msgIDMaxPast + time.Minute, container: true, wantAck: true},
+		{name: "current request"},
+		{name: "current container entry", container: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				msgID := func(at time.Time) int64 { return int64(proto.NewMessageID(at, proto.MessageFromClient)) }
+				now := time.Now()
+				slowID := msgID(now)
+				logoutID := msgID(now.Add(time.Second - tt.age))
+				containerID := msgID(now.Add(2 * time.Second))
+				nextID := msgID(now.Add(3 * time.Second))
+				frameID, logout := logoutID, bin.Encoder(&tg.AuthLogOutRequest{})
+				if tt.container {
+					body := encodeDispatchTestBody(t, logout)
+					logout = &proto.MessageContainer{Messages: []proto.Message{{ID: logoutID, SeqNo: 1, Bytes: len(body), Body: body}}}
+					frameID = containerID
+				}
+				frames := newHeldEOFRegistrationFrameConn(
+					ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}),
+					ackTestFrame(t, key, frameID, logout),
+					ackTestFrame(t, key, nextID, &tg.HelpGetConfigRequest{}),
+				)
+				release := make(chan struct{})
+				server := New(exchange.PrivateKey{}, 2, &logoutReadAheadAckStore{key: key}, HandlerFunc(func(c *Conn, req *Request) error {
+					if req.MsgID == slowID {
+						<-release
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), nil)
+				server.checkMsgIDTime = true
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConnWithContexts(t.Context(), t.Context(), frames, netip.Addr{}, nil, nil)
+				}()
+				synctest.Wait()
+				time.Sleep(ackDelay)
+				synctest.Wait()
+				if got := hasAckMessageID(t, frames.registrationTestFrameConn, key, nextID); got != tt.wantAck {
+					t.Errorf("following request acknowledged by ackDelay = %t, want %t", got, tt.wantAck)
+				}
+				close(release)
+				synctest.Wait()
+				frames.releaseEOF()
+				if err := <-served; !isClientCloseError(err) {
+					t.Errorf("serve = %v, want EOF", err)
+				}
+			})
+		})
+	}
+}
