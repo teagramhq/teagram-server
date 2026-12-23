@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -241,4 +242,84 @@ func TestNestedOrdinaryRequestDoesNotHoldReadAheadAck(t *testing.T) {
 			t.Errorf("serve = %v, want EOF", err)
 		}
 	})
+}
+
+// The ACK dispatch writes for a slow request binds the queued copies of that
+// request as an early receipt would: none may run once the identity has moved.
+// A session switch between the two empties the replay cache, so only the
+// receipt stands between the copy and a second execution.
+func TestDispatchAckBindsQueuedCopyAcrossReassignment(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name                           string
+		readAhead, container, switched bool
+	}{
+		{name: "first frame"},
+		{name: "read ahead", readAhead: true},
+		{name: "read ahead container", readAhead: true, container: true},
+		{name: "read ahead behind session switch", readAhead: true, switched: true},
+		{name: "read ahead container behind session switch", readAhead: true, container: true, switched: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				store := &logoutReadAheadAckStore{key: key}
+				store.user.Store(7)
+				const leadID, msgID, switchID = 1 << 32, 3 << 32, 4 << 32
+				executedID := int64(msgID)
+				var body bin.Encoder = &tg.HelpGetConfigRequest{}
+				if test.container {
+					executedID = msgID - 4
+					inner := encodeDispatchTestBody(t, body)
+					body = &proto.MessageContainer{Messages: []proto.Message{{ID: executedID, SeqNo: 1, Bytes: len(inner), Body: inner}}}
+				}
+				frame := ackTestFrame(t, key, msgID, body)
+				var sent [][]byte
+				if test.readAhead {
+					sent = append(sent, ackTestFrame(t, key, leadID, &tg.HelpGetConfigRequest{}))
+				}
+				sent = append(sent, frame)
+				if test.switched {
+					sent = append(sent, authorizationFrame(t, key, 43, switchID, &tg.HelpGetConfigRequest{}))
+				}
+				frames := newHeldEOFRegistrationFrameConn(append(sent, frame)...)
+				lead, slow := make(chan struct{}), make(chan struct{})
+				var executed atomic.Int32
+				server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case leadID:
+						<-lead
+					case executedID:
+						if executed.Add(1) == 1 {
+							<-slow
+						}
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), nil)
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConnWithContexts(t.Context(), t.Context(), frames, netip.Addr{}, nil, nil)
+				}()
+				synctest.Wait()
+				close(lead)
+				synctest.Wait()
+				time.Sleep(ackDelay)
+				synctest.Wait()
+				if !hasAckMessageID(t, frames.registrationTestFrameConn, key, executedID) {
+					t.Fatal("slow request was not acknowledged")
+				}
+				store.user.Store(8)
+				close(slow)
+				synctest.Wait()
+				frames.releaseEOF()
+				if err := <-served; err != nil {
+					t.Errorf("serve = %v, want the copy refused and the socket closed", err)
+				}
+				if got := executed.Load(); got != 1 {
+					t.Errorf("acknowledged request executed %d times, want once", got)
+				}
+			})
+		})
+	}
 }

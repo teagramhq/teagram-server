@@ -1,6 +1,7 @@
 package mtproto
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"sync/atomic"
@@ -34,7 +35,11 @@ func needsAck(seqNo int, typeID uint32) bool {
 }
 
 type queuedAck struct {
+	// readAhead is marked acknowledged once this entry is written. While
+	// early is set the entry is still a prefetched receipt, which needs a
+	// fresh key check first.
 	readAhead           *readAheadReceipt
+	early               bool
 	messageID           int64
 	rpcTypeID           uint32
 	typeIDKnown         bool
@@ -115,6 +120,16 @@ func (c *Conn) queueInitialRPCAck(req *Request, rpcTypeID uint32) {
 func (c *Conn) queueAckRecords(admission *readAheadAckAdmission, acks ...queuedAck) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	// The ordinary ACK of a prefetched request binds its queued copies too.
+	if admission != nil {
+		for i := range acks {
+			if j := slices.IndexFunc(admission.receipts, func(r *readAheadReceipt) bool {
+				return r.messageID == acks[i].messageID
+			}); j >= 0 {
+				acks[i].readAhead = admission.receipts[j]
+			}
+		}
+	}
 	c.queueAcksLocked(acks...)
 	// Dispatch can claim a receipt while its flush is reading the key.
 	// Once admitted, the ordinary ACK inherits that expired deadline.
@@ -171,7 +186,7 @@ func (c *Conn) queueAcksLocked(acks ...queuedAck) {
 	// A frame read ahead during an active RPC is queued on arrival and again
 	// when it is dispatched; one entry is enough.
 	for _, ack := range acks {
-		if a := ack.readAhead; a != nil && (a.dispatching || a.binding != c.ackBinding.Load()) {
+		if a := ack.readAhead; ack.early && (a.dispatching || a.binding != c.ackBinding.Load()) {
 			continue
 		}
 		found := false
@@ -179,10 +194,14 @@ func (c *Conn) queueAcksLocked(acks ...queuedAck) {
 			if c.pendingAcks[i].messageID == ack.messageID {
 				// Read-ahead sees an outer wrapper, while dispatch resolves it to
 				// the leaf RPC. A late read-ahead enqueue must not replace that ID.
-				if ack.readAhead == nil && c.pendingAcks[i].readAhead != nil ||
+				// Either record may carry the receipt, so the merged one keeps it.
+				receipt := cmp.Or(c.pendingAcks[i].readAhead, ack.readAhead)
+				early := c.pendingAcks[i].early && ack.early
+				if !ack.early && c.pendingAcks[i].early ||
 					ack.typeIDKnown && (!c.pendingAcks[i].typeIDKnown || ack.typeIDAuthoritative) {
 					c.pendingAcks[i] = ack
 				}
+				c.pendingAcks[i].readAhead, c.pendingAcks[i].early = receipt, early
 				found = true
 				break
 			}
@@ -230,7 +249,7 @@ func (c *Conn) flushAcks() {
 	ordinary := acks[:0]
 	var receipts []queuedAck
 	for _, ack := range acks {
-		if a := ack.readAhead; a == nil {
+		if a := ack.readAhead; !ack.early {
 			ordinary = append(ordinary, ack)
 		} else if a.binding == binding {
 			a.due = true
@@ -356,7 +375,7 @@ func (c *Conn) admitAckBinding(s *Server) bool {
 	// The reader reclassifies queued frames under the new admission. An
 	// obsolete receipt for the same ID would mask its replacement.
 	c.pendingAcks = slices.DeleteFunc(c.pendingAcks, func(ack queuedAck) bool {
-		return ack.readAhead != nil
+		return ack.early
 	})
 	c.ackBinding.Store(&readAheadAckBinding{
 		key: c.authKey, authorizationID: c.AuthKeyID(), userID: c.owner, session: c.sessionID,
@@ -404,7 +423,7 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 	}
 	for i := range admission.held {
 		receipt := &readAheadReceipt{binding: binding, messageID: admission.held[i].messageID}
-		admission.held[i].readAhead = receipt
+		admission.held[i].readAhead, admission.held[i].early = receipt, true
 		admission.receipts = append(admission.receipts, receipt)
 	}
 	return admission

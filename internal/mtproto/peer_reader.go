@@ -133,6 +133,9 @@ func (r *peerFrameReader) run() {
 		case result := <-receiving:
 			receiving = nil
 			ended = result.err != nil
+			// Link a copy on arrival: by the time a hold releases it, dispatch
+			// may have moved on from the frame it repeats.
+			r.adoptReceipts(result.ackAdmission, queue)
 			queue = append(queue, result)
 			buffered += result.frame.Len()
 			if !holdAcks {
@@ -185,11 +188,11 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 	return hold
 }
 
-// adoptReceipts gives each content ID about to be released the receipt of an
+// adoptReceipts gives each content ID not yet released the receipt of an
 // earlier copy under the same admission, so acknowledging or dispatching
 // either copy counts for both.
 func (r *peerFrameReader) adoptReceipts(a *readAheadAckAdmission, ahead []peerFrameResult) {
-	if len(a.held) == 0 {
+	if a == nil || len(a.held) == 0 {
 		return
 	}
 	earlier := make(map[int64]*readAheadReceipt)
