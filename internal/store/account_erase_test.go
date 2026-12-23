@@ -445,13 +445,8 @@ func TestEraseAccountDropsDialogPins(t *testing.T) {
 	if len(erased.Pins) != 0 || len(erased.PeerDialogs.Dialogs) != 0 {
 		t.Errorf("erased account lists pins %v and dialogs %v", erased.Pins, erased.PeerDialogs.Dialogs)
 	}
-	other, err := s.DialogPinsPeerSnapshot(ctx, w.a.ID, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []store.DialogPin{{PeerType: store.PeerTypeChat, PeerID: w.chat.ID}}
-	if !slices.Equal(other.Pins, want) {
-		t.Errorf("other member's pins = %v, want %v", other.Pins, want)
+	if n := countRows(t, s, "user_dialog_pins WHERE owner_id = $1 AND peer_type = $2 AND peer_id = $3", w.a.ID, chat.PeerType, chat.PeerID); n != 1 {
+		t.Errorf("other member has %d pins of the chat, want 1", n)
 	}
 }
 
