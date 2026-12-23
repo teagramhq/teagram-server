@@ -143,9 +143,9 @@ func revokeAccountCredentials(ctx context.Context, qtx Querier, userID int64) ([
 	return keys, nil
 }
 
-// eraseAccountData removes what userID owns. Message copies are deleted the way
-// every other deletion here deletes them, with no pts movement or event: the
-// account has no key left to receive one.
+// eraseAccountData removes what userID owns. Message copies are marked deleted
+// and emptied of content, with no pts movement or event: the account has no key
+// left to receive one.
 func (s *Store) eraseAccountData(ctx context.Context, qtx Querier, userID int64) error {
 	if err := qtx.EraseSecretChatsForUser(ctx, userID); err != nil {
 		return fmt.Errorf("discard secret chats: %w", err)
@@ -157,7 +157,7 @@ func (s *Store) eraseAccountData(ctx context.Context, qtx Querier, userID int64)
 		return fmt.Errorf("delete encrypted send answers: %w", err)
 	}
 
-	localIDs, err := qtx.LiveMessageLocalIDs(ctx, userID)
+	localIDs, err := qtx.MessageLocalIDsForOwner(ctx, userID)
 	if err != nil {
 		return fmt.Errorf("list messages: %w", err)
 	}
@@ -171,8 +171,8 @@ func (s *Store) eraseAccountData(ctx context.Context, qtx Querier, userID int64)
 	if err := lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
 		return err
 	}
-	if err := qtx.DeleteMessagesForOwner(ctx, userID); err != nil {
-		return fmt.Errorf("delete messages: %w", err)
+	if err := qtx.ScrubMessagesForOwner(ctx, userID); err != nil {
+		return fmt.Errorf("scrub messages: %w", err)
 	}
 	if err := qtx.DeleteDialogsForOwner(ctx, userID); err != nil {
 		return fmt.Errorf("delete dialogs: %w", err)

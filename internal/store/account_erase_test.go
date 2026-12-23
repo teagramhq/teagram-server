@@ -751,3 +751,45 @@ func testEraseRace(t *testing.T, op eraseRaceOp, eraseFirst bool) {
 		t.Errorf("%d rows left on the erased account", n)
 	}
 }
+
+// A deleted row still holds what it was sent with, so the erase empties every
+// copy the account owns, including the ones deleted before it.
+func TestEraseAccountScrubsMessageContent(t *testing.T) {
+	t.Parallel()
+	w := newEraseWorld(t)
+	s, ctx := w.s, t.Context()
+	if _, err := s.DeleteMessages(ctx, w.b.ID, []int64{w.bCopy.LocalID}, false); err != nil {
+		t.Fatalf("delete before erase: %v", err)
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if store.StoreUsesSQLiteForTest(s) {
+			query = strings.ReplaceAll(query, "$", "?")
+		}
+		if _, err := store.StoreDBTXForTest(s).Exec(ctx, query, args...); err != nil {
+			t.Fatalf("seed content: %v", err)
+		}
+	}
+	for _, id := range []int64{w.a.ID, w.b.ID} {
+		exec("UPDATE messages SET entities = $2, fwd_post_author = 'Signature' WHERE owner_id = $1",
+			id, `{"entities":[{"type":1,"offset":0,"length":1}]}`)
+		exec("UPDATE messages SET file_id = 5181 WHERE owner_id = $1 AND out", id)
+		exec("UPDATE messages SET sticker_document_id = -5181 WHERE owner_id = $1 AND NOT out", id)
+	}
+	const content = "messages WHERE owner_id = $1 AND (message <> '' OR entities IS NOT NULL " +
+		"OR fwd_post_author IS NOT NULL OR file_id <> 0 OR sticker_document_id IS NOT NULL)"
+	rows := countRows(t, s, "messages WHERE owner_id = $1", w.b.ID)
+	aContent := countRows(t, s, content, w.a.ID)
+
+	eraseAccount(t, s, w.b.ID, time.Now())
+
+	if n := countRows(t, s, "messages WHERE owner_id = $1 AND deleted", w.b.ID); n != rows {
+		t.Errorf("deleted rows kept = %d, want %d", n, rows)
+	}
+	if n := countRows(t, s, content, w.b.ID); n != 0 {
+		t.Errorf("%d of the account's copies still hold content", n)
+	}
+	if n := countRows(t, s, content, w.a.ID); n != aContent {
+		t.Errorf("a's copies with content = %d, want %d", n, aContent)
+	}
+}

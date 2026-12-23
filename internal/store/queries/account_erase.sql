@@ -42,14 +42,18 @@ DELETE FROM encrypted_events WHERE owner_id = sqlc.arg(owner_id)::bigint;
 -- name: DeleteEncryptedSendAnswersForRecipient :exec
 DELETE FROM encrypted_send_answers WHERE recipient_id = sqlc.arg(recipient_id)::bigint;
 
--- name: LiveMessageLocalIDs :many
+-- name: MessageLocalIDsForOwner :many
 SELECT local_id FROM messages
-WHERE owner_id = sqlc.arg(owner_id)::bigint AND NOT deleted
+WHERE owner_id = sqlc.arg(owner_id)::bigint
 ORDER BY local_id;
 
--- name: DeleteMessagesForOwner :exec
-UPDATE messages SET deleted = true
-WHERE owner_id = sqlc.arg(owner_id)::bigint AND NOT deleted;
+-- A deleted row keeps its content, so copies deleted earlier are emptied too.
+-- Ids, peers and dates stay for the rows and events that refer to them.
+-- name: ScrubMessagesForOwner :exec
+UPDATE messages
+SET deleted = true, message = '', entities = NULL, fwd_post_author = NULL,
+    file_id = 0, sticker_document_id = NULL
+WHERE owner_id = sqlc.arg(owner_id)::bigint;
 
 -- name: DeleteDialogsForOwner :exec
 DELETE FROM dialogs WHERE owner_id = sqlc.arg(owner_id)::bigint;

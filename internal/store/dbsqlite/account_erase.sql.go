@@ -62,17 +62,6 @@ func (q *Queries) DeleteEncryptedSendAnswersForRecipient(ctx context.Context, re
 	return err
 }
 
-const deleteMessagesForOwner = `-- name: DeleteMessagesForOwner :exec
-UPDATE messages SET deleted = true
-WHERE owner_id = CAST(?1 AS INTEGER) AND NOT deleted;
-
-`
-
-func (q *Queries) DeleteMessagesForOwner(ctx context.Context, ownerID int64) error {
-	_, err := q.db.ExecContext(ctx, deleteMessagesForOwner, ownerID)
-	return err
-}
-
 const deletePrivacyRulesForOwner = `-- name: DeletePrivacyRulesForOwner :exec
 DELETE FROM user_privacy_rules WHERE owner_id = CAST(?1 AS INTEGER);
 
@@ -168,15 +157,17 @@ func (q *Queries) HoldUserHandle(ctx context.Context, arg HoldUserHandleParams) 
 	return items, nil
 }
 
-const liveMessageLocalIDs = `-- name: LiveMessageLocalIDs :many
+const messageLocalIDsForOwner = `-- name: MessageLocalIDsForOwner :many
 SELECT local_id FROM messages
-WHERE owner_id = CAST(?1 AS INTEGER) AND NOT deleted
+WHERE owner_id = CAST(?1 AS INTEGER)
 ORDER BY local_id;
+
+
 
 `
 
-func (q *Queries) LiveMessageLocalIDs(ctx context.Context, ownerID int64) ([]int64, error) {
-	rows, err := q.db.QueryContext(ctx, liveMessageLocalIDs, ownerID)
+func (q *Queries) MessageLocalIDsForOwner(ctx context.Context, ownerID int64) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, messageLocalIDsForOwner, ownerID)
 	if err != nil {
 		return nil, err
 	}
@@ -205,6 +196,21 @@ WHERE handle = lower(?1)
 
 func (q *Queries) RevokeHandleRegistrationInvites(ctx context.Context, handle string) error {
 	_, err := q.db.ExecContext(ctx, revokeHandleRegistrationInvites, handle)
+	return err
+}
+
+const scrubMessagesForOwner = `-- name: ScrubMessagesForOwner :exec
+UPDATE messages
+SET deleted = true, message = '', entities = NULL, fwd_post_author = NULL,
+    file_id = 0, sticker_document_id = NULL
+WHERE owner_id = CAST(?1 AS INTEGER);
+
+`
+
+// A deleted row keeps its content, so copies deleted earlier are emptied too.
+// Ids, peers and dates stay for the rows and events that refer to them.
+func (q *Queries) ScrubMessagesForOwner(ctx context.Context, ownerID int64) error {
+	_, err := q.db.ExecContext(ctx, scrubMessagesForOwner, ownerID)
 	return err
 }
 

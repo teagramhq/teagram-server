@@ -736,13 +736,13 @@ func (q *sqliteQuerier) DeleteEncryptedSendAnswersForRecipient(ctx context.Conte
 	return normalizeSQLiteQueryError(err)
 }
 
-func (q *sqliteQuerier) DeleteMessagesForOwner(ctx context.Context, ownerID int64) error {
+func (q *sqliteQuerier) ScrubMessagesForOwner(ctx context.Context, ownerID int64) error {
 	sqliteArg0, err := sqliteConvert[int64](ownerID)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		return err
 	}
-	err = q.queries.DeleteMessagesForOwner(ctx, sqliteArg0)
+	err = q.queries.ScrubMessagesForOwner(ctx, sqliteArg0)
 	return normalizeSQLiteQueryError(err)
 }
 
@@ -8946,14 +8946,14 @@ func (q *sqliteQuerier) ListUserRegistrationInvitesAt(ctx context.Context, arg d
 	return convertedResult, nil
 }
 
-func (q *sqliteQuerier) LiveMessageLocalIDs(ctx context.Context, ownerID int64) ([]int64, error) {
+func (q *sqliteQuerier) MessageLocalIDsForOwner(ctx context.Context, ownerID int64) ([]int64, error) {
 	sqliteArg0, err := sqliteConvert[int64](ownerID)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero []int64
 		return zero, err
 	}
-	sqliteResult, err := q.queries.LiveMessageLocalIDs(ctx, sqliteArg0)
+	sqliteResult, err := q.queries.MessageLocalIDsForOwner(ctx, sqliteArg0)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero []int64

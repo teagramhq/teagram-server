@@ -101,7 +101,7 @@ type Querier interface {
 	DeleteDialogsForOwner(ctx context.Context, ownerID int64) error
 	DeleteEncryptedEventsForOwner(ctx context.Context, ownerID int64) error
 	DeleteEncryptedSendAnswersForRecipient(ctx context.Context, recipientID int64) error
-	DeleteMessagesForOwner(ctx context.Context, ownerID int64) error
+	ScrubMessagesForOwner(ctx context.Context, ownerID int64) error
 	DeletePrivacyRulesForOwner(ctx context.Context, ownerID int64) error
 	DeleteSRPChallengesForUser(ctx context.Context, userID int64) error
 	DeleteTemporaryAuthKeysForUser(ctx context.Context, userID int64) error
@@ -527,7 +527,7 @@ type Querier interface {
 	ListRegistrationInvitees(ctx context.Context, inviterUserID int64) ([]db.ListRegistrationInviteesRow, error)
 	ListRegistrationInvites(ctx context.Context) ([]db.ListRegistrationInvitesRow, error)
 	ListUserRegistrationInvitesAt(ctx context.Context, arg db.ListUserRegistrationInvitesAtParams) ([]db.ListUserRegistrationInvitesAtRow, error)
-	LiveMessageLocalIDs(ctx context.Context, ownerID int64) ([]int64, error)
+	MessageLocalIDsForOwner(ctx context.Context, ownerID int64) ([]int64, error)
 	LiveUserIDs(ctx context.Context, ids []int64) ([]int64, error)
 	LivePartKeys(ctx context.Context, keys []string) ([]string, error)
 	LiveProfilePhotosForDeletion(ctx context.Context, arg db.LiveProfilePhotosForDeletionParams) ([]int64, error)
