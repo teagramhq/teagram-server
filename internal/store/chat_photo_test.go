@@ -168,11 +168,9 @@ func TestChatPhotoDownloadEntitlementsFollowCurrentMembershipAndFrozenHistory(t 
 }
 
 func TestSetChatPhotoPersistsCurrentPhotoAndOneHistoryCopyPerMember(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses pgx to inspect persisted chat-photo columns")
 	t.Parallel()
 	ctx := context.Background()
-	dsn := pgtest.DSN(t)
-	s := openStore(t, dsn)
+	s := open(t)
 	a := mustUser(t, s, "+15559150001")
 	b := mustUser(t, s, "+15559150002")
 	chat, err := s.CreateChat(ctx, a.ID, "Photo", []int64{b.ID})
@@ -210,21 +208,14 @@ func TestSetChatPhotoPersistsCurrentPhotoAndOneHistoryCopyPerMember(t *testing.T
 		}
 	}
 
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect to test database: %v", err)
+	current, ok, err := s.ChatByID(ctx, chat.ID)
+	if err != nil || !ok {
+		t.Fatalf("read current chat photo: ok=%v err=%v", ok, err)
 	}
-	t.Cleanup(func() {
-		if err := conn.Close(context.Background()); err != nil {
-			t.Errorf("close test database connection: %v", err)
-		}
-	})
-	var currentFile, currentUploader int64
-	if err := conn.QueryRow(ctx, `SELECT current_photo_file_id, current_photo_uploader_id FROM chats WHERE id = $1`, chat.ID).Scan(&currentFile, &currentUploader); err != nil {
-		t.Fatalf("read current chat photo: %v", err)
-	}
-	if currentFile != photo.ID || currentUploader != a.ID {
-		t.Fatalf("current photo = %d/%d, want file/uploader %d/%d", currentFile, currentUploader, photo.ID, a.ID)
+	if current.CurrentPhotoFileID == nil || *current.CurrentPhotoFileID != photo.ID ||
+		current.CurrentPhotoUploaderID == nil || *current.CurrentPhotoUploaderID != a.ID {
+		t.Fatalf("current photo = %v/%v, want file/uploader %d/%d",
+			current.CurrentPhotoFileID, current.CurrentPhotoUploaderID, photo.ID, a.ID)
 	}
 }
 
@@ -406,11 +397,9 @@ func TestChatPhotoNoopAndRetriesStillCheckLockedAuthority(t *testing.T) {
 }
 
 func TestSetChatPhotoRejectsPreviouslyReferencedOrNonPhotoFiles(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses raw PostgreSQL connections to inspect gallery and file-row state")
 	t.Parallel()
 	ctx := context.Background()
-	dsn := pgtest.DSN(t)
-	s := openStore(t, dsn)
+	s := open(t)
 	a := mustUser(t, s, "+15559150041")
 	b := mustUser(t, s, "+15559150042")
 	chat := chatWith(t, s, a, b)
@@ -428,15 +417,7 @@ func TestSetChatPhotoRejectsPreviouslyReferencedOrNonPhotoFiles(t *testing.T) {
 	}
 
 	gallery := chatPhotoFile(t, s, a.ID)
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect to test database: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := conn.Close(context.Background()); err != nil {
-			t.Errorf("close test database connection: %v", err)
-		}
-	})
+	conn := store.StoreDBTXForTest(s)
 	if _, err := conn.Exec(ctx, `INSERT INTO user_photos (user_id, file_id, client_file_id) VALUES ($1, $2, $3)`, a.ID, gallery.ID, 901); err != nil {
 		t.Fatalf("insert gallery photo: %v", err)
 	}
@@ -503,36 +484,28 @@ func TestDeleteChatClearsPhotoAndReleasesHistoryRetention(t *testing.T) {
 }
 
 func TestChatPhotoFanoutFailureRollsBackPointerVersionAndEvents(t *testing.T) {
-	pgtest.SkipSQLite(t, "installs a PostgreSQL trigger to inject a message-event failure")
 	t.Parallel()
 	ctx := context.Background()
-	dsn := pgtest.DSN(t)
-	s := openStore(t, dsn)
+	s := open(t)
 	a := mustUser(t, s, "+15559150061")
 	b := mustUser(t, s, "+15559150062")
 	chat := chatWith(t, s, a, b)
 	photo := chatPhotoFile(t, s, a.ID)
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect to test database: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := conn.Close(context.Background()); err != nil {
-			t.Errorf("close test database connection: %v", err)
-		}
-	})
-	if _, err := conn.Exec(ctx, `
+	if err := store.StoreExecDialectSQLForTest(ctx, s, `
 		CREATE FUNCTION reject_chat_photo_event() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN RAISE EXCEPTION 'injected message event failure'; END;
 		$$;
 		CREATE TRIGGER reject_chat_photo_event BEFORE INSERT ON message_events
 		FOR EACH ROW EXECUTE FUNCTION reject_chat_photo_event();
+	`, `
+		CREATE TRIGGER reject_chat_photo_event BEFORE INSERT ON message_events
+		BEGIN SELECT RAISE(ABORT, 'injected message event failure'); END
 	`); err != nil {
 		t.Fatalf("install event failure trigger: %v", err)
 	}
 
-	if _, _, _, _, err := s.SetChatPhoto(ctx, chat.ID, a.ID, photo.ID); err == nil {
-		t.Fatal("photo mutation succeeded despite fan-out event failure")
+	if _, _, _, _, err := s.SetChatPhoto(ctx, chat.ID, a.ID, photo.ID); err == nil || !strings.Contains(err.Error(), "injected message event failure") {
+		t.Fatalf("photo mutation = %v, want the injected fan-out event failure", err)
 	}
 	unchanged, ok, err := s.ChatByID(ctx, chat.ID)
 	if err != nil || !ok {
@@ -918,11 +891,9 @@ func TestChatPhotoReferenceCountsAndUnassembledErasureProtection(t *testing.T) {
 }
 
 func TestChatCurrentPhotoForeignKeyRefusesDeletionUntilCleared(t *testing.T) {
-	pgtest.SkipSQLite(t, "checks PostgreSQL foreign-key behavior through pgx")
 	t.Parallel()
 	ctx := context.Background()
-	dsn := pgtest.DSN(t)
-	s := openStore(t, dsn)
+	s := open(t)
 	a := mustUser(t, s, "+15559150101")
 	b := mustUser(t, s, "+15559150102")
 	chat := chatWith(t, s, a, b)
@@ -930,16 +901,14 @@ func TestChatCurrentPhotoForeignKeyRefusesDeletionUntilCleared(t *testing.T) {
 	if _, _, _, _, err := s.SetChatPhoto(ctx, chat.ID, a.ID, photo.ID); err != nil {
 		t.Fatalf("select photo: %v", err)
 	}
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect to test database: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := conn.Close(context.Background()); err != nil {
-			t.Errorf("close test database connection: %v", err)
+	_, err := store.StoreDBTXForTest(s).Exec(ctx, `DELETE FROM files WHERE id = $1`, photo.ID)
+	if store.StoreUsesSQLiteForTest(s) {
+		// SQLite does not report which constraint refused the delete.
+		if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+			t.Fatalf("delete selected photo = %v, want foreign-key failure", err)
 		}
-	})
-	_, err = conn.Exec(ctx, `DELETE FROM files WHERE id = $1`, photo.ID)
+		return
+	}
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.ConstraintName != "chats_current_photo_file_owned_by_uploader" {
 		t.Fatalf("delete selected photo = %v, want RESTRICT foreign-key failure", err)

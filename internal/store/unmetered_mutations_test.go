@@ -108,7 +108,6 @@ func TestUpdateNotifySettingsUnmeteredPersistsAfterMeteredLimit(t *testing.T) {
 }
 
 func TestCreateUserStickerSetReportsUnmeteredPersistsAfterMeteredLimit(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses StorePool for PostgreSQL report-count assertions")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

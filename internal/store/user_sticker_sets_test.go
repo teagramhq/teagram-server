@@ -5,7 +5,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -213,7 +212,6 @@ func TestPollDescriptionCustomEmojiFollowsChannelVisibility(t *testing.T) {
 }
 
 func TestChannelCustomEmojiReferencesRespectMemberHistoryFloor(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses StorePool for PostgreSQL channel-history fixture assertions")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -275,14 +273,14 @@ func TestChannelCustomEmojiReferencesRespectMemberHistoryFloor(t *testing.T) {
 		t.Fatalf("delete second custom emoji set: %v", err)
 	}
 
-	if _, err = store.StorePool(s).Exec(ctx,
+	if _, err = store.StoreDBTXForTest(s).Exec(ctx,
 		`UPDATE channel_participants SET available_min_id=$1 WHERE channel_id=$2 AND user_id=$3`,
 		barrier.LocalID, channel.ID, member.ID,
 	); err != nil {
 		t.Fatalf("raise member history floor: %v", err)
 	}
 	var secondChannelFloor int64
-	if err = store.StorePool(s).QueryRow(ctx,
+	if err = store.StoreDBTXForTest(s).QueryRow(ctx,
 		`SELECT available_min_id FROM channel_participants WHERE channel_id=$1 AND user_id=$2`,
 		secondChannel.ID, member.ID,
 	).Scan(&secondChannelFloor); err != nil {

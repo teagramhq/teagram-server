@@ -253,7 +253,6 @@ func TestResendKeepsAnswerAfterSenderBlocksRecipient(t *testing.T) {
 }
 
 func TestWithheldMessageFollowUpsReachOnlySender(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses StorePool raw SQL to count reaction rows")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -275,7 +274,7 @@ func TestWithheldMessageFollowUpsReachOnlySender(t *testing.T) {
 		t.Fatalf("react: targets=%+v err=%v, want only the sender's copy", targets, err)
 	}
 	var orphans int
-	if err = store.StorePool(s).QueryRow(ctx, `SELECT count(*) FROM message_reactions WHERE owner_id = $1`, b.ID).Scan(&orphans); err != nil {
+	if err = store.StoreDBTXForTest(s).QueryRow(ctx, `SELECT count(*) FROM message_reactions WHERE owner_id = $1`, b.ID).Scan(&orphans); err != nil {
 		t.Fatalf("count recipient reactions: %v", err)
 	}
 	if orphans != 0 {

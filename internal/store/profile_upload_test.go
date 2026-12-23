@@ -168,15 +168,10 @@ type profileDB struct {
 	receiptTime  time.Time
 }
 
-func profileSnapshot(t *testing.T, ctx context.Context, dsn string, owner, clientFileID int64) profileDB {
+func profileSnapshot(t *testing.T, ctx context.Context, s *store.Store, owner, clientFileID int64) profileDB {
 	t.Helper()
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	defer func() { _ = conn.Close(ctx) }() //nolint:errcheck // best-effort close
-
-	var s profileDB
+	conn := store.StoreDBTXForTest(s)
+	var snap profileDB
 	row := conn.QueryRow(ctx, `
 		SELECT
 		  (SELECT count(*) FROM files WHERE uploader_id = $1),
@@ -184,25 +179,25 @@ func profileSnapshot(t *testing.T, ctx context.Context, dsn string, owner, clien
 		  (SELECT coalesce(sum(size), 0) FROM files WHERE uploader_id = $1),
 		  (SELECT count(*) FROM user_photos WHERE user_id = $1),
 		  (SELECT count(*) FROM profile_upload_receipt WHERE user_id = $1)`, owner)
-	if err := row.Scan(&s.fileRows, &s.storedRows, &s.chargedBytes, &s.galleryRows, &s.receiptRows); err != nil {
+	if err := row.Scan(&snap.fileRows, &snap.storedRows, &snap.chargedBytes, &snap.galleryRows, &snap.receiptRows); err != nil {
 		t.Fatalf("scan counts: %v", err)
 	}
 	row = conn.QueryRow(ctx, `
 		SELECT state, file_id, request_size, part_count, updated_at
 		FROM profile_upload_receipt WHERE user_id = $1 AND client_file_id = $2`, owner, clientFileID)
-	err = row.Scan(&s.receiptState, &s.receiptFile, &s.receiptSize, &s.receiptParts, &s.receiptTime)
+	err := row.Scan(&snap.receiptState, &snap.receiptFile, &snap.receiptSize, &snap.receiptParts, &snap.receiptTime)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		return s
+		return snap
 	case err != nil:
 		t.Fatalf("scan receipt: %v", err)
 	}
-	s.receiptFound = true
+	snap.receiptFound = true
 	row = conn.QueryRow(ctx, `SELECT current_file_id, mutation_revision FROM profile_photo_state WHERE user_id = $1`, owner)
-	if err := row.Scan(&s.currentFile, &s.revision); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if err := row.Scan(&snap.currentFile, &snap.revision); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("scan state: %v", err)
 	}
-	return s
+	return snap
 }
 
 // The objsubid half of pg_locks' advisory rows, as Postgres writes them: a
@@ -292,7 +287,7 @@ func profileUploadSession(t *testing.T, ctx context.Context, conn *pgx.Conn, own
 }
 
 func TestProfileUploadSessionScopesLocksToObserverDatabase(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
+	pgtest.SkipSQLite(t, "inspects PostgreSQL advisory locks through pg_locks")
 	t.Parallel()
 	ctx := context.Background()
 	observerDSN := pgtest.DSN(t)
@@ -456,7 +451,7 @@ func (f *profileFixture) upload(clientFileID int64, parts, galleryCap int, quota
 }
 
 func TestProfileUploadUnlockWarningPreservesSuccessfulReceipt(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL advisory unlock and the unported UpsertUploadPart query")
+	pgtest.SkipSQLite(t, "tests PostgreSQL advisory unlock failure handling")
 	var logOutput bytes.Buffer
 	ctx := context.Background()
 	blobs := newProfileBlobs(t)
@@ -517,7 +512,7 @@ func (f *profileFixture) blobHas(fileID int64) bool {
 // upload at the same time, and the answer is one stored file, one gallery entry,
 // one lifetime charge, and the same identity in both responses.
 func TestProfileUploadConcurrentIdenticalUploadsOneCharge(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
+	pgtest.SkipSQLite(t, "opens two Stores on one database, which SQLite refuses")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -572,7 +567,7 @@ func TestProfileUploadConcurrentIdenticalUploadsOneCharge(t *testing.T) {
 		t.Fatalf("the winner reports %+v, want the validated stored photo", winner.File)
 	}
 
-	snap := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	snap := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if snap.fileRows != 1 {
 		t.Fatalf("files rows = %d, want 1", snap.fileRows)
 	}
@@ -605,7 +600,6 @@ func TestProfileUploadConcurrentIdenticalUploadsOneCharge(t *testing.T) {
 // If the receipt lookup did not precede the part reads, this request would die on
 // the vanished parts exactly as the pre-receipt path does.
 func TestProfileUploadCompletedRetryAfterPartsCleanupMakesNoChange(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -615,7 +609,7 @@ func TestProfileUploadCompletedRetryAfterPartsCleanupMakesNoChange(t *testing.T)
 	if err != nil {
 		t.Fatalf("first upload: %v", err)
 	}
-	before := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	before := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	putsBefore := len(f.blobs.filePuts())
 
 	if _, err := f.s.DeleteUploadParts(ctx, f.owner, 7); err != nil {
@@ -643,7 +637,7 @@ func TestProfileUploadCompletedRetryAfterPartsCleanupMakesNoChange(t *testing.T)
 		t.Fatalf("retry reported revision %d, stored %d", retry.MutationRevision, before.revision)
 	}
 
-	after := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	after := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if puts := len(f.blobs.filePuts()); puts != putsBefore {
 		t.Fatalf("blob Puts went from %d to %d; a completed key must not Put", putsBefore, puts)
 	}
@@ -673,7 +667,6 @@ func TestProfileUploadCompletedRetryAfterPartsCleanupMakesNoChange(t *testing.T)
 // request under that key with one error, whether the change is the declared part
 // count, the measured size, or the payload digest.
 func TestProfileUploadRejectsChangedContentUnderSameKey(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -710,7 +703,7 @@ func TestProfileUploadRejectsChangedContentUnderSameKey(t *testing.T) {
 	}
 
 	// None of the three rejections wrote anything.
-	snap := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	snap := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if snap.fileRows != 1 || snap.galleryRows != 1 {
 		t.Fatalf("the rejections changed the rows: files=%d gallery=%d", snap.fileRows, snap.galleryRows)
 	}
@@ -733,7 +726,7 @@ func TestProfileUploadRejectsChangedContentUnderSameKey(t *testing.T) {
 // no bare messaging owner key. The gallery lane bounds itself in-process, so it
 // claims no slot from the shared assembly budget
 func TestProfileUploadPausedPutDoesNotHoldMessagingOwnerLock(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
+	pgtest.SkipSQLite(t, "inspects PostgreSQL advisory locks and opens a second Store on one database")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -855,7 +848,7 @@ func TestProfileUploadPausedPutDoesNotHoldMessagingOwnerLock(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("the upload did not finish after the Put was released")
 	}
-	snap := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	snap := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if snap.storedRows != 1 || snap.galleryRows != 1 || snap.receiptState != 1 {
 		t.Fatalf("the upload did not land: %+v", snap)
 	}
@@ -877,7 +870,7 @@ func TestProfileUploadPausedPutDoesNotHoldMessagingOwnerLock(t *testing.T) {
 // it, and no lock is taken after the file hold that a receipt/state/file
 // writer would conflict with.
 func TestProfileUploadCompletionLockOrderIsReceiptStateThenFile(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
+	pgtest.SkipSQLite(t, "asserts PostgreSQL row, table and advisory lock order")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -890,7 +883,7 @@ func TestProfileUploadCompletionLockOrderIsReceiptStateThenFile(t *testing.T) {
 		})); !errors.Is(err, failed) {
 		t.Fatalf("want the first assembly to fail, got %v", err)
 	}
-	pending := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	pending := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if !pending.receiptFound || pending.receiptState != 0 {
 		t.Fatalf("the first attempt left no pending receipt: %+v", pending)
 	}
@@ -1079,7 +1072,7 @@ func TestProfileUploadCompletionLockOrderIsReceiptStateThenFile(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("the upload did not finish")
 	}
-	snap := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	snap := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if snap.storedRows != 1 || snap.galleryRows != 1 || snap.receiptState != 1 {
 		t.Fatalf("the completion did not land: %+v", snap)
 	}
@@ -1090,7 +1083,6 @@ func TestProfileUploadCompletionLockOrderIsReceiptStateThenFile(t *testing.T) {
 // full, and a new key over the cap is refused before any allocation, charge or
 // Put.
 func TestProfileUploadReceiptPrecedesPartsAllocationAndCap(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1119,7 +1111,7 @@ func TestProfileUploadReceiptPrecedesPartsAllocationAndCap(t *testing.T) {
 	if !errors.Is(capErr, store.ErrProfileGalleryCap) {
 		t.Fatalf("over cap: want ErrProfileGalleryCap, got %v", capErr)
 	}
-	snap := profileSnapshot(t, ctx, f.dsn, f.owner, 8)
+	snap := profileSnapshot(t, ctx, f.s, f.owner, 8)
 	if snap.receiptFound {
 		t.Fatalf("a cap refusal created a receipt for the new key: %+v", snap)
 	}
@@ -1135,7 +1127,6 @@ func TestProfileUploadReceiptPrecedesPartsAllocationAndCap(t *testing.T) {
 }
 
 func TestDeletingCurrentProfilePhotoFreesGalleryCapacity(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1163,7 +1154,7 @@ func TestDeletingCurrentProfilePhotoFreesGalleryCapacity(t *testing.T) {
 	if len(deleted) != 1 || deleted[0] != second.File.ID {
 		t.Fatalf("deleted ids = %v, want [%d]", deleted, second.File.ID)
 	}
-	cleared := profileSnapshot(t, ctx, f.dsn, f.owner, 8)
+	cleared := profileSnapshot(t, ctx, f.s, f.owner, 8)
 	if cleared.galleryRows != 1 || cleared.currentFile.Valid {
 		t.Fatalf("deleting the current photo promoted another entry: %+v", cleared)
 	}
@@ -1178,7 +1169,7 @@ func TestDeletingCurrentProfilePhotoFreesGalleryCapacity(t *testing.T) {
 	if third.File.ID == first.File.ID || third.File.ID == second.File.ID {
 		t.Fatalf("new photo reused a deleted or existing file id: %d", third.File.ID)
 	}
-	after := profileSnapshot(t, ctx, f.dsn, f.owner, 9)
+	after := profileSnapshot(t, ctx, f.s, f.owner, 9)
 	if after.galleryRows != 2 || after.currentFile.Int64 != third.File.ID {
 		t.Fatalf("freed gallery slot was not reusable: %+v", after)
 	}
@@ -1188,7 +1179,6 @@ func TestDeletingCurrentProfilePhotoFreesGalleryCapacity(t *testing.T) {
 // blob write fails and nothing about the upload is visible. No gallery entry, no
 // selection change, no stored row, no object in the blob store.
 func TestProfileUploadFailedPutLeavesNoLiveGallery(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1206,7 +1196,7 @@ func TestProfileUploadFailedPutLeavesNoLiveGallery(t *testing.T) {
 		t.Fatalf("a failed Put returned identity %d", first.File.ID)
 	}
 
-	snap := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	snap := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if snap.galleryRows != 0 {
 		t.Fatalf("a failed Put created %d gallery entries", snap.galleryRows)
 	}
@@ -1234,7 +1224,6 @@ func TestProfileUploadFailedPutLeavesNoLiveGallery(t *testing.T) {
 // the other completion failure: the bytes were written, the validation said no,
 // and the published state is unchanged.
 func TestProfileUploadInvalidDimensionsLeavesNoLiveGallery(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1250,7 +1239,7 @@ func TestProfileUploadInvalidDimensionsLeavesNoLiveGallery(t *testing.T) {
 	if !errors.Is(err, store.ErrInvalidPhotoDimensions) {
 		t.Fatalf("want ErrInvalidPhotoDimensions, got %v", err)
 	}
-	snap := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	snap := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if snap.galleryRows != 0 || snap.storedRows != 0 || snap.currentFile.Valid {
 		t.Fatalf("a rejected photo published state: %+v", snap)
 	}
@@ -1264,7 +1253,6 @@ func TestProfileUploadInvalidDimensionsLeavesNoLiveGallery(t *testing.T) {
 // carries the charge and the assembly claim, so the lifetime charge stays at one
 // photo.
 func TestProfileUploadPendingRestartReusesChargedRow(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1277,7 +1265,7 @@ func TestProfileUploadPendingRestartReusesChargedRow(t *testing.T) {
 		})); !errors.Is(err, failed) {
 		t.Fatalf("want the assembly failure, got %v", err)
 	}
-	charged := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	charged := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if charged.chargedBytes != profilePhotoSize {
 		t.Fatalf("the pending row's charge is %d bytes, want %d", charged.chargedBytes, profilePhotoSize)
 	}
@@ -1288,16 +1276,19 @@ func TestProfileUploadPendingRestartReusesChargedRow(t *testing.T) {
 
 	// A new process, as a restart is: same database, same parts, no memory of the
 	// dead assembly.
-	restarted := profileStoreOn(t, f.blobs, f.dsn)
-	res, err := restarted.ProfileUpload(ctx, profileRequest(f.owner, 7, 2, 0, profilePhotoSize,
-		func(a store.ProfileAssembly) (store.PhotoDimensions, error) { return profileWriteBlob(restarted, a) }))
+	if err := f.s.Close(); err != nil {
+		t.Fatalf("stop the first process: %v", err)
+	}
+	f.s = profileStoreOn(t, f.blobs, f.dsn)
+	res, err := f.s.ProfileUpload(ctx, profileRequest(f.owner, 7, 2, 0, profilePhotoSize,
+		func(a store.ProfileAssembly) (store.PhotoDimensions, error) { return profileWriteBlob(f.s, a) }))
 	if err != nil {
 		t.Fatalf("restart: %v", err)
 	}
 	if res.File.ID != fileID {
 		t.Fatalf("the restart allocated file %d; the pending receipt's row is %d", res.File.ID, fileID)
 	}
-	after := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	after := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if after.fileRows != 1 {
 		t.Fatalf("the restart left %d file rows, want 1", after.fileRows)
 	}
@@ -1319,7 +1310,6 @@ func TestProfileUploadPendingRestartReusesChargedRow(t *testing.T) {
 // half of the restart rule: the row was aged out, so its charge is already gone,
 // and only then may a new row be allocated.
 func TestProfileUploadPendingRestartAllocatesOnlyWhenChargedRowAbsent(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1332,7 +1322,7 @@ func TestProfileUploadPendingRestartAllocatesOnlyWhenChargedRowAbsent(t *testing
 		})); !errors.Is(err, failed) {
 		t.Fatalf("want the assembly failure, got %v", err)
 	}
-	before := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	before := profileSnapshot(t, ctx, f.s, f.owner, 7)
 
 	// The eraser retires the aged unstored row. The future cutoff is what the
 	// eraser's own tests use, and the receipt's foreign key is what nulls the
@@ -1340,7 +1330,7 @@ func TestProfileUploadPendingRestartAllocatesOnlyWhenChargedRowAbsent(t *testing
 	if _, err := f.s.SweepMediaErasure(ctx, future(), store.ErasureScanBatch); err != nil {
 		t.Fatalf("erasure sweep: %v", err)
 	}
-	aged := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	aged := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if aged.fileRows != 0 {
 		t.Fatalf("the age-out sweep left %d file rows", aged.fileRows)
 	}
@@ -1351,16 +1341,19 @@ func TestProfileUploadPendingRestartAllocatesOnlyWhenChargedRowAbsent(t *testing
 		t.Fatalf("the receipt did not survive with a null pointer: %+v", aged)
 	}
 
-	restarted := profileStoreOn(t, f.blobs, f.dsn)
-	res, err := restarted.ProfileUpload(ctx, profileRequest(f.owner, 7, 2, 0, 1<<30,
-		func(a store.ProfileAssembly) (store.PhotoDimensions, error) { return profileWriteBlob(restarted, a) }))
+	if err := f.s.Close(); err != nil {
+		t.Fatalf("stop the first process: %v", err)
+	}
+	f.s = profileStoreOn(t, f.blobs, f.dsn)
+	res, err := f.s.ProfileUpload(ctx, profileRequest(f.owner, 7, 2, 0, 1<<30,
+		func(a store.ProfileAssembly) (store.PhotoDimensions, error) { return profileWriteBlob(f.s, a) }))
 	if err != nil {
 		t.Fatalf("restart after age-out: %v", err)
 	}
 	if res.File.ID == before.receiptFile.Int64 {
 		t.Fatalf("the restart reused the retired row %d", res.File.ID)
 	}
-	after := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	after := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if after.fileRows != 1 || after.storedRows != 1 {
 		t.Fatalf("after the age-out restart: %+v", after)
 	}
@@ -1377,7 +1370,6 @@ func TestProfileUploadPendingRestartAllocatesOnlyWhenChargedRowAbsent(t *testing
 // same answer a deleted key always gets, keeps its identifiers, and does not pin
 // the photo's bytes against reclamation.
 func TestProfileUploadTerminalReceiptRejectsRetryUniformly(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1389,21 +1381,17 @@ func TestProfileUploadTerminalReceiptRejectsRetryUniformly(t *testing.T) {
 
 	// What the gallery delete slice will do: clear the pointer, remove the entry,
 	// terminalize the receipt with its file reference dropped.
-	conn, err := pgx.Connect(ctx, f.dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	defer func() { _ = conn.Close(ctx) }() //nolint:errcheck // best-effort close
+	conn := store.StoreDBTXForTest(f.s)
 	if _, err := conn.Exec(ctx, `UPDATE profile_photo_state SET current_file_id = NULL WHERE user_id = $1`, f.owner); err != nil {
 		t.Fatalf("clear current: %v", err)
 	}
 	if _, err := conn.Exec(ctx, `DELETE FROM user_photos WHERE user_id = $1 AND client_file_id = 7`, f.owner); err != nil {
 		t.Fatalf("delete gallery entry: %v", err)
 	}
-	if _, err := conn.Exec(ctx, `
-		UPDATE profile_upload_receipt
-		SET state = 2, file_id = NULL, updated_at = now()
-		WHERE user_id = $1 AND client_file_id = 7`, f.owner); err != nil {
+	const terminalize = `UPDATE profile_upload_receipt SET state = 2, file_id = NULL, updated_at = %s
+		WHERE user_id = $1 AND client_file_id = 7`
+	if err := store.StoreExecDialectSQLForTest(ctx, f.s, fmt.Sprintf(terminalize, "now()"),
+		fmt.Sprintf(terminalize, "sqlite_now_unix_micros()"), f.owner); err != nil {
 		t.Fatalf("terminalize receipt: %v", err)
 	}
 
@@ -1428,7 +1416,7 @@ func TestProfileUploadTerminalReceiptRejectsRetryUniformly(t *testing.T) {
 	}
 
 	// The retry of the deleted key wrote nothing.
-	snap := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	snap := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if snap.fileRows != 2 {
 		t.Fatalf("the deleted-key retry allocated a row: files=%d", snap.fileRows)
 	}
@@ -1474,7 +1462,6 @@ func TestProfileUploadTerminalReceiptRejectsRetryUniformly(t *testing.T) {
 // media erasure all leave the row in place, so the retry identity survives as
 // long as the schema says it must.
 func TestProfileUploadIntroducesNoReceiptCompaction(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1493,7 +1480,7 @@ func TestProfileUploadIntroducesNoReceiptCompaction(t *testing.T) {
 		t.Fatalf("media erasure: %v", err)
 	}
 
-	snap := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	snap := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if snap.receiptRows != 1 {
 		t.Fatalf("receipts after the sweeps = %d, want 1", snap.receiptRows)
 	}
@@ -1607,7 +1594,6 @@ func profileAssembledObjects(tb testing.TB, dir string) int {
 // for the rest of the key's life. The quota here is not the subject, so it is
 // roomy; the one-photo quota is the two-process test's job.
 func TestProfileUploadPartReplacementDuringMeasurement(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses pgx connections to inspect upload receipt state")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -1629,7 +1615,7 @@ func TestProfileUploadPartReplacementDuringMeasurement(t *testing.T) {
 
 	const quota = 1 << 20
 	res1, err1 := f.upload(7, 2, 1, quota)
-	snap := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	snap := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if err1 == nil {
 		// A success is only legitimate when the recorded size is the size
 		// the digest covered: one set of parts, not two.
@@ -1663,7 +1649,7 @@ func TestProfileUploadPartReplacementDuringMeasurement(t *testing.T) {
 	if err1 == nil && res1.File.ID != res2.File.ID {
 		t.Fatalf("the retry served a different identity: first upload %d, retry %d", res1.File.ID, res2.File.ID)
 	}
-	if snap = profileSnapshot(t, ctx, f.dsn, f.owner, 7); snap.fileRows != 1 || snap.storedRows != 1 ||
+	if snap = profileSnapshot(t, ctx, f.s, f.owner, 7); snap.fileRows != 1 || snap.storedRows != 1 ||
 		snap.chargedBytes != 220 || snap.galleryRows != 1 || !snap.receiptFound ||
 		snap.receiptState != 1 || snap.receiptSize != 220 || snap.receiptParts != 2 || snap.revision != 1 {
 		t.Fatalf("state after the coherent retry: %+v", snap)
@@ -1952,7 +1938,7 @@ func profileAdvisoryByApp(t *testing.T, ctx context.Context, conn *pgx.Conn, own
 }
 
 func TestProfileUploadTwoProcessRetryObservedOverlap(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
+	pgtest.SkipSQLite(t, "runs two processes on one database, which SQLite refuses")
 	if testing.Short() {
 		t.Skip("two OS processes: skipped under -short")
 	}
@@ -2122,7 +2108,7 @@ func TestProfileUploadTwoProcessRetryObservedOverlap(t *testing.T) {
 	if parentBlobs.filePuts() != nil && len(parentBlobs.filePuts()) != 0 {
 		t.Fatalf("the parent wrote a Put: %v", parentBlobs.filePuts())
 	}
-	snap := profileSnapshot(t, ctx, dsn, ownerID, profileChildFile)
+	snap := profileSnapshot(t, ctx, ps, ownerID, profileChildFile)
 	if snap.fileRows != 1 || snap.storedRows != 1 || snap.chargedBytes != profilePhotoSize ||
 		snap.galleryRows != 1 || snap.receiptRows != 1 || snap.receiptState != 1 || snap.revision != 1 {
 		t.Fatalf("state after two processes at one-photo quota: %+v", snap)
@@ -2276,11 +2262,11 @@ func TestProfileUploadPausedPutLeavesAssemblySlotsForMessaging(t *testing.T) {
 	if puts := blobs.filePuts(); len(puts) != 1 {
 		t.Fatalf("file Puts = %d (%v), want 1: the gallery assembly only, its duplicates replay", len(puts), puts)
 	}
-	if otherSnap := profileSnapshot(t, ctx, dsn, ownerB.ID, 7); otherSnap.fileRows != 1 ||
+	if otherSnap := profileSnapshot(t, ctx, s, ownerB.ID, 7); otherSnap.fileRows != 1 ||
 		otherSnap.storedRows != 1 || otherSnap.chargedBytes != 10 || other.ID <= 0 {
 		t.Fatalf("the other owner's assembly did not publish a stored row: %+v", otherSnap)
 	}
-	snap := profileSnapshot(t, ctx, dsn, ownerA.ID, 7)
+	snap := profileSnapshot(t, ctx, s, ownerA.ID, 7)
 	if snap.fileRows != 1 || snap.storedRows != 1 || snap.chargedBytes != quota ||
 		snap.galleryRows != 1 || snap.receiptState != 1 || snap.revision != 1 {
 		t.Fatalf("gallery owner's state after the paused Put and its duplicates: %+v", snap)
@@ -2297,7 +2283,7 @@ func TestProfileUploadPausedPutLeavesAssemblySlotsForMessaging(t *testing.T) {
 // original parts are restored. In particular, a changed pending size must not
 // grow the charged row concurrently with a messaging allocation.
 func TestProfileUploadPendingChangeRejectedBeforeQuotaRace(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL upload locking and the unported UpsertUploadPart query")
+	pgtest.SkipSQLite(t, "writes while the upload completion transaction is open, which the SQLite single writer blocks")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -2318,7 +2304,7 @@ func TestProfileUploadPendingChangeRejectedBeforeQuotaRace(t *testing.T) {
 	const quota = profilePhotoSize + 100
 	_, err1 := f.upload(7, 2, 1, quota)
 	store.ProfilePartsBeforeAssembleHook(f.s, prev)
-	snap := profileSnapshot(t, ctx, f.dsn, f.owner, 7)
+	snap := profileSnapshot(t, ctx, f.s, f.owner, 7)
 	if !errors.Is(err1, store.ErrUploadPartMissing) {
 		t.Fatalf("post-digest replacement: want a refused part read at the assembly, got %v", err1)
 	}
@@ -2371,7 +2357,7 @@ func TestProfileUploadPendingChangeRejectedBeforeQuotaRace(t *testing.T) {
 	if !finishedBeforePut {
 		retry = <-uploadDone
 	}
-	if snap = profileSnapshot(t, ctx, f.dsn, f.owner, 7); snap.chargedBytes > quota {
+	if snap = profileSnapshot(t, ctx, f.s, f.owner, 7); snap.chargedBytes > quota {
 		t.Fatalf("gallery growth and messaging allocation exceeded quota %d: charged %d bytes", quota, snap.chargedBytes)
 	}
 	if !errors.Is(retry.err, store.ErrProfileUploadConflict) {
@@ -2394,7 +2380,7 @@ func TestProfileUploadPendingChangeRejectedBeforeQuotaRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retry after restoring original parts: %v", err)
 	}
-	if snap = profileSnapshot(t, ctx, f.dsn, f.owner, 7); snap.fileRows != 2 || snap.storedRows != 1 ||
+	if snap = profileSnapshot(t, ctx, f.s, f.owner, 7); snap.fileRows != 2 || snap.storedRows != 1 ||
 		snap.chargedBytes != quota || snap.galleryRows != 1 || !snap.receiptFound || snap.receiptState != 1 ||
 		snap.receiptSize != profilePhotoSize || snap.receiptParts != 2 || snap.revision != 1 {
 		t.Fatalf("state after restoring original parts: %+v", snap)
@@ -2451,7 +2437,7 @@ func TestProfileUploadRefusesWhenBudgetHasNoSpareSlot(t *testing.T) {
 	if !errors.Is(err, store.ErrProfileUploadNoCapacity) {
 		t.Fatalf("gallery upload with no reservable capacity: want ErrProfileUploadNoCapacity, got %v", err)
 	}
-	if snap := profileSnapshot(t, ctx, dsn, owner.ID, 7); snap.fileRows != 0 || snap.receiptRows != 0 || snap.galleryRows != 0 {
+	if snap := profileSnapshot(t, ctx, s, owner.ID, 7); snap.fileRows != 0 || snap.receiptRows != 0 || snap.galleryRows != 0 {
 		t.Fatalf("the refusal left state behind: %+v", snap)
 	}
 	if puts := blobs.filePuts(); len(puts) != 0 {
