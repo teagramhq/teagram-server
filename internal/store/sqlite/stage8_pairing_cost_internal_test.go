@@ -28,10 +28,10 @@ var (
 	stickerSetsBySearchCandidatesSQL string
 )
 
-var pairingArgPattern = regexp.MustCompile(`sqlc\.arg\(([a-z_]+)\)`)
+var pairingArgPattern = regexp.MustCompile(`sqlc\.arg\(([a-z0-9_]+)\)`)
 
-// pairingSteps runs a query that pairs two arrays by position and returns its
-// row count and VM steps. The write is rolled back.
+// pairingSteps runs a query and returns the rows it returned or changed and its
+// VM steps. A write is rolled back.
 func pairingSteps(t *testing.T, store *DB, sqlText string, values map[string]any) (rows, steps int) {
 	t.Helper()
 	var args []any
@@ -77,6 +77,8 @@ func pairingSteps(t *testing.T, store *DB, sqlText string, values map[string]any
 				err = stmt.BindInt64(i+1, v)
 			case string:
 				err = stmt.BindText(i+1, v)
+			case []byte:
+				err = stmt.BindBlob(i+1, v)
 			default:
 				return fmt.Errorf("unsupported argument %T", arg)
 			}
@@ -88,10 +90,13 @@ func pairingSteps(t *testing.T, store *DB, sqlText string, values map[string]any
 			rows++
 		}
 		steps = stmt.Status(sqlite3.STMTSTATUS_VM_STEP, false)
+		if stmt.ColumnCount() == 0 {
+			rows = int(raw.Changes())
+		}
 		return stmt.Err()
 	})
 	if err != nil {
-		t.Fatalf("run paired query: %v", err)
+		t.Fatalf("run measured query: %v", err)
 	}
 	return rows, steps
 }

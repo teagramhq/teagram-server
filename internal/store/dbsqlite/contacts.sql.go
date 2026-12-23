@@ -83,18 +83,20 @@ WITH owned_contacts AS MATERIALIZED (
     FROM user_contacts
     WHERE owner_id = ?1
 ),
+
+
 mutual_contacts AS MATERIALIZED (
     SELECT reverse.owner_id AS contact_id
-    FROM user_contacts AS reverse
-    JOIN owned_contacts AS owned ON owned.contact_id = reverse.owner_id
+    FROM owned_contacts AS owned
+    CROSS JOIN user_contacts AS reverse ON reverse.owner_id = owned.contact_id
     WHERE reverse.contact_id = ?1
 ),
 visible_photos AS MATERIALIZED (
     SELECT s.user_id, s.current_file_id
     FROM owned_contacts AS owned
-    JOIN profile_photo_state AS s ON s.user_id = owned.contact_id
-    JOIN user_photos AS up ON up.user_id = s.user_id AND up.file_id = s.current_file_id
-    JOIN files AS f ON f.id = up.file_id AND f.uploader_id = up.user_id
+    CROSS JOIN profile_photo_state AS s ON s.user_id = owned.contact_id
+    CROSS JOIN user_photos AS up ON up.user_id = s.user_id AND up.file_id = s.current_file_id
+    CROSS JOIN files AS f ON f.id = up.file_id AND f.uploader_id = up.user_id
     WHERE s.current_file_id IS NOT NULL
       AND f.stored = true
       AND f.media_kind = 'photo'

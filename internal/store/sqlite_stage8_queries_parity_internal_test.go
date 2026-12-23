@@ -586,6 +586,12 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 		if err != nil || ceiling < probeSQLite.ID {
 			t.Fatalf("SQLite ceiling after restart = %d, err=%v; want at least allocated ID %d", ceiling, err, probeSQLite.ID)
 		}
+		// The probe row is gone, so only the persisted sequence keeps its ID unused.
+		nextPostgres := insertStage8File(t, ctx, postgres, f.owner.ID, 9502, "after-restart.webp")
+		nextSQLite := insertStage8File(t, ctx, sqliteStore, sf.owner.ID, 9502, "after-restart.webp")
+		if nextSQLite.ID <= probeSQLite.ID || nextSQLite.ID != nextPostgres.ID {
+			t.Fatalf("file ID after restart: Postgres %d, SQLite %d, want both above deleted ID %d", nextPostgres.ID, nextSQLite.ID, probeSQLite.ID)
+		}
 	})
 
 	t.Run("LiveProfilePhotosForDeletion", func(t *testing.T) {
