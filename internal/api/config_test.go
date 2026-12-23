@@ -34,6 +34,20 @@ func TestGetConfigStampsCurrentTime(t *testing.T) {
 	}
 }
 
+// TestGetConfigAdvertisesEditTimeLimit covers the window clients offer Edit in:
+// at zero they treat every private and group message as too old to edit.
+func TestGetConfigAdvertisesEditTimeLimit(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := api.GetConfigSeqForTest(1, "127.0.0.1", 443, time.Now)()
+	if err != nil {
+		t.Fatalf("help.getConfig: %v", err)
+	}
+	if cfg.EditTimeLimit != 172800 {
+		t.Errorf("edit_time_limit = %d, want 172800", cfg.EditTimeLimit)
+	}
+}
+
 // TestGetConfigTimesFollowTheClock is what a pair computed once — at process
 // start, or as a literal — cannot pass: a server that has been up for a while
 // must still answer with the time it is now, not the time it booted.

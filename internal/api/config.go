@@ -14,6 +14,9 @@ const configTTL = time.Hour
 const (
 	messageLengthMax = 4096
 	captionLengthMax = 1024
+	// editTimeLimit is the window, in seconds, in which clients offer to edit a
+	// private or group message. messages.editMessage does not enforce it.
+	editTimeLimit = 48 * 60 * 60
 )
 
 // DefaultConfig builds a minimal tg.Config advertising a single DC (ourselves).
@@ -42,6 +45,7 @@ func DefaultConfig(dcID int, host string, port int) *tg.Config {
 		PushChatLimit:        2,
 		CaptionLengthMax:     captionLengthMax,
 		MessageLengthMax:     messageLengthMax,
+		EditTimeLimit:        editTimeLimit,
 		WebfileDCID:          dcID,
 	}
 	config.SetReactionsDefault(&tg.ReactionEmoji{Emoticon: "👍"})
