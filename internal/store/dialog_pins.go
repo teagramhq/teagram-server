@@ -355,10 +355,17 @@ func (s *Store) beginDialogPinMutation(ctx context.Context, ownerID int64) (Noti
 		_ = tx.Rollback(context.Background()) //nolint:errcheck // best effort on the error path
 		return nil, nil, fmt.Errorf("lock dialog pin owner: %w", err)
 	}
+	qtx := s.queriesForTx(tx)
+	// An erase holds the owner lock, so a pin that waited on it must not
+	// recreate the Saved Messages dialog.
+	if err := requireLiveUsers(ctx, qtx, ErrDialogPinPeerInvalid, ownerID); err != nil {
+		_ = tx.Rollback(context.Background()) //nolint:errcheck // best effort on the error path
+		return nil, nil, err
+	}
 	if s.dialogPinMutationHook != nil {
 		s.dialogPinMutationHook()
 	}
-	return tx, s.queriesForTx(tx), nil
+	return tx, qtx, nil
 }
 
 func loadDialogPins(ctx context.Context, qtx Querier, ownerID int64) ([]DialogPinPeer, error) {

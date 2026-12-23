@@ -96,3 +96,46 @@ func TestSQLiteLargeChatPollLookup(t *testing.T) {
 		}
 	}
 }
+
+type postingLockRecorder struct {
+	Querier
+
+	comparisons int64
+}
+
+func (q *postingLockRecorder) LockMessageCopiesForSearchPostings(
+	ctx context.Context, arg db.LockMessageCopiesForSearchPostingsParams,
+) ([]db.LockMessageCopiesForSearchPostingsRow, error) {
+	q.comparisons += int64(len(arg.OwnerIds)) * int64(len(arg.LocalIds))
+	return nil, nil
+}
+
+// Erasing an account locks its whole history at once. SQLite has no row or
+// bucket locks to take, so a nested scan of the two ID arrays would hold the
+// only writer for nothing.
+func TestSQLiteSearchPostingLockSkipsHistoryScan(t *testing.T) {
+	t.Parallel()
+	s, err := Open(t.Context(), pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if !s.isSQLite() {
+		t.Skip("SQLite writer cost")
+	}
+	refs := make([]messageCopyRef, 50000)
+	for i := range refs {
+		refs[i] = messageCopyRef{ownerID: 1, localID: int64(i + 1)}
+	}
+	q := &postingLockRecorder{}
+	if err := s.lockMessageCopiesForSearchPostings(t.Context(), q, refs); err != nil {
+		t.Fatal(err)
+	}
+	if q.comparisons != 0 {
+		t.Errorf("%d pair comparisons for locks SQLite does not take", q.comparisons)
+	}
+}

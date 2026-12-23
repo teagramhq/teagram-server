@@ -168,7 +168,7 @@ func (s *Store) eraseAccountData(ctx context.Context, qtx Querier, userID int64)
 	if err := s.lockPollsForDeletedMessageCopies(ctx, qtx, refs); err != nil {
 		return err
 	}
-	if err := lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
+	if err := s.lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
 		return err
 	}
 	if err := qtx.ScrubMessagesForOwner(ctx, userID); err != nil {

@@ -606,6 +606,21 @@ func TestEraseAccountRaces(t *testing.T) {
 			// starts then is the pre-login bind.
 			anonymousAfter: true,
 		},
+		"saved messages pin": {
+			pauseTable: "dialogs",
+			prepare: func(t *testing.T, s *store.Store, _, target store.User) (func(context.Context) error, func(*testing.T) int) {
+				t.Helper()
+				self := store.DialogPinPeer{PeerType: store.PeerTypeUser, PeerID: target.ID}
+				return func(ctx context.Context) error {
+						_, err := s.ToggleDialogPin(ctx, target.ID, self, true, time.Now())
+						return err
+					}, func(t *testing.T) int {
+						t.Helper()
+						return countRows(t, s, "dialogs WHERE owner_id = $1", target.ID)
+					}
+			},
+			refused: refusedWith(store.ErrDialogPinPeerInvalid),
+		},
 		"initial chat membership": {
 			pauseTable: "chats",
 			prepare: func(t *testing.T, s *store.Store, a, target store.User) (func(context.Context) error, func(*testing.T) int) {
