@@ -606,6 +606,35 @@ func TestEraseAccountRaces(t *testing.T) {
 			// starts then is the pre-login bind.
 			anonymousAfter: true,
 		},
+		"password change": passwordRace(true, func(ctx context.Context, s *store.Store, p store.UserPassword) error {
+			return s.UpsertPassword(ctx, p)
+		}),
+		"first password": passwordRace(false, func(ctx context.Context, s *store.Store, p store.UserPassword) error {
+			_, err := s.InsertPasswordIfAbsent(ctx, p)
+			return err
+		}),
+		"SRP challenge": {
+			pauseTable: "srp_challenges",
+			prepare: func(t *testing.T, s *store.Store, _, target store.User) (func(context.Context) error, func(*testing.T) int) {
+				t.Helper()
+				const key = int64(0x5181024)
+				saveKey(t, s, key)
+				issue := func(ctx context.Context) error {
+					_, err := s.IssueSRPChallenge(ctx, key,
+						store.SRPChallenge{UserID: target.ID, BSecret: []byte("secret"), BPublic: []byte("public")}, time.Minute)
+					return err
+				}
+				// A challenge to replace, as a second account.getPassword has.
+				if err := issue(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				return issue, func(t *testing.T) int {
+					t.Helper()
+					return countRows(t, s, "srp_challenges WHERE user_id = $1", target.ID)
+				}
+			},
+			refused: refusedWith(store.ErrUserDeleted),
+		},
 		"saved messages pin": {
 			pauseTable: "dialogs",
 			prepare: func(t *testing.T, s *store.Store, _, target store.User) (func(context.Context) error, func(*testing.T) int) {
@@ -697,6 +726,30 @@ func keyBindRace(bind func(context.Context, *store.Store, int64, store.User) err
 				}
 		},
 		refused: refusedWith(store.ErrAuthKeyNotFound),
+	}
+}
+
+// passwordRace admits a password write for the target, over an existing
+// password or as its first one.
+func passwordRace(existing bool, write func(context.Context, *store.Store, store.UserPassword) error) eraseRaceOp {
+	return eraseRaceOp{
+		pauseTable: "user_passwords",
+		prepare: func(t *testing.T, s *store.Store, _, target store.User) (func(context.Context) error, func(*testing.T) int) {
+			t.Helper()
+			if existing {
+				setPassword(t, s, target.ID)
+			}
+			password := store.UserPassword{
+				UserID: target.ID, Salt1: []byte("salt1"), Salt2: []byte("salt2"),
+				Verifier: []byte("verifier"), RecoveryEmail: "back@example.com",
+			}
+			return func(ctx context.Context) error { return write(ctx, s, password) },
+				func(t *testing.T) int {
+					t.Helper()
+					return countRows(t, s, "user_passwords WHERE user_id = $1", target.ID)
+				}
+		},
+		refused: refusedWith(store.ErrUserDeleted),
 	}
 }
 

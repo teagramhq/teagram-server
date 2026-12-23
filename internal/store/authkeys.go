@@ -277,6 +277,18 @@ func (s *Store) whileUserShared(ctx context.Context, userID int64, write func(Qu
 	return nil
 }
 
+// whileUserLive is whileUserShared for a write that has no liveness guard of
+// its own: it returns ErrUserDeleted without writing for an erased account.
+func (s *Store) whileUserLive(ctx context.Context, userID int64, write func(Querier) error) error {
+	return s.whileUserShared(ctx, userID, func(q Querier) error {
+		// A new statement, so it sees a tombstone the share lock waited on.
+		if err := requireLiveUsers(ctx, q, ErrUserDeleted, userID); err != nil {
+			return err
+		}
+		return write(q)
+	})
+}
+
 // TemporaryAuthKeyBound reports whether temporary key id exists and, when it
 // does, whether a permanent key is already bound to it.
 func (s *Store) TemporaryAuthKeyBound(ctx context.Context, id int64) (exists, bound bool, err error) {
