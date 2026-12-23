@@ -565,10 +565,8 @@ func (s *Store) PromotePendingUserWithMetadata(ctx context.Context, id, userID i
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	qtx := s.queriesForTx(tx)
-	// User row before the key row, the order EraseAccount takes them in.
-	if _, err := qtx.LockLiveUsers(ctx, []int64{userID}); err != nil {
-		return fmt.Errorf("promote pending user: lock user: %w", err)
-	}
+	// No user row lock: the pending row already names the account, so an erase
+	// finds it and waits on the key row.
 	if _, err := qtx.LockAuthKeyForPromotion(ctx, id); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrAuthKeyNotFound
