@@ -424,6 +424,37 @@ func TestErasedPhoneGivesNewAccountNothing(t *testing.T) {
 	}
 }
 
+// A pin and a surviving membership are enough to list a dialog the erase
+// deleted, so the pins go with it.
+func TestEraseAccountDropsDialogPins(t *testing.T) {
+	t.Parallel()
+	w := newEraseWorld(t)
+	s, ctx := w.s, t.Context()
+	chat := store.DialogPinPeer{PeerType: store.PeerTypeChat, PeerID: w.chat.ID}
+	for _, ownerID := range []int64{w.a.ID, w.b.ID} {
+		if _, err := s.ToggleDialogPin(ctx, ownerID, chat, true, time.Now()); err != nil {
+			t.Fatalf("pin chat for %d: %v", ownerID, err)
+		}
+	}
+	eraseAccount(t, s, w.b.ID, time.Now())
+
+	erased, err := s.DialogPinsPeerSnapshot(ctx, w.b.ID, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(erased.Pins) != 0 || len(erased.PeerDialogs.Dialogs) != 0 {
+		t.Errorf("erased account lists pins %v and dialogs %v", erased.Pins, erased.PeerDialogs.Dialogs)
+	}
+	other, err := s.DialogPinsPeerSnapshot(ctx, w.a.ID, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []store.DialogPin{{PeerType: store.PeerTypeChat, PeerID: w.chat.ID}}
+	if !slices.Equal(other.Pins, want) {
+		t.Errorf("other member's pins = %v, want %v", other.Pins, want)
+	}
+}
+
 // Writers that run for an account after its erase must not put anything back.
 func TestErasedAccountCannotRestoreState(t *testing.T) {
 	t.Parallel()

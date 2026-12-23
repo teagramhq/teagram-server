@@ -177,6 +177,9 @@ func (s *Store) eraseAccountData(ctx context.Context, qtx Querier, userID int64)
 	if err := qtx.DeleteDialogsForOwner(ctx, userID); err != nil {
 		return fmt.Errorf("delete dialogs: %w", err)
 	}
+	if err := qtx.DeleteDialogPinsForOwner(ctx, userID); err != nil {
+		return fmt.Errorf("delete dialog pins: %w", err)
+	}
 	if err := qtx.DeleteContactsForOwner(ctx, userID); err != nil {
 		return fmt.Errorf("delete contacts: %w", err)
 	}
