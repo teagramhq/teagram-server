@@ -55,14 +55,6 @@ TestBindingEvidenceRefusesConcurrentSecondEnrollment	tests PostgreSQL row-lock o
 TestBindingEvidenceReplicationRoleAndTruncate	uses Postgres session replication role and TRUNCATE guard semantics
 TestBindingEvidenceRollbackAndWriteFailure	uses PostgreSQL replication-role fixtures and catalog queries
 TestBindingEvidenceTransientFixtures	uses PostgreSQL replication-role fixtures and catalog queries
-TestBlobErasureSummaryIsReadOnlyAndReportsEachClass	uses PostgreSQL raw SQL to seed and inspect blob erasure decisions
-TestBlobErasureSweepCommitsNoRowDecisionBeforeRemove	uses PostgreSQL raw SQL to seed and inspect blob erasure decisions
-TestBlobErasureSweepConcurrentPassesRemoveEachBlobOnce	uses PostgreSQL raw SQL to seed and inspect blob erasure decisions
-TestBlobErasureSweepDoesNotCountDatabaseFailureAsUnlinkFailure	uses PostgreSQL raw SQL to seed and inspect blob erasure decisions
-TestBlobErasureSweepLeavesBlobWrittenAfterSnapshot	uses PostgreSQL raw SQL to seed and inspect blob erasure decisions
-TestBlobErasureSweepReclaimsEncryptedPrefixedObjects	uses PostgreSQL raw SQL to seed and inspect blob erasure decisions
-TestBlobErasureSweepReclaimsInterruptedMediaUnlink	uses PostgreSQL raw SQL to seed and inspect blob erasure decisions
-TestBlobErasureSweepReclaimsOwnedClassesAndLeavesParts	uses PostgreSQL raw SQL to seed and inspect blob erasure decisions
 TestBlobInventoryReferencesMatchesCanonicalSQL	uses PostgreSQL raw connections to compare canonical inventory SQL
 TestBlockedAddRefusalDoesNotTakeOwnerLock	requires a concurrent writer while a PostgreSQL owner lock is held
 TestBlockedAddRefusesAfterConcurrentBlockCommits	uses PostgreSQL advisory locks to order concurrent block and add operations
@@ -110,8 +102,7 @@ TestDeletedChannelCreatorCannotReadAdminPostsInVisibilityQueries	inspects the Po
 TestChannelMutationsRejectNonMemberBeforeTheRowLock	uses PostgreSQL row locks to verify concurrent unauthorized mutations
 TestChannelParticipantCountTracksMutationsAndConcurrentJoinsAndLeaves	uses PostgreSQL connections and row locks for concurrent membership changes
 TestChannelParticipantCountsMigrationBackfillsOlderSnapshot	uses a historical Postgres schema and migration replay
-TestChannelPhotoAttachmentInterlocksMediaErasure	requires SQLite transaction savepoints and PostgreSQL media locks
-TestChannelPhotoEventFailureRollsBackSelectionVersionAndPTS	requires SQLite transaction savepoints for a channel fixture
+TestChannelPhotoAttachmentInterlocksMediaErasure	observes a PostgreSQL row-lock wait through pg_stat_activity
 TestChannelPhotoFreshAttachmentSerializesAgainstReuse	requires PostgreSQL row lock contention for channel photo reuse
 TestChannelPhotoPostSerializesAgainstFileRowRemoval	tests PostgreSQL row-lock ordering during file-row removal
 TestChannelPostExpiringNodesMatchRebuildAfterMutations	uses PostgreSQL channel TTL summaries, plans, and raw SQL fixtures
@@ -140,7 +131,6 @@ TestChatMutationsRejectNonMemberBeforeTheRowLock	calls SQLite PENDING chat queri
 TestChatMutationsRejectNonMemberCaller	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestChatPhotoAttachFailsAfterFileRowIsDeleted	tests PostgreSQL row-lock ordering for concurrent file deletion
 TestChatPhotoConcurrentSelectAndClearSerialize	uses PostgreSQL concurrency semantics for current chat photo updates
-TestChatPhotoDownloadEntitlementsFollowCurrentMembershipAndFrozenHistory	requires PostgreSQL photo derivative savepoints
 TestChatPhotoLosesToConcurrentChangeInfoRestriction	tests PostgreSQL row-lock ordering for concurrent chat-photo authority
 TestChatPhotoReferenceCountsAndUnassembledErasureProtection	uses PostgreSQL schema fixtures and raw database connections
 TestChatReadHistoryDoesNotRecordReceiptForExpiredMessage	uses PostgreSQL chat read-receipt locks, raw fixtures, or unported queries
@@ -258,7 +248,6 @@ TestErasureOutboxDuplicateOperationKeyIsRefusedNotApplied	uses StorePool raw SQL
 TestErasureOutboxEnvelopeFailsClosed	uses PostgreSQL schema fixtures and raw database connections
 TestErasureOutboxRollbackLeavesNoDeletionAndNoRecord	uses StorePool raw SQL for erasure outbox assertions
 TestErasureOutboxStreamWalkRevealsSeqGap	uses PostgreSQL schema fixtures and raw database connections
-TestErasureRetainsStickerSetFileAfterSetIsNotLive	uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries
 TestErasureStreamCounterMigrationReplaysWithoutASequence	replays a migration against a disposable Postgres schema
 TestErasureSweepAbortsOnChannelReferenceCreatedInTheWindow	uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries
 TestErasureSweepAbortsUnassembledOnReferenceCreatedInTheWindow	uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries
@@ -356,7 +345,6 @@ TestMediaErasureScanSkipsReferencedUnstoredFile	uses PostgreSQL erasure fixtures
 TestMediaErasureScanStopsAtThroughID	uses PostgreSQL erasure fixtures, row locks, or index plans
 TestMediaErasureScanTakesNoRowLock	uses PostgreSQL erasure fixtures, row locks, or index plans
 TestMediaErasureScanUsesIndexedGalleryProbesAtScale	uses PostgreSQL erasure fixtures, row locks, or index plans
-TestMediaErasureSkipsClaimedPhotoAssembly	calls SQLite PENDING photo and media-erasure queries
 TestMediaErasureSummaryWalksEveryClass	uses PostgreSQL erasure fixtures, row locks, or index plans
 TestMessageDeleteCapacityRefusalStorageConstraints	uses PostgreSQL schema fixtures and raw database connections
 TestMessageDeleteCompositionCapacityRefusalSaturatesAndIsOwnerScoped	uses StorePool raw SQL for receipt and capacity assertions
@@ -491,7 +479,6 @@ TestPhotoDerivativeMigrationPreservesExistingPhotoMetadata	replays a migration a
 TestPhotoDerivativeRowsCascadeThroughBothMediaErasurePaths	uses PostgreSQL schema fixtures and raw database connections
 TestPhotoDerivativesEnforceBoundsAndPresence	uses PostgreSQL photo derivative fixtures and raw database connections
 TestPhotoDerivativesFinalizeOnPublishAndKeepLegacyPhotosOriginalOnly	uses PostgreSQL photo derivative fixtures and raw database connections
-TestPhotoMetadataPersistsAcrossStoreRecreation	calls SQLite PENDING photo and media-erasure queries
 TestPhotoQuotaCountsPersistedDerivativeBytes	uses PostgreSQL photo derivative fixtures and raw database connections
 TestPhotoQuotaRequiresDerivativeHeadroom	calls SQLite PENDING photo and media-erasure queries
 TestPollCustomEmojiLookupsStartFromRequestedIDsAtScale	runs PostgreSQL query plans and large fixture queries
@@ -521,8 +508,6 @@ TestProfilePhotoGateDoesNotWaitOnOwnerMessagingLock	uses PostgreSQL profile-phot
 TestProfilePhotoGateRejectionsAreOneError	uses PostgreSQL profile-photo lock holders and raw fixtures
 TestProfilePhotoSchemaLandsInertOnFreshSchema	checks PostgreSQL profile-photo constraints, indexes, or migration replay
 TestProfilePhotoSelectionBoundsPoolAcquireWithProfileLockHeld	uses PostgreSQL profile-photo locks and raw SQL fixtures
-TestProfilePhotoSelectionChangesCurrentWithoutChangingGallery	uses PostgreSQL profile-photo locks and raw SQL fixtures
-TestProfilePhotoSelectionRejectsForeignAndMissingEntriesWithoutWrites	uses PostgreSQL profile-photo locks and raw SQL fixtures
 TestProfilePhotoSelectionTimesOutOnProfileLockWithoutMessagingLock	uses PostgreSQL profile-photo locks and raw SQL fixtures
 TestProfilePhotoStateRevisionSurvivesEveryGalleryMutation	checks PostgreSQL profile-photo constraints, indexes, or migration replay
 TestProfilePhotoUploadReceiptCannotReferenceAnotherOwnersFile	checks PostgreSQL profile-photo constraints, indexes, or migration replay

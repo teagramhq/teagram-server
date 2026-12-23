@@ -758,14 +758,28 @@ func (q *Queries) ShiftUserCreatedStickerSetItemPositions(ctx context.Context, a
 }
 
 const stickerFilesForOwner = `-- name: StickerFilesForOwner :many
+WITH requested AS MATERIALIZED (
+    
+    
+    SELECT position,
+           max(CASE WHEN field = 1 THEN value END) AS file_id,
+           max(CASE WHEN field = 2 THEN value END) AS access_hash
+    FROM (
+        SELECT key AS position, 1 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?1)
+        UNION ALL
+        SELECT key AS position, 2 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?3)
+    )
+    GROUP BY position
+)
 SELECT files.id, files.uploader_id, files.access_hash, files.size, files.mime_type,
        files.file_name, files.stored, files.date, files.subtype_rights,
        files.media_kind, files.width, files.height
-FROM json_each(?1) AS requested
-JOIN json_each(?3) AS hashes ON hashes.key = requested.key
-JOIN files ON files.id = CAST(requested.value AS INTEGER)
+FROM requested
+CROSS JOIN files ON files.id = requested.file_id
           AND files.uploader_id = ?2
-          AND files.access_hash = CAST(hashes.value AS INTEGER)
+          AND files.access_hash = requested.access_hash
           AND files.stored = true
           AND files.media_kind = 'document'
 WHERE NOT EXISTS (
@@ -778,7 +792,7 @@ AND NOT EXISTS (
     FROM user_created_sticker_sets
     WHERE user_created_sticker_sets.thumb_file_id = files.id
 )
-ORDER BY CAST(requested.key AS INTEGER);
+ORDER BY requested.position;
 `
 
 type StickerFilesForOwnerParams struct {
@@ -839,14 +853,28 @@ func (q *Queries) StickerFilesForOwner(ctx context.Context, arg StickerFilesForO
 }
 
 const stickerFilesForUserSet = `-- name: StickerFilesForUserSet :many
+WITH requested AS MATERIALIZED (
+    
+    
+    SELECT position,
+           max(CASE WHEN field = 1 THEN value END) AS file_id,
+           max(CASE WHEN field = 2 THEN value END) AS access_hash
+    FROM (
+        SELECT key AS position, 1 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?1)
+        UNION ALL
+        SELECT key AS position, 2 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?3)
+    )
+    GROUP BY position
+)
 SELECT files.id, files.uploader_id, files.access_hash, files.size, files.mime_type,
        files.file_name, files.stored, files.date, files.subtype_rights,
        files.media_kind, files.width, files.height
-FROM json_each(?1) AS requested
-JOIN json_each(?3) AS hashes ON hashes.key = requested.key
-JOIN files ON files.id = CAST(requested.value AS INTEGER)
+FROM requested
+CROSS JOIN files ON files.id = requested.file_id
           AND files.uploader_id = ?2
-          AND files.access_hash = CAST(hashes.value AS INTEGER)
+          AND files.access_hash = requested.access_hash
           AND files.stored = true
           AND files.media_kind = 'document'
 WHERE NOT EXISTS (
@@ -860,7 +888,7 @@ AND NOT EXISTS (
     FROM user_created_sticker_sets AS s
     WHERE s.thumb_file_id = files.id
 )
-ORDER BY CAST(requested.key AS INTEGER);
+ORDER BY requested.position;
 `
 
 type StickerFilesForUserSetParams struct {
@@ -1852,12 +1880,20 @@ func (q *Queries) UserCreatedStickerSetsByInstalledIDs(ctx context.Context, doll
 }
 
 const userCreatedStickerSetsBySearchCandidates = `-- name: UserCreatedStickerSetsBySearchCandidates :many
-WITH candidates AS MATERIALIZED (
-    SELECT CAST(ids.value AS INTEGER) AS id,
-           CAST(candidate_accesses.value AS INTEGER) AS access_hash
-    FROM json_each(?1) AS ids
-    JOIN json_each(?2) AS candidate_accesses
-      ON candidate_accesses.key = ids.key
+WITH requested AS MATERIALIZED (
+    
+    
+    SELECT position,
+           max(CASE WHEN field = 1 THEN value END) AS id,
+           max(CASE WHEN field = 2 THEN value END) AS access_hash
+    FROM (
+        SELECT key AS position, 1 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?1)
+        UNION ALL
+        SELECT key AS position, 2 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?2)
+    )
+    GROUP BY position
 )
 SELECT s.id, s.access_hash, s.creator_id, s.title, s.short_name, s.software,
        s.kind, s.text_color, s.item_count, s.set_hash, s.is_live, s.created_at,
@@ -1866,11 +1902,11 @@ SELECT s.id, s.access_hash, s.creator_id, s.title, s.short_name, s.software,
        i.position, i.file_id, f.access_hash AS item_access_hash, f.size, f.date,
        i.emoji, i.keywords, i.format, i.width, i.height, i.duration_ns,
        COALESCE(i.mask_coords, '') AS mask_coords
-FROM candidates AS c
-JOIN user_created_sticker_sets AS s
+FROM requested AS c
+CROSS JOIN user_created_sticker_sets AS s
   ON s.id = c.id AND s.access_hash = c.access_hash AND s.is_live = true
-JOIN user_created_sticker_set_items AS i ON i.set_id = s.id AND i.is_active = true
-JOIN files AS f ON f.id = i.file_id AND f.stored = true
+CROSS JOIN user_created_sticker_set_items AS i ON i.set_id = s.id AND i.is_active = true
+CROSS JOIN files AS f ON f.id = i.file_id AND f.stored = true
 ORDER BY s.id, i.position;
 `
 

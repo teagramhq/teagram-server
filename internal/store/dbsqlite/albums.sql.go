@@ -12,17 +12,30 @@ import (
 )
 
 const albumPhotoFilesForUpload = `-- name: AlbumPhotoFilesForUpload :many
+WITH requested AS MATERIALIZED (
+    
+    
+    SELECT position,
+           max(CASE WHEN field = 1 THEN value END) AS file_id,
+           max(CASE WHEN field = 2 THEN value END) AS access_hash
+    FROM (
+        SELECT key AS position, 1 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?1)
+        UNION ALL
+        SELECT key AS position, 2 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?2)
+    )
+    GROUP BY position
+)
 SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name,
        f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height,
        f.content_sha256
-FROM files AS f
-JOIN file_upload_grants AS g ON g.file_id = f.id
-JOIN json_each(?1) AS requested
-JOIN json_each(?2) AS hashes ON hashes.key = requested.key
+FROM requested
+CROSS JOIN files AS f ON f.id = requested.file_id
+CROSS JOIN file_upload_grants AS g ON g.file_id = f.id
 WHERE g.owner_id = ?3
   AND f.uploader_id = ?3
-  AND f.id = CAST(requested.value AS INTEGER)
-  AND f.access_hash = CAST(hashes.value AS INTEGER)
+  AND f.access_hash = requested.access_hash
   AND f.stored = true
   AND f.media_kind = 'photo'
   AND g.created_at >= ?4
@@ -218,15 +231,29 @@ func (q *Queries) ChannelMessagesByRandomIDs(ctx context.Context, arg ChannelMes
 }
 
 const consumeUploadGrants = `-- name: ConsumeUploadGrants :many
+WITH requested AS MATERIALIZED (
+    
+    
+    SELECT position,
+           max(CASE WHEN field = 1 THEN value END) AS file_id,
+           max(CASE WHEN field = 2 THEN value END) AS access_hash
+    FROM (
+        SELECT key AS position, 1 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?1)
+        UNION ALL
+        SELECT key AS position, 2 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?2)
+    )
+    GROUP BY position
+)
 DELETE FROM file_upload_grants
 WHERE owner_id = ?3
   AND created_at >= ?4
   AND file_id IN (
-      SELECT CAST(requested.value AS INTEGER)
-      FROM json_each(?1) AS requested
-      JOIN json_each(?2) AS hashes ON hashes.key = requested.key
-      JOIN files AS f ON f.id = CAST(requested.value AS INTEGER)
-      WHERE f.access_hash = CAST(hashes.value AS INTEGER)
+      SELECT requested.file_id
+      FROM requested
+      CROSS JOIN files AS f ON f.id = requested.file_id
+      WHERE f.access_hash = requested.access_hash
         AND f.stored = true
   )
 RETURNING file_id, '' AS media_kind, json_array() AS subtype_rights;

@@ -80,7 +80,7 @@ WITH common_chats AS (
            0 AS creator_id,
            0 AS version,
            0 AS date,
-           '[]' AS default_banned_rights,
+           NULL AS default_banned_rights,
            0 AS participant_count,
            NULL AS username,
            0 AS member_role,

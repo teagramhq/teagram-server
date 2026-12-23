@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"path/filepath"
@@ -17,17 +18,18 @@ import (
 )
 
 type stage8Fixture struct {
-	owner        User
-	viewer       User
-	other        User
-	oldPhoto     db.File
-	currentPhoto db.File
-	otherPhoto   db.File
-	freeDocument db.File
-	setDocument  db.File
-	markPhoto    db.File
-	cats         db.UserCreatedStickerSet
-	dogs         db.UserCreatedStickerSet
+	owner         User
+	viewer        User
+	other         User
+	oldPhoto      db.File
+	currentPhoto  db.File
+	otherPhoto    db.File
+	freeDocument  db.File
+	laterDocument db.File
+	setDocument   db.File
+	markPhoto     db.File
+	cats          db.UserCreatedStickerSet
+	dogs          db.UserCreatedStickerSet
 }
 
 type stage8FileSnapshot struct {
@@ -181,10 +183,19 @@ func seedStage8Fixture(t *testing.T, ctx context.Context, s *Store, phonePrefix 
 	f.otherPhoto = insertStage8File(t, ctx, s, f.other.ID, 9103, "other-photo.webp")
 	f.freeDocument = insertStage8File(t, ctx, s, f.owner.ID, 9201, "free-sticker.webp")
 	f.setDocument = insertStage8File(t, ctx, s, f.owner.ID, 9202, "set-sticker.webp")
+	f.laterDocument = insertStage8File(t, ctx, s, f.owner.ID, 9203, "later-sticker.webp")
 	f.markPhoto = insertStage8File(t, ctx, s, f.owner.ID, 9301, "mark-photo.webp")
-	for _, file := range []db.File{f.freeDocument, f.setDocument} {
+	for _, file := range []db.File{f.freeDocument, f.setDocument, f.laterDocument} {
 		if _, err := s.q.MarkFileStored(ctx, file.ID); err != nil {
 			t.Fatalf("mark document %d stored: %v", file.ID, err)
+		}
+	}
+	for _, photo := range []db.File{f.oldPhoto, f.currentPhoto, f.otherPhoto} {
+		width, height := int32(320), int32(240)
+		if count, err := s.q.MarkPhotoFileStored(ctx, db.MarkPhotoFileStoredParams{
+			ID: photo.ID, Width: &width, Height: &height, ContentSha256: bytesOf(32, 0x49),
+		}); err != nil || count != 1 {
+			t.Fatalf("mark photo %d stored: count=%d err=%v", photo.ID, count, err)
 		}
 	}
 
@@ -305,7 +316,6 @@ func stage8FileSnapshots(files []db.File) []stage8FileSnapshot {
 			Width: file.Width, Height: file.Height, ContentSHA256: slices.Clone(file.ContentSha256),
 		})
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
 	return result
 }
 
@@ -319,8 +329,25 @@ func stage8StickerFileSnapshots(files []db.StickerFilesForOwnerRow) []stage8Stic
 			Width: file.Width, Height: file.Height,
 		})
 	}
-	sort.SliceStable(result, func(i, j int) bool { return result[i].ID < result[j].ID })
 	return result
+}
+
+// stage8StickerRequest asks for two free documents in reverse id order, one of
+// them twice, followed by a document that is already in a set.
+func stage8StickerRequest(f stage8Fixture) (ids, hashes, want []int64) {
+	for _, file := range []db.File{f.laterDocument, f.freeDocument, f.laterDocument, f.setDocument} {
+		ids = append(ids, file.ID)
+		hashes = append(hashes, file.AccessHash)
+	}
+	return ids, hashes, []int64{f.laterDocument.ID, f.freeDocument.ID, f.laterDocument.ID}
+}
+
+func stage8StickerFileIDs(files []stage8StickerFileSnapshot) []int64 {
+	ids := make([]int64, len(files))
+	for i, file := range files {
+		ids[i] = file.ID
+	}
+	return ids
 }
 
 func stage8ProfilePhotoSnapshots(rows []db.ProfilePhotosByOwnerRow) []stage8ProfilePhotoSnapshot {
@@ -354,31 +381,26 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 
 	t.Run("MarkPhotoFileStored", func(t *testing.T) {
 		mark := func(s *Store, fixture stage8Fixture) []int64 {
-			counts := make([]int64, 0, 4)
+			var counts []int64
 			stage8WriteQuery(t, ctx, s, func(q Querier) error {
-				for _, file := range []db.File{fixture.oldPhoto, fixture.currentPhoto, fixture.otherPhoto, fixture.markPhoto} {
-					width, height := int32(320), int32(240)
+				width, height := int32(320), int32(240)
+				for _, id := range []int64{fixture.markPhoto.ID, fixture.markPhoto.ID, fixture.currentPhoto.ID} {
 					count, err := q.MarkPhotoFileStored(ctx, db.MarkPhotoFileStoredParams{
-						ID: file.ID, Width: &width, Height: &height, ContentSha256: bytesOf(32, 0x49),
+						ID: id, Width: &width, Height: &height, ContentSha256: bytesOf(32, 0x49),
 					})
 					if err != nil {
 						return err
 					}
 					counts = append(counts, count)
 				}
-				count, err := q.MarkPhotoFileStored(ctx, db.MarkPhotoFileStoredParams{ID: fixture.currentPhoto.ID})
-				if err != nil {
-					return err
-				}
-				counts = append(counts, count)
 				return nil
 			})
 			return counts
 		}
 		postgresCounts := mark(postgres, f)
 		sqliteCounts := mark(sqliteStore, sf)
-		if !reflect.DeepEqual(postgresCounts, sqliteCounts) || !reflect.DeepEqual(postgresCounts, []int64{1, 1, 1, 1, 0}) {
-			t.Fatalf("photo-store affected rows: Postgres %v, SQLite %v, want [1 1 1 1 0]", postgresCounts, sqliteCounts)
+		if !reflect.DeepEqual(postgresCounts, sqliteCounts) || !reflect.DeepEqual(postgresCounts, []int64{1, 0, 0}) {
+			t.Fatalf("photo-store affected rows: Postgres %v, SQLite %v, want [1 0 0]", postgresCounts, sqliteCounts)
 		}
 		postgresFiles, err := postgres.q.FilesByIDs(ctx, []int64{f.oldPhoto.ID, f.currentPhoto.ID, f.otherPhoto.ID, f.markPhoto.ID})
 		if err != nil {
@@ -388,6 +410,9 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read SQLite photo rows: %v", err)
 		}
+		byID := func(a, b db.File) int { return cmp.Compare(a.ID, b.ID) }
+		slices.SortFunc(postgresFiles, byID)
+		slices.SortFunc(sqliteFiles, byID)
 		if !reflect.DeepEqual(stage8FileSnapshots(postgresFiles), stage8FileSnapshots(sqliteFiles)) {
 			t.Fatalf("stored photo rows differ: Postgres %+v, SQLite %+v", stage8FileSnapshots(postgresFiles), stage8FileSnapshots(sqliteFiles))
 		}
@@ -413,8 +438,14 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 				if !reflect.DeepEqual(stage8FileSnapshots(postgresRows), stage8FileSnapshots(sqliteRows)) {
 					t.Fatalf("album file rows differ: Postgres %+v, SQLite %+v", stage8FileSnapshots(postgresRows), stage8FileSnapshots(sqliteRows))
 				}
-				if pair.name == "duplicates" && len(postgresRows) != 3 {
-					t.Fatalf("Postgres duplicate album references returned %d rows, want 3", len(postgresRows))
+				if pair.name == "duplicates" {
+					var got []int64
+					for _, row := range postgresRows {
+						got = append(got, row.ID)
+					}
+					if want := []int64{f.oldPhoto.ID, f.currentPhoto.ID, f.currentPhoto.ID}; !slices.Equal(got, want) {
+						t.Fatalf("Postgres duplicate album references returned %v, want %v", got, want)
+					}
 				}
 			})
 		}
@@ -692,11 +723,10 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 			copy(converted, rows)
 			return stage8StickerFileSnapshots(converted)
 		}
-		ids := []int64{f.freeDocument.ID, f.freeDocument.ID, f.setDocument.ID}
-		hashes := []int64{f.freeDocument.AccessHash, f.freeDocument.AccessHash, f.setDocument.AccessHash}
+		ids, hashes, want := stage8StickerRequest(f)
 		postgresRows, sqliteRows := read(postgres, ids, hashes), read(sqliteStore, ids, hashes)
-		if !reflect.DeepEqual(postgresRows, sqliteRows) || len(postgresRows) != 2 {
-			t.Fatalf("sticker files for owner: Postgres %+v, SQLite %+v, want the repeated unassigned file", postgresRows, sqliteRows)
+		if !reflect.DeepEqual(postgresRows, sqliteRows) || !slices.Equal(stage8StickerFileIDs(postgresRows), want) {
+			t.Fatalf("sticker files for owner: Postgres %+v, SQLite %+v, want files %v in request order", postgresRows, sqliteRows, want)
 		}
 		postgresEmpty, sqliteEmpty := read(postgres, nil, nil), read(sqliteStore, nil, nil)
 		if len(postgresEmpty) != 0 || !reflect.DeepEqual(postgresEmpty, sqliteEmpty) {
@@ -721,17 +751,10 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 		if p, s := read(postgres, nil, nil), read(sqliteStore, nil, nil); len(p) != 0 || !reflect.DeepEqual(p, s) {
 			t.Fatalf("empty sticker files for set: Postgres %+v, SQLite %+v", p, s)
 		}
-		ids := []int64{f.freeDocument.ID, f.setDocument.ID}
-		hashes := []int64{f.freeDocument.AccessHash, f.setDocument.AccessHash}
+		ids, hashes, want := stage8StickerRequest(f)
 		p, s := read(postgres, ids, hashes), read(sqliteStore, ids, hashes)
-		if !reflect.DeepEqual(p, s) || len(p) != 1 || p[0].ID != f.freeDocument.ID {
-			t.Fatalf("sticker files for set: Postgres %+v, SQLite %+v, want only unassigned file", p, s)
-		}
-		ids = []int64{f.freeDocument.ID, f.freeDocument.ID, f.setDocument.ID}
-		hashes = []int64{f.freeDocument.AccessHash, f.freeDocument.AccessHash, f.setDocument.AccessHash}
-		p, s = read(postgres, ids, hashes), read(sqliteStore, ids, hashes)
-		if !reflect.DeepEqual(p, s) || len(p) != 2 || p[0].ID != f.freeDocument.ID || p[1].ID != f.freeDocument.ID {
-			t.Fatalf("duplicate sticker files for set: Postgres %+v, SQLite %+v", p, s)
+		if !reflect.DeepEqual(p, s) || !slices.Equal(stage8StickerFileIDs(p), want) {
+			t.Fatalf("sticker files for set: Postgres %+v, SQLite %+v, want files %v in request order", p, s, want)
 		}
 	})
 
@@ -789,37 +812,38 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 	})
 
 	t.Run("CommonChatsForUsers", func(t *testing.T) {
-		arg := db.CommonChatsForUsersParams{ViewerID: f.owner.ID, TargetID: f.viewer.ID, Lim: 20}
-		postgresRows, err := postgres.q.CommonChatsForUsers(ctx, arg)
-		if err != nil {
-			t.Fatalf("read Postgres common chats: %v", err)
-		}
-		sqliteRows, err := sqliteStore.q.CommonChatsForUsers(ctx, arg)
-		if err != nil {
-			t.Fatalf("read SQLite common chats: %v", err)
+		read := func(s *Store, maxID int64) []db.CommonChatsForUsersRow {
+			rows, err := s.q.CommonChatsForUsers(ctx, db.CommonChatsForUsersParams{
+				ViewerID: f.owner.ID, TargetID: f.viewer.ID, MaxID: maxID, Lim: 20,
+			})
+			if err != nil {
+				t.Fatalf("read common chats: %v", err)
+			}
+			return rows
 		}
 		snapshot := func(rows []db.CommonChatsForUsersRow) [][10]any {
 			result := make([][10]any, 0, len(rows))
 			for _, row := range rows {
-				rights := slices.Clone(row.DefaultBannedRights)
-				if rights == nil {
-					rights = []string{}
-				}
-				result = append(result, [10]any{row.ID, row.PeerType, row.Title, row.CreatorID, row.Version, rights, row.ParticipantCount, row.Username, row.MemberRole, row.TotalCount})
+				result = append(result, [10]any{row.ID, row.PeerType, row.Title, row.CreatorID, row.Version, row.DefaultBannedRights, row.ParticipantCount, row.Username, row.MemberRole, row.TotalCount})
 			}
 			return result
 		}
-		if !reflect.DeepEqual(snapshot(postgresRows), snapshot(sqliteRows)) || len(postgresRows) < 1 {
+		postgresRows, sqliteRows := read(postgres, 0), read(sqliteStore, 0)
+		if !reflect.DeepEqual(snapshot(postgresRows), snapshot(sqliteRows)) {
 			t.Fatalf("common chats differ: Postgres %+v, SQLite %+v", postgresRows, sqliteRows)
 		}
-		foundChat := false
-		for _, row := range postgresRows {
-			if row.ID != 0 && row.TotalCount == 1 {
-				foundChat = true
-			}
+		// The shared chat, then the count row the query always appends.
+		if len(postgresRows) != 2 || postgresRows[0].ID == 0 || postgresRows[0].TotalCount != 1 ||
+			postgresRows[1].ID != 0 || postgresRows[1].DefaultBannedRights != nil {
+			t.Fatalf("common chats = %#v, want the shared chat and a count row with no rights", snapshot(postgresRows))
 		}
-		if !foundChat {
-			t.Fatalf("common chats omitted the shared chat: %+v", postgresRows)
+		// A page past the last chat returns only the count row.
+		postgresCount, sqliteCount := read(postgres, postgresRows[0].ID), read(sqliteStore, postgresRows[0].ID)
+		if !reflect.DeepEqual(snapshot(postgresCount), snapshot(sqliteCount)) {
+			t.Fatalf("common chats count rows differ: Postgres %#v, SQLite %#v", snapshot(postgresCount), snapshot(sqliteCount))
+		}
+		if len(postgresCount) != 1 || postgresCount[0].ID != 0 || postgresCount[0].TotalCount != 1 || postgresCount[0].DefaultBannedRights != nil {
+			t.Fatalf("common chats count row = %#v, want total 1 with no rights", postgresCount)
 		}
 	})
 
@@ -949,6 +973,12 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 
 	// Runs last: it tombstones fixture users in both databases.
 	t.Run("DeletedUsers", func(t *testing.T) {
+		for dialect, s := range map[string]*Store{"Postgres": postgres, "SQLite": sqliteStore} {
+			rows, err := s.q.ProfilePhotosByOwner(ctx, db.ProfilePhotosByOwnerParams{OwnerID: f.owner.ID, ViewerID: f.viewer.ID, PageLimit: 10})
+			if err != nil || len(rows) == 0 || !rows[0].HasPhoto {
+				t.Fatalf("%s owner gallery before deletion = %+v, err=%v, want a photo", dialect, rows, err)
+			}
+		}
 		if _, err := postgres.pool.Exec(ctx, "UPDATE users SET deleted_at = to_timestamp(1700000000) WHERE id = $1", f.viewer.ID); err != nil {
 			t.Fatalf("tombstone Postgres viewer: %v", err)
 		}

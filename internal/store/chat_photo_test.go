@@ -72,7 +72,6 @@ func chatPhotoFileWithDerivative(t *testing.T, s *store.Store, ownerID int64, or
 }
 
 func TestChatPhotoDownloadEntitlementsFollowCurrentMembershipAndFrozenHistory(t *testing.T) {
-	pgtest.SkipSQLite(t, "requires PostgreSQL photo derivative savepoints")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

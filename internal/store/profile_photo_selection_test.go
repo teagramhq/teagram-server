@@ -15,7 +15,6 @@ import (
 )
 
 func TestProfilePhotoSelectionChangesCurrentWithoutChangingGallery(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL profile-photo locks and raw SQL fixtures")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -89,7 +88,6 @@ func TestProfilePhotoSelectionChangesCurrentWithoutChangingGallery(t *testing.T)
 }
 
 func TestProfilePhotoSelectionRejectsForeignAndMissingEntriesWithoutWrites(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL profile-photo locks and raw SQL fixtures")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()

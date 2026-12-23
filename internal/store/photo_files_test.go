@@ -58,7 +58,6 @@ func TestPhotoQuotaRequiresDerivativeHeadroom(t *testing.T) {
 }
 
 func TestPhotoMetadataPersistsAcrossStoreRecreation(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING photo and media-erasure queries")
 	t.Parallel()
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
@@ -197,7 +196,6 @@ func TestFailedPhotoAssemblyRemainsUnstoredAndReclaimable(t *testing.T) {
 }
 
 func TestMediaErasureSkipsClaimedPhotoAssembly(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING photo and media-erasure queries")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
