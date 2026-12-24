@@ -1293,6 +1293,10 @@ func (h *handlers) handleEditMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 		}
 		return nil, nil, nil, errInputRequestInvalid
 	}
+	// Only a basic-group edit is restricted, so there is no sender state to clear.
+	if errors.Is(err, store.ErrChatWriteForbidden) {
+		return nil, nil, nil, errChatWriteForbidden
+	}
 	if err != nil {
 		if peerType == store.PeerTypeUser {
 			h.clearSenderAfterStoreFailure(attempt, r, err)
