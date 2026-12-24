@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -592,5 +593,93 @@ func TestResentAnsweredSignInDoesNotHoldReadAheadAck(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestFrameMismatchLogNamesBothMessages(t *testing.T) {
+	t.Parallel()
+	const msgID, admittedID = int64(1 << 32), int64(2 << 32)
+	key := ackTestKey()
+	c := NewTestConn(newRegistrationTestFrameConn(), key)
+	sink := &serverErrorLogSink{}
+	c.SetLog(slog.New(sink))
+	server := New(exchange.PrivateKey{}, 2, nil, nil, nil)
+	frame := &bin.Buffer{Buf: ackTestFrame(t, key, msgID, &tg.HelpGetConfigRequest{})}
+	admission := &readAheadAckAdmission{binding: &readAheadAckBinding{}, messageID: admittedID}
+	if err := server.rpcHandle(t.Context(), c, frame, 0, false, netip.Addr{}, nil, admission, nil, nil); err == nil {
+		t.Fatal("rpcHandle accepted a frame other than the admitted one")
+	}
+	requireLogAttrs(t, sink, "frame mismatch", map[string]any{"msg_id": msgID, "admitted_msg_id": admittedID})
+}
+
+// A dropped request gets no rpc_result, so its log line is all that ties the
+// client's wait to a cause.
+func TestDroppedRequestLogNamesRequest(t *testing.T) {
+	t.Parallel()
+	const msgID, session, first, second = int64(1 << 32), int64(123), int64(7), int64(8)
+	for reason, earlier := range map[string]func(t *testing.T, c *Conn, req Request){
+		"already ran under another authorization": func(_ *testing.T, c *Conn, req Request) {
+			c.rpcOwners.claim(
+				rpcMessage{scope: rpcScope{authKey: requestCipherKeyID(&req), session: session}, msgID: msgID},
+				rpcOwner{userID: first, authKeyID: requestAuthKeyID(&req)},
+			)
+		},
+		"resend of a result produced for another user": func(t *testing.T, c *Conn, req Request) {
+			t.Helper()
+			req.UserID = first
+			if execute, err := c.admitContentRPC(&req); err != nil || !execute {
+				t.Fatalf("admit first request = (%t, %v), want it executed", execute, err)
+			}
+			c.rpcReplay.record(requestCipherKeyID(&req), session, msgID, rpcReplayResult{userID: first, wire: []byte{1}})
+		},
+	} {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+			key := ackTestKey()
+			c := NewTestConn(newRegistrationTestFrameConn(), key)
+			sink := &serverErrorLogSink{}
+			c.SetLog(slog.New(sink))
+			req := Request{
+				Ctx: t.Context(), AuthKeyID: key.ID, cipherAuthKeyID: key.IntID(),
+				SessionID: session, MsgID: msgID, UserID: second,
+			}
+			earlier(t, c, req)
+			if execute, err := c.admitContentRPC(&req); err != nil || execute {
+				t.Fatalf("admit = (%t, %v), want the request dropped", execute, err)
+			}
+			requireLogAttrs(t, sink, reason, map[string]any{
+				"msg_id": msgID, "user_id": second, "auth_key_id": key.IntID(),
+			})
+		})
+	}
+}
+
+// Past the bound on per-session floors, the oldest ones merge into a floor that
+// covers every session, so a client cannot shed history by changing sessions.
+func TestRPCOwnerLedgerOverflowRefusesForgottenRequest(t *testing.T) {
+	t.Parallel()
+	var ledger rpcOwnerLedger
+	first, second := rpcOwner{userID: 7, authKeyID: 1}, rpcOwner{userID: 8, authKeyID: 1}
+	msg := func(session int) rpcMessage {
+		return rpcMessage{scope: rpcScope{authKey: 1, session: int64(session)}, msgID: int64(session)}
+	}
+	const sessions = rpcReplayMaxEntries + 2
+	for session := 1; session <= sessions; session++ {
+		ledger.claim(msg(session), first)
+	}
+	for len(ledger.order) > 0 {
+		ledger.forgetOldest()
+	}
+	if ledger.overflow == nil || len(ledger.floors) != rpcReplayMaxEntries {
+		t.Fatalf("ledger holds %d floors, overflow %v, want %d and an overflow floor", len(ledger.floors), ledger.overflow, rpcReplayMaxEntries)
+	}
+	if _, ok := ledger.floors[msg(1).scope]; ok {
+		t.Fatal("the first session still has its own floor")
+	}
+	if ledger.claim(msg(1), second) {
+		t.Error("forgotten request of a dropped session passed for another owner")
+	}
+	if !ledger.claim(msg(1), first) {
+		t.Error("forgotten request of a dropped session refused for its own owner")
 	}
 }

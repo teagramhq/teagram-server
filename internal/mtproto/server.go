@@ -1954,7 +1954,8 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		if ok && frameAckAdmission != nil && frameAckAdmission.missingBinding {
 			// Its hold was released at prefetch. Never revive that rejected
 			// operation after later frames have become eligible for receipts.
-			attrs := connectionIDLogAttrs(closeDiagnostics)
+			attrs := append(connectionIDLogAttrs(closeDiagnostics), "msg_id", frameAckAdmission.messageID,
+				"user_id", resolved.userID, "auth_key_id", hex.EncodeToString(authKeyID[:]))
 			s.log.Info("skipped authorization change because auth key was missing at prefetch", attrs...)
 			continue
 		}

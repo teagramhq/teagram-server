@@ -272,7 +272,7 @@ func (c *Conn) flushAcks() {
 	valid := err == nil && checkCtx.Err() == nil && found && binding.matches(current)
 	stop()
 	if err != nil && ctx.Err() == nil {
-		c.log.Info("read-ahead ACK auth key lookup failed", "error", safeRPCErrorName(err))
+		c.log.Warn("read-ahead ACK auth key lookup failed", "error", safeRPCErrorName(err))
 	}
 	if !valid {
 		return
@@ -396,8 +396,8 @@ func (c *Conn) admitAckBinding(s *Server) {
 type frameHold struct {
 	session int64
 	pending []authorizationChange // guarded by writeMu
-	// kept is set once a change may have taken effect, or when the frame nests
-	// too deeply to list its changes. Guarded by writeMu.
+	// kept is set once a change may have taken effect, or when the frame's
+	// changes cannot be listed. Guarded by writeMu.
 	kept     bool
 	released atomic.Bool // read by the peer reader, which must not take writeMu
 	// lapses is the newest pending msg_id while no pending change runs, else 0.

@@ -480,12 +480,12 @@ func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messa
 }
 
 // newestAuthorizationChange also reports the newest msg_id among the changes,
-// 0 when there is none or body nests too deeply to list them.
+// 0 when there is none or body cannot be listed.
 func newestAuthorizationChange(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered *answeredRequests) (bool, int64) {
 	found, newest := false, int64(0)
-	tooDeep := walkAuthorizationChanges(body, authorizationID, messageID, depth, allowReCaptcha, signUpClosed, keyKind, oldest, answered,
+	unlisted := walkAuthorizationChanges(body, authorizationID, messageID, depth, allowReCaptcha, signUpClosed, keyKind, oldest, answered,
 		func(change authorizationChange) { found, newest = true, max(newest, change.msgID) })
-	if tooDeep {
+	if unlisted {
 		return true, 0
 	}
 	return found, newest
@@ -499,7 +499,8 @@ type authorizationChange struct {
 }
 
 // walkAuthorizationChanges visits every request in body that can change the
-// authorization. It reports whether body nests too deeply to list them all.
+// authorization. It reports whether it cannot list them all, because body nests
+// too deeply or does not decode.
 func walkAuthorizationChanges(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered *answeredRequests, visit func(authorizationChange)) bool {
 	if body == nil {
 		return false
@@ -514,34 +515,37 @@ func walkAuthorizationChanges(body *bin.Buffer, authorizationID, messageID int64
 		// because a deeper request may revoke or replace this authorization.
 		return true
 	}
+	// Dispatch refuses such a message, whatever it holds, without running it.
+	refused := (!oldest.IsZero() && msgIDTime(messageID).Before(oldest)) || answered.contains(messageID)
 	switch id {
 	case proto.GZIPTypeID:
 		var packed proto.GZIP
 		if err := packed.Decode(b); err != nil {
-			return false
+			return !refused
 		}
 		return walkAuthorizationChanges(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest, answered, visit)
 	case proto.MessageContainerTypeID:
 		var container proto.MessageContainer
 		if err := container.Decode(b); err != nil {
-			return false
+			// A container's own msg_id is not checked before it is decoded.
+			return true
 		}
-		tooDeep := false
+		unlisted := false
 		for _, message := range container.Messages {
 			if walkAuthorizationChanges(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest, answered, visit) {
-				tooDeep = true
+				unlisted = true
 			}
 		}
-		return tooDeep
+		return unlisted
 	default:
 		var alwaysRefused bool
 		var after int64
 		id, after, alwaysRefused, err = enclosedInvokeMethodID(b, id, allowReCaptcha, messageID, answered)
-		if err != nil || alwaysRefused || (!oldest.IsZero() && msgIDTime(messageID).Before(oldest)) {
+		if alwaysRefused || refused {
 			return false
 		}
-		if answered.contains(messageID) {
-			return false
+		if err != nil {
+			return true
 		}
 		if methodChangesAuthorization(id, b, authorizationID, keyKind, signUpClosed) {
 			visit(authorizationChange{msgID: messageID, after: after})

@@ -2,6 +2,7 @@ package mtproto
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -931,6 +932,23 @@ func requireQueuedFrameLog(t *testing.T, sink *serverErrorLogSink, diagnostics *
 	t.Errorf("missing Info log with %q and connection identity for %s", reason, diagnostics.connectionID)
 }
 
+// requireLogAttrs checks the first record whose message contains reason.
+func requireLogAttrs(t *testing.T, sink *serverErrorLogSink, reason string, want map[string]any) {
+	t.Helper()
+	for _, record := range sink.snapshot() {
+		if !strings.Contains(record.message, reason) {
+			continue
+		}
+		for name, value := range want {
+			if record.attrs[name] != value {
+				t.Errorf("%q log %s = %v, want %v", reason, name, record.attrs[name], value)
+			}
+		}
+		return
+	}
+	t.Errorf("missing log with %q", reason)
+}
+
 func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 	const (
 		unchanged = iota
@@ -1285,6 +1303,9 @@ func TestMissingBindingFrameDoesNotBlockLaterReadAheadAck(t *testing.T) {
 		t.Fatalf("missing-key binding handler calls = %d, want 0", got)
 	}
 	requireQueuedFrameLog(t, sink, diagnostics, "missing at prefetch")
+	requireLogAttrs(t, sink, "missing at prefetch", map[string]any{
+		"msg_id": bindingID, "user_id": int64(0), "auth_key_id": hex.EncodeToString(key.ID[:]),
+	})
 }
 
 type movedRegistrationAckStore struct {

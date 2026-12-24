@@ -850,6 +850,61 @@ func TestLogOutRemovingNoUserReleasesHeldAcks(t *testing.T) {
 	}
 }
 
+// A body that does not decode cannot be listed, so a frame behind it gets no
+// early ACK while it is still waiting for dispatch to refuse it.
+func TestUndecodableFrameHoldsReadAheadAck(t *testing.T) {
+	t.Parallel()
+	logOut := encodedBody(t, &tg.AuthLogOutRequest{}).Buf
+	packed := encodedBody(t, proto.GZIP{Data: logOut}).Buf
+	contained := encodedBody(t, &proto.MessageContainer{Messages: []proto.Message{
+		containerMessage(t, 2<<32-4, &tg.AuthLogOutRequest{}),
+	}}).Buf
+	wrapped := encodedBody(t, &tg.InvokeWithLayerRequest{Layer: 230, Query: &tg.AuthLogOutRequest{}}).Buf
+	for name, body := range map[string][]byte{
+		"truncated gzip":      packed[:len(packed)-12],
+		"truncated container": contained[:len(contained)-4],
+		"truncated wrapper":   wrapped[:8],
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const slowID, malformedID, lastID = 1 << 32, 2 << 32, 3 << 32
+				slow := make(chan struct{})
+				store := &logoutReadAheadAckStore{key: ackTestKey()}
+				store.user.Store(7)
+				s := serveHoldRelease(t, store, UnpackInvokeWithAfterMsg(HandlerFunc(func(c *Conn, req *Request) error {
+					if req.MsgID == slowID {
+						<-slow
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), nil))
+
+				s.send(slowID, &tg.HelpGetConfigRequest{})
+				s.send(malformedID, rawBody(body))
+				s.send(lastID, &tg.HelpGetConfigRequest{})
+				if s.ackedAtDeadline(lastID) {
+					t.Error("acknowledged a request behind an undecodable one")
+				}
+
+				close(slow)
+				synctest.Wait()
+				close(s.wire.in)
+				if err := <-s.served; err == nil || isClientCloseError(err) {
+					t.Errorf("serve = %v, want dispatch to refuse the undecodable body", err)
+				}
+			})
+		})
+	}
+}
+
+// rawBody is a message body sent as is, well formed or not.
+type rawBody []byte
+
+func (r rawBody) Encode(b *bin.Buffer) error {
+	b.Put(r)
+	return nil
+}
+
 // gatedKeyStore stalls one key read while gate is set, the one after pass
 // others. Later reads go through, so an ACK flush can still check the key.
 type gatedKeyStore struct {

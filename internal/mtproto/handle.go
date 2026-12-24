@@ -305,6 +305,8 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		return markRequestFailureCause(requestFailureDecrypt, fmt.Errorf("decrypt message: %w", err))
 	}
 	if ackAdmission != nil && ackAdmission.binding != nil && ackAdmission.messageID != msg.MessageID {
+		c.log.Warn("read-ahead acknowledgement frame mismatch",
+			"msg_id", msg.MessageID, "admitted_msg_id", ackAdmission.messageID)
 		return errors.New("read-ahead acknowledgement frame mismatch")
 	}
 	if err := c.concurrentRPCs.failure(); err != nil {
@@ -329,10 +331,9 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	if beforeDispatch != nil {
 		if err := beforeDispatch(); err != nil {
 			if completeErr := c.completeSessionCreated(sessionCreatedBarrier, err); completeErr != nil {
-				return markRequestFailureCause(
-					requestFailureBeforeDispatch,
-					fmt.Errorf("complete session-created barrier after refusal (%s): %w", err.Error(), completeErr),
-				)
+				// A refusal closes without a failure log, so report this here.
+				c.log.Error("complete session-created barrier after refusal", "err", completeErr)
+				err = errors.Join(err, completeErr)
 			}
 			return markRequestFailureCause(requestFailureBeforeDispatch, err)
 		}

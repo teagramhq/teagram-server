@@ -463,6 +463,11 @@ func requestCipherKeyID(req *Request) int64 {
 	return req.cipherAuthKeyID
 }
 
+// droppedRequestLogAttrs names a request that gets no rpc_result.
+func droppedRequestLogAttrs(req *Request) []any {
+	return []any{"msg_id", req.MsgID, "user_id", req.UserID, "auth_key_id", requestAuthKeyID(req)}
+}
+
 // admitContentRPC reports whether req, a content request, should be executed.
 // A duplicate of an answered request is answered again with the stored
 // rpc_result under a fresh server msg_id; a duplicate of a running request, of
@@ -490,7 +495,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	case rpcReplayExecute:
 		c.writeMu.Unlock()
 		if !sameOwner {
-			c.log.Info("skipped request that already ran under another authorization")
+			c.log.Info("skipped request that already ran under another authorization", droppedRequestLogAttrs(req)...)
 		}
 		return sameOwner, nil
 	case rpcReplayDrop:
@@ -499,7 +504,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	case rpcReplayAnswer:
 		if !result.answers(req.UserID) {
 			c.writeMu.Unlock()
-			c.log.Info("skipped resend of a result produced for another user")
+			c.log.Info("skipped resend of a result produced for another user", droppedRequestLogAttrs(req)...)
 			return false, nil
 		}
 		c.answeredLocked(req.MsgID)

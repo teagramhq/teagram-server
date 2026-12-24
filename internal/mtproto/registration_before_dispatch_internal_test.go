@@ -969,7 +969,19 @@ func TestPushRetriesAfterSessionBarrierReplacementDuringEncode(t *testing.T) {
 
 func TestRPCHandleReportsReplacedSessionCreatedBarrier(t *testing.T) {
 	t.Parallel()
+	for name, refusal := range map[string]error{
+		"admitted": nil,
+		"refused":  errRegistrationRevoked,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testReplacedSessionCreatedBarrier(t, refusal)
+		})
+	}
+}
 
+func testReplacedSessionCreatedBarrier(t *testing.T, refusal error) {
+	t.Helper()
 	key := authorizationRebindTestKey()
 	transport := newRegistrationTestFrameConn()
 	conn := NewTestConn(transport, key)
@@ -989,11 +1001,14 @@ func TestRPCHandleReportsReplacedSessionCreatedBarrier(t *testing.T) {
 		func() error {
 			original = conn.sessionCreated.Load()
 			conn.sessionCreated.Store(replacement)
-			return nil
+			return refusal
 		},
 	)
 	if !errors.Is(err, errSessionCreatedBarrierReplaced) {
 		t.Fatalf("rpcHandle error = %v, want replaced session-created barrier", err)
+	}
+	if refusal != nil && !errors.Is(err, refusal) {
+		t.Errorf("rpcHandle error = %v, want it to keep the refusal %v", err, refusal)
 	}
 	if handled.Load() {
 		t.Error("handler ran after the session-created barrier was replaced")
@@ -1003,8 +1018,8 @@ func TestRPCHandleReportsReplacedSessionCreatedBarrier(t *testing.T) {
 	}
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), time.Second)
 	defer cancelWait()
-	if err := original.wait(waitCtx); err != nil {
-		t.Fatalf("wait for replaced barrier = %v, want completion", err)
+	if err := original.wait(waitCtx); !errors.Is(err, refusal) {
+		t.Fatalf("wait for replaced barrier = %v, want completion with %v", err, refusal)
 	}
 	if err := conn.completeSessionCreated(replacement, nil); err != nil {
 		t.Fatalf("complete replacement barrier: %v", err)
