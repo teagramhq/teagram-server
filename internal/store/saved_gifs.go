@@ -70,7 +70,9 @@ func (s *Store) SavedGIFs(ctx context.Context, ownerID int64) ([]File, error) {
 	}
 	files := make([]File, len(rows))
 	for i, row := range rows {
-		files[i] = fileFromRow(row)
+		if files[i], err = fileFromRow(row); err != nil {
+			return nil, fmt.Errorf("saved GIFs: %w", err)
+		}
 	}
 	return files, nil
 }

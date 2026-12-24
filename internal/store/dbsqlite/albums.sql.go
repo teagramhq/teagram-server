@@ -29,7 +29,7 @@ WITH requested AS MATERIALIZED (
 )
 SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name,
        f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height,
-       f.content_sha256
+       f.content_sha256, f.document_attributes
 FROM requested
 CROSS JOIN files AS f ON f.id = requested.file_id
 CROSS JOIN file_upload_grants AS g ON g.file_id = f.id
@@ -80,6 +80,7 @@ func (q *Queries) AlbumPhotoFilesForUpload(ctx context.Context, arg AlbumPhotoFi
 			&i.Width,
 			&i.Height,
 			&i.ContentSha256,
+			&i.DocumentAttributes,
 		); err != nil {
 			return nil, err
 		}
