@@ -86,7 +86,11 @@ func (s *Store) AlbumPhotoFilesForUpload(ctx context.Context, ownerID int64, ite
 		return nil, ErrMediaInvalid
 	}
 	for _, row := range rows {
-		files[row.ID] = fileFromRow(row)
+		file, err := fileFromRow(row)
+		if err != nil {
+			return nil, fmt.Errorf("album photo upload grants: %w", err)
+		}
+		files[row.ID] = file
 	}
 	return files, nil
 }

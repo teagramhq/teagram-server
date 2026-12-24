@@ -677,6 +677,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		name = documentFileName(documentMedia.Attributes, name)
 	}
 
 	// Assembly is the one step in this handler the send path's dedup cannot
@@ -717,7 +718,8 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 				file, aerr = h.assemblePhotoFile(r.Ctx, r.UserID, clientFileID, parts, name, photoChecksum)
 			}
 		} else {
-			file, aerr = h.assembleFile(r.Ctx, r.UserID, clientFileID, parts, name, documentMedia.MimeType, documentSubtypeRights(documentMedia.Attributes))
+			file, aerr = h.assembleFile(r.Ctx, r.UserID, clientFileID, parts, name, documentMedia.MimeType,
+				documentSubtypeRights(documentMedia.Attributes), documentAttributes(documentMedia.Attributes))
 		}
 		if aerr != nil {
 			return nil, nil, nil, aerr
@@ -1190,18 +1192,21 @@ func (h *handlers) uploadPartsForAssembly(
 // upload even with a small cutoff.
 func (h *handlers) assembleFile(
 	ctx context.Context, userID, clientFileID int64, parts int, name, mimeType string, subtypeRights []string,
+	attributes *store.DocumentAttributes,
 ) (store.File, error) {
-	return h.assembleFileWithGrantMode(ctx, userID, clientFileID, parts, name, mimeType, subtypeRights, false)
+	return h.assembleFileWithGrantMode(ctx, userID, clientFileID, parts, name, mimeType, subtypeRights, attributes, false)
 }
 
 func (h *handlers) assembleFileWithUploadGrant(
 	ctx context.Context, userID, clientFileID int64, parts int, name, mimeType string, subtypeRights []string,
+	attributes *store.DocumentAttributes,
 ) (store.File, error) {
-	return h.assembleFileWithGrantMode(ctx, userID, clientFileID, parts, name, mimeType, subtypeRights, true)
+	return h.assembleFileWithGrantMode(ctx, userID, clientFileID, parts, name, mimeType, subtypeRights, attributes, true)
 }
 
 func (h *handlers) assembleFileWithGrantMode(
-	ctx context.Context, userID, clientFileID int64, parts int, name, mimeType string, subtypeRights []string, createGrant bool,
+	ctx context.Context, userID, clientFileID int64, parts int, name, mimeType string, subtypeRights []string,
+	attributes *store.DocumentAttributes, createGrant bool,
 ) (store.File, error) {
 	refs, total, err := h.uploadPartsForAssembly(ctx, userID, clientFileID, parts)
 	if err != nil {
@@ -1231,10 +1236,10 @@ func (h *handlers) assembleFileWithGrantMode(
 	var file store.File
 	if createGrant {
 		file, err = h.store.AllocateAndCompleteFileWithUploadGrant(ctx, userID, total,
-			sanitizeMIME(mimeType), sanitizeFileName(name), h.maxUserStorageBytes, subtypeRights, h.uploadGrantTTL, put)
+			sanitizeMIME(mimeType), sanitizeFileName(name), h.maxUserStorageBytes, subtypeRights, attributes, h.uploadGrantTTL, put)
 	} else {
 		file, err = h.store.AllocateAndCompleteFile(ctx, userID, total,
-			sanitizeMIME(mimeType), sanitizeFileName(name), h.maxUserStorageBytes, subtypeRights, put)
+			sanitizeMIME(mimeType), sanitizeFileName(name), h.maxUserStorageBytes, subtypeRights, attributes, put)
 	}
 	if errors.Is(err, store.ErrStorageQuota) {
 		return store.File{}, errFileQuota

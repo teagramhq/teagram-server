@@ -1240,7 +1240,7 @@ func openStickerStore(t *testing.T, blobs blob.Store, dsns ...string) *store.Sto
 
 func storedStickerDocument(t *testing.T, s *store.Store, blobs blob.Store, ownerID int64, data []byte) store.File {
 	t.Helper()
-	file, err := s.AllocateAndCompleteFile(context.Background(), ownerID, int64(len(data)), "text/plain", "upload.txt", api.TestMaxUserStorageBytes, []string{}, func(file store.File) error {
+	file, err := s.AllocateAndCompleteFile(context.Background(), ownerID, int64(len(data)), "text/plain", "upload.txt", api.TestMaxUserStorageBytes, []string{}, nil, func(file store.File) error {
 		written, err := blobs.Put(context.Background(), blob.Key(file.ID), bytes.NewReader(data))
 		if err != nil {
 			return err

@@ -79,7 +79,7 @@ func TestConcurrentUploadGrantLimitCleansLosingAssembly(t *testing.T) {
 				ownerStore = other
 			}
 			file, err := ownerStore.AllocateAndCompleteFileWithUploadGrant(
-				ctx, uploader.ID, int64(len(payload)), "text/plain", fmt.Sprintf("contender-%d.txt", attempt), 1<<30, nil, 6*time.Hour,
+				ctx, uploader.ID, int64(len(payload)), "text/plain", fmt.Sprintf("contender-%d.txt", attempt), 1<<30, nil, nil, 6*time.Hour,
 				func(file store.File) error {
 					attemptedID = file.ID
 					started <- file.ID

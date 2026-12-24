@@ -225,11 +225,11 @@ func TestFileSubtypeRightsMigrationPreservesLegacyAndStoresNewStates(t *testing.
 			return err
 		}
 	}
-	generic, err := s.AllocateAndCompleteFile(ctx, uploaderID, 7, "application/octet-stream", "generic.bin", bigQuota, []string{}, put("generic"))
+	generic, err := s.AllocateAndCompleteFile(ctx, uploaderID, 7, "application/octet-stream", "generic.bin", bigQuota, []string{}, nil, put("generic"))
 	if err != nil {
 		t.Fatalf("allocate known generic file: %v", err)
 	}
-	sticker, err := s.AllocateAndCompleteFile(ctx, uploaderID, 7, "application/octet-stream", "sticker.bin", bigQuota, []string{"send_stickers"}, put("sticker"))
+	sticker, err := s.AllocateAndCompleteFile(ctx, uploaderID, 7, "application/octet-stream", "sticker.bin", bigQuota, []string{"send_stickers"}, nil, put("sticker"))
 	if err != nil {
 		t.Fatalf("allocate classified sticker file: %v", err)
 	}

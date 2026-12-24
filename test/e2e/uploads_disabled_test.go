@@ -143,6 +143,7 @@ func TestUploadsDisabledEndToEnd(t *testing.T) {
 		const existingMediaBody = "already stored media remains readable"
 		existingFile, err := f.store.AllocateAndCompleteFile(
 			f.ctx, a.id, int64(len(existingMediaBody)), "text/plain", "existing.txt", 2<<30, nil,
+			nil,
 			func(file store.File) error {
 				_, err := f.blobs.Put(f.ctx, blob.Key(file.ID), bytes.NewReader([]byte(existingMediaBody)))
 				return err

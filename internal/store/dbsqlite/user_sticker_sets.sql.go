@@ -1819,6 +1819,7 @@ func (q *Queries) UserCreatedStickerSetThumbnailForDownload(ctx context.Context,
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }

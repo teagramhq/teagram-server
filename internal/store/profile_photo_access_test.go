@@ -85,7 +85,7 @@ func (f *galleryGateFixture) storedPhoto(t *testing.T, ownerID int64) store.File
 func (f *galleryGateFixture) storedDocument(t *testing.T, ownerID int64) store.File {
 	t.Helper()
 	file, err := f.s.AllocateAndCompleteFile(context.Background(), ownerID, 10, "text/plain",
-		"file.txt", galleryGateQuota, nil, func(file store.File) error {
+		"file.txt", galleryGateQuota, nil, nil, func(file store.File) error {
 			_, err := f.blobs.Put(context.Background(), blob.Key(file.ID), bytes.NewReader([]byte("txt bytes")))
 			return err
 		})
