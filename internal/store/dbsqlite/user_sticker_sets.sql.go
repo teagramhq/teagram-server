@@ -1905,7 +1905,7 @@ SELECT s.id, s.access_hash, s.creator_id, s.title, s.short_name, s.software,
 FROM requested AS c
 CROSS JOIN user_created_sticker_sets AS s
   ON s.id = c.id AND s.access_hash = c.access_hash AND s.is_live = true
-CROSS JOIN user_created_sticker_set_items AS i ON i.set_id = s.id AND i.is_active = true
+CROSS JOIN user_created_sticker_set_items AS i ON i.set_id = s.id AND i.is_active = 1
 CROSS JOIN files AS f ON f.id = i.file_id AND f.stored = true
 ORDER BY s.id, i.position;
 `

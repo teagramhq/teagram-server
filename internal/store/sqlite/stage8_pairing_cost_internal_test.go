@@ -193,3 +193,49 @@ func TestStage8ArrayPairingScalesLinearly(t *testing.T) {
 		})
 	}
 }
+
+// TestStage8SearchCandidatesSkipArchivedItems keeps search bounded by a set's
+// active items, however many archived ones it has collected.
+func TestStage8SearchCandidatesSkipArchivedItems(t *testing.T) {
+	const active = 3
+	measure := func(t *testing.T, archived int) int {
+		t.Helper()
+		store, err := Open(filepath.Join(t.TempDir(), "archived-cost.db"), make([]byte, 32), Options{})
+		if err != nil {
+			t.Fatalf("open SQLite store: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := store.Close(); err != nil {
+				t.Errorf("close SQLite store: %v", err)
+			}
+		})
+		seq := fmt.Sprintf(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < %d) `, active+archived)
+		for _, statement := range []string{
+			`INSERT INTO users (id, kind) VALUES (1, 'bot')`,
+			`INSERT INTO user_created_sticker_sets (id, access_hash, creator_id, title, short_name, kind, item_count)
+				VALUES (1, 1, 1, 'set', 'set', 'regular', 3)`,
+			seq + `INSERT INTO files (id, uploader_id, access_hash, size, mime_type, file_name, stored)
+				SELECT n, 1, n, 1, 'image/webp', 'item', 1 FROM seq`,
+			seq + `INSERT INTO user_created_sticker_set_items (set_id, position, file_id, emoji, format, width, height, is_active)
+				SELECT 1, n - 1, n, 'x', 'WEBP', 100, 100, n <= 3 FROM seq`,
+		} {
+			if _, err := store.ExecContext(t.Context(), statement); err != nil {
+				t.Fatalf("seed archived fixture: %v", err)
+			}
+		}
+		rows, steps := pairingSteps(t, store, stickerSetsBySearchCandidatesSQL, map[string]any{
+			"set_ids": "[1]", "access_hashes": "[1]",
+		})
+		if rows != active {
+			t.Fatalf("rows = %d with %d archived items, want %d", rows, archived, active)
+		}
+		return steps
+	}
+
+	none := measure(t, 0)
+	history := measure(t, 20000)
+	if history >= none+none/4+10 {
+		t.Fatalf("VM steps grew from %d to %d for 20000 archived items", none, history)
+	}
+	t.Logf("VM steps: %d without history, %d with 20000 archived items", none, history)
+}

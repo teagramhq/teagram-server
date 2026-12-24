@@ -17,6 +17,11 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
+const (
+	stage8ChatDateMicros = int64(1500000000345678)
+	stage8LastSeenMicros = int64(1400000000456789)
+)
+
 type stage8Fixture struct {
 	owner         User
 	viewer        User
@@ -97,6 +102,7 @@ type stage8SearchSetSnapshot struct {
 	ItemCount       int32
 	SetHash         int32
 	IsLive          bool
+	CreatedAtMicros int64
 	ThumbFileID     *int64
 	ThumbFormat     *string
 	ThumbSize       *int64
@@ -109,6 +115,7 @@ type stage8SearchSetSnapshot struct {
 	FileID          int64
 	ItemAccessHash  int64
 	Size            int64
+	DateMicros      int64
 	Emoji           string
 	Keywords        string
 	Format          string
@@ -126,6 +133,7 @@ type stage8ContactSnapshot struct {
 	LastName              string
 	IsOnline              bool
 	LastSeenValid         bool
+	LastSeenMicros        int64
 	Username              *string
 	Kind                  string
 	EmojiStatusDocumentID *int64
@@ -264,9 +272,12 @@ func seedStage8Fixture(t *testing.T, ctx context.Context, s *Store, phonePrefix 
 			t.Fatalf("add contact %d -> %d: %v", edge[0], edge[1], err)
 		}
 	}
-	if _, err := s.CreateChat(ctx, f.owner.ID, "shared parity chat", []int64{f.viewer.ID}); err != nil {
+	chat, err := s.CreateChat(ctx, f.owner.ID, "shared parity chat", []int64{f.viewer.ID})
+	if err != nil {
 		t.Fatalf("create shared chat: %v", err)
 	}
+	setStage8Time(t, ctx, s, "chats", "date", chat.ID, stage8ChatDateMicros)
+	setStage8Time(t, ctx, s, "users", "last_seen_at", f.other.ID, stage8LastSeenMicros)
 	return f
 }
 
@@ -279,16 +290,21 @@ func insertStage8File(t *testing.T, ctx context.Context, s *Store, ownerID, acce
 	if err != nil {
 		t.Fatalf("insert file %q: %v", name, err)
 	}
-	// Each database stamps its own clock, so pin a date the snapshots can compare.
-	date := time.UnixMicro(1700000000123456 + accessHash)
-	query, args := `UPDATE files SET date = $1 WHERE id = $2`, []any{date, file.ID}
+	setStage8Time(t, ctx, s, "files", "date", file.ID, 1700000000123456+accessHash)
+	return file
+}
+
+// setStage8Time pins a timestamp the databases would otherwise stamp from their
+// own clocks, so that snapshots can compare it.
+func setStage8Time(t *testing.T, ctx context.Context, s *Store, table, column string, id, micros int64) {
+	t.Helper()
+	query, args := "UPDATE "+table+" SET "+column+" = $1 WHERE id = $2", []any{time.UnixMicro(micros), id}
 	if s.isSQLite() {
-		query, args = `UPDATE files SET date = ?1 WHERE id = ?2`, []any{date.UnixMicro(), file.ID}
+		query, args = "UPDATE "+table+" SET "+column+" = ?1 WHERE id = ?2", []any{micros, id}
 	}
 	if _, err := s.pool.Exec(ctx, query, args...); err != nil {
-		t.Fatalf("set date of file %q: %v", name, err)
+		t.Fatalf("set %s.%s of %d: %v", table, column, id, err)
 	}
-	return file
 }
 
 func createStage8StickerSet(t *testing.T, ctx context.Context, s *Store, ownerID, accessHash int64, title, shortName string) db.UserCreatedStickerSet {
@@ -300,6 +316,7 @@ func createStage8StickerSet(t *testing.T, ctx context.Context, s *Store, ownerID
 	if err != nil {
 		t.Fatalf("create sticker set %q: %v", shortName, err)
 	}
+	setStage8Time(t, ctx, s, "user_created_sticker_sets", "created_at", set.ID, 1600000000234567+accessHash)
 	return set
 }
 
@@ -815,6 +832,7 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 					ID: row.ID, AccessHash: row.AccessHash, CreatorID: row.CreatorID, Title: row.Title,
 					ShortName: row.ShortName, Software: row.Software, Kind: row.Kind, TextColor: row.TextColor,
 					ItemCount: row.ItemCount, SetHash: row.SetHash, IsLive: row.IsLive,
+					CreatedAtMicros: row.CreatedAt.Time.UnixMicro(), DateMicros: row.Date.Time.UnixMicro(),
 					ThumbFileID: row.ThumbFileID, ThumbFormat: row.ThumbFormat, ThumbSize: row.ThumbSize,
 					ThumbWidth: row.ThumbWidth, ThumbHeight: row.ThumbHeight, ThumbDurationNs: row.ThumbDurationNs,
 					ThumbVersion: row.ThumbVersion, ThumbDocumentID: row.ThumbDocumentID,
@@ -832,6 +850,28 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 		arg = db.UserCreatedStickerSetsBySearchCandidatesParams{}
 		if p, s := read(postgres), read(sqliteStore); len(p) != 0 || !reflect.DeepEqual(p, s) {
 			t.Fatalf("empty search candidates: Postgres %+v, SQLite %+v", p, s)
+		}
+		// Only the dogs set has items, so it alone can show a missing check.
+		arg = db.UserCreatedStickerSetsBySearchCandidatesParams{SetIds: []int64{f.dogs.ID}, AccessHashes: []int64{f.dogs.AccessHash + 1}}
+		if p, s := read(postgres), read(sqliteStore); len(p) != 0 || len(s) != 0 {
+			t.Fatalf("search candidates with a wrong hash: Postgres %+v, SQLite %+v, want none", p, s)
+		}
+		setLive := func(live bool) {
+			for dialect, s := range map[string]*Store{"Postgres": postgres, "SQLite": sqliteStore} {
+				query := `UPDATE user_created_sticker_sets SET is_live = $1 WHERE id = $2`
+				if s.isSQLite() {
+					query = `UPDATE user_created_sticker_sets SET is_live = ?1 WHERE id = ?2`
+				}
+				if _, err := s.pool.Exec(ctx, query, live, f.dogs.ID); err != nil {
+					t.Fatalf("set %s sticker set liveness: %v", dialect, err)
+				}
+			}
+		}
+		setLive(false)
+		defer setLive(true)
+		arg.AccessHashes = []int64{f.dogs.AccessHash}
+		if p, s := read(postgres), read(sqliteStore); len(p) != 0 || len(s) != 0 {
+			t.Fatalf("search candidates for a deactivated set: Postgres %+v, SQLite %+v, want none", p, s)
 		}
 	})
 
@@ -863,10 +903,10 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 			}
 			return rows
 		}
-		snapshot := func(rows []db.CommonChatsForUsersRow) [][10]any {
-			result := make([][10]any, 0, len(rows))
+		snapshot := func(rows []db.CommonChatsForUsersRow) [][12]any {
+			result := make([][12]any, 0, len(rows))
 			for _, row := range rows {
-				result = append(result, [10]any{row.ID, row.PeerType, row.Title, row.CreatorID, row.Version, row.DefaultBannedRights, row.ParticipantCount, row.Username, row.MemberRole, row.TotalCount})
+				result = append(result, [12]any{row.ID, row.PeerType, row.Title, row.CreatorID, row.Version, row.DefaultBannedRights, row.ParticipantCount, row.Username, row.MemberRole, row.TotalCount, row.Date.Valid, row.Date.Time.UnixMicro()})
 			}
 			return result
 		}
@@ -878,6 +918,9 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 		if len(postgresRows) != 2 || postgresRows[0].ID == 0 || postgresRows[0].TotalCount != 1 ||
 			postgresRows[1].ID != 0 || postgresRows[1].DefaultBannedRights != nil {
 			t.Fatalf("common chats = %#v, want the shared chat and a count row with no rights", snapshot(postgresRows))
+		}
+		if got := postgresRows[0].Date.Time.UnixMicro(); got != stage8ChatDateMicros {
+			t.Fatalf("shared chat date = %d, want %d", got, stage8ChatDateMicros)
 		}
 		// A page past the last chat returns only the count row.
 		postgresCount, sqliteCount := read(postgres, postgresRows[0].ID), read(sqliteStore, postgresRows[0].ID)
@@ -900,7 +943,8 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 				result = append(result, stage8ContactSnapshot{
 					ContactID: row.ContactID, Mutual: row.Mutual, Total: row.Total,
 					FirstName: row.FirstName, LastName: row.LastName, IsOnline: row.IsOnline,
-					LastSeenValid: row.LastSeenAt.Valid, Username: row.Username, Kind: row.Kind,
+					LastSeenValid:  row.LastSeenAt.Valid,
+					LastSeenMicros: row.LastSeenAt.Time.UnixMicro(), Username: row.Username, Kind: row.Kind,
 					EmojiStatusDocumentID: row.EmojiStatusDocumentID, PhotoFileID: row.PhotoFileID,
 				})
 			}
@@ -914,6 +958,9 @@ func TestSQLiteStage8QueriesMatchPostgres(t *testing.T) {
 		for _, row := range postgresRows {
 			if row.ContactID == f.other.ID && (!row.Mutual || row.PhotoFileID == nil || *row.PhotoFileID != f.otherPhoto.ID) {
 				t.Fatalf("other contact row = %+v, want mutual with its current photo", row)
+			}
+			if row.ContactID == f.other.ID && (!row.LastSeenValid || row.LastSeenMicros != stage8LastSeenMicros) {
+				t.Fatalf("other contact last seen = %+v, want %d", row, stage8LastSeenMicros)
 			}
 		}
 	})
